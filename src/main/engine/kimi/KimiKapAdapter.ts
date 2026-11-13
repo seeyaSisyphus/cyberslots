@@ -16,8 +16,6 @@
  *    seq/epoch，逐 agent seq 在 payload 内。
  */
 
-import { randomUUID } from 'node:crypto';
-
 import WebSocket from 'ws';
 
 import type { KimiWireSocket, KimiWireSocketFactory } from './wireSocket';
@@ -26,94 +24,53 @@ import type {
   CompatAuditKind,
   GoalControlAction,
   PermissionMode,
-  ToolCallStatus,
   PermissionOptionView,
   ToolCallContent,
   KimiCatalogModel,
 } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import {
-  buildToolCard,
-  buildToolContent,
-  syntheticCardId,
-  type ToolCardFrame,
-} from '../toolCard';
-import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
-import { BackgroundLedger } from '../backgroundLedger';
-import { TurnUsageAccumulator } from '../turnUsage';
+import type { BackgroundLedger } from '../backgroundLedger';
 import { ToolCardController } from '../lifecycle/toolCardController';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
-import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
 import { displayBody, planReviewChoices, recommendedPlanLabel, recommendedPlanOptionId } from './kapApprovalDisplay';
 import { KapAttachmentAssembler, type FileMeta } from './kapAttachments';
 import {
-  buildKapBackgroundTaskDetail,
-  kapBackgroundTaskDetailId,
-  kapBackgroundTaskTerminalStatus,
-} from './kapBackgroundTaskDetail';
-import {
-  asRecord,
-  classifyError,
-  decideModeSync,
   describeSessionLockError,
   errorMessage,
   KapGoalPoller,
-  KapRefreshDebouncer,
   isKapApiError,
   KapApiError,
   kapErrorFromEnvelope,
-  mapKapNotice,
-  mapGoalInfo,
   KapSubscriptionCoordinator,
   KapTranscriptCatchup,
-  stringifyOutputFull,
+  classifyError,
   mapKapPerm,
   mapModeToKap,
-  mergeGlobalPayload,
   mapStopReason,
-  buildKapTask,
-  buildKapTaskListEntries,
-  dropKapPendingTaskFrames,
-  kapTaskStateFromFrame,
-  parkKapPendingTaskFrame,
-  type KapPendingTaskFrame,
-  resolveKapContextUpdate,
   type KapAuditSummary,
   type KapContextUpdateInput,
   type KapLeafLogger,
+  type KapPendingTaskFrame,
 } from './kapCommon';
 import { KapInteractionIngress } from './kapInteractionIngress';
 import {
   buildQuestionAnswer,
   buildQuestionBody,
-  type KapInteractionFrame,
 } from './kapInteractionWire';
-import { decideSubagentPlacement, mapTaskTerminal } from './kapSubagentPolicy';
-import { displaySummary, displayViewCore, mapTodoEntries, type KapToolView } from './kapToolView';
+import { decideModeSync } from './kapCommon';
+import { mapTaskTerminal } from './kapSubagentPolicy';
+import { displaySummary, displayViewCore, type KapToolView } from './kapToolView';
 import {
-  buildKapInternalEvent,
   engineTurnOrdinal,
   KapTranscriptIngress,
-  type TranscriptOpsFrame,
-  type TranscriptResetFrame,
-  type TranscriptTask,
 } from './kapTranscriptIngress';
 import { KapTranscriptStore } from './kapTranscriptStore';
 import type { KapHello, KapServerMeta, KapWireProfile } from './kapWireProtocol';
-import {
-  applyInboundEvidence,
-  isInteractionFrame,
-  isTranscriptFrame,
-  KAP_MIN_VERSION,
-  nextWireGen,
-  parseServerHello,
-  selectKapWire,
-} from './kapWireProtocol';
 import {
   KapInteractionLifecycle,
   KapInteractionResponder,
@@ -121,40 +78,18 @@ import {
   type KapQuestionStepsLike,
   type KapStringMapLike,
 } from './kapInteractionResponder';
-import {
-  KapSubagentHistory,
-  pushSubagentNotice,
-  pushSubagentProgress,
-  pushSubagentText,
-  pushSubagentUsage,
-} from './kapSubagentHistory';
 import { decideTranscriptTurnBinding } from './kapTurnBinding';
-import { TOWER_WORKER_PROFILE, TowerBackground, assertKimiResumeAllowed, retainTowerInstanceForEngineSession } from './towerBackground';
+import { assertKimiResumeAllowed, retainTowerInstanceForEngineSession } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
+import { KAP_MAIN_AGENT_ID, KapSubagentEvents, type SubagentView } from './kapSubagentEvents';
+import { KapEventStream, type ActivePrompt } from './kapEventStream';
+import { KapWsClient } from './kapWsClient';
 
 type Json = Record<string, unknown>;
 
-const WS_RECONNECT_MIN_MS = 1_000;
-const WS_RECONNECT_MAX_MS = 10_000;
-const KAP_HELLO_TIMEOUT_MS = 1_500;
-
-/** active goal 快照轮询间隔 —— kimi 的 goal.updated 只在生命周期点/回合边界
- *  推送（agent-core-v2 accountTokenUsage 只记账不 emit），首回合内 tokens/
- *  wallClock 不外发，GoalBar 会一直停在创建时的 0；active 期间周期拉取补齐。 */
 const GOAL_POLL_INTERVAL_MS = 30_000;
-
-/** 40931 占用退避：只覆盖 kap-server 空闲释放锁的 ~3s 窗口；对端整回合占用
- *  不可能靠短退避恢复，UI 仍需给「接管会话」入口（见 emitApiError）。 */
 const OCCUPIED_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 
-/** KAP 全局事件信封的 session_id（GLOBAL_SESSION_ID）——全局 journal 与会话
- *  journal 分离，绝不能拿它推进会话游标或喂会话看门狗。 */
-const KAP_GLOBAL_SESSION_ID = '__global__';
-/** 全局目录/配置/插件刷新合并窗口（多适配器会同时收到同一帧）。 */
-const GLOBAL_REFRESH_DEBOUNCE_MS = 1_000;
-
-/** KAP 会话锁错误码 / 信封错误类已下沉 kapCommon —— 此处保留同名导出兼容旧 import。
- *  协议约束见 kapCommon 注释（details 只对 40931/40932 透出）。 */
 export {
   KapApiError,
   kapErrorFromEnvelope,
@@ -163,120 +98,6 @@ export {
   KAP_SESSION_STALE,
   type KapLockHolder,
 } from './kapCommon';
-
-/** KAP 主 agent 的固定 id（agent-core-v2 MAIN_AGENT_ID）。适配器的 mainAgentId
- *  是**动态习得**的（首个 turn.started 时记下），但 skill 回合恰恰可能整帧丢掉
- *  turn.started（见 turn.ended 注释）—— 需要一条不依赖习得的判据来识别主 agent
- *  回合内活动，故这里直接锚引擎侧常量。 */
-const KAP_MAIN_AGENT_ID = 'main';
-
-/** 主 agent 的回合内活动帧（携带引擎 turnId）—— skill 回合没有 prompt id 可对齐，
- *  只能靠「这个 turnId 确实活动过」来证明回合开跑（见 turn.ended 的失配兜底）。 */
-const TURN_ACTIVITY_TYPES = new Set([
-  'turn.step.started',
-  'turn.step.completed',
-  'tool.call.started',
-  'tool.result',
-  'tool.progress',
-  'assistant.delta',
-  'thinking.delta',
-]);
-
-/** 子代理**生命周期**事件（必须走 `onSubagentLifecycle`，不得被子代理流路由吞掉）。
- *  见 `onEvent` 里的派发顺序注释：终态帧携 `agentId`（= 视图键），先经流分支会静默丢。 */
-const SUBAGENT_LIFECYCLE_TYPES = new Set([
-  'subagent.spawned',
-  'subagent.started',
-  'subagent.suspended',
-  'subagent.completed',
-  'subagent.failed',
-  // 引擎的**第三个终态**（events-zod 的 subagentCancelledEventSchema）：漏收会让
-  // 被取消的子代理卡永远停在 in_progress（实测已落 compatAudit unknown-event）。
-  'subagent.cancelled',
-  // 开卡后才拿到的子代理模型（旧版引擎的 spawned/task 不带 model，只有子 agent 自己的 meta 带）。
-  'subagent.model.updated',
-]);
-
-/** 已知且刻意不渲染的 KAP 事件 — 不进兼容审计（不是协议漂移）。 */
-const KNOWN_IGNORED_EVENTS = new Set([
-  'prompt.submitted',
-  'prompt.steered',
-  'turn.step.started',
-  'turn.step.retrying',
-  'turn.step.interrupted',
-  'tool.call.delta',
-  'tool.list.updated',
-  'shell.started',
-  'shell.output',
-  'shell.completed',
-  'session.meta.updated',
-  'event.session.created',
-  'event.session.status_changed',
-  'event.workspace.created',
-  'event.workspace.updated',
-  'event.workspace.deleted',
-  'mcp.server.status',
-  'skill.activated',
-  'plugin_command.activated',
-  'hook.result',
-  'cron.fired',
-  // task.*/background.task.* 是同一后台任务生命周期的 v2 原生/v1 别名两种拼写
-  //（kap-server 对 v1 消费者同时广播）——账本只计 background.task.*（见
-  // onBackgroundTask），v2 原生拼写留在这里忽略，防双计。
-  'task.started',
-  'task.terminated',
-  'warning',
-  // 实测漂移集（2026-10-11→10-16 本机 compat-audit.jsonl 统计，共 91 条 unknown-event）：
-  // 这些名字**不在** kap-server 的 `events-zod` 类型联合里，但 v1 broadcaster 会把
-  // 核心域事件原样透传（`TRANSCRIPT_PROJECTED_EVENT_TYPES` 及其上游的 core 事件面），
-  // 故它们会真实到达 —— 处理集必须以**实测 wire** 收敛，不能只按类型联合推导。
-  // 逐条：均为「本程序无需渲染」的信息面（正文/进度/回执走各自既有通道）。
-  'context.spliced', // 上下文拼接点（工具卡与正文流已各自就位，无需额外渲染）
-  'prompt.started', // 提示开跑（回合起跑由 turn.started 表达）
-  'prompt.queued', // 引擎侧排队（本程序队列是唯一权威，见契约 283/284）
-  'turn.steer', // steer 回声（注入结果由回合继续表达）
-  'task.notified', // 后台任务通知（账本只计 background.task.*，见上「防双计」）
-  'agent.created', // agent 生命周期（子代理卡由 subagent.* 开/收）
-  'agent.disposed', // 同族（上游会发：sessionEventBroadcaster enqueueDurable；本机实测集未观测到，归并处理）
-  'permission.approval.requested', // 仅驱动引擎内部 phase 重算，无客户端载荷
-  'permission.approval.resolved',
-  // 交互结算：推送侧由 interaction ingress 直接出卡；跨宿主 ended 由 interaction
-  // ended 收卡。以下旧事件名只作兜底忽略，2.5 不再发送。
-  'event.approval.resolved',
-  'event.question.answered',
-  // 计划修订快照只有 key/sha/bytes，正文由 plan_review 审批卡承载。
-  'plan.revision',
-]);
-
-/** 单条工具入参 / 工具结果的截断上限（展开区可读即可，全量进消息会撑爆落盘）。 */
-
-/** 待接续结果的兜底保鲜期（作为 pendingTtlMs 交给共享账本，见 `../backgroundLedger`）：
- *  后台任务 terminated 后引擎应自起接续回合认领；超时无人认领（结果注入丢失/
- *  引擎本就不会自起）则清零并广播 timeout —— 防 pending 泄漏让会话永远等不到 drain。 */
-const BG_PENDING_TIMEOUT_MS = 30_000;
-
-/** 引擎「等后台任务」工具调用的 description 形态（线上真实文案）。唯一判定源：
- *  等待卡标题改名（task id → 可读名）与 bgWait 标记共用，避免两处口径漂移。 */
-const BG_WAIT_TITLE_RE = /[Ww]aiting up to [\d.]+\s*s for task (\S+)/;
-
-interface SubagentView {
-  toolCallId: string;
-  title: string;
-  /** 子代理自报模型（spawned 帧的 `model`）—— 子代理用量按模型分账用。 */
-  model?: string;
-  /** 塔 worker 档案名（`content.subagent` 整对象随帧覆盖，补发 model 时须带上以免擦掉）。 */
-  agentType?: string;
-  /** 已因「事件流确证丢失」收过 canceled 帧（`cancelOpenSubagentCards` 的幂等位）。 */
-  cancelled?: boolean;
-  /** 已并入回合统计的逐步 usage 条数 — >0 时终态 cumulative usage 不重复并入（防双计）。 */
-  usageSteps?: number;
-  /** v2：终态 task.usage 已整份入账后，迟到的 step usage 只入 store 不再入账。 */
-  usageTakenByTask?: boolean;
-  /** 子代理自己的过程流（展开后按主对话同款管线渲染）：条目、seq 身份、
-   *  环形窗口、尾沿节流、进度行、结构事件先冲刷 —— 全部收敛在共享件
-   *  `../subagentStream`（同一套组装在 claude / codex / opencode 各写了一遍）。 */
-  stream: SubagentStream;
-}
 
 /** 一次 question 下发的全量子问题 + 已收集答案（按子问题 id 记账）。 */
 interface QuestionFlow {
@@ -336,55 +157,19 @@ export interface KimiKapAdapterOptions {
 }
 
 
-interface ActivePrompt {
-  promptId: string;
-  localTurn: number;
-  /** 引擎侧回合 id（首个 turn.started 时补记）— skill 激活回合无
-   *  prompt id，靠它在 turn.ended 时解挂等待。 */
-  engineTurnId?: number;
-  /** 引擎侧 prompt id（turn.started 帧携带）—— skill 激活的 REST 回包**不回传**
-   *  prompt_id，靠它在 prompt.completed/aborted 上多一条对齐通道。 */
-  enginePromptId?: string;
-  /** 占槽瞬间的「上一个已知引擎回合 id」地板（引擎 turnId 单调递增）。失配兜底
-   *  只认**高于**这个地板的锚点 —— 防上一回合的迟到帧把本回合边界认领走
-   *  （时序上不该发生，但不依赖时序假设更稳）。 */
-  turnFloor?: number;
-  /** 提交回执已返回（prompt POST / skill :activate 已回）。skill 的会话状态兜底
-   *  必须等它为真才能查：回执返回前回合尚未开跑（引擎 activate 等 turn.ready 才
-   *  reply），此刻 `main_turn_active === false` 是「还没开始」而非「已结束」，
-   *  据此解挂会把刚起的回合误判成收尾。 */
-  submitDone?: boolean;
-  resolve: (reason: string) => void;
-}
-
 export class KimiKapAdapter implements EngineAdapter {
   /** KAP 协议层：非图片附件统一走 POST /files 上传 + {type:'file'} 原生
    *  附件块，PDF/Word/Excel 由服务端/模型决定如何消费，客户端不再重复抽文本。 */
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx']);
-  private server: KapServerInfo | undefined;
-  private ws: KimiWireSocket | undefined;
   private readonly fetchImpl: typeof fetch;
-  private readonly openWebSocket: KimiWireSocketFactory;
-  /** v2 wire 选路（kimi-code 2.5.0 基准；旧版本明确 unsupported）。 */
-  private wire?: KapWireProfile;
-  /** 适配器本地逻辑代次：首次取 server.gen，后续 gen/serverId 变化才 ++（任务 key 前缀）。 */
-  private wireGen = -1;
-  private lastMeta?: KapServerMeta;
-  private serverHello?: KapHello;
-  /** 本连接收到 server_hello 的时刻（reset 冷启动 skeleton 的 since 兜底）。 */
-  private attachedAt = 0;
   private readonly transcriptIngress: KapTranscriptIngress;
   private readonly interactionIngress: KapInteractionIngress;
   private readonly subscriptions: KapSubscriptionCoordinator;
   private readonly transcriptCatchup: KapTranscriptCatchup;
-  private transcriptTick: NodeJS.Timeout | undefined;
   private readonly attachments: KapAttachmentAssembler;
-  /** subscribe_v2 重发节流（requestPendingInteractions）。 */
-  private pendingResendAt = 0;
-  /** 終态任务幂等表（有界 1024）；只防重复 settle，不参与 alive/pending 计算。 */
-  private readonly terminalTaskTombstones = new Set<string>();
-  /** wire turn → localTurn（主/子代理同一入口；active 回合不二次分配）。 */
-  private readonly turnBindings = new Map<string, number>();
+  private readonly subagentEvents: KapSubagentEvents;
+  private readonly eventStream: KapEventStream;
+  private readonly wsClient: KapWsClient;
   private sessionId = '';
   private turnId = 0;
   private disposed = false;
@@ -417,151 +202,35 @@ export class KimiKapAdapter implements EngineAdapter {
     onStart: () => log.debug('engine.kimi', 'goal snapshot polling on', { sessionId: this.sessionId, intervalMs: GOAL_POLL_INTERVAL_MS }),
     fetch: async () => {
       const snap = await this.api<Json | null>('GET', `/sessions/${this.sessionId}/goal`).catch(() => undefined);
-      // 拉取失败（server 重启中/会话已清）静默跳过，下个周期重试。
       if (snap) this.emitGoal(snap);
     },
   });
-  /** 引擎自发回合（goal continuation / 压缩 / cron）— 不经 prompt() 发起，
-   *  也要补全 turn 生命周期，否则 UI 状态装死（同 CodexAdapter 的教训）。 */
+  /** 引擎自发回合（goal continuation / 压缩 / cron）— 不经 prompt() 发起。 */
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
   /** 手动 compact 的合成回合（compaction.* 事件无 turn 边界）。 */
   private compactTurn: number | undefined;
-  private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
-  /** 压缩卡的合成 id —— **每次压缩唯一**（见 toolCard.syntheticCardId），按回合键控：
-   *  起跑/完成/取消帧共享同一 id 配对，换回合自动重新取号。
-   *  为什么不能用常量 `kap-compact-turn`：消息折叠只按 toolCallId 认卡（跨回合配对是
-   *  刻意契约）—— 同一会话第二次压缩会把新数据并进第一张旧卡，正文里看不到新卡
-   *  （2026-10-02 claude 撞号事故同型）。
-   *  **按回合键控而非依赖收尾复位**：blocked/cancelled 等分支不保证走复位。 */
-  private compactCardId: { turnId: number; id: string } | undefined;
-  /** 引擎后台任务挂起账本（background.task.* 精确链路）：存活任务数 / 已完成但
-   *  结果接续回合尚未开始的任务数 —— 计数算术、广播快照与兜底保鲜期定时器的
-   *  唯一实现见 `../backgroundLedger`；事件契约与「消停」延迟语义见 types.ts 的
-   *  background.status / turn.ended.backgroundPending。 */
-  private readonly bg = new BackgroundLedger(
-    {
-      emit: (s) => this.emit({ type: 'background.status', ...s }),
-      log: (message, fields) => log.warn('engine.kimi', message, { sessionId: this.sessionId, ...fields }),
-    },
-    // KAP 有「已完成、但结果接续回合尚未开始」这个中间态，且 30s 无人认领兜底（见 BG_PENDING_TIMEOUT_MS）。
-    { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
-  );
-
-  /** 回合用量账（三桶 → 总上行 / calls 逐 step / 上下文水位的唯一实现，见 `../turnUsage`）。 */
-  private readonly turnUsage = new TurnUsageAccumulator();
-  private lastCtx: { used: number; size: number } | undefined;
   private curModel = '';
   private modelCatalog: string[] = [];
   /** `/models` 的权威元数据（展示名/档位/窗口），与 `modelCatalog` 同帧下发。 */
   private catalogEntries: KimiCatalogModel[] = [];
   /** 会话可用 skill 名（斜杠命令拦截用；/name 命中则走 :activate）。 */
   private skillNames = new Set<string>();
-  private mainAgentId: string | undefined;
-  /** 塔成员 Map 由 `towerBackground` 统一维护：spawned / task.started 登记，
-   *  终态减记；alive/pending 仍由 BackgroundLedger 独占。绝不按本地化卡标题计数。 */
-  private readonly towerMembers = new Map<string, boolean>();
-  private readonly towerBackground = new TowerBackground({
-    bg: this.bg,
-    members: this.towerMembers,
-    emitMembers: (running, total) => this.emit({ type: 'tower.members', running, total }),
-    cancel: (agentId) => this.onSubagentLifecycle('subagent.cancelled', { subagentId: agentId }),
-  });
-  /** 在途塔工具的原始工具名（toolCallId → name）。见 `tool.result` 分支的用法：
-   *  结果帧不带 name，但塔看板的失效信号**必须**挂在结果帧上（否则恒滞后一步）。 */
-  private readonly towerToolNames = new Map<string, string>();
   private curSwarm = false;
-  /** 塔模式回声（agent.status.updated.towerMode / status 水合）。
-   *  塔按引擎对话隔离，fork 不继承开启状态；引擎自发退出或复位也必须
-   *  无条件跟随，UI 才不会卡在假开启态。 */
   private curTower = false;
-  /** 活子代理（agentId → 卡视图）— swarm/task 并行进度可视化。 */
-  private readonly subagents = new Map<string, SubagentView>();
-  /** 子代理历史补种（窄 host：view/api/notice/markReady/audit/sessionId）。 */
-  private readonly subagentHistory = new KapSubagentHistory({
-    getView: (agentId) => this.subagents.get(agentId),
-    api: (method, path) => this.api<Json>(method, path),
-    pushNotice: (view, text, level) => view.stream.pushNotice(text, level),
-    markHistoryReady: (agentId) => this.transcriptIngress.markSubagentHistory(agentId, 'ready'),
-    audit: (kind, summary) => this.audit(kind, summary),
-    sessionId: () => this.sessionId,
-  });
-  /** interaction 应答编排（post/notice/audit/resolve 回调注入；同名 private shim 在下方）。 */
-  private readonly interactionResponder = new KapInteractionResponder({
-    session: () => ({ sessionId: this.sessionId }),
-    post: (path, body) => this.api('POST', path, body),
-    notice: (text) => this.emit({ type: 'system.notice', turnId: -1, text }),
-    audit: (kind, summary) => this.audit(kind, summary),
-    resolve: (id, answer) => this.resolveInteraction(id, answer),
-  });
-
-  private wsBackoff = WS_RECONNECT_MIN_MS;
-  private helloTimeouts = 0;
-  /** Cold-session subscribe recovery attempts (bounded, reset on accept). */
-  private subscribeRetries = 0;
-  /** 引擎在别的客户端归档/删除了本会话：终态守卫，防迟到的 idle 事件把
-   *  UI 从「已关闭」拉回「空闲」。 */
-  private terminatedByEngine = false;
   private readonly pendingApprovals = new Set<string>();
   /** plan_review 的本地 optionId → 引擎原始 label（selected_label 回传用）。 */
   private readonly planOptionLabels = new Map<string, Map<string, string>>();
-  /** 待答问题流与子问题卡状态控制器（`QuestionFlowController` + `QuestionRegistry`）：
-   *  一个 question_id 可携 1-4 个子问题，逐问出卡收集，答案最后一次性合并 POST。 */
+  /** 待答问题流与子问题卡状态控制器（`QuestionFlowController` + `QuestionRegistry`）。 */
   private readonly questions = new QuestionFlowController<QuestionFlow>({
     emit: (event) => this.emit(event),
   });
-  /** 已投射为计划面板的 TodoList 工具调用 id — 其 tool.result 不再出卡。 */
-  private readonly planToolCalls = new Set<string>();
-  /** 主 agent 在途的 Agent/AgentSwarm 工具调用 id —— 子代理卡归并判定用。
-   *  前台、非 swarm 成员的 spawned 携 parentToolCallId 直指发起它的工具调用
-   *  （kimi-code 协议 SubagentSpawnedEvent.parentToolCallId，时序上
-   *  tool.call.started → spawned → completed → tool.result），其进度/终态
-   *  直接挂进那张工具卡，不再另开 subagent:<id> 重复卡。tool.result 到达即注销。 */
-  private readonly agentToolCalls = new Set<string>();
-  /** Agent 工具调用 id → display.agent_name（扁平 task 帧补 subagentName 用；
-   *  transcript 线的同名信息来自 agentRefs 的父工具帧，扁平帧只有 parent_tool_call_id）。 */
-  private readonly agentCallNames = new Map<string, string>();
-  /** 扁平 `task` 帧待绑定：parent 工具卡尚未出现时按 taskId 记最新一帧（帧是全量状态），
-   *  卡出现（tool.call.started）时补挂。未知 parent id 绝不先开一张孤儿卡。
-   *  `agentId` 是发起任务的 agent：`task.list` 是 per-agent 全量快照，到达时按它作废
-   *  该 agent 的陈旧缓冲帧，防其在 2s 宽限后被 flush 复活成幽灵。 */
-  private readonly pendingTaskFrames = new Map<string, KapPendingTaskFrame>();
-  /** 后台派发的 Agent 工具调用 id（spawned 携 runInBackground:true 时登记）——
-   *  其 tool.result 文本是「派发回执」（task_id/status: running/next_step…）
-   *  而非执行结果，tool.result 分支改发 receipt 短文案卡。tool.result 到达即注销。 */
-  private readonly bgReceiptToolCalls = new Set<string>();
-  /** NotifyUser 进度更新工具调用 id —— tool.result 是引擎固定回执样板
-   *  （'Update shown to the user.' 等），不是内容：收卡时带状态不带 content，
-   *  保住开卡帧写入的 message 正文（浅合并下 text 会被样板串替换）。 */
-  private readonly notifyToolCalls = new Set<string>();
-  /** 后台任务 id → 可读名（回执 description 段，缺省回退发起卡标题/命令行）：
-   *  后台 bash/agent 派发回执的 task_id 在此配对登记，「Waiting up to Ns for
-   *  task <id>」等待卡据此把裸 id 换成可读名。 */
-  private readonly bgTaskNames = new Map<string, string>();
-  /** 已镜像进 rail 台账（`background.task.upsert`）的任务 id —— 只结算自己造过的
-   *  明细：迟到/重复终态帧不得给从未上报的任务凭空补一条，reset 时同批清空。 */
-  private readonly bgTaskDetailIds = new Set<string>();
-  /** 在途工具调用 id → 开卡标题（tool.result 收获 task_id 配对名用，到达即注销）。 */
-  private readonly pendingToolTitles = new Map<string, string>();
-  /** 工具卡状态控制器（`ToolCardController` + `ToolCardRegistry`）：开卡 upsert（patch）、
-   *  终态 settle 合并（full）—— 终态帧发结构化整卡，从结构上消灭「终态冲掉开卡 diff」事故。 */
+  /** 工具卡状态控制器（`ToolCardController` + `ToolCardRegistry`）。 */
   private readonly toolCards = new ToolCardController({
     emit: (event) => this.emit(event),
     getCwd: () => this.opts.cwd,
     cleanTitle: 'always',
     terminalMode: 'full',
     openMode: 'patch',
-  });
-  /** 全局事件按类型尾部去抖（多适配器会同时收到同一帧）。 */
-  private readonly globalRefresh = new KapRefreshDebouncer({
-    debounceMs: GLOBAL_REFRESH_DEBOUNCE_MS,
-    merge: mergeGlobalPayload,
-    onError: (type, err) =>
-      log.warn('engine.kimi', 'kap global event refresh failed', {
-        sessionId: this.sessionId,
-        type,
-        detail: errorMessage(err),
-      }),
-    isDisposed: () => this.disposed,
   });
   /** 交互卡本地生命周期（收卡/终态清卡/30min 对账）。 */
   private readonly interactionLifecycle = new KapInteractionLifecycle({
@@ -573,10 +242,53 @@ export class KimiKapAdapter implements EngineAdapter {
     audit: (kind, summary) => this.audit(kind, summary),
     resumeWatchdog: () => this.turnWatchdog.resume(),
     busy: () => !!(this.active || this.bgTurn),
-    agentIds: () => ['main', ...this.subagents.keys()],
+    agentIds: () => ['main', ...this.subagentEvents.subagents.keys()],
     sessionId: () => this.sessionId,
     api: (method, path) => this.api<Json>(method, path),
   });
+  /** interaction 应答编排（post/notice/audit/resolve 回调注入；同名 private shim 在下方）。 */
+  private readonly interactionResponder = new KapInteractionResponder({
+    session: () => ({ sessionId: this.sessionId }),
+    post: (path, body) => this.api('POST', path, body),
+    notice: (text) => this.emit({ type: 'system.notice', turnId: -1, text }),
+    audit: (kind, summary) => this.audit(kind, summary),
+    resolve: (id, answer) => this.resolveInteraction(id, answer),
+  });
+
+  // Private test-bridge accessors (preserved for colocated adapter unit tests)
+  private get bg(): BackgroundLedger { return this.subagentEvents.bg; }
+  private get subagents(): Map<string, SubagentView> { return this.subagentEvents.subagents; }
+  private get towerMembers(): Map<string, boolean> { return this.subagentEvents.towerMembers; }
+  private get towerBackground() { return this.subagentEvents.towerBackground; }
+  private get towerToolNames(): Map<string, string> { return this.subagentEvents.towerToolNames; }
+  private get agentToolCalls(): Set<string> { return this.subagentEvents.agentToolCalls; }
+  private get agentCallNames(): Map<string, string> { return this.subagentEvents.agentCallNames; }
+  private get pendingTaskFrames(): Map<string, KapPendingTaskFrame> { return this.subagentEvents.pendingTaskFrames; }
+  private get bgReceiptToolCalls(): Set<string> { return this.subagentEvents.bgReceiptToolCalls; }
+  private get pendingToolTitles(): Map<string, string> { return this.subagentEvents.pendingToolTitles; }
+  private get mainAgentId(): string | undefined { return this.eventStream.mainAgentId; }
+  private set mainAgentId(v: string | undefined) { this.eventStream.mainAgentId = v; }
+  private get lastCtx(): { used: number; size: number } | undefined { return this.eventStream.lastCtx; }
+  private set lastCtx(v: { used: number; size: number } | undefined) { this.eventStream.lastCtx = v; }
+  private get turnUsage() { return this.eventStream.turnUsage; }
+  private get server(): KapServerInfo | undefined { return this.wsClient.server; }
+  private set server(v: KapServerInfo | undefined) { this.wsClient.server = v; }
+  private get ws(): KimiWireSocket | undefined { return this.wsClient.ws; }
+  private set ws(v: KimiWireSocket | undefined) { this.wsClient.ws = v; }
+  private get wire(): KapWireProfile | undefined { return this.wsClient.wire; }
+  private set wire(v: KapWireProfile | undefined) { this.wsClient.wire = v; }
+  private get wireGen(): number { return this.wsClient.wireGen; }
+  private set wireGen(v: number) { this.wsClient.wireGen = v; }
+  private get lastMeta(): KapServerMeta | undefined { return this.wsClient.lastMeta; }
+  private set lastMeta(v: KapServerMeta | undefined) { this.wsClient.lastMeta = v; }
+  private get serverHello(): KapHello | undefined { return this.wsClient.serverHello; }
+  private set serverHello(v: KapHello | undefined) { this.wsClient.serverHello = v; }
+  private get attachedAt(): number { return this.wsClient.attachedAt; }
+  private set attachedAt(v: number) { this.wsClient.attachedAt = v; }
+  private get subscribeRetries(): number { return this.wsClient.subscribeRetries; }
+  private set subscribeRetries(v: number) { this.wsClient.subscribeRetries = v; }
+  private get terminatedByEngine(): boolean { return this.wsClient.terminatedByEngine; }
+  private set terminatedByEngine(v: boolean) { this.wsClient.terminatedByEngine = v; }
 
   constructor(
     private readonly opts: KimiKapAdapterOptions,
@@ -589,7 +301,8 @@ export class KimiKapAdapter implements EngineAdapter {
     // 传输接缝默认取全局实现（生产零改动）；采集/测试需要时才注入。
     // 延迟解析全局 fetch：测试/宿主可能在构造之后才替换 globalThis.fetch（stub 顺序无关）。
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input as Parameters<typeof fetch>[0], init));
-    this.openWebSocket = opts.createWebSocket ?? ((url: string, protocols: string[]) => new WebSocket(url, protocols));
+    const openWebSocket: KimiWireSocketFactory =
+      opts.createWebSocket ?? ((url: string, protocols: string[]) => new WebSocket(url, protocols));
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
       (min) => this.onTurnWatchdogFire(min),
@@ -613,7 +326,7 @@ export class KimiKapAdapter implements EngineAdapter {
       log: leafLog,
       audit,
       notice,
-      requestReplay: () => this.requestPendingInteractions(),
+      requestReplay: () => this.wsClient.requestPendingInteractions(),
       surfaceApproval: (item) => this.surfaceApproval({ ...item }),
       adoptQuestion: (item) => this.adoptQuestion({ ...item }),
       resolveInteraction: (id) => this.resolveInteraction(id),
@@ -676,7 +389,6 @@ export class KimiKapAdapter implements EngineAdapter {
       },
       recoverCold: () => void this.recoverColdSubscription(),
       resync: () => {
-        // 按 agent 精确重建，绝不 resetAll：resync_required 不应清掉其它 agent 的投影。
         const agents = this.transcriptIngress.knownAgents();
         if (agents.length === 0) this.transcriptIngress.resetAll();
         for (const agentId of agents) void this.transcriptCatchup.run(agentId, 'catchup-incomplete');
@@ -684,6 +396,146 @@ export class KimiKapAdapter implements EngineAdapter {
       engineError: (message) => this.emit({ type: 'error', source: 'engine', message }),
       audit: (kind, summary) => this.audit(kind, summary),
     });
+    this.subagentEvents = new KapSubagentEvents(
+      {
+        emitBackgroundStatus: (s) => this.emit({ type: 'background.status', ...s }),
+        emitBackgroundTaskUpsert: (task) => this.emit({ type: 'background.task.upsert', task }),
+        emitBackgroundTaskSettled: (taskId, status) => this.emit({ type: 'background.task.settled', taskId, status }),
+        emitBackgroundTaskReset: () => this.emit({ type: 'background.task.reset' }),
+        emitTowerMembers: (running, total) => this.emit({ type: 'tower.members', running, total }),
+        emitPlanUpdate: (tid, entries) => this.emit({ type: 'plan.update', turnId: tid, entries }),
+        emitCardPatch: (card) => this.emit(card),
+        displayView: (display) => displayView(display),
+        getCwd: () => this.opts.cwd,
+        getSessionId: () => this.sessionId,
+        getTurnId: () => this.turnId,
+        getCurrentTurn: () => this.eventStream.currentTurn(),
+        getWireGen: () => this.wireGen,
+        isDisposed: () => this.disposed,
+        isTerminated: () => this.terminatedByEngine,
+        feedWatchdog: () => this.turnWatchdog.feed(),
+        audit,
+        api: (method, path, body) => this.api<Json>(method, path, body),
+        markSubagentHistoryReady: (agentId) => this.transcriptIngress.markSubagentHistory(agentId, 'ready'),
+        applyTaskFrame: (task, meta) => this.transcriptIngress.applyTaskFrame(task, meta),
+        applyTaskList: (ownerAgentId, entries, rejected) =>
+          this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected),
+        addStepUsage: (u, opts) => this.eventStream.addStepUsage(u, opts),
+      },
+      this.toolCards,
+    );
+    this.eventStream = new KapEventStream(
+      {
+        emit: (event) => this.emit(event),
+        emitGoalUpdate: (goal) => this.emit({ type: 'goal.update', goal }),
+        emitUsageUpdate: (used, size) => this.emit({ type: 'usage.update', used, size }),
+        emitSwarmUpdate: (active) => this.emit({ type: 'swarm.update', active }),
+        emitTowerUpdate: (active) => this.emit({ type: 'tower.update', active }),
+        emitBgTurnEnded: (input) =>
+          this.emit({
+            type: 'turn.ended',
+            turnId: input.turnId,
+            stopReason: 'background',
+            backgroundKind: input.goalActive ? undefined : 'goal-idle',
+            showStats: true,
+            usage: input.usage,
+            durationMs: input.durationMs,
+            backgroundPending: input.backgroundPending,
+          }),
+        emitModels: (current) => this.emitModels(current),
+        syncModeFromEngine: (reported) => this.syncModeFromEngine(reported),
+        requestPendingInteractions: () => this.wsClient.requestPendingInteractions(),
+        displayView: (display) => displayView(display),
+        getCatalogEntries: () => this.catalogEntries,
+        getConfiguredModelId: () => this.opts.modelId,
+        getCurModel: () => this.curModel,
+        setCurModel: (model) => {
+          this.curModel = model;
+        },
+        getCurSwarm: () => this.curSwarm,
+        setCurSwarm: (active) => {
+          this.curSwarm = active;
+        },
+        getCurTower: () => this.curTower,
+        setCurTower: (active) => {
+          this.curTower = active;
+        },
+        getTurnId: () => this.turnId,
+        incrementTurnId: () => ++this.turnId,
+        setTurnIdIfGreater: (n) => {
+          if (n > this.turnId) this.turnId = n;
+        },
+        getActive: () => this.active,
+        getBgTurn: () => this.bgTurn,
+        setBgTurn: (turn) => {
+          if (turn) this.bgTurn = { engineTurnId: turn.engineTurnId, localTurn: turn.localTurn };
+          else this.bgTurn = undefined;
+        },
+        getCompactTurn: () => this.compactTurn,
+        setCompactTurn: (turn) => {
+          this.compactTurn = turn;
+        },
+        getLastMainEngineTurnId: () => this.lastMainEngineTurnId,
+        setLastMainEngineTurnId: (id) => {
+          this.lastMainEngineTurnId = id;
+        },
+        getLastGoalStatus: () => this.lastGoalStatus,
+        setLastGoalStatus: (status) => {
+          this.lastGoalStatus = status;
+        },
+        syncGoalPoll: (status) => this.syncGoalPoll(status),
+        stopGoalPoll: () => this.stopGoalPoll(),
+        isTerminated: () => this.terminatedByEngine,
+        holdTool: (id) => this.turnWatchdog.holdTool(id),
+        releaseTool: (id) => this.turnWatchdog.releaseTool(id),
+        refreshStatus: () => void this.refreshStatus().catch(() => undefined),
+      },
+      this.toolCards,
+      this.subagentEvents,
+    );
+    this.wsClient = new KapWsClient(
+      {
+        emit: (event) => this.emit(event),
+        audit,
+        getServerHost: () => this.opts.host,
+        getSessionId: () => this.sessionId,
+        isDisposed: () => this.disposed,
+        api: (method, path, body) => this.api<Json>(method, path, body),
+        feedWatchdog: () => this.turnWatchdog.feed(),
+        onAck: (payload, id, code) => this.subscriptions.onAck(payload, id, code),
+        resetSubscriptions: () => this.subscriptions.reset(),
+        sendSubscriptions: (ws) => this.subscriptions.send(ws),
+        onInteractionFrame: (msg) => this.interactionIngress.onFrame(msg),
+        onTranscriptReset: (msg) => this.transcriptIngress.onReset(msg),
+        onTranscriptOps: (msg) => this.transcriptIngress.onOps(msg),
+        onTaskFrame: (msg) => this.subagentEvents.onTaskFrame(msg),
+        onTaskListFrame: (msg) => this.subagentEvents.onTaskListFrame(msg),
+        onWorkChanged: (p) => this.onEvent('event.session.work_changed', p),
+        onUsageFrame: (frame) => this.syncUsageContext({ source: 'usage-frame', frame }),
+        onSessionTerminated: (archived) => this.onSessionTerminatedByEngine(archived),
+        onGenerationChanged: () => {
+          this.transcriptIngress.resetAll();
+          this.interactionIngress.resetAll();
+          this.questions.clear();
+          this.subagentEvents.drainLedgerForGeneration();
+          this.subagentEvents.cancelOpenSubagentCards();
+          this.subagentEvents.pendingTaskFrames.clear();
+          this.subagentEvents.agentCallNames.clear();
+        },
+        onWsClosed: () => {
+          this.subagentEvents.bg.suspendPendingTtl();
+        },
+        refreshCatalog: (force) => this.refreshCatalog(force),
+        refreshSkills: () => this.refreshSkills(),
+        refreshStatus: () => this.refreshStatus(),
+        reconcileActivePrompt: () => this.reconcileActivePrompt(),
+        getCurModel: () => this.curModel,
+        getCatalogEntries: () => this.catalogEntries,
+        emitModels: (current) => this.emitModels(current),
+      },
+      openWebSocket,
+      this.transcriptIngress,
+    );
     // 周期 tick：750ms 延迟配对 / 2s lost task / reset 2s 差分收尾都靠它（B-1/B7）。
     this.startTranscriptTick();
   }
@@ -846,23 +698,14 @@ export class KimiKapAdapter implements EngineAdapter {
     // 销毁后不再有任何出口能收卡：未答问题必须在最外层显式结清（不悬空），
     // 已答卡按答案结算（答案不因 dispose 丢失）。
     this.questions.settleOpen('dispose');
-    this.stopTranscriptTick();
+    this.wsClient.stopTranscriptTick();
     this.subscriptions.dispose();
     this.interactionIngress.dispose();
     this.transcriptIngress.dispose();
     // 全局事件去抖定时器不随 adapter 存活 —— 销毁即清，防回调打到已销毁会话。
-    this.globalRefresh.clear();
-    // 停表但不动计数（销毁期不广播：重连握手会走 rollback 归零重建并广播）。
-    this.bg.suspendPendingTtl();
+    this.wsClient.clearGlobalRefresh();
     this.stopGoalPoll();
-    for (const view of this.subagents.values()) view.stream.cancel();
-    this.subagents.clear();
-    this.agentToolCalls.clear();
-    this.agentCallNames.clear();
-    this.pendingTaskFrames.clear();
-    this.bgReceiptToolCalls.clear();
-    this.bgTaskNames.clear();
-    this.pendingToolTitles.clear();
+    this.subagentEvents.disposeCleanup();
     // 契约 202「禁止半迁移」：清空本实例的工具卡状态机（KAP 协议 diff/command 结构数据）。
     this.toolCards.clear();
     if (this.active) {
@@ -884,50 +727,23 @@ export class KimiKapAdapter implements EngineAdapter {
       this.active = undefined;
     }
     this.turnWatchdog.disarm();
-    const ws = this.ws;
-    this.ws = undefined;
-    try {
-      ws?.close();
-    } catch {
-      /* already closed */
-    }
+    this.wsClient.closeSocket();
   }
 
   // ------------------------------------------------------------- actions
 
   /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与 `turn.ended` 的
-   *  UsageInfo **同源构造**（同一份 `TurnUsageAccumulator`，不再是两处手写对齐）。
-   *  KAP 的 error 路径 turn.ended 不带 usage，本快照是该引擎唯一的兜底数据源。
-   *  纯只读；零累计返回 null。 */
+   *  UsageInfo **同源构造**（同一份 `TurnUsageAccumulator`）。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    this.syncUsageContext();
-    return this.turnUsage.snapshot();
+    return this.eventStream.snapshotInFlightUsage();
   }
 
-  /** 上下文水位同步进回合账。`lastCtx` 在事件流里独立更新，故每个出口前同步一次
-   *  （`contextUsed` 只存不参与算术，漏同步只影响这一栏的时效，不影响 token 账）。 */
   private syncUsageContext(input?: KapContextUpdateInput): void {
-    const d = resolveKapContextUpdate(input, this.mainAgentId, this.lastCtx, this.catalogEntries, this.curModel || this.opts.modelId);
-    if (d.nextCtx) this.lastCtx = d.nextCtx;
-    if (d.emit) this.emit({ type: 'usage.update', used: d.emit.used, size: d.emit.size });
-    this.turnUsage.setContext({ used: this.lastCtx?.used ? this.lastCtx.used : undefined, max: this.lastCtx?.size });
+    this.eventStream.syncUsageContext(input);
   }
 
-  /** `turn.step.completed` 的 usage 进账 —— 主 agent 与子代理**同一套**三桶映射
-   *  （此前是三份手写拷贝）。KAP 的输入三桶互斥：billed 总上行 = `inputOther +
-   *  inputCacheRead + inputCacheCreation`，而 `cachedInputTokens` 子集只含
-   *  cacheRead（cacheCreation 是写入不是命中）。 */
   private addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }): void {
-    if (!u) return;
-    this.turnUsage.addRaw(
-      {
-        input: Number(u.inputOther ?? 0),
-        cacheRead: Number(u.inputCacheRead ?? 0),
-        cacheWrite: Number(u.inputCacheCreation ?? 0),
-        output: Number(u.output ?? 0),
-      },
-      opts,
-    );
+    this.eventStream.addStepUsage(u, opts);
   }
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
@@ -1434,16 +1250,7 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private emitGoal(raw: Json | null | undefined): void {
-    if (!raw) {
-      this.lastGoalStatus = undefined;
-      this.stopGoalPoll();
-      this.emit({ type: 'goal.update', goal: null });
-      return;
-    }
-    const goal = mapGoalInfo(raw);
-    this.lastGoalStatus = goal.status;
-    this.syncGoalPoll(goal.status);
-    this.emit({ type: 'goal.update', goal });
+    this.eventStream.emitGoal(raw);
   }
 
   private stopGoalPoll(): void {
@@ -1657,112 +1464,12 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   /** meta 探测 + 两轴选路；返回是否发生逻辑换代（gen/serverId 变化）。 */
-  private async refreshWireProfile(server: KapServerInfo, reason: 'start' | 'reconnect'): Promise<boolean> {
-    const prevGen = this.wireGen;
-    const prevServerId = this.lastMeta?.serverId;
-    const prevStartedAt = this.lastMeta?.startedAt;
-    let meta: KapServerMeta | undefined;
-    try {
-      meta = await this.opts.host.fetchServerMeta(reason === 'reconnect');
-    } catch {
-      meta = undefined;
-    }
-    // 失败探测不得覆盖上一次成功身份（serverId/startedAt 是换代判据）。
-    if (meta !== undefined && meta.failure === undefined) this.lastMeta = meta;
-    this.wireGen = nextWireGen({
-      wireGen: this.wireGen,
-      serverGen: server.gen,
-      prevServerId,
-      metaServerId: meta?.failure === undefined ? meta?.serverId : undefined,
-      prevStartedAt,
-      metaStartedAt: meta?.failure === undefined ? meta?.startedAt : undefined,
-    });
-    const changed = prevGen >= 0 && this.wireGen !== prevGen;
-    this.wire = selectKapWire({
-      meta: this.lastMeta,
-      hello: this.serverHello,
-      gen: this.wireGen,
-    });
-    if (this.wire.transport === 'unsupported') {
-      throw new Error(
-        L(
-          `Kimi Code 版本过低（当前 ${this.wire.serverVersion ?? '未知'}，最低要求 ${KAP_MIN_VERSION}），请升级 kimi-code 后重试`,
-          `Kimi Code is too old (current ${this.wire.serverVersion ?? 'unknown'}, minimum ${KAP_MIN_VERSION}); upgrade kimi-code and retry`,
-        ),
-      );
-    }
-    log.info('engine.kimi', 'kap wire profile', {
-      sessionId: this.sessionId,
-      reason,
-      gen: this.wireGen,
-      transport: this.wire.transport,
-      events: this.wire.events,
-      interaction: this.wire.interaction,
-      version: this.wire.serverVersion,
-    });
-    return changed;
+  private refreshWireProfile(server: KapServerInfo, reason: 'start' | 'reconnect'): Promise<boolean> {
+    return this.wsClient.refreshWireProfile(server, reason);
   }
 
   private onServerHello(msg: Json): void {
-    this.serverHello = parseServerHello(msg);
-    this.attachedAt = Date.now();
-    this.wire = selectKapWire({
-      meta: this.lastMeta,
-      hello: this.serverHello,
-      gen: this.wireGen,
-    });
-    if (this.ws?.readyState === WebSocket.OPEN) this.sendSubscription(this.ws);
-  }
-
-  private sendSubscription(ws: KimiWireSocket): void {
-    this.subscriptions.send(ws);
-  }
-
-  private onInteractionFrame(msg: KapInteractionFrame): void {
-    if (this.wire) {
-      const evidence = {
-        type: String(msg.type ?? ''),
-        session_id: msg.session_id == null ? undefined : String(msg.session_id),
-        kind: msg.kind == null ? undefined : String(msg.kind),
-      };
-      const next = applyInboundEvidence(this.wire, evidence);
-      if (next !== this.wire) {
-        if (this.wire.interaction === undefined) this.audit('wire-mismatch', { kind: 'interaction' });
-        this.wire = next;
-      }
-    }
-    // 出卡/收卡都走 deps 回调（surfaceApproval/adoptQuestion/resolveInteraction），
-    // 与 ingress 的返回值通道二选一，避免同 id 重复处理。
-    this.interactionIngress.onFrame(msg);
-  }
-
-  private onTranscriptFrame(
-    msg: (TranscriptResetFrame | TranscriptOpsFrame) & Json,
-  ): void {
-    if (this.wire) {
-      const evidence = { type: String(msg.type ?? ''), session_id: msg.session_id == null ? undefined : String(msg.session_id) };
-      const next = applyInboundEvidence(this.wire, evidence);
-      if (next !== this.wire) this.wire = next;
-    }
-    if (msg.type === 'transcript.reset') {
-      this.transcriptIngress.onReset(msg);
-      return;
-    }
-    if (msg.type !== 'transcript.ops') return;
-    this.turnWatchdog.feed();
-    this.transcriptIngress.onOps(msg);
-  }
-
-  /** v2 无 seq 会话控制帧：work_changed/session.meta.updated/usage 喂看门狗，归档/删除终止。 */
-  private onV2SessionEvent(type: string, p: Json, frame?: Json): void {
-    if (type === 'event.session.archived' || type === 'event.session.deleted') {
-      this.onSessionTerminatedByEngine(type === 'event.session.archived');
-      return;
-    }
-    this.turnWatchdog.feed();
-    if (type === 'usage') this.syncUsageContext({ source: 'usage-frame', frame: frame ?? p });
-    else if (type === 'event.session.work_changed') this.onEvent(type, p);
-    else if (type === 'session.meta.updated') void this.refreshStatus().catch(() => undefined);
+    this.wsClient.onServerHello(msg);
   }
 
   private respondApproval(
@@ -1796,9 +1503,7 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private requestPendingInteractions(): void {
-    if (Date.now() - this.pendingResendAt < 1_000) return;
-    this.pendingResendAt = Date.now();
-    if (this.wire?.transport === 'v2' && this.ws?.readyState === WebSocket.OPEN) this.sendSubscription(this.ws);
+    this.wsClient.requestPendingInteractions();
   }
 
   /** 30min 对账（实现见 kapInteractionResponder.reconcile）。 */
@@ -1807,32 +1512,22 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private startTranscriptTick(): void {
-    if (this.transcriptTick !== undefined) return;
-    this.transcriptTick = setInterval(() => this.transcriptIngress.onTick(Date.now()), 250);
-    this.transcriptTick.unref?.();
+    this.wsClient.startTranscriptTick();
   }
 
   private stopTranscriptTick(): void {
-    if (this.transcriptTick === undefined) return;
-    clearInterval(this.transcriptTick);
-    this.transcriptTick = undefined;
+    this.wsClient.stopTranscriptTick();
   }
 
   private drainLedgerForGeneration(): void {
-    // 换代重建必须用 rollback（reset），不能用 drain（timeout）：旧代任务不该播完成公告。
-    this.bg.rollback();
-    // 契约 506：明细台账与计数同生同灭；换代时 rail 不得留下旧明细。
-    this.resetBackgroundTaskDetails();
-    this.towerBackground.resetGeneration();
-    this.terminalTaskTombstones.clear();
-    this.turnBindings.clear();
+    this.subagentEvents.drainLedgerForGeneration();
   }
 
   private bindTranscriptTurn(agentId: string, wireTurnId: string, triggerPromptId?: string): number {
     const decision = decideTranscriptTurnBinding({
       active: this.active,
       isMainAgent: agentId === KAP_MAIN_AGENT_ID,
-      bindings: this.turnBindings,
+      bindings: this.subagentEvents.turnBindings,
       nextTurnId: this.turnId,
       agentId,
       wireTurnId,
@@ -1842,217 +1537,21 @@ export class KimiKapAdapter implements EngineAdapter {
     if (decision.activePatch && this.active) Object.assign(this.active, decision.activePatch);
     if (decision.binding) {
       this.turnId = decision.binding.nextTurnId;
-      this.turnBindings.set(decision.binding.key, decision.binding.localTurn);
+      this.subagentEvents.turnBindings.set(decision.binding.key, decision.binding.localTurn);
     }
     return decision.localTurn;
   }
 
   /** 子代理首次开卡的历史补种（REST 单页；live 由 ingress 有界缓冲按序回放）。 */
-  private seedSubagentHistory(agentId: string): Promise<void> {
-    return this.subagentHistory.seed(agentId);
-  }
 
   // ------------------------------------------------------------ WS stream
 
   private connectWs(): Promise<void> {
-    const info = this.requireServer();
-    return new Promise<void>((resolve, reject) => {
-      const ws = this.openWebSocket(`${info.origin.replace(/^http/, 'ws')}/api/v1/ws`, [
-        `kimi-code.bearer.${info.token}`,
-      ]);
-      this.ws = ws;
-      let settled = false;
-      let helloTimer: NodeJS.Timeout | undefined;
-      const finish = (err?: Error): void => {
-        if (settled) return;
-        settled = true;
-        if (helloTimer !== undefined) clearTimeout(helloTimer);
-        if (err) reject(err);
-        else resolve();
-      };
-
-      ws.on('open', () => {
-        // 只发 client_hello；订阅必须等 server_hello 选路完成（§3.4）。
-        ws.send(JSON.stringify({ type: 'client_hello', id: randomUUID(), payload: { client_id: randomUUID() } }));
-        this.wsBackoff = WS_RECONNECT_MIN_MS;
-        this.subscribeRetries = 0;
-        this.subscriptions.reset();
-        helloTimer = setTimeout(() => {
-          if (settled || this.ws !== ws) return;
-          this.helloTimeouts += 1;
-          log.warn('engine.kimi', 'kap server_hello timeout', {
-            sessionId: this.sessionId,
-            count: this.helloTimeouts,
-          });
-          compatAudit.record('kimi', 'protocol-mismatch', 'kap server_hello timeout');
-          try {
-            ws.close();
-          } catch {
-            /* already closed */
-          }
-          if (this.ws === ws) this.ws = undefined;
-          this.scheduleReconnect();
-          if (this.helloTimeouts >= 2) {
-            this.emit({
-              type: 'system.notice',
-              turnId: -1,
-              text: L('引擎握手超时，未收到 server_hello', 'Engine handshake timed out — no server_hello received'),
-            });
-            finish(new Error('KAP server_hello timeout'));
-          } else {
-            finish();
-          }
-        }, KAP_HELLO_TIMEOUT_MS);
-      });
-      ws.on('message', (raw) => {
-        if (this.ws !== ws || this.disposed) return;
-        try {
-          const msg = JSON.parse(String(raw)) as Json;
-          this.onWsMessage(msg);
-          if (String(msg.type) === 'server_hello') {
-            this.helloTimeouts = 0;
-            if (this.wire?.transport === 'unsupported') {
-              finish(
-                new Error(
-                  L(
-                    `Kimi Code 版本过低（2.4 及以下 legacy server），最低要求 ${KAP_MIN_VERSION}，请升级 kimi-code 后重试`,
-                    `Kimi Code is too old (2.4 or older legacy server); minimum ${KAP_MIN_VERSION} — upgrade kimi-code and retry`,
-                  ),
-                ),
-              );
-              return;
-            }
-            finish();
-          }
-        } catch (err) {
-          compatAudit.record('kimi', 'parse-error', 'kap ws message', errorMessage(err));
-        }
-      });
-      ws.on('error', (err) => {
-        finish(new Error(`KAP WebSocket 连接失败: ${err.message}`));
-      });
-      ws.on('close', () => {
-        if (this.ws !== ws) return;
-        // close-before-hello：必须 settle 原始 connectWs Promise，否则 start() 永久挂起。
-        if (!settled) finish(new Error('KAP server_hello closed before handshake'));
-        this.ws = undefined;
-        this.subscriptions.reset();
-        // 断连期间停表但不动计数；重连后由 ack/transcript 重新对齐。
-        this.bg.suspendPendingTtl();
-        if (!this.disposed) {
-          log.warn('engine.kimi', 'kap ws closed, scheduling reconnect', { sessionId: this.sessionId, backoffMs: this.wsBackoff });
-          this.scheduleReconnect();
-        }
-      });
-    });
+    return this.wsClient.connectWs();
   }
 
-  /** 断线重连：指数退避 + 游标续订；server 换代（端口漂移）时经 host 重定位。 */
-  private scheduleReconnect(): void {
-    const delay = this.wsBackoff;
-    this.wsBackoff = Math.min(this.wsBackoff * 2, WS_RECONNECT_MAX_MS);
-    setTimeout(() => {
-      if (this.disposed || this.ws) return;
-      void this.opts.host
-        .ensure()
-        .then(async (server) => {
-          this.server = server;
-          const changed = await this.refreshWireProfile(server, 'reconnect');
-          if (changed) {
-            this.transcriptIngress.resetAll();
-            this.interactionIngress.resetAll();
-            // 旧代提问卡 id 与状态随换代作废（resetAll 已先经 cancelAll 收卡，
-            // 这里丢掉 settled 账，防新代同 id 复用到旧答案）。
-            this.questions.clear();
-            this.drainLedgerForGeneration();
-            this.cancelOpenSubagentCards();
-            // 旧代的 task/工具 id 不再有事件能认领：待绑定帧与 display 名一并作废。
-            this.pendingTaskFrames.clear();
-            this.agentCallNames.clear();
-          }
-          await this.connectWs();
-        })
-        .then(async () => {
-          log.info('engine.kimi', 'kap ws reconnected', { sessionId: this.sessionId });
-          // 断线窗口可能跨 server 换代/CLI 升级：先强制刷目录，再让
-          // refreshStatus 的 models.update 带新 catalogEntries。
-          await this.refreshCatalog(true).catch(() => undefined);
-          void this.refreshStatus().catch(() => undefined);
-          void this.reconcileActivePrompt().catch(() => undefined);
-        })
-        .catch(() => {
-          if (this.wire?.transport === 'unsupported') {
-            this.emit({
-              type: 'error',
-              source: 'engine',
-              message: L(
-                `Kimi Code 版本过低，最低要求 ${KAP_MIN_VERSION}，请升级 kimi-code 后重试`,
-                `Kimi Code is too old; minimum ${KAP_MIN_VERSION} — upgrade kimi-code and retry`,
-              ),
-            });
-            return;
-          }
-          this.scheduleReconnect();
-        });
-    }, delay);
-  }
-
-  /** 收掉所有仍开着的子代理卡（事件流确证回不来时的收敛唯一出口，形态照抄 claude 的
-   *  `cancelOpenSubagentCards`）：先 `close()` 兑现尾条，再发 `canceled` 并翻回
-   *  `background:false`。**刻意不删视图** —— 迟到的终态帧若真到了，仍能把它收成
-   *  completed + 摘要（覆盖 canceled 是无害的、且信息更全）。 */
-  private cancelOpenSubagentCards(): void {
-    for (const [, view] of this.subagents) {
-      // 已收过 canceled 的视图不再重发（重试耗尽这条路径可能多次进入 —— 重复帧无意义，
-      // 对抗评审次4）。
-      if (view.cancelled) continue;
-      view.cancelled = true;
-      view.stream.close();
-      // 终态经 registry 合并后发结构化整卡：开卡时的子代理 content/locations 不会丢。
-      this.toolCards.emitSettle({
-        turnId: this.turnId,
-        toolCallId: view.toolCallId,
-        status: 'canceled',
-        content: buildToolContent({
-          background: false,
-          text: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
-        }),
-      });
-    }
-  }
-
-  private async recoverColdSubscription(): Promise<void> {
-    if (this.disposed || !this.ws) return;
-    // 2.5 不 GET /prompts：not_found 只做冷会话探测（archived/deleted/临时）。
-    if (this.subscribeRetries >= 2) {
-      // 两次重试仍 not_found：必须给用户明确结果，绝不静默停在空闲会话。
-      this.audit('v2-session-not-found', { id: this.sessionId, count: this.subscribeRetries });
-      this.emit({
-        type: 'error',
-        source: 'engine',
-        message: L(
-          'Kimi 会话不存在或已失效（重试后仍无法订阅），请重载或新建会话',
-          'Kimi session is missing or invalid (subscription still failed after retries); reload or create a new session',
-        ),
-      });
-      this.cancelOpenSubagentCards();
-      this.onSessionTerminatedByEngine(false);
-      return;
-    }
-    this.subscribeRetries++;
-    try {
-      const sess = await this.api<Json>('GET', `/sessions/${this.sessionId}`);
-      if (sess.archived === true || sess.is_archived === true) {
-        this.onSessionTerminatedByEngine(true);
-        return;
-      }
-    } catch (err) {
-      log.warn('engine.kimi', 'kap cold-session probe failed', { sessionId: this.sessionId, error: errorMessage(err) });
-      return;
-    }
-    const v2ws = this.ws;
-    if (!v2ws || v2ws.readyState !== WebSocket.OPEN) return;
-    this.sendSubscription(v2ws);
+  private recoverColdSubscription(): Promise<void> {
+    return this.wsClient.recoverColdSubscription();
   }
 
   private async reconcileActivePrompt(): Promise<void> {
@@ -2091,154 +1590,7 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private onWsMessage(msg: Json): void {
-    if (this.disposed || this.terminatedByEngine) return;
-    const type = String(msg.type ?? '');
-    const payload = (msg.payload ?? {}) as Json;
-    // 握手最先：hello 决定选路与订阅（§3.4）。
-    if (type === 'server_hello') {
-      this.onServerHello(msg);
-      return;
-    }
-    // interaction 是扁平帧（无 seq/payload），必须先于子代理事件路由。
-    if (isInteractionFrame(msg)) {
-      this.onInteractionFrame(msg);
-      return;
-    }
-    if (isTranscriptFrame(msg)) {
-      this.onTranscriptFrame(msg);
-      return;
-    }
-    // 2.5 的扁平 task 实体帧（无 seq/payload 包装）：子代理模型 / 终态 / 过程流关联。
-    // transcript 线没有 task.upsert（实测 wire 全是 task 帧），漏接会让子代理卡
-    // 只有 agentType/taskPrompt，模型与 agent-0 过程流全部悬空。
-    if (type === 'task') {
-      this.onTaskFrame(msg);
-      return;
-    }
-    // `task.list`：某 agent 当前**未终态任务全量**（语义 replaces the client list）。
-    // 2.5 的 reset 快照没有 tasks 键、task 帧不重放 —— 这是冷启动 / 重连 / 热重启
-    // **唯一**的任务种子；漏接会让后台任务在 rail/账本里整段消失。
-    if (type === 'task.list') {
-      this.onTaskListFrame(msg);
-      return;
-    }
-    // __global__ 是独立 journal：只做目录/配置/插件/归档刷新，不喂看门狗。
-    if (msg.session_id === KAP_GLOBAL_SESSION_ID) {
-      this.onGlobalEvent(type, payload);
-      return;
-    }
-    // ack/ping 是连接控制面，必须先于 seq 闸门（2.5.x 若给控制帧加 seq 也不能吞）。
-    if (type === 'ack') {
-      this.subscriptions.onAck(payload, String(msg.id ?? ''), typeof msg.code === 'number' ? msg.code : undefined);
-      return;
-    }
-    if (type === 'ping') {
-      this.ws?.send(JSON.stringify({ type: 'pong', payload }));
-      return;
-    }
-    // v2 会话控制帧（无顶层 seq）；reset 不喂看门狗。
-    if (msg.session_id === this.sessionId) this.onV2SessionEvent(type, payload, msg);
-  }
-
-  /** 全局事件（session_id === '__global__'）：目录/配置/插件/归档删除。
-   *  不触碰会话看门狗、后台账本或 active/bgTurn 槽位
-   *  （归档/删除终态是唯一例外：必须解挂在途回合）。 */
-  private onGlobalEvent(type: string, p: Json): void {
-    if (this.disposed || this.terminatedByEngine) return;
-    switch (type) {
-      case 'event.model_catalog.changed': {
-        this.scheduleGlobalRefresh(type, p, async (payload) => {
-          const prevModel = this.curModel;
-          await this.refreshCatalog(true).catch(() => undefined);
-          if (!this.curModel) await this.refreshStatus();
-          else this.emitModels(this.curModel);
-          // retired_default：引擎已把会话模型迁走或仅公告退役。刷新 status 读
-          // 引擎真值，再按「当前模型是否仍是 from」区分文案；绝不自动 setModel。
-          const retired = asRecord(payload.retired_default);
-          const from = typeof retired?.from === 'string' ? retired.from : '';
-          if (from) {
-            // retired_default 存在时读一次引擎真值：引擎可能已把会话迁到 to，
-            // 也可能仍停在 from（不自动 setModel）。
-            await this.refreshStatus().catch(() => undefined);
-            const to = typeof retired?.to === 'string' ? retired.to : '';
-            const toLabel = this.catalogEntries.find((e) => e.model === to)?.displayName ?? to;
-            const fromLabel =
-              typeof retired?.from_display_name === 'string' && retired.from_display_name
-                ? retired.from_display_name
-                : from;
-            if (prevModel !== from && this.curModel !== from) return;
-            const followed = this.curModel !== from;
-            this.emit({
-              type: 'system.notice',
-              turnId: -1,
-              text: followed
-                ? L(
-                    `模型 ${fromLabel}（${from}）已退役，当前会话已使用 ${toLabel}`,
-                    `Model ${fromLabel} (${from}) is retired — this session now uses ${toLabel}`,
-                  )
-                : L(
-                    `当前模型 ${fromLabel}（${from}）将退役，建议迁移到 ${toLabel}`,
-                    `Current model ${fromLabel} (${from}) is retiring — migrate to ${toLabel}`,
-                  ),
-            });
-          }
-        });
-        return;
-      }
-      case 'event.config.changed': {
-        this.scheduleGlobalRefresh(type, p, async (payload) => {
-          const fields = Array.isArray(payload.changedFields)
-            ? payload.changedFields.map(String)
-            : [];
-          // refreshStatus 会带旧 catalogEntries 发 models.update —— 模型/供应商
-          // 变更必须先强制刷新目录，否则选择器停留在旧档位。
-          if (fields.includes('models') || fields.includes('providers')) {
-            await this.refreshCatalog(true).catch(() => undefined);
-          }
-          // skill 配置域变更不会走 event.plugin.changed（插件安装才有），
-          // 这里补一次技能目录刷新，否则斜杠菜单停留在旧清单。
-          if (fields.some((f) => f === 'extraSkillDirs' || f === 'mergeAllAvailableSkills' || f === 'skills')) {
-            await this.refreshSkills().catch(() => undefined);
-          }
-          await this.refreshStatus();
-        });
-        return;
-      }
-      case 'event.plugin.changed': {
-        this.scheduleGlobalRefresh(type, p, async () => {
-          await this.refreshSkills();
-        });
-        return;
-      }
-      case 'event.session.archived':
-      case 'event.session.deleted': {
-        // payload.sessionId 是 dispatchGlobal 运行时注入的 camelCase 目标会话；
-        // 信封 session_id 恒为 '__global__'。缺字段 = 不匹配（fail closed）。
-        const target = p.sessionId ?? p.session_id;
-        if (target == null || String(target) !== this.sessionId) return;
-        this.onSessionTerminatedByEngine(type === 'event.session.archived');
-        return;
-      }
-      // 明确无客户端动作的全局类型：不进 unknown-event 审计。
-      case 'event.workspace.created':
-      case 'event.workspace.updated':
-      case 'event.workspace.deleted':
-      case 'event.capability.changed':
-      case 'event.config.warning':
-      case 'event.di.unit_changed':
-        return;
-      default:
-        compatAudit.record('kimi', 'unknown-event', `kap-global:${type}`, { kind: type } satisfies KapAuditSummary);
-    }
-  }
-
-  /** 全局事件尾部去抖（1s，按类型合并 payload；实现见 kapCommon.KapRefreshDebouncer）。 */
-  private scheduleGlobalRefresh(
-    type: string,
-    payload: Json,
-    run: (payload: Json) => Promise<void>,
-  ): void {
-    this.globalRefresh.schedule(type, payload, run);
+    this.wsClient.onWsMessage(msg);
   }
 
   /** 引擎侧归档/删除本会话：终态守卫 + 解挂在途等待（防 prompt 悬挂）。 */
@@ -2248,36 +1600,16 @@ export class KimiKapAdapter implements EngineAdapter {
     this.stopTranscriptTick();
     this.subscriptions.reset();
     // 终态后不再执行任何目录/配置/插件刷新（定时器可能仍在途）。
-    this.globalRefresh.clear();
+    this.wsClient.clearGlobalRefresh();
     this.turnWatchdog.disarm();
     this.stopGoalPoll();
     this.interactionIngress.resetAll();
     this.transcriptIngress.resetAll();
     // 契约 202「禁止半迁移」：清空本实例的工具卡状态机（KAP 协议 diff/command 结构数据）。
     this.toolCards.clear();
-    // 终态后不再有事件能收卡/消解交互：主动收掉子代理卡、审批/提问卡与 GoalBar，
-    // 否则 UI 会留下永远转圈的子代理卡和可点击但必然失败的审批卡。
     this.cancelAllInteractions();
-    this.cancelOpenSubagentCards();
-    this.subagents.clear();
-    this.agentToolCalls.clear();
-    this.agentCallNames.clear();
-    this.pendingTaskFrames.clear();
-    this.bgReceiptToolCalls.clear();
-    this.bgTaskNames.clear();
-    this.pendingToolTitles.clear();
-    this.planToolCalls.clear();
-    this.notifyToolCalls.clear();
-    // 后台台账/塔/swarm 都是会话级状态：终态后没有事件能结算它们，必须清零，
-    // 否则 prompt 收尾会带 backgroundPending:true 让 SessionManager 永久延迟完成，
-    // 且塔/群开关会以「仍开启」的假状态留在 UI。
-    this.towerBackground.reset();
-    // 引擎侧归档/删除：此后没有任何事件能结算账本。不在这里归零 → alive 永久 >0，
-    // 输入框常亮「后台任务运行中」且 canSuspendAdapter 永远为假（SessionManager）。
-    // rollback 发 background.status{reset}（该动词不具备发 terminated 的能力，不会
-    // 假报喜）；resetBackgroundTaskDetails 发 background.task.reset（契约 506 同源同灭）。
-    this.bg.rollback();
-    this.resetBackgroundTaskDetails();
+    this.subagentEvents.terminateCleanup();
+    this.eventStream.clearOnTerminate();
     if (this.curSwarm) {
       this.curSwarm = false;
       this.emit({ type: 'swarm.update', active: false });
@@ -2335,1078 +1667,20 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private onEvent(type: string, p: Json): void {
-    // 会话已被引擎侧归档/删除：迟到事件不再驱动任何 UI/回合状态。
-    if (this.terminatedByEngine) return;
-    // v2 新增内部词汇：只在既有 onEvent 物化，绝不新增 EngineEvent 类型。
-    if (type === 'turn.retry' || type === 'permission.resolved') {
-      const event = buildKapInternalEvent(type, p);
-      if (event) this.emit(event);
-      return;
-    }
-    // 后台任务挂起计数是会话级账本（子代理发起的后台任务也计入）—— 先于
-    // 子代理流路由与 fromMain 门控处理。
-    if (type === 'background.task.started' || type === 'background.task.terminated') {
-      this.onBackgroundTask(type, p);
-      return;
-    }
-    // ★ 生命周期事件必须**先于子代理流路由**（2026-09-21 用户报障根因）：终态帧同样
-    // 携 `agentId`（= 子代理自己的 id = `subagents` 视图键），若先走下面的 `sub`
-    // 分支，就会被 `onSubagentStream` 吞掉 —— 它只认 delta/tool/step 五类，其余类型
-    // **静默 fall-through**。后果：卡永远 `in_progress`、「结果摘要」永远不落
-    // （实测：子代理其实跑完了，交付摘要就在转录最后一条，用户却只看到转圈）；
-    // `subagent.suspended`（挂起行）同因被吞。
-    // 前台/归并子代理看不出这个洞：它们的终态文本另由父工具的 `tool.result` 落卡。
-    if (SUBAGENT_LIFECYCLE_TYPES.has(type)) {
-      // 生命周期事件由发起方 agent 发出（携 subagentId 字段），不按 fromMain
-      // 门控 — 嵌套子代理也照常出卡。
-      this.onSubagentLifecycle(type, p);
-      return;
-    }
-    // 主 agent id 取首个回合的 agentId；子代理的流（agentId 在 subagents
-    // 表里）路由到并行任务卡的进度行，其余非主 agent 事件不混入主流。
-    const agentId = p.agentId == null ? undefined : String(p.agentId);
-    if (this.mainAgentId === undefined && type === 'turn.started' && agentId) this.mainAgentId = agentId;
-    const sub = agentId ? this.subagents.get(agentId) : undefined;
-    if (sub) {
-      this.onSubagentStream(type, p, sub);
-      return;
-    }
-    const fromMain = !this.mainAgentId || !agentId || agentId === this.mainAgentId;
-    const turnId = this.currentTurn();
-    // skill 回合的对齐证据：主 agent 的回合内活动帧带引擎 turnId，记下来供
-    // turn.ended 失配兜底比对（判据不依赖动态习得的 mainAgentId，见常量注释）。
-    if (agentId === KAP_MAIN_AGENT_ID && TURN_ACTIVITY_TYPES.has(type) && p.turnId != null) {
-      this.lastMainEngineTurnId = Number(p.turnId);
-    }
-
-    switch (type) {
-      case 'turn.started': {
-        if (!fromMain) return;
-        this.resetCompactCompletion = undefined;
-        // 我方发起的回合（prompt / skill 激活）：补记引擎回合 id。
-        if (this.active) {
-          // ⚠ 只认主 agent 的边界：turn.started 整帧丢失时 mainAgentId 尚未习得，
-          // fromMain 对子代理也放行 —— 若把子代理的 turnId 记进 active 槽，
-          // turn.ended 的失配兜底（要求 engineTurnId === undefined）会永久失效。
-          if (agentId === KAP_MAIN_AGENT_ID || agentId === undefined) {
-            if (this.active.engineTurnId === undefined) this.active.engineTurnId = Number(p.turnId ?? -1);
-            // skill 激活回合的 REST 回包**不回传** prompt_id（只回 {activated}）——
-            // turn.started 帧是唯一能拿到引擎侧 prompt id 的机会，补记后
-            // prompt.completed/aborted 就能按 id 精确解挂，不必等到 turn.ended。
-            if (this.active.enginePromptId === undefined && p.promptId != null) {
-              this.active.enginePromptId = String(p.promptId);
-            }
-          }
-          return;
-        }
-        if (this.bgTurn || this.compactTurn !== undefined) return;
-        // 引擎自发回合（goal continuation / cron / 注入）：补全生命周期。
-        // 开始即认领一个待接续的后台结果（护 0 —— goal 续跑等同族回合与后台
-        // 任务无关时也照路过，减到 0 为止，接受这种近似）。
-        this.bg.claimPending();
-        const localTurn = p.localTurn == null ? ++this.turnId : Number(p.localTurn);
-        if (Number.isFinite(localTurn) && localTurn > this.turnId) this.turnId = localTurn;
-        this.bgTurn = { engineTurnId: Number(p.turnId ?? -1), localTurn };
-        this.turnUsage.reset();
-        this.emit({ type: 'turn.started', turnId: this.bgTurn.localTurn });
-        this.emit({ type: 'session.status', status: 'running' });
-        return;
-      }
-      case 'turn.ended': {
-        if (!fromMain) return;
-        const engineTid = Number(p.turnId ?? -2);
-        // skill 激活回合没有可用的 prompt id（REST 回包不携带），只能靠引擎回合 id
-        // 解挂。⚠ 但 turn.started 可能**整帧丢失**：kap-server 冷恢复竞态下，回合在
-        // broadcaster 挂上 agent 事件总线之前就已启动（2026-09-29 真机实证 turnId=3/4/6
-        // 的 turn.started 从未入 journal，seq 连续无空洞）。此时 engineTurnId 永远是
-        // undefined —— 若只认 id 全等，被中止的回合永远收不了尾：active 槽永不释放 →
-        // prompt() 永不返回 → turn.ended / session.status(idle) 永不外发 → 会话卡死
-        // 「执行中」，用户连点停止毫无效果（真机 15 次 cancel 全部空转）。
-        // 故补一条失配兜底：主 agent 的回合边界到达时，若本适配器正持有 skill 槽、
-        // 从未记到引擎回合 id、且最近活动过的正是这个 turnId（证明回合确实开跑过）、
-        // 同时没有其它在途回合认领该边界 —— 即判定为本回合收尾。
-        if (this.active?.promptId.startsWith('skill:')) {
-          const matched =
-            this.active.engineTurnId !== undefined && this.active.engineTurnId === engineTid;
-          const orphaned =
-            this.active.engineTurnId === undefined &&
-            this.lastMainEngineTurnId !== undefined &&
-            this.lastMainEngineTurnId === engineTid &&
-            // 锚点必须高于占槽地板（= 本回合的新活动）：上一回合的迟到帧即使
-            // 重新写入同一个旧 turnId，也不会被误当成本回合的边界。
-            this.lastMainEngineTurnId !== this.active.turnFloor &&
-            !this.bgTurn &&
-            this.compactTurn === undefined;
-          if (matched || orphaned) {
-            this.active.resolve(String(p.reason ?? 'completed'));
-            return;
-          }
-        }
-        if (this.bgTurn && engineTid === this.bgTurn.engineTurnId) {
-          const local = this.bgTurn.localTurn;
-          this.bgTurn = undefined;
-          // 引擎自发回合收尾：同清在途转录节流定时器。
-          this.cancelSubagentCoalescers();
-          this.syncUsageContext();
-          this.emit({
-            type: 'turn.ended',
-            turnId: local,
-            // background：goal 有独立完成通知、不触压缩；但 goal 续跑是用户要看/要
-            // 复制的真实回答 — showStats 让渲染层照常出统计行（复制 + token）。
-            // goal 不活跃（完成/取消/暂停）或非 goal 自发回合（cron/注入）= 引擎
-            // 不会再自起下一轮 → 标 goal-idle，渲染层据此补发排队消息。
-            stopReason: 'background',
-            backgroundKind: this.lastGoalStatus === 'active' ? undefined : 'goal-idle',
-            showStats: true,
-            usage: this.turnUsage.finish(),
-            durationMs: p.durationMs == null ? undefined : Number(p.durationMs),
-            backgroundPending: this.hasBackgroundPending(),
-          });
-          if (!this.active && !this.terminatedByEngine) {
-            this.emit({ type: 'session.status', status: 'idle' });
-          }
-        }
-        return;
-      }
-      case 'assistant.delta': {
-        if (fromMain && p.delta) this.emit({ type: 'text.delta', turnId, text: String(p.delta) });
-        return;
-      }
-      case 'thinking.delta': {
-        if (fromMain && p.delta) this.emit({ type: 'thinking.delta', turnId, text: String(p.delta) });
-        return;
-      }
-      case 'tool.call.started': {
-        if (!fromMain) return;
-        // 前台长工具在途账（契约 247）：工具 start → result 之间是零 WS 帧窗口
-        // （前台 Bash/命令长执行），只看墙钟会把合法长任务误判僵死。入账点选在
-        // **一切早退之前**、与下方 tool.result 的出账点对称 —— 只要有一侧提前
-        // return，另一半就会永久泄漏（守卫让位到回合收尾甚至悬挂）。
-        const startedToolId = String(p.toolCallId ?? '');
-        if (startedToolId) this.turnWatchdog.holdTool(startedToolId);
-        const display = p.display as Json | undefined;
-        // TodoList → 计划面板。agent-core-v2 的 TodoListTool 不构造 display
-        //（源码核实：resolveExecution 只返回 description/approvalRule/execute），
-        // KAP 的真值在 args.todos 全量入参；display 分支留给 v1/ACP 同源信号
-        //（acp-adapter 的 planFromDisplayBlock 从 display 投射）。
-        if (String(p.name ?? '') === 'TodoList') {
-          const todos = (p.args as Json | undefined)?.todos;
-          if (Array.isArray(todos)) {
-            // 空数组 = 清空清单 —— 发空 entries 清面板（mapTodoEntries 对空返 undefined）。
-            this.emit({ type: 'plan.update', turnId, entries: mapTodoEntries(todos) ?? [] });
-            this.planToolCalls.add(String(p.toolCallId ?? ''));
-            return;
-          }
-          // 读取模式（无 todos 入参）：无新状态，落普通工具卡（渲染层按名隐藏）。
-        }
-        if (display?.kind === 'todo_list') {
-          const entries = mapTodoEntries(display.items);
-          if (entries) this.emit({ type: 'plan.update', turnId, entries });
-          this.planToolCalls.add(String(p.toolCallId ?? ''));
-          return;
-        }
-        const view = displayView(display);
-        const toolCallId = String(p.toolCallId ?? '');
-        // Agent/AgentSwarm 调用登记在途表 —— spawned 携 parentToolCallId 到达时
-        // 据此把子代理活动归并进这张卡（详见 onSubagentLifecycle）。
-        if (display?.kind === 'agent_call' && toolCallId) {
-          this.agentToolCalls.add(toolCallId);
-          const agentName = String(display.agent_name ?? '').trim();
-          if (agentName) this.agentCallNames.set(toolCallId, agentName);
-        }
-        const rawTitle = view.title ?? (p.description == null ? String(p.name ?? '') : String(p.description));
-        if (toolCallId) this.pendingToolTitles.set(toolCallId, rawTitle);
-        // 后台任务等待卡：这张卡是「等」而非子代理执行（带 progress 行会被两端
-        // 渲染成子代理 TaskCard），打标供渲染层换成沙漏图标；task id 未登记可读名
-        // 时标题保持原样，但仍是等待卡，标记照打。
-        //
-        // 判定附加「这张卡没有 display 标题」：等待工具调用在 KAP 面上不带 display，
-        // 标题只能来自引擎给的 description；带 display 的工具（Bash 命令行、文件操作…）
-        // 其标题是引擎自己投射的展示文本 —— 即便正文里撞上同一句话也不是等待卡，
-        // 打标/改名都会把普通命令卡伪装成等待卡（沙漏 + 「等待后台任务：…」）。
-        const bgWait = view.title == null && BG_WAIT_TITLE_RE.test(rawTitle);
-        // 卡片一律经共享 builder 构造（标题清洗 / content 有值才建键 / locations 过滤
-        // 虚拟路径 / 空 toolCallId 不建卡，全在 toolCard.ts 收口）。
-        // 标题策略：非等待卡标题可能是引擎投射的整条命令行（Windows 上带 shell 包装），
-        // 过展示标签清洗；等待卡标题是 rewriteBgWaitTitle 改写后的「等待后台任务：X」
-        // 文案，不含 shell 包装 —— 缺省 'always' 策略下 shellCommandTitle 原样返回。
-        const content = bgWait ? { ...view.content, bgWait: true } : view.content;
-        // 塔工具名记账（toolCallId → 原始工具名）：`tool.result` 帧**不带 name**，
-        // 而塔看板的失效信号必须挂在**结果**帧上 —— 引擎在执行**之前**就派发 started
-        //（toolExecutorService.ts:434 vs 439），只有结果帧才保证 state.json 已重写；
-        // 挂在 started 上会让看板**恒滞后一次塔动作**（TowerInit 之后仍显「尚未初始化」）。
-        // 故 started 记名、result 复挂，让 SessionManager 的 isTowerToolEvent 两帧都命中。
-        const toolName = p.name == null ? undefined : String(p.name);
-        if (toolName !== undefined && /^Tower[A-Z]/.test(toolName)) {
-          this.towerToolNames.set(toolCallId, toolName);
-        }
-        // NotifyUser 进度更新（引擎实验面，默认关）：引擎只给 args{title?,message}，
-        // **没有** display 视图 —— 不特化就会退化成「标题 NotifyUser + 入参 JSON」裸卡。
-        // 这里按人读形态正名：title 作卡头、message 作正文（正文即引擎要求的
-        // 「标题之外别重复」的那段），标题走 never 清洗策略保持 agent 原文。
-        // 宿主无法拒绝该工具的投递（kap-server 硬编码声明 update_panel 能力），
-        // 故必须在这一层兜住用户自行开启 `[experimental] notify_user` 的形态。
-        if (toolName === 'NotifyUser') {
-          const rawArgs = p.args;
-          const notifyArgs =
-            rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-              ? (rawArgs as Record<string, unknown>)
-              : undefined;
-          const notifyTitle = typeof notifyArgs?.title === 'string' ? notifyArgs.title.trim() : '';
-          const notifyMessage = typeof notifyArgs?.message === 'string' ? notifyArgs.message.trim() : '';
-          const notifyCard = this.toolCards.open(
-            {
-              turnId,
-              toolCallId,
-              title: notifyTitle || L('进度更新', 'Progress update'),
-              toolName,
-              status: 'in_progress',
-              content: notifyMessage ? { text: notifyMessage } : undefined,
-            },
-            { cleanTitle: 'never' },
-          );
-          if (notifyCard) {
-            // 结果帧由 registry 合并开卡 message，不写引擎固定回执样板
-            //（见 notifyToolCalls 注释）。
-            this.notifyToolCalls.add(toolCallId);
-            this.emit(notifyCard);
-          }
-          return;
-        }
-        // 开卡结构（diff/command/taskPrompt/locations 等）落 registry，供 tool.result
-        // 纯文本终态合并；契约 202「禁止半迁移」。
-        this.toolCards.emitOpen({
-          turnId,
-          toolCallId,
-          title: bgWait ? this.rewriteBgWaitTitle(rawTitle) : rawTitle,
-          toolName,
-          toolKind: view.toolKind,
-          status: 'in_progress',
-          // 等待卡不产 command（它的 title 是等待文案，不是命令行）。
-          content: content ? buildToolContent(content) : undefined,
-          locations: view.locations,
-        });
-        // 扁平 task 帧可能先于本卡到达（reconnect/乱序）：卡一出现就补挂。
-        this.flushPendingTaskFrames(toolCallId);
-        return;
-      }
-      case 'tool.progress': {
-        if (!fromMain) return;
-        const update = (p.update ?? {}) as Json;
-        const line = update.text == null ? '' : String(update.text);
-        if (!line) return;
-        const card = buildToolCard({
-          turnId,
-          toolCallId: String(p.toolCallId ?? ''),
-          content: buildToolContent({ progress: { line: line.split(/\r?\n/).pop() ?? line } }),
-        });
-        if (card) this.emit(card);
-        return;
-      }
-      case 'tool.result': {
-        if (!fromMain) return;
-        const toolCallId = String(p.toolCallId ?? '');
-        // 出账必须无条件且**先于一切早退**（TodoList/NotifyUser/回执分支），
-        // 否则在途账泄漏 → 守卫永久让位 → 回合收尾悬挂（契约 247 同纪律）。
-        this.turnWatchdog.releaseTool(toolCallId);
-        // TodoList 已投射为计划面板 — 结果不出孤儿工具卡。
-        if (this.planToolCalls.delete(toolCallId)) return;
-        // NotifyUser 的结果帧：引擎输出恒为固定回执样板（'Update shown to the
-        // user.' 等，notifyUserTool.ts 的 NOTIFY_USER_DELIVERED_OUTPUT），不是
-        // 内容 —— 终态由 registry 合并开卡 message，绝不把样板文本写进 content。
-        // 顺带注销登记，回合兜底不再特殊化它。
-        if (this.notifyToolCalls.delete(toolCallId)) {
-          this.toolCards.emitSettle(
-            {
-              turnId,
-              toolCallId,
-              status: p.isError === true ? 'failed' : 'completed',
-            },
-            { cleanTitle: 'never' },
-          );
-          return;
-        }
-        const towerToolName = this.towerToolNames.get(toolCallId);
-        this.towerBackground.revoke(toolCallId, p.isError === true);
-        const wasAgentCall = this.agentToolCalls.has(toolCallId);
-        // 2.5 transcript 是数据层全文（契约 225）；不再走 legacy 4000 截断。
-        const text = stringifyOutputFull(p.output);
-        // 后台派发回执里的 task_id 配对可读名（回执 description 段优先，
-        // 缺省回退发起卡标题/命令行），供后续等待卡把裸 id 换成名字。
-        if (text) {
-          const fallbackName = this.pendingToolTitles.get(toolCallId);
-          const desc = /^description:\s*(.+)$/m.exec(text)?.[1]?.trim();
-          for (const m of text.matchAll(/task_id:\s*(\S+)/g)) {
-            const name = desc || fallbackName;
-            if (name) this.bgTaskNames.set(m[1]!, name);
-          }
-        }
-        this.pendingToolTitles.delete(toolCallId);
-        // 后台派发的 tool.result 是派发回执而非执行结果：不发原始回执文本，
-        // 改发 receipt 短文案卡（UI 以「派发回执」标签正名）。命中来源有二：
-        // spawned 登记的 bgReceiptToolCalls（主路径）；输出文本模式兜底
-        //（防 spawned/result 时序颠倒与 AgentSwarm 后台回执未登记场景）。
-        const registeredReceipt = this.bgReceiptToolCalls.delete(toolCallId);
-        const isReceipt =
-          p.isError !== true &&
-          (registeredReceipt ||
-            (wasAgentCall && text != null && /^\s*task_id\s*:/m.test(text) && /\bstatus:\s*running\b/.test(text)));
-        // 必须在 receipt 提前返回之前复挂：TowerSpawn 的结果正是后台派发回执，
-        // 漏掉 toolName 会让 SessionManager 只读到 spawn 前的 planned 快照。
-        if (towerToolName !== undefined) this.towerToolNames.delete(toolCallId);
-        if (isReceipt) {
-          // toolClosed 重放（不重发 tool.call.started）与 pendingTaskFrames（父卡晚于
-          // task 帧）都靠这一行收口：先把已到但被 park 的 task 帧补挂，merged 才看
-          // 得见它。缺了这一行，回执会把仍在后台跑的父卡判成 completed 灰色。
-          this.flushPendingTaskFrames(toolCallId);
-          const taskId = text == null ? undefined : /task_id:\s*(\S+)/.exec(text)?.[1];
-          const brief = taskId
-            ? L(
-                `已派发后台子代理，完成后自动汇报（task_id: ${taskId}）`,
-                `Dispatched a background subagent — it will report back on completion (task_id: ${taskId})`,
-              )
-            : L('已派发后台子代理，完成后自动汇报', 'Dispatched a background subagent — it will report back on completion');
-          // 已归并（视图就挂在这张父卡上）→ **不写终态**：子代理还在后台跑，卡的生命周期
-          // 跟着「活儿」走（对齐 claude：派发侧刻意保持 in_progress，等子代理自己的终态帧）。
-          // 写 completed 会让卡立刻转灰，而过程流随后还要往同一张卡上落 —— 那正是
-          // 「灰色已完成却看不到过程」的观感来源（2026-09-21 报障）。
-          // 未归并（swarm / 嵌套 / 无父 ref）→ 这张父卡没有别的收尾路径，保持原语义：
-          // 回执即终态。
-          const merged = [...this.subagents.values()].some((v) => v.toolCallId === toolCallId);
-          const receiptContent = buildToolContent({
-            receipt: true,
-            text: brief,
-            ...(merged ? { background: true } : {}),
-          });
-          const settledState = this.toolCards.patch(toolCallId, turnId, receiptContent);
-          // merged = 非终态（子代理仍在跑）：保持迁移前的补丁帧形状（合并后的
-          // content/locations 照发，不回吐整卡）；真终态帧由子代理自己的终态事件发。
-          if (merged) {
-            const card = buildToolCard({
-              turnId,
-              toolCallId,
-              status: settledState?.status ?? 'in_progress',
-              toolName: towerToolName,
-              content: settledState?.content,
-              locations: settledState?.locations,
-            });
-            if (card) this.emit(card);
-          } else {
-            this.toolCards.emitSettle({
-              turnId,
-              toolCallId,
-              status: 'completed',
-              ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
-              content: receiptContent,
-            });
-          }
-          // ⚠ **刻意不在这里 `agentToolCalls.delete`**：回执先于 spawned 到达的时序真实存在
-          //（下方注释自证「防 spawned/result 时序颠倒」），删掉 id 会让迟到的 spawned
-          // 判不出 adopt → 另开 `subagent:<id>` 卡 → 用户报障的「两张卡」原样复发
-          // （对抗评审 M5）。真实结果到达那一支才删（那才是这场 Agent 调用的终态）。
-          return;
-        }
-        this.agentToolCalls.delete(toolCallId);
-        this.agentCallNames.delete(toolCallId);
-        // 终态经 registry.settle 合并：终态帧发**结构化整卡**（开卡 diff/command/
-        // taskPrompt/locations 一个不少），不再从零重建（7b50f10b 事故形态）。
-        this.toolCards.emitSettle({
-          turnId,
-          toolCallId,
-          status: p.isError === true ? 'failed' : 'completed',
-          // 塔工具名只在**结果**帧复挂（其它工具保持原状，避免无谓的卡面变化）。
-          ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
-          content: buildToolContent({ text }),
-        });
-        return;
-      }
-      case 'turn.step.completed': {
-        if (!fromMain) return;
-        this.addStepUsage(p.usage as Json | undefined, { calls: Number(p.calls ?? 1) });
-        this.syncUsageContext({ source: 'step', stepUsage: p.usage as Json | undefined, calls: p.calls });
-        return;
-      }
-      case 'agent.status.updated':
-        this.onAgentStatus(p, fromMain);
-        return;
-      case 'event.session.work_changed': {
-        const pending = String(p.pending_interaction ?? 'none');
-        if (pending !== 'none') this.requestPendingInteractions();
-        return;
-      }
-      case 'goal.updated': {
-        this.emitGoal((p.snapshot ?? null) as Json | null);
-        return;
-      }
-      case 'prompt.completed': {
-        // 对齐两个 id：active.promptId 是我方提交时的记账键（skill 回合是
-        // 'skill:<name>' 这种合成键），enginePromptId 是 turn.started 帧带回来的
-        // 引擎真值 —— 两者任一命中都算本回合收尾。
-        if (this.active && this.matchesActivePrompt(p.promptId)) {
-          this.active.resolve(String(p.reason ?? 'completed'));
-        }
-        return;
-      }
-      case 'prompt.aborted': {
-        if (this.active && this.matchesActivePrompt(p.promptId)) {
-          this.active.resolve('aborted');
-        }
-        return;
-      }
-      case 'compaction.started': {
-        this.resetCompactCompletion = undefined;
-        if (this.compactTurn === undefined && !this.active && !this.bgTurn) {
-          // compact 与 goal 续跑同属自发回合族（stopReason='background' 收尾）——
-          // 同样认领一个待接续结果（护 0，见 turn.started 分支注释）。
-          this.bg.claimPending();
-          this.compactTurn = ++this.turnId;
-          // 本张压缩卡取新号：跨代/跨次唯一，防并进历史卡。
-          // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor）。
-          this.emit({ type: 'turn.started', turnId: this.compactTurn });
-          this.emit({ type: 'session.status', status: 'running' });
-          // 进度反馈走完成态工具行而非 text.delta：正文会触发 trackTurnText
-          // 懒重置，压缩回合若插在赛马两次交接之间会把 transcript 洗成压缩
-          // 提示文本；completed 态不进重置分支，完成时同 id 合并刷新标题。
-          this.emitCompactCard({
-            turnId: this.compactTurn,
-            toolCallId: this.compactCardIdFor(),
-            title: L('正在压缩上下文…', 'Compacting context…'),
-            toolKind: 'compact',
-            status: 'in_progress',
-          });
-        }
-        return;
-      }
-      case 'compaction.completed': {
-        const r = (p.result ?? {}) as Json;
-        const before = Number(r.tokensBefore ?? 0);
-        const after = Number(r.tokensAfter ?? 0);
-        const size = this.lastCtx?.size;
-        this.syncUsageContext({ source: 'compaction', rawUsed: after, rawSize: size });
-        const resetCompletion = this.resetCompactCompletion;
-        this.resetCompactCompletion = undefined;
-        if (this.compactTurn !== undefined) {
-          // 同 id 合并刷新「正在压缩…」行 — 见 compaction.started 的 transcript 注释。
-          const t = formatCompactionTitle(before, after, size, false);
-          this.emitCompactCard({
-            turnId: this.compactTurn,
-            toolCallId: this.compactCardIdFor(),
-            title: L(t.zh, t.en),
-            toolKind: 'compact',
-            status: 'completed',
-          });
-          this.finishCompactTurn(this.compactTurn);
-        } else if (resetCompletion && !this.active && !this.bgTurn) {
-          const t = formatCompactionTitle(before, after, size, false);
-          this.emitCompactCard({
-            turnId: resetCompletion.turnId,
-            toolCallId: resetCompletion.cardId,
-            title: L(t.zh, t.en),
-            toolKind: 'compact',
-            status: 'completed',
-          });
-        } else if (this.active) {
-          // 引擎内部压缩（活跃回合内发生，无合成回合）：完成态工具行提示 ——
-          // completed 不进 trackTurnText 重置分支，赛马 transcript 无损；
-          // 进行中状态不发（in_progress 会触发重置）。
-          const t = formatCompactionTitle(before, after, size, true);
-          this.emitCompactCard({
-            turnId: this.turnId,
-            toolCallId: syntheticCardId('kap-compact'),
-            title: L(t.zh, t.en),
-            toolKind: 'compact',
-            status: 'completed',
-          });
-        }
-        void this.refreshStatus().catch(() => undefined);
-        return;
-      }
-      case 'compaction.blocked':
-      case 'compaction.cancelled': {
-        const fromReset = p.cause === 'transcript-reset';
-        this.resetCompactCompletion = undefined;
-        if (this.compactTurn !== undefined) {
-          const localTurn = this.compactTurn;
-          const cardId = this.compactCardIdFor();
-          if (fromReset) this.resetCompactCompletion = { turnId: localTurn, cardId };
-          // 与 DSH/Codex 的取消语义一致：卡必须仍是 compact 类别（折叠层按
-          // toolKind 归组，写成 other 会让压缩卡掉出 compact 分组），终态用
-          // canceled 而不是 completed —— 否则「未执行」会被记成一次成功压缩。
-          this.emitCompactCard({
-            turnId: localTurn,
-            toolCallId: cardId,
-            title: fromReset
-              ? L('上下文压缩结果未知（会话投影已重置）', 'Context compaction outcome unknown (session projection reset)')
-              : L('上下文压缩未执行（引擎端取消）', 'Context compaction was not performed (cancelled engine-side)'),
-            toolKind: 'compact',
-            status: 'canceled',
-          });
-          this.finishCompactTurn(localTurn);
-        } else if (type === 'compaction.blocked') {
-          // 无合成回合（多因回合进行中）：手动压缩竞态下原本毫无反馈 —— 显性化。
-          this.emit({ type: 'error', source: 'engine', message: L('压缩未执行：引擎正忙或上下文不足', 'Compaction not performed: engine busy or insufficient context') });
-        }
-        return;
-      }
-      case 'error': {
-        const code = String(p.code ?? '');
-        const meta = mapKapNotice({
-          code,
-          source: p.source == null ? undefined : String(p.source),
-          // undefined ≠ false：缺字段必须回落到整码表，不能被 === true 强制成 false。
-          retryable: typeof p.retryable === 'boolean' ? p.retryable : undefined,
-          quotaExhausted: typeof p.quotaExhausted === 'boolean' ? p.quotaExhausted : undefined,
-        });
-        this.emit({
-          type: 'error',
-          turnId,
-          source: meta.source,
-          message: String(p.message ?? (code || L('未知错误', 'Unknown error'))),
-          code,
-          transient: meta.transient,
-          quotaExhausted: meta.quotaExhausted,
-        });
-        return;
-      }
-      default:
-        if (!KNOWN_IGNORED_EVENTS.has(type)) {
-          compatAudit.record('kimi', 'unknown-event', `kap:${type}`, { kind: type } satisfies KapAuditSummary);
-        }
-    }
+    this.eventStream.onEvent(type, p);
   }
 
-  /** agent.status.updated（volatile）：上下文水位 / 模型 / 模式热同步 +
-   *  awaiting_approval 只作为补拉 subscribe_v2 的信号（interaction 帧仍是唯一推送面）。 */
-  private onAgentStatus(p: Json, fromMain: boolean): void {
-    if (!fromMain) return;
-    this.syncUsageContext({ source: 'agent-status', rawUsed: p.contextTokens, rawSize: p.maxContextTokens });
-    const model = p.model == null ? '' : String(p.model);
-    if (model && model !== this.curModel) {
-      this.curModel = model;
-      this.emitModels(model);
-    }
-    if (p.permission != null || p.planMode != null) {
-      this.syncModeFromEngine({
-        perm: p.permission != null ? mapKapPerm(String(p.permission)) : undefined,
-        plan: p.planMode != null ? p.planMode === true : undefined,
-      });
-    }
-    // swarm 回声：含引擎自发退出（auto-exit）与他端/旧版状态变化；
-    // 2.3.2+ 只能由用户显式开启，模型不能自行调用 AgentSwarm 进入。
-    if (p.swarmMode != null && (p.swarmMode === true) !== this.curSwarm) {
-      this.curSwarm = p.swarmMode === true;
-      this.emit({ type: 'swarm.update', active: this.curSwarm });
-    }
-    // 塔回声：含引擎自发退出与 fork 状态复位。
-    if (p.towerMode != null && (p.towerMode === true) !== this.curTower) {
-      this.curTower = p.towerMode === true;
-      this.emit({ type: 'tower.update', active: this.curTower });
-    }
-    const phase = p.phase as Json | undefined;
-    if (phase?.kind === 'awaiting_approval') {
-      // interaction 帧是唯一推送通道；phase 只作为「有审批在等」的补拉信号。
-      this.requestPendingInteractions();
-    }
-  }
-
-  // -------------------------------------------------- 扁平 task 帧（2.5 task 实体线）
-
-  /** `type:'task'` 扁平帧（shell / subagent / other 同一实体线）→ 统一任务投影。
-   *
-   *  协议事实：task 帧是全量状态（running|ended + outcome），所有任务都发，
-   *  `detached` 才是后台判据；transcript 线没有 task.upsert，故这是 2.5 上
-   *  模型/终态/后台账本的唯一来源。未知 parent 的帧先按 taskId park，卡出现时补挂。 */
-  private onTaskFrame(msg: Json): void {
-    if (this.disposed || this.terminatedByEngine) return;
-    if (String(msg.session_id ?? '') !== this.sessionId) {
-      return this.audit('protocol-mismatch', { kind: 'task', id: 'session' });
-    }
-    // ★ 任何本会话扁平任务帧都算「引擎还活着」的证据：feed 必须在所有 kind 门之前。
-    //   旧实现把 feed 放在 kind 门之后 → 前台 Bash 期间看门狗无输入（pre-existing）。
-    this.turnWatchdog.feed();
-    const taskId = String(msg.task_id ?? '');
-    const kind = String(msg.kind ?? '');
-    if (!taskId) {
-      this.audit('protocol-mismatch', { kind: 'task', id: '' });
-      return;
-    }
-    // ★ 非 subagent（shell / other）不进 pending 门：它们不 spawn、不建卡，
-    //   parent_tool_call_id 只用于 rail link。Bash 父卡永不进 agentToolCalls
-    //   （只在 display.kind==='agent_call' 登记），进 pending 门 = 永久滞留
-    //   （唯一 flush 点在父 tool.call.started，而真实线序是 tool 帧在前、task 帧在后）。
-    if (kind !== 'subagent') {
-      this.applyTaskFrame(msg);
-      return;
-    }
-    const childAgentId = String(msg.child_agent_id ?? '');
-    if (!childAgentId) {
-      this.audit('protocol-mismatch', { kind: 'task', id: taskId });
-      return;
-    }
-    const ownerAgentId = String(msg.agent_id ?? '') || KAP_MAIN_AGENT_ID;
-    const parentToolCallId = String(msg.parent_tool_call_id ?? '');
-    if (ownerAgentId === KAP_MAIN_AGENT_ID && parentToolCallId !== '') {
-      const known =
-        this.agentToolCalls.has(parentToolCallId) ||
-        [...this.subagents.values()].some((view) => view.toolCallId === parentToolCallId);
-      if (!known) {
-        for (const evicted of parkKapPendingTaskFrame(this.pendingTaskFrames, taskId, {
-          agentId: ownerAgentId,
-          parentToolCallId,
-          frame: msg,
-        })) {
-          // 淘汰留痕：私有 kind 不在 CompatAuditKind（诊断徽标为空），复用既有
-          // protocol-mismatch；kind 标明帧容量淘汰，id 是被淘汰的 taskId。
-          this.audit('protocol-mismatch', { kind: 'task-parked-evicted', id: evicted });
-        }
-        return;
-      }
-    }
-    this.applyTaskFrame(msg);
-  }
-
-  /** 父工具卡出现后补挂此前积压的 task 帧（每张卡只补挂一次，随后注销）。 */
-  private flushPendingTaskFrames(toolCallId: string): void {
-    if (!toolCallId || this.pendingTaskFrames.size === 0) return;
-    for (const [taskId, pending] of [...this.pendingTaskFrames]) {
-      if (pending.parentToolCallId !== toolCallId) continue;
-      this.pendingTaskFrames.delete(taskId);
-      this.applyTaskFrame(pending.frame);
-    }
-  }
-
-  /** `task.list`：某 agent 当前**未终态任务全量**，语义「replaces the client list」。
-   *  2.5 的 reset 快照没有 tasks 键，这是冷启动 / 重连 / 热重启**唯一**的任务种子。 */
-  private onTaskListFrame(msg: Json): void {
-    if (this.disposed || this.terminatedByEngine) return;
-    if (String(msg.session_id ?? '') !== this.sessionId) {
-      this.audit('protocol-mismatch', { kind: 'task.list', id: 'session' });
-      return;
-    }
-    this.turnWatchdog.feed();
-    // ★ 缺键 ≠ 空集：协议要求 tasks 必填；缺/非数组只审计，绝不当权威空集去清账
-    //   （一次形态漂移就会把在跑任务全判 lost —— BP-ENG-008 同型）。
-    if (!Array.isArray(msg.tasks)) {
-      this.audit('protocol-mismatch', { kind: 'task.list', id: 'tasks' });
-      return;
-    }
-    const ownerAgentId = String(msg.agent_id ?? '') || KAP_MAIN_AGENT_ID;
-    // 解析失败的条目：列表里有 ≠ 列表里没有，审计后按 present 交给 ingress。
-    const { entries, rejected } = buildKapTaskListEntries(
-      msg.tasks,
-      this.opts.cwd,
-      (rec, taskId) => this.taskStateFromFrame(rec, taskId),
-      (id) => this.audit('protocol-mismatch', { kind: 'task.list', id }),
-    );
-    // 该 agent 的已存帧被这份全量快照取代（含断线前缓冲的陈旧 running 帧）：
-    // 先作废，防它们在 2s 宽限后被 flush 复活成幽灵（R2-04）。
-    dropKapPendingTaskFrames(this.pendingTaskFrames, ownerAgentId);
-    // 正常 list 每次订阅一条，走 debug 不进 compat-audit（防刷屏）；只有形态异常
-    //（session 不匹配 / 缺 tasks 数组 / 单条解析失败）才落 protocol-mismatch。
-    log.debug('engine.kimi', 'kap task.list', {
-      sessionId: this.sessionId,
-      agentId: ownerAgentId,
-      count: entries.length,
-      rejected: rejected.length,
-    });
-    this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected);
-  }
-
-  /** 扁平 task 帧 → 统一 TranscriptTask，喂同一套 ingress 投影（spawn/终态/live 缓冲复用）。 */
-  private applyTaskFrame(msg: Json): void {
-    const taskId = String(msg.task_id ?? '');
-    if (!taskId) return;
-    const state = this.taskStateFromFrame(msg, taskId);
-    if (!state) return;
-    const task = buildKapTask(msg, taskId, state, this.opts.cwd);
-    if (!task) {
-      // 子代理缺 child_agent_id：无法寻址子会话，交审计（kind 门已在 onTaskFrame 判过）。
-      this.audit('protocol-mismatch', { kind: 'task', id: taskId });
-      return;
-    }
-    const parentToolCallId = String(msg.parent_tool_call_id ?? '');
-    const swarmIndex =
-      typeof msg.swarm_index === 'number' && Number.isFinite(msg.swarm_index)
-        ? msg.swarm_index
-        : undefined;
-    const displayName =
-      parentToolCallId === '' ? undefined : this.agentCallNames.get(parentToolCallId);
-    this.transcriptIngress.applyTaskFrame(task, {
-      ownerAgentId: String(msg.agent_id ?? '') || KAP_MAIN_AGENT_ID,
-      ...(parentToolCallId === ''
-        ? {}
-        : {
-            parent: {
-              parentToolCallId,
-              ...(swarmIndex === undefined
-                ? { role: 'child' as const }
-                : { role: 'member' as const, order: swarmIndex }),
-              ...(displayName === undefined ? {} : { displayName }),
-            },
-          }),
-    });
-  }
-
-  /** 帧状态解析的唯一出口：纯映射在 kapCommon（`kapTaskStateFromFrame`），此处只
-   *  负责把形态异常落协议审计 —— 审计需要 taskId，纯函数拿不到调用点身份。 */
-  private taskStateFromFrame(msg: Json, taskId: string): TranscriptTask['state'] | undefined {
-    const probe = kapTaskStateFromFrame(msg);
-    if (probe.mismatch) this.audit('protocol-mismatch', { kind: 'task', id: taskId });
-    return probe.state;
-  }
-
-  // -------------------------------------------------- subagent 可视化
-  // spawned 开卡，自身流（assistant/thinking/工具）节流成卡内进度行，
-  // completed/failed 收卡带结果摘要。复用 omp 子代理的 progress 卡机制。
-  // 卡的锚点分两类：前台单个 Agent 调用派生的子代理归并进父工具卡（一个
-  // 子代理一张卡，标题从「子代理 explore」升级为「explore · 任务描述」）；
-  // swarm 成员 / 后台 / 嵌套子代理各开独立的 subagent:<id> 任务卡（TUI
-  // 网格的桌面等价物）。归并判定详见 spawned 分支注释。
-
-  private onSubagentLifecycle(type: string, p: Json): void {
-    // id 取 `subagentId`，**缺席时回退 `agentId`**：两者同为视图键（本文件 `onEvent`
-    // 的子代理流路由就用 `agentId` 查同一张表）。若某版本终态帧只带 `agentId`，
-    // 只认 `subagentId` 会让终态帧静默丢弃 → 卡永不收敛（对抗评审 S5）。
-    const id = String(p.subagentId ?? p.agentId ?? '');
-    if (!id) return;
-    const turnId = this.currentTurn();
-    if (type === 'subagent.spawned') {
-      const idx = p.swarmIndex == null ? undefined : Number(p.swarmIndex);
-      const rawName = p.subagentName == null ? undefined : String(p.subagentName);
-      const desc = p.description == null ? '' : String(p.description);
-      const parentTc = String(p.parentToolCallId ?? '');
-      // 五类边界唯一真源（kapSubagentPolicy）。
-      const policy = decideSubagentPlacement({
-        agentId: id,
-        subagentName: rawName,
-        description: desc,
-        taskDetached: p.runInBackground === true,
-        parentToolCallId: parentTc,
-        parentFrameAgentId: p.parentFrameAgentId == null ? undefined : String(p.parentFrameAgentId),
-        swarmRole: p.swarmRole as 'child' | 'member' | undefined,
-        swarmIndex: idx,
-        parentCardTaken: [...this.subagents.values()].some((v) => v.toolCallId === parentTc),
-        knownParentTool: p.v2 === true ? parentTc !== '' : this.agentToolCalls.has(parentTc),
-      });
-      const spawnResult = this.towerBackground.spawn({
-        agentId: id,
-        profile: rawName ?? '',
-        parentToolCallId: parentTc,
-        runInBackground: p.runInBackground === true,
-        title: desc || policy.title,
-      });
-      if (spawnResult === 'duplicate') return;
-      const spawnAccepted = spawnResult === 'accepted';
-      if (spawnAccepted && p.runInBackground === true && parentTc !== '') this.bgReceiptToolCalls.add(parentTc);
-      const adopt = policy.placement === 'merge-parent';
-      const toolCallId = adopt ? parentTc : `subagent:${id}`;
-      const view: SubagentView = {
-        toolCallId,
-        title: policy.title,
-        // 子代理模型（spawned 帧自报）——子代理的 token 按它分账；缺席时由统计侧
-        // 残差规则归到行模型，绝不丢账。
-        ...(p.model == null ? {} : { model: String(p.model) }),
-        ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
-        stream: new SubagentStream({
-          emit: (frame) => this.emitSubagentProgress(toolCallId, frame),
-        }),
-      };
-      if (spawnAccepted) {
-        this.subagents.set(id, view);
-        void this.seedSubagentHistory(id).catch(() => undefined);
-      } else {
-        this.subagents.get(id)?.stream.close();
-        this.subagents.delete(id);
-      }
-      // 归并成功即摘掉 agentToolCalls 条目（它的使命已完成；视图存活期内同父第二个
-      // 子代理由 parentCardTaken 挡住，终态后重试另开独立卡是有意接受的行为）。
-      if (adopt) this.agentToolCalls.delete(parentTc);
-      // 未被失败回执提前判死的卡，终态由后续 subagent.completed/failed 驱动。
-      const spawnFrame: ToolCardFrame = {
-        turnId,
-        toolCallId: view.toolCallId,
-        title: policy.title,
-        toolName: 'subagent',
-        toolKind: 'task',
-        status: spawnAccepted ? 'in_progress' : 'canceled',
-        // background 三态：**后台派发一律 true**（不论是否归并 —— 它跨回合存活，
-        // turn.ended 兜底据此不收它，等子代理自己的终态帧）；其余独立卡（swarm /
-        // 嵌套 / 无父 ref）也 true；前台归并卡与父调用同生命周期，不建键。
-        content: buildToolContent({
-          // transcriptIds 是「这张卡的过程流 / 完整历史属于哪个子会话」的寻址键
-          //（渲染层 ⤢ 与手机投影都按它取成员历史）；子代理 id = 子会话 agentId。
-          subagent: {
-            ...(p.model == null ? {} : { model: String(p.model) }),
-            ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
-            transcriptIds: [id],
-          },
-          background: spawnAccepted ? (p.runInBackground === true || !adopt ? true : undefined) : false,
-        }),
-      };
-      // spawnAccepted=false 是「开卡即终态」（canceled）：走 settle 语义，复用同 id 的
-      // 父卡（adopt）时也必须由 registry 合并，绝不从零重建。
-      this.toolCards.emitUpsert(spawnFrame);
-      return;
-    }
-    const view = this.subagents.get(id);
-    if (!view) return;
-    if (type === 'subagent.started') return; // spawned 已开卡
-    if (type === 'subagent.model.updated') {
-      const model = p.model == null ? '' : String(p.model);
-      if (!model || view.model === model) return;
-      view.model = model;
-      const modelContent = buildToolContent({
-        subagent: { model, ...(view.agentType === undefined ? {} : { agentType: view.agentType }) },
-      });
-      // 模型徽标是**语义元数据**（不是过程流）：记进 registry，终态整卡才不会把
-      // 更新后的模型覆盖回开卡时的旧值；事件仍保持既有补丁形状。
-      this.toolCards.emitOpen({
-        turnId,
-        toolCallId: view.toolCallId,
-        content: modelContent,
-      });
-      return;
-    }
-    if (type === 'subagent.suspended') {
-      view.stream.setLine(`${L('已挂起：', 'Suspended: ')}${String(p.reason ?? '')}`, { force: true });
-      return;
-    }
-    // 终态：completed / failed / cancelled — 先强制冲刷在途正文尾条（绝不丢最后一截），
-    // 再清进度行 / 转录节流定时器、收卡。共享件的 `close()` 就是这个次序。
-    view.stream.close();
-    this.subagents.delete(id);
-    // 塔成员台账减记（终态 = 不再在跑；条目保留以便「共 N 个」仍有总数）。
-    this.towerBackground.settleMember(id);
-    // 三态终态映射：cancelled 的载荷只有 `subagentId`（无 error/resultSummary），
-    // 故它没有正文可落 —— 状态位本身就是全部信息（用户中止或引擎取消）。
-    const terminal: ToolCallStatus =
-      type === 'subagent.completed' ? 'completed' : type === 'subagent.failed' ? 'failed' : 'canceled';
-    // 子代理的 token 也是真实成本：逐步 usage 已入账（usageSteps>0）或 task.usage
-    // 已兜底入账（usageTakenByTask）时跳过终态 cumulative，防双计；calls 不回补。
-    const usage = p.usage as Json | undefined;
-    if (!(view.usageSteps ?? 0) && !view.usageTakenByTask) {
-      this.addStepUsage(usage, { model: view.model });
-      if (usage) view.usageTakenByTask = true;
-    }
-    const summary =
-      type === 'subagent.completed'
-        ? String(p.resultSummary ?? '')
-        : type === 'subagent.failed'
-          ? String(p.error ?? '')
-          : '';
-    // transcript 摘要全文（契约 225）。
-    const summaryText = summary;
-    this.toolCards.emitSettle({
-      turnId,
-      toolCallId: view.toolCallId,
-      status: terminal,
-      // 空摘要不建 content 键（buildToolContent 对「无任何有值入参」返回 undefined）。
-      content: buildToolContent({
-        text: summaryText ? summaryText : undefined,
-        // **显式翻回**：归并卡在派发期挂过 `receipt:true`（渲染层据此显示「派发回执」），
-        // 终态到了必须写 false 才能把标签正名为「结果摘要」—— 三态语义见 toolCard 注释
-        //（漏了会让卡永远挂着回执徽标）。
-        receipt: false,
-        // 后台派发收尾即「不再后台运行」：显式翻回，避免「后台运行中」徽标滞留。
-        background: false,
-      }),
-    });
-  }
-
-  /** 子代理自身的事件流（按 agentId 路由到这）→ 卡内进度行 + 完整过程流。
-   *  进度行（节流摘要）保持原样；transcript 是新增的全量过程流，展开后按主对话
-   *  同款管线渲染（思考/正文/工具入参/工具结果全留，旧实现把 tool.result 当噪音丢了）。 */
-  private onSubagentStream(type: string, p: Json, view: SubagentView): void {
-    if (type === 'subagent.notice') {
-      pushSubagentNotice(view, p);
-      return;
-    }
-    if (type === 'tool.progress') {
-      pushSubagentProgress(view, p);
-      return;
-    }
-    if (type === 'assistant.delta' || type === 'thinking.delta') {
-      pushSubagentText(view, type, p);
-      return;
-    }
-    if (type === 'tool.call.started') {
-      // 子代理的 TodoList 写：v2 清单会话级共享（写入 main 代理的 wire），
-      // 同样投射计划面板；不进子代理进度行。
-      if (String(p.name ?? '') === 'TodoList') {
-        const todos = (p.args as Json | undefined)?.todos;
-        if (Array.isArray(todos)) {
-          this.emit({ type: 'plan.update', turnId: this.currentTurn(), entries: mapTodoEntries(todos) ?? [] });
-        }
-        return;
-      }
-      const summary = displaySummary(p.display) || String(p.name ?? '');
-      if (summary) view.stream.setLine(`⚙ ${summary}`, { force: true });
-      // 工具调用打断正文：行源缓冲一并清掉，否则下一条正文会从上一段末尾推导出陈旧行。
-      view.stream.clearLineSource();
-      // 工具调用开新条目：入参原文 + 引擎自报的 toolKind（复用 displayView 口径）。
-      // 入参**不计大小全文**传入（2026-09-23 用户要求数据层去截断；旧口径
-      // truncateMiddle 到 2000 已废。共享件本就不截工具文本）。
-      view.stream.pushToolCall({
-        text: displaySummary(p.display) || String(p.name ?? 'tool'),
-        input: p.args == null ? '' : JSON.stringify(p.args),
-        toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
-        toolKind: displayView(p.display as Json | undefined).toolKind ?? 'other',
-      });
-      return;
-    }
-    if (type === 'tool.result') {
-      // 工具结果原文 —— 旧实现注释为「噪音」整条丢弃，展开视图里它是关键内容。
-      view.stream.pushToolResult({
-        text: String(p.name ?? ''),
-        output: String(p.output ?? ''),
-        toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
-        ok: p.isError !== true,
-      });
-      return;
-    }
-    if (type === 'turn.step.completed') {
-      pushSubagentUsage(view, p, (usage, calls) =>
-        this.addStepUsage(usage, { calls, model: view.model }),
-      );
-    }
-    // 其余（turn.* 等）不进卡 — 噪音。
-  }
-
-  /** 一帧卡内进度下发（进度行恒带，transcript 为增量条目）。共享件把
-   *  「先冲刷尾条再落结构事件」的时序与「行不被冲空」都定死在内部。 */
-  private emitSubagentProgress(toolCallId: string, frame: SubagentProgressFrame): void {
-    const card = buildToolCard({
-      turnId: this.currentTurn(),
-      toolCallId,
-      content: buildToolContent({ progress: frame }),
-    });
-    if (card) this.emit(card);
-  }
-
-  /** 回合收尾：清掉在途的转录节流定时器。定时器只负责补发尾条，条目与其最新
-   *  文本始终在流里 —— 后续任一事件或子代理终态 flush 都会照常重发，
-   *  此处只防陈旧定时器跨回合再补一枪；卡本身不随回合销毁（后台子代理跨回合）。 */
   private cancelSubagentCoalescers(): void {
-    for (const view of this.subagents.values()) view.stream.cancel();
-  }
-
-  /** 「Waiting up to Ns for task <id>」等待卡标题改写：后台任务 id 已登记
-   *  可读名（bgTaskNames）时换成名字，未登记保持原标题。 */
-  private rewriteBgWaitTitle(title: string): string {
-    const m = BG_WAIT_TITLE_RE.exec(title);
-    if (!m) return title;
-    const name = this.bgTaskNames.get(m[1]!.replace(/[.,;:]$/, ''));
-    if (!name) return title;
-    return L(`等待后台任务：${name}`, `Waiting for background task: ${name}`);
-  }
-
-
-  // -------------------------------------------------- 后台任务挂起账本
-  // background.task.*（KAP 精确链路）→ 共享账本（`../backgroundLedger`）的存活 /
-  // 待接续计数；「消停」判定与完成语义延迟的契约见 types.ts background.status /
-  // turn.ended.backgroundPending。普通任务沿用引擎事件唯一性与终态下溢补偿；
-  // 塔另有 spawned 提前帧，必须按本次执行的 key 配对，避免提前入账后双计。
-
-  /** started → register（alive+1）；terminated → settle（alive−1，已为 0 也照记
-   *  pending —— 引擎重启遗留的幽灵任务等 terminated 没有对应 started，事件本身
-   *  就是「有任务存在过」的证据）。计数变化由账本各自广播快照。
-   *
-   *  同一条事件还要**镜像进 rail 台账**（`background.task.*` 明细帧）：计数只够
-   *  撑起 counts-only 行条（不可展开，契约 502），KAP 明明带 description/kind/终态，
-   *  却让双端看不到「在跑什么」。明细与计数同源同灭（契约 506）：这里不入账的
-   *  任务（塔 / 匿名 / tombstone）两侧一起不入。 */
-  private onBackgroundTask(type: string, p: Json): void {
-    const info = (p.info ?? {}) as Json;
-    const title = info.description == null ? undefined : String(info.description);
-    const taskId = info.taskId == null ? '' : String(info.taskId);
-    const towerHandled = this.towerBackground.handleTask(type, info, title);
-    if (type === 'background.task.started') {
-      if (taskId && this.terminalTaskTombstones.has(`g${this.wireGen}:${taskId}`)) return;
-      if (!towerHandled) {
-        if (taskId) this.bg.register(`g${this.wireGen}:${taskId}`, title === undefined ? undefined : { title });
-        else this.bg.register();
-        this.upsertBackgroundTaskDetail(info);
-      }
-      // taskId → description，等待卡标题据此把裸 id 换成可读名。
-      if (taskId && title !== undefined) this.bgTaskNames.set(taskId, title);
-      return;
-    }
-    if (!towerHandled) {
-      // 引擎事实（taskService.fireTerminalEffects → notifyAgentTask →
-      // loop.notify({ turnScoped:false })）：**所有 detached 任务**（含后台 Bash / other）
-      // 终态后都会自起接续回合，故 pending 必须 +1；只有 lost 对账（引擎已不可知）
-      // 属保守多计 —— 宁可等 TTL 收敛，也不假报喜。
-      if (taskId) this.settleKapTask(taskId, title);
-      else this.bg.settle({ title, onUnderflow: 'compensate' });
-      this.settleBackgroundTaskDetail(info);
-    }
-  }
-
-  /** 明细台账上报（rail 可展开列表的数据源）：同一 taskId 只首报一次 ——
-   *  重连补投的 started 帧不得把已结算明细复活成第二条。 */
-  private upsertBackgroundTaskDetail(info: Json): void {
-    const task = buildKapBackgroundTaskDetail(info);
-    if (!task || this.bgTaskDetailIds.has(task.id)) return;
-    this.bgTaskDetailIds.add(task.id);
-    this.emit({ type: 'background.task.upsert', task });
-  }
-
-  /** 明细台账结算：**只结算自己造过的明细**（注册表 settle 对未知 id 幂等，
-   *  未上报过的孤儿终态仍只做计数下溢补偿，不凭空长出可展开项）。 */
-  private settleBackgroundTaskDetail(info: Json): void {
-    const taskId = info.taskId == null ? '' : String(info.taskId);
-    if (!taskId) return;
-    const id = kapBackgroundTaskDetailId(taskId);
-    if (!this.bgTaskDetailIds.delete(id)) return;
-    this.emit({
-      type: 'background.task.settled',
-      taskId: id,
-      status: kapBackgroundTaskTerminalStatus(info.status),
-    });
-  }
-
-  /** keyed 结算；key 未在 live 且未 tombstone 的孤儿终态回退一次无 key 补偿。 */
-  private settleKapTask(taskId: string, title?: string): void {
-    const key = `g${this.wireGen}:${taskId}`;
-    if (this.terminalTaskTombstones.has(key)) return;
-    this.terminalTaskTombstones.add(key);
-    if (this.terminalTaskTombstones.size > 1024) {
-      const oldest = this.terminalTaskTombstones.values().next().value;
-      if (oldest !== undefined) this.terminalTaskTombstones.delete(oldest);
-    }
-    if (this.bg.settle({ key, title, onUnderflow: 'compensate' })) return;
-    this.bg.settle({ title, onUnderflow: 'compensate' });
-  }
-
-  /** 明细台账随计数账本同批归零（契约 506）。**没有明细时不发 reset**：空台账帧
-   *  会凭空造出一个注册表，远端据此把「无明细引擎」误判成权威空台账而不再回落
-   *  消息派生（与 remoteService 的 `structuralRevision > 0` 门槛同因）。 */
-  private resetBackgroundTaskDetails(): void {
-    if (this.bgTaskDetailIds.size === 0) return;
-    this.bgTaskDetailIds.clear();
-    this.emit({ type: 'background.task.reset' });
+    this.subagentEvents.cancelSubagentCoalescers();
   }
 
   /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。 */
   private hasBackgroundPending(): boolean {
-    return this.bg.hasPending();
-  }
-
-  // -------------------------------------------------------------- helpers
-
-  /** 事件携带的引擎 prompt id 是否属于当前在途回合：我方记账键（prompt 提交时的
-   *  prompt_id；skill 回合是 'skill:<name>' 合成键）与 turn.started 帧带回来的引擎
-   *  真值（enginePromptId）任一命中即算 —— skill 回合的 REST 回包不回传 prompt_id，
-   *  少了这条通道就只能干等 turn.ended（而那一帧可能整帧丢失，见 turn.ended 注释）。 */
-  private matchesActivePrompt(rawPromptId: unknown): boolean {
-    const pid = rawPromptId == null ? '' : String(rawPromptId);
-    if (!pid) return false;
-    if (pid === this.active?.promptId) return true;
-    return this.active?.enginePromptId !== undefined && pid === this.active.enginePromptId;
+    return this.subagentEvents.hasPendingBackground();
   }
 
   private currentTurn(): number {
-    return this.active?.localTurn ?? this.bgTurn?.localTurn ?? this.compactTurn ?? this.turnId;
+    return this.eventStream.currentTurn();
   }
 
   // -------------------------------------------------- 工具卡状态机接线
@@ -3455,30 +1729,7 @@ export class KimiKapAdapter implements EngineAdapter {
 
   /** 本回合压缩卡 id（起跑/完成/取消同 id 配对；换回合重新取号）。 */
   private compactCardIdFor(): string {
-    const turnId = this.compactTurn ?? this.turnId;
-    if (this.compactCardId?.turnId !== turnId) {
-      this.compactCardId = { turnId, id: syntheticCardId('kap-compact') };
-    }
-    return this.compactCardId.id;
-  }
-
-  private emitCompactCard(input: {
-    turnId: number;
-    toolCallId: string;
-    title: string;
-    toolKind: 'compact' | 'other';
-    status: 'in_progress' | 'completed' | 'canceled';
-  }): void {
-    this.toolCards.emitUpsert(input);
-  }
-
-  private finishCompactTurn(turnId: number): void {
-    this.emit({ type: 'turn.ended', turnId, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
-    this.compactTurn = undefined;
-    this.cancelSubagentCoalescers();
-    if (!this.active && !this.bgTurn && !this.terminatedByEngine) {
-      this.emit({ type: 'session.status', status: 'idle' });
-    }
+    return this.eventStream.compactCardIdFor();
   }
 
   private async refreshStatus(): Promise<void> {

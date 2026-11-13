@@ -60,11 +60,6 @@
       "statements": 797,
       "bytes": 117646
     },
-    "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 695,
-      "statements": 1571,
-      "bytes": 184901
-    },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 705,
       "statements": 1670,
@@ -7629,6 +7624,38 @@
         "branches": 105,
         "statements": 364,
         "bytes": 35051
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 695,
+        "statements": 1571,
+        "bytes": 184901
+      },
+      "to": {
+        "branches": 238,
+        "statements": 738,
+        "bytes": 94442
+      },
+      "reason": "实测下降：branches 695→238, statements 1571→738, bytes 184901→94442"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 238,
+        "statements": 738,
+        "bytes": 94442
       },
       "to": {
         "branches": 0,
