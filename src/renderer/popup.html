@@ -21,7 +21,7 @@
       --btn-hover: #262522;
       --btn-active: #35494f;
       --tab-hover: rgba(255, 255, 255, 0.06);
-      --tab-active-top: #cea54b;
+      --tab-active-shadow: 0 2px 8px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.09);
       --tab-divider: rgba(255, 255, 255, 0.12);
       --input-bg: #121110;
       --input-fg: #e8e6df;
@@ -31,14 +31,14 @@
     }
 
     html[data-theme="light"] {
-      --tabstrip-bg: #ece6d8;
+      --tabstrip-bg: #e7e0cf;
       --bar-bg: #fffdfa;
       --bar-fg: #2c2a24;
       --bar-border: #dcd6c5;
       --btn-hover: #e8e2d2;
       --btn-active: #bcd3da;
       --tab-hover: rgba(0, 0, 0, 0.05);
-      --tab-active-top: #96721f;
+      --tab-active-shadow: 0 1px 4px rgba(55, 53, 47, 0.08), 0 0 0 1px rgba(55, 53, 47, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.9);
       --tab-divider: rgba(0, 0, 0, 0.15);
       --input-bg: #f8f5ec;
       --input-fg: #2c2a24;
@@ -48,14 +48,14 @@
     }
 
     html[data-theme="white"] {
-      --tabstrip-bg: #edf0f4;
+      --tabstrip-bg: #e4e8ee;
       --bar-bg: #ffffff;
       --bar-fg: #1f2328;
       --bar-border: #e1e4e8;
       --btn-hover: #eef1f5;
       --btn-active: #e0e3e7;
       --tab-hover: rgba(0, 0, 0, 0.04);
-      --tab-active-top: #96721f;
+      --tab-active-shadow: 0 1px 4px rgba(0, 0, 0, 0.07), 0 0 0 1px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.95);
       --tab-divider: rgba(0, 0, 0, 0.1);
       --input-bg: #f6f8fa;
       --input-fg: #1f2328;
@@ -215,7 +215,6 @@
       min-width: 60px;
       padding: 0 8px 0 12px;
       border: none;
-      border-top: 2px solid transparent;
       border-top-left-radius: 8px;
       border-top-right-radius: 8px;
       background: transparent;
@@ -264,17 +263,16 @@
       pointer-events: none;
     }
 
-    /* 活动页签：Chrome 经典反圆角 + 顶边黑金微光高光 + 与下方工具栏无缝融合 */
+    /* 活动页签：Chrome Refresh 中性浮起卡片 + 反圆角与下方工具栏无缝融合 */
     #tabs .tab.active {
       background: var(--bar-bg);
       color: var(--bar-fg);
       opacity: 1;
-      font-weight: 550;
+      font-weight: 600;
       z-index: 2;
-      border-top: 2px solid var(--tab-active-top);
       border-top-left-radius: 8px;
       border-top-right-radius: 8px;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
+      box-shadow: var(--tab-active-shadow);
     }
 
     /* 左右外反圆角 */
