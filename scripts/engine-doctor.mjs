@@ -33,8 +33,20 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { DIFF_NOISE_LABELS, diffOptionsFor, evaluateCandidate } from './engine-candidate-eval.mjs';
-import { evidenceSha256, promote as promoteEvidence } from './engine-evidence.mjs';
+import {
+  DIFF_NOISE_LABELS,
+  diffOptionsFor,
+  evaluateCandidate,
+  recomputeStagedExpected,
+} from './engine-candidate-eval.mjs';
+import {
+  DEFAULT_CERTIFICATION_PATH,
+  LEDGER_PATH,
+  computeCodeRevision,
+  evidenceSha256,
+  promote as promoteEvidence,
+  readLedger,
+} from './engine-evidence.mjs';
 import { buildReport, formatMarkdown } from './engine-wire-diff.mjs';
 import { buildCoverage, coverageSummary } from './engine-scenario-coverage.mjs';
 
@@ -192,9 +204,11 @@ export function parseArgs(argv) {
     engineVersion: undefined,
     timeoutSec: 600,
     repeat: 1,
+    repeatExplicit: false,
     evaluate: false,
     promote: false,
     write: false,
+    status: false,
     acceptStructuralChange: undefined,
     json: false,
     failOnVerdict: false,
@@ -233,8 +247,10 @@ export function parseArgs(argv) {
         throw new Error(`--repeat 必须是 1-${MAX_REPEAT} 的整数（收到 ${String(argv[i])}）`);
       }
       args.repeat = value;
+      args.repeatExplicit = true;
     } else if (flag === '--evaluate') args.evaluate = true;
     else if (flag === '--promote') args.promote = true;
+    else if (flag === '--status') args.status = true;
     else if (flag === '--accept-structural-change') {
       const value = argv[++i];
       if (value === undefined || value.trim() === '' || value.startsWith('--')) {
@@ -429,7 +445,15 @@ function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
   if (status === 'recorded' && existsSync(join(baseline, 'wire.jsonl'))) {
     try {
       // 传输层（http）与引擎可选噪声统一由 diffOptionsFor 控制（与 candidate-eval / promote / variance 同源）。
-      diff = buildReport(baseline, output, diffOptionsFor(args.engine));
+      const parsedDiff = buildReport(baseline, output, diffOptionsFor(args.engine));
+      if (Number(parsedDiff?.skipped ?? 0) > 0) {
+        diff = {
+          error: `wire.jsonl 解析失败（含 ${parsedDiff.skipped} 行非法 JSON，fail-closed）`,
+          skipped: parsedDiff.skipped,
+        };
+      } else {
+        diff = parsedDiff;
+      }
     } catch (err) {
       diff = { error: err instanceof Error ? err.message : String(err) };
     }
@@ -517,7 +541,7 @@ function stageRecordings(outDir, engine, scenarios, targetRoot) {
 function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
   const recorded = scenarios.filter((item) => item.status === 'recorded');
   if (recorded.length === 0) {
-    return { verdict: 'SKIPPED', note: '没有录制成功的场景，跳过语义评估。' };
+    return { ok: false, verdict: 'SKIPPED', note: '没有录制成功的场景，跳过语义评估。' };
   }
   const viewRoot = mkdtempSync(join(tmpdir(), 'cs-doctor-eval-'));
   try {
@@ -528,6 +552,7 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
       viewRoot,
     );
     const evaluate = io.evaluate ?? evaluateCandidate;
+    const isDryRun = io.evaluateDryRun === true;
     const result = evaluate(
       {
         engine,
@@ -535,7 +560,7 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
         out: join(outDir, 'candidate-eval'),
         timeoutSec: args.timeoutSec,
         json: false,
-        dryRun: io.evaluateDryRun === true,
+        dryRun: isDryRun,
       },
       {
         baselineRoot: io.snapshotsRoot,
@@ -546,14 +571,17 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
     );
     const verdict = result?.overall?.verdict ?? 'ERROR';
     return {
-      ok: verdict !== 'BLOCKED',
+      ok: verdict === 'PASS' || verdict === 'REVIEW',
       verdict,
+      dryRun: isDryRun || result?.scenarios?.some((row) => row.dryRun === true) === true,
+      candidateMeta: result?.candidateMeta,
       outDir: result?.outDir,
       expectedRecomputed: result?.expectedRecomputed === true,
       note: result?.note,
       scenarios: (result?.scenarios ?? []).map((row) => ({
         scenario: row.scenario,
         drive: row.drive,
+        ...(row.dryRun === true ? { dryRun: true } : {}),
         ...(row.error === undefined ? {} : { error: row.error }),
         structural: row.structural,
       })),
@@ -570,12 +598,66 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
 }
 
 /**
- * 晋级：dry-run 只打印计划；`--write` 才调用 engine-evidence 的 promote()。
- *
- * 来源纪律：recorder 只有在**未显式传 --engine-version** 时才会 probe 版本；
- * 传了即 `engineVersionSource: 'flag'`。flag 不是现场证据，本函数拒绝。
+ * 强校验：晋级必须绑定通过的语义评估，且覆盖全部分场景、型号/版本一致、无未解释失败。
  */
-function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) {
+function assertPromoteEvaluationGate({ report, scenarios, args, writeMode }) {
+  const evaluation = report.evaluation;
+  if (evaluation === undefined) {
+    throw new Error('--promote 缺少语义评估结果（evaluation）：禁止绕过语义评估直接晋级');
+  }
+  if (evaluation.verdict !== 'PASS' && evaluation.verdict !== 'REVIEW') {
+    const detail = evaluation.error ?? evaluation.note ?? String(evaluation.verdict);
+    throw new Error(`语义评估未通过（verdict=${String(evaluation.verdict)}）：${detail}`);
+  }
+  if (writeMode && evaluation.dryRun === true) {
+    throw new Error('--promote --write 拒绝 dry-run 语义评估：必须跑真实 vitest eval');
+  }
+  const evalRows = Array.isArray(evaluation.scenarios) ? evaluation.scenarios : [];
+  const rowByScenario = new Map(evalRows.map((row) => [row?.scenario, row]));
+  for (const item of scenarios) {
+    const row = rowByScenario.get(item.scenario);
+    if (row === undefined) {
+      throw new Error(`语义评估缺少场景 ${item.scenario} 的覆盖结果，拒绝晋级`);
+    }
+    if (writeMode && row.dryRun === true) {
+      throw new Error(`语义评估场景 ${item.scenario} 为 dry-run，拒绝 --promote --write`);
+    }
+    if (row.drive !== 'ok') {
+      throw new Error(`语义评估场景 ${item.scenario} 失败（drive=${String(row.drive)}）：${row.error ?? '未知错误'}`);
+    }
+    if (row.error !== undefined) {
+      throw new Error(`语义评估场景 ${item.scenario} 存在未解决错误：${String(row.error)}`);
+    }
+    const sv = row.structural?.verdict;
+    if (row.structural?.error !== undefined || sv === 'BLOCKING' || sv === 'INCONCLUSIVE') {
+      throw new Error(`语义评估场景 ${item.scenario} 结构判定阻断（${String(sv ?? row.structural?.error)}）`);
+    }
+  }
+  const versions = [...new Set(scenarios.map((s) => s.engineVersion).filter(Boolean))];
+  const evalVersions = evaluation.candidateMeta?.engineVersions;
+  if (Array.isArray(evalVersions) && (evalVersions.length !== 1 || evalVersions[0] !== versions[0])) {
+    throw new Error(
+      `语义评估版本 (${evalVersions.join(',')}) 与待晋级录制版本 (${versions.join(',')}) 不一致`,
+    );
+  }
+  const candidateModels = [...new Set(scenarios.map((s) => s.probeModelId).filter(Boolean))].sort();
+  const evalModels = evaluation.candidateMeta?.modelIds;
+  if (
+    Array.isArray(evalModels) &&
+    candidateModels.length > 0 &&
+    args.modelId !== undefined &&
+    evalModels.length > 0 &&
+    !evalModels.includes(args.modelId)
+  ) {
+    throw new Error(`语义评估模型 (${evalModels.join(',')}) 与指定的 --model-id (${args.modelId}) 不一致`);
+  }
+}
+
+/**
+ * 晋级：dry-run 打印计划；`--write` 先在隔离 staging 根重算 expected.json，
+ * 再调单写口事务化 `promote()`（含失败全回滚与同步更新 engineCertification.ts）。
+ */
+function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report, io }) {
   const recorded = scenarios.filter((item) => item.status === 'recorded');
   if (recorded.length !== scenarios.length) {
     throw new Error('--promote 需要全部场景录制成功（存在失败场景时拒绝晋级）');
@@ -604,50 +686,65 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
   if (typeof version !== 'string' || version.trim() === '') {
     throw new Error('候选场景缺少 engineVersion，无法晋级');
   }
+  // 模型指纹一致性：若录制出多种模型且未一致约束，直接暴露给审阅并阻止静默混拼。
+  const modelSet = new Set(metas.map((item) => item.meta.modelId).filter((v) => typeof v === 'string' && v.trim() !== ''));
   const names = recorded.map((item) => item.scenario).sort();
-  // 结构变化审计：晋级 = 把候选 wire 烤成新真值。若候选相对 live 基线有结构差异
-  // （新增/删除帧、字段类型变化、工具形态变化），必须先显式审阅并给出理由，
-  // 否则「换个版本重录一次」就能把上游的静默协议漂移固化成期望值。
-  // 注意：这不是「新帧检测」——`engine-wire-diff` 早就把新增帧判 BLOCKING；
-  // 这里堵的是「检测到之后的动作」：把 blocking 硬写成空数组直接晋级。
   const structural = [];
+  const parseErrors = [];
   for (const item of recorded) {
     const liveWire = join(snapshotsRoot, engine, item.scenario, 'wire.jsonl');
     const candidateWire = join(item.output, 'wire.jsonl');
-    if (!existsSync(liveWire) || !existsSync(candidateWire)) continue; // 新引擎/新场景没有基线可比
-    let report;
+    if (!existsSync(liveWire) || !existsSync(candidateWire)) continue;
+    let diffReport;
     try {
-      report = buildReport(liveWire, candidateWire, diffOptionsFor(engine));
-    } catch {
-      continue; // 解析失败交给回放阶段判红，这里不重复造错
+      diffReport = buildReport(liveWire, candidateWire, diffOptionsFor(engine));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      parseErrors.push(`${item.scenario}：wire diff 解析失败（${msg}）`);
+      structural.push({
+        scenario: item.scenario,
+        structural: null,
+        error: msg,
+        frames: ['parse-error'],
+      });
+      continue;
     }
-    const count = Number(report?.summary?.structural ?? 0);
+    if (Number(diffReport?.skipped ?? 0) > 0) {
+      const msg = `含 ${diffReport.skipped} 行非法 JSON`;
+      parseErrors.push(`${item.scenario}：wire diff 解析失败（${msg}）`);
+      structural.push({
+        scenario: item.scenario,
+        structural: null,
+        error: msg,
+        frames: ['parse-error'],
+      });
+      continue;
+    }
+    const count = Number(diffReport?.summary?.structural ?? 0);
     if (count > 0) {
       structural.push({
         scenario: item.scenario,
         structural: count,
-        frames: (report.frames ?? []).slice(0, 5).map((frame) => frame.label),
+        frames: (diffReport.frames ?? []).slice(0, 5).map((frame) => frame.label),
       });
     }
   }
   const acceptReason = args.acceptStructuralChange;
-  const blocking =
+  const diffBlocking =
     acceptReason === undefined
-      ? structural.map(
-          (item) =>
-            `${item.scenario}：${item.structural} 处 wire 结构变化（${item.frames.join(' / ')}）`,
-        )
+      ? structural
+          .filter((item) => item.error === undefined)
+          .map(
+            (item) =>
+              `${item.scenario}：${item.structural} 处 wire 结构变化（${item.frames.join(' / ')}）`,
+          )
       : [];
+  // 解析失败（wire 损坏/非法 JSON）永不接受跳过，强制 fail-closed。
+  const blocking = [...parseErrors, ...diffBlocking];
+
   const viewRoot = mkdtempSync(join(tmpdir(), 'cs-doctor-promote-'));
   try {
     stageRecordings(outDir, engine, names, viewRoot);
-    const missing = ['expected.json'].filter((file) =>
-      recorded.some((item) => !existsSync(join(item.output, file))),
-    );
-    const hasExpected = missing.length === 0;
-    const sha = hasExpected
-      ? (io.evidenceSha256 ?? evidenceSha256)(engine, names, viewRoot)
-      : undefined;
     const archived = recorded.map((item) => {
       const liveMeta = readJson(join(snapshotsRoot, engine, item.scenario, 'snapshot.json'));
       const oldVersion = liveMeta?.engineVersion ?? 'unknown';
@@ -658,31 +755,43 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
       };
     });
     const manifestLine = `  ${engine}: ['${version}'],`;
+
     if (args.write !== true) {
+      const missing = ['expected.json'].filter((file) =>
+        recorded.some((item) => !existsSync(join(item.output, file))),
+      );
+      const sha = missing.length === 0 ? (io.evidenceSha256 ?? evidenceSha256)(engine, names, viewRoot) : undefined;
       return {
         dryRun: true,
         written: false,
         engine,
         version,
+        models: [...modelSet],
         scenarios: names,
         evidenceSha256: sha ?? null,
         missingFiles: missing,
         archived,
         manifestLine,
         structural,
+        parseErrors,
         blocking,
+        evaluationVerdict: report.evaluation?.verdict ?? null,
         nextSteps: [
-          ...(blocking.length > 0
-            ? [
-                `候选相对基线有 ${blocking.length} 个场景的结构变化：逐条看 wire diff，确认是上游有意变更后，` +
-                  '带 --accept-structural-change "<看了什么、为什么可接受>" 重新执行才会真正晋级。',
-              ]
+          ...(parseErrors.length > 0
+            ? [`存在 ${parseErrors.length} 个 wire 解析错误（fail-closed，不可用 --accept-structural-change 跳过）`]
             : []),
-          '补齐 expected.json 后加 --write 才会真正调用 promote()。',
-          `把清单行写进 src/shared/engineCertification.ts：${manifestLine}`,
-          'npx vitest run test/engineCertification.snapshots.test.ts',
+          ...(diffBlocking.length > 0
+            ? [
+                `候选相对基线有 ${diffBlocking.length} 个场景的结构变化：逐条看 wire diff，确认是上游有意变更后，` +
+                  '带 --accept-structural-change "<看了什么、为什么可接受>" 并加 --write 重新执行（将自动在隔离 staging 根重算 expected.json 并事务晋级）。',
+              ]
+            : ['加 --write 即可在隔离 staging 根重算 expected.json 并原子晋级（无需手改 test/snapshots）。']),
         ],
       };
+    }
+
+    if (parseErrors.length > 0) {
+      throw new Error(`--promote --write 拒绝（fail-closed）：wire 解析失败 ——\n  ${parseErrors.join('\n  ')}`);
     }
     if (blocking.length > 0) {
       throw new Error(
@@ -691,13 +800,29 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
           '确实可接受时加 --accept-structural-change "<理由>"（理由会写进台账 anomalies）。',
       );
     }
-    if (!hasExpected) {
-      throw new Error(
-        '--promote --write 需要候选三件套（wire.jsonl + snapshot.json + expected.json）：' +
-          '录制器按纪律不写 expected.json。请先按 S4 把候选 wire 装进基线根并显式授权 ' +
-          'CS_SNAPSHOT=refresh CS_SNAPSHOT_ALLOW_WRITE=1 重算、逐条审阅后，再对含三件套的候选目录晋级。',
-      );
+
+    // staging 独立重算 expected.json（若候选尚缺 expected.json）：永不碰基线根，重算失败即阻断晋级。
+    let stagedExpected = false;
+    const missingExpected = names.filter((s) => !existsSync(join(viewRoot, engine, s, 'expected.json')));
+    if (missingExpected.length > 0) {
+      const stageFn = io.stageExpected ?? recomputeStagedExpected;
+      stageFn({
+        engine,
+        scenarios: names,
+        stagedRoot: viewRoot,
+        testFiles: io.testFiles,
+        timeoutSec: args.timeoutSec,
+        spawn: io.evalSpawnSync,
+      });
+      for (const s of names) {
+        if (!existsSync(join(viewRoot, engine, s, 'expected.json'))) {
+          throw new Error(`staging 期望重算完成后仍缺少 ${engine}/${s}/expected.json`);
+        }
+      }
+      stagedExpected = true;
     }
+
+    const sha = (io.evidenceSha256 ?? evidenceSha256)(engine, names, viewRoot);
     const anomalyEntry =
       acceptReason === undefined
         ? undefined
@@ -713,15 +838,20 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
         blocking,
         evidenceSha256: sha,
         engineVersionSource: 'probe',
+        evaluation: report.evaluation,
         ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
       },
       ...(io.ledgerPath === undefined ? {} : { ledgerPath: io.ledgerPath }),
+      ...(io.certificationPath === undefined ? {} : { certificationPath: io.certificationPath }),
     });
     return {
       dryRun: false,
       written: true,
+      stagedExpected,
+      certificationUpdated: result?.certificationUpdated === true,
       engine,
       version,
+      models: [...modelSet],
       scenarios: names,
       evidenceSha256: result?.entry?.evidenceSha256 ?? sha,
       archived: result?.archived ?? archived,
@@ -729,11 +859,32 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
       ledgerEntries: result?.ledger?.entries?.length,
       structural,
       acceptedStructuralChange: acceptReason ?? null,
+      evaluationVerdict: report.evaluation?.verdict ?? null,
       nextSteps: result?.nextSteps ?? [],
     };
   } finally {
     rmSync(viewRoot, { recursive: true, force: true });
   }
+}
+
+function loadVarianceCache(cachePath) {
+  if (!cachePath || !existsSync(cachePath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveVarianceCache(cachePath, cache) {
+  if (!cachePath) return;
+  mkdirSync(dirname(cachePath), { recursive: true });
+  writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}\n`, 'utf8');
+}
+
+function varianceCacheKey({ engine, scenario, version, modelId, configSha }) {
+  return [engine, scenario, version ?? '', modelId ?? '', configSha ?? ''].join('|');
 }
 
 export function runDoctor(args, io = {}) {
@@ -744,9 +895,18 @@ export function runDoctor(args, io = {}) {
   const engine = args.engine;
   const snapshotsRoot = io.snapshotsRoot ?? SNAPSHOTS;
   const repeat = args.repeat ?? 1;
+  const repeatExplicit = args.repeatExplicit === true;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const outDir = resolve(args.out ?? join(ROOT, '.dev', 'engine-doctor', `${engine}-${stamp}`));
   mkdirSync(outDir, { recursive: true });
+
+  // 按需方差缓存：真实引擎用 .dev/engine-doctor/variance-cache.json；合成根/单测隔离在 outDir 内避免污染工作区。
+  const varianceCachePath =
+    io.varianceCachePath ??
+    (io.snapshotsRoot !== undefined ? join(outDir, '_variance-cache.json') : join(ROOT, '.dev', 'engine-doctor', 'variance-cache.json'));
+  const varianceCache = loadVarianceCache(varianceCachePath);
+  const codeRevision = io.codeRevision ?? computeCodeRevision(engine);
+  const configSha = codeRevision?.filesSha256 ?? '';
 
   const env = { ...process.env };
   if (args.candidate !== undefined) {
@@ -757,45 +917,105 @@ export function runDoctor(args, io = {}) {
     env.PATH = `${candidate}${delimiter}${env.PATH ?? ''}`;
   }
 
+  const pushRecordedRun = (runs, run, output, recorded) => {
+    runs.push({
+      run,
+      output,
+      status: recorded.status,
+      engineVersion: recorded.meta?.engineVersion,
+      engineVersionSource: recorded.meta?.engineVersionSource,
+      protocolGen: recorded.meta?.protocolGen,
+      modelId: recorded.meta?.modelId,
+      ...(recorded.diff === undefined ? {} : { diff: recorded.diff }),
+      ...(recorded.sameVersion === true ? { sameVersion: true } : {}),
+      ...(recorded.timedOut === true ? { timedOut: true } : {}),
+      ...(recorded.modelMismatch === undefined ? {} : { modelMismatch: recorded.modelMismatch }),
+      // 探针模型（及其来源）要一路带到报告：`recordOnce` 里算出来的字段不会自动进 runs。
+      ...(recorded.probeModelId === undefined ? {} : { probeModelId: recorded.probeModelId }),
+      ...(recorded.probeModelSource === undefined ? {} : { probeModelSource: recorded.probeModelSource }),
+      ...(recorded.stderr === undefined ? {} : { stderr: recorded.stderr, stdout: recorded.stdout }),
+    });
+    log(
+      `[doctor] ${engine}/${recorded.scenario ?? ''}${run === 1 ? '' : `（第 ${run} 次）`}: ${recorded.status}${
+        recorded.timedOut === true ? '（超时）' : ''
+      }${
+        recorded.diff?.frames !== undefined
+          ? `（结构差异 ${recorded.diff.frames.length} 个 label）`
+          : ''
+      }`,
+    );
+  };
+
+  let varianceCacheDirty = false;
   const scenarios = [];
   for (const scenario of args.scenarios) {
     const baseline = join(snapshotsRoot, engine, scenario);
     const runs = [];
-    for (let run = 1; run <= repeat; run += 1) {
-      const output = run === 1 ? join(outDir, scenario) : join(outDir, `repeat-${run}`, scenario);
-      const runLabel = run === 1 ? '' : `（第 ${run}/${repeat} 次）`;
-      log(
-        `[doctor] ${engine}/${scenario}${runLabel}: 录制中…（真实引擎调用，会产生 token 用量）`,
-      );
-      const recorded = recordOnce({ spawn, engine, scenario, output, baseline, args, env });
-      runs.push({
-        run,
-        output,
-        status: recorded.status,
-        engineVersion: recorded.meta?.engineVersion,
-        engineVersionSource: recorded.meta?.engineVersionSource,
-        protocolGen: recorded.meta?.protocolGen,
-        ...(recorded.diff === undefined ? {} : { diff: recorded.diff }),
-        ...(recorded.sameVersion === true ? { sameVersion: true } : {}),
-        ...(recorded.timedOut === true ? { timedOut: true } : {}),
-        ...(recorded.modelMismatch === undefined ? {} : { modelMismatch: recorded.modelMismatch }),
-        // 探针模型（及其来源）要一路带到报告：`recordOnce` 里算出来的字段不会自动进 runs。
-        ...(recorded.probeModelId === undefined ? {} : { probeModelId: recorded.probeModelId }),
-        ...(recorded.probeModelSource === undefined ? {} : { probeModelSource: recorded.probeModelSource }),
-        ...(recorded.stderr === undefined ? {} : { stderr: recorded.stderr, stdout: recorded.stdout }),
-      });
-      log(
-        `[doctor] ${engine}/${scenario}${runLabel}: ${recorded.status}${recorded.timedOut === true ? '（超时）' : ''}${
-          recorded.diff?.frames !== undefined
-            ? `（结构差异 ${recorded.diff.frames.length} 个 label）`
-            : ''
-        }`,
-      );
-      // 首次录制失败时后续重复只烧 token；直接停。
-      if (recorded.status !== 'recorded') break;
+    const out1 = join(outDir, scenario);
+    log(`[doctor] ${engine}/${scenario}: 录制中…（真实引擎调用，会产生 token 用量）`);
+    const first = recordOnce({ spawn, engine, scenario, output: out1, baseline, args, env });
+    pushRecordedRun(runs, 1, out1, { ...first, scenario });
+
+    // 按需方差：
+    //   1) explicit --repeat >= 2: 录满指定次数；
+    //   2) repeat == 1 且首次 CLEAN 且同模型指纹: 直接放行（不额外烧 token）；
+    //   3) repeat == 1 且存在 diff/解析错误/modelMismatch:
+    //      若 varianceCache 命中相同 (engine, scenario, version, modelId, configSha) → 放行；
+    //      否则若未显式强制 --repeat 1 → 自动触发第 2 次复录并写缓存（variance=0 时）。
+    const hasDiffOrAnomaly =
+      first.status === 'recorded' &&
+      (first.diff?.error !== undefined ||
+        (first.diff?.frames?.length ?? 0) > 0 ||
+        (first.diff?.summary?.structural ?? 0) > 0 ||
+        first.modelMismatch !== undefined);
+    const cacheKey = varianceCacheKey({
+      engine,
+      scenario,
+      version: first.meta?.engineVersion,
+      modelId: first.probeModelId ?? first.meta?.modelId,
+      configSha,
+    });
+    const cacheHit = varianceCache[cacheKey] !== undefined && varianceCache[cacheKey]?.structural === 0;
+    let autoRepeated = false;
+    let varianceUnverified = false;
+
+    if (first.status === 'recorded') {
+      if (repeat >= 2) {
+        for (let run = 2; run <= repeat; run += 1) {
+          const output = join(outDir, `repeat-${run}`, scenario);
+          log(`[doctor] ${engine}/${scenario}（第 ${run}/${repeat} 次）: 录制中…`);
+          const rec = recordOnce({ spawn, engine, scenario, output, baseline, args, env });
+          pushRecordedRun(runs, run, output, { ...rec, scenario });
+          if (rec.status !== 'recorded') break;
+        }
+      } else if (hasDiffOrAnomaly && !cacheHit) {
+        if (repeatExplicit) {
+          varianceUnverified = true;
+        } else {
+          autoRepeated = true;
+          const output2 = join(outDir, 'repeat-2', scenario);
+          log(`[doctor] ${engine}/${scenario}: 发现结构差异/异常且无方差缓存，按需自动复录第 2 次…`);
+          const rec2 = recordOnce({ spawn, engine, scenario, output: output2, baseline, args, env });
+          pushRecordedRun(runs, 2, output2, { ...rec2, scenario });
+        }
+      }
     }
+
     const primary = runs[0];
     const variance = computeVariance(runs, args.engine);
+    if (
+      variance !== undefined &&
+      variance.error === undefined &&
+      (variance.summary?.structural ?? 0) === 0
+    ) {
+      varianceCache[cacheKey] = {
+        structural: 0,
+        verifiedAt: new Date().toISOString(),
+        version: first.meta?.engineVersion ?? null,
+        modelId: first.probeModelId ?? first.meta?.modelId ?? null,
+      };
+      varianceCacheDirty = true;
+    }
     const baselineStructural = primary?.diff?.summary?.structural ?? 0;
     const inconclusive =
       variance === undefined
@@ -813,6 +1033,9 @@ export function runDoctor(args, io = {}) {
       protocolGen: primary.protocolGen,
       diff: primary.diff,
       repeats: runs,
+      ...(autoRepeated ? { autoRepeated: true } : {}),
+      ...(cacheHit ? { varianceCacheHit: true } : {}),
+      ...(varianceUnverified ? { varianceUnverified: true } : {}),
       ...(primary.sameVersion === true ? { sameVersion: true } : {}),
       ...(primary.timedOut === true ? { timedOut: true } : {}),
       ...(primary.modelMismatch === undefined ? {} : { modelMismatch: primary.modelMismatch }),
@@ -824,6 +1047,9 @@ export function runDoctor(args, io = {}) {
         ? {}
         : { stderr: primary.stderr, stdout: primary.stdout }),
     });
+  }
+  if (varianceCacheDirty) {
+    saveVarianceCache(varianceCachePath, varianceCache);
   }
 
   // 引擎侧已知异常（登记在认证台账 anomalies 里）：不改本端代码，只在此点名，供下次升级复查。
@@ -859,10 +1085,11 @@ export function runDoctor(args, io = {}) {
     // 降级**不静默**：`catalogDrift` 记下来，报告里如实点名「目录新增 N 处，未阻断」。
     diffBlocking: scenarios.some(
       (item) =>
-        item.modelMismatch === undefined &&
-        item.sameVersion !== true &&
-        (item.diff?.verdict === 'BLOCKING' || item.diff?.verdict === 'INCONCLUSIVE') &&
-        !catalogAdditionsOnly(item.diff),
+        item.diff?.error !== undefined ||
+        (item.modelMismatch === undefined &&
+          item.sameVersion !== true &&
+          (item.diff?.verdict === 'BLOCKING' || item.diff?.verdict === 'INCONCLUSIVE') &&
+          !catalogAdditionsOnly(item.diff)),
     ),
     // 方差 >= 本次与基线的差异 → 该场景不可归因（n>1 才有方差）。
     inconclusive: scenarios.some((item) => item.inconclusive === true),
@@ -904,17 +1131,41 @@ export function runDoctor(args, io = {}) {
             )
           ? 'REVIEW'
           : 'CLEAN';
-  if (args.evaluate === true) {
-    report.evaluation = buildEvaluation({ args, outDir, engine, scenarios, io, log });
-  }
+  // `--promote` 先做廉价前提检查（成功/方差/probe来源），避免把不合资格的录制送进昂贵的 vitest eval。
   if (args.promote === true) {
+    if (!report.ok) {
+      throw new Error('存在录制失败场景，拒绝晋级');
+    }
+    const nonProbe = scenarios.find((item) => item.engineVersionSource !== 'probe');
+    if (nonProbe !== undefined) {
+      throw new Error(
+        `${engine}/${nonProbe.scenario} 的 engineVersionSource=${String(nonProbe.engineVersionSource)}，` +
+          '只有 probe（现场探测）才能晋级；flag（--engine-version 指定）不得冒充证据。',
+      );
+    }
+    const diffParseErr = scenarios.find((item) => item.diff?.error !== undefined);
+    if (diffParseErr !== undefined) {
+      throw new Error(
+        `wire diff 解析失败（fail-closed，不可绕过）：${diffParseErr.scenario} — ${diffParseErr.diff.error}`,
+      );
+    }
     if (report.inconclusive) {
       throw new Error('存在不可归因方差（INCONCLUSIVE），拒绝晋级：请先加大 --repeat 看清抖动或消除差异');
     }
-    if (report.evaluation?.verdict === 'BLOCKED') {
-      throw new Error('语义评估 BLOCKED，拒绝晋级');
+    const unverified = scenarios.filter((item) => item.varianceUnverified === true).map((item) => item.scenario);
+    if (unverified.length > 0) {
+      throw new Error(
+        `场景 ${unverified.join(', ')} 存在差异/异常但强制 --repeat 1 跳过了方差校验，拒绝晋级（去掉 --repeat 1 或加大 --repeat）`,
+      );
     }
-    report.promotion = buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io });
+  }
+  // `--promote` 自动绑定语义评估，禁止绕过 eval 直接晋级。
+  if (args.evaluate === true || args.promote === true) {
+    report.evaluation = buildEvaluation({ args, outDir, engine, scenarios, io, log });
+  }
+  if (args.promote === true) {
+    assertPromoteEvaluationGate({ report, scenarios, args, writeMode: args.write === true });
+    report.promotion = buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report, io });
   }
   // 覆盖盘面必须进**落盘报告**（不只是 stdout）：读 report.json 的消费方同样需要它。
   report.coverage = coverageSummary();
@@ -1241,6 +1492,165 @@ export function formatDoctorMarkdown(report) {
   return lines.join('\n');
 }
 
+/**
+ * 解析 `src/shared/engineCertification.ts` 中的认证清单（纯文本读，不触盘/无 tsx 依赖）。
+ */
+function readCertifiedManifestMap(certPath = DEFAULT_CERTIFICATION_PATH) {
+  const map = new Map();
+  if (!existsSync(certPath)) return map;
+  const source = readFileSync(certPath, 'utf8');
+  const block = /export const ENGINE_CERTIFIED_VERSIONS[^=]*=\s*\{([\s\S]*?)\n\};/.exec(source);
+  if (!block) return map;
+  for (const m of block[1].matchAll(/^\s*([a-z0-9-]+):\s*\[([^\]]*)\]/gm)) {
+    const engine = m[1];
+    const versions = [...m[2].matchAll(/'([^']+)'/g)].map((item) => item[1]);
+    map.set(engine, versions);
+  }
+  return map;
+}
+
+/** 从 `.dev/engine-doctor/<engine>-*` 找最近一次落盘 `report.json`（只读）。 */
+function findLatestDoctorReport(engine, doctorDirRoot = join(ROOT, '.dev', 'engine-doctor')) {
+  if (!existsSync(doctorDirRoot)) return undefined;
+  const dirs = readdirSync(doctorDirRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(`${engine}-`))
+    .map((entry) => ({
+      name: entry.name,
+      dir: join(doctorDirRoot, entry.name),
+      reportPath: join(doctorDirRoot, entry.name, 'report.json'),
+    }))
+    .filter((entry) => existsSync(entry.reportPath))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const latest = dirs[dirs.length - 1];
+  if (!latest) return undefined;
+  const parsed = readJson(latest.reportPath);
+  return parsed === undefined ? undefined : { dir: latest.dir, report: parsed };
+}
+
+/**
+ * 单引擎 / 全引擎升级进度汇总（`--status`）：
+ *   只读聚合：当前所处阶段、缺项证据与唯一推荐下一步命令。
+ */
+export function getUpgradeStatus({
+  engine,
+  out,
+  doctorDirRoot = join(ROOT, '.dev', 'engine-doctor'),
+  ledgerPath = LEDGER_PATH,
+  certificationPath = DEFAULT_CERTIFICATION_PATH,
+} = {}) {
+  const certifiedMap = readCertifiedManifestMap(certificationPath);
+  const coverage = buildCoverage();
+  const ledger = existsSync(ledgerPath) ? readLedger(ledgerPath) : { version: 1, entries: [] };
+  const allEngines = engine !== undefined ? [engine] : [...new Set([...DOCTOR_ENGINES, ...DOCTOR_T2_ENGINES])];
+
+  const engines = allEngines.map((eng) => {
+    const tier = DOCTOR_ENGINES.includes(eng) ? 1 : 2;
+    const certifiedVersions = certifiedMap.get(eng) ?? [];
+    const liveLedger = ledger.entries.find(
+      (item) => item.engine === eng && (item.evidenceStatus ?? 'live') === 'live',
+    );
+    const engineRows = coverage.rows.filter((r) => r.engine === eng);
+    const missingCoverage = engineRows.filter((r) => r.status === 'missing').map((r) => r.scenario);
+    const blockedCoverage = engineRows.filter((r) => r.status === 'blocked').map((r) => r.scenario);
+
+    const explicitReport = out && engine === eng ? readJson(join(resolve(out), 'report.json')) : undefined;
+    const latest =
+      explicitReport !== undefined
+        ? { dir: resolve(out), report: explicitReport }
+        : findLatestDoctorReport(eng, doctorDirRoot);
+    const rep = latest?.report;
+
+    const missingEvidence = [];
+    if (certifiedVersions.length === 0) missingEvidence.push('未进入 engineCertification.ts 认证清单');
+    if (liveLedger === undefined) missingEvidence.push('缺少 live 认证台账条目');
+    else if (liveLedger.engineVersionSource !== 'probe') {
+      missingEvidence.push(`live 台账版本来源=${liveLedger.engineVersionSource}（非 probe）`);
+    }
+    if (missingCoverage.length > 0) missingEvidence.push(`覆盖缺口: ${missingCoverage.join(', ')}`);
+    if (blockedCoverage.length > 0) missingEvidence.push(`blocked 场景: ${blockedCoverage.join(', ')}`);
+
+    let stage = 'IDLE';
+    let nextCommand = `node scripts/engine-doctor.mjs --engine ${eng}`;
+    if (rep !== undefined) {
+      if (!rep.ok) {
+        stage = 'RECORD_FAILED';
+        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --keep-wire`;
+      } else if (rep.inconclusive === true) {
+        stage = 'INCONCLUSIVE';
+        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --repeat 3`;
+      } else if (rep.promotion?.written === true) {
+        stage = 'PROMOTED';
+        nextCommand = `npx vitest run test/engineCertification.snapshots.test.ts`;
+      } else if (rep.diffBlocking) {
+        stage = 'BLOCKED_STRUCTURAL_DIFF';
+        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --promote --accept-structural-change "<审阅理由>" --write`;
+      } else if (rep.evaluation?.verdict === 'BLOCKED' || rep.evaluation?.verdict === 'ERROR') {
+        stage = 'EVAL_BLOCKED';
+        nextCommand = `npx vitest run test/snapshot/${eng === 'pi' ? '../piSnapshot' : eng}.replay.test.ts`;
+      } else if (rep.evaluation?.verdict === 'PASS' || rep.evaluation?.verdict === 'REVIEW') {
+        stage = 'EVALUATED_READY_FOR_PROMOTE';
+        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --promote --write`;
+      } else {
+        stage = 'RECORDED_NEEDS_EVALUATE';
+        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --promote --write`;
+      }
+      if (rep.evaluation === undefined && rep.ok) {
+        missingEvidence.push('最新体检尚未执行语义评估（--evaluate）');
+      }
+      if (rep.promotion?.written !== true && rep.ok && !rep.diffBlocking) {
+        missingEvidence.push('最新候选尚未通过 --promote --write 晋级');
+      }
+    }
+
+    return {
+      engine: eng,
+      tier: `T${tier}`,
+      certifiedVersions,
+      ledgerVersion: liveLedger?.version ?? null,
+      ledgerSource: liveLedger?.engineVersionSource ?? null,
+      recordedAt: liveLedger?.recordedAt ?? null,
+      revision: liveLedger?.revision ?? null,
+      latestDoctor: rep === undefined
+        ? null
+        : {
+            dir: latest.dir,
+            generatedAt: rep.generatedAt,
+            verdict: rep.verdict,
+            evaluationVerdict: rep.evaluation?.verdict ?? null,
+            promoted: rep.promotion?.written === true,
+            candidateVersions: [...new Set((rep.scenarios ?? []).map((s) => s.engineVersion).filter(Boolean))],
+          },
+      stage,
+      missingEvidence,
+      nextCommand,
+    };
+  });
+
+  return { generatedAt: new Date().toISOString(), engines };
+}
+
+export function formatStatusMarkdown(status) {
+  const lines = [
+    '# 引擎认证与升级状态（--status）',
+    '',
+    '| 引擎 | 档位 | 清单版本 | 台账来源 | 阶段 | 最近体检 | 下一步建议命令 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+  ];
+  for (const row of status.engines) {
+    const latest = row.latestDoctor
+      ? `${row.latestDoctor.verdict} (eval=${row.latestDoctor.evaluationVerdict ?? '-'})`
+      : '-';
+    lines.push(
+      `| ${row.engine} | ${row.tier} | ${row.certifiedVersions.join(',') || '-'} | ${row.ledgerSource ?? '-'} | ${row.stage} | ${latest} | \`${row.nextCommand}\` |`,
+    );
+  }
+  for (const row of status.engines) {
+    if (row.missingEvidence.length === 0) continue;
+    lines.push('', `## ${row.engine} 缺项证据`, ...row.missingEvidence.map((item) => `- ${item}`));
+  }
+  return lines.join('\n');
+}
+
 function selftest() {
   const assert = (condition, message) => {
     if (!condition) throw new Error(message);
@@ -1533,7 +1943,7 @@ function selftest() {
     };
     const report = runDoctor(
       { engine: 'kimi', scenarios: ['basic-turn'], out: tempDir, timeoutSec: 1 },
-      { spawnSync: fakeSpawn, log: () => {} },
+      { spawnSync: fakeSpawn, varianceCachePath: join(tempDir, '_variance-cache.json'), log: () => {} },
     );
     assert(report.ok === true, '浅跑 runDoctor：fake spawn 成功时报告应为 ok');
     assert(report.scenarios.length === 1, '浅跑 runDoctor：场景数不符');
@@ -1696,6 +2106,23 @@ function selftest() {
       join(baselineRoot, 'kimi', 'basic-turn', 'snapshot.json'),
       'utf8',
     );
+    const passEval = () => ({
+      overall: { verdict: 'PASS' },
+      candidateMeta: { engineVersions: ['2.0.0'], engineVersionSources: ['probe'], modelIds: [] },
+      scenarios: [{ scenario: 'basic-turn', drive: 'ok', structural: { verdict: 'CLEAN' } }],
+    });
+    const fakeEvalSpawn = (_cmd, argv) => {
+      const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+      if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const fakeStage = ({ engine: stEngine, scenarios: stScenarios, stagedRoot }) => {
+      for (const s of stScenarios) {
+        writeFileSync(join(stagedRoot, stEngine, s, 'expected.json'), '{"staged":true}\n');
+      }
+      return { stagedRoot, scenarios: stScenarios.map((s) => ({ scenario: s, passed: 1 })) };
+    };
+
     const promoteReport = runDoctor(
       {
         engine: 'kimi',
@@ -1705,7 +2132,7 @@ function selftest() {
         promote: true,
         write: false,
       },
-      { spawnSync: probeSpawn, snapshotsRoot: baselineRoot, log: () => {} },
+      { spawnSync: probeSpawn, snapshotsRoot: baselineRoot, evaluate: passEval, log: () => {} },
     );
     assert(promoteReport.promotion?.dryRun === true, '--promote 默认必须 dry-run');
     assert(promoteReport.promotion?.written === false, '--promote 默认不得落盘');
@@ -1727,34 +2154,148 @@ function selftest() {
     assert(promoteMarkdown.includes('## 晋级（promote）'), '报告缺少晋级段');
     assert(promoteMarkdown.includes('dry-run'), '报告未标注 dry-run');
 
-    // 录制器按纪律不写 expected.json → --write 必须拒绝，而不是伪造证据晋级。
+    // 负例：dry-run evaluate 或 BLOCKED / ERROR / 缺失场景 evaluate，在 --promote --write 时必须拒绝。
     bad = false;
     try {
       runDoctor(
         {
           engine: 'kimi',
           scenarios: ['basic-turn'],
-          out: join(featureDir, 'promote-write-refuse'),
+          out: join(featureDir, 'promote-dryeval-refuse'),
           timeoutSec: 1,
           promote: true,
           write: true,
         },
-        { spawnSync: probeSpawn, snapshotsRoot: baselineRoot, log: () => {} },
+        { spawnSync: probeSpawn, snapshotsRoot: baselineRoot, evaluateDryRun: true, log: () => {} },
       );
     } catch (err) {
-      bad = /expected\.json/.test(err instanceof Error ? err.message : String(err));
+      bad = /dry-run|语义评估/.test(err instanceof Error ? err.message : String(err));
     }
-    assert(bad, '--promote --write 缺少 expected.json 时必须拒绝');
+    assert(bad, '--promote --write 拒绝 dry-run 语义评估');
 
-    // 三件套齐全时 --write 必须真的调用 promote()（注入 fake，不写 test/snapshots）。
-    const completeSpawn = (_command, argv) => {
+    bad = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(featureDir, 'promote-missing-eval-scenario'),
+          timeoutSec: 1,
+          promote: true,
+          write: true,
+        },
+        {
+          spawnSync: probeSpawn,
+          snapshotsRoot: baselineRoot,
+          evaluate: () => ({ overall: { verdict: 'PASS' }, scenarios: [] }),
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      bad = /缺少场景/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, '语义评估缺少目标场景时必须拒绝晋级');
+
+    // 负例：wire diff 解析失败（非法 JSON）必须 fail-closed，即使带 --accept-structural-change 也拒绝 --write。
+    const corruptSpawn = (_command, argv) => {
       const output = argv[argv.indexOf('--output') + 1];
       mkdirSync(output, { recursive: true });
-      writeFileSync(join(output, 'wire.jsonl'), fixtureWire(false));
+      writeFileSync(join(output, 'wire.jsonl'), '{not-valid-json\n');
       writeMeta(output);
       writeFileSync(join(output, 'expected.json'), '{}\n');
       return { status: 0, stdout: '', stderr: '' };
     };
+    bad = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(featureDir, 'corrupt-wire-refuse'),
+          timeoutSec: 1,
+          promote: true,
+          write: true,
+          acceptStructuralChange: 'attempting bypass',
+        },
+        { spawnSync: corruptSpawn, snapshotsRoot: baselineRoot, evaluate: passEval, log: () => {} },
+      );
+    } catch (err) {
+      bad = /fail-closed|解析失败/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, 'wire 解析失败必须 fail-closed（即使用 --accept-structural-change 也不放行）');
+
+    // 负例：强制 --repeat 1 跳过差异场景方差校验时，--promote 必须拒绝。
+    const diffDeterministicSpawn = (_command, argv) => {
+      const output = argv[argv.indexOf('--output') + 1];
+      mkdirSync(output, { recursive: true });
+      writeFileSync(
+        join(output, 'wire.jsonl'),
+        fixtureWire(true) + `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'usage', n: 1 } })}\n`,
+      );
+      writeMeta(output);
+      writeFileSync(join(output, 'expected.json'), '{}\n');
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    bad = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(featureDir, 'repeat1-unverified-refuse'),
+          timeoutSec: 1,
+          repeat: 1,
+          repeatExplicit: true,
+          promote: true,
+        },
+        { spawnSync: diffDeterministicSpawn, snapshotsRoot: baselineRoot, evaluate: passEval, log: () => {} },
+      );
+    } catch (err) {
+      bad = /方差校验/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, '强制 --repeat 1 且存在差异时 --promote 必须拒绝（消除单跑 fail-open）');
+
+    // 正例：按需方差（默认 auto）在首次 CLEAN 时只录 1 次；在有差异且无缓存时自动录第 2 次并写入缓存，下次命中缓存只录 1 次。
+    let cleanCalls = 0;
+    runDoctor(
+      { engine: 'kimi', scenarios: ['basic-turn'], out: join(featureDir, 'ondemand-clean'), timeoutSec: 1 },
+      {
+        spawnSync: (cmd, argv) => { cleanCalls += 1; return probeSpawn(cmd, argv); },
+        snapshotsRoot: baselineRoot,
+        varianceCachePath: join(featureDir, 'vcache.json'),
+        log: () => {},
+      },
+    );
+    assert(cleanCalls === 1, `CLEAN 场景不应多录（实际 ${cleanCalls} 次）`);
+
+    let diffCalls = 0;
+    const onDemandCache = join(featureDir, 'vcache-diff.json');
+    const diffAuto1 = runDoctor(
+      { engine: 'kimi', scenarios: ['basic-turn'], out: join(featureDir, 'ondemand-diff-1'), timeoutSec: 1 },
+      {
+        spawnSync: (cmd, argv) => { diffCalls += 1; return diffDeterministicSpawn(cmd, argv); },
+        snapshotsRoot: baselineRoot,
+        varianceCachePath: onDemandCache,
+        codeRevision: { filesSha256: 'rev-a' },
+        log: () => {},
+      },
+    );
+    assert(diffCalls === 2 && diffAuto1.scenarios[0].autoRepeated === true, '有差异且无缓存必须自动触发第 2 次复录');
+    diffCalls = 0;
+    const diffAuto2 = runDoctor(
+      { engine: 'kimi', scenarios: ['basic-turn'], out: join(featureDir, 'ondemand-diff-2'), timeoutSec: 1 },
+      {
+        spawnSync: (cmd, argv) => { diffCalls += 1; return diffDeterministicSpawn(cmd, argv); },
+        snapshotsRoot: baselineRoot,
+        varianceCachePath: onDemandCache,
+        codeRevision: { filesSha256: 'rev-a' },
+        log: () => {},
+      },
+    );
+    assert(diffCalls === 1 && diffAuto2.scenarios[0].varianceCacheHit === true, '命中方差缓存应跳过重复录制');
+
+    // 录缺 expected.json 时，--promote --write 自动经 staging 重算 expected.json 并调 promote()（不碰基线根）。
+    let stagedCalled = false;
     let promoteCall;
     const writeReport = runDoctor(
       {
@@ -1766,8 +2307,14 @@ function selftest() {
         write: true,
       },
       {
-        spawnSync: completeSpawn,
+        spawnSync: probeSpawn,
         snapshotsRoot: baselineRoot,
+        evaluate: passEval,
+        stageExpected: (input) => {
+          stagedCalled = true;
+          return fakeStage(input);
+        },
+        evalSpawnSync: fakeEvalSpawn,
         log: () => {},
         promote: (input) => {
           promoteCall = input;
@@ -1775,12 +2322,15 @@ function selftest() {
             entry: { evidenceSha256: input.verdict.evidenceSha256 },
             ledger: { entries: [{}] },
             archived: [],
+            certificationUpdated: true,
             manifestLine: `  kimi: ['2.0.0'],`,
             nextSteps: [],
           };
         },
       },
     );
+    assert(stagedCalled === true, '--promote --write 缺少 expected.json 时必须自动在 staging 重算');
+    assert(writeReport.promotion?.stagedExpected === true, '报告必须记录 stagedExpected=true');
     assert(promoteCall !== undefined, '--promote --write 必须调用 promote()');
     assert(promoteCall.verdict.blocking.length === 0, 'verdict.blocking 必须为空');
     assert(promoteCall.verdict.engineVersionSource === 'probe', 'verdict 来源必须是 probe');
@@ -1810,7 +2360,7 @@ function selftest() {
         timeoutSec: 1,
         promote: true,
       },
-      { spawnSync: structuralSpawn, snapshotsRoot: baselineRoot, log: () => {} },
+      { spawnSync: structuralSpawn, snapshotsRoot: baselineRoot, evaluate: passEval, log: () => {} },
     );
     assert(
       (structuralDry.promotion?.blocking ?? []).length > 0,
@@ -1827,7 +2377,7 @@ function selftest() {
           promote: true,
           write: true,
         },
-        { spawnSync: structuralSpawn, snapshotsRoot: baselineRoot, log: () => {} },
+        { spawnSync: structuralSpawn, snapshotsRoot: baselineRoot, evaluate: passEval, log: () => {} },
       );
     } catch (err) {
       bad = /结构变化/.test(err instanceof Error ? err.message : String(err));
@@ -1847,6 +2397,7 @@ function selftest() {
       {
         spawnSync: structuralSpawn,
         snapshotsRoot: baselineRoot,
+        evaluate: passEval,
         log: () => {},
         promote: (input) => {
           acceptedCall = input;
@@ -1861,11 +2412,13 @@ function selftest() {
         acceptedCall.verdict.anomalies[0].startsWith('accepted-structural-change:'),
       '接受结构变化的理由必须以 string[] 写进 verdict.anomalies（符合 engine-evidence schema）',
     );
-    // 用真实 promoteEvidence 在临时根目录走通闭环（证明 verdict.anomalies 类型真能落台账、不被拒）。
+    // 用真实 promoteEvidence 在临时根目录走通闭环（并同步更新临时 engineCertification.ts 副本）。
     const realLiveRoot = join(featureDir, 'real-live');
     cpSync(baselineRoot, realLiveRoot, { recursive: true });
     const realLedgerPath = join(featureDir, 'real-ledger.json');
     writeFileSync(realLedgerPath, JSON.stringify({ version: 1, entries: [] }, null, 2));
+    const realCertPath = join(featureDir, 'real-cert.ts');
+    writeFileSync(realCertPath, "export const ENGINE_CERTIFIED_VERSIONS = {\n  kimi: ['1.0.0'],\n};\n");
     const realPromoted = runDoctor(
       {
         engine: 'kimi',
@@ -1880,10 +2433,25 @@ function selftest() {
         spawnSync: structuralSpawn,
         snapshotsRoot: realLiveRoot,
         ledgerPath: realLedgerPath,
+        certificationPath: realCertPath,
+        evaluate: passEval,
         log: () => {},
       },
     );
     assert(realPromoted.promotion?.written === true, '真实 promoteEvidence 必须接受 accepted-structural-change 字符串数组');
+    assert(readFileSync(realCertPath, 'utf8').includes("kimi: ['2.0.0']"), '真实 promote 必须同步更新 certificationPath');
+    assert(realPromoted.promotion?.certificationUpdated === true, 'certificationUpdated 必须为 true');
+
+    // --status：输出当前阶段、缺项证据、唯一推荐下一步命令。
+    const statusReport = getUpgradeStatus({
+      engine: 'kimi',
+      doctorDirRoot: featureDir,
+      ledgerPath: realLedgerPath,
+      certificationPath: realCertPath,
+    });
+    assert(statusReport.engines.length === 1 && statusReport.engines[0].engine === 'kimi', '--status 必须按 --engine 过滤');
+    assert(typeof statusReport.engines[0].stage === 'string' && statusReport.engines[0].nextCommand.includes('node '), '--status 必须给出阶段与下一步命令');
+    assert(formatStatusMarkdown(statusReport).includes('# 引擎认证与升级状态'), '--status markdown 渲染失败');
     bad = false;
     try {
       parseArgs(['--engine', 'kimi', '--accept-structural-change', 'x']);
@@ -1953,12 +2521,18 @@ function main() {
       process.exit(1);
     }
   }
+  if (args.status) {
+    const status = getUpgradeStatus({ engine: args.engine, out: args.out });
+    console.log(args.json ? JSON.stringify(status, null, 2) : formatStatusMarkdown(status));
+    return;
+  }
   if (args.help || args.engine === undefined) {
     console.log(
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--evaluate] [--promote [--write]] ` +
         `[--accept-structural-change <理由>] [--json] [--fail-on-verdict]\n` +
+        `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
         `  --repeat <n>  每个场景重复录制 n 次（1-${MAX_REPEAT}），用 run1 vs runN 算方差地板\n` +
         `  --evaluate    录制后跑候选语义评估（eval 驱动，不覆盖基线、不重算 expected）\n` +

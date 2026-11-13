@@ -27,7 +27,7 @@ vi.mock('../engine/kimi/resolveKimi', () => ({
   kimiSpawnEnv: () => undefined,
 }));
 
-import { invalidateEngineConfigVersionCache, readKimiConfigAsync } from './engineConfigs';
+import { invalidateEngineConfigVersionCache, parseCliSemver, readKimiConfigAsync } from './engineConfigs';
 
 interface ProbeResult {
   status: number;
@@ -78,5 +78,18 @@ describe('engineConfigs versionCache：作废后的在途写回', () => {
     const snap = await readKimiConfigAsync();
     expect(snap.version).toBe('2.3.0');
     expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('--version 兜底保留预发布与 build 元数据尾巴（不截断 -rc.1）', async () => {
+    spawnProbeStub.fn.mockResolvedValue({
+      status: 0,
+      stdout: 'kimi-code 2.5.2-rc.1 (build 9)',
+      stderr: '',
+      timedOut: false,
+    } satisfies ProbeResult);
+    const snap = await readKimiConfigAsync();
+    expect(snap.version).toBe('2.5.2-rc.1');
+    expect(parseCliSemver('2.1.220-beta.2+meta.1 (Claude Code)')).toBe('2.1.220-beta.2+meta.1');
+    expect(parseCliSemver('codex-cli v0.48.0-alpha.3')).toBe('0.48.0-alpha.3');
   });
 });

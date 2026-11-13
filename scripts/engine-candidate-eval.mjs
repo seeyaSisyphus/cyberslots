@@ -295,6 +295,32 @@ function failureFirstLine(parsed) {
  * `testFile` 可为文件数组（同一引擎多条通道）：一并交给 vitest 即可 —— 每个文件
  * 只声明自己覆盖的场景，`--testNamePattern` 会让不相干的文件整体 skip。
  */
+function buildScenarioVitestEnv({ mode, envRoot }) {
+  const env = { ...process.env };
+  delete env.CS_SNAPSHOT_ALLOW_WRITE;
+  delete env.CS_SNAPSHOT_ROOT;
+  delete env.CS_SNAPSHOTS_ROOT;
+  delete env.CS_SNAPSHOT_STAGE;
+  delete env.CS_SNAPSHOT_STAGE_ROOT;
+  if (mode === 'eval') {
+    return { ...env, CS_SNAPSHOT: 'eval', CS_SNAPSHOT_ROOT: envRoot };
+  }
+  if (mode === 'stage-refresh') {
+    const abs = resolve(envRoot);
+    if (abs === resolve(BASELINE_SNAPSHOTS_ROOT)) {
+      throw new Error(`staging 期望重算禁止指向基线根：${abs}`);
+    }
+    return {
+      ...env,
+      CS_SNAPSHOT: 'refresh',
+      CS_SNAPSHOT_ALLOW_WRITE: '1',
+      CS_SNAPSHOT_STAGE: '1',
+      CS_SNAPSHOT_STAGE_ROOT: abs,
+    };
+  }
+  throw new Error(`未知 vitest 回放模式：${String(mode)}`);
+}
+
 export function runReplayScenario({
   scenario,
   testFile,
@@ -303,12 +329,10 @@ export function runReplayScenario({
   workRoot,
   timeoutSec,
   spawn = spawnSync,
+  mode = 'eval',
 }) {
-  const reportPath = join(workRoot, `vitest-${scenario.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`);
-  const env = { ...process.env, CS_SNAPSHOT: 'eval', CS_SNAPSHOT_ROOT: stagedRoot };
-  // 显式清掉写盘授权与旧拼写：eval 不该有任何写盘可能，env 残留也会让根解析抛错。
-  delete env.CS_SNAPSHOT_ALLOW_WRITE;
-  delete env.CS_SNAPSHOTS_ROOT;
+  const reportPath = join(workRoot, `vitest-${mode}-${scenario.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`);
+  const env = buildScenarioVitestEnv({ mode, envRoot: stagedRoot });
   const testFiles = Array.isArray(testFile) ? testFile : [testFile];
   const args = [
     vitestEntry,
@@ -381,6 +405,57 @@ export function runReplayScenario({
     };
   }
   return { status: 'ok', passed, failed };
+}
+
+/**
+ * 在隔离 staging 根重算所有待晋级场景的 expected.json（不触碰 test/snapshots/**）。
+ *
+ * 通过 `CS_SNAPSHOT=refresh + CS_SNAPSHOT_ALLOW_WRITE=1 + CS_SNAPSHOT_STAGE=1 +
+ * CS_SNAPSHOT_STAGE_ROOT=<stagedRoot>` 走各引擎现有 `*.replay.test.ts` 的唯一写口
+ * `writeExpected`，确保重算前全部驱动/不变量断言照常执行，且产物全部留在 staging 根。
+ */
+export function recomputeStagedExpected({
+  engine,
+  scenarios,
+  stagedRoot,
+  vitestEntry,
+  testFiles = ENGINE_REPLAY_TESTS,
+  timeoutSec = DEFAULT_TIMEOUT_SEC,
+  spawn = spawnSync,
+}) {
+  const absStage = resolve(stagedRoot);
+  if (absStage === resolve(BASELINE_SNAPSHOTS_ROOT)) {
+    throw new Error(`staging 期望重算禁止指向基线根：${absStage}`);
+  }
+  const testFile = resolveReplayTest(engine, testFiles);
+  const resolvedVitest = resolveVitest(vitestEntry);
+  const workRoot = mkdtempSync(join(tmpdir(), 'cs-stage-refresh-'));
+  try {
+    const results = [];
+    for (const scenario of scenarios) {
+      const expectedFile = join(absStage, engine, scenario, 'expected.json');
+      const run = runReplayScenario({
+        scenario,
+        testFile,
+        vitestEntry: resolvedVitest,
+        stagedRoot: absStage,
+        workRoot,
+        timeoutSec,
+        spawn,
+        mode: 'stage-refresh',
+      });
+      if (run.status !== 'ok') {
+        throw new Error(`staging 重算 ${engine}/${scenario} 失败：${run.error ?? '未知错误'}`);
+      }
+      if (!existsSync(expectedFile) || statSync(expectedFile).size === 0) {
+        throw new Error(`staging 重算 ${engine}/${scenario} 通过但未生成 expected.json（${expectedFile}）`);
+      }
+      results.push({ scenario, passed: run.passed ?? 0, expectedFile });
+    }
+    return { stagedRoot: absStage, scenarios: results };
+  } finally {
+    rmSync(workRoot, { recursive: true, force: true });
+  }
 }
 
 /** 总判定：驱动失败/结构破坏（含证据不完整）→ BLOCKED；仅值差异 → REVIEW；否则 PASS。 */
@@ -473,10 +548,28 @@ export function evaluateCandidate(args, io = {}) {
     rmSync(workRoot, { recursive: true, force: true });
   }
 
+  const candidateMeta = (() => {
+    const versions = new Set();
+    const sources = new Set();
+    const models = new Set();
+    for (const scenario of scenarios) {
+      const meta = readJsonFile(join(root, engine, scenario, 'snapshot.json'));
+      if (typeof meta?.engineVersion === 'string') versions.add(meta.engineVersion);
+      if (typeof meta?.engineVersionSource === 'string') sources.add(meta.engineVersionSource);
+      if (typeof meta?.modelId === 'string') models.add(meta.modelId);
+    }
+    return {
+      engineVersions: [...versions].sort(),
+      engineVersionSources: [...sources].sort(),
+      modelIds: [...models].sort(),
+    };
+  })();
+
   const verdict = aggregateVerdict(rows);
   const report = {
     engine,
     candidateRoot: root,
+    candidateMeta,
     outDir,
     generatedAt: new Date().toISOString(),
     driveMode: 'eval',
@@ -682,6 +775,47 @@ export function runSelftest() {
     assert(ePattern.test('omp 真实录制回放 > edit 终态 locations 与 ChangeTracker'), 'edit 模式必须命中空格边界用例');
     assert(diffOptionsFor('opencode').ignoreChannels.includes('http'), 'diffOptionsFor 必须统一忽略 http 通道');
     assert(diffOptionsFor('opencode').noiseLabels.length > 0, 'diffOptionsFor(opencode) 必须保留噪声正则表');
+
+    // 6) recomputeStagedExpected：拒绝指向基线根；staging 模式下带 STAGE_ROOT 写盘成功。
+    rejected = false;
+    try {
+      recomputeStagedExpected({
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        stagedRoot: BASELINE_SNAPSHOTS_ROOT,
+        vitestEntry: join(temp, 'fake-vitest.mjs'),
+        testFiles: { kimi: join(temp, 'fake.replay.test.ts') },
+        spawn: () => ({ status: 0, stdout: '', stderr: '' }),
+      });
+    } catch (err) {
+      rejected = /禁止指向基线根/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(rejected, 'staging 期望重算必须拒绝基线根');
+    const stageRoot = join(temp, 'stage-root');
+    writeCandidateFixture(stageRoot, 'kimi', 'basic-turn');
+    const fakeTest = join(temp, 'fake.replay.test.ts');
+    writeFileSync(fakeTest, '// fake\n');
+    const fakeVitest = join(temp, 'fake-vitest.mjs');
+    writeFileSync(fakeVitest, '// fake\n');
+    let seenStageEnv;
+    const stagedResult = recomputeStagedExpected({
+      engine: 'kimi',
+      scenarios: ['basic-turn'],
+      stagedRoot: stageRoot,
+      vitestEntry: fakeVitest,
+      testFiles: { kimi: fakeTest },
+      spawn: (_cmd, argv, opts) => {
+        seenStageEnv = opts?.env;
+        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+        writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+        writeFileSync(join(stageRoot, 'kimi', 'basic-turn', 'expected.json'), '{"staged":true}\n');
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert(seenStageEnv?.CS_SNAPSHOT === 'refresh', 'staging 必须传 CS_SNAPSHOT=refresh');
+    assert(seenStageEnv?.CS_SNAPSHOT_STAGE === '1', 'staging 必须传 CS_SNAPSHOT_STAGE=1');
+    assert(seenStageEnv?.CS_SNAPSHOT_STAGE_ROOT === resolve(stageRoot), 'staging 必须传 CS_SNAPSHOT_STAGE_ROOT');
+    assert(stagedResult.scenarios.length === 1, 'staging 应返回 1 个重算场景');
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });

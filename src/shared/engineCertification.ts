@@ -153,11 +153,10 @@ export function certifiedState(
   if (list.includes(installed)) return 'certified';
   const parsed = parseVersion(installed);
   if (parsed === undefined) return 'uncertified';
-  const sameCore = list
+  const exactNormalized = list
     .map(parseVersion)
-    .filter((p): p is ParsedVersion => p !== undefined && p.core === parsed.core);
-  if (sameCore.length === 0) return 'uncertified';
-  return parsed.prerelease === undefined ? 'certified' : 'uncertified';
+    .some((p): p is ParsedVersion => p !== undefined && p.core === parsed.core && p.prerelease === parsed.prerelease);
+  return exactNormalized ? 'certified' : 'uncertified';
 }
 
 /**

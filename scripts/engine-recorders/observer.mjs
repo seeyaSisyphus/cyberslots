@@ -1,0 +1,612 @@
+/**
+ * engine-wire-recorder 场景观察器、两段式阶段驱动与事件断言。
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import {
+  EngineWireRecorderError,
+  RecorderErrorCode,
+  SCENARIO_ACTIVITY_TIMEOUT_MS,
+  STATUSLESS_FAILURE_ENGINES,
+  TRAILING_SETTLE_MS,
+  acceptedCancelStates,
+} from './constants.mjs';
+
+let registeredScenarioDefinitions = {};
+export function registerScenarioDefinitions(defs) {
+  registeredScenarioDefinitions = defs;
+}
+function getScenarioDefinitions() {
+  return registeredScenarioDefinitions;
+}
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/**
+ * 场景观察器：三引擎共用的事件断言台账 + 自动作答。
+ * 只消费公开 EngineEvent；自动作答只调公开 `answerPermission`，不碰适配器私有态。
+ */
+export function createScenarioObserver(scenario) {
+  const report = {
+    scenario,
+    ended: 0,
+    endTurn: 0,
+    cancelled: 0,
+    interrupted: 0,
+    lastStop: undefined,
+    errors: 0,
+    /** 每条 error 事件的**标识级**摘要（source/status/码），只用于失败原因诊断： */
+    errorDigests: [],
+    permissions: 0,
+    approvals: 0,
+    questions: 0,
+    toolCards: [],
+    planModeAcks: 0,
+    planOutput: false,
+    steerAccepted: false,
+    /** session.started 带出的引擎会话 id（resume 场景用它接第二段）。 */
+    engineSessionId: undefined,
+    /** 两段式场景的边界（帧数），写进 snapshot.json 供回放切片。 */
+    phases: undefined,
+    /** 后台任务账本：事件次数 / 出现过的 active 任务数（background 场景用）。 */
+    backgroundTasks: 0,
+    backgroundActive: 0,
+    activity: false,
+    answerErrors: [],
+  };
+  const answered = new Set();
+  let answerer;
+  let waiters = [];
+  const markActivity = () => {
+    report.activity = true;
+    for (const waiter of waiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.resolve();
+    }
+  };
+  const emit = (event) => {
+    // 后台账本证据：适配器直连录制（无 SessionManager）看不到 `background.tasks`
+    // 全量快照，看到的是引擎侧增量 —— `background.status{alive}` 与
+    // `background.task.upsert/settled`。三者任一都算「后台通道被点亮」。
+    if (event?.type === 'background.status') {
+      report.backgroundTasks += 1;
+      if ((event.alive ?? 0) > 0 || (event.pending ?? 0) > 0) report.backgroundActive += 1;
+    } else if (event?.type === 'background.task.upsert') {
+      report.backgroundTasks += 1;
+      report.backgroundActive += 1;
+    } else if (event?.type === 'background.task.settled') {
+      report.backgroundTasks += 1;
+    }
+    if (event?.type === 'session.started' && typeof event.engineSessionId === 'string' && event.engineSessionId) {
+      report.engineSessionId = event.engineSessionId;
+    }
+    switch (event?.type) {
+      case 'permission.request': {
+        report.permissions += 1;
+        if (event.isQuestion === true) report.questions += 1;
+        else report.approvals += 1;
+        markActivity();
+        if (!answered.has(event.requestId)) {
+          answered.add(event.requestId);
+          // 必须异步作答：适配器通常在 emit(permission.request) 之后才 pause 看门狗/
+          // 完成挂起登记；同步回调会把先 resume 再 pause 的顺序倒过来。
+          queueMicrotask(() => {
+            try {
+              answerer?.(event);
+            } catch (err) {
+              report.answerErrors.push(err instanceof Error ? err : new Error(String(err)));
+            }
+          });
+        }
+        break;
+      }
+      case 'tool.upsert': {
+        report.toolCards.push({
+          // 终态帧可能是**补丁**（只带 status/content，无 toolName/toolKind，如 claude）：
+          // 必须同时记 toolCallId，判定才能把「开卡帧认出的壳」与「终态补丁」归到一组。
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          toolKind: event.toolKind,
+          status: event.status,
+          locations: event.locations,
+          // 子代理卡在 KAP/OMP 都被适配器消费成工具卡：判据看卡面结构，不看内部帧名。
+          hasSubagent:
+            event.content?.subagent !== undefined || event.content?.taskPrompt !== undefined,
+        });
+        if (event.toolKind === 'edit' || event.content?.diff !== undefined || event.content?.planText !== undefined) {
+          report.planOutput = true;
+        }
+        markActivity();
+        break;
+      }
+      case 'plan.update': {
+        if ((event.entries?.length ?? 0) > 0) report.planOutput = true;
+        break;
+      }
+      case 'modes.update': {
+        if (event.planMode === true) report.planModeAcks += 1;
+        break;
+      }
+      case 'text.delta':
+        if (event.text.trim().length > 0) report.planOutput = true;
+        markActivity();
+        break;
+      case 'thinking.delta':
+        markActivity();
+        break;
+      case 'turn.ended':
+        report.ended += 1;
+        report.lastStop = event.stopReason;
+        if (event.stopReason === 'end_turn') report.endTurn += 1;
+        if (event.stopReason === 'cancelled') report.cancelled += 1;
+        if (event.stopReason === 'interrupted') report.interrupted += 1;
+        break;
+      case 'error':
+        report.errors += 1;
+        report.errorDigests.push(errorDigest(event));
+        break;
+      default:
+        break;
+    }
+  };
+  return {
+    emit,
+    report,
+    setAnswerer(fn) {
+      answerer = fn;
+    },
+    beginPrompt() {
+      // 场景断言只看本次 prompt 回合：清掉 start/自发回合的终态、提问与工具卡证据；
+      // 保留 errors/answerErrors（启动期故障同样应阻止写盘）与 answered 去重。
+      report.activity = false;
+      report.ended = 0;
+      report.endTurn = 0;
+      report.cancelled = 0;
+      report.interrupted = 0;
+      report.lastStop = undefined;
+      report.permissions = 0;
+      report.approvals = 0;
+      report.questions = 0;
+      report.planOutput = false;
+      report.toolCards.length = 0;
+    },
+    /** 等「回合结束次数 ≥ count」（steer 可能另起一回合；超时返回 false 而不是抛错）。 */
+    waitForEndTurns(count, timeoutMs) {
+      return new Promise((resolve) => {
+        const started = Date.now();
+        const tick = () => {
+          if (report.endTurn >= count) return resolve(true);
+          if (Date.now() - started >= timeoutMs) return resolve(false);
+          setTimeout(tick, 100);
+        };
+        tick();
+      });
+    },
+
+    waitForActivity(timeoutMs = SCENARIO_ACTIVITY_TIMEOUT_MS) {
+      if (report.activity) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const waiter = { resolve, timer: undefined };
+        waiter.timer = setTimeout(() => {
+          waiters = waiters.filter((item) => item !== waiter);
+          reject(
+            new EngineWireRecorderError(
+              RecorderErrorCode.RECORD_FAILED,
+              `${scenario}: 等待首个真实活动帧超时（${timeoutMs}ms）`,
+            ),
+          );
+        }, timeoutMs);
+        waiters.push(waiter);
+      });
+    },
+  };
+}
+
+/** 公开 answerPermission：任何真实 permission.request 自动选第一项（多选传数组）。 */
+export function bindScenarioAnswerer(observer, adapter) {
+  observer.setAnswerer((event) => {
+    const first = Array.isArray(event.options) ? event.options[0]?.optionId : undefined;
+    if (first === undefined) {
+      adapter.answerPermission(event.requestId);
+      return;
+    }
+    adapter.answerPermission(event.requestId, event.multiSelect === true ? [first] : first);
+  });
+}
+
+/**
+ * 两段式 resume：第一段跑完 → dispose → 用第一段的引擎会话 id 重开 → 再跑一段。
+ *
+ * 三条纪律（都是踩过的坑）：
+ *   · 会话 id 的权威来源是 `adapter.start()` 的返回（不是事件——claude 不发 session.started）；
+ *   · 续接入口各家不同名（claude/kimi = resumeSessionId；codex = resumeThreadId；
+ *     omp = resumeSessionId 但值是**会话文件路径**），传错名字会静默变成「新建会话」，
+ *     所以第二段 start 回来后要比对 id，不等就当场失败；
+ *   · 帧边界写进 `report.phases`（落 snapshot.json），回放据此切片，绝不靠猜。
+ */
+export async function runResumePhases({ engine, args, observer, recorder, makeAdapter, resumeOptionFor }) {
+  const resumePrompt = getScenarioDefinitions().resume.resumePrompt;
+  const first = makeAdapter();
+  bindScenarioAnswerer(observer, first);
+  let firstStarted;
+  try {
+    firstStarted = await first.start();
+    await runScenario(first, args, observer);
+  } finally {
+    await first.dispose().catch(() => undefined);
+  }
+  const resumeSessionId =
+    (typeof firstStarted?.engineSessionId === 'string' && firstStarted.engineSessionId) ||
+    observer.report.engineSessionId;
+  if (!resumeSessionId) {
+    throw new EngineWireRecorderError(
+      RecorderErrorCode.RECORD_FAILED,
+      'resume: 第一段没有拿到引擎会话 id（start() 未返回 engineSessionId），无法续接',
+    );
+  }
+  const phase1Frames = recorder.lines.length;
+  const optionFor = resumeOptionFor ?? ((id) => (engine === 'codex' ? { resumeThreadId: id } : { resumeSessionId: id }));
+  const second = makeAdapter(optionFor(resumeSessionId));
+  bindScenarioAnswerer(observer, second);
+  let secondStarted;
+  try {
+    secondStarted = await second.start();
+    if (
+      typeof secondStarted?.engineSessionId === 'string' &&
+      secondStarted.engineSessionId !== '' &&
+      secondStarted.engineSessionId !== resumeSessionId
+    ) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        `resume: 续接后的会话 id 与第一段不一致（${secondStarted.engineSessionId} ≠ ${resumeSessionId}），等于新建会话`,
+      );
+    }
+    await runScenario(second, { ...args, prompt: resumePrompt }, observer);
+  } finally {
+    await second.dispose().catch(() => undefined);
+  }
+  observer.report.phases = [
+    { phase: 1, frames: phase1Frames },
+    { phase: 2, frames: recorder.lines.length - phase1Frames },
+  ];
+  observer.report.phase2OutMethods = recorder.lines
+    .slice(phase1Frames)
+    .filter((line) => line && line.direction === 'out')
+    .map((line) => line.payload?.method)
+    .filter((method) => typeof method === 'string');
+  observer.report.resumeSessionId = resumeSessionId;
+}
+
+/**
+ * 压缩两段式的第二段：调公开 `adapter.compact()`，把压缩回合单独记成 phase 2。
+ * 证据只要求帧里出现 `compact` 子串（各引擎形态不同：claude 的 compact_boundary /
+ * codex 的 ContextCompaction item / kimi 的 /compact 接口帧），断言在
+ * `assertScenarioOutcome('compact')` 里统一判。
+ */
+export async function runCompactPhase(adapter, observer, recorder) {
+  if (typeof adapter.compact !== 'function') {
+    throw new EngineWireRecorderError(
+      RecorderErrorCode.RECORD_FAILED,
+      'compact: 该适配器没有 compact 通道',
+    );
+  }
+  const phase1Frames = recorder.lines.length;
+  await adapter.compact();
+  // codex 的 compact 是「发起后台压缩回合」：请求返回后回合还在跑，必须等它收尾，
+  // 否则录制会把压缩回合截断成「turn.started 无 turn.ended」——回放里会被
+  // 不变量监视器判成 turn.open-at-finalize（看起来像适配器 bug，其实是录制截断）。
+  // 有的引擎压缩是同步接口（无回合），等不到也无妨：超时返回 false 不抛错。
+  await observer.waitForEndTurns(2, 30_000);
+  await sleep(TRAILING_SETTLE_MS);
+  observer.report.phases = [
+    { phase: 1, frames: phase1Frames },
+    { phase: 2, frames: recorder.lines.length - phase1Frames },
+  ];
+  const phase2 = recorder.lines.slice(phase1Frames);
+  observer.report.compactionEvidence = phase2.filter((line) =>
+    JSON.stringify(line.payload ?? {}).toLowerCase().includes('compact'),
+  ).length;
+  return observer.report;
+}
+
+/**
+ * 共用场景机（三引擎只在 host/adapter 构造处分叉）：
+ *   · 所有场景自动答 permission.request，防 edit 审批 / question 提问挂死；
+ *   · cancel 先等真实活动帧（text/thinking/tool/permission），再公开 cancel；接受
+ *     prompt reject，终态由 cancelled turn.ended 断言；
+ *   · 其他场景等 prompt 正常结算。
+ */
+export async function runScenario(adapter, args, observer, options = {}) {
+  // `--settle-after-turn <秒>`（CLI）> 调用方显式 options.settleMs > 默认 500ms。
+  // 用途：后台任务在**回合结束之后**才通知的引擎（agy 的转录通知就是这样），
+  // 需要把观察窗延长到回合之外，否则后台证据永远等不到。
+  const cliSettleMs =
+    typeof args.settleAfterTurnSec === 'number' ? args.settleAfterTurnSec * 1000 : undefined;
+  const settleMs = cliSettleMs ?? options.settleMs ?? TRAILING_SETTLE_MS;
+  const activityTimeoutMs = options.activityTimeoutMs ?? SCENARIO_ACTIVITY_TIMEOUT_MS;
+  observer.beginPrompt();
+  const settled = adapter.prompt(args.prompt).then(
+    () => ({ ok: true }),
+    (error) => ({ ok: false, error }),
+  );
+  if (args.scenario === 'steer') {
+    const first = await Promise.race([
+      observer.waitForActivity(activityTimeoutMs).then(() => 'activity'),
+      settled.then(() => 'settled'),
+    ]);
+    if (first === 'settled') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'steer: 回合在首个活动帧前就结束了，没有注入窗口',
+      );
+    }
+    if (typeof adapter.steer !== 'function') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'steer: 该适配器没有 steer 通道',
+      );
+    }
+    const steerText = getScenarioDefinitions()[args.scenario]?.steerPrompt;
+    if (!steerText) {
+      throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, 'steer: 场景缺少 steerPrompt');
+    }
+    observer.report.steerAccepted = (await adapter.steer(steerText)) === true;
+    // 有的引擎把 steer 当「另起一回合」（claude 实测 turn.started ×2）：必须等注入回合
+    // 也收尾再退出，否则录制会被截断成「turn 2 永远开着」（回放里表现为
+    // turn.open-at-finalize，看起来像适配器 bug，其实是录制截断）。
+    if (observer.report.steerAccepted) {
+      await observer.waitForEndTurns(2, Math.min(activityTimeoutMs, 180_000));
+    }
+  }
+  if (args.scenario === 'cancel') {
+    const first = await Promise.race([
+      observer.waitForActivity(activityTimeoutMs).then(() => 'activity'),
+      settled.then(() => 'settled'),
+    ]);
+    if (first === 'settled') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'cancel: 回合在真实活动帧前已结束，无法验证取消语义',
+      );
+    }
+    await adapter.cancel();
+  }
+  const outcome = await settled;
+  if (!outcome.ok && args.scenario !== 'cancel') {
+    throw outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
+  }
+  if (settleMs > 0) await sleep(settleMs);
+  return outcome;
+}
+
+/**
+ * `error` 事件的**标识级**摘要（诊断用）。
+ *
+ * 只取「可安全外露的标识」：`source` / HTTP `status` / 形如标识符的 `code`
+ * （`provider.auth`、`qoder-quota-exhausted` 这类）。**刻意丢弃**自由文本 `message` ——
+ * 失败信息会打到 stderr 与体检报告里，塞进去就可能带上 provider 原文/路径/密钥片段。
+ * `code` 若不是标识符形态（适配器常用「原始 message 兜底 code」），一律不取。
+ */
+export function errorDigest(event) {
+  if (!event || typeof event !== 'object') return '';
+  const parts = [];
+  if (typeof event.source === 'string' && /^[a-z]+$/i.test(event.source)) parts.push(`source=${event.source}`);
+  if (typeof event.status === 'number' && Number.isFinite(event.status)) parts.push(`status=${event.status}`);
+  const code = typeof event.code === 'string' ? event.code : '';
+  // 标识符形态：无空白、无中文、长度有界 —— 只放过「码」，不放过句子。
+  if (code && code.length <= 80 && /^[A-Za-z0-9._:-]+$/.test(code)) parts.push(`code=${code}`);
+  const kind = event.detail && typeof event.detail === 'object' ? event.detail.cause : undefined;
+  if (typeof kind === 'string' && /^[a-z-]+$/i.test(kind)) parts.push(`cause=${kind}`);
+  return parts.join(' ');
+}
+
+/** 事件/文件证据断言；不满足直接抛错（调用方不会写 recorded）。
+ *  `engine` 决定 cancel 的可接受终态（claude/codex 发 interrupted，其余 cancelled）。 */
+export function assertScenarioOutcome(scenario, report, workspace, engine) {
+  const failed = (message) => {
+    throw new EngineWireRecorderError(RecorderErrorCode.RECORD_FAILED, message);
+  };
+  if (report.errors > 0) {
+    // 把 error 事件的**标识**带进失败原因：操作者一眼能分「凭据 401」「额度耗尽」「引擎崩溃」，
+    // 不必再 `--keep-wire` 翻原始帧才知道为什么录不到（升级体检最常见的困惑点）。
+    const detail = (report.errorDigests ?? []).filter(Boolean).join('; ');
+    failed(`${scenario}: 回合中出现 ${report.errors} 条 error 事件${detail ? `（${detail}）` : ''}`);
+  }
+  if (report.answerErrors.length > 0) {
+    const detail = report.answerErrors[0]?.message ?? String(report.answerErrors[0]);
+    failed(`${scenario}: 自动作答失败：${detail}`);
+  }
+  if (scenario === 'background') {
+    // 后台账本必须被点亮过：没有 background.tasks 事件 = 引擎没走原生后台通道
+    //（或适配器没把账本转发出来），两种情况都不该当「后台场景已覆盖」。
+    if (report.backgroundTasks < 1) failed('background: 未观察到 background.tasks 事件');
+    if (report.backgroundActive < 1) failed('background: 未观察到任何 active 的后台任务');
+  }
+  if (scenario === 'compact') {
+    const phases = Array.isArray(report.phases) ? report.phases : [];
+    if (phases.length !== 2) failed(`compact: 录制应有两段（实际 ${phases.length} 段）`);
+    if (!(phases[0]?.frames > 0) || !(phases[1]?.frames > 0)) {
+      failed(`compact: 某一段没有帧（phases=${JSON.stringify(phases)}）`);
+    }
+    if (!(report.compactionEvidence > 0)) {
+      failed('compact: 第二段没有压缩证据（帧里没有 compact 相关信号）');
+    }
+    // 收尾形态按引擎分：claude 的 compact() 是一个**真实回合**（会多一次 turn.ended），
+    // codex 是 `thread/compact/start` + 后台压缩回合（不一定有本地 turn.ended），
+    // kimi 走 KAP 压缩接口同 codex。所以只对 claude 要求 ended≥2。
+    const minEnded = engine === 'claude' ? 2 : 1;
+    if (report.ended < minEnded) {
+      failed(`compact: 压缩没有收尾证据（engine=${engine} ended=${report.ended}，要求 ≥${minEnded}）`);
+    }
+  }
+  if (scenario === 'resume') {
+    // 两段都必须在场，且第二段是「真续接」：会话 id 来自第一段、帧边界对得上。
+    const phases = Array.isArray(report.phases) ? report.phases : [];
+    if (phases.length !== 2) {
+      failed(`resume: 录制应有两段（实际 ${phases.length} 段），否则证明不了续接`);
+    }
+    if (!(phases[0]?.frames > 0) || !(phases[1]?.frames > 0)) {
+      failed(`resume: 某一段没有帧（phases=${JSON.stringify(phases)}）`);
+    }
+    if (typeof report.resumeSessionId !== 'string' || report.resumeSessionId === '') {
+      failed('resume: 缺少续接用的引擎会话 id');
+    }
+    if (report.endTurn < 1 || report.ended < 1) {
+      failed(`resume: 第二段回合没有正常收尾（endTurn=${report.endTurn}, ended=${report.ended}）`);
+    }
+    if (Array.isArray(report.phase2OutMethods)) {
+      if (engine === 'codex' && !report.phase2OutMethods.includes('thread/resume')) {
+        failed('resume: codex 第二段没有发 thread/resume（等于新建了会话）');
+      }
+    }
+  }
+  if (scenario === 'cancel') {
+    if (!report.activity) failed('cancel: 未观察到真实活动帧');
+    const accepted = acceptedCancelStates(engine);
+    const observed = {
+      cancelled: report.cancelled ?? 0,
+      interrupted: report.interrupted ?? 0,
+    };
+    const hit = accepted.some((state) => (observed[state] ?? 0) > 0);
+    if (!hit) {
+      failed(
+        `cancel: 未收到 ${accepted.join('|')} 终态（ended=${report.ended}, last=${String(report.lastStop)}）`,
+      );
+    }
+    return;
+  }
+  if (report.endTurn < 1) {
+    failed(`${scenario}: 回合未成功收尾（endTurn=${report.endTurn}, last=${String(report.lastStop)}）`);
+  }
+  if (scenario === 'steer') {
+    // 统一判据：steer 必须被引擎**受理**（返回 true）。只有 claude 会额外发
+    // `steer.confirmed`；其余引擎在受理处即返回 true，所以不能拿事件当唯一真值。
+    if (report.steerAccepted !== true) {
+      failed('steer: 在途注入未被受理（adapter.steer 返回 false）');
+    }
+    return;
+  }
+  if (scenario === 'plan') {
+    // plan 轴必须真的落到引擎（适配器回发 modes.update{planMode:true}），否则
+    // 「计划模式」只是本地旗标，UI 与引擎状态会分叉。
+    if ((report.planModeAcks ?? 0) < 1) {
+      failed('plan: 未观察到 modes.update{planMode:true}（plan 轴没有落到引擎）');
+    }
+    if (report.planOutput !== true) {
+      failed('plan: 只有模式旗标，未观察到计划正文、plan.update 或计划产物');
+    }
+    return;
+  }
+  if (scenario === 'question') {
+    if (report.questions < 1) failed('question: 未观察到 isQuestion:true 的 permission.request');
+    return;
+  }
+  if (scenario === 'question-multi') {
+    if (report.questions < 2) {
+      failed(`question-multi: 只观察到 ${report.questions} 张提问卡（需要 ≥2 才证明多问流程）`);
+    }
+    return;
+  }
+  if (scenario === 'approval') {
+    if (report.approvals < 1) failed('approval: 未观察到非提问的 permission.request（引擎未走审批路径）');
+    if (!report.toolCards.some((card) => card.toolName !== undefined || card.toolKind !== undefined)) {
+      failed('approval: 未观察到被审批的工具卡');
+    }
+    return;
+  }
+  if (scenario === 'subagent') {
+    // 子代理卡的判据按引擎形态收敛（三种都是「这是一张子代理卡」的等价证据）：
+    //   · content.subagent / taskPrompt —— kimi / claude / omp 的卡面结构；
+    //   · toolName === 'subagent' —— codex 的**开卡帧**就是这个名字，而它的任务书
+    //     来自异步 `thread/list`（`subagentMetaFetch`），可能晚于回合结束才补挂；
+    //     若只认任务书，codex 会在「明明已开卡」时被判成没派发。
+    if (
+      !report.toolCards.some(
+        (card) => card.hasSubagent === true || card.toolName === 'subagent',
+      )
+    ) {
+      failed('subagent: 未观察到子代理卡（content.subagent / taskPrompt / toolName=subagent）');
+    }
+    return;
+  }
+  if (scenario === 'shell-error') {
+    // 错误分支：必须出现命令卡，且**终态卡**体现失败。
+    //
+    // 2026-11-12 修：旧实现用 `find()` 取**第一张**卡 —— 那是开卡（in_progress），
+    // 永远不等于 completed，于是断言恒真（agy/opencode/qoder 的夹具就这么假绿了）。
+    // 判据必须看**最后一张命令卡**（终态）。
+    const shellLike = (item) =>
+      item.toolKind === 'execute' ||
+      /(bash|shell|run_?command|terminal|exec)/i.test(String(item.toolName ?? ''));
+    // 按 toolCallId 归组：开卡帧能认出「这是命令卡」，而终态帧可能只是补丁
+    // （claude 的终态只带 status/content）。旧实现按名字筛卡 → 把补丁终态漏掉，
+    // 只剩开卡 in_progress，于是「终态未体现失败」——其实是判定自己瞎了。
+    const shellIds = new Set(
+      report.toolCards.filter((item) => shellLike(item) && item.toolCallId !== undefined).map((item) => item.toolCallId),
+    );
+    const shells = report.toolCards.filter(
+      (item) => shellLike(item) || (item.toolCallId !== undefined && shellIds.has(item.toolCallId)),
+    );
+    const card = shells.at(-1);
+    if (!card) failed('shell-error: 未观察到 shell 工具卡');
+    // 卡面正文在录制里是占位串（正文一律脱敏），判据只能看状态机。
+    const terminalFailure = card.status === 'failed' || card.status === 'canceled';
+    if (terminalFailure) return;
+    if (card.status === 'completed' && STATUSLESS_FAILURE_ENGINES.has(engine)) {
+      // 这几家的协议**不把非零退出映射到状态机**：ACP 的 `tool_call.status` 只有
+      // pending/in_progress/completed/failed，而实测 agy/qoder/opencode 对失败命令
+      // 一律回 `completed`（错误只出现在正文，脱敏后不可判）。硬要红只会逼着人去
+      // 伪造状态；这里放行，但由回放断言把「终态 completed + 卡存在」钉成事实。
+      return;
+    }
+    failed(
+      `shell-error: 终态卡未体现失败（status=${String(card.status)}；` +
+        `全部命令卡=${JSON.stringify(shells.map((item) => item.status ?? null))}）——` +
+        '该引擎若把非零退出记为 completed，请登记 unrecordable 而不是产出弱证据',
+    );
+    return;
+  }
+  if (scenario === 'shell') {
+    // 命令卡的等价证据：通用 kind（大多数引擎把 bash/shell 归一成 execute），或
+    // 引擎各自的工具名（Bash / bash / run_command / shell / terminal …）。名字大小写
+    // 不一致（claude 是 `Bash`、kimi 是 `Bash`、agy 是 `run_command`），所以按词干匹配。
+    const hasShell = report.toolCards.some(
+      (card) =>
+        card.toolKind === 'execute' ||
+        /(bash|shell|run_?command|terminal|exec)/i.test(String(card.toolName ?? '')),
+    );
+    if (!hasShell) failed('shell: 未观察到 shell 工具卡');
+    return;
+  }
+  if (scenario === 'edit') {
+    const target = join(workspace, 'WIRE_EDIT.txt');
+    if (!existsSync(target)) failed(`edit: 未生成 ${target}`);
+    let content = '';
+    try {
+      content = readFileSync(target, 'utf8');
+    } catch (err) {
+      failed(`edit: 读取 ${target} 失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!content.includes('WIRE_EDIT_OK')) failed('edit: WIRE_EDIT.txt 内容缺少 WIRE_EDIT_OK');
+    const native = report.toolCards.some((card) => {
+      const names = `${card.toolName ?? ''} ${card.toolKind ?? ''}`;
+      return /(edit|write|apply_patch|str_replace|file_write|create_file)/i.test(names);
+    });
+    if (!native) failed('edit: 未观察到原生 edit/write 工具卡证据');
+  }
+}
+
+/** 场景级预置：部分场景要求「先切模式再 prompt」（plan）。必须在 start 之后调用。 */
+export async function prepareScenario(adapter, args) {
+  const definition = getScenarioDefinitions()[args.scenario];
+  if (definition?.planMode === true) {
+    if (typeof adapter.setPlanMode !== 'function') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        `${args.scenario}: 适配器没有 setPlanMode 通道`,
+      );
+    }
+    await adapter.setPlanMode(true);
+  }
+}

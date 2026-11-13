@@ -14,6 +14,8 @@ import {
   BASELINE_SNAPSHOTS_ROOT,
   SNAPSHOT_ROOT_ENV,
   SNAPSHOT_ROOT_ENV_ALIAS,
+  SNAPSHOT_STAGE_FLAG_ENV,
+  SNAPSHOT_STAGE_ROOT_ENV,
   assertRecordAllowed,
   isCandidateRoot,
   listScenarios,
@@ -23,6 +25,7 @@ import {
   replayScenario,
   scenarioDir,
   snapshotRoot,
+  writeExpected,
   type ScenarioRef,
 } from './replay';
 
@@ -31,6 +34,8 @@ const ENV_KEYS = [
   'CS_SNAPSHOT_ALLOW_WRITE',
   SNAPSHOT_ROOT_ENV,
   SNAPSHOT_ROOT_ENV_ALIAS,
+  SNAPSHOT_STAGE_ROOT_ENV,
+  SNAPSHOT_STAGE_FLAG_ENV,
   'CS_SNAPSHOT_EVAL_SANDBOX',
 ] as const;
 
@@ -183,6 +188,31 @@ describe('eval 回放语义', () => {
     expect(result.diff).toBe('');
     expect(result.actual).toEqual({ count: 1 });
     expect(result.expected).toBeUndefined();
+  });
+
+  it('staging 通道仅在 refresh + allowWrite + stage=1 下写 staging 根，且永不改基线与 record', () => {
+    const stageRoot = tempDir();
+    const ref = writeFixture(stageRoot, { withExpected: false });
+    process.env.CS_SNAPSHOT = 'refresh';
+    process.env.CS_SNAPSHOT_ALLOW_WRITE = '1';
+    process.env[SNAPSHOT_STAGE_ROOT_ENV] = stageRoot;
+    expect(() => snapshotRoot()).toThrow(/成对设置/);
+
+    process.env[SNAPSHOT_STAGE_FLAG_ENV] = '1';
+    expect(snapshotRoot()).toBe(stageRoot);
+    expect(() => assertRecordAllowed('refresh', stageRoot)).not.toThrow();
+    expect(() => assertRecordAllowed('record', stageRoot)).toThrow(/只允许在 CS_SNAPSHOT=refresh/);
+    expect(() => assertRecordAllowed('refresh', tempDir())).toThrow(/候选夹具根只读/);
+
+    writeExpected(ref, { staged: true });
+    expect(readExpected(ref, stageRoot)).toEqual({ staged: true });
+
+    process.env[SNAPSHOT_STAGE_ROOT_ENV] = BASELINE_SNAPSHOTS_ROOT;
+    expect(() => snapshotRoot()).toThrow(/不得指向基线根/);
+
+    process.env.CS_SNAPSHOT = 'replay';
+    process.env[SNAPSHOT_STAGE_ROOT_ENV] = stageRoot;
+    expect(() => snapshotRoot()).toThrow(/只允许在 CS_SNAPSHOT=refresh/);
   });
 
   it('replay 模式仍逐字节比对（eval 分支没有把回归防护关掉）', () => {

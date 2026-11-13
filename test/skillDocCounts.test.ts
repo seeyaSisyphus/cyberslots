@@ -141,3 +141,121 @@ describe('skill 文档活计数对账', () => {
     expect(numberingViolations(missingSecond, /^### (\d+)\./gm, '元坑编号').length).toBeGreaterThan(0);
   });
 });
+
+const UPGRADE_SKILL_DIR = join(import.meta.dirname, '..', '.agents', 'skills', 'engine-upgrade');
+const REPO_ROOT = join(import.meta.dirname, '..');
+
+function extractScriptFlags(scriptSource: string): Set<string> {
+  const flags = new Set<string>();
+  for (const m of scriptSource.matchAll(/(?:flag\s*===\s*|case\s+)'(--[a-z0-9-]+)'/g)) {
+    flags.add(m[1]!);
+  }
+  return flags;
+}
+
+function validateUpgradeSkill(markdown: string): string[] {
+  const violations: string[] = [];
+  const lines = markdown.split(/\r?\n/);
+  if (lines.length > 200) {
+    violations.push(`SKILL.md 行数 ${lines.length} > 200（必须精简为状态机 SOP）`);
+  }
+  if (!/--status\b/.test(markdown)) {
+    violations.push('SKILL.md 缺少 --status 入口指引');
+  }
+  if (!/--promote\b/.test(markdown)) {
+    violations.push('SKILL.md 缺少 --promote 唯一写口指引');
+  }
+  if (/\b\d+\.\d+\.\d+\b/.test(markdown)) {
+    violations.push('SKILL.md 不得硬编码具体版本号（如 x.y.z）');
+  }
+  if (/(?<![\d.])\d+\s*(?:个夹具|条契约|条红线|例通过|例绿|行)/u.test(markdown)) {
+    violations.push('SKILL.md 不得包含过期/硬编码活计数');
+  }
+
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+    scripts?: Record<string, string>;
+  };
+  const pkgScripts = new Set(Object.keys(pkg.scripts ?? {}));
+  for (const m of markdown.matchAll(/npm run ([a-zA-Z0-9:_-]+)/g)) {
+    if (!pkgScripts.has(m[1]!)) {
+      violations.push(`SKILL.md 引用了不存在的 npm script: ${m[1]}`);
+    }
+  }
+
+  const toolFlagSets: Array<{ pattern: RegExp; name: string; allowed: Set<string> }> = [
+    {
+      pattern: /(?:engine:doctor|engine-doctor\.mjs)([^\n`]+)/g,
+      name: 'engine-doctor',
+      allowed: extractScriptFlags(readFileSync(join(REPO_ROOT, 'scripts/engine-doctor.mjs'), 'utf8')),
+    },
+    {
+      pattern: /(?:engine:record|engine-wire-recorder\.mjs)([^\n`]+)/g,
+      name: 'engine-wire-recorder',
+      allowed: extractScriptFlags(readFileSync(join(REPO_ROOT, 'scripts/engine-recorders/cli.mjs'), 'utf8')),
+    },
+    {
+      pattern: /(?:engine:protocol:diff|engine-protocol-diff\.mjs)([^\n`]+)/g,
+      name: 'engine-protocol-diff',
+      allowed: extractScriptFlags(readFileSync(join(REPO_ROOT, 'scripts/engine-protocol-diff.mjs'), 'utf8')),
+    },
+    {
+      pattern: /(?:engine:wire:diff|engine-wire-diff\.mjs)([^\n`]+)/g,
+      name: 'engine-wire-diff',
+      allowed: extractScriptFlags(readFileSync(join(REPO_ROOT, 'scripts/engine-wire-diff.mjs'), 'utf8')),
+    },
+  ];
+
+  // 提取 bash 代码块，禁止出现过期写入命令并逐条核对 CLI 参数真实存在
+  const bashBlocks = [...markdown.matchAll(/```bash\r?\n([\s\S]*?)```/g)].map((m) => m[1]!);
+  const bashText = bashBlocks.join('\n');
+  if (/CS_SNAPSHOT=refresh/.test(bashText)) {
+    violations.push('SKILL.md bash 示例禁止指示手工 CS_SNAPSHOT=refresh');
+  }
+  if (/engine:evidence\s+--\s+--generate\s+--write|engine:evidence[^`\n]*--generate[^`\n]*--write/.test(bashText)) {
+    violations.push('SKILL.md bash 示例禁止指示 engine:evidence --generate --write');
+  }
+  for (const block of bashBlocks) {
+    const joined = block.replace(/\\\r?\n/g, ' ');
+    for (const tool of toolFlagSets) {
+      for (const m of joined.matchAll(tool.pattern)) {
+        const segment = m[1]!;
+        for (const fm of segment.matchAll(/--([a-z0-9-]+)/g)) {
+          const flag = `--${fm[1]}`;
+          if (!tool.allowed.has(flag)) {
+            violations.push(`SKILL.md 中 ${tool.name} 使用了不存在的参数 ${flag}`);
+          }
+        }
+      }
+    }
+  }
+  return violations;
+}
+
+describe('engine-upgrade skill 文档门禁', () => {
+  const upgradeSkillMd = readFileSync(join(UPGRADE_SKILL_DIR, 'SKILL.md'), 'utf8');
+
+  it('★ SKILL.md ≤ 200 行、无硬编码版本号/活计数、命令与参数同真值源码一致', () => {
+    expect(validateUpgradeSkill(upgradeSkillMd)).toEqual([]);
+  });
+
+  it('★ 反例自检：超长 / 伪造参数 / 硬编码版本号 / 禁止命令 必红', () => {
+    const tooLong = `${upgradeSkillMd}\n${Array.from({ length: 150 }, (_, i) => `- line ${i}`).join('\n')}`;
+    expect(validateUpgradeSkill(tooLong).some((v) => v.includes('200'))).toBe(true);
+
+    const bogusFlag = upgradeSkillMd.replace(
+      'npm run engine:doctor -- --status --engine <id>',
+      'npm run engine:doctor -- --status --bogus-flag --engine <id>',
+    );
+    expect(bogusFlag).not.toBe(upgradeSkillMd);
+    expect(validateUpgradeSkill(bogusFlag).some((v) => v.includes('--bogus-flag'))).toBe(true);
+
+    const hardcodedVer = `${upgradeSkillMd}\n当前版本 2.1.322。\n`;
+    expect(validateUpgradeSkill(hardcodedVer).some((v) => v.includes('版本号'))).toBe(true);
+
+    const hardcodedCount = `${upgradeSkillMd}\n共 327 个夹具。\n`;
+    expect(validateUpgradeSkill(hardcodedCount).some((v) => v.includes('活计数'))).toBe(true);
+
+    const badCmd = `${upgradeSkillMd}\n\`\`\`bash\nnpm run engine:evidence -- --generate --write\n\`\`\`\n`;
+    expect(validateUpgradeSkill(badCmd).some((v) => v.includes('--generate --write'))).toBe(true);
+  });
+});

@@ -265,11 +265,17 @@ const cliProbe = createCliVersionProbe<string | undefined>({
     };
   },
   timeoutMs: 10_000,
-  // 输出形如 `2.1.220 (Claude Code)`。
-  parse: (out) => out.trim().match(/(\d+\.\d+\.\d+)/)?.[1],
+  // 输出形如 `2.1.220 (Claude Code)` 或 `2.1.220-rc.1 (Claude Code)`（保留预发布尾巴）。
+  parse: (out) => out.trim().match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1],
   // 自定义启动命令改变 → 旧缓存作废（否则设置改了也不生效）。
   cacheKey: (explicitEntry) => explicitEntry?.trim() ?? '',
 });
+
+function parseVersionTriplet(version: string): [number, number, number] {
+  const m = version.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return [0, 0, 0];
+  return [Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0];
+}
 
 function probeVersion(explicitEntry?: string): string | undefined {
   return cliProbe.version(explicitEntry);
@@ -284,7 +290,7 @@ function probeVersion(explicitEntry?: string): string | undefined {
 export function claudeSupportsGoalCommand(explicitEntry?: string): boolean {
   const v = probeVersion(explicitEntry);
   if (!v) return true;
-  const [maj = 0, min = 0] = v.split('.').map((p) => Number(p) || 0);
+  const [maj, min] = parseVersionTriplet(v);
   return maj > 2 || (maj === 2 && min >= 1);
 }
 
@@ -294,7 +300,7 @@ export function claudeSupportsGoalCommand(explicitEntry?: string): boolean {
 export function claudeSupportsForwardSubagentText(explicitEntry?: string): boolean {
   const v = probeVersion(explicitEntry);
   if (!v) return true;
-  const [maj = 0, min = 0, patch = 0] = v.split('.').map((p) => Number(p) || 0);
+  const [maj, min, patch] = parseVersionTriplet(v);
   return maj > 2 || (maj === 2 && (min > 1 || (min === 1 && patch >= 220)));
 }
 
@@ -307,7 +313,7 @@ export function claudeSupportsForwardSubagentText(explicitEntry?: string): boole
 export function claudeSubagentModelOverridesAll(explicitEntry?: string): boolean {
   const v = probeVersion(explicitEntry);
   if (!v) return true;
-  const [maj = 0, min = 0, patch = 0] = v.split('.').map((p) => Number(p) || 0);
+  const [maj, min, patch] = parseVersionTriplet(v);
   return maj < 2 || (maj === 2 && (min < 1 || (min === 1 && patch < 251)));
 }
 

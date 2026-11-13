@@ -17,10 +17,13 @@
  *   node scripts/engine-protocol-diff.mjs --selftest
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export { classifyCausality } from './engine-wire-diff.mjs';
+
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /** 只声明**根**，不手抄文件清单：上游新增/删除文件自动进入 diff。 */
 export const ENGINE_PROTOCOL_ROOTS = {
@@ -42,11 +45,14 @@ export const ENGINE_PROTOCOL_ROOTS = {
   },
 };
 
-/** 诚实缺席：本机无上游协议产物或产物不是生成物。 */
+/** 诚实缺席：本机无上游协议产物或产物不是生成物（与 ENGINE_PROTOCOL_ROOTS 共同覆盖全部 9 个引擎）。 */
 export const UNSUPPORTED_PROTOCOL_ENGINES = {
   opencode: '上游协议产物不是生成物（手写 SDK 类型），不能做确定性结构 diff',
   pi: '本机无上游协议产物树',
   dsh: '本机无上游协议产物树',
+  claude: '上游协议无确定性生成 Schema 产物树（Claude Code CLI / SDK 手写契约）',
+  antigravity: '本机无上游协议产物树（闭源语言服务器通道）',
+  qoder: '本机无上游协议产物树（闭源 CLI 通道）',
 };
 
 export const ASK_UI_REQUEST_COUNTEREXAMPLE =
@@ -438,6 +444,43 @@ export function parseArgs(argv) {
   return args;
 }
 
+/** 从 engineTiers.ts 原文提取规范引擎名列表（单一真源，避免静默漂移）。 */
+export function parseEngineTiersFromSource(source) {
+  const block = /export const ENGINE_TIER[^=]*=\s*Object\.freeze\(\{([\s\S]*?)\}\)/.exec(source);
+  if (!block) throw new Error('无法从 engineTiers.ts 解析 ENGINE_TIER');
+  return [...block[1].matchAll(/^\s*([a-z0-9_-]+)\s*:\s*\d+/gm)].map((m) => m[1]);
+}
+
+/** 断言 ENGINE_PROTOCOL_ROOTS 与 UNSUPPORTED_PROTOCOL_ENGINES 不重不漏覆盖全部引擎。 */
+export function assertFullEngineCoverage(roots, unsupported, knownEngines) {
+  const supportedIds = new Set(Object.keys(roots));
+  const unsupportedIds = new Set(Object.keys(unsupported));
+  const overlap = [...supportedIds].filter((id) => unsupportedIds.has(id));
+  if (overlap.length > 0) {
+    throw new Error(`引擎同时出现在 supported 与 unsupported：${overlap.join(', ')}`);
+  }
+  const covered = new Set([...supportedIds, ...unsupportedIds]);
+  const missing = knownEngines.filter((id) => !covered.has(id));
+  if (missing.length > 0) {
+    throw new Error(`以下引擎未在 protocol-diff 中声明（既非 roots 也非 unsupported）：${missing.join(', ')}`);
+  }
+  const extra = [...covered].filter((id) => !knownEngines.includes(id));
+  if (extra.length > 0) {
+    throw new Error(`protocol-diff 声明了未知引擎：${extra.join(', ')}`);
+  }
+}
+
+function assertThrowsWith(fn, fragment, label) {
+  let caught = false;
+  try {
+    fn();
+  } catch (err) {
+    caught = String(err instanceof Error ? err.message : err).includes(fragment);
+    if (!caught) throw new Error(`${label}：抛错不含「${fragment}」，实际：${err}`);
+  }
+  if (!caught) throw new Error(`${label}：期望抛错但未抛出`);
+}
+
 function runSelftest() {
   const assert = (condition, message) => {
     if (!condition) throw new Error(`selftest 失败：${message}`);
@@ -508,6 +551,30 @@ function runSelftest() {
   });
   assert(unsupported.supported === false, 'unsupported 必须显式');
   assert(unsupported.notSufficient === true, 'unsupported 也不得冒充充分证据');
+
+  const tiersSource = readFileSync(join(ROOT, 'src', 'shared', 'engineTiers.ts'), 'utf8');
+  const knownEngines = parseEngineTiersFromSource(tiersSource);
+  assert(knownEngines.length === 9, `期望 9 引擎，实际解析出 ${knownEngines.length}`);
+  assertFullEngineCoverage(ENGINE_PROTOCOL_ROOTS, UNSUPPORTED_PROTOCOL_ENGINES, knownEngines);
+
+  // 反例自检：漏报任意引擎（例如 qoder）或重复申报（supported ∩ unsupported 非空）必须抛错。
+  const missingQoder = { ...UNSUPPORTED_PROTOCOL_ENGINES };
+  delete missingQoder.qoder;
+  assertThrowsWith(
+    () => assertFullEngineCoverage(ENGINE_PROTOCOL_ROOTS, missingQoder, knownEngines),
+    'qoder',
+    '漏声明引擎反例',
+  );
+  assertThrowsWith(
+    () =>
+      assertFullEngineCoverage(
+        ENGINE_PROTOCOL_ROOTS,
+        { ...UNSUPPORTED_PROTOCOL_ENGINES, kimi: '重复声明' },
+        knownEngines,
+      ),
+    'kimi',
+    '重复声明引擎反例',
+  );
   return true;
 }
 
@@ -531,7 +598,7 @@ function main() {
   }
   if (args.help || !args.engine || !args.from || !args.to) {
     console.log(
-      '用法：node scripts/engine-protocol-diff.mjs --engine <kimi|omp|codex> --from <ref> --to <ref> [--engines-root ../engines] [--json]\n' +
+      '用法：node scripts/engine-protocol-diff.mjs --engine <engine> --from <ref> --to <ref> [--engines-root ../engines] [--json]\n' +
         '  --selftest  反例自检（不需要上游仓）',
     );
     process.exit(args.help ? 0 : 2);

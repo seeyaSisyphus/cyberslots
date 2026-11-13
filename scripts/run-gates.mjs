@@ -249,6 +249,11 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/engine-wire-diff.mjs', '--selftest'],
   },
+  'engine-protocol-diff:selftest': {
+    label: '引擎协议结构 diff 自检（9 引擎全覆盖 + schema/causality 反例）',
+    cmd: process.execPath,
+    args: ['scripts/engine-protocol-diff.mjs', '--selftest'],
+  },
   'engine-onboarding:guard': {
     label: '接新引擎注册面棘轮（Record<EngineId> 文件只减不增）',
     cmd: process.execPath,
@@ -431,6 +436,7 @@ const AGGREGATES = {
     'engine-doctor:selftest',
     'engine-wire-recorder:selftest',
     'engine-wire-diff:selftest',
+    'engine-protocol-diff:selftest',
     'engine-onboarding:guard',
     'engine-onboarding:selftest',
     'contract-verify:selftest',
@@ -485,6 +491,22 @@ const AGGREGATES = {
   'engine-doctor:selftest': ['engine-doctor:selftest'],
   'engine-wire-recorder:selftest': ['engine-wire-recorder:selftest'],
   'engine-wire-diff:selftest': ['engine-wire-diff:selftest'],
+  'engine-protocol-diff:selftest': ['engine-protocol-diff:selftest'],
+  'engine-upgrade': [
+    'engine-fixture-privacy:guard',
+    'engine-fixture:guard',
+    'engine-lifecycle:guard',
+    'engine-contract-binding:guard',
+    'engine-compatibility-guard',
+    'conformance-provenance',
+    'engine-coverage-truth',
+    'engine-scenario-coverage:check',
+    'engine-parity:guard',
+    'engine-doctor:selftest',
+    'engine-wire-recorder:selftest',
+    'engine-wire-diff:selftest',
+    'engine-protocol-diff:selftest',
+  ],
   'engine-onboarding:guard': ['engine-onboarding:guard'],
   'engine-onboarding:selftest': ['engine-onboarding:selftest'],
   'pricing-check:selftest': ['pricing-check:selftest'],
@@ -560,11 +582,13 @@ function topoLayers(names, gateTable = GATES) {
 // ------------------------------------------------------------------ 执行
 
 /** 跑一条门禁；返回 {ok, code, ms}。 */
-function runGate(name, gate) {
+function runGate(name, gate, { engine } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
+    const env = engine ? { ...process.env, CS_TARGET_ENGINE: engine } : process.env;
     const child = spawn(gate.cmd, gate.args, {
       cwd: ROOT,
+      env,
       stdio: 'inherit',
       shell: false,
       // Windows 上 npm 是 .cmd，spawn 不带 shell 找不到 —— 显式走 npm.cmd。
@@ -583,6 +607,7 @@ async function runAggregates(
   {
     failFast = true,
     concurrency,
+    engine,
     gateTable = GATES,
     aggregates = AGGREGATES,
     runner = runGate,
@@ -597,7 +622,9 @@ async function runAggregates(
   // 代价：静态失败后仍会跑 test 与 test:coverage 两次全量。CI 三条 lane 各自聚合不受影响。
   const effectiveFailFast = failFast && !aggregateNames.includes('ci-all');
 
-  log(`[gates] 聚合：${aggregateNames.join(', ')}（${names.length} 条门禁，${layers.length} 层，并发 ${limit}）`);
+  log(
+    `[gates] 聚合：${aggregateNames.join(', ')}${engine ? `（目标引擎 ${engine}）` : ''}（${names.length} 条门禁，${layers.length} 层，并发 ${limit}）`,
+  );
   for (const [i, layer] of layers.entries()) {
     log(`[gates] 第 ${i + 1} 层：${layer.join(', ')}`);
   }
@@ -637,7 +664,7 @@ async function runAggregates(
       const settled = await Promise.all(
         runnable.map(async (g) => {
           log(`\n[gates] ▶ ${g} — ${gateTable[g].label}`);
-          const r = await runner(g, gateTable[g]);
+          const r = await runner(g, gateTable[g], { engine });
           results.set(g, r);
           const soft = !r.ok && gateTable[g].allowFailure;
           log(
@@ -1180,6 +1207,7 @@ async function cmdSelftest() {
       'engine-coverage-truth',
       'engine-coverage-truth:selftest',
       'engine-doctor:selftest',
+      'engine-protocol-diff:selftest',
     ];
     const ciStatic = AGGREGATES['ci-static'] ?? [];
     const missingWiring = (list) => required.filter((name) => !list.includes(name));
@@ -1239,6 +1267,29 @@ async function cmdSelftest() {
     }
   }
 
+  // 15) 单引擎升级门禁聚合（engine-upgrade）与 --engine 参数解析自检
+  {
+    const upgradeGates = planGates(['engine-upgrade']);
+    if (!upgradeGates.includes('engine-protocol-diff:selftest') || !upgradeGates.includes('engine-doctor:selftest')) {
+      problems.push('[selftest] engine-upgrade 聚合缺少核心升级门禁');
+    }
+    const parsed = parseRunGatesArgs(['engine-upgrade', '--engine', 'kimi', '--no-fail-fast']);
+    if (parsed.engine !== 'kimi' || parsed.names.join() !== 'engine-upgrade' || parsed.failFast !== false) {
+      problems.push(`[selftest] parseRunGatesArgs 解析异常：${JSON.stringify(parsed)}`);
+    }
+    const parsedEq = parseRunGatesArgs(['--engine=qoder', 'engine-upgrade']);
+    if (parsedEq.engine !== 'qoder' || parsedEq.names.join() !== 'engine-upgrade') {
+      problems.push(`[selftest] parseRunGatesArgs (--engine=) 解析异常：${JSON.stringify(parsedEq)}`);
+    }
+    let missingEngineThrew = false;
+    try {
+      parseRunGatesArgs(['engine-upgrade', '--engine']);
+    } catch {
+      missingEngineThrew = true;
+    }
+    if (!missingEngineThrew) problems.push('[selftest] --engine 缺参未被检出');
+  }
+
   if (runtimeFixtures !== 9) problems.push(`[selftest] 运行时夹具未执行（期望 9 组，实际 ${runtimeFixtures}）`);
   if (problems.length) {
     console.error('[gates] selftest 失败：');
@@ -1253,20 +1304,47 @@ async function cmdSelftest() {
 
 // -------------------------------------------------------------------- main
 
+function parseRunGatesArgs(argv) {
+  const names = [];
+  let failFast = true;
+  let list = false;
+  let selftest = false;
+  let engine;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--selftest') selftest = true;
+    else if (a === '--list') list = true;
+    else if (a === '--no-fail-fast') failFast = false;
+    else if (a === '--engine') {
+      const val = argv[++i];
+      if (!val || val.startsWith('-')) throw new Error('--engine 缺少引擎名');
+      engine = val;
+    } else if (a.startsWith('--engine=')) {
+      const val = a.slice('--engine='.length);
+      if (!val) throw new Error('--engine 缺少引擎名');
+      engine = val;
+    } else if (!a.startsWith('-')) {
+      names.push(a);
+    }
+  }
+  return { names, failFast, list, selftest, engine };
+}
+
 const argv = process.argv.slice(2);
 try {
-  if (argv.includes('--selftest')) await cmdSelftest();
-  else if (argv.includes('--list')) cmdList();
+  const parsed = parseRunGatesArgs(argv);
+  if (parsed.selftest) await cmdSelftest();
+  else if (parsed.list) cmdList();
   else {
-    const names = argv.filter((a) => !a.startsWith('-'));
-    if (!names.length) {
-      console.error('[gates] 用法：node scripts/run-gates.mjs <聚合> [...]');
+    if (!parsed.names.length) {
+      console.error('[gates] 用法：node scripts/run-gates.mjs <聚合> [...] [--engine <id>] [--no-fail-fast]');
       console.error(`[gates] 可用聚合：${Object.keys(AGGREGATES).join(', ')}`);
       process.exit(2);
     }
-    const ok = await runAggregates(names, {
-      failFast: !argv.includes('--no-fail-fast'),
+    const ok = await runAggregates(parsed.names, {
+      failFast: parsed.failFast,
       concurrency: Number(process.env.CS_GATES_CONCURRENCY) || undefined,
+      engine: parsed.engine,
     });
     process.exit(ok ? 0 : 1);
   }

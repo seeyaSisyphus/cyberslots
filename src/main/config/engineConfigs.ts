@@ -67,6 +67,11 @@ function npmPkgVersion(...segments: string[]): string | undefined {
   return newestNpmPackage(segments.join('/'))?.version;
 }
 
+/** 从 `--version` 输出提取首个 semver（保留 `-rc.1` / `+build` 尾巴，与认证清单精确对齐）。 */
+export function parseCliSemver(stdout: string): string | undefined {
+  return stdout.trim().match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1];
+}
+
 function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
   const cached = versionCache.get(key);
   if (cached?.value) return cached.value;
@@ -87,11 +92,11 @@ function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
       timeout: 10_000,
       env,
     });
-    // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1` — 抠第一个版本号。
-    const m = (res.stdout ?? '').trim().match(/(\d+\.\d+\.\d+)/);
-    if (m) {
-      if (gen === versionGeneration) versionCache.set(key, { value: m[1] });
-      return m[1];
+    // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1-rc.1` — 抠第一个完整 semver。
+    const ver = parseCliSemver(res.stdout ?? '');
+    if (ver) {
+      if (gen === versionGeneration) versionCache.set(key, { value: ver });
+      return ver;
     }
   } catch {
     /* 探测失败 — 落失败缓存 */
@@ -118,11 +123,11 @@ function probeCliVersionAsync(key: 'codex' | 'kimi'): Promise<string | undefined
       const spec = key === 'codex' ? resolveCodexCli(['--version']) : resolveKimiCli(['--version']);
       const env = key === 'codex' ? codexSpawnEnv((spec as { managedRoot?: string }).managedRoot) : kimiSpawnEnv(undefined, spec.command);
       const res = await spawnProbe({ command: spec.command, args: spec.args, shell: spec.shell, env }, 10_000);
-      // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1` — 抠第一个版本号。
-      const m = res.stdout.trim().match(/(\d+\.\d+\.\d+)/);
-      if (m) {
-        if (gen === versionGeneration) versionCache.set(key, { value: m[1] });
-        return m[1];
+      // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1-rc.1` — 抠第一个完整 semver。
+      const ver = parseCliSemver(res.stdout ?? '');
+      if (ver) {
+        if (gen === versionGeneration) versionCache.set(key, { value: ver });
+        return ver;
       }
     } catch {
       /* 探测失败 — 落失败缓存 */

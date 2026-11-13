@@ -45,6 +45,9 @@ export const SNAPSHOTS_ROOT = BASELINE_SNAPSHOTS_ROOT;
 export const SNAPSHOT_ROOT_ENV = 'CS_SNAPSHOT_ROOT';
 /** 规格里出现过的复数拼写：同样只在 eval 被解释，非 eval 见到也抛（避免两套语义并存）。 */
 export const SNAPSHOT_ROOT_ENV_ALIAS = 'CS_SNAPSHOTS_ROOT';
+/** staging 期望重算根：仅在 `CS_SNAPSHOT=refresh && CS_SNAPSHOT_ALLOW_WRITE=1 && CS_SNAPSHOT_STAGE=1` 被解释。 */
+export const SNAPSHOT_STAGE_ROOT_ENV = 'CS_SNAPSHOT_STAGE_ROOT';
+export const SNAPSHOT_STAGE_FLAG_ENV = 'CS_SNAPSHOT_STAGE';
 
 /** 当前回放模式。 */
 export type SnapshotMode = 'replay' | 'record' | 'refresh' | 'eval';
@@ -117,6 +120,35 @@ function envSnapshotRoot(): string | undefined {
   return resolved;
 }
 
+/** 环境变量里声明的 staging 期望重算根；只在 CS_SNAPSHOT=refresh + ALLOW_WRITE=1 + STAGE=1 时合法。 */
+function envStageRoot(mode: SnapshotMode): string | undefined {
+  const stageRoot = process.env[SNAPSHOT_STAGE_ROOT_ENV]?.trim();
+  const stageFlag = process.env[SNAPSHOT_STAGE_FLAG_ENV]?.trim();
+  if (!stageRoot && !stageFlag) return undefined;
+  if (!stageRoot || stageFlag !== '1') {
+    throw new Error(
+      `${SNAPSHOT_STAGE_ROOT_ENV} 必须与 ${SNAPSHOT_STAGE_FLAG_ENV}=1 成对设置（禁止半开 staging 通道）。`,
+    );
+  }
+  if (mode !== 'refresh' || process.env.CS_SNAPSHOT_ALLOW_WRITE !== '1') {
+    throw new Error(
+      `${SNAPSHOT_STAGE_ROOT_ENV} 只允许在 CS_SNAPSHOT=refresh 且 CS_SNAPSHOT_ALLOW_WRITE=1 且 ` +
+        `${SNAPSHOT_STAGE_FLAG_ENV}=1 时使用；当前 CS_SNAPSHOT=${mode}。`,
+    );
+  }
+  if (!path.isAbsolute(stageRoot)) {
+    throw new Error(`${SNAPSHOT_STAGE_ROOT_ENV} 必须是绝对路径，收到：${stageRoot}`);
+  }
+  const resolved = path.resolve(stageRoot);
+  if (sameRoot(resolved, BASELINE_SNAPSHOTS_ROOT)) {
+    throw new Error(
+      `${SNAPSHOT_STAGE_ROOT_ENV} 不得指向基线根（${BASELINE_SNAPSHOTS_ROOT}）：` +
+        'staging 重算必须与入库基线隔离。',
+    );
+  }
+  return resolved;
+}
+
 export function snapshotRoot(explicitRoot?: string): string {
   if (explicitRoot !== undefined) {
     if (typeof explicitRoot !== 'string' || explicitRoot.trim() === '') {
@@ -124,9 +156,16 @@ export function snapshotRoot(explicitRoot?: string): string {
     }
     return path.resolve(explicitRoot);
   }
+  const mode = snapshotMode();
   const env = envSnapshotRoot();
+  const stageEnv = envStageRoot(mode);
+  if (env !== undefined && stageEnv !== undefined) {
+    throw new Error(
+      `${SNAPSHOT_ROOT_ENV}/${SNAPSHOT_ROOT_ENV_ALIAS} 与 ${SNAPSHOT_STAGE_ROOT_ENV} 不得同时设置。`,
+    );
+  }
+  if (stageEnv !== undefined) return stageEnv;
   if (env !== undefined) {
-    const mode = snapshotMode();
     if (mode !== 'eval') {
       throw new Error(
         `${SNAPSHOT_ROOT_ENV} / ${SNAPSHOT_ROOT_ENV_ALIAS} 只在 CS_SNAPSHOT=eval 时被解释；` +
@@ -150,9 +189,8 @@ export function isCandidateRoot(root: string = snapshotRoot()): boolean {
  * 「把当前行为记成正确」。故要求显式开关，且报错信息直接给出正确做法。
  *
  * `replay` / `eval` 永不写盘，直接放行（否则 eval 通道是死路）。
- * 候选根（非基线根）下 `record` / `refresh` 一律拒绝：候选证据必须只读；
- * 真晋级由 `scripts/engine-evidence.mjs` 的 promote 负责（它不走本函数的写口）。
- * 不再提供“候选写沙箱”逃逸口：refresh 只在基线根（且显式授权）时可用。
+ * 候选根（非基线根）默认只读：`record` 一律拒绝，`refresh` 除非显式启用
+ * `CS_SNAPSHOT_STAGE=1` 且写入目标恰好等于 `CS_SNAPSHOT_STAGE_ROOT`，一律拒绝。
  */
 export function assertRecordAllowed(mode: SnapshotMode, root?: string): void {
   if (mode === 'replay' || mode === 'eval') return;
@@ -165,9 +203,13 @@ export function assertRecordAllowed(mode: SnapshotMode, root?: string): void {
   }
   const resolved = path.resolve(root ?? snapshotRoot());
   if (sameRoot(resolved, BASELINE_SNAPSHOTS_ROOT)) return;
+  const stageEnv = envStageRoot(mode);
+  if (mode === 'refresh' && stageEnv !== undefined && sameRoot(resolved, stageEnv)) {
+    return;
+  }
   throw new Error(
     `候选夹具根只读（${resolved}）：CS_SNAPSHOT=${mode} 会写盘，已拒绝。` +
-      '候选证据只能经 promote 晋级，refresh 只在基线根可用。',
+      '候选证据只能经 staging（CS_SNAPSHOT_STAGE=1 + CS_SNAPSHOT_STAGE_ROOT）重算 expected 并通过 promote 晋级。',
   );
 }
 
@@ -354,11 +396,10 @@ export function writeExpected(ref: ScenarioRef, value: unknown): void {
   // 对象走稳定序列化；字符串视为**已序列化**的 JSON 文本（omp 的 summary 已是
   // stableStringify 产物）。两者都只在这里落盘，调用方不再自己拼路径。
   const text = typeof value === 'string' ? value : stableStringify(value);
-  fs.writeFileSync(
-    path.join(scenarioDir(ref, resolved), 'expected.json'),
-    text.endsWith('\n') ? text : `${text}\n`,
-    'utf8',
-  );
+  const target = path.join(scenarioDir(ref, resolved), 'expected.json');
+  const tmp = `${target}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, text.endsWith('\n') ? text : `${text}\n`, 'utf8');
+  fs.renameSync(tmp, target);
 }
 
 /**

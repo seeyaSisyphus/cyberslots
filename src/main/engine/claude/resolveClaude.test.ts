@@ -5,7 +5,12 @@ import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  claudeSubagentModelOverridesAll,
+  claudeSupportsForwardSubagentText,
+  claudeSupportsGoalCommand,
   readClaudeAliasModelMap,
+  readClaudeSnapshot,
+  resetClaudeProbeCache,
   resolveClaudeActualModelId,
   resolveClaudeCli,
   resolveClaudeCustomModelId,
@@ -164,5 +169,35 @@ describe('resolveClaudeCli — 安装形态（升级定位用）', () => {
     const spec = resolveClaudeCli([], 'cc-not-a-real-file');
     expect(spec.installType).toBe('path');
     expect(spec.shell).toBe(true);
+  });
+
+  it('版本探针保留预发布尾巴且版本门正确解析三段数字', () => {
+    const writeStubCli = (dir: string, versionOutput: string): string => {
+      const cli = join(root, dir, 'cli.js');
+      mkdirSync(dirname(cli), { recursive: true });
+      writeFileSync(
+        cli,
+        `if (process.argv.includes('--version')) { process.stdout.write(${JSON.stringify(versionOutput + '\n')}); process.exit(0); }\n` +
+          `if (process.argv.includes('auth')) { process.stdout.write('{"loggedIn":false}\\n'); process.exit(0); }\n`,
+      );
+      return cli;
+    };
+
+    resetClaudeProbeCache();
+    const rc220 = writeStubCli('v220rc', '2.1.220-rc.1 (Claude Code)');
+    expect(readClaudeSnapshot(rc220).version).toBe('2.1.220-rc.1');
+    expect(claudeSupportsGoalCommand(rc220)).toBe(true);
+    expect(claudeSupportsForwardSubagentText(rc220)).toBe(true);
+    expect(claudeSubagentModelOverridesAll(rc220)).toBe(true);
+
+    resetClaudeProbeCache();
+    const rc197 = writeStubCli('v197rc', '2.1.197-rc.1 (Claude Code)');
+    expect(claudeSupportsForwardSubagentText(rc197)).toBe(false);
+
+    resetClaudeProbeCache();
+    const rc251 = writeStubCli('v251rc', '2.1.251-beta.2+build.9 (Claude Code)');
+    expect(readClaudeSnapshot(rc251).version).toBe('2.1.251-beta.2+build.9');
+    expect(claudeSubagentModelOverridesAll(rc251)).toBe(false);
+    resetClaudeProbeCache();
   });
 });

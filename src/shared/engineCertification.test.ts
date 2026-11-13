@@ -54,10 +54,10 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     expect(certifiedState(unregistered, undefined)).toBe('no-system');
   });
 
-  it('版本串同源规范化：截断掉预发布尾巴仍认作同版，不同预发布/主版本必须未认证', () => {
-    // engineConfigs 的 `--version` 兜底正则只取 x.y.z，dsh 的认证条目是 0.2.2-rc.1：
-    // 若只做精确比较，已认证的 rc 版会被永久误判为未认证。
-    expect(certifiedState('dsh', '0.2.2')).toBe('certified');
+  it('版本串同源规范化：仅容忍前导 v 与首尾空白；主版本与预发布尾巴必须严格匹配', () => {
+    // `--version` 兜底已保留 `-rc.1` 等预发布尾巴（不再截断），`0.2.2` 与已认证的 `0.2.2-rc.1` 属不同构建。
+    expect(certifiedState('dsh', '0.2.2')).toBe('uncertified');
+    expect(certifiedState('dsh', 'v0.2.2-rc.1')).toBe('certified');
     // 不同预发布是不同构建，不能被主版本号吞掉。
     expect(certifiedState('dsh', '0.2.2-rc.2')).toBe('uncertified');
     expect(certifiedState('dsh', '0.2.3')).toBe('uncertified');

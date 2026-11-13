@@ -5,10 +5,13 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { ENGINE_TIER } from '../src/shared/engineTiers';
+
 import {
   ASK_UI_REQUEST_COUNTEREXAMPLE,
   ENGINE_PROTOCOL_ROOTS,
   UNSUPPORTED_PROTOCOL_ENGINES,
+  assertFullEngineCoverage,
   buildProtocolReport,
   classifyCausality,
   diffJsonSchema,
@@ -153,15 +156,29 @@ describe('engine-protocol-diff 结构判据（S1）', () => {
     expect(classifyCausality({ structural: false, censusChanged: false })).toBe('none');
   });
 
-  it('只声明根：kimi/omp/codex；其余引擎显式 unsupported', () => {
+  it('只声明根：kimi/omp/codex；其余 6 个引擎显式 unsupported，不重不漏覆盖 9 引擎', () => {
     expect(Object.keys(ENGINE_PROTOCOL_ROOTS).sort()).toEqual(['codex', 'kimi', 'omp']);
     for (const [engine, declaration] of Object.entries(ENGINE_PROTOCOL_ROOTS)) {
       expect(declaration.roots.length, `${engine} 未声明协议产物根`).toBeGreaterThan(0);
       expect(declaration.repo).toBeTruthy();
     }
-    for (const engine of ['opencode', 'pi', 'dsh']) {
+    for (const engine of ['antigravity', 'claude', 'dsh', 'opencode', 'pi', 'qoder']) {
       expect((UNSUPPORTED_PROTOCOL_ENGINES as Record<string, string>)[engine]).toBeTruthy();
     }
+    const allEngines = Object.keys(ENGINE_TIER);
+    expect(() =>
+      assertFullEngineCoverage(ENGINE_PROTOCOL_ROOTS, UNSUPPORTED_PROTOCOL_ENGINES, allEngines),
+    ).not.toThrow();
+    const withoutQoder = { ...UNSUPPORTED_PROTOCOL_ENGINES } as Record<string, string>;
+    delete withoutQoder.qoder;
+    expect(() => assertFullEngineCoverage(ENGINE_PROTOCOL_ROOTS, withoutQoder, allEngines)).toThrow(/qoder/);
+    expect(() =>
+      assertFullEngineCoverage(
+        ENGINE_PROTOCOL_ROOTS,
+        { ...UNSUPPORTED_PROTOCOL_ENGINES, kimi: 'dup' },
+        allEngines,
+      ),
+    ).toThrow(/kimi/);
   });
 
   it('参数解析与错误分支', () => {
