@@ -47,11 +47,9 @@
 
 import { realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 
 import type {
-  EngineEvent,
   OpencodeCatalog,
   PermissionMode,
   PermissionOptionView,
@@ -71,7 +69,6 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import { BackgroundLedger } from '../backgroundLedger';
 import { L } from '../../i18n';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
-import { inlineImageMime, isTextLikePath } from '../attachments';
 import { ThinkSplitter } from '../thinkSplitter';
 import { addBreakdown, breakdownOf, bucketsToBreakdown, snapshotFromBreakdown, TurnUsageAccumulator, type UsageBreakdown } from '../turnUsage';
 import { compatAudit } from '../compatAudit';
@@ -94,6 +91,17 @@ import {
   toolInputContent,
   toolResultText,
 } from './opencodeFrames';
+import {
+  FORM_SKIP_OPTION_ID,
+  buildFormAnswer,
+  formStepId,
+  formStepOptions,
+  parseFormFields,
+  type FormFieldView,
+} from './opencodeFormSteps';
+import { splitOpencodeAttachments } from './opencodeAttachments';
+import { buildPermissionAskedEvent } from './opencodePermissionCard';
+import { pickResumeContextUsage } from './opencodeResumeUsage';
 import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { EngineRetryTracker } from './engineRetry';
 import type { OpencodeServerHost } from './OpencodeServerHost';
@@ -135,13 +143,8 @@ interface ChildSubagentView {
 
 /** 表单跳过项的保留 optionId —— 与兄弟引擎同值（`CodexAdapter` / `OmpAdapter` 都用
  *  `'skip'`），且 `reject_once` 前缀是渲染层的分流判据（`isRejectKind`）。 */
-const FORM_SKIP_OPTION_ID = 'skip';
 
 /** 子问题卡 requestId：`${formId}#${idx}`（对齐 kimi `qid#idx` / codex `uiId#idx`）。 */
-function formStepId(formId: string, idx: number): string {
-  return `${formId}#${idx}`;
-}
-
 /** 卡 requestId → 表单 id（`frm_x#0` → `frm_x`；无 `#` 时原样返回，兼容旧持久化卡片）。 */
 function formIdOf(requestId: string): string {
   const i = requestId.indexOf('#');
@@ -156,29 +159,6 @@ function formStepIndexOf(requestId: string): number {
 }
 
 /** v2 `Form.Info.fields[]` 的归一视图（只取本端消费的字段）。 */
-interface FormFieldView {
-  /** 服务端字段 key —— **`Form.Answer` 的键就是它**（question 工具给 `q0/q1/…`）。 */
-  key: string;
-  /** `fields[].title` = question 工具的 header（短标签）。 */
-  title?: string;
-  /** `fields[].description` = **真实题干**（question 工具的 `question.question`）。 */
-  description?: string;
-  /** `type === 'multiselect'` → 渲染层出复选卡，应答回 optionId 数组。 */
-  multiSelect: boolean;
-  options: Array<{ value: string; label: string; description?: string }>;
-  /** 服务端 `validateAnswer` 对 `required` 且缺席的字段报 400（question 工具从不设）。 */
-  required: boolean;
-}
-
-/**
- * 一条 v2 Form 提问流 —— **逐问出卡、收齐后一次性 reply**。
- *
- * 为什么按「流」而不是按「卡」记账：服务端把多问做成**一个** `Form.Info`
- * （question 工具一次 ask 的全部子问题 = `fields[]`），而 UI 需要逐问出卡（对齐
- * codex/claude/omp）。flow 只是协议聚合（字段清单 / 归属会话 / 在途标记）；
- * **待答与作答状态的单一真源是 `QuestionRegistry`**（键 = `${formId}#${idx}`），
- * 这里绝不存第二份「未答状态」。
- */
 interface PendingFormFlow {
   /** 服务端表单 id（`frm_…`）—— 也是 flow key（服务端自带全局唯一 id）。 */
   formId: string;
@@ -227,13 +207,6 @@ function agentFor(plan: boolean): string {
 }
 
 /** 权限选项现用现算 — 标签随当前界面语言（模块级常量会冻结启动时语言）。 */
-function permissionOptions(): PermissionOptionView[] {
-  return [
-    { optionId: 'once', name: L('允许一次', 'Allow once'), kind: 'allow_once' },
-    { optionId: 'always', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
-    { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
-  ];
-}
 
 /**
  * 已知且刻意不渲染的 v2 事件 —— 不进兼容审计（避免正常流量刷爆审计面板）。
@@ -1163,15 +1136,8 @@ export class OpencodeAdapter implements EngineAdapter {
    * 只给 `uri` + `name`，只保留「该不该发原生附件」这一层判定。
    */
   private buildAttachments(attachments?: string[]): { files: Json[]; pathNotes: string[] } {
-    const files: Json[] = [];
-    const pathNotes: string[] = [];
-    for (const path of attachments ?? []) {
-      const name = basename(path);
-      const uri = pathToFileURL(path).href;
-      if (inlineImageMime(path) || isTextLikePath(path) || /\.pdf$/i.test(path)) files.push({ uri, name });
-      else pathNotes.push(path);
-    }
-    return { files, pathNotes };
+    // 分流下沉为纯函数（`opencodeAttachments.splitOpencodeAttachments`）。
+    return splitOpencodeAttachments(attachments);
   }
 
   /**
@@ -1212,35 +1178,23 @@ export class OpencodeAdapter implements EngineAdapter {
       }
       const rows = (res.json as Json | undefined)?.data;
       if (!Array.isArray(rows)) return;
-      for (const row of rows as Json[]) {
-        const type = String(row?.type ?? '');
-        // 压缩边界：最后一条 completed 压缩之后的 assistant 才是当前上下文。
-        if (type === 'compaction') {
-          if (String((row as Json)?.status ?? '') === 'completed') return;
-          continue;
-        }
-        if (type !== 'assistant') continue;
-        const tokens = row?.tokens as Json | undefined;
-        if (!tokens) continue;
-        const t = tokensOf(tokens);
-        // 跳过夭折/未产出的 assistant（零输出），取更旧一条。
-        // **与 TUI 的分叉（如实标注）**：TUI 取到「最后一条带 tokens 的 assistant」
-        // 后若其和为 0 直接返回 undefined（不回落更旧一条）；本实现跳过它继续找。
-        // 差异仅在「最新一条是零输出夭折帧」的罕见窗口，方向偏「有值优于空」，
-        // 且下一帧 step.ended 即被真值覆盖，故保留。
-        if (t.output <= 0) continue;
-        const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
-        if (used <= 0 || this.disposed) return;
-        // 代次已变（本补拉在途期间已有更新鲜的 step.ended）→ 弃，绝不回盖。
-        if (seq !== this.stepSeq) return;
-        // 只播水位真源。**不写 `lastCumulative`** —— 本端点是「某条消息的 tokens」
-        // （当前上下文 ≈ 38 万），而 `lastCumulative` 的语义是**会话累计计费量**
-        // （≈ 4500 万），二者量纲不同；混用会让下一回合的兜底差分算出「45M − 38万」
-        // 的巨值。resume 后首个回合无累计基准 → 兜底按「无基准跳过」处理（少计）。
-        this.lastStepTokens = t;
-        this.emit({ type: 'usage.update', used, size: this.entryOf(this.modelId)?.contextWindow ?? 0 });
-        return;
-      }
+      // 扫描判定下沉为纯函数（`opencodeResumeUsage.pickResumeContextUsage`）：
+      // 压缩边界、零输出跳过、只认 message 行 tokens 都在那里单测。
+      const picked = pickResumeContextUsage(rows);
+      if (picked.kind !== 'hit') return;
+      if (this.disposed) return;
+      // 代次已变（本补拉在途期间已有更新鲜的 step.ended）→ 弃，绝不回盖。
+      if (seq !== this.stepSeq) return;
+      // 只播水位真源。**不写 `lastCumulative`** —— 本端点是「某条消息的 tokens」
+      // （当前上下文 ≈ 38 万），而 `lastCumulative` 的语义是**会话累计计费量**
+      // （≈ 4500 万），二者量纲不同；混用会让下一回合的兜底差分算出「45M − 38万」
+      // 的巨值。resume 后首个回合无累计基准 → 兜底按「无基准跳过」处理（少计）。
+      this.lastStepTokens = picked.tokens;
+      this.emit({
+        type: 'usage.update',
+        used: picked.used,
+        size: this.entryOf(this.modelId)?.contextWindow ?? 0,
+      });
     } catch (err) {
       log.debug('engine.opencode', 'resume usage backfill failed — skipped', { err: errMsg(err) });
     }
@@ -1497,17 +1451,9 @@ export class OpencodeAdapter implements EngineAdapter {
       return;
     }
     this.pendingPermissions.add(id);
-    const resources = Array.isArray(d.resources) ? (d.resources as unknown[]).map((r) => String(r)) : [];
-    this.emit({
-      type: 'permission.request',
-      turnId: this.turnId,
-      requestId: id,
-      isQuestion: false,
-      title: String(d.action ?? L('权限请求', 'Permission request')),
-      // v2 把动作与资源分开（resources 数组）——正文列出供用户判断。
-      body: resources.length ? resources.join('\n') : undefined,
-      options: permissionOptions(),
-    });
+    // 卡片载荷下沉为纯函数（`opencodePermissionCard.buildPermissionAskedEvent`）：
+    // action 作标题、resources 逐行进正文、缺省 body 必须是 undefined。
+    this.emit(buildPermissionAskedEvent(d, id, this.turnId));
     this.emit({ type: 'session.status', status: 'awaiting' });
     this.turnWatchdog.pause();
   }
@@ -1516,30 +1462,9 @@ export class OpencodeAdapter implements EngineAdapter {
 
   /** 由服务端 `Form.Info` 建一条提问流（**不登记、不出卡** —— 两条来路各自决定下一步）。 */
   private adoptForm(formId: string, form: Json, sessionId: string = this.sessionID): PendingFormFlow | undefined {
-    const raw = Array.isArray(form.fields) ? (form.fields as Json[]) : [];
-    const questions: FormFieldView[] = [];
-    for (const f of raw) {
-      const key = firstString(f.key);
-      if (!key) continue;
-      const opts = Array.isArray(f.options) ? (f.options as Json[]) : [];
-      questions.push({
-        key,
-        title: firstString(f.title),
-        description: firstString(f.description),
-        // 只有 `multiselect` 收字符串数组（服务端 `validateField` 对非数组直接
-        // 报 `Expected string array`）；question 工具按 `multiple:true` 给该类型。
-        multiSelect: f.type === 'multiselect',
-        options: opts
-          .map((o) => {
-            // optionId **必须**取 `value`：服务端 `validateField` 的白名单就是它，
-            // 用 label 提交会命中 `Invalid option for form field`。
-            const value = firstString(o.value);
-            return value ? { value, label: firstString(o.label) ?? value, description: firstString(o.description) } : undefined;
-          })
-          .filter((o): o is { value: string; label: string; description: string | undefined } => !!o),
-        required: f.required === true,
-      });
-    }
+    // 字段解析下沉为纯函数（`opencodeFormSteps.parseFormFields`）：optionId 取 `value`、
+    // label 回落、multiselect/required 判定都在那里单测。
+    const questions = parseFormFields(form);
     if (!questions.length) {
       // 字段清单为空 = 这份帧不是可作答的表单（服务端 `validateFields` 也要求
       // 至少一个字段）。如实记账，不出一个没有任何选项的空卡。
@@ -1559,25 +1484,18 @@ export class OpencodeAdapter implements EngineAdapter {
    *（「回上一题」改答走这条路径，旧答案不会串到新代）。
    */
   private openFormStep(flow: PendingFormFlow, idx: number): { requestId: string; options: PermissionOptionView[] } | undefined {
-    const q = flow.questions[idx];
-    if (!q) return undefined;
-    const requestId = formStepId(flow.formId, idx);
-    const options: PermissionOptionView[] = q.options.map((o) => ({
-      optionId: o.value,
-      name: o.label,
-      kind: 'allow_once',
-    }));
-    // 跳过项：`reject_once` 前缀是渲染层的分流判据（`isRejectKind`）—— 它被移出
-    // 选项列表、渲染成右下角 Skip 按钮。kind 写成别的值会掉进列表变成一行假答案；
-    // 缺了它则多问流程中途没有任何整单放弃入口。
-    options.push({ optionId: FORM_SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
-    this.questions.open(requestId, {
-      options,
+    // 选项构造下沉为纯函数（`opencodeFormSteps.formStepOptions`）：选项 kind 与
+    // 末尾 `skip`（reject_once）都是渲染层分流判据，单测里钉死。
+    const opened = formStepOptions(flow, idx);
+    if (!opened) return undefined;
+    const q = flow.questions[idx]!;
+    this.questions.open(opened.requestId, {
+      options: opened.options,
       multi: q.multiSelect,
       flowId: flow.formId,
       turnId: this.turnId,
     });
-    return { requestId, options };
+    return opened;
   }
 
   /**
@@ -1704,19 +1622,7 @@ export class OpencodeAdapter implements EngineAdapter {
 
   /** 按服务端 `fields[].key` 组装 `Form.Answer`（**只放有答案的字段**，未答整键缺席）。 */
   private buildFormAnswer(flow: PendingFormFlow): Record<string, string | string[]> {
-    const answer: Record<string, string | string[]> = {};
-    flow.questions.forEach((q, idx) => {
-      const picked = this.questions.get(formStepId(flow.formId, idx))?.answer;
-      if (picked === undefined) return;
-      if (picked.custom !== undefined) {
-        // 自由文本独占答案；multiselect 字段的 Value 类型是字符串数组。
-        answer[q.key] = q.multiSelect ? [picked.custom] : picked.custom;
-        return;
-      }
-      if (picked.selected.length === 0) return; // 显式跳过 = 整键缺席
-      answer[q.key] = q.multiSelect ? [...picked.selected] : picked.selected[0]!;
-    });
-    return answer;
+    return buildFormAnswer(flow, (requestId) => this.questions.get(requestId)?.answer);
   }
 
   /** 收齐后的**一次性**提交（对齐 codex/claude/omp「多问共享一份 answers，末尾提交」）。 */
