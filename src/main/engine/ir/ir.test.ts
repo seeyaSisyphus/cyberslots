@@ -70,6 +70,7 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
       { kind: 'turn.retry.recovered', turnId: 1, retryId: 'r-1' },
       { kind: 'turn.retry.exhausted', turnId: 1, retryId: 'r-1', attempts: 3 },
       { kind: 'turn.retry.cancelled', turnId: 1, retryId: 'r-1' },
+      { kind: 'system.notice', turnId: 1, text: 'notice' },
       { kind: 'error', turnId: 1, message: 'boom', source: 'engine' },
       { kind: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
     ];

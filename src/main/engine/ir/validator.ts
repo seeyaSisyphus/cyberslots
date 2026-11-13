@@ -169,6 +169,10 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
       if (!isFiniteNum(f.turnId)) errors.push(`${f.kind} 缺少 turnId`);
       if (!isNonEmptyStr(f.retryId)) errors.push(`${f.kind} 缺少 retryId`);
       break;
+    case 'system.notice':
+      if (!isFiniteNum(f.turnId)) errors.push('system.notice 缺少有限数值 turnId');
+      if (typeof f.text !== 'string') errors.push('system.notice.text 必须是字符串');
+      break;
     case 'turn.retry.exhausted':
       if (!isFiniteNum(f.turnId)) errors.push('turn.retry.exhausted 缺少 turnId');
       if (!isNonEmptyStr(f.retryId)) errors.push('turn.retry.exhausted 缺少 retryId');

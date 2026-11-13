@@ -150,6 +150,7 @@ export type CanonicalFrame =
       source?: 'client' | 'engine' | 'provider';
     }
   | { kind: 'turn.retry.cancelled'; turnId: number; retryId: string }
+  | { kind: 'system.notice'; turnId: number; text: string }
   | {
       kind: 'error';
       turnId?: number;
@@ -222,6 +223,7 @@ export const IR_FRAME_KINDS = [
   'turn.retry.recovered',
   'turn.retry.exhausted',
   'turn.retry.cancelled',
+  'system.notice',
   'error',
 ] as const satisfies readonly CanonicalFrameKind[];
 
