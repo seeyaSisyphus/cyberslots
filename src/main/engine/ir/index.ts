@@ -1,0 +1,16 @@
+export {
+  IR_FRAME_KINDS,
+  IR_FRAME_KIND_SET,
+  type CanonicalFrame,
+  type CanonicalFrameKind,
+  type CanonicalToolUpsertFrame,
+} from './types';
+export {
+  assertValidCanonicalFrame,
+  validateCanonicalFrame,
+  type CanonicalValidationResult,
+} from './validator';
+export {
+  CanonicalLifecycleKernel,
+  type CanonicalLifecycleKernelOptions,
+} from './lifecycleKernel';

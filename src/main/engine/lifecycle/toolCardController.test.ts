@@ -353,4 +353,55 @@ describe('ToolCardController', () => {
     expect(settledFrame?.content?.text).toBe('hi');
     spy.mockRestore();
   });
+
+  it('每帧显式 mode 覆盖默认 openMode/terminalMode（为去除全局方言开关铺路）', () => {
+    const emitted: ToolUpsertEvent[] = [];
+    const ctrl = new ToolCardController({ emit: (e) => emitted.push(e) });
+
+    // 1. patch open + snapshot settle
+    const openEvt = ctrl.emitUpsert({
+      turnId: 1,
+      toolCallId: 'f1',
+      mode: 'patch',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'in_progress',
+      content: { command: 'ls -la' },
+      locations: ['/repo/a.ts'],
+    });
+    expect(openEvt?.content).toEqual({ command: 'ls -la' });
+
+    const snapSettle = ctrl.emitUpsert({
+      turnId: 1,
+      toolCallId: 'f1',
+      mode: 'snapshot',
+      status: 'completed',
+      content: { text: 'ok' },
+    });
+    expect(snapSettle?.content).toEqual({ command: 'ls -la', text: 'ok' });
+    expect(snapSettle?.locations).toEqual(['/repo/a.ts']);
+
+    // 2. snapshot open + patch settle（修复失落的 command 键）
+    const snapOpen = ctrl.emitUpsert({
+      turnId: 2,
+      toolCallId: 'f2',
+      mode: 'snapshot',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'in_progress',
+      content: { command: 'pwd' },
+    });
+    expect(snapOpen?.content).toEqual({ command: 'pwd' });
+
+    ctrl.patch('f2', 2, { text: 'patched-out' });
+    const patchSettle = ctrl.emitUpsert({
+      turnId: 2,
+      toolCallId: 'f2',
+      mode: 'patch',
+      status: 'completed',
+      content: { text: 'done' },
+    });
+    expect(patchSettle?.content).toEqual({ text: 'done' });
+    expect(emitted).toHaveLength(4);
+  });
 });

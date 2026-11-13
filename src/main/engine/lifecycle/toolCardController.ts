@@ -23,7 +23,10 @@ import {
   type ToolCardState,
 } from './toolCardRegistry';
 
+export type ToolCardFrameMode = 'patch' | 'snapshot';
+/** @deprecated Stage 3F 全引擎切入帧级 `mode: 'patch' | 'snapshot'` 后移除。 */
 export type ToolCardTerminalMode = 'full' | 'declared' | 'patch';
+/** @deprecated Stage 3F 全引擎切入帧级 `mode: 'patch' | 'snapshot'` 后移除。 */
 export type ToolCardOpenMode = 'patch' | 'full';
 
 export interface ToolCardLostContentInfo {
@@ -35,15 +38,24 @@ export interface ToolCardControllerOptions {
   emit?: (event: ToolUpsertEvent) => void;
   getCwd?: () => string | undefined;
   cleanTitle?: TitleCleanPolicy;
+  /** @deprecated 改由每帧 `mode: 'patch' | 'snapshot'` 显式声明。 */
   terminalMode?: ToolCardTerminalMode;
+  /** @deprecated 改由每帧 `mode: 'patch' | 'snapshot'` 显式声明。 */
   openMode?: ToolCardOpenMode;
   settledGuard?: boolean;
   settled?: SettledTools;
   onLostContent?: (info: ToolCardLostContentInfo) => void;
 }
 
+export interface ToolCardControllerFrame extends ToolCardFrame {
+  mode?: ToolCardFrameMode;
+  /** @deprecated 仅兼容 Codex declared-diff 过渡，Stage 3F 移除。 */
+  declaredOnly?: boolean;
+}
+
 export interface ToolCardControllerCallOpts extends ToolCardOpts {
   emit?: boolean;
+  mode?: ToolCardFrameMode;
 }
 
 function sameToolContentValue(a: unknown, b: unknown): boolean {
@@ -141,6 +153,11 @@ function declaredFrameFields(
   };
 }
 
+function stripControllerMeta(frame: ToolCardControllerFrame): ToolCardFrame {
+  const { mode: _mode, declaredOnly: _declaredOnly, ...plain } = frame;
+  return plain;
+}
+
 export class ToolCardController {
   private readonly registry = new ToolCardRegistry();
   private readonly settled: SettledTools | undefined;
@@ -161,19 +178,22 @@ export class ToolCardController {
     this.onLostContent = options.onLostContent;
   }
 
-  open(frame: ToolCardFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
+  open(frame: ToolCardControllerFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
     const mergedOpts = this.mergeOpts(opts);
+    const plain = stripControllerMeta(frame);
     if (!frame.toolCallId) {
-      return this.maybeEmit(buildToolCard(frame, mergedOpts), opts?.emit);
+      return this.maybeEmit(buildToolCard(plain, mergedOpts), opts?.emit);
     }
     const existing = this.registry.get(frame.toolCallId);
     const state = this.registry.upsert(
       frame.toolCallId,
       existing?.turnId ?? frame.turnId,
-      patchFromFrame(frame),
+      patchFromFrame(plain),
     );
+    const effectiveMode: ToolCardFrameMode =
+      frame.mode ?? opts?.mode ?? (this.openMode === 'full' ? 'snapshot' : 'patch');
     const targetFrame =
-      this.openMode === 'full' ? toolCardFrameFromState(state, frame.turnId) : frame;
+      effectiveMode === 'snapshot' ? toolCardFrameFromState(state, frame.turnId) : plain;
     return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
   }
 
@@ -192,128 +212,133 @@ export class ToolCardController {
   }
 
   settle(
-    frame: ToolCardFrame & { status?: ToolCallStatus },
+    frame: ToolCardControllerFrame & { status?: ToolCallStatus },
     opts?: ToolCardControllerCallOpts,
   ): ToolUpsertEvent | undefined {
+    const plain = stripControllerMeta(frame);
     if (!frame.toolCallId) {
-      return this.maybeEmit(buildToolCard(frame, this.mergeOpts(opts)), opts?.emit);
+      return this.maybeEmit(buildToolCard(plain, this.mergeOpts(opts)), opts?.emit);
     }
     if (!isTerminal(frame.status)) {
       return this.open(frame, opts);
     }
     const mergedOpts = this.mergeOpts(opts);
     const existing = this.registry.get(frame.toolCallId);
+    const effectiveMode: ToolCardFrameMode =
+      frame.mode ?? opts?.mode ?? (this.terminalMode === 'patch' ? 'patch' : 'snapshot');
+    const useDeclared =
+      frame.declaredOnly === true ||
+      (frame.mode === undefined && opts?.mode === undefined && this.terminalMode === 'declared');
+
     if (existing === undefined) {
       const state = this.registry.openAndSettle(
         frame.toolCallId,
         frame.turnId,
-        patchFromFrame(frame),
+        patchFromFrame(plain),
       );
       const targetFrame =
-        this.terminalMode === 'patch'
-          ? { ...frame, status: state.status }
+        !useDeclared && effectiveMode === 'patch'
+          ? { ...plain, status: state.status }
           : toolCardFrameFromState(state, frame.turnId);
       return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
     }
 
-    switch (this.terminalMode) {
-      case 'declared': {
-        const changed = changedToolContent(existing.content, frame.content);
-        const patch: ToolCardPatch = {
-          ...declaredFrameFields(frame),
-          status: frame.status,
-          ...(changed === undefined ? {} : { content: changed }),
-        };
-        const state = this.registry.settle(frame.toolCallId, existing.turnId, patch);
-        const content = declaredToolContent(state.content, frame.content);
-        const targetFrame: ToolCardFrame = {
-          turnId: frame.turnId,
-          toolCallId: frame.toolCallId,
-          ...declaredFrameFields(frame),
+    if (useDeclared) {
+      const changed = changedToolContent(existing.content, frame.content);
+      const patch: ToolCardPatch = {
+        ...declaredFrameFields(plain),
+        status: frame.status,
+        ...(changed === undefined ? {} : { content: changed }),
+      };
+      const state = this.registry.settle(frame.toolCallId, existing.turnId, patch);
+      const content = declaredToolContent(state.content, frame.content);
+      const targetFrame: ToolCardFrame = {
+        turnId: frame.turnId,
+        toolCallId: frame.toolCallId,
+        ...declaredFrameFields(plain),
+        status: state.status,
+        ...(content === undefined ? {} : { content }),
+      };
+      return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
+    }
+
+    if (effectiveMode === 'snapshot') {
+      const before = existing.content;
+      const state = this.registry.settle(
+        frame.toolCallId,
+        existing.turnId,
+        patchFromFrame(plain),
+      );
+      const lostKeys = lostToolContentKeys(before, state.content);
+      if (lostKeys.length > 0) {
+        this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });
+      }
+      return this.maybeEmit(
+        buildToolCard(toolCardFrameFromState(state, frame.turnId), mergedOpts),
+        opts?.emit,
+      );
+    }
+
+    const before = existing.content;
+    const state = this.registry.settle(
+      frame.toolCallId,
+      existing.turnId,
+      patchFromFrame(plain),
+    );
+    const lostKeys = lostToolContentKeys(before, state.content);
+    let content = frame.content;
+    if (lostKeys.length > 0 && before !== undefined) {
+      this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });
+      const beforeRec = before as Record<string, unknown>;
+      const repaired: Record<string, unknown> = {};
+      for (const key of lostKeys) {
+        repaired[key] = beforeRec[key];
+      }
+      content = { ...repaired, ...frame.content } as ToolCallContent;
+    }
+    return this.maybeEmit(
+      buildToolCard(
+        {
+          ...plain,
           status: state.status,
           ...(content === undefined ? {} : { content }),
-        };
-        return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
-      }
-      case 'full': {
-        const before = existing.content;
-        const state = this.registry.settle(
-          frame.toolCallId,
-          existing.turnId,
-          patchFromFrame(frame),
-        );
-        const lostKeys = lostToolContentKeys(before, state.content);
-        if (lostKeys.length > 0) {
-          this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });
-        }
-        return this.maybeEmit(
-          buildToolCard(toolCardFrameFromState(state, frame.turnId), mergedOpts),
-          opts?.emit,
-        );
-      }
-      case 'patch': {
-        const before = existing.content;
-        const state = this.registry.settle(
-          frame.toolCallId,
-          existing.turnId,
-          patchFromFrame(frame),
-        );
-        const lostKeys = lostToolContentKeys(before, state.content);
-        let content = frame.content;
-        if (lostKeys.length > 0 && before !== undefined) {
-          this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });
-          const beforeRec = before as Record<string, unknown>;
-          const repaired: Record<string, unknown> = {};
-          for (const key of lostKeys) {
-            repaired[key] = beforeRec[key];
-          }
-          content = { ...repaired, ...frame.content } as ToolCallContent;
-        }
-        return this.maybeEmit(
-          buildToolCard(
-            {
-              ...frame,
-              status: state.status,
-              ...(content === undefined ? {} : { content }),
-            },
-            mergedOpts,
-          ),
-          opts?.emit,
-        );
-      }
-    }
+        },
+        mergedOpts,
+      ),
+      opts?.emit,
+    );
   }
 
   settleSingle(
-    frame: ToolCardFrame & { status: ToolCallStatus },
+    frame: ToolCardControllerFrame & { status: ToolCallStatus },
     opts?: ToolCardControllerCallOpts,
   ): ToolUpsertEvent | undefined {
     return this.settle(frame, opts);
   }
 
-  upsert(frame: ToolCardFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
+  upsert(frame: ToolCardControllerFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
     return isTerminal(frame.status) ? this.settle(frame, opts) : this.open(frame, opts);
   }
 
-  emitOpen(frame: ToolCardFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
+  emitOpen(frame: ToolCardControllerFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
     return this.open(frame, this.withDefaultEmit(opts));
   }
 
   emitSettle(
-    frame: ToolCardFrame & { status?: ToolCallStatus },
+    frame: ToolCardControllerFrame & { status?: ToolCallStatus },
     opts?: ToolCardControllerCallOpts,
   ): ToolUpsertEvent | undefined {
     return this.settle(frame, this.withDefaultEmit(opts));
   }
 
   emitSingle(
-    frame: ToolCardFrame & { status: ToolCallStatus },
+    frame: ToolCardControllerFrame & { status: ToolCallStatus },
     opts?: ToolCardControllerCallOpts,
   ): ToolUpsertEvent | undefined {
     return this.settleSingle(frame, this.withDefaultEmit(opts));
   }
 
-  emitUpsert(frame: ToolCardFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
+  emitUpsert(frame: ToolCardControllerFrame, opts?: ToolCardControllerCallOpts): ToolUpsertEvent | undefined {
     return this.upsert(frame, this.withDefaultEmit(opts));
   }
 

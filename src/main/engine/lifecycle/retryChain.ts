@@ -224,3 +224,156 @@ export class RetryChain {
     this.timerEpoch += 1;
   }
 }
+
+export type StepRetryPhase = 'scheduled' | 'started' | 'recovered' | 'cancelled' | 'exhausted';
+
+export interface StepRetryRecord {
+  retryId: string;
+  stepId: string;
+  wireTurnId: string;
+  attempt: number;
+  maxAttempts?: number;
+  delayMs?: number;
+  message?: string;
+  source?: 'client' | 'engine' | 'provider';
+  phase: StepRetryPhase;
+  emitted: Set<StepRetryPhase>;
+}
+
+export interface StepRetryScheduleInput {
+  retryId: string;
+  stepId: string;
+  wireTurnId: string;
+  attempt: number;
+  maxAttempts?: number;
+  delayMs?: number;
+  message?: string;
+  source?: 'client' | 'engine' | 'provider';
+}
+
+export interface StepRetryRecoverTurnResult {
+  /** 本波中应向外广播 `recovered` 的首条现役链；已被新链替代的旧链静默置态。 */
+  notified?: StepRetryRecord;
+  settledCount: number;
+}
+
+/**
+ * 步级多链重试台账（由 Kimi KAP 等步级重试引擎与共享生命周期内核复用）：
+ *  - 同 `retryId` 幂等去重；
+ *  - 支持同 `stepId` 多代链并行登记，但 `byStep` 指向最新现役链；
+ *  - 按回合聚合 `recoverTurn` / `cancel` 时每波至多通知一条（防渲染层重复出队）。
+ */
+export class StepRetryLedger {
+  private readonly records = new Map<string, StepRetryRecord>();
+  private readonly byStep = new Map<string, string>();
+
+  schedule(input: StepRetryScheduleInput): StepRetryRecord | undefined {
+    if (this.records.has(input.retryId)) return undefined;
+    const record: StepRetryRecord = {
+      retryId: input.retryId,
+      stepId: input.stepId,
+      wireTurnId: input.wireTurnId,
+      attempt: input.attempt,
+      ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
+      ...(input.delayMs === undefined ? {} : { delayMs: input.delayMs }),
+      ...(input.message === undefined ? {} : { message: input.message }),
+      ...(input.source === undefined ? {} : { source: input.source }),
+      phase: 'scheduled',
+      emitted: new Set<StepRetryPhase>(['scheduled']),
+    };
+    this.records.set(input.retryId, record);
+    this.byStep.set(input.stepId, input.retryId);
+    return record;
+  }
+
+  start(stepId: string): StepRetryRecord | undefined {
+    const record = this.getByStep(stepId);
+    if (!record || record.phase !== 'scheduled') return undefined;
+    record.phase = 'started';
+    record.emitted.add('started');
+    return record;
+  }
+
+  recoverStep(stepId: string): StepRetryRecord | undefined {
+    const record = this.getByStep(stepId);
+    if (!record || record.phase === 'recovered' || record.phase === 'exhausted') return undefined;
+    record.phase = 'recovered';
+    record.emitted.add('recovered');
+    if (this.byStep.get(record.stepId) === record.retryId) {
+      this.byStep.delete(record.stepId);
+    }
+    return record;
+  }
+
+  recoverTurn(wireTurnId: string): StepRetryRecoverTurnResult {
+    let notified: StepRetryRecord | undefined;
+    let settledCount = 0;
+    for (const record of this.records.values()) {
+      if (record.wireTurnId !== wireTurnId) continue;
+      if (record.phase !== 'scheduled' && record.phase !== 'started') continue;
+      const isCurrent = this.byStep.get(record.stepId) === record.retryId;
+      record.phase = 'recovered';
+      record.emitted.add('recovered');
+      settledCount += 1;
+      if (isCurrent) this.byStep.delete(record.stepId);
+      if (!notified && isCurrent) {
+        notified = record;
+      }
+    }
+    return { ...(notified === undefined ? {} : { notified }), settledCount };
+  }
+
+  cancel(wireTurnId?: string): StepRetryRecord | undefined {
+    let notified: StepRetryRecord | undefined;
+    const settled = new Set<string>();
+    for (const record of this.records.values()) {
+      if (wireTurnId !== undefined && record.wireTurnId !== wireTurnId) continue;
+      if (record.phase !== 'scheduled' && record.phase !== 'started') continue;
+      record.phase = 'cancelled';
+      record.emitted.add('cancelled');
+      settled.add(record.retryId);
+      if (!notified) notified = record;
+    }
+    for (const [stepId, retryId] of [...this.byStep]) {
+      if (settled.has(retryId)) this.byStep.delete(stepId);
+    }
+    return notified;
+  }
+
+  exhaustTurn(wireTurnId: string): StepRetryRecord[] {
+    const exhausted: StepRetryRecord[] = [];
+    for (const record of this.records.values()) {
+      if (record.wireTurnId !== wireTurnId) continue;
+      if (record.phase === 'recovered' || record.phase === 'exhausted') continue;
+      record.phase = 'exhausted';
+      record.emitted.add('exhausted');
+      if (this.byStep.get(record.stepId) === record.retryId) {
+        this.byStep.delete(record.stepId);
+      }
+      exhausted.push(record);
+    }
+    return exhausted;
+  }
+
+  get(retryId: string): StepRetryRecord | undefined {
+    return this.records.get(retryId);
+  }
+
+  getByStep(stepId: string): StepRetryRecord | undefined {
+    const retryId = this.byStep.get(stepId);
+    return retryId ? this.records.get(retryId) : undefined;
+  }
+
+  hasStep(stepId: string): boolean {
+    return this.byStep.has(stepId);
+  }
+
+  values(): IterableIterator<StepRetryRecord> {
+    return this.records.values();
+  }
+
+  clear(): void {
+    this.records.clear();
+    this.byStep.clear();
+  }
+}

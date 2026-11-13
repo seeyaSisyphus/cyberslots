@@ -250,6 +250,115 @@ function policyDump(p) {
 
 // ------------------------------------------------------------ AST extraction
 
+const PURE_DECODER_PATH_RE =
+  /^src\/main\/engine\/(?:[^/]+\/)*(?:[A-Za-z0-9]+(?:Wire|Frame)Decoder|[A-Za-z0-9]+Codec)\.ts$/;
+
+const FORBIDDEN_DECODER_MODULES = new Set([
+  'fs',
+  'node:fs',
+  'fs/promises',
+  'node:fs/promises',
+  'child_process',
+  'node:child_process',
+  'net',
+  'node:net',
+  'http',
+  'node:http',
+  'https',
+  'node:https',
+  'dgram',
+  'node:dgram',
+  'os',
+  'node:os',
+  'electron',
+  'ws',
+  'undici',
+  'worker_threads',
+  'node:worker_threads',
+]);
+
+const FORBIDDEN_DECODER_IMPORT_RE =
+  /(?:^|\/)(?:SessionManager|ipc|remote|providers|logger)(?:\/|$|\.)|(?:Process|Transport|Host|Store|Registry|Controller)(?:\.[A-Za-z]+)?$/;
+
+const FORBIDDEN_TIMER_CALLS = new Set(['setTimeout', 'setInterval', 'setImmediate']);
+
+function isTypeOnlyImportDecl(node) {
+  const clause = node.importClause;
+  if (!clause) return false;
+  if (clause.isTypeOnly) return true;
+  if (!clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+    return clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every((el) => el.isTypeOnly);
+  }
+  return false;
+}
+
+function isTypeOnlyExportDecl(node) {
+  if (node.isTypeOnly) return true;
+  if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+    return node.exportClause.elements.length > 0 && node.exportClause.elements.every((el) => el.isTypeOnly);
+  }
+  return false;
+}
+
+function inspectPureDecoderAst(sf, relPath) {
+  if (!PURE_DECODER_PATH_RE.test(relPath)) return { eligible: false };
+  if ((sf.parseDiagnostics ?? []).length > 0) {
+    return { eligible: false, rejection: '存在语法诊断（parseDiagnostics > 0）' };
+  }
+  for (const st of sf.statements) {
+    if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const) === 0) {
+      return { eligible: false, rejection: '禁止顶层可变绑定（let/var）' };
+    }
+  }
+  let rejection;
+  const checkSpecifier = (spec) => {
+    if (rejection || typeof spec !== 'string') return;
+    if (FORBIDDEN_DECODER_MODULES.has(spec) || FORBIDDEN_DECODER_IMPORT_RE.test(spec)) {
+      rejection = `禁止导入运行时/副作用依赖 ${JSON.stringify(spec)}`;
+    }
+  };
+  const walk = (node) => {
+    if (rejection) return;
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      if (!isTypeOnlyImportDecl(node)) checkSpecifier(node.moduleSpecifier.text);
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      if (!isTypeOnlyExportDecl(node)) checkSpecifier(node.moduleSpecifier.text);
+    } else if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+      rejection = '纯解码器禁止声明 class';
+      return;
+    } else if (ts.isAwaitExpression(node)) {
+      rejection = '纯解码器禁止使用 await';
+      return;
+    } else if (
+      ts.isFunctionLike(node) &&
+      ts.canHaveModifiers(node) &&
+      ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+    ) {
+      rejection = '纯解码器禁止 async 函数';
+      return;
+    } else if (ts.isCallExpression(node)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        rejection = '纯解码器禁止动态 import()';
+        return;
+      }
+      if (ts.isIdentifier(node.expression)) {
+        const name = node.expression.text;
+        if (name === 'require') {
+          rejection = '纯解码器禁止 require()';
+          return;
+        }
+        if (FORBIDDEN_TIMER_CALLS.has(name)) {
+          rejection = `纯解码器禁止定时器调用 ${name}`;
+          return;
+        }
+      }
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(sf);
+  return rejection ? { eligible: false, rejection } : { eligible: true };
+}
+
 /**
  * 统计一段源码的体量指标。parseDiagnostics 非空时计数不可信 —— 调用方必须
  * fail-closed（扫描器会把它变成 parse-error 违规），绝不能当绿。
@@ -292,22 +401,26 @@ export function analyzeSource(text, fileName = 'fixture.ts') {
     ts.forEachChild(node, visit);
   };
   visit(sf);
+  const relPath = normalizePath(fileName);
+  const decoderCheck = inspectPureDecoderAst(sf, relPath);
   return {
-    path: normalizePath(fileName),
+    path: relPath,
     branches,
     statements,
     functions,
     bytes: Buffer.byteLength(text, 'utf8'),
     parseDiagnostics: (sf.parseDiagnostics ?? []).length,
+    pureDecoder: decoderCheck.eligible,
+    ...(decoderCheck.rejection ? { pureDecoderRejection: decoderCheck.rejection } : {}),
   };
 }
 
 export function inPolicy(m, policy = POLICY) {
-  return METRICS.every((key) => m[key] <= policy[LIMIT_KEY[key]]);
+  return overMetrics(m, policy).length === 0;
 }
 
 function overMetrics(m, policy = POLICY) {
-  return METRICS.filter((key) => m[key] > policy[LIMIT_KEY[key]]);
+  return METRICS.filter((key) => !(key === 'branches' && m.pureDecoder) && m[key] > policy[LIMIT_KEY[key]]);
 }
 
 // ------------------------------------------------------------------- scanning
@@ -411,7 +524,13 @@ export function scanRoot({ root = PKG_ROOT, readFile = readFileSync } = {}) {
         parseErrors.push({ path: rel, count: metrics.parseDiagnostics });
         continue;
       }
-      entries.push({ path: rel, ...metricsOf(metrics), functions: metrics.functions });
+      entries.push({
+        path: rel,
+        ...metricsOf(metrics),
+        functions: metrics.functions,
+        pureDecoder: metrics.pureDecoder,
+        ...(metrics.pureDecoderRejection ? { pureDecoderRejection: metrics.pureDecoderRejection } : {}),
+      });
     }
   };
 
@@ -516,6 +635,7 @@ export function evaluate(entries, grandfathered, policy = POLICY, parseErrors = 
       const over = overMetrics(e, policy);
       if (over.length) {
         newPaths.add(e.path);
+        const decoderHint = e.pureDecoderRejection ? `；decoder 豁免被拒：${e.pureDecoderRejection}` : '';
         for (const m of over) {
           violations.push({
             path: e.path,
@@ -524,7 +644,7 @@ export function evaluate(entries, grandfathered, policy = POLICY, parseErrors = 
             current: e[m],
             baseline: null,
             limit: policy[LIMIT_KEY[m]],
-            message: `${e.path}: ${m} ${e[m]} > limit ${policy[LIMIT_KEY[m]]}（新增越界）`,
+            message: `${e.path}: ${m} ${e[m]} > limit ${policy[LIMIT_KEY[m]]}（新增越界${decoderHint}）`,
           });
         }
       }
@@ -2384,6 +2504,52 @@ function cmdSelftest() {
     writeFileSync(ab5Path, JSON.stringify(abValid));
     const ab5 = runGuardChild(['--root', rootE, '--baseline', ab5Path]);
     assert(ab5.status === 0, `AB：锚点 + 合法链应 exit 0，实际 ${ab5.status}：${combined(ab5)}`);
+
+    // AC：纯低耦合解码器（*WireDecoder.ts）branches 豁免与 fail-closed AST 守卫
+    const emptyBase = writeBaselineFile(temp, 'ac-empty.json', makeBaselineState({}));
+    const rootAC = join(temp, 'root-ac');
+    mkdirSync(join(rootAC, 'src', 'main', 'engine', 'demo'), { recursive: true });
+    mkdirSync(join(rootAC, 'mobile', 'src'), { recursive: true });
+    writeFileSync(join(rootAC, 'mobile', 'src', 'm.ts'), 'export const m = 1;\n');
+    const manyBranches = (count) =>
+      `export function decodeFrame(n: number): number {\n  switch (n) {\n${Array.from({ length: count }, (_, i) => `    case ${i}: return ${i};`).join('\n')}\n    default: return -1;\n  }\n}\n`;
+
+    // AC1 positive：纯 decoder（>400 branches，<=2000 statements，<=200KB）放行
+    writeFileSync(
+      join(rootAC, 'src', 'main', 'engine', 'demo', 'demoWireDecoder.ts'),
+      `import type { EngineEvent } from '@shared/types';\nexport type _Unused = EngineEvent;\n${manyBranches(405)}`,
+    );
+    assert(
+      analyzeSource(readFileSync(join(rootAC, 'src', 'main', 'engine', 'demo', 'demoWireDecoder.ts'), 'utf8'), 'src/main/engine/demo/demoWireDecoder.ts').branches > POLICY.maxBranches,
+      'AC1：夹具自身必须真实超过 maxBranches 阈值',
+    );
+    const ac1 = runGuardChild(['--root', rootAC, '--baseline', emptyBase]);
+    assert(ac1.status === 0, `AC1：纯解码器应豁免 branches 放行，实际 ${ac1.status}：${combined(ac1)}`);
+
+    // AC2 negative：含副作用 import 的 *WireDecoder.ts 拒绝豁免
+    writeFileSync(
+      join(rootAC, 'src', 'main', 'engine', 'demo', 'impureWireDecoder.ts'),
+      `import { spawn } from 'node:child_process';\nvoid spawn;\n${manyBranches(405)}`,
+    );
+    const ac2 = runGuardChild(['--root', rootAC, '--baseline', emptyBase]);
+    assert(ac2.status === 1, `AC2：含 child_process 的解码器不得豁免，实际 ${ac2.status}`);
+    assert(combined(ac2).includes('decoder 豁免被拒'), `AC2：未打印解码器拒绝原因：${combined(ac2)}`);
+    rmSync(join(rootAC, 'src', 'main', 'engine', 'demo', 'impureWireDecoder.ts'));
+
+    // AC3 negative：非解码器命名路径 helper.ts 不得豁免
+    writeFileSync(join(rootAC, 'src', 'main', 'engine', 'demo', 'helper.ts'), manyBranches(405));
+    const ac3 = runGuardChild(['--root', rootAC, '--baseline', emptyBase]);
+    assert(ac3.status === 1, `AC3：普通 helper 不得享有解码器豁免，实际 ${ac3.status}`);
+    rmSync(join(rootAC, 'src', 'main', 'engine', 'demo', 'helper.ts'));
+
+    // AC4 negative：纯解码器声明顶层可变 state (let) 拒绝豁免
+    writeFileSync(
+      join(rootAC, 'src', 'main', 'engine', 'demo', 'statefulWireDecoder.ts'),
+      `let counter = 0;\nexport function bump() { counter += 1; }\n${manyBranches(405)}`,
+    );
+    const ac4 = runGuardChild(['--root', rootAC, '--baseline', emptyBase]);
+    assert(ac4.status === 1, `AC4：含顶层 let 的解码器不得豁免，实际 ${ac4.status}`);
+    rmSync(join(rootAC, 'src', 'main', 'engine', 'demo', 'statefulWireDecoder.ts'));
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

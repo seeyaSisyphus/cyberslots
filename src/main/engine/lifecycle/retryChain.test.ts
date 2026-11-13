@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { RetryChain, type RetryRecord, type RetryChainHooks } from './retryChain';
+import {
+  RetryChain,
+  StepRetryLedger,
+  type RetryRecord,
+  type RetryChainHooks,
+} from './retryChain';
 
 /** 可注入时钟：按 at 顺序推进，不依赖墙钟（避免 flaky）。 */
 function makeClock() {
@@ -253,5 +258,61 @@ describe('RetryChain：会话级自动重试链', () => {
     expect(fired).toHaveLength(0);
     expect(cancelled).toEqual([]);
     expect(recovered).toEqual([]);
+  });
+
+  it('StepRetryLedger 支持步级重试排期、并发波去重恢复与撤销', () => {
+    const ledger = new StepRetryLedger();
+
+    const first = ledger.schedule({
+      retryId: 'main:step-1:0',
+      stepId: 'step-1',
+      wireTurnId: 'wt-1',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 500,
+      message: 'rate limit',
+      source: 'provider',
+    });
+    expect(first?.phase).toBe('scheduled');
+    expect(
+      ledger.schedule({
+        retryId: 'main:step-1:0',
+        stepId: 'step-1',
+        wireTurnId: 'wt-1',
+        attempt: 1,
+      }),
+    ).toBeUndefined();
+
+    ledger.schedule({
+      retryId: 'main:step-1:1',
+      stepId: 'step-1',
+      wireTurnId: 'wt-1',
+      attempt: 2,
+      maxAttempts: 3,
+    });
+    ledger.schedule({
+      retryId: 'main:step-2:0',
+      stepId: 'step-2',
+      wireTurnId: 'wt-1',
+      attempt: 1,
+    });
+    expect(ledger.start('step-1')?.retryId).toBe('main:step-1:1');
+    expect(ledger.get('main:step-1:1')?.phase).toBe('started');
+
+    const rec = ledger.recoverTurn('wt-1');
+    expect(rec.notified?.retryId).toBe('main:step-1:1');
+    expect(rec.settledCount).toBe(3);
+    expect(ledger.get('main:step-1:0')?.phase).toBe('recovered');
+    expect(ledger.get('main:step-2:0')?.phase).toBe('recovered');
+    expect(ledger.hasStep('step-1')).toBe(false);
+    expect(ledger.hasStep('step-2')).toBe(false);
+
+    ledger.schedule({ retryId: 'main:step-3:0', stepId: 'step-3', wireTurnId: 'wt-2', attempt: 1 });
+    expect(ledger.cancel('wt-2')?.retryId).toBe('main:step-3:0');
+    expect(ledger.get('main:step-3:0')?.phase).toBe('cancelled');
+
+    ledger.schedule({ retryId: 'main:step-4:0', stepId: 'step-4', wireTurnId: 'wt-3', attempt: 1 });
+    expect(ledger.exhaustTurn('wt-3').map((r) => r.retryId)).toEqual(['main:step-4:0']);
+    expect(ledger.get('main:step-4:0')?.phase).toBe('exhausted');
   });
 });
