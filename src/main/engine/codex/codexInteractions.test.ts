@@ -1,0 +1,115 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { EngineEvent } from '@shared/types';
+import { CodexInteractions, type CodexInteractionsHost } from './codexInteractions';
+
+function createHost(overrides: Partial<CodexInteractionsHost> = {}): {
+  host: CodexInteractionsHost;
+  events: EngineEvent[];
+  busyAdd: ReturnType<typeof vi.fn>;
+  busyRemove: ReturnType<typeof vi.fn>;
+} {
+  const events: EngineEvent[] = [];
+  const busyAdd = vi.fn();
+  const busyRemove = vi.fn();
+  const host: CodexInteractionsHost = {
+    emit: (ev) => events.push(ev),
+    emitQuestionRequest: (req) => events.push({ type: 'permission.request', isQuestion: true, ...req }),
+    getTurnId: () => 3,
+    isTurnRunning: () => true,
+    isDisposed: () => false,
+    isUnattended: () => false,
+    feedWatchdog: vi.fn(),
+    pauseWatchdog: vi.fn(),
+    subagentTagFor: () => '',
+    busyAdd,
+    busyRemove,
+    ...overrides,
+  };
+  return { host, events, busyAdd, busyRemove };
+}
+
+describe('CodexInteractions', () => {
+  it('handles approval server request, resolution, and cancellation ids', async () => {
+    const { host, events, busyAdd, busyRemove } = createHost();
+    const interactions = new CodexInteractions(host);
+
+    const pending = interactions.onServerRequest(
+      'item/commandExecution/requestApproval',
+      { itemId: 'cmd-1', command: 'npm test', reason: 'run suite', availableDecisions: ['accept', 'decline'] },
+      42,
+    );
+
+    const req = events.find((e) => e.type === 'permission.request');
+    expect(req).toBeDefined();
+    expect(busyAdd).toHaveBeenCalledTimes(1);
+    expect(interactions.pendingCancelIds()).toHaveLength(1);
+
+    interactions.answerPermission(req!.type === 'permission.request' ? req!.requestId : '', 'accept');
+    await expect(pending).resolves.toEqual({ decision: 'accept' });
+    expect(busyRemove).toHaveBeenCalledTimes(1);
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(true);
+  });
+
+  it('auto-accepts command approvals in unattended mode', async () => {
+    const { host, events } = createHost({ isUnattended: () => true });
+    const interactions = new CodexInteractions(host);
+
+    const result = await interactions.onServerRequest(
+      'item/commandExecution/requestApproval',
+      { itemId: 'cmd-2', availableDecisions: ['accept', 'decline'] },
+    );
+
+    expect(result).toEqual({ decision: 'accept' });
+    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
+  });
+
+  it('reconciles multi-step question flow and serverRequest/resolved', async () => {
+    const { host, events } = createHost();
+    const interactions = new CodexInteractions(host);
+
+    const pending = interactions.onServerRequest(
+      'item/tool/requestUserInput',
+      {
+        itemId: 'q-item',
+        questions: [
+          { id: 'q1', header: 'Step 1', question: 'Mode?', options: [{ label: 'fast' }] },
+          { id: 'q2', header: 'Step 2', question: 'Confirm?', options: [{ label: 'yes' }] },
+        ],
+      },
+      'rpc-9',
+    );
+
+    const firstReq = events.find((e) => e.type === 'permission.request');
+    expect(firstReq?.type).toBe('permission.request');
+    if (firstReq?.type !== 'permission.request') return;
+
+    interactions.answerPermission(firstReq.requestId, 'fast');
+    const secondReq = events.filter((e) => e.type === 'permission.request')[1];
+    expect(secondReq?.type).toBe('permission.request');
+    if (secondReq?.type !== 'permission.request') return;
+
+    interactions.answerPermission(secondReq.requestId, 'yes');
+    await expect(pending).resolves.toEqual({
+      answers: {
+        q1: { answers: ['fast'] },
+        q2: { answers: ['yes'] },
+      },
+    });
+    expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(2);
+  });
+
+  it('deduplicates warnings and filters under-development noise', () => {
+    const { host, events } = createHost();
+    const interactions = new CodexInteractions(host);
+
+    interactions.surfaceEngineWarning('configWarning', {
+      summary: 'Under-development features enabled: multi_agent',
+    });
+    interactions.surfaceEngineWarning('configWarning', { summary: 'Custom MCP server warning' });
+    interactions.surfaceEngineWarning('configWarning', { summary: 'Custom MCP server warning' });
+
+    const notices = events.filter((e) => e.type === 'system.notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ type: 'system.notice', turnId: -1 });
+  });
+});

@@ -50,11 +50,6 @@
       "statements": 2018,
       "bytes": 187502
     },
-    "src/main/engine/codex/CodexAdapter.ts": {
-      "branches": 666,
-      "statements": 1477,
-      "bytes": 190313
-    },
     "src/main/engine/dsh/DshAdapter.ts": {
       "branches": 664,
       "statements": 1664,
@@ -7602,6 +7597,38 @@
         "branches": 175,
         "statements": 643,
         "bytes": 50731
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 666,
+        "statements": 1477,
+        "bytes": 190313
+      },
+      "to": {
+        "branches": 105,
+        "statements": 364,
+        "bytes": 35051
+      },
+      "reason": "实测下降：branches 666→105, statements 1477→364, bytes 190313→35051"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 105,
+        "statements": 364,
+        "bytes": 35051
       },
       "to": {
         "branches": 0,
