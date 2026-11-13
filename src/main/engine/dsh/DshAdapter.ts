@@ -51,7 +51,6 @@ import type {
   GoalInfo,
   PermissionMode,
   PermissionOptionView,
-  ToolCallStatus,
   UsageInfo,
   WorkflowRunView,
 } from '@shared/types';
@@ -59,21 +58,7 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { buildToolContent, syntheticCardId } from '../toolCard';
 import { ToolCardController } from '../lifecycle/toolCardController';
 import { QuestionFlowController, type QuestionFlowStep } from '../lifecycle/questionFlowController';
-import { compactionCardTitleText } from '../compactionFormat';
-import {
-  isWorkflowToolName,
-  mapWorkflowAgentState,
-  workflowPhaseOf,
-  workflowRunStatusFromTerminal,
-  workflowViewAddUsage,
-  workflowViewClone,
-  workflowViewRecount,
-  workflowViewSetAgentState,
-  workflowViewStart,
-  workflowViewUpsertAgent,
-} from '../workflowView';
-import { settleWorkflowView } from '@shared/workflowSettle';
-import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
+import { isWorkflowToolName } from '../workflowView';
 import type { Continuable, EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { L } from '../../i18n';
@@ -90,32 +75,27 @@ import { dshHome } from './resolveDsh';
 import { probeDshSession } from './dshSessionProbe';
 import { dshToolCardParts, parseJsonObject } from './dshFileEdit';
 import { dshPatchCardParts } from './dshPatchCard';
-import { dshSubagentClaimCard } from './dshSubagentCard';
 import { requestDshContinuation } from './dshContinuation';
+import { DshWorkflowCoordinator } from './dshWorkflowRun';
+import { DshSubagentRuntime } from './dshSubagentRuntime';
+import { DshCommandsPlugins } from './dshCommandsPlugins';
+import { DshCompaction, errMsg } from './dshCompaction';
+import { applyFollowSnapshot } from './dshFollowSnapshot';
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
 import {
   COMMANDS_EXECUTE_ENDPOINT,
-  COMMANDS_LIST_ENDPOINT,
-  PLUGIN_BUNDLES_LIST_ENDPOINT,
   SESSION_PROJECTIONS_ENDPOINT,
   approvalOutcome,
   assistantChunkKeyOf,
   commandsExecuteArgs,
-  commandsListArgs,
   dshRpc,
   isObj,
-  jobSettlementStatus,
-  normalizeSubagentMode,
   numOr,
-  strOr,
   parseCommandExecution,
-  parseCommandList,
-  parseBundleList,
   parseSessionCreated,
   parseSessionForked,
-  parseSessionProjections,
   parseSubagentDetail,
   questionCancelOutcome,
   questionOutcome,
@@ -126,9 +106,7 @@ import {
   sessionPromptArgs,
   sessionSelectModelArgs,
   sessionUpdateQueueArgs,
-  subagentSettlementStatus,
   type DshDroppedImage,
-  type DshCommandEntry,
   type DshImageAttachmentRef,
   type DshModelSelection,
   type DshNormalizedEvent,
@@ -187,68 +165,6 @@ interface DshQuestionFlow {
   uiId: string;
 }
 
-/** 一次子代理派发的台账（父流上 tool/call ↔ subagent/catalog ↔ 结算通知的缝合点）。 */
-interface DshSubagentView {
-  /** 父会话里的派发工具卡 id（`tool/call` 的 callId）—— 一切 upsert 都打到这张卡。 */
-  callId: string;
-  /** 派发描述（tool/call 的 `description` 入参）—— 卡标题、与 catalog 的关联键，
-   *  后台**作业**结算通知再按它回找卡片（`summary.includes(label)`）。 */
-  label: string;
-  /** 引擎侧同级唯一子代理名（catalog v3 的 `name`；0.2.2-alpha.3 起）。
-   *  **不是寻址键**：子会话流/结算仍用 childId；它只用于卡面身份与「名字 ↔
-   *  childId」对账（旧载荷缺省）。 */
-  name?: string;
-  /** 派发时的回合（开卡时定格：子代理卡跨回合存活，收卡要回到原回合）。 */
-  turnId: number;
-  /** 已收终态（幂等闸：迟到帧不得把终态翻回去）。 */
-  settled: boolean;
-}
-
-/**
- * 一个子代理的**子会话实时流**状态（官方 openChild 同款通道，`host.subscribeSubagent`）。
- *
- * 生命周期：`subagent/catalog` 认领即开（`startChildStream`），收卡时关
- * （`settleSubagentByCallId` 的漏斗）/dispose 全关。过程条目组装全部交给共享件
- * `SubagentStream`（节流 / 环形窗口 / 结构事件时序的唯一实现）—— 本状态只持
- * 适配器侧的三样：断线补档去重台账、双通道防双显标记、是否流过条目的结算判据。
- */
-interface DshChildStreamState {
-  /** 父卡 id（一切 upsert 的目标；开流时定格）。 */
-  callId: string;
-  /** 共享件过程流组装器（emit → 本卡的 `content.progress` upsert）。 */
-  stream: SubagentStream;
-  /** 退订句柄（宿主重连会自动重开本流；收卡时退订即关）。 */
-  unsub: () => void;
-  /** 断线重连补档去重（子流失效重开后快照会重放尾部记录）。 */
-  lastSeq: number;
-  /** 双通道防双显：本段（attempt）是否已收到增量 —— 决定 `assistantSettled` 要不要补。 */
-  deltaSeen: boolean;
-  thinkDeltaSeen: boolean;
-  /** 活跃 attempt 的**增量台账**（与父流 `liveAttempt` 同策）：重连基线只补本端
-   *  确未入流的缺口，绝不重发已显内容；attempt 换代/清账即归零。 */
-  attemptId: string | undefined;
-  attemptText: string;
-  attemptThinking: string;
-  /** 是否向卡面落过过程条目 —— 结算补明细据此跳过 transcript/line（seq 体系不同，
-   *  混发会互踩；流式全文比 turnOutline 预览保真更高，绝不反向覆盖）。 */
-  sawEntries: boolean;
-  /** 已关（尾条冲刷后置位；此后任何迟到帧不得再 upsert）。 */
-  closed: boolean;
-}
-
-/** 已开卡、等待 `subagent/catalog` 认领的派发。 */
-interface DshPendingSubagent {
-  callId: string;
-  label: string;
-  turnId: number;
-}
-
-/** 已开 workflow 卡、等待 `tool-workflow/run-start` 认领的工具调用。 */
-interface DshPendingWorkflow {
-  callId: string;
-  name: string;
-}
-
 /** 一条已受理、尚未被引擎消费的 steer（撤回台账）。
  *
  *  `engineItemId` 是 `agent/inbox/spliced.inserted[].id`（引擎收件箱项 id），也是
@@ -268,25 +184,7 @@ interface DshPendingSteer {
   cancelPromise?: Promise<SteerCancelResult>;
 }
 
-/** 无 phase 的 workflow 成员分组标题（脚本未调 `phase()` 钩子时）。 */
-const WORKFLOW_PHASELESS_TITLE = 'Members';
-
-/** `subagent` 工具的**结果文本**形态（宿主 `tool-subagent` 的 render 逐字产出）：
- *  continuable 模式 = `started subagent <name>`（0.2.2-alpha.3 起；旧版为 `<childId>`）；
- *  one-shot 后台 = `started background subagent job <jobId>`。
- *  **continuable 的 token 只作回执展示**：它在新版是子代理名，不是会话 id，不能拿来
- *  当后台账本 key（登记改由 `subagent/catalog` 的 childId 完成）。jobId 是**后台任务
- *  账本 id、不是会话 id**（one-shot 子代理没有子会话）—— 两者必须分开。 */
-const SUBAGENT_CREATED_RE = /^started subagent (\S+)$/;
-/** 后台 one-shot 作业回执：jobId 是后台任务账本 id（不是子会话 id）。 */
-const SUBAGENT_BACKGROUND_RE = /^started background subagent job (\S+)$/;
-/** 前台（`run_in_background: false`）派发：结果就是子代理的正文，没有独立卡片语义。 */
-const SUBAGENT_FOREGROUND_RE = /^started foreground subagent /;
-/** 旧版 `started subagent <childId>` 的 childId 形态（dsh 用 `randomUUID` 铸造）。
- *  与新版子代理名（`^[a-z][a-z0-9-]{0,31}$`，≤32 字符）在格式上不相交，故可作为
- *  「catalog 缺失时仍能按旧回执登记账本」的**协议形态判据**，不是内容猜测。 */
-const SUBAGENT_LEGACY_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
+/** 无 phase 的 workflow 与 subagent 匹配常驻模块已在独立运行时模块内声明。 */
 export class DshAdapter implements EngineAdapter, Continuable {
   /** steer 可确认：user/message 事件的 source.rpcId 回显 prompt 的 requestId。 */
   readonly steerConfirmable = true;
@@ -315,45 +213,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private muxUnsub: (() => void) | undefined;
   private hostExitUnsub: (() => void) | undefined;
   private catalogUnsub: (() => void) | undefined;
-  /** 命令注册表变更（`commands/change`）订阅 — 会话在线期内常驻。 */
-  private commandsSignalUnsub: (() => void) | undefined;
-  /** 命令目录拉取代次：每次重拉 +1；响应落地时不等即丢弃（迟到帧不得覆盖新代，
-   *  会话关闭/换代后到达的响应也据此作废 —— 见 refreshCommands）。 */
-  private commandsEpoch = 0;
-  /** **首次**命令目录拉取的落地信号（U1T-1 收口，契约 203）。
-   *
-   *  为什么必须有：`startInner` 里那次 `refreshCommands()` 是发射后不管的
-   *  （不阻断 `session.status idle`），于是「runtime 就绪」不再蕴含「目录已到」。
-   *  SessionManager 的首条 `/命令` 复核若只等 runtime，就会在目录迟到于 runtime 时
-   *  复核到空清单 → 命令原文落回普通文本投递（用户以为命令跑了，实际只是发给模型）。
-   *  这里给出可等待的落地信号：**首次拉取 settle**（成功/失败/畸形/抛错/换代丢弃，
-   *  即 `refreshCommands` 的 finally）即 resolve，此后永不重置 —— 一次性信号，
-   *  只用来闭合「冷启动首条命令」这一个窗口；稳态的目录刷新靠 commands/change 与
-   *  三条补拉，不需要（也不应该）让发送路径去等。
-   *
-   *  消费方是 `SessionManager.promptInner` 的复核分支（经 EngineAdapter 的可选成员
-   *  `commandsReady` 读取，本类不 import 通用层任何东西）。 */
+  /** **首次**命令目录拉取的落地信号（U1T-1 收口，契约 203；委托 `DshCommandsPlugins` 维护）。 */
   readonly commandsReady: Promise<void>;
-  /** `commandsReady` 的 settle 口（一次性：resolve 后再调用无副作用；构造期赋值前
-   *  不可能有调用点 —— `refreshCommands` / `dispose` 的全部触发者都在 `start()` 之后）。 */
-  private markCommandsReady: (() => void) | undefined;
-  /** 最近一次**成功**归一化的注册表条目（含 `input.attachments` 声明）。
-   *  用途单一：派发前判断「这条命令声明接受附件吗」（见 command()）——
-   *  不保留这面声明就只能先把图读成 wire 块再被引擎以
-   *  `/<name> does not accept attachments` 拒掉（白付一次读盘 + 一次 RPC）。 */
-  private commandRegistry: DshCommandEntry[] = [];
-  /** 插件配置/组合变更（`plugin-manager/changed`）订阅 — 会话在线期内常驻。 */
-  private pluginsSignalUnsub: (() => void) | undefined;
-  /** 插件加载状态复读的代次（迟到响应作废，同 commandsEpoch）。 */
-  private pluginEpoch = 0;
-  /** 「插件配置已变更，请新建会话」是否已提示过 —— **每适配器实例一次**
-   *  （一次性提示：重复事件不得刷屏）。注意粒度：适配器实例可跨 server 代次
-   *  （`ensureLive` 换代只重订阅、不换实例），本字段**不随代次清零** —— 与
-   *  `reportedBundleFailures` 同一条纪律（换代不是刷屏的理由）。 */
-  private pluginsChangeNoticed = false;
-  /** 上一次已如实回声的**加载失败集合签名**（`名字:码` 排序拼接）。只有集合真的
-   *  变了才再报一条 —— 同一次故障反复投递不刷屏，改成另一组失败照常报（如实）。 */
-  private reportedBundleFailures: string | undefined;
   private turnDone: (() => void) | undefined;
   /** 主工具卡控制器（内核件 `lifecycle/toolCardController`）：开卡 upsert、终态只能 settle，
    *  保证开卡时写入的 diff / locations / command 等结构键不会被终态帧冲掉。 */
@@ -414,15 +275,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private lastCallTotal = 0;
   /** request/context 事件的上下文上限（0 = 未知）。 */
   private contextMax = 0;
-  /** **自动压缩**卡台账（compactionId → 卡）。手动 `/compact` 的卡由 `compact()`
-   *  自管（局部变量），不进这里 —— 两条路径互不干扰。
-   *  卡 id 必须经 `syntheticCardId` 全局取号：适配器代会在空闲收口/崩溃热重启后
-   *  重建，局部计数器合成的 id 会与历史卡逐字撞号，新压缩帧被并进几天前的旧卡
-   *  （契约 328 的实测事故形态：点压缩后正文没有新卡）。 */
-  private readonly autoCompactionCards = new Map<string, { id: string; turnId: number; before?: number }>();
-  /** 已收口的自动压缩 id（有界）。断线重连补档重放同一条 `compaction/end` 时，
-   *  不得再补一张重复卡（`tool.upsert` 只按 id 合并，新 id 就是新卡）。 */
-  private readonly settledAutoCompactions = new Set<string>();
   /** request/context 事件的实际路由（turn.ended 的 resolvedModel）。 */
   private routed: { provider: string; model: string } | undefined;
 
@@ -443,72 +295,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
    *  状态（对比：只发部分字段会让整份替换式消费端把 status 抹掉）。
    *  goal 清除/完成时按事件置 null。 */
   private goalSnapshot: GoalInfo | null = null;
-  /** 子代理台账（父流上的子代理状态机）。DSH 的父流**不带 callId ↔ childId 关联**：
-   *  `subagent/catalog` 只有 `{childId, mode, label}`，而发起它的 `tool/call` 只有
-   *  `{callId, name:'subagent', arguments:{description,prompt}}` —— 两者靠
-   *  「label === description」或结果文本 `started subagent <id>` 挂钩。
-   *
-   *  为什么要挂：渲染层把「子代理卡」判为 `toolKind==='task'` 的**工具卡**，
-   *  而卡片的一切过程/终态都要落回那张同 id 的卡上。台账把两侧连起来。
-   *
-   *  `pending` 是「已见到 tool/call 但还没见到 catalog」的窗口态：catalog 在
-   *  实测里紧跟 tool/call 到达（seq 217→219→220），但**可能同回合多路并发**，
-   *  故按 label 精确匹配、匹配不上时按「首个无主 pending」兜底（顺序即派发顺序）。 */
-  private readonly subagents = new Map<string, DshSubagentView>();
-  /** 已开卡但尚未挂上 childId 的派发（按到达顺序，供 label 匹配与兜底）。 */
-  private readonly pendingSubagents: DshPendingSubagent[] = [];
-  /** 子代理**子会话实时流**台账（childId → 流状态；认领即开、收卡即关，见 DshChildStreamState）。 */
-  private readonly childStreams = new Map<string, DshChildStreamState>();
-  /** 子会话**已入账的累计用量**（childId → 四桶 + 调用次数 + 工具次数）。
-   *
-   *  DSH 的子代理/工作流成员都是**独立子会话**：父会话 `assistant/message.usage`
-   *  不含它们，`session/projections(childId)` 的 `tokenUsage`（四桶）与
-   *  `sessionStats`（steps = 真实 API 调用数 / toolCalls）才是唯一真源。此前该值
-   *  只写卡面，从未进入 `turnUsage` / `backgroundUsage` —— 真机实测 12 个普通子代理
-   *  自耗 9006 万 token 全被用量统计漏掉；调用数则一律按「1 次/成员」估算（23 个
-   *  成员 1538 次真实调用被记成 19 次）。
-   *
-   *  存**累计值而不是布尔闸**：continuable 子代理可能在首次结算后继续跑；再次
-   *  结算时必须按累计差补新增量，否则第二轮整笔漏计。重复结算同一份快照则差为 0。
-   *  **普通子代理与 workflow 成员共用本表**（两条入口各自的「增量」互不重叠：
-   *  同一 childId 只会走其中一条，`workflowChildIds` 仍挡双计）。 */
-  private readonly childUsageTotals = new Map<
-    string,
-    { input: number; cacheRead: number; cacheWrite: number; output: number; calls: number; toolCalls: number }
-  >();
-  /** 已见的 workflow 成员 childId（跨 run-end 保留）—— 防协议漂移/误认领时同一
-   *  子会话既走 workflow 补读、又走普通子代理补读形成双计。 */
-  private readonly workflowChildIds = new Set<string>();
-  /** 已在 `agent-end` 补读成功的成员（childId）：run-end 的整轮补读跳过它们 ——
-   *  成员结束即终值，多读一次只会让 RPC 计数翻倍（测试与审计都按「每成员一次」钉）。
-   *  读失败不入表，run-end 仍会兜底重试。 */
-  private readonly workflowUsageSettled = new Set<string>();
-  /** 动态工作流台账（runId → 聚合视图，key 为**发起它的 tool/call 的 callId**）。
-   *
-   *  DSH 的四条 `tool-workflow/*` 持久事件**都不带 callId**，而卡片必须落回那张
-   *  同 callId 的 workflow 工具卡。关联靠实测事实：`run-start` **紧邻**发起它的
-   *  `tool/call` 之后落盘（seq 740→741，其间无其它事件），且 `run-start.name` 与
-   *  `tool/call.arguments.meta.name` 逐字相等。故开卡时把 `{name,callId}` 入
-   *  `pendingWorkflows`，`run-start` 到达时按 name 认领（首个未认领兜底）。
-   *
-   *  子代理内发起的 workflow 不落盘（引擎 `recordsRun = exec.parent === undefined`），
-   *  故这里只会出现顶层 run。 */
-  private readonly workflowViews = new Map<string, WorkflowRunView>();
-  /** 已开卡、等待 `run-start` 认领的 workflow 工具调用（按到达顺序）。 */
-  private readonly pendingWorkflows: DshPendingWorkflow[] = [];
-  /** runId → callId（认领结果；agent-* / run-end 据此回填视图）。 */
-  private readonly workflowRunToCallId = new Map<string, string>();
-  /** runId → 成员序号(memberSeq) → 成员 id（childId）。DSH 的 `agent-end` 只带
-   *  成员序号，须经此映射回落到具体成员改状态。 */
-  private readonly workflowMemberIds = new Map<string, Map<number, string>>();
-  /** 已认领 workflow 的 callId 集合：保证 run-end/tool-result 时序不覆盖权威终态。 */
-  private readonly workflowCallIds = new Set<string>();
-  /** runId → run 起点墙钟（`run-start.time`）。终态卡「总耗时」= run-end.time − 本值，
-   *  与 Claude 侧 `task_progress.usage.duration_ms` 同义（**run 墙钟**，非成员耗时之和）。
-   *  运行中由渲染层按卡片 `createdAt` 本地走针，本值只服务终态定格。 */
-  private readonly workflowRunStartedAt = new Map<string, number>();
-  /** run-end 错误终态视图暂存到结果帧到达，以补充原始错误正文。 */
-  private readonly workflowTerminalErrors = new Map<string, WorkflowRunView>();
   /** 共享后台任务账本（契约 199）：workflow run 生命周期登记处 —— 活性守卫/双端徽标/
    *  延迟完成的唯一数据源。DSH 无「已完成待接续回合」通道（终态即完结），
    *  pendingChannel 关闭（pending 恒 0）。 */
@@ -519,8 +305,22 @@ export class DshAdapter implements EngineAdapter, Continuable {
   /** 台账明细镜像（rail 可展开列表）：与 `bg` 同批登记/结算，只多给双端「在跑什么」。 */
   private readonly railTasks = new DshRailTasks((e) => this.emit(e));
   private readonly subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
+  private readonly subagentRuntime: DshSubagentRuntime;
+  private readonly workflow: DshWorkflowCoordinator;
+  private readonly compaction: DshCompaction;
+  private readonly commandsPlugins: DshCommandsPlugins;
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
+
+  /** 兼容测试探针只读访问 workflow 成员 childId 集合（收口在 `DshWorkflowCoordinator`）。 */
+  private get workflowChildIds(): Set<string> {
+    return this.workflow.workflowChildIds;
+  }
+
+  /** 兼容测试探针只读访问 `workflowTerminalErrors`（收口在 `DshWorkflowCoordinator`）。 */
+  private get workflowTerminalErrors(): Map<string, WorkflowRunView> {
+    return this.workflow.workflowTerminalErrors;
+  }
 
   constructor(
     private readonly opts: DshAdapterOptions,
@@ -539,10 +339,66 @@ export class DshAdapter implements EngineAdapter, Continuable {
       (min) => this.onTurnWatchdogFire(min),
       () => this.onTurnWatchdogKill(),
     );
-    // 首次命令目录落地信号（见字段注释）：resolve 一次即终态；后续再调用是 no-op。
-    this.commandsReady = new Promise<void>((resolve) => {
-      this.markCommandsReady = resolve;
+    this.subagentRuntime = new DshSubagentRuntime({
+      subscribeSubagent: (parentId, childId, mode, cb) => this.host.subscribeSubagent(parentId, childId, mode, cb),
+      isDisposed: () => this.disposed,
+      getSessionId: () => this.sessionID,
+      getTurnId: () => this.turnId,
+      isTurnRunning: () => this.turnDone !== undefined,
+      emit: this.emit,
+      emitToolOpen: (frame) => this.toolCards.emitOpen(frame),
+      emitToolSettle: (frame) => this.toolCards.emitSettle(frame),
+      registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
+      railSubagentStart: (id, label) => this.railTasks.subagentStart(id, label),
+      subagentBg: this.subagentBackground,
+      addTurnUsage: (raw, accOpts) => this.turnUsage.addRaw(raw, accOpts),
+      addBackgroundUsage: (raw, accOpts) => this.backgroundUsage.addRaw(raw, accOpts),
+      hydrateSubagent: (childId, callId, hOpts) => this.hydrateSubagent(childId, callId, hOpts),
     });
+    this.workflow = new DshWorkflowCoordinator({
+      conn: () => this.host.conn(),
+      isDisposed: () => this.disposed,
+      getTurnId: () => this.turnId,
+      emitToolUpsert: (frame, upsertOpts) => this.toolCards.emitUpsert(frame, upsertOpts),
+      holdTool: (key) => this.turnWatchdog.holdTool(key),
+      releaseTool: (key) => this.turnWatchdog.releaseTool(key),
+      registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
+      settleBg: (settleOpts) => this.bg.settle(settleOpts),
+      railWorkflowStart: (runId, name) => this.railTasks.workflowStart(runId, name),
+      railWorkflowEnd: (runId, status) => this.railTasks.workflowEnd(runId, status),
+      bookChildUsage: (childId, detail, lane) => this.subagentRuntime.bookChildUsage(childId, detail, lane),
+      childTotalTokens: (childId) => this.subagentRuntime.childTotalTokens(childId),
+      addBackgroundDurationMs: (ms) => {
+        this.backgroundDurationMs += ms;
+      },
+      controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
+    });
+    this.compaction = new DshCompaction({
+      conn: () => this.host.conn(),
+      getSessionId: () => this.sessionID,
+      getTurnId: () => this.turnId,
+      getLastCallTotal: () => this.lastCallTotal,
+      getContextMax: () => this.contextMax,
+      applyContextPressure: (used, size) => {
+        this.contextMax = size;
+        this.lastCallTotal = used;
+        this.emit({ type: 'usage.update', used, size });
+      },
+      emitToolUpsert: (frame) => this.toolCards.emitUpsert(frame),
+      runSlashCommand: (line, label, cmdOpts) => this.runSlashCommand(line, label, cmdOpts),
+      controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
+    });
+    this.commandsPlugins = new DshCommandsPlugins({
+      conn: () => this.host.conn(),
+      isDisposed: () => this.disposed,
+      getSessionId: () => this.sessionID,
+      emit: this.emit,
+      onCommandsChanged: (cb) => this.host.onCommandsChanged(cb),
+      onPluginsChanged: (cb) => this.host.onPluginsChanged(cb),
+      runCompact: () => this.compact(),
+      controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
+    });
+    this.commandsReady = this.commandsPlugins.commandsReady;
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -666,39 +522,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
 
     this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
 
-    // 命令目录（斜杠菜单的引擎命令区）：会话就绪即拉一次并常驻订阅注册表变更信号。
-    // 订阅先于拉取 —— 建会话与插件装卸竞态时不会漏掉那条 commands/change。
-    // **不阻断启动**（U1 收口）：这条 RPC 最坏要等一整个控制面超时（15s），把它
-    // await 在 `session.status idle` 之前会把「会话可用」整整推迟一个超时窗。
-    // 目录是 best-effort 面：`followSnapshot` / `commands/change` / `eventsReset`
-    // 三条补拉都能自愈这次拉取（见 refreshCommands 的触发点），故此处发射后不管；
-    // 内部 try/catch 已把一切异常收敛成审计，不会形成 unhandled rejection。
-    this.commandsSignalUnsub?.();
-    this.commandsSignalUnsub = this.host.onCommandsChanged(() => void this.refreshCommands());
-    void this.refreshCommands();
-
-    // 插件状态回声（U3）：订阅插件配置变更信号（同样是"先订阅后复读"，竞态不丢那条
-    // 变更），再复读一次已选组合包的加载状态 —— 会话建起来时就已经有坏插件的场景，
-    // 只在建会话这一刻能看到（此后管理者编辑 patch 不发通知，只有 listBundles 能读出来）。
-    this.pluginsSignalUnsub?.();
-    this.pluginsSignalUnsub = this.host.onPluginsChanged(() => {
-      // **一次信号最多一条公告**（口径见 checkPluginHealth 的返回值）：健康面这次报出
-      // 了「配了没生效」的失败时，就不再补「配置已变更」—— 一条信号 = 一次用户动作，
-      // 两条公告同时落地只会让人不知道先信哪条；而且插件根本没加载起来时，「新建会话
-      // 才生效」还是误导（新会话救不了坏补丁/无 patch 的选择）。反过来，健康面没新料
-      // 可报（同一组失败复读 / 确实没失败 / 端点不可用）时，变更提示按**其自身**的
-      // 一次性去重独立成立 —— 它只是让位给更该看的那条，**在健康面无新料的信号上**
-      // 不会被吞掉。
-      //
-      // **边界（不普遍成立）**：若每条信号都携带**新的**失败集合，`checkPluginHealth`
-      // 每次都返回 true，本条就一直让位 —— 变更提示可被无限期压制，这是刻意的取舍
-      //（一次信号最多一条公告：插件起不来的解释比「要新建会话」更该先看，去重签名
-      // 本身也保证同一组失败不会刷屏）；代价是变更提示在这种持续变化下可能永远等不到。
-      void this.checkPluginHealth().then((reportedFailure) => {
-        if (!reportedFailure) this.noticePluginsChanged();
-      });
-    });
-    await this.checkPluginHealth();
+    // 命令与插件目录订阅 + 首轮健康检查（收口在 DshCommandsPlugins）。
+    await this.commandsPlugins.startSignals();
 
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.sessionID };
@@ -732,37 +557,18 @@ export class DshAdapter implements EngineAdapter, Continuable {
       });
     }
     this.subagentBackground.dispose();
-    // 子代理实时流全关（退订 + 停表；disposed 已置位，尾条冲刷会被 emit 闸拦下 ——
-    // 这正是想要的：进程要走了，卡面不再需要补帧）。
-    for (const childId of [...this.childStreams.keys()]) this.stopChildStream(childId);
-    this.childUsageTotals.clear();
-    this.workflowChildIds.clear();
-    this.workflowUsageSettled.clear();
+    this.subagentRuntime.disposeAll();
+    this.workflow.clearGenerationUsage();
     this.muxUnsub?.();
     this.muxUnsub = undefined;
     this.hostExitUnsub?.();
     this.hostExitUnsub = undefined;
     this.catalogUnsub?.();
     this.catalogUnsub = undefined;
-    this.commandsSignalUnsub?.();
-    this.commandsSignalUnsub = undefined;
-    // 在途的命令目录拉取就此作废（迟到响应不得再 emit 到已销毁的会话）。
-    this.commandsEpoch++;
-    // 会话销毁即放行「首次目录落地」的等待者（U1T-1）：本代不会再有目录可等，
-    // 悬挂只会让首条命令白白吃满 SessionManager 的复核上限。
-    this.markCommandsReady?.();
-    this.pluginsSignalUnsub?.();
-    this.pluginsSignalUnsub = undefined;
-    // 在途的插件加载状态复读同样作废（会话关闭后不得再 emit 公告）。
-    this.pluginEpoch++;
+    this.commandsPlugins.dispose();
     this.pendingApprovals.clear();
     this.questions.clear();
-    this.workflowViews.clear();
-    this.pendingWorkflows.length = 0;
-    this.workflowRunToCallId.clear();
-    this.workflowCallIds.clear();
-    this.workflowRunStartedAt.clear();
-    this.workflowTerminalErrors.clear();
+    this.workflow.clearViewsAndPending();
     // goal 快照不跨适配器实例存活：新实例的首订会回放快照里的 goal 事件重建
     //（见 followSnapshot 分支的首订例外 —— 不回放则重启后 goal 显示与「停止即暂停」
     // 双双失效）。
@@ -1119,17 +925,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.subscribe();
     if (this.explicitModel) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
     await this.assertPermissionPreset();
-    // 新代 = 新 agent：命令注册表按会话解析，必须重拉（旧代目录可能来自另一进程的
-    // 插件拓扑）。epoch 自增使旧代在途响应作废（见 refreshCommands）。
-    //
-    // 两条都是 best-effort 面，**不阻断**投递路径（对抗审核 minor 收口：串行 `await`
-    // 会在 server 换代后的首条 prompt 上最坏叠两条控制面超时 = +30s）。它们各自自带
-    // try/catch（不会逃逸成 unhandled rejection），目录与失败集也各自有 `commands/change`
-    // / 下次 ensureLive / SessionManager 的 1500ms 上限兜底。
-    void this.refreshCommands();
-    // 新代 = 新进程的插件拓扑：加载失败集合必须重读（旧代的结论不作数）。但**不**
-    // 重置去重签名 —— 集合没变就不重复弹（换代不该变成刷屏的理由）。
-    void this.checkPluginHealth();
+    // 新代 = 新 agent / 新进程拓扑：best-effort 重拉命令目录与插件加载状态（不阻断投递）。
+    this.commandsPlugins.refreshAfterReconnect();
   }
 
   /** 落定 Plan 态并广播（`plan/mode` 事件、follow 快照的 plan 投影、`/plan` 乐观写
@@ -1169,108 +966,27 @@ export class DshAdapter implements EngineAdapter, Continuable {
     }
     switch (evt.kind) {
       case 'followSnapshot': {
-        // agentPreset 投影恢复：**会话启动权威**。首订（lastSeq < 0）即挂载；重连时
-        // 按「引擎实跑值」覆盖 opts.agentPreset，避免 preset 被静默篡改。
-        // `undefined` = 服务端未给该键（旧版），空字符串 / null 视为无。
-        if (evt.agentPresetProjection !== undefined) {
-          const projection = evt.agentPresetProjection;
-          if (projection !== this.liveAgentPreset) {
-            this.liveAgentPreset = projection;
-            this.opts.agentPreset = projection ?? undefined;
-            this.emit({ type: 'session.meta', patch: { agentPreset: projection ?? undefined } });
-          }
-        }
-        // 断档补齐：仅重连（已有 seq 台账）时回放快照里 seq 更大的事件；
-        // 首次订阅不回放历史（本程序自有消息存储，回放会重复渲染）。
-        const firstOpen = this.lastSeq < 0;
-        if (this.lastSeq >= 0) {
-          for (const e of evt.events) this.onEvent(e);
-        } else {
-          // **首订例外：goal 状态必须恢复**。goal/change 只在 mutation 时提交，且
-          // 它的下游不只是显示 —— SessionManager 用 goalStatus 判「cancel 时要不要
-          // 连带暂停 goal」。应用重启/闲置重唤醒后新建的适配器 lastSeq=-1，若不恢复则：
-          // GoalBar 不出现、轮次永远停更、按「停止」不再暂停 armed 的 goal（引擎会
-          // 继续自动续跑烧 API）、complete 也不公告。
-          //
-          // **优先用 goal 投影（权威、不受窗口裁剪）**：records 是尾部窗口，而 goal 的
-          // create 是会话早期事件 —— 长跑 goal（实测数小时）重启后 create 早已滚出窗口，
-          // 只回放 records 会恢复不出 goal。投影由服务端按自身状态维护（含落盘
-          // storages/session_projcache），实测 follow 快照里恒携。投影为 null = 引擎侧
-          // 确无活跃 goal（与「缺键」不同：缺键才回退到 records 回放）。
-          // 回放还需补**实时轮次**：投影的 roundsStarted 是最后 mutation 时刻的值，
-          // 续跑轮推进只在 user/message 里（不补则重启后轮次停在 mutation 值）。
-          const proj = evt.goalProjection;
-          if (proj !== undefined) {
-            this.applyGoalSnapshot(proj);
-            for (const e of evt.events) {
-              if (e.kind === 'userMessage' && e.goalRound !== undefined) this.onEvent(e);
+        this.lastSeq = applyFollowSnapshot(evt, this.lastSeq, this.explicitModel, {
+          syncAgentPreset: (projection) => {
+            if (projection !== this.liveAgentPreset) {
+              this.liveAgentPreset = projection;
+              this.opts.agentPreset = projection ?? undefined;
+              this.emit({ type: 'session.meta', patch: { agentPreset: projection ?? undefined } });
             }
-          } else {
-            // 无投影（服务端未给该键）：退回 records 回放（含幂等全量快照 + 轮次信号，
-            // 无消息重复渲染之虞）。按原顺序回放即得正确终态；窗口内没有 goal 事件则
-            // 退化为现状（不更坏）。
-            for (const e of evt.events) {
-              if (e.kind === 'goalChange' || (e.kind === 'userMessage' && e.goalRound !== undefined)) this.onEvent(e);
-            }
-          }
-          // **Plan 态恢复同 goal/todos**：`plan/mode` 是尾部窗口事件，长会话重启后
-          // 早已滚出 records 窗口 —— 只回放 records 会让「仍在计划态」的会话开关熄灭，
-          // 而模型实际仍受 plan 策略约束。投影是权威来源（`SessionProjectionMap.plan`
-          // 的 `{active, pending}` 视图，只取 `active`）。
-          //   · `undefined` = 服务端没给该键（preset 未挂载 plan-mode）→ 退回 records
-          //     回放（窗口内有则恢复，无则退化为现状）；
-          //   · 对象 = 权威值，按态应用；
-          //   · `null` = 载荷非法（解析兜底）→ 与 goal 同口径按「无态」处理，**不**退回
-          //     records（键在就说明服务端支持该投影，回放旧 records 反而可能复活旧态）。
-          const planProj = evt.planProjection;
-          if (planProj === undefined) {
-            for (const e of evt.events) {
-              if (e.kind === 'planMode') this.onEvent(e);
-            }
-          } else if (planProj !== null) {
-            this.applyPlanState(planProj.active);
-          }
-          // **待办同款恢复**（2026-10-02）：`todo/write` 也是尾部窗口事件，长会话重启后
-          // 早滚出 records 窗口 → 只回放 records 恢复不出待办（行条消失）。投影是权威
-          // 来源，与 goal 同一论证。`undefined` = 服务端未给该键 → 退回 records 回放
-          //（窗口内有则恢复，无则退化为现状）；`null` = 引擎侧确无待办（不投）。
-          const todosProj = evt.todosProjection;
-          if (todosProj === undefined) {
-            for (const e of evt.events) {
-              if (e.kind === 'todoWrite') this.onEvent(e);
-            }
-          } else if (todosProj !== null) {
-            this.emit({ type: 'plan.update', turnId: this.turnId, entries: todosProj.map((t) => ({ content: t.content, status: t.status })) });
-          }
-          // **工作流不在此回放**：`SessionProjectionMap` 无 workflow 键（源码+实测双证），
-          // 且首订回放 `tool/call` 会违反本分支的既有不变式（「首订不回放历史，本程序
-          // 自有消息存储，回放会重复渲染」）—— 回放会以一张**空** workflow 卡覆盖
-          // 存储里已恢复的完整运行树。故重启恢复依赖 CyberSlots 自有消息存储里的
-          // `content.workflow`（已 emit 的卡内容持久化），运行中的 run 由后续**实时**
-          // 事件继续推进（见 onWorkflowRunStart 的台账在首订时为空这一边界）。
-        }
-        if (evt.cursor > this.lastSeq) this.lastSeq = evt.cursor;
-        // 模型路由投影：未显式选模型时采纳（adoptCurrentModel 的精化来源）。
-        if (evt.modelSelection && !this.explicitModel) {
-          this.adoptSelection(evt.modelSelection);
-          this.emitModels();
-        }
-        // 上下文占用投影（dsh 原生 ContextMeter 口径）：恢复既有会话（应用重启/
-        // 闲置重唤醒/断线重连）时引擎不回推回合级 usage，这是 ContextRing 恢复
-        // 即时读数的唯一通道。全新会话无历史计量（used 缺省或 0）天然不触发；
-        // 字段缺失/解析失败已在上游归一为 null/缺省，静默跳过不阻断订阅。
-        if (evt.contextPressure) {
-          const { used, size } = evt.contextPressure;
-          if (used !== undefined && used > 0 && size !== undefined && size > 0) {
+          },
+          replayEvent: (e) => this.onEvent(e),
+          applyGoalSnapshot: (goal) => this.applyGoalSnapshot(goal),
+          applyPlanState: (active) => this.applyPlanState(active),
+          emitTodos: (entries) => this.emit({ type: 'plan.update', turnId: this.turnId, entries }),
+          adoptSelection: (sel) => this.adoptSelection(sel),
+          emitModels: () => this.emitModels(),
+          applyContextPressure: (used, size) => {
             this.contextMax = size;
             this.lastCallTotal = used;
             this.emit({ type: 'usage.update', used, size });
-          }
-        }
-        // 首订快照 = 服务端确认该会话已开通 —— 建会话后紧跟的那次 `commands/list` 可能
-        // 抢在 agent 就绪前失败（届时只留审计、目录为空），此处补拉一次封住该竞态。
-        // **重连快照不在此补**（lastSeq ≥ 0）：那条路已由 eventsReset 统一补拉，避免双拉。
-        if (firstOpen) void this.refreshCommands();
+          },
+          refreshCommands: () => void this.refreshCommands(),
+        });
         return;
       }
       case 'turnStart':
@@ -1350,7 +1066,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // （`started background subagent job <jobId>`），这是它**唯一**的终态信号 ——
         // 收不到就等于那张卡永远转圈。按 summary 里的 `[status: …]` 收卡。
         if (evt.sourceKind === 'tool-jobs' && evt.sourceSummary) {
-          this.settleJobNotice(evt.sourceSummary, evt.text);
+          this.subagentRuntime.settleJobNotice(evt.sourceSummary, evt.text);
         }
         // 续跑轮次推进（source.kind='goal'）：goal/change **不**随轮次提交，
         // 这是唯一的实时轮次信号。整份快照 + 新轮次发出，不触碰 status
@@ -1372,7 +1088,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       }
       case 'subagentSettled': {
         // 子代理终态（父流上唯一可靠的终态信号）→ 收卡 + 落结果正文。
-        this.settleSubagent(evt.childId, evt.summary, evt.text);
+        this.subagentRuntime.settleSubagent(evt.childId, evt.summary, evt.text);
         return;
       }
       case 'toolCall': {
@@ -1402,7 +1118,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // 待认领，真正的运行树由紧随其后的 `tool-workflow/*` 持久事件填充（见
         // onWorkflowRunStart 等）。标题取 `arguments.meta.name`（与 run-start.name 同源）。
         if (isWorkflowToolName(evt.name)) {
-          this.openWorkflowCard(evt.callId || syntheticCardId(`call-${evt.name}`), args);
+          this.workflow.openWorkflowCard(evt.callId || syntheticCardId(`call-${evt.name}`), args);
           return;
         }
         // 标题：引擎把工具名当标题，两种形态都要展示清洗 ——
@@ -1454,29 +1170,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
         //  后台模式的 "started…" 回执帧在适配器视角**完全同形**（view 在台账、status 非
         //  终态、runToCallId 已映射、isError 可为 false），而后台是一等路径
         //  （`enableRunInBackground` 默认 true）。既不可判，就只能一律吞；run-end 真丢帧
-        const pendingIdx = this.pendingWorkflows.findIndex((p) => p.callId === evt.callId);
-        if (this.workflowCallIds.has(evt.callId)) {
-          this.workflowCallIds.delete(evt.callId);
-          const terminalView = this.workflowTerminalErrors.get(evt.callId);
-          if (terminalView && evt.isError && evt.text.trim()) {
-            // **原地改写**终态视图并共用同一发射器：tokens 补读是异步的，迟到帧
-            // （见 enrichWorkflowUsage）可能在本帧之前到达；若各持一份对象，两帧
-            // 会互相顶掉对方的字段（补读抹掉错误正文 / 本帧抹掉 tokens）。
-            terminalView.error = evt.text.trim();
-            this.emitWorkflowView(evt.callId, terminalView);
-          }
-          this.workflowTerminalErrors.delete(evt.callId);
-          return;
-        }
-        if (pendingIdx >= 0) {
-          this.pendingWorkflows.splice(pendingIdx, 1);
-          this.workflowViews.delete(evt.callId);
-        }
+        if (this.workflow.handleToolResult(evt.callId, evt.isError, evt.text)) return;
         const meta = isObj(evt.meta) ? evt.meta : undefined;
         // 子代理派发的结果 = `started subagent <name>` 回执：它**不是执行结果**，
         // 必须原样留作「派发回执」（`receipt: true`），卡仍保持 in_progress 等结算通知。
         // 前台派发（`started foreground subagent…`）结果就是子代理正文，走普通卡。
-        if (this.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
+        if (this.subagentRuntime.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
         const images = this.cardImageDataUrls(evt.images, evt.callId);
         // `apply_patch` 的官方 `presentationMeta` → 卡面 diff + locations（变更归因）。
         // 形状解析收在叶子件 `dshPatchCard`，适配器只做无分支挂载。
@@ -1505,16 +1204,16 @@ export class DshAdapter implements EngineAdapter, Continuable {
         return;
       }
       case 'workflowRunStart':
-        this.onWorkflowRunStart(evt);
+        this.workflow.onWorkflowRunStart(evt);
         return;
       case 'workflowAgentStart':
-        this.onWorkflowAgentStart(evt);
+        this.workflow.onWorkflowAgentStart(evt);
         return;
       case 'workflowAgentEnd':
-        this.onWorkflowAgentEnd(evt);
+        this.workflow.onWorkflowAgentEnd(evt);
         return;
       case 'workflowRunEnd':
-        this.onWorkflowRunEnd(evt);
+        this.workflow.onWorkflowRunEnd(evt);
         return;
       case 'usage':
         this.liveUsageSeen = true;
@@ -1577,10 +1276,10 @@ export class DshAdapter implements EngineAdapter, Continuable {
         return;
       // 自动压缩的卡面（手动 /compact 的卡由 compact() 收，事件按 sourceCommandId 跳过）。
       case 'compactionStart':
-        this.openAutoCompactionCard(evt);
+        this.compaction.openAutoCompactionCard(evt);
         return;
       case 'compactionEnd':
-        this.settleAutoCompactionCard(evt);
+        this.compaction.settleAutoCompactionCard(evt);
         return;
       case 'waterfallCancelled': {
         // 瀑布撤回（他端已答 / 回合取消）— 本端挂起的同单清账收卡。
@@ -1784,573 +1483,34 @@ export class DshAdapter implements EngineAdapter, Continuable {
         ...(captured ?? {}),
       }),
     });
-    this.pendingSubagents.push({ callId, label: description, turnId: this.turnId });
+    this.subagentRuntime.recordPending({ callId, label: description, turnId: this.turnId });
   }
 
-  // --------------------------------------------------------- workflow cards
-
-  /**
-   * 开一张**动态工作流聚合卡**（`toolKind: 'workflow'`）。
-   *
-   * 渲染层 `WorkflowCard` 的判据是 `toolKind==='workflow' || toolName==='workflow'`
-   * （DSH 工具名恰为 `workflow`，故本就走聚合卡），卡面数据全取 `content.workflow`
-   * —— 这里先给一张空视图占位（与 Claude 引擎同形），真正运行树由紧随的
-   * `tool-workflow/*` 持久事件填充。标题取 `arguments.meta.name`（与 `run-start.name` 同源）。
-   */
-  private openWorkflowCard(callId: string, argsText: string): void {
-    if (!callId) return;
-    const parsed = parseJsonObject(argsText);
-    const meta = isObj(parsed?.meta) ? parsed.meta : undefined;
-    const name = strOr(meta?.name) ?? 'workflow';
-    const description = strOr(meta?.description);
-    const view = workflowViewStart(name, description);
-    this.workflowViews.set(callId, view);
-    this.pendingWorkflows.push({ callId, name });
-    this.emitWorkflow(callId);
-  }
-
-  /**
-   * `tool-workflow/run-start` → 认领待派发的 workflow 卡并把 runId 记账。
-   *
-   * 关联判据**两级**（载荷无 callId）：① `name === pendingWorkflows[].name`（实测
-   * `run-start.name` 与 `tool/call.arguments.meta.name` 逐字相等）；② 兜底取最早未认领。
-   */
-  private onWorkflowRunStart(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunStart' }>): void {
-    // 正交在途判据（契约 247）第二条：**workflow run 本体**在飞 —— 后台模式的
-    // tool_result（"started in the background as job …"）在 run 开跑时即返回，
-    // 工具账随即清空，此后 run 在后台静默跑多久都零父流事件；只靠工具账仍会
-    // 把长编排误判僵死（2026-10-03 实证）。run-start → run-end 全程入账。
-    //
-    // **入账必须无条件且先于一切早退**（与 run-end 出账对称，审核逮出的不对称）：
-    // 未认领 run-start（首订窗口外 / 跨代重建）同样是「run 在飞」，漏记即回到
-    // 墙钟误杀形态；而 run-end 对未映射 runId 也无条件出账，两边口径必须一致。
-    this.turnWatchdog.holdTool(`workflow-run:${evt.runId}`);
-    // 同一判据登记共享后台账本（契约 199）：活性守卫/双端徽标/延迟完成只认账本 ——
-    // 2026-10-08 claude 侧 workflow 未入账被空闲回收误杀的同型盲区。与 holdTool 同纪律：
-    // 无条件且先于一切早退；run-end 对未映射 runId 的 keyed 结算天然空转，两边对称。
-    this.bg.register(evt.runId, { title: evt.name });
-    // 同一登记点镜像进 rail 台账（kind: 'workflow' —— 通用 rail 会按结构化身份剔除，
-    // 但台账从此「权威存在」，双端不再为已由 workflow 专属 rail 承载的在途 run 伪造
-    // counts-only 行条）。与 bg 同纪律：无条件且先于一切早退。
-    this.railTasks.workflowStart(evt.runId, evt.name);
-    const at = this.pendingWorkflows.findIndex((p) => p.name === evt.name);
-    const idx = at >= 0 ? at : 0;
-    const pending = this.pendingWorkflows[idx];
-    if (!pending) {
-      // 无对应卡：首订窗口外 / 跨代重建（本程序不在首订回放 workflow，见 followSnapshot）。
-      // **不静默丢** —— 否则「卡停在 in_progress」类报障在日志里毫无痕迹。
-      compatAudit.record('dsh', 'unknown-event', 'workflow-run-start:unclaimed', evt.runId);
-      return;
-    }
-    this.pendingWorkflows.splice(idx, 1);
-    this.workflowRunToCallId.set(evt.runId, pending.callId);
-    this.workflowCallIds.add(pending.callId);
-    this.workflowMemberIds.set(evt.runId, new Map());
-    // run 起点墙钟（终态「总耗时」的减数）。`time` 是 wire 帧自带的引擎时刻；
-    // 缺 time（老服务端 / 快照回放）则不记账 —— 宁可不出耗时，不拿本地 now 冒充
-    // （那会把「首订窗口外」的等待时长算进 run 耗时）。
-    if (evt.time !== undefined) this.workflowRunStartedAt.set(evt.runId, evt.time);
-    const view = this.workflowViews.get(pending.callId);
-    if (view && evt.name) view.name = evt.name;
-    this.emitWorkflow(pending.callId);
-  }
-
-  /** `tool-workflow/agent-start` → 按 phase 分组 push 成员并记账 memberSeq→childId。 */
-  private onWorkflowAgentStart(evt: Extract<DshNormalizedEvent, { kind: 'workflowAgentStart' }>): void {
-    const callId = this.workflowRunToCallId.get(evt.runId);
-    if (!callId) return;
-    const view = this.workflowViews.get(callId);
-    if (!view) return;
-    // 无 phase 的成员（脚本未用 `phase()` 钩子）归入一个稳定分组 —— 直接用空串会让
-    // 渲染层出现一行只有 chevron + 计数、没有标题的空白分组头（`MessageItem.tsx`
-    // 的 `{phase.title}` 是原样渲染、无占位兜底）。Claude 侧同款问题用 `Phase N` 兜底。
-    const phase = workflowPhaseOf(view, evt.phase || WORKFLOW_PHASELESS_TITLE);
-    workflowViewUpsertAgent(phase, {
-      id: evt.childId,
-      label: evt.label,
-      ...(evt.phase === undefined ? {} : { phaseTitle: evt.phase }),
-      state: 'running',
-    });
-    this.workflowMemberIds.get(evt.runId)?.set(evt.memberSeq, evt.childId);
-    this.workflowChildIds.add(evt.childId);
-    workflowViewRecount(view);
-    this.emitWorkflow(callId);
-  }
-
-  /** `tool-workflow/agent-end` → 按 memberSeq 回找成员改状态。 */
-  private onWorkflowAgentEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowAgentEnd' }>): void {
-    const callId = this.workflowRunToCallId.get(evt.runId);
-    if (!callId) return;
-    const view = this.workflowViews.get(callId);
-    if (!view) return;
-    const memberId = this.workflowMemberIds.get(evt.runId)?.get(evt.memberSeq);
-    if (!memberId) return;
-    workflowViewSetAgentState(view, memberId, mapWorkflowAgentState(evt.outcome));
-    workflowViewRecount(view);
-    this.emitWorkflow(callId);
-    // 成员结束即补读它的自耗用量（`agent-end` 时该子会话的投影已是终值）：长跑 run
-    // 不必等整轮 run-end 才进账；`run-end` 的整轮补读按 childId 累计差兜底，互不重叠。
-    void this.refreshWorkflowMemberUsage(evt.runId, callId, memberId);
-  }
-
-  /** 单个 workflow 成员的用量补读（`agent-end` 触发一次；失败静默，不阻断收卡）。
-   *
-   *  与 `enrichWorkflowUsage` 共用 `bookChildUsage` 的累计差纪律：谁先读到、谁后读到
-   *  都只补新增量。卡面读数同样取**全部成员累计快照**（不是本轮增量），运行中即可见。
-   */
-  private async refreshWorkflowMemberUsage(runId: string, callId: string, childId: string): Promise<void> {
-    const conn = this.host.conn();
-    if (!conn || this.disposed) return;
-    const call = await dshRpc(
-      conn,
-      SESSION_PROJECTIONS_ENDPOINT,
-      sessionProjectionsArgs(childId),
-      DSH_CONTROL_TIMEOUT_MS,
-    ).catch(() => undefined);
-    if (!call?.ok || this.disposed) return;
-    const detail = parseSubagentDetail(call.value);
-    if (!detail) return;
-    this.bookChildUsage(childId, detail, 'background');
-    this.workflowUsageSettled.add(childId);
-    const view = this.workflowViews.get(callId);
-    if (!view) return;
-    let total = 0;
-    const perMember = new Map<string, number>();
-    for (const id of this.workflowMemberIds.get(runId)?.values() ?? []) {
-      const tokens = this.childTotalTokens(id);
-      if (tokens <= 0) continue;
-      total += tokens;
-      perMember.set(id, tokens);
-    }
-    if (total <= 0) return;
-    workflowViewAddUsage(view, { totalTokens: total, memberTokens: perMember });
-    this.emitWorkflow(callId);
-  }
-
-  /** `tool-workflow/run-end` → 终态收尾并清台账（卡保留，不回收）。 */
-  private onWorkflowRunEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunEnd' }>): void {
-    // 出账先于一切早退（契约 247：漏一次即永久让位，只能等绝对上界兜底）。
-    this.turnWatchdog.releaseTool(`workflow-run:${evt.runId}`);
-    // 账本 keyed 结算与出账同点：未登记（跨代重建）整体空转，不误熄别人的徽章。
-    this.bg.settle({ key: evt.runId, onUnderflow: 'ignore' });
-    // 明细同点结算（未镜像的 runId 在台账侧天然空转）。stopReason 词表映射与
-    // workflow 卡的终态三分一致：completed / cancelled / 其余按 error。
-    this.railTasks.workflowEnd(
-      evt.runId,
-      evt.stopReason === 'completed' ? 'completed' : evt.stopReason === 'cancelled' ? 'canceled' : 'failed',
-    );
-    const callId = this.workflowRunToCallId.get(evt.runId);
-    if (!callId) {
-      // 跨代重建（run-start 是过去事件、不会重投）时唯一能留下痕迹的观测点 ——
-      // run-start 的 unclaimed 审计覆盖不到此场景。记一条便于排查「卡停在 in_progress」。
-      compatAudit.record('dsh', 'unknown-event', 'workflow-run-end:unmapped', evt.runId);
-      return;
-    }
-    const view = this.workflowViews.get(callId);
-    if (view) {
-      const terminal = evt.stopReason === 'completed' || evt.stopReason === 'cancelled' ? evt.stopReason : 'error';
-      // 收尾修复：run-end 是权威终态，此后不应再有 agent-end 到达（引擎在 run-end
-      // 前先 settle 全部成员 —— 前台 finally 与后台 job done 都是 `await run.dispose()`
-      // 落盘成员结局之后才 recorder.finish）。仍停在 running/queued 的成员 = 其
-      // agent-end 帧丢失 → 按 **run 终态三态**收口：completed→done、cancelled→cancelled、
-      // error→failed。不一律猜 failed —— 帧丢失时成员几乎必然已完成，标红叉会误导。
-      // （queued 只可能来自 agent-end 带未知 outcome 词表的词表漂移场景，同形收口。）
-      // 结局映射与计数只在 `@shared/workflowSettle` 写一份（claude 通知 / 中止折叠 /
-      // 加载期收敛同一份真源）。
-      Object.assign(view, settleWorkflowView(view, workflowRunStatusFromTerminal(terminal)));
-      if (terminal === 'error') view.error = view.error ?? 'workflow failed';
-      // 终态「总耗时」：run 墙钟（run-end.time − run-start.time），与 Claude 的
-      // `usage.duration_ms` 同义。起点缺失 / 钟差非正则**不产**该格（渲染层终态
-      // 仍会沿用运行期最后一次本地走针读数，不会退化成 0）。
-      const startedAt = this.workflowRunStartedAt.get(evt.runId);
-      const runWallMs =
-        startedAt !== undefined && evt.time !== undefined && evt.time > startedAt ? evt.time - startedAt : undefined;
-      if (runWallMs !== undefined) {
-        workflowViewAddUsage(view, { durationMs: runWallMs });
-      }
-      // 终态视图**移交**给补读/迟到结果帧共用（台账里那份稍后释放）。三处都写同一
-      // 对象：错误正文（tool/result）、耗时（本帧）、tokens（异步补读）——各持副本
-      // 会互相顶掉字段（见 toolResult 分支注释）。
-      const terminalView = workflowViewClone(view);
-      // 仅**等结果帧**的 run 才入台账：其唯一读者（toolResult 分支）在
-      // `workflowCallIds.has(callId)` 闸后 —— 后台模式的结果帧早已到达并出账（callId
-      // 已摘），前台结果帧永不到达（早退）的 run 同样没人来读，两种情况留下即永久
-      // 滞留。补读独立于本台账：它拿的是同一个对象，与结果帧是否迟到无关。
-      const awaitingResult = this.workflowCallIds.has(callId);
-      if (awaitingResult) this.workflowTerminalErrors.set(callId, terminalView);
-      this.emitWorkflowView(callId, terminalView);
-      // 成员自耗 tokens 引擎不上父流（只在各自子会话的 `session/projections` 里），
-      // 故在**成员全部结算之后**补读一轮（run-end 是「成员已 settle」的权威时点）。
-      // run 墙钟随补读一起进携带池（成员 token 的时长段，台账行 `genMs` 来源）。
-      this.enrichWorkflowUsage(callId, terminalView, [...(this.workflowMemberIds.get(evt.runId)?.values() ?? [])], runWallMs);
-    }
-    this.workflowRunToCallId.delete(evt.runId);
-    this.workflowMemberIds.delete(evt.runId);
-    this.workflowRunStartedAt.delete(evt.runId);
-    // 卡内容已在 emitWorkflow 里深拷贝落库，台账无需留存 —— 长会话不积累整棵运行树。
-    // **注意不摘 `workflowCallIds`**：守卫须活到紧随的 `tool/result` 被吞掉为止
-    //（结果帧在 run-end 之后才到），摘除在 toolResult 分支完成。
-    this.workflowViews.delete(callId);
-  }
-
-  /** 把聚合视图作为一帧 tool.upsert 发出去（标题/状态/内容与 Claude 引擎同形）。 */
-  private emitWorkflow(callId: string): void {
-    const view = this.workflowViews.get(callId);
-    if (!view) return;
-    this.emitWorkflowView(callId, view);
-  }
-
-  /** 同上，但视图由调用方给定（终态补读时原视图已随台账释放，手里只有快照）。 */
-  private emitWorkflowView(callId: string, view: WorkflowRunView): void {
-    this.toolCards.emitUpsert(
-      {
-        turnId: this.turnId,
-        toolCallId: callId,
-        title: view.name,
-        toolKind: 'workflow',
-        toolName: 'workflow',
-        status: view.status,
-        content: buildToolContent({ workflow: workflowViewClone(view) }),
-      },
-      { cleanTitle: 'execute-only' },
-    );
-  }
-
-  /**
-   * 终态补读**成员自耗 tokens**：逐个成员读一次 `session/projections(childId)`。
-   *
-   * **为什么必须补读**：dsh 的 workflow 四条 `tool-workflow/*` 帧只带运行树骨架
-   * （runId / seq / label / phase / childId / outcome / stopReason），**没有**任何
-   * 用量字段；成员的 token 消耗只存在于各自子会话的 `tokenUsage` 投影里（引擎按
-   * 子会话折叠，本程序已在子代理卡上走同一条读取，见 `hydrateSubagent`）。父流
-   * 不开成员子流（workflow 成员的 catalog 无 label，不认领派发卡），故这是唯一来源。
-   *
-   * **口径**：只填引擎自己的折叠值，**不估算**；四桶全零的成员不产读数（同
-   * `parseSubagentDetail` 的纪律：宁可空着，不填 0 冒充「测到了」）。
-   * 调用次数与工具次数同样取引擎折叠值（`sessionStats.steps` / `toolCalls`）——
-   * 此前按「1 次/成员」估算，是「API 调用 105 次」那类失真的根因。
-   *
-   * **成本**：每成员一次本地 HTTP RPC（实测毫秒级），批 8 并发、fire-and-forget，
-   * 失败整体静默（卡维持「引擎未回报」的如实形态，绝不为补用量让收卡出错）。
-   * **每 run 至多一轮，靠调用点的可达性保证**（不是靠自带闸门）：本方法只有
-   * `onWorkflowRunEnd` 一个调用点，而同一 runId 的重复帧要重入该分支，必须**同时**
-   * 越过三道按 run 收尾的清理（`workflowRunToCallId` 摘除 → `!callId` 早退；
-   * `workflowMemberIds` 摘除 → `memberIds` 空数组早退；`workflowViews` 释放 →
-   * `view` 缺失跳过整块）。实测三道全摘后重复帧确实会再补读一轮（用例转红），
-   * 故曾加过的 `workflowUsageEnriched` 状态位是**冗余死重**，已删除。
-   *
-   * **运行中可见**：`onWorkflowAgentEnd` 对每个结束的成员先补读一次（`agent-end`
-   * 时该子会话的用量已是终值），不必等整轮 run-end；两次补读按 childId 累计差
-   * 互不重叠（见 `bookChildUsage`）。
-   */
-  private enrichWorkflowUsage(callId: string, snapshot: WorkflowRunView, memberIds: string[], runWallMs?: number): void {
-    const conn = this.host.conn();
-    // `agent-end` 已补读成功的成员不再读第二次（成员结束即终值；读失败的不入表，
-    // 这里照常兜底重试）。墙钟与卡片读数仍按全量 memberIds 汇总。
-    const pending = memberIds.filter((id) => !this.workflowUsageSettled.has(id));
-    /** run 收尾的**非 RPC 部分**：墙钟入池 + 卡片定格。成员全部在 agent-end 结算过时
-     *  也必须执行 —— 否则这一轮的「LLM 耗时」与卡面读数会整段丢失。 */
-    const settleRun = (): void => {
-      // run 墙钟随成员 token 同批进携带池（时长只向有量的批次归属；拿不到真值
-      // —— 起点缺失/钟差非正 —— 则不加，只向少计容错）。
-      if (runWallMs !== undefined && runWallMs > 0) this.backgroundDurationMs += runWallMs;
-      // 卡片读数取**累计快照**（`agent-end` 已补读过的成员也在内），不是本轮增量 ——
-      // 否则终态卡会只剩最后一拍的新增，看起来像「用量被抹掉」。
-      let total = 0;
-      const perMember = new Map<string, number>();
-      for (const childId of memberIds) {
-        const tokens = this.childTotalTokens(childId);
-        if (tokens <= 0) continue;
-        total += tokens;
-        perMember.set(childId, tokens);
-      }
-      if (total <= 0) return;
-      // 写的是**移交来的终态视图**（与 `workflowTerminalErrors` 里的同一对象）：
-      // 补读期间台账已释放，错误正文与耗时也写在这份对象上 —— 原地并入才不互相顶掉。
-      workflowViewAddUsage(snapshot, { totalTokens: total, memberTokens: perMember });
-      this.emitWorkflowView(callId, snapshot);
-    };
-    if (!conn || pending.length === 0) {
-      settleRun();
-      return;
-    }
-    void (async () => {
-      const BATCH = 8;
-      for (let i = 0; i < pending.length; i += BATCH) {
-        const results = await Promise.all(
-          pending.slice(i, i + BATCH).map(async (childId) => {
-            const call = await dshRpc(
-              conn,
-              SESSION_PROJECTIONS_ENDPOINT,
-              sessionProjectionsArgs(childId),
-              DSH_CONTROL_TIMEOUT_MS,
-            ).catch(() => undefined);
-            if (!call?.ok) return { childId, detail: null };
-            return { childId, detail: parseSubagentDetail(call.value) };
-          }),
-        );
-        for (const r of results) {
-          // 入账（契约 213/426）：成员自耗引擎不上父流，本次补读是**唯一账源** ——
-          // 按 childId 累计差补入（token + 真实调用数 + 工具次数），`agent-end` 已
-          // 补读过的成员这里差为 0，绝不双计。
-          if (r.detail) this.bookChildUsage(r.childId, r.detail, 'background');
-        }
-      }
-      if (this.disposed) return;
-      settleRun();
-    })().catch(() => undefined);
-  }
-
-  /**
-   * `subagent/catalog` 认领先前开出的卡：把 childId 记进台账（结算通知按它回找卡）。
-   *
-   * 关联判据**只有一条**：`label === description`（宿主把同一个值写进两处，实测逐字节
-   * 相等）—— 载荷没有 callId，label 是父流上仅有的线索。
-   * **不设「取最早未认领」兜底**：实测 workflow 成员的 catalog 恒无 label（90/90），
-   * 且恒早于 `tool-workflow/agent-start`（92/92）；若此时另有普通派发在途，兜底会把
-   * 该成员的 childId 绑到那张无关卡上 —— 错流（子会话实时流接上别人的卡）且错结算。
-   * 未命中即记账返回、**不摘队列**：带 label 的 catalog 之后仍可精确认领该卡；前台与
-   * one-shot 作业的结果帧本就经 `settleSubagentByCallId` 就地收卡，不依赖认领。
-   * 代价是：若那张卡**自己的** catalog 也无 label，continuable 派发卡会停在
-   * in_progress（实测 continuable 恒带 label，此路不可达）。
-   * 认领后补发一帧：`mode: 'unknown'` 的子代理无已知终态通道 → `bgTracking: 'detached'`
-   * 如实告知「已派发 · 不再跟踪」（契约 212），其余保持缺省 live。
-   */
+  /** 认领后补发一帧：`mode: 'unknown'` 的子代理无已知终态通道 → `bgTracking: 'detached'`（见 `dshSubagentClaimCard`）。 */
   private attachSubagentCatalog(childId: string, label: string | undefined, mode: string, name?: string): void {
-    const at = label === undefined ? -1 : this.pendingSubagents.findIndex((p) => p.label === label);
-    const pending = at >= 0 ? this.pendingSubagents[at] : undefined;
-    if (!pending) {
-      // 未认领有两种成因，分开记账：队列为空 = 没有在途派发（历史回放 / 别端创建），
-      // 队列非空 = 有在途但线索缺失（label 为 undefined 或对不上任何在途派发）。
-      const auditKey = this.pendingSubagents.length === 0
-        ? 'subagent/catalog:no-pending-call'
-        : 'subagent/catalog:unclaimed';
-      compatAudit.record('dsh', 'unknown-event', auditKey, { childId, label, mode });
-      return;
-    }
-    this.pendingSubagents.splice(at, 1);
-    this.subagents.set(childId, {
-      callId: pending.callId,
-      label: pending.label,
-      name,
-      turnId: pending.turnId,
-      settled: false,
-    });
-    // **后台账本的登记点必须是这里（catalog 认领），不能再用派发回执文本里的
-    // token**：0.2.2-alpha.3 起 `subagent` / `subagent_fork` / `subagent_oar` 的
-    // 回执是 `started subagent <name>`（`agent-1` / `reviewer/checker`），而结算
-    // 通知的 `senderSessionId` 与子会话流仍用 childId。按名字登记、按 childId
-    // 结算会永久漏结 → `backgroundPending` 恒真（回合完成报喜延迟、赛马 15 分钟
-    // 兜底才交卷）。catalog 的 childId 是父流上唯一权威的子代理身份，登记必须
-    // 钉在这里；one-shot 的前台结果不是回执，不登记（后台作业走 jobId 另一路）。
-    if (mode !== 'one-shot') this.subagentBackground.register(childId, pending.label);
-    // 认领帧同时把 v3 名字与 detached 标（若有）落到卡上；条件/内容构造收在叶子件
-    // `dshSubagentClaimCard`（arch-budget），`subagent` 走折叠层的字段保活。
-    const frame = dshSubagentClaimCard(pending.turnId, pending.callId, name, mode);
-    if (frame) this.emit(frame);
-    // 认领即开**子会话实时流**：子代理运行中的模型/过程/工具活动全部来自这条流
-    // （官方 openChild 同款通道）。开流失败（地址被拒等）以 `streamError` 回落 —
-    // 卡面维持现状，结算补明细仍会兜底，绝不因此让派发路径出错。
-    // `mode:'external'`（0.2.1-rc 的 catalog v2）是**没有本地子会话**的外部执行：
-    // 按子代理地址 follow 必被服务端拒绝（subagent/catalog-diagnostic: unsupported），
-    // 白开一条流 + 造 rejected-method 审计噪音。它的终态走完成通知（subagentSettled）。
-    if (mode !== 'external') this.startChildStream(childId, pending.callId, mode);
+    this.subagentRuntime.attachSubagentCatalog(childId, label, mode, name);
   }
 
-  /**
-   * 子代理派发的工具结果。
-   *
-   * @returns 是否已由子代理路径消费（true = 调用方不再走普通工具卡）。
-   *
-   * 两种形态：
-   *   · `started subagent <name>`（continuable 派发回执，0.2.2-alpha.3 起 token 是
-   *     **名字**不是 childId）→ 只落回执文案，卡**保持 in_progress**（真实终态由结算
-   *     通知驱动，契约 199「一次派发一张卡」）；后台账本在 `subagent/catalog` 认领点
-   *     按权威 childId 登记（见 `attachSubagentCatalog`）；
-   *   · 其余（前台 `run_in_background:false`：结果即子代理产物）→ 就地收卡。
-   */
-  private settleSubagentDispatch(callId: string, text: string, isError: boolean): boolean {
-    if (!callId) return false;
-    const view = this.entryByCallId(callId)?.view;
-    if (!view && !this.pendingSubagents.some((p) => p.callId === callId)) return false;
-    const body = text.trim();
-    const backgroundJob = SUBAGENT_BACKGROUND_RE.exec(body);
-    if (backgroundJob) {
-      // one-shot 后台作业：登记共享后台账本，回合收尾时 backgroundPending
-      // 才能看见它；终态由 tool-jobs 通知按 jobId 结算。
-      this.bg.register(backgroundJob[1]!, { title: view?.label ?? 'background subagent' });
-      this.railTasks.subagentStart(backgroundJob[1]!, view?.label ?? 'background subagent');
-      this.toolCards.emitOpen({
-        turnId: view?.turnId ?? this.turnId,
-        toolCallId: callId,
-        content: buildToolContent({ receipt: true, text }),
-      });
-      return true;
-    }
-    const continuable = SUBAGENT_CREATED_RE.exec(body);
-    if (continuable || SUBAGENT_FOREGROUND_RE.test(body)) {
-      if (continuable && view === undefined && SUBAGENT_LEGACY_ID_RE.test(continuable[1] ?? '')) {
-        this.subagentBackground.register(continuable[1], 'background subagent');
-      }
-      this.toolCards.emitOpen({
-        turnId: view?.turnId ?? this.turnId,
-        toolCallId: callId,
-        content: buildToolContent({ receipt: true, text }),
-      });
-      return true;
-    }
-    // 前台派发：工具调用已返回，产物就是这张卡的结果。
-    this.settleSubagentByCallId(callId, isError ? 'failed' : 'completed', text);
-    return true;
-  }
-
-  /** 子代理终态（结算通知）：收卡 + 落结果正文（`text` 已剥宿主信封）。 */
-  private settleSubagent(childId: string, summary: string, text: string): void {
-    this.subagentBackground.settle(childId);
-    const view = this.subagents.get(childId);
-    if (!view) {
-      // 未认领的结算（本端接入前的历史子代理 / 他端创建）：如实记账，不造卡。
-      compatAudit.record('dsh', 'unknown-event', 'subagent-settled:unknown-child', { childId, summary });
-      return;
-    }
-    const status = subagentSettlementStatus(summary);
-    // 无收尾正文时用**引擎自己的结算陈述**兜底（summary 本就完整：含子代理 id 与结局）。
-    // 关键作用是**覆盖掉屏幕上那份派发回执** —— 留着它会让「结果摘要」栏显示
-    // `started subagent <id>`（真机回放实测到的假结果：把派发 ack 当成了结论）。
-    const body = text || summary;
-    // 未知结算文案按 failed 收敛（不谎报成功）：卡面定红但正文如实，优于假装完成。
-    this.settleSubagentByCallId(view.callId, status === 'completed' ? 'completed' : status === 'canceled' ? 'canceled' : 'failed', body);
-  }
-
-  /**
-   * 从**子会话**补子代理明细：实际模型 + 逐回合过程 + 自耗用量。
-   *
-   * **为什么读子会话而不是等父流**：dsh 的哲学是「子代理 = 一个独立新对话，要看就
-   * 打开它」—— 父侧 `subagentCatalog` 投影**刻意只给** `{id, createdAt, mode, label}`，
-   * 模型（真值在子会话 `subagent/descriptor`、且被 `descriptorIdentity` 显式丢弃）与
-   * 过程都不上父流；官方 UI 亦只渲染 label+status + openChild。**上游不会为我们的
-   * 卡片改这个哲学**（用户 2026-09-30 裁定：那就主动读）。
-   *
-   * 代价刻意压到最低：**一次 RPC**（`session/projections(childId)`，实测可行 ——
-   * 返回 `modelSelection.lastUsed`、`turnOutline` 与 `tokenUsage`），**不开流**
-   * （按会话订阅的 follow 流若每子代理一条，事件数会随子代理数线性膨胀）。故放在
-   * **结算后**调一次而非派发时轮询（结算后子会话日志已完整，三样都是终值）。
-   * ⚠ 过程格的粒度如实：`turnOutline` 是**逐回合预览**（引擎 `preview()` 口径：空白
-   * 折叠、response 至多 ~120 字符、截断带「…」），非增量流 —— 原样呈现，绝不回填。
-   *
-   * 失败整体静默：卡片维持「引擎未回报」的如实形态，绝不为一次补明细让收卡出错。
-   */
-  /** 把子会话的自耗用量按**累计差**入账（来源：`tokenUsage` 四桶 + `sessionStats`
-   *  的 steps/toolCalls；普通子代理与 workflow 成员共用）。
-   *
-   *  归属：`lane='turn-or-background'`（普通子代理）—— 父回合仍在跑且就是该子代理
-   *  派发的那一回合 → 并入该回合账（与主线程同一条 `turn.ended`）；否则进携带池。
-   *  `lane='background'`（workflow 成员）—— 恒进携带池，由 SessionManager 冲进兜底
-   *  台账（契约 383 的既有通道；成员的 token 从不上父流）。
-   *
-   *  幂等由**累计差**保证：同一快照重放增量为 0；continuable 二次结算只补新增量；
-   *  同一 childId 的「agent-end 补读」与「run-end 补读」也因此互不重叠。
-   *
-   *  `calls` / `toolCalls` 是**真实逐调用信号**（`sessionStats.steps` / `toolCalls`）：
-   *  此前 workflow 成员按 1 次/成员估算、普通子代理干脆记 0 次，会话累计面板的
-   *  「API 调用」与「工具调用」两格整块失真。投影缺该字段（旧引擎）时才退回
-   *  「1 次/成员」估算并标 `callsEstimated`（只向少计方向容错）。
-   */
-  private bookChildUsage(
-    childId: string,
-    detail: DshSubagentDetail,
-    lane: 'turn-or-background' | 'background',
-  ): void {
-    const usage = detail.usage;
-    const cur = {
-      input: usage?.input ?? 0,
-      cacheRead: usage?.cacheRead ?? 0,
-      cacheWrite: usage?.cacheWrite ?? 0,
-      output: usage?.output ?? 0,
-      calls: detail.calls ?? 0,
-      toolCalls: detail.toolCalls ?? 0,
-    };
-    const prev = this.childUsageTotals.get(childId);
-    // 会话级投影是累计值：每次只入账相对上次的增量。重复结算同一快照差为 0；
-    // continuable 子代理第二轮继续跑时，新增量照常补入。
-    // 理论上累计量单调；若上游重置导致回退，按“整份重新计”处理（与
-    // diffCumulative 同向容错），避免把回退后的合法新账夹成 0。
-    const curTotal = cur.input + cur.cacheRead + cur.cacheWrite + cur.output;
-    const prevTotal = prev ? prev.input + prev.cacheRead + prev.cacheWrite + prev.output : 0;
-    const reset = prev ? curTotal < prevTotal && cur.input < prev.input && cur.output < prev.output : false;
-    const delta = reset || !prev
-      ? cur
-      : {
-          input: Math.max(0, cur.input - prev.input),
-          cacheRead: Math.max(0, cur.cacheRead - prev.cacheRead),
-          cacheWrite: Math.max(0, cur.cacheWrite - prev.cacheWrite),
-          output: Math.max(0, cur.output - prev.output),
-          calls: Math.max(0, cur.calls - prev.calls),
-          toolCalls: Math.max(0, cur.toolCalls - prev.toolCalls),
-        };
-    this.childUsageTotals.set(childId, cur);
-    // 估算兜底：投影缺 `steps`（旧引擎）时，每个成员只补 1 次（首次入账那拍），
-    // 有真值后按真值差补；`toolCalls` 无兜底（无真值就是无真值，不编造）。
-    const estimatedCalls = detail.calls === undefined && !prev ? 1 : 0;
-    const calls = delta.calls + estimatedCalls;
-    if (delta.input + delta.cacheRead + delta.cacheWrite + delta.output <= 0 && calls <= 0 && delta.toolCalls <= 0) return;
-    const opts = {
-      ...(calls > 0 ? { calls } : {}),
-      ...(estimatedCalls > 0 ? { callsEstimated: true } : {}),
-      ...(delta.toolCalls > 0 ? { toolCalls: delta.toolCalls } : {}),
-      ...(detail.model !== undefined ? { model: detail.model } : {}),
-    };
-    if (lane === 'background') {
-      this.backgroundUsage.addRaw(delta, opts);
-      return;
-    }
-    const view = this.subagents.get(childId);
-    if (this.turnDone && view && view.turnId === this.turnId) {
-      this.turnUsage.addRaw(delta, opts);
-      return;
-    }
-    this.backgroundUsage.addRaw(delta, opts);
-  }
-
-  /** 子会话**已入账**的累计 token（四桶求和）—— 卡面读数与 run 收尾共用。 */
-  private childTotalTokens(childId: string): number {
-    const t = this.childUsageTotals.get(childId);
-    if (!t) return 0;
-    return t.input + t.cacheRead + t.cacheWrite + t.output;
-  }
-
+  /** 结算后读一次子会话投影（`session/projections(childId)`）补模型、过程与真实自耗用量。 */
   private async hydrateSubagent(childId: string, callId: string, opts?: { skipProgress?: boolean; usageOnly?: boolean }): Promise<void> {
     const conn = this.host.conn();
     if (!conn) return;
-    const call = await dshRpc(
-      conn,
-      SESSION_PROJECTIONS_ENDPOINT,
-      sessionProjectionsArgs(childId),
-      DSH_CONTROL_TIMEOUT_MS,
-    ).catch(() => undefined);
+    const call = await dshRpc(conn, SESSION_PROJECTIONS_ENDPOINT, sessionProjectionsArgs(childId), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
     if (!call?.ok || this.disposed) return;
     const detail = parseSubagentDetail(call.value);
     if (!detail) return;
-    this.bookChildUsage(childId, detail, 'turn-or-background');
-    // 续跑后的重复结算只需补用量，不再重发卡面进度/预览（旧快照可能比实时流旧）。
+    this.subagentRuntime.bookChildUsage(childId, detail, 'turn-or-background');
     if (opts?.usageOnly) return;
     const transcript = detail.turns?.map((t, i) => ({
       seq: t.turn,
       kind: 'text' as const,
-      // 逐回合的**产出**即该回合的 response；prompt 是它的输入（任务书已在卡面）。
-      // 第 2 回合起前置空行：渲染层对**相邻同类条目按 delta 语义直接拼接**
-      // （`buildTranscriptMessages`：「引擎按 delta 下发，逐条建卡会碎成一地」），
-      // 逐回合的整段产出不隔开就会粘成一段、回合边界消失。空行（markdown 下即
-      // 分段）只影响呈现，不改写引擎文本。
       text: i === 0 ? t.response : `\n\n${t.response}`,
       ts: 0,
     }));
     this.toolCards.emitOpen({
-      turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
+      turnId: this.subagentRuntime.subagents.get(childId)?.turnId ?? this.turnId,
       toolCallId: callId,
       content: buildToolContent({
-        // 模型 = 引擎**实际路由**（`modelSource:'engine'` 权威，卡面不带「≈ 推断」前缀）；
-        // 用量 = 子会话自耗（引擎自己的 `tokenUsage` 折叠，非本端估算）—— 与模型同源一次读取。
         ...(detail.model !== undefined || detail.totalTokens !== undefined
           ? {
               subagent: {
@@ -2359,14 +1519,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
               },
             }
           : {}),
-        // 过程/进度：**实时流已落过条目的卡不再下发**（`skipProgress`）—— 流式条目与
-        // turnOutline 的 seq 体系不同，混发会互踩；且流式全文比预览保真更高，结算时
-        // 反向用预览覆盖是降级。只有从未流过（订阅失败/认领太晚）的卡才回退这份预览。
         ...(!opts?.skipProgress && transcript?.length
           ? {
               progress: {
-                // 进度行 = 最后一回合产出的首行（收卡后的「最新进度」语义，如实取自子会话）。
-                // 取**原始** response（不经上面的空行分段装饰），否则末回合的行首会变成空串。
                 line: (detail.turns?.at(-1)?.response ?? '').split(/\r?\n/)[0] ?? '',
                 transcript,
               },
@@ -2376,292 +1531,13 @@ export class DshAdapter implements EngineAdapter, Continuable {
     });
   }
 
-  // ---------------------------------------------------- subagent live stream
-
-  /**
-   * 开一个子代理的**子会话实时流**（内部方法组的总入口，认领时调用一次）。
-   *
-   * 通道 = `session/follow` 的 subagent 地址（`host.subscribeSubagent` → 官方
-   * openChild 同款）：打开快照携子会话投影，随后实时续传 durable 事件与 assistant
-   * 增量帧。过程条目组装**全部走共享件 `SubagentStream`**（节流/环形窗口/结构事件
-   * 时序的唯一实现 —— 本仓红线「能用共享件的不许手写第二遍」）。
-   *
-   * 与结算补明细（`hydrateSubagent`）的关系：本流负责**运行中**（模型早出、过程实时），
-   * 结算补明细兜底**终态**（权威 lastUsed 模型 / 用量 / 流未覆盖时的预览转录）。
-   */
-  private startChildStream(childId: string, callId: string, mode: string): void {
-    if (this.disposed || this.childStreams.has(childId)) return;
-    // 先建空壳再回填（stream 的 emit 闭包要读 state；构造期不会回调 emit）。
-    const state: DshChildStreamState = {
-      callId,
-      stream: undefined as unknown as SubagentStream,
-      unsub: () => {},
-      lastSeq: -1,
-      deltaSeen: false,
-      thinkDeltaSeen: false,
-      attemptId: undefined,
-      attemptText: '',
-      attemptThinking: '',
-      sawEntries: false,
-      closed: false,
-    };
-    state.stream = new SubagentStream({
-      emit: (frame) => this.emitChildFrame(childId, state, frame),
-    });
-    state.unsub = this.host.subscribeSubagent(
-      this.sessionID,
-      childId,
-      normalizeSubagentMode(mode),
-      (evt) => this.onChildEvent(childId, evt),
-    );
-    this.childStreams.set(childId, state);
-  }
-
-  /** 收一个子代理流：退订 → **先冲刷尾条**再停表（绝不丢最后一截）→ 置关闸。 */
-  private stopChildStream(childId: string): void {
-    const state = this.childStreams.get(childId);
-    if (!state) return;
-    this.childStreams.delete(childId);
-    state.unsub();
-    // 顺序敏感：`close()` 会 emit 尾条 —— 必须在 `closed` 置位**之前**跑，否则被自己的闸吞掉。
-    state.stream.close();
-    state.closed = true;
-  }
-
-  /** 子流一帧进度 → 父卡 `content.progress` upsert（唯一出口，含 sawEntries 记账）。 */
-  private emitChildFrame(childId: string, state: DshChildStreamState, frame: SubagentProgressFrame): void {
-    if (state.closed || this.disposed) return;
-    if (frame.transcript?.length) state.sawEntries = true;
-    this.toolCards.emitOpen({
-      turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
-      toolCallId: state.callId,
-      content: buildToolContent({ progress: frame }),
-    });
-  }
-
-  /**
-   * 子会话流事件 → 卡面。**刻意不复用 `onEvent`**：那条路径服务父会话
-   * （turnId/回合态/父卡面），子流是另一套归属。
-   *
-   * 卡面只消费快照、正文/思考与工具活动；turn 边界额外维护后台计数。
-   * 其余（usage、user/message…）对子代理卡无消费面，静默。
-   */
-  private onChildEvent(childId: string, evt: DshNormalizedEvent): void {
-    const state = this.childStreams.get(childId);
-    if (!state || state.closed || this.disposed) return;
-    const seq = 'seq' in evt ? evt.seq : undefined;
-    if (seq !== undefined) {
-      if (seq <= state.lastSeq) return;
-      state.lastSeq = seq;
-    }
-    this.subagentBackground.onTurnBoundary(childId, evt.kind);
-    switch (evt.kind) {
-      case 'followSnapshot': {
-        // 路由模型早出：投影面是 {next ?? lastUsed} 的**生效路由**（与父卡模型徽标
-        // 同一口径）；结算补明细会以权威 lastUsed 覆盖精化（两者不同的场景 = 子代理
-        // 运行中被改路由，罕见但都能自洽）。缺省/解析失败静默 —— 不阻断订阅。
-        if (evt.modelSelection) this.emitChildModel(childId, state, evt.modelSelection);
-        // 断线重连补档：durable 记录仅已有 seq 台账（重开）时回放；**首订不回放**
-        // （卡起于空白，尾部窗口逐条重放会与实时流错位，历史由结算兜底）。
-        // **基线例外**：`assistantBaseline`（活跃 attempt 的累积全文）首订也采纳 ——
-        // 认领晚于子代理开跑（适配器重启等）时，在途正文从缺口处续上，而非等结算。
-        if (state.lastSeq >= 0) {
-          for (const e of evt.events) this.onChildEvent(childId, e);
-        } else {
-          for (const e of evt.events) {
-            if (e.kind === 'assistantBaseline') this.onChildEvent(childId, e);
-          }
-        }
-        if (evt.cursor > state.lastSeq) state.lastSeq = evt.cursor;
-        return;
-      }
-      case 'textDelta': {
-        if (evt.attemptId && evt.attemptId !== state.attemptId) {
-          state.attemptId = evt.attemptId;
-          state.attemptText = '';
-          state.attemptThinking = '';
-        }
-        state.deltaSeen = true;
-        state.attemptText += evt.text;
-        state.stream.pushText(evt.text);
-        return;
-      }
-      case 'thinkingDelta': {
-        if (evt.attemptId && evt.attemptId !== state.attemptId) {
-          state.attemptId = evt.attemptId;
-          state.attemptText = '';
-          state.attemptThinking = '';
-        }
-        state.thinkDeltaSeen = true;
-        state.attemptThinking += evt.text;
-        state.stream.pushThink(evt.text);
-        return;
-      }
-      case 'assistantBaseline': {
-        // 重连基线（打开快照携活跃 attempt 的累积全文）：与父流 `liveAttempt` 同策 ——
-        // **只补本端确未入流的缺口**（前后缀一致才补尾段），绝不重发已显内容；无活跃
-        // attempt（attemptId 缺省）= 该段已收敛，清账交结算兜底。
-        if (!evt.attemptId) {
-          state.attemptId = undefined;
-          state.attemptText = '';
-          state.attemptThinking = '';
-          return;
-        }
-        if (state.attemptId !== evt.attemptId) {
-          state.attemptId = evt.attemptId;
-          state.attemptText = '';
-          state.attemptThinking = '';
-        }
-        const text = evt.text ?? '';
-        if (text.startsWith(state.attemptText) && text.length > state.attemptText.length) {
-          state.stream.pushText(text.slice(state.attemptText.length));
-          state.attemptText = text;
-        }
-        const think = evt.thinking ?? '';
-        if (think.startsWith(state.attemptThinking) && think.length > state.attemptThinking.length) {
-          state.stream.pushThink(think.slice(state.attemptThinking.length));
-          state.attemptThinking = think;
-        }
-        return;
-      }
-      case 'assistantSettled': {
-        // 双通道防双显：本段已有增量流 → 结算文本同源不再补一遍（重复会双显）；
-        // 无增量（非流式 provider / 增量帧缺失）→ 用结算文本兜底补上，绝不漏内容。
-        if (!state.deltaSeen && evt.text) state.stream.pushText(evt.text);
-        if (!state.thinkDeltaSeen && evt.thinking) state.stream.pushThink(evt.thinking);
-        state.deltaSeen = false;
-        state.thinkDeltaSeen = false;
-        // 结算 = 该 attempt 收笔：清增量台账（重连基线不再对它补缺口）。
-        state.attemptId = undefined;
-        state.attemptText = '';
-        state.attemptThinking = '';
-        return;
-      }
-      case 'toolCall':
-        // 工具活动打断正文段：先清行源（否则下段正文会从上一段尾部推出陈旧进度行）。
-        // 同时收笔本段台账（m2）：工具调用是**结构边界** —— 其后是新的 step/attempt，
-        // 若旧段的结算帧丢失而 deltaSeen 残留 true，新段「无增量走结算兜底」会被吞。
-        state.deltaSeen = false;
-        state.thinkDeltaSeen = false;
-        state.attemptId = undefined;
-        state.attemptText = '';
-        state.attemptThinking = '';
-        state.stream.clearLineSource();
-        state.stream.pushToolCall({ toolCallId: evt.callId, toolName: evt.name, input: evt.argumentsText });
-        return;
-      case 'toolResult':
-        // 幂等：同 toolCallId 的结果就地回填（重复结果帧不重复落条目）。
-        if (!state.stream.patchTool(evt.callId, { ok: !evt.isError, output: evt.text })) {
-          state.stream.pushToolResult({ toolCallId: evt.callId, output: evt.text, ok: !evt.isError });
-        }
-        return;
-      case 'streamError': {
-        // 仅收**本子流**的错误（广播型 $events 错误无 sessionId，不属于本流，忽略）。
-        if (evt.sessionId !== childId) return;
-        // 服务端拒了这条地址（非本 parent 的子会话/会话不在）：收掉流，**如实不产** ——
-        // 先落关闭闸再收，让 `close()` 的尾条冲刷被 emit 闸拦下（被拒的流不配再补帧）。
-        compatAudit.record('dsh', 'rejected-method', 'session/follow(subagent)', evt.message);
-        state.closed = true;
-        this.stopChildStream(childId);
-        return;
-      }
-      case 'eventsReset':
-        // 断线重连中：宿主重开后以快照续传（lastSeq 台账接上），此处无需动作。
-        return;
-      default:
-        return;
-    }
-  }
-
-  /** 路由模型早出（子流快照投影 → 卡面模型徽标；engine 权威口径与结算一致）。 */
-  private emitChildModel(childId: string, state: DshChildStreamState, sel: DshModelSelection): void {
-    if (!sel.provider || !sel.model) return;
-    this.toolCards.emitOpen({
-      turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
-      toolCallId: state.callId,
-      content: buildToolContent({ subagent: { model: `${sel.provider}/${sel.model}`, modelSource: 'engine' } }),
-    });
-  }
-
-  /**
-   * 后台**作业**结算通知（`tool-jobs`）：one-shot 子代理以作业形态派发时，
-   * 这是它唯一的终态信号。按 summary 的 `subagent <label>` 段回找卡片。
-   */
-  private settleJobNotice(summary: string, text?: string): void {
-    const status = jobSettlementStatus(summary);
-    if (!status || status === 'running') return;
-    this.subagentBackground.settleJobNotice(text);
-    const view = [...this.subagents.values()].find((v) => !v.settled && summary.includes(v.label));
-    if (!view) return;
-    this.settleSubagentByCallId(
-      view.callId,
-      status === 'completed' ? 'completed' : status === 'canceled' ? 'canceled' : 'failed',
-      '',
-    );
-  }
-
-  /**
-   * 收一张子代理卡：终态 + 结果正文，并**显式翻回** `background`/`receipt`
-   * （浅合并语义：只发 text 会让卡永远挂着「派发回执」徽标，见契约 199）。
-   * 幂等：已收的卡不再重复收（迟到帧不得把终态翻回去）。
-   */
-  private settleSubagentByCallId(callId: string, status: 'completed' | 'failed' | 'canceled', text: string): void {
-    const childId = this.entryByCallId(callId)?.childId;
-    const view = this.entryByCallId(callId)?.view;
-    if (view?.settled) {
-      // continuable 子代理可能二次结算：卡已收，但子会话 tokenUsage 是累计值，
-      // 必须再读一次按累计差补账。重复的同一结算帧差为 0，不会双计。
-      if (childId) {
-        void this.hydrateSubagent(childId, callId, { skipProgress: true, usageOnly: true }).catch(() => undefined);
-      }
-      return;
-    }
-    if (view) view.settled = true;
-    else {
-      // 尚未被 catalog 认领的派发（前台派发常见）：从待认领队列摘掉。
-      // `at >= 0` 是**下标语义守卫**而非可达分支：三个调用点都先证明过该 callId 在队
-      // （`settleSubagentDispatch` 的成员守卫 / 另两处都持 view）。但 `findIndex` 的类型
-      // 是 `number`，`splice(-1, 1)` 会静默删掉队列里**最后一条无关**派发 —— 那条派发
-      // 随后收到 catalog 时便无处认领（卡永远转圈）。这里挡的是这个 JS 语义陷阱。
-      const at = this.pendingSubagents.findIndex((p) => p.callId === callId);
-      if (at < 0) return;
-      this.pendingSubagents.splice(at, 1);
-    }
-    this.toolCards.emitSettle({
-      turnId: view?.turnId ?? this.turnId,
-      toolCallId: callId,
-      status,
-      content: buildToolContent({
-        background: false,
-        receipt: false,
-        ...(text ? { text } : {}),
-      }),
-    });
-    // 收卡即收尾 + 补明细（模型/过程/用量）：**唯一漏斗在此** —— 三个收卡调用点
-    // （结算通知 / 前台就地 / 作业通知）都经本方法。三个结构性保证：
-    //   · 幂等闸之上：`view?.settled` 早退在其前 → 重复结算**不会**重复收尾/发 RPC；
-    //   · **实时流先收**（退订 + 冲刷尾条）：过了这次收卡不会再有任何子流帧；
-    //   · 补明细仅在 catalog 已认领（映射键=childId）时读；流已落过程条目的卡跳过
-    //     transcript/line（seq 体系不同会互踩，且流式全文比预览保真更高）。
-    // `.catch` 是**必须的**（fire-and-forget 的纪律）：补明细全程 best-effort，
-    // 任何同步抛（如宿主桩无 conn）或异步失败都不得变成 unhandled rejection ——
-    // 那会污染主进程日志，并让测试「用例全绿但退出码非 0」冲垮构建门禁。
-    if (childId) {
-      // 先取 state 引用（stop 会从台账摘除）；`sawEntries` 在 **stop 之后**读 ——
-      // close() 的尾条冲刷若把「还挂在节流窗口里的正文」落卡，那也算流过条目，
-      // 决定 skipProgress 时必须算进去（否则 hydrate 的 turnOutline 预览会与流式
-      // 条目按 seq 互踩）。当前共享件语义下该分支不可达（首推即刻落帧），此处为
-      // 去依赖的顺序加固。
-      const state = this.childStreams.get(childId);
-      this.stopChildStream(childId);
-      const streamed = state?.sawEntries === true;
-      void this.hydrateSubagent(childId, callId, { skipProgress: streamed }).catch(() => undefined);
-    }
-  }
-
-  /** 按派发卡 id 找已认领台账项（`childId` = 映射键；未认领的派发返回 undefined）。 */
-  private entryByCallId(callId: string): { childId: string; view: DshSubagentView } | undefined {
-    for (const [childId, view] of this.subagents) if (view.callId === callId) return { childId, view };
+  /** 按 childId 累计差入账（供测试与子会话结算共用；委托 `DshSubagentRuntime`）。 */
+  private bookChildUsage(
+    childId: string,
+    detail: DshSubagentDetail,
+    lane: "turn-or-background" | "background",
+  ): void {
+    this.subagentRuntime.bookChildUsage(childId, detail, lane);
   }
 
   // --------------------------------------------------------- question flow
@@ -3235,472 +2111,28 @@ export class DshAdapter implements EngineAdapter, Continuable {
     await this.runSlashCommand(`/goal ${arg}`, '/goal');
   }
 
-  /**
-   * 上下文压缩（`/compact`）—— **一等斜杠命令**，不是自造机制。
-   *
-   * 可用性随 **preset** 变：`standard` / `ptc` / `cordis` 挂载 `command-compact`，
-   * **`minimal` 不挂载**（见 `packages/bundle/web-app/presets/*.patch.yml`）。本程序
-   * 的能力矩阵是**按引擎**的、表达不了 preset 差异，故按「命令未注册」降级兜底
-   * （与 `/goal` 同口径），而不是假装支持。
-   *
-   * **命令是阻塞式的**：RPC 返回即压缩结束（`compaction/*` 事件已落日志），
-   * 故用远长于控制面超时的时限 —— 大历史的一次 summarize 调用可能数分钟。
-   * 失败文案（`busy` / `cancelled` / `changed` / `summary` / `commit` / `persistence`）
-   * 由引擎给出且**人类可读**，原样上抛给 UI，不做二次措辞。
-   *
-   * **卡面**（2026-11-05 报障：点压缩后对话流不出压缩卡）：命令通道本身没有任何
-   * 用户面帧（`compaction/start|end` 是 log-only 的生命周期事件，没有文本/工具面），
-   * 不在这里出卡的话，用户点完整场只看到输入框浮层里的压缩转圈、对话流一片空白。
-   * 故与 claude / omp / opencode 同构逐档收卡：起卡 `in_progress` → 成功收 `completed`
-   * （压缩后水位取投影补读，读不到**只报前值**）／ noop 与引擎侧取消收 `canceled` ／
-   * 失败收 `failed`（引擎原文进 title，卡面「原因行」是唯一诊断通道，契约 349）。
-   *
-   * 引擎**自动压缩**没有命令回执面，走事件对（`compaction/start|end`，见
-   * `openAutoCompactionCard` / `settleAutoCompactionCard`）；从斜杠菜单/手输的
-   * `/compact` 也在 `command()` 里收口到这里，三条入口共用同一卡面。
-   */
+  /** 上下文压缩（委托 `DshCompaction`）。 */
   async compact(): Promise<void> {
-    const turnId = this.turnId;
-    const before = this.lastCallTotal > 0 ? this.lastCallTotal : undefined;
-    const card = { id: syntheticCardId('compact'), turnId };
-    // 起卡必须早于 RPC：阻塞式长命令（数分钟）期间既没有回合、也没有任何 surface 帧，
-    // 起卡晚一步就等于「点了没反应」。
-    this.emitCompactCard(card, 'in_progress', L('正在压缩上下文…', 'Compacting context…'));
-    try {
-      const receipt = await this.runSlashCommand('/compact', '/compact', {
-        timeoutMs: DSH_COMPACT_TIMEOUT_MS,
-        notFound: L(
-          '当前 dsh 模式未挂载 /compact（极简模式不含上下文压缩）',
-          'This dsh mode has no /compact mounted (minimal does not include compaction)',
-        ),
-      });
-      if (receipt === DSH_COMPACT_NOOP_RECEIPT) {
-        // 引擎确实执行了、但没有可压缩的历史：中性灰卡，绝不冒认「已压缩」。
-        this.emitCompactCard(card, 'canceled', L('未发生压缩', 'No compaction happened'));
-        return;
-      }
-      // 压缩后水位：权威来源是**投影**（回执里的 `~N tokens` 是被遮蔽历史的量，不是
-      // 压缩后的占用）；读不到就只报前值 —— 编出来的释放量是假收益。
-      const after = await this.refreshContextPressure();
-      this.emitCompactCard(
-        card,
-        'completed',
-        compactionCardTitleText(before, after, this.contextMax > 0 ? this.contextMax : undefined, false),
-      );
-    } catch (err) {
-      const message = errMsg(err);
-      if (message.trim() === DSH_COMPACT_CANCELLED_RECEIPT) {
-        // 引擎侧主动中止（非故障）：灰卡即全部真相，不上抛（同 omp cancelled 口径）。
-        this.emitCompactCard(card, 'canceled', L('已中止压缩上下文', 'Context compaction aborted'));
-        return;
-      }
-      // 失败原文进 title（契约 349：绝不冒认成功，也不把原因吞掉）。
-      this.emitCompactCard(card, 'failed', message);
-      throw err;
-    }
+    return this.compaction.compact();
   }
 
-  /**
-   * 引擎**自动压缩**（上下文到阈值时自己压，不经用户点击）的起卡。
-   *
-   * 手动 `/compact` 的事件带 `sourceCommandId` —— 那条路径的卡由 `compact()` 按命令
-   * 回执逐档收口（见上），事件侧再建一张就是同一次压缩两张卡，故明确跳过。
-   * 自动压缩**没有 RPC 回执面**，这对事件是唯一可见性来源（此前整族登记静默，
-   * 用户只看到占用凭空下降、对话流毫无记录）。
-   */
-  private openAutoCompactionCard(evt: Extract<DshNormalizedEvent, { kind: 'compactionStart' }>): void {
-    if (evt.sourceCommandId !== undefined) return;
-    if (this.autoCompactionCards.has(evt.compactionId) || this.settledAutoCompactions.has(evt.compactionId)) return;
-    const card = { id: syntheticCardId('compact'), turnId: this.turnId, before: this.lastCallTotal > 0 ? this.lastCallTotal : undefined };
-    this.autoCompactionCards.set(evt.compactionId, card);
-    this.emitCompactCard(card, 'in_progress', L('正在自动压缩上下文…', 'Auto-compacting context…'));
+  /** 拉取命令目录并发布 `commands.update`（委托 `DshCommandsPlugins`）。 */
+  private refreshCommands(): Promise<void> {
+    return this.commandsPlugins.refreshCommands();
   }
 
-  /**
-   * 自动压缩的终态收卡（`compaction/end`）。引擎保证每个 compactionId 恰有一条 end
-   * （成功与失败都落，见 `compaction-basic/region.ts`），故不需要回合级兜底：
-   * 进程被杀留下的 in_progress 卡由加载期 `reconcilePersistedMessages` 收敛成 canceled。
-   *
-   * 失败帧按**引擎原文**收 failed（契约 349）；成功帧先补读压缩后水位再收 completed
-   *（与手动路径同一卡面口径，`isAuto=true` 出「已自动压缩上下文」）。
-   */
-  private settleAutoCompactionCard(evt: Extract<DshNormalizedEvent, { kind: 'compactionEnd' }>): void {
-    if (evt.sourceCommandId !== undefined) return;
-    if (this.settledAutoCompactions.has(evt.compactionId)) return;
-    // 缺 start（流从压缩中途开始）也要出卡：终态卡本身就有信息量，静默反而不可解释。
-    const card = this.autoCompactionCards.get(evt.compactionId) ?? {
-      id: syntheticCardId('compact'),
-      turnId: this.turnId,
-      before: this.lastCallTotal > 0 ? this.lastCallTotal : undefined,
-    };
-    this.autoCompactionCards.delete(evt.compactionId);
-    this.markAutoCompactionSettled(evt.compactionId);
-    if (evt.error !== undefined) {
-      this.emitCompactCard(card, 'failed', evt.error);
-      void this.refreshContextPressure();
-      return;
-    }
-    void (async () => {
-      const after = await this.refreshContextPressure();
-      this.emitCompactCard(
-        card,
-        'completed',
-        compactionCardTitleText(card.before, after, this.contextMax > 0 ? this.contextMax : undefined, true),
-      );
-    })();
-  }
-
-  /** 已收口的自动压缩 id 记账（有界 16）：重连补档/迟到帧重放同一 end 时不得再补一张卡。 */
-  private markAutoCompactionSettled(compactionId: string): void {
-    this.settledAutoCompactions.add(compactionId);
-    if (this.settledAutoCompactions.size <= 16) return;
-    const oldest = this.settledAutoCompactions.values().next().value;
-    if (oldest !== undefined) this.settledAutoCompactions.delete(oldest);
-  }
-
-  /** 压缩卡的一帧（手动 / 自动共用；`tool.upsert` 按 id 原位更新）。 */
-  private emitCompactCard(card: { id: string; turnId: number }, status: ToolCallStatus, title: string): void {
-    this.toolCards.emitUpsert({ turnId: card.turnId, toolCallId: card.id, title, toolKind: 'compact', status });
-  }
-
-  /**
-   * 压缩后的**水位回流** —— 主动取一次会话投影，把上下文占用环刷到压缩后的真实值。
-   *
-   * 为什么必须显式做：follow 流的 `projections` 只在**快照**里给（服务端不实时推送
-   * 投影变化，见 session-controller/history.ts 的 `projectionMode`），压缩成功后若
-   * 不主动取，环会一直停在压缩前的读数（**用户会以为压缩没生效**）—— 其它引擎的
-   * 压缩面都有这一步（claude 用 `compact_boundary.post_tokens`、omp 用回执文本），
-   * conformance 的压缩面正是以「进度卡与水位回流」为契约。
-   *
-   * 取 `session/projections` 是**结构化**来源：不解析 `/compact` 的回执文案
-   * （那是把 UI 绑到引擎措辞上，措辞一变就静默失效）。失败一律静默 —— 环会在
-   * 下一回合的 usage chunk 自愈，不值得为一次读数让压缩报错。
-   *
-   * @returns 本次真读到的占用（压缩卡的「压缩后」读数）；读不到返回 undefined ——
-   *          调用方**不得**用压缩前值兜底冒充后值（契约 349）。
-   */
-  private async refreshContextPressure(): Promise<number | undefined> {
-    const conn = this.host.conn();
-    if (!conn) return undefined;
-    const call = await dshRpc(conn, SESSION_PROJECTIONS_ENDPOINT, sessionProjectionsArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
-    if (!call?.ok) return undefined;
-    const pressure = parseSessionProjections(call.value);
-    if (!pressure) return undefined;
-    const { used, size } = pressure;
-    // 与 follow 快照的 contextPressure 分支**同一条守卫**（全新/空计量天然不触发）。
-    if (used === undefined || used <= 0 || size === undefined || size <= 0) return undefined;
-    this.contextMax = size;
-    this.lastCallTotal = used;
-    this.emit({ type: 'usage.update', used, size });
-    return used;
-  }
-
-  /**
-   * 命令目录拉取（Typert Remote `commands/list(agentId)` → `commands.update`）。
-   *
-   * 口径（对齐 dsh 官方 `ui-commands` 的会话级目录）：
-   * - **失败保留旧目录**：链路/RPC 失败只审计、不广播空 —— 「拉不到」≠「没有命令」，
-   *   推空会把菜单里的引擎命令整片抹掉，且用户分不清是引擎没了还是插件没了；
-   * - **畸形载荷**（整包非数组）同样只审计不广播；条目级畸形丢弃并计数，其余照常下发；
-   * - **空清单是合法结果**，照常下发（引擎确实没注册命令）；
-   * - **epoch 守卫**：响应落地时若已换代（更晚的重拉 / 会话已销毁 / 换了 agent id）
-   *   即丢弃 —— 迟到帧不得覆盖新目录（官方 directory 的 epoch guard 同义）。
-   */
-  private async refreshCommands(): Promise<void> {
-    /** 本次拉取的代次（0 = 根本没发起）。只有当代才有资格放行 `commandsReady`。 */
-    let epoch = 0;
-    /** 本次拉取针对的会话 id —— 与 epoch **同判**：`ensureLive` 的换代窗口里 `sessionID`
-     *  已经改、`commandsEpoch` 还没 bump，此时旧代响应会走 `sessionID !== sid` 早退，
-     *  但 `epoch === commandsEpoch` 仍成立 → 必须同样不放行（对抗审核 nit 收口）。 */
-    let sid = '';
-    try {
-      if (this.disposed || !this.sessionID) return;
-      sid = this.sessionID;
-      try {
-        const conn = this.host.conn();
-        if (!conn) return; // 宿主未就绪：startInner / ensureLive 在就绪后必再拉一次
-        epoch = ++this.commandsEpoch;
-        const call = await dshRpc(conn, COMMANDS_LIST_ENDPOINT, commandsListArgs(sid), DSH_CONTROL_TIMEOUT_MS).catch(
-          (err): { ok: false; transport: string } => ({ ok: false, transport: err instanceof Error ? err.message : String(err) }),
-        );
-        if (epoch !== this.commandsEpoch || this.disposed || this.sessionID !== sid) return;
-        if (!call.ok) {
-          const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-          log.warn('dsh', 'commands/list failed — previous directory kept', { sessionId: sid, message });
-          compatAudit.record('dsh', 'rejected-method', 'commands/list', message);
-          return;
-        }
-        const parsed = parseCommandList(call.value);
-        if (!parsed.ok) {
-          log.warn('dsh', 'commands/list malformed — previous directory kept', { sessionId: sid, reason: parsed.reason });
-          compatAudit.record('dsh', 'parse-error', 'commands/list:value', parsed.reason);
-          return;
-        }
-        if (parsed.dropped) {
-          // 条目级畸形：如实记账（可能正是上游描述符字段改名 —— 静默丢弃会让命令凭空消失）。
-          compatAudit.record('dsh', 'parse-error', 'commands/list:item', `dropped ${parsed.dropped} malformed descriptor(s)`);
-          log.warn('dsh', 'commands/list dropped malformed descriptors', { sessionId: sid, dropped: parsed.dropped });
-        }
-        // 目录**落地**才换本端台账（失败/畸形路径都已 return，旧台账与旧目录同代保留
-        // —— 附件支持声明与菜单目录必须同源，不得一新一旧）。
-        this.commandRegistry = parsed.commands;
-        this.emit({ type: 'commands.update', commands: parsed.commands });
-        log.info('dsh', 'command registry fetched', { sessionId: sid, commands: parsed.commands.length });
-      } catch (err) {
-        // 本方法有多个 `void this.refreshCommands()` 触发点（信号/快照），异常逃逸即成
-        // unhandled rejection —— 一律归一为审计后再吞（命令目录是 best-effort 面，
-        // 不得反过来影响会话链路）。**可达出口**：`host.conn()` 自身抛错（宿主进程
-        // 切换期的竞态）不经过 `dshRpc`（它只把链路失败折成 `ok:false`），只会落到
-        // 这里；回归见 DshAdapter.command.test.ts 的「conn 抛错」用例。
-        const message = err instanceof Error ? err.message : String(err);
-        log.warn('dsh', 'commands/list threw', { sessionId: sid, message });
-        compatAudit.record('dsh', 'rejected-method', 'commands/list', message);
-      }
-    } finally {
-      // 放行条件（对抗审核 minor + nit 收口）：只认**未被作废**的那一代 —— 被
-      // `commands/change` 或换代超越的那次若也放行，闸门会在新目录落地前开闸，首条
-      // `/命令` 又回落文本投递。`sessionID === sid` 是与 epoch 同判的第二项：换代窗口里
-      // `sessionID` 已改而 epoch 未 bump，旧代响应会以 `sessionID !== sid` 早退，若只看
-      // epoch 就会误放行。`epoch === 0`（未就绪 / 已销毁：根本没发起）同样不放行 ——
-      // startInner / ensureLive / dispose 各有自己的出口，SessionManager 侧还有 1500ms 上限。
-      if (epoch !== 0 && epoch === this.commandsEpoch && this.sessionID === sid) this.markCommandsReady?.();
-    }
-  }
-
-  /**
-   * 插件配置变更的**一次性**提示（U3-a）。
-   *
-   * 触发：宿主级 `plugin-manager/changed`（管理器每次操作收尾都发）。
-   * 为什么文案是「新建会话」而不是「已生效」：dsh 的 preset 组合与插件拓扑对
-   * **已存在的 Agent 稳定**，新 Agent 才用新定义
-   * （`packages/preset/agent-preset/README.md`："A live Agent's composition stays
-   * stable; new Agents can use an updated definition"）—— 已开着的会话按旧拓扑运行，
-   * 新工具/新命令只有新会话才拿得到。
-   *
-   * 一次性：本会话一代只发一条（`pluginsChangeNoticed`），重复事件不再刷屏；
-   * 事件会落一条 system 公告（翻旧对话时它解释了「这个会话为什么没有新工具」，
-   * 属会话事实，不是瞬态点击回执 —— 契约 306 的保留面）。
-   *
-   * **投放时机**：由插件信号处理者裁定 —— 同一次信号里若 `checkPluginHealth` 刚投递了
-   * 「配了没生效」的失败公告，本条让位（一次信号最多一条公告）；让位只影响这一次，
-   * `pluginsChangeNoticed` 不动，**健康面无新料**的下一条信号仍会把它投出去
-   *（每条信号都带新失败集合时不成立，见插件信号处理者的边界注释）。
-   */
-  private noticePluginsChanged(): void {
-    if (this.disposed || this.pluginsChangeNoticed) return;
-    this.pluginsChangeNoticed = true;
-    this.emit({
-      type: 'system.notice',
-      turnId: -1,
-      text: L(
-        '插件配置已变更：已打开的会话沿用原插件组合，新工具/新命令要新建会话才生效。',
-        'Plugin configuration changed: this open session keeps its previous plugin composition — start a new session to pick up new tools or commands.',
-      ),
-    });
-  }
-
-  /**
-   * 插件加载失败**如实回声**（U3-b）—— 只读 `pluginManager/listBundles`，不猜。
-   *
-   * 判据（不靠字符串启发式）：`BundleInfo.enabled && error` = 用户**配了这个组合包、
-   * 它却没加载成功**（README.zh.md：「已选择但无法加载的组合包仍会出现在 listBundles
-   * 中，并携带 error；enabled 表示保存的选择，不代表加载成功」）。
-   *
-   * `not-bundle` 的归属（以 dsh 侧源码裁定，不按字面猜）：它是**被选中的名字没有组合包
-   * patch** 时的回声（packages/boot/plugin-manager/src/index.ts:277 「A dependency without
-   * a bundle patch is listed, as a `not-bundle` problem, only while it is selected」、
-   * :310 只有 `enabled` 才附 `{code:'not-bundle'}`）—— 即「用户配了、它起不来」，属本判据
-   * 的**应报**面，故 `enabled && not-bundle` 照报。同一码也会挂在**未选中**的官方按需目录
-   * 项上（:327 对 `offered !== undefined` 的条目无条件附诊断，此时 enabled=false）——那是
-   * 管理面诊断（「这条为什么启不了」），报成加载失败才是谎报，故按 `enabled` 剔除。
-   * **判据是 `enabled` 这一个字段，不是按错误码分类**。
-   *
-   * 能力缺失不是故障：宿主未挂 plugin-manager 服务时端点会以错误回执拒绝
-   *（minimal 等未启用 `tool-plugin-manager` 的 preset）—— 按 rejected-method
-   * 记审计（引擎兼容性诊断里可见），**不**给用户弹「插件坏了」的谎报。
-   *
-   * 去重按**失败集合签名**：同一组失败反复投递只报一次；换成另一组照常报（如实）。
-   * 迟到响应按代次作废（会话关闭/换代后不得再 emit）。
-   *
-   * @returns 本次是否**刚**投递了失败公告（true 仅当签名变化且非空）—— 唯一用途是让
-   * 插件信号处理者裁定「一次信号最多一条公告」：true = 别再加「配置已变更」。其余一切
-   * 出口（未就绪/端点不可用/载荷畸形/同一组失败/已恢复/异常）一律 false。
-   */
-  private async checkPluginHealth(): Promise<boolean> {
-    if (this.disposed || !this.sessionID) return false;
-    const sid = this.sessionID;
-    try {
-      const conn = this.host.conn();
-      if (!conn) return false; // 宿主未就绪：startInner 在就绪后必再跑一次
-      const epoch = ++this.pluginEpoch;
-      // listBundles 无参（Typert Remote `pluginManager/listBundles()`）。
-      const call = await dshRpc(conn, PLUGIN_BUNDLES_LIST_ENDPOINT, {}, DSH_CONTROL_TIMEOUT_MS).catch(
-        (err): { ok: false; transport: string } => ({ ok: false, transport: err instanceof Error ? err.message : String(err) }),
-      );
-      if (epoch !== this.pluginEpoch || this.disposed || this.sessionID !== sid) return false;
-      if (!call.ok) {
-        const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-        log.warn('dsh', 'pluginManager/listBundles unavailable — plugin load state not echoed', { sessionId: sid, message });
-        compatAudit.record('dsh', 'rejected-method', PLUGIN_BUNDLES_LIST_ENDPOINT, message);
-        return false;
-      }
-      const parsed = parseBundleList(call.value);
-      if (!parsed.ok) {
-        log.warn('dsh', 'pluginManager/listBundles malformed — load state not echoed', { sessionId: sid, reason: parsed.reason });
-        compatAudit.record('dsh', 'parse-error', `${PLUGIN_BUNDLES_LIST_ENDPOINT}:value`, parsed.reason);
-        return false;
-      }
-      const signature = parsed.failed
-        .map((b) => `${b.name}:${b.code}`)
-        .sort()
-        .join(',');
-      if (signature === this.reportedBundleFailures) return false; // 同一组失败：不重复投递
-      this.reportedBundleFailures = signature;
-      if (!signature) return false; // 已恢复（或确无失败）：不报「都好了」的噪声
-      const names = parsed.failed.map((b) => b.name).join('、');
-      this.emit({
-        type: 'system.notice',
-        turnId: -1,
-        text: L(
-          `插件加载失败：${names}。已在 dsh 配置里启用的插件未能生效，请检查该插件的说明或 dsh 的输出。`,
-          `Plugin failed to load: ${names}. The plugin enabled in your dsh configuration did not take effect — check the plugin's notes or the dsh output.`,
-        ),
-      });
-      log.warn('dsh', 'configured plugin bundles failed to load', { sessionId: sid, failed: signature });
-      // 诊断面板留痕：这是一次「已配置能力未生效」，与 rejected-method 同族（用户侧
-      // 已由上面的公告如实告知，这里只为维护者区分「插件没加载」与「协议漂移」）。
-      compatAudit.record('dsh', 'rejected-method', `plugin-load-failed:${signature}`, signature);
-      return true;
-    } catch (err) {
-      // 本方法有多个触发点（startInner / 插件信号），异常逃逸即 unhandled rejection
-      // —— 归一为审计（加载状态回声是 best-effort 面，不得影响会话链路）。
-      const message = err instanceof Error ? err.message : String(err);
-      log.warn('dsh', 'pluginManager/listBundles threw', { sessionId: sid, message });
-      compatAudit.record('dsh', 'rejected-method', PLUGIN_BUNDLES_LIST_ENDPOINT, message);
-      return false;
-    }
-  }
-
-  /**
-   * 引擎命令回合 —— 斜杠菜单里引擎注册表来的命令（`kind='builtin'`）经此派发
-   * `commands/execute`（SessionManager 发送侧路由按 `EngineAdapter.command` 能力面
-   * 选中本方法，见 slashService.routeSlashPrompt）。
-   *
-   * 与 `/goal`、`/compact`、`/plan` **共用 `runSlashCommand` 的同一条 RPC 与错误口径**：
-   * 链路失败 / 未注册 / 引擎拒绝三类都如实上抛，绝不假装成功。
-   *
-   * @param name 命令名（不含前导 `/`；调用方已按注册表描述符的权威拼写归一）。
-   * @param args 命令后的自由文本。
-   * @param attachments 本地附件路径：图片按 wire 的 `submittedAttachments` 内联
-   *   （`{type:'image'} & EncodedImageAttachment`，与 prompt 的 image part 同形）；
-   *   非图片按 `[附件] <路径>` 追加到命令行尾部（与 buildContent 同口径 —— dsh 的
-   *   `{type:'file'}` 需要服务端 staged receipt，本端无该通道，不伪造 receiptId）。
-   *   **闸门只对「可内联的图片」生效**：该命令未声明 `input.attachments` 时，
-   *   带图在派发前就地拒绝；纯非图片附件（PDF 等走 `[附件] <路径>` 文本追加、
-   *   根本不进 `submittedAttachments`）照常派发 —— 引擎侧的 `input.attachments`
-   *   判据看的正是 wire 提交的附件，文本追加不在其内，本端不得比引擎更严（见下）。
-   */
+  /** 引擎注册表斜杠命令派发（委托 `DshCommandsPlugins`）。 */
   async command(name: string, args: string, attachments?: string[]): Promise<void> {
-    const bare = name.replace(/^\//, '');
-    // `/compact` 是引擎的一等压缩命令：从斜杠菜单/手输走的是这里（不是「点压缩」的
-    // `compact()`），不特判就只有一条回执公告、没有卡 —— 与按钮路径的卡面分叉。
-    // 只收口**无参无附件**的形态：带参数由引擎按 usage 拒绝（本端不替它吞掉），
-    // 附件本就会被下面的准入闸门拒（compact 未声明 input.attachments）。
-    if (bare.trim().toLowerCase() === 'compact' && args.trim() === '' && (attachments?.length ?? 0) === 0) {
-      await this.compact();
-      return;
-    }
-    // 附件分流与闸门共用**同一次**读盘结果：`submitted` 进 wire、`pathNotes` 进命令行
-    // 文本——分流口径只算一遍，避免闸门判据与实际上送内容各读各的（读两次还可能
-    // 出现「闸门放行、上送为空」的错位）。
-    const submitted: Array<Record<string, unknown>> = [];
-    const pathNotes: string[] = [];
-    for (const path of attachments ?? []) {
-      const img = readInlineImage(path);
-      if (img) submitted.push({ type: 'image', mediaType: img.mediaType, data: img.data, name: basename(path) });
-      else pathNotes.push(path);
-    }
-    if (submitted.length) {
-      // 附件准入闸门（U1 收口）：引擎协议把附件准入放在 executor（`commands.execute`
-      // 里 `input.attachments !== true` 即结算成 `/<name> does not accept attachments`），
-      // 本端若把声明丢掉，就会白读一遍图、白发一次 RPC 才知道被拒。注册表里有该条目
-      // 且未声明 → 就地如实报错（**同一条判据、同一句口径**，不另造文案）。
-      // 注册表里**没有**该条目 = 本端无从判断（未拉取/条目刚被插件撤销），此时不猜、
-      // 放行给引擎仲裁 —— 引擎的拒绝文案同样会如实上抛。
-      //
-      // **闸门只看 `submitted`（可内联图片），不看 `attachments?.length`**（U1T-3 收口）：
-      // 引擎的准入判据是 **wire 提交的附件**（`submittedAttachments`），非图片走
-      // `[附件] <路径>` 文本追加、压根不提交，引擎不会因此拒。按 `attachments?.length`
-      // 一刀切会把「给 /feedback 附一份 PDF 路径」也拒掉，比引擎口径更严 —— 用户看到
-      // 的拒绝在引擎里本不会发生（本端自造的假拒绝）。
-      const entry = this.commandRegistry.find((c) => c.name.replace(/^\//, '').trim().toLowerCase() === bare.toLowerCase());
-      if (entry && entry.attachments !== true) {
-        throw new Error(
-          L(`dsh 命令 /${bare} 不接受附件（该命令未声明 input.attachments）`, `dsh command /${bare} does not accept attachments`),
-        );
-      }
-    }
-    const line = `/${bare}${args ? ` ${args}` : ''}`;
-    const full = pathNotes.length ? [line, ...pathNotes.map((p) => `[附件] ${p}`)].join('\n') : line;
-    // receipt：本方法派发的命令**只靠回执表达结果**（无 GoalBar/压缩卡那样的结构化
-    // 回传面），成功回执文本经 system.notice 如实投影 —— 否则 /feedback 这类命令
-    // 表现为「点了没反应」（见 protocol.ts 静默表注释：command/run|command/done
-    // 继续静默的依据正是这里把回执接了出来）。
-    await this.runSlashCommand(full, `/${bare}`, { attachments: submitted, receipt: true });
+    return this.commandsPlugins.command(name, args, attachments);
   }
 
-  /**
-   * 发一条斜杠命令并解析回执（`/goal`、`/compact`、`/plan` 共用；失败按 compatAudit
-   * 记账，与 `assertPermissionPreset` 同口径）。
-   * @param line 完整命令行（含前导 `/`）。
-   * @param label 记账与报错用的命令名（如 `/goal`）。
-   * @param opts.timeoutMs 该命令的合理时限（缺省 = 控制面超时）。
-   * @param opts.notFound 未注册时的文案（缺省 = 通用「未注册」；压缩要说明 preset 差异）。
-   * @param opts.attachments 随命令提交的附件（图片内联块；缺省 `[]`）。
-   * @param opts.receipt 成功回执文本是否经 `system.notice` 投影（缺省 false）。
-   *   `/goal`、`/compact`、`/plan` 有各自的一等状态面（GoalBar / 压缩卡 / 模式芯片）
-   *   且其回执是「用户刚点的那一下」的瞬态确认（契约 306），故不投影；只有注册表
-   *   命令（`command()`）没有别的结果表达面，才需要这条公告。
-   * @returns 引擎的成功回执原文（已 trim；空串 = 引擎没给文本）。`/compact` 用它
-   *   区分「真的压了」与「无可压缩历史」的 noop 回执（压缩卡不得把 noop 冒认成功）。
-   */
-  private async runSlashCommand(
+  /** 斜杠命令统一执行器（委托 `DshCommandsPlugins`）。 */
+  private runSlashCommand(
     line: string,
     label: string,
     opts: { timeoutMs?: number; notFound?: string; attachments?: Array<Record<string, unknown>>; receipt?: boolean } = {},
   ): Promise<string> {
-    const conn = this.host.conn();
-    if (!conn) throw new Error(L('dsh 宿主未就绪', 'dsh host is not ready'));
-    const call = await dshRpc(
-      conn,
-      COMMANDS_EXECUTE_ENDPOINT,
-      commandsExecuteArgs(this.sessionID, line, opts.attachments ?? []),
-      opts.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS,
-    );
-    if (!call.ok) {
-      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      compatAudit.record('dsh', 'rejected-method', `commands/execute(${label})`, message);
-      throw new Error(message);
-    }
-    const exec = parseCommandExecution(call.value);
-    if (!exec.matched) {
-      // 未注册（未知名/非命令行 → ok:true 且**无** result）：本程序固定提供的命令面
-      // 与引擎实际注册面不一致时走这里，必须显性化而非静默。
-      compatAudit.record('dsh', 'rejected-method', `commands/execute(${label})`, 'command not registered');
-      throw new Error(opts.notFound ?? L(`dsh 未注册 ${label} 命令`, `dsh has no ${label} command registered`));
-    }
-    if (!exec.ok) {
-      // 引擎拒绝（如 /goal blocked 时不允许 resume、/compact 时 agent 非空闲）：
-      // 文案是引擎给的且人类可读，原样上抛给 UI。
-      throw new Error(exec.text || L(`${label} 被引擎拒绝`, `${label} was refused by the engine`));
-    }
-    // 成功回执（引擎给的是人类可读文案，原样投影，不做二次措辞；引擎没给文本
-    // 就不发空公告 —— 「没有回执」与「回执为空」都不是失败）。
-    const receipt = (exec.text ?? '').trim();
-    if (opts.receipt && receipt) {
-      this.emit({ type: 'system.notice', turnId: -1, text: receipt });
-    }
-    return receipt;
+    return this.commandsPlugins.runSlashCommand(line, label, opts);
   }
 
   /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。 */
@@ -3822,16 +2254,6 @@ const DSH_CONTROL_TIMEOUT_MS = 15_000;
  *  在实测里相邻到达（同一 agent 循环），1.5s 足够覆盖事件流抖动；超时按 unknown
  *  返回（不猜「已消费」）。 */
 const DSH_STEER_SPLICE_WAIT_MS = 1_500;
-/** `/compact` 是**阻塞式**长命令（RPC 返回即压缩结束）：大历史的一次 summarize
- *  调用可能数分钟，故与控制面超时分开（15s 会必然误判为失败）。 */
-const DSH_COMPACT_TIMEOUT_MS = 600_000;
-/** `command-compact` 的 **noop 成功回执**（引擎源码逐字：`result === null` 时回它）。
- *  语义是「引擎执行了、但没有可压缩历史」—— 不是成功压缩，卡面必须收 canceled
- *  （「未发生压缩」），不得拿它当作「已压缩上下文」（契约 349 不冒认成功）。 */
-const DSH_COMPACT_NOOP_RECEIPT = 'No compactable history yet.';
-/** `command-compact` 的**取消回执**（`Compaction cancelled.`，`kind:'error'`）。
- *  引擎侧主动中止不是故障：收灰卡、不上抛（与 omp cancelled 同口径）。 */
-const DSH_COMPACT_CANCELLED_RECEIPT = 'Compaction cancelled.';
 
 /** 目标全文相对已显示前缀的新增后缀；目标不是前缀（对不上）时返回 ''。 */
 function suffixOf(full: string, shown: string): string {
@@ -3868,20 +2290,4 @@ function isSubagentToolName(name: string): boolean {
 /** 非空字符串取值（空串与缺省同义 —— 空标题/空任务书都不该建键）。 */
 function strOf(v: unknown): string | undefined {
   return typeof v === 'string' && v ? v : undefined;
-}
-
-/** tool/result 卡内容：正文 + 工具自报 meta（presentationMeta，可选面）里的
- *  exitCode/total。 */
-function errMsg(err: unknown): string {
-  if (!(err instanceof Error)) return String(err);
-  // undici 网络层错误只报 "fetch failed"，真实原因藏在 err.cause — 逐层展开。
-  const parts: string[] = [];
-  let cur: unknown = err;
-  const seen = new Set<unknown>();
-  while (cur instanceof Error && !seen.has(cur)) {
-    seen.add(cur);
-    if (cur.message) parts.push(cur.message);
-    cur = cur.cause;
-  }
-  return parts.join(' ← ') || err.message;
 }

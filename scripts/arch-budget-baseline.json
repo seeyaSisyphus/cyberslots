@@ -50,16 +50,6 @@
       "statements": 2018,
       "bytes": 187502
     },
-    "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 664,
-      "statements": 1664,
-      "bytes": 221665
-    },
-    "src/main/engine/dsh/protocol.ts": {
-      "branches": 492,
-      "statements": 797,
-      "bytes": 117646
-    },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 705,
       "statements": 1670,
@@ -7656,6 +7646,70 @@
         "branches": 238,
         "statements": 738,
         "bytes": 94442
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 664,
+        "statements": 1664,
+        "bytes": 221665
+      },
+      "to": {
+        "branches": 376,
+        "statements": 992,
+        "bytes": 121929
+      },
+      "reason": "实测下降：branches 664→376, statements 1664→992, bytes 221665→121929"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 376,
+        "statements": 992,
+        "bytes": 121929
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/dsh/protocol.ts",
+      "action": "lower",
+      "from": {
+        "branches": 492,
+        "statements": 797,
+        "bytes": 117646
+      },
+      "to": {
+        "branches": 150,
+        "statements": 302,
+        "bytes": 41313
+      },
+      "reason": "实测下降：branches 492→150, statements 797→302, bytes 117646→41313"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/dsh/protocol.ts",
+      "action": "prune",
+      "from": {
+        "branches": 150,
+        "statements": 302,
+        "bytes": 41313
       },
       "to": {
         "branches": 0,
