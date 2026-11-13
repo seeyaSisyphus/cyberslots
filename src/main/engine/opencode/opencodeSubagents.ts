@@ -1,0 +1,545 @@
+/**
+ * opencodeSubagents — opencode 子会话实时订阅、过程流归并、子代理自耗用量与卡面结算。
+ *
+ * 从 `OpencodeAdapter` 抽出的独立子代理运行时：持有子会话台账（`childSessions` /
+ * `childUnsubs`）、后台任务卡台账（`bgTaskCards`）、跨终态存活的自报模型与累计用量
+ * （`childModels` / `childUsage`），以及 v2 子会话 SSE 投影与 synthetic 终态结算。
+ */
+
+import type { ToolCallContent, ToolCallStatus } from '@shared/types';
+import type { EngineEventSink } from '../EngineAdapter';
+import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
+import { ThinkSplitter } from '../thinkSplitter';
+import { buildToolCard, buildToolContent, type ToolCardOpts } from '../toolCard';
+import { addBreakdown, bucketsToBreakdown, type UsageBreakdown } from '../turnUsage';
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
+import {
+  SUBAGENT_TOOL,
+  firstString,
+  mapToolKind,
+  stripSubagentEnvelope,
+  tokensOf,
+  toolResultText,
+} from './opencodeFrames';
+
+type Json = Record<string, unknown>;
+
+export interface ChildSubagentView {
+  toolCallId: string;
+  splitter: ThinkSplitter;
+  stream: SubagentStream;
+  model?: string;
+  agentType?: string;
+  lastUsage?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  sawStepUsage?: boolean;
+  stepStartMs?: number;
+}
+
+export interface BgTaskCardEntry {
+  desc: string | undefined;
+  childId: string | undefined;
+  turnId: number;
+  settled: boolean;
+}
+
+export interface OpencodeSubagentsHost {
+  getDirectory: () => string;
+  getSessionId: () => string;
+  getTurnId: () => number;
+  getTurnStartedAt: () => number;
+  isDisposed: () => boolean;
+  subscribeHub: OpencodeEventHub['subscribe'];
+  emit: EngineEventSink;
+  emitToolSingle: (frame: {
+    turnId: number;
+    toolCallId: string;
+    title?: string;
+    toolName?: string;
+    toolKind?: string;
+    status: ToolCallStatus;
+    content?: ToolCallContent;
+  }) => void;
+  registerBg: (id: string, opts: { title?: string }) => void;
+  settleBg: (opts: { key: string; title?: string; onUnderflow: 'ignore' }) => void;
+  addTurnUsage: (raw: { input: number; cacheRead: number; cacheWrite: number; output: number }, opts: { calls: number; model?: string }) => void;
+  addBackgroundUsage: (raw: { input: number; cacheRead: number; cacheWrite: number; output: number }, opts: { calls: number; model?: string }) => void;
+  addBackgroundDurationMs: (ms: number) => void;
+  markStepUsage: () => void;
+  onChildPermissionAsked: (childSessionId: string, d: Json) => void;
+  onChildFormEvent: (childSessionId: string, type: 'form.created' | 'form.replied' | 'form.cancelled', d: Json) => void;
+  toolCardOpts: ToolCardOpts;
+}
+
+export class OpencodeSubagents {
+  readonly childSessions = new Map<string, ChildSubagentView>();
+  readonly childUnsubs = new Map<string, () => void>();
+  readonly openedChildCards = new Set<string>();
+  readonly childCardTurn = new Map<string, number>();
+  readonly bgTaskCards = new Map<string, BgTaskCardEntry>();
+  /** 跨 releaseChild 存活（父卡终态帧常晚到）。 */
+  readonly childModels = new Map<string, string>();
+  readonly childUsage = new Map<string, { b: UsageBreakdown; calls: number; model?: string }>();
+  /** 子会话 parentID 待用锚点（`session.created` announce）。 */
+  readonly pendingChildIds = new Map<string, string>();
+
+  constructor(private readonly host: OpencodeSubagentsHost) {}
+
+  /** 登记一张刚开出的父任务卡（幂等；返回是否本次首开）。 */
+  markOpened(callId: string, turnId: number): boolean {
+    if (this.openedChildCards.has(callId)) return false;
+    this.openedChildCards.add(callId);
+    this.childCardTurn.set(callId, turnId);
+    return true;
+  }
+
+  /** 子会话订阅（幂等）。 */
+  subscribeChild(childSessionId: string, toolCallId: string, agentType?: string): void {
+    if (this.childSessions.has(childSessionId)) return;
+    const view: ChildSubagentView = {
+      toolCallId,
+      splitter: new ThinkSplitter(),
+      stream: new SubagentStream({ emit: (frame) => this.emitChildProgress(toolCallId, frame) }),
+      agentType,
+    };
+    this.childSessions.set(childSessionId, view);
+    this.pendingChildIds.delete(childSessionId);
+    this.childUnsubs.set(
+      childSessionId,
+      this.host.subscribeHub(this.host.getDirectory(), childSessionId, (evt) => this.onChildSse(childSessionId, view, evt)),
+    );
+    log.info('engine.opencode', 'subscribed child session for subagent transcript', { childSessionId, toolCallId });
+  }
+
+  /** 子会话收摊唯一出口：冲刷尾段 → 退订 → 摘账 → 必要时收后台卡。幂等。 */
+  releaseChild(childId: string, opts?: { flushTail?: boolean }): void {
+    const view = this.childSessions.get(childId);
+    if (!view) {
+      this.childUnsubs.get(childId)?.();
+      this.childUnsubs.delete(childId);
+      return;
+    }
+    if (opts?.flushTail !== false) {
+      for (const seg of view.splitter.flush()) {
+        this.pushChildSeg(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
+      }
+      view.stream.flushIfDirty();
+    }
+    view.stream.cancel();
+    this.childUnsubs.get(childId)?.();
+    this.childUnsubs.delete(childId);
+    this.childSessions.delete(childId);
+    if (!this.host.isDisposed()) {
+      const meta = this.bgTaskCards.get(view.toolCallId);
+      if (meta && !meta.settled) {
+        meta.settled = true;
+        this.host.settleBg({ key: view.toolCallId, title: meta.desc, onUnderflow: 'ignore' });
+        const subagentMeta = this.subagentMetaFor(view.toolCallId, childId);
+        this.host.emitToolSingle({
+          turnId: meta.turnId,
+          toolCallId: view.toolCallId,
+          title: meta.desc?.trim() || SUBAGENT_TOOL,
+          toolName: SUBAGENT_TOOL,
+          toolKind: 'task',
+          status: 'completed',
+          content: buildToolContent({
+            text: L('子代理已结束（结果随后自动汇报）', 'Subagent finished (result follows)'),
+            ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
+          }),
+        });
+      }
+    }
+  }
+
+  /** 子会话 SSE 事件 → 父卡过程流 / 子代理用量 / 权限与表单转发。 */
+  onChildSse(childSessionId: string, view: ChildSubagentView, evt: OpencodeSseEvent): void {
+    if (this.childSessions.get(childSessionId) !== view) return;
+    const d = (evt.data ?? {}) as Json;
+    switch (evt.type) {
+      case 'session.text.delta': {
+        const delta = String(d.delta ?? '');
+        if (!delta) return;
+        for (const seg of view.splitter.push(delta)) {
+          this.pushChildSeg(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
+        }
+        return;
+      }
+      case 'session.reasoning.delta': {
+        const delta = String(d.delta ?? '');
+        if (delta) this.pushChildSeg(view, 'think', delta);
+        return;
+      }
+      case 'session.tool.input.started': {
+        const callId = String(d.id ?? '');
+        if (!callId) return;
+        const name = String(d.name ?? 'tool');
+        view.stream.pushToolCall({ toolCallId: callId, text: name, toolKind: mapToolKind(name) });
+        return;
+      }
+      case 'session.tool.called': {
+        const callId = String(d.id ?? '');
+        if (!callId) return;
+        const input = (d.input ?? {}) as Json;
+        if (!view.stream.patchTool(callId, {})) {
+          view.stream.pushToolCall({ toolCallId: callId, text: firstString(d.name) ?? 'tool', input: JSON.stringify(input) });
+        }
+        return;
+      }
+      case 'session.tool.success':
+      case 'session.tool.failed': {
+        const callId = String(d.id ?? '');
+        if (!callId) return;
+        const ok = evt.type === 'session.tool.success';
+        const out = toolResultText(d);
+        if (!view.stream.patchTool(callId, { output: out, ok })) {
+          view.stream.pushToolCall({ toolCallId: callId, text: firstString(d.name) ?? 'tool' });
+          view.stream.patchTool(callId, { output: out, ok });
+        }
+        return;
+      }
+      case 'session.model.selected': {
+        const m = d.model as Json | undefined;
+        const pid = firstString(m?.providerID);
+        const mid = firstString(m?.modelID, m?.id);
+        if (pid && mid) {
+          view.model = `${pid}/${mid}`;
+          this.childModels.set(childSessionId, view.model);
+          this.rememberChildModel(view.toolCallId, view.model);
+        }
+        return;
+      }
+      case 'session.step.ended': {
+        this.addChildStepUsage(view, d);
+        return;
+      }
+      case 'session.usage.updated': {
+        this.addChildCumulativeUsage(view, d, childSessionId);
+        return;
+      }
+      case 'session.execution.succeeded':
+      case 'session.execution.failed':
+      case 'session.execution.interrupted':
+      case 'session.idle': {
+        this.releaseChild(childSessionId);
+        return;
+      }
+      case 'session.created': {
+        const agent = firstString(d.agent);
+        if (agent) view.agentType = agent;
+        return;
+      }
+      case 'permission.asked': {
+        this.host.onChildPermissionAsked(childSessionId, d);
+        return;
+      }
+      case 'form.created':
+      case 'form.replied':
+      case 'form.cancelled': {
+        this.host.onChildFormEvent(childSessionId, evt.type, d);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /** 父流 `session.created`：登记子会话模型并绑定首个未绑定后台任务卡（已开订阅补发模型徽标）。 */
+  onSessionCreated(d: Json): void {
+    const childId = String(d.sessionID ?? '');
+    const parentId = String(d.parentID ?? '');
+    const cm = d.model as Json | undefined;
+    const cpid = firstString(cm?.providerID);
+    const cmid = firstString(cm?.modelID, cm?.id);
+    if (cpid && cmid) this.childModels.set(childId, `${cpid}/${cmid}`);
+    if (childId && parentId && parentId === this.host.getSessionId()) {
+      this.pendingChildIds.set(childId, firstString(d.agent) ?? '');
+      const existingView = this.childSessions.get(childId);
+      for (const [callId, meta] of this.bgTaskCards) {
+        if (!meta.childId) {
+          meta.childId = childId;
+          this.subscribeChild(childId, callId, firstString(d.agent));
+          break;
+        }
+      }
+      if (existingView) this.emitChildMeta(existingView.toolCallId, childId);
+    }
+  }
+
+  /** `session.tool.called` 的后台子代理派发回执卡；命中 background=true 并已 emit 返回 true。 */
+  emitBackgroundReceiptIfNeeded(
+    callId: string,
+    turnId: number,
+    name: string,
+    input: Json,
+    content: ToolCallContent | undefined,
+  ): boolean {
+    if (input.background !== true) return false;
+    if (this.bgTaskCards.get(callId)?.settled) return true;
+    const desc = firstString(input.description);
+    const childId = this.childIdFor(callId);
+    this.host.registerBg(callId, { title: desc });
+    this.bgTaskCards.set(callId, { desc, childId, turnId, settled: false });
+    const receipt = buildToolCard(
+      {
+        turnId,
+        toolCallId: callId,
+        title: desc?.trim() || name,
+        toolName: name,
+        toolKind: 'task',
+        status: 'in_progress',
+        content: {
+          ...(content ?? {}),
+          receipt: true,
+          background: true,
+          text: desc
+            ? L(`已在后台运行，完成后自动汇报 — ${desc}`, `Running in background; will report back when done — ${desc}`)
+            : L('已在后台运行，完成后自动汇报', 'Running in background; will report back when done'),
+        },
+      },
+      this.host.toolCardOpts,
+    );
+    if (receipt) this.host.emit(receipt);
+    return true;
+  }
+
+  /** `session.tool.success|failed`（name === subagent）：落终态卡并释放前台订阅 / 结算后台台账。 */
+  settleToolSubagent(
+    callId: string,
+    turnId: number,
+    name: string,
+    d: Json,
+    output: string,
+    failed: boolean,
+    fallbackTitle?: string,
+  ): void {
+    const meta = (d.metadata ?? {}) as Json;
+    const bgMeta = this.bgTaskCards.get(callId);
+    if (bgMeta?.settled) return;
+    const childId = firstString(meta.sessionID, meta.sessionId) ?? bgMeta?.childId;
+    const status = String(meta.status ?? (failed ? 'failed' : 'completed'));
+    const st: ToolCallStatus =
+      status === 'running' || status === 'in_progress'
+        ? 'in_progress'
+        : status === 'failed' || status === 'error'
+          ? 'failed'
+          : status === 'canceled' || status === 'cancelled'
+            ? 'canceled'
+            : 'completed';
+    const resultText = stripSubagentEnvelope(output);
+    const subagentMeta = this.subagentMetaFor(callId, childId);
+    const content: ToolCallContent = {
+      text: resultText || output,
+      ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
+    };
+    const card = buildToolCard(
+      {
+        turnId: bgMeta?.turnId ?? turnId,
+        toolCallId: callId,
+        title: bgMeta?.desc?.trim() || fallbackTitle || name,
+        toolKind: 'task',
+        toolName: name,
+        status: st,
+        content,
+      },
+      this.host.toolCardOpts,
+    );
+    if (card) this.host.emit(card);
+    if (childId && !bgMeta) {
+      for (const [cid, view] of this.childSessions) {
+        if (view.toolCallId === callId || cid === childId) this.releaseChild(cid);
+      }
+    }
+    if (bgMeta && st !== 'in_progress') {
+      bgMeta.settled = true;
+      this.host.settleBg({ key: callId, title: bgMeta.desc, onUnderflow: 'ignore' });
+    }
+  }
+
+  /** 子会话 id 查找：已在订阅台账 → `session.created` announce 的待用锚点。 */
+  childIdFor(callId: string): string | undefined {
+    for (const [childId, view] of this.childSessions) {
+      if (view.toolCallId === callId) return childId;
+    }
+    for (const [childId] of this.pendingChildIds) return childId;
+    return undefined;
+  }
+
+  /** 子代理终态的合成消息收账（`<subagent sessionID="…" state="…">`）。 */
+  settleBackgroundOnSynthetic(d: Json): void {
+    const text = String(d.text ?? '');
+    const m = /<subagent sessionID="([^"]+)"[^>]*state="([^"]+)"/.exec(text);
+    if (!m) return;
+    const childId = m[1]!;
+    const state = m[2]!;
+    for (const [callId, meta] of this.bgTaskCards) {
+      if (meta.settled || meta.childId !== childId) continue;
+      meta.settled = true;
+      this.host.settleBg({ key: callId, title: meta.desc, onUnderflow: 'ignore' });
+      const subagentMeta = this.subagentMetaFor(callId, childId);
+      this.host.emitToolSingle({
+        turnId: meta.turnId,
+        toolCallId: callId,
+        title: meta.desc?.trim() || SUBAGENT_TOOL,
+        toolKind: 'task',
+        toolName: SUBAGENT_TOOL,
+        status: state === 'completed' ? 'completed' : state === 'error' ? 'failed' : 'canceled',
+        content: buildToolContent({
+          text: stripSubagentEnvelope(text) || text,
+          ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
+        }),
+      });
+      return;
+    }
+  }
+
+  /** 子代理元数据（model/stats）单帧下发。 */
+  emitChildMeta(toolCallId: string, childId: string | undefined): void {
+    if (this.host.isDisposed() || !childId) return;
+    if (!this.openedChildCards.has(toolCallId) && !this.bgTaskCards.has(toolCallId)) return;
+    const meta = this.subagentMetaFor(toolCallId, childId);
+    if (!Object.keys(meta).length) return;
+    const card = buildToolCard(
+      {
+        turnId: this.bgTaskCards.get(toolCallId)?.turnId ?? this.childCardTurn.get(toolCallId) ?? this.host.getTurnId(),
+        toolCallId,
+        content: buildToolContent({ subagent: meta }),
+      },
+      this.host.toolCardOpts,
+    );
+    if (card) this.host.emit(card);
+  }
+
+  /** 构造子代理卡 `content.subagent` 元数据（模型 + 自耗总 tokens）。 */
+  subagentMetaFor(callId: string, childId: string | undefined): NonNullable<ToolCallContent['subagent']> {
+    const rec = this.childUsage.get(callId);
+    const model = rec?.model ?? (childId ? this.childModels.get(childId) : undefined);
+    const cu = rec && rec.calls > 0 ? rec : undefined;
+    return {
+      ...(model ? { model, modelSource: 'engine' as const } : {}),
+      ...(cu ? { stats: { totalTokens: cu.b.inputTokens + cu.b.outputTokens } } : {}),
+    };
+  }
+
+  /** serve 进程退出：把全部在途后台子代理卡以 canceled 收尾。 */
+  interruptBackgroundOnExit(): void {
+    for (const [callId, meta] of [...this.bgTaskCards]) {
+      this.bgTaskCards.delete(callId);
+      if (meta.settled) continue;
+      this.host.emitToolSingle({
+        turnId: meta.turnId,
+        toolCallId: callId,
+        status: 'canceled',
+        content: buildToolContent({
+          receipt: false,
+          background: false,
+          text: L('后台任务随引擎进程停止而中断', 'Background task interrupted: the engine process stopped'),
+        }),
+      });
+    }
+  }
+
+  /** 销毁全部子会话订阅与台账。 */
+  disposeAll(): void {
+    for (const childId of [...this.childSessions.keys()]) this.releaseChild(childId, { flushTail: false });
+    for (const unsub of this.childUnsubs.values()) unsub();
+    this.childUnsubs.clear();
+    this.childSessions.clear();
+    this.openedChildCards.clear();
+    this.childCardTurn.clear();
+    this.bgTaskCards.clear();
+    this.childModels.clear();
+    this.childUsage.clear();
+    this.pendingChildIds.clear();
+  }
+
+  private addChildStepUsage(view: ChildSubagentView, d: Json): void {
+    const t = tokensOf((d.tokens ?? {}) as Json);
+    const raw = { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning };
+    if (raw.input || raw.cacheRead || raw.cacheWrite || raw.output) {
+      view.sawStepUsage = true;
+      const now = Date.now();
+      let stepDuration = 0;
+      if (view.stepStartMs) {
+        stepDuration = now - view.stepStartMs;
+        if (stepDuration > 0) {
+          this.host.emit({
+            type: 'usage.subagent-duration',
+            turnId: this.host.getTurnId(),
+            durationMs: stepDuration,
+          });
+        }
+      }
+      view.stepStartMs = now;
+      this.bookChildUsage(view, raw, stepDuration);
+      void d.cost;
+      return;
+    }
+    this.bookChildUsage(view, raw);
+    void d.cost;
+  }
+
+  private bookChildUsage(
+    view: ChildSubagentView,
+    raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
+    stepDurationMs = 0,
+  ): void {
+    if (this.host.getTurnStartedAt()) {
+      this.host.addTurnUsage(raw, { calls: 1, model: view.model });
+      this.host.markStepUsage();
+    } else {
+      this.host.addBackgroundUsage(raw, { calls: 1, model: view.model });
+      if (stepDurationMs > 0) this.host.addBackgroundDurationMs(stepDurationMs);
+      log.info('engine.opencode', 'child usage carried past turn end (will be flushed to ledger)', {
+        toolCallId: view.toolCallId,
+      });
+    }
+    const b = bucketsToBreakdown(raw);
+    const cur = this.childUsage.get(view.toolCallId) ?? {
+      b: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      calls: 0,
+    };
+    this.childUsage.set(view.toolCallId, {
+      b: addBreakdown(cur.b, b),
+      calls: cur.calls + 1,
+      model: cur.model ?? view.model,
+    });
+  }
+
+  private rememberChildModel(toolCallId: string, model: string | undefined): void {
+    if (!model) return;
+    const cur = this.childUsage.get(toolCallId) ?? {
+      b: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      calls: 0,
+    };
+    this.childUsage.set(toolCallId, { ...cur, model });
+  }
+
+  private addChildCumulativeUsage(view: ChildSubagentView, d: Json, _childSessionId: string): void {
+    const t = tokensOf((d.tokens ?? {}) as Json);
+    const prev = view.lastUsage;
+    view.lastUsage = { input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite };
+    if (!prev || view.sawStepUsage) return;
+    const di = Math.max(0, t.input - prev.input);
+    const dout = Math.max(0, t.output - prev.output);
+    const dr = Math.max(0, t.cacheRead - prev.cacheRead);
+    const dw = Math.max(0, t.cacheWrite - prev.cacheWrite);
+    if (di || dout || dr || dw) {
+      this.bookChildUsage(view, { input: di, cacheRead: dr, cacheWrite: dw, output: dout });
+    }
+  }
+
+  private pushChildSeg(view: ChildSubagentView, kind: 'text' | 'think', text: string): void {
+    const line = text.split(/\r?\n/).filter((l) => l.trim()).pop();
+    if (line) view.stream.setLine(line.trim().slice(0, 160));
+    view.stream.pushText(text, { line: false, kind });
+  }
+
+  private emitChildProgress(toolCallId: string, frame: SubagentProgressFrame): void {
+    const updated = buildToolCard(
+      { turnId: this.host.getTurnId(), toolCallId, content: buildToolContent({ progress: frame }) },
+      this.host.toolCardOpts,
+    );
+    if (updated) this.host.emit(updated);
+  }
+}

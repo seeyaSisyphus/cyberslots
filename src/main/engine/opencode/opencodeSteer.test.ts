@@ -1,0 +1,91 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { EngineEvent } from '@shared/types';
+import { OpencodeSteerController } from './opencodeSteer';
+
+function makeHarness(opts: {
+  activeTurn?: boolean;
+  api?: (path: string, init?: { method?: string; body?: string }, timeoutMs?: number) => Promise<{ ok: boolean; status: number; json: unknown }>;
+} = {}) {
+  const events: EngineEvent[] = [];
+  const apiCalls: Array<{ path: string; init?: { method?: string; body?: string } }> = [];
+  const steer = new OpencodeSteerController({
+    getSessionId: () => 'sess_1',
+    getTurnId: () => 4,
+    hasActiveTurn: () => opts.activeTurn ?? true,
+    ensureLive: async () => undefined,
+    buildAttachments: () => ({ files: [], pathNotes: [] }),
+    emit: (ev) => events.push(ev),
+    emitSteerConfirmed: (turnId, messageId) => events.push({ type: 'steer.confirmed', turnId, messageId }),
+    api: async (path, init) => {
+      apiCalls.push({ path, init });
+      if (opts.api) return opts.api(path, init);
+      return { ok: true, status: 200, json: { data: { id: 'msg_q1', delivery: 'steer' } } };
+    },
+  });
+
+  return { events, apiCalls, steer };
+}
+
+describe('OpencodeSteerController', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('preregisters inbox id, confirms on session.inbox.delivered, and rejects downgraded queue responses', async () => {
+    const h = makeHarness();
+    expect(await h.steer.steer('focus on tests', undefined, 'q1')).toBe(true);
+    expect(h.steer.pendingSteerAck.get('msg_q1')).toBe('q1');
+
+    h.steer.ackSteer('msg_q1');
+    expect(h.steer.pendingSteerAck.has('msg_q1')).toBe(false);
+    expect(h.events).toEqual([{ type: 'steer.confirmed', turnId: 4, messageId: 'q1' }]);
+
+    const hDown = makeHarness({
+      api: async () => ({ ok: true, status: 200, json: { data: { id: 'msg_q2', delivery: 'queue' } } }),
+    });
+    expect(await hDown.steer.steer('second', undefined, 'q2')).toBe(false);
+  });
+
+  it('coalesces concurrent cancelSteer, resolves cancelled via SSE, and blocks 409 reuse after cancel', async () => {
+    const h = makeHarness();
+    expect(await h.steer.steer('abort me', undefined, 'q3')).toBe(true);
+
+    const p1 = h.steer.cancelSteer('q3');
+    const p2 = h.steer.cancelSteer('q3');
+    h.steer.handleInboxCancelled('msg_q3');
+
+    expect(await Promise.all([p1, p2])).toEqual(['cancelled', 'cancelled']);
+    expect(h.apiCalls.filter((c) => c.init?.method === 'DELETE')).toHaveLength(1);
+    expect(h.events).toContainEqual({ type: 'steer.cancelled', messageId: 'q3', reason: 'user' });
+
+    // Re-posting the cancelled id with a 409 must NOT treat it as admitted
+    const h409 = makeHarness({
+      api: async (path, init) => {
+        if (init?.method === 'DELETE') return { ok: true, status: 204, json: {} };
+        return h409Count++ === 0
+          ? { ok: true, status: 200, json: { data: { id: 'msg_q4', delivery: 'steer' } } }
+          : { ok: false, status: 409, json: {} };
+      },
+    });
+    let h409Count = 0;
+    expect(await h409.steer.steer('first try', undefined, 'q4')).toBe(true);
+    h409.steer.cancelUnconsumedSteers();
+    expect(h409.events).toContainEqual({ type: 'steer.cancelled', messageId: 'q4', reason: 'engine' });
+    expect(await h409.steer.steer('retry same id', undefined, 'q4')).toBe(false);
+  });
+
+  it('resolves pending cancel waiters with unknown on timeout or disposeAll', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    await h.steer.steer('one', undefined, 'q5');
+    const timeoutVerdict = h.steer.cancelSteer('q5');
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(await timeoutVerdict).toBe('unknown');
+
+    await h.steer.steer('two', undefined, 'q6');
+    const disposeVerdict = h.steer.cancelSteer('q6');
+    h.steer.disposeAll();
+    expect(await disposeVerdict).toBe('unknown');
+    expect(h.steer.pendingSteerAck.size).toBe(0);
+  });
+});

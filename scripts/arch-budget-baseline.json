@@ -50,11 +50,6 @@
       "statements": 2018,
       "bytes": 187502
     },
-    "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 705,
-      "statements": 1670,
-      "bytes": 195193
-    },
     "src/main/remote/remoteService.ts": {
       "branches": 488,
       "statements": 1077,
@@ -7710,6 +7705,38 @@
         "branches": 150,
         "statements": 302,
         "bytes": 41313
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 705,
+        "statements": 1670,
+        "bytes": 195193
+      },
+      "to": {
+        "branches": 258,
+        "statements": 677,
+        "bytes": 90329
+      },
+      "reason": "实测下降：branches 705→258, statements 1670→677, bytes 195193→90329"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 258,
+        "statements": 677,
+        "bytes": 90329
       },
       "to": {
         "branches": 0,

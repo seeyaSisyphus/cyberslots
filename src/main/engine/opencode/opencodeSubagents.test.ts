@@ -1,0 +1,171 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { EngineEvent } from '@shared/types';
+import type { OpencodeSseEvent } from './OpencodeEventHub';
+import { OpencodeSubagents, type OpencodeSubagentsHost } from './opencodeSubagents';
+
+function createHarness() {
+  const events: EngineEvent[] = [];
+  const toolSingles: Array<{ turnId: number; toolCallId: string; status: string; text?: string }> = [];
+  const bgRegistered: Array<{ id: string; title?: string }> = [];
+  const bgSettled: Array<{ key: string; title?: string }> = [];
+  const turnUsages: Array<{ raw: { input: number; output: number }; model?: string }> = [];
+  const bgUsages: Array<{ raw: { input: number; output: number }; model?: string }> = [];
+  const bgDurations: number[] = [];
+  const permissionsForwarded: Array<{ sid: string; id: string }> = [];
+  const formsForwarded: Array<{ sid: string; type: string }> = [];
+  const childListeners = new Map<string, (evt: OpencodeSseEvent) => void>();
+  const childUnsubs: string[] = [];
+
+  let disposed = false;
+  let turnId = 3;
+  let turnStartedAt = 1000;
+  let stepUsageMarked = 0;
+
+  const host: OpencodeSubagentsHost = {
+    getDirectory: () => '/repo',
+    getSessionId: () => 'parent-1',
+    getTurnId: () => turnId,
+    getTurnStartedAt: () => turnStartedAt,
+    isDisposed: () => disposed,
+    subscribeHub: (_dir, childId, fn) => {
+      childListeners.set(childId, fn);
+      return () => {
+        childListeners.delete(childId);
+        childUnsubs.push(childId);
+      };
+    },
+    emit: (e) => events.push(e),
+    emitToolSingle: (f) => toolSingles.push({ turnId: f.turnId, toolCallId: f.toolCallId, status: f.status, text: f.content?.text }),
+    registerBg: (id, opts) => bgRegistered.push({ id, title: opts.title }),
+    settleBg: (opts) => bgSettled.push({ key: opts.key, title: opts.title }),
+    addTurnUsage: (raw, opts) => turnUsages.push({ raw, model: opts.model }),
+    addBackgroundUsage: (raw, opts) => bgUsages.push({ raw, model: opts.model }),
+    addBackgroundDurationMs: (ms) => bgDurations.push(ms),
+    markStepUsage: () => {
+      stepUsageMarked++;
+    },
+    onChildPermissionAsked: (sid, d) => permissionsForwarded.push({ sid, id: String(d.id ?? '') }),
+    onChildFormEvent: (sid, type) => formsForwarded.push({ sid, type }),
+    toolCardOpts: { cleanTitle: 'never' },
+  };
+
+  return {
+    sub: new OpencodeSubagents(host),
+    events,
+    toolSingles,
+    bgRegistered,
+    bgSettled,
+    turnUsages,
+    bgUsages,
+    bgDurations,
+    permissionsForwarded,
+    formsForwarded,
+    childListeners,
+    childUnsubs,
+    getStepUsageMarked: () => stepUsageMarked,
+    setDisposed: (v: boolean) => {
+      disposed = v;
+    },
+    setTurnStartedAt: (v: number) => {
+      turnStartedAt = v;
+    },
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('OpencodeSubagents', () => {
+  it('订阅子会话、归并 text/reasoning/tool 进度并防双计 step + cumulative usage', () => {
+    const h = createHarness();
+    expect(h.sub.markOpened('call-1', 3)).toBe(true);
+    expect(h.sub.markOpened('call-1', 3)).toBe(false);
+
+    h.sub.subscribeChild('child-1', 'call-1', 'explore');
+    const feed = h.childListeners.get('child-1')!;
+
+    feed({
+      type: 'session.model.selected',
+      data: { sessionID: 'child-1', model: { providerID: 'openai', modelID: 'gpt-5' } },
+    });
+    feed({
+      type: 'session.step.ended',
+      data: { tokens: { input: 100, output: 20, reasoning: 5, cacheRead: 10, cacheWrite: 0 } },
+    });
+    // 已有 step.ended 正源后，usage.updated 差分必须被抑制
+    feed({
+      type: 'session.usage.updated',
+      data: { tokens: { input: 100, output: 25, reasoning: 0, cacheRead: 10, cacheWrite: 0 } },
+    });
+    feed({
+      type: 'session.usage.updated',
+      data: { tokens: { input: 300, output: 50, reasoning: 0, cacheRead: 10, cacheWrite: 0 } },
+    });
+
+    expect(h.turnUsages).toHaveLength(1);
+    expect(h.getStepUsageMarked()).toBe(1);
+    expect(h.sub.subagentMetaFor('call-1', 'child-1')).toEqual({
+      model: 'openai/gpt-5',
+      modelSource: 'engine',
+      stats: { totalTokens: 125 },
+    });
+
+    feed({ type: 'permission.asked', data: { id: 'per-9' } });
+    feed({ type: 'form.created', data: { form: { id: 'frm-9' } } });
+    expect(h.permissionsForwarded).toEqual([{ sid: 'child-1', id: 'per-9' }]);
+    expect(h.formsForwarded).toEqual([{ sid: 'child-1', type: 'form.created' }]);
+
+    h.sub.releaseChild('child-1');
+    expect(h.childUnsubs).toEqual(['child-1']);
+    expect(h.sub.childModels.get('child-1')).toBe('openai/gpt-5');
+  });
+
+  it('后台派发走回执卡，session.created 自动绑定未匹配后台卡并在 turnEnd 后进携带池', () => {
+    const h = createHarness();
+    expect(
+      h.sub.emitBackgroundReceiptIfNeeded('call-bg', 3, 'subagent', { background: true, description: 'bg worker' }, undefined),
+    ).toBe(true);
+    expect(h.bgRegistered).toEqual([{ id: 'call-bg', title: 'bg worker' }]);
+
+    h.sub.onSessionCreated({
+      sessionID: 'child-bg',
+      parentID: 'parent-1',
+      agent: 'research',
+      model: { providerID: 'anthropic', modelID: 'claude-sonnet' },
+    });
+    expect(h.childListeners.has('child-bg')).toBe(true);
+
+    // 父回合已结束（turnStartedAt = 0）：子代理用量进入 backgroundUsage 携带池
+    h.setTurnStartedAt(0);
+    const feed = h.childListeners.get('child-bg')!;
+    feed({
+      type: 'session.model.selected',
+      data: { sessionID: 'child-bg', model: { providerID: 'anthropic', modelID: 'claude-sonnet' } },
+    });
+    feed({
+      type: 'session.step.ended',
+      data: { tokens: { input: 40, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
+    });
+    expect(h.bgUsages).toHaveLength(1);
+    expect(h.bgUsages[0]!.model).toBe('anthropic/claude-sonnet');
+
+    // synthetic 终态一次结算后台卡并防重复收卡
+    h.sub.settleBackgroundOnSynthetic({
+      text: '<subagent sessionID="child-bg" state="completed">done body</subagent>',
+    });
+    expect(h.bgSettled).toEqual([{ key: 'call-bg', title: 'bg worker' }]);
+    expect(h.toolSingles[0]).toMatchObject({ toolCallId: 'call-bg', status: 'completed', text: 'done body' });
+  });
+
+  it('interruptBackgroundOnExit 仅取消未结算后台卡并清理 disposeAll', () => {
+    const h = createHarness();
+    h.sub.emitBackgroundReceiptIfNeeded('call-exit', 3, 'subagent', { background: true, description: 'alive' }, undefined);
+    h.sub.subscribeChild('child-live', 'call-exit');
+    h.sub.interruptBackgroundOnExit();
+    expect(h.toolSingles[0]).toMatchObject({ toolCallId: 'call-exit', status: 'canceled' });
+
+    h.sub.disposeAll();
+    expect(h.childUnsubs).toContain('child-live');
+  });
+});
