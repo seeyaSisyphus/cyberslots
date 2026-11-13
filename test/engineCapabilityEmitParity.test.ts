@@ -174,8 +174,7 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(EMIT_EVIDENCE.subagentCards!.test('toolKind: kind,\n  status,')).toBe(false);
     const withoutCard = readSrc('antigravity').replace(
       "const subagent = kind === 'task' ? input.subagentOf?.(rawInput, update, status) : undefined;\n  const extraSubagent = kind === 'task' ? input.extraContent?.subagent : undefined;",
-      'const subagent = undefined;
-      const extraSubagent = undefined;',
+      'const subagent = undefined;\n  const extraSubagent = undefined;',
     );
     expect(EMIT_EVIDENCE.subagentCards!.test(stripComments(withoutCard))).toBe(false);
     // subagentCardFields（字段级细化）：dsh 产卡且**如实标注缺席字段** —— 走统一捕获器
