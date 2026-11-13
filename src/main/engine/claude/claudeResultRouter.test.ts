@@ -1,0 +1,222 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import type { EngineEvent, PlanEntry, UsageInfo } from '@shared/types';
+import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnUsageAccumulator } from '../turnUsage';
+import { ClaudeAgentInit } from './claudeAgentInit';
+import { ClaudeControlPlane } from './claudeControlPlane';
+import { ClaudeGoalRuntime } from './claudeGoalRuntime';
+import { ClaudeMessageRouter } from './claudeMessageRouter';
+import { ClaudeResultRouter } from './claudeResultRouter';
+import { ClaudeSubagents } from './claudeSubagents';
+import { ClaudeSystemRouter } from './claudeSystemRouter';
+import { ClaudeWorkflows } from './claudeWorkflows';
+
+function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasResumeId?: boolean }) {
+  const events: EngineEvent[] = [];
+  const emit = (e: EngineEvent) => events.push(e);
+  const toolCards = new ToolCardController({ emit, getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' });
+  let turnId = 1;
+  let promptActive = overrides?.promptActive ?? true;
+  let turnDoneCount = 0;
+  const agentInit = new ClaudeAgentInit(
+    {
+      emit,
+      hasChild: () => false,
+      send: () => true,
+      getCwd: () => '/tmp/proj',
+      getCliEntry: () => undefined,
+      getMode: () => 'default',
+      getPlan: () => false,
+      getPendingModePushCount: () => 0,
+      getTurnId: () => turnId,
+      emitSubagentsUpdate: vi.fn(),
+    },
+    {},
+  );
+  const workflows = new ClaudeWorkflows({
+    emit,
+    toolCards,
+    backgroundUsage: new TurnUsageAccumulator(),
+    getCwd: () => '/tmp/proj',
+    getTurnId: () => turnId,
+    registerBackground: () => true,
+    settleBackground: vi.fn(),
+    revokeBackground: vi.fn(),
+    isBackgroundAlive: () => true,
+    onMonitorSettled: vi.fn(),
+    addBackgroundDurationMs: vi.fn(),
+  });
+  let finishTurnFn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void =
+    vi.fn();
+  const subagents = new ClaudeSubagents({
+    emit,
+    toolCards,
+    getSessionId: () => 'sess-1',
+    getTurnId: () => turnId,
+    isDisposed: () => false,
+    isTurnActive: () => promptActive,
+    hasInFlightForegroundWork: () => false,
+    getLastActivityAt: () => Date.now(),
+    getLastUsage: () => undefined,
+    tryHandleMonitorNotification: (ev) => workflows.tryHandleMonitorNotification(ev),
+    cancelOpenMonitorCards: (cb) => workflows.cancelOpenMonitorCards(cb),
+    countAliveMonitors: () => workflows.countAliveMonitors(),
+    emitBackgroundStatus: (s) => events.push({ type: 'background.status', ...s }),
+    finishTurn: (sr, sa, u, d) => finishTurnFn(sr, sa, u, d),
+  });
+  const controlPlane = new ClaudeControlPlane({
+    emit,
+    emitSteerConfirmed: vi.fn(),
+    emitQuestionCard: vi.fn(),
+    hasChild: () => false,
+    send: () => true,
+    hasCapability: () => false,
+    captureSession: vi.fn(),
+    buildUserContent: (t) => [{ type: 'text', text: t }],
+    getMode: () => 'default',
+    isUnattended: () => false,
+    isDisposed: () => false,
+    isPromptActive: () => promptActive,
+    isInjectedTurnActive: () => false,
+    getTurnId: () => turnId,
+    pauseTurnWatchdog: vi.fn(),
+    resumeTurnWatchdog: vi.fn(),
+    onGoalProposalApproved: vi.fn(),
+  });
+  const goalRuntime = new ClaudeGoalRuntime(
+    {
+      emit,
+      emitGoalUpdate: (goal) => events.push({ type: 'goal.update', goal }),
+      emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
+      hasChild: () => false,
+      send: () => true,
+      sendInterrupt: vi.fn(),
+      captureSession: vi.fn(),
+      getTurnId: () => turnId,
+      isDisposed: () => false,
+      isPromptActive: () => promptActive,
+      getResetPendingOldSessionId: () => undefined,
+      isResumingSpawn: () => false,
+      hasCurrentTurnActivity: () => false,
+      clearCancelRequested: vi.fn(),
+    },
+    { mode: 'default', plan: false },
+  );
+  const messageRouter = new ClaudeMessageRouter({
+    emit,
+    toolCards,
+    subagents,
+    workflows,
+    agentInit,
+    getCwd: () => '/tmp/proj',
+    getTurnId: () => turnId,
+    isInternalCommandDone: () => false,
+    updateLastApiInputTokens: (t) => {
+      goalRuntime.lastApiInputTokens = t;
+    },
+    emitPlanUpdate: (tid: number, entries: PlanEntry[]) => events.push({ type: 'plan.update', turnId: tid, entries }),
+  });
+  const systemRouter = new ClaudeSystemRouter({
+    emit,
+    toolCards,
+    agentInit,
+    controlPlane,
+    goalRuntime,
+    messageRouter,
+    subagents,
+    workflows,
+    captureSession: vi.fn(),
+    setEngineCapabilities: vi.fn(),
+    clearOwnSessionId: vi.fn(),
+    setResolvedModel: vi.fn(),
+    beginInjectedTurn: () => {
+      turnId += 1;
+    },
+    getTurnId: () => turnId,
+    isPromptActive: () => promptActive,
+    isTurnHeld: () => subagents.turnHeld,
+    setTurnHeld: (h) => {
+      subagents.turnHeld = h;
+    },
+    recordCompactOverflowTokens: vi.fn(),
+  });
+  const resultRouter = new ClaudeResultRouter(
+    {
+      emit,
+      toolCards,
+      subagents,
+      workflows,
+      controlPlane,
+      goalRuntime,
+      messageRouter,
+      systemRouter,
+      captureSession: vi.fn(),
+      getResetPendingOldSessionId: () => undefined,
+      getModelId: () => 'sonnet',
+      getResolvedModel: () => 'claude-sonnet-4-6',
+      getTurnId: () => turnId,
+      isDisposed: () => false,
+      isPromptActive: () => promptActive,
+      hasTurnDone: () => overrides?.hasTurnDone ?? true,
+      completeTurnDone: () => {
+        turnDoneCount += 1;
+        promptActive = false;
+      },
+      clearTurnTimersOnFinish: vi.fn(),
+      emitUsageUpdate: (used, size, costUsd) =>
+        events.push({ type: 'usage.update', used, size, ...(costUsd !== undefined ? { costUsd } : {}) }),
+    },
+    !(overrides?.hasResumeId ?? false),
+  );
+  finishTurnFn = (sr, sa, u, d) => resultRouter.finishTurn(sr, sa, u, d);
+  return { resultRouter, systemRouter, goalRuntime, subagents, events, getTurnDoneCount: () => turnDoneCount };
+}
+
+describe('ClaudeResultRouter', () => {
+  it('computes turn usage, emits usage.update + turn.ended, and settles internal commands', () => {
+    const { resultRouter, goalRuntime, events, getTurnDoneCount } = setup();
+    let internalText: string | undefined;
+    goalRuntime.internalCommandDone = (t) => {
+      internalText = t;
+      goalRuntime.internalCommandDone = undefined;
+    };
+    resultRouter.handleResult({
+      type: 'result',
+      subtype: 'success',
+      result: 'effort set',
+      modelUsage: { 'claude-sonnet-4-6': { inputTokens: 1000, outputTokens: 50, contextWindow: 200000 } },
+    });
+    expect(internalText).toBe('effort set');
+    expect(resultRouter.lastModelUsage.has('claude-sonnet-4-6')).toBe(true);
+    expect(getTurnDoneCount()).toBe(0);
+
+    resultRouter.handleResult({
+      type: 'result',
+      subtype: 'success',
+      num_turns: 2,
+      duration_ms: 850,
+      total_cost_usd: 0.02,
+      usage: { input_tokens: 400, output_tokens: 100 },
+      model_usage_since_last_result: {
+        'claude-sonnet-4-6': { inputTokens: 400, outputTokens: 100, contextWindow: 200000 },
+      },
+    });
+    expect(events.some((e) => e.type === 'usage.update' && e.used === 400 && e.size === 200000 && e.costUsd === 0.02)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: 'turn.ended', stopReason: 'end_turn', durationMs: 850 });
+    expect(getTurnDoneCount()).toBe(1);
+  });
+
+  it('holds turn when async subagents remain active', () => {
+    const { resultRouter, subagents, getTurnDoneCount } = setup();
+    subagents.asyncTaskIds.add('agent-tool-1');
+    resultRouter.handleResult({
+      type: 'result',
+      subtype: 'success',
+      usage: { input_tokens: 100, output_tokens: 25 },
+      duration_ms: 300,
+    });
+    expect(subagents.turnHeld).toBe(true);
+    expect(getTurnDoneCount()).toBe(0);
+  });
+});

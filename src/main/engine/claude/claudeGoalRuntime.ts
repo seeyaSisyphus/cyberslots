@@ -1,0 +1,788 @@
+/**
+ * claudeGoalRuntime — Claude Code 会话运行态控制器：
+ *  - Goal 模式状态机（Stop-hook 续跑 / `active_goal` 权威面 / `pause` 死循环升级 / 30s 完成推断）
+ *  - stdin 互斥排队（`waitEngineQuiesce` / `releaseEngineStdin`）与内部静默命令（`/effort`、`/goal clear`）
+ *  - 权限模式切换（`set_permission_mode` + 拒绝回滚）、resume 用量补拉（`get_context_usage`）与压缩卡 id 配对
+ */
+
+import { randomUUID } from 'node:crypto';
+
+import type { GoalControlAction, GoalInfo, PermissionMode } from '@shared/types';
+import { CLAUDE_EFFORTS } from '@shared/engineModelCatalog';
+
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import { compatAudit } from '../compatAudit';
+import type { EngineEventSink } from '../EngineAdapter';
+import { syntheticCardId } from '../toolCard';
+import {
+  clampEffortToListed,
+  claudeSpawnEffortLevel,
+  INTERNAL_COMMAND_STALE_GRACE_MS,
+  INTERNAL_COMMAND_TIMEOUT_MS,
+  MAX_STALE_INTERNAL_RESULTS,
+  num,
+  parseEffortOptions,
+  RESUME_USAGE_TIMEOUT_MS,
+  str,
+} from './claudeWire';
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+}
+
+export interface ClaudeGoalRuntimeHost {
+  readonly emit: EngineEventSink;
+  emitGoalUpdate: (goal: GoalInfo | null) => void;
+  emitUsageUpdate: (used: number, size: number) => void;
+  hasChild: () => boolean;
+  send: (obj: Record<string, unknown>) => boolean;
+  sendInterrupt: () => void;
+  captureSession: (rawId: unknown) => void;
+  getTurnId: () => number;
+  isDisposed: () => boolean;
+  isPromptActive: () => boolean;
+  getResetPendingOldSessionId: () => string | undefined;
+  isResumingSpawn: () => boolean;
+  hasCurrentTurnActivity: () => boolean;
+  clearCancelRequested: () => void;
+  sendInternalCommand?: (cmd: string) => Promise<void>;
+}
+
+export class ClaudeGoalRuntime {
+  effort: string | undefined;
+  appliedEffort: string | undefined;
+  readonly effortFallbacks = new Set<string>();
+
+  mode: PermissionMode;
+  plan: boolean;
+  appliedMode: { mode: PermissionMode; plan: boolean };
+  readonly pendingModePushes = new Map<string, { mode: PermissionMode; plan: boolean }>();
+
+  resumeUsageRequest: { requestId: string; timer: NodeJS.Timeout } | undefined;
+  lastContextSize = 0;
+  lastApiInputTokens = 0;
+  injectedTurnActive = false;
+
+  internalCommandDone: ((resultText?: string) => void) | undefined;
+  staleInternalResults: number[] = [];
+
+  compactCardId: { turnId: number; id: string } | undefined;
+  autoCompactCardId: { turnId: number; id: string } | undefined;
+
+  goal: GoalInfo | null = null;
+  goalAccumMs = 0;
+  goalResumedAt = 0;
+  goalPauseRequested = false;
+  goalInterruptCount = 0;
+  goalTokensAccum = 0;
+  goalCompletionTimer: NodeJS.Timeout | undefined;
+  goalCommandPending = false;
+  goalCommandWaiters: Array<(claimed: boolean) => void> = [];
+  goalHookWarned = false;
+  goalHookBroken = false;
+  goalEscalationClear = false;
+  goalEscalationObjective: string | undefined;
+  clearedGoalObjective: string | undefined;
+  goalAuthority = false;
+
+  engineIdleWaiters: Array<() => void> = [];
+  engineStdinBusy = false;
+
+  constructor(
+    private readonly host: ClaudeGoalRuntimeHost,
+    initial: { effort?: string; mode: PermissionMode; plan: boolean },
+  ) {
+    this.effort = initial.effort;
+    this.appliedEffort = claudeSpawnEffortLevel(initial.effort);
+    this.mode = initial.mode;
+    this.plan = initial.plan;
+    this.appliedMode = { mode: initial.mode, plan: initial.plan };
+  }
+
+  // ------------------------------------------------ spawn / reset / dispose
+
+  resetOnSpawn(): void {
+    this.appliedEffort = claudeSpawnEffortLevel(this.effort);
+    this.staleInternalResults.length = 0;
+    this.goalAuthority = false;
+    this.clearedGoalObjective = undefined;
+  }
+
+  resetOnConversationReset(): void {
+    this.lastContextSize = 0;
+    this.lastApiInputTokens = 0;
+    this.clearResumeUsageRequest();
+    this.staleInternalResults.length = 0;
+    if (this.internalCommandDone) {
+      const done = this.internalCommandDone;
+      this.internalCommandDone = undefined;
+      done('');
+    }
+    this.settleGoalCommand(false);
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.goal = null;
+    this.goalAccumMs = 0;
+    this.goalResumedAt = 0;
+    this.goalTokensAccum = 0;
+    this.goalPauseRequested = false;
+    this.goalInterruptCount = 0;
+    this.goalHookWarned = false;
+    this.goalHookBroken = false;
+    this.goalEscalationClear = false;
+    this.goalEscalationObjective = undefined;
+    this.clearedGoalObjective = undefined;
+    this.host.emitGoalUpdate(null);
+  }
+
+  dispose(): void {
+    this.clearResumeUsageRequest();
+    if (this.internalCommandDone) {
+      const done = this.internalCommandDone;
+      this.internalCommandDone = undefined;
+      done('');
+    }
+    this.settleGoalCommand(false);
+    this.staleInternalResults.length = 0;
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.goal = null;
+    this.goalAccumMs = 0;
+    this.goalResumedAt = 0;
+    this.goalTokensAccum = 0;
+    this.goalPauseRequested = false;
+    this.goalInterruptCount = 0;
+    this.goalHookWarned = false;
+    this.goalHookBroken = false;
+    this.injectedTurnActive = false;
+    this.goalEscalationClear = false;
+    this.goalEscalationObjective = undefined;
+    this.clearedGoalObjective = undefined;
+    this.engineStdinBusy = false;
+    this.settleEngineIdleWaiters();
+  }
+
+  onModelChanged(): void {
+    if (this.effort) this.appliedEffort = undefined;
+  }
+
+  onGoalProposalApproved(): void {
+    this.clearedGoalObjective = undefined;
+    this.goalEscalationClear = false;
+    this.goalEscalationObjective = undefined;
+  }
+
+  clearGoalCompletionTimer(): void {
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+  }
+
+  recordStopHookFailure(): boolean {
+    this.goalHookBroken = true;
+    if (this.goalHookWarned) return false;
+    this.goalHookWarned = true;
+    return true;
+  }
+
+  accumulateGoalTokens(tokens: number): void {
+    if (this.goal) this.goalTokensAccum += tokens;
+  }
+
+  // ------------------------------------------------ effort & internal cmds
+
+  needsEffortSync(effort: string | undefined): boolean {
+    return !!(effort && CLAUDE_EFFORTS.includes(effort) && effort !== this.appliedEffort);
+  }
+
+  async syncEffortBeforePrompt(effort: string | undefined): Promise<void> {
+    if (this.needsEffortSync(effort)) {
+      await this.applyEffort(effort!);
+    }
+  }
+
+  /** 发一条内部静默 `/effort <level>` 回合热切思考档。 */
+  async applyEffort(effort: string): Promise<void> {
+    if (!this.host.hasChild() || this.host.isDisposed()) return;
+    this.appliedEffort = effort;
+    this.effort = effort;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (resultText?: string): void => {
+        if (settled) return;
+        settled = true;
+        this.internalCommandDone = undefined;
+        resolve();
+        this.settleEngineIdleWaiters();
+        if (resultText) this.reconcileEffort(effort, resultText);
+      };
+      this.internalCommandDone = done;
+      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] } });
+      const timer = setTimeout(() => {
+        this.expireInternalCommand();
+        done();
+      }, INTERNAL_COMMAND_TIMEOUT_MS);
+      timer.unref?.();
+    });
+  }
+
+  expireInternalCommand(): void {
+    const now = Date.now();
+    this.pruneStaleInternalResults(now);
+    this.staleInternalResults.push(now);
+    while (this.staleInternalResults.length > MAX_STALE_INTERNAL_RESULTS) this.staleInternalResults.shift();
+    log.debug('engine.claude', 'internal command ack timed out; late result will be swallowed', {
+      pending: this.staleInternalResults.length,
+    });
+  }
+
+  private pruneStaleInternalResults(now: number): void {
+    if (this.staleInternalResults.length === 0) return;
+    this.staleInternalResults = this.staleInternalResults.filter(
+      (at) => now - at <= INTERNAL_COMMAND_STALE_GRACE_MS,
+    );
+  }
+
+  isStaleInternalCommandResult(ev: Record<string, unknown>): boolean {
+    this.pruneStaleInternalResults(Date.now());
+    if (this.staleInternalResults.length === 0) return false;
+    if (ev.is_error === true) return false;
+    if (this.host.hasCurrentTurnActivity()) return false;
+    const u = asRecord(ev.usage) ?? {};
+    const tokens =
+      (num(u.input_tokens) ?? 0) +
+      (num(u.cache_read_input_tokens) ?? 0) +
+      (num(u.cache_creation_input_tokens) ?? 0) +
+      (num(u.output_tokens) ?? 0);
+    if (tokens > 0) return false;
+    return (num(ev.num_turns) ?? 0) === 0;
+  }
+
+  consumeStaleInternalResult(now: number): void {
+    this.pruneStaleInternalResults(now);
+    this.staleInternalResults.shift();
+  }
+
+  private reconcileEffort(requested: string, resultText: string): void {
+    if (this.effortFallbacks.has(requested)) return;
+    const listed = parseEffortOptions(resultText);
+    if (!listed.length || listed.includes(requested)) return;
+    const fallback = clampEffortToListed(requested, listed);
+    this.effortFallbacks.add(requested);
+    compatAudit.record('claude', 'rejected-method', `effort:${requested}`, { requested, listed, fallback });
+    log.warn('engine.claude', 'effort level rejected by engine, clamping', { requested, listed, fallback });
+    this.host.emit({
+      type: 'system.notice',
+      turnId: -1,
+      text: fallback
+        ? L(
+            `当前 Claude Code 版本/模型不接受思考档 ${requested}，已按 ${fallback} 运行`,
+            `This Claude Code version/model does not accept effort "${requested}"; running at "${fallback}"`,
+          )
+        : L(
+            `当前 Claude Code 版本不支持思考档 ${requested}，已按引擎默认档运行`,
+            `This Claude Code version does not support effort "${requested}"; using the engine default`,
+          ),
+    });
+    if (fallback && fallback !== requested && this.host.hasChild() && !this.host.isDisposed()) {
+      void this.applyEffort(fallback);
+    }
+  }
+
+  // ------------------------------------------------ mode / plan / context
+
+  async setMode(mode: PermissionMode): Promise<void> {
+    this.mode = mode;
+    this.host.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.pushPermissionMode();
+  }
+
+  async setPlanMode(active: boolean): Promise<void> {
+    this.plan = active;
+    this.host.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.pushPermissionMode();
+  }
+
+  private pushPermissionMode(): void {
+    if (!this.host.hasChild()) return;
+    const requestId = `mode-${randomUUID().slice(0, 8)}`;
+    this.pendingModePushes.set(requestId, { mode: this.mode, plan: this.plan });
+    this.host.send({
+      type: 'control_request',
+      request_id: requestId,
+      request: { subtype: 'set_permission_mode', mode: this.plan ? 'plan' : (this.mode === 'auto' ? 'acceptEdits' : this.mode === 'yolo' ? 'bypassPermissions' : 'default') },
+    });
+  }
+
+  handleModeResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+    const pending = this.pendingModePushes.get(requestId);
+    if (!pending) return;
+    this.pendingModePushes.delete(requestId);
+    if (response?.subtype === 'success') {
+      this.appliedMode = pending;
+      return;
+    }
+    const reason = String(response?.error ?? response?.subtype ?? 'unknown');
+    compatAudit.record('claude', 'rejected-method', 'set_permission_mode', { reason });
+    log.warn('engine.claude', 'permission mode switch rejected by engine', { requestId, reason });
+    const prev = this.appliedMode;
+    this.mode = prev.mode;
+    this.plan = prev.plan;
+    this.host.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.host.emit({
+      type: 'system.notice',
+      turnId: -1,
+      text: L(
+        `引擎拒绝切换权限模式（${reason}），已回退为 ${prev.mode}`,
+        `Engine rejected the permission mode switch (${reason}); reverted to ${prev.mode}`,
+      ),
+    });
+  }
+
+  pullContextUsageOnResume(): void {
+    this.clearResumeUsageRequest();
+    if (!this.host.hasChild() || this.host.isDisposed()) return;
+    if (!this.host.isResumingSpawn()) return;
+    const requestId = `ctx-usage-${randomUUID().slice(0, 8)}`;
+    const timer = setTimeout(() => {
+      this.resumeUsageRequest = undefined;
+      log.debug('engine.claude', 'get_context_usage timed out on resume — degraded silently', { requestId });
+    }, RESUME_USAGE_TIMEOUT_MS);
+    timer.unref?.();
+    this.resumeUsageRequest = { requestId, timer };
+    this.host.send({ type: 'control_request', request_id: requestId, request: { subtype: 'get_context_usage' } });
+  }
+
+  handleContextUsageResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+    if (this.resumeUsageRequest?.requestId !== requestId) return;
+    this.clearResumeUsageRequest();
+    if (response?.subtype !== 'success') {
+      log.debug('engine.claude', 'get_context_usage rejected on resume', {
+        requestId,
+        error: String(response?.error ?? response?.subtype ?? ''),
+      });
+      return;
+    }
+    const data = asRecord(response.response);
+    const used = num(data?.totalTokens);
+    const size = num(data?.maxTokens) ?? num(data?.rawMaxTokens);
+    if (used == null || size == null || size <= 0) {
+      log.debug('engine.claude', 'get_context_usage response missing token fields on resume', { requestId });
+      return;
+    }
+    this.lastContextSize = size;
+    this.host.emitUsageUpdate(used, size);
+  }
+
+  clearResumeUsageRequest(): void {
+    if (!this.resumeUsageRequest) return;
+    clearTimeout(this.resumeUsageRequest.timer);
+    this.resumeUsageRequest = undefined;
+  }
+
+  setContextWindow(size: number): void {
+    if (size > 0) this.lastContextSize = size;
+  }
+
+  autoCompactCardIdFor(): string {
+    const turnId = this.host.getTurnId();
+    if (this.autoCompactCardId?.turnId !== turnId) {
+      this.autoCompactCardId = { turnId, id: syntheticCardId('auto-compact') };
+    }
+    return this.autoCompactCardId.id;
+  }
+
+  compactCardIdFor(): string {
+    const turnId = this.host.getTurnId();
+    if (this.compactCardId?.turnId !== turnId) {
+      this.compactCardId = { turnId, id: syntheticCardId('compact') };
+    }
+    return this.compactCardId.id;
+  }
+
+  applyCompactTokens(post: number | undefined): void {
+    const used = post != null && post >= 0 ? post : 0;
+    this.lastApiInputTokens = used;
+    this.host.emitUsageUpdate(used, this.lastContextSize);
+  }
+
+  // ------------------------------------------------ goal & stdin quiesce
+
+  async setGoal(objective: string): Promise<void> {
+    const text = objective.trim();
+    if (!text) throw new Error(L('goal 目标不能为空', 'Goal objective must not be empty'));
+    if (this.host.isDisposed()) throw new Error('claude session disposed');
+    await this.waitEngineQuiesce();
+    try {
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+      this.goalEscalationClear = false;
+      this.goalEscalationObjective = undefined;
+      if (this.goal) {
+        this.clearedGoalObjective = this.goal.objective;
+        this.goal = null;
+        this.goalAccumMs = 0;
+        this.goalResumedAt = 0;
+        this.goalTokensAccum = 0;
+        this.goalPauseRequested = false;
+        this.goalInterruptCount = 0;
+        await this.dispatchInternalCommand('/goal clear');
+      }
+      this.goal = {
+        objective: text,
+        status: 'active',
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        roundsStarted: undefined,
+        lastReason: undefined,
+      };
+      this.clearedGoalObjective = undefined;
+      this.goalAccumMs = 0;
+      this.goalResumedAt = Date.now();
+      this.goalTokensAccum = 0;
+      this.goalPauseRequested = false;
+      this.goalInterruptCount = 0;
+      this.goalHookWarned = false;
+      this.goalHookBroken = false;
+      this.emitGoalUpdate();
+      this.goalCommandPending = true;
+      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/goal ${text}` }] } });
+    } finally {
+      this.releaseEngineStdin();
+    }
+    const claimed = await new Promise<boolean>((resolve) => {
+      this.goalCommandWaiters.push(resolve);
+      const timer = setTimeout(() => this.settleGoalCommand(false), 8_000);
+      timer.unref?.();
+    });
+    if (!claimed && this.goal?.status === 'active' && this.goal.objective === text) {
+      const msg = L('目标命令未被引擎消费（8s 无回合开始）', 'Goal command was not consumed by the engine (no turn started within 8s)');
+      compatAudit.record('claude', 'rejected-method', '/goal set', msg);
+      log.warn('engine.claude', '/goal command not claimed by a turn');
+      this.goal = { ...this.goal, status: 'blocked' };
+      this.emitGoalUpdate();
+      this.host.emit({
+        type: 'system.notice',
+        turnId: -1,
+        text: L(
+          `⚠ 设置目标失败：${msg}。请检查 claude CLI 版本是否支持 /goal 命令。`,
+          `⚠ Failed to set goal: ${msg}. Please check if your claude CLI version supports the /goal command.`,
+        ),
+      });
+    }
+  }
+
+  async controlGoal(action: GoalControlAction): Promise<void> {
+    if (!this.goal) return;
+    if (action === 'pause') {
+      this.goalPauseRequested = true;
+      this.goalInterruptCount = 0;
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+      this.stopGoalClock();
+      this.goal = { ...this.goal, status: 'paused', timeUsedSeconds: this.goalTimeSeconds() };
+      this.emitGoalUpdate();
+      return;
+    }
+    if (action === 'resume') {
+      this.goalPauseRequested = false;
+      this.goalInterruptCount = 0;
+      this.goalHookWarned = false;
+      this.goalHookBroken = false;
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+      this.goal = { ...this.goal, status: 'active' };
+      this.goalResumedAt = Date.now();
+      this.emitGoalUpdate();
+      return;
+    }
+    this.clearedGoalObjective = this.goal.objective;
+    this.goal = null;
+    this.goalAccumMs = 0;
+    this.goalResumedAt = 0;
+    this.goalTokensAccum = 0;
+    this.goalPauseRequested = false;
+    this.goalInterruptCount = 0;
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.goalEscalationClear = false;
+    this.goalEscalationObjective = undefined;
+    this.emitGoalUpdate();
+    try {
+      await this.waitEngineQuiesce();
+      try {
+        await this.dispatchInternalCommand('/goal clear');
+      } finally {
+        this.releaseEngineStdin();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      compatAudit.record('claude', 'rejected-method', '/goal clear', msg);
+    }
+  }
+
+  private stopGoalClock(): void {
+    this.goalAccumMs += this.goalResumedAt ? Date.now() - this.goalResumedAt : 0;
+    this.goalResumedAt = 0;
+  }
+
+  private goalTimeSeconds(): number {
+    const ms = this.goalAccumMs + (this.goalResumedAt ? Date.now() - this.goalResumedAt : 0);
+    return Math.round(ms / 1000);
+  }
+
+  emitGoalUpdate(): void {
+    if (this.host.isDisposed()) return;
+    this.host.emitGoalUpdate(this.goal);
+  }
+
+  handleActiveGoal(ev: Record<string, unknown>): void {
+    const sid = str(ev.session_id);
+    const resetOld = this.host.getResetPendingOldSessionId();
+    if (sid && resetOld && sid === resetOld) {
+      log.info('engine.claude', 'ignoring late active_goal from reset conversation', { sessionId: sid });
+      return;
+    }
+    this.host.captureSession(ev.session_id);
+    this.goalAuthority = true;
+    if (!('value' in ev)) {
+      compatAudit.record('claude', 'parse-error', 'active_goal:missing-value', ev);
+      return;
+    }
+    const raw = ev.value;
+    if (raw == null) {
+      this.handleAuthoritativeGoalCleared();
+      return;
+    }
+    if (typeof raw !== 'object') {
+      compatAudit.record('claude', 'parse-error', 'active_goal:bad-value', ev);
+      return;
+    }
+    const value = asRecord(raw);
+    const condition = str(value?.condition)?.trim();
+    if (!condition) {
+      compatAudit.record('claude', 'parse-error', 'active_goal:missing-condition', ev);
+      return;
+    }
+    if (this.clearedGoalObjective !== undefined) {
+      if (condition === this.clearedGoalObjective) return;
+      this.clearedGoalObjective = undefined;
+    }
+    if (this.goalEscalationClear) {
+      if (condition === this.goalEscalationObjective) return;
+      this.goalEscalationClear = false;
+      this.goalEscalationObjective = undefined;
+    }
+    const isNew = !this.goal || this.goal.status === 'complete' || this.goal.objective !== condition;
+    if (isNew) {
+      this.goalTokensAccum = 0;
+      this.goalAccumMs = 0;
+      this.goalResumedAt = Date.now();
+      this.goalPauseRequested = false;
+      this.goalInterruptCount = 0;
+      this.goalHookWarned = false;
+      this.goalHookBroken = false;
+      this.goalEscalationClear = false;
+      this.goalEscalationObjective = undefined;
+    } else if (!this.goalPauseRequested && !this.goalResumedAt) {
+      this.goalResumedAt = Date.now();
+    }
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    const iterations = num(value?.iterations);
+    const lastReason = str(value?.last_reason)?.trim() || undefined;
+    this.goal = {
+      ...(isNew ? {} : (this.goal ?? {})),
+      objective: condition,
+      status: this.goalPauseRequested ? 'paused' : 'active',
+      tokensUsed: this.goalTokensAccum,
+      timeUsedSeconds: this.goalTimeSeconds(),
+      roundsStarted: iterations ?? (isNew ? undefined : this.goal?.roundsStarted),
+      lastReason,
+    };
+    this.emitGoalUpdate();
+  }
+
+  private handleAuthoritativeGoalCleared(): void {
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.clearedGoalObjective = undefined;
+    const had = this.goal;
+    if (!had) return;
+    this.stopGoalClock();
+    if (had.status === 'complete') return;
+    this.goal = {
+      ...had,
+      status: 'complete',
+      tokensUsed: this.goalTokensAccum,
+      timeUsedSeconds: this.goalTimeSeconds(),
+      lastReason: undefined,
+    };
+    this.emitGoalUpdate();
+  }
+
+  settleGoalCommand(claimed: boolean): void {
+    if (!this.goalCommandPending && this.goalCommandWaiters.length === 0) return;
+    this.goalCommandPending = false;
+    if (!claimed) this.host.clearCancelRequested();
+    const waiters = this.goalCommandWaiters;
+    this.goalCommandWaiters = [];
+    for (const w of waiters) w(claimed);
+    this.settleEngineIdleWaiters();
+  }
+
+  async waitEngineQuiesce(promptMode = false): Promise<void> {
+    for (;;) {
+      if (this.host.isDisposed()) throw new Error('claude session disposed');
+      if (promptMode && this.host.isPromptActive()) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
+      if (
+        !this.engineStdinBusy &&
+        !this.host.isPromptActive() &&
+        !this.injectedTurnActive &&
+        !this.goalCommandPending &&
+        !this.internalCommandDone
+      ) {
+        this.engineStdinBusy = true;
+        return;
+      }
+      await new Promise<void>((resolve) => this.engineIdleWaiters.push(resolve));
+    }
+  }
+
+  releaseEngineStdin(): void {
+    if (!this.engineStdinBusy) return;
+    this.engineStdinBusy = false;
+    this.settleEngineIdleWaiters();
+  }
+
+  settleEngineIdleWaiters(): void {
+    const ws = this.engineIdleWaiters;
+    this.engineIdleWaiters = [];
+    for (const w of ws) w();
+  }
+
+  private dispatchInternalCommand(cmd: string): Promise<void> {
+    return this.host.sendInternalCommand ? this.host.sendInternalCommand(cmd) : this.sendInternalCommand(cmd);
+  }
+
+  sendInternalCommand(cmd: string): Promise<void> {
+    if (!this.host.hasChild() || this.host.isDisposed()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        this.internalCommandDone = undefined;
+        resolve();
+        this.settleEngineIdleWaiters();
+      };
+      this.internalCommandDone = done;
+      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: cmd }] } });
+      const timer = setTimeout(() => {
+        this.expireInternalCommand();
+        done();
+      }, INTERNAL_COMMAND_TIMEOUT_MS);
+      timer.unref?.();
+    });
+  }
+
+  handleGoalContinuationInit(): void {
+    if (!this.goal || this.goal.status === 'complete') return;
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.goalHookBroken = false;
+    if (!this.goalPauseRequested) {
+      if (!this.goalResumedAt) this.goalResumedAt = Date.now();
+    }
+    this.goal = {
+      ...this.goal,
+      ...(this.goalPauseRequested ? {} : { status: 'active' as const }),
+      tokensUsed: this.goalTokensAccum,
+      timeUsedSeconds: this.goalTimeSeconds(),
+    };
+    this.emitGoalUpdate();
+    if (this.goalPauseRequested) {
+      this.goalInterruptCount++;
+      if (this.goalInterruptCount >= 3) {
+        log.warn('engine.claude', 'goal pause interrupt loop — escalating to clear', { count: this.goalInterruptCount });
+        this.goalEscalationObjective = this.goal.objective;
+        this.clearedGoalObjective = this.goal.objective;
+        this.goal = null;
+        this.goalAccumMs = 0;
+        this.goalResumedAt = 0;
+        this.goalPauseRequested = false;
+        this.goalInterruptCount = 0;
+        this.emitGoalUpdate();
+        this.host.emit({
+          type: 'system.notice',
+          turnId: -1,
+          text: L(
+            '⚠ 暂停无法生效，已自动清空目标（引擎 Stop hook 持续续跑）。',
+            '⚠ Pause could not take effect — goal has been cleared (engine Stop hook kept restarting).',
+          ),
+        });
+        this.host.sendInterrupt();
+        this.goalEscalationClear = true;
+      } else {
+        this.host.sendInterrupt();
+      }
+    }
+  }
+
+  /** `finishTurn` 尾部：goal 完成推断定时器 + stdin 空闲唤醒 + pause 升级清除延迟落笔。 */
+  onTurnFinished(compacting: boolean, stopReason: string): void {
+    const goalInference = !this.goalAuthority || this.goalHookBroken;
+    if (goalInference && !compacting && stopReason !== 'error' && stopReason !== 'interrupted' && this.goal?.status === 'active' && !this.host.isDisposed()) {
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = setTimeout(() => {
+        this.goalCompletionTimer = undefined;
+        if (this.goal?.status !== 'active' || this.host.isDisposed()) return;
+        if (this.goalHookBroken) {
+          log.warn('engine.claude', 'goal stalled — stop hook broken, marking blocked (not complete)', {
+            objective: this.goal.objective,
+            tokensAccum: this.goalTokensAccum,
+          });
+          this.stopGoalClock();
+          this.goal = {
+            ...this.goal,
+            status: 'blocked',
+            tokensUsed: this.goalTokensAccum,
+            timeUsedSeconds: this.goalTimeSeconds(),
+          };
+          this.emitGoalUpdate();
+          this.host.emit({
+            type: 'system.notice',
+            turnId: -1,
+            text: L(
+              '⚠ 目标停在中途（非完成）：Stop hook 报错导致自动续跑失效。可清除目标后以普通消息继续推进。',
+              '⚠ Goal stalled mid-way (not complete): Stop hook error disabled automatic continuation. Clear the goal and continue with a normal message.',
+            ),
+          });
+          return;
+        }
+        log.info('engine.claude', 'goal inferred complete (no continuation turn within window)', {
+          objective: this.goal.objective,
+          tokensAccum: this.goalTokensAccum,
+        });
+        this.stopGoalClock();
+        this.goal = {
+          ...this.goal,
+          status: 'complete',
+          tokensUsed: this.goalTokensAccum,
+          timeUsedSeconds: this.goalTimeSeconds(),
+        };
+        this.emitGoalUpdate();
+      }, 30_000);
+      this.goalCompletionTimer.unref?.();
+    } else if (this.goalCompletionTimer) {
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+    }
+    this.settleEngineIdleWaiters();
+    if (this.goalEscalationClear) {
+      this.goalEscalationClear = false;
+      this.goalEscalationObjective = undefined;
+      void this.dispatchInternalCommand('/goal clear').catch(() => undefined);
+    }
+  }
+}

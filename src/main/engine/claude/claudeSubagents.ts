@@ -1,0 +1,481 @@
+/**
+ * claudeSubagents — Claude Code 子代理（Task/Agent 工具）过程流/防抖收卡/output_file 增量轮询、
+ * 后台任务挂起账本（`BackgroundLedger`）、挂起期用量合账与兜底收回合调度。
+ */
+
+import { open } from 'node:fs/promises';
+
+import type { SubagentProgressEvent, ToolCallContent, UsageInfo } from '@shared/types';
+
+import { log } from '../../log/logger';
+import { BackgroundLedger, type BackgroundStatusSnapshot } from '../backgroundLedger';
+import type { EngineEventSink } from '../EngineAdapter';
+import type { ToolCardController } from '../lifecycle/toolCardController';
+import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
+import { buildToolCard, buildToolContent } from '../toolCard';
+import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
+import {
+  AGENT_SETTLE_FALLBACK_MS,
+  BG_PENDING_TIMEOUT_MS,
+  boundedMapSet,
+  boundedSetAdd,
+  type ClaudeSubagentCard,
+  isSubagentTool,
+  lastLine,
+  num,
+  str,
+  SUBAGENT_CLOSE_DELAY_MS,
+  SUBAGENT_EVENTS_EMIT,
+  SUBAGENT_EVENTS_MAX,
+  SUBAGENT_PROGRESS_LINE_TAIL,
+  SUBAGENT_TAIL_EMIT,
+  SUBAGENT_TAIL_MAX,
+  toSubagentMeta,
+} from './claudeWire';
+
+export interface ClaudeSubagentsHost {
+  readonly emit: EngineEventSink;
+  readonly toolCards: ToolCardController;
+  getSessionId: () => string;
+  getTurnId: () => number;
+  isDisposed: () => boolean;
+  isTurnActive: () => boolean;
+  hasOpenPermissionsOrQuestions?: () => boolean;
+  hasInFlightForegroundWork: () => boolean;
+  getLastActivityAt: () => number;
+  getLastUsage: () => UsageInfo | undefined;
+  tryHandleMonitorNotification: (ev: Record<string, unknown>) => boolean;
+  cancelOpenMonitorCards: (onCleanIds: (id: string) => void) => void;
+  countAliveMonitors: () => number;
+  emitBackgroundStatus: (status: BackgroundStatusSnapshot) => void;
+  finishTurn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void;
+}
+
+export class ClaudeSubagents {
+  readonly turnUsage = new TurnUsageAccumulator();
+  readonly backgroundUsage = new TurnUsageAccumulator();
+  backgroundDurationMs = 0;
+  heldDurationMs = 0;
+  turnHeld = false;
+  agentSettleTimer: NodeJS.Timeout | undefined;
+  lastUsage: UsageInfo | undefined;
+
+  readonly subagentCards = new Map<string, ClaudeSubagentCard>();
+  readonly closedSubagentToolUses = new Map<string, ToolCallContent['subagent']>();
+  asyncTaskIds = new Set<string>();
+  readonly taskIdToToolUse = new Map<string, string>();
+  readonly bgSniffedToolUses = new Set<string>();
+  readonly bgTaskToolUses = new Set<string>();
+  readonly bgTaskTitles = new Map<string, string>();
+  readonly bgReceiptTombstones = new Set<string>();
+  readonly pendingClose = new Map<
+    string,
+    { isError: boolean; summary: string | undefined; turnId: number; timer: NodeJS.Timeout; meta?: ToolCallContent['subagent'] }
+  >();
+  readonly outputPollers = new Map<string, { path: string; offset: number; timer: NodeJS.Timeout }>();
+
+  readonly bg: BackgroundLedger;
+
+  constructor(private readonly host: ClaudeSubagentsHost) {
+    this.bg = new BackgroundLedger(
+      {
+        emit: (s) => this.host.emitBackgroundStatus(s),
+        log: (message, fields) => log.info('engine.claude', message, { sessionId: this.host.getSessionId(), ...fields }),
+      },
+      { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
+    );
+  }
+
+  // --------------------------------------------------- held/background usage
+
+  holdResultUsage(usage: UsageInfo | undefined): void {
+    feedUsage(this.turnUsage, usage, { mode: 'hold' });
+  }
+
+  accumulateHeldResult(usage: UsageInfo, durationMs: number | undefined): void {
+    this.holdResultUsage(usage);
+    this.heldDurationMs += durationMs ?? 0;
+  }
+
+  mergeHeldUsage(
+    usage: UsageInfo | undefined,
+    durationMs: number | undefined,
+  ): { usage: UsageInfo | undefined; durationMs: number | undefined } {
+    const d = this.heldDurationMs;
+    this.heldDurationMs = 0;
+    this.holdResultUsage(usage);
+    const merged = this.turnUsage.finish();
+    const totalDuration = (durationMs ?? 0) + d;
+    return { usage: merged, durationMs: totalDuration > 0 ? totalDuration : undefined };
+  }
+
+  takeBackgroundUsage(): UsageInfo | undefined {
+    const u = this.backgroundUsage.finish();
+    const durationMs = this.backgroundDurationMs;
+    this.backgroundUsage.reset();
+    this.backgroundDurationMs = 0;
+    if (!u) return undefined;
+    return durationMs > 0 ? { ...u, durationMs } : u;
+  }
+
+  // -------------------------------------------------------- background ledger
+
+  /** 后台任务启动嗅探（started 支路）：主线程 Bash / Agent（Task）入参 run_in_background 或 Monitor。 */
+  sniffBackgroundToolUse(id: string, name: string, input: Record<string, unknown>, title: string): void {
+    const isMonitor = name.toLowerCase() === 'monitor';
+    if (!isMonitor && input.run_in_background !== true) return;
+    if (!isMonitor && !/^bash$/i.test(name) && !isSubagentTool(name)) return;
+    if (!this.bg.register(id, { title })) return;
+    this.bgSniffedToolUses.add(id);
+    this.bgTaskToolUses.add(id);
+    this.bgTaskTitles.set(id, title);
+    log.info('engine.claude', 'background task start sniffed from tool args', {
+      alive: this.bg.alive,
+      toolUseId: id,
+      monitor: isMonitor || undefined,
+    });
+  }
+
+  /** 后台任务终态（task_notification = terminated 支路）。 */
+  onTaskTerminated(toolUseId: string): void {
+    const title = this.bgTaskTitles.get(toolUseId);
+    this.bgTaskTitles.delete(toolUseId);
+    this.bg.settle({ title, onUnderflow: 'compensate' });
+  }
+
+  /** 注入/接续回合开始 = 认领一个待接续结果。 */
+  settleBackgroundOnContinuation(): void {
+    this.bg.settleOnContinuation();
+  }
+
+  /** 账本归零并广播 reset（重 spawn 或用户中止收尾用）。 */
+  resetBackgroundLedger(reason: 'spawn' | 'interrupted' = 'spawn'): void {
+    const had = this.bg.hasPending();
+    this.bg.rollback();
+    this.bgTaskTitles.clear();
+    this.bgTaskToolUses.clear();
+    if (had) log.info('engine.claude', 'background ledger reset', { reason });
+  }
+
+  /** 回合收尾快照：是否仍有未完结后台工作（Monitor 仅计活性不计未消停）。 */
+  hasBackgroundPending(): boolean {
+    if (this.bg.pending > 0) return true;
+    const aliveMonitors = this.host.countAliveMonitors();
+    return this.bg.alive > aliveMonitors;
+  }
+
+  /** system/task_notification → 更新/收掉异步子代理或后台 bash / Monitor 卡。 */
+  handleTaskNotification(ev: Record<string, unknown>): void {
+    if (this.host.tryHandleMonitorNotification(ev)) return;
+    const taskId = str(ev.task_id);
+    const toolUseId = str(ev.tool_use_id) ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
+    if (!toolUseId) return;
+    this.asyncTaskIds.delete(toolUseId);
+    if (taskId) this.taskIdToToolUse.delete(taskId);
+    const wasBackground = this.bgTaskToolUses.delete(toolUseId);
+    if (wasBackground) this.onTaskTerminated(toolUseId);
+    this.bgTaskTitles.delete(toolUseId);
+    this.stopOutputPolling(toolUseId);
+    const card = this.subagentCards.get(toolUseId);
+    if (card) {
+      const pc = this.pendingClose.get(toolUseId);
+      if (pc) {
+        clearTimeout(pc.timer);
+        this.pendingClose.delete(toolUseId);
+      }
+      const usage = ev.usage && typeof ev.usage === 'object' ? (ev.usage as Record<string, unknown>) : undefined;
+      if (usage) {
+        const totalTokens = num(usage.total_tokens);
+        const toolUses = num(usage.tool_uses);
+        const durationMs = num(usage.duration_ms);
+        if (totalTokens != null || toolUses != null || durationMs != null) {
+          card.stats = {
+            totalTokens: totalTokens ?? card.stats?.totalTokens,
+            totalToolUseCount: toolUses ?? card.stats?.totalToolUseCount,
+            totalDurationMs: durationMs ?? card.stats?.totalDurationMs,
+          };
+        }
+      }
+      const meta = toSubagentMeta(card);
+      card.stream.close();
+      boundedMapSet(this.closedSubagentToolUses, toolUseId, meta, 64);
+      this.subagentCards.delete(toolUseId);
+      if (this.bgSniffedToolUses.delete(toolUseId)) boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
+      const status = str(ev.status);
+      const engineSummary = str(ev.summary);
+      const fallback = card.textBuf.trim();
+      const summary = engineSummary ? engineSummary : fallback ? fallback : undefined;
+      this.host.toolCards.emitSingle({
+        turnId: this.host.getTurnId(),
+        toolCallId: toolUseId,
+        status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
+        content: buildToolContent({
+          background: false,
+          receipt: false,
+          text: summary,
+          subagent: meta,
+        }),
+      });
+    } else if (this.bgSniffedToolUses.delete(toolUseId)) {
+      boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
+      const status = str(ev.status);
+      const summary = str(ev.summary);
+      this.host.toolCards.emitSingle({
+        turnId: this.host.getTurnId(),
+        toolCallId: toolUseId,
+        status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
+        content: buildToolContent({
+          background: false,
+          receipt: false,
+          text: summary ? summary : undefined,
+        }),
+      });
+    }
+    if (this.asyncTaskIds.size === 0 && this.turnHeld) this.armAgentSettleFallback();
+  }
+
+  /** 全部后台 Agent 收卡后的兜底收回合：静默满窗才真正收尾。 */
+  armAgentSettleFallback(): void {
+    if (this.agentSettleTimer) clearTimeout(this.agentSettleTimer);
+    this.agentSettleTimer = setTimeout(() => {
+      this.agentSettleTimer = undefined;
+      if (!this.turnHeld || !this.host.isTurnActive() || this.asyncTaskIds.size > 0) return;
+      if (this.host.hasOpenPermissionsOrQuestions?.()) {
+        this.armAgentSettleFallback();
+        return;
+      }
+      if (this.host.hasInFlightForegroundWork()) {
+        this.armAgentSettleFallback();
+        return;
+      }
+      if (Date.now() - this.host.getLastActivityAt() < AGENT_SETTLE_FALLBACK_MS) {
+        this.armAgentSettleFallback();
+        return;
+      }
+      log.warn('engine.claude', 'background agents settled but no injected turn followed — finishing turn', {
+        turnId: this.host.getTurnId(),
+      });
+      const merged = this.mergeHeldUsage(undefined, undefined);
+      this.host.finishTurn('end_turn', undefined, merged.usage ?? this.host.getLastUsage(), merged.durationMs);
+    }, AGENT_SETTLE_FALLBACK_MS);
+    this.agentSettleTimer.unref?.();
+  }
+
+  clearAgentSettleTimer(): void {
+    if (!this.agentSettleTimer) return;
+    clearTimeout(this.agentSettleTimer);
+    this.agentSettleTimer = undefined;
+  }
+
+  /** 清理在途 Monitor 占用标记时的回调。 */
+  cleanMonitorIds(id: string): void {
+    this.bgSniffedToolUses.delete(id);
+    this.bgTaskToolUses.delete(id);
+    this.bgTaskTitles.delete(id);
+    this.asyncTaskIds.delete(id);
+    this.stopOutputPolling(id);
+  }
+
+  /** 进程退出/reset/dispose 时收掉所有未收尾子代理卡与后台命令卡。 */
+  cancelOpenSubagentCards(): void {
+    this.host.cancelOpenMonitorCards((id) => this.cleanMonitorIds(id));
+    for (const [id, card] of this.subagentCards) {
+      card.stream.close();
+      this.host.toolCards.emitSingle({
+        turnId: this.host.getTurnId(),
+        toolCallId: id,
+        status: 'canceled',
+        content: buildToolContent({ background: false }),
+      });
+    }
+    this.subagentCards.clear();
+    for (const id of this.bgSniffedToolUses) {
+      this.host.toolCards.emitSingle({
+        turnId: this.host.getTurnId(),
+        toolCallId: id,
+        status: 'canceled',
+        content: buildToolContent({ background: false, receipt: false }),
+      });
+    }
+    this.bgSniffedToolUses.clear();
+    this.bgTaskTitles.clear();
+    this.bgReceiptTombstones.clear();
+    for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
+    this.pendingClose.clear();
+    this.asyncTaskIds.clear();
+    this.taskIdToToolUse.clear();
+    this.closedSubagentToolUses.clear();
+  }
+
+  // ------------------------------------------------------- subagent cards/io
+
+  /** 同步子代理收卡去抖。 */
+  scheduleSubagentClose(
+    id: string,
+    isError: boolean,
+    summary: string | undefined,
+    turnId: number,
+    meta?: ToolCallContent['subagent'],
+  ): void {
+    const prev = this.pendingClose.get(id);
+    if (prev) clearTimeout(prev.timer);
+    const timer = setTimeout(() => {
+      this.pendingClose.delete(id);
+      const payload = buildToolContent({ text: summary, subagent: meta }) ?? {};
+      this.host.toolCards.emitSingle({
+        turnId,
+        toolCallId: id,
+        status: isError ? 'failed' : 'completed',
+        content: payload,
+      });
+    }, SUBAGENT_CLOSE_DELAY_MS);
+    timer.unref?.();
+    this.pendingClose.set(id, { isError, summary, turnId, timer, meta });
+  }
+
+  subagentCard(taskToolUseId: string): ClaudeSubagentCard {
+    let card = this.subagentCards.get(taskToolUseId);
+    if (card) return card;
+    card = {
+      textBuf: '',
+      thinkBuf: '',
+      tail: [],
+      events: [],
+      stream: new SubagentStream({ emit: (frame) => this.emitSubagentFrame(taskToolUseId, frame) }),
+    };
+    this.subagentCards.set(taskToolUseId, card);
+    return card;
+  }
+
+  subagentStream(subagentId: string): SubagentStream | undefined {
+    return this.subagentCards.get(subagentId)?.stream;
+  }
+
+  pushSubagentLine(
+    taskToolUseId: string,
+    text: string,
+    force: boolean,
+    source: 'text' | 'think' | 'tool',
+    event?: SubagentProgressEvent,
+  ): void {
+    const card = this.subagentCards.get(taskToolUseId);
+    if (!card) return;
+    let line: string;
+    if (source === 'tool') {
+      line = text;
+    } else {
+      if (source === 'text') {
+        card.textBuf += text;
+        line = lastLine(card.textBuf.slice(-SUBAGENT_PROGRESS_LINE_TAIL));
+      } else {
+        card.thinkBuf = (card.thinkBuf + text).slice(-1000);
+        line = lastLine(card.thinkBuf);
+      }
+      if (!line) return;
+    }
+    if (card.tail[card.tail.length - 1] !== line) {
+      card.tail.push(line);
+      if (card.tail.length > SUBAGENT_TAIL_MAX) card.tail.shift();
+    }
+    if (event) {
+      card.events.push(event);
+      if (card.events.length > SUBAGENT_EVENTS_MAX) card.events.splice(0, card.events.length - SUBAGENT_EVENTS_MAX);
+    }
+    if (!force) {
+      const pc = this.pendingClose.get(taskToolUseId);
+      if (pc) this.scheduleSubagentClose(taskToolUseId, pc.isError, pc.summary, pc.turnId, pc.meta);
+    }
+    card.stream.setLine(line, { force });
+  }
+
+  markSubagentDelta(taskToolUseId: string, kind: 'text' | 'think'): void {
+    const card = this.subagentCards.get(taskToolUseId);
+    if (!card) return;
+    if (kind === 'text') card.sawTextDelta = true;
+    else card.sawThinkDelta = true;
+  }
+
+  private emitSubagentFrame(taskToolUseId: string, frame: SubagentProgressFrame): void {
+    const card = this.subagentCards.get(taskToolUseId);
+    if (!card) return;
+    const built = buildToolCard({
+      turnId: this.host.getTurnId(),
+      toolCallId: taskToolUseId,
+      content: buildToolContent({
+        progress: frame.transcript
+          ? frame
+          : { ...frame, tail: card.tail.slice(-SUBAGENT_TAIL_EMIT), events: card.events.slice(-SUBAGENT_EVENTS_EMIT) },
+        subagent: frame.transcript ? undefined : toSubagentMeta(card),
+      }),
+    });
+    if (built) this.host.emit(built);
+  }
+
+  startOutputPolling(toolUseId: string, path: string): void {
+    this.stopOutputPolling(toolUseId);
+    const poller = { path, offset: 0, timer: setInterval(() => void this.pollOutputFile(toolUseId), 1000) };
+    poller.timer.unref?.();
+    this.outputPollers.set(toolUseId, poller);
+    log.info('engine.claude', 'subagent output polling started', { toolUseId, path });
+    void this.pollOutputFile(toolUseId);
+  }
+
+  async pollOutputFile(toolUseId: string): Promise<void> {
+    const poller = this.outputPollers.get(toolUseId);
+    if (!poller || this.host.isDisposed()) return;
+    try {
+      const handle = await open(poller.path, 'r');
+      try {
+        const stat = await handle.stat();
+        if (stat.size <= poller.offset) return;
+        const size = Math.min(stat.size - poller.offset, 256 * 1024);
+        const buf = Buffer.alloc(size);
+        const { bytesRead } = await handle.read(buf, 0, size, poller.offset);
+        if (bytesRead <= 0) return;
+        poller.offset += bytesRead;
+        const text = buf.toString('utf8', 0, bytesRead);
+        const lines = text.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+        for (const line of lines) {
+          this.pushSubagentLine(toolUseId, line, false, 'text', { kind: 'text', title: line.slice(0, 200), ts: Date.now() });
+        }
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      /* 文件尚未出现/已删除：下一拍继续；终态或 dispose 会清掉 poller */
+    }
+  }
+
+  stopOutputPolling(toolUseId: string): void {
+    const poller = this.outputPollers.get(toolUseId);
+    if (!poller) return;
+    clearInterval(poller.timer);
+    this.outputPollers.delete(toolUseId);
+    log.info('engine.claude', 'subagent output polling stopped', { toolUseId });
+  }
+
+  stopAllOutputPollers(): void {
+    for (const id of [...this.outputPollers.keys()]) this.stopOutputPolling(id);
+  }
+
+  /** 会话销毁静默清账（不广播取消卡与 reset）。 */
+  disposeOnSessionEnd(): void {
+    this.clearAgentSettleTimer();
+    this.stopAllOutputPollers();
+    for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
+    this.pendingClose.clear();
+    for (const card of this.subagentCards.values()) card.stream.cancel();
+    this.subagentCards.clear();
+    this.asyncTaskIds.clear();
+    this.taskIdToToolUse.clear();
+    this.closedSubagentToolUses.clear();
+    this.bg.quietReset();
+    this.bgSniffedToolUses.clear();
+    this.bgTaskTitles.clear();
+    this.bgTaskToolUses.clear();
+    this.bgReceiptTombstones.clear();
+    this.turnUsage.reset();
+    this.heldDurationMs = 0;
+    this.turnHeld = false;
+  }
+}

@@ -50,11 +50,6 @@
       "statements": 2018,
       "bytes": 187502
     },
-    "src/main/engine/claude/ClaudeAdapter.ts": {
-      "branches": 1461,
-      "statements": 3248,
-      "bytes": 400346
-    },
     "src/main/engine/codex/CodexAdapter.ts": {
       "branches": 666,
       "statements": 1477,
@@ -7575,6 +7570,38 @@
         "branches": 130,
         "statements": 376,
         "bytes": 34954
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1461,
+        "statements": 3248,
+        "bytes": 400346
+      },
+      "to": {
+        "branches": 175,
+        "statements": 643,
+        "bytes": 50731
+      },
+      "reason": "实测下降：branches 1461→175, statements 3248→643, bytes 400346→50731"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 175,
+        "statements": 643,
+        "bytes": 50731
       },
       "to": {
         "branches": 0,
