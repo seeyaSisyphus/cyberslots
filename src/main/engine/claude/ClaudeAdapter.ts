@@ -603,6 +603,7 @@ export class ClaudeAdapter implements EngineAdapter {
       this.turnDone = undefined;
     }
     this.subagents.disposeOnSessionEnd();
+    this.workflows.clearMonitorsOnSessionEnd();
     this.workflows.cancelOpenWorkflowCards();
     this.messageRouter.dispose();
     this.systemRouter.dispose();
@@ -1140,8 +1141,6 @@ export class ClaudeAdapter implements EngineAdapter {
   private set appliedEffort(v: string | undefined) { this.goalRuntime.appliedEffort = v; }
   private get mode(): PermissionMode { return this.goalRuntime.mode; }
   private set mode(v: PermissionMode) { this.goalRuntime.mode = v; }
-  private get plan(): boolean { return this.goalRuntime.plan; }
-  private set plan(v: boolean) { this.goalRuntime.plan = v; }
   private get appliedMode(): { mode: PermissionMode; plan: boolean } { return this.goalRuntime.appliedMode; }
   private set appliedMode(v: { mode: PermissionMode; plan: boolean }) { this.goalRuntime.appliedMode = v; }
   private get pendingModePushes(): Map<string, { mode: PermissionMode; plan: boolean }> {

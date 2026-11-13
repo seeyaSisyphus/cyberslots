@@ -264,6 +264,12 @@ export class ClaudeWorkflows {
     this.monitorTaskIdToToolUse.clear();
   }
 
+  /** 会话结束/销毁：静默清零在途 Monitor 状态，不广播 canceled。 */
+  clearMonitorsOnSessionEnd(): void {
+    this.monitorCards.clear();
+    this.monitorTaskIdToToolUse.clear();
+  }
+
   /** 统计仍在账本中占 alive 的 Monitor 数量（Monitor 不算回合未消停）。 */
   countAliveMonitors(): number {
     let alive = 0;

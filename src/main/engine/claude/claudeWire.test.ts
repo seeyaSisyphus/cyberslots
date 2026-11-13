@@ -19,6 +19,7 @@ import {
   parseEffortOptions,
   pickTranscriptDir,
   readCompactTokens,
+  stripAnsi,
   summarizeProposalInput,
   toReviewFinding,
   toSubagentMeta,
@@ -101,5 +102,11 @@ describe('claudeWire pure helpers', () => {
     boundedMapSet(map, 'b', 2, 2);
     boundedMapSet(map, 'c', 3, 2);
     expect([...map.keys()]).toEqual(['b', 'c']);
+  });
+
+  it('strips real ANSI SGR sequences without touching literal bracket text', () => {
+    expect(stripAnsi('\u001b[31merror\u001b[0m')).toBe('error');
+    expect(stripAnsi('echo [31m literal')).toBe('echo [31m literal');
+    expect(backgroundTaskTitle('Bash', { command: '\u001b[32mnpm test\u001b[0m' }, '/repo')).toBe('npm test');
   });
 });

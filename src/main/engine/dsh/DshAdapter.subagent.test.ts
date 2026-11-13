@@ -1012,4 +1012,21 @@ describe('dsh 子代理卡 · 子会话实时流（运行中可见）', () => {
     await adapters.at(-1)!.dispose();
     expect(childListeners.has(CHILD_A)).toBe(false);
   });
+
+  it('★ 认领帧经 ToolCardController 进账：unknown + name 在 completed 终态帧全量保留', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-u1', '未知模式', '查'));
+    h.feed(catalogFrame(3, CHILD_A, '未知模式', 'unknown', 'reviewer'));
+    h.feed(resultFrame(4, 'call-u1', 'started subagent reviewer'));
+
+    const summary = `Background subagent ${CHILD_A} finished and will do no further work unless you send it more.`;
+    h.feed(settledFrame(5, CHILD_A, summary, 'done'));
+
+    const completedCard = upserts(h.events).find(
+      (c) => c.toolCallId === 'call-u1' && c.status === 'completed',
+    );
+    expect(completedCard?.content?.subagent?.name).toBe('reviewer');
+    expect(completedCard?.content?.bgTracking).toBe('detached');
+  });
 });

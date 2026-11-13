@@ -414,10 +414,11 @@ export class OmpAdapter implements EngineAdapter {
     this.background.settleLostBackgroundTasks(
       L('引擎已结束，任务结果未知', 'Engine disposed before the task reported a result'),
     );
-    this.background.clearAll();
+    this.background.resetBackgroundLedger();
+    this.background.clearScanLens();
     this.turnWatchdog.disarm();
     this.subagentBatch.dispose();
-    this.toolCards.clear({ keepSettled: true });
+    this.toolCards.clear();
     const orphanPrompt = this.turnLifecycle.pendingPrompt;
     this.turnLifecycle.dispose();
     this.runtimeSync.settleCommandsReady();

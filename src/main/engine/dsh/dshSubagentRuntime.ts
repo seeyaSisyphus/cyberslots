@@ -149,7 +149,7 @@ export class DshSubagentRuntime {
     });
     if (mode !== 'one-shot') this.host.subagentBg.register(childId, pending.label);
     const frame = dshSubagentClaimCard(pending.turnId, pending.callId, name, mode);
-    if (frame) this.host.emit(frame);
+    if (frame) this.host.emitToolOpen(frame);
     if (mode !== 'external') this.startChildStream(childId, pending.callId, mode);
   }
 

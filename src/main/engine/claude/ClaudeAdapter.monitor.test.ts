@@ -387,4 +387,20 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
     expect(as.asyncTaskIds.has('ghost-mon')).toBe(false);
     expect(as.asyncTaskIds.has('ghost-shell')).toBe(false);
   });
+
+  it('dispose：静默清理在途 Monitor 映射，不广播 canceled', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(toolUse('mon-1', { description: '等待 dev server', command: 'npm run dev' }));
+    as.handleLine(taskStarted('task-1', 'mon-1'));
+    expect(as.monitorCards.size).toBe(1);
+    expect(as.monitorTaskIdToToolUse.size).toBe(1);
+
+    const before = events.length;
+    await adapter.dispose();
+
+    expect(as.monitorCards.size).toBe(0);
+    expect(as.monitorTaskIdToToolUse.size).toBe(0);
+    expect(monitorCards(events.slice(before))).toHaveLength(0);
+    expect(monitorCards(events).some((c) => c.status === 'canceled')).toBe(false);
+  });
 });

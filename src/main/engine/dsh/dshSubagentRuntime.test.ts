@@ -108,7 +108,9 @@ describe('DshSubagentRuntime', () => {
     h.rt.attachSubagentCatalog('child-1', 'worker-a', 'unknown', 'reviewer');
     expect(h.rt.pendingSubagents).toHaveLength(0);
     expect(h.subagentBgCalls.registered).toEqual([{ childId: 'child-1', label: 'worker-a' }]);
-    expect(h.events.some((e) => e.type === 'tool.upsert' && e.content?.bgTracking === 'detached')).toBe(true);
+    expect(
+      h.opens.some((f) => f.content?.bgTracking === 'detached' && f.content?.subagent?.name === 'reviewer'),
+    ).toBe(true);
     expect(h.streamListeners.has('child-1')).toBe(true);
 
     // external 不开子流，one-shot 不记入 subagentBackground

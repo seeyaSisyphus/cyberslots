@@ -350,7 +350,7 @@ export function toolSubject(name: string, input: Record<string, unknown>): strin
 
 /** 剥终端色码（命令原文可能带 ANSI 转义）。 */
 export function stripAnsi(s: string): string {
-  return s.replace(/ \[[0-9;]*m/g, '');
+  return s.replace(/\u001b\[[0-9;]*m/g, '');
 }
 
 /** 后台任务公告标题（优先 description，缺失时退到剥包装/首行/60 字命令摘要）。 */

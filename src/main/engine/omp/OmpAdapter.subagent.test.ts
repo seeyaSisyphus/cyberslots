@@ -657,4 +657,21 @@ describe('OmpAdapter 子代理体验修复', () => {
     expect(r.nextSeq).toBe(2);
     void adapter.dispose();
   });
+
+  it('dispose：在途后台异步任务触发 bgLedger.rollback() 清零并广播 reset', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'agent_start' });
+    as.handleFrame({ type: 'agent_end', yielded: true, isTerminal: false, awaitingAsyncWork: true });
+    expect(as.bgLedger.alive).toBe(1);
+
+    await adapter.dispose();
+
+    expect(as.bgLedger.alive).toBe(0);
+    expect(as.bgLedger.pending).toBe(0);
+    expect(
+      events.some(
+        (e) => e.type === 'background.status' && e.change === 'reset' && e.alive === 0 && e.pending === 0,
+      ),
+    ).toBe(true);
+  });
 });
