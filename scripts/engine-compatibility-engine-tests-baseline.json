@@ -295,10 +295,6 @@
     },
     {
       "file": "src/main/engine/claude/ClaudeAdapter.test.ts",
-      "hash": "27f8ca3d90c0a3b753832c37ff418f9f38e29ae48fe2338209ad61de87d07627"
-    },
-    {
-      "file": "src/main/engine/claude/ClaudeAdapter.test.ts",
       "hash": "36030bce02f3815ba91f856ec82e7f5ca3dcd5331785a6e25d26a2feb0cf8a31"
     },
     {

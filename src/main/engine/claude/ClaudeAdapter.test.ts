@@ -308,7 +308,7 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       vi.advanceTimersByTime(16_000);
       expect(turnEnded(events)).toHaveLength(0);
       // 应答清账后：下一轮兜底恢复正常判定并收尾。
-      (as as unknown as { questionFlows: Map<string, unknown> }).questionFlows.clear();
+      adapter.answerPermission(permRequests(events)[0]!.requestId, 'skip');
       vi.advanceTimersByTime(16_000);
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);

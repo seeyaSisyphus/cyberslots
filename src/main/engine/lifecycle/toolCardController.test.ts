@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ToolCallContent } from '@shared/types';
-import type { ToolUpsertEvent } from '../toolCard';
+import { SettledTools, type ToolUpsertEvent } from '../toolCard';
 import {
   ToolCardController,
   changedToolContent,
@@ -303,6 +303,54 @@ describe('ToolCardController', () => {
     ctrl.open({ turnId: 2, toolCallId: 'loss-test', status: 'in_progress', content: { command: 'pwd' } });
     ctrl.settle({ turnId: 2, toolCallId: 'loss-test', status: 'completed', content: { text: 'ok' } });
     expect(lostReports).toEqual([{ toolCallId: 'loss-test', lostKeys: ['command'] }]);
+    spy.mockRestore();
+  });
+
+  it('terminalMode=patch 遇到 settle 丢键时会把丢失的开卡 content 补回终态帧，并支持注入外部 SettledTools', () => {
+    const events: ToolUpsertEvent[] = [];
+    const lostReports: Array<{ toolCallId: string; lostKeys: string[] }> = [];
+    const sharedSettled = new SettledTools();
+    sharedSettled.mark('pre-settled', 'canceled');
+
+    const ctrl = new ToolCardController({
+      emit: (ev) => events.push(ev),
+      terminalMode: 'patch',
+      settledGuard: true,
+      settled: sharedSettled,
+      onLostContent: (info) => lostReports.push(info),
+    });
+
+    // External SettledTools guard drops stale open frame
+    const blocked = ctrl.open({
+      turnId: 1,
+      toolCallId: 'pre-settled',
+      status: 'in_progress',
+    });
+    expect(blocked?.status).toBe('canceled');
+
+    ctrl.open({
+      turnId: 1,
+      toolCallId: 'patch-loss',
+      toolName: 'Bash',
+      status: 'in_progress',
+      content: { command: 'echo hi' },
+    });
+    const spy = vi.spyOn(ToolCardRegistry.prototype, 'settle').mockReturnValueOnce({
+      toolCallId: 'patch-loss',
+      turnId: 1,
+      status: 'completed',
+      terminal: true,
+      content: { text: 'hi' },
+    });
+    const settledFrame = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'patch-loss',
+      status: 'completed',
+      content: { text: 'hi' },
+    });
+    expect(lostReports).toEqual([{ toolCallId: 'patch-loss', lostKeys: ['command'] }]);
+    expect(settledFrame?.content?.command).toBe('echo hi');
+    expect(settledFrame?.content?.text).toBe('hi');
     spy.mockRestore();
   });
 });

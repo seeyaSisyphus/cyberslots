@@ -1,12 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-12",
-  "reason": "Wave 2b: Kimi, Codex, Opencode adopt ToolCardController",
-  "files": {
-    "src/main/engine/claude/ClaudeAdapter.ts": {
-      "raw": 0,
-      "terminal": 14,
-      "fingerprint": "c905173da4db410d"
-    }
-  }
+  "updatedAt": "2026-11-13",
+  "reason": "ClaudeAdapter adopted ToolCardController and QuestionFlowController (Wave 2c): 14 terminal bypasses removed, all engines now at 0",
+  "files": {}
 }

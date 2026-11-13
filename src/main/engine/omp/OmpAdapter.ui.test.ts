@@ -320,6 +320,33 @@ describe('OmpAdapter 提问', () => {
     expect(cards[2]!.canBack).toBeUndefined();
   });
 
+  it('ask 回上一题后改答再完成 → 以改答后的选项整单回包', () => {
+    const { adapter, as, transport } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ask-back-finish',
+      method: 'ask',
+      questions: [
+        { id: 'a', question: 'A?', options: [{ label: 'x' }, { label: 'y' }] },
+        { id: 'b', question: 'B?', options: [{ label: 'z' }] },
+      ],
+    });
+    adapter.answerPermission('ask-back-finish#0', 'x');
+    adapter.answerPermission('ask-back-finish#1', '__back__');
+    adapter.answerPermission('ask-back-finish#0', 'y');
+    adapter.answerPermission('ask-back-finish#1', 'z');
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'ask-back-finish',
+        answers: [
+          { id: 'a', selectedOptions: ['y'] },
+          { id: 'b', selectedOptions: ['z'] },
+        ],
+      },
+    ]);
+  });
+
   it('无人值守：ask 立即按 recommended 整单作答（不出卡）', () => {
     const { as, events, transport } = makeAdapter({ unattended: true });
     as.handleFrame({

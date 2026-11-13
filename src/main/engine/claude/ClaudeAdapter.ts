@@ -78,15 +78,12 @@ import {
   buildToolCard,
   buildToolContent,
   syntheticCardId,
-  type ToolCardFrame,
-  type ToolCardOpts,
-  type ToolUpsertEvent,
 } from '../toolCard';
-import { ToolCardRegistry, type ToolCardPatch } from '../lifecycle/toolCardRegistry';
+import { ToolCardController } from '../lifecycle/toolCardController';
 import {
-  QuestionRegistry,
+  QuestionFlowController,
   type QuestionSettleReason,
-} from '../lifecycle/questionRegistry';
+} from '../lifecycle/questionFlowController';
 import {
   isWorkflowToolName,
   mapWorkflowAgentState,
@@ -370,142 +367,6 @@ interface PendingQuestionFlow {
   turnId: number;
 }
 
-/**
- * 提问流聚合（**纯协议面**）：只记 flow 的原始输入 / 已收答案 / 卡片序号索引。
- * 待答、作答、结清状态全部归 `QuestionRegistry` —— 这里不存第二份「未答状态」。
- * 对外保留 Map 形状（`size`/迭代/`clear`），旧内部单测用 `clear()` 模拟应答清账时
- * 会走 registry 的 `settleOpen`，不会再留下一份可漂移的 pending 账。
- */
-class ClaudeQuestionFlows {
-  private readonly flows = new Map<string, PendingQuestionFlow>();
-
-  constructor(private readonly registry: QuestionRegistry) {}
-
-  /** 仍有 pending 提问卡的 flow 数（状态真源在 registry）。 */
-  get size(): number {
-    return this.registry.pendingCount();
-  }
-
-  get(uiId: string): PendingQuestionFlow | undefined {
-    return this.flows.get(uiId);
-  }
-
-  set(uiId: string, flow: PendingQuestionFlow): this {
-    this.flows.set(uiId, flow);
-    return this;
-  }
-
-  delete(uiId: string): boolean {
-    return this.flows.delete(uiId);
-  }
-
-  values(): IterableIterator<PendingQuestionFlow> {
-    return this.flows.values();
-  }
-
-  entries(): IterableIterator<[string, PendingQuestionFlow]> {
-    return this.flows.entries();
-  }
-
-  [Symbol.iterator](): IterableIterator<[string, PendingQuestionFlow]> {
-    return this.flows.entries();
-  }
-
-  /** 整批作废：先按原因结清 registry（未答 cancelled，已答按答案结算），再丢聚合。 */
-  clear(reason: QuestionSettleReason = 'cancel'): void {
-    this.flows.clear();
-    this.registry.settleOpen(reason);
-  }
-
-  /** 只丢聚合（registry 已由调用方逐张结清）：不触发二次结算。 */
-  deleteAll(): void {
-    this.flows.clear();
-  }
-}
-
-/**
- * 子问题卡索引（requestId `${uiId}#${idx}` → 所属 flow + 序号）。
- *
- * **待答/作答/结清状态归 `QuestionRegistry`**，这里只回答「这张卡属于哪个 flow 的
- * 第几问」；`size` 与 `delete` 都落到 registry（settle），不再有第二份可漂移的
- * pending 映射（与 kimi `KimiQuestionSteps` 同构）。
- */
-class ClaudeQuestionSteps {
-  private readonly index = new Map<string, { flow: PendingQuestionFlow; idx: number }>();
-
-  constructor(private readonly registry: QuestionRegistry) {}
-
-  get size(): number {
-    return this.registry.pendingCount();
-  }
-
-  get(requestId: string): { flow: PendingQuestionFlow; idx: number } | undefined {
-    return this.index.get(requestId);
-  }
-
-  keys(): IterableIterator<string> {
-    return this.index.keys();
-  }
-
-  entries(): IterableIterator<[string, { flow: PendingQuestionFlow; idx: number }]> {
-    return this.index.entries();
-  }
-
-  [Symbol.iterator](): IterableIterator<[string, { flow: PendingQuestionFlow; idx: number }]> {
-    return this.index.entries();
-  }
-
-  /** 出卡：绑定 flow 序号 + 在 registry 开卡（同一 pending 卡重复绑定幂等）。 */
-  bind(
-    requestId: string,
-    flow: PendingQuestionFlow,
-    idx: number,
-    options: readonly PermissionOptionView[],
-  ): void {
-    const q = flow.questions[idx]!;
-    this.registry.open(requestId, {
-      options,
-      multi: q.multiSelect,
-      ...(q.header === undefined ? {} : { header: q.header }),
-      flowId: flow.uiId,
-      turnId: flow.turnId,
-    });
-    this.index.set(requestId, { flow, idx });
-  }
-
-  /** 收卡：注销索引 + 结清（已答卡按答案结算 —— 答案不因收卡丢失）。 */
-  delete(requestId: string): boolean {
-    this.index.delete(requestId);
-    return this.registry.settle(requestId, 'cancelled') !== undefined;
-  }
-
-  /** 只注销索引（作答已显式 settle 过；重复 settle 幂等，这里避免误传口径）。 */
-  drop(requestId: string): void {
-    this.index.delete(requestId);
-  }
-
-  /** 某 flow 的其余在册卡整批注销并结清（跳过/取消 = 整单放弃）。 */
-  clearFlow(flow: PendingQuestionFlow): void {
-    for (const [requestId, step] of [...this.index]) {
-      if (step.flow !== flow) continue;
-      this.index.delete(requestId);
-      this.registry.settle(requestId, 'cancelled');
-    }
-  }
-
-  /** 整批结清（会话终态）：未答 cancelled，已答按答案结算。 */
-  clear(reason: QuestionSettleReason = 'cancel'): void {
-    this.index.clear();
-    this.registry.settleOpen(reason);
-  }
-
-  /** 引擎换代 / 适配器重启：索引与状态整代作废（旧代答案不会串到新卡）。 */
-  reset(): void {
-    this.index.clear();
-    this.registry.clear();
-  }
-}
-
 /** 一条在途的「撤回引导」请求（`cancel_async_message`）。
  *
  *  两段式等待（协议事实）：
@@ -669,24 +530,30 @@ export class ClaudeAdapter implements EngineAdapter {
   private readonly inFlightFrameIds = new Set<string>();
   /** 待应答的 can_use_tool 权限请求（requestId → pending）。 */
   private readonly pendingPermissions = new Map<string, PendingPermission>();
-  /** AskUserQuestion 提问卡**状态机**（内核件 `lifecycle/questionRegistry`）：
-   *  作答/结清/跨代语义全归它，提问流与卡片索引只是协议聚合（无第二份未答状态）。 */
-  private readonly questions = new QuestionRegistry();
-  /** AskUserQuestion 提问流聚合（uiId → flow）：只承载协议输入与已收答案。 */
-  private readonly questionFlows = new ClaudeQuestionFlows(this.questions);
-  /** 子问题卡 requestId（`${uiId}#${idx}`）→ 所属流 + 序号（纯索引，状态在 registry）。 */
-  private readonly questionSteps = new ClaudeQuestionSteps(this.questions);
+  /** AskUserQuestion 提问流控制器（内核件 `lifecycle/questionFlowController`）。 */
+  private readonly questions = new QuestionFlowController<PendingQuestionFlow>({
+    emit: (ev) => this.emit(ev),
+  });
   /** **在途前台工具账**：tool_use 入账、其 tool_result 出账（回合起点 `prompt()` 清空）。
    *  唯一用途是**回合活性判据** —— 兜底收回合（armAgentSettleFallback）据此区分
    *  「引擎真消停」与「前台工具正在长执行」（后者零协议帧，与前者在事件流上同形）。
    *  ⚠ 生命周期守卫，勿当展示缓存删。子代理转发的内部工具调用在 emitToolUse 的
    *  `if (subagentId)` 早退处返回（不到入账点），故本账只含主线程工具。 */
   private readonly toolCallSeen = new Set<string>();
-  /** 工具卡生命周期内核：claude 这边只接 **tool_use 开卡 / tool_result 终态** 主生命周期
-   *  （见 `openToolCard` / `settleToolCard`）。registry 是「终态只能 merge」的结构性保证；
-   *  其余标题/元数据/进度补丁帧保持原有构造路径（它们是**补丁语义**，不走 registry 发帧）。
-   *  生命周期与 `toolCallSeen` 同点清空（spawn / reset / prompt 起点 / dispose）。 */
-  private readonly toolCards = new ToolCardRegistry();
+  /** 工具卡生命周期控制器（内核件 `lifecycle/toolCardController`）：开卡/终态合并与单帧终态收口。 */
+  private readonly toolCards = new ToolCardController({
+    emit: (ev) => this.emit(ev),
+    getCwd: () => this.opts.cwd,
+    cleanTitle: 'execute-only',
+    terminalMode: 'patch',
+    openMode: 'full',
+    onLostContent: ({ toolCallId, lostKeys }) => {
+      log.warn('engine.claude', 'tool card settle lost open structure — repaired in frame', {
+        toolCallId,
+        keys: lostKeys.join(','),
+      });
+    },
+  });
   /** 本代**已发过工具卡**的主线程 tool_use_id（有界 FIFO）：`tool_use_summary` 只许
    *  认领这些 id。对未知 id 发 `tool.upsert` 会在 fold 里**新建**一张 pending 卡
    *  （标题 = UUID、永久转圈）—— 宁可丢弃摘要，绝不凭空造卡。 */
@@ -1325,13 +1192,12 @@ export class ClaudeAdapter implements EngineAdapter {
       this.pendingPermissions.delete(id);
     }
     // 提问流同样清账（未收齐的 AskUserQuestion 一律拒绝放行）。
-    for (const [, flow] of this.questionFlows) {
+    for (const flow of this.questions.flowValues()) {
       this.respondPermission(flow.cliRequestId, { behavior: 'deny', message: 'session disposed' });
     }
     // dispose 出口：未答问题显式结清（cancelled），不留 pending；随后整代作废。
     this.questions.settleOpen('dispose');
-    this.questionFlows.deleteAll();
-    this.questionSteps.reset();
+    this.questions.clear();
     // 待确认 steer 清账（会话销毁）：不发确认 —— 引擎已随会话消失，那条 steer
     // 永远不会被消费。`SessionManager` 的 60s 兜底会照常回显并记 steer-unconfirmed。
     // 在途撤回请求同样作废（等待器以 'unknown' 收口）。
@@ -2210,24 +2076,24 @@ export class ClaudeAdapter implements EngineAdapter {
       this.emit({ type: 'permission.resolved', requestId: uiId });
       closed = true;
     }
-    for (const [uiId, flow] of [...this.questionFlows]) {
+    for (const [uiId, flow] of [...this.questions.flowsIterable()]) {
       if (flow.cliRequestId !== requestId) continue;
-      this.questionFlows.delete(uiId);
-      for (const [stepId, step] of [...this.questionSteps]) {
-        if (step.flow !== flow) continue;
-        // 引擎撤回 = 取消口径；已答卡按答案结算并由 echo 回带（答案不因收卡丢）。
-        this.questionSteps.delete(stepId);
-        this.emit({
-          type: 'permission.resolved',
-          requestId: stepId,
-          ...(this.questionEcho(stepId) ?? {}),
-        });
-      }
+      // 引擎撤回 = 取消口径；已答卡按答案结算并由 echo 回带（答案不因收卡丢）。
+      this.questions.finishFlow(uiId, {
+        settleOutcome: 'cancelled',
+        emitResolved: (settled, echo) => {
+          this.emit({
+            type: 'permission.resolved',
+            requestId: settled.requestId,
+            ...(echo ?? {}),
+          });
+        },
+      });
       closed = true;
     }
     if (closed) {
       // 只有全部卡都收完才恢复看门狗；并行工具调用可能还有别的卡在等用户。
-      if (this.pendingPermissions.size === 0 && this.questionFlows.size === 0) {
+      if (this.pendingPermissions.size === 0 && this.questions.flowCount === 0) {
         this.resumeTurnWatchdog();
       }
       this.emitStatusAfterAnswer();
@@ -2288,18 +2154,13 @@ export class ClaudeAdapter implements EngineAdapter {
     this.apiRetryNoticeSent = false;
     // 手动 /compact 进行中被 reset：旧卡不能永远停在「正在压缩」——收 canceled。
     if (this.compactStatusSeen && !this.compactCardSettled) {
-      // 未接入（第一刀只管 tool_use/tool_result 主生命周期；压缩卡是合成卡，单独收口）。
-      const card = buildToolCard(
-        {
-          turnId: this.turnId,
-          toolCallId: this.compactCardIdFor(),
-          title: L('压缩已中止', 'Compaction cancelled'),
-          toolKind: 'compact',
-          status: 'canceled',
-        },
-        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-      );
-      if (card) this.emit(card);
+      this.toolCards.emitSingle({
+        turnId: this.turnId,
+        toolCallId: this.compactCardIdFor(),
+        title: L('压缩已中止', 'Compaction cancelled'),
+        toolKind: 'compact',
+        status: 'canceled',
+      });
     }
     this.compactStatusSeen = false;
     this.compactCardSettled = true;
@@ -2863,9 +2724,8 @@ export class ClaudeAdapter implements EngineAdapter {
     // AskUserQuestion 子问题卡 → 提问流记账（选项 label 或 note 原文）。
     // 待答状态以 registry 为准：已结清（回合终态/取消/dispose 已收口）的迟到作答
     // 幂等丢弃 —— 不重复 POST、答案不回退（契约 521 / QuestionRegistry 硬语义）。
-    const step = this.questionSteps.get(requestId);
+    const step = this.questions.pendingStep(requestId);
     if (step) {
-      if (this.questions.get(requestId)?.status !== 'pending') return;
       this.answerQuestionStep(step, optionId, note);
       return;
     }
@@ -3688,18 +3548,13 @@ export class ClaudeAdapter implements EngineAdapter {
     if (!this.compactPromptActive && subtype === 'status' && ev.compact_result === 'failed') {
       if (this.autoCompactFailureTurnId !== this.turnId) {
         this.autoCompactFailureTurnId = this.turnId;
-        // 未接入（第一刀只管 tool_use/tool_result 主生命周期；自动压缩卡是合成卡，单独收口）。
-        const card = buildToolCard(
-          {
-            turnId: this.turnId,
-            toolCallId: this.autoCompactCardIdFor(),
-            title: L('自动压缩失败', 'Auto-compaction failed'),
-            toolKind: 'compact',
-            status: 'failed',
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
-        if (card) this.emit(card);
+        this.toolCards.emitSingle({
+          turnId: this.turnId,
+          toolCallId: this.autoCompactCardIdFor(),
+          title: L('自动压缩失败', 'Auto-compaction failed'),
+          toolKind: 'compact',
+          status: 'failed',
+        });
         const errText = String(ev.compact_error ?? '');
         const overflow = parseContextOverflowError(errText);
         if (overflow?.used !== undefined) {
@@ -3722,18 +3577,13 @@ export class ClaudeAdapter implements EngineAdapter {
       if (ev.status === 'compacting' && !this.compactStatusSeen) {
         this.compactStatusSeen = true;
         this.compactCardSettled = false;
-        // 未接入（第一刀只管 tool_use/tool_result 主生命周期；手动压缩卡是合成卡，单独收口）。
-        const card = buildToolCard(
-          {
-            turnId: this.turnId,
-            toolCallId: this.compactCardIdFor(),
-            title: L('正在压缩上下文…', 'Compacting context…'),
-            toolKind: 'compact',
-            status: 'in_progress',
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
-        if (card) this.emit(card);
+        this.toolCards.emitOpen({
+          turnId: this.turnId,
+          toolCallId: this.compactCardIdFor(),
+          title: L('正在压缩上下文…', 'Compacting context…'),
+          toolKind: 'compact',
+          status: 'in_progress',
+        });
       } else if (ev.compact_result === 'failed') {
         // 手输 /compact 失败在 stdout 上的唯一结构化信号（CLI 2.1.274 实测帧序：
         // status{compacting} → status{status:null, compact_result:'failed',
@@ -3745,18 +3595,13 @@ export class ClaudeAdapter implements EngineAdapter {
         // 经 compactCardSettled 让位。刻意不发 error 事件：回合本身没报错，
         // turnError 会悬挂到下一回合并误派失败通知（turnRetry 契约）。
         this.compactCardSettled = true;
-        // 未接入（同上：压缩卡自身四帧配对，不属 tool_use/tool_result 主生命周期）。
-        const card = buildToolCard(
-          {
-            turnId: this.turnId,
-            toolCallId: this.compactCardIdFor(),
-            title: L('上下文压缩失败', 'Context compaction failed'),
-            toolKind: 'compact',
-            status: 'failed',
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
-        if (card) this.emit(card);
+        this.toolCards.emitSingle({
+          turnId: this.turnId,
+          toolCallId: this.compactCardIdFor(),
+          title: L('上下文压缩失败', 'Context compaction failed'),
+          toolKind: 'compact',
+          status: 'failed',
+        });
         // 拒收文案里的 token 数是这份路由下唯一可信的上下文真值（同会话两条
         // 路由实测差 1.86×）→ 回灌占用环，驱动双端超窗行条与「上下文已满」闸门。
         // size 交 0、窗口由 SessionManager 补齐 —— 与 provider error 收口同口径，
@@ -3785,18 +3630,13 @@ export class ClaudeAdapter implements EngineAdapter {
         const t = formatCompactionTitle(pre, post, this.lastContextSize || undefined, false);
         title = L(t.zh, t.en);
       }
-      // 未接入（同上：压缩卡自身四帧配对，不属 tool_use/tool_result 主生命周期）。
-      const card = buildToolCard(
-        {
-          turnId: this.turnId,
-          toolCallId: this.compactCardIdFor(),
-          title,
-          toolKind: 'compact',
-          status: 'completed',
-        },
-        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-      );
-      if (card) this.emit(card);
+      this.toolCards.emitSingle({
+        turnId: this.turnId,
+        toolCallId: this.compactCardIdFor(),
+        title,
+        toolKind: 'compact',
+        status: 'completed',
+      });
       // 卡已由真实结果收尾 → finishTurn 的兜底不得再覆盖它（同一 toolCallId
       // 的 upsert 会把「已压缩上下文 N→M」顶成「压缩失败」）。
       this.compactCardSettled = true;
@@ -3815,18 +3655,13 @@ export class ClaudeAdapter implements EngineAdapter {
         const t = formatCompactionTitle(pre, post, this.lastContextSize || undefined, true);
         title = L(t.zh, t.en);
       }
-      // 未接入（同上：自动压缩卡单帧全量，不属 tool_use/tool_result 主生命周期）。
-      const card = buildToolCard(
-        {
-          turnId: this.turnId,
-          toolCallId: this.autoCompactCardIdFor(),
-          title,
-          toolKind: 'compact',
-          status: 'completed',
-        },
-        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-      );
-      if (card) this.emit(card);
+      this.toolCards.emitSingle({
+        turnId: this.turnId,
+        toolCallId: this.autoCompactCardIdFor(),
+        title,
+        toolKind: 'compact',
+        status: 'completed',
+      });
       // 同源把压缩后占用刷回应用层（见 applyCompactTokens）。
       this.applyCompactTokens(post);
       return;
@@ -4105,25 +3940,20 @@ export class ClaudeAdapter implements EngineAdapter {
         // Monitor 终态不会自起接续回合：不进 pending（否则完成语义空等 30s）。
         expectContinuation: false,
       });
-      // 未接入（第一刀只管 tool_use/tool_result 主生命周期；Monitor 终态走独立 task 台账）。
-      const card = buildToolCard(
-        {
-          turnId: this.turnId,
-          toolCallId: monitorToolUseId,
-          title: monitorEntry.title,
-          toolKind: 'other',
-          toolName: 'Monitor',
-          status: stopped ? 'canceled' : failed ? 'failed' : 'completed',
-          content: buildToolContent({
-            monitor: updated,
-            // 事件帧挂过 background:true，终态必须显式翻回（浅合并不会自动清）。
-            background: false,
-            ...(summary ? { text: summary } : {}),
-          }),
-        },
-        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-      );
-      if (card) this.emit(card);
+      this.toolCards.emitSingle({
+        turnId: this.turnId,
+        toolCallId: monitorToolUseId,
+        title: monitorEntry.title,
+        toolKind: 'other',
+        toolName: 'Monitor',
+        status: stopped ? 'canceled' : failed ? 'failed' : 'completed',
+        content: buildToolContent({
+          monitor: updated,
+          // 事件帧挂过 background:true，终态必须显式翻回（浅合并不会自动清）。
+          background: false,
+          ...(summary ? { text: summary } : {}),
+        }),
+      });
       return;
     }
     const toolUseId = str(ev.tool_use_id) ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
@@ -4190,8 +4020,7 @@ export class ClaudeAdapter implements EngineAdapter {
         const engineSummary = str(ev.summary);
         const fallback = card.textBuf.trim();
         const summary = engineSummary ? engineSummary : fallback ? fallback : undefined;
-        // 未接入（异步子代理终态跨回合到达，registry turnId 归属开卡回合；第一刀不含）。
-        const closed = buildToolCard({
+        this.toolCards.emitSingle({
           turnId: this.turnId,
           toolCallId: toolUseId,
           status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
@@ -4204,7 +4033,6 @@ export class ClaudeAdapter implements EngineAdapter {
             subagent: meta,
           }),
         });
-        if (closed) this.emit(closed);
       } else if (this.bgSniffedToolUses.delete(toolUseId)) {
         // 后台 **Bash**（非子代理）卡的真终态收卡 —— 这张卡没有 subagentCard，
         // 派发侧刻意让它保持 in_progress（emitToolResult 的 bgSniffedToolUses 支路），
@@ -4220,8 +4048,7 @@ export class ClaudeAdapter implements EngineAdapter {
         }
         const status = str(ev.status);
         const summary = str(ev.summary);
-        // 未接入（后台命令终态由 task_notification 台账驱动；第一刀不含）。
-        const closed = buildToolCard({
+        this.toolCards.emitSingle({
           turnId: this.turnId,
           toolCallId: toolUseId,
           status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
@@ -4237,7 +4064,6 @@ export class ClaudeAdapter implements EngineAdapter {
             text: summary ? summary : undefined,
           }),
         });
-        if (closed) this.emit(closed);
         this.bgReceiptTombstones.add(toolUseId);
       }
     // 最后一个后台 Agent 收卡：注入回合的 init 通常百毫秒内跟随（实测）；若异常
@@ -4565,7 +4391,7 @@ export class ClaudeAdapter implements EngineAdapter {
       // __cancelled__（渲染层对 turn.ended 未应答卡一律收口）—— 让位，重排轮询
       // 等应答清账后自然恢复兜底判定。必须重排后再 return：只 return 不重排，
       // 清账后没人再触发兜底，回合永久悬挂。
-      if (this.pendingPermissions.size > 0 || this.questionFlows.size > 0) {
+      if (this.pendingPermissions.size > 0 || this.questions.flowCount > 0) {
         this.armAgentSettleFallback();
         return;
       }
@@ -4702,28 +4528,24 @@ export class ClaudeAdapter implements EngineAdapter {
     for (const [id, card] of this.subagentCards) {
       // 卡要收 canceled 了：先兑现尾条（`close`），再停表。
       card.stream.close();
-      // 未接入（会话终止兜底收卡走 cancel 路径；第一刀不含 sweepOpen 收尾）。
-      const closed = buildToolCard({
+      this.toolCards.emitSingle({
         turnId: this.turnId,
         toolCallId: id,
         status: 'canceled',
         content: buildToolContent({ background: false }),
       });
-      if (closed) this.emit(closed);
     }
     this.subagentCards.clear();
     // 后台**命令**卡（派发侧刻意保持 in_progress）同样要收：turn.ended 兜底显式
     // 豁免 background 卡、账本 reset 又只清计数不收卡 —— 这里不收就永久转圈。
     // 覆盖两种陪葬路径（child exit / restartForPendingAgents）。
     for (const id of this.bgSniffedToolUses) {
-      // 未接入（会话终止兜底收卡走 cancel 路径；第一刀不含 sweepOpen 收尾）。
-      const closed = buildToolCard({
+      this.toolCards.emitSingle({
         turnId: this.turnId,
         toolCallId: id,
         status: 'canceled',
         content: buildToolContent({ background: false, receipt: false }),
       });
-      if (closed) this.emit(closed);
     }
     this.bgSniffedToolUses.clear();
     this.bgTaskTitles.clear();
@@ -4749,20 +4571,15 @@ export class ClaudeAdapter implements EngineAdapter {
         entry.monitor.elapsedMs ??
         (entry.monitor.startedAt !== undefined ? Math.max(0, Date.now() - entry.monitor.startedAt) : undefined);
       const monitor = elapsedMs !== undefined ? { ...entry.monitor, elapsedMs } : entry.monitor;
-      // 未接入（会话终止兜底收卡走 cancel 路径；第一刀不含 sweepOpen 收尾）。
-      const card = buildToolCard(
-        {
-          turnId: this.turnId,
-          toolCallId: id,
-          title: entry.title,
-          toolKind: 'other',
-          toolName: 'Monitor',
-          status: 'canceled',
-          content: buildToolContent({ monitor, background: false }),
-        },
-        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-      );
-      if (card) this.emit(card);
+      this.toolCards.emitSingle({
+        turnId: this.turnId,
+        toolCallId: id,
+        title: entry.title,
+        toolKind: 'other',
+        toolName: 'Monitor',
+        status: 'canceled',
+        content: buildToolContent({ monitor, background: false }),
+      });
     }
     this.monitorCards.clear();
     this.monitorTaskIdToToolUse.clear();
@@ -5012,91 +4829,7 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
-  /** tool_use 开卡：先经 registry 建卡/合并，再由 registry 的当前状态构造事件帧。
-   *
-   *  claude 的 `tool.upsert` 事件是**补丁语义**（expected 逐帧记录：终态帧只回本帧
-   *  新增的 `status`/`text` 等，开卡时的 diff/任务书由 messageFold 合并保活），所以
-   *  只有开卡帧能整卡发出；终态帧的构造见 `settleToolCard`。 */
-  private openToolCard(frame: ToolCardFrame, opts: ToolCardOpts): ToolUpsertEvent | undefined {
-    if (!frame.toolCallId) return buildToolCard(frame, opts);
-    const state = this.toolCards.upsert(frame.toolCallId, frame.turnId, {
-      toolName: frame.toolName,
-      toolKind: frame.toolKind,
-      title: frame.title,
-      status: frame.status,
-      content: frame.content,
-      locations: frame.locations,
-    });
-    return buildToolCard(
-      {
-        turnId: state.turnId,
-        toolCallId: state.toolCallId,
-        ...(state.toolName === undefined ? {} : { toolName: state.toolName }),
-        ...(state.toolKind === undefined ? {} : { toolKind: state.toolKind }),
-        ...(state.title === undefined ? {} : { title: state.title }),
-        // 开卡帧必带 status；用 registry 归一化后的值（缺省 in_progress）。
-        status: state.status,
-        ...(state.content === undefined ? {} : { content: state.content }),
-        ...(state.locations === undefined ? {} : { locations: state.locations }),
-      },
-      opts,
-    );
-  }
 
-  /** tool_result 终态：经 registry.settle 合并后再发帧。
-   *
-   *  **不改事件形状**：终态帧仍只携带 `status` + 本帧 content 补丁（claude 的
-   *  渲染层靠 messageFold 合并开卡结构）。这里用 settle 前后状态做**结构守卫**：
-   *  正常 merge 下开卡 content 键一个不少（lost 恒为空），发射帧与迁移前逐字段等价；
-   *  若 registry 的 merge 退化成「整卡重建」，把丢失的开卡键并回本帧补发，卡片不再
-   *  静默丢 diff / 任务书（正是本内核要防的事故形态）。
-   *
-   *  跨回合/跨代迟到终态（开卡帧已随 `clear()` 作废）：显式走 `openAndSettle` 单帧
-   *  全量，保持迁移前「终态帧可自成一卡」的行为，不因内核接入丢卡。 */
-  private settleToolCard(
-    frame: Pick<ToolCardFrame, 'turnId' | 'toolCallId'>,
-    patch: ToolCardPatch,
-    opts: ToolCardOpts,
-  ): ToolUpsertEvent | undefined {
-    if (!frame.toolCallId) return buildToolCard(frame, opts);
-    const existing = this.toolCards.get(frame.toolCallId);
-    if (existing === undefined) {
-      const state = this.toolCards.openAndSettle(frame.toolCallId, frame.turnId, patch);
-      return buildToolCard(
-        {
-          turnId: frame.turnId,
-          toolCallId: frame.toolCallId,
-          status: state.status,
-          ...(state.content === undefined ? {} : { content: state.content }),
-        },
-        opts,
-      );
-    }
-    const before = existing.content;
-    // 卡片属于开卡回合：后台任务可能在后续回合收尾，registry 不允许跨回合写。
-    const state = this.toolCards.settle(frame.toolCallId, existing.turnId, patch);
-    const lost = lostToolContentKeys(before, state.content);
-    let content = patch.content;
-    if (lost !== undefined) {
-      // 只可能在 registry merge 退化时命中（正常 merge 不丢键）：留痕并把结构补回本帧。
-      log.warn('engine.claude', 'tool card settle lost open structure — repaired in frame', {
-        toolCallId: frame.toolCallId,
-        keys: Object.keys(lost).join(','),
-      });
-      content = { ...lost, ...patch.content };
-    }
-    return buildToolCard(
-      {
-        // 事件 turnId 保持本帧的回合号（registry 内部归属开卡回合，二者可不同 ——
-        // 后台任务卡在后续回合收尾时既有行为就是发当前回合）。
-        turnId: frame.turnId,
-        toolCallId: frame.toolCallId,
-        status: state.status,
-        ...(content === undefined ? {} : { content }),
-      },
-      opts,
-    );
-  }
 
   private emitToolUse(block: Record<string, unknown>, turnId: number, subagentId?: string): void {
     const id = String(block.id ?? '');
@@ -5217,22 +4950,18 @@ export class ClaudeAdapter implements EngineAdapter {
     // 标题传**原始**主体（未清洗）：展示清洗由 buildToolCard 按 `execute-only`
     // 策略就地执行一次 —— 传已清洗过的 baseTitle 会被二次清洗（嵌套 shell 包装
     // 会被剥第二层，与迁移前不等价）。
-    const card = this.openToolCard(
-      {
-        turnId,
-        toolCallId: id,
-        title: subject ?? name,
-        // 子代理卡 toolKind='task'（对齐 kimi/codex 子代理卡口径：TaskCard 渲染、
-        // 生命周期由引擎事件驱动 —— 异步卡的真实终态走 task_notification）。
-        toolKind: subagent ? 'task' : kind,
-        toolName: name,
-        status: 'in_progress',
-        content: cardContent,
-        locations: kind === 'read' && subject ? [subject] : undefined,
-      },
-      { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-    );
-    if (card) this.emit(card);
+    this.toolCards.emitOpen({
+      turnId,
+      toolCallId: id,
+      title: subject ?? name,
+      // 子代理卡 toolKind='task'（对齐 kimi/codex 子代理卡口径：TaskCard 渲染、
+      // 生命周期由引擎事件驱动 —— 异步卡的真实终态走 task_notification）。
+      toolKind: subagent ? 'task' : kind,
+      toolName: name,
+      status: 'in_progress',
+      content: cardContent,
+      locations: kind === 'read' && subject ? [subject] : undefined,
+    });
   }
 
   /** Task* 工具（2.1.x 任务清单）：不出工具卡，聚合维护 taskEntries 投射 plan.update。 */
@@ -5418,20 +5147,15 @@ export class ClaudeAdapter implements EngineAdapter {
             expectContinuation: false,
           });
         }
-        // 未接入（Monitor 终态走独立 task 台账；第一刀不含）。
-        const card = buildToolCard(
-          {
-            turnId,
-            toolCallId: id,
-            title: monitorEntry.title,
-            toolKind: 'other',
-            toolName: 'Monitor',
-            status: isError ? 'failed' : 'completed',
-            content: buildToolContent({ monitor: updated, background: false, text: content }),
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
-        if (card) this.emit(card);
+        this.toolCards.emitSingle({
+          turnId,
+          toolCallId: id,
+          title: monitorEntry.title,
+          toolKind: 'other',
+          toolName: 'Monitor',
+          status: isError ? 'failed' : 'completed',
+          content: buildToolContent({ monitor: updated, background: false, text: content }),
+        });
         return;
       }
       if (isError && this.bgSniffedToolUses.delete(id)) {
@@ -5574,22 +5298,19 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     // 普通工具收卡：即时标终态。经 registry.settle 合并（终态只能补键，不能重建）。
     const status = isError ? 'failed' : 'completed';
-    const done = this.settleToolCard(
-      { turnId, toolCallId: id },
-      {
-        status,
-        content: buildToolContent({
-          // 显式翻回 background：CLI 自动后台化的命令卡在 task_started 挂过该标，
-          // 完成时不翻回就会永远挂着 in background（同本文件其余收卡路径的纪律）。
-          background: false,
-          // 不计大小全文保留（用户 2026-09-23 明确要求）：工具/子代理结果是下游 AI 的
-          // 行动依据，截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列。
-          text: content ? content : undefined,
-        }),
-      },
-      {},
-    );
-    if (done) this.emit(done);
+    this.toolCards.emitSettle({
+      turnId,
+      toolCallId: id,
+      status,
+      content: buildToolContent({
+        // 显式翻回 background：CLI 自动后台化的命令卡在 task_started 挂过该标，
+        // 完成时不翻回就会永远挂着 in background（同本文件其余收卡路径的纪律）。
+        background: false,
+        // 不计大小全文保留（用户 2026-09-23 明确要求）：工具/子代理结果是下游 AI 的
+        // 行动依据，截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列。
+        text: content ? content : undefined,
+      }),
+    });
   }
 
   /** 同步子代理（Task）收卡的延迟兑现：等 forward 转发的 text 停止一个 flush 窗口
@@ -5608,14 +5329,12 @@ export class ClaudeAdapter implements EngineAdapter {
         text: summary,
         subagent: meta,
       }) ?? {};
-      // 未接入（同步子代理收卡是延迟兑现的终态；第一刀只接通用 tool_result 终态）。
-      const closed = buildToolCard({
+      this.toolCards.emitSingle({
         turnId,
         toolCallId: id,
         status: isError ? 'failed' : 'completed',
         content: payload,
       });
-      if (closed) this.emit(closed);
     }, SUBAGENT_CLOSE_DELAY_MS);
     timer.unref?.();
       this.pendingClose.set(id, { isError, summary, turnId, timer, meta });
@@ -6025,7 +5744,7 @@ export class ClaudeAdapter implements EngineAdapter {
       uiId: randomUUID(),
       turnId: this.turnId,
     };
-    this.questionFlows.set(flow.uiId, flow);
+    this.questions.beginFlow(flow.uiId, flow);
     this.surfaceQuestionStep(flow, 0);
   }
 
@@ -6035,9 +5754,14 @@ export class ClaudeAdapter implements EngineAdapter {
     const requestId = `${flow.uiId}#${idx}`;
     const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
     options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
-    // 待答状态归 registry（questionSteps 只是卡 → flow/序号的索引）。必须在 emit
+    // 待答状态归控制器（steps 只是卡 → flow/序号的索引）。必须在 emit
     // 之前开卡：同步订阅者可能在 permission.request 回调里立即作答。
-    this.questionSteps.bind(requestId, flow, idx, options);
+    this.questions.openStep(requestId, flow.uiId, flow, idx, {
+      options,
+      multi: q.multiSelect,
+      ...(q.header === undefined ? {} : { header: q.header }),
+      turnId: this.turnId,
+    });
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
     // header + 选项说明进富正文区（对照 KAP question 的 header/body 展示）。
     const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
@@ -6060,43 +5784,10 @@ export class ClaudeAdapter implements EngineAdapter {
     this.pauseTurnWatchdog();
   }
 
-  /**
-   * 从 registry 的作答账生成 `permission.resolved` 回带载荷（唯一回带点）。
-   * - 有选项：单选回字符串 / 多选回数组，原样给折叠层；
-   * - 只有自定义文本：回 `note`（与 claude「Other: 原文」既有语义一致）；
-   * - 显式跳过（空 selected、无 custom）：回 `optionId:'skip'` —— 这是「已跳过」的
-   *   显式结论，不是「没答」；裸事件会被折叠层按未答=取消处理（契约 521）；
-   * - 无答案（取消/终态收口）：不伪造载荷。
-   */
-  private questionEcho(requestId: string): { optionId?: string | string[]; note?: string } | undefined {
-    const state = this.questions.get(requestId);
-    const answer = state?.answer;
-    if (state === undefined || answer === undefined) return undefined;
-    if (answer.selected.length > 0) {
-      const optionId =
-        state.multi || answer.selected.length > 1 ? [...answer.selected] : answer.selected[0]!;
-      return {
-        optionId,
-        ...(answer.custom === undefined ? {} : { note: answer.custom }),
-      };
-    }
-    if (answer.custom !== undefined) return { note: answer.custom };
-    return { optionId: 'skip' };
-  }
-
   /** 回合终态 / 取消 / dispose / 换代：仍 pending 的问题显式结清，绝不留悬空。 */
   private settleOpenQuestions(reason: QuestionSettleReason): void {
     const settled = this.questions.settleOpen(reason);
     if (settled.length === 0) return;
-    const closed = new Set(settled.map((state) => state.requestId));
-    for (const requestId of [...this.questionSteps.keys()]) {
-      if (closed.has(requestId)) this.questionSteps.drop(requestId);
-    }
-    // 没有在册步骤的 flow 聚合也一并移除（它不承载未答状态，只是协议数据）。
-    for (const [uiId, flow] of [...this.questionFlows]) {
-      const still = [...this.questionSteps.entries()].some(([, step]) => step.flow === flow);
-      if (!still) this.questionFlows.delete(uiId);
-    }
     log.debug('engine.claude', 'settled open questions', {
       reason,
       count: settled.length,
@@ -6106,25 +5797,21 @@ export class ClaudeAdapter implements EngineAdapter {
 
   /** 取消出口：结清提问卡、逐张回带 resolved，并给引擎回 deny 解除 control_request。 */
   private cancelOpenQuestions(): void {
-    const open = this.questions.pendingIds();
-    if (open.length === 0) return;
-    this.questions.settleOpen('cancel');
-    for (const requestId of open) {
-      this.emit({
-        type: 'permission.resolved',
-        requestId,
-        ...(this.questionEcho(requestId) ?? {}),
-      });
-    }
-    for (const [, flow] of [...this.questionFlows]) {
+    if (this.questions.pendingCount() === 0) return;
+    const settled = this.questions.settleOpen('cancel', {
+      clearFlows: false,
+      emitResolved: true,
+    });
+    for (const flow of this.questions.flowValues()) {
       this.respondPermission(flow.cliRequestId, {
         behavior: 'deny',
         message: L('用户取消', 'User cancelled'),
       });
     }
-    this.questionFlows.deleteAll();
-    this.questionSteps.reset();
-    log.debug('engine.claude', 'cancelled open questions', { count: open.length });
+    for (const uiId of [...this.questions.flowKeys()]) {
+      this.questions.deleteFlow(uiId);
+    }
+    log.debug('engine.claude', 'cancelled open questions', { count: settled.length });
     // 提问卡是看门狗暂停的原因之一：没有别的审批卡挂着就恢复计时（中断若无效，
     // 看门狗仍是最后一道收尾保险）。
     if (this.pendingPermissions.size === 0) this.resumeTurnWatchdog();
@@ -6134,28 +5821,24 @@ export class ClaudeAdapter implements EngineAdapter {
 
   /**
    * 引擎换代 / 进程代际终结：提问卡已不可能再作答 —— 逐张按答案回带 resolved 后
-   * 整代作废（registry.clear），旧代答案不会串到新卡（QuestionRegistry 跨代不串）。
+   * 清理流索引（QuestionRegistry 仍保留已结清终态，不与后续 randomUUID uiId 相串）。
    */
   private abandonOpenQuestions(reason: QuestionSettleReason): void {
-    const open = this.questions.pendingIds();
-    if (open.length > 0) {
-      this.questions.settleOpen(reason);
-      for (const requestId of open) {
-        this.emit({
-          type: 'permission.resolved',
-          requestId,
-          ...(this.questionEcho(requestId) ?? {}),
-        });
-      }
-      log.debug('engine.claude', 'abandoned open questions', { reason, count: open.length });
+    if (this.questions.pendingCount() > 0) {
+      const settled = this.questions.settleOpen(reason, {
+        clearFlows: false,
+        emitResolved: true,
+      });
+      log.debug('engine.claude', 'abandoned open questions', { reason, count: settled.length });
     }
-    this.questionFlows.deleteAll();
-    this.questionSteps.reset();
+    for (const uiId of [...this.questions.flowKeys()]) {
+      this.questions.deleteFlow(uiId);
+    }
   }
 
-  /** 单问作答：选项 label 或 note 原文**先落 QuestionRegistry**（唯一作答写入口）；
+  /** 单问作答：选项 label 或 note 原文**先落 QuestionFlowController**（唯一作答写入口）；
    *  跳过/取消 = 整单拒绝（CLI 无部分作答语义，对齐 TUI Esc 取消）；收齐后
-   *  allow + answers 注入放行。收卡载荷一律由 registry 推导回带（跳过 = 'skip'）。 */
+   *  allow + answers 注入放行。收卡载荷一律由控制器推导回带（跳过 = 'skip'）。 */
   private answerQuestionStep(step: { flow: PendingQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
     const { flow, idx } = step;
     const requestId = `${flow.uiId}#${idx}`;
@@ -6164,8 +5847,7 @@ export class ClaudeAdapter implements EngineAdapter {
     // 前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切按取消兜底。
     if (!noteText && optionId === ASK_BACK_OPTION_ID) {
       if (idx > 0) {
-        this.questionSteps.delete(requestId);
-        this.emit({ type: 'permission.resolved', requestId });
+        this.questions.handleBack(requestId, { emitResolved: true });
         this.surfaceQuestionStep(flow, idx - 1);
         return;
       }
@@ -6174,12 +5856,15 @@ export class ClaudeAdapter implements EngineAdapter {
     if (!noteText && (!optionId || optionId === 'skip')) {
       // 跳过 = 空 selected 的显式答案（收卡回带 `optionId:'skip'`，折叠层不会把它
       // 误判成「未答=取消」）；取消 = 无答案，裸 resolved 由折叠层收口。
-      if (optionId === 'skip') this.questions.answer(requestId, { selected: [] });
-      this.questions.settle(requestId, optionId === 'skip' ? 'skipped' : 'cancelled');
-      const echo = this.questionEcho(requestId);
+      let echo: { optionId?: string | string[]; note?: string } | undefined;
+      if (optionId === 'skip') {
+        echo = this.questions.recordAnswer(requestId, { selected: [] }, 'skipped', 'skip').echo;
+      } else {
+        this.questions.settle(requestId, 'cancelled');
+      }
       // 多问流程在第 N 问放弃：整单（含未出卡步骤）一并作废。
-      this.questionSteps.clearFlow(flow);
-      this.questionFlows.delete(flow.uiId);
+      this.questions.clearFlowSteps(flow.uiId);
+      this.questions.deleteFlow(flow.uiId);
       this.respondPermission(flow.cliRequestId, {
         behavior: 'deny',
         message: optionId === 'skip' ? L('用户跳过', 'User skipped') : L('用户取消', 'User cancelled'),
@@ -6192,23 +5877,26 @@ export class ClaudeAdapter implements EngineAdapter {
       }
       return;
     }
-    // 作答先落 registry：收卡结论与回带载荷都从账上推导（答案不会因后续出口丢失）。
+    // 作答先落控制器：收卡结论与回带载荷都从账上推导（答案不会因后续出口丢失）。
     const selected = typeof optionId === 'string' ? [optionId] : Array.isArray(optionId) ? [...optionId] : [];
-    this.questions.answer(requestId, {
-      selected,
-      ...(noteText === undefined ? {} : { custom: noteText }),
-    });
-    this.questions.settle(requestId, 'answered');
-    this.questionSteps.drop(requestId);
+    const { echo } = this.questions.recordAnswer(
+      requestId,
+      {
+        selected,
+        ...(noteText === undefined ? {} : { custom: noteText }),
+      },
+      'answered',
+      'skip',
+    );
     // 多选：选项 label 集 join 成单值（claude answers 是 question→string 形态）。
     flow.answers[flow.questions[idx]!.question] = noteText ?? (Array.isArray(optionId) ? optionId.join(', ') : String(optionId));
-    this.emit({ type: 'permission.resolved', requestId, ...(this.questionEcho(requestId) ?? {}) });
+    this.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
     }
     // 收齐 → allow + updatedInput.answers 注入（答案原文喂回模型）。
-    this.questionFlows.delete(flow.uiId);
+    this.questions.deleteFlow(flow.uiId);
     const input = flow.input && typeof flow.input === 'object' ? (flow.input as Record<string, unknown>) : {};
     this.respondPermission(flow.cliRequestId, { behavior: 'allow', updatedInput: { ...input, answers: flow.answers } });
     this.emitStatusAfterAnswer();
@@ -6680,18 +6368,13 @@ export class ClaudeAdapter implements EngineAdapter {
     if (compacting && this.compactStatusSeen && !this.compactCardSettled) {
       this.compactCardSettled = true;
       const failed = stopReason === 'error';
-      // 未接入（压缩卡兜底收尾，不属 tool_use/tool_result 主生命周期）。
-      const card = buildToolCard(
-        {
-          turnId: this.turnId,
-          toolCallId: this.compactCardIdFor(),
-          title: failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened'),
-          toolKind: 'compact',
-          status: failed ? 'failed' : 'canceled',
-        },
-        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-      );
-      if (card) this.emit(card);
+      this.toolCards.emitSingle({
+        turnId: this.turnId,
+        toolCallId: this.compactCardIdFor(),
+        title: failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened'),
+        toolKind: 'compact',
+        status: failed ? 'failed' : 'canceled',
+      });
     }
     // 终态用量：**在途槽优先于 `lastUsage` 兜底**。
     //
@@ -6991,21 +6674,6 @@ function toReviewFinding(raw: unknown): ReviewFinding | undefined {
   };
 }
 
-/** settle 前后的 content 差：只取「开卡已有、终态后消失」的键 —— 正常 merge 恒为空。
- *  claude 的终态帧是补丁语义，若 registry 的 merge 退化成整卡重建，这些键就是被冲掉的
- *  开卡结构（diff / command / 任务书…），由 `settleToolCard` 并回终态帧补发。 */
-function lostToolContentKeys(
-  before: ToolCallContent | undefined,
-  after: ToolCallContent | undefined,
-): ToolCallContent | undefined {
-  if (before === undefined) return undefined;
-  const lost: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(before)) {
-    if (value === undefined) continue;
-    if ((after as Record<string, unknown> | undefined)?.[key] === undefined) lost[key] = value;
-  }
-  return Object.keys(lost).length > 0 ? (lost as unknown as ToolCallContent) : undefined;
-}
 
 /** 工具参数 → 展示内容（edit 类提取 diff，bash 提取命令，Task/Agent 提取任务书）。
  *  组装一律走共享件 buildToolContent：有值才建键（浅合并不会被显式 undefined 擦键）、

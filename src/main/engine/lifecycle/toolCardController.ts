@@ -38,6 +38,7 @@ export interface ToolCardControllerOptions {
   terminalMode?: ToolCardTerminalMode;
   openMode?: ToolCardOpenMode;
   settledGuard?: boolean;
+  settled?: SettledTools;
   onLostContent?: (info: ToolCardLostContentInfo) => void;
 }
 
@@ -156,7 +157,7 @@ export class ToolCardController {
     this.cleanTitle = options.cleanTitle;
     this.terminalMode = options.terminalMode ?? 'full';
     this.openMode = options.openMode ?? 'patch';
-    this.settled = options.settledGuard ? new SettledTools() : undefined;
+    this.settled = options.settled ?? (options.settledGuard ? new SettledTools() : undefined);
     this.onLostContent = options.onLostContent;
   }
 
@@ -251,13 +252,32 @@ export class ToolCardController {
         );
       }
       case 'patch': {
+        const before = existing.content;
         const state = this.registry.settle(
           frame.toolCallId,
           existing.turnId,
           patchFromFrame(frame),
         );
+        const lostKeys = lostToolContentKeys(before, state.content);
+        let content = frame.content;
+        if (lostKeys.length > 0 && before !== undefined) {
+          this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });
+          const beforeRec = before as Record<string, unknown>;
+          const repaired: Record<string, unknown> = {};
+          for (const key of lostKeys) {
+            repaired[key] = beforeRec[key];
+          }
+          content = { ...repaired, ...frame.content } as ToolCallContent;
+        }
         return this.maybeEmit(
-          buildToolCard({ ...frame, status: state.status }, mergedOpts),
+          buildToolCard(
+            {
+              ...frame,
+              status: state.status,
+              ...(content === undefined ? {} : { content }),
+            },
+            mergedOpts,
+          ),
           opts?.emit,
         );
       }

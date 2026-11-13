@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-12.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-13.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -51,9 +51,9 @@
       "bytes": 187502
     },
     "src/main/engine/claude/ClaudeAdapter.ts": {
-      "branches": 1513,
-      "statements": 3382,
-      "bytes": 415454
+      "branches": 1461,
+      "statements": 3248,
+      "bytes": 400346
     },
     "src/main/engine/codex/CodexAdapter.ts": {
       "branches": 666,
@@ -76,9 +76,9 @@
       "bytes": 184901
     },
     "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1309,
-      "statements": 2632,
-      "bytes": 266723
+      "branches": 1280,
+      "statements": 2580,
+      "bytes": 260323
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 705,
@@ -7523,6 +7523,38 @@
         "bytes": 195193
       },
       "reason": "实测下降：branches 727→705, statements 1703→1670, bytes 198624→195193"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1513,
+        "statements": 3382,
+        "bytes": 415454
+      },
+      "to": {
+        "branches": 1461,
+        "statements": 3248,
+        "bytes": 400346
+      },
+      "reason": "实测下降：branches 1513→1461, statements 3382→3248, bytes 415454→400346"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1309,
+        "statements": 2632,
+        "bytes": 266723
+      },
+      "to": {
+        "branches": 1280,
+        "statements": 2580,
+        "bytes": 260323
+      },
+      "reason": "实测下降：branches 1309→1280, statements 2632→2580, bytes 266723→260323"
     }
   ],
   "policyHistory": []

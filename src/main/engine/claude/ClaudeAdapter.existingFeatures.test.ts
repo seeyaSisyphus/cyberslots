@@ -40,8 +40,7 @@ type AdapterInternals = {
   watchdogPaused: boolean;
   engineCapabilities: Set<string>;
   pendingPermissions: Map<string, unknown>;
-  questionFlows: Map<string, unknown>;
-  questionSteps: Map<string, unknown>;
+  questions: { flowCount: number; pendingCount(): number };
   pendingSteerUuids: Map<string, unknown>;
   pendingInterruptIds: Set<string>;
   taskEntries: Map<string, unknown>;
@@ -189,12 +188,12 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     }));
     const first = events.find((e) => e.type === 'permission.request' && e.isQuestion) as Extract<EngineEvent, { type: 'permission.request' }> | undefined;
     expect(first).toBeTruthy();
-    expect(as.questionFlows.size).toBe(1);
-    expect(as.questionSteps.size).toBe(1);
+    expect(as.questions.flowCount).toBe(1);
+    expect(as.questions.pendingCount()).toBe(1);
 
     as.handleLine(line({ type: 'control_cancel_request', request_id: 'req-q' }));
-    expect(as.questionFlows.size).toBe(0);
-    expect(as.questionSteps.size).toBe(0);
+    expect(as.questions.flowCount).toBe(0);
+    expect(as.questions.pendingCount()).toBe(0);
     expect(events.filter((e) => e.type === 'permission.resolved' && e.requestId === first!.requestId)).toHaveLength(1);
     expect(events.some((e) => e.type === 'session.status' && e.status === 'running')).toBe(true);
   });
@@ -434,8 +433,8 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     expect(events.some((e) => e.type === 'session.meta' && 'engineSessionId' in (e as Extract<EngineEvent, { type: 'session.meta' }>).patch && (e as Extract<EngineEvent, { type: 'session.meta' }>).patch.engineSessionId === undefined)).toBe(true);
 
     expect(as.pendingPermissions.size).toBe(0);
-    expect(as.questionFlows.size).toBe(0);
-    expect(as.questionSteps.size).toBe(0);
+    expect(as.questions.flowCount).toBe(0);
+    expect(as.questions.pendingCount()).toBe(0);
     expect(as.pendingSteerUuids.size).toBe(0);
     expect(as.pendingInterruptIds.size).toBe(0);
     expect(as.taskEntries.size).toBe(0);
