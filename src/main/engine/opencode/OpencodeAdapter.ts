@@ -88,6 +88,12 @@ import { EngineRetryTracker } from './engineRetry';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 import type { OpencodeV2InjectTransport } from '../codec/opencodeCodec';
 
+export type OpencodeServerHostLike = Pick<
+  OpencodeServerHost,
+  'url' | 'gen' | 'headers' | 'onExit' | 'ensure' | 'getCatalog' | 'stop'
+>;
+export type OpencodeEventHubLike = Pick<OpencodeEventHub, 'subscribe' | 'subscribeDirectory'>;
+
 type Json = Record<string, unknown>;
 
 /**
@@ -376,8 +382,8 @@ export class OpencodeAdapter implements EngineAdapter {
 
   constructor(
     private readonly opts: OpencodeAdapterOptions,
-    private readonly host: OpencodeServerHost,
-    private readonly hub: OpencodeEventHub,
+    private readonly host: OpencodeServerHostLike,
+    private readonly hub: OpencodeEventHubLike,
     private readonly emit: EngineEventSink,
   ) {
     this.currentDirectory = opts.cwd;

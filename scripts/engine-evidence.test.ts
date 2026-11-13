@@ -13,6 +13,7 @@ import {
   promote,
   readLedger,
   runSelftest,
+  verifyArchiveRollbackCompatibility,
   writeLedger,
 } from './engine-evidence.mjs';
 
@@ -288,6 +289,68 @@ describe('台账与派生', () => {
     expect(
       generated.entries.find((entry) => entry.engine === 'omp')?.anomalies,
     ).toEqual(['approval-options-tokenized']);
+  });
+
+  it('rollbackCompatible 合法性校验 & verifyArchiveRollbackCompatibility（兼容 / 不兼容 / 无归档）', () => {
+    const ledgerPath = ledgerFile();
+    const badEntry: Parameters<typeof appendLedger>[0] = JSON.parse(
+      JSON.stringify({
+        engine: 'demo',
+        version: '1.0.0',
+        scenarios: ['turn'],
+        evidenceSha256: 'a'.repeat(64),
+        rollbackCompatible: 'maybe',
+      }),
+    ) as Parameters<typeof appendLedger>[0];
+    expect(() => appendLedger(badEntry, ledgerPath)).toThrow(/rollbackCompatible/);
+
+    const emptyCheck = verifyArchiveRollbackCompatibility({
+      archiveRoot: join(temp, 'no-arch'),
+      engine: 'kimi',
+    });
+    expect(emptyCheck.status).toBe('no-archive');
+    expect(emptyCheck.rollbackCompatible).toBe('unknown');
+
+    const archiveRoot = join(temp, 'arch');
+    fixture(archiveRoot, 'kimi', 'basic-turn', { version: '0.9.0', provenance: 'probe' });
+    // note: listArchivedEvidence expects <archive>/<engine>/<version>/<scenario>
+    const archVerDir = join(temp, 'arch-ver', 'kimi', '0.9.0', 'basic-turn');
+    writeFileSync(join(temp, 'vitest.mjs'), '// stub');
+    writeFileSync(join(temp, 'kimi.replay.test.ts'), '// stub');
+    const srcDir = join(archiveRoot, 'kimi', 'basic-turn');
+    mkdirSync(archVerDir, { recursive: true });
+    for (const file of ['wire.jsonl', 'snapshot.json']) {
+      writeFileSync(join(archVerDir, file), readFileSync(join(srcDir, file)));
+    }
+
+    const okCheck = verifyArchiveRollbackCompatibility({
+      archiveRoot: join(temp, 'arch-ver'),
+      engine: 'kimi',
+      vitestEntry: join(temp, 'vitest.mjs'),
+      testFiles: { kimi: join(temp, 'kimi.replay.test.ts') },
+      evalSpawnSync: (_cmd: string, argv: string[]) => {
+        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(okCheck.status).toBe('verified');
+    expect(okCheck.rollbackCompatible).toBe(true);
+
+    const failCheck = verifyArchiveRollbackCompatibility({
+      archiveRoot: join(temp, 'arch-ver'),
+      engine: 'kimi',
+      vitestEntry: join(temp, 'vitest.mjs'),
+      testFiles: { kimi: join(temp, 'kimi.replay.test.ts') },
+      evalSpawnSync: (_cmd: string, argv: string[]) => {
+        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 0, numFailedTests: 1 }));
+        return { status: 1, stdout: '', stderr: 'wire decode error' };
+      },
+    });
+    expect(failCheck.status).toBe('incompatible');
+    expect(failCheck.rollbackCompatible).toBe(false);
+    expect(failCheck.versions[0].failedScenarios[0].scenario).toBe('basic-turn');
   });
 
   it('--selftest 通过（mkdtemp 内，不触碰 test/snapshots）', () => {

@@ -785,4 +785,44 @@ describe('TurnInvariantLedger（有界与语义细节）', () => {
     ]);
     expect(violations[0]?.detail).toMatchObject({ requestId: 'q1', optionId: 'z' });
   });
+
+  it('toolTerminalSemantics 显式帧语义声明覆盖引擎默认查表', () => {
+    const feedToolStructureDrop = (ledger: ReturnType<typeof createInvariantLedger>, engine: 'claude' | 'kimi') => {
+      ledger.observe(SESSION, { type: 'turn.started', turnId: 1 }, engine);
+      ledger.observe(
+        SESSION,
+        {
+          type: 'tool.upsert',
+          turnId: 1,
+          toolCallId: 'edit-2',
+          toolName: 'edit',
+          toolKind: 'edit',
+          status: 'in_progress',
+          locations: ['/tmp/x.ts'],
+        },
+        engine,
+      );
+      ledger.observe(
+        SESSION,
+        {
+          type: 'tool.upsert',
+          turnId: 1,
+          toolCallId: 'edit-2',
+          toolName: 'edit',
+          toolKind: 'edit',
+          status: 'completed',
+          content: { text: 'done' },
+        },
+        engine,
+      );
+    };
+
+    const strictOnClaude = createInvariantLedger({ toolTerminalSemantics: 'snapshot' });
+    feedToolStructureDrop(strictOnClaude, 'claude');
+    expect(strictOnClaude.violations(SESSION).map((v) => v.code)).toEqual(['tool.structure-lost']);
+
+    const foldMergedOnKimi = createInvariantLedger({ toolTerminalSemantics: 'fold-merged' });
+    feedToolStructureDrop(foldMergedOnKimi, 'kimi');
+    expect(foldMergedOnKimi.violations(SESSION)).toEqual([]);
+  });
 });

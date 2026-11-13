@@ -63,6 +63,23 @@ function readJson(path, label) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
+const DRIVER_TYPES = new Set(['adapter', 'normalize-only', 'production-composition']);
+const NORMALIZE_ONLY_NORMALIZERS = new Set(['codex.onNotification']);
+
+export function inferDriverType(meta) {
+  if (typeof meta?.driverType === 'string' && DRIVER_TYPES.has(meta.driverType)) {
+    return meta.driverType;
+  }
+  if (typeof meta?.normalizer === 'string' && NORMALIZE_ONLY_NORMALIZERS.has(meta.normalizer)) {
+    return 'normalize-only';
+  }
+  return 'adapter';
+}
+
+export function isAdapterEquivalentDriver(driverType) {
+  return driverType === 'adapter' || driverType === 'production-composition';
+}
+
 /** 磁盘夹具：`engine/scenario` → snapshot.source（缺 snapshot 视为无夹具）。 */
 function fixtureSources() {
   const out = new Map();
@@ -78,6 +95,7 @@ function fixtureSources() {
         out.set(`${engine.name}/${scenario.name}`, {
           source: String(meta.source ?? 'unknown'),
           engineVersion: typeof meta.engineVersion === 'string' ? meta.engineVersion : undefined,
+          driverType: inferDriverType(meta),
         });
       } catch {
         out.set(`${engine.name}/${scenario.name}`, { source: 'broken' });
@@ -209,6 +227,7 @@ export function buildCoverage() {
         scenario,
         status,
         ...(source === undefined ? {} : { source }),
+        ...(fixture?.driverType === undefined ? {} : { driverType: fixture.driverType }),
         ...(fixture?.engineVersion === undefined ? {} : { engineVersion: fixture.engineVersion }),
         ...(cellReason === undefined ? {} : { reason: cellReason }),
         ...(unblockHints.has(cellKey) ? { unblock: unblockHints.get(cellKey) } : {}),
@@ -218,10 +237,20 @@ export function buildCoverage() {
 
   const summary = {};
   const byEngine = {};
+  const byDriverType = {
+    adapter: 0,
+    'normalize-only': 0,
+    'production-composition': 0,
+    adapterEquivalent: 0,
+  };
   for (const row of rows) {
     summary[row.status] = (summary[row.status] ?? 0) + 1;
     const bucket = (byEngine[row.engine] ??= {});
     bucket[row.status] = (bucket[row.status] ?? 0) + 1;
+    if (row.driverType !== undefined) {
+      byDriverType[row.driverType] = (byDriverType[row.driverType] ?? 0) + 1;
+      if (isAdapterEquivalentDriver(row.driverType)) byDriverType.adapterEquivalent += 1;
+    }
   }
   // 每引擎一行小计：让「某引擎 covered=0」一眼可见（opencode/pi 目前就是这种）。
   for (const engine of engines) {
@@ -270,6 +299,7 @@ export function buildCoverage() {
     summary: {
       ...summary,
       byEngine,
+      byDriverType,
       plannedScenarios: plannedList.length,
       notRecordableScenarios: notRecordableList.length,
       driftEngines: versionDrift.length,
@@ -309,8 +339,8 @@ function selftest() {
     mkdirSync(join(root, 'scripts'), { recursive: true });
     mkdirSync(join(root, 'test'), { recursive: true });
     mkdirSync(join(root, 'src', 'shared'), { recursive: true });
-    writeFileSync(join(dirs.snapshots, 'engone', 'a', 'snapshot.json'), JSON.stringify({ source: 'recorded', engineVersion: '1.0.0' }));
-    writeFileSync(join(dirs.snapshots, 'engone', 'b', 'snapshot.json'), JSON.stringify({ source: 'legacy-unverified', engineVersion: '0.9.0' }));
+    writeFileSync(join(dirs.snapshots, 'engone', 'a', 'snapshot.json'), JSON.stringify({ source: 'recorded', engineVersion: '1.0.0', normalizer: 'engone.adapter' }));
+    writeFileSync(join(dirs.snapshots, 'engone', 'b', 'snapshot.json'), JSON.stringify({ source: 'legacy-unverified', engineVersion: '0.9.0', normalizer: 'codex.onNotification' }));
     mkdirSync(join(dirs.snapshots, '_archive', 'engone'), { recursive: true });
     writeFileSync(join(dirs.snapshots, '_archive', 'engone', 'snapshot.json'), JSON.stringify({ source: 'recorded', engineVersion: '0.8.0' }));
     writeFileSync(
@@ -344,6 +374,10 @@ function selftest() {
       assertEq(statusOf('c'), 'missing', '被 extras 要求但无夹具 → missing');
       assertEq(coverage.summary.notRecordableScenarios, 1, '全局 notRecordable 计数');
       assertEq(coverage.summary.legacy ?? 0, 0, 'b 归入 n/a 后 legacy 应为 0');
+      assertEq(coverage.rows.find((row) => row.scenario === 'a')?.driverType, 'adapter', 'a 驱动形态');
+      assertEq(coverage.rows.find((row) => row.scenario === 'b')?.driverType, 'normalize-only', 'b 纯归一化驱动形态');
+      assertEq(coverage.summary.byDriverType.adapterEquivalent, 1, 'normalize-only 不计入适配器等价数');
+      assertEq(isAdapterEquivalentDriver('normalize-only'), false, 'normalize-only 非适配器等价');
       assertEq(coverage.rows.some((row) => row.engine === '_archive'), false, '_archive 不得进入覆盖表');
 
       // 过期检测：把表写成与现况不同，`--check` 语义必须判不一致。
@@ -387,7 +421,7 @@ if (invokedDirectly && argv.includes('--selftest')) {
   }
   console.log(
     `[engine-scenario-coverage] OK：${current.rows.length} 格（${Object.entries(current.summary)
-      .filter(([key]) => key !== 'byEngine')
+      .filter(([key]) => key !== 'byEngine' && key !== 'byDriverType')
       .map(([status, count]) => `${status}=${count}`)
       .join(' / ')}）`,
   );

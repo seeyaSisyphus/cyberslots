@@ -12,9 +12,26 @@
  * （**先确认新行为正确**，否则快照就从回归防护退化成「把当前行为记成正确」）。
  */
 
-import { describe, expect, it } from 'vitest';
+import { rmSync } from 'node:fs';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent } from '@shared/types';
+const { piReplayTempUserData, piReplaySessionsDir } = vi.hoisted(() => {
+  const path = require('node:path') as typeof import('node:path');
+  const os = require('node:os') as typeof import('node:os');
+  const fs = require('node:fs') as typeof import('node:fs');
+  const dir = path.join(os.tmpdir(), `cyberslots-pi-replay-${process.pid}-${Date.now()}`);
+  const sessionsDir = path.join(dir, 'pi-sessions');
+  fs.mkdirSync(path.join(dir, 'logs'), { recursive: true });
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  return { piReplayTempUserData: dir, piReplaySessionsDir: sessionsDir };
+});
+
+vi.mock('electron', () => ({
+  app: { getPath: () => piReplayTempUserData },
+}));
+
+import { parsePiFrame } from '../src/main/engine/pi/piProtocol';
+import { createEngineEventSource, EngineTestDriver } from './helpers/engineCompatibility/driver';
 
 import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
 import { FakePiChannel } from '../src/main/engine/pi/fixtures/fakeChannel';
@@ -26,67 +43,93 @@ import {
   readWireFrames,
   snapshotMode,
   writeExpected,
+  type ReplayDriverType,
   type ScenarioRef,
 } from './snapshot/replay';
 
 const ENGINE = 'pi';
+export const PI_REPLAY_DRIVER_TYPE: ReplayDriverType = 'adapter';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function unwrapRecordedFrame(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  if (typeof raw.direction === 'string' && 'payload' in raw && raw.payload !== undefined) {
+    return raw.direction === 'in' ? raw.payload : undefined;
+  }
+  return raw;
+}
 
 /**
- * 归一化器：把「一段 stdout 帧」跑成**可比对的事件序列**。
+ * 归一化器：通过 `EngineTestDriver` 驱动真实 `PiAdapter`，跑出**可比对的事件序列**与合规判决。
  *
  * 刻意保留全部 `EngineEvent`（不做白名单）—— 上游多出/少掉事件正是要看的漂移；
  * 只抹掉**墙钟**（durationMs），否则每次运行都假红。
  */
-async function replayEvents(frames: unknown[]): Promise<unknown[]> {
-  const events: EngineEvent[] = [];
+async function replayScenario(scenario: string, frames: unknown[]) {
+  const eventSource = createEngineEventSource();
   const channel = new FakePiChannel();
   const adapter = new PiAdapter(
     {
       cwd: '/work',
-      sessionDir: '/tmp/pi-sessions',
+      sessionDir: piReplaySessionsDir,
       permissionMode: 'default',
       turnTimeoutMin: 0,
       createChannel: (opts) => channel.attach(opts),
       probeVersion: () => '1.4.0',
       resolveSpawn: (args) => ({ command: 'pi', args }),
     },
-    (e) => events.push(e),
+    (e) => eventSource.emit(e),
   );
-  await adapter.start();
+  const driver = new EngineTestDriver({
+    adapter,
+    engine: ENGINE,
+    sessionId: `pi-replay-${scenario}`,
+    cwd: '/work',
+    eventSource,
+  });
+  await driver.start();
   // 启动序列的事件（models/thinking/commands/usage/status）不属于本场景的比较面：
   // 它们由 `get_state`/`get_available_models` 的**应答**决定，而应答在 replay 里
   // 由夹具默认表给出（wire.jsonl 只录 stdout 事件帧）。
-  events.length = 0;
-  const turn = adapter.prompt('list files');
+  const startupEventCount = driver.events.length;
+  const turn = driver.prompt('list files');
   await Promise.resolve();
   for (const raw of frames) {
     // 两种夹具形态都接受：
     //   · 老夹具 = 裸 stdout 帧（`{type:...}`）；
     //   · recorder 新产物 = `{channel, direction, payload}` 信封（只回放入站方向）。
-    const rec = raw as { direction?: unknown; payload?: unknown };
-    const frame =
-      typeof rec?.direction === 'string' && rec.payload !== undefined
-        ? rec.direction === 'in'
-          ? rec.payload
-          : undefined
-        : raw;
+    const frame = unwrapRecordedFrame(raw);
     if (frame === undefined) continue;
-    channel.emit(frame as never);
+    const parsed = parsePiFrame(JSON.stringify(frame));
+    if (parsed.frame) {
+      channel.emit(parsed.frame);
+    }
     // 让适配器的异步收尾（refreshSessionStats 等）插进来，保持事件顺序稳定。
     await Promise.resolve();
   }
   await turn.catch(() => undefined);
-  await adapter.dispose();
+  await driver.dispose({ waitForSettle: true });
+  await driver.settleChanges();
+  const report = driver.finalize();
   // pi 的比对是**直接 toEqual 事件数组**（不经过 stableStringify），所以墙钟字段要在
   // 这里显式归零；其余字段全量保留（上游多出/少掉事件正是要看的漂移）。
-  return events.map((e) => {
-    const copy = { ...e } as Record<string, unknown>;
-    if ('durationMs' in copy) copy.durationMs = 0;
-    return copy;
+  const events = driver.events.slice(startupEventCount).map((e) => {
+    if (e.type === 'turn.ended') {
+      return { ...e, durationMs: 0 };
+    }
+    return { ...e };
   });
+  return { events, driver, report };
 }
 
 const scenarios = listScenarios(ENGINE);
+
+afterAll(() => {
+  rmSync(piReplayTempUserData, { recursive: true, force: true });
+});
 
 describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
   it('场景目录非空（防夹具被误删后测试静默通过）', () => {
@@ -102,11 +145,17 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       const meta = readMeta(ref);
       expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe('pi.replayEvents');
       // resume 是两段录制：只回放**第二段**（续接后那一轮），第一段是建立会话用。
-      const meta2 = meta as { phases?: Array<{ frames: number }> };
+      const phaseList = isRecord(meta) && Array.isArray(meta.phases) ? meta.phases : [];
+      const phaseCounts = phaseList.map((p) => (isRecord(p) && typeof p.frames === 'number' ? p.frames : 0));
       const frames = readWireFrames(ref);
-      const phaseStart = (meta2.phases ?? []).slice(0, -1).reduce((sum, phase) => sum + phase.frames, 0);
-      const replayable = (meta2.phases ?? []).length > 1 ? frames.slice(phaseStart) : frames;
-      const actual = await replayEvents(replayable);
+      const phaseStart = phaseCounts.slice(0, -1).reduce((sum, n) => sum + n, 0);
+      const replayable = phaseCounts.length > 1 ? frames.slice(phaseStart) : frames;
+      const { events: actual, driver, report } = await replayScenario(scenario, replayable);
+
+      expect(report.violations, `${scenario} 违反回合不变量`).toEqual([]);
+      expect(driver.messages.length, `${scenario} 折叠消息为空`).toBeGreaterThan(0);
+      expect(driver.remoteMessages.length, `${scenario} 远程投影消息为空`).toBeGreaterThan(0);
+
       if (mode === 'refresh') {
         // 只有显式 `CS_SNAPSHOT=refresh CS_SNAPSHOT_ALLOW_WRITE=1` 才会走到这里
         // （`assertRecordAllowed` 已在上面把关）；写盘只经唯一写口。
@@ -119,25 +168,22 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       expect(actual, `${scenario} 的事件序列漂移（确认新行为正确后再 refresh）`).toEqual(expected);
 
       // 场景级锚点：edit 必须落工具卡并写文件；shell 必须有工具调用与结果配对。
-      const events = actual as Array<{ type: string; toolCallId?: string; kind?: string }>;
       if (scenario === 'edit') {
-        expect(events.some((event) => event.type === 'tool.upsert'), 'edit 没有落工具卡').toBe(true);
+        expect(actual.some((event) => event.type === 'tool.upsert'), 'edit 没有落工具卡').toBe(true);
       }
       if (scenario === 'cancel') {
         // 取消必须收成 cancelled 终态（不是 error，也不是 end_turn）。
-        const ended = events.filter(
-          (event) => event.type === 'turn.ended',
-        ) as Array<{ reason?: string; status?: string }>;
+        const ended = actual.filter((event) => event.type === 'turn.ended');
         expect(ended.length, 'cancel 没有 turn.ended').toBeGreaterThan(0);
-        expect(JSON.stringify(ended)).toContain('cancelled');
+        expect(ended.every((event) => event.stopReason === 'cancelled')).toBe(true);
       }
       if (scenario === 'steer') {
         // steer：注入被受理且回合继续（不得在中途提前 terminated）。
-        const types = events.map((event) => event.type);
+        const types = actual.map((event) => event.type);
         expect(types.filter((type) => type === 'turn.started').length, 'steer 没有回合').toBeGreaterThan(0);
       }
       if (scenario === 'shell') {
-        const calls = events.filter((event) => event.type === 'tool.upsert');
+        const calls = actual.filter((event) => event.type === 'tool.upsert');
         expect(calls.length, 'shell 没有工具调用').toBeGreaterThan(0);
       }
     });

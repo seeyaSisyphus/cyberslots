@@ -88,6 +88,30 @@ export function engineSupportsAgentPreset(engine: string | undefined): boolean {
   return engine !== undefined && Boolean((AGENT_PRESET_ENGINES as Record<string, boolean>)[engine]);
 }
 
+/**
+ * 工具卡终态帧结构语义声明（过渡态声明；阶段 3 完成全部引擎迁入统一 ToolCardController /
+ * Canonical IR `'snapshot'` 语义后将收口为全引擎一致）：
+ *   · `snapshot`    —— 终态 `tool.upsert` 必须保留开卡期的 `locations`/`content.diff`；
+ *   · `fold-merged` —— 终态可仅带文本/局部状态，由 `messageFold` 的 `mergeToolContent` 保活。
+ */
+export type ToolTerminalSemantics = 'snapshot' | 'fold-merged';
+
+export const TOOL_TERMINAL_SEMANTICS: Record<EngineId, ToolTerminalSemantics> = {
+  kimi: 'snapshot',
+  dsh: 'snapshot',
+  omp: 'snapshot',
+  codex: 'fold-merged',
+  opencode: 'fold-merged',
+  antigravity: 'fold-merged',
+  claude: 'fold-merged',
+  pi: 'fold-merged',
+  qoder: 'fold-merged',
+};
+
+export function toolTerminalCarriesStructure(engine: EngineId): boolean {
+  return TOOL_TERMINAL_SEMANTICS[engine] === 'snapshot';
+}
+
 /** 能力面的形态与接缝。 */
 export type CapabilitySeam =
   /** 命令型：`EngineAdapter` 上的可选方法 / 属性（存在性可机械核对）。 */

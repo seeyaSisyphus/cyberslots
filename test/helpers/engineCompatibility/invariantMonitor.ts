@@ -18,6 +18,7 @@
  * 调用。默认不要求后台任务归零（后台任务可以合法跨回合存活）；需要严格静默场景时传
  * `{ requireBackgroundQuiescence: true }`。
  */
+import type { ToolTerminalSemantics } from '@shared/engineCapabilities';
 import type { EngineEvent, EngineId } from '@shared/types';
 
 import {
@@ -48,6 +49,8 @@ export interface EngineInvariantMonitorOptions {
    *  保证；claude 等依赖 messageFold 合并（终态只回纯文本），raw-event 判据会误报。
    *  缺省 = 全量检查（保持既有测试语义）。 */
   engine?: EngineId;
+  /** 显式帧语义声明（优先于按 engine 查 `TOOL_TERMINAL_SEMANTICS`）。 */
+  toolTerminalSemantics?: ToolTerminalSemantics;
 }
 
 const TEST_SESSION_ID = 'engine-invariant-monitor';
@@ -60,6 +63,7 @@ export class EngineInvariantMonitor {
     this.engine = options.engine;
     this.ledger = createInvariantLedger({
       engine: options.engine,
+      toolTerminalSemantics: options.toolTerminalSemantics,
       requireBackgroundQuiescence: options.requireBackgroundQuiescence ?? false,
       retainViolations: true,
       dedupeByCode: false,

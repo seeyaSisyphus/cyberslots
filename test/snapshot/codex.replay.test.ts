@@ -14,6 +14,8 @@ import type { EngineEvent } from '@shared/types';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import {
   assertRecordAllowed,
+  inferDriverType,
+  isAdapterEquivalentDriver,
   listScenarios,
   normalizeTokens,
   readExpected,
@@ -24,6 +26,14 @@ import {
   writeExpected,
   type ScenarioRef,
 } from './replay';
+
+/** 弃用窗口声明：本文件仅兜底 3 份 legacy-unverified 裸帧（私有 onNotification 直调，
+ *  driverType='normalize-only'，排除出适配器等价断言）；真机等价回放见 `codex.appServer.replay.test.ts`。 */
+export const LEGACY_DEPRECATION_WINDOW = Object.freeze({
+  status: 'deprecated-legacy-window',
+  driverType: 'normalize-only' as const,
+  replacement: 'test/snapshot/codex.appServer.replay.test.ts',
+});
 
 const ENGINE = 'codex';
 /** 与录制夹具里的父线程 id 一致（分流判据依赖它）。 */
@@ -90,6 +100,8 @@ describe(`codex 适配器会话回放（${scenarios.length} 个场景）`, () =>
       expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
         'codex.onNotification',
       );
+      expect(inferDriverType(meta)).toBe('normalize-only');
+      expect(isAdapterEquivalentDriver(inferDriverType(meta))).toBe(false);
       // codex 尚无 recorder 通道：仓内这些帧来源不可复核，必须诚实标注为
       // legacy-unverified（可回放、不得认证）。若将来补真机录制，一并改这里与 fixture。
       expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'legacy-unverified'`).toBe(

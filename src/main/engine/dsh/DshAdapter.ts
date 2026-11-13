@@ -88,6 +88,22 @@ import { dshPromptErrorText, queueDshPromptWithWriterRecovery } from './dshWrite
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
+
+export type DshServerHostLike = Pick<
+  DshServerHost,
+  | 'gen'
+  | 'conn'
+  | 'ensure'
+  | 'onExit'
+  | 'onCatalogSignal'
+  | 'onCommandsChanged'
+  | 'onPluginsChanged'
+  | 'subscribeSession'
+  | 'subscribeSubagent'
+  | 'respondEvent'
+  | 'stop'
+  | 'reclaimOrphanedServers'
+>;
 import {
   COMMANDS_EXECUTE_ENDPOINT,
   SESSION_PROJECTIONS_ENDPOINT,
@@ -328,7 +344,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
 
   constructor(
     private readonly opts: DshAdapterOptions,
-    private readonly host: DshServerHost,
+    private readonly host: DshServerHostLike,
     private readonly emit: EngineEventSink,
     catalog?: DshCatalogService,
   ) {

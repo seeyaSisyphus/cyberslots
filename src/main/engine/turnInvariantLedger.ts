@@ -25,19 +25,16 @@
  * 反抛给会话链路。
  *
  * 终态判据统一走 `@shared/workflowSettle.isTerminalToolStatus`；「终态必须自带开卡结构」
- * 的引擎集合只在这里定义一次（`TOOL_TERMINAL_CARRIES_STRUCTURE`）。
+ * 从能力/帧语义真源 `@shared/engineCapabilities.toolTerminalCarriesStructure` 或显式
+ * `toolTerminalSemantics` 声明读取（阶段 3 全引擎迁入 Canonical IR 后将彻底退场）。
  */
 import { isActiveBackgroundTask } from '@shared/backgroundTask';
+import {
+  toolTerminalCarriesStructure,
+  type ToolTerminalSemantics,
+} from '@shared/engineCapabilities';
 import { ASK_BACK_OPTION_ID, type EngineEvent, type EngineId } from '@shared/types';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
-
-/** 终态必须自带开卡结构的引擎。其余引擎依赖 `messageFold` 的 `mergeToolContent`
- *  保活（如 claude 终态只回纯文本），对它们做 raw-event 判据会误报。 */
-export const TOOL_TERMINAL_CARRIES_STRUCTURE: ReadonlySet<EngineId> = new Set<EngineId>([
-  'dsh',
-  'kimi',
-  'omp',
-]);
 
 export const INVARIANT_TURN_WINDOW = 64;
 export const INVARIANT_MAX_OPEN_TURNS = 128;
@@ -204,6 +201,9 @@ export interface InvariantViolationContext {
 export interface TurnInvariantLedgerOptions {
   /** 静态引擎（测试门面用）：决定结构检查是否适用。缺省按 `observe` 的 engine 判定。 */
   engine?: EngineId;
+  /** 显式帧语义声明：`'snapshot'` 强制要求终态携带开卡结构；`'fold-merged'` 交给
+   *  `messageFold` 保活。指定后优先于按引擎名查找的能力表。 */
+  toolTerminalSemantics?: ToolTerminalSemantics;
   /** 仅 `finalize()` 使用：后台存活/未结算任务也记违例（严格静默场景）。 */
   requireBackgroundQuiescence?: boolean;
   /** 是否保留逐帧违例供测试断言。生产传 false（只走 `onViolation`）。默认 true。 */
@@ -349,6 +349,7 @@ export class TurnInvariantLedger {
   private readonly evicted = new Map<string, EvictedSessionState>();
   private readonly retained = new Map<string, TurnInvariantViolation[]>();
   private readonly staticEngine?: EngineId;
+  private readonly toolTerminalSemantics?: ToolTerminalSemantics;
   private readonly requireBackgroundQuiescence: boolean;
   private readonly retainViolations: boolean;
   private readonly dedupeByCode: boolean;
@@ -362,6 +363,7 @@ export class TurnInvariantLedger {
 
   constructor(options: TurnInvariantLedgerOptions = {}) {
     this.staticEngine = options.engine;
+    this.toolTerminalSemantics = options.toolTerminalSemantics;
     this.requireBackgroundQuiescence = options.requireBackgroundQuiescence ?? false;
     this.retainViolations = options.retainViolations ?? true;
     this.dedupeByCode = options.dedupeByCode ?? false;
@@ -960,10 +962,13 @@ export class TurnInvariantLedger {
   }
 
   private shouldCheckStructure(engine: EngineId | undefined): boolean {
-    if (this.staticEngine !== undefined) {
-      return TOOL_TERMINAL_CARRIES_STRUCTURE.has(this.staticEngine);
+    if (this.toolTerminalSemantics !== undefined) {
+      return this.toolTerminalSemantics === 'snapshot';
     }
-    if (engine !== undefined) return TOOL_TERMINAL_CARRIES_STRUCTURE.has(engine);
+    if (this.staticEngine !== undefined) {
+      return toolTerminalCarriesStructure(this.staticEngine);
+    }
+    if (engine !== undefined) return toolTerminalCarriesStructure(engine);
     return this.checkUnknownEngineStructure;
   }
 

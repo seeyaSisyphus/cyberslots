@@ -143,12 +143,16 @@ export function enginesWithSourceChanges(changed, knownEngines = undefined) {
 
 /** 同批变更里是否有该引擎的复现证据（夹具或测试）。 */
 export function hasFixtureOrTest(changed, engine) {
-  return changed.some((path) =>
-    path.startsWith(`test/snapshots/${engine}/`) ||
-    (TEST_FILE_RE.test(path) &&
-      (path.startsWith(`src/main/engine/${engine}/`) ||
-        (path.startsWith('test/') && path.split('/').includes(engine)))),
-  );
+  return changed.some((path) => {
+    if (path.startsWith(`test/snapshots/${engine}/`)) return true;
+    if (!TEST_FILE_RE.test(path)) return false;
+    if (path.startsWith(`src/main/engine/${engine}/`)) return true;
+    if (!path.startsWith('test/')) return false;
+    const parts = path.split('/');
+    if (parts.includes(engine)) return true;
+    const base = parts.at(-1) ?? '';
+    return base.split(/[._-]/).includes(engine);
+  });
 }
 
 /** 读基线提交；文件缺失或字段非法时返回 undefined（由调用方决定回退策略）。 */
@@ -281,6 +285,16 @@ export function runSelftest() {
     git(dir, ['commit', '-q', '-m', 'fix(kimi): 带测试']);
     out = evaluate({ changed: collectChangedFiles({ root: dir, base: 'HEAD~1' }), knownEngines: known() });
     assert(out.violations.length === 0, '同批补测试必须放行');
+
+    // ③b test/snapshot/<engine>.replay.test.ts 形态也认作同批证据；但不把 'api' 误认成 'pi'。
+    assert(
+      hasFixtureOrTest(['test/snapshot/kimi.replay.test.ts'], 'kimi'),
+      'test/snapshot/<engine>.replay.test.ts 应匹配对应引擎',
+    );
+    assert(
+      !hasFixtureOrTest(['test/snapshot/api.replay.test.ts'], 'pi'),
+      'api.replay.test.ts 不得按子串误放行 pi 引擎',
+    );
 
     // ④ 显式豁免（提交信息 trailer）→ 必须绿；且豁免理由要能读出来。
     write('src/main/engine/kimi/KimiKapAdapter.ts', '// adapter v5\n');

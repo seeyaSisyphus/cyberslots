@@ -248,6 +248,25 @@ export type ScenarioSource =
   | 'legacy-unverified'
   | 'runtime-capture';
 
+/**
+ * 回放驱动形态分类：
+ *   · `adapter`                —— 经真实 `*Adapter` 公开方法 + `EngineTestDriver` 驱动回放；
+ *   · `normalize-only`         —— 纯归一化函数或私有入口直调（不可用作适配器等价断言）；
+ *   · `production-composition` —— 经 `SessionManager.buildAdapter` 生产装配驱动。
+ */
+export type ReplayDriverType = 'adapter' | 'normalize-only' | 'production-composition';
+
+export const REPLAY_DRIVER_TYPES: ReadonlySet<ReplayDriverType> = new Set([
+  'adapter',
+  'normalize-only',
+  'production-composition',
+]);
+
+/** 仅按私有入口 / 纯归一化跑的历史 normalizer（未走 `*Adapter` 公开状态机）。 */
+const NORMALIZE_ONLY_NORMALIZERS: ReadonlySet<string> = new Set([
+  'codex.onNotification',
+]);
+
 export interface ScenarioMeta {
   /** 人类可读的说明：这个场景在防什么漂移。 */
   description: string;
@@ -262,12 +281,31 @@ export interface ScenarioMeta {
   source: ScenarioSource;
   /** 归一化器标识（由各 engine 的 replay 测试解析）。 */
   normalizer: string;
+  /** 可选显式驱动形态；缺省由 `inferDriverType` 按 normalizer 推导。 */
+  driverType?: ReplayDriverType;
   /**
    * 两段式场景（resume）的帧边界：`[{phase:1, frames:N}, {phase:2, frames:M}]`。
    * 回放按帧数切片 —— 不靠猜边界，也不允许把两段合成一段跑（合起来会丢失
    * 「新进程 + resumeSessionId」这个真正的被测语义）。
    */
   phases?: Array<{ phase: number; frames: number }>;
+}
+
+export function inferDriverType(meta: Pick<ScenarioMeta, 'normalizer' | 'driverType'>): ReplayDriverType {
+  if (meta.driverType !== undefined) return meta.driverType;
+  return NORMALIZE_ONLY_NORMALIZERS.has(meta.normalizer) ? 'normalize-only' : 'adapter';
+}
+
+/** `normalize-only` 只测局部解码/旧私有钩子，不得冒充完整适配器等价回放。 */
+export function isAdapterEquivalentDriver(driverType: ReplayDriverType): boolean {
+  return driverType === 'adapter' || driverType === 'production-composition';
+}
+
+export function assertAdapterEquivalent(meta: Pick<ScenarioMeta, 'normalizer' | 'driverType'>, label: string): void {
+  const driverType = inferDriverType(meta);
+  if (!isAdapterEquivalentDriver(driverType)) {
+    throw new Error(`${label} 的 driverType=${driverType}（normalize-only 已排除出适配器等价断言）`);
+  }
 }
 
 const SCENARIO_SOURCES: ReadonlySet<string> = new Set([
@@ -334,6 +372,11 @@ export function validateScenarioMeta(raw: unknown, label: string): ScenarioMeta 
   }
   if (typeof meta.protocolGen !== 'string' || meta.protocolGen.trim() === '') {
     throw new Error(`${label} 缺少 protocolGen 字段（wire 协议代际标识）`);
+  }
+  if (meta.driverType !== undefined && !REPLAY_DRIVER_TYPES.has(meta.driverType)) {
+    throw new Error(
+      `${label} 的 driverType 非法：${String(meta.driverType)}（只允许 ${[...REPLAY_DRIVER_TYPES].join(' / ')}）`,
+    );
   }
   if (meta.phases !== undefined) {
     if (!Array.isArray(meta.phases) || meta.phases.length !== 2) {

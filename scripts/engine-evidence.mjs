@@ -15,7 +15,7 @@
  *   node scripts/engine-evidence.mjs --generate            # 打印由现有夹具派生的台账
  *   node scripts/engine-evidence.mjs --generate --write    # 写入 scripts/engine-certification-ledger.json
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync,
@@ -32,6 +32,13 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import {
+  ENGINE_REPLAY_TESTS,
+  resolveReplayTest,
+  resolveVitest,
+  runReplayScenario,
+} from './engine-candidate-eval.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
@@ -106,6 +113,14 @@ function assertEntryShape(entry, label) {
     (typeof entry.revision !== 'object' || Array.isArray(entry.revision))
   ) {
     throw new Error(`${label} 的 revision 必须是字符串或对象`);
+  }
+  if (
+    entry.rollbackCompatible !== undefined &&
+    entry.rollbackCompatible !== true &&
+    entry.rollbackCompatible !== false &&
+    entry.rollbackCompatible !== 'unknown'
+  ) {
+    throw new Error(`${label} 的 rollbackCompatible 必须是 boolean 或 'unknown'`);
   }
 }
 
@@ -420,10 +435,215 @@ function pickRecordedAt(metas, fallback = null) {
 }
 
 /**
+ * 验证归档旧 live 证据在当前适配器上的回滚兼容性：
+ * 对 archiveRoot/<engine>/<version>/<scenario> 用 `CS_SNAPSHOT=eval` + `CS_SNAPSHOT_ROOT`
+ * 逐版本回放验证，结论写进 `rollbackCompatible`（true | false | 'unknown'）。
+ *
+ * 原则：未真实跑到回放测试（如合成引擎名 demo、未传 evalSpawnSync 的临时根目录、或 skip）
+ * 时不得伪造 true，必须诚实标为 'unknown'。
+ *
+ * @param {{
+ *   archiveRoot: string,
+ *   engine: string,
+ *   liveRoot?: string,
+ *   timeoutSec?: number,
+ *   evalSpawnSync?: Function,
+ *   testFiles?: Record<string, string | readonly string[]>,
+ *   vitestEntry?: string,
+ *   verifyArchive?: Function,
+ *   mode?: 'auto' | 'replay' | 'skip',
+ * }} opts
+ */
+export function verifyArchiveRollbackCompatibility({
+  archiveRoot,
+  engine,
+  liveRoot,
+  timeoutSec = 120,
+  evalSpawnSync,
+  testFiles,
+  vitestEntry,
+  verifyArchive,
+  mode = 'auto',
+}) {
+  const archivedItems = listArchivedEvidence(archiveRoot).filter((item) => item.engine === engine);
+  if (archivedItems.length === 0) {
+    return {
+      rollbackCompatible: 'unknown',
+      status: 'no-archive',
+      versions: [],
+      reason: 'archive 目录无历史版本证据',
+    };
+  }
+
+  const byVersion = new Map();
+  for (const item of archivedItems) {
+    const bucket = byVersion.get(item.version) ?? [];
+    bucket.push(item);
+    byVersion.set(item.version, bucket);
+  }
+  const sortedVersions = [...byVersion.keys()].sort((a, b) => a.localeCompare(b));
+
+  if (mode === 'skip') {
+    return {
+      rollbackCompatible: 'unknown',
+      status: 'unverified',
+      versions: sortedVersions.map((version) => ({
+        version,
+        scenarios: byVersion.get(version).map((item) => item.scenario),
+        compatible: 'unknown',
+        passedScenarios: [],
+        failedScenarios: [],
+        reason: '显式跳过归档回滚兼容验证',
+      })),
+      reason: '显式跳过归档回滚兼容验证',
+    };
+  }
+
+  const hasRegisteredReplay = Object.prototype.hasOwnProperty.call(testFiles ?? ENGINE_REPLAY_TESTS, engine);
+  const canAutoReplay =
+    hasRegisteredReplay &&
+    (typeof evalSpawnSync === 'function' ||
+      mode === 'replay' ||
+      (liveRoot !== undefined && resolve(liveRoot) === resolve(DEFAULT_SNAPSHOTS_ROOT)));
+
+  const versionResults = [];
+  for (const version of sortedVersions) {
+    const items = byVersion.get(version);
+    const scenarios = items.map((item) => item.scenario);
+
+    if (typeof verifyArchive === 'function') {
+      const res = verifyArchive({ engine, version, scenarios, archiveRoot, liveRoot });
+      if (res?.skipped === true || res?.compatible === 'unknown') {
+        versionResults.push({
+          version,
+          scenarios,
+          compatible: 'unknown',
+          passedScenarios: [],
+          failedScenarios: [],
+          ...(res?.reason ? { reason: res.reason } : {}),
+        });
+      } else if (res?.ok === true || res?.compatible === true) {
+        versionResults.push({
+          version,
+          scenarios,
+          compatible: true,
+          passedScenarios: Array.isArray(res?.passedScenarios) ? res.passedScenarios : scenarios,
+          failedScenarios: [],
+          ...(res?.reason ? { reason: res.reason } : {}),
+        });
+      } else {
+        const failedScenarios = Array.isArray(res?.failedScenarios)
+          ? res.failedScenarios
+          : scenarios.map((scenario) => ({
+              scenario,
+              error: res?.reason ?? '归档回放验证失败',
+            }));
+        versionResults.push({
+          version,
+          scenarios,
+          compatible: false,
+          passedScenarios: Array.isArray(res?.passedScenarios) ? res.passedScenarios : [],
+          failedScenarios,
+          ...(res?.reason ? { reason: res.reason } : {}),
+        });
+      }
+      continue;
+    }
+
+    if (!canAutoReplay) {
+      versionResults.push({
+        version,
+        scenarios,
+        compatible: 'unknown',
+        passedScenarios: [],
+        failedScenarios: [],
+        reason: hasRegisteredReplay
+          ? '非真实快照根且未注入 evalSpawnSync/verifyArchive，未自动运行 vitest 回放'
+          : `引擎 ${engine} 未登记 replay 测试`,
+      });
+      continue;
+    }
+
+    const workRoot = mkdtempSync(join(tmpdir(), 'cs-rollback-verify-'));
+    const stagedRoot = join(workRoot, 'snapshots');
+    try {
+      const testFile = resolveReplayTest(engine, testFiles ?? ENGINE_REPLAY_TESTS);
+      const resolvedVitest = resolveVitest(vitestEntry);
+      for (const item of items) {
+        const dst = join(stagedRoot, engine, item.scenario);
+        mkdirSync(dst, { recursive: true });
+        cpSync(join(item.dir, 'wire.jsonl'), join(dst, 'wire.jsonl'));
+        const srcMeta = join(item.dir, 'snapshot.json');
+        if (existsSync(srcMeta)) {
+          cpSync(srcMeta, join(dst, 'snapshot.json'));
+        } else {
+          writeFileSync(
+            join(dst, 'snapshot.json'),
+            `${JSON.stringify({ source: 'recorded', engineVersion: version, engineVersionSource: 'legacy-unknown' }, null, 2)}\n`,
+          );
+        }
+      }
+      const passedScenarios = [];
+      const failedScenarios = [];
+      for (const scenario of scenarios) {
+        const drive = runReplayScenario({
+          scenario,
+          testFile,
+          vitestEntry: resolvedVitest,
+          stagedRoot,
+          workRoot,
+          timeoutSec,
+          spawn: evalSpawnSync ?? spawnSync,
+          mode: 'eval',
+        });
+        if (drive.status === 'ok') passedScenarios.push(scenario);
+        else failedScenarios.push({ scenario, error: drive.error ?? `drive=${drive.status}` });
+      }
+      versionResults.push({
+        version,
+        scenarios,
+        compatible: failedScenarios.length === 0,
+        passedScenarios,
+        failedScenarios,
+      });
+    } finally {
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  }
+
+  const hasFalse = versionResults.some((item) => item.compatible === false);
+  const allTrue = versionResults.length > 0 && versionResults.every((item) => item.compatible === true);
+  if (hasFalse) {
+    const bad = versionResults
+      .filter((item) => item.compatible === false)
+      .map((item) => `${item.version}(${item.failedScenarios.map((f) => f.scenario).join(',')})`);
+    return {
+      rollbackCompatible: false,
+      status: 'incompatible',
+      versions: versionResults,
+      reason: `归档历史版本在当前适配器回放失败：${bad.join('；')}`,
+    };
+  }
+  if (allTrue) {
+    return {
+      rollbackCompatible: true,
+      status: 'verified',
+      versions: versionResults,
+    };
+  }
+  return {
+    rollbackCompatible: 'unknown',
+    status: 'unverified',
+    versions: versionResults,
+    reason: versionResults.find((item) => item.reason)?.reason ?? '部分归档版本未验证',
+  };
+}
+
+/**
  * 晋级唯一合法路径（单写口事务化）：
  *   1. 校验 verdict / evaluation / probe / expected.json / 三元哈希 / 无跨版部分撕裂
  *   2. 备份旧 live / 归档 / 台账 / engineCertification.ts
- *   3. 归档旧 live → 写入新 live → 重算 sha 校验 → 写台账(含真实 recordedAt + revision) →
+ *   3. 归档旧 live → 写入新 live → 重算 sha 校验 → 归档回滚兼容验证 → 写台账(含真实 recordedAt + revision) →
  *      原子同步 src/shared/engineCertification.ts（任一步失败全量回滚）
  *
  * @param {{
@@ -439,9 +659,15 @@ function pickRecordedAt(metas, fallback = null) {
  *     rollbackCompatible?: boolean | 'unknown',
  *   },
  *   ledgerPath?: string,
- *   certificationPath?: string,
- *   revision?: string,
+ *   certificationPath?: string | null,
+ *   revision?: unknown,
  *   testFailAfterStep?: string,
+ *   verifyArchive?: Function,
+ *   evalSpawnSync?: Function,
+ *   testFiles?: Record<string, string | readonly string[]>,
+ *   vitestEntry?: string,
+ *   timeoutSec?: number,
+ *   verifyRollback?: 'auto' | 'replay' | 'skip',
  * }} opts
  */
 export function promote({
@@ -454,6 +680,12 @@ export function promote({
   certificationPath,
   revision,
   testFailAfterStep,
+  verifyArchive,
+  evalSpawnSync,
+  testFiles,
+  vitestEntry,
+  timeoutSec,
+  verifyRollback,
 }) {
   if (verdict === null || typeof verdict !== 'object' || Array.isArray(verdict)) {
     throw new Error('promote 需要 verdict 报告（禁止无 verdict 晋级）');
@@ -549,6 +781,22 @@ export function promote({
     if (liveSha !== sha) throw new Error('晋级后重算 sha 与候选不一致（写盘过程被篡改）');
     if (testFailAfterStep === 'live') throw new Error('injected-tx-failure: after-live');
 
+    const rollbackCheck = verifyArchiveRollbackCompatibility({
+      archiveRoot: archive,
+      engine,
+      liveRoot,
+      timeoutSec,
+      evalSpawnSync,
+      testFiles,
+      vitestEntry,
+      verifyArchive,
+      mode: verifyRollback,
+    });
+    const resolvedRollbackCompatible =
+      rollbackCheck.rollbackCompatible === true || rollbackCheck.rollbackCompatible === false
+        ? rollbackCheck.rollbackCompatible
+        : (verdict.rollbackCompatible ?? 'unknown');
+
     const firstMeta = readScenarioMeta(join(liveRoot, engine, scenarios[0]));
     const resolvedRevision = revision ?? verdict.revision ?? computeCodeRevision(engine);
     const entry = {
@@ -561,7 +809,7 @@ export function promote({
       sanitizerPolicy: firstMeta?.sanitizerPolicy ?? 'unknown',
       anomalies: verdict.anomalies ?? [],
       revision: resolvedRevision,
-      ...(verdict.rollbackCompatible === undefined ? {} : { rollbackCompatible: verdict.rollbackCompatible }),
+      rollbackCompatible: resolvedRollbackCompatible,
       evidenceStatus: 'live',
     };
     const appended = appendLedger(entry, ledgerPath);
@@ -608,6 +856,8 @@ export function promote({
       ledger,
       archived,
       certificationUpdated,
+      rollbackCompatible: resolvedRollbackCompatible,
+      rollbackCheck,
       manifestLine: `  ${engine}: ['${version}'],`,
       nextSteps: certificationUpdated
         ? ['npx vitest run test/engineCertification.snapshots.test.ts']
@@ -906,6 +1156,62 @@ export function runSelftest() {
     assert(readFileSync(txCert, 'utf8').includes("demo: ['2.0.0']"), 'engineCertification.ts 必须更新为 2.0.0');
     assert(txOk.entry.recordedAt === '2026-11-13T08:00:00.000Z', '晋级条目必须写入真实 recordedAt');
     assert(txOk.entry.revision && 'filesSha256' in txOk.entry.revision, '晋级条目必须写入代码 revision');
+    assert(txOk.rollbackCompatible === 'unknown', '未注册 replay 的 demo 引擎回滚兼容度不得伪造 true');
+
+    // 归档回滚兼容验证：注入 verifyArchive / evalSpawnSync，覆盖 true / false / CS_SNAPSHOT_ROOT eval 接线。
+    const rbRoot = join(temp, 'rollback-tx');
+    const rbLive = join(rbRoot, 'live');
+    const rbCand = join(rbRoot, 'cand');
+    const rbArch = join(rbRoot, 'arch');
+    const rbLedger = join(rbRoot, 'ledger.json');
+    const rbTestFile = join(rbRoot, 'kimi.replay.test.ts');
+    const rbVitest = join(rbRoot, 'vitest.mjs');
+    mkdirSync(rbRoot, { recursive: true });
+    writeFileSync(rbTestFile, '// stub test\n');
+    writeFileSync(rbVitest, '// stub vitest\n');
+    writeLedger({ version: 1, entries: [] }, rbLedger);
+    writeFixture(rbLive, 'kimi', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(rbCand, 'kimi', 'turn', { version: '2.0.0', provenance: 'probe', source: 'recorded' });
+
+    const seenEnvs = [];
+    const okPromote = promote({
+      candidateRoot: rbCand,
+      liveRoot: rbLive,
+      archiveRoot: rbArch,
+      engine: 'kimi',
+      verdict: { blocking: [], engineVersionSource: 'probe' },
+      ledgerPath: rbLedger,
+      testFiles: { kimi: rbTestFile },
+      vitestEntry: rbVitest,
+      evalSpawnSync: (_cmd, argv, opts) => {
+        seenEnvs.push(opts?.env);
+        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert(okPromote.rollbackCompatible === true, '归档回放全部通过时 rollbackCompatible 必须为 true');
+    assert(okPromote.entry.rollbackCompatible === true, '台账条目必须落盘 rollbackCompatible=true');
+    assert(seenEnvs.length === 1 && seenEnvs[0]?.CS_SNAPSHOT === 'eval', '归档验证必须传 CS_SNAPSHOT=eval');
+    assert(typeof seenEnvs[0]?.CS_SNAPSHOT_ROOT === 'string' && seenEnvs[0].CS_SNAPSHOT_ROOT.length > 0, '归档验证必须传 CS_SNAPSHOT_ROOT');
+
+    // 负例：旧归档回放失败 → rollbackCompatible 必须为 false，不能被 verdict.rollbackCompatible=true 掩盖。
+    writeFixture(rbCand, 'kimi', 'turn', { version: '3.0.0', provenance: 'probe', source: 'recorded' });
+    const badPromote = promote({
+      candidateRoot: rbCand,
+      liveRoot: rbLive,
+      archiveRoot: rbArch,
+      engine: 'kimi',
+      verdict: { blocking: [], engineVersionSource: 'probe', rollbackCompatible: true },
+      ledgerPath: rbLedger,
+      verifyArchive: ({ version }) =>
+        version === '1.0.0'
+          ? { ok: false, failedScenarios: [{ scenario: 'turn', error: 'legacy v1 wire broken' }] }
+          : { ok: true },
+    });
+    assert(badPromote.rollbackCompatible === false, '归档任一旧版本失败时 rollbackCompatible 必须为 false');
+    assert(badPromote.entry.rollbackCompatible === false, '台账条目 rollbackCompatible 必须不可被 verdict 覆盖');
+    assert(badPromote.rollbackCheck?.status === 'incompatible', 'rollbackCheck.status 必须为 incompatible');
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });

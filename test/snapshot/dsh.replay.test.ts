@@ -1,19 +1,37 @@
 /**
- * dsh 适配器会话回放 —— 把录制的 wire 帧经**真实** `normalizeFollowItem` 跑一遍，
- * 与 `expected.json` 逐字段比对。
+ * DSH 适配器会话回放（双轨覆盖）：
+ *   1. 全 17 个场景保持锁定的 `expected.json`（`normalizeFollowItem` / `normalizeEventsItem`
+ *      + `replayScenario` 结构断言与 subagent structuralChildId 等不变量）；
+ *   2. 全 14 个完整会话 wire 场景通过真实 `DshAdapter` + `EngineTestDriver` 公共生命周期
+ *      （start / prompt / steer / cancel / compact / plan / approval / question / resume
+ *      / dispose + TurnInvariantMonitor + foldMessages + toRemoteMessages + ChangeTracker.settle）。
  *
- * 与 `protocol.wire.test.ts` 的分工：那个文件用**手写单帧**验证「某个已知形态映射正确」；
- * 本文件用**整段录制**验证「一次真实会话的整体归一化结果没变」。前者挡不住
- * 「多帧交互后状态错位」与「上游整体改版」，后者能 —— 且改动的可见面是
- * expected.json 的 diff，评审者一眼能看出「这次上游升级到底改了什么」。
- *
- * 无密钥、无网络、无子进程：只跑纯归一化函数，CI 可跑（CS_SNAPSHOT=replay）。
+ * 边界（契约 520）：只替换进程/WS 与 HTTP I/O 边界：
+ *   · Typed `FakeDshServerHost implements DshServerHostLike`（不 spawn 子进程）；
+ *   · `globalThis.fetch` stub（用真实 `Response` 返回 dsh RPC 信封 `{ type: 'server-response', rpcId, result }`）；
+ *   · `electron.app.getPath('userData')` 指向临时目录，与 `dshHome` 隔离。
+ * 全程零 `as never` / `as any` / `as unknown as`、零私有成员访问。
  */
-import { describe, expect, it } from 'vitest';
 
-import { normalizeEventsItem, normalizeFollowItem, type DshNormalizedEvent } from '../../src/main/engine/dsh/protocol';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import type { EngineEvent } from '@shared/types';
+import { DshAdapter, type DshServerHostLike } from '../../src/main/engine/dsh/DshAdapter';
+import type { DshMuxListener, DshServerInfo } from '../../src/main/engine/dsh/DshServerHost';
+import {
+  normalizeEventsItem,
+  normalizeFollowItem,
+  type DshConnection,
+  type DshNormalizedEvent,
+  type DshNormalizedEvent as ProtocolNormalizedEvent,
+  type DshSubagentAddressMode,
+} from '../../src/main/engine/dsh/protocol';
+import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
   assertRecordAllowed,
+  inferDriverType,
   listScenarios,
   readMeta,
   readWireFrames,
@@ -23,41 +41,82 @@ import {
   type ScenarioRef,
 } from './replay';
 
+const hoisted = vi.hoisted(() => {
+  const nodePath = require('node:path') as typeof import('node:path');
+  const nodeOs = require('node:os') as typeof import('node:os');
+  const nodeFs = require('node:fs') as typeof import('node:fs');
+  const userDataDir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'cyberslots-dsh-replay-'));
+  const dshHomeDir = nodePath.join(userDataDir, 'dsh-home');
+  nodeFs.mkdirSync(nodePath.join(userDataDir, 'logs'), { recursive: true });
+  nodeFs.mkdirSync(dshHomeDir, { recursive: true });
+  return { userDataDir, dshHomeDir };
+});
+
+vi.mock('electron', () => ({
+  app: {
+    isPackaged: false,
+    getPath: (name: string) => (name === 'userData' ? hoisted.userDataDir : '/tmp'),
+  },
+}));
+
 const ENGINE = 'dsh';
 /** 录制里的会话 id 在归一化时会被替换成 `<sessionId>` 令牌，这里给一个稳定值即可。 */
 const SESSION_ID = 'ses-replay-fixture';
 
-/**
- * 归一化：逐帧过真实函数，丢掉已知静默帧（null）。
- *
- * 刻意**保留** `unknown` 帧而不是过滤掉 —— 上游新增帧类型时会产出 unknown，
- * 那正是我们想看见的漂移信号（若过滤掉，漂移就静默了）。
- *
- * 兼容两种 wire 形态：
- *   · 旧夹具：一行一个 dsh follow 原始帧；
- *   · `engine-wire-recorder` 新录制：`{channel,direction,payload}` 信封，dsh 的 follow
- *     帧只取 `channel:'ws', direction:'in'` 的 payload，WS `item` 再解到 `value`
- *     （HTTP/RPC 信封不参与归一化）。
- */
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+/** 录制器脱敏占位的形状（结构 id 不得落成这些形态）。 */
+const WIRE_PLACEHOLDER_RE = /^<(?:text|path|base64|binary|redacted)(?::[^>]*)?>$/;
+
+/** 纯单层协议片段场景（无 HTTP session/create 与完整 follow 生命周期，走协议归一化对齐）。 */
+const PROTOCOL_FRAGMENT_SCENARIOS = new Set([
+  'assistant-stream-text',
+  'snapshot-projections',
+  'tool-result-v4',
+]);
+
+interface WsEnvelope {
+  channel: 'ws';
+  direction: 'in' | 'out';
+  payload: Record<string, unknown>;
+}
+
+interface HttpCall {
+  endpoint: string;
+}
+
+interface RespondCall {
+  eventId: string;
+  body: Record<string, unknown>;
+}
+
+interface ParsedDshWire {
+  origin: string;
+  sessionId: string;
+  rpcValues: Map<string, unknown[]>;
+  wsInFrames: Array<{ streamId: string; value: unknown }>;
+  firstPromptIdx: number;
+  turn1EndIndex: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function isWsEnvelope(frame: unknown): frame is WsEnvelope {
+  return isRecord(frame) && frame.channel === 'ws' && isRecord(frame.payload);
 }
 
 function normalizedEventsOf(value: unknown): Record<string, unknown>[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined)
-    : [];
+  return Array.isArray(value) ? value.filter(isRecord) : [];
 }
 
-/**
- * 录制器脱敏占位的形状。结构 id 必须保留原文，不得落成这些形态
- * （`<text:length=N>` / `<redacted:string:length=N>` / `<path:...>` 等）。
- */
-const WIRE_PLACEHOLDER_RE = /^<(?:text|path|base64|binary|redacted)(?::[^>]*)?>$/;
-
-/** 断言 childId 是保留原文的结构 id（非空、非脱敏占位），并返回给相等断言使用。 */
 function structuralChildId(value: unknown, label: string): string {
   if (typeof value !== 'string') throw new Error(`${label} 应为字符串，实际：${typeof value}`);
   expect(value.trim(), `${label} 不得为空`).not.toBe('');
@@ -65,27 +124,27 @@ function structuralChildId(value: unknown, label: string): string {
   return value;
 }
 
-function normalizeFrames(frames: unknown[]): unknown[] {
-  const out: DshNormalizedEvent[] = [];
+/** 保持与既有 expected.json 逐字节兼容的协议归一化器。 */
+function normalizeFrames(frames: unknown[]): ProtocolNormalizedEvent[] {
+  const out: ProtocolNormalizedEvent[] = [];
   for (const item of frames) {
-    let frame = item;
-    if (
-      item !== null &&
-      typeof item === 'object' &&
-      'channel' in item &&
-      'direction' in item &&
-      'payload' in item
-    ) {
-      const envelope = item as { channel: unknown; direction: unknown; payload: unknown };
-      if (envelope.channel !== 'ws' || envelope.direction !== 'in') continue;
-      frame = envelope.payload;
-      if (frame !== null && typeof frame === 'object' && 'type' in frame && frame.type === 'item' && 'value' in frame) {
+    let frame: unknown = item;
+    if (isRecord(item) && 'channel' in item && 'direction' in item && 'payload' in item) {
+      if (item.channel !== 'ws' || item.direction !== 'in') continue;
+      frame = item.payload;
+      if (isRecord(frame) && frame.type === 'item' && 'value' in frame) {
         frame = frame.value;
       }
     }
-    if (frame !== null && typeof frame === 'object' && 'type' in frame && frame.type === 'waterfall') {
+    if (isRecord(frame) && frame.type === 'waterfall') {
       const normalized = normalizeEventsItem(frame);
-      if (normalized && normalized.kind !== 'ready' && normalized.kind !== 'catalogSignal' && normalized.kind !== 'commandsChange' && normalized.kind !== 'pluginsChange') {
+      if (
+        normalized &&
+        normalized.kind !== 'ready' &&
+        normalized.kind !== 'catalogSignal' &&
+        normalized.kind !== 'commandsChange' &&
+        normalized.kind !== 'pluginsChange'
+      ) {
         out.push(normalized);
       }
       continue;
@@ -96,11 +155,494 @@ function normalizeFrames(frames: unknown[]): unknown[] {
   return out;
 }
 
-const scenarios = listScenarios(ENGINE);
+function parseDshWire(frames: unknown[]): ParsedDshWire {
+  let origin = 'http://127.0.0.1:33191';
+  let sessionId = '';
+  const rpcValues = new Map<string, unknown[]>();
+  const wsInFrames: Array<{ streamId: string; value: unknown }> = [];
+  let firstPromptIdx = -1;
+  let turn1EndIndex = -1;
 
-describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
-  it('场景目录非空（防夹具被误删后测试静默通过）', () => {
+  for (const frame of frames) {
+    if (!isRecord(frame)) continue;
+    if (frame.channel === 'http' && isRecord(frame.payload)) {
+      const urlStr = asString(frame.payload.url);
+      if (urlStr) {
+        try {
+          const parsedUrl = new URL(urlStr);
+          origin = parsedUrl.origin;
+          if (frame.direction === 'in' && parsedUrl.pathname.startsWith('/api/')) {
+            const endpoint = parsedUrl.pathname.slice('/api/'.length);
+            const body = frame.payload.body;
+            let value: unknown = body;
+            if (isRecord(body) && body.type === 'server-response' && isRecord(body.result) && 'value' in body.result) {
+              value = body.result.value;
+            }
+            const list = rpcValues.get(endpoint) ?? [];
+            list.push(value);
+            rpcValues.set(endpoint, list);
+            if (endpoint === 'session/create' && !sessionId && isRecord(value)) {
+              sessionId = asString(value.sessionId) ?? '';
+            }
+          }
+        } catch {
+          // 忽略异常 URL
+        }
+      }
+      continue;
+    }
+
+    if (isWsEnvelope(frame) && frame.direction === 'in' && frame.payload.type === 'item') {
+      const streamId = asString(frame.payload.streamId) ?? '';
+      if (!sessionId && streamId.startsWith('follow:')) {
+        sessionId = streamId.slice('follow:'.length);
+      }
+      const wsIndex = wsInFrames.length;
+      const value = frame.payload.value;
+      wsInFrames.push({ streamId, value });
+
+      if (streamId.startsWith('follow:') && isRecord(value) && value.type === 'event' && isRecord(value.event)) {
+        const evType = asString(value.event.type);
+        if (evType === 'turn/start' && firstPromptIdx < 0) firstPromptIdx = wsIndex;
+        if (evType === 'turn/end' && turn1EndIndex < 0) turn1EndIndex = wsIndex;
+      }
+    }
+  }
+
+  if (!sessionId) sessionId = 'wire-dsh-replay';
+  return { origin, sessionId, rpcValues, wsInFrames, firstPromptIdx, turn1EndIndex };
+}
+
+class FakeDshServerHost implements DshServerHostLike {
+  readonly gen = 1;
+  private readonly connection: DshConnection;
+  private readonly exitListeners = new Set<() => void>();
+  private readonly catalogSignalListeners = new Set<(event: string) => void>();
+  private readonly commandSignalListeners = new Set<() => void>();
+  private readonly pluginSignalListeners = new Set<(reason: string) => void>();
+  private readonly sessionListeners = new Map<string, Set<DshMuxListener>>();
+  private readonly subagentListeners = new Map<string, Set<DshMuxListener>>();
+  private readonly waterfallSessions = new Map<string, string>();
+  readonly respondCalls: RespondCall[] = [];
+
+  constructor(origin: string) {
+    this.connection = { origin, cookie: 'dsh-auth=fake-replay' };
+  }
+
+  conn(): DshConnection {
+    return this.connection;
+  }
+
+  async ensure(): Promise<DshServerInfo> {
+    return { origin: this.connection.origin, gen: this.gen };
+  }
+
+  onExit(listener: () => void): () => void {
+    this.exitListeners.add(listener);
+    return () => this.exitListeners.delete(listener);
+  }
+
+  onCatalogSignal(listener: (event: string) => void): () => void {
+    this.catalogSignalListeners.add(listener);
+    return () => this.catalogSignalListeners.delete(listener);
+  }
+
+  onCommandsChanged(listener: () => void): () => void {
+    this.commandSignalListeners.add(listener);
+    return () => this.commandSignalListeners.delete(listener);
+  }
+
+  onPluginsChanged(listener: (reason: string) => void): () => void {
+    this.pluginSignalListeners.add(listener);
+    return () => this.pluginSignalListeners.delete(listener);
+  }
+
+  subscribeSession(sessionId: string, listener: DshMuxListener): () => void {
+    const set = this.sessionListeners.get(sessionId) ?? new Set<DshMuxListener>();
+    set.add(listener);
+    this.sessionListeners.set(sessionId, set);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.sessionListeners.delete(sessionId);
+    };
+  }
+
+  subscribeSubagent(
+    _parentSessionId: string,
+    childId: string,
+    _mode: DshSubagentAddressMode,
+    listener: DshMuxListener,
+  ): () => void {
+    const set = this.subagentListeners.get(childId) ?? new Set<DshMuxListener>();
+    set.add(listener);
+    this.subagentListeners.set(childId, set);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.subagentListeners.delete(childId);
+    };
+  }
+
+  async respondEvent(eventId: string, body: Record<string, unknown>): Promise<{ ok: boolean; reason?: string }> {
+    this.respondCalls.push({ eventId, body });
+    return { ok: true };
+  }
+
+  stop(): void {
+    // 进程桩无需真实 kill
+  }
+
+  async reclaimOrphanedServers(): Promise<number> {
+    return 0;
+  }
+
+  dispatchWsItem(streamId: string, value: unknown, defaultSessionId: string): void {
+    if (streamId === 'events') {
+      const ev = normalizeEventsItem(value);
+      if (!ev) return;
+      if (ev.kind === 'catalogSignal') {
+        for (const fn of [...this.catalogSignalListeners]) fn(ev.event);
+        return;
+      }
+      if (ev.kind === 'commandsChange') {
+        for (const fn of [...this.commandSignalListeners]) fn();
+        return;
+      }
+      if (ev.kind === 'pluginsChange') {
+        for (const fn of [...this.pluginSignalListeners]) fn(ev.reason);
+        return;
+      }
+      if (ev.kind === 'approvalRequested' || ev.kind === 'questionRequested') {
+        this.waterfallSessions.set(ev.eventId, ev.sessionId);
+        this.deliverSession(ev.sessionId, ev);
+        return;
+      }
+      if (ev.kind === 'waterfallCancelled') {
+        const sid = this.waterfallSessions.get(ev.eventId);
+        this.waterfallSessions.delete(ev.eventId);
+        if (sid) this.deliverSession(sid, { ...ev, sessionId: sid });
+        return;
+      }
+      if (ev.kind === 'agentError') {
+        this.deliverSession(ev.sessionId, ev);
+      }
+      return;
+    }
+
+    if (streamId.startsWith('subfollow:')) {
+      const childId = streamId.slice('subfollow:'.length);
+      const ev = normalizeFollowItem(childId, value);
+      if (!ev) return;
+      const listeners = this.subagentListeners.get(childId);
+      if (!listeners) return;
+      for (const fn of [...listeners]) fn(ev);
+      return;
+    }
+
+    const sessionId = streamId.startsWith('follow:') ? streamId.slice('follow:'.length) : defaultSessionId;
+    const ev = normalizeFollowItem(sessionId, value);
+    if (!ev) return;
+    this.deliverSession(sessionId, ev);
+  }
+
+  private deliverSession(sessionId: string, ev: DshNormalizedEvent): void {
+    const listeners = this.sessionListeners.get(sessionId);
+    if (!listeners) return;
+    for (const fn of [...listeners]) fn(ev);
+  }
+}
+
+function rpcResponse(value: unknown): Response {
+  return new Response(
+    JSON.stringify({
+      type: 'server-response',
+      rpcId: 'replay-rpc',
+      result: { ok: true, value },
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+function installFetchStub(parsed: ParsedDshWire, httpCalls: HttpCall[], onPromptCall?: () => void): void {
+  const rpcCounters = new Map<string, number>();
+
+  const nextRecordedValue = (endpoint: string): unknown => {
+    const list = parsed.rpcValues.get(endpoint);
+    if (!list || list.length === 0) return undefined;
+    const idx = rpcCounters.get(endpoint) ?? 0;
+    rpcCounters.set(endpoint, idx + 1);
+    return cloneJson(list[Math.min(idx, list.length - 1)]);
+  };
+
+  vi.stubGlobal('fetch', async (input: string | URL | Request): Promise<Response> => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const pathname = new URL(urlStr).pathname;
+    const endpoint = pathname.startsWith('/api/') ? pathname.slice('/api/'.length) : pathname;
+    httpCalls.push({ endpoint });
+
+    if (endpoint === 'session/create') {
+      const recorded = nextRecordedValue(endpoint);
+      const base = isRecord(recorded) ? recorded : {};
+      return rpcResponse({
+        ...base,
+        sessionId: parsed.sessionId,
+        agentPreset: 'standard',
+      });
+    }
+    if (endpoint === 'session/modelCatalog') {
+      const recorded = nextRecordedValue(endpoint);
+      if (isRecord(recorded)) {
+        return rpcResponse({
+          ...recorded,
+          routableProviders: ['deepseek-official'],
+        });
+      }
+      return rpcResponse({ routableProviders: ['deepseek-official'] });
+    }
+    if (endpoint === 'agentPresets/list') {
+      const recorded = nextRecordedValue(endpoint);
+      return rpcResponse(recorded ?? { presets: [{ id: 'standard', order: 1, isDefault: true }] });
+    }
+    if (endpoint === 'commands/list') {
+      return rpcResponse([]);
+    }
+    if (endpoint === 'pluginManager/listBundles') {
+      return rpcResponse([]);
+    }
+    if (endpoint === 'commands/execute') {
+      const recorded = nextRecordedValue(endpoint);
+      return rpcResponse(recorded ?? { commandId: 'cmd-replay', result: { kind: 'success', text: 'ok' } });
+    }
+    if (endpoint === 'session/prompt') {
+      onPromptCall?.();
+      return rpcResponse({ accepted: true });
+    }
+    if (endpoint === 'session/cancel' || endpoint === 'session/selectModel') {
+      return rpcResponse({});
+    }
+    if (endpoint === 'session/projections') {
+      const recorded = nextRecordedValue(endpoint);
+      return rpcResponse(recorded ?? { kind: 'sequenced', asOfSeq: 20, values: {} });
+    }
+    return rpcResponse(nextRecordedValue(endpoint) ?? {});
+  });
+}
+
+interface DshScenarioRunResult {
+  allEvents: EngineEvent[];
+  httpCalls: HttpCall[];
+  respondCalls: RespondCall[];
+  violations: ReturnType<EngineTestDriver['finalize']>['violations'];
+  messageCount: number;
+  remoteMessageCount: number;
+}
+
+async function runDshAdapterScenario(scenario: string, cwd: string): Promise<DshScenarioRunResult> {
+  const frames = readWireFrames({ engine: ENGINE, scenario });
+  const parsed = parseDshWire(frames);
+  const httpCalls: HttpCall[] = [];
+  let promptResolveIdx = 0;
+  const promptWaiters: Array<() => void> = [];
+  const nextPromptPromise = (): Promise<void> =>
+    new Promise<void>((resolve) => {
+      promptWaiters.push(resolve);
+    });
+
+  installFetchStub(parsed, httpCalls, () => {
+    const waiter = promptWaiters[promptResolveIdx];
+    promptResolveIdx += 1;
+    waiter?.();
+  });
+
+  const host = new FakeDshServerHost(parsed.origin);
+  const source = createEngineEventSource();
+  const captured: EngineEvent[] = [];
+  const adapter = new DshAdapter(
+    {
+      cwd,
+      sessionId: parsed.sessionId,
+      permissionMode: 'default',
+      turnTimeoutMin: 0,
+      dshHome: hoisted.dshHomeDir,
+    },
+    host,
+    (evt) => {
+      captured.push(evt);
+      source.emit(evt);
+    },
+  );
+  const driver = new EngineTestDriver({
+    adapter,
+    engine: ENGINE,
+    sessionId: parsed.sessionId,
+    cwd,
+    eventSource: source,
+  });
+
+  await driver.start();
+  await flushMicrotasks();
+
+  if (scenario === 'plan') {
+    await adapter.setPlanMode(true);
+    await flushMicrotasks();
+  }
+
+  const prompt1Gate = nextPromptPromise();
+  const turn1Promise = driver.prompt('replay scenario');
+  await prompt1Gate;
+  await flushMicrotasks();
+
+  const turn1End = parsed.turn1EndIndex >= 0 ? parsed.turn1EndIndex : parsed.wsInFrames.length - 1;
+  let cancelTriggered = false;
+  let steerTriggered = false;
+  let steerPromise: Promise<boolean> | undefined;
+
+  const answerPendingPermissions = async (fromIndex: number): Promise<void> => {
+    const end = captured.length;
+    for (let k = fromIndex; k < end; k += 1) {
+      const evt = captured[k];
+      if (evt.type !== 'permission.request') continue;
+      const optionId = evt.options[0]?.optionId ?? 'once';
+      const nextFrom = captured.length;
+      driver.answerPermission(evt.requestId, optionId);
+      await flushMicrotasks();
+      if (captured.length > nextFrom) {
+        await answerPendingPermissions(nextFrom);
+      }
+    }
+  };
+
+  for (let i = 0; i <= turn1End; i += 1) {
+    const item = parsed.wsInFrames[i];
+    const beforeLen = captured.length;
+    host.dispatchWsItem(item.streamId, item.value, parsed.sessionId);
+    await flushMicrotasks();
+
+    if (scenario === 'approval' || scenario === 'question' || scenario === 'question-multi') {
+      await answerPendingPermissions(beforeLen);
+    }
+
+    if (scenario === 'cancel' && !cancelTriggered && i > parsed.firstPromptIdx + 1) {
+      cancelTriggered = true;
+      await driver.cancel();
+    }
+
+    if (scenario === 'steer' && !steerTriggered && i > parsed.firstPromptIdx + 1) {
+      steerTriggered = true;
+      const steerPromptGate = nextPromptPromise();
+      steerPromise = adapter.steer('steer follow-up', undefined, 'replay-steer-1');
+      await steerPromptGate;
+    }
+  }
+
+  if (steerPromise) {
+    expect(await steerPromise).toBe(true);
+  }
+  await turn1Promise;
+  await flushMicrotasks();
+
+  if (scenario === 'compact') {
+    const compactPromise = adapter.compact();
+    for (let i = turn1End + 1; i < parsed.wsInFrames.length; i += 1) {
+      const item = parsed.wsInFrames[i];
+      host.dispatchWsItem(item.streamId, item.value, parsed.sessionId);
+      await flushMicrotasks();
+    }
+    await compactPromise;
+    await flushMicrotasks();
+  } else if (scenario === 'resume') {
+    await driver.dispose({ waitForSettle: true });
+    await driver.settleChanges();
+    expect(driver.finalize().violations).toEqual([]);
+
+    const host2 = new FakeDshServerHost(parsed.origin);
+    const source2 = createEngineEventSource();
+    const adapter2 = new DshAdapter(
+      {
+        cwd,
+        sessionId: parsed.sessionId,
+        resumeSessionId: parsed.sessionId,
+        permissionMode: 'default',
+        turnTimeoutMin: 0,
+        dshHome: hoisted.dshHomeDir,
+      },
+      host2,
+      (evt) => {
+        source2.emit(evt);
+      },
+    );
+    const driver2 = new EngineTestDriver({
+      adapter: adapter2,
+      engine: ENGINE,
+      sessionId: parsed.sessionId,
+      cwd,
+      eventSource: source2,
+    });
+    await driver2.start();
+    const prompt2Gate = nextPromptPromise();
+    const turn2Promise = driver2.prompt('resume turn 2');
+    await prompt2Gate;
+    await flushMicrotasks();
+    for (let i = turn1End + 1; i < parsed.wsInFrames.length; i += 1) {
+      const item = parsed.wsInFrames[i];
+      host2.dispatchWsItem(item.streamId, item.value, parsed.sessionId);
+      await flushMicrotasks();
+    }
+    await turn2Promise;
+    await driver2.dispose({ waitForSettle: true });
+    await driver2.settleChanges();
+    const report2 = driver2.finalize();
+    return {
+      allEvents: [...driver.events, ...driver2.events],
+      httpCalls,
+      respondCalls: [...host.respondCalls, ...host2.respondCalls],
+      violations: report2.violations,
+      messageCount: driver2.messages.length,
+      remoteMessageCount: driver2.remoteMessages.length,
+    };
+  } else {
+    for (let i = turn1End + 1; i < parsed.wsInFrames.length; i += 1) {
+      const item = parsed.wsInFrames[i];
+      host.dispatchWsItem(item.streamId, item.value, parsed.sessionId);
+      await flushMicrotasks();
+    }
+  }
+
+  await driver.dispose({ waitForSettle: true });
+  await driver.settleChanges();
+  const report = driver.finalize();
+  return {
+    allEvents: [...driver.events],
+    httpCalls,
+    respondCalls: host.respondCalls,
+    violations: report.violations,
+    messageCount: driver.messages.length,
+    remoteMessageCount: driver.remoteMessages.length,
+  };
+}
+
+describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / EngineTestDriver）`, () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cyberslots-dsh-cwd-'));
+  const scenarios = listScenarios(ENGINE);
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(hoisted.userDataDir, { recursive: true, force: true });
+  });
+
+  it('场景目录非空且全部登记为 adapter driverType（防夹具被误删后静默跳过）', () => {
     expect(scenarios.length).toBeGreaterThan(0);
+    for (const scenario of scenarios) {
+      expect(inferDriverType(readMeta({ engine: ENGINE, scenario }))).toBe('adapter');
+    }
   });
 
   it('信封筛选：只取 channel:ws / direction:in 的 payload，http 与出站帧不参与归一化', () => {
@@ -130,7 +672,7 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
         },
       },
     ];
-    const normalized = normalizeFrames(frames) as Array<{ kind: string; text?: string }>;
+    const normalized = normalizeFrames(frames);
     expect(normalized).toHaveLength(1);
     expect(normalized[0]).toMatchObject({ kind: 'textDelta', text: 'hi' });
   });
@@ -142,13 +684,10 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
       const mode = snapshotMode();
       assertRecordAllowed(mode);
       const meta = readMeta(ref);
-      // 归一化器标识必须与本测试实际调用的一致 —— 防止「场景声明用 A、测试却跑 B」
-      // 这种夹具与实现脱节的静默失效。
       expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
         'dsh.normalizeFollowItem',
       );
       expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
-      // 已入库 dsh 夹具是真实录制：来源与协议代际必须显式可审计。
       expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'recorded'`).toBe('recorded');
       expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBeTruthy();
 
@@ -157,7 +696,6 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
         writeExpected(ref, result.actual);
         return;
       }
-      // eval：候选证据通常没有 expected.json —— 跳过逐字节比对，其余不变量照跑。
       if (mode !== 'eval') {
         expect(result.diff, `${scenario} 归一化结果与期望不符：\n${result.diff}`).toBe('');
         expect(result.ok).toBe(true);
@@ -165,19 +703,12 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
 
       const events = normalizedEventsOf(result.actual);
       if (scenario === 'background') {
-        // 后台派发的权威证据是 `subagent/catalog`（后台账本在 catalog 认领点登记）。
-        // dsh 回放只看归一化帧，没有事件面，所以断言落在录制帧上。
         const frames = readWireFrames(ref);
         const text = frames.map((frame) => JSON.stringify(frame)).join('\n');
-        expect(text, 'background 场景没有 subagent/catalog 帧（后台子代理未登记）').toContain(
-          'subagent/catalog',
-        );
+        expect(text, 'background 场景没有 subagent/catalog 帧（后台子代理未登记）').toContain('subagent/catalog');
         expect(text, 'background 场景没有 tool/call 帧（连派发都没有）').toContain('tool/call');
       }
-
       if (scenario === 'plan') {
-        // plan 轴必须真的落到引擎（`plan/mode{active:true}` 事件），否则「计划模式」
-        // 只是本地旗标 —— 断言直接看录制帧（归一化后该事件不保留 data.active）。
         const frames = readWireFrames(ref);
         const planModes = frames.filter((frame) => {
           const text = JSON.stringify(frame);
@@ -185,26 +716,17 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
         });
         expect(planModes.length, 'plan 场景没有 plan/mode{active:true} 帧').toBeGreaterThan(0);
       }
-
       if (scenario === 'compact') {
-        // 压缩必须真的发生过：第二段要有 `compaction/start` 与 `compaction/end`
-        //（dsh 的 noop 会以 canceled 卡收尾、不产生这两个事件）。
         const phases = meta.phases;
         if (phases === undefined || phases.length !== 2) {
           throw new Error('compact: 录制缺少 phases 两段边界');
         }
         const frames = readWireFrames(ref);
-        const phase2Text = frames
-          .slice(phases[0]!.frames)
-          .map((frame) => JSON.stringify(frame))
-          .join('\n');
+        const phase2Text = frames.slice(phases[0]!.frames).map((frame) => JSON.stringify(frame)).join('\n');
         expect(phase2Text, 'compact 第二段没有 compaction/start').toContain('compaction/start');
         expect(phase2Text, 'compact 第二段没有 compaction/end').toContain('compaction/end');
       }
-
       if (scenario === 'resume') {
-        // 两段式：第二段是「对既有会话直接 follow」，必须先探针再复用 —— 绝不能
-        // 出现 `session/create`（那等于新建会话，上下文静默丢失）。
         const phases = meta.phases;
         if (phases === undefined || phases.length !== 2) {
           throw new Error('resume: 录制缺少 phases 两段边界');
@@ -212,11 +734,8 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
         const frames = readWireFrames(ref);
         const phase2 = frames.slice(phases[0]!.frames);
         const outUrls = phase2
-          .filter((frame) => {
-            const envelope = frame as { channel?: string; direction?: string };
-            return envelope.channel === 'http' && envelope.direction === 'out';
-          })
-          .map((frame) => String((frame as { payload?: { url?: unknown } }).payload?.url ?? ''));
+          .filter((frame) => isRecord(frame) && frame.channel === 'http' && frame.direction === 'out')
+          .map((frame) => (isRecord(frame) && isRecord(frame.payload) ? String(frame.payload.url ?? '') : ''));
         expect(
           outUrls.some((url) => url.endsWith('/api/session/projections')),
           'resume 第二段没有做会话存在性探针（session/projections）',
@@ -226,27 +745,22 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
           'resume 第二段出现了 session/create（等于新建会话）',
         ).toBe(false);
       }
-
       if (scenario === 'tool-result-v4') {
-        // 保护「v3 ToolResultBlock 包装 / v4 一等工具消息」两代形态：结果帧必须能按
-        // callId 对回调用卡，否则 UI 上调用卡会永远停在 in_progress（历史漂移事故）。
         const calls = events.filter((event) => event.kind === 'toolCall');
         const results = events.filter((event) => event.kind === 'toolResult');
         expect(calls.length, 'tool-result-v4 缺少 toolCall').toBeGreaterThanOrEqual(1);
         expect(results.length, 'tool-result-v4 应收敛多个结果形态').toBeGreaterThanOrEqual(2);
         const callIds = new Set(calls.map((call) => call.callId));
         expect(
-          results.some((result) => callIds.has(result.callId)),
+          results.some((r) => callIds.has(r.callId)),
           'tool-result-v4 的结果帧没有一个能对上调用卡 callId',
         ).toBe(true);
       }
       if (scenario === 'snapshot-projections') {
-        // 首帧快照必须把五条权威投影解出来（模型路由 / 上下文占用至少各验一项）。
         const snapshot = events.find((event) => event.kind === 'followSnapshot');
         if (snapshot?.kind !== 'followSnapshot') {
           throw new Error('snapshot-projections 缺少 followSnapshot');
         }
-        // normalizedEventsOf 返回宽松记录：字段仍是 unknown，逐项收窄再断言。
         const window = snapshot.events;
         expect(Array.isArray(window), 'followSnapshot.events 必须是数组').toBe(true);
         expect(Array.isArray(window) ? window.length : 0, 'followSnapshot 必须带历史窗口').toBeGreaterThan(0);
@@ -262,8 +776,6 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
         ).toBe(true);
       }
       if (scenario === 'subagent') {
-        // 必须在令牌化**前**断言：`replayScenario` 返回的 actual 已经过 normalizeTokens，
-        // UUID 会被统一成 `<uuid>` —— 两个不同子代理的 id 也会「相等」，多子代理时失去区分力。
         const rawEvents = normalizedEventsOf(normalizeFrames(readWireFrames(ref)));
         const catalog = rawEvents.find((event) => event.kind === 'subagentCatalog');
         const settled = rawEvents.find((event) => event.kind === 'subagentSettled');
@@ -272,10 +784,32 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
         const catalogChildId = structuralChildId(catalog?.childId, 'subagentCatalog.childId');
         const settledChildId = structuralChildId(settled?.childId, 'subagentSettled.childId');
         expect(settledChildId, 'subagentSettled 与 subagentCatalog 应指向同一子代理').toBe(catalogChildId);
-        // 占位形状反例：上面的拒绝断言必须真能识别脱敏占位，防正则失效后静默恒过。
         expect('<text:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
         expect('<redacted:string:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
       }
     });
+
+    if (!PROTOCOL_FRAGMENT_SCENARIOS.has(scenario)) {
+      it(`${scenario}：真实 DshAdapter + EngineTestDriver 公共生命周期与不变量全过`, async () => {
+        const res = await runDshAdapterScenario(scenario, cwd);
+        expect(res.violations).toEqual([]);
+        expect(res.allEvents.length).toBeGreaterThan(0);
+        expect(res.messageCount).toBeGreaterThan(0);
+        expect(res.remoteMessageCount).toBeGreaterThan(0);
+
+        if (scenario === 'approval') {
+          expect(res.respondCalls.some((c) => c.body.kind === 'result' && c.body.value === 'allowed-once')).toBe(true);
+        }
+        if (scenario === 'question' || scenario === 'question-multi') {
+          expect(res.respondCalls.some((c) => c.body.kind === 'result')).toBe(true);
+        }
+        if (scenario === 'cancel') {
+          expect(res.httpCalls.some((c) => c.endpoint === 'session/cancel')).toBe(true);
+        }
+        if (scenario === 'resume') {
+          expect(res.httpCalls.some((c) => c.endpoint === 'session/projections')).toBe(true);
+        }
+      });
+    }
   }
 });

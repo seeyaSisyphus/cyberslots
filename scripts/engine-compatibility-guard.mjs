@@ -377,7 +377,10 @@ export function scanTargets(root = ROOT) {
   const publicPipelineFiles = conformanceFiles.filter((file) =>
     basename(file).startsWith('publicPipeline'),
   );
-  const zeroBypassFiles = [...new Set([...helperFiles, ...publicPipelineFiles])].sort();
+  const smokeFiles = listFiles(join(root, 'test/snapshot')).filter((file) =>
+    file.endsWith('.smoke.test.ts'),
+  );
+  const zeroBypassFiles = [...new Set([...helperFiles, ...publicPipelineFiles, ...smokeFiles])].sort();
   return {
     stockFiles,
     coreStockFiles,

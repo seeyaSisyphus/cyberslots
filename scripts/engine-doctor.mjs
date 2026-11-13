@@ -841,6 +841,12 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         evaluation: report.evaluation,
         ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
       },
+      timeoutSec: args.timeoutSec,
+      ...(io.evalSpawnSync === undefined ? {} : { evalSpawnSync: io.evalSpawnSync }),
+      ...(io.testFiles === undefined ? {} : { testFiles: io.testFiles }),
+      ...(io.vitestEntry === undefined ? {} : { vitestEntry: io.vitestEntry }),
+      ...(io.verifyArchive === undefined ? {} : { verifyArchive: io.verifyArchive }),
+      ...(io.verifyRollback === undefined ? {} : { verifyRollback: io.verifyRollback }),
       ...(io.ledgerPath === undefined ? {} : { ledgerPath: io.ledgerPath }),
       ...(io.certificationPath === undefined ? {} : { certificationPath: io.certificationPath }),
     });
@@ -855,6 +861,8 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       scenarios: names,
       evidenceSha256: result?.entry?.evidenceSha256 ?? sha,
       archived: result?.archived ?? archived,
+      rollbackCompatible: result?.rollbackCompatible ?? result?.entry?.rollbackCompatible ?? 'unknown',
+      rollbackCheck: result?.rollbackCheck ?? null,
       manifestLine: result?.manifestLine ?? manifestLine,
       ledgerEntries: result?.ledger?.entries?.length,
       structural,
@@ -1477,6 +1485,18 @@ export function formatDoctorMarkdown(report) {
       lines.push(`| ${row.scenario} | ${row.version} | \`${row.archivePath}\` |`);
     }
     lines.push('', `清单建议行：\`${promotion.manifestLine}\``);
+    if (promotion.rollbackCompatible !== undefined) {
+      lines.push(`- 归档回滚兼容：${String(promotion.rollbackCompatible)}`);
+      for (const ver of promotion.rollbackCheck?.versions ?? []) {
+        const detail =
+          ver.compatible === false && ver.failedScenarios?.length > 0
+            ? `（失败：${ver.failedScenarios.map((f) => f.scenario).join(', ')}）`
+            : ver.reason
+              ? `（${ver.reason}）`
+              : '';
+        lines.push(`  - ${ver.version} [${ver.scenarios.join(', ')}] → ${String(ver.compatible)}${detail}`);
+      }
+    }
     if (promotion.ledgerEntries !== undefined) {
       lines.push(`- 台账条目数：${promotion.ledgerEntries}`);
     }
@@ -2441,6 +2461,47 @@ function selftest() {
     assert(realPromoted.promotion?.written === true, '真实 promoteEvidence 必须接受 accepted-structural-change 字符串数组');
     assert(readFileSync(realCertPath, 'utf8').includes("kimi: ['2.0.0']"), '真实 promote 必须同步更新 certificationPath');
     assert(realPromoted.promotion?.certificationUpdated === true, 'certificationUpdated 必须为 true');
+    assert(realPromoted.promotion?.rollbackCompatible === 'unknown', '未注入 verifyArchive/evalSpawnSync 的合成根应如实标 unknown');
+
+    // doctor --promote --write 接线归档回滚验证：fail-closed 记录 incompatible 并写进 report.promotion + markdown。
+    const rollbackFailReport = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(featureDir, 'promote-rollback-fail'),
+        timeoutSec: 1,
+        promote: true,
+        write: true,
+        acceptStructuralChange: '归档旧版本不兼容测试',
+      },
+      {
+        spawnSync: (cmd, argv) => {
+          const out = structuralSpawn(cmd, argv);
+          const output = argv[argv.indexOf('--output') + 1];
+          const snapPath = join(output, 'snapshot.json');
+          const meta = JSON.parse(readFileSync(snapPath, 'utf8'));
+          writeFileSync(snapPath, JSON.stringify({ ...meta, engineVersion: '3.0.0' }, null, 2));
+          return out;
+        },
+        snapshotsRoot: realLiveRoot,
+        ledgerPath: realLedgerPath,
+        certificationPath: realCertPath,
+        evaluate: (evalArgs, evalIo) => ({
+          ...passEval(evalArgs, evalIo),
+          candidateMeta: { engineVersions: ['3.0.0'], engineVersionSources: ['probe'], modelIds: [] },
+        }),
+        verifyArchive: ({ version }) =>
+          version === '2.0.0'
+            ? { ok: false, failedScenarios: [{ scenario: 'basic-turn', error: 'wire breaking change' }] }
+            : { ok: true },
+        log: () => {},
+      },
+    );
+    assert(rollbackFailReport.promotion?.rollbackCompatible === false, 'doctor promote 必须暴露归档不兼容结论 false');
+    assert(
+      formatDoctorMarkdown(rollbackFailReport).includes('归档回滚兼容：false'),
+      'doctor markdown 报告必须展示归档回滚兼容结论',
+    );
 
     // --status：输出当前阶段、缺项证据、唯一推荐下一步命令。
     const statusReport = getUpgradeStatus({

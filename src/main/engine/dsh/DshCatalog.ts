@@ -43,6 +43,8 @@ const CATALOG_TIMEOUT_MS = 12_000;
 /** 信号去抖：拓扑提交点/配置连存可能短时连发，合并为一次重拉。 */
 const SIGNAL_DEBOUNCE_MS = 300;
 
+export type DshCatalogHostLike = Pick<DshServerHost, 'gen' | 'conn' | 'ensure' | 'onCatalogSignal'>;
+
 export class DshCatalogService {
   private cache: { gen: number; catalog: DshCatalog } | undefined;
   /** 同代首拉共享一个 promise（渲染层预拉与 adapter 启动常并发）。 */
@@ -51,7 +53,7 @@ export class DshCatalogService {
   private signalTimer: NodeJS.Timeout | undefined;
 
   constructor(
-    private readonly host: DshServerHost,
+    private readonly host: DshCatalogHostLike,
     /** 最新启动解析输入（settings 热读）：设置页改了 cliPath/sourceDir 后，
      *  目录拉取也要走新配置换代，不能停在 host 构造时的旧输入。 */
     private readonly input?: () => DshResolveInput,
