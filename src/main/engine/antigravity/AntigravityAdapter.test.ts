@@ -567,4 +567,22 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(plans[0]?.entries).toEqual([{ content: 'step-a', status: 'in_progress', priority: 'high' }]);
     expect(of(h.events, 'session.meta').at(-1)?.patch).toMatchObject({ title: '新标题' });
   });
+
+  it('AcpSessionCore 语义：终态工具卡不被迟到 in_progress 回滚且 usage_update 保留上下文窗口', async () => {
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'usage_update', used: 2400, size: 500000, cost: { amount: 0.12, currency: 'USD' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'tc-term', title: 'Run check', kind: 'execute', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'done' } }] });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-term', status: 'in_progress' });
+        result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('verify core');
+    const tcFrames = of(h.events, 'tool.upsert').filter((ev) => ev.toolCallId === 'tc-term');
+    expect(tcFrames.length).toBeGreaterThanOrEqual(1);
+    expect(tcFrames.every((ev) => ev.status === 'completed')).toBe(true);
+    expect(of(h.events, 'usage.update').find((ev) => ev.used === 2400)).toMatchObject({ used: 2400, size: 500_000, costUsd: 0.12 });
+    expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({ contextUsed: 100, contextMax: 500_000 });
+  });
 });

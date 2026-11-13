@@ -1055,5 +1055,60 @@ describe('QoderAdapter hub 排队文案识别', () => {
     expect(of(events, 'plan.update')).toHaveLength(0);
     await adapter.dispose();
   });
+
+  it('AcpSessionCore 语义：终态工具卡不被迟到 in_progress 回滚且 usage_update 保留上下文与 rawInput', async () => {
+    let resolvePrompt: ((value: unknown) => void) | undefined;
+    const pending = new Promise((resolve) => {
+      resolvePrompt = resolve;
+    });
+    const { adapter, events, channel } = harness({
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') return pending;
+        return {};
+      },
+    });
+    await adapter.start();
+
+    const promptPromise = adapter.prompt('verify acp core');
+
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: { sessionUpdate: 'usage_update', used: 3200, size: 128_000, cost: { amount: 0.05, currency: 'USD' } },
+      },
+    });
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: { sessionUpdate: 'tool_call', toolCallId: 'q-term', title: 'Read file', kind: 'read', status: 'completed', rawInput: { path: 'a.ts' } },
+      },
+    });
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: { sessionUpdate: 'tool_call_update', toolCallId: 'q-term', status: 'in_progress' },
+      },
+    });
+    resolvePrompt?.({
+      stopReason: 'end_turn',
+      usage: { inputTokens: 300, outputTokens: 30, totalTokens: 330 },
+    });
+    await promptPromise;
+
+    const frames = of(events, 'tool.upsert').filter((ev) => ev.toolCallId === 'q-term');
+    expect(frames.length).toBeGreaterThanOrEqual(1);
+    expect(frames.every((ev) => ev.status === 'completed')).toBe(true);
+    expect(of(events, 'usage.update').at(-1)).toMatchObject({ used: 3200, size: 128_000, costUsd: 0.05 });
+    expect(of(events, 'turn.ended').at(-1)?.usage).toMatchObject({ contextUsed: 3200, contextMax: 128_000 });
+    await adapter.dispose();
+  });
 });
 
