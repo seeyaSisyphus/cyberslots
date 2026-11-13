@@ -73,7 +73,7 @@ function certifiedFor(engine: string): readonly string[] {
 function snapshotEngines(root: string = CERTIFICATION_ROOT): string[] {
   if (!existsSync(root)) return [];
   return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('_'))
     .map((entry) => entry.name)
     .sort();
 }
@@ -296,6 +296,11 @@ function ledgerScenarioProblems(
       }
       if (meta.source !== 'recorded') {
         problems.push(`${label} 场景 ${scenario} 的 source=${meta.source}，只有 recorded 可支撑认证`);
+      }
+      if (entry.engineVersionSource === 'probe' && meta.engineVersionSource !== 'probe') {
+        problems.push(
+          `${label} 场景 ${scenario} 的现场 engineVersionSource=${String(meta.engineVersionSource)}，不是 probe`,
+        );
       }
     }
     let onDisk: string[];
@@ -758,12 +763,27 @@ describe('认证台账校验器（合成证据，防止空台账让断言空转�
       ),
     ).toBe(true);
 
+    writeScenario('dsh', 'cancel', { engineVersionSource: 'flag' });
+    const flagScenario = entryFor('dsh', '0.2.2-rc.1', ['basic-turn', 'cancel']);
+    expect(
+      ledgerScenarioProblems([flagScenario], synthRoot).some((problem) =>
+        problem.includes('现场 engineVersionSource=flag'),
+      ),
+      '台账标 probe 时，逐场景来源也必须是 probe',
+    ).toBe(true);
+
     const emptyScenarios = entryFor('dsh', '0.2.2-rc.1', []);
     expect(
       ledgerScenarioProblems([emptyScenarios], synthRoot).some((problem) =>
         problem.includes('scenarios 为空'),
       ),
     ).toBe(true);
+  });
+
+  it('_archive 不参与认证引擎枚举', () => {
+    writeScenario('dsh', 'basic-turn');
+    mkdirSync(join(synthRoot, '_archive', 'antigravity', '1.0.0'), { recursive: true });
+    expect(snapshotEngines(synthRoot)).toEqual(['dsh']);
   });
 
   it('engineVersionSource 只有 probe 可支撑认证', () => {

@@ -67,14 +67,25 @@ function metaOf(id: string, engine: EngineId): SessionMeta {
   } as SessionMeta;
 }
 
-function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+type LiveSession = {
+  meta: SessionMeta;
+  adapter: null;
+  adapterLastUsedAt: number;
+  bgAlive: number;
+  bgPending: number;
+};
+
+/** 注入一条会话并**返回它**：需要就地改 `meta` 的用例直接拿返回值，别再二次强转私有 `sessions`。 */
+function injectSession(sm: SessionManager, id: string, engine: EngineId): LiveSession {
+  const live: LiveSession = {
     meta: metaOf(id, engine),
     adapter: null,
     adapterLastUsedAt: Date.now(),
     bgAlive: 0,
     bgPending: 0,
-  });
+  };
+  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, live);
+  return live;
 }
 
 function stubTarget(destroyed = false): { wc: WebContents; send: ReturnType<typeof vi.fn> } {
@@ -224,8 +235,7 @@ describe('SessionManager.markPlanImplemented（远程标记已实施）', () => 
 describe('SessionManager.markRead（已读同时清除被打断标记）', () => {
   it('清 unread 与 interrupted，并回推渲染层元数据补丁', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'kimi');
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = injectSession(sm, 's1', 'kimi');
     live.meta.unread = true;
     live.meta.interrupted = { at: 123 };
     const { wc, send } = stubTarget();
@@ -247,5 +257,27 @@ describe('SessionManager.markRead（已读同时清除被打断标记）', () =>
         }),
       ]),
     );
+  });
+
+  it('keepInterrupted: true 时仅清 unread，保留 interrupted 标记与投递包字段豁免', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.unread = true;
+    live.meta.interrupted = { at: 456 };
+    const { wc, send } = stubTarget();
+    sm.attach(wc);
+
+    sm.markRead('s1', { keepInterrupted: true });
+    await flushNow();
+
+    expect(live.meta.unread).toBe(false);
+    expect(live.meta.interrupted).toEqual({ at: 456 });
+    const batch = send.mock.calls.find((c) => c[0] === IPC.engineEvent)?.[1] as Array<{
+      event: { type: string; patch?: Record<string, unknown> };
+    }>;
+    const metaEvt = batch?.find((item) => item.event.type === 'session.meta');
+    expect(metaEvt?.event.patch).toEqual({ unread: false });
+    expect('interrupted' in (metaEvt?.event.patch ?? {})).toBe(false);
   });
 });

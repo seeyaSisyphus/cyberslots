@@ -7,10 +7,10 @@
     "usage.update",
     "turn.started",
     "commands.update",
+    "session.meta",
     "tool.upsert",
     "permission.request",
     "permission.resolved",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -22,6 +22,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -53,6 +55,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -101,6 +105,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -132,6 +138,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -165,12 +173,28 @@
       "type": "commands.update"
     },
     {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
       "count": 22,
       "type": "commands.update"
     },
     {
       "count": 22,
       "type": "commands.update"
+    },
+    {
+      "patch": {
+        "title": "<text:length=26>"
+      },
+      "type": "session.meta"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 14159
     },
     {
       "command": "<text:length=21>",
@@ -227,27 +251,28 @@
     },
     {
       "command": "<text:length=21>",
-      "status": "failed",
-      "text": "<text:length=0>",
+      "exitCode": 0,
+      "status": "completed",
+      "text": "<text:length=141>",
       "toolKind": "execute",
       "toolName": "<text:length=21>",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=269>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "text": "<text:length=82><text:length=105><text:length=72><text:length=31>",
+      "text": "<text:length=57><text:length=15>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
-      "size": 0,
+      "size": 1048576,
       "type": "usage.update",
-      "used": 28469
+      "used": 14297
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 14297
     },
     {
       "backgroundPending": false,
@@ -260,15 +285,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
+            "cachedInputTokens": 12011,
             "calls": 2,
-            "inputTokens": 28469,
-            "outputTokens": 532
+            "inputTokens": 28311,
+            "outputTokens": 145
           }
         ],
-        "contextUsed": 28469,
-        "inputTokens": 28469,
-        "outputTokens": 532,
-        "totalTokens": 29001
+        "cachedInputTokens": 12011,
+        "contextMax": 1048576,
+        "contextUsed": 14297,
+        "inputTokens": 28311,
+        "outputTokens": 145,
+        "totalTokens": 28456
       }
     },
     {
@@ -279,9 +307,10 @@
   "messages": [
     {
       "command": "<text:length=21>",
+      "exitCode": 0,
       "kind": "tool_call",
-      "status": "failed",
-      "text": "<text:length=0>",
+      "status": "completed",
+      "text": "<text:length=141>",
       "toolKind": "execute",
       "toolName": "<text:length=21>",
       "turnId": 1
@@ -296,15 +325,9 @@
       "turnId": 1
     },
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=269>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=82><text:length=105><text:length=72><text:length=31>",
+      "text": "<text:length=57><text:length=15>",
       "turnId": 1
     },
     {
@@ -320,24 +343,28 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
+            "cachedInputTokens": 12011,
             "calls": 2,
-            "inputTokens": 28469,
-            "outputTokens": 532
+            "inputTokens": 28311,
+            "outputTokens": 145
           }
         ],
-        "contextUsed": 28469,
-        "inputTokens": 28469,
-        "outputTokens": 532,
-        "totalTokens": 29001
+        "cachedInputTokens": 12011,
+        "contextMax": 1048576,
+        "contextUsed": 14297,
+        "inputTokens": 28311,
+        "outputTokens": 145,
+        "totalTokens": 28456
       }
     }
   ],
   "remoteMessages": [
     {
       "command": "<text:length=21>",
-      "detail": "<text:length=0>",
+      "detail": "<text:length=141>",
+      "exitCode": 0,
       "kind": "tool_call",
-      "status": "failed",
+      "status": "completed",
       "toolKind": "execute",
       "toolName": "<text:length=21>",
       "turnId": 1
@@ -352,15 +379,9 @@
       "turnId": 1
     },
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=269>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=82><text:length=105><text:length=72><text:length=31>",
+      "text": "<text:length=57><text:length=15>",
       "turnId": 1
     },
     {
@@ -445,31 +466,40 @@
             "outcome": "selected"
           }
         }
+      },
+      {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "method": "session/close",
+        "params": {
+          "sessionId": "<uuid>"
+        }
       }
     ],
     "recorded": {
       "channels": {
-        "proc:in": 21,
-        "proc:out": 6
+        "proc:in": 23,
+        "proc:out": 7
       },
       "in": {
-        "result": 5,
+        "result": 6,
         "session/request_permission": 1,
-        "session/update": 15
+        "session/update": 16
       },
       "out": {
         "initialize": 1,
         "result": 1,
+        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 27
+      "total": 30
     },
     "replayed": {
-      "frames": 21,
-      "inbound": 6,
+      "frames": 23,
+      "inbound": 7,
       "unmatched": []
     }
   }

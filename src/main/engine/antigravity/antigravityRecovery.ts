@@ -26,6 +26,7 @@ interface Failure {
 export interface AntigravityRecoveryHost {
   session(sessionId: string): { slot?: AntigravityAccountSlotId; modelId: string } | undefined;
   autoSwitchEnabled(sessionId: string): boolean;
+  multiAccountSupported?: () => boolean;
   findFailover(slot: AntigravityAccountSlotId, modelId: string): Promise<AntigravityFailoverResult>;
   cancelProbe(slot: AntigravityAccountSlotId): Promise<void>;
   markRestricted(slot: AntigravityAccountSlotId): void;
@@ -131,10 +132,16 @@ export class AntigravityRecovery {
     const task = (async () => {
       if (failure.code === 'antigravity-account-restricted') {
         this.host.markRestricted(slot);
-        await this.host.announce(sessionId, L(
-          `⚠ Antigravity 账号 ${slot} 返回账号限制（403 / ToS / suspended），自动切号链已熔断。请检查账号状态后再手动重试。`,
-          `⚠ Antigravity account ${slot} is restricted (403 / ToS / suspended). Automatic failover has stopped; check the account before retrying manually.`,
-        ));
+        const multiAccount = this.host.multiAccountSupported?.() ?? true;
+        await this.host.announce(sessionId, multiAccount
+          ? L(
+              `⚠ Antigravity 账号 ${slot} 返回账号限制（403 / ToS / suspended），自动切号链已熔断。请检查账号状态后再手动重试。`,
+              `⚠ Antigravity account ${slot} is restricted (403 / ToS / suspended). Automatic failover has stopped; check the account before retrying manually.`,
+            )
+          : L(
+              '⚠ Antigravity 默认账号返回账号限制（403 / ToS / suspended），请检查账号状态后再手动重试。',
+              '⚠ Antigravity default account is restricted (403 / ToS / suspended). Check your account status before retrying manually.',
+            ));
         return;
       }
       if (!failure.quotaExhausted && failure.code !== 'antigravity-quota-exhausted') return;

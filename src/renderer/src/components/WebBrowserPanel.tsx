@@ -520,16 +520,16 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       <header className="flex shrink-0 flex-col border-b border-line/50 bg-bg-panel/95">
         {/* tab 条（Safari 浮起卡片式标签页；弹出态不显示） */}
         {hasView && !popped && (
-          <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 pt-1.5 pb-0.5">
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 pt-1.5 pb-1">
             {tabs.map((tab) => {
               const active = tab.id === activeTabId;
               return (
                 <div
                   key={tab.id}
-                  className={`group/tab relative flex max-w-44 min-w-0 shrink-0 items-center gap-1 rounded-t-lg py-1.5 pl-2.5 pr-1 text-[11.5px] transition-all duration-150 ${
+                  className={`group/tab relative flex max-w-44 min-w-0 shrink-0 items-center gap-1 rounded-lg py-1 pl-2.5 pr-1 text-[11.5px] transition-all duration-150 ${
                     active
-                      ? 'bg-bg text-ink font-semibold shadow-[0_1px_3px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.04)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] border-t-2 border-accent'
-                      : 'border-t-2 border-transparent text-ink-soft hover:bg-bg/40 hover:text-ink'
+                      ? 'bg-bg text-ink font-semibold shadow-[0_1px_3px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,0.85)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.45),0_0_0_1px_rgba(255,255,255,0.08),inset_0_1px_0_rgba(255,255,255,0.07)]'
+                      : 'text-ink-soft hover:bg-bg/50 hover:text-ink'
                   } ${tab.frozen ? 'opacity-55' : ''}`}
                 >
                   <Tip

@@ -44,6 +44,8 @@ type AdapterInternals = {
   finishTurn: (stopReason: string) => void;
   /** Form/question lifecycle controller (disposal cleanup assertions). */
   questions: { flowCount: number; pendingCount: () => number };
+  /** host 退出（serve 挂掉时闭合在途回合）。 */
+  handleHostExit: () => void;
 };
 
 const hostStub = {
@@ -3616,6 +3618,106 @@ describe('待办 · todowrite → plan.update', () => {
     a.as.onSse(frame('session.tool.success', { name: 'todoread', metadata: { todos: TODOS3 } }));
     expect(plans(a.events)).toHaveLength(0);
     expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:unknown-tool');
+    await a.adapter.dispose();
+  });
+});
+
+describe('OpencodeAdapter 自发接续回合收尾与 turnActive 一致性', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('自发回合收尾（succeeded/failed/interrupted/compact）后回落 session.status=idle', async () => {
+    const cases: Array<{ label: string; pre?: [string, Record<string, unknown>]; frame: [string, Record<string, unknown>]; expectedKind: string }> = [
+      { label: 'succeeded', frame: ['session.execution.succeeded', withSid()], expectedKind: 'task' },
+      { label: 'failed', frame: ['session.execution.failed', withSid({ error: { message: 'boom' } })], expectedKind: 'task' },
+      { label: 'interrupted', frame: ['session.execution.interrupted', withSid({ reason: 'server' })], expectedKind: 'task' },
+      {
+        label: 'compaction.ended',
+        pre: ['session.compaction.started', withSid()],
+        frame: ['session.compaction.ended', withSid()],
+        expectedKind: 'compact',
+      },
+      {
+        label: 'compaction.failed',
+        pre: ['session.compaction.started', withSid()],
+        frame: ['session.compaction.failed', withSid({ message: 'compact err' })],
+        expectedKind: 'compact',
+      },
+    ];
+    for (const c of cases) {
+      const a = makeAdapter();
+      a.as.sessionID = S;
+      a.as.onSse(sse('session.execution.started', withSid()));
+      expect(of(a.events, 'session.status').map((e) => (e as { status: string }).status), c.label).toEqual(['running']);
+      if (c.pre) a.as.onSse(sse(c.pre[0], c.pre[1]));
+      a.as.onSse(sse(c.frame[0], c.frame[1]));
+
+      const ends = of(a.events, 'turn.ended') as Array<{ stopReason: string; backgroundKind?: string }>;
+      expect(ends, c.label).toHaveLength(1);
+      expect(ends[0], c.label).toMatchObject({ stopReason: 'background', backgroundKind: c.expectedKind });
+      expect(of(a.events, 'session.status').map((e) => (e as { status: string }).status), c.label).toEqual(['running', 'idle']);
+      await a.adapter.dispose();
+    }
+  });
+
+  it('runTurn 抢跑代收自发回合时不额外插 idle 抖动', async () => {
+    const a = makeAdapter();
+    a.as.sessionID = S;
+    a.as.onSse(sse('session.execution.started', withSid()));
+    const before = a.events.length;
+
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'follow up' });
+    await Promise.resolve();
+
+    const midStatuses = of(a.events.slice(before), 'session.status').map((e) => (e as { status: string }).status);
+    expect(midStatuses).toEqual(['running']);
+    expect(of(a.events.slice(before), 'turn.ended')).toHaveLength(1);
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    expect(of(a.events.slice(before), 'session.status').map((e) => (e as { status: string }).status)).toEqual(['running', 'idle']);
+    await a.adapter.dispose();
+  });
+
+  it('自发回合进行中（turnDone 为空）steer 走通并按引导投递', async () => {
+    const a = makeAdapter({
+      respond: (path, body) =>
+        path.includes('/prompt')
+          ? { body: JSON.stringify({ data: { id: String(body?.id ?? 'msg_spont'), delivery: 'steer' } }) }
+          : {},
+    });
+    a.as.sessionID = S;
+    a.as.onSse(sse('session.execution.started', withSid()));
+
+    await expect(a.adapter.steer('补一句', undefined, 'q-spont')).resolves.toBe(true);
+    const call = a.calls.find((c) => c.path.includes('/prompt'));
+    expect(call?.path).toBe('/api/session/ses_1/prompt');
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    expect(of(a.events, 'session.status').map((e) => (e as { status: string }).status)).toEqual(['running', 'idle']);
+    await a.adapter.dispose();
+  });
+
+  it('自发回合期间权限作答恢复 running；host 退出闭合 turn.ended 且停在 error', async () => {
+    const a = makeAdapter();
+    a.as.sessionID = S;
+    a.as.onSse(sse('session.execution.started', withSid()));
+    a.as.onSse(sse('permission.asked', withSid({ id: 'per_spont', action: 'bash', resources: [] })));
+    a.adapter.answerPermission('per_spont', 'once');
+    expect(of(a.events, 'session.status').map((e) => (e as { status: string }).status)).toEqual([
+      'running',
+      'awaiting',
+      'running',
+    ]);
+
+    a.as.handleHostExit();
+    expect(of(a.events, 'turn.ended')).toHaveLength(1);
+    expect((of(a.events, 'turn.ended')[0] as { stopReason: string }).stopReason).toBe('error');
+    expect(of(a.events, 'session.status').map((e) => (e as { status: string }).status)).toEqual([
+      'running',
+      'awaiting',
+      'running',
+      'error',
+    ]);
     await a.adapter.dispose();
   });
 });

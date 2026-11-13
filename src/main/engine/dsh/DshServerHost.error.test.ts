@@ -85,3 +85,33 @@ describe('DSH 宿主换代', () => {
     }
   });
 });
+
+describe('DSH 跨重启回收生命周期', () => {
+  it('已识别孤儿回收失败时，严格模式阻止新宿主接管', async () => {
+    const host = Object.create(DshServerHost.prototype) as DshServerHost;
+    Object.assign(host, {
+      registry: { sweep: async () => ({ reclaimed: 0, failed: 1, blocked: 1 }) },
+    });
+
+    await expect(host.reclaimOrphanedServers(true)).rejects.toThrow(/未能安全回收|could not be reclaimed/);
+    await expect(host.reclaimOrphanedServers()).resolves.toBe(0);
+  });
+
+  it('stop 的 reset 不提前注销台账，退出事件才可删除', () => {
+    const host = Object.create(DshServerHost.prototype) as DshServerHost;
+    const unregister = vi.fn();
+    Object.assign(host, {
+      unregisterRegistry: unregister,
+      stopWatchdog: () => undefined,
+      closeWs: () => undefined,
+      exitListeners: new Set(),
+      generation: 0,
+    });
+
+    // 私有 reset 只用 Reflect 触发，避免新增 `as unknown as` 旁路身份。
+    const reset = Reflect.get(host, 'reset');
+    if (typeof reset !== 'function') throw new Error('reset 不可调用');
+    reset.call(host);
+    expect(unregister).not.toHaveBeenCalled();
+  });
+});

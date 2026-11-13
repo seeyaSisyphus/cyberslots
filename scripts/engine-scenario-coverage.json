@@ -24,11 +24,10 @@
     "qoder"
   ],
   "summary": {
-    "covered": 79,
+    "covered": 81,
     "legacy": 4,
-    "n/a": 10,
-    "extra": 19,
-    "blocked": 1,
+    "n/a": 14,
+    "extra": 29,
     "byEngine": {
       "claude": {
         "covered": 14,
@@ -44,8 +43,8 @@
         "total": 14
       },
       "omp": {
-        "covered": 12,
-        "n/a": 2,
+        "covered": 13,
+        "n/a": 1,
         "total": 14
       },
       "dsh": {
@@ -54,24 +53,25 @@
         "total": 17
       },
       "antigravity": {
-        "covered": 12,
-        "n/a": 2,
+        "covered": 13,
+        "n/a": 1,
         "total": 14
       },
       "opencode": {
-        "n/a": 2,
-        "extra": 10,
+        "extra": 13,
+        "n/a": 1,
         "legacy": 1,
-        "total": 13
+        "total": 15
       },
       "pi": {
-        "n/a": 4,
+        "n/a": 7,
         "extra": 6,
-        "total": 10
+        "total": 13
       },
       "qoder": {
-        "blocked": 1,
-        "total": 1
+        "extra": 7,
+        "n/a": 4,
+        "total": 11
       }
     },
     "plannedScenarios": 0,
@@ -461,8 +461,9 @@
     {
       "engine": "omp",
       "scenario": "compact",
-      "status": "n/a",
-      "reason": "omp 压缩要求真实累积的历史：短回合直接回「会话内容太少，无需压缩」（noop），单轮加长到 800 句仍 noop；录制器拿不到可用的压缩证据。"
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
     },
     {
       "engine": "omp",
@@ -650,27 +651,28 @@
       "scenario": "approval",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "background",
-      "status": "n/a",
-      "reason": "Antigravity 适配器不发后台任务事件（无 background.status / background.task.*），引擎侧也没有后台派发入口。"
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "basic-turn",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "cancel",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
@@ -683,75 +685,77 @@
       "scenario": "edit",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "plan",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "question",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "question-multi",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "resume",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "shell",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "shell-error",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "steer",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "antigravity",
       "scenario": "subagent",
       "status": "covered",
       "source": "recorded",
-      "engineVersion": "1.5.5"
+      "engineVersion": "1.5.8"
     },
     {
       "engine": "opencode",
       "scenario": "approval",
-      "status": "n/a",
-      "reason": "opencode 在录制模式（permissionMode=default 的非交互会话）不发出可审批的 permission 请求：实测 shell/编辑回合都未触发 permission.request，引擎自己按默认策略放行，走不到审批路径。"
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
     },
     {
       "engine": "opencode",
       "scenario": "background",
-      "status": "n/a",
-      "reason": "opencode 适配器没有后台任务事件面（不发 background.status / background.task.*），引擎侧也没有可观测的后台派发通道，故 background 场景无法录制。"
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
     },
     {
       "engine": "opencode",
@@ -763,6 +767,13 @@
     {
       "engine": "opencode",
       "scenario": "cancel",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "compact",
       "status": "extra",
       "source": "recorded",
       "engineVersion": "2.2.7"
@@ -808,6 +819,12 @@
       "status": "extra",
       "source": "recorded",
       "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "shell-error",
+      "status": "n/a",
+      "reason": "opencode 把「命令非零退出」记为 `session.tool.success`（终态卡 status=completed），错误只出现在正文而正文一律脱敏成占位串 —— 失败分支在状态机层不可判，硬录只能产出弱证据。"
     },
     {
       "engine": "opencode",
@@ -838,6 +855,12 @@
     },
     {
       "engine": "pi",
+      "scenario": "background",
+      "status": "n/a",
+      "reason": "PiAdapter 没有后台账本接线（全仓仅 `stopReason:background` 的回合语义，没有 BackgroundLedger / background.status 事件面），引擎侧也没有可观测的后台派发通道；录制器实测提示词点名 task+background 后模型改走 bash，得到 1 条 error 事件与 auto_retry。"
+    },
+    {
+      "engine": "pi",
       "scenario": "basic-turn",
       "status": "extra",
       "source": "recorded",
@@ -854,7 +877,7 @@
       "engine": "pi",
       "scenario": "compact",
       "status": "n/a",
-      "reason": "pi 的 compact 对短会话直接回「会话内容太少，无需压缩」（noop）；单轮写到 900 句仍 noop（阈值看上下文占用而非回答长度），要触发需真实累积 ~10 万 token 的历史，录制成本不可接受。"
+      "reason": "pi 的 compact 只按「可压缩的会话内容」判定，单轮长提示词不构成历史：实测单轮 70k / 120k token（335KB / 526KB 提示词）仍回「会话内容太少，无需压缩」，说明阈值看**多轮累积的对话历史**而非单条上下文占用；录制器只跑单轮 prompt，要触发需先有多轮真实会话（成本与稳定性都不可控）。"
     },
     {
       "engine": "pi",
@@ -891,17 +914,95 @@
     },
     {
       "engine": "pi",
+      "scenario": "shell-error",
+      "status": "n/a",
+      "reason": "pi 的 `tool_execution_end` 对非零退出回 `isError:false`（退出码只在 structuredContent 正文里，脱敏后不可判），状态机无法区分成功与失败；与 dsh/agy 同型，录只能产出弱证据。"
+    },
+    {
+      "engine": "pi",
       "scenario": "steer",
       "status": "extra",
       "source": "recorded",
       "engineVersion": "1.5.2"
     },
     {
+      "engine": "pi",
+      "scenario": "subagent",
+      "status": "n/a",
+      "reason": "PiAdapter 没有子代理卡通道（全文件 0 处 subagent 引用，工具执行只落通用工具卡）；实测提示词点名 task/subagent 后仍无子代理卡，故 pi 的子代理展示未接，录不出该场景。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "approval",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.1.86"
+    },
+    {
       "engine": "qoder",
       "scenario": "basic-turn",
-      "status": "blocked",
-      "reason": "本机 qodercli 未登录：ACP 握手后 start 挂起约 10 分钟，最终回合以 cancelled 收尾（endTurn=0），录制器拒绝落盘。适配器侧 createChannel 接缝存在，登录后可接录制通道（不要在未登录状态硬录）。",
-      "unblock": "qodercli  # 交互式登录一次（或按官方文档配置凭据）\nnode scripts/engine-wire-recorder.mjs --engine qoder --scenario basic-turn\n# 录成后删掉 environmentBlocked 条目、重跑 coverage --write，并写 qoder 回放测试"
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.1.86"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "cancel",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.1.86"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "edit",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.1.86"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "plan",
+      "status": "n/a",
+      "reason": "qoder 的 ACP `session/new` 只返回 default/acceptEdits/auto/dontAsk/yolo 五个模式，没有 plan 档；适配器的计划模式走模式切换，引擎侧不存在「计划模式」状态，调用直接报错。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "question",
+      "status": "n/a",
+      "reason": "qoder 适配器的 permission 通路固定 `isQuestion:false`（QoderAdapter.ts:1263/1270），ACP 侧没有提问帧映射 —— 不是提示词问题，是这条引擎**没有提问面**（与 qoder 的「无提问能力」一致）。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "resume",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.1.86"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "shell",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.1.86"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "shell-error",
+      "status": "n/a",
+      "reason": "qoder 的 ACP `tool_call_update.status` 对非零退出仍回 `completed`（实测），错误只在正文（脱敏后不可判）—— 与 antigravity 同型，失败分支在状态机层不可判。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "steer",
+      "status": "n/a",
+      "reason": "QoderAdapter 没有 steer 通道（无 steer/补充指令 API），录制器会直接报「该适配器没有 steer 通道」。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "subagent",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.1.86"
     }
   ]
 }

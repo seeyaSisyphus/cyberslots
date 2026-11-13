@@ -36,6 +36,7 @@ import { OverlayScrollThumb } from './OverlayScrollThumb';
 import { RowIconSlot } from './RowIconSlot';
 import { SessionIdContext } from './sessionScope';
 import { hasTailOpenActivityGroup, hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -855,6 +856,8 @@ export default function SideChatOverlay({
   // 依赖全部经 useCallback/useMemo 收敛，回调体走模块级 translate，不进 useT 的新闭包。
   // 分支对话没有回退通路：直接隐藏「回退到此处」，不渲染禁用按钮（共用组件的
   // 「场景没有的能力就隐藏」原则；禁用项仍占菜单宽度并造成可点错觉）。
+  const awaiting = branch?.status === 'awaiting';
+  const bgActive = hasActiveBackgroundWork(runtime?.bg, runtime?.backgroundTasks);
   const streamCtx = useMemo<StreamRenderContext>(
     () => ({
       sessionEngine: branch?.engine,
@@ -867,9 +870,11 @@ export default function SideChatOverlay({
       onOpenApproval: openApprovalFor,
       hideUndo: true,
       busy,
+      awaiting,
+      bgActive,
       userPreviews,
     }),
-    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, userPreviews],
+    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, awaiting, bgActive, userPreviews],
   );
   // 键盘避让：整屏浮层根节点按系统输入法占高让出底部空间（resizes-content 生效时恒 0，零介入），
   // 让列尾 shrink-0 的 composer 抬到键盘上方；不依赖内核是否自动平移可视视口。

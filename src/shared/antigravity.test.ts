@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import {
   antigravityAccountPoolToOmpQuota,
+  antigravityAccountRowActions,
   antigravityCanonicalModelId,
   antigravityEffortFromModelId,
+  antigravityMultiAccountSupported,
+  antigravityVisibleAccounts,
   type AntigravityAccountPoolSnapshot,
 } from './antigravity';
 
@@ -63,6 +66,21 @@ describe('antigravityCanonicalModelId', () => {
     // 同一份列表里，没有同族 low/high 兄弟的 gpt-oss-120b-medium 仍是整名。
     expect(antigravityCanonicalModelId('gpt-oss-120b-medium', variants)).toBe('gpt-oss-120b-medium');
     expect(antigravityEffortFromModelId('gpt-oss-120b-medium', variants)).toBeUndefined();
+  });
+
+  it('agy 1.5.8 的 XHigh variant 同样归一并还原思考档', () => {
+    const variants = [
+      'gemini-4-hydrogen-low',
+      'gemini-4-hydrogen-medium',
+      'gemini-4-hydrogen-high',
+      'gemini-4-hydrogen-xhigh',
+      'gpt-oss-120b-medium',
+    ];
+    for (const id of variants.slice(0, 4)) {
+      expect(antigravityCanonicalModelId(id, variants)).toBe('gemini-4-hydrogen');
+    }
+    expect(antigravityEffortFromModelId('gemini-4-hydrogen-xhigh', variants)).toBe('xhigh');
+    expect(antigravityCanonicalModelId('gpt-oss-120b-medium', variants)).toBe('gpt-oss-120b-medium');
   });
 
   it('★ 单个 variant、无同族档位时不得凭空剥后缀', () => {
@@ -145,5 +163,121 @@ describe('antigravityAccountPoolToOmpQuota', () => {
       { label: '账号 1', windows: [], pending: true },
       { label: '账号 2', windows: [], pending: true },
     ]);
+  });
+
+  it('非隔离平台（multiAccountSupported=false）即使槽 2–4 存在快照也只投影默认账号', () => {
+    const quota = antigravityAccountPoolToOmpQuota({
+      activeSlot: 1,
+      queriedAt: 5,
+      multiAccountSupported: false,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'win@example.com',
+          quota: { queriedAt: 5, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.9 }] },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          quota: { queriedAt: 5, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.5 }] },
+        },
+      ],
+    });
+    expect(quota.accounts.map((a) => a.label)).toEqual(['win@example.com']);
+  });
+});
+
+describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () => {
+  it('未加载时保守为 false 且可见列表为空；显式布尔值优先于槽状态推断', () => {
+    expect(antigravityMultiAccountSupported(undefined)).toBe(false);
+    expect(antigravityVisibleAccounts(undefined)).toEqual([]);
+
+    const unisolated: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'main@example.com' },
+        { slot: 2, isolated: true, status: 'unverified' },
+        { slot: 3, isolated: true, status: 'unverified' },
+        { slot: 4, isolated: true, status: 'unverified' },
+      ],
+    };
+    expect(antigravityMultiAccountSupported(unisolated)).toBe(false);
+    expect(antigravityVisibleAccounts(unisolated).map((a) => a.slot)).toEqual([1]);
+
+    const forcedMulti: AntigravityAccountPoolSnapshot = {
+      ...unisolated,
+      multiAccountSupported: true,
+    };
+    expect(antigravityMultiAccountSupported(forcedMulti)).toBe(true);
+    expect(antigravityVisibleAccounts(forcedMulti).map((a) => a.slot)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('旧版远端未携带 multiAccountSupported 时按备用槽是否全为 unverified 推断', () => {
+    const legacyUnisolated: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      accounts: [
+        { slot: 1, isolated: false, status: 'ready' },
+        { slot: 2, isolated: true, status: 'unverified' },
+        { slot: 3, isolated: true, status: 'unverified' },
+      ],
+    };
+    expect(antigravityMultiAccountSupported(legacyUnisolated)).toBe(false);
+    expect(antigravityVisibleAccounts(legacyUnisolated).map((a) => a.slot)).toEqual([1]);
+
+    expect(antigravityMultiAccountSupported(snapshot)).toBe(true);
+    expect(antigravityVisibleAccounts(snapshot).map((a) => a.slot)).toEqual([1, 2, 3]);
+  });
+
+  it('antigravityAccountRowActions：单账号模式不展示选号与退出，未就绪仍保留登录入口', () => {
+    const slot1Ready = { slot: 1 as const, isolated: false, configured: true, status: 'ready' as const };
+    expect(antigravityAccountRowActions(slot1Ready, 1, false)).toEqual({
+      active: false,
+      configured: true,
+      needsLogin: false,
+      showSelect: false,
+      showAuthAction: false,
+    });
+    expect(antigravityAccountRowActions(slot1Ready, 1, true)).toEqual({
+      active: true,
+      configured: true,
+      needsLogin: false,
+      showSelect: true,
+      showAuthAction: false,
+    });
+
+    const slot1AuthRequired = { slot: 1 as const, isolated: false, configured: true, status: 'auth-required' as const };
+    expect(antigravityAccountRowActions(slot1AuthRequired, 1, false)).toMatchObject({
+      needsLogin: true,
+      showSelect: false,
+      showAuthAction: true,
+    });
+
+    const slot1Unknown = { slot: 1 as const, isolated: false, configured: true, status: 'unknown' as const };
+    expect(antigravityAccountRowActions(slot1Unknown, 1, false)).toMatchObject({
+      needsLogin: false,
+      showSelect: false,
+      showAuthAction: false,
+    });
+    expect(antigravityAccountRowActions(slot1Unknown, 1, true)).toMatchObject({
+      active: true,
+      needsLogin: false,
+      showSelect: true,
+      showAuthAction: false,
+    });
+
+    const slot1Error = { slot: 1 as const, isolated: false, configured: true, status: 'error' as const };
+    expect(antigravityAccountRowActions(slot1Error, 1, false)).toMatchObject({
+      needsLogin: true,
+      showSelect: false,
+      showAuthAction: true,
+    });
   });
 });

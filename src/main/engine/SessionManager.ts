@@ -62,6 +62,7 @@ import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
+import { applyMarkReadMetaPatch, type MarkReadOptions } from './session/markReadPatch';
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
@@ -107,6 +108,9 @@ import {
 } from './runtimeWire/recorder';
 import { createRuntimeRecordingOmpTransport } from './runtimeWire/ompTap';
 import { createRuntimeRecordingProcess } from './runtimeWire/processTap';
+import { createPiRuntimeTap } from './runtimeWire/piTap';
+import { createQoderRuntimeTap } from './runtimeWire/qoderTap';
+import { createOpencodeRuntimeTap } from './runtimeWire/opencodeTap';
 import { createAntigravityRuntimeTap } from './runtimeWire/antigravityTap';
 import { createKimiRuntimeTap } from './runtimeWire/kimiTap';
 import { routeWireFrameBySession } from './runtimeWire/sessionRoute';
@@ -6198,19 +6202,13 @@ export class SessionManager {
     this.persistMetas();
   }
 
-  markRead(sessionId: string): void {
+  markRead(sessionId: string, opts?: MarkReadOptions): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    const wasUnread = !!s.meta.unread;
-    const wasInterrupted = !!s.meta.interrupted;
-    if (!wasUnread && !wasInterrupted) return;
-    s.meta.unread = false;
-    s.meta.interrupted = undefined;
+    const patch = applyMarkReadMetaPatch(s.meta, opts);
+    if (!patch) return;
     this.persistMetas();
-    this.forward(sessionId, {
-      type: 'session.meta',
-      patch: { unread: false, interrupted: undefined },
-    });
+    this.forward(sessionId, { type: 'session.meta', patch });
   }
 
   /** 归档/还原 — 只改展示态，不碰引擎进程与消息数据（区别于删除）。 */
@@ -6803,6 +6801,7 @@ export class SessionManager {
     const modelId = deletedMeta.modelId;
     await this.close(sessionId);
     this.sessions.delete(sessionId);
+    this.runtimeWireRecorders.delete(sessionId);
     this.turnClock.forgetSession(sessionId);
     this.turnInvariants.forget(sessionId);
     this.goalStatus.delete(sessionId);
@@ -9463,6 +9462,7 @@ export class SessionManager {
       s.adapter = undefined;
       this.turnInvariants.forget(sessionId);
     }
+    this.runtimeWireRecorders.clear();
     // 等消息库（journal 冲刷 + 写链）、两份用量台账与 sessions.json 全部写盘完成，
     // 避免退出丢尾部数据。
     await this.messageStore.flushAll();
@@ -9534,6 +9534,8 @@ export class SessionManager {
     // 可单独增删目录，不能反查工作区实体；热重启后立即按新集合生效。
     const sessionRoots = this.effectiveWorkspaceRoots(meta);
     const extraRoots = sessionRoots.filter((f) => !isSameWorkspacePath(f, meta.cwd));
+    // 运行期 wire 采集（默认关）：关闭时零开销返回 undefined；开启时 dsh 也依赖此登记入表。
+    const runtimeWire = this.runtimeWireRecorderFor(meta);
     if (meta.engine === 'kimi') {
       // 不设 KIMI_CODE_HOME → kimi 直接用用户自己的 ~/.kimi-code 配置。
       // 多根工作区：kimi 无原生多根通道 — 仅靠 contextSeed 提示注入，
@@ -9561,13 +9563,12 @@ export class SessionManager {
       browserTools?.logDegraded('kimi');
       computerTools?.logDegraded('kimi');
       this.logRegistryDegraded('kimi', mcpEntries);
-      const kimiRuntimeWire = this.runtimeWireRecorderFor(meta);
       return new KimiKapAdapter(
         {
           ...kimiOpts,
           host: this.kapHost,
           // 运行期 wire 采集（默认关）：REST 走 fetch 接缝、WS 走构造接缝，语义透传。
-          ...(kimiRuntimeWire ? createKimiRuntimeTap(kimiRuntimeWire) : {}),
+          ...(runtimeWire ? createKimiRuntimeTap(runtimeWire) : {}),
         },
         sink,
       );
@@ -9602,11 +9603,10 @@ export class SessionManager {
         ...registryCodexArgsSafe(mcpEntries),
       ];
       browserTools?.prewarm?.();
-      const codexRuntimeWire = this.runtimeWireRecorderFor(meta);
       return new CodexAdapter(
         {
-          ...(codexRuntimeWire
-            ? { createProcess: createRuntimeRecordingProcess(spawn, codexRuntimeWire) }
+          ...(runtimeWire
+            ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) }
             : {}),
           cwd: meta.cwd,
           modelId: configuredModelId,
@@ -9660,6 +9660,8 @@ export class SessionManager {
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: this.policyOf(meta).unattended,
+          // 运行期 wire 采集（默认关）：opencode 只有 SSE 事件流（与录制器同口径 ws:in）。
+          ...(runtimeWire ? createOpencodeRuntimeTap(runtimeWire) : {}),
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
           // opencode 引擎侧无多根概念 — 其余根目录经会话级
@@ -9731,6 +9733,8 @@ export class SessionManager {
           // Pi 无审批面：该值不改变适配器行为（保留统一构造签名）。
           unattended: this.policyOf(meta).unattended,
           turnTimeoutMin: settings.engineTurnTimeoutMin,
+          // 运行期 wire 采集（默认关）：仅在显式开启且该会话有采集器时挂通道包装。
+          ...(runtimeWire ? { createChannel: createPiRuntimeTap(runtimeWire) } : {}),
         },
         sink,
       );
@@ -9763,7 +9767,6 @@ export class SessionManager {
       });
       browserTools?.prewarm?.();
       // 运行期 wire 采集（默认关）：开启时包一层同形传输，协议/时序/错误语义不变。
-      const runtimeWire = this.runtimeWireRecorderFor(meta);
       return new OmpAdapter(
         {
           ...(runtimeWire
@@ -9842,12 +9845,12 @@ export class SessionManager {
         credentialIsolated: account.credentialIsolated,
         ...(account.env ? { env: account.env } : {}),
         // 运行期 wire 采集（默认关）：ACP 进程层的只读 tap（ondWrite/onRead 原始 NDJSON）。
-        ...(this.runtimeWireRecorderFor(meta)
+        ...(runtimeWire
           ? {
               createProcess: (processOptions: Parameters<typeof createAntigravityAcpProcess>[0]) =>
                 createAntigravityAcpProcess({
                   ...processOptions,
-                  tap: createAntigravityRuntimeTap(this.runtimeWireRecorderFor(meta)!),
+                  tap: createAntigravityRuntimeTap(runtimeWire),
                 }),
             }
           : {}),
@@ -9870,17 +9873,18 @@ export class SessionManager {
         unattended: this.policyOf(meta).unattended,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
         cliPath: settings.qoderCliPath || undefined,
+        // 运行期 wire 采集（默认关）：仅在显式开启且该会话有采集器时挂通道包装。
+        ...(runtimeWire ? { createChannel: createQoderRuntimeTap(runtimeWire) } : {}),
       }, sink);
     }
     if (meta.engine === 'claude') {
       const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
       const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, mcpEntries);
       browserTools?.prewarm?.();
-      const claudeRuntimeWire = this.runtimeWireRecorderFor(meta);
       return new ClaudeAdapter({
         // 运行期 wire 采集（默认关）：只加一个只读 tee，spawn 参数与生产同源。
-        ...(claudeRuntimeWire
-          ? { createProcess: createRuntimeRecordingProcess(spawn, claudeRuntimeWire) }
+        ...(runtimeWire
+          ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) }
           : {}),
         cwd: meta.cwd,
         modelId: meta.modelId,

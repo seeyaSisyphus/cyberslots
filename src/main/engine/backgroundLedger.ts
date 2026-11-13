@@ -1,5 +1,5 @@
 /**
- * backgroundLedger — 引擎后台任务挂起账本的唯一实现（claude / codex / KAP / opencode 共用）。
+ * backgroundLedger — 引擎后台任务挂起账本的唯一实现（claude / codex / KAP / opencode / antigravity 共用）。
  *
  * 背景：四家各写一份「存活后台任务数 + 已完成待接续数」的账本，于是同一类事故被
  * 独立地踩出来又各自打补丁：

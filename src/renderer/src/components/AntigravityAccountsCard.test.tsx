@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 
 import * as clipboard from '../lib/clipboard';
+import { useChatStore } from '../store/chatStore';
 import { AntigravityAccountsCard } from './AntigravityAccountsCard';
+import { AntigravityConfigCard } from './SettingsAntigravity';
 
 const url = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_CLIENT';
 const secondUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_SECOND';
@@ -73,6 +75,16 @@ async function click(container: HTMLElement, label: string, index = 0): Promise<
   expect(buttons[index]?.disabled).toBe(false);
   await act(async () => {
     buttons[index]?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await Promise.resolve();
+  });
+}
+
+async function clickRefresh(container: HTMLElement): Promise<void> {
+  const refreshBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]');
+  expect(refreshBtn?.disabled).toBe(false);
+  await act(async () => {
+    refreshBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     await Promise.resolve();
   });
 }
@@ -218,5 +230,160 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect([...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话')).toHaveLength(0);
     await click(container, '登录', 0);
     expect(api.antigravityAccountLogin).toHaveBeenCalledWith(1);
+  });
+
+  it('非隔离平台（multiAccountSupported=false）收敛为默认单账号视图，不渲染未验证槽与选号按钮', async () => {
+    const winPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'win@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'unverified' },
+        { slot: 3, isolated: true, configured: false, status: 'unverified' },
+        { slot: 4, isolated: true, configured: false, status: 'unverified' },
+      ],
+    };
+    const api = mockApi({ antigravityAccountsGet: vi.fn(async () => winPool) });
+    const container = await mount();
+    expect(container.textContent).toContain('当前账号');
+    expect(container.textContent).toContain('当前系统下 agy 共用系统凭据');
+    expect(container.textContent).toContain('win@example.com');
+    expect(container.textContent).not.toContain('账号池管理');
+    expect(container.textContent).not.toContain('账号 1');
+    expect(container.textContent).not.toContain('账号 2');
+    expect(container.textContent).not.toContain('账号 3');
+    expect(container.textContent).not.toContain('账号 4');
+    expect(container.textContent).not.toContain('未验证的独立账号');
+    expect(container.textContent).not.toContain('用于新会话');
+    expect(container.textContent).not.toContain('新会话当前使用');
+    expect(container.textContent).not.toContain('退出登录');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '登录')).toHaveLength(0);
+
+    // unknown 冷启动状态不应闪出登录按钮；受限/未登录单账号文案也必须去掉多余槽位号与“自动切号链”。
+    api.antigravityAccountsGet.mockResolvedValueOnce({
+      ...winPool,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'unknown' },
+        ...winPool.accounts.slice(1),
+      ],
+    });
+    await clickRefresh(container);
+    expect(container.textContent).toContain('默认账号');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '登录')).toHaveLength(0);
+
+    api.antigravityAccountsGet.mockResolvedValueOnce({
+      ...winPool,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'restricted' },
+        ...winPool.accounts.slice(1),
+      ],
+    });
+    await clickRefresh(container);
+    expect(container.textContent).toContain('默认账号');
+    expect(container.textContent).toContain('账号受限，请检查账号状态或重新登录');
+    expect(container.textContent).not.toContain('自动切号链已熔断');
+    await click(container, '登录', 0);
+    expect(api.antigravityAccountLogin).toHaveBeenCalledWith(1);
+  });
+});
+
+describe('AntigravityConfigCard · 自动切号开关按平台能力显隐', () => {
+  const realState = useChatStore.getState();
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) await act(async () => root.unmount());
+    useChatStore.setState({
+      settings: realState.settings,
+      antigravityModels: realState.antigravityModels,
+      saveSettings: realState.saveSettings,
+      refreshEngineConfigsTracked: realState.refreshEngineConfigsTracked,
+      loadAntigravityCatalog: realState.loadAntigravityCatalog,
+    });
+  });
+
+  function setupStore(saveSettings = vi.fn().mockResolvedValue(undefined), autoSwitch = false): ReturnType<typeof vi.fn> {
+    useChatStore.setState({
+      settings: { language: 'zh', antigravityCliPath: '', antigravityAutoSwitch: autoSwitch } as never,
+      antigravityModels: [],
+      saveSettings,
+      refreshEngineConfigsTracked: vi.fn().mockResolvedValue({ snap: {}, stale: false }),
+      loadAntigravityCatalog: vi.fn().mockResolvedValue({ models: [] }),
+    });
+    return saveSettings;
+  }
+
+  async function mountCard(): Promise<HTMLElement> {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityConfigCard snap={{ installed: true, version: '1.0.0', cliPath: 'agy' }} />);
+    });
+    await flush();
+    await flush();
+    return container;
+  }
+
+  it('非隔离平台隐藏「额度耗尽自动切号」；多账号平台显示且可切换', async () => {
+    const saveSettings = setupStore();
+    const unisolatedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'win@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'unverified' },
+      ],
+    };
+    const api = mockApi({ antigravityAccountsGet: vi.fn(async () => unisolatedPool) });
+    const container = await mountCard();
+    expect(container.textContent).not.toContain('额度耗尽自动切号');
+    expect(container.textContent).toContain('当前账号');
+    expect(container.textContent).not.toContain('未验证的独立账号');
+
+    // 切到多账号平台快照并刷新后，自动切号开关与账号池一并出现。
+    api.antigravityAccountsGet.mockResolvedValue({ ...pool, multiAccountSupported: true });
+    await clickRefresh(container);
+    expect(container.textContent).toContain('额度耗尽自动切号');
+    expect(container.textContent).toContain('账号池管理');
+    const autoSwitchRow = [...container.querySelectorAll('[data-settings-row]')].find((row) =>
+      row.textContent?.includes('额度耗尽自动切号'),
+    );
+    const autoSwitchToggle = [...(autoSwitchRow?.querySelectorAll('button') ?? [])].at(-1);
+    expect(autoSwitchToggle).toBeTruthy();
+    await act(async () => {
+      autoSwitchToggle?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await Promise.resolve();
+    });
+    expect(saveSettings).toHaveBeenCalledWith({ antigravityAutoSwitch: true });
+  });
+
+  it('历史配置开启了 antigravityAutoSwitch 时，加载中与非隔离平台仍必须隐藏开关', async () => {
+    setupStore(vi.fn().mockResolvedValue(undefined), true);
+    let resolvePool: ((snap: AntigravityAccountPoolSnapshot) => void) | undefined;
+    const api = mockApi({
+      antigravityAccountsGet: vi.fn(() => new Promise<AntigravityAccountPoolSnapshot>((resolve) => { resolvePool = resolve; })),
+    });
+    const container = await mountCard();
+    expect(container.textContent).not.toContain('额度耗尽自动切号');
+
+    await act(async () => {
+      resolvePool?.({
+        activeSlot: 1,
+        queriedAt: 1,
+        multiAccountSupported: false,
+        accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready', email: 'win@example.com' }],
+      });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(container.textContent).not.toContain('额度耗尽自动切号');
+
+    api.antigravityAccountsGet.mockResolvedValue({ ...pool, multiAccountSupported: true });
+    await clickRefresh(container);
+    expect(container.textContent).toContain('额度耗尽自动切号');
   });
 });

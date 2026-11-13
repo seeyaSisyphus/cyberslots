@@ -231,4 +231,31 @@ describe('UsageView 折线图图例点击显隐', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.textContent).not.toContain('shared OS credentials');
   });
+
+  it('单账号平台无邮箱时显示「默认账号」并过滤隐匿槽位报错', async () => {
+    window.cyberslots.antigravityAccountsGet = vi.fn(async (): Promise<AntigravityAccountPoolSnapshot> => ({
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          quota: { queriedAt: 1, windows: [{ channel: 'thirdParty', window: '5h', remainingFraction: 0.7 }] },
+        },
+        { slot: 2, isolated: true, status: 'error', error: 'hidden slot error' },
+      ],
+    }));
+    const { container } = await mount(<UsageView />);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 650);
+      await promise;
+    });
+    expect(container.textContent).toContain('默认账号');
+    expect(container.textContent).not.toContain('账号 1');
+    expect(container.textContent).not.toContain('hidden slot error');
+  });
 });

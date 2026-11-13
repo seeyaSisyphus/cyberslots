@@ -367,7 +367,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         cs.selectSession(meta.id);
         cs.requestSidebarReveal(meta.id);
       }}
-      className={`group relative cursor-pointer rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-line'
+      className={`group relative flex min-w-0 cursor-pointer flex-col rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-line'
         }`}
     >
       {/* 头行：引擎 + 标题 + 状态 + 时间 */}
@@ -674,19 +674,22 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       )}
       {steerTip && <div className="mt-1 text-[11px] text-ok">{steerTip}</div>}
 
-      {/* 被打断：一键续跑按钮（发送续跑消息，不离开总控台） */}
+      {/* 被打断：一键续跑按钮（发送续跑消息，不离开总控台）；mt-auto 钉死在卡片底部，
+          确保同排双卡内容高度不同时恢复按钮仍水平对齐。 */}
       {column === 'interrupted' && (
-        <button
-          disabled={resuming}
-          onClick={(e) => {
-            e.stopPropagation();
-            void resumeInterrupted();
-          }}
-          className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-warn/15 px-3 py-1.5 text-[11.5px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-60"
-        >
-          {resuming ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={11} />}
-          {t('mcInterruptedResume')}
-        </button>
+        <div className="mt-auto pt-2">
+          <button
+            disabled={resuming}
+            onClick={(e) => {
+              e.stopPropagation();
+              void resumeInterrupted();
+            }}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-warn/15 px-3 py-1.5 text-[11.5px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-60"
+          >
+            {resuming ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={11} />}
+            {t('mcInterruptedResume')}
+          </button>
+        </div>
       )}
 
     </div>

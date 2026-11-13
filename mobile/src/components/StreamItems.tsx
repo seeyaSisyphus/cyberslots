@@ -71,6 +71,9 @@ export interface StreamRenderContext {
   /** 计划正文卡是否允许批注重审（仅主会话置 true；泳道/转录缺省 false → 批注 UI 不渲染）。 */
   canReviewPlan?: boolean;
   busy?: boolean;
+  /** 活动窗头部的会审状态与后台任务活性（唯一真源 @shared/toolPresentation.resolveActivityWindowHeader）。 */
+  awaiting?: boolean;
+  bgActive?: boolean;
   /** user 消息本机预览图/缓存图（同 MessageBubble.previews 口径）。 */
   userPreviews?: (msgId: string) => string[] | undefined;
   /** AI 正文超阈值默认收起（子代理转录专用：那边单条正文无尺寸上限）。**主对话缺省
@@ -88,7 +91,9 @@ const noopToast = (): void => undefined;
 
 /** 流项渲染：工具组 / 思考 / 独立工具 / 审批提问 / 其余消息气泡与统计行。 */
 export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderContext }): JSX.Element | null {
-  if (it.type === 'tools') return <ActivityGroup group={it} holdOpen={it.holdOpen} />;
+  if (it.type === 'tools') {
+    return <ActivityGroup group={it} holdOpen={it.holdOpen} awaiting={ctx.awaiting} bgActive={ctx.bgActive} />;
+  }
   const m = it.msg;
   if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
   if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;

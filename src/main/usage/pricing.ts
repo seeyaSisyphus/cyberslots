@@ -5,7 +5,7 @@
  * - 费率按模型官方计价原币存储：国际模型 USD，国内官网人民币模型 CNY；
  * - 内置静态表：按各官方定价页核对的快照（cyberslots 常用模型 + 家族兜底），
  *   国内模型直接录人民币原价，含 DeepSeek 2026-08-16 起的高峰/错峰分段计价；
- * - 在线刷新（启动后台，15s 超时、7 天节流、失败静默），**两个源并行、各管一批模型**：
+ * - 在线刷新（启动后台，15s 超时、7 天节流）：**两个源并行、各管一批模型**：
  *   ① **美国四家**（openai / anthropic / gemini / xai）走 LiteLLM 目录
  *      （`litellmPricing.ts`，多镜像直连）：美国厂商本就 USD 计价，无归一损失，
  *      且官方页在大陆全部不可直连；促销价不特殊处理，跟着上游更新走；
@@ -13,6 +13,10 @@
  *      自己的条目**（`OFFICIAL_PRICING_PROVIDERS` 白名单：聚合/转售渠道与订阅套餐
  *      一律不用，百炼只取 qwen、火山只取豆包 —— 费率估算只走厂商官方价）；
  *   在线 USD 条目不覆盖同名内置 CNY 原价条目（精确原价仍以官网/用户覆盖为准）；
+ * - **刷新时机三层**：①启动后台一次（7 天节流）；②设置页「刷新费率」手动触发
+ *   （跳过净流，`refreshModelPricing(file, { force: true })`）；③用量统计发现
+ *   「有 token 但查不到价」时补拉一次（每模型一次 + 6h 冷却）—— 上游当天发的新模型
+ *   不必等 7 天。刷新失败不谎报：状态里带脱敏摘要（`pricingRefreshStatus`）。
  * - 费用估算统一折算为 USD 汇总（CNY 条目按 settings.cnyRate 折算），
  *   渲染层再按设置里的「汇总币种」显示。
  *
@@ -26,6 +30,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 
 import type { HolidayCalendar, OffpeakTimezone, PricingCurrency, PricingEntry, PricingSourceEntry, PricingTier } from '@shared/types';
+import type { PricingRefreshStatus } from '@shared/pricingRefresh';
 import { inOffpeakAt } from '@shared/offpeakWindow';
 import { isModelVariantSuffix, stripGatewayPrefixOnce, stripModelVariantSuffix } from '@shared/modelName';
 import { log } from '../log/logger';
@@ -343,7 +348,13 @@ export function pricingFingerprint(e: {
 // ------------------------------------------------------------- 在线刷新
 
 const MODELS_DEV_URL = 'https://models.dev/api.json';
+/** 自动刷新节流窗口。**刻意保持 7 天**（用户裁决 2026-11-13）：一次刷新是两个源
+ *  合计约 10MB 的下行，把窗口压到天级/小时级只会让常驻进程反复拉同一份表。
+ *  新模型「发布当天就空白」的问题由事件触发的补价刷新兜（见 requestPricingRefreshFor），
+ *  不靠提高基础频率解决。 */
 const REFRESH_EVERY_MS = 7 * 24 * 3_600_000;
+/** 「有用量但查不到价」触发的补价刷新冷却：多个未定价模型同时出现时只拉一次。 */
+const UNPRICED_REFRESH_COOLDOWN_MS = 6 * 3_600_000;
 const FETCH_TIMEOUT_MS = 15_000;
 
 /** models.dev 中「官网人民币标价」的国内厂商 id（开放目录无原币字段，只能按厂商归类）。
@@ -398,6 +409,28 @@ let userEntries: PricingEntry[] = [];
 let excludedModels: string[] = [];
 let mergedTable: PricingEntry[] | null = null;
 let refreshInFlight: Promise<void> | undefined;
+
+// ------------------------------------------------------------- 刷新运行态
+// 只放「页面要展示的现状」与「补价刷新登记」，不参与任何计费判定。
+
+/** 最近一次 refreshModelPricing 收到的缓存路径 —— 事件触发补价时的拉取入口。 */
+let cacheFilePath: string | undefined;
+/** 当前生效缓存的落盘时刻（ms）；0 = 从未成功拉过在线表。 */
+let cacheFetchedAt = 0;
+/** 当前缓存是否属于当代且已采信（false = 旧代数/无缓存 → 只有内置表）。 */
+let cacheUsable = false;
+/** 最近一次刷新失败摘要（已脱敏）；成功后清空。 */
+let lastRefreshError: string | undefined;
+/** 已登记过补价刷新的模型 key（本进程内每模型一次，防读路径把网络放大成风暴）。 */
+const unpricedAttempted = new Set<string>();
+/** 上次补价刷新时刻（ms）：全局冷却，多模型同时未命中只拉一次。 */
+let lastUnpricedRefreshAt = 0;
+
+/** 错误摘要脱敏：剥掉 URL（镜像主机名不该进设置页），截断到一行。 */
+function sanitizeFetchError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 120) || 'fetch failed';
+}
 
 /** settings 加载/变更时注入用户覆盖（settings.set 消毒后条目，原样信任）。 */
 export function setUserPricing(entries: PricingEntry[]): void {
@@ -475,8 +508,13 @@ export function effectivePricingTable(): PricingSourceEntry[] {
 }
 
 /** 启动后台刷新（单飞 + 7 天节流；缓存文件 fetchedAt 未到期则只读不拉）。
- *  file 通常为 userData/model-pricing.json；任何失败静默降级内置表。 */
-export function refreshModelPricing(file: string): Promise<void> {
+ *  file 通常为 userData/model-pricing.json；失败静默降级内置表（不影响任何估算），
+ *  但会把脱敏摘要挂到 `pricingRefreshStatus().lastError` 供设置页如实展示。
+ *
+ *  `force` = 手动刷新 / 未定价模型的补价刷新：只跳过 7 天节流，单飞与原子写不变。 */
+export function refreshModelPricing(file: string, opts?: { force?: boolean }): Promise<void> {
+  // 记录入口：事件触发的补价刷新需要知道往哪写（启动期一定先走一次本函数）。
+  cacheFilePath = file;
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = (async (): Promise<void> => {
     let cache: PricingCacheFile | undefined;
@@ -491,7 +529,8 @@ export function refreshModelPricing(file: string): Promise<void> {
     // `usable` 只认「代数 + 数组」；`fetchedAt` 仅决定要不要重取（无效/过期都重取）。
     const usable = !!cache && Array.isArray(cache.models) && cache.version === PRICING_CACHE_VERSION;
     const fetchedAt = cache?.fetchedAt;
-    const stale = !usable || !Number.isFinite(fetchedAt) || Date.now() - fetchedAt! >= REFRESH_EVERY_MS;
+    // force = 手动刷新 / 未定价模型补价：跳过 7 天节流（单飞仍在，不会并发拉两份）。
+    const stale = opts?.force === true || !usable || !Number.isFinite(fetchedAt) || Date.now() - fetchedAt! >= REFRESH_EVERY_MS;
     if (stale) {
       // **双源并行，各管一批模型**：美国四家走 LiteLLM（大陆可直连、USD 原生），
       // 国内厂商走 models.dev 白名单。任一源失败只丢该源（另一源照常更新并落盘）；
@@ -500,15 +539,21 @@ export function refreshModelPricing(file: string): Promise<void> {
       const [litellm, modelsDev] = await Promise.all([
         fetchLitellm().catch((err) => {
           log.warn('usage', 'litellm pricing fetch failed', undefined, err);
+          lastRefreshError = sanitizeFetchError(err);
           return undefined;
         }),
         fetchModelsDev().catch((err) => {
           log.warn('usage', 'models.dev pricing fetch failed', undefined, err);
+          lastRefreshError = sanitizeFetchError(err);
           return undefined;
         }),
       ]);
       const fresh = mergeOnlineSources(litellm, modelsDev);
+      // 两源全空 = 这次刷新没拉到任何东西：保留旧缓存并把失败摘要透出到设置页
+      // （宁可显示「上次刷新失败」，也不能让用户以为表已经是最新的）。
+      if (!fresh) lastRefreshError ??= 'online sources unavailable';
       if (fresh) {
+        lastRefreshError = undefined;
         cache = { version: PRICING_CACHE_VERSION, fetchedAt: Date.now(), models: fresh };
         try {
           // 原子写：直写失败（ENOSPC 等）会把缓存截成半截 JSON，下次启动只能丢掉
@@ -529,6 +574,8 @@ export function refreshModelPricing(file: string): Promise<void> {
     if (cache && Array.isArray(cache.models) && cache.version === PRICING_CACHE_VERSION) {
       onlineEntries = cache.models;
       mergedTable = null;
+      cacheFetchedAt = cache.fetchedAt;
+      cacheUsable = true;
     }
   })().catch((err) => {
     // 网络不可达等：静默降级内置表（不打扰用户，下次启动再试）。
@@ -537,6 +584,53 @@ export function refreshModelPricing(file: string): Promise<void> {
     refreshInFlight = undefined;
   });
   return refreshInFlight;
+}
+
+/** 在线费率表现状（设置页费率面板）：更新时刻 / 在线条目数 / 在飞态 / 上次失败。
+ *  纯读，不做任何网络或落盘动作。 */
+export function pricingRefreshStatus(): PricingRefreshStatus {
+  return {
+    updatedAt: cacheFetchedAt,
+    onlineCount: onlineEntries.length,
+    refreshing: refreshInFlight !== undefined,
+    usable: cacheUsable,
+    refreshEveryMs: REFRESH_EVERY_MS,
+    ...(lastRefreshError ? { lastError: lastRefreshError } : {}),
+  };
+}
+
+/** 事件触发的补价刷新（用户裁决 2026-11-13）：用量里出现「有 token 但查不到价」的
+ *  模型时，排队一次**跳过 7 天节流**的在线刷新 —— 上游发布新模型当天就能补上价，
+ *  不必等下一个刷新窗口（实测 `gemini-4-hydrogen` 发布次日用量页仍是「—」，而缓存
+ *  抓取早于发布一天，离下次自动刷新还有近 5 天）。
+ *
+ *  三重限量（一次刷新是约 10MB 下行，绝不能被读路径放大成风暴）：
+ *   · 每模型本进程只登记一次（补到价后不会再走到这里）；
+ *   · 全局冷却 6h：多个未定价模型同时出现只拉一次；
+ *   · 单飞：refreshModelPricing 自身同一时刻只允许一个在飞。
+ *  未登记缓存路径（启动 20s 之前 / 单测）直接返回 —— 读路径不引入网络副作用。 */
+export function requestPricingRefreshFor(model: string): void {
+  const file = cacheFilePath;
+  if (!file || !model) return;
+  const key = stripModelVariantSuffix(model).trim().toLowerCase();
+  if (!key || unpricedAttempted.has(key)) return;
+  const now = Date.now();
+  if (now - lastUnpricedRefreshAt < UNPRICED_REFRESH_COOLDOWN_MS) return;
+  unpricedAttempted.add(key);
+  lastUnpricedRefreshAt = now;
+  log.info('usage', 'unpriced model usage, refreshing pricing out of cycle', { model: key });
+  void refreshModelPricing(file, { force: true });
+}
+
+/** 仅测试用：清空刷新运行态（缓存路径/在线表状态/失败摘要/补价登记与冷却），
+ *  避免用例之间互相串味（缓存路径一旦登记，读路径就会真的发起网络）。 */
+export function resetPricingRuntimeForTest(): void {
+  cacheFilePath = undefined;
+  cacheFetchedAt = 0;
+  cacheUsable = false;
+  lastRefreshError = undefined;
+  unpricedAttempted.clear();
+  lastUnpricedRefreshAt = 0;
 }
 
 /** models.dev 采信名单：**只收厂商自己的条目**，且按厂商限定模型家族。

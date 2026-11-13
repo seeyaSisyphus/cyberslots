@@ -178,4 +178,111 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     await click(container, '登录', 0);
     expect(client.call).toHaveBeenCalledWith('antigravity.accountLogin', { slot: 1 }, 60_000);
   });
+
+  it('非隔离平台（multiAccountSupported=false）收敛为默认单账号并隐藏多槽与切号按钮', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const winPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'win@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'unverified' },
+        { slot: 3, isolated: true, configured: false, status: 'unverified' },
+        { slot: 4, isolated: true, configured: false, status: 'unverified' },
+      ],
+    };
+    callMock.mockResolvedValue(winPool);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container.textContent).toContain('当前账号');
+    expect(container.textContent).toContain('当前系统下 agy 共用系统凭据，仅支持默认账号');
+    expect(container.textContent).toContain('win@example.com');
+    expect(container.textContent).not.toContain('账号池管理');
+    expect(container.textContent).not.toContain('账号 1');
+    expect(container.textContent).not.toContain('账号 2');
+    expect(container.textContent).not.toContain('未验证的独立账号');
+    expect(container.textContent).not.toContain('用于新会话');
+    expect(container.textContent).not.toContain('新会话当前使用');
+    expect(container.textContent).not.toContain('退出登录');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '登录')).toHaveLength(0);
+
+    callMock.mockResolvedValueOnce({
+      ...winPool,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'unknown' },
+        ...winPool.accounts.slice(1),
+      ],
+    });
+    const refreshBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]')!;
+    await act(async () => {
+      refreshBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain('默认账号');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '登录')).toHaveLength(0);
+
+    callMock.mockResolvedValueOnce({
+      ...winPool,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'restricted' },
+        ...winPool.accounts.slice(1),
+      ],
+    });
+    await act(async () => {
+      refreshBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain('默认账号');
+    expect(container.textContent).toContain('账号受限，请检查账号状态或重新登录');
+    expect(container.textContent).not.toContain('自动切号链已熔断');
+    await click(container, '登录', 0);
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountLogin', { slot: 1 }, 60_000);
+  });
+
+  it('pool.refreshing 为 true 时显示加载态并定时轮询直至就绪', async () => {
+    vi.useFakeTimers();
+    try {
+      useI18nStore.setState({ locale: 'zh' });
+      callMock
+        .mockResolvedValueOnce({
+          activeSlot: 1,
+          queriedAt: 1,
+          refreshing: true,
+          multiAccountSupported: false,
+          accounts: [{ slot: 1, isolated: false, configured: true, status: 'unknown' }],
+        })
+        .mockResolvedValueOnce({
+          activeSlot: 1,
+          queriedAt: 2,
+          refreshing: false,
+          multiAccountSupported: false,
+          accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready', email: 'win@example.com' }],
+        });
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      roots.push(root);
+      await act(async () => {
+        root.render(<AntigravityAccounts />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain('加载中…');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(container.textContent).toContain('win@example.com');
+      expect(container.textContent).toContain('已登录，额度查询成功');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

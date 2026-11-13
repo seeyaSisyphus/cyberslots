@@ -307,4 +307,29 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(alert?.textContent).toContain('额度查询失败');
     expect(alert?.textContent).toContain('account pool unavailable');
   });
+
+  it('单账号平台无邮箱时显示「默认账号」并过滤隐匿槽位报错', async () => {
+    const pool = accountPool();
+    const singlePool: AntigravityAccountPoolSnapshot = {
+      ...pool,
+      multiAccountSupported: false,
+      accounts: [
+        { ...pool.accounts[0]!, email: undefined },
+        { slot: 2, isolated: true, status: 'error', error: 'hidden slot error' },
+      ],
+    };
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      if (method === 'antigravity.accounts') return singlePool;
+      return null;
+    });
+
+    await renderTab();
+
+    expect(host.textContent).toContain('默认账号');
+    expect(host.textContent).not.toContain('账号 1');
+    expect(host.textContent).not.toContain('hidden slot error');
+  });
 });

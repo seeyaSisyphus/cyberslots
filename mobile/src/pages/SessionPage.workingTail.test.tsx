@@ -124,11 +124,44 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     host.remove();
   });
 
-  it('本回合未收尾且流尾是活动组 → 组驻留展开，不挂第二份 Working…', async () => {
+  it('本回合未收尾且流尾是活动组 → 组驻留展开（顶栏原位显 Working…），不挂独立流尾第二份 Working…', async () => {
     await mountWith([user(1), readTool(1)]);
-    expect(hasWorkingText()).toBe(false);
-    // 活动窗仍在（Exploring 顶栏 + 已完成工具行），没有退回单行摘要。
-    expect(scrollEl()?.textContent ?? '').toContain('Exploring');
+    // 独立的流尾指示行不得挂载，避免双份进行态。
+    expect(scrollEl()?.querySelector('[data-tail-activity-exit]')).toBeNull();
+    // 活动窗仍在（Working… 原位顶栏 + 已完成工具行，静线停表），没有退回单行摘要。
+    const header = scrollEl()?.querySelector('[data-activity-mode]');
+    expect(header?.getAttribute('data-activity-mode')).toBe('working');
+    expect(scrollEl()?.textContent ?? '').toContain('Working…');
+    expect(scrollEl()?.textContent ?? '').toContain('1 step');
+    expect(scrollEl()?.textContent ?? '').not.toContain('step ·');
+    expect(scrollEl()?.textContent ?? '').not.toContain('Exploring');
+    expect(scrollEl()?.querySelectorAll('.activity-text[data-text="Working…"]')).toHaveLength(1);
+  });
+
+  it('流尾活动组随 runtime.bg 与 status=awaiting 原位切 Waiting… / Waiting for approval', async () => {
+    await mountWith([user(1), readTool(1)]);
+    expect(scrollEl()?.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
+
+    await act(async () => {
+      useRemoteStore.setState((s) => ({
+        runtimeBySession: {
+          ...s.runtimeBySession,
+          [SID]: {
+            ...s.runtimeBySession[SID]!,
+            bg: { alive: 1, pending: 0 },
+          } as unknown as SessionRuntimeView,
+        },
+      }));
+    });
+    expect(scrollEl()?.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
+    expect(scrollEl()?.textContent ?? '').toContain('Waiting…');
+
+    await act(async () => {
+      seedSession('awaiting');
+    });
+    expect(scrollEl()?.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('awaiting');
+    expect(scrollEl()?.textContent ?? '').toContain('Waiting for approval');
+    expect(scrollEl()?.querySelector('[data-activity-awaiting-dot]')).toBeTruthy();
   });
   it('流尾是独立产物卡（edit）且回合在途 → Working… 正常补位', async () => {
     await mountWith([user(1), editTool(1)]);

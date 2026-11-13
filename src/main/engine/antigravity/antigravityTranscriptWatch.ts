@@ -1,0 +1,829 @@
+/**
+ * antigravityTranscriptWatch — agy >= 1.5.1 后台任务与异步子代理的本地转录尾随器。
+ *
+ * 协议事实（agy 1.5.1~1.5.8 实测 + 内嵌 changelog 核实）：
+ *   · `session/prompt` 一旦返回 `PromptResponse`，agy 立即关闭 `streamFence`
+ *     （`Stream goroutine exited`），此后即使后台 `run_command`（`task-<n>`）或
+ *     `invoke_subagent`（`send_message`）完成并唤醒内部 cascade，ACP stdio 也**不会**
+ *     再推送任何 `session/update` 或 `session/request_permission`；
+ *   · 同时，后台 `run_command` 转入 `RUNNING` 时 ACP 不发 `Tool is running as a
+ *     background task` 文本，只把命令卡留在 `in_progress` 就结束当前 prompt 回合；
+ *   · 但 agy 的本地脑目录 `<appDataDir>/brain/<sessionId>/.system_generated/logs/`
+ *     实时追加 `transcript_full.jsonl`（及 `transcript.jsonl`），完整包含：
+ *       1) `GENERIC(status=RUNNING)` 的真实 `task-<n>` id；
+ *       2) `SYSTEM_MESSAGE` 的后台命令结束结果 / 子代理 `send_message` 正文；
+ *       3) 唤醒后父会话 `PLANNER_RESPONSE`（思考 / 工具调用 / 最终正文 / token 用量）
+ *          与对应 `GENERIC` 工具结果（`step_index = P + 1 + callIndex`）。
+ *
+ * 本模块只做增量字节读取与纯结构解析，不全量重读大文件、不截断正文（契约 225）、
+ * 日志只记 step/id 计数摘要（绝不落正文）。
+ */
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative } from 'node:path';
+
+import type { UsageInfo } from '@shared/types';
+
+import { acpCumulativeBreakdown } from '../acp/acpWire';
+import { ZERO_BREAKDOWN, addBreakdown, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
+import { acpSubagentConversationIds } from './antigravityAcp';
+import type { AntigravitySubagentDispatchEvidence } from './antigravitySubagentLifecycle';
+import {
+  antigravityBackgroundTaskId,
+  parseAntigravityTaskCompletion,
+  type AntigravityTaskCompletion,
+} from './antigravityBackgroundTask';
+import {
+  parseAntigravitySubagentMessage,
+  type AntigravitySubagentMessage,
+} from './antigravityContinuation';
+import { isRecord, num, str } from './antigravityProtocol';
+
+const INITIAL_TAIL_BYTES = 128 * 1024;
+const READ_CHUNK_BYTES = 256 * 1024;
+export const DEFAULT_TRANSCRIPT_POLL_MS = 350;
+export const DEFAULT_INTERACTION_STALL_MS = 2_500;
+
+export interface TranscriptToolCall {
+  /** 对应 `GENERIC` 结果步骤号（agy 恒为 `plannerStepIndex + 1 + index`）。 */
+  resultStepIndex: number;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export type AntigravityTranscriptStep =
+  | {
+      kind: 'system';
+      stepIndex: number;
+      taskCompletion?: AntigravityTaskCompletion;
+      subagentMessage?: AntigravitySubagentMessage;
+    }
+  | {
+      kind: 'planner';
+      stepIndex: number;
+      thinking?: string;
+      content?: string;
+      toolCalls: TranscriptToolCall[];
+      inputTokens?: number;
+      cacheReadTokens?: number;
+      outputTokens?: number;
+    }
+  | {
+      kind: 'generic';
+      stepIndex: number;
+      status: string;
+      content?: string;
+      error?: string;
+      backgroundTaskId?: string;
+    };
+
+/** 原生工具结果步骤与 invoke_subagent 回执一一对应；只从该位置认领取决于后续结算的 conversationId。 */
+export function antigravitySubagentDispatchEvidence(
+  steps: readonly AntigravityTranscriptStep[],
+): AntigravitySubagentDispatchEvidence[] {
+  const generic = new Map(
+    steps.flatMap((step) => step.kind === 'generic' && step.content ? [[step.stepIndex, step.content]] : []),
+  );
+  const out: AntigravitySubagentDispatchEvidence[] = [];
+  for (const step of steps) {
+    if (step.kind !== 'planner') continue;
+    for (const call of step.toolCalls) {
+      if (!/^(?:invoke|start)_subagent$/i.test(call.name)) continue;
+      const content = generic.get(call.resultStepIndex);
+      if (!content) continue;
+      const childIds = acpSubagentConversationIds({
+        content: [{ type: 'content', content: { type: 'text', text: content } }],
+      });
+      if (childIds.length === 0) continue;
+      out.push({
+        resultStepIndex: call.resultStepIndex,
+        rawInput: { name: call.name, ...call.args },
+        childIds,
+      });
+    }
+  }
+  return out;
+}
+
+function readFlagValue(args: readonly string[], names: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg) continue;
+    for (const name of names) {
+      if (arg === name) {
+        const next = args[i + 1];
+        if (next && !next.startsWith('-')) return next;
+      } else if (arg.startsWith(`${name}=`)) {
+        const val = arg.slice(name.length + 1);
+        if (val) return val;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 解析当前会话对应的 `transcript_full.jsonl` 与兜底 `transcript.jsonl` 候选路径。 */
+export function antigravityTranscriptCandidates(
+  sessionId: string,
+  acpArgs: readonly string[] = [],
+  env?: NodeJS.ProcessEnv,
+): string[] {
+  if (!sessionId || /[/\\]/.test(sessionId)) return [];
+  const home = env?.HOME?.trim() || env?.USERPROFILE?.trim() || homedir();
+  const geminiDir =
+    readFlagValue(acpArgs, ['--gemini-dir', '--gemini_dir']) ??
+    (env?.GEMINI_HOME?.trim() || join(home, '.gemini'));
+  const appDataDir =
+    readFlagValue(acpArgs, ['--app-data-dir', '--app_data_dir']) ?? 'antigravity-cli';
+  const appDataPath = isAbsolute(appDataDir) ? appDataDir : join(geminiDir, appDataDir);
+  const logsDir = join(appDataPath, 'brain', sessionId, '.system_generated', 'logs');
+  return [join(logsDir, 'transcript_full.jsonl'), join(logsDir, 'transcript.jsonl')];
+}
+
+export function resolveAntigravityTranscriptFile(
+  sessionId: string,
+  acpArgs: readonly string[] = [],
+  env?: NodeJS.ProcessEnv,
+): string | undefined {
+  for (const candidate of antigravityTranscriptCandidates(sessionId, acpArgs, env)) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** 单行 JSONL → 归一化步骤；无关行（USER_INPUT / CHECKPOINT 等）返回 undefined。 */
+export function parseAntigravityTranscriptStep(line: string): AntigravityTranscriptStep | undefined {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const stepIndex = num(parsed.step_index);
+  if (stepIndex === undefined) return undefined;
+  const source = str(parsed.source);
+  const type = str(parsed.type);
+
+  if (source === 'SYSTEM' && type === 'SYSTEM_MESSAGE') {
+    const content = str(parsed.content) ?? '';
+    const taskCompletion = parseAntigravityTaskCompletion(content);
+    const subagentMessage = taskCompletion ? undefined : parseAntigravitySubagentMessage(content);
+    return {
+      kind: 'system',
+      stepIndex,
+      ...(taskCompletion ? { taskCompletion } : {}),
+      ...(subagentMessage ? { subagentMessage } : {}),
+    };
+  }
+
+  if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
+    const rawCalls = Array.isArray(parsed.tool_calls) ? parsed.tool_calls : [];
+    const toolCalls: TranscriptToolCall[] = [];
+    rawCalls.forEach((raw, idx) => {
+      if (!isRecord(raw)) return;
+      const fnRecord = isRecord(raw.function) ? raw.function : undefined;
+      const name = str(raw.name) ?? str(fnRecord?.name);
+      if (!name) return;
+      const rawArgs = isRecord(raw.args)
+        ? raw.args
+        : isRecord(fnRecord?.arguments)
+          ? fnRecord.arguments
+          : {};
+      toolCalls.push({
+        resultStepIndex: stepIndex + 1 + idx,
+        name,
+        args: rawArgs,
+      });
+    });
+    const thinking = str(parsed.thinking);
+    const content = str(parsed.content);
+    const inputTokens = num(parsed.input_tokens);
+    const cacheReadTokens = num(parsed.cache_read_tokens);
+    const outputTokens = num(parsed.output_tokens);
+    return {
+      kind: 'planner',
+      stepIndex,
+      ...(thinking ? { thinking } : {}),
+      ...(content ? { content } : {}),
+      toolCalls,
+      ...(inputTokens === undefined ? {} : { inputTokens }),
+      ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+      ...(outputTokens === undefined ? {} : { outputTokens }),
+    };
+  }
+
+  if (source === 'MODEL' && type === 'GENERIC') {
+    const status = str(parsed.status) ?? 'DONE';
+    const content = str(parsed.content);
+    const error = str(parsed.error);
+    const backgroundTaskId = content ? antigravityBackgroundTaskId(content) : undefined;
+    return {
+      kind: 'generic',
+      stepIndex,
+      status,
+      ...(content ? { content } : {}),
+      ...(error ? { error } : {}),
+      ...(backgroundTaskId ? { backgroundTaskId } : {}),
+    };
+  }
+
+  return undefined;
+}
+
+/** 将转录里的 `tool_calls` 项转为与 ACP `tool_call` 同构的 update 载荷。 */
+export function buildTranscriptToolCallUpdate(
+  call: TranscriptToolCall,
+  cwd: string,
+): Record<string, unknown> {
+  const toolCallId = `tx_step_${call.resultStepIndex}`;
+  const lower = call.name.toLowerCase();
+  const rawPath =
+    str(call.args.Path) ??
+    str(call.args.path) ??
+    str(call.args.TargetFile) ??
+    str(call.args.DirectoryPath) ??
+    str(call.args.SearchPath);
+  const displayPath =
+    rawPath && cwd && isAbsolute(rawPath)
+      ? relative(cwd, rawPath) || rawPath
+      : rawPath;
+  const rawInput: Record<string, unknown> = { name: call.name, ...call.args };
+
+  if (lower === 'run_command') {
+    const cmd = str(call.args.CommandLine) ?? str(call.args.command) ?? call.name;
+    return {
+      toolCallId,
+      kind: 'execute',
+      status: 'in_progress',
+      title: cmd,
+      rawInput,
+    };
+  }
+  if (lower === 'read_file' || lower === 'view_file' || lower === 'list_dir') {
+    return {
+      toolCallId,
+      kind: 'read',
+      status: 'in_progress',
+      title: displayPath ? `File ${displayPath}` : `Run ${call.name}`,
+      ...(rawPath ? { locations: [{ path: rawPath }] } : {}),
+      rawInput,
+    };
+  }
+  if (lower === 'grep_search' || lower === 'find_by_name' || lower === 'search_web') {
+    return {
+      toolCallId,
+      kind: 'search',
+      status: 'in_progress',
+      title: str(call.args.Query) ?? str(call.args.Pattern) ?? `Run ${call.name}`,
+      ...(rawPath ? { locations: [{ path: rawPath }] } : {}),
+      rawInput,
+    };
+  }
+  if (
+    lower === 'edit_file' ||
+    lower === 'write_file' ||
+    lower === 'write_to_file' ||
+    lower === 'replace_file_content' ||
+    lower === 'multi_replace_file_content'
+  ) {
+    return {
+      toolCallId,
+      kind: 'edit',
+      status: 'in_progress',
+      title: displayPath ? `Edit ${displayPath}` : `Run ${call.name}`,
+      ...(rawPath ? { locations: [{ path: rawPath }] } : {}),
+      rawInput,
+    };
+  }
+  return {
+    toolCallId,
+    kind: 'other',
+    status: 'in_progress',
+    title: `Run ${call.name}`,
+    rawInput,
+  };
+}
+
+interface LineStreamResult {
+  /** 实际开始扫描的文件字节偏移（若文件被截短则从 0 重起，否则等于入参 offset）。 */
+  startOffset: number;
+  /** 已成功消费并闭合换行的字节偏移。 */
+  consumedOffset: number;
+  /** 本次读取结束时的文件大小。 */
+  fileSize: number;
+}
+
+/**
+ * 从 `offset` 起按块连续读取直至 EOF 的全部完整行（以 `\n` 闭合），通过回调逐行交付，
+ * 既不会被 `READ_CHUNK_BYTES` 截断大回合，也能透传超过单块上限的超长单行；回调返回 `false`
+ * 时在当前行末精确停住，不跳过批次内剩余行。
+ */
+function streamCompleteLines(
+  file: string,
+  offset: number,
+  onLine: (line: string, startOffset: number, endOffset: number) => boolean | void,
+): LineStreamResult {
+  let size = 0;
+  try {
+    size = statSync(file).size;
+  } catch {
+    return { startOffset: offset, consumedOffset: offset, fileSize: 0 };
+  }
+  const startOffset = size < offset ? 0 : offset;
+  if (size <= 0 || size <= startOffset) {
+    return { startOffset, consumedOffset: startOffset, fileSize: size };
+  }
+
+  let consumedOffset = startOffset;
+  let lineStartOffset = startOffset;
+  const carryChunks: Buffer[] = [];
+  const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+  const fd = openSync(file, 'r');
+  try {
+    let cursor = startOffset;
+    while (true) {
+      const bytesRead = readSync(fd, chunkBuf, 0, READ_CHUNK_BYTES, cursor);
+      if (bytesRead <= 0) break;
+      const chunkStart = cursor;
+      cursor += bytesRead;
+      const chunk = chunkBuf.subarray(0, bytesRead);
+      let pos = 0;
+      while (pos < bytesRead) {
+        const nl = chunk.indexOf(0x0a, pos);
+        if (nl < 0) {
+          carryChunks.push(Buffer.from(chunk.subarray(pos)));
+          break;
+        }
+        let rawLineBuf: Buffer;
+        if (carryChunks.length > 0) {
+          if (nl > pos) carryChunks.push(chunk.subarray(pos, nl));
+          rawLineBuf = Buffer.concat(carryChunks);
+          carryChunks.length = 0;
+        } else {
+          rawLineBuf = chunk.subarray(pos, nl);
+        }
+        if (rawLineBuf.length > 0 && rawLineBuf[rawLineBuf.length - 1] === 0x0d) {
+          rawLineBuf = rawLineBuf.subarray(0, rawLineBuf.length - 1);
+        }
+        const curLineStart = lineStartOffset;
+        const lineEndOffset = chunkStart + nl + 1;
+        const line = rawLineBuf.length > 0 ? rawLineBuf.toString('utf8') : '';
+        consumedOffset = lineEndOffset;
+        lineStartOffset = lineEndOffset;
+        pos = nl + 1;
+        if (onLine(line, curLineStart, lineEndOffset) === false) {
+          return { startOffset, consumedOffset, fileSize: Math.max(size, cursor) };
+        }
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return { startOffset, consumedOffset, fileSize: Math.max(size, consumedOffset) };
+}
+
+function tailMaxStepIndex(file: string): { size: number; maxStepIndex: number } {
+  let size = 0;
+  try {
+    size = statSync(file).size;
+  } catch {
+    return { size: 0, maxStepIndex: -1 };
+  }
+  if (size <= 0) return { size: 0, maxStepIndex: -1 };
+
+  let windowBytes = INITIAL_TAIL_BYTES;
+  let maxStepIndex = -1;
+  const fd = openSync(file, 'r');
+  try {
+    while (true) {
+      const start = Math.max(0, size - windowBytes);
+      const length = size - start;
+      const buf = Buffer.allocUnsafe(length);
+      const bytesRead = readSync(fd, buf, 0, length, start);
+      if (bytesRead <= 0) break;
+      let slice = buf.subarray(0, bytesRead);
+      if (start > 0) {
+        // 起始截断可能落在首行或 UTF-8 多字节字符中间：跳过首个换行后再解码，保证字节边界与结构完整性。
+        const firstNl = slice.indexOf(0x0a);
+        if (firstNl < 0) {
+          windowBytes *= 2;
+          continue;
+        }
+        slice = slice.subarray(firstNl + 1);
+      }
+      const rawLines = slice.toString('utf8').split(/\r?\n/);
+      for (const line of rawLines) {
+        const step = parseAntigravityTranscriptStep(line);
+        if (step && step.stepIndex > maxStepIndex) maxStepIndex = step.stepIndex;
+      }
+      if (maxStepIndex >= 0 || start === 0) break;
+      windowBytes *= 2;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return { size, maxStepIndex };
+}
+
+export interface TranscriptWatcherCallbacks {
+  sessionId: () => string;
+  cwd: string;
+  acpArgs: () => readonly string[];
+  env?: NodeJS.ProcessEnv;
+  /** 当前进程是否已带 `--dangerously-skip-permissions`（非跳过模式需检测权限挂起）。 */
+  skipPermissions: () => boolean;
+  /** ACP 侧当前是否已有活跃非转录回合（例如用户刚发新 prompt 或旧版自起帧已接管）。 */
+  isBusyOnAcp: () => boolean;
+  /** 是否仍有未结清后台工作（alive 或 pending）。 */
+  hasBackgroundPending: () => boolean;
+  /** ACP 已消费或已缓冲的子代理通知；只有这些 id 才允许越过游标，不能重复投影父回复。 */
+  isSubagentMessageConsumed?: (childId: string) => boolean;
+  onTaskCompletion: (task: AntigravityTaskCompletion) => void;
+  onSubagentMessage: (msg: AntigravitySubagentMessage) => void;
+  onOpenTurn: () => void;
+  onThinking: (text: string) => void;
+  onText: (text: string) => void;
+  onToolCall: (update: Record<string, unknown>, isUpdate: boolean) => void;
+  onTurnComplete: (summary: { contextUsed?: number; usage?: UsageInfo; tailText: string }) => void;
+  /** 非 yolo 模式下唤醒回合卡在工具确认/提问时，交由适配器发最小 continuation prompt 挂载交互流。 */
+  onInteractionStall: () => void;
+  /** ACP 回合末极窄竞态迟到落盘的后台任务启动步骤，用于反查绑定已晋升的命令行卡片。 */
+  onBackgroundTaskStarted?: (taskId: string) => void;
+}
+
+export interface TranscriptWatcherOptions {
+  pollMs?: number;
+  stallMs?: number;
+}
+
+export class AntigravityTranscriptWatcher {
+  private readonly pollMs: number;
+  private readonly stallMs: number;
+  private file: string | undefined;
+  private turnStartOffset = 0;
+  private watchOffset = 0;
+  private maxSeenStepIndex = -1;
+  private lastSubagentDispatches: AntigravitySubagentDispatchEvidence[] = [];
+  private timer: NodeJS.Timeout | undefined;
+  private projectingTurn = false;
+  private openedTools = new Map<number, string>();
+  private usageTotal: UsageBreakdown = { ...ZERO_BREAKDOWN };
+  private plannerCalls = 0;
+  private contextUsed: number | undefined;
+  private tailText = '';
+  private stalledPlanner:
+    | { step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>; since: number }
+    | undefined;
+
+  constructor(
+    private readonly cb: TranscriptWatcherCallbacks,
+    opts: TranscriptWatcherOptions = {},
+  ) {
+    this.pollMs = opts.pollMs ?? DEFAULT_TRANSCRIPT_POLL_MS;
+    this.stallMs = opts.stallMs ?? DEFAULT_INTERACTION_STALL_MS;
+  }
+
+  get isProjectingTurn(): boolean {
+    return this.projectingTurn;
+  }
+
+  /** 用户 prompt 起跑时记下文件起点，供回合末提取本轮转入后台的 `task-<n>`。 */
+  markPromptTurnStart(): void {
+    this.stopTimer();
+    this.resetTurnState();
+    const resolved = this.resolveFile();
+    this.file = resolved;
+    if (!resolved) {
+      this.turnStartOffset = 0;
+      this.watchOffset = 0;
+      this.maxSeenStepIndex = -1;
+      return;
+    }
+    const { size, maxStepIndex } = tailMaxStepIndex(resolved);
+    this.turnStartOffset = size;
+    this.watchOffset = size;
+    this.maxSeenStepIndex = maxStepIndex;
+  }
+
+  /**
+   * `session/prompt` 结束瞬间扫描本回合新增步骤：
+   *   1. 找出本轮处于 `RUNNING` 且尚未在本轮内完成的后台 `task-<n>`；
+   *   2. 把尾随游标停在最后一个非终局系统通知之前（若完成通知在极窄竞态窗内已落盘，
+   *      留给随后的 `startWatching()` 第一拍消费，绝不吞掉）。
+   */
+  turnEndSubagentDispatches(): readonly AntigravitySubagentDispatchEvidence[] {
+    return this.lastSubagentDispatches;
+  }
+
+  collectTurnEndRunningTaskIds(): string[] {
+    this.lastSubagentDispatches = [];
+    const resolved = this.resolveFile();
+    if (!resolved) return [];
+    this.file = resolved;
+
+    const events: Array<{
+      endOffset: number;
+      stepIndex: number;
+      runningTaskId: string | undefined;
+      completionTaskId: string | undefined;
+      isSystemNotify: boolean;
+      isSubagentNotify: boolean;
+    }> = [];
+    const steps: AntigravityTranscriptStep[] = [];
+    let lastPlannerIdx = -1;
+    let lastRunningIdx = -1;
+
+    const { startOffset, fileSize } = streamCompleteLines(
+      resolved,
+      this.turnStartOffset,
+      (line, _lineStart, lineEnd) => {
+        if (!line) return;
+        const step = parseAntigravityTranscriptStep(line);
+        if (step) steps.push(step);
+        const idx = events.length;
+        const runningTaskId =
+          step?.kind === 'generic' && step.status === 'RUNNING' ? step.backgroundTaskId : undefined;
+        const completionTaskId =
+          step?.kind === 'system' ? step.taskCompletion?.taskId : undefined;
+        const subagentPending = step?.kind === 'system' && step.subagentMessage !== undefined &&
+          !(this.cb.isSubagentMessageConsumed?.(step.subagentMessage.childId) ?? false);
+        const isSystemNotify =
+          step?.kind === 'system' && Boolean(step.taskCompletion || subagentPending);
+        if (step?.kind === 'planner') lastPlannerIdx = idx;
+        if (runningTaskId) lastRunningIdx = idx;
+        events.push({
+          endOffset: lineEnd,
+          stepIndex: step?.stepIndex ?? -1,
+          runningTaskId,
+          completionTaskId,
+          isSystemNotify,
+          isSubagentNotify: subagentPending,
+        });
+      },
+    );
+    this.lastSubagentDispatches = antigravitySubagentDispatchEvidence(steps);
+
+    if (events.length === 0) {
+      if (fileSize <= startOffset) {
+        const { size, maxStepIndex } = tailMaxStepIndex(resolved);
+        this.watchOffset = size;
+        if (maxStepIndex > this.maxSeenStepIndex) this.maxSeenStepIndex = maxStepIndex;
+      } else {
+        // 文件末尾仅存在尚未闭合换行的半行：游标停在起点等待完整行，避免吞掉首行。
+        this.watchOffset = startOffset;
+      }
+      return [];
+    }
+
+    const running = new Set<string>();
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i]!;
+      if (ev.runningTaskId) {
+        running.add(ev.runningTaskId);
+      } else if (ev.completionTaskId && i < lastPlannerIdx) {
+        // 只在本回合后续还有模型动作（该完成已在回合内消费）时从集合移除；
+        // 若它排在最后一个 RUNNING 之后且其后尚无已消费回合，则留给尾随器结算。
+        running.delete(ev.completionTaskId);
+      }
+    }
+
+    // 游标只推进到「尚未被 ACP 消费的 SYSTEM_MESSAGE」之前；其余步骤按完整行真实字节结尾推进并同步最大步号。
+    let safeOffset = startOffset;
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i]!;
+      // 子代理通知必须留给尾随器结算；即使父回复已落盘，迟到绑定也不能把通知跳过去。
+      const isTrailingCompletion = ev.isSubagentNotify ||
+        (i > lastRunningIdx && ev.isSystemNotify && i > lastPlannerIdx);
+      if (isTrailingCompletion) break;
+      safeOffset = ev.endOffset;
+      if (ev.stepIndex > this.maxSeenStepIndex) this.maxSeenStepIndex = ev.stepIndex;
+    }
+    this.watchOffset = safeOffset;
+    return [...running];
+  }
+
+  /** 存在未结清后台工作时启动尾随轮询（幂等）。 */
+  startWatching(): void {
+    if (this.timer) return;
+    if (!this.file) {
+      const resolved = this.resolveFile();
+      if (resolved) {
+        this.file = resolved;
+        if (this.watchOffset === 0 && this.maxSeenStepIndex < 0) {
+          const { size, maxStepIndex } = tailMaxStepIndex(resolved);
+          this.watchOffset = size;
+          this.maxSeenStepIndex = maxStepIndex;
+        }
+      }
+    }
+    this.scheduleNext();
+  }
+
+  stop(): void {
+    this.stopTimer();
+    this.resetTurnState();
+  }
+
+  /** 单步轮询（公开供单测确定性驱动）。 */
+  pollOnce(now = Date.now()): void {
+    if (this.cb.isBusyOnAcp()) return;
+    const resolved = this.file && existsSync(this.file) ? this.file : this.resolveFile();
+    if (!resolved) return;
+    if (this.file !== resolved) {
+      this.file = resolved;
+      this.watchOffset = 0;
+    }
+
+    const prevOffset = this.watchOffset;
+    const { startOffset, consumedOffset } = streamCompleteLines(
+      resolved,
+      prevOffset,
+      (line, _lineStart, lineEnd) => {
+        this.watchOffset = lineEnd;
+        if (!line) return true;
+        const step = parseAntigravityTranscriptStep(line);
+        if (!step) return true;
+        // 注意：并发工具结果可能乱序落盘（如 step 575 先写、step 571 后写），
+        // 已打开的合成工具步骤允许按 stepIndex 补齐，其余严格要求 > maxSeenStepIndex。
+        const isPendingToolResult =
+          step.kind === 'generic' && this.openedTools.has(step.stepIndex);
+        if (!isPendingToolResult && step.stepIndex <= this.maxSeenStepIndex) return true;
+        if (step.stepIndex > this.maxSeenStepIndex) this.maxSeenStepIndex = step.stepIndex;
+        this.consumeStep(step, now);
+        if (this.cb.isBusyOnAcp()) return false;
+        return true;
+      },
+    );
+    if (consumedOffset === startOffset && startOffset !== prevOffset) {
+      this.watchOffset = startOffset;
+    }
+    if (this.cb.isBusyOnAcp()) return;
+
+    if (this.stalledPlanner && now - this.stalledPlanner.since >= this.stallMs) {
+      // 非跳过权限模式下，唤醒后的工具调用长时间未落盘 GENERIC → 卡在确认/提问，
+      // 交由适配器发 continuation prompt 挂载真实交互流（此前未广播该步骤，无重复）。
+      this.stalledPlanner = undefined;
+      this.stopTimer();
+      this.cb.onInteractionStall();
+    }
+  }
+
+  private consumeStep(step: AntigravityTranscriptStep, now: number): void {
+    if (step.kind === 'system') {
+      if (step.taskCompletion) this.cb.onTaskCompletion(step.taskCompletion);
+      else if (step.subagentMessage) this.cb.onSubagentMessage(step.subagentMessage);
+      return;
+    }
+
+    if (step.kind === 'planner') {
+      if (this.stalledPlanner) {
+        this.emitPlannerStep(this.stalledPlanner.step);
+        this.stalledPlanner = undefined;
+      }
+      if (!this.cb.skipPermissions() && step.toolCalls.length > 0 && !this.projectingTurn) {
+        this.stalledPlanner = { step, since: now };
+        return;
+      }
+      this.emitPlannerStep(step);
+      return;
+    }
+
+    // GENERIC 到来证明上一条挂起观测的 PLANNER_RESPONSE 已获准执行。
+    if (this.stalledPlanner) {
+      this.emitPlannerStep(this.stalledPlanner.step);
+      this.stalledPlanner = undefined;
+    }
+    this.emitGenericStep(step);
+  }
+
+  private ensureTurnOpen(): void {
+    if (this.projectingTurn) return;
+    this.projectingTurn = true;
+    this.cb.onOpenTurn();
+  }
+
+  private emitPlannerStep(step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>): void {
+    this.ensureTurnOpen();
+    if (
+      step.inputTokens !== undefined ||
+      step.cacheReadTokens !== undefined ||
+      step.outputTokens !== undefined
+    ) {
+      const breakdown = acpCumulativeBreakdown({
+        usage: {
+          inputTokens: step.inputTokens ?? 0,
+          cachedReadTokens: step.cacheReadTokens ?? 0,
+          outputTokens: step.outputTokens ?? 0,
+        },
+      });
+      if (breakdown) {
+        this.usageTotal = addBreakdown(this.usageTotal, breakdown);
+        this.plannerCalls += 1;
+        const ctx = (step.inputTokens ?? 0) + (step.cacheReadTokens ?? 0);
+        if (ctx > 0) this.contextUsed = Math.round(ctx);
+      }
+    }
+    if (step.thinking) this.cb.onThinking(step.thinking);
+    for (const call of step.toolCalls) {
+      const update = buildTranscriptToolCallUpdate(call, this.cb.cwd);
+      const id = str(update.toolCallId)!;
+      this.openedTools.set(call.resultStepIndex, id);
+      this.cb.onToolCall(update, false);
+    }
+    if (step.content) {
+      this.tailText = (this.tailText + step.content).slice(-2048);
+      this.cb.onText(step.content);
+    }
+    if (step.toolCalls.length === 0) {
+      const usage =
+        this.plannerCalls > 0
+          ? usageFromBreakdown(this.usageTotal, { apiCalls: this.plannerCalls })
+          : undefined;
+      const summary = {
+        ...(this.contextUsed === undefined ? {} : { contextUsed: this.contextUsed }),
+        ...(usage === undefined ? {} : { usage }),
+        tailText: this.tailText,
+      };
+      this.resetTurnState();
+      this.cb.onTurnComplete(summary);
+    }
+  }
+
+  private emitGenericStep(step: Extract<AntigravityTranscriptStep, { kind: 'generic' }>): void {
+    const toolCallId = this.openedTools.get(step.stepIndex);
+    if (!toolCallId) {
+      if (step.status === 'RUNNING' && step.backgroundTaskId) {
+        this.cb.onBackgroundTaskStarted?.(step.backgroundTaskId);
+      }
+      return;
+    }
+    this.ensureTurnOpen();
+    if (step.status === 'RUNNING') {
+      const text = step.content;
+      this.cb.onToolCall(
+        {
+          toolCallId,
+          status: 'in_progress',
+          ...(text
+            ? { content: [{ type: 'content', content: { type: 'text', text } }] }
+            : {}),
+        },
+        true,
+      );
+      return;
+    }
+    this.openedTools.delete(step.stepIndex);
+    const failed = step.status === 'ERROR' || step.status === 'INVALID';
+    const text = step.content ?? step.error;
+    this.cb.onToolCall(
+      {
+        toolCallId,
+        status: failed ? 'failed' : 'completed',
+        ...(text
+          ? { content: [{ type: 'content', content: { type: 'text', text } }] }
+          : {}),
+      },
+      true,
+    );
+  }
+
+  private resolveFile(): string | undefined {
+    return resolveAntigravityTranscriptFile(
+      this.cb.sessionId(),
+      this.cb.acpArgs(),
+      this.cb.env,
+    );
+  }
+
+  private scheduleNext(): void {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.pollOnce();
+      if (this.projectingTurn || this.stalledPlanner || this.cb.hasBackgroundPending()) {
+        this.scheduleNext();
+      }
+    }, this.pollMs);
+    this.timer.unref?.();
+  }
+
+  private stopTimer(): void {
+    if (!this.timer) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  private resetTurnState(): void {
+    this.projectingTurn = false;
+    this.lastSubagentDispatches = [];
+    this.openedTools.clear();
+    this.usageTotal = { ...ZERO_BREAKDOWN };
+    this.plannerCalls = 0;
+    this.contextUsed = undefined;
+    this.tailText = '';
+    this.stalledPlanner = undefined;
+  }
+}

@@ -73,6 +73,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 同 nonce 去重保证不会重复投递。调用方按 payload 体积显式传入缩放后的
   // 超时（sendTimeoutMs：附件 + **文本**，长文同样计入），本值只兜底无载荷调用。
   'session.send': 15_000,
+  'session.resumeInterrupted': 15_000,
   // 删除会话会级联清理定时任务/赛马/消息文件，给足磁盘与引擎清理时间。
   'session.delete': 120_000,
   // 技能提案保存要写 SKILL.md、登记注册表并逐目标投影（多次磁盘 IO + 目录复制）；

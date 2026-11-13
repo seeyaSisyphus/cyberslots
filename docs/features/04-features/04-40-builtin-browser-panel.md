@@ -445,14 +445,16 @@ SGVsbG8gd29ybGQ…
 
 ## 内置浏览器页签视觉重塑与激活态优雅反圆角（2026-11-10）
 
+> **2026-11-13 演进**：本次引入的「顶部 2px 品牌金圆角高光微边框」已废除，激活信号改中性浮起阴影（见下节「页签中性浮起收口」）；8px 底部外反圆角、细分割线、关闭按钮渐进显隐三组形态沿用至今。
+
 **背景与判据（功能设计遗漏补齐 / UI 视觉体验收口）**：用户附对比截图反馈「内置浏览器页签，当前激活的页签太不明显了，可以参考图二chrome的设计，但要做的比chrome更美观优雅」。排查确认属功能设计遗漏与桌面端 UI 规范收口：此前页签在浅色/白模式下，底槽 `--tabstrip-bg` 与激活页签/工具栏 `--bar-bg` 亮度差不足 3%，激活页签缺乏物理实体感与凸起层次；激活页签底部为生硬 90° 直角拼接，缺乏现代顶级浏览器的一体化生长感；未激活页签紧挨排列、缺失垂直分割线，关闭按钮全部常驻显现导致多标签时视觉杂乱。
 
 **落地实现**：
 
 - **Chrome 经典外反圆角与实体卡片形态（`src/renderer/popup.html`）**：
   - 激活页签底部左右两侧采用 8px 平滑外反圆角（Inverted fillet / Concave curves，基于 `radial-gradient` 纯数学羽化切角与下方的工具栏无缝相融）；
-  - 顶部施加 2px 品牌金圆角高光微边框（`border-top: 2px solid var(--tab-active-top)`），在 Light/White 纯净象牙白或 Dark 沉稳黑金卡片背景上凸显，字重升维 550，激活态一眼即辨；
-  - 调优三大主题明度阶梯：Light 模式底槽压深为 `#ece6d8`，激活页签与工具栏提升为象牙白 `#fffdfa`（明度对比由 1.05:1 飞跃至 1.35:1）；Dark 模式增强深灰金实体质感与微阴影；White 模式搭配纯白卡片与冷灰底槽。
+  - 活动页签由主题化 `box-shadow: var(--tab-active-shadow)` 承担浮起：轻投影 + 1px 极低透明度中性环 + `inset 0 1px 0` 顶部内高光（`dark` / `light` / `white` 各一组），字重 600；历史实现曾用 2px 品牌金通栏顶边（`border-top: 2px solid var(--tab-active-top)`），已于 2026-11-13 废除（圆角处被削成尖角，且与相邻会话胶囊撞色）；
+  - 调优三大主题明度阶梯（当前值）：Light 模式底槽 `#e7e0cf`、激活页签与工具栏象牙白 `#fffdfa`；White 模式纯白卡片 `#ffffff` 配冷灰底槽 `#e4e8ee`；Dark 模式底槽 `#0d0c0b` 配深灰金卡片 `#1c1b18`。底槽与卡片的明度层差是激活态的主动信号。
 - **未激活细分割线与悬停圆角胶囊（`src/renderer/popup.html`）**：
   - 未激活页签之间增设 14px 细微竖直分割线（`var(--tab-divider)`）；
   - 纯 CSS `:has()` 响应选择器驱动：当前页签激活、紧邻页签激活、或鼠标悬停时，相邻分割线平滑自动隐退；悬停未激活页签时浮现实体圆角胶囊底色（`var(--tab-hover)`）。
@@ -460,7 +462,18 @@ SGVsbG8gd29ybGQ…
   - 未激活页签关闭按钮默认低调弱化（`opacity: 0.35`），悬停页签时渐显；激活页签关闭按钮常驻清晰（`opacity: 0.7`）；
   - 悬停关闭按钮触发浅红背景与微缩放（`scale(1.08)`）；新建按钮紧随其后且保持合适边距。
 - **内嵌面板与弹出窗口双端一致对齐（`src/renderer/src/components/WebBrowserPanel.tsx`）**：
-  - 桌面主窗口右侧 Dock 内嵌浏览器页签同步增加顶部金色微高光（`border-t-2 border-accent`）、高光卡片背景与柔和微阴影，关闭按钮激活态常驻清晰（`opacity-50 hover:opacity-100`），双端体验完全统一。
+  - 桌面主窗口右侧 Dock 内嵌浏览器页签保持同一套中性浮起语言：活动态为 `rounded-lg` 悬浮胶囊 + 中性三段阴影（含 `dark:` 变体）+ 字重 `font-semibold`，非活动态 `hover:bg-bg/50` 胶囊；2026-11-10 曾用顶部金色微高光（`border-t-2 border-accent`），已于 2026-11-13 废除，关闭按钮激活态常驻清晰（`opacity-50 hover:opacity-100`）不变。
 
-**验证**：Headless Chrome 实测多主题渲染截图生成 `tabs-preview2.png`，核对 Light / Dark / White 三大主题及首个激活、中间激活、单标签多场景反圆角平滑无缝且高光清晰；`npx tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-web.tsbuildinfo` 0 错误；`npx vitest run src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx src/renderer/src/components/WebBrowserPanel.airspace.test.tsx` 定向 13 例全绿；`node scripts/scope-guard.mjs` 检查通过；按契约 417 **未跑全量**。**待用户实测**：打开内置浏览器（弹出独立窗口或内嵌面板），打开多个标签，核对当前激活页签是否呈现纯白/暗金实体凸起卡片、两端平滑反圆角与顶边金色微光；未激活标签之间是否呈现细分割线与悬停圆角胶囊。
+**验证**：Headless Chrome 实测多主题渲染截图生成 `tabs-preview2.png`，核对 Light / Dark / White 三大主题及首个激活、中间激活、单标签多场景反圆角平滑无缝且高光清晰；`npx tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-web.tsbuildinfo` 0 错误；`npx vitest run src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx src/renderer/src/components/WebBrowserPanel.airspace.test.tsx` 定向 13 例全绿；`node scripts/scope-guard.mjs` 检查通过；按契约 417 **未跑全量**。**待用户实测**：打开内置浏览器（弹出独立窗口或内嵌面板），打开多个标签，核对当前激活页签是否呈现纯白/暗金实体凸起卡片、两端平滑反圆角（顶边金色微光已于 2026-11-13 改为中性浮起，见下节）；未激活标签之间是否呈现细分割线与悬停圆角胶囊。
+
+## 内置浏览器页签中性浮起收口（废除 2px 品牌金顶边，2026-11-13）
+
+**背景与判据（视觉设计收口 / 功能设计遗漏）**：用户附内置浏览器顶栏实拍截图反馈「内置浏览器页签顶部那个黄金色太丑了，怎么设计，能让页签即像chrome一样自然明显，但别现在这样突兀」。给出两条路线（**A** 纯正 Chrome Refresh 中性浮起；**B** 保留居中微短线做品牌点缀）后，用户选定 **A**。判据：2026-11-10 版把激活信号只规划在「2px 品牌金通栏顶边」一条通道上，漏了两条约束 —— ① 页签只有顶部 8px 圆角、无左右边框，单边 `border-top` 在拐角被 CSS 削成两头尖的「弯眉」，边缘生硬；② Light/White 下高饱和深金 `#96721f` 压在白 / 象牙白卡片最顶边，视线被钉在顶边而非卡片本体，并与紧邻 `.session-pill` 会话胶囊的品牌金撞色。属**功能设计遗漏**（激活态只规划了「上色提亮」，未规划圆角几何与品牌色独占面），收口为「物理层差 + 中性轮廓」的中性信号，品牌色退回点缀位。
+
+**落地实现**：
+- **弹出窗（`src/renderer/popup.html`）**：`dark` / `light` / `white` 三主题删除 `--tab-active-top`；`.tab` 去掉为对齐预留的 `border-top: 2px solid transparent`；`.tab.active` 去掉金顶边，改 `box-shadow: var(--tab-active-shadow)` —— 三套主题各自给出「轻投影 + 1px 极低透明度中性环 + `inset 0 1px 0` 顶部内高光」（`dark` 用 `rgba(255,255,255,0.08)` 玻璃高光，`light` 用暖棕 `rgba(55,53,47,0.06)` 细环 + `rgba(55,53,47,0.08)` 轻投影，`white` 用冷灰 `rgba(0,0,0,0.06)` 细环）；活动页签字重 550 → 600；`--tabstrip-bg` 压深一档（`light` `#ece6d8` → `#e7e0cf`、`white` `#edf0f4` → `#e4e8ee`，`dark` 保持 `#0d0c0b`），由底槽与卡片明度层差承担「浮起」。
+- **内嵌面板（`src/renderer/src/components/WebBrowserPanel.tsx`）**：活动页签去掉 `border-t-2 border-accent`、非活动页签去掉 `border-t-2 border-transparent`；`rounded-t-lg py-1.5` → `rounded-lg py-1`（与工具栏同侧收角的悬浮胶囊），活动态换同款中性三段阴影（含 `dark:` 变体），条带 `pb-0.5` → `pb-1` 补齐悬浮卡与工具条的呼吸；非活动态统一 `hover:bg-bg/50` 胶囊，配色收敛到中性层级。
+- **原样保留**：8px 底部外反圆角与工具栏同色一体的物理形态、未激活页签 14px 细分割线及 `:has()` 隐退、关闭按钮渐进显隐、36px 页签条 + 38px 工具栏几何与 WCO 双侧让位公式（`wcoSafeArea.test.ts` 继续钉住）。
+
+**验证**：`npm run typecheck`（node / web / mobile / tests 四配置 + `hooks-guard` / `airspace-guard` / `ui-guard` / `arch-budget` 等静态守卫）全绿；定向 `npx vitest run src/renderer/src/styles/wcoSafeArea.test.ts src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/main/webbrowser/popupPlacement.test.ts` → **4 文件 / 152 例全绿**（`#tabs` 双侧让位公式、弹窗聚焦与 airspace 上报均未受影响）；`node scripts/scope-guard.mjs --check --scope .dev/scope-browser-tab.json` 通过（本任务仅两文件）；按契约 417 **未跑全量**。**待用户实测**：弹出窗与内嵌面板各开 ≥2 个页签，切纯白 / 米色 / 暗色三主题 —— 金色顶边应消失，活动页签以中性卡片浮起、底部与工具栏无缝一体，左侧会话胶囊不再被同色金顶边抢视线；未激活页签的细分割线与悬停胶囊照旧。
 

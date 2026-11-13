@@ -61,17 +61,42 @@ describe('subagentViewOf', () => {
   it('进行中 + conversation_id：agentType 与 ids 都在', () => {
     expect(
       subagentViewOf({ type_name: 'builder' }, { rawOutput: { conversation_id: 'conv-9' } }, 'in_progress'),
-    ).toEqual({ agentType: 'builder', ids: ['conv-9'] });
+    ).toEqual({ agentType: 'builder', ids: ['conv-9'], transcriptIds: ['conv-9'] });
   });
 
-  it('pending 同样带 ids；completed 不带（终态不再订阅）', () => {
+  it('pending 同样带 ids；completed 不带 ids 但保留 transcriptIds（终态不再订阅）', () => {
     expect(subagentViewOf({ role: 'reviewer' }, { rawOutput: { conversationId: 'c2' } }, 'pending')).toEqual({
       agentType: 'reviewer',
       ids: ['c2'],
+      transcriptIds: ['c2'],
     });
     expect(subagentViewOf({ role: 'reviewer' }, { rawOutput: { conversationId: 'c2' } }, 'completed')).toEqual({
       agentType: 'reviewer',
+      transcriptIds: ['c2'],
     });
+  });
+
+  it('真实 agy 回执正文也能提取 conversationId（不只是 rawOutput 对象）', () => {
+    const id = 'b411d8e7-3b91-4cf0-a7ff-e0eb31dac841';
+    const update = {
+      content: [{
+        type: 'content',
+        content: { type: 'text', text: `Created the following subagent:\n{\n  "conversationId": "${id}"\n}` },
+      }],
+    };
+    expect(subagentViewOf({ Role: 'Track 1 Auditor' }, update, 'completed')).toEqual({
+      agentType: 'Track 1 Auditor',
+      transcriptIds: [id],
+    });
+  });
+
+  it('detached 回执只保留历史寻址，不给双端暴露不可实现的取消 id', () => {
+    const id = 'b411d8e7-3b91-4cf0-a7ff-e0eb31dac841';
+    expect(subagentViewOf(
+      { Prompt: 'audit', Role: 'Auditor', TypeName: 'code-auditor' },
+      { rawOutput: { conversationId: id } },
+      'in_progress',
+    )).toEqual({ agentType: 'Auditor', ids: [], transcriptIds: [id] });
   });
 
   it('三键名都认（subagent_type / type_name / role）；都没有返回 undefined', () => {
@@ -132,7 +157,32 @@ describe('elicitationAnswersOf', () => {
       title: 't',
       fields: [field('pick', { options: [{ optionId: 'a', name: 'A', kind: 'allow_once' }] })],
     };
-    const answers = elicitationAnswersOf({ id: 'e4', form: skipForm }, () => ({ selected: ['a'] }));
-    expect(answers.pick).toBe('a');
+    const answers = elicitationAnswersOf({ id: 'e4', form: skipForm }, () => ({ selected: ['skip'] }));
+    expect(answers.pick).toBe('skip');
+  });
+
+  it('★ multiSelect 附带自由文本 note 时并入数组并原文保留，不被丢弃', () => {
+    const multiForm: ElicitationForm = {
+      title: 't',
+      fields: [
+        field('tags', {
+          multiSelect: true,
+          options: [
+            { optionId: 'a', name: 'A', kind: 'allow_once' },
+            { optionId: 'b', name: 'B', kind: 'allow_once' },
+          ],
+        }),
+      ],
+    };
+    const answers = elicitationAnswersOf({ id: 'e5', form: multiForm }, () => ({
+      selected: ['a'],
+      custom: '  extra tag  ',
+    }));
+    expect(answers.tags).toEqual(['a', '  extra tag  ']);
+    const onlyCustom = elicitationAnswersOf({ id: 'e6', form: multiForm }, () => ({
+      selected: [],
+      custom: 'custom-only',
+    }));
+    expect(onlyCustom.tags).toEqual(['custom-only']);
   });
 });

@@ -98,6 +98,8 @@ const EVIDENCE_EXTRA_FILES: Partial<Record<ParityEngine, readonly string[]>> = {
   antigravity: [
     'src/main/engine/antigravity/antigravityAcp.ts',
     'src/main/engine/antigravity/antigravityToolViews.ts',
+    'src/main/engine/antigravity/antigravityToolPatch.ts',
+    'src/main/engine/antigravity/antigravityElicitation.ts',
   ],
 };
 
@@ -170,7 +172,10 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(ENGINE_CAPABILITIES.antigravity.subagentCards.state).toBe('native');
     expect(stripComments(readSrc('antigravity'))).toMatch(/kind === 'task'/);
     expect(EMIT_EVIDENCE.subagentCards!.test('toolKind: kind,\n  status,')).toBe(false);
-    const withoutCard = readSrc('antigravity').replace("kind === 'task' ? this.subagentView(rawInput, update, status) : undefined", 'undefined');
+    const withoutCard = readSrc('antigravity').replace(
+      "const subagent = kind === 'task' ? input.subagentOf?.(rawInput, update, status) : undefined;\n  const extraSubagent = kind === 'task' ? input.extraContent?.subagent : undefined;",
+      'const subagent = undefined;\n  const extraSubagent = undefined;',
+    );
     expect(EMIT_EVIDENCE.subagentCards!.test(stripComments(withoutCard))).toBe(false);
     // subagentCardFields（字段级细化）：dsh 产卡且**如实标注缺席字段** —— 走统一捕获器
     // 拿任务书、对 mode='unknown' 的子代理标 detached、结算后读子会话补模型/过程/用量

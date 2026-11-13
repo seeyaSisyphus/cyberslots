@@ -7,6 +7,7 @@
     "usage.update",
     "turn.started",
     "commands.update",
+    "session.meta",
     "thinking.delta",
     "turn.ended"
   ],
@@ -18,6 +19,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -49,6 +52,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -97,6 +102,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -128,6 +135,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -161,22 +170,38 @@
       "type": "commands.update"
     },
     {
-      "count": 22,
-      "type": "commands.update"
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
     },
     {
       "count": 22,
       "type": "commands.update"
     },
     {
-      "text": "<text:length=45>",
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "patch": {
+        "title": "<text:length=20>"
+      },
+      "type": "session.meta"
+    },
+    {
+      "text": "<text:length=451>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "size": 0,
+      "size": 1048576,
       "type": "usage.update",
-      "used": 14110
+      "used": 14221
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 14221
     },
     {
       "backgroundPending": false,
@@ -190,14 +215,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 14110,
-            "outputTokens": 147
+            "inputTokens": 14043,
+            "outputTokens": 178
           }
         ],
-        "contextUsed": 14110,
-        "inputTokens": 14110,
-        "outputTokens": 147,
-        "totalTokens": 14257
+        "contextMax": 1048576,
+        "contextUsed": 14221,
+        "inputTokens": 14043,
+        "outputTokens": 178,
+        "totalTokens": 14221
       }
     },
     {
@@ -209,7 +235,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=45>",
+      "text": "<text:length=451>",
       "turnId": 1
     },
     {
@@ -226,14 +252,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 14110,
-            "outputTokens": 147
+            "inputTokens": 14043,
+            "outputTokens": 178
           }
         ],
-        "contextUsed": 14110,
-        "inputTokens": 14110,
-        "outputTokens": 147,
-        "totalTokens": 14257
+        "contextMax": 1048576,
+        "contextUsed": 14221,
+        "inputTokens": 14043,
+        "outputTokens": 178,
+        "totalTokens": 14221
       }
     }
   ],
@@ -241,7 +268,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=45>",
+      "text": "<text:length=451>",
       "turnId": 1
     },
     {
@@ -323,30 +350,39 @@
         "params": {
           "sessionId": "<uuid>"
         }
+      },
+      {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "method": "session/close",
+        "params": {
+          "sessionId": "<uuid>"
+        }
       }
     ],
     "recorded": {
       "channels": {
-        "proc:in": 12,
-        "proc:out": 6
+        "proc:in": 16,
+        "proc:out": 7
       },
       "in": {
-        "result": 5,
-        "session/update": 7
+        "result": 6,
+        "session/update": 10
       },
       "out": {
         "initialize": 1,
         "session/cancel": 1,
+        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 18
+      "total": 23
     },
     "replayed": {
-      "frames": 12,
-      "inbound": 6,
+      "frames": 16,
+      "inbound": 7,
       "unmatched": []
     }
   }

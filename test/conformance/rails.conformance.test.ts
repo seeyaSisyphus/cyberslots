@@ -36,6 +36,7 @@ const MOBILE_RAIL_FILES = [
   'mobile/src/components/ContextOverflowPill.tsx',
   'mobile/src/components/CronRail.tsx',
   'mobile/src/components/GoalStatusPill.tsx',
+  'mobile/src/components/InterruptedResumePill.tsx',
   'mobile/src/components/LiveScreenPill.tsx',
   'mobile/src/components/PlanWidget.tsx',
   'mobile/src/components/RaceStatusPill.tsx',
@@ -224,6 +225,7 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
       'shadow',
       'ctx',
       'changes',
+      'interrupted',
     ]);
   });
 

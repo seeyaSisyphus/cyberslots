@@ -168,6 +168,33 @@ describe('AcpHandshake · openSession', () => {
     expect(calls.map((call) => call.method)).toEqual([ACP_METHOD.sessionLoad, ACP_METHOD.sessionNew]);
   });
 
+  it('原生 resume 优先且不回放；失败时先回退 load，再按原规则降级', async () => {
+    const { channel, calls } = fakeChannel((method) => {
+      if (method === ACP_METHOD.sessionResume) throw new Error('resume rejected');
+      if (method === ACP_METHOD.sessionLoad) return { sessionId: 'loaded' };
+      return { sessionId: 'fresh' };
+    });
+    const session = await acpOpenSession<{ sessionId: string }>(channel, {
+      params: { cwd: '/tmp/ws', mcpServers: [] },
+      resumeSessionId: 'old',
+      preferNativeResume: true,
+      shouldFallback: () => true,
+    });
+    expect(session.sessionId).toBe('loaded');
+    expect(calls.map((call) => call.method)).toEqual([ACP_METHOD.sessionResume, ACP_METHOD.sessionLoad]);
+  });
+
+  it('原生 resume 成功时不得再发 load/new', async () => {
+    const { channel, calls } = fakeChannel(() => ({ sessionId: 'resumed' }));
+    const session = await acpOpenSession<{ sessionId: string }>(channel, {
+      params: { cwd: '/tmp/ws', mcpServers: [] },
+      resumeSessionId: 'old',
+      preferNativeResume: true,
+    });
+    expect(session.sessionId).toBe('resumed');
+    expect(calls.map((call) => call.method)).toEqual([ACP_METHOD.sessionResume]);
+  });
+
   it('shouldFallback 拒绝时不新建、原样抛出', async () => {
     const { channel, calls } = fakeChannel((method) => {
       if (method === ACP_METHOD.sessionLoad) throw new Error('auth required');

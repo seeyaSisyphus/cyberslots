@@ -2,10 +2,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 
+import { compatAudit } from '../compatAudit';
+import { QuestionRegistry } from '../lifecycle/questionRegistry';
+import { TurnWatchdog } from '../turnWatchdog';
 import type { AntigravityAdapterOptions } from './AntigravityAdapter';
 import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from './fixtures/fakeAgent';
 
@@ -18,13 +21,14 @@ afterEach(async () => {
 type HarnessOptions = AntigravityHarnessOptions & Partial<AntigravityAdapterOptions>;
 
 function harness(options: HarnessOptions) {
-  const { promptHandler, responseHandler, loadError, replayOnLoad, omitMode, adapter, ...adapterOptions } = options;
+  const { promptHandler, responseHandler, loadError, replayOnLoad, omitMode, usageOnConfigChange, adapter, ...adapterOptions } = options;
   const h = createAntigravityHarness({
     promptHandler,
     responseHandler,
     loadError,
     replayOnLoad,
     omitMode,
+    usageOnConfigChange,
     adapter: { ...adapterOptions, ...adapter },
   });
   cleanups.push(h.cleanup);
@@ -33,6 +37,8 @@ function harness(options: HarnessOptions) {
 
 const of = <T extends EngineEvent['type']>(events: EngineEvent[], type: T) =>
   events.filter((event): event is Extract<EngineEvent, { type: T }> => event.type === type);
+
+
 
 describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
   it('start/prompt：模型/模式/命令/文本/工具/逐回合用量完整投影', async () => {
@@ -57,6 +63,74 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'tool.upsert').at(-1)).toMatchObject({ toolCallId: 'call-1', toolKind: 'execute', status: 'completed', content: { command: 'echo ok', exitCode: 0 } });
     expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'end_turn', usage: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 7, totalTokens: 127, contextUsed: 100 } });
   });
+
+  it('★ 回合收尾事件顺序：usage.update → error → turn.ended → session.status(idle)，且 idle 后无帧', async () => {
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PARTIAL' } });
+        result(message.id, { stopReason: 'max_tokens', usage: { inputTokens: 100, outputTokens: 7, totalTokens: 107 } });
+      `,
+    });
+    await expect(h.adapter.start()).resolves.toEqual({ engineSessionId: 'session-new' });
+    await h.adapter.commandsReady;
+    await h.adapter.prompt('hello');
+
+    const types = h.events.map((event) => event.type);
+    const idx = (type: EngineEvent['type']): number => types.lastIndexOf(type);
+    // 顺序是编排契约：先用量广播（窗口环/手机胶囊），再错误卡，再回合终态，最后 idle。
+    expect(idx('error'), 'max_tokens 必须产出 error 事件').toBeGreaterThan(-1);
+    expect(idx('usage.update')).toBeGreaterThan(-1);
+    expect(idx('usage.update')).toBeLessThan(idx('error'));
+    expect(idx('error')).toBeLessThan(idx('turn.ended'));
+    expect(idx('turn.ended')).toBeLessThan(idx('session.status'));
+    expect(h.events.filter((event) => event.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+    // idle 之后不得再有任何事件（终态之后再发帧 = 渲染层会二次收尾）。
+    const idleAt = types.lastIndexOf('session.status');
+    expect(h.events.slice(idleAt + 1)).toEqual([]);
+    expect(h.events[idleAt]).toMatchObject({ type: 'session.status', status: 'idle' });
+  });
+
+  /** 各 stopReason 的期望终态：一条 turn.ended、一条 idle（且 idle 是最后一帧）。 */
+  const STOP_TABLE = [
+    { raw: 'end_turn', expected: 'end_turn', expectError: false },
+    { raw: 'cancelled', expected: 'cancelled', expectError: false },
+    { raw: 'max_tokens', expected: 'error', expectError: true },
+    { raw: 'max_turn_requests', expected: 'error', expectError: true },
+    { raw: 'refusal', expected: 'error', expectError: true },
+    { raw: 'some_future_reason', expected: 'error', expectError: true },
+  ] as const;
+
+  for (const row of STOP_TABLE) {
+    it(`★ 生命周期表：stopReason=${row.raw} → 唯一 turn.ended(${row.expected}) + 唯一 idle 收尾`, async () => {
+      const h = harness({
+        promptHandler: `
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PARTIAL' } });
+          result(message.id, { stopReason: '${row.raw}', usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
+        `,
+      });
+      await expect(h.adapter.start()).resolves.toEqual({ engineSessionId: 'session-new' });
+      await h.adapter.commandsReady;
+      await h.adapter.prompt('hello');
+
+      // 只看**本回合**（start 期间也会发一次 idle，不属于回合收尾）。
+      const turnStart = h.events.map((event) => event.type).lastIndexOf('turn.started');
+      expect(turnStart, 'prompt 必须开一个回合').toBeGreaterThan(-1);
+      const turnEvents = h.events.slice(turnStart);
+      const ended = turnEvents.filter((event) => event.type === 'turn.ended');
+      expect(ended, '每个回合必须恰好一条 turn.ended').toHaveLength(1);
+      expect(ended[0]!.stopReason).toBe(row.expected);
+      const errors = turnEvents.filter((event) => event.type === 'error');
+      expect(errors.length, row.expectError ? '该 stopReason 必须有 error 帧' : '该 stopReason 不得有 error 帧').toBe(
+        row.expectError ? 1 : 0,
+      );
+      const idle = turnEvents.filter((event) => event.type === 'session.status' && event.status === 'idle');
+      expect(idle, '回合收尾必须恰好一条 idle').toHaveLength(1);
+      expect(turnEvents.at(-1), 'idle 必须是回合最后一帧').toMatchObject({ type: 'session.status', status: 'idle' });
+      // 终态之后不得再有任何帧（二次收尾）。
+      const idleAt = turnEvents.findIndex((event) => event.type === 'session.status' && event.status === 'idle');
+      expect(turnEvents.slice(idleAt + 1)).toEqual([]);
+    });
+  }
 
   it('普通 execute 的标题含 subagent 不升级 task，ACP 两路同文输出只落一份', async () => {
     const command = 'cd /home/user/ai-agent/cyberslots && grep -rln "subagent" src/main/engine/kimi* | head -30';
@@ -179,6 +253,41 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'fast', note: '  keep spacing  ' } });
   });
 
+  it('elicitation：multiSelect 多选卡与数组答案回包', async () => {
+    const h = harness({
+      promptHandler: `
+        const schema = {
+          type: 'object',
+          title: 'Capabilities',
+          properties: {
+            tags: {
+              type: 'array',
+              title: 'Tags',
+              items: { type: 'string', enum: ['fast', 'safe'] }
+            }
+          },
+          required: ['tags']
+        };
+        send({ jsonrpc: '2.0', id: 88, method: 'elicitation/create', params: { sessionId: state.sessionId, mode: 'form', message: 'Choose capabilities', requestedSchema: schema } });
+      `,
+      responseHandler: `
+        if (message.id === 88 && message.result) {
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('ask multi');
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    expect(of(h.events, 'permission.request')[0]).toMatchObject({ requestId: 'elicitation-1:0', isQuestion: true, multiSelect: true });
+    h.adapter.answerPermission('elicitation-1:0', ['fast', 'safe']);
+    await turn;
+    expect(of(h.events, 'permission.resolved')[0]?.optionId).toEqual(['fast', 'safe']);
+    const response = h.requests().find((message) => message.id === 88 && message.result);
+    expect(response?.result).toMatchObject({ action: 'accept', content: { tags: ['fast', 'safe'] } });
+  });
+
   it('elicitation：已收卡旧题的迟到作答幂等丢弃，不落到当前题', async () => {
     const h = harness({
       promptHandler: `
@@ -292,6 +401,21 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'models.update').at(-1)?.current).toBe('gemini-3.8-flash');
   });
 
+  it('agy 1.5.8：切模型与思考档后接收最新上下文水位和费用', async () => {
+    const h = harness({
+      usageOnConfigChange: { used: 22222, size: 1048576, cost: { amount: 0.0123, currency: 'USD' } },
+      promptHandler: `
+        update({ sessionUpdate: 'usage_update', ...usageOnConfigChange });
+        result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 105 } });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.setModel('gemini-3.8-flash-low');
+    await h.adapter.prompt('check', undefined, 'high');
+    expect(of(h.events, 'usage.update').find((event) => event.used === 22222)).toMatchObject({ size: 1048576, costUsd: 0.0123 });
+    expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({ contextUsed: 22222, contextMax: 1048576 });
+  });
+
   it('setMode/setPlanMode：权限与 Plan 两轴正交，退出 Plan 恢复权限档', async () => {
     const h = harness({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
     await h.adapter.start();
@@ -339,6 +463,21 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     h.adapter.answerPermission('call-permission', 'allow');
     await turn;
     expect(of(h.events, 'permission.resolved')).toHaveLength(1);
+  });
+
+  it('原生 resume/close 按能力位执行，dispose 先关闭 ACP 会话再释放进程', async () => {
+    const h = harness({
+      resumeSessionId: 'resume-id',
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('continue');
+    await h.adapter.dispose();
+    const methods = h.requests().map((request) => request.method);
+    expect(methods).toContain('session/resume');
+    expect(methods).toContain('session/close');
+    expect(methods).not.toContain('session/load');
+    expect(methods.indexOf('session/resume')).toBeLessThan(methods.lastIndexOf('session/close'));
   });
 
   it('初次 resume 的历史回放不重复上屏', async () => {
@@ -510,6 +649,44 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(ended[1]?.usage).toMatchObject({ inputTokens: 1600, cachedInputTokens: 130, outputTokens: 160, apiCalls: 3, apiCallsEstimated: true, contextUsed: 1600 });
   });
 
+  it('usage：agy 1.5.8 的 usage_update 优先于累计 inputTokens，并按回合重置回退', async () => {
+    const h = harness({
+      promptHandler: `
+        if (promptCount === 1) {
+          update({ sessionUpdate: 'usage_update', used: 14039, size: 1048576 });
+          result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 14036, outputTokens: 3, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 14039 } });
+          continue;
+        }
+        if (promptCount === 2) {
+          update({ sessionUpdate: 'usage_update', used: 14578, size: 1048576 });
+          result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 28457, outputTokens: 436, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 28893 } });
+          continue;
+        }
+        result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 7, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 107 } });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('first');
+    await h.adapter.prompt('second');
+    await h.adapter.prompt('legacy');
+    const ended = of(h.events, 'turn.ended');
+    expect(ended[0]?.usage).toMatchObject({ inputTokens: 14036, contextUsed: 14039, contextMax: 1048576 });
+    expect(ended[1]?.usage).toMatchObject({ inputTokens: 28457, contextUsed: 14578, contextMax: 1048576 });
+    expect(ended[2]?.usage).toMatchObject({ inputTokens: 100, contextUsed: 100 });
+  });
+
+  it('usage：回合内只有 used=0 空水位时仍回退到 PromptResponse.inputTokens', async () => {
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'usage_update', used: 0, size: 1048576 });
+        result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 123, outputTokens: 7, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 130 } });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('legacy');
+    expect(of(h.events, 'turn.ended')[0]?.usage).toMatchObject({ contextUsed: 123, contextMax: 1048576 });
+  });
+
   it('usage：新进程首条整份入账，不沿用旧进程的基线', async () => {
     const h = harness({
       resumeSessionId: 'resume-id',
@@ -583,6 +760,145 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(tcFrames.length).toBeGreaterThanOrEqual(1);
     expect(tcFrames.every((ev) => ev.status === 'completed')).toBe(true);
     expect(of(h.events, 'usage.update').find((ev) => ev.used === 2400)).toMatchObject({ used: 2400, size: 500_000, costUsd: 0.12 });
-    expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({ contextUsed: 100, contextMax: 500_000 });
+    expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({ contextUsed: 2400, contextMax: 500_000 });
+  });
+
+  it('★ 已识别的 quota notice 不再误记 unrecognized quota notice suffix；未识别后缀在 end_turn 才记', async () => {
+    const audit = vi.spyOn(compatAudit, 'record');
+    try {
+      const recognized = harness({
+        promptHandler: `
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 54.3s.' } });
+          result(message.id, { stopReason: 'end_turn' });
+        `,
+      });
+      await recognized.adapter.start();
+      await recognized.adapter.prompt('quota');
+      expect(audit.mock.calls.filter(([, , msg]) => msg === 'unrecognized quota notice suffix')).toHaveLength(0);
+
+      audit.mockClear();
+      const unrecognized = harness({
+        promptHandler: `
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ Individual quota reached. Unknown new variant.' } });
+          result(message.id, { stopReason: 'end_turn' });
+        `,
+      });
+      await unrecognized.adapter.start();
+      await unrecognized.adapter.prompt('quota');
+      expect(audit.mock.calls.filter(([, , msg]) => msg === 'unrecognized quota notice suffix')).toHaveLength(1);
+    } finally {
+      audit.mockRestore();
+    }
+  });
+
+  it('★ unattended 模式收到 elicitation 直接取消且不触发自起合成回合', async () => {
+    const h = harness({
+      unattended: true,
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+      responseHandler: `
+        if (message.method === 'session/set_config_option' && message.params?.configId === 'mode') {
+          state.pendingConfigMsg = message;
+          send({
+            jsonrpc: '2.0',
+            id: 92,
+            method: 'elicitation/create',
+            params: {
+              sessionId: state.sessionId,
+              mode: 'form',
+              message: 'Need choice',
+              requestedSchema: { type: 'object', properties: { mode: { type: 'string', enum: ['a', 'b'] } } },
+            },
+          });
+          continue;
+        }
+        if (message.id === 92 && state.pendingConfigMsg) {
+          for (const option of state.configOptions) {
+            if (option.id === state.pendingConfigMsg.params.configId) option.currentValue = state.pendingConfigMsg.params.value;
+          }
+          result(state.pendingConfigMsg.id, { configOptions: state.configOptions });
+          state.pendingConfigMsg = null;
+          continue;
+        }
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.commandsReady;
+    h.events.length = 0;
+    await h.adapter.setPlanMode(true);
+    const reply = h.requests().find((req) => req.id === 92);
+    expect(reply?.result).toEqual({ action: 'cancel' });
+    expect(of(h.events, 'turn.started')).toHaveLength(0);
+    expect(of(h.events, 'permission.request')).toHaveLength(0);
+  });
+
+  it('★ dispose 先以 dispose 理由结清挂起提问（而非被 turn-end 记为 skipped）', async () => {
+    const settleSpy = vi.spyOn(QuestionRegistry.prototype, 'settleOpen');
+    try {
+      const h = harness({
+        promptHandler: `
+          send({ jsonrpc: '2.0', id: 91, method: 'elicitation/create', params: { sessionId: state.sessionId, mode: 'form', message: 'Q', requestedSchema: { type: 'object', properties: { a: { type: 'string', enum: ['x'] } }, required: ['a'] } } });
+        `,
+      });
+      await h.adapter.start();
+      const turn = h.adapter.prompt('ask');
+      await waitFor(() => of(h.events, 'permission.request').length > 0);
+      await h.adapter.dispose();
+      await turn;
+      expect(settleSpy.mock.calls[0]?.[0]).toBe('dispose');
+    } finally {
+      settleSpy.mockRestore();
+    }
+  });
+
+  it('★ answerPermission 在无效 id / 多问中间步不提前恢复看门狗，全部结清后才恢复', async () => {
+    const resumeSpy = vi.spyOn(TurnWatchdog.prototype, 'resume');
+    try {
+      const h = harness({
+        promptHandler: `
+          send({ jsonrpc: '2.0', id: 92, method: 'elicitation/create', params: { sessionId: state.sessionId, mode: 'form', message: 'Cfg', requestedSchema: { type: 'object', properties: { a: { type: 'string', enum: ['x', 'y'] }, b: { type: 'string' } }, required: ['a', 'b'] } } });
+        `,
+        responseHandler: `
+          if (message.id === 92 && message.result) {
+            result(lastPromptId, { stopReason: 'end_turn' });
+            continue;
+          }
+        `,
+      });
+      await h.adapter.start();
+      const turn = h.adapter.prompt('cfg');
+      await waitFor(() => of(h.events, 'permission.request').length === 1);
+      resumeSpy.mockClear();
+
+      h.adapter.answerPermission('unknown-id', 'x');
+      expect(resumeSpy).not.toHaveBeenCalled();
+
+      h.adapter.answerPermission('elicitation-1:0', 'x');
+      await waitFor(() => of(h.events, 'permission.request').length === 2);
+      expect(resumeSpy).not.toHaveBeenCalled();
+
+      h.adapter.answerPermission('elicitation-1:1', undefined, 'done');
+      expect(resumeSpy).toHaveBeenCalledTimes(1);
+      await turn;
+    } finally {
+      resumeSpy.mockRestore();
+    }
+  });
+
+  it('★ 已有工具卡收到无 title/kind 的 tool_call_update 时保留开卡标题与种类', async () => {
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 't-keep', title: 'Edit src/app.ts', kind: 'edit', status: 'in_progress' });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 't-keep', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'OK' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('edit');
+    const cards = of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 't-keep');
+    expect(cards.at(-1)).toMatchObject({
+      title: 'Edit src/app.ts',
+      toolKind: 'edit',
+      status: 'completed',
+    });
   });
 });

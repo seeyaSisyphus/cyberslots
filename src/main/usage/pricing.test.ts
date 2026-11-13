@@ -22,8 +22,11 @@ import {
   findPricingWithGatewayFallback,
   modelsDevPricingEntries,
   pricingFingerprint,
+  pricingRefreshStatus,
   pricingTable,
   refreshModelPricing,
+  requestPricingRefreshFor,
+  resetPricingRuntimeForTest,
   setHolidayCalendar,
   setPricingExcluded,
   setUserPricing,
@@ -867,6 +870,116 @@ describe('refreshModelPricing 缓存代数与刷新出口', () => {
       expect([row?.input, row?.output, row?.cacheRead]).toEqual([2, 10, 0.1]);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+/** LiteLLM 目录形态的单条 gemini 行（gemini-4-hydrogen：in 1.5 / out 7.5 / cache 0.075）。 */
+const litellmHydrogen = {
+  'gemini/gemini-4-hydrogen': {
+    litellm_provider: 'gemini',
+    mode: 'chat',
+    input_cost_per_token: 1.5e-6,
+    output_cost_per_token: 7.5e-6,
+    cache_read_input_token_cost: 7.5e-8,
+  },
+};
+
+/** 当代缓存（version 4）写盘，`ageMs` 控制是否落在 7 天节流窗口内。 */
+async function writeCurrentCache(file: string, ageMs: number, models: unknown[]): Promise<number> {
+  const fetchedAt = Date.now() - ageMs;
+  await writeFile(file, JSON.stringify({ version: 4, fetchedAt, models }), 'utf8');
+  return fetchedAt;
+}
+
+describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
+  it('force 跳过 7 天节流：未过期缓存默认不重拉，手动刷新立即可见新模型', async () => {
+    resetPricingRuntimeForTest();
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    const fetchedAt = await writeCurrentCache(file, 86_400_000, [
+      { model: 'gemini-4-argon', currency: 'usd', input: 2, output: 10, cacheRead: 0.1 },
+    ]);
+    const fetchSpy = vi.fn(() => Promise.resolve({ ok: true, json: async () => litellmHydrogen }));
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      // 节流窗口内：启动路径不拉网络，也没有新模型的价（= 用户看到的「—」）
+      await refreshModelPricing(file);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(findPricing('gemini-4-hydrogen', pricingTable())).toBeUndefined();
+
+      // 手动刷新 = force：立刻重拉并生效
+      await refreshModelPricing(file, { force: true });
+      expect(fetchSpy).toHaveBeenCalled();
+      const hit = findPricing('gemini-4-hydrogen', pricingTable())!;
+      expect([hit.input, hit.output, hit.cacheRead]).toEqual([1.5, 7.5, 0.075]);
+
+      // 状态如实反映「刚更新过」：时刻推进、在线条目数、可信态、无失败摘要
+      const s = pricingRefreshStatus();
+      expect(s.updatedAt).toBeGreaterThan(fetchedAt);
+      expect(s.onlineCount).toBe(1);
+      expect(s.usable).toBe(true);
+      expect(s.refreshEveryMs).toBe(7 * 24 * 3_600_000);
+      expect(s.lastError).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+      resetPricingRuntimeForTest();
+    }
+  });
+
+  it('两源都拉不到：状态透出失败摘要，且旧在线缓存不被清空', async () => {
+    resetPricingRuntimeForTest();
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    // 过期（8 天）当代缓存：本次启动确实会尝试重拉
+    const fetchedAt = await writeCurrentCache(file, 8 * 24 * 3_600_000, [
+      { model: 'gemini-4-argon', currency: 'usd', input: 2, output: 10, cacheRead: 0.1 },
+    ]);
+    vi.stubGlobal('fetch', () => Promise.reject(new Error('offline http://cdn.example.com/x')));
+    try {
+      await refreshModelPricing(file, { force: true });
+      const s = pricingRefreshStatus();
+      // 失败必须可见（否则用户以为表已是最新），且摘要里不带镜像 URL
+      expect(s.lastError).toBeTruthy();
+      expect(s.lastError).not.toContain('http');
+      // 旧缓存照旧生效：宁可修不了，也不能把已有价弄丢
+      expect(s.updatedAt).toBe(fetchedAt);
+      expect(findPricing('gemini-4-argon', pricingTable())?.model).toBe('gemini-4-argon');
+    } finally {
+      vi.unstubAllGlobals();
+      resetPricingRuntimeForTest();
+    }
+  });
+
+  it('未定价模型触发一次补价刷新：每模型一次 + 全局冷却，且未登记路径时零网络', async () => {
+    resetPricingRuntimeForTest();
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    await writeCurrentCache(file, 60_000, []);
+    const fetchSpy = vi.fn(() => Promise.resolve({ ok: true, json: async () => litellmHydrogen }));
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      // 未登记缓存路径（启动 20s 之前 / 单测）：读路径绝不引入网络副作用
+      requestPricingRefreshFor('gemini-4-hydrogen');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      await refreshModelPricing(file); // 登记路径；当代缓存未过期 → 本轮不拉
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(findPricing('gemini-4-hydrogen', pricingTable())).toBeUndefined();
+
+      // 真的未定价 → 排队一次非节流刷新，命中上游后立即可查
+      requestPricingRefreshFor('gemini-4-hydrogen');
+      await vi.waitFor(() => expect(findPricing('gemini-4-hydrogen', pricingTable())).toBeDefined());
+      const after = fetchSpy.mock.calls.length;
+
+      // 同模型重复登记 / 冷却期内别的模型：都不再拉（一次刷新约 10MB，不能被读路径放大）
+      requestPricingRefreshFor('gemini-4-hydrogen');
+      requestPricingRefreshFor('brand-new-model-xyz');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchSpy.mock.calls.length).toBe(after);
+    } finally {
+      vi.unstubAllGlobals();
+      resetPricingRuntimeForTest();
     }
   });
 });

@@ -84,6 +84,7 @@ import { DshSubagentRuntime } from './dshSubagentRuntime';
 import { DshCommandsPlugins } from './dshCommandsPlugins';
 import { DshCompaction, errMsg } from './dshCompaction';
 import { applyFollowSnapshot } from './dshFollowSnapshot';
+import { dshPromptErrorText, queueDshPromptWithWriterRecovery } from './dshWriterRecovery';
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
@@ -1752,14 +1753,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
         await done;
         return;
       }
-      void dshRpc(conn, 'session/prompt', sessionPromptArgs(randomUUID(), this.sessionID, 'queue', content), DSH_CONTROL_TIMEOUT_MS)
+      void queueDshPromptWithWriterRecovery(conn, this.sessionID, content, () => this.host.reclaimOrphanedServers(), DSH_CONTROL_TIMEOUT_MS)
         .then((call) => {
           if (call.ok) return;
-          // 准入失败（agent-busy/session-not-found/attachment-error 等）：
-          // 没有回合会起跑 —— 立即报错收尾（不等看门狗）。
-          const message = 'transport' in call ? call.transport : call.error.message;
+          // 准入失败即报错收尾，不等看门狗。
           this.turnHadError = true;
-          this.emit({ type: 'error', turnId, source: 'engine', message: L(`发送失败: ${message}`, `Send failed: ${message}`) });
+          this.emit({ type: 'error', turnId, source: 'engine', message: dshPromptErrorText(call) });
           this.finishTurn('error');
         })
         .catch((err) => {

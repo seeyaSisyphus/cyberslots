@@ -136,6 +136,15 @@ beforeEach(() => {
     {
       pricingTable: () => Promise.resolve([PRO_WITH_CALENDAR, PLAIN]),
       holidayCalendarStatus: () => Promise.resolve(READY),
+      // 在线费率状态条（更新时刻/条数）：默认给「一天前拉到 304 条」。
+      pricingStatus: () =>
+        Promise.resolve({
+          updatedAt: Date.now() - 86_400_000,
+          onlineCount: 304,
+          refreshing: false,
+          usable: true,
+          refreshEveryMs: 7 * 24 * 3_600_000,
+        }),
       appLoginItemGet: () => Promise.resolve({ enabled: false }),
     } as unknown as typeof window.cyberslots,
     {
@@ -171,6 +180,19 @@ afterEach(() => {
 });
 
 describe('费率「非工作日全天谷价」', () => {
+  it('费率页顶部出在线费率状态条：更新时刻 + 在线条数 + 刷新入口', async () => {
+    await openPricingAsync();
+    const text = container.textContent ?? '';
+    // 用量页出现「—」时，用户要能分辨「上游没价」与「本机缓存旧」：
+    // 状态条必须真的挂在费率面板上（组件级用例只能证明它自己会渲染）。
+    expect(text).toContain('在线费率');
+    expect(text).toContain('更新于 1 天前');
+    expect(text).toContain('304 条');
+    const refresh = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('刷新费率'),
+    );
+    expect(refresh, '费率面板必须给出手动刷新入口').toBeTruthy();
+  });
   it('未取到当年日历 → 面板状态条出降级提示（不静默按高峰算）', async () => {
     (window.cyberslots as unknown as { holidayCalendarStatus: () => Promise<HolidayCalendarStatus> }).holidayCalendarStatus =
       () => Promise.resolve(DEGRADED);

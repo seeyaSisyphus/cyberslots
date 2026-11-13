@@ -226,4 +226,16 @@
 - **④ 验证** —— 定向 3 文件 / **11 例全绿**；`typecheck:node` / `typecheck:mobile` / `typecheck:tests`、`oxlint`、`git diff --check` 通过；总 `npm run typecheck` 仍被任务外契约 516–519 的绑定缺失阻断；按契约 417 **未跑全量**。**待用户实测（须重启应用让主进程加载新代码）**：原 dsh 会话连续发送、重启应用后再次发送，均不再出现 `active write handle`；旧版本已遗留的孤儿 dsh web 需先结束，本修复只保护新版启动的宿主。
 - **行为口诀**：**「宿主死了，server 必须陪葬；旧进程没死透，绝不许新宿主接班」**。
 
+- **2026-11-13 续**：该修复只覆盖「主进程死而看门狗活着」；跨重启回收与写锁自恢复见下节。
+
+## 跨重启孤儿宿主回收与写锁自恢复（2026-11-13，功能设计遗漏补齐）
+
+- **背景与根因**：手机端在 DSH 会话发送消息报 `session "…" is already owned by an active write handle`，该会话此后无法继续发送。现场实测确认锁的持有者是上一次 CyberSlots 退出后残留的旧 `dsh web` 进程 —— DSH 的会话写锁落在会话目录 `session.lock` 的内核文件锁上（POSIX `flock` / Windows 命名信号量），**跨进程可见**：持锁进程活着，新宿主恢复同一会话就被单写者闸拒绝（进程死亡时内核会释放锁，故症结不是「锁没释放」，而是「旧宿主还活着」）。核对确认属**功能设计遗漏补齐**：上节的父死看门狗只覆盖「主进程死而看门狗活着」，主进程与看门狗被一起强杀时无人回收；跨重启也没有「谁托管了哪个 server」的记账；应用重启另走 `app.exit`，不经 `before-quit`，直接跳过引擎清理。
+- **① 托管宿主台账与安全回收（`src/main/engine/dsh/dshHostRegistry.ts` / `DshServerHost.ts`）** —— 每个托管 `dsh web` 记一份台账：server PID / 端口 + 所属应用 PID 与**进程启动身份**（台账只存 PID 与身份，不存 Cookie / token）。启动新宿主前清扫：仅当「所属应用已消失」且「server 启动身份与台账逐字匹配」才回收（杀进程组并等其真正退出）；活实例、身份读不到、PID 被复用一律不杀（server 身份不符时只清陈旧台账）。已识别孤儿回收失败 → **阻止新宿主接管**并保留台账（不伪装成功）；正常退出不在 `stop()` 提前删台账，只在 server 真正退出时注销（杀失败仍有下次恢复依据）。
+- **② 应用重启走统一清理（`src/main/index.ts` / `src/main/quitFlow.ts` / `src/main/ipc.ts`）** —— 托盘「重启应用」与数据目录迁移重启不再 `app.relaunch()` + `app.exit(0)`（`app.exit` 不发 `before-quit`，直接跳过引擎与服务清理），改走 `QuitFlow.restart()`：免二次确认、执行与正常退出同一套 `host.stop()` / `adapter.dispose()` 清理后再 relaunch。
+- **③ 写锁自恢复与可行动提示（`src/main/engine/dsh/dshWriterRecovery.ts` / `DshAdapter.ts`）** —— `session/prompt` 被 `session/writer-held` 拒绝时先触发一次台账清扫；**确认回收到孤儿**才用**同一请求 ID** 重试一次（准入失败时回合未起跑，重试安全）；回收不到（活实例占用）则不抢锁、不重试，改为可行动中文提示（关闭占用实例 / 结束旧 `dsh web` 进程；严禁删除 `session.lock`）。
+- **④ 回归锚点** —— `dshHostRegistry.test.ts` 9 例（活实例不杀、owner 消失即回收、owner PID 被复用仍按身份识别、身份不可读保守跳过、server PID 被复用只清陈旧台账、回收失败不删台账、损坏台账只报失败，**外加真实 Linux 进程：主进程与看门狗同死后仍按台账回收 server**）；`dshParentWatchdog.test.ts` 增「父进程被 SIGKILL 后按 PID 探活回收」；`DshAdapter.writerRecovery.test.ts` 7 例（含**真实 `DshAdapter.runTurn` 端到端两条**：回收后同一回合继续、活实例占用给提示并收尾）；`DshServerHost.error.test.ts` 增「严格模式阻止新宿主接管」「reset 不提前注销台账」；`quitFlow.test.ts` 增「restart 免确认但仍执行清理」。
+- **⑤ 验证** —— 定向 `npx vitest run src/main/engine/dsh src/main/quitFlow.test.ts src/main/ipc.application.test.ts src/main/platform/autostart.ipc.test.ts test/crossEndApplication.contract.test.ts` **39 文件 / 479 例通过、1 跳过**；`npm run typecheck`（node / web / mobile / tests 及治理门禁）、`npm run lint`、`npm run build` 全通过；`arch-budget-guard` 通过（`DshAdapter.ts` branches 690 < 基线 691、bytes 226885 < 基线 227009，未上调任何基线）。按契约 417 **未跑全量**。现场处置：已确认持锁的两个旧 `dsh web` 进程组经授权结束，并实测该会话 `session.lock` 可再次获取。**待用户实测**：用本次代码重新打包并启动后，原 DSH 会话连续发送、托盘重启后再发送，均不再出现 `active write handle`；人为强杀应用与看门狗后重启，下一代应自动回收旧 server 并续用同一会话。
+- **行为口诀**：**「台账记宿主，身份认本人；只杀真孤儿，回收等退净；重启先清理，写锁只重试一次；活锁不抢，删锁等于毁」**。
+
 > [← 返回总览](../index.md)

@@ -189,4 +189,95 @@ describe('SettingsPage 跨端设置补齐', () => {
     // 同组真实工具开关仍在（防整组误删）
     expect(toggleFor('浏览器控制')).toBeDefined();
   });
+
+  it('引擎 · Antigravity：非隔离平台隐藏自动切号并收敛为单账号，多账号平台保留开关与槽位', async () => {
+    const winPool = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'win@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'unverified' },
+        { slot: 3, isolated: true, configured: false, status: 'unverified' },
+        { slot: 4, isolated: true, configured: false, status: 'unverified' },
+      ],
+    };
+    const linuxPool = {
+      activeSlot: 1,
+      queriedAt: 2,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'linux1@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 3, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 4, isolated: true, configured: false, status: 'auth-required' },
+      ],
+    };
+
+    useRemoteStore.setState({ settings: { ...(baseSettings() as Record<string, unknown>), engineOrder: ['antigravity'] } as never });
+    callSpy.mockImplementation(async (method) => (method === 'antigravity.accounts' ? winPool : {}));
+    await openCategory('引擎');
+
+    expect(toggleFor('额度耗尽自动切号')).toBeUndefined();
+    expect(host.textContent).toContain('当前账号');
+    expect(host.textContent).toContain('win@example.com');
+    expect(host.textContent).not.toContain('未验证的独立账号');
+
+    // 切为支持多账号的主机快照并点刷新，开关与多槽管理行显现且可写入。
+    callSpy.mockImplementation(async (method) => (method === 'antigravity.accounts' ? linuxPool : {}));
+    await click(host.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]') ?? undefined);
+    expect(host.textContent).toContain('账号池管理');
+    expect(host.textContent).toContain('账号 2');
+    await click(toggleFor('额度耗尽自动切号'));
+    expect(updateSettings).toHaveBeenLastCalledWith({ antigravityAutoSwitch: true });
+  });
+
+  it('引擎 · Antigravity：目录 RPC 失败时开关仍随多账号池显示；历史开启且加载中/切引擎后不闪现', async () => {
+    const linuxPool = {
+      activeSlot: 1,
+      queriedAt: 2,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'linux1@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'auth-required' },
+      ],
+    };
+    const winPool = {
+      activeSlot: 1,
+      queriedAt: 3,
+      multiAccountSupported: false,
+      accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready', email: 'win@example.com' }],
+    };
+    let resolvePendingPool: ((value: unknown) => void) | undefined;
+
+    useRemoteStore.setState({
+      settings: { ...(baseSettings() as Record<string, unknown>), antigravityAutoSwitch: true, engineOrder: ['antigravity', 'codex'] } as never,
+    });
+    callSpy.mockImplementation(async (method) => {
+      if (method === 'engine.settingsCatalog') throw new Error('catalog offline');
+      if (method === 'antigravity.accounts') return linuxPool;
+      return {};
+    });
+
+    await openCategory('引擎');
+    expect(toggleFor('额度耗尽自动切号')?.getAttribute('aria-pressed')).toBe('true');
+
+    // 切到 codex 再切回 antigravity，加载未完成前应清零旧池状态且隐藏自动切号。
+    await click(buttonsIn('Codex')[0]);
+    callSpy.mockImplementation((method) => {
+      if (method === 'engine.settingsCatalog') return Promise.reject(new Error('catalog offline'));
+      if (method === 'antigravity.accounts') return new Promise((resolve) => { resolvePendingPool = resolve; });
+      return Promise.resolve({});
+    });
+    await click(buttonsIn('Antigravity')[0]);
+    expect(toggleFor('额度耗尽自动切号')).toBeUndefined();
+
+    // 若返回非隔离平台快照，即使历史开关为 true 也必须继续隐藏。
+    await act(async () => {
+      resolvePendingPool?.(winPool);
+      await Promise.resolve();
+    });
+    await flush();
+    expect(toggleFor('额度耗尽自动切号')).toBeUndefined();
+  });
 });

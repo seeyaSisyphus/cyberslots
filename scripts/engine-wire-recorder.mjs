@@ -1,23 +1,24 @@
 #!/usr/bin/env node
 /**
- * engine-wire-recorder — 六引擎（dsh / kimi / omp / claude / codex / antigravity）
+ * engine-wire-recorder — 九引擎（dsh / kimi / omp / claude / codex / antigravity / opencode / pi / qoder）
  * 本机脱敏 wire 录制入口。
  *
  * 这是**用户显式手动开启**的独立通道：默认不后台运行、不写应用日志正文。
  * 录制走各引擎真实的公开适配器（dsh: DshServerHost + DshAdapter；kimi:
  * KapServerHost + KimiKapAdapter；omp: OmpAdapter + createTransport 包装真实
  * OmpTransport；claude/codex: 适配器 createProcess 接缝上的 stdio tee；
- * antigravity: createAntigravityAcpProcess 的 Stream 层 tap），只替换传输观测层，
- * 不改生产语义。
+ * antigravity: createAntigravityAcpProcess 的 Stream 层 tap；opencode: onSseTap
+ * 解码事件旁路；pi/qoder: createChannel 接缝），只替换传输观测层，不改生产语义。
  *
- *   node scripts/engine-wire-recorder.mjs --engine dsh|kimi|omp|claude|codex|antigravity \
+ *   node scripts/engine-wire-recorder.mjs --engine dsh|kimi|omp|claude|codex|antigravity|opencode|pi|qoder \
  *     --scenario basic-turn --output test/snapshots/<engine>/<scenario> [--prompt ...]
  *
  * 产物（原子写）：
  *   wire.jsonl     一行一帧，{channel:'http'|'ws'|'rpc'|'proc', direction:'in'|'out', payload}
  *                  proc = stdio 子进程帧：适配器→引擎（stdin 写入）= out，引擎→适配器
  *                  （stdout 读出）= in，与 omp 的 rpc 方向约定一致。
- *   snapshot.json  description / engineVersion / protocolGen / source:'recorded' / normalizer
+ *   snapshot.json  description / engineVersion / protocolGen / source:'recorded' /
+ *                  normalizer / recordedAt / sanitizerPolicy
  *   **不写 expected.json** —— 未审核的行为不得被记成“正确”（CS_SNAPSHOT 纪律）。
  *
  * 脱敏是**递归且保结构**的：敏感键（authorization/cookie/token/apiKey/password/secret…）
@@ -96,6 +97,20 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'Use your Bash tool with run_in_background set to true to start this command: ' +
       '`sleep 5; echo WIRE_BG_DONE`. Do not wait for it to finish. Then reply with exactly ' +
       'WIRE_BG_OK and finish. Do not call any other tools.',
+    // 各引擎的「后台标记」不是同一个词（实测）：
+    //   · claude / kimi / dsh：`run_in_background`（Bash 工具入参）；
+    //   · opencode：后台是 `task` 工具的 `background: true` 入参（Bash 没有该开关），
+    //     点名 Bash 只会走前台 —— 这正是它曾被误登记成「没有后台事件面」的真因。
+    promptByEngine: Object.freeze({
+      antigravity:
+        'Call run_command exactly once with CommandLine `read -p "Continue? [y/N] " answer; echo WIRE_BG_DONE` and ' +
+        'WaitMsBeforeAsync set to 5000. The command will wait for input and should become a background task. ' +
+        'Do not call manage_task and do not wait for completion. Then reply WIRE_BG_OK.',
+      opencode:
+        'Use the `task` tool with `background: true` to delegate this task to a subagent: ' +
+        'run `sleep 5; echo WIRE_BG_DONE` and report done. Do not wait for it to finish. ' +
+        'Then reply with exactly WIRE_BG_OK and finish. Do not call any other tools.',
+    }),
   }),
   // 压缩（compact）：**两段式** —— 先跑一轮普通回合，再调公开 `adapter.compact()`，
   // 压缩回合单独记成第二段（回放只跑这一段：验证适配器对 compact_boundary /
@@ -132,8 +147,8 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
   // 计划模式：**先切 plan 再 prompt**，验证 plan 轴与计划产出（引擎可能以计划卡或正文呈现）。
   plan: Object.freeze({
     prompt:
-      'We are in plan mode. Write a short numbered plan (3 steps) for adding a README to this project. ' +
-      'Do not edit any files. Then finish.',
+      'We are in plan mode. Reply in assistant text with exactly three numbered steps for adding a README to this project. ' +
+      'Do not call any tools, do not create or edit any files, and finish after the three steps.',
     planMode: true,
   }),
   cancel: Object.freeze({
@@ -155,6 +170,12 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'then retry the exact same command once with sandbox_permissions set to danger-full-access plus a ' +
         'one-sentence justification, and wait for the approval prompt. Do not ask any clarifying questions. ' +
         'Then report the output.',
+      // qoder 的 `default` 模式**自动放行工作区内的 bash**（实测 `echo` 直过、无审批），
+      // 只有「写工作区外」才走 `session/request_permission` —— 与 dsh 同因不同径。
+      qoder:
+        'Use your bash tool to run exactly: echo WIRE_APPROVAL_OK > /tmp/wire-approval-probe.txt . ' +
+        'Wait for any approval prompt, then report the command output. ' +
+        'Do not ask any clarifying questions.',
     }),
   }),
   shell: Object.freeze({
@@ -588,6 +609,16 @@ function tokenizePaths(text, pathTokens) {
     out = out.split(path).join(token);
     const slashed = path.replace(/\\/g, '/');
     if (slashed !== path) out = out.split(slashed).join(token);
+    // 同步替换破折号编码目录 slug（如 ~/.claude/projects/-home-user-repo → <cwd-slug>），
+    // 限定至少 2 段路径、长度 ≥ 8，避免误伤 `-tmp` 等短旗标片段。
+    const slug = slashed.replace(/[^A-Za-z0-9]/g, '-');
+    if (
+      slug !== slashed &&
+      slug.length >= 8 &&
+      slashed.split('/').filter(Boolean).length >= 2
+    ) {
+      out = out.split(slug).join(`${token.replace(/>$/, '')}-slug>`);
+    }
   }
   return out;
 }
@@ -731,7 +762,11 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
           body: flags.body || isBodyKey(options.key),
         });
       }
-      return sanitizeForWire(item, opts, depth + 1, { sensitive: flags.sensitive, body: false });
+      return sanitizeForWire(item, opts, depth + 1, {
+        sensitive: flags.sensitive,
+        body: false,
+        toolName: flags.toolName === true,
+      });
     });
   }
   if (typeof value === 'object') {
@@ -742,13 +777,17 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
     const pseudoAnswerKeys = normalizeKey(options.key ?? '') === 'answers';
     // 工具名是**固定词表**（Write / Bash / Read / Agent…），不是模型正文。把它脱敏成
     // `<text:length=N>` 会让回放里的 tool_use 退化（toolKind → other，编辑卡/子代理卡
-    // 的结构根本没被断言）。只放行 `type:'tool_use'` 块的 `name`，且仍要求 token 形状；
+    // 的结构根本没被断言）。只放行「工具帧」里的 `name`，且仍要求 token 形状；
     // 其它任何位置的同名键照旧走通用脱敏。
+    //   · claude：`type:'tool_use'` 块自带 name；
+    //   · opencode v2：name 在 `session.tool.*` 载荷的 `data.name`（比块低一层），
+    //     所以除了本层判定，还要把 `toolName` 标记传给子对象（否则拿不到）。
     const toolUseBlock = typeof value.type === 'string' && value.type === 'tool_use';
+    const toolFrame = typeof value.type === 'string' && /^session\.tool\./.test(value.type);
     for (const [key, item] of Object.entries(value)) {
       const outKey = pseudoAnswerKeys ? answerKeyPseudonym(key) : key;
       if (
-        toolUseBlock &&
+        (toolUseBlock || flags.toolName === true) &&
         normalizeKey(key) === 'name' &&
         typeof item === 'string' &&
         STRUCTURAL_TOKEN_RE.test(item)
@@ -759,6 +798,8 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
       out[outKey] = sanitizeForWire(item, { ...opts, key }, depth + 1, {
         sensitive: flags.sensitive || isSensitiveKey(key),
         body: false,
+        // 只放行 `session.tool.*` 直接子级 `data.name`；不再无限下传进 `data.args/result`。
+        toolName: toolFrame && normalizeKey(key) === 'data',
       });
     }
     return out;
@@ -905,9 +946,13 @@ export class WireRecorder {
     this.lines = [];
     this.errors = [];
     this.pending = [];
+    this.startedAt = Date.now();
+    this.lastFrameAt = this.startedAt;
   }
 
   record(channel, direction, payload, options = {}) {
+    // 静默看门狗用：最近一次记录帧的时刻（任何通道都算活动）。
+    this.lastFrameAt = Date.now();
     try {
       if (!WIRE_CHANNELS.includes(channel)) {
         throw new Error(`未知 wire 通道：${channel}（允许 ${WIRE_CHANNELS.join('/')}）`);
@@ -1358,10 +1403,29 @@ export const REQUIRED_CHANNELS = Object.freeze({
   // opencode 只从引擎侧单向收（SSE 事件），出站是 HTTP 请求，不进夹具。
   opencode: Object.freeze(['ws:in']),
   pi: Object.freeze(['rpc:out', 'rpc:in']),
+  // qoder：`qodercli --acp` 的 stdio JSON-RPC（createChannel 接缝），双向都要。
+  qoder: Object.freeze(['rpc:out', 'rpc:in']),
 });
 
 /** 兼容旧导出名（同一份注册表，不另存副本）。 */
 export const REQUIRED_CHANNEL_DIRECTIONS = REQUIRED_CHANNELS;
+
+/**
+ * 协议层**不把「命令非零退出」映射到状态机**的引擎（实测）。
+ *
+ * 依据（各引擎 shell-error 的终态帧）：
+ *   · antigravity：`tool_call_update{status:'completed'}`；
+ *   · qoder：`tool_call_update{status:'completed'}`；
+ *   · opencode：`session.tool.success`（没有失败变体）；
+ *   · dsh：`tool/result{isError:false}`（失败也回成功，退出码只在正文）；
+ *   · pi：`tool_execution_end{isError:false}`（同 dsh，非零退出只在 structuredContent）。
+ * 错误只在正文（已被脱敏成占位），状态机无法区分成功与失败。对这几家，`shell-error`
+ * 只能证明「失败命令不会打断回合、卡片照样收口」，**不能**证明「卡面显示失败」。
+ * claude / codex / kimi / omp 能映射到 failed，必须走强判据。
+ */
+export const STATUSLESS_FAILURE_ENGINES = Object.freeze(
+  new Set(['antigravity', 'dsh', 'opencode', 'pi', 'qoder']),
+);
 
 /** 各引擎 cancel 场景可接受的终态。claude/codex 的适配器发 `interrupted`。 */
 export const CANCEL_STATES = Object.freeze({
@@ -1373,6 +1437,7 @@ export const CANCEL_STATES = Object.freeze({
   antigravity: Object.freeze(['cancelled']),
   pi: Object.freeze(['cancelled']),
   opencode: Object.freeze(['cancelled']),
+  qoder: Object.freeze(['cancelled', 'interrupted']),
 });
 
 function acceptedCancelStates(engine) {
@@ -1447,6 +1512,8 @@ export function wireJsonl(recorder, header) {
   return `${lines.join('\n')}\n`;
 }
 
+export const SANITIZER_POLICY = 'wire-sanitize-v2';
+
 /** 落盘 wire.jsonl + snapshot.json；永不写（并清理 force 下的陈旧）expected.json。 */
 export function writeRecording(outputDir, recorder, meta, options = {}) {
   assertOutputWritable(outputDir, options.force === true);
@@ -1473,6 +1540,8 @@ export function writeRecording(outputDir, recorder, meta, options = {}) {
     // 版本来源必须可核：probe = 录制时现场探测；flag = 调用方用 --engine-version 指定。
     // 认证只接受 probe（engine-evidence 与认证台账校验都按此字段判）。
     engineVersionSource: meta.engineVersionSource ?? 'unknown',
+    recordedAt: meta.recordedAt ?? new Date().toISOString(),
+    sanitizerPolicy: meta.sanitizerPolicy ?? SANITIZER_POLICY,
     normalizer: meta.normalizer,
     configProfile: meta.configProfile ?? 'probe-default',
     assembly: meta.assembly ?? 'public-adapter-direct',
@@ -1480,6 +1549,9 @@ export function writeRecording(outputDir, recorder, meta, options = {}) {
     ...(meta.isolation ? { isolation: meta.isolation } : {}),
     // 两段式场景（resume）的帧边界：回放按帧数切片，绝不靠猜。
     ...(Array.isArray(meta.phases) ? { phases: meta.phases } : {}),
+    // 录制所用模型（有则记）：doctor 用它识别「基线与候选不是同一模型」——不同模型会
+    // 产生不同的推理/工具帧，那不是协议漂移。
+    ...(typeof meta.modelId === 'string' && meta.modelId !== '' ? { modelId: meta.modelId } : {}),
   };
   atomicWriteFile(join(outputDir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);
   return { wire: join(outputDir, 'wire.jsonl'), snapshot: join(outputDir, 'snapshot.json') };
@@ -1515,6 +1587,16 @@ const ENGINE_DEFAULTS = Object.freeze({
     normalizer: 'pi.replayEvents',
     protocolGen: 'pi.rpc.v1',
     preserveKeys: Object.freeze(['id', 'toolCallId', 'sessionId']),
+  }),
+  // qoder：`qodercli --acp` 的 stdio JSON-RPC（createChannel 接缝），双向 rpc 帧直录。
+  // ACP 的对齐锚是 sessionId / toolCallId（工具卡终态 merge 依赖它们），必须保真。
+  qoder: Object.freeze({
+    normalizer: 'qoder.acp',
+    protocolGen: 'qoder.acp.v1',
+    // `jsonrpc` 是协议常量（'2.0'），`sessionUpdate` 是 ACP 的事件枚举 —— 两者都是
+    // 「结构 token」而非正文：脱敏成 `<text:length=N>` 会让回放认不出帧类型
+    // （antigravity 早期同款事故：整条流被 ACP SDK 拒收）。
+    preserveKeys: Object.freeze(['sessionId', 'id', 'toolCallId', 'jsonrpc', 'sessionUpdate']),
   }),
   // opencode：SSE 解码后的事件直录（适配器 onSseTap 旁路），与 replay 夹具同形。
   opencode: Object.freeze({
@@ -1629,6 +1711,16 @@ export function parseArgs(argv) {
     description: undefined,
     cwd: undefined,
     cwdExplicit: false,
+    /** 静默看门狗（秒）：超过该时长没有任何协议帧即中止录制，默认 240。 */
+    idleTimeoutSec: undefined,
+    /** 回合结算后再观察的时长（秒）：给「后台任务在回合结束后才通知」的引擎留出窗口。 */
+    settleAfterTurnSec: undefined,
+    /**
+     * 录制所用的配置档（写进 snapshot.json，doctor/证据链据此判断「这份夹具在什么配置下
+     * 录的」）。默认 `probe-default` = 用户本机配置不动；`permission-ask` = 仅 opencode：
+     * 注入 agent 级 `permission: ask`（不写用户配置、只用 env 覆盖本次子进程）。
+     */
+    configProfile: 'probe-default',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -1674,6 +1766,24 @@ export function parseArgs(argv) {
         args.prompt = takeValue(argv, i, flag);
         i += 1;
         break;
+      // 大提示词走文件：Linux 单参数上限 128KB（MAX_ARG_STRLEN），compact / 上下文
+      // 实验需要 ~10 万 token 的历史，直接塞 argv 会 `argument list too long`。
+      case '--prompt-file': {
+        const file = takeValue(argv, i, flag);
+        if (args.prompt !== undefined) {
+          throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, '--prompt 与 --prompt-file 只能给一个');
+        }
+        try {
+          args.prompt = readFileSync(file, 'utf8');
+        } catch (error) {
+          throw new EngineWireRecorderError(
+            RecorderErrorCode.BAD_ARGS,
+            `--prompt-file 读不到：${file}（${error instanceof Error ? error.message : String(error)}）`,
+          );
+        }
+        i += 1;
+        break;
+      }
       case '--engine-version':
         args.engineVersion = takeValue(argv, i, flag);
         i += 1;
@@ -1694,6 +1804,42 @@ export function parseArgs(argv) {
         args.cwd = takeValue(argv, i, flag);
         i += 1;
         break;
+      case '--config-profile': {
+        const profile = takeValue(argv, i, flag);
+        if (!/^[a-z][a-z0-9-]*$/.test(profile)) {
+          throw new EngineWireRecorderError(
+            RecorderErrorCode.BAD_ARGS,
+            '--config-profile 必须是 kebab-case 标识（如 probe-default / permission-ask）',
+          );
+        }
+        args.configProfile = profile;
+        i += 1;
+        break;
+      }
+      case '--idle-timeout': {
+        const seconds = Number(takeValue(argv, i, flag));
+        if (!Number.isFinite(seconds) || seconds <= 0) {
+          throw new EngineWireRecorderError(
+            RecorderErrorCode.BAD_ARGS,
+            '--idle-timeout 必须是正数秒',
+          );
+        }
+        args.idleTimeoutSec = seconds;
+        i += 1;
+        break;
+      }
+      case '--settle-after-turn': {
+        const seconds = Number(takeValue(argv, i, flag));
+        if (!Number.isFinite(seconds) || seconds < 0) {
+          throw new EngineWireRecorderError(
+            RecorderErrorCode.BAD_ARGS,
+            '--settle-after-turn 必须是非负数秒',
+          );
+        }
+        args.settleAfterTurnSec = seconds;
+        i += 1;
+        break;
+      }
       default:
         throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, `未知参数：${flag}`);
     }
@@ -1731,6 +1877,14 @@ export function parseArgs(argv) {
     args.cwd = resolve(process.cwd(), args.cwd);
     args.cwdExplicit = true;
   }
+  // 配置档与引擎的匹配校验放这里（parseArgs 是唯一入口）：非 opencode 引擎没有对应的
+  // 注入缝，声明别的档只会让 snapshot.json 里的 configProfile 名不副实。
+  if (args.configProfile !== 'probe-default' && args.engine !== 'opencode') {
+    throw new EngineWireRecorderError(
+      RecorderErrorCode.BAD_ARGS,
+      `--config-profile ${args.configProfile} 目前只对 opencode 实现（其它引擎没有对应的注入缝，不能谎报配置档）`,
+    );
+  }
   return args;
 }
 
@@ -1740,7 +1894,8 @@ export function usage() {
     `  node scripts/engine-wire-recorder.mjs --engine ${ENGINE_NAMES.join('|')} --scenario ${SCENARIO_NAMES.join('|')} \\`,
     '    [--output test/snapshots/<engine>/<scenario>] [--prompt <text>]',
     '    [--engine-version <v>] [--protocol-gen <id>] [--description <text>] [--model-id <id>]',
-    '    [--cwd <dir>] [--isolated-home] [--use-real-home] [--force]',
+    '    [--cwd <dir>] [--isolated-home] [--use-real-home] [--force] [--keep-wire]',
+    '    [--idle-timeout <秒>] [--settle-after-turn <秒>]',
     '  node scripts/engine-wire-recorder.mjs --selftest',
     '  node scripts/engine-wire-recorder.mjs --check-bundle   # 只验证 bundle 构建/导入，不启动引擎',
     '',
@@ -1753,6 +1908,11 @@ export function usage() {
     `场景默认 prompt：${SCENARIO_NAMES.join(' / ')}；--prompt 可覆盖（dsh 的 approval 默认走沙箱提权）。`,
     '录制是显式手动通道；默认不写 expected.json、不后台运行。',
     '已有 snapshot.json / wire.jsonl / expected.json 一律拒绝覆盖，需显式 --force。',
+    '--keep-wire：断言失败时仍把现场写到 wire.failed.jsonl（排障通道；成功路径不受影响，',
+    '  绝不把失败录制伪装成 recorded 证据）。engine-doctor 同名开关会一路透传到本命令。',
+    '--idle-timeout：多久没任何协议帧就判「引擎无响应」并中止（默认 240s）。',
+    '--settle-after-turn：回合结算后再观察 N 秒（默认 0.5s）—— 给「后台任务在回合结束后',
+    '  才通知」的引擎留窗口（agy 的转录通知属于这类）。',
   ].join('\n');
 }
 
@@ -1835,6 +1995,10 @@ async function buildRecorderBundle(tempRoot, electronHome = REAL_HOME) {
       // pi：JSON-RPC 通道（createChannel）与解析器。
       `export { PiAdapter } from ${modulePath('src/main/engine/pi/PiAdapter.ts')};`,
       `export { createPiProcessChannel } from ${modulePath('src/main/engine/pi/PiTransport.ts')};`,
+      // qoder：ACP 通道（createChannel 接缝）+ CLI 探测。
+      `export { QoderAdapter } from ${modulePath('src/main/engine/qoder/QoderAdapter.ts')};`,
+      `export { createQoderProcessChannel } from ${modulePath('src/main/engine/qoder/QoderTransport.ts')};`,
+      `export { probeQoderVersion } from ${modulePath('src/main/engine/qoder/resolveQoder.ts')};`,
       // opencode：适配器 onSseTap 旁路（SSE 解码后事件），host/hub 与生产同源。
       `export { OpencodeAdapter } from ${modulePath('src/main/engine/opencode/OpencodeAdapter.ts')};`,
       `export { OpencodeServerHost } from ${modulePath('src/main/engine/opencode/OpencodeServerHost.ts')};`,
@@ -1911,6 +2075,15 @@ export async function checkRecorderBundle() {
       'AntigravityAdapter',
       'createAntigravityAcpProcess',
       'resolveAntigravityCli',
+      'PiAdapter',
+      'createPiProcessChannel',
+      'QoderAdapter',
+      'createQoderProcessChannel',
+      'probeQoderVersion',
+      'OpencodeAdapter',
+      'OpencodeServerHost',
+      'OpencodeEventHub',
+      'resolveOpencodeCli',
       'WebSocket',
     ];
     const missing = required.filter((name) => mod[name] === undefined);
@@ -1943,11 +2116,14 @@ export function createScenarioObserver(scenario) {
     interrupted: 0,
     lastStop: undefined,
     errors: 0,
+    /** 每条 error 事件的**标识级**摘要（source/status/码），只用于失败原因诊断： */
+    errorDigests: [],
     permissions: 0,
     approvals: 0,
     questions: 0,
     toolCards: [],
     planModeAcks: 0,
+    planOutput: false,
     steerAccepted: false,
     /** session.started 带出的引擎会话 id（resume 场景用它接第二段）。 */
     engineSessionId: undefined,
@@ -2007,6 +2183,9 @@ export function createScenarioObserver(scenario) {
       }
       case 'tool.upsert': {
         report.toolCards.push({
+          // 终态帧可能是**补丁**（只带 status/content，无 toolName/toolKind，如 claude）：
+          // 必须同时记 toolCallId，判定才能把「开卡帧认出的壳」与「终态补丁」归到一组。
+          toolCallId: event.toolCallId,
           toolName: event.toolName,
           toolKind: event.toolKind,
           status: event.status,
@@ -2015,7 +2194,14 @@ export function createScenarioObserver(scenario) {
           hasSubagent:
             event.content?.subagent !== undefined || event.content?.taskPrompt !== undefined,
         });
+        if (event.toolKind === 'edit' || event.content?.diff !== undefined || event.content?.planText !== undefined) {
+          report.planOutput = true;
+        }
         markActivity();
+        break;
+      }
+      case 'plan.update': {
+        if ((event.entries?.length ?? 0) > 0) report.planOutput = true;
         break;
       }
       case 'modes.update': {
@@ -2023,6 +2209,9 @@ export function createScenarioObserver(scenario) {
         break;
       }
       case 'text.delta':
+        if (event.text.trim().length > 0) report.planOutput = true;
+        markActivity();
+        break;
       case 'thinking.delta':
         markActivity();
         break;
@@ -2035,6 +2224,7 @@ export function createScenarioObserver(scenario) {
         break;
       case 'error':
         report.errors += 1;
+        report.errorDigests.push(errorDigest(event));
         break;
       default:
         break;
@@ -2058,6 +2248,7 @@ export function createScenarioObserver(scenario) {
       report.permissions = 0;
       report.approvals = 0;
       report.questions = 0;
+      report.planOutput = false;
       report.toolCards.length = 0;
     },
     /** 等「回合结束次数 ≥ count」（steer 可能另起一回合；超时返回 false 而不是抛错）。 */
@@ -2207,7 +2398,12 @@ export async function runCompactPhase(adapter, observer, recorder) {
  *   · 其他场景等 prompt 正常结算。
  */
 export async function runScenario(adapter, args, observer, options = {}) {
-  const settleMs = options.settleMs ?? TRAILING_SETTLE_MS;
+  // `--settle-after-turn <秒>`（CLI）> 调用方显式 options.settleMs > 默认 500ms。
+  // 用途：后台任务在**回合结束之后**才通知的引擎（agy 的转录通知就是这样），
+  // 需要把观察窗延长到回合之外，否则后台证据永远等不到。
+  const cliSettleMs =
+    typeof args.settleAfterTurnSec === 'number' ? args.settleAfterTurnSec * 1000 : undefined;
+  const settleMs = cliSettleMs ?? options.settleMs ?? TRAILING_SETTLE_MS;
   const activityTimeoutMs = options.activityTimeoutMs ?? SCENARIO_ACTIVITY_TIMEOUT_MS;
   observer.beginPrompt();
   const settled = adapter.prompt(args.prompt).then(
@@ -2264,13 +2460,39 @@ export async function runScenario(adapter, args, observer, options = {}) {
   return outcome;
 }
 
+/**
+ * `error` 事件的**标识级**摘要（诊断用）。
+ *
+ * 只取「可安全外露的标识」：`source` / HTTP `status` / 形如标识符的 `code`
+ * （`provider.auth`、`qoder-quota-exhausted` 这类）。**刻意丢弃**自由文本 `message` ——
+ * 失败信息会打到 stderr 与体检报告里，塞进去就可能带上 provider 原文/路径/密钥片段。
+ * `code` 若不是标识符形态（适配器常用「原始 message 兜底 code」），一律不取。
+ */
+export function errorDigest(event) {
+  if (!event || typeof event !== 'object') return '';
+  const parts = [];
+  if (typeof event.source === 'string' && /^[a-z]+$/i.test(event.source)) parts.push(`source=${event.source}`);
+  if (typeof event.status === 'number' && Number.isFinite(event.status)) parts.push(`status=${event.status}`);
+  const code = typeof event.code === 'string' ? event.code : '';
+  // 标识符形态：无空白、无中文、长度有界 —— 只放过「码」，不放过句子。
+  if (code && code.length <= 80 && /^[A-Za-z0-9._:-]+$/.test(code)) parts.push(`code=${code}`);
+  const kind = event.detail && typeof event.detail === 'object' ? event.detail.cause : undefined;
+  if (typeof kind === 'string' && /^[a-z-]+$/i.test(kind)) parts.push(`cause=${kind}`);
+  return parts.join(' ');
+}
+
 /** 事件/文件证据断言；不满足直接抛错（调用方不会写 recorded）。
  *  `engine` 决定 cancel 的可接受终态（claude/codex 发 interrupted，其余 cancelled）。 */
 export function assertScenarioOutcome(scenario, report, workspace, engine) {
   const failed = (message) => {
     throw new EngineWireRecorderError(RecorderErrorCode.RECORD_FAILED, message);
   };
-  if (report.errors > 0) failed(`${scenario}: 回合中出现 ${report.errors} 条 error 事件`);
+  if (report.errors > 0) {
+    // 把 error 事件的**标识**带进失败原因：操作者一眼能分「凭据 401」「额度耗尽」「引擎崩溃」，
+    // 不必再 `--keep-wire` 翻原始帧才知道为什么录不到（升级体检最常见的困惑点）。
+    const detail = (report.errorDigests ?? []).filter(Boolean).join('; ');
+    failed(`${scenario}: 回合中出现 ${report.errors} 条 error 事件${detail ? `（${detail}）` : ''}`);
+  }
   if (report.answerErrors.length > 0) {
     const detail = report.answerErrors[0]?.message ?? String(report.answerErrors[0]);
     failed(`${scenario}: 自动作答失败：${detail}`);
@@ -2351,6 +2573,9 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     if ((report.planModeAcks ?? 0) < 1) {
       failed('plan: 未观察到 modes.update{planMode:true}（plan 轴没有落到引擎）');
     }
+    if (report.planOutput !== true) {
+      failed('plan: 只有模式旗标，未观察到计划正文、plan.update 或计划产物');
+    }
     return;
   }
   if (scenario === 'question') {
@@ -2386,18 +2611,40 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     return;
   }
   if (scenario === 'shell-error') {
-    // 错误分支：必须出现命令卡，且卡面显示失败（状态非 completed，或正文带失败证据）。
-    const card = report.toolCards.find(
-      (item) =>
-        item.toolKind === 'execute' ||
-        /(bash|shell|run_?command|terminal|exec)/i.test(String(item.toolName ?? '')),
+    // 错误分支：必须出现命令卡，且**终态卡**体现失败。
+    //
+    // 2026-11-12 修：旧实现用 `find()` 取**第一张**卡 —— 那是开卡（in_progress），
+    // 永远不等于 completed，于是断言恒真（agy/opencode/qoder 的夹具就这么假绿了）。
+    // 判据必须看**最后一张命令卡**（终态）。
+    const shellLike = (item) =>
+      item.toolKind === 'execute' ||
+      /(bash|shell|run_?command|terminal|exec)/i.test(String(item.toolName ?? ''));
+    // 按 toolCallId 归组：开卡帧能认出「这是命令卡」，而终态帧可能只是补丁
+    // （claude 的终态只带 status/content）。旧实现按名字筛卡 → 把补丁终态漏掉，
+    // 只剩开卡 in_progress，于是「终态未体现失败」——其实是判定自己瞎了。
+    const shellIds = new Set(
+      report.toolCards.filter((item) => shellLike(item) && item.toolCallId !== undefined).map((item) => item.toolCallId),
     );
+    const shells = report.toolCards.filter(
+      (item) => shellLike(item) || (item.toolCallId !== undefined && shellIds.has(item.toolCallId)),
+    );
+    const card = shells.at(-1);
     if (!card) failed('shell-error: 未观察到 shell 工具卡');
-    // 卡面正文在录制里是占位串（正文一律脱敏），所以判据只能看**状态机**：
-    // 失败命令的卡必须不是 completed。适配器若不区分成功/失败，这条会立刻红。
-    if (card.status === undefined || card.status === 'completed') {
-      failed(`shell-error: 命令卡未体现失败（status=${String(card.status)}）`);
+    // 卡面正文在录制里是占位串（正文一律脱敏），判据只能看状态机。
+    const terminalFailure = card.status === 'failed' || card.status === 'canceled';
+    if (terminalFailure) return;
+    if (card.status === 'completed' && STATUSLESS_FAILURE_ENGINES.has(engine)) {
+      // 这几家的协议**不把非零退出映射到状态机**：ACP 的 `tool_call.status` 只有
+      // pending/in_progress/completed/failed，而实测 agy/qoder/opencode 对失败命令
+      // 一律回 `completed`（错误只出现在正文，脱敏后不可判）。硬要红只会逼着人去
+      // 伪造状态；这里放行，但由回放断言把「终态 completed + 卡存在」钉成事实。
+      return;
     }
+    failed(
+      `shell-error: 终态卡未体现失败（status=${String(card.status)}；` +
+        `全部命令卡=${JSON.stringify(shells.map((item) => item.status ?? null))}）——` +
+        '该引擎若把非零退出记为 completed，请登记 unrecordable 而不是产出弱证据',
+    );
     return;
   }
   if (scenario === 'shell') {
@@ -2475,6 +2722,7 @@ async function probeEngineVersion(mod, engine) {
   if (engine === 'opencode') {
       return probeCliVersionSync(mod.resolveOpencodeCli(['--version']), /(\d+\.\d+\.\d+)/);
     }
+    if (engine === 'qoder') return mod.probeQoderVersion();
     if (engine === 'antigravity') {
       return probeCliVersionSync(
         mod.resolveAntigravityCli(['--version']),
@@ -2498,6 +2746,38 @@ async function prepareScenario(adapter, args) {
       );
     }
     await adapter.setPlanMode(true);
+  }
+}
+
+/** 录制中已知的引擎服务端口：静默看门狗强制退出前要按端口清理，避免留孤儿。 */
+const ACTIVE_ENGINE_PORTS = new Set();
+
+/** 端口监听者清理（opencode serve 会 double-fork：host.stop() 的树杀不到 daemon，
+ *  录制结束按端口兜底收尸，避免测试机堆一串常驻 serve）。返回被杀的 pid 数。 */
+function killPortListeners(port) {
+  if (!port) return 0;
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return 0;
+  try {
+    // 必须限定 `-sTCP:LISTEN`：不加时 lsof 会把「连着这个端口的客户端」也列出来，
+    // 而录制器自己就是那个客户端 —— 之前自杀了（exit 143，耗时恰好等于录制结束时刻）。
+    const found = spawnSync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    const pids = (found.stdout ?? '')
+      .split('\n')
+      .map((line) => Number(line.trim()))
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        /* already gone */
+      }
+    }
+    return pids.length;
+  } catch {
+    return 0;
   }
 }
 
@@ -2631,7 +2911,7 @@ async function runEngine(mod, engine, args, recorder, plan) {
       );
     try {
       if (args.scenario === 'resume') {
-        // agy 恢复 = ACP `session/load`（acpOpenSession 带 resumeSessionId）。
+        // agy 恢复优先走 ACP `session/resume`（acpOpenSession 带 resumeSessionId，旧版回退 session/load）。
         await runResumePhases({ engine, args, observer, recorder, makeAdapter });
         return observer.report;
       }
@@ -2704,12 +2984,110 @@ async function runEngine(mod, engine, args, recorder, plan) {
       await adapter.start();
       await prepareScenario(adapter, args);
       await runScenario(adapter, args, observer);
+      // pi 的 compact 走 RPC `{type:'compact'}`；短历史引擎直接回 noop
+      // （「会话内容太少，无需压缩」）。要触发需 `--prompt-file` 喂真实规模历史
+      // （阈值看上下文占用，不是回答长度）。
+      if (args.scenario === 'compact') await runCompactPhase(adapter, observer, recorder);
+    } finally {
+      await adapter.dispose().catch(() => undefined);
+    }
+    return observer.report;
+  }
+  if (engine === 'qoder') {
+    const observer = createScenarioObserver(args.scenario);
+    // 通道接缝（`QoderAdapterOptions.createChannel`）：入站 onMessage 记 `rpc:in`，
+    // 出站 request / notify / respond 记 `rpc:out`。包装只读记账，返回值与副作用不变。
+    const recordingChannel = (options) => {
+      const channel = mod.createQoderProcessChannel({
+        ...options,
+        onMessage: (msg) => {
+          recorder.record('rpc', 'in', msg);
+          options.onMessage(msg);
+        },
+      });
+      const request = channel.request.bind(channel);
+      const notify = channel.notify.bind(channel);
+      const respond = channel.respond.bind(channel);
+      const respondError = channel.respondError.bind(channel);
+      channel.request = (method, params, opts) => {
+        recorder.record('rpc', 'out', { method, params });
+        // 回执不经过 onMessage（transport 内部 `take(id)` 就直接 resolve 了），
+        // 所以只能在 request 边界上记「方法 + 结果」—— 这是适配器**真实收到**的值，
+        // 不是合成帧；回放按 method 队列配对（见 test/snapshot/qoder.replay.test.ts）。
+        return request(method, params, opts).then(
+          (result) => {
+            recorder.record('rpc', 'in', { method, result });
+            return result;
+          },
+          (err) => {
+            recorder.record('rpc', 'in', {
+              method,
+              error: { code: err?.code, message: err?.message ?? String(err) },
+            });
+            throw err;
+          },
+        );
+      };
+      channel.notify = (method, params) => {
+        recorder.record('rpc', 'out', { method, params });
+        notify(method, params);
+      };
+      channel.respond = (id, result) => {
+        recorder.record('rpc', 'out', { id, result });
+        respond(id, result);
+      };
+      channel.respondError = (id, code, message) => {
+        recorder.record('rpc', 'out', { id, error: { code, message } });
+        respondError(id, code, message);
+      };
+      return channel;
+    };
+    const makeAdapter = (extra = {}) =>
+      new mod.QoderAdapter(
+        {
+          cwd,
+          permissionMode: 'default',
+          turnTimeoutMin: 10,
+          ...(args.modelId ? { modelId: args.modelId } : {}),
+          createChannel: recordingChannel,
+          ...extra,
+        },
+        observer.emit,
+      );
+    if (args.scenario === 'resume') {
+      // qoder 的 resume 目标 = ACP sessionId（适配器走 `session/load`）。
+      await runResumePhases({ engine, args, observer, recorder, makeAdapter });
+      return observer.report;
+    }
+    const adapter = makeAdapter();
+    bindScenarioAnswerer(observer, adapter);
+    try {
+      await adapter.start();
+      await prepareScenario(adapter, args);
+      await runScenario(adapter, args, observer);
     } finally {
       await adapter.dispose().catch(() => undefined);
     }
     return observer.report;
   }
   if (engine === 'opencode') {
+    if (args.configProfile === 'permission-ask') {
+      // 只覆盖**本次子进程**（host 用 `{...process.env}` 起 serve），不碰用户配置文件。
+      // v2 的权限是按 agent 声明的（`agent.build.permission`），顶层 `permission` 不生效 ——
+      // 实测：顶层写法录不到审批，agent 级写法立刻能录（2026-11-12）。
+      if (process.env.OPENCODE_CONFIG_CONTENT === undefined) {
+        process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+          agent: { build: { permission: { bash: 'ask', edit: 'ask', external_directory: 'ask' } } },
+        });
+        console.error(
+          '[engine-wire-recorder] configProfile=permission-ask：已注入 agent 级 permission=ask（仅本次录制）',
+        );
+      } else {
+        console.error(
+          '[engine-wire-recorder] 警告：OPENCODE_CONFIG_CONTENT 已存在，permission-ask 档不覆盖它（记下的配置档可能名不副实）',
+        );
+      }
+    }
     const observer = createScenarioObserver(args.scenario);
     const host = new mod.OpencodeServerHost();
     const hub = new mod.OpencodeEventHub(host);
@@ -2731,20 +3109,47 @@ async function runEngine(mod, engine, args, recorder, plan) {
         hub,
         observer.emit,
       );
-    if (args.scenario === 'resume') {
-      // opencode 的 resume 目标是**服务端持久化的会话 id**（start() 的 engineSessionId）。
-      await runResumePhases({ engine, args, observer, recorder, makeAdapter });
-      return observer.report;
-    }
-    const adapter = makeAdapter();
-    bindScenarioAnswerer(observer, adapter);
+    let adapter;
     try {
-      await adapter.start();
-      await prepareScenario(adapter, args);
-      await runScenario(adapter, args, observer);
+      if (args.scenario === 'resume') {
+        // opencode 的 resume 目标是**服务端持久化的会话 id**（start() 的 engineSessionId）。
+        // 必须在同一个 try/finally 内运行，否则 resume 结束/报错会泄漏 host 与 opencode serve。
+        await runResumePhases({ engine, args, observer, recorder, makeAdapter });
+      } else {
+        adapter = makeAdapter();
+        bindScenarioAnswerer(observer, adapter);
+        await adapter.start();
+        const activePort = (() => {
+          try {
+            return new URL(host.url).port;
+          } catch {
+            return undefined;
+          }
+        })();
+        if (activePort !== undefined) ACTIVE_ENGINE_PORTS.add(activePort);
+        await prepareScenario(adapter, args);
+        await runScenario(adapter, args, observer);
+        // opencode 的 compaction 是**异步 Inbox 项**（HTTP 立即受理、收尾走
+        // `session.compaction.*`），没有第二个本地回合 —— runCompactPhase 等不到
+        // turn.ended 也没关系（30s 超时返回 false），帧边界与压缩证据仍会记进 report。
+        if (args.scenario === 'compact') await runCompactPhase(adapter, observer, recorder);
+      }
     } finally {
-      await adapter.dispose().catch(() => undefined);
+      await adapter?.dispose().catch(() => undefined);
+      const serverPort = (() => {
+        try {
+          return new URL(host.url).port;
+        } catch {
+          return undefined;
+        }
+      })();
       host.stop();
+      if (serverPort !== undefined) ACTIVE_ENGINE_PORTS.delete(serverPort);
+      // serve 可能已经 double-fork（ppid=1），树杀不到 —— 按端口补一刀。
+      const killed = killPortListeners(serverPort);
+      if (killed > 0) {
+        console.error(`[engine-wire-recorder] 已清理 ${killed} 个残留 opencode serve（端口 ${serverPort}）`);
+      }
     }
     return observer.report;
   }
@@ -2773,8 +3178,11 @@ async function runEngine(mod, engine, args, recorder, plan) {
     await adapter.start();
     await prepareScenario(adapter, args);
     await runScenario(adapter, args, observer);
-    // 注意：omp 不支持 compact 场景（引擎对「内容太少」的会话直接回 noop：
-    // 「会话内容太少，无需压缩」；短回合压不出东西，长回合也只是变慢、仍 noop）。
+    // omp 的 compact 走 RPC `{type:'compact'}`；引擎对「内容太少」的会话回 noop
+    // （「会话内容太少，无需压缩」）。短回合压不出东西，长回合需要 `--prompt-file`
+    // 喂真实规模历史（argv 单参数上限 128KB，塞不下 ~10 万 token）。
+    // 调用失败会由 runCompactPhase 的断言/异常如实暴露，不静默当成功。
+    if (args.scenario === 'compact') await runCompactPhase(adapter, observer, recorder);
   } finally {
     await adapter.dispose().catch(() => undefined);
   }
@@ -2821,14 +3229,73 @@ export async function recordScenario(args) {
     });
     console.log(
       `[engine-wire-recorder] 真实会话提醒：将启动真实引擎并产生模型用量/费用 ` +
-        `(home=${plan.homeMode}, cwd=${plan.cwdMode}, configProfile=probe-default, scenario=${args.scenario})`,
+        `(home=${plan.homeMode}, cwd=${plan.cwdMode}, configProfile=${args.configProfile}, scenario=${args.scenario})`,
     );
     const bundle = await buildRecorderBundle(tempRoot, plan.electronHome);
     const mod = await import(`${pathToFileURL(bundle).href}?v=${Date.now()}`);
     const engineVersion = args.engineVersion ?? (await probeEngineVersion(mod, args.engine));
     restoreFetch = installFetchTap(recorder);
     restoreWs = installWsTap(mod.WebSocket, recorder);
-    const report = await runEngine(mod, args.engine, args, recorder, plan);
+    // 静默看门狗：引擎/provider 无响应时不要死等到外层超时（opencode 实测会挂 10 分钟）。
+    // 任何协议帧都算活动；超过 --idle-timeout（默认 240s）没有任何帧即中止，
+    // 避免「看着像在录、其实一直等 provider」。**竞速结束后必须清定时器**：否则成功
+    // 录完之后它还会在后台数秒，到点把整个进程杀掉（写盘成功但退出码 2 的假失败）。
+    const idleLimitMs = (args.idleTimeoutSec ?? 240) * 1000;
+    let idleTimer;
+    const idleGuard = new Promise(() => {
+      idleTimer = setInterval(() => {
+        if (Date.now() - recorder.lastFrameAt <= idleLimitMs) return;
+        // 先按端口清理已知的引擎服务，再带明确信息硬退出（适配器 dispose 可能挂住）。
+        let killed = 0;
+        for (const port of ACTIVE_ENGINE_PORTS) killed += killPortListeners(port);
+        console.error(
+          `[engine-wire-recorder] 失败：录制静默超过 ${Math.round(idleLimitMs / 1000)}s` +
+            '（引擎/提供方无响应）；已中止录制。' +
+            (killed > 0 ? `（清理 ${killed} 个残留引擎服务）` : '') +
+            '可用 --idle-timeout <秒> 放宽，或先确认引擎凭据/网络。',
+        );
+        // `--keep-wire`：**静默中止也必须落盘**。这条路径以前直接 process.exit(2)，
+        // 而 keep-wire 的 dump 在 runEngine 返回之后 —— 于是「0 帧」和「有帧但没等够」
+        // 在现场看起来一模一样（这正是排查 antigravity 工具类场景时的困境）。
+        // 现在把已收到的帧（可能是 0 条）连同中止原因一起写出来：**帧数为 0 本身就是答案**。
+        if (args.keepWire === true) {
+          try {
+            mkdirSync(args.output, { recursive: true });
+            const header = [
+              'engine-wire-recorder',
+              `engine=${args.engine}`,
+              `scenario=${args.scenario}`,
+              'failed=true',
+              'aborted=idle-timeout',
+              `idleTimeoutSec=${Math.round(idleLimitMs / 1000)}`,
+              `frames=${recorder.lines.length}`,
+              'sanitized',
+            ].join(' | ');
+            writeFileSync(join(args.output, 'wire.failed.jsonl'), wireJsonl(recorder, header), {
+              encoding: 'utf8',
+              mode: 0o600,
+            });
+            console.error(
+              `[engine-wire-recorder] 已把静默中止的现场写到 ${join(args.output, 'wire.failed.jsonl')}` +
+                `（已收 ${recorder.lines.length} 帧）`,
+            );
+          } catch (err) {
+            console.error(`[engine-wire-recorder] 静默中止的现场落盘失败：${String(err)}`);
+          }
+        }
+        process.exit(2);
+      }, 5000);
+      idleTimer.unref?.();
+    });
+    let report;
+    try {
+      report = await Promise.race([
+        runEngine(mod, args.engine, args, recorder, plan),
+        idleGuard,
+      ]);
+    } finally {
+      clearInterval(idleTimer);
+    }
     restoreFetch();
     restoreWs();
     restoreFetch = () => {};
@@ -2843,9 +3310,16 @@ export async function recordScenario(args) {
       // 只写 `wire.failed.jsonl`（**绝不**写 snapshot.json），用于看清「到底有没有那帧」。
       if (args.keepWire === true) {
         mkdirSync(args.output, { recursive: true });
+        const failedHeader = [
+          'engine-wire-recorder',
+          `engine=${args.engine}`,
+          `scenario=${args.scenario}`,
+          'failed=true',
+          'sanitized',
+        ].join(' | ');
         writeFileSync(
           join(args.output, 'wire.failed.jsonl'),
-          wireJsonl(recorder, { engine: args.engine, scenario: args.scenario, failed: true }),
+          wireJsonl(recorder, failedHeader),
           { encoding: 'utf8', mode: 0o600 },
         );
         console.error(`[engine-wire-recorder] 已把失败现场写到 ${join(args.output, 'wire.failed.jsonl')}`);
@@ -2860,16 +3334,17 @@ export async function recordScenario(args) {
         scenario: args.scenario,
         description:
           args.description ??
-          `${args.engine} ${args.scenario}: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）`,
+          `${args.engine} ${args.scenario}: 公开适配器直连录制（configProfile=${args.configProfile}，非 SessionManager 生产装配；脱敏，source=recorded）`,
         engineVersion: engineVersion ?? 'unknown',
         engineVersionSource:
           args.engineVersion !== undefined ? 'flag' : engineVersion !== undefined ? 'probe' : 'unknown',
         protocolGen: args.protocolGen ?? defaults.protocolGen,
         normalizer: defaults.normalizer,
-        configProfile: 'probe-default',
+        configProfile: args.configProfile,
         assembly: 'public-adapter-direct',
         serverPolicy: 'own-process',
         isolation: { home: plan.homeMode, cwd: plan.cwdMode },
+        ...(args.modelId ? { modelId: args.modelId } : {}),
         ...(Array.isArray(report.phases) ? { phases: report.phases } : {}),
       },
       { force: args.force },
@@ -2881,7 +3356,7 @@ export async function recordScenario(args) {
       protocolGen: args.protocolGen ?? defaults.protocolGen,
       stopReason: report.lastStop,
       scenario: args.scenario,
-      configProfile: 'probe-default',
+      configProfile: args.configProfile,
       isolation: { home: plan.homeMode, cwd: plan.cwdMode },
     };
   } finally {
@@ -3091,6 +3566,65 @@ export async function runSelftest(options = {}) {
       );
       const freeformName = sanitizeForWire({ type: 'tool_use', name: 'my custom tool' }, { pathTokens });
       assert(String(freeformName.name).startsWith('<text:length='), '含空白的 tool_use.name 必须仍占位');
+      // opencode v2 的工具名在 `session.tool.*` 载荷的 `data.name`（比 payload 低一层）：
+      // 不放行会让回放里 subagent/edit/bash 全部退化成 other —— 后台登记、编辑卡、
+      // 子代理卡的分支根本进不去（真机教训：background 夹具录到了后台派发帧，
+      // 回放却一条 background.status 都没有）。非工具帧的同名键仍必须占位。
+      const ocTool = sanitizeForWire(
+        {
+          channel: 'ws',
+          direction: 'in',
+          payload: { type: 'session.tool.input.started', data: { id: 'call_1', name: 'subagent' } },
+        },
+        { pathTokens },
+      );
+      assert(
+        ocTool.payload.data.name === 'subagent',
+        'opencode 工具帧的 data.name 必须保真（否则回放 toolKind/子代理分支全退化）',
+      );
+      const ocFreeform = sanitizeForWire(
+        { payload: { type: 'session.tool.input.started', data: { name: 'my custom tool' } } },
+        { pathTokens },
+      );
+      assert(
+        String(ocFreeform.payload.data.name).startsWith('<text:length='),
+        'opencode 工具帧里含空白的 name 必须仍占位',
+      );
+      const ocNonTool = sanitizeForWire(
+        { payload: { type: 'session.renamed', data: { name: '重构引擎适配层的会话' } } },
+        { pathTokens },
+      );
+      assert(
+        String(ocNonTool.payload.data.name).startsWith('<text:length='),
+        '非工具帧的 name（会话标题等自然语言）必须仍占位',
+      );
+      const ocDeepName = sanitizeForWire(
+        {
+          payload: {
+            type: 'session.tool.input.started',
+            data: { name: 'edit', args: { name: 'secret-user-name' } },
+          },
+        },
+        { pathTokens },
+      );
+      assert(ocDeepName.payload.data.name === 'edit', 'session.tool.* 直接 data.name 应保真');
+      assert(
+        String(ocDeepName.payload.data.args.name).startsWith('<text:length='),
+        'session.tool.* 深层 data.args.name 不得豁免脱敏',
+      );
+      const slugTokenized = sanitizeForWire(
+        { memoryPath: `${homedir()}/.claude/projects/-home-testuser-proj-x/memory/` },
+        {
+          pathTokens: [
+            { token: '<cwd>', path: '/home/testuser/proj-x' },
+            { token: '<home>', path: '/home/testuser' },
+          ],
+        },
+      );
+      assert(
+        String(slugTokenized.memoryPath).includes('<cwd-slug>') && !String(slugTokenized.memoryPath).includes('testuser'),
+        '破折号编码的工作区路径 slug（-home-...）必须一起令牌化',
+      );
       // 新引擎白名单：结构键保真，正文仍占位。
       const claude = sanitizeForWire(
         {
@@ -3409,6 +3943,8 @@ export async function runSelftest(options = {}) {
       assert(!readdirSync(output).some((name) => name.endsWith('.tmp')), '临时文件未清理');
       const snapshot = JSON.parse(readFileSync(join(output, 'snapshot.json'), 'utf8'));
       assert(snapshot.source === 'recorded', 'snapshot.source 必须为 recorded');
+      assert(typeof snapshot.recordedAt === 'string' && snapshot.recordedAt.length > 0, 'snapshot 必须写入 recordedAt');
+      assert(snapshot.sanitizerPolicy === SANITIZER_POLICY, 'snapshot 必须写入 sanitizerPolicy');
       assert(snapshot.configProfile === 'probe-default', 'snapshot 必须标注 probe-default');
       assert(snapshot.assembly === 'public-adapter-direct', 'snapshot 必须标注装配方式');
       assert(snapshot.serverPolicy === 'own-process', 'snapshot 必须标注自有进程策略');
@@ -3532,7 +4068,7 @@ export async function runSelftest(options = {}) {
       assert(explicit.workspace === resolve(tempRoot), '--cwd 应使用真实工作区');
     });
 
-    await check('scenario 参数：七场景、默认 prompt、--prompt 覆盖、互斥 home 开关', () => {
+    await check('scenario 参数：七场景、默认 prompt、--prompt 覆盖/文件、互斥 home 开关', async () => {
       for (const scenario of SCENARIO_NAMES) {
         const parsed = parseArgs(['--engine', 'omp', '--scenario', scenario]);
         assert(parsed.prompt === SCENARIO_DEFINITIONS[scenario].prompt, `${scenario} 默认 prompt 不符`);
@@ -3544,6 +4080,34 @@ export async function runSelftest(options = {}) {
       );
       const custom = parseArgs(['--engine', 'omp', '--scenario', 'edit', '--prompt', 'CUSTOM']);
       assert(custom.prompt === 'CUSTOM', '--prompt 未覆盖默认');
+      // --prompt-file：大提示词（compact 实验要 ~10 万 token 历史）走文件，绕开 argv 上限。
+      {
+        const { tmpdir } = await import('node:os');
+        const { join } = await import('node:path');
+        const { writeFileSync, rmSync } = await import('node:fs');
+        const file = join(tmpdir(), `wire-prompt-${process.pid}.txt`);
+        writeFileSync(file, 'FROM_FILE', 'utf8');
+        try {
+          const fromFile = parseArgs(['--engine', 'omp', '--scenario', 'compact', '--prompt-file', file]);
+          assert(fromFile.prompt === 'FROM_FILE', '--prompt-file 未读入内容');
+          let both = false;
+          try {
+            parseArgs(['--engine', 'omp', '--scenario', 'edit', '--prompt', 'A', '--prompt-file', file]);
+          } catch {
+            both = true;
+          }
+          assert(both, '--prompt 与 --prompt-file 同时给应报错');
+          let missing = false;
+          try {
+            parseArgs(['--engine', 'omp', '--scenario', 'edit', '--prompt-file', join(tmpdir(), 'no-such-file.txt')]);
+          } catch {
+            missing = true;
+          }
+          assert(missing, '--prompt-file 读不到应报错');
+        } finally {
+          rmSync(file, { force: true });
+        }
+      }
       let bad = false;
       try {
         parseArgs(['--engine', 'omp', '--scenario', 'nope']);
@@ -3587,13 +4151,84 @@ export async function runSelftest(options = {}) {
             `${scenario} 提示词没有点名具体工具（引擎会走前台/不触发）：${String(prompt).slice(0, 80)}`,
           );
           if (scenario === 'background') {
+            // 「后台标记」按引擎不同：claude/kimi/dsh 是 Bash 的 `run_in_background`，
+            // opencode 是 task 工具的 `background: true`。两者都算点名（否则会把
+            // 合法的引擎级提示词误判成「没写后台开关」）。
             assert(
-              /run_in_background/i.test(prompt),
-              `${scenario} 提示词没写 run_in_background（实测不写就不会产生后台任务）`,
+              // 后台标记按引擎不同：claude/kimi/dsh 是 `run_in_background`，opencode 是
+              // `background: true`，antigravity 则是 `run_command` 的 `WaitMsBeforeAsync`
+              // （agy 超时即转后台；实测「等 stdin 的命令」最稳定触发）。
+              /run_in_background|background\s*[:=]\s*true|WaitMsBeforeAsync/i.test(prompt),
+              `${scenario} 提示词没写后台开关（run_in_background / background:true）：实测不写就不会产生后台任务`,
             );
           }
         }
       }
+    });
+
+    await check('--settle-after-turn：非负数秒解析，负数/非数字拒绝', () => {
+      assert(
+        parseArgs(['--engine', 'kimi', '--settle-after-turn', '45']).settleAfterTurnSec === 45,
+        '--settle-after-turn 解析失败',
+      );
+      assert(
+        parseArgs(['--engine', 'kimi']).settleAfterTurnSec === undefined,
+        '默认不应设置 settleAfterTurnSec',
+      );
+      assert(
+        parseArgs(['--engine', 'kimi', '--settle-after-turn', '0']).settleAfterTurnSec === 0,
+        '0 应合法（显式关掉额外观察窗）',
+      );
+      for (const bad of ['-1', 'abc']) {
+        let threw = false;
+        try {
+          parseArgs(['--engine', 'kimi', '--settle-after-turn', bad]);
+        } catch {
+          threw = true;
+        }
+        assert(threw, `--settle-after-turn ${bad} 必须拒绝`);
+      }
+      assert(usage().includes('--settle-after-turn'), '--help 缺 --settle-after-turn');
+    });
+
+    await check('--help 必须列全「排障/落盘」两个易忘开关', () => {
+      // 体检失败时最需要的两个开关，如果 `--help` 里没有，操作者根本不会知道：
+      //   · --keep-wire：失败时保留现场；
+      //   · --force：覆盖既有夹具。
+      const text = usage();
+      assert(text.includes('--keep-wire'), '--help 缺 --keep-wire（失败排障通道不可发现）');
+      assert(text.includes('--force'), '--help 缺 --force');
+    });
+
+    await check('失败原因带 error 标识摘要（自由文本绝不外露）', () => {
+      // 401 凭据：给出 source + status + 码，操作者一眼知道是「没登录」而不是「引擎坏了」。
+      assert(
+        errorDigest({ source: 'provider', status: 401, code: 'provider.auth', message: 'Bearer sk-xxx invalid' }) ===
+          'source=provider status=401 code=provider.auth',
+        '标识摘要未按预期拼装（或把自由文本 message 带了出来）',
+      );
+      // 适配器常用「原始 message 兜底 code」：句子形态的 code 必须被丢弃。
+      assert(
+        errorDigest({ source: 'provider', code: 'request failed: 401 Unauthorized' }) === 'source=provider',
+        '非标识符形态的 code 被外露了（可能带出 provider 原文）',
+      );
+      assert(errorDigest(null) === '', '空事件应给空摘要');
+      // 失败消息真的把它带上（升维：从「1 条 error 事件」到「provider.auth 401」）。
+      let message = '';
+      try {
+        assertScenarioOutcome(
+          'basic-turn',
+          { scenario: 'basic-turn', ended: 1, endTurn: 1, errors: 1, answerErrors: [], errorDigests: ['source=provider status=401 code=provider.auth'], activity: true },
+          '/tmp',
+          'claude',
+        );
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      assert(
+        message.includes('provider.auth') && message.includes('status=401'),
+        `失败消息没带摘要：${message}`,
+      );
     });
 
     await check('background：账本没被点亮即红（status{alive}/task.upsert 二选一）', () => {
@@ -3819,32 +4454,76 @@ export async function runSelftest(options = {}) {
         noShell = /shell 工具卡/.test(err?.message ?? '');
       }
       assert(noShell, '没有命令卡时必须拒绝');
-      // shell-error：失败命令的卡必须不是 completed（成功/失败状态不许糊在一起）。
+      // shell-error：判据看**终态卡**（2026-11-12 修：旧实现取第一张开卡 → 恒真）。
       assertScenarioOutcome(
         'shell-error',
         { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'failed' }] },
         dir,
+        'claude',
       );
+      // 开卡(in_progress)+终态(failed)：通过，且证明判据取的是最后一张。
+      assertScenarioOutcome(
+        'shell-error',
+        {
+          ...base,
+          toolCards: [
+            { toolName: 'Bash', toolKind: 'execute', status: 'in_progress' },
+            { toolName: 'Bash', toolKind: 'execute', status: 'failed' },
+          ],
+        },
+        dir,
+        'claude',
+      );
+      // 只有开卡（没有终态）必须红 —— 旧实现正是在这里假绿。
+      let onlyOpenFailed = false;
+      try {
+        assertScenarioOutcome(
+          'shell-error',
+          { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'in_progress' }] },
+          dir,
+          'claude',
+        );
+      } catch (err) {
+        onlyOpenFailed = /未体现失败/.test(err?.message ?? '');
+      }
+      assert(onlyOpenFailed, '只有开卡（in_progress）时 shell-error 必须拒绝');
+      // 协议不把非零退出映射到状态机的引擎（agy/qoder/opencode）：终态 completed 放行。
+      for (const statuslessEngine of ['antigravity', 'dsh', 'opencode', 'pi', 'qoder']) {
+        assertScenarioOutcome(
+          'shell-error',
+          { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'completed' }] },
+          dir,
+          statuslessEngine,
+        );
+      }
       let shellErrorGreen = false;
       try {
         assertScenarioOutcome(
           'shell-error',
           { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'completed' }] },
           dir,
+          'claude',
         );
       } catch (err) {
         shellErrorGreen = /未体现失败/.test(err?.message ?? '');
       }
       assert(shellErrorGreen, 'shell-error 在命令卡 completed 时必须拒绝');
-      // plan：必须观察到 modes.update{planMode:true}（本地旗标不算数）。
-      assertScenarioOutcome('plan', { ...base, planModeAcks: 1 }, dir);
+      // plan：模式与真实计划输出缺一不可（正文、plan.update、计划产物均可）。
+      assertScenarioOutcome('plan', { ...base, planModeAcks: 1, planOutput: true }, dir);
       let planNotApplied = false;
       try {
-        assertScenarioOutcome('plan', { ...base, planModeAcks: 0 }, dir);
+        assertScenarioOutcome('plan', { ...base, planModeAcks: 0, planOutput: true }, dir);
       } catch (err) {
         planNotApplied = /planMode:true/.test(err?.message ?? '');
       }
       assert(planNotApplied, 'plan 没有 modes.update{planMode:true} 时必须拒绝');
+      let planOutputMissing = false;
+      try {
+        assertScenarioOutcome('plan', { ...base, planModeAcks: 1, planOutput: false }, dir);
+      } catch (err) {
+        planOutputMissing = /计划正文/.test(err?.message ?? '');
+      }
+      assert(planOutputMissing, 'plan 只有模式旗标、没有计划输出时必须拒绝');
       // steer：只认「受理」结果（adapter.steer 返回 true）；false 必须红。
       assertScenarioOutcome('steer', { ...base, steerAccepted: true }, dir);
       let steerRejected = false;
@@ -3875,6 +4554,42 @@ export async function runSelftest(options = {}) {
       const parsed = parseArgs(['--engine', 'kimi', '--scenario', 'basic-turn']);
       assert(parsed.engine === 'kimi' && parsed.scenario === 'basic-turn', '合法参数解析失败');
       assert(parsed.output.endsWith(join('test', 'snapshots', 'kimi', 'basic-turn')), '默认输出路径不符');
+      // 配置档：默认 probe-default；permission-ask 只对 opencode 放行；非法标识拒绝。
+      assert(parseArgs(['--engine', 'opencode']).configProfile === 'probe-default', '默认配置档必须 probe-default');
+      assert(
+        parseArgs(['--engine', 'opencode', '--config-profile', 'permission-ask']).configProfile ===
+          'permission-ask',
+        '--config-profile 未透传',
+      );
+      for (const badProfile of ['', 'Permission_Ask', '-x']) {
+        let rejectedProfile = false;
+        try {
+          parseArgs(['--engine', 'opencode', '--config-profile', badProfile]);
+        } catch {
+          rejectedProfile = true;
+        }
+        assert(rejectedProfile, `--config-profile ${JSON.stringify(badProfile)} 必须拒绝`);
+      }
+      let profileLeak = false;
+      try {
+        parseArgs(['--engine', 'kimi', '--config-profile', 'permission-ask']);
+      } catch (err) {
+        profileLeak = /目前只对 opencode 实现/.test(err instanceof Error ? err.message : String(err));
+      }
+      assert(profileLeak, '非 opencode 引擎声明 permission-ask 档必须拒绝（不许谎报配置档）');
+      // 静默看门狗：默认不开（undefined = 用 240s 默认值），显式给正数秒才生效；
+      // 0 / 负数 / 非数字必须拒绝（否则会把「关掉看门狗」误当合法配置）。
+      assert(parseArgs(['--engine', 'kimi']).idleTimeoutSec === undefined, '默认不应设置 idleTimeoutSec');
+      assert(parseArgs(['--engine', 'kimi', '--idle-timeout', '30']).idleTimeoutSec === 30, 'idle-timeout 解析失败');
+      for (const badValue of ['0', '-5', 'abc']) {
+        let rejected = false;
+        try {
+          parseArgs(['--engine', 'kimi', '--idle-timeout', badValue]);
+        } catch {
+          rejected = true;
+        }
+        assert(rejected, `--idle-timeout ${badValue} 必须拒绝`);
+      }
       // 注册表：新引擎的 normalizer/protocolGen 必须与未来 replay 夹具完全一致；
       // 只加 bundle 导出、忘了注册表时 CLI 必须立刻拒（不能落到 omp 兜底）。
       const expectedDefaults = {
@@ -3913,7 +4628,7 @@ export async function runSelftest(options = {}) {
       for (const engine of ENGINE_NAMES) {
         assert(derivedMessage.includes(engine), `引擎报错未从注册表派生：缺少 ${engine}`);
       }
-      assert(ENGINE_NAMES.length === 8, `注册表引擎数应为 8，实际 ${ENGINE_NAMES.length}`);
+      assert(ENGINE_NAMES.length === 9, `注册表引擎数应为 9，实际 ${ENGINE_NAMES.length}`);
       let badScenario = false;
       try {
         parseArgs(['--engine', 'omp', '--scenario', '../escape']);
@@ -3981,7 +4696,10 @@ const invokedDirectly =
 if (invokedDirectly) {
   main()
     .then((code) => {
-      if (typeof code === 'number') process.exitCode = code;
+      // 录制是同步写盘 + 已经显式收尾的：显式退出而不是等事件循环自动排空 ——
+      // 引擎（opencode serve 等）可能留下继承的管道/daemon 句柄，进程会一直挂着，
+      // 表现为「夹具已写盘、recorder 却不退出」，上层 spawnSync 只能等到超时。
+      process.exit(typeof code === 'number' ? code : 0);
     })
     .catch((err) => {
       const detail =

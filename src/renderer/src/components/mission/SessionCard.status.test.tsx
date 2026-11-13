@@ -135,4 +135,25 @@ describe('SessionCard 完成徽章颜色契约', () => {
       expect(statusBadge.querySelector('svg')).not.toBeNull();
     }
   });
+
+  it('interrupted 卡片采用纵向 flex 布局并将「继续处理」按钮包在 mt-auto 底部容器中以对齐同排卡片', async () => {
+    const container = await mountCard(
+      mockMeta({ status: 'idle', interrupted: { at: 2000 } }),
+      'interrupted',
+    );
+    const card = container.querySelector('[data-mc-card="s-status-1"]');
+    expect(card).not.toBeNull();
+    expect(card?.classList.contains('flex')).toBe(true);
+    expect(card?.classList.contains('flex-col')).toBe(true);
+
+    const resumeBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('继续处理'),
+    );
+    expect(resumeBtn).toBeDefined();
+    const footer = resumeBtn?.parentElement;
+    expect(footer).not.toBeNull();
+    expect(footer).not.toBe(card);
+    expect(footer?.classList.contains('mt-auto')).toBe(true);
+    expect(footer?.classList.contains('pt-2')).toBe(true);
+  });
 });

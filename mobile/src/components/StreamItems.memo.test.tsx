@@ -318,3 +318,43 @@ describe('手机端历史审批结算', () => {
     expect(host.textContent).not.toContain('Waiting for approval');
   });
 });
+
+describe('RenderItemNode 透传 awaiting / bgActive 至驻留活动窗', () => {
+  it('翻转 ctx.bgActive / ctx.awaiting 时驻留 ActivityGroup 顶栏同步更新不被 memo 吞掉', async () => {
+    const msgs: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'go', createdAt: 1000 },
+      {
+        kind: 'tool_call',
+        id: 't1',
+        turnId: 1,
+        title: 'npm test',
+        toolKind: 'execute',
+        toolName: 'bash',
+        status: 'completed',
+        createdAt: 1100,
+      },
+    ];
+    const items = buildRenderItems(msgs, { turnActive: true });
+    const groupItem = items.find((it) => it.type === 'tools');
+    expect(groupItem?.type).toBe('tools');
+    if (!groupItem) return;
+
+    await act(async () => {
+      root.render(<RenderItemNode it={groupItem} ctx={makeCtx({ busy: true })} />);
+    });
+    expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
+    expect(host.textContent).toContain('Working…');
+
+    await act(async () => {
+      root.render(<RenderItemNode it={groupItem} ctx={makeCtx({ busy: true, bgActive: true })} />);
+    });
+    expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
+    expect(host.textContent).toContain('Waiting…');
+
+    await act(async () => {
+      root.render(<RenderItemNode it={groupItem} ctx={makeCtx({ busy: true, bgActive: false, awaiting: true })} />);
+    });
+    expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('awaiting');
+    expect(host.textContent).toContain('Waiting for approval');
+  });
+});

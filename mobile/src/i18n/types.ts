@@ -1015,6 +1015,22 @@ export interface MobileTranslations {
   cronInterruptedProgress: string;
   cronInterruptedResume: string;
   cronInterruptedDismiss: string;
+  interruptedCardSingleTitle: string;
+  interruptedCardMultiTitle: string;
+  interruptedResume: string;
+  interruptedResumeTask: string;
+  interruptedResumeAll: string;
+  interruptedResuming: string;
+  interruptedKindCron: string;
+  interruptedDismiss: string;
+  interruptedDismissToast: string;
+  interruptedPillLabel: string;
+  interruptedPillDismissToast: string;
+  interruptedResumeStarted: string;
+  interruptedResumeBatchDone: string;
+  interruptedResumeFailed: string;
+  interruptedBusy: string;
+  raceHomeResumeAll: string;
   cronRunSummaryOk: string;
   cronRunSummaryFail: string;
   cronRunRetryFailed: string;
@@ -1655,6 +1671,10 @@ export interface MobileTranslations {
   antigravityCopyFailed: string;
   antigravityAutoSwitch: string;
   antigravityAutoSwitchHint: string;
+  antigravitySingleAccountTitle: string;
+  antigravitySingleAccountHint: string;
+  antigravityDefaultAccount: string;
+  antigravityAccountRestrictedSingle: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

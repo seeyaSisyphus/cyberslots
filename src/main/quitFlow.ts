@@ -43,6 +43,13 @@ export class QuitFlow {
 
   constructor(private readonly hooks: QuitFlowHooks) {}
 
+  /** 应用重启免二次确认，但仍走同一套引擎与服务清理。 */
+  restart(): void {
+    if (this.cleanedUp) return;
+    this.approved = true;
+    this.hooks.requestQuit();
+  }
+
   beforeQuit(event: BeforeQuitEvent): void {
     if (this.cleanedUp) return;
     if (!this.hooks.hasSessions()) {

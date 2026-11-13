@@ -3,9 +3,10 @@
   "entries": [
     {
       "engine": "antigravity",
-      "version": "1.5.5",
+      "version": "1.5.8",
       "scenarios": [
         "approval",
+        "background",
         "basic-turn",
         "cancel",
         "edit",
@@ -18,7 +19,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "4a09d9fff370366be7726aa167707f6113d3372a53d495310bce279db5526f97",
+      "evidenceSha256": "9e8dbe4df12a571af7cd6ad5d9c2bf623b6738e60f8b0801403ea06764b71efb",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -44,7 +45,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "ce3b0ec6fcdf10f26710388f070d4211d6b41d8c3728da857fbcefef00762995",
+      "evidenceSha256": "a8f44de0f67063f0f27287777e03a783d499677af05ecac616085e541bb8c22a",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -110,7 +111,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "354dc5c2b9eb6d24c6347c15305d3d0ddd3f11f9e27947fba566222ccfdfae26",
+      "evidenceSha256": "8c7afd1baa216ba13f152a9d8f0ddb517ace5fa06d8768274f19b58deae78490",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -136,7 +137,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "8a01e9d4023256d8501b537e24682634b81304eb93b3c2075b22b9578a34c30a",
+      "evidenceSha256": "ac67f0b24535f0b6291bf9196b14cf024cd7e6cf1362219e4c7b71141fc9f0a8",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -151,6 +152,7 @@
         "background",
         "basic-turn",
         "cancel",
+        "compact",
         "edit",
         "question",
         "question-multi",
@@ -160,7 +162,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "2856ee6114900d04b8499a4dc7235272f93e53597d22f1e2298c9cbb73a4d6ad",
+      "evidenceSha256": "0e862d389dae6bcaf3809e108c212db86436f3fb9bb176eebcdc9de02022de30",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -171,8 +173,11 @@
       "engine": "opencode",
       "version": "2.2.7",
       "scenarios": [
+        "approval",
+        "background",
         "basic-turn",
         "cancel",
+        "compact",
         "edit",
         "plan",
         "question",
@@ -182,7 +187,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "f35d9b49d685f05efab67b7a392c60a012d78a73eb477abf464bb6075365be4c",
+      "evidenceSha256": "358ab44711c9e1d10954656716837cafcaac81fddcdc5f2a3a37d4d36fdfb677",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -200,7 +205,26 @@
         "shell",
         "steer"
       ],
-      "evidenceSha256": "c32e900c03a94bc39f0ad668f685cec6b987be91a401a18b757ad87b904751c4",
+      "evidenceSha256": "97cab84394c804ab7979b128e64cf3d1011d87acbd38986636a0ce6ac0bdf986",
+      "recordedAt": null,
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "legacy-unknown-v0",
+      "anomalies": [],
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "qoder",
+      "version": "1.1.86",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "subagent"
+      ],
+      "evidenceSha256": "d606bed45fd26337835307aff430b042e9900cc695e81a4123ab315bb0d15184",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",

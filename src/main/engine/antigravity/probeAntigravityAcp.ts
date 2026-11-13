@@ -1,4 +1,4 @@
-import type { NewSessionResponse, SessionNotification } from '@agentclientprotocol/sdk';
+import type { ListSessionsResponse, NewSessionResponse, SessionNotification } from '@agentclientprotocol/sdk';
 
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
@@ -17,7 +17,13 @@ import { resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntig
 export type AntigravityAcpProbeResult =
   | { status: 'initialized'; initialize: AntigravityInitializeInfo; sessionUpdates: SessionNotification[] }
   | { status: 'auth-required'; initialize: AntigravityInitializeInfo; sessionUpdates: SessionNotification[] }
-  | { status: 'session-created'; initialize: AntigravityInitializeInfo; session: NewSessionResponse; sessionUpdates: SessionNotification[] };
+  | {
+      status: 'session-created';
+      initialize: AntigravityInitializeInfo;
+      session: NewSessionResponse;
+      sessions?: ListSessionsResponse['sessions'];
+      sessionUpdates: SessionNotification[];
+    };
 
 export interface AntigravityAcpProbeOptions {
   cliPath?: string;
@@ -27,7 +33,7 @@ export interface AntigravityAcpProbeOptions {
   requestTimeoutMs?: number;
   resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
-  onError?: (phase: 'initialize' | 'session/new' | 'session/close', error: Error) => void;
+  onError?: (phase: 'initialize' | 'session/new' | 'session/list' | 'session/close', error: Error) => void;
 }
 
 export async function probeAntigravityAcp(options: AntigravityAcpProbeOptions = {}): Promise<AntigravityAcpProbeResult> {
@@ -57,7 +63,7 @@ export async function probeAntigravityAcp(options: AntigravityAcpProbeOptions = 
     },
   );
 
-  let phase: 'initialize' | 'session/new' | 'session/close' = 'initialize';
+  let phase: 'initialize' | 'session/new' | 'session/list' | 'session/close' = 'initialize';
   try {
     const rawInitialize = await deadline(acpProcess.connection.initialize({
       protocolVersion: 1,
@@ -82,11 +88,16 @@ export async function probeAntigravityAcp(options: AntigravityAcpProbeOptions = 
       throw error;
     }
 
+    let sessions: ListSessionsResponse['sessions'] | undefined;
+    if (acpProcess.connection.listSessions && initialize.capabilities.sessions.list) {
+      phase = 'session/list';
+      sessions = (await deadline(acpProcess.connection.listSessions({}), 'session/list')).sessions;
+    }
     if (acpProcess.connection.closeSession && initialize.capabilities.sessions.close) {
       phase = 'session/close';
       await deadline(acpProcess.connection.closeSession({ sessionId: session.sessionId }), 'session/close');
     }
-    return { status: 'session-created', initialize, session, sessionUpdates };
+    return { status: 'session-created', initialize, session, ...(sessions ? { sessions } : {}), sessionUpdates };
   } catch (error) {
     const normalized = error instanceof Error ? error : new Error(String(error));
     options.onError?.(phase, normalized);
@@ -96,6 +107,6 @@ export async function probeAntigravityAcp(options: AntigravityAcpProbeOptions = 
   }
 }
 
-export function logAntigravityAcpProbeError(phase: 'initialize' | 'session/new' | 'session/close', error: Error): void {
+export function logAntigravityAcpProbeError(phase: 'initialize' | 'session/new' | 'session/list' | 'session/close', error: Error): void {
   log.warn('engine.antigravity', 'ACP probe failed', { phase, error: error.message });
 }

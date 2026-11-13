@@ -21,6 +21,8 @@ export interface AcpSessionUpdateHandlers {
   onAgentText(text: string): void;
   /** `agent_thought_chunk` 的思考文本（空文本不回调）。 */
   onAgentThought(text: string): void;
+  /** `user_message_chunk` 的文本（默认忽略；仅用于识别引擎注入的系统/子代理消息，绝不当用户回声）。 */
+  onUserText?(text: string): void;
   /** `tool_call`（isUpdate=false）/ `tool_call_update`（isUpdate=true）。 */
   onToolCall(update: Record<string, unknown>, isUpdate: boolean): void;
   /**
@@ -81,9 +83,12 @@ export function dispatchAcpSessionUpdate(
       if (text) handlers.onAgentThought(text);
       return;
     }
-    case 'user_message_chunk':
-      // 两家都不回显用户回声（发送侧已落库）。
+    case 'user_message_chunk': {
+      const text = textContent(update, handlers);
+      // 不回显用户回声；agy 用这条通道识别引擎注入的系统、子代理与后台任务消息。
+      if (text) handlers.onUserText?.(text);
       return;
+    }
     case 'tool_call':
       handlers.onToolCall(update, false);
       return;

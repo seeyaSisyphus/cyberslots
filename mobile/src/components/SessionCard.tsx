@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { GitBranch, Lock, MessageSquare, Pin } from 'lucide-react';
+import { GitBranch, Lock, MessageSquare, Pin, Play } from 'lucide-react';
 
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
+import { resumeInterruptedSession } from '../store/interruptedTasks';
+import { BrandSpinner } from './BrandSpinner';
 import { StatusBadge } from './StatusBadge';
 import { EngineIcon } from './EngineIcon';
 import { AgentOrbitRing } from './AgentOrbitRing';
@@ -184,6 +186,9 @@ export function SessionCard({
   const [dragging, setDragging] = useState(false);
   const [deepArmed, setDeepArmed] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [resumingInterrupted, setResumingInterrupted] = useState(false);
+  const canInlineResumeInterrupted =
+    !!session.interrupted && !busy && !engineStarting && !bgRunning && !raceAwaiting;
   const timers = useRef<number[]>([]);
   useEffect(() => {
     const pending = timers.current;
@@ -654,6 +659,48 @@ export function SessionCard({
                         title="赛马"
                       >
                         🏇
+                      </span>
+                    )}
+                    {canInlineResumeInterrupted && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (resumingInterrupted) return;
+                          haptics.impact('light');
+                          setResumingInterrupted(true);
+                          void resumeInterruptedSession(session.id)
+                            .then((outcome) => {
+                              if (outcome === 'resumed') {
+                                haptics.notification('success');
+                                showToast(t('interruptedResumeStarted'));
+                              } else if (outcome === 'busy') {
+                                showToast(t('interruptedBusy'));
+                              } else {
+                                haptics.notification('error');
+                                showToast(t('interruptedResumeFailed'));
+                              }
+                            })
+                            .finally(() => setResumingInterrupted(false));
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            (e.currentTarget as HTMLSpanElement).click();
+                          }
+                        }}
+                        aria-label={t('interruptedResumeTask')}
+                        title={t('interruptedResumeTask')}
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center self-center rounded-full cursor-pointer select-none transition active:scale-90"
+                        style={{
+                          background: 'color-mix(in srgb, var(--warn) 18%, transparent)',
+                          color: 'var(--warn)',
+                          border: '1px solid color-mix(in srgb, var(--warn) 34%, transparent)',
+                        }}
+                      >
+                        {resumingInterrupted ? <BrandSpinner size={10} color="var(--warn)" /> : <Play size={9} fill="currentColor" />}
                       </span>
                     )}
                     {hideFolder && (

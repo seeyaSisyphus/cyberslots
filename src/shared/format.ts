@@ -161,8 +161,13 @@ export function fmtBytes(n: number): string {
 
 // ---------------------------------------------------------------------- 时长
 
-/** 秒值人性化：一位小数精度，整秒自动去掉 .0。 */
+/** 秒值人性化：<0.1s 的正值保留 2～3 位小数避免归零（下限 0.001），其余一位小数，整秒去掉 .0。 */
 export function fmtSeconds(s: number): string {
+  if (s > 0 && s < 0.1) {
+    const factor = s >= 0.0095 ? 100 : 1000;
+    const rounded = Math.max(1 / factor, Math.round(s * factor) / factor);
+    return rounded.toFixed(factor === 100 ? 2 : 3).replace(/\.?0+$/, '');
+  }
   const v = Math.round(s * 10) / 10;
   return Number.isInteger(v) ? String(v) : v.toFixed(1);
 }
@@ -221,7 +226,7 @@ export function fmtDurationPadded(ms: number): string {
 
 /** 会话统计紧凑款（消息卡/turnFold 思考行）：`45s` / `1m 5s`（秒不补零且恒显示）。 */
 export function fmtDurationShort(ms: number): string {
-  const s = ms / 1000;
+  const s = Math.max(0, ms) / 1000;
   if (s < 60) return `${fmtSeconds(s)}s`;
   const m = Math.floor(s / 60);
   return `${m}m ${Math.round(s % 60)}s`;

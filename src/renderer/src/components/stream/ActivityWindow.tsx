@@ -18,7 +18,14 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { fmtDurationShort, fmtElapsed } from '@shared/format';
 import { thinkingPreview } from '@shared/thinkingPreview';
-import { activityLeadKind, hasToolImages, toolPresentationOf, type ActivityCounts } from '@shared/toolPresentation';
+import {
+  formatActivityWindowMeta,
+  hasToolImages,
+  resolveActivityWindowHeader,
+  toolPresentationOf,
+  type ActivityCounts,
+  type ActivityEntryView,
+} from '@shared/toolPresentation';
 import { toolLabel, type CollapsedRow, type StreamMsg, type ToolCallView } from '@shared/turnFold';
 
 import { RowIconSlot } from '../RowIconSlot';
@@ -62,7 +69,7 @@ function CompactRow({
     // 桌面版）。折叠态堆叠多条 thinking 时，已结束条目用静态文字 + 时长区分，
     // 避免「最下面在思考，上一条也长『Thinking』」的错觉。无 durationMs
     // 的历史数据退回单 "Thought"。
-    const verb = running ? 'Thinking' : `Thought${e.durationMs ? ` for ${fmtElapsed(e.durationMs)}` : ''}`;
+    const verb = running ? 'Thinking' : `Thought${e.durationMs != null && e.durationMs > 0 ? ` for ${fmtElapsed(e.durationMs)}` : ''}`;
     return (
       <button
         onClick={() => hasText && onToggle?.()}
@@ -145,12 +152,14 @@ function CompactRow({
 export function ActivityPreview<T extends StreamMsg>({
   rows,
   entries,
+  scanning = true,
   thinkOverrides,
   onThinkOverride,
   renderImages,
 }: {
   rows: Array<CollapsedRow<T>>;
   entries: T[];
+  scanning?: boolean;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
   renderImages?: (entry: WindowTool) => ReactNode;
@@ -184,7 +193,11 @@ export function ActivityPreview<T extends StreamMsg>({
     : [];
   return (
     <>
-      <div className="tool-scan my-[3px]" />
+      {scanning ? (
+        <div className="tool-scan my-[3px]" />
+      ) : (
+        <div className="my-[3px] h-px bg-line" data-tool-divider />
+      )}
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
@@ -241,6 +254,8 @@ export function ActivityWindow<T extends StreamMsg>({
   counts,
   entries,
   groupSummary,
+  awaiting = false,
+  bgActive = false,
   thinkOverrides,
   onThinkOverride,
   renderImages,
@@ -250,33 +265,53 @@ export function ActivityWindow<T extends StreamMsg>({
   counts: ActivityCounts;
   entries: T[];
   groupSummary?: string;
+  awaiting?: boolean;
+  bgActive?: boolean;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
   /** 带图工具缩略图渲染（宿主叶子插槽；不传则不渲染图片区）。 */
   renderImages?: (entry: WindowTool) => ReactNode;
 }): JSX.Element {
+  const header = resolveActivityWindowHeader(entries as unknown as readonly ActivityEntryView[], {
+    awaiting,
+    bgActive,
+  });
   // 转录侧消息 createdAt 可能为 0（无墙钟锚点）：回落到当前时刻，避免出现 2990 万分钟。
   const start = entries[0]?.createdAt || Date.now();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!header.showElapsed) return;
+    setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [header.showElapsed]);
   // steps 按工具条目总数计（不是行数）——折叠后的 ×N 仍是 N 次调用。
   const steps = counts.total;
-  // 图标与进行态动词同源（activityLeadKind）：有命令走 shell（Running），否则 explore（Exploring）。
-  const verb = activityLeadKind(counts) === 'shell' ? 'Running' : 'Exploring';
+  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start), header.showElapsed);
   return (
     <div className="text-ui">
-      <div className="flex items-baseline gap-2" style={{ height: 22 }}>
+      <div className="flex items-baseline gap-2" style={{ height: 22 }} data-activity-mode={header.mode}>
         <RowIconSlot className="self-center">
-          <BrandSpinner size={14} className="shrink-0 text-accent" />
+          {header.spinning ? (
+            <BrandSpinner size={14} className="shrink-0 text-accent" />
+          ) : (
+            <span className="h-2 w-2 rounded-full bg-warn" aria-hidden="true" data-activity-awaiting-dot />
+          )}
         </RowIconSlot>
-        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={verb}>{verb}</span>
-        <span className="ml-auto shrink-0 font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint">
-          {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
-          {fmtElapsed(now - start)}
-        </span>
+        {header.shimmer ? (
+          <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={header.label}>
+            {header.label}
+          </span>
+        ) : (
+          <span className="text-[12.5px] font-medium leading-[22px] text-ink-soft">
+            {header.label}
+          </span>
+        )}
+        {meta && (
+          <span className="ml-auto shrink-0 font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint">
+            {meta}
+          </span>
+        )}
       </div>
       {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击（细节看展开）。 */}
       {groupSummary && (
@@ -287,6 +322,7 @@ export function ActivityWindow<T extends StreamMsg>({
       <ActivityPreview
         rows={rows}
         entries={entries}
+        scanning={header.scanning}
         thinkOverrides={thinkOverrides}
         onThinkOverride={onThinkOverride}
         renderImages={renderImages}

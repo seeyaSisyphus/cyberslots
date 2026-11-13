@@ -107,11 +107,13 @@ export interface AcpOpenSessionOptions<T> {
   shouldFallback?: (error: unknown) => boolean;
   onResumeStart?: () => void;
   onResumeEnd?: () => void;
+  /** 优先使用 `session/resume`（不回放历史）；失败仍按旧链路回退 `session/load`。 */
+  preferNativeResume?: boolean;
   /** 降级钩子；`createFresh` 由基座提供，调用方可决定审计/事件的先后与文案。 */
   onFallback?: (error: unknown, createFresh: () => Promise<T>) => Promise<T>;
 }
 
-/** 开启会话：无恢复 id 走 `session/new`；有则 `session/load`，失败按回调降级。 */
+/** 开启会话：无恢复 id 走 `session/new`；有则按能力走 resume/load，失败按回调降级。 */
 export async function acpOpenSession<T = unknown>(
   channel: AcpRequestChannel,
   options: AcpOpenSessionOptions<T>,
@@ -127,6 +129,13 @@ export async function acpOpenSession<T = unknown>(
         ...options.params,
         sessionId: resumeSessionId,
       };
+      if (options.preferNativeResume) {
+        try {
+          return (await channel.request(ACP_METHOD.sessionResume, params)) as T;
+        } catch (error) {
+          if (options.shouldFallback && !options.shouldFallback(error)) throw error;
+        }
+      }
       return (await channel.request(ACP_METHOD.sessionLoad, params)) as T;
     } finally {
       options.onResumeEnd?.();

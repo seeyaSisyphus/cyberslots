@@ -32,6 +32,8 @@ interface AccountState {
   restrictedAt?: number;
   cooldownUntil?: number;
   cooldowns?: Partial<Record<AntigravityQuotaChannel, number>>;
+  /** 最近一次「agy 需要登录」的时刻（落盘：重启也不该再弹一次登录页）。 */
+  authRequiredAt?: number;
 }
 
 interface PoolState {
@@ -55,6 +57,16 @@ export interface AntigravityAccountPoolOptions {
 function initialState(): PoolState {
   return { version: 1, activeSlot: 1, accounts: {} };
 }
+
+/**
+ * 自动（非 force）整轮刷新的最小间隔。
+ *
+ * 端上「refreshing 期间每 1.5s 轮询」的写法会让 `queryAll(false)` 在一轮
+ * 刷新收尾后立刻续上下一轮：`refreshing` 永远是 true，轮询永不停止。叠加
+ * `queryAccount` 里 30s 的失败节流，就变成每 30 秒 spawn 一次 `agy /usage`。
+ * 这里给自动刷新加地板，轮询拿到 refreshing=false 后自然收尾。
+ */
+const AUTO_REFRESH_FLOOR_MS = 60_000;
 
 /** 邮箱兜底只读日志尾部：agy 日志会随会话增长，整读会在每次快照同步打满 I/O。 */
 const EMAIL_LOG_TAIL_BYTES = 256 * 1024;
@@ -121,6 +133,8 @@ export class AntigravityAccountPool {
   private readonly emailLogCache = new Map<AntigravityAccountSlotId, EmailLogCacheEntry>();
   private allInFlight: Promise<void> | undefined;
   private failoverInFlight: Promise<AntigravityFailoverResult> | undefined;
+  /** 最近一次自动（非 force）整轮刷新的开始时刻，见 AUTO_REFRESH_FLOOR_MS。 */
+  private lastAutoRefreshAt = 0;
 
   constructor(options: AntigravityAccountPoolOptions) {
     this.options = options;
@@ -160,6 +174,7 @@ export class AntigravityAccountPool {
     this.quotaCache.clear();
     this.emailLogCache.clear();
     this.queriedAt = 0;
+    this.lastAutoRefreshAt = 0;
     this.state = initialState();
     this.disposed = false;
     this.load();
@@ -237,6 +252,7 @@ export class AntigravityAccountPool {
         this.state.accounts[slot] = {
           ...(num(value.restrictedAt) !== undefined ? { restrictedAt: num(value.restrictedAt) } : {}),
           ...(num(value.cooldownUntil) !== undefined ? { cooldownUntil: num(value.cooldownUntil) } : {}),
+          ...(num(value.authRequiredAt) !== undefined ? { authRequiredAt: num(value.authRequiredAt) } : {}),
           ...(Object.keys(cooldowns).length ? { cooldowns } : {}),
         };
       }
@@ -359,9 +375,56 @@ export class AntigravityAccountPool {
     return at !== undefined && this.now() - at < 10 * 60_000;
   }
 
+  /**
+   * 当前是否处于「agy 需要登录」的后台探测暂停期（粘性，直到登录/凭据更新/force）。
+   *
+   * 实测（2026-11-12）：登录态失效时 `agy -p /usage` 会**直接拉起系统浏览器**打开
+   * Google OAuth，然后干等 60s 授权。额度探测只该是只读后台动作，绝不能变成周期性
+   * 弹登录页；因此一旦探测到 auth-required 就不再自动探测，直到：
+   *   1) 用户在本应用里完成登录（onSuccess 清除）；
+   *   2) 隔离槽自己的凭据文件比标记新（用户用 CLI 在应用外登录）；
+   *   3) 用户显式刷新 / 点登录（force=true）。
+   * 换成「固定冷却时长」会把弹窗变成定时任务（等得越久弹得越多次），故用粘性标记。
+   */
+  private authBlocked(slot: AntigravityAccountSlotId): boolean {
+    return this.state.accounts[slot]?.authRequiredAt !== undefined;
+  }
+
+  /** 隔离槽的凭据文件是否比「需要登录」标记新（CLI 在应用外登录过）。 */
+  private credentialsRefreshedSinceAuthRequired(slot: AntigravityAccountSlotId): boolean {
+    const markedAt = this.state.accounts[slot]?.authRequiredAt;
+    if (markedAt === undefined || slot === 1) return false;
+    try {
+      const token = join(this.options.rootDir, 'accounts', `slot-${slot}`, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+      // **精度对齐**：`mtimeMs` 带小数（同毫秒内也有亚毫秒位），而 `markedAt` 是
+      // `Date.now()` 截断后的整数毫秒 —— 直接比大小会把「与标记同一毫秒写入的凭据」
+      // 误判成「用户刚重新登录」，于是第一次自动探测就重开浏览器（正是本段要防的
+      // 周期性弹窗）。先各自落到整毫秒再比：同毫秒视为未更新，真·更晚的文件照旧命中。
+      return Math.floor(statSync(token).mtimeMs) > Math.floor(markedAt);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 记下「需要登录」：暂停后台探测（继续探测会反复弹 Google 登录页）。 */
+  private markAuthRequired(slot: AntigravityAccountSlotId): void {
+    this.state.accounts[slot] = { ...this.state.accounts[slot], authRequiredAt: this.now() };
+    this.persist();
+    log.warn('engine.antigravity', 'account requires sign-in; background /usage probes paused', { slot });
+  }
+
+  private clearAuthRequired(slot: AntigravityAccountSlotId): void {
+    if (this.state.accounts[slot]?.authRequiredAt === undefined) return;
+    const next = { ...this.state.accounts[slot] };
+    delete next.authRequiredAt;
+    this.state.accounts[slot] = next;
+    this.persist();
+  }
+
   snapshot(): AntigravityAccountPoolSnapshot {
     return {
       activeSlot: this.state.activeSlot,
+      multiAccountSupported: this.credentialIsolated(2),
       accounts: ANTIGRAVITY_ACCOUNT_SLOTS.map((slot) => {
         const persisted = this.state.accounts[slot];
         const configured = this.hasStoredCredentials(slot);
@@ -409,13 +472,34 @@ export class AntigravityAccountPool {
     }
     const cached = this.views.get(slot);
     if (this.logins.has(slot)) return cached ?? { slot, isolated: slot !== 1, status: 'unknown', login: { ...this.logins.get(slot)!.state } };
-    if (!force && cached?.quota && this.now() - cached.quota.queriedAt < 60_000) return cached;
-    if (!force && cached && cached.status !== 'unknown' && this.now() - (this.lastAttemptAt.get(slot) ?? 0) < 30_000) return cached;
+    // 已知需要登录：后台探测不 spawn（agy 会拉浏览器弹 OAuth 并等 60s）。
+    // force（用户点刷新/登录）可立即绕过，以便登录后立刻恢复额度。
+    let fresh = force;
+    if (!fresh && this.authBlocked(slot)) {
+      if (this.credentialsRefreshedSinceAuthRequired(slot)) {
+        // 凭据文件变新 = 用户在应用外重新登录了：这一次必须真查，
+        // 不能又被 30s 失败节流 / 旧缓存挡住。
+        this.clearAuthRequired(slot);
+        fresh = true;
+      } else {
+        const blocked: AntigravityAccountView = {
+          slot,
+          isolated: slot !== 1,
+          status: 'auth-required',
+          error: 'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
+          ...(cached?.quota ? { quota: cached.quota } : {}),
+        };
+        this.views.set(slot, blocked);
+        return blocked;
+      }
+    }
+    if (!fresh && cached?.quota && this.now() - cached.quota.queriedAt < 60_000) return cached;
+    if (!fresh && cached && cached.status !== 'unknown' && this.now() - (this.lastAttemptAt.get(slot) ?? 0) < 30_000) return cached;
     const pending = this.inFlight.get(slot);
-    if (pending && !force) return pending;
+    if (pending && !fresh) return pending;
     const version = (this.queryVersions.get(slot) ?? 0) + 1;
     this.queryVersions.set(slot, version);
-    if (force && pending) await this.cancelSlotUsage(slot);
+    if (fresh && pending) await this.cancelSlotUsage(slot);
     this.lastAttemptAt.set(slot, this.now());
     const promise = this.fetchAccount(slot, version).finally(() => {
       if (this.inFlight.get(slot) === promise) {
@@ -443,6 +527,7 @@ export class AntigravityAccountPool {
       };
       this.views.set(slot, view);
       this.queriedAt = this.now();
+      this.clearAuthRequired(slot);
       // 只缓存额度比例/重置时刻：下次冷启动先画旧值，再由后台刷新覆盖。
       this.persistQuota(slot, { queriedAt: quota.queriedAt, windows: quota.windows.map((window) => ({ ...window })) });
       log.info('engine.antigravity', 'account quota checked', { slot, windows: quota.windows.length });
@@ -454,6 +539,7 @@ export class AntigravityAccountPool {
         this.state.accounts[slot] = { ...this.state.accounts[slot], restrictedAt: this.now() };
         log.warn('engine.antigravity', 'account restricted', { slot });
       }
+      if (kind === 'auth-required') this.markAuthRequired(slot);
       const previous = this.views.get(slot);
       const view: AntigravityAccountView = {
         slot,
@@ -493,8 +579,12 @@ export class AntigravityAccountPool {
   async queryAll(force = false, wait = force): Promise<AntigravityAccountPoolSnapshot> {
     // 非强制调用永远立即返回；已有后台任务时直接复用，不叠加查询。
     if (!force && this.allInFlight) return this.snapshot();
+    // 自动刷新的地板：端上「refreshing 轮询」不能在收尾后立刻续命，
+    // 否则就是一只永不停的 /usage 循环（见 AUTO_REFRESH_FLOOR_MS）。
+    if (!force && this.lastAutoRefreshAt > 0 && this.now() - this.lastAutoRefreshAt < AUTO_REFRESH_FLOOR_MS) return this.snapshot();
     // 强制刷新若撞上在途任务，先等它收尾再开新一轮（避免取消/重启互相踩）。
     while (this.allInFlight) await this.allInFlight;
+    this.lastAutoRefreshAt = this.now();
     const task = this.refreshAll(force);
     this.allInFlight = task;
     void task.then(
@@ -559,6 +649,8 @@ export class AntigravityAccountPool {
     this.setCooldown(current, channel, reset);
     for (const slot of ANTIGRAVITY_ACCOUNT_SLOTS) {
       if (slot === current || this.loggedOut.has(slot)) continue;
+      // 非隔离平台禁止把残留的备用槽 restrictedAt 当作熔断信号。
+      if (!this.credentialIsolated(slot)) continue;
       if (this.disposed) return { kind: 'unconfirmed' };
       if (this.restricted(slot)) return { kind: 'restricted' };
       const cooldown = this.state.accounts[slot]?.cooldowns?.[channel] ?? (this.state.accounts[slot]?.cooldowns ? 0 : this.state.accounts[slot]?.cooldownUntil ?? 0);
@@ -621,6 +713,7 @@ export class AntigravityAccountPool {
         if (generation !== this.generation || !isCurrent()) return;
         this.logins.delete(slot);
         this.loggedOut.delete(slot);
+        this.clearAuthRequired(slot);
         this.views.set(slot, { slot, isolated: slot !== 1, status: 'unknown' });
         delete this.state.accounts[slot]?.restrictedAt;
         delete this.state.accounts[slot]?.cooldownUntil;

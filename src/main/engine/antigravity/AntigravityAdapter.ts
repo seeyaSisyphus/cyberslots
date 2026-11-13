@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { basename } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import type {
   ClientSideConnection,
@@ -19,20 +17,24 @@ import type {
 } from '@agentclientprotocol/sdk';
 
 import { antigravityCanonicalModelId, antigravityEffortFromModelId } from '@shared/antigravity';
-import type { PermissionMode, PermissionOptionView, ToolCallContent } from '@shared/types';
+import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
+import { shellCommandTitle } from '@shared/shellCommand';
+import type { PermissionMode, ToolCallContent, ToolCallStatus, UsageInfo } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { withDeadline } from '../../util/async';
 import { sdkChannelFromConnection, type AcpChannel } from '../acp/acpChannel';
 import { acpInitialize, acpOpenSession } from '../acp/acpHandshake';
 import { AcpSessionCore } from '../acp/acpSessionCore';
+import { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
-import { readInlineImageCapped } from '../imageCap';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
+import { isTerminal } from '../lifecycle/toolCardRegistry';
 import { buildToolContent } from '../toolCard';
-import { estimateApiCalls, feedUsage, usageFromBreakdown } from '../turnUsage';
+import { feedUsage } from '../turnUsage';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import {
   createAntigravityAcpProcess,
@@ -41,16 +43,29 @@ import {
 } from './AntigravityAcpProcess';
 import {
   acpConfigValues as configValues,
-  acpCumulativeBreakdown as acpPromptUsageBreakdown,
   acpPermissionOptions,
-  acpToolLocations,
+  acpText,
   acpToolStatus,
   sessionUpdateOf,
 } from '../acp/acpWire';
 import { planAcpPermission } from '../acp/acpPermission';
 import { acpSessionUpdateKind, dispatchAcpSessionUpdate } from '../acp/acpSession';
-import { acpToolContent, acpToolKind, resolveAntigravityModelId } from './antigravityAcp';
-import { parseElicitationForm, type ElicitationForm } from './antigravityElicitation';
+import {
+  acpToolOutputText,
+  resolveAntigravityModelId,
+} from './antigravityAcp';
+import {
+  antigravityBackgroundTaskId,
+  parseAntigravityTaskCompletion,
+  parseAntigravityTaskWaitInput,
+  type AntigravityTaskCompletion,
+  type AntigravityTaskWaitInput,
+} from './antigravityBackgroundTask';
+import {
+  parseAntigravitySubagentMessage,
+  type AntigravitySubagentMessage,
+} from './antigravityContinuation';
+import { buildElicitationStep, parseElicitationForm, type ElicitationForm } from './antigravityElicitation';
 import {
   antigravityCliLogDir,
   antigravityFailureError,
@@ -60,16 +75,28 @@ import {
   readAntigravityFailureLog,
   type AntigravityFailureLogMark,
 } from './antigravityFailure';
-import { isAntigravityAuthRequired, isRecord, num, parseAntigravityInitialize, str } from './antigravityProtocol';
+import { isAntigravityAuthRequired, isRecord, parseAntigravityInitialize, str } from './antigravityProtocol';
 import { antigravityQuotaNotice, classifyAntigravityAccountError } from './antigravityQuota';
 import {
   classifyAntigravityTurnError,
   type AntigravityTurnError,
 } from './antigravityTurnError';
+import { decidePromptStop } from './antigravityStopPolicy';
+import { buildAntigravityToolPatch } from './antigravityToolPatch';
+import { buildPromptTurnUsage } from './antigravityPromptUsage';
+import { finishAntigravityTurn } from './antigravityTurnFinish';
+import { SelfResumedQuiet } from './antigravitySelfResumedQuiet';
+import { resolveSessionState } from './antigravitySessionState';
+import { buildPromptBlocks, buildSessionParams, type AntigravitySessionParams } from './antigravitySessionInput';
 import {
   elicitationAnswersOf,
   subagentViewOf,
 } from './antigravityToolViews';
+import { AntigravityTranscriptWatcher, DEFAULT_TRANSCRIPT_POLL_MS } from './antigravityTranscriptWatch';
+import {
+  AntigravitySubagentController,
+  DEFAULT_SUBAGENT_BIND_TIMEOUT_MS,
+} from './antigravitySubagentController';
 import {
   ANTIGRAVITY_ACP_VERIFIED_VERSION,
   antigravityVersionAtLeast,
@@ -109,6 +136,16 @@ interface PendingElicitation {
   resolve: (response: CreateElicitationResponse) => void;
 }
 
+interface BackgroundCommandMeta {
+  /** 发起该命令的工具调用 id。**可能缺席**：后台回执只由转录/回执文本观察到时没有 callId，
+   *  此时只有账本条目、没有可回填的工具卡（消费点均已按缺席处理）。 */
+  callId?: string;
+  ledgerKey: string;
+  taskId?: string;
+  title: string;
+  command?: string;
+}
+
 type AntigravitySessionState = NewSessionResponse | (LoadSessionResponse & Partial<NewSessionResponse>);
 
 export interface AntigravityAdapterOptions {
@@ -132,6 +169,11 @@ export interface AntigravityAdapterOptions {
   turnTimeoutMin?: number;
   /** 自起接续回合的静默收口窗口（毫秒，默认 {@link SELF_RESUMED_QUIET_MS}）；测试用。 */
   selfResumedQuietMs?: number;
+  /** 本地转录轮询与非 yolo 交互挂起阈值（毫秒）；测试用。 */
+  transcriptPollMs?: number;
+  /** 空 ACP 回执等待原生派发证据的有界窗口（毫秒）；测试用。 */
+  subagentDispatchBindTimeoutMs?: number;
+  interactionStallMs?: number;
   probeVersion?: (explicitPath?: string) => string | undefined;
   resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
@@ -145,10 +187,13 @@ export class AntigravityAdapter implements EngineAdapter {
   private started = false;
   private disposed = false;
   private initializeSystemPrompt = false;
+  private nativeResumeSessions = false;
+  private nativeCloseSessions = false;
   private models: string[] = [];
   private model: string;
   private permissionMode: PermissionMode;
   private planActive: boolean;
+  private turnUsageUpdateSeen = false;
   private turnId = 0;
   private turnActive = false;
   private turnResponse: Promise<PromptResponse> | undefined;
@@ -156,6 +201,15 @@ export class AntigravityAdapter implements EngineAdapter {
   private turnTextTail = '';
   private turnFailureLogMark: AntigravityFailureLogMark | undefined;
   private turnError: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean } | undefined;
+  /** 异步子代理与后台命令的父进程活性账，与卡片的 detached 表达分离。 */
+  private readonly background: BackgroundLedger;
+  private readonly subagents: AntigravitySubagentController;
+  /** agy 后台命令账（task-<n> 与未拿到 taskId 的回合末 in_progress 命令卡双向索引）。 */
+  private readonly backgroundCommandsByTask = new Map<string, BackgroundCommandMeta>();
+  private readonly backgroundCommandsByCall = new Map<string, BackgroundCommandMeta>();
+  private readonly unlinkedBackgroundCommands: BackgroundCommandMeta[] = [];
+  private readonly backgroundTaskDetailIds = new Set<string>();
+  private readonly settledTaskIds = new Set<string>();
   private readonly turnToolCallIds = new Set<string>();
   private readonly turnWatchdog: TurnWatchdog;
   /** ACP 会话共享核（Knife 2）：工具卡控制器、toolArgs/planText、usage 水位、configOptions 与 pendingPermissions。 */
@@ -166,17 +220,79 @@ export class AntigravityAdapter implements EngineAdapter {
   });
   /** 当前回合是否为适配器接管的自起接续回合（无 session/prompt 在途，靠静默收口）。 */
   private selfResumed = false;
-  private selfResumedTimer: NodeJS.Timeout | undefined;
+  private readonly selfResumedQuiet: SelfResumedQuiet;
   /** 自起回合内尚未终态的工具；静默收口前必须清空，避免长命令执行中被误判结束。 */
   private readonly liveToolIds = new Set<string>();
   private elicitationCounter = 0;
   private replaySuppression = 0;
+  private suppressIdleUpdates = false;
+  private spawnedSkipPermissions = false;
+  private pendingPermissionRespawn = false;
+  private needsTranscriptCursorSync = false;
+  private respawning = false;
+  private activeAcpArgs: string[] = [];
+  private readonly transcriptWatcher: AntigravityTranscriptWatcher;
   private markCommandsReady: (() => void) | undefined;
 
   constructor(
     private readonly opts: AntigravityAdapterOptions,
     private readonly emit: EngineEventSink,
   ) {
+    this.selfResumedQuiet = new SelfResumedQuiet(opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS);
+    this.background = new BackgroundLedger(
+      { emit: (status) => this.emit({ type: 'background.status', ...status }) },
+      { pendingChannel: true, pendingTtlMs: 30_000 },
+    );
+    this.transcriptWatcher = new AntigravityTranscriptWatcher(
+      {
+        sessionId: () => this.sessionId,
+        cwd: opts.cwd,
+        acpArgs: () => this.activeAcpArgs,
+        ...(opts.env ? { env: opts.env } : {}),
+        skipPermissions: () => this.spawnedSkipPermissions,
+        isBusyOnAcp: () =>
+          this.disposed ||
+          !this.started ||
+          this.respawning ||
+          (this.turnActive && !this.transcriptWatcher.isProjectingTurn),
+        hasBackgroundPending: () => this.background.hasPending(),
+        isSubagentMessageConsumed: (childId) => this.subagents.isCompletionHandled(childId),
+        onTaskCompletion: (task) => this.settleBackgroundTask(task, false),
+        onSubagentMessage: (msg) => this.settleSubagentCompletion(msg, false),
+        onOpenTurn: () => this.adoptTranscriptTurn(),
+        onThinking: (text) => {
+          this.turnWatchdog.feed();
+          this.emit({ type: 'thinking.delta', turnId: this.turnId, text });
+        },
+        onText: (text) => {
+          this.turnWatchdog.feed();
+          this.turnTextTail = (this.turnTextTail + text).slice(-2048);
+          this.emit({ type: 'text.delta', turnId: this.turnId, text });
+        },
+        onToolCall: (update, isUpdate) => {
+          this.turnWatchdog.feed();
+          this.upsertTool(update, isUpdate);
+        },
+        onTurnComplete: (summary) => this.finishTranscriptTurn(summary),
+        onInteractionStall: () => {
+          void this.runInteractionContinuationPrompt();
+        },
+        onBackgroundTaskStarted: (taskId) => this.linkUnlinkedBackgroundTask(taskId),
+      },
+      {
+        ...(opts.transcriptPollMs === undefined ? {} : { pollMs: opts.transcriptPollMs }),
+        ...(opts.interactionStallMs === undefined ? {} : { stallMs: opts.interactionStallMs }),
+      },
+    );
+    this.subagents = new AntigravitySubagentController(() => ({
+      background: this.background,
+      transcript: this.transcriptWatcher,
+      upsertTool: (update, isUpdate, extraContent, forcedStatus) => this.upsertTool(update, isUpdate, extraContent, forcedStatus),
+      canWatch: () => !this.disposed && this.started && !this.turnActive && this.background.hasPending(),
+      isDisposed: () => this.disposed,
+      pollMs: this.opts.transcriptPollMs ?? DEFAULT_TRANSCRIPT_POLL_MS,
+      bindTimeoutMs: this.opts.subagentDispatchBindTimeoutMs ?? DEFAULT_SUBAGENT_BIND_TIMEOUT_MS,
+    }));
     this.sessionId = opts.resumeSessionId ?? '';
     this.model = opts.modelId ?? '';
     this.permissionMode = opts.permissionMode ?? 'default';
@@ -231,8 +347,9 @@ export class AntigravityAdapter implements EngineAdapter {
       throw new Error(message);
     }
 
-    const args = [...(this.opts.acpArgs ?? ['acp'])];
-    for (const dir of this.opts.extraDirs ?? []) args.push('--add-dir', dir);
+    const args = this.buildAcpArgs();
+    this.activeAcpArgs = args;
+    this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
     const spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
     try {
       this.process = (this.opts.createProcess ?? createAntigravityAcpProcess)({
@@ -284,7 +401,7 @@ export class AntigravityAdapter implements EngineAdapter {
           return new Error(L(`不支持的 Antigravity ACP 协议版本：${String(actual)}`, `Unsupported Antigravity ACP protocol version: ${String(actual)}`));
         },
       });
-      this.initializeSystemPrompt = parseAntigravityInitialize(initialize.raw).capabilities.systemPromptAppend;
+      this.applyInitializeCapabilities(initialize.raw);
       const session = await this.openSession(channel);
       this.applySessionState(session, this.opts.resumeSessionId);
       const requestedModel = antigravityCanonicalModelId(this.opts.modelId ?? '', this.models);
@@ -323,20 +440,32 @@ export class AntigravityAdapter implements EngineAdapter {
     }
   }
 
-  private sessionParams(): { cwd: string; mcpServers: McpServer[]; additionalDirectories?: string[]; _meta?: { antigravity: { systemPrompt: { append: string } } } } {
-    const systemPrompt = this.opts.systemPrompt?.trim();
-    return {
-      cwd: this.opts.cwd,
-      mcpServers: this.opts.mcpServers ?? [],
-      ...(this.opts.extraDirs?.length ? { additionalDirectories: this.opts.extraDirs } : {}),
-      ...(this.initializeSystemPrompt && systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
-    };
+  private sessionParams(): AntigravitySessionParams {
+    // 纯构造下沉（`antigravitySessionInput.buildSessionParams`）：`_meta` 只在
+    // 「初始化 prompt + 配置了 systemPrompt」时出现，多写会让引擎把首轮当带附加指令。
+    return buildSessionParams(
+      {
+        cwd: this.opts.cwd,
+        ...(this.opts.mcpServers === undefined ? {} : { mcpServers: this.opts.mcpServers }),
+        ...(this.opts.extraDirs === undefined ? {} : { extraDirs: this.opts.extraDirs }),
+        ...(this.opts.systemPrompt === undefined ? {} : { systemPrompt: this.opts.systemPrompt }),
+      },
+      this.initializeSystemPrompt,
+    );
+  }
+
+  private applyInitializeCapabilities(raw: unknown): void {
+    const capabilities = parseAntigravityInitialize(raw).capabilities;
+    this.initializeSystemPrompt = capabilities.systemPromptAppend;
+    this.nativeResumeSessions = capabilities.sessions.resume;
+    this.nativeCloseSessions = capabilities.sessions.close;
   }
 
   private async openSession(channel: AcpChannel): Promise<AntigravitySessionState> {
     return acpOpenSession<AntigravitySessionState>(channel, {
       params: this.sessionParams(),
       resumeSessionId: this.opts.resumeSessionId,
+      preferNativeResume: this.nativeResumeSessions,
       shouldFallback: (error) => {
         const detail = error instanceof Error ? error.message : String(error);
         return !isAntigravityAuthRequired(error) && classifyAntigravityAccountError(detail) === 'unavailable';
@@ -346,11 +475,13 @@ export class AntigravityAdapter implements EngineAdapter {
       },
       onResumeEnd: () => {
         this.replaySuppression -= 1;
+        this.suppressIdleUpdates = true;
       },
       onFallback: async (error, createFresh) => {
         const detail = error instanceof Error ? error.message : String(error);
-        compatAudit.record('antigravity', 'rejected-method', 'session/load failed; starting a fresh session', detail);
+        compatAudit.record('antigravity', 'rejected-method', 'session/resume|load failed; starting a fresh session', detail);
         const session = await createFresh();
+        this.suppressIdleUpdates = false;
         this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
         if (!this.opts.quietResumeFallback) {
           this.emit({
@@ -366,30 +497,19 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private applySessionState(session: AntigravitySessionState, fallbackId?: string): void {
-    const id = str(session.sessionId) ?? fallbackId;
-    if (!id) throw new Error(L('Antigravity 未返回会话 id', 'Antigravity did not return a session id'));
-    this.sessionId = id;
-    this.core.setConfigOptions(session.configOptions ?? []);
-    const modelOption = this.core.findConfigOption('model');
-    // 模型身份以 configOptions.model 的 canonical 基名为准；availableModels 是
-    // 「基名 × 思考深度」的展示矩阵，不能直接当模型列表（否则每档都成一行）。
-    const configModelIds = configValues(modelOption);
-    const advertisedIds = (session.models?.availableModels ?? []).map((model) => model.modelId).filter(Boolean);
-    this.models = configModelIds.length
-      ? [...configModelIds]
-      : [...new Set(advertisedIds.map((id) => antigravityCanonicalModelId(id, advertisedIds)))];
-    if (session.models) this.model = session.models.currentModelId || this.model;
-    const thoughtOption = this.core.findConfigOption('thought_level');
-    this.model = resolveAntigravityModelId(
-      typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined,
-      typeof thoughtOption?.currentValue === 'string' ? thoughtOption.currentValue : undefined,
-      this.models,
-      this.model,
-    );
-    if (this.model && !this.models.includes(this.model)) this.models.push(this.model);
-    const modeOption = this.core.findConfigOption('mode');
-    const currentMode = typeof modeOption?.currentValue === 'string' ? modeOption.currentValue : session.modes?.currentModeId;
-    if (currentMode === 'plan') this.planActive = true;
+    // 投影解析下沉为纯函数（`antigravitySessionState`）：模型基名列表优先取
+    // `configOptions.model` 的枚举值、plan 粘性只置真 —— 都在那里有单测。
+    const resolved = resolveSessionState({
+      session,
+      ...(fallbackId === undefined ? {} : { fallbackId }),
+      currentModel: this.model,
+      currentPlanActive: this.planActive,
+    });
+    this.sessionId = resolved.sessionId;
+    this.core.setConfigOptions(resolved.configOptions);
+    this.models = resolved.models;
+    this.model = resolved.model;
+    this.planActive = resolved.planActive;
     this.announceModels();
     this.announceThinking();
     this.announceModes();
@@ -425,12 +545,28 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
-    // 用户新消息优先于自起接续回合：先收口合成回合（无 PromptResponse 可等），再正常起新回合。
+    // 用户新消息优先于自起接续回合：先停转录尾随并收口合成回合，再正常起新回合。
     if (this.turnActive && this.selfResumed) this.finishTurn('background');
     if (this.turnActive) throw new Error(L('Antigravity 引擎正忙（回合进行中）', 'Antigravity is busy (a turn is already running)'));
+    this.subagents.detachUnbound();
+    this.transcriptWatcher.stop();
+    const wantSkipPermissions = this.permissionMode === 'yolo' || this.opts.unattended === true;
+    if (
+      this.pendingPermissionRespawn ||
+      (!this.opts.resolveSpawn &&
+        !this.opts.unattended &&
+        wantSkipPermissions !== this.spawnedSkipPermissions &&
+        Boolean(this.sessionId))
+    ) {
+      await this.respawnForPermissions();
+    } else if (this.needsTranscriptCursorSync) {
+      await this.syncTranscriptCursorBeforePrompt();
+    }
     if (effort) await this.applyEffort(effort);
     const blocks = this.promptBlocks(text, attachments);
+    this.suppressIdleUpdates = false;
     this.startTurn();
+    this.transcriptWatcher.markPromptTurnStart();
     const response = this.connection().prompt({ sessionId: this.sessionId, prompt: blocks });
     this.turnResponse = response;
     await this.awaitTurn(response);
@@ -456,15 +592,11 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private promptBlocks(text: string, attachments?: string[]): ContentBlock[] {
-    const blocks: ContentBlock[] = [];
-    if (text.trim()) blocks.push({ type: 'text', text });
-    for (const path of attachments ?? []) {
-      const image = readInlineImageCapped(path);
-      if (image) blocks.push({ type: 'image', data: image.data, mimeType: image.mediaType });
-      else blocks.push({ type: 'resource_link', uri: pathToFileURL(path).href, name: basename(path) });
-    }
-    if (!blocks.length) throw new Error(L('不能向 Antigravity 发送空内容', 'Cannot send an empty prompt to Antigravity'));
-    return blocks;
+    // 图片读取用默认实现（真实 `readInlineImageCapped`），单测另注入桩。
+    return buildPromptBlocks({
+      text,
+      ...(attachments === undefined ? {} : { attachments }),
+    });
   }
 
   private async awaitTurn(initial: Promise<PromptResponse>): Promise<void> {
@@ -477,75 +609,79 @@ export class AntigravityAdapter implements EngineAdapter {
           current = this.turnResponse;
           continue;
         }
-        // agy 1.5.3 不发 usage_update（ACP 标准里的 used/size），但 PromptResponse.usage
-        // 是**逐回合**值（ACP schema：「Token usage for this prompt turn」）。2026-11-09
-        // 同进程三轮实测：inputTokens 7009 → 12153 → 12235，第三轮只加 82（≈ 新增的
-        // 62 字符），而不是首轮+次轮的累计值；第二轮 12153 = 首轮上下文 7009 + 新增
-        // 20k 字符（5144 token）。故每轮**整份**入账，绝不做进程累计差分 —— 差分会把
-        // 第 2 轮起重复携带的上下文系统性漏记（12153 只记成 5144）。
-        // inputTokens 同时也是本回合上下文占用；窗口上限仍拿不到，等 agy 补 size。
-        const promptInput = isRecord(response.usage) ? num(response.usage.inputTokens) : undefined;
-        if (promptInput !== undefined && promptInput > 0) this.core.contextUsed = Math.round(promptInput);
-        const promptUsage = acpPromptUsageBreakdown(response);
-        if (promptUsage) {
-          feedUsage(
-            this.core.turnUsage,
-            usageFromBreakdown(promptUsage, { apiCalls: estimateApiCalls(this.turnToolCallIds.size), apiCallsEstimated: true }),
-            { model: this.model || undefined },
-          );
+        // agy 1.5.5 及以前不发 usage_update；PromptResponse.usage 仍逐回合入账，不做进程累计差分。
+        // agy 1.5.8 起 usage_update.used/size 才是当前上下文水位：多模型调用的回合里
+        // inputTokens 是累计输入（实测 edit 为 28457），不能覆盖最后的 used（14578）。
+        const turnUsage = buildPromptTurnUsage(response, this.turnToolCallIds.size);
+        if (!this.turnUsageUpdateSeen && turnUsage.contextUsed !== undefined) {
+          this.core.contextUsed = turnUsage.contextUsed;
         }
-        switch (response.stopReason) {
-          case 'end_turn':
-            // agy 的硬额度通知可能伪装成正常助手文本 + end_turn（实测 2026-11-10）。
-            // 必须转成 quota error，恢复器才有机会坐实 /usage 并串行切号。
-            const quotaNotice = antigravityQuotaNotice(this.turnTextTail);
-            if (quotaNotice) {
-              compatAudit.record('antigravity', 'protocol-mismatch', 'quota notice returned as assistant text', this.model);
-              // 只分类官方通知子串：前置正文里的 403/ToS 不得熔断切号，也不进入错误日志。
-              this.turnError = this.classifyTurnError(quotaNotice);
-              this.finishTurn('error');
-              return;
-            }
-            if (/Individual quota reached/i.test(this.turnTextTail)) {
-              compatAudit.record('antigravity', 'protocol-mismatch', 'unrecognized quota notice suffix', this.turnTextTail.length);
-            }
-            if (antigravityTerminalFailure(this.turnTextTail)) {
-              let detail = this.turnFailureLogMark ? readAntigravityFailureLog(this.turnFailureLogMark) : undefined;
-              if (!detail && this.turnFailureLogMark) {
-                // agy 的 errorreport 与 ACP 终态几乎同帧；给日志落盘一个短窗口后重读一次。
-                await new Promise((resolve) => setTimeout(resolve, 30));
-                detail = readAntigravityFailureLog(this.turnFailureLogMark);
-              }
-              // stderr 是 60 行环形缓冲，不能靠长度索引；只扫描最近行，且解析器只认白名单错误。
-              detail ??= parseAntigravityFailureLog((this.process?.stderrTail ?? []).slice(-12).join('\n'));
-              compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
-              this.turnError = antigravityFailureError(detail);
-              this.finishTurn('error');
-              return;
-            }
-            this.finishTurn('end_turn');
-            return;
-          case 'cancelled':
-            this.finishTurn('cancelled');
-            return;
-          case 'max_tokens':
-            this.turnError = { message: L('Antigravity 达到最大输出 token 上限', 'Antigravity reached the output token limit'), code: 'antigravity-max-tokens' };
-            this.finishTurn('error');
-            return;
-          case 'max_turn_requests':
-            this.turnError = { message: L('Antigravity 达到最大工具请求次数', 'Antigravity reached the tool request limit'), code: 'antigravity-max-turn-requests' };
-            this.finishTurn('error');
-            return;
-          case 'refusal':
-            this.turnError = { message: L('Antigravity 模型拒绝了本次请求', 'Antigravity model refused the request'), code: 'antigravity-refusal' };
-            this.finishTurn('error');
-            return;
-          default:
-            compatAudit.record('antigravity', 'unknown-event', 'unknown prompt stopReason', response.stopReason);
-            this.turnError = { message: L(`Antigravity 返回未知停止原因：${response.stopReason}`, `Antigravity returned an unknown stop reason: ${response.stopReason}`), code: 'antigravity-stop-unknown' };
-            this.finishTurn('error');
-            return;
+        if (turnUsage.usage) {
+          feedUsage(this.core.turnUsage, turnUsage.usage, { model: this.model || undefined });
         }
+        // 停止原因判定已下沉为纯函数（`antigravityStopPolicy`）：顺序语义（配额伪装 >
+        // 终止通知 > 正常结束）与用户可见文案都在那里单测，这里只执行副作用。
+        const decision = decidePromptStop({
+          stopReason: response.stopReason,
+          tail: this.turnTextTail,
+          quotaNotice: antigravityQuotaNotice(this.turnTextTail) ?? undefined,
+          terminalFailure: antigravityTerminalFailure(this.turnTextTail),
+        });
+        if (decision.kind === 'end') {
+          if (decision.unrecognizedQuota) {
+            compatAudit.record('antigravity', 'protocol-mismatch', 'unrecognized quota notice suffix', this.turnTextTail.length);
+          }
+          const runningTaskIds = this.transcriptWatcher.collectTurnEndRunningTaskIds();
+          this.subagents.bindFromTranscript();
+          this.subagents.scheduleBinding();
+          this.promoteOpenExecuteToolsAtTurnEnd(runningTaskIds);
+          this.finishTurn(this.selfResumed ? 'background' : 'end_turn');
+          return;
+        }
+        if (decision.kind === 'cancelled') {
+          this.finishTurn('cancelled');
+          return;
+        }
+        if (decision.kind === 'quota') {
+          // 硬额度通知伪装成正常助手文本 + end_turn（实测 2026-11-10）：必须转成 quota
+          // error，恢复器才有机会坐实 /usage 并串行切号。只分类官方通知子串 ——
+          // 前置正文里的 403/ToS 不得熔断切号，也不进入错误日志。
+          compatAudit.record('antigravity', 'protocol-mismatch', 'quota notice returned as assistant text', this.model);
+          this.turnError = this.classifyTurnError(decision.notice);
+          this.finishTurn('error');
+          return;
+        }
+        if (decision.kind === 'terminal') {
+          let detail = this.turnFailureLogMark ? readAntigravityFailureLog(this.turnFailureLogMark) : undefined;
+          if (!detail && this.turnFailureLogMark) {
+            // agy 的 errorreport 与 ACP 终态几乎同帧；给日志落盘一个短窗口后重读一次。
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            detail = readAntigravityFailureLog(this.turnFailureLogMark);
+          }
+          // stderr 是 60 行环形缓冲，不能靠长度索引；只扫描最近行，且解析器只认白名单错误。
+          detail ??= parseAntigravityFailureLog((this.process?.stderrTail ?? []).slice(-12).join('\n'));
+          compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
+          this.turnError = antigravityFailureError(detail);
+          this.finishTurn('error');
+          return;
+        }
+        if (decision.kind === 'unknown') {
+          compatAudit.record('antigravity', 'unknown-event', 'unknown prompt stopReason', decision.stopReason);
+          // 字面量保持紧贴 `code:`：`turnRetry.engineCodes` 靠 `code: '<id>'` 扫描冻结表，
+          // 写成三元会让该码从表里消失（进而触发「表里残留」假红）。
+          this.turnError = {
+            message: L(
+              `Antigravity 返回未知停止原因：${decision.stopReason}`,
+              `Antigravity returned an unknown stop reason: ${decision.stopReason}`,
+            ),
+            code: 'antigravity-stop-unknown',
+          };
+          this.finishTurn('error');
+          return;
+        }
+        this.turnError = { message: decision.message, code: decision.code };
+        this.finishTurn('error');
+        return;
       } catch (error) {
         if (this.turnResponse !== current) {
           if (!this.turnResponse) return;
@@ -569,6 +705,9 @@ export class AntigravityAdapter implements EngineAdapter {
     if (!this.turnActive) return;
     this.cancelPendingRequests('cancel');
     await this.connection().cancel({ sessionId: this.sessionId });
+    this.subagents.interrupt();
+    if (this.background.hasPending()) this.background.rollback();
+    else this.background.quietReset();
     // 自起回合没有 PromptResponse(cancelled) 收尾，取消即就地结算。
     if (this.selfResumed) this.finishTurn('cancelled');
   }
@@ -597,6 +736,7 @@ export class AntigravityAdapter implements EngineAdapter {
         this.core.setConfigOptions(session.configOptions ?? this.core.configOptions);
       } finally {
         this.replaySuppression -= 1;
+        this.suppressIdleUpdates = true;
       }
     }
     this.announceModels();
@@ -625,6 +765,12 @@ export class AntigravityAdapter implements EngineAdapter {
     this.permissionMode = mode;
     try {
       await this.applyMode(true);
+      if (this.spawnedSkipPermissions && !this.opts.unattended && mode !== 'yolo') {
+        if (this.turnActive) this.pendingPermissionRespawn = true;
+        else if (this.started && this.sessionId) await this.respawnForPermissions();
+      } else if (mode === 'yolo') {
+        this.pendingPermissionRespawn = false;
+      }
     } catch (error) {
       this.permissionMode = previous;
       this.announceModes();
@@ -645,22 +791,25 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private async applyMode(required = false): Promise<void> {
-    if (!this.core.findConfigOption('mode')) {
+    const modeOption = this.core.findConfigOption('mode');
+    if (!modeOption) {
       compatAudit.record('antigravity', 'rejected-method', 'session mode config is unavailable');
       if (required) throw new Error(L('当前 Antigravity 会话未提供权限模式配置', 'This Antigravity session does not provide a permission mode config'));
       this.announceModes();
       return;
     }
-    const value = this.planActive ? 'plan' : this.permissionMode === 'default' ? 'default' : 'accept-edits';
+    const available = configValues(modeOption);
+    const autoValue = available.includes('auto') ? 'auto' : 'accept-edits';
+    const value = this.planActive ? 'plan' : this.permissionMode === 'default' ? 'default' : autoValue;
     const response = await this.connection().setSessionConfigOption({ sessionId: this.sessionId, configId: 'mode', value });
     this.core.setConfigOptions(response.configOptions);
     this.announceModes();
   }
 
   private emitRunningWhenAnswersSettled(): void {
-    if (this.core.pendingPermissions.size > 0 || this.questions.pendingCount() > 0) return;
+    if (!this.turnActive || this.core.pendingPermissions.size > 0 || this.questions.pendingCount() > 0) return;
+    // 只有真实结清全部待答审批/提问卡后才恢复看门狗：多问换题期、无效 requestId 或尚有并发卡时保持暂停。
     this.turnWatchdog.resume();
-    if (!this.turnActive) return;
     this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -741,22 +890,45 @@ export class AntigravityAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
-    // 先按取消结清在途回合（与 dsh/omp/kimi 的 dispose 同口径）：进程销毁后的
+    this.disposed = true;
+    this.subagents.dispose();
+    this.transcriptWatcher.stop();
+    if (this.background.hasPending()) this.background.rollback();
+    this.clearBackgroundCommandTracking();
+    const hadPending = this.core.pendingPermissions.size > 0 || this.questions.flowCount > 0;
+    // 先按 dispose 取消全部在途提问/审批（按 cancelled 结清，而不是被 finishTurn 当成 turn-end/skipped）。
+    this.cancelPendingRequests('dispose');
+    // 再按取消结清在途回合（与 dsh/omp/kimi 的 dispose 同口径）：进程销毁后的
     // exit 回调会把残留回合判成 error，用户看到的却是「停止」——语义不一致。
     if (this.turnActive) this.finishTurn('cancelled');
-    this.disposed = true;
     // 释放即作废本代工具卡与提问流（本回合已在上一条收口；此后只可能是迟到帧兜底）。
-    this.cancelPendingRequests('dispose');
     this.core.clearGenerationState();
     this.questions.clear();
     this.turnWatchdog.disarm();
+    // 若刚才结清了 ACP 挂起请求，让 SDK 的 cancel 回包异步写入微任务排干，避免立刻 stdin.end() 触发 WRITE_AFTER_END。
+    if (hadPending) await new Promise<void>((resolve) => setImmediate(resolve));
     const process = this.process;
     this.process = undefined;
+    if (process && this.nativeCloseSessions && this.sessionId && typeof process.connection.closeSession === 'function') {
+      try {
+        await withDeadline(
+          process.connection.closeSession({ sessionId: this.sessionId }),
+          1_000,
+          () => new Error('Antigravity session/close timed out'),
+        );
+      } catch (error) {
+        log.debug('engine.antigravity', 'session close skipped', {
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     await process?.dispose();
   }
 
   private startTurn(): void {
     this.clearSelfResumed();
+    // 新回合认领此前全部已完成的待接续通知（单次回合可能合并消费多个并发后台结果）；alive>0 的未完成任务继续保留活性账。
+    while (this.background.pending > 0) this.background.settleOnContinuation();
     this.turnId += 1;
     this.turnActive = true;
     this.turnStartAt = Date.now();
@@ -764,6 +936,7 @@ export class AntigravityAdapter implements EngineAdapter {
     this.turnFailureLogMark = antigravityFailureLogMark(antigravityCliLogDir(this.opts.env), this.process?.pid);
     this.turnError = undefined;
     this.turnResponse = undefined;
+    this.turnUsageUpdateSeen = false;
     this.turnToolCallIds.clear();
     // 新回合起点清工具卡状态机（含 prompt 起点与自起接续回合）：上一回合的卡若在
     // 本回合迟到收尾，终态路径走 openAndSettle 单帧兜底，不因清账丢卡。
@@ -776,8 +949,7 @@ export class AntigravityAdapter implements EngineAdapter {
   private clearSelfResumed(): void {
     this.selfResumed = false;
     this.liveToolIds.clear();
-    if (this.selfResumedTimer) clearTimeout(this.selfResumedTimer);
-    this.selfResumedTimer = undefined;
+    this.selfResumedQuiet.clear();
   }
 
   /** agy 在无 prompt 在途时自行推送内容（后台任务完成唤醒后的接续）：开一个合成回合承接，
@@ -791,59 +963,56 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private armSelfResumedQuiet(): void {
-    if (this.selfResumedTimer) clearTimeout(this.selfResumedTimer);
-    const timer = setTimeout(() => {
-      if (!this.turnActive || !this.selfResumed) return;
-      if (this.core.pendingPermissions.size > 0 || this.questions.flowCount > 0 || this.liveToolIds.size > 0) {
-        this.armSelfResumedQuiet();
-        return;
-      }
-      log.info('engine.antigravity', 'self-resumed turn settled after quiet window', { turnId: this.turnId });
-      this.finishTurn('background');
-    }, this.opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS);
-    timer.unref?.();
-    this.selfResumedTimer = timer;
+    // 静默窗口计时器下沉为 `SelfResumedQuiet`：到点仍有挂账就重计，安静够久才以
+    // background 收尾（重计/清除语义都有单测）。
+    this.selfResumedQuiet.arm(
+      () =>
+        this.core.pendingPermissions.size > 0 ||
+        this.questions.flowCount > 0 ||
+        this.liveToolIds.size > 0,
+      () => {
+        log.info('engine.antigravity', 'self-resumed turn settled after quiet window', { turnId: this.turnId });
+        this.finishTurn('background');
+      },
+    );
   }
 
   private finishTurn(stopReason: string): void {
     if (!this.turnActive) return;
+    // 状态清理必须在任何广播之前（finisher 约定：调用方先切换状态再收尾）。
     this.turnActive = false;
     this.turnResponse = undefined;
     this.turnWatchdog.disarm();
-    // 回合终态：未答提问按 turn-end 结清（已答卡按答案结算，答案不丢）。
-    this.cancelPendingRequests('turn-end');
+    this.subagents.scheduleBinding();
     const turnId = this.turnId;
     const selfResumed = this.selfResumed;
     this.clearSelfResumed();
     const error = this.turnError;
     this.turnError = undefined;
     const usage = this.core.finishTurnUsage();
-    // 窗口未知时 SessionManager 会丢弃 size=0 的帧（不误报百分比）；一旦未来
-    // agy 补 usage_update.size 或外部 setContextWindow，这里就能直接点亮窗口环。
-    this.emitUsageUpdate();
-    if (error) {
-      this.emit({
-        type: 'error',
+    // 收尾顺序下沉为可测编排（`antigravityTurnFinish`）：
+    // cancelPending → usage 广播 → [error] → turn.ended → idle。
+    finishAntigravityTurn(
+      {
         turnId,
-        source: 'provider',
-        message: error.message,
-        code: error.code ?? error.message,
-        ...(error.transient !== undefined ? { transient: error.transient } : {}),
-        ...(error.quotaExhausted ? { quotaExhausted: true } : {}),
-      });
+        stopReason,
+        selfResumed,
+        backgroundPending: this.background.hasPending() || this.subagents.hasBindingPending,
+        ...(error === undefined ? {} : { error }),
+        ...(usage === undefined ? {} : { usage }),
+        durationMs: this.turnStartAt ? Date.now() - this.turnStartAt : undefined,
+        resolvedModel: this.model || undefined,
+      },
+      {
+        cancelPending: () => this.cancelPendingRequests('turn-end'),
+        emitUsageUpdate: () => this.emitUsageUpdate(),
+        emit: (event) => this.emit(event),
+      },
+    );
+    if (!this.disposed && this.started && !this.turnActive && this.background.hasPending()
+      && !this.subagents.hasBindingPending) {
+      this.transcriptWatcher.startWatching();
     }
-    this.emit({
-      type: 'turn.ended',
-      turnId,
-      stopReason,
-      // 自起接续回合按引擎自起回合的统一口径收尾（background/task），与其他引擎的后台接续一致。
-      ...(selfResumed && stopReason === 'background' ? { backgroundKind: 'task' as const, backgroundPending: false } : {}),
-      ...(error?.quotaExhausted ? { quotaExhausted: true } : {}),
-      ...(usage ? { usage } : {}),
-      durationMs: this.turnStartAt ? Date.now() - this.turnStartAt : undefined,
-      resolvedModel: this.model || undefined,
-    });
-    this.emit({ type: 'session.status', status: 'idle' });
   }
 
   private onSessionUpdate(params: SessionNotification): void {
@@ -855,7 +1024,31 @@ export class AntigravityAdapter implements EngineAdapter {
     }
     this.turnWatchdog.feed();
     const kind = acpSessionUpdateKind(update);
-    if (this.replaySuppression > 0 && kind !== 'config_option_update' && kind !== 'available_commands_update' && kind !== 'usage_update' && kind !== 'session_info_update') return;
+    const isMetaUpdate =
+      kind === 'config_option_update' ||
+      kind === 'available_commands_update' ||
+      kind === 'current_mode_update' ||
+      kind === 'usage_update' ||
+      kind === 'session_info_update';
+    if (
+      (this.replaySuppression > 0 ||
+        (this.suppressIdleUpdates && !this.turnActive && !this.background.hasPending())) &&
+      !isMetaUpdate
+    ) {
+      return;
+    }
+    // 完成通知可能走 user 或 agent chunk。必须先于通用自起识别处理：先关原工具卡，
+    // 再由 onUserMessage 决定是否开合成回合，避免 startTurn 清卡后生成丢失命令信息的重复卡。
+    const completionText = kind === 'user_message_chunk' || kind === 'agent_message_chunk'
+      ? acpText(update.content)
+      : undefined;
+    if (
+      completionText !== undefined &&
+      (parseAntigravityTaskCompletion(completionText) || parseAntigravitySubagentMessage(completionText))
+    ) {
+      this.onUserMessage(completionText);
+      return;
+    }
     if (!this.turnActive && kind && SELF_RESUME_UPDATE_KINDS.has(kind)) this.adoptSelfResumedTurn(kind);
     if (this.selfResumed) this.armSelfResumedQuiet();
     dispatchAcpSessionUpdate(update, {
@@ -865,6 +1058,7 @@ export class AntigravityAdapter implements EngineAdapter {
         this.emit({ type: 'text.delta', turnId: this.turnId, text });
       },
       onAgentThought: (text) => this.emit({ type: 'thinking.delta', turnId: this.turnId, text }),
+      onUserText: (text) => this.onUserMessage(text),
       onToolCall: (frame, isUpdate) => this.upsertTool(frame, isUpdate),
       onPlan: (entries) => {
         if (entries.length) this.emit({ type: 'plan.update', turnId: this.turnId, entries });
@@ -893,6 +1087,9 @@ export class AntigravityAdapter implements EngineAdapter {
         this.announceModes();
       },
       onUsage: (usage) => {
+        // 会话初始化可能补发 used=0 的空水位；非空 prompt 的上下文必大于 0，
+        // 空帧不能阻断旧协议用 PromptResponse.inputTokens 回退。
+        if (this.turnActive && usage.used > 0) this.turnUsageUpdateSeen = true;
         this.core.applyUsageUpdate(usage);
         this.emitUsageUpdate();
       },
@@ -904,6 +1101,105 @@ export class AntigravityAdapter implements EngineAdapter {
     });
   }
 
+  private onUserMessage(text: string): void {
+    const waiting = parseAntigravityTaskWaitInput(text);
+    if (waiting) {
+      this.markBackgroundTaskWaiting(waiting);
+      return;
+    }
+    const task = parseAntigravityTaskCompletion(text);
+    if (task) {
+      this.settleBackgroundTask(task, true);
+      return;
+    }
+    const message = parseAntigravitySubagentMessage(text);
+    if (!message) return;
+    this.settleSubagentCompletion(message, true);
+  }
+
+  private markBackgroundTaskWaiting(waiting: AntigravityTaskWaitInput): void {
+    if (this.settledTaskIds.has(waiting.taskId)) return;
+    const meta = this.backgroundCommandsByTask.get(waiting.taskId) ?? this.unlinkedBackgroundCommands[0];
+    if (!meta) this.background.register(waiting.taskId, { title: waiting.taskId });
+    this.upsertBackgroundTaskDetail(
+      waiting.taskId,
+      meta ?? { callId: waiting.taskId, ledgerKey: waiting.taskId, taskId: waiting.taskId, title: waiting.taskId },
+      'waiting',
+      waiting.text,
+    );
+  }
+
+  private settleBackgroundTask(task: AntigravityTaskCompletion, adoptOverAcp: boolean): void {
+    if (this.settledTaskIds.has(task.taskId)) return;
+    let meta = this.backgroundCommandsByTask.get(task.taskId);
+    if (!meta && this.unlinkedBackgroundCommands.length > 0) {
+      meta = this.unlinkedBackgroundCommands.shift();
+    }
+    if (meta) {
+      this.removeBackgroundCommandMeta(meta);
+      this.upsertTool(
+        {
+          toolCallId: meta.callId,
+          kind: 'execute',
+          title: meta.title,
+          status: task.exitCode === 0 || task.exitCode === undefined ? 'completed' : 'failed',
+          ...(meta.command ? { rawInput: { CommandLine: meta.command } } : {}),
+          ...(task.output
+            ? { content: [{ type: 'content', content: { type: 'text', text: task.output } }] }
+            : {}),
+        },
+        true,
+        {
+          background: false,
+          ...(task.exitCode === undefined ? {} : { exitCode: task.exitCode }),
+        },
+      );
+    }
+    const settled = this.background.settle({
+      key: meta ? meta.ledgerKey : task.taskId,
+      onUnderflow: 'compensate',
+      expectContinuation: true,
+    });
+    this.settledTaskIds.add(task.taskId);
+    if (this.settledTaskIds.size > 128) {
+      const oldest = this.settledTaskIds.values().next().value;
+      if (oldest !== undefined) this.settledTaskIds.delete(oldest);
+    }
+    if (!settled) return;
+    this.settleBackgroundTaskDetail(
+      meta?.ledgerKey ?? task.taskId,
+      task.exitCode === 0 || task.exitCode === undefined ? 'completed' : 'failed',
+      task.exitCode,
+    );
+    log.info('engine.antigravity', 'background command completion received', {
+      taskId: task.taskId,
+      turnActive: this.turnActive,
+      exitCode: task.exitCode,
+      via: adoptOverAcp ? 'acp' : 'transcript',
+    });
+    if (adoptOverAcp) this.continueBackgroundTurn('background-task');
+  }
+
+  private settleSubagentCompletion(message: AntigravitySubagentMessage, adoptOverAcp: boolean): void {
+    if (!this.subagents.complete(message)) return;
+    log.info('engine.antigravity', 'subagent completion received', {
+      childId: message.childId,
+      turnActive: this.turnActive,
+      via: adoptOverAcp ? 'acp' : 'transcript',
+    });
+    if (adoptOverAcp) this.continueBackgroundTurn('subagent');
+  }
+
+  private continueBackgroundTurn(reason: string): void {
+    // 子代理/后台命令在父回合内回消息时，当前回合就是接续，不必另起一回合；
+    // 父回合已结束时，才由 agy 的自起内容帧开启合成接续回合。
+    if (this.turnActive) {
+      while (this.background.pending > 0) this.background.settleOnContinuation();
+      return;
+    }
+    this.adoptSelfResumedTurn(reason);
+  }
+
   private emitUsageUpdate(): void {
     this.emit({
       type: 'usage.update',
@@ -911,7 +1207,7 @@ export class AntigravityAdapter implements EngineAdapter {
     });
   }
 
-  private upsertTool(update: Record<string, unknown>, isUpdate: boolean, extraContent?: Parameters<typeof buildToolContent>[0]): void {
+  private upsertTool(update: Record<string, unknown>, isUpdate: boolean, extraContent?: Parameters<typeof buildToolContent>[0], forcedStatus?: ToolCallStatus): void {
     const id = str(update.toolCallId);
     if (!id) {
       compatAudit.record('antigravity', 'parse-error', 'tool update without toolCallId');
@@ -919,30 +1215,338 @@ export class AntigravityAdapter implements EngineAdapter {
     }
     if (this.turnActive) this.turnToolCallIds.add(id);
     const rawInput = this.core.mergeToolArgs(id, update.rawInput);
-    const status = acpToolStatus(update.status) ?? (isUpdate ? undefined : 'in_progress');
-    const kind = acpToolKind(update.kind, rawInput, str(update.title));
-    const contentInput = { ...acpToolContent(update, rawInput), ...extraContent };
-    const subagent = kind === 'task' ? this.subagentView(rawInput, update, status) : undefined;
-    if (subagent) contentInput.subagent = subagent;
-    const content = buildToolContent(contentInput);
-    const planText = rawInput ? str(rawInput.plan) ?? str(rawInput.planText) : undefined;
-    if (planText && this.core.capturePlanText(id, planText, isUpdate)) {
-      this.emit({ type: 'plan.document', turnId: this.turnId, text: planText });
+    const incomingStatus = acpToolStatus(update.status);
+    const trackedBgCmd = this.backgroundCommandsByCall.get(id);
+    let mergedExtra = extraContent;
+    if (trackedBgCmd && isTerminal(incomingStatus)) {
+      this.removeBackgroundCommandMeta(trackedBgCmd);
+      this.background.settle({
+        key: trackedBgCmd.ledgerKey,
+        onUnderflow: 'ignore',
+        expectContinuation: false,
+      });
+      mergedExtra = { background: false, ...extraContent };
     }
-    const toolName = str(rawInput?.name) ?? str(rawInput?.toolName) ?? str(update.title);
-    const title = str(update.title) ?? id;
-    const locations = acpToolLocations(update);
+    const existing = this.core.toolCards.get(id);
+    const built = buildAntigravityToolPatch({
+      id,
+      update,
+      isUpdate,
+      hasExisting: existing !== undefined,
+      ...(rawInput === undefined ? {} : { rawInput }),
+      ...(mergedExtra === undefined ? {} : { extraContent: mergedExtra }),
+      subagentOf: (input, up, s) => this.subagentView(input, up, s),
+    });
+    if (built.planText !== undefined && this.core.capturePlanText(id, built.planText, isUpdate)) {
+      this.emit({ type: 'plan.document', turnId: this.turnId, text: built.planText });
+    }
+    const { status: builtStatus, kind, content, toolName, title, locations, patch } = built;
+    const status = forcedStatus ?? builtStatus;
+    const effectiveTitle = patch.title ?? existing?.title ?? title;
+    const effectiveKind = patch.toolKind ?? existing?.toolKind ?? kind;
     this.core.emitToolUpdate({
       turnId: this.turnId,
       toolCallId: id,
       ...(toolName === undefined ? {} : { toolName }),
-      ...(title === undefined ? {} : { title }),
-      toolKind: kind,
+      ...(effectiveTitle === undefined ? {} : { title: effectiveTitle }),
+      toolKind: effectiveKind,
       ...(status === undefined ? {} : { status }),
       ...(content === undefined ? {} : { content }),
       ...(locations === undefined ? {} : { locations }),
       watchdog: this.turnWatchdog,
     });
+    this.subagents.dispatch(update, rawInput, status, effectiveTitle, mergedExtra?.receipt === false);
+    if (this.selfResumed) this.subagents.scheduleBinding();
+    this.trackBackgroundCommand(update, status, effectiveTitle);
+    if (this.selfResumed && (status === 'in_progress' || status === 'pending') && this.subagents.isBindingPending(id)) {
+      this.liveToolIds.delete(id);
+    }
+  }
+
+  private upsertBackgroundTaskDetail(
+    taskId: string,
+    meta: BackgroundCommandMeta,
+    status: BackgroundTaskStatus,
+    progressText?: string,
+  ): void {
+    const now = Date.now();
+    const task: BackgroundTaskView = {
+      id: taskId,
+      engine: 'antigravity',
+      kind: 'shell',
+      status,
+      title: shellCommandTitle(meta.command ?? meta.title),
+      startedAt: now,
+      updatedAt: now,
+      ...(progressText ? { progressText } : {}),
+      cancellable: false,
+      tracking: 'live',
+      link: { toolCallId: meta.callId },
+      source: 'engine',
+    };
+    this.backgroundTaskDetailIds.add(taskId);
+    this.emit({ type: 'background.task.upsert', task });
+  }
+
+  private settleBackgroundTaskDetail(taskId: string, status: BackgroundTaskStatus, exitCode?: number): void {
+    if (!this.backgroundTaskDetailIds.delete(taskId)) return;
+    this.emit({
+      type: 'background.task.settled',
+      taskId,
+      status,
+      ...(exitCode === undefined ? {} : { exitCode }),
+      endedAt: Date.now(),
+    });
+  }
+
+  private trackBackgroundCommand(
+    update: Record<string, unknown>,
+    status: string | undefined,
+    title: string,
+  ): void {
+    const taskId = antigravityBackgroundTaskId(acpToolOutputText(update) ?? '');
+    if (!taskId) return;
+    const callId = str(update.toolCallId);
+    if (status === 'failed' || status === 'canceled') {
+      this.background.revoke(taskId);
+      this.settleBackgroundTaskDetail(taskId, 'canceled');
+      const existing = this.backgroundCommandsByTask.get(taskId);
+      if (existing) this.removeBackgroundCommandMeta(existing);
+      return;
+    }
+    if (this.settledTaskIds.has(taskId)) return;
+    const existingByTask = this.backgroundCommandsByTask.get(taskId);
+    if (existingByTask && existingByTask.ledgerKey !== taskId) return;
+    const command = callId
+      ? str(this.core.toolArgs.get(callId)?.CommandLine) ?? str(this.core.toolArgs.get(callId)?.command)
+      : undefined;
+    const meta: BackgroundCommandMeta = existingByTask ?? {
+      callId,
+      ledgerKey: taskId,
+      taskId,
+      title,
+      ...(command ? { command } : {}),
+    };
+    if (callId && !existingByTask) {
+      const prior = this.backgroundCommandsByCall.get(callId);
+      if (prior) {
+        this.removeBackgroundCommandMeta(prior);
+        this.background.revoke(prior.ledgerKey);
+        this.settleBackgroundTaskDetail(prior.ledgerKey, 'canceled');
+      }
+      this.backgroundCommandsByTask.set(taskId, meta);
+      this.backgroundCommandsByCall.set(callId, meta);
+    }
+    this.background.register(taskId, { title });
+    this.upsertBackgroundTaskDetail(taskId, meta, 'running');
+  }
+
+  /** 将竞态晚到落盘的 `task-<n>` 回填绑定到已晋升的未关联后台命令卡，保持原 `call:<toolCallId>` 账本键唯一。 */
+  private linkUnlinkedBackgroundTask(taskId: string): void {
+    if (this.backgroundCommandsByTask.has(taskId) || this.settledTaskIds.has(taskId)) return;
+    const meta = this.unlinkedBackgroundCommands.shift();
+    if (!meta) return;
+    meta.taskId = taskId;
+    this.backgroundCommandsByTask.set(taskId, meta);
+  }
+
+  /** agy >= 1.5.1 在命令超 WaitMsBeforeAsync 转后台时不会在 ACP 发后台文本，
+   *  只把命令卡留在 in_progress 即返回 end_turn：在此统一晋升为 background 并入账。 */
+  private promoteOpenExecuteToolsAtTurnEnd(runningTaskIds: readonly string[]): void {
+    const availableTaskIds = runningTaskIds.filter((taskId) => !this.backgroundCommandsByTask.has(taskId));
+    for (const id of this.turnToolCallIds) {
+      const state = this.core.toolCards.get(id);
+      if (!state || state.terminal || state.toolKind !== 'execute' || this.backgroundCommandsByCall.has(id)) {
+        continue;
+      }
+      const title = state.title ?? id;
+      const command = state.content?.command;
+      const taskId = availableTaskIds.shift();
+      const ledgerKey = taskId ?? `call:${id}`;
+      const meta: BackgroundCommandMeta = {
+        callId: id,
+        ledgerKey,
+        ...(taskId ? { taskId } : {}),
+        title,
+        ...(command ? { command } : {}),
+      };
+      this.backgroundCommandsByCall.set(id, meta);
+      if (taskId) this.backgroundCommandsByTask.set(taskId, meta);
+      else this.unlinkedBackgroundCommands.push(meta);
+      this.upsertTool({ toolCallId: id, status: state.status }, true, { background: true });
+      this.background.register(ledgerKey, { title });
+      this.upsertBackgroundTaskDetail(ledgerKey, meta, 'running');
+    }
+  }
+
+  private removeBackgroundCommandMeta(meta: BackgroundCommandMeta): void {
+    if (meta.callId) this.backgroundCommandsByCall.delete(meta.callId);
+    if (meta.taskId) this.backgroundCommandsByTask.delete(meta.taskId);
+    const idx = this.unlinkedBackgroundCommands.indexOf(meta);
+    if (idx >= 0) this.unlinkedBackgroundCommands.splice(idx, 1);
+  }
+
+  private clearBackgroundCommandTracking(): void {
+    if (this.backgroundTaskDetailIds.size > 0) this.emit({ type: 'background.task.reset' });
+    this.backgroundTaskDetailIds.clear();
+    this.backgroundCommandsByTask.clear();
+    this.backgroundCommandsByCall.clear();
+    this.unlinkedBackgroundCommands.length = 0;
+    this.settledTaskIds.clear();
+  }
+
+  private buildAcpArgs(): string[] {
+    const args = [...(this.opts.acpArgs ?? ['acp'])];
+    for (const dir of this.opts.extraDirs ?? []) args.push('--add-dir', dir);
+    if ((this.permissionMode === 'yolo' || this.opts.unattended === true) && !args.includes('--dangerously-skip-permissions')) {
+      args.push('--dangerously-skip-permissions');
+    }
+    return args;
+  }
+
+  private adoptTranscriptTurn(): void {
+    if (this.disposed || this.turnActive || !this.started) return;
+    log.info('engine.antigravity', 'self-resumed turn adopted', {
+      reason: 'transcript',
+      nextTurnId: this.turnId + 1,
+    });
+    this.startTurn();
+    this.selfResumed = true;
+  }
+
+  private finishTranscriptTurn(summary: {
+    contextUsed?: number;
+    usage?: UsageInfo;
+    tailText: string;
+  }): void {
+    this.needsTranscriptCursorSync = true;
+    if (!this.turnUsageUpdateSeen && summary.contextUsed !== undefined) {
+      this.core.contextUsed = summary.contextUsed;
+    }
+    if (summary.usage) {
+      feedUsage(this.core.turnUsage, summary.usage, { model: this.model || undefined });
+    }
+    const decision = decidePromptStop({
+      stopReason: 'end_turn',
+      tail: summary.tailText,
+      quotaNotice: antigravityQuotaNotice(summary.tailText) ?? undefined,
+      terminalFailure: antigravityTerminalFailure(summary.tailText),
+    });
+    if (decision.kind === 'quota') {
+      compatAudit.record('antigravity', 'protocol-mismatch', 'quota notice returned as assistant text', this.model);
+      this.turnError = this.classifyTurnError(decision.notice);
+      this.finishTurn('error');
+      return;
+    }
+    if (decision.kind === 'terminal') {
+      const detail = this.turnFailureLogMark ? readAntigravityFailureLog(this.turnFailureLogMark) : undefined;
+      compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
+      this.turnError = antigravityFailureError(detail);
+      this.finishTurn('error');
+      return;
+    }
+    this.promoteOpenExecuteToolsAtTurnEnd([]);
+    this.finishTurn('background');
+  }
+
+  private async runInteractionContinuationPrompt(): Promise<void> {
+    if (this.disposed || !this.started || this.turnActive || !this.sessionId) return;
+    log.info('engine.antigravity', 'attaching continuation prompt for stalled interaction', {
+      nextTurnId: this.turnId + 1,
+    });
+    this.suppressIdleUpdates = false;
+    this.startTurn();
+    this.selfResumed = true;
+    this.transcriptWatcher.markPromptTurnStart();
+    const response = this.connection().prompt({
+      sessionId: this.sessionId,
+      prompt: [{ type: 'text', text: 'Continue.' }],
+    });
+    this.turnResponse = response;
+    await this.awaitTurn(response);
+  }
+
+  private async syncTranscriptCursorBeforePrompt(): Promise<void> {
+    this.needsTranscriptCursorSync = false;
+    if (!this.sessionId || !this.process || this.disposed) return;
+    this.replaySuppression += 1;
+    try {
+      const session = await this.connection().loadSession({
+        ...this.sessionParams(),
+        sessionId: this.sessionId,
+      });
+      this.core.setConfigOptions(session.configOptions ?? this.core.configOptions);
+    } catch (error) {
+      log.debug('engine.antigravity', 'transcript cursor sync loadSession skipped', {
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      this.replaySuppression -= 1;
+      this.suppressIdleUpdates = true;
+    }
+  }
+
+  private async respawnForPermissions(): Promise<void> {
+    if (this.disposed || !this.sessionId || this.respawning) return;
+    this.pendingPermissionRespawn = false;
+    this.needsTranscriptCursorSync = false;
+    this.respawning = true;
+    const previousProcess = this.process;
+    this.process = undefined;
+    this.subagents.interrupt();
+    if (this.background.hasPending()) this.background.rollback();
+    else this.background.quietReset();
+    try {
+      await previousProcess?.dispose();
+      const args = this.buildAcpArgs();
+      this.activeAcpArgs = args;
+      this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
+      const spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
+      this.process = (this.opts.createProcess ?? createAntigravityAcpProcess)({
+        command: spec.command,
+        args: spec.args,
+        cwd: this.opts.cwd,
+        env: this.opts.env,
+        ...(spec.shell ? { shell: true } : {}),
+        handlers: {
+          sessionUpdate: async (params) => this.onSessionUpdate(params),
+          requestPermission: async (params) => this.onPermissionRequest(params),
+          createElicitation: async (params) => this.onElicitation(params),
+        },
+        onExit: (info) => this.onProcessExit(info),
+      });
+      const channel = this.process.channel ?? sdkChannelFromConnection(this.connection());
+      const initialize = await acpInitialize(channel, {
+        clientInfo: { name: 'CyberSlots', version: '0.1.0' },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          elicitation: true,
+        },
+        timeoutMs: 30_000,
+        timeoutError: () => new Error('Antigravity ACP initialize timed out'),
+        expectedProtocolVersion: 1,
+        onProtocolMismatch: (actual) =>
+          new Error(L(`不支持的 Antigravity ACP 协议版本：${String(actual)}`, `Unsupported Antigravity ACP protocol version: ${String(actual)}`)),
+      });
+      this.applyInitializeCapabilities(initialize.raw);
+      this.replaySuppression += 1;
+      try {
+        const session = await this.connection().loadSession({
+          ...this.sessionParams(),
+          sessionId: this.sessionId,
+        });
+        this.applySessionState(session, this.sessionId);
+      } finally {
+        this.replaySuppression -= 1;
+        this.suppressIdleUpdates = true;
+      }
+      if (this.model) await this.setModel(this.model);
+      if (this.opts.effort) await this.applyEffort(this.opts.effort);
+      await this.applyMode();
+    } finally {
+      this.respawning = false;
+    }
   }
 
   private subagentView(
@@ -1013,12 +1617,17 @@ export class AntigravityAdapter implements EngineAdapter {
 
   private async onElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
     const form = parseElicitationForm(params);
-    if (form && !this.turnActive) this.adoptSelfResumedTurn('elicitation');
-    if (!form || !this.turnActive) {
+    if (!form) {
       compatAudit.record('antigravity', 'protocol-mismatch', 'unsupported elicitation payload', params);
       return { action: 'cancel' };
     }
+    // 无人值守必须先于自起回合拦截：否则会在取消前白开一个合成 turn 并留到静默超时。
     if (this.opts.unattended) return { action: 'cancel' };
+    if (!this.turnActive) this.adoptSelfResumedTurn('elicitation');
+    if (!this.turnActive) {
+      compatAudit.record('antigravity', 'protocol-mismatch', 'unsupported elicitation payload', params);
+      return { action: 'cancel' };
+    }
     const id = `elicitation-${++this.elicitationCounter}`;
     let pending: PendingElicitation;
     const response = new Promise<CreateElicitationResponse>((resolve) => {
@@ -1031,37 +1640,28 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private presentElicitationField(pending: PendingElicitation): void {
-    const field = pending.form.fields[pending.index];
-    if (!field) {
+    // 载荷构造下沉为纯函数（`antigravityElicitation.buildElicitationStep`），
+    // 这里只做三件有状态的事：越界取消整单、registry 入账、广播。
+    const step = buildElicitationStep({
+      flowId: pending.id,
+      form: pending.form,
+      index: pending.index,
+      turnId: this.turnId,
+    });
+    if (step.kind === 'exhausted') {
       pending.resolve({ action: 'cancel' });
       this.questions.deleteFlow(pending.id);
       this.emitRunningWhenAnswersSettled();
       return;
     }
-    const requestId = `${pending.id}:${pending.index}`;
-    const options: PermissionOptionView[] = [
-      ...field.options,
-      { optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' },
-    ];
     // 开卡入控制器（唯一待答/作答真源）：回切到已结清的题会开新代并丢弃旧答案。
-    this.questions.openStep(requestId, pending.id, pending, pending.index, {
-      options,
-      multi: field.multiSelect,
+    this.questions.openStep(step.requestId, pending.id, pending, pending.index, {
+      options: step.options,
+      multi: step.multi,
       turnId: this.turnId,
       header: pending.form.title,
     });
-    this.emit({
-      type: 'permission.request',
-      turnId: this.turnId,
-      requestId,
-      isQuestion: true,
-      multiSelect: field.multiSelect || undefined,
-      canBack: pending.index > 0,
-      title: pending.form.fields.length > 1 ? `(${pending.index + 1}/${pending.form.fields.length}) ${field.title}` : field.title,
-      ...(pending.form.body || field.description ? { body: [pending.form.body, field.description].filter(Boolean).join('\n\n') } : {}),
-      ...(field.prefill !== undefined ? { prefill: field.prefill } : {}),
-      options,
-    });
+    this.emit(step.event);
     this.emit({ type: 'session.status', status: 'awaiting' });
   }
 
@@ -1079,7 +1679,12 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private onProcessExit(info: { code: number | null; signal: NodeJS.Signals | null; stderrTail: readonly string[]; error?: Error }): void {
-    if (this.disposed) return;
+    if (this.disposed || this.respawning) return;
+    this.transcriptWatcher.stop();
+    this.subagents.interrupt();
+    if (this.background.hasPending()) this.background.rollback();
+    else this.background.quietReset();
+    this.clearBackgroundCommandTracking();
     const process = this.process;
     this.process = undefined;
     void process?.dispose();
