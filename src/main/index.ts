@@ -24,6 +24,7 @@ import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
 import { DshServerHost } from './engine/dsh/DshServerHost';
+import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
 import { DshCatalogService } from './engine/dsh/DshCatalog';
 import { TerminalService } from './terminal/TerminalService';
 import { BrowserService } from './browser/BrowserService';
@@ -158,7 +159,13 @@ let quitting = false;
 /** 系统关机/重启路径：不再阻塞操作系统，也不弹任务确认。 */
 let osSessionEnding = false;
 let quitConfirmation: QuitConfirmation | undefined;
+let quitFlow: QuitFlow | undefined;
 
+function relaunchApp(): void {
+  app.relaunch();
+  if (quitFlow) quitFlow.restart();
+  else app.quit();
+}
 
 function createWindow(appSettings: AppSettings): void {
   const appearance: WindowAppearance = { mode: resolveMode(appSettings.themeMode) };
@@ -443,14 +450,7 @@ function refreshTrayMenu(): void {
       },
       { label: L('停止全部会话', 'Stop all sessions'), enabled: running.length > 0, click: stopRunningSessions },
       { type: 'separator' },
-      {
-        label: L('重启应用', 'Restart'),
-        click: () => {
-          quitting = true;
-          app.relaunch();
-          app.exit(0);
-        },
-      },
+      { label: L('重启应用', 'Restart'), click: relaunchApp },
       { label: L('退出', 'Quit'), click: () => app.quit() },
     ]),
   );
@@ -673,7 +673,10 @@ function startApp(): void {
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost();
     // dsh 共享 server 宿主（懒启动 ensure 驱动；解析输入变化下次 ensure 自动换代）。
-    dshHost = new DshServerHost({ cliPath: settings.get().dshCliPath, sourceDir: settings.get().dshSourceDir });
+    dshHost = new DshServerHost(
+      { cliPath: settings.get().dshCliPath, sourceDir: settings.get().dshSourceDir },
+      new DshHostRegistry(join(app.getPath('userData'), 'dsh-hosts')),
+    );
     const dshCatalog = new DshCatalogService(dshHost, () => ({ cliPath: settings.get().dshCliPath, sourceDir: settings.get().dshSourceDir }));
     // 目录失效信号重拉成功后推全量给渲染层（设置页下拉 / 模型选择器自动补全）。
     dshCatalog.onUpdated((catalog) => {
@@ -957,6 +960,7 @@ function startApp(): void {
       // 应用服务层实例（与 initRemoteSafely 是同一个）：settingsSet 与手机
       // settings.update 走同一份业务实现。
       application,
+      relaunchApp,
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
@@ -1068,7 +1072,7 @@ function startApp(): void {
   });
 
   // Anti-orphan: every engine child dies with the app. 时序由可测试的 QuitFlow 统一管理。
-  const quitFlow = new QuitFlow({
+  const flow = new QuitFlow({
     hasSessions: () => sessions !== undefined,
     confirm: () => {
       log.info('app.shutdown', 'quit requested; inspecting active work');
@@ -1118,5 +1122,6 @@ function startApp(): void {
     warn: (message) => log.warn('app.shutdown', message),
     error: (message, error) => log.error('app.shutdown', message, undefined, error),
   });
-  app.on('before-quit', (event) => quitFlow.beforeQuit(event));
+  quitFlow = flow;
+  app.on('before-quit', (event) => flow.beforeQuit(event));
 }

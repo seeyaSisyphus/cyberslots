@@ -128,6 +128,22 @@ describe('QuitFlow', () => {
     expect(f.awaited).not.toHaveBeenCalled();
   });
 
+  it('restart skips confirmation but still performs awaited cleanup', async () => {
+    const f = fixture();
+    f.flow.restart();
+    expect(f.requestQuit).toHaveBeenCalledTimes(1);
+    expect(f.confirm).not.toHaveBeenCalled();
+    expect(f.cleanup).not.toHaveBeenCalled();
+
+    const event = quitEvent();
+    f.flow.beforeQuit(event);
+    expect(event.prevented).toBe(1);
+    expect(f.confirm).not.toHaveBeenCalled();
+    expect(f.cleanup).toHaveBeenCalledOnce();
+    expect(f.awaited).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(f.requestQuit).toHaveBeenCalledTimes(2));
+  });
+
   it('bypasses confirmation for OS shutdown but still performs cleanup', () => {
     const f = fixture({ osSessionEnding: true });
     const event = quitEvent();

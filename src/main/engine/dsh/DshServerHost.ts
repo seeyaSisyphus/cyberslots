@@ -34,6 +34,7 @@ import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import { EngineStartError } from '../engineError';
+import { DshHostRegistry } from './dshHostRegistry';
 import { spawnDshParentWatchdog } from './dshParentWatchdog';
 import {
   DSH_EVENTS_ENDPOINT,
@@ -155,6 +156,8 @@ export class DshServerHost {
   private starting: Promise<DshServerInfo> | undefined;
   private watchdog: ChildProcess | undefined;
   private retiring: ChildProcess | undefined;
+  private registryChild: ChildProcess | undefined;
+  private unregisterRegistry: (() => void) | undefined;
   private readonly stderrTail: string[] = [];
   private readonly exitListeners = new Set<() => void>();
 
@@ -187,7 +190,7 @@ export class DshServerHost {
    *  复读已选组合包的加载状态（见 DshAdapter 的插件状态回声）。 */
   private readonly pluginSignalListeners = new Set<(reason: string) => void>();
 
-  constructor(input: DshResolveInput = {}) {
+  constructor(input: DshResolveInput = {}, private readonly registry?: DshHostRegistry) {
     this.input = input;
     this.inputKey = keyOf(input);
     // 启动即预热版本探测（异步、失败静默）：跨引擎交接的**同步**可用性闸门要求
@@ -251,6 +254,7 @@ export class DshServerHost {
   }
 
   private async start(): Promise<DshServerInfo> {
+    await this.reclaimOrphanedServers(true);
     // 协议版本闸口：0.1.3-alpha.1 起会话流换面（assistant-stream 实时帧、
     // assistant/message settlement、斜杠错误码、submittedAttachments）——
     // 更旧的 server 会在 follow 与 commands 上直接失败，提前给可读错误。
@@ -290,9 +294,27 @@ export class DshServerHost {
       }
     });
     child.once('exit', (code) => {
+      if (this.registryChild === child) {
+        this.unregisterRegistry?.();
+        this.unregisterRegistry = undefined;
+        this.registryChild = undefined;
+      }
       log.warn('dsh.host', 'dsh web exited', { code, stderrTail: this.stderrHeadTail().replace(/\n/g, ' | ') });
       if (this.child === child) this.reset();
     });
+    if (this.registry && child.pid) {
+      try {
+        const unregister = await this.registry.register(child.pid, port);
+        if (child.exitCode !== null || child.signalCode !== null) {
+          unregister();
+        } else {
+          this.registryChild = child;
+          this.unregisterRegistry = unregister;
+        }
+      } catch (err) {
+        log.warn('dsh.host', 'dsh host registration failed', { pid: child.pid }, err);
+      }
+    }
 
     // 就绪 = stdout 出现 `dsh web: <authenticatedUrl>` 行（官方契约）→ 取 token
     // 换 Cookie。认证落位即就绪（provider 注册滞后由 llm/adapters-updated 信号补）。
@@ -839,6 +861,25 @@ export class DshServerHost {
       ));
     }
     if (this.retiring === child) this.retiring = undefined;
+  }
+
+  async reclaimOrphanedServers(strict = false): Promise<number> {
+    if (!this.registry) return 0;
+    try {
+      const result = await this.registry.sweep();
+      if (result.failed > 0) log.warn('dsh.host', 'dsh orphan sweep completed with failures', { reclaimed: result.reclaimed, failed: result.failed });
+      if (strict && (result.blocked ?? 0) > 0) {
+        throw new Error(L(
+          '旧 dsh 进程未能安全回收，已阻止新进程同时接管会话；请查看日志后重试',
+          'A previous dsh process could not be reclaimed safely; a concurrent replacement was blocked. Check the logs and retry',
+        ));
+      }
+      return result.reclaimed;
+    } catch (err) {
+      log.warn('dsh.host', 'dsh orphan sweep failed', undefined, err);
+      if (strict) throw err;
+      return 0;
+    }
   }
 
   stop(): void {

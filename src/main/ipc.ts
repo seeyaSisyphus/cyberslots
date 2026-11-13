@@ -190,6 +190,7 @@ export function registerIpc(
    *  生产入口由 `index.ts` 显式注入同一实例；缺省时走 `composition/application`
    *  的同一工厂（仅供测试/容错构造），**不得**在这里另写一份业务逻辑。 */
   application?: ApplicationServices,
+  relaunchApp?: () => void,
 ): void {
   // 唯一装配点：缺省时**懒建**。注册期不调用工厂 —— 生产入口恒显式注入，
   // 测试/容错构造则等真正读取某个服务时才落一次，避免注册阶段提前求值副作用。
@@ -502,8 +503,12 @@ export function registerIpc(
   // 删除原目录 = 写待删标记，实际删除延迟到重启后（Chromium 句柄释放）。
   handle(IPC.dataDirRemoveOld, (_e, path: string) => scheduleOldDataDirRemoval(path));
   handle(IPC.appRelaunch, () => {
+    if (relaunchApp) {
+      relaunchApp();
+      return;
+    }
     app.relaunch();
-    app.exit(0);
+    app.quit();
   });
   handle(IPC.appLoginItemGet, () => loginItemStatus());
   handle(IPC.appLoginItemSet, (_e, enabled: boolean) => setLoginItemEnabled(!!enabled));
