@@ -8,11 +8,11 @@ import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
 import { formatCompactionTitle } from '../compactionFormat';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
+import { CanonicalLifecycleKernel } from '../ir';
+import { syntheticCardId } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import {
   mapGoalInfo,
-  mapKapNotice,
   mapKapPerm,
   resolveKapContextUpdate,
   stringifyOutputFull,
@@ -20,8 +20,18 @@ import {
   type KapContextUpdateInput,
 } from './kapCommon';
 import { BG_WAIT_TITLE_RE, KAP_MAIN_AGENT_ID, type KapSubagentEvents } from './kapSubagentEvents';
-import { mapTodoEntries, type KapToolView } from './kapToolView';
-import { buildKapInternalEvent } from './kapTranscriptIngress';
+import { type KapToolView } from './kapToolView';
+import {
+  decodeKapCompactFrame,
+  decodeKapErrorFrame,
+  decodeKapInternalFrame,
+  decodeKapNotifyUserFrame,
+  decodeKapPlanFrame,
+  decodeKapStreamDeltaFrame,
+  decodeKapToolProgressFrame,
+  decodeKapToolResultFrame,
+  decodeKapToolStartedFrame,
+} from './kimiWireDecoder';
 
 type Json = Record<string, unknown>;
 
@@ -148,12 +158,21 @@ export class KapEventStream {
   private readonly notifyToolCalls = new Set<string>();
   private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
   private compactCardId: { turnId: number; id: string } | undefined;
+  private readonly kernel: CanonicalLifecycleKernel;
 
   constructor(
     private readonly host: KapEventStreamHost,
     private readonly toolCards: ToolCardController,
     private readonly subagentEvents: KapSubagentEvents,
-  ) {}
+    kernel?: CanonicalLifecycleKernel,
+  ) {
+    this.kernel =
+      kernel ??
+      new CanonicalLifecycleKernel({
+        emit: (event) => this.host.emit(event),
+        toolCards: this.toolCards,
+      });
+  }
 
   clearOnTerminate(): void {
     this.planToolCalls.clear();
@@ -224,8 +243,8 @@ export class KapEventStream {
   onEvent(type: string, p: Json): void {
     if (this.host.isTerminated()) return;
     if (type === 'turn.retry' || type === 'permission.resolved') {
-      const event = buildKapInternalEvent(type, p);
-      if (event) this.host.emit(event);
+      const frame = decodeKapInternalFrame(type, p);
+      if (frame) this.kernel.ingest(frame);
       return;
     }
     if (type === 'background.task.started' || type === 'background.task.terminated') {
@@ -257,11 +276,12 @@ export class KapEventStream {
         this.handleTurnEnded(p, fromMain);
         return;
       case 'assistant.delta':
-        if (fromMain && p.delta) this.host.emit({ type: 'text.delta', turnId, text: String(p.delta) });
+      case 'thinking.delta': {
+        if (!fromMain) return;
+        const delta = decodeKapStreamDeltaFrame(type, p, turnId);
+        if (delta) this.kernel.ingest(delta);
         return;
-      case 'thinking.delta':
-        if (fromMain && p.delta) this.host.emit({ type: 'thinking.delta', turnId, text: String(p.delta) });
-        return;
+      }
       case 'tool.call.started':
         this.handleToolCallStarted(p, turnId, fromMain);
         return;
@@ -382,22 +402,14 @@ export class KapEventStream {
     const startedToolId = String(p.toolCallId ?? '');
     if (startedToolId) this.host.holdTool(startedToolId);
     const display = p.display as Json | undefined;
-    if (String(p.name ?? '') === 'TodoList') {
-      const todos = (p.args as Json | undefined)?.todos;
-      if (Array.isArray(todos)) {
-        this.host.emit({ type: 'plan.update', turnId, entries: mapTodoEntries(todos) ?? [] });
-        this.planToolCalls.add(String(p.toolCallId ?? ''));
-        return;
-      }
-    }
-    if (display?.kind === 'todo_list') {
-      const entries = mapTodoEntries(display.items);
-      if (entries) this.host.emit({ type: 'plan.update', turnId, entries });
-      this.planToolCalls.add(String(p.toolCallId ?? ''));
+    const planFrame = decodeKapPlanFrame({ name: p.name, args: p.args, display }, turnId);
+    if (planFrame) {
+      this.kernel.ingest(planFrame);
+      this.planToolCalls.add(startedToolId);
       return;
     }
     const view = this.host.displayView(display);
-    const toolCallId = String(p.toolCallId ?? '');
+    const toolCallId = startedToolId;
     if (display?.kind === 'agent_call' && toolCallId) {
       this.subagentEvents.agentToolCalls.add(toolCallId);
       const agentName = String(display.agent_name ?? '').trim();
@@ -406,60 +418,41 @@ export class KapEventStream {
     const rawTitle = view.title ?? (p.description == null ? String(p.name ?? '') : String(p.description));
     if (toolCallId) this.subagentEvents.pendingToolTitles.set(toolCallId, rawTitle);
     const bgWait = view.title == null && BG_WAIT_TITLE_RE.test(rawTitle);
-    const content = bgWait ? { ...view.content, bgWait: true } : view.content;
     const toolName = p.name == null ? undefined : String(p.name);
     if (toolName !== undefined && /^Tower[A-Z]/.test(toolName)) {
       this.subagentEvents.towerToolNames.set(toolCallId, toolName);
     }
     if (toolName === 'NotifyUser') {
-      const rawArgs = p.args;
-      const notifyArgs =
-        rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : undefined;
-      const notifyTitle = typeof notifyArgs?.title === 'string' ? notifyArgs.title.trim() : '';
-      const notifyMessage = typeof notifyArgs?.message === 'string' ? notifyArgs.message.trim() : '';
-      const notifyCard = this.toolCards.open(
-        {
-          turnId,
-          toolCallId,
-          title: notifyTitle || L('进度更新', 'Progress update'),
-          toolName,
-          status: 'in_progress',
-          content: notifyMessage ? { text: notifyMessage } : undefined,
-        },
-        { cleanTitle: 'never' },
-      );
-      if (notifyCard) {
+      const notifyFrame = decodeKapNotifyUserFrame({
+        turnId,
+        toolCallId,
+        args: p.args,
+        fallbackTitle: L('进度更新', 'Progress update'),
+      });
+      if (notifyFrame) {
         this.notifyToolCalls.add(toolCallId);
-        this.host.emit(notifyCard);
+        this.kernel.ingest(notifyFrame, { cleanTitle: 'never' });
       }
       return;
     }
-    this.toolCards.emitOpen({
+    const startedFrame = decodeKapToolStartedFrame({
       turnId,
       toolCallId,
       title: bgWait ? this.subagentEvents.rewriteBgWaitTitle(rawTitle) : rawTitle,
       toolName,
       toolKind: view.toolKind,
-      status: 'in_progress',
-      content: content ? buildToolContent(content) : undefined,
+      content: view.content,
       locations: view.locations,
+      bgWait,
     });
+    if (startedFrame) this.kernel.ingest(startedFrame);
     this.subagentEvents.flushPendingTaskFrames(toolCallId);
   }
 
   private handleToolProgress(p: Json, turnId: number, fromMain: boolean): void {
     if (!fromMain) return;
-    const update = (p.update ?? {}) as Json;
-    const line = update.text == null ? '' : String(update.text);
-    if (!line) return;
-    const card = buildToolCard({
-      turnId,
-      toolCallId: String(p.toolCallId ?? ''),
-      content: buildToolContent({ progress: { line: line.split(/\r?\n/).pop() ?? line } }),
-    });
-    if (card) this.host.emit(card);
+    const progressFrame = decodeKapToolProgressFrame(p, turnId);
+    if (progressFrame) this.kernel.ingest(progressFrame);
   }
 
   private handleToolResult(p: Json, turnId: number, fromMain: boolean): void {
@@ -468,10 +461,12 @@ export class KapEventStream {
     this.host.releaseTool(toolCallId);
     if (this.planToolCalls.delete(toolCallId)) return;
     if (this.notifyToolCalls.delete(toolCallId)) {
-      this.toolCards.emitSettle(
-        { turnId, toolCallId, status: p.isError === true ? 'failed' : 'completed' },
-        { cleanTitle: 'never' },
-      );
+      const notifySettle = decodeKapToolResultFrame({
+        turnId,
+        toolCallId,
+        isError: p.isError === true,
+      });
+      if (notifySettle) this.kernel.ingest(notifySettle, { cleanTitle: 'never' });
       return;
     }
     const towerToolName = this.subagentEvents.towerToolNames.get(toolCallId);
@@ -503,42 +498,27 @@ export class KapEventStream {
           )
         : L('已派发后台子代理，完成后自动汇报', 'Dispatched a background subagent — it will report back on completion');
       const merged = [...this.subagentEvents.subagents.values()].some((v) => v.toolCallId === toolCallId);
-      const receiptContent = buildToolContent({
-        receipt: true,
-        text: brief,
-        ...(merged ? { background: true } : {}),
+      const existingStatus = this.toolCards.get(toolCallId)?.status;
+      const receiptFrame = decodeKapToolResultFrame({
+        turnId,
+        toolCallId,
+        isError: false,
+        toolName: towerToolName,
+        receipt: { brief, merged, existingStatus },
       });
-      const settledState = this.toolCards.patch(toolCallId, turnId, receiptContent);
-      if (merged) {
-        const card = buildToolCard({
-          turnId,
-          toolCallId,
-          status: settledState?.status ?? 'in_progress',
-          toolName: towerToolName,
-          content: settledState?.content,
-          locations: settledState?.locations,
-        });
-        if (card) this.host.emit(card);
-      } else {
-        this.toolCards.emitSettle({
-          turnId,
-          toolCallId,
-          status: 'completed',
-          ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
-          content: receiptContent,
-        });
-      }
+      if (receiptFrame) this.kernel.ingest(receiptFrame);
       return;
     }
     this.subagentEvents.agentToolCalls.delete(toolCallId);
     this.subagentEvents.agentCallNames.delete(toolCallId);
-    this.toolCards.emitSettle({
+    const resultFrame = decodeKapToolResultFrame({
       turnId,
       toolCallId,
-      status: p.isError === true ? 'failed' : 'completed',
-      ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
-      content: buildToolContent({ text }),
+      isError: p.isError === true,
+      output: p.output,
+      toolName: towerToolName,
     });
+    if (resultFrame) this.kernel.ingest(resultFrame);
   }
 
   private handleCompactionStarted(): void {
@@ -627,22 +607,7 @@ export class KapEventStream {
   }
 
   private handleErrorEvent(p: Json, turnId: number): void {
-    const code = String(p.code ?? '');
-    const meta = mapKapNotice({
-      code,
-      source: p.source == null ? undefined : String(p.source),
-      retryable: typeof p.retryable === 'boolean' ? p.retryable : undefined,
-      quotaExhausted: typeof p.quotaExhausted === 'boolean' ? p.quotaExhausted : undefined,
-    });
-    this.host.emit({
-      type: 'error',
-      turnId,
-      source: meta.source,
-      message: String(p.message ?? (code || L('未知错误', 'Unknown error'))),
-      code,
-      transient: meta.transient,
-      quotaExhausted: meta.quotaExhausted,
-    });
+    this.kernel.ingest(decodeKapErrorFrame(p, turnId, L('未知错误', 'Unknown error')));
   }
 
   private onAgentStatus(p: Json, fromMain: boolean): void {
@@ -690,7 +655,8 @@ export class KapEventStream {
     toolKind: 'compact' | 'other';
     status: 'in_progress' | 'completed' | 'canceled';
   }): void {
-    this.toolCards.emitUpsert(input);
+    const frame = decodeKapCompactFrame(input);
+    if (frame) this.kernel.ingest(frame);
   }
 
   private finishCompactTurn(turnId: number): void {

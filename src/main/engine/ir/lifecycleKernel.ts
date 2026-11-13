@@ -22,6 +22,14 @@ export interface CanonicalLifecycleKernelOptions {
 }
 
 /**
+ * 将强类型 CanonicalFrame 投影为传统 `EngineEvent` 形态（供过渡期内部桥接调用）。
+ */
+export function canonicalFrameToEngineEvent(frame: CanonicalFrame): EngineEvent {
+  const { kind, ...rest } = frame;
+  return { ...rest, type: kind } as EngineEvent;
+}
+
+/**
  * 统一生命周期内核：消费强类型 `CanonicalFrame` -> 校验 -> 工具卡收敛 -> 发射 `EngineEvent`。
  */
 export class CanonicalLifecycleKernel {
@@ -62,8 +70,7 @@ export class CanonicalLifecycleKernel {
       return;
     }
 
-    const { kind, ...rest } = frame;
-    const event = { ...rest, type: kind } as EngineEvent;
+    const event = canonicalFrameToEngineEvent(frame);
     this.emitSink(event);
   }
 

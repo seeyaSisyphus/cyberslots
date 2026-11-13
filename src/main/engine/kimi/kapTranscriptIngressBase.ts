@@ -9,6 +9,7 @@
  *  · `interaction.upsert` 只收卡（resolveInteraction），pending 出卡只归扁平 interaction 帧。
  */
 import type { GoalInfo } from '@shared/types';
+import { StepRetryLedger, type StepRetryPhase } from '../lifecycle/retryChain';
 
 export type Json = Record<string, unknown>;
 
@@ -450,7 +451,7 @@ export function goalToLegacySnapshot(goal: GoalInfo | null): Record<string, unkn
   };
 }
 
-export type KapRetryPhase = 'scheduled' | 'started' | 'recovered' | 'exhausted' | 'cancelled';
+export type KapRetryPhase = StepRetryPhase;
 
 // ------------------------------------------------------------ ingress 状态
 
@@ -502,19 +503,6 @@ interface TaskProjection {
   agentId: string;
 }
 
-export interface RetryChain {
-  retryId: string;
-  stepId: string;
-  wireTurnId: string;
-  attempt: number;
-  maxAttempts?: number;
-  delayMs?: number;
-  message?: string;
-  source?: 'client' | 'engine' | 'provider';
-  phase: KapRetryPhase;
-  emitted: Set<KapRetryPhase>;
-}
-
 interface BufferedEvent {
   type: string;
   payload: Record<string, unknown>;
@@ -559,8 +547,7 @@ export interface AgentProjection {
   context?: { used?: number; size?: number };
   phaseKey?: string;
   lastPhaseKind?: string;
-  retries: Map<string, RetryChain>;
-  retryByStep: Map<string, string>;
+  retries: StepRetryLedger;
   retryNotices: Set<string>;
   turnErrors: Set<string>;
   recentErrors: Set<string>;
@@ -594,8 +581,7 @@ function newProjection(): AgentProjection {
     toolProgress: new Map(),
     promptTerminal: new Set(),
     markerSeen: new Set(),
-    retries: new Map(),
-    retryByStep: new Map(),
+    retries: new StepRetryLedger(),
     retryNotices: new Set(),
     turnErrors: new Set(),
     recentErrors: new Set(),
@@ -1059,7 +1045,6 @@ export abstract class KapTranscriptIngressBase {
       proj.toolProgress.clear();
     }
     proj.retries.clear();
-    proj.retryByStep.clear();
     proj.compactionTurns.clear();
     proj.compactionActive = false;
     proj.idleGraceAt = undefined;

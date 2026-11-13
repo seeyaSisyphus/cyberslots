@@ -32,6 +32,7 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { ToolCardController } from '../lifecycle/toolCardController';
+import { CanonicalLifecycleKernel } from '../ir';
 import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
@@ -234,6 +235,11 @@ export class KimiKapAdapter implements EngineAdapter {
     terminalMode: 'full',
     openMode: 'patch',
   });
+  /** 统一生命周期内核（CanonicalFrame 校验 + 工具卡收敛 + EngineEvent 投影）。 */
+  private readonly kernel = new CanonicalLifecycleKernel({
+    emit: (event) => this.emit(event),
+    toolCards: this.toolCards,
+  });
   /** 交互卡本地生命周期（收卡/终态清卡/30min 对账）。 */
   private readonly interactionLifecycle = new KapInteractionLifecycle({
     pendingApprovals: this.pendingApprovals,
@@ -420,6 +426,7 @@ export class KimiKapAdapter implements EngineAdapter {
         addStepUsage: (u, opts) => this.eventStream.addStepUsage(u, opts),
       },
       this.toolCards,
+      this.kernel,
     );
     this.eventStream = new KapEventStream(
       {
@@ -489,6 +496,7 @@ export class KimiKapAdapter implements EngineAdapter {
       },
       this.toolCards,
       this.subagentEvents,
+      this.kernel,
     );
     this.wsClient = new KapWsClient(
       {

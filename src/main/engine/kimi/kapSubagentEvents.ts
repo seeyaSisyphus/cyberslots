@@ -7,9 +7,16 @@ import type { EngineEvent, ToolCallStatus } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { BackgroundLedger, type BackgroundStatusSnapshot } from '../backgroundLedger';
-import { buildToolCard, buildToolContent, type ToolCardFrame } from '../toolCard';
+import { CanonicalLifecycleKernel } from '../ir';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import type { ToolCardController } from '../lifecycle/toolCardController';
+import {
+  decodeKapSubagentCancelFrame,
+  decodeKapSubagentModelFrame,
+  decodeKapSubagentProgressFrame,
+  decodeKapSubagentSpawnFrame,
+  decodeKapSubagentTerminalFrame,
+} from './kimiWireDecoder';
 import {
   buildKapBackgroundTaskDetail,
   kapBackgroundTaskDetailId,
@@ -97,10 +104,19 @@ export class KapSubagentEvents {
 
   private readonly subagentHistory: KapSubagentHistory;
 
+  private readonly kernel: CanonicalLifecycleKernel;
+
   constructor(
     private readonly host: KapSubagentEventsHost,
     private readonly toolCards: ToolCardController,
+    kernel?: CanonicalLifecycleKernel,
   ) {
+    this.kernel =
+      kernel ??
+      new CanonicalLifecycleKernel({
+        emit: (e) => this.host.emitCardPatch(e),
+        toolCards: this.toolCards,
+      });
     this.bg = new BackgroundLedger(
       {
         emit: (s) => this.host.emitBackgroundStatus(s),
@@ -288,23 +304,18 @@ export class KapSubagentEvents {
         this.subagents.delete(id);
       }
       if (adopt) this.agentToolCalls.delete(parentTc);
-      const spawnFrame: ToolCardFrame = {
+      const spawnFrame = decodeKapSubagentSpawnFrame({
         turnId,
         toolCallId: view.toolCallId,
         title: policy.title,
-        toolName: 'subagent',
-        toolKind: 'task',
-        status: spawnAccepted ? 'in_progress' : 'canceled',
-        content: buildToolContent({
-          subagent: {
-            ...(p.model == null ? {} : { model: String(p.model) }),
-            ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
-            transcriptIds: [id],
-          },
-          background: spawnAccepted ? (p.runInBackground === true || !adopt ? true : undefined) : false,
-        }),
-      };
-      this.toolCards.emitUpsert(spawnFrame);
+        accepted: spawnAccepted,
+        model: p.model,
+        rawName,
+        runInBackground: p.runInBackground === true,
+        adopt,
+        childAgentId: id,
+      });
+      if (spawnFrame) this.kernel.ingest(spawnFrame);
       return;
     }
     const view = this.subagents.get(id);
@@ -314,10 +325,13 @@ export class KapSubagentEvents {
       const model = p.model == null ? '' : String(p.model);
       if (!model || view.model === model) return;
       view.model = model;
-      const modelContent = buildToolContent({
-        subagent: { model, ...(view.agentType === undefined ? {} : { agentType: view.agentType }) },
+      const modelFrame = decodeKapSubagentModelFrame({
+        turnId,
+        toolCallId: view.toolCallId,
+        model,
+        agentType: view.agentType,
       });
-      this.toolCards.emitOpen({ turnId, toolCallId: view.toolCallId, content: modelContent });
+      if (modelFrame) this.kernel.ingest(modelFrame);
       return;
     }
     if (type === 'subagent.suspended') {
@@ -340,16 +354,13 @@ export class KapSubagentEvents {
         : type === 'subagent.failed'
           ? String(p.error ?? '')
           : '';
-    this.toolCards.emitSettle({
+    const terminalFrame = decodeKapSubagentTerminalFrame({
       turnId,
       toolCallId: view.toolCallId,
       status: terminal,
-      content: buildToolContent({
-        text: summaryText ? summaryText : undefined,
-        receipt: false,
-        background: false,
-      }),
+      summaryText,
     });
+    if (terminalFrame) this.kernel.ingest(terminalFrame);
   }
 
   onSubagentStream(type: string, p: Json, view: SubagentView): void {
@@ -401,12 +412,12 @@ export class KapSubagentEvents {
   }
 
   private emitSubagentProgress(toolCallId: string, frame: SubagentProgressFrame): void {
-    const card = buildToolCard({
+    const progressFrame = decodeKapSubagentProgressFrame({
       turnId: this.host.getCurrentTurn(),
       toolCallId,
-      content: buildToolContent({ progress: frame }),
+      progress: frame,
     });
-    if (card) this.host.emitCardPatch(card);
+    if (progressFrame) this.kernel.ingest(progressFrame);
   }
 
   cancelOpenSubagentCards(): void {
@@ -414,15 +425,12 @@ export class KapSubagentEvents {
       if (view.cancelled) continue;
       view.cancelled = true;
       view.stream.close();
-      this.toolCards.emitSettle({
+      const cancelFrame = decodeKapSubagentCancelFrame({
         turnId: this.host.getTurnId(),
         toolCallId: view.toolCallId,
-        status: 'canceled',
-        content: buildToolContent({
-          background: false,
-          text: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
-        }),
+        cancelText: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
       });
+      if (cancelFrame) this.kernel.ingest(cancelFrame);
     }
   }
 

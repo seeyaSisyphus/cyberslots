@@ -11,6 +11,7 @@ export {
   type CanonicalValidationResult,
 } from './validator';
 export {
+  canonicalFrameToEngineEvent,
   CanonicalLifecycleKernel,
   type CanonicalLifecycleKernelOptions,
 } from './lifecycleKernel';
