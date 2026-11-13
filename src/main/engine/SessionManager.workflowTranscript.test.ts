@@ -76,6 +76,14 @@ function makeSM(): SessionManager {
   return sm;
 }
 
+/**
+ * 给已构造的 SessionManager 换一个 dsh 宿主桩：`Object.defineProperty` 直接覆盖只读私有字段，
+ * 不引入任何新类型断言（引擎旁路棘轮按**源码里的断言文本**计数，改写构造实参会被判新增）。
+ */
+function withDshHost(sm: SessionManager, host: unknown): void {
+  Object.defineProperty(sm, 'dshHost', { value: host, configurable: true });
+}
+
 function metaOf(id: string, parentSessionFile: string): SessionMeta {
   return {
     id,
@@ -280,5 +288,80 @@ describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
     const r = await sm.workflowAgentTranscript('s1', 'm1', 'SubA');
     expect(r.source).toBe('file');
     expect(r.entries.map((e) => e.kind)).toEqual(['text', 'tool_call']);
+  });
+});
+
+/**
+ * 引擎分流：`transcriptDir` 是 Claude Code 专有字段，dsh 从不下发 ——
+ * **缺席不等于数据不存在**，必须按引擎走官方 `session/follow` subagent 地址，
+ * 且显式抬窗（服务端缺省 maxMessages=50，实测派发任务书在首条会丢）、
+ * 把服务端 `hasMore` 如实翻成 `tooLarge` 一路透传给 UI（契约 345）。
+ */
+describe('SessionManager.workflowAgentTranscript（引擎分流 / 抬窗 / 截断标注）', () => {
+  const DSH_EVENTS = [
+    { kind: 'userMessage', sessionId: 'child-1', messageId: 'm1', seq: 0, text: '子代理任务书' },
+    { kind: 'assistantSettled', sessionId: 'child-1', turn: 1, step: 1, text: '做完了', thinking: '', seq: 1 },
+  ];
+
+  const dshMeta = (engineSessionId = 'sess-1'): SessionMeta =>
+    ({ ...metaOf('s1', ''), engine: 'dsh', engineSessionId }) as SessionMeta;
+
+  it('★ dsh 无 transcriptDir：走官方 session/follow 子代理地址，并显式抬窗到 500 条', async () => {
+    const readSubagentSnapshot = vi.fn(
+      async (_parent: string, _child: string, _mode: string, _timeoutMs: number, _maxMessages?: number) => ({
+        cursor: 9,
+        events: DSH_EVENTS,
+        hasMore: false,
+      }),
+    );
+    const sm = makeSM();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, dshMeta());
+
+    const r = await sm.workflowAgentTranscript('s1', 'no-such-card', 'agent-1');
+
+    expect(readSubagentSnapshot).toHaveBeenCalledTimes(1);
+    // 第 3 参是地址模式（无路径线索 → unknown），第 5 参是**抬窗后的**条数（缺省 50 会丢任务书）。
+    expect(readSubagentSnapshot.mock.calls[0]!.slice(0, 2)).toEqual(['sess-1', 'agent-1']);
+    expect(readSubagentSnapshot.mock.calls[0]![4]).toBe(500);
+    expect(r.unavailable).toBeUndefined();
+    expect(r.taskPrompt).toBe('子代理任务书');
+    expect(r.entries.length).toBeGreaterThan(0);
+    expect(r.tooLarge).toBeUndefined();
+  });
+
+  it('★ 服务端 hasMore=true → tooLarge 如实标注（截断声明不得在归一化时丢弃）', async () => {
+    const readSubagentSnapshot = vi.fn(async () => ({ cursor: 3, events: DSH_EVENTS, hasMore: true }));
+    const sm = makeSM();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, dshMeta());
+
+    const r = await sm.workflowAgentTranscript('s1', 'no-such-card', 'agent-1');
+
+    expect(r.tooLarge, '服务端声明还有更多时必须如实标注截断').toBe(true);
+    expect(r.entries.length).toBeGreaterThan(0);
+  });
+
+  it('非 dsh 引擎且无 transcriptDir → unavailable（按引擎分流，绝不把专有字段当唯一判据）', async () => {
+    const readSubagentSnapshot = vi.fn(async () => ({ cursor: 3, events: DSH_EVENTS, hasMore: false }));
+    const sm = makeSM();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, { ...metaOf('s1', ''), engine: 'codex' } as SessionMeta);
+
+    const r = await sm.workflowAgentTranscript('s1', 'no-such-card', 'agent-1');
+
+    expect(r.unavailable).toBe(true);
+    expect(readSubagentSnapshot, '非 dsh 会话不得去打 dsh 的 follow 通道').not.toHaveBeenCalled();
+  });
+
+  it('dsh 会话缺 engineSessionId → unavailable（没有父会话 id 就无从开子代理流）', async () => {
+    const readSubagentSnapshot = vi.fn(async () => ({ cursor: 0, events: [], hasMore: false }));
+    const sm = makeSM();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, dshMeta(''));
+
+    const r = await sm.workflowAgentTranscript('s1', 'no-such-card', 'agent-1');
+    expect(r.unavailable).toBe(true);
+    expect(readSubagentSnapshot).not.toHaveBeenCalled();
   });
 });

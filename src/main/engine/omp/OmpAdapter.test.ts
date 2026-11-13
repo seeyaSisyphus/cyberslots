@@ -644,8 +644,8 @@ describe('OmpAdapter 子代理卡关键判据', () => {
     void adapter.dispose();
   });
 
-  it('★ cancelSubagent 走 cancel_subagent RPC：false = no-op 成功，拒绝则抛错', async () => {
-    const { adapter, transport } = makeAdapter();
+  it('★ cancelSubagent 走 cancel_subagent RPC：false = no-op 成功，拒绝则抛错；不打断主回合', async () => {
+    const { adapter, transport, events } = makeAdapter();
     const sent: Json[] = [];
     let reply: Json = { success: true, data: { cancelled: true } };
     transport.request = async (cmd) => {
@@ -660,6 +660,9 @@ describe('OmpAdapter 子代理卡关键判据', () => {
 
     reply = { success: false, error: 'cancel rejected' };
     await expect(adapter.cancelSubagent('A')).rejects.toThrow('cancel rejected');
+    // 契约 440：单独停止某个成员**不得打断主回合** —— 适配器不得发 turn.ended / error，
+    // 也不能把主回合的活性信号改掉（RPC 之外无事件）。
+    expect(events.filter((e) => e.type === 'turn.ended' || e.type === 'error')).toEqual([]);
     void adapter.dispose();
   });
 });

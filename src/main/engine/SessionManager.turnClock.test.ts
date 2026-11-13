@@ -28,7 +28,12 @@ const dirs: string[] = [];
 const managers: SessionManager[] = [];
 afterEach(async () => {
   for (const sm of managers.splice(0)) await sm.flushMessageWrites().catch(() => undefined);
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  // 清理必须带重试：SessionManager 的落盘/日志是**异步收尾**（flush 之后仍可能有
+  // atomic rename / 日志 append 在飞），Linux 下直接 rmSync 会偶发 ENOTEMPTY
+  // 「Directory not empty」，表现为随机的 afterEach 假红（2026-11-13 实测 3/15）。
+  for (const d of dirs.splice(0)) {
+    rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 beforeEach(() => {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-turnclock-'));
