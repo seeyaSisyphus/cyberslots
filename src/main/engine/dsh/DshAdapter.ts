@@ -54,8 +54,9 @@ import type {
   UsageInfo,
   WorkflowRunView,
 } from '@shared/types';
-import { buildToolContent, syntheticCardId } from '../toolCard';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { syntheticCardId } from '../toolCard';
+import { CanonicalLifecycleKernel } from '../ir';
+import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
   questionAnswerInputFrom,
@@ -76,8 +77,33 @@ import { DshRailTasks } from './dshRailTasks';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { dshHome } from './resolveDsh';
 import { probeDshSession } from './dshSessionProbe';
-import { dshToolCardParts, parseJsonObject } from './dshFileEdit';
-import { dshPatchCardParts } from './dshPatchCard';
+import { parseJsonObject } from './dshFileEdit';
+import {
+  decodeDshDefaultPermissionOptions,
+  decodeDshEngineEventToCanonical,
+  decodeDshErrorFrame,
+  decodeDshGoalUpdateFrame,
+  decodeDshModelsFrame,
+  decodeDshModesFrame,
+  decodeDshNoticeFrame,
+  decodeDshPermissionRequestFrame,
+  decodeDshPermissionResolvedFrame,
+  decodeDshPlanUpdateFrame,
+  decodeDshRetryNoticeText,
+  decodeDshSessionMetaFrame,
+  decodeDshSessionStatusFrame,
+  decodeDshSteerCancelledFrame,
+  decodeDshSteerConfirmedFrame,
+  decodeDshStreamDeltaFrame,
+  decodeDshSubagentHydrateFrame,
+  decodeDshSubagentOpenFrame,
+  decodeDshToolCallFrame,
+  decodeDshToolCardFrame,
+  decodeDshToolResultFrame,
+  decodeDshTurnEndedFrame,
+  decodeDshTurnStartedFrame,
+  decodeDshUsageFrame,
+} from './dshWireDecoder';
 import { requestDshContinuation } from './dshContinuation';
 import { DshWorkflowCoordinator } from './dshWorkflowRun';
 import { DshSubagentRuntime } from './dshSubagentRuntime';
@@ -112,7 +138,6 @@ import {
   commandsExecuteArgs,
   dshRpc,
   isObj,
-  numOr,
   parseCommandExecution,
   parseSessionCreated,
   parseSessionForked,
@@ -167,14 +192,6 @@ export interface DshAdapterOptions {
    *  工具结果里的图片实体要按**引擎真正解析的那个 home** 去读；缺省 = `dshHome()`
    *  （env `DSH_HOME` > `~/.dsh`，与宿主 spawn 引擎时继承的 env 同源）。 */
   dshHome?: string;
-}
-
-/** 权限选项现用现算 — DSH 应答面只有 allowed-once/rejected（无 always）。 */
-function permissionOptions(): PermissionOptionView[] {
-  return [
-    { optionId: 'once', name: L('允许一次', 'Allow once'), kind: 'allow_once' },
-    { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
-  ];
 }
 
 interface DshQuestionFlow {
@@ -236,13 +253,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
   /** **首次**命令目录拉取的落地信号（U1T-1 收口，契约 203；委托 `DshCommandsPlugins` 维护）。 */
   readonly commandsReady: Promise<void>;
   private turnDone: (() => void) | undefined;
-  /** 主工具卡控制器（内核件 `lifecycle/toolCardController`）：开卡 upsert、终态只能 settle，
-   *  保证开卡时写入的 diff / locations / command 等结构键不会被终态帧冲掉。 */
-  private readonly toolCards = new ToolCardController({
-    emit: (ev) => this.emit(ev),
-    getCwd: () => this.opts.cwd,
-    terminalMode: 'full',
-  });
+  /** 统一生命周期内核 + 工具卡控制器（开卡与终态均传显式 mode）。 */
+  private readonly kernel: CanonicalLifecycleKernel;
+  private readonly toolCards: ToolCardController;
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
   /** 用户主动点停止 → cancel() 置 true，turnEnd aborted 据此报 cancelled。 */
@@ -302,9 +315,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private readonly pendingApprovals = new Set<string>();
   /** ask_user 提问流控制器（内核件 `lifecycle/questionFlowController`）：flow / step /
    *  待答 / 已答 / 跳过 / 结清单一真源（契约 521：作答不丢）。 */
-  private readonly questions = new QuestionFlowController<DshQuestionFlow>({
-    emit: (ev) => this.emit(ev),
-  });
+  private readonly questions: QuestionFlowController<DshQuestionFlow>;
   /** 待确认的 steer 注入台账（requestId → 预登记 messageId / 引擎收件箱项 id）。
    *  用 Map 而非单槽：连续两条 steer 可以同时在途，单槽会让先发那条的
    *  requestId 丢失（既确认不了也撤回不了）。 */
@@ -318,13 +329,10 @@ export class DshAdapter implements EngineAdapter, Continuable {
   /** 共享后台任务账本（契约 199）：workflow run 生命周期登记处 —— 活性守卫/双端徽标/
    *  延迟完成的唯一数据源。DSH 无「已完成待接续回合」通道（终态即完结），
    *  pendingChannel 关闭（pending 恒 0）。 */
-  private readonly bg = new BackgroundLedger(
-    { emit: (s) => this.emit({ type: 'background.status', ...s }) },
-    { pendingChannel: false },
-  );
+  private readonly bg: BackgroundLedger;
   /** 台账明细镜像（rail 可展开列表）：与 `bg` 同批登记/结算，只多给双端「在跑什么」。 */
-  private readonly railTasks = new DshRailTasks((e) => this.emit(e));
-  private readonly subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
+  private readonly railTasks: DshRailTasks;
+  private readonly subagentBackground: DshSubagentBackground;
   private readonly subagentRuntime: DshSubagentRuntime;
   private readonly workflow: DshWorkflowCoordinator;
   private readonly compaction: DshCompaction;
@@ -345,9 +353,22 @@ export class DshAdapter implements EngineAdapter, Continuable {
   constructor(
     private readonly opts: DshAdapterOptions,
     private readonly host: DshServerHostLike,
-    private readonly emit: EngineEventSink,
+    emit: EngineEventSink,
     catalog?: DshCatalogService,
   ) {
+    this.kernel = new CanonicalLifecycleKernel({
+      emit,
+      toolCardOptions: { getCwd: () => this.opts.cwd },
+    });
+    this.toolCards = this.kernel.toolCards;
+    const kernelEmit: EngineEventSink = (ev) => this.kernel.ingest(decodeDshEngineEventToCanonical(ev));
+    this.questions = new QuestionFlowController<DshQuestionFlow>({ emit: kernelEmit });
+    this.bg = new BackgroundLedger(
+      { emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }) },
+      { pendingChannel: false },
+    );
+    this.railTasks = new DshRailTasks(emit);
+    this.subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
     this.modelId = opts.modelId ?? '';
     this.explicitModel = this.modelId.includes('/');
     this.effort = opts.effort;
@@ -365,9 +386,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
       getSessionId: () => this.sessionID,
       getTurnId: () => this.turnId,
       isTurnRunning: () => this.turnDone !== undefined,
-      emit: this.emit,
-      emitToolOpen: (frame) => this.toolCards.emitOpen(frame),
-      emitToolSettle: (frame) => this.toolCards.emitSettle(frame),
+      emit: kernelEmit,
+      emitToolOpen: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame, 'patch')),
+      emitToolSettle: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame, 'snapshot')),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       railSubagentStart: (id, label) => this.railTasks.subagentStart(id, label),
       subagentBg: this.subagentBackground,
@@ -379,7 +400,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       conn: () => this.host.conn(),
       isDisposed: () => this.disposed,
       getTurnId: () => this.turnId,
-      emitToolUpsert: (frame, upsertOpts) => this.toolCards.emitUpsert(frame, upsertOpts),
+      emitToolUpsert: (frame, upsertOpts) => this.kernel.ingest(decodeDshToolCardFrame(frame), upsertOpts),
       holdTool: (key) => this.turnWatchdog.holdTool(key),
       releaseTool: (key) => this.turnWatchdog.releaseTool(key),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
@@ -403,9 +424,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
       applyContextPressure: (used, size) => {
         this.contextMax = size;
         this.lastCallTotal = used;
-        this.emit({ type: 'usage.update', used, size });
+        this.kernel.ingest(decodeDshUsageFrame(used, size));
       },
-      emitToolUpsert: (frame) => this.toolCards.emitUpsert(frame),
+      emitToolUpsert: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame)),
       runSlashCommand: (line, label, cmdOpts) => this.runSlashCommand(line, label, cmdOpts),
       controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
     });
@@ -413,7 +434,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       conn: () => this.host.conn(),
       isDisposed: () => this.disposed,
       getSessionId: () => this.sessionID,
-      emit: this.emit,
+      emit: kernelEmit,
       onCommandsChanged: (cb) => this.host.onCommandsChanged(cb),
       onPluginsChanged: (cb) => this.host.onPluginsChanged(cb),
       runCompact: () => this.compact(),
@@ -425,7 +446,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
   // ------------------------------------------------------------ lifecycle
 
   async start(): Promise<{ engineSessionId: string }> {
-    this.emit({ type: 'session.status', status: 'starting' });
+    this.kernel.ingest(decodeDshSessionStatusFrame('starting'));
     // 外层 deadline 兜底：host.ensure / 建会话 / 目录拉取任一挂起不永卡（超时
     // 杀宿主进程，下次操作懒重启 — opencode 先例）。
     return withDeadline(
@@ -459,17 +480,18 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // 命中原生终态黑名单 → 永不自动重试；更关键的是**它必须带标记**，否则会
         // 覆盖掉看门狗强杀那条已标 transient 的 error（`turnError` 是单槽：
         // 看门狗 kill → host.stop() → 本处理器再发一条 = 后发者胜）。
-        this.emit({
-          type: 'error',
-          source: 'engine',
-          code: 'server-exited',
-          transient: true,
-          message: L('dsh server 进程退出，当前回合中断（下次发送自动重启续接）', 'dsh server exited — current turn interrupted (auto-restarts on next send)'),
-        });
-        this.emit({ type: 'session.status', status: 'error', detail: 'server-exited' });
+        this.kernel.ingest(
+          decodeDshErrorFrame({
+            source: 'engine',
+            code: 'server-exited',
+            transient: true,
+            message: L('dsh server 进程退出，当前回合中断（下次发送自动重启续接）', 'dsh server exited — current turn interrupted (auto-restarts on next send)'),
+          }),
+        );
+        this.kernel.ingest(decodeDshSessionStatusFrame('error', 'server-exited'));
         this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
       } else {
-        this.emit({ type: 'session.status', status: 'closed', detail: 'server-stopped' });
+        this.kernel.ingest(decodeDshSessionStatusFrame('closed', 'server-stopped'));
       }
     });
 
@@ -502,7 +524,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // 若仍拿旧 id create，SessionManager 会看到 prior === new 而误以为恢复成功，
         // 本地历史不会补种 —— 这正是长期「无声失忆」的来源。
         if (!this.opts.quietResumeFallback) {
-          this.emit({ type: 'error', source: 'engine', message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)') });
+          this.kernel.ingest(
+            decodeDshErrorFrame({
+              source: 'engine',
+              message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)'),
+            }),
+          );
         }
         log.warn('dsh', 'resume target missing — creating a fresh session id', { staleSessionId: resumeId });
         sid = await this.createReplacementSession(true);
@@ -541,12 +568,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
       if (!ok) this.planMode = false;
     }
 
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+    this.kernel.ingest(decodeDshModesFrame(this.mode, this.planMode));
 
     // 命令与插件目录订阅 + 首轮健康检查（收口在 DshCommandsPlugins）。
     await this.commandsPlugins.startSignals();
 
-    this.emit({ type: 'session.status', status: 'idle' });
+    this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
     return { engineSessionId: this.sessionID };
   }
 
@@ -735,7 +762,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     }
     if (call.ok) {
       this.pendingSteer.delete(requestId);
-      this.emit({ type: 'steer.cancelled', messageId, reason: 'user' });
+      this.kernel.ingest(decodeDshSteerCancelledFrame(messageId, 'user'));
       return 'cancelled';
     }
     // 项已不在待处理队列 = 已被当前回合取走（或已被引擎丢弃）：撤回失败，如实报
@@ -800,7 +827,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       this.pendingSteer.delete(requestId);
       pending.wakeReason = 'cancelled';
       pending.wake?.();
-      this.emit({ type: 'steer.cancelled', messageId: pending.messageId, reason: 'engine' });
+      this.kernel.ingest(decodeDshSteerCancelledFrame(pending.messageId, 'engine'));
     }
   }
 
@@ -834,7 +861,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+    this.kernel.ingest(decodeDshModesFrame(mode, this.planMode));
     await this.assertPermissionPreset();
     // auto/yolo 自动应答全部挂起审批（yolo 的 never 策略下本不会有新审批帧）。
     if (mode === 'auto' || mode === 'yolo') {
@@ -857,7 +884,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
         await this.applyPlanMode(want);
         this.planMode = want;
       }
-      this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+      this.kernel.ingest(decodeDshModesFrame(this.mode, this.planMode));
       await this.assertPermissionPreset();
     };
     const next = this.planChain.then(run, run);
@@ -914,8 +941,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
       // 传输层抛错此前**完全不可见**（协议拒绝已留痕、链路失败没有）——
       // 厂商断连/进程更替时应答静默丢失，引擎永久停在等授权。
       .catch((err) => compatAudit.record('dsh', 'rejected-method', 'respond(approval)', err instanceof Error ? err.message : String(err)));
-    this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
-    if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.ingest(decodeDshPermissionResolvedFrame(requestId, optionId, note?.trim()));
+    if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
   }
 
   // -------------------------------------------------------------- events
@@ -941,7 +968,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
         staleSessionId: previousSessionId,
         engineSessionId: sid,
       });
-      this.emit({ type: 'session.meta', patch: { engineSessionId: sid, resumeDowngraded: true } });
+      this.kernel.ingest(decodeDshSessionMetaFrame({ engineSessionId: sid, resumeDowngraded: true }));
     }
     this.subscribe();
     if (this.explicitModel) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
@@ -955,14 +982,14 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private applyPlanState(active: boolean): void {
     if (active === this.planMode) return;
     this.planMode = active;
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+    this.kernel.ingest(decodeDshModesFrame(this.mode, this.planMode));
   }
 
   /** 落定 goal 快照并广播（`goal/change` 事件与 follow 快照的 goal 投影共用一条路径，
    *  两条来源的语义完全一致：全量快照、null = 无活跃 goal）。 */
   private applyGoalSnapshot(goal: GoalInfo | null): void {
     this.goalSnapshot = goal;
-    this.emit({ type: 'goal.update', goal });
+    this.kernel.ingest(decodeDshGoalUpdateFrame(goal));
   }
 
   private onEvent(evt: DshNormalizedEvent): void {
@@ -992,19 +1019,19 @@ export class DshAdapter implements EngineAdapter, Continuable {
             if (projection !== this.liveAgentPreset) {
               this.liveAgentPreset = projection;
               this.opts.agentPreset = projection ?? undefined;
-              this.emit({ type: 'session.meta', patch: { agentPreset: projection ?? undefined } });
+              this.kernel.ingest(decodeDshSessionMetaFrame({ agentPreset: projection ?? undefined }));
             }
           },
           replayEvent: (e) => this.onEvent(e),
           applyGoalSnapshot: (goal) => this.applyGoalSnapshot(goal),
           applyPlanState: (active) => this.applyPlanState(active),
-          emitTodos: (entries) => this.emit({ type: 'plan.update', turnId: this.turnId, entries }),
+          emitTodos: (entries) => this.kernel.ingest(decodeDshPlanUpdateFrame(this.turnId, entries)),
           adoptSelection: (sel) => this.adoptSelection(sel),
           emitModels: () => this.emitModels(),
           applyContextPressure: (used, size) => {
             this.contextMax = size;
             this.lastCallTotal = used;
-            this.emit({ type: 'usage.update', used, size });
+            this.kernel.ingest(decodeDshUsageFrame(used, size));
           },
           refreshCommands: () => void this.refreshCommands(),
         });
@@ -1021,11 +1048,11 @@ export class DshAdapter implements EngineAdapter, Continuable {
       case 'turnEnd': {
         if (evt.errorMessage) {
           this.turnHadError = true;
-          this.emit({ type: 'error', turnId: this.turnId, source: 'provider', message: evt.errorMessage });
+          this.kernel.ingest(decodeDshErrorFrame({ turnId: this.turnId, source: 'provider', message: evt.errorMessage }));
         }
         if (this.spontaneous) {
           this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'background', 'task');
-          if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+          if (!this.disposed) this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
           return;
         }
         this.finishTurn(this.stopReasonOf(evt));
@@ -1037,12 +1064,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
       case 'textDelta':
         if (!this.turnDone || this.cancelRequested) return;
         this.noteLiveDelta('text', evt.attemptId, evt.text);
-        this.emit({ type: 'text.delta', turnId: this.turnId, text: evt.text });
+        this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'text', evt.text));
         return;
       case 'thinkingDelta':
         if (!this.turnDone || this.cancelRequested) return;
         this.noteLiveDelta('thinking', evt.attemptId, evt.text);
-        this.emit({ type: 'thinking.delta', turnId: this.turnId, text: evt.text });
+        this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'thinking', evt.text));
         return;
       case 'assistantBaseline': {
         // 重连基线 = 进程内 attempt 的累积全文：无活跃 attempt 即清账（该
@@ -1065,8 +1092,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
         if (!this.turnDone || this.cancelRequested) return;
         if (!this.liveAttempt) {
           // 全程没收到实时帧（订阅晚于模型调用 / 丢档）：直接补发该 step 全文。
-          if (evt.text) this.emit({ type: 'text.delta', turnId: this.turnId, text: evt.text });
-          if (evt.thinking) this.emit({ type: 'thinking.delta', turnId: this.turnId, text: evt.thinking });
+          if (evt.text) this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'text', evt.text));
+          if (evt.thinking) this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'thinking', evt.thinking));
           return;
         }
         this.repairLiveText(evt.text, evt.thinking);
@@ -1080,7 +1107,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
             this.pendingSteer.delete(evt.rpcId);
             pending.wakeReason = 'consumed';
             pending.wake?.();
-            this.emit({ type: 'steer.confirmed', turnId: pending.turnId, messageId: pending.messageId });
+            this.kernel.ingest(decodeDshSteerConfirmedFrame(pending.turnId, pending.messageId));
           }
         }
         // 宿主后台任务结算通知（`tool-jobs`）：子代理以 one-shot 后台**作业**形态派发时
@@ -1094,7 +1121,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // （相位仍以 goal/change 为准，避免两路信号互相覆盖）。
         if (evt.goalRound !== undefined && this.goalSnapshot) {
           this.goalSnapshot = { ...this.goalSnapshot, roundsStarted: evt.goalRound };
-          this.emit({ type: 'goal.update', goal: this.goalSnapshot });
+          this.kernel.ingest(decodeDshGoalUpdateFrame(this.goalSnapshot));
         }
         return;
       }
@@ -1147,17 +1174,14 @@ export class DshAdapter implements EngineAdapter, Continuable {
         //  ② 工具名只是解释器名（实测某会话 475/475 张 execute 卡标题都是 `pwsh`）→
         //     真正的命令在引擎自己的执行包装里（`try { Invoke-Expression "<cmd>" } …`），
         //     取出来当标签，否则整屏卡面都是同一个词、完全无法分辨。
-        const parts = dshToolCardParts(evt.name, args, mapToolKind(evt.name));
-        this.toolCards.emitOpen({
-          turnId: this.turnId,
-          toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
-          title: parts.title,
-          toolKind: parts.toolKind,
-          toolName: evt.name,
-          status: 'in_progress',
-          locations: parts.locations,
-          content: parts.content,
-        });
+        this.kernel.ingest(
+          decodeDshToolCallFrame({
+            turnId: this.turnId,
+            toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
+            toolName: evt.name,
+            argsText: args,
+          }),
+        );
         return;
       }
       case 'toolResult': {
@@ -1198,30 +1222,16 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // 前台派发（`started foreground subagent…`）结果就是子代理正文，走普通卡。
         if (this.subagentRuntime.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
         const images = this.cardImageDataUrls(evt.images, evt.callId);
-        // `apply_patch` 的官方 `presentationMeta` → 卡面 diff + locations（变更归因）。
-        // 形状解析收在叶子件 `dshPatchCard`，适配器只做无分支挂载。
-        const patch = dshPatchCardParts(meta);
-        const toolCallId = evt.callId || syntheticCardId('result');
-        const exitCode = meta ? numOr(meta.exitCode) : undefined;
-        const matches = meta ? numOr(meta.total) : undefined;
-        // 终态 content 补丁先过 `buildToolContent`（有值才建键 + 编辑行数补算）——
-        // 与迁移前 `PendingToolCards.settle` 内部的同一构造口径一致。开卡结构
-        // （diff/command/参数正文/locations）**不在本帧声明**，由 registry 逐键 merge
-        // 保活：终态因此不会从零重建，编辑卡 diff 与变更归因不依赖「台账恰好有值」。
-        const resultContent = buildToolContent({
-          text: evt.text ? evt.text.slice(0, 20_000) : undefined,
-          ...(patch.diff ? { diff: patch.diff } : {}),
-          ...(exitCode !== undefined ? { exitCode } : {}),
-          ...(matches !== undefined ? { matches } : {}),
-          ...(images.length ? { images } : {}),
-        });
-        this.toolCards.emitSettle({
-          turnId: this.turnId,
-          toolCallId,
-          status: evt.isError ? 'failed' : 'completed',
-          ...(resultContent === undefined ? {} : { content: resultContent }),
-          ...(patch.locations?.length ? { locations: patch.locations } : {}),
-        });
+        this.kernel.ingest(
+          decodeDshToolResultFrame({
+            turnId: this.turnId,
+            toolCallId: evt.callId || syntheticCardId('result'),
+            isError: evt.isError,
+            text: evt.text,
+            meta,
+            images,
+          }),
+        );
         return;
       }
       case 'workflowRunStart':
@@ -1253,16 +1263,17 @@ export class DshAdapter implements EngineAdapter, Continuable {
           this.answerPermission(evt.eventId, 'once');
           return;
         }
-        this.emit({
-          type: 'permission.request',
-          turnId: this.turnId,
-          requestId: evt.eventId,
-          isQuestion: false,
-          title: evt.reason ? `${evt.toolName} — ${evt.reason}` : evt.toolName,
-          toolCallId: evt.callId,
-          options: permissionOptions(),
-        });
-        this.emit({ type: 'session.status', status: 'awaiting' });
+        this.kernel.ingest(
+          decodeDshPermissionRequestFrame({
+            turnId: this.turnId,
+            requestId: evt.eventId,
+            isQuestion: false,
+            title: evt.reason ? `${evt.toolName} — ${evt.reason}` : evt.toolName,
+            toolCallId: evt.callId,
+            options: decodeDshDefaultPermissionOptions(L),
+          }),
+        );
+        this.kernel.ingest(decodeDshSessionStatusFrame('awaiting'));
         this.turnWatchdog.pause();
         return;
       }
@@ -1283,11 +1294,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
         //
         // `status` 值域与 `PlanEntry` 逐字相同（pending|in_progress|completed），
         // 故无需映射（归一化层已收敛未知值到 pending、丢弃空 content 条目）。
-        this.emit({
-          type: 'plan.update',
-          turnId: this.turnId,
-          entries: evt.todos.map((t) => ({ content: t.content, status: t.status })),
-        });
+        this.kernel.ingest(
+          decodeDshPlanUpdateFrame(
+            this.turnId,
+            evt.todos.map((t) => ({ content: t.content, status: t.status })),
+          ),
+        );
         return;
       }
       case 'planMode':
@@ -1305,11 +1317,11 @@ export class DshAdapter implements EngineAdapter, Continuable {
       case 'waterfallCancelled': {
         // 瀑布撤回（他端已答 / 回合取消）— 本端挂起的同单清账收卡。
         if (this.pendingApprovals.delete(evt.eventId)) {
-          this.emit({ type: 'permission.resolved', requestId: evt.eventId });
+          this.kernel.ingest(decodeDshPermissionResolvedFrame(evt.eventId));
           if (this.pendingApprovals.size === 0 && this.questions.pendingCount() === 0) {
             this.turnWatchdog.resume();
           }
-          if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+          if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
           return;
         }
         let finishedAny = false;
@@ -1334,7 +1346,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // WS 断连/换代：旧 eventId 全废 —— 挂起卡清账（重连后服务端重投重建）。
         for (const eventId of [...this.pendingApprovals]) {
           this.pendingApprovals.delete(eventId);
-          this.emit({ type: 'permission.resolved', requestId: eventId });
+          this.kernel.ingest(decodeDshPermissionResolvedFrame(eventId));
         }
         for (const flow of [...this.questions.flowValues()]) {
           this.questions.finishFlow(flow.uiId, {
@@ -1358,17 +1370,18 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // `session.error` 分支）。刻意**不**标 transient：本帧同时覆盖
         // session-not-found 这类需要用户改配置的终态。
         if (this.turnDone) this.turnHadError = true;
-        this.emit({
-          type: 'error',
-          turnId: this.turnDone ? this.turnId : undefined,
-          source: 'engine',
-          code: 'event-stream-error',
-          message: `dsh event stream error: ${evt.message}`,
-        });
+        this.kernel.ingest(
+          decodeDshErrorFrame({
+            turnId: this.turnDone ? this.turnId : undefined,
+            source: 'engine',
+            code: 'event-stream-error',
+            message: `dsh event stream error: ${evt.message}`,
+          }),
+        );
         return;
       case 'agentError':
         // 无回合位置的活体失败（api-session/error）：公告但不终结当前回合。
-        this.emit({ type: 'error', source: 'engine', message: evt.message });
+        this.kernel.ingest(decodeDshErrorFrame({ source: 'engine', message: evt.message }));
         return;
       case 'unknown':
         // 快照 records 里的未知事件（实时路径的未知帧已由 host 侧记账）。
@@ -1500,19 +1513,15 @@ export class DshAdapter implements EngineAdapter, Continuable {
     const parsed = parseJsonObject(argsText);
     const description = strOf(parsed?.description) ?? name;
     const captured = captureTaskPrompt(parsed?.prompt);
-    this.toolCards.emitOpen({
-      turnId: this.turnId,
-      toolCallId: callId,
-      title: description,
-      toolKind: 'task',
-      toolName: name,
-      status: 'in_progress',
-      content: buildToolContent({
-        background: true,
-        subagent: {},
+    this.kernel.ingest(
+      decodeDshSubagentOpenFrame({
+        turnId: this.turnId,
+        toolCallId: callId,
+        title: description,
+        toolName: name,
         ...(captured ?? {}),
       }),
-    });
+    );
     this.subagentRuntime.recordPending({ callId, label: description, turnId: this.turnId });
   }
 
@@ -1537,28 +1546,17 @@ export class DshAdapter implements EngineAdapter, Continuable {
       text: i === 0 ? t.response : `\n\n${t.response}`,
       ts: 0,
     }));
-    this.toolCards.emitOpen({
-      turnId: this.subagentRuntime.subagents.get(childId)?.turnId ?? this.turnId,
-      toolCallId: callId,
-      content: buildToolContent({
-        ...(detail.model !== undefined || detail.totalTokens !== undefined
-          ? {
-              subagent: {
-                ...(detail.model ? { model: detail.model, modelSource: 'engine' as const } : {}),
-                ...(detail.totalTokens !== undefined ? { stats: { totalTokens: detail.totalTokens } } : {}),
-              },
-            }
-          : {}),
-        ...(!opts?.skipProgress && transcript?.length
-          ? {
-              progress: {
-                line: (detail.turns?.at(-1)?.response ?? '').split(/\r?\n/)[0] ?? '',
-                transcript,
-              },
-            }
-          : {}),
+    const lastResponseLine = (detail.turns?.at(-1)?.response ?? '').split(/\r?\n/)[0] ?? '';
+    this.kernel.ingest(
+      decodeDshSubagentHydrateFrame({
+        turnId: this.subagentRuntime.subagents.get(childId)?.turnId ?? this.turnId,
+        toolCallId: callId,
+        model: detail.model,
+        totalTokens: detail.totalTokens,
+        transcript: !opts?.skipProgress ? transcript : undefined,
+        lastResponseLine,
       }),
-    });
+    );
   }
 
   /** 按 childId 累计差入账（供测试与子会话结算共用；委托 `DshSubagentRuntime`）。 */
@@ -1645,20 +1643,21 @@ export class DshAdapter implements EngineAdapter, Continuable {
       options,
       turnId: this.turnId,
     });
-    this.emit({
-      type: 'permission.request',
-      turnId: this.turnId,
-      requestId,
-      isQuestion: true,
-      multiSelect: q.multiSelect,
-      title: isPlanReview ? L('计划评审', 'Plan review') : `${prefix}${q.question}`,
-      body: detail || undefined,
-      // 显式呈现位（勿与 planReview 合并：后者会触发 planDoc 正文卡合成，
-      // 而 dsh 没有 planExitRequestId 通道，会造出假实施按钮 —— 见 types.ts 注释）。
-      planReviewIntent: isPlanReview || undefined,
-      options,
-    });
-    this.emit({ type: 'session.status', status: 'awaiting' });
+    this.kernel.ingest(
+      decodeDshPermissionRequestFrame({
+        turnId: this.turnId,
+        requestId,
+        isQuestion: true,
+        multiSelect: q.multiSelect,
+        title: isPlanReview ? L('计划评审', 'Plan review') : `${prefix}${q.question}`,
+        body: detail || undefined,
+        // 显式呈现位（勿与 planReview 合并：后者会触发 planDoc 正文卡合成，
+        // 而 dsh 没有 planExitRequestId 通道，会造出假实施按钮 —— 见 types.ts 注释）。
+        planReviewIntent: isPlanReview || undefined,
+        options,
+      }),
+    );
+    this.kernel.ingest(decodeDshSessionStatusFrame('awaiting'));
     this.turnWatchdog.pause();
   }
 
@@ -1688,8 +1687,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
       // 取消整批（含未出卡步骤）：rejected 支应答。
       this.questions.finishFlow(flow.uiId, { settleOutcome: 'cancelled', emitResolved: false });
       void this.host.respondEvent(flow.eventId, questionCancelOutcome()).catch(() => undefined);
-      this.emit({ type: 'permission.resolved', requestId, optionId });
-      if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+      this.kernel.ingest(decodeDshPermissionResolvedFrame(requestId, optionId));
+      if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
       return;
     }
     this.questions.recordAnswer(
@@ -1698,7 +1697,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       'answered',
       null,
     );
-    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
+    this.kernel.ingest(decodeDshPermissionResolvedFrame(requestId, optionId, noteText));
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
@@ -1724,7 +1723,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       // 传输层抛错此前**完全不可见**（协议拒绝已留痕、链路失败没有）——
       // 厂商断连/进程更替时应答静默丢失，引擎永久停在等授权。
       .catch((err) => compatAudit.record('dsh', 'rejected-method', 'respond(question)', err instanceof Error ? err.message : String(err)));
-    if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+    if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
   }
 
   // --------------------------------------------------------- turn plumbing
@@ -1742,10 +1741,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.cancelRequested = false;
     this.terminalToolCalls.clear();
     this.toolCards.clear();
-    // 新回合起点清主工具卡状态机（同 claude/kimi/codex）：上一回合的后台卡若在本回合
-    // 迟到终态，`settle` 前的未开卡判据会走 `openAndSettle` 单帧兜底（不丢卡）；
-    // 这里清空只防跨回合 toolCallId 空间与状态无界增长。
-    this.toolCards.clear();
     this.turnUsage.reset();
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
@@ -1753,8 +1748,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 跨回合沿用旧账只会在前缀比对上误判。
     this.liveAttempt = undefined;
     this.liveUsageSeen = false;
-    this.emit({ type: 'turn.started', turnId });
-    this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.ingest(decodeDshTurnStartedFrame(turnId));
+    this.kernel.ingest(decodeDshSessionStatusFrame('running'));
 
     try {
       const done = new Promise<void>((resolve) => {
@@ -1764,7 +1759,13 @@ export class DshAdapter implements EngineAdapter, Continuable {
       const conn = this.host.conn();
       if (!conn) {
         this.turnHadError = true;
-        this.emit({ type: 'error', turnId, source: 'engine', message: L('发送失败: dsh server 未就绪', 'Send failed: dsh server not ready') });
+        this.kernel.ingest(
+          decodeDshErrorFrame({
+            turnId,
+            source: 'engine',
+            message: L('发送失败: dsh server 未就绪', 'Send failed: dsh server not ready'),
+          }),
+        );
         this.finishTurn('error');
         await done;
         return;
@@ -1774,12 +1775,24 @@ export class DshAdapter implements EngineAdapter, Continuable {
           if (call.ok) return;
           // 准入失败即报错收尾，不等看门狗。
           this.turnHadError = true;
-          this.emit({ type: 'error', turnId, source: 'engine', message: dshPromptErrorText(call) });
+          this.kernel.ingest(
+            decodeDshErrorFrame({
+              turnId,
+              source: 'engine',
+              message: dshPromptErrorText(call),
+            }),
+          );
           this.finishTurn('error');
         })
         .catch((err) => {
           this.turnHadError = true;
-          this.emit({ type: 'error', turnId, source: 'client', message: `${L('发送失败', 'Send failed')}: ${errMsg(err)}` });
+          this.kernel.ingest(
+            decodeDshErrorFrame({
+              turnId,
+              source: 'client',
+              message: `${L('发送失败', 'Send failed')}: ${errMsg(err)}`,
+            }),
+          );
           this.finishTurn('error');
         });
       await done;
@@ -1793,7 +1806,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
         pending.wake?.();
       }
       this.pendingSteer.clear();
-      if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+      if (!this.disposed) this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
     }
   }
 
@@ -1802,15 +1815,16 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private onTurnWatchdogFire(min: number): void {
     if (!this.turnDone) return;
     log.warn('dsh', 'turn watchdog fired — no follow activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
-    this.emit({
-      type: 'error',
-      turnId: this.turnId,
-      source: 'client',
-      message: L(`dsh 回合无响应（${min} 分钟无活动），已发送中断信号`, `dsh turn unresponsive (no activity for ${min} min) — interrupt sent`),
-      // 看门狗中止 ≠ 用户主动停止（文案含「中断」会命中 NEVER_RETRY）：显式声明瞬时。
-      code: 'watchdog-idle-timeout',
-      transient: true,
-    });
+    this.kernel.ingest(
+      decodeDshErrorFrame({
+        turnId: this.turnId,
+        source: 'client',
+        message: L(`dsh 回合无响应（${min} 分钟无活动），已发送中断信号`, `dsh turn unresponsive (no activity for ${min} min) — interrupt sent`),
+        // 看门狗中止 ≠ 用户主动停止（文案含「中断」会命中 NEVER_RETRY）：显式声明瞬时。
+        code: 'watchdog-idle-timeout',
+        transient: true,
+      }),
+    );
     const conn = this.host.conn();
     if (!conn) return;
     void dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
@@ -1820,14 +1834,15 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private onTurnWatchdogKill(): void {
     if (!this.turnDone) return;
     log.warn('dsh', 'cancel failed to recover the turn — restarting shared dsh server', { sessionId: this.sessionID });
-    this.emit({
-      type: 'error',
-      turnId: this.turnId,
-      source: 'client',
-      message: L('dsh 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'dsh interrupt ineffective — engine killed (session auto-resumes on next message)'),
-      code: 'watchdog-kill-escalated',
-      transient: true,
-    });
+    this.kernel.ingest(
+      decodeDshErrorFrame({
+        turnId: this.turnId,
+        source: 'client',
+        message: L('dsh 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'dsh interrupt ineffective — engine killed (session auto-resumes on next message)'),
+        code: 'watchdog-kill-escalated',
+        transient: true,
+      }),
+    );
     this.host.stop();
   }
 
@@ -1859,21 +1874,17 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 迟到看到的第 2 次尝试同样是用户第一次可见的失败信号）。
     if (this.retryAnnounced.has(evt.retryId)) return;
     this.retryAnnounced.add(evt.retryId);
-    const reason = (evt.failureMessage ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
-    const budget = evt.maxRetries === undefined ? `${evt.retry}` : `${evt.retry}/${evt.maxRetries}`;
-    this.emit({
-      type: 'system.notice',
-      turnId: this.turnId,
-      text: reason
-        ? L(
-            `上游请求失败（${reason}），正在自动重试（第 ${budget} 次）…`,
-            `Upstream request failed (${reason}); retrying automatically (${budget})…`,
-          )
-        : L(
-            `上游请求失败，正在自动重试（第 ${budget} 次）…`,
-            `Upstream request failed; retrying automatically (${budget})…`,
-          ),
-    });
+    this.kernel.ingest(
+      decodeDshNoticeFrame(
+        this.turnId,
+        decodeDshRetryNoticeText({
+          retry: evt.retry,
+          maxRetries: evt.maxRetries,
+          failureMessage: evt.failureMessage,
+          localize: L,
+        }),
+      ),
+    );
   }
 
   /** 引擎自发回合（无 prompt 在途的 turn/start）：合成回合包络。 */
@@ -1892,8 +1903,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
     const turnId = ++this.turnId;
     this.engineTurn = undefined;
     this.retryAnnounced.clear();
-    this.emit({ type: 'turn.started', turnId });
-    this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.ingest(decodeDshTurnStartedFrame(turnId));
+    this.kernel.ingest(decodeDshSessionStatusFrame('running'));
     this.turnWatchdog.arm();
     // finishTurn 的收尾回调 = runTurn finally 的等价物（回收看门狗）。
     this.turnDone = () => this.turnWatchdog.disarm();
@@ -1969,23 +1980,24 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 返回 undefined —— 与原先的 `hadUsage = turnApiCalls > 0` 逐字节等价。
     this.syncUsageContext();
     const usage = this.turnUsage.finish();
-    this.emit({
-      type: 'turn.ended',
-      turnId: this.turnId,
-      stopReason,
-      backgroundKind: effectiveBackgroundKind,
-      // 自发 task/goal-idle 回合是用户可见的阶段回答；必须产 turn_end，
-      // 否则消息层没有阶段边界，多阶段任务链无法收进外层 Worked for。
-      // error 回合仍走「不产统计行」的全局口径（错误卡本身已可见）。
-      ...(stopReason === 'background' && (backgroundKind === 'task' || backgroundKind === 'goal-idle')
-        ? { showStats: true as const }
-        : {}),
-      usage,
-      durationMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined,
-      // 与其它引擎同口径：后台账本仍有存活/待接续时不得判链终点。
-      backgroundPending: this.bg.hasPending(),
-      resolvedModel: this.routed ? `${this.routed.provider}/${this.routed.model}` : undefined,
-    });
+    this.kernel.ingest(
+      decodeDshTurnEndedFrame({
+        turnId: this.turnId,
+        stopReason,
+        backgroundKind: effectiveBackgroundKind,
+        // 自发 task/goal-idle 回合是用户可见的阶段回答；必须产 turn_end，
+        // 否则消息层没有阶段边界，多阶段任务链无法收进外层 Worked for。
+        // error 回合仍走「不产统计行」的全局口径（错误卡本身已可见）。
+        ...(stopReason === 'background' && (backgroundKind === 'task' || backgroundKind === 'goal-idle')
+          ? { showStats: true as const }
+          : {}),
+        usage,
+        durationMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined,
+        // 与其它引擎同口径：后台账本仍有存活/待接续时不得判链终点。
+        backgroundPending: this.bg.hasPending(),
+        resolvedModel: this.routed ? `${this.routed.provider}/${this.routed.model}` : undefined,
+      }),
+    );
     done();
   }
 
@@ -2081,7 +2093,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 兜底钉住）、上面的降级重建、以及升级前建的 legacy 会话（首次建连即回填）。
     if (created.agentPreset !== this.opts.agentPreset) {
       this.opts.agentPreset = created.agentPreset;
-      this.emit({ type: 'session.meta', patch: { agentPreset: created.agentPreset } });
+      this.kernel.ingest(decodeDshSessionMetaFrame({ agentPreset: created.agentPreset }));
     }
     return { sid: created.sessionId, conflict: false };
   }
@@ -2226,7 +2238,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
   }
 
   private emitModels(): void {
-    this.emit({ type: 'models.update', current: this.modelId, available: this.catalogModels });
+    this.kernel.ingest(decodeDshModelsFrame(this.modelId, this.catalogModels));
   }
 
   /** 实时增量入账：attemptId 换人即开新账（漏收 start 帧时自愈）。 */
@@ -2253,8 +2265,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
     live.text = text;
     live.thinking = thinking;
     if (!this.turnDone || this.cancelRequested) return;
-    if (textTail) this.emit({ type: 'text.delta', turnId: this.turnId, text: textTail });
-    if (thinkingTail) this.emit({ type: 'thinking.delta', turnId: this.turnId, text: thinkingTail });
+    if (textTail) this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'text', textTail));
+    if (thinkingTail) this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'thinking', thinkingTail));
   }
 
   /** 一次真实 API 调用的计量入账（三 input 字段互斥计数；reasoning 是
@@ -2265,7 +2277,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       { calls: 1 },
     );
     this.lastCallTotal = u.input + u.output + u.cacheRead + u.cacheWrite;
-    if (this.lastCallTotal > 0) this.emit({ type: 'usage.update', used: this.lastCallTotal, size: this.contextMax });
+    if (this.lastCallTotal > 0) this.kernel.ingest(decodeDshUsageFrame(this.lastCallTotal, this.contextMax));
   }
 }
 
@@ -2285,20 +2297,6 @@ const DSH_STEER_SPLICE_WAIT_MS = 1_500;
 /** 目标全文相对已显示前缀的新增后缀；目标不是前缀（对不上）时返回 ''。 */
 function suffixOf(full: string, shown: string): string {
   return full.length > shown.length && full.startsWith(shown) ? full.slice(shown.length) : '';
-}
-
-/** 工具种类按名兜底（0.1.2 起无 view.kind 词表可透传）。 */
-function mapToolKind(name: string): string {
-  const t = name.toLowerCase();
-  // 注：`workflow` 不在此判定 —— 唯一调用点（toolCall case）在 `isWorkflowToolName`
-  // 早退之后，workflow 卡由 openWorkflowCard 直接以 toolKind:'workflow' 建，走不到这里。
-  if (t.includes('bash') || t.includes('shell') || t.includes('pwsh')) return 'execute';
-  if (t.includes('edit') || t.includes('write') || t.includes('patch')) return 'edit';
-  if (t.includes('grep') || t.includes('glob')) return 'search';
-  if (t.includes('read') || t.includes('list')) return 'read';
-  if (t.includes('fetch') || t.includes('web')) return 'fetch';
-  if (t.includes('todo')) return 'think';
-  return 'other';
 }
 
 /**

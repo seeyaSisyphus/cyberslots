@@ -1,0 +1,191 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+import type { EngineEvent } from '@shared/types';
+import { CanonicalLifecycleKernel, validateCanonicalFrame } from '../ir';
+import {
+  decodeDshDefaultPermissionOptions,
+  decodeDshNormalizedEvent,
+  decodeDshRetryNoticeText,
+  decodeDshSubagentHydrateFrame,
+  decodeDshSubagentOpenFrame,
+  decodeDshToolCallFrame,
+  decodeDshToolCardFrame,
+  decodeDshToolResultFrame,
+  decodeDshWireRecord,
+  mapDshToolKind,
+} from './dshWireDecoder';
+
+describe('dshWireDecoder unit behavior', () => {
+  it('maps DSH tool names to canonical tool kinds', () => {
+    expect(mapDshToolKind('bash')).toBe('execute');
+    expect(mapDshToolKind('apply_patch')).toBe('edit');
+    expect(mapDshToolKind('grep')).toBe('search');
+    expect(mapDshToolKind('read_file')).toBe('read');
+    expect(mapDshToolKind('web_fetch')).toBe('fetch');
+    expect(mapDshToolKind('todo')).toBe('think');
+    expect(mapDshToolKind('custom_tool')).toBe('other');
+  });
+
+  it('decodes toolCall as patch mode and toolResult as snapshot mode while CanonicalLifecycleKernel retains opening edit structure', () => {
+    const emitted: EngineEvent[] = [];
+    const kernel = new CanonicalLifecycleKernel({ emit: (ev) => emitted.push(ev) });
+
+    const openFrame = decodeDshToolCallFrame({
+      turnId: 1,
+      toolCallId: 'call-patch-1',
+      toolName: 'edit',
+      argsText: JSON.stringify({
+        file_path: 'src/demo.ts',
+        old_string: 'const a = 1;\n',
+        new_string: 'const a = 2;\n',
+      }),
+    });
+    expect(openFrame.mode).toBe('patch');
+    expect(validateCanonicalFrame(openFrame).ok).toBe(true);
+    kernel.ingest(openFrame);
+
+    const settleFrame = decodeDshToolResultFrame({
+      turnId: 1,
+      toolCallId: 'call-patch-1',
+      isError: false,
+      text: 'ok',
+    });
+    expect(settleFrame.mode).toBe('snapshot');
+    expect(validateCanonicalFrame(settleFrame).ok).toBe(true);
+    kernel.ingest(settleFrame);
+
+    const upsertEvents = emitted.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+    expect(upsertEvents).toHaveLength(2);
+    const settled = upsertEvents[1];
+    expect(settled).toBeDefined();
+    expect(settled?.status).toBe('completed');
+    expect(settled?.locations).toEqual(['src/demo.ts']);
+    expect(settled?.content?.diff).toBeDefined();
+    expect(settled?.content?.text).toBe('ok');
+  });
+
+  it('decodes toolResult presentationMeta patch diff, locations, exitCode, matches, and images', () => {
+    const frame = decodeDshToolResultFrame({
+      turnId: 2,
+      toolCallId: 'call-apply-1',
+      isError: false,
+      text: 'Applied patch',
+      meta: {
+        diffs: [{ path: 'src/app.ts', oldText: 'old', newText: 'new' }],
+        exitCode: 0,
+        total: 3,
+      },
+      images: ['data:image/png;base64,AAAA'],
+    });
+    expect(frame.mode).toBe('snapshot');
+    expect(frame.locations).toEqual(['src/app.ts']);
+    expect(frame.content?.diff).toEqual({
+      path: 'src/app.ts',
+      oldText: 'old',
+      newText: 'new',
+    });
+    expect(frame.content?.exitCode).toBe(0);
+    expect(frame.content?.matches).toBe(3);
+    expect(frame.content?.images).toEqual(['data:image/png;base64,AAAA']);
+    expect(validateCanonicalFrame(frame).ok).toBe(true);
+  });
+
+  it('decodes subagent open/hydrate frames with explicit patch mode and decodeDshToolCardFrame infers snapshot on terminal statuses', () => {
+    const open = decodeDshSubagentOpenFrame({
+      turnId: 1,
+      toolCallId: 'sub-1',
+      title: 'Inspect files',
+      toolName: 'subagent',
+      taskPrompt: 'Check src/main',
+      taskPromptTruncated: false,
+    });
+    expect(open.mode).toBe('patch');
+    expect(open.toolKind).toBe('task');
+    expect(open.content?.taskPrompt).toBe('Check src/main');
+    expect(validateCanonicalFrame(open).ok).toBe(true);
+
+    const hydrate = decodeDshSubagentHydrateFrame({
+      turnId: 1,
+      toolCallId: 'sub-1',
+      model: 'deepseek-chat',
+      totalTokens: 1200,
+      transcript: [{ seq: 1, kind: 'text', text: 'Done', ts: 0 }],
+      lastResponseLine: 'Done',
+    });
+    expect(hydrate.mode).toBe('patch');
+    expect(validateCanonicalFrame(hydrate).ok).toBe(true);
+
+    const card = decodeDshToolCardFrame({
+      turnId: 1,
+      toolCallId: 'wf-1',
+      title: 'Workflow',
+      toolKind: 'workflow',
+      toolName: 'workflow',
+      status: 'completed',
+    });
+    expect(card.mode).toBe('snapshot');
+    expect(validateCanonicalFrame(card).ok).toBe(true);
+  });
+
+  it('decodes followSnapshot projections, permission options, and retry notice text into valid CanonicalFrames', () => {
+    const frames = decodeDshNormalizedEvent(
+      {
+        kind: 'followSnapshot',
+        sessionId: 'ses1',
+        cursor: 10,
+        contextPressure: { used: 1000, size: 128000 },
+        planProjection: { active: true },
+        todosProjection: [{ content: 'Step 1', status: 'in_progress' }],
+        goalProjection: { objective: 'Finish', status: 'active', tokensUsed: 10, timeUsedSeconds: 1 },
+        events: [
+          { kind: 'turnStart', sessionId: 'ses1', turn: 1 },
+          { kind: 'textDelta', sessionId: 'ses1', text: 'hello' },
+        ],
+      },
+      { turnId: 3, mode: 'auto' },
+    );
+    expect(frames.length).toBe(6);
+    for (const f of frames) {
+      expect(validateCanonicalFrame(f).ok).toBe(true);
+    }
+
+    const opts = decodeDshDefaultPermissionOptions((_zh, en) => en);
+    expect(opts.map((o) => o.optionId)).toEqual(['once', 'reject']);
+
+    const retryMsg = decodeDshRetryNoticeText({
+      retry: 1,
+      maxRetries: 3,
+      failureMessage: 'HTTP 503',
+      localize: (_zh, en) => en,
+    });
+    expect(retryMsg).toContain('HTTP 503');
+    expect(retryMsg).toContain('1/3');
+  });
+});
+
+describe('dshWireDecoder live wire.jsonl corpus replay', () => {
+  const fixtureRoot = join(process.cwd(), 'test/snapshots/dsh');
+  const scenarios = readdirSync(fixtureRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+
+  it.each(scenarios)('decodes %s wire.jsonl into valid CanonicalFrames', (scenario) => {
+    const raw = readFileSync(join(fixtureRoot, scenario, 'wire.jsonl'), 'utf8');
+    const decodedFrames = [];
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('//')) continue;
+      const parsed: unknown = JSON.parse(trimmed);
+      const frames = decodeDshWireRecord(parsed, { turnId: 1 });
+      for (const frame of frames) {
+        const check = validateCanonicalFrame(frame);
+        expect(check).toEqual({ ok: true });
+        decodedFrames.push(frame);
+      }
+    }
+    expect(decodedFrames.length).toBeGreaterThan(0);
+  });
+});
