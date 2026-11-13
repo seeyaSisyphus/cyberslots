@@ -562,4 +562,23 @@
 
 行为口诀：**「升级先录真报文，未认证不许升；换代先换闸，销毁结清账；场景认公开管线，不认私有字段」**。
 
+## 引擎升级闭环 v3：判据可读化、证据落盘与回放竞态收口（2026-11-13，功能设计遗漏补齐）
+
+**背景与判据**：用户的原话是「每次有引擎升级我都要适配，kimi 2.5.0 和 antigravity 接入都一堆坑」，并定策「引擎自身的问题只记录、等引擎修，做下次升级对接时复查」。属**功能设计遗漏补齐**——升级闭环 v2（4.346）已做到「有门禁、有台账、能 promote」，但报告不可判读（上游纯新增目录字段被判破坏性变更、失败原因只有一句 stderr）、证据不可留（录制失败即丢 wire、自由文本会外泄）、回放脚手架本身有竞态（回执与 dispose 帧竞争，同一份夹具时红时绿）。
+
+**改法（四块）**：
+
+- **① 体检报告可判读（`scripts/engine-doctor.mjs`）** —— 失败按 401/403/429/端口/网络/超时分类给处置提示，401 判在泛化网络之前；探针模型默认取基线夹具的 `modelId`（报告写明 `probeModelId` 与来源 flag/baseline）；上游**纯新增**的模型目录字段只降级不判 BLOCKING，单列「目录纯新增」段；新增「引擎侧已知异常」段，只读**当前支撑认证的 live 条目**（superseded / evicted 不参与），并写明「升级到下一版时复查什么」。
+- **② 录制器可排障且不泄正文（`scripts/engine-wire-recorder.mjs`）** —— 失败原因只带 error 标识摘要（source / status / 错误码），自由文本正文永不外露；新增 `--settle-after-turn <秒>`（默认 0.5s）与 `--keep-wire`，空闲超时中断时落 `wire.failed.jsonl` 并记 `aborted=idle-timeout frames=N`；后台场景的「后台标记」按引擎分形态（agy 是 `WaitMsBeforeAsync`，claude/kimi/dsh 是 `run_in_background`，opencode 是 `background: true`）。
+- **③ 认证与覆盖三向对账** —— 认证台账补 antigravity 1.5.8 的 13 个场景与证据 sha（只改 `scenarios` / `evidenceSha256`）；`engine-scenario-gaps.json` 的 `background.requiredBy` 与 `engine-scenario-extras.json` 对账后重生成覆盖总表：`covered 81 / n/a 14 / extra 29 / legacy 4 / missing 0 / blocked 0`。
+- **④ 回放脚手架竞态收口（`test/snapshot/antigravity.replay.test.ts`）** —— 回执改为**可重写**（适配器 dispose 会再发一帧，首写即早退会让 `inbound` 恒少 1）；dispose 期 `session/close` 不再进「未覆盖的出站请求」；对齐 out 帧数时**两端各剥尾部 `session/close`**（录制器停手与适配器 dispose 有先后，单边过滤会造成新的不对称红）。antigravity 回放 **12/26 → 26/26**。
+
+**顺带修的真缺陷**：`accountPool` 的「凭据比标记新就恢复」用 `mtimeMs`（带小数）直接比 `Date.now()`（截断后的整数毫秒），同毫秒写入的凭据会被误判成「用户刚在应用外重新登录」→ 多 spawn 一次，正是这段代码要防的周期性登录弹窗；改为两端 `Math.floor` 对齐精度，连跑 6 次全绿。
+
+**关键文件**：`scripts/engine-doctor.mjs`、`scripts/engine-wire-recorder.mjs`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-{gaps,coverage}.json`、`test/snapshot/antigravity.replay.test.ts`、`src/main/engine/antigravity/accountPool.ts`、`src/main/engine/SessionManager.remoteQueue.test.ts`。
+
+**验证**：`engine-doctor`、`engine-wire-recorder`（23 例）、`engine-scenario-coverage`、`engine-compatibility-guard`（added=0）自检与门禁通过；antigravity 回放与认证 48 例、`accountPool` + `remoteQueue` 57 例全绿；`ci-static` 55/55、`npm run typecheck` 全链 0、`lint` 144/144、`scope:check` 通过；全量 `npm run test:full` 曾在当日收尾跑出 **16966 passed / 0 failed**（当时工作区快照，随后并发会话在重录 antigravity 夹具，未再复跑）。**待用户实测**：下一次引擎升级时，按 `engine-doctor` 报告的三段（目录纯新增 / 引擎侧已知异常 / 失败处置提示）判断该改本端还是等引擎修。
+
+**未做（延后）**：把「非 wire 证据面」正式建模进覆盖表 —— 当前 `engine-doctor` 已有 `wireImpossibleForFrom()` 通道（仅认 `unrecordable` 且显式带 `evidence[]` 的条目），但 antigravity/background 最终被并发会话录成真夹具，该通道暂时 dormant，未在覆盖表落状态。
+
 > [← 返回总览](../index.md)
