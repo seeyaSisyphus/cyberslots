@@ -187,7 +187,7 @@ describe('evaluateCandidate', () => {
     expect(report.scenarios[0].structural.verdict).toBe('BLOCKING');
   });
 
-  it('基线缺失时结构层跳过，不误报 BLOCKED', () => {
+  it('基线缺失时证据不完整 → 总判定 BLOCKED（不能误放行 PASS）', () => {
     const candidate = dir();
     const baseline = dir();
     writeScenario(candidate, 'kimi', 'basic-turn');
@@ -203,7 +203,8 @@ describe('evaluateCandidate', () => {
       { baselineRoot: baseline, log: () => {} },
     );
     expect(report.scenarios[0].structural.skipped).toBe(true);
-    expect(report.overall.verdict).toBe('PASS');
+    expect(report.overall.missingBaseline).toBe(true);
+    expect(report.overall.verdict).toBe('BLOCKED');
   });
 
   it('不存在的 replay 测试文件在装配阶段就报错（dry-run 也不放过）', () => {
@@ -244,10 +245,15 @@ describe('aggregateVerdict', () => {
     ).toBe('PASS');
   });
 
-  it('INCONCLUSIVE 不能被当成绿', () => {
+  it('INCONCLUSIVE 与基线缺失（skipped）都不能被当成绿', () => {
     expect(
       aggregateVerdict([
         { drive: 'ok', structural: { skipped: false, verdict: 'INCONCLUSIVE', summary: {} } },
+      ]),
+    ).toBe('BLOCKED');
+    expect(
+      aggregateVerdict([
+        { drive: 'ok', structural: { skipped: true, reason: 'missing baseline' } },
       ]),
     ).toBe('BLOCKED');
   });

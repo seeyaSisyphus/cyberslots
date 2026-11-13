@@ -294,3 +294,45 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
   liveProbes.add(instance);
   return instance;
 }
+
+export interface ParseCliSemverOptions {
+  /** 允许两段式版本号（如 opencode 的 `2.0`）。 */
+  allowTwoPart?: boolean;
+  /** 从 trim 后字符串起始锚定（允许前导 `v`）。 */
+  anchorStart?: boolean;
+  /** 锚定到 trim 后字符串末尾。 */
+  anchorEnd?: boolean;
+  /** 固定前缀正则源码（如 `omp\\/`），置于版本号捕获组之前。 */
+  prefix?: string;
+}
+
+/**
+ * 从 CLI `--version` 输出提取完整语义化版本串，强制首尾边界（防止 `2.5.2.1` 被截断成前缀 `2.5.2`）。
+ */
+export function parseCliSemverToken(
+  stdout: string,
+  options: ParseCliSemverOptions = {},
+): string | undefined {
+  const trimmed = stdout.trim();
+  if (!trimmed) return undefined;
+
+  const core = options.allowTwoPart
+    ? '(?:\\d+\\.\\d+(?:\\.\\d+)*)'
+    : '(?:\\d+\\.\\d+\\.\\d+(?:\\.\\d+)*)';
+  const preBuild =
+    '(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?';
+  const versionBody = `(${core}${preBuild})`;
+  const endLookahead = '(?![0-9A-Za-z_-]|\\.[0-9A-Za-z_-])';
+  const endAnchor = options.anchorEnd ? '$' : '';
+
+  let patternSource: string;
+  if (options.prefix) {
+    patternSource = `${options.anchorStart ? '^' : ''}${options.prefix}v?${versionBody}${endLookahead}${endAnchor}`;
+  } else if (options.anchorStart) {
+    patternSource = `^v?${versionBody}${endLookahead}${endAnchor}`;
+  } else {
+    patternSource = `(?<![0-9A-Za-z.])(?:v(?=\\d))?${versionBody}${endLookahead}${endAnchor}`;
+  }
+
+  return trimmed.match(new RegExp(patternSource))?.[1];
+}

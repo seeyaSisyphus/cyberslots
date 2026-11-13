@@ -35,9 +35,12 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ENGINE_REPLAY_TESTS,
+  candidateInputSha256,
+  recomputeStagedExpected,
   resolveReplayTest,
   resolveVitest,
   runReplayScenario,
+  stageCandidate,
 } from './engine-candidate-eval.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -145,11 +148,28 @@ export function computeCodeRevision(engine, repoRoot = REPO_ROOT) {
   let gitHead = null;
   let dirty = false;
   try {
-    gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim() || null;
+    gitHead =
+      execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim() || null;
     const status = execFileSync(
       'git',
-      ['status', '--porcelain', '--', 'src/main/engine', 'scripts/engine-wire-recorder.mjs', 'scripts/engine-recorders'],
-      { cwd: repoRoot, encoding: 'utf8' },
+      [
+        'status',
+        '--porcelain',
+        '--',
+        'src/main/engine',
+        'src/shared/engineCapabilities.ts',
+        'src/shared/engineCertification.ts',
+        'scripts/engine-wire-recorder.mjs',
+        'scripts/engine-recorders',
+        'scripts/engine-evidence.mjs',
+        'scripts/engine-candidate-eval.mjs',
+        'scripts/engine-doctor.mjs',
+      ],
+      { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     ).trim();
     dirty = status.length > 0;
   } catch {
@@ -157,8 +177,16 @@ export function computeCodeRevision(engine, repoRoot = REPO_ROOT) {
   }
   const candidateTargets = [
     join(repoRoot, 'src', 'main', 'engine', engine),
+    join(repoRoot, 'src', 'main', 'engine', 'ir'),
+    join(repoRoot, 'src', 'main', 'engine', 'lifecycle'),
+    join(repoRoot, 'src', 'main', 'engine', 'acp'),
+    join(repoRoot, 'src', 'main', 'engine', 'toolCard.ts'),
+    join(repoRoot, 'src', 'main', 'engine', 'retryChain.ts'),
+    ...(engine === 'omp' ? [join(repoRoot, 'src', 'main', 'engine', 'ompShared')] : []),
+    join(repoRoot, 'src', 'shared', 'engineCapabilities.ts'),
+    join(repoRoot, 'src', 'shared', 'engineCertification.ts'),
     join(repoRoot, 'scripts', 'engine-wire-recorder.mjs'),
-    join(repoRoot, 'scripts', 'engine-recorders', `${engine}.mjs`),
+    join(repoRoot, 'scripts', 'engine-recorders'),
   ];
   const hash = createHash('sha256');
   let fileCount = 0;
@@ -381,10 +409,20 @@ function assertCandidate(candidateRoot, engine, verdict) {
  *   verdict: {blocking: unknown[], evidenceSha256?: string, engineVersionSource?: string,
  *   anomalies?: string[]}, ledgerPath?: string}} args
  */
-function validateEvaluationForPromote(verdict, scenarios, version, candidateMetas) {
-  if (verdict.evaluation === undefined) return;
+function sameSortedList(actual, expected) {
+  return (
+    Array.isArray(actual) &&
+    actual.length === expected.length &&
+    actual.every((item, idx) => item === expected[idx])
+  );
+}
+
+function validateEvaluationForPromote(verdict, scenarios, version, candidateMetas, candidateRoot, engine) {
+  if (verdict.evaluation === undefined || verdict.evaluation === null) {
+    throw new Error('promote 必须附带真实语义评估 verdict.evaluation（禁止无评估晋级）');
+  }
   const evaluation = verdict.evaluation;
-  if (evaluation === null || typeof evaluation !== 'object' || Array.isArray(evaluation)) {
+  if (typeof evaluation !== 'object' || Array.isArray(evaluation)) {
     throw new Error('verdict.evaluation 必须是对象');
   }
   if (evaluation.dryRun === true) {
@@ -392,6 +430,15 @@ function validateEvaluationForPromote(verdict, scenarios, version, candidateMeta
   }
   if (evaluation.verdict !== 'PASS' && evaluation.verdict !== 'REVIEW') {
     throw new Error(`verdict.evaluation.verdict=${String(evaluation.verdict)}，只允许 PASS/REVIEW`);
+  }
+  const reviewReason = typeof verdict.reviewReason === 'string' ? verdict.reviewReason.trim() : '';
+  const hasReviewAnomaly =
+    Array.isArray(verdict.anomalies) &&
+    verdict.anomalies.some(
+      (item) => typeof item === 'string' && /^(?:accepted-review|accepted-structural-change):/.test(item.trim()),
+    );
+  if (evaluation.verdict === 'REVIEW' && reviewReason.length === 0 && !hasReviewAnomaly) {
+    throw new Error('verdict.evaluation.verdict=REVIEW 需要显式审阅理由（verdict.reviewReason 或 accepted-review 异常说明）');
   }
   const rows = Array.isArray(evaluation.scenarios) ? evaluation.scenarios : [];
   const rowMap = new Map(rows.map((row) => [row?.scenario, row]));
@@ -410,18 +457,57 @@ function validateEvaluationForPromote(verdict, scenarios, version, candidateMeta
       throw new Error(`verdict.evaluation.${scenario} 存在未解决错误：${String(row.error)}`);
     }
     const sv = row.structural?.verdict;
-    if (sv === 'BLOCKING' || sv === 'INCONCLUSIVE' || row.structural?.error !== undefined) {
-      throw new Error(`verdict.evaluation.${scenario} 结构判定阻断（${String(sv ?? row.structural?.error)}）`);
+    if (
+      row.structural?.skipped === true ||
+      sv === 'BLOCKING' ||
+      sv === 'INCONCLUSIVE' ||
+      row.structural?.error !== undefined
+    ) {
+      throw new Error(
+        `verdict.evaluation.${scenario} 结构判定阻断（${String(sv ?? row.structural?.reason ?? row.structural?.error)}）`,
+      );
     }
   }
-  const evalVersions = evaluation.candidateMeta?.engineVersions;
-  if (Array.isArray(evalVersions) && (evalVersions.length !== 1 || evalVersions[0] !== version)) {
-    throw new Error(`语义评估版本 (${evalVersions.join(',')}) 与待晋级版本 (${version}) 不一致`);
+  const meta = evaluation.candidateMeta;
+  if (meta === undefined || meta === null || typeof meta !== 'object' || Array.isArray(meta)) {
+    throw new Error('verdict.evaluation 缺少 candidateMeta（无法绑定本次候选证据指纹）');
+  }
+  const evalVersions = meta.engineVersions;
+  if (!sameSortedList(evalVersions, [version])) {
+    throw new Error(
+      `语义评估版本 (${Array.isArray(evalVersions) ? evalVersions.join(',') : String(evalVersions)}) 与待晋级版本 (${version}) 不一致`,
+    );
+  }
+  if (!sameSortedList(meta.engineVersionSources, ['probe'])) {
+    throw new Error(
+      `语义评估版本来源 (${Array.isArray(meta.engineVersionSources) ? meta.engineVersionSources.join(',') : String(meta.engineVersionSources)}) 必须为 [probe]`,
+    );
   }
   const candidateModels = [...new Set(candidateMetas.map((m) => m.modelId).filter(Boolean))].sort();
-  const evalModels = evaluation.candidateMeta?.modelIds;
-  if (Array.isArray(evalModels) && candidateModels.length > 0 && evalModels.join('\u0000') !== candidateModels.join('\u0000')) {
-    throw new Error(`语义评估模型 (${evalModels.join(',')}) 与候选录制模型 (${candidateModels.join(',')}) 不一致`);
+  if (!sameSortedList(meta.modelIds, candidateModels)) {
+    throw new Error(
+      `语义评估模型 (${Array.isArray(meta.modelIds) ? meta.modelIds.join(',') : String(meta.modelIds)}) 与候选录制模型 (${candidateModels.join(',')}) 不一致`,
+    );
+  }
+  const candidateConfigs = [
+    ...new Set(candidateMetas.map((m) => (typeof m?.configProfile === 'string' ? m.configProfile : ''))),
+  ].sort();
+  if (!sameSortedList(meta.configProfiles, candidateConfigs)) {
+    throw new Error(
+      `语义评估配置指纹 (${Array.isArray(meta.configProfiles) ? meta.configProfiles.join(',') : String(meta.configProfiles)}) 与候选录制配置 (${candidateConfigs.join(',')}) 不一致`,
+    );
+  }
+  const sortedScenarios = [...scenarios].sort();
+  if (!sameSortedList(meta.scenarios, sortedScenarios)) {
+    throw new Error(
+      `语义评估场景集 (${Array.isArray(meta.scenarios) ? meta.scenarios.join(',') : String(meta.scenarios)}) 与候选场景 (${sortedScenarios.join(',')}) 不一致`,
+    );
+  }
+  const expectedWireSha = candidateInputSha256(engine, sortedScenarios, candidateRoot);
+  if (typeof meta.wireSha256 !== 'string' || meta.wireSha256 !== expectedWireSha) {
+    throw new Error(
+      `语义评估 candidateMeta.wireSha256 (${String(meta.wireSha256)}) 与本次候选输入哈希 (${expectedWireSha}) 不一致`,
+    );
   }
 }
 
@@ -682,6 +768,7 @@ export function promote({
   testFailAfterStep,
   verifyArchive,
   evalSpawnSync,
+  stageExpected,
   testFiles,
   vitestEntry,
   timeoutSec,
@@ -698,203 +785,236 @@ export function promote({
   }
   const { scenarios, version } = assertCandidate(candidateRoot, engine, verdict);
   const candidateMetas = scenarios.map((s) => readScenarioMeta(join(candidateRoot, engine, s)));
-  validateEvaluationForPromote(verdict, scenarios, version, candidateMetas);
-
-  const sha = evidenceSha256(engine, scenarios, candidateRoot);
-  if (typeof verdict.evidenceSha256 === 'string' && verdict.evidenceSha256 !== sha) {
-    throw new Error(`verdict.evidenceSha256 与候选证据不一致（verdict ${verdict.evidenceSha256}，现场 ${sha}）`);
+  const recordedAt = pickRecordedAt(candidateMetas, null);
+  if (recordedAt === null || Number.isNaN(Date.parse(recordedAt))) {
+    throw new Error('候选场景缺少有效 recordedAt 时间戳，拒绝以当前时间伪造录制时间');
   }
+  validateEvaluationForPromote(verdict, scenarios, version, candidateMetas, candidateRoot, engine);
 
-  // 防跨版本部分覆盖撕裂旧 live 台账：若旧 live 条目跨多个场景且仅部分在本次被覆盖，拒绝。
-  const promotedSet = new Set(scenarios);
-  if (existsSync(ledgerPath)) {
-    const curLedger = readLedger(ledgerPath);
-    for (const item of curLedger.entries) {
-      if (item.engine !== engine || item.version === version) continue;
-      if ((item.evidenceStatus ?? 'live') !== 'live') continue;
-      const hitAny = item.scenarios.some((s) => promotedSet.has(s));
-      const hitAll = item.scenarios.every((s) => promotedSet.has(s));
-      if (hitAny && !hitAll) {
-        const missing = item.scenarios.filter((s) => !promotedSet.has(s));
-        throw new Error(
-          `部分场景跨版本晋级会撕裂 ${engine}@${item.version} 的 live 台账（缺场景：${missing.join(', ')}）`,
-        );
-      }
-    }
-  }
-
-  const effectiveCertPath =
-    certificationPath === null
-      ? undefined
-      : (certificationPath ??
-        (resolve(liveRoot) === resolve(DEFAULT_SNAPSHOTS_ROOT) && resolve(ledgerPath) === resolve(LEDGER_PATH)
-          ? DEFAULT_CERTIFICATION_PATH
-          : undefined));
-
-  const archive = archiveRoot ?? join(liveRoot, '_archive');
-  const txBackup = mkdtempSync(join(tmpdir(), 'cs-promote-tx-'));
-  const liveBackupDir = join(txBackup, 'live');
-  const archiveBackupDir = join(txBackup, 'archive');
-  const hadLedger = existsSync(ledgerPath);
-  const prevLedgerRaw = hadLedger ? readFileSync(ledgerPath, 'utf8') : undefined;
-  const hadCert = effectiveCertPath !== undefined && existsSync(effectiveCertPath);
-  const prevCertRaw = hadCert ? readFileSync(effectiveCertPath, 'utf8') : undefined;
-  const liveTouched = [];
-  const archiveTouched = [];
-
+  // 强制隔离 staging 重算 expected.json：只复制 {wire.jsonl, snapshot.json}，绝不采信候选根预置 expected.json。
+  const stagedCandidateRoot = mkdtempSync(join(tmpdir(), 'cs-promote-stage-'));
+  let txBackup;
   try {
-    const archived = [];
-    for (const scenario of scenarios) {
-      const liveDir = join(liveRoot, engine, scenario);
-      const liveExists = existsSync(liveDir);
-      liveTouched.push({ scenario, liveDir, existed: liveExists });
-      if (!liveExists) continue;
-      const backupLive = join(liveBackupDir, scenario);
-      mkdirSync(dirname(backupLive), { recursive: true });
-      cpSync(liveDir, backupLive, { recursive: true });
-
-      const meta = readScenarioMeta(liveDir);
-      const oldVersion = meta?.engineVersion ?? 'unknown';
-      const target = join(archive, engine, oldVersion, scenario);
-      const archiveExisted = existsSync(target);
-      const backupArchive = join(archiveBackupDir, oldVersion, scenario);
-      if (archiveExisted) {
-        mkdirSync(dirname(backupArchive), { recursive: true });
-        cpSync(target, backupArchive, { recursive: true });
-      }
-      archiveTouched.push({ target, archiveExisted, backupArchive });
-      mkdirSync(dirname(target), { recursive: true });
-      rmSync(target, { recursive: true, force: true });
-      cpSync(liveDir, target, { recursive: true });
-      rmSync(liveDir, { recursive: true, force: true });
-      archived.push({ scenario, version: oldVersion, dir: target });
-    }
-
-    for (const scenario of scenarios) {
-      const target = join(liveRoot, engine, scenario);
-      mkdirSync(dirname(target), { recursive: true });
-      rmSync(target, { recursive: true, force: true });
-      cpSync(join(candidateRoot, engine, scenario), target, { recursive: true });
-    }
-
-    const liveSha = evidenceSha256(engine, scenarios, liveRoot);
-    if (liveSha !== sha) throw new Error('晋级后重算 sha 与候选不一致（写盘过程被篡改）');
-    if (testFailAfterStep === 'live') throw new Error('injected-tx-failure: after-live');
-
-    const rollbackCheck = verifyArchiveRollbackCompatibility({
-      archiveRoot: archive,
+    stageCandidate({ root: candidateRoot, engine, scenarios, targetRoot: stagedCandidateRoot });
+    const stageFn = stageExpected ?? recomputeStagedExpected;
+    stageFn({
       engine,
-      liveRoot,
-      timeoutSec,
-      evalSpawnSync,
-      testFiles,
-      vitestEntry,
-      verifyArchive,
-      mode: verifyRollback,
-    });
-    const resolvedRollbackCompatible =
-      rollbackCheck.rollbackCompatible === true || rollbackCheck.rollbackCompatible === false
-        ? rollbackCheck.rollbackCompatible
-        : (verdict.rollbackCompatible ?? 'unknown');
-
-    const firstMeta = readScenarioMeta(join(liveRoot, engine, scenarios[0]));
-    const resolvedRevision = revision ?? verdict.revision ?? computeCodeRevision(engine);
-    const entry = {
-      engine,
-      version,
       scenarios,
-      evidenceSha256: liveSha,
-      recordedAt: pickRecordedAt(candidateMetas, new Date().toISOString()),
-      engineVersionSource: 'probe',
-      sanitizerPolicy: firstMeta?.sanitizerPolicy ?? 'unknown',
-      anomalies: verdict.anomalies ?? [],
-      revision: resolvedRevision,
-      rollbackCompatible: resolvedRollbackCompatible,
-      evidenceStatus: 'live',
-    };
-    const appended = appendLedger(entry, ledgerPath);
-    const archivedVersions = new Set(archived.map((item) => item.version));
-    let superseded = false;
-    const entries = appended.entries.map((item) => {
-      if (
-        item.engine === engine &&
-        item.version !== version &&
-        archivedVersions.has(item.version) &&
-        (item.evidenceStatus ?? 'live') === 'live' &&
-        item.scenarios.every((scenario) => promotedSet.has(scenario))
-      ) {
-        superseded = true;
-        return { ...item, evidenceStatus: 'superseded' };
-      }
-      return item;
+      stagedRoot: stagedCandidateRoot,
+      vitestEntry,
+      testFiles,
+      timeoutSec,
+      spawn: evalSpawnSync,
     });
-    const ledger = superseded ? writeLedger({ ...appended, entries }, ledgerPath) : appended;
-    if (testFailAfterStep === 'ledger') throw new Error('injected-tx-failure: after-ledger');
-
-    let certificationUpdated = false;
-    if (effectiveCertPath !== undefined) {
-      if (!existsSync(effectiveCertPath)) {
-        throw new Error(`认证清单文件不存在：${effectiveCertPath}`);
+    for (const s of scenarios) {
+      const stagedExpectedPath = evidencePath(stagedCandidateRoot, engine, s, 'expected.json');
+      if (!existsSync(stagedExpectedPath) || statSync(stagedExpectedPath).size === 0) {
+        throw new Error(`staging 期望重算完成后仍缺少 ${engine}/${s}/expected.json`);
       }
-      const liveProbeVersions = ledger.entries
-        .filter(
-          (item) =>
-            item.engine === engine &&
-            (item.evidenceStatus ?? 'live') === 'live' &&
-            item.engineVersionSource === 'probe',
-        )
-        .map((item) => item.version);
-      const nextVersions = liveProbeVersions.length > 0 ? liveProbeVersions : [version];
-      const nextCertText = updateCertificationManifestText(readFileSync(effectiveCertPath, 'utf8'), engine, nextVersions);
-      writeFileAtomic(effectiveCertPath, nextCertText);
-      certificationUpdated = true;
     }
-    if (testFailAfterStep === 'cert') throw new Error('injected-tx-failure: after-cert');
 
-    return {
-      entry,
-      ledger,
-      archived,
-      certificationUpdated,
-      rollbackCompatible: resolvedRollbackCompatible,
-      rollbackCheck,
-      manifestLine: `  ${engine}: ['${version}'],`,
-      nextSteps: certificationUpdated
-        ? ['npx vitest run test/engineCertification.snapshots.test.ts']
-        : ['把 manifestLine 同批写进 src/shared/engineCertification.ts', 'npx vitest run test/engineCertification.snapshots.test.ts'],
-    };
-  } catch (err) {
-    // 任一步失败，全量回滚：cert → ledger → live → archive。
-    try {
-      if (effectiveCertPath !== undefined) {
-        if (hadCert && prevCertRaw !== undefined) writeFileAtomic(effectiveCertPath, prevCertRaw);
+    const sha = evidenceSha256(engine, scenarios, stagedCandidateRoot);
+    if (typeof verdict.evidenceSha256 === 'string' && verdict.evidenceSha256 !== sha) {
+      throw new Error(`verdict.evidenceSha256 与候选证据不一致（verdict ${verdict.evidenceSha256}，现场 ${sha}）`);
+    }
+
+    // 防跨版本部分覆盖撕裂旧 live 台账：若旧 live 条目跨多个场景且仅部分在本次被覆盖，拒绝。
+    const promotedSet = new Set(scenarios);
+    if (existsSync(ledgerPath)) {
+      const curLedger = readLedger(ledgerPath);
+      for (const item of curLedger.entries) {
+        if (item.engine !== engine || item.version === version) continue;
+        if ((item.evidenceStatus ?? 'live') !== 'live') continue;
+        const hitAny = item.scenarios.some((s) => promotedSet.has(s));
+        const hitAll = item.scenarios.every((s) => promotedSet.has(s));
+        if (hitAny && !hitAll) {
+          const missing = item.scenarios.filter((s) => !promotedSet.has(s));
+          throw new Error(
+            `部分场景跨版本晋级会撕裂 ${engine}@${item.version} 的 live 台账（缺场景：${missing.join(', ')}）`,
+          );
+        }
       }
-      if (hadLedger && prevLedgerRaw !== undefined) writeFileAtomic(ledgerPath, prevLedgerRaw);
-      else if (existsSync(ledgerPath)) rmSync(ledgerPath, { force: true });
+    }
 
-      for (const item of liveTouched) {
-        rmSync(item.liveDir, { recursive: true, force: true });
-        if (item.existed) {
-          const backupLive = join(liveBackupDir, item.scenario);
-          if (existsSync(backupLive)) {
-            mkdirSync(dirname(item.liveDir), { recursive: true });
-            cpSync(backupLive, item.liveDir, { recursive: true });
+    const effectiveCertPath =
+      certificationPath === null
+        ? undefined
+        : (certificationPath ??
+          (resolve(liveRoot) === resolve(DEFAULT_SNAPSHOTS_ROOT) && resolve(ledgerPath) === resolve(LEDGER_PATH)
+            ? DEFAULT_CERTIFICATION_PATH
+            : undefined));
+
+    const archive = archiveRoot ?? join(liveRoot, '_archive');
+    txBackup = mkdtempSync(join(tmpdir(), 'cs-promote-tx-'));
+    const liveBackupDir = join(txBackup, 'live');
+    const archiveBackupDir = join(txBackup, 'archive');
+    const hadLedger = existsSync(ledgerPath);
+    const prevLedgerRaw = hadLedger ? readFileSync(ledgerPath, 'utf8') : undefined;
+    const hadCert = effectiveCertPath !== undefined && existsSync(effectiveCertPath);
+    const prevCertRaw = hadCert ? readFileSync(effectiveCertPath, 'utf8') : undefined;
+    const liveTouched = [];
+    const archiveTouched = [];
+
+    try {
+      const archived = [];
+      for (const scenario of scenarios) {
+        const liveDir = join(liveRoot, engine, scenario);
+        const liveExists = existsSync(liveDir);
+        liveTouched.push({ scenario, liveDir, existed: liveExists });
+        if (!liveExists) continue;
+        const backupLive = join(liveBackupDir, scenario);
+        mkdirSync(dirname(backupLive), { recursive: true });
+        cpSync(liveDir, backupLive, { recursive: true });
+
+        const meta = readScenarioMeta(liveDir);
+        const oldVersion = meta?.engineVersion ?? 'unknown';
+        const target = join(archive, engine, oldVersion, scenario);
+        const archiveExisted = existsSync(target);
+        const backupArchive = join(archiveBackupDir, oldVersion, scenario);
+        if (archiveExisted) {
+          mkdirSync(dirname(backupArchive), { recursive: true });
+          cpSync(target, backupArchive, { recursive: true });
+        }
+        archiveTouched.push({ target, archiveExisted, backupArchive });
+        mkdirSync(dirname(target), { recursive: true });
+        rmSync(target, { recursive: true, force: true });
+        cpSync(liveDir, target, { recursive: true });
+        rmSync(liveDir, { recursive: true, force: true });
+        archived.push({ scenario, version: oldVersion, dir: target });
+      }
+
+      for (const scenario of scenarios) {
+        const target = join(liveRoot, engine, scenario);
+        mkdirSync(dirname(target), { recursive: true });
+        rmSync(target, { recursive: true, force: true });
+        cpSync(join(stagedCandidateRoot, engine, scenario), target, { recursive: true });
+      }
+
+      const liveSha = evidenceSha256(engine, scenarios, liveRoot);
+      if (liveSha !== sha) throw new Error('晋级后重算 sha 与候选不一致（写盘过程被篡改）');
+      if (testFailAfterStep === 'live') throw new Error('injected-tx-failure: after-live');
+
+      const rollbackCheck = verifyArchiveRollbackCompatibility({
+        archiveRoot: archive,
+        engine,
+        liveRoot,
+        timeoutSec,
+        evalSpawnSync,
+        testFiles,
+        vitestEntry,
+        verifyArchive,
+        mode: verifyRollback,
+      });
+      const resolvedRollbackCompatible =
+        rollbackCheck.rollbackCompatible === true || rollbackCheck.rollbackCompatible === false
+          ? rollbackCheck.rollbackCompatible
+          : (verdict.rollbackCompatible ?? 'unknown');
+
+      const firstMeta = readScenarioMeta(join(liveRoot, engine, scenarios[0]));
+      const resolvedRevision = revision ?? verdict.revision ?? computeCodeRevision(engine);
+      const baseAnomalies = Array.isArray(verdict.anomalies) ? [...verdict.anomalies] : [];
+      const reviewReason = typeof verdict.reviewReason === 'string' ? verdict.reviewReason.trim() : '';
+      if (reviewReason.length > 0 && !baseAnomalies.some((a) => a.includes(reviewReason))) {
+        baseAnomalies.push(`accepted-review: ${reviewReason}`);
+      }
+      const entry = {
+        engine,
+        version,
+        scenarios,
+        evidenceSha256: liveSha,
+        recordedAt,
+        engineVersionSource: 'probe',
+        sanitizerPolicy: firstMeta?.sanitizerPolicy ?? 'unknown',
+        anomalies: baseAnomalies,
+        revision: resolvedRevision,
+        rollbackCompatible: resolvedRollbackCompatible,
+        evidenceStatus: 'live',
+      };
+      const appended = appendLedger(entry, ledgerPath);
+      const archivedVersions = new Set(archived.map((item) => item.version));
+      let superseded = false;
+      const entries = appended.entries.map((item) => {
+        if (
+          item.engine === engine &&
+          item.version !== version &&
+          archivedVersions.has(item.version) &&
+          (item.evidenceStatus ?? 'live') === 'live' &&
+          item.scenarios.every((scenario) => promotedSet.has(scenario))
+        ) {
+          superseded = true;
+          return { ...item, evidenceStatus: 'superseded' };
+        }
+        return item;
+      });
+      const ledger = superseded ? writeLedger({ ...appended, entries }, ledgerPath) : appended;
+      if (testFailAfterStep === 'ledger') throw new Error('injected-tx-failure: after-ledger');
+
+      let certificationUpdated = false;
+      if (effectiveCertPath !== undefined) {
+        if (!existsSync(effectiveCertPath)) {
+          throw new Error(`认证清单文件不存在：${effectiveCertPath}`);
+        }
+        const liveProbeVersions = ledger.entries
+          .filter(
+            (item) =>
+              item.engine === engine &&
+              (item.evidenceStatus ?? 'live') === 'live' &&
+              item.engineVersionSource === 'probe',
+          )
+          .map((item) => item.version);
+        const nextVersions = liveProbeVersions.length > 0 ? liveProbeVersions : [version];
+        const nextCertText = updateCertificationManifestText(readFileSync(effectiveCertPath, 'utf8'), engine, nextVersions);
+        writeFileAtomic(effectiveCertPath, nextCertText);
+        certificationUpdated = true;
+      }
+      if (testFailAfterStep === 'cert') throw new Error('injected-tx-failure: after-cert');
+
+      return {
+        entry,
+        ledger,
+        archived,
+        certificationUpdated,
+        rollbackCompatible: resolvedRollbackCompatible,
+        rollbackCheck,
+        manifestLine: `  ${engine}: ['${version}'],`,
+        nextSteps: certificationUpdated
+          ? ['npx vitest run test/engineCertification.snapshots.test.ts']
+          : ['把 manifestLine 同批写进 src/shared/engineCertification.ts', 'npx vitest run test/engineCertification.snapshots.test.ts'],
+      };
+    } catch (err) {
+      // 任一步失败，全量回滚：cert → ledger → live → archive。
+      try {
+        if (effectiveCertPath !== undefined) {
+          if (hadCert && prevCertRaw !== undefined) writeFileAtomic(effectiveCertPath, prevCertRaw);
+        }
+        if (hadLedger && prevLedgerRaw !== undefined) writeFileAtomic(ledgerPath, prevLedgerRaw);
+        else if (existsSync(ledgerPath)) rmSync(ledgerPath, { force: true });
+
+        for (const item of liveTouched) {
+          rmSync(item.liveDir, { recursive: true, force: true });
+          if (item.existed) {
+            const backupLive = join(liveBackupDir, item.scenario);
+            if (existsSync(backupLive)) {
+              mkdirSync(dirname(item.liveDir), { recursive: true });
+              cpSync(backupLive, item.liveDir, { recursive: true });
+            }
           }
         }
-      }
-      for (const item of archiveTouched) {
-        rmSync(item.target, { recursive: true, force: true });
-        if (item.archiveExisted && existsSync(item.backupArchive)) {
-          mkdirSync(dirname(item.target), { recursive: true });
-          cpSync(item.backupArchive, item.target, { recursive: true });
+        for (const item of archiveTouched) {
+          rmSync(item.target, { recursive: true, force: true });
+          if (item.archiveExisted && existsSync(item.backupArchive)) {
+            mkdirSync(dirname(item.target), { recursive: true });
+            cpSync(item.backupArchive, item.target, { recursive: true });
+          }
         }
+      } catch {
+        /* 保底吞掉回滚二次异常以保留主错 */
       }
-    } catch {
-      /* 保底吞掉回滚二次异常以保留主错 */
+      throw err;
     }
-    throw err;
   } finally {
-    rmSync(txBackup, { recursive: true, force: true });
+    if (txBackup !== undefined) rmSync(txBackup, { recursive: true, force: true });
+    rmSync(stagedCandidateRoot, { recursive: true, force: true });
   }
 }
 
@@ -961,7 +1081,20 @@ export function generateLedgerFromFixtures(root = DEFAULT_SNAPSHOTS_ROOT) {
 
 // ------------------------------------------------------------------ selftest
 
-function writeFixture(root, engine, scenario, { version, provenance, source, recordedAt, expected = '{"ok":true}\n' }) {
+function writeFixture(
+  root,
+  engine,
+  scenario,
+  {
+    version,
+    provenance,
+    source,
+    recordedAt = '2026-11-12T00:00:00.000Z',
+    modelId,
+    configProfile,
+    expected = '{"ok":true}\n',
+  },
+) {
   const dir = join(root, engine, scenario);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'wire.jsonl'), `{"frame":"${scenario}"}\n`);
@@ -976,13 +1109,42 @@ function writeFixture(root, engine, scenario, { version, provenance, source, rec
         protocolGen: 'demo.v1',
         source,
         normalizer: 'demo',
-        ...(recordedAt === undefined ? {} : { recordedAt }),
+        ...(recordedAt === null || recordedAt === undefined ? {} : { recordedAt }),
+        ...(modelId === undefined ? {} : { modelId }),
+        ...(configProfile === undefined ? {} : { configProfile }),
       },
       null,
       2,
     )}\n`,
   );
   return dir;
+}
+
+function makeEvalForSelftest(root, engine, scenarios, overrides = {}) {
+  const metas = scenarios.map((s) => readScenarioMeta(join(root, engine, s)));
+  const versions = [...new Set(metas.map((m) => m?.engineVersion).filter(Boolean))].sort();
+  const sources = [...new Set(metas.map((m) => m?.engineVersionSource).filter(Boolean))].sort();
+  const models = [...new Set(metas.map((m) => m?.modelId).filter(Boolean))].sort();
+  const configs = [...new Set(metas.map((m) => (typeof m?.configProfile === 'string' ? m.configProfile : '')))].sort();
+  const sorted = [...scenarios].sort();
+  return {
+    verdict: 'PASS',
+    candidateMeta: {
+      engineVersions: versions,
+      engineVersionSources: sources,
+      modelIds: models,
+      configProfiles: configs,
+      scenarios: sorted,
+      wireSha256: candidateInputSha256(engine, sorted, root),
+      ...(overrides.candidateMeta ?? {}),
+    },
+    scenarios: sorted.map((s) => ({
+      scenario: s,
+      drive: 'ok',
+      structural: { skipped: false, verdict: 'CLEAN' },
+    })),
+    ...overrides,
+  };
 }
 
 export function runSelftest() {
@@ -995,10 +1157,21 @@ export function runSelftest() {
     const liveRoot = join(temp, 'live');
     const archiveRoot = join(temp, 'archive');
     const ledgerPath = join(temp, 'ledger.json');
+    const stageStub = ({ engine: stEngine, scenarios: stScenarios, stagedRoot }) => {
+      for (const s of stScenarios) {
+        writeFileSync(join(stagedRoot, stEngine, s, 'expected.json'), '{"ok":true}\n');
+      }
+      return { stagedRoot, scenarios: stScenarios.map((s) => ({ scenario: s, passed: 1 })) };
+    };
 
     // 已有 live：旧版本证据必须先归档，再写新 live，旧台账同时失效。
     writeFixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
-    writeFixture(candidateRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(candidateRoot, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      expected: '{"stale":true}\n',
+    });
     writeLedger({ version: 1, entries: [{
       engine: 'demo',
       version: '1.0.0',
@@ -1008,21 +1181,27 @@ export function runSelftest() {
       evidenceStatus: 'live',
     }] }, ledgerPath);
 
-    const sha = evidenceSha256('demo', ['turn'], candidateRoot);
-    assert(sha !== evidenceSha256('demo', ['turn'], liveRoot), '候选与 live 的 sha 不应相同');
-
     const promoted = promote({
       candidateRoot,
       liveRoot,
       archiveRoot,
       engine: 'demo',
-      verdict: { blocking: [], evidenceSha256: sha, engineVersionSource: 'probe' },
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(candidateRoot, 'demo', ['turn']),
+      },
+      stageExpected: stageStub,
       ledgerPath,
     });
     assert(promoted.archived.length === 1, '旧 live 必须被归档');
     assert(
       readFileSync(join(liveRoot, 'demo', 'turn', 'snapshot.json'), 'utf8').includes('"2.0.0"'),
       '新 live 必须是候选版本',
+    );
+    assert(
+      readFileSync(join(liveRoot, 'demo', 'turn', 'expected.json'), 'utf8') === '{"ok":true}\n',
+      'promote 必须忽略候选预置 expected.json，使用 staging 重算结果',
     );
     const archived = listArchivedEvidence(archiveRoot);
     assert(archived.length === 1 && archived[0].version === '1.0.0', '归档枚举必须能看到旧版本');
@@ -1036,12 +1215,85 @@ export function runSelftest() {
     appendLedger(ledgerBefore.entries.find((entry) => entry.evidenceStatus === 'live'), ledgerPath);
     assert(readLedger(ledgerPath).entries.length === 2, '相同条目重复 append 必须幂等');
 
+    // 负例 0：无 evaluation 必须被唯一写口拒绝（禁止 fail-open）。
+    let rejected = false;
+    try {
+      promote({
+        candidateRoot,
+        liveRoot,
+        archiveRoot,
+        engine: 'demo',
+        verdict: { blocking: [], engineVersionSource: 'probe' },
+        stageExpected: stageStub,
+        ledgerPath,
+      });
+    } catch {
+      rejected = true;
+    }
+    assert(rejected, '缺少 verdict.evaluation 时必须拒绝晋级');
+
+    // 负例 0b：evaluation=REVIEW 无审阅理由拒绝，候选缺失 recordedAt 拒绝。
+    rejected = false;
+    try {
+      promote({
+        candidateRoot,
+        liveRoot,
+        archiveRoot,
+        engine: 'demo',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: { ...makeEvalForSelftest(candidateRoot, 'demo', ['turn']), verdict: 'REVIEW' },
+        },
+        stageExpected: stageStub,
+        ledgerPath,
+      });
+    } catch {
+      rejected = true;
+    }
+    assert(rejected, 'REVIEW 缺少审阅理由必须拒绝晋级');
+
+    const noRecordedAtRoot = join(temp, 'no-recorded-at');
+    writeFixture(noRecordedAtRoot, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: null,
+    });
+    rejected = false;
+    try {
+      promote({
+        candidateRoot: noRecordedAtRoot,
+        liveRoot,
+        archiveRoot,
+        engine: 'demo',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: makeEvalForSelftest(noRecordedAtRoot, 'demo', ['turn']),
+        },
+        stageExpected: stageStub,
+        ledgerPath,
+      });
+    } catch {
+      rejected = true;
+    }
+    assert(rejected, '缺失真实 recordedAt 的候选必须被拒绝');
+
     // 负例 1：flag 来源拒绝。
     const flagRoot = join(temp, 'flag');
     writeFixture(flagRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'flag', source: 'recorded' });
-    let rejected = false;
+    rejected = false;
     try {
-      promote({ candidateRoot: flagRoot, liveRoot, archiveRoot, engine: 'demo', verdict: { blocking: [] }, ledgerPath });
+      promote({
+        candidateRoot: flagRoot,
+        liveRoot,
+        archiveRoot,
+        engine: 'demo',
+        verdict: { blocking: [], evaluation: makeEvalForSelftest(flagRoot, 'demo', ['turn']) },
+        stageExpected: stageStub,
+        ledgerPath,
+      });
     } catch {
       rejected = true;
     }
@@ -1050,7 +1302,15 @@ export function runSelftest() {
     // 负例 2：blocking 非空拒绝。
     rejected = false;
     try {
-      promote({ candidateRoot, liveRoot, archiveRoot, engine: 'demo', verdict: { blocking: ['x'] }, ledgerPath });
+      promote({
+        candidateRoot,
+        liveRoot,
+        archiveRoot,
+        engine: 'demo',
+        verdict: { blocking: ['x'], evaluation: makeEvalForSelftest(candidateRoot, 'demo', ['turn']) },
+        stageExpected: stageStub,
+        ledgerPath,
+      });
     } catch {
       rejected = true;
     }
@@ -1064,7 +1324,12 @@ export function runSelftest() {
         liveRoot,
         archiveRoot,
         engine: 'demo',
-        verdict: { blocking: [], evidenceSha256: '0'.repeat(64) },
+        verdict: {
+          blocking: [],
+          evidenceSha256: '0'.repeat(64),
+          evaluation: makeEvalForSelftest(candidateRoot, 'demo', ['turn']),
+        },
+        stageExpected: stageStub,
         ledgerPath,
       });
     } catch {
@@ -1076,6 +1341,18 @@ export function runSelftest() {
     const before = evidenceSha256('demo', ['turn'], candidateRoot);
     writeFileSync(join(candidateRoot, 'demo', 'turn', 'expected.json'), '{"ok":false}\n');
     assert(evidenceSha256('demo', ['turn'], candidateRoot) !== before, 'expected 被改后 sha 必须变化');
+
+    // computeCodeRevision 必须覆盖 scripts/engine-recorders/*（修改子模块指纹必须变化）。
+    const fakeRepo = join(temp, 'fake-repo');
+    mkdirSync(join(fakeRepo, 'src', 'main', 'engine', 'kimi'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'scripts', 'engine-recorders'), { recursive: true });
+    writeFileSync(join(fakeRepo, 'src', 'main', 'engine', 'kimi', 'index.ts'), 'export {};\n');
+    writeFileSync(join(fakeRepo, 'scripts', 'engine-wire-recorder.mjs'), '// entry\n');
+    writeFileSync(join(fakeRepo, 'scripts', 'engine-recorders', 'engines.mjs'), '// v1\n');
+    const rev1 = computeCodeRevision('kimi', fakeRepo);
+    writeFileSync(join(fakeRepo, 'scripts', 'engine-recorders', 'engines.mjs'), '// v2\n');
+    const rev2 = computeCodeRevision('kimi', fakeRepo);
+    assert(rev1.filesSha256 !== rev2.filesSha256, 'scripts/engine-recorders/* 变更必须刷新 computeCodeRevision');
 
     // 由夹具派生台账：保留真实 recordedAt（仅旧夹具无此字段时才 null），legacy 如实标 legacy-unknown。
     const fixtureRoot = join(temp, 'fixtures');
@@ -1091,13 +1368,19 @@ export function runSelftest() {
       source: 'recorded',
       recordedAt: '2026-11-11T12:00:00.000Z',
     });
-    writeFixture(fixtureRoot, 'other', 'c', { version: '9.9.9', provenance: 'probe', source: 'recorded' });
+    writeFixture(fixtureRoot, 'other', 'c', {
+      version: '9.9.9',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: null,
+    });
     const generated = generateLedgerFromFixtures(fixtureRoot);
     const demo = generated.entries.find((entry) => entry.engine === 'demo');
     assert(demo && demo.version === '1.0.0', '派生台账必须按版本分组');
     assert(demo.scenarios.join(',') === 'a,b', 'scenarios[] 必须覆盖该版本的全部场景');
     assert(demo.engineVersionSource === 'legacy-unknown', '缺来源字段的旧夹具必须标 legacy-unknown');
     assert(demo.recordedAt === '2026-11-11T12:00:00.000Z', '派生台账不得把已有 recordedAt 硬置 null');
+    assert(generated.entries.find((e) => e.engine === 'other')?.recordedAt === null, '旧夹具无 recordedAt 时如实保留 null');
 
     // 事务化 promote：同步更新 engineCertification.ts，并在中途失败时完整回滚 live/archive/ledger/cert。
     const txTemp = join(temp, 'tx');
@@ -1125,7 +1408,12 @@ export function runSelftest() {
         liveRoot: txLive,
         archiveRoot: txArch,
         engine: 'demo',
-        verdict: { blocking: [], engineVersionSource: 'probe' },
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: makeEvalForSelftest(txCand, 'demo', ['turn']),
+        },
+        stageExpected: stageStub,
         ledgerPath: txLedger,
         certificationPath: txCert,
         testFailAfterStep: 'cert',
@@ -1147,8 +1435,9 @@ export function runSelftest() {
       verdict: {
         blocking: [],
         engineVersionSource: 'probe',
-        evaluation: { verdict: 'PASS', scenarios: [{ scenario: 'turn', drive: 'ok', structural: { verdict: 'CLEAN' } }] },
+        evaluation: makeEvalForSelftest(txCand, 'demo', ['turn']),
       },
+      stageExpected: stageStub,
       ledgerPath: txLedger,
       certificationPath: txCert,
     });
@@ -1158,7 +1447,7 @@ export function runSelftest() {
     assert(txOk.entry.revision && 'filesSha256' in txOk.entry.revision, '晋级条目必须写入代码 revision');
     assert(txOk.rollbackCompatible === 'unknown', '未注册 replay 的 demo 引擎回滚兼容度不得伪造 true');
 
-    // 归档回滚兼容验证：注入 verifyArchive / evalSpawnSync，覆盖 true / false / CS_SNAPSHOT_ROOT eval 接线。
+    // 归档回滚兼容验证 + staging 走 evalSpawnSync 写 expected.json（不绕过 staging 重算）。
     const rbRoot = join(temp, 'rollback-tx');
     const rbLive = join(rbRoot, 'live');
     const rbCand = join(rbRoot, 'cand');
@@ -1173,27 +1462,40 @@ export function runSelftest() {
     writeFixture(rbLive, 'kimi', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
     writeFixture(rbCand, 'kimi', 'turn', { version: '2.0.0', provenance: 'probe', source: 'recorded' });
 
-    const seenEnvs = [];
+    const seenEvalEnvs = [];
+    const seenStageEnvs = [];
+    const rbSpawn = (_cmd, argv, opts) => {
+      const env = opts?.env;
+      if (env?.CS_SNAPSHOT === 'refresh' && env?.CS_SNAPSHOT_STAGE === '1' && env?.CS_SNAPSHOT_STAGE_ROOT) {
+        seenStageEnvs.push(env);
+        writeFileSync(join(env.CS_SNAPSHOT_STAGE_ROOT, 'kimi', 'turn', 'expected.json'), '{"staged":true}\n');
+      } else {
+        seenEvalEnvs.push(env);
+      }
+      const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+      if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+      return { status: 0, stdout: '', stderr: '' };
+    };
     const okPromote = promote({
       candidateRoot: rbCand,
       liveRoot: rbLive,
       archiveRoot: rbArch,
       engine: 'kimi',
-      verdict: { blocking: [], engineVersionSource: 'probe' },
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(rbCand, 'kimi', ['turn']),
+      },
       ledgerPath: rbLedger,
       testFiles: { kimi: rbTestFile },
       vitestEntry: rbVitest,
-      evalSpawnSync: (_cmd, argv, opts) => {
-        seenEnvs.push(opts?.env);
-        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
-        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
-        return { status: 0, stdout: '', stderr: '' };
-      },
+      evalSpawnSync: rbSpawn,
     });
+    assert(seenStageEnvs.length === 1, 'promote 必须先走隔离 staging 重算 expected.json');
     assert(okPromote.rollbackCompatible === true, '归档回放全部通过时 rollbackCompatible 必须为 true');
     assert(okPromote.entry.rollbackCompatible === true, '台账条目必须落盘 rollbackCompatible=true');
-    assert(seenEnvs.length === 1 && seenEnvs[0]?.CS_SNAPSHOT === 'eval', '归档验证必须传 CS_SNAPSHOT=eval');
-    assert(typeof seenEnvs[0]?.CS_SNAPSHOT_ROOT === 'string' && seenEnvs[0].CS_SNAPSHOT_ROOT.length > 0, '归档验证必须传 CS_SNAPSHOT_ROOT');
+    assert(seenEvalEnvs.length === 1 && seenEvalEnvs[0]?.CS_SNAPSHOT === 'eval', '归档验证必须传 CS_SNAPSHOT=eval');
+    assert(typeof seenEvalEnvs[0]?.CS_SNAPSHOT_ROOT === 'string' && seenEvalEnvs[0].CS_SNAPSHOT_ROOT.length > 0, '归档验证必须传 CS_SNAPSHOT_ROOT');
 
     // 负例：旧归档回放失败 → rollbackCompatible 必须为 false，不能被 verdict.rollbackCompatible=true 掩盖。
     writeFixture(rbCand, 'kimi', 'turn', { version: '3.0.0', provenance: 'probe', source: 'recorded' });
@@ -1202,7 +1504,13 @@ export function runSelftest() {
       liveRoot: rbLive,
       archiveRoot: rbArch,
       engine: 'kimi',
-      verdict: { blocking: [], engineVersionSource: 'probe', rollbackCompatible: true },
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        rollbackCompatible: true,
+        evaluation: makeEvalForSelftest(rbCand, 'kimi', ['turn']),
+      },
+      stageExpected: stageStub,
       ledgerPath: rbLedger,
       verifyArchive: ({ version }) =>
         version === '1.0.0'

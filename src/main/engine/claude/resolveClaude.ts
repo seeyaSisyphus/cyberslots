@@ -14,7 +14,7 @@
 
 import { spawnSync } from 'node:child_process';
 
-import { createCliVersionProbe } from '../cliVersionProbe';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { spawnProbe } from '../spawnProbe';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -265,8 +265,8 @@ const cliProbe = createCliVersionProbe<string | undefined>({
     };
   },
   timeoutMs: 10_000,
-  // 输出形如 `2.1.220 (Claude Code)` 或 `2.1.220-rc.1 (Claude Code)`（保留预发布尾巴）。
-  parse: (out) => out.trim().match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1],
+  // 输出形如 `2.1.220 (Claude Code)` 或 `2.1.220-rc.1 (Claude Code)`（强制首尾边界与四段保留）。
+  parse: (out) => parseCliSemverToken(out),
   // 自定义启动命令改变 → 旧缓存作废（否则设置改了也不生效）。
   cacheKey: (explicitEntry) => explicitEntry?.trim() ?? '',
 });

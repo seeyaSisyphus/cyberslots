@@ -8,6 +8,7 @@ import { parse as tomlParse } from 'smol-toml';
 import { spawnSync } from 'node:child_process';
 
 import { spawnProbe } from '../engine/spawnProbe';
+import { parseCliSemverToken } from '../engine/cliVersionProbe';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -67,9 +68,9 @@ function npmPkgVersion(...segments: string[]): string | undefined {
   return newestNpmPackage(segments.join('/'))?.version;
 }
 
-/** 从 `--version` 输出提取首个 semver（保留 `-rc.1` / `+build` 尾巴，与认证清单精确对齐）。 */
+/** 从 `--version` 输出提取完整语义化版本串（保留尾巴与第四段，强制边界以防 `2.5.2.1` 误命中 `2.5.2`）。 */
 export function parseCliSemver(stdout: string): string | undefined {
-  return stdout.trim().match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1];
+  return parseCliSemverToken(stdout);
 }
 
 function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {

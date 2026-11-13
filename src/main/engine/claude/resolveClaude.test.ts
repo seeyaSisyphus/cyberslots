@@ -198,6 +198,15 @@ describe('resolveClaudeCli — 安装形态（升级定位用）', () => {
     const rc251 = writeStubCli('v251rc', '2.1.251-beta.2+build.9 (Claude Code)');
     expect(readClaudeSnapshot(rc251).version).toBe('2.1.251-beta.2+build.9');
     expect(claudeSubagentModelOverridesAll(rc251)).toBe(false);
+
+    // 结尾边界防前缀截断：四段版本完整保留（不误截成三段认证版本），粘连字符拒识。
+    resetClaudeProbeCache();
+    const quad = writeStubCli('v220quad', '2.1.220.1 (Claude Code)');
+    expect(readClaudeSnapshot(quad).version).toBe('2.1.220.1');
+
+    resetClaudeProbeCache();
+    const badSuffix = writeStubCli('v220bad', '2.1.220a (Claude Code)');
+    expect(readClaudeSnapshot(badSuffix).version).toBeUndefined();
     resetClaudeProbeCache();
   });
 });

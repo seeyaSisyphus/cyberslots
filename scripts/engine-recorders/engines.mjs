@@ -52,6 +52,17 @@ function commandExistsIfPath(command, existsImpl) {
   return true;
 }
 
+const SEMVER_CORE = '(?:\\d+\\.\\d+\\.\\d+(?:\\.\\d+)*)';
+const SEMVER_TWO_OR_MORE = '(?:\\d+\\.\\d+(?:\\.\\d+)*)';
+const SEMVER_PRE_BUILD =
+  '(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?';
+const SEMVER_END = '(?![0-9A-Za-z_-]|\\.[0-9A-Za-z_-])';
+const CLI_SEMVER_RE = new RegExp(`(?<![0-9A-Za-z.])(?:v(?=\\d))?(${SEMVER_CORE}${SEMVER_PRE_BUILD})${SEMVER_END}`);
+const CLI_SEMVER_ANCHORED_RE = new RegExp(`^v?(${SEMVER_CORE}${SEMVER_PRE_BUILD})${SEMVER_END}`);
+const CODEX_SEMVER_RE = new RegExp(`codex-cli\\s+v?(${SEMVER_CORE}${SEMVER_PRE_BUILD})${SEMVER_END}`);
+const OPENCODE_SEMVER_RE = new RegExp(`(?<![0-9A-Za-z.])(?:v(?=\\d))?(${SEMVER_TWO_OR_MORE}${SEMVER_PRE_BUILD})${SEMVER_END}`);
+const ANTIGRAVITY_SEMVER_RE = new RegExp(`^v?(${SEMVER_CORE}${SEMVER_PRE_BUILD})${SEMVER_END}$`);
+
 const ENGINE_VERSION_PROBES = {
   async dsh(mod, { existsImpl }) {
     const snapshot = await mod.readDshSnapshotAsync({});
@@ -97,18 +108,18 @@ const ENGINE_VERSION_PROBES = {
   },
   async claude(mod, deps) {
     const spec = mod.resolveClaudeCli(['--version']);
-    return probeCliSpec(spec, /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/, deps);
+    return probeCliSpec(spec, CLI_SEMVER_RE, deps);
   },
   async codex(mod, deps) {
     const spec = mod.resolveCodexCli(['--version']);
-    return probeCliSpec(spec, /codex-cli\s+(\S+)/, deps);
+    return probeCliSpec(spec, CODEX_SEMVER_RE, deps);
   },
   async pi(_mod, deps) {
-    return probeCliSpec({ command: 'pi', args: ['--version'] }, /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/, deps);
+    return probeCliSpec({ command: 'pi', args: ['--version'] }, CLI_SEMVER_ANCHORED_RE, deps);
   },
   async opencode(mod, deps) {
     const spec = mod.resolveOpencodeCli(['--version']);
-    return probeCliSpec(spec, /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/, deps);
+    return probeCliSpec(spec, OPENCODE_SEMVER_RE, deps);
   },
   async qoder(mod) {
     const version = await mod.probeQoderVersion();
@@ -121,7 +132,7 @@ const ENGINE_VERSION_PROBES = {
   },
   async antigravity(mod, deps) {
     const spec = mod.resolveAntigravityCli(['--version']);
-    return probeCliSpec(spec, /^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/, deps);
+    return probeCliSpec(spec, ANTIGRAVITY_SEMVER_RE, deps);
   },
 };
 

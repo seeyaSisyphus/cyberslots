@@ -10,7 +10,7 @@
  * opencode-ai）→ PATH shim（shell 解析 opencode / opencode.cmd）。
  */
 
-import { createCliVersionProbe } from '../cliVersionProbe';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -123,8 +123,7 @@ export function opencodeInstalled(): boolean {
  *（`isOpencodeV2` 的 `^v?(\d+)\.` 与 UI 展示都按裸版本号消费）。
  */
 export function parseOpencodeVersion(out: string): string | undefined {
-  const m = out.trim().match(/(\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?)/);
-  return m?.[1];
+  return parseCliSemverToken(out, { allowTwoPart: true });
 }
 
 const cliProbe = createCliVersionProbe<void>({

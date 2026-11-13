@@ -11,7 +11,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 
-import { createCliVersionProbe } from '../cliVersionProbe';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -102,8 +102,8 @@ export function ompSpawnEnv(): NodeJS.ProcessEnv {
 const cliProbe = createCliVersionProbe<string | undefined>({
   resolve: (explicitPath) => resolveOmpCli(['--version'], explicitPath),
   timeoutMs: 8_000,
-  // 输出形如 `omp/17.1.8`（probe-omp-findings §1）。
-  parse: (out) => out.trim().match(/omp\/(\S+)/)?.[1],
+  // 输出形如 `omp/17.1.8`（probe-omp-findings §1），强制完整段边界防四段前缀截断。
+  parse: (out) => parseCliSemverToken(out, { prefix: 'omp\\/' }),
   // 入参 = 设置里的自定义 CLI 路径：变化即作废旧缓存（迁移前漏了这条 ——
   // 改了路径版本读数不动，以版本为闸的能力门跟着错）。
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',

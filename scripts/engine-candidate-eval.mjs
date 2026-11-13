@@ -29,6 +29,7 @@
  * （含 INCONCLUSIVE：证据不完整不得当绿）；2 = 参数/环境错误。
  */
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -234,6 +235,23 @@ export function resolveVitest(entry = join(ROOT, 'node_modules', 'vitest', 'vite
     throw new Error(`缺少 vitest 入口：${resolved}（请先安装依赖）`);
   }
   return resolved;
+}
+
+/** 候选输入哈希（只覆 wire.jsonl + snapshot.json，用于评估与晋级之间的防篡改绑定）。 */
+export function candidateInputSha256(engine, scenarios, root) {
+  const hash = createHash('sha256');
+  hash.update(String(engine));
+  hash.update('\u0000');
+  for (const scenario of [...scenarios].sort()) {
+    hash.update(scenario);
+    hash.update('\u0000');
+    const dir = join(root, engine, scenario);
+    hash.update(readFileSync(join(dir, 'wire.jsonl')));
+    hash.update('\u0000');
+    hash.update(readFileSync(join(dir, 'snapshot.json')));
+    hash.update('\u0000');
+  }
+  return hash.digest('hex');
 }
 
 /** 把候选场景的 wire/snapshot 复制进临时根（expected 一律不复制）。 */
@@ -458,11 +476,13 @@ export function recomputeStagedExpected({
   }
 }
 
-/** 总判定：驱动失败/结构破坏（含证据不完整）→ BLOCKED；仅值差异 → REVIEW；否则 PASS。 */
+/** 总判定：驱动失败/结构破坏/基线缺失（证据不完整）→ BLOCKED；仅值差异 → REVIEW；否则 PASS。 */
 export function aggregateVerdict(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return 'BLOCKED';
   if (rows.some((row) => row.drive !== 'ok')) return 'BLOCKED';
   const structures = rows.map((row) => row.structural).filter(Boolean);
-  if (structures.some((item) => item.error !== undefined)) return 'BLOCKED';
+  if (structures.length !== rows.length) return 'BLOCKED';
+  if (structures.some((item) => item.error !== undefined || item.skipped === true)) return 'BLOCKED';
   if (structures.some((item) => item.verdict === 'BLOCKING' || item.verdict === 'INCONCLUSIVE')) {
     return 'BLOCKED';
   }
@@ -552,16 +572,21 @@ export function evaluateCandidate(args, io = {}) {
     const versions = new Set();
     const sources = new Set();
     const models = new Set();
+    const configProfiles = new Set();
     for (const scenario of scenarios) {
       const meta = readJsonFile(join(root, engine, scenario, 'snapshot.json'));
       if (typeof meta?.engineVersion === 'string') versions.add(meta.engineVersion);
       if (typeof meta?.engineVersionSource === 'string') sources.add(meta.engineVersionSource);
       if (typeof meta?.modelId === 'string') models.add(meta.modelId);
+      configProfiles.add(typeof meta?.configProfile === 'string' ? meta.configProfile : '');
     }
     return {
       engineVersions: [...versions].sort(),
       engineVersionSources: [...sources].sort(),
       modelIds: [...models].sort(),
+      configProfiles: [...configProfiles].sort(),
+      scenarios: [...scenarios].sort(),
+      wireSha256: candidateInputSha256(engine, scenarios, root),
     };
   })();
 
@@ -586,9 +611,11 @@ export function evaluateCandidate(args, io = {}) {
       structuralBlocking: rows.some(
         (row) =>
           row.structural?.error !== undefined ||
+          row.structural?.skipped === true ||
           row.structural?.verdict === 'BLOCKING' ||
           row.structural?.verdict === 'INCONCLUSIVE',
       ),
+      missingBaseline: rows.some((row) => row.structural?.skipped === true),
     },
     scenarios: rows,
     // 覆盖盘面（引擎 × 场景总表汇总）：候选评估只回答「这次候选跑得怎么样」，
@@ -646,7 +673,7 @@ export function formatMarkdown(report) {
       lines.push('', `## ${row.scenario} 结构对比失败`, '', '```', row.structural.error, '```');
     }
     if (row.structural?.skipped === true) {
-      lines.push('', `> ${row.scenario}：${row.structural.reason}（结构层跳过，不影响驱动判定）`);
+      lines.push('', `> ${row.scenario}：${row.structural.reason}（基线缺失，证据不完整，总判定阻断为 BLOCKED）`);
     }
   }
   lines.push(
@@ -763,6 +790,14 @@ export function runSelftest() {
       { baselineRoot: baseline, log: () => {} },
     );
     assert(blocked.overall.structuralBlocking === true, '结构新增必须计入 blocking');
+
+    // 4b) 基线缺失时不得出 PASS（必须 BLOCKED / INCONCLUSIVE）。
+    const missingBaseReport = evaluateCandidate(
+      { engine: 'kimi', from: good, out: join(temp, 'out-nobase'), dryRun: true, timeoutSec: 1 },
+      { baselineRoot: join(temp, 'empty-baseline'), log: () => {} },
+    );
+    assert(missingBaseReport.verdict === 'BLOCKED', '基线缺失时总判定必须为 BLOCKED（不能假绿 PASS）');
+    assert(missingBaseReport.overall.missingBaseline === true, '基线缺失时 missingBaseline 必须为 true');
 
     // 5) --testNamePattern 锚定边界：question 不得误匹配 question-multi，shell 不得误匹配 shell-error。
     const qPattern = new RegExp(scenarioTestPattern('question'));

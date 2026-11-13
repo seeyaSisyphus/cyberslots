@@ -35,6 +35,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DIFF_NOISE_LABELS,
+  candidateInputSha256,
   diffOptionsFor,
   evaluateCandidate,
   recomputeStagedExpected,
@@ -210,6 +211,7 @@ export function parseArgs(argv) {
     write: false,
     status: false,
     acceptStructuralChange: undefined,
+    acceptReview: undefined,
     json: false,
     failOnVerdict: false,
     selftest: false,
@@ -257,6 +259,12 @@ export function parseArgs(argv) {
         throw new Error('--accept-structural-change 缺少理由：可以接受结构变化，但必须写明看了什么、为什么可接受');
       }
       args.acceptStructuralChange = value.trim();
+    } else if (flag === '--accept-review') {
+      const value = argv[++i];
+      if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+        throw new Error('--accept-review 缺少理由：接受 REVIEW 评估时必须写明审阅依据');
+      }
+      args.acceptReview = value.trim();
     }
     else if (flag === '--write') args.write = true;
     else if (flag === '--json') args.json = true;
@@ -319,6 +327,9 @@ export function parseArgs(argv) {
   if (args.write && !args.promote) throw new Error('--write 只能与 --promote 一起使用');
   if (args.acceptStructuralChange !== undefined && !args.promote) {
     throw new Error('--accept-structural-change 只能与 --promote 一起使用（它记录晋级时对结构变化的审阅理由）');
+  }
+  if (args.acceptReview !== undefined && !args.promote) {
+    throw new Error('--accept-review 只能与 --promote 一起使用（它记录晋级时对 REVIEW 评估的审阅理由）');
   }
   // 显式 --engine-version 会把 recorder 的 engineVersionSource 记成 flag；
   // flag 不是现场探测证据，绝不能晋级。录制前就拒绝，避免白烧 token。
@@ -524,13 +535,14 @@ export function isInconclusive(varianceStructural, baselineStructural) {
   return varianceStructural >= baselineStructural;
 }
 
-/** 把 doctor 的 `<out>/<scenario>` 布局装配成 promote/eval 需要的 `<root>/<engine>/<scenario>`。 */
+/** 把 doctor 的 `<out>/<scenario>` 布局装配成 promote/eval 需要的 `<root>/<engine>/<scenario>`。
+ *  只复制 {wire.jsonl, snapshot.json}，绝不携带候选根里可能残留的旧/伪 expected.json。 */
 function stageRecordings(outDir, engine, scenarios, targetRoot) {
   for (const scenario of scenarios) {
     const source = join(outDir, scenario);
     const target = join(targetRoot, engine, scenario);
     mkdirSync(target, { recursive: true });
-    for (const file of ['wire.jsonl', 'snapshot.json', 'expected.json']) {
+    for (const file of ['wire.jsonl', 'snapshot.json']) {
       if (existsSync(join(source, file))) cpSync(join(source, file), join(target, file));
     }
   }
@@ -597,10 +609,18 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
   }
 }
 
+function sameSortedSet(actual, expected) {
+  return (
+    Array.isArray(actual) &&
+    actual.length === expected.length &&
+    actual.every((item, index) => item === expected[index])
+  );
+}
+
 /**
- * 强校验：晋级必须绑定通过的语义评估，且覆盖全部分场景、型号/版本一致、无未解释失败。
+ * 强校验：晋级必须绑定通过的语义评估，且覆盖全部分场景、型号/版本/probe/配置/wire sha 一致、无未解释失败。
  */
-function assertPromoteEvaluationGate({ report, scenarios, args, writeMode }) {
+function assertPromoteEvaluationGate({ report, outDir, engine, scenarios, args, writeMode }) {
   const evaluation = report.evaluation;
   if (evaluation === undefined) {
     throw new Error('--promote 缺少语义评估结果（evaluation）：禁止绕过语义评估直接晋级');
@@ -608,6 +628,14 @@ function assertPromoteEvaluationGate({ report, scenarios, args, writeMode }) {
   if (evaluation.verdict !== 'PASS' && evaluation.verdict !== 'REVIEW') {
     const detail = evaluation.error ?? evaluation.note ?? String(evaluation.verdict);
     throw new Error(`语义评估未通过（verdict=${String(evaluation.verdict)}）：${detail}`);
+  }
+  if (evaluation.verdict === 'REVIEW') {
+    const reason = (args.acceptReview ?? args.acceptStructuralChange ?? '').trim();
+    if (!reason) {
+      throw new Error(
+        '语义评估为 REVIEW：禁止无审阅理由直接晋级；请人工核对差异后加 --accept-review "<审阅依据>"',
+      );
+    }
   }
   if (writeMode && evaluation.dryRun === true) {
     throw new Error('--promote --write 拒绝 dry-run 语义评估：必须跑真实 vitest eval');
@@ -629,27 +657,71 @@ function assertPromoteEvaluationGate({ report, scenarios, args, writeMode }) {
       throw new Error(`语义评估场景 ${item.scenario} 存在未解决错误：${String(row.error)}`);
     }
     const sv = row.structural?.verdict;
-    if (row.structural?.error !== undefined || sv === 'BLOCKING' || sv === 'INCONCLUSIVE') {
-      throw new Error(`语义评估场景 ${item.scenario} 结构判定阻断（${String(sv ?? row.structural?.error)}）`);
+    if (
+      row.structural?.skipped === true ||
+      row.structural?.error !== undefined ||
+      sv === 'BLOCKING' ||
+      sv === 'INCONCLUSIVE'
+    ) {
+      throw new Error(
+        `语义评估场景 ${item.scenario} 结构判定阻断（${String(sv ?? row.structural?.reason ?? row.structural?.error)}）`,
+      );
     }
   }
-  const versions = [...new Set(scenarios.map((s) => s.engineVersion).filter(Boolean))];
-  const evalVersions = evaluation.candidateMeta?.engineVersions;
-  if (Array.isArray(evalVersions) && (evalVersions.length !== 1 || evalVersions[0] !== versions[0])) {
+  const meta = evaluation.candidateMeta;
+  if (meta === undefined || meta === null || typeof meta !== 'object' || Array.isArray(meta)) {
+    throw new Error('语义评估缺少 candidateMeta，无法证明评估结果绑定到本次候选证据');
+  }
+  const recordedMetas = scenarios.map((item) => ({
+    scenario: item.scenario,
+    snapshot: readJson(join(item.output, 'snapshot.json')),
+  }));
+  const versions = [...new Set(recordedMetas.map((m) => m.snapshot?.engineVersion).filter(Boolean))].sort();
+  if (versions.length !== 1 || !sameSortedSet(meta.engineVersions, versions)) {
     throw new Error(
-      `语义评估版本 (${evalVersions.join(',')}) 与待晋级录制版本 (${versions.join(',')}) 不一致`,
+      `语义评估版本 (${Array.isArray(meta.engineVersions) ? meta.engineVersions.join(',') : String(meta.engineVersions)}) 与待晋级录制版本 (${versions.join(',')}) 不一致`,
     );
   }
-  const candidateModels = [...new Set(scenarios.map((s) => s.probeModelId).filter(Boolean))].sort();
-  const evalModels = evaluation.candidateMeta?.modelIds;
-  if (
-    Array.isArray(evalModels) &&
-    candidateModels.length > 0 &&
-    args.modelId !== undefined &&
-    evalModels.length > 0 &&
-    !evalModels.includes(args.modelId)
-  ) {
-    throw new Error(`语义评估模型 (${evalModels.join(',')}) 与指定的 --model-id (${args.modelId}) 不一致`);
+  const sources = [...new Set(recordedMetas.map((m) => m.snapshot?.engineVersionSource).filter(Boolean))].sort();
+  if (!sameSortedSet(meta.engineVersionSources, ['probe']) || !sameSortedSet(sources, ['probe'])) {
+    throw new Error(
+      `语义评估版本来源 (${Array.isArray(meta.engineVersionSources) ? meta.engineVersionSources.join(',') : String(meta.engineVersionSources)}) 必须全为 probe`,
+    );
+  }
+  const candidateModels = [...new Set(recordedMetas.map((m) => m.snapshot?.modelId).filter(Boolean))].sort();
+  if (!sameSortedSet(meta.modelIds, candidateModels)) {
+    throw new Error(
+      `语义评估模型 (${Array.isArray(meta.modelIds) ? meta.modelIds.join(',') : String(meta.modelIds)}) 与候选录制模型 (${candidateModels.join(',')}) 不一致`,
+    );
+  }
+  if (args.modelId !== undefined && !meta.modelIds.includes(args.modelId)) {
+    throw new Error(`语义评估模型 (${meta.modelIds.join(',')}) 与指定的 --model-id (${args.modelId}) 不一致`);
+  }
+  const candidateConfigs = [
+    ...new Set(recordedMetas.map((m) => (typeof m.snapshot?.configProfile === 'string' ? m.snapshot.configProfile : ''))),
+  ].sort();
+  if (!sameSortedSet(meta.configProfiles, candidateConfigs)) {
+    throw new Error(
+      `语义评估配置指纹 (${Array.isArray(meta.configProfiles) ? meta.configProfiles.join(',') : String(meta.configProfiles)}) 与候选录制配置 (${candidateConfigs.join(',')}) 不一致`,
+    );
+  }
+  const sortedNames = scenarios.map((s) => s.scenario).sort();
+  if (!sameSortedSet(meta.scenarios, sortedNames)) {
+    throw new Error(
+      `语义评估场景集 (${Array.isArray(meta.scenarios) ? meta.scenarios.join(',') : String(meta.scenarios)}) 与待晋级场景 (${sortedNames.join(',')}) 不一致`,
+    );
+  }
+  const verifyRoot = mkdtempSync(join(tmpdir(), 'cs-doctor-eval-bind-'));
+  try {
+    stageRecordings(outDir, engine, sortedNames, verifyRoot);
+    const expectedWireSha = candidateInputSha256(engine, sortedNames, verifyRoot);
+    if (typeof meta.wireSha256 !== 'string' || meta.wireSha256 !== expectedWireSha) {
+      throw new Error(
+        `语义评估 wireSha256 (${String(meta.wireSha256)}) 与本次候选录制输入哈希 (${expectedWireSha}) 不一致`,
+      );
+    }
+  } finally {
+    rmSync(verifyRoot, { recursive: true, force: true });
   }
 }
 
@@ -758,7 +830,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
 
     if (args.write !== true) {
       const missing = ['expected.json'].filter((file) =>
-        recorded.some((item) => !existsSync(join(item.output, file))),
+        names.some((scenario) => !existsSync(join(viewRoot, engine, scenario, file))),
       );
       const sha = missing.length === 0 ? (io.evidenceSha256 ?? evidenceSha256)(engine, names, viewRoot) : undefined;
       return {
@@ -801,26 +873,22 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       );
     }
 
-    // staging 独立重算 expected.json（若候选尚缺 expected.json）：永不碰基线根，重算失败即阻断晋级。
-    let stagedExpected = false;
-    const missingExpected = names.filter((s) => !existsSync(join(viewRoot, engine, s, 'expected.json')));
-    if (missingExpected.length > 0) {
-      const stageFn = io.stageExpected ?? recomputeStagedExpected;
-      stageFn({
-        engine,
-        scenarios: names,
-        stagedRoot: viewRoot,
-        testFiles: io.testFiles,
-        timeoutSec: args.timeoutSec,
-        spawn: io.evalSpawnSync,
-      });
-      for (const s of names) {
-        if (!existsSync(join(viewRoot, engine, s, 'expected.json'))) {
-          throw new Error(`staging 期望重算完成后仍缺少 ${engine}/${s}/expected.json`);
-        }
+    // 始终从候选 wire 在隔离 staging 重算 expected.json（忽略候选目录可能残留的任何 expected.json）。
+    const stageFn = io.stageExpected ?? recomputeStagedExpected;
+    stageFn({
+      engine,
+      scenarios: names,
+      stagedRoot: viewRoot,
+      testFiles: io.testFiles,
+      timeoutSec: args.timeoutSec,
+      spawn: io.evalSpawnSync,
+    });
+    for (const s of names) {
+      if (!existsSync(join(viewRoot, engine, s, 'expected.json'))) {
+        throw new Error(`staging 期望重算完成后仍缺少 ${engine}/${s}/expected.json`);
       }
-      stagedExpected = true;
     }
+    const stagedExpected = true;
 
     const sha = (io.evidenceSha256 ?? evidenceSha256)(engine, names, viewRoot);
     const anomalyEntry =
@@ -829,6 +897,10 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         : structural.length > 0
           ? `accepted-structural-change: ${acceptReason} (${structural.map((item) => `${item.scenario}:${item.structural}`).join(', ')})`
           : `accepted-structural-change: ${acceptReason}`;
+    const reviewReason =
+      report.evaluation?.verdict === 'REVIEW'
+        ? (args.acceptReview ?? args.acceptStructuralChange)
+        : args.acceptReview;
     const promote = io.promote ?? promoteEvidence;
     const result = promote({
       candidateRoot: viewRoot,
@@ -839,9 +911,11 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         evidenceSha256: sha,
         engineVersionSource: 'probe',
         evaluation: report.evaluation,
+        ...(reviewReason === undefined ? {} : { reviewReason }),
         ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
       },
       timeoutSec: args.timeoutSec,
+      ...(io.stageExpected === undefined ? {} : { stageExpected: io.stageExpected }),
       ...(io.evalSpawnSync === undefined ? {} : { evalSpawnSync: io.evalSpawnSync }),
       ...(io.testFiles === undefined ? {} : { testFiles: io.testFiles }),
       ...(io.vitestEntry === undefined ? {} : { vitestEntry: io.vitestEntry }),
@@ -1172,7 +1246,7 @@ export function runDoctor(args, io = {}) {
     report.evaluation = buildEvaluation({ args, outDir, engine, scenarios, io, log });
   }
   if (args.promote === true) {
-    assertPromoteEvaluationGate({ report, scenarios, args, writeMode: args.write === true });
+    assertPromoteEvaluationGate({ report, outDir, engine, scenarios, args, writeMode: args.write === true });
     report.promotion = buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report, io });
   }
   // 覆盖盘面必须进**落盘报告**（不只是 stdout）：读 report.json 的消费方同样需要它。
@@ -2011,6 +2085,8 @@ function selftest() {
           protocolGen: 'selftest.v1',
           source: 'recorded',
           normalizer: 'demo',
+          recordedAt: '2026-11-12T00:00:00.000Z',
+          configProfile: 'probe-default',
           ...overrides,
         })}\n`,
       );
@@ -2126,11 +2202,30 @@ function selftest() {
       join(baselineRoot, 'kimi', 'basic-turn', 'snapshot.json'),
       'utf8',
     );
-    const passEval = () => ({
-      overall: { verdict: 'PASS' },
-      candidateMeta: { engineVersions: ['2.0.0'], engineVersionSources: ['probe'], modelIds: [] },
-      scenarios: [{ scenario: 'basic-turn', drive: 'ok', structural: { verdict: 'CLEAN' } }],
-    });
+    const passEval = (evalArgs, _evalIo, verdictOverride = 'PASS') => {
+      const eng = evalArgs.engine;
+      const scens = readdirSync(join(evalArgs.from, eng), { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort();
+      const metas = scens.map((s) => JSON.parse(readFileSync(join(evalArgs.from, eng, s, 'snapshot.json'), 'utf8')));
+      return {
+        overall: { verdict: verdictOverride },
+        candidateMeta: {
+          engineVersions: [...new Set(metas.map((m) => m.engineVersion).filter(Boolean))].sort(),
+          engineVersionSources: [...new Set(metas.map((m) => m.engineVersionSource).filter(Boolean))].sort(),
+          modelIds: [...new Set(metas.map((m) => m.modelId).filter(Boolean))].sort(),
+          configProfiles: [...new Set(metas.map((m) => (typeof m.configProfile === 'string' ? m.configProfile : '')))].sort(),
+          scenarios: scens,
+          wireSha256: candidateInputSha256(eng, scens, evalArgs.from),
+        },
+        scenarios: scens.map((s) => ({
+          scenario: s,
+          drive: 'ok',
+          structural: { skipped: false, verdict: verdictOverride === 'REVIEW' ? 'REVIEW' : 'CLEAN' },
+        })),
+      };
+    };
     const fakeEvalSpawn = (_cmd, argv) => {
       const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
       if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
@@ -2358,6 +2453,88 @@ function selftest() {
     assert(promoteCall.liveRoot === baselineRoot, 'promote 的 liveRoot 传错');
     assert(writeReport.promotion?.written === true, '--promote --write 后 written 必须为 true');
 
+    // 即使候选目录事先带有 expected.json，--promote --write 仍必须在 staging 重新计算 expected.json（不信任预置 expected）。
+    let prebakedStageCalled = false;
+    const prebakedSpawn = (cmd, argv) => {
+      const out = probeSpawn(cmd, argv);
+      const output = argv[argv.indexOf('--output') + 1];
+      writeFileSync(join(output, 'expected.json'), '{"stale":true}\n');
+      return out;
+    };
+    const prebakedReport = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(featureDir, 'promote-write-prebaked'),
+        timeoutSec: 1,
+        promote: true,
+        write: true,
+      },
+      {
+        spawnSync: prebakedSpawn,
+        snapshotsRoot: baselineRoot,
+        evaluate: passEval,
+        stageExpected: (input) => {
+          prebakedStageCalled = true;
+          return fakeStage(input);
+        },
+        log: () => {},
+        promote: (input) => ({
+          entry: { evidenceSha256: input.verdict.evidenceSha256 },
+          ledger: { entries: [{}] },
+          archived: [],
+          certificationUpdated: true,
+          manifestLine: `  kimi: ['2.0.0'],`,
+          nextSteps: [],
+        }),
+      },
+    );
+    assert(prebakedStageCalled === true && prebakedReport.promotion?.stagedExpected === true, '候选已有 expected.json 时仍必须在 staging 重算');
+
+    // REVIEW 评估没有 --accept-review 时必须拒绝；提供 --accept-review 才放行。
+    const reviewEval = (evalArgs, evalIo) => passEval(evalArgs, evalIo, 'REVIEW');
+    bad = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(featureDir, 'promote-review-refuse'),
+          timeoutSec: 1,
+          promote: true,
+          write: true,
+        },
+        { spawnSync: probeSpawn, snapshotsRoot: baselineRoot, evaluate: reviewEval, stageExpected: fakeStage, log: () => {} },
+      );
+    } catch (err) {
+      bad = /REVIEW/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, 'REVIEW 评估缺少 --accept-review 时必须拒绝晋级');
+    let reviewPromoteCall;
+    const reviewOk = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(featureDir, 'promote-review-ok'),
+        timeoutSec: 1,
+        promote: true,
+        write: true,
+        acceptReview: '已逐条确认仅时间戳/动态文案差异',
+      },
+      {
+        spawnSync: probeSpawn,
+        snapshotsRoot: baselineRoot,
+        evaluate: reviewEval,
+        stageExpected: fakeStage,
+        log: () => {},
+        promote: (input) => {
+          reviewPromoteCall = input;
+          return { entry: { evidenceSha256: input.verdict.evidenceSha256 }, ledger: { entries: [{}] }, archived: [], nextSteps: [] };
+        },
+      },
+    );
+    assert(reviewOk.promotion?.written === true && reviewPromoteCall?.verdict.reviewReason === '已逐条确认仅时间戳/动态文案差异', '提供 --accept-review 时必须放行并传递审阅理由');
+
     // 结构变化未审阅时：dry-run 必须列出 blocking，--write 必须拒绝，
     // 带 --accept-structural-change 才放行且理由进 anomalies（防「重录一次就把漂移烤成真值」）。
     const structuralSpawn = (_command, argv) => {
@@ -2418,6 +2595,7 @@ function selftest() {
         spawnSync: structuralSpawn,
         snapshotsRoot: baselineRoot,
         evaluate: passEval,
+        stageExpected: fakeStage,
         log: () => {},
         promote: (input) => {
           acceptedCall = input;
@@ -2455,6 +2633,7 @@ function selftest() {
         ledgerPath: realLedgerPath,
         certificationPath: realCertPath,
         evaluate: passEval,
+        stageExpected: fakeStage,
         log: () => {},
       },
     );
@@ -2486,10 +2665,8 @@ function selftest() {
         snapshotsRoot: realLiveRoot,
         ledgerPath: realLedgerPath,
         certificationPath: realCertPath,
-        evaluate: (evalArgs, evalIo) => ({
-          ...passEval(evalArgs, evalIo),
-          candidateMeta: { engineVersions: ['3.0.0'], engineVersionSources: ['probe'], modelIds: [] },
-        }),
+        evaluate: passEval,
+        stageExpected: fakeStage,
         verifyArchive: ({ version }) =>
           version === '2.0.0'
             ? { ok: false, failedScenarios: [{ scenario: 'basic-turn', error: 'wire breaking change' }] }
@@ -2520,6 +2697,13 @@ function selftest() {
       bad = /只能与 --promote 一起使用/.test(err instanceof Error ? err.message : String(err));
     }
     assert(bad, '--accept-structural-change 离开 --promote 必须拒绝');
+    bad = false;
+    try {
+      parseArgs(['--engine', 'kimi', '--accept-review', 'x']);
+    } catch (err) {
+      bad = /只能与 --promote 一起使用/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, '--accept-review 离开 --promote 必须拒绝');
 
     // --evaluate：录制后必须把语义评估写进报告（注入 fake，不启 vitest）。
     const evaluateOut = join(featureDir, 'evaluate-out');
@@ -2592,7 +2776,7 @@ function main() {
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--evaluate] [--promote [--write]] ` +
-        `[--accept-structural-change <理由>] [--json] [--fail-on-verdict]\n` +
+        `[--accept-structural-change <理由>] [--accept-review <理由>] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
         `  --repeat <n>  每个场景重复录制 n 次（1-${MAX_REPEAT}），用 run1 vs runN 算方差地板\n` +
@@ -2602,7 +2786,9 @@ function main() {
         `                （要求录制的 engineVersionSource 全为 probe，显式 --engine-version 会被拒绝）\n` +
         `  --accept-structural-change <理由>\n` +
         `                候选 wire 相对基线有结构变化时，显式确认「已逐条审阅且可接受」；\n` +
-        `                理由写进认证台账 anomalies。不带它则 --promote --write 直接拒绝。`,
+        `                理由写进认证台账 anomalies。不带它则 --promote --write 直接拒绝。\n` +
+        `  --accept-review <理由>\n` +
+        `                语义评估为 REVIEW 时，显式写明人工审阅依据后才允许 --promote --write。`,
     );
     process.exit(args.help ? 0 : 2);
   }

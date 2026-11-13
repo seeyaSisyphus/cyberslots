@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
-import { createCliVersionProbe } from '../cliVersionProbe';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import { resolveSystemNode } from '../systemNode';
 
@@ -108,7 +108,7 @@ export function resolveAntigravityCli(extraArgs: string[], explicitPath?: string
 const cliProbe = createCliVersionProbe<string | undefined>({
   resolve: (explicitPath) => resolveAntigravityCli(['--version'], explicitPath),
   timeoutMs: 10_000,
-  parse: (stdout) => stdout.trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/)?.[1],
+  parse: (stdout) => parseCliSemverToken(stdout, { anchorStart: true, anchorEnd: true }),
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',
 });
 

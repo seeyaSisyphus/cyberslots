@@ -36,10 +36,10 @@ npm run engine:doctor -- --status --engine <id>
    ```bash
    npm run engine:protocol:diff -- --engine <id> --from <old> --to <new>
    ```
-3. 分流定级：
-   - **Class A（协议结构变更 / 已知行为变化）**：`protocol:diff` 报 `structural:true` 或适配器语义受影响 → 录制后进入 S3 修适配器再晋级。
-   - **Class B（非结构漂移 / 仅需补证或补模型）**：`protocol:diff` 为 `structural:false` 或 `unsupported`，但 CLI 版本号变化 → 走 S2 录制 + 方差校准确认无退化后直达 S4。
-   - **Class C（无变化）**：版本一致且 `CLEAN` → 无需晋级，直接收尾。
+3. 分流定级（若版本号未变且 `--status` 为 `CLEAN` 则无需跃迁，直接收尾）：
+   - **Class A（纯加性扩展）**：只新增未见帧/字段、既有回放与能力面无退化 → 走 S2 录制与方差校准确认无退化，**默认零生产代码改动**，直达 S4 凭 `probe` 证据晋级。
+   - **Class B（字段/帧方言变化）**：协议通道与能力面不变，仅字段名或帧形态漂移 → 进入 S3 **只改目标引擎 `*WireDecoder.ts` 纯映射层**与 Staging 夹具（不改状态机/生命周期/UI），重跑验证后晋级。
+   - **Class C（新能力/传输/认证变化）**：涉及新能力、传输通道、鉴权或跨层状态机变更 → **交接 `engine-onboard`**。
 
 ### S2 Pre-flight 与候选录制取证
 
@@ -54,13 +54,13 @@ npm run engine:doctor -- --engine <id> --evaluate --fail-on-verdict
   `node scripts/engine-wire-recorder.mjs --engine <id> --resume-dir <dir> [--scenarios s1,s2] --retry 2`
 - 规则：认证仅接受 `engineVersionSource === 'probe'`；出现 diff/mismatch 时 doctor 自动触发 2 遍按需方差测量，严禁绕过。
 
-### S3 差异审阅与适配修复（仅 Class A 或 REVIEW）
+### S3 差异审阅与映射修复（仅 Class B 或 REVIEW）
 
 ```bash
 node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --classify
 ```
 
-- `BLOCKING`（帧/字段增删或类型改变）→ 根据真实 wire 修复适配器与归一化逻辑，并向 Staging 候选目录补齐测试，不得直接改 live 基线。
+- `BLOCKING` / 方言变化（字段改名或帧结构漂移，但不涉新能力/传输/状态机）→ 根据真实 wire **仅调整目标引擎 `*WireDecoder.ts` 纯映射层**，并向 Staging 候选目录补齐测试，不得直接改 live 基线或扩散到生命周期/UI。
 - `REVIEW`（仅值变化或搬家）→ 人工审阅用户可见变化，写明「用户后果 + 判定依据 + 证据路径」。
 
 ### S4 单写口原子晋级（唯一写 live 通道）
@@ -69,7 +69,8 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
 
 ```bash
 npm run engine:doctor -- --engine <id> --candidate <candidateDir> --promote --write \
-  [--accept-structural-change "<已审阅的结构变更理由>"]
+  [--accept-structural-change "<已审阅的结构变更理由>"] \
+  [--accept-review "<已审阅的 REVIEW 理由>"]
 ```
 
 - 本命令在隔离 Staging 目录重算并校验 `expected.json`，随后原子完成「旧 live 归档 → 新三件套落盘 → `engine-certification-ledger.json` → `src/shared/engineCertification.ts`」同步与回滚自检；任何一步失败全量回滚。

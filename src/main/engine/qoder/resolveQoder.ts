@@ -18,7 +18,7 @@ import { delimiter, join } from 'node:path';
 
 import type { QoderConfigSnapshot } from '@shared/types';
 
-import { createCliVersionProbe } from '../cliVersionProbe';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import { resolveSystemNode } from '../systemNode';
 
@@ -120,8 +120,8 @@ export function resolveQoderCli(extraArgs: string[], explicitPath?: string): Qod
 const cliProbe = createCliVersionProbe<string | undefined>({
   resolve: (explicitPath) => resolveQoderCli(['--version'], explicitPath),
   timeoutMs: 10_000,
-  // `qodercli --version` 输出裸版本号（`1.1.82`）；容忍前后空白与 `v` 前缀。
-  parse: (out) => out.trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/)?.[1],
+  // `qodercli --version` 输出裸版本号（`1.1.82`）；容忍前后空白与 `v` 前缀，强制完整段边界。
+  parse: (out) => parseCliSemverToken(out, { anchorStart: true }),
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',
 });
 

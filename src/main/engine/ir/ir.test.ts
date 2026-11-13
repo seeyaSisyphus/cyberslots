@@ -109,7 +109,8 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
 
     const emitted: EngineEvent[] = [];
     const kernel = new CanonicalLifecycleKernel({ emit: (e) => emitted.push(e) });
-    expect(() => kernel.ingest(badMissingMode as unknown as CanonicalFrame)).toThrow(/Invalid CanonicalFrame/);
+    const badFrame = JSON.parse(JSON.stringify(badMissingMode)) as Parameters<CanonicalLifecycleKernel['ingest']>[0];
+    expect(() => kernel.ingest(badFrame)).toThrow(/Invalid CanonicalFrame/);
     expect(emitted).toHaveLength(0);
 
     // 非法 toolCallId 也会被校验拦截

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   appendLedger,
+  computeCodeRevision,
   evidenceSha256,
   generateLedgerFromFixtures,
   listArchivedEvidence,
@@ -16,6 +17,7 @@ import {
   verifyArchiveRollbackCompatibility,
   writeLedger,
 } from './engine-evidence.mjs';
+import { candidateInputSha256 } from './engine-candidate-eval.mjs';
 
 let temp: string;
 
@@ -29,12 +31,16 @@ function fixture(
     source?: string;
     expected?: string;
     wire?: string;
+    recordedAt?: string | null;
+    modelId?: string;
+    configProfile?: string;
   } = {},
 ): string {
   const dir = join(root, engine, scenario);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'wire.jsonl'), options.wire ?? `{"frame":"${scenario}"}\n`);
   writeFileSync(join(dir, 'expected.json'), options.expected ?? '{"ok":true}\n');
+  const recordedAt = options.recordedAt === undefined ? '2026-11-12T00:00:00.000Z' : options.recordedAt;
   writeFileSync(
     join(dir, 'snapshot.json'),
     `${JSON.stringify(
@@ -45,12 +51,50 @@ function fixture(
         protocolGen: 'demo.v1',
         source: options.source ?? 'recorded',
         normalizer: 'demo',
+        ...(recordedAt === null ? {} : { recordedAt }),
+        ...(options.modelId === undefined ? {} : { modelId: options.modelId }),
+        ...(options.configProfile === undefined ? {} : { configProfile: options.configProfile }),
       },
       null,
       2,
     )}\n`,
   );
   return dir;
+}
+
+function makePassEvaluation(root: string, engine: string, scenarios: string[], verdict: 'PASS' | 'REVIEW' = 'PASS') {
+  const metas = scenarios.map((s) => JSON.parse(readFileSync(join(root, engine, s, 'snapshot.json'), 'utf8')) as {
+    engineVersion?: string;
+    engineVersionSource?: string;
+    modelId?: string;
+    configProfile?: string;
+  });
+  const sorted = [...scenarios].sort();
+  return {
+    verdict,
+    candidateMeta: {
+      engineVersions: [...new Set(metas.map((m) => m.engineVersion).filter(Boolean))].sort(),
+      engineVersionSources: [...new Set(metas.map((m) => m.engineVersionSource).filter(Boolean))].sort(),
+      modelIds: [...new Set(metas.map((m) => m.modelId).filter(Boolean))].sort(),
+      configProfiles: [...new Set(metas.map((m) => (typeof m.configProfile === 'string' ? m.configProfile : '')))].sort(),
+      scenarios: sorted,
+      wireSha256: candidateInputSha256(engine, sorted, root),
+    },
+    scenarios: sorted.map((s) => ({
+      scenario: s,
+      drive: 'ok',
+      structural: { skipped: false, verdict: verdict === 'REVIEW' ? 'REVIEW' : 'CLEAN' },
+    })),
+  };
+}
+
+function stageStub(expected = '{"ok":true}\n') {
+  return ({ engine, scenarios, stagedRoot }: { engine: string; scenarios: string[]; stagedRoot: string }) => {
+    for (const s of scenarios) {
+      writeFileSync(join(stagedRoot, engine, s, 'expected.json'), expected);
+    }
+    return { stagedRoot, scenarios: scenarios.map((s) => ({ scenario: s, passed: 1 })) };
+  };
 }
 
 function ledgerFile(): string {
@@ -96,32 +140,43 @@ describe('evidenceSha256 三件套身份', () => {
 });
 
 describe('promote 唯一合法路径', () => {
-  it('校验 verdict/sha/probe → 归档旧 live → 写新 live → 台账 live 条目', () => {
+  it('校验 evaluation/sha/probe/staging 重算 → 归档旧 live → 写新 live → 台账 live 条目', () => {
     const candidateRoot = join(temp, 'candidate');
     const liveRoot = join(temp, 'live');
     const archiveRoot = join(temp, 'archive');
     const ledgerPath = ledgerFile();
     fixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe' });
-    fixture(candidateRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'probe' });
-    const sha = evidenceSha256('demo', ['turn'], candidateRoot);
+    fixture(candidateRoot, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      expected: '{"stale":true}\n',
+      recordedAt: '2026-11-12T05:00:00.000Z',
+    });
 
     const result = promote({
       candidateRoot,
       liveRoot,
       archiveRoot,
       engine: 'demo',
-      verdict: { blocking: [], evidenceSha256: sha, anomalies: [] },
+      verdict: {
+        blocking: [],
+        anomalies: [],
+        evaluation: makePassEvaluation(candidateRoot, 'demo', ['turn']),
+      },
+      stageExpected: stageStub('{"staged":true}\n'),
       ledgerPath,
     });
     expect(result.archived).toEqual([
       expect.objectContaining({ scenario: 'turn', version: '1.0.0' }),
     ]);
     expect(readFileSync(join(liveRoot, 'demo', 'turn', 'wire.jsonl'), 'utf8')).toContain('turn');
+    expect(readFileSync(join(liveRoot, 'demo', 'turn', 'expected.json'), 'utf8')).toBe('{"staged":true}\n');
     expect(readLedger(ledgerPath).entries).toHaveLength(1);
     expect(readLedger(ledgerPath).entries[0]).toMatchObject({
       engine: 'demo',
       version: '2.0.0',
-      evidenceSha256: sha,
+      evidenceSha256: evidenceSha256('demo', ['turn'], liveRoot),
+      recordedAt: '2026-11-12T05:00:00.000Z',
       engineVersionSource: 'probe',
       evidenceStatus: 'live',
     });
@@ -134,13 +189,18 @@ describe('promote 唯一合法路径', () => {
     expect(archived[0]).toMatchObject({ engine: 'demo', version: '1.0.0', scenario: 'turn' });
   });
 
-  it('跨版本晋级：已归档的旧 live 台账自动转 superseded', () => {
+  it('跨版本晋级：已归档的旧 live 台账自动转 superseded，REVIEW 须带审阅理由写入 anomalies', () => {
     const candidateRoot = join(temp, 'candidate');
     const liveRoot = join(temp, 'live');
     const archiveRoot = join(temp, 'archive');
     const ledgerPath = ledgerFile();
     fixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe' });
-    fixture(candidateRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'probe' });
+    fixture(candidateRoot, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      modelId: 'model-a',
+      configProfile: 'probe-default',
+    });
     appendLedger({
       engine: 'demo',
       version: '1.0.0',
@@ -154,46 +214,125 @@ describe('promote 唯一合法路径', () => {
       liveRoot,
       archiveRoot,
       engine: 'demo',
-      verdict: { blocking: [] },
+      verdict: {
+        blocking: [],
+        reviewReason: '已逐条核对时间字段抖动，语义输出无退化',
+        evaluation: makePassEvaluation(candidateRoot, 'demo', ['turn'], 'REVIEW'),
+      },
+      stageExpected: stageStub(),
       ledgerPath,
     });
     const entries = readLedger(ledgerPath).entries;
     expect(entries).toHaveLength(2);
     expect(entries.find((item: { version: string }) => item.version === '1.0.0')).toMatchObject({ evidenceStatus: 'superseded' });
-    expect(entries.find((item: { version: string }) => item.version === '2.0.0')).toMatchObject({ evidenceStatus: 'live' });
+    const v2 = entries.find((item: { version: string }) => item.version === '2.0.0');
+    expect(v2).toMatchObject({ evidenceStatus: 'live' });
+    expect((v2 as { anomalies?: string[] }).anomalies).toContain('accepted-review: 已逐条核对时间字段抖动，语义输出无退化');
     expect(result.ledger.entries).toEqual(entries);
   });
 
-  it('拒绝：无 verdict / blocking 非空 / sha 不一致 / flag 来源 / 非 recorded', () => {
+  it('拒绝：无 evaluation / REVIEW 无理由 / wireSha 失配 / 缺 recordedAt / 无 verdict / blocking 非空 / sha 不一致 / flag 来源 / 非 recorded', () => {
     const candidateRoot = join(temp, 'candidate');
     const liveRoot = join(temp, 'live');
-    fixture(candidateRoot, 'demo', 'turn', { provenance: 'probe' });
+    fixture(candidateRoot, 'demo', 'turn', {
+      provenance: 'probe',
+      modelId: 'model-a',
+      configProfile: 'probe-default',
+    });
     const ledgerPath = ledgerFile();
-    const base = { candidateRoot, liveRoot, engine: 'demo', ledgerPath };
+    const base = { candidateRoot, liveRoot, engine: 'demo', ledgerPath, stageExpected: stageStub() };
+    const validEval = makePassEvaluation(candidateRoot, 'demo', ['turn']);
 
     expect(() => promote({ ...base, verdict: undefined as never })).toThrow(/需要 verdict/);
-    expect(() => promote({ ...base, verdict: { blocking: ['x'] } })).toThrow(/blocking 非空/);
+    expect(() => promote({ ...base, verdict: { blocking: ['x'], evaluation: validEval } })).toThrow(/blocking 非空/);
+    expect(() => promote({ ...base, verdict: { blocking: [] } })).toThrow(/evaluation/);
     expect(() =>
-      promote({ ...base, verdict: { blocking: [], evidenceSha256: '0'.repeat(64) } }),
+      promote({
+        ...base,
+        verdict: { blocking: [], evaluation: makePassEvaluation(candidateRoot, 'demo', ['turn'], 'REVIEW') },
+      }),
+    ).toThrow(/REVIEW 需要显式审阅理由/);
+    expect(() =>
+      promote({
+        ...base,
+        verdict: {
+          blocking: [],
+          evaluation: {
+            ...validEval,
+            candidateMeta: { ...validEval.candidateMeta, wireSha256: 'f'.repeat(64) },
+          },
+        },
+      }),
+    ).toThrow(/wireSha256/);
+    expect(() =>
+      promote({
+        ...base,
+        verdict: {
+          blocking: [],
+          evaluation: {
+            ...validEval,
+            candidateMeta: { ...validEval.candidateMeta, configProfiles: ['other'] },
+          },
+        },
+      }),
+    ).toThrow(/配置指纹/);
+    expect(() =>
+      promote({ ...base, verdict: { blocking: [], evidenceSha256: '0'.repeat(64), evaluation: validEval } }),
     ).toThrow(/evidenceSha256/);
+
+    const noTimeRoot = join(temp, 'no-time');
+    fixture(noTimeRoot, 'demo', 'turn', { provenance: 'probe', recordedAt: null });
+    expect(() =>
+      promote({
+        ...base,
+        candidateRoot: noTimeRoot,
+        verdict: { blocking: [], evaluation: makePassEvaluation(noTimeRoot, 'demo', ['turn']) },
+      }),
+    ).toThrow(/recordedAt/);
 
     const flagRoot = join(temp, 'flag');
     fixture(flagRoot, 'demo', 'turn', { provenance: 'flag' });
     expect(() =>
-      promote({ ...base, candidateRoot: flagRoot, verdict: { blocking: [] } }),
+      promote({
+        ...base,
+        candidateRoot: flagRoot,
+        verdict: { blocking: [], evaluation: makePassEvaluation(flagRoot, 'demo', ['turn']) },
+      }),
     ).toThrow(/只有 probe/);
 
     const legacyRoot = join(temp, 'legacy');
     fixture(legacyRoot, 'demo', 'turn', { provenance: undefined });
     expect(() =>
-      promote({ ...base, candidateRoot: legacyRoot, verdict: { blocking: [] } }),
+      promote({
+        ...base,
+        candidateRoot: legacyRoot,
+        verdict: { blocking: [], evaluation: makePassEvaluation(legacyRoot, 'demo', ['turn']) },
+      }),
     ).toThrow(/只有 probe/);
 
     const syntheticRoot = join(temp, 'synthetic');
     fixture(syntheticRoot, 'demo', 'turn', { provenance: 'probe', source: 'synthetic' });
     expect(() =>
-      promote({ ...base, candidateRoot: syntheticRoot, verdict: { blocking: [] } }),
+      promote({
+        ...base,
+        candidateRoot: syntheticRoot,
+        verdict: { blocking: [], evaluation: makePassEvaluation(syntheticRoot, 'demo', ['turn']) },
+      }),
     ).toThrow(/只有 recorded/);
+  });
+
+  it('computeCodeRevision 覆盖 scripts/engine-recorders/* 等共享录制子模块', () => {
+    const fakeRepo = join(temp, 'rev-repo');
+    mkdirSync(join(fakeRepo, 'src', 'main', 'engine', 'kimi'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'scripts', 'engine-recorders'), { recursive: true });
+    writeFileSync(join(fakeRepo, 'src', 'main', 'engine', 'kimi', 'index.ts'), 'export {};\n');
+    writeFileSync(join(fakeRepo, 'scripts', 'engine-wire-recorder.mjs'), '// entry\n');
+    writeFileSync(join(fakeRepo, 'scripts', 'engine-recorders', 'sanitizer.mjs'), '// v1\n');
+    const rev1 = computeCodeRevision('kimi', fakeRepo);
+    writeFileSync(join(fakeRepo, 'scripts', 'engine-recorders', 'sanitizer.mjs'), '// v2\n');
+    const rev2 = computeCodeRevision('kimi', fakeRepo);
+    expect(rev1.filesSha256).toBeTruthy();
+    expect(rev2.filesSha256).not.toBe(rev1.filesSha256);
   });
 
   it('拒绝：候选根不存在 / 无场景', () => {

@@ -91,5 +91,12 @@ describe('engineConfigs versionCache：作废后的在途写回', () => {
     expect(snap.version).toBe('2.5.2-rc.1');
     expect(parseCliSemver('2.1.220-beta.2+meta.1 (Claude Code)')).toBe('2.1.220-beta.2+meta.1');
     expect(parseCliSemver('codex-cli v0.48.0-alpha.3')).toBe('0.48.0-alpha.3');
+    // 结尾边界防前缀截断：四段版本必须保留完整串，黏连后缀返回 undefined。
+    expect(parseCliSemver('2.5.2.1')).toBe('2.5.2.1');
+    expect(parseCliSemver('kimi-code 2.5.2.1 (build 9)')).toBe('2.5.2.1');
+    expect(parseCliSemver('2.5.2a')).toBeUndefined();
+    expect(parseCliSemver('2.5.2_1')).toBeUndefined();
+    expect(parseCliSemver('x2.5.2')).toBeUndefined();
+    expect(parseCliSemver('2.5.2.foo')).toBeUndefined();
   });
 });

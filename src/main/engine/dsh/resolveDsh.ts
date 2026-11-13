@@ -36,7 +36,7 @@ import { classifyEntry, type CliInstallType } from '../cliInstallType';
 
 import type { DshConfigSnapshot } from '@shared/types';
 import { L } from '../../i18n';
-import { createCliVersionProbe } from '../cliVersionProbe';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { spawnProbe } from '../spawnProbe';
 
 /** dsh 启动解析的输入（接线任务把 settings 字段映射进来；全部可选）。 */
@@ -320,7 +320,7 @@ const cliProbe = createCliVersionProbe<DshResolveInput>({
     return { command: spec.command, args: spec.args, shell: spec.shell ?? false, env: spec.env };
   },
   timeoutMs: 8_000,
-  parse: (out) => out.trim().match(/(\d+\.\d+\.\d+(?:-[\w.]+)?)/)?.[1],
+  parse: (out) => parseCliSemverToken(out),
   readDirect: (input) => {
     const src = input.sourceDir?.trim();
     return src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts')) ? readSourceVersion(src) : undefined;

@@ -27,7 +27,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { pathEntriesFor } from '../../platform/processEnv';
 import { compareVersions, newestNpmPackage } from '../npmGlobal';
-import { createCliVersionProbe } from '../cliVersionProbe';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import type { CliInstallType } from '../cliInstallType';
 import { resolveSystemNode } from '../systemNode';
 import { getPiCatalog } from './piCatalog';
@@ -318,8 +318,8 @@ export function piSpawnEnv(): NodeJS.ProcessEnv {
 const cliProbe = createCliVersionProbe<string | undefined>({
   resolve: (explicitPath) => resolvePiCli(['--version'], explicitPath),
   timeoutMs: 10_000,
-  // `pi --version` 输出裸版本号（`1.4.0`）；容忍前后空白与 `v` 前缀。
-  parse: (out) => out.trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/)?.[1],
+  // `pi --version` 输出裸版本号（`1.4.0`）；容忍前后空白与 `v` 前缀，强制完整段边界。
+  parse: (out) => parseCliSemverToken(out, { anchorStart: true }),
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',
 });
 
