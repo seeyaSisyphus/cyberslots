@@ -824,6 +824,8 @@ export interface RemoteSkillProposalsView {
 export interface RemoteMessageBody {
   detail?: string;
   command?: string;
+  patch?: string;
+  diff?: { path: string; oldText?: string; newText?: string };
   progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
   /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
   skillProposals?: RemoteSkillProposalsView;
@@ -973,6 +975,10 @@ export type RemoteMessage =
       patch?: string;
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
+      /** Unified patch 未随帧下发（终态且超 `REMOTE_BODY_INLINE_MAX`；展开时经 `messageBody` 取回全文）。 */
+      patchDeferred?: true;
+      /** 结构化 diff 正文未随帧下发（保留 `diff.path` 与预计算的 `additions`/`deletions`，展开时经 `messageBody` 取回全文）。 */
+      diffDeferred?: true;
       /** 进行中已耗时（引擎自报；手机端同样只在进行中、≥2s 显示）。 */
       elapsedMs?: number;
       /** 子代理模型调用重试微标（中性色：重试 ≠ 失败）。 */

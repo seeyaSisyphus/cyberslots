@@ -37,6 +37,8 @@ export interface ToolPatchInput {
   isUpdate: boolean;
   /** 该 toolCallId 是否已在 ToolCardRegistry 建卡（update 帧缺省时不发兜底 `id`/`other` 覆写原卡）。 */
   hasExisting?: boolean;
+  /** 已有卡记录的工具种类（update 帧缺 kind 时避免把非 execute 卡误当命令卡处理）。 */
+  existingKind?: string;
   /** 已合并的历史入参（调用方负责累积 `rawInput`）。 */
   rawInput?: Record<string, unknown>;
   /** 附加上下文（如后台派发注入的 content 片段）。 */
@@ -66,8 +68,17 @@ export function buildAntigravityToolPatch(input: ToolPatchInput): ToolPatchResul
   // 非 update 帧缺 status → 视为开卡（in_progress）；update 帧缺 status → 不改状态。
   let status = acpToolStatus(update.status) ?? (isUpdate ? undefined : 'in_progress');
   const kind = acpToolKind(update.kind, rawInput, str(update.title), str(update.name));
+  const preserveExisting = isUpdate && input.hasExisting === true;
+  const includeKind = !preserveExisting || kind !== 'other';
+  const effectiveKind = includeKind ? kind : (input.existingKind ?? kind);
   const contentInput = { ...acpToolContent(update, rawInput, str(update.name)), ...input.extraContent };
-  if (antigravityBackgroundTaskId(acpToolOutputText(update) ?? '')) contentInput.background = true;
+  if (
+    input.extraContent?.background === undefined &&
+    effectiveKind === 'execute' &&
+    antigravityBackgroundTaskId(acpToolOutputText(update) ?? '')
+  ) {
+    contentInput.background = true;
+  }
   if (acpSubagentIsDetached(update, rawInput, status) && input.extraContent?.receipt !== false) {
     if (acpSwarmWorkerAction(update, rawInput) || input.extraContent?.bgTracking === 'detached') {
       contentInput.bgTracking = 'detached';
@@ -90,7 +101,6 @@ export function buildAntigravityToolPatch(input: ToolPatchInput): ToolPatchResul
   const content = buildToolContent(contentInput);
   const planText = rawInput ? str(rawInput.plan) ?? str(rawInput.planText) : undefined;
   const toolName = str(rawInput?.name) ?? str(rawInput?.toolName) ?? str(update.title);
-  const preserveExisting = isUpdate && input.hasExisting === true;
   const rawTitle = str(update.title);
   // 已有卡的 update 帧若未携带 title/kind，绝不用兜底 `id`/`'other'` 把开卡时的可读标题与种类洗掉。
   const resolvedTitle = acpSubagentTitle(
@@ -99,7 +109,6 @@ export function buildAntigravityToolPatch(input: ToolPatchInput): ToolPatchResul
     kind,
   ) || (preserveExisting ? undefined : id);
   const title = resolvedTitle ?? id;
-  const includeKind = !preserveExisting || kind !== 'other';
   const locations = acpToolLocations(update);
   const patch: ToolCardPatch = {
     ...(toolName === undefined ? {} : { toolName }),

@@ -7,13 +7,17 @@ import type { RaceGroup } from '@shared/race';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 
 import {
+  applyFilter,
+  arrange,
   flattenVisibleSidebarIds,
   formatSidebarSessionTitle,
   groupSessions,
   hostRaceState,
   indexRacesByHost,
   projectWorkspaceName,
+  sessionRankForSort,
 } from './sidebarModel';
+import { DEFAULT_FILTER } from '../../store/chatStore';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   id,
@@ -219,4 +223,158 @@ describe('flattenVisibleSidebarIds · 与渲染可见性严格同源（一级折
     expect(flattenVisibleSidebarIds(g, { allSessions: all })).toEqual(['p2', 'c2']);
     expect(flattenVisibleSidebarIds(g, { allSessions: all, collapsedBranches: new Set(['p2']) })).toEqual(['p2']);
   });
+});
+
+describe('applyFilter & groupSessions · 进行中优先（status 排序）', () => {
+  const statusFilter = { ...DEFAULT_FILTER, sort: 'status' as const };
+  const race = (id: string, host: string, patch: Partial<RaceGroup> = {}): RaceGroup =>
+    ({ id, parentSessionId: host, stage: 'planning', updatedAt: 1, ...patch }) as unknown as RaceGroup;
+
+  it('梯队权重与同梯队家族时间次级序：running/sending/dispatching/bgRunning/赛马running < awaiting/赛马awaiting < error < starting/idle/closed', () => {
+    const idleNew = meta('idle-new', { status: 'idle', updatedAt: 9000 });
+    const startingNew = meta('starting-new', { status: 'starting', updatedAt: 8000 });
+    const closedOld = meta('closed-old', { status: 'closed', updatedAt: 500 });
+    const errored = meta('err', { status: 'error', updatedAt: 4000 });
+    const awaiting = meta('wait', { status: 'awaiting', updatedAt: 3000 });
+    const raceWait = meta('race-wait', { status: 'idle', updatedAt: 3500 });
+    const running = meta('run', { status: 'running', updatedAt: 1000 });
+    const sending = meta('send', { status: 'idle', updatedAt: 1200 });
+    const dispatching = meta('disp', { status: 'starting', updatedAt: 1100 });
+    const bgRunning = meta('bg', { status: 'idle', updatedAt: 1300 });
+    const raceRun = meta('race-run', { status: 'idle', updatedAt: 1400 });
+
+    const all = [
+      idleNew,
+      startingNew,
+      closedOld,
+      errored,
+      awaiting,
+      raceWait,
+      running,
+      sending,
+      dispatching,
+      bgRunning,
+      raceRun,
+    ];
+    const raceIndex = indexRacesByHost({
+      rw: race('rw', 'race-wait', { stage: 'judging' }),
+      rr: race('rr', 'race-run', { stage: 'building' }),
+    });
+
+    const out = applyFilter(all, statusFilter, {}, all, undefined, {
+      sending: { send: true },
+      dispatching: { disp: true },
+      bgRunning: new Set(['bg']),
+      raceIndex,
+    });
+
+    // Tier 0 (running): race-run(1400) > bg(1300) > send(1200) > disp(1100) > run(1000)
+    // Tier 1 (awaiting): race-wait(3500) > wait(3000)
+    // Tier 2 (error): err(4000)
+    // Tier 3 (idle/starting/closed): idle-new(9000) > starting-new(8000) > closed-old(500)
+    expect(out.map((m) => m.id)).toEqual([
+      'race-run',
+      'bg',
+      'send',
+      'disp',
+      'run',
+      'race-wait',
+      'wait',
+      'err',
+      'idle-new',
+      'starting-new',
+      'closed-old',
+    ]);
+  });
+
+  it('在途信号不越权覆盖自身 awaiting/error；已归档节点退回空闲梯队不污染未归档父节点', () => {
+    const wait = meta('wait', { status: 'awaiting', updatedAt: 100 });
+    const err = meta('err', { status: 'error', updatedAt: 200 });
+    const bgIdle = meta('bg', { status: 'idle', updatedAt: 9000 });
+    const raceIndex = indexRacesByHost({
+      r1: race('r1', 'err', { stage: 'planning' }),
+    });
+    const out = applyFilter([wait, err, bgIdle], statusFilter, {}, [wait, err, bgIdle], new Set(['wait', 'err', 'bg']), {
+      raceIndex,
+    });
+    expect(out.map((m) => m.id)).toEqual(['bg', 'wait', 'err']);
+
+    // 已归档旧 error 子分支不把未归档 idle 根拖入 error 梯队
+    const liveIdleParent = meta('p-live', { status: 'idle', updatedAt: 100 });
+    const archivedErrChild = meta('c-arch-err', { parentId: 'p-live', status: 'error', archived: true, updatedAt: 500 });
+    const newerIdle = meta('newer-idle', { status: 'idle', updatedAt: 900 });
+    expect(sessionRankForSort(archivedErrChild)).toBeGreaterThan(sessionRankForSort(err));
+    expect(
+      applyFilter([liveIdleParent, newerIdle], statusFilter, {}, [liveIdleParent, archivedErrChild, newerIdle]).map(
+        (m) => m.id,
+      ),
+    ).toEqual(['newer-idle', 'p-live']);
+  });
+
+  it('状态只向上冒泡：在跑子分支（可穿透归档中间层）把整棵家族块顶前，但空闲子分支不被运行中祖先拉起', () => {
+    const root = meta('r', { status: 'idle', updatedAt: 100 });
+    const midArchived = meta('m-arch', { parentId: 'r', status: 'idle', archived: true, updatedAt: 200 });
+    const leafAwaiting = meta('l-wait', { parentId: 'm-arch', status: 'awaiting', updatedAt: 300 });
+    const otherIdle = meta('other-idle', { status: 'idle', updatedAt: 9000 });
+
+    const all = [root, midArchived, leafAwaiting, otherIdle];
+    const sorted = applyFilter([root, leafAwaiting, otherIdle], statusFilter, {}, all);
+    expect(sorted.map((m) => m.id)).toEqual(['r', 'l-wait', 'other-idle']);
+    expect(arrange(sorted, all).map((x) => x.meta.id)).toEqual(['r', 'l-wait', 'other-idle']);
+
+    // 空闲子分支不继承父级 running 梯队（若另一旁支 awaiting 先于父与其余节点比较顺序仍按自身）
+    const runParent = meta('rp', { status: 'running', updatedAt: 5000 });
+    const idleChild = meta('ic', { parentId: 'rp', status: 'idle', updatedAt: 100 });
+    const waitPeer = meta('wp', { status: 'awaiting', updatedAt: 200 });
+    expect(applyFilter([idleChild, runParent, waitPeer], statusFilter, {}, [idleChild, runParent, waitPeer]).map((m) => m.id)).toEqual([
+      'rp',
+      'wp',
+      'ic',
+    ]);
+  });
+
+  it('groupSessions「进行中优先」：有进行中/待处理对话的 Project 与 Workspace 组同步排到前排', () => {
+    const wsActive = ws('w-act', { createdAt: 10 });
+    const wsIdleNew = ws('w-idle', { createdAt: 20 });
+    const sWsAct = meta('s-wa', { workspaceId: 'w-act', chatMode: 'work', status: 'idle', updatedAt: 100 });
+    const sWsActSide = meta('s-wa-sc', {
+      parentId: 's-wa',
+      workspaceId: 'w-act',
+      chatMode: 'work',
+      sidechat: true,
+      status: 'running',
+      updatedAt: 200,
+    });
+    const sWsIdleNew = meta('s-wi', { workspaceId: 'w-idle', chatMode: 'work', status: 'idle', updatedAt: 9000 });
+
+    const projActRoot = meta('pa-root', { cwd: 'C:\\proj-active', chatMode: 'work', status: 'idle', updatedAt: 100 });
+    const projActChild = meta('pa-child', {
+      parentId: 'pa-root',
+      cwd: 'C:\\proj-active',
+      chatMode: 'work',
+      status: 'running',
+      updatedAt: 300,
+    });
+    const projIdleNew = meta('pi-new', { cwd: 'C:\\proj-idle', chatMode: 'work', status: 'idle', updatedAt: 9000 });
+
+    const all = [sWsAct, sWsActSide, sWsIdleNew, projActRoot, projActChild, projIdleNew];
+    const visibleMembers = [sWsAct, sWsIdleNew, projActRoot, projActChild, projIdleNew];
+
+    // 更新时间口径下，较新的空闲工作区/项目排前面
+    const byUpdated = groupSessions(
+      applyFilter(visibleMembers, { ...DEFAULT_FILTER, sort: 'updated' }, {}, all),
+      [wsActive, wsIdleNew],
+      all,
+      'updated',
+    );
+    expect(byUpdated.workspaces.map((g) => g.workspace.id)).toEqual(['w-idle', 'w-act']);
+    expect(byUpdated.projects.map((g) => g.cwd)).toEqual(['C:\\proj-idle', 'C:\\proj-active']);
+
+    // 「进行中优先」口径下：sidechat 冒泡 / 在跑分支把活跃 Workspace / Project 组顶到前排
+    const sorted = applyFilter(visibleMembers, statusFilter, {}, all);
+    const byStatus = groupSessions(sorted, [wsActive, wsIdleNew], all, 'status');
+    expect(byStatus.workspaces.map((g) => g.workspace.id)).toEqual(['w-act', 'w-idle']);
+    expect(byStatus.projects.map((g) => g.cwd)).toEqual(['C:\\proj-active', 'C:\\proj-idle']);
+  });
+
 });

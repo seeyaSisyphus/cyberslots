@@ -3,7 +3,7 @@
  */
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { toolLabel, type ToolGroupItemOf } from '@shared/turnFold';
 import type { RemoteMessage } from '../rpc/protocol';
 
@@ -467,5 +467,66 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
 
     await act(async () => root.unmount());
     host.remove();
+  });
+
+  it('EditCard 支持 diffDeferred：折叠态按预计算统计显示 +N/-N，点击先经 loadMessageBody 拉回全文再展开', async () => {
+    const { useRemoteStore } = await import('../store/remoteStore');
+    const { SessionIdContext } = await import('./sessionScope');
+    const loadSpy = vi
+      .spyOn(useRemoteStore.getState(), 'loadMessageBody')
+      .mockImplementation(async (sid, mid) => {
+        useRemoteStore.setState((s) => ({
+          messageBodies: {
+            ...s.messageBodies,
+            [`${sid}:${mid}`]: {
+              diff: { path: 'src/huge.ts', oldText: 'const a = 1;\n', newText: 'const a = 2;\nconst b = 3;\n' },
+            },
+          },
+        }));
+        return true;
+      });
+
+    const deferredEdit: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc-def-diff',
+      turnId: 1,
+      title: 'Edit src/huge.ts',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      additions: 2,
+      deletions: 1,
+      diff: { path: 'src/huge.ts' },
+      diffDeferred: true,
+      createdAt: 1000,
+    };
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <SessionIdContext.Provider value="sess-diff-def">
+            <ToolStandalone msg={deferredEdit} />
+          </SessionIdContext.Provider>,
+        );
+      });
+      expect(host.textContent).toContain('huge.ts');
+      expect(host.textContent).toContain('+2');
+      expect(host.textContent).toContain('−1');
+      expect(host.textContent).not.toContain('const b = 3;');
+
+      const btn = host.querySelector('button')!;
+      await act(async () => {
+        btn.click();
+      });
+      expect(loadSpy).toHaveBeenCalledWith('sess-diff-def', 'tc-def-diff');
+      expect(host.textContent).toContain('const b = 3;');
+    } finally {
+      loadSpy.mockRestore();
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 });

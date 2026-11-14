@@ -12,7 +12,7 @@
  *    re-export，公开签名与导出名逐字不变。
  */
 
-import type { RemoteMessage, SessionRuntimeView } from '../rpc/protocol';
+import type { RemoteMessage, RemoteRaceRole, SessionRuntimeView } from '../rpc/protocol';
 import { RpcError, type RpcClient } from '../rpc/client';
 
 // ------------------------------------------------------------- 自适应页大小
@@ -228,28 +228,48 @@ export const OLDER_PAGE_MAX_WITH_ANCHOR = GET_MESSAGES_LIMIT_MAX - 1;
  *         「服务端 total 必须等于 expectTotal」——更保守但安全。
  *  @param expectTotal 严格口径下要求的服务端 total。
  */
-export async function fetchOlderPage(
-  client: RpcClient,
-  sessionId: string,
+export interface OlderPageFetchResult {
+  items: RemoteMessage[];
+  total: number;
+  /** 服务端通过 beforeId 定位到的真实起始全局下标（用于自愈流式重排/压缩后的下标漂移）。 */
+  start?: number;
+  /** 锚点消息已在服务端不存在（如被上下文压缩或回退裁剪），需重拉尾窗对账。 */
+  anchorMissing?: true;
+}
+
+type RawMessagesSlice = {
+  total: number;
+  start?: number;
+  anchorMissing?: boolean;
+  items: RemoteMessage[];
+};
+
+async function fetchOlderPageWith(
+  fetchPage: (offset: number, limit: number, beforeId?: string) => Promise<RawMessagesSlice>,
   start: number,
   count: number,
   anchorId: string | undefined,
   expectTotal: number,
-): Promise<{ items: RemoteMessage[]; total: number } | null> {
+): Promise<OlderPageFetchResult | null> {
   if (count < 1) return null;
-  const fetchPage = (offset: number, limit: number): Promise<{ total: number; items: RemoteMessage[] }> =>
-    client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset, limit }, 30_000);
-
   // 锚点位置固定在 start + count，所以有锚点时 count 必须 ≤ OLDER_PAGE_MAX_WITH_ANCHOR。
   // 调用方漏压就**显式拒绝**（返回 null，宁可见的失败）——**不要**静默退回严格口径：
   // 那条口径在活跃回合里 total 每条消息都变，会退化成「恒失败 + 900ms 空转」，
   // 正是本次修复要消灭的形态，而且不报错、只在长会话里表现为「加载更早消息」永不成功。
   if (anchorId !== undefined) {
     if (count > OLDER_PAGE_MAX_WITH_ANCHOR) return null;
-    const r = await fetchPage(start, count + 1); // 多取的最后一条就是锚点
+    const r = await fetchPage(start, count + 1, anchorId); // 多取的最后一条就是锚点
+    const total = typeof r?.total === 'number' ? r.total : expectTotal;
+    if (r?.anchorMissing) {
+      return { items: [], total, anchorMissing: true };
+    }
     const items = Array.isArray(r?.items) ? r.items : [];
+    if (typeof r?.start === 'number') {
+      if (items.length < 1 || items[items.length - 1]!.id !== anchorId) return null;
+      return { items: items.slice(0, -1), total, start: r.start };
+    }
     if (items.length < count + 1 || items[count]!.id !== anchorId) return null;
-    return { items: items.slice(0, count), total: r.total };
+    return { items: items.slice(0, count), total };
   }
   // 无锚点（整段加载首拉）：严格口径 —— 只有 total 未变才认这批（含 undo 截断）。
   const page = Math.min(count, GET_MESSAGES_LIMIT_MAX);
@@ -257,6 +277,65 @@ export async function fetchOlderPage(
   const items = Array.isArray(r?.items) ? r.items : [];
   if (items.length < page || r?.total !== expectTotal) return null;
   return { items, total: r.total };
+}
+
+export async function fetchOlderPage(
+  client: RpcClient,
+  sessionId: string,
+  start: number,
+  count: number,
+  anchorId: string | undefined,
+  expectTotal: number,
+): Promise<OlderPageFetchResult | null> {
+  return fetchOlderPageWith(
+    (offset, limit, beforeId) =>
+      client.call<RawMessagesSlice>(
+        'session.getMessages',
+        { sessionId, offset, limit, ...(beforeId !== undefined ? { beforeId } : {}) },
+        30_000,
+      ),
+    start,
+    count,
+    anchorId,
+    expectTotal,
+  );
+}
+
+/** 赛马单角色泳道向上翻页（复用同一锚点校验口径）。 */
+export async function fetchOlderRacePage(
+  client: RpcClient,
+  raceId: string,
+  role: RemoteRaceRole,
+  start: number,
+  count: number,
+  anchorId: string | undefined,
+  expectTotal: number,
+): Promise<{ items: RemoteMessage[]; total: number } | null> {
+  return fetchOlderPageWith(
+    (offset, limit) => client.call<{ total: number; items: RemoteMessage[] }>('race.messages', { raceId, role, offset, limit }, 30_000),
+    start,
+    count,
+    anchorId,
+    expectTotal,
+  );
+}
+
+/** 赛马单角色泳道尾部窗口拉取：保持 tail: true + limit（默认 120）与既有限制一致。 */
+export async function loadRaceTailWindow(
+  client: RpcClient,
+  raceId: string,
+  role: RemoteRaceRole,
+  limit: number = 120,
+): Promise<{ total: number; items: RemoteMessage[] }> {
+  const used = Math.max(1, Math.min(GET_MESSAGES_LIMIT_MAX, Math.floor(limit)));
+  const res = await client.call<{ total: number; items: RemoteMessage[] }>(
+    'race.messages',
+    { raceId, role, limit: used, tail: true },
+    30_000,
+  );
+  const items = Array.isArray(res?.items) ? res.items : [];
+  const total = typeof res?.total === 'number' ? res.total : items.length;
+  return { total, items };
 }
 
 export async function fetchOlderRange(
@@ -283,14 +362,16 @@ export async function fetchOlderRange(
     const page = await fetchOlderPage(client, sessionId, offset, count, anchor, expectedTotal);
     if (shouldAbort?.()) return null;
     requests += 1;
-    if (!page) return null; // 短页 / 锚点对不上（被前插顶偏）/ 无锚点时的 total 不符
+    if (!page || page.anchorMissing) return null; // 短页 / 锚点失配 / 锚点已被压缩移除
+    if (page.items.length === 0) {
+      if (page.start === 0) break;
+      return null;
+    }
     // 按**实际返回条数**记账（不是请求数）：空页不记账（无从谈密度）。
     learnPageBytes(sessionId, page.items.length, page.items);
     prefix.splice(0, 0, ...page.items);
     anchor = page.items[0]!.id;
-    // 按**实际收到**的条数推进游标（有锚点时为塞下锚点会少要一条）：若按请求的
-    // count 推进，被省掉的那一条就会成为永不回填的空洞。
-    cursor -= page.items.length;
+    cursor = typeof page.start === 'number' ? page.start : cursor - page.items.length;
   }
   return { items: prefix, requests };
 }

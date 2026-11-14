@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { computeFamilyTimestamps, SESSION_STATUS_RANK, type SessionFamilyNode } from './sessionFamily';
+import {
+  bubbleFamilyRanks,
+  computeFamilyTimestamps,
+  effectiveSessionRank,
+  SESSION_STATUS_RANK,
+  statusRank,
+  type SessionFamilyNode,
+} from './sessionFamily';
 
 describe('computeFamilyTimestamps', () => {
   it('正确计算父子孙层级中的最大时间戳，父节点不被物理修改', () => {
@@ -53,5 +60,39 @@ describe('SESSION_STATUS_RANK', () => {
     expect(SESSION_STATUS_RANK.awaiting).toBeLessThan(SESSION_STATUS_RANK.error);
     expect(SESSION_STATUS_RANK.starting).toBe(SESSION_STATUS_RANK.idle);
     expect(SESSION_STATUS_RANK.starting).toBe(SESSION_STATUS_RANK.closed);
+  });
+});
+
+describe('statusRank & effectiveSessionRank', () => {
+  it('dispatching 强制归入 running；后台任务/赛马仅在自身空闲时接管，不越权覆盖 awaiting/error', () => {
+    expect(statusRank('starting', false)).toBe(SESSION_STATUS_RANK.idle);
+    expect(statusRank('starting', true)).toBe(SESSION_STATUS_RANK.running);
+    expect(effectiveSessionRank('idle', { bgRunning: true })).toBe(SESSION_STATUS_RANK.running);
+    expect(effectiveSessionRank('starting', { raceHint: 'awaiting' })).toBe(SESSION_STATUS_RANK.awaiting);
+    expect(effectiveSessionRank('awaiting', { bgRunning: true, raceHint: 'running' })).toBe(SESSION_STATUS_RANK.awaiting);
+    expect(effectiveSessionRank('error', { bgRunning: true, raceHint: 'running' })).toBe(SESSION_STATUS_RANK.error);
+  });
+});
+
+describe('bubbleFamilyRanks', () => {
+  it('仅向上冒泡子树最优梯队，防环且断链安全，空闲子孙不被在跑祖先拉起', () => {
+    const nodes = [
+      { id: 'R', rank: SESSION_STATUS_RANK.idle },
+      { id: 'M', parentId: 'R', rank: SESSION_STATUS_RANK.idle },
+      { id: 'L', parentId: 'M', rank: SESSION_STATUS_RANK.running },
+      { id: 'R2', rank: SESSION_STATUS_RANK.running },
+      { id: 'W2', parentId: 'R2', rank: SESSION_STATUS_RANK.idle },
+      { id: 'CY1', parentId: 'CY2', rank: SESSION_STATUS_RANK.idle },
+      { id: 'CY2', parentId: 'CY1', rank: SESSION_STATUS_RANK.awaiting },
+      { id: 'ORPHAN', parentId: 'missing', rank: SESSION_STATUS_RANK.error },
+    ];
+    const ranks = bubbleFamilyRanks(nodes, (n) => n.rank);
+    expect(ranks.get('R')).toBe(SESSION_STATUS_RANK.running);
+    expect(ranks.get('M')).toBe(SESSION_STATUS_RANK.running);
+    expect(ranks.get('L')).toBe(SESSION_STATUS_RANK.running);
+    expect(ranks.get('W2')).toBe(SESSION_STATUS_RANK.idle);
+    expect(ranks.get('CY1')).toBe(SESSION_STATUS_RANK.awaiting);
+    expect(ranks.get('CY2')).toBe(SESSION_STATUS_RANK.awaiting);
+    expect(ranks.get('ORPHAN')).toBe(SESSION_STATUS_RANK.error);
   });
 });

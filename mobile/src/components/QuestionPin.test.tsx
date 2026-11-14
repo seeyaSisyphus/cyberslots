@@ -16,6 +16,7 @@ import React from 'react';
 
 import { QuestionPin, type QuestionPinProps } from './QuestionPin';
 import { useI18nStore } from '../i18n';
+import { client } from '../store/remoteStore';
 import type { RemoteMessage } from '../rpc/protocol';
 
 
@@ -268,5 +269,119 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
     expect(scroller.scrollTo).not.toHaveBeenCalled();
     expect(scroller.scrollTop).toBe(500);
     expect(msgEl2.classList.contains('search-flash')).toBe(false);
+  });
+
+  it('局部窗口上方提问尚未加载时，按需拉取轻量目录并钉住最近一条历史提问', async () => {
+    const call = vi.spyOn(client, 'call').mockResolvedValue({
+      totalMessages: 200,
+      items: [
+        { id: 'u-later', turnIndex: 2, msgIndex: 140, question: '窗口内的后续提问' },
+        { id: 'u-old', turnIndex: 0, msgIndex: 20, question: '更早的提问' },
+        { id: 'u-previous', turnIndex: 1, msgIndex: 80, question: '窗口前最近提问' },
+      ],
+    });
+    scroller.scrollTop = 100;
+    const onJump = vi.fn();
+    renderPin({
+      sessionId: 's-outline',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 100,
+      windowTotal: 200,
+      onJump,
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledWith('session.getTurnOutline', { sessionId: 's-outline' });
+    const btn = host.querySelector('button');
+    expect(btn?.textContent).toBe('窗口前最近提问');
+    act(() => {
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onJump).toHaveBeenCalledWith('u-previous');
+    expect(scroller.scrollTop).toBe(100);
+  });
+
+  it('视口进入内部缺口右侧时，优先钉住缺口内最近提问而非缺口前的已加载提问', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue({
+      totalMessages: 200,
+      items: [
+        { id: 'u-prefix', turnIndex: 0, msgIndex: 10, question: '缺口前提问' },
+        { id: 'u-gap-old', turnIndex: 1, msgIndex: 60, question: '缺口内较早提问' },
+        { id: 'u-gap-latest', turnIndex: 2, msgIndex: 140, question: '缺口内最近提问' },
+        { id: 'u-tail', turnIndex: 3, msgIndex: 160, question: '缺口后提问' },
+      ],
+    });
+    const prefix = document.createElement('div');
+    prefix.setAttribute('data-msg-id', 'u-prefix');
+    Object.defineProperty(prefix, 'offsetTop', { value: 0, configurable: true });
+    Object.defineProperty(prefix, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(prefix);
+    const tail = document.createElement('div');
+    tail.setAttribute('data-item-key', 'tail-key');
+    Object.defineProperty(tail, 'offsetTop', { value: 100, configurable: true });
+    Object.defineProperty(tail, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(tail);
+    scroller.scrollTop = 200;
+
+    renderPin({
+      sessionId: 's-gap',
+      scrollRef: { current: scroller },
+      messages: [userMsg('u-prefix', '缺口前提问')],
+      windowGapStart: 50,
+      windowGapEnd: 150,
+      windowGapTailKey: 'tail-key',
+      windowTotal: 200,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(host.querySelector('button')?.textContent).toBe('缺口内最近提问');
+  });
+
+  it('目录拉取失败后退避 5 秒自动重试，成功后恢复胶囊', async () => {
+    const call = vi
+      .spyOn(client, 'call')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({
+        totalMessages: 200,
+        items: [{ id: 'u-previous', turnIndex: 0, msgIndex: 80, question: '恢复显示的历史提问' }],
+      });
+    scroller.scrollTop = 100;
+    renderPin({
+      sessionId: 's-retry',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 100,
+      windowTotal: 200,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('button')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4999);
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('button')?.textContent).toBe('恢复显示的历史提问');
   });
 });

@@ -20,7 +20,7 @@
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
-import type { PetBubblePayload, PetMode, PetMood, PetTaskItem } from '@shared/types';
+import type { PetBubblePayload, PetMode, PetMood, PetTaskItem, ResolvedMode } from '@shared/types';
 import { boardSessionLane, isBackgroundRunning, selectBoardSessions } from '@shared/boardSessions';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
@@ -30,6 +30,7 @@ import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import { getDeviceMonitor } from '../system/deviceMonitor';
 import { log } from '../log/logger';
 import { nonTaskbarWindowOptions, applyFloatingWindowTitle } from '../windowHints';
+import { resolveMode } from '../windowTheme';
 import { PetBubbleWindow } from './PetBubbleWindow';
 
 // 帧画布 924:889 等比缩到桌面尺寸（200x192 → 100x96，按需求减半）
@@ -66,6 +67,7 @@ export class PetWindow {
     this.bubble = new PetBubbleWindow(this.settings, ({ sessionId }) => {
       this.focusMain(sessionId);
     });
+    this.bubble.setTheme(resolveMode(this.settings.get().themeMode ?? 'light'));
 
     if (sessions) this.bindSessions(sessions);
 
@@ -129,6 +131,11 @@ export class PetWindow {
     }
   }
 
+  /** 同步主窗口外观主题到萌宠伴随气泡。 */
+  setTheme(mode: ResolvedMode): void {
+    this.bubble.setTheme(mode);
+  }
+
   private handlePetHover(hovering: boolean): void {
     if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
 
@@ -144,6 +151,7 @@ export class PetWindow {
           body: content.body,
           sessionId: content.sessionId,
           tasks: content.tasks,
+          autoExpand: (content.tasks?.length ?? 0) > 1,
         },
         this.win.getBounds(),
         true,
@@ -167,14 +175,14 @@ export class PetWindow {
       if (lane === 'inbox' && s.status === 'awaiting') {
         tasks.push({
           id: s.id,
-          title: s.title ? `待审批：${s.title}` : '等待你的审批 ✦',
+          title: s.title || '等待你的审批',
           kind: 'awaiting',
           body: '有权限或方案待确认 · 点击快速处理',
         });
       } else if (lane === 'inbox' || lane === 'interrupted') {
         tasks.push({
           id: s.id,
-          title: s.title ? `中断报错：${s.title}` : '任务遇到异常中断',
+          title: s.title || '任务遇到异常中断',
           kind: 'error',
           body: s.interrupted ? '任务已被手动打断' : '发生执行报错或阻断 · 点击排查问题',
         });
@@ -182,7 +190,7 @@ export class PetWindow {
         const live = this.sessions?.getLiveSnippet(s.id);
         tasks.push({
           id: s.id,
-          title: s.title ? `运行中：${s.title}` : '正在执行任务中 ✦',
+          title: s.title || '正在执行任务中',
           kind: 'working',
           body: live || '正在思考与处理任务…',
         });
@@ -250,10 +258,7 @@ export class PetWindow {
   private handleLiveActivity(sessionId: string, snippet: string): void {
     if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
     if (this.bubble.isHoverActive() || this.bubble.isNotificationActive()) {
-      const curSid = this.bubble.getCurrentSessionId();
-      if (!curSid || curSid === sessionId) {
-        this.bubble.updateBodyText(snippet, sessionId);
-      }
+      this.bubble.updateBodyText(snippet, sessionId);
     }
   }
 

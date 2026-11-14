@@ -60,10 +60,22 @@ describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
 
     // 验证包含核心筛选项
     expect(menuInBody!.textContent).toContain('更新时间');
+    expect(menuInBody!.textContent).toContain('进行中优先');
     expect(menuInBody!.textContent).toContain('创建时间');
     expect(menuInBody!.textContent).toContain('运行中');
     expect(menuInBody!.textContent).toContain('隐藏无对话的工作区与项目');
     expect(menuInBody!.textContent).toContain('重置');
+
+    // 点击「进行中优先」应切换到 status 排序，触发按钮变高亮
+    const statusSortBtn = Array.from(menuInBody!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('进行中优先'),
+    );
+    expect(statusSortBtn).toBeDefined();
+    await act(async () => {
+      statusSortBtn!.click();
+    });
+    expect(useChatStore.getState().filter.sort).toBe('status');
+    expect(trigger!.className).toContain('text-accent');
 
     // 默认开启；点击后关闭，且落盘为显式 '0'
     const hideEmpty = Array.from(menuInBody!.querySelectorAll('button')).find((b) =>

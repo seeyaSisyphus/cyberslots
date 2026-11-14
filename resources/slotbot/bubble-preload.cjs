@@ -44,4 +44,13 @@ contextBridge.exposeInMainWorld('bubbleAPI', {
       }
     });
   },
+  onTheme: (callback) => {
+    ipcRenderer.on('pet:bubble-theme', (_event, mode) => {
+      try {
+        callback(mode);
+      } catch (err) {
+        console.error('bubble theme error:', err);
+      }
+    });
+  },
 });

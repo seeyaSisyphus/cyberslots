@@ -15,7 +15,13 @@
 
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { EngineId, SessionSummary } from '../rpc/protocol';
-import { computeFamilyTimestamps, SESSION_STATUS_RANK, type SessionFamilyNode } from '@shared/sessionFamily';
+import {
+  bubbleFamilyRanks,
+  computeFamilyTimestamps,
+  effectiveSessionRank,
+  statusRank,
+  type SessionFamilyNode,
+} from '@shared/sessionFamily';
 import type { RaceSortSignal } from './RaceStatusPill';
 
 export interface ArrangedSessionRow {
@@ -56,12 +62,7 @@ export function mergeSessionUniverse(
 /** 会话列表排序键（移动端首页）。updatedAt 为默认（与桌面侧栏一致）；标题/状态/未读为快速整理。 */
 export type SessionSortKey = 'updatedAt' | 'updatedAtAsc' | 'title' | 'status' | 'unread';
 
-export function statusRank(status: SessionSummary['status'], dispatching = false): number {
-  // dispatching 是本地派发在途，直接进「进行中」梯队；starting 只是引擎启动，
-  // 与对话是否进行中无关：不进入「进行中优先」的第一梯队（SESSION_STATUS_RANK SSOT）。
-  if (dispatching) return 0;
-  return SESSION_STATUS_RANK[status] ?? 3;
-}
+export { statusRank };
 
 /** 空信号表（默认参数与无赛马场景共用的稳定引用，避免每次渲染新建）。 */
 export const EMPTY_RACE_SIGNALS: ReadonlyMap<string, RaceSortSignal> = new Map();
@@ -88,42 +89,8 @@ export function raceFamilyUniverse(
   return nodes;
 }
 
-/**
- * 家族状态冒泡（仅「进行中优先」排序键使用；排序期内存推导、不落盘）。
- *
- * 树形拓扑（arrangeSessions）下家族块的渲染位置由根行决定，子分支自身的
- * 排序梯队对渲染位置无效 —— 「worktree 合并冲突子分支在跑、根会话 idle」时
- * 只看自身状态会把整族沉到空闲堆（2026-10-30 用户报障；树形化之前扁平列表
- * 里在跑的子分支自己就能排到最前，树形化后该行为丢失）。
- * 与 computeFamilyTimestamps 同构：沿 parentId 链把每个会话的有效状态梯队
- * （rankOf：自身状态 + 派发在途 + 后台任务 + 赛马信号）向祖先冒泡取子树最优，
- * 宇宙、防环与断链语义一致。只影响排序；卡片状态徽标 / 未读黄点等展示层仍恒用
- * 会话自身值（未读不冒泡）。
- */
-function bubbleFamilyRanks(
-  universe: readonly SessionSummary[],
-  effRank: (s: SessionSummary) => number,
-): Map<string, number> {
-  const byId = new Map(universe.map((s) => [s.id, s] as const));
-  const family = new Map<string, number>();
-  for (const s of universe) family.set(s.id, effRank(s));
-  for (const s of universe) {
-    const rank = family.get(s.id);
-    if (rank === undefined) continue;
-    let cur = s.parentId;
-    const seen = new Set<string>([s.id]);
-    while (cur) {
-      if (seen.has(cur)) break; // 防环
-      seen.add(cur);
-      const parent = byId.get(cur);
-      if (!parent) break; // 宇宙断链：与家族时间戳冒泡同语义
-      const curRank = family.get(cur);
-      if (curRank !== undefined && rank < curRank) family.set(cur, rank);
-      cur = parent.parentId;
-    }
-  }
-  return family;
-}
+// 家族状态冒泡实现已上提至 @shared/sessionFamily（bubbleFamilyRanks / effectiveSessionRank），
+// 桌面侧栏与移动端「进行中优先」排序共用同一份逻辑，只保留调用处传入各自信号表（dispatching/bgRunning/raceSignals）。
 
 /**
  * 首页会话列表排序：家族聚合仅用于排序期时间推导（内存实时计算、不落盘），
@@ -153,17 +120,12 @@ export function sortSessions(
   const arr = [...list];
   const familyTimes = computeFamilyTimestamps(raceFamilyUniverse(universe, raceSignals));
   const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
-  const rankOf = (s: SessionSummary): number => {
-    const own = statusRank(s.status, dispatching[s.id]);
-    if (own < SESSION_STATUS_RANK.idle) return own;
-    // 自身已是 running/awaiting/error 时以自身为准（上面已早退）；只有空闲梯队
-    // 才由后台任务接管 —— 与赛马信号的越权规则同构。
-    if (bgRunning?.has(s.id)) return SESSION_STATUS_RANK.running;
-    const hint = raceSignals.get(s.id)?.hint;
-    if (hint === 'running') return SESSION_STATUS_RANK.running;
-    if (hint === 'awaiting') return SESSION_STATUS_RANK.awaiting;
-    return own;
-  };
+  const rankOf = (s: SessionSummary): number =>
+    effectiveSessionRank(s.status, {
+      dispatching: dispatching[s.id],
+      bgRunning: bgRunning?.has(s.id),
+      raceHint: raceSignals.get(s.id)?.hint ?? undefined,
+    });
   switch (key) {
     case 'updatedAtAsc':
       arr.sort((a, b) => a.updatedAt - b.updatedAt);

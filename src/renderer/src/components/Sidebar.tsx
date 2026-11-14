@@ -68,13 +68,25 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
+  const sending = useChatStore((s) => s.sending);
+  const dispatching = useChatStore((s) => s.dispatching);
   const bgRunning = useBackgroundRunningIds();
-  const visible = useMemo(
-    () => applyFilter(sessions.filter(isSidebarMember), filter, worktreePending, sessions, bgRunning),
-    [sessions, filter, worktreePending, bgRunning],
+  const races = useRaceStore((s) => s.races);
+  // 赛马状态按宿主会话预聚合（行/组头 O(1) 查表，替代每行 Object.values 扫描）。
+  const raceIndex = useMemo(() => indexRacesByHost(races), [races]);
+  const sortSignals = useMemo(
+    () => ({ sending, dispatching, raceIndex, bgRunning }),
+    [sending, dispatching, raceIndex, bgRunning],
   );
-  // 分组排序跟随筛选菜单的「更新时间 / 创建时间」：工作区与项目同口径。
-  const groups = useMemo(() => groupSessions(visible, workspaces, sessions, filter.sort), [visible, workspaces, sessions, filter.sort]);
+  const visible = useMemo(
+    () => applyFilter(sessions.filter(isSidebarMember), filter, worktreePending, sessions, bgRunning, sortSignals),
+    [sessions, filter, worktreePending, bgRunning, sortSignals],
+  );
+  // 分组排序跟随筛选菜单的「更新时间 / 进行中优先 / 创建时间」：工作区与项目同口径。
+  const groups = useMemo(
+    () => groupSessions(visible, workspaces, sessions, filter.sort, sortSignals),
+    [visible, workspaces, sessions, filter.sort, sortSignals],
+  );
   // 「隐藏无对话的工作区/项目」只影响渲染集合，不改变分组数据与成员判定。
   const displayGroups = useMemo(
     () => filterEmptyGroups(groups, filter.hideEmptyGroups, freshWorkspaceId ? new Set([freshWorkspaceId]) : undefined),
@@ -86,9 +98,6 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   }, [freshWorkspaceId, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
-  const races = useRaceStore((s) => s.races);
-  // 赛马状态按宿主会话预聚合（行/组头 O(1) 查表，替代每行 Object.values 扫描）。
-  const raceIndex = useMemo(() => indexRacesByHost(races), [races]);
   const inboxCount = useMemo(() => {
     // 宿主已归档的赛马不计入角标（与总控台泳道/待办口径一致）。
     const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
@@ -399,8 +408,9 @@ export {
   RAIL_LEAD_W,
   RAIL_LINE_COLOR,
   RAIL_STEP,
+  sessionRankForSort,
 } from './sidebar/sidebarModel';
-export type { ArrangedRow, Groups, HostRaceState, RailLine, SidebarSort, SidebarTreeOrder, WorkspaceNameProjection } from './sidebar/sidebarModel';
+export type { ArrangedRow, Groups, HostRaceState, RailLine, SidebarSort, SidebarSortSignals, SidebarTreeOrder, WorkspaceNameProjection } from './sidebar/sidebarModel';
 export {
   ArrangedRows,
   LEAD_SLOT_CLS,

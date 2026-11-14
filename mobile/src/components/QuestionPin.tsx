@@ -8,10 +8,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { RemoteMessage } from '../rpc/protocol';
+import type { RemoteMessage, RemoteTurnOutlineItem, RemoteTurnOutlineResult } from '../rpc/protocol';
 import { isPinnableQuestion } from '@shared/questionPin';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { client } from '../store/remoteStore';
 
 export interface QuestionPinProps {
   sessionId: string;
@@ -22,7 +23,169 @@ export interface QuestionPinProps {
    *  true 期间不播入场动画、冻结上推位移，避免定位过程中胶囊因目标切换重挂重播
    *  造成的闪动。不写 scrollTop、不接管事务，也不影响上报的目标 id。 */
   jumping?: boolean;
+  /** 局部窗口在全量历史中的起始下标（>0 时上方仍有未加载历史，越过已加载提问顶线后回落回合目录）。 */
+  windowStart?: number;
+  /** 局部窗口内部缺口（[windowGapStart, windowGapEnd) 未加载）；windowGapTailKey 为缺口右侧首项 key。 */
+  windowGapStart?: number;
+  windowGapEnd?: number;
+  windowGapTailKey?: string;
+  /** 会话总消息数（缩小或缺口越界时主动淘汰陈旧目录缓存）。 */
+  windowTotal?: number;
   onJump: (msgId: string) => void;
+}
+
+interface OutlineCache {
+  sessionId: string;
+  totalMessages: number;
+  items: RemoteTurnOutlineItem[];
+}
+
+function escapeAttrValue(val: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(val)
+    : val.replace(/["\\]/g, '\\$&');
+}
+
+function findMsgNode(scroller: HTMLElement, id: string): HTMLElement | null {
+  if (!id) return null;
+  const esc = escapeAttrValue(id);
+  const node =
+    scroller.querySelector(`[data-msg-id="${esc}"]`) ??
+    scroller.querySelector(`[data-message-ids~="${esc}"]`);
+  return node instanceof HTMLElement ? node : null;
+}
+
+function findAnchorNode(scroller: HTMLElement, key: string): HTMLElement | null {
+  if (!key) return null;
+  const esc = escapeAttrValue(key);
+  const node =
+    scroller.querySelector(`[data-item-key="${esc}"]`) ??
+    scroller.querySelector(`[data-msg-id="${esc}"]`) ??
+    scroller.querySelector(`[data-message-ids~="${esc}"]`);
+  return node instanceof HTMLElement ? node : null;
+}
+
+/** 优先用实时盒模型测量相对滚动容器内容顶部的 y 坐标（规避 .view-enter transform 或父容器偏移造成 offsetTop 失准）；
+ *  jsdom 零排版单测（clientHeight === 0 且 rect 全 0）回退 offsetTop。 */
+function nodeTopInScroller(scroller: HTMLElement, node: HTMLElement): number {
+  const sr = scroller.getBoundingClientRect();
+  const nr = node.getBoundingClientRect();
+  if (scroller.clientHeight > 0 && (sr.height > 0 || nr.height > 0 || nr.top !== 0 || sr.top !== 0)) {
+    return nr.top - sr.top + scroller.scrollTop;
+  }
+  return node.offsetTop;
+}
+
+function nodeHeightOf(node: HTMLElement): number {
+  const h = node.offsetHeight;
+  return h > 0 ? h : node.getBoundingClientRect().height;
+}
+
+function formatOutlineLabel(item: RemoteTurnOutlineItem, imageLabel: string): string {
+  if (item.imageOnly) return imageLabel;
+  const text = (typeof item.question === 'string' ? item.question : '').replace(/\s+/g, ' ').trim();
+  return text || imageLabel;
+}
+
+function findLastOutlineInRange(
+  items: readonly RemoteTurnOutlineItem[],
+  minIdx: number,
+  maxExclusive: number,
+): RemoteTurnOutlineItem | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.msgIndex < maxExclusive && it.msgIndex >= minIdx) return it;
+  }
+  return null;
+}
+
+function resolvePinnedState(opts: {
+  scroller: HTMLElement;
+  userMsgs: readonly Extract<RemoteMessage, { kind: 'user' }>[];
+  outlineItems: readonly RemoteTurnOutlineItem[] | null;
+  windowStart: number;
+  windowGapStart?: number;
+  windowGapEnd?: number;
+  windowGapTailKey?: string;
+  imageLabel: string;
+}): {
+  pinned: { id: string; text: string } | null;
+  nextTop: number | undefined;
+  needsOutline: boolean;
+} {
+  const {
+    scroller,
+    userMsgs,
+    outlineItems,
+    windowStart,
+    windowGapStart,
+    windowGapEnd,
+    windowGapTailKey,
+    imageLabel,
+  } = opts;
+  const line = scroller.scrollTop + 4;
+  let cur: { id: string; text: string } | null = null;
+  let curNode: HTMLElement | null = null;
+  let nextTop: number | undefined; // 下一条提问顶缘相对视口的 y (px)
+
+  for (const m of userMsgs) {
+    const node = findMsgNode(scroller, m.id);
+    if (!node) continue;
+    const nodeTop = nodeTopInScroller(scroller, node);
+    const nodeHeight = nodeHeightOf(node);
+    if (nodeTop + nodeHeight < line) {
+      const label = (typeof m.text === 'string' ? m.text : '').replace(/\s+/g, ' ').trim();
+      cur = { id: m.id, text: label || imageLabel };
+      curNode = node;
+    } else {
+      nextTop = nodeTop - scroller.scrollTop;
+      break;
+    }
+  }
+
+  const hasGap = windowGapStart != null && windowGapEnd != null && windowGapEnd > windowGapStart;
+  const tailNode = hasGap && windowGapTailKey ? findAnchorNode(scroller, windowGapTailKey) : null;
+  const tailNodeTop = tailNode ? nodeTopInScroller(scroller, tailNode) : 0;
+  const curNodeTop = curNode ? nodeTopInScroller(scroller, curNode) : 0;
+  const inGapTail =
+    hasGap &&
+    tailNode != null &&
+    tailNodeTop < line &&
+    (curNode == null || curNodeTop < tailNodeTop);
+  let minIdx = 0;
+  let maxExclusive = 0;
+  let needsOutline = false;
+  if (inGapTail && windowGapEnd != null) {
+    needsOutline = true;
+    minIdx = cur != null && windowGapStart != null ? windowGapStart : 0;
+    maxExclusive = windowGapEnd;
+  } else if (cur == null && windowStart > 0) {
+    needsOutline = true;
+    maxExclusive = windowStart;
+  }
+
+  if (!needsOutline) return { pinned: cur, nextTop, needsOutline: false };
+
+  // 顶部「↑ 上滑或点击加载更早消息」仍占着顶区时不叠放兜底胶囊，只先预取目录以便滑过即显。
+  const loader = cur == null ? scroller.querySelector('.history-loader-in') : null;
+  const loaderHeight = loader instanceof HTMLElement ? nodeHeightOf(loader) : 0;
+  const blockedByLoader =
+    loader instanceof HTMLElement &&
+    loaderHeight > 0 &&
+    nodeTopInScroller(scroller, loader) + loaderHeight - scroller.scrollTop > 8;
+  if (blockedByLoader) return { pinned: null, nextTop, needsOutline: true };
+
+  if (outlineItems && outlineItems.length > 0) {
+    const hit = findLastOutlineInRange(outlineItems, minIdx, maxExclusive);
+    if (hit) {
+      return {
+        pinned: { id: hit.id, text: formatOutlineLabel(hit, imageLabel) },
+        nextTop,
+        needsOutline: true,
+      };
+    }
+  }
+  return { pinned: cur, nextTop, needsOutline: true };
 }
 
 export function QuestionPin({
@@ -31,6 +194,11 @@ export function QuestionPin({
   messages,
   hidden,
   jumping,
+  windowStart = 0,
+  windowGapStart,
+  windowGapEnd,
+  windowGapTailKey,
+  windowTotal = 0,
   onJump,
 }: QuestionPinProps): JSX.Element | null {
   const t = useT();
@@ -38,6 +206,21 @@ export function QuestionPin({
   // 下一条提问逼近顶边缘时把胶囊向上推出的位移（≤0，sticky 分组头手感）。
   const [push, setPush] = useState(0);
   const pinRef = useRef<HTMLButtonElement>(null);
+  const [outline, setOutline] = useState<OutlineCache | null>(null);
+  const [wantsOutline, setWantsOutline] = useState(false);
+  const [outlineRetryTick, setOutlineRetryTick] = useState(0);
+  const inFlightRef = useRef<string | null>(null);
+  const doneSigRef = useRef<string | null>(null);
+  const failAtRef = useRef<{ sig: string; at: number } | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    },
+    [],
+  );
 
   // 判据唯一真源 @shared/questionPin（含「纯图片提问也算一问」「赛马结果不算提问」）；
   // 类型收窄留在本端（两端消息类型不同）。
@@ -49,36 +232,96 @@ export function QuestionPin({
     [messages],
   );
 
-  // 当前钉住的提问 = 底缘已越过视口顶边缘的最后一条 user 消息；
+  const hasOlder =
+    windowStart > 0 || (windowGapStart != null && windowGapEnd != null && windowGapEnd > windowGapStart);
+  const sessionOutline = outline?.sessionId === sessionId ? outline : null;
+  const hiddenHistoryEnd = Math.max(windowStart, windowGapEnd ?? 0);
+  const outlineStale =
+    !sessionOutline ||
+    (windowTotal > 0 && windowTotal < sessionOutline.totalMessages) ||
+    hiddenHistoryEnd > sessionOutline.totalMessages;
+  const fetchKey = `${sessionId}:${sessionOutline?.totalMessages ?? -1}:${hiddenHistoryEnd}`;
+
+  useEffect(() => {
+    doneSigRef.current = null;
+    failAtRef.current = null;
+  }, [sessionId]);
+  useEffect(() => {
+    if (!wantsOutline || !hasOlder || hidden || !outlineStale) return;
+    if (inFlightRef.current === fetchKey || doneSigRef.current === fetchKey) return;
+    if (failAtRef.current?.sig === fetchKey && Date.now() - failAtRef.current.at < 5000) return;
+    let cancelled = false;
+    inFlightRef.current = fetchKey;
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = null;
+    void client
+      .call<RemoteTurnOutlineResult>('session.getTurnOutline', { sessionId })
+      .then((res) => {
+        if (cancelled) return;
+        inFlightRef.current = null;
+        doneSigRef.current = fetchKey;
+        failAtRef.current = null;
+        const raw = Array.isArray(res?.items) ? res.items : [];
+        const total = typeof res?.totalMessages === 'number' ? res.totalMessages : 0;
+        setOutline({
+          sessionId,
+          totalMessages: total,
+          items: [...raw].sort((a, b) => a.msgIndex - b.msgIndex),
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        inFlightRef.current = null;
+        failAtRef.current = { sig: fetchKey, at: Date.now() };
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null;
+          if (failAtRef.current?.sig === fetchKey) setOutlineRetryTick((tick) => tick + 1);
+        }, 5000);
+      });
+    return () => {
+      cancelled = true;
+      if (inFlightRef.current === fetchKey) inFlightRef.current = null;
+    };
+  }, [sessionId, wantsOutline, hasOlder, hidden, outlineStale, fetchKey, outlineRetryTick]);
+
+  // 当前钉住的提问 = 底缘已越过视口顶边缘的最后一条 user 消息（局部窗口缺前文时回落回合目录）；
   // 同时盯住下一条提问：它的顶缘进入胶囊区域时计算上推位移，避免重叠。
   const update = useCallback(() => {
     const scroller = scrollRef.current;
     if (!scroller || hidden) {
       setPinned(null);
       setPush(0);
+      setWantsOutline(false);
       return;
     }
-    const line = scroller.scrollTop + 4;
-    let cur: { id: string; text: string } | null = null;
-    let nextTop: number | undefined; // 下一条提问顶缘相对视口的 y (px)
-
-    for (const m of userMsgs) {
-      const node = scroller.querySelector(`[data-msg-id="${m.id}"]`);
-      if (!(node instanceof HTMLElement)) continue;
-      if (node.offsetTop + node.offsetHeight < line) {
-        const label = (typeof m.text === 'string' ? m.text : '').replace(/\s+/g, ' ').trim();
-        cur = { id: m.id, text: label || t('pinnedQuestionImage') };
-      } else {
-        nextTop = node.offsetTop - scroller.scrollTop;
-        break;
-      }
-    }
-
-    setPinned((prev) => (prev?.id === cur?.id && prev?.text === cur?.text ? prev : cur));
+    const res = resolvePinnedState({
+      scroller,
+      userMsgs,
+      outlineItems: sessionOutline?.items ?? null,
+      windowStart,
+      windowGapStart,
+      windowGapEnd,
+      windowGapTailKey,
+      imageLabel: t('pinnedQuestionImage'),
+    });
+    setWantsOutline((prev) => (prev === res.needsOutline ? prev : res.needsOutline));
+    setPinned((prev) =>
+      prev?.id === res.pinned?.id && prev?.text === res.pinned?.text ? prev : res.pinned,
+    );
     const pinH = pinRef.current?.offsetHeight ?? 30;
     // 胶囊占据顶部 8px(pt-2) + 自身高度；下一条提问顶缘侵入该区域（含 6px 间隙）时按侵入量上推
-    setPush(cur && nextTop != null ? Math.min(0, nextTop - (8 + pinH + 6)) : 0);
-  }, [userMsgs, scrollRef, hidden, t]);
+    setPush(res.pinned && res.nextTop != null ? Math.min(0, res.nextTop - (8 + pinH + 6)) : 0);
+  }, [
+    userMsgs,
+    scrollRef,
+    hidden,
+    t,
+    sessionOutline,
+    windowStart,
+    windowGapStart,
+    windowGapEnd,
+    windowGapTailKey,
+  ]);
 
   const updateRef = useRef(update);
   updateRef.current = update;
@@ -108,10 +351,10 @@ export function QuestionPin({
     };
   }, [scrollRef, sessionId]);
 
-  // 消息增删或隐藏状态翻转时立即重算
+  // 消息增删、局部窗口边界/目录更新或隐藏状态翻转时立即重算
   useEffect(() => {
     updateRef.current();
-  }, [userMsgs, hidden]);
+  }, [update]);
 
   const jump = useCallback((): void => {
     if (!pinned) return;

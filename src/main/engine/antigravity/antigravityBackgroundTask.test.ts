@@ -3,9 +3,20 @@ import { describe, expect, it } from 'vitest';
 import { antigravityBackgroundTaskId, parseAntigravityTaskCompletion, parseAntigravityTaskWaitInput } from './antigravityBackgroundTask';
 
 describe('antigravityBackgroundTask', () => {
-  it('只从真实后台回执提取 task id，不从 WaitMsBeforeAsync 猜测', () => {
+  it('只从真实后台回执头提取 task id，前台命令输出或源码引用绝不误判', () => {
     expect(antigravityBackgroundTaskId('Tool is running as a background task with task id: bf2fce03-86e3-4710-ae68-00662d07724a/task-143\nTask Description: npm run typecheck')).toBe('bf2fce03-86e3-4710-ae68-00662d07724a/task-143');
+    expect(antigravityBackgroundTaskId('Created At: 2026-11-14T21:39:47+08:00\nTool is running as a background task with task id: 58c62f9c-21f2-4aeb-a8e4-dc6713a8f9bd/task-32\nTask Description: rg -n foo')).toBe('58c62f9c-21f2-4aeb-a8e4-dc6713a8f9bd/task-32');
     expect(antigravityBackgroundTaskId('Command exited with code 0.')).toBeUndefined();
+    // 真机回归（AGY自动切号续跑）：前台 rg 命中测试源码字符串或原样打印回执文本时不得提取幽灵 taskId
+    expect(antigravityBackgroundTaskId(
+      'Created At: 2026-11-14T21:50:50+08:00\nCompleted At: 2026-11-14T21:50:57+08:00\nCommand exited with code 0.\n\nCommand output:\n954: text: \'Tool is running as a background task with task id: \' + state.sessionId + \'/task-1\'\nTool is running as a background task with task id: 58c62f9c-21f2-4aeb-a8e4-dc6713a8f9bd/task-1',
+    )).toBeUndefined();
+    expect(antigravityBackgroundTaskId(
+      'The tool\'s output was truncated due to being too long.\n\nTool is running as a background task with task id: session-1/task-9',
+    )).toBeUndefined();
+    expect(antigravityBackgroundTaskId(
+      'Showing lines 1-10 of 10\n1: Tool is running as a background task with task id: session-1/task-9',
+    )).toBeUndefined();
   });
 
   it('识别真实 task finished 通知并读出失败退出码', () => {
@@ -31,8 +42,27 @@ describe('antigravityBackgroundTask', () => {
     expect(parseAntigravityTaskWaitInput(`<SYSTEM_MESSAGE>\n[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\nCommand exited with code 0.</SYSTEM_MESSAGE>`)).toBeUndefined();
   });
 
+  it('识别 manage_task(kill) 取消通知（was canceled with result）并标记 canceled', () => {
+    const taskId = '70ac1ae1-decc-46ee-962d-08f526cd232f/task-331';
+    const text = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-14T02:28:56Z sender=${taskId} priority=MESSAGE_PRIORITY_LOW content=Task id "${taskId}" was canceled with result:\nTool execution was canceled\nLog: file:///tmp/task-331.log\n</SYSTEM_MESSAGE>`;
+    expect(parseAntigravityTaskCompletion(text)).toEqual({
+      taskId,
+      canceled: true,
+      text: `Task id "${taskId}" was canceled with result:\nTool execution was canceled\nLog: file:///tmp/task-331.log`,
+      output: 'Tool execution was canceled\nLog: file:///tmp/task-331.log',
+    });
+    const ukText = `<SYSTEM_MESSAGE>\n[Message] sender=${taskId} content=Task id "${taskId}" was cancelled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>`;
+    expect(parseAntigravityTaskCompletion(ukText)).toMatchObject({
+      taskId,
+      canceled: true,
+      output: 'Tool execution was canceled',
+    });
+    expect(parseAntigravityTaskWaitInput(text)).toBeUndefined();
+  });
+
   it('非完成任务、子代理消息和普通用户回声不命中', () => {
     expect(parseAntigravityTaskCompletion('<SYSTEM_MESSAGE>\n[Message] sender=session/task-1 content=Task: session/task-1\nStatus: RUNNING')).toBeUndefined();
+    expect(parseAntigravityTaskCompletion('<SYSTEM_MESSAGE>\n[Message] sender=session/task-2 content=Task id "session/task-1" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>')).toBeUndefined();
     expect(parseAntigravityTaskCompletion('用户消息：继续')).toBeUndefined();
     expect(parseAntigravityTaskCompletion('<SYSTEM_MESSAGE>\n[Message] sender=41f7a528-f383-4340-bd5f-cab108c14233 content=done')).toBeUndefined();
   });

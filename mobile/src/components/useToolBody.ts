@@ -68,3 +68,30 @@ export function useMessageBody(msg: ToolCallMsg): {
 /** 展开性判据的统一口径：值已内联 → 有；未内联但带 deferred 标记 → 有（需取回）。
  *  消费端永不感知阈值，只看 `!!值 || !!标记`。 */
 export const hasBody = (value: unknown, deferred: true | undefined): boolean => !!value || !!deferred;
+
+export interface ResolvedEditCardBody {
+  patch?: string;
+  diff?: { path: string; oldText?: string; newText?: string };
+  detail?: string;
+  hasLoadedBody: boolean;
+  hasDetail: boolean;
+}
+
+/** 合并 EditCard 内联字段与 messageBody 按需正文（把分支预算收口在 Hook 模块，守住 TurnParts 体量基线）。 */
+export function resolveEditCardBody(
+  msg: ToolCallMsg,
+  body: RemoteMessageBody | undefined,
+  active: boolean,
+): ResolvedEditCardBody {
+  const patch = msg.patch ?? body?.patch;
+  const inlineDiff =
+    msg.diff && !msg.diffDeferred && (msg.diff.oldText != null || msg.diff.newText != null)
+      ? msg.diff
+      : undefined;
+  const diff = inlineDiff ?? body?.diff ?? (!msg.diffDeferred ? msg.diff : undefined);
+  const detail = msg.detail ?? body?.detail;
+  const hasLoadedBody = !!(patch || diff || detail);
+  const hasDetail =
+    !active && !!(hasLoadedBody || msg.patchDeferred || msg.diffDeferred || msg.detailDeferred);
+  return { patch, diff, detail, hasLoadedBody, hasDetail };
+}

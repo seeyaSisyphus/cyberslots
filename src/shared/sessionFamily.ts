@@ -35,6 +35,72 @@ export const SESSION_STATUS_RANK: Record<SessionStatus, number> = {
   closed: 3,
 };
 
+/** 仅按会话自身 status（叠加本地发送/投递在途）映射排序梯队。 */
+export function statusRank(status: SessionStatus, dispatching = false): number {
+  // dispatching 是本地派发在途，直接进「进行中」梯队；starting 只是引擎启动，
+  // 与对话是否进行中无关：不进入「进行中优先」的第一梯队（SESSION_STATUS_RANK SSOT）。
+  if (dispatching) return SESSION_STATUS_RANK.running;
+  return SESSION_STATUS_RANK[status] ?? SESSION_STATUS_RANK.idle;
+}
+
+export interface EffectiveStatusRankSignals {
+  dispatching?: boolean;
+  bgRunning?: boolean;
+  raceHint?: 'running' | 'awaiting';
+}
+
+/**
+ * 计算单个会话在「进行中优先」排序下的有效状态梯队：
+ *   1. 本地发送/投递在途（dispatching）或自身 running → 0（running）；
+ *   2. 自身明确非空闲（awaiting=1 / error=2）时直接以此为准，不被后台或赛马信号越权改写；
+ *   3. 自身处空闲梯队（starting/idle/closed）时，依次由后台任务（bgRunning → running）
+ *      或名下赛马信号（running=0 / awaiting=1）接管。
+ */
+export function effectiveSessionRank(
+  status: SessionStatus,
+  signals: EffectiveStatusRankSignals = {},
+): number {
+  const own = statusRank(status, signals.dispatching);
+  if (own < SESSION_STATUS_RANK.idle) return own;
+  if (signals.bgRunning) return SESSION_STATUS_RANK.running;
+  if (signals.raceHint === 'running') return SESSION_STATUS_RANK.running;
+  if (signals.raceHint === 'awaiting') return SESSION_STATUS_RANK.awaiting;
+  return own;
+}
+
+/**
+ * 计算每个会话及其子树中的最高优先级状态（rank 数值越小越靠前）。
+ * 用于「进行中优先」排序：子树中任一分支仍在 running/awaiting/error，整块家族树
+ * 同步浮至对应梯队，而不破坏组内树形根先行的拓扑顺序；父级自身状态字段不持久化改写。
+ *
+ * 与 computeFamilyTimestamps 同口径：只在「全量家族宇宙」上运行（缺失父节点停在断链处，
+ * 防环保护），且严格单向向上冒泡（空闲子分支不被运行中的祖先拉进进行中梯队）。
+ */
+export function bubbleFamilyRanks<T extends { id: string; parentId?: string }>(
+  universe: readonly T[],
+  effRank: (s: T) => number,
+): Map<string, number> {
+  const byId = new Map(universe.map((s) => [s.id, s] as const));
+  const family = new Map<string, number>();
+  for (const s of universe) family.set(s.id, effRank(s));
+  for (const s of universe) {
+    const rank = family.get(s.id);
+    if (rank === undefined) continue;
+    let cur = s.parentId;
+    const seen = new Set<string>([s.id]);
+    while (cur) {
+      if (seen.has(cur)) break; // 防环
+      seen.add(cur);
+      const parent = byId.get(cur);
+      if (!parent) break; // 宇宙断链：与家族时间戳冒泡同语义
+      const curRank = family.get(cur);
+      if (curRank !== undefined && rank < curRank) family.set(cur, rank);
+      cur = parent.parentId;
+    }
+  }
+  return family;
+}
+
 /**
  * 计算每个会话及其所有子孙的最大 updatedAt。
  * 父级会话继承其子孙的最大时间戳用于排序，但不物理改写父级本身的 updatedAt。

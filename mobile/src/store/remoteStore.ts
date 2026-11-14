@@ -3106,13 +3106,13 @@ export {
   loadRuntimeWithClient as loadRuntime,
 };
 
-async function fetchOlderPageWithClient(
+function fetchOlderPageWithClient(
   sessionId: string,
   start: number,
   count: number,
   anchorId: string | undefined,
   expectTotal: number,
-): Promise<{ items: RemoteMessage[]; total: number } | null> {
+) {
   return rpcFetchOlderPage(client, sessionId, start, count, anchorId, expectTotal);
 }
 

@@ -71,7 +71,7 @@ import { CompactionCard } from './CompactionCard';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 // 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
-import { useMessageBody } from './useToolBody';
+import { resolveEditCardBody, useMessageBody } from './useToolBody';
 import { SkillProposalCard } from './SkillProposalCard';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { RowIconSlot } from './RowIconSlot';
@@ -1572,10 +1572,8 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const proposed = msg.status === 'proposed';
   const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify)\s+/i, '')).trim();
   const file = rawTarget.split(/[\\/]/).pop()?.trim() || rawTarget;
-  const hasDetail = !active && !!(msg.patch || msg.diff || msg.detail || msg.detailDeferred);
-  // 大正文未随帧时（detailDeferred）点按先取回全文，再展开。
   const { body, loading, ensure } = useMessageBody(msg);
-  const effDetail = msg.detail ?? body?.detail;
+  const { patch: effPatch, diff: effDiff, detail: effDetail, hasLoadedBody, hasDetail } = resolveEditCardBody(msg, body, active);
   const counts = useMemo(() => (active ? null : changeCounts(msg)), [active, msg]);
 
   return (
@@ -1592,8 +1590,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         onClick={() => {
           if (!hasDetail) return;
           haptics.impact('light');
-          // 有 patch/diff 或正文已内联/已取回 → 直接开合；否则先取数再展开。
-          if (open || msg.patch || msg.diff || effDetail) {
+          if (open || hasLoadedBody) {
             setOpen(!open);
             return;
           }
@@ -1626,18 +1623,17 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
           <DiffStat adds={counts.adds} dels={counts.dels} hideZero={true} changeKind={msg.changeKind} letterSlot />
         ) : loading ? (
-          // 取回中的反馈只替换既有尾部槽位内容（原本此处为空）：不新增行/容器。
           <span className="shrink-0 self-center">
             <BrandSpinner size={12} color="var(--accent)" />
           </span>
         ) : null}
       </button>
-      <Collapsible open={open && hasDetail}>
+      <Collapsible open={open && hasLoadedBody}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2 text-[12px]">
-          {msg.patch ? (
-            <PatchView patch={msg.patch} />
-          ) : msg.diff ? (
-            <DiffView oldText={msg.diff.oldText} newText={msg.diff.newText} path={msg.diff.path} />
+          {effPatch ? (
+            <PatchView patch={effPatch} />
+          ) : effDiff ? (
+            <DiffView oldText={effDiff.oldText} newText={effDiff.newText} path={effDiff.path} />
           ) : (
             <pre className="inline-block min-w-full whitespace-pre font-mono text-[11.5px] leading-5 text-ink-soft">{effDetail}</pre>
           )}

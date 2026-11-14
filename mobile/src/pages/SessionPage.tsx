@@ -120,7 +120,7 @@ import { useLinger } from '../hooks/useLinger';
 import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { copyText } from '../services/clipboard';
-import { FULL_LOAD_MAX_TOTAL, emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemHeadId, renderItemKey, renderItemMessageIds, sameWindowShape, shouldAutoWarmOlder, type MessageWindow } from './messageWindow';
+import { FULL_LOAD_MAX_TOTAL, OLDER_FAIL_AUTO_MAX, canApplyOlderSlice, emptyWindow, hasOlderMessages, loadInitialSessionItems, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, runJumpOlderPaging, runSessionOlderPageLoad, runSessionOlderRangeLoad, shouldAutoWarmOlder, type MessageWindow } from './messageWindow';
 import { applyHoldViewAnchor, applyPrependCompensation, capturePrependSnapshot, isPrependScrollBusy, itemTopInContent as measureItemTopInContent, olderPrefetchThresholdPx, sampleViewAnchorsNow, shiftViewAnchorsByScroll, waitForPrependIdle, type PrependAnchorSnapshot, type ViewAnchorEntry } from './prependAnchor';
 import type { EngineInfo } from '../rpc/protocol';
 const REFETCH_DELAYS = [300, 1200, 4000];
@@ -228,8 +228,18 @@ interface JumpLock {
   /** 目标节点首次缺失的时刻（约 300ms 仍缺失 → 一次有界 loadOlder 续命）。 */
   missingSince: number;
   askedOlder: boolean;
+  /** handleJumpToTurn 正在串行补齐更早分页期间，挂起 2400ms 缺失超时与额外 askedOlder。 */
+  pagingOlder: boolean;
   /** 当前挂着高亮的节点（同一节点不重挂；换目标/释放前先摘干净，见 flashJumpNode）。 */
   flashNode: HTMLElement | null;
+}
+
+function trackOlderTask(ref: { current: Promise<void> | null }, task: Promise<void>): Promise<void> {
+  const tracked = !ref.current;
+  if (tracked) ref.current = task;
+  return task.finally(() => {
+    if (tracked && ref.current === task) ref.current = null;
+  });
 }
 
 /** 事务释放原因：决定收尾时是否落盘落点、是否保留离底态。 */
@@ -1157,6 +1167,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   /** 窗口提交串行链：old/latest 合并按提交顺序落地，避免并发 setState 互相覆盖。 */
   const windowMergeChainRef = useRef<Promise<void>>(Promise.resolve());
   const loadingOlderRef = useRef(false);
+  /** 顶部向上分页失败退避冷却截止时刻与连败计数（防止微颤 scroll / 连续失败把按钮反复切入加载态）。 */
+  const olderRetryCooldownUntilRef = useRef(0);
+  const olderFailStreakRef = useRef(0);
+  const clearOlderAutoRetry = (): void => {
+    olderRetryCooldownUntilRef.current = 0;
+    olderFailStreakRef.current = 0;
+  };
   /** 首屏拉取单飞代次锁：防慢链路/多页补齐超 2.5s 时韧性定时器并发重入多层拉取。 */
   const initialLoadGenRef = useRef<number | null>(null);
   const autoLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1250,6 +1267,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 一切程序化定位（吸顶提问胶囊 / searchHighlight）唯一入口：事务独占滚动容器写入权，
   // 期间 onListScroll / RO 贴底分支 / 前插补偿 / 各窗口提交钉底一律让位（只加前置早退，
   // 不改既有数学）。任何 scrollTop 写入都会腰斩在途平滑滚动 —— 这正是「只滑一半」根因。
+  const olderInFlightRef = useRef<Promise<void> | null>(null);
+  const jumpEpochRef = useRef(0);
+  const refetchRef = useRef<() => Promise<boolean>>(async () => false);
+  const countVisibleItemsRef = useRef<(w: MessageWindow) => number>((w) => w.items.length);
   const jumpLockRef = useRef<JumpLock>({
     active: false,
     messageId: '',
@@ -1264,6 +1285,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     lastTop: Number.NaN,
     missingSince: 0,
     askedOlder: false,
+    pagingOlder: false,
     flashNode: null,
   });
   /** 事务看门狗句柄（rAF 与 setTimeout 二选一，无 rAF 环境退化为 16ms 定时器）。 */
@@ -1563,7 +1585,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   };
 
   /** 触摸拖拽 / 中段惯性中先不提交前插；停稳后重新采样锚点，避免掐断原生滚动。 */
-  const waitForScrollIdleBeforePrepend = async (opGen: number, snap: MessageWindow): Promise<boolean> => {
+  const waitForScrollIdleBeforePrepend = async (
+    opGen: number,
+    snap: MessageWindow,
+    fetchStart: number,
+    slice: readonly RemoteMessage[],
+    resolvedStart?: number,
+  ): Promise<boolean> => {
     if (jumpLockRef.current.active) return true;
     const opts = {
       getScroller: () => listRef.current,
@@ -1571,166 +1599,121 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       getLastUserScrollAt: () => lastScrollAtRef.current,
       shouldAbort: () =>
         opGen !== sessionGenRef.current || jumpLockRef.current.active ||
-        windowRef.current.sessionId !== sessionId || !sameWindowShape(windowRef.current, snap),
+        windowRef.current.sessionId !== sessionId ||
+        !canApplyOlderSlice(windowRef.current, snap, fetchStart, slice, resolvedStart),
       bottomEdgePx: BOTTOM_EDGE_PX,
     };
     return !isPrependScrollBusy(opts) || waitForPrependIdle(opts);
   };
 
-  const loadOlder = useCallback(async (opts: { auto?: boolean } = {}): Promise<void> => {
-    const auto = opts.auto === true;
+  const clearAutoLoadTimer = (): void => {
+    if (!autoLoadTimerRef.current) return;
+    clearTimeout(autoLoadTimerRef.current);
+    autoLoadTimerRef.current = null;
+  };
+
+  const olderFailRefs = {
+    failStreakRef: olderFailStreakRef,
+    cooldownUntilRef: olderRetryCooldownUntilRef,
+  };
+
+  const loadOlder = useCallback((opts: { auto?: boolean; manual?: boolean; trigger?: 'scroll' | 'program' } = {}): Promise<void> => {
     const opGen = sessionGenRef.current;
-    const snap = windowRef.current;
-    if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderMessages(snap)) return;
-    if (auto && !shouldAutoWarmOlder(snap)) return;
-    if (autoLoadTimerRef.current) {
-      clearTimeout(autoLoadTimerRef.current);
-      autoLoadTimerRef.current = null;
-    }
-    loadingOlderRef.current = true;
-    setLoadingOlder(true);
-    prependSnapRef.current = null;
-    let failed = false;
-    try {
-      // 有内部缺口（一轮新增超过尾部刷新窗）先回填缺口；否则向窗口上方翻页。
-      // 本页大小按本会话自适应：超大体量会话每页更小，翻到底的内容一条不少。
-      // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见
-      // OLDER_PAGE_MAX_WITH_ANCHOR）。
-      const chunk = Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR);
-      const gap = snap.gap;
-      const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(0, snap.start - chunk);
-      const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
-      // 锚点 = 紧随本页之后那条已知消息（无缺口=窗口首条；有缺口=缺口之后那段的首条）：
-      // 校验本批没被前插顶偏 —— 活跃回合里 messageFold 会把迟到正文 splice 到未应答
-      // 提问卡之前，更早的下标整体右移而 total 同时变大，「只看 total」拦不住
-      //（见 fetchOlderPage）。下标口径集中在 olderPageAnchorId 里，别在这里手算。
-      const anchorId = olderPageAnchorId(snap);
-      const page = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
-      if (opGen !== sessionGenRef.current) return;
-      if (!page) {
-        // 短页 / 锚点对不上（被前插顶偏）/ 无锚点时的 total 不符：丢弃本批，finally
-        // 会按最新窗口重新调度。注意这**不是**「total 一变就失败」—— 纯尾部追加
-        // （total 变大但锚点吻合）照常接受；旧判据把追加也算失败，而活跃回合里 total
-        // 每条消息都变，于是每 900ms（AUTO_LOAD_ERROR_DELAY_MS）白重试一次（实测
-        // getMessages 相邻间隔 47% 精确落在 900ms、且 100% 位于活跃回合窗口内）。
-        failed = true;
-        return;
-      }
-      // 按实际返回条数记账（缺口被服务端收窄时，请求数不等于本页真实密度）。
-      learnPageBytes(sessionId, page.items.length, page.items);
-      // 加载完成前用户若正在触屏拖拽或中段惯性滑动：暂缓前插提交，等停手后再取锚点同帧落地，
-      // 杜绝主线程写 scrollTop 当场掐断原生惯性并覆盖合成器未同步位移造成画面跳变。
-      if (!await waitForScrollIdleBeforePrepend(opGen, snap)) return;
-      const before = windowRef.current;
-      if (before.sessionId !== sessionId || !sameWindowShape(before, snap)) {
-        return;
-      }
-      const applied = await enqueueWindowUpdate((cur) => {
-        if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
-        if (auto && jumpLockRef.current.active) {
-          pendingOlderLoadRef.current = true;
-          return null;
-        }
-        if (auto && !shouldAutoWarmOlder(cur)) return null;
-        // 提交前最后一刻再取 DOM 锚点：被尾部刷新抢跑而丢弃的本批不会留下
-        // 陈旧锚点，避免下一次无关 messages 变化时误补偿滚动位置。
-        // 无论 stick 标志如何都记录锚点 —— 真机 touchmove 可能被原生滚动/
-        // touchcancel 吞掉，若 stick 被误留在 true，前插也仍有锚点可补偿，
-        // 不会把已离底视口拽回底部。
-        capturePrependAnchor(gap ? gapAnchorKeyRef.current : null, !!gap);
-        // 是否钉底必须同时满足：跟随意图 + 提交前真实贴底。只信
-        // stickToBottomRef 一个标志，就是「用户已滑上去仍被拉回底部」的根因。
-        // 定位事务期间强制不钉底：目标常在历史深处，钉底会把落点直接抹掉。
+    return trackOlderTask(olderInFlightRef, runSessionOlderPageLoad({
+      opts,
+      sessionId,
+      isOpActive: () => opGen === sessionGenRef.current,
+      getWindow: () => windowRef.current,
+      isLoading: () => loadingOlderRef.current,
+      startLoading: () => {
+        loadingOlderRef.current = true;
+        setLoadingOlder(true);
+        prependSnapRef.current = null;
+      },
+      setLoading: (loading) => {
+        loadingOlderRef.current = loading;
+        setLoadingOlder(loading);
+      },
+      clearAutoTimer: clearAutoLoadTimer,
+      failRefs: olderFailRefs,
+      isJumpLocked: () => jumpLockRef.current.active,
+      onJumpLockedPending: () => {
+        pendingOlderLoadRef.current = true;
+      },
+      // 按本会话自适应上限（有锚点上限压一格留给紧邻锚点校验）
+      getPageLimit: () => Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR),
+      fetchPage: (fetchStart, limit, anchorId, expectedTotal) =>
+        fetchOlderPage(sessionId, fetchStart, limit, anchorId, expectedTotal),
+      onFetched: (items) => learnPageBytes(sessionId, items.length, items),
+      onAnchorMissing: () => refetchRef.current(),
+      getVisibleItemCount: (w) => countVisibleItemsRef.current(w),
+      shouldEnsureVisibleProgress: () => (listRef.current?.scrollTop ?? 0) <= 4,
+      waitForIdle: (snap, fetchStart, items, resolvedStart) =>
+        waitForScrollIdleBeforePrepend(opGen, snap, fetchStart, items, resolvedStart),
+      enqueueWindowUpdate,
+      // 提交前最后一刻取 DOM 锚点：被不兼容抢跑丢弃的页不留陈旧锚点
+      beforeApply: (hasGap) => {
+        capturePrependAnchor(hasGap ? gapAnchorKeyRef.current : null, hasGap);
         windowCommitPinRef.current = shouldPinWindowCommit();
-        return gap
-          ? mergeGapWindow(cur, fetchStart, page.items, page.total)
-          : mergeOlderWindow(cur, fetchStart, page.items, page.total);
-      });
-      if (applied) setPrependFreshIds(new Set(page.items.map((m) => m.id)));
-    } catch {
-      failed = true; // 静默：自动调度会退避重试；滚到顶也能手动再触发
-    } finally {
-      if (opGen === sessionGenRef.current) {
-        loadingOlderRef.current = false;
-        setLoadingOlder(false);
-        const w = windowRef.current;
-        if (w.sessionId === sessionId && document.visibilityState !== 'hidden') {
-          if (shouldAutoWarmOlder(w)) {
-            queueAutoLoad(failed ? AUTO_LOAD_ERROR_DELAY_MS : AUTO_LOAD_NEXT_DELAY_MS);
-          } else if (!auto && failed && hasOlderMessages(w) && (listRef.current?.scrollTop ?? 0) < 80 && !autoLoadTimerRef.current) {
-            autoLoadTimerRef.current = setTimeout(() => {
-              autoLoadTimerRef.current = null;
-              if (!jumpLockRef.current.active) void loadOlder();
-            }, AUTO_LOAD_ERROR_DELAY_MS);
+      },
+      onAppliedItems: (added) => setPrependFreshIds(new Set(added.map((m) => m.id))),
+      isVisible: () => document.visibilityState !== 'hidden',
+      autoNextDelayMs: AUTO_LOAD_NEXT_DELAY_MS,
+      autoErrorDelayMs: AUTO_LOAD_ERROR_DELAY_MS,
+      queueAutoLoad,
+      onSingleScrollRetry: () => {
+        if ((listRef.current?.scrollTop ?? 0) >= 80) return;
+        // 非自动加载首次瞬时失败后给一次 900ms 自动补救；再失败即停手，避免无限闪烁
+        autoLoadTimerRef.current = setTimeout(() => {
+          autoLoadTimerRef.current = null;
+          if (!jumpLockRef.current.active && hasOlderMessages(windowRef.current)) {
+            void loadOlder({ trigger: 'program' });
           }
-        }
-      }
-    }
+        }, AUTO_LOAD_ERROR_DELAY_MS);
+      },
+    }));
   }, [enqueueWindowUpdate, sessionId]);
 
-  /** 高延迟首屏后的后台整段补全：剩余历史按 500 条分页全部拉齐后一次性前插，
-   *  避免「一次一批」造成多次视口补偿/轻微抖动。窗口有 gap 或超大时退回普通分页。 */
-  const loadAllOlder = useCallback(async (opts: { auto?: boolean } = {}): Promise<void> => {
-    const auto = opts.auto === true;
+  /** 高延迟首屏后的后台整段补全：有缺口或超长对话退回有界分页。 */
+  const loadAllOlder = useCallback((opts: { auto?: boolean } = {}): Promise<void> => {
     const opGen = sessionGenRef.current;
-    const snap = windowRef.current;
-    if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderMessages(snap)) return;
-    if (auto && !shouldAutoWarmOlder(snap)) return;
-    if (snap.gap || (auto ? snap.total > FULL_LOAD_MAX_TOTAL : snap.start > FULL_LOAD_PAGE * 6)) {
-      // 有缺口或超长对话：后台暖加载转有界分页（暖至 AUTO_WARM_WINDOW_MAX 即停），不再后台整拉数千条。
-      queueAutoLoad(0);
-      return;
-    }
-    if (autoLoadTimerRef.current) {
-      clearTimeout(autoLoadTimerRef.current);
-      autoLoadTimerRef.current = null;
-    }
-    loadingOlderRef.current = true;
-    setLoadingOlder(true);
-    prependSnapRef.current = null;
-    let failed = false;
-    try {
-      // 页大小自适应（超大体量会话每页更小）：往返更多，但整段仍「全部到齐才上屏」。
-      const range = await fetchOlderRange(
-        sessionId,
-        snap.start,
-        snap.total,
-        FULL_LOAD_PAGE,
-        () => opGen !== sessionGenRef.current || (auto && !shouldAutoWarmOlder(windowRef.current)),
-        snap.items[0]?.id, // 锚点：前缀末条必须紧邻窗口首条（校验没被前插顶偏）
-      );
-      if (!range) {
-        failed = true;
-        return;
-      }
-      if (!await waitForScrollIdleBeforePrepend(opGen, snap)) return;
-      const before = windowRef.current;
-      if (before.sessionId !== sessionId || !sameWindowShape(before, snap)) return;
-      const applied = await enqueueWindowUpdate((cur) => {
-        if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
-        // 同 loadOlder：定位事务激活时弃置**后台**整段补全（见该处注释）。
-        if (auto && jumpLockRef.current.active) {
-          pendingOlderLoadRef.current = true;
-          return null;
-        }
-        if (auto && !shouldAutoWarmOlder(cur)) return null;
+    return trackOlderTask(olderInFlightRef, runSessionOlderRangeLoad({
+      auto: opts.auto === true,
+      sessionId,
+      fullLoadMaxTotal: FULL_LOAD_MAX_TOTAL,
+      fullLoadPage: FULL_LOAD_PAGE,
+      isOpActive: () => opGen === sessionGenRef.current,
+      getWindow: () => windowRef.current,
+      isLoading: () => loadingOlderRef.current,
+      startLoading: () => {
+        loadingOlderRef.current = true;
+        setLoadingOlder(true);
+        prependSnapRef.current = null;
+      },
+      setLoading: (loading) => {
+        loadingOlderRef.current = loading;
+        setLoadingOlder(loading);
+      },
+      clearAutoTimer: clearAutoLoadTimer,
+      failRefs: olderFailRefs,
+      isJumpLocked: () => jumpLockRef.current.active,
+      onJumpLockedPending: () => {
+        pendingOlderLoadRef.current = true;
+      },
+      fetchRange: (start, total, shouldCancel, anchorId) =>
+        fetchOlderRange(sessionId, start, total, FULL_LOAD_PAGE, shouldCancel, anchorId),
+      waitForIdle: (snap, fetchStart, items) => waitForScrollIdleBeforePrepend(opGen, snap, fetchStart, items),
+      enqueueWindowUpdate,
+      beforeApply: () => {
         capturePrependAnchor(null, false);
         windowCommitPinRef.current = shouldPinWindowCommit();
-        return mergeOlderWindow(cur, 0, range.items, snap.total);
-      });
-      if (applied) setPrependFreshIds(new Set()); // 后台整段补全不做整列入场动画
-    } catch {
-      failed = true;
-    } finally {
-      if (opGen === sessionGenRef.current) {
-        loadingOlderRef.current = false;
-        setLoadingOlder(false);
-        const w = windowRef.current;
-        if (w.sessionId === sessionId && shouldAutoWarmOlder(w) && document.visibilityState !== 'hidden') {
-          queueAutoLoad(failed ? AUTO_LOAD_ERROR_DELAY_MS : AUTO_LOAD_NEXT_DELAY_MS);
-        }
-      }
-    }
+      },
+      onAppliedRange: () => setPrependFreshIds(new Set()),
+      isVisible: () => document.visibilityState !== 'hidden',
+      autoNextDelayMs: AUTO_LOAD_NEXT_DELAY_MS,
+      autoErrorDelayMs: AUTO_LOAD_ERROR_DELAY_MS,
+      queueAutoLoad,
+    }));
   }, [enqueueWindowUpdate, sessionId]);
 
   // ── 定位事务（jump lock）──────────────────────────────────────────────
@@ -1821,6 +1804,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const cancelJump = (reason: JumpReason): void => {
     const lock = jumpLockRef.current;
     if (!lock.active) return;
+    jumpEpochRef.current += 1;
     stopJumpLoop();
     // 收尾要用的目标身份必须先缓存：下面的归零会清空 messageId，之后按它查节点必然落空
     //（选择器退化成 [data-msg-id=""]，永不匹配）——「释放前最后一次对位」就成了死代码。
@@ -1837,6 +1821,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     lock.stallFrames = 0;
     lock.missingSince = 0;
     lock.askedOlder = false;
+    lock.pagingOlder = false;
     // 高亮**不在这里摘**：旧节点的脉冲由它自己的定时器收尾（各闪各的 2s，与旧观感一致），
     // 只归零句柄即可 —— 节点级定时器已按节点记账，不存在「句柄丢了没人摘」的泄漏。
     // 真正要清扫的是卸载/切会话（节点即将丢弃，见 clearAllJumpFlash）。
@@ -1907,6 +1892,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     sampleViewAnchor();
   };
 
+  const finishJumpPaging = (lock: JumpLock, el: HTMLElement, now = performance.now()): void => {
+    lock.pagingOlder = false;
+    lock.startedAt = now;
+    lock.phase = 'flight';
+    lock.retargets = 0;
+    lock.stableFrames = 0;
+    lock.stallFrames = 0;
+    lock.lastTop = el.scrollTop;
+  };
+
   const jumpTick = (): void => {
     jumpRafRef.current = 0;
     jumpLoopTimerRef.current = null;
@@ -1920,6 +1915,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const now = performance.now();
     const node = findJumpNode(lock.messageId);
     if (!node) {
+      if (lock.pagingOlder) {
+        scheduleJumpTick();
+        return;
+      }
       // 目标缺失（窗口被 refetch 换源 / 还没前插到）：下一帧重试；持续约 300ms 仍缺失
       // 才补一页历史续命（与既有 searchHighlight 重试模式一致），此后继续重试到 hold 结束。
       if (!lock.missingSince) lock.missingSince = now;
@@ -1942,11 +1941,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     lock.missingSince = 0;
     flashJumpNode(lock, node);
+    const firstArrival = lock.pagingOlder;
+    if (firstArrival) finishJumpPaging(lock, el, now);
     const prevAim = lock.aimTop;
     const base = itemTopInContent(node);
     if (base != null) {
       lock.aimTop = base;
       lock.aimHeight = node.offsetHeight;
+    }
+    if (firstArrival || prevAim == null) {
+      retargetJump();
+      lock.lastTop = el.scrollTop;
+      scheduleJumpTick();
+      return;
     }
     const target = jumpTargetFor(el, node, lock.align);
     if (target == null) {
@@ -1984,7 +1991,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }
       } else {
         lock.stableFrames = 0;
-        const stalled = el.scrollTop === lock.lastTop;
+        const prevDist = Math.abs(lock.lastTop - target);
+        const stalled = Number.isFinite(prevDist) && distance >= prevDist - 0.5;
         lock.stallFrames = stalled ? lock.stallFrames + 1 : 0;
         // 重定向只在飞行前 2/3 预算内使用：预算将尽时继续重定向就是抖动循环。
         const retargetWindowOpen = elapsed < (JUMP_FLIGHT_MS * 2) / 3;
@@ -2067,9 +2075,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!el) return;
     const node = findJumpNode(lock.messageId);
     if (!node) {
-      if (!lock.missingSince) lock.missingSince = performance.now();
+      if (!lock.missingSince && !lock.pagingOlder) lock.missingSince = performance.now();
       return;
     }
+    if (lock.pagingOlder) finishJumpPaging(lock, el);
     lock.missingSince = 0;
     flashJumpNode(lock, node);
     const base = itemTopInContent(node);
@@ -2090,7 +2099,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   };
 
   /** 建立定位事务：清近底落定链 + 标志四连 + 高亮 + 首帧滚动。 */
-  const beginJumpToMessage = (messageId: string, opts: { align?: JumpAlign } = {}): boolean => {
+  const beginJumpToMessage = (messageId: string, opts: { align?: JumpAlign; pagingOlder?: boolean } = {}): boolean => {
     if (!messageId) return false;
     const el = listRef.current;
     if (!el) return false; // 列表未挂载：调用方按既有重试链等它就绪，此处不篡改滚动状态
@@ -2114,6 +2123,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setAtBottom(false);
     saveScrollPos(sessionId, el, false);
     const lock = jumpLockRef.current;
+    jumpEpochRef.current += 1;
     lock.active = true;
     setJumpLockActive(true);
     setJumping(true);
@@ -2129,6 +2139,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     lock.lastTop = el.scrollTop;
     lock.missingSince = 0;
     lock.askedOlder = false;
+    lock.pagingOlder = opts.pagingOlder === true;
     // 高亮句柄与 class 都不在这里预清：begin 前若已 active，上面的 cancelJump('restart')
     // 已摘干净；旧节点的 2s 脉冲也由 flashJumpNode 的 no-op 分支保证不被重复触发。
     const node = findJumpNode(messageId);
@@ -2203,64 +2214,35 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (tailLoadedRef.current || initialLoadGenRef.current === gen) return;
     initialLoadGenRef.current = gen;
     try {
-      // 冷启动缺延迟样本时并行采样，绝不串行阻塞首屏尾窗请求（省去冷启动额外 1 RTT / 最坏 1.5s 空等）。
-      if (client.latencyMs == null && typeof client.probeAlive === 'function') {
-        void client.probeAlive(1500);
-      }
+      if (client.latencyMs == null && typeof client.probeAlive === 'function') void client.probeAlive(1500);
       const lowLatency = client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold;
-
-      const r = await loadTailWindow(sessionId, FIRST_PAINT_TAIL);
-      if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
-      let items = Array.isArray(r?.items) ? r.items : [];
-      const totalNow = typeof r?.total === 'number' ? r.total : items.length;
-
-      if (lowLatency && items.length < totalNow && totalNow <= FULL_LOAD_MAX_TOTAL) {
-        // 低延迟整段首屏仅对短中会话（≤ FULL_LOAD_MAX_TOTAL）启用：数千条超长对话若在首屏前
-        // 串行拉齐数十页，会把首屏卡在空白转圈数十秒；超长对话一律先秒开尾窗，后续按需加载。
-        const range = await fetchOlderRange(
-          sessionId,
-          Math.max(0, totalNow - items.length),
-          totalNow,
-          FULL_LOAD_PAGE,
-          () => gen !== sessionGenRef.current || tailLoadedRef.current,
-          items[0]?.id,
-        );
-        if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
-        if (range) {
-          items = [...range.items, ...items];
-        }
-      }
-
-      // 渐进式首屏：尾窗里没有 user 消息（最后一轮被截断）时向前补页至包含本回合提问（契约 4）；
-      // 进行中回合限 FIRST_PAINT_BACKFILL_MAX 页，静止回合必须补齐本回合 user 提问，不能先上半截正文。
-      const firstPaintSettled =
-        items.some((m) => m.kind === 'turn_end') || !hasVisibleActivity(items);
-      let backfills = 0;
-      while (
-        items.length > 0 &&
-        items.length < totalNow &&
-        !items.some((m) => m.kind === 'user') &&
-        (firstPaintSettled || backfills < FIRST_PAINT_BACKFILL_MAX)
-      ) {
-        const end = totalNow - items.length;
-        const count = Math.min(adaptivePageLimit(sessionId, FIRST_PAINT_BACKFILL_CHUNK), end, OLDER_PAGE_MAX_WITH_ANCHOR);
-        const page = await fetchOlderPage(sessionId, end - count, count, items[0]!.id, totalNow);
-        if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
-        if (!page) return;
-        learnPageBytes(sessionId, page.items.length, page.items);
-        items = [...page.items, ...items];
-        backfills += 1;
-      }
-      if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
+      const loaded = await loadInitialSessionItems({
+        lowLatency,
+        firstPaintTail: FIRST_PAINT_TAIL,
+        firstPaintBackfillMax: FIRST_PAINT_BACKFILL_MAX,
+        fullLoadMaxTotal: FULL_LOAD_MAX_TOTAL,
+        fullLoadPage: FULL_LOAD_PAGE,
+        isAborted: () => gen !== sessionGenRef.current || tailLoadedRef.current,
+        hasVisibleActivity,
+        loadTail: (limit) => loadTailWindow(sessionId, limit),
+        fetchRange: (start, total, shouldCancel, anchorId) =>
+          fetchOlderRange(sessionId, start, total, FULL_LOAD_PAGE, shouldCancel, anchorId),
+        getBackfillCount: (remaining) =>
+          Math.min(adaptivePageLimit(sessionId, FIRST_PAINT_BACKFILL_CHUNK), remaining, OLDER_PAGE_MAX_WITH_ANCHOR),
+        fetchPage: (start, count, anchorId, total) =>
+          fetchOlderPage(sessionId, start, count, anchorId, total),
+        onFetched: (fetched) => learnPageBytes(sessionId, fetched.length, fetched),
+      });
+      if (!loaded) return;
       await enqueueWindowUpdate((cur) => {
         if (cur.sessionId !== sessionId) return null;
-        if (tailLoadedRef.current || (cur.items.length > 0 && cur.total >= totalNow)) return null;
+        if (tailLoadedRef.current || (cur.items.length > 0 && cur.total >= loaded.totalNow)) return null;
         const cachedScroll = scrollCache.get(sessionId);
         const hasSavedScroll = !!cachedScroll && !cachedScroll.wasAtBottom;
         windowCommitPinRef.current =
           !jumpLockRef.current.active &&
           !hasSavedScroll && !userInterruptRef.current && !upwardGestureRef.current;
-        return mergeTailWindow(cur, totalNow, items);
+        return mergeTailWindow(cur, loaded.totalNow, loaded.items);
       });
       if (gen !== sessionGenRef.current) return;
       setTailLoaded(true);
@@ -2280,7 +2262,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     } finally {
       if (initialLoadGenRef.current === gen) initialLoadGenRef.current = null;
     }
-    }, [enqueueWindowUpdate, sessionId, fullLoadRttThreshold]);
+  }, [enqueueWindowUpdate, sessionId, fullLoadRttThreshold]);
   /** 尾部刷新（turnEnded/invalidate/发送对账/回前台）：只刷最新窗口并合并，
    *  保留用户已经向上翻出来的旧前缀。expectId 命中时撤下对应乐观气泡。 */
   const refetch = useCallback(
@@ -2299,7 +2281,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         if (gen !== sessionGenRef.current) return false;
       setTailLoaded(true);
       tailLoadedRef.current = true;
-      if (shouldAutoWarmOlder(windowRef.current) && document.visibilityState !== 'hidden') {
+      if (!loadingOlderRef.current && olderFailStreakRef.current < OLDER_FAIL_AUTO_MAX && shouldAutoWarmOlder(windowRef.current) && document.visibilityState !== 'hidden') {
         queueAutoLoad(AUTO_LOAD_NEXT_DELAY_MS);
       }
       if (expectId && r.items.some((m) => m.id === expectId)) {
@@ -2343,6 +2325,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   },
   [enqueueWindowUpdate, removeQueued, sessionId],
   );
+  refetchRef.current = () => refetch();
 
   /** 锁屏/后台回前台对账：先等连接恢复，再重拉当前会话尾部窗口。
    *  成功后静默更新（贴底态继续贴底，离底态保持原位置）；超时/失败把顶部
@@ -2446,6 +2429,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     loadingOlderRef.current = false;
     setLoadingOlder(false);
+    clearOlderAutoRetry();
     const nextWindow = emptyWindow(sessionId);
     windowRef.current = nextWindow;
     setMsgWindow(nextWindow);
@@ -2964,6 +2948,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
   };
 
+  const maybeLoadOlderFromScroll = (el: HTMLElement, isProgrammatic: boolean, step: number, triggerPx: number): void => {
+    if (el.scrollTop >= Math.max(80, triggerPx)) {
+      if (!loadingOlderRef.current && olderFailStreakRef.current > 0) clearOlderAutoRetry();
+      return;
+    }
+    if (el.scrollTop >= triggerPx) return;
+    // 连败期滞留顶部时只允许「明确主动上滑」（且冷却已过）触发，防止程序化位置修正/微颤把按钮反复拉回加载态。
+    if (olderFailStreakRef.current > 0 && (isProgrammatic || step >= -2)) return;
+    void loadOlder({ trigger: 'scroll' });
+  };
+
   // onScroll：实时更新贴底态并保存位置快照（同桌面：不在 effect 里存——
   // effect 执行时 DOM 已换内容，读到的是垃圾值）。switchGuard 期间只允许
   // near→true（贴底成功），不允许误判 false。接近顶部时向上翻页加载更早消息。
@@ -3059,7 +3054,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         stickToBottomRef.current = false;
         setAtBottom(false);
         saveScrollPos(sessionId, el, false);
-        if (el.scrollTop < triggerPx) void loadOlder();
+        maybeLoadOlderFromScroll(el, isProgrammatic, step, triggerPx);
         // 慢拖贴底可能既不产生 touchmove 方向信号，scroll 步进也太小。
         // 给一个 120ms 静止确认窗口：如果确实停在底部边缘且没有重新上滑，就补判回底。
         // **闸门**：该窗口只服务「用户手指把视口送到近底」这一情形（慢拖贴底可能既不产生
@@ -3109,7 +3104,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       stickToBottomRef.current = false;
       setAtBottom(false);
       saveScrollPos(sessionId, el, false);
-      if (el.scrollTop < triggerPx) void loadOlder();
+      maybeLoadOlderFromScroll(el, isProgrammatic, step, triggerPx);
       return;
     }
     stickToBottomRef.current = near;
@@ -3119,7 +3114,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     setAtBottom(atEdge);
     saveScrollPos(sessionId, el, atEdge);
-    if (el.scrollTop < triggerPx) void loadOlder();
+    maybeLoadOlderFromScroll(el, isProgrammatic, step, triggerPx);
   };
 
   /** 「回到底部」：先恢复贴底跟随再平滑滚动（途中新内容由 ResizeObserver 接管）。 */
@@ -3136,35 +3131,66 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
-  /** 点击吸顶提问胶囊回跳：滚动权收归定位事务（唯一写入方），此处只上报 id。
-   *  经 ref 取值：beginJumpToMessage 每次渲染重建，直接进依赖会让回调身份抖动。 */
-  const jumpBeginRef = useRef<(id: string, opts?: { align?: JumpAlign }) => boolean>(() => false);
+  /** 点击吸顶提问胶囊回跳：滚动权收归定位事务（唯一写入方），未加载历史时顺带补页。
+   *  经 ref 取值：beginJumpToMessage/handleJumpToTurn 每次渲染重建，直接进依赖会让回调身份抖动。 */
+  const jumpBeginRef = useRef<(id: string, opts?: { align?: JumpAlign; pagingOlder?: boolean }) => boolean>(() => false);
   jumpBeginRef.current = beginJumpToMessage;
+  const jumpTurnRef = useRef<(msgId: string, align?: JumpAlign) => Promise<void>>(async () => {});
   const handleJumpToQuestion = useCallback((msgId: string): void => {
-    jumpBeginRef.current(msgId, { align: 'start' });
+    void jumpTurnRef.current(msgId, 'start');
   }, []);
 
-  /** 回合目录跳转：目标已在本地窗口则直接走定位事务；若落在未前插的更早历史中，
-   *  先由定位锁压住后台自动暖加载，再按整段或分页补齐历史，由 RO 自动对位并闪烁目标提问。 */
-  const handleJumpToTurn = async (msgId: string): Promise<void> => {
-    if (!jumpBeginRef.current(msgId, { align: 'start' })) return;
-    if (findJumpNode(msgId)) return;
-    if (!windowRef.current.gap && windowRef.current.start <= FULL_LOAD_PAGE) {
-      await loadAllOlder();
-      if (findJumpNode(msgId)) return;
-    }
-    for (
-      let i = 0;
-      i < 200 &&
+  /** 回合目录与兜底胶囊跳转：已加载走定位事务；未加载通过批量补页器拉齐后落位。 */
+  const handleJumpToTurn = async (msgId: string, align: JumpAlign = 'start'): Promise<void> => {
+    const hasNodeNow = !!findJumpNode(msgId);
+    if (!jumpBeginRef.current(msgId, { align, pagingOlder: !hasNodeNow })) return;
+    if (hasNodeNow || findJumpNode(msgId)) return;
+    const myEpoch = jumpEpochRef.current;
+    const targetLoaded = (): boolean =>
+      !!findJumpNode(msgId) || windowRef.current.items.some((m) => m.id === msgId);
+    const keepPaging = (): boolean =>
+      jumpEpochRef.current === myEpoch &&
       jumpLockRef.current.active &&
       jumpLockRef.current.messageId === msgId &&
-      !findJumpNode(msgId) &&
-      hasOlderMessages(windowRef.current);
-      i++
-    ) {
-      await loadOlder();
+      !targetLoaded();
+    try {
+      while (olderInFlightRef.current && keepPaging()) {
+        await olderInFlightRef.current;
+      }
+      if (!keepPaging()) return;
+      if (!windowRef.current.gap && windowRef.current.start <= FULL_LOAD_PAGE) {
+        await loadAllOlder();
+        if (!keepPaging()) return;
+      }
+      await trackOlderTask(olderInFlightRef, runJumpOlderPaging({
+        sessionId,
+        targetMessageId: msgId,
+        keepPaging,
+        getWindow: () => windowRef.current,
+        getPageLimit: () => Math.min(adaptivePageLimit(sessionId, FULL_LOAD_PAGE), OLDER_PAGE_MAX_WITH_ANCHOR),
+        fetchPage: (fetchStart, limit, anchorId, expectedTotal) =>
+          fetchOlderPage(sessionId, fetchStart, limit, anchorId, expectedTotal),
+        onFetched: (fetched) => learnPageBytes(sessionId, fetched.length, fetched),
+        onAnchorMissing: () => refetchRef.current(),
+        enqueueWindowUpdate,
+        beforeApply: (hasGap) => {
+          capturePrependAnchor(hasGap ? gapAnchorKeyRef.current : null, hasGap);
+          windowCommitPinRef.current = shouldPinWindowCommit();
+        },
+      }));
+    } finally {
+      const lock = jumpLockRef.current;
+      if (jumpEpochRef.current === myEpoch && lock.active && lock.messageId === msgId && lock.pagingOlder) {
+        if (targetLoaded() || !hasOlderMessages(windowRef.current)) lock.askedOlder = true;
+        const el = listRef.current;
+        if (el) finishJumpPaging(lock, el);
+        else lock.pagingOlder = false;
+        assertJumpPosition();
+        scheduleJumpTick();
+      }
     }
   };
+  jumpTurnRef.current = handleJumpToTurn;
 
   // ResizeObserver 追高（同桌面）：贴底期间内容/视口任何高度变化（新消息、
   // 流式增长、图片加载、键盘顶起视口）都逐帧贴底，离底则完全不干预。
@@ -4878,6 +4904,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shown, taskRunSettled, activeGoal?.status, runtime?.retry, msgWindow.gap, session?.status],
   );
+  countVisibleItemsRef.current = (w: MessageWindow): number =>
+    buildRenderItems(w.items, {
+      taskRunSettled,
+      goalActive: activeGoal?.status === 'active',
+      retryPending: !!runtime?.retry && runtime.retry.phase !== 'exhausted',
+      allowTaskRunFold: !w.gap,
+      turnActive: turnActiveOf(session?.status),
+    }).length;
 
   const tailVisible = useMemo(
       () =>
@@ -5223,9 +5257,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           messages={msgWindow.items}
           separator={separator}
           onLocate={(msgId) => {
-            // 走定位事务机（含让位闸门/闪烁高亮/贴底打断），与提问跳转同通道；
-            // 旧实现查的 data-message-id 属性在本端 DOM 上不存在，恒 no-op。
-            beginJumpToMessage(msgId, { align: 'center' });
+            void handleJumpToTurn(msgId, 'center');
           }}
         />
       ),
@@ -5240,7 +5272,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           tasks={runtime?.backgroundTasks}
           bg={runtime?.bg}
           separator={separator}
-          onLocate={(msgId) => beginJumpToMessage(msgId, { align: 'center' })}
+          onLocate={(msgId) => void handleJumpToTurn(msgId, 'center')}
         />
       ),
     },
@@ -5634,13 +5666,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         >
           <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderMessages(msgWindow) && (
-              <div key={loadingOlder ? 'history-loading' : 'history-more'} className="history-loader-in flex justify-center py-1">
+              <div className="history-loader-in flex justify-center py-1">
                 {/* 点击 + 上滑双通道：首屏不满一屏时无滚动，点击是唯一入口。
-                    后台自动续载未追上用户上滑时，这里给出明确的「加载历史中」反馈。 */}
+                    不以 loadingOlder 作 key 卸载重挂，避免状态切换时重播入场动画造成闪烁。 */}
                 <button
-                  onClick={() => void loadOlder()}
+                  onClick={() => void loadOlder({ manual: true })}
                   disabled={loadingOlder}
-                  className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px]"
+                  className="flex min-h-[26px] items-center gap-1.5 rounded-full px-3 py-1 text-[11px] leading-[16px]"
                   style={{
                     color: loadingOlder ? 'var(--ink-soft)' : 'var(--ink-faint)',
                     background: 'var(--bg-panel)',
@@ -5734,6 +5766,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           messages={shown}
           hidden={syncVis.mounted}
           jumping={jumping}
+          windowStart={msgWindow.start}
+          windowGapStart={msgWindow.gap?.start}
+          windowGapEnd={msgWindow.gap?.end}
+          windowGapTailKey={gapAnchorKey ?? undefined}
+          windowTotal={msgWindow.total}
           onJump={handleJumpToQuestion}
         />
         <BackToBottom show={!atBottom} onClick={scrollToBottom} />

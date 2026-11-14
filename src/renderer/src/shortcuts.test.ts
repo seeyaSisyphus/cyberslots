@@ -6,7 +6,9 @@ import { describe, expect, it } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 
 import { DEFAULT_FILTER, useChatStore } from './store/chatStore';
+import { useRaceStore } from './store/raceStore';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
+import type { RaceGroup } from '@shared/race';
 import { installGlobalShortcuts, orderedSessionIds } from './shortcuts';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
@@ -60,6 +62,45 @@ describe('快捷键会话导航 · 序列只含侧栏成员', () => {
       expect(orderedSessionIds()).toEqual(['p', 'c']);
     } finally {
       useChatStore.setState({ sessions: prev.sessions, filter: prev.filter, worktreePending: prev.worktreePending });
+    }
+  });
+
+  it('进行中优先（status 排序）下导航序列与侧栏视觉排序严格同源（含赛马/bgPending/sending 与项目冒泡）', () => {
+    const prevChat = useChatStore.getState();
+    const prevRace = useRaceStore.getState();
+    try {
+      useChatStore.setState({
+        sessions: [
+          meta('idle-new', { cwd: 'D:\\p-idle', chatMode: 'work', status: 'idle', updatedAt: 9000 }),
+          meta('race-host', { cwd: 'D:\\p-race', chatMode: 'work', status: 'idle', updatedAt: 100 }),
+          meta('bg-proj', { cwd: 'D:\\p-bg', chatMode: 'work', status: 'idle', updatedAt: 500 }),
+          meta('chat-idle', { status: 'idle', updatedAt: 8000 }),
+          meta('chat-sending', { status: 'idle', updatedAt: 10 }),
+        ],
+        sending: { 'chat-sending': true },
+        dispatching: {},
+        ui: { 'bg-proj': { bgPending: { alive: 1, pending: 0 } } } as never,
+        filter: { ...DEFAULT_FILTER, sort: 'status' },
+        worktreePending: {},
+      });
+      useRaceStore.setState({
+        races: {
+          r1: { id: 'r1', parentSessionId: 'race-host', stage: 'judging', updatedAt: 200 } as unknown as RaceGroup,
+        },
+      });
+      // Projects 组：p-bg(bgRunning=0) > p-race(judging awaiting=1) > p-idle(idle=3)
+      // Chats 组：chat-sending(sending=0) > chat-idle(idle=3)
+      expect(orderedSessionIds()).toEqual(['bg-proj', 'race-host', 'idle-new', 'chat-sending', 'chat-idle']);
+    } finally {
+      useChatStore.setState({
+        sessions: prevChat.sessions,
+        sending: prevChat.sending,
+        dispatching: prevChat.dispatching,
+        ui: prevChat.ui,
+        filter: prevChat.filter,
+        worktreePending: prevChat.worktreePending,
+      });
+      useRaceStore.setState({ races: prevRace.races });
     }
   });
 });

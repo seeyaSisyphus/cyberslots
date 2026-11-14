@@ -65,6 +65,15 @@ export function mergeTurnOutlineItems(
   return merged;
 }
 
+function turnNodeTopInScroller(scroller: HTMLElement, node: HTMLElement): number {
+  const sr = scroller.getBoundingClientRect();
+  const nr = node.getBoundingClientRect();
+  if (scroller.clientHeight > 0 && (sr.height > 0 || nr.height > 0 || nr.top !== 0 || sr.top !== 0)) {
+    return nr.top - sr.top + scroller.scrollTop;
+  }
+  return node.offsetTop;
+}
+
 /** 按当前滚动视口位置判定「当前所在轮次」的提问消息 id（对齐桌面 TurnRail 35% 阅读线，兼顾贴底短末轮）。 */
 export function resolveActiveTurnId(
   scroller: HTMLElement | null,
@@ -78,7 +87,7 @@ export function resolveActiveTurnId(
     for (let i = turns.length - 1; i >= 0; i--) {
       const turn = turns[i]!;
       const node = scroller.querySelector(`[data-msg-id="${turn.id}"]`);
-      if (node instanceof HTMLElement && node.offsetTop <= scroller.scrollTop + scroller.clientHeight - 16) {
+      if (node instanceof HTMLElement && turnNodeTopInScroller(scroller, node) <= scroller.scrollTop + scroller.clientHeight - 16) {
         return turn.id;
       }
     }
@@ -91,7 +100,7 @@ export function resolveActiveTurnId(
     const node = scroller.querySelector(`[data-msg-id="${turn.id}"]`);
     if (!(node instanceof HTMLElement)) continue;
     if (firstLoadedId === null) firstLoadedId = turn.id;
-    if (node.offsetTop <= readingLine) {
+    if (turnNodeTopInScroller(scroller, node) <= readingLine) {
       candidate = turn.id;
     } else {
       break;

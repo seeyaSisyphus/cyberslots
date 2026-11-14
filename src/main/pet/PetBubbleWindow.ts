@@ -13,14 +13,15 @@
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
-import type { PetBubblePayload, PetMode } from '@shared/types';
+import type { PetBubblePayload, PetMode, ResolvedMode } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { nonTaskbarWindowOptions, applyFloatingWindowTitle } from '../windowHints';
+import { resolveMode } from '../windowTheme';
 
 const SCOPE = 'pet.bubble';
 
-export const BUBBLE_W = 268;
+export const BUBBLE_W = 312;
 export const BUBBLE_H = 80;
 const BUBBLE_GAP = 6;
 const DEFAULT_DURATION_MS = 6500;
@@ -41,6 +42,7 @@ export class PetBubbleWindow {
   private isExpanded = false;
   private isHiding = false;
   private bubbleHideTimer: NodeJS.Timeout | undefined;
+  private currentTheme: ResolvedMode | undefined;
   constructor(
     private readonly settings: SettingsStore,
     onPick?: (event: PetBubbleClickEvent) => void,
@@ -88,6 +90,18 @@ export class PetBubbleWindow {
     });
   }
 
+  private resolvedTheme(): ResolvedMode {
+    return this.currentTheme ?? resolveMode(this.settings.get().themeMode ?? 'light');
+  }
+
+  /** 同步主窗口主题到气泡页面（若气泡窗已预热或打开，实时下发）。 */
+  setTheme(mode: ResolvedMode): void {
+    this.currentTheme = mode;
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.webContents.send('pet:bubble-theme', mode);
+    }
+  }
+
   showBubble(
     payload: PetBubblePayload,
     petBounds: { x: number; y: number; width: number; height: number },
@@ -107,10 +121,18 @@ export class PetBubbleWindow {
       return;
     }
 
-    this.currentPayload = payload;
+    const shouldExpand = !!(payload.autoExpand && (payload.tasks?.length ?? 0) > 1);
+    const resolvedTheme = payload.theme ?? this.resolvedTheme();
+    const enrichedPayload: PetBubblePayload = {
+      ...payload,
+      autoExpand: shouldExpand,
+      theme: resolvedTheme,
+    };
+
+    this.currentPayload = enrichedPayload;
     this.isHoverStatus = isHoverStatus;
     this.lastPetBounds = petBounds;
-    this.isExpanded = false;
+    this.isExpanded = shouldExpand;
     this.clearDismissTimer();
 
     if (!this.win || this.win.isDestroyed()) {
@@ -118,11 +140,15 @@ export class PetBubbleWindow {
     }
     if (!this.win) return;
 
-    const { x, y, arrow, arrowOffset } = this.calculatePosition(petBounds, BUBBLE_H);
-    this.win.setBounds({ x, y, width: BUBBLE_W, height: BUBBLE_H });
+    // 若悬停多任务默认直展，先按任务条数估算高度并重算坐标，避免首帧 80px 闪跳后再抬升。
+    const initialH = shouldExpand
+      ? Math.max(BUBBLE_H, Math.min(320, 62 + Math.min(enrichedPayload.tasks?.length ?? 2, 4) * 52))
+      : BUBBLE_H;
+    const { x, y, arrow, arrowOffset } = this.calculatePosition(petBounds, initialH);
+    this.win.setBounds({ x, y, width: BUBBLE_W, height: initialH });
 
     this.win.webContents.send(IPC.petBubbleShow, {
-      ...payload,
+      ...enrichedPayload,
       arrow,
       arrowOffset,
     });
@@ -161,13 +187,17 @@ export class PetBubbleWindow {
     this.win.webContents.send('pet:bubble-arrow', { arrow, arrowOffset });
   }
 
-  /** 实时更新气泡正文（运行中流式动态同步，零重载闪烁）。 */
+  /** 实时更新气泡正文（运行中流式动态同步，零重载闪烁；多任务同步刷新对应行）。 */
   updateBodyText(body: string, sessionId?: string): void {
-    if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
-    if (this.currentPayload && (!sessionId || this.currentPayload.sessionId === sessionId)) {
-      this.currentPayload.body = body;
-      this.win.webContents.send('pet:bubble-update-body', body);
-    }
+    if (!this.win || this.win.isDestroyed() || !this.win.isVisible() || !this.currentPayload) return;
+    const isPrimary = !sessionId || this.currentPayload.sessionId === sessionId;
+    const matchedTask = sessionId
+      ? this.currentPayload.tasks?.find((t) => t.id === sessionId)
+      : undefined;
+    if (!isPrimary && !matchedTask) return;
+    if (isPrimary) this.currentPayload.body = body;
+    if (matchedTask) matchedTask.body = body;
+    this.win.webContents.send('pet:bubble-update-body', { body, sessionId });
   }
 
   getCurrentSessionId(): string | undefined {
@@ -331,13 +361,16 @@ export class PetBubbleWindow {
     // 专属窗口名：合成器（如 picom 的圆角/阴影/背景模糊）按名精确排除本浮窗（见 windowHints）。
     applyFloatingWindowTitle(this.win, 'bubble');
     this.win.webContents.on('did-finish-load', () => {
-      if (this.currentPayload && this.win && !this.win.isDestroyed() && this.win.isVisible()) {
+      if (!this.win || this.win.isDestroyed()) return;
+      this.win.webContents.send('pet:bubble-theme', this.resolvedTheme());
+      if (this.currentPayload && this.win.isVisible()) {
         const petBounds = this.lastPetBounds;
         if (petBounds) {
           const targetH = this.isExpanded ? this.win.getBounds().height : BUBBLE_H;
           const { arrow, arrowOffset } = this.calculatePosition(petBounds, targetH);
           this.win.webContents.send(IPC.petBubbleShow, {
             ...this.currentPayload,
+            theme: this.currentPayload.theme ?? this.resolvedTheme(),
             arrow,
             arrowOffset,
           });

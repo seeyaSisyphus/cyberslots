@@ -272,5 +272,30 @@ describe('agy 异步子代理派发', () => {
       rawInput: { CommandLine: 'npm run typecheck' },
     });
     expect(plain.content?.background).toBeUndefined();
+
+    const readWithReceiptText = buildAntigravityToolPatch({
+      id: 'read-fixture',
+      update: {
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: session-new/task-143' } }],
+      },
+      isUpdate: true,
+      hasExisting: true,
+      existingKind: 'read',
+    });
+    expect(readWithReceiptText.content?.background).toBeUndefined();
+
+    const explicitSettled = buildAntigravityToolPatch({
+      id: 'shell-settled',
+      update: {
+        kind: 'execute',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: session-new/task-143' } }],
+      },
+      isUpdate: true,
+      rawInput: { CommandLine: 'npm run typecheck' },
+      extraContent: { background: false },
+    });
+    expect(explicitSettled.content?.background).toBe(false);
   });
 });

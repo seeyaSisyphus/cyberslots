@@ -566,6 +566,17 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', { timeout: 18
         const gate = olderGate;
         return gate ? new Promise((resolve) => gate.push(() => resolve(page))) : Promise.resolve(page);
       }
+      if (method === 'session.getTurnOutline') {
+        let turnIndex = 0;
+        return Promise.resolve({
+          totalMessages: allMessages.length,
+          items: allMessages.flatMap((m, msgIndex) => {
+            if (m.kind !== 'user') return [];
+            const question = m.text.replace(/\s+/g, ' ').trim();
+            return [{ id: m.id, turnIndex: turnIndex++, msgIndex, question, ...(question ? {} : { imageOnly: true }) }];
+          }),
+        });
+      }
       if (method === 'session.getMeta') {
         return Promise.resolve({ id: SID, engine: 'codex', title: '定位事务会话', cwd: '/test', status: 'idle', createdAt: 0, updatedAt: 0 });
       }
@@ -1378,6 +1389,82 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', { timeout: 18
       const off = offsetOf(host, id!);
       expect(off).not.toBeNull();
       expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 180_000);
+
+  it('M 未加载历史提问：目录兜底胶囊可点击，补页后落位且不回退贴底', async () => {
+    allMessages = buildConversation(120); // 360 条：超过整段首屏上限，保留局部窗口
+    const { root, host } = await mountPage(600); // 先等首屏 500ms 贴底守卫释放，再构造离底阅读位置
+    try {
+      seedHeights();
+      const targetId = 'm-279'; // 尾窗 start=280 之前最近一条提问，不在 DOM 中
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).toBeNull();
+
+      // 扣住上滑触发的分页，确保点击前目标确实未加载；点击后由同一条分页链放行。
+      olderGate = [];
+      geom.setScrollTop(20); // 已加载提问仍在视口下方，局部窗口只能回落历史目录
+      await settle(60);
+      const pin = await waitFor(host, 'button[aria-label="回到这条提问"]');
+      expect({
+        top: geom.scrollTop,
+        first: host.querySelector('.session-scroll [data-msg-id]')?.getAttribute('data-msg-id'),
+        pin: pin?.textContent,
+      }).toEqual({ top: 20, first: 'm-280', pin: '提问 93' });
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).toBeNull();
+
+      expect(clickPin(host)).toBe(true);
+      await releaseOlder();
+      await pump(3200);
+
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).not.toBeNull();
+      const off = offsetOf(host, targetId);
+      expect(off).not.toBeNull();
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8);
+      expect(geom.scrollTop).not.toBe(geom.maxScroll());
+      expect(geom.unrelatedCancel).toBe(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 180_000);
+
+  it('N 超长单轮跨数百条工具调用点击吸顶提问胶囊：批量补页直达目标提问并精准落位 12±8px', async () => {
+    const prefixTurns = buildConversation(20); // 60 条前缀
+    const targetId = 'u-mega-turn';
+    let stamp = 10_000;
+    const megaTurn: RemoteMessage[] = [
+      { id: targetId, turnId: 99, kind: 'user', text: '定位超长回合起点提问', createdAt: stamp++ } as RemoteMessage,
+      ...Array.from({ length: 520 }, (_, i) =>
+        i % 2 === 0
+          ? ({ id: `mth-${i}`, turnId: 99, kind: 'thinking', text: `思考 ${i}`, streaming: false, createdAt: stamp++ } as RemoteMessage)
+          : ({ id: `mtc-${i}`, turnId: 99, kind: 'tool_call', title: `Read f_${i}.ts`, toolKind: 'read', toolName: 'read', status: 'completed', createdAt: stamp++ } as RemoteMessage),
+      ),
+      { id: 'm-ans-1', turnId: 99, kind: 'text', text: '第一段进展汇报'.repeat(20), streaming: false, createdAt: stamp++ } as RemoteMessage,
+      { id: 'm-ans-2', turnId: 99, kind: 'text', text: '最终重构结论'.repeat(20), streaming: false, createdAt: stamp++ } as RemoteMessage,
+      { id: 'm-te-99', turnId: 99, kind: 'turn_end', durationMs: 45_000, createdAt: stamp++ } as RemoteMessage,
+    ];
+    allMessages = [...prefixTurns, ...megaTurn];
+    const { root, host } = await mountPage(600);
+    try {
+      seedHeights((m) => (m.id === 'm-ans-1' || m.id === 'm-ans-2' ? 500 : heightOf(m)));
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).toBeNull();
+
+      geom.setScrollTop(120); // 滚过顶部加载条，露出基于 getTurnOutline 的吸顶提问胶囊
+      await settle(80);
+      const pin = await waitFor(host, 'button[aria-label="回到这条提问"]');
+      expect(pin?.textContent).toBe('定位超长回合起点提问');
+
+      expect(clickPin(host)).toBe(true);
+      await pump(3600);
+
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).not.toBeNull();
+      const off = offsetOf(host, targetId);
+      expect(off).not.toBeNull();
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8);
+      expect(geom.scrollTop).not.toBe(geom.maxScroll());
     } finally {
       await act(async () => root.unmount());
       host.remove();

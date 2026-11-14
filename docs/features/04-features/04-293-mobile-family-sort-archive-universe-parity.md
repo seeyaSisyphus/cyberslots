@@ -95,6 +95,7 @@ const visible = useMemo(
 * 新增 `bubbleFamilyRanks(universe, effRank)`：与 `computeFamilyTimestamps` 同构，沿 `parentId` 链把每个会话的**有效状态梯队**（`rankOf`：自身状态 + 派发在途 + 后台任务 `bgRunning` + 赛马信号，自身有明确状态时不越权）向祖先冒泡取**子树最优**；宇宙/防环/断链语义与家族时间戳一致（穿透归档中间层，共用同一份 `treeUniverse`）。
 * `case 'status'` 改按家族梯队排序，次级键仍为家族时间：在跑/在等的子分支把根行（即整个家族块）顶进对应梯队。
 * 边界纪律：**只向上冒泡**——空闲子孙不因「祖上在跑」被拉进进行中梯队（渲染上它仍嵌在根的家族块内）；**未读一律不冒泡**，卡片状态徽标 / 未读黄点等展示层仍恒用会话自身值；排序期内存推导、不落盘、不进协议投影；赛马信号「不越权」规则原样保留。
+* **2026-11-15 演进**：`bubbleFamilyRanks` / `effectiveSessionRank` / `statusRank` 已上提至 `@shared/sessionFamily`（桌面侧栏接入「进行中优先」时抽取双端单源），移动端 `sessionTree.tsx` 改为直接引用共享实现；本节所述算法与边界纪律不变。
 
 ### 5.3 规范同步
 * `docs/agents/architecture.md`「会话展示时间与家族排序键解耦契约」：原「『进行中/未读』排序键一律使用会话自身 status、严禁跨对话集聚合状态」表述修订——移动端「进行中优先」的状态梯队与家族时间戳同为排序期内存推导（`bubbleFamilyRanks`），未读仍恒自身、严禁聚合，仍严禁落盘与协议盖章 `familyStatus`。
