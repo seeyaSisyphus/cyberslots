@@ -1266,14 +1266,22 @@ describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
     expect(text).not.toContain(BADGE);
   });
 
-  it('dsh current 被截成 0.2.2（认证清单是 0.2.2-rc.1）→ 不误报未认证', async () => {
+  it('dsh v0.2.2-rc.1（前导 v 规范化，认证清单为 0.2.2-rc.1）→ 不显示未认证徽标', async () => {
+    installApi({
+      versions: [base({ engine: 'dsh', state: 'current', current: 'v0.2.2-rc.1', latest: '0.2.2-rc.1' })],
+      updating: [],
+      queued: [],
+    });
+    expect(await renderSection()).not.toContain(BADGE);
+  });
+
+  it('dsh 0.2.2 缺预发布尾巴（与 0.2.2-rc.1 属不同构建）→ 显示未认证徽标', async () => {
     installApi({
       versions: [base({ engine: 'dsh', state: 'current', current: '0.2.2', latest: '0.2.2' })],
       updating: [],
       queued: [],
     });
-    const text = await renderSection();
-    expect(text).not.toContain(BADGE);
+    expect(await renderSection()).toContain(BADGE);
   });
 
   it('检查在途徽标常驻：它描述已安装版本，不是本轮待查结论', async () => {
