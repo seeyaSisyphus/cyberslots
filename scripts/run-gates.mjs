@@ -33,13 +33,269 @@
  * 纪律：本脚本只负责**编排与汇总**，不实现任何判据 —— 每条门禁都是既有脚本，
  * 这样门禁本身仍可单独运行与单独自检。
  */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path, { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs';
+
+const SHARED_CORE_PATH_PATTERNS = [
+  /^src\/main\/engine\/(?:ir|lifecycle|acp|session|runtimeWire|codec)\//u,
+  /^src\/main\/engine\/(?:engineRegistry|SessionManager|EngineAdapter|turnInvariantLedger|turnInvariantMonitor|modelContextWindow|documentPolicy|engineCompat|cliVersionProbe|cliSpawnSpec|nativeContinue|changeTracker|toolCard)\.ts$/u,
+  /^src\/shared\/(?:engineCapabilities|engineTiers|engineEventOwnership|engineCertification|engineModelCatalog|types|messageFold)\.ts$/u,
+  /^test\/(?:helpers\/engineCompatibility\/|snapshot\/replay\.ts$|snapshot\/replayRoot\.test\.ts$|conformance\/(?:capability|lifecycle|invariantMonitor)|engineParity|engineCapabilities|engineCapabilityEmitParity|engineCertification|engineScenario)/u,
+];
+
+function readEngineTiers(root = ROOT) {
+  const source = readFileSync(join(root, 'src', 'shared', 'engineTiers.ts'), 'utf8');
+  const block = /export const ENGINE_TIER[^=]*=\s*Object\.freeze\(\{([\s\S]*?)\}\)/u.exec(source);
+  if (!block) throw new Error('无法从 src/shared/engineTiers.ts 解析 ENGINE_TIER');
+  const tiers = new Map();
+  for (const m of block[1].matchAll(/([a-z0-9-]+)\s*:\s*(1|2)\b/gu)) {
+    tiers.set(m[1], Number(m[2]));
+  }
+  if (tiers.size === 0) throw new Error('ENGINE_TIER 解析结果为空');
+  return tiers;
+}
+
+function isSharedCoreEnginePath(rel) {
+  return SHARED_CORE_PATH_PATTERNS.some((re) => re.test(rel));
+}
+
+function engineFromPath(rel, knownEngines) {
+  const srcMatch = /^src\/main\/engine\/([a-z0-9-]+)\//u.exec(rel);
+  if (srcMatch && knownEngines.has(srcMatch[1])) return srcMatch[1];
+  const snapDirMatch = /^test\/snapshots\/([a-z0-9-]+)\//u.exec(rel);
+  if (snapDirMatch && knownEngines.has(snapDirMatch[1])) return snapDirMatch[1];
+  const replayMatch = /^test\/snapshot\/([a-z0-9-]+)(?:\.[^/]+)?\.replay\.test\.ts$/u.exec(rel);
+  if (replayMatch && knownEngines.has(replayMatch[1])) return replayMatch[1];
+  if (/^test\/pi(?:Snapshot\.replay|[A-Z][^/]*)\.test\.ts$/u.test(rel) && knownEngines.has('pi')) return 'pi';
+  const confMatch = /^test\/conformance\/(?:publicPipeline|engineCompatibility)\.([a-z0-9-]+)\.test\.ts$/u.exec(rel);
+  if (confMatch && knownEngines.has(confMatch[1])) return confMatch[1];
+  return null;
+}
+
+function detectGitChangedFiles(root = ROOT) {
+  const runGit = (args) =>
+    execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    const statusOut = runGit(['status', '--porcelain']);
+    const working = [];
+    for (const rawLine of statusOut.split('\n')) {
+      const line = rawLine.trimEnd();
+      if (!line) continue;
+      let filePart = line.slice(3).trim();
+      if (filePart.includes(' -> ')) filePart = filePart.split(' -> ').pop().trim();
+      if (filePart.startsWith('"') && filePart.endsWith('"')) filePart = filePart.slice(1, -1);
+      const posix = filePart.replace(/\\/gu, '/');
+      if (!posix || posix.startsWith('.dev/')) continue;
+      working.push(posix);
+    }
+    if (working.length > 0) return [...new Set(working)].sort();
+    for (const baseRef of ['origin/main', 'main', 'HEAD~1']) {
+      try {
+        runGit(['rev-parse', '--verify', '--quiet', baseRef]);
+        const range = baseRef === 'HEAD~1' ? 'HEAD~1..HEAD' : `${baseRef}...HEAD`;
+        const diffOut = runGit(['diff', '--name-only', range]);
+        const files = diffOut
+          .split('\n')
+          .map((s) => s.trim().replace(/\\/gu, '/'))
+          .filter((s) => s && !s.startsWith('.dev/'));
+        return [...new Set(files)].sort();
+      } catch {
+        /* 尝试下一个基准 ref */
+      }
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function classifyEngineUpgradeScope({ engine, changedFiles = [], tiers }) {
+  if (engine !== undefined) {
+    if (!tiers.has(engine)) {
+      throw new Error(`未知引擎：${engine}（可用：${[...tiers.keys()].join(', ')}）`);
+    }
+    return {
+      mode: 'single-engine',
+      engines: [engine],
+      tier: tiers.get(engine),
+      reason: `显式 --engine ${engine}`,
+      sharedCoreTouched: changedFiles.some(isSharedCoreEnginePath),
+      sharedCoreHits: changedFiles.filter(isSharedCoreEnginePath),
+      touchedEngines: [engine],
+    };
+  }
+  const sharedCoreHits = changedFiles.filter(isSharedCoreEnginePath);
+  const touchedEngines = [...new Set(changedFiles.map((f) => engineFromPath(f, tiers)).filter(Boolean))].sort();
+  if (sharedCoreHits.length === 0 && touchedEngines.length === 1) {
+    const target = touchedEngines[0];
+    return {
+      mode: 'single-engine',
+      engines: [target],
+      tier: tiers.get(target),
+      reason: `变更仅涉及单引擎（${target}）`,
+      sharedCoreTouched: false,
+      sharedCoreHits: [],
+      touchedEngines,
+    };
+  }
+  const reason = sharedCoreHits.length
+    ? `检测到共享核变更（${sharedCoreHits.slice(0, 3).join(', ')}${sharedCoreHits.length > 3 ? ' 等' : ''}）`
+    : touchedEngines.length > 1
+      ? `检测到多引擎变更（${touchedEngines.join(', ')}）`
+      : '未命中单引擎隔离边界（触发全 9 引擎全量）';
+  return {
+    mode: 'shared-core',
+    engines: [...tiers.keys()],
+    tier: null,
+    reason,
+    sharedCoreTouched: sharedCoreHits.length > 0,
+    sharedCoreHits,
+    touchedEngines,
+  };
+}
+
+function engineTargetTestFiles(engine, exists = (rel) => existsSync(join(ROOT, rel))) {
+  const decoder = [`src/main/engine/${engine}/${engine}WireDecoder.test.ts`].filter(exists);
+  const replay = [
+    `test/snapshot/${engine}.replay.test.ts`,
+    `test/snapshot/${engine}.appServer.replay.test.ts`,
+    `test/${engine}Snapshot.replay.test.ts`,
+  ].filter(exists);
+  const conformance = [
+    `test/conformance/publicPipeline.${engine}.test.ts`,
+    `test/conformance/engineCompatibility.${engine}.test.ts`,
+  ].filter(exists);
+  return { decoder, replay, conformance };
+}
+
+function buildEngineUpgradeGates({ scope, tiers, afterGate, exists = (rel) => existsSync(join(ROOT, rel)) }) {
+  const after = afterGate ? [afterGate] : undefined;
+  const extraGates = {};
+  const extraGateNames = [];
+  if (scope.mode === 'single-engine') {
+    const target = scope.engines[0];
+    const tier = scope.tier ?? tiers.get(target);
+    const files = engineTargetTestFiles(target, exists);
+    if (files.decoder.length > 0) {
+      extraGates['engine-upgrade:decoder'] = {
+        label: `单引擎 Wire Decoder 单测（${target}）`,
+        cmd: process.execPath,
+        args: [VITEST_ENTRY, 'run', ...files.decoder],
+        ...(after ? { after } : {}),
+      };
+      extraGateNames.push('engine-upgrade:decoder');
+    }
+    const replayFiles = [...files.replay, ...files.conformance];
+    if (replayFiles.length > 0) {
+      extraGates['engine-upgrade:replay'] = {
+        label: `单引擎 EngineTestDriver 回放与管道一致性（${target}）`,
+        cmd: process.execPath,
+        args: [VITEST_ENTRY, 'run', ...replayFiles],
+        ...(after ? { after } : {}),
+      };
+      extraGateNames.push('engine-upgrade:replay');
+    }
+    extraGates['engine-upgrade:smoke'] = {
+      label: `单引擎生产装配冒烟（${target} · SessionManager.buildAdapter）`,
+      cmd: process.execPath,
+      args: [VITEST_ENTRY, 'run', 'test/snapshot/productionComposition.smoke.test.ts', '-t', `${target} · `],
+      ...(after ? { after } : {}),
+    };
+    extraGateNames.push('engine-upgrade:smoke');
+
+    const invariantFiles = [
+      'test/conformance/invariantMonitor.test.ts',
+      'test/engineCertification.snapshots.test.ts',
+      'test/engineTiers.test.ts',
+      'test/engineScenarioCoverage.test.ts',
+      ...(tier === 1
+        ? [
+            'test/engineCapabilities.test.ts',
+            'test/engineCapabilityEmitParity.test.ts',
+            'test/conformance/capability.conformance.test.ts',
+            'test/conformance/lifecycle.conformance.test.ts',
+          ]
+        : []),
+    ].filter(exists);
+    if (invariantFiles.length > 0) {
+      extraGates['engine-upgrade:invariants'] = {
+        label: `Tier ${tier} 定向一致性与不变量检查（${target}）`,
+        cmd: process.execPath,
+        args: [VITEST_ENTRY, 'run', ...invariantFiles],
+        ...(after ? { after } : {}),
+      };
+      extraGateNames.push('engine-upgrade:invariants');
+    }
+    return { extraGates, extraGateNames };
+  }
+
+  const allEngines = [...tiers.keys()];
+  const allDecoders = [];
+  const allConformance = [];
+  for (const e of allEngines) {
+    const f = engineTargetTestFiles(e, exists);
+    allDecoders.push(...f.decoder);
+    allConformance.push(...f.conformance);
+  }
+  const coreUnitTests = [
+    ...allDecoders,
+    'src/main/engine/ir/ir.test.ts',
+    'src/main/engine/engineAdapterFacet.test.ts',
+    'src/main/engine/engineEventOwnership.test.ts',
+    'src/main/engine/SessionManager.contract448.test.ts',
+    'src/main/engine/session/sessionCoordinators.unit.test.ts',
+  ].filter(exists);
+  if (coreUnitTests.length > 0) {
+    extraGates['engine-upgrade:decoders-core'] = {
+      label: `全 9 引擎 Wire Decoder + 共享核单测（${coreUnitTests.length} 文件）`,
+      cmd: process.execPath,
+      args: [VITEST_ENTRY, 'run', ...coreUnitTests],
+      ...(after ? { after } : {}),
+    };
+    extraGateNames.push('engine-upgrade:decoders-core');
+  }
+
+  const fullReplayTargets = ['test/snapshot', 'test/piSnapshot.replay.test.ts'].filter(exists);
+  if (fullReplayTargets.length > 0) {
+    extraGates['engine-upgrade:replay-all9'] = {
+      label: '跨 9 引擎全量回放 + 全部生产装配冒烟',
+      cmd: process.execPath,
+      args: [VITEST_ENTRY, 'run', ...fullReplayTargets],
+      ...(after ? { after } : {}),
+    };
+    extraGateNames.push('engine-upgrade:replay-all9');
+  }
+
+  const fullMatrixTests = [
+    'test/engineParity.test.ts',
+    'test/engineCapabilities.test.ts',
+    'test/engineCapabilityEmitParity.test.ts',
+    'test/engineCertification.snapshots.test.ts',
+    'test/engineScenarioMatrix.test.ts',
+    'test/engineScenarioCoverage.test.ts',
+    'test/engineTiers.test.ts',
+    'test/conformance/capability.conformance.test.ts',
+    'test/conformance/lifecycle.conformance.test.ts',
+    'test/conformance/invariantMonitor.test.ts',
+    ...allConformance,
+  ].filter(exists);
+  if (fullMatrixTests.length > 0) {
+    extraGates['engine-upgrade:contracts-full'] = {
+      label: `完整 9 引擎契约矩阵与不变量（${fullMatrixTests.length} 文件）`,
+      cmd: process.execPath,
+      args: [VITEST_ENTRY, 'run', ...fullMatrixTests],
+      ...(after ? { after } : {}),
+    };
+    extraGateNames.push('engine-upgrade:contracts-full');
+  }
+  return { extraGates, extraGateNames };
+}
 
 /** 一条门禁。`cmd`/`args` 直接给出，不解析 shell 字符串（跨平台无歧义）。 */
 const GATES = {
@@ -608,14 +864,59 @@ async function runAggregates(
     failFast = true,
     concurrency,
     engine,
+    changedFiles,
+    tiers,
     gateTable = GATES,
     aggregates = AGGREGATES,
     runner = runGate,
     log = console.log,
   } = {},
 ) {
-  const names = planGates(aggregateNames, gateTable, aggregates);
-  const layers = topoLayers(names, gateTable);
+  let effectiveGateTable = gateTable;
+  let effectiveAggregates = aggregates;
+  let effectiveEngine = engine;
+  if (aggregateNames.includes('engine-upgrade')) {
+    const resolvedTiers = tiers ?? readEngineTiers(ROOT);
+    const resolvedChanged = changedFiles ?? detectGitChangedFiles(ROOT);
+    const scope = classifyEngineUpgradeScope({
+      engine,
+      changedFiles: resolvedChanged,
+      tiers: resolvedTiers,
+    });
+    const baseUpgradeList = aggregates['engine-upgrade'] ?? [];
+    const afterGate = baseUpgradeList.includes('engine-compatibility-guard')
+      ? 'engine-compatibility-guard'
+      : undefined;
+    const { extraGates, extraGateNames } = buildEngineUpgradeGates({
+      scope,
+      tiers: resolvedTiers,
+      afterGate,
+    });
+    effectiveGateTable = { ...gateTable, ...extraGates };
+    effectiveAggregates = {
+      ...aggregates,
+      'engine-upgrade': [...baseUpgradeList, ...extraGateNames],
+    };
+    if (scope.mode === 'single-engine') {
+      effectiveEngine = scope.engines[0];
+    }
+    log(
+      `[gates] engine-upgrade 分流：mode=${scope.mode}${
+        scope.mode === 'single-engine'
+          ? ` (${effectiveEngine}, T${scope.tier})`
+          : ` (${scope.engines.length} 引擎全量)`
+      }；依据=${scope.reason}`,
+    );
+    if (scope.mode === 'single-engine' && scope.sharedCoreTouched) {
+      log(
+        `[gates] ⚠ 检测到共享核改动（${scope.sharedCoreHits.slice(0, 3).join(', ')}${
+          scope.sharedCoreHits.length > 3 ? ' 等' : ''
+        }），合流前请跑不带 --engine 的全量 engine-upgrade`,
+      );
+    }
+  }
+  const names = planGates(aggregateNames, effectiveGateTable, effectiveAggregates);
+  const layers = topoLayers(names, effectiveGateTable);
   const limit = Math.max(1, concurrency ?? Math.min(4, os.cpus().length || 1));
   // ci-all 是本地「一次跑齐」聚合：关闭 failFast 以兑现 AGENTS.md 的一次跑齐
   // （HEAD 的 failFast=true 会在静态失败后跳过后续层；这是有意的行为变更）。
@@ -623,7 +924,7 @@ async function runAggregates(
   const effectiveFailFast = failFast && !aggregateNames.includes('ci-all');
 
   log(
-    `[gates] 聚合：${aggregateNames.join(', ')}${engine ? `（目标引擎 ${engine}）` : ''}（${names.length} 条门禁，${layers.length} 层，并发 ${limit}）`,
+    `[gates] 聚合：${aggregateNames.join(', ')}${effectiveEngine ? `（目标引擎 ${effectiveEngine}）` : ''}（${names.length} 条门禁，${layers.length} 层，并发 ${limit}）`,
   );
   for (const [i, layer] of layers.entries()) {
     log(`[gates] 第 ${i + 1} 层：${layer.join(', ')}`);
@@ -646,11 +947,11 @@ async function runAggregates(
       for (const g of batch) {
         // 只有 needs（硬依赖）未成功才跳过；after（软顺序）失败不影响本门禁。
         // 「未成功」= 已失败且非 allowFailure，或依赖本身被 skipped（传递性）。
-        const missing = (gateTable[g].needs ?? []).filter((d) => {
+        const missing = (effectiveGateTable[g].needs ?? []).filter((d) => {
           // 依赖被 skipped（含 allowFailure 自身被跳过）→ 传递跳过；已运行的
           // allowFailure 失败不阻塞下游。
           if (skipped.has(d)) return true;
-          if (gateTable[d].allowFailure) return false;
+          if (effectiveGateTable[d].allowFailure) return false;
           const r = results.get(d);
           return r ? !r.ok : false;
         });
@@ -663,10 +964,10 @@ async function runAggregates(
       }
       const settled = await Promise.all(
         runnable.map(async (g) => {
-          log(`\n[gates] ▶ ${g} — ${gateTable[g].label}`);
-          const r = await runner(g, gateTable[g], { engine });
+          log(`\n[gates] ▶ ${g} — ${effectiveGateTable[g].label}`);
+          const r = await runner(g, effectiveGateTable[g], { engine: effectiveEngine });
           results.set(g, r);
-          const soft = !r.ok && gateTable[g].allowFailure;
+          const soft = !r.ok && effectiveGateTable[g].allowFailure;
           log(
             `[gates] ${r.ok ? '✓' : soft ? '⚠' : '✗'} ${g}` +
               `（${(r.ms / 1000).toFixed(1)}s，exit ${r.code}${soft ? '，允许失败' : ''}）`,
@@ -675,7 +976,12 @@ async function runAggregates(
         }),
       );
       // allowFailure 的门禁不算「失败」，不触发 fail-fast。
-      if (effectiveFailFast && settled.some((r, i) => !r.ok && !gateTable[runnable[i]].allowFailure)) aborted = true;
+      if (
+        effectiveFailFast &&
+        settled.some((r, idx) => !r.ok && !effectiveGateTable[runnable[idx]].allowFailure)
+      ) {
+        aborted = true;
+      }
     }
     if (aborted && effectiveFailFast) {
       for (const later of layers.slice(layers.indexOf(layer) + 1).flat()) skipped.add(later);
@@ -693,7 +999,7 @@ async function runAggregates(
       if (skipped.has(g)) log(`  ⊘ ${g}  跳过`);
       continue;
     }
-    const soft = !r.ok && gateTable[g].allowFailure;
+    const soft = !r.ok && effectiveGateTable[g].allowFailure;
     if (!r.ok) {
       if (soft) softFailed += 1;
       else failed += 1;
@@ -1267,7 +1573,7 @@ async function cmdSelftest() {
     }
   }
 
-  // 15) 单引擎升级门禁聚合（engine-upgrade）与 --engine 参数解析自检
+  // 15) 单引擎升级门禁聚合（engine-upgrade）、ENGINE_TIER 联动与差异化触发自检
   {
     const upgradeGates = planGates(['engine-upgrade']);
     if (!upgradeGates.includes('engine-protocol-diff:selftest') || !upgradeGates.includes('engine-doctor:selftest')) {
@@ -1288,9 +1594,131 @@ async function cmdSelftest() {
       missingEngineThrew = true;
     }
     if (!missingEngineThrew) problems.push('[selftest] --engine 缺参未被检出');
+
+    const tiers = readEngineTiers(ROOT);
+    let unknownEngineThrew = false;
+    try {
+      classifyEngineUpgradeScope({ engine: 'unknown-engine-xyz', changedFiles: [], tiers });
+    } catch {
+      unknownEngineThrew = true;
+    }
+    if (!unknownEngineThrew) problems.push('[selftest] --engine 未知引擎名未被拒绝');
+
+    // Tier 1 单引擎定向 vs Tier 2 单引擎定向 vs 共享核升级
+    const kimiScope = classifyEngineUpgradeScope({ engine: 'kimi', changedFiles: [], tiers });
+    const kimiBuild = buildEngineUpgradeGates({ scope: kimiScope, tiers, afterGate: 'engine-compatibility-guard' });
+    if (
+      kimiScope.mode !== 'single-engine' ||
+      kimiScope.tier !== 1 ||
+      !kimiBuild.extraGates['engine-upgrade:decoder']?.args?.includes('src/main/engine/kimi/kimiWireDecoder.test.ts') ||
+      !kimiBuild.extraGates['engine-upgrade:replay']?.args?.includes('test/snapshot/kimi.replay.test.ts') ||
+      kimiBuild.extraGates['engine-upgrade:replay']?.args?.includes('test/snapshot/codex.replay.test.ts') ||
+      !kimiBuild.extraGates['engine-upgrade:smoke']?.args?.includes('kimi · ') ||
+      !kimiBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.conformance.test.ts')
+    ) {
+      problems.push('[selftest] --engine kimi 定向选测未准确锁定 Tier 1 解码/回放/装配冒烟/一致性');
+    }
+
+    const qoderScope = classifyEngineUpgradeScope({ engine: 'qoder', changedFiles: [], tiers });
+    const qoderBuild = buildEngineUpgradeGates({ scope: qoderScope, tiers, afterGate: 'engine-compatibility-guard' });
+    if (
+      qoderScope.mode !== 'single-engine' ||
+      qoderScope.tier !== 2 ||
+      !qoderBuild.extraGates['engine-upgrade:decoder']?.args?.includes('src/main/engine/qoder/qoderWireDecoder.test.ts') ||
+      qoderBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.conformance.test.ts')
+    ) {
+      problems.push('[selftest] --engine qoder 未按 Tier 2 差异化精简外围契约检查');
+    }
+
+    const isolatedChanged = classifyEngineUpgradeScope({
+      changedFiles: ['src/main/engine/dsh/dshWireDecoder.ts', 'test/snapshots/dsh/basic-turn/wire.jsonl'],
+      tiers,
+    });
+    if (isolatedChanged.mode !== 'single-engine' || isolatedChanged.engines[0] !== 'dsh') {
+      problems.push(`[selftest] 单引擎目录改动自动识别失败：${JSON.stringify(isolatedChanged)}`);
+    }
+
+    for (const coreFile of [
+      'src/main/engine/ir/canonicalKernel.ts',
+      'src/main/engine/SessionManager.ts',
+      'src/main/engine/engineRegistry.ts',
+      'src/main/engine/acp/acpTurnDriver.ts',
+    ]) {
+      const esc = classifyEngineUpgradeScope({ changedFiles: [coreFile], tiers });
+      if (esc.mode !== 'shared-core' || esc.engines.length !== tiers.size) {
+        problems.push(`[selftest] 共享核改动 ${coreFile} 未触发 9 引擎全量：${JSON.stringify(esc)}`);
+      }
+    }
+
+    // 运行时夹具：--engine kimi vs 共享核全量 + 失败必红反例
+    const runUpgradeFixture = async ({ targetEngine, files, failGate }) => {
+      runtimeFixtures++;
+      const executed = [];
+      const capturedArgs = {};
+      const capturedEngine = [];
+      const ok = await runAggregates(['engine-upgrade'], {
+        failFast: false,
+        concurrency: 8,
+        engine: targetEngine,
+        changedFiles: files,
+        tiers,
+        gateTable: GATES,
+        aggregates: AGGREGATES,
+        runner: async (name, gate, opts) => {
+          executed.push(name);
+          capturedArgs[name] = gate.args ?? [];
+          capturedEngine.push(opts?.engine);
+          const bad = failGate && name === failGate;
+          return { ok: !bad, code: bad ? 1 : 0, ms: 1 };
+        },
+        log: () => {},
+      });
+      return { ok, executed, capturedArgs, capturedEngine };
+    };
+
+    const kimiRun = await runUpgradeFixture({ targetEngine: 'kimi', files: [] });
+    if (
+      !kimiRun.ok ||
+      !kimiRun.executed.includes('engine-upgrade:decoder') ||
+      !kimiRun.executed.includes('engine-upgrade:replay') ||
+      !kimiRun.executed.includes('engine-upgrade:smoke') ||
+      !kimiRun.executed.includes('engine-upgrade:invariants') ||
+      kimiRun.executed.includes('engine-upgrade:replay-all9') ||
+      kimiRun.capturedEngine.some((e) => e !== 'kimi')
+    ) {
+      problems.push(`[selftest] 运行时 --engine kimi 未执行单引擎 4 步定向门禁：${kimiRun.executed.join(', ')}`);
+    }
+
+    const coreRun = await runUpgradeFixture({ files: ['src/main/engine/ir/kernel.ts'] });
+    if (
+      !coreRun.ok ||
+      !coreRun.executed.includes('engine-upgrade:decoders-core') ||
+      !coreRun.executed.includes('engine-upgrade:replay-all9') ||
+      !coreRun.executed.includes('engine-upgrade:contracts-full') ||
+      coreRun.executed.includes('engine-upgrade:smoke')
+    ) {
+      problems.push(`[selftest] 运行时共享核变更未触发全 9 引擎门禁：${coreRun.executed.join(', ')}`);
+    }
+
+    const failSmoke = await runUpgradeFixture({
+      targetEngine: 'kimi',
+      files: [],
+      failGate: 'engine-upgrade:smoke',
+    });
+    if (failSmoke.ok) {
+      problems.push('[selftest] 反例未被检出：engine-upgrade:smoke 失败时聚合仍返回 ok=true');
+    }
+
+    const failReplayAll = await runUpgradeFixture({
+      files: ['src/main/engine/SessionManager.ts'],
+      failGate: 'engine-upgrade:replay-all9',
+    });
+    if (failReplayAll.ok) {
+      problems.push('[selftest] 反例未被检出：engine-upgrade:replay-all9 失败时聚合仍返回 ok=true');
+    }
   }
 
-  if (runtimeFixtures !== 9) problems.push(`[selftest] 运行时夹具未执行（期望 9 组，实际 ${runtimeFixtures}）`);
+  if (runtimeFixtures !== 13) problems.push(`[selftest] 运行时夹具未执行（期望 13 组，实际 ${runtimeFixtures}）`);
   if (problems.length) {
     console.error('[gates] selftest 失败：');
     for (const p of problems) console.error('  ✗ ' + p);
@@ -1340,6 +1768,9 @@ try {
       console.error('[gates] 用法：node scripts/run-gates.mjs <聚合> [...] [--engine <id>] [--no-fail-fast]');
       console.error(`[gates] 可用聚合：${Object.keys(AGGREGATES).join(', ')}`);
       process.exit(2);
+    }
+    if (parsed.engine !== undefined && !readEngineTiers(ROOT).has(parsed.engine)) {
+      throw new Error(`未知引擎：${parsed.engine}（可用：${[...readEngineTiers(ROOT).keys()].join(', ')}）`);
     }
     const ok = await runAggregates(parsed.names, {
       failFast: parsed.failFast,
