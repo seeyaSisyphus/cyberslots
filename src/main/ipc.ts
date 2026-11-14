@@ -810,6 +810,7 @@ export function registerIpc(
   handle(IPC.themeSync, (e, appearance: WindowAppearance) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     if (win) applyWindowTheme(win, appearance);
+    pet?.setTheme(appearance.mode);
   });
 
   // 任务栏角标（Windows overlay icon）— renderer 用 canvas 画好角标图推过来，

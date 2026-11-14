@@ -41,7 +41,7 @@ cyberslots/
 │                       SettingsView(全页) ScheduledView(定时任务管理+绑定态锁定+会话过滤空态, §4.9) WorkspaceDialog ErrorBoundary
 │                       cron/(CronBuilder可视化多时间点 TimePicker主题化时间选择 cronFmt多时间点描述, §4.9) CronMigrateDialog(fork/切引擎迁移确认, §4.9)
 │                       workspace/(Panel FileTree(拖放导入) FilePreview(划选添加到对话) DiffView)
-├ resources/slotbot/    桌面萌宠自包含页（pet.html + pet-preload.cjs + f1~f4 帧图，§4.28）
+├ resources/slotbot/    桌面萌宠自包含页（pet.html + bubble.html + preload + f1.png 素体 / lever.png 拉杆，§4.28）
 ├ scripts/              phase0-verify.mjs probe-fork.mjs probe-endpoints.mjs probe-opencode.mjs 等探针
 ├ docs/phase0-findings.md
 └ electron-builder.yml

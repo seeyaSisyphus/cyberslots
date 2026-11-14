@@ -13,6 +13,9 @@ vi.mock('electron', () => {
       getAppPath: () => 'C:/dummy',
       getPath: () => 'C:/dummy/userData',
     },
+    nativeTheme: {
+      shouldUseDarkColors: false,
+    },
     screen: {
       getDisplayNearestPoint: () => ({
         workArea: mockWorkArea,
@@ -60,19 +63,19 @@ describe('PetBubbleWindow calculatePosition', () => {
     // 萌宠在屏幕中间 x=900, y=500, w=100, h=96
     const res = bubble.calculatePosition({ x: 900, y: 500, width: 100, height: 96 });
     expect(res.arrow).toBe('down');
-    // 萌宠中心 950，气泡左侧 x = 950 - 134 = 816
-    expect(res.x).toBe(816);
-    expect(res.arrowOffset).toBe(134); // 正中 268/2 = 134
+    // 萌宠中心 950，气泡左侧 x = 950 - 312/2 = 794
+    expect(res.x).toBe(794);
+    expect(res.arrowOffset).toBe(156); // 正中 312/2 = 156
   });
 
   it('当机器人紧贴屏幕右边缘时，气泡受右侧工作区限制，箭头相应向右偏移对准机器人', () => {
     const bubble = new PetBubbleWindow(mockSettings);
     // 屏幕宽 1920，机器人贴最右侧 x=1815, w=100 -> 中心 1865
     const res = bubble.calculatePosition({ x: 1815, y: 500, width: 100, height: 96 });
-    // 气泡右边界限制在 1920 - 268 - 8 = 1644
-    expect(res.x).toBe(1644);
-    // rawOffset = 1865 - 1644 = 221
-    expect(res.arrowOffset).toBe(221); // 箭头向右偏移至 221px，精准对齐机器人！
+    // 气泡右边界限制在 1920 - 312 - 8 = 1600
+    expect(res.x).toBe(1600);
+    // rawOffset = 1865 - 1600 = 265
+    expect(res.arrowOffset).toBe(265); // 箭头向右偏移至 265px，精准对齐机器人！
   });
 
   it('当机器人贴紧屏幕左边缘时，气泡受左侧工作区限制，箭头相应向左偏移对准机器人', () => {
@@ -85,7 +88,7 @@ describe('PetBubbleWindow calculatePosition', () => {
     expect(res.arrowOffset).toBe(47); // 箭头向左偏移至 47px，依然精准对齐机器人！
   });
 
-  it('当机器人过于极端靠边时，arrowOffset 严格被约束在安全圆角内 [33, 235]', () => {
+  it('当机器人过于极端靠边时，arrowOffset 严格被约束在安全圆角内 [33, BUBBLE_W - 33]', () => {
     const bubble = new PetBubbleWindow(mockSettings);
     // 极端靠右
     const resRight = bubble.calculatePosition({ x: 3000, y: 500, width: 100, height: 96 });
@@ -106,7 +109,7 @@ describe('PetBubbleWindow calculatePosition', () => {
     expect(res.y).toBe(314);
     // 底部 Y = 314 + 180 = 494，距离萌宠顶部 (500) 刚好是 6px 间隙！
     expect(res.y + expandedH).toBe(494);
-    expect(res.arrowOffset).toBe(134);
+    expect(res.arrowOffset).toBe(156);
   });
 });
 
@@ -249,5 +252,62 @@ describe('PetBubbleWindow lifecycle and showInactive', () => {
       // 非 Linux 不设标题（既有行为零变化）：本用例守的是「Linux 分支真的接线」。
       expect(win.setTitle).not.toHaveBeenCalled();
     }
+  });
+
+  it('多任务且置位 autoExpand 时，初始窗口即按展开态高度预定位；非悬停单卡通知保持单卡高度', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    const petBounds = { x: 900, y: 500, width: 100, height: 96 };
+    const tasks = [
+      { id: 's1', title: '更新配置', kind: 'awaiting' as const, body: '等待确认' },
+      { id: 's2', title: '编译构建', kind: 'working' as const, body: 'npm run build' },
+    ];
+
+    bubble.showBubble(
+      {
+        id: 'hover-auto',
+        kind: 'awaiting',
+        title: '更新配置',
+        body: '等待确认',
+        tasks,
+        autoExpand: true,
+      },
+      petBounds,
+      true,
+    );
+
+    const win = bubble.getWindow() as unknown as {
+      setBounds: ReturnType<typeof vi.fn>;
+      webContents: { send: ReturnType<typeof vi.fn> };
+    };
+    const expandedBounds = win.setBounds.mock.calls[0]?.[0] as { width: number; height: number };
+    expect(expandedBounds.width).toBe(BUBBLE_W);
+    expect(expandedBounds.height).toBeGreaterThan(BUBBLE_H);
+    expect(win.webContents.send).toHaveBeenCalledWith(
+      'pet:bubble-show',
+      expect.objectContaining({
+        autoExpand: true,
+        theme: 'light',
+      }),
+    );
+
+    // 同步主题并弹出非自动展开的通知气泡时，回到标准单卡高度并携带最新主题
+    bubble.setTheme('dark');
+    expect(win.webContents.send).toHaveBeenCalledWith('pet:bubble-theme', 'dark');
+    bubble.showBubble(
+      {
+        id: 'notify-single',
+        kind: 'completed',
+        title: '构建完成',
+        tasks,
+        autoExpand: false,
+      },
+      petBounds,
+      false,
+    );
+    const lastBounds = win.setBounds.mock.calls[win.setBounds.mock.calls.length - 1]?.[0] as {
+      width: number;
+      height: number;
+    };
+    expect(lastBounds.height).toBe(BUBBLE_H);
   });
 });

@@ -1610,6 +1610,10 @@ export interface PetBubblePayload {
   duration?: number;
   /** 多任务并发时的完整活跃任务列表（供展开抽屉展示）。 */
   tasks?: PetTaskItem[];
+  /** 是否在气泡出现时默认展开多任务列表（悬停且活跃任务 ≥ 2 时由主进程置位）。 */
+  autoExpand?: boolean;
+  /** 同步主窗口外观主题，供桌面气泡适配 dark / light / white。 */
+  theme?: ResolvedMode;
 }
 
 /** 渲染层「浏览器」面板状态快照（browserGetState 返回 / browserEvent 全量推送）。 */
