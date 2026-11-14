@@ -60,7 +60,7 @@ import {
   mergeAttachmentPayload,
 } from '../services/attachments';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
-import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, sameWindowShape, type MessageWindow } from '../pages/messageWindow';
+import { applyOlderSlice, canApplyOlderSlice, emptyWindow, mergeTailWindow, olderPageAnchorId, type MessageWindow } from '../pages/messageWindow';
 import { applyPrependCompensation, capturePrependSnapshot, isPrependScrollBusy, olderPrefetchThresholdPx, waitForPrependIdle, type PrependAnchorSnapshot } from '../pages/prependAnchor';
 
 /** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
@@ -69,6 +69,8 @@ const REFETCH_DELAYS = [300, 1200, 4000];
 const REFRESH_TAIL = 140;
 /** 历史前插分页大小。 */
 const OLDER_CHUNK = 150;
+const OLDER_RACE_MAX_RETRIES = 2;
+const OLDER_FAIL_COOLDOWN_MS = 900;
 
 /** 触屏设备不拦截 Enter（虚拟键盘无 Shift，换行只能靠 Enter；同 SessionPage）。 */
 const TOUCH = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
@@ -134,6 +136,12 @@ export default function SideChatOverlay({
   const [tailLoaded, setTailLoaded] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(false);
+  const olderRetryCooldownUntilRef = useRef(0);
+  const olderFailStreakRef = useRef(0);
+  const clearOlderRetry = (): void => {
+    olderRetryCooldownUntilRef.current = 0;
+    olderFailStreakRef.current = 0;
+  };
   /** 乐观回显：发送成功即上屏，refetch 拉到同 id / 同文本后撤下。 */
   const [pending, setPending] = useState<RemoteMessage[]>([]);
   const [sending, setSending] = useState(false);
@@ -291,6 +299,7 @@ export default function SideChatOverlay({
     // 函数保序沿用旧 window.sessionId，必须先重挂新 id 的空窗口再拉取，否则
     // loadOlder 的 `snap.sessionId !== sessionId` 守卫会永久拦掉向上分页。
     setMsgWindow(emptyWindow(sessionId));
+    clearOlderRetry();
     const st = useRemoteStore.getState();
     const d = { ...st.dispatching };
     const s = { ...st.streamBySession };
@@ -392,56 +401,105 @@ export default function SideChatOverlay({
   }, [sessionId, toast, t, requestClose]);
 
   /** 向上翻页：有窗口内部缺口先回填，否则补窗口紧上方一页（不下探种子历史）。 */
-  const loadOlder = useCallback(async (): Promise<void> => {
-    const snap = windowRef.current;
-    if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderBeyondSeed(snap, seed)) return;
-    const gap = snap.gap != null && snap.gap.end > seed ? snap.gap : undefined;
-    // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见
-    // OLDER_PAGE_MAX_WITH_ANCHOR）。
-    const chunk = Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR);
-    const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(seed, snap.start - chunk);
-    const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
-    if (limit <= 0) return;
+  const loadOlder = useCallback(async (opts: { manual?: boolean; trigger?: 'scroll' } = {}): Promise<void> => {
+    const manual = opts.manual === true;
+    if (manual) clearOlderRetry();
+    const initialSnap = windowRef.current;
+    if (loadingOlderRef.current || initialSnap.sessionId !== sessionId || !hasOlderBeyondSeed(initialSnap, seed)) return;
+    if (opts.trigger === 'scroll' && !manual && performance.now() < olderRetryCooldownUntilRef.current) return;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
+    let failed = false;
+    let loadedAny = false;
     try {
-      // 锚点 = 紧随本页之后那条已知消息（无缺口=窗口首条；有缺口=缺口之后那段的首条）：
-      // 校验本批没被前插顶偏（见 fetchOlderPage）。下标口径集中在 olderPageAnchorId，
-      // 别在这里手算 —— 手算成 gap.end - start 会指向 tail 段里错位的一条。
-      const anchorId = olderPageAnchorId(snap);
-      const page = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
-      // 锚点对不上 / 短页 / 无锚点时的 total 不符，或窗口形状被尾部刷新改过：
-      // 丢弃本批，等 invalidate 收口。
-      if (!page) return;
-      learnPageBytes(sessionId, page.items.length, page.items);
-      const deferOpts = {
-        getScroller: () => listRef.current,
-        isTouchActive: () => touchActiveRef.current,
-        getLastUserScrollAt: () => lastScrollAtRef.current,
-        shouldAbort: () => windowRef.current.sessionId !== sessionId || !sameWindowShape(windowRef.current, snap),
-      };
-      if (isPrependScrollBusy(deferOpts)) {
-        const ok = await waitForPrependIdle(deferOpts);
-        if (!ok) return;
+      for (let raceAttempt = 0; raceAttempt <= OLDER_RACE_MAX_RETRIES; raceAttempt++) {
+        const snap = windowRef.current;
+        if (snap.sessionId !== sessionId || !hasOlderBeyondSeed(snap, seed)) break;
+        const gap = snap.gap != null && snap.gap.end > seed ? snap.gap : undefined;
+        // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见
+        // OLDER_PAGE_MAX_WITH_ANCHOR）。
+        const chunk = Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR);
+        const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(seed, snap.start - chunk);
+        const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
+        if (limit <= 0) break;
+        // 锚点 = 紧随本页之后那条已知消息（无缺口=窗口首条；有缺口=缺口之后那段的首条）：
+        // 校验本批没被前插顶偏（见 fetchOlderPage）。下标口径集中在 olderPageAnchorId，
+        // 别在这里手算 —— 手算成 gap.end - start 会指向 tail 段里错位的一条。
+        const anchorId = olderPageAnchorId(snap);
+        const page = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
+        if (page?.anchorMissing) {
+          const resynced = await refetch();
+          if (resynced) {
+            loadedAny = true;
+            if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderBeyondSeed(windowRef.current, seed)) continue;
+            break;
+          }
+          failed = true;
+          break;
+        }
+        // 锚点对不上 / 短页 / 无锚点时的 total 不符：丢弃本批并进入冷却。
+        if (!page) {
+          failed = true;
+          break;
+        }
+        if (page.items.length > 0) learnPageBytes(sessionId, page.items.length, page.items);
+        const deferOpts = {
+          getScroller: () => listRef.current,
+          isTouchActive: () => touchActiveRef.current,
+          getLastUserScrollAt: () => lastScrollAtRef.current,
+          shouldAbort: () =>
+            windowRef.current.sessionId !== sessionId ||
+            !canApplyOlderSlice(windowRef.current, snap, fetchStart, page.items, page.start),
+        };
+        if (isPrependScrollBusy(deferOpts)) {
+          const ok = await waitForPrependIdle(deferOpts);
+          if (!ok) {
+            if (windowRef.current.sessionId !== sessionId) return;
+            if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderBeyondSeed(windowRef.current, seed)) continue;
+            failed = true;
+            break;
+          }
+        }
+        const cur = windowRef.current;
+        const preview = applyOlderSlice(cur, snap, fetchStart, page.items, page.total, page.start);
+        if (!preview) {
+          if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderBeyondSeed(cur, seed)) continue;
+          failed = true;
+          break;
+        }
+        if (preview === 'satisfied') {
+          clearOlderRetry();
+          loadedAny = true;
+          break;
+        }
+        const el = listRef.current;
+        prependSnapRef.current = capturePrependSnapshot(el, contentRef.current, { viewport: !!gap });
+        windowCommitPinRef.current =
+          !!el &&
+          stickToBottomRef.current &&
+          !userInterruptRef.current &&
+          !upwardGestureRef.current &&
+          el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        setMsgWindow((w) => {
+          const res = applyOlderSlice(w, snap, fetchStart, page.items, page.total, page.start);
+          return res && res !== 'satisfied' ? res.next : w;
+        });
+        clearOlderRetry();
+        loadedAny = true;
+        break;
       }
-      const cur = windowRef.current;
-      if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return;
-      const el = listRef.current;
-      prependSnapRef.current = capturePrependSnapshot(el, contentRef.current, { viewport: !!gap });
-      windowCommitPinRef.current =
-        !!el &&
-        stickToBottomRef.current &&
-        !userInterruptRef.current &&
-        !upwardGestureRef.current &&
-        el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      setMsgWindow((w) => (gap ? mergeGapWindow(w, fetchStart, page.items, page.total) : mergeOlderWindow(w, fetchStart, page.items, page.total)));
     } catch {
-      /* 静默：滚到顶/点击可再触发 */
+      failed = true; /* 静默：滚到顶/点击可再触发 */
     } finally {
+      if (failed && !loadedAny) {
+        olderFailStreakRef.current += 1;
+        olderRetryCooldownUntilRef.current =
+          performance.now() + Math.min(8_000, OLDER_FAIL_COOLDOWN_MS * Math.pow(2, Math.min(3, olderFailStreakRef.current - 1)));
+      }
       loadingOlderRef.current = false;
       setLoadingOlder(false);
     }
-  }, [sessionId, seed]);
+  }, [sessionId, seed, refetch]);
 
   // 前插后保持视口位置（scrollHeight 差补偿）；贴底态则始终钉底。
   useLayoutEffect(() => {
@@ -484,6 +542,16 @@ export default function SideChatOverlay({
     return () => ro.disconnect();
   }, []);
 
+  const maybeLoadOlderFromScroll = (el: HTMLElement, isProgrammatic: boolean, step: number, triggerPx: number): void => {
+    if (el.scrollTop >= Math.max(80, triggerPx)) {
+      if (!loadingOlderRef.current && olderFailStreakRef.current > 0) clearOlderRetry();
+      return;
+    }
+    if (el.scrollTop >= triggerPx) return;
+    if (olderFailStreakRef.current > 0 && (isProgrammatic || step >= -2)) return;
+    void loadOlder({ trigger: 'scroll' });
+  };
+
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
@@ -505,7 +573,7 @@ export default function SideChatOverlay({
     // 打断后未明确向下回滚（惯性残帧/前插补偿推近底部）。禁止复挂贴底。
     if (near && (upwardGestureRef.current || (userInterruptRef.current && !downwardIntentRef.current))) {
       stickToBottomRef.current = false;
-      if (el.scrollTop < triggerPx) void loadOlder();
+      maybeLoadOlderFromScroll(el, isProgrammatic, step, triggerPx);
       return;
     }
     stickToBottomRef.current = near;
@@ -513,7 +581,7 @@ export default function SideChatOverlay({
       userInterruptRef.current = false;
       downwardIntentRef.current = false;
     }
-    if (el.scrollTop < triggerPx) void loadOlder();
+    maybeLoadOlderFromScroll(el, isProgrammatic, step, triggerPx);
   };
 
   // 上滑打断跟随（同 SessionPage）：流式期 drip + ResizeObserver 每拍钉底会中断
@@ -1036,9 +1104,9 @@ export default function SideChatOverlay({
               <div className="flex justify-center py-1">
                 {/* 点击 + 上滑双通道（同 SessionPage）：首屏不满一屏时点击是唯一入口。 */}
                 <button
-                  onClick={() => void loadOlder()}
+                  onClick={() => void loadOlder({ manual: true })}
                   disabled={loadingOlder}
-                  className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px]"
+                  className="flex min-h-[26px] items-center gap-1.5 rounded-full px-3 py-1 text-[11px] leading-[16px]"
                   style={{
                     color: loadingOlder ? 'var(--ink-soft)' : 'var(--ink-faint)',
                     background: 'var(--bg-panel)',

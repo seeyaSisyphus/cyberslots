@@ -179,6 +179,155 @@ describe('长对话首屏与后台暖窗', () => {
       await unmount(root, host);
     }
   });
+
+  it('超长单轮（420 条连续工具调用 + turn_end）：首屏有界补页秒开，点击一次加载更早消息直接穿透折叠块露出提问', async () => {
+    const SID = 's-long-folded-turn';
+    const prefix = conversation(180);
+    const targetUser: RemoteMessage = {
+      kind: 'user',
+      id: 'u-long-turn',
+      turnId: 200,
+      text: '重构协调器架构',
+      createdAt: 1_000,
+    };
+    const steps: RemoteMessage[] = Array.from({ length: 420 }, (_, i) =>
+      i % 2 === 0
+        ? ({
+            kind: 'thinking',
+            id: `th-${i}`,
+            turnId: 200,
+            text: `思考步骤 ${i}`,
+            streaming: false,
+            durationMs: 500,
+            createdAt: 1_001 + i,
+          } as RemoteMessage)
+        : ({
+            kind: 'tool_call',
+            id: `tc-${i}`,
+            turnId: 200,
+            title: `Read file_${i}.ts`,
+            toolKind: 'read',
+            toolName: 'read',
+            status: 'completed',
+            createdAt: 1_001 + i,
+          } as RemoteMessage),
+    );
+    const tailAnswer: RemoteMessage[] = [
+      { kind: 'text', id: 'ans-long', turnId: 200, text: '已全部修复并通过门禁', streaming: false, createdAt: 2_000 },
+      { kind: 'turn_end', id: 'te-long', turnId: 200, durationMs: 60_000, createdAt: 2_001 } as RemoteMessage,
+    ];
+    const messages: RemoteMessage[] = [...prefix, targetUser, ...steps, ...tailAnswer];
+    seedStore(SID);
+    client.latencyMs = 250;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      const p = (params ?? {}) as PageParams & { beforeId?: string };
+      if (method === 'session.getMessagesTail') {
+        const limit = Math.max(0, p.limit ?? 0);
+        return Promise.resolve({ total: messages.length, items: messages.slice(Math.max(0, messages.length - limit)) });
+      }
+      if (method === 'session.getMessages') {
+        const limit = Math.max(0, p.limit ?? 0);
+        if (p.beforeId) {
+          const idx = messages.findIndex((m) => m.id === p.beforeId);
+          if (idx < 0) return Promise.resolve({ total: messages.length, anchorMissing: true, items: [] });
+          const start = Math.max(0, idx - Math.max(0, limit - 1));
+          return Promise.resolve({ total: messages.length, start, items: messages.slice(start, idx + 1) });
+        }
+        const offset = Math.max(0, p.offset ?? 0);
+        return Promise.resolve({ total: messages.length, items: messages.slice(offset, offset + limit) });
+      }
+      if (method === 'session.getMeta') return Promise.resolve({ id: SID, engine: 'codex', status: 'idle' });
+      return Promise.resolve({});
+    });
+
+    const { root, host } = await mount(SID);
+    try {
+      // 首屏不得把 420 条工具调用一路串行补回提问才渲染：最多补 3 页即刻上屏结论正文
+      expect(host.querySelector('[data-msg-id="ans-long"]')).not.toBeNull();
+      expect(host.querySelector('[data-msg-id="u-long-turn"]')).toBeNull();
+      expect(requestsOf('session.getMessages').length).toBeLessThanOrEqual(3);
+
+      // 跑完后台暖窗（封顶 240 条，仍未到 422 条前的 u-long-turn）
+      await advance(2_200);
+      expect(host.querySelector('[data-msg-id="u-long-turn"]')).toBeNull();
+
+      // 用户点击一次「加载更早消息」：不得只吃进 Worked for 折叠行让画面零变化，必须自动穿透直至露出提问气泡
+      const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
+      expect(btn).toBeTruthy();
+      await act(async () => { btn.click(); });
+      await advance(120);
+      expect(host.querySelector('[data-msg-id="u-long-turn"]')).not.toBeNull();
+      expect(host.textContent).toContain('重构协调器架构');
+    } finally {
+      await unmount(root, host);
+    }
+  });
+
+  it('服务端消息重排或压缩导致下标漂移 / 锚点失效时，点击加载更早消息自动通过 beforeId 与重拉尾窗自愈', async () => {
+    const SID = 's-anchor-heal';
+    let serverMessages = conversation(500);
+    seedStore(SID);
+    client.latencyMs = 250;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      const p = (params ?? {}) as PageParams & { beforeId?: string };
+      if (method === 'session.getMessagesTail') {
+        const limit = Math.max(0, p.limit ?? 0);
+        return Promise.resolve({
+          total: serverMessages.length,
+          items: serverMessages.slice(Math.max(0, serverMessages.length - limit)),
+        });
+      }
+      if (method === 'session.getMessages') {
+        const limit = Math.max(0, p.limit ?? 0);
+        if (p.beforeId) {
+          const idx = serverMessages.findIndex((m) => m.id === p.beforeId);
+          if (idx < 0) return Promise.resolve({ total: serverMessages.length, anchorMissing: true, items: [] });
+          const start = Math.max(0, idx - Math.max(0, limit - 1));
+          return Promise.resolve({ total: serverMessages.length, start, items: serverMessages.slice(start, idx + 1) });
+        }
+        const offset = Math.max(0, p.offset ?? 0);
+        return Promise.resolve({ total: serverMessages.length, items: serverMessages.slice(offset, offset + limit) });
+      }
+      if (method === 'session.getMeta') return Promise.resolve({ id: SID, engine: 'codex', status: 'idle' });
+      return Promise.resolve({});
+    });
+
+    const { root, host } = await mount(SID);
+    try {
+      await advance(2_200);
+      // 场景 A：服务端在前段插入了 3 条系统消息（纯 offset 会错位 3 格），beforeId 仍一次命中前插
+      serverMessages = [
+        { kind: 'system', id: 'sys-shift-1', turnId: 0, text: 'notice 1', createdAt: 1 },
+        { kind: 'system', id: 'sys-shift-2', turnId: 0, text: 'notice 2', createdAt: 2 },
+        { kind: 'system', id: 'sys-shift-3', turnId: 0, text: 'notice 3', createdAt: 3 },
+        ...serverMessages,
+      ];
+      const countBefore = host.querySelectorAll('[data-msg-id]').length;
+      const btn1 = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
+      expect(btn1).toBeTruthy();
+      await act(async () => { btn1.click(); });
+      await advance(80);
+      expect(host.querySelectorAll('[data-msg-id]').length).toBeGreaterThan(countBefore);
+
+      // 场景 B：会话被上下文压缩为全新 30 条（旧锚点在服务端消失 → anchorMissing → 自动重拉尾窗并收起按钮）
+      serverMessages = Array.from({ length: 30 }, (_, i) => ({
+        kind: i % 2 === 0 ? 'user' : 'text',
+        id: `compact-${i}`,
+        turnId: i + 1,
+        text: `压缩后消息 ${i}`,
+        streaming: false,
+        createdAt: 5_000 + i,
+      })) as RemoteMessage[];
+      const btn2 = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
+      expect(btn2).toBeTruthy();
+      await act(async () => { btn2.click(); });
+      await advance(120);
+      expect(host.querySelector('[data-msg-id="compact-29"]')).not.toBeNull();
+      expect(Array.from(host.querySelectorAll('button')).some((b) => b.textContent?.includes('加载更早消息'))).toBe(false);
+    } finally {
+      await unmount(root, host);
+    }
+  });
 });
 
 // ── 几何替身：只服务「回包发生在触摸拖拽中」的真实 SessionPage 集成用例 ──
@@ -347,6 +496,134 @@ describe('分页回包与用户滑动竞态', () => {
       const topAfter = host.querySelector(`[data-msg-id="${witnessId}"]`)!.getBoundingClientRect().top;
       expect(host.querySelectorAll('[data-msg-id]').length).toBeGreaterThan(beforeCount);
       expect(Math.abs(topAfter - topBefore)).toBeLessThanOrEqual(1);
+    } finally {
+      await unmount(root, host);
+    }
+  });
+
+  it('活跃会话尾部刷新改变 total 时，点击加载更早消息一次成功且按钮 DOM 不反复闪烁重挂', async () => {
+    const SID = 's-active-tail-growth';
+    const messages = conversation(2_000);
+    for (const m of messages) heights.set(m.id, heightOf(m));
+    seedStore(SID);
+    useRemoteStore.setState({
+      sessions: [
+        { id: SID, title: '长运行对话', engine: 'codex', status: 'running', cwd: '/tmp/project', updatedAt: now, createdAt: now } as never,
+      ],
+    });
+    client.latencyMs = 1_300;
+    let holdOlder: Array<() => void> | null = null;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      const p = (params ?? {}) as PageParams;
+      if (method === 'session.getMessagesTail') {
+        const limit = Math.max(0, p.limit ?? 0);
+        return Promise.resolve({ total: messages.length, items: messages.slice(Math.max(0, messages.length - limit)) });
+      }
+      if (method === 'session.getMessages') {
+        const offset = Math.max(0, p.offset ?? 0);
+        const limit = Math.max(0, p.limit ?? 0);
+        const res = { total: messages.length, items: messages.slice(offset, offset + limit) };
+        if (holdOlder) {
+          const { promise, resolve } = Promise.withResolvers<typeof res>();
+          holdOlder.push(() => resolve(res));
+          return promise;
+        }
+        return Promise.resolve(res);
+      }
+      if (method === 'session.getMeta') return Promise.resolve({ id: SID, engine: 'codex', status: 'running' });
+      if (method === 'session.getUserImages') return Promise.resolve({});
+      return Promise.resolve({});
+    });
+
+    const { root, host } = await mount(SID);
+    try {
+      // 等暖加载封顶到 >= 240 条后停手，露出现场的「↑ 上滑或点击加载更早消息」按钮
+      await advance(2_600);
+      const countBeforeClick = host.querySelectorAll('[data-msg-id]').length;
+      expect(countBeforeClick).toBeGreaterThanOrEqual(240);
+      const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
+      expect(btn).toBeTruthy();
+
+      // 点击触发手动翻页（开启门控让请求停在半途），同时活跃会话收到 invalidate + refetch 推进 total
+      holdOlder = [];
+      await act(async () => { btn.click(); });
+      expect(btn.textContent).toContain('正在加载历史消息');
+      expect(holdOlder.length).toBe(1);
+
+      const newMsg = { kind: 'text', id: `m-${messages.length}`, turnId: 900, text: '新增尾部消息', streaming: false, createdAt: 9999 } as RemoteMessage;
+      heights.set(newMsg.id, 60);
+      messages.push(newMsg);
+      act(() => {
+        useRemoteStore.setState((s) => ({ messagesInvalidated: { ...s.messagesInvalidated, [SID]: (s.messagesInvalidated[SID] ?? 0) + 1 } }));
+      });
+      await advance(400); // 触发 refetch(300ms)，total 涨到 801
+      expect(host.querySelector(`[data-msg-id="${newMsg.id}"]`)).not.toBeNull();
+
+      // 放行在途历史请求：旧实现因 sameWindowShape 判 total 不一致直接弃置回退；新实现应成功合入且不重挂按钮 DOM
+      const pending = holdOlder;
+      holdOlder = null;
+      await act(async () => { for (const resolve of pending) resolve(); });
+      await advance(80);
+      expect(host.querySelectorAll('[data-msg-id]').length).toBeGreaterThan(countBeforeClick + 1);
+      const btnAfter = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement | undefined;
+      expect(btnAfter).toBe(btn);
+    } finally {
+      await unmount(root, host);
+    }
+  });
+
+  it('在顶部连续失败时退避停手，不因微颤滚动陷入来回闪烁，手动点击立即绕过冷却重试', async () => {
+    const SID = 's-fail-no-flicker';
+    const messages = conversation(800);
+    for (const m of messages) heights.set(m.id, heightOf(m));
+    seedStore(SID);
+    let failGetMessages = false;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      const p = (params ?? {}) as PageParams;
+      if (method === 'session.getMessagesTail') {
+        const limit = Math.max(0, p.limit ?? 0);
+        return Promise.resolve({ total: messages.length, items: messages.slice(Math.max(0, messages.length - limit)) });
+      }
+      if (method === 'session.getMessages') {
+        if (failGetMessages) return Promise.reject(new Error('network blip'));
+        const offset = Math.max(0, p.offset ?? 0);
+        const limit = Math.max(0, p.limit ?? 0);
+        return Promise.resolve({ total: messages.length, items: messages.slice(offset, offset + limit) });
+      }
+      if (method === 'session.getMeta') return Promise.resolve({ id: SID, engine: 'codex', status: 'idle' });
+      if (method === 'session.getUserImages') return Promise.resolve({});
+      return Promise.resolve({});
+    });
+
+    const { root, host } = await mount(SID);
+    try {
+      await advance(2_600); // 先暖到 >= 240 条
+      const countWarm = host.querySelectorAll('[data-msg-id]').length;
+      const scroller = host.querySelector('.session-scroll') as HTMLElement;
+      const callsBeforeFail = requestsOf('session.getMessages').length;
+
+      failGetMessages = true;
+      act(() => { scroller.scrollTop = 10; }); // 触发第 1 次滚动加载（失败）
+      await advance(80);
+      expect(requestsOf('session.getMessages').length - callsBeforeFail).toBe(1);
+
+      // 冷却期内即使顶部发生轻微 scroll 抖动，也不得反复拉起加载
+      act(() => { scroller.scrollTop = 12; });
+      await advance(80);
+      expect(requestsOf('session.getMessages').length - callsBeforeFail).toBe(1);
+
+      // 900ms 仅允许有界补救重试 1 次（共 2 次），再失败后必须安静回落按钮态、不再每 900ms 闪烁
+      await advance(4_000);
+      const callsAfterBackoff = requestsOf('session.getMessages').length - callsBeforeFail;
+      expect(callsAfterBackoff).toBe(2);
+
+      // 恢复正常后，显式点击顶部按钮应立刻绕过冷却并成功前插更早历史
+      failGetMessages = false;
+      const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
+      expect(btn).toBeTruthy();
+      await act(async () => { btn.click(); });
+      await advance(80);
+      expect(host.querySelectorAll('[data-msg-id]').length).toBeGreaterThan(countWarm);
     } finally {
       await unmount(root, host);
     }

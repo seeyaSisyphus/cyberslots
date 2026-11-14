@@ -1,6 +1,24 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MutableRefObject,
+  type ReactNode,
+} from 'react';
 import type { RemoteMessage } from '../rpc/protocol';
 import { renderItemHeadId, renderItemKey } from '../pages/messageWindow';
+import {
+  applyPrependCompensation,
+  capturePrependSnapshot,
+  isPrependScrollBusy,
+  olderPrefetchThresholdPx,
+  waitForPrependIdle,
+} from '../pages/prependAnchor';
+import { useT } from '../i18n';
+import { BrandSpinner } from './BrandSpinner';
 import { BackToBottom } from './BackToBottom';
 import { RenderItemNode, type buildRenderItems, type StreamRenderContext } from './StreamItems';
 
@@ -9,11 +27,22 @@ const NEAR_BOTTOM_PX = 48;
 /** 输入层打断的单次累计位移阈值（同 SessionPage 的 8px）。 */
 const GESTURE_PX = 8;
 
+export interface StreamPanePrependHandle {
+  /** 在状态提交前捕获当前 DOM 锚点（与 SideChatOverlay / SessionPage 同构）。 */
+  capture: (opts?: { viewport?: boolean; preservePin?: boolean }) => void;
+  /** 等触摸/惯性停稳再前插，避免抢断手势造成视口跃迁。 */
+  waitForIdle: (shouldAbort: () => boolean) => Promise<boolean>;
+}
+
 /** 赛马与子代理共用的只读消息阅读区；数据获取和审批由调用方负责。 */
 export function StreamPane({
   items, ctx, scrollKey, initialPosition = 'bottom', before, after, empty,
   className = 'min-h-0 flex-1', style,
   showBackToBottom = true,
+  hasOlder = false,
+  loadingOlder = false,
+  onLoadOlder,
+  prependHandleRef,
 }: {
   items: ReturnType<typeof buildRenderItems<RemoteMessage>>;
   ctx: StreamRenderContext;
@@ -27,8 +56,16 @@ export function StreamPane({
   style?: CSSProperties;
   /** 是否启用回到底部悬浮圆钮（默认 true；内嵌限高卡片传 false 避免双重悬浮按钮混淆）。 */
   showBackToBottom?: boolean;
+  /** 窗口上方是否还有未加载的历史消息。 */
+  hasOlder?: boolean;
+  loadingOlder?: boolean;
+  /** 上滑接近顶部或点击顶部入口时加载更早消息；返回 false 记入失败冷却。 */
+  onLoadOlder?: (opts: { manual?: boolean; trigger?: 'scroll' }) => Promise<boolean | void> | void;
+  prependHandleRef?: MutableRefObject<StreamPanePrependHandle | null>;
 }): JSX.Element {
+  const t = useT();
   const bodyRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const pinRef = useRef(initialPosition === 'bottom');
   /** 粘性打断：手势/滚轮结束、touchcancel 后仍有效（同 SessionPage 两级信号）。 */
   const interruptedRef = useRef(false);
@@ -38,8 +75,93 @@ export function StreamPane({
   const downwardRef = useRef(false);
   /** 我们最后一次写入的 scrollTop（位置归属校验基准，见下方 useLayoutEffect 注释）。 */
   const lastWrittenRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef<number | null>(null);
+  const programmaticTopRef = useRef<number | null>(null);
+  const lastUserScrollAtRef = useRef(0);
+  const touchActiveRef = useRef(false);
+  const prependSnapRef = useRef<ReturnType<typeof capturePrependSnapshot>>(null);
+  const prependPinRef = useRef(false);
+  const olderFailStreakRef = useRef(0);
+  const olderCooldownUntilRef = useRef(0);
+  const olderTriggerLockRef = useRef(false);
+  const hasOlderRef = useRef(hasOlder);
+  hasOlderRef.current = hasOlder;
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
+  const onLoadOlderRef = useRef(onLoadOlder);
+  onLoadOlderRef.current = onLoadOlder;
   const keyRef = useRef<string>();
   const [atBottom, setAtBottom] = useState(true);
+
+  const clearOlderRetry = useCallback((): void => {
+    olderFailStreakRef.current = 0;
+    olderCooldownUntilRef.current = 0;
+  }, []);
+
+  const triggerOlder = useCallback((opts: { manual?: boolean; trigger?: 'scroll' }): void => {
+    const fn = onLoadOlderRef.current;
+    if (!fn || !hasOlderRef.current || loadingOlderRef.current || olderTriggerLockRef.current) return;
+    const manual = opts.manual === true;
+    if (manual) {
+      clearOlderRetry();
+    } else if (performance.now() < olderCooldownUntilRef.current) {
+      return;
+    }
+    // 主动上滑或点按「加载更早消息」：立刻解除贴底，防止前插后下一次追高拉回底部。
+    interruptedRef.current = true;
+    pinRef.current = false;
+    downwardRef.current = false;
+    olderTriggerLockRef.current = true;
+    void Promise.resolve(fn(opts))
+      .then((ok) => {
+        if (ok === false) {
+          olderFailStreakRef.current += 1;
+          olderCooldownUntilRef.current =
+            performance.now() + Math.min(8_000, 900 * Math.pow(2, Math.min(3, olderFailStreakRef.current - 1)));
+        } else {
+          clearOlderRetry();
+        }
+      })
+      .catch(() => {
+        olderFailStreakRef.current += 1;
+        olderCooldownUntilRef.current =
+          performance.now() + Math.min(8_000, 900 * Math.pow(2, Math.min(3, olderFailStreakRef.current - 1)));
+      })
+      .finally(() => {
+        olderTriggerLockRef.current = false;
+      });
+  }, [clearOlderRetry]);
+
+  useEffect(() => {
+    if (!prependHandleRef) return;
+    prependHandleRef.current = {
+      capture: (opts) => {
+        const el = bodyRef.current;
+        if (!el || !contentRef.current) return;
+        prependSnapRef.current = capturePrependSnapshot(el, contentRef.current, { viewport: opts?.viewport === true });
+        prependPinRef.current =
+          opts?.preservePin === true &&
+          pinRef.current &&
+          !interruptedRef.current &&
+          !upwardRef.current &&
+          !touchActiveRef.current &&
+          el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
+      },
+      waitForIdle: (shouldAbort) => {
+        const opts = {
+          getScroller: () => bodyRef.current,
+          isTouchActive: () => touchActiveRef.current,
+          getLastUserScrollAt: () => lastUserScrollAtRef.current,
+          shouldAbort,
+          bottomEdgePx: NEAR_BOTTOM_PX,
+        };
+        return !isPrependScrollBusy(opts) ? Promise.resolve(true) : waitForPrependIdle(opts);
+      },
+    };
+    return () => {
+      prependHandleRef.current = null;
+    };
+  }, [prependHandleRef]);
 
   /** 写底部 —— 所有自动贴底的唯一出口。 */
   const writeBottom = useCallback((el: HTMLDivElement, force = false): void => {
@@ -62,14 +184,34 @@ export function StreamPane({
       interruptedRef.current = false;
       upwardRef.current = false;
       downwardRef.current = false;
+      prependSnapRef.current = null;
+      prependPinRef.current = false;
+      programmaticTopRef.current = null;
+      clearOlderRetry();
       pinRef.current = initialPosition === 'bottom';
       el.scrollTop = pinRef.current ? el.scrollHeight : 0;
       lastWrittenRef.current = el.scrollTop;
-    } else if (pinRef.current && !interruptedRef.current && !upwardRef.current) {
-      writeBottom(el);
+      lastScrollTopRef.current = el.scrollTop;
+    } else {
+      const snap = prependSnapRef.current;
+      const commitPin = prependPinRef.current;
+      prependSnapRef.current = null;
+      prependPinRef.current = false;
+      if (commitPin && !touchActiveRef.current && !interruptedRef.current && !upwardRef.current) {
+        writeBottom(el, true);
+        lastScrollTopRef.current = el.scrollTop;
+      } else if (snap && contentRef.current) {
+        const { appliedDelta } = applyPrependCompensation(el, contentRef.current, snap);
+        if (Math.abs(appliedDelta) >= 0.5) programmaticTopRef.current = el.scrollTop;
+        lastWrittenRef.current = el.scrollTop;
+        lastScrollTopRef.current = el.scrollTop;
+      } else if (pinRef.current && !interruptedRef.current && !upwardRef.current) {
+        writeBottom(el);
+        lastScrollTopRef.current = el.scrollTop;
+      }
     }
     setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX);
-  }, [items, scrollKey, initialPosition, writeBottom]);
+  }, [items, scrollKey, initialPosition, writeBottom, clearOlderRetry]);
 
   // 内容高度变化追高（同 SessionPage）：卡片就地展开 / 收起、图片回包、过渡动画逐帧
   // 撑高都不改 items，只靠上面的 layoutEffect 就要等下一帧流式数据才补底 —— 期间底部
@@ -120,6 +262,9 @@ export function StreamPane({
       if (e.deltaY < 0) {
         interrupt();
         upwardRef.current = false; // 滚轮是一次性事件，无「手势结束」可等
+        if (el.scrollTop <= 2 && (olderFailStreakRef.current === 0 || e.deltaY < -2)) {
+          triggerOlder({ trigger: 'scroll' });
+        }
       } else if (e.deltaY > 0) {
         downwardRef.current = true;
         upwardRef.current = false;
@@ -128,6 +273,7 @@ export function StreamPane({
     const onTouchStart = (e: TouchEvent): void => {
       const t = e.touches[0];
       if (!t || !el.contains(e.target as Node)) return;
+      touchActiveRef.current = true;
       lastTouchY = t.clientY;
       accum = 0;
       upwardRef.current = false;
@@ -146,6 +292,7 @@ export function StreamPane({
         if (accum > GESTURE_PX) {
           interrupt();
           accum = 0;
+          if (el.scrollTop <= 2) triggerOlder({ trigger: 'scroll' });
         }
       } else if (frameDy < 0) {
         if (accum > 0) accum = 0;
@@ -158,6 +305,7 @@ export function StreamPane({
       }
     };
     const onTouchEnd = (): void => {
+      touchActiveRef.current = false;
       lastTouchY = null;
       accum = 0;
       upwardRef.current = false; // 手势结束；粘性打断保留
@@ -174,7 +322,7 @@ export function StreamPane({
       el.removeEventListener('touchend', onTouchEnd);
       el.removeEventListener('touchcancel', onTouchEnd);
     };
-  }, [scrollKey]);
+  }, [scrollKey, triggerOlder]);
 
   return (
     <div className={`relative flex flex-col ${className}`} style={style}>
@@ -182,8 +330,31 @@ export function StreamPane({
         ref={bodyRef}
         data-stream-pane
         className="scroll-quiet min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-3"
+        style={{ overflowAnchor: 'none' }}
         onScroll={(e) => {
           const el = e.currentTarget;
+          const prevTop = lastScrollTopRef.current;
+          const step = prevTop == null ? 0 : el.scrollTop - prevTop;
+          lastScrollTopRef.current = el.scrollTop;
+          const isProgrammatic =
+            programmaticTopRef.current != null && Math.abs(el.scrollTop - programmaticTopRef.current) < 1;
+          if (isProgrammatic) {
+            programmaticTopRef.current = null;
+          } else {
+            lastUserScrollAtRef.current = performance.now();
+          }
+          const triggerPx = isProgrammatic ? 80 : olderPrefetchThresholdPx(el, step);
+          const checkOlderFromScroll = (): void => {
+            if (!hasOlderRef.current || !onLoadOlderRef.current || loadingOlderRef.current) return;
+            if (el.scrollTop >= Math.max(80, triggerPx)) {
+              if (olderFailStreakRef.current > 0) clearOlderRetry();
+              return;
+            }
+            if (el.scrollTop >= triggerPx) return;
+            if (pinRef.current && !interruptedRef.current && !upwardRef.current && step >= 0) return;
+            if (olderFailStreakRef.current > 0 && (isProgrammatic || step >= -2)) return;
+            triggerOlder({ trigger: 'scroll' });
+          };
           const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
           const bottom = dist < NEAR_BOTTOM_PX;
           // 位置事实驱动：到底即恢复跟随、离底即解除 —— 惯性滚动、拖滚动条、
@@ -193,6 +364,7 @@ export function StreamPane({
           if (bottom && (upwardRef.current || (interruptedRef.current && !downwardRef.current))) {
             pinRef.current = false;
             setAtBottom(false);
+            checkOlderFromScroll();
             return;
           }
           pinRef.current = bottom;
@@ -206,14 +378,43 @@ export function StreamPane({
           // 按钮态 = 是否仍在跟随（48px 口径），与修复前一致：一键贴底钮的语义是
           // 「恢复跟随」，用 12px 的严格到缘口径会让距底 40px（仍在跟随）时冒出按钮。
           setAtBottom(bottom);
+          checkOlderFromScroll();
         }}
       >
         {before}
+        {hasOlder && items.length > 0 && onLoadOlder && (
+          <div className="mb-2 flex justify-center py-0.5">
+            <button
+              type="button"
+              data-testid="stream-pane-load-older"
+              disabled={loadingOlder}
+              onClick={() => triggerOlder({ manual: true })}
+              className="flex min-h-[26px] items-center gap-1.5 rounded-full px-3 py-1 text-[11px] leading-[16px]"
+              style={{
+                color: loadingOlder ? 'var(--ink-soft)' : 'var(--ink-faint)',
+                background: 'var(--bg-panel)',
+                border: '1px solid var(--line)',
+              }}
+            >
+              {loadingOlder ? (
+                <>
+                  <BrandSpinner size={11} color="var(--accent)" /> {t('loadingOlder')}
+                </>
+              ) : (
+                <span>↑ {t('loadOlderMessages')}</span>
+              )}
+            </button>
+          </div>
+        )}
         {items.length ? (
-          <div key={scrollKey} className="space-y-2 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
+          <div key={scrollKey} ref={contentRef} className="space-y-2 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
             {items.map((it) => {
               const key = renderItemKey(it);
-              return <div key={key} data-msg-id={renderItemHeadId(it) ?? key}><RenderItemNode it={it} ctx={ctx} /></div>;
+              return (
+                <div key={key} data-msg-id={renderItemHeadId(it) ?? key} data-item-key={key}>
+                  <RenderItemNode it={it} ctx={ctx} />
+                </div>
+              );
             })}
           </div>
         ) : empty}

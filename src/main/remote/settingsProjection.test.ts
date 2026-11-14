@@ -1270,3 +1270,40 @@ describe('digestPlan — 以最后一条 plan 为准（空表清空）', () => {
     expect(digestPlan([])).toBeUndefined();
   });
 });
+
+describe('toRemoteMessages / toRemoteMessageBody — 超大 edit diff/patch 按需下发', () => {
+  it('终态超阈值 diff 仅随帧保留 path 与预计算增删统计，展开时由 toRemoteMessageBody 返回全文', async () => {
+    const { toRemoteMessages, toRemoteMessageBody, REMOTE_BODY_INLINE_MAX } = await import('./settingsProjection');
+    const oldText = Array.from({ length: 300 }, (_, i) => `const line${i} = ${i};`).join('\n');
+    const newText = Array.from({ length: 302 }, (_, i) => `const line${i} = ${i === 10 ? 999 : i};`).join('\n');
+    expect(oldText.length + newText.length).toBeGreaterThan(REMOTE_BODY_INLINE_MAX);
+
+    const raw: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'tc-huge-diff',
+      turnId: 1,
+      toolCallId: 'call-huge-diff',
+      title: 'Edit SessionManager.ts',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt: 1000,
+      locations: ['src/SessionManager.ts'],
+      content: {
+        diff: { path: 'src/SessionManager.ts', oldText, newText },
+      },
+    };
+
+    const [projected] = toRemoteMessages([raw], 'zh');
+    expect(projected?.kind).toBe('tool_call');
+    if (projected?.kind === 'tool_call') {
+      expect(projected.diffDeferred).toBe(true);
+      expect(projected.diff).toEqual({ path: 'src/SessionManager.ts' });
+      expect(projected.additions).toBe(3);
+      expect(projected.deletions).toBe(1);
+    }
+
+    const body = toRemoteMessageBody(raw);
+    expect(body.diff).toEqual({ path: 'src/SessionManager.ts', oldText, newText });
+  });
+});

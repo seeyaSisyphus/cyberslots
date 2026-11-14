@@ -182,6 +182,40 @@ function shouldDeferBody(text: string | undefined, status: string): boolean {
   return !!text && text.length > REMOTE_BODY_INLINE_MAX;
 }
 
+function shouldDeferEditPayload(len: number, status: string): boolean {
+  if (status === 'pending' || status === 'in_progress' || status === 'proposed') return false;
+  return len > REMOTE_BODY_INLINE_MAX;
+}
+
+function countPatchStats(patch: string): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const l of patch.split('\n')) {
+    if (l.startsWith('+++') || l.startsWith('---')) continue;
+    if (l.startsWith('+')) additions++;
+    else if (l.startsWith('-')) deletions++;
+  }
+  return { additions, deletions };
+}
+
+function countDiffStatsBounded(oldText = '', newText = ''): { additions: number; deletions: number } | null {
+  const a = oldText ? oldText.split('\n') : [];
+  const b = newText ? newText.split('\n') : [];
+  if (a.length > 2000 || b.length > 2000) return null;
+  let prev = new Array<number>(b.length + 1).fill(0);
+  let curr = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = 0;
+    const ai = a[i - 1];
+    for (let j = 1; j <= b.length; j++) {
+      curr[j] = ai === b[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  const lcs = prev[b.length]!;
+  return { additions: b.length - lcs, deletions: a.length - lcs };
+}
+
 /** 子代理事件 → 手机宽化投影：**纯形状**投影（只留 kind/title/detail，剥掉引擎侧时间戳等
  *  内部字段），**正文一律逐字全文**。
  *
@@ -443,10 +477,29 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         // 这是**运输时机**的改动，不是内容刀口 —— 数据层仍是全文。
         // **task 卡例外**：其 detail 是卡面结果摘要，且手机端 `briefOnly` 判定依赖
         // `summary === taskPrompt` 等值比较，defer 会击穿该比较（见 TurnParts）。
-        // `patch`/`diff` 恒内联：EditCard 折叠态 +N/-N 徽章与展开渲染都依赖它们。
+        // 超阈值的终态 `patch` / `diff` 同走按需取回（ACP 引擎常在 `diff` 塞入整份文件前后文，
+        // 单条可达 MB 级）；折叠态所需的文件路径（`diff.path`）与 `+N/-N` 增删统计恒随帧保留。
         const taskView = toRemoteTaskView(raw);
         const detailDeferred = !taskView && shouldDeferBody(raw.content?.text, raw.status);
         const commandDeferred = shouldDeferBody(raw.content?.command, raw.status);
+        const rawPatch = raw.content?.patch;
+        const rawDiff = raw.content?.diff;
+        const patchDeferred = !!rawPatch && shouldDeferEditPayload(rawPatch.length, raw.status);
+        const diffBodyLen = (rawDiff?.oldText?.length ?? 0) + (rawDiff?.newText?.length ?? 0);
+        const diffDeferred = !!rawDiff && shouldDeferEditPayload(diffBodyLen, raw.status);
+        let additions = raw.content?.additions;
+        let deletions = raw.content?.deletions;
+        if (additions == null && deletions == null && (patchDeferred || diffDeferred)) {
+          const computed = rawPatch
+            ? countPatchStats(rawPatch)
+            : rawDiff && (rawDiff.oldText != null || rawDiff.newText != null)
+              ? countDiffStatsBounded(rawDiff.oldText ?? '', rawDiff.newText ?? '')
+              : null;
+          if (computed) {
+            additions = computed.additions;
+            deletions = computed.deletions;
+          }
+        }
         out.push({
           kind: 'tool_call',
           id: raw.id,
@@ -473,11 +526,12 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
             raw.status === 'in_progress' || raw.status === 'pending',
           ),
           changeKind: raw.content?.changeKind,
-          additions: raw.content?.additions,
-          deletions: raw.content?.deletions,
-          patch: raw.content?.patch,
-          diff: raw.content?.diff,
-          // 工具进度元数据（claude tool_progress / tool_use_summary）：
+          additions,
+          deletions,
+          patch: patchDeferred ? undefined : rawPatch,
+          patchDeferred: patchDeferred || undefined,
+          diff: diffDeferred && rawDiff ? { path: rawDiff.path } : rawDiff,
+          diffDeferred: diffDeferred || undefined,
           // elapsed 只在进行中有意义（手机端同样按 active 门控渲染）；
           // retry 是子代理模型调用的重试微标；groupSummary 是折叠组头第二行。
           elapsedMs: raw.content?.elapsedMs,
@@ -661,6 +715,8 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
   return {
     detail: c?.text,
     command: c?.command,
+    ...(c?.patch ? { patch: c.patch } : {}),
+    ...(c?.diff ? { diff: c.diff } : {}),
     ...(events || tail || transcript ? { progress: { events, tail, transcript } } : {}),
     // 技能提案全文：投影层 defer 掉的 `skillMd` 在这里整份取回（含元数据，幂等）。
     ...(c?.skillProposals?.items.length ? { skillProposals: c.skillProposals } : {}),

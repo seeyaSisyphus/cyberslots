@@ -12,12 +12,15 @@ import type { UnifiedMessage } from '@shared/types';
 import { RemoteError } from './deviceRegistry';
 import { toRemoteMessages } from './settingsProjection';
 
-/** session.getMessages：按 offset/limit 切片投影。 */
+/** session.getMessages：按 beforeId 锚点或 offset/limit 切片投影。
+ *  提供 beforeId 时服务端直接定位锚点下标并切紧邻前页（连同锚点返回供校验），
+ *  同时回传真实 start 下标以自愈活跃流式/重排带来的下标漂移；锚点已被压缩/回退
+ *  移除时返回 anchorMissing: true 供客户端立刻重对齐尾窗。 */
 export function sliceRemoteMessages(
   all: UnifiedMessage[],
   params: Record<string, unknown>,
   lang: 'zh' | 'en',
-): { total: number; items: RemoteMessage[] } {
+): { total: number; start?: number; anchorMissing?: true; items: RemoteMessage[] } {
   let offset = 0;
   if (params.offset !== undefined) {
     if (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0) {
@@ -31,6 +34,22 @@ export function sliceRemoteMessages(
       throw new RemoteError(-32602, 'invalid_params: limit');
     }
     limit = params.limit;
+  }
+  if (params.beforeId !== undefined) {
+    if (typeof params.beforeId !== 'string' || !params.beforeId || params.beforeId.length > 128) {
+      throw new RemoteError(-32602, 'invalid_params: beforeId');
+    }
+    const anchorIdx = all.findIndex((m) => m.id === params.beforeId);
+    if (anchorIdx < 0) {
+      return { total: all.length, anchorMissing: true, items: [] };
+    }
+    const olderCount = Math.max(0, limit - 1);
+    const sliceStart = Math.max(0, anchorIdx - olderCount);
+    return {
+      total: all.length,
+      start: sliceStart,
+      items: toRemoteMessages(all.slice(sliceStart, anchorIdx + 1), lang),
+    };
   }
   return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit), lang) };
 }
