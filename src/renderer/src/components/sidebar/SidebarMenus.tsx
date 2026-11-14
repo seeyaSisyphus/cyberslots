@@ -356,6 +356,7 @@ export function FilterMenu(): JSX.Element {
       >
         <MenuSection label={t('sortBy')} />
         <MenuCheck label={t('sortUpdated')} checked={filter.sort === 'updated'} onClick={() => patch({ sort: 'updated' })} />
+        <MenuCheck label={t('sortStatus')} checked={filter.sort === 'status'} onClick={() => patch({ sort: 'status' })} />
         <MenuCheck label={t('sortCreated')} checked={filter.sort === 'created'} onClick={() => patch({ sort: 'created' })} />
         <MenuSection label={t('filterStatus')} />
         {statusItems.map((s) => (

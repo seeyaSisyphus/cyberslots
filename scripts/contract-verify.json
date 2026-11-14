@@ -1756,6 +1756,22 @@
         "src/renderer/src/components/mission/SessionCard.tsx",
         "src/renderer/src/components/mission/MissionControl.tsx"
       ]
+    },
+    "563": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionFamily.test.ts",
+        "src/renderer/src/components/sidebar/sidebarModel.test.ts",
+        "src/renderer/src/shortcuts.test.ts",
+        "mobile/src/components/sessionTree.test.ts"
+      ],
+      "owner": [
+        "src/shared/sessionFamily.ts",
+        "src/renderer/src/components/sidebar/sidebarModel.ts",
+        "src/renderer/src/components/Sidebar.tsx",
+        "src/renderer/src/shortcuts.ts",
+        "mobile/src/components/sessionTree.tsx"
+      ]
     }
   }
 }

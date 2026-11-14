@@ -22,7 +22,9 @@ import {
   filterEmptyGroups,
   flattenVisibleSidebarIds,
   groupSessions,
+  indexRacesByHost,
   isSidebarMember,
+  type SidebarSortSignals,
 } from './components/sidebar/sidebarModel';
 
 // ------------------------------------------------------------ 守卫 predicate
@@ -76,9 +78,15 @@ export const orderedSessionIds = (): string[] => {
     const bg = ui.bgPending;
     if (bg && bg.alive + bg.pending > 0) bgRunning.add(id);
   }
-  const visible = applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions, bgRunning);
+  const signals: SidebarSortSignals = {
+    sending: s.sending,
+    dispatching: s.dispatching,
+    raceIndex: indexRacesByHost(useRaceStore.getState().races),
+    bgRunning,
+  };
+  const visible = applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions, bgRunning, signals);
   const groups = filterEmptyGroups(
-    groupSessions(visible, s.settings?.workspaces ?? [], s.sessions, s.filter.sort),
+    groupSessions(visible, s.settings?.workspaces ?? [], s.sessions, s.filter.sort, signals),
     s.filter.hideEmptyGroups,
   );
   // 可见性态（一级 Pinned/Chats 折叠、二级分页上限、嵌套分支折叠）与渲染同源：

@@ -15,7 +15,12 @@
  */
 
 import { GROUP_VISIBLE_DEFAULT } from '@shared/groupExpand';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import {
+  bubbleFamilyRanks,
+  computeFamilyTimestamps,
+  effectiveSessionRank,
+  SESSION_STATUS_RANK,
+} from '@shared/sessionFamily';
 import { isRaceActive, raceAwaitingDecision, type RaceGroup } from '@shared/race';
 import { baseName } from '@shared/format';
 import { workspaceDisplayName } from '@shared/workspaceName';
@@ -56,14 +61,57 @@ export interface Groups {
   chats: SessionMeta[];
 }
 
-/** 分组排序口径（与 FilterMenu「更新时间 / 创建时间」同源）。 */
+/** 分组排序口径（与 FilterMenu「更新时间 / 进行中优先 / 创建时间」同源）。 */
 export type SidebarSort = SidebarFilter['sort'];
+
+/** 「进行中优先」排序所需的运行时在途信号（全可选；缺省仅看 SessionMeta.status）。 */
+export interface SidebarSortSignals {
+  /** 前端发送在途（chatStore.sending）。 */
+  sending?: Readonly<Record<string, boolean>>;
+  /** 主进程投递在途（chatStore.dispatching，覆盖 cron/赛马等自动来源）。 */
+  dispatching?: Readonly<Record<string, boolean>>;
+  /** 按宿主预聚合的赛马列表（indexRacesByHost 产物）。 */
+  raceIndex?: ReadonlyMap<string, RaceGroup[]>;
+  /** 后台任务运行中会话 id 集（与 useBackgroundRunningIds / bgPending 同源）。 */
+  bgRunning?: ReadonlySet<string>;
+}
+
+/** 计算单个会话在「进行中优先」下的有效梯队（数值越小越靠前）。
+ *  已归档节点自身回落空闲梯队，避免已归档旧错污染未归档祖先，
+ *  同时允许子树中活跃后代的状态穿透归档中间层继续向上冒泡。 */
+export function sessionRankForSort(
+  m: Pick<SessionMeta, 'id' | 'status' | 'archived'>,
+  signals?: SidebarSortSignals,
+): number {
+  if (m.archived) return SESSION_STATUS_RANK.idle;
+  const inFlight = !!(signals?.sending?.[m.id] || signals?.dispatching?.[m.id]);
+  const hint = signals?.raceIndex ? hostRaceState(signals.raceIndex.get(m.id)).hint : null;
+  return effectiveSessionRank(m.status, {
+    dispatching: inFlight,
+    bgRunning: signals?.bgRunning?.has(m.id),
+    raceHint: hint ?? undefined,
+  });
+}
+
+function minGroupRank(
+  list: SessionMeta[],
+  familyRanks: ReadonlyMap<string, number>,
+  signals?: SidebarSortSignals,
+): number {
+  let best: number = SESSION_STATUS_RANK.idle;
+  for (const m of list) {
+    const r = familyRanks.get(m.id) ?? sessionRankForSort(m, signals);
+    if (r < best) best = r;
+  }
+  return best;
+}
 
 export function groupSessions(
   sessions: SessionMeta[],
   workspaces: WorkspaceInfo[],
   allSessions: SessionMeta[],
   sort: SidebarSort = 'updated',
+  signals?: SidebarSortSignals,
 ): Groups {
   const wsIds = new Set(workspaces.map((w) => w.id));
   const pinned: SessionMeta[] = [];
@@ -129,12 +177,19 @@ export function groupSessions(
     wsLatest.set(s.workspaceId, Math.max(wsLatest.get(s.workspaceId) ?? 0, familyTimes.get(s.id) ?? s.updatedAt));
   }
 
+  const familyRanks =
+    sort === 'status' ? bubbleFamilyRanks(allSessions, (m) => sessionRankForSort(m, signals)) : undefined;
+
   const wsGroups = workspaces.map((workspace) => ({ workspace, sessions: byWs.get(workspace.id) ?? [] }));
-  wsGroups.sort((a, b) =>
-    sort === 'created'
-      ? (b.workspace.createdAt ?? 0) - (a.workspace.createdAt ?? 0)
-      : (wsLatest.get(b.workspace.id) ?? 0) - (wsLatest.get(a.workspace.id) ?? 0),
-  );
+  wsGroups.sort((a, b) => {
+    if (sort === 'created') return (b.workspace.createdAt ?? 0) - (a.workspace.createdAt ?? 0);
+    if (familyRanks) {
+      const rDiff =
+        minGroupRank(a.sessions, familyRanks, signals) - minGroupRank(b.sessions, familyRanks, signals);
+      if (rDiff !== 0) return rDiff;
+    }
+    return (wsLatest.get(b.workspace.id) ?? 0) - (wsLatest.get(a.workspace.id) ?? 0);
+  });
 
   const projGroups = [...byCwd.entries()].map(([k, list]) => {
     const cwd = rawByKey.get(k) ?? k;
@@ -146,6 +201,11 @@ export function groupSessions(
     const kb = pathKey(b.cwd);
     if (sort === 'created') {
       return (createdByCwd.get(kb) ?? 0) - (createdByCwd.get(ka) ?? 0);
+    }
+    if (familyRanks) {
+      const rDiff =
+        minGroupRank(a.sessions, familyRanks, signals) - minGroupRank(b.sessions, familyRanks, signals);
+      if (rDiff !== 0) return rDiff;
     }
     return (latestByCwd.get(kb) ?? 0) - (latestByCwd.get(ka) ?? 0);
   });
@@ -179,6 +239,7 @@ export function applyFilter(
   pending: WorktreePendingSummary,
   allSessions: SessionMeta[] = sessions,
   bgRunning?: ReadonlySet<string>,
+  signals?: SidebarSortSignals,
 ): SessionMeta[] {
   // 归档的会话不进侧栏 — 只在「已归档」入口里查看。
   let out = sessions.filter((s) => !s.archived);
@@ -208,9 +269,21 @@ export function applyFilter(
   // （merging）的隔离会话；不在汇总表里（探测失败/非隔离）一律视为无待合流。
   if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0 || pending[s.id]!.dirty));
   const familyTimes = computeFamilyTimestamps(allSessions);
-  return [...out].sort((a, b) =>
-    f.sort === 'created' ? b.createdAt - a.createdAt : (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
-  );
+  if (f.sort === 'created') {
+    return [...out].sort((a, b) => b.createdAt - a.createdAt);
+  }
+  if (f.sort === 'status') {
+    const effectiveSignals: SidebarSortSignals =
+      signals?.bgRunning || !bgRunning ? signals ?? {} : { ...signals, bgRunning };
+    const rankOf = (m: SessionMeta): number => sessionRankForSort(m, effectiveSignals);
+    const familyRanks = bubbleFamilyRanks(allSessions, rankOf);
+    return [...out].sort((a, b) => {
+      const rDiff = (familyRanks.get(a.id) ?? rankOf(a)) - (familyRanks.get(b.id) ?? rankOf(b));
+      if (rDiff !== 0) return rDiff;
+      return (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt);
+    });
+  }
+  return [...out].sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt));
 }
 
 // ---------------------------------------------------------- tree ordering

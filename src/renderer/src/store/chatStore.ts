@@ -103,7 +103,7 @@ import { useWebPermissionStore } from './webPermissionStore';
 import { useWebNotifyStore } from './webNotifyStore';
 
 export interface SidebarFilter {
-  sort: 'updated' | 'created';
+  sort: 'updated' | 'created' | 'status';
   status: 'all' | 'running' | 'done' | 'awaiting' | 'error';
   unreadOnly: boolean;
   /** 仅看待合流：只留有待合流提交/未提交改动/冲突解决中的 worktree 隔离会话

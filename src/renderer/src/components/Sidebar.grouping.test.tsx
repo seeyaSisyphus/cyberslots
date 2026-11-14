@@ -426,6 +426,25 @@ describe('applyFilter · 家族时间戳冒泡排序（展示时间与排序解�
 
     expect(out.map((s) => s.id)).toEqual(['c', 'p']);
   });
+
+  it('status（进行中优先）排序：running/bgRunning 排在更新时间最新的 idle 之前，并保持同梯队按家族时间降序', () => {
+    const idleLatest = meta('idle', { status: 'idle', updatedAt: 9000 });
+    const bgParent = meta('bg', { status: 'idle', updatedAt: 100 });
+    const runningOlder = meta('run-old', { status: 'running', updatedAt: 500 });
+    const runningNewerParent = meta('run-new', { status: 'idle', updatedAt: 200 });
+    const runningSide = meta('run-side', { parentId: 'run-new', sidechat: true, status: 'running', updatedAt: 2000 });
+    const all = [idleLatest, bgParent, runningOlder, runningNewerParent, runningSide];
+
+    const out = applyFilter(
+      [idleLatest, bgParent, runningOlder, runningNewerParent],
+      { ...DEFAULT_FILTER, sort: 'status' },
+      {},
+      all,
+      new Set(['bg']),
+    );
+    // sidechat running 冒泡到 run-new 且家族时间为 2000 > run-old(500) > bg(100) > idleLatest(9000)
+    expect(out.map((s) => s.id)).toEqual(['run-new', 'run-old', 'bg', 'idle']);
+  });
 });
 
 describe('分组管理成员谓词 · 不入侧栏的隐藏会话不算组内成员', () => {
