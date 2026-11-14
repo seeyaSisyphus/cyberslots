@@ -20,6 +20,7 @@ import type { QoderConfigSnapshot } from '@shared/types';
 
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
+import type { SpawnSpec } from '../cliSpawnSpec';
 import { resolveSystemNode } from '../systemNode';
 
 export const QODER_NPM_PACKAGE = '@qoder-ai/qodercli';
@@ -27,12 +28,7 @@ export const QODER_NPM_PACKAGE = '@qoder-ai/qodercli';
  *  自 1.0 起稳定；低于 1.0 显式拒绝（不静默降级成「没有事件」）。 */
 export const QODER_MIN_VERSION = '1.0.0';
 
-export interface QoderSpawnSpec {
-  command: string;
-  args: string[];
-  /** Human-readable description for logs/diagnostics. */
-  label: string;
-  shell?: boolean;
+export interface QoderSpawnSpec extends SpawnSpec {
   /** 实际入口（展示/诊断/版本探测共用）。 */
   entry?: string;
   installType: CliInstallType;

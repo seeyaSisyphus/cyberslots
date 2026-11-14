@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { WebContents } from 'electron';
 
 import {
   isEngineStreamEvent,
@@ -18,6 +17,7 @@ import type {
   PermissionMode,
   PromptDeliveryResult,
   SessionMeta,
+  SessionWorktree,
   SlashCommandInfo,
   TowerSnapshot,
   UnifiedMessage,
@@ -32,10 +32,9 @@ import type { MessageOp } from '@shared/messageOps';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
-import { notifyWithSession } from '../../notify';
+import type { NotifyOptions } from '../../notify';
+import { asCancelableEngineRetry, asContextWindowAware } from '../EngineAdapter';
 import { isSameWorkspacePath, workspacePathKey } from '../../workspace/workspacePaths';
-import { uniqueWorktreeEntries } from '../../worktree/WorktreeService';
 import type { PromptOrigin } from '../automatedPromptGuard';
 import type { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
 import type { ChangeTracker } from '../changeTracker';
@@ -49,7 +48,7 @@ import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { classifyTurnError, TURN_RETRY_TEXT } from '../turnRetry';
 import { formatLiveTextSnippet, formatToolUpsert, isTowerToolEvent } from './sessionPersistenceHelpers';
-import type { LiveSession, TurnErrorEntry } from './sessionTypes';
+import type { LiveSession, RenderTarget, TurnErrorEntry } from './sessionTypes';
 
 export interface RuntimeSnap {
   models?: { current: string; available: string[] };
@@ -60,10 +59,21 @@ export interface RuntimeSnap {
 
 export interface EventRouterHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: SettingsStore;
-  readonly messageStore: MessageStore;
-  readonly changes: ChangeTracker;
-  readonly turnInvariants: TurnInvariantMonitor;
+  readonly settings: { get: () => Pick<AppSettings, 'errorRetry' | 'notifications' | 'language'> };
+  readonly messageStore: Pick<MessageStore, 'fold' | 'append' | 'flush' | 'snapshot' | 'digestOf'>;
+  readonly changes: Pick<
+    ChangeTracker,
+    | 'noteTurnEnded'
+    | 'scanTurnEnd'
+    | 'onTurnStart'
+    | 'rebindRoot'
+    | 'noteFileCapable'
+    | 'noteShellPaths'
+    | 'noteOpaqueWrite'
+    | 'noteEdit'
+    | 'noteToolTerminal'
+  >;
+  readonly turnInvariants: Pick<TurnInvariantMonitor, 'observe'>;
   readonly computerTools?: ComputerToolProvider;
   readonly browserTools?: BrowserToolProvider;
   readonly turnError: Map<string, TurnErrorEntry>;
@@ -92,7 +102,9 @@ export interface EventRouterHost {
   readonly liveSnippets: Map<string, string>;
   readonly batchWindowMs: number;
   isShuttingDown: () => boolean;
-  getTarget: () => WebContents | undefined;
+  getTarget: () => RenderTarget | undefined;
+  notify: (opts: NotifyOptions) => void;
+  uniqueWorktreeEntries: (wt: SessionWorktree) => ReadonlyArray<{ path: string; repoRoot: string }>;
   getBatchQueue: () => EngineEventEnvelope[];
   setBatchQueue: (queue: EngineEventEnvelope[]) => void;
   getBatchTimer: () => ReturnType<typeof setTimeout> | null;
@@ -163,6 +175,30 @@ export class SessionEventRouter {
     this.adapterEpochDropsSinceWarn.delete(sessionId);
   }
 
+  /** 会话删除/清理入口（契约 448）：统一释放该会话的全部监听与世代告警节流状态。 */
+  forgetSession(sessionId: string): void {
+    this.clearSessionListeners(sessionId);
+    this.forgetSessionEpochWarn(sessionId);
+  }
+
+  /** 应用退出（disposeAll，契约 448）：清定时器、退还剩余在途批处理远程队列并清空监听映射。 */
+  clearAll(): void {
+    const batchTimer = this.host.getBatchTimer();
+    if (batchTimer) {
+      clearTimeout(batchTimer);
+      this.host.setBatchTimer(null);
+    }
+    const pendingBatch = this.host.getBatchQueue();
+    if (pendingBatch.length > 0) {
+      this.host.setBatchQueue([]);
+      this.host.failDroppedRemoteOps(pendingBatch);
+    }
+    this.adapterEpochWarnAt.clear();
+    this.adapterEpochDropsSinceWarn.clear();
+    this.localListeners.clear();
+    this.metaListeners.clear();
+  }
+
   // ---------------------------------------------------------- turn retry
 
   private retryEnabledFor(s: LiveSession): boolean {
@@ -172,7 +208,7 @@ export class SessionEventRouter {
     return true;
   }
 
-  private emitRetryEvent(sessionId: string, event: EngineEvent): void {
+  private emitRetryEvent(sessionId: string, event: HostSessionEvent): void {
     const meta = this.host.sessions.get(sessionId)?.meta;
     if (meta) this.maybeNotify(meta, event);
     this.host.emitLocal(sessionId, event);
@@ -191,9 +227,9 @@ export class SessionEventRouter {
   cancelAutoRetry(sessionId: string): void {
     const retry = this.turnRetryOf(sessionId);
     if (!retry) {
-      const adapter = this.host.sessions.get(sessionId)?.adapter;
-      if (adapter?.cancelEngineRetry) {
-        void adapter.cancelEngineRetry().catch((err) => {
+      const cancelableRetry = asCancelableEngineRetry(this.host.sessions.get(sessionId)?.adapter);
+      if (cancelableRetry) {
+        void cancelableRetry.cancelEngineRetry().catch((err) => {
           log.warn('session', 'cancel engine auto-retry failed', { sessionId }, err);
         });
       }
@@ -559,9 +595,16 @@ export class SessionEventRouter {
         if (res.stop) return;
         event = res.event;
       } else if (isProductFeatureEvent(event)) {
-        this.handleProductFeatureEvent(sessionId, s, event);
+        const res = this.handleProductFeatureEvent(sessionId, s, event);
+        if (res.stop) return;
+        event = res.event;
       } else if (isHostSessionEvent(event)) {
-        this.handleHostSessionEvent(sessionId, s, event);
+        const res = this.handleHostSessionEvent(sessionId, s, event);
+        if (res.stop) return;
+        event = res.event;
+      } else {
+        const _exhaustive: never = event;
+        void _exhaustive;
       }
       this.maybeNotify(s.meta, event);
     }
@@ -574,7 +617,7 @@ export class SessionEventRouter {
     sessionId: string,
     s: LiveSession,
     event: EngineStreamEvent,
-  ): { stop: true } | { stop: false; event: EngineEvent } {
+  ): { stop: true } | { stop: false; event: EngineStreamEvent } {
     if (event.type === 'subagents.update' && event.applied) {
       const evidence = event.degraded === true ? 'assumed' : 'ack';
       this.host.recordSubagentApplyEvidence(s.meta.engine, evidence);
@@ -646,12 +689,58 @@ export class SessionEventRouter {
     return { stop: false, event };
   }
 
-  private handleProductFeatureEvent(_sessionId: string, _s: LiveSession, _event: ProductFeatureEvent): void {
-    // 产品特性事件在 forward（tower.update）、usage tracker（usage.subagent-duration）或渲染层消费；保留三层路由边界。
+  private handleProductFeatureEvent(
+    sessionId: string,
+    _s: LiveSession,
+    event: ProductFeatureEvent,
+  ): { stop: true } | { stop: false; event: ProductFeatureEvent } {
+    // 产品特性事件按变体穷举分流：塔状态由宿主按开关补拉/撤掉快照，其余特性事件经统一消息流下发。
+    switch (event.type) {
+      case 'tower.update':
+        if (event.active) void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
+        else this.host.dropTowerSnapshot(sessionId);
+        return { stop: false, event };
+      case 'thinking.promote':
+      case 'subagents.conflict':
+      case 'usage.subagent-duration':
+      case 'swarm.update':
+      case 'tower.members':
+        return { stop: false, event };
+      default: {
+        const _exhaustive: never = event;
+        return { stop: false, event: _exhaustive };
+      }
+    }
   }
 
-  private handleHostSessionEvent(_sessionId: string, _s: LiveSession, _event: HostSessionEvent): void {
-    // 主机会话事件直接经 emitRetryEvent / forward 下发，此处作为三层路由显式边界。
+  private handleHostSessionEvent(
+    _sessionId: string,
+    _s: LiveSession,
+    event: HostSessionEvent,
+  ): { stop: true } | { stop: false; event: HostSessionEvent } {
+    // 主机会话事件按变体穷举校验：正常主进程指令经 emitRetryEvent / forward 下发，此处作为三层归属显式边界。
+    switch (event.type) {
+      case 'session.noteAppended':
+      case 'session.dispatchAborted':
+      case 'session.dispatching':
+      case 'session.shadowRefusal':
+      case 'tower.snapshot':
+      case 'cron.enqueue':
+      case 'remote.enqueue':
+      case 'remote.steer':
+      case 'remote.remove':
+      case 'remote.move':
+      case 'turn.retry.scheduled':
+      case 'turn.retry.started':
+      case 'turn.retry.recovered':
+      case 'turn.retry.exhausted':
+      case 'turn.retry.cancelled':
+        return { stop: false, event };
+      default: {
+        const _exhaustive: never = event;
+        return { stop: false, event: _exhaustive };
+      }
+    }
   }
 
   private applySessionStatusEvent(
@@ -685,13 +774,13 @@ export class SessionEventRouter {
   private applySessionMetaEvent(
     s: LiveSession,
     event: Extract<EngineStreamEvent, { type: 'session.meta' }>,
-  ): EngineEvent {
+  ): Extract<EngineStreamEvent, { type: 'session.meta' }> {
     const { resumeDowngraded, ...metaPatch } = event.patch;
     if (metaPatch.title !== undefined) {
       if (s.meta.titleUpdatedAt !== undefined) delete metaPatch.title;
       else metaPatch.titleUpdatedAt = Math.max(Date.now(), 1);
     }
-    const nextEvent: EngineEvent = { ...event, patch: metaPatch };
+    const nextEvent: Extract<EngineStreamEvent, { type: 'session.meta' }> = { ...event, patch: metaPatch };
     const prevCwd = s.meta.cwd;
     Object.assign(s.meta, metaPatch);
     if (metaPatch.cwd && !isSameWorkspacePath(prevCwd, s.meta.cwd)) {
@@ -705,7 +794,7 @@ export class SessionEventRouter {
       let detachedWorktree = false;
       if (s.meta.worktree) {
         const cwdKey = workspacePathKey(s.meta.cwd);
-        const stillInside = uniqueWorktreeEntries(s.meta.worktree).some((entry) => {
+        const stillInside = this.host.uniqueWorktreeEntries(s.meta.worktree).some((entry) => {
           const rootKey = workspacePathKey(entry.path);
           return cwdKey === rootKey || cwdKey.startsWith(`${rootKey}/`);
         });
@@ -760,7 +849,7 @@ export class SessionEventRouter {
     sessionId: string,
     s: LiveSession,
     event: Extract<EngineStreamEvent, { type: 'models.update' }>,
-  ): EngineEvent {
+  ): Extract<EngineStreamEvent, { type: 'models.update' }> {
     let nextEvent = event;
     if (s.desiredModel) {
       s.meta.modelId = s.desiredModel;
@@ -786,12 +875,12 @@ export class SessionEventRouter {
     sessionId: string,
     s: LiveSession,
     event: Extract<EngineStreamEvent, { type: 'usage.update' }>,
-  ): { stop: true } | { stop: false; event: EngineEvent } {
+  ): { stop: true } | { stop: false; event: Extract<EngineStreamEvent, { type: 'usage.update' }> } {
     let nextEvent = event;
     const knownUsage = this.host.lastUsageSnapshot.get(sessionId);
     if (nextEvent.size <= 0 && knownUsage && knownUsage.size > 0) {
       nextEvent = { ...nextEvent, size: knownUsage.size };
-      this.host.sessions.get(sessionId)?.adapter?.setContextWindow?.(knownUsage.size);
+      asContextWindowAware(this.host.sessions.get(sessionId)?.adapter)?.setContextWindow(knownUsage.size);
     }
     if (nextEvent.size > 0) {
       this.host.lastUsageSnapshot.set(sessionId, { used: nextEvent.used, size: nextEvent.size });
@@ -832,7 +921,7 @@ export class SessionEventRouter {
     sessionId: string,
     s: LiveSession,
     event: Extract<EngineStreamEvent, { type: 'turn.ended' }>,
-  ): EngineEvent {
+  ): Extract<EngineStreamEvent, { type: 'turn.ended' }> {
     let nextEvent = event;
     if (this.host.userStopPending.delete(sessionId)) {
       log.info('session', 'turn ended stamped userStopped', {
@@ -1027,7 +1116,7 @@ export class SessionEventRouter {
     if (meta.sidechat) return;
     const prefs = this.host.settings.get().notifications;
     if (!prefs.taskComplete) return;
-    notifyWithSession({
+    this.host.notify({
       title: L(`Goal 执行完成：${meta.title}`, `Goal completed: ${meta.title}`),
       body: cleanGoalObjective(objective).slice(0, 100),
       sessionId: meta.id,
@@ -1037,7 +1126,7 @@ export class SessionEventRouter {
 
   notifyTaskComplete(meta: SessionMeta): void {
     if (meta.sidechat) return;
-    notifyWithSession({
+    this.host.notify({
       title: L(`任务完成：${meta.title}`, `Task done: ${meta.title}`),
       body: L('点击查看结果', 'Click to view the result'),
       sessionId: meta.id,
@@ -1061,7 +1150,7 @@ export class SessionEventRouter {
       if (event.backgroundPending === true) return;
       this.notifyTaskComplete(meta);
     } else if (event.type === 'permission.request' && prefs.question) {
-      notifyWithSession({
+      this.host.notify({
         title: L(`需要你的确认：${meta.title}`, `Needs your confirmation: ${meta.title}`),
         body: event.title,
         sessionId: meta.id,
@@ -1070,7 +1159,7 @@ export class SessionEventRouter {
       });
     } else if (event.type === 'error' && prefs.error) {
       if (this.turnRetryOf(meta.id) === undefined) {
-        notifyWithSession({
+        this.host.notify({
           title: L(`出错了：${meta.title}`, `Error: ${meta.title}`),
           body: event.message.slice(0, 120),
           sessionId: meta.id,
@@ -1078,7 +1167,7 @@ export class SessionEventRouter {
         });
       }
     } else if (event.type === 'turn.retry.exhausted' && prefs.error) {
-      notifyWithSession({
+      this.host.notify({
         title: L(`自动重试失败：${meta.title}`, `Auto-retry failed: ${meta.title}`),
         body: `${event.attempts} 次自动重试后仍失败：${event.message}`.slice(0, 180),
         sessionId: meta.id,
@@ -1115,10 +1204,6 @@ export class SessionEventRouter {
     }
     if (isTowerToolEvent(event)) {
       void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
-    }
-    if (event.type === 'tower.update') {
-      if (event.active) void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
-      else this.host.dropTowerSnapshot(sessionId);
     }
     let ops: MessageOp[] | undefined;
     if (this.host.sessions.has(sessionId)) {

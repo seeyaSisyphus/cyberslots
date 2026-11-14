@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -6,7 +7,7 @@ import type { EngineEvent, ShadowRefusal } from '@shared/types';
 
 import { log } from '../../log/logger';
 import { writeJsonAtomicSync } from '../../util/atomicFile';
-import { generateTraceId, shadowEventBus } from '../shadowGitObserver';
+import type { ShadowGitAllEvent } from '../shadowGitObserver';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 export const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -38,6 +39,8 @@ export interface ShadowGitGuardHost {
   userDataDir(): string;
   /** 默认 Date.now（仅用于 7 天节流判定与 marker 时间戳）。 */
   now?(): number;
+  /** 影子 git 观测事件总线回调（由宿主注入，隔离 shadowGitObserver 单例 / electron 依赖）。 */
+  emitShadowEvent?(event: ShadowGitAllEvent): void;
 }
 
 /**
@@ -109,15 +112,19 @@ export class ShadowGitGuard {
    * 陈旧 tmp_pack 每次都清；整仓删除只开放给用户显式 clean。启动/GC 的会话
    * 快照可能为空或受其他实例影响，绝不能据此把影子仓库判成孤儿。
    */
+  private nextTraceId(): string {
+    return createHash('md5').update(`${this.now()}-${Math.random()}`).digest('hex').slice(0, 16);
+  }
+
   private async run(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
-    const traceId = generateTraceId();
+    const traceId = this.nextTraceId();
     const startedAt = Date.now();
     const sessions = this.host.listSessions();
     const sessionIdsCount = sessions.reduce((n, s) => n + (s.cwd ? 1 : 0), 0);
     if (!this.host.sessionCatalogReady()) {
       const clean = { removedRepos: 0, removedTmpPacks: 0, freedBytes: 0 };
       log.warn('session', 'shadow-git maintenance skipped — session catalog not ready', { mode, sessionIdsCount });
-      shadowEventBus.emitEvent({
+      this.host.emitShadowEvent?.({
         timestamp: Date.now(),
         traceId,
         root: '',
@@ -161,7 +168,7 @@ export class ShadowGitGuard {
         this.writeMarker();
         log.info('session', 'shadow-git gc finished', { mode, repos: gc.repos, beforeBytes: gc.beforeBytes, afterBytes: gc.afterBytes });
       }
-      shadowEventBus.emitEvent({
+      this.host.emitShadowEvent?.({
         timestamp: Date.now(),
         traceId,
         root: '',
@@ -180,7 +187,7 @@ export class ShadowGitGuard {
       });
       return { clean, gc };
     } catch (error) {
-      shadowEventBus.emitEvent({
+      this.host.emitShadowEvent?.({
         timestamp: Date.now(),
         traceId,
         root: '',

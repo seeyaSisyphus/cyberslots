@@ -9,9 +9,8 @@
 import type { ToolCallStatus } from '@shared/types';
 import { L } from '../../i18n';
 import type { CanonicalFrame } from '../ir';
-import type { EngineEventSink } from '../EngineAdapter';
 import { compactionCardTitleText } from '../compactionFormat';
-import { buildToolCard, buildToolContent, syntheticCardId, type ToolCardOpts } from '../toolCard';
+import { syntheticCardId } from '../toolCard';
 import { decodeOmpCompactCardFrame } from './ompWireDecoder';
 import type { OmpFrame } from './rpcTransport';
 
@@ -27,14 +26,10 @@ import type { OmpFrame } from './rpcTransport';
 const COMPACT_AFTER_READ_TIMEOUT_MS = 10_000;
 
 export interface CompactCardHooks {
-  /** 卡片事件出口（适配器构造器注入的 EngineEventSink）。 */
-  emit: EngineEventSink;
-  /** 可选规范帧入口：注入后压缩卡直接走 CanonicalLifecycleKernel（显式 mode）。 */
-  ingest?: (frame: CanonicalFrame) => void;
+  /** 规范帧入口：压缩卡经 CanonicalLifecycleKernel 显式 mode 出卡。 */
+  ingest: (frame: CanonicalFrame) => void;
   /** 卡片归属回合：无在途回合时先开一个（有副作用，原 compactionTurnId 语义）。 */
   turnId(): number;
-  /** buildToolCard 构建参数（cwd + settled 守卫）。 */
-  cardOpts(): ToolCardOpts;
   /** 窗口口径原始值（0 = 未知）：engine 自报优先、fallback 主进程下发兜底。 */
   windows(): { engine: number; fallback: number };
   /** 主动拉上下文水位（失败静默降级，返回本次真读到的占用）。 */
@@ -60,30 +55,15 @@ export class OmpCompactCards {
   }
 
   emit(turnId: number, cardId: string, status: ToolCallStatus, title: string, extra?: { reason?: string }): void {
-    if (this.hooks.ingest) {
-      this.hooks.ingest(
-        decodeOmpCompactCardFrame({
-          turnId,
-          toolCallId: cardId,
-          status,
-          title,
-          ...(extra?.reason ? { reason: extra.reason } : {}),
-        }),
-      );
-      return;
-    }
-    const card = buildToolCard(
-      {
+    this.hooks.ingest(
+      decodeOmpCompactCardFrame({
         turnId,
         toolCallId: cardId,
-        title,
-        toolKind: 'compact',
         status,
-        ...(extra?.reason ? { content: buildToolContent({ text: extra.reason }) } : {}),
-      },
-      this.hooks.cardOpts(),
+        title,
+        ...(extra?.reason ? { reason: extra.reason } : {}),
+      }),
     );
-    if (card) this.hooks.emit(card);
   }
 
   /** 标题标准指标形态的百分比口径：引擎自报窗口优先，主进程下发兜底。 */

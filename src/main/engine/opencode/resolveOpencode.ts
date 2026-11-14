@@ -16,18 +16,12 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { OpencodeConfigSnapshot } from '@shared/types';
-import { classifyEntry, type CliInstallType } from '../cliInstallType';
+import { classifyEntry } from '../cliInstallType';
+import type { SpawnSpec } from '../cliSpawnSpec';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from '../npmGlobal';
 import { isOpencodeV2 } from './opencodeProtocol';
 
-export interface OpencodeSpawnSpec {
-  command: string;
-  args: string[];
-  label: string;
-  shell?: boolean;
-  /** 安装形态（升级定位用，不参与 spawn）。 */
-  installType?: CliInstallType;
-}
+export type OpencodeSpawnSpec = SpawnSpec;
 
 /** npm 包的 bin 文件名在**所有平台**都是 `opencode.exe`（v2 包实测：
  *  Linux/macOS 下也是这个名字，只是 ELF/Mach-O 本体）。 */

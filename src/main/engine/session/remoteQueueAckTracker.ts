@@ -89,4 +89,13 @@ export class RemoteQueueAckTracker {
       }
     }
   }
+
+  /** 应用退出（disposeAll）：撤销所有在途远程队列等待并清理定时器，防止退出挂起。 */
+  clearAll(): void {
+    for (const pending of this.ops.values()) {
+      clearTimeout(pending.timer);
+      pending.settle(false);
+    }
+    this.ops.clear();
+  }
 }

@@ -22,6 +22,7 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
   const agentInit = new ClaudeAgentInit(
     {
       emit,
+      toolCards,
       hasChild: () => false,
       send: () => true,
       getCwd: () => '/tmp/proj',

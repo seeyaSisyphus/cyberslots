@@ -1,4 +1,3 @@
-import { app } from 'electron';
 import { mkdirSync } from 'node:fs';
 import { mkdir as mkdirAsync } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -6,25 +5,20 @@ import { join } from 'node:path';
 import { projectSessionCapabilities } from '@shared/engineCapabilities';
 import { redactErrorRaw } from '@shared/errorDetail';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import type { EngineEvent, EngineId, GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineId, GoalInfo, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
-import { trustService, UntrustedWorkspaceError } from '../../trust/trustService';
 import type { UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { workspacePathKey } from '../../workspace/workspacePaths';
-import { worktreeService } from '../../worktree/WorktreeService';
 import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
-import type { FacetedEngineAdapter } from '../EngineAdapter';
+import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
-import { ENGINE_REGISTRY } from '../engineRegistry';
 import { hasUnsettledToolCards } from '../historyRecovery';
 import type { RetryChain } from '../lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../messageStore';
 import { isModelNotFoundError, pickReplacementModel } from '../modelHeal';
-import { fetchOmpCatalogCached } from '../ompShared/resolveOmp';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from '../sessionCwdBinding';
 import { emitRehomeOutcome, type CwdRehomeHost } from '../sessionRehome';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
@@ -42,16 +36,16 @@ import {
 
 export interface RuntimeLifecycleHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: SettingsStore;
+  readonly settings: { get: () => Pick<AppSettings, 'workspaceAutoTrust' | 'engineDefaults'> };
   readonly userDataDir: string;
-  readonly messageStore: MessageStore;
-  readonly turnInvariants: TurnInvariantMonitor;
-  readonly agyRecovery: AntigravityRecovery;
-  readonly turnClock: TurnClock;
-  readonly steerEcho: SteerEchoTracker;
-  readonly usageLedger: UsageLedger;
-  readonly usageRollbackLedger: UsageLedger;
-  readonly usageCheckpointLedger: UsageLedger;
+  readonly messageStore: Pick<MessageStore, 'readStartupFactsAsync' | 'isResident' | 'evict' | 'flushAll' | 'flush'>;
+  readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'>;
+  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'dispose'>;
+  readonly turnClock: Pick<TurnClock, 'forgetSession' | 'clearAll'>;
+  readonly steerEcho: Pick<SteerEchoTracker, 'hasPending'>;
+  readonly usageLedger: Pick<UsageLedger, 'flush'>;
+  readonly usageRollbackLedger: Pick<UsageLedger, 'flush'>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'append' | 'flush'>;
   readonly closingSessions: Set<string>;
   readonly undoingSessions: Set<string>;
   readonly adapterDisposals: Map<string, Promise<void>>;
@@ -128,6 +122,19 @@ export interface RuntimeLifecycleHost {
   onEngineEvent: (sessionId: string, event: EngineEvent, adapterEpoch: number) => void;
   adapterEpochFor: (s: LiveSession) => number;
   resetModelFailureLimitFor?: (s: LiveSession) => void;
+  readonly worktree: {
+    ensureAlive: (wt: SessionWorktree) => Promise<void>;
+    markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
+  };
+  readonly trust: {
+    isTrusted: (engine: EngineId, cwd: string) => Promise<{ trusted: boolean }>;
+    confirm: (engine: EngineId, cwd: string) => Promise<unknown>;
+  };
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
+  isMissingResumeTarget: (engine: EngineId, engineSessionId: string) => boolean;
+  matchesLiveSessionRef: (engine: EngineId, cwd: string, priorId: string, newId: string) => boolean;
+  supportsModelNotFoundHeal: (engine: EngineId) => boolean;
+  refreshOmpCatalog: () => Promise<{ models?: Array<{ slug: string }> } | null | undefined>;
 }
 
 /** 引擎运行时生命周期：懒唤醒、并发/节流启动、模型自愈、空闲挂起与优雅退出。 */
@@ -212,8 +219,8 @@ export class SessionRuntimeLifecycle {
     const startTs = Date.now();
     this.noteAdapterUse(s);
     if (s.meta.worktree) {
-      await worktreeService.ensureAlive(s.meta.worktree);
-      await worktreeService.markOwnership(s.meta.worktree, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
+      await this.host.worktree.ensureAlive(s.meta.worktree);
+      await this.host.worktree.markOwnership(s.meta.worktree, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
         log.warn('worktree', 'ownership re-mark failed', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
       });
     }
@@ -227,9 +234,9 @@ export class SessionRuntimeLifecycle {
       }
       throw err;
     }
-    if (s.meta.cwd && !this.isScratchChatDir(s.meta) && !(await trustService.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
-      if (this.host.settings.get().workspaceAutoTrust) await trustService.confirm(s.meta.engine, s.meta.cwd);
-      else throw new UntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
+    if (s.meta.cwd && !this.isScratchChatDir(s.meta) && !(await this.host.trust.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
+      if (this.host.settings.get().workspaceAutoTrust) await this.host.trust.confirm(s.meta.engine, s.meta.cwd);
+      else throw this.host.createUntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
     }
     if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
       await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
@@ -260,7 +267,6 @@ export class SessionRuntimeLifecycle {
     const startTs = Date.now();
     const genAtStart = s.runtimeGen ?? 0;
     const epochAtStart = s.adapterEpoch ?? 0;
-    const descriptor = ENGINE_REGISTRY[s.meta.engine];
 
     if (s.modelFailureCount && s.meta.modelId) {
       const failureCount = s.modelFailureCount.get(s.meta.modelId) ?? 0;
@@ -281,7 +287,7 @@ export class SessionRuntimeLifecycle {
         s.meta.engineSessionId &&
         !s.meta.forkPendingFromId &&
         !s.meta.nativeHandoverPending &&
-        descriptor.isMissingResumeTarget?.(s.meta.engineSessionId)
+        this.host.isMissingResumeTarget(s.meta.engine, s.meta.engineSessionId)
       ) {
         log.warn('session', 'resume target transcript missing — starting fresh with seeded history', {
           sessionId: s.meta.id,
@@ -305,7 +311,7 @@ export class SessionRuntimeLifecycle {
       s.adapter = adapter;
       this.host.turnIdBase.set(s.meta.id, this.host.sessionMaxTurnId(s.meta.id, startupFacts));
       const knownWindow = this.host.lastUsageSnapshot.get(s.meta.id)?.size || s.meta.contextWindow;
-      if (knownWindow && knownWindow > 0) adapter.setContextWindow?.(knownWindow);
+      if (knownWindow && knownWindow > 0) asContextWindowAware(adapter)?.setContextWindow(knownWindow);
       s.meta.capabilities = projectSessionCapabilities(s.meta.engine, (member) =>
         Boolean(Reflect.get(adapter as object, member)),
       );
@@ -342,7 +348,7 @@ export class SessionRuntimeLifecycle {
       const continuedSession =
         !!priorEngineSessionId &&
         (priorEngineSessionId === engineSessionId ||
-          Boolean(descriptor.matchesLiveSessionRef?.(s.meta.cwd, priorEngineSessionId, engineSessionId)));
+          this.host.matchesLiveSessionRef(s.meta.engine, s.meta.cwd, priorEngineSessionId, engineSessionId));
       if (
         wasResume &&
         priorEngineSessionId &&
@@ -399,7 +405,7 @@ export class SessionRuntimeLifecycle {
       this.host.sweepIdleAdapters();
     } catch (err) {
       const modelErrorCandidate =
-        descriptor.supportsModelNotFoundHeal &&
+        this.host.supportsModelNotFoundHeal(s.meta.engine) &&
         isModelNotFoundError(err instanceof Error ? err.message : String(err));
       const stillCurrent = modelErrorCandidate
         ? this.runtimeStartAliveForHeal(s, genAtStart)
@@ -532,7 +538,7 @@ export class SessionRuntimeLifecycle {
 
   private async healUnavailableModel(s: LiveSession, err: unknown, genAtStart: number): Promise<boolean> {
     const engine = s.meta.engine;
-    if (!ENGINE_REGISTRY[engine].supportsModelNotFoundHeal) return false;
+    if (!this.host.supportsModelNotFoundHeal(engine)) return false;
     if (s.desiredModel) return false;
     const msg = err instanceof Error ? err.message : String(err);
     if (!isModelNotFoundError(msg)) return false;
@@ -556,7 +562,7 @@ export class SessionRuntimeLifecycle {
     s.modelFailureCount.set(currentModel, failureCount + 1);
 
     try {
-      const catalog = await fetchOmpCatalogCached(true);
+      const catalog = await this.host.refreshOmpCatalog();
       if ((s.runtimeGen ?? 0) !== genAtStart || this.host.sessions.get(s.meta.id) !== s) return false;
       const slugs = (catalog?.models ?? []).map((m) => m.slug);
       const preferred = this.host.settings.get().engineDefaults?.[engine]?.modelId;
@@ -590,7 +596,7 @@ export class SessionRuntimeLifecycle {
   }
 
   scratchRoot(): string {
-    return join(app.getPath('userData'), 'scratch');
+    return join(this.host.userDataDir, 'scratch');
   }
 
   scratchDirOf(id: string): string {
@@ -729,7 +735,7 @@ export class SessionRuntimeLifecycle {
     this.host.turnError.clear();
     this.host.handoverReceipts.clear();
     for (const [sessionId, inflight] of this.host.inFlightTurn) {
-      const snap = this.host.sessions.get(sessionId)?.adapter?.snapshotInFlightUsage?.();
+      const snap = asTelemetryReadable(this.host.sessions.get(sessionId)?.adapter)?.snapshotInFlightUsage?.();
       if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
       const row = this.host.checkpointRow(
         inflight.turnId,

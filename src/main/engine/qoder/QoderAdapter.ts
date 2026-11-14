@@ -46,7 +46,13 @@ import { acpInitialize, acpOpenSession } from '../acp/acpHandshake';
 import { AcpSessionCore } from '../acp/acpSessionCore';
 import { AcpTurnDriver, type BackgroundCommandPlugin } from '../acp/acpTurnDriver';
 import { compatAudit } from '../compatAudit';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import type {
+  CommandCatalogAware,
+  ContextWindowAware,
+  EngineAdapter,
+  EngineEventSink,
+  Forkable,
+} from '../EngineAdapter';
 import { CanonicalLifecycleKernel } from '../ir';
 import { readInlineImageCapped } from '../imageCap';
 import type { QoderTurnErrorDetail } from './qoderTurnError';
@@ -238,7 +244,7 @@ interface SessionConfigOption {
   values?: string[];
 }
 
-export class QoderAdapter implements EngineAdapter {
+export class QoderAdapter implements EngineAdapter, Forkable, CommandCatalogAware, ContextWindowAware {
   private readonly opts: QoderAdapterOptions;
   private readonly emit: EngineEventSink;
   private channel: QoderChannel | undefined;

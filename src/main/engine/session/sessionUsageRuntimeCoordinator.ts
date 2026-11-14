@@ -1,4 +1,5 @@
 import {
+  type AppSettings,
   type EngineEvent,
   type EngineId,
   type PricingCurrency,
@@ -13,18 +14,13 @@ import type { SessionPolicy } from '@shared/sessionPolicy';
 import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
 import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../../usage/pricing';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../../usage/phantomCheckpointRows';
 import { UsageGroupBuckets } from '../../usage/usageGrouping';
-import type { FacetedEngineAdapter } from '../EngineAdapter';
-import type { MessageStartupFacts, MessageStore } from '../messageStore';
+import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
+import type { MessageStartupFacts } from '../messageStore';
 import { TurnOutputDurationTracker } from '../outputDuration';
-import type { OpencodeServerHost } from '../opencode/OpencodeServerHost';
-import type { DshCatalogService } from '../dsh/DshCatalog';
-import { resolveModelContextWindow } from '../modelContextWindow';
-import { ENGINE_REGISTRY, isLiveEngineId } from '../engineRegistry';
 import { maxTurnIdWithFallback } from './usageSeedStart';
 import type { LiveSession } from './sessionTypes';
 import { normalizeModelName, priceRowSegments, rowSegments } from './sessionUsageLedgerCoordinator';
@@ -41,12 +37,10 @@ export interface InFlightTurnEntry {
 
 export interface UsageRuntimeHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly messageStore: MessageStore;
-  readonly settings: SettingsStore;
-  readonly opencodeHost: OpencodeServerHost;
-  readonly dshCatalog: DshCatalogService;
-  readonly usageRollbackLedger: UsageLedger;
-  readonly usageCheckpointLedger: UsageLedger;
+  readonly settings: { get: () => Pick<AppSettings, 'cnyRate' | 'usageGrouping' | 'notifications'> };
+  readonly usageRollbackLedger: Pick<UsageLedger, 'entries'>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'entries' | 'append' | 'removeTurns'>;
+  resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
   readonly turnOpen: Set<string>;
   readonly turnOutputDuration: Map<string, TurnOutputDurationTracker>;
   readonly turnIdBase: Map<string, number>;
@@ -74,6 +68,7 @@ export interface UsageRuntimeHost {
   authoritativeRowsFor: (sessionId: string) => AuthoritativeRow[];
   notifyTaskComplete: (meta: SessionMeta) => void;
   flushBackgroundUsage: (sessionId: string, adapterOverride?: FacetedEngineAdapter) => void;
+  tagsUsageRepairedOnWrite: (engine: LedgerEngineId) => boolean;
   ownUsageCost: (sessionId: string) => {
     cost: SessionUsageCost;
     rows: { calls: number; input: number; output: number; cached: number };
@@ -115,14 +110,11 @@ export class SessionUsageRuntimeCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
     const engine = s.meta.engine;
-    void resolveModelContextWindow(engine, modelId, {
-      opencodeHost: this.host.opencodeHost,
-      dshCatalog: this.host.dshCatalog,
-    })
+    void this.host.resolveModelContextWindow(engine, modelId)
       .then((resolved) => {
         const size = resolved && resolved > 0 ? resolved : this.host.knownContextWindowFor(engine, modelId, sessionId);
         if (!size || size <= 0) return;
-        this.host.sessions.get(sessionId)?.adapter?.setContextWindow?.(size);
+        asContextWindowAware(this.host.sessions.get(sessionId)?.adapter)?.setContextWindow(size);
         const live = this.host.sessions.get(sessionId);
         if (!live || live.meta.modelId !== modelId) return;
         const cur = this.host.lastUsageSnapshot.get(sessionId) ?? cached;
@@ -409,7 +401,7 @@ export class SessionUsageRuntimeCoordinator {
     outputDurationMs?: number,
   ): UsageRow {
     const tagsUsageRepaired =
-      typeof engine === 'string' && isLiveEngineId(engine) && ENGINE_REGISTRY[engine].tagsUsageRepairedOnWrite;
+      typeof engine === 'string' && this.host.tagsUsageRepairedOnWrite(engine);
     return {
       ts,
       turnId,
@@ -459,7 +451,7 @@ export class SessionUsageRuntimeCoordinator {
   flushBackgroundUsage(sessionId: string, adapterOverride?: FacetedEngineAdapter): void {
     const s = this.host.sessions.get(sessionId);
     const adapter = adapterOverride ?? s?.adapter;
-    const u = adapter?.takeBackgroundUsage?.();
+    const u = asTelemetryReadable(adapter)?.takeBackgroundUsage?.();
     if (!s || !u) return;
     const input = u.inputTokens ?? 0;
     const output = u.outputTokens ?? 0;
@@ -521,7 +513,7 @@ export class SessionUsageRuntimeCoordinator {
     if (usable && u) {
       row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel, u.durationMs, u.toolCalls, event.outputDurationMs);
     } else {
-      const snap = s.adapter?.snapshotInFlightUsage?.();
+      const snap = asTelemetryReadable(s.adapter)?.snapshotInFlightUsage?.();
       if (snap && snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0) {
         row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs, snap.toolCalls, event.outputDurationMs);
       }
@@ -536,7 +528,7 @@ export class SessionUsageRuntimeCoordinator {
     }
     if (this.host.inFlightTurn.size === 0) return;
     for (const [sessionId, inflight] of this.host.inFlightTurn) {
-      const snap = this.host.sessions.get(sessionId)?.adapter?.snapshotInFlightUsage?.();
+      const snap = asTelemetryReadable(this.host.sessions.get(sessionId)?.adapter)?.snapshotInFlightUsage?.();
       if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
       const last = inflight.lastWritten;
       if (last && last.calls === snap.apiCalls && last.input === snap.inputTokens && last.output === snap.outputTokens && last.cached === snap.cachedInputTokens) continue;
@@ -548,7 +540,7 @@ export class SessionUsageRuntimeCoordinator {
 
   checkpointInFlightUsage(sessionId: string, adapter: FacetedEngineAdapter | undefined): void {
     const inflight = this.host.inFlightTurn.get(sessionId);
-    const snap = adapter?.snapshotInFlightUsage?.();
+    const snap = asTelemetryReadable(adapter)?.snapshotInFlightUsage?.();
     if (!inflight || !snap) return;
     if (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens <= 0) return;
     const row = this.checkpointRow(

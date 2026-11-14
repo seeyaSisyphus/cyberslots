@@ -165,18 +165,24 @@ export function scanSource(filePath, text) {
         });
       }
     }
-    // 规则 2：buildToolCard 首参里直接给终态（含 as const / 三元 / &&）。
+    // 规则 2 & 3：
+    //   · 规则 2（terminal-build）：buildToolCard 首参里直接给终态（含 as const / 三元 / &&）
+    //   · 规则 3（raw-build-tool-card）：引擎子目录内直接调用 buildToolCard(...)（零基线，须走 ToolCardController / CanonicalLifecycleKernel）
     if (ts.isCallExpression(node) && calleeName(node.expression) === 'buildToolCard') {
       const first = node.arguments[0];
-      if (first && ts.isObjectLiteralExpression(first)) {
-        const statusProp = findProperty(first, 'status');
-        if (statusProp && hasTerminalLiteral(statusProp.initializer)) {
-          violations.push({
-            kind: 'terminal-build',
-            line: lineOf(source, statusProp.getStart(source)),
-            text: normalizeSource(node.getText(source)),
-          });
-        }
+      const statusProp = first && ts.isObjectLiteralExpression(first) ? findProperty(first, 'status') : undefined;
+      if (statusProp && hasTerminalLiteral(statusProp.initializer)) {
+        violations.push({
+          kind: 'terminal-build',
+          line: lineOf(source, statusProp.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      } else {
+        violations.push({
+          kind: 'raw-build-tool-card',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
       }
     }
     ts.forEachChild(node, visit);
@@ -214,30 +220,38 @@ export function evaluate(root, baseline = readBaseline(root)) {
       const findings = scanSource(file, readFileSync(file, 'utf8'));
       const raw = findings.filter((item) => item.kind === 'raw-tool-upsert').length;
       const terminal = findings.filter((item) => item.kind === 'terminal-build').length;
+      const rawBuild = findings.filter((item) => item.kind === 'raw-build-tool-card').length;
       const fingerprint = findings.length
         ? createHash('sha256')
             .update(findings.map((item) => item.text).sort().join('\n'))
             .digest('hex')
             .slice(0, 16)
         : '';
-      if (raw + terminal > 0) counts.set(rel, { raw, terminal, fingerprint });
+      if (raw + terminal + rawBuild > 0) counts.set(rel, { raw, terminal, rawBuild, fingerprint });
       if (raw > 0) {
         for (const finding of findings.filter((item) => item.kind === 'raw-tool-upsert')) {
           violations.push({ file: rel, ...finding, rule: 'raw-tool-upsert' });
         }
       }
-      const allowed = baseline.files[rel] ?? { raw: 0, terminal: 0 };
+      const allowed = baseline.files[rel] ?? { raw: 0, terminal: 0, rawBuild: 0 };
       if (terminal > (allowed.terminal ?? 0)) {
         for (const finding of findings.filter((item) => item.kind === 'terminal-build')) {
           violations.push({ file: rel, ...finding, rule: 'terminal-build' });
         }
       }
+      if (rawBuild > (allowed.rawBuild ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'raw-build-tool-card')) {
+          violations.push({ file: rel, ...finding, rule: 'raw-build-tool-card' });
+        }
+      }
       // 等量替换：计数相同但构造点指纹不同，说明用一处新旁路抵掉了一处旧旁路。
+      const allowedTotal = (allowed.raw ?? 0) + (allowed.terminal ?? 0) + (allowed.rawBuild ?? 0);
+      const currentTotal = raw + terminal + rawBuild;
       if (
-        (allowed.raw ?? 0) + (allowed.terminal ?? 0) === raw + terminal &&
+        allowedTotal === currentTotal &&
         allowed.fingerprint !== undefined &&
         allowed.fingerprint !== fingerprint &&
-        raw + terminal > 0
+        currentTotal > 0
       ) {
         violations.push({ file: rel, line: 0, rule: 'site-drift' });
       }
@@ -245,8 +259,12 @@ export function evaluate(root, baseline = readBaseline(root)) {
   }
   const tighten = [];
   for (const [file, count] of Object.entries(baseline.files)) {
-    const current = counts.get(file) ?? { raw: 0, terminal: 0 };
-    if ((count.raw ?? 0) > current.raw || (count.terminal ?? 0) > current.terminal) {
+    const current = counts.get(file) ?? { raw: 0, terminal: 0, rawBuild: 0 };
+    if (
+      (count.raw ?? 0) > current.raw ||
+      (count.terminal ?? 0) > current.terminal ||
+      (count.rawBuild ?? 0) > current.rawBuild
+    ) {
       tighten.push({ file, baseline: count, current });
     }
   }
@@ -268,7 +286,7 @@ export function formatReport(result) {
     ...result.violations.map((item) => `  · ${item.file}:${item.line} [${item.rule}]`),
     '',
     '补救：',
-    '  · tool 卡请走 buildToolCard，终态先 toolCards.settle()/openAndSettle()；',
+    '  · 引擎内请走 ToolCardController / CanonicalLifecycleKernel，不得直调 buildToolCard(...)；',
     '  · 确属无法归 registry 的合成卡，才用 --update-baseline --accept-increase 并写机制级理由。',
   ].join('\n');
 }
@@ -277,25 +295,35 @@ export function writeBaseline(root, result, reason, options = {}) {
   const previous = readBaseline(root);
   const files = {};
   for (const [file, count] of [...result.counts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    files[file] = { raw: count.raw, terminal: count.terminal, fingerprint: count.fingerprint };
+    files[file] = {
+      raw: count.raw,
+      terminal: count.terminal,
+      ...(count.rawBuild ? { rawBuild: count.rawBuild } : {}),
+      fingerprint: count.fingerprint,
+    };
   }
   // 棘轮只许收紧：已有基线里的文件计数不得上涨；空基线才允许首次 seed。
   const seeded = Object.keys(previous.files).length === 0;
   if (!seeded && options.allowIncrease !== true) {
     for (const [file, next] of Object.entries(files)) {
-      const before = previous.files[file] ?? { raw: 0, terminal: 0 };
-      const grew = next.raw > (before.raw ?? 0) || next.terminal > (before.terminal ?? 0);
+      const before = previous.files[file] ?? { raw: 0, terminal: 0, rawBuild: 0 };
+      const grew =
+        next.raw > (before.raw ?? 0) ||
+        next.terminal > (before.terminal ?? 0) ||
+        (next.rawBuild ?? 0) > (before.rawBuild ?? 0);
+      const nextTotal = next.raw + next.terminal + (next.rawBuild ?? 0);
       const replaced =
         !grew &&
-        next.raw + next.terminal > 0 &&
+        nextTotal > 0 &&
         next.raw === (before.raw ?? 0) &&
         next.terminal === (before.terminal ?? 0) &&
+        (next.rawBuild ?? 0) === (before.rawBuild ?? 0) &&
         before.fingerprint !== undefined &&
         before.fingerprint !== next.fingerprint;
       if (grew || replaced) {
         throw new Error(
-          `基线只许收紧：${file} 由 raw=${before.raw ?? 0}/terminal=${before.terminal ?? 0} ` +
-            `变为 raw=${next.raw}/terminal=${next.terminal}（${replaced ? '等量替换构造点' : '计数上涨'}）；` +
+          `基线只许收紧：${file} 由 raw=${before.raw ?? 0}/terminal=${before.terminal ?? 0}/rawBuild=${before.rawBuild ?? 0} ` +
+            `变为 raw=${next.raw}/terminal=${next.terminal}/rawBuild=${next.rawBuild ?? 0}（${replaced ? '等量替换构造点' : '计数上涨'}）；` +
             '新增旁路请先修代码，不许放宽基线',
         );
       }
@@ -351,17 +379,27 @@ export function runSelftest() {
     out = evaluateNow();
     assert(out.violations.some((v) => v.rule === 'terminal-build'), '三元终态必须红');
 
-    // ④ registry 合并态 / 非终态 → 绿。
+    // ④ ToolCardController / kernel 正常路径 → 绿；直接调用非终态 buildToolCard → 红（raw-build-tool-card）。
+    write(
+      adapter,
+      "toolCards.emitSettle({ turnId: 1, toolCallId: 'x', mode: 'patch', status: 'completed' });\n",
+    );
+    out = evaluateNow();
+    assert(out.violations.length === 0, 'ToolCardController 路径必须绿');
     write(
       adapter,
       "const state = toolCards.settle('x', 1, { status: 'completed' });\nbuildToolCard({ turnId: 1, toolCallId: 'x', status: state.status });\n",
     );
     out = evaluateNow();
-    assert(out.violations.length === 0, 'registry 合并态必须绿');
+    assert(out.violations.some((v) => v.rule === 'raw-build-tool-card'), '非终态直调 buildToolCard 必须红（raw-build-tool-card）');
+    write(adapter, "buildToolCard({ turnId: 1, toolCallId: 'x', status: 'in_progress' });\n");
+    out = evaluateNow();
+    assert(out.violations.some((v) => v.rule === 'raw-build-tool-card'), '开卡直调 buildToolCard 必须红（raw-build-tool-card）');
 
     // ⑤ 测试文件与共享件不扫。
-    write('src/main/engine/fake/FakeAdapter.test.ts', "const e = { type: 'tool.upsert' };\n");
-    write('src/main/engine/toolCard.ts', "const e = { type: 'tool.upsert' };\n");
+    write(adapter, 'export const a = 1;\n');
+    write('src/main/engine/fake/FakeAdapter.test.ts', "const e = { type: 'tool.upsert' };\nbuildToolCard({ turnId: 1, toolCallId: 'x' });\n");
+    write('src/main/engine/toolCard.ts', "const e = { type: 'tool.upsert' };\nbuildToolCard({ turnId: 1, toolCallId: 'x' });\n");
     out = evaluateNow();
     assert(out.violations.length === 0, '测试文件与共享件不得误报');
 
@@ -414,7 +452,7 @@ export function runSelftest() {
     out = evaluateNow();
     assert(out.scanned === 0, '扫描面为空时 scanned=0');
 
-    console.log('engine-lifecycle-bypass-guard selftest：10 组正/反例全部通过（裸事件 / 直接终态 / 三元 / as const / && / 属性访问 / registry 绿 / 测试与共享件忽略 / 基线棘轮与等量替换 / 减少收紧 / 空扫描拒绝）');
+    console.log('engine-lifecycle-bypass-guard selftest：10 组正/反例全部通过（裸事件 / 直调 buildToolCard / 直接终态 / 三元 / as const / && / 属性访问 / ToolCardController 绿 / 测试与共享件忽略 / 基线棘轮与等量替换 / 减少收紧 / 空扫描拒绝）');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

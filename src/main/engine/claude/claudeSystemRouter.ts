@@ -14,7 +14,7 @@ import { formatCompactionTitle } from '../compactionFormat';
 import { parseContextOverflowError } from '../contextOverflowError';
 import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolContent } from '../toolCard';
 import type { ClaudeAgentInit } from './claudeAgentInit';
 import type { ClaudeControlPlane } from './claudeControlPlane';
 import type { ClaudeGoalRuntime } from './claudeGoalRuntime';
@@ -364,15 +364,15 @@ export class ClaudeSystemRouter {
       !this.host.subagents.bgSniffedToolUses.has(toolUseId)
     ) {
       const description = str(ev.description);
-      const mark = buildToolCard({
+      this.host.toolCards.emitOpen({
         turnId: this.host.getTurnId(),
         toolCallId: toolUseId,
+        mode: 'patch',
         ...(description && !this.host.messageRouter.emittedToolIds.has(toolUseId)
           ? { title: truncateOneLine(description, 60) }
           : {}),
         content: buildToolContent({ background: true }),
       });
-      if (mark) this.host.emit(mark);
     }
   }
 }

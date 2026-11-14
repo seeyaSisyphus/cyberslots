@@ -357,15 +357,39 @@ function hasMethod<K extends keyof EngineAdapterFacets>(
   adapter: FacetedEngineAdapter | undefined,
   key: K,
 ): adapter is FacetedEngineAdapter & Required<Pick<EngineAdapterFacets, K>> {
-  return adapter !== undefined && typeof adapter[key] === 'function';
+  return adapter != null && typeof adapter[key] === 'function';
+}
+
+function hasAnyMethod<K extends keyof EngineAdapterFacets>(
+  adapter: FacetedEngineAdapter | undefined,
+  keys: readonly K[],
+): adapter is FacetedEngineAdapter & Pick<EngineAdapterFacets, K> {
+  return adapter != null && keys.some((k) => typeof adapter[k] === 'function');
+}
+
+function hasAnyMember<K extends keyof EngineAdapterFacets>(
+  adapter: FacetedEngineAdapter | undefined,
+  keys: readonly K[],
+): adapter is FacetedEngineAdapter & Pick<EngineAdapterFacets, K> {
+  return adapter != null && keys.some((k) => adapter[k] !== undefined);
 }
 
 export function asCancelableEngineRetry(adapter: FacetedEngineAdapter | undefined): CancelableEngineRetry | undefined {
   return hasMethod(adapter, 'cancelEngineRetry') ? adapter : undefined;
 }
 
+export function asSubagentConfigurable(adapter: FacetedEngineAdapter | undefined): SubagentConfigurable | undefined {
+  return hasAnyMethod(adapter, ['setSubagentModels', 'setBuiltinAgentSwitches', 'setBuiltinAgentTakeovers'])
+    ? adapter
+    : undefined;
+}
+
 export function asForkable(adapter: FacetedEngineAdapter | undefined): Forkable | undefined {
   return hasMethod(adapter, 'fork') ? adapter : undefined;
+}
+
+export function asSessionLifecycleFacet(adapter: FacetedEngineAdapter | undefined): SessionLifecycleFacet | undefined {
+  return hasAnyMethod(adapter, ['takeoverSession', 'reloadSession', 'restoreSession']) ? adapter : undefined;
 }
 
 export function asForkSourceable(adapter: FacetedEngineAdapter | undefined): ForkSourceable | undefined {
@@ -374,6 +398,10 @@ export function asForkSourceable(adapter: FacetedEngineAdapter | undefined): For
 
 export function asCompactable(adapter: FacetedEngineAdapter | undefined): Compactable | undefined {
   return hasMethod(adapter, 'compact') ? adapter : undefined;
+}
+
+export function asCommandCatalogAware(adapter: FacetedEngineAdapter | undefined): CommandCatalogAware | undefined {
+  return hasAnyMember(adapter, ['command', 'commandsReady']) ? adapter : undefined;
 }
 
 export function asSkillPromptable(adapter: FacetedEngineAdapter | undefined): SkillPromptable | undefined {
@@ -388,6 +416,10 @@ export function asSteerCancellable(adapter: FacetedEngineAdapter | undefined): S
   return hasMethod(adapter, 'cancelSteer') ? adapter : undefined;
 }
 
+export function asDocumentCapable(adapter: FacetedEngineAdapter | undefined): DocumentCapable | undefined {
+  return hasAnyMember(adapter, ['nativeDocumentExtensions', 'modelDocumentExtensions']) ? adapter : undefined;
+}
+
 export function asGoalable(adapter: FacetedEngineAdapter | undefined): Goalable | undefined {
   return hasMethod(adapter, 'setGoal') ? adapter : undefined;
 }
@@ -400,8 +432,16 @@ export function asTowerable(adapter: FacetedEngineAdapter | undefined): Towerabl
   return hasMethod(adapter, 'setTower') ? adapter : undefined;
 }
 
+export function asTelemetryReadable(adapter: FacetedEngineAdapter | undefined): TelemetryReadable | undefined {
+  return hasAnyMethod(adapter, ['snapshotInFlightUsage', 'takeBackgroundUsage']) ? adapter : undefined;
+}
+
 export function asContextWindowAware(adapter: FacetedEngineAdapter | undefined): ContextWindowAware | undefined {
   return hasMethod(adapter, 'setContextWindow') ? adapter : undefined;
+}
+
+export function asSubagentInspectable(adapter: FacetedEngineAdapter | undefined): SubagentInspectable | undefined {
+  return hasAnyMethod(adapter, ['cancelSubagent', 'readSubagentTranscript', 'listSubagents']) ? adapter : undefined;
 }
 
 export function asNativeInjectable(adapter: FacetedEngineAdapter | undefined): NativeInjectable | undefined {

@@ -7,7 +7,7 @@
  *
  * 收在叶子件：`SessionManager` 已接近体量上限（arch-budget 棘轮，契约 452）。
  */
-import type { Continuable, EngineAdapter } from './EngineAdapter';
+import { asContinuable, type Continuable, type EngineAdapter } from './EngineAdapter';
 
 export interface NativeContinueDeps {
   /** 已归档只读（`SessionMeta.archived` 是可缺省字段，故这里也接受 undefined）。 */
@@ -26,9 +26,9 @@ export async function requestNativeContinue(deps: NativeContinueDeps): Promise<b
   if (deps.status === 'running' || deps.status === 'awaiting') return false;
   try {
     await deps.ensureRuntime();
-    const adapter = deps.adapter();
-    if (typeof adapter?.continueTurn !== 'function') return false;
-    return await adapter.continueTurn();
+    const continuable = asContinuable(deps.adapter());
+    if (!continuable) return false;
+    return await continuable.continueTurn();
   } catch (err) {
     deps.onError(err);
     return false;

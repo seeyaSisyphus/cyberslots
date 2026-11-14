@@ -1,10 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { ToolCardController } from '../lifecycle/toolCardController';
 import type { OpencodeSseEvent } from './OpencodeEventHub';
 import { OpencodeSubagents, type OpencodeSubagentsHost } from './opencodeSubagents';
 
 function createHarness() {
   const events: EngineEvent[] = [];
+  const toolCards = new ToolCardController({
+    emit: (ev) => events.push(ev),
+    cleanTitle: 'never',
+    settledGuard: true,
+  });
   const toolSingles: Array<{ turnId: number; toolCallId: string; status: string; text?: string }> = [];
   const bgRegistered: Array<{ id: string; title?: string }> = [];
   const bgSettled: Array<{ key: string; title?: string }> = [];
@@ -34,6 +40,7 @@ function createHarness() {
         childUnsubs.push(childId);
       };
     },
+    toolCards,
     emit: (e) => events.push(e),
     emitToolSingle: (f) => toolSingles.push({ turnId: f.turnId, toolCallId: f.toolCallId, status: f.status, text: f.content?.text }),
     registerBg: (id, opts) => bgRegistered.push({ id, title: opts.title }),
@@ -46,7 +53,6 @@ function createHarness() {
     },
     onChildPermissionAsked: (sid, d) => permissionsForwarded.push({ sid, id: String(d.id ?? '') }),
     onChildFormEvent: (sid, type) => formsForwarded.push({ sid, type }),
-    toolCardOpts: { cleanTitle: 'never' },
   };
 
   return {

@@ -14,7 +14,8 @@ import { log } from '../../log/logger';
 import { canonicalPathKey } from '../../util/pathIdentity';
 import { compatAudit } from '../compatAudit';
 import type { EngineEventSink } from '../EngineAdapter';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import type { ToolCardController } from '../lifecycle/toolCardController';
+import { buildToolContent } from '../toolCard';
 import {
   type ClaudeSubagentCard,
   effectiveClaudeMode,
@@ -33,6 +34,7 @@ import {
 
 export interface ClaudeAgentInitHost {
   readonly emit: EngineEventSink;
+  readonly toolCards: ToolCardController;
   hasChild: () => boolean;
   send: (obj: Record<string, unknown>) => boolean;
   getCwd: () => string;
@@ -165,12 +167,12 @@ export class ClaudeAgentInit {
     compatAudit.record('claude', 'model-drift', detail, { slug: card.agentType, intent, expected, actual: card.model });
     const meta = toSubagentMeta(card);
     if (!meta) return;
-    const frame = buildToolCard({
+    this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId: toolUseId,
+      mode: 'patch',
       content: buildToolContent({ subagent: meta }),
     });
-    if (frame) this.host.emit(frame);
   }
 
   /** 该 agentType 对应的本应用配置模型（先按角色 slug 直查，再按同名接管反查来源角色）。 */

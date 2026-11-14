@@ -1,6 +1,0 @@
-{
-  "version": 1,
-  "updatedAt": "2026-11-13",
-  "reason": "ClaudeAdapter adopted ToolCardController and QuestionFlowController (Wave 2c): 14 terminal bypasses removed, all engines now at 0",
-  "files": {}
-}

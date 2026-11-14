@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { ToolCardController } from '../lifecycle/toolCardController';
 import { CodexSubagents, type CodexBgEmitPayload, type CodexSubagentsHost } from './codexSubagents';
 
 function createHost(): {
@@ -9,14 +10,20 @@ function createHost(): {
 } {
   const events: EngineEvent[] = [];
   const bgStatuses: CodexBgEmitPayload[] = [];
+  const toolCards = new ToolCardController({
+    emit: (ev) => events.push(ev),
+    getCwd: () => '/repo',
+    cleanTitle: 'execute-only',
+  });
   const host: CodexSubagentsHost = {
     emit: (ev) => events.push(ev),
+    toolCards,
     emitBackgroundStatus: (status) => bgStatuses.push(status),
     emitTaskCardOpen: (card) =>
-      events.push({
-        type: 'tool.upsert',
+      toolCards.emitOpen({
         turnId: card.turnId,
         toolCallId: card.toolCallId,
+        mode: 'patch',
         title: card.title,
         toolName: 'subagent',
         toolKind: 'task',

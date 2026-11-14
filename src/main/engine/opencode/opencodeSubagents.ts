@@ -8,9 +8,10 @@
 
 import type { ToolCallContent, ToolCallStatus } from '@shared/types';
 import type { EngineEventSink } from '../EngineAdapter';
+import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { ThinkSplitter } from '../thinkSplitter';
-import { buildToolCard, buildToolContent, type ToolCardOpts } from '../toolCard';
+import { buildToolContent } from '../toolCard';
 import { addBreakdown, bucketsToBreakdown, type UsageBreakdown } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -51,6 +52,7 @@ export interface OpencodeSubagentsHost {
   getTurnStartedAt: () => number;
   isDisposed: () => boolean;
   subscribeHub: OpencodeEventHub['subscribe'];
+  toolCards: ToolCardController;
   emit: EngineEventSink;
   emitToolSingle: (frame: {
     turnId: number;
@@ -69,7 +71,6 @@ export interface OpencodeSubagentsHost {
   markStepUsage: () => void;
   onChildPermissionAsked: (childSessionId: string, d: Json) => void;
   onChildFormEvent: (childSessionId: string, type: 'form.created' | 'form.replied' | 'form.cancelled', d: Json) => void;
-  toolCardOpts: ToolCardOpts;
 }
 
 export class OpencodeSubagents {
@@ -280,26 +281,23 @@ export class OpencodeSubagents {
     const childId = this.childIdFor(callId);
     this.host.registerBg(callId, { title: desc });
     this.bgTaskCards.set(callId, { desc, childId, turnId, settled: false });
-    const receipt = buildToolCard(
-      {
-        turnId,
-        toolCallId: callId,
-        title: desc?.trim() || name,
-        toolName: name,
-        toolKind: 'task',
-        status: 'in_progress',
-        content: {
-          ...(content ?? {}),
-          receipt: true,
-          background: true,
-          text: desc
-            ? L(`已在后台运行，完成后自动汇报 — ${desc}`, `Running in background; will report back when done — ${desc}`)
-            : L('已在后台运行，完成后自动汇报', 'Running in background; will report back when done'),
-        },
+    this.host.toolCards.emitOpen({
+      turnId,
+      toolCallId: callId,
+      mode: 'patch',
+      title: desc?.trim() || name,
+      toolName: name,
+      toolKind: 'task',
+      status: 'in_progress',
+      content: {
+        ...(content ?? {}),
+        receipt: true,
+        background: true,
+        text: desc
+          ? L(`已在后台运行，完成后自动汇报 — ${desc}`, `Running in background; will report back when done — ${desc}`)
+          : L('已在后台运行，完成后自动汇报', 'Running in background; will report back when done'),
       },
-      this.host.toolCardOpts,
-    );
-    if (receipt) this.host.emit(receipt);
+    });
     return true;
   }
 
@@ -332,19 +330,16 @@ export class OpencodeSubagents {
       text: resultText || output,
       ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
     };
-    const card = buildToolCard(
-      {
-        turnId: bgMeta?.turnId ?? turnId,
-        toolCallId: callId,
-        title: bgMeta?.desc?.trim() || fallbackTitle || name,
-        toolKind: 'task',
-        toolName: name,
-        status: st,
-        content,
-      },
-      this.host.toolCardOpts,
-    );
-    if (card) this.host.emit(card);
+    this.host.toolCards.emitUpsert({
+      turnId: bgMeta?.turnId ?? turnId,
+      toolCallId: callId,
+      mode: 'patch',
+      title: bgMeta?.desc?.trim() || fallbackTitle || name,
+      toolKind: 'task',
+      toolName: name,
+      status: st,
+      content,
+    });
     if (childId && !bgMeta) {
       for (const [cid, view] of this.childSessions) {
         if (view.toolCallId === callId || cid === childId) this.releaseChild(cid);
@@ -399,15 +394,12 @@ export class OpencodeSubagents {
     if (!this.openedChildCards.has(toolCallId) && !this.bgTaskCards.has(toolCallId)) return;
     const meta = this.subagentMetaFor(toolCallId, childId);
     if (!Object.keys(meta).length) return;
-    const card = buildToolCard(
-      {
-        turnId: this.bgTaskCards.get(toolCallId)?.turnId ?? this.childCardTurn.get(toolCallId) ?? this.host.getTurnId(),
-        toolCallId,
-        content: buildToolContent({ subagent: meta }),
-      },
-      this.host.toolCardOpts,
-    );
-    if (card) this.host.emit(card);
+    this.host.toolCards.emitOpen({
+      turnId: this.bgTaskCards.get(toolCallId)?.turnId ?? this.childCardTurn.get(toolCallId) ?? this.host.getTurnId(),
+      toolCallId,
+      mode: 'patch',
+      content: buildToolContent({ subagent: meta }),
+    });
   }
 
   /** 构造子代理卡 `content.subagent` 元数据（模型 + 自耗总 tokens）。 */
@@ -536,10 +528,11 @@ export class OpencodeSubagents {
   }
 
   private emitChildProgress(toolCallId: string, frame: SubagentProgressFrame): void {
-    const updated = buildToolCard(
-      { turnId: this.host.getTurnId(), toolCallId, content: buildToolContent({ progress: frame }) },
-      this.host.toolCardOpts,
-    );
-    if (updated) this.host.emit(updated);
+    this.host.toolCards.emitOpen({
+      turnId: this.host.getTurnId(),
+      toolCallId,
+      mode: 'patch',
+      content: buildToolContent({ progress: frame }),
+    });
   }
 }

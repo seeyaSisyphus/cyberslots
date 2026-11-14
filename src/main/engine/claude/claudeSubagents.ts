@@ -12,7 +12,7 @@ import { BackgroundLedger, type BackgroundStatusSnapshot } from '../backgroundLe
 import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolContent } from '../toolCard';
 import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
 import {
   AGENT_SETTLE_FALLBACK_MS,
@@ -403,9 +403,10 @@ export class ClaudeSubagents {
   private emitSubagentFrame(taskToolUseId: string, frame: SubagentProgressFrame): void {
     const card = this.subagentCards.get(taskToolUseId);
     if (!card) return;
-    const built = buildToolCard({
+    this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId: taskToolUseId,
+      mode: 'patch',
       content: buildToolContent({
         progress: frame.transcript
           ? frame
@@ -413,7 +414,6 @@ export class ClaudeSubagents {
         subagent: frame.transcript ? undefined : toSubagentMeta(card),
       }),
     });
-    if (built) this.host.emit(built);
   }
 
   startOutputPolling(toolUseId: string, path: string): void {

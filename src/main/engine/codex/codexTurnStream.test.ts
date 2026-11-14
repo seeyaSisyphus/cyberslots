@@ -21,6 +21,7 @@ function createFixture() {
   });
   const subagents = new CodexSubagents({
     emit: (ev) => events.push(ev),
+    toolCards,
     emitBackgroundStatus: (s) => events.push({ type: 'background.status', ...s }),
     emitTaskCardOpen: () => undefined,
     captureTaskPrompt: () => undefined,

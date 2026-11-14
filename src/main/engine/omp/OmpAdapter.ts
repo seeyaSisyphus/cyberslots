@@ -29,7 +29,19 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type {
+  CancelableEngineRetry,
+  CommandCatalogAware,
+  Compactable,
+  ContextWindowAware,
+  EngineAdapter,
+  EngineEventSink,
+  Goalable,
+  InFlightUsageSnapshot,
+  Steerable,
+  SubagentInspectable,
+  TelemetryReadable,
+} from '../EngineAdapter';
 import { CanonicalLifecycleKernel } from '../ir';
 import { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
@@ -84,7 +96,18 @@ export {
 } from './ompWire';
 export { validateModelBeforeSpawn } from './ompRuntimeSync';
 
-export class OmpAdapter implements EngineAdapter {
+export class OmpAdapter
+  implements
+    EngineAdapter,
+    CancelableEngineRetry,
+    Compactable,
+    CommandCatalogAware,
+    Steerable,
+    Goalable,
+    TelemetryReadable,
+    ContextWindowAware,
+    SubagentInspectable
+{
   private transport: OmpTransport | undefined;
   private engineSessionId = '';
   private disposed = false;
@@ -152,10 +175,8 @@ export class OmpAdapter implements EngineAdapter {
       () => this.onTurnWatchdogKill(),
     );
     this.compactCards = new OmpCompactCards({
-      emit: kernelEmit,
       ingest: (frame) => this.kernel.ingest(frame),
       turnId: () => (this.activeTurn ? this.activeTurn.id : this.ensureTurn(false)),
-      cardOpts: () => ({ cwd: this.opts.cwd, settled: this.settledTools }),
       windows: () => ({
         engine: this.runtimeSync.engineContextWindow,
         fallback: this.runtimeSync.fallbackContextWindow,

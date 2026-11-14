@@ -1,31 +1,41 @@
 import { capabilityOf } from '@shared/engineCapabilities';
 import type {
+  AppSettings,
   ChatSelection,
   EngineEvent,
+  EngineId,
   GoalControlAction,
   GoalInfo,
   PromptDeliveryResult,
   SessionMeta,
+  SessionWorktree,
   UnifiedMessage,
   WebDebugCard,
 } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { goalHasPendingWork } from '../../quitGuard';
-import type { SettingsStore } from '../../config/settings';
 import { isNativeSlashText, planPromptDispatch, routeSlashPrompt, skillReadInstruction } from '../../slash/slashService';
 import { throwIfAborted } from '../../util/async';
-import { mapRootToWorktree, sharesWorktree } from '../../worktree/WorktreeService';
 import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
 import { inlineImageMime } from '../attachments';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from '../automatedPromptGuard';
 import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
-import { documentFailureCache } from '../documentFailureCache';
 import { resolveNativeDocumentExtensions } from '../documentPolicy';
 import { documentExtension, enrichTextWithDocuments } from '../documents';
-import type { SteerCancelResult } from '../EngineAdapter';
-import { ENGINE_REGISTRY } from '../engineRegistry';
+import {
+  asCommandCatalogAware,
+  asDocumentCapable,
+  asGoalable,
+  asSkillPromptable,
+  asSteerCancellable,
+  asSteerable,
+  asSubagentInspectable,
+  asSwarmable,
+  asTowerable,
+  type SteerCancelResult,
+} from '../EngineAdapter';
 import { prepareHandoverDocuments } from '../handoverDocuments';
 import { estimateSeedTokens } from '../historySeed';
 import type { RetryRecord } from '../lifecycle/retryChain';
@@ -41,12 +51,12 @@ import { awaitFirstCommandCatalog, type EngineHandoverReceipt, type LiveSession 
 
 export interface PromptHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: SettingsStore;
-  readonly messageStore: MessageStore;
-  readonly changes: ChangeTracker;
-  readonly agyRecovery: AntigravityRecovery;
-  readonly turnClock: TurnClock;
-  readonly steerEcho: SteerEchoTracker;
+  readonly settings: { get: () => Pick<AppSettings, 'documentAttachments'> };
+  readonly messageStore: Pick<MessageStore, 'remove'>;
+  readonly changes: Pick<ChangeTracker, 'dropMark' | 'markPrompt'>;
+  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'>;
+  readonly turnClock: Pick<TurnClock, 'elapsed' | 'stamp' | 'clear'>;
+  readonly steerEcho: Pick<SteerEchoTracker, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
@@ -67,6 +77,17 @@ export interface PromptHost {
   readonly goalDispatchInFlight: Set<string>;
   readonly goalStatus: Map<string, GoalInfo['status']>;
   readonly markPromptTimeoutMs: number;
+  readonly documentFailureCache: {
+    rememberFromError: (
+      engine: EngineId,
+      model: string,
+      attachments: string[] | undefined,
+      err: unknown,
+    ) => void;
+  };
+  sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
+  mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
+  hasNativeAccountRecovery: (engine: EngineId) => boolean;
   getBrowserTools: () => BrowserToolProvider | undefined;
   getComputerTools: () => ComputerToolProvider | undefined;
   require: (sessionId: string) => LiveSession;
@@ -107,7 +128,7 @@ export class SessionPromptCoordinator {
     const wt = this.host.sessions.get(sessionId)?.meta.worktree;
     if (!wt) return false;
     for (const x of this.host.sessions.values()) {
-      if (x.meta.id !== sessionId && this.host.worktreeOpsBusy.has(x.meta.id) && sharesWorktree(x.meta.worktree, wt)) return true;
+      if (x.meta.id !== sessionId && this.host.worktreeOpsBusy.has(x.meta.id) && this.host.sharesWorktree(x.meta.worktree, wt)) return true;
     }
     return false;
   }
@@ -153,13 +174,14 @@ export class SessionPromptCoordinator {
     nativeExtensions: Set<string>;
     forcedExtractExtensions: Set<string>;
   } {
-    const engineNative = s.adapter?.nativeDocumentExtensions;
+    const docs = asDocumentCapable(s.adapter);
+    const engineNative = docs?.nativeDocumentExtensions;
     if (!engineNative?.size) return { nativeExtensions: new Set(), forcedExtractExtensions: new Set() };
     const nativeExtensions = resolveNativeDocumentExtensions({
       engine: s.meta.engine,
       modelId: s.meta.modelId || '',
       engineNativeExtensions: engineNative,
-      modelDocumentExtensions: s.adapter?.modelDocumentExtensions?.(),
+      modelDocumentExtensions: docs?.modelDocumentExtensions?.(),
       settings: this.host.settings.get().documentAttachments,
     });
     const forcedExtractExtensions = new Set([...engineNative].filter((ext) => !nativeExtensions.has(ext)));
@@ -454,7 +476,7 @@ export class SessionPromptCoordinator {
     const nativeSlash = isNativeSlashText(s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands);
     const wt = s.meta.worktree;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
-    const mapped = wt?.entries?.length ? roots.map((r) => mapRootToWorktree(wt, r)) : roots;
+    const mapped = wt?.entries?.length ? roots.map((r) => this.host.mapRootToWorktree(wt, r)) : roots;
     const facts = nativeSlash ? undefined : workspaceFactsText(s.meta, mapped, s.meta.contextSeed);
     const expandForFacts = !!s.meta.contextSeed || !!facts;
     const routePromise = text.startsWith('/')
@@ -532,7 +554,8 @@ export class SessionPromptCoordinator {
     if (route) {
       if (route.type === 'command') {
         await runtime;
-        if (s.adapter?.command) {
+        const cmdAware = asCommandCatalogAware(s.adapter);
+        if (cmdAware?.command) {
           appendUser();
           await this.abortable(signal, marking ?? Promise.resolve());
           throwIfAborted(signal);
@@ -540,7 +563,7 @@ export class SessionPromptCoordinator {
           throwIfAborted(signal);
           this.guardAutomatedPrompt(s, origin);
           markDispatched();
-          await s.adapter.command(
+          await cmdAware.command(
             route.name,
             prepared?.text ?? route.args,
             prepared ? prepared.attachments : attachments,
@@ -553,7 +576,8 @@ export class SessionPromptCoordinator {
         }
       }
       if (route.type === 'skill') {
-        if (s.adapter?.promptSkill) {
+        const skillPromptable = asSkillPromptable(s.adapter);
+        if (skillPromptable) {
           await runtime;
           appendUser();
           await this.abortable(signal, marking ?? Promise.resolve());
@@ -562,7 +586,7 @@ export class SessionPromptCoordinator {
           throwIfAborted(signal);
           this.guardAutomatedPrompt(s, origin);
           markDispatched();
-          await s.adapter.promptSkill(route.name, route.path, prepared?.text ?? route.args ?? '');
+          await skillPromptable.promptSkill(route.name, route.path, prepared?.text ?? route.args ?? '');
           this.host.touch(s.meta);
           return;
         }
@@ -615,7 +639,7 @@ export class SessionPromptCoordinator {
       log.info('session', 'prompt turn completed', { sessionId, ms: Date.now() - promptStart });
     } catch (err) {
       if (engineAttachments?.length) {
-        documentFailureCache.rememberFromError(
+        this.host.documentFailureCache.rememberFromError(
           s.meta.engine,
           s.meta.modelId || 'engine-default',
           engineAttachments,
@@ -635,8 +659,8 @@ export class SessionPromptCoordinator {
     subagentIds: string[],
   ): Promise<{ cancelled: number; noop: number; failed: number }> {
     const s = this.host.require(sessionId);
-    const adapter = s.adapter;
-    if (!adapter?.cancelSubagent) {
+    const subInspectable = asSubagentInspectable(s.adapter);
+    if (!subInspectable?.cancelSubagent) {
       throw new Error(L('该引擎不支持单独取消子代理', 'This engine does not support cancelling a subagent'));
     }
     const ids = [...new Set(subagentIds.filter((id) => typeof id === 'string' && id.length > 0))];
@@ -645,7 +669,7 @@ export class SessionPromptCoordinator {
     let failed = 0;
     for (const id of ids) {
       try {
-        if (await adapter.cancelSubagent(id)) cancelled += 1;
+        if (await subInspectable.cancelSubagent(id)) cancelled += 1;
         else noop += 1;
       } catch (err) {
         failed += 1;
@@ -660,14 +684,15 @@ export class SessionPromptCoordinator {
     log.info('session', 'turn cancel requested', { sessionId });
     const s = this.host.require(sessionId);
     this.host.cancelTurnRetry(sessionId, 'user-cancel');
-    if (ENGINE_REGISTRY[s.meta.engine].hasNativeAccountRecovery) await this.host.agyRecovery.cancel(sessionId);
+    if (this.host.hasNativeAccountRecovery(s.meta.engine)) await this.host.agyRecovery.cancel(sessionId);
     let goalPauseFailed = false;
     const pendingAborted = this.abortPendingDispatches(sessionId);
     const activeTurn = s.meta.status === 'running' || s.meta.status === 'awaiting';
     const goalCommandInFlight = !pendingAborted && this.host.goalDispatchInFlight.has(sessionId);
-    if ((activeTurn || goalCommandInFlight) && this.host.goalStatus.get(sessionId) === 'active' && s.adapter?.controlGoal) {
+    const goalable = asGoalable(s.adapter);
+    if ((activeTurn || goalCommandInFlight) && this.host.goalStatus.get(sessionId) === 'active' && goalable?.controlGoal) {
       let pauseRejected = false;
-      const pause = s.adapter.controlGoal('pause').catch((err) => {
+      const pause = goalable.controlGoal('pause').catch((err) => {
         pauseRejected = true;
         log.warn('session', 'goal pause on cancel failed', { sessionId, error: String(err) });
       });
@@ -733,14 +758,15 @@ export class SessionPromptCoordinator {
     const s = this.host.require(sessionId);
     const adapter = s.adapter;
     if (!adapter) return 'unknown';
-    if (!adapter.cancelSteer) return 'unsupported';
+    const steerCancellable = asSteerCancellable(adapter);
+    if (!steerCancellable) return 'unsupported';
     let result: SteerCancelResult;
     const inFlightKey = this.steerCancelKey(sessionId, messageId);
     const marker = this.host.steerCancelInFlight.get(inFlightKey) ?? { forwarded: false, refs: 0 };
     marker.refs += 1;
     this.host.steerCancelInFlight.set(inFlightKey, marker);
     try {
-      result = await adapter.cancelSteer(messageId);
+      result = await steerCancellable.cancelSteer(messageId);
     } catch (err) {
       log.warn('session', 'cancelSteer failed', { sessionId, messageId }, err);
       return 'unknown';
@@ -766,8 +792,9 @@ export class SessionPromptCoordinator {
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
-    if (!s.adapter?.steer) return false;
-    const confirmable = !!s.adapter.steerConfirmable && !!messageId;
+    const steerable = asSteerable(s.adapter);
+    if (!steerable) return false;
+    const confirmable = !!steerable.steerConfirmable && !!messageId;
     const echoText = displayText ?? text;
     let sendText = text;
     let sendAttachments = attachments;
@@ -791,7 +818,7 @@ export class SessionPromptCoordinator {
       }
       throwIfAborted(signal);
       markDispatched();
-      ok = await s.adapter.steer(sendText, sendAttachments, messageId);
+      ok = await steerable.steer(sendText, sendAttachments, messageId);
     } finally {
       if (!ok && messageId) {
         await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
@@ -859,7 +886,8 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     await this.abortable(signal, this.host.ensureRuntime(s));
     throwIfAborted(signal);
-    if (!s.adapter?.setGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
+    const goalable = asGoalable(s.adapter);
+    if (!goalable) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
     this.host.agyRecovery.noteGoal(sessionId, objective, attachments);
     if (userMessageId) {
       this.host.appendUserMessageFromPrompt(sessionId, { userMessageId, text: objective, attachments, sentAsGoal: true });
@@ -888,7 +916,7 @@ export class SessionPromptCoordinator {
       }
       throwIfAborted(signal);
       markDispatched();
-      await s.adapter.setGoal(text);
+      await goalable.setGoal(text);
     } catch (err) {
       if (userMessageId) this.host.messageStore.remove(sessionId, userMessageId);
       throw err;
@@ -898,23 +926,26 @@ export class SessionPromptCoordinator {
   async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {
     const s = this.host.require(sessionId);
     await this.host.ensureRuntime(s);
-    if (!s.adapter?.controlGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
-    await s.adapter.controlGoal(action);
+    const goalable = asGoalable(s.adapter);
+    if (!goalable?.controlGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
+    await goalable.controlGoal(action);
   }
 
   async setSwarm(sessionId: string, active: boolean): Promise<void> {
     const s = this.host.require(sessionId);
     await this.host.ensureRuntime(s);
-    if (!s.adapter?.setSwarm) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Swarm`, `Engine ${s.meta.engine} does not support native Swarm`));
-    await s.adapter.setSwarm(active);
+    const swarmable = asSwarmable(s.adapter);
+    if (!swarmable) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Swarm`, `Engine ${s.meta.engine} does not support native Swarm`));
+    await swarmable.setSwarm(active);
   }
 
   async setTower(sessionId: string, active: boolean, base?: string): Promise<void> {
     const s = this.host.require(sessionId);
     await this.host.ensureRuntime(s);
-    if (!s.adapter?.setTower) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生塔模式`, `Engine ${s.meta.engine} does not support native tower mode`));
+    const towerable = asTowerable(s.adapter);
+    if (!towerable) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生塔模式`, `Engine ${s.meta.engine} does not support native tower mode`));
     if (active) await assertTowerBaseSafe(s.meta.cwd, base);
-    await s.adapter.setTower(active, base);
+    await towerable.setTower(active, base);
     void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
   }
 

@@ -138,7 +138,7 @@ describe('ClaudeAdapter · active_goal 权威状态', () => {
   it('本端 clear：本地同步发 null；引擎随后的 null 不重复发，也不误报「已达成」', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleLine(activeGoal({ condition: '目标A', iterations: 1 }));
-    const p = adapter.controlGoal('clear');
+    const p = adapter.controlGoal!('clear');
     // 本地清除不等引擎回执：GoalBar 立刻消失（此刻已广播 null）。
     expect(goalUpdates(events).at(-1)?.goal).toBeNull();
     const afterLocalClear = goalUpdates(events).length;
@@ -221,7 +221,7 @@ describe('ClaudeAdapter · active_goal 权威状态', () => {
   it('新 goal 覆盖旧 goal：pause 标记随新目标复位', () => {
     const { adapter, as } = makeAdapter();
     as.handleLine(activeGoal({ condition: '旧目标', iterations: 1 }));
-    void adapter.controlGoal('pause');
+    void adapter.controlGoal!('pause');
     expect(as.goal?.status).toBe('paused');
 
     as.handleLine(activeGoal({ condition: '新目标', iterations: 0 }));
@@ -247,7 +247,7 @@ describe('ClaudeAdapter · active_goal 权威状态', () => {
   it('★ 暂停期间引擎续跑帧：状态保持 paused，计时基线不重启（暂停时长不计入）', async () => {
     const { adapter, as } = makeAdapter();
     as.handleLine(activeGoal({ condition: '目标A', iterations: 1 }));
-    await adapter.controlGoal('pause');
+    await adapter.controlGoal!('pause');
     expect(as.goalResumedAt).toBe(0);
 
     as.handleLine(activeGoal({ condition: '目标A', iterations: 2 }));
@@ -297,7 +297,7 @@ describe('ClaudeAdapter · active_goal 权威状态', () => {
   it('★ 暂停第 3 次续跑升级 clear（真实路径）：记录目标，同目标残响被拦，新目标接管', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleLine(activeGoal({ condition: '旧目标', iterations: 1 }));
-    await adapter.controlGoal('pause');
+    await adapter.controlGoal!('pause');
     as.goalInterruptCount = 2;
     as.handleGoalContinuationInit(); // 第 3 次 → 升级 clear
 
@@ -320,7 +320,7 @@ describe('ClaudeAdapter · active_goal 权威状态', () => {
     const { adapter, as, frames } = makeAdapter();
     as.turnId = 2;
     as.handleLine(activeGoal({ condition: '目标A', iterations: 1 }));
-    await adapter.controlGoal('pause');
+    await adapter.controlGoal!('pause');
     expect(as.goal?.status).toBe('paused');
 
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 'sess-1' }));
@@ -334,7 +334,7 @@ describe('ClaudeAdapter · active_goal 权威状态', () => {
     const { adapter, as, events } = makeAdapter();
     as.sendInternalCommand = async () => {};
     as.handleLine(activeGoal({ condition: '目标A', iterations: 1 }));
-    await adapter.controlGoal('clear');
+    await adapter.controlGoal!('clear');
     expect(as.goal).toBeNull();
 
     const before = goalUpdates(events).length;
@@ -355,7 +355,7 @@ describe('ClaudeAdapter · active_goal 权威状态', () => {
     const { adapter, as } = makeAdapter();
     as.handleLine(activeGoal({ condition: '目标A', iterations: 7, last_reason: '上次失败' }));
     as.sendInternalCommand = async () => {};
-    const p = adapter.setGoal('目标A');
+    const p = adapter.setGoal!('目标A');
     // 等 setGoal 走完 stdin 互斥与 /goal 下发、进入等待认领（确定性微任务屏障，
     // 不用墙钟计时）：否则 init 先到，goalCommandPending 还没置位。
     for (let i = 0; i < 10 && !as.goalCommandPending; i += 1) await Promise.resolve();
@@ -567,7 +567,7 @@ describe('ClaudeAdapter · request_user_dialog（ProposeGoal 的真实审批通�
     const { adapter, as, events } = makeAdapter();
     as.sendInternalCommand = async () => {};
     as.handleLine(activeGoal({ condition: '目标A', iterations: 1 }));
-    await adapter.controlGoal('clear');
+    await adapter.controlGoal!('clear');
     expect(as.clearedGoalObjective).toBe('目标A');
 
     as.handleLine(dialog({ condition: '目标A' }));

@@ -1,4 +1,3 @@
-import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -9,6 +8,7 @@ import type {
   SessionWorktree,
   UnifiedMessage,
   WorkspaceInfo,
+  WorktreeEntry,
 } from '@shared/types';
 import type {
   SessionWorkspaceUpdateRequest,
@@ -33,9 +33,8 @@ import type { SessionPolicy } from '@shared/sessionPolicy';
 import { resolveWorkspaceName } from '@shared/workspaceName';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
-import { notifyWithSession } from '../../notify';
-import { trustService } from '../../trust/trustService';
+import type { NotifyOptions } from '../../notify';
+import type { TrustService } from '../../trust/trustService';
 import {
   canonicalWorkspaceFolders,
   canonicalWorkspaceRoot,
@@ -44,14 +43,7 @@ import {
   workspaceDisplayName,
   workspacePathKey,
 } from '../../workspace/workspacePaths';
-import {
-  mapRootToWorktree,
-  mapWorktreeToRoot,
-  sharesWorktree,
-  uniqueWorktreeEntries,
-  WorktreeError,
-  worktreeService,
-} from '../../worktree/WorktreeService';
+import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
 import { resolveCompactedHistory } from '../compactionHistory';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import type { MessageStore } from '../messageStore';
@@ -67,8 +59,8 @@ import type { LiveSession } from './sessionTypes';
 
 export interface WorktreeHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: SettingsStore;
-  readonly messageStore: MessageStore;
+  readonly settings: { get: () => AppSettings; set: (patch: Partial<AppSettings>) => AppSettings };
+  readonly messageStore: Pick<MessageStore, 'stamp'>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly rehomeTrimCache: Map<string, { signature: string; value: boolean }>;
@@ -94,6 +86,38 @@ export interface WorktreeHost {
   forward: (sessionId: string, event: EngineEvent) => void;
   persistMetas: () => void;
   appendSystemNote: (sessionId: string, note: UnifiedMessage) => Promise<void>;
+  readonly userDataDir: string;
+  readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'>;
+  readonly worktree: Pick<
+    typeof worktreeService,
+    | 'stashResidues'
+    | 'findOrphanedCheckouts'
+    | 'create'
+    | 'precheckDelete'
+    | 'currentBranch'
+    | 'mergePrecheck'
+    | 'pendingSummary'
+    | 'manageScanCheckouts'
+    | 'manageScanBranches'
+    | 'manageRemoveCheckout'
+    | 'manageDeleteBranch'
+    | 'quickCommit'
+    | 'ensureAlive'
+    | 'mergeApply'
+    | 'mergeAbort'
+    | 'mergeFinalizeEntry'
+    | 'mergeCleanupEntry'
+    | 'carryChanges'
+    | 'cleanup'
+    | 'markOwnership'
+  >;
+  notify: (opts: NotifyOptions) => void;
+  mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
+  mapWorktreeToRoot: (wt: SessionWorktree, root: string) => string;
+  sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
+  uniqueWorktreeEntries: (wt: SessionWorktree) => ReadonlyArray<WorktreeEntry>;
+  isWorktreeError: (err: unknown) => err is WorktreeError;
+  createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
 }
 
 /** 工作区实体、多根计算、隔离 worktree 合流/迁移与启动扫描协调器。 */
@@ -104,7 +128,7 @@ export class SessionWorktreeCoordinator {
     const settings = this.host.settings.get();
     const workspaces = settings.workspaces ?? [];
     if (workspaces.length === 0) return;
-    const wtRoot = workspacePathKey(join(app.getPath('userData'), 'worktrees')) + '/';
+    const wtRoot = workspacePathKey(join(this.host.userDataDir, 'worktrees')) + '/';
     const kept = workspaces.filter(
       (w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)),
     );
@@ -118,11 +142,11 @@ export class SessionWorktreeCoordinator {
   async sweepStashResidues(): Promise<void> {
     const roots = [...this.host.sessions.values()]
       .flatMap((s) =>
-        s.meta.worktree ? uniqueWorktreeEntries(s.meta.worktree).map((e) => e.repoRoot) : [],
+        s.meta.worktree ? this.host.uniqueWorktreeEntries(s.meta.worktree).map((e) => e.repoRoot) : [],
       )
       .filter((r): r is string => !!r);
     if (roots.length === 0) return;
-    const residues = await worktreeService.stashResidues(roots).catch((err) => {
+    const residues = await this.host.worktree.stashResidues(roots).catch((err) => {
       log.warn('worktree', 'stash residue scan failed', undefined, err instanceof Error ? err : undefined);
       return null;
     });
@@ -137,7 +161,7 @@ export class SessionWorktreeCoordinator {
     );
     const residueRoots = new Set(residues.map((r) => r.repoRoot));
     const host = [...this.host.sessions.values()].find(
-      (s) => s.meta.worktree && uniqueWorktreeEntries(s.meta.worktree).some((e) => residueRoots.has(e.repoRoot)),
+      (s) => s.meta.worktree && this.host.uniqueWorktreeEntries(s.meta.worktree).some((e) => residueRoots.has(e.repoRoot)),
     );
     if (host) {
       await this.host
@@ -150,7 +174,7 @@ export class SessionWorktreeCoordinator {
         })
         .catch(() => undefined);
     }
-    notifyWithSession({
+    this.host.notify({
       kind: 'error',
       title: L('未提交改动残留', 'Leftover uncommitted changes'),
       body: text,
@@ -164,9 +188,9 @@ export class SessionWorktreeCoordinator {
 
   async sweepOrphanedCheckouts(): Promise<void> {
     const referenced = [...this.host.sessions.values()].flatMap((s) =>
-      s.meta.worktree ? uniqueWorktreeEntries(s.meta.worktree).map((e) => e.path) : [],
+      s.meta.worktree ? this.host.uniqueWorktreeEntries(s.meta.worktree).map((e) => e.path) : [],
     );
-    const orphans = await worktreeService.findOrphanedCheckouts(referenced).catch((err) => {
+    const orphans = await this.host.worktree.findOrphanedCheckouts(referenced).catch((err) => {
       log.warn('worktree', 'orphan checkout sweep failed', undefined, err instanceof Error ? err : undefined);
       return null;
     });
@@ -182,7 +206,7 @@ export class SessionWorktreeCoordinator {
       `检测到 ${orphans.length} 个已失联会话遗留的隔离检出目录（原始分支仍保留在源仓库，未丢失）：\n${lines}\n可在 设置 → Worktree 隔离 中查看与清理，确认无用后也可手动删除目录。`,
       `Found ${orphans.length} isolated checkout folder(s) left behind by lost sessions (their branches are still kept in the source repos — nothing was lost):\n${lines}\nReview and clean them up in Settings → Worktree isolation, or delete the folders manually once you confirm they are no longer needed.`,
     );
-    notifyWithSession({
+    this.host.notify({
       kind: 'taskComplete',
       title: L('遗留隔离检出', 'Orphaned isolated checkouts'),
       body: text,
@@ -352,10 +376,10 @@ export class SessionWorktreeCoordinator {
       trustTargets.push(activeCwd);
     }
     for (const root of trustTargets) {
-      const chk = await trustService.isTrusted(s.meta.engine, root);
+      const chk = await this.host.trust.isTrusted(s.meta.engine, root);
       if (!chk.trusted) {
         if (settings.workspaceAutoTrust) {
-          await trustService.confirm(s.meta.engine, root);
+          await this.host.trust.confirm(s.meta.engine, root);
         } else {
           return { meta: { ...s.meta }, settings, untrusted: { engine: s.meta.engine, cwd: root } };
         }
@@ -365,11 +389,11 @@ export class SessionWorktreeCoordinator {
     let midJoinWarnings: string[] = [];
     if (s.meta.worktree && added.length > 0) {
       try {
-        const ext = await worktreeService.create(added, s.meta.engine, s.meta.worktree.branch);
+        const ext = await this.host.worktree.create(added, s.meta.engine, s.meta.worktree.branch);
         s.meta.worktree.entries.push(...ext.worktree.entries);
-        members = members.map((m) => mapRootToWorktree(ext.worktree, m));
+        members = members.map((m) => this.host.mapRootToWorktree(ext.worktree, m));
         if (added.some((m) => isSameWorkspacePath(m, activeCwd))) {
-          activeCwd = mapRootToWorktree(ext.worktree, activeCwd);
+          activeCwd = this.host.mapRootToWorktree(ext.worktree, activeCwd);
         }
         midJoinWarnings = ext.warnings;
         log.info('worktree', 'mid-session folders isolated', {
@@ -379,7 +403,7 @@ export class SessionWorktreeCoordinator {
           entries: ext.worktree.entries.length,
         });
       } catch (err) {
-        if (!(err instanceof WorktreeError && err.code === 'NOT_GIT')) throw err;
+        if (!(this.host.isWorktreeError(err) && err.code === 'NOT_GIT')) throw err;
         midJoinWarnings = [
           L(
             `以下目录不在 git 仓库内，未做隔离（改动将直写源目录）：\n${added.join('\n')}`,
@@ -390,7 +414,7 @@ export class SessionWorktreeCoordinator {
     }
 
     const wt = s.meta.worktree;
-    const entityMembers = wt ? members.map((m) => mapWorktreeToRoot(wt, m)) : members;
+    const entityMembers = wt ? members.map((m) => this.host.mapWorktreeToRoot(wt, m)) : members;
     let workspaceId: string | undefined;
     let nextSettings = settings;
     let workspaceName: string | undefined;
@@ -478,13 +502,13 @@ export class SessionWorktreeCoordinator {
 
   async worktreeDeletePrecheck(sessionId: string): Promise<WorktreeDeletePrecheck | null> {
     const wt = this.host.sessions.get(sessionId)?.meta.worktree;
-    return wt ? worktreeService.precheckDelete(wt) : null;
+    return wt ? this.host.worktree.precheckDelete(wt) : null;
   }
 
   async worktreeCurrentBranch(sessionId: string): Promise<string | null> {
     const wt = this.host.sessions.get(sessionId)?.meta.worktree;
     if (!wt) return null;
-    return (await worktreeService.currentBranch(wt)) ?? wt.branch;
+    return (await this.host.worktree.currentBranch(wt)) ?? wt.branch;
   }
 
   assertIdleForWorktreeOps(s: LiveSession, actionZh: string, actionEn: string): void {
@@ -512,7 +536,7 @@ export class SessionWorktreeCoordinator {
     const wt = s.meta.worktree;
     if (wt) {
       for (const x of this.host.sessions.values()) {
-        if (x.meta.id === s.meta.id || !sharesWorktree(x.meta.worktree, wt)) continue;
+        if (x.meta.id === s.meta.id || !this.host.sharesWorktree(x.meta.worktree, wt)) continue;
         if (
           x.meta.status === 'running' ||
           x.meta.status === 'awaiting' ||
@@ -542,7 +566,7 @@ export class SessionWorktreeCoordinator {
   async worktreeMergePrecheck(sessionId: string): Promise<WorktreeMergePrecheck | null> {
     const s = this.host.sessions.get(sessionId);
     if (!s?.meta.worktree) return null;
-    const pre = await worktreeService.mergePrecheck(s.meta.worktree);
+    const pre = await this.host.worktree.mergePrecheck(s.meta.worktree);
     const messages = this.host.getMessages(sessionId);
     const modelId = this.host.currentModelFor(sessionId);
     const nativeCapable = !!resolveRehomeNativeCodec({
@@ -586,7 +610,7 @@ export class SessionWorktreeCoordinator {
     await Promise.all(
       targets.map(async (s) => {
         try {
-          out[s.meta.id] = await worktreeService.pendingSummary(s.meta.worktree!);
+          out[s.meta.id] = await this.host.worktree.pendingSummary(s.meta.worktree!);
         } catch {
           /* 单会话探测失败视为无数据 */
         }
@@ -596,12 +620,12 @@ export class SessionWorktreeCoordinator {
   }
 
   async worktreeManageList(): Promise<WorktreeManageList> {
-    const probes = await worktreeService.manageScanCheckouts();
+    const probes = await this.host.worktree.manageScanCheckouts();
     const byPath = new Map<string, LiveSession>();
     const repoRoots = new Set<string>();
     for (const s of this.host.sessions.values()) {
       if (!s.meta.worktree) continue;
-      for (const e of uniqueWorktreeEntries(s.meta.worktree)) {
+      for (const e of this.host.uniqueWorktreeEntries(s.meta.worktree)) {
         byPath.set(workspacePathKey(e.path), s);
         repoRoots.add(e.repoRoot);
       }
@@ -623,7 +647,7 @@ export class SessionWorktreeCoordinator {
           : null,
       };
     });
-    const branches = await worktreeService.manageScanBranches([...repoRoots]);
+    const branches = await this.host.worktree.manageScanBranches([...repoRoots]);
     return { checkouts, branches };
   }
 
@@ -639,7 +663,7 @@ export class SessionWorktreeCoordinator {
     let holder: LiveSession | undefined;
     for (const s of this.host.sessions.values()) {
       if (!s.meta.worktree) continue;
-      if (uniqueWorktreeEntries(s.meta.worktree).some((e) => workspacePathKey(e.path) === key)) {
+      if (this.host.uniqueWorktreeEntries(s.meta.worktree).some((e) => workspacePathKey(e.path) === key)) {
         holder = s;
         break;
       }
@@ -652,7 +676,7 @@ export class SessionWorktreeCoordinator {
         ),
       );
     }
-    return worktreeService.manageRemoveCheckout(req.path, { force: req.force, keepBranch: !!holder });
+    return this.host.worktree.manageRemoveCheckout(req.path, { force: req.force, keepBranch: !!holder });
   }
 
   async worktreeManageDeleteBranch(req: {
@@ -660,7 +684,7 @@ export class SessionWorktreeCoordinator {
     branch: string;
     force?: boolean;
   }): Promise<void> {
-    return worktreeService.manageDeleteBranch(req.repoRoot, req.branch, req.force);
+    return this.host.worktree.manageDeleteBranch(req.repoRoot, req.branch, req.force);
   }
 
   async worktreeQuickCommit(req: {
@@ -669,12 +693,12 @@ export class SessionWorktreeCoordinator {
   }): Promise<WorktreeQuickCommitResult> {
     const s = this.host.require(req.sessionId);
     const wt = s.meta.worktree;
-    if (!wt) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    if (!wt) throw this.host.createWorktreeError('MERGE_FAILED', 'not a worktree session');
     this.assertIdleForWorktreeOps(s, '提交', 'committing');
     const title = req.title.replace(/\s+/g, ' ').trim().slice(0, 200);
-    if (!title) throw new WorktreeError('MERGE_FAILED', L('提交标题不能为空', 'commit title must not be empty'));
+    if (!title) throw this.host.createWorktreeError('MERGE_FAILED', L('提交标题不能为空', 'commit title must not be empty'));
     const entries = await this.runWorktreeOp(s, '提交', 'committing', () =>
-      worktreeService.quickCommit(wt, title),
+      this.host.worktree.quickCommit(wt, title),
     );
     const ok = entries.every((r) => r.status === 'done' || r.status === 'noop');
     const committed = entries.filter((r) => r.status === 'done');
@@ -701,11 +725,11 @@ export class SessionWorktreeCoordinator {
 
   async worktreeMergeApply(sessionId: string): Promise<WorktreeMergeApplyResult> {
     const s = this.host.require(sessionId);
-    if (!s.meta.worktree) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    if (!s.meta.worktree) throw this.host.createWorktreeError('MERGE_FAILED', 'not a worktree session');
     this.assertIdleForWorktreeOps(s, '合并', 'merging');
     return this.runWorktreeOp(s, '合并', 'merging', async () => {
-      await worktreeService.ensureAlive(s.meta.worktree!);
-      await worktreeService
+      await this.host.worktree.ensureAlive(s.meta.worktree!);
+      await this.host.worktree
         .markOwnership(s.meta.worktree!, { sessionId: s.meta.id, engine: s.meta.engine })
         .catch((err) => {
           log.warn(
@@ -715,7 +739,7 @@ export class SessionWorktreeCoordinator {
             err instanceof Error ? err : undefined,
           );
         });
-      return worktreeService.mergeApply(s.meta.worktree!);
+      return this.host.worktree.mergeApply(s.meta.worktree!);
     });
   }
 
@@ -724,24 +748,24 @@ export class SessionWorktreeCoordinator {
     if (!s.meta.worktree) return;
     this.assertIdleForWorktreeOps(s, '中止合并', 'aborting the merge');
     await this.runWorktreeOp(s, '中止合并', 'aborting the merge', () =>
-      worktreeService.mergeAbort(s.meta.worktree!),
+      this.host.worktree.mergeAbort(s.meta.worktree!),
     );
   }
 
   async worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult> {
     const s = this.host.require(req.sessionId);
     const wt = s.meta.worktree;
-    if (!wt) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    if (!wt) throw this.host.createWorktreeError('MERGE_FAILED', 'not a worktree session');
     this.assertIdleForWorktreeOps(s, '合并', 'merging');
     if (req.cleanup !== req.returnToSource) {
-      throw new WorktreeError('MERGE_FAILED', L('清理与回源必须同时选择', 'cleanup and returnToSource must be paired'));
+      throw this.host.createWorktreeError('MERGE_FAILED', L('清理与回源必须同时选择', 'cleanup and returnToSource must be paired'));
     }
     if (req.cleanup) {
       const lastRef = ![...this.host.sessions.values()].some(
-        (x) => x.meta.id !== s.meta.id && sharesWorktree(x.meta.worktree, wt),
+        (x) => x.meta.id !== s.meta.id && this.host.sharesWorktree(x.meta.worktree, wt),
       );
       if (!lastRef) {
-        throw new WorktreeError(
+        throw this.host.createWorktreeError(
           'MERGE_FAILED',
           L(
             'fork/换引擎分支仍在共享该隔离区，不能清理（可保留隔离区合并）',
@@ -751,8 +775,8 @@ export class SessionWorktreeCoordinator {
       }
     }
     return this.runWorktreeOp(s, '合并', 'merging', async () => {
-      await worktreeService.ensureAlive(wt);
-      await worktreeService
+      await this.host.worktree.ensureAlive(wt);
+      await this.host.worktree
         .markOwnership(wt, { sessionId: s.meta.id, engine: s.meta.engine })
         .catch((err) => {
           log.warn(
@@ -764,9 +788,9 @@ export class SessionWorktreeCoordinator {
         });
       const rows: WorktreeMergeFinalizeEntry[] = [];
       const tips = new Map<string, string>();
-      for (const e of uniqueWorktreeEntries(wt)) {
+      for (const e of this.host.uniqueWorktreeEntries(wt)) {
         try {
-          const fin = await worktreeService.mergeFinalizeEntry(e);
+          const fin = await this.host.worktree.mergeFinalizeEntry(e);
           tips.set(e.path, fin.tip);
           rows.push({
             sourceRepo: e.sourceRepo,
@@ -797,8 +821,8 @@ export class SessionWorktreeCoordinator {
       let mergeNote: { id: string; text: string } | undefined;
       if (ok && req.cleanup) {
         const kept: string[] = [];
-        for (const e of uniqueWorktreeEntries(wt)) {
-          const r = await worktreeService.mergeCleanupEntry(e, tips.get(e.path)!).catch((err) => {
+        for (const e of this.host.uniqueWorktreeEntries(wt)) {
+          const r = await this.host.worktree.mergeCleanupEntry(e, tips.get(e.path)!).catch((err) => {
             log.warn(
               'worktree',
               'merge cleanup entry failed',
@@ -849,9 +873,9 @@ export class SessionWorktreeCoordinator {
     mergeNote?: { id: string; text: string },
   ): Promise<void> {
     this.host.pinEngineSessionCwd(s);
-    s.meta.cwd = mapWorktreeToRoot(wt, s.meta.cwd);
+    s.meta.cwd = this.host.mapWorktreeToRoot(wt, s.meta.cwd);
     if (s.meta.workspaceRoots) {
-      s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapWorktreeToRoot(wt, r));
+      s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => this.host.mapWorktreeToRoot(wt, r));
     }
     s.meta.worktree = undefined;
     this.host.persistMetas();
@@ -875,19 +899,19 @@ export class SessionWorktreeCoordinator {
     this.assertIdleForWorktreeOps(s, '迁移到隔离区', 'migrating to an isolated worktree');
     return this.runWorktreeOp(s, '迁移到隔离区', 'migrating to an isolated worktree', async () => {
       const roots = this.effectiveWorkspaceRoots(s.meta);
-      if (roots.length === 0) throw new WorktreeError('NOT_GIT', s.meta.cwd);
-      const created = await worktreeService.create(roots, s.meta.engine);
+      if (roots.length === 0) throw this.host.createWorktreeError('NOT_GIT', s.meta.cwd);
+      const created = await this.host.worktree.create(roots, s.meta.engine);
       const warnings = [...created.warnings];
       if (req.carryChanges) {
         try {
-          const carried = await worktreeService.carryChanges(created.worktree.entries);
+          const carried = await this.host.worktree.carryChanges(created.worktree.entries);
           warnings.push(...carried.warnings);
         } catch (err) {
-          await worktreeService.cleanup(created.worktree).catch(() => undefined);
+          await this.host.worktree.cleanup(created.worktree).catch(() => undefined);
           throw err;
         }
       }
-      await worktreeService
+      await this.host.worktree
         .markOwnership(created.worktree, { sessionId: s.meta.id, engine: s.meta.engine })
         .catch((err) => {
           log.warn(
@@ -898,9 +922,9 @@ export class SessionWorktreeCoordinator {
           );
         });
       this.host.pinEngineSessionCwd(s);
-      s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
+      s.meta.cwd = this.host.mapRootToWorktree(created.worktree, s.meta.cwd);
       if (s.meta.workspaceRoots) {
-        s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
+        s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => this.host.mapRootToWorktree(created.worktree, r));
       }
       s.meta.worktree = created.worktree;
       this.host.persistMetas();

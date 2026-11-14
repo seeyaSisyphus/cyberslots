@@ -33,7 +33,20 @@ import { buildPiUiCard } from './piUiCard';
 import { buildPiLaunchArgs, piMessageModelSlug } from './piAdapterInputs';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type {
+  CancelableEngineRetry,
+  CommandCatalogAware,
+  Compactable,
+  ContextWindowAware,
+  EngineAdapter,
+  EngineEventSink,
+  ForkSourceable,
+  Forkable,
+  InFlightUsageSnapshot,
+  SkillPromptable,
+  Steerable,
+  TelemetryReadable,
+} from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
 import { CanonicalLifecycleKernel } from '../ir';
@@ -154,7 +167,19 @@ interface PiPendingUi {
   timer?: ReturnType<typeof setTimeout>;
 }
 
-export class PiAdapter implements EngineAdapter {
+export class PiAdapter
+  implements
+    EngineAdapter,
+    CancelableEngineRetry,
+    Forkable,
+    ForkSourceable,
+    Compactable,
+    CommandCatalogAware,
+    SkillPromptable,
+    Steerable,
+    TelemetryReadable,
+    ContextWindowAware
+{
   private readonly opts: PiAdapterOptions;
   private readonly kernel: CanonicalLifecycleKernel;
   private channel: PiChannel | undefined;

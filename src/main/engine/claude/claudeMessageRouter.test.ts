@@ -20,6 +20,7 @@ function setup() {
   const agentInit = new ClaudeAgentInit(
     {
       emit,
+      toolCards,
       hasChild: () => false,
       send: () => true,
       getCwd: () => '/tmp/proj',

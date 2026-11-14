@@ -1,9 +1,9 @@
-import { app, type WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type {
+  AppSettings,
   ChatSelection,
   CronRailDecision,
   CronRailState,
@@ -27,42 +27,66 @@ import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
 import { isAbsolutePath, isPathWithin } from '../../util/pathFlavor';
-import { trustService, UntrustedWorkspaceError } from '../../trust/trustService';
+import type { TrustService } from '../../trust/trustService';
 import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/workspacePaths';
-import { mapRootToWorktree, sharesWorktree, WorktreeError, worktreeService } from '../../worktree/WorktreeService';
+import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
 import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
 import { recoverHistoricalChangeEvidence } from '../fileMutationRisk';
 import type { MessageStore } from '../messageStore';
 import { buildInitialContextSeed } from '../systemPromptSeed';
-import { retainTowerSessionHint } from '../../tower/towerMigration';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
-import { ENGINE_REGISTRY } from '../engineRegistry';
+import { asSessionLifecycleFacet } from '../EngineAdapter';
 import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders';
 import { applyMarkReadMetaPatch, type MarkReadOptions } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { RemoteQueueAckTracker } from './remoteQueueAckTracker';
-import type { LiveSession } from './sessionTypes';
+import type { LiveSession, RenderTarget } from './sessionTypes';
 import { extractUsageRows } from './sessionUsageLedgerCoordinator';
 
 export interface LifecycleOpsHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: SettingsStore;
-  readonly messageStore: MessageStore;
-  readonly changes: ChangeTracker;
-  readonly usageRollbackLedger: UsageLedger;
-  readonly usageCheckpointLedger: UsageLedger;
-  readonly usageLedger: UsageLedger;
+  readonly settings: { get: () => AppSettings };
+  readonly userDataDir: string;
+  readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'>;
+  readonly worktree: Pick<typeof worktreeService, 'create' | 'markOwnership' | 'precheckDelete' | 'cleanup'>;
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
+  createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
+  mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
+  sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
+  supportsAgentPreset: (engine: EngineId) => boolean;
+  retainTowerSessionHint: (meta: SessionMeta) => void;
+  readonly messageStore: Pick<MessageStore, 'evict' | 'delete'>;
+  readonly changes: Pick<
+    ChangeTracker,
+    | 'listMerged'
+    | 'diffMerged'
+    | 'revertMerged'
+    | 'acceptMerged'
+    | 'revertSafety'
+    | 'undoLastRevert'
+    | 'link'
+    | 'undoPreview'
+    | 'undoRevert'
+    | 'dropMark'
+    | 'destroyRoot'
+    | 'auditList'
+    | 'baselineChangedPaths'
+    | 'noteEdit'
+    | 'noteShellEvidence'
+  >;
+  readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'removeTurns'>;
+  readonly usageLedger: Pick<UsageLedger, 'append'>;
   readonly closingSessions: Set<string>;
   readonly closingInFlight: Map<string, Promise<void>>;
   readonly undoingSessions: Set<string>;
   readonly retiredPromptMarks: Map<string, Set<string>>;
   readonly recoveredChangeSessions: Set<string>;
-  readonly remoteQueueAck: RemoteQueueAckTracker;
+  readonly remoteQueueAck: Pick<RemoteQueueAckTracker, 'ack' | 'forward'>;
   readonly scanSettle: Map<string, Promise<void>>;
-  getTarget: () => WebContents | undefined;
+  getTarget: () => RenderTarget | undefined;
   require: (sessionId: string) => LiveSession;
   policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat'>) => SessionPolicy;
   effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
@@ -151,24 +175,24 @@ export class SessionLifecycleOpsCoordinator {
       ? settings.workspaces.find((w) => w.id === req.workspaceId)
       : undefined;
     const cwd = normalizeWorkspacePath(workspace?.folders[0] ?? req.cwd ?? '');
-    if (cwd && !(await trustService.isTrusted(req.engine, cwd)).trusted) {
-      if (settings.workspaceAutoTrust) await trustService.confirm(req.engine, cwd);
-      else throw new UntrustedWorkspaceError(req.engine, cwd);
+    if (cwd && !(await this.host.trust.isTrusted(req.engine, cwd)).trusted) {
+      if (settings.workspaceAutoTrust) await this.host.trust.confirm(req.engine, cwd);
+      else throw this.host.createUntrustedWorkspaceError(req.engine, cwd);
     }
     let worktreeMeta: SessionWorktree | undefined;
     let worktreeWarnings: string[] = [];
     let effectiveCwd = cwd;
     let effectiveRoots = workspace ? [...workspace.folders] : cwd ? [cwd] : undefined;
     if (req.worktree?.mode === 'new' && cwd) {
-      const created = await worktreeService.create(
+      const created = await this.host.worktree.create(
         workspace ? workspace.folders : [cwd],
         req.engine,
       );
       worktreeMeta = created.worktree;
       worktreeWarnings = created.warnings;
-      effectiveCwd = mapRootToWorktree(created.worktree, cwd);
-      effectiveRoots = effectiveRoots?.map((r) => mapRootToWorktree(created.worktree, r));
-      await worktreeService.markOwnership(worktreeMeta, { sessionId: id, engine: req.engine }).catch((err) => {
+      effectiveCwd = this.host.mapRootToWorktree(created.worktree, cwd);
+      effectiveRoots = effectiveRoots?.map((r) => this.host.mapRootToWorktree(created.worktree, r));
+      await this.host.worktree.markOwnership(worktreeMeta, { sessionId: id, engine: req.engine }).catch((err) => {
         log.warn(
           'worktree',
           'ownership mark failed on create',
@@ -178,7 +202,7 @@ export class SessionLifecycleOpsCoordinator {
       });
     }
     const modelId = req.modelId ?? settings.engineDefaults?.[req.engine]?.modelId ?? '';
-    const agentPreset = ENGINE_REGISTRY[req.engine].supportsAgentPreset
+    const agentPreset = this.host.supportsAgentPreset(req.engine)
       ? (req.agentPreset || settings.engineDefaults?.[req.engine]?.agentPreset || undefined)
       : undefined;
     const sessionCwd = effectiveCwd || this.host.makeScratchDir(id);
@@ -451,7 +475,7 @@ export class SessionLifecycleOpsCoordinator {
         }
       }
 
-      retainTowerSessionHint(s.meta);
+      this.host.retainTowerSessionHint(s.meta);
       await this.close(sessionId);
       s.meta.engineSessionId = undefined;
       s.meta.engineSessionCwd = undefined;
@@ -585,8 +609,9 @@ export class SessionLifecycleOpsCoordinator {
       type: 'session.meta',
       patch: { archived, archivedAt: s.meta.archivedAt, unread: s.meta.unread },
     });
-    if (!archived && s.adapter?.restoreSession) {
-      void s.adapter.restoreSession().catch((err) => {
+    const lifecycle = asSessionLifecycleFacet(s.adapter);
+    if (!archived && lifecycle?.restoreSession) {
+      void lifecycle.restoreSession().catch((err) => {
         log.warn('session', 'session restore after unarchive failed', {
           sessionId,
           detail: err instanceof Error ? err.message : String(err),
@@ -664,7 +689,7 @@ export class SessionLifecycleOpsCoordinator {
     void this.host.getBrowserTools()?.releaseSession?.(sessionId)?.catch(() => undefined);
     void this.host.getComputerTools()?.releaseSession?.(sessionId)?.catch(() => undefined);
     try {
-      rmSync(join(app.getPath('userData'), 'claude-mcp', `claude-mcp-${sessionId}.json`), {
+      rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), {
         force: true,
       });
     } catch {
@@ -698,12 +723,12 @@ export class SessionLifecycleOpsCoordinator {
     const wtLastRef =
       !!wt &&
       ![...this.host.sessions.values()].some(
-        (x) => x.meta.id !== sessionId && sharesWorktree(x.meta.worktree, wt),
+        (x) => x.meta.id !== sessionId && this.host.sharesWorktree(x.meta.worktree, wt),
       );
     if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat) {
-      const pre = await worktreeService.precheckDelete(wt);
+      const pre = await this.host.worktree.precheckDelete(wt);
       if (pre.dirty) {
-        throw new WorktreeError(
+        throw this.host.createWorktreeError(
           'CONFIRM_REQUIRED',
           `${pre.entries.reduce((n, e) => n + e.dirtyFiles.length, 0)} dirty file(s)`,
         );
@@ -731,7 +756,7 @@ export class SessionLifecycleOpsCoordinator {
     }
     await this.host.messageStore.delete(sessionId);
     if (wt && wtLastRef) {
-      await worktreeService.cleanup(wt).catch((err) => {
+      await this.host.worktree.cleanup(wt).catch((err) => {
         log.warn(
           'worktree',
           'worktree cleanup failed',

@@ -18,8 +18,9 @@ import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
 import { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
+import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolContent } from '../toolCard';
 import {
   addBreakdown,
   breakdownOf,
@@ -60,6 +61,7 @@ export type CodexBgEmitPayload = Parameters<ConstructorParameters<typeof Backgro
 
 export interface CodexSubagentsHost {
   emit(event: EngineEvent): void;
+  readonly toolCards: ToolCardController;
   emitBackgroundStatus(status: CodexBgEmitPayload): void;
   emitTaskCardOpen(card: { turnId: number; toolCallId: string; title: string; content?: ToolCallContent }): void;
   captureTaskPrompt(raw: unknown): CapturedTaskPrompt | undefined;
@@ -291,17 +293,17 @@ export class CodexSubagents {
       }
       return;
     }
-    const collabCard = buildToolCard(
+    this.host.toolCards.emitUpsert(
       {
         turnId,
         toolCallId: id,
+        mode: 'patch',
         title: `Agent ${tool}`,
         toolKind: 'other',
         status: mapItemStatus(String(item.status ?? 'inProgress')),
       },
       { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
     );
-    if (collabCard) this.host.emit(collabCard);
   }
 
   handleSubAgentActivity(item: CodexJson, turnId: number): void {
@@ -314,11 +316,10 @@ export class CodexSubagents {
       this.countBackgroundAgent(agentThread, path ? agentDisplayName(path) : undefined);
       if (path && card.path !== path) {
         card.path = path;
-        const titlePatch = buildToolCard(
-          { turnId, toolCallId: card.toolCallId, title: agentDisplayName(path) },
+        this.host.toolCards.emitOpen(
+          { turnId, toolCallId: card.toolCallId, mode: 'patch', title: agentDisplayName(path) },
           { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
         );
-        if (titlePatch) this.host.emit(titlePatch);
       }
       this.subagentMetaDone.delete(agentThread);
       this.ensureSubagentMeta(agentThread);
@@ -377,10 +378,11 @@ export class CodexSubagents {
       }
       if (taskPrompt && !card.taskPromptSent) {
         card.taskPromptSent = true;
-        const attach = buildToolCard(
+        this.host.toolCards.emitOpen(
           {
             turnId: card.localTurnId,
             toolCallId: card.toolCallId,
+            mode: 'patch',
             content: buildToolContent({
               taskPrompt: taskPrompt.taskPrompt,
               taskPromptTruncated: taskPrompt.taskPromptTruncated,
@@ -388,7 +390,6 @@ export class CodexSubagents {
           },
           { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
         );
-        if (attach) this.host.emit(attach);
       }
       return card;
     }
@@ -476,10 +477,11 @@ export class CodexSubagents {
         : captured;
     card.taskPromptSent = true;
     if (opts.authoritative) card.taskPromptAuthoritative = true;
-    const frame = buildToolCard(
+    this.host.toolCards.emitOpen(
       {
         turnId: card.localTurnId,
         toolCallId: card.toolCallId,
+        mode: 'patch',
         content: buildToolContent({
           taskPrompt: payload.taskPrompt,
           taskPromptTruncated: payload.taskPromptTruncated,
@@ -488,7 +490,6 @@ export class CodexSubagents {
       },
       { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
     );
-    if (frame) this.host.emit(frame);
   }
 
   private freezeSubagentTaskPrompt(thread: string): void {
@@ -499,10 +500,11 @@ export class CodexSubagents {
   private emitSubagentMeta(card: SubagentCard): void {
     if (this.host.isDisposed()) return;
     const showRole = card.role && card.role !== DEFAULT_AGENT_ROLE ? card.role : undefined;
-    const frame = buildToolCard(
+    this.host.toolCards.emitOpen(
       {
         turnId: card.localTurnId,
         toolCallId: card.toolCallId,
+        mode: 'patch',
         content: buildToolContent({
           subagent: {
             ...(card.model ? { model: card.model, modelSource: card.modelSource ?? 'engine' } : {}),
@@ -514,21 +516,20 @@ export class CodexSubagents {
       },
       { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
     );
-    if (frame) this.host.emit(frame);
   }
 
   private emitSubagentProgress(thread: string, frame: SubagentProgressFrame): void {
     const card = this.subagentCards.get(thread);
     if (!card) return;
-    const upsert = buildToolCard(
+    this.host.toolCards.emitOpen(
       {
         turnId: this.host.getTurnId(),
         toolCallId: card.toolCallId,
+        mode: 'patch',
         content: buildToolContent({ progress: frame }),
       },
       { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
     );
-    if (upsert) this.host.emit(upsert);
   }
 
   private async fetchSubagentMeta(parentThreadId: string): Promise<void> {
@@ -643,10 +644,11 @@ export class CodexSubagents {
     this.subagentCards.delete(thread);
     log.debug('engine.codex', 'subagent card closed', { threadId: thread, status });
     const summary = card.textBuf.trim();
-    const closed = buildToolCard(
+    this.host.toolCards.emitSettle(
       {
         turnId: this.host.getTurnId(),
         toolCallId: card.toolCallId,
+        mode: 'patch',
         status,
         content: buildToolContent({
           text: summary ? summary : undefined,
@@ -655,7 +657,6 @@ export class CodexSubagents {
       },
       { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
     );
-    if (closed) this.host.emit(closed);
   }
 
   private countBackgroundAgent(agentThread: string, title?: string): void {

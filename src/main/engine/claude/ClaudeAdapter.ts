@@ -26,10 +26,17 @@ import type {
 import { normalizeErrorRaw } from '@shared/errorDetail';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type {
+  Compactable,
+  ContextWindowAware,
   EngineAdapter,
   EngineEventSink,
+  Goalable,
   InFlightUsageSnapshot,
+  SteerCancellable,
   SteerCancelResult,
+  Steerable,
+  SubagentConfigurable,
+  TelemetryReadable,
 } from '../EngineAdapter';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
@@ -103,7 +110,17 @@ function parseClaudeConfigCorruption(tail: string): { path: string } | undefined
 }
 
 /** Claude Code stream-json 适配器。 */
-export class ClaudeAdapter implements EngineAdapter {
+export class ClaudeAdapter
+  implements
+    EngineAdapter,
+    SubagentConfigurable,
+    Compactable,
+    Steerable,
+    SteerCancellable,
+    Partial<Goalable>,
+    TelemetryReadable,
+    ContextWindowAware
+{
   private child: ChildProcessWithoutNullStreams | undefined;
   private sessionId = '';
   private turnId = 0;
@@ -153,6 +170,10 @@ export class ClaudeAdapter implements EngineAdapter {
   /** steer 返回 true 后引擎会异步 emit `steer.confirmed`（见 handleCommandLifecycle）。 */
   readonly steerConfirmable = true;
 
+  /** 版本门（2.1.0+）：旧版 CLI 不支持 `/goal`，构造期不挂载这两个属性，使能力快照如实收紧。 */
+  setGoal?: (objective: string) => Promise<void>;
+  controlGoal?: (action: GoalControlAction) => Promise<void>;
+
   constructor(
     private readonly opts: ClaudeAdapterOptions,
     emit: EngineEventSink,
@@ -178,13 +199,13 @@ export class ClaudeAdapter implements EngineAdapter {
     });
     this.toolCards = this.kernel.toolCards;
     this.emit = (ev) => {
-      if (ev.type === 'tool.upsert') this.emitSink(ev);
-      else this.kernel.ingest(decodeClaudeEngineEventToCanonical(ev));
+      this.kernel.ingest(decodeClaudeEngineEventToCanonical(ev));
     };
 
     this.agentInit = new ClaudeAgentInit(
       {
         emit: (ev) => this.emit(ev),
+        toolCards: this.toolCards,
         hasChild: () => !!this.child,
         send: (obj) => this.send(obj),
         getCwd: () => this.opts.cwd,
@@ -362,9 +383,13 @@ export class ClaudeAdapter implements EngineAdapter {
       !opts.resumeSessionId,
     );
 
-    if (!claudeSupportsGoalCommand(opts.cliEntry)) {
-      this.setGoal = undefined as unknown as ClaudeAdapter['setGoal'];
-      this.controlGoal = undefined as unknown as ClaudeAdapter['controlGoal'];
+    if (claudeSupportsGoalCommand(opts.cliEntry)) {
+      this.setGoal = async (objective: string) => {
+        await this.goalRuntime.setGoal(objective);
+      };
+      this.controlGoal = async (action: GoalControlAction) => {
+        await this.goalRuntime.controlGoal(action);
+      };
     }
   }
 
@@ -797,14 +822,6 @@ export class ClaudeAdapter implements EngineAdapter {
     } finally {
       this.systemRouter.compactTurnActive = false;
     }
-  }
-
-  async setGoal(objective: string): Promise<void> {
-    await this.goalRuntime.setGoal(objective);
-  }
-
-  async controlGoal(action: GoalControlAction): Promise<void> {
-    await this.goalRuntime.controlGoal(action);
   }
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {

@@ -15,10 +15,21 @@ import type {
   ResolvedSubagentDef,
   UsageInfo,
 } from '@shared/types';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type {
+  Compactable,
+  DocumentCapable,
+  EngineAdapter,
+  EngineEventSink,
+  ForkSourceable,
+  Goalable,
+  InFlightUsageSnapshot,
+  SkillPromptable,
+  Steerable,
+  SubagentConfigurable,
+  TelemetryReadable,
+} from '../EngineAdapter';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { buildToolCard } from '../toolCard';
 import { CanonicalLifecycleKernel } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { decodeCodexEngineEventToCanonical } from './codexWireDecoder';
@@ -99,7 +110,18 @@ const SANDBOX_POLICY_TAG: Record<string, string> = {
   'danger-full-access': 'dangerFullAccess',
 };
 
-export class CodexAdapter implements EngineAdapter {
+export class CodexAdapter
+  implements
+    EngineAdapter,
+    SubagentConfigurable,
+    ForkSourceable,
+    Compactable,
+    SkillPromptable,
+    Steerable,
+    DocumentCapable,
+    Goalable,
+    TelemetryReadable
+{
   /** steer 被 RPC 接受后，引擎会在真正消费该输入（drain pending input 并产出
    *  userMessage item）时异步确认 —— SessionManager 据此延迟 user.echo。 */
   readonly steerConfirmable = true;
@@ -210,8 +232,7 @@ export class CodexAdapter implements EngineAdapter {
     });
     this.toolCards = this.kernel.toolCards;
     this.emit = (ev) => {
-      if (ev.type === 'tool.upsert') this.emitSink(ev);
-      else this.kernel.ingest(decodeCodexEngineEventToCanonical(ev));
+      this.kernel.ingest(decodeCodexEngineEventToCanonical(ev));
     };
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
@@ -224,12 +245,14 @@ export class CodexAdapter implements EngineAdapter {
     this.subagents = new CodexSubagents(
       {
         emit: (ev) => this.emit(ev),
+        toolCards: this.toolCards,
         emitBackgroundStatus: (s) => this.emit({ type: 'background.status', ...s }),
         emitTaskCardOpen: (card) => {
-          const opened = buildToolCard(
+          this.toolCards.emitOpen(
             {
               turnId: card.turnId,
               toolCallId: card.toolCallId,
+              mode: 'patch',
               title: card.title,
               toolName: 'subagent',
               toolKind: 'task',
@@ -238,7 +261,6 @@ export class CodexAdapter implements EngineAdapter {
             },
             { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
           );
-          if (opened) this.emit(opened);
         },
         captureTaskPrompt: (raw) => captureTaskPrompt(raw),
         getCwd: () => this.opts.cwd,

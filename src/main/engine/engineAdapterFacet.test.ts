@@ -17,7 +17,42 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  asCancelableEngineRetry,
+  asCommandCatalogAware,
+  asCompactable,
+  asContextWindowAware,
+  asContinuable,
+  asDocumentCapable,
+  asForkSourceable,
+  asForkable,
+  asGoalable,
+  asNativeInjectable,
+  asSessionLifecycleFacet,
+  asSkillPromptable,
+  asSteerCancellable,
+  asSteerable,
+  asSubagentConfigurable,
+  asSubagentInspectable,
+  asSwarmable,
+  asTelemetryReadable,
+  asTowerable,
+  type EngineAdapter,
+  type FacetedEngineAdapter,
+} from './EngineAdapter';
+import { ClaudeAdapter } from './claude/ClaudeAdapter';
+import { auditAdapterCapabilities } from './engineCapabilityAudit';
+
+const claudeMocks = vi.hoisted(() => ({ goalSupported: true }));
+
+vi.mock('./claude/resolveClaude', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./claude/resolveClaude')>();
+  return {
+    ...actual,
+    claudeSupportsGoalCommand: () => claudeMocks.goalSupported,
+  };
+});
 
 const ROOT = process.cwd();
 const SRC = readFileSync(join(ROOT, 'src', 'main', 'engine', 'EngineAdapter.ts'), 'utf8');
@@ -85,5 +120,116 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
     const caps = readFileSync(join(ROOT, 'src', 'shared', 'engineCapabilities.ts'), 'utf8');
     // 能力面必须仍声明 adapter 成员名（FACE_ADAPTER_MEMBER 一族），而不是改由 facet 自行判定。
     expect(caps, '能力面必须保留 adapter 成员名映射').toMatch(/FACE_ADAPTER_MEMBER|adapterMember/);
+  });
+
+  it('★ 9 个内置适配器显式声明 EngineAdapter + 各自实现的 facet（编译期强制契约，Claude 不得再强转 undefined as unknown）', () => {
+    const adapters: Array<{ file: string; cls: string; expectedFacets: string[] }> = [
+      { file: 'src/main/engine/qoder/QoderAdapter.ts', cls: 'QoderAdapter', expectedFacets: ['Forkable', 'CommandCatalogAware', 'ContextWindowAware'] },
+      { file: 'src/main/engine/antigravity/AntigravityAdapter.ts', cls: 'AntigravityAdapter', expectedFacets: ['CommandCatalogAware', 'Steerable', 'ContextWindowAware'] },
+      { file: 'src/main/engine/claude/ClaudeAdapter.ts', cls: 'ClaudeAdapter', expectedFacets: ['SubagentConfigurable', 'Compactable', 'Steerable', 'SteerCancellable', 'Partial<Goalable>', 'TelemetryReadable', 'ContextWindowAware'] },
+      { file: 'src/main/engine/codex/CodexAdapter.ts', cls: 'CodexAdapter', expectedFacets: ['SubagentConfigurable', 'ForkSourceable', 'Compactable', 'SkillPromptable', 'Steerable', 'DocumentCapable', 'Goalable', 'TelemetryReadable'] },
+      { file: 'src/main/engine/pi/PiAdapter.ts', cls: 'PiAdapter', expectedFacets: ['CancelableEngineRetry', 'Forkable', 'ForkSourceable', 'Compactable', 'CommandCatalogAware', 'SkillPromptable', 'Steerable', 'TelemetryReadable', 'ContextWindowAware'] },
+      { file: 'src/main/engine/omp/OmpAdapter.ts', cls: 'OmpAdapter', expectedFacets: ['CancelableEngineRetry', 'Compactable', 'CommandCatalogAware', 'Steerable', 'Goalable', 'TelemetryReadable', 'ContextWindowAware', 'SubagentInspectable'] },
+      { file: 'src/main/engine/opencode/OpencodeAdapter.ts', cls: 'OpencodeAdapter', expectedFacets: ['Forkable', 'Compactable', 'CommandCatalogAware', 'Steerable', 'SteerCancellable', 'DocumentCapable', 'TelemetryReadable', 'NativeInjectable'] },
+      { file: 'src/main/engine/dsh/DshAdapter.ts', cls: 'DshAdapter', expectedFacets: ['Forkable', 'Compactable', 'CommandCatalogAware', 'Steerable', 'SteerCancellable', 'Goalable', 'TelemetryReadable', 'ContextWindowAware', 'Continuable'] },
+      { file: 'src/main/engine/kimi/KimiKapAdapter.ts', cls: 'KimiKapAdapter', expectedFacets: ['Forkable', 'SessionLifecycleFacet', 'Compactable', 'Steerable', 'DocumentCapable', 'Goalable', 'Swarmable', 'Towerable', 'TelemetryReadable'] },
+    ];
+    for (const { file, cls, expectedFacets } of adapters) {
+      const src = readFileSync(join(ROOT, file), 'utf8');
+      const m = new RegExp(`export class ${cls}\\s+implements\\s+([\\s\\S]*?)\\{`).exec(src);
+      expect(m, `${cls} 必须声明 implements EngineAdapter, ...`).toBeTruthy();
+      const clause = m![1]!;
+      expect(clause).toContain('EngineAdapter');
+      for (const f of expectedFacets) expect(clause, `${cls} 缺少 facet ${f}`).toContain(f);
+      expect(src).not.toMatch(/undefined\s+as\s+unknown\s+as/);
+    }
+  });
+
+  it('★ 19 个 as* 窄化守卫统一判定 facet：最小适配器全返回 undefined，具象实现精准返回对应 facet', () => {
+    const bare: EngineAdapter = {
+      start: async () => ({ engineSessionId: 's1' }),
+      prompt: async () => undefined,
+      cancel: async () => undefined,
+      setModel: async () => undefined,
+      setMode: async () => undefined,
+      setPlanMode: async () => undefined,
+      answerPermission: () => undefined,
+      dispose: async () => undefined,
+    };
+    const guards = [
+      asCancelableEngineRetry,
+      asSubagentConfigurable,
+      asForkable,
+      asSessionLifecycleFacet,
+      asForkSourceable,
+      asCompactable,
+      asCommandCatalogAware,
+      asSkillPromptable,
+      asSteerable,
+      asSteerCancellable,
+      asDocumentCapable,
+      asGoalable,
+      asSwarmable,
+      asTowerable,
+      asTelemetryReadable,
+      asContextWindowAware,
+      asSubagentInspectable,
+      asNativeInjectable,
+      asContinuable,
+    ] as const;
+    for (const guard of guards) {
+      expect(guard(undefined)).toBeUndefined();
+      expect(guard(bare)).toBeUndefined();
+    }
+
+    const full: FacetedEngineAdapter = {
+      ...bare,
+      cancelEngineRetry: async () => undefined,
+      setSubagentModels: () => undefined,
+      fork: async () => null,
+      takeoverSession: async () => undefined,
+      forkSource: async () => null,
+      compact: async () => undefined,
+      commandsReady: Promise.resolve(),
+      promptSkill: async () => undefined,
+      steer: async () => true,
+      cancelSteer: async () => 'cancelled',
+      nativeDocumentExtensions: new Set(['.pdf']),
+      setGoal: async () => undefined,
+      setSwarm: async () => undefined,
+      setTower: async () => undefined,
+      snapshotInFlightUsage: () => null,
+      setContextWindow: () => undefined,
+      listSubagents: async () => [],
+      nativeInjectTransport: () => ({}),
+      continueTurn: async () => false,
+    };
+    for (const guard of guards) {
+      expect(guard(full)).toBe(full);
+    }
+  });
+
+  it('★ ClaudeAdapter 条件 Goalable：支持 /goal 时暴露 Goalable facet；旧 CLI 下无 setGoal/controlGoal 且不触发审计告警', async () => {
+    claudeMocks.goalSupported = true;
+    const supported = new ClaudeAdapter({ cwd: '.' }, () => undefined);
+    expect(asGoalable(supported)).toBeDefined();
+    expect(typeof supported.setGoal).toBe('function');
+    expect(typeof supported.controlGoal).toBe('function');
+    await supported.dispose();
+
+    claudeMocks.goalSupported = false;
+    const unsupported = new ClaudeAdapter({ cwd: '.' }, () => undefined);
+    expect(asGoalable(unsupported)).toBeUndefined();
+    expect(unsupported.setGoal).toBeUndefined();
+    expect(unsupported.controlGoal).toBeUndefined();
+    const recorded: string[] = [];
+    const findings = auditAdapterCapabilities('claude', unsupported, {
+      record: (e, k, d) => recorded.push(`${e}|${k}|${d}`),
+      seen: () => false,
+      markSeen: () => undefined,
+    });
+    expect(findings).toEqual([]);
+    expect(recorded).toEqual([]);
+    await unsupported.dispose();
   });
 });

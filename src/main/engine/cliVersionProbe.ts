@@ -26,6 +26,7 @@
 
 import { spawnSync } from 'node:child_process';
 
+import type { SpawnSpec } from './cliSpawnSpec';
 import { spawnProbe } from './spawnProbe';
 
 /** 探测失败的重试窗口（ms）：应用先启动、CLI 后安装时 5 分钟内重新探测。 */
@@ -83,11 +84,8 @@ export function invalidateFailedCliVersionProbes(): number {
   return n;
 }
 
-/** 一次探测要跑的进程（各引擎的 `resolveXxxCli` 产物）。 */
-export interface CliVersionSpawnSpec {
-  command: string;
-  args: string[];
-  shell?: boolean;
+/** 一次探测要跑的进程（与共享 `SpawnSpec` 对齐；`label` 对探针可选）。 */
+export interface CliVersionSpawnSpec extends Pick<SpawnSpec, 'command' | 'args' | 'shell'> {
   /** 进程 env（claude 需要它的 env 表）；缺省继承（**不建键**）。 */
   env?: NodeJS.ProcessEnv;
 }

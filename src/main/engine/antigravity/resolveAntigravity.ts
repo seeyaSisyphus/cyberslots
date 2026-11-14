@@ -4,15 +4,12 @@ import { delimiter, dirname, join } from 'node:path';
 
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
+import type { SpawnSpec } from '../cliSpawnSpec';
 import { resolveSystemNode } from '../systemNode';
 
 export const ANTIGRAVITY_ACP_VERIFIED_VERSION = '1.5.3';
 
-export interface AntigravitySpawnSpec {
-  command: string;
-  args: string[];
-  label: string;
-  shell?: boolean;
+export interface AntigravitySpawnSpec extends SpawnSpec {
   entry?: string;
   installType: CliInstallType;
 }

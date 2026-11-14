@@ -20,7 +20,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import ts from 'typescript';
 import {
   ENGINE_EVENT_OWNERSHIP,
@@ -30,6 +30,9 @@ import {
   isHostSessionEvent,
   isProductFeatureEvent,
 } from '../../shared/engineEventOwnership';
+import type { EngineEvent, TowerSnapshot } from '@shared/types';
+import type { LiveSession } from './session/sessionTypes';
+import { SessionEventRouter, type EventRouterHost } from './session/sessionEventRouter';
 
 const ROOT = process.cwd();
 const TYPES_SRC = readFileSync(join(ROOT, 'src', 'shared', 'types.ts'), 'utf8');
@@ -201,5 +204,160 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
     expect(isAdapterEngineEvent({ type: 'turn.started', turnId: 1 })).toBe(true);
     expect(isAdapterEngineEvent({ type: 'swarm.update', active: true })).toBe(true);
     expect(isAdapterEngineEvent({ type: 'cron.enqueue', text: 'hi' })).toBe(false);
+  });
+
+  it('★ SessionEventRouter 三层分发保持窄返回类型且 ProductFeatureEvent 在路由器边界触发宿主副作用', () => {
+    const routerSrc = readFileSync(join(ROOT, 'src', 'main', 'engine', 'session', 'sessionEventRouter.ts'), 'utf8');
+    expect(routerSrc).toMatch(/handleEngineStreamEvent\([\s\S]*?\):\s*\{\s*stop:\s*true\s*\}\s*\|\s*\{\s*stop:\s*false;\s*event:\s*EngineStreamEvent\s*\}/);
+    expect(routerSrc).toMatch(/handleProductFeatureEvent\([\s\S]*?\):\s*\{\s*stop:\s*true\s*\}\s*\|\s*\{\s*stop:\s*false;\s*event:\s*ProductFeatureEvent\s*\}/);
+    expect(routerSrc).toMatch(/handleHostSessionEvent\([\s\S]*?\):\s*\{\s*stop:\s*true\s*\}\s*\|\s*\{\s*stop:\s*false;\s*event:\s*HostSessionEvent\s*\}/);
+
+    const forwarded: EngineEvent[] = [];
+    const emitted: EngineEvent[] = [];
+    const emptyTowerSnapshot: TowerSnapshot = {
+      status: 'not-initialized',
+      missions: [],
+      roster: [],
+      reviewGate: [],
+      inboxCount: 0,
+      findingsCount: 0,
+      readAt: 0,
+    };
+    const refreshTowerSnapshot = vi.fn(async () => emptyTowerSnapshot);
+    const dropTowerSnapshot = vi.fn();
+    const lastUsageSnapshot = new Map([['s1', { used: 100, size: 200_000 }]]);
+    const session: LiveSession = {
+      meta: {
+        id: 's1',
+        engine: 'kimi',
+        title: 'T',
+        cwd: '.',
+        chatMode: 'work',
+        modelId: 'm1',
+        permissionMode: 'default',
+        planMode: false,
+        status: 'running',
+        createdAt: 1,
+        updatedAt: 1,
+        pinned: false,
+      },
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 0,
+      bgAlive: 0,
+      bgPending: 0,
+    };
+    const sessions = new Map<string, LiveSession>([['s1', session]]);
+    const host: EventRouterHost = {
+      sessions,
+      settings: {
+        get: () => ({
+          errorRetry: { enabled: false, maxAttempts: 0, initialDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+          notifications: { taskComplete: false, question: false, error: false },
+          language: 'zh',
+        }),
+      },
+      messageStore: {
+        fold: () => [],
+        append: () => undefined,
+        flush: () => undefined,
+        snapshot: async () => undefined,
+        digestOf: () => '',
+      },
+      changes: {
+        noteTurnEnded: () => undefined,
+        scanTurnEnd: async () => undefined,
+        onTurnStart: async () => undefined,
+        rebindRoot: async () => undefined,
+        noteFileCapable: () => undefined,
+        noteShellPaths: () => undefined,
+        noteOpaqueWrite: () => undefined,
+        noteEdit: () => undefined,
+        noteToolTerminal: () => undefined,
+      },
+      turnInvariants: { observe: () => undefined },
+      lastUsageSnapshot,
+      runtimeSnaps: new Map(),
+      usageSeedCache: new Map(),
+      foldPrevPlanMode: new Map(),
+      seedPreserve: new Set(),
+      seedErroredTurns: new Set(),
+      seedInflight: new Map(),
+      deferredCompletion: new Set(),
+      userStopPending: new Set(),
+      turnError: new Map(),
+      goalStatus: new Map(),
+      goalClocks: new Map(),
+      goalDispatchInFlight: new Set(),
+      steerCancelInFlight: new Map(),
+      pendingGoalDoneMsg: new Map(),
+      scanSettle: new Map(),
+      retryChains: new Map(),
+      retryPromptMarkers: new Map(),
+      turnText: new Map(),
+      turnOpen: new Set(),
+      turnFresh: new Set(),
+      turnFallback: new Map(),
+      turnPlanDoc: new Map(),
+      liveSnippets: new Map(),
+      batchWindowMs: 16,
+      isShuttingDown: () => false,
+      getTarget: () => undefined,
+      notify: () => undefined,
+      uniqueWorktreeEntries: () => [],
+      getBatchQueue: () => [],
+      setBatchQueue: () => undefined,
+      getBatchTimer: () => null,
+      setBatchTimer: () => undefined,
+      getEngineEventTap: () => undefined,
+      failDroppedRemoteOps: () => undefined,
+      bgTasksFor: () => undefined,
+      withSessionTurnId: (_id: string, ev: EngineEvent) => ev,
+      observeAgyRecovery: () => undefined,
+      trackTurnOutputDuration: (_id: string, ev: EngineEvent) => ev,
+      trackUsageCheckpoint: () => undefined,
+      noteAdapterUse: () => undefined,
+      recordSubagentApplyEvidence: () => undefined,
+      stampTurnClock: () => undefined,
+      clearTurnClock: () => undefined,
+      flushBackgroundUsage: () => undefined,
+      markRetiredEpoch: () => undefined,
+      bumpAdapterEpoch: () => 0,
+      persistMetas: () => undefined,
+      sweepIdleAdapters: () => undefined,
+      flushEngineSubagentApply: () => undefined,
+      deliverSessionSystemNote: () => undefined,
+      getMessages: () => [],
+      seedHistoryFor: async () => undefined,
+      noteRuntimeSnap: () => undefined,
+      syncContextWindowForModel: () => undefined,
+      scheduleDeferredRealize: () => undefined,
+      queueBgNotice: () => undefined,
+      announceGoalDone: () => undefined,
+      flushPendingSteerEcho: () => undefined,
+      cancelPendingSteerEcho: () => undefined,
+      replaySeedBudgetForSync: () => 0,
+      queueSeedDocumentUpgrade: () => undefined,
+      refreshTowerSnapshot,
+      dropTowerSnapshot,
+      emitLiveSnippet: () => undefined,
+      emitLocal: (_id: string, ev: EngineEvent) => emitted.push(ev),
+      forward: (_id: string, ev: EngineEvent) => forwarded.push(ev),
+      onEngineEvent: () => undefined,
+      prompt: async () => ({ delivered: true }),
+    };
+
+    const router = new SessionEventRouter(host);
+    // 1) EngineStreamEvent: usage.update(size=0) 自动回填窗口
+    router.onEngineEvent('s1', { type: 'usage.update', used: 256, size: 0 });
+    expect(forwarded.at(-1)).toEqual({ type: 'usage.update', used: 256, size: 200_000 });
+    // 2) ProductFeatureEvent: tower.update 经产品特性处理分支触发补拉/清理快照
+    router.onEngineEvent('s1', { type: 'tower.update', active: true });
+    router.onEngineEvent('s1', { type: 'tower.update', active: false });
+    expect(refreshTowerSnapshot).toHaveBeenCalledWith('s1');
+    expect(dropTowerSnapshot).toHaveBeenCalledWith('s1');
+    // 3) HostSessionEvent: 三层分流直达 emitLocal / forward
+    router.onEngineEvent('s1', { type: 'session.dispatching', active: true });
+    expect(emitted.at(-1)).toEqual({ type: 'session.dispatching', active: true });
   });
 });

@@ -57,11 +57,22 @@ import type {
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
-import { buildToolCard, type ToolCardOpts } from '../toolCard';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { CanonicalLifecycleKernel } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type {
+  CommandCatalogAware,
+  Compactable,
+  DocumentCapable,
+  EngineAdapter,
+  EngineEventSink,
+  Forkable,
+  InFlightUsageSnapshot,
+  NativeInjectable,
+  SteerCancellable,
+  Steerable,
+  TelemetryReadable,
+} from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
 import { L } from '../../i18n';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
@@ -182,9 +193,6 @@ const KNOWN_IGNORED_SSE = new Set([
   'permission.replied',
 ]);
 
-/** 工具卡构造 opts：opencode 现状不做标题清洗（与 v1 口径一致，行为等价）。 */
-const TOOL_CARD_OPTS: ToolCardOpts = { cleanTitle: 'never' };
-
 /**
  * 引擎内部目录的 `external_directory` 白名单（镜像 opencode
  * `packages/util/src/global-roots.ts` 与 v2.0.26 前的 agent 默认权限）。
@@ -218,7 +226,18 @@ function internalDirRules(): Json[] {
   return internalDirRuleCache;
 }
 
-export class OpencodeAdapter implements EngineAdapter {
+export class OpencodeAdapter
+  implements
+    EngineAdapter,
+    Forkable,
+    Compactable,
+    CommandCatalogAware,
+    Steerable,
+    SteerCancellable,
+    DocumentCapable,
+    TelemetryReadable,
+    NativeInjectable
+{
   /** v2 的 `capabilities.input` 是模态数组，PDF 以文档块进模型；
    *  Word/Excel 仍退化成路径附注，由客户端本地抽文本兜底。 */
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf']);
@@ -389,10 +408,6 @@ export class OpencodeAdapter implements EngineAdapter {
     });
     this.toolCards = this.kernel.toolCards;
     this.emit = (ev) => this.kernel.ingest(decodeOpencodeEngineEventToCanonical(ev));
-    const subagentAwareEmit: EngineEventSink = (ev) => {
-      if (ev.type === 'tool.upsert') this.emitSink(ev);
-      else this.emit(ev);
-    };
     this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
@@ -418,7 +433,8 @@ export class OpencodeAdapter implements EngineAdapter {
       getTurnStartedAt: () => this.turnStartedAt,
       isDisposed: () => this.disposed,
       subscribeHub: (dir, sid, fn) => this.hub.subscribe(dir, sid, fn),
-      emit: subagentAwareEmit,
+      toolCards: this.toolCards,
+      emit: (ev) => this.emit(ev),
       emitToolSingle: (frame) => this.kernel.ingest(decodeOpencodeToolUpsertFrame(frame, 'snapshot')),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       settleBg: (bgOpts) => this.bg.settle(bgOpts),
@@ -428,7 +444,6 @@ export class OpencodeAdapter implements EngineAdapter {
       markStepUsage: () => {},
       onChildPermissionAsked: (childSessionId, d) => this.handlePermissionAsked(childSessionId, d),
       onChildFormEvent: (childSessionId, type, d) => this.forms.handleSse(childSessionId, type, d),
-      toolCardOpts: TOOL_CARD_OPTS,
     });
     this.forms = new OpencodeFormFlow({
       getSessionId: () => this.sessionID,
@@ -454,10 +469,8 @@ export class OpencodeAdapter implements EngineAdapter {
       getTurnId: () => this.turnId,
       isTurnActive: () => this.turnActive,
       toolCards: this.toolCards,
-      toolCardOpts: TOOL_CARD_OPTS,
       holdTool: (id) => this.turnWatchdog.holdTool(id),
       releaseTool: (id) => this.turnWatchdog.releaseTool(id),
-      emit: subagentAwareEmit,
       emitPlanUpdate: (turnId, entries) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
       captureSubagentPrompt: (prompt) => captureTaskPrompt(prompt),
       isBgSettled: (callId) => this.subagents.bgTaskCards.get(callId)?.settled === true,
@@ -1086,18 +1099,15 @@ export class OpencodeAdapter implements EngineAdapter {
   /** 子代理父卡开启（幂等）。 */
   private openChildCard(callId: string, toolName: string, description: string | undefined, input: Json): void {
     if (!this.subagents.markOpened(callId, this.turnId)) return;
-    const opened = buildToolCard(
-      {
-        turnId: this.turnId,
-        toolCallId: callId,
-        title: description?.trim() || firstString(input.agent, input.subagent_type, toolName),
-        toolName,
-        toolKind: 'task',
-        status: 'in_progress',
-      },
-      TOOL_CARD_OPTS,
-    );
-    if (opened) this.emitSink(opened);
+    this.toolCards.emitOpen({
+      turnId: this.turnId,
+      toolCallId: callId,
+      mode: 'patch',
+      title: description?.trim() || firstString(input.agent, input.subagent_type, toolName),
+      toolName,
+      toolKind: 'task',
+      status: 'in_progress',
+    });
   }
 
   /** 子代理元数据（model/stats）单帧下发 —— 运行中就让卡面出现模型徽标。 */

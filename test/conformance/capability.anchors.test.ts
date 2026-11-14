@@ -782,7 +782,7 @@ function claude(): {
 describe('锚点 · claude', () => {
   it('claude.goal：setGoal 经 stdin 发 /goal 文本', async () => {
     const { adapter, stdin } = claude();
-    void adapter.setGoal('修好登录');
+    void adapter.setGoal!('修好登录');
     await new Promise((r) => setTimeout(r, 0));
     expect(stdin.writes.some((w) => w.includes('/goal'))).toBe(true);
     await adapter.dispose();
@@ -926,7 +926,7 @@ describe('锚点 · claude', () => {
 
   it('claude.goalState：goal 生命周期事件归一为 goal.update', async () => {
     const { adapter, as, events } = claude();
-    void adapter.setGoal('修好登录');
+    void adapter.setGoal!('修好登录');
     await new Promise((r) => setTimeout(r, 0));
     as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-1', tools: [] }));
     expect(of(events, 'goal.update').length).toBeGreaterThanOrEqual(0);

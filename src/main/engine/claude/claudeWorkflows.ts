@@ -9,7 +9,7 @@ import { settleWorkflowView } from '@shared/workflowSettle';
 import { compatAudit } from '../compatAudit';
 import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolContent } from '../toolCard';
 import type { TurnUsageAccumulator } from '../turnUsage';
 import {
   mapWorkflowAgentState,
@@ -104,10 +104,11 @@ export class ClaudeWorkflows {
         lastEvent: events.at(-1),
         events,
       };
-      const card = buildToolCard(
+      this.host.toolCards.emitOpen(
         {
           turnId: this.host.getTurnId(),
           toolCallId: toolUseId,
+          mode: 'patch',
           title: entry.title,
           toolKind: 'other',
           toolName: 'Monitor',
@@ -115,7 +116,6 @@ export class ClaudeWorkflows {
         },
         { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
       );
-      if (card) this.host.emit(card);
     }
     return true;
   }
@@ -476,10 +476,11 @@ export class ClaudeWorkflows {
   emitWorkflow(toolUseId: string): void {
     const view = this.workflowViews.get(toolUseId);
     if (!view) return;
-    const card = buildToolCard(
+    this.host.toolCards.emitUpsert(
       {
         turnId: this.host.getTurnId(),
         toolCallId: toolUseId,
+        mode: 'patch',
         title: view.name,
         toolKind: 'workflow',
         toolName: 'Workflow',
@@ -488,7 +489,6 @@ export class ClaudeWorkflows {
       },
       { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
     );
-    if (card) this.host.emit(card);
   }
 
   private cleanupWorkflow(toolUseId: string): void {

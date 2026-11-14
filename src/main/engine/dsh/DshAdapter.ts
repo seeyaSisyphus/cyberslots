@@ -63,7 +63,21 @@ import {
   type QuestionFlowStep,
 } from '../lifecycle/questionFlowController';
 import { isWorkflowToolName } from '../workflowView';
-import type { Continuable, EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
+import type {
+  CommandCatalogAware,
+  Compactable,
+  ContextWindowAware,
+  Continuable,
+  EngineAdapter,
+  EngineEventSink,
+  Forkable,
+  Goalable,
+  InFlightUsageSnapshot,
+  SteerCancellable,
+  SteerCancelResult,
+  Steerable,
+  TelemetryReadable,
+} from '../EngineAdapter';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -222,7 +236,19 @@ interface DshPendingSteer {
 }
 
 /** 无 phase 的 workflow 与 subagent 匹配常驻模块已在独立运行时模块内声明。 */
-export class DshAdapter implements EngineAdapter, Continuable {
+export class DshAdapter
+  implements
+    EngineAdapter,
+    Forkable,
+    Compactable,
+    CommandCatalogAware,
+    Steerable,
+    SteerCancellable,
+    Goalable,
+    TelemetryReadable,
+    ContextWindowAware,
+    Continuable
+{
   /** steer 可确认：user/message 事件的 source.rpcId 回显 prompt 的 requestId。 */
   readonly steerConfirmable = true;
 

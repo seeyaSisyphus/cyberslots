@@ -1,10 +1,10 @@
-import { app, type WebContents } from 'electron';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type {
+  AppSettings,
   ChatSelection,
   EngineEvent,
   EngineId,
@@ -38,22 +38,24 @@ import { sliceInheritedHistory } from '@shared/raceContext';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
 import { workspacePathKey } from '../../workspace/workspacePaths';
-import { ENGINE_REGISTRY } from '../engineRegistry';
-import { repairCumulativeClaudeUsage } from '../claude/cumulativeUsageRepair';
+import { asSubagentInspectable } from '../EngineAdapter';
 import { repairUsageInputNormalization } from '../usageInputNormalization';
-import { reconcileOmpToolPlaceholderHistory } from '../ompShared/toolPlaceholder';
 import { recoverInterruptedMessages } from '../historyRecovery';
-import { readWorkflowAgentTranscript } from '../claude/workflowTranscript';
-import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from '../omp/subagentTranscript';
 import type { MessageStore } from '../messageStore';
-import type { DshServerHost } from '../dsh/DshServerHost';
 import {
   SUBAGENT_TRANSCRIPT_CACHE_MAX,
   type LiveSession,
+  type RenderTarget,
   type SubagentTranscriptCacheEntry,
 } from './sessionTypes';
+
+export interface ReconcileLoadedHooks {
+  repairCumulativeClaudeUsage?: (messages: UnifiedMessage[], sessionCreatedAt?: number) => UnifiedMessage[];
+  reconcileOmpToolPlaceholders?: (messages: UnifiedMessage[]) => UnifiedMessage[];
+  reconcileToolHistory?: (engine: EngineId, messages: UnifiedMessage[], sessionId?: string) => UnifiedMessage[];
+  stripsImplausibleContextUsed?: (engine: EngineId) => boolean;
+}
 
 /** 搜索让位间隔：每解析 N 个会话 yield 一次事件循环，防止冷启全库检索冻住主进程。 */
 const SEARCH_YIELD_EVERY = 8;
@@ -70,20 +72,34 @@ interface SearchIndexEntry {
 
 export interface PersistenceHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly messageStore: MessageStore;
-  readonly settings: SettingsStore;
+  readonly messageStore: Pick<
+    MessageStore,
+    'append' | 'patch' | 'flush' | 'snapshot' | 'remove' | 'replaceAll' | 'whenIdle' | 'flushAll' | 'isResident' | 'revOf' | 'get'
+  >;
+  readonly settings: { get: () => Pick<AppSettings, 'workspaces'> };
   readonly userDataDir: string;
-  readonly dshHost: DshServerHost;
   readonly turnText: Map<string, string>;
   readonly turnFallback: Map<string, string>;
   readonly turnPlanDoc: Map<string, string>;
   readonly liveSnippets: Map<string, string>;
-  getTarget: () => WebContents | undefined;
+  getTarget: () => RenderTarget | undefined;
   persistMetas: () => void;
   isScratchChatDir: (meta: SessionMeta) => boolean;
   onMessagesReplaced: (sessionId: string, messages: UnifiedMessage[]) => void;
   messagesFile: (sessionId: string) => string;
   diskMtimeMs: (sessionId: string) => number;
+  ompSubagentTranscriptMaxEntries: number;
+  readHostSubagentTranscript: (
+    engine: EngineId,
+    parentEngineId: string,
+    agentId: string,
+  ) => Promise<WorkflowAgentTranscript | undefined>;
+  readWorkflowAgentTranscript: (dir: string, agentId: string) => Promise<WorkflowAgentTranscript>;
+  readOmpSubagentTranscriptFile: (
+    filePath: string,
+    opts: { parentSessionFile: string; cwd?: string; fromByte: number; seqBase: number },
+  ) => Promise<WorkflowAgentTranscript>;
+  stripLegacyStaleCapabilities: (meta: SessionMeta) => boolean | undefined;
 }
 
 /** 持久化、历史整理、全文检索、子代理转录与计划/赛马卡落盘协调器。 */
@@ -96,6 +112,16 @@ export class SessionPersistenceCoordinator {
   private lastLiveSnippetEmit = 0;
 
   constructor(private readonly host: PersistenceHost) {}
+
+  /** 应用退出（disposeAll，契约 448）：清空子代理转录缓存、串行链、搜索索引及活跃片段订阅。 */
+  clearAll(): void {
+    this.subagentTranscriptCache.clear();
+    this.subagentTranscriptChain.clear();
+    this.searchIndexCache.clear();
+    this._searchIndexBytesTotal = 0;
+    this.liveActivityListeners.clear();
+    this.lastLiveSnippetEmit = 0;
+  }
 
   appendUserMessageFromPrompt(
     sessionId: string,
@@ -142,7 +168,7 @@ export class SessionPersistenceCoordinator {
       .get(sessionId)
       .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
     const dir = card?.content?.workflow?.transcriptDir;
-    if (dir) return readWorkflowAgentTranscript(dir, agentId);
+    if (dir) return this.host.readWorkflowAgentTranscript(dir, agentId);
     const sub = card?.content?.subagent;
     if (card && sub) {
       return this.taskSubagentTranscript(sessionId, messageId, card, agentId, sub);
@@ -167,9 +193,9 @@ export class SessionPersistenceCoordinator {
     }
     if (agentId === undefined && sessionFile === undefined) {
       const s = this.host.sessions.get(sessionId);
-      const adapter = s?.adapter;
-      if (adapter?.listSubagents) {
-        const list = await adapter.listSubagents().catch(() => []);
+      const subInspectable = asSubagentInspectable(s?.adapter);
+      if (subInspectable?.listSubagents) {
+        const list = await subInspectable.listSubagents().catch(() => []);
         const match = list.find((item) => item.parentToolCallId === card.toolCallId);
         if (match) {
           agentId = match.id;
@@ -212,7 +238,7 @@ export class SessionPersistenceCoordinator {
     if (fileToRead !== undefined && parentSessionFile !== undefined) {
       const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
       const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
-      const fileRead = await readOmpSubagentTranscriptFile(fileToRead, {
+      const fileRead = await this.host.readOmpSubagentTranscriptFile(fileToRead, {
         parentSessionFile,
         ...(cwd !== undefined ? { cwd } : {}),
         fromByte,
@@ -221,9 +247,10 @@ export class SessionPersistenceCoordinator {
       if (!fileRead.unavailable && !fileRead.missing) {
         const base = fileRead.reset || cached?.source !== 'file' ? [] : cached.entries;
         const merged = base.concat(fileRead.entries);
+        const maxEntries = this.host.ompSubagentTranscriptMaxEntries;
         const entries =
-          merged.length > OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES
-            ? merged.slice(merged.length - OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES)
+          merged.length > maxEntries
+            ? merged.slice(merged.length - maxEntries)
             : merged;
         const nextSeq =
           fileRead.nextSeq ?? (fileRead.entries.at(-1)?.seq ?? (cached?.nextSeq ?? 0) - 1) + 1;
@@ -266,9 +293,9 @@ export class SessionPersistenceCoordinator {
         source: 'rpc-fallback',
       };
     }
-    const adapter = s?.adapter;
-    if (adapter?.readSubagentTranscript) {
-      const rpc = await adapter
+    const subInspectable = asSubagentInspectable(s?.adapter);
+    if (subInspectable?.readSubagentTranscript) {
+      const rpc = await subInspectable
         .readSubagentTranscript({
           ...(agentId !== undefined ? { subagentId: agentId } : {}),
           ...(fileToRead !== undefined ? { sessionFile: fileToRead } : {}),
@@ -332,11 +359,14 @@ export class SessionPersistenceCoordinator {
   ): Promise<WorkflowAgentTranscript> {
     const s = this.host.sessions.get(sessionId);
     if (!s || !isKnownEngineId(s.meta.engine)) return { entries: [], unavailable: true };
-    const readHost = ENGINE_REGISTRY[s.meta.engine].readHostSubagentTranscript;
-    if (!readHost) return { entries: [], unavailable: true };
     const parentEngineId = s.meta.engineSessionId;
     if (!parentEngineId) return { entries: [], unavailable: true };
-    return readHost(this.host.dshHost, parentEngineId, agentId);
+    const fromHost = await this.host.readHostSubagentTranscript(
+      s.meta.engine,
+      parentEngineId,
+      agentId,
+    );
+    return fromHost ?? { entries: [], unavailable: true };
   }
 
   async markPlanImplemented(sessionId: string, messageId: string): Promise<boolean> {
@@ -594,7 +624,7 @@ export class SessionPersistenceCoordinator {
       }
     }
     try {
-      const dir = join(app.getPath('userData'), 'browser-payloads', meta.id.replace(/[^A-Za-z0-9_-]/g, '_') || 'anon');
+      const dir = join(this.host.userDataDir, 'browser-payloads', meta.id.replace(/[^A-Za-z0-9_-]/g, '_') || 'anon');
       rmSync(dir, { recursive: true, force: true });
     } catch (err) {
       log.warn('session', 'browser payload dir removal failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
@@ -624,7 +654,7 @@ export class SessionPersistenceCoordinator {
           }
           engineMigrated = true;
         }
-        if (isKnownEngineId(meta.engine) && ENGINE_REGISTRY[meta.engine].stripLegacyStaleCapabilities?.(meta)) {
+        if (isKnownEngineId(meta.engine) && this.host.stripLegacyStaleCapabilities?.(meta)) {
           engineMigrated = true;
         }
         if ((meta.permissionMode as string) === 'plan') {
@@ -697,12 +727,20 @@ export function reconcileLoadedMessages(
   raceById?: (raceId: string) => RaceGroup | undefined,
   engine?: EngineId,
   sessionId?: string,
+  hooks?: ReconcileLoadedHooks,
 ): UnifiedMessage[] {
-  const repaired = repairCumulativeClaudeUsage(messages, sessionCreatedAt);
+  const repaired = hooks?.repairCumulativeClaudeUsage
+    ? hooks.repairCumulativeClaudeUsage(messages, sessionCreatedAt)
+    : messages;
   const normalized = repairUsageInputNormalization(repaired);
-  const reconcileToolHistory = engine && isKnownEngineId(engine) ? ENGINE_REGISTRY[engine].reconcileToolHistory : undefined;
-  const withToolHistory = reconcileToolHistory ? reconcileToolHistory(normalized, sessionId) : normalized;
-  const reconciled = reconcilePersistedMessages(reconcileOmpToolPlaceholderHistory(withToolHistory));
+  const withToolHistory =
+    engine && isKnownEngineId(engine) && hooks?.reconcileToolHistory
+      ? hooks.reconcileToolHistory(engine, normalized, sessionId)
+      : normalized;
+  const withPlaceholders = hooks?.reconcileOmpToolPlaceholders
+    ? hooks.reconcileOmpToolPlaceholders(withToolHistory)
+    : withToolHistory;
+  const reconciled = reconcilePersistedMessages(withPlaceholders, hooks?.stripsImplausibleContextUsed);
   return raceById ? healRaceResultCards(reconciled, raceById) : reconciled;
 }
 
@@ -785,7 +823,10 @@ export function healRaceResultCards(
   return out;
 }
 
-export function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[] {
+export function reconcilePersistedMessages(
+  messages: UnifiedMessage[],
+  stripsImplausibleContextUsed?: (engine: EngineId) => boolean,
+): UnifiedMessage[] {
   let changed = false;
   const out: UnifiedMessage[] = [];
   for (const m of messages) {
@@ -811,7 +852,7 @@ export function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedM
       m.kind === 'turn_end' &&
       m.engine &&
       isKnownEngineId(m.engine) &&
-      ENGINE_REGISTRY[m.engine].stripsImplausibleContextUsed &&
+      stripsImplausibleContextUsed?.(m.engine) &&
       isImplausibleContextUsed(m.usage?.contextUsed, m.usage?.contextMax)
     ) {
       changed = true;

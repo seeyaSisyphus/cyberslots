@@ -28,7 +28,20 @@ import type {
   ToolCallContent,
   KimiCatalogModel,
 } from '@shared/types';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type {
+  Compactable,
+  DocumentCapable,
+  EngineAdapter,
+  EngineEventSink,
+  Forkable,
+  Goalable,
+  InFlightUsageSnapshot,
+  SessionLifecycleFacet,
+  Steerable,
+  Swarmable,
+  TelemetryReadable,
+  Towerable,
+} from '../EngineAdapter';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { ToolCardController } from '../lifecycle/toolCardController';
@@ -160,7 +173,19 @@ export interface KimiKapAdapterOptions {
 }
 
 
-export class KimiKapAdapter implements EngineAdapter {
+export class KimiKapAdapter
+  implements
+    EngineAdapter,
+    Forkable,
+    SessionLifecycleFacet,
+    Compactable,
+    Steerable,
+    DocumentCapable,
+    Goalable,
+    Swarmable,
+    Towerable,
+    TelemetryReadable
+{
   /** KAP 协议层：非图片附件统一走 POST /files 上传 + {type:'file'} 原生
    *  附件块，PDF/Word/Excel 由服务端/模型决定如何消费，客户端不再重复抽文本。 */
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx']);

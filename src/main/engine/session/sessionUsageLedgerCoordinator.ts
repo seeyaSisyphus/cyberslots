@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  type AppSettings,
   type EngineId,
   type EngineUsageRow,
   type ModelUsageRow,
@@ -16,7 +17,6 @@ import { stripGatewaySegments, stripModelVariantSuffix } from '@shared/modelName
 import { isInheritedTurnEnd, normalizeTurnUsage } from '@shared/usageSummary';
 import { isImplausibleContextUsed } from '@shared/usageSeed';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
 import { writeJsonAtomic } from '../../util/atomicFile';
 import {
   estimateRowCostUsd,
@@ -41,7 +41,6 @@ import {
   diffLedgerRows,
 } from '../claude/cumulativeUsageRepair';
 import { resolveClaudeActualModelId } from '../claude/resolveClaude';
-import { ENGINE_REGISTRY, isLiveEngineId } from '../engineRegistry';
 import type { MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
 
@@ -61,15 +60,19 @@ export interface UsageRowCacheEntry {
 
 export interface UsageLedgerHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly messageStore: MessageStore;
-  readonly settings: SettingsStore;
+  readonly messageStore: Pick<
+    MessageStore,
+    'evictIfIdle' | 'isResident' | 'stamp' | 'diskStamp' | 'get' | 'mutatedAtOfIfResident'
+  >;
+  readonly settings: { get: () => Pick<AppSettings, 'cnyRate' | 'usageGrouping'> };
   readonly userDataDir: string;
-  readonly usageLedger: UsageLedger;
-  readonly usageRollbackLedger: UsageLedger;
-  readonly usageCheckpointLedger: UsageLedger;
-  readonly directUsage: DirectUsageRecorder;
+  readonly usageLedger: Pick<UsageLedger, 'entries'>;
+  readonly usageRollbackLedger: Pick<UsageLedger, 'entries'>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'entries'>;
+  readonly directUsage: Pick<DirectUsageRecorder, 'entries'>;
   messagesFile: (sessionId: string) => string;
   diskMtimeMs: (sessionId: string) => number;
+  tagsUsageRepairedOnWrite: (engine: LedgerEngineId) => boolean;
   usageRows: (
     sessionId: string,
     fallbackModel?: string,
@@ -446,6 +449,12 @@ export class SessionUsageLedgerCoordinator {
     }
   }
 
+  /** 应用退出（disposeAll，契约 448）：先销毁定时器再清空行级缓存。 */
+  clearAll(): void {
+    this.disposeTimers();
+    this.usageRowCache.clear();
+  }
+
   usageRowCacheFresh(
     sessionId: string,
     hit: { resident?: boolean; gen?: string; stamp?: string; diskStamp?: string },
@@ -564,8 +573,7 @@ export class SessionUsageLedgerCoordinator {
   repairLedgerRows(sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]): UsageRow[] {
     if (
       !engine ||
-      !isLiveEngineId(engine) ||
-      !ENGINE_REGISTRY[engine].tagsUsageRepairedOnWrite ||
+      !this.host.tagsUsageRepairedOnWrite(engine) ||
       !rows.some((r) => r.byModel?.length && !r.usageRepaired)
     ) {
       return rows as UsageRow[];

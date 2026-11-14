@@ -78,8 +78,9 @@ describe('Phase 5 · 主进程类型化拒绝（不为 unsupported 冷启动引�
     const ensure = body.indexOf('await this.ensureRuntime(s)');
     expect(declCheck).toBeGreaterThan(0);
     expect(ensure).toBeGreaterThan(declCheck);
-    // 仍保留实例兜底检查（版本门引擎可能构造期摘方法）。
-    expect(body).toMatch(/if \(!s\.adapter\?\.compact\)/);
+    // 仍保留实例兜底检查（版本门引擎可能构造期摘方法；facet 迁移后经 asCompactable 判定）。
+    const instanceCheck = body.search(/const compactable = asCompactable\(s\.adapter\)[\s\S]*if \(!compactable\)|if \(!s\.adapter\?\.compact\)/);
+    expect(instanceCheck).toBeGreaterThan(ensure);
   });
 
   it('★ 拒绝是类型化错误（含引擎名与「不支持上下文压缩」），不是静默返回', () => {

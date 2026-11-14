@@ -8,9 +8,8 @@
  */
 
 import type { PlanEntry, ToolCallContent } from '@shared/types';
-import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { buildToolCard, buildToolContent, type ToolCardOpts } from '../toolCard';
+import { buildToolContent } from '../toolCard';
 import { compatAudit } from '../compatAudit';
 import { TODO_TOOL, todoSnapshot } from './opencodeProtocol';
 import {
@@ -28,10 +27,8 @@ export interface OpencodeToolEventsHost {
   getTurnId: () => number;
   isTurnActive: () => boolean;
   toolCards: ToolCardController;
-  toolCardOpts: ToolCardOpts;
   holdTool: (callId: string) => void;
   releaseTool: (callId: string) => void;
-  emit: EngineEventSink;
   emitPlanUpdate: (turnId: number, entries: PlanEntry[]) => void;
   captureSubagentPrompt: (prompt: unknown) => { taskPrompt?: string } | undefined;
   isBgSettled: (callId: string) => boolean;
@@ -90,20 +87,15 @@ export class OpencodeToolEvents {
     switch (type) {
       case 'session.tool.input.started': {
         if (isTodo) return;
-        const frame = {
+        this.host.toolCards.emitOpen({
           turnId,
           toolCallId: callId,
+          mode: 'patch',
           title: this.toolTitles.get(callId) ?? name,
           toolKind: mapToolKind(name),
           toolName: name,
-          status: 'in_progress' as const,
-        };
-        if (name === SUBAGENT_TOOL) {
-          const card = buildToolCard(frame, this.host.toolCardOpts);
-          if (card) this.host.emit(card);
-          return;
-        }
-        this.host.toolCards.emitOpen({ ...frame, mode: 'patch' });
+          status: 'in_progress',
+        });
         return;
       }
       case 'session.tool.progress': {
@@ -129,22 +121,17 @@ export class OpencodeToolEvents {
         const subjectRaw = firstString(input.description, input.command, input.pattern, input.path);
         const subject = subjectRaw && subjectRaw.trim() ? subjectRaw : name;
         this.toolTitles.set(callId, subject);
-        const frame = {
+        this.host.toolCards.emitOpen({
           turnId,
           toolCallId: callId,
+          mode: 'patch',
           title: subject,
           toolKind: mapToolKind(name),
           toolName: name,
-          status: 'in_progress' as const,
+          status: 'in_progress',
           content,
           locations: loc ? [loc] : undefined,
-        };
-        if (name === SUBAGENT_TOOL) {
-          const card = buildToolCard(frame, this.host.toolCardOpts);
-          if (card) this.host.emit(card);
-          return;
-        }
-        this.host.toolCards.emitOpen({ ...frame, mode: 'patch' });
+        });
         return;
       }
       case 'session.tool.success':

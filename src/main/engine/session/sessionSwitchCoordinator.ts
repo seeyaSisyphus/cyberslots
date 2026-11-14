@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type {
+  AppSettings,
   EngineEvent,
   EngineId,
   EngineSwitchFit,
@@ -24,11 +25,14 @@ import { inheritPermissionMode, normalizePermissionMode } from '@shared/permissi
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
-import { worktreeService } from '../../worktree/WorktreeService';
-import type { FacetedEngineAdapter } from '../EngineAdapter';
-import { ENGINE_REGISTRY } from '../engineRegistry';
+import {
+  asDocumentCapable,
+  asForkSourceable,
+  asForkable,
+  asNativeInjectable,
+  type FacetedEngineAdapter,
+} from '../EngineAdapter';
 import { codecFor, type NativeCodec, type NativeCodecStats } from '../codec';
 import {
   planSwitchMeasurement,
@@ -51,9 +55,6 @@ import {
   textSeedFits,
 } from '../historySeed';
 import type { MessageStore } from '../messageStore';
-import { resolveModelContextWindow } from '../modelContextWindow';
-import type { DshCatalogService } from '../dsh/DshCatalog';
-import type { OpencodeServerHost } from '../opencode/OpencodeServerHost';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import {
   buildUnexpectedSeedDowngradeNote,
@@ -71,10 +72,9 @@ import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
 
 export interface SwitchHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: SettingsStore;
+  readonly settings: { get: () => AppSettings };
   readonly messageStore: MessageStore;
-  readonly opencodeHost: OpencodeServerHost;
-  readonly dshCatalog: DshCatalogService;
+  resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
   readonly forkEngineInflight: Map<string, Promise<SessionMeta>>;
   readonly compactingSessions: Set<string>;
@@ -82,6 +82,20 @@ export interface SwitchHost {
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
   readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
   readonly seedInflight: Map<string, Promise<unknown>>;
+  readonly worktree: {
+    forkFrom: (
+      wt: SessionWorktree,
+      engine: EngineId,
+    ) => Promise<{
+      worktree: SessionWorktree;
+      warnings: string[];
+      pathMap: Array<{ from: string; to: string }>;
+    }>;
+    markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
+    cleanup: (wt: SessionWorktree) => Promise<void>;
+  };
+  supportsAgentPreset: (engine: EngineId) => boolean;
+  checkTargetModelIssue: (engine: EngineId, modelId: string) => Promise<EngineSwitchPlan['targetModelIssue']>;
   require: (sessionId: string) => LiveSession;
   hasPendingWork: (sessionId: string, ignoreIdleAdapter?: boolean, ignoreStarting?: boolean) => boolean;
   ensureRuntime: (s: LiveSession) => Promise<void>;
@@ -164,10 +178,10 @@ export class SessionSwitchCoordinator {
     let cwd = src.meta.cwd;
     let workspaceRoots = src.meta.workspaceRoots;
     if (src.meta.worktree) {
-      const fk = await worktreeService.forkFrom(src.meta.worktree, src.meta.engine);
+      const fk = await this.host.worktree.forkFrom(src.meta.worktree, src.meta.engine);
       forkedWorktree = fk.worktree;
       forkedWarnings = fk.warnings;
-      await worktreeService.markOwnership(forkedWorktree, { sessionId: id, engine: src.meta.engine }).catch((err) => {
+      await this.host.worktree.markOwnership(forkedWorktree, { sessionId: id, engine: src.meta.engine }).catch((err) => {
         log.warn('worktree', 'ownership mark failed on fork', { sessionId: id }, err instanceof Error ? err : undefined);
       });
       const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
@@ -181,13 +195,15 @@ export class SessionSwitchCoordinator {
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
     const preferLazyFork = cwdChanged && CWD_BOUND_SESSION_ENGINES.has(src.meta.engine);
+    const forkable = asForkable(src.adapter);
     const native =
-      !seedOnly && !fileFork?.parentOverflowing && !hasFileFork && !preferLazyFork && src.adapter?.fork
-        ? await src.adapter.fork()
+      !seedOnly && !fileFork?.parentOverflowing && !hasFileFork && !preferLazyFork && forkable
+        ? await forkable.fork()
         : null;
+    const forkSourceable = asForkSourceable(src.adapter);
     const lazyFork =
-      !seedOnly && !fileFork?.parentOverflowing && !hasFileFork && !native && src.adapter?.forkSource
-        ? await src.adapter.forkSource()
+      !seedOnly && !fileFork?.parentOverflowing && !hasFileFork && !native && forkSourceable
+        ? await forkSourceable.forkSource()
         : null;
     const useSeed = !(native || hasFileFork || lazyFork);
     const effectiveHistory = useSeed
@@ -307,7 +323,7 @@ export class SessionSwitchCoordinator {
     const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
     const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
     const targetPreset =
-      !ENGINE_REGISTRY[engine].supportsAgentPreset
+      !this.host.supportsAgentPreset(engine)
         ? undefined
         : opts?.agentPreset ||
           (engineChanged ? defaults?.agentPreset || undefined : src.meta.agentPreset) ||
@@ -336,7 +352,7 @@ export class SessionSwitchCoordinator {
     const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
     const { targetModel } = this.resolveSwitchTarget(src, engine, opts);
     const resolvedWindow = targetModel
-      ? await resolveModelContextWindow(engine, targetModel, { opencodeHost: this.host.opencodeHost, dshCatalog: this.host.dshCatalog })
+      ? await this.host.resolveModelContextWindow(engine, targetModel)
       : undefined;
     const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel);
     const nativeCapable = this.nativeHandoverCapable(engine, targetModel, history);
@@ -395,10 +411,7 @@ export class SessionSwitchCoordinator {
     modelId: string,
   ): Promise<EngineSwitchPlan['targetModelIssue']> {
     if (!modelId) return undefined;
-    return ENGINE_REGISTRY[engine].checkTargetModelIssue?.(modelId, {
-      opencodeHost: this.host.opencodeHost,
-      dshCatalog: this.host.dshCatalog,
-    });
+    return this.host.checkTargetModelIssue(engine, modelId);
   }
 
   keepProseFitFor(
@@ -455,8 +468,8 @@ export class SessionSwitchCoordinator {
         closeSession: (sid) => this.host.close(sid),
         patchDividerDetail: (sid, detail) => this.patchDividerDetail(sid, detail),
         documentNativeExtensions: (target) => this.host.documentPlan(target as LiveSession).nativeExtensions,
-        adapterModelDocumentExtensions: () => s.adapter?.modelDocumentExtensions?.(),
-        nativeInjectTransport: () => adapter.nativeInjectTransport?.(),
+        adapterModelDocumentExtensions: () => asDocumentCapable(s.adapter)?.modelDocumentExtensions?.(),
+        nativeInjectTransport: () => asNativeInjectable(adapter)?.nativeInjectTransport(),
       },
       s,
     );
@@ -496,10 +509,7 @@ export class SessionSwitchCoordinator {
     if (!s || (this.host.lastUsageSnapshot.get(sessionId)?.size ?? 0) > 0 || (s.meta.contextWindow ?? 0) > 0) return sync;
     const modelAtRequest = s.meta.modelId;
     const size = await Promise.race([
-      resolveModelContextWindow(s.meta.engine, s.meta.modelId, {
-        opencodeHost: this.host.opencodeHost,
-        dshCatalog: this.host.dshCatalog,
-      }),
+      this.host.resolveModelContextWindow(s.meta.engine, s.meta.modelId),
       new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
     ]).catch(() => undefined);
     if (size && size > 0 && s.meta.modelId === modelAtRequest && s.meta.contextWindow !== size) {
@@ -512,7 +522,7 @@ export class SessionSwitchCoordinator {
   async forkWindowFor(engine: SessionMeta['engine'], modelId: string, persisted?: number): Promise<number | undefined> {
     if (persisted && persisted > 0) return persisted;
     const size = await Promise.race([
-      resolveModelContextWindow(engine, modelId, { opencodeHost: this.host.opencodeHost, dshCatalog: this.host.dshCatalog }),
+      this.host.resolveModelContextWindow(engine, modelId),
       new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
     ]).catch(() => undefined);
     if (!size || size <= 0) {
@@ -743,10 +753,10 @@ export class SessionSwitchCoordinator {
     let cwd = src.meta.cwd;
     let workspaceRoots = src.meta.workspaceRoots;
     if (src.meta.worktree) {
-      const fk = await worktreeService.forkFrom(src.meta.worktree, engine);
+      const fk = await this.host.worktree.forkFrom(src.meta.worktree, engine);
       forkedWorktree = fk.worktree;
       forkedWarnings = fk.warnings;
-      await worktreeService.markOwnership(forkedWorktree, { sessionId: id, engine }).catch((err) => {
+      await this.host.worktree.markOwnership(forkedWorktree, { sessionId: id, engine }).catch((err) => {
         log.warn('worktree', 'ownership mark failed on engine fork', { sessionId: id }, err instanceof Error ? err : undefined);
       });
       const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
@@ -781,7 +791,7 @@ export class SessionSwitchCoordinator {
     const seedText = seed?.text ?? '';
     if (handover.mode === 'full' && !nativeish && !textSeedFits(plan.window, seedText.length, engine)) {
       if (forkedWorktree) {
-        await worktreeService.cleanup(forkedWorktree).catch((err) => {
+        await this.host.worktree.cleanup(forkedWorktree).catch((err) => {
           log.warn('worktree', 'cleanup after rejected full handover failed', { sessionId, engine }, err);
         });
       }

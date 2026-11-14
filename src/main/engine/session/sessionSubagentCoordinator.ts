@@ -1,7 +1,9 @@
 import type {
+  AppSettings,
   EngineEvent,
   EngineId,
   PermissionMode,
+  ResolvedSubagentDef,
   SessionMeta,
   SubagentApplyStatus,
   UnifiedMessage,
@@ -17,13 +19,7 @@ import {
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { SettingsStore } from '../../config/settings';
-import {
-  ENGINE_REGISTRY,
-  resolveSubagentDefsForMeta,
-  type EngineHostRefs,
-} from '../engineRegistry';
-import type { FacetedEngineAdapter } from '../EngineAdapter';
+import { asSessionLifecycleFacet, asSubagentConfigurable, type FacetedEngineAdapter } from '../EngineAdapter';
 import type { EngineCliUpdateBlocker } from '../engineCliUpdate';
 import { cliUpdateBlockersOf, type CliUpdateBusyFacts } from '../cliUpdateBusyGate';
 import type { MessageStore } from '../messageStore';
@@ -31,9 +27,8 @@ import type { LiveSession } from './sessionTypes';
 
 export interface SubagentHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: SettingsStore;
-  readonly messageStore: MessageStore;
-  readonly hosts: EngineHostRefs;
+  readonly settings: { get: () => AppSettings };
+  readonly messageStore: Pick<MessageStore, 'patch'>;
   readonly subagentApplyPending: Map<EngineId, Set<string>>;
   readonly sharedSubagentApplyPending: Set<EngineId>;
   readonly subagentEvidence: Map<EngineId, 'ack' | 'assumed'>;
@@ -63,6 +58,16 @@ export interface SubagentHost {
   getPermissionInterceptor: () => ((requestId: string, optionId?: string) => boolean) | undefined;
   getOnSubagentApplyStatus: () => ((status: SubagentApplyStatus) => void) | undefined;
   getOnEngineIdleForCliUpdate: () => ((engine: EngineId) => void) | undefined;
+  listEngineIds: () => readonly EngineId[];
+  attachHostConfigProviders: (
+    getSettings: () => AppSettings,
+    onApplyChange: (engine: EngineId) => void,
+  ) => void;
+  restartSharedHostForSubagents: (engine: EngineId) => 'restarted' | 'external-adopted' | undefined;
+  subagentApplyDegradedReason: (engine: EngineId) => 'external' | 'residual' | undefined;
+  externalEngineRunning: (engine: EngineId) => boolean;
+  stopSharedHostSync: (engine: EngineId) => void;
+  resolveSubagentDefsForMeta: (meta: SessionMeta, settings: AppSettings) => ResolvedSubagentDef[];
 }
 
 /** 子代理生效状态机、模型/权限设置与 CLI 升级热停协调器。 */
@@ -70,13 +75,10 @@ export class SessionSubagentCoordinator {
   constructor(private readonly host: SubagentHost) {}
 
   attachHostConfigProviders(): void {
-    for (const desc of Object.values(ENGINE_REGISTRY)) {
-      desc.attachConfigProviders?.(
-        this.host.hosts,
-        () => this.host.settings.get(),
-        () => this.notifySubagentApply(desc.id),
-      );
-    }
+    this.host.attachHostConfigProviders(
+      () => this.host.settings.get(),
+      (engine) => this.notifySubagentApply(engine),
+    );
   }
 
   recordSubagentApplyEvidence(engine: EngineId, evidence: 'ack' | 'assumed'): void {
@@ -134,7 +136,7 @@ export class SessionSubagentCoordinator {
     }
     this.host.sharedSubagentApplyPending.delete(engine);
     try {
-      const outcome = ENGINE_REGISTRY[engine].restartSharedHostForSubagents?.(this.host.hosts);
+      const outcome = this.host.restartSharedHostForSubagents(engine);
       if (outcome === 'external-adopted') {
         log.warn('session', 'shared subagent config not applied (external host adopted)', { engine });
         this.notifySubagentApply(engine);
@@ -169,10 +171,7 @@ export class SessionSubagentCoordinator {
   }
 
   subagentApplyDegradedFor(engine: EngineId): 'external' | 'residual' | undefined {
-    return ENGINE_REGISTRY[engine].subagentApplyDegradedReason?.(
-      this.host.settings.get(),
-      this.host.hosts,
-    );
+    return this.host.subagentApplyDegradedReason(engine);
   }
 
   computeSubagentApplyStatus(engine: EngineId): SubagentApplyStatus {
@@ -211,8 +210,8 @@ export class SessionSubagentCoordinator {
   }
 
   pushSubagentApplyStatus(): void {
-    const degradedNow = Object.values(ENGINE_REGISTRY)
-      .map((desc) => desc.id)
+    const degradedNow = this.host
+      .listEngineIds()
       .filter((e) => this.subagentApplyDegradedFor(e));
     const engines = new Set<EngineId>([
       ...this.host.subagentApplyPending.keys(),
@@ -264,20 +263,22 @@ export class SessionSubagentCoordinator {
     const s = this.host.require(sessionId);
     if (s.starting) await s.starting;
     if (!s.adapter) await this.host.ensureRuntime(s);
-    if (!s.adapter?.takeoverSession) {
+    const lifecycle = asSessionLifecycleFacet(s.adapter);
+    if (!lifecycle?.takeoverSession) {
       throw new Error(L('当前引擎不支持会话接管', 'This engine does not support session takeover'));
     }
-    await s.adapter.takeoverSession();
+    await lifecycle.takeoverSession();
   }
 
   async reloadSession(sessionId: string): Promise<void> {
     const s = this.host.require(sessionId);
     if (s.starting) await s.starting;
     if (!s.adapter) await this.host.ensureRuntime(s);
-    if (!s.adapter?.reloadSession) {
+    const lifecycle = asSessionLifecycleFacet(s.adapter);
+    if (!lifecycle?.reloadSession) {
       throw new Error(L('当前引擎不支持会话重载', 'This engine does not support session reload'));
     }
-    await s.adapter.reloadSession();
+    await lifecycle.reloadSession();
   }
 
   async setSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void> {
@@ -307,8 +308,8 @@ export class SessionSubagentCoordinator {
       patch: { subagentOverrides: s.meta.subagentOverrides },
     });
     this.host.persistMetas();
-    const defs = resolveSubagentDefsForMeta(s.meta, this.host.settings.get());
-    await s.adapter?.setSubagentModels?.(defs);
+    const defs = this.host.resolveSubagentDefsForMeta(s.meta, this.host.settings.get());
+    await asSubagentConfigurable(s.adapter)?.setSubagentModels?.(defs);
     this.markSubagentApplyPending(engine, sessionId);
     log.info('session', 'subagent model set', { sessionId, engine, slug, model, prev });
   }
@@ -320,8 +321,9 @@ export class SessionSubagentCoordinator {
     const settings = this.host.settings.get();
     for (const [sessionId, s] of this.host.sessions) {
       if (!engines.has(s.meta.engine)) continue;
-      if (!s.adapter?.setSubagentModels) continue;
-      s.adapter.setSubagentModels(resolveSubagentDefsForMeta(s.meta, settings));
+      const subConfig = asSubagentConfigurable(s.adapter);
+      if (!subConfig?.setSubagentModels) continue;
+      subConfig.setSubagentModels(this.host.resolveSubagentDefsForMeta(s.meta, settings));
       log.info('session', 'subagent roles refreshed', { sessionId, engine: s.meta.engine });
     }
     for (const engine of engines) this.markSubagentApplyPending(engine);
@@ -334,9 +336,10 @@ export class SessionSubagentCoordinator {
     );
     for (const [sessionId, s] of this.host.sessions) {
       if (!engines.has(s.meta.engine)) continue;
-      s.adapter?.setBuiltinAgentSwitches?.(settings.builtinAgentSwitches);
-      s.adapter?.setBuiltinAgentTakeovers?.(settings.builtinAgentTakeovers);
-      if (s.adapter?.setBuiltinAgentSwitches || s.adapter?.setBuiltinAgentTakeovers) {
+      const subConfig = asSubagentConfigurable(s.adapter);
+      subConfig?.setBuiltinAgentSwitches?.(settings.builtinAgentSwitches);
+      subConfig?.setBuiltinAgentTakeovers?.(settings.builtinAgentTakeovers);
+      if (subConfig?.setBuiltinAgentSwitches || subConfig?.setBuiltinAgentTakeovers) {
         log.info('session', 'builtin agent overrides refreshed', {
           sessionId,
           engine: s.meta.engine,
@@ -380,7 +383,7 @@ export class SessionSubagentCoordinator {
 
   externalEngineRunning(engine: EngineId): boolean {
     try {
-      return ENGINE_REGISTRY[engine].externalEngineRunning?.(this.host.hosts) === true;
+      return this.host.externalEngineRunning(engine);
     } catch {
       return false;
     }
@@ -412,7 +415,7 @@ export class SessionSubagentCoordinator {
       }
     }
     try {
-      ENGINE_REGISTRY[engine].stopSharedHostSync?.(this.host.hosts);
+      this.host.stopSharedHostSync(engine);
     } catch (err) {
       log.warn('session', 'shared engine stop failed for CLI update', { engine }, err);
     }

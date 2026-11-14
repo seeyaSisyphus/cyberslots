@@ -10,7 +10,7 @@ import type {
 } from '@shared/types';
 import { L } from '../../i18n';
 import { stripMetaForBroadcast, metaNeedsBroadcastStrip } from '../../tower/towerMigration';
-import type { FacetedEngineAdapter } from '../EngineAdapter';
+import { asCommandCatalogAware, type FacetedEngineAdapter } from '../EngineAdapter';
 import type { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
 
 /** dsh 子代理转录的快照消息窗口（见 dshTranscript 读取口径）。 */
@@ -131,7 +131,7 @@ export async function awaitFirstCommandCatalog(
   } catch {
     return;
   }
-  const ready = s.adapter?.commandsReady;
+  const ready = asCommandCatalogAware(s.adapter)?.commandsReady;
   if (!ready) return;
   await Promise.race([ready, commandCatalogReadyCap()]);
 }
@@ -160,3 +160,9 @@ export interface EngineManagerSharedDeps {
 }
 
 export type EngineIdKeyed = EngineId;
+
+/** 渲染端广播目标结构契约（结构化兼容 Electron WebContents，隔离 electron 包依赖）。 */
+export interface RenderTarget {
+  isDestroyed(): boolean;
+  send(channel: string, ...args: unknown[]): void;
+}

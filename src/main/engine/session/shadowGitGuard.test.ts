@@ -74,6 +74,7 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
     },
     userDataDir: () => dir,
     now: () => nowMs,
+    emitShadowEvent: (event) => shadowEventBus.emit('shadow-git-event', event),
   };
   return {
     guard: new ShadowGitGuard(host),

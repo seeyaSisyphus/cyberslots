@@ -101,6 +101,14 @@ export class SteerEchoTracker {
     this.pending.delete(sessionId);
   }
 
+  /** 应用退出（disposeAll）：清全部会话待回显定时器与台账，防退出后定时器孤立触发。 */
+  clearAll(): void {
+    for (const byMessage of this.pending.values()) {
+      for (const entry of byMessage.values()) clearTimeout(entry.timer);
+    }
+    this.pending.clear();
+  }
+
   /** 该会话是否有待确认的 steer（消息常驻淘汰与 adapter 挂起的忙碌判据）。 */
   hasPending(sessionId: string): boolean {
     return this.pending.has(sessionId);

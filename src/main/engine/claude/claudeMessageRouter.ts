@@ -14,7 +14,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolContent } from '../toolCard';
 import { bucketsToBreakdown } from '../turnUsage';
 import { isWorkflowToolName } from '../workflowView';
 import type { ClaudeAgentInit } from './claudeAgentInit';
@@ -175,41 +175,42 @@ export class ClaudeMessageRouter {
     if (!elapsedChanged && !retry && !clearedRetry) return;
     const isBg =
       this.host.subagents.bgTaskToolUses.has(toolUseId) || this.host.subagents.bgSniffedToolUses.has(toolUseId);
-    const card = buildToolCard({
+    const card = {
       turnId: this.host.getTurnId(),
       toolCallId: toolUseId,
+      mode: 'patch' as const,
       content: {
         ...(elapsedChanged ? { elapsedMs: elapsedSec * 1000 } : {}),
         ...(retry ? { retry } : {}),
         ...(clearedRetry ? { retry: undefined } : {}),
         ...(isBg ? { background: true } : {}),
       },
-    });
-    if (card) this.host.emit(card);
+    };
+    this.host.toolCards.emitOpen(card);
   }
 
   private emitToolRetry(toolCallId: string, retry: NonNullable<ToolCallContent['retry']>): void {
     this.retryToolUses.add(toolCallId);
     const isBg =
       this.host.subagents.bgTaskToolUses.has(toolCallId) || this.host.subagents.bgSniffedToolUses.has(toolCallId);
-    const card = buildToolCard({
+    this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId,
+      mode: 'patch',
       content: buildToolContent({ retry, ...(isBg ? { background: true } : {}) }),
     });
-    if (card) this.host.emit(card);
   }
 
   private clearToolRetry(toolCallId: string): void {
     if (!this.retryToolUses.delete(toolCallId)) return;
     const isBg =
       this.host.subagents.bgTaskToolUses.has(toolCallId) || this.host.subagents.bgSniffedToolUses.has(toolCallId);
-    const card = buildToolCard({
+    this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId,
+      mode: 'patch',
       content: { retry: undefined, ...(isBg ? { background: true } : {}) },
     });
-    if (card) this.host.emit(card);
   }
 
   handleToolUseSummary(ev: Record<string, unknown>): void {
@@ -228,12 +229,12 @@ export class ClaudeMessageRouter {
     const key = `${target}\u0000${summary}`;
     if (this.toolSummarySeen.has(key)) return;
     boundedSetAdd(this.toolSummarySeen, key, MAX_TOOL_SUMMARIES);
-    const card = buildToolCard({
+    this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId: target,
+      mode: 'patch',
       content: buildToolContent({ groupSummary: summary }),
     });
-    if (card) this.host.emit(card);
   }
 
   // ------------------------------------------------ stream_event & message
@@ -377,12 +378,12 @@ export class ClaudeMessageRouter {
       if (card && !card.model) {
         card.model = frameModel;
         this.host.agentInit.auditSubagentModelDrift(subagentId, card);
-        const metaFrame = buildToolCard({
+        this.host.toolCards.emitOpen({
           turnId: this.host.getTurnId(),
           toolCallId: subagentId,
+          mode: 'patch',
           content: buildToolContent({ subagent: toSubagentMeta(card) }),
         });
-        if (metaFrame) this.host.emit(metaFrame);
       }
     }
   }
@@ -594,22 +595,26 @@ export class ClaudeMessageRouter {
         },
       });
       if (sub) {
-        const lateFrame = buildToolCard({ turnId, toolCallId: id, content: buildToolContent({ subagent: sub }) });
-        if (lateFrame) this.host.emit(lateFrame);
+        this.host.toolCards.emitOpen({
+          turnId,
+          toolCallId: id,
+          mode: 'patch',
+          content: buildToolContent({ subagent: sub }),
+        });
       }
     }
     if (this.host.subagents.bgSniffedToolUses.has(id) || this.host.subagents.bgReceiptTombstones.has(id)) {
       if (!this.host.subagents.bgReceiptTombstones.has(id)) {
-        const receipt = buildToolCard({
+        this.host.toolCards.emitOpen({
           turnId,
           toolCallId: id,
+          mode: 'patch',
           content: buildToolContent({
             background: true,
             receipt: true,
             text: L('已在后台运行，完成后自动汇报…', 'Running in background — will report back on completion…'),
           }),
         });
-        if (receipt) this.host.emit(receipt);
       }
       return;
     }
@@ -661,12 +666,12 @@ export class ClaudeMessageRouter {
       this.host.subagents.asyncTaskIds.add(id);
       if (explicitAsyncReceipt) this.host.subagents.bgTaskToolUses.add(id);
       if (meta?.outputFile && meta.canReadOutputFile !== false) this.host.subagents.startOutputPolling(id, meta.outputFile);
-      const dispatch = buildToolCard({
+      this.host.toolCards.emitOpen({
         turnId,
         toolCallId: id,
+        mode: 'patch',
         content: buildToolContent({ background: true }),
       });
-      if (dispatch) this.host.emit(dispatch);
       this.host.subagents.pushSubagentLine(
         id,
         L('已在后台运行，完成后自动汇报…', 'Running in background — will report back on completion…'),

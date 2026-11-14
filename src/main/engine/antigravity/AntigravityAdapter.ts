@@ -34,7 +34,13 @@ import {
 } from '../acp/acpTurnDriver';
 import { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import type {
+  CommandCatalogAware,
+  ContextWindowAware,
+  EngineAdapter,
+  EngineEventSink,
+  Steerable,
+} from '../EngineAdapter';
 import { CanonicalLifecycleKernel, type CanonicalFrame } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
@@ -197,7 +203,7 @@ export interface AntigravityAdapterOptions {
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
 }
 
-export class AntigravityAdapter implements EngineAdapter {
+export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, Steerable, ContextWindowAware {
   readonly commandsReady: Promise<void>;
 
   private process: AntigravityAcpProcess | undefined;
@@ -1638,8 +1644,8 @@ export class AntigravityAdapter implements EngineAdapter {
         return { outcome: { outcome: 'cancelled' } };
       }
       compatAudit.record('antigravity', 'protocol-mismatch', 'permission request without options', title);
-      this.emit({
-        type: 'system.notice',
+      this.kernel.ingest({
+        kind: 'system.notice',
         turnId: this.turnId,
         text: L(`Antigravity 审批请求没有可选项，已取消：${title}`, `Antigravity permission request had no options and was cancelled: ${title}`),
       });
@@ -1757,8 +1763,8 @@ export class AntigravityAdapter implements EngineAdapter {
 
   private onWatchdogFire(minutes: number): void {
     if (!this.turnActive) return;
-    this.emit({
-      type: 'system.notice',
+    this.kernel.ingest({
+      kind: 'system.notice',
       turnId: this.turnId,
       text: L(`Antigravity 回合超过 ${minutes} 分钟无进展，已请求中断`, `Antigravity turn made no progress for ${minutes} minutes — requesting cancellation`),
     });
