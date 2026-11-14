@@ -36,6 +36,27 @@ export const CLAUDE_LABELS: Record<string, string> = {
   custom: 'Custom',
 };
 
+import type { EngineId } from './types';
+
+const ROLE_MODEL_LABEL_USES_CLAUDE_MAP: Record<EngineId, boolean> = {
+  claude: true,
+  codex: false,
+  kimi: false,
+  opencode: false,
+  dsh: false,
+  omp: false,
+  pi: false,
+  antigravity: false,
+  qoder: false,
+};
+
+/** 判断指定引擎是否使用 Claude 模型别名槽位展示映射。 */
+export function usesClaudeModelLabels(engine: string | undefined): boolean {
+  return Boolean(
+    engine && Object.hasOwn(ROLE_MODEL_LABEL_USES_CLAUDE_MAP, engine) && ROLE_MODEL_LABEL_USES_CLAUDE_MAP[engine as EngineId],
+  );
+}
+
 /** 「引擎 · 模型」展示位的统一口径（赛马角色行 / 产物芯片 / 泳道头部 / 审计卡）：
  *  claude 的 modelId 存的是别名槽位（sonnet/opus/...），第三方网关经
  *  ANTHROPIC_DEFAULT_*_MODEL 转接时必须显示实际模型名而非裸别名；无映射时回落
@@ -49,6 +70,8 @@ export function engineRoleModelLabel(
   opts?: { short?: boolean },
 ): string {
   if (!modelId) return '';
-  if (engine === 'claude') return claudeModelLabel(modelId, claudeLabels?.[modelId], lang, opts);
+  if (usesClaudeModelLabels(engine)) {
+    return claudeModelLabel(modelId, claudeLabels?.[modelId], lang, opts);
+  }
   return modelId;
 }

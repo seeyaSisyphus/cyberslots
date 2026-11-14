@@ -4,8 +4,6 @@
     "D4|src/main/race/RaceManager.ts->src/main/engine/SessionManager.ts",
     "D4|src/main/race/RaceManager.ts->src/main/engine/automatedPromptGuard.ts",
     "D4|src/main/race/RaceOrchestrator.ts->src/main/engine/automatedPromptGuard.ts",
-    "D5|src/main/engine/claude/resolveClaude.ts->src/main/engine/kimi/resolveKimi.ts",
-    "D5|src/main/engine/codex/resolveCodex.ts->src/main/engine/kimi/resolveKimi.ts",
     "D6|src/main/composition/desktop.ts->src/main/cron/CronService.ts",
     "D6|src/main/composition/desktop.ts->src/main/race/RaceManager.ts",
     "D6|src/main/composition/full.ts->src/main/cron/CronService.ts",
@@ -75,6 +73,12 @@
       "reason": "Antigravity 引擎退役：删除 antigravity 目录后依赖图收敛",
       "added": 0,
       "removed": 3
+    },
+    {
+      "date": "2026-11-14",
+      "reason": "Stage 4: move shared SpawnSpec to cliSpawnSpec.ts to eliminate all D5 cross-engine dependencies",
+      "added": 0,
+      "removed": 2
     }
   ]
 }

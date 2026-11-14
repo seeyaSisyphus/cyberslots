@@ -31,7 +31,7 @@ import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import type { CliInstallType } from '../cliInstallType';
 import { resolveSystemNode } from '../systemNode';
 import { getPiCatalog } from './piCatalog';
-import type { SpawnSpec } from '../kimi/resolveKimi';
+import type { SpawnSpec } from '../cliSpawnSpec';
 
 /** 官方包名（1.x 起由 `@mariozechner/*` 迁到 `@earendil-works/*`；旧包已 deprecated）。 */
 export const PI_NPM_PACKAGE = '@earendil-works/pi-coding-agent';

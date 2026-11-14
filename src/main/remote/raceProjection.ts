@@ -11,6 +11,7 @@ import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/ra
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from '@shared/remote';
+import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
 import type { SessionManager } from '../engine/SessionManager';
@@ -85,7 +86,7 @@ export function buildRaceContextSeed(messages: readonly UnifiedMessage[]): strin
  *  客户端回落内置友好名）。惰性求值：非 claude 赛马不读盘（readClaudeAliasModelMap
  *  每次都要 stat settings.json）。 */
 function claudeRaceLabels(roles: RaceGroup['roles']): Record<string, string> | undefined {
-  const hasClaude = Object.values(roles).some((c) => c?.engine === 'claude');
+  const hasClaude = Object.values(roles).some((c) => usesClaudeModelLabels(c?.engine));
   if (!hasClaude) return undefined;
   const labels: Record<string, string> = {};
   for (const [alias, mapping] of Object.entries(readClaudeAliasModelMap())) {

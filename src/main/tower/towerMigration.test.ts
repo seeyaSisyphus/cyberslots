@@ -248,7 +248,7 @@ describe('retainTowerInstanceForEngineSession', () => {
     const src = readFileSync(join(__dirname, '..', 'engine', 'kimi', 'KimiKapAdapter.ts'), 'utf8');
     expect(src).toMatch(/retainTowerInstanceForEngineSession\(\s*this\.opts\.cwd,\s*this\.opts\.resumeSessionId \?\? this\.opts\.towerRetainFromSessionId,\s*await this\.openSession\(\),?\s*\)/);
     expect(src).toMatch(/assertKimiResumeAllowed\(this\.disposed, err\)/);
-    const manager = readFileSync(join(__dirname, '..', 'engine', 'SessionManager.ts'), 'utf8');
+    const manager = readFileSync(join(__dirname, '..', 'engine', 'engineRegistry.ts'), 'utf8');
     expect(manager).toContain('towerRetainFromSessionId: meta.towerRetainFromEngineSessionId');
   });
 });

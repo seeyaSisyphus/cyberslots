@@ -10,7 +10,7 @@ import { useEffect, useState } from 'react';
 import { Check, CircleAlert, Pause, Pencil, Play, Target, Trash2 } from 'lucide-react';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { cleanGoalObjective } from '@shared/goal';
-import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
+import { engineGoalBlockedIsTerminal, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -108,7 +108,7 @@ export default function GoalStatusPill({
   const busy = session?.status === 'running' || session?.status === 'awaiting' || dispatching;
   // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
   // 不会真正重启引擎 —— 只保留编辑/清除（桌面 GoalBar 同规则）。
-  const claudeBlockedTerminal = session?.engine === 'claude' && goal.status === 'blocked';
+  const claudeBlockedTerminal = engineGoalBlockedIsTerminal(session?.engine) && goal.status === 'blocked';
   // 中途替换能力（codex）：busy 时 goal 提交直发替换原 goal；不支持的引擎
   //（kimi busy cancel 连坐 / claude 等待式）busy 时隐藏编辑入口，桌面 GoalBar 同规则。
   const goalLiveEdit = liveEditCap ?? engineSupportsGoalLiveEdit(session?.engine);

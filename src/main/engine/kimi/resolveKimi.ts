@@ -16,19 +16,12 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { classifyEntry, type CliInstallType } from '../cliInstallType';
+import { classifyEntry } from '../cliInstallType';
+import type { SpawnSpec } from '../cliSpawnSpec';
 import { newestNpmPackage } from '../npmGlobal';
 import { resolveSystemNode } from '../systemNode';
 
-export interface SpawnSpec {
-  command: string;
-  args: string[];
-  /** Human-readable description for logs/diagnostics. */
-  label: string;
-  shell?: boolean;
-  /** 安装形态（升级定位用，不参与 spawn）；各 resolver 统一产出。 */
-  installType?: CliInstallType;
-}
+export type { SpawnSpec };
 
 export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): SpawnSpec {
   const explicit = explicitEntry?.trim();

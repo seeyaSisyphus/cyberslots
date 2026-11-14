@@ -20,7 +20,7 @@ import type { OmpCatalog, OmpConfigSnapshot, OmpModelEntry } from '@shared/types
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { CliInstallType } from '../cliInstallType';
-import type { SpawnSpec } from '../kimi/resolveKimi';
+import type { SpawnSpec } from '../cliSpawnSpec';
 
 /** omp 安装形态：原生 exe（走自带更新器）/ npm+bun shim / PATH shell —— 升级目标定位用。 */
 export type OmpInstallType = CliInstallType;

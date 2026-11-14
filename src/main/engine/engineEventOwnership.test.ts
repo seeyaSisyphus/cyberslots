@@ -22,18 +22,25 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 import ts from 'typescript';
+import {
+  ENGINE_EVENT_OWNERSHIP,
+  engineEventOwnershipOf,
+  isAdapterEngineEvent,
+  isEngineStreamEvent,
+  isHostSessionEvent,
+  isProductFeatureEvent,
+} from '../../shared/engineEventOwnership';
 
 const ROOT = process.cwd();
 const TYPES_SRC = readFileSync(join(ROOT, 'src', 'shared', 'types.ts'), 'utf8');
+const OWNERSHIP_SRC = readFileSync(join(ROOT, 'src', 'shared', 'engineEventOwnership.ts'), 'utf8');
 
-/** 联合里每个变体的 `type` 字面量（TypeScript AST 解析，不用正则硬啃多行成员）。 */
-function unionKinds(): string[] {
-  const sf = ts.createSourceFile('types.ts', TYPES_SRC, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+function extractAliasKinds(sf: ts.SourceFile, name: string): string[] {
   let alias: ts.TypeAliasDeclaration | undefined;
   sf.forEachChild((node) => {
-    if (ts.isTypeAliasDeclaration(node) && node.name.text === 'EngineEvent') alias = node;
+    if (ts.isTypeAliasDeclaration(node) && node.name.text === name) alias = node;
   });
-  expect(alias, 'types.ts 必须有 `export type EngineEvent = …`').toBeTruthy();
+  expect(alias, `必须有 \`export type ${name} = …\``).toBeTruthy();
 
   const kinds: string[] = [];
   const walk = (node: ts.TypeNode): void => {
@@ -56,6 +63,24 @@ function unionKinds(): string[] {
   };
   walk(alias!.type);
   return [...new Set(kinds)].sort();
+}
+
+/** 联合里每个变体的 `type` 字面量（TypeScript AST 解析，不用正则硬啃多行成员）。 */
+function unionKindsByLayer(): { engine: string[]; host: string[]; product: string[]; all: string[] } {
+  const sf = ts.createSourceFile('engineEventOwnership.ts', OWNERSHIP_SRC, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const engine = extractAliasKinds(sf, 'EngineStreamEvent');
+  const host = extractAliasKinds(sf, 'HostSessionEvent');
+  const product = extractAliasKinds(sf, 'ProductFeatureEvent');
+  return {
+    engine,
+    host,
+    product,
+    all: [...new Set([...engine, ...host, ...product])].sort(),
+  };
+}
+
+function unionKinds(): string[] {
+  return unionKindsByLayer().all;
 }
 
 type Ownership = 'engine' | 'host' | 'product';
@@ -153,13 +178,28 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
     expect([...counts].sort()).toEqual(['engine', 'host', 'product']);
   });
 
-  it('★ 仍是单一传输联合（未提前拆成三个别名）；拆类型是后续迁移步', () => {
-    // 契约要求「保留 EngineEvent 作为 IPC 传输联合」，先归属后拆 —— 若有人半途把它改成
-    // `EngineEvent = EngineStreamEvent | HostSessionEvent | ProductFeatureEvent`，
-    // 那一批消费点（fold/落库/远程顺序）必须同批迁移并更新设计文档状态，不能单方面改形状。
-    expect(TYPES_SRC).toMatch(/export type EngineEvent\s*=/);
-    expect(TYPES_SRC, '拆类型前 EngineEvent 不应先被改成三个子联合之和').not.toMatch(
-      /export type EngineEvent\s*=\s*EngineStreamEvent\s*\|/,
-    );
+  it('★ EngineEvent 已按三层拆为互斥子联合并在 types.ts 复合（不换总线）', () => {
+    const { engine, host, product } = unionKindsByLayer();
+    expect(engine.length).toBe(30);
+    expect(host.length).toBe(15);
+    expect(product.length).toBe(6);
+
+    // 三个子联合互不相交，且每一层成员与 OWNERSHIP 登记一致
+    for (const k of engine) expect(OWNERSHIP[k], `${k} 应登记为 engine`).toBe('engine');
+    for (const k of host) expect(OWNERSHIP[k], `${k} 应登记为 host`).toBe('host');
+    for (const k of product) expect(OWNERSHIP[k], `${k} 应登记为 product`).toBe('product');
+
+    // types.ts 保留 EngineEvent = EngineStreamEvent | HostSessionEvent | ProductFeatureEvent 作为唯一传输联合
+    expect(TYPES_SRC).toMatch(/export type EngineEvent\s*=\s*EngineStreamEvent\s*\|\s*HostSessionEvent\s*\|\s*ProductFeatureEvent\s*;/);
+
+    // 运行时真源表与类型守卫与 OWNERSHIP 逐项一致
+    expect(ENGINE_EVENT_OWNERSHIP).toEqual(OWNERSHIP);
+    expect(engineEventOwnershipOf({ type: 'turn.started', turnId: 1 })).toBe('engine');
+    expect(isEngineStreamEvent({ type: 'turn.started', turnId: 1 })).toBe(true);
+    expect(isHostSessionEvent({ type: 'cron.enqueue', text: 'hi' })).toBe(true);
+    expect(isProductFeatureEvent({ type: 'swarm.update', active: true })).toBe(true);
+    expect(isAdapterEngineEvent({ type: 'turn.started', turnId: 1 })).toBe(true);
+    expect(isAdapterEngineEvent({ type: 'swarm.update', active: true })).toBe(true);
+    expect(isAdapterEngineEvent({ type: 'cron.enqueue', text: 'hi' })).toBe(false);
   });
 });

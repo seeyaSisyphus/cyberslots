@@ -20,10 +20,24 @@ export const RACE_IMAGE_BASE64_MAX = 5 * 1024 * 1024;
 /** 完整 JSON-RPC 帧的 UTF-8 字节安全线：relay/host 解压后硬闸 32 MiB，留 2 MiB 余量。 */
 export const MOBILE_FRAME_MAX_BYTES = 30 * 1024 * 1024;
 
+import type { EngineId } from './types';
+
+const FIVE_IMAGE_LIMIT_ENGINES: Record<EngineId, boolean> = {
+  omp: true,
+  codex: false,
+  kimi: false,
+  opencode: false,
+  claude: false,
+  dsh: false,
+  pi: false,
+  antigravity: false,
+  qoder: false,
+};
+
 /** 5 张收口适用的引擎：omp（oh-my-pi RPC 壳）对未知 provider 的整请求图片预算
  *  为 5 张，超出静默裁旧图 —— 单点判据，两个消费函数共用。 */
 function isFiveImageEngine(engine: string | undefined): boolean {
-  return engine === 'omp';
+  return Boolean(engine && Object.hasOwn(FIVE_IMAGE_LIMIT_ENGINES, engine) && FIVE_IMAGE_LIMIT_ENGINES[engine as EngineId]);
 }
 
 /** 单会话（普通消息）图片张数上限。 */

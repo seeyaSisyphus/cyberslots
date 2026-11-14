@@ -20,6 +20,7 @@ import AttachmentChip from './AttachmentChip';
 import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { EnginePicker } from './EnginePicker';
 import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { EngineIcon } from './EngineIcon';
 import { FolderBrowser } from './FolderBrowser';
 import { MobileSelect } from './SelectSheet';
@@ -916,7 +917,7 @@ function TaskForm({
   // （task.agentPreset）→ settings 默认值；两者都只在 roster 内才生效，否则取 roster
   // isDefault → 首项。目录后到不覆盖手选，切离 dsh 一律得到 undefined（提交即清除）。
   const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined => {
-    if (engine !== 'dsh') return undefined;
+    if (!engineSupportsAgentPreset(engine)) return undefined;
     const preferred = configured || settings?.engineDefaults?.dsh?.agentPreset;
     // roster 未到（在途 / 拉取失败 / 该引擎段被目录预算放弃）时无法判定有效性：
     // 原样保留已存值，绝不把既有 agentPreset 擦成空 —— 否则「编辑一个 dsh 任务、

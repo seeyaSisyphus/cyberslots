@@ -428,11 +428,6 @@
       "count": 1
     },
     {
-      "path": "src/main/engine/claude/ClaudeAdapter.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/main/engine/claude/cumulativeUsageRepair.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -456,11 +451,6 @@
       "path": "src/main/engine/codex/CodexAdapter.subagentMetaFetch.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
-    },
-    {
-      "path": "src/main/engine/codex/CodexAdapter.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 3
     },
     {
       "path": "src/main/engine/dsh/DshCatalog.ts",

@@ -1,0 +1,932 @@
+import { capabilityOf } from '@shared/engineCapabilities';
+import type {
+  ChatSelection,
+  EngineEvent,
+  GoalControlAction,
+  GoalInfo,
+  PromptDeliveryResult,
+  SessionMeta,
+  UnifiedMessage,
+  WebDebugCard,
+} from '@shared/types';
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import { goalHasPendingWork } from '../../quitGuard';
+import type { SettingsStore } from '../../config/settings';
+import { isNativeSlashText, planPromptDispatch, routeSlashPrompt, skillReadInstruction } from '../../slash/slashService';
+import { throwIfAborted } from '../../util/async';
+import { mapRootToWorktree, sharesWorktree } from '../../worktree/WorktreeService';
+import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
+import { inlineImageMime } from '../attachments';
+import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from '../automatedPromptGuard';
+import type { ChangeTracker } from '../changeTracker';
+import { serializeHandoverHistory } from '../compactionHistory';
+import { documentFailureCache } from '../documentFailureCache';
+import { resolveNativeDocumentExtensions } from '../documentPolicy';
+import { documentExtension, enrichTextWithDocuments } from '../documents';
+import type { SteerCancelResult } from '../EngineAdapter';
+import { ENGINE_REGISTRY } from '../engineRegistry';
+import { prepareHandoverDocuments } from '../handoverDocuments';
+import { estimateSeedTokens } from '../historySeed';
+import type { RetryRecord } from '../lifecycle/retryChain';
+import type { MessageStore } from '../messageStore';
+import { requestNativeContinue } from '../nativeContinue';
+import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders';
+import { withWorkspaceFacts, workspaceFactsText } from '../workspaceFacts';
+import type { RuntimeSnap } from './sessionEventRouter';
+import { assertTowerBaseSafe } from './sessionPersistenceHelpers';
+import type { SteerEchoTracker } from './steerEchoTracker';
+import type { TurnClock } from './turnClock';
+import { awaitFirstCommandCatalog, type EngineHandoverReceipt, type LiveSession } from './sessionTypes';
+
+export interface PromptHost {
+  readonly sessions: Map<string, LiveSession>;
+  readonly settings: SettingsStore;
+  readonly messageStore: MessageStore;
+  readonly changes: ChangeTracker;
+  readonly agyRecovery: AntigravityRecovery;
+  readonly turnClock: TurnClock;
+  readonly steerEcho: SteerEchoTracker;
+  readonly dispatchingCount: Map<string, number>;
+  readonly worktreeOpsBusy: Set<string>;
+  readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
+  readonly pendingDispatchMeta: Map<AbortController, { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' }>;
+  readonly retiredPromptMarks: Map<string, Set<string>>;
+  readonly undoingSessions: Set<string>;
+  readonly userStopPending: Set<string>;
+  readonly turnOpen: Set<string>;
+  readonly seedInflight: Map<string, Promise<unknown>>;
+  readonly seedPreserve: Set<string>;
+  readonly seedErroredTurns: Set<string>;
+  readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
+  readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
+  readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
+  readonly runtimeSnaps: Map<string, RuntimeSnap>;
+  readonly retryPromptMarkers: Map<string, string>;
+  readonly steerCancelInFlight: Map<string, { forwarded: boolean; refs: number }>;
+  readonly goalDispatchInFlight: Set<string>;
+  readonly goalStatus: Map<string, GoalInfo['status']>;
+  readonly markPromptTimeoutMs: number;
+  getBrowserTools: () => BrowserToolProvider | undefined;
+  getComputerTools: () => ComputerToolProvider | undefined;
+  require: (sessionId: string) => LiveSession;
+  ensureRuntime: (s: LiveSession) => Promise<void>;
+  cancelTurnRetry: (sessionId: string, reason: 'user-cancel' | 'superseded' | 'session-closed') => void;
+  turnRetryOf: (sessionId: string) => RetryRecord | undefined;
+  appendUserMessageFromPrompt: (
+    sessionId: string,
+    opts: {
+      userMessageId?: string;
+      text: string;
+      attachments?: string[];
+      selections?: ChatSelection[];
+      webDebugCard?: WebDebugCard;
+      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+      sentAsGoal?: boolean;
+    },
+  ) => void;
+  effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
+  replaySeedBudgetForSync: (sessionId: string) => number;
+  getMessages: (sessionId: string) => UnifiedMessage[];
+  persistMetas: () => void;
+  forward: (sessionId: string, event: EngineEvent) => void;
+  touch: (meta: SessionMeta) => void;
+  refreshTowerSnapshot: (sessionId: string) => Promise<unknown>;
+}
+
+/** 回合投递、排队状态、斜杠与文档预处理、中止与 Steer / Goal 控制协调器。 */
+export class SessionPromptCoordinator {
+  constructor(private readonly host: PromptHost) {}
+
+  isDispatching(sessionId: string): boolean {
+    return (this.host.dispatchingCount.get(sessionId) ?? 0) > 0;
+  }
+
+  worktreeOpBlocking(sessionId: string): boolean {
+    if (this.host.worktreeOpsBusy.has(sessionId)) return true;
+    const wt = this.host.sessions.get(sessionId)?.meta.worktree;
+    if (!wt) return false;
+    for (const x of this.host.sessions.values()) {
+      if (x.meta.id !== sessionId && this.host.worktreeOpsBusy.has(x.meta.id) && sharesWorktree(x.meta.worktree, wt)) return true;
+    }
+    return false;
+  }
+
+  hasPendingWork(sessionId: string, ignoreIdleAdapter = false, ignoreStarting = false): boolean {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return false;
+    if ((s.adapter && !ignoreIdleAdapter) || (s.starting && !ignoreStarting)) return true;
+    return (
+      s.meta.status === 'running' ||
+      s.meta.status === 'awaiting' ||
+      (s.meta.status === 'starting' && !ignoreStarting) ||
+      this.host.dispatchingCount.has(sessionId) ||
+      this.host.pendingDispatchAborts.has(sessionId) ||
+      this.host.steerEcho.hasPending(sessionId) ||
+      this.host.undoingSessions.has(sessionId) ||
+      this.host.turnOpen.has(sessionId) ||
+      this.host.worktreeOpsBusy.has(sessionId) ||
+      this.host.seedInflight.has(sessionId) ||
+      this.host.turnRetryOf(sessionId) !== undefined ||
+      goalHasPendingWork(this.host.goalStatus.get(sessionId), ignoreIdleAdapter) ||
+      (s.bgAlive ?? 0) > 0 ||
+      (s.bgPending ?? 0) > 0
+    );
+  }
+
+  isSessionBusy(sessionId: string): boolean {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return false;
+    return (
+      s.meta.status === 'running' ||
+      s.meta.status === 'awaiting' ||
+      s.meta.status === 'starting' ||
+      this.host.worktreeOpsBusy.has(sessionId)
+    );
+  }
+
+  automatedPromptBlockingStatus(sessionId: string): 'running' | 'awaiting' | null {
+    return automatedPromptBlockingStatus(this.host.sessions.get(sessionId)?.meta.status);
+  }
+
+  documentPlan(s: LiveSession): {
+    nativeExtensions: Set<string>;
+    forcedExtractExtensions: Set<string>;
+  } {
+    const engineNative = s.adapter?.nativeDocumentExtensions;
+    if (!engineNative?.size) return { nativeExtensions: new Set(), forcedExtractExtensions: new Set() };
+    const nativeExtensions = resolveNativeDocumentExtensions({
+      engine: s.meta.engine,
+      modelId: s.meta.modelId || '',
+      engineNativeExtensions: engineNative,
+      modelDocumentExtensions: s.adapter?.modelDocumentExtensions?.(),
+      settings: this.host.settings.get().documentAttachments,
+    });
+    const forcedExtractExtensions = new Set([...engineNative].filter((ext) => !nativeExtensions.has(ext)));
+    return { nativeExtensions, forcedExtractExtensions };
+  }
+
+  withoutForcedExtractedDocuments(
+    attachments: string[] | undefined,
+    forcedExtractExtensions: ReadonlySet<string>,
+  ): string[] | undefined {
+    const rest = (attachments ?? []).filter((p) => !forcedExtractExtensions.has(documentExtension(p)));
+    return rest.length ? rest : undefined;
+  }
+
+  dispatchingBegin(sessionId: string): void {
+    const n = (this.host.dispatchingCount.get(sessionId) ?? 0) + 1;
+    this.host.dispatchingCount.set(sessionId, n);
+    this.stampTurnClock(sessionId);
+    if (n === 1) this.host.forward(sessionId, { type: 'session.dispatching', active: true });
+  }
+
+  dispatchingEnd(sessionId: string): void {
+    const n = (this.host.dispatchingCount.get(sessionId) ?? 0) - 1;
+    if (n <= 0) {
+      this.host.dispatchingCount.delete(sessionId);
+      this.host.forward(sessionId, { type: 'session.dispatching', active: false });
+      const s = this.host.sessions.get(sessionId);
+      if (!s || (s.meta.status !== 'running' && s.meta.status !== 'awaiting')) this.clearTurnClock(sessionId);
+    } else {
+      this.host.dispatchingCount.set(sessionId, n);
+    }
+  }
+
+  private trackPendingDispatchAbort(
+    sessionId: string,
+    ctrl: AbortController,
+    meta?: { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' },
+  ): void {
+    let set = this.host.pendingDispatchAborts.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.host.pendingDispatchAborts.set(sessionId, set);
+    }
+    set.add(ctrl);
+    if (meta) this.host.pendingDispatchMeta.set(ctrl, meta);
+  }
+
+  private untrackPendingDispatchAbort(sessionId: string, ctrl: AbortController): void {
+    this.host.pendingDispatchMeta.delete(ctrl);
+    const set = this.host.pendingDispatchAborts.get(sessionId);
+    if (!set) return;
+    set.delete(ctrl);
+    if (set.size === 0) this.host.pendingDispatchAborts.delete(sessionId);
+  }
+
+  abortPendingDispatches(sessionId: string): boolean {
+    const set = this.host.pendingDispatchAborts.get(sessionId);
+    if (!set?.size) return false;
+    log.info('session', 'aborting pending dispatch(es)', {
+      sessionId,
+      count: set.size,
+      targets: [...set]
+        .map((c) => this.host.pendingDispatchMeta.get(c))
+        .filter((m): m is { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' } => !!m)
+        .map((m) => ({ id: m.userMessageId, kind: m.kind })),
+    });
+    for (const ctrl of set) ctrl.abort();
+    return true;
+  }
+
+  markPromptBestEffort(
+    sessionId: string,
+    root: string,
+    messageId: string,
+    signal: AbortSignal,
+    shareRunningTurn = false,
+  ): Promise<void> {
+    const deadline = new AbortController();
+    const guard = AbortSignal.any([signal, deadline.signal]);
+    const mark = this.host.changes
+      .markPrompt(sessionId, root, messageId, {
+        signal: guard,
+        isMessageAlive: () => !this.host.retiredPromptMarks.get(sessionId)?.has(messageId),
+        shareRunningTurn,
+      })
+      .catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        log.warn('changes', 'prompt mark snapshot timed out — undo for this question degrades to message-only', {
+          sessionId,
+          messageId,
+          timeoutMs: this.host.markPromptTimeoutMs,
+        });
+        deadline.abort();
+        resolve();
+      }, this.host.markPromptTimeoutMs);
+    });
+    return Promise.race([mark, timeout]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  }
+
+  private abortable<T>(signal: AbortSignal, p: Promise<T>): Promise<T> {
+    if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => {
+        reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void p.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  async prompt(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    effort?: string,
+    userMessageId?: string,
+    origin: PromptOrigin = 'user',
+    userMsgExtras?: {
+      selections?: ChatSelection[];
+      webDebugCard?: WebDebugCard;
+      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+      displayText?: string;
+    },
+    ack?: 'dispatch',
+    skipAccountRecoveryWait = false,
+  ): Promise<PromptDeliveryResult> {
+    if (this.host.undoingSessions.has(sessionId)) {
+      throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
+    }
+    if (this.worktreeOpBlocking(sessionId)) {
+      throw new Error(L('会话正在合流/迁移隔离区，完成后再发送', 'Session is merging/migrating its isolated checkout — send again once finished'));
+    }
+    if (!this.host.retryPromptMarkers.has(sessionId)) this.host.cancelTurnRetry(sessionId, 'superseded');
+    const live = this.host.sessions.get(sessionId);
+    if (live?.meta.archived && origin === 'user') {
+      throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'));
+    }
+    const ctrl = new AbortController();
+    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'prompt' });
+    if (!skipAccountRecoveryWait) await this.abortable(ctrl.signal, this.host.agyRecovery.pending(sessionId) ?? Promise.resolve());
+    this.dispatchingBegin(sessionId);
+    let dispatched = false;
+    let notifyDispatchAck: (() => void) | undefined;
+    let persisted = false;
+    let phase: 'runtime' | 'marking' | 'appended' = 'runtime';
+    const dispatchState = {
+      markPersisted: (): void => {
+        persisted = true;
+        phase = 'appended';
+      },
+      setPhase: (next: 'marking'): void => {
+        if (!persisted) phase = next;
+      },
+    };
+    const markDispatched = (): void => {
+      dispatched = true;
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+      notifyDispatchAck?.();
+    };
+    const run = async (): Promise<PromptDeliveryResult> => {
+      let result: PromptDeliveryResult = { delivered: true };
+      try {
+        await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, userMsgExtras, dispatchState);
+      } catch (err) {
+        if (ctrl.signal.aborted && !dispatched) {
+          let rolledBack = false;
+          if (persisted && userMessageId) {
+            try {
+              rolledBack = this.host.messageStore.remove(sessionId, userMessageId);
+            } catch (e) {
+              log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
+            }
+          }
+          log.info('session', 'prompt dispatch cancelled before reaching engine', {
+            sessionId,
+            userMessageId,
+            persisted,
+            rolledBack,
+            phase,
+            origin,
+          });
+          this.host.forward(sessionId, {
+            type: 'session.dispatchAborted',
+            ...(userMessageId ? { messageId: userMessageId } : {}),
+            origin,
+            persisted,
+            phase,
+          });
+          result = { delivered: false, reason: 'aborted', persisted, phase };
+        } else {
+          throw err;
+        }
+      } finally {
+        this.untrackPendingDispatchAbort(sessionId, ctrl);
+        this.dispatchingEnd(sessionId);
+      }
+      return result;
+    };
+    if (ack !== 'dispatch') return run();
+    return new Promise<PromptDeliveryResult>((resolve, reject) => {
+      let settled = false;
+      notifyDispatchAck = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ delivered: true });
+      };
+      void run().then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          resolve(result);
+        },
+        (err: unknown) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+            return;
+          }
+          log.error('session', 'prompt failed after dispatch acknowledgement', { sessionId, userMessageId, origin }, err);
+        },
+      );
+    });
+  }
+
+  private guardAutomatedPrompt(s: LiveSession, origin: PromptOrigin): void {
+    try {
+      assertAutomatedPromptAllowed(s.meta.status, origin);
+    } catch (err) {
+      log.info('session', 'automated prompt blocked by delivery guard', {
+        sessionId: s.meta.id,
+        status: s.meta.status,
+      });
+      throw err;
+    }
+  }
+
+  async promptInner(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    effort: string | undefined,
+    userMessageId: string | undefined,
+    origin: PromptOrigin,
+    signal: AbortSignal,
+    markDispatched: () => void,
+    userMsgExtras?: {
+      selections?: ChatSelection[];
+      webDebugCard?: WebDebugCard;
+      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+      displayText?: string;
+    },
+    dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking') => void },
+  ): Promise<void> {
+    throwIfAborted(signal);
+    const s = this.host.require(sessionId);
+    this.guardAutomatedPrompt(s, origin);
+    this.host.agyRecovery.notePrompt(sessionId, { text, attachments, effort });
+    const displayText = userMsgExtras?.displayText ?? text;
+    const appendUser = (): void => {
+      this.host.appendUserMessageFromPrompt(sessionId, {
+        userMessageId,
+        text: displayText,
+        attachments,
+        selections: userMsgExtras?.selections,
+        webDebugCard: userMsgExtras?.webDebugCard,
+        raceResult: userMsgExtras?.raceResult,
+      });
+      if (userMessageId) dispatchState?.markPersisted();
+    };
+    if (s.meta.interrupted) {
+      s.meta.interrupted = undefined;
+      this.host.persistMetas();
+      this.host.forward(sessionId, { type: 'session.meta', patch: { interrupted: undefined } });
+    }
+    const marking = userMessageId && s.meta.cwd
+      ? this.markPromptBestEffort(sessionId, s.meta.cwd, userMessageId, signal)
+      : undefined;
+    const runtime = this.abortable(signal, this.host.ensureRuntime(s));
+    const nativeSlash = isNativeSlashText(s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands);
+    const wt = s.meta.worktree;
+    const roots = this.host.effectiveWorkspaceRoots(s.meta);
+    const mapped = wt?.entries?.length ? roots.map((r) => mapRootToWorktree(wt, r)) : roots;
+    const facts = nativeSlash ? undefined : workspaceFactsText(s.meta, mapped, s.meta.contextSeed);
+    const expandForFacts = !!s.meta.contextSeed || !!facts;
+    const routePromise = text.startsWith('/')
+      ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands, { expandForFacts }).catch(() => null)
+      : Promise.resolve(null);
+    let route = await this.abortable(signal, routePromise);
+    const registryFace = capabilityOf(s.meta.engine, 'commandCatalog')?.state !== 'unsupported';
+    if (text.startsWith('/') && (!route || (registryFace && route.type !== 'command'))) {
+      await this.abortable(signal, awaitFirstCommandCatalog(runtime, s)).catch(() => undefined);
+      route = await this.abortable(
+        signal,
+        routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands, { expandForFacts }).catch(() => null),
+      );
+    }
+    let engineText = text;
+    let seedAttached = false;
+    const prepareAttachments = async (baseText: string): Promise<{ text: string; attachments?: string[] } | null> => {
+      if (!attachments?.length) return null;
+      const plan = await this.abortable(
+        signal,
+        runtime.then(() => this.documentPlan(s)),
+      );
+      const doc = await enrichTextWithDocuments(
+        baseText,
+        attachments,
+        signal,
+        plan.nativeExtensions,
+        plan.forcedExtractExtensions,
+      );
+      const remaining = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
+      return { text: doc.text, attachments: remaining };
+    };
+    const pendingSeedWrite = this.host.seedInflight.get(s.meta.id);
+    if (pendingSeedWrite) await pendingSeedWrite;
+    if (s.meta.contextSeed) {
+      if (!this.host.handoverReceipts.has(s.meta.id) && s.meta.contextSeedIsHandover !== true) {
+        const budgetNow = this.host.replaySeedBudgetForSync(s.meta.id);
+        if (s.meta.contextSeed.length > budgetNow) {
+          const shrunkHistory = (await prepareHandoverDocuments(this.host.getMessages(s.meta.id), new Set())).messages;
+          const shrunk = serializeHandoverHistory(shrunkHistory, budgetNow);
+          log.warn('session', 'contextSeed exceeds current window budget — regenerating narrower', {
+            sessionId: s.meta.id,
+            seedChars: s.meta.contextSeed.length,
+            budget: budgetNow,
+          });
+          const prevSeedLen = s.meta.contextSeed.length;
+          s.meta.contextSeed = shrunk.text;
+          if (s.meta.branchSeedTokens !== undefined) {
+            const prevBranch = s.meta.branchSeedTokens;
+            const nativePart = Math.max(0, prevBranch - prevSeedLen);
+            s.meta.branchSeedTokens = nativePart + estimateSeedTokens(shrunk.text.length);
+            this.host.usageSeedCache.delete(s.meta.id);
+            const snap = this.host.lastUsageSnapshot.get(s.meta.id);
+            if (snap && snap.used === prevBranch) {
+              const size = s.meta.contextWindow && s.meta.contextWindow > 0 ? s.meta.contextWindow : snap.size;
+              this.host.lastUsageSnapshot.set(s.meta.id, { used: s.meta.branchSeedTokens, size });
+              if (size > 0) {
+                this.host.forward(s.meta.id, {
+                  type: 'usage.update',
+                  used: s.meta.branchSeedTokens,
+                  size,
+                  origin: 'resume-seed',
+                });
+              }
+            }
+          }
+          this.host.persistMetas();
+        }
+      }
+    }
+    const plan = planPromptDispatch({ engine: s.meta.engine, seed: s.meta.contextSeed, route, text, nativeSlash });
+    seedAttached = plan.seedAttached;
+    engineText = plan.engineText;
+    route = plan.route;
+    if (route) {
+      if (route.type === 'command') {
+        await runtime;
+        if (s.adapter?.command) {
+          appendUser();
+          await this.abortable(signal, marking ?? Promise.resolve());
+          throwIfAborted(signal);
+          const prepared = await prepareAttachments(route.args);
+          throwIfAborted(signal);
+          this.guardAutomatedPrompt(s, origin);
+          markDispatched();
+          await s.adapter.command(
+            route.name,
+            prepared?.text ?? route.args,
+            prepared ? prepared.attachments : attachments,
+            route.path,
+            route.skill,
+            effort,
+          );
+          this.host.touch(s.meta);
+          return;
+        }
+      }
+      if (route.type === 'skill') {
+        if (s.adapter?.promptSkill) {
+          await runtime;
+          appendUser();
+          await this.abortable(signal, marking ?? Promise.resolve());
+          throwIfAborted(signal);
+          const prepared = await prepareAttachments(route.args ?? '');
+          throwIfAborted(signal);
+          this.guardAutomatedPrompt(s, origin);
+          markDispatched();
+          await s.adapter.promptSkill(route.name, route.path, prepared?.text ?? route.args ?? '');
+          this.host.touch(s.meta);
+          return;
+        }
+        engineText = skillReadInstruction(route.path, route.args);
+      }
+    }
+    const preparedTask = attachments?.length ? prepareAttachments(engineText) : undefined;
+    let engineAttachments = attachments;
+    await runtime;
+    appendUser();
+    dispatchState?.setPhase('marking');
+    await this.abortable(signal, marking ?? Promise.resolve());
+    throwIfAborted(signal);
+    this.host.touch(s.meta);
+    if (preparedTask) {
+      const prepared = await preparedTask;
+      throwIfAborted(signal);
+      engineText = prepared?.text ?? engineText;
+      engineAttachments = prepared ? prepared.attachments : engineAttachments;
+    }
+    engineText = withWorkspaceFacts(engineText, facts);
+    const promptStart = Date.now();
+    log.info('session', 'prompt dispatched', {
+      sessionId,
+      engine: s.meta.engine,
+      modelId: s.meta.modelId || 'engine-default',
+      chars: engineText.length,
+      attachments: engineAttachments?.length ?? 0,
+      effort: effort ?? 'engine-current',
+      slashCommand: plan.expanded,
+    });
+    throwIfAborted(signal);
+    try {
+      this.guardAutomatedPrompt(s, origin);
+      markDispatched();
+      if (seedAttached) this.host.seedPreserve.add(s.meta.id);
+      await s.adapter?.prompt(engineText, engineAttachments, effort);
+      const erred = this.host.seedErroredTurns.delete(s.meta.id);
+      this.host.seedPreserve.delete(s.meta.id);
+      if (seedAttached && !erred) {
+        s.meta.contextSeed = undefined;
+        s.meta.contextSeedIsHandover = undefined;
+        if (s.meta.raceHandoverReceipt?.pending) {
+          s.meta.raceHandoverReceipt = { ...s.meta.raceHandoverReceipt, pending: undefined };
+          this.host.forward(s.meta.id, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
+        }
+        this.host.persistMetas();
+      }
+      if (!s.meta.contextSeed) this.host.handoverReceipts.delete(s.meta.id);
+      log.info('session', 'prompt turn completed', { sessionId, ms: Date.now() - promptStart });
+    } catch (err) {
+      if (engineAttachments?.length) {
+        documentFailureCache.rememberFromError(
+          s.meta.engine,
+          s.meta.modelId || 'engine-default',
+          engineAttachments,
+          err,
+        );
+      }
+      log.error('session', 'prompt turn failed', { sessionId, ms: Date.now() - promptStart }, err);
+      this.host.seedPreserve.delete(s.meta.id);
+      this.host.seedErroredTurns.delete(s.meta.id);
+      throw err;
+    }
+    this.host.touch(s.meta);
+  }
+
+  async cancelSubagents(
+    sessionId: string,
+    subagentIds: string[],
+  ): Promise<{ cancelled: number; noop: number; failed: number }> {
+    const s = this.host.require(sessionId);
+    const adapter = s.adapter;
+    if (!adapter?.cancelSubagent) {
+      throw new Error(L('该引擎不支持单独取消子代理', 'This engine does not support cancelling a subagent'));
+    }
+    const ids = [...new Set(subagentIds.filter((id) => typeof id === 'string' && id.length > 0))];
+    let cancelled = 0;
+    let noop = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        if (await adapter.cancelSubagent(id)) cancelled += 1;
+        else noop += 1;
+      } catch (err) {
+        failed += 1;
+        log.warn('session', 'subagent cancel failed', { sessionId, subagentId: id }, err);
+      }
+    }
+    log.info('session', 'subagent cancel requested', { sessionId, ids: ids.length, cancelled, noop, failed });
+    return { cancelled, noop, failed };
+  }
+
+  async cancel(sessionId: string): Promise<{ goalPauseFailed?: boolean }> {
+    log.info('session', 'turn cancel requested', { sessionId });
+    const s = this.host.require(sessionId);
+    this.host.cancelTurnRetry(sessionId, 'user-cancel');
+    if (ENGINE_REGISTRY[s.meta.engine].hasNativeAccountRecovery) await this.host.agyRecovery.cancel(sessionId);
+    let goalPauseFailed = false;
+    const pendingAborted = this.abortPendingDispatches(sessionId);
+    const activeTurn = s.meta.status === 'running' || s.meta.status === 'awaiting';
+    const goalCommandInFlight = !pendingAborted && this.host.goalDispatchInFlight.has(sessionId);
+    if ((activeTurn || goalCommandInFlight) && this.host.goalStatus.get(sessionId) === 'active' && s.adapter?.controlGoal) {
+      let pauseRejected = false;
+      const pause = s.adapter.controlGoal('pause').catch((err) => {
+        pauseRejected = true;
+        log.warn('session', 'goal pause on cancel failed', { sessionId, error: String(err) });
+      });
+      const settled = await Promise.race([
+        pause.then(
+          () => 'ok' as const,
+          () => 'err' as const,
+        ),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 3000)),
+      ]);
+      goalPauseFailed = pauseRejected || settled === 'timeout';
+    }
+    if (activeTurn || !pendingAborted) {
+      this.host.userStopPending.add(sessionId);
+      await s.adapter?.cancel();
+    } else {
+      log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
+    }
+    this.host.getBrowserTools()?.turnEnded?.(sessionId);
+    this.host.getComputerTools()?.turnEnded?.(sessionId);
+    this.host.getComputerTools()?.releaseOwnerForSession?.(sessionId);
+    return { goalPauseFailed: goalPauseFailed || undefined };
+  }
+
+  async continueTurn(sessionId: string): Promise<boolean> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return false;
+    return requestNativeContinue({
+      archived: s.meta.archived,
+      status: s.meta.status,
+      ensureRuntime: () => this.host.ensureRuntime(s),
+      adapter: () => s.adapter,
+      onError: (err) =>
+        log.warn('session', 'native continue unavailable', {
+          sessionId,
+          engine: s.meta.engine,
+          err: err instanceof Error ? err.message : String(err),
+        }),
+    });
+  }
+
+  async steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean> {
+    if (this.host.undoingSessions.has(sessionId)) return false;
+    if (this.worktreeOpBlocking(sessionId)) return false;
+    const ctrl = new AbortController();
+    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId: messageId, kind: 'steer' });
+    let dispatched = false;
+    const markDispatched = (): void => {
+      dispatched = true;
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+    };
+    try {
+      return await this.steerInner(sessionId, text, attachments, messageId, ctrl.signal, markDispatched, displayText);
+    } catch (err) {
+      if (ctrl.signal.aborted && !dispatched) return false;
+      throw err;
+    } finally {
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+    }
+  }
+
+  async cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult> {
+    const s = this.host.require(sessionId);
+    const adapter = s.adapter;
+    if (!adapter) return 'unknown';
+    if (!adapter.cancelSteer) return 'unsupported';
+    let result: SteerCancelResult;
+    const inFlightKey = this.steerCancelKey(sessionId, messageId);
+    const marker = this.host.steerCancelInFlight.get(inFlightKey) ?? { forwarded: false, refs: 0 };
+    marker.refs += 1;
+    this.host.steerCancelInFlight.set(inFlightKey, marker);
+    try {
+      result = await adapter.cancelSteer(messageId);
+    } catch (err) {
+      log.warn('session', 'cancelSteer failed', { sessionId, messageId }, err);
+      return 'unknown';
+    } finally {
+      marker.refs -= 1;
+      if (marker.refs <= 0) this.host.steerCancelInFlight.delete(inFlightKey);
+    }
+    if (result === 'cancelled') {
+      this.cancelPendingSteerEcho(sessionId, messageId);
+      if (!marker.forwarded) this.host.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'user' });
+    }
+    return result;
+  }
+
+  private async steerInner(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    messageId: string | undefined,
+    signal: AbortSignal,
+    markDispatched: () => void,
+    displayText?: string,
+  ): Promise<boolean> {
+    throwIfAborted(signal);
+    const s = this.host.require(sessionId);
+    if (!s.adapter?.steer) return false;
+    const confirmable = !!s.adapter.steerConfirmable && !!messageId;
+    const echoText = displayText ?? text;
+    let sendText = text;
+    let sendAttachments = attachments;
+    if (attachments?.length) {
+      const plan = this.documentPlan(s);
+      const doc = await this.abortable(
+        signal,
+        enrichTextWithDocuments(text, attachments, signal, plan.nativeExtensions, plan.forcedExtractExtensions),
+      );
+      sendText = doc.text;
+      sendAttachments = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
+    }
+    let ok = false;
+    throwIfAborted(signal);
+    if (confirmable) {
+      this.trackPendingSteerEcho(sessionId, messageId!, echoText, sendAttachments);
+    }
+    try {
+      if (messageId && s.meta.cwd) {
+        await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
+      }
+      throwIfAborted(signal);
+      markDispatched();
+      ok = await s.adapter.steer(sendText, sendAttachments, messageId);
+    } finally {
+      if (!ok && messageId) {
+        await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
+        if (confirmable) this.cancelPendingSteerEcho(sessionId, messageId);
+      }
+    }
+    if (!ok) return false;
+    this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
+    if (!confirmable) {
+      this.host.forward(sessionId, { type: 'user.echo', turnId: 0, text: echoText, attachments: sendAttachments, messageId });
+    }
+    return true;
+  }
+
+  steerCancelKey(sessionId: string, messageId: string): string {
+    return `${sessionId}\u0000${messageId}`;
+  }
+
+  trackPendingSteerEcho(sessionId: string, messageId: string, text: string, attachments?: string[]): void {
+    this.host.steerEcho.track(sessionId, messageId, text, attachments);
+  }
+
+  cancelPendingSteerEcho(sessionId: string, messageId: string): void {
+    this.host.steerEcho.cancel(sessionId, messageId);
+  }
+
+  flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0, confirmed = false): void {
+    this.host.steerEcho.flush(sessionId, messageId, turnId, confirmed);
+  }
+
+  clearPendingSteerEcho(sessionId: string): void {
+    this.host.steerEcho.clear(sessionId);
+  }
+
+  async setGoal(sessionId: string, objective: string, attachments?: string[], userMessageId?: string): Promise<void> {
+    const s = this.host.require(sessionId);
+    if (s.meta.archived) {
+      throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before setting goals'));
+    }
+    this.host.goalDispatchInFlight.add(sessionId);
+    const ctrl = new AbortController();
+    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'goal' });
+    this.dispatchingBegin(sessionId);
+    const markDispatched = (): void => {
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+    };
+    try {
+      await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched, userMessageId);
+    } finally {
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+      this.dispatchingEnd(sessionId);
+      this.host.goalDispatchInFlight.delete(sessionId);
+    }
+  }
+
+  private async setGoalInner(
+    s: LiveSession,
+    sessionId: string,
+    objective: string,
+    attachments: string[] | undefined,
+    signal: AbortSignal,
+    markDispatched: () => void,
+    userMessageId?: string,
+  ): Promise<void> {
+    throwIfAborted(signal);
+    await this.abortable(signal, this.host.ensureRuntime(s));
+    throwIfAborted(signal);
+    if (!s.adapter?.setGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
+    this.host.agyRecovery.noteGoal(sessionId, objective, attachments);
+    if (userMessageId) {
+      this.host.appendUserMessageFromPrompt(sessionId, { userMessageId, text: objective, attachments, sentAsGoal: true });
+    }
+    try {
+      let text = objective;
+      let rest = attachments;
+      if (attachments?.length) {
+        const plan = await this.abortable(signal, Promise.resolve(this.documentPlan(s)));
+        text = (
+          await this.abortable(
+            signal,
+            enrichTextWithDocuments(
+              objective,
+              attachments,
+              signal,
+              plan.nativeExtensions,
+              plan.forcedExtractExtensions,
+            ),
+          )
+        ).text;
+        rest = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
+      }
+      if (rest?.length) {
+        text = [text, ...rest.map((p) => (inlineImageMime(p) ? `[图片] ${p}` : `[附件] ${p}`))].filter(Boolean).join('\n');
+      }
+      throwIfAborted(signal);
+      markDispatched();
+      await s.adapter.setGoal(text);
+    } catch (err) {
+      if (userMessageId) this.host.messageStore.remove(sessionId, userMessageId);
+      throw err;
+    }
+  }
+
+  async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {
+    const s = this.host.require(sessionId);
+    await this.host.ensureRuntime(s);
+    if (!s.adapter?.controlGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
+    await s.adapter.controlGoal(action);
+  }
+
+  async setSwarm(sessionId: string, active: boolean): Promise<void> {
+    const s = this.host.require(sessionId);
+    await this.host.ensureRuntime(s);
+    if (!s.adapter?.setSwarm) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Swarm`, `Engine ${s.meta.engine} does not support native Swarm`));
+    await s.adapter.setSwarm(active);
+  }
+
+  async setTower(sessionId: string, active: boolean, base?: string): Promise<void> {
+    const s = this.host.require(sessionId);
+    await this.host.ensureRuntime(s);
+    if (!s.adapter?.setTower) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生塔模式`, `Engine ${s.meta.engine} does not support native tower mode`));
+    if (active) await assertTowerBaseSafe(s.meta.cwd, base);
+    await s.adapter.setTower(active, base);
+    void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
+  }
+
+  turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined {
+    return this.host.turnClock.elapsed(sessionId);
+  }
+
+  stampTurnClock(sessionId: string): void {
+    this.host.turnClock.stamp(sessionId);
+  }
+
+  clearTurnClock(sessionId: string): void {
+    this.host.turnClock.clear(sessionId);
+  }
+}

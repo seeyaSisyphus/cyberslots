@@ -44,6 +44,7 @@ import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 import { OFFPEAK_WINDOWS_PRESET, PricingEditRow, type PricingEditDraft } from './PricingEditRow';
@@ -2836,6 +2837,18 @@ const SUBAGENT_CARD: Partial<
   unified: (_engine, ctx) => <KimiSubagentCard snap={ctx.snap} />,
 };
 
+/** 引擎只读配置卡映射表（由 EnginePane 渲染，避免 JSX 链式引擎比较）。 */
+const SNAPSHOT_CONFIG_CARDS: Partial<
+  Record<EngineId, (snap: EngineConfigsSnapshot) => JSX.Element>
+> = {
+  codex: (s) => <CodexConfigCard snap={s.codex} />,
+  kimi: (s) => <KimiConfigCard snap={s.kimi} />,
+  opencode: (s) => <OpencodeConfigCard snap={s.opencode} />,
+  omp: (s) => <OmpConfigCard snap={s['omp']} />,
+  claude: (s) => <ClaudeConfigCard snap={s.claude} />,
+  dsh: (s) => <DshConfigCard snap={s.dsh} />,
+};
+
 // 每引擎一个子页：只读展示 CLI 自己的配置（本程序永不写入）+ 该引擎的
 // 兼容性诊断。未安装时卡片自带安装指引（导航只置灰不禁点）。
 
@@ -2887,12 +2900,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         </div>
       ) : (
         <>
-          {engine === 'codex' && <CodexConfigCard snap={snap.codex} />}
-          {engine === 'kimi' && <KimiConfigCard snap={snap.kimi} />}
-          {engine === 'opencode' && <OpencodeConfigCard snap={snap.opencode} />}
-          {engine === 'omp' && <OmpConfigCard snap={snap['omp']} />}
-          {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
-          {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
+          {SNAPSHOT_CONFIG_CARDS[engine]?.(snap)}
           {ENGINE_CONFIG_CARDS[engine]?.(snap, () => undefined)}
         </>
       )}
@@ -2999,33 +3007,37 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
         {/* dsh 专属：agent preset（标准/极简/…）。仅 dsh 渲染 —— 其余引擎无此概念。
             用滑动胶囊（与设置页其它枚举项、新建页引擎选择同款），而非下拉：
             模式是「会话身份」且档位少，胶囊能一眼看全并可直点。 */}
-        {engine === 'dsh' && (dshCatalog?.presets?.length ?? 0) > 0 && (
-          <div className="flex items-start gap-2">
-            <span className="w-24 shrink-0 pt-1.5 text-[12px] text-ink-soft">{t('agentPreset')}</span>
-            <div className="min-w-0 flex-1">
-              <Segmented
-                value={def.agentPreset ?? dshDefaultPreset?.id ?? ''}
-                options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
-                onChange={(id) => patch({ agentPreset: id })}
-              />
-              {/* 选中项的一句话描述：dsh 内置四档在 roster 里没有 name/description，
-                  不显示这行用户就只看到「ptc / cordis」两个词。 */}
-              {(() => {
-                const sel = (dshCatalog?.presets ?? []).find((p) => p.id === (def.agentPreset ?? dshDefaultPreset?.id ?? ''));
-                const desc = sel ? dshPresetDisplay(sel, lang).description : undefined;
-                return desc ? <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{desc}</p> : null;
-              })()}
-              <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{t('agentPresetLocked')}</p>
-            </div>
-          </div>
-        )}
-        {engine === 'dsh' && dshCatalog?.presetsDegraded && (
-          <p className="pl-26 text-[11px] leading-4 text-warn">{t('agentPresetDegraded')}</p>
-        )}
-        {/* dsh 宿主不可用：显式告知（此前静默 —— 目录为空则模式行整段不渲染，
-            用户只看到「控件不见了」）。与新建页同一条文案键。 */}
-        {engine === 'dsh' && dshCatalog?.error && (
-          <p className="pl-26 text-[11px] leading-4 text-warn">{t('dshUnavailable', { reason: dshCatalog.error })}</p>
+        {engineSupportsAgentPreset(engine) && (
+          <>
+            {(dshCatalog?.presets?.length ?? 0) > 0 && (
+              <div className="flex items-start gap-2">
+                <span className="w-24 shrink-0 pt-1.5 text-[12px] text-ink-soft">{t('agentPreset')}</span>
+                <div className="min-w-0 flex-1">
+                  <Segmented
+                    value={def.agentPreset ?? dshDefaultPreset?.id ?? ''}
+                    options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
+                    onChange={(id) => patch({ agentPreset: id })}
+                  />
+                  {/* 选中项的一句话描述：dsh 内置四档在 roster 里没有 name/description，
+                      不显示这行用户就只看到「ptc / cordis」两个词。 */}
+                  {(() => {
+                    const sel = (dshCatalog?.presets ?? []).find((p) => p.id === (def.agentPreset ?? dshDefaultPreset?.id ?? ''));
+                    const desc = sel ? dshPresetDisplay(sel, lang).description : undefined;
+                    return desc ? <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{desc}</p> : null;
+                  })()}
+                  <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{t('agentPresetLocked')}</p>
+                </div>
+              </div>
+            )}
+            {dshCatalog?.presetsDegraded && (
+              <p className="pl-26 text-[11px] leading-4 text-warn">{t('agentPresetDegraded')}</p>
+            )}
+            {/* dsh 宿主不可用：显式告知（此前静默 —— 目录为空则模式行整段不渲染，
+                用户只看到「控件不见了」）。与新建页同一条文案键。 */}
+            {dshCatalog?.error && (
+              <p className="pl-26 text-[11px] leading-4 text-warn">{t('dshUnavailable', { reason: dshCatalog.error })}</p>
+            )}
+          </>
         )}
         <label className="group/row flex items-start gap-2">
           <span className="flex w-24 shrink-0 items-center gap-1 pt-2 text-[12px] text-ink-soft">
@@ -3303,6 +3315,38 @@ export function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Elemen
   );
 }
 
+function ConfigInputRow({
+  label,
+  value,
+  placeholder,
+  onChange,
+  onBlur,
+  rowClass = 'mb-3',
+  blurOnEnter = true,
+}: {
+  label: string;
+  value: string;
+  placeholder: string;
+  onChange: (v: string) => void;
+  onBlur: () => void;
+  rowClass?: string;
+  blurOnEnter?: boolean;
+}): JSX.Element {
+  return (
+    <div className={`${rowClass} flex items-center gap-2`}>
+      <span className="w-20 shrink-0 text-[11px] text-ink-faint">{label}</span>
+      <input
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+        onKeyDown={blurOnEnter ? (e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur() : undefined}
+        className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+      />
+    </div>
+  );
+}
+
 /** Claude Code 区块 — 无 provider 管理，凭据/模型完全委托 claude 自身
  *  （终端运行 `claude` 或 `claude login` 登录，或设 ANTHROPIC_API_KEY）。
  *  展示安装/版本/登录布尔态 — 本程序只读不写 ~/.claude，绝不外泄凭据。 */
@@ -3400,17 +3444,13 @@ export function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.
       {/* 自定义启动命令：始终可见（自动探测失败时，设它正是修复手段）。
           可填完整路径（cli.js/.cmd/.exe）或 PATH 上的命令名（如 cc）；
           不支持 shell 别名。仅对新开会话生效。 */}
-      <div className="mb-3 flex items-center gap-2">
-        <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('clLaunchCmd')}</span>
-        <input
-          value={cliDraft}
-          placeholder={t('clLaunchPlaceholder')}
-          onChange={(e) => setCliDraft(e.target.value)}
-          onBlur={saveCliPath}
-          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
-        />
-      </div>
+      <ConfigInputRow
+        label={t('clLaunchCmd')}
+        value={cliDraft}
+        placeholder={t('clLaunchPlaceholder')}
+        onChange={setCliDraft}
+        onBlur={saveCliPath}
+      />
       {!snap.installed ? (
         <div className="text-ui text-ink-faint">
           {t('clNotFound1')}<span className="font-mono">npm i -g @anthropic-ai/claude-code</span>{t('clNotFound2')}
@@ -3429,16 +3469,15 @@ export function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.
           </div>
           {/* MCP：claude 自身 ~/.claude 的 MCP 服务器无需配置自动加载；此处只为叠加
               额外服务器（指向一个 MCP JSON 文件，→ --mcp-config），仅对新开会话生效。 */}
-          <div className="flex items-center gap-2 pt-1">
-            <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('clExtraMcp')}</span>
-            <input
-              value={mcpDraft}
-              placeholder={t('clMcpPlaceholder')}
-              onChange={(e) => setMcpDraft(e.target.value)}
-              onBlur={() => mcpDraft !== mcpConfig && void saveSettings({ claudeMcpConfig: mcpDraft.trim() })}
-              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
-            />
-          </div>
+          <ConfigInputRow
+            label={t('clExtraMcp')}
+            value={mcpDraft}
+            placeholder={t('clMcpPlaceholder')}
+            onChange={setMcpDraft}
+            onBlur={() => mcpDraft !== mcpConfig && void saveSettings({ claudeMcpConfig: mcpDraft.trim() })}
+            rowClass="pt-1"
+            blurOnEnter={false}
+          />
           {/* ProposeSkills：上游 opt-in 能力；应用开关只在 spawn 时注入受控 env，
               不写 ~/.claude。能力必须先经探针确认，未确认/不支持时开关禁用。 */}
           <div className="flex items-center gap-2 pt-1">
@@ -3494,16 +3533,12 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
   useEffect(() => setCliDraft(cliPath), [cliPath]);
   useEffect(() => setSrcDraft(sourceDir), [sourceDir]);
   // 路径变更 → 存盘后重拉快照（探测缓存按入口 keying）。
-  const saveCliPath = (): void => {
-    const next = cliDraft.trim();
-    if (next === cliPath) return;
-    void saveSettings({ dshCliPath: next }).then(() => void refreshEngineConfigs(true));
+  const saveDshField = (draft: string, cur: string, key: 'dshCliPath' | 'dshSourceDir'): void => {
+    const next = draft.trim();
+    if (next !== cur) void saveSettings({ [key]: next }).then(() => void refreshEngineConfigs(true));
   };
-  const saveSourceDir = (): void => {
-    const next = srcDraft.trim();
-    if (next === sourceDir) return;
-    void saveSettings({ dshSourceDir: next }).then(() => void refreshEngineConfigs(true));
-  };
+  const saveCliPath = (): void => saveDshField(cliDraft, cliPath, 'dshCliPath');
+  const saveSourceDir = (): void => saveDshField(srcDraft, sourceDir, 'dshSourceDir');
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
@@ -3514,28 +3549,21 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
       </div>
       <div className="mb-3 text-[11px] leading-5 text-ink-faint">{t('dshHint')}</div>
       {/* CLI 路径 / 源码目录覆盖：始终可见（自动探测失败时，设它正是修复手段）。 */}
-      <div className="mb-2 flex items-center gap-2">
-        <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('dshCliPath')}</span>
-        <input
-          value={cliDraft}
-          placeholder={t('dshCliPathPlaceholder')}
-          onChange={(e) => setCliDraft(e.target.value)}
-          onBlur={saveCliPath}
-          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
-        />
-      </div>
-      <div className="mb-3 flex items-center gap-2">
-        <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('dshSourceDir')}</span>
-        <input
-          value={srcDraft}
-          placeholder={t('dshSourceDirPlaceholder')}
-          onChange={(e) => setSrcDraft(e.target.value)}
-          onBlur={saveSourceDir}
-          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
-        />
-      </div>
+      <ConfigInputRow
+        label={t('dshCliPath')}
+        value={cliDraft}
+        placeholder={t('dshCliPathPlaceholder')}
+        onChange={setCliDraft}
+        onBlur={saveCliPath}
+        rowClass="mb-2"
+      />
+      <ConfigInputRow
+        label={t('dshSourceDir')}
+        value={srcDraft}
+        placeholder={t('dshSourceDirPlaceholder')}
+        onChange={setSrcDraft}
+        onBlur={saveSourceDir}
+      />
       {!snap?.installed ? (
         <div className="text-ui text-ink-faint">{t('dshNotFound')}</div>
       ) : (

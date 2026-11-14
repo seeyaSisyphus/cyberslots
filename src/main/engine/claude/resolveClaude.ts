@@ -22,7 +22,7 @@ import { join } from 'node:path';
 
 import { errorActualTypeOf } from '@shared/errorDetail';
 import type { ClaudeConfigSnapshot } from '@shared/types';
-import type { SpawnSpec } from '../kimi/resolveKimi';
+import type { SpawnSpec } from '../cliSpawnSpec';
 import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { classifyEntry } from '../cliInstallType';

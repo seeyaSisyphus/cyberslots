@@ -22,14 +22,13 @@ import { hostname } from 'node:os';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
-import { antigravityCanonicalModelId } from '@shared/antigravity';
 import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskView } from '@shared/backgroundTask';
-import { OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { filterHiddenSlugs, hiddenModelSlugs, visibleProviderNames } from '@shared/modelCatalog';
-import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
+import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
+import { canonicalizeEngineModelId, resolveEngineThinkingFallback } from '@shared/engineModelCatalog';
 import { normalizePermissionMode, permissionModesFor } from '@shared/permissionModes';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import {
@@ -1414,12 +1413,10 @@ export class RemoteService {
     const cachedModels = c.models ?? snap?.models;
     // 旧 Antigravity 会话的 modelId 带深度后缀（`…-high`），目录已改成 canonical
     // 基名；先归一，避免当前值在列表里多出一条旧 variant。
-    const canonicalizeId = (id: string, list: readonly string[]): string => meta.engine === 'antigravity'
-      ? antigravityCanonicalModelId(id, fallbackModels?.length ? fallbackModels : list)
-      : id;
-    const canonicalizeList = (list: readonly string[]): string[] => meta.engine === 'antigravity'
-      ? [...new Set(list.map((id) => canonicalizeId(id, list)))]
-      : [...list];
+    const canonicalizeId = (id: string, list: readonly string[]): string =>
+      canonicalizeEngineModelId(meta.engine, id, fallbackModels?.length ? fallbackModels : list);
+    const canonicalizeList = (list: readonly string[]): string[] =>
+      [...new Set(list.map((id) => canonicalizeId(id, list)))];
     const currentModelId = canonicalizeId(meta.modelId, cachedModels?.available ?? []);
     // 列表必须始终含当前模型（选择器/后续消费方都以 available 为真值）；
     // 目录里可能没有会话正选着的模型（旧目录/已下架），事件缓存也可能给出
@@ -1457,7 +1454,7 @@ export class RemoteService {
     // 冷态与事件态同源补齐展示名；id/slug 仍是选择/下发真值，映射删除后不沿用旧标签。
     // claude 走别名映射（同步读 env，改配置即时生效）；其余引擎走目录水合表
     // （`setModelLabels`，与桌面 modelDisplayLabel 的目录分支同源）。
-    const labels = meta.engine === 'claude' ? this.claudeAliasLabels() : this.modelLabels[meta.engine];
+    const labels = usesClaudeModelLabels(meta.engine) ? this.claudeAliasLabels() : this.modelLabels[meta.engine];
     if (labels && Object.keys(labels).length) models.labels = labels;
     // 引擎权威 provider（仅 kimi 水合）：模型 id 是用户别名（`GLM 5.3` 无 `/`）时
     // 前缀推不出 provider，手机端分组会拆出无组头的中间块。只投影**当前可见集合**
@@ -1602,41 +1599,9 @@ export class RemoteService {
   private fallbackThinking(meta: SessionMeta, modelId = meta.modelId): SessionRuntimeView['thinking'] {
     const fb = this.thinkingFallbacks.get(`${meta.engine}|${modelId}`)
       ?? this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`);
-    let efforts: string[] | undefined;
-    let defaultEffort: string | undefined;
-    const catalogRules: Partial<Record<EngineId, { minimum: number; defaultToLast: boolean }>> = {
-      kimi: { minimum: 2, defaultToLast: true },
-      pi: { minimum: 2, defaultToLast: true },
-      opencode: { minimum: 1, defaultToLast: false },
-      dsh: { minimum: 1, defaultToLast: false },
-      antigravity: { minimum: 1, defaultToLast: false },
-      qoder: { minimum: 1, defaultToLast: false },
-    };
-    const catalogRule = catalogRules[meta.engine];
-    if (catalogRule) {
-      if (!modelId || !fb?.efforts?.length || fb.efforts.length < catalogRule.minimum) return undefined;
-      efforts = fb.efforts;
-      defaultEffort = fb.defaultEffort && efforts.includes(fb.defaultEffort)
-        ? fb.defaultEffort
-        : catalogRule.defaultToLast ? efforts[efforts.length - 1] : undefined;
-    } else switch (meta.engine) {
-      case 'claude':
-        efforts = CLAUDE_EFFORTS;
-        defaultEffort = 'max';
-        break;
-      case 'omp':
-        // 档位值域来自模型目录 thinking[]；目录未水合时回落基础两档。
-        efforts = fb?.efforts?.length ? fb.efforts : OMP_BASE_EFFORTS;
-        defaultEffort = fb?.defaultEffort ?? efforts[efforts.length - 1];
-        break;
-      case 'codex':
-        efforts = fb?.efforts?.length ? fb.efforts : CODEX_FALLBACK_EFFORTS;
-        defaultEffort = fb?.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : 'medium';
-        if (!efforts.includes(defaultEffort)) defaultEffort = efforts[efforts.length - 1];
-        break;
-      default:
-        return undefined;
-    }
+    const resolved = resolveEngineThinkingFallback(meta.engine, fb, modelId);
+    if (!resolved) return undefined;
+    const { efforts, defaultEffort } = resolved;
     if (!efforts || efforts.length === 0) return undefined;
     const cur = meta.effort;
     const current = cur && efforts.includes(cur) ? cur : defaultEffort && efforts.includes(defaultEffort) ? defaultEffort : '';

@@ -23,6 +23,7 @@ import { baseName, timeAgo } from '@shared/format';
 import { raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { engineLabel, isKnownEngineId, type EngineId } from '@shared/types';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { SwipeRail } from '../components/SwipeRail';
 import { InterruptedTasksCard } from '../components/InterruptedTasksCard';
 import { HomeRaceBatchResumeChip, HomeRaceResumeChip } from '../components/HomeRaceResumeChip';
@@ -743,8 +744,9 @@ export default function HomePage(): JSX.Element {
   };
   // 选中 dsh 时按需拉模式清单；默认值（设置默认 → roster isDefault → 首项）由
   // resolveEffectiveDshPreset 在渲染/提交时统一算出，状态只存用户手选。
+  const supportsAgentPreset = engineSupportsAgentPreset(engineId);
   useEffect(() => {
-    if (engineId !== 'dsh') {
+    if (!supportsAgentPreset) {
       setDshPresets([]);
       setAgentPreset('');
       return;
@@ -757,11 +759,11 @@ export default function HomePage(): JSX.Element {
         if (Array.isArray(list)) setDshPresets(list);
       })
       .catch(() => undefined);
-  }, [engineId, dshPresets.length]);
+  }, [supportsAgentPreset, dshPresets.length]);
   // 生效模式（显示与 session.create 同源）：手选/设置默认 → roster 默认。
   const dshDefaultPreset = useRemoteStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
   const effectiveAgentPreset =
-    engineId === 'dsh' ? resolveEffectiveDshPreset(dshPresets, agentPreset || dshDefaultPreset) : undefined;
+    supportsAgentPreset ? resolveEffectiveDshPreset(dshPresets, agentPreset || dshDefaultPreset) : undefined;
   const createSession = async (
     opts: { cwd?: string; workspaceId?: string; worktree?: boolean; agentPreset?: string },
     targetLabel?: string,
@@ -774,11 +776,11 @@ export default function HomePage(): JSX.Element {
     try {
       // dsh agent preset：未显式传时用新建页已解析的生效值（与附翼显示同源）；
       // 仅 dsh 且非空才带 → 否则主进程按 settings → roster 默认回退。
-      const preset = opts.agentPreset ?? (engineId === 'dsh' ? effectiveAgentPreset : '');
+      const preset = opts.agentPreset ?? (supportsAgentPreset ? effectiveAgentPreset : '');
       const { agentPreset: _ignored, ...rest } = opts;
       const r = await client.call<SessionCreateResult>(
         'session.create',
-        { engineId, ...rest, ...(engineId === 'dsh' && preset ? { agentPreset: preset } : {}) },
+        { engineId, ...rest, ...(supportsAgentPreset && preset ? { agentPreset: preset } : {}) },
         60_000,
       );
       // 新桌面直接回传 SessionSummary：先插入本地列表再跳转，SessionPage 首帧即可

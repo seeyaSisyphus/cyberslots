@@ -31,7 +31,7 @@ import {
   OMP_BASE_EFFORTS,
   coerceEngineId,
 } from '@shared/types';
-import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
+import { engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { antigravityAccountRpc, hydrateAntigravityAccountCatalog, warmAntigravityAccountCatalog } from './antigravityAccounts';
 import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
@@ -668,6 +668,12 @@ const CATALOG_RUNTIME_ENGINES: Record<EngineId, boolean> = {
   qoder: true,
 };
 
+/** 需补充水合思考档位的引擎（涵盖目录型引擎 + 依赖快照的 kimi）。 */
+const THINKING_HYDRATE_ENGINES: Record<EngineId, boolean> = {
+  ...CATALOG_RUNTIME_ENGINES,
+  kimi: true,
+};
+
 interface SendInFlightEntry {
   promise: Promise<{ accepted: true; messageId: string }>;
 }
@@ -953,13 +959,6 @@ export class RpcHandler {
     const pending = r
       .filter((_, index) => [ocCatalog, dshCatalog, qoderCatalog, agyCatalog][index] === null)
       .filter((raw): raw is Promise<SegmentCatalog> => raw !== null);
-    const segUsable = (engine: EngineId): boolean => {
-      if (engine === 'dsh') return !!dshCatalog && (!dshCatalog.error || (dshCatalog.presets?.length ?? 0) > 0);
-      if (engine === 'pi') return !!getPiCatalog();
-      const segments: Partial<Record<EngineId, SegmentCatalog | null>> = { opencode: ocCatalog, omp: ompCatalog, qoder: qoderCatalog, antigravity: agyCatalog };
-      const segment = segments[engine];
-      return segment ? !segment.error : !(engine in segments);
-    };
     const settings = this.deps.settings.get();
     const hidden = new Set(hiddenModelSlugs(settings, 'opencode'));
     const ompHidden = new Set(hiddenModelSlugs(settings, 'omp'));
@@ -968,100 +967,110 @@ export class RpcHandler {
     // label 语义不变（预拼长名，兼容旧 PWA bundle）；provider/providerLabel 是加法字段
     // （providerLabel 缺省时由消费端按静态 provider 表回落，见 @shared/modelCatalog）。
     const modelOption = (value: string, label: string, efforts: string[], provider?: string, providerLabel?: string): RemoteEngineModelOption => ({ value, label, efforts, provider, providerLabel });
+    type CatalogBody = Omit<NonNullable<RemoteEngineSettingsCatalog[EngineId]>, 'defaultEfforts'>;
+    const flatModels = (seg: { error?: string; models: ReadonlyArray<{ slug: string; displayName?: string; efforts?: string[] }> } | null): CatalogBody | undefined => {
+      if (!seg || seg.error) return undefined;
+      return {
+        models: seg.models.map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts ?? [], undefined)),
+      };
+    };
+    const buildVisibility = <T extends { slug: string; displayName?: string; contextWindow?: number }>(
+      list: readonly T[] | undefined,
+      providerId: (m: T) => string,
+      providerName: (m: T) => string,
+      label: (m: T) => string,
+    ) => ({
+      rows: (list ?? []).map((m) => ({
+        slug: m.slug,
+        providerID: providerId(m),
+        providerName: providerName(m),
+        label: label(m),
+        ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+      })),
+    });
 
-    for (const engine of REMOTE_ENGINE_IDS) {
-      // 载荷契约：段不可得 → 不下发该键（手机端据此区分「确实没有该引擎目录」与
-      // 「这次没拿到」，后者走「目录刷新失败 + 重试」而不是撒谎成「该模型不支持
-      // 自定义思考深度」）。codex/kimi/claude 来自快照，恒可用。
-      if (!segUsable(engine)) continue;
-      let models: RemoteEngineModelOption[] = [];
-      if (engine === 'codex') {
-        models = (snap.codex.catalogModels ?? []).map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : CODEX_FALLBACK_EFFORTS));
-      } else if (engine === 'kimi') {
+    // 载荷契约：段不可得 → builder 返回 undefined → 不下发该键（手机端据此区分
+    // 「确实没有该引擎目录」与「这次没拿到」，后者走「目录刷新失败 + 重试」）。
+    const engineBuilders: Record<EngineId, () => CatalogBody | undefined> = {
+      codex: () => ({
+        models: (snap.codex.catalogModels ?? []).map((m) =>
+          modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : CODEX_FALLBACK_EFFORTS),
+        ),
+      }),
+      kimi: () => {
         // kimi 的模型 id 是 config.toml 别名键（可无 `/`）→ provider 只能来自 config 分组。
         const kimiProviderOf = new Map<string, string>();
         for (const provider of snap.kimi.providers ?? []) for (const model of provider.models) kimiProviderOf.set(model.alias, provider.id);
         const aliases = [...new Set((snap.kimi.providers ?? []).flatMap((p) => p.models.map((m) => m.alias)))];
-        models = aliases.map((a) => {
-          const entry = (snap.kimi.providers ?? []).flatMap((p) => p.models).find((m) => m.alias === a);
-          return modelOption(a, a, entry?.efforts?.length && entry.efforts.length >= 2 ? entry.efforts : [], kimiProviderOf.get(a));
-        });
-      } else if (engine === 'opencode') {
-        models = (ocCatalog?.models ?? [])
-          .filter((m) => !hidden.has(m.slug))
-          .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.providerID, m.providerName ?? m.providerID));
-      } else if (engine === 'omp') {
+        return {
+          models: aliases.map((a) => {
+            const entry = (snap.kimi.providers ?? []).flatMap((p) => p.models).find((m) => m.alias === a);
+            return modelOption(a, a, entry?.efforts?.length && entry.efforts.length >= 2 ? entry.efforts : [], kimiProviderOf.get(a));
+          }),
+        };
+      },
+      opencode: () => {
+        if (!ocCatalog || ocCatalog.error) return undefined;
+        return {
+          models: ocCatalog.models
+            .filter((m) => !hidden.has(m.slug))
+            .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.providerID, m.providerName ?? m.providerID)),
+          // 模型展示管理行（**未过滤**黑名单）：label 取**裸展示名**，与桌面 SettingsView 的 VisibilityRow 同源。
+          visibility: buildVisibility(ocCatalog.models, (m) => m.providerID, (m) => m.providerName ?? m.providerID, (m) => m.displayName ?? m.modelID),
+        };
+      },
+      omp: () => {
+        if (!ompCatalog || ompCatalog.error) return undefined;
         // 目录来自 `omp models --json`，黑名单是 `ompHiddenModels`。
-        models = (ompCatalog?.models ?? [])
-          .filter((m) => !ompHidden.has(m.slug))
-          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? [...OMP_BASE_EFFORTS, ...m.efforts] : OMP_BASE_EFFORTS, m.provider));
-      } else if (engine === 'claude') {
-        // 与桌面设置/赛马/定时任务**同一份**枚举（@shared/engineModelCatalog）：
-        // value 恒为别名槽位（CLI `--model` 的下发真值），label 由 claudeModelLabel
-        // 正名（网关映射 → 实际模型名；未映射 → 内置友好名）。旧 PWA bundle 读到的
-        // 仍是同一套别名值，label 的「预拼长名」语义不变。
-        models = claudeModelOptions(snap.claude, settings.language).map((m) =>
+        return {
+          models: ompCatalog.models
+            .filter((m) => !ompHidden.has(m.slug))
+            .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? [...OMP_BASE_EFFORTS, ...m.efforts] : OMP_BASE_EFFORTS, m.provider)),
+          visibility: buildVisibility(ompCatalog.models, (m) => m.provider, (m) => m.providerName ?? m.provider, (m) => m.displayName ?? m.modelID),
+        };
+      },
+      claude: () => ({
+        // 与桌面设置/赛马/定时任务**同一份**枚举（@shared/engineModelCatalog）
+        models: claudeModelOptions(snap.claude, settings.language).map((m) =>
           modelOption(m.value, m.label, CLAUDE_EFFORTS),
-        );
-      } else if (engine === 'pi') {
-        models = (getPiCatalog()?.models ?? []).map((m) =>
-          modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider),
-        );
-      } else if (engine === 'qoder' || engine === 'antigravity') {
-        models = ((engine === 'qoder' ? qoderCatalog : agyCatalog)?.models ?? []).map((m) =>
-          modelOption(m.slug, m.displayName ?? m.slug, m.efforts ?? [], undefined),
-        );
-      } else if (engine === 'dsh') {
-        // segUsable 已放行「带 error 但有 presets」的情形 → models 恒取空表，
-        // presets 仍在下发（见下方分支）。加 error 守卫是防目录解析出半截数据。
-        models = (dshCatalog && !dshCatalog.error ? dshCatalog.models : [])
-          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? [], m.provider));
-      }
+        ),
+        // claude 别名槽位 → 展示名：手机端内置代理文案与桌面同源
+        ...(snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
+      }),
+      pi: () => {
+        const piCatalog = getPiCatalog();
+        if (!piCatalog) return undefined;
+        return {
+          models: piCatalog.models.map((m) =>
+            modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider),
+          ),
+        };
+      },
+      qoder: () => flatModels(qoderCatalog),
+      antigravity: () => flatModels(agyCatalog),
+      dsh: () => {
+        if (!dshCatalog || (dshCatalog.error && (dshCatalog.presets?.length ?? 0) === 0)) return undefined;
+        // segUsable 已放行「带 error 但有 presets」的情形 → models 恒取空表，presets 仍在下发。
+        return {
+          models: (!dshCatalog.error ? dshCatalog.models : [])
+            .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? [], m.provider)),
+          presets: dshCatalog.presets.map((p) => ({
+            id: p.id,
+            ...(p.label ? { label: p.label } : {}),
+            ...(p.description ? { description: p.description } : {}),
+            ...(p.isDefault ? { isDefault: true as const } : {}),
+          })),
+          ...(dshCatalog.presetsDegraded ? { presetsDegraded: dshCatalog.presetsDegraded } : {}),
+        };
+      },
+    };
+
+    for (const engine of REMOTE_ENGINE_IDS) {
+      const body = engineBuilders[engine]?.();
+      if (!body) continue;
       out[engine] = {
-        models,
+        ...body,
         defaultEfforts: engineDefaultEfforts(engine),
-        // 模型展示管理行（**未过滤**黑名单）：`models` 已滤掉隐藏项，手机端若拿它
-        // 渲染管理列表，刚隐藏的模型当场消失、再也点不回来。故管理面另给全量行
-        // （只给 opencode/omp —— 其余引擎没有隐藏黑名单，无此面）。
-        // label 取**裸展示名**，与桌面 SettingsView 的 VisibilityRow 同源；
-        // provider 分组靠 providerID/providerName，绝不切分 label。
-        ...(engine === 'opencode'
-          ? {
-              visibility: {
-                rows: (ocCatalog?.models ?? []).map((m) => ({
-                  slug: m.slug,
-                  providerID: m.providerID,
-                  providerName: m.providerName ?? m.providerID,
-                  label: m.displayName ?? m.modelID,
-                  ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
-                })),
-              },
-            }
-          : {}),
-        ...(engine === 'omp'
-          ? {
-              visibility: {
-                rows: (ompCatalog?.models ?? []).map((m) => ({
-                  slug: m.slug,
-                  providerID: m.provider,
-                  providerName: m.providerName ?? m.provider,
-                  label: m.displayName ?? m.modelID,
-                  ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
-                })),
-              },
-            }
-          : {}),
-        // claude 别名槽位 → 展示名：手机端内置代理文案「固定 opus 槽位 → {actual}」
-        // 必须与桌面同源（同一个 readClaudeAliasModelMap），否则两端显示不同模型名。
-        ...(engine === 'claude' && snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
-        // dsh agent preset 清单：搭本目录的车下发（同一份 dshCatalog 已在上面拉过，
-        // 不新增 RPC/往返）。手机端设置页「默认模式」与新建页模式选择据此渲染。
-        ...(engine === 'dsh' && dshCatalog
-          ? {
-              presets: dshCatalog.presets.map((p) => ({ id: p.id, ...(p.label ? { label: p.label } : {}), ...(p.description ? { description: p.description } : {}), ...(p.isDefault ? { isDefault: true as const } : {}) })),
-              ...(dshCatalog.presetsDegraded ? { presetsDegraded: dshCatalog.presetsDegraded } : {}),
-            }
-          : {}),
       };
     }
     // provider 友好名（opencode 的 providerName ≠ providerID）：对话抽屉与设置页组头同源。
@@ -2143,7 +2152,7 @@ export class RpcHandler {
   private async sessionGetRuntime(params: Record<string, unknown>): Promise<unknown> {
     const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let view = this.deps.service.buildRuntimeView(meta);
-    const needsThinking = !view.thinking && (CATALOG_RUNTIME_ENGINES[meta.engine] || meta.engine === 'kimi');
+    const needsThinking = !view.thinking && THINKING_HYDRATE_ENGINES[meta.engine];
     const needsLabels = !view.models.labels && CATALOG_RUNTIME_ENGINES[meta.engine];
     if (needsThinking || needsLabels) {
       await this.hydrateEngineCatalog(meta);
@@ -2934,116 +2943,103 @@ export class RpcHandler {
   private async hydrateEngineCatalog(meta: SessionMeta): Promise<void> {
     try {
       const snap = await loadEngineSnap(false, this.deps.settings);
-      let efforts: string[] | undefined;
-      let defaultEffort: string | undefined;
-      /** 目录条目（成功拉到才赋值）：undefined = 本次不可得 → 不动展示名表。 */
-      let catalog: ReadonlyArray<{ slug: string; displayName?: string }> | undefined;
-      if (meta.engine === 'codex') {
-        const models = snap.codex.catalogModels;
-        const entry = models?.find((m) => m.slug === meta.modelId);
-        efforts = entry?.efforts ?? CODEX_FALLBACK_EFFORTS;
-        defaultEffort = [snap.codex.reasoningEffort, entry?.defaultEffort, 'medium'].find((e) => e && efforts?.includes(e)) ?? efforts[efforts.length - 1];
-        if (models) catalog = models;
-      } else if (meta.engine === 'kimi') {
-        // KAP 目录是引擎权威面（含未在 config.toml 声明过的模型）：展示名与思考
-        // 档位同源取一次（server 级共享缓存）。目录缺该 id（用户自建别名）时回落
-        // config 别名表 —— 别名即展示名，alias/model 两个键都命中。
-        const entries = await this.deps.sessions.kimiCatalog().catch(() => []);
-        const entry = entries.find((m) => m.model === meta.modelId);
-        const cfg = snap.kimi.providers
-          .flatMap((p) => p.models)
-          .find((m) => m.model === meta.modelId || m.alias === meta.modelId);
-        efforts = entry?.efforts ?? cfg?.efforts;
-        defaultEffort = entry?.defaultEffort ?? cfg?.defaultEffort;
-        // 空表 = 拉取失败或引擎确实没有模型（两者不可区分）→ 不动展示名表，
-        // 保留旧表防抖动（与 omp 分支同口径）。
-        // alias guard（与桌面 @shared/engineModelCatalog 的 kimi 分支同判据，契约 260 双端同构）：
-        // 引擎 display_name 语义是 `displayName ?? name ?? id`，用户没写
-        // display_name 的别名条目会回落到**上游模型 id**（实测：`Kimi K3` →
-        // `kimi-k3-1`、`GLM 5.3` → `glm-5.3`）—— 那是技术 id 不是用户起的名，
-        // 不得当展示名下发；命中即剔除该条目，手机端回落原始 slug（对 kimi
-        // 恒显示 id、不去前缀，与桌面兜底一致）。
-        if (entries.length) {
-          const cfgs = snap.kimi.providers.flatMap((p) => p.models);
-          catalog = entries
-            .map((m) => ({ slug: m.model, displayName: m.displayName }))
-            .filter((e) => {
-              if (!e.displayName) return true;
-              const cfg = cfgs.find((c) => c.alias === e.slug);
-              return cfg?.model !== e.displayName;
-            });
-          // 分组权威面（契约 260 的同源投影）：`model` 是 config.toml 的别名键时
-          // 前缀推不出 provider（`GLM 5.3`），手机端按前缀分组会把同一 provider
-          // 拆成无组头的中间块。空表（旧 CLI 未下发）不动旧表，与 labels 同策。
-          const providers: Record<string, string> = {};
-          for (const m of entries) if (m.provider) providers[m.model] = m.provider;
-          if (Object.keys(providers).length) this.deps.service.setModelProviders('kimi', providers);
-        }
-      } else if (meta.engine === 'claude') {
-        efforts = CLAUDE_EFFORTS;
-        defaultEffort = 'max';
-      } else if (meta.engine === 'omp') {
-        // 启动后会推 thinking.update / thinking_level_changed（runtime 事件优先）；
-        // 启动/切模型前先按模型目录水合 off/auto + 精细档（thinking[] 随模型变化，
-        // 见 SessionManager.engineEffortsFor），否则切模型后手机端只剩基础两档。
+      type HydratedCatalog = {
+        efforts?: string[];
+        defaultEffort?: string;
+        catalog?: ReadonlyArray<{ slug: string; displayName?: string }>;
+      };
+      const hydrateFromRuntimeCatalog = async (
+        fetchCat: (() => Promise<{ error?: string; models: ReadonlyArray<{ slug: string; displayName?: string }> }>) | undefined,
+      ): Promise<HydratedCatalog> => {
         const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
-        efforts = info?.efforts;
-        defaultEffort = info?.defaultEffort;
-        // 同一次目录（进程级缓存，不额外 spawn）顺带取展示名。目录拉到了
-        // （哪怕空）就是权威：空表意味着确实没有展示名 → 清表回落原始 slug。
-        const ompCatalog = await fetchOmpCatalogCached().catch(() => null);
-        if (ompCatalog && !ompCatalog.error) catalog = ompCatalog.models;
-      } else if (meta.engine === 'pi') {
-        // Pi 档位值域按模型（目录就绪后由适配器写进进程级缓存）；目录未就绪时
-        // 返回 undefined，手机端用 engineDefaultEfforts 的超集兜底。
-        const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
-        efforts = info?.efforts;
-        defaultEffort = info?.defaultEffort;
-        const piCatalog = getPiCatalog();
-        if (piCatalog) {
-          catalog = piCatalog.models.map((m) => ({
-            slug: m.slug,
-            provider: m.provider,
-            modelID: m.modelID,
-            displayName: m.displayName,
-            contextWindow: m.contextWindow,
-            efforts: m.thinkingLevels,
-            defaultEffort: m.defaultEffort,
-          }));
-        }
-      } else if (meta.engine === 'antigravity') {
-        ({ efforts, defaultEffort, catalog } = await hydrateAntigravityAccountCatalog(
-          this.deps.settings.get().antigravityCliPath,
-          meta.antigravityAccountSlot,
-          meta.modelId,
-          settleSegment,
-          (modelId, catalogKey) => this.deps.sessions.engineEffortsFor(meta.engine, modelId, catalogKey),
-        ));
-      } else if (meta.engine === 'qoder') {
-        const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
-        efforts = info?.efforts;
-        defaultEffort = info?.defaultEffort;
-        const q = getQoderCatalog();
-        if (q) {
-          catalog = q.models.map((m) => ({
-            slug: m.slug,
-            displayName: m.displayName,
-            efforts: m.efforts,
-            defaultEffort: m.defaultEffort,
-          }));
-        }
-      } else if (meta.engine === 'opencode' || meta.engine === 'dsh') {
-        // 运行时目录（opencode serve /config/providers、dsh session/modelCatalog）在
-        // SessionManager 手里，经其统一取档；defaultEffort 一并水合，无声明
-        // 时手机端显示「跟随默认」且发送侧不下发（同桌面 opencode/dsh 口径）。
-        const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
-        efforts = info?.efforts;
-        defaultEffort = info?.defaultEffort;
-        const oc = meta.engine === 'opencode'
-          ? await this.deps.opencodeHost?.getCatalog(false).catch(() => null)
-          : await this.deps.dshCatalog?.get(false).catch(() => null);
-        if (oc && !oc.error) catalog = oc.models;
-      }
+        const cat = fetchCat ? await fetchCat().catch(() => null) : null;
+        return {
+          efforts: info?.efforts,
+          defaultEffort: info?.defaultEffort,
+          ...(cat && !cat.error ? { catalog: cat.models } : {}),
+        };
+      };
+      const hydrators: Record<EngineId, () => Promise<HydratedCatalog>> = {
+        codex: async () => {
+          const models = snap.codex.catalogModels;
+          const entry = models?.find((m) => m.slug === meta.modelId);
+          const efforts = entry?.efforts ?? CODEX_FALLBACK_EFFORTS;
+          const defaultEffort = [snap.codex.reasoningEffort, entry?.defaultEffort, 'medium'].find((e) => e && efforts?.includes(e)) ?? efforts[efforts.length - 1];
+          return { efforts, defaultEffort, ...(models ? { catalog: models } : {}) };
+        },
+        kimi: async () => {
+          // KAP 目录是引擎权威面（含未在 config.toml 声明过的模型）：展示名与思考
+          // 档位同源取一次（server 级共享缓存）。目录缺该 id（用户自建别名）时回落
+          // config 别名表 —— 别名即展示名，alias/model 两个键都命中。
+          const entries = await this.deps.sessions.kimiCatalog().catch(() => []);
+          const entry = entries.find((m) => m.model === meta.modelId);
+          const cfg = snap.kimi.providers
+            .flatMap((p) => p.models)
+            .find((m) => m.model === meta.modelId || m.alias === meta.modelId);
+          const efforts = entry?.efforts ?? cfg?.efforts;
+          const defaultEffort = entry?.defaultEffort ?? cfg?.defaultEffort;
+          let catalog: ReadonlyArray<{ slug: string; displayName?: string }> | undefined;
+          // alias guard（与桌面 @shared/engineModelCatalog 的 kimi 分支同判据，契约 260 双端同构）
+          if (entries.length) {
+            const cfgs = snap.kimi.providers.flatMap((p) => p.models);
+            catalog = entries
+              .map((m) => ({ slug: m.model, displayName: m.displayName }))
+              .filter((e) => {
+                if (!e.displayName) return true;
+                const matched = cfgs.find((c) => c.alias === e.slug);
+                return matched?.model !== e.displayName;
+              });
+            const providers: Record<string, string> = {};
+            for (const m of entries) if (m.provider) providers[m.model] = m.provider;
+            if (Object.keys(providers).length) this.deps.service.setModelProviders('kimi', providers);
+          }
+          return { efforts, defaultEffort, catalog };
+        },
+        claude: async () => ({ efforts: CLAUDE_EFFORTS, defaultEffort: 'max' }),
+        omp: async () => hydrateFromRuntimeCatalog(() => fetchOmpCatalogCached()),
+        pi: async () => {
+          const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
+          const piCatalog = getPiCatalog();
+          return {
+            efforts: info?.efforts,
+            defaultEffort: info?.defaultEffort,
+            catalog: piCatalog?.models.map((m) => ({
+              slug: m.slug,
+              provider: m.provider,
+              modelID: m.modelID,
+              displayName: m.displayName,
+              contextWindow: m.contextWindow,
+              efforts: m.thinkingLevels,
+              defaultEffort: m.defaultEffort,
+            })),
+          };
+        },
+        antigravity: () =>
+          hydrateAntigravityAccountCatalog(
+            this.deps.settings.get().antigravityCliPath,
+            meta.antigravityAccountSlot,
+            meta.modelId,
+            settleSegment,
+            (modelId, catalogKey) => this.deps.sessions.engineEffortsFor(meta.engine, modelId, catalogKey),
+          ),
+        qoder: async () => {
+          const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
+          const q = getQoderCatalog();
+          return {
+            efforts: info?.efforts,
+            defaultEffort: info?.defaultEffort,
+            catalog: q?.models.map((m) => ({
+              slug: m.slug,
+              displayName: m.displayName,
+              efforts: m.efforts,
+              defaultEffort: m.defaultEffort,
+            })),
+          };
+        },
+        opencode: () => hydrateFromRuntimeCatalog(this.deps.opencodeHost ? () => this.deps.opencodeHost!.getCatalog(false) : undefined),
+        dsh: () => hydrateFromRuntimeCatalog(this.deps.dshCatalog ? () => this.deps.dshCatalog!.get(false) : undefined),
+      };
+      const { efforts, defaultEffort, catalog } = await (hydrators[meta.engine]?.() ?? Promise.resolve({} as HydratedCatalog));
       if (efforts?.length) this.deps.service.setThinkingFallback(meta.engine, meta.modelId, efforts, defaultEffort);
       if (catalog) {
         this.deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));
@@ -3095,7 +3091,7 @@ export class RpcHandler {
         // dsh agent preset（仅 dsh 消费）：手机端新建页的模式选择据此下发。
         // 缺省不传 → sessions.create 的默认链（engineDefaults.dsh.agentPreset
         // → dsh 侧 roster 默认）。长度上限与桌面同口径（engineDefaults 的 64）。
-        ...(engineId === 'dsh' && typeof params.agentPreset === 'string' && params.agentPreset.trim()
+        ...(engineSupportsAgentPreset(engineId) && typeof params.agentPreset === 'string' && params.agentPreset.trim()
           ? { agentPreset: params.agentPreset.trim().slice(0, 64) }
           : {}),
         // 手机端隔离 worktree 创建入口：布尔透传（不可用目录由主进程类型化报错）。

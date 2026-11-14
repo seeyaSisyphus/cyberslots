@@ -7,7 +7,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import type { SpawnSpec } from '../kimi/resolveKimi';
+import type { SpawnSpec } from '../cliSpawnSpec';
 import { classifyEntry } from '../cliInstallType';
 import { newestNpmPackage } from '../npmGlobal';
 

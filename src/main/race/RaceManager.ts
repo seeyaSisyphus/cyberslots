@@ -10,7 +10,7 @@
 
 import { app } from 'electron';
 import type { WebContents } from 'electron';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
@@ -40,14 +40,36 @@ import { randomUUID } from 'node:crypto';
  *     stamp 自身不含下划线/字母表外字符）。
  *  取不到 UUID 形状 = 不解，返回 undefined（`inlineOmpLocalArtifacts` 原样返回，
  *  由 finalPlanProblems 的虚拟引用门槛兜底）——不猜键、不误配到别的会话目录。 */
+/** 按引擎声明本地工件目录键提取策略：未登记时返回 undefined。 */
+const OMP_SESSION_REF_EXTRACTORS: Record<EngineId, ((engineSessionId: string) => string | undefined) | undefined> = {
+  // 旧 races.json 仍可能存着历史键形态 —— 按会话 id 原值返回，保持既有行为不变。
+  omp: (engineSessionId) => engineSessionId,
+  codex: undefined,
+  kimi: undefined,
+  opencode: undefined,
+  claude: undefined,
+  dsh: undefined,
+  pi: undefined,
+  antigravity: undefined,
+  qoder: undefined,
+};
+
+/** 内部回合结束的静默交卷等待窗（ms）：codex 大任务拆回合思考间隔较长，放宽到 8s，其余维持 2s。 */
+const TURN_END_SETTLE_MS: Record<EngineId, number> = {
+  codex: 8000,
+  kimi: 2000,
+  opencode: 2000,
+  claude: 2000,
+  dsh: 2000,
+  omp: 2000,
+  pi: 2000,
+  antigravity: 2000,
+  qoder: 2000,
+};
+
 function ompLocalSessionRef(engine: EngineId | undefined, engineSessionId: string | undefined): string | undefined {
-  if (!engineSessionId) return undefined;
-  // 旧 races.json 仍可能存着已移除的 ACP 引擎名 —— 按历史键直用会话 id。
-  if ((engine as string) === 'omp') return engineSessionId;
-  if (engine !== 'omp') return undefined;
-  const base = basename(engineSessionId).replace(/\.jsonl$/i, '');
-  const hit = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(base);
-  return hit?.[1];
+  if (!engine || !engineSessionId) return undefined;
+  return OMP_SESSION_REF_EXTRACTORS[engine]?.(engineSessionId);
 }
 
 /** 角色回合后台挂起等待 drain 的绝对上限：挂起正常由「无挂起回合收尾」
@@ -459,7 +481,8 @@ export class RaceManager implements RaceSessionHost {
     // codex 内部回合的间隔实测可达 3-4s（大任务拆回合、回合间要思考），2s
     // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
     // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
-    const settleMs = this.sessions.engineRef(sessionId)?.engine === 'codex' ? 8000 : 2000;
+    const engine = this.sessions.engineRef(sessionId)?.engine;
+    const settleMs = engine ? TURN_END_SETTLE_MS[engine] : 2000;
     const acc: UsageInfo = { inputTokens: 0, outputTokens: 0 };
     // 最后一回合的上下文占用：费用估算的 contextTiers 分档入参（累计无意义，
     // 取最具代表性的末回合值）。

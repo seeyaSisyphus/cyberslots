@@ -202,38 +202,56 @@ export class TrustService {
 
   /** 引擎原生信任状态：undefined = 无面/未知。 */
   private async engineTrusted(engine: EngineId, cwd: string): Promise<boolean | undefined> {
-    switch (engine) {
-      case 'kimi':
-        return this.kimiBridge?.check(cwd);
-      case 'codex':
-        return codexTrusted(cwd);
-      case 'claude':
-        return claudeTrusted(cwd);
-      default:
-        return undefined;
-    }
+    return ENGINE_TRUST_DRIVERS[engine]?.read({ kimiBridge: this.kimiBridge }, cwd);
   }
 
   /** 把信任写入引擎原生状态；返回是否真正落到了引擎侧。 */
   private async propagate(engine: EngineId, cwd: string): Promise<boolean> {
-    switch (engine) {
-      case 'kimi':
-        if (!this.kimiBridge) return false;
-        await this.kimiBridge.confirm(cwd);
-        return true;
-      case 'codex':
-        await codexTrustWrite(cwd);
-        return true;
-      case 'claude':
-        await claudeTrustWrite(cwd);
-        return true;
-      default:
-        return false;
-    }
+    return (await ENGINE_TRUST_DRIVERS[engine]?.write({ kimiBridge: this.kimiBridge }, cwd)) ?? false;
   }
 }
 
 export const trustService = new TrustService();
+
+interface TrustDriverDeps {
+  kimiBridge?: KimiTrustBridge;
+}
+
+type EngineTrustDriver = {
+  read: (deps: TrustDriverDeps, cwd: string) => Promise<boolean | undefined>;
+  write: (deps: TrustDriverDeps, cwd: string) => Promise<boolean>;
+};
+
+const ENGINE_TRUST_DRIVERS: Record<EngineId, EngineTrustDriver | undefined> = {
+  kimi: {
+    read: (d, cwd) => d.kimiBridge?.check(cwd) ?? Promise.resolve(undefined),
+    write: async (d, cwd) => {
+      if (!d.kimiBridge) return false;
+      await d.kimiBridge.confirm(cwd);
+      return true;
+    },
+  },
+  codex: {
+    read: (_d, cwd) => codexTrusted(cwd),
+    write: async (_d, cwd) => {
+      await codexTrustWrite(cwd);
+      return true;
+    },
+  },
+  claude: {
+    read: (_d, cwd) => claudeTrusted(cwd),
+    write: async (_d, cwd) => {
+      await claudeTrustWrite(cwd);
+      return true;
+    },
+  },
+  omp: undefined,
+  opencode: undefined,
+  dsh: undefined,
+  pi: undefined,
+  antigravity: undefined,
+  qoder: undefined,
+};
 
 // ------------------------------------------------------------------ codex
 

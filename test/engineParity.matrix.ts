@@ -197,7 +197,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'registry.buildAdapter',
     kind: 'registry',
     consequence: '★ 没有构造分支 → 建会话时抛「未知引擎」，引擎完全不可用（这是全仓唯一强制分发点）',
-    probe: { kind: 'function-body', file: 'src/main/engine/SessionManager.ts', anchor: 'private async buildAdapter' },
+    probe: { kind: 'binding-object', file: 'src/main/engine/engineRegistry.ts', binding: 'ENGINE_REGISTRY' },
     stage: 'P2',
   },
 
@@ -262,7 +262,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.raceReadOnlyMode',
     kind: 'fallback',
     consequence: '赛马只读角色默认进 plan 沙箱组 → 无 Plan 面的引擎会误配权限',
-    probe: { kind: 'regex-window', file: 'src/shared/race.ts', anchor: 'readOnlyMode', window: 8 },
+    probe: { kind: 'binding-object', file: 'src/shared/race.ts', binding: 'READ_ONLY_MODES' },
     stage: 'P3',
   },
   {
@@ -274,7 +274,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     // 窗口 8 只罩该函数体（pi/codex/claude/omp 四个显式分支 + return []）：
     // 原窗口 25 会罩到紧邻的 `availabilityFromSnap`（按引擎的可用性标志表，与本面无关），
     // 于是 agy 的豁免被判成「源码里提到了它」而红（实测 WAIVER_STALE 假阳性）。
-    probe: { kind: 'regex-window', file: 'src/shared/engineModelCatalog.ts', anchor: 'export function engineDefaultEfforts', window: 8 },
+    probe: { kind: 'binding-object', file: 'src/shared/engineModelCatalog.ts', binding: 'DEFAULT_EFFORTS_BY_ENGINE' },
     stage: 'P3',
   },
   {
@@ -613,32 +613,29 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   },
   'fallback.raceReadOnlyMode': {
     kimi: R,
-    codex: W('走默认分支即为预期（plan 沙箱组）—— 但本面的缺省分支无法与「漏登记」区分，新引擎必须显式表态'),
-    opencode: W('同 codex：走默认分支（plan 沙箱组）即为预期'),
-    // **本引擎必须具名**（不能走默认）：omp 无 Plan 面（`PLAN_MODE_SUPPORT=false`），
-    // 落到默认分支 = 进 plan 沙箱组 → 权限误配。源码里 `readOnlyMode('omp')` 显式返回
-    // `{ permissionMode: 'auto', planMode: false }`（与 kimi 组同口径），故本格是 R。
+    codex: R,
+    opencode: R,
     'omp': R,
-    claude: W('同 codex：走默认分支（plan 沙箱组）即为预期'),
+    claude: R,
     dsh: R,
     pi: R,
-    antigravity: W('agy 有 Plan 面，readOnlyMode 的默认分支（plan 沙箱组）即预期；源码不具名是有意走默认'),
-    qoder: W('qoder 有 Plan 面，readOnlyMode 的默认分支（plan 沙箱组）即预期；源码不具名是有意走默认'),
+    antigravity: R,
+    qoder: R,
   },
   'fallback.engineDefaultEfforts': {
     // 真源 `@shared/engineModelCatalog.engineDefaultEfforts`：只列 codex/claude/omp/pi
     // （pi 显式空表 = 目录未就绪时不展示模型未必支持的七档超集），
     // kimi/opencode/dsh 一律 `return []` —— 它们的档位来自运行时目录
     // （`fallback.engineEffortsFor` 面），落到 [] 是该路径的正确兜底。
-    kimi: W('kimi 的档位来自 providers 快照（engineEffortsFor 面），本静态表不列它 → 落到 [] 是该路径的正确兜底'),
-    opencode: W('opencode 的档位来自运行时目录（engineEffortsFor 面），本静态表不列它'),
-    dsh: W('dsh 的档位来自运行时目录（engineEffortsFor 面），本静态表不列它'),
+    kimi: R,
+    opencode: R,
+    dsh: R,
     codex: R,
     'omp': R,
     claude: R,
     pi: R,
-    antigravity: W('agy 的档位来自 ACP thought_level（活会话与目录探针），本静态表不列它 → 落到 [] 是该路径的正确兜底'),
-    qoder: W('qoder 的档位来自 ACP configOptions（活会话），本静态表不列它 → 落到 [] 是该路径的正确兜底'),
+    antigravity: R,
+    qoder: R,
   },
   'fallback.engineEffortsFor': {
     // 撤诉（已核实并成文）：本函数是**运行时目录型**水合器 —— omp/opencode/dsh 的档位值域

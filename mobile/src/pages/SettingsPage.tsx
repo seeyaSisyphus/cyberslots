@@ -14,13 +14,14 @@ import {
   restoreClaudeSubagentPresets,
 } from '@shared/subagentPresets';
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
 import { engineDisplayLabel, filterKnownEngineIds, type EngineId as SharedEngineId } from '@shared/types';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 // 模型选择器条目的单一真源（短名 / provider 分组 / 隐藏过滤 / 当前值兜底）：与对话内
 // 模型列表、赛马、定时任务同一份实现（契约 202/455），本页不再自写 `modelOptionOf`。
-import { hiddenModelSlugs, modelOptionsFromWire, type ModelOption, type WireModelOption } from '@shared/modelCatalog';
+import { hiddenModelSlugs, modelOptionsFromWire, modelVisibilitySpec, type ModelOption, type WireModelOption } from '@shared/modelCatalog';
 import {
   DEFAULT_DEVICE_MONITOR_CONFIG,
   DEVICE_DURATION_MAX_SEC,
@@ -419,13 +420,14 @@ function SubagentRolesSection({
   const settings = useRemoteStore((s) => s.settings);
   const [restoring, setRestoring] = useState(false);
   const restoringRef = useRef(false);
+  const canRestoreDefaults = !!subagentCapability(engine)?.hasDefaultPresets;
   const rows = useMemo(
     () => mergedSubagentRoles(engine, settings?.subagentRoles?.[engine]),
     [engine, settings?.subagentRoles],
   );
-  if (rows.length === 0 && engine !== 'claude') return null;
+  if (rows.length === 0 && !canRestoreDefaults) return null;
   const restorePresets = async (): Promise<void> => {
-    if (engine !== 'claude' || restoringRef.current) return;
+    if (!canRestoreDefaults || restoringRef.current) return;
     const current = useRemoteStore.getState();
     if (!current.settings || current.settings.subagentRoles?.claude?.length) return;
     restoringRef.current = true;
@@ -822,7 +824,9 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     : catalog?.[selectedEngine]?.defaultEfforts ?? [];
   // 引擎级子代理配置面：能力表单一真源（per-role / unified / none）。
   // `none`（含 Pi）整块不渲染 —— 即使设置里残留了该引擎的角色行也不出入口。
-  const subagentLevel = subagentCapability(selectedEngine)?.level;
+  const subagentCap = subagentCapability(selectedEngine);
+  const subagentLevel = subagentCap?.level;
+  const subagentUsesStaticSlots = !!subagentCap?.usesStaticModelSlots;
   // dsh 模式清单（仅 dsh 有）。isDefault 项 = 本程序未配时实际生效的那个，
   // 故「跟随引擎默认」这一档要如实带上它的名字（用户要求看到实际值）。
   const enginePresets = catalog?.[selectedEngine]?.presets ?? [];
@@ -832,23 +836,18 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // `rows` 取**未过滤**的 `visibility.rows`（管理面），不是 `models`（选择面，已滤掉
   // 黑名单）—— 用 `models` 渲染管理列表会让刚隐藏的模型当场消失、用户再也点不回来。
   // 黑名单本体恒下发数组；`undefined` = 电脑端版本较旧没有该功能 → 只读态。
-  const visibilityEngine =
-    selectedEngine === 'opencode' || selectedEngine === 'omp' ? selectedEngine : null;
+  const visibilitySpec = modelVisibilitySpec(selectedEngine);
+  const visibilityEngine = visibilitySpec ? selectedEngine : null;
   const visibilityRows = catalog?.[selectedEngine]?.visibility?.rows ?? [];
   /** 黑名单字段缺失（旧桌面未投影）= 只读态：`hiddenModelSlugs` 对缺失字段返回空表，
    *  无法区分「没有该功能」与「一个都没隐藏」，故协议层的三态判定留在本处；
    *  引擎 → 字段的派生本身已收口到 `@shared/modelCatalog`（单一真源）。 */
-  const hiddenFieldPresent =
-    visibilityEngine === 'opencode'
-      ? settings.opencodeHiddenModels !== undefined
-      : visibilityEngine === 'omp'
-        ? settings.ompHiddenModels !== undefined
-        : false;
+  const hiddenFieldPresent = visibilitySpec ? settings[visibilitySpec.field] !== undefined : false;
   // `hiddenModelSlugs` 的入参是「黑名单字段面」（`AppSettings` 与手机 `PublicSettings`
   // 投影都结构满足），无需任何断言桥接。
   const visibilityHidden =
     visibilityEngine && hiddenFieldPresent
-      ? [...hiddenModelSlugs(settings, visibilityEngine)]
+      ? [...hiddenModelSlugs(settings, visibilityEngine as SharedEngineId)]
       : undefined;
 
   return (
@@ -1248,7 +1247,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     {/* dsh 专属：默认模式（agent preset）。仅 dsh 渲染 —— 其余引擎无此概念。
                         「跟随引擎默认」档的文案带上实际会用的那个（isDefault），
                         否则用户看不出未配置时到底跑哪种模式。 */}
-                    {selectedEngine === 'dsh' && enginePresets.length > 0 && (
+                    {engineSupportsAgentPreset(selectedEngine) && enginePresets.length > 0 && (
                       <SettingRow
                         label={t('agentPreset')}
                         subtitle={(() => {
@@ -1339,12 +1338,12 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 `subagentCapability` 单一真源：unified（kimi）出统一模型卡，
                 per-role 出角色列表，none（如 Pi）整块隐藏。 */}
             {subagentLevel === 'unified' && <KimiSubagentSection models={engineModels} />}
-            {subagentLevel === 'per-role' && (selectedEngine === 'claude' || (!catalogLoading && catalog)) && (
+            {subagentLevel === 'per-role' && (subagentUsesStaticSlots || (!catalogLoading && catalog)) && (
               <SubagentRolesSection
                 key={selectedEngine}
                 engine={selectedEngine}
                 models={engineModels}
-                modelsAvailable={selectedEngine !== 'claude' || (!catalogLoading && !!catalog?.claude?.models.length)}
+                modelsAvailable={!subagentUsesStaticSlots || (!catalogLoading && !!catalog?.claude?.models.length)}
                 // 别名 → 展示名（claude；两端同源）：内置代理文案用它显示真实模型名。
                 modelLabels={catalog?.claude?.modelLabels}
                 commit={commit}
@@ -1681,7 +1680,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
       </div>
 
       {/* 模型展示管理抽屉（portal 顶层，仅 opencode / omp 可达） */}
-      {visibilityEngine && (
+      {visibilitySpec && visibilityEngine && (
         <ModelVisibilitySheet
           open={visibilityOpen}
           onClose={() => setVisibilityOpen(false)}
@@ -1695,12 +1694,12 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           // 的「目录加载失败 + 重试」互相矛盾（用户被困在抽屉里，只能关掉再去找页面按钮）。
           failed={(!catalogLoading && !catalog) || (!!catalog && !catalog[selectedEngine])}
           stale={catalogError}
-          hint={visibilityEngine === 'omp' ? t('ompHideHint') : t('ocHideHint')}
+          hint={t(visibilitySpec.hintKey)}
           onPersist={(delta) =>
             // 只提交被改动的 slug（增量）；服务端对权威当前值合并。
             // 两个引擎各走自己那一栏的 delta 键。
             commit(
-              visibilityEngine === 'omp'
+              visibilitySpec.deltaField === 'ompHiddenModelsDelta'
                 ? { ompHiddenModelsDelta: delta }
                 : { opencodeHiddenModelsDelta: delta },
             )

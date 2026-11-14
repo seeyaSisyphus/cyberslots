@@ -73,102 +73,96 @@ function finalize(override: string | undefined, options: string[], fallback: str
   return { value, options, index: Math.max(0, options.indexOf(value)), explicit };
 }
 
+function resolveAcpEffort(ctx: EffortResolveContext): EffectiveEffort | undefined {
+  if (!ctx.engine) return undefined;
+  const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels ?? [], qoder: ctx.qoderModels ?? [] });
+  const selection = resolveAcpEffortSelection(ctx.ompThinking, ctx.activeModel ?? '', models);
+  if (selection.newOptions.length < 2) return undefined;
+  return finalize(ctx.override, selection.newOptions, selection.defaultEffort ?? selection.newOptions[selection.newOptions.length - 1]!);
+}
+
+function resolveCatalogVariantEffort(
+  entry: { efforts?: string[]; defaultEffort?: string } | undefined,
+  override: string | undefined,
+): EffectiveEffort | undefined {
+  const options = entry?.efforts ?? [];
+  if (!options.length) return undefined;
+  if (override && options.includes(override)) return finalize(override, options, override);
+  if (entry?.defaultEffort && options.includes(entry.defaultEffort)) {
+    return finalize(undefined, options, entry.defaultEffort);
+  }
+  return finalize(undefined, options, options[0]!, false);
+}
+
+const EFFORT_RESOLVERS: Record<EngineId, (ctx: EffortResolveContext) => EffectiveEffort | undefined> = {
+  kimi: (ctx) => {
+    // 值域优先取 KAP 目录（引擎权威面，含未在 config.toml 声明过的模型；off 行
+    // 规则两侧共用 @shared/kimiEfforts，不会分叉）；目录无该 id 时回落 config
+    // 别名表，兜住用户自建别名。
+    const entry =
+      ctx.kimiCatalog?.find((m) => m.model === ctx.activeModel) ??
+      ctx.kimiModels.find((m) => m.alias === ctx.activeModel);
+    const options = entry?.efforts ?? [];
+    if (options.length < 2) return undefined; // 无可选 → 控件隐藏，不下发
+    return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
+  },
+  // omp（RPC 协议的 oh-my-pi）档位面 = off/auto + 目录 thinking[] 精细档；
+  // 非 reasoning 模型无档位面。
+  omp: (ctx) => {
+    // 运行时推送的 thinking configOptions 优先（精细档 = off/auto/high/max 等）
+    // —— 但该值域是「模型相关」的：thinking[] 随模型变化，而切模型后引擎不保证
+    // 回推 config_option_update。快照带 model 归属时必须与当前模型一致才可用。
+    if (
+      ctx.ompThinking?.available.length &&
+      (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
+    ) {
+      const options = ctx.ompThinking.available;
+      return finalize(ctx.override, options, ctx.ompThinking.current || options[0]!);
+    }
+    if (!ctx.ompCatalog) return undefined;
+    const entry = ctx.ompCatalog.models.find((m) => m.slug === ctx.activeModel);
+    if (entry && entry.reasoning === false) return undefined; // 非思考模型无档位面
+    const options = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
+    return finalize(ctx.override, options, options[options.length - 1]!);
+  },
+  claude: (ctx) =>
+    // 固定五档；未显选时展示默认 max —— 下发即 /effort 显式设置。
+    finalize(ctx.override, CLAUDE_EFFORTS, 'max'),
+  opencode: (ctx) =>
+    // 目录没有默认档字段：未显选时展示首个 variant 仅作预览，explicit=false。
+    resolveCatalogVariantEffort(ctx.opencodeCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override),
+  pi: (ctx) => {
+    // 运行时 `thinking.update`（带 model 归属）优先。
+    if (
+      ctx.ompThinking?.available.length &&
+      (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
+    ) {
+      const options = ctx.ompThinking.available;
+      return finalize(ctx.override, options, ctx.ompThinking.current || options[options.length - 1]!);
+    }
+    const entry = ctx.piModels?.find((m) => m.slug === ctx.activeModel);
+    const options = entry?.efforts ?? [];
+    if (options.length < 2) return undefined;
+    return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
+  },
+  dsh: (ctx) =>
+    // 值域 = session/modelCatalog 目录 reasoning.efforts。
+    resolveCatalogVariantEffort(ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override),
+  codex: (ctx) => {
+    // 与 codex 自身优先级一致：override → 配置 model_reasoning_effort → catalog 模型默认 → medium → 值域末档。
+    const entry = ctx.codexCatalog.find((m) => m.slug === ctx.activeModel);
+    const options = entry?.efforts ?? EFFORTS;
+    for (const c of [ctx.override, ctx.codexDefaultEffort, entry?.defaultEffort, 'medium']) {
+      if (c && options.includes(c)) return finalize(undefined, options, c);
+    }
+    return finalize(undefined, options, options[options.length - 1]!);
+  },
+  antigravity: resolveAcpEffort,
+  qoder: resolveAcpEffort,
+};
+
 export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffort | undefined {
-  if (acpEffortSelectionSupported(ctx.engine)) {
-    const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels ?? [], qoder: ctx.qoderModels ?? [] });
-    const selection = resolveAcpEffortSelection(ctx.ompThinking, ctx.activeModel ?? '', models);
-    if (selection.newOptions.length < 2) return undefined;
-    return finalize(ctx.override, selection.newOptions, selection.defaultEffort ?? selection.newOptions[selection.newOptions.length - 1]!);
-  }
-  switch (ctx.engine) {
-    case 'kimi': {
-      // 值域优先取 KAP 目录（引擎权威面，含未在 config.toml 声明过的模型；off 行
-      // 规则两侧共用 @shared/kimiEfforts，不会分叉）；目录无该 id 时回落 config
-      // 别名表，兜住用户自建别名。
-      const entry =
-        ctx.kimiCatalog?.find((m) => m.model === ctx.activeModel) ??
-        ctx.kimiModels.find((m) => m.alias === ctx.activeModel);
-      const options = entry?.efforts ?? [];
-      if (options.length < 2) return undefined; // 无可选 → 控件隐藏，不下发
-      return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
-    }
-    // omp（RPC 协议的 oh-my-pi）档位面 = off/auto + 目录 thinking[] 精细档；
-    // 非 reasoning 模型无档位面。
-    case 'omp': {
-      // 运行时推送的 thinking configOptions 优先（精细档 = off/auto/high/max 等）
-      // —— 但该值域是「模型相关」的：thinking[] 随模型变化，而切模型后引擎不保证
-      // 回推 config_option_update。快照带 model 归属时必须与当前模型一致才可用，
-      // 否则旧模型的档位会一直挂在界面与下发值上；无归属（旧事件）按兼容继续信任。
-      if (
-        ctx.ompThinking?.available.length &&
-        (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
-      ) {
-        const options = ctx.ompThinking.available;
-        return finalize(ctx.override, options, ctx.ompThinking.current || options[0]!);
-      }
-      // 未推送时回退到静态目录（omp models --json）。
-      if (!ctx.ompCatalog) return undefined;
-      const entry = ctx.ompCatalog.models.find((m) => m.slug === ctx.activeModel);
-      if (entry && entry.reasoning === false) return undefined; // 非思考模型无档位面
-      const options = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
-      // 需求约定「默认取最大档」：目录兜底默认取末档（auto 或精细档最高档）。
-      return finalize(ctx.override, options, options[options.length - 1]!);
-    }
-    case 'claude':
-      // 固定五档；未显选时展示默认 max —— 下发即 /effort 显式设置。
-      return finalize(ctx.override, CLAUDE_EFFORTS, 'max');
-    case 'opencode': {
-      const entry = ctx.opencodeCatalog?.models.find((m) => m.slug === ctx.activeModel);
-      const options = entry?.efforts ?? [];
-      if (!options.length) return undefined; // 无 reasoning variants → 无档位面
-      if (ctx.override && options.includes(ctx.override)) return finalize(ctx.override, options, ctx.override);
-      if (entry?.defaultEffort && options.includes(entry.defaultEffort)) {
-        return finalize(undefined, options, entry.defaultEffort);
-      }
-      // 目录没有默认档字段（v2 的 /api/model 只给 variants 值域，无默认档声明）：
-      // 未显选时展示首个 variant 仅作预览；explicit=false → 发送不下发，跟随服务端默认。
-      return finalize(undefined, options, options[0]!, false);
-    }
-    case 'pi': {
-      // 运行时 `thinking.update`（带 model 归属）优先：它由引擎的
-      // get_available_thinking_levels 归一，值域与当前模型严格同源。
-      if (
-        ctx.ompThinking?.available.length &&
-        (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
-      ) {
-        const options = ctx.ompThinking.available;
-        // 默认档 = 当前生效档（引擎已按模型 clamp）；用户显选优先。
-        return finalize(ctx.override, options, ctx.ompThinking.current || options[options.length - 1]!);
-      }
-      // 目录兜底（切换模型后、新 thinking.update 到达前）：目录条目带 efforts/defaultEffort。
-      const entry = ctx.piModels?.find((m) => m.slug === ctx.activeModel);
-      const options = entry?.efforts ?? [];
-      if (options.length < 2) return undefined; // 非思考模型/目录未知 → 控件隐藏，不猜
-      return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
-    }
-    case 'dsh': {
-      // 值域 = session/modelCatalog 目录 reasoning.efforts（my-gateway 组无声明 → 无档位面）。
-      const entry = ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel);
-      const options = entry?.efforts ?? [];
-      if (!options.length) return undefined; // 无思考档声明 → 控件隐藏，不下发
-      if (ctx.override && options.includes(ctx.override)) return finalize(ctx.override, options, ctx.override);
-      if (entry?.defaultEffort && options.includes(entry.defaultEffort)) {
-        return finalize(undefined, options, entry.defaultEffort);
-      }
-      // 目录无默认档声明：展示首档仅作预览，不下发，跟随引擎侧当前档。
-      return finalize(undefined, options, options[0]!, false);
-    }
-    case 'codex': {
-      // 与 codex 自身优先级一致：override → 配置 model_reasoning_effort →
-      // catalog 模型默认 → medium → 值域末档。
-      const entry = ctx.codexCatalog.find((m) => m.slug === ctx.activeModel);
-      const options = entry?.efforts ?? EFFORTS;
-      for (const c of [ctx.override, ctx.codexDefaultEffort, entry?.defaultEffort, 'medium']) {
-        if (c && options.includes(c)) return finalize(undefined, options, c);
-      }
-      return finalize(undefined, options, options[options.length - 1]!);
-    }
-    default:
-      return undefined; // 未知/无档位面：不下发
-  }
+  if (!ctx.engine) return undefined;
+  if (acpEffortSelectionSupported(ctx.engine)) return resolveAcpEffort(ctx);
+  return EFFORT_RESOLVERS[ctx.engine]?.(ctx);
 }

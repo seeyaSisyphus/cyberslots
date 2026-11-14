@@ -47,7 +47,20 @@ function remoteTransport(spec: Record<string, unknown>): McpTransport | undefine
     : { type: 'streamableHttp', url: spec.url, headers };
 }
 
-function toEntry(name: string, spec: unknown, engine: 'codex' | 'claude'): McpServerEntry | null {
+type ImportSourceEngine = 'codex' | 'claude';
+
+const MCP_IMPORT_SPECS: Record<ImportSourceEngine, { file: () => string; extractTable: (raw: string) => unknown }> = {
+  codex: {
+    file: () => join(codexHomeDir(), 'config.toml'),
+    extractTable: (raw) => (tomlParse(raw) as Record<string, unknown>).mcp_servers,
+  },
+  claude: {
+    file: () => join(homedir(), '.claude.json'),
+    extractTable: (raw) => (JSON.parse(raw) as Record<string, unknown>).mcpServers,
+  },
+};
+
+function toEntry(name: string, spec: unknown, engine: ImportSourceEngine): McpServerEntry | null {
   if (!isRecord(spec)) return null;
   const transport = stdioTransport(spec) ?? remoteTransport(spec);
   if (!transport) return null;
@@ -56,15 +69,13 @@ function toEntry(name: string, spec: unknown, engine: 'codex' | 'claude'): McpSe
 }
 
 /** 只读导入入口：文件级错误返回 error；条目级失败计入 skipped。 */
-export function importEngineMcpConfig(engine: 'codex' | 'claude'): McpImportResult {
-  const file = engine === 'codex' ? join(codexHomeDir(), 'config.toml') : join(homedir(), '.claude.json');
+export function importEngineMcpConfig(engine: ImportSourceEngine): McpImportResult {
+  const spec = MCP_IMPORT_SPECS[engine];
+  const file = spec.file();
   if (!existsSync(file)) return { entries: [], skipped: 0, error: `未找到配置文件：${file}` };
   try {
     const raw = readFileSync(file, 'utf8');
-    const table: unknown =
-      engine === 'codex'
-        ? (tomlParse(raw) as Record<string, unknown>).mcp_servers
-        : (JSON.parse(raw) as Record<string, unknown>).mcpServers;
+    const table: unknown = spec.extractTable(raw);
     if (!isRecord(table)) return { entries: [], skipped: 0 };
     const entries: McpServerEntry[] = [];
     let skipped = 0;

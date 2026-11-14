@@ -31,6 +31,16 @@ import { hasSubagentApplyNotice, normalizeSubagentApplyStatus } from '@shared/su
 import { modelSwitchIsHot } from '@shared/modelSwitchEffect';
 // 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
 import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
+import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
+import { engineStripsModelPrefix } from '@shared/engineModelCatalog';
+
+const SHOW_ALL_MOBILE_EFFORT_LABELS: Partial<Record<SharedEngineId, boolean>> = {
+  kimi: true,
+  omp: true,
+  claude: true,
+};
+const showsAllEffortLabels = (engine?: string): boolean =>
+  Boolean(engine && Object.hasOwn(SHOW_ALL_MOBILE_EFFORT_LABELS, engine));
 
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
  *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
@@ -306,7 +316,7 @@ export function EffortPicker({
   };
 
   // omp：全名展示（不自截断 provider 前缀）。
-  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'claude';
+  const allLabels = showsAllEffortLabels(engine);
 
   return (
     <>
@@ -431,8 +441,8 @@ export function ModelEffortPicker({
    *    而不是裸别名；kimi / codex 的 id 本身是真实模型键，不去 `provider/` 前缀。 */
   const labelSources = {
     labels: runtime.models?.labels,
-    claudeAliases: engine === 'claude' ? (runtime.models?.labels ?? {}) : undefined,
-    stripPrefix: engine !== 'kimi' && engine !== 'codex',
+    claudeAliases: usesClaudeModelLabels(engine) ? (runtime.models?.labels ?? {}) : undefined,
+    stripPrefix: engineStripsModelPrefix(engine),
     lang: useI18nStore.getState().locale,
   };
   const labelModel = (id: string): string => modelDisplayLabel(id, labelSources);
@@ -586,7 +596,7 @@ export function ModelEffortPicker({
   };
 
   // omp：全名展示（不自截断 provider 前缀）。
-  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'claude';
+  const allLabels = showsAllEffortLabels(engine);
 
   return (
     <>

@@ -14,6 +14,7 @@ import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import { shouldRenderSubagentResult } from '@shared/subagentTranscript';
 import { isCompactionNotice } from '@shared/compaction';
 import { errorCardView } from '@shared/errorDetail';
+import { shouldShowTurnTokens } from '@shared/engineCapabilities';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
@@ -421,7 +422,7 @@ function TurnStats({
   const parts: string[] = [];
   // kimi 仅 ACP 降级会话隐藏 token 数（字符估算带 approx 标）；KAP 通道
   // 有 turn.step.completed 真实 usage，照常展示。
-  const showTokens = engine !== 'kimi' || !u?.approx;
+  const showTokens = shouldShowTurnTokens(engine, u?.approx);
 
   if (showTokens && normalized && normalized.input > 0) {
     const cachePct =

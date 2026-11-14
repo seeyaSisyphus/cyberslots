@@ -46,39 +46,10 @@ function optionalMembers(): string[] {
 }
 
 /**
- * 存量可选面（冻结）。**只许删，不许加** —— 删 = 把该能力迁成 facet（契约鼓励的方向）。
+ * 存量可选面（已全部迁出至独立 facet，冻结清单清空为 `[]`）。
  * 新增能力请建 `export interface Xxxable { ... }`，由适配器 `implements`。
  */
-const FROZEN_OPTIONAL_MEMBERS = [
-  'cancelEngineRetry',
-  'cancelSteer',
-  'cancelSubagent',
-  'commandsReady',
-  'compact',
-  'controlGoal',
-  'fork',
-  'forkSource',
-  'listSubagents',
-  'modelDocumentExtensions',
-  'nativeInjectTransport',
-  'promptSkill',
-  'readSubagentTranscript',
-  'reloadSession',
-  'restoreSession',
-  'setBuiltinAgentSwitches',
-  'setBuiltinAgentTakeovers',
-  'setContextWindow',
-  'setGoal',
-  'setSubagentModels',
-  'setSwarm',
-  'setTower',
-  'snapshotInFlightUsage',
-  'steer',
-  'supportsLiveGoalEdit',
-  'takeBackgroundUsage',
-  'towerRunningCount',
-  'takeoverSession',
-];
+const FROZEN_OPTIONAL_MEMBERS: readonly string[] = [];
 
 describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 facet）', () => {
   it('★ 可选成员集合与冻结清单逐字一致（只减不增）', () => {

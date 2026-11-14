@@ -72,6 +72,7 @@ import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shar
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { isRaceActive } from '@shared/race';
 import { usageSeedFromMessages } from '@shared/usageSeed';
+import { engineSharesOmpRuntimeCatalog } from '@shared/engineModelCatalog';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
@@ -1690,11 +1691,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const activeEngine = (get().sessions ?? []).find((s) => s.id === get().activeSessionId)?.engine;
       // omp 共用同一份 omp 模型目录 / `ompCatalogGet` 端点，运行时扩展 provider
       // 自愈（codebuddy 等）对它同样适用，故一并触发。
-      if (activeEngine === 'omp') {
-        const knownRuntime = new Set(['codebuddy']);
+      if (engineSharesOmpRuntimeCatalog(activeEngine)) {
         const seenProviders = new Set(catalog.models.map((m) => (m.provider || '').toLowerCase()));
-        const missing = [...knownRuntime].filter((p) => !seenProviders.has(p));
-        if (missing.length > 0 && !force) {
+        if (!seenProviders.has('codebuddy') && !force) {
           ompCatalogLoading = false;
           void get().loadOmpCatalog(true);
           return;

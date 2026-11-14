@@ -24,6 +24,7 @@ import { ENGINE_LABELS } from '@shared/types';
 
 const ROOT = process.cwd();
 const SESSION_MANAGER = readFileSync(join(ROOT, 'src', 'main', 'engine', 'SessionManager.ts'), 'utf8');
+const ENGINE_REGISTRY = readFileSync(join(ROOT, 'src', 'main', 'engine', 'engineRegistry.ts'), 'utf8');
 const IPC = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
 
 /**
@@ -70,11 +71,12 @@ const INJECTION = new Map<EngineId, RegExp>(INJECTIONS);
 describe('运行期 wire 采集 · 9 台引擎的接线守卫', () => {
   it('★ 每台引擎都有显式注入点（漏一台 = 该引擎导出包里静默没有 wire）', () => {
     expect(ENGINE_IDS.length, '引擎名单必须有意义').toBeGreaterThanOrEqual(9);
-    const missing = ENGINE_IDS.filter((engine) => !INJECTION.get(engine)!.test(SESSION_MANAGER));
+    const sourceFor = (engine: EngineId) => (engine === 'dsh' ? SESSION_MANAGER : ENGINE_REGISTRY);
+    const missing = ENGINE_IDS.filter((engine) => !INJECTION.get(engine)!.test(sourceFor(engine)));
     expect(missing, `以下引擎没有挂载运行期 wire tap：${missing.join(', ')}`).toEqual([]);
     // codex / claude 共用同一份注入器：`createRuntimeRecordingProcess(spawn, runtimeWire)`
     // 必须在文件里出现**两次**（各自 spawn 点），只有一次 = 有一台漏挂。
-    const processTaps = SESSION_MANAGER.match(/createRuntimeRecordingProcess\(spawn, runtimeWire\)/g) ?? [];
+    const processTaps = ENGINE_REGISTRY.match(/createRuntimeRecordingProcess\(spawn, runtimeWire\)/g) ?? [];
     expect(processTaps.length, 'codex 与 claude 各需一个 stdio tee').toBe(2);
   });
 
@@ -83,11 +85,11 @@ describe('运行期 wire 采集 · 9 台引擎的接线守卫', () => {
     for (const engine of ENGINE_IDS) {
       if (engine === 'dsh') continue;
       const pattern = INJECTION.get(engine)!;
-      const match = pattern.exec(SESSION_MANAGER);
+      const match = pattern.exec(ENGINE_REGISTRY);
       expect(match, `${engine} 注入点必须存在`).toBeTruthy();
-      const occurrences = [...SESSION_MANAGER.matchAll(new RegExp(pattern.source, 'g'))];
+      const occurrences = [...ENGINE_REGISTRY.matchAll(new RegExp(pattern.source, 'g'))];
       for (const hit of occurrences) {
-        expect(gatedBefore(SESSION_MANAGER, hit.index ?? 0), `${engine} 的注入必须受 runtimeWire 门控（默认关不许挂采集器）`).toBe(true);
+        expect(gatedBefore(ENGINE_REGISTRY, hit.index ?? 0), `${engine} 的注入必须受 runtimeWire 门控（默认关不许挂采集器）`).toBe(true);
       }
     }
     // dsh 的宿主 tap 也必须在「采集器表非空」时才落帧（路由函数内部早退）。

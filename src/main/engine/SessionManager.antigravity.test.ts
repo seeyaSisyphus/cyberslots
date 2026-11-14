@@ -8,7 +8,7 @@ import type { EngineEvent, SessionMeta } from '@shared/types';
 
 import { antigravityAccountPool, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
 import type { AntigravityAdapterOptions } from './antigravity/AntigravityAdapter';
-import type { EngineAdapter } from './EngineAdapter';
+import type { EngineAdapter, FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -107,7 +107,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
     const emit = (event: EngineEvent): void => {
       (manager as unknown as { onEngineEvent: (sessionId: string, event: EngineEvent) => void }).onEngineEvent(id, event);
     };
-    const first: EngineAdapter = {
+    const first: FacetedEngineAdapter = {
       commandsReady: Promise.resolve(),
       async start() { return { engineSessionId: 'conversation-1' }; },
       async prompt() {
@@ -122,7 +122,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
       async dispose() {},
     };
     const secondPrompt = vi.fn(async (_text: string, _attachments?: string[], _effort?: string): Promise<void> => undefined);
-    const second: EngineAdapter = {
+    const second: FacetedEngineAdapter = {
       commandsReady: Promise.resolve(),
       async start() { return { engineSessionId: 'conversation-2' }; },
       prompt: secondPrompt,
@@ -167,7 +167,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
     antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
     manager = managerWithSettings();
     const id = 's1';
-    const adapter: EngineAdapter = {
+    const adapter: FacetedEngineAdapter = {
       commandsReady: Promise.resolve(),
       async start() { return { engineSessionId: 'conversation-1' }; },
       async prompt() {},
@@ -187,7 +187,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
     antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
     manager = managerWithSettings();
     const id = 's1';
-    const adapter: EngineAdapter = {
+    const adapter: FacetedEngineAdapter = {
       commandsReady: Promise.resolve(),
       async start() { return { engineSessionId: 'conversation-1' }; },
       async prompt() {},

@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent, ResolvedSubagentDef } from '@shared/types';
-import type { SpawnSpec } from '../kimi/resolveKimi';
+import type { SpawnSpec } from '../cliSpawnSpec';
 import { ClaudeAdapter } from './ClaudeAdapter';
 import { claudeSpawnEnv, claudeSpawnEnvWithBuiltinSwitches } from './resolveClaude';
 

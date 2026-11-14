@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
-import type { EngineAdapter } from './EngineAdapter';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { worktreeService } from '../worktree/WorktreeService';
 import { projectMetasForBroadcast, SessionManager } from './SessionManager';
@@ -60,7 +60,7 @@ interface Internals {
 
 /** 注入父会话：已就绪的适配器（桩）—— fork 采集只走它的 forkSource。
  *  不传 adapter = 冷会话，用来证明忙时 fork 不会冷唤醒源引擎。 */
-function injectParent(sm: SessionManager, adapter?: Partial<EngineAdapter>): Internals {
+function injectParent(sm: SessionManager, adapter?: Partial<FacetedEngineAdapter>): Internals {
   const it = sm as unknown as Internals;
   const meta = {
     id: 'p1', engine: 'codex', title: '父', cwd: 'D:/x', chatMode: 'work', modelId: 'gpt-x',
@@ -85,7 +85,7 @@ describe('SessionManager.fork · codex 惰性分叉', () => {
     const forkCalls: string[] = [];
     // 真实 CodexAdapter 只实现 forkSource（fork 已删）——桩必须同形，
     // 否则会走到 native 分支，测的就不是这条通路。
-    const adapter: Partial<EngineAdapter> = {
+    const adapter: Partial<FacetedEngineAdapter> = {
       forkSource: async () => {
         forkCalls.push('forkSource');
         return { threadId: 'thread-parent', lastTurnId: 'turn-done' };

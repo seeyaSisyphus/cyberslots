@@ -1,0 +1,943 @@
+import { app } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+
+import type {
+  AppSettings,
+  EngineEvent,
+  SessionMeta,
+  SessionWorktree,
+  UnifiedMessage,
+  WorkspaceInfo,
+} from '@shared/types';
+import type {
+  SessionWorkspaceUpdateRequest,
+  SessionWorkspaceUpdateResult,
+  WorktreeDeletePrecheck,
+  WorktreeManageCheckout,
+  WorktreeManageList,
+  WorktreeManageRemoveCheckoutResult,
+  WorktreeMergeApplyResult,
+  WorktreeMergeFinalizeEntry,
+  WorktreeMergeFinalizeRequest,
+  WorktreeMergeFinalizeResult,
+  WorktreeMergePrecheck,
+  WorktreeMigrateRequest,
+  WorktreeMigrateResult,
+  WorktreePendingSummary,
+  WorktreeQuickCommitResult,
+  WorkspaceCreateRequest,
+  WorkspaceCreateResult,
+} from '@shared/ipc';
+import type { SessionPolicy } from '@shared/sessionPolicy';
+import { resolveWorkspaceName } from '@shared/workspaceName';
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import type { SettingsStore } from '../../config/settings';
+import { notifyWithSession } from '../../notify';
+import { trustService } from '../../trust/trustService';
+import {
+  canonicalWorkspaceFolders,
+  canonicalWorkspaceRoot,
+  findWorkspacesByFingerprint,
+  isSameWorkspacePath,
+  workspaceDisplayName,
+  workspacePathKey,
+} from '../../workspace/workspacePaths';
+import {
+  mapRootToWorktree,
+  mapWorktreeToRoot,
+  sharesWorktree,
+  uniqueWorktreeEntries,
+  WorktreeError,
+  worktreeService,
+} from '../../worktree/WorktreeService';
+import { resolveCompactedHistory } from '../compactionHistory';
+import type { FacetedEngineAdapter } from '../EngineAdapter';
+import type { MessageStore } from '../messageStore';
+import { buildWorktreeMergeSummaryText, resolveRehomeNativeCodec, shouldWarnMergeReturnTrimsContext } from '../sessionRehome';
+import {
+  joinSeed,
+  rebindNote,
+  warningNote,
+  workspaceChangeNote,
+  worktreeMigrateNote,
+} from '../workspaceFacts';
+import type { LiveSession } from './sessionTypes';
+
+export interface WorktreeHost {
+  readonly sessions: Map<string, LiveSession>;
+  readonly settings: SettingsStore;
+  readonly messageStore: MessageStore;
+  readonly dispatchingCount: Map<string, number>;
+  readonly worktreeOpsBusy: Set<string>;
+  readonly rehomeTrimCache: Map<string, { signature: string; value: boolean }>;
+  require: (sessionId: string) => LiveSession;
+  policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat'>) => SessionPolicy;
+  getMessages: (sessionId: string) => UnifiedMessage[];
+  currentModelFor: (sessionId: string) => string;
+  isSessionBusy: (sessionId: string) => boolean;
+  dispatchingBegin: (sessionId: string) => void;
+  dispatchingEnd: (sessionId: string) => void;
+  pinEngineSessionCwd: (s: LiveSession) => void;
+  retireAdapter: (s: LiveSession) => FacetedEngineAdapter | undefined;
+  bumpAdapterEpoch: (s: LiveSession) => number;
+  cancelTurnRetry: (sessionId: string, reason: 'closed', emit?: boolean) => void;
+  prepareCwdRehome: (
+    s: LiveSession,
+    trailingNote: string | undefined,
+    mergeNote?: { id: string; text: string },
+  ) => Promise<void>;
+  trackStarting: (s: LiveSession, p: Promise<void>) => Promise<void>;
+  rehomeRuntime: (s: LiveSession, adapter: FacetedEngineAdapter | undefined) => Promise<void>;
+  replaySeedBudgetFor: (sessionId: string) => Promise<number>;
+  forward: (sessionId: string, event: EngineEvent) => void;
+  persistMetas: () => void;
+  appendSystemNote: (sessionId: string, note: UnifiedMessage) => Promise<void>;
+}
+
+/** 工作区实体、多根计算、隔离 worktree 合流/迁移与启动扫描协调器。 */
+export class SessionWorktreeCoordinator {
+  constructor(private readonly host: WorktreeHost) {}
+
+  sweepWorktreeWorkspaceEntities(): void {
+    const settings = this.host.settings.get();
+    const workspaces = settings.workspaces ?? [];
+    if (workspaces.length === 0) return;
+    const wtRoot = workspacePathKey(join(app.getPath('userData'), 'worktrees')) + '/';
+    const kept = workspaces.filter(
+      (w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)),
+    );
+    if (kept.length === workspaces.length) return;
+    log.info('workspace', 'swept worktree-checkout workspace entities', {
+      removed: workspaces.length - kept.length,
+    });
+    this.host.settings.set({ workspaces: kept });
+  }
+
+  async sweepStashResidues(): Promise<void> {
+    const roots = [...this.host.sessions.values()]
+      .flatMap((s) =>
+        s.meta.worktree ? uniqueWorktreeEntries(s.meta.worktree).map((e) => e.repoRoot) : [],
+      )
+      .filter((r): r is string => !!r);
+    if (roots.length === 0) return;
+    const residues = await worktreeService.stashResidues(roots).catch((err) => {
+      log.warn('worktree', 'stash residue scan failed', undefined, err instanceof Error ? err : undefined);
+      return null;
+    });
+    if (residues === null || residues.length === 0) return;
+    const total = residues.reduce((n, r) => n + r.entries.length, 0);
+    const lines = residues
+      .map((r) => `${r.repoRoot}: ${r.entries.map((e) => e.hash.slice(0, 12)).join(', ')}`)
+      .join('\n');
+    const text = L(
+      `⚠ 检测到 ${total} 条上次合流未完成的临时暂存（你的未提交改动仍完整保存在 git stash 中，未被丢弃）：\n${lines}\n请回电脑端在对应源目录执行 git stash pop 恢复。`,
+      `⚠ Found ${total} leftover temporary stash(es) from an unfinished merge — your uncommitted changes are fully preserved in git stash and were NOT discarded:\n${lines}\nRun git stash pop in the corresponding source folder to restore.`,
+    );
+    const residueRoots = new Set(residues.map((r) => r.repoRoot));
+    const host = [...this.host.sessions.values()].find(
+      (s) => s.meta.worktree && uniqueWorktreeEntries(s.meta.worktree).some((e) => residueRoots.has(e.repoRoot)),
+    );
+    if (host) {
+      await this.host
+        .appendSystemNote(host.meta.id, {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text,
+          createdAt: Date.now(),
+        })
+        .catch(() => undefined);
+    }
+    notifyWithSession({
+      kind: 'error',
+      title: L('未提交改动残留', 'Leftover uncommitted changes'),
+      body: text,
+      sessionId: host?.meta.id,
+    });
+    log.warn('worktree', 'leftover auto-stash residues found on startup', {
+      repos: residues.length,
+      entries: total,
+    });
+  }
+
+  async sweepOrphanedCheckouts(): Promise<void> {
+    const referenced = [...this.host.sessions.values()].flatMap((s) =>
+      s.meta.worktree ? uniqueWorktreeEntries(s.meta.worktree).map((e) => e.path) : [],
+    );
+    const orphans = await worktreeService.findOrphanedCheckouts(referenced).catch((err) => {
+      log.warn('worktree', 'orphan checkout sweep failed', undefined, err instanceof Error ? err : undefined);
+      return null;
+    });
+    if (orphans === null || orphans.length === 0) return;
+    const lines = orphans
+      .map((o) => {
+        if (!o.owner) return o.path;
+        const ownerLabel = this.host.sessions.get(o.owner.sessionId)?.meta.title ?? o.owner.sessionId;
+        return `${o.path}（${L('归属会话', 'owner session')}：${ownerLabel}）`;
+      })
+      .join('\n');
+    const text = L(
+      `检测到 ${orphans.length} 个已失联会话遗留的隔离检出目录（原始分支仍保留在源仓库，未丢失）：\n${lines}\n可在 设置 → Worktree 隔离 中查看与清理，确认无用后也可手动删除目录。`,
+      `Found ${orphans.length} isolated checkout folder(s) left behind by lost sessions (their branches are still kept in the source repos — nothing was lost):\n${lines}\nReview and clean them up in Settings → Worktree isolation, or delete the folders manually once you confirm they are no longer needed.`,
+    );
+    notifyWithSession({
+      kind: 'taskComplete',
+      title: L('遗留隔离检出', 'Orphaned isolated checkouts'),
+      body: text,
+    });
+    log.warn('worktree', 'orphaned checkouts found on startup', { count: orphans.length });
+  }
+
+  effectiveWorkspaceRoots(meta: SessionMeta): string[] {
+    if (meta.workspaceRoots?.length) return [...meta.workspaceRoots];
+    const ws = meta.workspaceId
+      ? this.host.settings.get().workspaces.find((w) => w.id === meta.workspaceId)
+      : undefined;
+    if (ws?.folders.length) return [...ws.folders];
+    return meta.cwd ? [meta.cwd] : [];
+  }
+
+  cwdOf(sessionId: string): string | undefined {
+    return this.host.sessions.get(sessionId)?.meta.cwd || undefined;
+  }
+
+  extraRootsOf(sessionId: string): string[] {
+    const meta = this.host.sessions.get(sessionId)?.meta;
+    if (!meta?.cwd) return [];
+    return this.effectiveWorkspaceRoots(meta).filter((f) => !isSameWorkspacePath(f, meta.cwd));
+  }
+
+  async workspaceCreate(req: WorkspaceCreateRequest): Promise<WorkspaceCreateResult> {
+    const roots = canonicalWorkspaceFolders(req.folders);
+    if (roots.length < 2) {
+      throw new Error(L('工作区至少需要 2 个目录', 'A workspace needs at least 2 folders'));
+    }
+    const settings = this.host.settings.get();
+    const matches = findWorkspacesByFingerprint(settings.workspaces, roots);
+    if (matches.length > 0) {
+      const workspace = [...matches].sort((a, b) => b.createdAt - a.createdAt)[0]!;
+      return { workspace, settings, reused: true };
+    }
+    const workspace: WorkspaceInfo = {
+      id: randomUUID(),
+      name: resolveWorkspaceName(req.name, roots),
+      folders: roots,
+      createdAt: Date.now(),
+    };
+    const next = this.host.settings.set({ workspaces: [...settings.workspaces, workspace] });
+    log.info('workspace', 'workspace created', {
+      workspaceId: workspace.id,
+      folders: workspace.folders,
+    });
+    return { workspace, settings: next, reused: false };
+  }
+
+  async workspaceRename(id: string, name: string): Promise<WorkspaceCreateResult> {
+    const settings = this.host.settings.get();
+    const current = settings.workspaces.find((w) => w.id === id);
+    if (!current) throw new Error(L('工作区不存在或已被移除', 'Workspace not found'));
+    const workspace: WorkspaceInfo = { ...current, name: name.trim() || current.name };
+    const next = this.host.settings.set({
+      workspaces: settings.workspaces.map((w) => (w.id === id ? workspace : w)),
+    });
+    return { workspace, settings: next, reused: false };
+  }
+
+  workspaceRemove(id: string): AppSettings {
+    const settings = this.host.settings.get();
+    return this.host.settings.set({
+      workspaces: settings.workspaces.filter((w) => w.id !== id),
+    });
+  }
+
+  private async restartAfterRehome(
+    s: LiveSession,
+    adapter: FacetedEngineAdapter | undefined,
+    trailingNote: string | undefined,
+    mergeNote?: { id: string; text: string },
+  ): Promise<void> {
+    const prepared = this.host.prepareCwdRehome(s, trailingNote, mergeNote);
+    const restarting = this.host.trackStarting(
+      s,
+      (async () => {
+        let handedOff = false;
+        try {
+          await prepared;
+          if (adapter) {
+            handedOff = true;
+            await this.host.rehomeRuntime(s, adapter);
+          }
+        } finally {
+          if (adapter && !handedOff) {
+            await adapter.dispose().catch(() => undefined);
+            this.host.bumpAdapterEpoch(s);
+          }
+        }
+      })(),
+    );
+    void restarting.catch(() => undefined);
+    try {
+      await prepared;
+    } catch (err) {
+      await restarting.catch(() => undefined);
+      throw err;
+    }
+  }
+
+  async sessionWorkspaceUpdate(
+    req: SessionWorkspaceUpdateRequest,
+  ): Promise<SessionWorkspaceUpdateResult> {
+    const s = this.host.require(req.sessionId);
+    if (s.starting) await s.starting;
+    if (s.meta.chatMode !== 'work') {
+      throw new Error(L('纯聊天会话不能添加项目', 'Chat sessions cannot join a workspace'));
+    }
+    if (
+      s.meta.status === 'running' ||
+      s.meta.status === 'awaiting' ||
+      s.meta.status === 'starting' ||
+      (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 0
+    ) {
+      throw new Error(
+        L('会话执行中，结束后才能调整工作区', 'Finish the current turn before changing the workspace'),
+      );
+    }
+    const settings = this.host.settings.get();
+    const currentRoots = this.effectiveWorkspaceRoots(s.meta);
+    const setChanged = req.members !== undefined;
+    let members = req.members
+      ? canonicalWorkspaceFolders(req.members)
+      : currentRoots.length
+        ? currentRoots
+        : canonicalWorkspaceFolders([s.meta.cwd]);
+    if (members.length === 0) {
+      throw new Error(L('至少需要一个工作区目录', 'At least one workspace folder is required'));
+    }
+
+    let activeCwd: string;
+    if (req.activeCwd) {
+      const wanted = canonicalWorkspaceRoot(req.activeCwd);
+      activeCwd = members.find((m) => isSameWorkspacePath(m, wanted)) ?? wanted;
+      if (!members.some((m) => isSameWorkspacePath(m, activeCwd))) {
+        throw new Error(
+          L('目标 active 目录不在当前工作区内', 'The active folder is not part of this workspace'),
+        );
+      }
+    } else {
+      activeCwd = members.find((m) => isSameWorkspacePath(m, s.meta.cwd)) ?? members[0]!;
+    }
+
+    const activeChanged = !isSameWorkspacePath(activeCwd, s.meta.cwd);
+    const added = members.filter((m) => !currentRoots.some((r) => isSameWorkspacePath(r, m)));
+    const removed = currentRoots.filter((r) => !members.some((m) => isSameWorkspacePath(m, r)));
+    const orderChanged =
+      setChanged && members.some((m, i) => !isSameWorkspacePath(m, currentRoots[i] ?? ''));
+    if (!activeChanged && added.length === 0 && removed.length === 0 && !orderChanged) {
+      return { meta: { ...s.meta }, settings };
+    }
+
+    if (s.meta.worktree && removed.length > 0) {
+      throw new Error(
+        L('隔离会话不能移除 worktree 目录', 'Isolated sessions cannot remove worktree folders'),
+      );
+    }
+
+    const trustTargets: string[] = [];
+    for (const m of members) {
+      if (!currentRoots.some((r) => isSameWorkspacePath(r, m))) trustTargets.push(m);
+    }
+    if (activeChanged && !trustTargets.some((r) => isSameWorkspacePath(r, activeCwd))) {
+      trustTargets.push(activeCwd);
+    }
+    for (const root of trustTargets) {
+      const chk = await trustService.isTrusted(s.meta.engine, root);
+      if (!chk.trusted) {
+        if (settings.workspaceAutoTrust) {
+          await trustService.confirm(s.meta.engine, root);
+        } else {
+          return { meta: { ...s.meta }, settings, untrusted: { engine: s.meta.engine, cwd: root } };
+        }
+      }
+    }
+
+    let midJoinWarnings: string[] = [];
+    if (s.meta.worktree && added.length > 0) {
+      try {
+        const ext = await worktreeService.create(added, s.meta.engine, s.meta.worktree.branch);
+        s.meta.worktree.entries.push(...ext.worktree.entries);
+        members = members.map((m) => mapRootToWorktree(ext.worktree, m));
+        if (added.some((m) => isSameWorkspacePath(m, activeCwd))) {
+          activeCwd = mapRootToWorktree(ext.worktree, activeCwd);
+        }
+        midJoinWarnings = ext.warnings;
+        log.info('worktree', 'mid-session folders isolated', {
+          sessionId: s.meta.id,
+          branch: s.meta.worktree.branch,
+          added: added.length,
+          entries: ext.worktree.entries.length,
+        });
+      } catch (err) {
+        if (!(err instanceof WorktreeError && err.code === 'NOT_GIT')) throw err;
+        midJoinWarnings = [
+          L(
+            `以下目录不在 git 仓库内，未做隔离（改动将直写源目录）：\n${added.join('\n')}`,
+            `Not in git repositories, changes go straight to the source folders:\n${added.join('\n')}`,
+          ),
+        ];
+      }
+    }
+
+    const wt = s.meta.worktree;
+    const entityMembers = wt ? members.map((m) => mapWorktreeToRoot(wt, m)) : members;
+    let workspaceId: string | undefined;
+    let nextSettings = settings;
+    let workspaceName: string | undefined;
+    if (entityMembers.length > 1 && setChanged) {
+      const matches = findWorkspacesByFingerprint(settings.workspaces, entityMembers);
+      if (matches.length > 1 && !req.workspaceId) {
+        return { meta: { ...s.meta }, settings, ambiguous: matches };
+      }
+      const selected = req.workspaceId
+        ? matches.find((w) => w.id === req.workspaceId)
+        : matches[0];
+      if (req.workspaceId && !selected) {
+        throw new Error(
+          L('所选工作区不存在或目录集合已变化', 'The selected workspace no longer matches this folder set'),
+        );
+      }
+      if (selected) {
+        workspaceId = selected.id;
+        workspaceName = selected.name;
+      } else {
+        const created: WorkspaceInfo = {
+          id: randomUUID(),
+          name: workspaceDisplayName(entityMembers),
+          folders: entityMembers,
+          createdAt: Date.now(),
+        };
+        nextSettings = this.host.settings.set({ workspaces: [...settings.workspaces, created] });
+        workspaceId = created.id;
+        workspaceName = created.name;
+        log.info('workspace', 'workspace created from session', {
+          sessionId: s.meta.id,
+          workspaceId: created.id,
+          folders: entityMembers,
+        });
+      }
+    } else if (members.length > 1) {
+      workspaceId = s.meta.workspaceId;
+      workspaceName = workspaceId
+        ? settings.workspaces.find((w) => w.id === workspaceId)?.name
+        : undefined;
+    }
+    const prevWorkspaceId = s.meta.workspaceId;
+    const prevCwd = s.meta.cwd;
+    s.meta.workspaceId = workspaceId;
+    s.meta.workspaceRoots = members;
+    this.host.pinEngineSessionCwd(s);
+    s.meta.cwd = activeCwd;
+    s.meta.chatMode = 'work';
+    this.host.persistMetas();
+    this.host.forward(s.meta.id, {
+      type: 'session.meta',
+      patch: { cwd: activeCwd, workspaceId, workspaceRoots: members, chatMode: 'work' },
+    });
+
+    const needsRestart = activeChanged || added.length > 0 || removed.length > 0;
+    const adapter = needsRestart ? this.host.retireAdapter(s) : undefined;
+    if (needsRestart) this.host.cancelTurnRetry(s.meta.id, 'closed', false);
+    const trailingNote = joinSeed(
+      workspaceChangeNote({
+        label: workspaceName,
+        fallbackLabel: workspaceDisplayName(members),
+        activeCwd,
+        roots: members,
+        added,
+        removed,
+        activeChanged,
+      }),
+      warningNote(midJoinWarnings),
+    );
+    await this.restartAfterRehome(s, adapter, trailingNote);
+
+    log.info('session', 'session workspace updated', {
+      sessionId: s.meta.id,
+      workspaceId: s.meta.workspaceId,
+      prevWorkspaceId,
+      prevCwd,
+      cwd: s.meta.cwd,
+      roots: s.meta.workspaceRoots,
+      added,
+      removed,
+    });
+
+    return { meta: { ...s.meta }, settings: nextSettings };
+  }
+
+  async worktreeDeletePrecheck(sessionId: string): Promise<WorktreeDeletePrecheck | null> {
+    const wt = this.host.sessions.get(sessionId)?.meta.worktree;
+    return wt ? worktreeService.precheckDelete(wt) : null;
+  }
+
+  async worktreeCurrentBranch(sessionId: string): Promise<string | null> {
+    const wt = this.host.sessions.get(sessionId)?.meta.worktree;
+    if (!wt) return null;
+    return (await worktreeService.currentBranch(wt)) ?? wt.branch;
+  }
+
+  assertIdleForWorktreeOps(s: LiveSession, actionZh: string, actionEn: string): void {
+    if (
+      s.meta.status === 'running' ||
+      s.meta.status === 'awaiting' ||
+      s.meta.status === 'starting' ||
+      (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 0
+    ) {
+      throw new Error(L(`会话执行中，结束后才能${actionZh}`, `Finish the current turn before ${actionEn}`));
+    }
+  }
+
+  async runWorktreeOp<T>(
+    s: LiveSession,
+    actionZh: string,
+    actionEn: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (this.host.worktreeOpsBusy.has(s.meta.id)) {
+      throw new Error(
+        L(`会话正在${actionZh}，请勿重复触发`, `Session is already ${actionEn} — wait for it to finish`),
+      );
+    }
+    const wt = s.meta.worktree;
+    if (wt) {
+      for (const x of this.host.sessions.values()) {
+        if (x.meta.id === s.meta.id || !sharesWorktree(x.meta.worktree, wt)) continue;
+        if (
+          x.meta.status === 'running' ||
+          x.meta.status === 'awaiting' ||
+          x.meta.status === 'starting' ||
+          (this.host.dispatchingCount.get(x.meta.id) ?? 0) > 0 ||
+          this.host.worktreeOpsBusy.has(x.meta.id)
+        ) {
+          throw new Error(
+            L(
+              `另一会话正在共享的隔离区内执行，结束后才能${actionZh}`,
+              `Another session sharing this isolated checkout is busy — finish it before ${actionEn}`,
+            ),
+          );
+        }
+      }
+    }
+    this.host.worktreeOpsBusy.add(s.meta.id);
+    this.host.dispatchingBegin(s.meta.id);
+    try {
+      return await fn();
+    } finally {
+      this.host.dispatchingEnd(s.meta.id);
+      this.host.worktreeOpsBusy.delete(s.meta.id);
+    }
+  }
+
+  async worktreeMergePrecheck(sessionId: string): Promise<WorktreeMergePrecheck | null> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s?.meta.worktree) return null;
+    const pre = await worktreeService.mergePrecheck(s.meta.worktree);
+    const messages = this.host.getMessages(sessionId);
+    const modelId = this.host.currentModelFor(sessionId);
+    const nativeCapable = !!resolveRehomeNativeCodec({
+      engine: s.meta.engine,
+      effectiveModelId: modelId,
+      history: messages,
+    });
+    const budget = await this.host.replaySeedBudgetFor(sessionId);
+    const signature = JSON.stringify([
+      this.host.messageStore.stamp(sessionId),
+      s.meta.engineSessionId,
+      s.meta.engineSessionCwd,
+      s.meta.cwd,
+      s.meta.modelId,
+      s.meta.contextWindow,
+      nativeCapable,
+      budget,
+    ]);
+    const cached = this.host.rehomeTrimCache.get(sessionId);
+    let trims: boolean;
+    if (cached?.signature === signature) {
+      trims = cached.value;
+    } else {
+      const effectiveMessages = (
+        await resolveCompactedHistory(s.meta, messages, (sid) => this.host.sessions.get(sid)?.meta)
+      ).messages;
+      trims = shouldWarnMergeReturnTrimsContext({
+        meta: s.meta,
+        nativeCapable,
+        messages: effectiveMessages,
+        budget,
+      });
+      this.host.rehomeTrimCache.set(sessionId, { signature, value: trims });
+    }
+    return trims ? { ...pre, returnTrimsContext: true } : pre;
+  }
+
+  async worktreePendingSummary(): Promise<WorktreePendingSummary> {
+    const out: WorktreePendingSummary = {};
+    const targets = [...this.host.sessions.values()].filter((s) => s.meta.worktree && !s.meta.archived);
+    await Promise.all(
+      targets.map(async (s) => {
+        try {
+          out[s.meta.id] = await worktreeService.pendingSummary(s.meta.worktree!);
+        } catch {
+          /* 单会话探测失败视为无数据 */
+        }
+      }),
+    );
+    return out;
+  }
+
+  async worktreeManageList(): Promise<WorktreeManageList> {
+    const probes = await worktreeService.manageScanCheckouts();
+    const byPath = new Map<string, LiveSession>();
+    const repoRoots = new Set<string>();
+    for (const s of this.host.sessions.values()) {
+      if (!s.meta.worktree) continue;
+      for (const e of uniqueWorktreeEntries(s.meta.worktree)) {
+        byPath.set(workspacePathKey(e.path), s);
+        repoRoots.add(e.repoRoot);
+      }
+    }
+    const checkouts: WorktreeManageCheckout[] = probes.map((p) => {
+      if (p.repoRoot) repoRoots.add(p.repoRoot);
+      const s =
+        byPath.get(workspacePathKey(p.path)) ??
+        (p.owner ? this.host.sessions.get(p.owner.sessionId) : undefined);
+      return {
+        ...p,
+        session: s
+          ? {
+              id: s.meta.id,
+              title: s.meta.title,
+              archived: !!s.meta.archived,
+              busy: this.manageBusyOf(s.meta.id),
+            }
+          : null,
+      };
+    });
+    const branches = await worktreeService.manageScanBranches([...repoRoots]);
+    return { checkouts, branches };
+  }
+
+  private manageBusyOf(sessionId: string): boolean {
+    return this.host.isSessionBusy(sessionId) || (this.host.dispatchingCount.get(sessionId) ?? 0) > 0;
+  }
+
+  async worktreeManageRemoveCheckout(req: {
+    path: string;
+    force?: boolean;
+  }): Promise<WorktreeManageRemoveCheckoutResult> {
+    const key = workspacePathKey(req.path);
+    let holder: LiveSession | undefined;
+    for (const s of this.host.sessions.values()) {
+      if (!s.meta.worktree) continue;
+      if (uniqueWorktreeEntries(s.meta.worktree).some((e) => workspacePathKey(e.path) === key)) {
+        holder = s;
+        break;
+      }
+    }
+    if (holder && this.manageBusyOf(holder.meta.id)) {
+      throw new Error(
+        L(
+          `检出正被会话「${holder.meta.title}」使用（执行中），结束后才能删除`,
+          `Checkout is in use by session "${holder.meta.title}" (running) — finish it before deleting`,
+        ),
+      );
+    }
+    return worktreeService.manageRemoveCheckout(req.path, { force: req.force, keepBranch: !!holder });
+  }
+
+  async worktreeManageDeleteBranch(req: {
+    repoRoot: string;
+    branch: string;
+    force?: boolean;
+  }): Promise<void> {
+    return worktreeService.manageDeleteBranch(req.repoRoot, req.branch, req.force);
+  }
+
+  async worktreeQuickCommit(req: {
+    sessionId: string;
+    title: string;
+  }): Promise<WorktreeQuickCommitResult> {
+    const s = this.host.require(req.sessionId);
+    const wt = s.meta.worktree;
+    if (!wt) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    this.assertIdleForWorktreeOps(s, '提交', 'committing');
+    const title = req.title.replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (!title) throw new WorktreeError('MERGE_FAILED', L('提交标题不能为空', 'commit title must not be empty'));
+    const entries = await this.runWorktreeOp(s, '提交', 'committing', () =>
+      worktreeService.quickCommit(wt, title),
+    );
+    const ok = entries.every((r) => r.status === 'done' || r.status === 'noop');
+    const committed = entries.filter((r) => r.status === 'done');
+    if (committed.length > 0) {
+      const summary = committed.map((r) => `${r.branch}@${r.hash}`).join(', ');
+      await this.host.appendSystemNote(s.meta.id, {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(
+          `📌 已在隔离区提交「${title}」（${summary}）。`,
+          `📌 Committed in the isolated checkout: "${title}" (${summary}).`,
+        ),
+        createdAt: Date.now(),
+      });
+    }
+    log.info('worktree', 'quick commit via panel', {
+      sessionId: s.meta.id,
+      ok,
+      entries: entries.map((r) => r.status).join(','),
+    });
+    return { entries, ok };
+  }
+
+  async worktreeMergeApply(sessionId: string): Promise<WorktreeMergeApplyResult> {
+    const s = this.host.require(sessionId);
+    if (!s.meta.worktree) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    this.assertIdleForWorktreeOps(s, '合并', 'merging');
+    return this.runWorktreeOp(s, '合并', 'merging', async () => {
+      await worktreeService.ensureAlive(s.meta.worktree!);
+      await worktreeService
+        .markOwnership(s.meta.worktree!, { sessionId: s.meta.id, engine: s.meta.engine })
+        .catch((err) => {
+          log.warn(
+            'worktree',
+            'ownership re-mark failed on merge apply',
+            { sessionId: s.meta.id },
+            err instanceof Error ? err : undefined,
+          );
+        });
+      return worktreeService.mergeApply(s.meta.worktree!);
+    });
+  }
+
+  async worktreeMergeAbort(sessionId: string): Promise<void> {
+    const s = this.host.require(sessionId);
+    if (!s.meta.worktree) return;
+    this.assertIdleForWorktreeOps(s, '中止合并', 'aborting the merge');
+    await this.runWorktreeOp(s, '中止合并', 'aborting the merge', () =>
+      worktreeService.mergeAbort(s.meta.worktree!),
+    );
+  }
+
+  async worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult> {
+    const s = this.host.require(req.sessionId);
+    const wt = s.meta.worktree;
+    if (!wt) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    this.assertIdleForWorktreeOps(s, '合并', 'merging');
+    if (req.cleanup !== req.returnToSource) {
+      throw new WorktreeError('MERGE_FAILED', L('清理与回源必须同时选择', 'cleanup and returnToSource must be paired'));
+    }
+    if (req.cleanup) {
+      const lastRef = ![...this.host.sessions.values()].some(
+        (x) => x.meta.id !== s.meta.id && sharesWorktree(x.meta.worktree, wt),
+      );
+      if (!lastRef) {
+        throw new WorktreeError(
+          'MERGE_FAILED',
+          L(
+            'fork/换引擎分支仍在共享该隔离区，不能清理（可保留隔离区合并）',
+            'Branched sessions still share this isolated checkout; merge without cleanup',
+          ),
+        );
+      }
+    }
+    return this.runWorktreeOp(s, '合并', 'merging', async () => {
+      await worktreeService.ensureAlive(wt);
+      await worktreeService
+        .markOwnership(wt, { sessionId: s.meta.id, engine: s.meta.engine })
+        .catch((err) => {
+          log.warn(
+            'worktree',
+            'ownership re-mark failed on merge finalize',
+            { sessionId: s.meta.id },
+            err instanceof Error ? err : undefined,
+          );
+        });
+      const rows: WorktreeMergeFinalizeEntry[] = [];
+      const tips = new Map<string, string>();
+      for (const e of uniqueWorktreeEntries(wt)) {
+        try {
+          const fin = await worktreeService.mergeFinalizeEntry(e);
+          tips.set(e.path, fin.tip);
+          rows.push({
+            sourceRepo: e.sourceRepo,
+            branch: e.branch,
+            status: 'done',
+            baseTip: fin.tip,
+            ...(fin.autoStashed?.length ? { autoStashCount: fin.autoStashed.length } : {}),
+          });
+        } catch (err) {
+          rows.push({
+            sourceRepo: e.sourceRepo,
+            branch: e.branch,
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      const ok = rows.every((r) => r.status === 'done');
+      let returned = false;
+      const stashedTotal = rows.reduce((n, r) => n + (r.autoStashCount ?? 0), 0);
+      const stashNote =
+        stashedTotal > 0
+          ? L(
+              `\nℹ 源目录 ${stashedTotal} 个未提交改动已临时收起，合流后已自动恢复。`,
+              `\nℹ ${stashedTotal} uncommitted change(s) in the source checkout were temporarily stashed and restored after the merge.`,
+            )
+          : '';
+      let mergeNote: { id: string; text: string } | undefined;
+      if (ok && req.cleanup) {
+        const kept: string[] = [];
+        for (const e of uniqueWorktreeEntries(wt)) {
+          const r = await worktreeService.mergeCleanupEntry(e, tips.get(e.path)!).catch((err) => {
+            log.warn(
+              'worktree',
+              'merge cleanup entry failed',
+              { branch: e.branch, path: e.path },
+              err instanceof Error ? err : undefined,
+            );
+            return 'failed' as const;
+          });
+          if (r === 'kept') kept.push(e.path);
+        }
+        const text = buildWorktreeMergeSummaryTextCompat(rows, kept, stashNote);
+        const note: UnifiedMessage = {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text,
+          createdAt: Date.now(),
+        };
+        mergeNote = { id: note.id, text };
+        await this.host.appendSystemNote(s.meta.id, note);
+      } else if (ok && stashedTotal > 0) {
+        await this.host.appendSystemNote(s.meta.id, {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text: stashNote.trimStart(),
+          createdAt: Date.now(),
+        });
+      }
+      if (ok && req.returnToSource) {
+        await this.rebindFromWorktree(s, wt, mergeNote);
+        returned = true;
+      }
+      log.info('worktree', 'merge finalized', {
+        sessionId: s.meta.id,
+        ok,
+        cleanup: req.cleanup,
+        returned,
+        entries: rows.map((r) => r.status).join(','),
+      });
+      return { entries: rows, ok, returned };
+    });
+  }
+
+  private async rebindFromWorktree(
+    s: LiveSession,
+    wt: SessionWorktree,
+    mergeNote?: { id: string; text: string },
+  ): Promise<void> {
+    this.host.pinEngineSessionCwd(s);
+    s.meta.cwd = mapWorktreeToRoot(wt, s.meta.cwd);
+    if (s.meta.workspaceRoots) {
+      s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapWorktreeToRoot(wt, r));
+    }
+    s.meta.worktree = undefined;
+    this.host.persistMetas();
+    this.host.forward(s.meta.id, {
+      type: 'session.meta',
+      patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: undefined },
+    });
+    const adapter = this.host.retireAdapter(s);
+    await this.restartAfterRehome(s, adapter, rebindNote(s.meta.cwd), mergeNote);
+  }
+
+  async worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult> {
+    const s = this.host.require(req.sessionId);
+    if (s.meta.chatMode !== 'work') {
+      throw new Error(L('纯聊天会话不能迁移到隔离区', 'Chat sessions cannot migrate to an isolated worktree'));
+    }
+    if (s.meta.worktree) throw new Error(L('本会话已是隔离会话', 'This session is already isolated'));
+    if (!this.host.policyOf(s.meta).worktreeMigratable) {
+      throw new Error(L('赛马角色会话不支持隔离迁移', 'Race role sessions cannot migrate to an isolated worktree'));
+    }
+    this.assertIdleForWorktreeOps(s, '迁移到隔离区', 'migrating to an isolated worktree');
+    return this.runWorktreeOp(s, '迁移到隔离区', 'migrating to an isolated worktree', async () => {
+      const roots = this.effectiveWorkspaceRoots(s.meta);
+      if (roots.length === 0) throw new WorktreeError('NOT_GIT', s.meta.cwd);
+      const created = await worktreeService.create(roots, s.meta.engine);
+      const warnings = [...created.warnings];
+      if (req.carryChanges) {
+        try {
+          const carried = await worktreeService.carryChanges(created.worktree.entries);
+          warnings.push(...carried.warnings);
+        } catch (err) {
+          await worktreeService.cleanup(created.worktree).catch(() => undefined);
+          throw err;
+        }
+      }
+      await worktreeService
+        .markOwnership(created.worktree, { sessionId: s.meta.id, engine: s.meta.engine })
+        .catch((err) => {
+          log.warn(
+            'worktree',
+            'ownership mark failed on migrate',
+            { sessionId: s.meta.id },
+            err instanceof Error ? err : undefined,
+          );
+        });
+      this.host.pinEngineSessionCwd(s);
+      s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
+      if (s.meta.workspaceRoots) {
+        s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
+      }
+      s.meta.worktree = created.worktree;
+      this.host.persistMetas();
+      this.host.forward(s.meta.id, {
+        type: 'session.meta',
+        patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
+      });
+      const adapter = this.host.retireAdapter(s);
+      await this.restartAfterRehome(
+        s,
+        adapter,
+        worktreeMigrateNote(created.worktree.branch, s.meta.cwd),
+      );
+      if (warnings.length > 0) {
+        await this.host.appendSystemNote(s.meta.id, {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text: warnings.map((w) => `⚠ ${w}`).join('\n'),
+          createdAt: Date.now(),
+        });
+      }
+      log.info('worktree', 'session migrated to worktree', {
+        sessionId: s.meta.id,
+        branch: created.worktree.branch,
+        carried: req.carryChanges,
+        warnings: warnings.length,
+      });
+      return { meta: { ...s.meta }, warnings };
+    });
+  }
+}
+
+function buildWorktreeMergeSummaryTextCompat(
+  rows: WorktreeMergeFinalizeEntry[],
+  kept: string[],
+  stashNote: string,
+): string {
+  return buildWorktreeMergeSummaryText({ rows, kept, stashNote });
+}

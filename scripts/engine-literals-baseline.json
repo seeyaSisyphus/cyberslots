@@ -11,42 +11,10 @@
     "qoder"
   ],
   "counts": {
-    "src/main/cron/CronService.ts": 1,
-    "src/main/engine/SessionManager.ts": 33,
-    "src/main/engine/documentPolicy.ts": 2,
-    "src/main/engine/modelContextWindow.ts": 8,
-    "src/main/extension/mcpImport.ts": 2,
-    "src/main/race/RaceManager.ts": 2,
-    "src/main/remote/raceProjection.ts": 1,
-    "src/main/remote/remoteService.ts": 6,
-    "src/main/remote/rpcHandler.ts": 28,
-    "src/main/slash/slashService.ts": 9,
-    "src/main/trust/trustService.ts": 6,
-    "src/renderer/src/components/Composer.tsx": 17,
-    "src/renderer/src/components/DshModeChip.tsx": 1,
-    "src/renderer/src/components/MessageItem.tsx": 1,
-    "src/renderer/src/components/NewSessionView.tsx": 3,
-    "src/renderer/src/components/ScheduledView.tsx": 3,
-    "src/renderer/src/components/SettingsSubagents.tsx": 13,
-    "src/renderer/src/components/SettingsView.tsx": 15,
-    "src/renderer/src/effort.ts": 7,
-    "src/renderer/src/store/chatStore.ts": 1,
-    "src/shared/claudeModelLabels.ts": 1,
-    "src/shared/engineModelCatalog.ts": 15,
-    "src/shared/messageFold.ts": 1,
-    "src/shared/mobileImagePolicy.ts": 1,
-    "src/shared/planAnnotation.ts": 4,
-    "src/shared/race.ts": 5,
-    "src/shared/sidechat.ts": 3,
-    "src/shared/subagentCapabilities.ts": 2,
-    "src/shared/types.ts": 2,
-    "mobile/src/components/ApprovalCard.tsx": 1,
-    "mobile/src/components/CronSheet.tsx": 1,
-    "mobile/src/components/GoalStatusPill.tsx": 1,
-    "mobile/src/components/SessionToolbar.tsx": 9,
-    "mobile/src/pages/HomePage.tsx": 4,
-    "mobile/src/pages/SessionPage.tsx": 3,
-    "mobile/src/pages/SettingsPage.tsx": 11
+    "src/renderer/src/components/Composer.tsx": 10,
+    "src/renderer/src/components/SettingsSubagents.tsx": 4,
+    "src/renderer/src/components/SettingsView.tsx": 6,
+    "mobile/src/components/ApprovalCard.tsx": 1
   },
   "history": [
     {
@@ -146,6 +114,13 @@
       "total": 223,
       "up": 1,
       "down": 9
+    },
+    {
+      "date": "2026-11-14",
+      "reason": "Stage 4 Step E: converge renderer and mobile engine literal checks to shared capability/catalog predicates (223 -> 21)",
+      "total": 21,
+      "up": 0,
+      "down": 35
     }
   ]
 }

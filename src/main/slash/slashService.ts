@@ -255,12 +255,41 @@ function scanRoots(
  *   命令 omp 也自行聚合推送）——扫描仅用于推送项的来源回贴；
  * - opencode 不注册无 frontmatter name 的技能 → 无名项隐藏。
  */
+interface SlashEnginePolicy {
+  readonly hideAllScanned?: boolean;
+  readonly hideUnnamedSkills?: boolean;
+  readonly hideGenericSkills?: boolean;
+  readonly narrowProjectGenericToGitRoot?: boolean;
+  readonly usesBuiltinFallbackCache?: boolean;
+  readonly skillCommandDispatch?: boolean;
+  readonly topLevelFlatMdSkills?: boolean;
+  readonly allowedHiddenSkillDir?: string;
+  readonly commandSeparator: ':' | '/';
+}
+
+const SLASH_POLICY: Record<EngineId, SlashEnginePolicy> = {
+  omp: { hideAllScanned: true, commandSeparator: '/' },
+  opencode: { hideUnnamedSkills: true, skillCommandDispatch: true, commandSeparator: '/' },
+  claude: { hideGenericSkills: true, usesBuiltinFallbackCache: true, commandSeparator: ':' },
+  kimi: { narrowProjectGenericToGitRoot: true, topLevelFlatMdSkills: true, commandSeparator: '/' },
+  codex: { allowedHiddenSkillDir: '.system', commandSeparator: '/' },
+  dsh: { commandSeparator: '/' },
+  pi: { commandSeparator: '/' },
+  antigravity: { commandSeparator: '/' },
+  qoder: { commandSeparator: '/' },
+};
+
+function slashPolicyFor(engine: SlashItem['engine']): SlashEnginePolicy | undefined {
+  return engine === 'generic' ? undefined : SLASH_POLICY[engine];
+}
+
 function visible(item: SlashItem, engine: EngineId, gitRoot?: string): boolean {
-  if (engine === 'omp') return false;
-  if (item.unnamed && item.kind === 'skill' && engine === 'opencode') return false;
+  const policy = SLASH_POLICY[engine];
+  if (policy.hideAllScanned) return false;
+  if (item.unnamed && item.kind === 'skill' && policy.hideUnnamedSkills) return false;
   if (item.engine === 'generic') {
-    if (engine === 'claude') return false;
-    if (engine === 'kimi' && item.scope === 'project' && gitRoot) {
+    if (policy.hideGenericSkills) return false;
+    if (policy.narrowProjectGenericToGitRoot && item.scope === 'project' && gitRoot) {
       return item.path.startsWith(join(gitRoot, '.agents', 'skills'));
     }
     return true;
@@ -291,7 +320,7 @@ export async function listSlashItems(
   }
   // Claude 内置斜杠能力的动态 fallback：真实 init 推送后缓存，
   // 本地扫描项或引擎推送同名项优先。
-  if (engine === 'claude') {
+  if (SLASH_POLICY[engine].usesBuiltinFallbackCache) {
     if (pushed?.length) cacheClaudeBuiltins(all, pushed);
     if (!claudeBuiltinFallback.length) claudeBuiltinFallback = loadClaudeBuiltinCache();
     const shownNames = new Set(out.map((i) => i.name.toLowerCase()));
@@ -690,7 +719,9 @@ export async function routeSlashPrompt(
     if (expandForFacts) {
       return { type: 'text', text: buildSkillExpansionText(item.path, await readCommandBody(item.path), args) };
     }
-    if (engine === 'opencode') return { type: 'command', name: item.name, args, path: item.path, skill: true };
+    if (SLASH_POLICY[engine].skillCommandDispatch) {
+      return { type: 'command', name: item.name, args, path: item.path, skill: true };
+    }
     if (capabilityOf(engine, 'nativeSkillPrompt')?.state === 'native') {
       return { type: 'skill', name: item.name, path: item.path, args };
     }
@@ -760,7 +791,7 @@ async function scanSkills(root: Root): Promise<SlashItem[]> {
     }
     // kimi 根顶层平铺 .md 技能（<root>/foo.md — kimi scanner.ts 特性；深层
     //  .md 是技能负载如 references/foo.md，不是技能）。
-    if (top && root.engine === 'kimi') {
+    if (top && slashPolicyFor(root.engine)?.topLevelFlatMdSkills) {
       for (const e of entries) {
         if (!e.isFile() || !e.name.toLowerCase().endsWith('.md')) continue;
         const path = join(dir, e.name);
@@ -784,7 +815,7 @@ async function scanSkills(root: Root): Promise<SlashItem[]> {
       if (SKIP_DESCEND.has(e.name)) continue;
       // 隐藏目录只下钻 codex 根的 .system（codex 内置技能缓存）；kimi 等引擎
       // 自身跳过 . 开头目录（kimi scanner），下钻会误显引擎不认的技能。
-      if (e.name.startsWith('.') && !(e.name === '.system' && root.engine === 'codex')) continue;
+      if (e.name.startsWith('.') && e.name !== slashPolicyFor(root.engine)?.allowedHiddenSkillDir) continue;
       await walk(join(dir, e.name), depth + 1, false);
     }
   }
@@ -815,7 +846,7 @@ async function scanCommands(root: Root): Promise<SlashItem[]> {
       const path = join(dir, e.name);
       const parts = [...rel, e.name.replace(/\.md$/i, '')];
       out.push({
-        name: root.engine === 'claude' ? parts.join(':') : parts.join('/'),
+        name: parts.join(slashPolicyFor(root.engine)?.commandSeparator ?? '/'),
         description: await parseCommandDesc(path),
         kind: 'command',
         scope: root.scope,

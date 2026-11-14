@@ -11,6 +11,7 @@ import { isEditableTarget } from '../shortcuts';
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
 import { engineHintTooltip, enginePseudoWsKey, useLang, useT } from '../i18n';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
@@ -244,7 +245,7 @@ export default function NewSessionView(): JSX.Element {
   // 目录已在则不再拉（loadDshCatalog 内部有 per-generation 缓存与 inflight 去重）。
   const dshRetried = useRef(false);
   useEffect(() => {
-    if (engine !== 'dsh') {
+    if (!engineSupportsAgentPreset(engine)) {
       dshRetried.current = false;
       return;
     }
@@ -271,7 +272,7 @@ export default function NewSessionView(): JSX.Element {
         workspaceId,
         // dsh 模式（会话级临时覆盖，不写回设置）：留空则由主进程按
         // engineDefaults.dsh.agentPreset → dsh 侧默认 回退。
-        ...(engine === 'dsh' && agentPreset ? { agentPreset } : {}),
+        ...(engineSupportsAgentPreset(engine) && agentPreset ? { agentPreset } : {}),
         ...(worktree ? { worktree: { mode: 'new' as const } } : {}),
       });
       setExternalProjectTarget(null);
@@ -388,7 +389,7 @@ export default function NewSessionView(): JSX.Element {
             顶部引擎选择器绝对纹丝不动（0px 晃动）。 */}
         <div
           data-testid="dsh-mode-accordion"
-          className={`group-collapse w-full ${engine === 'dsh' ? 'expanded' : 'pointer-events-none'}`}
+          className={`group-collapse w-full ${engineSupportsAgentPreset(engine) ? 'expanded' : 'pointer-events-none'}`}
         >
           <div className="group-collapse-inner">
             <div

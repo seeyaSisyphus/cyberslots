@@ -1,0 +1,764 @@
+import { app, type WebContents } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import type {
+  ChatSelection,
+  CronRailDecision,
+  CronRailState,
+  EngineEvent,
+  EngineId,
+  SessionMeta,
+  SessionWorktree,
+  UnifiedMessage,
+} from '@shared/types';
+import { planModeSupported } from '@shared/types';
+import type {
+  SessionChangeDiff,
+  SessionChangeEntry,
+  SessionCreateRequest,
+  SessionRevertResult,
+  UndoPreview,
+} from '@shared/ipc';
+import { IPC } from '@shared/ipc';
+import { normalizePermissionMode } from '@shared/permissionModes';
+import type { RaceContextSnapshot } from '@shared/raceContext';
+import type { SessionPolicy } from '@shared/sessionPolicy';
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import type { SettingsStore } from '../../config/settings';
+import { isAbsolutePath, isPathWithin } from '../../util/pathFlavor';
+import { trustService, UntrustedWorkspaceError } from '../../trust/trustService';
+import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/workspacePaths';
+import { mapRootToWorktree, sharesWorktree, WorktreeError, worktreeService } from '../../worktree/WorktreeService';
+import type { ChangeTracker } from '../changeTracker';
+import { serializeHandoverHistory } from '../compactionHistory';
+import { recoverHistoricalChangeEvidence } from '../fileMutationRisk';
+import type { MessageStore } from '../messageStore';
+import { buildInitialContextSeed } from '../systemPromptSeed';
+import { retainTowerSessionHint } from '../../tower/towerMigration';
+import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
+import { ENGINE_REGISTRY } from '../engineRegistry';
+import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders';
+import { applyMarkReadMetaPatch, type MarkReadOptions } from './markReadPatch';
+import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
+import type { RemoteQueueAckTracker } from './remoteQueueAckTracker';
+import type { LiveSession } from './sessionTypes';
+import { extractUsageRows } from './sessionUsageLedgerCoordinator';
+
+export interface LifecycleOpsHost {
+  readonly sessions: Map<string, LiveSession>;
+  readonly settings: SettingsStore;
+  readonly messageStore: MessageStore;
+  readonly changes: ChangeTracker;
+  readonly usageRollbackLedger: UsageLedger;
+  readonly usageCheckpointLedger: UsageLedger;
+  readonly usageLedger: UsageLedger;
+  readonly closingSessions: Set<string>;
+  readonly closingInFlight: Map<string, Promise<void>>;
+  readonly undoingSessions: Set<string>;
+  readonly retiredPromptMarks: Map<string, Set<string>>;
+  readonly recoveredChangeSessions: Set<string>;
+  readonly remoteQueueAck: RemoteQueueAckTracker;
+  readonly scanSettle: Map<string, Promise<void>>;
+  getTarget: () => WebContents | undefined;
+  require: (sessionId: string) => LiveSession;
+  policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat'>) => SessionPolicy;
+  effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
+  makeScratchDir: (id: string) => string;
+  forkWindowFor: (engine: EngineId, modelId: string, persisted?: number) => Promise<number | undefined>;
+  nativeHandover: (
+    codec: Parameters<typeof prepareRaceHandover>[5]['encodeNative'] extends (
+      codec: infer C,
+      ...args: never[]
+    ) => unknown
+      ? C
+      : never,
+    dir: string,
+    model: string,
+    history: UnifiedMessage[],
+    preset?: string,
+  ) => ReturnType<Parameters<typeof prepareRaceHandover>[5]['encodeNative']>;
+  startRuntime: (s: LiveSession) => Promise<void>;
+  trackStarting: (s: LiveSession, p: Promise<void>) => Promise<void>;
+  saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
+  getMessages: (sessionId: string) => UnifiedMessage[];
+  messagesFile: (sessionId: string) => string;
+  isDispatching: (sessionId: string) => boolean;
+  raceActiveForHost: (sessionId: string) => boolean;
+  cancelTurnRetry: (sessionId: string, reason: 'closed', emit?: boolean) => void;
+  checkpointInFlightUsage: (sessionId: string, adapter: LiveSession['adapter']) => void;
+  markRetiredEpoch: (s: LiveSession, epoch?: number) => void;
+  bumpAdapterEpoch: (s: LiveSession) => number;
+  clearPendingSteerEcho: (sessionId: string) => void;
+  abortPendingDispatches: (sessionId: string) => boolean;
+  clearSubagentTranscriptCache: (sessionId: string) => void;
+  flushBackgroundUsage: (sessionId: string, adapterOverride?: LiveSession['adapter']) => void;
+  getBrowserTools: () => BrowserToolProvider | undefined;
+  getComputerTools: () => ComputerToolProvider | undefined;
+  emitLocal: (sessionId: string, event: EngineEvent) => void;
+  onSessionClosed: (sessionId: string) => void;
+  pruneSubagentApplyPending: (sessionId: string) => void;
+  onSessionDeletedState: (sessionId: string, deletedMeta: SessionMeta) => void;
+  usageRows: (
+    sessionId: string,
+    fallbackModel?: string,
+    fallbackEngine?: LedgerEngineId,
+    sessionCreatedAt?: number,
+  ) => UsageRow[];
+  dropUsageRowCacheEntry: (sessionId: string) => void;
+  dropSearchIndex: (sessionId: string) => void;
+  flushBatchNow: () => void;
+  replaySeedBudgetForSync: (sessionId: string) => number;
+  queueSeedDocumentUpgrade: (sessionId: string, expectedSeed: string) => void;
+  forward: (sessionId: string, event: EngineEvent) => void;
+  notifyMetasChanged: () => void;
+  persistMetas: () => void;
+  prepareRaceContextHandover: (
+    snapshot: RaceContextSnapshot,
+    engine: EngineId,
+    modelId: string,
+    cwd: string,
+    agentPreset?: string,
+  ) => Promise<import('@shared/raceContext').RaceSessionHandover>;
+  forgetSessionRuntimeStateOnClose: (sessionId: string) => void;
+  resetSessionMetaOnUndo: (sessionId: string) => void;
+}
+
+/** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
+export class SessionLifecycleOpsCoordinator {
+  constructor(private readonly host: LifecycleOpsHost) {}
+
+  async create(req: SessionCreateRequest): Promise<SessionMeta> {
+    return this.createInner(req);
+  }
+
+  async createRaceRole(
+    req: SessionCreateRequest,
+    snapshot?: RaceContextSnapshot,
+  ): Promise<SessionMeta> {
+    return this.createInner(req, snapshot);
+  }
+
+  private async createInner(
+    req: SessionCreateRequest,
+    contextSnapshot?: RaceContextSnapshot,
+  ): Promise<SessionMeta> {
+    const id = randomUUID();
+    const settings = this.host.settings.get();
+    const workspace = req.workspaceId
+      ? settings.workspaces.find((w) => w.id === req.workspaceId)
+      : undefined;
+    const cwd = normalizeWorkspacePath(workspace?.folders[0] ?? req.cwd ?? '');
+    if (cwd && !(await trustService.isTrusted(req.engine, cwd)).trusted) {
+      if (settings.workspaceAutoTrust) await trustService.confirm(req.engine, cwd);
+      else throw new UntrustedWorkspaceError(req.engine, cwd);
+    }
+    let worktreeMeta: SessionWorktree | undefined;
+    let worktreeWarnings: string[] = [];
+    let effectiveCwd = cwd;
+    let effectiveRoots = workspace ? [...workspace.folders] : cwd ? [cwd] : undefined;
+    if (req.worktree?.mode === 'new' && cwd) {
+      const created = await worktreeService.create(
+        workspace ? workspace.folders : [cwd],
+        req.engine,
+      );
+      worktreeMeta = created.worktree;
+      worktreeWarnings = created.warnings;
+      effectiveCwd = mapRootToWorktree(created.worktree, cwd);
+      effectiveRoots = effectiveRoots?.map((r) => mapRootToWorktree(created.worktree, r));
+      await worktreeService.markOwnership(worktreeMeta, { sessionId: id, engine: req.engine }).catch((err) => {
+        log.warn(
+          'worktree',
+          'ownership mark failed on create',
+          { sessionId: id },
+          err instanceof Error ? err : undefined,
+        );
+      });
+    }
+    const modelId = req.modelId ?? settings.engineDefaults?.[req.engine]?.modelId ?? '';
+    const agentPreset = ENGINE_REGISTRY[req.engine].supportsAgentPreset
+      ? (req.agentPreset || settings.engineDefaults?.[req.engine]?.agentPreset || undefined)
+      : undefined;
+    const sessionCwd = effectiveCwd || this.host.makeScratchDir(id);
+    const handover = contextSnapshot
+      ? await this.host.prepareRaceContextHandover(
+          contextSnapshot,
+          req.engine,
+          modelId,
+          sessionCwd,
+          agentPreset,
+        )
+      : undefined;
+    const initialContextSeed = buildInitialContextSeed(settings.engineDefaults, req.engine);
+    const meta: SessionMeta = {
+      id,
+      engine: req.engine,
+      title: req.title ?? L('新会话', 'New chat'),
+      cwd: sessionCwd,
+      chatMode: cwd ? 'work' : 'chat',
+      workspaceId: workspace?.id,
+      workspaceRoots: effectiveRoots,
+      worktree: worktreeMeta,
+      raceId: req.raceId,
+      parentId: req.raceId ? req.parentSessionId : undefined,
+      ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
+      modelId,
+      effort: req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined,
+      permissionMode: normalizePermissionMode(
+        req.engine,
+        req.permissionMode ?? settings.defaultPermissionMode,
+      ),
+      planMode: planModeSupported(req.engine, agentPreset)
+        ? (req.planMode ?? settings.defaultPlanMode)
+        : false,
+      agentPreset,
+      status: 'starting',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      pinned: false,
+      locked: false,
+    };
+    this.host.sessions.set(id, {
+      meta,
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    this.host.persistMetas();
+    log.info('session', 'session created', {
+      sessionId: id,
+      engine: meta.engine,
+      chatMode: meta.chatMode,
+      cwd: meta.cwd,
+      workspaceId: meta.workspaceId,
+      raceId: meta.raceId,
+      worktree: meta.worktree?.branch,
+      modelId: meta.modelId || undefined,
+      effort: meta.effort,
+      permissionMode: meta.permissionMode,
+    });
+    if (worktreeWarnings.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: worktreeWarnings.map((w) => `⚠ ${w}`).join('\n'),
+        createdAt: Date.now(),
+      };
+      await this.host.saveMessages(id, [note]);
+    }
+    const live = this.host.sessions.get(id)!;
+    if (handover) await this.host.saveMessages(id, handover.messages);
+    void this.host.trackStarting(live, this.host.startRuntime(live)).catch(() => undefined);
+    return meta;
+  }
+
+  private changePathInsideSession(meta: SessionMeta, path: string): boolean {
+    if (!path || !isAbsolutePath(path)) return false;
+    const roots = this.host.effectiveWorkspaceRoots(meta);
+    return roots.some((root) => isPathWithin(path, root));
+  }
+
+  private async recoverHistoricalChanges(sessionId: string, root: string): Promise<void> {
+    if (this.host.recoveredChangeSessions.has(sessionId)) return;
+    await recoverHistoricalChangeEvidence(
+      this.host.changes,
+      sessionId,
+      root,
+      this.host.getMessages(sessionId),
+    );
+    this.host.recoveredChangeSessions.add(sessionId);
+  }
+
+  async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return [];
+    if (s.meta.status === 'idle') await this.recoverHistoricalChanges(sessionId, s.meta.cwd);
+    const includeSuspects =
+      s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
+    return this.host.changes.listMerged(sessionId, s.meta.cwd, { includeSuspects });
+  }
+
+  changesDiff(sessionId: string, path: string): Promise<SessionChangeDiff> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s || !this.changePathInsideSession(s.meta, path)) {
+      return Promise.resolve({ path, before: null, after: null });
+    }
+    return this.host.changes.diffMerged(sessionId, s.meta.cwd, path);
+  }
+
+  changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
+    const s = this.host.sessions.get(sessionId);
+    if (s?.meta.archived) {
+      return Promise.reject(
+        new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes')),
+      );
+    }
+    if (!s || (path && !this.changePathInsideSession(s.meta, path))) {
+      return Promise.resolve({ reverted: [], conflicts: [] });
+    }
+    return this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force);
+  }
+
+  async changesAccept(sessionId: string, path?: string): Promise<void> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return;
+    if (path && !this.changePathInsideSession(s.meta, path)) return;
+    await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path);
+  }
+
+  changesRevertSafety(sessionId: string): { files: string[]; ts: number } | null {
+    return this.host.sessions.has(sessionId) ? this.host.changes.revertSafety(sessionId) : null;
+  }
+
+  async changesUndoRevert(sessionId: string): Promise<string[]> {
+    const s = this.host.sessions.get(sessionId);
+    if (s?.meta.archived) {
+      throw new Error(L('已归档会话不能撤销回退', 'Archived sessions cannot undo a revert'));
+    }
+    return s ? this.host.changes.undoLastRevert(sessionId, s.meta.cwd) : Promise.resolve([]);
+  }
+
+  linkChanges(hostSessionId: string, builderSessionId: string): void {
+    const host = this.host.sessions.get(hostSessionId);
+    const builder = this.host.sessions.get(builderSessionId);
+    if (!host || !builder || !host.meta.cwd || !builder.meta.cwd) return;
+    if (!isSameWorkspacePath(host.meta.cwd, builder.meta.cwd)) {
+      log.warn('changes', 'race builder cwd differs from host; skip change linking', {
+        hostSessionId,
+        builderSessionId,
+        hostCwd: host.meta.cwd,
+        builderCwd: builder.meta.cwd,
+      });
+      return;
+    }
+    this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+  }
+
+  linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void {
+    let linked = 0;
+    for (const s of this.host.sessions.values()) {
+      const raceId = s.meta.raceId;
+      if (!this.host.policyOf(s.meta).familyLinked || s.meta.parentId) continue;
+      const hostSessionId = hostOfRace(raceId!);
+      if (!hostSessionId || !this.host.sessions.has(hostSessionId)) continue;
+      s.meta.parentId = hostSessionId;
+      linked += 1;
+    }
+    if (linked > 0) {
+      this.host.persistMetas();
+      log.info('session', 'backfilled race role family links', { linked });
+    }
+  }
+
+  undoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null> {
+    const s = this.host.sessions.get(sessionId);
+    if (s?.meta.archived) return Promise.resolve(null);
+    return s ? this.host.changes.undoPreview(sessionId, s.meta.cwd, messageId) : Promise.resolve(null);
+  }
+
+  messageExists(sessionId: string, messageId: string): boolean {
+    const messages = this.host.getMessages(sessionId);
+    return messages.some((m) => m.kind === 'user' && m.id === messageId);
+  }
+
+  async undoToMessage(
+    sessionId: string,
+    messageId: string,
+  ): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean }> {
+    const s = this.host.require(sessionId);
+    if (s.meta.archived) {
+      throw new Error(L('已归档会话不能回退提问', 'Archived sessions cannot undo a prompt'));
+    }
+    if (s.meta.status === 'running' || s.meta.status === 'awaiting') {
+      throw new Error(L('会话进行中，无法回退', 'Session is busy — cannot undo'));
+    }
+    if (this.host.isDispatching(sessionId)) {
+      throw new Error(
+        L('会话正在投递消息，请稍候再回退', 'Session is dispatching a message — try again shortly'),
+      );
+    }
+    if (this.host.undoingSessions.has(sessionId)) {
+      throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
+    }
+    this.host.undoingSessions.add(sessionId);
+    try {
+      const messages = this.host.getMessages(sessionId);
+      const idx = messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
+      if (idx < 0) throw new Error(L('未找到该提问', 'Question message not found'));
+      const target = messages[idx] as Extract<UnifiedMessage, { kind: 'user' }>;
+
+      let retired = this.host.retiredPromptMarks.get(sessionId);
+      if (!retired) {
+        retired = new Set();
+        this.host.retiredPromptMarks.set(sessionId, retired);
+      }
+      for (const m of messages.slice(idx)) {
+        if (m.kind === 'user') retired.add(m.id);
+      }
+
+      await this.host.changes.undoRevert(sessionId, s.meta.cwd, messageId);
+      await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
+
+      try {
+        writeFileSync(
+          this.host.messagesFile(sessionId).replace(/\.json$/, '.undo-bak.json'),
+          JSON.stringify(messages),
+          'utf8',
+        );
+      } catch {
+        /* best effort */
+      }
+      const removedUsageRows = extractUsageRows(
+        messages,
+        s.meta.modelId,
+        idx,
+        s.meta.engine,
+        s.meta.createdAt,
+      );
+      if (removedUsageRows.length > 0) {
+        await this.host.usageRollbackLedger.append(sessionId, s.meta.engine, removedUsageRows, {
+          merge: true,
+        });
+        await this.host.usageCheckpointLedger.removeTurns(
+          sessionId,
+          removedUsageRows.map((r) => r.turnId).filter((t): t is number => t !== undefined),
+        );
+      }
+      const truncated = messages.slice(0, idx);
+      this.host.dropUsageRowCacheEntry(sessionId);
+      await this.host.saveMessages(sessionId, truncated);
+      this.host.flushBatchNow();
+      const removedIds = messages.slice(idx).map((m) => m.id);
+      const webTarget = this.host.getTarget();
+      log.info('session', 'messages truncated broadcast', {
+        sessionId,
+        messageId,
+        kept: truncated.length,
+        removedCount: removedIds.length,
+        removedIds: removedIds.slice(0, 20),
+        delivered: !!(webTarget && !webTarget.isDestroyed()),
+      });
+      if (webTarget && !webTarget.isDestroyed()) {
+        try {
+          webTarget.send(IPC.sessionMessagesTruncated, { sessionId, messageId });
+        } catch {
+          /* ignore */
+        }
+      }
+
+      retainTowerSessionHint(s.meta);
+      await this.close(sessionId);
+      s.meta.engineSessionId = undefined;
+      s.meta.engineSessionCwd = undefined;
+      this.host.resetSessionMetaOnUndo(sessionId);
+      const replaySeed =
+        truncated.length > 0
+          ? serializeHandoverHistory(truncated, this.host.replaySeedBudgetForSync(sessionId)).text
+          : undefined;
+      s.meta.contextSeed = replaySeed;
+      if (replaySeed) this.host.queueSeedDocumentUpgrade(sessionId, replaySeed);
+      s.meta.contextSeedIsHandover = undefined;
+      this.host.persistMetas();
+      log.info('session', 'undo to message completed', {
+        sessionId,
+        messageId,
+        keptMessages: truncated.length,
+        removedMessages: messages.length - idx,
+        contextSeedChars: s.meta.contextSeed?.length ?? 0,
+      });
+
+      return {
+        text: target.text,
+        attachments: target.attachments,
+        selections: target.selections,
+        sentAsGoal: target.sentAsGoal,
+      };
+    } finally {
+      this.host.undoingSessions.delete(sessionId);
+    }
+  }
+
+  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): void {
+    this.host.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
+  }
+
+  ackRemoteQueueOp(opId: string, ok: boolean): void {
+    this.host.remoteQueueAck.ack(opId, ok);
+  }
+
+  private forwardRemoteQueueOp(
+    sessionId: string,
+    event: Extract<EngineEvent, { type: 'remote.enqueue' | 'remote.steer' | 'remote.remove' | 'remote.move' }>,
+  ): Promise<boolean> {
+    return this.host.remoteQueueAck.forward(sessionId, event);
+  }
+
+  enqueueRemote(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    clientId?: string,
+    goal?: boolean,
+  ): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, {
+      type: 'remote.enqueue',
+      text,
+      attachments,
+      clientId,
+      ...(goal ? { goal: true } : {}),
+    });
+  }
+
+  steerRemoteQueued(sessionId: string, id: string, text: string): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.steer', id, text });
+  }
+
+  removeRemoteQueued(sessionId: string, id: string): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.remove', id });
+  }
+
+  moveRemoteQueued(sessionId: string, id: string, to: number): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.move', id, to });
+  }
+
+  rename(sessionId: string, title: string): void {
+    const s = this.host.require(sessionId);
+    const titleUpdatedAt = Math.max(Date.now(), (s.meta.titleUpdatedAt ?? 0) + 1);
+    s.meta.title = title;
+    s.meta.titleUpdatedAt = titleUpdatedAt;
+    this.host.forward(sessionId, { type: 'session.meta', patch: { title, titleUpdatedAt } });
+    this.host.notifyMetasChanged();
+    this.host.persistMetas();
+  }
+
+  markRead(sessionId: string, opts?: MarkReadOptions): void {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return;
+    const patch = applyMarkReadMetaPatch(s.meta, opts);
+    if (!patch) return;
+    this.host.persistMetas();
+    this.host.forward(sessionId, { type: 'session.meta', patch });
+  }
+
+  setArchived(sessionId: string, archived: boolean): void {
+    const s = this.host.require(sessionId);
+    if (archived && s.meta.locked) {
+      throw new Error(L('对话已锁定，请先解锁后再归档', 'This chat is locked — unlock it before archiving'));
+    }
+    if (archived && !this.host.policyOf(s.meta).archivable) {
+      throw new Error(
+        L(
+          '赛马角色会话不可归档（随赛马收官自动结束）',
+          'Race role sessions cannot be archived (they end with the race)',
+        ),
+      );
+    }
+    if (
+      archived &&
+      (s.meta.status === 'running' || s.meta.status === 'starting' || s.meta.status === 'awaiting')
+    ) {
+      throw new Error(
+        L(
+          '会话执行中或等待应答，结束后才能归档',
+          'Finish the running turn (or answer the pending prompt) before archiving',
+        ),
+      );
+    }
+    if (archived && this.host.raceActiveForHost(sessionId)) {
+      throw new Error(
+        L('名下赛马进行中，结束后才能归档', 'A race under this session is running — finish it before archiving'),
+      );
+    }
+    s.meta.archived = archived;
+    s.meta.archivedAt = archived ? Date.now() : undefined;
+    if (archived) {
+      s.meta.unread = false;
+      this.host.cancelTurnRetry(sessionId, 'closed', false);
+    }
+    this.host.persistMetas();
+    this.host.forward(sessionId, {
+      type: 'session.meta',
+      patch: { archived, archivedAt: s.meta.archivedAt, unread: s.meta.unread },
+    });
+    if (!archived && s.adapter?.restoreSession) {
+      void s.adapter.restoreSession().catch((err) => {
+        log.warn('session', 'session restore after unarchive failed', {
+          sessionId,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+  }
+
+  setPinned(sessionId: string, pinned: boolean): void {
+    const s = this.host.require(sessionId);
+    s.meta.pinned = pinned;
+    this.host.persistMetas();
+    this.host.forward(sessionId, { type: 'session.meta', patch: { pinned } });
+  }
+
+  setLocked(sessionId: string, locked: boolean): void {
+    const s = this.host.require(sessionId);
+    s.meta.locked = locked;
+    this.host.persistMetas();
+    this.host.forward(sessionId, { type: 'session.meta', patch: { locked } });
+  }
+
+  setCronRail(sessionId: string, rail: CronRailState): void {
+    const s = this.host.require(sessionId);
+    s.meta.cronRail = rail;
+    this.host.persistMetas();
+    this.host.forward(sessionId, { type: 'session.meta', patch: { cronRail: rail } });
+  }
+
+  resolveCronRail(sessionId: string, decision: CronRailDecision): void {
+    const s = this.host.require(sessionId);
+    const rail = s.meta.cronRail;
+    if (!rail) return;
+    const next: CronRailState = { ...rail, decision, at: Date.now() };
+    s.meta.cronRail = next;
+    this.host.persistMetas();
+    this.host.forward(sessionId, { type: 'session.meta', patch: { cronRail: next } });
+  }
+
+  async close(sessionId: string): Promise<void> {
+    const inFlight = this.host.closingInFlight.get(sessionId);
+    if (inFlight) return inFlight;
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return;
+    this.host.closingSessions.add(sessionId);
+    const run = (async () => {
+      try {
+        await this.closeSession(sessionId, s);
+      } finally {
+        this.host.closingSessions.delete(sessionId);
+        this.host.closingInFlight.delete(sessionId);
+      }
+    })();
+    this.host.closingInFlight.set(sessionId, run);
+    return run;
+  }
+
+  private async closeSession(sessionId: string, s: LiveSession): Promise<void> {
+    this.host.checkpointInFlightUsage(sessionId, s.adapter);
+    s.closedByUser = true;
+    s.runtimeGen = (s.runtimeGen ?? 0) + 1;
+    this.host.markRetiredEpoch(s);
+    this.host.bumpAdapterEpoch(s);
+    this.host.clearPendingSteerEcho(sessionId);
+    this.host.cancelTurnRetry(sessionId, 'closed', false);
+    this.host.abortPendingDispatches(sessionId);
+    this.host.clearSubagentTranscriptCache(sessionId);
+    this.host.recoveredChangeSessions.delete(sessionId);
+    const hadAdapter = !!s.adapter;
+    const adapter = s.adapter;
+    this.host.flushBackgroundUsage(sessionId);
+    s.adapter = undefined;
+    await adapter?.dispose().catch(() => undefined);
+    this.host.forgetSessionRuntimeStateOnClose(sessionId);
+    void this.host.getBrowserTools()?.releaseSession?.(sessionId)?.catch(() => undefined);
+    void this.host.getComputerTools()?.releaseSession?.(sessionId)?.catch(() => undefined);
+    try {
+      rmSync(join(app.getPath('userData'), 'claude-mcp', `claude-mcp-${sessionId}.json`), {
+        force: true,
+      });
+    } catch {
+      /* ignore */
+    }
+    s.meta.status = 'closed';
+    s.bgTasks?.reset();
+    s.bgTasks?.dispose();
+    s.bgTasks = undefined;
+    if (s.bgAlive > 0 || s.bgPending > 0) {
+      s.bgAlive = 0;
+      s.bgPending = 0;
+      this.host.forward(sessionId, { type: 'background.status', change: 'reset', alive: 0, pending: 0 });
+    }
+    await this.host.messageStore.evict(sessionId).catch(() => undefined);
+    this.host.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
+    this.host.onSessionClosed(sessionId);
+    this.host.pruneSubagentApplyPending(sessionId);
+    log.info('session', 'session closed', {
+      sessionId,
+      engine: s.meta.engine,
+      engineWasRunning: hadAdapter,
+    });
+    this.host.persistMetas();
+  }
+
+  async delete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void> {
+    if (!this.host.sessions.has(sessionId)) return;
+    const deletedMeta = this.host.sessions.get(sessionId)!.meta;
+    const wt = deletedMeta.worktree;
+    const wtLastRef =
+      !!wt &&
+      ![...this.host.sessions.values()].some(
+        (x) => x.meta.id !== sessionId && sharesWorktree(x.meta.worktree, wt),
+      );
+    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat) {
+      const pre = await worktreeService.precheckDelete(wt);
+      if (pre.dirty) {
+        throw new WorktreeError(
+          'CONFIRM_REQUIRED',
+          `${pre.entries.reduce((n, e) => n + e.dirtyFiles.length, 0)} dirty file(s)`,
+        );
+      }
+    }
+    const engine = deletedMeta.engine;
+    const modelId = deletedMeta.modelId;
+    await this.close(sessionId);
+    this.host.sessions.delete(sessionId);
+    this.host.onSessionDeletedState(sessionId, deletedMeta);
+    const deletedCwd = deletedMeta.cwd;
+    if (deletedCwd && ![...this.host.sessions.values()].some((x) => x.meta.cwd === deletedCwd)) {
+      void this.host.changes.destroyRoot(deletedCwd).catch(() => undefined);
+    }
+    this.host.persistMetas();
+    const rows = this.host.usageRows(sessionId, modelId, engine, deletedMeta.createdAt);
+    this.host.dropUsageRowCacheEntry(sessionId);
+    this.host.dropSearchIndex(sessionId);
+    if (rows.length > 0) {
+      await this.host.usageLedger.append(sessionId, engine, rows);
+      await this.host.usageCheckpointLedger.removeTurns(
+        sessionId,
+        rows.map((r) => r.turnId).filter((t): t is number => t !== undefined),
+      );
+    }
+    await this.host.messageStore.delete(sessionId);
+    if (wt && wtLastRef) {
+      await worktreeService.cleanup(wt).catch((err) => {
+        log.warn(
+          'worktree',
+          'worktree cleanup failed',
+          { sessionId, branch: wt.branch },
+          err instanceof Error ? err : undefined,
+        );
+      });
+    }
+    log.info('session', 'session deleted', { sessionId, engine });
+  }
+
+  async changesDigest(sessionId: string): Promise<string> {
+    await (this.host.scanSettle.get(sessionId) ?? Promise.resolve()).catch(() => {});
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return '';
+    const { entries, widened } = await this.host.changes.auditList(sessionId, s.meta.cwd);
+    if (!entries.length) return '';
+    const body = entries
+      .map(
+        (c) =>
+          `${c.status === 'accepted' ? '✓' : c.status === 'added' ? 'A' : c.status === 'deleted' ? 'D' : 'M'} ${c.path} (+${c.adds}/-${c.dels})${c.status === 'accepted' ? ' [已接受]' : ''}`,
+      )
+      .join('\n');
+    if (!widened) return body;
+    return `${body}\n\n${L(
+      `（注：以上清单中有 ${widened} 项是按「本会话各回合写窗口内的全部变化」补入的，归属存疑，可能属于并行会话的写入；请对照最终方案核实归属，勿据此直接判「越权写入」）`,
+      `(Note: ${widened} entr${widened === 1 ? 'y' : 'ies'} in the list above ${widened === 1 ? 'was' : 'were'} added from all write windows of this session's turns; ${widened === 1 ? 'its attribution is' : 'their attributions are'} uncertain and may belong to parallel sessions. Verify ownership against the final plan rather than judging "unauthorized writes" from this digest alone.)`,
+    )}`;
+  }
+}

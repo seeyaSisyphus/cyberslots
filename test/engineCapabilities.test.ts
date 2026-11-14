@@ -35,7 +35,7 @@ import {
   type CapabilityFaceId,
   type CapabilitySnapshotBits,
 } from '@shared/engineCapabilities';
-import type { EngineAdapter } from '../../src/main/engine/EngineAdapter';
+import type { FacetedEngineAdapter } from '../../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
 
 import { buildStubAdapters } from './stubAdapters';
@@ -70,7 +70,7 @@ const ENGINES = Object.keys(ENGINE_CAPABILITIES) as CapabilityEngine[];
  * TS2741 类型错误，但 **`test/` 不在任何 tsconfig 的 include 里**（vitest 不做
  * 类型检查）→ 编译器永远不报。2026-10-04 塔接入时实测踩中（`tower` 位漏加，
  * 对账对该位空转）。 */
-function legacySnapshot(adapter: EngineAdapter): CapabilitySnapshotBits {
+function legacySnapshot(adapter: FacetedEngineAdapter): CapabilitySnapshotBits {
   return {
     goal: !!adapter.setGoal,
     steer: !!adapter.steer,

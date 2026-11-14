@@ -39,9 +39,10 @@ import {
 } from 'lucide-react';
 
 import type { FsNode, SlashItem } from '@shared/ipc';
-import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type CodexCatalogModel, type GoalControlAction, type McpToolSupport, type OmpModelEntry, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type CodexCatalogModel, type EngineId, type GoalControlAction, type McpToolSupport, type OmpModelEntry, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
-import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
+import { engineDefaultsToGoalSupported, engineGoalBlockedIsTerminal, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
+import { engineUsesCatalogProvider, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -293,7 +294,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   //（主进程侧 adapter 可选方法推送；kimi 只有 KAP 通道有 goal，ACP 降级会话
   //  没有）；未启动过时按 codex 兜底。
   // 注：goal 面 native 集以 engineCapabilities.ts 为准；未启动会话按 codex 兜底。
-  const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
+  const goalCapable = meta?.capabilities?.goal ?? engineDefaultsToGoalSupported(meta?.engine);
   // 中途替换能力（codex 线程级元数据与回合正交）：busy 时 goal 提交直发替换
   // 原 goal 继续任务，不入 FIFO 队列；不支持的引擎 busy 提交仍排队、GoalBar
   //  编辑按钮 busy 时隐藏。未启动过时按引擎能力表兜底（goalLiveEdit native 仅 codex）。
@@ -1266,7 +1267,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
           {/* oh-my-pi 魔法关键词提示 — 正文里的 ultrathink/orchestrate/workflowz
               会静默触发特殊行为（深度思考/并行编排），此处提醒不拦截。 */}
-          {(meta?.engine === 'omp') && MAGIC_KEYWORD_RE.test(text) && (
+          {engineSupportsMagicKeywords(meta?.engine) && MAGIC_KEYWORD_RE.test(text) && (
             <div className="mx-3 mb-1 rounded-md bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-600 dark:text-amber-400">
               {t('ompMagicHint')}
             </div>
@@ -2433,7 +2434,7 @@ export function ModelPicker({
   };
 
   const claudeSubagentOptions: string[] =
-    meta?.engine === 'claude'
+    subagentCapability(meta?.engine)?.usesStaticModelSlots
       ? [
           ...(uiModels?.available?.length
             ? CLAUDE_SUBAGENT_MODEL_SLUGS.filter((m) => uiModels.available.includes(m))
@@ -2474,7 +2475,7 @@ export function ModelPicker({
       } else if (piCatalogEngine) {
         group = pEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
         groupLabel = group ? modelProviderLabel(group) : '';
-      } else if (meta?.engine === 'kimi') {
+      } else if (engineUsesCatalogProvider(meta?.engine)) {
         // kimi 的 provider 只认引擎目录的权威字段（slug 可能含空格/斜杠，不能拆）。
         group = uiModels?.catalog?.find((m) => m.model === slug)?.provider ?? '';
         groupLabel = group ? modelProviderLabel(group) : '';
@@ -2913,7 +2914,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     if (align === 'left') s.left = r.left; else s.right = Math.max(8, window.innerWidth - r.right);
     return s;
   };
-  const isOpencode = meta?.engine === 'opencode';
   // omp 分支覆盖模型清单、off/auto+thinking[] 档位与 ompCatalog 懒加载
   //（ModelPicker / EffortPicker 共用）。
   const isOmp = meta?.engine === 'omp';
@@ -2925,12 +2925,12 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   }, [isOmp, loadOmpCatalog]);
   const isKimi = meta?.engine === 'kimi';
   const isClaude = meta?.engine === 'claude';
-  const isDsh = meta?.engine === 'dsh';
+  const needsDshCatalogForEffort = engineUsesDshCatalog(meta?.engine);
   // dsh：思考档值域 = session/modelCatalog 目录 reasoning.efforts；目录是懒加载的，
   // 启动预拉未完成的窗口期挂载即补拉（in-flight 去重 + 主进程按代次缓存）。
   useEffect(() => {
-    if (isDsh) void loadDshCatalog();
-  }, [isDsh, loadDshCatalog]);
+    if (needsDshCatalogForEffort) void loadDshCatalog();
+  }, [needsDshCatalogForEffort, loadDshCatalog]);
   // claude：思考档 = /effort 斜杠命令；未显选时展示 max 并显式下发。
   // 注：isClaude 分支在下方实体解析后（需 activeModel/open 已就绪）统一处理。
   // 档位列表优先取 catalog 里当前模型声明的档位。
@@ -2964,16 +2964,17 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     effortNotified.current = true;
     if (effectBusy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
   };
+  const labelForEffort = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
+  const makeEffortSelect = (list: readonly string[], currentVal: string) => (i: number): void => {
+    const value = list[Math.max(0, Math.min(list.length - 1, i))]!;
+    notifyEffortIfBusy(value !== currentVal);
+    useChatStore.getState().setSessionEffort(sessionId, value);
+  };
 
   if (isKimi) {
     if (!resolved) return null;
     const { value: kEffort, options: kEfforts, index: kIdx } = resolved;
-    const kLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
-    const kSelect = (i: number): void => {
-      const value = kEfforts[Math.max(0, Math.min(kEfforts.length - 1, i))]!;
-      notifyEffortIfBusy(value !== kEffort);
-      useChatStore.getState().setSessionEffort(sessionId, value);
-    };
+    const kSelect = makeEffortSelect(kEfforts, kEffort);
     return (
       <div className="relative">
         <>
@@ -2985,7 +2986,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             }}
             className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span>{kLabel(kEffort)}</span>
+            <span>{labelForEffort(kEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -2993,13 +2994,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{kLabel(kEffort)}</span>
+                <span className="text-ui font-medium text-ink">{labelForEffort(kEffort)}</span>
               </div>
               <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} value={kEffort} />
               {kEfforts.length > 1 && (
                 <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                   {kEfforts.map((e) => (
-                    <span key={e}>{kLabel(e)}</span>
+                    <span key={e}>{labelForEffort(e)}</span>
                   ))}
                 </div>
               )}
@@ -3028,12 +3029,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     }
     if (!resolved) return null;
     const { value: ompEffort, options: ompEfforts, index: ompIdx } = resolved;
-    const ompLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
-    const ompSelect = (i: number): void => {
-      const value = ompEfforts[Math.max(0, Math.min(ompEfforts.length - 1, i))]!;
-      notifyEffortIfBusy(value !== ompEffort);
-      useChatStore.getState().setSessionEffort(sessionId, value);
-    };
+    const ompSelect = makeEffortSelect(ompEfforts, ompEffort);
     return (
       <div className="relative">
         <>
@@ -3042,7 +3038,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span>{ompLabel(ompEffort)}</span>
+            <span>{labelForEffort(ompEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -3050,13 +3046,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{ompLabel(ompEffort)}</span>
+                <span className="text-ui font-medium text-ink">{labelForEffort(ompEffort)}</span>
               </div>
               <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} value={ompEffort} />
               {ompEfforts.length > 1 && (
                 <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                   {ompEfforts.map((e) => (
-                    <span key={e}>{ompLabel(e)}</span>
+                    <span key={e}>{labelForEffort(e)}</span>
                   ))}
                 </div>
               )}
@@ -3071,12 +3067,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   if (isClaude) {
     if (!resolved) return null;
     const { value: cEffort, options: CLAUDE_EFFORTS, index: cIdx } = resolved;
-    const cLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
-    const cSelect = (i: number): void => {
-      const value = CLAUDE_EFFORTS[Math.max(0, Math.min(CLAUDE_EFFORTS.length - 1, i))]!;
-      notifyEffortIfBusy(value !== cEffort);
-      useChatStore.getState().setSessionEffort(sessionId, value);
-    };
+    const cSelect = makeEffortSelect(CLAUDE_EFFORTS, cEffort);
     return (
       <div className="relative">
         <>
@@ -3085,7 +3076,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span>{cLabel(cEffort)}</span>
+            <span>{labelForEffort(cEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -3093,13 +3084,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{cLabel(cEffort)}</span>
+                <span className="text-ui font-medium text-ink">{labelForEffort(cEffort)}</span>
               </div>
               <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} value={cEffort} />
               {CLAUDE_EFFORTS.length > 1 && (
                 <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                   {CLAUDE_EFFORTS.map((e) => (
-                    <span key={e}>{cLabel(e)}</span>
+                    <span key={e}>{labelForEffort(e)}</span>
                   ))}
                 </div>
               )}
@@ -3113,16 +3104,11 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   // 思考深度控件（resolved 为 undefined）。
   if (!resolved) return null;
   const { value: effort, options: efforts, index: idx, explicit } = resolved;
-  const label = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
   // opencode 目录无默认档字段且未显选时，展示「跟随默认」而非具体档 —
   // 发送侧 explicit=false 不下发，避免把预览档强加给服务端。
   const showFollowDefault = !explicit;
 
-  const select = (i: number): void => {
-    const value = efforts[Math.max(0, Math.min(efforts.length - 1, i))]!;
-    notifyEffortIfBusy(value !== effort);
-    useChatStore.getState().setSessionEffort(sessionId, value);
-  };
+  const select = makeEffortSelect(efforts, effort);
 
   return (
     <div className="relative">
@@ -3136,7 +3122,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           }}
           className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
-          <span>{showFollowDefault ? t('effortFollowDefault') : label(effort)}</span>
+          <span>{showFollowDefault ? t('effortFollowDefault') : labelForEffort(effort)}</span>
         </button>
       </>
       {menuOpen && (
@@ -3144,13 +3130,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
           <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{showFollowDefault ? t('effortFollowDefault') : label(effort)}</span>
+                <span className="text-ui font-medium text-ink">{showFollowDefault ? t('effortFollowDefault') : labelForEffort(effort)}</span>
             </div>
             <EffortSlider index={idx} count={efforts.length} onSelect={select} value={effort} />
             {efforts.length > 1 && (
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                 {efforts.map((e) => (
-                  <span key={e}>{label(e)}</span>
+                  <span key={e}>{labelForEffort(e)}</span>
                 ))}
               </div>
             )}
@@ -3537,7 +3523,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   // 不会真正重启引擎 —— 这种情况下 resume 按钮是误导，只保留 edit/delete。
   // 其它引擎的 blocked/usageLimited/budgetLimited 仍可能通过 resume 恢复
   // （如充值/重新登录后 relaunch），沿用原控制面。
-  const claudeBlockedTerminal = meta?.engine === 'claude' && goal.status === 'blocked';
+  const claudeBlockedTerminal = engineGoalBlockedIsTerminal(meta?.engine) && goal.status === 'blocked';
   // 中途替换能力（与 Composer 底栏同口径：能力快照优先、未启动按引擎能力表兜底）。
   const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta?.engine);
   const terminalGoal = claudeBlockedTerminal;

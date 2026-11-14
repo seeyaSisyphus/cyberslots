@@ -2010,6 +2010,83 @@ export function engineSupportsGoalLiveEdit(engine: string | undefined): boolean 
   return capabilityOf(engine, 'goalLiveEdit')?.state === 'native';
 }
 
+const UNSTARTED_GOAL_SUPPORTED: Record<EngineId, boolean> = {
+  codex: true,
+  kimi: false,
+  opencode: false,
+  omp: false,
+  claude: false,
+  dsh: false,
+  pi: false,
+  antigravity: false,
+  qoder: false,
+};
+
+/** 未启动会话（尚无能力快照）是否默认支持 Goal（仅 codex 无条件支持；kimi 视通道而定）。 */
+export function engineDefaultsToGoalSupported(engine: string | undefined): boolean {
+  return Boolean(
+    engine && Object.hasOwn(UNSTARTED_GOAL_SUPPORTED, engine) && UNSTARTED_GOAL_SUPPORTED[engine as EngineId],
+  );
+}
+
+const GOAL_BLOCKED_IS_TERMINAL: Record<EngineId, boolean> = {
+  claude: true,
+  codex: false,
+  kimi: false,
+  opencode: false,
+  dsh: false,
+  omp: false,
+  pi: false,
+  antigravity: false,
+  qoder: false,
+};
+
+/** blocked 态 Goal 是否属不可恢复终态（仅 Claude Stop hook 结构性失效无法经 resume 重启）。 */
+export function engineGoalBlockedIsTerminal(engine: string | undefined): boolean {
+  return Boolean(
+    engine && Object.hasOwn(GOAL_BLOCKED_IS_TERMINAL, engine) && GOAL_BLOCKED_IS_TERMINAL[engine as EngineId],
+  );
+}
+
+const MAGIC_KEYWORD_ENGINES: Record<EngineId, boolean> = {
+  omp: true,
+  codex: false,
+  kimi: false,
+  opencode: false,
+  claude: false,
+  dsh: false,
+  pi: false,
+  antigravity: false,
+  qoder: false,
+};
+
+/** 正文魔法关键词（ultrathink/orchestrate/workflowz）提示开关（仅 omp 生效）。 */
+export function engineSupportsMagicKeywords(engine: string | undefined): boolean {
+  return Boolean(
+    engine && Object.hasOwn(MAGIC_KEYWORD_ENGINES, engine) && MAGIC_KEYWORD_ENGINES[engine as EngineId],
+  );
+}
+
+const ENGINE_HIDES_APPROX_TOKENS: Record<EngineId, boolean> = {
+  kimi: true,
+  codex: false,
+  opencode: false,
+  omp: false,
+  claude: false,
+  dsh: false,
+  pi: false,
+  antigravity: false,
+  qoder: false,
+};
+
+/** 回合用量卡片是否展示 token 数（kimi ACP 降级会话的 approx 字符估算只留用时，不误导显示 token）。 */
+export function shouldShowTurnTokens(engine: string | undefined, approx?: boolean): boolean {
+  if (!approx) return true;
+  return !(
+    engine && Object.hasOwn(ENGINE_HIDES_APPROX_TOKENS, engine) && ENGINE_HIDES_APPROX_TOKENS[engine as EngineId]
+  );
+}
+
 /**
  * 面 → `EngineAdapter` 上的实现标识（**adapter-method** 接缝才有）。
  * 快照投影用它做「实例实况 ⊆ 声明」的向下修正：方法缺失 → 该位必为 false。

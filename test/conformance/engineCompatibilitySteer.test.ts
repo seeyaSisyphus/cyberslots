@@ -61,7 +61,7 @@ import {
   type DshRpcCall,
 } from '../../src/main/engine/dsh/protocol';
 import { initLogger } from '../../src/main/log/logger';
-import type { EngineAdapter } from '../../src/main/engine/EngineAdapter';
+import type { FacetedEngineAdapter } from '../../src/main/engine/EngineAdapter';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
@@ -1444,7 +1444,7 @@ describe('pi steer 生命周期（公开管线，诚实降级）', () => {
       expect(await driver.steer('插一句话', undefined, 'pi-steer-1')).toBe(true);
       expect(driver.channel.last('steer')).toMatchObject({ type: 'steer', message: '插一句话' });
       // Pi 1.4.0 不回声 per-message id：能力面 steerAck=emulated，适配器不产确认事件。
-      const publicAdapter: EngineAdapter = driver.adapter;
+      const publicAdapter: FacetedEngineAdapter = driver.adapter;
       expect(publicAdapter.steerConfirmable).toBeUndefined();
       expect(eventsOf(driver.events, 'steer.confirmed')).toEqual([]);
 
@@ -1534,7 +1534,7 @@ describe('antigravity steer 生命周期（真实 ACP 子进程 → 公开管线
           { type: 'resource_link', uri: pathToFileURL(blobPath).href, name: basename(blobPath) },
         ]);
 
-        const publicAdapter: EngineAdapter = harness.adapter;
+        const publicAdapter: FacetedEngineAdapter = harness.adapter;
         expect(publicAdapter.steerConfirmable).toBeUndefined();
         expect(eventsOf(driver.events, 'steer.confirmed')).toEqual([]);
 
@@ -1561,7 +1561,7 @@ describe('antigravity steer 生命周期（真实 ACP 子进程 → 公开管线
 describe('qoder steer 负锚点', () => {
   it('能力面 unsupported，适配器没有 steer/cancelSteer（公开接口不存在）', async () => {
     const driver = new QoderTestDriver({ cwd });
-    const publicAdapter: EngineAdapter = driver.adapter;
+    const publicAdapter: FacetedEngineAdapter = driver.adapter;
     expect(capabilityOf('qoder', 'steer')).toMatchObject({ state: 'unsupported' });
     expect(capabilityOf('qoder', 'steerCancel')).toMatchObject({ state: 'unsupported' });
     expect(publicAdapter.steer).toBeUndefined();

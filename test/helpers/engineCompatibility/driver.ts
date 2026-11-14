@@ -25,7 +25,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 
-import type { EngineAdapter, EngineEventSink } from '../../../src/main/engine/EngineAdapter';
+import type { EngineEventSink, FacetedEngineAdapter } from '../../../src/main/engine/EngineAdapter';
 import { ChangeTracker } from '../../../src/main/engine/changeTracker';
 import { trackToolUpsertAttribution } from '../../../src/main/engine/fileMutationRisk';
 import { toRemoteMessages } from '../../../src/main/remote/settingsProjection';
@@ -64,7 +64,7 @@ export function createEngineEventSource(): EngineEventSource {
 }
 
 export interface EngineTestDriverOptions {
-  adapter: EngineAdapter;
+  adapter: FacetedEngineAdapter;
   engine: EngineId;
   sessionId: string;
   cwd: string;

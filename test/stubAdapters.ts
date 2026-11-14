@@ -19,7 +19,7 @@ import { OpencodeAdapter } from '../src/main/engine/opencode/OpencodeAdapter';
 import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
 import { QoderAdapter } from '../src/main/engine/qoder/QoderAdapter';
 import { AntigravityAdapter } from '../src/main/engine/antigravity/AntigravityAdapter';
-import type { EngineAdapter } from '../src/main/engine/EngineAdapter';
+import type { FacetedEngineAdapter } from '../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
 
 /**
@@ -29,7 +29,7 @@ import type { EngineId } from '@shared/types';
  *
  * 键集 = `EngineId`（全量 `Record`：新增引擎漏填即编译报错）。
  */
-export function buildStubAdapters(): Record<EngineId, () => EngineAdapter> {
+export function buildStubAdapters(): Record<EngineId, () => FacetedEngineAdapter> {
   return {
     kimi: () => new KimiKapAdapter({ host: {} as never, cwd: '.' }, () => undefined),
     codex: () => new CodexAdapter({ cwd: '.' }, () => undefined),

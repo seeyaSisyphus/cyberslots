@@ -1,0 +1,985 @@
+import { randomUUID } from 'node:crypto';
+
+import type {
+  EngineEvent,
+  EngineId,
+  EngineSwitchFit,
+  EngineSwitchHandover,
+  EngineSwitchOptions,
+  EngineSwitchPlan,
+  PermissionMode,
+  SessionMeta,
+  SessionWorktree,
+  UnifiedMessage,
+} from '@shared/types';
+import { ENGINE_LABELS, planModeSupported } from '@shared/types';
+import {
+  formatEngineSwitchDetail,
+  formatEngineSwitchTitle,
+  fullHandoverBlocked,
+  useNativeHandover,
+  type EngineSwitchDividerMode,
+} from '@shared/engineSwitch';
+import { inheritPermissionMode, normalizePermissionMode } from '@shared/permissionModes';
+import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import type { SettingsStore } from '../../config/settings';
+import { isSameWorkspacePath } from '../../workspace/workspacePaths';
+import { worktreeService } from '../../worktree/WorktreeService';
+import type { FacetedEngineAdapter } from '../EngineAdapter';
+import { ENGINE_REGISTRY } from '../engineRegistry';
+import { codecFor, type NativeCodec, type NativeCodecStats } from '../codec';
+import {
+  planSwitchMeasurement,
+  prepareFileLevelFork,
+  resolveCompactedHistory,
+  serializeHandoverHistory,
+} from '../compactionHistory';
+import { prepareHandoverDocuments } from '../handoverDocuments';
+import { recoverInterruptedMessages } from '../historyRecovery';
+import {
+  estimateNativeTranscriptTokens,
+} from '../compactionHistory';
+import {
+  dropTailUser,
+  estimateSeedTokens,
+  handoverSeedBudget,
+  replaySeedBudget,
+  serializeHistoryWithStats,
+  type SeedStats,
+  textSeedFits,
+} from '../historySeed';
+import type { MessageStore } from '../messageStore';
+import { resolveModelContextWindow } from '../modelContextWindow';
+import type { DshCatalogService } from '../dsh/DshCatalog';
+import type { OpencodeServerHost } from '../opencode/OpencodeServerHost';
+import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
+import {
+  buildUnexpectedSeedDowngradeNote,
+  formatNativeStatsSummary,
+  patchStoredSystemNote,
+  runNativeHandover,
+  runPendingNativeHandover,
+  runPrepareCwdRehome,
+  type CwdRehomeHost,
+} from '../sessionRehome';
+import type { RuntimeSnap } from './sessionEventRouter';
+import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
+import { prepareRaceHandover, raceSeedWithInitial } from './raceHandover';
+import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
+
+export interface SwitchHost {
+  readonly sessions: Map<string, LiveSession>;
+  readonly settings: SettingsStore;
+  readonly messageStore: MessageStore;
+  readonly opencodeHost: OpencodeServerHost;
+  readonly dshCatalog: DshCatalogService;
+  readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
+  readonly forkEngineInflight: Map<string, Promise<SessionMeta>>;
+  readonly compactingSessions: Set<string>;
+  readonly runtimeSnaps: Map<string, RuntimeSnap>;
+  readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
+  readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
+  readonly seedInflight: Map<string, Promise<unknown>>;
+  require: (sessionId: string) => LiveSession;
+  hasPendingWork: (sessionId: string, ignoreIdleAdapter?: boolean, ignoreStarting?: boolean) => boolean;
+  ensureRuntime: (s: LiveSession) => Promise<void>;
+  usageSnapshotFor: (sessionId: string) => { used: number; size: number } | undefined;
+  persistMetas: () => void;
+  getMessages: (sessionId: string) => UnifiedMessage[];
+  saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
+  deliverSessionSystemNote: (sessionId: string, note: UnifiedMessage) => void;
+  appendSystemNote: (sessionId: string, note: UnifiedMessage) => Promise<void>;
+  applySidechatDefaults: (meta: SessionMeta) => Promise<SessionMeta>;
+  close: (sessionId: string) => Promise<void>;
+  forward: (sessionId: string, event: EngineEvent) => void;
+  forwardPatchedMessage: (sessionId: string, message: UnifiedMessage, afterId: string | null) => void;
+  documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
+}
+
+/** 分叉、切引擎预检与原生/文本历史交接、种子生成/升级与 cwd rehome 协调器。 */
+export class SessionSwitchCoordinator {
+  constructor(private readonly host: SwitchHost) {}
+
+  handoverHistorySnapshot(
+    sessionId: string,
+    fallbackModel: string,
+  ): { raw: UnifiedMessage[]; recovered: UnifiedMessage[] } {
+    const raw = freezeTurnModelSnapshots(this.host.getMessages(sessionId), fallbackModel);
+    return { raw, recovered: recoverInterruptedMessages(raw, { mode: 'handover' }) };
+  }
+
+  handoverSourceBusy(sessionId: string): boolean {
+    return this.host.hasPendingWork(sessionId, true, true) || this.host.compactingSessions.has(sessionId);
+  }
+
+  async appendBusyHandoverNote(branchSessionId: string, worktreeForked: boolean): Promise<void> {
+    const text = worktreeForked
+      ? L(
+          '源会话在派生期间有任务执行：分支保留复制时的消息内容，并按崩溃重启语义收口进行中状态；代码按复制时现状携带，可能包含进行中的改动，消息与文件不是原子快照；后续进展请查看源会话。',
+          'The source session had work running while this branch was derived: this branch keeps the messages as copied and settles in-progress states as a crash recovery would; code is carried as it was at copy time and may include in-flight edits, so messages and files are not an atomic snapshot. Follow the source session for further progress.',
+        )
+      : L(
+          '源会话在派生期间有任务执行：分支保留复制时的消息内容，并按崩溃重启语义收口进行中状态；后续进展请查看源会话。',
+          'The source session had work running while this branch was derived: this branch keeps the messages as copied and settles in-progress states as a crash recovery would. Follow the source session for further progress.',
+        );
+    await this.host.appendSystemNote(branchSessionId, {
+      kind: 'system',
+      id: randomUUID(),
+      turnId: -1,
+      text,
+      createdAt: Date.now(),
+    });
+  }
+
+  async prepareRaceContextHandover(
+    snapshot: RaceContextSnapshot,
+    engine: EngineId,
+    modelId: string,
+    cwd: string,
+    agentPreset?: string,
+  ): Promise<RaceSessionHandover> {
+    const prepared = await prepareHandoverDocuments(snapshot.messages, new Set());
+    const preparedSnapshot = prepared.messages === snapshot.messages
+      ? snapshot
+      : { ...snapshot, messages: prepared.messages };
+    const plan = await prepareRaceHandover(preparedSnapshot, engine, modelId, cwd, agentPreset, {
+      resolveWindow: (target, model) => this.forkWindowFor(target, model),
+      encodeNative: (codec, dir, model, history, preset) => this.nativeHandover(codec, dir, model, history, preset),
+    });
+    return plan.messages === snapshot.messages ? plan : { ...plan, messages: snapshot.messages };
+  }
+
+  async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
+    const src = this.host.require(sessionId);
+    const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
+    if (!sourceBusyAtEntry) await this.host.ensureRuntime(src);
+    const id = randomUUID();
+    const { raw: rawHistory, recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
+    const historyRecovered = history !== rawHistory;
+
+    let forkedWorktree: SessionWorktree | undefined;
+    let forkedWarnings: string[] = [];
+    let cwd = src.meta.cwd;
+    let workspaceRoots = src.meta.workspaceRoots;
+    if (src.meta.worktree) {
+      const fk = await worktreeService.forkFrom(src.meta.worktree, src.meta.engine);
+      forkedWorktree = fk.worktree;
+      forkedWarnings = fk.warnings;
+      await worktreeService.markOwnership(forkedWorktree, { sessionId: id, engine: src.meta.engine }).catch((err) => {
+        log.warn('worktree', 'ownership mark failed on fork', { sessionId: id }, err instanceof Error ? err : undefined);
+      });
+      const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
+      cwd = translate(cwd);
+      workspaceRoots = workspaceRoots?.map(translate);
+    }
+
+    const sourceBusy = sourceBusyAtEntry || this.handoverSourceBusy(sessionId);
+    const seedOnly = sourceBusy || historyRecovered;
+    const fileFork = seedOnly ? undefined : prepareFileLevelFork(src.meta, cwd, this.host.usageSnapshotFor(sessionId));
+    const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
+    const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
+    const preferLazyFork = cwdChanged && CWD_BOUND_SESSION_ENGINES.has(src.meta.engine);
+    const native =
+      !seedOnly && !fileFork?.parentOverflowing && !hasFileFork && !preferLazyFork && src.adapter?.fork
+        ? await src.adapter.fork()
+        : null;
+    const lazyFork =
+      !seedOnly && !fileFork?.parentOverflowing && !hasFileFork && !native && src.adapter?.forkSource
+        ? await src.adapter.forkSource()
+        : null;
+    const useSeed = !(native || hasFileFork || lazyFork);
+    const effectiveHistory = useSeed
+      ? (await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta)).messages
+      : history;
+    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : undefined;
+    const forkBudget = useSeed ? handoverSeedBudget(forkWindow, src.meta.engine) : 0;
+    const forkSeedHistory = useSeed
+      ? (await prepareHandoverDocuments(effectiveHistory, new Set())).messages
+      : effectiveHistory;
+    const forkSeed = useSeed ? serializeHandoverHistory(forkSeedHistory, forkBudget) : undefined;
+    const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
+      | { id: string; text: string }
+      | undefined;
+
+    const meta: SessionMeta = {
+      id,
+      engine: src.meta.engine,
+      antigravityAccountSlot: src.meta.antigravityAccountSlot,
+      cwd,
+      chatMode: src.meta.chatMode,
+      workspaceId: src.meta.workspaceId,
+      workspaceRoots,
+      worktree: forkedWorktree ?? src.meta.worktree,
+      modelId: src.meta.modelId,
+      effort: src.meta.effort,
+      agentPreset: src.meta.agentPreset,
+      subagentOverrides: src.meta.subagentOverrides,
+      permissionMode: normalizePermissionMode(src.meta.engine, src.meta.permissionMode),
+      planMode: planModeSupported(src.meta.engine, src.meta.agentPreset) ? src.meta.planMode : false,
+      engineSessionId: fileFork?.engineSessionId ?? native?.engineSessionId,
+      forkPendingFromId: fileFork?.forkPendingFromId ?? lazyFork?.threadId,
+      forkPendingLastTurnId: lazyFork?.lastTurnId,
+      title: `⑂ ${this.inheritedBranchTitle(src.meta)}`,
+      parentId: src.meta.id,
+      sidechat: opts?.sidechat || undefined,
+      chained: undefined,
+      contextSeed: forkSeed?.text,
+      ...(forkSeed?.text ? { contextSeedIsHandover: true, branchSeedTokens: estimateSeedTokens(forkSeed.text.length) } : {}),
+      forkSeedCount: history.length,
+      forkAnchorId: forkAnchor?.id,
+      forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
+      contextWindow: src.meta.contextWindow ?? forkWindow,
+      status: 'closed',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      pinned: false,
+      locked: false,
+    };
+    this.host.sessions.set(id, {
+      meta,
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    const result = opts?.sidechat ? await this.host.applySidechatDefaults(meta) : meta;
+    this.host.persistMetas();
+    await this.host.saveMessages(id, history);
+    if (sourceBusy) await this.appendBusyHandoverNote(id, !!forkedWorktree);
+    if (forkedWarnings.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
+        createdAt: Date.now(),
+      };
+      await this.host.appendSystemNote(id, note);
+    }
+    log.info('session', 'session forked', {
+      sessionId: id,
+      parentId: src.meta.id,
+      engine: meta.engine,
+      nativeFork: !!native || !!fileFork?.ompForkFile,
+      claudeFork: fileFork?.claudeForkKind,
+      lazyFork: lazyFork ? lazyFork.threadId : false,
+      historyMessages: history.length,
+      worktreeFork: forkedWorktree?.branch,
+    });
+    return result;
+  }
+
+  async forkToEngine(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: EngineSwitchOptions,
+  ): Promise<SessionMeta> {
+    const ho = opts?.handover;
+    const hoKey = ho?.mode ?? 'full';
+    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${opts?.agentPreset ?? ''}:${hoKey}`;
+    const inflight = this.host.forkEngineInflight.get(key);
+    if (inflight) return inflight;
+    const task = this.forkToEngineInner(sessionId, engine, opts);
+    this.host.forkEngineInflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.host.forkEngineInflight.get(key) === task) this.host.forkEngineInflight.delete(key);
+    }
+  }
+
+  resolveSwitchTarget(
+    src: { meta: SessionMeta },
+    engine: SessionMeta['engine'],
+    opts?: EngineSwitchOptions,
+  ): {
+    engineChanged: boolean;
+    targetModel: string;
+    targetEffort: string | undefined;
+    targetPreset: string | undefined;
+    targetPermissionMode: PermissionMode;
+  } {
+    const engineChanged = engine !== src.meta.engine;
+    const defaults = this.host.settings.get().engineDefaults?.[engine];
+    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
+    const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
+    const targetPreset =
+      !ENGINE_REGISTRY[engine].supportsAgentPreset
+        ? undefined
+        : opts?.agentPreset ||
+          (engineChanged ? defaults?.agentPreset || undefined : src.meta.agentPreset) ||
+          undefined;
+    return {
+      engineChanged,
+      targetModel: opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId),
+      targetEffort: opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort),
+      targetPreset,
+      targetPermissionMode: inheritPermissionMode(
+        src.meta.engine,
+        src.meta.permissionMode,
+        engine,
+        this.host.settings.get().defaultPermissionMode,
+      ),
+    };
+  }
+
+  async planEngineSwitch(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: EngineSwitchOptions,
+    needProseFit = true,
+  ): Promise<EngineSwitchPlan> {
+    const src = this.host.require(sessionId);
+    const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
+    const { targetModel } = this.resolveSwitchTarget(src, engine, opts);
+    const resolvedWindow = targetModel
+      ? await resolveModelContextWindow(engine, targetModel, { opencodeHost: this.host.opencodeHost, dshCatalog: this.host.dshCatalog })
+      : undefined;
+    const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel);
+    const nativeCapable = this.nativeHandoverCapable(engine, targetModel, history);
+    const targetModelIssue = targetModel ? await this.targetModelIssueFor(engine, targetModel) : undefined;
+    const { plan, effectiveHistory } = planSwitchMeasurement({
+      srcMeta: src.meta,
+      history,
+      engine,
+      targetModel,
+      window,
+      nativeCapable,
+      targetModelIssue,
+      lookupSession: (sid) => this.host.sessions.get(sid)?.meta,
+    });
+    if (!nativeCapable && !textSeedFits(window, plan.seedChars, engine)) plan.tier = 'over';
+    return needProseFit && plan.tier === 'over'
+      ? { ...plan, ...this.keepProseFitFor(plan, effectiveHistory, engine) }
+      : plan;
+  }
+
+  knownContextWindowFor(
+    engine: SessionMeta['engine'],
+    modelId: string,
+    excludeSessionId?: string,
+  ): number | undefined {
+    if (!modelId) return undefined;
+    let best: { win: number; at: number } | undefined;
+    for (const s of this.host.sessions.values()) {
+      if (excludeSessionId && s.meta.id === excludeSessionId) continue;
+      if (s.meta.engine !== engine || s.meta.modelId !== modelId) continue;
+      const win = s.meta.contextWindow;
+      if (!win || win <= 0) continue;
+      const at = s.meta.updatedAt ?? 0;
+      if (!best || at > best.at) best = { win, at };
+    }
+    return best?.win;
+  }
+
+  nativeHandoverCapable(
+    engine: SessionMeta['engine'],
+    targetModel: string,
+    history: UnifiedMessage[],
+  ): boolean {
+    if (!history.length || !targetModel) return false;
+    const codec = codecFor(engine);
+    if (!codec) return false;
+    try {
+      return !codec.available || codec.available();
+    } catch {
+      return false;
+    }
+  }
+
+  async targetModelIssueFor(
+    engine: SessionMeta['engine'],
+    modelId: string,
+  ): Promise<EngineSwitchPlan['targetModelIssue']> {
+    if (!modelId) return undefined;
+    return ENGINE_REGISTRY[engine].checkTargetModelIssue?.(modelId, {
+      opencodeHost: this.host.opencodeHost,
+      dshCatalog: this.host.dshCatalog,
+    });
+  }
+
+  keepProseFitFor(
+    plan: EngineSwitchPlan,
+    history: UnifiedMessage[],
+    engine: SessionMeta['engine'],
+  ): { keepProseFit?: EngineSwitchFit } {
+    if (plan.tier !== 'over') return {};
+    const budget = handoverSeedBudget(plan.window, engine);
+    const fit = serializeHandoverHistory(history, budget);
+    return {
+      keepProseFit: {
+        seedChars: fit.text.length,
+        budgetChars: budget,
+        keptToolOutputs: fit.keptToolOutputs,
+        droppedToolOutputs: fit.droppedToolOutputs,
+        droppedTurns: fit.droppedTurns,
+        truncated: fit.truncated,
+        keptSubagentOutputs: fit.keptSubagentOutputs,
+      },
+    };
+  }
+
+  nativeHandover(
+    codec: NativeCodec,
+    cwd: string,
+    model: string,
+    history: UnifiedMessage[],
+    agentPreset?: string,
+  ): { engineSessionId: string; chars: number; path: string; stats: NativeCodecStats } | undefined {
+    return runNativeHandover(codec, cwd, model, history, agentPreset);
+  }
+
+  async injectPendingNativeHandover(s: LiveSession, adapter: FacetedEngineAdapter): Promise<void> {
+    await runPendingNativeHandover(
+      {
+        ...this.rehomeHost(),
+        dropPendingHandoverReceipt: (sid) => this.dropPendingHandoverReceipt(sid),
+        setCompletedHandoverReceipt: (sid, stats) => {
+          this.host.handoverReceipts.set(sid, {
+            mode: 'full',
+            turns: stats.turns,
+            droppedTurns: 0,
+            truncated: false,
+            seedChars: 0,
+            native: true,
+            nativeStats: { toolCalls: stats.toolCalls, images: stats.images, imagesSkipped: stats.imagesSkipped },
+          });
+        },
+        clearUsageSeedCache: (sid) => {
+          this.host.usageSeedCache.delete(sid);
+        },
+        forward: (sid, event) => this.host.forward(sid, event),
+        closeSession: (sid) => this.host.close(sid),
+        patchDividerDetail: (sid, detail) => this.patchDividerDetail(sid, detail),
+        documentNativeExtensions: (target) => this.host.documentPlan(target as LiveSession).nativeExtensions,
+        adapterModelDocumentExtensions: () => s.adapter?.modelDocumentExtensions?.(),
+        nativeInjectTransport: () => adapter.nativeInjectTransport?.(),
+      },
+      s,
+    );
+  }
+
+  dropPendingHandoverReceipt(sessionId: string): void {
+    this.host.handoverReceipts.delete(sessionId);
+  }
+
+  async announceSeedDowngrade(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    stats: SeedStats | undefined,
+    budget: number | undefined,
+  ): Promise<void> {
+    const built = buildUnexpectedSeedDowngradeNote(engine, stats, budget);
+    if (!built) return;
+    await this.host.appendSystemNote(sessionId, {
+      kind: 'system',
+      id: randomUUID(),
+      turnId: -1,
+      text: built.text,
+      detail: built.detail,
+      createdAt: Date.now(),
+    });
+  }
+
+  replaySeedBudgetForSync(sessionId: string): number {
+    const s = this.host.sessions.get(sessionId);
+    const window = this.host.lastUsageSnapshot.get(sessionId)?.size || s?.meta.contextWindow;
+    return Math.min(replaySeedBudget(window), handoverSeedBudget(window, s?.meta.engine));
+  }
+
+  async replaySeedBudgetFor(sessionId: string): Promise<number> {
+    const sync = this.replaySeedBudgetForSync(sessionId);
+    const s = this.host.sessions.get(sessionId);
+    if (!s || (this.host.lastUsageSnapshot.get(sessionId)?.size ?? 0) > 0 || (s.meta.contextWindow ?? 0) > 0) return sync;
+    const modelAtRequest = s.meta.modelId;
+    const size = await Promise.race([
+      resolveModelContextWindow(s.meta.engine, s.meta.modelId, {
+        opencodeHost: this.host.opencodeHost,
+        dshCatalog: this.host.dshCatalog,
+      }),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
+    ]).catch(() => undefined);
+    if (size && size > 0 && s.meta.modelId === modelAtRequest && s.meta.contextWindow !== size) {
+      s.meta.contextWindow = size;
+      this.host.persistMetas();
+    }
+    return Math.min(replaySeedBudget(size), handoverSeedBudget(size, s.meta.engine));
+  }
+
+  async forkWindowFor(engine: SessionMeta['engine'], modelId: string, persisted?: number): Promise<number | undefined> {
+    if (persisted && persisted > 0) return persisted;
+    const size = await Promise.race([
+      resolveModelContextWindow(engine, modelId, { opencodeHost: this.host.opencodeHost, dshCatalog: this.host.dshCatalog }),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
+    ]).catch(() => undefined);
+    if (!size || size <= 0) {
+      log.warn('session', 'fork window unresolved — seed budget falls back to the 40k floor', {
+        engine,
+        modelId,
+        persistedWindow: persisted ?? null,
+      });
+      return undefined;
+    }
+    return size;
+  }
+
+  async upgradeSeedWithDocuments(sessionId: string, expectedSeed: string): Promise<void> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s || s.meta.contextSeed !== expectedSeed) return;
+    const history = this.host.getMessages(sessionId);
+    const prepared = await prepareHandoverDocuments(history, new Set());
+    if (prepared.messages === history) return;
+    if (s.meta.contextSeed !== expectedSeed) return;
+    const nextSeed = serializeHandoverHistory(
+      prepared.messages,
+      this.replaySeedBudgetForSync(sessionId),
+    ).text;
+    s.meta.contextSeed = nextSeed;
+    const delta = nextSeed.length - expectedSeed.length;
+    if (s.meta.branchSeedTokens !== undefined && delta > 0) s.meta.branchSeedTokens += delta;
+    this.host.usageSeedCache.delete(sessionId);
+    this.host.persistMetas();
+    log.info('session', 'context-lost seed upgraded with document text', {
+      sessionId,
+      chars: nextSeed.length,
+    });
+  }
+
+  queueSeedDocumentUpgrade(sessionId: string, expectedSeed: string): void {
+    const prev = this.host.seedInflight.get(sessionId);
+    const task = (prev ?? Promise.resolve())
+      .then(() => this.upgradeSeedWithDocuments(sessionId, expectedSeed))
+      .catch((err) => {
+        log.warn('session', 'seed document upgrade failed', {
+          sessionId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      });
+    this.host.seedInflight.set(sessionId, task);
+    void task.finally(() => {
+      if (this.host.seedInflight.get(sessionId) === task) this.host.seedInflight.delete(sessionId);
+    });
+  }
+
+  async seedHistoryFor(
+    sessionId: string,
+    opts?: { branchSeed?: 'replace' | 'add'; replayOriginal?: boolean },
+  ): Promise<{ wrote: boolean; stats?: SeedStats; budget?: number }> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return { wrote: false };
+    const budget = await this.replaySeedBudgetFor(sessionId);
+    const effective = s.meta.raceHandoverReceipt
+      ? this.host.getMessages(sessionId)
+      : (await resolveCompactedHistory(s.meta, this.host.getMessages(sessionId), (sid) => this.host.sessions.get(sid)?.meta)).messages;
+    const scoped = opts?.replayOriginal ? dropTailUser(effective) : effective;
+    const seedHistory = (await prepareHandoverDocuments(scoped, new Set())).messages;
+    const stats = serializeHandoverHistory(seedHistory, budget);
+    const seed = stats.text;
+    const existing = opts?.replayOriginal !== undefined ? undefined : s.meta.contextSeed;
+    const raceHandover = !!s.meta.raceHandoverReceipt;
+    if (raceHandover && existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
+    if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
+    if (raceHandover) {
+      s.meta.contextSeed = raceSeedWithInitial(s.meta, seed, this.host.settings.get());
+      s.meta.contextSeedIsHandover = true;
+    } else {
+      s.meta.contextSeed = existing ? `${seed}\n\n${existing}` : seed;
+    }
+    if (s.meta.branchSeedTokens !== undefined) {
+      const actualSeedChars = s.meta.contextSeed.length;
+      s.meta.branchSeedTokens =
+        opts?.branchSeed === 'add'
+          ? s.meta.branchSeedTokens + estimateSeedTokens(actualSeedChars)
+          : estimateSeedTokens(actualSeedChars);
+      this.host.usageSeedCache.delete(sessionId);
+    }
+    if (s.meta.raceHandoverReceipt) {
+      s.meta.raceHandoverReceipt = {
+        ...s.meta.raceHandoverReceipt,
+        channel: 'text',
+        turns: Math.max(0, stats.turns - stats.droppedTurns),
+        chars: s.meta.contextSeed.length,
+        droppedTurns: stats.droppedTurns,
+        truncated: stats.truncated,
+        droppedToolOutputs: stats.droppedToolOutputs,
+        keptToolOutputs: stats.keptToolOutputs,
+        keptSubagentOutputs: stats.keptSubagentOutputs,
+        pending: true,
+      };
+      this.host.forward(sessionId, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
+    }
+    this.host.persistMetas();
+    return { wrote: true, stats, budget };
+  }
+
+  inheritedBranchTitle(meta: SessionMeta): string {
+    let title = meta.title;
+    let parentId = meta.parentId;
+    const seen = new Set<string>();
+    while ((title === '新会话' || title === 'New chat') && parentId && !seen.has(parentId)) {
+      seen.add(parentId);
+      const parent = this.host.sessions.get(parentId);
+      if (!parent) break;
+      title = parent.meta.title;
+      parentId = parent.meta.parentId;
+    }
+    return title.replace(/^[⑂⇄] /, '');
+  }
+
+  private async switchEmptySessionInPlace(
+    src: LiveSession,
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts: EngineSwitchOptions | undefined,
+    plan: EngineSwitchPlan,
+    target: ReturnType<SessionSwitchCoordinator['resolveSwitchTarget']>,
+  ): Promise<SessionMeta> {
+    if (this.handoverSourceBusy(sessionId) || this.host.getMessages(sessionId).length > 0) {
+      throw new Error(
+        L(
+          '源会话刚刚开始执行或已有新消息，本次切换已取消；请等当前回合结束后重试。',
+          'The source session just started running or received new messages; this switch was cancelled — retry after the current turn finishes.',
+        ),
+      );
+    }
+    await this.host.close(sessionId);
+    src.meta.engine = engine;
+    src.meta.engineSessionId = undefined;
+    src.meta.engineSessionCwd = undefined;
+    src.meta.towerRetainFromEngineSessionId = undefined;
+    if (target.engineChanged || opts?.modelId || opts?.effort !== undefined) {
+      src.meta.modelId = target.targetModel;
+      src.meta.effort = target.targetEffort;
+    }
+    if (target.engineChanged || opts?.agentPreset !== undefined) {
+      src.meta.agentPreset = target.targetPreset;
+      src.meta.planMode = src.meta.planMode === true && planModeSupported(engine, target.targetPreset);
+    }
+    src.meta.permissionMode = target.targetPermissionMode;
+    if (plan.window && plan.window > 0) src.meta.contextWindow = plan.window;
+    else delete src.meta.contextWindow;
+    if (target.engineChanged || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
+      this.host.runtimeSnaps.delete(src.meta.id);
+      this.host.persistMetas();
+      this.host.forward(src.meta.id, {
+        type: 'session.meta',
+        patch: {
+          engine: src.meta.engine,
+          modelId: src.meta.modelId,
+          effort: src.meta.effort,
+          permissionMode: src.meta.permissionMode,
+          planMode: src.meta.planMode,
+          agentPreset: src.meta.agentPreset,
+          contextWindow: src.meta.contextWindow,
+        },
+      });
+    } else {
+      this.host.persistMetas();
+    }
+    log.info('session', 'empty session engine switched in place', { sessionId, engine });
+    return src.meta;
+  }
+
+  private async forkToEngineInner(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: EngineSwitchOptions,
+  ): Promise<SessionMeta> {
+    const src = this.host.require(sessionId);
+    const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
+    const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
+    const switchTarget = this.resolveSwitchTarget(src, engine, opts);
+    const { engineChanged, targetModel, targetEffort, targetPreset, targetPermissionMode } = switchTarget;
+    const handover: EngineSwitchHandover = opts?.handover ?? { mode: 'full' };
+    const plan = await this.planEngineSwitch(sessionId, engine, opts, false);
+
+    if (plan.targetModelIssue === 'not-in-catalog') {
+      throw new Error(
+        L(
+          `目标模型 ${plan.targetModelId} 不在 ${ENGINE_LABELS[engine]} 的模型目录里；请先在设置中更换目标模型再切换。`,
+          `Target model ${plan.targetModelId} is not in ${ENGINE_LABELS[engine]}'s catalog; choose an available model in Settings before switching.`,
+        ),
+      );
+    }
+    if (fullHandoverBlocked(plan, handover.mode)) {
+      const targetLabel = `${ENGINE_LABELS[engine]}·${plan.targetModelId}`;
+      const fallbackBudget = handoverSeedBudget(undefined, engine).toLocaleString('en-US');
+      throw new Error(
+        plan.window
+          ? plan.nativeCapable === true
+            ? L(
+                `原生转录估算 ≈${plan.estTokens} tokens，已进入 ${targetLabel} 窗口 ≈${plan.window} tokens 的预留带（系统提示/工具定义/输出需要余量）；切过去不会出现超窗行条，请改选「正文全留」或换更大窗口的模型。`,
+                `Native transcript estimate ≈${plan.estTokens} tokens is inside the reserve band of ${targetLabel}'s ≈${plan.window}-token window (system prompt / tool definitions / output need headroom); switching would show no overflow rail — choose "keep all prose" or a larger-window model.`,
+              )
+            : L(
+                `上下文全量交接超过单次投递上限（装不下目标窗口）：历史 ${plan.turns} 轮 ≈${plan.estTokens} 字符（按 1 字符≈1 token 保守估算）。请改选「正文全留（只裁早期工具输出）」再切换。`,
+                `Full-context handover exceeds the single-message delivery limit (does not fit the target window): ${plan.turns} turns ≈${plan.estTokens} characters (conservative 1 char ≈ 1 token). Choose "keep all prose (trims early tool output)".`,
+              )
+          : L(
+              `历史过大，无法整体交接：${plan.turns} 轮 ≈${plan.estTokens} 字符（按 1 字符≈1 token 保守估算），且 ${targetLabel} 的窗口未知（引擎未上报）。请改选「正文全留（按保守 ${fallbackBudget} 字符预算）」或换窗口更大的引擎/模型后重试。`,
+              `History too large to hand over in full: ${plan.turns} turns ≈${plan.estTokens} characters (conservative 1 char ≈ 1 token), and the ${targetLabel} window is unknown (never reported). Choose "keep all prose (conservative ${fallbackBudget}-character budget)" or switch to an engine/model with a larger window.`,
+            ),
+      );
+    }
+    if (history.length === 0 && !sourceBusyAtEntry) {
+      return this.switchEmptySessionInPlace(src, sessionId, engine, opts, plan, switchTarget);
+    }
+
+    const nativeCodec = useNativeHandover(plan, { mode: handover.mode, hasHistory: history.length > 0 })
+      ? codecFor(engine)
+      : undefined;
+    const pendingInject = nativeCodec && !nativeCodec.encode ? nativeCodec.engine : undefined;
+    const handoverHistory = (
+      await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta, {
+        withDocuments: !pendingInject,
+      })
+    ).messages;
+    const id = randomUUID();
+    let forkedWorktree: SessionWorktree | undefined;
+    let forkedWarnings: string[] = [];
+    let cwd = src.meta.cwd;
+    let workspaceRoots = src.meta.workspaceRoots;
+    if (src.meta.worktree) {
+      const fk = await worktreeService.forkFrom(src.meta.worktree, engine);
+      forkedWorktree = fk.worktree;
+      forkedWarnings = fk.warnings;
+      await worktreeService.markOwnership(forkedWorktree, { sessionId: id, engine }).catch((err) => {
+        log.warn('worktree', 'ownership mark failed on engine fork', { sessionId: id }, err instanceof Error ? err : undefined);
+      });
+      const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
+      cwd = translate(cwd);
+      workspaceRoots = workspaceRoots?.map(translate);
+    }
+    const targetModelId = targetModel;
+    const preparedHandover = pendingInject
+      ? undefined
+      : await prepareHandoverDocuments(handoverHistory, new Set());
+    const handoverForEncoding = preparedHandover?.messages ?? handoverHistory;
+    const native =
+      nativeCodec?.encode
+        ? this.nativeHandover(nativeCodec, cwd, targetModelId, handoverForEncoding, targetPreset)
+        : undefined;
+    const nativeish = !!native || !!pendingInject;
+    if (handover.mode === 'full' && plan.nativeCapable && !nativeish) {
+      if (!textSeedFits(plan.window, plan.seedChars, engine)) {
+        throw new Error(
+          L(
+            '原生交接失败，且全量文本种子超过可投递上限；请改选「正文全留」后重试。',
+            'Native handover failed and the full text seed exceeds the deliverability ceiling; choose "keep all prose" and retry.',
+          ),
+        );
+      }
+    }
+    const seed = nativeish
+      ? undefined
+      : handover.mode === 'keep-prose'
+        ? serializeHandoverHistory(handoverForEncoding, handoverSeedBudget(plan.window, engine))
+        : serializeHistoryWithStats(handoverForEncoding, { budget: 'full' });
+    const seedText = seed?.text ?? '';
+    if (handover.mode === 'full' && !nativeish && !textSeedFits(plan.window, seedText.length, engine)) {
+      if (forkedWorktree) {
+        await worktreeService.cleanup(forkedWorktree).catch((err) => {
+          log.warn('worktree', 'cleanup after rejected full handover failed', { sessionId, engine }, err);
+        });
+      }
+      throw new Error(
+        L(
+          '全量交接的文本种子（含图历史 / 压缩摘要 / 文档提取正文）超过可投递上限；请改选「正文全留」后重试。',
+          'The full-context text seed (image-bearing history / compaction summary / extracted document text) exceeds the deliverability ceiling; choose "keep all prose" and retry.',
+        ),
+      );
+    }
+
+    const carriedChars = native ? native.chars : seedText.length;
+    const seedCarriedTurns = Math.max(0, (seed?.turns ?? 0) - (seed?.droppedTurns ?? 0));
+    const keptOut = seed?.keptToolOutputs ?? 0;
+    const droppedOut = seed?.droppedToolOutputs ?? 0;
+    const keptSub = seed?.keptSubagentOutputs ?? 0;
+    const handoverTokens = nativeish
+      ? estimateNativeTranscriptTokens(handoverForEncoding, engine)
+      : estimateSeedTokens(seedText.length);
+    const meta: SessionMeta = {
+      id,
+      engine,
+      antigravityAccountSlot: src.meta.antigravityAccountSlot,
+      cwd,
+      chatMode: src.meta.chatMode,
+      workspaceId: src.meta.workspaceId,
+      workspaceRoots,
+      worktree: forkedWorktree ?? src.meta.worktree,
+      engineSessionId: native?.engineSessionId,
+      title: this.inheritedBranchTitle(src.meta),
+      parentId: src.meta.id,
+      chained: true,
+      ...(seedText ? { contextSeed: seedText } : {}),
+      ...(seedText ? { contextSeedIsHandover: true } : {}),
+      ...(pendingInject ? { nativeHandoverPending: pendingInject } : {}),
+      modelId: targetModel,
+      subagentOverrides: engineChanged ? undefined : src.meta.subagentOverrides,
+      effort: targetEffort,
+      agentPreset: targetPreset,
+      permissionMode: targetPermissionMode,
+      planMode: planModeSupported(engine, targetPreset) ? src.meta.planMode : false,
+      ...(plan.window && plan.window > 0 ? { contextWindow: plan.window } : {}),
+      branchSeedTokens: handoverTokens,
+      status: 'closed',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      pinned: false,
+      locked: false,
+    };
+    this.host.sessions.set(id, {
+      meta,
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    if (pendingInject) {
+      this.host.handoverReceipts.set(id, {
+        mode: handover.mode,
+        turns: plan.turns,
+        droppedTurns: 0,
+        truncated: false,
+        seedChars: 0,
+        native: true,
+      });
+    } else {
+      this.host.handoverReceipts.set(id, {
+        mode: handover.mode,
+        turns: native ? native.stats.turns : seedCarriedTurns,
+        droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
+        truncated: native ? false : (seed?.truncated ?? false),
+        seedChars: carriedChars,
+        ...(handover.mode === 'keep-prose' && !native
+          ? { keptToolOutputs: keptOut, droppedToolOutputs: droppedOut, keptSubagentOutputs: keptSub }
+          : {}),
+        native: !!native,
+        ...(native
+          ? {
+              nativeStats: {
+                toolCalls: native.stats.toolCalls,
+                images: native.stats.images,
+                imagesSkipped: native.stats.imagesSkipped,
+              },
+            }
+          : {}),
+      });
+    }
+    this.host.persistMetas();
+
+    const actualChars = handoverTokens;
+    const capImages = nativeCodec?.capability.images ?? false;
+    const nativeSummary = native ? formatNativeStatsSummary(capImages, native.stats) : undefined;
+    const handoverMode: EngineSwitchDividerMode = native ? 'native' : pendingInject ? 'pending-inject' : handover.mode;
+    const titleZh = formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, 'zh');
+    const titleEn = formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, 'en');
+    const detailZh = formatEngineSwitchDetail({
+      mode: handoverMode,
+      lang: 'zh',
+      turns: native ? native.stats.turns : seedCarriedTurns,
+      droppedTurns: seed?.droppedTurns ?? 0,
+      chars: actualChars,
+      keptToolOutputs: keptOut,
+      droppedToolOutputs: droppedOut,
+      keptSubagents: keptSub,
+      truncated: seed?.truncated ?? false,
+      nativeDetail: nativeSummary?.zh ?? '',
+    });
+    const detailEn = formatEngineSwitchDetail({
+      mode: handoverMode,
+      lang: 'en',
+      turns: native ? native.stats.turns : seedCarriedTurns,
+      droppedTurns: seed?.droppedTurns ?? 0,
+      chars: actualChars,
+      keptToolOutputs: keptOut,
+      droppedToolOutputs: droppedOut,
+      keptSubagents: keptSub,
+      truncated: seed?.truncated ?? false,
+      nativeDetail: nativeSummary?.en ?? '',
+    });
+    const divider: UnifiedMessage = {
+      kind: 'system',
+      id: randomUUID(),
+      turnId: -1,
+      text: L(titleZh, titleEn),
+      detail: L(detailZh, detailEn),
+      createdAt: Date.now(),
+    };
+    await this.host.saveMessages(id, [...history, divider]);
+    if (sourceBusyAtEntry || this.handoverSourceBusy(sessionId)) {
+      await this.appendBusyHandoverNote(id, !!forkedWorktree);
+    }
+    if (forkedWarnings.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
+        createdAt: Date.now(),
+      };
+      await this.host.appendSystemNote(id, note);
+    }
+    log.info('session', 'session forked to engine', {
+      sessionId: id,
+      parentId: src.meta.id,
+      fromEngine: src.meta.engine,
+      toEngine: engine,
+      historyMessages: history.length,
+      handoverMode: handover.mode,
+      handoverKind: native ? 'native-transcript' : pendingInject ? 'native-pending-inject' : 'text-seed',
+      nativeCodec: nativeCodec?.engine,
+      handoverTurns: native ? native.stats.turns : pendingInject ? plan.turns : seedCarriedTurns,
+      ...(handover.mode === 'keep-prose' && !native && !pendingInject
+        ? { keptToolOutputs: keptOut, droppedToolOutputs: droppedOut, keptSubagentOutputs: keptSub }
+        : {}),
+      engineSessionId: native?.engineSessionId,
+      toolCalls: native?.stats.toolCalls,
+      images: native?.stats.images,
+      imagesSkipped: native?.stats.imagesSkipped,
+      droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
+      truncated: native ? false : (seed?.truncated ?? false),
+      carriedChars,
+      tier: plan.tier,
+    });
+    return meta;
+  }
+
+  patchDividerDetail(sessionId: string, detail: string): UnifiedMessage | undefined {
+    return patchStoredSystemNote(
+      this.host.messageStore,
+      sessionId,
+      { kind: 'last-switch-divider' },
+      { detail },
+      (next, afterId) => this.host.forwardPatchedMessage(sessionId, next, afterId),
+    );
+  }
+
+  rehomeHost(): CwdRehomeHost {
+    return {
+      getMessages: (sid) => this.host.getMessages(sid),
+      lookupSessionMeta: (sid) => this.host.sessions.get(sid)?.meta,
+      effectiveModelId: (sid, meta) => meta.modelId || this.host.runtimeSnaps.get(sid)?.models?.current || '',
+      settings: () => this.host.settings.get(),
+      persistMetas: () => this.host.persistMetas(),
+      seedHistoryFor: (sid, opts) => this.seedHistoryFor(sid, opts),
+      patchNoteById: (sid, noteId, patch) =>
+        patchStoredSystemNote(this.host.messageStore, sid, { kind: 'id', id: noteId }, patch, (next, afterId) =>
+          this.host.forwardPatchedMessage(sid, next, afterId),
+        ),
+      appendSystemNote: (sid, note) => this.host.appendSystemNote(sid, note),
+    };
+  }
+
+  async prepareCwdRehome(
+    s: LiveSession,
+    trailingNote: string | undefined,
+    mergeNote?: { id: string; text: string },
+  ): Promise<void> {
+    await runPrepareCwdRehome(this.rehomeHost(), s, trailingNote, mergeNote);
+  }
+}

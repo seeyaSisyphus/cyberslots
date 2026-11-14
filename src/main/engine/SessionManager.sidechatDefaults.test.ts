@@ -19,7 +19,7 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 import { sidechatIsolation } from '@shared/sidechat';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
-import type { EngineAdapter } from './EngineAdapter';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -61,14 +61,14 @@ function makeSM(engineDefaults: Record<string, { effort?: string }> = {}): Sessi
 }
 
 interface Internals {
-  sessions: Map<string, { meta: SessionMeta; adapter?: Partial<EngineAdapter> }>;
+  sessions: Map<string, { meta: SessionMeta; adapter?: Partial<FacetedEngineAdapter> }>;
   messageStore: { append: (s: string, m: UnifiedMessage) => void; get: (s: string) => UnifiedMessage[] };
 }
 
 /** 注入父会话：已就绪的适配器（桩）—— fork 采集只走它的 forkSource。 */
 function injectParent(
   sm: SessionManager,
-  adapter: Partial<EngineAdapter>,
+  adapter: Partial<FacetedEngineAdapter>,
   overrides: Partial<SessionMeta> = {},
 ): Internals {
   const internals = sm as unknown as Internals;
@@ -95,7 +95,7 @@ function injectParent(
 }
 
 /** codex 的真实形态只有 forkSource（fork 已删）—— 桩必须同形，避免走到 native 分支。 */
-function codexAdapter(): Partial<EngineAdapter> {
+function codexAdapter(): Partial<FacetedEngineAdapter> {
   return {
     forkSource: async () => ({ threadId: 'thread-parent' }),
     dispose: async () => undefined,

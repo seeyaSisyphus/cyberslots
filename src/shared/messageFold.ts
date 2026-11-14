@@ -23,6 +23,18 @@ import type {
   UnifiedMessage,
 } from './types';
 import { planModeSupported } from './types';
+
+const USAGE_REPAIRED_ON_WRITE: Record<EngineId, boolean> = {
+  claude: true,
+  codex: false,
+  kimi: false,
+  opencode: false,
+  dsh: false,
+  omp: false,
+  pi: false,
+  antigravity: false,
+  qoder: false,
+};
 import { pendingQuestionInsertIndex } from './messageOrder';
 import { isEngineProbeNotice } from './engineProbeNotice';
 import { buildErrorDetail, normalizeErrorMessage } from './errorDetail';
@@ -873,7 +885,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           // 同一口径 —— 必须同样打标，否则下次加载的读侧修复会把它当**累计快照**
           // 再差一遍，值被永久削掉（实测 f47c3a47：8.4% 损失、13/33 行受损，且受损
           // 行随即被打标、损失冻结进文件）。幂等契约必须读写两端闭合。
-          ...(ctx?.engine === 'claude' ? { usageRepaired: true as const } : {}),
+          ...(ctx?.engine && USAGE_REPAIRED_ON_WRITE[ctx.engine] ? { usageRepaired: true as const } : {}),
           createdAt: now,
         },
       ];

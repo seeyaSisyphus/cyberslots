@@ -17,6 +17,7 @@ import { basename, extname, join, resolve } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, NotificationKind } from '@shared/types';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
 import { estimateSeedTokens } from '../engine/historySeed';
 import type { CronRailSkipReason } from '@shared/ipc';
@@ -85,7 +86,7 @@ export function sanitizeCronAgentPreset(task: {
 }): string | undefined {
   const isBound = Boolean(task.sessionId || (Array.isArray(task.sessionIds) && task.sessionIds.length > 0));
   const effectiveEngine = isBound ? task.switchEngine : task.engine;
-  if (effectiveEngine !== 'dsh') return undefined;
+  if (!engineSupportsAgentPreset(typeof effectiveEngine === 'string' ? effectiveEngine : undefined)) return undefined;
   if (typeof task.agentPreset !== 'string') return undefined;
   const trimmed = task.agentPreset.trim();
   return trimmed ? trimmed.slice(0, 64) : undefined;

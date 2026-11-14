@@ -21,10 +21,22 @@ export interface SubagentCapability {
   hotApply?: boolean;
   /** 存在即压过逐角色配置的全局 env 覆盖（claude: CLAUDE_CODE_SUBAGENT_MODEL）。 */
   globalOverrideEnv?: string;
+  /** true = 引擎自带可一键恢复的内置预设角色（仅 claude）。 */
+  hasDefaultPresets?: boolean;
+  /** true = 子代理可选模型走固定别名槽位（sonnet/opus/...）而非异步目录（仅 claude）。 */
+  usesStaticModelSlots?: boolean;
 }
 
 export const SUBAGENT_CAPABILITIES: Partial<Record<EngineId, SubagentCapability>> = {
-  claude: { level: 'per-role', scope: 'session', restartScope: 'process', hotApply: true, globalOverrideEnv: 'CLAUDE_CODE_SUBAGENT_MODEL' },
+  claude: {
+    level: 'per-role',
+    scope: 'session',
+    restartScope: 'process',
+    hotApply: true,
+    globalOverrideEnv: 'CLAUDE_CODE_SUBAGENT_MODEL',
+    hasDefaultPresets: true,
+    usesStaticModelSlots: true,
+  },
   opencode: { level: 'per-role', scope: 'global', restartScope: 'server' },
   codex: { level: 'per-role', scope: 'session', restartScope: 'session' },
   // omp：逐角色覆盖经 spawn 级 config overlay（`task.agentModelOverrides`
@@ -66,16 +78,32 @@ const KIMI_SUBAGENT_ALIAS_RE = /^[^\u0000-\u001F\u007F][^\u0000-\u001F\u007F]{0,
  * （`SettingsStore.set` → `sanitizeKimiSubagentModel`、`setSubagentModel`）都走
  * 这里。任何一端再手写第二份正则都会让「下拉给得出、入口存不下」重现。
  */
+const DEFAULT_SUBAGENT_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,127}$/;
+const defaultSubagentModelValid = (model: string): boolean => DEFAULT_SUBAGENT_MODEL_RE.test(model);
+
+const SUBAGENT_MODEL_VALIDATORS: Record<EngineId, (model: string) => boolean> = {
+  // kimi 判的是别名语法（见上），与逐角色引擎的模型 id 语法是两套。
+  kimi: (model) => KIMI_SUBAGENT_ALIAS_RE.test(model.trim()),
+  claude: (model) => {
+    if (model === 'default') return false;
+    if ((CLAUDE_SUBAGENT_MODEL_SLUGS as readonly string[]).includes(model)) return true;
+    return defaultSubagentModelValid(model);
+  },
+  codex: defaultSubagentModelValid,
+  opencode: defaultSubagentModelValid,
+  dsh: defaultSubagentModelValid,
+  omp: defaultSubagentModelValid,
+  pi: defaultSubagentModelValid,
+  antigravity: defaultSubagentModelValid,
+  qoder: defaultSubagentModelValid,
+};
+
 export function isValidSubagentModel(engine: EngineId | undefined, model: string): boolean {
   if (!model || model === 'inherit' || model === 'custom') return true;
-  // kimi 判的是别名语法（见上），与逐角色引擎的模型 id 语法是两套。
-  if (engine === 'kimi') return KIMI_SUBAGENT_ALIAS_RE.test(model.trim());
-  if (engine === 'claude') {
-      if (model === 'default') return false;
-    if ((CLAUDE_SUBAGENT_MODEL_SLUGS as readonly string[]).includes(model)) return true;
-    return /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,127}$/.test(model);
+  if (engine && Object.hasOwn(SUBAGENT_MODEL_VALIDATORS, engine)) {
+    return SUBAGENT_MODEL_VALIDATORS[engine](model);
   }
-  return /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,127}$/.test(model);
+  return defaultSubagentModelValid(model);
 }
 
 /** ResolvedSubagentDef 数组的稳定指纹（主进程比较 pending/applied）。 */

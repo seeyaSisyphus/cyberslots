@@ -269,6 +269,25 @@ export const HIDDEN_MODEL_FIELDS: Readonly<Partial<Record<EngineId, HiddenModelF
   omp: 'ompHiddenModels',
 };
 
+/** 手机端「模型展示管理」抽屉的引擎规格（读字段 / 增量写字段 / 提示文案键）。 */
+export interface ModelVisibilitySpec {
+  field: HiddenModelField;
+  deltaField: 'opencodeHiddenModelsDelta' | 'ompHiddenModelsDelta';
+  hintKey: 'ocHideHint' | 'ompHideHint';
+}
+
+export const MODEL_VISIBILITY_SPECS: Readonly<Partial<Record<EngineId, ModelVisibilitySpec>>> = {
+  opencode: { field: 'opencodeHiddenModels', deltaField: 'opencodeHiddenModelsDelta', hintKey: 'ocHideHint' },
+  omp: { field: 'ompHiddenModels', deltaField: 'ompHiddenModelsDelta', hintKey: 'ompHideHint' },
+};
+
+/** 查询支持模型黑名单管理的引擎规格；不支持则返回 undefined。 */
+export function modelVisibilitySpec(engine: string | undefined): ModelVisibilitySpec | undefined {
+  return engine && Object.hasOwn(MODEL_VISIBILITY_SPECS, engine)
+    ? MODEL_VISIBILITY_SPECS[engine as EngineId]
+    : undefined;
+}
+
 /** 该引擎的隐藏黑名单（未知引擎 / 无设置 → `[]`）。 */
 export function hiddenModelSlugs(
   settings: HiddenModelSettings | null | undefined,

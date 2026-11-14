@@ -20,6 +20,7 @@ import { useEffect } from 'react';
 
 import type { SessionMeta } from '@shared/types';
 import { dshPresetLabel } from '@shared/dshPresets';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
 import { useLang, useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
@@ -30,7 +31,7 @@ export default function DshModeChip({ meta }: { meta?: SessionMeta | null }): JS
   const lang = useLang();
   const catalog = useChatStore((s) => s.dshCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
-  const preset = meta?.engine === 'dsh' && meta.agentPreset ? meta.agentPreset : '';
+  const preset = engineSupportsAgentPreset(meta?.engine) && meta?.agentPreset ? meta.agentPreset : '';
   // 冷启动直接进会话时清单可能没被拉过 → 补拉一次。内置四档的名字不依赖它
   //（见文件头），但**用户自建** preset 的名字在 roster 里，补拉后才会显示成它自己
   // 的名字而不是裸 id。

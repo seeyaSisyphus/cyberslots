@@ -42,6 +42,40 @@ interface SubagentLabelCtx {
   lang: 'zh' | 'en';
 }
 
+const SUBAGENT_MODEL_ITEMS: Partial<
+  Record<EngineId, (value: string, label: string, ctx: SubagentLabelCtx) => ModelOption>
+> = {
+  opencode: (value, label, ctx) => {
+    const entry = ctx.ocCatalog?.models.find((m) => m.slug === value);
+    return entry ? { value, label, group: entry.providerID, groupLabel: entry.providerName } : { value, label };
+  },
+  omp: (value, label, ctx) => {
+    const entry = ctx.ompCatalog?.models.find((m) => m.slug === value);
+    return entry?.provider
+      ? { value, label, group: entry.provider, groupLabel: modelProviderLabel(entry.provider) }
+      : { value, label };
+  },
+};
+
+const SUBAGENT_BUILTIN_MODEL_SOURCES: Partial<
+  Record<
+    EngineId,
+    (c: {
+      claudeLabels: Record<string, string>;
+      ocCatalog: OpencodeCatalog | null | undefined;
+      codexCatalog: CodexCatalogModel[] | null | undefined;
+      ompCatalog: OmpCatalog | null | undefined;
+    }) => string[]
+  >
+> = {
+  claude: (c) => ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(c.claudeLabels.custom ? ['custom'] : [])],
+  opencode: (c) => ['inherit', ...(c.ocCatalog?.models ?? []).map((m) => m.slug)],
+  codex: (c) => ['inherit', ...(c.codexCatalog ?? []).map((m) => m.slug)],
+  omp: (c) => ['inherit', ...(c.ompCatalog?.models ?? []).map((m) => m.slug)],
+};
+
+const SUBAGENT_BUILTIN_HAS_OMP_HINT: Partial<Record<EngineId, boolean>> = { omp: true };
+
 /** 子代理模型选择项：短名 + provider 分组（omp/opencode 目录自带 provider）。 */
 function subagentModelItem(engine: EngineId, value: string, ctx: SubagentLabelCtx): ModelOption {
   const label = modelDisplayLabel(engine, value, {
@@ -51,17 +85,7 @@ function subagentModelItem(engine: EngineId, value: string, ctx: SubagentLabelCt
     claudeLabels: ctx.claudeLabels,
     lang: ctx.lang,
   });
-  if (engine === 'opencode') {
-    const entry = ctx.ocCatalog?.models.find((m) => m.slug === value);
-    return entry ? { value, label, group: entry.providerID, groupLabel: entry.providerName } : { value, label };
-  }
-  if (engine === 'omp') {
-    const entry = ctx.ompCatalog?.models.find((m) => m.slug === value);
-    return entry?.provider
-      ? { value, label, group: entry.provider, groupLabel: modelProviderLabel(entry.provider) }
-      : { value, label };
-  }
-  return { value, label };
+  return SUBAGENT_MODEL_ITEMS[engine]?.(value, label, ctx) ?? { value, label };
 }
 
 /** 设置页「子代理角色」管理卡。当前仅 claude 实现逐角色下发。 */
@@ -76,9 +100,11 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   useEffect(() => {
-    if (engine === 'opencode') void loadOpencodeCatalog();
-    // omp 使用 oh-my-pi 的 omp 目录 → 一并预拉（角色模型选项的来源）。
-    if (engine === 'omp') void loadOmpCatalog();
+    const loaders: Partial<Record<EngineId, () => Promise<unknown>>> = {
+      opencode: loadOpencodeCatalog,
+      omp: loadOmpCatalog,
+    };
+    void loaders[engine]?.();
   }, [engine, loadOpencodeCatalog, loadOmpCatalog]);
   const roles = settings?.subagentRoles?.[engine] ?? [];
   const evidence = useChatStore((s) => s.subagentApplyEvidence?.[engine]);
@@ -453,14 +479,15 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
   const codexCatalog = useChatStore((s) => s.codexCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  const modelOptions =
-    engine === 'claude'
-      ? ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])]
-      : engine === 'opencode'
-        ? ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)]
-        : engine === 'codex'
-          ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)]
-          : ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)];
+  const modelOptions = (SUBAGENT_BUILTIN_MODEL_SOURCES[engine] ?? SUBAGENT_BUILTIN_MODEL_SOURCES.omp!)({
+    claudeLabels,
+    ocCatalog,
+    codexCatalog,
+    ompCatalog,
+  });
+  const builtinHint = SUBAGENT_BUILTIN_HAS_OMP_HINT[engine]
+    ? `${t('builtinSubagentHint')} ${t('builtinSubagentOmpHint')}`
+    : t('builtinSubagentHint');
   const hidden = hiddenModelSlugs(settings, engine);
   /** 选项 = 可见模型；**当前角色的模型即使被隐藏也保留**（否则 native select 会
    *  退到第一项 = 静默改模型；与模型选择器「当前模型恒保留」同口径）。 */
@@ -477,13 +504,13 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
   return (
     <div
       data-settings-row
-      data-settings-hint={engine === 'omp' ? `${t('builtinSubagentHint')} ${t('builtinSubagentOmpHint')}` : t('builtinSubagentHint')}
+      data-settings-hint={builtinHint}
       className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3"
     >
       <div className="mb-2.5 flex items-center gap-1.5">
         <Settings2 size={14} className="shrink-0 text-ink-faint" />
         <span className="text-[13px] font-semibold">{t('subagentRoleSettingsTitle')}</span>
-        <SettingInfoTip content={engine === 'omp' ? `${t('builtinSubagentHint')} ${t('builtinSubagentOmpHint')}` : t('builtinSubagentHint')} />
+        <SettingInfoTip content={builtinHint} />
         {/* 作用域 chip：一眼区分「只影响本对话」与「影响整个引擎」。 */}
         <span className="ml-auto shrink-0 rounded-md bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
           {subagentScope === 'global' ? t('subagentScopeEngine') : t('subagentScopeEngineDefault')}

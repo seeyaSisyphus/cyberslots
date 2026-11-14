@@ -119,6 +119,91 @@ function logSuffixHit(engine: EngineId, modelId: string, hit: { how: 'exact' | '
   log.debug('session', 'context window resolved by unique suffix fallback', { engine, modelId, slug: hit.slug });
 }
 
+function resolveCatalogWindow(
+  engine: EngineId,
+  modelId: string,
+  catalog: { models: readonly { slug: string; contextWindow?: number }[]; error?: string } | undefined,
+  logWhenNoCatalog = true,
+): number | undefined {
+  const window = catalog
+    ? windowByCatalogSlug(
+        catalog.models,
+        modelId,
+        (m) => m.slug,
+        (m) => m.contextWindow,
+        (hit) => logSuffixHit(engine, modelId, hit),
+      )
+    : undefined;
+  if (window === undefined && (logWhenNoCatalog || catalog)) {
+    logWindowMiss(engine, modelId, catalog, !!catalog && slugKnown(catalog.models, modelId));
+  }
+  return window;
+}
+
+const MODEL_CONTEXT_WINDOW_RESOLVERS: Record<
+  EngineId,
+  (modelId: string, deps: ModelContextWindowDeps) => Promise<number | undefined>
+> = {
+  kimi: async (modelId) => {
+    const snap = await readKimiConfigAsync();
+    const all = snap.providers.flatMap((p) => p.models);
+    for (const p of snap.providers) {
+      const hit = p.models.find((m) => m.alias === modelId);
+      if (hit?.maxContextSize) return hit.maxContextSize;
+    }
+    logWindowMiss('kimi', modelId, { models: all }, all.some((m) => m.alias === modelId));
+    return undefined;
+  },
+  codex: async (modelId) => {
+    const snap = await readCodexConfigAsync();
+    const models = snap.catalogModels ?? [];
+    // 目录 slug 与「用户实际选定的 model 值」未必逐字相同：cc-switch 生成的目录把
+    // 供应商前缀写进 slug（实测本机 9 条全是 `wb:global:…` / `deepseek:…` 形态），
+    // 而 settings.engineDefaults 里存的是不带前缀的短名（`deepseek-flash`）——
+    // 精确匹配落空 ⇒ 窗口 undefined ⇒ 切引擎预检的 tier 判据与「正文全留」档的
+    // 预算（都以窗口为分母）全部失效。故精确未命中时按**冒号分段后缀**兜一次：
+    // 只在唯一命中时采纳（多义即不猜，维持 undefined 的既有契约）。
+    return resolveCatalogWindow('codex', modelId, { models });
+  },
+  omp: async (modelId) => {
+    // omp 的模型目录来自 `fetchOmpCatalogCached`（进程级缓存），窗口读数
+    // 与目录同源。
+    const catalog = await fetchOmpCatalogCached(false);
+    // 同 codex：omp 目录 slug 也可能带 `workbuddy/` 之类前缀，而会话 meta 里存短名。
+    return resolveCatalogWindow('omp', modelId, catalog);
+  },
+  opencode: async (modelId, deps) => {
+    const catalog = await deps.opencodeHost?.getCatalog(false);
+    return resolveCatalogWindow('opencode', modelId, catalog);
+  },
+  dsh: async (modelId, deps) => {
+    const catalog = await deps.dshCatalog?.get(false);
+    // dsh 目录**不声明** contextWindow（窗口由会话内 request/context 学得），
+    // 所以这里不把「命中条目但无窗口」当异常；调用方会回退已学窗口。
+    return resolveCatalogWindow('dsh', modelId, catalog, false);
+  },
+  pi: async (modelId) => {
+    // Pi 目录只能从活会话的 `get_available_models` 得到（无独立 CLI 目录命令），
+    // 故读进程级缓存（适配器启动/切模型时写入）。缓存空 = 尚无会话拉过目录 →
+    // 如实 miss（调用方回退已学窗口/静态地板，不编造）。
+    return resolveCatalogWindow('pi', modelId, getPiCatalog());
+  },
+  qoder: async () => {
+    // Qoder 的上下文窗口由 ACP `usage_update.size` 在回合内自报；ACP 的
+    // ModelInfo 不带窗口元数据，故静态查询如实 miss（调用方回退已学窗口 /
+    // 引擎自报值，绝不落 codex 目录编造）。
+    return undefined;
+  },
+  claude: async (modelId) => {
+    // modelId 是别名槽位；习得表按实际模型 id 登记（custom 槽位取
+    // ANTHROPIC_CUSTOM_MODEL_OPTION 原值），lookup 内部兜变体后缀。
+    const actual = modelId === 'custom' ? resolveClaudeCustomModelId() : resolveClaudeActualModelId(modelId);
+    return actual ? claudeModelWindows().lookup(actual) : undefined;
+  },
+  // 其余引擎无目录源。
+  antigravity: async () => undefined,
+};
+
 export async function resolveModelContextWindow(
   engine: EngineId | undefined,
   modelId: string,
@@ -126,98 +211,7 @@ export async function resolveModelContextWindow(
 ): Promise<number | undefined> {
   if (!engine || !modelId) return undefined;
   try {
-    switch (engine) {
-      case 'kimi': {
-        const snap = await readKimiConfigAsync();
-        const all = snap.providers.flatMap((p) => p.models);
-        for (const p of snap.providers) {
-          const hit = p.models.find((m) => m.alias === modelId);
-          if (hit?.maxContextSize) return hit.maxContextSize;
-        }
-        logWindowMiss('kimi', modelId, { models: all }, all.some((m) => m.alias === modelId));
-        return undefined;
-      }
-      case 'codex': {
-        const snap = await readCodexConfigAsync();
-        const models = snap.catalogModels ?? [];
-        // 目录 slug 与「用户实际选定的 model 值」未必逐字相同：cc-switch 生成的目录把
-        // 供应商前缀写进 slug（实测本机 9 条全是 `wb:global:…` / `deepseek:…` 形态），
-        // 而 settings.engineDefaults 里存的是不带前缀的短名（`deepseek-flash`）——
-        // 精确匹配落空 ⇒ 窗口 undefined ⇒ 切引擎预检的 tier 判据与「正文全留」档的
-        // 预算（都以窗口为分母）全部失效。故精确未命中时按**冒号分段后缀**兜一次：
-        // 只在唯一命中时采纳（多义即不猜，维持 undefined 的既有契约）。
-        const window = windowByCatalogSlug(models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
-          logSuffixHit('codex', modelId, hit),
-        );
-        if (window === undefined) logWindowMiss('codex', modelId, { models }, slugKnown(models, modelId));
-        return window;
-      }
-      case 'omp': {
-        // omp 的模型目录来自 `fetchOmpCatalogCached`（进程级缓存），窗口读数
-        // 与目录同源。
-        const catalog = await fetchOmpCatalogCached(false);
-        // 同 codex：omp 目录 slug 也可能带 `workbuddy/` 之类前缀，而会话 meta 里存短名。
-        const window = windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
-          logSuffixHit(engine, modelId, hit),
-        );
-        if (window === undefined) logWindowMiss(engine, modelId, catalog, slugKnown(catalog.models, modelId));
-        return window;
-      }
-      case 'opencode': {
-        const catalog = await deps.opencodeHost?.getCatalog(false);
-        const window = catalog
-          ? windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
-              logSuffixHit('opencode', modelId, hit),
-            )
-          : undefined;
-        if (window === undefined) {
-          logWindowMiss('opencode', modelId, catalog, !!catalog && slugKnown(catalog.models, modelId));
-        }
-        return window;
-      }
-      case 'dsh': {
-        const catalog = await deps.dshCatalog?.get(false);
-        const window = catalog
-          ? windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
-              logSuffixHit('dsh', modelId, hit),
-            )
-          : undefined;
-        // dsh 目录**不声明** contextWindow（窗口由会话内 request/context 学得），
-        // 所以这里不把「命中条目但无窗口」当异常；调用方会回退已学窗口。
-        if (window === undefined && catalog) {
-          logWindowMiss('dsh', modelId, catalog, slugKnown(catalog.models, modelId));
-        }
-        return window;
-      }
-      case 'pi': {
-        // Pi 目录只能从活会话的 `get_available_models` 得到（无独立 CLI 目录命令），
-        // 故读进程级缓存（适配器启动/切模型时写入）。缓存空 = 尚无会话拉过目录 →
-        // 如实 miss（调用方回退已学窗口/静态地板，不编造）。
-        const catalog = getPiCatalog();
-        const window = catalog
-          ? windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
-              logSuffixHit('pi', modelId, hit),
-            )
-          : undefined;
-        if (window === undefined) logWindowMiss('pi', modelId, catalog, !!catalog && slugKnown(catalog.models, modelId));
-        return window;
-      }
-      case 'qoder': {
-        // Qoder 的上下文窗口由 ACP `usage_update.size` 在回合内自报；ACP 的
-        // ModelInfo 不带窗口元数据，故静态查询如实 miss（调用方回退已学窗口 /
-        // 引擎自报值，绝不落 codex 目录编造）。
-        return undefined;
-      }
-      case 'claude': {
-        // modelId 是别名槽位；习得表按实际模型 id 登记（custom 槽位取
-        // ANTHROPIC_CUSTOM_MODEL_OPTION 原值），lookup 内部兜变体后缀。
-        const actual = modelId === 'custom' ? resolveClaudeCustomModelId() : resolveClaudeActualModelId(modelId);
-        return actual ? claudeModelWindows().lookup(actual) : undefined;
-      }
-      default:
-        // 其余引擎无目录源。
-        return undefined;
-    }
+    return await MODEL_CONTEXT_WINDOW_RESOLVERS[engine]?.(modelId, deps);
   } catch (err) {
     log.warn('session', 'model context window resolve failed', { engine, modelId }, err instanceof Error ? err : undefined);
     return undefined;

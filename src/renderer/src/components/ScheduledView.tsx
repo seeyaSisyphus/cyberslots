@@ -33,6 +33,7 @@ import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { withCurrent } from '@shared/modelCatalog';
 import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { Select } from './Select';
 import OverlaySurface from './OverlaySurface';
@@ -772,7 +773,7 @@ function TaskForm({
   // dsh 模式：显示与提交共用同一解析结果（configured = 用户手选/编辑既有值 → 设置默认，
   // 且必须落在 roster 内；否则 roster isDefault → 首项）。切离 dsh 一律 undefined。
   const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined => {
-    if (engine !== 'dsh') return undefined;
+    if (!engineSupportsAgentPreset(engine)) return undefined;
     const preferred = configured || dshDefaultPreset;
     // roster 未到（在途 / 拉取失败 / 该引擎段被目录预算放弃）时无法判定有效性：
     // 原样保留已存值，绝不把既有 agentPreset 擦成空 —— 否则「编辑一个 dsh 任务、
@@ -954,7 +955,7 @@ function TaskForm({
                   }}
                 />
                 {/* dsh 模式（仅统一切换到 dsh 时露出）：与无头表单同一套胶囊与解析口径。 */}
-                {task.switchEngine === 'dsh' && dshPresets.length > 0 && (
+                {engineSupportsAgentPreset(task.switchEngine) && dshPresets.length > 0 && (
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                     <span className="shrink-0 text-[12px] text-ink-faint">{t('agentPreset')}</span>
                     <SlideTabs
@@ -1099,7 +1100,7 @@ function TaskForm({
           onChange={(id) => switchEngine(id as EngineId)}
         />
         {/* dsh 模式（无头任务；与绑定「统一切换到」表单同一套胶囊与解析口径）。 */}
-        {task.engine === 'dsh' && dshPresets.length > 0 && (
+        {engineSupportsAgentPreset(task.engine) && dshPresets.length > 0 && (
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <span className="shrink-0 text-[12px] text-ink-faint">{t('agentPreset')}</span>
             <SlideTabs

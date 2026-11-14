@@ -21,7 +21,7 @@ import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { racesForSession } from '@shared/raceSelect';
 import { engineDisplayLabel, planModeSupported, type EngineId, type SteerCancelResult } from '@shared/types';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
-import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
+import { engineDefaultsToGoalSupported, engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConnIndicator } from '../components/ConnIndicator';
@@ -715,6 +715,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *  要用同一份载荷渲染，边关边把数字清成占位符会看见文案跳变。 */
   const [engineSwitchOver, setEngineSwitchOver] = useState<{ engineId: string; plan: RemoteEngineSwitchPlan; agentPreset?: string } | null>(null);
   const [engineSwitchOverOpen, setEngineSwitchOverOpen] = useState(false);
+  const swPlan = engineSwitchOver?.plan;
+  const swKeep = swPlan?.keepProseFit;
   const [showMore, setShowMore] = useState(false);
   // 归档只读页：还原/删除管理动作（删除走 ConfirmDialog 二次确认）。
   const [archivedBusy, setArchivedBusy] = useState(false);
@@ -859,10 +861,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 模式徽标也消费它（先显示 preset id、清单到达后升级为友好名）。只在需要时拉一次：
   // 目录 RPC 冷启动可达数十秒，**全程后台、绝不阻塞渲染**，也不该在进会话时就付这个成本
   // ——只在「当前就是带 preset 的 dsh 会话」这一条上多开一个触发面。
-  const headerDshPresetId = (() => {
-    const cur = sessions.find((s) => s.id === sessionId);
-    return cur?.engine === 'dsh' ? (cur.agentPreset ?? '') : '';
-  })();
+  const curHeaderMeta = sessions.find((s) => s.id === sessionId);
+  const headerDshPresetId = engineSupportsAgentPreset(curHeaderMeta?.engine) ? (curHeaderMeta?.agentPreset ?? '') : '';
   useEffect(() => {
     if (dshPresets.length > 0) return;
     if (!showEnginePicker && !headerDshPresetId) return;
@@ -1290,7 +1290,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // preset 用它自己的名字（需 roster 到达）；只有未知 id 才回落裸 id。
   // 非 dsh / preset 未回填一律不渲染（不拿设置默认值冒充）。
   const dshModeLabel =
-    session?.engine === 'dsh' && session.agentPreset
+    engineSupportsAgentPreset(session?.engine) && session?.agentPreset
       ? dshPresetLabel(dshPresets.find((p) => p.id === session.agentPreset) ?? { id: session.agentPreset }, locale)
       : '';
   const runtime = runtimeBySession[sessionId];
@@ -1300,26 +1300,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   const returnFromSession = useSessionSearchReturn(sessionId, effectiveArchivedView);
 
-  const handleArchivedRestore = async (): Promise<void> => {
+  const runArchivedOp = async (op: (id: string) => Promise<boolean>, onOk: () => void): Promise<void> => {
     if (archivedBusy) return;
     setArchivedBusy(true);
-    const ok = await restoreArchivedSession(sessionId);
+    const ok = await op(sessionId);
     setArchivedBusy(false);
-    if (ok) {
-      history.replaceState(null, '', `#session/${sessionId}`);
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
-    }
-  };
-
-  const handleArchivedDelete = async (): Promise<void> => {
-    if (archivedBusy) return;
-    setArchivedBusy(true);
-    const ok = await deleteArchivedSession(sessionId);
-    setArchivedBusy(false);
-    if (ok) {
-      setConfirmArchivedDelete(false);
-      returnFromSession({ replace: true });
-    }
+    if (ok) onOk();
   };
 
   // ── 目标模式（同桌面 Composer 🎯）：模式开关而非即时发送 —— 开启后点发送才把
@@ -1329,7 +1315,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 注：goal 面 native 集以 engineCapabilities.ts 为准，改判是
   // 未启动会话提前显示 goal 入口的行为变更，产品裁决前冻结现状（与桌面同口径）。
   const [goalMode, setGoalMode] = useState(false);
-  const goalCapable = runtime?.capabilities?.goal ?? session?.engine === 'codex';
+  const goalCapable = runtime?.capabilities?.goal ?? engineDefaultsToGoalSupported(session?.engine);
   // 中途替换能力（codex）：busy 时 goal 提交跳过 FIFO 直发 session.goalSet 替换
   // 原 goal 继续任务（桌面 Composer 同语义）；不支持的引擎 busy 提交仍排队。
   const goalLiveEdit = runtime?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(session?.engine);
@@ -6299,7 +6285,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           </div>
           <div className="mt-1.5 flex items-center gap-2">
             <button
-              onClick={() => void handleArchivedRestore()}
+              onClick={() =>
+                void runArchivedOp(restoreArchivedSession, () => {
+                  history.replaceState(null, '', `#session/${sessionId}`);
+                  window.dispatchEvent(new HashChangeEvent('hashchange'));
+                })
+              }
               disabled={archivedBusy}
               className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-50"
               style={{ background: 'var(--accent)' }}
@@ -6756,7 +6747,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         confirmLabel={t('archivedDelete')}
         danger
         busy={archivedBusy}
-        onConfirm={() => void handleArchivedDelete()}
+        onConfirm={() =>
+          void runArchivedOp(deleteArchivedSession, () => {
+            setConfirmArchivedDelete(false);
+            returnFromSession({ replace: true });
+          })
+        }
         onClose={() => {
           if (!archivedBusy) setConfirmArchivedDelete(false);
         }}
@@ -6775,27 +6771,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         title={t('engineSwitchOverTitle')}
         message={[
           t('engineSwitchOverBody', {
-            chars: engineSwitchOver ? groupDigits(engineSwitchOver.plan.estTokens) : '',
-            window: engineSwitchOver?.plan.window ? groupDigits(engineSwitchOver.plan.window) : '—',
-            pct: engineSwitchOver?.plan.ratio != null ? `${Math.round(engineSwitchOver.plan.ratio * 100)}%` : '—',
+            chars: swPlan ? groupDigits(swPlan.estTokens) : '',
+            window: swPlan?.window ? groupDigits(swPlan.window) : '—',
+            pct: swPlan?.ratio != null ? `${Math.round(swPlan.ratio * 100)}%` : '—',
           }),
-          keepProseFitDetail(t, engineSwitchOver?.plan ?? null),
+          keepProseFitDetail(t, swPlan ?? null),
           // 窗口未知 ⇒ 「正文全留」档按契约不给（预算分母是窗口）。**必须说明原因**：
           // 此前它是静默消失的，用户看到的是「说好的那一档呢」（本轮报障之一）。
-          engineSwitchOver?.plan.keepProseFit
-            ? ''
-            : engineSwitchOver?.plan.window == null
-              ? t('engineSwitchOverKeepProseNoWindow')
-              : '',
+          swKeep ? '' : swPlan?.window == null ? t('engineSwitchOverKeepProseNoWindow') : '',
         ]
           .filter(Boolean)
           .join('\n\n')}
-        {...(engineSwitchOver?.plan.keepProseFit
+        {...(swKeep
           ? {
               // kept=0 是会真实出现的（地板本身超预算）→ 换一句读得通的文案（与桌面同键）。
               secondaryLabel:
-                engineSwitchOver.plan.keepProseFit.keptToolOutputs > 0
-                  ? t('engineSwitchOverKeepProse', { kept: String(engineSwitchOver.plan.keepProseFit.keptToolOutputs) })
+                swKeep.keptToolOutputs > 0
+                  ? t('engineSwitchOverKeepProse', { kept: String(swKeep.keptToolOutputs) })
                   : t('engineSwitchOverKeepProseNone'),
               onSecondary: () => {
                 const target = engineSwitchOver?.engineId;

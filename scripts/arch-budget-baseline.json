@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-13.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-14.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -21,9 +21,9 @@
       "bytes": 112854
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1419,
-      "statements": 3362,
-      "bytes": 358186
+      "branches": 1417,
+      "statements": 3355,
+      "bytes": 358059
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 407,
@@ -40,25 +40,20 @@
       "statements": 728,
       "bytes": 71311
     },
-    "src/main/engine/SessionManager.ts": {
-      "branches": 2195,
-      "statements": 5045,
-      "bytes": 695806
-    },
     "src/main/engine/changeTracker.ts": {
       "branches": 849,
       "statements": 2018,
       "bytes": 187502
     },
     "src/main/remote/remoteService.ts": {
-      "branches": 488,
-      "statements": 1077,
-      "bytes": 104451
+      "branches": 470,
+      "statements": 1057,
+      "bytes": 102857
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1257,
-      "statements": 2363,
-      "bytes": 261380
+      "branches": 1229,
+      "statements": 2319,
+      "bytes": 258943
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1013,
@@ -71,14 +66,14 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 800,
-      "statements": 1506,
-      "bytes": 202818
+      "branches": 797,
+      "statements": 1495,
+      "bytes": 202496
     },
     "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 624,
+      "branches": 614,
       "statements": 1076,
-      "bytes": 207091
+      "bytes": 206926
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -87,13 +82,8 @@
     },
     "src/renderer/src/store/chatStore.ts": {
       "branches": 1070,
-      "statements": 2457,
-      "bytes": 313227
-    },
-    "src/shared/types.ts": {
-      "branches": 11,
-      "statements": 235,
-      "bytes": 214747
+      "statements": 2456,
+      "bytes": 313204
     }
   },
   "history": [
@@ -7872,6 +7862,166 @@
         "bytes": 207091
       },
       "reason": "实测下降：branches 646→624, statements 1092→1076, bytes 221497→207091"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1419,
+        "statements": 3362,
+        "bytes": 358186
+      },
+      "to": {
+        "branches": 1417,
+        "statements": 3355,
+        "bytes": 358059
+      },
+      "reason": "实测下降：branches 1419→1417, statements 3362→3355, bytes 358186→358059"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2195,
+        "statements": 5045,
+        "bytes": 695806
+      },
+      "to": {
+        "branches": 106,
+        "statements": 674,
+        "bytes": 168735
+      },
+      "reason": "实测下降：branches 2195→106, statements 5045→674, bytes 695806→168735"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "prune",
+      "from": {
+        "branches": 106,
+        "statements": 674,
+        "bytes": 168735
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 488,
+        "statements": 1077,
+        "bytes": 104451
+      },
+      "to": {
+        "branches": 470,
+        "statements": 1057,
+        "bytes": 102857
+      },
+      "reason": "实测下降：branches 488→470, statements 1077→1057, bytes 104451→102857"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1257,
+        "statements": 2363,
+        "bytes": 261380
+      },
+      "to": {
+        "branches": 1229,
+        "statements": 2319,
+        "bytes": 258943
+      },
+      "reason": "实测下降：branches 1257→1229, statements 2363→2319, bytes 261380→258943"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 800,
+        "statements": 1506,
+        "bytes": 202818
+      },
+      "to": {
+        "branches": 797,
+        "statements": 1495,
+        "bytes": 202496
+      },
+      "reason": "实测下降：branches 800→797, statements 1506→1495, bytes 202818→202496"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 624,
+        "statements": 1076,
+        "bytes": 207091
+      },
+      "to": {
+        "branches": 614,
+        "statements": 1076,
+        "bytes": 206926
+      },
+      "reason": "实测下降：branches 624→614, bytes 207091→206926"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1070,
+        "statements": 2457,
+        "bytes": 313227
+      },
+      "to": {
+        "branches": 1070,
+        "statements": 2456,
+        "bytes": 313204
+      },
+      "reason": "实测下降：statements 2457→2456, bytes 313227→313204"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/shared/types.ts",
+      "action": "lower",
+      "from": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 214747
+      },
+      "to": {
+        "branches": 11,
+        "statements": 234,
+        "bytes": 190288
+      },
+      "reason": "实测下降：statements 235→234, bytes 214747→190288"
+    },
+    {
+      "date": "2026-11-14",
+      "path": "src/shared/types.ts",
+      "action": "prune",
+      "from": {
+        "branches": 11,
+        "statements": 234,
+        "bytes": 190288
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
     }
   ],
   "policyHistory": []
