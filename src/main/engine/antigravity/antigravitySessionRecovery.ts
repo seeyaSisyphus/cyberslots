@@ -1,12 +1,11 @@
 import type { AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SessionMeta } from '@shared/types';
 
-import { antigravityAccountPool } from '../../providers/antigravity/accountPool';
+import type { AntigravityRecoveryPoolPort } from '../../providers/antigravity/ports';
 import { AntigravityRecovery } from './antigravityRecovery';
 
 export function createAntigravitySessionRecovery(deps: {
-  rootDir: () => string;
-  cliPath: () => string | undefined;
+  accountPool: AntigravityRecoveryPoolPort;
   meta: (sessionId: string) => SessionMeta | undefined;
   enabled: (meta: SessionMeta) => boolean;
   handover: (sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean) => Promise<void>;
@@ -14,7 +13,6 @@ export function createAntigravitySessionRecovery(deps: {
   resume: (sessionId: string, text: string, attachments: string[] | undefined, effort: string | undefined) => Promise<void>;
   resumeGoal: (sessionId: string, objective: string, attachments: string[] | undefined) => Promise<void>;
 }): AntigravityRecovery {
-  const pool = () => antigravityAccountPool({ rootDir: deps.rootDir(), cliPath: deps.cliPath() });
   return new AntigravityRecovery({
     session: (sessionId) => {
       const meta = deps.meta(sessionId);
@@ -22,12 +20,14 @@ export function createAntigravitySessionRecovery(deps: {
     },
     autoSwitchEnabled: (sessionId) => {
       const meta = deps.meta(sessionId);
-      return !!meta && deps.enabled(meta) && pool().snapshot().multiAccountSupported === true;
+      return !!meta && deps.enabled(meta) && deps.accountPool.multiAccountSupported();
     },
-    multiAccountSupported: () => pool().snapshot().multiAccountSupported === true,
-    findFailover: (slot, modelId) => pool().findFailover(slot, modelId),
-    cancelProbe: (slot) => pool().cancelUsage(slot),
-    markRestricted: (slot) => pool().markRestricted(slot),
+    multiAccountSupported: () => deps.accountPool.multiAccountSupported(),
+    findFailover: (slot, modelId) => deps.accountPool.findFailover(slot, modelId),
+    cancelProbe: async (slot) => {
+      await deps.accountPool.cancelUsage(slot);
+    },
+    markRestricted: (slot) => deps.accountPool.markRestricted(slot),
     handover: (sessionId, slot, replayOriginal) => deps.handover(sessionId, slot, replayOriginal),
     announce: deps.announce,
     resume: deps.resume,

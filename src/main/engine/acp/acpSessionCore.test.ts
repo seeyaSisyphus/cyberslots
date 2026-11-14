@@ -3,12 +3,11 @@ import type { EngineEvent } from '@shared/types';
 import { TurnWatchdog } from '../turnWatchdog';
 import { AcpSessionCore } from './acpSessionCore';
 
-function makeCore(opts?: { toolOpenMode?: 'patch' | 'full'; onToolNonTerminal?: (id: string) => void; onToolTerminal?: (id: string) => void }) {
+function makeCore(opts?: { onToolNonTerminal?: (id: string) => void; onToolTerminal?: (id: string) => void }) {
   const events: EngineEvent[] = [];
   const core = new AcpSessionCore<{ resolve: (v: string) => void }>({
     emit: (ev) => events.push(ev),
     getCwd: () => '/repo',
-    toolOpenMode: opts?.toolOpenMode ?? 'patch',
     initialContextSize: 200_000,
     onToolNonTerminal: opts?.onToolNonTerminal,
     onToolTerminal: opts?.onToolTerminal,
@@ -22,7 +21,6 @@ describe('AcpSessionCore', () => {
     const nonTerm: string[] = [];
     const term: string[] = [];
     const { core, events, watchdog } = makeCore({
-      toolOpenMode: 'patch',
       onToolNonTerminal: (id) => nonTerm.push(id),
       onToolTerminal: (id) => term.push(id),
     });

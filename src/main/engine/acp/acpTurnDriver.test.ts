@@ -18,7 +18,6 @@ describe('AcpTurnDriver + TranscriptSyncPlugin / BackgroundCommandPlugin', () =>
     const core = new AcpSessionCore({
       emit: (e) => events.push(e),
       getCwd: () => '/repo',
-      toolOpenMode: 'patch',
     });
     const kernel = new CanonicalLifecycleKernel({
       emit: (e) => events.push(e),
@@ -106,7 +105,6 @@ describe('AcpTurnDriver + TranscriptSyncPlugin / BackgroundCommandPlugin', () =>
     const core = new AcpSessionCore({
       emit: (e) => events.push(e),
       getCwd: () => '/repo',
-      toolOpenMode: 'full',
     });
     const kernel = new CanonicalLifecycleKernel({
       emit: (e) => events.push(e),
@@ -141,5 +139,37 @@ describe('AcpTurnDriver + TranscriptSyncPlugin / BackgroundCommandPlugin', () =>
     driver.dispose();
     expect(driver.turnActive).toBe(false);
     expect(events.some((e) => e.type === 'turn.ended' && e.stopReason === 'cancelled')).toBe(true);
+  });
+
+  it('dispose({ cancelActiveTurn: false })：活动回合仅清理状态与唤醒 waitTurnDone，不补发 turn.ended 或 idle', async () => {
+    const events: EngineEvent[] = [];
+    const core = new AcpSessionCore({
+      emit: (e) => events.push(e),
+      getCwd: () => '/repo',
+    });
+    const kernel = new CanonicalLifecycleKernel({
+      emit: (e) => events.push(e),
+      toolCards: core.toolCards,
+    });
+    const watchdog = new TurnWatchdog(
+      () => 5,
+      () => undefined,
+      () => undefined,
+    );
+    const driver = new AcpTurnDriver({ core, kernel, watchdog });
+
+    driver.startTurn();
+    let waited = false;
+    const waiting = driver.waitTurnDone().then(() => {
+      waited = true;
+    });
+
+    driver.dispose({ cancelActiveTurn: false });
+    await waiting;
+
+    expect(waited).toBe(true);
+    expect(driver.turnActive).toBe(false);
+    expect(events.some((e) => e.type === 'turn.ended')).toBe(false);
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
   });
 });

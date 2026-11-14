@@ -1110,5 +1110,67 @@ describe('QoderAdapter hub 排队文案识别', () => {
     expect(of(events, 'turn.ended').at(-1)?.usage).toMatchObject({ contextUsed: 3200, contextMax: 128_000 });
     await adapter.dispose();
   });
+
+  it('dispose 在活动回合中只发 session.status=closed，不补发 turn.ended 或 idle（契约 529）', async () => {
+    let rejectPrompt: ((err: Error) => void) | undefined;
+    let disposedCount = 0;
+    const events: EngineEvent[] = [];
+    const adapter = new QoderAdapter(
+      {
+        cwd: '/tmp',
+        permissionMode: 'default',
+        turnTimeoutMin: 30,
+        cancelGraceMs: 20,
+        probeVersion: () => '1.1.82',
+        resolveSpawn: (args) => ({ command: 'qodercli', args, label: 'qodercli', installType: 'native' }),
+        createChannel: (transport) => {
+          const base = new FakeQoderChannel({
+            ...transport,
+            respond: (method) => {
+              if (method === 'initialize') return { protocolVersion: 1 };
+              if (method === 'session/new') return { sessionId: 'sess-active-dispose' };
+              if (method === 'session/prompt') {
+                return new Promise((_resolve, reject) => {
+                  rejectPrompt = reject;
+                });
+              }
+              return {};
+            },
+          });
+          return {
+            pid: base.pid,
+            request: (method, params, opts) => base.request(method, params, opts),
+            notify: (method, params) => base.notify(method, params),
+            respond: (id, result) => base.respond(id, result),
+            respondError: (id, code, message) => base.respondError(id, code, message),
+            dispose: async () => {
+              disposedCount += 1;
+              rejectPrompt?.(new Error('channel disposed'));
+              await base.dispose();
+            },
+          };
+        },
+      },
+      (e) => events.push(e),
+    );
+
+    await adapter.start();
+    const turnPromise = adapter.prompt('active turn before dispose');
+    await vi.waitFor(() => {
+      expect(rejectPrompt).toBeDefined();
+    });
+
+    expect(of(events, 'turn.started')).toHaveLength(1);
+    const beforeDisposeCount = events.length;
+
+    await adapter.dispose();
+    await turnPromise;
+
+    expect(disposedCount).toBe(1);
+    expect(of(events, 'turn.ended')).toHaveLength(0);
+    expect(of(events, 'error')).toHaveLength(0);
+    const afterDispose = events.slice(beforeDisposeCount);
+    expect(afterDispose).toEqual([{ type: 'session.status', status: 'closed', detail: 'engine-exited' }]);
+  });
 });
 

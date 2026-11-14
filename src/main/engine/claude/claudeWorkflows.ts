@@ -177,6 +177,7 @@ export class ClaudeWorkflows {
     this.host.toolCards.emitSingle({
       turnId,
       toolCallId: id,
+      mode: 'patch',
       title: monitorEntry.title,
       toolKind: 'other',
       toolName: 'Monitor',
@@ -228,6 +229,7 @@ export class ClaudeWorkflows {
     this.host.toolCards.emitSingle({
       turnId: this.host.getTurnId(),
       toolCallId: monitorToolUseId,
+      mode: 'patch',
       title: monitorEntry.title,
       toolKind: 'other',
       toolName: 'Monitor',
@@ -253,6 +255,7 @@ export class ClaudeWorkflows {
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: id,
+        mode: 'patch',
         title: entry.title,
         toolKind: 'other',
         toolName: 'Monitor',

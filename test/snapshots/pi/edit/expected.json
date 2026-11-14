@@ -45,17 +45,9 @@
   },
   {
     "content": {
-      "diff": {
-        "newText": "<text:length=13>",
-        "path": "<cwd>/WIRE_EDIT.txt"
-      },
       "text": "<text:length=112>"
     },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
     "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
     "toolCallId": "call_00_ET_EZQtaS0bURCFvaxPGiP01685",
     "toolKind": "edit",
     "toolName": "write",
@@ -64,17 +56,9 @@
   },
   {
     "content": {
-      "diff": {
-        "newText": "<text:length=13>",
-        "path": "<cwd>/WIRE_EDIT.txt"
-      },
       "text": "<text:length=112>"
     },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
     "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
     "toolCallId": "call_00_ET_EZQtaS0bURCFvaxPGiP01685",
     "toolKind": "edit",
     "toolName": "write",
@@ -634,17 +618,9 @@
   },
   {
     "content": {
-      "diff": {
-        "newText": "<text:length=12>",
-        "path": "<cwd>/WIRE_EDIT.txt"
-      },
       "text": "<text:length=112>"
     },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
     "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
     "toolCallId": "call_00_5VDkF8dXJRNTojGRe6mF7396",
     "toolKind": "edit",
     "toolName": "write",
@@ -653,17 +629,9 @@
   },
   {
     "content": {
-      "diff": {
-        "newText": "<text:length=12>",
-        "path": "<cwd>/WIRE_EDIT.txt"
-      },
       "text": "<text:length=112>"
     },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
     "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
     "toolCallId": "call_00_5VDkF8dXJRNTojGRe6mF7396",
     "toolKind": "edit",
     "toolName": "write",
@@ -704,11 +672,7 @@
     "content": {
       "text": "<text:length=12>"
     },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
     "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
     "toolCallId": "call_00_ET_peaa4ig1CsCaE0Lj5A4j7413",
     "toolKind": "read",
     "toolName": "read",
@@ -719,11 +683,7 @@
     "content": {
       "text": "<text:length=12>"
     },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
     "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
     "toolCallId": "call_00_ET_peaa4ig1CsCaE0Lj5A4j7413",
     "toolKind": "read",
     "toolName": "read",

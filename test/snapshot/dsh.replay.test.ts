@@ -888,7 +888,13 @@ function summarizeDshMessages(messages: readonly UnifiedMessage[], cwd: string):
         stopReason: message.stopReason,
         engine: message.engine,
       });
-    } else if (message.kind === 'error' || message.kind === 'system') {
+    } else if (message.kind === 'error') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        text: message.message,
+      });
+    } else if (message.kind === 'system') {
       out.push({
         kind: message.kind,
         turnId: message.turnId,

@@ -2,7 +2,7 @@
  * acpSessionCore —— ACP 会话状态与生命周期共享核（Knife 2）。
  *
  * 把 Antigravity / Qoder 两家 ACP 适配器里同形的会话状态与工具卡管线收口：
- *  1. ToolCardController（按 openMode='patch'|'full'、terminalMode='full' 保留各家发帧契约）；
+ *  1. ToolCardController（各适配器经 WireDecoder / 调用方逐帧显式声明 mode='patch'|'snapshot'）；
  *  2. toolArgs（toolCallId -> 累积 rawInput）与 planTextByTool（toolCallId -> plan正文）；
  *  3. contextUsed / contextSize / costUsd + TurnUsageAccumulator；
  *  4. configOptions 读取与查找（经 acpConfigOption 统一语义）；
@@ -14,7 +14,7 @@
 import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCallContent, ToolCallStatus, UsageInfo } from '@shared/types';
 
-import { ToolCardController, type ToolCardOpenMode } from '../lifecycle/toolCardController';
+import { ToolCardController, type ToolCardFrameMode } from '../lifecycle/toolCardController';
 import type { ToolCardPatch } from '../lifecycle/toolCardRegistry';
 import type { ToolUpsertEvent } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -24,7 +24,6 @@ import { acpConfigOption, isAcpRecord, type AcpConfigOptionLike } from './acpWir
 export interface AcpSessionCoreOptions {
   emit: EngineEventSink;
   getCwd: () => string | undefined;
-  toolOpenMode: ToolCardOpenMode;
   initialContextSize?: number;
   onToolNonTerminal?: (toolCallId: string) => void;
   onToolTerminal?: (toolCallId: string) => void;
@@ -33,6 +32,7 @@ export interface AcpSessionCoreOptions {
 export interface AcpToolUpdateInput {
   toolCallId: string;
   turnId: number;
+  mode?: ToolCardFrameMode;
   toolName?: string;
   title?: string;
   toolKind?: string;
@@ -74,8 +74,6 @@ export class AcpSessionCore<
       emit: opts.emit,
       getCwd: opts.getCwd,
       cleanTitle: 'execute-only',
-      openMode: opts.toolOpenMode,
-      terminalMode: 'full',
       settledGuard: true,
     });
   }
@@ -108,7 +106,7 @@ export class AcpSessionCore<
       ...(input.content === undefined ? {} : { content: input.content }),
       ...(input.locations === undefined ? {} : { locations: input.locations }),
     };
-    const event = this.toolCards.emitUpsert(frame);
+    const event = this.toolCards.emitUpsert(frame, input.mode ? { mode: input.mode } : undefined);
     if (input.status === 'in_progress' || input.status === 'pending') {
       input.watchdog.holdTool(input.toolCallId);
       this.onToolNonTerminal?.(input.toolCallId);

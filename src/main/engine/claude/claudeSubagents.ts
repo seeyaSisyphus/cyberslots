@@ -208,6 +208,7 @@ export class ClaudeSubagents {
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: toolUseId,
+        mode: 'patch',
         status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
         content: buildToolContent({
           background: false,
@@ -223,6 +224,7 @@ export class ClaudeSubagents {
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: toolUseId,
+        mode: 'patch',
         status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
         content: buildToolContent({
           background: false,
@@ -284,6 +286,7 @@ export class ClaudeSubagents {
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: id,
+        mode: 'patch',
         status: 'canceled',
         content: buildToolContent({ background: false }),
       });
@@ -293,6 +296,7 @@ export class ClaudeSubagents {
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: id,
+        mode: 'patch',
         status: 'canceled',
         content: buildToolContent({ background: false, receipt: false }),
       });
@@ -325,6 +329,7 @@ export class ClaudeSubagents {
       this.host.toolCards.emitSingle({
         turnId,
         toolCallId: id,
+        mode: 'patch',
         status: isError ? 'failed' : 'completed',
         content: payload,
       });

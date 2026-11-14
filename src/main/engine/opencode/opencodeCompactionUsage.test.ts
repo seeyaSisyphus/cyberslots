@@ -11,8 +11,6 @@ function makeHarness(opts: {
   const toolCards = new ToolCardController({
     emit: (ev) => events.push(ev),
     cleanTitle: 'never',
-    terminalMode: 'full',
-    openMode: 'patch',
     settledGuard: true,
   });
 

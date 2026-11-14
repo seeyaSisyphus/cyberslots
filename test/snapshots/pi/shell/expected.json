@@ -36,11 +36,9 @@
   },
   {
     "content": {
-      "command": "<text:length=18>",
       "text": "<text:length=14>"
     },
     "status": "completed",
-    "title": "<text:length=18>",
     "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
     "toolKind": "execute",
     "toolName": "bash",
@@ -49,11 +47,9 @@
   },
   {
     "content": {
-      "command": "<text:length=18>",
       "text": "<text:length=14>"
     },
     "status": "completed",
-    "title": "<text:length=18>",
     "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
     "toolKind": "execute",
     "toolName": "bash",

@@ -79,4 +79,30 @@ describe('ToolCardRegistry：终态只能 merge', () => {
     expect(first).toHaveLength(1);
     expect(second.map((card) => card.toolCallId)).toEqual(['t5']);
   });
+
+  it('subagent 浅合并：后续帧不带 ids 时清除旧 ids，防止复活已结束的子代理引用', () => {
+    const registry = new ToolCardRegistry();
+    registry.upsert('task-1', 1, {
+      toolKind: 'task',
+      status: 'in_progress',
+      content: {
+        subagent: {
+          ids: ['SubagentReply'],
+          agentType: 'explore',
+        },
+      },
+    });
+    const settled = registry.settle('task-1', 1, {
+      status: 'completed',
+      content: {
+        subagent: {
+          agentType: 'explore',
+          stats: { totalToolUseCount: 2 },
+        },
+      },
+    });
+    expect(settled.content?.subagent?.ids).toBeUndefined();
+    expect(settled.content?.subagent?.agentType).toBe('explore');
+    expect(settled.content?.subagent?.stats).toEqual({ totalToolUseCount: 2 });
+  });
 });

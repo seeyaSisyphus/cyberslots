@@ -31,8 +31,12 @@ import { antigravityDiagnostic as diagnostic, isRecord, num, str } from '../../e
 import type {
   AntigravityCredentialProvider,
   AntigravityCredentialSpec,
+  AntigravityFailoverResult,
   AntigravityQuotaClassifier,
+  AntigravityRecoveryPoolPort,
 } from './ports';
+
+export type { AntigravityFailoverResult, AntigravityRecoveryPoolPort } from './ports';
 
 interface AccountState {
   restrictedAt?: number;
@@ -47,10 +51,6 @@ interface PoolState {
   activeSlot: AntigravityAccountSlotId;
   accounts: Partial<Record<AntigravityAccountSlotId, AccountState>>;
 }
-
-export type AntigravityFailoverResult =
-  | { kind: 'switch'; slot: AntigravityAccountSlotId }
-  | { kind: 'unconfirmed' | 'exhausted' | 'restricted' };
 
 export interface AntigravityAccountPoolOptions {
   rootDir: string;
@@ -873,6 +873,19 @@ export function antigravityCredentialProvider(
   return {
     activeSlot: () => pool.activeSlot,
     credential: (slot) => pool.account(slot ?? pool.activeSlot),
+  };
+}
+
+export function createAntigravityRecoveryPoolPort(deps: {
+  rootDir: () => string;
+  cliPath: () => string | undefined;
+}): AntigravityRecoveryPoolPort {
+  const pool = () => antigravityAccountPool({ rootDir: deps.rootDir(), cliPath: deps.cliPath() });
+  return {
+    multiAccountSupported: () => pool().snapshot().multiAccountSupported === true,
+    findFailover: (slot, modelId) => pool().findFailover(slot, modelId),
+    cancelUsage: (slot) => pool().cancelUsage(slot),
+    markRestricted: (slot) => pool().markRestricted(slot),
   };
 }
 

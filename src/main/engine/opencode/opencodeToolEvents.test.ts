@@ -17,8 +17,6 @@ function createHarness(opts: { bgSettled?: boolean; turnActive?: boolean } = {})
   const toolCards = new ToolCardController({
     emit: (ev) => events.push(ev),
     cleanTitle: 'never',
-    terminalMode: 'full',
-    openMode: 'patch',
     settledGuard: true,
   });
 

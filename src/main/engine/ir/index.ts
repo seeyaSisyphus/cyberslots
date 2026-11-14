@@ -4,6 +4,7 @@ export {
   type CanonicalFrame,
   type CanonicalFrameKind,
   type CanonicalToolUpsertFrame,
+  type ToolCardFrameMode,
 } from './types';
 export {
   assertValidCanonicalFrame,

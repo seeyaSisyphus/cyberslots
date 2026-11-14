@@ -466,6 +466,7 @@ export class ClaudeMessageRouter {
     this.host.toolCards.emitOpen({
       turnId,
       toolCallId: id,
+      mode: 'snapshot',
       title: subject ?? name,
       toolKind: subagent ? 'task' : kind,
       toolName: name,
@@ -615,6 +616,7 @@ export class ClaudeMessageRouter {
     this.host.toolCards.emitSettle({
       turnId,
       toolCallId: id,
+      mode: 'patch',
       status: isError ? 'failed' : 'completed',
       content: buildToolContent({
         background: false,

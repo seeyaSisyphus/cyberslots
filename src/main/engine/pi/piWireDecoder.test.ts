@@ -33,7 +33,7 @@ function readWireLines(scenario: string): unknown[] {
 }
 
 describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
-  it('converges terminal tool.upsert to explicit snapshot mode while keeping delta updates as patch', () => {
+  it('converges tool.upsert to explicit patch mode matching pre-IR Pi terminal semantics', () => {
     const start = decodePiToolStartFrame({
       turnId: 1,
       toolCallId: 'tc-pi-1',
@@ -42,7 +42,7 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
     });
     expect(start).toMatchObject({
       kind: 'tool.upsert',
-      mode: 'snapshot',
+      mode: 'patch',
       toolKind: 'edit',
       locations: ['src/a.ts'],
       status: 'in_progress',
@@ -72,7 +72,7 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
     });
     expect(end).toMatchObject({
       kind: 'tool.upsert',
-      mode: 'snapshot',
+      mode: 'patch',
       status: 'completed',
       content: { text: 'applied' },
     });
@@ -88,6 +88,12 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(terminal).toMatchObject({
       type: 'tool.upsert',
       toolCallId: 'tc-pi-1',
+      status: 'completed',
+      content: {
+        text: 'applied',
+      },
+    });
+    expect(kernel.toolCards.get('tc-pi-1')).toMatchObject({
       status: 'completed',
       locations: ['src/a.ts'],
       content: {
@@ -140,7 +146,7 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
             f.kind === 'tool.upsert' && f.status === 'completed',
         );
         expect(terminalTools.length).toBeGreaterThan(0);
-        expect(terminalTools.every((f) => f.mode === 'snapshot')).toBe(true);
+        expect(terminalTools.every((f) => f.mode === 'patch')).toBe(true);
       }
     }
   });

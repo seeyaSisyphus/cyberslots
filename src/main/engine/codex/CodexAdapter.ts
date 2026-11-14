@@ -19,7 +19,9 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { buildToolCard } from '../toolCard';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { CanonicalLifecycleKernel } from '../ir';
+import type { ToolCardController } from '../lifecycle/toolCardController';
+import { decodeCodexEngineEventToCanonical } from './codexWireDecoder';
 import type { UsageBreakdown } from '../turnUsage';
 import { L } from '../../i18n';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
@@ -185,22 +187,32 @@ export class CodexAdapter implements EngineAdapter {
     return this.turnStream.pendingSteerIds;
   }
 
-  /** 主工具卡 + 压缩卡控制器（`terminalMode: 'declared'`, `openMode: 'full'`, `cleanTitle: 'execute-only'`）。 */
-  private readonly toolCards = new ToolCardController({
-    emit: (ev) => this.emit(ev),
-    getCwd: () => this.opts.cwd,
-    cleanTitle: 'execute-only',
-    terminalMode: 'declared',
-    openMode: 'full',
-  });
+  /** 统一生命周期内核 + 主工具卡/压缩卡控制器（开卡 `'snapshot'`、终态 `'patch'`）。 */
+  private readonly emitSink: EngineEventSink;
+  private readonly emit: EngineEventSink;
+  private readonly kernel: CanonicalLifecycleKernel;
+  private readonly toolCards: ToolCardController;
   private readonly subagents: CodexSubagents;
   private readonly interactions: CodexInteractions;
   private readonly turnStream: CodexTurnStream;
 
   constructor(
     private readonly opts: CodexAdapterOptions,
-    private readonly emit: EngineEventSink,
+    emit: EngineEventSink,
   ) {
+    this.emitSink = emit;
+    this.kernel = new CanonicalLifecycleKernel({
+      emit: (ev) => this.emitSink(ev),
+      toolCardOptions: {
+        getCwd: () => this.opts.cwd,
+        cleanTitle: 'execute-only',
+      },
+    });
+    this.toolCards = this.kernel.toolCards;
+    this.emit = (ev) => {
+      if (ev.type === 'tool.upsert') this.emitSink(ev);
+      else this.kernel.ingest(decodeCodexEngineEventToCanonical(ev));
+    };
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
     this.plan = opts.planMode === true;

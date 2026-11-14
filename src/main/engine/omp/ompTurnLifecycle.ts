@@ -590,7 +590,12 @@ export class OmpTurnLifecycle {
       }
     }
     const toolKind = ompToolKind(toolName);
+    const mode =
+      extra.status === 'completed' || extra.status === 'failed' || extra.status === 'canceled'
+        ? 'snapshot'
+        : 'patch';
     this.host.toolCards.emitUpsert({
+      mode,
       turnId,
       toolCallId,
       ...(cleaned !== undefined ? { title: cleaned } : {}),

@@ -227,13 +227,11 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly questions = new QuestionFlowController<QuestionFlow>({
     emit: (event) => this.emit(event),
   });
-  /** 工具卡状态控制器（`ToolCardController` + `ToolCardRegistry`）。 */
+  /** 工具卡状态控制器（`ToolCardController` + `ToolCardRegistry`，由每帧显式 `mode` 驱动）。 */
   private readonly toolCards = new ToolCardController({
     emit: (event) => this.emit(event),
     getCwd: () => this.opts.cwd,
     cleanTitle: 'always',
-    terminalMode: 'full',
-    openMode: 'patch',
   });
   /** 统一生命周期内核（CanonicalFrame 校验 + 工具卡收敛 + EngineEvent 投影）。 */
   private readonly kernel = new CanonicalLifecycleKernel({

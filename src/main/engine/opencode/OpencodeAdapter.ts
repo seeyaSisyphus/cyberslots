@@ -58,7 +58,8 @@ import type {
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import { buildToolCard, type ToolCardOpts } from '../toolCard';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import type { ToolCardController } from '../lifecycle/toolCardController';
+import { CanonicalLifecycleKernel } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -76,6 +77,10 @@ import {
   errMsg,
   firstString,
 } from './opencodeFrames';
+import {
+  decodeOpencodeEngineEventToCanonical,
+  decodeOpencodeToolUpsertFrame,
+} from './opencodeWireDecoder';
 import { OpencodeCompactionUsage, type OpencodeTokenBucket } from './opencodeCompactionUsage';
 import { OpencodeFormFlow, type PendingFormFlow } from './opencodeFormFlow';
 import { OpencodeSteerController } from './opencodeSteer';
@@ -351,28 +356,16 @@ export class OpencodeAdapter implements EngineAdapter {
   private get toolTitles(): Map<string, string> {
     return this.toolEvents.toolTitles;
   }
-  /** **主工具卡 + 压缩卡控制器**（共享壳 `lifecycle/toolCardController`）：开卡 upsert、终态只能
-   *  settle。v2 的终态帧（success/failed）只带 name + 结果正文，开卡的 `locations` /
-   *  `matches` 等结构原本会在终态整卡重建时丢掉；接 controller 后终态帧按合并态重建，
-   *  开卡结构结构上不可能缺。
+  /** **主工具卡 + 压缩卡控制器**（共享壳 `CanonicalLifecycleKernel` / `ToolCardController`）：
+   *  每条 `tool.upsert` 均通过显式 `mode: 'patch' | 'snapshot'` 决定部分补丁或全量快照，
+   *  消除全局模式开关。
    *
    *  `SUBAGENT_TOOL` 的非终态/普通终态帧自有 `openedChildCards` / `bgTaskCards.settled` 守卫，
    *  不入本台账（避免 `receipt`/`background` 在合并态回吐给终态帧）。 */
-  private readonly toolCards = new ToolCardController({
-    emit: (ev) => this.emit(ev),
-    cleanTitle: 'never',
-    terminalMode: 'full',
-    openMode: 'patch',
-    settledGuard: true,
-  });
-  /**
-   * 引擎会**异步**确认 steer 真正被消费（`session.inbox.delivered`）→ 见 `steer()`。
-   *
-   * 置位后 `SessionManager` 不再「接受即回显」，而是等 `steer.confirmed`
-   * （`SessionManager.steerInner` 的 confirmable 分支，60s 超时兜底仍在）。
-   * 这也是「注入成功 ≠ 模型已看到」这条既有契约的落地：POST 200 只代表进了收件箱。
-   */
-  readonly steerConfirmable = true;
+  private readonly kernel: CanonicalLifecycleKernel;
+  private readonly toolCards: ToolCardController;
+  private readonly emitSink: EngineEventSink;
+  private readonly emit: EngineEventSink;
   /** run-time 实时引导、inbox 确认与撤回状态机。 */
   private readonly steers: OpencodeSteerController;
   /** 单测私有桥接：保留 `pendingSteerAck` 读取入口。 */
@@ -384,8 +377,22 @@ export class OpencodeAdapter implements EngineAdapter {
     private readonly opts: OpencodeAdapterOptions,
     private readonly host: OpencodeServerHostLike,
     private readonly hub: OpencodeEventHubLike,
-    private readonly emit: EngineEventSink,
+    emit: EngineEventSink,
   ) {
+    this.emitSink = emit;
+    this.kernel = new CanonicalLifecycleKernel({
+      emit: (ev) => this.emitSink(ev),
+      toolCardOptions: {
+        cleanTitle: 'never',
+        settledGuard: true,
+      },
+    });
+    this.toolCards = this.kernel.toolCards;
+    this.emit = (ev) => this.kernel.ingest(decodeOpencodeEngineEventToCanonical(ev));
+    const subagentAwareEmit: EngineEventSink = (ev) => {
+      if (ev.type === 'tool.upsert') this.emitSink(ev);
+      else this.emit(ev);
+    };
     this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
@@ -400,7 +407,7 @@ export class OpencodeAdapter implements EngineAdapter {
       toolCards: this.toolCards,
       emit: (ev) => this.emit(ev),
       emitUsageUpdate: (u) => {
-        this.emit({ type: 'usage.update', ...u });
+        this.kernel.ingest({ kind: 'usage.update', ...u });
       },
       api: (path, init) => this.api(path, init),
     });
@@ -411,8 +418,8 @@ export class OpencodeAdapter implements EngineAdapter {
       getTurnStartedAt: () => this.turnStartedAt,
       isDisposed: () => this.disposed,
       subscribeHub: (dir, sid, fn) => this.hub.subscribe(dir, sid, fn),
-      emit: (ev) => this.emit(ev),
-      emitToolSingle: (frame) => this.toolCards.emitSingle(frame),
+      emit: subagentAwareEmit,
+      emitToolSingle: (frame) => this.kernel.ingest(decodeOpencodeToolUpsertFrame(frame, 'snapshot')),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       settleBg: (bgOpts) => this.bg.settle(bgOpts),
       addTurnUsage: (raw, usageOpts) => this.usage.addChildTurnUsage(raw, usageOpts),
@@ -432,7 +439,7 @@ export class OpencodeAdapter implements EngineAdapter {
       questions: this.questions,
       emit: (ev) => this.emit(ev),
       emitQuestionRequest: (req) => {
-        this.emit({ type: 'permission.request', ...req, isQuestion: true });
+        this.kernel.ingest({ kind: 'permission.request', ...req, isQuestion: true });
       },
       pauseWatchdog: () => this.turnWatchdog.pause(),
       resumeWatchdog: () => {
@@ -450,8 +457,8 @@ export class OpencodeAdapter implements EngineAdapter {
       toolCardOpts: TOOL_CARD_OPTS,
       holdTool: (id) => this.turnWatchdog.holdTool(id),
       releaseTool: (id) => this.turnWatchdog.releaseTool(id),
-      emit: (ev) => this.emit(ev),
-      emitPlanUpdate: (turnId, entries) => this.emit({ type: 'plan.update', turnId, entries }),
+      emit: subagentAwareEmit,
+      emitPlanUpdate: (turnId, entries) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
       captureSubagentPrompt: (prompt) => captureTaskPrompt(prompt),
       isBgSettled: (callId) => this.subagents.bgTaskCards.get(callId)?.settled === true,
       onSubagentProgress: (callId, name, childId, desc, agent) => {
@@ -1090,7 +1097,7 @@ export class OpencodeAdapter implements EngineAdapter {
       },
       TOOL_CARD_OPTS,
     );
-    if (opened) this.emit(opened);
+    if (opened) this.emitSink(opened);
   }
 
   /** 子代理元数据（model/stats）单帧下发 —— 运行中就让卡面出现模型徽标。 */

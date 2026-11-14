@@ -35,8 +35,6 @@ function setup() {
   const toolCards = new ToolCardController({
     emit: (e) => events.push(e),
     getCwd: () => '/tmp/project',
-    terminalMode: 'full',
-    openMode: 'patch',
     settled: settledTools,
   });
 

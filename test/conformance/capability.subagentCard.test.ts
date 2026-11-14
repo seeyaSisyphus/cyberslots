@@ -1295,9 +1295,14 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(/captureTaskPrompt/.test(src)).toBe(true);
     expect(/session\/projections/.test(src)).toBe(true);
     expect(/parseSubagentDetail/.test(src)).toBe(true);
+    const decoderSrc = readFileSync(join(process.cwd(), 'src/main/engine/dsh/dshWireDecoder.ts'), 'utf8');
     // 用量**只允许**由子会话读回值映射（不是编造，也不是估算）：
-    // 钉死「stats.totalTokens 的实参必须是 detail.totalTokens」。
-    expect(/stats:\s*\{\s*totalTokens:\s*detail\.totalTokens\s*\}/.test(src)).toBe(true);
+    // 钉死「stats.totalTokens 的实参必须是 detail.totalTokens（直写或经 decodeDshSubagentHydrateFrame 透传）」。
+    expect(
+      /stats:\s*\{\s*totalTokens:\s*detail\.totalTokens\s*\}/.test(src) ||
+        (/decodeDshSubagentHydrateFrame\([\s\S]*?totalTokens:\s*detail\.totalTokens/.test(src) &&
+          /decodeDshSubagentHydrateFrame[\s\S]*?stats:\s*\{\s*totalTokens:\s*input\.totalTokens\s*\}/.test(decoderSrc)),
+    ).toBe(true);
   });
 
   it('★ 穷举：字段表全引擎 × 9 字段无空格，且与面级 native 集合一致', () => {

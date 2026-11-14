@@ -3,7 +3,7 @@
  *
  * 认领时把 v3 名字落到卡上（`subagent.name`），并给 `mode:'unknown'` 的卡打
  * `bgTracking:'detached'`（无逐任务终态通道）。返回 `ToolCardFrame` 交给
- * `ToolCardController.emitOpen` 统一进账与增量补发（terminalMode='full' 才会保留）。
+ * `ToolCardController` / `CanonicalLifecycleKernel` 统一进账与终态收敛（由每帧显式 `mode` 控制）。
  */
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
 

@@ -103,7 +103,7 @@ export class OpencodeToolEvents {
           if (card) this.host.emit(card);
           return;
         }
-        this.host.toolCards.emitOpen(frame);
+        this.host.toolCards.emitOpen({ ...frame, mode: 'patch' });
         return;
       }
       case 'session.tool.progress': {
@@ -144,7 +144,7 @@ export class OpencodeToolEvents {
           if (card) this.host.emit(card);
           return;
         }
-        this.host.toolCards.emitOpen(frame);
+        this.host.toolCards.emitOpen({ ...frame, mode: 'patch' });
         return;
       }
       case 'session.tool.success':
@@ -166,6 +166,7 @@ export class OpencodeToolEvents {
         this.host.toolCards.emitSettle({
           turnId,
           toolCallId: callId,
+          mode: 'snapshot',
           toolName: name,
           toolKind: mapToolKind(name),
           title: this.toolTitles.get(callId) ?? name,

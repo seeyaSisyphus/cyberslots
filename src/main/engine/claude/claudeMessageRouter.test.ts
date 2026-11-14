@@ -15,8 +15,6 @@ function setup() {
     emit,
     getCwd: () => '/tmp/proj',
     cleanTitle: 'execute-only',
-    terminalMode: 'patch',
-    openMode: 'full',
   });
   let lastApiInput = 0;
   const agentInit = new ClaudeAgentInit(

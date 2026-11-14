@@ -124,6 +124,7 @@ import { createAntigravitySessionRecovery } from './antigravity/antigravitySessi
 import { reconcileAntigravityToolHistory } from './antigravity/antigravityAcp';
 import {
   antigravityAccountPool,
+  createAntigravityRecoveryPoolPort,
   disposeAntigravityAccountPool,
   resolveAntigravitySessionAccount,
 } from '../providers/antigravity/accountPool';
@@ -902,11 +903,9 @@ export class SessionManager {
   /** 共享 server 引擎「改不了」不做缓存：归属随时可能翻转（用户先改设置、之后
    *  才开 kimi 会话触发 adopt；或外部实例被停掉后自有 server 接管），缓存会留下
    *  永不消散的假「未应用」/ 漏报。判据见 subagentApplyDegradedFor。 */
-
   private readonly agyRecovery = createAntigravitySessionRecovery({
-    rootDir: () => join(this.userDataDir, 'antigravity'),
-    cliPath: () => this.settings.get().antigravityCliPath,
-    meta: (sessionId) => this.sessions.get(sessionId)?.meta,
+    accountPool: createAntigravityRecoveryPoolPort({ rootDir: () => join(this.userDataDir, 'antigravity'), cliPath: () => this.settings.get().antigravityCliPath }),
+    meta: (id) => this.sessions.get(id)?.meta,
     enabled: (meta) => meta.engine === 'antigravity' && this.settings.get().antigravityAutoSwitch === true && this.policyOf(meta).retryable && !meta.archived,
     handover: (sessionId, slot, replayOriginal) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),

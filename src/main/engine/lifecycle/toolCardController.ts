@@ -24,10 +24,6 @@ import {
 } from './toolCardRegistry';
 
 export type ToolCardFrameMode = 'patch' | 'snapshot';
-/** @deprecated Stage 3F 全引擎切入帧级 `mode: 'patch' | 'snapshot'` 后移除。 */
-export type ToolCardTerminalMode = 'full' | 'declared' | 'patch';
-/** @deprecated Stage 3F 全引擎切入帧级 `mode: 'patch' | 'snapshot'` 后移除。 */
-export type ToolCardOpenMode = 'patch' | 'full';
 
 export interface ToolCardLostContentInfo {
   toolCallId: string;
@@ -38,10 +34,6 @@ export interface ToolCardControllerOptions {
   emit?: (event: ToolUpsertEvent) => void;
   getCwd?: () => string | undefined;
   cleanTitle?: TitleCleanPolicy;
-  /** @deprecated 改由每帧 `mode: 'patch' | 'snapshot'` 显式声明。 */
-  terminalMode?: ToolCardTerminalMode;
-  /** @deprecated 改由每帧 `mode: 'patch' | 'snapshot'` 显式声明。 */
-  openMode?: ToolCardOpenMode;
   settledGuard?: boolean;
   settled?: SettledTools;
   onLostContent?: (info: ToolCardLostContentInfo) => void;
@@ -49,8 +41,6 @@ export interface ToolCardControllerOptions {
 
 export interface ToolCardControllerFrame extends ToolCardFrame {
   mode?: ToolCardFrameMode;
-  /** @deprecated 仅兼容 Codex declared-diff 过渡，Stage 3F 移除。 */
-  declaredOnly?: boolean;
 }
 
 export interface ToolCardControllerCallOpts extends ToolCardOpts {
@@ -142,19 +132,8 @@ function patchFromFrame(frame: ToolCardFrame): ToolCardPatch {
   };
 }
 
-function declaredFrameFields(
-  frame: ToolCardFrame,
-): Pick<ToolCardFrame, 'toolName' | 'toolKind' | 'title' | 'locations'> {
-  return {
-    ...(frame.toolName === undefined ? {} : { toolName: frame.toolName }),
-    ...(frame.toolKind === undefined ? {} : { toolKind: frame.toolKind }),
-    ...(frame.title === undefined ? {} : { title: frame.title }),
-    ...(frame.locations === undefined ? {} : { locations: frame.locations }),
-  };
-}
-
 function stripControllerMeta(frame: ToolCardControllerFrame): ToolCardFrame {
-  const { mode: _mode, declaredOnly: _declaredOnly, ...plain } = frame;
+  const { mode: _mode, ...plain } = frame;
   return plain;
 }
 
@@ -164,16 +143,12 @@ export class ToolCardController {
   private readonly emitFn: ((event: ToolUpsertEvent) => void) | undefined;
   private readonly getCwd: (() => string | undefined) | undefined;
   private readonly cleanTitle: TitleCleanPolicy | undefined;
-  private readonly terminalMode: ToolCardTerminalMode;
-  private readonly openMode: ToolCardOpenMode;
   private readonly onLostContent: ((info: ToolCardLostContentInfo) => void) | undefined;
 
   constructor(options: ToolCardControllerOptions = {}) {
     this.emitFn = options.emit;
     this.getCwd = options.getCwd;
     this.cleanTitle = options.cleanTitle;
-    this.terminalMode = options.terminalMode ?? 'full';
-    this.openMode = options.openMode ?? 'patch';
     this.settled = options.settled ?? (options.settledGuard ? new SettledTools() : undefined);
     this.onLostContent = options.onLostContent;
   }
@@ -190,8 +165,7 @@ export class ToolCardController {
       existing?.turnId ?? frame.turnId,
       patchFromFrame(plain),
     );
-    const effectiveMode: ToolCardFrameMode =
-      frame.mode ?? opts?.mode ?? (this.openMode === 'full' ? 'snapshot' : 'patch');
+    const effectiveMode: ToolCardFrameMode = frame.mode ?? opts?.mode ?? 'patch';
     const targetFrame =
       effectiveMode === 'snapshot' ? toolCardFrameFromState(state, frame.turnId) : plain;
     return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
@@ -224,11 +198,7 @@ export class ToolCardController {
     }
     const mergedOpts = this.mergeOpts(opts);
     const existing = this.registry.get(frame.toolCallId);
-    const effectiveMode: ToolCardFrameMode =
-      frame.mode ?? opts?.mode ?? (this.terminalMode === 'patch' ? 'patch' : 'snapshot');
-    const useDeclared =
-      frame.declaredOnly === true ||
-      (frame.mode === undefined && opts?.mode === undefined && this.terminalMode === 'declared');
+    const effectiveMode: ToolCardFrameMode = frame.mode ?? opts?.mode ?? 'snapshot';
 
     if (existing === undefined) {
       const state = this.registry.openAndSettle(
@@ -237,28 +207,9 @@ export class ToolCardController {
         patchFromFrame(plain),
       );
       const targetFrame =
-        !useDeclared && effectiveMode === 'patch'
+        effectiveMode === 'patch'
           ? { ...plain, status: state.status }
           : toolCardFrameFromState(state, frame.turnId);
-      return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
-    }
-
-    if (useDeclared) {
-      const changed = changedToolContent(existing.content, frame.content);
-      const patch: ToolCardPatch = {
-        ...declaredFrameFields(plain),
-        status: frame.status,
-        ...(changed === undefined ? {} : { content: changed }),
-      };
-      const state = this.registry.settle(frame.toolCallId, existing.turnId, patch);
-      const content = declaredToolContent(state.content, frame.content);
-      const targetFrame: ToolCardFrame = {
-        turnId: frame.turnId,
-        toolCallId: frame.toolCallId,
-        ...declaredFrameFields(plain),
-        status: state.status,
-        ...(content === undefined ? {} : { content }),
-      };
       return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
     }
 

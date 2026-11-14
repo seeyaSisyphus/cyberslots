@@ -34,7 +34,8 @@ import type {
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { killEngineTree } from '../killTree';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import type { ToolCardController } from '../lifecycle/toolCardController';
+import { CanonicalLifecycleKernel } from '../ir';
 import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { createStdioLineReader } from '../stdioLines';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -47,6 +48,7 @@ import { ClaudeMessageRouter } from './claudeMessageRouter';
 import { ClaudeResultRouter } from './claudeResultRouter';
 import { ClaudeSubagents } from './claudeSubagents';
 import { ClaudeSystemRouter } from './claudeSystemRouter';
+import { decodeClaudeEngineEventToCanonical } from './claudeWireDecoder';
 import {
   type ClaudeAdapterOptions,
   type ClaudeMonitorCard,
@@ -135,6 +137,9 @@ export class ClaudeAdapter implements EngineAdapter {
     },
   });
 
+  private readonly emitSink: EngineEventSink;
+  private readonly emit: EngineEventSink;
+  private readonly kernel: CanonicalLifecycleKernel;
   private readonly toolCards: ToolCardController;
   private readonly agentInit: ClaudeAgentInit;
   private readonly subagents: ClaudeSubagents;
@@ -150,26 +155,32 @@ export class ClaudeAdapter implements EngineAdapter {
 
   constructor(
     private readonly opts: ClaudeAdapterOptions,
-    private readonly emit: EngineEventSink,
+    emit: EngineEventSink,
   ) {
+    this.emitSink = emit;
     this.modelId = opts.modelId || 'default';
     this.skillProposals = opts.skillProposals === true;
     this.sessionId = opts.resumeSessionId ? opts.resumeSessionId : opts.forkFromSessionId ? '' : randomUUID();
     if (!opts.resumeSessionId && !opts.forkFromSessionId) this.ownSessionId = true;
 
-    this.toolCards = new ToolCardController({
-      emit: (ev) => this.emit(ev),
-      getCwd: () => this.opts.cwd,
-      cleanTitle: 'execute-only',
-      terminalMode: 'patch',
-      openMode: 'full',
-      onLostContent: ({ toolCallId, lostKeys }) => {
-        log.warn('engine.claude', 'tool card settle lost open structure — repaired in frame', {
-          toolCallId,
-          lostKeys,
-        });
+    this.kernel = new CanonicalLifecycleKernel({
+      emit: (ev) => this.emitSink(ev),
+      toolCardOptions: {
+        getCwd: () => this.opts.cwd,
+        cleanTitle: 'execute-only',
+        onLostContent: ({ toolCallId, lostKeys }) => {
+          log.warn('engine.claude', 'tool card settle lost open structure — repaired in frame', {
+            toolCallId,
+            lostKeys,
+          });
+        },
       },
     });
+    this.toolCards = this.kernel.toolCards;
+    this.emit = (ev) => {
+      if (ev.type === 'tool.upsert') this.emitSink(ev);
+      else this.kernel.ingest(decodeClaudeEngineEventToCanonical(ev));
+    };
 
     this.agentInit = new ClaudeAgentInit(
       {

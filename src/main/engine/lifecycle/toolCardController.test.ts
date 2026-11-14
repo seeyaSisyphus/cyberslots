@@ -86,56 +86,57 @@ describe('toolCardController helpers', () => {
 });
 
 describe('ToolCardController', () => {
-  it('supports openMode patch vs full, dynamic cwd, execute-only title clean, and empty toolCallId', () => {
+  it('supports frame mode patch vs snapshot on open, dynamic cwd, execute-only title clean, and empty toolCallId', () => {
     let cwd = '/repo/work';
-    const patchCtrl = new ToolCardController({
+    const ctrl = new ToolCardController({
       getCwd: () => cwd,
       cleanTitle: 'execute-only',
-      openMode: 'patch',
     });
 
-    expect(patchCtrl.open({ turnId: 1, toolCallId: '', title: 'bad' })).toBeUndefined();
+    expect(ctrl.open({ turnId: 1, toolCallId: '', title: 'bad' })).toBeUndefined();
 
-    const first = patchCtrl.open({
+    const first = ctrl.open({
       turnId: 1,
       toolCallId: 't1',
+      mode: 'patch',
       toolKind: 'edit',
       title: 'Edit file',
       content: { diff: { path: 'a.ts', oldText: 'a', newText: 'b' } },
     });
     expect(first?.content).toEqual({ diff: { path: 'a.ts', oldText: 'a', newText: 'b' } });
 
-    const second = patchCtrl.open({
+    const second = ctrl.open({
       turnId: 1,
       toolCallId: 't1',
+      mode: 'patch',
       content: { text: 'applying' },
     });
     expect(second?.content).toEqual({ text: 'applying' });
-    expect(patchCtrl.get('t1')?.content).toEqual({
+    expect(ctrl.get('t1')?.content).toEqual({
       diff: { path: 'a.ts', oldText: 'a', newText: 'b' },
       text: 'applying',
     });
 
-    const fullCtrl = new ToolCardController({ openMode: 'full' });
-    fullCtrl.open({
+    ctrl.open({
       turnId: 1,
       toolCallId: 'f1',
+      mode: 'snapshot',
       toolKind: 'edit',
       title: 'Edit',
       content: { diff: { path: 'b.ts', oldText: '1', newText: '2' } },
     });
-    const f2 = fullCtrl.open({ turnId: 1, toolCallId: 'f1', content: { text: 'done' } });
+    const f2 = ctrl.open({ turnId: 1, toolCallId: 'f1', mode: 'snapshot', content: { text: 'done' } });
     expect(f2?.content).toEqual({
       diff: { path: 'b.ts', oldText: '1', newText: '2' },
       text: 'done',
     });
     cwd = '/repo/next';
-    expect(patchCtrl.open({ turnId: 1, toolCallId: 'cmd1', toolKind: 'execute', title: `cd ${cwd}; npm test` })?.title).toBe('npm test');
+    expect(ctrl.open({ turnId: 1, toolCallId: 'cmd1', toolKind: 'execute', title: `cd ${cwd}; npm test` })?.title).toBe('npm test');
   });
 
   it('patch updates registry silently while preserving opening metadata and turnId', () => {
     const events: ToolUpsertEvent[] = [];
-    const ctrl = new ToolCardController({ emit: (ev) => events.push(ev), terminalMode: 'full' });
+    const ctrl = new ToolCardController({ emit: (ev) => events.push(ev) });
     ctrl.emitOpen({
       turnId: 1,
       toolCallId: 'p1',
@@ -161,52 +162,12 @@ describe('ToolCardController', () => {
     expect(done?.locations).toEqual(['a.ts']);
   });
 
-  it('declared terminalMode filters unchanged content and emits declared keys while retaining merged state', () => {
-    const ctrl = new ToolCardController({ terminalMode: 'declared', openMode: 'full' });
-    ctrl.open({
-      turnId: 1,
-      toolCallId: 'd1',
-      toolKind: 'execute',
-      title: 'Build',
-      status: 'in_progress',
-      content: { command: 'npm run build', text: 'running' },
-    });
-
-    const settled = ctrl.settle({
-      turnId: 1,
-      toolCallId: 'd1',
-      status: 'completed',
-      content: { command: 'npm run build', text: 'ok' },
-    });
-    expect(settled?.content).toEqual({ command: 'npm run build', text: 'ok' });
-    expect(ctrl.get('d1')?.content).toEqual({ command: 'npm run build', text: 'ok' });
-
-    ctrl.open({
-      turnId: 1,
-      toolCallId: 'd2',
-      toolKind: 'edit',
-      title: 'Edit x.ts',
-      status: 'in_progress',
-      content: { diff: { path: 'x.ts', oldText: 'a', newText: 'b' } },
-    });
-    const settledD2 = ctrl.settle({
-      turnId: 1,
-      toolCallId: 'd2',
-      status: 'completed',
-      content: { text: 'applied' },
-    });
-    expect(settledD2?.content).toEqual({ text: 'applied' });
-    expect(ctrl.get('d2')?.content).toEqual({
-      diff: { path: 'x.ts', oldText: 'a', newText: 'b' },
-      text: 'applied',
-    });
-  });
-
-  it('patch terminalMode emits patch-shaped terminal frames while merging into registry', () => {
-    const ctrl = new ToolCardController({ terminalMode: 'patch' });
+  it('mode=patch emits patch-shaped terminal frames while merging into registry', () => {
+    const ctrl = new ToolCardController();
     ctrl.open({
       turnId: 1,
       toolCallId: 'p2',
+      mode: 'snapshot',
       toolKind: 'edit',
       title: 'Edit p2',
       status: 'in_progress',
@@ -215,6 +176,7 @@ describe('ToolCardController', () => {
     const ev = ctrl.settle({
       turnId: 1,
       toolCallId: 'p2',
+      mode: 'patch',
       status: 'completed',
       content: { text: 'saved' },
     });
@@ -230,7 +192,6 @@ describe('ToolCardController', () => {
     const lostReports: Array<{ toolCallId: string; lostKeys: string[] }> = [];
     const ctrl = new ToolCardController({
       emit: (ev) => events.push(ev),
-      terminalMode: 'full',
       settledGuard: true,
       onLostContent: (info) => lostReports.push(info),
     });
@@ -306,7 +267,7 @@ describe('ToolCardController', () => {
     spy.mockRestore();
   });
 
-  it('terminalMode=patch 遇到 settle 丢键时会把丢失的开卡 content 补回终态帧，并支持注入外部 SettledTools', () => {
+  it('mode=patch 遇到 settle 丢键时会把丢失的开卡 content 补回终态帧，并支持注入外部 SettledTools', () => {
     const events: ToolUpsertEvent[] = [];
     const lostReports: Array<{ toolCallId: string; lostKeys: string[] }> = [];
     const sharedSettled = new SettledTools();
@@ -314,7 +275,6 @@ describe('ToolCardController', () => {
 
     const ctrl = new ToolCardController({
       emit: (ev) => events.push(ev),
-      terminalMode: 'patch',
       settledGuard: true,
       settled: sharedSettled,
       onLostContent: (info) => lostReports.push(info),
@@ -342,19 +302,22 @@ describe('ToolCardController', () => {
       terminal: true,
       content: { text: 'hi' },
     });
-    const settledFrame = ctrl.emitSettle({
-      turnId: 1,
-      toolCallId: 'patch-loss',
-      status: 'completed',
-      content: { text: 'hi' },
-    });
+    const settledFrame = ctrl.emitSettle(
+      {
+        turnId: 1,
+        toolCallId: 'patch-loss',
+        status: 'completed',
+        content: { text: 'hi' },
+      },
+      { mode: 'patch' },
+    );
     expect(lostReports).toEqual([{ toolCallId: 'patch-loss', lostKeys: ['command'] }]);
     expect(settledFrame?.content?.command).toBe('echo hi');
     expect(settledFrame?.content?.text).toBe('hi');
     spy.mockRestore();
   });
 
-  it('每帧显式 mode 覆盖默认 openMode/terminalMode（为去除全局方言开关铺路）', () => {
+  it('每帧显式 mode 控制 patch vs snapshot 投影语义', () => {
     const emitted: ToolUpsertEvent[] = [];
     const ctrl = new ToolCardController({ emit: (e) => emitted.push(e) });
 

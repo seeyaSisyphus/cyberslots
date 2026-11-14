@@ -67,6 +67,7 @@ vi.mock('../../src/main/log/logger', () => ({
 import { AntigravityAdapter } from '../../src/main/engine/antigravity/AntigravityAdapter';
 import { createAntigravityAcpProcess } from '../../src/main/engine/antigravity/AntigravityAcpProcess';
 import type { AntigravitySpawnSpec } from '../../src/main/engine/antigravity/resolveAntigravity';
+import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../src/main/providers/antigravity/antigravityQuota';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
   assertRecordAllowed,
@@ -633,6 +634,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
       }),
       // 回放不应被墙钟看门狗干扰（帧全部瞬间到达；看门狗只测真实静默）。
       turnTimeoutMin: 0,
+      quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
     },
     source.emit,
   );

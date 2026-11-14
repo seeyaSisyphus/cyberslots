@@ -86,6 +86,7 @@ export class ClaudeSystemRouter {
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: this.host.goalRuntime.compactCardIdFor(),
+        mode: 'patch',
         title: L('压缩已中止', 'Compaction cancelled'),
         toolKind: 'compact',
         status: 'canceled',
@@ -259,6 +260,7 @@ export class ClaudeSystemRouter {
     this.host.toolCards.emitSingle({
       turnId,
       toolCallId: this.host.goalRuntime.autoCompactCardIdFor(),
+      mode: 'patch',
       title: L('自动压缩失败', 'Auto-compaction failed'),
       toolKind: 'compact',
       status: 'failed',
@@ -282,6 +284,7 @@ export class ClaudeSystemRouter {
       this.host.toolCards.emitOpen({
         turnId,
         toolCallId: this.host.goalRuntime.compactCardIdFor(),
+        mode: 'snapshot',
         title: L('正在压缩上下文…', 'Compacting context…'),
         toolKind: 'compact',
         status: 'in_progress',
@@ -291,6 +294,7 @@ export class ClaudeSystemRouter {
       this.host.toolCards.emitSingle({
         turnId,
         toolCallId: this.host.goalRuntime.compactCardIdFor(),
+        mode: 'patch',
         title: L('上下文压缩失败', 'Context compaction failed'),
         toolKind: 'compact',
         status: 'failed',
@@ -319,6 +323,7 @@ export class ClaudeSystemRouter {
     this.host.toolCards.emitSingle({
       turnId: this.host.getTurnId(),
       toolCallId: auto ? this.host.goalRuntime.autoCompactCardIdFor() : this.host.goalRuntime.compactCardIdFor(),
+      mode: 'patch',
       title,
       toolKind: 'compact',
       status: 'completed',

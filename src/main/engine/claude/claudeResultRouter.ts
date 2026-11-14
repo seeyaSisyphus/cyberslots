@@ -307,6 +307,7 @@ export class ClaudeResultRouter {
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: this.host.goalRuntime.compactCardIdFor(),
+        mode: 'patch',
         title: failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened'),
         toolKind: 'compact',
         status: failed ? 'failed' : 'canceled',

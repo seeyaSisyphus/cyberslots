@@ -74,7 +74,18 @@ function mergeContent(
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
     const before = merged[key];
-    merged[key] = isPlainObject(before) && isPlainObject(value) ? { ...before, ...value } : value;
+    if (isPlainObject(before) && isPlainObject(value)) {
+      const next = { ...before, ...value };
+      // `subagent.ids` 表示仍在运行中的子代理列表：旧值非空而调用方新发 `subagent` 且不再携带 `ids`
+      // 时说明已无运行中子代理（如 omp 完成/收尾），浅合并不得把旧 `ids` 复活进终态快照。
+      // 若旧 `ids` 本身为空数组（如 qoder 开卡占位），保持原值不变以免无故改写终态结构。
+      if (key === 'subagent' && !('ids' in value) && Array.isArray(before.ids) && before.ids.length > 0) {
+        delete next.ids;
+      }
+      merged[key] = next;
+    } else {
+      merged[key] = value;
+    }
   }
   return Object.keys(merged).length > 0 ? (merged as ToolCallContent) : undefined;
 }

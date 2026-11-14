@@ -22,8 +22,6 @@ function createEventStreamHarness() {
     emit: (e) => events.push(e),
     getCwd: () => '/repo',
     cleanTitle: 'always',
-    terminalMode: 'full',
-    openMode: 'patch',
   });
 
   const subHost: KapSubagentEventsHost = {

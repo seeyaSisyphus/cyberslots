@@ -10,7 +10,6 @@ import { compatAudit } from '../compatAudit';
 import { formatCompactionTitle } from '../compactionFormat';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { buildToolContent } from '../toolCard';
 import {
   addBreakdown,
   diffBreakdown,
@@ -27,12 +26,12 @@ import {
   INCOMPLETE_RESPONSE_RE,
   KNOWN_IGNORED_ITEMS,
   KNOWN_IGNORED_NOTIFICATIONS,
-  mapItemStatus,
   MODEL_NOT_FOUND_ERROR_INFO,
   settleUsageFromSnapshots,
   toBreakdown,
   type CodexJson,
 } from './codexWire';
+import { decodeCodexGoalPayload, decodeCodexItemToToolFrame } from './codexWireDecoder';
 
 export interface CodexTurnStreamHost {
   emit(event: EngineEvent): void;
@@ -113,21 +112,12 @@ export class CodexTurnStream {
   }
 
   emitGoal(raw: CodexJson | null): void {
-    if (!raw) {
+    const goal = decodeCodexGoalPayload(raw);
+    if (!goal) {
       this.lastGoal = null;
       this.host.emitGoalUpdate(null);
       return;
     }
-    const rawStatus = raw.status;
-    const status: GoalInfo['status'] =
-      rawStatus === 'paused' || rawStatus === 'complete' || rawStatus === 'active' ? rawStatus : 'active';
-    const goal: GoalInfo = {
-      objective: String(raw.objective ?? ''),
-      status,
-      tokensUsed: Number(raw.tokensUsed ?? 0),
-      timeUsedSeconds: Number(raw.timeUsedSeconds ?? 0),
-      tokenBudget: raw.tokenBudget == null ? undefined : Number(raw.tokenBudget),
-    };
     this.lastGoal = goal.status === 'complete' ? null : goal;
     this.host.emitGoalUpdate(goal);
   }
@@ -293,13 +283,16 @@ export class CodexTurnStream {
       !this.backgroundIsCompact
     ) {
       const t = formatCompactionTitle(this.compactBeforeUsed, used, size, false);
-      this.toolCards.emitSettle({
-        turnId: this.compactLocalTurnId ?? this.host.getTurnId(),
-        toolCallId: this.compactReportId,
-        title: L(t.zh, t.en),
-        toolKind: 'compact',
-        status: 'completed',
-      });
+      this.toolCards.emitSettle(
+        {
+          turnId: this.compactLocalTurnId ?? this.host.getTurnId(),
+          toolCallId: this.compactReportId,
+          title: L(t.zh, t.en),
+          toolKind: 'compact',
+          status: 'completed',
+        },
+        { mode: 'patch' },
+      );
       this.compactReportId = undefined;
       this.compactBeforeUsed = undefined;
       this.compactCardId = undefined;
@@ -395,6 +388,12 @@ export class CodexTurnStream {
   private onItem(item: CodexJson | undefined, turnId: number, phase: 'started' | 'completed'): void {
     if (!item) return;
     const id = String(item.id ?? '');
+    const toolFrame = decodeCodexItemToToolFrame(item, turnId);
+    if (toolFrame) {
+      const { kind: _kind, ...upsertFrame } = toolFrame;
+      this.toolCards.emitUpsert(upsertFrame);
+      return;
+    }
     switch (item.type) {
       case 'userMessage': {
         const clientId = String(item.clientId ?? '');
@@ -403,61 +402,6 @@ export class CodexTurnStream {
         }
         return;
       }
-      case 'commandExecution': {
-        const status = mapItemStatus(String(item.status ?? 'inProgress'));
-        const command = item.command != null ? String(item.command) : '';
-        this.toolCards.emitUpsert({
-          turnId,
-          toolCallId: id,
-          title: command.trim() || 'command',
-          toolKind: 'execute',
-          status,
-          content: buildToolContent({
-            command: item.command != null ? command : undefined,
-            text: item.aggregatedOutput ? String(item.aggregatedOutput) : undefined,
-          }),
-        });
-        return;
-      }
-      case 'fileChange': {
-        const changes = Array.isArray(item.changes) ? item.changes : [];
-        const paths = changes
-          .filter((c): c is CodexJson => !!c && typeof c === 'object' && !Array.isArray(c))
-          .map((c) => String(c.path ?? ''))
-          .filter(Boolean);
-        const status = mapItemStatus(String(item.status ?? 'inProgress'));
-        this.toolCards.emitUpsert({
-          turnId,
-          toolCallId: id,
-          title: paths.length
-            ? `${L('修改', 'Edit')} ${paths.map((p) => p.split(/[\\/]/).pop()).join(', ')}`
-            : L('修改文件', 'Edit files'),
-          toolKind: 'edit',
-          status,
-          locations: paths,
-        });
-        return;
-      }
-      case 'mcpToolCall': {
-        const status = mapItemStatus(String(item.status ?? 'inProgress'));
-        this.toolCards.emitUpsert({
-          turnId,
-          toolCallId: id,
-          title: `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`,
-          toolKind: 'other',
-          status,
-        });
-        return;
-      }
-      case 'webSearch':
-        this.toolCards.emitSettle({
-          turnId,
-          toolCallId: id,
-          title: `${L('搜索', 'Search')}: ${String(item.query ?? '')}`,
-          toolKind: 'fetch',
-          status: 'completed',
-        });
-        return;
       case 'collabToolCall':
       case 'collabAgentToolCall':
         this.subagents.handleCollabToolCall(item, id, turnId);
@@ -497,22 +441,28 @@ export class CodexTurnStream {
       this.compactCardId = id;
       this.compactLocalTurnId = compactTurnId;
       this.compactCardSettled = false;
-      this.toolCards.emitOpen({
-        turnId: compactTurnId,
-        toolCallId: id,
-        title: L('正在压缩上下文…', 'Compacting context…'),
-        toolKind: 'compact',
-        status: 'in_progress',
-      });
+      this.toolCards.emitOpen(
+        {
+          turnId: compactTurnId,
+          toolCallId: id,
+          title: L('正在压缩上下文…', 'Compacting context…'),
+          toolKind: 'compact',
+          status: 'in_progress',
+        },
+        { mode: 'snapshot' },
+      );
       return;
     }
-    this.toolCards.emitSettle({
-      turnId: compactTurnId,
-      toolCallId: id,
-      title: L('已压缩上下文', 'Context compacted'),
-      toolKind: 'compact',
-      status: 'completed',
-    });
+    this.toolCards.emitSettle(
+      {
+        turnId: compactTurnId,
+        toolCallId: id,
+        title: L('已压缩上下文', 'Context compacted'),
+        toolKind: 'compact',
+        status: 'completed',
+      },
+      { mode: 'patch' },
+    );
     this.compactReportId = id;
     this.compactCardId = id;
     this.compactLocalTurnId = compactTurnId;
@@ -584,17 +534,20 @@ export class CodexTurnStream {
     if (ok) {
       log.warn('engine.codex', 'compaction card settled without completion frame', { turnId, cardId });
     }
-    this.toolCards.emitSettle({
-      turnId: this.compactLocalTurnId ?? turnId,
-      toolCallId: cardId,
-      title: ok
-        ? L('已压缩上下文', 'Context compacted')
-        : failed
-          ? L('上下文压缩失败', 'Context compaction failed')
-          : L('未发生压缩', 'No compaction happened'),
-      toolKind: 'compact',
-      status: ok ? 'completed' : failed ? 'failed' : 'canceled',
-    });
+    this.toolCards.emitSettle(
+      {
+        turnId: this.compactLocalTurnId ?? turnId,
+        toolCallId: cardId,
+        title: ok
+          ? L('已压缩上下文', 'Context compacted')
+          : failed
+            ? L('上下文压缩失败', 'Context compaction failed')
+            : L('未发生压缩', 'No compaction happened'),
+        toolKind: 'compact',
+        status: ok ? 'completed' : failed ? 'failed' : 'canceled',
+      },
+      { mode: 'patch' },
+    );
     this.compactCardSettled = true;
     if (ok && this.compactReportId == null) this.compactReportId = cardId;
   }

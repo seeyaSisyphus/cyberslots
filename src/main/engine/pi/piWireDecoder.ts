@@ -3,9 +3,8 @@
  *
  * 设计约束（Stage 3）：
  *  · 纯函数模块：零 class、零 async/await、零 IO / logger / Registry / Controller 依赖；
- *  · `tool.upsert` 显式声明 `mode: 'snapshot' | 'patch'`：开卡与终态（`tool_execution_end` /
- *    `turn_end`）一律传 `'snapshot'` 以保留开卡的 `locations` / `content.diff` / `content.command`，
- *    增量日志 `tool_execution_update` 传 `'patch'`；
+ *  · `tool.upsert` 显式声明 `mode: 'patch' | 'snapshot'`：沿用 Pi 既有的补丁语义（开卡、`tool_execution_update`
+ *    与终态 `tool_execution_end` / `turn_end` 均传 `'patch'`，由 `ToolCardController` 防回退并在终态保留结构）；
  *  · 直接复用于 `PiAdapter` 与 `piWireDecoder.test.ts` 的真实 `wire.jsonl` 回放验证。
  */
 
@@ -69,7 +68,7 @@ export function decodePiToolStartFrame(input: {
   const title = piToolTitle(input.toolName, input.args);
   return {
     kind: 'tool.upsert',
-    mode: input.mode ?? 'snapshot',
+    mode: input.mode ?? 'patch',
     turnId: input.turnId,
     toolCallId: input.toolCallId,
     toolName: input.toolName,
@@ -114,7 +113,7 @@ export function decodePiToolEndFrame(input: {
   const status: ToolCallStatus = piToolStatus(input.isError);
   return {
     kind: 'tool.upsert',
-    mode: 'snapshot',
+    mode: 'patch',
     turnId: input.turnId,
     toolCallId: input.toolCallId,
     ...(name ? { toolName: name } : {}),

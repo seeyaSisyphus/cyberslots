@@ -7,12 +7,19 @@ import { accessSync, constants as fsConstants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 
-import type { PermissionMode, PlanEntry, ToolCallStatus, UsageInfo } from '@shared/types';
+import type { PermissionMode, UsageInfo } from '@shared/types';
 import { ensureZstdReady, zstdBackend, zstdDecompressFrame } from '../codec/zstdFrames';
 import type { SubagentStream } from '../subagentStream';
 import { breakdownOf, diffBreakdown, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import {
+  buildCodexPlanEntries,
+  CODEX_INCOMPLETE_RESPONSE_RE,
+  CODEX_MODEL_NOT_FOUND_ERROR_INFO,
+  codexErrorCodeFromError,
+  mapCodexItemStatus,
+} from './codexWireDecoder';
 import { errorMessage } from './rpc';
 
 export type CodexJson = Record<string, unknown>;
@@ -61,7 +68,7 @@ export const SURFACED_WARNING_MAX = 32;
 export const SETTINGS_TIMEOUT_MS = 5_000;
 
 /** 0.165 起 model 不存在 = 终态（codex-rs #56445）。 */
-export const MODEL_NOT_FOUND_ERROR_INFO = 'modelNotFound';
+export const MODEL_NOT_FOUND_ERROR_INFO = CODEX_MODEL_NOT_FOUND_ERROR_INFO;
 
 /** v1 专有协作工具。 */
 export const V1_ONLY_COLLAB_TOOLS = new Set(['send_input', 'resume_agent', 'close_agent']);
@@ -79,7 +86,7 @@ export const SUBAGENT_ROLLOUT_CHUNK_BYTES = 256 * 1024;
 export const SUBAGENT_ROLLOUT_ZSTD_MAX_BYTES = 4 * 1024 * 1024;
 
 /** codex ≥0.163 的不完整响应终态错误文案（codex-rs #53451）。 */
-export const INCOMPLETE_RESPONSE_RE = /incomplete response returned/i;
+export const INCOMPLETE_RESPONSE_RE = CODEX_INCOMPLETE_RESPONSE_RE;
 
 /** `thread/list` 元数据拉取超时（非关键路径）。 */
 export const SUBAGENT_META_TIMEOUT_MS = 8000;
@@ -161,10 +168,7 @@ export interface PendingQuestionFlow {
 }
 
 /** 引擎错误对象 → 语言无关错误码（`codexErrorInfo` 原文）。 */
-export function codexErrorCode(err: CodexJson | undefined): string | undefined {
-  const info = err?.codexErrorInfo;
-  return typeof info === 'string' && info ? info : undefined;
-}
+export const codexErrorCode = codexErrorCodeFromError;
 
 /** thread 级 token 快照（`total` / `last`）→ 归一三元组。 */
 export function toBreakdown(raw: CodexJson | undefined): UsageBreakdown | undefined {
@@ -176,19 +180,7 @@ export function toBreakdown(raw: CodexJson | undefined): UsageBreakdown | undefi
   };
 }
 
-export function mapItemStatus(s: string): ToolCallStatus {
-  switch (s) {
-    case 'inProgress':
-      return 'in_progress';
-    case 'completed':
-      return 'completed';
-    case 'failed':
-    case 'declined':
-      return 'failed';
-    default:
-      return 'pending';
-  }
-}
+export const mapItemStatus = mapCodexItemStatus;
 
 /** 缓冲区末尾的最后一行非空文本（子代理卡进度行）。 */
 export function lastLine(buf: string): string {
@@ -369,23 +361,7 @@ export function classifyError(err: unknown): 'client' | 'engine' | 'provider' {
   return 'engine';
 }
 
-export function buildPlanEntries(raw: unknown): PlanEntry[] {
-  const list = Array.isArray(raw) ? raw : [];
-  const entries: PlanEntry[] = [];
-  for (const item of list) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const p = item as CodexJson;
-    const rawStatus = p.status;
-    const status: PlanEntry['status'] =
-      rawStatus === 'completed' || rawStatus === 'in_progress' || rawStatus === 'pending'
-        ? rawStatus
-        : rawStatus === 'inProgress'
-          ? 'in_progress'
-          : 'pending';
-    entries.push({ content: String(p.step ?? ''), status });
-  }
-  return entries;
-}
+export const buildPlanEntries = buildCodexPlanEntries;
 
 /** 由 `total` 差值与引擎单次快照（`last`）构造结算行。 */
 export function settleUsageFromSnapshots(

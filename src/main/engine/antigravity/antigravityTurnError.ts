@@ -10,8 +10,12 @@
  */
 import { L } from '../../i18n';
 import { isAntigravityAuthRequired } from './antigravityProtocol';
-import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../providers/antigravity/antigravityQuota';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
+
+const NOOP_QUOTA_CLASSIFIER: AntigravityQuotaClassifier = {
+  quotaNotice: () => undefined,
+  classifyAccountError: () => 'unavailable',
+};
 
 export interface AntigravityTurnError {
   message: string;
@@ -22,7 +26,7 @@ export interface AntigravityTurnError {
 
 export function classifyAntigravityTurnError(
   detail: string,
-  quota: AntigravityQuotaClassifier = DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+  quota: AntigravityQuotaClassifier = NOOP_QUOTA_CLASSIFIER,
 ): AntigravityTurnError {
   if (isAntigravityAuthRequired({ code: -32000, message: detail })) {
     return {

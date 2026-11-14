@@ -22,3 +22,14 @@ export interface AntigravityCredentialProvider {
   activeSlot(): AntigravityAccountSlotId;
   credential(slot?: AntigravityAccountSlotId): AntigravityCredentialSpec;
 }
+
+export type AntigravityFailoverResult =
+  | { kind: 'switch'; slot: AntigravityAccountSlotId }
+  | { kind: 'unconfirmed' | 'exhausted' | 'restricted' };
+
+export interface AntigravityRecoveryPoolPort {
+  multiAccountSupported(): boolean;
+  findFailover(slot: AntigravityAccountSlotId, modelId: string): Promise<AntigravityFailoverResult>;
+  cancelUsage(slot: AntigravityAccountSlotId): void;
+  markRestricted(slot: AntigravityAccountSlotId): void;
+}

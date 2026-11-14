@@ -243,6 +243,7 @@ export class OpencodeCompactionUsage {
     this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId: this.compactionCardId,
+      mode: 'patch',
       title: L('正在压缩上下文', 'Compacting context'),
       toolKind: 'compact',
       status: 'in_progress',
@@ -256,6 +257,7 @@ export class OpencodeCompactionUsage {
       this.host.toolCards.emitOpen({
         turnId: this.host.getTurnId(),
         toolCallId: this.compactionCardId,
+        mode: 'patch',
         title: L('正在压缩上下文', 'Compacting context'),
         toolKind: 'compact',
         status: 'in_progress',
@@ -289,6 +291,7 @@ export class OpencodeCompactionUsage {
     this.host.toolCards.emitSettle({
       turnId: this.host.getTurnId(),
       toolCallId: this.compactionCardId || syntheticCardId('compact'),
+      mode: 'snapshot',
       title: ok ? L('已压缩上下文', 'Context compacted') : L('压缩失败', 'Compaction failed'),
       toolKind: 'compact',
       status: ok ? 'completed' : 'failed',

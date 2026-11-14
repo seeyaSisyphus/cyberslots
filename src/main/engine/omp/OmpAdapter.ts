@@ -30,12 +30,13 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { CanonicalLifecycleKernel } from '../ir';
 import { BackgroundLedger } from '../backgroundLedger';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import type { ToolCardController } from '../lifecycle/toolCardController';
 import type { SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
-import { SettledTools, buildToolCard } from '../toolCard';
+import { SettledTools } from '../toolCard';
 import { OmpApprovalMode } from './approvalMode';
 import { TOOL_APPROVAL_APPROVE } from './approvalTitle';
 import { OmpCompactCards } from './compactCard';
@@ -50,7 +51,15 @@ import { OmpSubagentBatch } from './ompSubagentBatch';
 import { OmpSubagentCoordinator } from './ompSubagentCoordinator';
 import { OmpTurnLifecycle } from './ompTurnLifecycle';
 import {
-  AVAILABLE_MODES,
+  decodeOmpEngineEventToCanonical,
+  decodeOmpErrorFrame,
+  decodeOmpModesFrame,
+  decodeOmpModelsFrame,
+  decodeOmpSessionStatusFrame,
+  decodeOmpSubagentDurationFrame,
+  decodeOmpTaskToolCardFrame,
+} from './ompWireDecoder';
+import {
   type ActiveTurn,
   CONTROL_REQUEST_TIMEOUT_MS,
   DEFERRED_FRAMES,
@@ -86,6 +95,7 @@ export class OmpAdapter implements EngineAdapter {
   private readonly turnWatchdog: TurnWatchdog;
   private readonly turnUsage = new TurnUsageAccumulator();
   private readonly settledTools = new SettledTools();
+  private readonly kernel: CanonicalLifecycleKernel;
   private readonly toolCards: ToolCardController;
   private readonly bgLedger: BackgroundLedger;
   private readonly compactCards: OmpCompactCards;
@@ -101,8 +111,18 @@ export class OmpAdapter implements EngineAdapter {
 
   constructor(
     private readonly opts: OmpAdapterOptions,
-    private readonly emit: EngineEventSink,
+    emit: EngineEventSink,
   ) {
+    this.kernel = new CanonicalLifecycleKernel({
+      emit,
+      toolCardOptions: {
+        getCwd: () => this.opts.cwd,
+        settled: this.settledTools,
+      },
+    });
+    this.toolCards = this.kernel.toolCards;
+    const kernelEmit: EngineEventSink = (ev) => this.kernel.ingest(decodeOmpEngineEventToCanonical(ev));
+
     this.approvalMode = new OmpApprovalMode(opts.permissionMode, {
       hasActiveTurn: () => this.activeTurn !== undefined,
       hasSession: () => this.engineSessionId.length > 0,
@@ -116,19 +136,12 @@ export class OmpAdapter implements EngineAdapter {
           'client',
           `${L('切换权限模式失败（引擎重启未完成）', 'Failed to switch permission mode (engine restart incomplete)')}: ${detail}`,
         ),
-      reportStatus: () => this.emit({ type: 'session.status', status: 'error', detail: 'respawn-failed' }),
+      reportStatus: () => this.kernel.ingest(decodeOmpSessionStatusFrame('error', 'respawn-failed')),
       logError: (message, mode, err) => log.error('engine.omp', message, { mode }, err),
-    });
-    this.toolCards = new ToolCardController({
-      emit: (ev) => this.emit(ev),
-      getCwd: () => this.opts.cwd,
-      terminalMode: 'full',
-      openMode: 'patch',
-      settled: this.settledTools,
     });
     this.bgLedger = new BackgroundLedger(
       {
-        emit: (status) => this.emit({ type: 'background.status', ...status }),
+        emit: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
         log: (message, fields) => log.debug('engine.omp', message, fields ?? {}),
       },
       { pendingChannel: false },
@@ -139,7 +152,8 @@ export class OmpAdapter implements EngineAdapter {
       () => this.onTurnWatchdogKill(),
     );
     this.compactCards = new OmpCompactCards({
-      emit: (event) => this.emit(event),
+      emit: kernelEmit,
+      ingest: (frame) => this.kernel.ingest(frame),
       turnId: () => (this.activeTurn ? this.activeTurn.id : this.ensureTurn(false)),
       cardOpts: () => ({ cwd: this.opts.cwd, settled: this.settledTools }),
       windows: () => ({
@@ -158,16 +172,12 @@ export class OmpAdapter implements EngineAdapter {
         this.subagentCoord.onSubagentStream(viewKey, frame),
       emitSubagentCard: (view, extra) => this.subagentCoord.emitSubagentCard(view, extra),
       emitSubagentDuration: (turnId, durationMs) => {
-        this.emit({
-          type: 'usage.subagent-duration',
-          ...(turnId !== undefined ? { turnId } : {}),
-          durationMs,
-        });
+        this.kernel.ingest(decodeOmpSubagentDurationFrame(durationMs, turnId));
       },
     });
     this.background = new OmpBackgroundJobs({
       bgLedger: this.bgLedger,
-      emit: (ev) => this.emit(ev),
+      emit,
       getSpawnGen: () => this.spawnGen,
       getToolTitle: (toolCallId) => this.turnLifecycle.toolTitles.get(toolCallId),
       findViewByEngineId: (id) => this.subagentBatch.findViewByEngineId(id),
@@ -187,23 +197,11 @@ export class OmpAdapter implements EngineAdapter {
       isSessionSettled: () => this.turnLifecycle.sessionSettled,
       requireTransport: () => this.requireTransport(),
       emitTaskToolCard: (input) => {
-        const card = buildToolCard(
-          {
-            turnId: input.turnId,
-            toolCallId: input.toolCallId,
-            toolKind: 'task',
-            toolName: 'task',
-            ...(input.title !== undefined ? { title: input.title } : {}),
-            ...(input.status !== undefined ? { status: input.status } : {}),
-            ...(input.content !== undefined ? { content: input.content } : {}),
-          },
-          { cwd: this.opts.cwd, settled: this.settledTools },
-        );
-        if (card) this.emit(card);
+        this.kernel.ingest(decodeOmpTaskToolCardFrame(input));
       },
     });
     this.controlPlane = new OmpControlPlane({
-      emit: (ev) => this.emit(ev),
+      emit: kernelEmit,
       turnWatchdog: this.turnWatchdog,
       approvalMode: this.approvalMode,
       getCwd: () => this.opts.cwd,
@@ -215,10 +213,10 @@ export class OmpAdapter implements EngineAdapter {
       requireTransport: () => this.requireTransport(),
       emitError: (source, message, code, status, transient) =>
         this.emitError(source, message, code, status, transient),
-      emitQuestionRequest: (req) => this.emit({ type: 'permission.request', ...req, isQuestion: true }),
+      emitQuestionRequest: (req) => kernelEmit({ type: 'permission.request', ...req, isQuestion: true }),
     });
     this.runtimeSync = new OmpRuntimeSync({
-      emit: (ev) => this.emit(ev),
+      emit: kernelEmit,
       compactCards: this.compactCards,
       getInitialModelId: () => this.opts.modelId,
       getResumeSessionIdOpt: () => this.opts.resumeSessionId,
@@ -234,16 +232,16 @@ export class OmpAdapter implements EngineAdapter {
       requestQuiet: (command, label) => this.requestQuiet(command, label),
       emitError: (source, message, code) => this.emitError(source, message, code),
       emitPlanUpdate: (turnId, entries, sessionLevel) =>
-        this.emit({ type: 'plan.update', turnId, ...(sessionLevel ? { sessionLevel: true } : {}), entries }),
+        kernelEmit({ type: 'plan.update', turnId, ...(sessionLevel ? { sessionLevel: true } : {}), entries }),
       emitUsageUpdate: (used, size, origin) =>
-        this.emit({ type: 'usage.update', used, size, ...(origin ? { origin } : {}) }),
-      emitGoalUpdate: (goal: GoalInfo | null) => this.emit({ type: 'goal.update', goal }),
+        kernelEmit({ type: 'usage.update', used, size, ...(origin ? { origin } : {}) }),
+      emitGoalUpdate: (goal: GoalInfo | null) => kernelEmit({ type: 'goal.update', goal }),
       emitThinkingUpdate: (current, available, model) =>
-        this.emit({ type: 'thinking.update', current, available, ...(model ? { model } : {}) }),
+        kernelEmit({ type: 'thinking.update', current, available, ...(model ? { model } : {}) }),
     });
     this.commandsReady = this.runtimeSync.commandsReady;
     this.turnLifecycle = new OmpTurnLifecycle({
-      emit: (ev) => this.emit(ev),
+      emit: kernelEmit,
       turnWatchdog: this.turnWatchdog,
       turnUsage: this.turnUsage,
       toolCards: this.toolCards,
@@ -329,7 +327,7 @@ export class OmpAdapter implements EngineAdapter {
   // ---------------------------------------------------------------- lifecycle
 
   async start(): Promise<{ engineSessionId: string }> {
-    this.emit({ type: 'session.status', status: 'starting' });
+    this.kernel.ingest(decodeOmpSessionStatusFrame('starting'));
     this.subagentBatch.subagentUsage.begin();
     this.background.resetBackgroundLedger();
     await this.ensureResumeModel();
@@ -364,14 +362,10 @@ export class OmpAdapter implements EngineAdapter {
 
     this.emitModes();
     if (this.runtimeSync.currentModelId) {
-      this.emit({
-        type: 'models.update',
-        current: this.runtimeSync.currentModelId,
-        available: this.runtimeSync.modelValues,
-      });
+      this.kernel.ingest(decodeOmpModelsFrame(this.runtimeSync.currentModelId, this.runtimeSync.modelValues));
     }
     void this.runtimeSync.refreshModelCatalog();
-    this.emit({ type: 'session.status', status: 'idle' });
+    this.kernel.ingest(decodeOmpSessionStatusFrame('idle'));
     return { engineSessionId: this.engineSessionId };
   }
 
@@ -747,34 +741,36 @@ export class OmpAdapter implements EngineAdapter {
       idleMin: min,
       turnId: this.activeTurn.id,
     });
-    this.emit({
-      type: 'error',
-      turnId: this.activeTurn.id,
-      source: 'client',
-      message: L(
-        `omp 回合无响应（${min} 分钟无活动），已发送中断信号`,
-        `omp turn unresponsive (no activity for ${min} min) — interrupt sent`,
-      ),
-      code: 'watchdog-idle-timeout',
-      transient: true,
-    });
+    this.kernel.ingest(
+      decodeOmpErrorFrame({
+        turnId: this.activeTurn.id,
+        source: 'client',
+        message: L(
+          `omp 回合无响应（${min} 分钟无活动），已发送中断信号`,
+          `omp turn unresponsive (no activity for ${min} min) — interrupt sent`,
+        ),
+        code: 'watchdog-idle-timeout',
+        transient: true,
+      }),
+    );
     void this.cancel().catch(() => undefined);
   }
 
   private onTurnWatchdogKill(): void {
     if (!this.activeTurn) return;
     log.warn('engine.omp', 'cancel failed to recover the turn — disposing engine');
-    this.emit({
-      type: 'error',
-      turnId: this.activeTurn.id,
-      source: 'client',
-      message: L(
-        'omp 中断无效，已结束引擎进程（下次发消息自动恢复会话）',
-        'omp interrupt ineffective — engine disposed (session auto-resumes on next message)',
-      ),
-      code: 'watchdog-kill-escalated',
-      transient: true,
-    });
+    this.kernel.ingest(
+      decodeOmpErrorFrame({
+        turnId: this.activeTurn.id,
+        source: 'client',
+        message: L(
+          'omp 中断无效，已结束引擎进程（下次发消息自动恢复会话）',
+          'omp interrupt ineffective — engine disposed (session auto-resumes on next message)',
+        ),
+        code: 'watchdog-kill-escalated',
+        transient: true,
+      }),
+    );
     const pending = this.turnLifecycle.pendingPrompt;
     this.turnLifecycle.pendingPrompt = undefined;
     pending?.reject(new Error(L('omp 回合无响应，已结束引擎进程', 'omp turn unresponsive — engine disposed')));
@@ -806,7 +802,7 @@ export class OmpAdapter implements EngineAdapter {
         : `${L('omp 进程意外退出', 'omp process exited unexpectedly')} (code=${exit.code ?? 'null'} signal=${exit.signal ?? 'none'})`;
 
     this.emitError('engine', fullMessage, 'omp-exit');
-    this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
+    this.kernel.ingest(decodeOmpSessionStatusFrame('error', 'engine-exited'));
     const pending = this.turnLifecycle.pendingPrompt;
     this.turnLifecycle.pendingPrompt = undefined;
     this.turnLifecycle.activeTurn = undefined;
@@ -838,18 +834,14 @@ export class OmpAdapter implements EngineAdapter {
     await this.controlPlane.registerHostTools();
     this.emitModes();
     if (this.runtimeSync.currentModelId) {
-      this.emit({
-        type: 'models.update',
-        current: this.runtimeSync.currentModelId,
-        available: this.runtimeSync.modelValues,
-      });
+      this.kernel.ingest(decodeOmpModelsFrame(this.runtimeSync.currentModelId, this.runtimeSync.modelValues));
     }
-    this.emit({ type: 'session.status', status: 'idle' });
+    this.kernel.ingest(decodeOmpSessionStatusFrame('idle'));
     return this.approvalMode.spawned;
   }
 
   private emitModes(): void {
-    this.emit({ type: 'modes.update', current: this.approvalMode.mode, available: AVAILABLE_MODES, planMode: false });
+    this.kernel.ingest(decodeOmpModesFrame(this.approvalMode.mode));
   }
 
   private emitError(
@@ -860,18 +852,17 @@ export class OmpAdapter implements EngineAdapter {
     transient?: boolean,
     retry?: { text?: string; displayText?: string; maxAttempts?: number },
   ): void {
-    this.emit({
-      type: 'error',
-      ...(this.activeTurn ? { turnId: this.activeTurn.id } : {}),
-      source,
-      message,
-      ...(code ? { code } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(transient !== undefined ? { transient } : {}),
-      ...(retry?.text ? { retryText: retry.text } : {}),
-      ...(retry?.displayText ? { retryDisplayText: retry.displayText } : {}),
-      ...(retry?.maxAttempts !== undefined ? { retryMaxAttempts: retry.maxAttempts } : {}),
-    });
+    this.kernel.ingest(
+      decodeOmpErrorFrame({
+        ...(this.activeTurn ? { turnId: this.activeTurn.id } : {}),
+        source,
+        message,
+        ...(code ? { code } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(transient !== undefined ? { transient } : {}),
+        ...(retry ? { retry } : {}),
+      }),
+    );
   }
 
   private async requestQuiet(command: OmpFrame, label: string): Promise<void> {

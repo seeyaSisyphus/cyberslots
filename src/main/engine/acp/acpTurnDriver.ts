@@ -200,9 +200,20 @@ export class AcpTurnDriver<
     }
   }
 
-  dispose(): void {
+  dispose(opts?: { cancelActiveTurn?: boolean }): void {
+    const cancelActiveTurn = opts?.cancelActiveTurn ?? true;
     if (this.turnActive) {
-      this.finishTurn('cancelled');
+      if (cancelActiveTurn) {
+        this.finishTurn('cancelled');
+      } else {
+        // 个别引擎（如 Qoder，见契约 529）dispose 只发 session.status=closed，不补 turn.ended。
+        const done = this.turnDone;
+        this.turnDone = undefined;
+        this.turnActive = false;
+        this.selfResumed = false;
+        this.opts.core.finishTurnUsage();
+        done?.();
+      }
     }
     this.opts.watchdog.disarm();
     this.opts.onCancelPermissions?.('dispose');

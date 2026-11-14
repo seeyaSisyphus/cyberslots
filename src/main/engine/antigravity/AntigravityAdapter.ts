@@ -82,8 +82,12 @@ import {
   type AntigravityFailureLogMark,
 } from './antigravityFailure';
 import { isAntigravityAuthRequired, isRecord, parseAntigravityInitialize, str } from './antigravityProtocol';
-import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../providers/antigravity/antigravityQuota';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
+
+const NOOP_QUOTA_CLASSIFIER: AntigravityQuotaClassifier = {
+  quotaNotice: () => undefined,
+  classifyAccountError: () => 'unavailable',
+};
 import {
   classifyAntigravityTurnError,
   type AntigravityTurnError,
@@ -268,7 +272,7 @@ export class AntigravityAdapter implements EngineAdapter {
     private readonly opts: AntigravityAdapterOptions,
     private readonly emit: EngineEventSink,
   ) {
-    this.quota = opts.quota ?? DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER;
+    this.quota = opts.quota ?? NOOP_QUOTA_CLASSIFIER;
     this.selfResumedQuiet = new SelfResumedQuiet(opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS);
     this.background = new BackgroundLedger(
       { emit: (status) => this.kernel.ingest({ kind: 'background.status', ...status }) },
@@ -331,7 +335,6 @@ export class AntigravityAdapter implements EngineAdapter {
     this.core = new AcpSessionCore<PendingPermission, SessionConfigOption>({
       emit: (ev) => this.emit(ev),
       getCwd: () => this.opts.cwd,
-      toolOpenMode: 'patch',
       initialContextSize: opts.contextWindow ?? 0,
       onToolNonTerminal: (id) => {
         if (this.selfResumed) this.liveToolIds.add(id);
@@ -1303,9 +1306,12 @@ export class AntigravityAdapter implements EngineAdapter {
     const effectiveTitle = decoded.toolFrame.title ?? id;
     this.turnWatchdog.feed();
     if (!isTerminal(status)) {
+      this.turnWatchdog.holdTool(id);
       if (this.selfResumed) this.liveToolIds.add(id);
     } else {
+      this.turnWatchdog.releaseTool(id);
       this.liveToolIds.delete(id);
+      this.core.toolArgs.delete(id);
     }
     this.kernel.ingest(decoded.toolFrame);
     this.subagents.dispatch(update, rawInput, status, effectiveTitle, mergedExtra?.receipt === false);

@@ -15,6 +15,7 @@ import type {
 } from '@shared/types';
 import type { ErrorDetail, ErrorRawDetail } from '@shared/errorDetail';
 import type { ToolCardFrameMode } from '../lifecycle/toolCardController';
+export type { ToolCardFrameMode };
 
 /**
  * Canonical IR —— 适配器协议解码器与生命周期内核之间的统一中间帧（Stage 3）。
@@ -22,8 +23,8 @@ import type { ToolCardFrameMode } from '../lifecycle/toolCardController';
  * 设计约束：
  *  1. 只承接「适配器可从引擎协议解码的帧」（host / product 事件如 `cron.*`、
  *     `remote.*`、`background.task.*`、`session.dispatch*` 不在此列）；
- *  2. 工具卡帧 `tool.upsert` 强制显式声明 `mode: 'patch' | 'snapshot'`，逐步消除
- *     Controller 上全局的 `terminalMode` / `openMode` 方言开关；
+ *  2. 工具卡帧 `tool.upsert` 强制显式声明 `mode: 'patch' | 'snapshot'`，各适配器逐帧显式
+ *     选择方言，不再依赖 Controller 全局开关；
  *  3. 解码器只负责 Wire -> CanonicalFrame[]（纯函数，无副作用），状态融合与
  *     `EngineEvent` 发射一律经由 `CanonicalLifecycleKernel`。
  */
@@ -176,8 +177,6 @@ export interface CanonicalToolUpsertFrame {
   toolCallId: string;
   /** 显式结构语义：'patch' = 增量/终态防丢键补全，'snapshot' = 全量累积视图。 */
   mode: ToolCardFrameMode;
-  /** 过渡期保留（Codex declared-diff 语义），Stage 3F 全引擎收口后清除。 */
-  declaredOnly?: boolean;
   toolName?: string;
   title?: string;
   toolKind?: string;

@@ -18,8 +18,6 @@ function createFixture() {
     emit: (ev) => events.push(ev),
     getCwd: () => '/repo',
     cleanTitle: 'execute-only',
-    terminalMode: 'declared',
-    openMode: 'full',
   });
   const subagents = new CodexSubagents({
     emit: (ev) => events.push(ev),

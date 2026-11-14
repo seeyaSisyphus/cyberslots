@@ -1,6 +1,6 @@
 {
   "note": "引擎错误码 → 重试判定冻结表（由 turnRetry.engineCodes.test.ts 生成）。改语义需显式 refresh 并评审 diff。",
-  "generatedAt": "2026-11-11T16:25:30.462Z",
+  "generatedAt": "2026-11-14T00:19:12.227Z",
   "rows": [
     {
       "code": "antigravity-account-restricted",
@@ -55,7 +55,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/antigravity/AntigravityAdapter.ts"
+        "src/main/engine/antigravity/antigravityStopPolicy.ts"
       ]
     },
     {
@@ -66,7 +66,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/antigravity/AntigravityAdapter.ts"
+        "src/main/engine/antigravity/antigravityStopPolicy.ts"
       ]
     },
     {
@@ -101,7 +101,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/antigravity/AntigravityAdapter.ts"
+        "src/main/engine/antigravity/antigravityStopPolicy.ts"
       ]
     },
     {
@@ -223,7 +223,8 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/dsh/DshAdapter.ts"
+        "src/main/engine/dsh/DshAdapter.ts",
+        "src/main/engine/dsh/dshWireDecoder.ts"
       ]
     },
     {
@@ -234,7 +235,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/opencode/OpencodeAdapter.ts"
+        "src/main/engine/opencode/opencodeFormFlow.ts"
       ]
     },
     {
@@ -256,7 +257,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/dsh/DshAdapter.ts"
+        "src/main/engine/dsh/dshCommandsPlugins.ts"
       ]
     },
     {
@@ -271,6 +272,28 @@
       ]
     },
     {
+      "code": "omp-extension-error",
+      "hints": [
+        "none"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/omp/ompWireDecoder.ts"
+      ]
+    },
+    {
+      "code": "omp-frame-error",
+      "hints": [
+        "none"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/omp/ompWireDecoder.ts"
+      ]
+    },
+    {
       "code": "omp-generation-failed",
       "hints": [
         "none"
@@ -278,7 +301,18 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/omp/OmpAdapter.ts"
+        "src/main/engine/omp/ompTurnLifecycle.ts"
+      ]
+    },
+    {
+      "code": "omp-notice-error",
+      "hints": [
+        "none"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/omp/ompWireDecoder.ts"
       ]
     },
     {
@@ -289,7 +323,7 @@
       "retryable": true,
       "reason": "engine-transient",
       "files": [
-        "src/main/engine/omp/OmpAdapter.ts",
+        "src/main/engine/omp/ompTurnLifecycle.ts",
         "src/main/engine/ompShared/textToolTranscriptGuard.ts"
       ]
     },
@@ -301,7 +335,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/omp/OmpAdapter.ts"
+        "src/main/engine/omp/ompTurnLifecycle.ts"
       ]
     },
     {

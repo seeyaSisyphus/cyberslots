@@ -289,7 +289,6 @@ export class QoderAdapter implements EngineAdapter {
     this.core = new AcpSessionCore<PendingPermission, SessionConfigOption>({
       emit: (ev) => this.emit(ev),
       getCwd: () => this.opts.cwd,
-      toolOpenMode: 'full',
       initialContextSize: QODER_ACP_DEFAULT_CONTEXT_WINDOW,
     });
     this.kernel = new CanonicalLifecycleKernel({
@@ -953,11 +952,11 @@ export class QoderAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
-    // 先按取消结清在途回合（与 antigravity/dsh/omp/kimi 的 dispose 同口径）：
-    // rehome 在 retire 窗口内仍会正常广播这条终态（契约 210），换目录/合流不会
-    // 让旧回合无终态悬挂；close 路径由 SessionManager 的事件世代闸门丢弃。
-    this.turnDriver.dispose();
+    // 契约 529：Qoder dispose 只撤防清理并发 session.status=closed，不在活动回合上补发 turn.ended / idle。
+    // 先置 disposed 再关闭通道，确保在途 session/prompt 被 transport 拒绝后在 catch 内静默退出。
     this.disposed = true;
+    this.turnDriver.dispose({ cancelActiveTurn: false });
+    this.clearQueueNotice();
     this.core.clearGenerationState();
     await this.channel?.dispose();
     this.channel = undefined;
