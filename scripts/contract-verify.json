@@ -1813,6 +1813,15 @@
         "mobile/src/store/taskProgressOverlay.ts",
         "mobile/src/components/useTranscriptSheetPoll.ts"
       ]
+    },
+    "570": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/Tip.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/Tip.tsx"
+      ]
     }
   }
 }

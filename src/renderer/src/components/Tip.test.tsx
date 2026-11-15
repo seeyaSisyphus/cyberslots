@@ -559,4 +559,291 @@ describe('Tip 组件功能规格单测', () => {
     if (originalRaf) globalThis.requestAnimationFrame = originalRaf;
   });
 
+  it('pointerleave 漏派发导致卡住时，clickoutside 立即关闭且不拦截外部按钮点击', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    let outsideDown = 0;
+    let outsideClick = 0;
+
+    await act(async () => {
+      root.render(
+        <div>
+          <Tip content="卡住的菜单提示" delay={0}>
+            <button id="btn-stuck">会话标题</button>
+          </Tip>
+          <button
+            id="btn-outside"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              outsideDown += 1;
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              outsideClick += 1;
+            }}
+          >
+            外部按钮
+          </button>
+        </div>,
+      );
+    });
+
+    const stuck = host.querySelector('#btn-stuck') as HTMLButtonElement;
+    const outside = host.querySelector('#btn-outside') as HTMLButtonElement;
+
+    await act(async () => {
+      stuck.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // 不派发 pointerleave（模拟窗口切换/行重排/drag 区域吞事件），直接点击外部且外部本身 stopPropagation
+    await act(async () => {
+      outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      outside.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+    expect(outsideDown).toBe(1);
+    expect(outsideClick).toBe(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('未到 delay 的待触发定时器可被 clickoutside / 重复进入+离开 / blur / pointercancel / 滚离取消', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <div>
+          <Tip content="延时 120ms" delay={120}>
+            <button id="btn-armed">目标</button>
+          </Tip>
+          <div id="outside-area">空白区</div>
+        </div>,
+      );
+    });
+
+    const btn = host.querySelector('#btn-armed') as HTMLButtonElement;
+    const outside = host.querySelector('#outside-area') as HTMLDivElement;
+
+    // 1) clickoutside 取消 pending enterTimer
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+      outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      await sleep(140);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // 2) 重复 pointerover 后离开：旧 enterTimer 必须被清掉，不会在离开后晚弹
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(20);
+      btn.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+      await sleep(150);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // 3) window blur 取消 pending enterTimer
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+      window.dispatchEvent(new Event('blur'));
+      await sleep(140);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // 4) pointercancel 取消 pending enterTimer
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+      btn.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }));
+      await sleep(140);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // 5) scroll 把元素带离指针下方时取消 pending enterTimer
+    Object.defineProperty(btn, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 10, top: 10, right: 90, bottom: 30, width: 80, height: 20, x: 10, y: 10, toJSON: () => ({}) }),
+    });
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: 50, clientY: 20 }));
+      await sleep(30);
+      Object.defineProperty(btn, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({ left: 10, top: 500, right: 90, bottom: 520, width: 80, height: 20, x: 10, y: 500, toJSON: () => ({}) }),
+      });
+      window.dispatchEvent(new Event('scroll'));
+      await sleep(140);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('未触发 pointerleave 但鼠标移到外部触发 document pointermove 时自动收起普通 tip', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <div>
+          <Tip content="普通提示" delay={0}>
+            <button id="btn-move-stuck">目标</button>
+          </Tip>
+          <div id="elsewhere">其他区域</div>
+        </div>,
+      );
+    });
+
+    const btn = host.querySelector('#btn-move-stuck') as HTMLButtonElement;
+    const elsewhere = host.querySelector('#elsewhere') as HTMLDivElement;
+
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    await act(async () => {
+      elsewhere.dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+      await sleep(140);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('interactive 浮层：穿越间隙移入及在浮层内点击/滚动保持展开，外部 clickoutside 才关闭', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    let itemClicks = 0;
+
+    await act(async () => {
+      root.render(
+        <div>
+          <Tip
+            interactive
+            delay={0}
+            content={
+              <button id="panel-item" onClick={() => { itemClicks += 1; }}>
+                工作区文件夹
+              </button>
+            }
+          >
+            <button id="btn-interactive">工作区</button>
+          </Tip>
+          <div id="gap-bg">间隙背景</div>
+        </div>,
+      );
+    });
+
+    const trigger = host.querySelector('#btn-interactive') as HTMLButtonElement;
+    const gapBg = host.querySelector('#gap-bg') as HTMLDivElement;
+
+    await act(async () => {
+      trigger.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+
+    // 离开触发器 → 经过 4px 间隙（document 上收到 gap-bg 的 pointermove）→ 在 180ms 宽限期内移入浮层
+    await act(async () => {
+      trigger.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+      await sleep(40);
+      gapBg.dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+      await sleep(40);
+      tooltip.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(160);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // 浮层内部点击与滚动不得关闭浮层
+    const panelItem = tooltip.querySelector('#panel-item') as HTMLButtonElement;
+    await act(async () => {
+      panelItem.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      panelItem.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      tooltip.dispatchEvent(new Event('scroll', { bubbles: false }));
+      await sleep(30);
+    });
+    expect(itemClicks).toBe(1);
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // 外部点击必须立即关闭浮层
+    await act(async () => {
+      gapBg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('disabled 变为 true 时清理可见态，恢复 false 后不会幽灵复活', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="菜单提示" delay={0} disabled={false}>
+          <button id="btn-disable">操作</button>
+        </Tip>,
+      );
+    });
+    const btn = host.querySelector('#btn-disable') as HTMLButtonElement;
+
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(30);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // 菜单打开后 disabled=true（期间未收到 pointerleave），关闭后恢复 disabled=false
+    await act(async () => {
+      root.render(
+        <Tip content="菜单提示" delay={0} disabled>
+          <button id="btn-disable">操作</button>
+        </Tip>,
+      );
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        <Tip content="菜单提示" delay={0} disabled={false}>
+          <button id="btn-disable">操作</button>
+        </Tip>,
+      );
+      await sleep(30);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
 });
