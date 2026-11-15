@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import {
   antigravityAccountPoolToOmpQuota,
+  antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
   antigravityCanonicalModelId,
   antigravityEffortFromModelId,
   antigravityMultiAccountSupported,
+  antigravityQuotaTone,
   antigravityVisibleAccounts,
   type AntigravityAccountPoolSnapshot,
 } from './antigravity';
@@ -280,4 +282,61 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       showAuthAction: true,
     });
   });
+
+  it('antigravityAccountQuotaSummary：按通道序与 5h→weekly 排序并计算颜色分级；未配置或无数据返回空数组', () => {
+    expect(antigravityQuotaTone(31)).toBe('ok');
+    expect(antigravityQuotaTone(30)).toBe('warn');
+    expect(antigravityQuotaTone(11)).toBe('warn');
+    expect(antigravityQuotaTone(10)).toBe('err');
+    expect(antigravityQuotaTone(0)).toBe('err');
+
+    expect(antigravityAccountQuotaSummary(undefined)).toEqual([]);
+    expect(antigravityAccountQuotaSummary({ configured: false, quota: { queriedAt: 1, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 1 }] } })).toEqual([]);
+    expect(antigravityAccountQuotaSummary({ configured: true, quota: { queriedAt: 1, windows: [] } })).toEqual([]);
+
+    const summary = antigravityAccountQuotaSummary({
+      configured: true,
+      quota: {
+        queriedAt: 1,
+        windows: [
+          { channel: 'argon', window: 'weekly', remainingFraction: 1.2 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 0.71 },
+          { channel: 'gemini', window: '5h', remainingFraction: -0.1 },
+          { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.25 },
+          { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+          { channel: 'thirdParty', window: '5h', remainingFraction: Number.NaN },
+        ],
+      },
+    });
+    expect(summary).toEqual([
+      {
+        channel: 'thirdParty',
+        label: 'Claude',
+        fullLabel: 'Claude / GPT',
+        windows: [
+          { window: '5h', percent: 100, tone: 'ok' },
+          { window: 'weekly', percent: 25, tone: 'warn' },
+        ],
+      },
+      {
+        channel: 'gemini',
+        label: 'Gemini',
+        fullLabel: 'Gemini',
+        windows: [
+          { window: '5h', percent: 0, tone: 'err' },
+          { window: 'weekly', percent: 71, tone: 'ok' },
+        ],
+      },
+      {
+        channel: 'argon',
+        label: 'Argon',
+        fullLabel: 'Gemini Argon',
+        windows: [
+          { window: 'weekly', percent: 100, tone: 'ok' },
+        ],
+      },
+    ]);
+  });
+
+
 });

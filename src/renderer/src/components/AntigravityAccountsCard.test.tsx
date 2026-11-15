@@ -102,7 +102,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     const container = await mount();
     await click(container, '复制登录 URL');
     expect(copy).toHaveBeenCalledWith(url);
-    // 当前账号按钮改为 Check +「新会话当前使用」，不再出现在「用于新会话」列表中
+    // 当前账号改为无边框 Check +「当前使用」标识（非按钮），且不再出现旧文案。
     expect(api.antigravityAccountSelect).not.toHaveBeenCalled();
     await pasteCallback(container, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
     await click(container, '提交登录');
@@ -110,19 +110,23 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(api.antigravityAccountAuthSubmit).toHaveBeenCalledWith(2, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
     await click(container, '取消');
     expect(api.antigravityAccountLoginCancel).toHaveBeenCalledWith(2);
-    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '切换');
     const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
-    // 列表只剩 3 个可选槽（槽 1 已是当前账号），索引 1 = 未验证的槽 3
     expect(selectButtons).toHaveLength(0);
     expect(loginButtons[1]?.disabled).toBe(true);
-    const currentButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '新会话当前使用');
-    expect(currentButtons).toHaveLength(1);
-    expect(currentButtons[0]?.disabled).toBe(true);
-    // 设置卡只负责选号/登录/状态，详细额度已移至用量页
+    expect([...container.querySelectorAll('button')].filter((button) => button.textContent?.includes('当前使用'))).toHaveLength(0);
+    const currentBadge = [...container.querySelectorAll('span')].find((el) => el.textContent === '当前使用');
+    expect(currentBadge).toBeTruthy();
+    expect(currentBadge?.parentElement?.querySelector('svg')).toBeTruthy();
+    expect(container.textContent).not.toContain('新会话当前使用');
+    expect(container.textContent).not.toContain('用于新会话');
+    // 账号池内直接展示三通道紧凑 5h/7d 剩余百分比（无进度条），文案精简为「已登录」与「重置倒计时见「用量」页」。
     expect(container.textContent).toContain('账号池管理');
+    expect(container.textContent).toContain('重置倒计时见「用量」页');
     expect(container.textContent).toContain('account1@example.com');
-    expect(container.textContent).not.toContain('50%');
-    expect(container.textContent).not.toContain('Argon');
+    expect(container.textContent).toContain('账号 1 · 已登录');
+    expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
+    expect(container.textContent).toContain('Argon50%');
   });
 
   it('登录 ready 后面板关闭并清空登录槽，旧授权 URL 与粘贴提示不再出现', async () => {
@@ -186,14 +190,30 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(api.antigravityAccountAuthSubmit).not.toHaveBeenCalled();
   });
 
-  it('已登录槽显示退出登录并原地二次确认；未登录槽不显示用于新对话；默认槽已登录时不显示登录按钮', async () => {
+  it('已登录槽显示切换按钮并将退出登录收进更多菜单（支持 Esc 关闭与原地确认）；未登录槽不显示切换', async () => {
     const loggedInPool: AntigravityAccountPoolSnapshot = {
       ...pool,
       accounts: pool.accounts.map((account) => account.slot === 2
-        ? { ...account, configured: true, status: 'ready' }
+        ? {
+            ...account,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: 1,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.25 },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              ],
+            },
+          }
         : account.slot === 3
           ? { ...account, configured: false, status: 'auth-required' }
           : account),
+    };
+    const selectedPool: AntigravityAccountPoolSnapshot = {
+      ...loggedInPool,
+      activeSlot: 2,
     };
     const loggedOutPool: AntigravityAccountPoolSnapshot = {
       ...loggedInPool,
@@ -201,22 +221,68 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
         ? { slot: 2, isolated: true, configured: false, status: 'auth-required' }
         : account),
     };
-    const api = mockApi({ antigravityAccountsGet: vi.fn(async () => loggedInPool), antigravityAccountLogout: vi.fn(async () => loggedOutPool) });
+    const api = mockApi({
+      antigravityAccountsGet: vi.fn(async () => loggedInPool),
+      antigravityAccountSelect: vi.fn(async () => selectedPool),
+      antigravityAccountLogout: vi.fn(async () => loggedOutPool),
+    });
     const container = await mount();
     await flush();
+
+    // 三档色阶：>30% text-ok、11–30% text-warn、<=10% text-err。
+    const leafSpans = [...container.querySelectorAll('span')].filter((el) => el.childElementCount === 0);
+    const pct25 = leafSpans.find((el) => el.textContent === '25%');
+    const pct0 = leafSpans.find((el) => el.textContent === '0%');
+    const pct100 = leafSpans.find((el) => el.textContent === '100%');
+    expect(pct25?.className).toContain('text-warn');
+    expect(pct0?.className).toContain('text-err');
+    expect(pct100?.className).toContain('text-ok');
+
     const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
     // 只有未登录的槽 3、4 显示登录；默认槽 1 与已登录的槽 2 不再显示登录。
     expect(loginButtons).toHaveLength(2);
-    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
-    // 已登录且非当前的槽 2 才可用于新会话；未登录槽不显示该入口。
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '切换');
+    // 已登录且非当前的槽 2 显示切换；未登录槽不显示该入口。
     expect(selectButtons).toHaveLength(1);
     expect(selectButtons[0]?.disabled).toBe(false);
-    await click(container, '退出登录');
+    await click(container, '切换');
+    expect(api.antigravityAccountSelect).toHaveBeenCalledWith(2);
+
+    // 退出登录默认收在更多菜单（⋯）中，支持 Esc 收起。
+    expect(document.body.textContent).not.toContain('退出登录');
+    const moreBtn = container.querySelector<HTMLButtonElement>('button[aria-label="账号更多操作"]');
+    expect(moreBtn).toBeTruthy();
+    await act(async () => {
+      moreBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(moreBtn?.getAttribute('aria-expanded')).toBe('true');
+    expect(document.body.textContent).toContain('退出登录');
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(moreBtn?.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    });
+    expect(document.body.textContent).not.toContain('退出登录');
+
+    // 重新展开更多菜单后点击「退出登录」，原地弹出二次确认。
+    await act(async () => {
+      moreBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(document.body, '退出登录');
     expect(container.textContent).toContain('使用该账号的现有会话将无法继续');
     await click(container, '确认退出');
     expect(api.antigravityAccountLogout).toHaveBeenCalledWith(2);
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    });
     expect(container.textContent).not.toContain('确认退出');
-    expect(container.textContent).not.toContain('退出登录');
+    expect(document.body.textContent).not.toContain('退出登录');
+    expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
   });
 
   it('默认账号未登录或失效时仍保留登录入口', async () => {
@@ -227,7 +293,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
       })),
     });
     const container = await mount();
-    expect([...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话')).toHaveLength(0);
+    expect([...container.querySelectorAll('button')].filter((button) => button.textContent === '切换')).toHaveLength(0);
     await click(container, '登录', 0);
     expect(api.antigravityAccountLogin).toHaveBeenCalledWith(1);
   });
@@ -255,9 +321,10 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(container.textContent).not.toContain('账号 3');
     expect(container.textContent).not.toContain('账号 4');
     expect(container.textContent).not.toContain('未验证的独立账号');
-    expect(container.textContent).not.toContain('用于新会话');
-    expect(container.textContent).not.toContain('新会话当前使用');
+    expect(container.textContent).not.toContain('切换');
+    expect(container.textContent).not.toContain('当前使用');
     expect(container.textContent).not.toContain('退出登录');
+    expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
     expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '登录')).toHaveLength(0);
 
     // unknown 冷启动状态不应闪出登录按钮；受限/未登录单账号文案也必须去掉多余槽位号与“自动切号链”。
@@ -286,6 +353,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     await click(container, '登录', 0);
     expect(api.antigravityAccountLogin).toHaveBeenCalledWith(1);
   });
+
 });
 
 describe('AntigravityConfigCard · 自动切号开关按平台能力显隐', () => {

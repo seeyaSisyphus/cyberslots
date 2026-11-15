@@ -56,7 +56,7 @@ async function click(container: HTMLElement, label: string, index = 0): Promise<
 }
 
 describe('AntigravityAccounts · 手机账号与登录', () => {
-  it('设置卡只负责选号/登录/状态（不重复额度明细），并完成完整登录接线', async () => {
+  it('设置卡显示三通道 5h/7d 紧凑额度、当前使用标识，并完成完整登录接线', async () => {
     useI18nStore.setState({ locale: 'zh' });
     callMock.mockImplementation(async () => pool);
     const hapticSpy = vi.spyOn(haptics, 'impact');
@@ -69,40 +69,40 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
 
-    // 账号池职责：标题/说明指向用量页，额度明细不再在设置页重复堆叠。
+    // 账号池展示三通道紧凑剩余百分比（无进度条），重置倒计时引导至用量页。
     expect(container.textContent).toContain('账号池管理');
     expect(container.textContent).toContain('account1@example.com');
-    expect(container.textContent).toContain('详细额度见「用量」页');
+    expect(container.textContent).toContain('重置倒计时见「用量」页');
+    expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
+    expect(container.textContent).toContain('Claude100%/100%');
+    expect(container.textContent).toContain('Gemini100%/99%');
+    expect(container.textContent).toContain('Argon100%');
     expect(container.textContent).not.toContain('98.5%');
     expect(container.textContent).not.toContain('Claude / GPT');
-    expect(container.textContent).not.toContain('Argon');
 
-    // 当前账号：Check + 当前状态按钮，且不重复额外 current 文本。
-    const currentButton = [...container.querySelectorAll('button')].find((button) => button.textContent === '新会话当前使用');
-    expect(currentButton?.disabled).toBe(true);
-    expect(currentButton?.querySelector('svg')).toBeTruthy();
+    // 当前账号：无边框 Check +「当前使用」状态文本（非按钮），且不出现旧文案与「当前账号」。
+    const currentBadge = [...container.querySelectorAll('span')].find((el) => el.textContent === '当前使用');
+    expect(currentBadge).toBeTruthy();
+    expect(currentBadge?.parentElement?.querySelector('svg')).toBeTruthy();
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent?.includes('当前使用'))).toHaveLength(0);
     expect(container.textContent).not.toContain('当前账号');
+    expect(container.textContent).not.toContain('新会话当前使用');
+    expect(container.textContent).not.toContain('用于新会话');
 
-    // 窄屏自有响应式行：默认标题在上、全宽操作区在下；sm 起与 176px 操作区同排。
-    const actionCluster = container.querySelector('[class*="sm:w-[176px]"]');
-    expect(actionCluster).toBeTruthy();
-    expect(actionCluster?.className).toContain('w-full');
-    expect(actionCluster?.parentElement?.className).toContain('flex-col');
-    expect(actionCluster?.parentElement?.className).toContain('sm:flex-row');
-    const accountButtons = [...actionCluster!.querySelectorAll('button')];
-    expect(accountButtons).toHaveLength(1);
-    expect(accountButtons.every((button) => button.className.includes('h-8') && button.className.includes('active:scale-[0.98]'))).toBe(true);
-
-    // 登录辅助按钮同样 32px 等高。
+    // 首行操作按钮为 h-7 + active:scale-[0.98]，登录辅助按钮保持 32px（h-8）。
+    const loginBtnsBefore = [...container.querySelectorAll('button')].filter((item) => item.textContent === '登录');
+    expect(loginBtnsBefore.length).toBeGreaterThan(0);
+    expect(loginBtnsBefore.every((button) => button.className.includes('h-7') && button.className.includes('active:scale-[0.98]'))).toBe(true);
     for (const label of ['复制登录 URL', '提交登录', '取消']) {
       const button = [...container.querySelectorAll('button')].find((item) => item.textContent === label);
       expect(button?.className).toContain('h-8');
     }
 
-    // restricted/error 与桌面同样使用 text-err；ready 保持弱化色。
+    // restricted/error 与桌面同样使用 text-err；ready 保持弱化色与简洁「已登录」。
     const restrictedStatus = [...container.querySelectorAll('div')].find((element) => element.textContent === '独立配置目录 · 账号受限，自动切号链已熔断');
     expect(restrictedStatus?.className).toContain('text-err');
-    const readyStatus = [...container.querySelectorAll('div')].find((element) => element.textContent === '账号 1 · 默认配置 · 已登录，额度查询成功');
+    const readyStatus = [...container.querySelectorAll('div')].find((element) => element.textContent === '账号 1 · 默认配置 · 已登录');
+    expect(readyStatus).toBeTruthy();
     expect(readyStatus?.className).not.toContain('text-err');
 
     expect(container.querySelector('textarea')?.value).toBe(url);
@@ -119,21 +119,37 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(client.call).toHaveBeenCalledWith('antigravity.accountAuthSubmit', { slot: 2, input: 'http://localhost:8123/callback?code=FAKE_CODE&state=fake' }, 60_000);
     await click(container, '取消');
     expect(client.call).toHaveBeenCalledWith('antigravity.accountLoginCancel', { slot: 2 }, 60_000);
-    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '切换');
     const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
     expect(selectButtons).toHaveLength(0);
     expect(loginButtons[1]?.disabled).toBe(true);
   });
 
-  it('已登录槽显示退出登录并二次确认；未登录槽不显示用于新对话', async () => {
+  it('已登录槽显示切换按钮并将退出登录收进更多菜单，未登录槽不显示切换', async () => {
     useI18nStore.setState({ locale: 'zh' });
     const loggedInPool: AntigravityAccountPoolSnapshot = {
       ...pool,
       accounts: pool.accounts.map((account) => account.slot === 2
-        ? { ...account, configured: true, status: 'ready' }
+        ? {
+            ...account,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: 1,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.25 },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              ],
+            },
+          }
         : account.slot === 3
           ? { ...account, configured: false, status: 'auth-required' }
           : account),
+    };
+    const selectedPool: AntigravityAccountPoolSnapshot = {
+      ...loggedInPool,
+      activeSlot: 2,
     };
     const loggedOutPool: AntigravityAccountPoolSnapshot = {
       ...loggedInPool,
@@ -141,7 +157,11 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
         ? { slot: 2, isolated: true, configured: false, status: 'auth-required' }
         : account),
     };
-    callMock.mockImplementation(async (method) => method === 'antigravity.accountLogout' ? loggedOutPool : loggedInPool);
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accountLogout') return loggedOutPool;
+      if (method === 'antigravity.accountSelect') return selectedPool;
+      return loggedInPool;
+    });
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -150,15 +170,42 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
       root.render(<AntigravityAccounts />);
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
-    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
+
+    // 三档色阶：>30% text-ok、11–30% text-warn、<=10% text-err。
+    const leafSpans = [...container.querySelectorAll('span')].filter((el) => el.childElementCount === 0);
+    const pct25 = leafSpans.find((el) => el.textContent === '25%');
+    const pct0 = leafSpans.find((el) => el.textContent === '0%');
+    const pct100 = leafSpans.find((el) => el.textContent === '100%');
+    expect(pct25?.className).toContain('text-warn');
+    expect(pct0?.className).toContain('text-err');
+    expect(pct100?.className).toContain('text-ok');
+
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '切换');
     expect(selectButtons).toHaveLength(1);
     const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
     expect(loginButtons).toHaveLength(2);
-    await click(container, '退出登录');
+
+    await click(container, '切换');
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountSelect', { slot: 2 }, 60_000);
+
+    // 退出登录默认收在更多菜单（⋯）中，展开后再触发原地二次确认。
+    expect(document.body.textContent).not.toContain('退出登录');
+    const moreBtn = container.querySelector<HTMLButtonElement>('button[aria-label="账号更多操作"]');
+    expect(moreBtn).toBeTruthy();
+    await act(async () => {
+      moreBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('退出登录');
+    await click(document.body, '退出登录');
     expect(container.textContent).toContain('使用该账号的现有会话将无法继续');
     await click(container, '确认退出');
     expect(client.call).toHaveBeenCalledWith('antigravity.accountLogout', { slot: 2 }, 60_000);
-    expect(container.textContent).not.toContain('退出登录');
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    });
+    expect(document.body.textContent).not.toContain('退出登录');
+    expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
   });
 
   it('默认账号未登录或失效时仍保留登录入口', async () => {
@@ -209,9 +256,10 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(container.textContent).not.toContain('账号 1');
     expect(container.textContent).not.toContain('账号 2');
     expect(container.textContent).not.toContain('未验证的独立账号');
-    expect(container.textContent).not.toContain('用于新会话');
-    expect(container.textContent).not.toContain('新会话当前使用');
+    expect(container.textContent).not.toContain('切换');
+    expect(container.textContent).not.toContain('当前使用');
     expect(container.textContent).not.toContain('退出登录');
+    expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
     expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '登录')).toHaveLength(0);
 
     callMock.mockResolvedValueOnce({
@@ -280,9 +328,10 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
         await vi.advanceTimersByTimeAsync(1500);
       });
       expect(container.textContent).toContain('win@example.com');
-      expect(container.textContent).toContain('已登录，额度查询成功');
+      expect(container.textContent).toContain('已登录');
     } finally {
       vi.useRealTimers();
     }
   });
+
 });

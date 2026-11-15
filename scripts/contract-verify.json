@@ -1772,6 +1772,17 @@
         "src/renderer/src/shortcuts.ts",
         "mobile/src/components/sessionTree.tsx"
       ]
+    },
+    "566": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/UsageStatsTab.antigravity.test.tsx",
+        "src/shared/antigravity.test.ts"
+      ],
+      "owner": [
+        "mobile/src/components/UsageStatsTab.tsx",
+        "src/shared/antigravity.ts"
+      ]
     }
   }
 }

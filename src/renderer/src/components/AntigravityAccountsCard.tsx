@@ -1,22 +1,107 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, RefreshCw } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Check, LogOut, MoreHorizontal, RefreshCw } from 'lucide-react';
 
 import {
+  antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
   antigravityMultiAccountSupported,
   antigravityVisibleAccounts,
   type AntigravityAccountPoolSnapshot,
   type AntigravityAccountSlotId,
   type AntigravityAccountView,
+  type AntigravityQuotaChannel,
+  type AntigravityQuotaTone,
 } from '@shared/antigravity';
 
+import { useEscClose } from '../hooks/useEscClose';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useT } from '../i18n';
 import { copyText } from '../lib/clipboard';
 import { showToast } from '../store/toastStore';
 import { BrandSpinner } from './brand';
+import PopoverSurface from './PopoverSurface';
 import { SettingGroup } from './SettingRow';
+import { Tip } from './Tip';
 
 type AuthDrafts = Partial<Record<AntigravityAccountSlotId, string>>;
+
+const CHANNEL_DOT_CLASS: Record<AntigravityQuotaChannel, string> = {
+  thirdParty: 'bg-amber-500',
+  gemini: 'bg-blue-500',
+  argon: 'bg-violet-500',
+};
+
+const TONE_TEXT_CLASS: Record<AntigravityQuotaTone, string> = {
+  ok: 'text-ok',
+  warn: 'text-warn',
+  err: 'text-err',
+};
+
+function statusDotClass(status: AntigravityAccountView['status']): string {
+  if (status === 'ready') return 'bg-ok';
+  if (status === 'restricted' || status === 'error') return 'bg-err';
+  return 'bg-warn';
+}
+
+function DesktopAccountOverflowMenu({
+  open,
+  disabled,
+  triggerLabel,
+  logoutLabel,
+  onToggle,
+  onClose,
+  onLogout,
+}: {
+  open: boolean;
+  disabled: boolean;
+  triggerLabel: string;
+  logoutLabel: string;
+  onToggle: () => void;
+  onClose: () => void;
+  onLogout: () => void;
+}): JSX.Element {
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const { menuOpen, leaving } = useMenuAnimation(open);
+  useEscClose(open, onClose);
+  return (
+    <>
+      <Tip content={triggerLabel} side="bottom" disabled={open || disabled}>
+        <button
+          ref={btnRef}
+          type="button"
+          aria-label={triggerLabel}
+          aria-expanded={open}
+          disabled={disabled}
+          onClick={onToggle}
+          className="flex h-7 w-7 items-center justify-center rounded-md text-ink-faint transition active:scale-[0.98] enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-40"
+        >
+          <MoreHorizontal size={14} />
+        </button>
+      </Tip>
+      <PopoverSurface
+        open={menuOpen}
+        leaving={leaving}
+        anchorRef={btnRef}
+        align="bottom-end"
+        fitViewport
+        z="z-[70]"
+        backdropZ="z-[60]"
+        source="antigravity.accountMenu"
+        onDismiss={onClose}
+        className="min-w-36 rounded-xl border border-line/70 bg-bg-input p-1 shadow-xl"
+      >
+        <button
+          type="button"
+          onClick={onLogout}
+          className="flex w-full items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-err transition hover:bg-err/10 active:scale-[0.98]"
+        >
+          <LogOut size={13} className="shrink-0" />
+          <span>{logoutLabel}</span>
+        </button>
+      </PopoverSurface>
+    </>
+  );
+}
 
 export function AntigravityAccountsCard({
   onPoolChange,
@@ -29,6 +114,7 @@ export function AntigravityAccountsCard({
   const [error, setError] = useState<string>();
   const [loginSlot, setLoginSlot] = useState<AntigravityAccountSlotId>();
   const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
+  const [menuSlot, setMenuSlot] = useState<AntigravityAccountSlotId>();
   const [authDrafts, setAuthDrafts] = useState<AuthDrafts>({});
   const api = window.cyberslots;
   const onPoolChangeRef = useRef(onPoolChange);
@@ -105,6 +191,7 @@ export function AntigravityAccountsCard({
   const perform = async (key: string, action: () => Promise<AntigravityAccountPoolSnapshot>): Promise<void> => {
     setBusy(key);
     setError(undefined);
+    setMenuSlot(undefined);
     try {
       setPool(await action());
     } catch (cause) {
@@ -121,6 +208,7 @@ export function AntigravityAccountsCard({
   const startLogin = (slot: AntigravityAccountSlotId): void => {
     setLoginSlot(slot);
     setLogoutSlot(undefined);
+    setMenuSlot(undefined);
     setDraft(slot, '');
     void perform(`login-${slot}`, () => api.antigravityAccountLogin(slot));
   };
@@ -146,15 +234,17 @@ export function AntigravityAccountsCard({
           <div className="text-[11px] font-medium text-ink-faint">{t(multiAccount ? 'antigravityAccountsTitle' : 'antigravitySingleAccountTitle')}</div>
           <div className="mt-0.5 text-[10px] leading-4 text-ink-faint">{t(multiAccount ? 'antigravityAccountsHint' : 'antigravitySingleAccountHint')}</div>
         </div>
-        <button
-          type="button"
-          onClick={() => void refresh(true)}
-          disabled={busy !== undefined}
-          aria-label={t('antigravityRefreshQuotas')}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-faint transition active:scale-[0.98] enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-50"
-        >
-          {busy === 'refresh' || pool?.refreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void refresh(true)}
+            disabled={busy !== undefined}
+            aria-label={t('antigravityRefreshQuotas')}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-faint transition active:scale-[0.98] enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-50"
+          >
+            {busy === 'refresh' || pool?.refreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
+          </button>
+        </div>
       </div>
       {error && <div role="alert" className="mb-2 text-[11px] text-err">{error}</div>}
       {visibleAccounts.length > 0 && (
@@ -166,54 +256,101 @@ export function AntigravityAccountsCard({
             const showLogin = !loginReady && (loginSlot === account.slot || login !== undefined);
             const authorizationUrl = login?.authorizationUrl;
             const authInput = authDrafts[account.slot] ?? '';
+            const quotaSummary = antigravityAccountQuotaSummary(account);
             return (
-              <div key={account.slot} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-4 py-2.5">
-                <div className="min-w-0">
-                  <div className="truncate text-[12px] font-medium">
-                    {account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot })}
-                    <span className="ml-1.5 font-normal text-ink-faint">· {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}</span>
+              <div
+                key={account.slot}
+                className={`px-4 py-2.5 transition-colors ${active ? 'bg-accent/[0.035]' : ''}`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[12px] font-medium text-ink">
+                      {account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot })}
+                      <span className="ml-1.5 font-normal text-ink-faint">· {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}</span>
+                    </div>
                   </div>
-                  <div className={`mt-0.5 text-[10px] leading-4 ${account.status === 'restricted' || account.status === 'error' ? 'text-err' : 'text-ink-faint'}`}>
+                  {(showSelect || showAuthAction) && (
+                    <div className="flex shrink-0 items-center justify-end gap-1">
+                      {showSelect && (active ? (
+                        <span className="inline-flex h-7 items-center gap-1 whitespace-nowrap px-1.5 text-[11px] font-medium text-accent">
+                          <Check size={11} strokeWidth={2.5} className="shrink-0" />
+                          <span>{t('antigravityAccountCurrent')}</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy !== undefined || account.status === 'unverified'}
+                          onClick={() => void perform(`select-${account.slot}`, () => api.antigravityAccountSelect(account.slot))}
+                          className="flex h-7 items-center justify-center whitespace-nowrap rounded-md px-2 text-[11px] text-ink-soft transition active:scale-[0.98] enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-40"
+                        >
+                          {t('antigravityUseAccount')}
+                        </button>
+                      ))}
+                      {showAuthAction && (multiAccount && configured && !needsLogin ? (
+                        <DesktopAccountOverflowMenu
+                          open={menuSlot === account.slot}
+                          disabled={busy !== undefined || account.status === 'unverified'}
+                          triggerLabel={t('antigravityAccountActions')}
+                          logoutLabel={t('antigravityLogout')}
+                          onToggle={() => setMenuSlot((prev) => (prev === account.slot ? undefined : account.slot))}
+                          onClose={() => setMenuSlot(undefined)}
+                          onLogout={() => {
+                            setMenuSlot(undefined);
+                            setLogoutSlot(account.slot);
+                          }}
+                        />
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy !== undefined || account.status === 'unverified'}
+                            onClick={() => startLogin(account.slot)}
+                            className="flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] text-accent transition active:scale-[0.98] enabled:hover:bg-accent/10 disabled:opacity-40"
+                          >
+                            {busy === `login-${account.slot}` ? <BrandSpinner size={11} color="var(--accent)" /> : t('antigravityLogin')}
+                          </button>
+                        </>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className={`mt-0.5 flex items-center gap-1.5 text-[10.5px] leading-4 ${account.status === 'restricted' || account.status === 'error' ? 'text-err' : 'text-ink-faint'}`}>
+                  <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account.status)}`} />
+                  <span className="truncate">
                     {multiAccount && account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
                     {statusLabel(account)}
-                  </div>
+                  </span>
                 </div>
-                {(showSelect || showAuthAction) && (
-                  <div className={multiAccount ? 'grid w-[196px] shrink-0 grid-cols-[minmax(0,1fr)_56px] items-center gap-1' : 'flex shrink-0 items-center justify-end'}>
-                    {showSelect ? (
-                      <button
-                        type="button"
-                        disabled={busy !== undefined || account.status === 'unverified' || active}
-                        onClick={() => void perform(`select-${account.slot}`, () => api.antigravityAccountSelect(account.slot))}
-                        className={`flex h-7 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] transition active:scale-[0.98] enabled:hover:bg-bg-hover ${active ? 'text-accent disabled:opacity-100' : 'text-ink-soft disabled:opacity-40'}`}
-                      >
-                        {active && <Check size={11} strokeWidth={2.5} className="shrink-0 text-accent" />}
-                        {t(active ? 'antigravityAccountCurrent' : 'antigravityUseAccount')}
-                      </button>
-                    ) : multiAccount ? <span /> : null}
-                    {showAuthAction && (multiAccount && configured && !needsLogin ? (
-                      <button
-                        type="button"
-                        disabled={busy !== undefined || account.status === 'unverified'}
-                        onClick={() => setLogoutSlot(account.slot)}
-                        className="flex h-7 items-center justify-center whitespace-nowrap rounded-md px-1.5 text-[11px] text-err transition active:scale-[0.98] enabled:hover:bg-err/10 disabled:opacity-40"
-                      >
-                        {t('antigravityLogout')}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy !== undefined || account.status === 'unverified'}
-                        onClick={() => startLogin(account.slot)}
-                        className="flex h-7 items-center justify-center whitespace-nowrap rounded-md px-1.5 text-[11px] text-accent transition active:scale-[0.98] enabled:hover:bg-accent/10 disabled:opacity-40"
-                      >
-                        {busy === `login-${account.slot}` ? <BrandSpinner size={11} color="var(--accent)" /> : t('antigravityLogin')}
-                      </button>
-                    ))}
+                {quotaSummary.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px] leading-4 tabular-nums">
+                    {quotaSummary.map((item) => {
+                      const tipContent = `${item.fullLabel}: ${item.windows
+                        .map((win) => `${t(win.window === '5h' ? 'quota5h' : 'quota7d')} ${win.percent}%`)
+                        .join(' · ')}`;
+                      return (
+                        <Tip key={item.channel} content={tipContent} side="bottom">
+                          <span className="inline-flex items-baseline gap-1 whitespace-nowrap">
+                            <span
+                              aria-hidden="true"
+                              className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${CHANNEL_DOT_CLASS[item.channel]}`}
+                            />
+                            <span className="text-ink-faint">{item.label}</span>
+                            <span className="font-medium">
+                              {item.windows.map((win, idx) => (
+                                <Fragment key={win.window}>
+                                  {idx > 0 && <span className="text-ink-faint/60">/</span>}
+                                  <span className={TONE_TEXT_CLASS[win.tone]}>{win.percent}%</span>
+                                </Fragment>
+                              ))}
+                            </span>
+                          </span>
+                        </Tip>
+                      );
+                    })}
                   </div>
                 )}
                 {multiAccount && logoutSlot === account.slot && (
-                <div className="col-span-2 mt-1.5 rounded-lg border border-line/70 bg-bg-input/50 p-2">
+                <div className="mt-2 rounded-lg border border-line/70 bg-bg-input/50 p-2">
                   <div className="text-[10px] leading-4 text-ink-faint">{t('antigravityLogoutConfirmBody')}</div>
                   <div className="mt-1.5 flex items-center gap-1.5">
                     <button type="button" onClick={() => setLogoutSlot(undefined)} className="flex h-7 items-center rounded-md bg-bg-panel px-2 text-[11px] text-ink transition hover:bg-bg-hover active:scale-[0.98]">{t('antigravityLoginCancel')}</button>
@@ -222,7 +359,7 @@ export function AntigravityAccountsCard({
                 </div>
               )}
               {showLogin && (
-                <div className="col-span-2 mt-1.5 rounded-lg border border-line/70 bg-bg-input/50 p-2">
+                <div className="mt-2 rounded-lg border border-line/70 bg-bg-input/50 p-2">
                   {authorizationUrl && (
                     <div className="mb-2">
                       <div className="mb-1 text-[10px] leading-4 text-ink-faint">{t('antigravityLoginUrlHint')}</div>

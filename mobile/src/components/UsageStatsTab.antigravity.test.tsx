@@ -13,8 +13,8 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
-import type { PublicSettings, UsageStatsResult } from '../rpc/protocol';
-import UsageStatsTab from './UsageStatsTab';
+import type { OmpAccountQuota, PublicSettings, UsageStatsResult } from '../rpc/protocol';
+import UsageStatsTab, { OmpAccountRow } from './UsageStatsTab';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
@@ -128,10 +128,21 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(text).not.toContain('账号 2');
     expect(text).toContain('Antigravity');
 
-    // 三通道徽标：thirdParty 归入 claude 后用 channelLabel 展示「Claude / GPT」。
-    expect(text).toContain('Claude / GPT');
+    // 三通道短名称：Claude / Gemini / Argon（不再堆叠冗余后缀），且每通道带 min(5h, 7d) 水位图。
+    expect(text).toContain('Claude');
+    expect(text).not.toContain('Claude / GPT');
     expect(text).toContain('Gemini');
-    expect(text).toContain('Gemini Argon');
+    expect(text).toContain('Argon');
+    expect(text).not.toContain('Gemini Argon');
+    const levels = [...host.querySelectorAll('svg[data-quota-level]')].map((el) => ({
+      level: el.getAttribute('data-quota-level'),
+      tone: el.getAttribute('data-quota-tone'),
+    }));
+    expect(levels).toEqual([
+      { level: '25', tone: 'warn' },
+      { level: '50', tone: 'ok' },
+      { level: '90', tone: 'ok' },
+    ]);
 
     // 5h / weekly 窗口标签与百分比。
     expect(text).toContain('5小时');
@@ -147,6 +158,12 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(text).toContain('恢复 4h0m');
     expect(text).toContain('恢复 3d2h');
     expect(text).toContain('恢复 6d0h');
+
+    // 账号列表走 divide-y 一体化分组且不含百分比进度条
+    const group = host.querySelector('.divide-y');
+    expect(group).toBeTruthy();
+    const bars = [...(group?.querySelectorAll('[style]') ?? [])].filter((el) => /^\d+%$/.test((el as HTMLElement).style.width));
+    expect(bars).toEqual([]);
   });
 
   it('额度未返回时先显示账号卡与查询中，不阻塞其他内容', async () => {
@@ -331,5 +348,82 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(host.textContent).toContain('默认账号');
     expect(host.textContent).not.toContain('账号 1');
     expect(host.textContent).not.toContain('hidden slot error');
+  });
+
+  it('去进度条与去胶囊框：右对齐共享网格（1fr 左栏 + 右侧数据列）+ 按通道 min 水位图与状态圆点语义', async () => {
+    const base = NOW;
+    const accounts: OmpAccountQuota[] = [
+      {
+        label: 'healthy@example.com',
+        windows: [
+          { channel: 'claude', channelLabel: 'Claude / GPT', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt: base + 3_600_000, status: 'ok' },
+          { channel: 'claude', channelLabel: 'Claude / GPT', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.48, resetsAt: base + 3 * 86_400_000, status: 'ok' },
+          { channel: 'gemini', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt: base + 3_600_000, status: 'ok' },
+          { channel: 'gemini', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.25, resetsAt: base + 5 * 86_400_000, status: 'ok' },
+          { channel: 'gemini-argon', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.9, resetsAt: undefined, status: 'ok' },
+        ],
+      },
+      {
+        label: 'partial@example.com',
+        windows: [
+          { channel: 'claude', channelLabel: 'Claude / GPT', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt: undefined, status: 'ok' },
+          { channel: 'claude', channelLabel: 'Claude / GPT', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0, resetsAt: undefined, status: 'exhausted' },
+          { channel: 'gemini', windowId: '5h', windowLabel: '5h', remainingFraction: 0, resetsAt: undefined, status: 'exhausted' },
+          { channel: 'gemini', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.71, resetsAt: undefined, status: 'ok' },
+        ],
+      },
+      {
+        label: 'empty@example.com',
+        windows: [
+          { channel: 'gemini', windowId: '5h', windowLabel: '5h', remainingFraction: 0, resetsAt: undefined, status: 'exhausted' },
+        ],
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        <div className="divide-y">
+          {accounts.map((acc) => (
+            <OmpAccountRow key={acc.label} account={acc} lang="zh" />
+          ))}
+        </div>,
+      );
+    });
+
+    // 绝不渲染百分比进度条填充节点与带框胶囊
+    const progressBars = [...host.querySelectorAll('[style]')].filter((el) => /^\d+%$/.test((el as HTMLElement).style.width));
+    expect(progressBars).toEqual([]);
+    expect(host.querySelector('.bg-amber-500\\/10')).toBeNull();
+
+    // 左列 1fr 推开间距，右侧数据列与上方套餐余量同向贴右对齐
+    const grids = [...host.querySelectorAll('.grid')];
+    expect(grids[0]?.className).toContain('grid-cols-[1fr_auto_auto_minmax(60px,auto)]');
+    expect(grids[1]?.className).toContain('grid-cols-[1fr_auto_auto]');
+
+    // 水位图统一按通道内 min(5h, 7d) 计算，无分 5h 或 7d 归零一律见底告警
+    const tanks = [...host.querySelectorAll('svg[data-quota-level]')].map((el) => ({
+      level: el.getAttribute('data-quota-level'),
+      tone: el.getAttribute('data-quota-tone'),
+    }));
+    expect(tanks).toEqual([
+      { level: '48', tone: 'ok' },
+      { level: '25', tone: 'warn' },
+      { level: '90', tone: 'ok' },
+      { level: '0', tone: 'err' },
+      { level: '0', tone: 'err' },
+      { level: '0', tone: 'err' },
+    ]);
+
+    // 双窗口通道的水位图+通道名跨两行垂直居中（span 2）
+    const claudeCell = [...host.querySelectorAll('div')].find(
+      (el) => el.textContent === 'Claude' && (el as HTMLElement).style.gridRow === '1 / span 2',
+    );
+    expect(claudeCell).toBeTruthy();
+
+    // 账号级状态点语义：全健康/非全零部分偏低→绿或琥珀、部分耗尽→琥珀、全部耗尽→红
+    const statusDots = [...host.querySelectorAll('span.rounded-full')]
+      .map((el) => (el as HTMLElement).style.background)
+      .filter(Boolean);
+    expect(statusDots).toEqual(['var(--warn)', 'var(--warn)', 'var(--err)']);
   });
 });

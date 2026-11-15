@@ -1648,6 +1648,7 @@ export interface MobileTranslations {
   antigravityIsolatedProfile: string;
   antigravityAccountCurrent: string;
   antigravityUseAccount: string;
+  antigravityAccountActions: string;
   antigravityAccountReady: string;
   antigravityAccountAuthRequired: string;
   antigravityAccountRestricted: string;

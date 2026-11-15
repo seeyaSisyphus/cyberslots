@@ -18,6 +18,9 @@ export type AntigravityAccountSlotId = (typeof ANTIGRAVITY_ACCOUNT_SLOTS)[number
 export type AntigravityQuotaChannel = 'argon' | 'gemini' | 'thirdParty';
 export type AntigravityQuotaWindowId = '5h' | 'weekly';
 
+/** 额度通道展示顺序（用量页与设置页共用真源）。 */
+export const ANTIGRAVITY_QUOTA_CHANNELS: readonly AntigravityQuotaChannel[] = ['thirdParty', 'gemini', 'argon'] as const;
+
 export function isAntigravityAccountSlot(value: unknown): value is AntigravityAccountSlotId {
   return typeof value === 'number' && ANTIGRAVITY_ACCOUNT_SLOTS.includes(value as AntigravityAccountSlotId);
 }
@@ -250,3 +253,72 @@ export function antigravityAccountPoolToOmpQuota(
   }
   return { ok: true, accounts, queriedAt: snapshot.queriedAt };
 }
+
+export type AntigravityQuotaTone = 'ok' | 'warn' | 'err';
+
+export interface AntigravityChannelQuotaWindowSummary {
+  window: AntigravityQuotaWindowId;
+  percent: number;
+  tone: AntigravityQuotaTone;
+}
+
+export interface AntigravityChannelQuotaSummary {
+  channel: AntigravityQuotaChannel;
+  /** 设置页紧凑展示短名（Claude / Gemini / Argon）。 */
+  label: string;
+  /** 用量与悬浮提示完整展示名（Claude / GPT / Gemini / Gemini Argon）。 */
+  fullLabel: string;
+  windows: AntigravityChannelQuotaWindowSummary[];
+}
+
+const ANTIGRAVITY_CHANNEL_META: Record<AntigravityQuotaChannel, { label: string; fullLabel: string }> = {
+  thirdParty: { label: 'Claude', fullLabel: 'Claude / GPT' },
+  gemini: { label: 'Gemini', fullLabel: 'Gemini' },
+  argon: { label: 'Argon', fullLabel: 'Gemini Argon' },
+};
+
+/** 剩余百分比着色语义（双端共用）：>30% 健康绿，11–30% 警示黄，≤10% 耗尽/危急红。 */
+export function antigravityQuotaTone(percent: number): AntigravityQuotaTone {
+  if (percent > 30) return 'ok';
+  if (percent > 10) return 'warn';
+  return 'err';
+}
+
+/**
+ * 提取单个账号在设置页账号池展示的紧凑三通道 5h/7d 额度摘要（双端共用真源）。
+ * - 通道固定按 `thirdParty → gemini → argon` 排序；
+ * - 通道内固定按 `5h → weekly` 排序（同窗口去重）；
+ * - `configured === false` 或无有效额度数据时返回空数组，不展示残留缓存。
+ */
+export function antigravityAccountQuotaSummary(
+  account: Pick<AntigravityAccountView, 'configured' | 'quota'> | undefined,
+): AntigravityChannelQuotaSummary[] {
+  if (!account || account.configured === false) return [];
+  const windows = account.quota?.windows;
+  if (!windows || windows.length === 0) return [];
+
+  const byChannel = new Map<AntigravityQuotaChannel, Map<AntigravityQuotaWindowId, number>>();
+  for (const bucket of windows) {
+    if (!Number.isFinite(bucket.remainingFraction)) continue;
+    const percent = Math.max(0, Math.min(100, Math.round(bucket.remainingFraction * 100)));
+    let channelMap = byChannel.get(bucket.channel);
+    if (!channelMap) {
+      channelMap = new Map();
+      byChannel.set(bucket.channel, channelMap);
+    }
+    channelMap.set(bucket.window, percent);
+  }
+
+  const out: AntigravityChannelQuotaSummary[] = [];
+  for (const channel of ANTIGRAVITY_QUOTA_CHANNELS) {
+    const channelMap = byChannel.get(channel);
+    if (!channelMap || channelMap.size === 0) continue;
+    const meta = ANTIGRAVITY_CHANNEL_META[channel];
+    const items = [...channelMap.entries()]
+      .sort((a, b) => ANTIGRAVITY_WINDOW_ORDER[a[0]] - ANTIGRAVITY_WINDOW_ORDER[b[0]])
+      .map(([windowId, percent]) => ({ window: windowId, percent, tone: antigravityQuotaTone(percent) }));
+    out.push({ channel, label: meta.label, fullLabel: meta.fullLabel, windows: items });
+  }
+  return out;
+}
+

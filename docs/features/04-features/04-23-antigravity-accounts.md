@@ -37,3 +37,18 @@
 **测试与验证**：`src/shared/antigravity.test.ts`（能力推断 / 可见账号 / 行动作黄金表）、`src/main/engine/antigravity/accountPool.test.ts`（快照能力位、残留 `restrictedAt` 不误熔断）、`antigravityRecovery.test.ts`（单账号受限文案）、`AntigravityAccountsCard.test.tsx` 与 `mobile/src/components/settings/AntigravityAccounts.test.tsx`（单账号收敛、历史开关隐藏）、`SettingsPage.parity.test.tsx`（开关与 catalog 解耦）、`UsageView.chart.test.tsx` / `UsageStatsTab.antigravity.test.tsx`（默认账号标签与错误过滤）；本轮定向 12 文件 / 126 例全绿，`npm run typecheck` 四配置通过，按契约 417 **未跑全量**。
 
 **待用户实测**：Windows 桌面端与手机端「设置 → 引擎 → Antigravity」只剩「当前账号 / 默认账号」一张卡，无槽 2–4、选号、退出与自动切号开关，未登录 / 受限仍可点「登录」；Linux 仍为 4 槽与开关。
+
+## 2026-11-15：账号池额度摘要与「当前使用 / 切换 / ⋯」交互收口
+
+**判据**：属**功能设计遗漏补齐**（选号决策信息缺口 + 状态与动作混排）。① 账号池设置页按「只管选号/登录/状态」规划，**刻意不展示额度**（旧单测甚至断言设置卡不得出现通道名与百分比），于是「该切到哪个号」只能在设置页与用量页之间来回切 —— 实测某账号 Claude 7 天已 `0%`、Gemini 5 小时已 `0%`，设置页却仍亮绿点写「已登录，额度查询成功」；② 「用于新会话」与「新会话当前使用」两条同族文案同列排布，**状态与动作在视觉上无法区分**，用户误以为「用于新会话」是已生效状态；③ 低频高危的「退出登录」常驻成一排红色按钮，既抢视觉重心又挤占横向空间。
+
+**实现**：
+
+- **① 共享额度摘要真源（`src/shared/antigravity.ts`）** —— 新增 `antigravityAccountQuotaSummary(account)`：通道序固定 `thirdParty → gemini → argon`，通道内窗口序固定 `5h → weekly`，同窗口去重，`configured === false` 或无有效额度数据时返回空数组（不展示残留缓存）；每个窗口百分比带 `tone` 色阶，由新增的 `antigravityQuotaTone(percent)` 统一判定（`>30%` → `ok` 绿 / `11–30%` → `warn` 琥珀 / `≤10%` → `err` 红）；通道同时给出短名（`Claude` / `Gemini` / `Argon`，设置页与手机端用量页用）与完整名（`Claude / GPT` / `Gemini` / `Gemini Argon`，桌面端悬浮提示用）。
+- **② 双端账号卡展示紧凑三通道 `5h/7d` 摘要（`src/renderer/src/components/AntigravityAccountsCard.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 状态行下方新增一行无进度条、无边框胶囊的通道摘要（通道色点 + 短名 + `100%/48%` 斜杠串，百分比按色阶着色）；桌面端另提供**通道完整名与 5 小时/7 天明细**的悬浮提示。用户在设置页即可判断各号余量，重置倒计时仍引导至「用量」页。
+- **③ 状态与动作拆开（双端账号卡）** —— 当前生效槽改为**无边框纯状态标识 `✓ 当前使用`**（不再是可点击按钮）；其余已登录槽保留纯动词按钮 **`切换`**（不再是「用于新会话」）；未登录 / 失效槽保留 `登录`。
+- **④ 低频高危动作收进 `⋯` 更多菜单（双端账号卡）** —— `退出登录` 收进行末 `⋯`：桌面端复用 `PopoverSurface` + `useMenuAnimation` + `useEscClose`（Esc 仅关菜单，不误关设置弹窗），手机端为 Portal 浮层 + `useEnterLeave` + `useBackIntercept`（返回键收起）+ 滚动/缩放自动收起；点击后仍在行内**原地**展开二次确认框，防误删凭据。
+- **⑤ 文案精简（双端 i18n）** —— `已登录，额度查询成功` → `已登录`；`新会话当前使用` → `当前使用`；`用于新会话` → `切换`；新增 `antigravityAccountActions`（`账号更多操作`）；提示语「三通道详细额度见「用量」页」→「重置倒计时见「用量」页」（额度已在本页展示，倒计时仍在用量页）。
+- **关键文件**：`src/shared/antigravity.ts`、`src/shared/antigravity.test.ts`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`src/renderer/src/components/AntigravityAccountsCard.test.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`、`mobile/src/components/settings/AntigravityAccounts.test.tsx`、`mobile/src/i18n/{types,zh,en}.ts`、`src/renderer/src/i18n/domains/antigravity.ts`。
+- **测试与验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts mobile/src/components/settings/AntigravityAccounts.test.tsx src/renderer/src/components/AntigravityAccountsCard.test.tsx test/i18nParity.test.ts` **4 文件 / 34 例全绿**（新增锚点：摘要的通道序/窗口序/去重/色阶阈值与空数组兜底、`✓ 当前使用` 为非按钮文本、`切换` 按钮触发 `antigravity.accountSelect`、`⋯` 菜单默认不渲染「退出登录」且展开后可见、展开后点击触发原地二次确认、Esc 关闭菜单、单账号平台不出现 `⋯` 与 `切换`）；`tsc --noEmit -p tsconfig.web.json` 与 `-p mobile/tsconfig.json` 双配置零错误；`hooks-guard` / `ui-guard` / `check-reuse` / `airspace-guard` / `agents-md check` / `contract-verify` 全通过。按契约 417 **未跑全量**。
+- **待用户实测**：设置 → 引擎 → Antigravity 账号池，每个已登录账号应直接列出三通道 `5h/7d` 百分比（余量低的显红/显琥珀）；当前账号显示无框 `✓ 当前使用`、其余显示 `切换` 按钮；「退出登录」默认隐藏在 `⋯` 内，点开后在该行原地出现确认框，取消不生效、确认才退出。
