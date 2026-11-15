@@ -83,7 +83,7 @@ import { isContextOverflow } from '@shared/contextWindowNotice';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
 import { mlog, setSink } from '../log/logger';
 import { translate } from '../i18n';
-import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
+import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
 import {
   COLD_START_PAGE_LIMIT,
@@ -996,10 +996,7 @@ export const useRemoteStore = create<RemoteStore>()(
           const visible = mergeVisibleSessions(get().sessions, sR.v.filter((s) => !isSessionBuried(s.id)));
           set({ ...archivedPatch, sessions: visible, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
         }
-        void reconcilePushNotifications([
-          ...safeNotifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-          ...safeApprovals.map((a) => approvalPushTag(a.requestId)),
-        ]);
+        reconcileActivePushNotifications(safeNotifications, safeApprovals);
         // 成功口径 = 六个投影**全部** resolve（与旧实现逐字一致，勿按「列表落地」放宽）：
         // `HomePage` 的手动下拉刷新会读这个布尔值决定成败触觉与 toast
         // （`handleManualRefresh` 里 `listRes.value === true`）。用户在限流下等到的必须是
@@ -1833,20 +1830,14 @@ export const useRemoteStore = create<RemoteStore>()(
             set({ approvals });
             // 审片卡已解决：对应系统通知也不再有效，并按最新权威状态整体对账。
             void dismissPushNotifications([approvalPushTag(rid)]);
-            void reconcilePushNotifications([
-              ...get().notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-              ...approvals.map((a) => approvalPushTag(a.requestId)),
-            ]);
+            reconcileActivePushNotifications(get().notifications, approvals);
             break;
           }
           case 'notification.updated': {
             const next = Array.isArray(p.items) ? (p.items as RemoteNotificationItem[]) : [];
             set({ notifications: next });
             // 任意端已读/清空后，系统通知栏按「未读 + 待审批」的最新权威状态对账。
-            void reconcilePushNotifications([
-              ...next.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-              ...get().approvals.map((a) => approvalPushTag(a.requestId)),
-            ]);
+            reconcileActivePushNotifications(next, get().approvals);
             break;
           }
           case 'cron.updated':
