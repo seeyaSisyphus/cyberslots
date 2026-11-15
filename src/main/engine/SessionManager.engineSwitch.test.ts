@@ -1220,7 +1220,7 @@ describe('forkToEngine · 源会话进行中', () => {
       status: 'canceled',
       content: { text: '已读取一半' },
     });
-    expect(dividerOf(sm, created.id).some((t) => t.includes('派生期间有任务执行'))).toBe(true);
+    expect(dividerOf(sm, created.id).some((t) => t.includes('切换时有任务执行'))).toBe(true);
 
     // 源会话原样保留，仍可继续执行。
     const source = sm.getMessages('s1');
@@ -1243,8 +1243,8 @@ describe('forkToEngine · 源会话进行中', () => {
     expect(src.meta.engine).toBe('codex');
     expect(src.meta.status).toBe('running');
     expect(src.meta.engineSessionId).toBe('codex-native');
-    // 空历史 + 忙源：分支照建，公告如实披露派生期间有任务执行。
-    expect(dividerOf(sm, created.id).some((t) => t.includes('派生期间有任务执行'))).toBe(true);
+    // 空历史 + 忙源：分支照建，公告如实披露切换时有任务执行。
+    expect(dividerOf(sm, created.id).some((t) => t.includes('切换时有任务执行'))).toBe(true);
   });
 
   it('★ 入口安静但 close 前出现新消息：拒绝原地切换且源会话不动', async () => {

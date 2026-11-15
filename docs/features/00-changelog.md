@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-15 追加（忙源派生公告去技术术语 —— 切号 / fork 公告只讲「保留到哪、没做完的怎么显示、去哪看进展」，功能设计收口，详见 [index.md](index.md) 与 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 同日条目）**：用户实测反馈「运行时切号，文案说什么按崩溃重启，容易误导，不需要讲技术细节」。核对确认属**功能设计收口**：2026-11-09「进行中 fork / 切引擎」把公告写成实现语义（“按崩溃重启语义收口进行中状态”、“消息与文件不是原子快照”），用户读到的却是「我切了个号，接下来去哪看」—— 实现术语既不解释行为、反而让人误以为程序崩过。落地：
+> - **① 公告改为用户视角（`src/main/engine/SessionManager.ts` 的 `appendBusyHandoverNote`）** —— 中文改为「源会话在切换时有任务执行：分支保留切换时的消息记录，未完成的步骤显示为已取消；后续进展请查看源会话。」；派生时另建了独立工作区（fork 了 worktree）的档把「消息记录」扩为「消息记录和代码」。英文同步为 “The source session had work running during the switch. This branch keeps the messages (and code) from that moment; unfinished steps are shown as canceled. Follow the source session for further progress.”。
+> - **② 收口语义零改动** —— `handover` 模式恢复函数、消息库落库内容、源会话继续执行的行为一律不动；本轮只换用户可见文本。未完成的步骤仍收为「已取消」，只是不再解释「为什么被取消」。
+> - **③ 断言钉住新文案** —— `SessionManager.codexFork.test.ts` 与 `SessionManager.engineSwitch.test.ts` 的公告断言由「包含旧词」升级为**逐字相等**断言（worktree 与非 worktree 两档各一条），「安静源不得出公告」「恢复 ≠ 忙源」两条负例的判据词同步为「切换时有任务执行」。
+> - **关键文件**：`src/main/engine/SessionManager.ts`、`src/main/engine/SessionManager.codexFork.test.ts`、`src/main/engine/SessionManager.engineSwitch.test.ts`。
+> - **验证** —— 先用旧文案跑新断言：5 例红（证明断言真能抓住旧文案）；改文案后定向 `npx vitest run src/main/engine/SessionManager.codexFork.test.ts src/main/engine/SessionManager.engineSwitch.test.ts` **2 文件 / 59 例全绿**；`npm run typecheck` 仍被任务外并发改动阻断（Antigravity 子代理转写文件两处类型错误 + `arch-budget` 体量门禁），本次未改无关代码；按契约 417 **未跑全量**。**待用户实测**：回合执行中切一次引擎或建一个分支，新会话里那条公告应变成「源会话在切换时有任务执行：分支保留切换时的消息记录，未完成的步骤显示为已取消；后续进展请查看源会话。」；此前已落盘的旧公告不会自动改写。
+> - **行为口诀**：**「公告只说保留到哪、没做完的怎么显示、去哪看进展；崩溃原子快照一概不提」**。
+>
+> 最后更新：2026-11-15（**忙源派生公告去技术术语** —— 切号 / fork 公告只讲用户事实 · 收口语义不变 · 定向 59 例全绿，待用户实测）
+
 > 🆕 **2026-11-15 追加（跨引擎子代理 `cyberslots-agents` MCP —— 一个对话里的 agent 可把子任务派给另一引擎 · 五个工具一套统一实现 · 深度硬上限 1 · 审批转发与 Auto-Return 回传闭环，功能设计补齐（新增能力），详见 [index.md](index.md) 与 [04-features/04-353-cross-engine-subagent-mcp.md](04-features/04-353-cross-engine-subagent-mcp.md) 同日条目）**：用户提问「cyberslots 是不是可以做一个 MCP？让一个对话里的一个 agent 可以调用另外一个引擎 agent 做 subagent。这套机制是统一的一套实现还是每个引擎要对接一遍？」。核对结论：引擎侧各自的子代理（kimi `Task` / codex 多 agent / omp subagent…）**只能在自己引擎内派生**，跨引擎派单没有任何入口；内置 MCP 基础设施（`McpLoopback` + stdio 脚本 + `browser`/`computer` 两域）已存在但注入面按域硬编码、没有「第 N 个内置 MCP server」的通用抽象；会话派生的审批转发也只有 `browser:`/`computer:` 两条内联前缀判断。**设计结论是一套统一实现**：所有引擎共用同一个 MCP server 与同一份领域服务，引擎差异只落在既有 MCP 传输投影（ACP `mcpServers` / claude `--mcp-config` / codex `-c mcp_servers.*` / omp host tools / pi 目录）。落地：
 > - **① 共享契约层（`src/shared/xagent.ts` / `xagentStateMachine.ts` / `xagentResolve.ts` / `xagentReturnPolicy.ts` / `xagentLogEvents.ts` / `xagentMessageView.ts` / `mcpToolName.ts`）** —— 纯类型与纯函数：设置模型（`enabled` / `defaultReturnMode: always|ask|off` / `taskTimeoutMin` 1–1440 / `waitTimeoutSec` 5–3600，`sanitizeXAgentSettings` 夹紧）、任务状态机（**无 `queued` 态**，并发不设上限）、目标解析（引擎/模型/effort/preset/`access: shared|worktree`，权限经 `inheritPermissionMode` **只收紧不放权**，可发起引擎由 `MCP_TOOL_SUPPORT` 推导）、Auto-Return 策略、日志事件白名单与工具名归一化（五种命名变体）。
 > - **② 领域核心（`src/main/xagent/`）** —— `XAgentService` 暴露五个工具：`agent_spawn` / `agent_wait` / `agent_send` / `agent_cancel` / `agent_status`（`tools/list` 描述内嵌实时可用引擎摘要，抑制模型编造引擎名）；`XAgentTaskStore` 账本落 `userData/xagent-tasks.json`（`schemaVersion` 信封 + 原子写 + 损坏留证降级 + 在途活跃戳 5s 节流 + 300 条/终态 14 天）；`ApprovalRelay` 把子会话审批映射为复合 ID `xagent:<taskId>:<childReqId>` 回写父会话；`ReturnScheduler` 3s 合并防抖、父会话忙或用户正在输入（15s presence 窗口）时让行、每轮用户交互至多自动唤醒 1 次、失败重试上限 3。
@@ -604,18 +614,18 @@
 >
 > 最后更新：2026-11-09（**费率估算只认厂商官方价** —— 在线源白名单 · 官方人民币内置行 · 缓存代数 · 日期别名取最新；定向 65 例与 148 例全绿，待用户实测）
 
-> 🆕 **2026-11-09 追加（进行中 fork / 切引擎改为崩溃重启式历史收敛 —— 新分支保留全部已产生内容却不再永久 Thinking/Running · 源会话继续执行 · worktree 复制当前文件并披露非原子快照，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 同日条目）**：用户报「回合正在 Thinking / Running 时切换引擎或 fork，新对话仍永远显示进行中」。核对确认属**功能设计遗漏**：派生路径只规划了「复制历史」，漏了「新分支没有源回合后续终态事件」这一执行所有权边界。原实现把含 `thinking.streaming=true`、`tool_call.status='in_progress'` 的原始消息直接写入分支消息库，而活动态恢复只在冷加载执行，热写入分支不会重跑。落地：
+> 🆕 **2026-11-09 追加（进行中 fork / 切引擎改为崩溃重启式历史收敛 —— 新分支保留全部已产生内容却不再永久 Thinking/Running · 源会话继续执行 · worktree 复制当前文件并公告分支内容，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 同日条目）**：用户报「回合正在 Thinking / Running 时切换引擎或 fork，新对话仍永远显示进行中」。核对确认属**功能设计遗漏**：派生路径只规划了「复制历史」，漏了「新分支没有源回合后续终态事件」这一执行所有权边界。原实现把含 `thinking.streaming=true`、`tool_call.status='in_progress'` 的原始消息直接写入分支消息库，而活动态恢复只在冷加载执行，热写入分支不会重跑。落地：
 > - **① 单一恢复函数（`src/main/engine/historyRecovery.ts`）** —— `recoverInterruptedMessages` 增加 `restart` / `handover` 两种所有权语义：后者把所有非终态工具收为 `canceled` 并同批收口 Workflow，未答审批/提问落 `__cancelled__`，计划回 `pending`，流式正文与 Thinking 收尾；写时复制、幂等，正文/输出/diff/附件不丢。
 > - **② 同一快照贯穿（`SessionManager.handoverHistorySnapshot`）** —— fork、切引擎预检与实切共用恢复结果，消息库、文本种子、原生 codec、协议级延迟注入同源；源会话进行中仍可操作。
 > - **③ 原生 fork 只作安静优化** —— 源忙或历史发生恢复时禁用 file/native/lazy fork；空历史忙源改为新建分支而非原地 `close()`，不中止源投递。
-> - **④ worktree 当前文件复制 + 非原子披露** —— 保留未提交改动携带；源派生期间有任务执行时公告“可能含进行中改动，消息与文件不是原子快照”。
+> - **④ worktree 当前文件复制 + 分支内容公告** —— 保留未提交改动携带；源派生期间有任务执行时公告“分支保留切换时的消息记录（另建独立工作区时连代码一并保留），未完成的步骤显示为已取消，后续进展请查看源会话”。**该公告文案已于 2026-11-15 改为用户视角表述**（早期版本写的是“可能含进行中改动，消息与文件不是原子快照”，实现术语误导用户），收口语义本身不变，详见本文件同日条目。
 > - **⑤ 共享转录与 DSH 空结果** —— 避免已关闭子代理转录永久转圈；保留 DSH 已配对空 `tool_result`，显式 `ok:true` 无 output 也按 completed。
 > - **未新增** `detached`、SnapshotSeam、假 `turn_end` 或双投影。
 > - **关键文件**：`src/main/engine/historyRecovery.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/dsh/dshTranscript.ts`、`src/shared/subagentTranscript.ts`、`SessionManager.codexFork.test.ts`、`SessionManager.engineSwitch.test.ts`。
 > - **验证** —— 定向 **367 例全绿**、shared 目录 **2249 例全绿**；四配置 tsc 与 `check-reuse` 通过；完整 typecheck 当前被并行会话 `arch-budget` 阻断，`lint` 有任务外移动端违规；按契约 417 **未跑全量**。**待用户实测**：进行中 fork/切引擎后新分支无永久 Thinking/Running、源会话继续执行；重启并续聊后旧状态不复活。
 > - **行为口诀**：**「内容全带走，执行权不带走；源会话继续跑，分支只做静态快照」**。
 >
-> 最后更新：2026-11-09（**进行中 fork / 切引擎崩溃重启式收敛** —— 保留完整内容 · 剥离执行所有权 · 同快照交接 · worktree 非原子披露 · 定向 367 例与 shared 2249 例全绿，待用户实测）
+> 最后更新：2026-11-09（**进行中 fork / 切引擎崩溃重启式收敛** —— 保留完整内容 · 剥离执行所有权 · 同快照交接 · worktree 分支内容公告 · 定向 367 例与 shared 2249 例全绿，待用户实测）
 
 > 🆕 **2026-11-09 追加（Antigravity 完整 ACP 引擎接入 + 四账号额度池 + 用量/模型目录/跨端标题/工具卡收口 —— 双端可用的第八引擎 · 逐回合用量 · 57.6k 交接预算 · 六场景审核修复，功能设计补齐 + 纯 bug 修复，详见 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户要求把 Antigravity 重新接成完整引擎，并在此后逐项解决真实使用中暴露的问题：ACP 主链路接入、四账号额度池、模型目录、用量统计、大历史交接、跨端改名、工具卡与后台任务。落地：
 > - **① ACP 主链路（`src/main/engine/antigravity/`）** —— initialize / session new·load·resume·close / prompt / steer / cancel / 权限问答 / elicitation / 图片与资源 / 命令目录 / 模型与思考档 / 逐回合 usage；compact 与 Goal 因 ACP 无完整生命周期保持 unsupported，双端入口隐藏，不用 headless 补齐。
