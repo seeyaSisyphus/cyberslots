@@ -11,7 +11,7 @@ import { ANTIGRAVITY_BG_PENDING_TIMEOUT_MS } from './AntigravityAdapter';
 import { FAKE_AGENT_SESSION_ID, createAntigravityHarness } from './fixtures/fakeAgent';
 
 /**
- * 后台接续 pending 保鲜期（契约 577）。
+ * 后台接续 pending 保鲜期（agy 专属：`ANTIGRAVITY_BG_PENDING_TIMEOUT_MS` 不得沿用 30s）。
  *
  * agy 的接续信号只来自本地转录落盘，而转录是「整步 DONE 才写一行」：父回合在末路子代理结清后
  * 用 xhigh 深度思考合成大报告时，生成期间 transcript_full.jsonl 零增长。保鲜期若沿用其他引擎
