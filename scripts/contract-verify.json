@@ -1919,6 +1919,15 @@
         "src/shared/types.ts",
         "mobile/src/rpc/protocol.ts"
       ]
+    },
+    "573": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceView.tuneEntry.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceView.tsx"
+      ]
     }
   }
 }
