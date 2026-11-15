@@ -328,4 +328,31 @@ describe('BackgroundTaskRegistry', () => {
     registry.reset();
     expect(emitted).toHaveLength(1);
   });
+
+  it('host 归属任务在 markLost 与 reset({ keepHost: true }) 后仍存活，仅全量 reset() 清空', () => {
+    const { registry, emitted } = harness();
+    registry.upsert(task({ id: 'eng', status: 'running' }));
+    registry.upsert(task({ id: 'host-1', status: 'running', source: 'derived', owner: 'host' }));
+    expect(registry.hasHostTasks()).toBe(true);
+
+    registry.markLost('engine exited');
+    let byId = new Map(registry.snapshot().tasks.map((t) => [t.id, t]));
+    expect(byId.get('eng')?.status).toBe('lost');
+    expect(byId.get('host-1')?.status).toBe('running');
+
+    registry.reset({ keepHost: true });
+    byId = new Map(registry.snapshot().tasks.map((t) => [t.id, t]));
+    expect([...byId.keys()]).toEqual(['host-1']);
+
+    // 仅有 host 任务时再跑 reset({ keepHost: true }) 应为 no-op
+    const revBefore = registry.snapshot().revision;
+    const countBefore = emitted.length;
+    registry.reset({ keepHost: true });
+    expect(registry.snapshot().revision).toBe(revBefore);
+    expect(emitted).toHaveLength(countBefore);
+
+    registry.reset();
+    expect(registry.hasHostTasks()).toBe(false);
+    expect(registry.snapshot().tasks).toEqual([]);
+  });
 });
