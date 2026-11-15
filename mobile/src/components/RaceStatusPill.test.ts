@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { raceNoticeSignature } from '@shared/raceNotice';
 import type { RemoteRaceGroup, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 import {
   activeMobileRace,
@@ -18,6 +19,7 @@ import {
   mobileRaceTitleKey,
   mobileRaceTone,
   raceHostSignals,
+  resolveVisibleMobileRace,
 } from './RaceStatusPill';
 
 function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
@@ -219,5 +221,29 @@ describe('MobileRaceStatusPill · raceHostSignals（首页排序信号）', () =
     expect(raceHostSignals(undefined).size).toBe(0);
     expect(raceHostSignals([]).size).toBe(0);
     expect(raceHostSignals([makeRace({ parentSessionId: 'host', stage: 'done' })]).get('host')?.hint).toBeNull();
+  });
+});
+
+describe('MobileRaceStatusPill · resolveVisibleMobileRace（会话隐藏与复活）', () => {
+  it('未隐藏/空串/旧签名时返回当前赛马；签名一致时隐藏（null）；进展或换代后自动重现', () => {
+    const r1 = makeRace({ id: 'r1', parentSessionId: 'host', stage: 'planning', updatedAt: 100 });
+    expect(resolveVisibleMobileRace([r1], 'host', undefined)?.id).toBe('r1');
+    expect(resolveVisibleMobileRace([r1], 'host', '')?.id).toBe('r1');
+    expect(resolveVisibleMobileRace([r1], 'host', 'stale-sig')?.id).toBe('r1');
+
+    const sig1 = raceNoticeSignature(r1);
+    expect(resolveVisibleMobileRace([r1], 'host', sig1)).toBeNull();
+
+    // 阶段推进 / updatedAt 推进 → 新签名 → 重新浮现
+    const advanced = { ...r1, stage: 'judging' as RemoteRaceStage, awaitingDecision: true, updatedAt: 200 };
+    expect(resolveVisibleMobileRace([advanced], 'host', sig1)?.id).toBe('r1');
+
+    // 完赛带最终方案也可隐藏并在新赛马开跑时重现
+    const donePlan = makeRace({ id: 'r1', parentSessionId: 'host', stage: 'done', hasFinalPlan: true, finalPlanVersion: 1, updatedAt: 300 });
+    const doneSig = raceNoticeSignature(donePlan);
+    expect(resolveVisibleMobileRace([donePlan], 'host', doneSig)).toBeNull();
+
+    const r2 = makeRace({ id: 'r2', parentSessionId: 'host', stage: 'planning', updatedAt: 400 });
+    expect(resolveVisibleMobileRace([donePlan, r2], 'host', doneSig)?.id).toBe('r2');
   });
 });
