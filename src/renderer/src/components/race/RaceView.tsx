@@ -308,14 +308,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
               健康运行中（未打断）不显示（此时改引擎/模型会误杀在飞回合）；`!error`
               同时是去重键（审计停摆 interrupted+error 由错误横幅的 ⚙ 覆盖）。 */}
           {tuneableRolesForStage(stage, race.eliminated).length > 0 && !error && (
-            <Tip content={t('raceTuneRacersTitle')}>
-              <button
-                onClick={openTune}
-                className="shrink-0 rounded-lg border border-line px-3 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              >
-                {t('raceTuneRacers')}
-              </button>
-            </Tip>
+            <TuneEntryButton onClick={openTune} variant="banner" tipKey="raceTuneRacersTitle" />
           )}
           <button
             onClick={() => void resumeRace()}
@@ -343,14 +336,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
                   </button>
                 </Tip>
               )}
-              <Tip content={t('raceTuneRacersTitle')}>
-                <button
-                  onClick={openTune}
-                  className="shrink-0 rounded-lg border border-line px-3 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                >
-                  {t('raceTuneRacers')}
-                </button>
-              </Tip>
+              <TuneEntryButton onClick={openTune} variant="banner" tipKey="raceTuneRacersTitle" />
               <button
                 onClick={() => void resumeRace()}
                 className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"

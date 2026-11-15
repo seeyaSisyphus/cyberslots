@@ -609,4 +609,26 @@
 
 **行为口诀**：**「角色行只留一份，模式看会话有没有；没建可切，建了锁死；换引擎往返不丢值」**。
 
+## 赛马「调整角色」按钮图标双端统一为滑杆（SlidersHorizontal）（2026-11-15 追加）
+
+**用户诉求**：用户实拍截图报「**调整角色的按钮图标为何没统一**」，并圈出两处 —— 桌面端执行者泳道头右上角那枚**纯图标**按钮（滑杆状）与独立审计卡右上角那枚**带文案**按钮（文字前挂一枚齿轮符 `⚙`）并存于同一屏，要求统一。
+
+**判据：功能设计遗漏收口（视觉一致性）** —— 同一「调整角色」入口在桌面端**并存两套图标实现**：
+- 泳道头 / 顶栏总控 / 弹窗标题 / 手机端全量入口走 `lucide-react` 的 `<SlidersHorizontal />`（矢量滑杆图标）；
+- 带文案的环节级按钮走**写死在 i18n 文案里的 Unicode 字符 `⚙`**（`raceTuneRacers` / `raceTuneRoles` 文案自带 `⚙ ` 前缀）。
+
+成因是历史两批改动各写各的：`fcc33378` 抽 `TuneEntryButton` 时沿用了旧文案（保留 `⚙`），同期新加的泳道头纯图标按钮无处放文字、只能换用矢量图标；`4157cd04` 做顶栏整场总控时把新入口统一改成 `<SlidersHorizontal />` + 无前缀纯文本，却**漏掉** `TuneEntryButton`、打断/错误横幅与裁判台手写按钮三处 —— 即「同一交互只规划了一条入口的图标」，属设计遗漏收口（非实现 bug）。
+
+**落地**：
+
+- **① 统一入口组件（`src/renderer/src/components/race/TuneEntryButton.tsx`）** —— 组件内改渲染 `<SlidersHorizontal size={12} className="shrink-0 self-center" />` + `<span>{t(labelKey)}</span>`（图标在前、文案在后），与泳道头 / 顶栏总控 / `RoleTuneDialog` 弹窗标题 / 手机端 `RacePage`·`RaceDecisionCard`·`RaceLaneSheet` **同款图标**；按钮容器改 `inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap`（`items-baseline` 保证与同行文字链接（如「↗ 打开执行会话」）基线对齐，`self-center` 保证图标自身垂直居中）。新增三档样式 `variant`（`panel` = 面板/卡片内（默认，`compact` 窄空间档）/`banner` = 打断与错误横幅 / `action` = 裁判台底栏）与可选 `tipKey` / `labelKey`，供各面板、横幅与裁判台复用同一组件而非各写一份按钮。
+- **② 三处手写按钮收归组件** —— 桌面 `RaceView.tsx` 打断横幅与错误横幅改用 `<TuneEntryButton onClick={openTune} variant="banner" tipKey="raceTuneRacersTitle" />`；桌面 `JudgePanel.tsx` 的 `AdoptStep`（选策略关口）与 `ReviewStep`（方案评审关口）改用 `<TuneEntryButton ... variant="action" />`（`ReviewStep` 传 `labelKey="raceTuneRoles"`）。
+- **③ i18n 清字符** —— `src/renderer/src/i18n/domains/race.ts` 移除中英文 `raceTuneRacers` / `raceTuneRoles` 文案里的 `⚙ ` 前缀，以及 `raceLaneStopTitle` / `raceLaneRetryTitle` 两条 tooltip 文案里的 `⚙`（这两条提示的是「可随后调整配置并重试」，写死齿轮符会让人误以为另有齿轮按钮）。
+- **④ 回归锚点（`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`）** —— 新增「调整角色按钮图标统一为 SlidersHorizontal」用例组：逐环节（planning / rebuttal / judging 四态 / building / auditing / repairing）与打断、报错横幅遍历页面上**每一个**「调整角色」按钮，断言其内含 `svg.lucide-sliders-horizontal`、文案与 `aria-label` 均不含 Unicode `⚙`；另加「`BuilderSection` 内 `TuneEntryButton` 保持基线对齐」用例（按钮 `items-baseline` + 图标 `self-center`）。
+- **⑤ 研发规范沉淀** —— `docs/agents/race.md` 新增契约 571「赛马「调整角色」入口图标双端统一为矢量滑杆契约」，并在 `scripts/contract-verify.json` 登记可执行绑定（`verify` = `RaceView.tuneEntry.test.tsx`，`owner` = 双端八个相关源码路径）；`node scripts/agents-md.mjs sync` 已重生成 `docs/agents/INDEX.md`。
+- **⑥ 关键文件**：`src/renderer/src/components/race/TuneEntryButton.tsx`、`src/renderer/src/components/race/RaceView.tsx`、`src/renderer/src/components/race/JudgePanel.tsx`、`src/renderer/src/i18n/domains/race.ts`、`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`。
+- **⑦ 验证** —— 定向 `npx vitest run` **7 文件 / 68 例全绿**（`RaceView.tuneEntry` / `RaceView.interruptedTune` / `JudgePanel.preJudge` / `RaceView.auditCard` / `RoleTuneDialog` / `RaceLane` / `test/i18nParity`）；**可失败性自检**：临时摘掉组件内 `<SlidersHorizontal />` 后新图标用例按预期报红（2 failed | 13 passed），恢复后全绿；改动文件 `npx oxlint` 0 warning / 0 error；`typecheck:web`（`tsc` / `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 全通过，后续 `arch-budget-guard` 因并发会话改动的 `AntigravityAdapter.ts` / `SessionManager.ts` 报错退出，**非本对话改动**）、`typecheck:mobile` / `typecheck:tests` 通过，`agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` 通过；`typecheck:node` 仅剩并发会话在途的 `src/main/ipc.ts` 1 错。按契约 417 **未跑全量**。**待用户实测**：桌面端赛马页执行者泳道头、独立审计卡头、执行/修复工具行、裁判台底栏与打断/报错横幅上的「调整角色」应**全部显示同一枚滑杆图标**，不再出现齿轮符 `⚙`，且执行/修复工具行的「调整角色」与右侧「↗ 打开执行会话」文字基线对齐、图标垂直居中。
+
+**行为口诀**：**「调整角色一枚滑杆走天下，齿轮符从文案里清干净」**。
+
 > [← 返回总览](../index.md)

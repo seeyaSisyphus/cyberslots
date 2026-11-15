@@ -65,3 +65,6 @@
 517. **赛马选手卡顶栏动作分层契约（强制）**：选手卡顶栏左侧只放身份与型号（引擎图标 / 选手标识 / 型号名），型号名独占剩余弹性宽度；破坏性动作与状态同属右侧簇（`ml-auto` 容器内「剔除」紧贴状态文本），严禁把剔除按钮插在选手标识与型号名之间挤压型号名可用宽度。
 
 518. **赛马执行者 dsh 模式可调判据与主进程兜底契约（强制）**：`agentPreset` 是建会话参数，双端「调整角色」的可改性门控一律取 `!race.sessions.builder` —— 会话未创建可切（标准 / 极简），已创建转只读锁形并如实展示当前模式（桌面 `agentPresetLocked`、移动端 `raceDshPresetSessionLockedWhy`），严禁提供点了不生效的控件。主进程 `updateRole` 必须同源兜底：会话已创建只认旧值，未锁定且未换引擎时沿用旧值（防只改思考档抹掉模式），未锁定换引擎按发令口径清空；`updateBuilder` 幂等判据必须纳入 preset，避免纯 preset 变更白跑 resume。保存链路 dirty 判定必须包含 preset，且仅在当前引擎支持 preset 时外发。
+
+571. **赛马「调整角色」入口图标双端统一为矢量滑杆契约（强制）**：双端所有「调整角色」入口（桌面泳道头 / 顶栏整场总控 / 环节级 `TuneEntryButton` / 打断与错误横幅 / 裁判台底栏 / `RoleTuneDialog` 弹窗标题 / 手机 `RacePage`·`RaceDecisionCard`·`RaceLaneSheet`）必须使用同一枚 `lucide-react` 的 `<SlidersHorizontal />` 矢量图标，**严禁**在 i18n 文案里写死 Unicode 字符（`⚙` 等）充当按钮图标 —— 同一屏出现两种图标实现即判违规（2026-11-15 用户报障「调整角色的按钮图标为何没统一」）。带文案入口的图标必须由组件内 `<SlidersHorizontal />` + `<span>{t(labelKey)}</span>` 组成，文案本身不得带图标字符；图标加文案时按钮容器用 `inline-flex items-baseline gap-1`，图标自身 `self-center`，以保证与同行文字链接（如「↗ 打开执行会话」）基线对齐。回归锚点：`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`（逐环节遍历每个「调整角色」按钮，断言含 `svg.lucide-sliders-horizontal` 且文案与 `aria-label` 均不含 Unicode 图标字符）。
+

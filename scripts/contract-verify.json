@@ -1784,6 +1784,22 @@
         "src/shared/antigravity.ts"
       ]
     },
+    "571": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceView.tuneEntry.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/TuneEntryButton.tsx",
+        "src/renderer/src/components/race/RaceView.tsx",
+        "src/renderer/src/components/race/JudgePanel.tsx",
+        "src/renderer/src/components/race/RaceLane.tsx",
+        "src/renderer/src/i18n/domains/race.ts",
+        "mobile/src/pages/RacePage.tsx",
+        "mobile/src/components/RaceDecisionCard.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx"
+      ]
+    },
     "565": {
       "kind": "invariant",
       "verify": [

@@ -191,14 +191,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
               手机端 RaceDecisionCard 打断即 null，双端须同构）。judging 等人工态
               interrupted=false，不影响健康态本入口。 */}
           {!race.interrupted && (
-          <Tip content={t('raceTuneAllTitle')}>
-          <button
-            onClick={openTune}
-            className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('raceTuneRacers')}
-          </button>
-          </Tip>
+            <TuneEntryButton onClick={openTune} variant="action" tipKey="raceTuneAllTitle" />
           )}
           <Tip content={t('raceRestartPlanningTitle')}>
           <button
@@ -379,14 +372,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           <div className="mt-2 flex items-center gap-2">
             {/* 打断态让位给 RaceView 顶部打断横幅 ⚙（同 AdoptStep，避免双入口）。 */}
             {!race.interrupted && (
-            <Tip content={t('raceTuneJudgeTitle')}>
-            <button
-              onClick={openTune}
-              className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            >
-              {t('raceTuneRoles')}
-            </button>
-            </Tip>
+              <TuneEntryButton onClick={openTune} variant="action" tipKey="raceTuneJudgeTitle" labelKey="raceTuneRoles" />
             )}
             <Tip content={t('raceRerunJudgeTitle')}>
             <button

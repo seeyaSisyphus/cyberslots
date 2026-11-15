@@ -80,13 +80,16 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-async function mount(g: RaceGroup, opts: { preJudging?: boolean } = {}): Promise<HTMLDivElement> {
+async function mount(
+  g: RaceGroup,
+  opts: { preJudging?: boolean; errors?: Record<string, string> } = {},
+): Promise<HTMLDivElement> {
   useRaceStore.setState({
     races: { [g.id]: g },
     activeRaceId: g.id,
     tuneOpen: false,
     tuneOverall: false,
-    errors: {},
+    errors: opts.errors ?? {},
     preJudging: opts.preJudging ? { [g.id]: true } : {},
   });
   const container = document.createElement('div');
@@ -182,19 +185,78 @@ describe('RaceView · 顶栏整场总控', () => {
     expect(useRaceStore.getState().tuneOverall).toBe(true);
   });
 
-  it('分区标题栏不再重复挂「调整角色」（只留角色卡聚焦 ⚙）', async () => {
+  it('分区标题栏不再重复挂「调整角色」（只留角色卡聚焦入口）', async () => {
     const c = await mount(race({ stage: 'planning' }));
-    // 泳道级 ⚙ 仍在（每选手一个，aria-label 为「⚙ 调整角色」）
+    // 泳道级入口仍在（每选手一个，aria-label 为「调整角色」）
     const laneEntries = Array.from(c.querySelectorAll('button')).filter((b) =>
       (b.getAttribute('aria-label') ?? '').includes('调整角色'),
     );
     expect(laneEntries.length).toBeGreaterThanOrEqual(2);
-    // 曾经的泳道组头上方那枚带文案入口已删（文案「⚙ 调整角色」不再出现在页面里）
-    expect(Array.from(c.querySelectorAll('button')).filter((b) => (b.textContent ?? '').includes('⚙ 调整角色'))).toHaveLength(0);
+    // 曾经的泳道组头上方那枚带文案入口已删（文案「调整角色」不再出现在页面里）
+    expect(Array.from(c.querySelectorAll('button')).filter((b) => (b.textContent ?? '').includes('调整角色'))).toHaveLength(0);
   });
 
   it('done：已终结 → 顶栏总控隐藏（updateRole 门是 NOT_DONE）', async () => {
     const c = await mount(race({ stage: 'done', finalPlan: '# 方案', delivered: true }));
     expect(globalEntry(c)).toBeNull();
+  });
+});
+
+describe('RaceView · 调整角色按钮图标统一为 SlidersHorizontal', () => {
+  const assertAllSlidersNoGear = (c: HTMLElement, scenario: string): void => {
+    const globalBtn = c.querySelector('button[aria-label="调整整场角色"]') as HTMLButtonElement | null;
+    const entries = [...tuneEntries(c), ...(globalBtn ? [globalBtn] : [])];
+    expect(entries.length, `${scenario} 至少应有一个调整角色按钮`).toBeGreaterThanOrEqual(1);
+    for (const btn of entries) {
+      expect(btn.querySelector('svg.lucide-sliders-horizontal'), `${scenario} 按钮应使用 SlidersHorizontal 图标`).not.toBeNull();
+      expect(btn.textContent ?? '', `${scenario} 按钮文案不应含 Unicode ⚙`).not.toContain('⚙');
+      expect(btn.getAttribute('aria-label') ?? '', `${scenario} aria-label 不应含 Unicode ⚙`).not.toContain('⚙');
+    }
+  };
+
+  it('全环节 + 裁判全关口 + 打断/报错横幅均统一使用 SlidersHorizontal 且无 Unicode ⚙', async () => {
+    assertAllSlidersNoGear(await mount(race({ stage: 'planning' })), 'planning');
+    assertAllSlidersNoGear(await mount(race({ stage: 'rebuttal' })), 'rebuttal');
+    assertAllSlidersNoGear(await mount(race({ stage: 'judging', preJudgeMode: 'off' })), 'judging-adopt');
+    assertAllSlidersNoGear(
+      await mount(race({ stage: 'judging', preJudgeMode: 'suggest' }), { preJudging: true }),
+      'judging-preJudging',
+    );
+    assertAllSlidersNoGear(
+      await mount(race({ stage: 'judging', preJudgeMode: 'off', adopt: { strategy: 'adoptA' } })),
+      'judging-working',
+    );
+    assertAllSlidersNoGear(
+      await mount(race({ stage: 'judging', preJudgeMode: 'off', adopt: { strategy: 'adoptA' }, finalPlan: '# Plan' })),
+      'judging-review',
+    );
+    assertAllSlidersNoGear(await mount(race({ stage: 'building', sessions: { builder: 'sess-builder' } })), 'building');
+    assertAllSlidersNoGear(await mount(race({ stage: 'auditing', sessions: { auditor: 'sess-auditor' } })), 'auditing');
+    assertAllSlidersNoGear(
+      await mount(
+        race({
+          stage: 'repairing',
+          sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+          audit: { passed: false, issues: ['x'], body: '' },
+          repairHistory: [{ round: 1, trigger: { passed: false, issues: ['x'], body: '' }, startedAt: 1 }],
+        }),
+      ),
+      'repairing',
+    );
+    assertAllSlidersNoGear(await mount(race({ stage: 'auditing', interrupted: true })), 'interrupted-banner');
+    assertAllSlidersNoGear(
+      await mount(race({ stage: 'auditing', interrupted: true }), { errors: { 'r-tune-entry': '审计失败' } }),
+      'error-banner',
+    );
+  });
+
+  it('BuilderSection 内的 TuneEntryButton 保持基线对齐（按钮 items-baseline + 图标 self-center）', async () => {
+    const c = await mount(race({ stage: 'building', sessions: { builder: 'sess-builder' } }));
+    const tune = tuneEntries(c).find((b) => (b.textContent ?? '').includes('调整角色'));
+    expect(tune).toBeDefined();
+    expect(tune!.className).toContain('items-baseline');
+    const icon = tune!.querySelector('svg.lucide-sliders-horizontal');
+    expect(icon).not.toBeNull();
+    expect(icon!.getAttribute('class') ?? '').toContain('self-center');
   });
 });
