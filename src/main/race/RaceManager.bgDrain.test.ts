@@ -38,6 +38,10 @@ vi.mock('../engine/session/steerEchoTracker', () => ({
     cancel(): void {}
     flush(): void {}
     clear(): void {}
+    clearAll(): void {}
+    hasPending(): boolean {
+      return false;
+    }
     pendingIds(): string[] {
       return [];
     }

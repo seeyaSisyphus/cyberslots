@@ -375,34 +375,33 @@ export class SessionPromptCoordinator {
         await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, userMsgExtras, dispatchState);
       } catch (err) {
         this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
-        if (ctrl.signal.aborted && !dispatched) {
-          let rolledBack = false;
-          if (persisted && userMessageId) {
-            try {
-              rolledBack = this.host.messageStore.remove(sessionId, userMessageId);
-            } catch (e) {
-              log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
-            }
+        if (dispatched) throw err;
+        // 未送达：撤库与 pending；显式中止按预期取消返回，其余错误继续上抛。
+        let rolledBack = false;
+        if (persisted && userMessageId) {
+          try {
+            rolledBack = this.host.messageStore.remove(sessionId, userMessageId);
+          } catch (e) {
+            log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
           }
-          log.info('session', 'prompt dispatch cancelled before reaching engine', {
-            sessionId,
-            userMessageId,
-            persisted,
-            rolledBack,
-            phase,
-            origin,
-          });
-          this.host.forward(sessionId, {
-            type: 'session.dispatchAborted',
-            ...(userMessageId ? { messageId: userMessageId } : {}),
-            origin,
-            persisted,
-            phase,
-          });
-          result = { delivered: false, reason: 'aborted', persisted, phase };
-        } else {
-          throw err;
         }
+        this.host.forward(sessionId, {
+          type: 'session.dispatchAborted',
+          ...(userMessageId ? { messageId: userMessageId } : {}),
+          origin,
+          persisted,
+          phase,
+        });
+        if (!ctrl.signal.aborted) throw err;
+        log.info('session', 'prompt dispatch cancelled before reaching engine', {
+          sessionId,
+          userMessageId,
+          persisted,
+          rolledBack,
+          phase,
+          origin,
+        });
+        result = { delivered: false, reason: 'aborted', persisted, phase };
       } finally {
         this.untrackPendingDispatchAbort(sessionId, ctrl);
         this.dispatchingEnd(sessionId);
