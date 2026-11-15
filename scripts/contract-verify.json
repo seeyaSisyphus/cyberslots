@@ -1798,6 +1798,23 @@
         "src/shared/antigravity.ts"
       ]
     },
+    "567": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceStatusPill.render.test.tsx",
+        "mobile/src/components/RaceStatusPill.render.test.tsx",
+        "mobile/src/App.toast.test.tsx",
+        "src/shared/dismissedRails.test.ts"
+      ],
+      "owner": [
+        "src/shared/dismissedRails.ts",
+        "src/renderer/src/store/raceRailDismiss.ts",
+        "src/renderer/src/components/race/RaceStatusPill.tsx",
+        "mobile/src/store/raceRailDismiss.ts",
+        "mobile/src/components/RaceStatusPill.tsx",
+        "mobile/src/App.tsx"
+      ]
+    },
     "569": {
       "kind": "invariant",
       "verify": [

@@ -151,6 +151,32 @@
 - `test/conformance/capability.subagentCard.test.ts` 钉住「子代理 brain transcript 尾随进 `progress.transcript`」这一格，能力表与实现同批改。
 - `tsc` 四配置（node / web / mobile / tests）零错误；`hooks-guard` / `check-reuse` / `ui-guard` / `rpc-wire-parity-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `agents-md check` 全通过。
 - 按契约 417 **未跑全量**。**待用户实测**：agy 会话派发子代理后，卡片展开应能看到子代理的思考、工具调用与完整输出；`⤢` 大窗在重启后仍能从本地转录回放完整历史。
+## 15. 后台接续 pending 保鲜期（2026-11-15）
+
+### 15.1 背景与现场取证
+
+用户问「这个 agy 引擎对话的子代理返回结果了吗，怎么没识别到没自动接续」。核对结论是**子代理回报了、父代理也产出了汇总，只是接续监听提前关掉了**：
+
+- **接续信号只来自本地转录**：agy 的 ACP 父流在 `end_turn` 之后不再发帧，子代理完成通知是父会话 `brain/<id>/.system_generated/logs/transcript_full.jsonl` 里的 `SYSTEM / SYSTEM_MESSAGE`，父代理被唤醒后的回复是随后的 `MODEL / PLANNER_RESPONSE`（见 §13）。
+- **转录是整步落盘，不是流式落盘**：真机实测（agy 1.5.8，本机会话 `f36a710b` / engine session `0f322980`）—— 三路子代理在 `18:37:53` 全部结清，父代理随后用 xhigh 合成最终报告，`PLANNER_RESPONSE`（step 518，`output_tokens` 10660）直到整步 DONE 才写下一行；这段时间 `transcript_full.jsonl` **零增长**（文件最后写入 `18:38:00`）。
+- **保鲜期沿用了别的引擎的语义**：`BackgroundLedger` 的 `pendingTtlMs` 表示「后台已结清、接续回合尚未开始」的等待窗，claude / KAP 侧取 30s —— 那两个引擎被唤醒时**立刻**播 `turn.started`，30s 足够。agy 不是：唤醒后的第一帧要等父代理思考完整步落盘。于是末路子代理结清后 `pending = 1` 的 30s 在思考途中到期 → `pending` 清零 → `AntigravityTranscriptWatcher` 判 `hasBackgroundPending() === false` **停止轮询** → 汇总落盘时已无人监听。`main-2026-11-14.jsonl` 里对应只有 `turn ended with background` 与 `background drained and engine quiet: deferred completion realized`，之后没有任何 `turn.started`。
+- 判据：这属**功能设计遗漏**（设计只建模了「唤醒即播」的引擎，没给 agy 的整步落盘留窗），不是转录解析 bug —— 同一批转录在保鲜期内是能被正常接续消费的。
+
+### 15.2 改法
+
+- **常量与注入位（`src/main/engine/antigravity/AntigravityAdapter.ts`）** —— 新增导出常量 `ANTIGRAVITY_BG_PENDING_TIMEOUT_MS = 5 * 60_000` 与 `AntigravityAdapterOptions.backgroundPendingTimeoutMs?: number`；`BackgroundLedger` 构造改取 `pendingTtlMs: opts.backgroundPendingTimeoutMs ?? ANTIGRAVITY_BG_PENDING_TIMEOUT_MS`。其他引擎的 30s 语义**不动**（它们唤醒即播，短窗反而是正确的快速失败）。
+- **超时路径入日志（同文件）** —— ledger 的 `log` 钩子接 `log.info('engine.antigravity', msg, fields)`，`background continuation never started — pending count reset` 从此落 `main-YYYY-MM-DD.jsonl`；此前这条超时只在内存里发生，事后查不到「为什么没接续」。
+- **为什么不是无限等** —— agy 侧确实存在「唤醒后永远没有接续转录」的情形（用户停止父回合 / 进程退出 / 上游丢帧），保鲜期必须有界：5 分钟覆盖 xhigh 深度合成（实测单步 60s 量级）加整步落盘延迟，超时仍走既有 `timeout` 路径清零 pending 并停轮询，行为与改动前一致。
+
+### 15.3 验证
+
+- 新增 `src/main/engine/antigravity/antigravityPendingTtl.test.ts` 2 例：
+  - 「末路子代理回传后父回合思考超过 30 秒才落盘 `PLANNER_RESPONSE`」—— 冻结时钟推进 60s，期间**不得**出现 `background.status.timeout`，`pending` 保持 1；随后写入 `PLANNER_RESPONSE` 应自动接续、产出 `text.delta`、以 `background / task / backgroundPending:false` 收尾并 `reset`，回合不变量账本零违例。
+  - 「超过 `ANTIGRAVITY_BG_PENDING_TIMEOUT_MS` 仍无接续转录」—— 断言 `timeout` 清零 pending、`log.info('engine.antigravity', 'background continuation never started — pending count reset', { pending: 1 })` 被调用、且此后写入的转录行不再触发接续回合。
+- **反例已跑**：把常量回退成 `30_000`，第 1 例在「60s 思考期间不得出现 timeout」处转红（`expected true to be false`），证明该用例真守这条行为。
+- 当前共享工作树里 `antigravityFailure.ts` 缺 `pollAntigravityFailureLog`（他人在途，非本次改动），上述两例在隔离副本中验证；按契约 417 **未跑全量**。**待用户实测**：agy 会话派发子代理，等子代理回报后父代理长时间合成，汇总回复应自动接续并正常收尾，不再出现「回来了但没接续」。
+- **行为口诀**：**「接续保鲜看引擎落盘时延，不照搬他引擎 30 秒」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡」**
