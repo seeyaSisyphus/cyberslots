@@ -27,6 +27,7 @@ import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
 import { withTracing, shadowEventBus, generateTraceId } from './shadowGitObserver';
+import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
 
 const execFileAsync = promisify(execFile);
 
@@ -111,6 +112,12 @@ export class ShadowGit {
   private readonly refusals = new Map<string, ShadowRefusal>();
   /** root → scan-timeout 判拒时刻（冷却判据；见 ensure 的瞬时判据分支）。 */
   private readonly scanTimeoutAt = new Map<string, number>();
+  /** root → 运行期快照/索引加锁持续失败判拒（瞬时不销毁库，恢复后触发 onRecovered）。 */
+  private readonly snapshotRefusals = new Map<string, ShadowRefusal>();
+  /** root → 连续无路径限定 add 失败次数（阈值 ≥ 2 或被活锁卡住即置 snapshot-failed）。 */
+  private readonly addFailures = new Map<string, number>();
+  /** root → 最近一次全量/加锁 diff 阶段失败标记（供 ChangeTracker 判定空 stat 不可信）。 */
+  private readonly diffFailedRoots = new Set<string>();
   /** root → 上次低磁盘告警 ts（节流）。 */
   private readonly lowDiskWarnAt = new Map<string, number>();
   /** root → 上次仓库体积检测 ts（节流）。 */
@@ -145,6 +152,65 @@ export class ShadowGit {
     const next = prev.then(fn, fn);
     this.locks.set(root, next.then(() => undefined, () => undefined));
     return next;
+  }
+
+  hadRecentDiffFailure(root: string): boolean {
+    return this.diffFailedRoots.has(root);
+  }
+
+  private clearSnapshotFailure(root: string): void {
+    this.addFailures.delete(root);
+    this.diffFailedRoots.delete(root);
+    if (this.snapshotRefusals.delete(root) && !this.refusals.has(root)) {
+      log.info('changes', 'shadow git snapshot recovered', { root });
+      this.onRecovered?.(root);
+    }
+  }
+
+  private recordAddFailure(root: string, opts: { scoped: boolean; lockBlocked: boolean; stderr: string }): void {
+    if (opts.scoped && !opts.lockBlocked) return;
+    const count = (this.addFailures.get(root) ?? 0) + 1;
+    this.addFailures.set(root, count);
+    this.diffFailedRoots.add(root);
+    if (opts.lockBlocked || count >= 2) {
+      const refusal: ShadowRefusal = { reason: 'snapshot-failed' };
+      this.snapshotRefusals.set(root, refusal);
+      log.warn('changes', 'shadow git snapshot refused after add failure', {
+        root,
+        count,
+        lockBlocked: opts.lockBlocked,
+        error: opts.stderr.slice(0, 200),
+      });
+      this.onRefused?.(root, refusal);
+    }
+  }
+
+  private async runAddWithLockRecovery(
+    gitdir: string,
+    root: string,
+    args: string[],
+    scoped: boolean,
+  ): Promise<GitResult> {
+    const pre = prepareShadowIndexLock(gitdir, root);
+    let add = await this.git(gitdir, root, args);
+    let lockBlocked = pre.blocked;
+    if (add.code !== 0) {
+      const rec = recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
+      lockBlocked ||= rec.blocked;
+      if (rec.retryable) {
+        add = await this.git(gitdir, root, args);
+        if (add.code !== 0) {
+          const post = recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
+          lockBlocked ||= post.blocked;
+        }
+      }
+    }
+    if (add.code === 0) {
+      this.clearSnapshotFailure(root);
+    } else {
+      this.recordAddFailure(root, { scoped, lockBlocked, stderr: add.stderr });
+    }
+    return add;
   }
 
   /** 继承的 GIT_* 重定向变量会把影子 index/对象库静默指到别处（宿主若在
@@ -389,7 +455,7 @@ export class ShadowGit {
 
   /** 该 root 的判拒原因（null = 未拒用）。 */
   refusalReason(root: string): ShadowRefusal | null {
-    return this.refusals.get(root) ?? null;
+    return this.refusals.get(root) ?? this.snapshotRefusals.get(root) ?? null;
   }
 
   /** 暴露 refusalReason 供 ChangeTracker 调用（用于 baseline 自愈门禁）。 */
@@ -592,7 +658,7 @@ export class ShadowGit {
       const gitdir = await this.ensure(root);
       if (gitdir && !this.lowOnDisk(root)) {
         phase = 'add';
-        const add = await this.git(gitdir, root, ['add', '-A']);
+        const add = await this.runAddWithLockRecovery(gitdir, root, ['add', '-A'], false);
         if (add.code === 0) {
           phase = 'writeTree';
           const wt = await this.git(gitdir, root, ['write-tree']);
@@ -621,9 +687,12 @@ export class ShadowGit {
   private async stageForDiff(gitdir: string, root: string, paths?: readonly string[]): Promise<GitResult> {
     const scoped = !!paths && paths.length > 0;
     const spec = scoped ? [...paths] : ['.'];
-    const add = scoped
-      ? await this.git(gitdir, root, ['add', '-A', '--', ...spec])
-      : await this.git(gitdir, root, ['add', '-A']);
+    const add = await this.runAddWithLockRecovery(
+      gitdir,
+      root,
+      scoped ? ['add', '-A', '--', ...spec] : ['add', '-A'],
+      scoped,
+    );
     if (add.code === 0 || !paths?.length || add.timedOut) return add;
 
     const retryPaths: string[] = [];

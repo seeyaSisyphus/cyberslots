@@ -296,6 +296,8 @@ export const zh = {
   shadowRefusalRepoTooLargeHint: "影子仓库体积超出上限，无法继续为该工作区拍快照。任务可正常进行，但本会话的文件改动无法回退；可在「设置 → 存储」压缩或清理影子仓库，重启后恢复。",
   shadowRefusalScanTimeout: "本工作区的改动回退暂时不可用（规模扫描超时：已扫到 {files} 个文件 / {size}）",
   shadowRefusalScanTimeoutHint: "扫描工作区规模时超时了，暂时无法为它拍快照。这通常是磁盘或机器一时繁忙所致，稍后会自动重试并恢复；期间本会话的文件改动无法回退。无需更换工作区。",
+  shadowRefusalSnapshotFailed: "本工作区的改动回退暂时不可用（影子仓库快照被锁定或写入失败）",
+  shadowRefusalSnapshotFailedHint: "影子 git 索引可能被外部进程锁定或写入权限受限，暂时无法拍快照与统计行数；任务和文件改动列表仍可正常查看，但期间变动暂不能回退。解除占用或恢复后将自动清除本提示。",
   shadowRefusalDismissHint: "隐藏这条提示（判拒状态变化后自动恢复）",
   // ---- 塔（Tower，kimi 多 Agent 编排模式）----
   towerRailTitle: "塔",
@@ -773,6 +775,8 @@ export const en: Record<keyof typeof zh, string> = {
   shadowRefusalRepoTooLargeHint: "The shadow repo exceeded its size limit and can no longer snapshot this workspace. The task runs normally, but file changes in this session cannot be reverted — compact or clean it in Settings → Storage, then restart to re-enable.",
   shadowRefusalScanTimeout: "Change revert is temporarily unavailable here (size scan timed out after {files} files / {size})",
   shadowRefusalScanTimeoutHint: "Scanning this workspace's size timed out, so it cannot be snapshotted right now. This is usually a transient disk or machine load issue — it retries automatically and recovers shortly. File changes in this session cannot be reverted in the meantime. No need to switch workspaces.",
+  shadowRefusalSnapshotFailed: "Change revert is temporarily unavailable here (shadow snapshot locked or write failed)",
+  shadowRefusalSnapshotFailedHint: "The shadow git index may be locked by another process or unwritable, so snapshots and line stats are paused. The task and modified file list remain visible, but changes cannot be reverted until it recovers automatically.",
   shadowRefusalDismissHint: "Hide this notice (reappears if the refusal state changes)",
   unreadDoneTitle: "Task finished, not viewed yet",
   raceAwaitingTitle: "Race awaits your action (decision / finalize / resume)",

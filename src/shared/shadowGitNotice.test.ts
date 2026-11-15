@@ -44,6 +44,13 @@ describe('shadowRefusalRender', () => {
     expect(r.params).toEqual({});
   });
 
+  it('snapshot-failed → 快照失败键组、无参数', () => {
+    const r = shadowRefusalRender({ reason: 'snapshot-failed' });
+    expect(r.key).toBe('shadowRefusalSnapshotFailed');
+    expect(r.hintKey).toBe('shadowRefusalSnapshotFailedHint');
+    expect(r.params).toEqual({});
+  });
+
   it('too-large → 工作树键组，参数带文件数与格式化体积', () => {
     const r = shadowRefusalRender({ reason: 'too-large', files: 300_000, bytes: 5 * 1024 ** 3 });
     expect(r.key).toBe('shadowRefusalTooLarge');

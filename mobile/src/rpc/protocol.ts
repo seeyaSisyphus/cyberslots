@@ -1154,8 +1154,8 @@ export interface RemoteGoalView {
  *  `shadowRefusalRender` 的兜底分支、显示成「影子仓库超限」——**静默分裂**。
  *  改桌面侧那个联合类型时，务必同步这里。 */
 export interface RemoteShadowRefusal {
-  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout';
-  /** 判拒时观测到的规模（drive-root 无）。 */
+  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout' | 'snapshot-failed';
+  /** 判拒时观测到的规模（drive-root / snapshot-failed 无）。 */
   files?: number;
   bytes?: number;
 }

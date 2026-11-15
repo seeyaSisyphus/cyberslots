@@ -72,6 +72,7 @@ import { app } from 'electron';
 
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview, UndoSkipReason } from '@shared/ipc';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
+import * as fallback from './changeTrackerFallback';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
 import { pathKeyOf, pathOpsForPaths, relativePathOr } from '../util/pathFlavor';
@@ -528,7 +529,7 @@ export class ChangeTracker {
     // 因扫描超时被误销毁，527 份台账里 504 份基线悬空）。
     // 代价：一次 cat-file 探针（本回合已跑过整树 add -A，可忽略）。
     const refusal = this.shadow.getRefusalReason(root);
-    if (refusal && refusal.reason !== 'scan-timeout') {
+    if (fallback.isPermanentShadowRefusal(refusal)) {
       // 永久判拒（drive-root / too-large）下 `hasSnapshot` 恒 false 属**假阴性**：
       // 重拍只会把台账基线每回合改写成当前树，把「相对基线的变更」永久抹平。
       log.debug('changes', 'baseline check skipped — shadow git refused for root', { sessionId, root, reason: refusal.reason });
@@ -1592,17 +1593,29 @@ export class ChangeTracker {
     } else {
       stat = new Map<string, DetailedDiffEntry>();
     }
+    const diffUnavailable = await fallback.resolveListDiffUnavailable(
+      this.shadow,
+      root,
+      s.baselineHash,
+      scope,
+      stat.size,
+      s.touched.size,
+    );
     const index = this.pathIndexFor(root); // 建表一次，替代逐文件全表扫描
     const out: SessionChangeEntry[] = [];
     for (const abs of s.touched.keys()) {
       const rel = this.relOf(root, abs);
       const st = stat.get(rel);
       if (!st) {
-        // 无差异（已回退 / 与基线一致）—— 但引擎直报且影子 git 不可见的文件
-        // 永远落在这个分支，仍要进清单（否则面板对本对话的改动完全失明）。
-        if (this.isGitInvisible(root, abs)) {
-          out.push({ path: abs, name: basename(abs), adds: 0, dels: 0, status: 'modified', tracked: false, sessions: index.touched.get(rel)?.size ?? 0 });
-        }
+        const untracked = fallback.untrackedListFallbackEntry(
+          abs,
+          index.touched.get(rel)?.size ?? 0,
+          this.isGitInvisible(root, abs),
+          diffUnavailable,
+          this.isForeign(sessionId, root, rel, abs),
+          s.evidence.get(abs),
+        );
+        if (untracked) out.push(untracked);
         continue;
       }
       if (this.isForeign(sessionId, root, rel, abs)) continue; // 历史错挂的别会话文件
@@ -2264,8 +2277,7 @@ export class ChangeTracker {
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
     const s = this.state(sessionId);
-    if (!s.baselineHash) return;
-    const stat = await this.shadow.diffStat(root, s.baselineHash);
+    const { diffAvailable, stat } = await fallback.loadAcceptDiffStat(this.shadow, root, s.baselineHash);
     // 入参路径统一成台账键（renderer/远端可能给正斜杠/相对形态），否则
     // `s.touched.has(abs)` 静默 miss、接受不生效。
     const targets = (path ? [path] : [...s.touched.keys()]).map((p) => this.canonicalAbs(root, p));
@@ -2285,11 +2297,10 @@ export class ChangeTracker {
       // 旧回合再撤销一遍（此后再被编辑会产生新的回合记录）。
       this.dropTurnFiles(s, rel);
       if (!st) {
-        // 影子 git 不可见（嵌套仓库/目录外）：接受仍要留痕为已接受，
-        // 否则条目凭空消失、用户无法确认「这条改动已知晓」。
-        if (this.isGitInvisible(root, abs)) {
-          s.accepted.set(abs, { path: abs, name: basename(abs), status: 'modified', adds: 0, dels: 0, ts: Date.now() });
-        }
+        // 影子 git 不可见（嵌套仓库/目录外）或 diff 数据不可用（无基线 / 快照失败）：
+        // 接受仍要留痕为已接受，否则条目凭空消失、用户无法确认「这条改动已知晓」。
+        const acc = fallback.buildUntrackedAcceptedEntry(abs, this.isGitInvisible(root, abs), diffAvailable);
+        if (acc) s.accepted.set(abs, acc);
         continue; // 已回退/与基线一致，不生成已接受记录
       }
       s.accepted.set(abs, {

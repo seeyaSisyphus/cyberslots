@@ -19,6 +19,7 @@ import { mkdirSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { app } from 'electron';
+import type { ShadowRefusal } from '@shared/types';
 import { log } from '../log/logger';
 
 // ------------------------------------------------------------ Types
@@ -80,8 +81,8 @@ interface GcEvent extends ShadowGitEvent {
 /** Refusal 事件。 */
 interface RefuseEvent extends ShadowGitEvent {
   scope: 'refuse';
-  phase: 'ensure' | 'assess';
-  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout';
+  phase: 'ensure' | 'assess' | 'add';
+  reason: ShadowRefusal['reason'];
   files?: number;
   bytes?: number;
   destroyed?: boolean;

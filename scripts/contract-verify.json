@@ -1875,12 +1875,21 @@
       ]
     },
     "573": {
-      "kind": "visual",
+      "kind": "invariant",
       "verify": [
-        "src/renderer/src/components/race/RaceView.tuneEntry.test.tsx"
+        "src/main/engine/shadowGitLock.test.ts",
+        "src/main/engine/changeTracker.baselineFallback.test.ts",
+        "src/shared/shadowGitNotice.test.ts",
+        "mobile/src/rpc/shadowRefusalParity.test.ts"
       ],
       "owner": [
-        "src/renderer/src/components/race/RaceView.tsx"
+        "src/main/engine/shadowGitLock.ts",
+        "src/main/engine/shadowGit.ts",
+        "src/main/engine/changeTrackerFallback.ts",
+        "src/main/engine/changeTracker.ts",
+        "src/shared/shadowGitNotice.ts",
+        "src/shared/types.ts",
+        "mobile/src/rpc/protocol.ts"
       ]
     }
   }

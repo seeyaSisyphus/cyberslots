@@ -1736,9 +1736,11 @@ export interface FsGuardRule {
  */
 export interface ShadowRefusal {
   /** `scan-timeout` = 规模扫描未在时限内走完（**不是**真超限，见 ShadowGit.assessRoot）：
-   *  它与 too-large 的后果完全不同 —— 不得销毁仓库、不得停用回退能力。 */
-  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout';
-  /** 判拒时观测到的规模（drive-root 无）。 */
+   *  它与 too-large 的后果完全不同 —— 不得销毁仓库、不得停用回退能力。
+   *  `snapshot-failed` = 运行期快照写入失败（索引被外部进程锁住 / 索引写失败），
+   *  同样是**瞬时**判据：仓库与已有基线都还在，锁解除后下一次快照即恢复。 */
+  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout' | 'snapshot-failed';
+  /** 判拒时观测到的规模（drive-root / snapshot-failed 无）。 */
   files?: number;
   bytes?: number;
 }
