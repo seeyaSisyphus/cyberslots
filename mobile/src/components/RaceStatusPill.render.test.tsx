@@ -131,7 +131,7 @@ describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测�
     // 5. 未完赛态：无 ↗ 双箭头、整行点击直达赛马页（原地展开只对完赛态开放，契约 576）
     expect(container.querySelector('.lucide-arrow-up-right')).toBeNull();
     expect(container.querySelector('button[aria-expanded]')).toBeNull();
-    const rowBtn = container.querySelector<HTMLButtonElement>('button');
+    const rowBtn = container.querySelector<HTMLButtonElement>('.swipe-track button');
     location.hash = '';
     await act(async () => {
       rowBtn?.click();
@@ -279,7 +279,7 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
     expect(location.hash).toBe('');
 
     // 点整行主体直达赛马页
-    const rowBtn = container.querySelector<HTMLButtonElement>('button');
+    const rowBtn = container.querySelector<HTMLButtonElement>('.swipe-track button');
     await act(async () => {
       rowBtn?.click();
     });
@@ -313,7 +313,7 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
 
     expect(container.querySelector('button[aria-expanded]')).toBeNull();
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('button')?.click();
+      container.querySelector<HTMLButtonElement>('.swipe-track button')?.click();
     });
     expect(location.hash).toBe('#race/race-undelivered-1');
   });
