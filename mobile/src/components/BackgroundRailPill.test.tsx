@@ -437,6 +437,38 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(onCancel).toHaveBeenCalledWith('xagent:task-run-1');
   });
 
+  it('★ 展开列表滚动容器使用 no-scrollbar 且尾部槽位与主行等宽（事件/耗时垂直对齐，契约 49）', () => {
+    render({
+      sessionId: 's1',
+      tasks: [
+        makeTask({ id: 't1', title: 'plain', eventCount: 3, elapsedMs: 5000 }),
+        makeTask({ id: 't2', title: 'linked', messageId: 'msg-2', eventCount: 2, elapsedMs: 5000 }),
+        makeTask({
+          id: 'xagent:t3',
+          owner: 'host',
+          cancellable: true,
+          title: 'host-cancel',
+          eventCount: 4,
+          elapsedMs: 5000,
+        }),
+      ],
+    });
+
+    toggleExpand();
+    const listBox = host.querySelector('.collapsible .overflow-y-auto') as HTMLElement | null;
+    expect(listBox).not.toBeNull();
+    expect(listBox!.className).toContain('no-scrollbar');
+    expect(listBox!.className).not.toContain('scroll-quiet');
+
+    // 三种展开行形态（无锚点 / 有锚点跳转 / host 可中止）尾部均保持 h-5 w-5 槽位，与主行 RailChevron 同宽
+    const itemRows = Array.from(listBox!.children) as HTMLElement[];
+    expect(itemRows).toHaveLength(3);
+    for (const row of itemRows) {
+      const trailingSlot = row.querySelector('.h-5.w-5:last-child, button.h-5.w-5');
+      expect(trailingSlot).not.toBeNull();
+    }
+  });
+
   it('useBackgroundRailVisible 与 hasVisibleBackgroundRail 同步终态 5s 退场与 askReturnCount', () => {
     let latest = false;
     function Probe({ ask }: { ask: number }): null {

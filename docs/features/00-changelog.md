@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-15 追加（移动端后台任务行条展开项「事件 / 耗时」与主行右缘对齐 —— 展开列表内滚容器由 `.scroll-quiet` 改挂 `.no-scrollbar` 归零 4px 滚动条槽位，纯代码 bug（实现与既定契约 49 不符），不新增功能条目，详见 [index.md](index.md) 同日条目与 [04-features/04-326-cross-engine-background-task-rail-and-monitor.md](04-features/04-326-cross-engine-background-task-rail-and-monitor.md) §五）**：用户附手机端截图报「**后台任务这里总rail的事件和时间和展开项的没对齐**」。核对确认属**纯代码 bug** —— 契约 49 早已规定「列表内嵌滚动容器必须挂载 `.no-scrollbar` 消除滚动条槽位挤压」，但 `BackgroundRailPill` 的展开列表容器（`max-h-48 overflow-y-auto`）挂的是 `.scroll-quiet`（`4px` 宽 `::-webkit-scrollbar`）：后台任务超过限高触发纵向滚动时，槽位把展开项右侧「N 事件 / 耗时」整体左推 `4px`，而总 rail 主行指标右缘锁定在 `x = width - 38px`，两处指标列错位。落地：
+> - **① 展开列表内滚容器改挂 `.no-scrollbar`（`mobile/src/components/BackgroundRailPill.tsx`）** —— 容器类由 `scroll-quiet` 换成 `no-scrollbar`，`max-h-48` 限高内滚、`overscroll-contain` 与手势滚动全部保留，仅把滚动条槽位归零；无锚点 / 有锚点跳转 / host 可中止三种展开行形态尾部统一维持 `h-5 w-5` 定宽槽位，与主行 `RailChevron` 同宽，右缘指标恢复同一条垂线。
+> - **② 回归锚点（`mobile/src/components/BackgroundRailPill.test.tsx`）** —— 新增用例断言展开列表容器挂 `.no-scrollbar` 且不含 `scroll-quiet`，并逐个校验三种任务行尾部槽位等宽。
+> - **关键文件**：`mobile/src/components/BackgroundRailPill.tsx`、`mobile/src/components/BackgroundRailPill.test.tsx`。
+> - **验证** —— 定向 `npx vitest run mobile/src/components/BackgroundRailPill.test.tsx test/conformance/rails.conformance.test.ts` → **2 文件 / 47 例全绿**（含行条栈架构不变量 19 例）；`npm run typecheck` 全链（node / web 守卫链 / mobile / tests）exit 0；`scope:check` 通过（2 个改动文件均在允许面内）。按契约 417 **未跑全量**。**待用户实测**：手机端打开含 5 个以上后台任务的会话 → 点总行条展开 → 主行与各展开项「N 事件 / 耗时」右边缘落在同一条垂线上。
+> - **行为口诀**：**「内滚容器不挂槽，省下 4px 才同轴」**。
+>
+> 最后更新：2026-11-15（**移动端后台任务行条展开项与主行右缘对齐** —— 内滚容器 `scroll-quiet` → `no-scrollbar` · 定向 47 例全绿，待用户实测）
+
 > 🆕 **2026-11-15 追加（引擎架构第二代全面升级 —— Canonical IR 规范内核 · 9 引擎无状态 Wire 解码器 · SessionManager 十大协同器解耦 · 差量门禁加速分流，架构升级与生命周期收口，详见 [index.md](index.md) 与 [04-features/04-355-engine-arch-v2-canonical-ir-and-coordinators.md](04-features/04-355-engine-arch-v2-canonical-ir-and-coordinators.md) 同日条目）**：为根治多引擎适配层私有状态机各自为政、事件生命周期旁路频现、`SessionManager` 近万行单体高耦合以及门禁缺乏细粒度分流等历史架构包袱，全仓完成**第二代引擎架构（Engine Architecture v2）重构与全链路验证**：
 > - **① Canonical IR 规范内核（`src/main/engine/ir/`）** —— 建立统一的不可篡改强类型事件模型与 `CanonicalLifecycleKernel`，统一各引擎事件流与生命周期状态转移校验；配合 `engine-lifecycle:guard` AST 门禁，硬性阻断适配器裸发终态/工具更新的私有旁路。
 > - **② 9 引擎无状态 Wire 解码器（Stateless Decoders）纯函数化解耦** —— 9 大引擎报文解析逻辑从适配器中彻底抽离为独立纯函数模块（`antigravityWireDecoder` / `claudeWireDecoder` / `codexWireDecoder` / `dshWireDecoder` / `kimiWireDecoder` / `ompWireDecoder` / `opencodeWireDecoder` / `piWireDecoder` / `qoderWireDecoder`），零状态、无副作用，脱机单测覆盖率达 100%。

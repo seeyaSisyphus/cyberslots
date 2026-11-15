@@ -547,11 +547,13 @@ export default function BackgroundRailPill({
         </RailRowButton>
       )}
 
-      {/* 原地展开：使用 .collapsible 实现平滑手风琴折叠展开，零视口破坏 */}
+      {/* 原地展开：使用 .collapsible 实现平滑手风琴折叠展开，零视口破坏；
+          内嵌滚动容器必须挂 .no-scrollbar（契约 49）：.scroll-quiet 会占 4px 滚动条槽位，
+          任务数超出 max-h-48 时把展开项右侧「事件 / 耗时」整体左推 4px，与主行错位。 */}
       <div className={`collapsible ${open && expandable ? 'open' : ''}`}>
         <div>
           <div
-            className="border-t max-h-48 overflow-y-auto overscroll-contain scroll-quiet p-1 bg-bg-panel/40"
+            className="border-t max-h-48 overflow-y-auto overscroll-contain no-scrollbar p-1 bg-bg-panel/40"
             style={{ borderColor: 'color-mix(in srgb, var(--line) 35%, transparent)' }}
           >
             {items.map((item) => {
