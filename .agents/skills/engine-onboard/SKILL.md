@@ -114,7 +114,7 @@ npm run scope:check                        # 改动面边界（需先 --init 声
 
 ```bash
 node .agents/skills/engine-onboard/parity-report.mjs                # 总览 + 硬违例 / 弱提示
-node .agents/skills/engine-onboard/parity-report.mjs --engine dsh   # 单引擎逐面表态（先能力面三态，再注册/兜底 32 面）
+node .agents/skills/engine-onboard/parity-report.mjs --engine dsh   # 单引擎逐面表态（先能力面三态，再注册/兜底 33 面）
 node .agents/skills/engine-onboard/reuse-audit.mjs                  # 复用审计：同一符号在 ≥3 家各写一遍
 ```
 
@@ -133,7 +133,7 @@ node .agents/skills/engine-onboard/reuse-audit.mjs                  # 复用审�
 | **P0 侦察** | 拿到协议事实，不写生产代码 | 协议探针（帧样本 / 能力清单 / **缺席面清单**） | **凡「引擎报了什么 / 含不含谁 / 数字是什么口径」的判断都要原始帧**（不止缺席面）：读代码与看历史落盘都会推错 —— 实测 `result.usage` 被推断为「回合累计（应含子代理）」，真机帧证明**只含主线程**；子代理卡上的 `totalTokens` 是**上下文大小**不是消费量（实测 13436 vs 真实消耗 38646）。探针输出末尾给**判定行**（假设 A / 假设 B / INCONCLUSIVE + 差额），别只堆帧让人自己看 | ✅ 每通道一个 |
 | **P1 协议层** | 能起进程、发一轮、收一轮 | `src/main/engine/<id>/{X}Adapter.ts` + `resolve<X>.ts` + 单测 | 8 个必需方法全实现；`start/prompt/cancel/dispose` 单测绿 | ❌ 独占 |
 | **P2a 能力面表态** | 能力面**三态穷举**（先于注册层：能力面是注册层的语义前提） | `src/shared/engineCapabilities.ts` 的 `ENGINE_CAPABILITIES` **逐面三态表态**（native + 锚点 / emulated + via+负锚点+路径锚点 / unsupported + 机制理由 + 双端 UI 收敛）；命令型面**真实现**（严禁 no-op / 静默 return） | `npm run typecheck` 绿（漏面即 `Record` 穷举红）+ `npx vitest run test/engineCapabilities.test.ts` 绿（声明↔实况 + 锚点存在性） | ❌ 独占（单文件集中） |
-| **P2b 注册层** | 引擎在选择器/设置页可见、可开会话 | 矩阵 **32 面**（30 既有 + `capability.matrix` / `capability.consumed`）**逐格填值**（`registered` / `waived`+理由）；能 `satisfies Record<EngineId,…>` 的声明点一律改 | `npm run typecheck` 绿 + 门禁无硬违例（零静默漏配） | ⚠️ 仅填格子可并行 |
+| **P2b 注册层** | 引擎在选择器/设置页可见、可开会话 | 矩阵 **33 面**（31 既有 + `capability.matrix` / `capability.consumed`）**逐格填值**（`registered` / `waived`+理由）；能 `satisfies Record<EngineId,…>` 的声明点一律改 | `npm run typecheck` 绿 + 门禁无硬违例（零静默漏配） | ⚠️ 仅填格子可并行 |
 | **P3 事件与兜底层** | 事件投影正确，UI 不再显示别家语义 | 39 个 `EngineEvent` 映射；**所有 fallback 面显式表态**（走默认也必须说明） | 门禁 `FACE_UNREGISTERED` / `WAIVER_STALE` 为 0 | ✅ 事件层 / 兜底层可拆 |
 | **P4 子代理层** | 任务卡 / 过程流 / 结果三件套correct | 见 `references/03-subagent.md`：任务书捕获、过程流治理、结果落点、`receipt` vs `background` 二分；**字段级保真逐格表态**（`SUBAGENT_CARD_FIELDS`，8 字段 × 引擎，见 `@shared/engineCapabilities`） | 三件套在桌面端验过；缺席面在矩阵写 `waived` + 机制理由；字段级 native 格在 `test/conformance/capability.subagentCard.test.ts` 跑通 | ✅ 任务卡 / 过程流 / 结果 三路 |
 | **P5 双端 UI** | 移动端与桌面一致 | 卡片字段、i18n 双键、引擎名走 `ENGINE_LABELS` 单一真源 | 移动端不新增手写引擎名表；`npm run build:mobile` 绿 | ✅ 桌面 / 移动 |
@@ -162,7 +162,7 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 - [ ] **能力面行为 conformance**：本引擎声明 `native` 的六个先行面（用量口径 / 后台账本 / 压缩 / 提问表单 / 思考档 / 计划文档）在 `test/conformance/` 里跑通同一 fixture；`emulated` 跑通降级路径；`unsupported` 过负锚点
 - [ ] **子代理卡字段级表态**（`SUBAGENT_CARD_FIELDS`）：8 字段逐格三态（native 有锚点 / unsupported 有机制理由 + UI 收敛）；**如实断言「不产」**（`test/conformance/capability.subagentCard.test.ts`）—— 字段的「不产」多为合法态（`statsMissing` / `bgTracking` 缺省即 live），但必须**写死在表里**，防下个接入者把「协议写错」伪装成「引擎不支持」
 - [ ] **假引擎演练复核**：`npx vitest run test/engineCapabilities.typecheck.test.ts` 绿（证明「新增引擎/新增面必须逐面表态」这条强制仍生效）
-- [ ] 矩阵 32 面逐格有值；每个 `waived` 都有**机制级**理由；**本引擎没有 `legacy` 格子**（已机制化：不在 `LEGACY_BASELINE_ENGINES` 基线名单里的引擎出现 legacy 格 = 硬违例 `LEGACY_NOT_FOR_NEW_ENGINE`）
+- [ ] 矩阵 33 面逐格有值；每个 `waived` 都有**机制级**理由；**本引擎没有 `legacy` 格子**（已机制化：不在 `LEGACY_BASELINE_ENGINES` 基线名单里的引擎出现 legacy 格 = 硬违例 `LEGACY_NOT_FOR_NEW_ENGINE`）
 - [ ] P6 坑位锚点在该引擎测试目录内命中，且紧贴真实用例（未被 skip）
 - [ ] 无新增手写引擎数组；无重复实现共享件已覆盖的能力
 - [ ] **改共享语义/加字段时已做出口清点**：所有构造点（grep 得出）与所有消费点（快照 / 结算 / 退出冲账 / 同步 / 异步 / 按段计费）逐个接过新字段
