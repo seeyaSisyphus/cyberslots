@@ -17,13 +17,16 @@
  *  - 其余普通会话：全部放行。
  */
 
+export type DerivedSessionKind = 'raceRole' | 'xagent';
+
 export interface SessionPolicyInput {
   raceId?: string;
   sidechat?: boolean;
+  derivedKind?: DerivedSessionKind;
 }
 
 export interface SessionPolicy {
-  /** 列表/侧栏隐藏（赛马角色会话）。 */
+  /** 列表/侧栏隐藏（赛马角色或跨引擎派生会话）。 */
   hidden: boolean;
   /** 自动放行权限/计划审批。 */
   unattended: boolean;
@@ -35,7 +38,7 @@ export interface SessionPolicy {
   archivable: boolean;
   /** 允许迁移到隔离 worktree。 */
   worktreeMigratable: boolean;
-  /** 用量归并不计入自身（角色会话的消耗归并到宿主）。 */
+  /** 用量归并不计入自身（派生会话消耗归并到宿主）。 */
   usageRollupExcluded: boolean;
   /** 家族挂接宿主。 */
   familyLinked: boolean;
@@ -44,16 +47,19 @@ export interface SessionPolicy {
 /** 按会话标记推导生命周期策略（唯一入口）。 */
 export function sessionPolicyFor(input: SessionPolicyInput): SessionPolicy {
   // `raceId` 有值 = 赛马角色会话；空串按「没有」处理（与旧内联判断同口径）。
-  const raceRole = !!input.raceId;
+  const raceRole = !!input.raceId || input.derivedKind === 'raceRole';
+  const xagent = !raceRole && input.derivedKind === 'xagent';
+  const derived = raceRole || xagent;
   return {
-    hidden: raceRole,
+    hidden: derived,
+    // xagent 子代理继承宿主权限档，通过 ApprovalRelay 把审批转发给宿主（非无人值守）。
     unattended: raceRole,
-    retryable: !raceRole,
-    // sidechat 只影响挂起：赛马角色与 sidechat 两个条件取并集，任一命中即不可挂起。
-    suspendable: !raceRole && !input.sidechat,
-    archivable: !raceRole,
-    worktreeMigratable: !raceRole,
-    usageRollupExcluded: raceRole,
-    familyLinked: raceRole,
+    retryable: !derived,
+    // sidechat / 派生会话均不参与空闲挂起；其余普通会话放行。
+    suspendable: !derived && !input.sidechat,
+    archivable: !derived,
+    worktreeMigratable: !derived,
+    usageRollupExcluded: derived,
+    familyLinked: derived,
   };
 }

@@ -23,6 +23,7 @@ import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { builtinAgentSwitchKey, engineBuiltinAgent, mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
+import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 import { SCHEMA_VERSION } from './schemaVersion';
@@ -648,6 +649,7 @@ const DEFAULTS: AppSettings = {
   usageGrouping: { enabled: false },
   mcpManager: true,
   skillManager: true,
+  xagent: DEFAULT_XAGENT_SETTINGS,
   race: {
     enableRacerC: false,
     defaultPreJudgeMode: 'off',
@@ -1024,6 +1026,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     usageGrouping: sanitizeUsageGrouping(s.usageGrouping),
     mcpManager: typeof s.mcpManager === 'boolean' ? s.mcpManager : DEFAULTS.mcpManager,
     skillManager: typeof s.skillManager === 'boolean' ? s.skillManager : DEFAULTS.skillManager,
+    xagent: sanitizeXAgentSettings(s.xagent),
     race: {
       enableRacerC: s.race?.enableRacerC ?? DEFAULTS.race.enableRacerC,
       defaultPreJudgeMode: s.race?.defaultPreJudgeMode ?? DEFAULTS.race.defaultPreJudgeMode,
@@ -1336,6 +1339,7 @@ export class SettingsStore {
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
     if (patch.antigravityWarmup !== undefined) clean.antigravityWarmup = mergeAntigravityWarmupPatch(this.get().antigravityWarmup, patch.antigravityWarmup);
     if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit });
+    if (patch.xagent !== undefined) clean.xagent = sanitizeXAgentSettings({ ...this.get().xagent, ...patch.xagent });
     // 硬件告警阈值：与 migrate 共用同一消毒（set 通道同样可能收到越界/非法值）；
     // 非法输入保留用户原值（传 current 作 fallback），不静默重置为默认。
     if (patch.deviceMonitor !== undefined) {

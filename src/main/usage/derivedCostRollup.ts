@@ -1,0 +1,232 @@
+/**
+ * derivedCostRollup — 宿主对话总账的派生子会话用量归并（含已删 XAgent 子会话持久化快照）。
+ *
+ * 背景：
+ *   - 赛马角色会话与仍在途的 XAgent 子会话在 SessionManager 内保有消息文件，
+ *     可直接由 `ownUsageCost(roleId)` 算出详细费用；
+ *   - XAgent 子会话结算后立即调用 `closeAndDeleteDerived`，`ownUsageCost(childId)`
+ *     自此返回 null；若不在归并时回落到 XAgentTaskStore 落盘的最终 usage 快照，
+ *     子代理消耗会从父会话用量气泡里神秘消失。
+ */
+import type { EngineId, PricingEntry, SessionUsageCost } from '@shared/types';
+import type { UsageRow } from './usageLedger';
+import { UsageGroupBuckets } from './usageGrouping';
+
+export interface DerivedOwnUsageResult {
+  cost: SessionUsageCost;
+  rows: { calls: number; input: number; output: number; cached: number };
+  genMs: number;
+  rateMs: number;
+  rateOutput: number;
+}
+
+export interface DerivedUsageSnapshot {
+  derivedSessionId?: string;
+  model?: string;
+  engine?: EngineId;
+  input: number;
+  output: number;
+  cached: number;
+  calls?: number;
+  costUsd?: number;
+  ts: number;
+}
+
+export interface PricedSegmentSample {
+  model: string;
+  display: string;
+  input: number;
+  output: number;
+  cached: number;
+  calls?: number;
+  costUsd: number;
+  pricing?: PricingEntry;
+}
+
+interface ModelAccumEntry {
+  model: string;
+  costUsd: number;
+  input: number;
+  output: number;
+  cached: number;
+  priced: boolean;
+  hasUnpriced: boolean;
+  costPartial: boolean;
+}
+
+function addIntoModelMap(
+  modelMap: Map<string, ModelAccumEntry>,
+  modelName: string,
+  costUsd: number,
+  input: number,
+  output: number,
+  cached: number,
+  unpriced: boolean,
+  costPartial: boolean,
+): void {
+  const key = modelName.toLowerCase();
+  const cur = modelMap.get(key) ?? {
+    model: modelName,
+    costUsd: 0,
+    input: 0,
+    output: 0,
+    cached: 0,
+    priced: false,
+    hasUnpriced: false,
+    costPartial: false,
+  };
+  cur.costUsd += costUsd;
+  cur.input += input;
+  cur.output += output;
+  cur.cached += cached;
+  if (unpriced) cur.hasUnpriced = true;
+  else cur.priced = true;
+  if (costPartial) cur.costPartial = true;
+  modelMap.set(key, cur);
+}
+
+/** 将赛马与非赛马派生子会话（在途 + 已结算已删）的用量/费用归并进宿主 `out`。 */
+export function rollupDerivedUsageCost(
+  parentSessionId: string,
+  out: SessionUsageCost,
+  liveSources: readonly { id: string; isRace: boolean }[],
+  closedSnapshots: readonly DerivedUsageSnapshot[],
+  deps: {
+    ownUsageCost: (id: string) => DerivedOwnUsageResult | null | undefined;
+    priceRow: (row: UsageRow) => PricedSegmentSample[];
+    usageGroupingEnabled: boolean;
+  },
+): SessionUsageCost {
+  const modelMap = new Map<string, ModelAccumEntry>(
+    out.byModel.map((m) => [
+      m.model.toLowerCase(),
+      {
+        ...m,
+        priced: m.unpriced !== true,
+        hasUnpriced: m.unpriced === true,
+        costPartial: m.costPartial === true,
+      },
+    ]),
+  );
+
+  const seenSessionIds = new Set<string>();
+  const foldedSessionIds = new Set<string>();
+  let foldedCount = 0;
+
+  for (const { id: roleId, isRace } of liveSources) {
+    if (!roleId || roleId === parentSessionId || seenSessionIds.has(roleId)) continue;
+    seenSessionIds.add(roleId);
+    const sub = deps.ownUsageCost(roleId);
+    if (!sub) continue;
+    foldedSessionIds.add(roleId);
+    foldedCount += 1;
+    if (isRace) {
+      out.race.sessions += 1;
+      out.race.calls += sub.rows.calls;
+      out.race.input += sub.rows.input;
+      out.race.output += sub.rows.output;
+      out.race.cached += sub.rows.cached;
+      out.race.genMs += sub.genMs;
+      out.race.rateMs = (out.race.rateMs ?? 0) + sub.rateMs;
+      out.race.rateOutput = (out.race.rateOutput ?? 0) + sub.rateOutput;
+      out.race.costUsd += sub.cost.costUsd;
+      out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
+    }
+    out.costUsd += sub.cost.costUsd;
+    out.costPartial = out.costPartial || sub.cost.costPartial;
+    for (const mb of sub.cost.byModel) {
+      addIntoModelMap(
+        modelMap,
+        mb.model,
+        mb.costUsd,
+        mb.input,
+        mb.output,
+        mb.cached,
+        mb.unpriced === true,
+        mb.costPartial === true,
+      );
+    }
+  }
+
+  for (const snap of closedSnapshots) {
+    if (snap.derivedSessionId) {
+      if (snap.derivedSessionId === parentSessionId || foldedSessionIds.has(snap.derivedSessionId)) continue;
+      foldedSessionIds.add(snap.derivedSessionId);
+    }
+    const tokens = snap.input + snap.output + snap.cached;
+    const hasPrecomputedCost = typeof snap.costUsd === 'number' && Number.isFinite(snap.costUsd) && snap.costUsd > 0;
+    if (tokens <= 0 && !hasPrecomputedCost) continue;
+
+    foldedCount += 1;
+    const modelName = snap.model?.trim() || 'unknown';
+    const row: UsageRow = {
+      turnId: undefined,
+      model: modelName,
+      display: modelName,
+      engine: snap.engine ?? 'codex',
+      input: snap.input,
+      output: snap.output,
+      cached: snap.cached,
+      calls: snap.calls ?? 1,
+      ts: snap.ts,
+    };
+    const pricedSegs = deps.priceRow(row);
+    const segTotalCost = pricedSegs.reduce((sum, seg) => sum + seg.costUsd, 0);
+    const anySegPriced = pricedSegs.some((seg) => Boolean(seg.pricing));
+
+    if (!anySegPriced && hasPrecomputedCost) {
+      const buckets = new UsageGroupBuckets(deps.usageGroupingEnabled);
+      for (const seg of pricedSegs) {
+        buckets.add({ ...seg, costUsd: seg === pricedSegs[0] ? snap.costUsd! : 0 });
+      }
+      out.costUsd += snap.costUsd!;
+      for (const v of buckets.rows()) {
+        addIntoModelMap(
+          modelMap,
+          v.model,
+          v === buckets.rows()[0] ? snap.costUsd! : 0,
+          v.inputTokens,
+          v.outputTokens,
+          v.cachedTokens,
+          false,
+          false,
+        );
+      }
+      continue;
+    }
+
+    const buckets = new UsageGroupBuckets(deps.usageGroupingEnabled);
+    for (const seg of pricedSegs) {
+      if (seg.input + seg.output + seg.cached > 0 && !seg.pricing) out.costPartial = true;
+      buckets.add(seg);
+    }
+    out.costUsd += segTotalCost;
+    for (const v of buckets.rows()) {
+      addIntoModelMap(
+        modelMap,
+        v.model,
+        v.costUsd,
+        v.inputTokens,
+        v.outputTokens,
+        v.cachedTokens,
+        !v.priced,
+        Boolean(v.costPartial),
+      );
+    }
+  }
+
+  if (foldedCount > 0) {
+    out.byModel = [...modelMap.values()]
+      .map(({ priced, hasUnpriced, costPartial, ...m }) => {
+        const partial = costPartial || (priced && hasUnpriced);
+        return {
+          ...m,
+          ...(priced ? {} : { unpriced: true as const }),
+          ...(partial ? { costPartial: true as const } : {}),
+        };
+      })
+      .sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
+  }
+
+  return out;
+}

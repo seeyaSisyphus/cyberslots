@@ -15,6 +15,7 @@ import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 import type { SubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskSnapshot, BackgroundTaskStatus, BackgroundTaskView } from './backgroundTask';
 import type { SkillProposalsView } from './skillProposal';
+import type { XAgentSettings } from './xagent';
 export type { EngineConfigsSnapshot } from './engineConfigs';
 
 // ---------------------------------------------------------------- engines
@@ -475,6 +476,8 @@ export interface SessionMeta {
   /** Sidechat 临时分支标记：不入侧栏，只活在主对话右侧 SideChatPanel；
    *  关 tab 即删（阅后即焚）。持久化到 sessions.json，重启后仍不入侧栏。 */
   sidechat?: boolean;
+  /** 派生后台会话类别（仅主进程内部派生会话使用：raceRole / xagent）。 */
+  derivedKind?: 'raceRole' | 'xagent';
   /** 赛马角色会话标记：所属 RaceGroup id。侧栏隐藏，仅从宿主对话的
    *  赛马菜单进入赛马视图查看（赛马寄生于发起它的对话）。 */
   raceId?: string;
@@ -3712,6 +3715,8 @@ export interface AppSettings {
   contextMenuEnabled?: boolean;
   /** 语音转文字（STT / Voice Input）配置。 */
   stt?: STTSettings;
+  /** 跨引擎子代理（cyberslots-agents MCP）开关、Auto-Return 与超时设置。 */
+  xagent?: XAgentSettings;
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */

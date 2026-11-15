@@ -58,6 +58,13 @@ describe('sessionPolicyFor', () => {
   it('赛马角色 + sidechat：以赛马角色语义为准（挂起仍不可用）', () => {
     expect(sessionPolicyFor({ raceId: 'race-2', sidechat: true })).toEqual(RACE_ROLE);
   });
+
+  it('xagent 派生会话：隐藏/禁重试挂起归档迁移/归并排除/家族挂接，但 unattended=false（审批透传宿主）', () => {
+    expect(sessionPolicyFor({ derivedKind: 'xagent' })).toEqual({
+      ...RACE_ROLE,
+      unattended: false,
+    });
+  });
 });
 
 /** 生产接线（`?raw` 源码导入）：shared 纯净性门禁禁止 node:fs，故走 vitest/Vite

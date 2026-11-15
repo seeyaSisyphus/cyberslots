@@ -21,7 +21,7 @@ import { log } from '../log/logger';
 import type { GrantMemory } from './approvalGate';
 
 /** 日志 scope（与各域服务既有审计口径一致：browser / computer）。 */
-export type ApprovalBrokerScope = 'browser' | 'computer';
+export type ApprovalBrokerScope = 'browser' | 'computer' | 'xagent.approval' | (string & {});
 
 export interface ApprovalBrokerCfg {
   /** 挂起上限：超时按拒绝收尾（browser / computer 均为 120s）。 */

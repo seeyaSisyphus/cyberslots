@@ -604,12 +604,12 @@ function buildPreCompactionDigest(
 }
 
 function findSummaryAcrossAncestors(
-  meta: Pick<SessionMeta, 'engine' | 'engineSessionId' | 'cwd' | 'parentId'>,
+  meta: Pick<SessionMeta, 'engine' | 'engineSessionId' | 'cwd' | 'parentId' | 'derivedKind'>,
   lookupSession?: SessionMetaLookup,
 ): NativeCompactionExtract | undefined {
   const own = readNativeCompactionSummary(meta);
   if (own?.summary) return own;
-  if (!lookupSession || !meta.parentId) return undefined;
+  if (meta.derivedKind || !lookupSession || !meta.parentId) return undefined;
   const visited = new Set<string>();
   let curId: string | undefined = meta.parentId;
   for (let hop = 0; hop < MAX_ANCESTOR_HOPS && curId; hop++) {
@@ -666,7 +666,7 @@ export interface ResolveCompactedHistoryOptions {
  * 需要**真实交付**的普通调用点必须用下面的异步 `resolveCompactedHistory`。
  */
 export function resolveCompactedHistorySync(
-  meta: Pick<SessionMeta, 'id' | 'engine' | 'engineSessionId' | 'cwd' | 'parentId'>,
+  meta: Pick<SessionMeta, 'id' | 'engine' | 'engineSessionId' | 'cwd' | 'parentId' | 'derivedKind'>,
   history: UnifiedMessage[],
   lookupSession?: SessionMetaLookup,
   options?: ResolveCompactedHistoryOptions,
@@ -690,7 +690,7 @@ export function resolveCompactedHistorySync(
     // 兼容存量未落 IR 压缩卡但原生会话已压缩的场景（典型如 DSH `/compact`，含跨引擎延迟注入继承链）。
     let unmarkedHit = readNativeCompactionSummary(meta);
     let addedAfterSwitch = 0;
-    if ((!unmarkedHit || !unmarkedHit.nativeCompacted) && meta.parentId && lookupSession) {
+    if ((!unmarkedHit || !unmarkedHit.nativeCompacted) && !meta.derivedKind && meta.parentId && lookupSession) {
       let lastSwitchIdx = -1;
       for (let i = history.length - 1; i >= 0; i--) {
         const m = history[i]!;
