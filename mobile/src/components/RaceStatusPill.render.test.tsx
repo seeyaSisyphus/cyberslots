@@ -128,13 +128,15 @@ describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测�
     expect(horseIcon!.className).not.toContain('rounded-full');
     expect(horseIcon!.getAttribute('style')).toBeNull();
 
-    // 5. 展开角色列表后，已完成的角色展示“已冲线 🏁”
-    // （行条包在 SwipeRail 里：取滑动轨道内的行按钮，避开隐藏胶囊）
-    const toggleBtn = container.querySelector<HTMLButtonElement>('.swipe-track button');
+    // 5. 未完赛态：无 ↗ 双箭头、整行点击直达赛马页（原地展开只对完赛态开放，契约 576）
+    expect(container.querySelector('.lucide-arrow-up-right')).toBeNull();
+    expect(container.querySelector('button[aria-expanded]')).toBeNull();
+    const rowBtn = container.querySelector<HTMLButtonElement>('button');
+    location.hash = '';
     await act(async () => {
-      toggleBtn?.click();
+      rowBtn?.click();
     });
-    expect(container.textContent).toContain('已冲线 🏁');
+    expect(location.hash).toBe(`#${`race/${race.id}`}`);
   });
 });
 
@@ -251,20 +253,69 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
     vi.restoreAllMocks();
   });
 
-  it('① 展开行去除同义冗余徽标方块，直接展示角色全名，避免双字挤压折行与「者」「计」残片', async () => {
-    const race = makeRace({ stage: 'building', roles: { builder: { engine: 'codex' }, auditor: { engine: 'kimi' } }, sessions: { builder: 'sb', auditor: 'sa' } });
+  it('① 未完赛与需处理态点击整行或最右箭头直达赛马页，主行无 ↗ 小图标；打断态点「继续」只触发 resume', async () => {
+    const callMock = vi.spyOn(client, 'call').mockResolvedValue(null as never);
+    const race = makeRace({ stage: 'building', interrupted: true, error: '阶段失败' });
     useRemoteStore.setState({ races: [race] });
+    location.hash = '';
+
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
     });
-    // 展开
+
+    // 无 ↗ 小图标；右侧只剩唯一的微箭头
+    expect(container.querySelector('.lucide-arrow-up-right')).toBeNull();
+    expect(container.querySelectorAll('.lucide-chevron-right').length).toBe(1);
+
+    // 点「继续」只触发 resume，不跳转赛马页
+    const resumeBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '继续',
+    );
+    expect(resumeBtn).toBeTruthy();
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('.swipe-track button')?.click();
+      resumeBtn!.click();
     });
-    const spans = Array.from(container.querySelectorAll('span')).map((el) => el.textContent?.trim());
-    expect(spans).not.toContain('者');
-    expect(spans).not.toContain('计');
-    expect(container.textContent).toContain('执行者');
+    expect(callMock).toHaveBeenCalledWith('race.resume', { raceId: race.id }, 15_000);
+    expect(location.hash).toBe('');
+
+    // 点整行主体直达赛马页
+    const rowBtn = container.querySelector<HTMLButtonElement>('button');
+    await act(async () => {
+      rowBtn?.click();
+    });
+    expect(location.hash).toBe(`#${`race/${race.id}`}`);
+
+    // 点最右侧尾标箭头同样直达赛马页
+    location.hash = '';
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+    const chevronBtn = buttons[buttons.length - 1];
+    await act(async () => {
+      chevronBtn?.click();
+    });
+    expect(location.hash).toBe(`#${`race/${race.id}`}`);
+  });
+
+  it('①b 未交付终态（含已产出最终方案但修复预算耗尽）点击整行直达赛马页处理', async () => {
+    const undelivered = makeRace({
+      id: 'race-undelivered-1',
+      stage: 'done',
+      outcome: 'undelivered',
+      delivered: false,
+      hasFinalPlan: true,
+      finalPlanVersion: 1,
+    });
+    useRemoteStore.setState({ races: [undelivered] });
+    location.hash = '';
+
+    await act(async () => {
+      root.render(<MobileRaceStatusPill sessionId="sess-host" />);
+    });
+
+    expect(container.querySelector('button[aria-expanded]')).toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button')?.click();
+    });
+    expect(location.hash).toBe('#race/race-undelivered-1');
   });
 
   it('② 走针 = 阶段累积 AI 时间（继续后从累计值起算）', async () => {
@@ -331,8 +382,8 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
     });
 
-    // 点击横条展开（行条本体包在 SwipeRail 里，取滑动轨道内的行按钮，避开隐藏胶囊）
-    const toggleBtn = container.querySelector<HTMLButtonElement>('.swipe-track button');
+    // 点击横条展开（完赛态是唯一保留原地展开的档位）
+    const toggleBtn = container.querySelector<HTMLButtonElement>('button[aria-expanded]');
     expect(toggleBtn).toBeTruthy();
     // 折叠箭头统一挂在**行尾尾标槽**（2026-11-08 桌面/移动端对齐收口）：行首只留
     // 唯一 20px 类别图标槽，整行点击语义不变。
@@ -352,9 +403,21 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     expect(text).toContain('A 的反驳');
     expect(text).toContain('独立审计');
 
-    // 每行有「查看」与「引用到对话」
+    // 每行有「查看」与「引用到对话」；主行无 ↗ 双箭头，展开区底部给「打开赛马视图」直达入口
+    expect(container.querySelector('.lucide-arrow-up-right')).toBeNull();
     expect(text).toContain('查看');
     expect(text).toContain('引用到对话');
+    expect(text).toContain('打开赛马视图');
+
+    const openRaceBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('打开赛马视图'),
+    );
+    expect(openRaceBtn).toBeTruthy();
+    location.hash = '';
+    await act(async () => {
+      openRaceBtn!.click();
+    });
+    expect(location.hash).toBe('#race/race-done-1');
   });
 
   it('点击行的「引用到对话」直接将产物引用追加到输入框草稿并 Toast 提示', async () => {
@@ -373,7 +436,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
 
     // 点击展开
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('.swipe-track button')?.click();
+      container.querySelector<HTMLButtonElement>('button[aria-expanded]')?.click();
     });
 
     // 找到「引用到对话」按钮并点击

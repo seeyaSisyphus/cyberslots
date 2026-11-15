@@ -1,5 +1,14 @@
 {
   "contracts": {
+    "576": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/RaceStatusPill.render.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/RaceStatusPill.tsx"
+      ]
+    },
     "29": {
       "kind": "visual",
       "verify": [

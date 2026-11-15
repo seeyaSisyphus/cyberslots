@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-15 追加（手机端赛马横条入口收口 —— 删除 20px `↗` 小图标 · 未完赛整行直达赛马页 · 完赛保留原地展开并在底部给「打开赛马视图」入口，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-178-race-bar-toprails-in-place-accordion-parity.md](04-features/04-178-race-bar-toprails-in-place-accordion-parity.md) 同日条目）**：用户实拍手机端输入卡上方赛马横条报「**从 rail 进入赛马要精准点击那个箭头小图标，也太麻烦了，怎么设计**」。核对确认属**功能设计遗漏收口**：行尾并排「`继续` + `↗`（13px、20×20px 热区）+ `>`（`RailChevron`）」，两个箭头视觉撞脸，且最高频的「进赛马页」被塞进最小热区；整条横条点击只做「原地展开看各角色一行状态」，在待决策 / 需处理 / 打断态既解决不了问题、还得再点一次。
+> - **① 按状态分流** —— `canExpandInline = isDonePlan && !raceTerminalNeedsAttention(race) && !race.error`：未完赛（进行中 / 待决策 / 待定稿 / 打断 / 报错 / 未交付终态）**整行（含最右尾标）直达赛马页**；正常完赛且有最终方案保持原地展开，条件不成立时自动收起。
+> - **② 行尾只留唯一箭头** —— 删除 `↗`（`ArrowUpRight`）；尾标槽改为 `<button tabIndex={-1} aria-hidden>` 包 `RailChevron`，与主行 `onClick` 同源，`aria-expanded` 仅在可展开档渲染。
+> - **③ 完赛态补明确入口** —— 展开区底部新增「打开赛马视图」通栏按钮（`t('racePillOpen')` + `ChevronRight`）；`RaceArtifactSheet` 挂载门收到 `canExpandInline`。
+> - **④ 死代码清理** —— 未完赛态成员态势网格（`roles.map` + `EngineIcon`）随原地展开移除。
+> - **关键文件**：`mobile/src/components/RaceStatusPill.tsx`、`mobile/src/components/RaceStatusPill.render.test.tsx`、`docs/agents/race.md`（契约 576）。
+> - **验证** —— 定向 `npx vitest run` **2 文件 / 25 例全绿**；`rails.conformance` 18/19（唯一红项为并行会话桌面侧在途改动，与本改动无关）；`tsc -p mobile/tsconfig.json` 在 `mobile/src`、`src/shared` 零错误。按契约 417 **未跑全量**。**待用户实测**：未完赛横条整行点按直接进赛马页；完赛横条仍原地展开，底部「打开赛马视图」可进赛马页。
+> - **行为口诀**：**「一个箭头一条命，未完赛整行进赛场；完赛原地看产物，底部再给全览门」**。
+>
+> 最后更新：2026-11-15（**手机端赛马横条入口收口** —— 删除 20px `↗` 小图标 · 未完赛整行直达赛马页 · 完赛展开底部给全览入口 · 契约 576 · 定向 25 例全绿，待用户实测）
+
 > 🆕 **2026-11-15 追加（影子 git 索引锁自愈 + 快照不可用时变更清单不再整栏消失 —— 陈旧 index.lock 自动清理与重试 · 无 diff 数据时按 E2/E3 降级展示 · 新增 `snapshot-failed` 瞬时判拒与双端提示行条，功能设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-07-dock-panels.md](04-features/04-07-dock-panels.md) 同日条目）**：用户报障「agy 引擎的对话怎么不显示文件变更列表 rail」并附手机端截图（会话「赛马执行时长显示」）。现场取证结论 —— **根因不在引擎**：消息库里 `agy` 已正常产出 `toolKind:'edit'` 工具卡（带 `locations` 与 `content.diff.path`），会话变更台账的 `touched` 里也确实记着 30+ 个 E2 文件，但该工作区的影子 git 仓库自 2026-11-11 18:22 起残留了一个 0 字节 `index.lock`（`lsof` 确认无进程占用），此后每次 `git add -A` 恒报「无法创建 index.lock：文件已存在」→ 基线快照再也拍不成（`baselineHash` 恒 `null`）→ 旧 `list()` 把「拿不到 diff 数据的文件」整批丢弃 → 变更 rail 静默清空（**既无降级展示、也无任何提示**）。属**功能设计遗漏 + 纯 bug 混合**：设计侧从未规划「影子 git 快照不可用时如何降级展示改动清单并告知用户」，实现侧则从未自愈陈旧锁、也从未把「快照写失败」纳入判拒原因体系。
 > - **① 陈旧 `index.lock` 自愈（`src/main/engine/shadowGitLock.ts` 新增）** —— 影子 git 的每个 root 有独立 GIT_DIR，`git add -A` 会在其下留 `index.lock`；进程被强杀 / 机器异常退出后该文件会**永久残留**，此后该工作区**所有**会话的快照全部拍不成（与引擎无关）。新增 `prepareShadowIndexLock`（执行前探针：锁龄超过 `STALE_INDEX_LOCK_MS = 60s` 即判定为陈旧并删除；**未过期的新鲜锁一律保留**，不误伤在途 `git add`）与 `recoverFailedShadowIndexLock`（命令失败后回捞：属本进程孤儿锁（执行前无锁、失败后有锁）或已超龄即删除并允许重试一次）。`ShadowGit.runAddWithLockRecovery` 把二者串进 `snapshot()` 与 `stageForDiff()` 的每条 `add` 路径：**探针 → 执行 → 失败回捞 → 重试一次**，陈旧锁场景一次调用即自愈恢复。
 > - **② 快照写失败的瞬时判拒（`ShadowRefusal.reason` 新增 `snapshot-failed`）** —— 此前判拒原因只有 `drive-root` / `too-large` / `repo-too-large`（永久）与 `scan-timeout`（瞬时）四类，「锁被外部进程占用 / 索引写失败」这类**运行期快照失败**不在体系内，于是既不广播也不留痕，只表现为「变更清单空了」。新增 `snapshot-failed`（瞬时）：`ShadowGit.recordAddFailure` 在**无路径限定**的 `add` 连续失败 ≥2 次、或失败明确由锁阻塞时置判拒并广播 `onRefused`；下一次成功即 `clearSnapshotFailure` → 广播 `onRecovered` → 双端提示行条自动撤下（与 `scan-timeout` 同形，瞬时态不销毁影子仓库）。`ChangeTracker` 的基线自愈探针同步把 `snapshot-failed` 认作瞬时拒绝（**与永久拒绝严格区分**：永久拒绝下 `hasSnapshot` 恒 false 属假阴性，重拍基线会把「相对基线的变更」永久抹平）。
