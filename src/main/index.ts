@@ -40,9 +40,7 @@ import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteSafely, registerRemoteIpc } from './remote';
 import { createApplicationServices } from './composition/application';
 import { toPublicSettings } from './remote/settingsProjection';
-import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
-import { antigravityAccountPool } from './engine/antigravity/accountPool';
-import { disposeAntigravityWarmupService, initAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
+import { warmAntigravityAccountCatalog } from './remote/antigravityAccounts';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
@@ -50,12 +48,22 @@ import { loadOutbox } from './outbox';
 import { QuitConfirmation, countQueuedMessages, inspectQuitWork } from './quitGuard';
 import { QuitFlow, mainWindowCloseAction } from './quitFlow';
 import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
+import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
+import { isBackgroundRunning } from '@shared/boardSessions';
+import { isRemoteEventVisible } from '@shared/remote';
+import { antigravityAccountPool } from './engine/antigravity/accountPool';
+import { disposeAntigravityWarmupService, initAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
 
 import { getDeviceMonitor } from './system/deviceMonitor';
 import { createDiagnosisTrigger } from './system/diagnostics';
 import { deviceMonitorConfigFromUser } from '@shared/deviceMetrics';
 import { handleIpc } from './util/ipcHandle';
 import { registerIpc } from './ipc';
+import { XAgentTaskStore } from './xagent/XAgentTaskStore';
+import { XAgentService } from './xagent/XAgentService';
+import { AgentsMcpProvider } from './xagent/agentsMcpProvider';
+import { createXAgentCatalogPort, createXAgentSessionPort, createXAgentSettingsPort } from './xagent/sessionPortImpl';
+import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import {
@@ -153,6 +161,8 @@ let race: RaceManager | undefined;
 let browser: BrowserService | undefined;
 let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
+let xagent: XAgentService | undefined;
+let agentsProvider: AgentsMcpProvider | undefined;
 let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
@@ -424,13 +434,20 @@ function stopRunningSessions(): void {
 function refreshTrayMenu(): void {
   if (!tray) return;
   const all = sessions?.list() ?? [];
-  const familyTimes = computeFamilyTimestamps(all);
+  const familyTimes = sessions?.derivedFamilyTimestamps(all) ?? computeFamilyTimestamps(all);
   const t = (m: (typeof all)[number]): number => familyTimes.get(m.id) ?? m.updatedAt;
   const recent = all
-    .filter((m) => !m.archived && !m.sidechat && !m.raceId)
+    .filter((m) => !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent')
     .sort((a, b) => t(b) - t(a))
     .slice(0, 5);
-  const running = all.filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting');
+  const running = all.filter(
+    (m) =>
+      m.derivedKind !== 'xagent' &&
+      (m.status === 'running' ||
+        m.status === 'starting' ||
+        m.status === 'awaiting' ||
+        isBackgroundRunning(m.status, sessions?.remoteBackgroundCounts(m.id), false, sessions?.backgroundTasksSnapshot(m.id)?.tasks)),
+  );
   const recentItems: Electron.MenuItemConstructorOptions[] = recent.length
     ? [
         { type: 'separator' },
@@ -771,19 +788,16 @@ function startApp(): void {
     // 进程追加 --remote-debugging-port 启动后，由 BrowserService 把应用主窗口接管
     // 进该会话的页面桶（browser 工具集获得桌面应用 DOM 级操作能力）。
     computer.attachCdpApp = (req) => browser!.attachCdpApp(req);
-    sessions.setPermissionInterceptor((requestId, optionId) => {
-      if (requestId.startsWith('browser:')) {
-        browser?.answerPermission(requestId, optionId);
-        return true;
-      }
-      if (requestId.startsWith('computer:')) {
-        // optionId 原样透传（与 BrowserService 同语义：'allow'/'allow_session'
-        // 判通过，'allow_session' 由服务层写「本会话允许」记忆）；无匹配挂起
-        // 审批时返回 false 回退引擎通道。
-        return computer?.answerPermission(requestId, optionId) ?? false;
-      }
-      return false;
+    sessions.registerPermissionHandler('browser:', (requestId, optionId) => {
+      browser?.answerPermission(requestId, Array.isArray(optionId) ? optionId[0] : optionId);
+      return true;
     });
+    sessions.registerPermissionHandler('computer:', (requestId, optionId) =>
+      // optionId 原样透传（与 BrowserService 同语义：'allow'/'allow_session'
+      // 判通过，'allow_session' 由服务层写「本会话允许」记忆）；无匹配挂起
+      // 审批时返回 false 回退引擎通道。
+      computer?.answerPermission(requestId, Array.isArray(optionId) ? optionId[0] : optionId) ?? false,
+    );
     // 会话信息解析器：两个服务共用同一解析逻辑（审批卡外发知悉 + 免审批档判定用；root 供 builtin 宿主建组定 partition）。
     const sessionInfoResolver = (sessionId: string): { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean; root?: string } | undefined => {
       const meta = sessions?.list().find((s) => s.id === sessionId);
@@ -791,6 +805,55 @@ function startApp(): void {
     };
     browser.bindSessionResolver(sessionInfoResolver); // builtin 组 partition 需要 root（cwdOf）
     computer.bindSessionResolver(sessionInfoResolver);
+    const xagentStore = new XAgentTaskStore(() => join(app.getPath('userData'), 'xagent-tasks.json'));
+    xagentStore.load();
+    const xagentSettings = createXAgentSettingsPort(settings);
+    xagent = new XAgentService({
+      sessions: createXAgentSessionPort(sessions, settings, SessionManager.normalizeModelName, engineTurnSettleQuietMs),
+      catalog: createXAgentCatalogPort(settings, {
+        opencodeHost,
+        dshCatalog,
+        warmAntigravity: warmAntigravityAccountCatalog,
+      }),
+      settings: xagentSettings,
+      store: xagentStore,
+      notify: {
+        onTasksChanged: (parentSessionId, tasks) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC.xagentTasksChanged, { parentSessionId, tasks });
+          }
+          const meta = sessions?.metaOf(parentSessionId);
+          if (meta && isRemoteEventVisible(meta)) {
+            remote?.push('xagent.tasksChanged', { parentSessionId, tasks });
+            remote?.markSessionUpdated(parentSessionId);
+          }
+          refreshTrayMenu();
+          pet?.syncStatus();
+        },
+        onAskReturnReady: (parentSessionId, tasks) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC.xagentAskReturnReady, { parentSessionId, tasks });
+          }
+          const meta = sessions?.metaOf(parentSessionId);
+          if (meta && isRemoteEventVisible(meta)) {
+            remote?.push('xagent.askReturnReady', { parentSessionId, tasks });
+          }
+        },
+      },
+    });
+    agentsProvider = new AgentsMcpProvider({
+      dir: join(app.getPath('userData'), 'xagent-mcp'),
+      service: xagent,
+      settings: xagentSettings,
+    });
+    sessions.registerBuiltinMcpProvider(agentsProvider);
+    sessions.registerDerivedSessionsResolver('xagent', (parentSessionId) => xagent?.getDerivedSessionIds(parentSessionId) ?? []);
+    sessions.registerDerivedUsageResolver('xagent', (parentSessionId) => xagent?.getDerivedUsageSnapshots(parentSessionId) ?? []);
+    sessions.registerDerivedActiveResolver('xagent', (parentSessionId) => xagent?.hasActiveTasksForParent(parentSessionId) ?? false);
+    sessions.registerDerivedFamilyResolver('xagent', () => xagent?.getDerivedFamilyNodes() ?? []);
+    sessions.registerPermissionHandler('xagent:', (requestId, optionId, note) =>
+      xagent?.answerPermission(requestId, optionId, note) ?? false,
+    );
     // 锁屏状态：powerMonitor 事件维护布尔（默认 false），锁屏下 computer 写
     // 动作直接拒绝（SendInput 在 Winlogon 安全桌面下静默丢失）。
     let screenLocked = false;
@@ -853,6 +916,7 @@ function startApp(): void {
       // 应用服务层实例（与桌面 registerIpc 是同一个）：手机 RPC 的设置写入与桌面
       // IPC 共用同一份业务实现，不在 rpcHandler 内重复拼装。
       application,
+      xagent,
       getMainWindow: () => mainWindow,
       // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
       //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
@@ -893,6 +957,7 @@ function startApp(): void {
           notificationCenter().markReadForRequest(env.sessionId, ev.requestId);
         } else if (ev.type === 'turn.ended' || ev.type === 'session.contextLost') {
           notificationCenter().markReadForKind(env.sessionId, 'question');
+          if (ev.type === 'turn.ended') xagent?.onParentTurnEnded(env.sessionId);
         }
       }
       // 远程服务可能未初始化（容错启动）：tap 照常接线，远程侧自然 no-op。
@@ -905,6 +970,7 @@ function startApp(): void {
     sessions.onSessionClosed = (sessionId) => {
       notificationCenter().markReadForSession(sessionId);
       remote?.dropSession(sessionId);
+      void xagent?.onParentSessionClosed(sessionId);
     };
     const toolTap = (envelope: EngineEventEnvelope): void => {
       if (envelope.event.type === 'permission.resolved') {
@@ -978,6 +1044,7 @@ function startApp(): void {
       // settings.update 走同一份业务实现。
       application,
       relaunchApp,
+      xagent,
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
@@ -1119,11 +1186,13 @@ function startApp(): void {
       terminal?.disposeAll();
       void browser?.stop();
       void computer?.stop();
+      const agentsStop = agentsProvider?.stop();
+      const xagentDispose = xagent?.dispose();
       webBrowser?.dispose();
       getDeviceMonitor().dispose();
       return {
         detached: () => Promise.allSettled([markInterrupted, sessions!.disposeAll()]),
-        awaited: () => Promise.allSettled([markInterrupted, sessions!.disposeAll(), browser?.stop(), computer?.stop()]),
+        awaited: () => Promise.allSettled([markInterrupted, agentsStop, xagentDispose, sessions!.disposeAll(), browser?.stop(), computer?.stop()]),
       };
     },
     isDev: () => isDev,
