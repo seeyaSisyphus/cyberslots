@@ -347,6 +347,77 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     const dots = headerStatusRow?.querySelectorAll("span[style*='border-radius: 99']");
     expect(dots?.length ?? 0).toBe(0);
   });
+
+  it("抽屉头部：显示角色耗时并按秒走针，停表冻结且无计时字段时不渲染占位", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100_000);
+      const runningTimedRace: RemoteRaceGroup = {
+        ...RACE,
+        roleViews: {
+          racerB: {
+            status: "running",
+            finished: false,
+            active: true,
+            turnElapsedMs: 65_000,
+            turnClockId: "sb:1",
+            stageRoleDurationMs: 65_000,
+          },
+        },
+      };
+      seedLane("racerB", RUNNING_MSGS);
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const r = createRoot(host);
+      root = r;
+
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r1" race={runningTimedRace} role="racerB" onClose={() => undefined} />);
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 05s");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 07s");
+
+      // 同角色停表时若收到较小的滞后样本，按高水位冻结在 1m 07s 不倒退
+      const stoppedSameRace: RemoteRaceGroup = {
+        ...RACE,
+        roleViews: {
+          racerB: { status: "idle", finished: true, active: false, stageRoleDurationMs: 64_000 },
+        },
+      };
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r1" race={stoppedSameRace} role="racerB" onClose={() => undefined} />);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 07s");
+
+      // 新场次已冲线保留本阶段用时；无计时字段则不渲染占位
+      const finishedTimedRace: RemoteRaceGroup = {
+        ...RACE,
+        id: "r2",
+        roleViews: {
+          racerB: { status: "idle", finished: true, active: false, stageRoleDurationMs: 45_000 },
+        },
+      };
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r2" race={finishedTimedRace} role="racerB" onClose={() => undefined} />);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 45s");
+
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 /**
