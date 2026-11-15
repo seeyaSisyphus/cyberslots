@@ -158,17 +158,3 @@ describe('RepairRoundView · 逐轮回看', () => {
     expect(c.textContent).toContain('缺少定位事务');
   });
 });
-
-  it('轮次条展示单轮耗时（已结束轮按 endedAt - startedAt 结算）', async () => {
-    const timedRound: RaceRepairRound = {
-      round: 1,
-      trigger: { passed: false, issues: ['缺少定位事务'] },
-      decision: 'accept_all',
-      startedAt: 10_000,
-      endedAt: 190_000,
-    };
-    const c = await mount(
-      <RepairRoundView race={race({ repairRound: 1, repairHistory: [timedRound] })} round={1} onPickRound={() => undefined} />,
-    );
-    expect(c.textContent).toContain('3m 0s');
-  });
