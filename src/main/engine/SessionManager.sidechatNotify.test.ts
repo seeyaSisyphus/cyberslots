@@ -76,13 +76,17 @@ function injectSession(sm: SessionManager, id: string, engine: EngineId, sidecha
 const emit = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
   (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent(sessionId, event);
 
-/** 四路通知事件全量（字段按 EngineEvent 类型必填项补齐）。 */
+/** 四路通知事件全量（字段按 EngineEvent 类型必填项补齐）。
+ *
+ * turnId 必须错开：`turn.ended` 会把该回合登记为「已退休」，同 turnId 的后续事件会被
+ * 回合闸门按 `retired-turn` 丢弃（连通知都不发）—— 真实流里它们本来就分属不同回合。
+ * 全用 turnId 1 会把「4 路出口都到」的对照组判成只剩 taskComplete 的假红。 */
 function fullEvents(): EngineEvent[] {
   return [
     { type: 'turn.ended', turnId: 1, stopReason: 'stop' },
-    { type: 'permission.request', turnId: 1, requestId: 'r1', isQuestion: true, title: '确认?', options: [] },
-    { type: 'error', turnId: 1, source: 'engine', message: 'boom' },
-    { type: 'turn.retry.exhausted', turnId: 1, retryId: 'retry-1', attempts: 3, message: 'still failing' },
+    { type: 'permission.request', turnId: 2, requestId: 'r1', isQuestion: true, title: '确认?', options: [] },
+    { type: 'error', turnId: 2, source: 'engine', message: 'boom' },
+    { type: 'turn.retry.exhausted', turnId: 3, retryId: 'retry-1', attempts: 3, message: 'still failing' },
   ];
 }
 
