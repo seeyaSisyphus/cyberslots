@@ -15,7 +15,15 @@
  * （`productName` / `executableName` / `asarUnpack` / `extraResources`）必须同步改这里。失配的
  * 后果是**硬失败**（「缺 xxx」阻断 / 探测面缩水后自陈跳过数），不是静默放行 —— 对照物取本机
  * 已验证的良好产物（`dist/linux-unpacked`、`dist/win-unpacked`）。
+ *
+ * 唯一例外是 `nativeUnpackedEntries` 的 **node_modules 落位**：`@lydell/node-pty` 的平台二进制是
+ * optionalDependency，npm 可装成顶层 hoisted 或嵌在 `@lydell/node-pty/node_modules/` 下，产物
+ * 只能照搬安装落位。所以路径按「`node_modules/` 之后的尾部」等价判定（`unpackedEntryCandidates`），
+ * 两种落位都算命中，**都缺才判红**；包名 / 文件名本身仍逐字对齐。
  */
+
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 
 /**
  * 平台表。字段含义：
@@ -24,7 +32,7 @@
  *   · `appOutDirName` builder 的 appOutDir 目录名（`emptyDir` 的破坏性目标）；
  *   · `executableName` 产物主程序名（完整性判据用；Windows 由 `productName` + `.exe` 派生）；
  *   · `nativeUnpackedEntries` `asarUnpack` 原生依赖的实体路径（占用探测面与完整性判据共用，
- *     防「两处各写一份、改一处漏一处」）；
+ *     防「两处各写一份、改一处漏一处」；命中判定过 `unpackedEntryCandidates` 兼容 npm 落位）；
  *   · `sidecarSourceFile` 桌面侧车源码（extraResources 代表文件；Windows 是 C#，Linux 是 Python）。
  */
 export const PACK_TARGETS = {
@@ -148,4 +156,41 @@ export function resolveProfile(argv = []) {
     if (argv[i].startsWith('--profile=')) return argv[i].slice('--profile='.length) || 'full';
   }
   return 'full';
+}
+
+// ------------------------------------------------------- asarUnpack 实体落位
+
+/** 产物内 asarUnpack 实体的根前缀（与两份 electron-builder 配置的 `asarUnpack` 通配一致）。 */
+const UNPACKED_NODE_MODULES = 'resources/app.asar.unpacked/node_modules/';
+/** `@lydell/node-pty` 的平台二进制包前缀（`@lydell/node-pty-linux-x64` 等）。 */
+const PTY_PLATFORM_PREFIX = '@lydell/node-pty-';
+
+/**
+ * 同一 asarUnpack 实体的**产物落位候选**（首个是声明位，其后是等价落位）。
+ *
+ * 为什么落位不唯一：`@lydell/node-pty` 把平台二进制声明成 **optionalDependency**，npm 往哪里
+ * 装不由本仓决定 —— lockfile 记的是顶层 hoisted（`node_modules/@lydell/node-pty-linux-x64/`），
+ * 而「为本机之外的目标平台预装二进制」的安装会把同一包塞进 `@lydell/node-pty/node_modules/`。
+ * 产物只能如实照搬安装落位，于是同一份声明在两种安装下命中不同路径（2026-11-15 实测：本机
+ * `dist/linux-unpacked` 是 hoisted、`dist/win-unpacked` 是 nested，两者都是合法好产物）。
+ *
+ * 判据因此按「`node_modules/` 之后的尾部路径」等价：声明位 + hoisted 位 + nested 位都算命中，
+ * **三处都缺才算硬失败** —— 那才是契约 340 要拦的真形态（主进程急切 import 解析不到 pty.node，
+ * `app ready` 前 ENOENT）。替代位只给 `@lydell/node-pty-*` 平台包开：普通包没有「嵌在
+ * node-pty 下」这个落位。
+ */
+export function unpackedEntryCandidates(entry) {
+  const marker = 'node_modules/';
+  const tail = entry.slice(entry.lastIndexOf(marker) + marker.length);
+  if (!tail.startsWith(PTY_PLATFORM_PREFIX)) return [entry];
+  const alternatives = [
+    `${UNPACKED_NODE_MODULES}${tail}`,
+    `${UNPACKED_NODE_MODULES}@lydell/node-pty/node_modules/${tail}`,
+  ].filter((candidate) => candidate !== entry);
+  return [entry, ...alternatives];
+}
+
+/** 产物目录里是否真有该 asarUnpack 实体（任一合法落位命中即算在）。 */
+export function hasUnpackedEntry(outDir, entry) {
+  return unpackedEntryCandidates(entry).some((candidate) => existsSync(join(outDir, candidate)));
 }

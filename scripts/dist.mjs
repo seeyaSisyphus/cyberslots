@@ -57,7 +57,7 @@ import { applyCiPolicyForProcess } from './ci-guard.mjs';
 import { appOutDirFrom, assertOutputDirFree } from './lock-guard.mjs';
 import { collectMobileStaleness } from './mobile-guard.mjs';
 import { classifyTypecheckFailure } from './packdir-typecheck-tier.mjs';
-import { DEFAULT_PACK_TARGET, resolvePackTarget, resolveProfile } from './pack-target.mjs';
+import { DEFAULT_PACK_TARGET, hasUnpackedEntry, resolvePackTarget, resolveProfile } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ELECTRON_VITE_BIN = 'node_modules/electron-vite/bin/electron-vite.js';
@@ -542,6 +542,10 @@ const REQUIRED_RUNTIME_FILES = [
  *
  * 路径取 `TARGET.nativeUnpackedEntries`（与占用探测面共用同一份，防两处各写一份漂移）：
  * Linux 产物里是 `@lydell/node-pty-linux-x64/pty.node`（本机 dist/linux-unpacked 实测）。
+ *
+ * 命中判定走 `hasUnpackedEntry`（候选落位而非单一路径）：npm 把平台二进制装成 hoisted 还是
+ * 嵌在 `@lydell/node-pty/node_modules/` 下由安装决定，产物只是照搬。**两处都缺**才判缺失 ——
+ * 那才是「pty.node 真没进包」的致命形态；按单一路径卡会把合法产物误判成残骸并阻断发版。
  */
 const REQUIRED_UNPACKED_ENTRIES = TARGET.nativeUnpackedEntries;
 
@@ -575,7 +579,7 @@ function verifyArtifact() {
     );
   }
   const missing = [TARGET.executableName, ...REQUIRED_RUNTIME_FILES].filter((f) => !existsSync(join(outDir, f)));
-  missing.push(...REQUIRED_UNPACKED_ENTRIES.filter((f) => !existsSync(join(outDir, f))));
+  missing.push(...REQUIRED_UNPACKED_ENTRIES.filter((f) => !hasUnpackedEntry(outDir, f)));
   // locales 非空：半拷贝时它常是空目录（好产物 55 个 .pak）。
   let localeCount = 0;
   try {

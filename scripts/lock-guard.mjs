@@ -56,7 +56,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isDirectExecution } from './module-main.mjs';
-import { DEFAULT_PACK_TARGET, PACK_TARGETS, appOutDirNameFor, packTargetFor, resolvePackTarget } from './pack-target.mjs';
+import { DEFAULT_PACK_TARGET, PACK_TARGETS, appOutDirNameFor, packTargetFor, resolvePackTarget, unpackedEntryCandidates } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const LOCK_PROBE_SUFFIX = '.cs-lockprobe';
@@ -75,7 +75,9 @@ export const PROBE_NESTED_FILES_BY_PLATFORM = Object.fromEntries(
     target.platform,
     [
       'resources/app.asar',
-      ...target.nativeUnpackedEntries,
+      // 每个 asarUnpack 实体按**全部落位候选**登记（hoisted / 嵌在 node-pty 下）：
+      // 安装把平台二进制放在哪边不可预知，只存声明位会让探测面在另一种落位下静默缩水。
+      ...target.nativeUnpackedEntries.flatMap((entry) => unpackedEntryCandidates(entry)),
       'locales/en-US.pak',
       'resources/relay-server/relay.js',
       target.sidecarSourceFile,

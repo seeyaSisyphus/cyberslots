@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
@@ -10,9 +11,11 @@ import {
   PACK_TARGETS,
   PACK_TARGET_PLATFORMS,
   appOutDirNameFor,
+  hasUnpackedEntry,
   packTargetFor,
   resolvePackTarget,
   resolveProfile,
+  unpackedEntryCandidates,
 } from '../scripts/pack-target.mjs';
 
 /**
@@ -137,10 +140,47 @@ describe('pack-target：打包目标单一真源', () => {
       if (!existsSync(join(outDir, 'resources', 'app.asar'))) return; // 无产物：本机没打过这个平台的包
       expect(existsSync(join(outDir, target.executableName)), `产物缺主程序 ${target.executableName}`).toBe(true);
       for (const entry of target.nativeUnpackedEntries) {
-        expect(existsSync(join(outDir, entry)), `产物缺 asarUnpack 实体 ${entry}`).toBe(true);
+        expect(
+          hasUnpackedEntry(outDir, entry),
+          `产物缺 asarUnpack 实体 ${entry}（候选：${unpackedEntryCandidates(entry).join(' / ')}）`,
+        ).toBe(true);
       }
     },
   );
+
+  it('★ asarUnpack 实体落位容忍 hoisted 与 nested 两种安装（都缺才判红）', () => {
+    // npm 把 optionalDependency 的平台二进制装成 hoisted 还是嵌在 @lydell/node-pty 下由安装
+    // 决定（本机实测两种产物同时存在）；判据按 node_modules 之后的尾部路径等价，不得单路径死卡。
+    const root = mkdtempSync(join(tmpdir(), 'pack-unpacked-'));
+    const rootPrefix = 'resources/app.asar.unpacked/node_modules/';
+    const tail = '@lydell/node-pty-linux-x64/pty.node';
+    const hoisted = `${rootPrefix}${tail}`;
+    const nested = `${rootPrefix}@lydell/node-pty/node_modules/${tail}`;
+    // 声明位（本仓现取 nested，与历史已验证产物一致）+ 等价位都在候选里。
+    const entry = packTargetFor('linux').nativeUnpackedEntries[1]!;
+    const candidates = unpackedEntryCandidates(entry);
+    expect(candidates[0]).toBe(entry);
+    expect(candidates).toEqual(expect.arrayContaining([hoisted, nested]));
+    // 非平台包（`@lydell/node-pty/package.json`）不凭空造替代位。
+    expect(unpackedEntryCandidates(`${rootPrefix}@lydell/node-pty/package.json`)).toEqual([
+      `${rootPrefix}@lydell/node-pty/package.json`,
+    ]);
+    try {
+      // ① 三处都没有 → 缺（契约 340 要拦的真形态：pty.node 真没进包）
+      expect(hasUnpackedEntry(root, entry)).toBe(false);
+      // ② 只有 hoisted → 命中
+      mkdirSync(join(root, dirname(hoisted)), { recursive: true });
+      writeFileSync(join(root, hoisted), '');
+      expect(hasUnpackedEntry(root, entry)).toBe(true);
+      // ③ 删掉 hoisted、只留 nested → 仍命中
+      rmSync(join(root, hoisted), { force: true });
+      mkdirSync(join(root, dirname(nested)), { recursive: true });
+      writeFileSync(join(root, nested), '');
+      expect(hasUnpackedEntry(root, entry)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('pack-target：profile 解析（`--profile=x` 与 `--profile x` 同源）', () => {
