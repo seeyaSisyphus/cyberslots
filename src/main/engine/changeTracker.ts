@@ -1577,30 +1577,16 @@ export class ChangeTracker {
     // 只有「回合 stats 需要用 afterHash 判 externalModified」时才走 detailed
     // （多取两侧 blob hash）；纯 touched（无回合）沿用 diffStat 的 5s 单飞缓存，
     // 也保住 changeTracker.emptyScope 对 diffStat 调用的既有契约。
-    const needsDetailed = s.touched.size > 0 && this.hasTurnStats(root, sessionId, s.touched.keys());
-    let stat: Map<string, DetailedDiffEntry>;
-    if (s.baselineHash && s.touched.size > 0) {
-      if (scope !== undefined && scope.length === 0) {
-        stat = new Map<string, DetailedDiffEntry>();
-      } else if (needsDetailed) {
-        // 与 diffStat 同款 5s TTL + 单飞：桌面端与手机端轮询重复命中同一份
-        // scoped add/raw/numstat，未缓存时每次都要付三次 git spawn。
-        stat = await this.diffStatDetailedShared(root, s.baselineHash, scope);
-      } else {
-        const plain = await this.diffStatScoped(root, s.baselineHash, scope);
-        stat = new Map([...plain].map(([rel, e]) => [rel, { ...e, oldHash: null, newHash: null }]));
-      }
-    } else {
-      stat = new Map<string, DetailedDiffEntry>();
-    }
-    const diffUnavailable = await fallback.resolveListDiffUnavailable(
-      this.shadow,
+    const { stat, diffUnavailable } = await fallback.loadListDiffState<DiffEntry, DetailedDiffEntry>({
+      shadow: this.shadow,
       root,
-      s.baselineHash,
+      baselineHash: s.baselineHash,
       scope,
-      stat.size,
-      s.touched.size,
-    );
+      touchedSize: s.touched.size,
+      needsDetailed: s.touched.size > 0 && this.hasTurnStats(root, sessionId, s.touched.keys()),
+      loadDetailed: (hash) => this.diffStatDetailedShared(root, hash, scope),
+      loadPlain: (hash) => this.diffStatScoped(root, hash, scope),
+    });
     const index = this.pathIndexFor(root); // 建表一次，替代逐文件全表扫描
     const out: SessionChangeEntry[] = [];
     for (const abs of s.touched.keys()) {
