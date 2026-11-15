@@ -582,4 +582,18 @@
 
 **未做（延后）**：把「非 wire 证据面」正式建模进覆盖表 —— 当前 `engine-doctor` 已有 `wireImpossibleForFrom()` 通道（仅认 `unrecordable` 且显式带 `evidence[]` 的条目），但 antigravity/background 最终被并发会话录成真夹具，该通道暂时 dormant，未在覆盖表落状态。
 
+## 引擎架构第二代重构（Engine Architecture v2）：Canonical IR 规范内核、无状态 Wire 解码器与 SessionManager 协同器解耦（2026-11-15，架构升级与生命周期收口）
+
+详见专项模块文档 → [04-355-engine-arch-v2-canonical-ir-and-coordinators.md](04-355-engine-arch-v2-canonical-ir-and-coordinators.md)。
+
+**要点收拢**：
+- **① Canonical IR 规范内核**（`CanonicalLifecycleKernel`）：统一各引擎适配器生命周期事件规范，`engine-lifecycle:guard` 硬性阻断适配器裸发终态/工具更新旁路。
+- **② 9 引擎无状态 Wire 解码器抽离**：协议解析纯函数化，单测脱机 100% 覆盖。
+- **③ ACP 回合驱动（`AcpTurnDriver`）与步进重试账本（`StepRetryLedger`）**：通用协议驱动抽水沉淀。
+- **④ SessionManager 拆分十大协同器（Session Coordinators）**：解耦 Prompt、事件路由、切引擎、生命周期、子代理、工作区、用量归并等 10 大协同器。
+- **⑤ 引擎注册表（`EngineRegistry`）与差量门禁分流**：`run-gates --engine <id>` 敏捷验证与 `mode=shared-core` 核心改动全量 9 引擎回放。
+- **⑥ 错误边界收口（BP-ENG-014 闭环）**：`sessionPromptCoordinator` 未送达异常时无条件撤库并广播 `session.dispatchAborted`，区分主动取消与意外失败重抛。
+
+行为口诀：**「解析走纯函数解码器，流向走标准规范内核；协同器各司其职，未投递异常必撤库；改单引擎跑单引擎，动共享核全量回放」**。
+
 > [← 返回总览](../index.md)

@@ -1,4 +1,4 @@
-本章 326 个功能模块（编号至 4.353）已按模块拆分为独立文件：
+本章 327 个功能模块（编号至 4.355）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -338,3 +338,4 @@
 | 4.352 Antigravity 账号舰队（动态无限槽位 · 通道权限跳号 · 短期缓存与并发刷新提速切号 · 双端增删槽位与滚动容器） | [04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-352-antigravity-account-fleet-and-channel-aware-failover.md) |
 | 4.353 跨引擎子代理 `cyberslots-agents` MCP（一个对话里的 agent 可派单给另一引擎 · 五工具一套统一实现 · 深度硬上限 1 与权限只收不放 · 审批转发复合 ID · Auto-Return 三档合并回传 · 宿主 `owner:'host'` 后台任务与排序冒泡 · 边界门禁 + 诊断 skill，契约 570） | [04-353-cross-engine-subagent-mcp.md](04-353-cross-engine-subagent-mcp.md) |
 | 4.354 自动任务绑定对话双端树形缩进与分组同构体系（@shared/sessionTree 共享纯编排 · 桌面左侧栏与移动端首页会话树复用 · 树形导轨与折叠对齐） | [04-354-scheduled-task-session-tree-and-grouping-isomorphism.md](04-354-scheduled-task-session-tree-and-grouping-isomorphism.md) |
+| 4.355 引擎架构第二代（Engine Architecture v2）：Canonical IR 规范内核、无状态 Wire 解码器与 SessionManager 协同器解耦 | [04-355-engine-arch-v2-canonical-ir-and-coordinators.md](04-355-engine-arch-v2-canonical-ir-and-coordinators.md) |

@@ -10,5 +10,6 @@
   - `ClaudeAdapter.dispose()` 漏掉 `monitorCards` / `monitorTaskIdToToolUse` 的静默清理。
 - **正确实现**（`99531958`）：`claudeWire.stripAnsi` 使用 `/\u001b\[[0-9;]*m/g`；`OmpAdapter.dispose()` 调 `resetBackgroundLedger()` + `clearScanLens()`；`dshSubagentClaimCard` 返回 `ToolCardFrame | undefined` 并由 `host.emitToolOpen(frame)` 进账；`claudeWorkflows.clearMonitorsOnSessionEnd()` 在 `dispose()` 中调用。
 - **同类遗漏**（`9d523bff`）：codex `serverRequest/resolved` 全清后未恢复看门狗、dsh `waterfallCancelled` / `eventsReset` 未恢复看门狗、dsh 自发回合未清 `toolCards`、opencode 表单清零后未恢复看门狗；拆分后需逐项核对「暂停 / 恢复」「开卡 / 收卡」「登记 / 清账」的配对。
+- **同类遗漏**（`84b43233`）：`SessionManager` 拆出 `sessionPromptCoordinator.ts` 时，合并主分支时把 `prompt()` catch 块的 `session.dispatchAborted` 广播误缩限为仅 `ctrl.signal.aborted` 分支，导致启动期引擎异常时未送达消息漏撤库且前端未撤销 pending 气泡；修复为与主分支对齐（`!dispatched` 必撤库并广播 `dispatchAborted`，非 abort 错误继续重抛）；回归锚点 `SessionManager.messageStore.test.ts`。
 - **回归锚点/守卫**：`src/main/engine/claude/claudeWire.test.ts`、`src/main/engine/omp/OmpAdapter.subagent.test.ts`、`src/main/engine/dsh/dshSubagentRuntime.test.ts`、`src/main/engine/dsh/DshAdapter.subagent.test.ts`、`src/main/engine/claude/ClaudeAdapter.monitor.test.ts`；`engine-lifecycle-bypass-guard.mjs` 覆盖直接构造生命周期事件的旁路，但 `host.emit(builtFrame)` 型旁路仍需评审关注。
 - **相关模式**：BP-ENG-009（半迁移装配错位）。
