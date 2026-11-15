@@ -28,6 +28,8 @@ import {
   computeFamilyTimestamps,
   effectiveSessionRank,
   statusRank,
+  withDerivedFamilyNodes,
+  type DerivedFamilySignal,
   type SessionFamilyNode,
 } from '@shared/sessionFamily';
 import type { RaceSortSignal } from './RaceStatusPill';
@@ -115,9 +117,12 @@ export function sortSessions(
   universe: SessionSummary[] = list,
   raceSignals: ReadonlyMap<string, RaceSortSignal> = EMPTY_RACE_SIGNALS,
   bgRunning?: ReadonlySet<string>,
+  derivedSignals?: Readonly<Record<string, DerivedFamilySignal>>,
 ): SessionSummary[] {
   const arr = [...list];
-  const familyTimes = computeFamilyTimestamps(raceFamilyUniverse(universe, raceSignals));
+  const familyTimes = computeFamilyTimestamps(
+    withDerivedFamilyNodes(raceFamilyUniverse(universe, raceSignals), derivedSignals, '__xagent__'),
+  );
   const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
   const rankOf = (s: SessionSummary): number =>
     effectiveSessionRank(s.status, {

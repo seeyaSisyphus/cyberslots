@@ -269,4 +269,23 @@ describe('sessionTree 移动端树形编排算法', () => {
     expect(raceFamilyUniverse([host], new Map([['H', { hint: null, activeAt: 0 }]]))).toHaveLength(1);
     expect(raceFamilyUniverse([host], new Map())).toHaveLength(1);
   });
+
+  it('sortSessions 支持 derivedSignals 沿祖先冒泡并在 bgRunning 中置顶「进行中优先」', () => {
+    const root = makeSession('R', { updatedAt: 100 });
+    const host = makeSession('H', { parentId: 'R', updatedAt: 200 });
+    const peer = makeSession('P', { updatedAt: 5000 });
+    const list = [root, host, peer];
+
+    const byUpdated = sortSessions(list, 'updatedAt', {}, list, undefined, undefined, {
+      H: { activeAt: 9000 },
+    });
+    expect(byUpdated.map((s) => s.id)).toEqual(['H', 'R', 'P']);
+    expect(arrangeSessions(byUpdated, list).map((r) => r.session.id)).toEqual(['R', 'H', 'P']);
+    expect(root.updatedAt).toBe(100);
+
+    const byStatus = sortSessions(list, 'status', {}, list, undefined, new Set(['H']), {
+      H: { activeAt: 9000 },
+    });
+    expect(byStatus.map((s) => s.id)).toEqual(['R', 'H', 'P']);
+  });
 });

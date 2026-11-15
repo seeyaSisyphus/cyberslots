@@ -13,6 +13,7 @@ import type { EngineInfo, PendingApproval, RemoteEngineSettingsCatalog, RemotePr
 import { RpcError } from '../rpc/client';
 import { client, refreshAllOnNavigate } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
+import { mergeMobileXAgentSignals, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
 import { SessionCard } from '../components/SessionCard';
 import { SessionListRows, sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS } from '../components/SessionListRows';
@@ -288,6 +289,8 @@ export default function HomePage(): JSX.Element {
     [sessions, archivedSessions],
   );
   const dispatching = useRemoteStore((s) => s.dispatching);
+  const digests = useRemoteStore((s) => s.digests);
+  const xagentLiveSignals = useMobileXAgentStore((s) => s.parentSignals);
   const approvals = useRemoteStore((s) => s.approvals);
   const crons = useRemoteStore((s) => s.crons);
   const cronRuns = useRemoteStore((s) => s.cronRuns);
@@ -896,9 +899,13 @@ export default function HomePage(): JSX.Element {
   // 引擎后台任务仍存活/待接续的会话：回合已收尾但工作没结束，「进行中优先」
   // 必须与前台在跑同梯队（桌面看板 / 侧栏筛选同口径）。
   const bgRunning = useBackgroundRunningIds();
+  const xagentSignals = useMemo(
+    () => mergeMobileXAgentSignals(digests, xagentLiveSignals),
+    [digests, xagentLiveSignals],
+  );
   const visible = useMemo(
-    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning),
-    [sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning],
+    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning, xagentSignals),
+    [sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning, xagentSignals],
   );
   // 运行中的对话应该不受默认展示的对话数量限制：包含运行态、在途派发、后台活跃、赛马进行/待决策中
   const isSessionActive = useCallback(

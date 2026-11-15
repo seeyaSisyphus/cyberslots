@@ -3,6 +3,7 @@ import { GitBranch, Lock, MessageSquare, Pin, Play } from 'lucide-react';
 
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
+import { useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { resumeInterruptedSession } from '../store/interruptedTasks';
 import { BrandSpinner } from './BrandSpinner';
 import { StatusBadge } from './StatusBadge';
@@ -110,6 +111,7 @@ export function SessionCard({
   const locked = !!session.locked;
   const isOpen = activeSwipeId === session.id;
   const digest = useRemoteStore((s) => s.digests[session.id]);
+  const xagentActive = useMobileXAgentStore((s) => !!s.parentSignals[session.id]?.active);
   // 赛马寄生会话：宿主自身无回合（idle），但赛马在进行 → 与桌面侧栏 RowIndicator
   // 同口径，用轨道环/黄问号表达赛马状态（raceHint 仅在同名自身无状态时生效）。
   const races = useRemoteStore((s) => s.races);
@@ -131,7 +133,10 @@ export function SessionCard({
   // 自身 running/awaiting/error/starting 与投递在途由自身状态表达；赛马待决策优先
   // （raceAwaiting/error 在前），与桌面卡面顺序一致。
   const bgRunning =
-    !busy && !engineStarting && !raceAwaiting && isBackgroundRunning(session.status, digest?.bg, dispatching);
+    !busy &&
+    !engineStarting &&
+    !raceAwaiting &&
+    isBackgroundRunning(session.status, digest?.bg, dispatching, Boolean(digest?.bgActive || xagentActive));
   // 归档拦截口径与桌面一致（archiveBlockedRace）：赛马在进行即算在档（含等决策/定稿），
   // 与会话自身忙碌同等对待；引擎启动中同样不归档，但它是引擎态、不并入对话 busy；
   // locked 走独立分支，勿并入。
