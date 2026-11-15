@@ -13,10 +13,12 @@
  */
 
 import type { UnifiedMessage } from '@shared/types';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore } from './store/chatStore';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useWebSendGateStore } from './store/webSendGateStore';
+import { useXAgentStore } from './store/xagentStore';
 import {
   applyFilter,
   filterEmptyGroups,
@@ -75,14 +77,18 @@ export const orderedSessionIds = (): string[] => {
   const s = useChatStore.getState();
   const bgRunning = new Set<string>();
   for (const [id, ui] of Object.entries(s.ui)) {
-    const bg = ui.bgPending;
-    if (bg && bg.alive + bg.pending > 0) bgRunning.add(id);
+    if (hasActiveBackgroundWork(ui.bgPending, ui.backgroundTasks?.tasks)) bgRunning.add(id);
+  }
+  const xagentSignals = useXAgentStore.getState().parentSignals;
+  for (const [id, sig] of Object.entries(xagentSignals)) {
+    if (sig.active) bgRunning.add(id);
   }
   const signals: SidebarSortSignals = {
     sending: s.sending,
     dispatching: s.dispatching,
     raceIndex: indexRacesByHost(useRaceStore.getState().races),
     bgRunning,
+    derivedFamilySignals: xagentSignals,
   };
   const visible = applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions, bgRunning, signals);
   const groups = filterEmptyGroups(

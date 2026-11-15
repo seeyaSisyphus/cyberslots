@@ -19,8 +19,8 @@ export { pathBaseName, pathKey, sessionProjectKey };
  * （`toggleAllProjectsCollapse`）与组件层都要用它，放在两侧共同依赖的
  * 叶子模块才能既单一真源、又不产生 store → components 的反向依赖。
  */
-export function isSidebarMember(meta: Pick<SessionMeta, 'raceId' | 'sidechat'>): boolean {
-  return !meta.raceId && !meta.sidechat;
+export function isSidebarMember(meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>): boolean {
+  return !meta.raceId && !meta.sidechat && meta.derivedKind !== 'xagent';
 }
 
 /** 会话 slot 顺序的根目录列表（不去重排序，保持加入顺序）。 */

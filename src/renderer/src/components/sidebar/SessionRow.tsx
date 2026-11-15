@@ -25,12 +25,14 @@ import { Archive, Check, ChevronRight, CircleAlert, CircleHelp, GitBranch, Lock,
 
 import { timeAgo } from '@shared/format';
 import type { RaceGroup } from '@shared/race';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import type { SessionMeta } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useRaceStore } from '../../store/raceStore';
+import { useXAgentStore } from '../../store/xagentStore';
 import { useT } from '../../i18n';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
@@ -779,11 +781,13 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
   dispatching?: boolean;
 }): JSX.Element {
   const t = useT();
-  // 引擎后台任务计数快照（回合收尾后仍存活/待接续的后台任务）。
+  // 引擎后台任务计数快照与 XAgent 活跃状态（回合收尾后仍存活/待接续的后台任务）。
   const bgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
-  /** 后台任务仍在跑（回合已收尾、引擎侧工作没结束）。与总控台 `bgRunning`、手机端
-   *  `useBackgroundRunningIds` 同一判据（`alive + pending > 0`）。 */
-  const bgRunning = bgPending !== undefined && bgPending.alive + bgPending.pending > 0;
+  const bgTasks = useChatStore((s) => s.ui[meta.id]?.backgroundTasks?.tasks);
+  const xagentActive = useXAgentStore((s) => !!s.parentSignals[meta.id]?.active);
+  /** 后台任务仍在跑（回合已收尾、后台或 XAgent 工作没结束）。与总控台 `bgRunning`、
+   *  手机端 `useBackgroundRunningIds` 同一判据。 */
+  const bgRunning = hasActiveBackgroundWork(bgPending, bgTasks) || xagentActive;
   // 定宽 17px 居中插槽：与右侧悬浮归档按钮（13px 图标 + p-0.5 = 17px）中线绝对重合（x=8.5px），
   // 确保未读金点/被打断琥珀点与上下行的 loading 三星/报错叹号/归档按钮中线绝对贯通对齐。
   const slot = (node: JSX.Element): JSX.Element => (

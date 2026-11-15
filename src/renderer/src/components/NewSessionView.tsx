@@ -9,9 +9,10 @@ import { useEscClose } from '../hooks/useEscClose';
 import { isEditableTarget } from '../shortcuts';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
+import { useXAgentStore } from '../store/xagentStore';
 import { engineHintTooltip, enginePseudoWsKey, useLang, useT } from '../i18n';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import WorkspaceDialog from './WorkspaceDialog';
@@ -31,16 +32,19 @@ const WORKSPACES_MAX_HEIGHT = 252;
 function useProjects(): Array<{ cwd: string; name: string }> {
   const sessions = useChatStore((s) => s.sessions);
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
+  const xagentSignals = useXAgentStore((s) => s.parentSignals);
   return useMemo(() => {
     const wsIds = new Set(workspaces.map((w) => w.id));
     // 分组键与侧栏 groupSessions 同源：worktree 会话归源仓库主工作区根
     // （pathKey 归一化表示差），不另立「worktree 检出目录」小块；
     // 点该小块创建的是源仓库里的普通会话。项目排序时间用家族时间戳
     //（分支活动 = 项目最近使用），与侧栏项目组同口径。
-    const familyTimes = computeFamilyTimestamps(sessions);
+    const familyTimes = computeFamilyTimestamps(
+      withDerivedFamilyNodes(sessions, xagentSignals, '__xagent__'),
+    );
     const byKey = new Map<string, { cwd: string; latest: number }>();
     for (const s of sessions) {
-      if (s.raceId || s.sidechat) continue;
+      if (s.raceId || s.sidechat || s.derivedKind === 'xagent') continue;
       if (s.chatMode !== 'work') continue;
       if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
       const raw = sessionProjectKey(s);
@@ -53,7 +57,7 @@ function useProjects(): Array<{ cwd: string; name: string }> {
       .sort((a, b) => b.latest - a.latest)
       // 展示名走共享 pathBaseName：磁盘根 cwd（如 C:\）显示为 C:，不留空条目。
       .map((v) => ({ cwd: v.cwd, name: pathBaseName(v.cwd) }));
-  }, [sessions, workspaces]);
+  }, [sessions, workspaces, xagentSignals]);
 }
 
 export default function NewSessionView(): JSX.Element {

@@ -28,10 +28,11 @@ import {
 
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { timeAgoLong } from '@shared/format';
 import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
 import { useChatStore } from '../store/chatStore';
+import { useXAgentStore } from '../store/xagentStore';
 import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
@@ -130,6 +131,7 @@ export default function GlobalSearchDialog({
 }): JSX.Element | null {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
+  const xagentSignals = useXAgentStore((s) => s.parentSignals);
   const [query, setQuery] = useState('');
   // trim 后的搜索词：折叠态与游标归零都以此为变化边界，避免尾部空格误清状态
   const normalizedQuery = query.trim();
@@ -269,12 +271,14 @@ export default function GlobalSearchDialog({
   //（候选里已滤掉 sidechat/赛马角色，但它们作为不可见子孙仍参与冒泡，
   // 与侧栏/总控台同口径）；展示只取前 5 条普通会话。
   const recentSessions = useMemo(() => {
-    const candidates = sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat);
-    const familyTimes = computeFamilyTimestamps(sessions);
+    const candidates = sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat && s.derivedKind !== 'xagent');
+    const familyTimes = computeFamilyTimestamps(
+      withDerivedFamilyNodes(sessions, xagentSignals, '__xagent__'),
+    );
     return [...candidates]
       .sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt))
       .slice(0, 5);
-  }, [sessions]);
+  }, [sessions, xagentSignals]);
 
   // 按 sessionId 查「可折叠」：渲染头部与键盘 Enter 共用同一判定（纯函数单一真源）
   const foldableBySession = useMemo(() => {

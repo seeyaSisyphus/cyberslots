@@ -29,6 +29,8 @@ import {
   computeFamilyTimestamps,
   effectiveSessionRank,
   SESSION_STATUS_RANK,
+  withDerivedFamilyNodes,
+  type DerivedFamilySignal,
 } from '@shared/sessionFamily';
 import { isRaceActive, raceAwaitingDecision, type RaceGroup } from '@shared/race';
 import { baseName } from '@shared/format';
@@ -83,6 +85,8 @@ export interface SidebarSortSignals {
   raceIndex?: ReadonlyMap<string, RaceGroup[]>;
   /** 后台任务运行中会话 id 集（与 useBackgroundRunningIds / bgPending 同源）。 */
   bgRunning?: ReadonlySet<string>;
+  /** 派生/不可见子代理（如 XAgent）向宿主冒泡的排序信号（不改变真实 SessionMeta）。 */
+  derivedFamilySignals?: Readonly<Record<string, DerivedFamilySignal>>;
 }
 
 /** 计算单个会话在「进行中优先」下的有效梯队（数值越小越靠前）。
@@ -158,8 +162,10 @@ export function groupSessions(
 
   // Project 组常驻：会话全部归档（或被筛选器滤空）后项目不消失，空置显示。
   // cwd 集合与排序时间戳都从全量列表推导，谓词与上面的分组规则一致。
-  // 排序时间用家族时间戳（分支活动 = 项目最近使用）。
-  const familyTimes = computeFamilyTimestamps(allSessions);
+  // 排序时间用家族时间戳（分支活动 = 项目最近使用；含 XAgent 等派生信号）。
+  const familyTimes = computeFamilyTimestamps(
+    withDerivedFamilyNodes(allSessions, signals?.derivedFamilySignals, '__xagent__'),
+  );
   const latestByCwd = new Map<string, number>();
   // 「按创建时间」口径：项目不存在显式 createdAt，取组内成员最早创建时间作为
   // 项目诞生时刻（与工作区 workspace.createdAt 同语义：先出现的排前面）。
@@ -277,7 +283,9 @@ export function applyFilter(
   // 仅看待合流：有待合流提交（ahead>0）/未提交改动（dirty）/冲突解决中
   // （merging）的隔离会话；不在汇总表里（探测失败/非隔离）一律视为无待合流。
   if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0 || pending[s.id]!.dirty));
-  const familyTimes = computeFamilyTimestamps(allSessions);
+  const familyTimes = computeFamilyTimestamps(
+    withDerivedFamilyNodes(allSessions, signals?.derivedFamilySignals, '__xagent__'),
+  );
   if (f.sort === 'created') {
     return [...out].sort((a, b) => b.createdAt - a.createdAt);
   }
