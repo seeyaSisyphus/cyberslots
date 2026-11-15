@@ -28,6 +28,7 @@ export function createAntigravitySessionRecovery(deps: {
     findFailover: (slot, modelId) => pool().findFailover(slot, modelId),
     cancelProbe: (slot) => pool().cancelUsage(slot),
     markRestricted: (slot) => pool().markRestricted(slot),
+    activateSlot: (slot) => { pool().setActiveSlot(slot); },
     handover: (sessionId, slot, replayOriginal) => deps.handover(sessionId, slot, replayOriginal),
     announce: deps.announce,
     resume: deps.resume,
