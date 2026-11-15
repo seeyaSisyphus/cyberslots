@@ -86,6 +86,17 @@
   - **验证**：`npx vitest run` 定向 7 文件 **300 例全绿**（DSH 停止发撤销、codex interrupted 对照、主进程 60s 不再回显、渲染层停止后保留队列并可手动发送）；`npm run typecheck` 四配置及门禁链通过；按契约 417 未跑全量。待用户实测原场景。
   - **行为口诀**：**「停止先撤引导，撤销先于收尾；清标记留队列，超时不许假回显」**。
 
+- **手机端本机兜底队列「不确定结果」回插收口（2026-11-15，功能设计遗漏补齐，契约 564）**：
+  - **背景与痛点**：手机端断连/超时会把消息放进本机兜底队列（持久化，刷新不丢），补发前先与历史对账、桌面已接单就撤单 —— 但这套防重复设计只覆盖了**初次入队**（`sendDirect` / `sendGoal`），漏了**队列项派发失败回插**这条入口：`sendHead` 失败与 steer 空闲直发失败都直接 `enqueueTo(sessionId, item)` 回插原对象，nonce 与尝试时间没挂上，下轮 tick 当普通新项用**全新 nonce** 补发；桌面若首次其实已接单，服务端 nonce 去重不再命中，同一段文本被发两遍（两条用户气泡、模型收两遍）。回插又追加到队尾，本机段（`!synced`）派发顺序被改写；对账窗口上界只认 `createdAt`（首入队时间），长超时（附件体积可达 120s）补发后窗口过窄，落盘消息落在窗外仍判「未送达」；`retryAt` 不落盘，PWA 刷新/被杀后窗口回退。
+  - **判据**：属**功能设计遗漏补齐**——同一「不确定结果保 nonce → 先对账再补发」在 queue 交汇点上只规划了初次入队入口，漏了回插入口；非纯代码 bug。
+  - **实现**：
+    - ① 纯函数模块 `mobile/src/pages/localQueueReconcile.ts`：`isQueuedItemDelivered`（synced 项回溯 `createdAt - 60s`；带 nonce 项取 `[createdAt - 20s, (retryAt ?? createdAt) + 120s]`）、`nextRetryAfterFailure`（4009 只顺延一拍、不累加指数；不确定失败 5s 起指数退避封顶 120s；仍在退避窗口内返回 `null` 不重复记账）、`buildRequeuedItem`（-32000/undefined 补挂本次 nonce 并把 `createdAt` 锚到本次尝试；已有 nonce 保留首锚只前移 `retryAt`；确定性失败原样返回不打 nonce）、`findLocalHeadMove`（算 `moveQueued(from,to)` 把回插项归位本机段队首）。
+    - ② 回插收口（`mobile/src/pages/SessionPage.tsx`）：新增 `requeueAfterSendFailure(item, res, attemptAt)`，由 `sendHead` 失败分支与 steer 空闲直发失败分支共用；`attemptAt` 在发送前取 `Date.now()`，`resendGoal` 回传本次 nonce；`refetch` 内的对账循环改调 `isQueuedItemDelivered`；队首 tick 与 busy 翻转派发都先看退避表 `nextAt`。
+    - ③ 类型与持久化（`mobile/src/store/remoteStore.ts` / `remotePersist.ts`）：`QueuedMessage.retryAt?: number`（最近一次派发尝试时间）进队列持久化投影，未设置时不落冗余键。
+  - **关键文件**：`mobile/src/pages/localQueueReconcile.ts`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/store/remoteStore.ts`、`mobile/src/store/remotePersist.ts`、`mobile/src/pages/SessionPage.retry.test.tsx`、`mobile/src/store/remoteStore.persist.test.ts`。
+  - **验证**：定向 `npx vitest run mobile/src/pages/SessionPage.retry.test.tsx mobile/src/store/remoteStore.persist.test.ts` → **2 文件 / 13 例全绿**（新增 3 例：`sendHead` 遇超时后保留 nonce 与尝试时间、invalidate 对账即清且不二次重发；无外部刷新时下轮 tick 必须先对账撤单而不重发；4009 忙拒回插保持原队首顺位；`remoteStore.persist` 补 `retryAt` 往返与「未设置不落键」断言）；`npx tsc --noEmit -p mobile/tsconfig.json` 通过；按契约 417 **未跑全量**。**待用户实测**：手机端断网状态下发送一条消息（进本机队列）→ 恢复网络后队首应只补发一次且桌面只出现一条用户消息；在队列有后续本机项时让队首遇 4009，回插后队首仍是同一条。
+  - **行为口诀**：**「不确定先挂 nonce，回插必回本机队首；先对账再补发，窗口跟着尝试时间走」**。
+
 - **中断 / steer 时序栅栏与用户消息唯一落库点（2026-11-15，功能设计遗漏补齐 —— 回合栅栏 · 精确回合认领 · 双端 pending 隔离，契约 568）**：
   - **背景与痛点**：用户报障「执行时我中断或者 steer，我发的内容却显示成插到原对话中间了」。核对确认属**功能设计遗漏补齐**，两个独立缺口：
     - ① **中断 / 启动恢复窗口错位**：`cancel()` 后立刻续发（或引擎重启显示「✨ 启动中」期间发送），旧回合的残帧 / 回放通知 / 引擎自起回合会追越到新用户气泡下方 —— 根因是**旧回合的帧没有「已退场」判据**（`turn.ended` 之后到达的帧仍会被 fold 落库），且用户消息在**等待启动恢复完成之前就已落库**，新气泡与旧内容之间没有栅栏。
