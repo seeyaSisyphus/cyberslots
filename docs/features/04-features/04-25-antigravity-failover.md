@@ -2,6 +2,8 @@
 
 > **当前状态：已恢复（2026-11-09）**。当前实现默认关闭、需用户显式开启；只有硬额度错误与同槽 `/usage` 坐实后才按账号顺序串行切换，403/ToS 熔断整条链，候选成功交接后才提交 `activeSlot`。2026-11-10 补充：agy 把 `⚠ Individual quota reached…` 当普通正文 + `end_turn` 返回时，适配器也会识别为硬额度错误并进入同一恢复链。详见 [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md)。
 >
+> **2026-11-15 补充（选号通道感知 + 切号提速）**：切号链的**切号门槛不变**（仍须硬错误 + `/usage` 双证据坐实），但候选筛选与耗时优化 —— 候选槽按模型通道权限过滤（纯 Gemini 账号不再承接 Claude / Argon 模型）、按稀缺通道升序排序（先用普通号）、无效候选（无凭据 / 已退出 / 粘性 `auth-required` / 冷却期内）0 成本剪枝不再 spawn `/usage`，并新增 15s 源槽耗尽缓存与 30s 候选可用缓存（命中即 0 次 CLI spawn 直切）。详见 [04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-352-antigravity-account-fleet-and-channel-aware-failover.md) 与文末「2026-11-15」小节。
+>
 > **2026-11-13 补充（按宿主能力门控）**：非隔离平台（Windows/macOS，`agy` 槽 2–4 共享 OS 凭据）账号快照下发 `multiAccountSupported=false`，设置页隐藏「额度耗尽自动切号」开关，恢复链 `autoSwitchEnabled` 强制为 false，`findFailover` 跳过非隔离槽位（残留 `restrictedAt` 不误熔断）；Linux 行为不变。详见 [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) 的 2026-11-13 小节。
 >
 > **2026-11-13 补充（冷却终点与双向对账）**：通道冷却终点只取**已归零窗口**的 `resetsAt`，`/usage` 或冷启动额度缓存证明可用时立即撤销陈旧冷却。详见下文「2026-11-13：冷却终点只认归零窗口 + 双向对账」。
@@ -36,3 +38,39 @@
 **选号影响**：`findFailover` 的候选跳过条件（`cooldown > now`）因此只反映真实耗尽窗口，`/usage` 一确认可用即重新参与选号。
 
 **验证**：`src/main/engine/antigravity/antigravityQuota.test.ts`（5h 归零 + weekly 有余额取 5h、归零窗口缺 `reset_time` 不借 weekly、weekly 归零才取周重置）、`accountPool.test.ts`（只按 5h 写冷却、`/usage` 恢复后立即切回、冷启动缩回或清掉历史虚高）、`antigravityRecovery.test.ts` —— 定向 **3 文件 / 83 例全绿**；`npm run typecheck` / `npm run lint` 通过。按契约 417 **未跑全量**，**待用户实测**。
+
+## 2026-11-15：选号通道感知 + 切号提速
+
+**判据**：属**功能设计遗漏补齐**（选号维度缺失），非切号门槛放宽。账号池早已按 `thirdParty` / `gemini` / `argon` 三通道分桶，但「该账号能不能跑这个模型」从未参与候选筛选；候选遍历也只有「逐个真查 `/usage`」一条路。
+
+**实现（详见 [04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-352-antigravity-account-fleet-and-channel-aware-failover.md)）**：
+
+- **通道权限跳号**：`antigravityQuotaLacksChannel` 命中（已知额度桶完全不含目标模型通道）→ 该候选 0 成本跳过，不为其 mkdir 与 spawn `/usage`。
+- **稀缺通道保底**：同为目标通道时按 `antigravityQuotaExtraHigherChannels` 升序 —— 用 Gemini 时先消耗纯 Gemini 号，把 Claude / Argon 号留给它们能跑的模型。
+- **无效候选剪枝**：无本地凭据 / 已退出登录 / 粘性 `auth-required`（凭据 mtime 未刷新）/ 冷却期内 → 直接跳过。
+- **两级提速缓存**：源槽 15s 内已坐实耗尽 → 免重复探测；候选槽 30s 内已有 `ready` 快照且该通道余量 ≥5% → 0 次 CLI spawn 直接切换（余量不足 5% 时实时复检防误切）。
+- **并发与刷新**：`failoverInFlight` 单飞改为按「源槽 + 通道」分键复用（同源同通道并发共享一轮探测，不同通道串行排队）；`refreshAll` 改 4 路并发 worker 池，整体截止按槽位数自适应。
+
+**切号门槛不变**：仍须「硬错误 + `/usage` 坐实」双证据，`antigravityAutoSwitch` 仍默认关闭；本次只改**选谁**与**多久**，不改**何时切**。
+
+**验证**：定向 14 文件 / 187 例全绿（含「跳过未配置空槽与粘性 `auth-required` 槽，不触发额外 `/usage` 探测」「连续切号 3 → 4 → 2」）；按契约 417 **未跑全量**。**待用户实测**：见 4.352 第 6 节。
+
+## 2026-11-15：子代理（XAgent）切号与结果回传闭环
+
+**背景**：用户询问「agy 引擎子代理里面如果额度耗尽了可以自动切号，然后还能让主进程正确拿到执行过程和结果吗」，随后确认要求处理好。经排查，当使用跨引擎子代理机制（XAgent）派发 `engine: 'antigravity'` 任务时，若子代理或父会话在多账号自动切号恢复（`quotaExhausted` 触发 `handoverAntigravityAccount`）时发生重试或完成，存在跨模块时序与状态判据遗漏。
+
+**判据**：属**功能设计遗漏补齐**（多账号池切号恢复与跨引擎子代理生命周期/调度器交汇点未对齐）：
+1. **子代理切号重试错误残留**：子代理在原槽位触发 `quotaExhausted` 错误后自动切号重试并拉起新回合（`turn.started`），但 `ChildRunner.attachChildSubscriptions` 未清空 `run.lastError`，导致切换到新槽位成功执行后，主进程收到的结果仍携带着上一槽位的额度耗尽错误。
+2. **父会话交接瞬态误判关闭**：父会话若是 Antigravity 且在子代理执行期间同样触发切号恢复，其内部调用 `SessionManager.close(parentId)` 使父会话进入瞬态 `status === 'closed'`。`ReturnScheduler` 此前仅凭 `statusOf(parent) === 'closed'` 误判父会话已永久关闭（`parent_closed`），直接放弃回传或抛错；且 `SessionManager.bgTasksFor` 与 `injectHostEvent` 在 `closed` 状态下阻断了宿主子代理后台任务台账的读取与更新。
+3. **跨槽位子代理转录记录回溯缺失**：子代理过程文件读取（`antigravitySubagentTranscriptPath`）此前仅按当前活跃槽位查找（`preferredSlot`），子代理在切号前于历史槽位生成的转录文件（transcript）在切号后无法被主进程回溯读取。
+
+**实现**：
+- **子代理重试错误清零（`src/main/xagent/ChildRunner.ts`）**：在 `attachChildSubscriptions` 收到新回合的 `event.type === 'turn.started'` 时重置 `run.lastError = undefined`，隔绝前序槽位的历史错误污染。
+- **父会话交接感知与回传延迟冲刷（`src/main/xagent/ReturnScheduler.ts`）**：新增 `isParentHandovering` 与 `watchParentRecovery`；当父会话为 `'closed'` 但 `pendingAccountRecovery(parentId)` 存在时判定为 `'running'`（原因 `parent_busy`），延迟等待交接完成；待恢复 Promise 落定后，自动通过 `onParentTurnIdle` 唤醒延迟队列，将执行结果准确回传至已切换到新槽位的父会话。
+- **交接窗口宿主任务通道连贯（`src/main/engine/SessionManager.ts`）**：`bgTasksFor` 与 `injectHostEvent` 放行条件放宽为在 `this.agyRecovery.isHandovering(sessionId)` 为真期间仍允许访问和更新宿主派生的子代理后台任务视图，保持台账连贯，常规关闭仍严格清理。
+- **跨槽位子代理转录记录回溯（`src/main/engine/antigravity/antigravitySubagentTranscript.ts`）**：新增 `collectAntigravityTranscriptContexts`，优先检索当前槽位，未命中则自动扫描 `accounts/slot-<N>` 历史有效槽位目录（过滤软链接），实现切号前后子代理完整执行过程的一致回溯。
+- **后台命令追踪器抽离重构（`AntigravityAdapter.ts` / `antigravityBackgroundCommandTracker.ts`）**：按 BP-ENG-014 规范将 `AntigravityBackgroundCommandTracker` 从适配器本体无损迁出，使 `AntigravityAdapter.ts` 分支数由 406 降至 <= 400，满足架构预算门禁。
+
+**关键文件**：`src/main/xagent/ChildRunner.ts`、`src/main/xagent/ReturnScheduler.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/antigravity/antigravitySubagentTranscript.ts`、`src/main/engine/antigravity/AntigravityAdapter.ts`、`src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts`、`test/xagentAntigravityFailover.test.ts`。
+
+**验证**：定向 `npx vitest run`（12 文件 / **147 例全绿**，包含 `xagentAntigravityFailover.test.ts` 3 例、`XAgentService.test.ts` 10 例、`SessionManager.antigravity.test.ts` 7 例、`antigravitySubagentTranscript.test.ts` 8 例、`antigravityBackgroundCommandTracker.test.ts` 2 例、`AntigravityAdapter.test.ts` 52 例等）；`npm run typecheck` 四配置通过；`oxlint` 0 error；`xagent-boundary-guard` 与 `arch-budget-guard` 通过。按契约 417 **未跑全量**。**待用户实测**：配置多个 Antigravity 账号槽位，派发子代理并在子代理运行期间模拟/触发额度耗尽切号，观察最终回传结果无残留报错、过程抽屉完整可查。

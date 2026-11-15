@@ -39,7 +39,7 @@ import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } fr
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
 import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
 import { stripGatewaySegments, stripModelVariantSuffix } from '@shared/modelName';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, type SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { stripSelectionEnvelope } from '@shared/selectionChips';
@@ -53,7 +53,6 @@ import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEn
 import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { McpServer } from '@agentclientprotocol/sdk';
 import type { Continuable, EngineAdapter, SteerCancelResult } from './EngineAdapter';
 import { requestNativeContinue } from './nativeContinue';
 import { KimiKapAdapter } from './kimi/KimiKapAdapter';
@@ -66,9 +65,12 @@ import { applyMarkReadMetaPatch, type MarkReadOptions } from './session/markRead
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
+import { hasOpenToolCards as messagesHaveOpenToolCards, TurnOrdering } from './session/turnOrdering';
 import { sessionCatalogReadyFromFile, ShadowGitGuard } from './session/shadowGitGuard';
 import { maxTurnIdWithFallback, runUsageSeedOnStart } from './session/usageSeedStart';
-import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
+import { BackgroundTaskRegistry, isBackgroundTaskEvent, type BackgroundTaskEngineEvent } from './backgroundTaskRegistry';
+import { classifyHostEvent } from './session/hostEventFilter';
+import { persistAskUserAnswer } from './session/askUserPatch';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { recoverHistoricalChangeEvidence, trackToolUpsertAttribution } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
@@ -93,6 +95,7 @@ import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricingWithGate
 import { UsageLedger, usageRowFpVariants, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
 import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../usage/phantomCheckpointRows';
 import { UsageGroupBuckets } from '../usage/usageGrouping';
+import { rollupDerivedUsageCost, type DerivedUsageSnapshot } from '../usage/derivedCostRollup';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
@@ -116,9 +119,7 @@ import { createKimiRuntimeTap } from './runtimeWire/kimiTap';
 import { routeWireFrameBySession } from './runtimeWire/sessionRoute';
 import { createAntigravityAcpProcess } from './antigravity/AntigravityAcpProcess';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
-import type { HostMcpServerSpec } from './omp/hostToolsBridge';
 import { PiAdapter } from './pi/PiAdapter';
-import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './pi/piMcp';
 import { piSessionsDir } from './pi/resolvePi';
 import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
 import { reconcileAntigravityToolHistory } from './antigravity/antigravityAcp';
@@ -127,7 +128,19 @@ import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { DshAdapter } from './dsh/DshAdapter';
 import { QoderAdapter } from './qoder/QoderAdapter';
-import { claudeMergedMcpConfigPath, registryCodexArgsSafe } from './claude/claudeMcpConfig';
+import { registryCodexArgsSafe } from './claude/claudeMcpConfig';
+import {
+  adaptLegacyToolProvider,
+  collectBuiltinMcp,
+  logRegistryMcpDegraded,
+  mergeClaudeMcpConfigs,
+  notifyBuiltinMcpTurnEnded,
+  projectOmpHostMcpServers,
+  projectPiMcpServers,
+  releaseBuiltinMcpSession,
+  type BuiltinMcpProvider,
+} from './builtinMcp';
+import { PermissionRouter, type PermissionHandler } from './permissionRouter';
 import { engineEffortsFor as resolveEngineEffortsFor } from './engineEffortProviders';
 import type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows, repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
@@ -374,7 +387,9 @@ export interface EngineHandoverReceipt {
  * 内部概念。远程侧另走 toSessionSummary 白名单，天然不含它（见其注释）。
  */
 export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
-  return metas.map((m) => (metaNeedsBroadcastStrip(m) ? stripMetaForBroadcast(m) : m));
+  return metas
+    .filter((m) => m.derivedKind !== 'xagent')
+    .map((m) => (metaNeedsBroadcastStrip(m) ? stripMetaForBroadcast(m) : m));
 }
 
 
@@ -502,6 +517,22 @@ export class SessionManager {
   /** 逐会话旧代帧丢弃的 warn 水位（上次 warn 时刻 / 该窗口内累计条数）。 */
   private readonly adapterEpochWarnAt = new Map<string, number>();
   private readonly adapterEpochDropsSinceWarn = new Map<string, number>();
+  private readonly turnOrdering = new TurnOrdering({
+    turnOpen: (sessionId) => this.turnOpen.has(sessionId),
+    activeTurnId: (sessionId) => this.activeTurnIdForCancel(sessionId),
+    adapterEpoch: (sessionId) => this.sessions.get(sessionId)?.adapterEpoch ?? 0,
+    toolCallExists: (sessionId, toolCallId) =>
+      this.getMessages(sessionId).some((m) => m.kind === 'tool_call' && m.toolCallId === toolCallId),
+    hasOpenToolCards: (sessionId, turnId) => messagesHaveOpenToolCards(this.getMessages(sessionId), turnId),
+    forward: (sessionId, event) => this.forward(sessionId, event),
+    pendingConfirmableSteerIds: (sessionId) => this.steerEcho.pendingIds(sessionId),
+    cancelConfirmableSteer: (sessionId, messageId) => {
+      this.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'engine' });
+      this.cancelPendingSteerEcho(sessionId, messageId);
+    },
+    onCancelQuiescenceTimeout: (sessionId, turnId, epoch) => this.retireCancelQuiescenceAdapter(sessionId, turnId, epoch),
+    log: (level, message, data) => log[level]('session', message, data),
+  });
   /** 进程退出在途（disposeAll）：此后的适配器事件一律入口丢弃 —— 退出时已无
    *  「当前代」可比，dispose 终态不得触发通知/重试/落账。 */
   private shuttingDown = false;
@@ -646,13 +677,22 @@ export class SessionManager {
     if (!rec) return undefined;
     if (!rec.bgTasks) {
       // 已关闭的会话不再建台账：close() 已 dispose，迟到的引擎帧不得把 rail
-      // 复活。undo/重启路径会先把 status 改回 starting，故不影响重新开跑。
-      if (rec.meta.status === 'closed') return undefined;
+      // 复活。undo/重启路径会先把 status 改回 starting，antigravity 切号交接窗口也保留宿主账本。
+      if (rec.meta.status === 'closed' && !this.agyRecovery.isHandovering(sessionId)) return undefined;
       rec.bgTasks = new BackgroundTaskRegistry(sessionId, (snapshot) => {
         this.forward(sessionId, { type: 'background.tasks', snapshot });
       });
     }
     return rec.bgTasks;
+  }
+
+  private resetEngineBgTasks(s: LiveSession): void {
+    if (!s.bgTasks) return;
+    s.bgTasks.reset({ keepHost: true });
+    if (!s.bgTasks.hasHostTasks()) {
+      s.bgTasks.dispose();
+      s.bgTasks = undefined;
+    }
   }
 
   /** 远程摘要签名：驻留会话用 store rev（内存权威，快照有滞后）；未驻留用文件
@@ -783,6 +823,7 @@ export class SessionManager {
       this.dispatchingCount.has(sessionId) ||
       this.pendingDispatchAborts.has(sessionId) ||
       this.steerEcho.hasPending(sessionId) ||
+      this.turnOrdering.hasPendingSteer(sessionId) ||
       this.undoingSessions.has(sessionId) ||
       this.turnOpen.has(sessionId) ||
       this.worktreeOpsBusy.has(sessionId) ||
@@ -814,18 +855,17 @@ export class SessionManager {
   }
 
   /** 忙源派生的**会话事实公告**（fork / 切引擎共用，不走 toast）。
-   *  两件事必须如实披露：消息是复制时的快照并按崩溃重启语义收口；实际 fork 了
-   *  worktree 时，代码同样是复制时现状，消息与文件不是原子快照。文案只说「派生期间
-   *  有任务执行」，不声称派生完成时源会话仍在跑。 */
+   *  只披露内容截止时刻、未完成步骤的展示状态与后续进展去向，不暴露恢复机制。
+   *  文案只说切换时有任务执行，不声称派生完成时源会话仍在跑。 */
   private async appendBusyHandoverNote(branchSessionId: string, worktreeForked: boolean): Promise<void> {
     const text = worktreeForked
       ? L(
-          '源会话在派生期间有任务执行：分支保留复制时的消息内容，并按崩溃重启语义收口进行中状态；代码按复制时现状携带，可能包含进行中的改动，消息与文件不是原子快照；后续进展请查看源会话。',
-          'The source session had work running while this branch was derived: this branch keeps the messages as copied and settles in-progress states as a crash recovery would; code is carried as it was at copy time and may include in-flight edits, so messages and files are not an atomic snapshot. Follow the source session for further progress.',
+          '源会话在切换时有任务执行：分支保留切换时的消息记录和代码，未完成的步骤显示为已取消；后续进展请查看源会话。',
+          'The source session had work running during the switch. This branch keeps the messages and code from that moment; unfinished steps are shown as canceled. Follow the source session for further progress.',
         )
       : L(
-          '源会话在派生期间有任务执行：分支保留复制时的消息内容，并按崩溃重启语义收口进行中状态；后续进展请查看源会话。',
-          'The source session had work running while this branch was derived: this branch keeps the messages as copied and settles in-progress states as a crash recovery would. Follow the source session for further progress.',
+          '源会话在切换时有任务执行：分支保留切换时的消息记录，未完成的步骤显示为已取消；后续进展请查看源会话。',
+          'The source session had work running during the switch. This branch keeps the messages from that moment; unfinished steps are shown as canceled. Follow the source session for further progress.',
         );
     await this.appendSystemNote(branchSessionId, {
       kind: 'system',
@@ -907,15 +947,11 @@ export class SessionManager {
     rootDir: () => join(this.userDataDir, 'antigravity'),
     cliPath: () => this.settings.get().antigravityCliPath,
     meta: (sessionId) => this.sessions.get(sessionId)?.meta,
-    enabled: (meta) => meta.engine === 'antigravity' && this.settings.get().antigravityAutoSwitch === true && this.policyOf(meta).retryable && !meta.archived,
+    enabled: (meta) => meta.engine === 'antigravity' && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
     handover: (sessionId, slot, replayOriginal) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),
-    resume: async (sessionId, text, attachments, effort) => {
-      await this.prompt(sessionId, text, attachments, effort, undefined, 'auto', undefined, 'dispatch', true);
-    },
-    resumeGoal: async (sessionId, objective, attachments) => {
-      await this.setGoal(sessionId, objective, attachments);
-    },
+    resume: (id, text, atts, effort) => this.prompt(id, text, atts, effort, undefined, 'auto', undefined, 'dispatch', true).then(() => {}),
+    resumeGoal: (id, obj, atts) => this.setGoal(id, obj, atts),
   });
 
   constructor(
@@ -1002,7 +1038,7 @@ export class SessionManager {
 
   /** 生命周期策略唯一入口：按 raceId/sidechat 改变语义的判断一律经此，禁止内联散落。
    *  语义见 `@shared/sessionPolicy`；赛马业务（结果卡/家族写入/用量归并计算）不走这里。 */
-  private policyOf(meta: Pick<SessionMeta, 'raceId' | 'sidechat'>): SessionPolicy {
+  private policyOf(meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>): SessionPolicy {
     return sessionPolicyFor(meta);
   }
 
@@ -1142,28 +1178,91 @@ export class SessionManager {
     this.target = target;
   }
 
-  /** browser use 工具服务提供方（可选；flag 开时由 index.ts 注入）。 */
-  private browserTools: BrowserToolProvider | undefined;
-  /** computer use 工具服务提供方（可选；flag 开时由 index.ts 注入）。 */
-  private computerTools: ComputerToolProvider | undefined;
-  /** 工具服务层审批应答拦截器（requestId 前缀 `browser:`/`computer:` 路由，不进引擎）。 */
-  private permissionInterceptor: ((requestId: string, optionId?: string) => boolean) | undefined;
+  /** N 路内置 MCP 工具提供方（browser / computer / 未来通用 MCP 服务）；key 为 provider.id。 */
+  private readonly builtinMcpProviders = new Map<string, BuiltinMcpProvider>();
+  /** 前缀路由式审批应答器（browser: / computer: / 宿主转发前缀，不进引擎）。 */
+  private readonly permissionRouter = new PermissionRouter();
+  /** 遗留单槽审批应答拦截器（保持向后兼容，优先于前缀路由器或与其协同）。 */
+  private permissionInterceptor: PermissionHandler | undefined;
+  /** 注册通用内置 MCP 提供方（按 provider.id 去重），返回取消函数。 */
+  registerBuiltinMcpProvider(provider: BuiltinMcpProvider): () => void {
+    this.builtinMcpProviders.set(provider.id, provider);
+    return () => {
+      if (this.builtinMcpProviders.get(provider.id) === provider) this.builtinMcpProviders.delete(provider.id);
+    };
+  }
 
   setBrowserTools(provider: BrowserToolProvider | undefined): void {
-    this.browserTools = provider;
+    if (!provider) this.builtinMcpProviders.delete('browser');
+    else this.registerBuiltinMcpProvider(adaptLegacyToolProvider('browser', 'browser', provider, (ctx) => ctx.settings.browserUse.enabled));
   }
 
   setComputerTools(provider: ComputerToolProvider | undefined): void {
-    this.computerTools = provider;
+    if (!provider) this.builtinMcpProviders.delete('computer');
+    else this.registerBuiltinMcpProvider(adaptLegacyToolProvider('computer', 'computer', provider, (ctx) => ctx.settings.computerUse));
   }
 
   /** 按宿主会话查其发起的全部赛马的角色会话 id（sessionUsageCost 赛马归并用）。
    *  注入而非直接依赖 RaceManager —— 依赖方向是 RaceManager → SessionManager，
    *  反向直接引用会成环；index.ts 在两者都构造完成后装配。 */
   private raceRoleSessionsOf: (parentSessionId: string) => string[] = () => [];
+  private readonly derivedSessionResolvers = new Map<string, (parentSessionId: string) => string[]>();
+  private readonly derivedUsageResolvers = new Map<string, (parentSessionId: string) => DerivedUsageSnapshot[]>();
+  private readonly derivedActiveResolvers = new Map<string, (parentSessionId: string) => boolean>();
+  private readonly derivedFamilyResolvers = new Map<string, () => SessionFamilyNode[]>();
 
   setRaceRoleSessionsResolver(resolver: (parentSessionId: string) => string[]): void {
     this.raceRoleSessionsOf = resolver;
+  }
+
+  /** 注册派生子会话解析器（用量归并到宿主对话总账），返回取消函数。 */
+  registerDerivedSessionsResolver(
+    kind: string,
+    resolver: (parentSessionId: string) => string[],
+  ): () => void {
+    this.derivedSessionResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedSessionResolvers.get(kind) === resolver) this.derivedSessionResolvers.delete(kind);
+    };
+  }
+
+  /** 注册已删派生子会话的持久化用量快照提供者（子会话销毁后仍保留总账归并）。 */
+  registerDerivedUsageResolver(
+    kind: string,
+    resolver: (parentSessionId: string) => DerivedUsageSnapshot[],
+  ): () => void {
+    this.derivedUsageResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedUsageResolvers.get(kind) === resolver) this.derivedUsageResolvers.delete(kind);
+    };
+  }
+
+  /** 注册宿主在途派生任务判定器（归档前拦截在跑子代理）。 */
+  registerDerivedActiveResolver(kind: string, resolver: (parentSessionId: string) => boolean): () => void {
+    this.derivedActiveResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedActiveResolvers.get(kind) === resolver) this.derivedActiveResolvers.delete(kind);
+    };
+  }
+
+  /** 注册派生任务虚拟家族节点提供器（排序期冒泡，不改写宿主 updatedAt）。 */
+  registerDerivedFamilyResolver(kind: string, resolver: () => SessionFamilyNode[]): () => void {
+    this.derivedFamilyResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedFamilyResolvers.get(kind) === resolver) this.derivedFamilyResolvers.delete(kind);
+    };
+  }
+
+  /** 计算全量家族时间戳（真实会话 ∪ 派生虚拟节点，防遗漏已释放派生任务）。 */
+  derivedFamilyTimestamps(metas: readonly SessionMeta[]): Map<string, number> {
+    if (this.derivedFamilyResolvers.size === 0) return computeFamilyTimestamps([...metas]);
+    const nodes: SessionFamilyNode[] = [...metas];
+    for (const resolve of this.derivedFamilyResolvers.values()) nodes.push(...resolve());
+    return computeFamilyTimestamps(nodes);
+  }
+
+  registerPermissionHandler(prefix: string, handler: PermissionHandler): () => void {
+    return this.permissionRouter.register(prefix, handler);
   }
 
   /** 按 raceId 取赛马权威终局态（加载期收敛对齐赛马结果卡用）。
@@ -1215,7 +1314,7 @@ export class SessionManager {
     return rest.length ? rest : undefined;
   }
 
-  setPermissionInterceptor(fn: ((requestId: string, optionId?: string) => boolean) | undefined): void {
+  setPermissionInterceptor(fn: PermissionHandler | undefined): void {
     this.permissionInterceptor = fn;
   }
 
@@ -1224,7 +1323,7 @@ export class SessionManager {
    *  updatedAt 保持真实 —— 展示时间与排序解耦。 */
   list(): SessionMeta[] {
     const metas = [...this.sessions.values()].map((s) => s.meta);
-    const familyTimes = computeFamilyTimestamps(metas);
+    const familyTimes = this.derivedFamilyTimestamps(metas);
     return metas.sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt));
   }
 
@@ -1335,14 +1434,15 @@ export class SessionManager {
       // worktree 会话 = 映射后的隔离检出路径（源目录身份在 meta.worktree）。
       workspaceRoots: effectiveRoots,
       worktree: worktreeMeta,
+      derivedKind: req.raceId ? 'raceRole' : req.derivedKind,
       raceId: req.raceId,
-      // 赛马角色会话的宿主挂接：角色会话在数据上仍是独立会话（引擎/模型/
+      // 赛马/派生子会话的宿主挂接：在数据上仍是独立会话（引擎/模型/
       // 权限各自独立），但它是宿主对话的**家族成员** —— 宿主行的排序靠
       // 排序期家族时间戳冒泡带动（computeFamilyTimestamps，宇宙取全量会话）。
-      // 不写这一环，赛马跑得再久宿主对话的 updatedAt 也不动，按更新时间
-      // 排序时用户根本找不到自己刚发起的赛马（2026-09-25 用户实证）。
+      // 不写这一环，派生活动跑得再久宿主对话的 updatedAt 也不动，按更新时间
+      // 排序时用户根本找不到自己刚发起的对话（2026-09-25 用户实证）。
       // 注意：只挂 family 关系，绝不物理改写宿主 updatedAt（红线见契约 22）。
-      parentId: req.raceId ? req.parentSessionId : undefined,
+      parentId: req.raceId || req.derivedKind === 'xagent' ? req.parentSessionId : undefined,
       // 初始 contextSeed：多根工作区提示 +（仅无真 system 注入面的引擎）每引擎
       // 系统提示词降级前缀。claude/omp/codex 有真注入面（buildAdapter 里走
       // --append-system-prompt / developer_instructions），这里不重复塞。
@@ -1489,6 +1589,10 @@ export class SessionManager {
   private abortPendingDispatches(sessionId: string): boolean {
     const set = this.pendingDispatchAborts.get(sessionId);
     if (!set?.size) return false;
+    const owner = this.turnOrdering.dispatchOwnerFor(sessionId, this.sessions.get(sessionId)?.adapterEpoch ?? 0);
+    if (owner && [...set].some((ctrl) => this.pendingDispatchMeta.get(ctrl)?.userMessageId === owner.messageId)) {
+      this.turnOrdering.clearDispatchOwner(sessionId, owner.messageId);
+    }
     log.info('session', 'aborting pending dispatch(es)', {
       sessionId,
       count: set.size,
@@ -1951,44 +2055,34 @@ export class SessionManager {
       try {
         await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, userMsgExtras, dispatchState);
       } catch (err) {
-        // 投递期被用户中止 = 预期取消：不再把 rejection 抛给渲染层记 error。
-        if (ctrl.signal.aborted && !dispatched) {
-          // 引擎**必然没收到**这条消息（markDispatched 未执行 ⟹ adapter.prompt 未被
-          // 调用）。已落库的要回滚 —— 否则库里留下一条「发了没人理」的提问：气泡
-          // 是真的、undo 也能成功，但回合永远不会开始，且没有任何 turn.ended/错误
-          // 提示。回滚语义与 setGoal 失败回滚同款（见 setGoalInner 的 catch）。
-          let rolledBack = false;
-          if (persisted && userMessageId) {
-            try {
-              rolledBack = this.messageStore.remove(sessionId, userMessageId);
-            } catch (e) {
-              log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
-            }
+        this.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
+        if (dispatched) throw err;
+        // 未送达：撤库与 pending；显式中止按预期取消返回，其余错误继续上抛。
+        let rolledBack = false;
+        if (persisted && userMessageId) {
+          try {
+            rolledBack = this.messageStore.remove(sessionId, userMessageId);
+          } catch (e) {
+            log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
           }
-          log.info('session', 'prompt dispatch cancelled before reaching engine', {
-            sessionId,
-            userMessageId,
-            persisted,
-            rolledBack,
-            phase,
-            origin,
-          });
-          // 如实告知渲染层（乐观气泡的唯一收敛信号）：撤气泡 + 内容回填输入框。
-          // 不带 messageId 时（cron/race 等主进程来源，无渲染层乐观气泡）事件仍是
-          // 有效信号，渲染层按 id 找不到即幂等跳过。
-          this.forward(sessionId, {
-            type: 'session.dispatchAborted',
-            ...(userMessageId ? { messageId: userMessageId } : {}),
-            origin,
-            persisted,
-            phase,
-          });
-          // 如实回报调用方（程序化来源据此记账，不再假报成功；IPC 侧忽略返回值，
-          // 渲染层的收敛走上面的 session.dispatchAborted 事件）。
-          result = { delivered: false, reason: 'aborted', persisted, phase };
-        } else {
-          throw err;
         }
+        this.forward(sessionId, {
+          type: 'session.dispatchAborted',
+          ...(userMessageId ? { messageId: userMessageId } : {}),
+          origin,
+          persisted,
+          phase,
+        });
+        if (!ctrl.signal.aborted) throw err;
+        log.info('session', 'prompt dispatch cancelled before reaching engine', {
+          sessionId,
+          userMessageId,
+          persisted,
+          rolledBack,
+          phase,
+          origin,
+        });
+        result = { delivered: false, reason: 'aborted', persisted, phase };
       } finally {
         this.untrackPendingDispatchAbort(sessionId, ctrl);
         this.dispatchingEnd(sessionId);
@@ -2056,6 +2150,8 @@ export class SessionManager {
   ): Promise<void> {
     throwIfAborted(signal);
     const s = this.require(sessionId);
+    await this.abortable(signal, this.waitCancelQuiescence(sessionId));
+    throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin);
     this.agyRecovery.notePrompt(sessionId, { text, attachments, effort });
     /** 用户消息落库（幂等按 id）：引擎就绪（含信任闸）后、真正下发前。
@@ -2067,17 +2163,26 @@ export class SessionManager {
      *  缺省（主进程来源：cron/race/远程）无机器前缀，text 即显示文本。 */
     const displayText = userMsgExtras?.displayText ?? text;
     const appendUser = (): void => {
-      this.appendUserMessageFromPrompt(sessionId, {
-        userMessageId,
-        text: displayText,
-        attachments,
-        selections: userMsgExtras?.selections,
-        webDebugCard: userMsgExtras?.webDebugCard,
-        raceResult: userMsgExtras?.raceResult,
-      });
-      // 落库已发生（或该来源本就不带 id = 无需落库）：回报阶段，中止分支据此
-      // 决定是否回滚（不带 id 的来源没有可回滚的库记录，persisted 语义仍如实）。
-      if (userMessageId) dispatchState?.markPersisted();
+      if (userMessageId) {
+        this.turnOrdering.setDispatchOwner(sessionId, { messageId: userMessageId, origin, epoch: s.adapterEpoch ?? 0 });
+        // 先经权威 fold 生成末尾 put，再幂等补齐完整字段；先 append 会让 echo 空折。
+        this.forward(sessionId, {
+          type: 'user.echo',
+          turnId: -1,
+          text: displayText,
+          attachments,
+          messageId: userMessageId,
+        });
+        this.appendUserMessageFromPrompt(sessionId, {
+          userMessageId,
+          text: displayText,
+          attachments,
+          selections: userMsgExtras?.selections,
+          webDebugCard: userMsgExtras?.webDebugCard,
+          raceResult: userMsgExtras?.raceResult,
+        });
+        dispatchState?.markPersisted();
+      }
     };
     // 用户一发消息就算续跑：被打断标记即清，跨 slash/正常分支都走这里。
     if (s.meta.interrupted) {
@@ -2718,11 +2823,9 @@ export class SessionManager {
       // 种子**：此刻引擎侧白纸、本地却有完整历史，不补就是无声失忆（分割线还宣称
       // 「原生交接 N 轮」）。故放开为「无待注入种子时，分支会话同样补」。
       const pendingSeed = s.meta.contextSeed;
-      // 「分支会话」判据必须排除赛马角色会话：角色会话自 2026-09-25 起带
-      // parentId（宿主家族挂接，供排序期家族冒泡），但它**不是 fork 分支**
-      // —— 它的 contextSeed 是引擎初始化种子而非继承历史，不适用「分支已带
-      // 种子、再灌即双份」的豁免。漏排会让角色会话在种子未消费时丢掉补种。
-      const isForkBranch = (!!s.meta.parentId && !s.meta.raceId) || !!s.meta.chained;
+      // 「分支会话」判据必须排除宿主家族挂载的派生会话（赛马角色 / xagent 子会话）：
+      // 它们虽带 parentId，但**不是 fork 分支**，不适用「已带种子、再灌即双份」豁免。
+      const isForkBranch = (!!s.meta.parentId && !this.policyOf(s.meta).familyLinked) || !!s.meta.chained;
       // 同一会话的**两种表示**：omp 的 resume 主锚是会话文件路径，而原生交接
       // 落盘的是 codec 合成的引擎会话 id（适配器恢复后回报路径）。直接 !== 会把
       // **成功**的恢复误判成降级 —— 既弹假警报「未能恢复自己的会话记录」，又把
@@ -2934,8 +3037,35 @@ export class SessionManager {
   /** 推进事件世代（与 `retireAdapter` 配对；摘引用与 bump 分开是为了让 rehome
    *  的 dispose 窗口内旧终态仍可见）。 */
   private bumpAdapterEpoch(s: LiveSession): number {
+    this.turnOrdering.bumpEpoch(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
     return s.adapterEpoch;
+  }
+
+  private activeTurnIdForCancel(sessionId: string): number {
+    return this.inFlightTurn.get(sessionId)?.turnId ?? this.maxSessionTurnId.get(sessionId) ?? 0;
+  }
+
+  private waitCancelQuiescence(sessionId: string): Promise<void> {
+    return this.turnOrdering.waitCancelQuiescence(sessionId);
+  }
+
+  private armCancelQuiescence(s: LiveSession, turnId: number): void {
+    this.turnOrdering.armCancelQuiescence(s.meta.id, turnId);
+  }
+
+  private retireCancelQuiescenceAdapter(sessionId: string, turnId: number, epoch: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const adapter = this.retireAdapter(s);
+    this.onEngineEvent(sessionId, {
+      type: 'turn.ended',
+      turnId,
+      stopReason: 'cancelled',
+      userStopped: true,
+    }, epoch);
+    this.bumpAdapterEpoch(s);
+    void adapter?.dispose().catch(() => undefined);
   }
 
   /** 摘除当前适配器引用并**同步推进事件世代**：这是「旧代消亡」的唯一正确姿势。
@@ -3111,6 +3241,7 @@ export class SessionManager {
     if (this.dispatchingCount.has(id)) return false;
     if (this.pendingDispatchAborts.has(id)) return false;
     if (this.steerEcho.hasPending(id)) return false;
+    if (this.turnOrdering.hasPendingSteer(id)) return false;
     if (this.undoingSessions.has(id)) return false;
     if (this.turnOpen.has(id)) return false;
     if (this.goalStatus.get(id) && this.goalStatus.get(id) !== 'complete') return false;
@@ -3157,11 +3288,8 @@ export class SessionManager {
     // 后台卡也可能先 settle 而子代理仍在产帧）—— 故不能只靠 canSuspendAdapter 的
     // bgAlive/bgPending 守卫来间接保护它，必须在这里显式冲账。
     this.flushBackgroundUsage(s.meta.id, adapter);
-    // 台账随进程挂起失去产出者：先广播空快照（桌面 rail / 手机 runtime 缓存清幽灵
-    // 任务），再 dispose 定时器并丢引用；下次唤醒由新帧懒建。
-    s.bgTasks?.reset();
-    s.bgTasks?.dispose();
-    s.bgTasks = undefined;
+    // 台账随进程挂起失去引擎侧产出者：保留 host 归属任务、清空引擎任务；无 host 任务则丢引用。
+    this.resetEngineBgTasks(s);
     s.adapter = undefined;
     log.info('session', 'suspending engine adapter', {
       sessionId: s.meta.id,
@@ -3465,6 +3593,7 @@ export class SessionManager {
   async cancel(sessionId: string): Promise<CancelSessionResult> {
     log.info('session', 'turn cancel requested', { sessionId });
     const s = this.require(sessionId);
+    this.turnOrdering.clearDispatchOwner(sessionId);
     this.cancelTurnRetry(sessionId, 'user-cancel');
     if (s.meta.engine === 'antigravity') await this.agyRecovery.cancel(sessionId);
     let goalPauseFailed = false;
@@ -3507,15 +3636,15 @@ export class SessionManager {
       // background 收尾），都统一打 userStopped —— 渲染层队列扣留以此为据，
       // 手机端 RPC 中止（不进渲染层 stopRequested 账本）由此获得同语义。
       this.userStopPending.add(sessionId);
+      const cancelTurnId = activeTurn || this.turnOpen.has(sessionId) ? this.activeTurnIdForCancel(sessionId) : 0;
       await s.adapter?.cancel();
+      if (cancelTurnId > 0) this.armCancelQuiescence(s, cancelTurnId);
     } else {
       log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
     }
     // 停止按钮按下即收口工具执行指示：不等引擎 turn.ended 事件，避免底层
     // 工具调用悬挂时黄框一直呼吸。占用释放同回合语义（幂等）。
-    this.browserTools?.turnEnded?.(sessionId);
-    this.computerTools?.turnEnded?.(sessionId);
-    this.computerTools?.releaseOwnerForSession?.(sessionId);
+    notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), sessionId);
     return { goalPauseFailed: goalPauseFailed || undefined };
   }
 
@@ -3557,6 +3686,10 @@ export class SessionManager {
    *  供赛马等主进程编排方在回显/提示前预检，避免先回显后被 prompt 拒绝。 */
   automatedPromptBlockingStatus(sessionId: string): 'running' | 'awaiting' | null {
     return automatedPromptBlockingStatus(this.sessions.get(sessionId)?.meta.status);
+  }
+
+  pendingAccountRecovery(sessionId: string) {
+    return this.agyRecovery.pendingOutcome(sessionId);
   }
 
   /**
@@ -4750,7 +4883,7 @@ export class SessionManager {
       createdAt: Date.now(),
     };
     await this.saveMessages(id, [...history, divider]);
-    // 公告前复检：入口忙或派生期间忙都要如实披露；文案只说「派生期间有任务执行」，
+    // 公告前复检：入口忙或派生期间忙都要如实披露；文案只说「切换时有任务执行」，
     // 不声称此刻源会话仍在跑。
     if (sourceBusyAtEntry || this.handoverSourceBusy(sessionId)) {
       await this.appendBusyHandoverNote(id, !!forkedWorktree);
@@ -4960,6 +5093,23 @@ export class SessionManager {
       return;
     }
     this.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+  }
+
+  /** 把同工作区派生子会话（XAgent `'shared'`）的变更台账吸纳进宿主台账（子会话即将删除时保账用）。 */
+  absorbChanges(hostSessionId: string, sourceSessionId: string): void {
+    const host = this.sessions.get(hostSessionId);
+    const source = this.sessions.get(sourceSessionId);
+    if (!host || !source || !host.meta.cwd || !source.meta.cwd) return;
+    if (!isSameWorkspacePath(host.meta.cwd, source.meta.cwd)) {
+      log.warn('changes', 'derived session cwd differs from host; skip change absorbing', {
+        hostSessionId,
+        sourceSessionId,
+        hostCwd: host.meta.cwd,
+        sourceCwd: source.meta.cwd,
+      });
+      return;
+    }
+    this.changes.absorb(hostSessionId, sourceSessionId, host.meta.cwd);
   }
 
   /** 补齐历史赛马角色会话的宿主家族挂接（幂等；旧数据迁移用）。
@@ -5192,8 +5342,7 @@ export class SessionManager {
    *   · 无 `adapter.cancelSteer` → `'unsupported'`（能力面 steerCancel 的 unsupported 引擎）；
    *   · adapter 返回 `'cancelled'` → 清 SteerEchoTracker 待回显登记（不再补发
    *     user.echo）+ forward `steer.cancelled`（reason:'user'）+ 返回 `'cancelled'`；
-   *   · adapter 返回 `'consumed'` → **不清登记**（等 steer.confirmed / 60s 兜底），
-   *     返回 `'consumed'`；渲染层保持 steering 等确认事件移除，并提示「已进入当前回合」；
+   *   · `'consumed'`：不清登记，等真实确认或回合结束清账；渲染层保持引导中。
    *   · adapter 自行 emit `steer.cancelled`（reason:'engine'）→ 由 onEngineEvent
    *     清登记并 forward；若显式 cancelSteer 在途，则以先到的事件帧为准，
    *     本方法不再重复 forward（同一撤回只出一帧）。
@@ -5230,7 +5379,7 @@ export class SessionManager {
       this.cancelPendingSteerEcho(sessionId, messageId);
       if (!marker.forwarded) this.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'user' });
     }
-    // 'consumed'：保留待回显登记 —— 由 steer.confirmed 或 60s 兜底收口
+    // 'consumed'：保留待回显登记 —— 由真实 steer.confirmed 或回合结束清账收口
     // （契约要求不静默删除、不假装成功；渲染层据返回值提示「已进入当前回合」）。
     return result;
   }
@@ -5246,6 +5395,8 @@ export class SessionManager {
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.require(sessionId);
+    await this.abortable(signal, this.waitCancelQuiescence(sessionId));
+    throwIfAborted(signal);
     if (!s.adapter?.steer) return false;
     const confirmable = !!s.adapter.steerConfirmable && !!messageId;
     // 回显文本 = 用户气泡口径（渲染层给的显示文本；缺省退化为原样 —— 远程
@@ -5293,8 +5444,8 @@ export class SessionManager {
     if (!ok) return false;
     this.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
     if (!confirmable) {
-      // kimi 等无确认能力的引擎：接受即视为已注入，立即回显（原行为）。
-      this.forward(sessionId, { type: 'user.echo', turnId: 0, text: echoText, attachments: sendAttachments, messageId });
+      const activeTurnId = this.activeTurnIdForCancel(sessionId);
+      this.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, activeTurnId });
     }
     return true;
   }
@@ -5315,9 +5466,9 @@ export class SessionManager {
     this.steerEcho.cancel(sessionId, messageId);
   }
 
-  /** 确认/超时路径统一出口（审计与回显语义见 session/steerEchoTracker.ts）。 */
-  private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0, confirmed = false): void {
-    this.steerEcho.flush(sessionId, messageId, turnId, confirmed);
+  /** 真实 steer.confirmed 的回显出口。 */
+  private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0): void {
+    this.steerEcho.flush(sessionId, messageId, turnId);
   }
 
   private clearPendingSteerEcho(sessionId: string): void {
@@ -5372,6 +5523,7 @@ export class SessionManager {
     // 「Sent as goal」用户消息落库（引擎 goal 通道不产出用户消息；渲染层乐观气泡
     // 只是视图，磁盘权威在这里）。失败/投递期中止时回滚该条 —— 与渲染层撤回同语义。
     if (userMessageId) {
+      this.turnOrdering.setDispatchOwner(sessionId, { messageId: userMessageId, origin: 'user', epoch: s.adapterEpoch ?? 0 });
       this.appendUserMessageFromPrompt(sessionId, { userMessageId, text: objective, attachments, sentAsGoal: true });
     }
     try {
@@ -5402,6 +5554,7 @@ export class SessionManager {
     markDispatched();
     await s.adapter.setGoal(text);
     } catch (err) {
+      this.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
       // 落库已发生但投递失败：回滚该条用户消息（渲染层乐观气泡同语义撤回）。
       if (userMessageId) this.messageStore.remove(sessionId, userMessageId);
       throw err;
@@ -5777,9 +5930,7 @@ export class SessionManager {
       // 进程即将被停：未入账的后台用量先冲账，后台任务台账广播空快照后丢弃
       //（否则升级完成后 side rail 仍挂着已随旧进程消失的任务）。
       this.flushBackgroundUsage(s.meta.id, s.adapter);
-      s.bgTasks?.reset();
-      s.bgTasks?.dispose();
-      s.bgTasks = undefined;
+      this.resetEngineBgTasks(s);
       // 共享 server 引擎（opencode/kimi/dsh）：进程归 host 管，不是会话级 adapter。
       if (s.adapter) {
         const adapter = s.adapter;
@@ -5884,17 +6035,6 @@ export class SessionManager {
    *  `./opencode/subagentConfig`（纯函数，单测直接钉）。 */
   private opencodeSubagentConfig(): { content: string; key: string } | undefined {
     return buildOpencodeSubagentConfig(this.settings.get().subagentRoles?.opencode ?? []);
-  }
-
-  /** ACP 形态的 MCP server 规格 → host-tools 桥规格（两形状逐字同源：stdio =
-   *  name/command/args/env[{name,value}]，http/sse = name/url/headers[{name,value}]）。
-   *  `type:'acp'`（ACP 独有的第三种传输）→ undefined（调用方留痕跳过）。 */
-  private acpServerToHostSpec(server: McpServer): HostMcpServerSpec | undefined {
-    // 判别式在 ACP 联合里不对称：http/sse 带 `type`，stdio **不带**（故用 `in` 收窄）。
-    if ('type' in server && server.type === 'http') return { name: server.name, type: 'http', url: server.url, headers: server.headers };
-    if ('type' in server && server.type === 'sse') return { name: server.name, type: 'sse', url: server.url, headers: server.headers };
-    if ('command' in server) return { name: server.name, command: server.command, args: server.args, env: server.env };
-    return undefined;
   }
 
   /**
@@ -6050,40 +6190,17 @@ export class SessionManager {
   }
 
   answerPermission(sessionId: string, requestId: string, optionId?: string | string[], note?: string): void {
-    // 工具服务层（browser use）审批应答按 requestId 前缀路由，不进引擎通道。
-    //（数组只会来自引擎提问卡；拦截器恒单值 — 防御性取首项。）
-    if (this.permissionInterceptor?.(requestId, Array.isArray(optionId) ? optionId[0] : optionId)) return;
-    // 原文留档：`cleanNote` 只做空值判定（纯空白不算回答），**落库值用原文** ——
-    // 与移动端/桌面提交值、PiAdapter 的 `extension_ui_response.value` 同源，首尾
-    // 空白与 editor 多行正文不得被二次裁剪（回显、回灌模型读的都是这一份）。
-    const cleanNote = note?.trim();
-    if (cleanNote || optionId !== undefined) {
-      try {
-        // 走 messageStore.patch 按 id 原位更新 —— **不再** `getMessages → map →
-        // saveMessages` 读-改-写全量替换：那是「读快照 + 整包覆写」，窗口内并发
-        // 折叠（引擎事件在主进程同步 fold 落库）产出的新消息会被整包覆盖抹掉
-        //（2026-10-01 审核发现的竞态；patch 只动目标那一条，与并发 fold 安全共存）。
-        const ids = this.getMessages(sessionId)
-          .filter((m) => m.kind === 'ask_user' && m.requestId === requestId)
-          .map((m) => m.id);
-        for (const id of ids) {
-          this.messageStore.patch(sessionId, id, (m) =>
-            m.kind !== 'ask_user' || m.requestId !== requestId
-              ? m
-              : {
-                  ...m,
-                  answeredNote: cleanNote ? note : m.answeredNote,
-                  answeredOptionId:
-                    (Array.isArray(optionId) ? optionId[0] : optionId) ??
-                    (cleanNote ? (m.answeredOptionId && m.answeredOptionId !== '__cancelled__' ? m.answeredOptionId : '__note__') : '__cancelled__'),
-                  answeredOptionIds: Array.isArray(optionId) ? optionId : m.answeredOptionIds,
-                  resolvedAt: Date.now(),
-                },
-          );
-        }
-      } catch {
-        /* best effort */
-      }
+    const routedOption = Array.isArray(optionId) ? (optionId.length > 1 ? optionId : optionId[0]) : optionId;
+    const singleOption = Array.isArray(optionId) ? optionId[0] : optionId;
+    persistAskUserAnswer(
+      this.getMessages(sessionId),
+      (id, updater) => this.messageStore.patch(sessionId, id, updater),
+      requestId,
+      optionId,
+      note,
+    );
+    if (this.permissionRouter.dispatch(requestId, routedOption, note) || this.permissionInterceptor?.(requestId, singleOption)) {
+      return;
     }
     this.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
   }
@@ -6229,7 +6346,11 @@ export class SessionManager {
     // turn.ended 而永久悬挂（仅 race.cancel 可解）。渲染层入口已不显示该会话，
     // 这里防的是 RPC/新入口绕过。角色会话随其赛马收官自然结束，不需归档。
     if (archived && !this.policyOf(s.meta).archivable) {
-      throw new Error(L('赛马角色会话不可归档（随赛马收官自动结束）', 'Race role sessions cannot be archived (they end with the race)'));
+      throw new Error(
+        s.meta.derivedKind === 'xagent'
+          ? L('子代理派生会话不可归档（随任务结束自动销毁）', 'Derived subagent sessions cannot be archived')
+          : L('赛马角色会话不可归档（随赛马收官自动结束）', 'Race role sessions cannot be archived (they end with the race)'),
+      );
     }
     // 执行中/审批挂起中不可归档：`awaiting` 尤其关键 —— 它表示引擎正等用户
     // 应答，此刻归档不会停住引擎，随后删除会让等在 turn.ended 上的调用方
@@ -6244,6 +6365,9 @@ export class SessionManager {
     // 补上，防未来新入口绕过（经注入回调查，避免与 RaceManager 成环）。
     if (archived && this.raceActiveForHost(sessionId)) {
       throw new Error(L('名下赛马进行中，结束后才能归档', 'A race under this session is running — finish it before archiving'));
+    }
+    if (archived && [...this.derivedActiveResolvers.values()].some((fn) => fn(sessionId))) {
+      throw new Error(L('名下子代理运行中，结束后才能归档', 'Subagent tasks under this session are running — finish them before archiving'));
     }
     s.meta.archived = archived;
     s.meta.archivedAt = archived ? Date.now() : undefined;
@@ -6626,11 +6750,8 @@ export class SessionManager {
     // `s.adapter` 的版本会恒空转（等于没接），随后 dispose 带走整笔。
     this.flushBackgroundUsage(s.meta.id, adapter);
     this.checkpointInFlightUsage(s.meta.id, adapter);
-    // 台账随进程换代失去产出者：先广播空快照（桌面 rail / 手机 runtime 缓存清
-    // 幽灵任务），再 dispose 定时器并丢引用；旧进程的迟到帧不得复活 rail。
-    s.bgTasks?.reset();
-    s.bgTasks?.dispose();
-    s.bgTasks = undefined;
+    // 台账随进程换代失去引擎侧产出者：保留 host 任务、清空引擎任务；无 host 任务则丢引用。
+    this.resetEngineBgTasks(s);
     await adapter?.dispose().catch(() => undefined);
     if ((s.runtimeGen ?? 0) !== genAtStart) {
       log.info('session', 'engine rehome raced reset, skipping restart', {
@@ -6696,6 +6817,7 @@ export class SessionManager {
     // 中的半截状态，不能让它经 fold 拼回已截断消息（undo）或被赛马/定时任务当
     // 普通取消/成功结算。先登记「预期退役」：dispose 残留帧只 debug/计数，不刷 WARN。
     this.markRetiredEpoch(s);
+    this.turnOrdering.closeSession(sessionId);
     this.bumpAdapterEpoch(s);
     this.clearPendingSteerEcho(sessionId);
     this.rehomeTrimCache.delete(sessionId);
@@ -6729,13 +6851,13 @@ export class SessionManager {
     this.turnOpen.delete(sessionId);
     this.liveSnippets.delete(sessionId);
     this.turnText.delete(sessionId);
+    this.turnFallback.delete(sessionId);
     this.turnClock.forgetSession(sessionId);
     this.turnError.delete(sessionId);
     this.userStopPending.delete(sessionId);
-    // 工具服务层按会话回收：browser 关该会话标签页并清授权记忆，computer 释放
-    // write 独占；fire-and-forget（实现幂等且不 reject），delete() 经 close 覆盖。
-    void this.browserTools?.releaseSession?.(sessionId)?.catch(() => undefined);
-    void this.computerTools?.releaseSession?.(sessionId)?.catch(() => undefined);
+    const handovering = this.agyRecovery.isHandovering(sessionId);
+    // 工具服务层按会话回收：browser / computer / 其余 builtin provider 幂等释放。
+    releaseBuiltinMcpSession(this.builtinMcpProviders.values(), sessionId);
     // 该会话物化的 claude --mcp-config 已无引用，随会话清理（防长期堆积）。
     try {
       rmSync(join(app.getPath('userData'), 'claude-mcp', `claude-mcp-${sessionId}.json`), { force: true });
@@ -6743,13 +6865,14 @@ export class SessionManager {
       /* 忽略 */
     }
     s.meta.status = 'closed';
-    // 会话销毁：后台任务台账先**广播空快照**再丢弃（dispose 静默不 emit —— 不发
-    // reset 的话 close/undo 后桌面 `ui.backgroundTasks` 与手机 runtime 缓存会永久
-    // 保留幽灵任务，因为会话仍存活、消费端没有任何清账信号）。`bgTasksFor` 见
-    // closed 不再新建，迟到帧不得把 rail 复活。
-    s.bgTasks?.reset();
-    s.bgTasks?.dispose();
-    s.bgTasks = undefined;
+    // 会话销毁：换号交接时保留宿主后台任务（xagent），仅清引擎侧；真关闭才整表重置。
+    if (handovering) {
+      this.resetEngineBgTasks(s);
+    } else {
+      s.bgTasks?.reset();
+      s.bgTasks?.dispose();
+      s.bgTasks = undefined;
+    }
     // 引擎既已销毁，其后台任务计数也必须归零：adapter 被摘引用后不会再发
     // background.status，唯一的复位点是下次 spawn 的 reset 快照 —— 不归零则
     // 侧栏「后台运行中」徽标与队列放行判据（canDispatchQueuedNow 看 bgPending）
@@ -6778,8 +6901,10 @@ export class SessionManager {
     // 落地，剩下的 closing 闸门会在 prompt 的首次让出（await）后释放。
     // `detail:'destroyed'` 与引擎自报的 closed（server-stopped/engine-exited）区分：
     // 只有用户销毁才允许 cron/race 按「会话已关闭」立即收尾。
-    this.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
-    this.onSessionClosed?.(sessionId);
+    if (!handovering) {
+      this.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
+      this.onSessionClosed?.(sessionId);
+    }
     this.pruneSubagentApplyPending(sessionId);
     log.info('session', 'session closed', { sessionId, engine: s.meta.engine, engineWasRunning: hadAdapter });
     this.persistMetas();
@@ -6794,8 +6919,8 @@ export class SessionManager {
     // 此处类型化错误是防御兜底。
     const wt = deletedMeta.worktree;
     const wtLastRef = !!wt && ![...this.sessions.values()].some((x) => x.meta.id !== sessionId && sharesWorktree(x.meta.worktree, wt));
-    // sidechat 阅后即焚没有确认框链路：渲染层已带 worktreeForce，主进程同口径放行。
-    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat) {
+    // sidechat / xagent 派生会话阅后即焚，没有确认框链路：主进程同口径放行 worktree 清理。
+    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat && deletedMeta.derivedKind !== 'xagent') {
       const pre = await worktreeService.precheckDelete(wt);
       if (pre.dirty) {
         throw new WorktreeError('CONFIRM_REQUIRED', `${pre.entries.reduce((n, e) => n + e.dirtyFiles.length, 0)} dirty file(s)`);
@@ -8118,7 +8243,7 @@ export class SessionManager {
     const hits: SearchHit[] = [];
     const scope = req.sessionIds ? new Set(req.sessionIds) : undefined;
     const allMetas = [...this.sessions.values()].map((s) => s.meta);
-    const familyTimes = computeFamilyTimestamps(allMetas);
+    const familyTimes = this.derivedFamilyTimestamps(allMetas);
     const sorted = (scope ? allMetas.filter((meta) => scope.has(meta.id)) : allMetas).sort(
       (a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
     );
@@ -8478,67 +8603,21 @@ export class SessionManager {
     };
     const meta = this.sessions.get(sessionId)?.meta;
     if (!meta || this.policyOf(meta).usageRollupExcluded) return out;
-    const modelMap = new Map(
-      out.byModel.map((m) => [
-        m.model.toLowerCase(),
-        {
-          ...m,
-          priced: m.unpriced !== true,
-          hasUnpriced: m.unpriced === true,
-          costPartial: m.costPartial === true,
-        },
-      ]),
-    );
-    const seen = new Set<string>();
-    for (const roleId of this.raceRoleSessionsOf(sessionId)) {
-      if (!roleId || roleId === sessionId || seen.has(roleId)) continue;
-      seen.add(roleId);
-      const sub = this.ownUsageCost(roleId);
-      // 角色会话已删：其用量已沉淀删除台账（usageStats 仍计），此处不归并 ——
-      // 与 sessionUsageCost 一贯不含删除台账的口径保持一致。
-      if (!sub) continue;
-      out.race.sessions += 1;
-      out.race.calls += sub.rows.calls;
-      out.race.input += sub.rows.input;
-      out.race.output += sub.rows.output;
-      out.race.cached += sub.rows.cached;
-      out.race.genMs += sub.genMs;
-      out.race.rateMs = (out.race.rateMs ?? 0) + sub.rateMs;
-      out.race.rateOutput = (out.race.rateOutput ?? 0) + sub.rateOutput;
-      out.race.costUsd += sub.cost.costUsd;
-      out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
-      out.costUsd += sub.cost.costUsd;
-      out.costPartial = out.costPartial || sub.cost.costPartial;
-      for (const mb of sub.cost.byModel) {
-        const key = mb.model.toLowerCase();
-        const cur = modelMap.get(key) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0, priced: false, hasUnpriced: false, costPartial: false };
-        cur.costUsd += mb.costUsd;
-        cur.input += mb.input;
-        cur.output += mb.output;
-        cur.cached += mb.cached;
-        if (mb.unpriced === true) cur.hasUnpriced = true;
-        else cur.priced = true;
-        if (mb.costPartial === true) cur.costPartial = true;
-        modelMap.set(key, cur);
-      }
-    }
-    if (out.race.sessions > 0) {
-      // 与 ownUsageCost 同口径：未命中费率的模型也出行（费用 0），只按费用+token 排序。
-      out.byModel = [...modelMap.values()]
-        // 显式剥离内部态并重新构造：spread 残留会让「宿主无价 + 角色有价」的
-        // 同一行永远带着 `unpriced: true`（有钱的行显示成「—」）。反向
-        // 「宿主有价 + 角色无价」则必须补 `costPartial`（金额为下限，不能谎报确定值）。
-        .map(({ priced, hasUnpriced, costPartial, unpriced: _unpriced, ...m }) => {
-          const partial = costPartial || (priced && hasUnpriced);
-          return {
-            ...m,
-            ...(priced ? {} : { unpriced: true as const }),
-            ...(partial ? { costPartial: true as const } : {}),
-          };
-        })
-        .sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
-    }
-    return out;
+    const derivedSources: Array<{ id: string; isRace: boolean }> = [
+      ...this.raceRoleSessionsOf(sessionId).map((id) => ({ id, isRace: true })),
+      ...[...this.derivedSessionResolvers.entries()].flatMap(([kind, fn]) =>
+        fn(sessionId).map((id) => ({ id, isRace: kind === 'race' })),
+      ),
+    ];
+    const closedSnapshots = [...this.derivedUsageResolvers.values()].flatMap((fn) => fn(sessionId));
+    const cnyRate = this.settings.get().cnyRate;
+    const pricingTbl = pricingTable();
+    const usageGroupingEnabled = this.settings.get().usageGrouping?.enabled === true;
+    return rollupDerivedUsageCost(sessionId, out, derivedSources, closedSnapshots, {
+      ownUsageCost: (id) => this.ownUsageCost(id),
+      priceRow: (r) => SessionManager.priceRowSegments(r, cnyRate, pricingTbl),
+      usageGroupingEnabled,
+    });
   }
 
   /** 单会话自身消耗（不含赛马归并）：
@@ -9413,6 +9492,7 @@ export class SessionManager {
     // 退出闸门置位先于任何 dispose：各适配器 dispose 的终态/残留帧在 onEngineEvent
     // 入口直接丢弃（进程退出后已无「当前代」可比，绝不能触发通知/重试/落账）。
     this.shuttingDown = true;
+    this.turnOrdering.clearAll();
     await this.agyRecovery.dispose();
     if (this.idleAdapterSweep) {
       clearInterval(this.idleAdapterSweep);
@@ -9486,7 +9566,7 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- private
 
-  private async handoverAntigravityAccount(sessionId: string, slot: 1 | 2 | 3 | 4, replayOriginal: boolean): Promise<void> {
+  private async handoverAntigravityAccount(sessionId: string, slot: import('@shared/antigravity').AntigravityAccountSlotId, replayOriginal: boolean): Promise<void> {
     this.messageStore.flush(sessionId);
     await this.seedHistoryFor(sessionId, { replayOriginal });
     const s = this.require(sessionId);
@@ -9496,7 +9576,7 @@ export class SessionManager {
     s.meta.towerRetainFromEngineSessionId = undefined;
     await this.persistMetasNow();
     await this.close(sessionId);
-    antigravityAccountPool({ rootDir: join(this.userDataDir, 'antigravity'), cliPath: this.settings.get().antigravityCliPath }).setActiveSlot(slot);
+    this.agyRecovery.activateSlot(slot);
     this.forward(sessionId, { type: 'session.meta', patch: { antigravityAccountSlot: slot, engineSessionId: '', engineSessionCwd: '' } });
   }
 
@@ -9518,16 +9598,15 @@ export class SessionManager {
     // 拼进 contextSeed（buildInitialContextSeed），这里不重复。读当前 settings 而非
     // 建会快照 — 会话懒唤醒/重启时新设置自然生效。
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
-    // browser use 工具服务：flag + provider 双门（flag 关掉后新会话即不注册 MCP）。
-    const browserTools = settings.browserUse.enabled ? this.browserTools : undefined;
-    // computer use 工具服务：同双门；与 browser 独立/可同时开启，引擎侧并列注入。
-    const computerTools = settings.computerUse ? this.computerTools : undefined;
-    // ACP（kimi/omp）mcpServers：各 provider 输出并列 concat；全空保持
-    // undefined（等于注入前行为，适配器对 undefined/[] 语义可能不同）。
-    const acpMcpServers = [
-      ...(browserTools?.acpMcpServers(meta.id) ?? []),
-      ...(computerTools?.acpMcpServers(meta.id) ?? []),
-    ];
+    // N 路内置 MCP 工具提供方（browser / computer / agents 等，各自按 isEnabled 门控）。
+    const builtinMcp = collectBuiltinMcp(this.builtinMcpProviders.values(), {
+      sessionId: meta.id,
+      meta,
+      settings,
+      engine: meta.engine,
+    });
+    const acpMcpServers = builtinMcp.acpMcpServers;
+    const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
     // 统一扩展管理：MCP 注册表按引擎启用位投影（settings.mcpManager flag 关闭
     // 即回到注入前行为）；注册表源与内置 browser/computer 源在投影层 concat。
     const mcpEntries = settings.mcpManager ? settings.mcpServers : [];
@@ -9570,9 +9649,8 @@ export class SessionManager {
       // startRuntimeInner 的 catch 收尾成会话级 error，用户可见可自救。
       await this.kapHost.ensure();
       // KAP 通道无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
-      browserTools?.logDegraded('kimi');
-      computerTools?.logDegraded('kimi');
-      this.logRegistryDegraded('kimi', mcpEntries);
+      builtinMcp.logDegraded('kimi');
+      logRegistryMcpDegraded('kimi', mcpEntries);
       return new KimiKapAdapter(
         {
           ...kimiOpts,
@@ -9597,22 +9675,15 @@ export class SessionManager {
       // UI 与实际生效模型一致，且下发值等于 codex 自身默认，不改变行为。
       const configuredModelId = meta.modelId || codexCfg.model || '';
       const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === configuredModelId)?.inputModalities;
-      // codexConfigArgs 真实注入 browser/computer MCP → 会话 system prompt 注入
-      // 工具使用提示（-c developer_instructions=，AGENTS.md 独立通道不受影响）。
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-      });
-      // MCP 注入面（browser/computer/注册表）存在时追加 catalog 补丁：codex 0.146+
+      // MCP 注入面（内置 N 路 provider / 注册表）存在时追加 catalog 补丁：codex 0.146+
       // 默认 tool_search 延迟发现 MCP 工具，三方代理/模型链路不兼容；
       // supports_search_tool=false 让 core 改走 Direct 前置暴露（见 directExposureCatalog）。
       const mcpOverrideArgs = [
-        ...(browserTools?.codexConfigArgs(meta.id) ?? []),
-        ...(computerTools?.codexConfigArgs(meta.id) ?? []),
+        ...builtinMcp.codexConfigArgs,
         // MCP 注册表 codex 启用项（长度超限显式报错降级，见 registryCodexArgsSafe）。
         ...registryCodexArgsSafe(mcpEntries),
       ];
-      browserTools?.prewarm?.();
+      builtinMcp.prewarm();
       return new CodexAdapter(
         {
           ...(runtimeWire
@@ -9657,9 +9728,8 @@ export class SessionManager {
       // 共享单例 serve（按 x-opencode-directory 头路由多目录）；
       // 模型/凭据完全委托 opencode 自身配置。
       // opencode 为共享 server 进程：无 per-session MCP 注入面（全局配置只读
-      // 政策不改写）→ 浏览器/桌面工具对该引擎降级关闭。
-      browserTools?.logDegraded('opencode');
-      computerTools?.logDegraded('opencode');
+      // 政策不改写）→ 内置 MCP 工具对该引擎降级关闭。
+      builtinMcp.logDegraded('opencode');
       return new OpencodeAdapter(
         {
           cwd: meta.cwd,
@@ -9698,27 +9768,8 @@ export class SessionManager {
       // 用户仓库落文件）——两条都越过「不写用户领地」。故走**官方扩展 API**
       // `pi.registerMcpServer`（per-session、不保存），扩展文件由适配器生成并用
       // `--extension` 加载；**不注入任何审批扩展**（Pi 核心没有权限面）。
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-      });
-      const builtinMcp = [
-        ...(browserTools?.acpMcpServers(meta.id) ?? []),
-        ...(computerTools?.acpMcpServers(meta.id) ?? []),
-      ].flatMap((server) => {
-        const config = piMcpConfigFromAcp(server);
-        if (!config) {
-          // SSE / 畸形条目：逐条跳过并留痕（不猜传输，猜错 = 工具静默不可用）。
-          log.warn('extension.mcp', 'mcp server has unsupported transport for pi, skipped', {
-            sessionId: meta.id,
-            name: server.name,
-          });
-          return [];
-        }
-        return [{ name: server.name, config }];
-      });
-      const mcpServers = mergePiMcpServers(builtinMcp, piMcpServersFromRegistry(mcpEntries));
-      browserTools?.prewarm?.();
+      const mcpServers = projectPiMcpServers(meta.id, acpMcpServers, mcpEntries);
+      builtinMcp.prewarm();
       return new PiAdapter(
         {
           cwd: meta.cwd,
@@ -9756,26 +9807,8 @@ export class SessionManager {
       // browser/computer 的 acpMcpServers + 注册表 registryAcpServers）交给
       // 适配器，由它在进程内 listTools → `set_host_tools` 注册 →
       // `host_tool_call/update/result/cancel` 直连。
-      const hostMcpServers: HostMcpServerSpec[] = [
-        ...acpMcpServers,
-        ...registryAcpServers(mcpEntries, 'omp'),
-      ].flatMap((server) => {
-        const spec = this.acpServerToHostSpec(server);
-        if (!spec) {
-          // ACP 独有的 `type:'acp'` 传输（本程序不产）：**显式跳过并留痕**，
-          // 绝不猜成 http（猜错 = 桥静默连不上，用户以为 MCP 已挂）。
-          log.warn('extension.mcp', 'mcp server has unsupported transport for omp host tools, skipped', {
-            sessionId: meta.id,
-            name: server.name,
-          });
-        }
-        return spec ? [spec] : [];
-      });
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-      });
-      browserTools?.prewarm?.();
+      const hostMcpServers = projectOmpHostMcpServers(meta.id, acpMcpServers, mcpEntries);
+      builtinMcp.prewarm();
       // 运行期 wire 采集（默认关）：开启时包一层同形传输，协议/时序/错误语义不变。
       return new OmpAdapter(
         {
@@ -9810,8 +9843,7 @@ export class SessionManager {
     }
 
     if (meta.engine === 'dsh') {
-      browserTools?.logDegraded('dsh');
-      computerTools?.logDegraded('dsh');
+      builtinMcp.logDegraded('dsh');
       await this.dshHost.ensure({ cliPath: settings.dshCliPath, sourceDir: settings.dshSourceDir });
       return new DshAdapter({
         cwd: meta.cwd,
@@ -9833,8 +9865,7 @@ export class SessionManager {
       const account = pool.account(meta.antigravityAccountSlot);
       if (!account.credentialIsolated) throw new Error('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号');
       const antigravityMcpServers = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')];
-      const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
-      browserTools?.prewarm?.();
+      builtinMcp.prewarm();
       return new AntigravityAdapter({
         cwd: meta.cwd,
         modelId: meta.modelId,
@@ -9868,7 +9899,7 @@ export class SessionManager {
     }
     if (meta.engine === 'qoder') {
       const qoderMcpServers = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'qoder')];
-      browserTools?.prewarm?.();
+      builtinMcp.prewarm();
       return new QoderAdapter({
         cwd: meta.cwd,
         modelId: meta.modelId,
@@ -9888,9 +9919,8 @@ export class SessionManager {
       }, sink);
     }
     if (meta.engine === 'claude') {
-      const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
-      const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, mcpEntries);
-      browserTools?.prewarm?.();
+      const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, builtinMcp.active, mcpEntries);
+      builtinMcp.prewarm();
       return new ClaudeAdapter({
         // 运行期 wire 采集（默认关）：只加一个只读 tee，spawn 参数与生产同源。
         ...(runtimeWire
@@ -9930,47 +9960,16 @@ export class SessionManager {
    *  免适配器回读临时文件）；透传用户配置时 serverNames=undefined（内容未知）。 */
   private claudeMergedMcpConfigPath(
     sessionId: string,
-    browserTools: BrowserToolProvider | undefined,
-    computerTools: ComputerToolProvider | undefined,
+    providers: readonly BuiltinMcpProvider[],
     mcpEntries: McpServerEntry[],
   ): { path: string | undefined; serverNames: string[] | undefined } {
-    return claudeMergedMcpConfigPath({
+    return mergeClaudeMcpConfigs({
       sessionId,
-      browserTools,
-      computerTools,
+      providers,
       mcpEntries,
       legacyPath: this.settings.get().claudeMcpConfig || undefined,
       userDataDir: this.userDataDir,
     });
-  }
-
-  /** 注册表条目在无注入面通道（kimi-KAP）的降级记录 —— 与内置 provider 的
-   *  logDegraded 同一语义：降级不是报错，只留痕。 */
-  private logRegistryDegraded(engine: EngineId, entries: McpServerEntry[]): void {
-    const count = entries.filter((e) => e.engines.kimi).length;
-    if (count > 0) {
-      log.info('extension.mcp', 'engine MCP surface not wired on this channel, registry MCP servers degraded off', { engine, count });
-    }
-  }
-
-  /** 注入成功会话的一次性工具使用提示：仅 kimi ACP 使用（0.34.0 无 system
-   *  prompt 注入面 —— newSession 不读 system_prompt，profile 无配置通道），
-   *  走 contextSeed 拼接兜底；claude/omp/codex 改走 system prompt 注入
-   *  （mcpToolHints，见各自 buildAdapter 分支）。仅新会话（无消息历史）
-   *  追加；已有 seed（fork/undo 历史重放、多根工作区提示）用 \n\n 拼接不覆盖。
-   *  meta 变更由 startRuntimeInner 随后的 persistMetas 随车落盘。 */
-  private seedMcpToolHint(
-    meta: SessionMeta,
-    browserTools: BrowserToolProvider | undefined,
-    computerTools: ComputerToolProvider | undefined,
-  ): void {
-    const hint = mcpInjectedToolHint({
-      browser: !!browserTools,
-      computer: !!computerTools,
-    });
-    if (!hint) return;
-    if (this.getMessages(meta.id).length > 0) return;
-    meta.contextSeed = meta.contextSeed ? `${meta.contextSeed}\n\n${hint}` : hint;
   }
 
   /** 适配器局部回合号 → 会话全局回合号（同一适配器代内 base 恒定、局部号
@@ -10266,6 +10265,35 @@ export class SessionManager {
     }
   }
 
+  /** 宿主服务受控事件注入白名单口（不经 adapterEpoch/withSessionTurnId/turnOrdering）。
+   *  仅放行 tool.upsert / permission.request|resolved / background.task.*，关闭状态拒收。 */
+  injectHostEvent(sessionId: string, event: EngineEvent): boolean {
+    if (this.shuttingDown) return false;
+    const s = this.sessions.get(sessionId);
+    if (!s || (s.meta.status === 'closed' && !this.agyRecovery.isHandovering(sessionId))) return false;
+    const verdict = classifyHostEvent(
+      event,
+      (taskId) => this.backgroundTasksSnapshot(sessionId)?.tasks.some((t) => t.id === taskId && t.owner === 'host') === true,
+    );
+    if (verdict.kind === 'background') {
+      this.bgTasksFor(sessionId)?.applyEvent(event as BackgroundTaskEngineEvent);
+      return true;
+    }
+    if (verdict.kind === 'reject') {
+      if (verdict.unsupportedType) {
+        log.warn('session', 'injectHostEvent rejected unsupported event type', { sessionId, type: event.type });
+      }
+      return false;
+    }
+    this.maybeNotify(s.meta, event);
+    this.emitLocal(sessionId, event);
+    this.forward(sessionId, event);
+    if (!this.turnOpen.has(sessionId)) {
+      this.messageStore.flush(sessionId);
+    }
+    return true;
+  }
+
   private onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {
     // ★ 事件世代闸门（P0-1）。必须在**一切处理之前**（含 background.task 台账、
     // withSessionTurnId、monitor、fold、forward、notify）：旧代帧的产生者已经
@@ -10321,33 +10349,14 @@ export class SessionManager {
     // 台账帧不产消息、不落盘、不参与回合计时/通知，进 messageStore fold 只会
     // 让消息库收到一堆 default 分支的空转。settled 未找到任务时注册表静默忽略
     //（迟到帧不得复活已结算任务），这里同样不报错。
-    if (
-      event.type === 'background.task.upsert' ||
-      event.type === 'background.task.settled' ||
-      event.type === 'background.task.lost' ||
-      event.type === 'background.task.reset'
-    ) {
-      const registry = this.bgTasksFor(sessionId);
-      if (registry) {
-        if (event.type === 'background.task.upsert') {
-          registry.upsert(event.task);
-        } else if (event.type === 'background.task.settled') {
-          registry.settle(event.taskId, {
-            status: event.status,
-            exitCode: event.exitCode,
-            error: event.error,
-            timedOut: event.timedOut,
-            endedAt: event.endedAt,
-          });
-        } else if (event.type === 'background.task.lost') {
-          registry.markLost(event.reason);
-        } else {
-          registry.reset();
-        }
-      }
+    if (isBackgroundTaskEvent(event)) {
+      this.bgTasksFor(sessionId)?.applyEvent(event);
       return;
     }
     event = this.withSessionTurnId(sessionId, event);
+    const retired = this.turnOrdering.dropRetiredEvent(sessionId, event);
+    if (retired?.action === 'drop') return;
+    this.turnOrdering.beforeEngineEvent(sessionId, event);
     this.turnInvariants.observe(sessionId, this.sessions.get(sessionId)?.meta.engine, event);
     this.agyRecovery.observe(sessionId, event);
     // t/s 分母：先按事件流计算 LLM 实际输出耗时，再让 turn.ended 带下去。
@@ -10685,12 +10694,8 @@ export class SessionManager {
             .then(() => this.changes.scanTurnEnd(s.meta.id, s.meta.cwd))
             .catch((err) => log.warn('session', 'turn-end change scan failed', { sessionId: s.meta.id }, err)),
         );
-        // 桌面控制 write 占用随回合结束释放：防干扰穿透不跨回合悬挂（TTL/审批暂停语义不变）。
-        this.computerTools?.releaseOwnerForSession?.(s.meta.id);
-        // 边缘光账本同回合收口：即使某个工具 promise 已悬挂，停止后黄色呼吸
-        // 效果也必须立刻熄灭（僵尸执行晚到的 finally 由 generation 作废）。
-        this.browserTools?.turnEnded?.(s.meta.id);
-        this.computerTools?.turnEnded?.(s.meta.id);
+        // 内置工具提供方按回合收尾：释放 write 独占、清理光晕/悬挂工具计时。
+        notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), s.meta.id);
       } else if (event.type === 'turn.started') {
         this.turnError.delete(sessionId);
         // **回合开启即置忙**：`session.status` 不是每个引擎都发（opencode v2 的
@@ -10786,8 +10791,8 @@ export class SessionManager {
       } else if (event.type === 'steer.confirmed') {
         // 引擎确认已真正消费该 steer：此刻补发 user.echo（turnId 已映射为
         // 会话全局号），确认事件本身不转发渲染层。
-        // `confirmed = true`：这是真确认，不走超时兜底的审计。
-        this.flushPendingSteerEcho(sessionId, event.messageId, event.turnId, true);
+        // 只有真实确认才能触发 user.echo；超时与中止均不得伪造。
+        this.flushPendingSteerEcho(sessionId, event.messageId, event.turnId);
         return;
       } else if (event.type === 'steer.cancelled') {
         // 引擎自行撤销（claude 的 command_lifecycle cancelled/discarded/refused、
@@ -10887,6 +10892,7 @@ export class SessionManager {
     this.trackTurnText(sessionId, event);
     this.emitLocal(sessionId, event);
     this.forward(sessionId, event);
+    if (event.type === 'turn.ended') this.turnOrdering.retireTurn(sessionId, event.turnId);
   }
 
   /** Goal 完成通知（聚焦与否都入中心；OS toast 由中心判失焦）— 调用方已判过「曾活跃」。 */
@@ -10973,19 +10979,24 @@ export class SessionManager {
    *  （用户中止盖章优先，其次 stopReason 黑名单口径——与旧渲染层公式同口径，
    *  stopRequested 渲染层账本对应主进程 cancel() 的 userStopped 盖章）。 */
   private foldCtxFor(sessionId: string, event: EngineEvent): FoldCtx {
-    const meta = this.sessions.get(sessionId)?.meta;
+    const live = this.sessions.get(sessionId);
+    const meta = live?.meta;
     const planModeBefore =
       event.type === 'modes.update' ? this.foldPrevPlanMode.get(sessionId) : undefined;
     if (event.type === 'modes.update') this.foldPrevPlanMode.delete(sessionId);
-    return buildFoldCtx({
-      event,
-      engine: meta?.engine,
-      modelId: meta?.modelId,
-      agentPreset: meta?.agentPreset,
-      planMode: meta?.planMode,
-      planModeBefore,
-      lang: this.settings.get().language === 'en' ? 'en' : 'zh',
-    });
+    const owner = event.type === 'turn.started' ? this.turnOrdering.dispatchOwnerFor(sessionId, live?.adapterEpoch ?? 0) : undefined;
+    return {
+      ...buildFoldCtx({
+        event,
+        engine: meta?.engine,
+        modelId: meta?.modelId,
+        agentPreset: meta?.agentPreset,
+        planMode: meta?.planMode,
+        planModeBefore,
+        lang: this.settings.get().language === 'en' ? 'en' : 'zh',
+      }),
+      ...(owner ? { dispatchOwner: owner } : {}),
+    };
   }
 
   /** 显式撤回在途时的 `steer.cancelled` 跟踪键。 */
@@ -11024,6 +11035,14 @@ export class SessionManager {
       } catch (err) {
         log.error('session', 'message fold failed', { sessionId, type: event.type }, err);
       }
+    }
+    if (event.type === 'turn.started') {
+      const ownership = this.turnOrdering.completeTurnStart(sessionId, event, ops, !!this.sessions.get(sessionId)?.starting);
+      log.info('session', 'turn started ownership resolved', {
+        sessionId,
+        turnId: event.turnId,
+        ...ownership,
+      });
     }
     const envelope: EngineEventEnvelope = { sessionId, event, ts: Date.now(), ...(ops?.length ? { ops } : {}) };
     this.batchQueue.push(envelope);

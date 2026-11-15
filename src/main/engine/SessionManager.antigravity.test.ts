@@ -175,7 +175,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
     };
     (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, { meta: fakeMeta(id), adapter, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     await manager.prompt(id, 'original task', undefined, undefined, 'user-1');
-    const handover = manager as unknown as { handoverAntigravityAccount: (sessionId: string, slot: 1 | 2 | 3 | 4, replayOriginal: boolean) => Promise<void> };
+    const handover = manager as unknown as { handoverAntigravityAccount: (sessionId: string, slot: number, replayOriginal: boolean) => Promise<void> };
     await handover.handoverAntigravityAccount(id, 2, false);
     const firstSeed = manager.list().find((item) => item.id === id)?.contextSeed ?? '';
     expect(firstSeed).toContain('original task');
@@ -267,5 +267,155 @@ describe('SessionManager · Antigravity 账号交接', () => {
     const store = (manager as unknown as { messageStore: { evict: (sessionId: string) => Promise<void> } }).messageStore;
     await store.evict(id);
     expect(manager.getMessages(id)).toEqual(out);
+  });
+
+  it('支持动态新增账号槽位（slot 5）绑定隔离 HOME 与会话交接', async () => {
+    const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
+    pool.addSlot();
+    const slot5CredDir = join(state.dir, 'antigravity', 'accounts', 'slot-5', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(slot5CredDir, { recursive: true });
+    writeFileSync(join(slot5CredDir, 'antigravity-oauth-token'), JSON.stringify({ access_token: 'FAKE_TOKEN_SLOT5' }));
+    pool.setActiveSlot(5);
+    manager = managerWithSettings();
+    const meta = fakeMeta('s-slot5');
+    const adapter = await (manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }).buildAdapter(meta);
+    expect(meta.antigravityAccountSlot).toBe(5);
+    const opts = (adapter as unknown as { opts: AntigravityAdapterOptions }).opts;
+    expect(opts.env?.HOME).toBe(join(state.dir, 'antigravity', 'accounts', 'slot-5', 'home'));
+    await adapter.dispose();
+  });
+
+  it('handover 期间 close 不触发 onSessionClosed、保留宿主任务，并允许在 closed 交接窗口 injectHostEvent', async () => {
+    manager = managerWithSettings();
+    const id = 's-handover-host';
+    const closedEvents: string[] = [];
+    const emitted: EngineEvent[] = [];
+    manager.onSessionClosed = (sid) => closedEvents.push(sid);
+    manager.subscribe(id, (ev) => {
+      emitted.push(ev);
+    });
+
+    let injectDuringClosedHandover: boolean | undefined;
+    let statusDuringClosedHandover: string | undefined;
+    const origClose = manager.close.bind(manager);
+    vi.spyOn(manager, 'close').mockImplementation(async (sid: string) => {
+      await origClose(sid);
+      if (sid === id && injectDuringClosedHandover === undefined) {
+        statusDuringClosedHandover = manager!.metaOf(id)?.status;
+        // handover 调用 close(id) 完成后 status 已是 'closed'，但 isHandovering 为 true；此时仍应允许注入宿主任务进度。
+        injectDuringClosedHandover = manager!.injectHostEvent(id, {
+          type: 'background.task.upsert',
+          task: {
+            id: 'xagent:task-1',
+            engine: 'antigravity',
+            kind: 'subagent',
+            status: 'running',
+            title: 'child worker (during handover)',
+            startedAt: 1,
+            updatedAt: 2,
+            cancellable: false,
+            tracking: 'live',
+            source: 'derived',
+          },
+        });
+      }
+    });
+    const emitToSession = (ev: EngineEvent) => {
+      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+    };
+    const first: EngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'conv-1' }; },
+      async prompt() {
+        emitToSession({ type: 'turn.started', turnId: 1 });
+        emitToSession({ type: 'error', source: 'provider', message: 'Quota exhausted', code: 'quota-exhausted', quotaExhausted: true });
+        emitToSession({ type: 'turn.ended', turnId: 1, stopReason: 'error', durationMs: 5 });
+        emitToSession({ type: 'session.status', status: 'error', detail: 'Quota exhausted' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    const second: EngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'conv-2' }; },
+      async prompt() {
+        emitToSession({ type: 'turn.started', turnId: 1 });
+        emitToSession({ type: 'text.delta', turnId: 1, text: 'resumed on slot 2' });
+        emitToSession({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+        emitToSession({ type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+      meta: fakeMeta(id), adapter: first, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+    vi.spyOn(manager as unknown as { buildAdapter: () => Promise<EngineAdapter> }, 'buildAdapter').mockResolvedValue(second);
+
+    // 预埋一条宿主 xagent 任务和一条引擎后台命令
+    expect(
+      manager.injectHostEvent(id, {
+        type: 'background.task.upsert',
+        task: {
+          id: 'xagent:task-1',
+          engine: 'antigravity',
+          kind: 'subagent',
+          status: 'running',
+          title: 'child worker',
+          startedAt: 1,
+          updatedAt: 1,
+          cancellable: false,
+          tracking: 'live',
+          source: 'derived',
+        },
+      }),
+    ).toBe(true);
+    emitToSession({
+      type: 'background.task.upsert',
+      task: {
+        id: 'engine:cmd-1',
+        engine: 'antigravity',
+        kind: 'shell',
+        status: 'running',
+        title: 'sleep 10',
+        startedAt: 1,
+        updatedAt: 1,
+        cancellable: true,
+        tracking: 'live',
+        source: 'engine',
+      },
+    });
+    await manager.prompt(id, 'do work');
+    const pendingRecovery = manager.pendingAccountRecovery(id);
+    if (pendingRecovery) await pendingRecovery;
+
+    // handover 期间未误关子代理通道，宿主任务完整保留而引擎命令已随进程重置
+    expect(statusDuringClosedHandover).toBe('closed');
+    expect(injectDuringClosedHandover).toBe(true);
+    expect(closedEvents).toEqual([]);
+    expect(emitted.some((e) => e.type === 'session.status' && e.status === 'closed')).toBe(false);
+    expect(manager.backgroundTasksSnapshot(id)?.tasks.map((t) => ({ id: t.id, title: t.title }))).toEqual([
+      { id: 'xagent:task-1', title: 'child worker (during handover)' },
+    ]);
+
+    // 显式关闭会话（非 handover）：必须触发 onSessionClosed，清台账并拒绝后续 injectHostEvent
+    await manager.close(id);
+    expect(closedEvents).toEqual([id]);
+    expect(manager.backgroundTasksSnapshot(id)?.tasks ?? []).toEqual([]);
+    expect(
+      manager.injectHostEvent(id, {
+        type: 'background.task.upsert',
+        task: {
+          id: 'xagent:late',
+          engine: 'antigravity',
+          kind: 'subagent',
+          status: 'running',
+          title: 'late',
+          startedAt: 2,
+          updatedAt: 2,
+          cancellable: false,
+          tracking: 'live',
+          source: 'derived',
+        },
+      }),
+    ).toBe(false);
   });
 });
