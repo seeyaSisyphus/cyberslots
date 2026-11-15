@@ -97,11 +97,18 @@ export function rollupDerivedUsageCost(
     usageGroupingEnabled: boolean;
   },
 ): SessionUsageCost {
+  // 逐字段显式搬运，**严禁** `...m` 整体展开：宿主行自带的 `unpriced` 会被带进累加项，
+  // 最后一步只按「priced 位」决定是否补 `unpriced`，于是「宿主无价 + 角色有价」这一格
+  // 会残留 `unpriced: true`，界面上金额已有值却仍标「—」（2026-11-15 用例实证）。
   const modelMap = new Map<string, ModelAccumEntry>(
     out.byModel.map((m) => [
       m.model.toLowerCase(),
       {
-        ...m,
+        model: m.model,
+        costUsd: m.costUsd,
+        input: m.input,
+        output: m.output,
+        cached: m.cached,
         priced: m.unpriced !== true,
         hasUnpriced: m.unpriced === true,
         costPartial: m.costPartial === true,
