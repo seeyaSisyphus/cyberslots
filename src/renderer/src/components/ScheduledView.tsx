@@ -27,6 +27,7 @@ import { CronBuilder } from './cron/CronBuilder';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
+import { CronBoundTargetsTree } from './cron/CronSessionTreeRows';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
@@ -41,6 +42,8 @@ import OverlaySurface from './OverlaySurface';
 function taskTargetIds(task: CronTask): string[] {
   return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
 }
+
+const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
 const EMPTY: CronTask = {
   id: '',
@@ -560,7 +563,7 @@ function TaskForm({
 }): JSX.Element {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  const workspaces = useChatStore((s) => s.settings?.workspaces) ?? [];
+  const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const availability = useChatStore((s) => s.engineAvailability);
   const sessions = useChatStore((s) => s.sessions);
   const dshDefaultPreset = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
@@ -883,27 +886,17 @@ function TaskForm({
         />
         {bound && (
           <div className="mt-1.5 space-y-2">
-            {/* 目标列表：对话标题 + 引擎小图标 + 移除 ✕；下方「选择对话」入口（双向管理增删） */}
-            <div className="space-y-1">
-              {targets.map((id) => {
-                const meta = sessions.find((m) => m.id === id);
-                return (
-                  <div key={id} className="flex items-center gap-2 rounded-lg border border-line bg-bg-panel px-3 py-2">
-                    <MessageSquare size={12} className="shrink-0 self-center text-ink-faint" />
-                    <Tip content={meta?.title ?? id} onlyOverflow>
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">{meta?.title ?? id}</span>
-                    </Tip>
-                    <EngineIcon engine={(meta?.engine ?? task.engine) as EngineId} size={12} className="shrink-0 self-center text-ink-faint" />
-                    <button
-                      onClick={() => setTargets(targets.filter((x) => x !== id))}
-                      className="shrink-0 rounded p-0.5 text-ink-faint transition hover:text-err"
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                );
-              })}
+            {/* 目标列表：复用左侧栏同口径工作区/项目/聊天分组 + parentId 树形导轨缩进；下方「选择对话」入口（双向管理增删） */}
+            <div className="space-y-1.5">
+              <CronBoundTargetsTree
+                targetIds={targets}
+                sessions={sessions}
+                workspaces={workspaces}
+                fallbackEngine={task.engine}
+                onRemove={(id) => setTargets(targets.filter((x) => x !== id))}
+              />
               <button
+                type="button"
                 onClick={() => setPickerOpen(true)}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-line py-1.5 text-[12px] text-ink-faint transition hover:border-accent hover:text-accent"
               >

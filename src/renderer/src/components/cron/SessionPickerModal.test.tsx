@@ -5,8 +5,9 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import React from 'react';
 
-import type { SessionMeta } from '@shared/types';
-import { arrangeModalSessions, SessionPickerModal, type ArrangedModalRow } from './SessionPickerModal';
+import { arrangeSessionTree } from '@shared/sessionTree';
+import type { SessionMeta, WorkspaceInfo } from '@shared/types';
+import { SessionPickerModal } from './SessionPickerModal';
 import LayerRoot from '../../layers/LayerRoot';
 import { reset } from '../../layers/layerStore';
 import { useChatStore } from '../../store/chatStore';
@@ -37,16 +38,16 @@ function PickerWithRoot(props: React.ComponentProps<typeof SessionPickerModal>):
   );
 }
 
-describe('SessionPickerModal · arrangeModalSessions 树形编排算法', () => {
+describe('SessionPickerModal · @shared/sessionTree 树形编排契约', () => {
   const A = meta('A', { engine: 'codex' });
-  const B = meta('B', { parentId: 'A', engine: 'kimi' }); // 切引擎分支
-  const C = meta('C', { parentId: 'B', engine: 'kimi' }); // 同引擎分支
+  const B = meta('B', { parentId: 'A', engine: 'kimi' });
+  const C = meta('C', { parentId: 'B', engine: 'kimi' });
   const D = meta('D', { parentId: 'C', engine: 'omp' });
-  const E = meta('E', { parentId: 'D', engine: 'claude' }); // 超过 3 层
+  const E = meta('E', { parentId: 'D', engine: 'claude' });
 
   it('正确编排层级深度与切引擎标记，且深度硬封顶为 3', () => {
-    const arranged = arrangeModalSessions([A, B, C, D, E], [A, B, C, D, E]);
-    expect(arranged.map((r) => [r.meta.id, r.depth])).toEqual([
+    const arranged = arrangeSessionTree([A, B, C, D, E], [A, B, C, D, E], { maxDepth: 3 });
+    expect(arranged.map((r) => [r.item.id, r.depth])).toEqual([
       ['A', 0],
       ['B', 1],
       ['C', 2],
@@ -54,13 +55,11 @@ describe('SessionPickerModal · arrangeModalSessions 树形编排算法', () => 
       ['E', 3],
     ]);
 
-    // 切引擎识别：B 接续自 A (codex -> kimi)
-    const rowB = arranged.find((r) => r.meta.id === 'B')!;
+    const rowB = arranged.find((r) => r.item.id === 'B')!;
     expect(rowB.isBranch).toBe(true);
     expect(rowB.parentEngine).toBe('codex');
 
-    // 同引擎识别：C 接续自 B (kimi -> kimi)
-    const rowC = arranged.find((r) => r.meta.id === 'C')!;
+    const rowC = arranged.find((r) => r.item.id === 'C')!;
     expect(rowC.isBranch).toBe(true);
     expect(rowC.parentEngine).toBe('kimi');
   });
@@ -71,11 +70,11 @@ describe('SessionPickerModal · arrangeModalSessions 树形编排算法', () => 
     const B2 = meta('B2', { parentId: 'A' });
     const C1 = meta('C1', { parentId: 'B1' });
 
-    const arranged = arrangeModalSessions([A2, B1, C1, B2], [A2, B1, C1, B2]);
-    const rowA = arranged.find((r) => r.meta.id === 'A')!;
-    const rowB1 = arranged.find((r) => r.meta.id === 'B1')!;
-    const rowB2 = arranged.find((r) => r.meta.id === 'B2')!;
-    const rowC1 = arranged.find((r) => r.meta.id === 'C1')!;
+    const arranged = arrangeSessionTree([A2, B1, C1, B2], [A2, B1, C1, B2], { maxDepth: 3 });
+    const rowA = arranged.find((r) => r.item.id === 'A')!;
+    const rowB1 = arranged.find((r) => r.item.id === 'B1')!;
+    const rowB2 = arranged.find((r) => r.item.id === 'B2')!;
+    const rowC1 = arranged.find((r) => r.item.id === 'C1')!;
 
     expect(rowA.hasChildren).toBe(true);
     expect(rowA.childrenIds.sort()).toEqual(['B1', 'B2', 'C1'].sort());
@@ -91,20 +90,18 @@ describe('SessionPickerModal · arrangeModalSessions 树形编排算法', () => 
   });
 
   it('祖先因筛选隐藏时，自动向上挂靠最近可见祖先，整链不可见时兜底 root (depth 0)', () => {
-    // 假设 B 的直接父节点 A 被筛选隐藏，但 A 的父节点 Root 可见
     const Root = meta('Root');
     const HiddenA = meta('HiddenA', { parentId: 'Root' });
     const ChildB = meta('ChildB', { parentId: 'HiddenA' });
 
-    const arranged = arrangeModalSessions([Root, ChildB], [Root, HiddenA, ChildB]);
-    expect(arranged.map((r) => [r.meta.id, r.depth])).toEqual([
+    const arranged = arrangeSessionTree([Root, ChildB], [Root, HiddenA, ChildB], { maxDepth: 3 });
+    expect(arranged.map((r) => [r.item.id, r.depth])).toEqual([
       ['Root', 0],
       ['ChildB', 1],
     ]);
 
-    // 整链不可见时兜底 root
     const Orphan = meta('Orphan', { parentId: 'NonExistent' });
-    const arrangedOrphan = arrangeModalSessions([Orphan], [Orphan]);
+    const arrangedOrphan = arrangeSessionTree([Orphan], [Orphan], { maxDepth: 3 });
     expect(arrangedOrphan[0]!.depth).toBe(0);
     expect(arrangedOrphan[0]!.isBranch).toBe(false);
   });
@@ -113,18 +110,26 @@ describe('SessionPickerModal · arrangeModalSessions 树形编排算法', () => 
     const X1 = meta('X1', { parentId: 'X2' });
     const X2 = meta('X2', { parentId: 'X1' });
 
-    const arranged = arrangeModalSessions([X1, X2], [X1, X2]);
+    const arranged = arrangeSessionTree([X1, X2], [X1, X2], { maxDepth: 3 });
     expect(arranged.length).toBe(2);
     expect(arranged.every((r) => r.depth === 0)).toBe(true);
   });
 });
 
-describe('SessionPickerModal · 组件交互与渲染', () => {
+describe('SessionPickerModal · 组件交互与渲染（同构 Sidebar 树形导轨与位置分组）', () => {
   let host: HTMLDivElement;
   let root: Root | null = null;
 
   beforeEach(() => {
     reset();
+    useChatStore.setState({
+      sessions: [],
+      settings: {
+        ...useChatStore.getState().settings!,
+        language: 'zh',
+        workspaces: [],
+      },
+    });
     host = document.createElement('div');
     document.body.appendChild(host);
   });
@@ -139,12 +144,13 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     host.remove();
   });
 
-  it('展示树形缩进、分支符号与切引擎符号，并支持折叠子分支', async () => {
-    const sParent = meta('p1', { title: '主干任务', engine: 'codex', updatedAt: 3000 });
-    const sFork = meta('f1', { parentId: 'p1', title: '派生分支', engine: 'codex', updatedAt: 2000 });
-    const sSwitch = meta('sw1', { parentId: 'f1', title: '切换引擎分支', engine: 'kimi', updatedAt: 1000 });
+  it('展示树形缩进（24px 步进）、外置导轨贯穿线与切引擎 ⇄ 徽标，彻底根除 ↳ 并支持折叠', async () => {
+    const sParent = meta('p1', { title: '主干任务', engine: 'codex', updatedAt: 4000 });
+    const sFork = meta('f1', { parentId: 'p1', title: '派生分支', engine: 'codex', updatedAt: 3000 });
+    const sGrand = meta('g1', { parentId: 'f1', title: '切换引擎分支', engine: 'kimi', updatedAt: 2000 });
+    const sSibling = meta('f2', { parentId: 'p1', title: '二号一级分支', engine: 'codex', updatedAt: 1000 });
 
-    useChatStore.setState({ sessions: [sParent, sFork, sSwitch] });
+    useChatStore.setState({ sessions: [sParent, sFork, sGrand, sSibling] });
 
     await act(async () => {
       root = createRoot(host);
@@ -161,6 +167,7 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     expect(document.body.textContent).toContain('主干任务');
     expect(document.body.textContent).toContain('派生分支');
     expect(document.body.textContent).toContain('切换引擎分支');
+    expect(document.body.textContent).toContain('二号一级分支');
 
     // root 路径：选择器落在 window root，z-50 面内联 zIndex 生效。
     const surface = document.body.querySelector('[data-layer-source="cron.sessionPicker"]') as HTMLElement;
@@ -174,9 +181,22 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
       String(50 * 100000 + Number(surface.dataset.layerSeq)),
     );
 
-    // 检查符号：同引擎分支包含 ↳，切引擎分支包含 ⇄
-    expect(document.body.textContent).toContain('↳');
+    // 契约 149：同引擎分支由树形导轨表达，绝不再渲染 ↳；跨引擎接续保留 ⇄
+    expect(document.body.textContent).not.toContain('↳');
     expect(document.body.textContent).toContain('⇄');
+
+    // 契约 157 / 291：缩进由内层卡片 marginLeft = depth * 24 承担，导轨容器与卡片平级外置；
+    // 父卡自带 data-rail-connector；二级分支在有后续一级兄弟 f2 时包含 level=1 穿透纵线（left: 15px, inset-y-0）
+    const p1Outer = document.body.querySelector('[data-session-id="p1"]') as HTMLElement;
+    const f1Outer = document.body.querySelector('[data-session-id="f1"]') as HTMLElement;
+    const g1Outer = document.body.querySelector('[data-session-id="g1"]') as HTMLElement;
+    expect(p1Outer.querySelector('[data-rail-connector]')).toBeTruthy();
+    expect((p1Outer.lastElementChild as HTMLElement).style.marginLeft).toBe('');
+    expect((f1Outer.lastElementChild as HTMLElement).style.marginLeft).toBe('24px');
+    expect((g1Outer.lastElementChild as HTMLElement).style.marginLeft).toBe('48px');
+    const g1Rail = g1Outer.querySelector('div[aria-hidden="true"]')!;
+    const g1Spans = [...g1Rail.querySelectorAll('span')] as HTMLElement[];
+    expect(g1Spans.some((s) => s.className.includes('inset-y-0') && s.style.left === '15px')).toBe(true);
 
     // 查找父节点的折叠按钮
     const collapseBtns = document.body.querySelectorAll('button[aria-label="折叠分支"]');
@@ -203,6 +223,56 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     expect(document.body.textContent).toContain('派生分支');
   });
 
+  it('按命名工作区 / 项目目录（正反斜杠归一）/ 聊天同构分组，工作区显示 Layers 图标与名称', async () => {
+    const workspaces: WorkspaceInfo[] = [
+      { id: 'ws-multi', name: '联合工作区', folders: ['D:\\repo\\a', 'D:\\repo\\b'], createdAt: 100 },
+    ];
+    useChatStore.setState({
+      settings: {
+        ...useChatStore.getState().settings!,
+        language: 'zh',
+        workspaces,
+      },
+      sessions: [
+        meta('w1', { title: '工作区甲', workspaceId: 'ws-multi', cwd: 'D:\\repo\\a', updatedAt: 4000 }),
+        meta('w2', { title: '工作区乙', workspaceId: 'ws-multi', cwd: 'D:/repo/b/', updatedAt: 3500 }),
+        meta('p1', { title: '单目录1', cwd: 'D:/solo-proj', updatedAt: 3000 }),
+        meta('p2', { title: '单目录2', cwd: 'D:\\solo-proj\\', updatedAt: 2500 }),
+        meta('c1', { title: '纯聊对话', chatMode: 'chat', cwd: '', updatedAt: 1000 }),
+      ],
+    });
+
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <PickerWithRoot
+          open={true}
+          selectedIds={[]}
+          onConfirm={() => undefined}
+          onClose={() => undefined}
+        />,
+      );
+    });
+
+    expect(document.body.textContent).toContain('联合工作区');
+    expect(document.body.textContent).toContain('solo-proj');
+    expect(document.body.textContent).toContain('聊天');
+    // 联合工作区下两名不同 cwd 成员合并为同一个组：计分 0/2
+    const groupButtons = [...document.body.querySelectorAll('button[aria-label]')].filter(
+      (b) => b.textContent?.includes('联合工作区'),
+    );
+    expect(groupButtons).toHaveLength(1);
+    expect(groupButtons[0]!.textContent).toContain('0/2');
+    expect(groupButtons[0]!.querySelector('svg.lucide-layers')).toBeTruthy();
+
+    // solo-proj 正反斜杠归一合并为 1 个组：计分 0/2
+    const projButtons = [...document.body.querySelectorAll('button[aria-label]')].filter(
+      (b) => b.textContent?.includes('solo-proj'),
+    );
+    expect(projButtons).toHaveLength(1);
+    expect(projButtons[0]!.textContent).toContain('0/2');
+  });
+
   it('全选本分支快捷按钮可一键勾选父节点及其全部子分支', async () => {
     const sParent = meta('p2', { title: '项目骨架', engine: 'codex', updatedAt: 3000 });
     const sChild1 = meta('c1', { parentId: 'p2', title: '子模块1', engine: 'codex', updatedAt: 2000 });
@@ -225,16 +295,13 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
       );
     });
 
-    // 找到包含子分支的快捷操作按钮
     const branchBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('0/3'));
     expect(branchBtn).toBeTruthy();
 
-    // 点击一键全选本分支
     await act(async () => {
       branchBtn!.click();
     });
 
-    // 确认按钮上应该显示添加 3 个对话
     const confirmBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 3 个对话'));
     expect(confirmBtn).toBeTruthy();
 
@@ -266,24 +333,19 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
       );
     });
 
-    // 初始无 diff：确认按钮禁用且显示「确定」
     const confirmBtn = (): HTMLButtonElement | undefined =>
       [...document.body.querySelectorAll('button')].find((b) => b.className.includes('bg-accent'));
     expect(confirmBtn()!.textContent).toBe('确定');
     expect(confirmBtn()!.disabled).toBe(true);
 
-    // 取消勾选已绑定行 → 纯移除 diff，按钮变为「移除 1 个对话」可用
-    const boundRow = [...document.body.querySelectorAll('div')].find(
-      (d) => d.className.includes('group relative flex w-full') && d.textContent?.includes('已绑定会话'),
-    );
-    expect(boundRow).toBeTruthy();
+    const boundCard = document.body.querySelector('[data-session-id="b1"] > div.group') as HTMLElement;
+    expect(boundCard).toBeTruthy();
     await act(async () => {
-      (boundRow as HTMLElement).click();
+      boundCard.click();
     });
     expect(confirmBtn()!.textContent).toBe('移除 1 个对话');
     expect(confirmBtn()!.disabled).toBe(false);
 
-    // 确认 → 回调勾选全集不再含已取消的 b1
     await act(async () => {
       confirmBtn()!.click();
     });

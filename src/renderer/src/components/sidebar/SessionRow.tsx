@@ -9,7 +9,18 @@
  *   · 行尾维持 `w-6` 定宽**单槽位**原位置换（状态/时间 ↔ 归档按钮），不做行尾多元素共存。
  */
 
-import { Fragment, createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { Archive, Check, ChevronRight, CircleAlert, CircleHelp, GitBranch, Lock, Pencil, Pin, PinOff, Unlock } from 'lucide-react';
 
 import { timeAgo } from '@shared/format';
@@ -83,7 +94,7 @@ export function SidebarLeadSlot({
 }
 
 /** 桌面端侧栏分支导轨组件：纯 CSS 极淡微墨色引线，柔和展现父子兄弟层级脉络 */
-function SessionBranchRail({ lines }: { lines: RailLine[] }): JSX.Element | null {
+export function SessionBranchRail({ lines }: { lines: RailLine[] }): JSX.Element | null {
   if (!lines || lines.length === 0) return null;
 
   return (
@@ -146,6 +157,107 @@ function SessionBranchRail({ lines }: { lines: RailLine[] }): JSX.Element | null
           </Fragment>
         );
       })}
+    </div>
+  );
+}
+
+/**
+ * 父分支展开且下方紧邻子行时，从折叠箭头中心向下引出 1px 微导轨，无缝衔接下一行干线。
+ * **必须画在卡片层内**（卡片子节点），避免被卡片自身 active/hover 背景按树序盖掉。
+ */
+export function SessionBranchConnector(): JSX.Element {
+  return (
+    <span
+      data-rail-connector=""
+      className="pointer-events-none absolute w-px"
+      style={{
+        left: RAIL_BASE_X,
+        top: 22,
+        bottom: 0,
+        background: RAIL_LINE_COLOR,
+      }}
+      aria-hidden="true"
+    />
+  );
+}
+
+/** 树行 15px 折叠小箭头（契约 291：与导轨干线 X=15.5px 同轴对齐）。 */
+export function SessionBranchChevron({
+  collapsed,
+  ariaLabel,
+  tip,
+  onToggle,
+}: {
+  collapsed: boolean;
+  ariaLabel?: string;
+  tip?: string;
+  onToggle: (e: ReactMouseEvent<HTMLButtonElement>) => void;
+}): JSX.Element {
+  const btn = (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle(e);
+      }}
+      aria-label={ariaLabel}
+      className={`${LEAD_SLOT_CLS} rounded transition ${
+        collapsed
+          ? 'text-accent hover:bg-accent-soft/40'
+          : 'text-ink-faint hover:bg-bg-active hover:text-ink'
+      }`}
+    >
+      <ChevronRight size={11} className={`transition-transform ${collapsed ? '' : 'rotate-90'}`} />
+    </button>
+  );
+  return tip ? <Tip content={tip}>{btn}</Tip> : btn;
+}
+
+/**
+ * 桌面端会话树通用行架（外层透明轨槽 + 缩进交互卡片 + 连接线，契约 157）：
+ * 侧栏 `SessionRow`、会话选择器与自动任务已绑定目标树共用同一几何与层叠契约。
+ */
+export function SessionTreeRowShell({
+  sessionId,
+  depth,
+  railLines,
+  hasChildren = false,
+  childrenCollapsed = false,
+  hasChildRowBelow = false,
+  cardRef,
+  cardClassName,
+  onClick,
+  onContextMenu,
+  children,
+}: {
+  sessionId?: string;
+  depth: number;
+  railLines?: RailLine[];
+  hasChildren?: boolean;
+  childrenCollapsed?: boolean;
+  hasChildRowBelow?: boolean;
+  cardRef?: RefObject<HTMLDivElement>;
+  cardClassName: string;
+  onClick?: () => void;
+  onContextMenu?: (e: ReactMouseEvent<HTMLDivElement>) => void;
+  children: ReactNode;
+}): JSX.Element {
+  return (
+    <div
+      data-session-id={sessionId}
+      className="relative flex w-full min-w-0"
+    >
+      {railLines && railLines.length > 0 && <SessionBranchRail lines={railLines} />}
+      <div
+        ref={cardRef}
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        style={{ marginLeft: depth > 0 ? `${depth * RAIL_STEP}px` : undefined }}
+        className={cardClassName}
+      >
+        {hasChildren && !childrenCollapsed && hasChildRowBelow && <SessionBranchConnector />}
+        {children}
+      </div>
     </div>
   );
 }
@@ -440,79 +552,47 @@ export function SessionRow({
     'flex w-full items-center gap-2 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-left text-ui transition';
 
   return (
-    <div
-      data-session-id={meta.id}
-      className="relative flex w-full min-w-0"
+    <>
+      <SessionTreeRowShell
+      sessionId={meta.id}
+      depth={depth}
+      railLines={railLines}
+      hasChildren={hasChildren}
+      childrenCollapsed={childrenCollapsed}
+      hasChildRowBelow={hasChildRowBelow}
+      cardRef={cardRef}
+      onClick={onClick}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxConfirmArchive(false);
+        setCtxOpen(true);
+      }}
+      cardClassName={`group relative flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 rounded-md py-1.5 px-2 text-ui text-ink transition-colors ${
+        active
+          ? 'bg-bg-active font-medium shadow-sm'
+          : ctxOpen
+            ? 'bg-bg-hover'
+            : hasActiveDescendant
+              ? 'bg-bg-active/55 hover:bg-bg-hover'
+              : 'hover:bg-bg-hover'
+      }`}
     >
-      {/* 树形分支导轨引线（祖先贯穿轴线 + 拐弯接入引线，始终在暗底独立绘制，绝不被卡片高亮覆盖） */}
-      {railLines && railLines.length > 0 && <SessionBranchRail lines={railLines} />}
-
-      {/* 会话交互卡片：随 depth 真正向右缩进，hover/active 高亮严格局限在卡片自身范围内 */}
-      <div
-        ref={cardRef}
-        onClick={onClick}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setCtxConfirmArchive(false);
-          setCtxOpen(true);
-        }}
-        style={{ marginLeft: depth > 0 ? `${depth * RAIL_STEP}px` : undefined }}
-        className={`group relative flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 rounded-md py-1.5 px-2 text-ui text-ink transition-colors ${
-          active
-            ? 'bg-bg-active font-medium shadow-sm'
-            : ctxOpen
-              ? 'bg-bg-hover'
-              : hasActiveDescendant
-                ? 'bg-bg-active/55 hover:bg-bg-hover'
-                : 'hover:bg-bg-hover'
-        }`}
-      >
-
-        {/* 父分支展开且下方紧邻子分支时，从小箭头向下引出微导轨，无缝衔接子节点。
-            **必须画在卡片层内**（本元素的子节点）：卡片是 positioned（relative），同一层叠
-            上下文内的 positioned 元素按**树序**绘制 —— 把它留在卡片之前作兄弟，卡片
-            active/hover 的背景会按树序把整段盖掉（旧版高亮铺满整行时它在行子层、反而是可见的，
-            这次把高亮收进卡片后就轮到了它）。左缘取 RAIL_BASE_X（卡片左边缘 +15px = 折叠槽中心），
-            与下一层干线 X = RAIL_BASE_X + depth * RAIL_STEP 同轴 —— 几何契约见 arrange.test。 */}
-        {hasChildren && !childrenCollapsed && hasChildRowBelow && (
-          <span
-            data-rail-connector=""
-            className="pointer-events-none absolute w-px"
-            style={{
-              left: RAIL_BASE_X,
-              top: 22,
-              bottom: 0,
-              background: RAIL_LINE_COLOR,
-            }}
-            aria-hidden="true"
-          />
-        )}
-        {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
-            有子分支的行展示折叠按钮；无子分支的根会话保留 15px 占位槽使标题与有分支的根行对齐；
-            而无子分支的分支会话（isBranch=true）直接省略该空白占位槽，使 EngineIcon 紧贴
-            卡片前部（左侧仅留 8px 内边距），实现导轨引线与引擎图标紧密咬合，彻底消除 31px 虚空。 */}
-        {hasChildren ? (
-          <Tip content={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleChildren?.();
-              }}
-              className={`${LEAD_SLOT_CLS} rounded transition ${
-                childrenCollapsed
-                  ? 'text-accent hover:bg-accent-soft/40'
-                  : 'text-ink-faint hover:bg-bg-active hover:text-ink'
-              }`}
-            >
-              <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
-            </button>
-          </Tip>
-        ) : isBranch ? null : (
-          <SidebarLeadSlot hoverFade>
-            <EngineIcon engine={meta.engine} size={12} className="shrink-0 text-ink-soft" />
-          </SidebarLeadSlot>
-        )}
+      {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
+          有子分支的行展示折叠按钮；无子分支的根会话保留 15px 占位槽使标题与有分支的根行对齐；
+          而无子分支的分支会话（isBranch=true）直接省略该空白占位槽，使 EngineIcon 紧贴
+          卡片前部（左侧仅留 8px 内边距），实现导轨引线与引擎图标紧密咬合，彻底消除 31px 虚空。 */}
+      {hasChildren ? (
+        <SessionBranchChevron
+          collapsed={Boolean(childrenCollapsed)}
+          tip={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}
+          onToggle={() => onToggleChildren?.()}
+        />
+      ) : isBranch ? null : (
+        <SidebarLeadSlot hoverFade>
+          <EngineIcon engine={meta.engine} size={12} className="shrink-0 text-ink-soft" />
+        </SidebarLeadSlot>
+      )}
         {/* 发生过分叉的会话家族（子分支或有分支的父会话）：默认常态常驻展示引擎图标，
             一眼看清整棵分支树（父与子）多引擎接力脉络；普通无分支会话平时纯净无图标，
             鼠标悬浮时在左侧 15px 占位槽原位平滑淡入（文字 0 抖动）。 */}
@@ -633,7 +713,7 @@ export function SessionRow({
             </button>
           </Tip>
         </span>
-      </div>
+      </SessionTreeRowShell>
 
       {/* 右键上下文菜单：不增加行内常驻拥挤元素，高频动作（置顶/重命名/锁定/归档）
           走指针锚定的 PopoverSurface（airspace 统一收口，契约 445）。 */}
@@ -683,7 +763,7 @@ export function SessionRow({
           </span>
         </button>
       </PopoverSurface>
-    </div>
+    </>
   );
 }
 

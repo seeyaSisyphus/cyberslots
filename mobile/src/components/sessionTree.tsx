@@ -16,6 +16,14 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 import {
+  arrangeSessionTree,
+  computeMobileRailProps as computeSharedMobileRailProps,
+  filterCollapsedTree,
+  mergeSessionUniverse as mergeSharedSessionUniverse,
+  RAIL_LINE_COLOR,
+  type MobileRailProps,
+} from '@shared/sessionTree';
+import {
   bubbleFamilyRanks,
   computeFamilyTimestamps,
   effectiveSessionRank,
@@ -47,16 +55,7 @@ export function mergeSessionUniverse(
   sessions: readonly SessionSummary[] | null | undefined,
   hidden: readonly SessionSummary[] | null | undefined = [],
 ): SessionSummary[] {
-  // 两侧都对非数组载荷兜底（旧桌面 / 持久化残留 / 单测桩可能给出 {} 或 undefined），
-  // 与 store 内 Array.isArray 防御同源，绝不让编排层因脏数据崩溃。
-  const out: SessionSummary[] = Array.isArray(sessions) ? [...sessions] : [];
-  const seen = new Set(out.map((s) => s.id));
-  for (const s of Array.isArray(hidden) ? hidden : []) {
-    if (seen.has(s.id)) continue;
-    seen.add(s.id);
-    out.push(s);
-  }
-  return out;
+  return mergeSharedSessionUniverse(sessions, hidden);
 }
 
 /** 会话列表排序键（移动端首页）。updatedAt 为默认（与桌面侧栏一致）；标题/状态/未读为快速整理。 */
@@ -154,88 +153,22 @@ export function sortSessions(
 }
 
 /**
- * 将移动端会话列表编排为具有树形层级（父子分支）的展开序列。
+ * 将移动端会话列表编排为具有树形层级（父子分支）的展开序列（委托 @shared/sessionTree，maxDepth=2）。
  */
 export function arrangeSessions(
   sessions: SessionSummary[],
   allSessions: SessionSummary[],
 ): ArrangedSessionRow[] {
-  const ids = new Set(sessions.map((s) => s.id));
-  const byId = new Map(allSessions.map((s) => [s.id, s]));
-  const byParent = new Map<string, SessionSummary[]>();
-  const roots: SessionSummary[] = [];
-
-  /** 沿 parentId 链寻找当前展示集 ids 中的最近存活祖先；防御环检测 */
-  const nearestAncestor = (s: SessionSummary): string | null => {
-    let cur: string | undefined = s.parentId;
-    const chain: string[] = [];
-    const seen = new Set<string>([s.id]);
-    while (cur) {
-      if (seen.has(cur)) return null; // 环检测防御：命中环则降级为 root
-      seen.add(cur);
-      chain.push(cur);
-      cur = byId.get(cur)?.parentId;
-    }
-    for (const id of chain) {
-      if (ids.has(id)) return id;
-    }
-    return null;
-  };
-
-  for (const s of sessions) {
-    const anchor = nearestAncestor(s);
-    if (anchor) {
-      const children = byParent.get(anchor) ?? [];
-      children.push(s);
-      byParent.set(anchor, children);
-    } else {
-      roots.push(s);
-    }
-  }
-
-  const out: ArrangedSessionRow[] = [];
-  const globalVisited = new Set<string>();
-  const walk = (session: SessionSummary, depth: number, stack: Set<string>, isLastChild: boolean): void => {
-    if (stack.has(session.id) || globalVisited.has(session.id)) return;
-    stack.add(session.id);
-    globalVisited.add(session.id);
-
-    const children = byParent.get(session.id) ?? [];
-    const directParent = session.parentId ? byId.get(session.parentId) : undefined;
-
-    out.push({
-      session,
-      depth,
-      isBranch: depth > 0,
-      parentId: session.parentId,
-      parentEngine: directParent?.engine,
-      isLastChild,
-      hasChildren: children.length > 0,
-      childrenCount: children.length,
-    });
-
-    // 移动端深度硬封顶在 depth = 2
-    children.forEach((child, index) => {
-      walk(child, Math.min(depth + 1, 2), stack, index === children.length - 1);
-    });
-
-    stack.delete(session.id);
-  };
-
-  for (const r of roots) {
-    walk(r, 0, new Set(), false);
-  }
-
-  // 兜底：若存在相互成环导致无根节点的孤岛，将未被遍历到的节点作为 root 补全，确保零漏单
-  if (out.length < sessions.length) {
-    for (const s of sessions) {
-      if (!globalVisited.has(s.id)) {
-        walk(s, 0, new Set(), false);
-      }
-    }
-  }
-
-  return out;
+  return arrangeSessionTree(sessions, allSessions, { maxDepth: 2 }).map((node) => ({
+    session: node.item,
+    depth: node.depth,
+    isBranch: node.isBranch,
+    parentId: node.item.parentId,
+    parentEngine: node.parentEngine,
+    isLastChild: node.isLastChild,
+    hasChildren: node.hasChildren,
+    childrenCount: node.childrenCount,
+  }));
 }
 
 /**
@@ -245,80 +178,31 @@ export function filterCollapsedBranches(
   rows: ArrangedSessionRow[],
   collapsedBranchIds: ReadonlySet<string>,
 ): Array<ArrangedSessionRow & { childrenCollapsed: boolean }> {
-  const stack: { depth: number; collapsed: boolean }[] = [];
-  const result: Array<ArrangedSessionRow & { childrenCollapsed: boolean }> = [];
-
-  rows.forEach((row) => {
-    while (stack.length && stack[stack.length - 1]!.depth >= row.depth) {
-      stack.pop();
-    }
-    const hidden = stack.some((e) => e.collapsed);
-    const childrenCollapsed = collapsedBranchIds.has(row.session.id);
-
-    if (!hidden) {
-      result.push({
-        ...row,
-        childrenCollapsed,
-      });
-    }
-
-    stack.push({ depth: row.depth, collapsed: childrenCollapsed });
-  });
-
-  return result;
+  return filterCollapsedTree(
+    rows.map((r) => ({ ...r, item: r.session })),
+    collapsedBranchIds,
+  ).map((r) => ({
+    session: r.session,
+    depth: r.depth,
+    isBranch: r.isBranch,
+    parentId: r.parentId,
+    parentEngine: r.parentEngine,
+    isLastChild: r.isLastChild,
+    hasChildren: r.hasChildren,
+    childrenCount: r.childrenCount,
+    childrenCollapsed: r.childrenCollapsed,
+  }));
 }
-export interface MobileRailProps {
-  isLastChild: boolean;
-  hasAncestorSibling: boolean;
-}
+
+export type { MobileRailProps };
 
 /**
- * 沿可见行列表动态推导移动端导轨连续性元数据：
- * 1. hasAncestorSibling：当 depth >= 2 时，判定在跳出根会话家族（depth < 1）之前是否仍有一级分支可见；
- *    若存在，则在 left: 1px 处自顶至底无缝贯穿，杜绝一级干线被二级子树截断；
- * 2. isLastChild：在当前深度的所属父级范围中，判定后续是否仍有可见同级兄弟；若无则收口。
+ * 沿可见行列表动态推导移动端导轨连续性元数据（委托 @shared/sessionTree）。
  */
 export function computeMobileRailProps(
   visibleRows: Array<{ depth: number }>,
 ): MobileRailProps[] {
-  const n = visibleRows.length;
-  const result: MobileRailProps[] = [];
-
-  for (let i = 0; i < n; i++) {
-    const depth = visibleRows[i]!.depth;
-    if (depth <= 0) {
-      result.push({ isLastChild: false, hasAncestorSibling: false });
-      continue;
-    }
-
-    // 1. 祖先穿透线：若 depth >= 2，检查在跳出根节点（depth < 1）之前，是否仍有 depth === 1 的同级兄弟
-    let hasAncestorSibling = false;
-    if (depth >= 2) {
-      for (let j = i + 1; j < n; j++) {
-        const d = visibleRows[j]!.depth;
-        if (d < 1) break; // 已经跳出了当前根会话家族
-        if (d === 1) {
-          hasAncestorSibling = true;
-          break;
-        }
-      }
-    }
-
-    // 2. 当前深度是否为最后一个可见同级子节点
-    let isLastChild = true;
-    for (let j = i + 1; j < n; j++) {
-      const d = visibleRows[j]!.depth;
-      if (d < depth) break; // 已经跳出了当前层级的父节点范围
-      if (d === depth) {
-        isLastChild = false;
-        break;
-      }
-    }
-
-    result.push({ isLastChild, hasAncestorSibling });
-  }
-
-  return result;
+  return computeSharedMobileRailProps(visibleRows);
 }
 
 /**
@@ -448,5 +332,79 @@ export function BranchRailWrapper({
     >
       <BranchRail depth={activeDepth} isLastChild={isLastChild} hasAncestorSibling={hasAncestorSibling} />
     </div>
+  );
+}
+
+/**
+ * CompactBranchRail — 移动端紧凑行列表（选择器 / 绑定列表）共用同轴圆角导轨。
+ * 默认几何（baseX=24, step=20, leadWidth=12）对齐 Checkbox 中心；无复选框的紧凑列表可传入自定义 baseX。
+ */
+export function CompactBranchRail({
+  depth,
+  isLastChild,
+  hasAncestorSibling = false,
+  baseX = 24,
+  step = 20,
+  leadWidth = 12,
+}: {
+  depth: number;
+  isLastChild: boolean;
+  hasAncestorSibling?: boolean;
+  baseX?: number;
+  step?: number;
+  leadWidth?: number;
+}): JSX.Element {
+  const isDepth2 = depth >= 2;
+  const trunkLeft = isDepth2 ? baseX + step : baseX;
+  return (
+    <div
+      className="pointer-events-none absolute -top-0.5 bottom-0 left-0 overflow-visible"
+      aria-hidden="true"
+    >
+      {isDepth2 && hasAncestorSibling && (
+        <span
+          className="absolute bottom-0 top-0 w-[1.5px]"
+          style={{ left: baseX, background: RAIL_LINE_COLOR }}
+        />
+      )}
+      <span
+        className="absolute top-0 w-[1.5px]"
+        style={{ left: trunkLeft, height: 'calc(50% - 7px)', background: RAIL_LINE_COLOR }}
+      />
+      <span
+        className="absolute rounded-bl-[8px]"
+        style={{
+          left: trunkLeft,
+          top: 'calc(50% - 8px)',
+          width: leadWidth,
+          height: 8,
+          borderLeft: `1.5px solid ${RAIL_LINE_COLOR}`,
+          borderBottom: `1.5px solid ${RAIL_LINE_COLOR}`,
+        }}
+      />
+      {!isLastChild && (
+        <span
+          className="absolute bottom-0 w-[1.5px]"
+          style={{ left: trunkLeft, top: '50%', background: RAIL_LINE_COLOR }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** 紧凑列表父行向下引出的出线（接力首条子分支导轨，与 CompactBranchRail 同轴对齐）。 */
+export function CompactParentDownLine({
+  left,
+  top = 'calc(50% + 9px)',
+}: {
+  left: number;
+  top?: string | number;
+}): JSX.Element {
+  return (
+    <span
+      className="pointer-events-none absolute bottom-0 w-[1.5px]"
+      style={{ left, top, background: RAIL_LINE_COLOR }}
+      aria-hidden="true"
+    />
   );
 }

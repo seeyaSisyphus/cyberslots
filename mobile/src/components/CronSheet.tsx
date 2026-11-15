@@ -5,8 +5,8 @@
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
-import { CalendarClock, CalendarOff, Folder, Image as ImageIcon, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
-import { baseName, effortLabel, timeAgo } from '@shared/format';
+import { CalendarClock, CalendarOff, Image as ImageIcon, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { effortLabel, timeAgo } from '@shared/format';
 import { attachmentKindFor, attachmentMimeForFile, MOBILE_DOCUMENT_BASE64_MAX, MOBILE_DOCUMENT_COUNT_DEFAULT, MOBILE_DOCUMENT_SINGLE_MAX_BYTES } from '@shared/mobileAttachmentPolicy';
 import { engineDisplayLabel } from '@shared/types';
 import { useT, useI18nStore } from '../i18n';
@@ -30,6 +30,7 @@ import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
 import { CronBuilder } from './cron/CronBuilder';
 import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { SessionPickerSheet } from './cron/SessionPickerSheet';
+import { MobileCronTargetTree } from './cron/MobileCronTargetTree';
 import { RunDetailSheet } from './cron/RunDetailSheet';
 import { InterruptedCronCard } from './cron/InterruptedCronCard';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
@@ -127,7 +128,9 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   // 反复重付段预算 —— 正是本轮要消灭的那类延迟。
   const catalogRefreshRef = useRef(false);
   const [catalogNonce, setCatalogNonce] = useState(0);
-  const [workspaces, setWorkspaces] = useState<RemoteWorkspaceEntry[]>([]);
+  const [workspacesRpc, setWorkspacesRpc] = useState<RemoteWorkspaceEntry[]>([]);
+  const settingsWorkspaces = useRemoteStore((s) => s.settings?.workspaces);
+  const workspaces = Array.isArray(settingsWorkspaces) ? settingsWorkspaces : workspacesRpc;
   const [confirm, setConfirm] = useState<{ kind: 'run' | 'delete'; task: RemoteCronTask } | null>(null);
 
   useEffect(() => {
@@ -146,7 +149,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       .catch(() => undefined);
     void client
       .call<RemoteWorkspaceEntry[]>('workspace.list', {}, 30_000)
-      .then((list) => setWorkspaces(Array.isArray(list) ? list : []))
+      .then((list) => setWorkspacesRpc(Array.isArray(list) ? list : []))
       .catch(() => undefined);
     void refreshAll('cron-sheet').finally(() => setLoaded(true));
     // 多目标运行台账：进入面板即拉全量（后续 cron.runsUpdated 推送全量对账）。
@@ -1128,47 +1131,28 @@ function TaskForm({
         />
         {bound && (
           <div className="mt-2 space-y-2.5">
-            {/* 目标列表（inset 分组卡）：引擎图标定宽插槽 + 标题 + ✕ 移除；末尾「选择对话」入口（双向管理增删） */}
-            <div className="overflow-hidden rounded-2xl bg-bg-panel/75 divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)]">
-              {targets.map((id) => {
-                const meta = sessions.find((m) => m.id === id);
-                return (
-                  <div key={id} className="flex items-center gap-2 px-3 py-2">
-                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
-                      <EngineIcon engine={(meta?.engine ?? task.engine) as EngineId} size={14} />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
-                      {meta?.title ?? id}
-                    </span>
-                    {/* chatMode 门禁：work → folder+项目名；chat → MessageSquare+chat（严禁露 scratch UUID） */}
-                    {meta && (
-                      <span className="flex max-w-[110px] shrink-0 items-center gap-1 text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                        {meta.chatMode === 'work' ? (
-                          <>
-                            <Folder size={10} className="shrink-0 self-center" />
-                            <span className="truncate">{baseName(meta.worktreeSource ?? meta.cwd)}</span>
-                          </>
-                        ) : (
-                          <>
-                            <MessageSquare size={10} className="shrink-0 self-center" />
-                            <span>chat</span>
-                          </>
-                        )}
-                      </span>
-                    )}
-                    <button
-                      onClick={() => setTargets(targets.filter((x) => x !== id))}
-                      aria-label="移除"
-                      className="relative flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition active:opacity-60 before:absolute before:-inset-2 before:content-['']"
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                );
-              })}
+            {/* 目标列表（inset 分组卡）：工作区/项目/聊天分组 + parentId 树形导轨缩进；末尾「选择对话」入口 */}
+            <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+              {targets.length > 0 && (
+                <div className="p-2 pb-1">
+                  <MobileCronTargetTree
+                    targetIds={targets}
+                    sessions={sessions}
+                    archivedSessions={archivedSessions}
+                    workspaces={workspaces}
+                    fallbackEngine={task.engine}
+                    onRemove={(id) => setTargets(targets.filter((x) => x !== id))}
+                  />
+                </div>
+              )}
               <button
+                type="button"
                 onClick={() => setPickerOpen(true)}
-                className="flex w-full items-center justify-center gap-1.5 px-3 py-2 text-[12px] transition active:bg-bg-hover"
+                className={`flex w-full items-center justify-center gap-1.5 px-3 py-2 text-[12px] transition active:bg-bg-hover ${
+                  targets.length > 0
+                    ? 'border-t border-[color-mix(in_srgb,var(--line)_40%,transparent)]'
+                    : ''
+                }`}
                 style={{ color: 'var(--ink-soft)' }}
               >
                 <ListChecks size={12} className="self-center" />

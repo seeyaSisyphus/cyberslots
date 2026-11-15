@@ -1,27 +1,27 @@
 /**
- * SessionPickerModal — 定时任务「绑定对话」目标选择器：搜索 + 时间筛选 + 按项目/聊天
- * 分组的复选会话列表（与移动端 SessionPickerSheet 同口径同排序）。列表取自 chatStore
- * sessions，排除已归档 / 赛马角色会话 / sidechat 分支；双向管理——已在目标列表里的
- * 会话照常打勾且可取消勾选，确认回调返回勾选全集由父级整体替换目标集（非并集合并）。
- * 组头三态全选作用于「搜索 + 时间筛选后的当前可见子集」（含已绑定行）。含搜索输入 →
- * 禁止 click-outside 关闭（防误触丢选择），只允许 Esc / 取消 / 确认按钮关闭。
+ * SessionPickerModal — 定时任务「绑定对话」目标选择器：搜索 + 时间筛选 + 工作区/项目/聊天
+ * 分组的树形复选会话列表（与左侧栏 Sidebar 及移动端 SessionPickerSheet 同口径）。
+ * 列表取自 chatStore sessions，排除已归档 / 赛马角色会话 / sidechat 分支；双向管理——
+ * 已在目标列表里的会话照常打勾且可取消勾选，确认回调返回勾选全集由父级整体替换目标集。
+ * 含搜索输入 → 禁止 click-outside 关闭（防误触丢选择），只允许 Esc / 取消 / 确认按钮关闭。
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronRight, Folder, GitBranch, MessageSquare, Minus, Search, X } from 'lucide-react';
+import { Check, GitBranch, Minus, Search, X } from 'lucide-react';
 
 import { rangeMinTs, type TimeRange } from '@shared/dates';
-import type { EngineId, SessionMeta } from '@shared/types';
-import { baseName, timeAgo } from '@shared/format';
+import { timeAgo } from '@shared/format';
+import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { useLayerTransition } from '../../layers/useLayerTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
-import { worktreeDisplayRoot } from '../../workspaceContext';
 import { EngineIcon } from '../EngineIcon';
 import { Tip } from '../Tip';
 import OverlaySurface from '../OverlaySurface';
 import { SlideTabs } from '../SlideTabs';
+import { formatSidebarSessionTitle } from '../Sidebar';
+import { buildCronTreeGroups, CronGroupIcon, CronSessionRowFrame } from './CronSessionTreeRows';
 
 /** 可选会话：未归档、非赛马角色会话、非 sidechat 分支。 */
 function pickable(m: SessionMeta): boolean {
@@ -29,181 +29,8 @@ function pickable(m: SessionMeta): boolean {
 }
 
 type TimeField = 'created' | 'updated';
-// TimeRange 与 rangeMinTs 已下沉 @shared/dates（与手机端 SessionPickerSheet 同一口径）。
 
-interface SessionGroup {
-  key: string;
-  label: string;
-  isChat: boolean;
-  sessions: SessionMeta[];
-}
-
-export interface ArrangedModalRow {
-  meta: SessionMeta;
-  depth: number;
-  isBranch: boolean;
-  isLastChild: boolean;
-  hasChildren: boolean;
-  childrenIds: string[];
-  parentEngine?: EngineId;
-}
-
-/** 将组内会话沿 parentId 编排为带层级深度的树形展开序列。 */
-export function arrangeModalSessions(
-  sessions: SessionMeta[],
-  allSessions: SessionMeta[],
-): ArrangedModalRow[] {
-  const ids = new Set(sessions.map((s) => s.id));
-  const byId = new Map(allSessions.map((s) => [s.id, s]));
-  const byParent = new Map<string, SessionMeta[]>();
-  const roots: SessionMeta[] = [];
-
-  /** 寻找在当前展示集 sessions 中的最近存活祖先；防环检测 */
-  const nearestAncestor = (s: SessionMeta): string | null => {
-    let cur: string | undefined = s.parentId;
-    const chain: string[] = [];
-    const seen = new Set<string>([s.id]);
-    while (cur) {
-      if (seen.has(cur)) return null; // 环检测防御：命中环则降级为 root
-      seen.add(cur);
-      chain.push(cur);
-      cur = byId.get(cur)?.parentId;
-    }
-    for (const id of chain) {
-      if (ids.has(id)) return id;
-    }
-    return null;
-  };
-
-  for (const s of sessions) {
-    const anchor = nearestAncestor(s);
-    if (anchor) {
-      const list = byParent.get(anchor) ?? [];
-      list.push(s);
-      byParent.set(anchor, list);
-    } else {
-      roots.push(s);
-    }
-  }
-
-  // 获取以某节点为根的全部后代（包含间接后代）ID
-  const collectDescendantIds = (rootId: string): string[] => {
-    const result: string[] = [];
-    const q = [...(byParent.get(rootId) ?? [])];
-    const visited = new Set<string>();
-    while (q.length > 0) {
-      const curr = q.shift()!;
-      if (visited.has(curr.id)) continue;
-      visited.add(curr.id);
-      result.push(curr.id);
-      const kids = byParent.get(curr.id);
-      if (kids) q.push(...kids);
-    }
-    return result;
-  };
-
-  const out: ArrangedModalRow[] = [];
-  const globalVisited = new Set<string>();
-  const walk = (meta: SessionMeta, depth: number, stack: Set<string>, isLastChild: boolean): void => {
-    if (stack.has(meta.id) || globalVisited.has(meta.id)) return;
-    stack.add(meta.id);
-    globalVisited.add(meta.id);
-
-    const children = byParent.get(meta.id) ?? [];
-    const directParent = meta.parentId ? byId.get(meta.parentId) : undefined;
-
-    out.push({
-      meta,
-      depth,
-      isBranch: depth > 0,
-      isLastChild,
-      hasChildren: children.length > 0,
-      childrenIds: collectDescendantIds(meta.id),
-      parentEngine: directParent?.engine,
-    });
-
-    children.forEach((child, index) => {
-      walk(child, Math.min(depth + 1, 3), stack, index === children.length - 1);
-    });
-
-    stack.delete(meta.id);
-  };
-
-  for (const r of roots) {
-    walk(r, 0, new Set(), false);
-  }
-
-  // 兜底：若存在孤岛未遍历，将未访问的节点作为 root 补全，确保零漏单
-  if (out.length < sessions.length) {
-    for (const s of sessions) {
-      if (!globalVisited.has(s.id)) {
-        walk(s, 0, new Set(), false);
-      }
-    }
-  }
-  return out;
-}
-
-/** 沿深度栈过滤被折叠的子分支 */
-function filterCollapsedRows(
-  rows: ArrangedModalRow[],
-  collapsedIds: ReadonlySet<string>,
-): Array<ArrangedModalRow & { childrenCollapsed: boolean }> {
-  const stack: { depth: number; collapsed: boolean }[] = [];
-  const result: Array<ArrangedModalRow & { childrenCollapsed: boolean }> = [];
-
-  for (const row of rows) {
-    while (stack.length > 0) {
-      const top = stack[stack.length - 1];
-      if (!top || top.depth < row.depth) break;
-      stack.pop();
-    }
-    const hidden = stack.some((e) => e.collapsed);
-    const childrenCollapsed = collapsedIds.has(row.meta.id);
-
-    if (!hidden) {
-      result.push({
-        ...row,
-        childrenCollapsed,
-      });
-    }
-
-    stack.push({ depth: row.depth, collapsed: childrenCollapsed });
-  }
-
-  return result;
-}
-
-/** 桌面端单行导轨组件 */
-function ModalBranchRail({ depth, isLastChild }: { depth: number; isLastChild: boolean }): JSX.Element {
-  const trunkLeft = (depth - 1) * 18 + 14;
-  return (
-    <div className="pointer-events-none absolute bottom-0 left-0 top-0 overflow-visible" aria-hidden="true">
-      {/* 顶部垂线下拉 */}
-      <span
-        className="absolute top-0 w-[1.5px] bg-line/60"
-        style={{ left: trunkLeft, height: '50%' }}
-      />
-      {/* 拐角横向引线 */}
-      <span
-        className="absolute rounded-bl-[6px] border-b-[1.5px] border-l-[1.5px] border-line/60"
-        style={{
-          left: trunkLeft,
-          top: 'calc(50% - 6px)',
-          width: 10,
-          height: 6,
-        }}
-      />
-      {/* 向下贯通至下一个兄弟 */}
-      {!isLastChild && (
-        <span
-          className="absolute bottom-0 w-[1.5px] bg-line/60"
-          style={{ left: trunkLeft, top: '50%' }}
-        />
-      )}
-    </div>
-  );
-}
+const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
 export function SessionPickerModal({
   open,
@@ -220,6 +47,8 @@ export function SessionPickerModal({
 }): JSX.Element | null {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
+  const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
+  const language = useChatStore((s) => s.settings?.language ?? 'zh');
   const [query, setQuery] = useState('');
   const [timeField, setTimeField] = useState<TimeField>('updated');
   const [timeRange, setTimeRange] = useState<TimeRange>('all');
@@ -239,9 +68,8 @@ export function SessionPickerModal({
 
   const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
 
-  // 搜索 + 时间筛选叠加 → 按所选字段倒序 → 按首次出现顺序建组（组序由组内最近
-  // 活跃自然决定，与移动端同口径）；排序与行内 timeAgo 均跟随所选时间字段。
-  const groups = useMemo<SessionGroup[]>(() => {
+  // 搜索 + 时间筛选叠加 → 按所选字段倒序 → 复用 @shared/sessionTree 位置分组与树形导轨编排。
+  const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
     const minTs = rangeMinTs(timeRange);
     const tsOf = (m: SessionMeta): number => (timeField === 'created' ? m.createdAt : m.updatedAt);
@@ -251,21 +79,8 @@ export function SessionPickerModal({
       .filter((m) => tsOf(m) >= minTs)
       .slice()
       .sort((a, b) => tsOf(b) - tsOf(a));
-    const map = new Map<string, SessionMeta[]>();
-    for (const m of sorted) {
-      const source = worktreeDisplayRoot(m.worktree, m.cwd);
-      const key = m.chatMode === 'work' && source ? source : '';
-      const list = map.get(key);
-      if (list) list.push(m);
-      else map.set(key, [m]);
-    }
-    return [...map.entries()].map(([key, list]) => ({
-      key,
-      label: key ? baseName(key) : t('cronPickerChats'),
-      isChat: !key,
-      sessions: list,
-    }));
-  }, [sessions, query, timeField, timeRange, t]);
+    return buildCronTreeGroups(sorted, sessions, workspaces, t('cronPickerChats'), collapsedIds);
+  }, [sessions, workspaces, query, timeField, timeRange, collapsedIds, t]);
 
   if (!mounted) return null;
 
@@ -372,10 +187,10 @@ export function SessionPickerModal({
             <div className="py-10 text-center text-ui text-ink-faint">{t('cronPickerEmpty')}</div>
           ) : (
             groups.map((g) => {
-              // 组头三态统计当前可见（搜索+时间筛选后）的全部行（含已绑定行）。
               const rows = g.sessions;
               const onCount = rows.filter((m) => checked.has(m.id)).length;
-              const tri: 'all' | 'some' | 'none' = rows.length > 0 && onCount === rows.length ? 'all' : onCount > 0 ? 'some' : 'none';
+              const tri: 'all' | 'some' | 'none' =
+                rows.length > 0 && onCount === rows.length ? 'all' : onCount > 0 ? 'some' : 'none';
               return (
                 <div key={g.key || '__chat__'}>
                   <button
@@ -394,118 +209,104 @@ export function SessionPickerModal({
                       </span>
                     )}
                     <span className="flex w-[13px] shrink-0 items-center justify-center self-center">
-                      {g.isChat ? <MessageSquare size={11} /> : <Folder size={11} />}
+                      <CronGroupIcon kind={g.kind} className={g.kind === 'workspace' ? 'text-accent' : ''} />
                     </span>
                     <Tip content={g.label} onlyOverflow>
                       <span className="min-w-0 flex-1 truncate">{g.label}</span>
                     </Tip>
                     {rows.length > 0 && (
-                      <span className="shrink-0 tabular-nums">{t('cronPickerSelCount', { n: onCount, total: rows.length })}</span>
+                      <span className="shrink-0 tabular-nums">
+                        {t('cronPickerSelCount', { n: onCount, total: rows.length })}
+                      </span>
                     )}
                   </button>
-                  <div className="space-y-0.5">
-                    {(() => {
-                      const arranged = arrangeModalSessions(g.sessions, sessions);
-                      const visibleRows = filterCollapsedRows(arranged, collapsedIds);
-                      return visibleRows.map((row) => {
-                        const m = row.meta;
-                        const on = checked.has(m.id);
-                        const isSwitched = Boolean(row.isBranch && row.parentEngine && row.parentEngine !== m.engine);
-                        const branchFamily = [m.id, ...row.childrenIds];
-                        const allBranchOn = branchFamily.length > 0 && branchFamily.every((id) => checked.has(id));
+                  <div className="space-y-0">
+                    {g.visibleRows.map(({ node, railLines, hasChildRowBelow, childrenCollapsed }) => {
+                      const m = node.item;
+                      const on = checked.has(m.id);
+                      const isSwitched = Boolean(
+                        node.isBranch && node.parentEngine && node.parentEngine !== m.engine,
+                      );
+                      const branchFamily = [m.id, ...node.childrenIds];
+                      const allBranchOn =
+                        branchFamily.length > 0 && branchFamily.every((id) => checked.has(id));
 
-                        const toggleBranch = (e: React.MouseEvent): void => {
-                          e.stopPropagation();
-                          setChecked((prev) => {
-                            const next = new Set(prev);
-                            for (const id of branchFamily) {
-                              if (allBranchOn) next.delete(id);
-                              else next.add(id);
-                            }
-                            return next;
-                          });
-                        };
+                      const toggleBranch = (e: React.MouseEvent): void => {
+                        e.stopPropagation();
+                        setChecked((prev) => {
+                          const next = new Set(prev);
+                          for (const id of branchFamily) {
+                            if (allBranchOn) next.delete(id);
+                            else next.add(id);
+                          }
+                          return next;
+                        });
+                      };
 
-                        return (
-                          <div
-                            key={m.id}
-                            onClick={() => toggle(m.id)}
-                            className="group relative flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left transition hover:bg-bg-hover"
-                            style={{ paddingLeft: `${row.depth * 18 + 8}px` }}
+                      return (
+                        <CronSessionRowFrame
+                          key={m.id}
+                          node={node}
+                          railLines={railLines}
+                          hasChildRowBelow={hasChildRowBelow}
+                          childrenCollapsed={childrenCollapsed}
+                          onToggleCollapse={(e) => toggleCollapse(m.id, e)}
+                          onClick={() => toggle(m.id)}
+                          cardClassName="group relative flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-left transition hover:bg-bg-hover"
+                        >
+                          {/* Checkbox */}
+                          <span
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                              on ? 'border-accent bg-accent text-white' : 'border-line bg-bg-input'
+                            }`}
                           >
-                            {/* 分支拐角导轨引线 */}
-                            {row.isBranch && <ModalBranchRail depth={row.depth} isLastChild={row.isLastChild} />}
+                            {on && <Check size={11} />}
+                          </span>
 
-                            {/* 折叠/展开微型插槽或占位 */}
-                            <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
-                              {row.hasChildren ? (
-                                <button
-                                  type="button"
-                                  tabIndex={-1}
-                                  onClick={(e) => toggleCollapse(m.id, e)}
-                                  aria-label={row.childrenCollapsed ? '展开分支' : '折叠分支'}
-                                  className="flex h-3.5 w-3.5 items-center justify-center text-ink-faint transition hover:text-ink"
-                                >
-                                  <ChevronRight
-                                    size={11}
-                                    className={`transition-transform duration-150 ${row.childrenCollapsed ? '' : 'rotate-90'}`}
-                                  />
-                                </button>
-                              ) : null}
-                            </span>
-
-                            {/* Checkbox */}
-                            <span
-                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
-                                on ? 'border-accent bg-accent text-white' : 'border-line bg-bg-input'
-                              }`}
-                            >
-                              {on && <Check size={11} />}
-                            </span>
-
-                            {/* 引擎图标 + 切引擎/分支微标 */}
-                            <span className="flex shrink-0 items-center gap-1 self-center">
-                              {isSwitched ? (
-                                <Tip content={t('cronPickerSwitched', { engine: row.parentEngine ?? '' })}>
-                                  <span className="text-[10px] font-semibold text-accent">⇄</span>
-                                </Tip>
-                              ) : row.isBranch ? (
-                                <Tip content={t('cronPickerBranch')}>
-                                  <span className="text-[10px] text-ink-faint">↳</span>
-                                </Tip>
-                              ) : null}
-                              <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
-                            </span>
-
-                            {/* 标题 */}
-                            <Tip content={m.title} onlyOverflow>
-                              <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{m.title}</span>
-                            </Tip>
-
-                            {/* 父节点有子分支时：全选本分支快捷按钮 */}
-                            {row.hasChildren && branchFamily.length > 1 && (
-                              <Tip content={allBranchOn ? t('cronPickerDeselectBranch') : t('cronPickerSelectBranch')}>
-                                <button
-                                  type="button"
-                                  onClick={toggleBranch}
-                                  className="flex shrink-0 items-center gap-1 rounded bg-bg-active/80 px-1.5 py-0.5 text-[10px] text-ink-soft opacity-0 transition group-hover:opacity-100 hover:bg-bg-hover hover:text-ink"
-                                >
-                                  <GitBranch size={10} />
-                                  <span className="tabular-nums">
-                                    {branchFamily.filter((id) => checked.has(id)).length}/{branchFamily.length}
-                                  </span>
-                                </button>
+                          {/* 切引擎徽标 + 引擎图标（同引擎仅由树形导轨表达，不渲染 ↳） */}
+                          <span className="flex shrink-0 items-center gap-1 self-center">
+                            {isSwitched && (
+                              <Tip content={t('cronPickerSwitched', { engine: node.parentEngine ?? '' })}>
+                                <span className="text-[10px] font-semibold text-accent">⇄</span>
                               </Tip>
                             )}
+                            <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
+                          </span>
 
-                            {/* 时间 */}
-                            <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
-                              {timeAgo(timeField === 'created' ? m.createdAt : m.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
+                          {/* 标题（剥除尾随括号路径噪声，Tip 保留全量原标题） */}
+                          <Tip content={m.title} onlyOverflow>
+                            <span className="min-w-0 flex-1 truncate text-[13px] leading-[20px] text-ink">
+                              {formatSidebarSessionTitle(m.title)}
                             </span>
-                          </div>
-                        );
-                      });
-                    })()}
+                          </Tip>
+
+                          {/* 父节点有子分支时：全选本分支快捷按钮 */}
+                          {node.hasChildren && branchFamily.length > 1 && (
+                            <Tip
+                              content={
+                                allBranchOn ? t('cronPickerDeselectBranch') : t('cronPickerSelectBranch')
+                              }
+                            >
+                              <button
+                                type="button"
+                                onClick={toggleBranch}
+                                className="flex shrink-0 items-center gap-1 rounded bg-bg-active/80 px-1.5 py-0.5 text-[10px] text-ink-soft opacity-0 transition group-hover:opacity-100 hover:bg-bg-hover hover:text-ink"
+                              >
+                                <GitBranch size={10} />
+                                <span className="tabular-nums">
+                                  {branchFamily.filter((id) => checked.has(id)).length}/{branchFamily.length}
+                                </span>
+                              </button>
+                            </Tip>
+                          )}
+
+                          {/* 时间 */}
+                          <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
+                            {timeAgo(timeField === 'created' ? m.createdAt : m.updatedAt, language)}
+                          </span>
+                        </CronSessionRowFrame>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -514,7 +315,10 @@ export function SessionPickerModal({
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
-          <button onClick={onClose} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft hover:bg-bg-hover">
+          <button
+            onClick={onClose}
+            className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft hover:bg-bg-hover"
+          >
             {t('cancel')}
           </button>
           <button

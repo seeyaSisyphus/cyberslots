@@ -18,6 +18,7 @@
 
 import { baseName } from '@shared/format';
 import { pathKey } from '@shared/remote';
+import { groupSessionsByPosition } from '@shared/sessionTree';
 
 import type { RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
 
@@ -64,35 +65,10 @@ export type WorkspaceRef = Pick<RemoteWorkspaceEntry, 'id' | 'name' | 'folderCou
 export function groupSessionsByProject<
   T extends Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource' | 'workspaceId'>,
 >(sorted: T[], workspaces: ReadonlyArray<WorkspaceRef>, chatLabel = '聊天'): ProjectGroup<T>[] {
-  const wsById = new Map(workspaces.map((w) => [w.id, w]));
-  const groups = new Map<
-    string,
-    { raw: string; kind: PositionGroupKind; workspaceId?: string; label?: string; folderCount?: number; sessions: T[] }
-  >();
-  for (const s of sorted) {
-    const ws = s.workspaceId ? wsById.get(s.workspaceId) : undefined;
-    if (ws) {
-      const key = `ws:${ws.id}`;
-      const hit = groups.get(key);
-      if (hit) hit.sessions.push(s);
-      else groups.set(key, { raw: '', kind: 'workspace', workspaceId: ws.id, label: ws.name, folderCount: ws.folderCount, sessions: [s] });
-      continue;
-    }
-    const raw = projectRawKey(s);
-    const key = raw ? pathKey(raw) : '';
-    const hit = groups.get(key);
-    if (hit) hit.sessions.push(s);
-    else groups.set(key, { raw, kind: key ? 'project' : 'chat', sessions: [s] });
-  }
-  return [...groups.entries()].map(([key, g]) => ({
-    key,
-    kind: g.kind,
-    ...(g.workspaceId !== undefined ? { workspaceId: g.workspaceId } : {}),
-    ...(g.kind === 'project' && g.raw ? { cwd: g.raw } : {}),
-    label: g.label ?? (g.kind === 'chat' ? chatLabel : baseName(g.raw)),
-    ...(g.folderCount !== undefined ? { folderCount: g.folderCount } : {}),
-    sessions: g.sessions,
-  }));
+  return groupSessionsByPosition(sorted, workspaces, {
+    chatLabel,
+    projectKeyOf: projectRawKey,
+  });
 }
 
 /** 分组视图「显示无对话分组」时补齐空组：设置里的每个命名工作区、以及全量
