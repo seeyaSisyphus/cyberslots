@@ -80,6 +80,7 @@ import { applyEvidence, mergeChanges, pathsFor, shellPathMatches, statForAttribu
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import type { FileStatus } from './shadowGit';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
+import { absorbInTracker, linkInTracker } from './changeTrackerAbsorb';
 
 interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
@@ -1736,20 +1737,24 @@ export class ChangeTracker {
     return { entries, widened };
   }
 
-  /**
-   * 把赛马 Builder 会话的变更台账挂到主对话（只记引用，不复制 touched/
-   * turns）。主对话查询/接受/回退时按路径解析回 Builder 会话，保持单一
-   * 事实来源；接受/回退后两边台账天然一致，不会出现「主对话已接受、
-   * Builder 面板仍待接受」的双份账。幂等：重复挂接（重试/重启恢复）安全。
-   */
-  link(hostSessionId: string, builderSessionId: string, builderRoot: string): void {
-    if (!hostSessionId || !builderSessionId || !builderRoot || hostSessionId === builderSessionId) return;
-    this.ensureLoaded(hostSessionId);
-    this.ensureLoaded(builderSessionId);
-    const host = this.state(hostSessionId);
-    if (host.linked.get(builderSessionId) === builderRoot) return;
-    host.linked.set(builderSessionId, builderRoot);
-    this.persist(hostSessionId);
+  private ledgerHostOps() {
+    return {
+      load: (id: string) => this.ensureLoaded(id),
+      rootOf: (id: string) => this.sessionRoots.get(id),
+      canonPaths: (id: string, r: string) => this.ensureCanonicalPaths(id, r),
+      canonAbs: (r: string, p: string) => this.canonicalAbs(r, p),
+      stateOf: (id: string) => this.state(id),
+      save: (id: string) => this.persist(id),
+    };
+  }
+
+  /** 挂接赛马会话引用；同区子会话销毁前用 {@link absorb} 吸纳。 */
+  link(hostId: string, srcId: string, srcRoot: string): void {
+    linkInTracker(hostId, srcId, srcRoot, this.ledgerHostOps());
+  }
+
+  absorb(hostId: string, srcId: string, root?: string): void {
+    absorbInTracker(hostId, srcId, root, this.ledgerHostOps());
   }
 
   async listMerged(sessionId: string, root: string, opts?: { includeSuspects?: boolean }): Promise<SessionChangeEntry[]> {
