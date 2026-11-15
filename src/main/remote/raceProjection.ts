@@ -6,7 +6,7 @@
  */
 
 import type { RaceGroup, RaceRole } from '@shared/race';
-import { RACE_ROLES, isTerminalStage, preJudgeFailed, raceAwaitingDecision } from '@shared/race';
+import { RACE_ROLES, isTerminalStage, isWorkStage, preJudgeFailed, raceAwaitingDecision, roleStageAccumulatedMs, stageAccumulatedMs } from '@shared/race';
 import { isRaceRoleBackgroundPending } from '@shared/raceMemberStatus';
 import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
@@ -62,6 +62,11 @@ function roleView(
           sessions.backgroundTasksSnapshot?.(sessionId)?.tasks,
         )
       : false;
+  const active = raceRoleActive(g, role, g.stage);
+  const turnClock = active && !g.interrupted && sessionId ? sessions.turnElapsedFor?.(sessionId) : undefined;
+  const settledRoleMs = roleStageAccumulatedMs(g.stats, g.stage, role);
+  const stageRoleDurationMs =
+    turnClock || settledRoleMs > 0 ? settledRoleMs + (turnClock?.ms ?? 0) : undefined;
   return {
     status: meta?.status,
     ...(backgroundPending ? { backgroundPending: true } : {}),
@@ -69,9 +74,11 @@ function roleView(
     // 同源）：done 恒冲线、在飞工具补「…」都只在那里定义一次。
     activity: raceLatestActivity(messages) ?? undefined,
     finished: raceRoleFinished(g, role, g.stage),
-    active: raceRoleActive(g, role, g.stage),
+    active,
     failed: role === 'preJudge' && preJudgeFailed(g) ? true : undefined,
     contextHandover: handover,
+    ...(turnClock ? { turnElapsedMs: turnClock.ms, turnClockId: turnClock.id } : {}),
+    ...(stageRoleDurationMs !== undefined ? { stageRoleDurationMs } : {}),
     ...tokens,
     ...(cost && cost.costUsd > 0 ? { costUsd: cost.costUsd, ...(cost.costPartial ? { costPartial: true } : {}) } : {}),
   };
@@ -166,11 +173,18 @@ export function toRemoteRaceGroup(
     const m = sessions.metaOf(sid);
     if (m && (activeAt === undefined || m.updatedAt > activeAt)) activeAt = m.updatedAt;
   }
+  const workStage = isWorkStage(g.stage) ? g.stage : undefined;
+  const stageElapsedMs = workStage
+    ? stageAccumulatedMs(g.stats, workStage) +
+      (g.stageAt != null && !g.interrupted ? Math.max(0, Date.now() - g.stageAt) : 0)
+    : undefined;
+  const stageClockId = workStage ? `${g.id}:${workStage}` : undefined;
   return {
     id: g.id,
     prompt: g.prompt,
     stage: g.stage,
     stageAt: g.stageAt,
+    ...(stageElapsedMs !== undefined ? { stageElapsedMs, stageClockId } : {}),
     interrupted: g.interrupted,
     error: g.error,
     repairRound: g.repairRound,

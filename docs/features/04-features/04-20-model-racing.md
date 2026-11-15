@@ -672,4 +672,30 @@
 
 **行为口诀**：**「同行两段字，基线才是线；`self-start` 只留给独行，混排顶格必上飘」**。
 
+## 赛马角色/阶段用时双端可见 —— 角色级耗时投影 + 跨端单调外推 + 首回合统计行补齐（2026-11-15 追加）
+
+**用户诉求**：用户实拍手机端赛马页两张截图报「**赛马执行者看不到进行了多久**」—— 第一张执行环节进行中，执行者卡片右上角只写「进行中」、左下角只写「进行中 →」，底部「赛马统计」虽有 `执行 1h 42m`，但**角色级用时全链路缺失**；第二张点开「执行过程」抽屉，头部仍只有「进行中」而无任何时长。同时追问「**其他环节有这个问题吗**」。
+
+**判据：功能设计遗漏补齐（非纯代码 bug）** —— 逐条排查后确认是**同一处设计缺口在七个环节的连片盲区**：
+
+- **协议层从未投影角色时长** —— `RemoteRaceRoleView` 只有 `status` / `activity` / `finished` / `active` / `failed` / token / 费用，**无任何计时字段**；主进程 `raceProjection.roleView` 也没取任何计时（`SessionManager.turnElapsedFor` 这套现成的回合计时台账从未被赛马投影消费）。
+- **视图层从未留时长槽位** —— 手机端 `RacePage` 角色卡只有状态文字、`RaceLaneSheet` 抽屉头只有状态文字；桌面端虽有 `RaceLane` 的 `· {fmtElapsed(now - turnStart)}`，但 `turnStart` 来自 `scopedMessages` 首条消息时间，**首包返回前是空窗**，且回合停下/冲线后直接消失（回看无记录）。
+- **阶段统计首回合整行消失** —— 双端 `RaceStatsCard` 都只遍历 `stats[stage]` **已落账**的行，`stats[stage]` 为 `undefined` 时（首回合尚无 `turn_end` / `settleStage`）**当前阶段整行不渲染**；桌面端统计卡更只在 `stage === 'done'` 才挂载。
+- **初审等待卡无时长** —— 桌面 `JudgePanel` 的「AI 初审评审中…」卡片是纯 `BrandHero` + 文案，无任何计时。
+- **修复回环单轮耗时未展示** —— `RaceRepairRound` 已落盘 `startedAt` / `endedAt`，但双端均未渲染。
+
+即：**阶段累计用时（契约 273 的「只算 AI 跑的时间」）早已规划并实现，但「单个角色这一棒跑了多久」与「环节进行中的实时用时」两个维度从未规划**，属设计遗漏。
+
+**落地**：
+
+- **① 共享层（`src/shared/race.ts`）** —— `RaceStageStats` 增 `roleDurations?: Partial<Record<RaceRole, number>>`（本阶段内各角色**已落账**的累计 AI 运行时长，旧持久化数据缺省为 0）；新增 `roleStageAccumulatedMs(stats, stage, role)` 与 **`resolveRaceStats(race, currentStageElapsedMs)`（双端统计卡单一真源）** —— 返回 `{ rows, total, liveStage }`，每行带 `settled` 标记与 `durationMs`；当前工作阶段已起表（`stageAt != null` 或 `currentStageElapsedMs > 0`）但**尚无正式落账**时，**合成一条 `settled: false` 的实时占位行**，使首回合阶段行不再整行消失。
+- **② 主进程角色级计时（`src/main/race/raceStatsTracker.ts` + `RaceOrchestrator.ts`）** —— tracker 增 `roleWindows`（角色级运行时窗，独立于阶段墙钟并集）与 `openRoleTurn(g, sessionId)`：开窗时按 `g.sessions` 反查角色与阶段，回合收尾/中止时把该角色本次运行的时长累加进 `g.stats[stage].roleDurations[role]`（**阶段并集 `durationMs` 不重复计**）；`resetAll` / `beginStage` / `settleStage` 三处联动清理与结算。编排器 `runTurn` 在既有 `openTurnWindow(g)` 旁并列开 `openRoleTurnWindow(g, sessionId)`，两者成对闭合。
+- **③ 跨端投影（`src/main/remote/raceProjection.ts` + `src/shared/remote.ts`）** —— `RemoteRaceRoleView` 增 `turnElapsedMs` / `turnClockId`（主进程 `TurnClock` 采样的**在飞回合**已流逝毫秒 + 回合身份键，配对下发）与 `stageRoleDurationMs`（该角色在本阶段的**累计**用时 = 已落账 + 在飞）；`RemoteRaceGroup` 增 `stageElapsedMs` / `stageClockId`（当前阶段累计总用时 + 阶段时钟身份键）。**严格只下发已流逝毫秒，绝不下发起点时间戳**（契约 347：跨端禁止裸减对方时钟）。
+- **④ 跨端单调外推（`src/shared/monotonicClock.ts` + `mobile/src/hooks/useMonotonicElapsed.ts`）** —— 新增共享单调时钟：`stepMonotonicClock` 保证「同一 `clockId` 只前进不后退」（乱序迟到的更小样本整帧忽略）、「`clockId` 变化立即重锚」、「停表不叠加本地增量并按已展示高水位冻结防回跳」；移动端 Hook 只在 `ticking` 为真时启 1s 定时器（停表零开销），老桌面端 / 单测夹具缺省 `elapsedMs` 时回落 `fallbackBaseMs + (now - fallbackSinceMs)`。
+- **⑤ 双端 UI** —— 手机端：新增 `RaceRoleElapsed` 组件（角色卡与抽屉头共用），`RacePage` 规划选手卡 / 裁决实施角色卡右端与 `RaceLaneSheet` 抽屉头副标题行接入；`RaceStatsCard` 与 `RaceStatusPill` 改走 `useMonotonicElapsed` + `resolveRaceStats`（首回合占位行的 token / 费用列显示 `—` 而非 `0`，与已结算值区分）。桌面端：新增 `StageElapsed.tsx`（`useRaceNow` / `StageElapsed` / `SpanElapsed`），`RaceStatsCard` 改走 `resolveRaceStats`；`RaceLane` 的走针**优先取 `chatStore.ui[sessionId].turnStartedAt`**（空闲→忙碌跳变即盖章，消除首包前空窗），缺失时才回落消息组起点；`JudgePanel` 初审等待卡补 `<SpanElapsed>`；`RacePitWall` 阶段耗时改「已落账累计 + 在飞增量」（暂停态保留累计值，不闪 0）；`RaceView` 审计卡 / `BuilderSection`（执行与修复环节）统一挂 `<StageElapsed>`，`RepairRoundView` 逐轮补 `<SpanElapsed>`。
+- **⑥ 关键文件**：`src/shared/race.ts`、`src/shared/race.test.ts`、`src/shared/remote.ts`、`src/shared/monotonicClock.ts`、`src/main/race/raceStatsTracker.ts`、`src/main/race/RaceOrchestrator.ts`、`src/main/remote/raceProjection.ts`、`mobile/src/hooks/useMonotonicElapsed.ts`、`mobile/src/components/RaceRoleElapsed.tsx`、`mobile/src/components/RaceStatsCard.tsx`、`mobile/src/components/RaceStatusPill.tsx`、`mobile/src/components/RaceLaneSheet.tsx`、`mobile/src/pages/RacePage.tsx`、`src/renderer/src/components/race/StageElapsed.tsx`、`src/renderer/src/components/race/RaceStatsCard.tsx`、`src/renderer/src/components/race/RaceLane.tsx`、`src/renderer/src/components/race/JudgePanel.tsx`、`src/renderer/src/components/race/RacePitWall.tsx`、`src/renderer/src/components/race/RaceView.tsx`。
+- **⑦ 验证** —— 定向 `npx vitest run` **52 文件 / 576 例全绿**（新增 `src/shared/monotonicClock.test.ts`、`mobile/src/hooks/useMonotonicElapsed.test.tsx`、`mobile/src/components/RaceElapsed.test.tsx`、`src/renderer/src/components/race/RaceStatsCard.firstTurn.test.tsx` 四组回归锚点；另含 `src/shared/race.test.ts`、`src/main/race/` 全量、`src/main/remote/raceProjection.test.ts`、双端 `RaceStatusPill` / `RaceLaneSheet` / `RacePage`、桌面 `race/` 全部组件）；`npm run typecheck:mobile` 通过；改动文件 `npx oxlint` 0 warning / 0 error；`hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `contract-verify` / `notes-guard` / `check-deps` / `check-engine-literals` / `verify:artifacts` 全部通过（新增越界 0）。`typecheck:node` 与 `typecheck:web` / `typecheck:tests` 各自仅剩**并发会话在途**的 `src/main/engine/qoder/QoderAdapter.ts`（`TS2339`）与 `src/renderer/src/store/chatStore.ts`（`TS2304`）报错，本对话改动文件 **0 错误**。按契约 417 **未跑全量**。**待用户实测**：手机端赛马页各角色卡右端与「执行过程」抽屉头部应显示实时走针用时（执行者首回合未结束时亦可见），底部统计表在首回合即出现当前阶段行（token / 费用显示 `—`）；桌面端泳道头计时在首包返回前即起步，初审等待卡与修复轮次行显示各自耗时。
+
+**行为口诀**：**「角色这一棒跑多久，阶段这一关跑多久，双端一处真源；只发毫秒不发明戳，乱序迟帧永不倒退；首回合先亮行，再补数不填零」**。
+
 > [← 返回总览](../index.md)

@@ -13,7 +13,7 @@ import { RaceHorse } from '../RaceHorse';
 
 import type { EngineId } from '@shared/types';
 import type { RaceGroup, RaceStage, RacerRole } from '@shared/race';
-import { RACER_ROLES, raceOutcome, stageAccumulatedMs as stageElapsedMs, tuneableRolesForStage } from '@shared/race';
+import { RACER_ROLES, raceOutcome, tuneableRolesForStage } from '@shared/race';
 import { raceCommandAllowed } from '@shared/raceMachine';
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { repairReviewRound } from '@shared/raceTranscript';
@@ -34,6 +34,7 @@ import { raceRoleFinished } from '@shared/raceRoleState';
 import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
+import { SpanElapsed, StageElapsed } from './StageElapsed';
 import TuneEntryButton from './TuneEntryButton';
 import { useEscClose } from '../../hooks/useEscClose';
 import { IconButton } from '../IconButton';
@@ -572,6 +573,7 @@ export function RepairRoundView({
         )}
         {decisionKey && <span className="text-ink-faint">· {t(decisionKey)}</span>}
         {entry && !entry.endedAt && <span className="text-accent">· {t('raceRepairRoundRunning')}</span>}
+        {entry && <SpanElapsed startedAt={entry.startedAt} endedAt={entry.endedAt} />}
       </div>
       {!entry && history.length === 0 && (
         <div className="shrink-0 text-[12px] text-ink-faint">{t('raceRepairNoHistory')}</div>
@@ -606,34 +608,6 @@ export function RepairRoundView({
       )}
     </div>
   );
-}
-
-/** 审计进行中用时：每秒跳动的 mm:ss（超 1h 进位 h:mm:ss）。
- *  口径与两端 rail **严格同源** = **该阶段累积的 AI 运行时间**（已结算累计 +
- *  在飞窗实时增量）。旧实现只吃 `stageAt`（当前这段运行窗），中断恢复后
- *  `resume` 清 `stageAt` 会让这块表从 0:00 重走，而同屏的 rail 与统计卡都显示
- *  累计值 —— 同一阶段三块表三个数（2026-09-30 评审发现；用户同日问的
- *  「继续后 rail 时间就是继续后的时间，合理吗」正是同一口径问题）。
- *  无在飞窗（等人工/中断）时仍显示已累计值（不闪 0），与 rail 一致。 */
-function AuditElapsed({ race }: { race: RaceGroup }): JSX.Element | null {
-  const [now, setNow] = useState(() => Date.now());
-  const ticking = race.stageAt != null;
-  useEffect(() => {
-    if (!ticking) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [ticking]);
-  const accumulated = stageElapsedMs(race.stats, 'auditing');
-  const live = race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
-  const totalMs = accumulated + live;
-  if (totalMs <= 0) return null;
-  const s = Math.floor(totalMs / 1000);
-  const m = Math.floor(s / 60);
-  const h = Math.floor(m / 60);
-  const mm = String(m % 60).padStart(2, '0');
-  const ss = String(s % 60).padStart(2, '0');
-  const text = h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-  return <span className="font-mono text-[10.5px] font-normal tabular-nums text-ink-faint">{text}</span>;
 }
 
 /** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
@@ -861,7 +835,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
                 <>
                   <BrandSpinner size={11} color="var(--accent)" />
                   <span>{t('raceLaneRunning')}</span>
-                  <AuditElapsed race={race} />
+                  <StageElapsed race={race} stage="auditing" />
                   {auditorSessionId && (
                     <Tip content={auditorCancelling ? t('stopping') : t('raceLaneStopTitle')}>
                       <button
@@ -897,7 +871,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
               ) : auditorStopped ? (
                 <>
                   <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
-                  <AuditElapsed race={race} />
+                  <StageElapsed race={race} stage="auditing" />
                   {/* 重试必须走编排器的「重试当前阶段」：审计员停摆 = 整个阶段链已死
                       （safe() 已落 interrupted/error，顶部横幅带同一入口）。直接给会话
                       发「继续」是**假修复** —— 阶段链不会因此复活，审计产物也没人收。 */}
@@ -911,7 +885,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
                   </Tip>
                 </>
               ) : (
-                <AuditElapsed race={race} />
+                <StageElapsed race={race} stage="auditing" />
               )}
             </>
           )}
@@ -1068,20 +1042,14 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       sendSteering={building && builderSessionId ? sendBuilderSteering : undefined}
     />
   );
-  // done 分支直接挂在 flex-col 下，需要 self-start 防止按钮横向铺满；
-  // 执行/修复分支与 TuneEntryButton 同处横向行（items-baseline），不得挂 self-start，
-  // 否则右侧文字会顶格上飘 ~4px，与「调整角色」基线错位（2026-11-15 用户报障）。
-  const doneLayout = race.stage === 'done' && !review;
-  const openLink = race.sessions.builder ? (
+  const openLink = race.sessions.builder && (
     <button
       onClick={() => void openBuilderSession(race.sessions.builder!)}
-      className={`max-w-full shrink-0 text-left text-[12px] text-accent transition hover:underline${
-        doneLayout ? ' self-start' : ''
-      }`}
+      className="shrink-0 self-start text-[12px] text-accent transition hover:underline"
     >
       {t('raceOpenBuilder')}
     </button>
-  ) : null;
+  );
   const laneZoom = zoomed && (
     <LaneZoom
       title={t('raceRoleBuilder')}
@@ -1125,13 +1093,16 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
           此前审计卡用 `max-h-[60vh] shrink-0` 时，1024×728 窗口下它会独占整个
           容器，泳道被压成一条标题（用户报「执行者都被压没了」）。 */}
       <div className="flex min-h-[45%] min-w-0 flex-1 flex-col">{lane}</div>
-      {/* 行内文字必须走 items-baseline：「调整角色」按钮（11.5px）与「打开执行会话」
-          （12px）字号不同，items-center 只对齐行盒，基线仍差 ~4px（2026-11-15 逐像素实测）。 */}
-      <div className="flex shrink-0 flex-wrap items-baseline gap-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
         {!race.interrupted && (race.stage === 'building' || race.stage === 'repairing') && (
           <TuneEntryButton onClick={openTune} compact />
         )}
         {openLink}
+        {building && (
+          <span className="ml-auto flex items-center gap-1 text-[11px] text-ink-faint">
+            <StageElapsed race={race} stage={race.stage === 'repairing' ? 'repairing' : 'building'} />
+          </span>
+        )}
       </div>
       {!hideAudit && (race.audit || race.stage === 'auditing') && <AuditCard race={race} review={review} layout="dock" />}
       {laneZoom}

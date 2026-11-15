@@ -20,6 +20,7 @@ import { ENGINE_LABELS } from '../EngineIcon';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import ArtifactZoom from './ArtifactZoom';
 import RaceLane from './RaceLane';
+import { SpanElapsed } from './StageElapsed';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
 import { Tip } from '../Tip';
@@ -93,6 +94,10 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   // AI 初审评审中：显示等待态 + 3 行滚动区播放最新 streaming 输出（可观测性）。
   const preJudgeActive = race.preJudgeMode && race.preJudgeMode !== 'off' && !hasPreJudge && !race.adopt;
   const preJudgeSessionId = race.sessions?.preJudge;
+  const preJudgeTurnStart = useChatStore((s) =>
+    preJudgeSessionId ? s.ui[preJudgeSessionId]?.turnStartedAt : undefined,
+  );
+  const preJudgeSince = !race.interrupted ? (preJudgeTurnStart ?? race.stageAt) : undefined;
   const preJudgeMeta = useChatStore((s) => s.sessions.find((m) => m.id === preJudgeSessionId));
   const preJudgeMessages = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.messages : undefined,
@@ -119,7 +124,10 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
     return (
       <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel py-6">
         <BrandHero size={48} />
-        <span className="text-[12.5px] text-ink-soft">{t('racePreJudgeReviewing')}</span>
+        <span className="flex items-center gap-1.5 text-[12.5px] text-ink-soft">
+          <span>{t('racePreJudgeReviewing')}</span>
+          <SpanElapsed startedAt={preJudgeSince} className="font-mono text-[11.5px] tabular-nums text-ink-faint" />
+        </span>
         {/* 固定 3 行（48px）预览槽位：初审流式正文每拍长度不同，卡片高度严禁
             跟着伸缩（2026-10-27 用户报障「内容变多变少引起高度跳变」）。空正文
             时槽位照常占位、只清空内容，卡片高度恒定。 */}

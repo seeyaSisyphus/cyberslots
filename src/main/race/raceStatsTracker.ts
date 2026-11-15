@@ -15,9 +15,30 @@
  * 最后一个窗关闭时才把整段区间结转进 stats。
  */
 
-import type { RaceEvent, RaceGroup, RaceStageStats, RaceWorkStage } from '@shared/race';
-import { isWorkStage } from '@shared/race';
+import type { RaceEvent, RaceGroup, RaceRole, RaceStageStats, RaceWorkStage } from '@shared/race';
+import { RACE_ROLES, isWorkStage } from '@shared/race';
 import type { UsageInfo } from '@shared/types';
+
+function mergeRoleDurations(
+  prev?: Partial<Record<RaceRole, number>>,
+  delta?: Partial<Record<RaceRole, number>>,
+): Partial<Record<RaceRole, number>> | undefined {
+  if (!prev && !delta) return undefined;
+  const merged: Partial<Record<RaceRole, number>> = { ...prev };
+  if (delta) {
+    for (const [role, ms] of Object.entries(delta) as [RaceRole, number | undefined][]) {
+      if (ms !== undefined && ms > 0) merged[role] = (merged[role] ?? 0) + ms;
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function roleForSession(g: RaceGroup, sessionId: string): RaceRole | undefined {
+  for (const role of RACE_ROLES) {
+    if (g.sessions[role] === sessionId) return role;
+  }
+  return undefined;
+}
 
 /** tracker 需要的宿主能力（编排器注入；叶子模块不反向依赖编排器）。 */
 export interface RaceStatsHost {
@@ -36,6 +57,9 @@ export class RaceStatsTracker {
    *  的时刻。并集语义的关键 —— 并发窗各自关窗时不能各记一段，必须等最后
    *  一个窗关闭、用这个统一起点结算（否则双人赛马会少算重叠部分）。 */
   private readonly busySince = new Map<string, { at: number; stage: RaceWorkStage }>();
+  /** 当前阶段在飞的角色级运行时窗（raceId → 窗口 id → { startedAt, stage, role }）。
+   *  仅负责结转每个角色在本阶段内的累计耗时 `roleDurations`，不干扰阶段墙钟并集。 */
+  private readonly roleWindows = new Map<string, Map<number, { startedAt: number; stage: RaceWorkStage; role: RaceRole }>>();
   private windowSeq = 0;
 
   constructor(private readonly host: RaceStatsHost) {}
@@ -47,6 +71,7 @@ export class RaceStatsTracker {
   resetAll(groups: Iterable<RaceGroup>): void {
     for (const g of groups) {
       this.turnWindows.delete(g.id);
+      this.roleWindows.delete(g.id);
       this.busySince.delete(g.id);
       g.stageAt = undefined;
     }
@@ -98,11 +123,39 @@ export class RaceStatsTracker {
     };
   }
 
+  /** 开一个角色级回合耗时窗：回合结束/中止时将该角色在本阶段本次运行的时长
+   *  累加进 `g.stats[stage].roleDurations[role]`（阶段并集 `durationMs` 不重复计）。 */
+  openRoleTurn(g: RaceGroup, sessionId: string): () => void {
+    const stage = g.stage;
+    const role = roleForSession(g, sessionId);
+    if (!role || !isWorkStage(stage)) return () => undefined;
+    const id = ++this.windowSeq;
+    let windows = this.roleWindows.get(g.id);
+    if (!windows) {
+      windows = new Map();
+      this.roleWindows.set(g.id, windows);
+    }
+    windows.set(id, { startedAt: Date.now(), stage, role });
+    let closed = false;
+    return () => {
+      if (closed) return;
+      closed = true;
+      const cur = this.roleWindows.get(g.id);
+      const win = cur?.get(id);
+      if (!cur || !win) return;
+      cur.delete(id);
+      if (cur.size === 0) this.roleWindows.delete(g.id);
+      const ms = Math.max(0, Date.now() - win.startedAt);
+      if (ms > 0) this.bump(g, win.stage, { roleDurations: { [win.role]: ms } });
+    };
+  }
+
   /** 结算某赛马全部在飞窗口并停表（赛马收官/中止/阶段切换/阶段链整体退场时
    *  调用）—— 防止残留窗让「无 AI 在跑」被误判成在跑（stageAt 不落空）。
    *  并发窗同样只按整段忙区间结算一次（起点取首窗开启时刻）。 */
   settleStage(g: RaceGroup): void {
     this.closeWindows(g);
+    this.closeRoleWindows(g);
     if (!this.turnWindows.has(g.id) && g.stageAt !== undefined) g.stageAt = undefined;
   }
 
@@ -111,6 +164,7 @@ export class RaceStatsTracker {
    *  只清 turnWindows 会让下一个窗误判成「非首窗」而不记起点、不起表。 */
   beginStage(g: RaceGroup): void {
     this.turnWindows.delete(g.id);
+    this.roleWindows.delete(g.id);
     this.busySince.delete(g.id);
     g.stageAt = undefined;
   }
@@ -166,6 +220,7 @@ export class RaceStatsTracker {
   /** 往某阶段的累计桶加增量，随后持久化并推 race.stats。 */
   bump(g: RaceGroup, stage: RaceWorkStage, delta: Partial<RaceStageStats>): void {
     const prev = g.stats?.[stage] ?? { durationMs: 0, inputTokens: 0, outputTokens: 0 };
+    const roleDurations = mergeRoleDurations(prev.roleDurations, delta.roleDurations);
     g.stats = {
       ...g.stats,
       [stage]: {
@@ -174,10 +229,33 @@ export class RaceStatsTracker {
         outputTokens: prev.outputTokens + (delta.outputTokens ?? 0),
         cachedTokens: (prev.cachedTokens ?? 0) + (delta.cachedTokens ?? 0),
         costUsd: (prev.costUsd ?? 0) + (delta.costUsd ?? 0),
+        ...(roleDurations ? { roleDurations } : {}),
       },
     };
     this.host.touch(g);
     this.host.emit(g.id, { type: 'race.stats', stats: g.stats });
+  }
+
+  /** 关并结算所有在飞的角色耗时窗（settleStage 调用）。 */
+  private closeRoleWindows(g: RaceGroup): void {
+    const windows = this.roleWindows.get(g.id);
+    if (!windows) return;
+    this.roleWindows.delete(g.id);
+    const now = Date.now();
+    const byStage = new Map<RaceWorkStage, Partial<Record<RaceRole, number>>>();
+    for (const win of windows.values()) {
+      const ms = Math.max(0, now - win.startedAt);
+      if (ms <= 0) continue;
+      let bucket = byStage.get(win.stage);
+      if (!bucket) {
+        bucket = {};
+        byStage.set(win.stage, bucket);
+      }
+      bucket[win.role] = (bucket[win.role] ?? 0) + ms;
+    }
+    for (const [stage, roleDurations] of byStage) {
+      this.bump(g, stage, { roleDurations });
+    }
   }
 
   /** 关窗并结转整段忙区间（settleStage 的内部实现）。 */

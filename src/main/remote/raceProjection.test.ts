@@ -463,3 +463,61 @@ describe('raceProjection · backgroundPending（后台挂起等 drain）', () =>
     ).toBeUndefined();
   });
 });
+
+describe('raceProjection · 角色与阶段单调计时投影', () => {
+  it('活跃角色投影 TurnClock 的 turnElapsedMs/turnClockId 及累加 stageRoleDurationMs', () => {
+    const g = makeRace({
+      stage: 'building',
+      sessions: { builder: 'sBuild', racerA: 'sA' },
+      stats: {
+        building: {
+          durationMs: 90_000,
+          inputTokens: 100,
+          outputTokens: 50,
+          roleDurations: { builder: 90_000 },
+        },
+      },
+      stageAt: Date.now() - 12_000,
+    });
+    const sessions = {
+      ...sessionsMock({}, [meta('sBuild', 'running'), meta('sA', 'idle')]),
+      turnElapsedFor: (sid: string) => (sid === 'sBuild' ? { id: 'sBuild:2', ms: 12_500 } : undefined),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.builder?.turnElapsedMs).toBe(12_500);
+    expect(r.roleViews.builder?.turnClockId).toBe('sBuild:2');
+    expect(r.roleViews.builder?.stageRoleDurationMs).toBe(102_500);
+    expect(r.stageClockId).toBe(`${g.id}:building`);
+    expect(r.stageElapsedMs).toBeGreaterThanOrEqual(101_900);
+    expect(r.stageElapsedMs).toBeLessThan(105_000);
+  });
+
+  it('停表或非活跃阶段（done/interrupted）不外发 live turnElapsedMs，保留本阶段已落账时长', () => {
+    const g = makeRace({
+      stage: 'building',
+      interrupted: true,
+      sessions: { builder: 'sBuild' },
+      stats: {
+        building: {
+          durationMs: 45_000,
+          inputTokens: 10,
+          outputTokens: 5,
+          roleDurations: { builder: 45_000 },
+        },
+      },
+      stageAt: Date.now() - 8_000,
+    });
+    const sessions = {
+      ...sessionsMock({}, [meta('sBuild', 'idle')]),
+      turnElapsedFor: () => ({ id: 'sBuild:1', ms: 8_000 }),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.builder?.turnElapsedMs).toBeUndefined();
+    expect(r.roleViews.builder?.turnClockId).toBeUndefined();
+    expect(r.roleViews.builder?.stageRoleDurationMs).toBe(45_000);
+    // interrupted 停表，stageElapsedMs 只保留已结算值
+    expect(r.stageElapsedMs).toBe(45_000);
+  });
+});

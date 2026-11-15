@@ -24,6 +24,7 @@ import RaceArtifactSheet from '../components/RaceArtifactSheet';
 import RaceLaneSheet from '../components/RaceLaneSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
 import RaceDecisionCard from '../components/RaceDecisionCard';
+import { RaceRoleElapsed } from '../components/RaceRoleElapsed';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { auditSummaryFallback, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
@@ -978,6 +979,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         <span className="whitespace-nowrap text-[10.5px] leading-none" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
                           {statusText}
                         </span>
+                        <RaceRoleElapsed
+                          raceId={race.id}
+                          stage={race.stage}
+                          role={role}
+                          view={view}
+                          running={status === 'running'}
+                        />
                       </div>
                     </div>
                     {view?.activity && (
@@ -1075,9 +1083,18 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           {engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, locale, { short: true })}
                         </span>
                       )}
-                      <span className="ml-auto shrink-0 whitespace-nowrap text-[10.5px] leading-none" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
-                        {statusText}
-                      </span>
+                      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                        <span className="whitespace-nowrap text-[10.5px] leading-none" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                          {statusText}
+                        </span>
+                        <RaceRoleElapsed
+                          raceId={race.id}
+                          stage={race.stage}
+                          role={role}
+                          view={view}
+                          running={status === 'running'}
+                        />
+                      </div>
                     </div>
                     {view?.activity && (
                       <div

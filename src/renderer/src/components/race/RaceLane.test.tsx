@@ -305,4 +305,19 @@ describe('RaceLane · 泳道内容区底部留白', () => {
 
     useRaceStore.setState({ races: {} });
   });
+
+  it('首条消息尚未到达前即从 chatStore.ui.turnStartedAt 起表走针', async () => {
+    Object.assign(window.cyberslots, { sessionShadowRefusal: vi.fn().mockResolvedValue(null) });
+    const now = Date.now();
+    const prevUi = useChatStore.getState().ui['sess-builder'];
+    useChatStore.setState({
+      ui: { 'sess-builder': { ...prevUi, messages: [], turnStartedAt: now - 15_000 } },
+    } as never);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="执行者" subtitle="" badge="🔨" sessionId="sess-builder" tone="neutral" running />);
+    });
+    expect(container.textContent).toMatch(/1[45]s/);
+  });
 });

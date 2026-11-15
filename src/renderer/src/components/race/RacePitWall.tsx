@@ -15,7 +15,7 @@
 import { useEffect, useState } from 'react';
 
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
-import { preJudgeFailed } from '@shared/race';
+import { preJudgeFailed, stageAccumulatedMs } from '@shared/race';
 import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
 import {
   preJudgeVisible,
@@ -33,6 +33,7 @@ import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { FinishFlag } from './RaceStatusPill';
+import { useRaceNow } from './StageElapsed';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { EdgeFade } from '../FadeScroll';
 import { useEdgeFade } from '../../hooks/useEdgeFade';
@@ -201,17 +202,20 @@ function RacePitChip({
 }
 
 
-/** 阶段计时：有 AI 在跑（since 非空）时每秒走针；等人工/回看不续跑计时。 */
-function StageElapsed({ since, live }: { since?: number; live: boolean }): JSX.Element | null {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!live || since == null) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [live, since]);
-  if (since == null) return null;
-  return <span className="tabular-nums">{fmtElapsed(Math.max(0, now - since))}</span>;
+/** 阶段计时：已落账累计 + 在飞窗实时增量（停表/回看保留累计值，不闪 0）。 */
+function PitStageElapsed({
+  accumulatedMs,
+  since,
+  live,
+}: {
+  accumulatedMs: number;
+  since?: number;
+  live: boolean;
+}): JSX.Element | null {
+  const now = useRaceNow(live && since != null);
+  const totalMs = accumulatedMs + (since != null ? Math.max(0, now - since) : 0);
+  if (totalMs <= 0) return null;
+  return <span className="tabular-nums">{fmtElapsed(totalMs)}</span>;
 }
 
 /** 态势条右端 meta：当前阶段实时用时 + 已入账的阶段 token/费用。 */
@@ -219,13 +223,14 @@ function RacePitMeta({ race, stage, live }: { race: RaceGroup; stage: RaceStage;
   const t = useT();
   const stats = (stage === 'config' || stage === 'done' ? undefined : race.stats?.[stage]);
   const since = live && race.stage === stage ? race.stageAt : undefined;
-  if (stats === undefined && since == null) return null;
+  const accumulatedMs = stage === 'config' || stage === 'done' ? 0 : stageAccumulatedMs(race.stats, stage);
+  if (stats === undefined && since == null && accumulatedMs <= 0) return null;
   return (
     <div className="race-pit-meta shrink-0">
-      {since != null && (
+      {(since != null || accumulatedMs > 0) && (
         <span className="flex items-center gap-1">
           <span className="text-ink-faint">{t('racePitStageElapsed')}</span>
-          <StageElapsed since={since} live={live} />
+          <PitStageElapsed accumulatedMs={accumulatedMs} since={since} live={live} />
         </span>
       )}
       {stats && (

@@ -1325,6 +1325,12 @@ export interface RemoteRaceRoleView {
   costPartial?: boolean;
   /** 完整对话脉络的实际交接回执；user-only / builder / auditor 缺省。 */
   contextHandover?: import('./raceContext').RaceHandoverReceipt;
+  /** 角色当前在飞回合已流逝时长（ms，由主进程 TurnClock 采样；无活跃回合缺省）。 */
+  turnElapsedMs?: number;
+  /** 活跃回合身份键（与 `turnElapsedMs` 配对用于跨端单调时钟去重/防倒流）。 */
+  turnClockId?: string;
+  /** 角色在当前工作阶段已累计的总 AI 用时（ms：已落账 + 当前在飞；无纪录缺省）。 */
+  stageRoleDurationMs?: number;
 }
 
 /** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */
@@ -1335,6 +1341,11 @@ export interface RemoteRaceGroup {
   /** 当前阶段 **AI 运行窗起点**（无 AI 在跑时缺省 = 停表：等用户决策/批注/
    *  审核、阶段间隙、故障待处理）。手机端走针据此起停，与桌面同口径。 */
   stageAt?: number;
+  /** 当前阶段主进程采样的累计总用时（ms = 已落账 + 当前运行窗）；
+   *  与 `stageClockId` 配对供手机端走单调外推（契约 347），避免跨机时钟差/乱序倒退。 */
+  stageElapsedMs?: number;
+  /** 当前阶段时钟身份键（`raceId:stage`）；切阶段时换键重锚。 */
+  stageClockId?: string;
   interrupted?: boolean;
   error?: string;
   repairRound: number;

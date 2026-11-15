@@ -29,6 +29,7 @@ import { ApprovalCard } from './ApprovalCard';
 import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
+import { RaceRoleElapsed } from './RaceRoleElapsed';
 import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
@@ -528,6 +529,15 @@ export default function RaceLaneSheet({
           <div className="flex items-center gap-1.5 px-4 pb-2.5 pt-1.5 text-[10.5px]">
             {(state === 'stopped' || state === 'waiting') && <span style={mobileMemberDotStyle(state)} />}
             <span style={{ color: stateColor, fontWeight: state === 'running' ? 500 : 400 }}>{stateText}</span>
+            <RaceRoleElapsed
+              raceId={race?.id ?? ''}
+              stage={race?.stage ?? 'config'}
+              role={shownRole}
+              view={view}
+              running={state === 'running'}
+              prefix="· "
+              className="text-[10.5px] leading-normal"
+            />
             {(view?.inputTokens != null || view?.outputTokens != null) && (
               <span className="ml-auto shrink-0 font-mono tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                 ↑ {fmtTokens(view?.inputTokens)} · ↓ {fmtTokens(view?.outputTokens)}

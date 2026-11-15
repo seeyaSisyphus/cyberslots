@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
+import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
 import { useRemoteStore } from '../store/remoteStore';
 import { persistRaceRailDismissed, useRaceRailDismissed } from '../store/raceRailDismiss';
 import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell } from './RailRow';
@@ -471,14 +472,16 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
     setViewArtifactKind(null);
   }, [race?.id]);
 
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    // 走针只在有 AI 在跑时启动（stageAt 为空 = 等人工/无在飞回合 → 停表）。
-    if (!race || race.interrupted || race.stageAt == null) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [race, race?.interrupted, race?.stageAt]);
+  const stageTicking = Boolean(race && !race.interrupted && race.stageAt != null && !isTerminalStage(race.stage));
+  // 走针口径 = **本阶段累积的 AI 运行时间**（优先消费主进程 stageElapsedMs + stageClockId
+  // 走契约 347 单调锚点外推；老桌面/单测夹具缺省 stageElapsedMs 时退回 stageAccumulatedMs + liveMs）。
+  const elapsedMs = useMonotonicElapsed({
+    elapsedMs: race?.stageElapsedMs,
+    clockId: race?.stageClockId,
+    ticking: stageTicking,
+    fallbackBaseMs: race ? stageElapsedMs(race.stats, race.stage) : 0,
+    fallbackSinceMs: race?.stageAt,
+  });
 
   // 当前会话在赛马里的角色槽位：hook 必须在 early return 之前无条件执行（React Hook 规则）。
   const currentRole = useMemo(() => (race ? findSessionRole(race, sessionId) : null), [race, sessionId]);
@@ -534,12 +537,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                   ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
                   : t('raceStageDone')
                 : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
-  // 走针口径 = **本阶段累积的 AI 运行时间**（与桌面同源，见桌面 RaceStatusPill 的
-  // 长注释）：已结算累计 `stats[stage].durationMs` + 在飞窗实时增量。两者不重叠
-  // （窗口关闭时既已入账、stageAt 也清空），故相加不重复计数；人工等待自然停表。
-  const stageAccumulatedMs = stageElapsedMs(race.stats, race.stage);
-  const liveMs = race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
-  const elapsedMs = stageAccumulatedMs + liveMs;
   const elapsed = elapsedMs > 0 ? fmtElapsedClock(elapsedMs) : null;
 
   const handleOpenRace = (): void => {

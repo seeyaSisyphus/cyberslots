@@ -104,6 +104,7 @@ export default function RaceLane({
 }): JSX.Element {
   const t = useT();
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
+  const storeTurnStart = useChatStore((s) => (sessionId ? s.ui[sessionId]?.turnStartedAt : undefined));
   const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
   const handover = meta?.raceHandoverReceipt;
   const cancelling = useChatStore((s) => (sessionId ? !!s.cancelling[sessionId] : false));
@@ -173,15 +174,16 @@ export default function RaceLane({
     return () => window.clearTimeout(t);
   }, [settling]);
   const showBusy = busy || graceBusy;
-  // 当前回合实时用时：起点 = 最后一个 turn_end 之后首条消息的 createdAt
-  // （与 MessageList 活动窗同口径）；本地每秒走针，仅忙碌期走表。
-  const turnStart = useMemo(() => {
+  // 当前回合实时用时：优先消费 chatStore idle→busy 盖章的 turnStartedAt（启动/首字节前
+  // 空窗期即刻起步）；若缺失（回看/单测未种入 turnStartedAt），再回落到消息组起点。
+  const messageTurnStart = useMemo(() => {
     for (let i = scopedMessages.length - 1; i >= 0; i--) {
       if (scopedMessages[i]?.kind === 'turn_end') return scopedMessages[i + 1]?.createdAt;
     }
     // 首个真实回合还没有边界时，从该回合首条新消息起算；绝不回落宿主时间。
     return scopedMessages[0]?.createdAt;
   }, [scopedMessages]);
+  const turnStart = storeTurnStart ?? messageTurnStart;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!showBusy) return;

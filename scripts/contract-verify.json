@@ -1928,6 +1928,31 @@
       "owner": [
         "src/renderer/src/components/race/RaceView.tsx"
       ]
+    },
+    "574": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/monotonicClock.test.ts",
+        "src/shared/race.test.ts",
+        "src/main/race/raceStatsTracker.test.ts",
+        "src/main/remote/raceProjection.test.ts",
+        "mobile/src/hooks/useMonotonicElapsed.test.tsx",
+        "mobile/src/components/RaceElapsed.test.tsx",
+        "src/renderer/src/components/race/RaceStatsCard.firstTurn.test.tsx"
+      ],
+      "owner": [
+        "src/shared/race.ts",
+        "src/shared/monotonicClock.ts",
+        "src/shared/remote.ts",
+        "src/main/race/raceStatsTracker.ts",
+        "src/main/remote/raceProjection.ts",
+        "mobile/src/hooks/useMonotonicElapsed.ts",
+        "mobile/src/components/RaceRoleElapsed.tsx",
+        "mobile/src/components/RaceStatsCard.tsx",
+        "mobile/src/components/RaceStatusPill.tsx",
+        "src/renderer/src/components/race/StageElapsed.tsx",
+        "src/renderer/src/components/race/RaceStatsCard.tsx"
+      ]
     }
   }
 }
