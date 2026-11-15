@@ -39,6 +39,7 @@
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import { finalizeToolLabel, resolveDirectToolLabel, resolveToolFileTarget } from './ompTool';
 import { isAgentToolName, isResidentPresentation, joinsActivityGroup, splitReadSelector, toolPresentationOf, unwrapReadTitle } from './toolPresentation';
+import { formatXAgentMessageView } from './xagentMessageView';
 
 /** 折叠流构建所需的最小消息结构（UnifiedMessage / RemoteMessage 共有字段子集）。 */
 export interface StreamMsg {
@@ -1253,10 +1254,22 @@ export function collapseSnapshotRuns<T extends { kind: string }>(entries: readon
  * 压平成了 `detail`（见 `remote/protocol.ts` 的 tool_call 视图）。此处两者都认 ——
  * 双端共用这一份实现，谁也不必在自己的投影里再抄一遍解析。
  */
-export function agentMessageView(call: { toolName?: string; content?: { text?: string }; detail?: string }): AgentMessageView | undefined {
+export function agentMessageView(call: { toolName?: string; title?: string; content?: { text?: string }; detail?: string }): AgentMessageView | undefined {
+  const raw = call.content?.text ?? call.detail;
+  const xagentView = formatXAgentMessageView(
+    call.toolName,
+    raw,
+    {
+      asRecord,
+      trimmedString,
+      parseResultJson,
+      compactValue,
+    },
+    call.title,
+  );
+  if (xagentView) return xagentView;
   const name = (call.toolName ?? '').toLowerCase();
   if (!isAgentToolName(name)) return undefined;
-  const raw = call.content?.text ?? call.detail;
   if (name === 'listagents' || name === 'list_agents') {
     // ListAgents 的结果是**纯文本花名册**（不是 JSON）—— 走 parseAgentRoster 取计数，
     // 解析成功才带数量；解析不出（在途 / 旧格式）只给动词（调用方回退原文）。
@@ -1311,7 +1324,7 @@ export function agentMessageView(call: { toolName?: string; content?: { text?: s
  * ListAgents 例外：其花名册原文**比「Listed」有用**，但仅在 `parseAgentRoster`
  * **解析成功**时返回原文（真实花名册形态）；非花名册输入（如 JSON 数组）仍返回
  * `undefined`，保住既有「不猜格式」语义。 */
-export function agentMessageDetail(call: { toolName?: string; content?: { text?: string }; detail?: string }): string | undefined {
+export function agentMessageDetail(call: { toolName?: string; title?: string; content?: { text?: string }; detail?: string }): string | undefined {
   const name = (call.toolName ?? '').toLowerCase();
   if (name === 'listagents' || name === 'list_agents') {
     const raw = call.content?.text ?? call.detail;

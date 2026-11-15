@@ -440,10 +440,12 @@ export class CodexTurnStream {
       }
       case 'mcpToolCall': {
         const status = mapItemStatus(String(item.status ?? 'inProgress'));
+        const qualifiedName = `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`;
         this.toolCards.emitUpsert({
           turnId,
           toolCallId: id,
-          title: `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`,
+          title: qualifiedName,
+          toolName: qualifiedName,
           toolKind: 'other',
           status,
         });

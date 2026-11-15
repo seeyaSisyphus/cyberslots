@@ -3437,6 +3437,65 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     // 同名但非代理消息语义（别的引擎自造）→ 解析不出就回落，不会误改动词
     expect(toolLabel({ title: 'Read', toolKind: 'read', toolName: 'read', locations: ['a/b.ts'] } as never)).toEqual({ verb: 'Read', object: 'b.ts' });
   });
+
+  it('cyberslots-agents 五个 XAgent 工具各自渲染语义动词 + 短对象，不再全落成 Messaged', () => {
+    expect(
+      toolLabel({
+        title: 'agent_spawn',
+        toolKind: 'other',
+        toolName: 'mcp__cyberslots-agents__agent_spawn',
+        content: { text: JSON.stringify({ ok: true, taskId: 'xt-1', engine: 'codex', role: 'auditor', access: 'shared' }) },
+      } as never),
+    ).toEqual({ verb: 'Delegated', object: 'auditor · codex' });
+
+    const waitCall = {
+      title: 'agent_wait',
+      toolKind: 'other',
+      toolName: 'mcp__cyberslots_agents__agent_wait',
+      content: {
+        text: JSON.stringify({
+          ok: true,
+          settled: true,
+          tasks: [{ taskId: 'xt-1', engine: 'codex', role: 'auditor', status: 'completed', resultSummary: 'done' }],
+        }),
+      },
+    };
+    expect(toolLabel(waitCall as never)).toEqual({ verb: 'Waited', object: '1 agent' });
+    expect(agentMessageDetail(waitCall)).toContain('xt-1 (auditor · codex): completed — done');
+
+    expect(
+      toolLabel({
+        title: 'agent_send',
+        toolKind: 'other',
+        toolName: 'cyberslots-agents/agent_send',
+        content: { text: JSON.stringify({ ok: true, taskId: 'xt-1', status: 'running', steered: true }) },
+      } as never),
+    ).toEqual({ verb: 'Messaged', object: 'xt-1' });
+
+    expect(
+      toolLabel({
+        title: 'agent_cancel',
+        toolKind: 'other',
+        toolName: 'agent_cancel',
+        content: { text: JSON.stringify({ ok: true, taskId: 'xt-1', cancelled: true, status: 'cancelled' }) },
+      } as never),
+    ).toEqual({ verb: 'Cancelled', object: 'xt-1' });
+
+    expect(
+      toolLabel({
+        title: 'agent_status',
+        toolKind: 'other',
+        toolName: 'mcp:cyberslots-agents:agent_status',
+        content: { text: JSON.stringify({ ok: true, tasks: [{ taskId: 'xt-1', status: 'running' }, { taskId: 'xt-2', status: 'completed' }] }) },
+      } as never),
+    ).toEqual({ verb: 'Checked', object: '2 agents' });
+
+    // 在途无 JSON 结果时只给语义动词、不造对象
+    expect(toolLabel({ title: 'agent_spawn', toolKind: 'other', toolName: 'mcp__cyberslots-agents__agent_spawn' } as never)).toEqual({
+      verb: 'Delegated',
+      object: undefined,
+    });
+  });
 });
 
 describe('snapshotSignature / collapseSnapshotRuns：终态快照相邻折叠', () => {
