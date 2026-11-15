@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -7,7 +7,7 @@ vi.mock('electron', () => ({
   app: { getPath: () => join(tmpdir(), 'cyberslots-warmup-settings-test') },
 }));
 
-import type { AntigravityAccountQuotaView } from '@shared/antigravity';
+import type { AntigravityAccountQuotaView, AntigravityAccountSlotId } from '@shared/antigravity';
 import {
   defaultAntigravityWarmupSettings,
   mergeAntigravityWarmupPatch,
@@ -39,7 +39,7 @@ afterEach(async () => {
   rmSync(join(tmpdir(), 'cyberslots-warmup-settings-test'), { recursive: true, force: true });
 });
 
-function fakeAccount(slot: 1 | 2, rootDir: string): AntigravityAccountEnvironment {
+function fakeAccount(slot: AntigravityAccountSlotId, rootDir: string): AntigravityAccountEnvironment {
   return {
     slot,
     isolated: slot !== 1,
@@ -635,6 +635,100 @@ describe('AntigravityWarmupService', () => {
     const beforeAutoCount = queryCount;
     await svc.tickAuto(false);
     expect(queryCount).toBe(beforeAutoCount);
+  });
+
+  it('支持动态扩展槽位（>= 5）：预热执行、非法/重复槽过滤、数值升序状态与重启台账恢复', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const paidReset = now + 7 * 86_400_000;
+    const warmed = new Set<AntigravityAccountSlotId>();
+
+    for (const slot of [5, 10]) {
+      const credDir = join(root, 'accounts', `slot-${slot}`, 'home', '.gemini', 'antigravity-cli');
+      mkdirSync(credDir, { recursive: true });
+      writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: `fleet-${slot}@example.com` }));
+    }
+
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async (acc) => ({
+        queriedAt: now,
+        windows: [
+          { channel: 'gemini', window: '5h', remainingFraction: 1 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 1, ...(warmed.has(acc.slot) ? { resetsAt: paidReset } : {}) },
+        ],
+      }),
+    });
+    pools.push(pool);
+
+    const execSlots: AntigravityAccountSlotId[] = [];
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          // 刻意传入乱序且含未配置扩展槽 6，验证跳过未配置槽并保持扩展槽执行
+          slots: [10, 5, 6],
+          channels: {
+            thirdParty: { enabled: false },
+            gemini: { enabled: true, modelId: 'gemini-3-flash' },
+            argon: { enabled: false },
+          },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async (opts) => {
+        execSlots.push(opts.account.slot);
+        warmed.add(opts.account.slot);
+        return { outcome: 'ok', modelId: opts.requestedModelId ?? 'gemini-3-flash' };
+      },
+    });
+    services.push(svc);
+
+    await svc.runNow([10, 0, -1, 10000, 10]);
+    expect(execSlots).toEqual([10]);
+    expect(svc.status().accounts).toMatchObject([
+      { slot: 10, results: { gemini: { outcome: 'ok', weeklyResetsAt: paidReset } } },
+    ]);
+
+    // tickAuto(true)：10 本周期已预热则幂等跳过（不再重复触发），6 未配置也跳过，仅预热 5
+    await svc.tickAuto(true);
+    expect(execSlots).toEqual([10, 5]);
+
+    // status() 必须按数值升序（即使 '10' 先插入且字典序 '10' < '5'，结果仍须为 [5, 10]）
+    const status = svc.status();
+    expect(status.accounts.map((a) => a.slot)).toEqual([5, 10]);
+    expect(status.accounts[0]?.results?.gemini).toMatchObject({ outcome: 'ok', weeklyResetsAt: paidReset });
+    expect(status.accounts[1]?.results?.gemini).toMatchObject({ outcome: 'skipped-cooldown', weeklyResetsAt: paidReset });
+
+    // 重启后新实例从 warmup-state.json 恢复动态槽位台账并保持同周期幂等
+    const svcRestarted = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [10, 5, 6],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true, modelId: 'gemini-3-flash' }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async (opts) => {
+        execSlots.push(opts.account.slot);
+        return { outcome: 'ok', modelId: opts.requestedModelId ?? 'gemini-3-flash' };
+      },
+    });
+    services.push(svcRestarted);
+    expect(svcRestarted.status().accounts.map((a) => a.slot)).toEqual([5, 10]);
+
+    await svcRestarted.tickAuto(true);
+    expect(execSlots).toEqual([10, 5]);
+    expect(fakeAccount(5, root).env?.HOME).toBe(join(root, 'slot-5', 'home'));
   });
 
 });
