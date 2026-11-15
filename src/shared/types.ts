@@ -1197,6 +1197,10 @@ export interface QueuedMessage {
     goal?: boolean;
   /** source='cron' 时的任务名（角标 chip / tooltip 展示）。 */
   cronTaskName?: string;
+  /** Causal command identifier correlating enqueue -> turn dispatch -> settlement. */
+  commandId?: string;
+  /** Enqueue timestamp (ms) maintained by main-process OutboxStore. */
+  createdAt?: number;
 }
 
 /** AI diff 行批注（变更面板 / DiffView 内添加，可一键发回 agent）。

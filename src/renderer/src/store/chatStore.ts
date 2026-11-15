@@ -11,6 +11,21 @@ import { useRaceStore } from './raceStore';
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
 import { showCompactSessionError, showToast } from './toastStore';
 import { runContinueTurn } from './continueTurnAction';
+import {
+  bindOutboxSnapshotListener,
+  bridgeCancelSteer,
+  bridgeEnqueue,
+  bridgeMoveQueued,
+  bridgeRemoveQueued,
+  bridgeSteerQueued,
+  flushOutboxPersist,
+  flushQueueSync,
+  isMainOwnedOutbox,
+  isMainOwnedQueueEvent,
+  resetOutboxBridgeForTest,
+  scheduleOutboxPersist,
+  scheduleQueueSync,
+} from './outboxBridge';
 import { clearXAgentAskReturn, initXAgentSubscriptions } from './xagentStore';
 // 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
 // useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
@@ -1142,6 +1157,7 @@ export function resetQueueDispatchForTest(): void {
   queueDispatchArmed.clear();
   for (const timer of queueDispatchTimers.values()) clearTimeout(timer);
   queueDispatchTimers.clear();
+  resetOutboxBridgeForTest();
 }
 /** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
  *  （background 自发回合的 local turnId 可能小于当前回合），避免旧收尾
@@ -1310,83 +1326,8 @@ function evictSessionHistories(set: SetFn, get: GetFn): void {
   });
 }
 
-// ---------------------------------------------------------------- outbox
-
-/** 排队队列落盘防抖（ms）— 变更频率低，短窗口足够，关闭时还有兜底 flush。 */
-const OUTBOX_DEBOUNCE = 300;
-let outboxTimer: ReturnType<typeof setTimeout> | undefined;
-
-function flushOutboxPersist(get: () => ChatState): void {
-  if (outboxTimer) {
-    clearTimeout(outboxTimer);
-    outboxTimer = undefined;
-  }
-  const outbox = get().queues;
-  // 防抖定时器可能在测试/早期启动（preload 桥尚未注入）时触发：缺方法就静默跳过，
-  // 不能从定时器里抛 uncaught TypeError（会把全绿套件的退出码打成 1）。
-  const save = window.cyberslots?.outboxSave;
-  if (typeof save !== 'function') return;
-  void save(outbox).catch((err) =>
-    rlog.error('chat', 'outbox save failed', { sessions: Object.keys(outbox).length }, err),
-  );
-}
-
-/** 队列增删改后触发防抖落盘（重启恢复的唯一持久化通道）。 */
-function scheduleOutboxPersist(get: () => ChatState): void {
-  if (outboxTimer) return;
-  outboxTimer = setTimeout(() => {
-    outboxTimer = undefined;
-    flushOutboxPersist(get);
-  }, OUTBOX_DEBOUNCE);
-}
-
-// ---------------------------------------------------------------- 队列快照推送
-
-/** 队列快照推送防抖（ms）— 手机端 synced 镜像实时同步通道（remote:queue-sync）。 */
-const QUEUE_SYNC_DEBOUNCE = 150;
-let queueSyncTimer: ReturnType<typeof setTimeout> | undefined;
-
-/**
- * 队列项附件分类投影已外移到叶子模块 `./queueAttachments`（契约 448/452：本文件停在
- * 祖父基线，新增纯函数不得继续抬高体量）；口径说明见该模块头部。
- */
-
-/** 全量投影当前 queues → 主进程（转发手机 session.queued + 维护 getQueued 镜像）。
- *  桌面队列是唯一权威：本地增删改/拖拽/steer 确认/user.echo 移除/回合派发消费
- *  全部表现为 queues 变化，手机端据此替换 synced 镜像，实时感知桌面侧操作。 */
-function flushQueueSync(get: () => ChatState): void {
-  if (queueSyncTimer) {
-    clearTimeout(queueSyncTimer);
-    queueSyncTimer = undefined;
-  }
-  const entries = Object.entries(get().queues).map(([sessionId, items]) => ({
-    sessionId,
-    // 附件分类投影：图片只给张数（📷 徽标），文件引用路径保留给手机端魔法贴
-    // 气泡/编辑回填切分——此前 imageCount 混计全附件，带文件胶囊的队列项会被误标为图片。
-    items: items.map((q) => ({
-      id: q.id,
-      text: q.text,
-      ...projectQueuedAttachments(q.attachments),
-      steering: q.steering || undefined,
-      steerAcked: q.steerAcked === false ? false : undefined,
-      goal: q.goal || undefined,
-    })),
-  }));
-  try {
-    window.cyberslots.remoteQueueSync(entries);
-  } catch {
-    /* 推送失败静默（下次队列变更再推） */
-  }
-}
-
-/** 队列变更后防抖推送快照（与 outbox 落盘同手法、更短窗口）。 */
-function scheduleQueueSync(get: () => ChatState): void {
-  if (queueSyncTimer) return;
-  queueSyncTimer = setTimeout(() => {
-    queueSyncTimer = undefined;
-    flushQueueSync(get);
-  }, QUEUE_SYNC_DEBOUNCE);
-}
+// ---------------------------------------------------------------- outbox & queue sync
+// Persist/sync/snapshot helpers live in ./outboxBridge (Contract 448/452).
 
 /** 会话级思考深度落盘串行链（快速连点/快捷键循环时保证最终选择最后落盘）。 */
 const effortWriteChains = new Map<string, Promise<void>>();
@@ -1792,19 +1733,31 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 否则重启后 picker 会回落到引擎默认档（codex 线程档不跨进程保留）。
     const restoredEfforts: Record<string, string> = {};
     for (const m of sessions) if (m.effort) restoredEfforts[m.id] = m.effort;
-    // 恢复排队队列（outbox）：清 steering —— 引擎进程已随上次运行退出，
-    // 不会再有 user.echo 回显，留着会让条目永久卡「引导中」无法自动派发。
+    // 恢复排队队列（outbox）：主进程自有队列下已由 OutboxStore 清理瞬态 steering；
+    // 旧渲染层测试降级模式下仍在此兜底清理。
+    const mainOwned = isMainOwnedOutbox();
+    if (mainOwned) bindOutboxSnapshotListener(set);
     const restoredQueues: Record<string, QueuedMessage[]> = {};
     for (const [sid, items] of Object.entries(outbox)) {
-      if (items?.length) restoredQueues[sid] = items.map((q) => ({ ...q, steering: false, steerAcked: false }));
+      if (items?.length) {
+        restoredQueues[sid] = mainOwned ? items : items.map((q) => ({ ...q, steering: false, steerAcked: false }));
+      }
     }
-    set({ sessions, settings, efforts: restoredEfforts, queues: restoredQueues });
+    if (mainOwned) {
+      set((s) => ({
+        sessions,
+        settings,
+        efforts: restoredEfforts,
+        queues: { ...restoredQueues, ...s.queues },
+      }));
+    } else {
+      set({ sessions, settings, efforts: restoredEfforts, queues: restoredQueues });
+    }
     // 启动首拉待合流汇总表：侧栏分支图标默认高亮的数据源（后续靠回合收尾/
     // 合流面板动作/筛选开关事件驱动增量刷新，无轮询）。
     void get().refreshWorktreePending();
-    // 启动恢复后全量推一次队列快照：预热主进程镜像（session.getQueued 拉取可用），
-    // 并让重连后的手机立即拿到与 outbox 一致的 synced 镜像。
-    flushQueueSync(get);
+    // 启动恢复后全量推一次队列快照（非 mainOwned 时由渲染层兜底推）。
+    if (!mainOwned) flushQueueSync(get);
     rlog.info('app', 'store initialized', { sessions: sessions.length, language: settings.language });
     // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
     // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
@@ -1834,16 +1787,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
         applyEnvelope(set, get, envelope);
       }
     });
-    // 队列快照推送：queues 任一会话变化（引用不等）即防抖广播。桌面队列的
-    // 一切变更（含 remote.* 回写、cron 插入、user.echo 移除、派发消费）都换
-    // 新数组，引用对比即可靠；手机端 synced 镜像据此实时跟随桌面。
+    // 队列快照推送：mainOwned 下由主进程 SessionManager.onQueueSnapshot 直推，
+    // 非 mainOwned（旧单元测试兜底）由渲染层防抖广播。
     queuesSyncUnsubscribe?.();
-    let prevQueues = get().queues;
-    queuesSyncUnsubscribe = useChatStore.subscribe((s) => {
-      if (s.queues === prevQueues) return;
-      prevQueues = s.queues;
-      scheduleQueueSync(get);
-    });
+    if (!mainOwned) {
+      let prevQueues = get().queues;
+      queuesSyncUnsubscribe = useChatStore.subscribe((s) => {
+        if (s.queues === prevQueues) return;
+        prevQueues = s.queues;
+        scheduleQueueSync(get);
+      });
+    } else {
+      queuesSyncUnsubscribe = undefined;
+    }
     // 系统通知点击 → 定位到对应会话（主进程 session:activate 推送）。
     activateUnsubscribe?.();
     activateUnsubscribe = window.cyberslots.onSessionActivate((sessionId) => {
@@ -4235,6 +4191,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   enqueueTo(sessionId, text, attachments, selections, extra) {
+    if (isMainOwnedOutbox()) {
+      bridgeEnqueue(set, sessionId, text, attachments, selections, extra);
+      return;
+    }
     const item: QueuedMessage = {
       // extra.id：手机端入队经 RPC 带来的镜像 id（两端同 id，steer/remove/move
       // 转发按 id 精确命中）；桌面本地入队自行生成。
@@ -4251,11 +4211,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   removeQueued(sessionId, id) {
+    if (isMainOwnedOutbox()) {
+      bridgeRemoveQueued(set, sessionId, id);
+      return;
+    }
     set((s) => ({ queues: { ...s.queues, [sessionId]: (s.queues[sessionId] ?? []).filter((q) => q.id !== id) } }));
     scheduleOutboxPersist(get);
   },
 
   moveQueued(sessionId, from, to) {
+    if (isMainOwnedOutbox()) {
+      bridgeMoveQueued(set, get, sessionId, from, to);
+      return;
+    }
     set((s) => {
       const list = [...(s.queues[sessionId] ?? [])];
       if (from < 0 || from >= list.length || to < 0 || to >= list.length) return {};
@@ -4271,6 +4239,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  codex 注入成功只代表 RPC 被接受 —— 队列项标 steering 保持「引导中」，
    *  等引擎真正消费（user.echo 回显）才移出队列，与官方客户端观感对齐。 */
   async steerQueued(sessionId, id) {
+    if (isMainOwnedOutbox()) return bridgeSteerQueued(get, set, sessionId, id);
     // 已归档会话只读：不发送/不引导排队消息（保留在队列中，还原后继续）。
     if (get().sessions.find((m) => m.id === sessionId)?.archived) return 'none';
     const list = get().queues[sessionId] ?? [];
@@ -4384,6 +4353,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  主进程成功路径会 forward `steer.cancelled`，与这里按返回值清标记是幂等的；
    *  这里主动清一次是为了让 IPC 回执立即可见（事件可能晚到/合并批次）。 */
   async cancelSteer(sessionId, id) {
+    if (isMainOwnedOutbox()) return bridgeCancelSteer(set, sessionId, id);
     const item = (get().queues[sessionId] ?? []).find((q) => q.id === id);
     if (!item) return 'none';
     let result: SteerCancelResult;
@@ -5067,6 +5037,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
   if (event.type === 'turn.started') userStopLatch.delete(sessionId);
   // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
   if (get().ui[sessionId]?.hydrated) touchHistory(sessionId);
+  if (isMainOwnedQueueEvent(event)) return;
   switch (event.type) {
     case 'session.status': {
       // 仅真正开跑才刷新 updatedAt — 预热/唤醒的 starting→idle 过渡
@@ -5619,7 +5590,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // steer 撤回（用户撤回成功 / 引擎自行丢弃）：只清 `steering` 标记、
       // **保留队列项在原位置**（之后按普通排队项在本回合结束后派发）——
       // 不删除、不回填输入框、不把「已撤回」伪装成「已发送」。
-      if (event.type === 'steer.cancelled') {
+      if (!isMainOwnedOutbox() && event.type === 'steer.cancelled') {
         const queue = get().queues[sessionId];
         if (queue?.some((item) => item.id === event.messageId && item.steering)) {
           set((s) => ({
@@ -5639,7 +5610,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       }
       // steer 确认回显（user.echo 携带 messageId）到达 = 引擎真正消费了该
       // 输入 → 移除仍标 steering 的队列项，避免残留「引导中」或二次发送。
-      if (event.type === 'user.echo' && event.messageId) {
+      if (!isMainOwnedOutbox() && event.type === 'user.echo' && event.messageId) {
         const queue = get().queues[sessionId];
         if (queue?.some((item) => item.id === event.messageId)) {
           set((s) => ({
@@ -5751,6 +5722,7 @@ function noteActivity(set: SetFn, get: GetFn, sessionId: string, event: EngineEv
  *  noRetry：一次性探测（不武装重试定时器）——session.dispatching 结束踢出队用，
  *  避免重试循环悬在整个回合上、覆盖 turn.ended 的 userStopped 扣留语义。 */
 function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { noRetry?: boolean }): void {
+  if (isMainOwnedOutbox()) return;
   const existing = queueDispatchTimers.get(sessionId);
   if (existing) clearTimeout(existing);
   queueDispatchTimers.delete(sessionId);

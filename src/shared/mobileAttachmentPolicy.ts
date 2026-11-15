@@ -15,6 +15,7 @@
  * - 非图片附件**不走图片压缩**：原字节读成 base64 直传，GIF/WebP 仍归图片通道。
  */
 
+import { FILE_CHIP_IMAGE_RE } from './fileChips';
 import { MOBILE_IMAGE_COUNT_DEFAULT, RACE_IMAGE_BASE64_MAX, RACE_IMAGE_LIMIT } from './mobileImagePolicy';
 
 export type MobileAttachmentKind = 'image' | 'document';
@@ -380,4 +381,24 @@ export function isRemoteUploadPath(path: string): boolean {
     .toLowerCase()
     .split('/')
     .some((segment) => segment === 'remote-attachments');
+}
+
+/**
+ * 队列项附件分类投影（跨端唯一真源，契约 464）。
+ * 图片仅统计张数；手机上传文档统计张数且不得混入 `fileAttachments`。
+ */
+export function projectQueuedAttachments(attachments: readonly string[] | undefined): {
+  imageCount?: number;
+  documentCount?: number;
+  fileAttachments?: string[];
+} {
+  const atts = attachments ?? [];
+  const imageCount = atts.filter((p) => FILE_CHIP_IMAGE_RE.test(p)).length;
+  const documentCount = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && isRemoteUploadPath(p)).length;
+  const fileAttachments = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && !isRemoteUploadPath(p));
+  return {
+    ...(imageCount > 0 ? { imageCount } : {}),
+    ...(documentCount > 0 ? { documentCount } : {}),
+    ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
+  };
 }

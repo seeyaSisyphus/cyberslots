@@ -60,6 +60,10 @@ export interface TurnSettleOptions {
   /** Optional external bg-drain ledger hooks (e.g. RaceManager tracks `RaceGroup.bgDrainSessions`). */
   onMarkBgDrain?: (sessionId: string, onTimeout: () => void) => void;
   onUnmarkBgDrain?: (sessionId: string) => boolean;
+  /** Optional commandId filter to correlate turn.started/turn.ended with a specific dispatched prompt. */
+  expectedCommandId?: string;
+  /** Resolves commandId owning a given engine turnId (SessionManager.commandIdForTurn). */
+  commandIdForTurn?: (turnId: number) => string | undefined;
   onSettled: (result: TurnSettleResult) => void;
 }
 
@@ -176,9 +180,16 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     attempt(ms);
   };
 
+  const isForeignTurn = (turnId: number | undefined): boolean => {
+    if (!opts.expectedCommandId || turnId === undefined || !opts.commandIdForTurn) return false;
+    const owner = opts.commandIdForTurn(turnId);
+    return owner !== undefined && owner !== opts.expectedCommandId;
+  };
+
   const off = opts.subscribe(sessionId, (event: EngineEvent) => {
     if (!active) return;
     if (event.type === 'turn.started') {
+      if (isForeignTurn(event.turnId)) return;
       recoveryToken += 1;
       clearSettle();
       return;
@@ -195,6 +206,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
       return;
     }
     if (event.type !== 'turn.ended') return;
+    if (isForeignTurn(event.turnId)) return;
     fold(event.usage);
     if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;
     const reason = event.stopReason;

@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IPC } from '@shared/ipc';
-import type { EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { WebContents } from 'electron';
 import { SessionManager } from './SessionManager';
 
@@ -97,86 +97,75 @@ function stubTarget(destroyed = false): { wc: WebContents; send: ReturnType<type
 /** 等 16ms 合批窗口 flush（真实定时器，短等待）。 */
 const flushNow = (): Promise<void> => new Promise((r) => setTimeout(r, 40));
 
-/** 从 send spy 里提取最近一次 engine:event 批次中指定类型的 opId。 */
-function opIdOf(send: ReturnType<typeof vi.fn>, type: string): string {
-  for (const call of send.mock.calls) {
-    const [channel, batch] = call as [string, EngineEventEnvelope[]];
-    if (channel !== IPC.engineEvent) continue;
-    for (const env of batch) {
-      if (env.event.type === type) {
-        const opId = (env.event as { opId?: string }).opId;
-        if (opId) return opId;
-      }
-    }
-  }
-  throw new Error(`no ${type} event with opId sent`);
-}
-
-describe('SessionManager 远程队列回执（ack = 渲染层已应用）', () => {
-  it('渲染层回执 ok 后 enqueueRemote 才 resolve，事件带 opId 与 clientId', async () => {
+describe('SessionManager 远程队列与主进程权威 Outbox', () => {
+  it('enqueueRemote 直接写入主进程 Outbox、推送 outboxSnapshot 与 onQueueSnapshot（按 clientId 幂等）', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'kimi');
+    const live = injectSession(sm, 's1', 'kimi');
+    live.meta.status = 'running';
     const { wc, send } = stubTarget();
+    const snapshots: Array<[string, Array<{ id: string; text: string }>]> = [];
+    sm.onQueueSnapshot = (sid, items) => {
+      snapshots.push([sid, items.map((m) => ({ id: m.id, text: m.text }))]);
+    };
     sm.attach(wc);
 
-    let settled: boolean | undefined;
-    const p = sm.enqueueRemote('s1', 'hello', undefined, 'cid-1').then(() => (settled = true));
-    await flushNow();
-    // flush 后事件已发出，但 ack 未到：Promise 仍未落定（ack ≠ 已转发）。
-    expect(settled).toBeUndefined();
-    const opId = opIdOf(send, 'remote.enqueue');
-    sm.ackRemoteQueueOp(opId, true);
-    await p;
-    expect(settled).toBe(true);
-    // 事件同时携带 clientId（两端同源 id）与 opId（回执关联）。
-    const batch = send.mock.calls[0]![1] as EngineEventEnvelope[];
-    const ev = batch[0]!.event as { type: string; clientId?: string; opId?: string; text?: string };
-    expect(ev).toMatchObject({ type: 'remote.enqueue', clientId: 'cid-1', text: 'hello' });
+    await expect(sm.enqueueRemote('s1', 'hello', undefined, 'cid-1')).resolves.toBe(true);
+    await expect(sm.enqueueRemote('s1', 'hello', undefined, 'cid-1')).resolves.toBe(true);
+
+    expect(sm.outboxSnapshot()['s1']).toEqual([
+      expect.objectContaining({ id: 'cid-1', text: 'hello' }),
+    ]);
+    expect(snapshots).toEqual([['s1', [{ id: 'cid-1', text: 'hello' }]]]);
+    expect(send).toHaveBeenCalledWith(
+      IPC.outboxSnapshot,
+      's1',
+      [expect.objectContaining({ id: 'cid-1', text: 'hello' })],
+    );
+    expect(send.mock.calls.some((call) => call[0] === IPC.engineEvent)).toBe(false);
   });
 
-  it('渲染帧已销毁：立即 reject（不转发、不等超时）', async () => {
+  it('渲染帧已销毁：enqueueRemote 仍写入主进程 Outbox（无窗亦可排队）', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'kimi');
+    const live = injectSession(sm, 's1', 'kimi');
+    live.meta.status = 'running';
     const { wc, send } = stubTarget(true);
     sm.attach(wc);
-    await expect(sm.enqueueRemote('s1', 'x')).rejects.toThrow('renderer unavailable');
+
+    await expect(sm.enqueueRemote('s1', 'headless-msg', undefined, 'cid-h1')).resolves.toBe(true);
+    expect(sm.outboxSnapshot()['s1']).toEqual([
+      expect.objectContaining({ id: 'cid-h1', text: 'headless-msg' }),
+    ]);
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('合批 flush 时渲染帧已销毁：在途操作立即失败（不等 5s 超时）', async () => {
+  it('moveRemoteQueued / removeRemoteQueued 在主进程 Outbox 即时生效并支持幂等', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'kimi');
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
-    const p = sm.removeRemoteQueued('s1', 'q1');
-    // 转发后、flush 前渲染帧销毁（reload 竞态）。
-    (wc as unknown as { isDestroyed: () => boolean }).isDestroyed = () => true;
-    await expect(p).rejects.toThrow('renderer rejected');
-    expect(send).not.toHaveBeenCalled();
+    const live = injectSession(sm, 's1', 'kimi');
+    live.meta.status = 'running';
+    await sm.enqueueRemote('s1', 'first', undefined, 'q1');
+    await sm.enqueueRemote('s1', 'second', undefined, 'q2');
+
+    await expect(sm.moveRemoteQueued('s1', 'q2', 0)).resolves.toBe(true);
+    expect(sm.outboxSnapshot()['s1']?.map((m) => m.id)).toEqual(['q2', 'q1']);
+
+    await expect(sm.removeRemoteQueued('s1', 'q1')).resolves.toBe(true);
+    expect(sm.outboxSnapshot()['s1']?.map((m) => m.id)).toEqual(['q2']);
   });
 
-  it('渲染层回执 ok=false（如 steer 未命中队列项）→ reject', async () => {
+  it('主进程权威队列：steer 未命中队列项 → reject', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'kimi');
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
-    const p = sm.steerRemoteQueued('s1', 'missing', 'text');
-    const assertion = expect(p).rejects.toThrow('renderer rejected');
-    await flushNow();
-    sm.ackRemoteQueueOp(opIdOf(send, 'remote.steer'), false);
-    await assertion;
+    const live = injectSession(sm, 's1', 'kimi');
+    live.meta.status = 'running';
+    await expect(sm.steerRemoteQueued('s1', 'missing', 'text')).rejects.toThrow('queued item not found');
   });
 
-  it('回执超时（5s）reject', async () => {
-    vi.useFakeTimers();
+  it('moveRemoteQueued 项不存在或正在引导时立即 reject', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'kimi');
-    const { wc } = stubTarget();
-    sm.attach(wc);
-    const p = sm.moveRemoteQueued('s1', 'q1', 0);
-    const assertion = expect(p).rejects.toThrow('renderer ack timeout');
-    await vi.advanceTimersByTimeAsync(5_100);
-    await assertion;
+    const live = injectSession(sm, 's1', 'kimi');
+    live.meta.status = 'running';
+    await expect(sm.moveRemoteQueued('s1', 'q1', 0)).rejects.toThrow(
+      'queued item not found or currently steering',
+    );
   });
 
   it('未知 opId 的回执静默忽略（幂等）', () => {

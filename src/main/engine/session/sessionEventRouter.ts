@@ -47,6 +47,8 @@ import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { classifyTurnError, TURN_RETRY_TEXT } from '../turnRetry';
 import { formatLiveTextSnippet, formatToolUpsert, isTowerToolEvent } from './sessionPersistenceHelpers';
+import type { CommandCausalityTracker } from './commandCausality';
+import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { TurnOrdering } from './turnOrdering';
 import type { LiveSession, RenderTarget, TurnErrorEntry } from './sessionTypes';
 
@@ -157,6 +159,25 @@ export interface EventRouterHost {
     origin?: PromptOrigin,
     opts?: { displayText?: string },
   ) => Promise<PromptDeliveryResult>;
+  readonly commandCausality?: Pick<
+    CommandCausalityTracker,
+    'bindTurnStarted' | 'settleByTurn' | 'reopenTurnForRetry' | 'settleDispatched'
+  >;
+  readonly queueCoordinator?: Pick<
+    SessionQueueCoordinator,
+    | 'onTurnStarted'
+    | 'onTurnEnded'
+    | 'onSteerConfirmed'
+    | 'onSteerCancelled'
+    | 'onUserEcho'
+    | 'onRetrySettledOrDismissed'
+    | 'onBackgroundIdleTimeout'
+  >;
+  onTurnSettledWithCommand?: (
+    sessionId: string,
+    event: Extract<EngineStreamEvent, { type: 'turn.ended' }>,
+    commandId?: string,
+  ) => void;
 }
 
 /** 运行时事件路由器：世代过滤、三层归属分发、重试状态机、合批转发与回合文本跟踪。 */
@@ -324,6 +345,7 @@ export class SessionEventRouter {
           attempts: record.attempt,
           message,
         });
+        this.host.commandCausality?.settleDispatched(sessionId, 'error', message);
       },
       onCancelled: (record, reason, notify) => {
         log.info('session', 'turn retry cancelled', {
@@ -338,6 +360,9 @@ export class SessionEventRouter {
             turnId: record.failedTurnId,
             retryId: record.retryId,
           });
+        }
+        if (reason === 'user-cancel') {
+          this.host.commandCausality?.settleDispatched(sessionId, 'cancelled');
         }
       },
       onRecovered: (record) => {
@@ -650,10 +675,12 @@ export class SessionEventRouter {
     }
     if (event.type === 'steer.confirmed') {
       this.host.flushPendingSteerEcho(sessionId, event.messageId, event.turnId);
+      this.host.queueCoordinator?.onSteerConfirmed(sessionId, event.messageId);
       return { stop: true };
     }
     if (event.type === 'steer.cancelled') {
       this.host.cancelPendingSteerEcho(sessionId, event.messageId);
+      this.host.queueCoordinator?.onSteerCancelled(sessionId, event.messageId);
       return { stop: false, event };
     }
     if (event.type === 'tool.upsert') {
@@ -956,6 +983,34 @@ export class SessionEventRouter {
         .catch((err) => log.warn('session', 'turn-end change scan failed', { sessionId: s.meta.id }, err)),
     );
     this.host.notifyBuiltinMcpTurnEnded(s.meta.id);
+    const retrying = this.turnRetryOf(sessionId) !== undefined;
+    const epoch = s.adapterEpoch ?? 0;
+    let settledPrimaryCommandId: string | undefined;
+    if (retrying && nextEvent.userStopped !== true) {
+      this.host.commandCausality?.reopenTurnForRetry(sessionId, epoch, nextEvent.turnId);
+    } else {
+      const reason = nextEvent.userStopped
+        ? 'cancelled'
+        : nextEvent.stopReason === 'error'
+          ? 'error'
+          : nextEvent.stopReason === 'cancelled' || nextEvent.stopReason === 'interrupted'
+            ? 'aborted'
+            : 'completed';
+      const errMsg = nextEvent.stopReason === 'error' ? this.host.turnError.get(sessionId)?.message : undefined;
+      const settled = this.host.commandCausality?.settleByTurn(sessionId, epoch, nextEvent.turnId, {
+        ok: reason === 'completed',
+        reason,
+        error: errMsg,
+      });
+      settledPrimaryCommandId = settled?.primaryCommandId;
+      this.host.onTurnSettledWithCommand?.(sessionId, nextEvent, settledPrimaryCommandId);
+    }
+    this.host.queueCoordinator?.onTurnEnded(sessionId, {
+      stopReason: nextEvent.stopReason,
+      userStopped: nextEvent.userStopped,
+      backgroundPending: nextEvent.backgroundPending,
+      retrying,
+    });
     return nextEvent;
   }
 
@@ -972,6 +1027,7 @@ export class SessionEventRouter {
       this.host.persistMetas();
     }
     this.host.userStopPending.delete(sessionId);
+    this.host.queueCoordinator?.onTurnStarted(sessionId);
     const retry = this.turnRetryOf(sessionId);
     if (retry?.phase === 'running' && retry.activeTurnId === undefined) retry.activeTurnId = event.turnId;
     void this.host.changes.onTurnStart(s.meta.id, s.meta.cwd);
@@ -999,6 +1055,15 @@ export class SessionEventRouter {
     }
     if (event.alive === 0 && event.pending === 0) this.host.flushEngineSubagentApply(s.meta.engine);
     if (event.alive === 0 && event.pending === 0 && s.meta.status === 'idle') this.host.sweepIdleAdapters();
+    if (
+      event.change !== 'reset' &&
+      event.alive === 0 &&
+      event.pending === 0 &&
+      !this.host.turnOpen.has(sessionId) &&
+      !this.host.deferredCompletion.has(sessionId)
+    ) {
+      this.host.queueCoordinator?.onBackgroundIdleTimeout(sessionId);
+    }
   }
 
   private applyGoalUpdateEvent(
@@ -1202,11 +1267,17 @@ export class SessionEventRouter {
     }
     if (event.type === 'turn.started') {
       const ownership = this.host.turnOrdering.completeTurnStart(sessionId, event, ops, !!this.host.sessions.get(sessionId)?.starting);
+      const epoch = this.host.sessions.get(sessionId)?.adapterEpoch ?? 0;
+      const commandId = this.host.commandCausality?.bindTurnStarted(sessionId, epoch, event.turnId, ownership.commandId);
       log.info('session', 'turn started ownership resolved', {
         sessionId,
         turnId: event.turnId,
+        ...(commandId ? { commandId } : {}),
         ...ownership,
       });
+    }
+    if (event.type === 'user.echo' && event.messageId) {
+      this.host.queueCoordinator?.onUserEcho(sessionId, event.messageId);
     }
     const envelope: EngineEventEnvelope = {
       sessionId,

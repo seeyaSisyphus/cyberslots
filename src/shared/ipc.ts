@@ -528,6 +528,12 @@ export const IPC = {
   remoteQueueOpAck: 'remote:queue-op-ack',
   outboxLoad: 'outbox:load',
   outboxSave: 'outbox:save',
+  outboxSnapshot: 'outbox:snapshot',
+  outboxEnqueue: 'outbox:enqueue',
+  outboxRemove: 'outbox:remove',
+  outboxMove: 'outbox:move',
+  outboxSteer: 'outbox:steer',
+  outboxCancelSteer: 'outbox:cancel-steer',
   // HTML 代码块预览（cs-preview:// 自定义协议承载；响应头 CSP 由主进程决定）
   htmlPreviewPublish: 'html-preview:publish',
   htmlPreviewRelease: 'html-preview:release',
@@ -880,11 +886,40 @@ export interface SessionPromptRequest {
   origin?: PromptOrigin;
   /** dispatch = 到达引擎投递点即返回；完整回合仍由主进程 continuation 收尾。 */
   ack?: 'dispatch';
+  /** 因果关联命令 ID（enqueue / dispatch / turn settlement 统一关联）。 */
+  commandId?: string;
   /** 渲染层组装的用户消息完整字段（选区魔法贴/网页调试卡/赛马结果卡）——
    *  主进程权威消息库据此把用户消息落库（渲染层只是视图，不再落盘）。 */
   selections?: ChatSelection[];
   webDebugCard?: WebDebugCard;
   raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+}
+
+export interface OutboxEnqueueRequest {
+  sessionId: string;
+  id?: string;
+  clientId?: string;
+  text: string;
+  attachments?: string[];
+  selections?: ChatSelection[];
+  source?: QueuedMessage['source'];
+  goal?: boolean;
+  cronTaskName?: string;
+  commandId?: string;
+}
+
+export type QueueSteerOutcome = 'steered' | 'dispatched' | 'rejected' | 'not-found';
+
+export interface OutboxMutationResult {
+  sessionId: string;
+  items: QueuedMessage[];
+  enqueued?: QueuedMessage;
+  removed?: QueuedMessage;
+  outcome?: QueueSteerOutcome;
+  fallbackToQueue?: 'moved' | 'head';
+  cancelResult?: SteerCancelResult;
+  error?: string;
+  commandId?: string;
 }
 
 /** 渲染进程经 IPC 转发给主进程落盘的单条日志（与主进程 JSONL 行同构）。 */
@@ -2411,6 +2446,14 @@ export interface CyberSlotsApi {
   remoteQueueConsumed(entry: { sessionId: string; item: RemoteQueueConsumedItem }): void;
   /** 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后回执 opId。 */
   remoteQueueOpAck(opId: string, ok: boolean): Promise<void>;
+  /** 主进程 OutboxStore 是否为唯一排队真源（显式标记，避免 test Proxy mock 误判）。 */
+  readonly mainOwnedOutbox?: boolean;
+  outboxEnqueue(req: OutboxEnqueueRequest): Promise<OutboxMutationResult>;
+  outboxRemove(sessionId: string, itemId: string): Promise<OutboxMutationResult>;
+  outboxMove(sessionId: string, itemId: string, direction: 'up' | 'down' | number): Promise<OutboxMutationResult>;
+  outboxSteer(sessionId: string, itemId: string): Promise<OutboxMutationResult>;
+  outboxCancelSteer(sessionId: string, itemId: string): Promise<OutboxMutationResult>;
+  onOutboxSnapshot(listener: (sessionId: string, items: QueuedMessage[]) => void): () => void;
   // --- 硬件健康度监控（CPU / 内存） ---
   deviceGetMetrics(): Promise<DevicePerformanceMetrics | null>;
   onDeviceMetrics(listener: (metrics: DevicePerformanceMetrics) => void): () => void;

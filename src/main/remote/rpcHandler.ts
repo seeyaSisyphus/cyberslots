@@ -120,7 +120,6 @@ import { buildSessionExportContent, exportFormatExtension, safeFileName } from '
 import { assertFsEditAllowed } from '../fs/guard';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
-import { RemoteQueueAckTimeoutError } from '../engine/session/remoteQueueAckTracker';
 import { sharesWorktree, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import { handleSessionMarkRead, handleSessionResumeInterrupted } from './rpcSessionInterrupted';
@@ -2411,11 +2410,7 @@ export class RpcHandler {
       try {
         await sessions.steerRemoteQueued(meta.id, id, text);
       } catch (err) {
-        if (err instanceof RemoteQueueAckTimeoutError) {
-          log.info(SCOPE, 'queued steer renderer ack pending', { sessionId: meta.id });
-          return { ok: true, pending: true };
-        }
-        log.warn(SCOPE, 'queued steer renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+        log.warn(SCOPE, 'queued steer execution failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
         throw new RemoteError(-32000, 'desktop_queue_unavailable');
       }
       log.info(SCOPE, 'queued steer forwarded via remote', { sessionId: meta.id, chars: text.length });

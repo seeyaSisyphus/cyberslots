@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView, WindowChromeState } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, QueuedMessage, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
@@ -535,6 +535,18 @@ const api: CyberSlotsApi = {
   },
   outboxLoad: () => ipcRenderer.invoke(IPC.outboxLoad),
   outboxSave: (outbox) => ipcRenderer.invoke(IPC.outboxSave, outbox),
+  mainOwnedOutbox: true,
+  outboxEnqueue: (req) => ipcRenderer.invoke(IPC.outboxEnqueue, req),
+  outboxRemove: (sessionId, itemId) => ipcRenderer.invoke(IPC.outboxRemove, sessionId, itemId),
+  outboxMove: (sessionId, itemId, direction) => ipcRenderer.invoke(IPC.outboxMove, sessionId, itemId, direction),
+  outboxSteer: (sessionId, itemId) => ipcRenderer.invoke(IPC.outboxSteer, sessionId, itemId),
+  outboxCancelSteer: (sessionId, itemId) => ipcRenderer.invoke(IPC.outboxCancelSteer, sessionId, itemId),
+  onOutboxSnapshot: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, sessionId: string, items: QueuedMessage[]): void =>
+      listener(sessionId, items);
+    ipcRenderer.on(IPC.outboxSnapshot, wrapped);
+    return () => ipcRenderer.removeListener(IPC.outboxSnapshot, wrapped);
+  },
 
   // HTML 代码块预览（cs-preview:// 自定义协议）：发布/释放 + 两个出口。
   htmlPreviewPublish: (req: HtmlPreviewPublishRequest) => ipcRenderer.invoke(IPC.htmlPreviewPublish, req),

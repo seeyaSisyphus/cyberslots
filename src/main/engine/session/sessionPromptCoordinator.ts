@@ -47,6 +47,7 @@ import { assertTowerBaseSafe } from './sessionPersistenceHelpers';
 import type { SteerEchoTracker } from './steerEchoTracker';
 import type { TurnClock } from './turnClock';
 import type { TurnOrdering } from './turnOrdering';
+import type { CommandCausalityTracker } from './commandCausality';
 import { awaitFirstCommandCatalog, type EngineHandoverReceipt, type LiveSession } from './sessionTypes';
 
 export interface PromptHost {
@@ -123,6 +124,13 @@ export interface PromptHost {
   forward: (sessionId: string, event: EngineEvent) => void;
   touch: (meta: SessionMeta) => void;
   refreshTowerSnapshot: (sessionId: string) => Promise<unknown>;
+  readonly commandCausality?: Pick<
+    CommandCausalityTracker,
+    'registerDispatch' | 'entryOf' | 'settleCommand'
+  >;
+  onUserPromptDispatched?: (sessionId: string) => void;
+  onUserCancel?: (sessionId: string) => void;
+  onDispatchingEnded?: (sessionId: string) => void;
 }
 
 /** 回合投递、排队状态、斜杠与文档预处理、中止与 Steer / Goal 控制协调器。 */
@@ -221,6 +229,7 @@ export class SessionPromptCoordinator {
       this.host.forward(sessionId, { type: 'session.dispatching', active: false });
       const s = this.host.sessions.get(sessionId);
       if (!s || (s.meta.status !== 'running' && s.meta.status !== 'awaiting')) this.clearTurnClock(sessionId);
+      this.host.onDispatchingEnded?.(sessionId);
     } else {
       this.host.dispatchingCount.set(sessionId, n);
     }
@@ -335,6 +344,7 @@ export class SessionPromptCoordinator {
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
+    commandId?: string,
   ): Promise<PromptDeliveryResult> {
     if (this.host.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
@@ -347,6 +357,9 @@ export class SessionPromptCoordinator {
     if (live?.meta.archived && origin === 'user') {
       throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'));
     }
+    if (origin === 'user') this.host.onUserPromptDispatched?.(sessionId);
+    const causalOrigin = origin === 'auto' ? 'auto' : 'user';
+    const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, causalOrigin);
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'prompt' });
     if (!skipAccountRecoveryWait) await this.abortable(ctrl.signal, this.host.agyRecovery.pending(sessionId) ?? Promise.resolve());
@@ -372,10 +385,27 @@ export class SessionPromptCoordinator {
     const run = async (): Promise<PromptDeliveryResult> => {
       let result: PromptDeliveryResult = { delivered: true };
       try {
-        await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, userMsgExtras, dispatchState);
+        await this.promptInner(
+          sessionId,
+          text,
+          attachments,
+          effort,
+          userMessageId,
+          origin,
+          ctrl.signal,
+          markDispatched,
+          userMsgExtras,
+          dispatchState,
+          causalCommandId,
+        );
       } catch (err) {
         this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
-        if (dispatched) throw err;
+        if (dispatched) {
+          if (causalCommandId) {
+            this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
+          }
+          throw err;
+        }
         // 未送达：撤库与 pending；显式中止按预期取消返回，其余错误继续上抛。
         let rolledBack = false;
         if (persisted && userMessageId) {
@@ -392,7 +422,15 @@ export class SessionPromptCoordinator {
           persisted,
           phase,
         });
-        if (!ctrl.signal.aborted) throw err;
+        if (!ctrl.signal.aborted) {
+          if (causalCommandId) {
+            this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
+          }
+          throw err;
+        }
+        if (causalCommandId && !this.host.commandCausality?.entryOf(causalCommandId)?.wasQueued) {
+          this.host.commandCausality?.settleCommand(causalCommandId, 'aborted');
+        }
         log.info('session', 'prompt dispatch cancelled before reaching engine', {
           sessionId,
           userMessageId,
@@ -462,6 +500,7 @@ export class SessionPromptCoordinator {
       displayText?: string;
     },
     dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking') => void },
+    commandId?: string,
   ): Promise<void> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
@@ -472,7 +511,12 @@ export class SessionPromptCoordinator {
     const displayText = userMsgExtras?.displayText ?? text;
     const appendUser = (): void => {
       if (userMessageId) {
-        this.host.turnOrdering.setDispatchOwner(sessionId, { messageId: userMessageId, origin, epoch: s.adapterEpoch ?? 0 });
+        this.host.turnOrdering.setDispatchOwner(sessionId, {
+          messageId: userMessageId,
+          origin,
+          epoch: s.adapterEpoch ?? 0,
+          ...(commandId ? { commandId } : {}),
+        });
         this.host.forward(sessionId, {
           type: 'user.echo',
           turnId: -1,
@@ -709,6 +753,7 @@ export class SessionPromptCoordinator {
 
   async cancel(sessionId: string): Promise<{ goalPauseFailed?: boolean }> {
     log.info('session', 'turn cancel requested', { sessionId });
+    this.host.onUserCancel?.(sessionId);
     const s = this.host.require(sessionId);
     this.host.turnOrdering.clearDispatchOwner(sessionId);
     this.host.cancelTurnRetry(sessionId, 'user-cancel');
@@ -884,11 +929,19 @@ export class SessionPromptCoordinator {
     this.host.steerEcho.clear(sessionId);
   }
 
-  async setGoal(sessionId: string, objective: string, attachments?: string[], userMessageId?: string): Promise<void> {
+  async setGoal(
+    sessionId: string,
+    objective: string,
+    attachments?: string[],
+    userMessageId?: string,
+    commandId?: string,
+  ): Promise<void> {
     const s = this.host.require(sessionId);
     if (s.meta.archived) {
       throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before setting goals'));
     }
+    this.host.onUserPromptDispatched?.(sessionId);
+    const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, 'goal');
     this.host.goalDispatchInFlight.add(sessionId);
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'goal' });
@@ -897,7 +950,12 @@ export class SessionPromptCoordinator {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched, userMessageId);
+      await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched, userMessageId, causalCommandId);
+    } catch (err) {
+      if (causalCommandId) {
+        this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
+      }
+      throw err;
     } finally {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
       this.dispatchingEnd(sessionId);
@@ -913,6 +971,7 @@ export class SessionPromptCoordinator {
     signal: AbortSignal,
     markDispatched: () => void,
     userMessageId?: string,
+    commandId?: string,
   ): Promise<void> {
     throwIfAborted(signal);
     await this.abortable(signal, this.host.ensureRuntime(s));
@@ -921,7 +980,12 @@ export class SessionPromptCoordinator {
     if (!goalable) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
     this.host.agyRecovery.noteGoal(sessionId, objective, attachments);
     if (userMessageId) {
-      this.host.turnOrdering.setDispatchOwner(sessionId, { messageId: userMessageId, origin: 'user', epoch: s.adapterEpoch ?? 0 });
+      this.host.turnOrdering.setDispatchOwner(sessionId, {
+        messageId: userMessageId,
+        origin: 'user',
+        epoch: s.adapterEpoch ?? 0,
+        ...(commandId ? { commandId } : {}),
+      });
       this.host.appendUserMessageFromPrompt(sessionId, { userMessageId, text: objective, attachments, sentAsGoal: true });
     }
     try {

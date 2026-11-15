@@ -342,7 +342,7 @@ export class RaceManager implements RaceSessionHost {
     return meta.id;
   }
 
-  async prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void> {
+  async prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string, commandId?: string): Promise<void> {
     // 安全门预检：角色会话停在审批/提问或仍在跑时，禁止再注入下一阶段
     // prompt —— 先回显后拒绝会把未送达指令留成气泡。
     const blocked = this.sessions.automatedPromptBlockingStatus(sessionId);
@@ -365,7 +365,7 @@ export class RaceManager implements RaceSessionHost {
       // 上面那行标记，复用同一 id 会落成两条同 id 消息。
       isRetry ? undefined : echoMessageId,
     );
-    const delivery = await this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto');
+    const delivery = await this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto', undefined, undefined, undefined, commandId);
     // 投递期被中止（用户点停止 / 回退重置引擎 / 会话被关）时引擎**必然没跑**：
     // 必须 reject —— `runTurn` 只靠 `onTurnEnded` 或 `prompt().catch` 收尾，
     // 旧实现静默 resolve 会让两条路都不触发，阶段链永久悬挂、计时窗不关
@@ -420,7 +420,7 @@ export class RaceManager implements RaceSessionHost {
    *  统计）；含 approx 估算则整体标 approx，由编排器拒记（kimi 不计）。
    *  交卷时按费率表（findPricing + estimateRowCostUsd，与主进程用量统计
    *  同口径）估算 costUsd 一并上报；未匹配费率（如 relay 别名）不传，不计。 */
-  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void): () => void {
+  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void, expectedCommandId?: string): () => void {
     // codex 内部回合的间隔实测可达 3-4s（大任务拆回合、回合间要思考），2s
     // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
     // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
@@ -433,6 +433,8 @@ export class RaceManager implements RaceSessionHost {
       pendingAccountRecovery: (sid) => this.sessions.pendingAccountRecovery?.(sid),
       settleMs,
       logScope: 'race',
+      expectedCommandId,
+      commandIdForTurn: (turnId) => this.sessions.commandIdForTurn(sessionId, turnId),
       onMarkBgDrain: (sid, onTimeout) => this.markBgDrain(sid, onTimeout),
       onUnmarkBgDrain: (sid) => this.unmarkBgDrain(sid),
       onSettled: ({ stopReason, usage, quotaExhausted, contextUsed, resolvedModel }) => {

@@ -76,6 +76,7 @@ export interface UsageRuntimeHost {
   repairLedgerRows: (sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]) => UsageRow[];
   authoritativeRowsFor: (sessionId: string) => AuthoritativeRow[];
   notifyTaskComplete: (meta: SessionMeta) => void;
+  onDeferredRealized?: (sessionId: string) => void;
   flushBackgroundUsage: (sessionId: string, adapterOverride?: FacetedEngineAdapter) => void;
   tagsUsageRepairedOnWrite: (engine: LedgerEngineId) => boolean;
   ownUsageCost: (sessionId: string) => {
@@ -411,6 +412,7 @@ export class SessionUsageRuntimeCoordinator {
         this.host.persistMetas();
         const prefs = this.host.settings.get().notifications;
         if (prefs.taskComplete && !s.meta.title.startsWith('⏰')) this.host.notifyTaskComplete(s.meta);
+        this.host.onDeferredRealized?.(sessionId);
       }, DEFERRED_REALIZE_QUIET_MS),
     );
   }

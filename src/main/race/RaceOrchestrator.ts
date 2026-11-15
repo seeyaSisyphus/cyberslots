@@ -105,7 +105,7 @@ export interface RaceSessionHost {
    *  `echoMessageId` = 回显气泡的消息 id（调用方预生成）：修复回环据此把
    *  每轮修复钉在 builder 会话的具体区间上（回看逐轮切分），拿不到就退化为
    *  整条泳道。 */
-  prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void>;
+  prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string, commandId?: string): Promise<void>;
   /** 取消会话当前回合（剔除选手时就地叫停其运行中回合）。 */
   cancelTurn(sessionId: string): void;
   /** Inject into a role's active turn. False means the adapter did not accept the steer. */
@@ -123,7 +123,7 @@ export interface RaceSessionHost {
    *  为其中命中 provider 缓存的上行子集）；quotaExhausted 标记本次失败是否
    *  坐实为额度耗尽（引擎在 turn.ended 前完成核实）。costUsd 为本次交卷的
    *  估算费用合计（USD，官方名义价；未匹配费率的回合不计，undefined = 无数据）。 */
-  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void): () => void;
+  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void, expectedCommandId?: string): () => void;
   /** Push a race-level event to the renderer. */
   emit(raceId: string, event: RaceEvent): void;
   /** Persist the current set of race groups. */
@@ -1627,6 +1627,7 @@ export class RaceOrchestrator {
       closeTurnWindow();
     };
     return new Promise<string>((resolve, reject) => {
+      const commandId = randomUUID();
       const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd) => {
         this.pendingTurns.delete(sessionId);
         off();
@@ -1656,7 +1657,7 @@ export class RaceOrchestrator {
           return;
         }
         resolve(this.host.transcript(sessionId));
-      });
+      }, commandId);
       this.pendingTurns.set(sessionId, () => {
         off();
         closeWindow();
@@ -1669,7 +1670,7 @@ export class RaceOrchestrator {
       // .catch，若不在此兜住，计时窗就永久留在「AI 在跑」——而这条路径恰恰
       // 就是「等人工审批」本身（停表正是本特性的目的）。
       try {
-        this.host.prompt(sessionId, text, cfg.effort, attachments, echoMessageId).catch((err) => {
+        this.host.prompt(sessionId, text, cfg.effort, attachments, echoMessageId, commandId).catch((err) => {
           this.pendingTurns.delete(sessionId);
           off();
           closeWindow();
