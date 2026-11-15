@@ -8,7 +8,7 @@ import { parse as tomlParse } from 'smol-toml';
 import { spawnSync } from 'node:child_process';
 
 import { spawnProbe } from '../engine/spawnProbe';
-import { parseCliSemverToken } from '../engine/cliVersionProbe';
+import { binaryStatFingerprint, parseCliSemverToken } from '../engine/cliVersionProbe';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -47,25 +47,35 @@ type Json = Record<string, unknown>;
 // 探测（PATH 安装等场景）。缓存策略同 resolveClaude：成功进程级缓存，
 // 失败短 TTL（应用先启动、CLI 后安装无需重启即可检出）。
 
-const versionCache = new Map<string, { value?: string; failedAt?: number }>();
+const versionCache = new Map<string, { value?: string; failedAt?: number; fingerprint?: string }>();
 const versionProbes = new Map<string, Promise<string | undefined>>();
 const VERSION_FAIL_TTL = 300_000;
 /** 作废代数：作废前发出的在途探测不得再把结果写回（替换窗口的失败读数）。 */
 let versionGeneration = 0;
 
 /** 作废 codex/kimi 的版本缓存 —— **引擎 CLI 升级成功后必须调用**。
- *  本模块的 `versionCache` 与 `cliVersionProbe` 一样是「成功后永久缓存」，
- *  不作废就会出现「升级成功但设置页版本号永远不变」（cc-switch #4701 的原始 bug）。
- *  两条探测路径（npm 快路径 / `--version` 兜底）共用本缓存，故一次 clear 即覆盖。 */
+ *  本模块的 `versionCache` 与 `cliVersionProbe` 一样在二进制/包指纹不变时缓存，
+ *  升级后双保险作废。两条探测路径（npm 快路径 / `--version` 兜底）共用本缓存。 */
 export function invalidateEngineConfigVersionCache(): void {
   versionGeneration++;
   versionCache.clear();
   versionProbes.clear();
 }
 
-/** npm 全局包 package.json 的版本快路径；在所有 npm 根里取最高版本。 */
-function npmPkgVersion(...segments: string[]): string | undefined {
-  return newestNpmPackage(segments.join('/'))?.version;
+function npmPkgHit(...segments: string[]) {
+  return newestNpmPackage(segments.join('/'));
+}
+
+function cliVersionFingerprint(key: 'codex' | 'kimi'): { pkgVersion?: string; fingerprint: string } {
+  const pkg = key === 'codex' ? npmPkgHit('@openai', 'codex') : npmPkgHit('@moonshot-ai', 'kimi-code');
+  if (pkg) return { pkgVersion: pkg.version, fingerprint: `npm:${pkg.packageRoot}:${pkg.version}` };
+  try {
+    const spec = key === 'codex' ? resolveCodexCli(['--version']) : resolveKimiCli(['--version']);
+    const env = key === 'codex' ? codexSpawnEnv((spec as { managedRoot?: string }).managedRoot) : kimiSpawnEnv(undefined, spec.command);
+    return { fingerprint: `bin:${binaryStatFingerprint(spec.command, env, spec.args)}` };
+  } catch {
+    return { fingerprint: `err:${key}` };
+  }
 }
 
 /** 从 `--version` 输出提取完整语义化版本串（保留尾巴与第四段，强制边界以防 `2.5.2.1` 误命中 `2.5.2`）。 */
@@ -74,14 +84,18 @@ export function parseCliSemver(stdout: string): string | undefined {
 }
 
 function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
+  const ctx = cliVersionFingerprint(key);
   const cached = versionCache.get(key);
-  if (cached?.value) return cached.value;
-  if (cached?.failedAt && Date.now() - cached.failedAt < VERSION_FAIL_TTL) return undefined;
+  if (cached && cached.fingerprint === ctx.fingerprint) {
+    if (cached.value) return cached.value;
+    if (cached.failedAt && Date.now() - cached.failedAt < VERSION_FAIL_TTL) return undefined;
+  } else if (cached) {
+    versionCache.delete(key);
+  }
   const gen = versionGeneration;
-  const pkg = key === 'codex' ? npmPkgVersion('@openai', 'codex') : npmPkgVersion('@moonshot-ai', 'kimi-code');
-  if (pkg) {
-    if (gen === versionGeneration) versionCache.set(key, { value: pkg });
-    return pkg;
+  if (ctx.pkgVersion) {
+    if (gen === versionGeneration) versionCache.set(key, { value: ctx.pkgVersion, fingerprint: ctx.fingerprint });
+    return ctx.pkgVersion;
   }
   try {
     const spec = key === 'codex' ? resolveCodexCli(['--version']) : resolveKimiCli(['--version']);
@@ -96,29 +110,33 @@ function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
     // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1-rc.1` — 抠第一个完整 semver。
     const ver = parseCliSemver(res.stdout ?? '');
     if (ver) {
-      if (gen === versionGeneration) versionCache.set(key, { value: ver });
+      if (gen === versionGeneration) versionCache.set(key, { value: ver, fingerprint: ctx.fingerprint });
       return ver;
     }
   } catch {
     /* 探测失败 — 落失败缓存 */
   }
-  if (gen === versionGeneration) versionCache.set(key, { failedAt: Date.now() });
+  if (gen === versionGeneration) versionCache.set(key, { failedAt: Date.now(), fingerprint: ctx.fingerprint });
   return undefined;
 }
 
 /** UI 快照版版本探测：走异步 spawn，不阻塞 Electron 主进程。 */
 function probeCliVersionAsync(key: 'codex' | 'kimi'): Promise<string | undefined> {
+  const ctx = cliVersionFingerprint(key);
   const cached = versionCache.get(key);
-  if (cached?.value) return Promise.resolve(cached.value);
-  if (cached?.failedAt && Date.now() - cached.failedAt < VERSION_FAIL_TTL) return Promise.resolve(undefined);
+  if (cached && cached.fingerprint === ctx.fingerprint) {
+    if (cached.value) return Promise.resolve(cached.value);
+    if (cached.failedAt && Date.now() - cached.failedAt < VERSION_FAIL_TTL) return Promise.resolve(undefined);
+  } else if (cached) {
+    versionCache.delete(key);
+  }
   const inflight = versionProbes.get(key);
   if (inflight) return inflight;
   const gen = versionGeneration;
   const probe = (async () => {
-    const pkg = key === 'codex' ? npmPkgVersion('@openai', 'codex') : npmPkgVersion('@moonshot-ai', 'kimi-code');
-    if (pkg) {
-      if (gen === versionGeneration) versionCache.set(key, { value: pkg });
-      return pkg;
+    if (ctx.pkgVersion) {
+      if (gen === versionGeneration) versionCache.set(key, { value: ctx.pkgVersion, fingerprint: ctx.fingerprint });
+      return ctx.pkgVersion;
     }
     try {
       const spec = key === 'codex' ? resolveCodexCli(['--version']) : resolveKimiCli(['--version']);
@@ -127,13 +145,13 @@ function probeCliVersionAsync(key: 'codex' | 'kimi'): Promise<string | undefined
       // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1-rc.1` — 抠第一个完整 semver。
       const ver = parseCliSemver(res.stdout ?? '');
       if (ver) {
-        if (gen === versionGeneration) versionCache.set(key, { value: ver });
+        if (gen === versionGeneration) versionCache.set(key, { value: ver, fingerprint: ctx.fingerprint });
         return ver;
       }
     } catch {
       /* 探测失败 — 落失败缓存 */
     }
-    if (gen === versionGeneration) versionCache.set(key, { failedAt: Date.now() });
+    if (gen === versionGeneration) versionCache.set(key, { failedAt: Date.now(), fingerprint: ctx.fingerprint });
     return undefined;
   })().finally(() => {
     if (versionProbes.get(key) === probe) versionProbes.delete(key);

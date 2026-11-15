@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest';
+import type { CompatAuditSnapshot, EngineCliVersionsSnapshot } from './types';
+import {
+  compatWarningDismissKey,
+  findNewCompatAuditFingerprints,
+  selectEngineCompatWarning,
+} from './engineCompatBanner';
+
+const mkVersions = (
+  current: string | undefined,
+): EngineCliVersionsSnapshot => ({
+  versions: [
+    {
+      engine: 'pi',
+      current,
+      state: 'current',
+      channel: 'npm',
+    },
+  ],
+  updating: [],
+  queued: [],
+});
+
+describe('engineCompatBanner', () => {
+  it('returns null when engine has no audit issues and version is certified or unknown', () => {
+    expect(
+      selectEngineCompatWarning({
+        engine: 'pi',
+        compatAudit: { engines: {}, logFile: '/tmp/compat.jsonl' },
+        cliVersions: mkVersions('1.5.2'),
+      }),
+    ).toBeNull();
+
+    expect(
+      selectEngineCompatWarning({
+        engine: 'pi',
+        compatAudit: null,
+        cliVersions: mkVersions(undefined),
+      }),
+    ).toBeNull();
+  });
+
+  it('flags uncertified CLI version without blocking execution', () => {
+    const warning = selectEngineCompatWarning({
+      engine: 'pi',
+      compatAudit: { engines: {}, logFile: '/tmp/compat.jsonl' },
+      cliVersions: mkVersions('9.9.9-untested'),
+    });
+    expect(warning).toEqual({
+      engine: 'pi',
+      reasons: ['uncertified-version'],
+      auditCount: 0,
+      installedVersion: '9.9.9-untested',
+      certifiedList: ['1.5.2'],
+    });
+  });
+
+  it('aggregates live compatAudit entries and picks latest detail', () => {
+    const audit: CompatAuditSnapshot = {
+      logFile: '/tmp/compat.jsonl',
+      engines: {
+        pi: [
+          { kind: 'unknown-event', detail: 'event:older_frame', count: 1, firstTs: 10, lastTs: 20 },
+          { kind: 'protocol-mismatch', detail: 'text-end-not-prefix', count: 3, firstTs: 30, lastTs: 50 },
+        ],
+      },
+    };
+    const warning = selectEngineCompatWarning({
+      engine: 'pi',
+      compatAudit: audit,
+      cliVersions: mkVersions('1.5.2'),
+    });
+    expect(warning?.reasons).toEqual(['compat-audit']);
+    expect(warning?.auditCount).toBe(4);
+    expect(warning?.latestDetail).toBe('text-end-not-prefix');
+
+    const key1 = compatWarningDismissKey(warning!);
+    const key2 = compatWarningDismissKey({ ...warning!, auditCount: 5 });
+    expect(key1).not.toBe(key2);
+  });
+
+  it('detects only newly added fingerprints between audit snapshots', () => {
+    const prev: CompatAuditSnapshot = {
+      logFile: '/tmp/compat.jsonl',
+      engines: {
+        pi: [{ kind: 'unknown-event', detail: 'event:a', count: 1, firstTs: 1, lastTs: 1 }],
+      },
+    };
+    const next: CompatAuditSnapshot = {
+      logFile: '/tmp/compat.jsonl',
+      engines: {
+        pi: [
+          { kind: 'unknown-event', detail: 'event:a', count: 2, firstTs: 1, lastTs: 2 },
+          { kind: 'parse-error', detail: 'bad-json', count: 1, firstTs: 3, lastTs: 3 },
+        ],
+      },
+    };
+    const added = findNewCompatAuditFingerprints(prev, next);
+    expect(added).toHaveLength(1);
+    expect(added[0]!.key).toBe('pi:parse-error:bad-json');
+  });
+});

@@ -359,9 +359,25 @@ export function piToolResultText(result: unknown): string | undefined {
   return text || undefined;
 }
 
-/** 工具结果是否错误（`tool_execution_end.isError`）。 */
-export function piToolStatus(isError: boolean): ToolCallStatus {
-  return isError ? 'failed' : 'completed';
+function readNumericExitCode(node: unknown): number | undefined {
+  if (!isRecord(node)) return undefined;
+  if (typeof node.exitCode === 'number' && Number.isFinite(node.exitCode)) return node.exitCode;
+  if (typeof node.exit_code === 'number' && Number.isFinite(node.exit_code)) return node.exit_code;
+  return undefined;
+}
+
+/** 工具结果是否错误（`tool_execution_end.isError` 或结果负载携带非零退出码）。 */
+export function piToolStatus(isError: boolean, result?: unknown): ToolCallStatus {
+  if (isError) return 'failed';
+  if (isRecord(result)) {
+    const topExit = readNumericExitCode(result);
+    if (topExit !== undefined && topExit !== 0) return 'failed';
+    const detailExit = readNumericExitCode(result.details);
+    if (detailExit !== undefined && detailExit !== 0) return 'failed';
+    const structuredExit = readNumericExitCode(result.structuredContent);
+    if (structuredExit !== undefined && structuredExit !== 0) return 'failed';
+  }
+  return 'completed';
 }
 
 // ---------------------------------------------------------------- 工具归一

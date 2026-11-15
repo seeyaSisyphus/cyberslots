@@ -410,6 +410,11 @@ export const zh = {
   xagentAskReturnBtn: "回传结果 ({n})",
   xagentAskReturnFailed: "回传子代理结果失败，请稍后重试",
   xagentCancelTask: "中止子代理任务",
+  engineCompatAlertToast: "检测到 {engine} 协议兼容性异常：{detail}（设置 › 引擎查看详情）",
+  engineCompatBannerAudit: "{engine} 检测到 {count} 条协议兼容性降级（最近：{detail}），建议检查或更新 CLI",
+  engineCompatBannerUncertified: "{engine} CLI v{version} 尚未认证（已认证：{certified}），可继续使用，如遇异常请查看诊断",
+  engineCompatOpenDiagnostics: "查看诊断",
+  engineCompatDismiss: "忽略本次",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -819,4 +824,9 @@ export const en: Record<keyof typeof zh, string> = {
   xagentAskReturnBtn: "Send results ({n})",
   xagentAskReturnFailed: "Failed to send subagent results back — please retry",
   xagentCancelTask: "Stop subagent task",
+  engineCompatAlertToast: "{engine} protocol compatibility warning: {detail} (see Settings → Engines)",
+  engineCompatBannerAudit: "{engine} reported {count} protocol compatibility warning(s) (latest: {detail}). Check or update CLI.",
+  engineCompatBannerUncertified: "{engine} CLI v{version} is uncertified (certified: {certified}). Usable; check diagnostics on issues.",
+  engineCompatOpenDiagnostics: "Diagnostics",
+  engineCompatDismiss: "Dismiss",
 };

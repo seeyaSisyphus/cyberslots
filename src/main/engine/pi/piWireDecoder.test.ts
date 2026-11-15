@@ -19,6 +19,7 @@ import {
   decodePiTurnEndFrame,
   decodePiUsageFrame,
   decodePiWireRecord,
+  decodePiWireRecordWithIssues,
 } from './piWireDecoder';
 
 const PI_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'pi');
@@ -149,5 +150,52 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
         expect(terminalTools.every((f) => f.mode === 'patch')).toBe(true);
       }
     }
+  });
+
+  it('recognizes non-zero numeric exitCode in tool result even when isError=false', () => {
+    const f1 = decodePiToolEndFrame({
+      turnId: 1,
+      toolCallId: 'bash-1',
+      toolName: 'bash',
+      isError: false,
+      result: { details: { exitCode: 2 }, content: [{ type: 'text', text: 'err' }] },
+    });
+    expect(f1.status).toBe('failed');
+
+    const f2 = decodePiToolEndFrame({
+      turnId: 1,
+      toolCallId: 'bash-2',
+      toolName: 'bash',
+      isError: false,
+      result: { structuredContent: { exit_code: 127 }, content: [] },
+    });
+    expect(f2.status).toBe('failed');
+
+    const ok = decodePiToolEndFrame({
+      turnId: 1,
+      toolCallId: 'bash-0',
+      toolName: 'bash',
+      isError: false,
+      result: { details: { exitCode: 0 }, content: [{ type: 'text', text: 'ok' }] },
+    });
+    expect(ok.status).toBe('completed');
+  });
+
+  it('classifies safe-ignore, unsupported, unknown, and parse-fail protocol issues', () => {
+    const safe = decodePiWireRecordWithIssues({ type: 'entry_appended', id: 'e1' }, { turnId: 1 });
+    expect(safe.frames).toHaveLength(0);
+    expect(safe.issues).toMatchObject([{ kind: 'safe-ignore', engine: 'pi', detail: 'event:entry_appended' }]);
+
+    const unsupported = decodePiWireRecordWithIssues(
+      { type: 'extension_error', event: 'tool_call', error: 'boom' },
+      { turnId: 1 },
+    );
+    expect(unsupported.issues).toMatchObject([{ kind: 'unsupported', engine: 'pi', detail: 'extension-error:tool_call' }]);
+
+    const unknown = decodePiWireRecordWithIssues({ type: 'brand_new_future_event' }, { turnId: 1 });
+    expect(unknown.issues).toMatchObject([{ kind: 'unknown', engine: 'pi', detail: 'event:brand_new_future_event' }]);
+
+    const parseFail = decodePiWireRecordWithIssues('{not-json', { turnId: 1 });
+    expect(parseFail.issues).toMatchObject([{ kind: 'parse-fail', engine: 'pi', detail: 'invalid-pi-wire-record' }]);
   });
 });

@@ -27,6 +27,7 @@ import {
   scheduleQueueSync,
 } from './outboxBridge';
 import { clearXAgentAskReturn, initXAgentSubscriptions } from './xagentStore';
+import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 // 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
 // useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
@@ -52,6 +53,7 @@ import type {
   QoderCatalogModelView,
   KimiConfigModel,
   EngineConfigsSnapshot,
+  EngineCliVersionsSnapshot,
   EngineEvent,
   EngineEventEnvelope,
   EngineId,
@@ -491,6 +493,8 @@ export interface ChatState {
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败）— 齿轮小黄点
    *  与设置页诊断卡的数据源；null = 尚未拉取。 */
   compatAudit: CompatAuditSnapshot | null;
+  /** 引擎 CLI 版本非阻塞快照（供顶部兼容性警告条检测未认证 CLI 版本）。 */
+  cliVersions: EngineCliVersionsSnapshot | null;
   /** 受管浏览器（browser use）全局面板状态 — 主进程 browserEvent 全量推送。 */
   browser: BrowserPanelState;
   /** 受管桌面（computer use）全局面板状态 — 主进程 computerEvent 全量推送。 */
@@ -1061,6 +1065,7 @@ export function rebasePath(p: string, oldDir: string, newDir: string, dir: boole
 let worktreePendingInflight = false;
 let worktreePendingQueued = false;
 let unsubscribeCompat: (() => void) | undefined;
+let unsubscribeCliUpdateDoneCompat: (() => void) | undefined;
 let browserUnsubscribe: (() => void) | undefined;
 let computerUnsubscribe: (() => void) | undefined;
 let webEventUnsubscribe: (() => void) | undefined;
@@ -1550,6 +1555,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   engineAvailability: null,
   openerAvailability: null,
   compatAudit: null,
+  cliVersions: null,
   browser: { status: 'off', actions: [], acting: false },
   computer: { status: 'off', locked: false, actions: [], acting: false },
   webViews: {},
@@ -1890,10 +1896,33 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
     dshCatalogUnsubscribe?.();
     dshCatalogUnsubscribe = window.cyberslots.onDshCatalogUpdated((catalog) => set({ dshCatalog: catalog }));
-    // 兼容性审计：启动时拉一次存量（主进程内存态），后续增量走推送。
-    void window.cyberslots.compatAuditGet().then((snap) => set({ compatAudit: snap })).catch(() => undefined);
+    // 兼容性审计：启动时拉一次存量（主进程内存态），后续增量走推送并触发即时非阻塞提示。
+    void window.cyberslots.compatAuditGet().then((snap) => {
+      seedCompatAuditBaseline(snap);
+      set({ compatAudit: snap });
+    }).catch(() => undefined);
     unsubscribeCompat?.();
-    unsubscribeCompat = window.cyberslots.onCompatAudit((snap) => set({ compatAudit: snap }));
+    unsubscribeCompat = window.cyberslots.onCompatAudit((snap) => {
+      const prev = get().compatAudit;
+      const activeId = get().activeSessionId;
+      const activeEngine = activeId ? get().sessions.find((s) => s.id === activeId)?.engine : undefined;
+      set({ compatAudit: snap });
+      notifyNewCompatAudit(prev, snap, activeEngine, (engine, detail) =>
+        translate('engineCompatAlertToast', { engine, detail }),
+      );
+    });
+    if (typeof window.cyberslots.engineCliVersionsGet === 'function') {
+      const refreshVersions = (): void => {
+        void window.cyberslots.engineCliVersionsGet(false)
+          .then((snap) => set({ cliVersions: snap }))
+          .catch(() => undefined);
+      };
+      refreshVersions();
+      unsubscribeCliUpdateDoneCompat?.();
+      if (typeof window.cyberslots.onEngineCliUpdateDone === 'function') {
+        unsubscribeCliUpdateDoneCompat = window.cyberslots.onEngineCliUpdateDone(() => refreshVersions());
+      }
+    }
     // 受管浏览器：订阅主进程全量推送；开关开着时补拉一次初始快照。
     browserUnsubscribe?.();
     browserUnsubscribe = window.cyberslots.onBrowserEvent((state) => set({ browser: state }));

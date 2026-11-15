@@ -7,9 +7,13 @@
  * 语义逐条钉住 —— 用真 `node -e` 当被测 CLI（确定、无外部依赖），断言的「有没有
  * 重复探测」看 `resolve` 被调用几次（每次 spawn 必经它）。
  */
+import { chmodSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
+  binaryStatFingerprint,
   CLI_VERSION_FAIL_TTL_MS,
   createCliVersionProbe,
   invalidateFailedCliVersionProbes,
@@ -271,5 +275,67 @@ describe('cliVersionProbe 状态机', () => {
     expect(good.calls()).toBe(1);
     // 失败项被作废 → 下次调用可重探（允许修好运行时后立即恢复）。
     expect(badProbe.hasFailure()).toBe(false);
+  });
+
+  it('★ 磁盘二进制或入口脚本替换（stat mtime/size 变化）自动作废成功/失败缓存', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-cli-fp-'));
+    const entry = join(dir, 'cli-entry.js');
+    try {
+      writeFileSync(entry, "process.stdout.write('1.0.0\\n');\n", 'utf8');
+      utimesSync(entry, 1_700_000_000, 1_700_000_000);
+      let resolveCalls = 0;
+      const probe = createCliVersionProbe<void>({
+        resolve: () => {
+          resolveCalls += 1;
+          return { command: process.execPath, args: [entry, '--version'] };
+        },
+        timeoutMs: 10_000,
+        parse: (out) => out.trim() || undefined,
+      });
+
+      expect(probe.version(undefined)).toBe('1.0.0');
+      expect(probe.version(undefined)).toBe('1.0.0');
+      await expect(probe.versionAsync(undefined)).resolves.toBe('1.0.0');
+      expect(resolveCalls).toBe(1);
+
+      // 模拟外部 `npm i -g` 原地覆写入口脚本（字节数与 mtime 均变化）
+      const fpBefore = binaryStatFingerprint(process.execPath, undefined, [entry, '--version']);
+      writeFileSync(entry, "process.stdout.write('2.1.0-upgraded\\n');\n", 'utf8');
+      utimesSync(entry, 1_700_000_100, 1_700_000_100);
+      const fpAfter = binaryStatFingerprint(process.execPath, undefined, [entry, '--version']);
+      expect(fpAfter).not.toBe(fpBefore);
+
+      // 无需显式 reset()，下次探测应立即发现新版本
+      expect(probe.version(undefined)).toBe('2.1.0-upgraded');
+      expect(resolveCalls).toBe(2);
+
+      // 二进制从「不存在/坏掉」被用户手动安装到位时，也不应卡 5 分钟失败 TTL
+      const binPath = join(dir, process.platform === 'win32' ? 'tool.cmd' : 'tool');
+      let binResolveCalls = 0;
+      const binProbe = createCliVersionProbe<void>({
+        resolve: () => {
+          binResolveCalls += 1;
+          return { command: binPath, args: [] };
+        },
+        timeoutMs: 10_000,
+        parse: (out) => out.trim() || undefined,
+      });
+      expect(binProbe.version(undefined)).toBeUndefined();
+      expect(binProbe.version(undefined)).toBeUndefined();
+      expect(binResolveCalls).toBe(1);
+
+      writeFileSync(
+        binPath,
+        process.platform === 'win32'
+          ? `@echo off\r\n"${process.execPath}" -e "process.stdout.write('3.4.5\\n')"\r\n`
+          : `#!/bin/sh\n"${process.execPath}" -e "process.stdout.write('3.4.5\\n')"\n`,
+        'utf8',
+      );
+      if (process.platform !== 'win32') chmodSync(binPath, 0o755);
+      await expect(binProbe.versionAsync(undefined)).resolves.toBe('3.4.5');
+      expect(binResolveCalls).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

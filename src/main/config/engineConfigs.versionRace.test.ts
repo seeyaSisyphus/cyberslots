@@ -7,11 +7,11 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const spawnProbeStub = vi.hoisted(() => ({ fn: vi.fn() }));
+const spawnProbeStub = vi.hoisted(() => ({ fn: vi.fn(), command: 'kimi' }));
 vi.mock('../engine/spawnProbe', () => ({
   spawnProbe: (...args: unknown[]) => spawnProbeStub.fn(...args),
 }));
@@ -23,7 +23,7 @@ vi.mock('../engine/npmGlobal', async (importOriginal) => {
 });
 
 vi.mock('../engine/kimi/resolveKimi', () => ({
-  resolveKimiCli: () => ({ command: 'kimi', args: ['--version'], shell: false }),
+  resolveKimiCli: () => ({ command: spawnProbeStub.command, args: ['--version'], shell: false }),
   kimiSpawnEnv: () => undefined,
 }));
 
@@ -40,6 +40,7 @@ let home: string;
 
 beforeEach(() => {
   spawnProbeStub.fn.mockReset();
+  spawnProbeStub.command = 'kimi';
   invalidateEngineConfigVersionCache();
   home = mkdtempSync(join(tmpdir(), 'cs-kimi-home-'));
   process.env.KIMI_CODE_HOME = home;
@@ -98,5 +99,37 @@ describe('engineConfigs versionCache：作废后的在途写回', () => {
     expect(parseCliSemver('2.5.2_1')).toBeUndefined();
     expect(parseCliSemver('x2.5.2')).toBeUndefined();
     expect(parseCliSemver('2.5.2.foo')).toBeUndefined();
+  });
+
+  it('外部覆盖磁盘二进制（stat mtime/size 变化）自动作废 versionCache', async () => {
+    const fakeBin = join(home, 'kimi-bin');
+    writeFileSync(fakeBin, 'v1 binary content', 'utf8');
+    utimesSync(fakeBin, 1_700_000_000, 1_700_000_000);
+    spawnProbeStub.command = fakeBin;
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'kimi-code 2.5.2',
+      stderr: '',
+      timedOut: false,
+    } satisfies ProbeResult);
+
+    const s1 = await readKimiConfigAsync();
+    const s2 = await readKimiConfigAsync();
+    expect(s1.version).toBe('2.5.2');
+    expect(s2.version).toBe('2.5.2');
+    expect(spawnProbeStub.fn).toHaveBeenCalledTimes(1);
+
+    writeFileSync(fakeBin, 'v2 binary content longer payload', 'utf8');
+    utimesSync(fakeBin, 1_700_000_050, 1_700_000_050);
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'kimi-code 2.6.0',
+      stderr: '',
+      timedOut: false,
+    } satisfies ProbeResult);
+
+    const s3 = await readKimiConfigAsync();
+    expect(s3.version).toBe('2.6.0');
+    expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2);
   });
 });

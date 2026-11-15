@@ -52,6 +52,7 @@ import { inCodeMirror } from '../shortcuts';
 import MessageList from './MessageList';
 import { BackToBottom } from './BackToBottom';
 import Composer from './Composer';
+import { EngineCompatBanner } from './EngineCompatBanner';
 import PermissionSheet from './PermissionSheet';
 import QuestionPin from './QuestionPin';
 import RightDock, { SIDE_PENDING, SIDE_PREFIX, TERM_PREFIX } from './RightDock';
@@ -877,6 +878,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         <div ref={columnHostRef} className="relative flex min-h-0 flex-1 flex-col">
           {/* 赛马角色会话不在侧栏，落进来后靠面包屑标明归属与回路 */}
           {meta?.raceId && <RaceCrumb raceId={meta.raceId} />}
+          <EngineCompatBanner engine={meta?.engine} />
 
           {/* 消息滚动区 — relative 供刻度条测量锚点；左缘叠加 codex 同款回合导航刻度 */}
           <div className="relative min-h-0 flex-1">

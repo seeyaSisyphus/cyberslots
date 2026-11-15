@@ -159,4 +159,67 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
       },
     });
   });
+
+  it('追踪会话状态机/代次、去重重复 turn.ended，并在 dispose 时自动收尾在途回合并拦截迟到帧', () => {
+    const emitted: EngineEvent[] = [];
+    const anomalies: string[] = [];
+    const kernel = new CanonicalLifecycleKernel({
+      emit: (e) => emitted.push(e),
+      onLifecycleAnomaly: (detail) => anomalies.push(detail),
+    });
+
+    expect(kernel.currentEpoch()).toBe(1);
+    expect(kernel.currentState()).toBe('idle');
+
+    kernel.ingest({ kind: 'turn.started', turnId: 1 });
+    expect(kernel.currentState()).toBe('running');
+    expect(kernel.openTurnId()).toBe(1);
+
+    kernel.ingest({
+      kind: 'permission.request',
+      turnId: 1,
+      requestId: 'p1',
+      isQuestion: false,
+      title: 'Run?',
+      options: [],
+    });
+    expect(kernel.currentState()).toBe('awaiting');
+
+    kernel.ingest({ kind: 'permission.resolved', requestId: 'p1', optionId: 'allow' });
+    expect(kernel.currentState()).toBe('running');
+
+    // 回合正常结束后重复到达同 turnId 的 turn.ended 必须去重
+    kernel.ingest({ kind: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    kernel.ingest({ kind: 'turn.ended', turnId: 1, stopReason: 'error' });
+    expect(kernel.isTurnRetired(1)).toBe(true);
+    expect(kernel.openTurnId()).toBeUndefined();
+    expect(emitted.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
+    expect(anomalies).toContain('duplicate-turn-ended:1');
+
+    // 新代次 & 新回合：未收尾直接 dispose() 应先清扫工具卡、发射唯一 turn.ended + closed
+    expect(kernel.advanceEpoch()).toBe(2);
+    kernel.ingest({ kind: 'turn.started', turnId: 2 });
+    kernel.ingest({
+      kind: 'tool.upsert',
+      turnId: 2,
+      toolCallId: 'open-tc',
+      mode: 'patch',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'in_progress',
+    });
+
+    kernel.dispose({ stopReason: 'cancelled', emitClosedStatus: true, closedDetail: 'disposed' });
+    kernel.dispose(); // 幂等
+    expect(kernel.isDisposed()).toBe(true);
+    expect(kernel.currentState()).toBe('closed');
+    expect(emitted.filter((e) => e.type === 'turn.ended' && e.turnId === 2)).toHaveLength(1);
+    expect(emitted.some((e) => e.type === 'session.status' && e.status === 'closed')).toBe(true);
+
+    // dispose 后到达的任何迟到帧必须被隔离
+    const countBeforeLate = emitted.length;
+    kernel.ingest({ kind: 'text.delta', turnId: 2, text: 'zombie' });
+    expect(emitted).toHaveLength(countBeforeLate);
+    expect(anomalies).toContain('post-dispose-frame:text.delta');
+  });
 });
