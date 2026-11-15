@@ -55,4 +55,41 @@ describe('手机端 session.runtime 半帧合并', () => {
     expect(view.models).toBeUndefined();
     expect(view.usage).toBeUndefined();
   });
+
+  it('丢弃过时 (producerEpoch, runtimeSeq) 的 session.runtime 并接收更大 epoch', () => {
+    useRemoteStore.getState().handleEvent('session.runtime', {
+      sessionId: 's1',
+      producerEpoch: 10,
+      runtimeSeq: 3,
+      runtime: {
+        models: { current: 'k3', available: ['k3'] },
+        usage: { used: 300, size: 1000 },
+      },
+    });
+    expect(useRemoteStore.getState().runtimeBySession.s1.usage).toEqual({ used: 300, size: 1000 });
+
+    // 迟到旧帧（同 epoch 更小 seq / 更小 epoch）必须丢弃
+    useRemoteStore.getState().handleEvent('session.runtime', {
+      sessionId: 's1',
+      producerEpoch: 10,
+      runtimeSeq: 2,
+      runtime: {
+        models: { current: 'k2', available: ['k2'] },
+        usage: { used: 100, size: 1000 },
+      },
+    });
+    expect(useRemoteStore.getState().runtimeBySession.s1.models.current).toBe('k3');
+
+    // 新 epoch 从 seq=1 起恢复接收
+    useRemoteStore.getState().handleEvent('session.runtime', {
+      sessionId: 's1',
+      producerEpoch: 11,
+      runtimeSeq: 1,
+      runtime: {
+        models: { current: 'k4', available: ['k4'] },
+        usage: { used: 400, size: 1000 },
+      },
+    });
+    expect(useRemoteStore.getState().runtimeBySession.s1.models.current).toBe('k4');
+  });
 });

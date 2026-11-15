@@ -173,3 +173,37 @@ export class ApprovalBroker {
     });
   }
 }
+
+export interface EnvelopeTargetSink {
+  isDestroyed(): boolean;
+  send(channel: string, envelope: EngineEventEnvelope): void;
+}
+
+/** 共用的工具审批事件出口路由：统一补齐 `'tool-approval'` 车道并优先走主进程统一出口。 */
+export class ApprovalEnvelopeRouter {
+  private actionTap?: (envelope: EngineEventEnvelope) => void;
+  private externalEmitter?: (envelope: EngineEventEnvelope) => void;
+
+  setActionTap(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
+    this.actionTap = cb;
+  }
+
+  setExternalEmitter(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
+    this.externalEmitter = cb;
+  }
+
+  emit(
+    target: EnvelopeTargetSink | undefined,
+    channel: string,
+    envelope: EngineEventEnvelope,
+  ): void {
+    if (!target || target.isDestroyed()) return;
+    const tagged: EngineEventEnvelope = envelope.lane ? envelope : { ...envelope, lane: 'tool-approval' };
+    if (this.externalEmitter) {
+      this.externalEmitter(tagged);
+      return;
+    }
+    target.send(channel, tagged);
+    this.actionTap?.(tagged);
+  }
+}

@@ -34,7 +34,7 @@ import { L } from "../i18n";
 import { log } from "../log/logger";
 import { sleep, withTimeout } from "../util/async";
 import { ActingLedger } from "../actingLedger";
-import { ApprovalBroker } from "../infra/approvalBroker";
+import { ApprovalBroker, ApprovalEnvelopeRouter } from "../infra/approvalBroker";
 import { MCP_CALL_BODY_MAX, McpLoopback } from "../infra/mcpLoopback";
 import { BROWSER_MCP as MCP_SERVER } from "../infra/mcpServerScript";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
@@ -278,12 +278,7 @@ export class BrowserService {
   private readonly broker = new ApprovalBroker({
     timeoutMs: APPROVAL_TIMEOUT_MS,
     scope: "browser",
-    send: (envelope) => {
-      if (!this.target || this.target.isDestroyed()) return;
-      this.target.send(IPC.engineEvent, envelope);
-      // 远程旁路：与渲染层直发同时发生（不改 16ms 合批时序）。
-      this.actionTap?.(envelope);
-    },
+    send: (envelope) => this.envelopeRouter.emit(this.target, IPC.engineEvent, envelope),
     grants: this.grants,
   });
   private sessionInfo: SessionInfoResolver | undefined;
@@ -306,13 +301,16 @@ export class BrowserService {
     BUILTIN_CDP_PROBE_TIMEOUT_MS,
   );
 
-  /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6 #2）：审批直发点在既有
-   *  target 路径上同步旁路 tap；!target 的 fail-closed 拒绝逻辑原样保留。 */
-  private actionTap?: (envelope: EngineEventEnvelope) => void;
+  private readonly envelopeRouter = new ApprovalEnvelopeRouter();
 
   /** 注册远程控制旁路回调（RemoteService；undefined = 取消）。 */
   setActionTap(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
-    this.actionTap = cb;
+    this.envelopeRouter.setActionTap(cb);
+  }
+
+  /** 注册主进程统一事件出口，替代服务内裸发 `IPC.engineEvent`。 */
+  setExternalEmitter(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
+    this.envelopeRouter.setExternalEmitter(cb);
   }
 
   constructor(

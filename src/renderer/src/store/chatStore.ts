@@ -21,7 +21,6 @@ import {
   flushOutboxPersist,
   flushQueueSync,
   isMainOwnedOutbox,
-  isMainOwnedQueueEvent,
   resetOutboxBridgeForTest,
   scheduleOutboxPersist,
   scheduleQueueSync,
@@ -35,7 +34,6 @@ import { translate } from '../i18n';
 
 import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
 import type { AntigravityCatalogModelView } from '@shared/antigravity';
-import { cleanGoalObjective } from '@shared/goal';
 import type {
   AnnotationSelection,
   AppSettings,
@@ -105,15 +103,11 @@ import { resolveEffectiveEffort } from '../effort';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
-import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import {
-  applySessionDispatchAborted,
   appendPendingMessage,
   coalesceEngineEventEnvelopes,
   confirmPendingMessages,
   removePendingMessage as removePendingMessageFromState,
-  scheduleMissingAnchorHydration,
-  triggerFoldResyncIfNeeded,
 } from './pendingMessages';
 
 export { applySessionDispatchAborted, coalesceEngineEventEnvelopes } from './pendingMessages';
@@ -123,7 +117,11 @@ import { loadPiCatalogAction } from './piCatalogLoader';
 import { loadAntigravityCatalogAction } from './antigravityCatalogLoader';
 import { loadQoderCatalogAction } from './qoderCatalogLoader';
 import { refreshEngineConfigsTrackedAction, type EngineConfigsRefreshResult } from './engineConfigsRefresh';
-import { handleRemoteSteerAck } from './remoteSteerAck';
+import {
+  applyDesktopEnvelope,
+  resetDesktopEnvelopeCursorsForTest,
+  type DesktopProjectorHost,
+} from './desktopEventProjector';
 import { logQueueDispatchDecision, queueDispatchBlockReason } from './queueDispatchDiagnostics';
 import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
@@ -1163,6 +1161,7 @@ export function resetQueueDispatchForTest(): void {
   for (const timer of queueDispatchTimers.values()) clearTimeout(timer);
   queueDispatchTimers.clear();
   resetOutboxBridgeForTest();
+  resetDesktopEnvelopeCursorsForTest();
 }
 /** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
  *  （background 自发回合的 local turnId 可能小于当前回合），避免旧收尾
@@ -5045,615 +5044,30 @@ export function turnErrorRetryInFlight(stopReason: string, retry: TurnRetryViewS
   return stopReason === 'error' && !!retry && retry.phase !== 'exhausted';
 }
 
-/** 引擎事件归约入口（onEngineEvent 合批后逐条调用；导出供测试直喂）。 */
-export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, digest, resync }: EngineEventEnvelope): void {
-  // Any engine event counts as liveness — feeds the stall detector.
-  mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
-  // 消息视图只应用主进程折叠产出的 ops（渲染层不再折叠/落盘）。tolerant 口径：
-  // 视图可能混有主进程不知道的乐观气泡，锚点缺失属常态，残余分叉由 turn.ended
-  // 的 digest 对账或下次水合收敛。
-  if (event.type === 'user.echo' && event.messageId) removePendingMessage(set, sessionId, event.messageId);
-  if (ops?.length) {
-    mutateUi(set, sessionId, (ui) => ({
-      ...ui,
-      messages: applyOpsTolerant(ui.messages, ops, (op) => {
-        scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
-      }),
-    }));
-  }
-  triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
-  // 新回合起跑 = 用户停止闩锁的解除点（「排队消息下次回合后再续发」）。
-  if (event.type === 'turn.started') userStopLatch.delete(sessionId);
-  // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
-  if (get().ui[sessionId]?.hydrated) touchHistory(sessionId);
-  if (isMainOwnedQueueEvent(event)) return;
-  switch (event.type) {
-    case 'session.status': {
-      // 仅真正开跑才刷新 updatedAt — 预热/唤醒的 starting→idle 过渡
-      // 不该把会话顶到侧栏顶部（曾致快速连点会话时列表顺序乱跳）。
-      // 开跑即活动：只刷会话本体；分支所在的树整体上浮由排序期的
-      // 家族冒泡（computeFamilyTimestamps）处理。主进程侧同规则。
-      const wasTurnBusy = sessionTurnBusy(get, sessionId);
-      const prevStatus = get().sessions.find((m) => m.id === sessionId)?.status;
-      set((s) => {
-        const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
-        return { sessions: event.status === 'running' ? bumpSessionUpdatedAt(base, sessionId) : base };
-      });
-      // 本轮计时：空闲→忙碌跳变在此兜底盖章 —— 覆盖引擎自发回合（goal 续跑/
-      // background）等没有 sending/dispatching 标记的起跑；用户发送路径已在
-      // sendPromptTo 盖过（sending 在途 → wasTurnBusy=true 自然跳过不重盖）。
-      if (!wasTurnBusy && isBusyStatus(event.status)) {
-        mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));
-      }
-      // 引擎回到非运行态 → 主进程折叠把仍标「进行中」的待办收敛为 pending
-      // （ops 已在函数入口应用；没人在跑 = 不存在进行中）。挂在这里而非
-      // turn.ended，是为了连 background 自发回合收尾也一并覆盖。
-      if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') {
-        // 终态：活动行（含未触发的节流定时器）立即失效；迟到帧由 noteActivity 丢弃。
-        // status 帧不带 turnId：这里依赖主进程 16ms 合批 FIFO 与适配器在起跑点
-        // 本地同步发 turn.started + running（所有适配器一致），不存在「新回合
-        // 起跑后迟到的旧 idle」乱序；若未来引入非 FIFO 通道需补 turnId。
-        activityTerminalSessions.add(sessionId);
-        clearActivity(set, get, sessionId);
-        // 本轮计时收表（无 turn.ended 的收尾如 closed / background 回合也覆盖）。
-        mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
-        // 引擎确认回到非运行态 → 停止态一并收掉（即使没有 turn.ended，
-        // 如 session closed / background 回合，也不能让按钮永久停在「正在停止」）。
-        clearCancelling(set, sessionId);
-        // 回合收尾可能产出了新提交/新改动 —— 重拉待合流汇总表（侧栏分支
-        // 图标高亮与「仅看待合流」筛选共用数据源；action 内部在途去重）。
-        void get().refreshWorktreePending();
-      } else {
-        // running / awaiting / starting：新回合/新等待开始，解除终态守卫。
-        activityTerminalSessions.delete(sessionId);
-      }
-      // 新建会话 starting→idle：排队消息此前只能等 turn.ended，而新会话
-      // 没有回合可结束 —— 引擎就绪后立即补派发，防首条消息滞留。
-      if (event.status === 'idle' && (prevStatus === 'starting' || prevStatus === undefined)) {
-        dispatchNextQueued(get, set, sessionId);
-      }
-      return;
-    }
-    case 'session.meta':
-      set((s) => {
-        const sessions = s.sessions.map((m) => (m.id === sessionId ? mergeSessionTitle(m, { ...m, ...event.patch }) : m));
-        // effort 随 meta patch 回推时同步内存 override（主进程持久化链路的
-        // 镜像；正常路径渲染层先写，此处兜底一致性）。
-        let efforts = s.efforts;
-        if ('effort' in event.patch) {
-          efforts = { ...s.efforts };
-          if (event.patch.effort) efforts[sessionId] = event.patch.effort;
-          else delete efforts[sessionId];
-        }
-        return { sessions, efforts };
-      });
-      return;
-    case 'system.notice':
-      // 主进程会话内系统公告（MCP 注入面降级提示等）—— 消息折叠由主进程承载
-      // （ops 已在函数入口应用），渲染层无其它副作用。
-      return;
-    case 'session.shadowRefusal':
-      // 影子 git 判拒 = 工作区级能力状态：只喂 ui 状态（输入框上方行条），
-      // 不落消息、不入对话流。判拒是「本工作区改动无法回退」这一能力事实，
-      // 不是某个回合发生了什么 —— 旧实现写成系统消息才会「每条回答下面都跟
-      // 一段」（且每次启动重刷）。切会话/重连后由 hydrate 补拉同一状态。
-      // 事件带 `null` = 瞬时判拒（scan-timeout）已恢复 → 归一成 undefined
-      // （行条按 truthy 渲染，undefined 即撤下）。
-      mutateUi(set, sessionId, (ui) => ({ ...ui, shadowRefusal: event.refusal ?? undefined }));
-      return;
-    case 'session.noteAppended':
-      // 主进程直写磁盘的系统公告同步（合流提交/回源/迁移落账 note）——磁盘已是
-      // 新值，只同步内存展示（按 id 去重，未水合会话日后水合按同 id 合并天然
-      // 单份），绝不触发落盘（否则会与主进程写入互相覆盖）。
-      mutateUi(set, sessionId, (ui) =>
-        ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
-      );
-      return;
-    case 'session.dispatchAborted':
-      // 投递期中止：主进程确认这条从未送达引擎（persisted=false 时库中也无），
-      // 撤气泡 + 回填输入框 —— 乐观气泡的唯一收敛信号（详见 applySessionDispatchAborted）。
-      applySessionDispatchAborted(set, get, {
-        sessionId,
-        ...(event.messageId ? { messageId: event.messageId } : {}),
-        origin: event.origin,
-      });
-      return;
-    case 'background.status': {
-      // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数
-      // 每次变化都推，引擎重启的 reset 快照顺带自愈渲染层残留）。
-      mutateUi(set, sessionId, (ui) => ({ ...ui, bgPending: { alive: event.alive, pending: event.pending } }));
-      // 超时兜底收账（接续回合永不自起，claude pendingTimer / omp 绝对上界）=
-      // 队列最后的放行机会：turn.ended 因 backgroundPending 扣留的排队消息，
-      // 此刻之后不再有任何回合收尾来补发（2026-09-17 实证：turn 结束带
-      // backgroundPending，172ms 后 timeout 收账，队列滞留整夜）。
-      // reset 不踢 —— 接续回合认领账本也走 reset（claude 刻意为之），其收尾会
-      // 正常补发；会话正忙时 canDispatchQueuedNow 拦截，在途回合的收尾兜底。
-      if (event.change === 'timeout' && event.alive === 0 && event.pending === 0) {
-        dispatchNextQueued(get, set, sessionId, { noRetry: true });
-      }
-      // 后台任务完成公告由主进程合并窗口统一投递（落库 + noteAppended 回声
-      // 进视图），渲染层不再本地合成，避免与回声双份。
-      return;
-    }
-    case 'background.tasks':
-      // 跨引擎后台任务台账快照（主进程 BackgroundTaskRegistry 的权威全量视图）。
-      // 增量帧（background.task.*）已在主进程折进快照，渲染层只认全量帧；
-      // 只喂 ui 状态，不落消息流、不触发持久化。乱序/迟到的旧帧必须按
-      // (generation, revision) 丢弃 —— 补拉与事件是两条独立通道，旧事件
-      // 覆盖新补拉会让已结算任务重新变 running。
-      mutateUi(set, sessionId, (ui) => {
-        const prev = ui.backgroundTasks;
-        const next = event.snapshot;
-        if (
-          prev &&
-          (prev.generation > next.generation ||
-            (prev.generation === next.generation && prev.revision > next.revision))
-        ) {
-          return ui;
-        }
-        return { ...ui, backgroundTasks: next };
-      });
-      return;
-    case 'cron.enqueue':
-      // 定时任务在绑定会话忙碌时插入排队队列（主进程转发）—— 与用户手打
-      // 排队同一 FIFO，回合结束自动出队；source:'cron' 供队列项显示 ⏰ 角标。
-      get().enqueueTo(sessionId, event.text, event.attachments, undefined, { source: 'cron', cronTaskName: event.taskName });
-      return;
-    case 'remote.enqueue': {
-      // 手机端在会话忙碌时排队（session.enqueue RPC 转发）—— 折进同一 FIFO，
-      // 桌面队列是唯一权威：此处可见/落盘/派发，手机端只镜像展示。
-      // clientId = 手机镜像 id，桌面沿用同一 id，后续转发按 id 精确命中。
-      // 幂等：同 id 已在队列（ack 超时后手机重发）不重复入队，直接回执成功。
-      // opId 回执：主进程等它落定 RPC 应答（ack = 渲染层已应用，非「已转发」）。
-      const dup = event.clientId !== undefined && (get().queues[sessionId] ?? []).some((q) => q.id === event.clientId);
-      if (!dup) {
-        get().enqueueTo(sessionId, event.text, event.attachments, undefined, { ...(event.clientId ? { id: event.clientId } : {}), ...(event.goal ? { goal: true } : {}) });
-      }
-      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
-      return;
-    }
-    case 'remote.steer': {
-      // ack 等真实 sessionSteer 受理的完整逻辑在叶子模块（契约 448，避免 chatStore 体量上涨）。
-      handleRemoteSteerAck(get, sessionId, event);
-      return;
-    }
-    case 'remote.remove': {
-      // 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队；未命中
-      // 幂等视为已删（回执 ok）。
-      // **steering 项拒绝删除**：引擎侧已受理该 steer，本地删掉只会「界面没了、
-      // 引擎照样消费」（幽灵回显）。桌面 Composer 已隐藏该行的垃圾桶，这里守住
-      // 手机镜像/旧客户端等旁路；回执失败让手机端拉权威快照恢复该行。
-      const target = (get().queues[sessionId] ?? []).find((q) => q.id === event.id);
-      if (target?.steering) {
-        if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, false);
-        return;
-      }
-      get().removeQueued(sessionId, event.id);
-      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
-      return;
-    }
-    case 'remote.move': {
-      // 手机端拖拽排序（session.moveQueued RPC 转发）——按 id 移到同序位。
-      const list = get().queues[sessionId] ?? [];
-      const from = list.findIndex((q) => q.id === event.id);
-      if (from >= 0 && from !== event.to) get().moveQueued(sessionId, from, event.to);
-      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
-      return;
-    }
-    case 'session.dispatching':
-      // 主进程侧 prompt 投递在途（cron/赛马等非渲染层来源）——与 sending 同语义、
-      // 不同来源；据此把会话显示为「执行中」（侧栏/总控台/输入框/流尾指示）。
-      // 本轮计时：置位前盖章（守卫按忙碌态跳过，见 stampTurnStart 注释）。
-      if (event.active) stampTurnStart(set, get, sessionId);
-      set((s) => {
-        if (event.active === !!s.dispatching[sessionId]) return {};
-        const next = { ...s.dispatching };
-        if (event.active) next[sessionId] = true;
-        else delete next[sessionId];
-        return { dispatching: next };
-      });
-      // 占用结束（含 worktree 合流/迁移占用——它不产 turn.ended）踢一次出队，
-      // 防期间排队的消息滞留。noRetry 一次性探测：回合在跑时不武装重试循环，
-      // userStopped 扣留语义由 turn.ended 分支独占决定。
-      if (!event.active) dispatchNextQueued(get, set, sessionId, { noRetry: true });
-      return;
-      case 'subagents.update': {
-        mutateUi(set, sessionId, (ui) => ({
-          ...ui,
-          subagents: {
-            ...(ui.subagents ?? {}),
-            pendingKey: event.applied ? undefined : (event.key ?? 'pending'),
-            appliedKey: event.applied ? event.key : ui.subagents?.appliedKey,
-            degraded: event.degraded || ui.subagents?.degraded,
-          },
-        }));
-        // 证据档（ack/assumed）**不在这里推导**：它是主进程算出的 SSOT，随
-        // subagent:apply-status 一起下发（见 setSubagentApply）—— 两端各推一份必然分叉。
-        return;
-      }
-      case 'subagents.conflict':
-        mutateUi(set, sessionId, (ui) => ({
-          ...ui,
-          subagents: { ...(ui.subagents ?? {}), conflictEnv: event.env, conflictActive: event.active },
-        }));
-        return;
+const PROJECTOR_HOST: DesktopProjectorHost = {
+  mutateUi,
+  removePendingMessage,
+  clearCancelling,
+  isBusyStatus,
+  sessionTurnBusy,
+  stampTurnStart,
+  bumpSessionUpdatedAt,
+  dispatchNextQueued,
+  clearActivity,
+  noteActivity,
+  touchHistory,
+  persistDismissMap,
+  towerDismissKey: TOWER_DISMISS_KEY,
+  userStopLatch,
+  stopRequested,
+  activityTerminalSessions,
+  activityLatestTurn,
+  turnErrorRetryInFlight,
+};
 
-    case 'models.update': {
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        models: {
-          current: event.current,
-          available: event.available.length ? event.available : ui.models.available,
-          // 目录同理「空视为无更新」：引擎未发该字段（旧 CLI）或发了空表时保留
-          // 已知目录，否则档位/展示名会在一次回声后整批消失。
-          catalog: event.catalog?.length ? event.catalog : ui.models.catalog,
-        },
-      }));
-      set((s) => ({
-        sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: event.current } : m)),
-      }));
-      // 引擎回推当前模型（显式切换 / 恢复会话）→ 同步窗口大小。
-      syncUsageContextWindow(get, set, sessionId, event.current);
-      return;
-    }
-    case 'modes.update':
-      // dsh + minimal 会话收敛 false：即使适配器误报 true，渲染层也按 false
-      // 收敛，避免 Plan 状态/开关复活。
-      const sessionMeta = get().sessions.find((m) => m.id === sessionId);
-      const planMode = sessionMeta && !planModeSupported(sessionMeta.engine, sessionMeta.agentPreset) ? false : event.planMode;
-      // plan→build 切换的 planDoc 卡「已实施」标记由主进程折叠承载（ops 已在
-      // 函数入口应用）；本分支只更新 modes/permissionMode 状态。
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        modes: {
-          current: event.current,
-          available: event.available.length ? event.available : ui.modes.available,
-          planMode,
-        },
-      }));
-      set((s) => ({
-        sessions: s.sessions.map((m) =>
-          m.id === sessionId
-            ? { ...m, permissionMode: event.current, planMode }
-            : m,
-        ),
-      }));
-      return;
-    case 'thinking.update':
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        thinking: { current: event.current, available: event.available, model: event.model },
-      }));
-      return;
-    case 'commands.update':
-      mutateUi(set, sessionId, (ui) => ({ ...ui, commands: event.commands }));
-      return;
-    case 'swarm.update':
-      mutateUi(set, sessionId, (ui) => ({ ...ui, swarm: event.active }));
-      return;
-    case 'tower.update':
-      // 塔关闭时清快照：留着旧看板会让下次开塔瞬间闪一帧陈旧数据。
-      // 同时**清关闭记忆**：签名刻意不含 `active`（见 @shared/towerRail），若不清，
-      // 「关塔 → 再开塔」且快照状态相同时签名与关闭那刻一致 → 行条**永久不再出现**，
-      // 而用户刚做的正是「打开塔」这个明确动作。开塔 = 新上下文，理应重新展示。
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        tower: event.active,
-        ...(event.active ? {} : { towerSnapshot: undefined, towerRunning: 0 }),
-      }));
-      if (!event.active) {
-        const next = { ...get().dismissedTower, [sessionId]: undefined };
-        persistDismissMap(TOWER_DISMISS_KEY, next);
-        // 归约器内的 SetFn 只接受函数式更新（见 SetFn 类型定义）。
-        set(() => ({ dismissedTower: next }));
-      }
-      return;
-    case 'tower.snapshot':
-      mutateUi(set, sessionId, (ui) => ({ ...ui, towerSnapshot: event.snapshot }));
-      return;
-    case 'tower.members':
-      mutateUi(set, sessionId, (ui) => ({ ...ui, towerRunning: event.running }));
-      return;
-    case 'usage.update':
-      // turn_end 统计行回填由主进程折叠承载（kimi 的 usage_update 可能晚于
-      // turn.ended 到达；ops 已在函数入口应用）。
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        usage: { used: event.used, size: event.size, costUsd: event.costUsd },
-      }));
-      // 超窗状态解除（压缩完成 / 换回大窗口）→ 清关闭记忆，下次超窗重新提示。
-      clearOverflowDismissIfResolved(set, get, sessionId, { used: event.used, size: event.size });
-      return;
-    case 'goal.update': {
-      const prev = get().goals[sessionId];
-      // 合并语义的**唯一**理由是 dsh 的轮次推进：续跑轮只从 `user/message` 推进
-      //（goal/change 不随轮次提交），适配器发的是「整份快照 + 新轮次」。这里兜住
-      // 「只带轮次」的形态，免得把 objective/status 抹掉。
-      // **换目标必须作废**：objective 变了就是另一个 goal（replace 语义），继承旧
-      // goal 的 roundsStarted/tokenBudget 会让新目标从「第 7 轮」起跳、预算串值。
-      const sameGoal = prev !== undefined && prev.objective === event.goal?.objective;
-      const merged = event.goal
-        ? {
-            ...(sameGoal ? prev : {}),
-            ...event.goal,
-            objective: cleanGoalObjective(event.goal.objective),
-          }
-        : null;
-      const g = merged as GoalInfo | null;
-      if (g && g.status === 'complete') {
-        // 完成公告由主进程统一投递（announceGoalDone：回合在跑暂存、turn.ended
-        // 补插，落库 + noteAppended 回声进视图），这里只收敛状态条与队列放行。
-        // resume 快照重放的 complete 残留行主进程同样不公告（wasActive 口径），
-        // 此处仅清状态条即可。
-        const hadGoal = !!get().goals[sessionId];
-        set((s) => ({ goals: { ...s.goals, [sessionId]: undefined } }));
-        if (!hadGoal) return;
-        // 推断完成（claude 无完成事件、静默窗口超时到达）没有回合收尾事件触发
-        // 队列补发 —— goal 已完结、引擎不再自起，空闲时在此放行排队消息防滞留；
-        // 回合在跑则由它的 turn.ended 统一处理（抢先补发会顺序倒置）。
-        const status = get().sessions.find((m) => m.id === sessionId)?.status;
-        if (status !== 'running' && status !== 'awaiting') {
-          dispatchNextQueued(get, set, sessionId);
-        }
-      } else {
-        set((s) => ({ goals: { ...s.goals, [sessionId]: g ?? undefined } }));
-        // blocked 终态（claude Stop hook 失效推断 / 引擎回合崩退）：引擎不再自起，
-        // 同 complete 推断路径放行排队消息防滞留（仅空闲时；回合在跑由 turn.ended
-        // 统一处理，此处抢先补发会顺序倒置）。
-        if (g?.status === 'blocked') {
-          // 终态：引擎不再自起。dispatchNextQueued 自己会在 sending/dispatching
-          // 等瞬态结束后重试，不会在 goal 投递窗口内抢发。
-          dispatchNextQueued(get, set, sessionId);
-        }
-      }
-      return;
-    }
-    case 'turn.retry.scheduled': {
-      set((s) => ({
-        // 自动重试进行中不显示未读图标；最终耗尽仍会点亮。
-        sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, unread: false } : m)),
-        turnRetry: {
-          ...s.turnRetry,
-          [sessionId]: {
-            retryId: event.retryId,
-            turnId: event.turnId,
-            attempt: event.attempt,
-            maxAttempts: event.maxAttempts,
-            phase: 'waiting',
-            nextAt: event.nextAt,
-            message: event.message,
-          },
-        },
-      }));
-      // 错误卡脚注（retry 状态）由主进程折叠承载（ops 已在函数入口应用）。
-      return;
-    }
-    case 'turn.retry.started': {
-      set((s) => ({
-        turnRetry: {
-          ...s.turnRetry,
-          [sessionId]: s.turnRetry[sessionId]
-            ? { ...s.turnRetry[sessionId]!, attempt: event.attempt, phase: 'running', nextAt: undefined }
-            : undefined,
-        },
-      }));
-      return;
-    }
-    case 'turn.retry.recovered': {
-      // 只清本链：provider 链与客户端链共用同一个渲染槽，迟到旧链不得清新条目。
-      const cur = get().turnRetry[sessionId];
-      if (cur && cur.retryId !== event.retryId) return;
-      set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
-      if (get().queues[sessionId]?.length) dispatchNextQueued(get, set, sessionId);
-      return;
-    }
-    case 'turn.retry.exhausted': {
-      const maxAttempts = get().turnRetry[sessionId]?.maxAttempts ?? event.attempts;
-      set((s) => ({
-        turnRetry: {
-          ...s.turnRetry,
-          [sessionId]: {
-            retryId: event.retryId,
-            turnId: event.turnId,
-            attempt: event.attempts,
-            maxAttempts,
-            phase: 'exhausted',
-            message: event.message ?? '',
-          },
-        },
-      }));
-      return;
-    }
-    case 'turn.retry.cancelled': {
-      // 回合被中止 / 消失（归档、resync 重建）：与 recovered 同款「清后派发」，
-      // 否则清理晚于 turn.ended 时队列没人踢。是否真发仍由 dispatchNextQueued 裁决。
-      set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
-      if (get().queues[sessionId]?.length) dispatchNextQueued(get, set, sessionId);
-      return;
-    }
-    case 'turn.ended': {
-      // 回合边界清掉活动摘要（含待发节流）。迟到的旧回合收尾（background
-      // 自发回合的 local turnId 小于当前回合）不得把新回合锁进终态。
-      const latestTurn = activityLatestTurn.get(sessionId);
-      if (latestTurn === undefined || event.turnId >= latestTurn) {
-        activityTerminalSessions.add(sessionId);
-        clearActivity(set, get, sessionId);
-      }
-      // 验收闭环（§5.6）：归因回合结束 → 结算锚定到本回合的批次（台账有改动转待验收）。
-      useWebAcceptStore.getState().settleTurn(sessionId, event.turnId);
-      // 步骤5：任何 turn.ended 到达即取消该会话未触发的停止定时器。
-      clearCancelling(set, sessionId);
-      // Unread bookkeeping: main marks every finished session unread; the
-      // renderer immediately clears it for the session being viewed.
-      const active = get().activeSessionId === sessionId;
-      if (active) void window.cyberslots.sessionMarkRead(sessionId);
-      // 错误回合仍在自动重试中（waiting/running）不点亮未读图标；
-      // 重试耗尽或不可重试的终态错误（无重试条目）照常点亮，提醒用户处理。
-      const retryInFlight = turnErrorRetryInFlight(event.stopReason, get().turnRetry[sessionId]);
-      const unread = retryInFlight ? false : !active;
-      // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不走任何
-      // 家族冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
-      const completedAt = Date.now();
-      set((s) => ({
-        sessions: bumpSessionUpdatedAt(
-          s.sessions.map((m) =>
-            m.id === sessionId
-              ? { ...m, unread, interrupted: active ? undefined : m.interrupted, completedAt }
-              : m,
-          ),
-          sessionId,
-        ),
-      }));
-      // 本轮计时收表。工具卡中断盖章 / turn_end 统计行 / Goal 完成公告补插
-      // 均由主进程折叠承载（ops 已在函数入口应用进视图）。
-      mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
-      // digest 对账：主进程消息库摘要与视图不一致（丢帧/重连分叉）→ 强制重新水合自愈。
-      if (digest && get().ui[sessionId]?.hydrated && messagesDigest(get().ui[sessionId]!.messages) !== digest) {
-        rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
-        get().hydrateSession(sessionId, { force: true });
-      }
-      // Plan 模式产出的长文本 = 计划文档 → 自动弹右侧 md 预览。
-      if (get().ui[sessionId]?.modes.planMode === true && event.stopReason !== 'error') {
-        const msgs = get().ui[sessionId]?.messages ?? [];
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          const m = msgs[i]!;
-          if (m.kind === 'text' && m.turnId === event.turnId && m.planDoc) {
-            get().setPlanPreview(sessionId, m.id);
-            break;
-          }
-        }
-      }
-      // 用户点过停止 → 本次收尾不自动派发排队/不触自动压缩（否则刚中断就
-      // 又自起新回合，看起来就是「停不下来」）。无论哪种 stopReason 都
-      // 要消账，避免标记残留误伤后续正常回合。
-      // event.userStopped：主进程对 cancel 的统一盖章 —— 手机端 RPC 中止不进
-      // 本进程 stopRequested 账本，且引擎中止收尾未必是 cancelled/interrupted
-      // （claude 挂起窗/注入回合被 interrupt 会按 end_turn/background 收尾）。
-      const userStopped =
-        stopRequested.delete(sessionId) ||
-        event.userStopped === true ||
-        event.stopReason === 'cancelled' ||
-        event.stopReason === 'interrupted';
-      // 置闩锁（跨 turn.ended 存活）：本回合之后到达的自动派发路径一律扣留，
-      // 直到新回合起跑或用户再次发送。turn.ended 内的早退只覆盖本事件。
-      if (userStopped) userStopLatch.add(sessionId);
-      // 引擎自发回合结束：仍活跃的 goal 续跑不派发队列（引擎紧接着自起
-      // 下一轮）；backgroundKind 有值（compact / goal-idle）= 引擎不会再自起
-      // —— 期间排队的消息照常补发，否则滞留到下个回合（且用户再发新消息会
-      // 直接插队，顺序倒置）。backgroundPending 为真（后台任务仍存活或结果
-      // 待接续）则引擎还会自起「接续回合」，补发留给它的收尾。
-      if (event.stopReason === 'background') {
-        if (!event.backgroundKind || userStopped) return;
-        if (event.backgroundPending !== true) dispatchNextQueued(get, set, sessionId);
-        return;
-      }
-      // 自动派发等待队列的下一条（稍作延迟，让引擎回到 idle）。
-      const queue = [...(get().queues[sessionId] ?? [])];
-      if (userStopped) return; // 排队消息保留在队列里，由用户自行删除或下次回合后再续发
-      // 引擎后台任务挂起（普通 stopReason 也可能带 backgroundPending）——
-      // 视同上方自发回合分支扣留：不派发队列（接续回合收尾后再正常补发，
-      // 完成语义延迟到 drain 统一实现）。
-      if (event.backgroundPending === true) return;
-      const nextIdx = queue.findIndex((q) => !q.steering);
-      if (nextIdx >= 0 && event.stopReason !== 'error') dispatchNextQueued(get, set, sessionId);
-      return;
-    }
-    case 'error': {
-      const retrying = get().turnRetry[sessionId];
-      if (retrying) {
-        // 重试链中间错误不新增错误卡：原错误卡已由 turn.retry.* 事件维护
-        // attempt/exhausted footer；这里只刷新活动摘要与通知链。
-        noteActivity(set, get, sessionId, event);
-      } else {
-        // 错误卡由主进程折叠承载（ops 已在函数入口应用）。
-        noteActivity(set, get, sessionId, event);
-      }
-      return;
-    }
-    default:
-      // 验收闭环（§5.6）：携带新用户消息的回合开始（乐观气泡待主进程折叠
-      // 回填回合号，同判定）→ 锚定最早一个待锚定批次（FIFO）。
-      if (event.type === 'turn.started') {
-        const msgs = get().ui[sessionId]?.messages ?? [];
-        const last = msgs[msgs.length - 1];
-        useWebAcceptStore.getState().anchorTurn(sessionId, event.turnId, !!last && last.kind === 'user' && last.turnId === -1);
-      }
-      // 消息折叠全部由主进程承载（ops 已在函数入口应用进视图；planDoc 提升/
-      // 降级与单卡收敛同）。这里只做 planPreview 重锚 —— 预览指向的卡被降级
-      // （ops 应用后已不再 planDoc）时，自动切到本回合最新计划文档卡。
-      if (event.type === 'text.delta' && get().planPreview[sessionId]) {
-        const msgs = get().ui[sessionId]?.messages ?? [];
-        const cur = msgs.find((m) => m.id === get().planPreview[sessionId]);
-        if (cur && cur.kind === 'text' && !cur.planDoc) {
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const m = msgs[i]!;
-            if (m.kind === 'text' && m.planDoc && m.turnId === event.turnId) {
-              get().setPlanPreview(sessionId, m.id);
-              break;
-            }
-          }
-        }
-      }
-      // 计划评审到达即开右侧 md 预览 — 读计划无需先答复审批卡（配合「稍后决定」）。
-      if (event.type === 'permission.request' && event.planReview && event.body) {
-        const msgs = get().ui[sessionId]?.messages ?? [];
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          const m = msgs[i]!;
-          if (m.kind === 'text' && m.planDoc && m.text === event.body) {
-            get().setPlanPreview(sessionId, m.id);
-            break;
-          }
-        }
-      }
-      // plan.document（opencode plan_exit 拦截）到达即开右侧 md 预览。
-      if (event.type === 'plan.document') {
-        const msgs = get().ui[sessionId]?.messages ?? [];
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          const m = msgs[i]!;
-          if (m.kind === 'text' && m.planDoc && m.text === event.text) {
-            get().setPlanPreview(sessionId, m.id);
-            break;
-          }
-        }
-      }
-      // steer 撤回（用户撤回成功 / 引擎自行丢弃）：只清 `steering` 标记、
-      // **保留队列项在原位置**（之后按普通排队项在本回合结束后派发）——
-      // 不删除、不回填输入框、不把「已撤回」伪装成「已发送」。
-      if (!isMainOwnedOutbox() && event.type === 'steer.cancelled') {
-        const queue = get().queues[sessionId];
-        if (queue?.some((item) => item.id === event.messageId && item.steering)) {
-          set((s) => ({
-            queues: {
-              ...s.queues,
-              [sessionId]: (s.queues[sessionId] ?? []).map((item) =>
-                item.id === event.messageId ? { ...item, steering: false, steerAcked: false } : item,
-              ),
-            },
-          }));
-          scheduleOutboxPersist(get);
-          scheduleQueueSync(get);
-          // 与 cancelSteer 成功分支同因：撤回事件可能晚于 turn.ended 到达，
-          // 此时再无事件踢队列 —— 这里补一次派发，让该项按普通排队项出队。
-          dispatchNextQueued(get, set, sessionId);
-        }
-      }
-      // steer 确认回显（user.echo 携带 messageId）到达 = 引擎真正消费了该
-      // 输入 → 移除仍标 steering 的队列项，避免残留「引导中」或二次发送。
-      if (!isMainOwnedOutbox() && event.type === 'user.echo' && event.messageId) {
-        const queue = get().queues[sessionId];
-        if (queue?.some((item) => item.id === event.messageId)) {
-          set((s) => ({
-            queues: {
-              ...s.queues,
-              [sessionId]: queue.filter((item) => item.id !== event.messageId),
-            },
-          }));
-          scheduleOutboxPersist(get);
-        }
-      }
-      // 「正在做什么」一行摘要 — 看板卡片实时显示（需在折叠之后取值）。
-      noteActivity(set, get, sessionId, event);
-  }
+/** 引擎事件归约入口（onEngineEvent 合批后逐条调用；导出供测试直喂）。 */
+export function applyEnvelope(set: SetFn, get: GetFn, envelope: EngineEventEnvelope): void {
+  applyDesktopEnvelope(set, get, PROJECTOR_HOST, envelope);
 }
 
 /** 从事件流提炼「正在做什么」摘要：工具标题 > 正文首行 > 思考中 > 错误首行。

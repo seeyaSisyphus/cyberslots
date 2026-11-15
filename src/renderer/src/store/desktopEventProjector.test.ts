@@ -1,0 +1,243 @@
+// @vitest-environment jsdom
+// desktopEventProjector + pendingMessages 合批单测：
+//  - 按 (sessionId, lane) 维护单调 (producerEpoch, seq) 游标，丢弃乱序/迟到旧帧；
+//  - 'tool-approval' 车道与 'session' 车道彼此隔离；
+//  - producerEpoch 递增后低 seq 新代次帧放行；无序测试帧（seq 缺省）放行；
+//  - 优先应用主进程下发的 runtimePatch，缺省时本地回落 foldSessionRuntime；
+//  - coalesceEngineEventEnvelopes 仅在同车道且序号递增时合并 text.delta，不污染缺省键。
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
+
+import { applyEnvelope, useChatStore } from './chatStore';
+import {
+  applyDesktopEnvelope,
+  resetDesktopEnvelopeCursorsForTest,
+  type DesktopProjectorHost,
+} from './desktopEventProjector';
+import { coalesceEngineEventEnvelopes } from './pendingMessages';
+
+const SID = 's-projector';
+
+function baseSession(over: Partial<SessionMeta> = {}): SessionMeta {
+  return {
+    id: SID,
+    engine: 'kimi',
+    title: 'Projector Session',
+    cwd: '/tmp/work',
+    chatMode: 'work',
+    modelId: 'm0',
+    permissionMode: 'default',
+    planMode: false,
+    status: 'idle',
+    createdAt: 1000,
+    updatedAt: 2000,
+    pinned: false,
+    ...over,
+  };
+}
+
+describe('desktopEventProjector', () => {
+  beforeEach(() => {
+    resetDesktopEnvelopeCursorsForTest();
+    (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
+      sessionMarkRead: vi.fn(async () => {}),
+      sessionMessagesGet: vi.fn(async () => []),
+      remoteQueueOpAck: vi.fn(async () => {}),
+    };
+    useChatStore.setState({
+      sessions: [baseSession()],
+      ui: {},
+      goals: {},
+      turnRetry: {},
+      dispatching: {},
+      queues: {},
+    });
+  });
+
+  it('drops stale sequence numbers, isolates tool-approval lane, and accepts epoch bumps + unsequenced frames', () => {
+    const feed = (env: Partial<EngineEventEnvelope> & Pick<EngineEventEnvelope, 'event'>) => {
+      applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+        sessionId: SID,
+        ts: Date.now(),
+        ...env,
+      });
+    };
+
+    feed({
+      lane: 'session',
+      producerEpoch: 1,
+      seq: 5,
+      event: { type: 'models.update', current: 'm5', available: ['m1', 'm5'] },
+    });
+    expect(useChatStore.getState().ui[SID]?.models.current).toBe('m5');
+
+    // Out-of-order / duplicate on same lane & epoch is dropped before mutating state.
+    feed({
+      lane: 'session',
+      producerEpoch: 1,
+      seq: 4,
+      event: { type: 'models.update', current: 'm4-stale', available: ['m4-stale'] },
+    });
+    expect(useChatStore.getState().ui[SID]?.models.current).toBe('m5');
+    expect(useChatStore.getState().sessions[0]?.modelId).toBe('m5');
+
+    // Separate lane ('tool-approval') with seq=1 is NOT blocked by 'session' lane seq=5.
+    const noteSpy = vi.fn();
+    const fakeHost: DesktopProjectorHost = {
+      mutateUi: () => {},
+      removePendingMessage: () => {},
+      clearCancelling: () => {},
+      isBusyStatus: () => false,
+      sessionTurnBusy: () => false,
+      stampTurnStart: () => {},
+      bumpSessionUpdatedAt: (sessions) => sessions,
+      dispatchNextQueued: () => {},
+      clearActivity: () => {},
+      noteActivity: noteSpy,
+      touchHistory: () => {},
+      persistDismissMap: () => {},
+      towerDismissKey: 'test-dismiss',
+      userStopLatch: new Set(),
+      stopRequested: new Set(),
+      activityTerminalSessions: new Set(),
+      activityLatestTurn: new Map(),
+      turnErrorRetryInFlight: () => false,
+    };
+    applyDesktopEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, fakeHost, {
+      sessionId: SID,
+      ts: Date.now(),
+      lane: 'tool-approval',
+      producerEpoch: 1,
+      seq: 1,
+      event: { type: 'permission.resolved', requestId: 'browser:r1', optionId: 'allow_once' },
+    });
+    expect(noteSpy).toHaveBeenCalledTimes(1);
+
+    // Higher producerEpoch resets monotonic seq cursor.
+    feed({
+      lane: 'session',
+      producerEpoch: 2,
+      seq: 1,
+      event: { type: 'models.update', current: 'm-reboot', available: ['m1', 'm-reboot'] },
+    });
+    expect(useChatStore.getState().ui[SID]?.models.current).toBe('m-reboot');
+
+    // Unsequenced frames (tests / synthetic internal notes) bypass sequence cursor.
+    feed({
+      event: { type: 'models.update', current: 'm-unseq', available: ['m1', 'm-unseq'] },
+    });
+    expect(useChatStore.getState().ui[SID]?.models.current).toBe('m-unseq');
+  });
+
+  it('prefers precomputed envelope.runtimePatch and falls back to foldSessionRuntime when omitted', () => {
+    // 1. Precomputed runtimePatch takes precedence over local re-folding.
+    applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: SID,
+      ts: 100,
+      lane: 'session',
+      producerEpoch: 1,
+      seq: 1,
+      event: { type: 'usage.update', used: 10, size: 8000 },
+      runtimePatch: { usage: { used: 1234, size: 8000 } },
+    });
+    expect(useChatStore.getState().ui[SID]?.usage).toEqual({ used: 1234, size: 8000 });
+
+    // 2. Absent runtimePatch still folds locally via foldSessionRuntime.
+    applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: SID,
+      ts: 101,
+      lane: 'session',
+      producerEpoch: 1,
+      seq: 2,
+      event: { type: 'thinking.update', current: 'high', available: ['low', 'high'] },
+    });
+    expect(useChatStore.getState().ui[SID]?.thinking).toEqual({ current: 'high', available: ['low', 'high'] });
+  });
+});
+
+describe('coalesceEngineEventEnvelopes metadata preservation', () => {
+  it('merges monotonic same-lane deltas with latest seq and blocks cross-lane or cross-epoch merges', () => {
+    const merged = coalesceEngineEventEnvelopes([
+      {
+        sessionId: SID,
+        ts: 10,
+        lane: 'session',
+        producerEpoch: 1,
+        seq: 1,
+        event: { type: 'text.delta', turnId: 1, text: 'hello ', messageId: 'm1' },
+      },
+      {
+        sessionId: SID,
+        ts: 11,
+        lane: 'session',
+        producerEpoch: 1,
+        seq: 2,
+        event: { type: 'text.delta', turnId: 1, text: 'world', messageId: 'm1' },
+      },
+      {
+        sessionId: SID,
+        ts: 12,
+        lane: 'session',
+        producerEpoch: 2,
+        seq: 1,
+        event: { type: 'text.delta', turnId: 1, text: '!', messageId: 'm1' },
+      },
+    ]);
+
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({
+      lane: 'session',
+      producerEpoch: 1,
+      seq: 2,
+      event: { type: 'text.delta', text: 'hello world' },
+    });
+    expect(merged[1]).toMatchObject({
+      lane: 'session',
+      producerEpoch: 2,
+      seq: 1,
+      event: { type: 'text.delta', text: '!' },
+    });
+
+    // Different lanes or non-increasing seq within the same epoch must not merge.
+    const unmerged = coalesceEngineEventEnvelopes([
+      {
+        sessionId: SID,
+        ts: 13,
+        lane: 'session',
+        producerEpoch: 2,
+        seq: 5,
+        event: { type: 'text.delta', turnId: 1, text: 'later' },
+      },
+      {
+        sessionId: SID,
+        ts: 14,
+        lane: 'session',
+        producerEpoch: 2,
+        seq: 4,
+        event: { type: 'text.delta', turnId: 1, text: 'stale' },
+      },
+      {
+        sessionId: SID,
+        ts: 15,
+        lane: 'tool-approval',
+        producerEpoch: 2,
+        seq: 6,
+        event: { type: 'text.delta', turnId: 1, text: 'other-lane' },
+      },
+    ]);
+    expect(unmerged).toHaveLength(3);
+
+    // Unsequenced deltas keep undefined keys absent on output object.
+    const plain = coalesceEngineEventEnvelopes([
+      { sessionId: SID, ts: 20, event: { type: 'text.delta', turnId: 2, text: 'a' } },
+      { sessionId: SID, ts: 21, event: { type: 'text.delta', turnId: 2, text: 'b' } },
+    ]);
+    expect(plain).toHaveLength(1);
+    expect('lane' in plain[0]!).toBe(false);
+    expect('producerEpoch' in plain[0]!).toBe(false);
+    expect('seq' in plain[0]!).toBe(false);
+    expect('runtimePatch' in plain[0]!).toBe(false);
+  });
+});

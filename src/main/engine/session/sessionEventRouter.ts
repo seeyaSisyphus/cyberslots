@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { MainEnvelopeSequencer, type EngineEventLane } from '@shared/envelopeSequence';
 import {
   isEngineStreamEvent,
   isHostSessionEvent,
@@ -8,6 +9,7 @@ import {
   type HostSessionEvent,
   type ProductFeatureEvent,
 } from '@shared/engineEventOwnership';
+import { foldSessionRuntime, type SessionRuntimeFoldState } from '@shared/sessionRuntimeFold';
 import type {
   AppSettings,
   EngineEvent,
@@ -43,6 +45,7 @@ import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOver
 import { trackToolUpsertAttribution } from '../fileMutationRisk';
 import { RetryChain, type RetryCancelReason, type RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
+import { createDomainEventPort, type SessionDomainEventPort } from './domainEventPort';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { classifyTurnError, TURN_RETRY_TEXT } from '../turnRetry';
@@ -182,6 +185,9 @@ export interface EventRouterHost {
 
 /** 运行时事件路由器：世代过滤、三层归属分发、重试状态机、合批转发与回合文本跟踪。 */
 export class SessionEventRouter {
+  readonly domainEvents: SessionDomainEventPort = createDomainEventPort();
+  private readonly sequencer = new MainEnvelopeSequencer();
+  private readonly runtimeFolds = new Map<string, SessionRuntimeFoldState>();
   private adapterEpochDrops = 0;
   private readonly adapterEpochWarnAt = new Map<string, number>();
   private readonly adapterEpochDropsSinceWarn = new Map<string, number>();
@@ -199,10 +205,17 @@ export class SessionEventRouter {
     this.adapterEpochDropsSinceWarn.delete(sessionId);
   }
 
+  /** 会话回收时清除纯运行时折叠投影（保留 monotonic sequence 游标防关闭前帧倒序）。 */
+  forgetRuntimeFold(sessionId: string): void {
+    this.runtimeFolds.delete(sessionId);
+  }
+
   /** 会话删除/清理入口（契约 448）：统一释放该会话的全部监听与世代告警节流状态。 */
   forgetSession(sessionId: string): void {
     this.clearSessionListeners(sessionId);
     this.forgetSessionEpochWarn(sessionId);
+    this.sequencer.forgetSession(sessionId);
+    this.runtimeFolds.delete(sessionId);
   }
 
   /** 应用退出（disposeAll，契约 448）：清定时器、退还剩余在途批处理远程队列并清空监听映射。 */
@@ -221,6 +234,9 @@ export class SessionEventRouter {
     this.adapterEpochDropsSinceWarn.clear();
     this.localListeners.clear();
     this.metaListeners.clear();
+    this.runtimeFolds.clear();
+    this.sequencer.bumpEpoch();
+    this.domainEvents.clear();
   }
 
   // ---------------------------------------------------------- turn retry
@@ -1279,12 +1295,16 @@ export class SessionEventRouter {
     if (event.type === 'user.echo' && event.messageId) {
       this.host.queueCoordinator?.onUserEcho(sessionId, event.messageId);
     }
+    const stamp = this.sequencer.next(sessionId, 'session');
+    const runtimePatch = this.nextRuntimePatch(sessionId, event);
     const envelope: EngineEventEnvelope = {
       sessionId,
       event,
       ts: Date.now(),
+      ...stamp,
       ...(ops?.length ? { ops } : {}),
       ...(foldFailed ? { resync: true } : {}),
+      ...(runtimePatch ? { runtimePatch } : {}),
     };
     const queue = this.host.getBatchQueue();
     queue.push(envelope);
@@ -1293,7 +1313,13 @@ export class SessionEventRouter {
       if (goalDone) {
         this.host.pendingGoalDoneMsg.delete(sessionId);
         this.host.messageStore.append(sessionId, goalDone);
-        queue.push({ sessionId, event: { type: 'session.noteAppended', message: goalDone }, ts: Date.now() });
+        const goalNoteEvent: EngineEvent = { type: 'session.noteAppended', message: goalDone };
+        queue.push({
+          sessionId,
+          event: goalNoteEvent,
+          ts: Date.now(),
+          ...this.sequencer.next(sessionId, 'session'),
+        });
       }
       this.host.messageStore.flush(sessionId);
       void this.host.messageStore.snapshot(sessionId);
@@ -1305,15 +1331,54 @@ export class SessionEventRouter {
   }
 
   forwardPatchedMessage(sessionId: string, message: UnifiedMessage, afterId: string | null): void {
+    const noteEvent: EngineEvent = { type: 'session.noteAppended', message };
     this.host.getBatchQueue().push({
       sessionId,
-      event: { type: 'session.noteAppended', message },
+      event: noteEvent,
       ts: Date.now(),
+      ...this.sequencer.next(sessionId, 'session'),
       ops: [{ op: 'put', id: message.id, afterId, msg: message }],
     });
     if (!this.host.getBatchTimer()) {
       this.host.setBatchTimer(setTimeout(() => this.flushBatch(), this.host.batchWindowMs));
     }
+  }
+
+  /** 外发旁路入口（BrowserService / ComputerService 工具审批等）：统一盖 monotonic 序并走旁路 tap。 */
+  emitExternalEnvelope(raw: EngineEventEnvelope): EngineEventEnvelope {
+    const lane: EngineEventLane = raw.lane ?? 'tool-approval';
+    const stamp = this.sequencer.next(raw.sessionId, lane);
+    const runtimePatch = raw.runtimePatch ?? this.nextRuntimePatch(raw.sessionId, raw.event);
+    const envelope: EngineEventEnvelope = {
+      ...raw,
+      ...stamp,
+      ...(runtimePatch ? { runtimePatch } : {}),
+    };
+    try {
+      this.host.getEngineEventTap()?.([envelope]);
+    } catch (err) {
+      log.error('session', 'external engine event tap failed', { type: envelope.event.type }, err);
+    }
+    this.domainEvents.emitEnvelopeBatch([envelope]);
+    const target = this.host.getTarget();
+    if (target && !target.isDestroyed()) {
+      try {
+        target.send(IPC.engineEvent, envelope);
+      } catch (err) {
+        log.warn('session', 'external envelope IPC send failed', { sessionId: envelope.sessionId }, err);
+      }
+    }
+    return envelope;
+  }
+
+  private nextRuntimePatch(sessionId: string, event: EngineEvent): Partial<SessionRuntimeFoldState> | undefined {
+    const meta = this.host.sessions.get(sessionId)?.meta;
+    const planModeAllowed = meta ? planModeSupported(meta.engine, meta.agentPreset) : true;
+    const prev = this.runtimeFolds.get(sessionId) ?? {};
+    const folded = foldSessionRuntime(prev, event, { planModeAllowed });
+    if (!folded.changed) return undefined;
+    this.runtimeFolds.set(sessionId, folded.state);
+    return folded.patch;
   }
 
   flushBatchNow(): void {
@@ -1335,6 +1400,7 @@ export class SessionEventRouter {
       } catch (err) {
         log.error('session', 'engine event tap failed', { count: batch.length }, err);
       }
+      this.domainEvents.emitEnvelopeBatch(batch);
     }
     const target = this.host.getTarget();
     if (!target || target.isDestroyed()) {
@@ -1368,6 +1434,7 @@ export class SessionEventRouter {
         /* 单个监听器异常隔离 */
       }
     }
+    this.domainEvents.emitMetasChanged();
   }
 
   subscribe(sessionId: string, cb: (event: EngineEvent) => void): () => void {

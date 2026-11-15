@@ -22,13 +22,27 @@ import { hostname } from 'node:os';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
-import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
+import { planModeSupported, type AppSettings, type EngineEventEnvelope, type EngineId, type NotificationCenterItem, type SessionMeta } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
-import { filterHiddenSlugs, hiddenModelSlugs, visibleProviderNames } from '@shared/modelCatalog';
+import { hiddenModelSlugs } from '@shared/modelCatalog';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
-import { canonicalizeEngineModelId, resolveEngineThinkingFallback } from '@shared/engineModelCatalog';
-import { normalizePermissionMode, permissionModesFor } from '@shared/permissionModes';
+import {
+  MainEnvelopeSequencer,
+  advanceEnvelopeCursor,
+  envelopeCursorKey,
+  type EnvelopeCursor,
+} from '@shared/envelopeSequence';
+import {
+  applyRuntimeFoldPatch,
+  foldSessionRuntime,
+  type SessionRuntimeFoldState,
+} from '@shared/sessionRuntimeFold';
+import {
+  projectRemoteBackgroundTasks,
+  selectRuntimeView,
+  type EffortFallback,
+} from '@shared/sessionRuntimeSelect';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import {
   REMOTE_PROTOCOL_VERSION,
@@ -57,7 +71,6 @@ import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import type { RaceManager } from '../race/RaceManager';
 import type { SkillService } from '../extension/skillService';
-import { projectRemoteBackgroundTasks } from './backgroundTaskProjection';
 import { xagentRuntimeFields, type XAgentRemotePort } from './xagentRpc';
 import { getDeviceMonitor } from '../system/deviceMonitor';
 
@@ -132,13 +145,6 @@ const STREAM_FLUSH_MS = 300;
 /** 远程终端输出攒批：PTY 输出是高频小 chunk，逐条推会打穿 per-conn 限速；
  *  150ms 窗口合并成一条 terminal.data（人眼感知仍近实时）。 */
 const TERMINAL_FLUSH_MS = 150;
-
-/** 目录水合后的思考档兜底：efforts = 选择器值域；defaultEffort = 未显选时
- *  展示/下发的默认档（无默认声明的 opencode/dsh 保持 undefined → 跟随引擎）。 */
-interface EffortFallback {
-  efforts: string[];
-  defaultEffort?: string;
-}
 
 /** 流式回显缓冲：turnId 换代清零；sawDivider = 自上次 text 增量后出现过
  *  段边界事件（thinking.delta / 新工具行 / 审批卡），下批 text 前补 \n\n。 */
@@ -237,9 +243,11 @@ export class RemoteService {
 
   /** 断线重连时整体清空；host 重连后手机会因 relay.peerConnected 重新 auth。 */
   private conns = new Map<string, ConnState>();
-  private runtimeCache = new Map<string, Partial<SessionRuntimeView>>();
+  private runtimeCache = new Map<string, SessionRuntimeFoldState>();
   private runtimeCacheEngine = new Map<string, string>();
   private runtimePushedJson = new Map<string, string>();
+  private readonly envelopeCursors = new Map<string, EnvelopeCursor>();
+  private readonly runtimePushSequencer = new MainEnvelopeSequencer();
   /** 渲染层推送的排队队列镜像（sessionId → 投影）：session.getQueued 拉取用。 */
   private offDeviceMetrics?: () => void;
   private queueMirror = new Map<string, RemoteQueuedItem[]>();
@@ -483,6 +491,8 @@ export class RemoteService {
     this.runtimeCache.clear();
     this.runtimeCacheEngine.clear();
     this.runtimePushedJson.clear();
+    this.envelopeCursors.clear();
+    this.runtimePushSequencer.bumpEpoch();
     for (const t of this.turnEndedTimers.values()) clearTimeout(t);
     this.turnEndedTimers.clear();
     this.taskProgress.resetTimers();
@@ -964,31 +974,40 @@ export class RemoteService {
   }
 
   private ingestEnvelope(env: EngineEventEnvelope): void {
+    const cursorKey = envelopeCursorKey(env.sessionId, env.lane ?? 'session');
+    if (!advanceEnvelopeCursor(this.envelopeCursors, cursorKey, env.producerEpoch, env.seq)) return;
     const ev = env.event;
     const meta = this.metaOf(env.sessionId);
     if (env.resync) projectEnvelopeResync(meta, env, { invalidateRuntime: (id) => this.invalidateRuntime(id), markUpdated: (id) => this.markUpdated(id), invalidate: (id) => this.push('session.invalidate', { sessionId: id }) });
+    if (meta) {
+      if (ev.type === 'session.meta' && typeof ev.patch.engine === 'string') {
+        this.invalidateRuntime(meta.id);
+      } else if (env.runtimePatch) {
+        const rt = this.runtimeFor(meta);
+        this.runtimeCache.set(meta.id, applyRuntimeFoldPatch(rt, env.runtimePatch));
+      } else {
+        const cachedEngine = this.runtimeCacheEngine.get(meta.id);
+        const cur = cachedEngine !== undefined && cachedEngine !== meta.engine
+          ? {}
+          : (this.runtimeCache.get(meta.id) ?? {});
+        const folded = foldSessionRuntime(cur, ev, {
+          planModeAllowed: planModeSupported(meta.engine, meta.agentPreset),
+        });
+        if (folded.changed) {
+          this.runtimeCache.set(meta.id, folded.state);
+          this.runtimeCacheEngine.set(meta.id, meta.engine);
+        }
+      }
+    }
     switch (ev.type) {
       case 'models.update':
-        if (meta) {
-          const rt = this.runtimeFor(meta);
-          // 空值域视为无更新（omp setModel 乐观回发不带模型值域）：保留已知列表，
-          // 与桌面 chatStore 同口径，否则手机端模型列表塌缩为仅当前模型。
-          rt.models = {
-            current: ev.current,
-            available: ev.available.length ? ev.available : (rt.models?.available ?? []),
-          };
-          this.pushRuntime(meta);
-        }
+        if (meta) this.pushRuntime(meta);
         break;
       case 'thinking.update':
-        if (meta) {
-          this.runtimeFor(meta).thinking = { current: ev.current, available: ev.available, model: ev.model };
-          this.pushRuntime(meta);
-        }
+        if (meta) this.pushRuntime(meta);
         break;
       case 'modes.update':
         if (meta) {
-          this.runtimeFor(meta).modes = { current: ev.current, available: ev.available, planMode: ev.planMode };
           // opencode plan_exit 的 planDocument 卡随退出计划模式解除。
           if (ev.planMode === false) {
             const removed = this.tracker.clearPlanDocument(meta.id);
@@ -1000,112 +1019,29 @@ export class RemoteService {
           this.pushRuntime(meta);
         }
         break;
-      case 'background.status': {
-        // 引擎后台任务计数快照 → runtime 投影（手机端「后台运行中」徽标 / 输入
-        // 占位）；同时 markUpdated 触发既有 session.updated → 手机端 scheduleDigest
-        // 刷新链路 —— bg 不写消息、不动消息文件签名，少了这一下，首页会话行会
-        // 一直显示旧态直到下一次无关刷新（「回合已挂起、后台跑完」必现）。
-        if (meta) {
-          const c = this.runtimeFor(meta);
-          c.bg = { alive: ev.alive, pending: ev.pending };
-          this.markUpdated(meta.id);
-          this.pushRuntime(meta);
-        }
-        break;
-      }
-      case 'background.tasks': {
-        // 跨引擎后台任务台账全量快照 → runtime 投影（手机端 BackgroundRailPill
-        // 数据源）。与 bg 计数同形：事件喂缓存 + 推 runtime。**刻意不动 bg
-        // 计数**：两者来源不同（台账 vs 旧式 background.status 镜像），拿任务
-        // 数反推计数会把「已结算但仍在 rail 保留窗」的任务算成在跑。
-        // 与 background.status 同理：不写消息文件签名，故 markUpdated 驱动首页摘要跟进。
-        if (meta) {
-          this.runtimeFor(meta).backgroundTasks = projectRemoteBackgroundTasks(ev.snapshot.tasks);
-          this.markUpdated(meta.id);
-          this.pushRuntime(meta);
-        }
-        break;
-      }
-      case 'session.shadowRefusal': {
-        // 影子 git 判拒 → runtime 投影（手机端 ShadowGitPill 数据源）。与 bg 同形：
-        // 事件喂缓存 + 推 runtime；判拒不写消息、不动消息签名，故同样需要
-        // markUpdated 驱动首页摘要刷新（否则手机端要等下一次无关刷新才见到）。
-        // `null` = 瞬时判拒已恢复（scan-timeout 冷却重扫成功）→ 必须显式清成
-        // undefined（pill 按 truthy 隐藏）。**不能写 `{ ...ev.refusal }`**：
-        // 展开 null 得到 `{}`，pill 会拿一个空对象去渲染出错误的文案。
-        if (meta) {
-          this.runtimeFor(meta).shadowRefusal = ev.refusal ? { ...ev.refusal } : undefined;
-          this.markUpdated(meta.id);
-          this.pushRuntime(meta);
-        }
-        break;
-      }
-      case 'goal.update':
-        if (meta) {
-          // 引擎原生 Goal 状态投影（手机 GoalStatusPill 数据源）：complete / null
-          // 一律清成 null（桌面 chatStore 同语义：完成即收状态条）；投递在途期的
-          // 冷启动 null 冲残留已被 SessionManager 上游抑制，不会到达这里。
-          const c = this.runtimeFor(meta);
-          c.goal = ev.goal && ev.goal.status !== 'complete' ? { ...ev.goal } : null;
-          this.pushRuntime(meta);
-        }
-        break;
-      case 'tower.update': {
-        // 塔开关回声 → runtime 投影（手机端 TowerPill 可见性）。关塔时**必须清快照**
-        // （与桌面 chatStore 同口径）：留着旧看板会让下次开塔瞬间闪一帧陈旧数据。
-        if (meta) {
-          const c = this.runtimeFor(meta);
-          c.tower = ev.active;
-          if (!ev.active) {
-            c.towerSnapshot = undefined;
-            c.towerRunning = 0;
-          }
-          this.pushRuntime(meta);
-        }
-        break;
-      }
+      case 'background.status':
+      case 'background.tasks':
+      case 'session.shadowRefusal':
       case 'tower.snapshot':
-        // 塔只读快照 → runtime 投影（与 bg / shadowRefusal 同形：事件喂缓存 + 推
-        // runtime）。快照不写消息、不动消息签名，故同样需要 markUpdated 驱动首页
-        // 摘要刷新，否则手机端要等下一次无关刷新才见到看板变化。
+      case 'tower.members':
+        // 这些事件不写消息文件签名：需 markUpdated 驱动手机端摘要跟进 + pushRuntime 更新 runtime 投影。
         if (meta) {
-          this.runtimeFor(meta).towerSnapshot = ev.snapshot;
           this.markUpdated(meta.id);
           this.pushRuntime(meta);
         }
         break;
-      case 'tower.members':
-        // 在跑成员数（语言无关的计数真源）→ runtime 投影。与 tower.snapshot 同理
-        // 走 markUpdated：计数变化不写消息。
-        if (meta) {
-          this.runtimeFor(meta).towerRunning = ev.running;
-          this.markUpdated(meta.id);
-          this.pushRuntime(meta);
-        }
+      case 'goal.update':
+      case 'tower.update':
+        if (meta) this.pushRuntime(meta);
         break;
       case 'session.meta': {
         if (!meta) break;
-        // **任何** meta 补丁都补一次会话投影：手机端列表/会话头展示的字段（unread、
-        // interrupted、title、pinned、locked…）只能走 session.updated —— 列表签名收敛后
-        // listChanged 只兜结构变化，少这一下就是「跨端未读角标不同步」这类静默过期
-        //（2026-09-25 评审 M1 实测：markRead 只发 session.meta patch，两条推送通道同时缺席）。
-        // rail 表态（桌面侧发起 / 远程侧落定）同理：其它在线端靠这条投影收起「定时任务去向」。
-        // 合批器 16ms 去重、patch 类事件频率低，不构成推送压力。
+        // **任何** meta 补丁都补一次会话投影：unread/interrupted/title/pinned/locked/cronRail 等。
         this.markUpdated(meta.id);
         const engineChanged = typeof ev.patch.engine === 'string';
-        // 原地换引擎（空白会话 forkToEngine）后，旧引擎喂过的 models/thinking/
-        // modes 全部失效：清掉本地 runtime 缓存，让 buildRuntimeView 从新 meta
-        // 重新兜底；同时补一次 session.updated，让手机端会话头/引擎徽标立即刷新。
-        if (engineChanged) {
-          this.invalidateRuntime(meta.id);
-          this.markUpdated(meta.id);
-        }
-        // modelId/effort/capabilities/kimiChannel 变化：缓存缺省字段本就以最新
-        // meta 兜底，这里只重推（JSON 去重防刷屏）；models/modes 的事件喂值保留。
+        if (engineChanged) this.markUpdated(meta.id);
         const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel'] as const;
         if (engineChanged || keys.some((k) => k in ev.patch)) {
-          const cached = this.runtimeCache.get(meta.id);
-          if (cached?.models && typeof ev.patch.modelId === 'string') cached.models.current = ev.patch.modelId;
           this.pushRuntime(meta);
         }
         break;
@@ -1144,53 +1080,15 @@ export class RemoteService {
       case 'error':
         this.markUpdated(env.sessionId);
         break;
-      case 'turn.retry.scheduled': {
-        if (!meta) break;
-        this.runtimeFor(meta).retry = {
-          attempt: ev.attempt,
-          maxAttempts: ev.maxAttempts,
-          phase: 'waiting',
-          message: ev.message,
-          nextAt: ev.nextAt,
-        };
-        this.pushRuntime(meta);
-        this.markUpdated(env.sessionId);
-        break;
-      }
-      case 'turn.retry.started': {
-        if (!meta) break;
-        const existing = this.runtimeFor(meta).retry;
-        this.runtimeFor(meta).retry = {
-          attempt: ev.attempt,
-          maxAttempts: ev.maxAttempts ?? existing?.maxAttempts ?? 0,
-          phase: 'running',
-          message: ev.message ?? existing?.message,
-        };
-        this.pushRuntime(meta);
-        this.markUpdated(env.sessionId);
-        break;
-      }
-      case 'turn.retry.exhausted': {
-        if (!meta) break;
-        const existing = this.runtimeFor(meta).retry;
-        this.runtimeFor(meta).retry = {
-          attempt: ev.attempts,
-          maxAttempts: existing?.maxAttempts ?? ev.attempts,
-          phase: 'exhausted',
-          message: ev.message ?? existing?.message,
-        };
-        this.pushRuntime(meta);
-        this.markUpdated(env.sessionId);
-        break;
-      }
+      case 'turn.retry.scheduled':
+      case 'turn.retry.started':
+      case 'turn.retry.exhausted':
       case 'turn.retry.recovered':
-      case 'turn.retry.cancelled': {
+      case 'turn.retry.cancelled':
         if (!meta) break;
-        this.runtimeFor(meta).retry = undefined;
         this.pushRuntime(meta);
         this.markUpdated(env.sessionId);
         break;
-      }
       case 'permission.request': {
         // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界。
         this.noteStreamDivider(env.sessionId, ev.turnId);
@@ -1252,9 +1150,9 @@ export class RemoteService {
         if (meta && isRemoteEventVisible(meta)) this.taskProgress.noteActivityInvalidate(env.sessionId);
         break;
       case 'usage.update':
-        // 上下文占用（手机端 ContextRing 数据源）：进 runtime 缓存并推送。
+        // 上下文占用（手机端 ContextRing 数据源）：已在 foldSessionRuntime 更新 fold.usage，
+        // 这里推送 runtime 视图及独立 usage.update 出口。
         if (meta) {
-          this.runtimeFor(meta).usage = { used: ev.used, size: ev.size };
           this.pushRuntime(meta);
           // 手机端 case 'usage.update' 的独立出口（rpc-wire 门禁曾判「桌面从不 push」）。
           if (isRemoteEventVisible(meta)) this.push('usage.update', { sessionId: meta.id, used: ev.used, size: ev.size });
@@ -1280,8 +1178,8 @@ export class RemoteService {
     }
   }
 
-  /** runtime 视图缓存句柄：miss 时建骨架（models/modes 由 meta 兜底）。 */
-  runtimeFor(meta: SessionMeta): Partial<SessionRuntimeView> {
+  /** runtime 视图折叠缓存句柄：miss 时建空态（models/modes 在 selectRuntimeView 由 meta 兜底）。 */
+  runtimeFor(meta: SessionMeta): SessionRuntimeFoldState {
     let cached = this.runtimeCache.get(meta.id);
     // 缓存里如果记的是另一个引擎（例如切引擎时事件在断线窗口丢失），旧值作废。
     const cachedEngine = this.runtimeCacheEngine.get(meta.id);
@@ -1307,31 +1205,35 @@ export class RemoteService {
     this.runtimePushedJson.delete(sessionId);
   }
 
+  private forgetSessionCursors(sessionId: string): void {
+    this.runtimePushSequencer.forgetSession(sessionId);
+    const prefix = `${sessionId}\0`;
+    for (const key of [...this.envelopeCursors.keys()]) {
+      if (key.startsWith(prefix)) this.envelopeCursors.delete(key);
+    }
+  }
+
+  private nextRuntimeSeq(sessionId: string): { producerEpoch: number; runtimeSeq: number } {
+    const { producerEpoch, seq } = this.runtimePushSequencer.next(sessionId, 'session');
+    return { producerEpoch, runtimeSeq: seq };
+  }
+
   /** 会话销毁（close/delete）的远程侧清账：清待审批卡并补发 resolved、清 runtime
-   *  投影与流/计时缓存，再走既有 `session.updated` 单播通道让手机端立刻刷新会话头。
-   *  SessionManager.close 是 undo/换引擎/删除共用的复位口，index.ts 统一经
-   *  `onSessionClosed` 接到这里 —— 不依赖各条销毁路径各自接线（漏一条就是手机端
-   *  永久挂着一张已不存在、点答必失败的审批卡）。 */
+   *  投影与流/计时缓存，再走既有 `session.updated` 单播通道让手机端立刻刷新会话头。 */
   dropSession(sessionId: string): void {
-    // 手机端 runtime 投影里的 retry 不会随 `session.updated`（只带摘要）清除：
-    // 会话销毁后必须补推一帧 `session.runtime`，否则 retryPending 会永久残留。
-    // 无条件推（即使本进程缓存里已无 retry）——手机可能在 remoteService 重启前
-    // 收到了 retry 投影，只有新帧才能把它覆盖掉。
     for (const removed of this.tracker.clearSession(sessionId)) {
       this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
       this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
     }
     this.invalidateRuntime(sessionId);
-    // **只推 retry 清除帧**，不在这里重建完整 runtime：`buildRuntimeView` 的
-    // usage 回落会经 `usageSnapshotFor` 重读消息库 —— 刚 `evict` 完就重新驻留，
-    // 白白抵消销毁路径的内存回收。手机端收到后整帧替换，retryPending 立即消失；
-    // 会话若懒唤醒，后续 models/usage 事件会把完整投影重新填回。
     const meta = this.metaOf(sessionId);
     if (meta && isRemoteVisible(meta)) {
-      // `partial: true` = **这不是完整投影**，手机端必须只并这一层字段。
-      // 少了这个标记，客户端整帧替换会把缓存的 models / usage 抹成空，直到该会话
-      // 下次懒唤醒才有新投影补回（undo / 换引擎后尤其明显）。
-      this.push('session.runtime', { sessionId, runtime: { retry: undefined }, partial: true });
+      this.push('session.runtime', {
+        sessionId,
+        runtime: { retry: undefined },
+        partial: true,
+        ...this.nextRuntimeSeq(sessionId),
+      });
     }
     this.queueMirror.delete(sessionId);
     const stream = this.streamBuffers.get(sessionId);
@@ -1349,159 +1251,35 @@ export class RemoteService {
     this.markUpdated(sessionId);
   }
 
-  /** 完整视图：优先级 = 事件喂的缓存 > SessionManager 快照 > meta 兜底。
-   *  models.available 过滤设置页隐藏黑名单（opencode/omp/antigravity，同桌面
-   *  渲染层选择器口径；当前模型始终保留）。thinking 另有目录兜底。 */
+  /** 完整视图：统一委托给 `@shared/sessionRuntimeSelect.selectRuntimeView`。 */
   buildRuntimeView(meta: SessionMeta): SessionRuntimeView {
-    let c = this.runtimeCache.get(meta.id) ?? {};
     const cachedEngine = this.runtimeCacheEngine.get(meta.id);
-    if (cachedEngine !== undefined && cachedEngine !== meta.engine) c = {};
-    const snap = this.deps.sessions.remoteRuntimeSnapshot(meta.id);
-    // 后台任务台账快照（冷启动回落源）：与 bg 计数同构 —— 事件在手机连上之前
-    // 就发生过时，只能靠主进程注册表补拉。可选调用与 tower* 同因（单测 stub
-    // deps 只实现用到的子集）。
-    const bgTasksSnap = this.deps.sessions.backgroundTasksSnapshot?.(meta.id);
-    // 目标引擎目录的暂定兜底（契约 380：由主进程投影，手机端不本地判定）：
-    // fork 后 warmUp 完成前 models.update 还没到，手机端模型抽屉若只有当前模型，
-    // 「换大模型」就是死路。目录水合过就先用它；事件缓存/快照一旦有真实列表优先。
-    const fallbackModels = this.modelFallbacks[meta.engine];
-    const cachedModels = c.models ?? snap?.models;
-    // 旧 Antigravity 会话的 modelId 带深度后缀（`…-high`），目录已改成 canonical
-    // 基名；先归一，避免当前值在列表里多出一条旧 variant。
-    const canonicalizeId = (id: string, list: readonly string[]): string =>
-      canonicalizeEngineModelId(meta.engine, id, fallbackModels?.length ? fallbackModels : list);
-    const canonicalizeList = (list: readonly string[]): string[] =>
-      [...new Set(list.map((id) => canonicalizeId(id, list)))];
-    const currentModelId = canonicalizeId(meta.modelId, cachedModels?.available ?? []);
-    // 列表必须始终含当前模型（选择器/后续消费方都以 available 为真值）；
-    // 目录里可能没有会话正选着的模型（旧目录/已下架），事件缓存也可能给出
-    // 一份不含当前模型的新目录（切到刚新增的模型时）。
-    const ensureCurrent = (list: string[]): string[] =>
-      list.includes(currentModelId) ? list : [currentModelId, ...list];
-    const fallbackWithCurrent = fallbackModels?.length ? ensureCurrent(canonicalizeList(fallbackModels)) : undefined;
-    const rawModels = cachedModels
-      ? {
-          current: cachedModels.current ? canonicalizeId(cachedModels.current, cachedModels.available ?? []) : currentModelId,
-          available: cachedModels.available?.length
-            ? ensureCurrent(canonicalizeList(cachedModels.available))
-            : (fallbackWithCurrent ?? cachedModels.available ?? []),
-        }
-      : {
-          current: currentModelId,
-          available: fallbackWithCurrent ?? [currentModelId],
-        };
-    // 本轮计时快照（**每次现算**，见下方 return 处注释）：一次 build 只取一次，
-    // 保证 ms 与 id 来自同一次采样（分两次取可能跨回合，配对错位）。
-    const turnClock = this.deps.sessions.turnElapsedFor?.(meta.id);
-    const models: SessionRuntimeView['models'] = {
-      current: rawModels.current,
-      available: this.filterHiddenModels(meta, rawModels.available),
-    };
-    // 引擎启动窗口且列表仍是兜底（无事件缓存/快照 → 上面那行用了 meta 兜底，或
-    // 过滤后为空）→ 标记待定：手机端不持引擎目录，缺此标记启动期只能把兜底列表
-    // 当真、显示成「该引擎只有一个模型」。**仅 starting 门控** —— omp 运行时面
-    // 可能确无 model 项（空值域），照桌面「非 closed/error」口径会让空闲会话永久
-    // 转圈；starting 是瞬态，结构上不会卡死。条件不成立时字段**不出现**（不是
-    // 置 false），故不存在残留；每次 build 现算，无需手工清理。
-    const provisional =
-      ((!c.models && !snap?.models) && !fallbackWithCurrent?.length) || models.available.length === 0;
-    if (meta.status === 'starting' && provisional) models.pending = true;
-    // 冷态与事件态同源补齐展示名；id/slug 仍是选择/下发真值，映射删除后不沿用旧标签。
-    // claude 走别名映射（同步读 env，改配置即时生效）；其余引擎走目录水合表
-    // （`setModelLabels`，与桌面 modelDisplayLabel 的目录分支同源）。
-    const labels = usesClaudeModelLabels(meta.engine) ? this.claudeAliasLabels() : this.modelLabels[meta.engine];
-    if (labels && Object.keys(labels).length) models.labels = labels;
-    // 引擎权威 provider（仅 kimi 水合）：模型 id 是用户别名（`GLM 5.3` 无 `/`）时
-    // 前缀推不出 provider，手机端分组会拆出无组头的中间块。只投影**当前可见集合**
-    // （控帧体积；其余引擎 slug 自带 provider 前缀，不需要本表）。
-    const providers = this.modelProviders[meta.engine];
-    if (providers) {
-      const visible: Record<string, string> = {};
-      for (const id of models.available) {
-        const provider = providers[id];
-        if (provider) visible[id] = provider;
-      }
-      if (Object.keys(visible).length) models.providers = visible;
-    }
-    // provider 友好名（按 provider 键）：opencode 的 providerName 与 providerID 不同名，
-    // 缺本表会让同一台手机的设置页与对话抽屉出现两种组头。
-    const providerNames = visibleProviderNames(models.available, providers, this.modelProviderNames[meta.engine]);
-    if (providerNames) models.providerNames = providerNames;
-    let thinking = c.thinking ?? snap?.thinking;
-    // 值域归属比对（omp/pi 的档位值域随模型变化）：快照带 model 标记时与**会话当前
-    // 模型**不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型的
-    // 档位（与桌面 effort.ts 同口径），此处降级到目录兜底。
-    // 基准取 `meta.modelId`（SessionManager 由 models.update / setModel 写回的 SSOT，
-    // 契约 141）而不是投影出来的 `models.current`：后者由事件缓存派生，切模型在途
-    // 窗口里仍是旧值（Pi 要等 set_model → get_available_thinking_levels →
-    // set_thinking_level 三个 RPC 才回推 models.update），拿它比对会让旧模型的
-    // thinking.update 继续冒充新模型的档位。
-    const activeModel = currentModelId || models.current;
-    if (thinking && thinking.model && thinking.model !== activeModel) thinking = undefined;
-    if (thinking && !thinking.available.some(Boolean)) thinking = undefined;
-    if (!thinking) thinking = this.fallbackThinking(meta, currentModelId);
-    if (thinking) {
-      // 显式思考深度覆盖：meta.effort 是用户主动指定的 SSOT，必须优先覆盖缓存/快照中
-      // 的旧 current（若在当前可用档位内），防手机端调用 setEffort 后视图仍返回旧值。
-      const explicit = meta.effort;
-      if (explicit && thinking.available.includes(explicit)) {
-        thinking = { ...thinking, current: explicit };
-      }
-    }
-    // 未启动 runtime 的权限兜底：current 按 meta 收敛，available 必须取完整能力值域。
-    // 只投影 [fallbackMode] 会让手机端三档引擎新建/恢复时也只剩一个选项；Pi 恒单档。
-    // adapter 启动后的权威 modes.update（c.modes / snap.modes）优先，绝不覆盖。
-    const fallbackMode = normalizePermissionMode(meta.engine, meta.permissionMode);
-    return {
-      models,
-      thinking,
-      modes: c.modes ?? snap?.modes ?? { current: fallbackMode, available: [...permissionModesFor(meta.engine)], planMode: meta.planMode },
-      capabilities: c.capabilities ?? meta.capabilities,
-      // 上下文占用（ContextRing 数据源）：usage.update 喂的缓存优先；缺失时回落
-      // SessionManager 的种子推导（消息库最后 turn_end + 已落盘窗口），与 bg /
-      // shadowRefusal 同构 —— 引擎自手机连上以来未启动过也能即见占用。
-      usage: c.usage ?? this.deps.sessions.usageSnapshotFor(meta.id),
-      // 引擎原生 Goal 状态：goal.update 喂的缓存（无快照源）；null = 无活跃 goal。
-      goal: c.goal ?? null,
-      // 回合级自动重试投影：手机端折叠判据（retryPending）与顶部 rail 共用。
-      retry: c.retry,
-      // 子代理模型（会话级覆盖 ⊕ 全局角色表）：与桌面 Composer 面板同源解析，
-      // 手机端模型选择器复用同一套真值语义（inherit 折叠为 model 缺省）。
+    const fold =
+      cachedEngine !== undefined && cachedEngine !== meta.engine
+        ? {}
+        : (this.runtimeCache.get(meta.id) ?? {});
+    return selectRuntimeView(fold, {
+      meta,
+      snap: this.deps.sessions.remoteRuntimeSnapshot(meta.id),
+      bgTasksSnap: this.deps.sessions.backgroundTasksSnapshot?.(meta.id) ?? undefined,
+      fallbackModels: this.modelFallbacks[meta.engine],
+      hiddenSlugs: hiddenModelSlugs(this.deps.settings.get(), meta.engine),
+      claudeAliasLabels: usesClaudeModelLabels(meta.engine) ? this.claudeAliasLabels() : undefined,
+      catalogLabels: this.modelLabels[meta.engine],
+      modelProviders: this.modelProviders[meta.engine],
+      modelProviderNames: this.modelProviderNames[meta.engine],
+      resolveThinkingFallback: (modelId) =>
+        this.thinkingFallbacks.get(`${meta.engine}|${modelId}`) ??
+        this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`),
+      usageFallback: this.deps.sessions.usageSnapshotFor(meta.id),
       subagents: this.buildRemoteSubagents(meta),
-      // 后台任务计数：事件快照优先（background.status 喂入），缺失时回落到
-      // SessionManager 的实时镜像 —— 冷启动/远程服务重启（事件在连接之前就发生过）
-      // 只能靠这条回填，否则「后台任务启动之后才连上手机的会话」永远看不到徽标。
-      bg: c.bg ?? this.deps.sessions.remoteBackgroundCounts(meta.id) ?? { alive: 0, pending: 0 },
-      // 跨引擎后台任务台账：事件喂值优先；缺失时回落主进程注册表快照
-      // （冷启动/远程服务重启窗口）。**与 bg 计数互不推导**（见 ingest 分支）。
-      // 只有**确实上报过任务**（structuralRevision > 0）的台账才投影：懒建的空注册表
-      // 投影成 [] 会让手机把「无台账引擎」误判为「权威空台账」而不再回落消息派生。
-      backgroundTasks:
-        c.backgroundTasks ??
-        (bgTasksSnap && bgTasksSnap.structuralRevision > 0
-          ? projectRemoteBackgroundTasks(bgTasksSnap.tasks)
-          : undefined),
-      // 影子 git 判拒（工作区级能力状态）：事件喂值优先，冷启动/重连窗口回落
-      // SessionManager 的进程内记忆 —— 与 bg 同一取舍（判拒可能在手机连上之前
-      // 就发生过）。缺省 = 未拒用，手机端据此隐藏 pill。
-      shadowRefusal: c.shadowRefusal ?? this.deps.sessions.shadowRefusalFor(meta.id) ?? undefined,
-      // 塔（Tower）：开关只来自事件（`tower.update` —— 引擎 status 水合必发一发，
-      // 属「实时层，永远准」，无独立补拉口）。快照与在跑数则**必须有补拉**：
-      // 塔可能在手机连上之前就开着，成员也可能整段运行期不再变化 —— 只靠事件
-      // 就是持续的错误读数（与 bg / shadowRefusal 同一取舍）。两者都回落
-      // SessionManager 的进程内镜像。可选调用：单测 stub deps 只实现用到的子集。
-      tower: c.tower,
-      towerSnapshot: c.towerSnapshot ?? this.deps.sessions.towerSnapshotFor?.(meta.id) ?? undefined,
-      towerRunning: c.towerRunning ?? this.deps.sessions.towerRunningFor?.(meta.id) ?? 0,
-      // 本轮执行时长（手机端顶栏「执行中」胶囊）：**每次现算**，不喂缓存 ——
-      // 它是时钟差值，缓存下来就是发帧那一刻的化石。可选调用与 tower* 同因
-      // （单测 stub deps 只实现用到的子集）。无活跃回合 = undefined。
-      // id 是**回合身份**：跨端链路乱序可达，消费侧靠它判定「同一回合只前进不
-      // 后退、换回合才允许回表」（2026-10-06 真机报障「连上后时间跳变」的根治）。
-      turnElapsedMs: turnClock?.ms,
-      turnClockId: turnClock?.id,
-      ...xagentRuntimeFields(this.deps.xagent, this.deps.settings.get(), meta.id),
-    };
+      bgCountsFallback: this.deps.sessions.remoteBackgroundCounts(meta.id),
+      shadowRefusalFallback: this.deps.sessions.shadowRefusalFor(meta.id) ?? undefined,
+      towerSnapshotFallback: this.deps.sessions.towerSnapshotFor?.(meta.id) ?? undefined,
+      towerRunningFallback: this.deps.sessions.towerRunningFor?.(meta.id),
+      turnClock: this.deps.sessions.turnElapsedFor?.(meta.id),
+      xagentFields: xagentRuntimeFields(this.deps.xagent, this.deps.settings.get(), meta.id),
+    });
   }
 
   /** 会话子代理投影。capability 从 shared 单点取：hotApply（claude 热下发）与
@@ -1539,31 +1317,6 @@ export class RemoteService {
       }),
       ...(isGlobal ? {} : { overrides }),
       appliesOnSuspend: !cap.hotApply,
-    };
-  }
-
-  /** 设置页隐藏模型黑名单过滤（与桌面 Composer / 赛马目录同口径）。 */
-  private filterHiddenModels(meta: SessionMeta, available: string[]): string[] {
-    // 「引擎 → 字段」派生与「当前值即使被隐藏也保留」收口到 `@shared/modelCatalog`
-    // （此前 rpcHandler / remoteService / SettingsView / modelPickerFallback 各写一份）。
-    // 当前值基准取 `meta.modelId`（契约 141 的 SSOT），不是投影出来的 `models.current`。
-    return filterHiddenSlugs(available, hiddenModelSlugs(this.deps.settings.get(), meta.engine), meta.modelId);
-  }
-
-  /** 思考档兜底：静态引擎用既有档位；目录型引擎必须命中该会话的模型声明。
-   *  current = 显式选档 → 目录默认档 → ''；值域外的陈旧档按未选处理。 */
-  private fallbackThinking(meta: SessionMeta, modelId = meta.modelId): SessionRuntimeView['thinking'] {
-    const fb = this.thinkingFallbacks.get(`${meta.engine}|${modelId}`)
-      ?? this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`);
-    const resolved = resolveEngineThinkingFallback(meta.engine, fb, modelId);
-    if (!resolved) return undefined;
-    const { efforts, defaultEffort } = resolved;
-    if (!efforts || efforts.length === 0) return undefined;
-    const cur = meta.effort;
-    const current = cur && efforts.includes(cur) ? cur : defaultEffort && efforts.includes(defaultEffort) ? defaultEffort : '';
-    return {
-      current,
-      available: efforts,
     };
   }
 
@@ -1650,7 +1403,7 @@ export class RemoteService {
     const json = JSON.stringify(view);
     if (this.runtimePushedJson.get(meta.id) === json) return;
     this.runtimePushedJson.set(meta.id, json);
-    this.push('session.runtime', { sessionId: meta.id, runtime: view });
+    this.push('session.runtime', { sessionId: meta.id, runtime: view, ...this.nextRuntimeSeq(meta.id) });
   }
 
   /** RPC 配置类写动作（setModel/setEffort/setMode/setPlanMode）后刷新推送。 */
@@ -1892,9 +1645,8 @@ export class RemoteService {
       const alive = new Set(metas.map((m) => m.id));
       for (const id of [...this.runtimeCache.keys()]) {
         if (!alive.has(id)) {
-          this.runtimeCache.delete(id);
-          this.runtimeCacheEngine.delete(id);
-          this.runtimePushedJson.delete(id);
+          this.invalidateRuntime(id);
+          this.forgetSessionCursors(id);
         }
       }
       for (const id of [...this.queueMirror.keys()]) {

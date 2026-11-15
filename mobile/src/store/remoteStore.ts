@@ -13,6 +13,7 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
+import { foldMobileRuntimePush, foldMobileUsagePush, resetMobileRuntimeCursors } from './remoteRuntimePush';
 
 import { t } from '../i18n';
 import { subscribeForeground } from '../hooks/useForeground';
@@ -885,6 +886,7 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ deviceToken: '', deviceId: '', relayUrl, hostId, relayCandidates });
         client.clearToken();
         client.configure(relayUrl, hostId, '');
+        resetMobileRuntimeCursors();
         client.disconnect();
         client.connect();
       },
@@ -927,6 +929,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
+        resetMobileRuntimeCursors();
         bumpRaceWindowEpoch();
         set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
@@ -1788,36 +1791,15 @@ export const useRemoteStore = create<RemoteStore>()(
             break;
           }
           case 'session.runtime': {
-            const sid = String(p.sessionId);
-            const view = p.runtime as SessionRuntimeView;
-            // `partial`（会话销毁时的 retry 清除帧）只是**半帧**：整帧替换会把该会话
-            // 缓存的 models / usage 抹空，直到下次懒唤醒才有完整投影。半帧一律合并，
-            // 完整投影仍整帧替换（保持既有的「缺键即清空」语义）。
-            const merged =
-              p.partial === true
-                ? { ...(get().runtimeBySession[sid] ?? ({} as SessionRuntimeView)), ...view }
-                : view;
-            set({ runtimeBySession: { ...get().runtimeBySession, [sid]: merged } });
-            clearCtxOverflowDismissIfResolved(set, get, sid, view.usage);
+            const next = foldMobileRuntimePush(p, get().runtimeBySession[String(p.sessionId)]);
+            if (!next) break;
+            set({ runtimeBySession: { ...get().runtimeBySession, [next.sessionId]: next.merged } });
+            clearCtxOverflowDismissIfResolved(set, get, next.sessionId, next.usage);
             break;
           }
           case 'usage.update': {
-            const sid = String(p.sessionId);
-            const used = Number(p.used ?? 0);
-            const size = Number(p.size ?? 0);
-            const cur = get().runtimeBySession[sid];
-            if (cur) {
-              set({
-                runtimeBySession: {
-                  ...get().runtimeBySession,
-                  [sid]: {
-                    ...cur,
-                    usage: { used, size },
-                  },
-                },
-              });
-              clearCtxOverflowDismissIfResolved(set, get, sid, { used, size });
-            }
+            const next = foldMobileUsagePush(p, get().runtimeBySession[String(p.sessionId)]);
+            if (next) get().setRuntime(next.sessionId, next.merged);
             break;
           }
           case 'approval.new': {

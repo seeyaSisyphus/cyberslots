@@ -174,6 +174,7 @@ import { projectMetasForBroadcast } from './session/sessionTypes';
 import { SessionPersistenceCoordinator, reconcileLoadedMessages, towerSnapshotChanged } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator } from './session/sessionUsageRuntimeCoordinator';
+import type { SessionDomainEventPort } from './session/domainEventPort';
 import { SessionEventRouter } from './session/sessionEventRouter';
 import { SessionSwitchCoordinator } from './session/sessionSwitchCoordinator';
 import { SessionPromptCoordinator } from './session/sessionPromptCoordinator';
@@ -471,6 +472,16 @@ export class SessionManager {
   /** 注册远程控制事件旁路回调（RemoteService；undefined = 取消）。 */
   setEngineEventTap(cb: ((batch: EngineEventEnvelope[]) => void) | undefined): void {
     this.engineEventTap = cb;
+  }
+
+  /** 窄领域事件订阅港（主进程跨子系统消费 Session / 工具事件，替代手写回调散接）。 */
+  get domainEvents(): SessionDomainEventPort {
+    return this.eventRouter.domainEvents;
+  }
+
+  /** 外部工具信封（Browser / Computer 审批）经路由器统一盖 monotonic 序并走旁路 tap。 */
+  emitExternalEnvelope(envelope: EngineEventEnvelope): EngineEventEnvelope {
+    return this.eventRouter.emitExternalEnvelope(envelope);
   }
 
   /** 会话销毁清理回调（index.ts 接线：通知中心置已读 + RemoteService 清待审批/
@@ -1197,7 +1208,10 @@ export class SessionManager {
       resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
       releaseBuiltinMcpSession: (sessionId) => releaseBuiltinMcpSession(this.builtinMcpProviders.values(), sessionId),
       emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
-      onSessionClosed: (sessionId) => this.onSessionClosed?.(sessionId),
+      onSessionClosed: (sessionId) => {
+        this.eventRouter.domainEvents.emitSessionClosed(sessionId);
+        this.onSessionClosed?.(sessionId);
+      },
       pruneSubagentApplyPending: (sessionId) => this.pruneSubagentApplyPending(sessionId),
       onSessionDeletedState: (sessionId, deletedMeta) => this.onSessionDeletedState(sessionId, deletedMeta),
       usageRows: (...args) => this.usageRows(...args),
@@ -3558,6 +3572,7 @@ export class SessionManager {
     this.foldPrevPlanMode.delete(sessionId);
     this.deferredCompletion.delete(sessionId);
     this.pendingGoalDoneMsg.delete(sessionId);
+    this.eventRouter.forgetRuntimeFold(sessionId);
     this.clearBgNoticeTimers(sessionId);
   }
 

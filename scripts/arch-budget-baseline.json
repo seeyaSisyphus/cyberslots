@@ -26,14 +26,14 @@
       "bytes": 356917
     },
     "mobile/src/store/remoteStore.ts": {
-      "branches": 404,
-      "statements": 1387,
-      "bytes": 153310
+      "branches": 401,
+      "statements": 1385,
+      "bytes": 152646
     },
     "src/main/browser/BrowserService.ts": {
-      "branches": 644,
-      "statements": 1713,
-      "bytes": 160197
+      "branches": 642,
+      "statements": 1710,
+      "bytes": 160092
     },
     "src/main/config/settings.ts": {
       "branches": 547,
@@ -45,15 +45,10 @@
       "statements": 1998,
       "bytes": 187043
     },
-    "src/main/remote/remoteService.ts": {
-      "branches": 448,
-      "statements": 1032,
-      "bytes": 100910
-    },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1119,
-      "statements": 2183,
-      "bytes": 236463
+      "branches": 1118,
+      "statements": 2178,
+      "bytes": 236173
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1013,
@@ -81,9 +76,9 @@
       "bytes": 149431
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1064,
-      "statements": 2450,
-      "bytes": 311719
+      "branches": 871,
+      "statements": 2145,
+      "bytes": 275826
     }
   },
   "history": [
@@ -8262,6 +8257,102 @@
         "bytes": 100910
       },
       "reason": "实测下降：statements 1034→1032, bytes 101075→100910"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 404,
+        "statements": 1387,
+        "bytes": 153310
+      },
+      "to": {
+        "branches": 401,
+        "statements": 1385,
+        "bytes": 152646
+      },
+      "reason": "实测下降：branches 404→401, statements 1387→1385, bytes 153310→152646"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 644,
+        "statements": 1713,
+        "bytes": 160197
+      },
+      "to": {
+        "branches": 642,
+        "statements": 1710,
+        "bytes": 160092
+      },
+      "reason": "实测下降：branches 644→642, statements 1713→1710, bytes 160197→160092"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 448,
+        "statements": 1032,
+        "bytes": 100910
+      },
+      "to": {
+        "branches": 382,
+        "statements": 919,
+        "bytes": 82846
+      },
+      "reason": "实测下降：branches 448→382, statements 1032→919, bytes 100910→82846"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "prune",
+      "from": {
+        "branches": 382,
+        "statements": 919,
+        "bytes": 82846
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1119,
+        "statements": 2183,
+        "bytes": 236463
+      },
+      "to": {
+        "branches": 1118,
+        "statements": 2178,
+        "bytes": 236173
+      },
+      "reason": "实测下降：branches 1119→1118, statements 2183→2178, bytes 236463→236173"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1064,
+        "statements": 2450,
+        "bytes": 311719
+      },
+      "to": {
+        "branches": 871,
+        "statements": 2145,
+        "bytes": 275826
+      },
+      "reason": "实测下降：branches 1064→871, statements 2450→2145, bytes 311719→275826"
     }
   ],
   "policyHistory": []

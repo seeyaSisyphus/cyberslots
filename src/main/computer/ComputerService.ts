@@ -61,7 +61,7 @@ import { log } from '../log/logger';
 import { sleep } from '../util/async';
 import { findFreePort } from '../util/net';
 import { ActingLedger } from '../actingLedger';
-import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker } from '../infra/approvalBroker';
+import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker, ApprovalEnvelopeRouter } from '../infra/approvalBroker';
 import { MCP_CALL_BODY_MAX, McpLoopback } from '../infra/mcpLoopback';
 import { COMPUTER_MCP as MCP_SERVER } from '../infra/mcpServerScript';
 import { ComputerHost } from './ComputerHost';
@@ -191,11 +191,7 @@ export class ComputerService {
   private readonly broker = new ApprovalBroker({
     timeoutMs: APPROVAL_TIMEOUT_MS,
     scope: 'computer',
-    send: (envelope) => {
-      if (!this.target || this.target.isDestroyed()) return;
-      this.target.send(IPC.engineEvent, envelope);
-      this.actionTap?.(envelope); // 远程旁路：与渲染层直发同时发生
-    },
+    send: (envelope) => this.envelopeRouter.emit(this.target, IPC.engineEvent, envelope),
     grants: this.grants,
   });
   /** write 会话独占：当前占用会话（无 = 空闲）。桌面唯一，多会话写动作互斥。 */
@@ -207,11 +203,16 @@ export class ComputerService {
 
   /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6 #3）：审批直发点在既有
    *  target 路径上同步旁路 tap；!target 的 fail-closed 拒绝逻辑原样保留。 */
-  private actionTap?: (envelope: EngineEventEnvelope) => void;
+  private readonly envelopeRouter = new ApprovalEnvelopeRouter();
 
   /** 注册远程控制旁路回调（RemoteService；undefined = 取消）。 */
   setActionTap(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
-    this.actionTap = cb;
+    this.envelopeRouter.setActionTap(cb);
+  }
+
+  /** 注册主进程统一事件出口，替代服务内裸发 `IPC.engineEvent`。 */
+  setExternalEmitter(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
+    this.envelopeRouter.setExternalEmitter(cb);
   }
 
   /** 写后自动验证：上一次写动作后的屏幕亮度采样（仅存内存最后一帧，stop 清空）。 */

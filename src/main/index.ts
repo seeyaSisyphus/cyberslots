@@ -1022,8 +1022,15 @@ function startApp(): void {
       }
       remote?.ingestEngineEvents([envelope]);
     };
-    browser.setActionTap(toolTap);
-    computer.setActionTap(toolTap);
+    const forwardExternalToolEnvelope = (envelope: EngineEventEnvelope): void => {
+      if (sessions) {
+        sessions.emitExternalEnvelope(envelope);
+        return;
+      }
+      toolTap(envelope);
+    };
+    browser.setExternalEmitter(forwardExternalToolEnvelope);
+    computer.setExternalEmitter(forwardExternalToolEnvelope);
     notificationCenter().setOnChanged((items) => remote?.handleNotificationsChanged(items));
     sessions.onMetasChanged(() => remote?.scheduleListChanged());
     // 会话台账变更（远程新建/归档、cron 无头会话等）→ 直接推全量列表给渲染层，

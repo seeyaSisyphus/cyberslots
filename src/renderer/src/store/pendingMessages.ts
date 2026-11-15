@@ -63,8 +63,15 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
   const out: EngineEventEnvelope[] = [];
   for (const envelope of envelopes) {
     const prev = out[out.length - 1];
+    const sameLane = (prev?.lane ?? 'session') === (envelope.lane ?? 'session');
+    const sameEpoch = prev?.producerEpoch === envelope.producerEpoch;
+    const monotonicOk =
+      sameEpoch &&
+      (prev?.seq === undefined || envelope.seq === undefined || envelope.seq > prev.seq);
     if (
       prev &&
+      sameLane &&
+      monotonicOk &&
       prev.sessionId === envelope.sessionId &&
       isStreamDelta(prev.event) &&
       isStreamDelta(envelope.event) &&
@@ -74,7 +81,15 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
       const ops = [...(prev.ops ?? []), ...(envelope.ops ?? [])];
       const digest = envelope.digest ?? prev.digest;
       const resync = prev.resync || envelope.resync;
+      const lane = envelope.lane ?? prev.lane;
+      const producerEpoch = envelope.producerEpoch ?? prev.producerEpoch;
+      const seq = envelope.seq ?? prev.seq;
+      const runtimePatch = envelope.runtimePatch ?? prev.runtimePatch;
       const carry = {
+        ...(lane !== undefined ? { lane } : {}),
+        ...(producerEpoch !== undefined ? { producerEpoch } : {}),
+        ...(seq !== undefined ? { seq } : {}),
+        ...(runtimePatch !== undefined ? { runtimePatch } : {}),
         ...(ops.length ? { ops } : {}),
         ...(digest ? { digest } : {}),
         ...(resync ? { resync: true as const } : {}),

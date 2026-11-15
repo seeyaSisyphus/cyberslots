@@ -2317,6 +2317,14 @@ export interface EngineEventEnvelope {
   sessionId: string;
   event: EngineEvent;
   ts: number;
+  /** 逻辑投递车道：会话主事件、系统广播、或工具审批旁路，避免跨生产者序列号互相踩踏。 */
+  lane?: import('./envelopeSequence').EngineEventLane;
+  /** 主进程事件生产者世代号（重连 / clearAll 时递增），与 `seq` 配对用于乱序与回放去重。 */
+  producerEpoch?: number;
+  /** 同一 `(producerEpoch, sessionId, lane)` 下严格递增序列号（1 起步）。 */
+  seq?: number;
+  /** 宿主经统一纯归约器 `foldSessionRuntime` 算出的运行态增量补丁（显式 `undefined` 表示清零）。 */
+  runtimePatch?: Partial<import('./sessionRuntimeFold').SessionRuntimeFoldState>;
   /** 主进程权威折叠（messageStore）对本事件产出的消息变更 ops —— 渲染层
    *  据此增量更新消息视图（不再自行折叠/落盘）。缺省 = 消息列表无变化。 */
   ops?: import('./messageOps').MessageOp[];
