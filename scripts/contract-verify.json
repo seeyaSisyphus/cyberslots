@@ -1822,6 +1822,18 @@
       "owner": [
         "src/renderer/src/components/Tip.tsx"
       ]
+    },
+    "572": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/messageWindow.test.ts",
+        "mobile/src/pages/SessionPage.onDemandScroll.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/messageWindow.ts",
+        "mobile/src/pages/SessionPage.tsx",
+        "mobile/src/components/SideChatOverlay.tsx"
+      ]
     }
   }
 }
