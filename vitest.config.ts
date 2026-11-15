@@ -109,6 +109,12 @@ export default defineConfig({
       '.dev/p0-borrow-before/**',
       '.dev/p0-borrow-before2/**',
       '.dev/ux-batch-before/**',
+      // 事故恢复期的「打捞碎片」目录（lost-<日期>）：从丢失现场捡回的**部分**文件副本，
+      // 里面只有 6 个文件（源文件 + 对应测试），同目录的兄弟模块根本没被捡回来 →
+      // 3 个测试包整包加载失败（`Cannot find module './format'` / `Failed to resolve import`）。
+      // 它们是恢复用素材，不是正式测试；正式位置的同名用例一直在跑，覆盖不受影响。
+      // 2026-11-15 实测：登记后全量少 3 个假失败。
+      '.dev/lost-*/**',
       // 独立 git worktree 是**同一批正式测试的另一份拷贝**，不是额外覆盖面；扫进来会
       // 让每个用例跑两遍，并且一边停在旧实现时会出现「同一用例一红一绿」的假冲突。
       '.dev/worktrees/**',
