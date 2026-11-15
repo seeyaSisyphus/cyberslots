@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-14.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-15.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -16,19 +16,19 @@
   },
   "grandfathered": {
     "mobile/src/components/TurnParts.tsx": {
-      "branches": 506,
-      "statements": 582,
-      "bytes": 112854
+      "branches": 499,
+      "statements": 581,
+      "bytes": 112539
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1417,
-      "statements": 3355,
-      "bytes": 358059
+      "branches": 1369,
+      "statements": 3320,
+      "bytes": 357947
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 407,
       "statements": 1382,
-      "bytes": 152535
+      "bytes": 152470
     },
     "src/main/browser/BrowserService.ts": {
       "branches": 644,
@@ -82,8 +82,8 @@
     },
     "src/renderer/src/store/chatStore.ts": {
       "branches": 1070,
-      "statements": 2456,
-      "bytes": 313204
+      "statements": 2453,
+      "bytes": 313165
     }
   },
   "history": [
@@ -8022,6 +8022,70 @@
         "bytes": 0
       },
       "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 506,
+        "statements": 582,
+        "bytes": 112854
+      },
+      "to": {
+        "branches": 499,
+        "statements": 581,
+        "bytes": 112539
+      },
+      "reason": "实测下降：branches 506→499, statements 582→581, bytes 112854→112539"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1417,
+        "statements": 3355,
+        "bytes": 358059
+      },
+      "to": {
+        "branches": 1369,
+        "statements": 3320,
+        "bytes": 357947
+      },
+      "reason": "实测下降：branches 1417→1369, statements 3355→3320, bytes 358059→357947"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 407,
+        "statements": 1382,
+        "bytes": 152535
+      },
+      "to": {
+        "branches": 407,
+        "statements": 1382,
+        "bytes": 152470
+      },
+      "reason": "实测下降：bytes 152535→152470"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1070,
+        "statements": 2456,
+        "bytes": 313204
+      },
+      "to": {
+        "branches": 1070,
+        "statements": 2453,
+        "bytes": 313165
+      },
+      "reason": "实测下降：statements 2456→2453, bytes 313204→313165"
     }
   ],
   "policyHistory": []

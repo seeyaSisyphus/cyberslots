@@ -1691,13 +1691,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const activeEngine = (get().sessions ?? []).find((s) => s.id === get().activeSessionId)?.engine;
       // omp 共用同一份 omp 模型目录 / `ompCatalogGet` 端点，运行时扩展 provider
       // 自愈（codebuddy 等）对它同样适用，故一并触发。
-      if (engineSharesOmpRuntimeCatalog(activeEngine)) {
-        const seenProviders = new Set(catalog.models.map((m) => (m.provider || '').toLowerCase()));
-        if (!seenProviders.has('codebuddy') && !force) {
-          ompCatalogLoading = false;
-          void get().loadOmpCatalog(true);
-          return;
-        }
+      if (
+        !force
+        && engineSharesOmpRuntimeCatalog(activeEngine)
+        && !catalog.models.some((m) => (m.provider || '').toLowerCase() === 'codebuddy')
+      ) {
+        ompCatalogLoading = false;
+        void get().loadOmpCatalog(true);
+        return;
       }
     } catch (err) {
       set({ ompCatalog: { models: [], error: err instanceof Error ? err.message : String(err) } });
