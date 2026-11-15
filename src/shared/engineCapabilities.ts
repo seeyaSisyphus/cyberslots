@@ -2197,3 +2197,20 @@ export function anchorExists(anchor: CapabilityAnchor, readSource: (rel: string)
   if (/\.(skipIf|runIf)\(.*\)\(['"`]?$/.test(compact)) return false;
   return true;
 }
+
+/** 回合结束静默判定窗口（ms）：codex 内部回合间隔实测可达 3-4s，统一收口到 8s，其余引擎 2s。 */
+export const ENGINE_TURN_SETTLE_QUIET_MS: Record<EngineId, number> = {
+  claude: 2_000,
+  codex: 8_000,
+  kimi: 2_000,
+  opencode: 2_000,
+  omp: 2_000,
+  pi: 2_000,
+  antigravity: 2_000,
+  qoder: 2_000,
+  dsh: 2_000,
+};
+
+export function engineTurnSettleQuietMs(engine: EngineId): number {
+  return ENGINE_TURN_SETTLE_QUIET_MS[engine] ?? 2_000;
+}
