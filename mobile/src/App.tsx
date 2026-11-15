@@ -3,7 +3,12 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CircleGauge, Settings } from 'lucide-react';
 
-import { useRemoteStore, type ToastItem } from './store/remoteStore';
+import { client, useRemoteStore, type ToastItem } from './store/remoteStore';
+import {
+  handleXAgentRemoteEvent,
+  registerXAgentRpcTransport,
+  resetMobileXAgentStore,
+} from './store/xagentRemoteActions';
 import { useThemeStore, setStatusBarThemeColor, statusBarColorFor } from './theme';
 import { useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
@@ -106,9 +111,19 @@ export default function App(): JSX.Element {
   useEffect(() => {
     mark(BOOT_MARKS.mount);
     init();
+    registerXAgentRpcTransport(client);
+    const offXAgent = client.onEvent((method, params) => {
+      if (params && typeof params === 'object') {
+        handleXAgentRemoteEvent(method, params as Record<string, unknown>);
+      }
+    });
     const onHash = (): void => setRoute(parseHash());
     window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      offXAgent();
+      registerXAgentRpcTransport(null);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -145,6 +160,7 @@ export default function App(): JSX.Element {
       }
       return;
     }
+    resetMobileXAgentStore();
     if (route.page !== 'pair') {
       setRoute({ page: 'pair' });
       location.hash = '#pair';

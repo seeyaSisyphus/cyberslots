@@ -1,0 +1,130 @@
+/**
+ * useMobileXAgentComposerPresence — 手机端 XAgent 输入框草稿心跳 + Wait-Ask 桥接 Hook。
+ *
+ * 将节流 4s / 心跳 8s 的 `xagent.composerPresence`、Wait-Ask 历史回传水合
+ * 与 UI 操作收拢在单 hook 中，避免撑大 `SessionPage.tsx` 的 AST 体积预算。
+ */
+
+import { useCallback, useEffect, useRef } from 'react';
+import type { XAgentReturnMode } from '@shared/xagent';
+import {
+  sendMobileComposerPresence,
+  useMobileXAgentStore,
+} from '../store/xagentRemoteActions';
+
+const COMPOSER_PRESENCE_THROTTLE_MS = 4000;
+const COMPOSER_PRESENCE_HEARTBEAT_MS = 8000;
+
+interface PresenceState {
+  sessionId: string;
+  active: boolean;
+  at: number;
+}
+
+export function useMobileXAgentComposerPresence(
+  sessionId: string,
+  text: string,
+  hasDraft: boolean,
+  archived: boolean,
+): void {
+  const sentRef = useRef<PresenceState | null>(null);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    if (!archived && hasDraft) {
+      const now = Date.now();
+      const prev = sentRef.current;
+      if (
+        !prev ||
+        prev.sessionId !== sessionId ||
+        !prev.active ||
+        now - prev.at >= COMPOSER_PRESENCE_THROTTLE_MS
+      ) {
+        sendMobileComposerPresence(sessionId, true);
+        sentRef.current = { sessionId, active: true, at: now };
+      }
+      const timer = setInterval(() => {
+        sendMobileComposerPresence(sessionId, true);
+        sentRef.current = { sessionId, active: true, at: Date.now() };
+      }, COMPOSER_PRESENCE_HEARTBEAT_MS);
+      return () => clearInterval(timer);
+    }
+
+    const prev = sentRef.current;
+    if (prev?.active && prev.sessionId === sessionId) {
+      sendMobileComposerPresence(sessionId, false);
+      sentRef.current = { sessionId, active: false, at: Date.now() };
+    }
+  }, [sessionId, text, hasDraft, archived]);
+
+  useEffect(() => {
+    return () => {
+      const prev = sentRef.current;
+      if (prev?.active && prev.sessionId === sessionId) {
+        sendMobileComposerPresence(sessionId, false);
+        sentRef.current = null;
+      }
+    };
+  }, [sessionId]);
+}
+
+export function useMobileXAgentBridge({
+  sessionId,
+  text,
+  hasDraft,
+  paused,
+  runtimeAskCount,
+  defaultReturnMode,
+}: {
+  sessionId: string;
+  text: string;
+  hasDraft: boolean;
+  paused: boolean;
+  runtimeAskCount?: number;
+  defaultReturnMode?: XAgentReturnMode;
+}): {
+  askReturnCount: number;
+  askReturnDispatching: boolean;
+  dispatchAskReturn: () => Promise<boolean>;
+  cancelHostTask: (taskId: string) => Promise<boolean>;
+} {
+  useMobileXAgentComposerPresence(sessionId, text, hasDraft, paused);
+
+  const storeAskList = useMobileXAgentStore((s) => (sessionId ? s.askReturn[sessionId] : undefined));
+  const askReturnDispatching = useMobileXAgentStore((s) =>
+    sessionId ? Boolean(s.dispatching[sessionId]) : false,
+  );
+
+  const askModeActive = defaultReturnMode === 'ask' && !paused;
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const shouldHydrate = askModeActive || (typeof runtimeAskCount === 'number' && runtimeAskCount > 0 && !paused);
+    void useMobileXAgentStore.getState().hydrateAskReturn(sessionId, shouldHydrate);
+  }, [sessionId, askModeActive, runtimeAskCount, paused]);
+
+  const storeCount = storeAskList?.length ?? 0;
+  const runtimeCount = typeof runtimeAskCount === 'number' && runtimeAskCount > 0 ? runtimeAskCount : 0;
+  // 若 store 已有精确列表以 store 为准；断线重连刚恢复时先由 runtime 计数值兜底显露按钮
+  const askReturnCount = !paused && (askModeActive || storeCount > 0 || runtimeCount > 0)
+    ? (storeAskList !== undefined ? storeCount : runtimeCount)
+    : 0;
+
+  const dispatchAskReturn = useCallback(
+    () => (sessionId ? useMobileXAgentStore.getState().dispatchReturn(sessionId) : Promise.resolve(false)),
+    [sessionId],
+  );
+
+  const cancelHostTask = useCallback(
+    (taskId: string) =>
+      sessionId ? useMobileXAgentStore.getState().cancelTask(sessionId, taskId) : Promise.resolve(false),
+    [sessionId],
+  );
+
+  return {
+    askReturnCount,
+    askReturnDispatching,
+    dispatchAskReturn,
+    cancelHostTask,
+  };
+}

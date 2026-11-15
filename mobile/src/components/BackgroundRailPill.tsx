@@ -13,7 +13,7 @@
  * 自动重新出现；纯内存记忆，不跨重启。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, ChevronRight, Radar, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, ChevronRight, Radar, Square, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import {
@@ -31,7 +31,15 @@ import {
 import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
 import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { RAIL_KIND_CHIP, RailChevron, RailIconSlot, RailRow, RailRowButton, RailTrailSpacer } from './RailRow';
+import {
+  RAIL_KIND_CHIP,
+  RAIL_PRESS,
+  RailChevron,
+  RailIconSlot,
+  RailRow,
+  RailRowButton,
+  RailTrailSpacer,
+} from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -49,6 +57,8 @@ export interface BackgroundRailItem {
   status: BackgroundTaskStatus | ToolCallStatus;
   title: string;
   progressText?: string;
+  /** 失败态错误摘要（展开列表展示，同桌面 BackgroundRail）。 */
+  error?: string;
   eventCount?: number;
   elapsedMs?: number;
   /** 终态落定时刻（**本地时钟**：由收帧锚点换算，仅终态原生任务有值）。
@@ -56,6 +66,8 @@ export interface BackgroundRailItem {
   settledAt?: number;
   /** 正文定位锚点（原生 = link.messageId；派生 = 消息 id）；缺省 = 只展开详情。 */
   messageId?: string;
+  /** Host-owned（如 `xagent:<taskId>`）且当前可中止时的原始任务 id。 */
+  hostCancelId?: string;
 }
 
 /**
@@ -103,6 +115,14 @@ export interface BackgroundRailPillProps {
   bg?: { alive: number; pending: number };
   separator?: boolean;
   onLocate?: (msgId: string) => void;
+  /** `ask` 模式已就绪待手动回传的子代理结果数。 */
+  askReturnCount?: number;
+  /** 回传 RPC 是否在途。 */
+  askReturnDispatching?: boolean;
+  /** 点击主行「回传结果 (N)」触发回传；返回 false 时由行条弹失败提示。 */
+  onDispatchAskReturn?: () => Promise<boolean>;
+  /** 展开区点击 host-owned（如 xagent:）任务的中止钮。 */
+  onCancelHostTask?: (taskId: string) => Promise<boolean>;
 }
 
 function kindIcon(kind: BackgroundRailKind): JSX.Element {
@@ -145,16 +165,22 @@ function nativeRailItem(task: RemoteBackgroundTask, now: number, clock?: Backgro
   const settledAgoMs = active
     ? undefined
     : (clock?.advance(key, 'settled', task.settledAgoMs, now) ?? task.settledAgoMs);
+  const hostCancelId =
+    task.owner === 'host' && task.cancellable === true && task.id.startsWith('xagent:')
+      ? task.id
+      : undefined;
   return {
     key,
     kind: task.kind,
     status: task.status,
     title: task.title,
     progressText: task.progressText,
+    ...(task.error !== undefined ? { error: task.error } : {}),
     eventCount: task.eventCount,
     elapsedMs,
     settledAt: settledAgoMs !== undefined ? now - settledAgoMs : undefined,
     messageId: task.messageId,
+    ...(hostCancelId !== undefined ? { hostCancelId } : {}),
   };
 }
 
@@ -213,11 +239,26 @@ export function visibleBackgroundRailItems(
  * 计数就由台账解释 —— 条目全被专属 rail（workflow / 塔）过滤掉时再出一行不可展开的
  * 「后台任务 · 运行中」，就是与专属 rail 重复的死行（2026-11-04 dsh workflow 实证）。
  */
+/** 统一推导 rail 当前签名：tasks / countsOnly 保持原口径，并叠加 `|ask:N` 防隐藏后新结果漏弹出。 */
+function computeBackgroundRailSignature(args: {
+  allItems: readonly BackgroundRailItem[];
+  countsOnly: boolean;
+  bg: { alive: number; pending: number } | undefined;
+  askCount: number;
+}): string {
+  const base = args.countsOnly
+    ? `bgPending:${args.bg!.alive}:${args.bg!.pending}`
+    : backgroundRailItemSignature(args.allItems);
+  if (args.askCount <= 0) return base;
+  return base ? `${base}|ask:${args.askCount}` : `xagent|ask:${args.askCount}`;
+}
+
 export function hasVisibleBackgroundRail(args: {
   tasks: readonly RemoteBackgroundTask[] | undefined;
   messages: readonly unknown[];
   bg: { alive: number; pending: number } | undefined;
   dismissed: string | undefined;
+  askReturnCount?: number;
   now?: number;
   clock?: BackgroundRailClock;
 }): boolean {
@@ -225,13 +266,59 @@ export function hasVisibleBackgroundRail(args: {
   const allItems = buildBackgroundRailItems(args.tasks, args.messages, now, args.clock);
   const visible = visibleBackgroundRailItems(allItems, now);
   const countsTotal = args.bg ? args.bg.alive + args.bg.pending : 0;
-  if (visible.length === 0 && (countsTotal <= 0 || args.tasks !== undefined)) return false;
+  const countsOnly = args.tasks === undefined && visible.length === 0 && countsTotal > 0;
+  const askCount = Math.max(0, args.askReturnCount ?? 0);
+  if (visible.length === 0 && !countsOnly && askCount <= 0) return false;
   // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
-  const signature =
-    visible.length === 0
-      ? `bgPending:${args.bg!.alive}:${args.bg!.pending}`
-      : backgroundRailItemSignature(allItems);
+  const signature = computeBackgroundRailSignature({
+    allItems,
+    countsOnly,
+    bg: args.bg,
+    askCount,
+  });
   return signature !== args.dismissed;
+}
+
+/** 封装会话页行条可见性与终态 5s 自动退场定时器，与 `BackgroundRailPill` 同源并控制页面体积。 */
+export function useBackgroundRailVisible(args: {
+  tasks: readonly RemoteBackgroundTask[] | undefined;
+  messages: readonly unknown[];
+  bg: { alive: number; pending: number } | undefined;
+  dismissed: string | undefined;
+  askReturnCount?: number;
+}): boolean {
+  const [clockTick, setClockTick] = useState(0);
+  const clockRef = useRef<BackgroundRailClock | null>(null);
+  if (!clockRef.current) clockRef.current = createBackgroundRailClock();
+
+  useEffect(() => {
+    const tasks = args.tasks ?? [];
+    if (tasks.length === 0) return;
+    const now = Date.now();
+    const items = buildBackgroundRailItems(tasks, [], now, clockRef.current ?? undefined);
+    const expiring = items.some(
+      (item) =>
+        isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus) &&
+        item.settledAt !== undefined &&
+        now - item.settledAt <= BACKGROUND_RAIL_TERMINAL_GRACE_MS,
+    );
+    if (!expiring) return;
+    const timer = setTimeout(() => setClockTick((n) => n + 1), 1000);
+    return () => clearTimeout(timer);
+  }, [args.tasks, clockTick]);
+
+  return useMemo(
+    () =>
+      hasVisibleBackgroundRail({
+        tasks: args.tasks,
+        messages: args.messages,
+        bg: args.bg,
+        dismissed: args.dismissed,
+        askReturnCount: args.askReturnCount,
+        clock: clockRef.current ?? undefined,
+      }),
+    [args.tasks, args.bg?.alive, args.bg?.pending, args.messages, args.dismissed, args.askReturnCount, clockTick],
+  );
 }
 
 /** 结构签名：只含**活跃**任务的身份 / 类型 / 状态，顺序无关；进度与耗时不得入签名。
@@ -257,10 +344,15 @@ export default function BackgroundRailPill({
   bg,
   separator = false,
   onLocate,
+  askReturnCount = 0,
+  askReturnDispatching = false,
+  onDispatchAskReturn,
+  onCancelHostTask,
 }: BackgroundRailPillProps): JSX.Element | null {
   const t = useT();
   const dismissed = useRemoteStore((s) => s.backgroundRailDismissed[sessionId]);
   const dismiss = useRemoteStore((s) => s.dismissBackgroundRail);
+  const showToast = useRemoteStore((s) => s.showToast);
   const [open, setOpen] = useState(false);
   const [dismissingSig, setDismissingSig] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -283,20 +375,25 @@ export default function BackgroundRailPill({
   // 在途计数可能全属专属 rail（dsh workflow / 塔），出了也是重复的死行。
   const countsTotal = bg ? bg.alive + bg.pending : 0;
   const countsOnly = tasks === undefined && items.length === 0 && countsTotal > 0;
+  const askCount = Math.max(0, askReturnCount);
+  const hasAskReturn = askCount > 0;
   // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
-  // counts-only 用计数进签名：隐藏后任务数再变（新增/结算）即重现。
-  const signature = countsOnly
-    ? `bgPending:${bg!.alive}:${bg!.pending}`
-    : backgroundRailItemSignature(allItems);
-  const active = items.length > 0 || countsOnly;
+  const signature = computeBackgroundRailSignature({
+    allItems,
+    countsOnly,
+    bg,
+    askCount,
+  });
+  const active = items.length > 0 || countsOnly || hasAskReturn;
+  const needsTick = items.length > 0 || countsOnly;
 
   useEffect(() => {
-    if (!active) return;
+    if (!needsTick) return;
     // 激活瞬间先对一次表：长时间无任务后 `now` 可能陈旧，不能拿旧时钟算首帧。
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [needsTick]);
 
   // 离场态派生自「正在关闭的签名」：任务真变化（新增/状态跃迁）时离场态自动
   // 失效，行条带新内容原地弹出（与 ShadowGitPill / ChangesStatusPill 同手法）。
@@ -335,7 +432,30 @@ export default function BackgroundRailPill({
     setDismissingSig(null);
   };
 
-  const rowBody = (
+  const expandable = items.length > 0;
+  const badgeCount = countsOnly ? countsTotal : activeCount;
+  const primaryTitle = countsOnly
+    ? t('bgRailRunning')
+    : current
+      ? current.title
+      : hasAskReturn
+        ? t('xagentAskReturnReady', { n: askCount })
+        : undefined;
+
+  const toggleOpen = (): void => {
+    haptics.impact('light');
+    setOpen((v) => !v);
+  };
+
+  const handleDispatchAskReturn = (): void => {
+    if (!onDispatchAskReturn || askReturnDispatching) return;
+    haptics.impact('medium');
+    void onDispatchAskReturn().then((ok) => {
+      if (!ok) showToast(t('xagentAskReturnFailed'));
+    });
+  };
+
+  const rowSummary = (
     <>
       <RailIconSlot className="text-accent">
         <Activity size={12} strokeWidth={2} />
@@ -343,13 +463,13 @@ export default function BackgroundRailPill({
       <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
         {t('bgRailTitle')}
       </span>
-      {(countsOnly ? countsTotal : activeCount) > 1 && (
+      {badgeCount > 1 && (
         <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
-          ({countsOnly ? countsTotal : activeCount})
+          ({badgeCount})
         </span>
       )}
       <span className="min-w-0 flex-1 truncate font-medium text-ink">
-        {countsOnly ? t('bgRailRunning') : current?.title}
+        {primaryTitle}
       </span>
       {!countsOnly && current?.eventCount != null && (
         <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
@@ -361,10 +481,23 @@ export default function BackgroundRailPill({
           {fmtDurationShort(current.elapsedMs)}
         </span>
       )}
-      {/* 尾标槽恒定 20px：可展开行放箭头，counts-only 放占位 —— 主行与展开行的指标同一条右缘线。 */}
-      {countsOnly ? <RailTrailSpacer /> : <RailChevron expanded={open} />}
     </>
   );
+
+  const askReturnBtn = hasAskReturn ? (
+    <button
+      type="button"
+      data-xagent-return-btn
+      disabled={askReturnDispatching || !onDispatchAskReturn}
+      onClick={(e) => {
+        e.stopPropagation();
+        handleDispatchAskReturn();
+      }}
+      className={`inline-flex h-5 shrink-0 items-center rounded bg-accent/15 px-1.5 text-[10.5px] font-medium leading-none text-accent disabled:cursor-not-allowed disabled:opacity-50 ${RAIL_PRESS}`}
+    >
+      {t('xagentAskReturnBtn', { n: askCount })}
+    </button>
+  ) : null;
 
   return (
     <SwipeRail
@@ -375,43 +508,55 @@ export default function BackgroundRailPill({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      {countsOnly ? (
-        <RailRow style={{ color: 'var(--ink-faint)' }}>{rowBody}</RailRow>
+      {!expandable ? (
+        <RailRow style={{ color: 'var(--ink-faint)' }}>
+          {rowSummary}
+          {askReturnBtn}
+          <RailTrailSpacer />
+        </RailRow>
+      ) : hasAskReturn ? (
+        <RailRow style={{ color: 'var(--ink-faint)' }}>
+          <RailRowButton
+            variant="bare"
+            expanded={open}
+            ariaLabel={open ? t('bgRailCollapse') : t('bgRailExpand')}
+            style={{ color: 'var(--ink-faint)' }}
+            onClick={toggleOpen}
+          >
+            {rowSummary}
+          </RailRowButton>
+          {askReturnBtn}
+          <button
+            type="button"
+            aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
+            onClick={toggleOpen}
+            className={`flex h-5 w-5 shrink-0 items-center justify-center ${RAIL_PRESS}`}
+          >
+            <RailChevron expanded={open} />
+          </button>
+        </RailRow>
       ) : (
         <RailRowButton
           expanded={open}
           ariaLabel={open ? t('bgRailCollapse') : t('bgRailExpand')}
           style={{ color: 'var(--ink-faint)' }}
-          onClick={() => {
-            haptics.impact('light');
-            setOpen((v) => !v);
-          }}
+          onClick={toggleOpen}
         >
-          {rowBody}
+          {rowSummary}
+          <RailChevron expanded={open} />
         </RailRowButton>
       )}
 
       {/* 原地展开：使用 .collapsible 实现平滑手风琴折叠展开，零视口破坏 */}
-      <div className={`collapsible ${open && !countsOnly ? 'open' : ''}`}>
+      <div className={`collapsible ${open && expandable ? 'open' : ''}`}>
         <div>
           <div
             className="border-t max-h-48 overflow-y-auto overscroll-contain scroll-quiet p-1 bg-bg-panel/40"
             style={{ borderColor: 'color-mix(in srgb, var(--line) 35%, transparent)' }}
           >
-            {items.map((item) => (
-              <div key={item.key}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (item.messageId) {
-                      locate(item.messageId);
-                    } else {
-                      haptics.impact('light');
-                    }
-                  }}
-                  className="flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-left text-[11.5px] transition active:opacity-70"
-                  style={{ color: 'var(--ink)' }}
-                >
+            {items.map((item) => {
+              const infoBody = (
+                <>
                   <RailIconSlot className="text-accent/80">
                     {kindIcon(item.kind)}
                   </RailIconSlot>
@@ -427,29 +572,84 @@ export default function BackgroundRailPill({
                         {item.progressText}
                       </div>
                     )}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5 self-center">
-                    {item.eventCount != null && (
-                      <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-                        {t('bgRailEvents', { n: item.eventCount })}
-                      </span>
-                    )}
-                    {item.elapsedMs != null && (
-                      <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-                        {fmtDurationShort(item.elapsedMs)}
-                      </span>
-                    )}
-                    {item.messageId ? (
-                      <RailIconSlot className="text-ink-faint">
-                        <ChevronRight size={12} className="shrink-0" />
-                      </RailIconSlot>
-                    ) : (
-                      <RailTrailSpacer />
+                    {item.error && (
+                      <div className="mt-0.5 break-words text-[10.5px] text-err">
+                        {item.error}
+                      </div>
                     )}
                   </div>
-                </button>
-              </div>
-            ))}
+                  {(item.eventCount != null || item.elapsedMs != null) && (
+                    <div className="flex shrink-0 items-center gap-1.5 self-center">
+                      {item.eventCount != null && (
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                          {t('bgRailEvents', { n: item.eventCount })}
+                        </span>
+                      )}
+                      {item.elapsedMs != null && (
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                          {fmtDurationShort(item.elapsedMs)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+              const handleItemClick = (): void => {
+                if (item.messageId) {
+                  locate(item.messageId);
+                } else {
+                  haptics.impact('light');
+                }
+              };
+              return (
+                <div key={item.key}>
+                  {item.hostCancelId ? (
+                    <div
+                      className="flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-[11.5px]"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={handleItemClick}
+                        className={`flex min-w-0 flex-1 items-start gap-1.5 text-left ${RAIL_PRESS}`}
+                      >
+                        {infoBody}
+                      </button>
+                      <button
+                        type="button"
+                        data-xagent-cancel={item.hostCancelId}
+                        aria-label={t('xagentCancelTask')}
+                        title={t('xagentCancelTask')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          haptics.impact('medium');
+                          void onCancelHostTask?.(item.hostCancelId!);
+                        }}
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint hover:text-err ${RAIL_PRESS}`}
+                      >
+                        <Square size={10} />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleItemClick}
+                      className={`flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-left text-[11.5px] ${RAIL_PRESS}`}
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      {infoBody}
+                      {item.messageId ? (
+                        <RailIconSlot className="text-ink-faint self-center">
+                          <ChevronRight size={12} className="shrink-0" />
+                        </RailIconSlot>
+                      ) : (
+                        <RailTrailSpacer />
+                      )}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>

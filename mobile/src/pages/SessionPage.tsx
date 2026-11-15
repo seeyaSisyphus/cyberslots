@@ -80,14 +80,7 @@ import { LiveScreenPill } from '../components/LiveScreenPill';
 import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
 import MobileRaceStatusPill, { useVisibleMobileRace } from '../components/RaceStatusPill';
 import WorkflowRailPill from '../components/WorkflowRailPill';
-import BackgroundRailPill, {
-  BACKGROUND_RAIL_TERMINAL_GRACE_MS,
-  buildBackgroundRailItems,
-  createBackgroundRailClock,
-  hasVisibleBackgroundRail,
-  type BackgroundRailClock,
-} from '../components/BackgroundRailPill';
-import { isTerminalBackgroundTaskStatus, type BackgroundTaskStatus } from '@shared/backgroundTask';
+import BackgroundRailPill, { useBackgroundRailVisible } from '../components/BackgroundRailPill';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
@@ -116,6 +109,7 @@ import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
 import { replaceSessionRoute, useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
 import { useDripText } from '../hooks/useDripText';
 import { useDispatchAbortedEffect } from '../store/dispatchAborted';
+import { useMobileXAgentBridge } from '../hooks/useMobileXAgentComposerPresence';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
 import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
@@ -3734,43 +3728,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     () => resolveVisibleWorkflowRail(computeWorkflowRailState(msgWindow.items), workflowDismissed) !== null,
     [msgWindow.items, workflowDismissed],
   );
-  // 后台任务 rail（原生台账优先，无台账时回落 Monitor / 后台 Bash / 异步子代理
-  // 消息派生；Workflow 仍由上面专属 rail 承载）。可见性判据与 pill 同源：
-  // 任务签名 === 已隐藏签名 → 不占位（含 rails 容器，防留下空壳边框）。
+  // 后台任务 rail 可见性与 pill 同源（终态 5s 自动退场 + askReturnCount）。
   const backgroundRailDismissed = useRemoteStore((s) => s.backgroundRailDismissed[sessionId]);
-  const [bgRailClock, setBgRailClock] = useState(0);
-  // 收帧锚点表（契约 347/44）：主进程投影的 elapsedMs / settledAgoMs 是投影时刻的
-  // 年龄，本端以收帧本地时刻为锚点外推；绝不拿本地时钟减远端时间戳。
-  const bgRailClockRef = useRef<BackgroundRailClock | null>(null);
-  if (!bgRailClockRef.current) bgRailClockRef.current = createBackgroundRailClock();
-  // 终态任务在 rail 上保留 5s：窗口内每秒重算可见性，窗口结束即让 rails 容器
-  // 随空任务一起卸载。自终止定时器 —— 没有待退场任务就不再挂表。
-  useEffect(() => {
-    const tasks = runtime?.backgroundTasks ?? [];
-    if (tasks.length === 0) return;
-    const now = Date.now();
-    const items = buildBackgroundRailItems(tasks, [], now, bgRailClockRef.current ?? undefined);
-    const expiring = items.some(
-      (item) =>
-        isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus) &&
-        item.settledAt !== undefined &&
-        now - item.settledAt <= BACKGROUND_RAIL_TERMINAL_GRACE_MS,
-    );
-    if (!expiring) return;
-    const timer = setTimeout(() => setBgRailClock((n) => n + 1), 1000);
-    return () => clearTimeout(timer);
-  }, [runtime?.backgroundTasks, bgRailClock]);
-  const backgroundHasTasks = useMemo(
-    () =>
-      hasVisibleBackgroundRail({
-        tasks: runtime?.backgroundTasks,
-        messages: msgWindow.items,
-        bg: runtime?.bg,
-        dismissed: backgroundRailDismissed,
-        clock: bgRailClockRef.current ?? undefined,
-      }),
-    [runtime?.backgroundTasks, runtime?.bg?.alive, runtime?.bg?.pending, msgWindow.items, backgroundRailDismissed, bgRailClock],
-  );
   
   // 输入框上方行条栈的可见性/顺序/分隔线单一真源 = 本组件后段（return 之前）的
   // `railSlots` 数组 + `anyRailSlotActive`/`RailStack`（契约 80 / 443 单一注册表）。
@@ -3853,6 +3812,22 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 点击空白处、滑屏、再次长按或回合收尾自动翻回；点击翻面后的停止即中止当前回合，草稿原样保留。
   const hasAttachmentRows = images.length > 0 || fileChips.length > 0 || docs.length > 0;
   const hasDraft = !!(input.trim() || sttActive || hasAttachmentRows);
+  const xagentBridge = useMobileXAgentBridge({
+    sessionId,
+    text: input,
+    hasDraft,
+    paused: effectiveArchivedView || !session,
+    runtimeAskCount: runtime?.xagentAskReturnCount,
+    defaultReturnMode: settings?.xagent?.defaultReturnMode,
+  });
+  const xagentAskReturnCount = effectiveArchivedView ? 0 : xagentBridge.askReturnCount;
+  const backgroundHasTasks = useBackgroundRailVisible({
+    tasks: runtime?.backgroundTasks,
+    messages: msgWindow.items,
+    bg: runtime?.bg,
+    dismissed: backgroundRailDismissed,
+    askReturnCount: xagentAskReturnCount,
+  });
   const canFlipStop = inFlight && hasDraft && !!(turnBusy && session && (session.status === 'running' || session.status === 'awaiting'));
   const [stopFlipped, setStopFlipped] = useState(false);
   const [flipBack, setFlipBack] = useState(false);
@@ -5288,6 +5263,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           messages={msgWindow.items}
           tasks={runtime?.backgroundTasks}
           bg={runtime?.bg}
+          askReturnCount={xagentAskReturnCount}
+          askReturnDispatching={xagentBridge.askReturnDispatching}
+          onDispatchAskReturn={xagentBridge.dispatchAskReturn}
+          onCancelHostTask={xagentBridge.cancelHostTask}
           separator={separator}
           onLocate={(msgId) => void handleJumpToTurn(msgId, 'center')}
         />
