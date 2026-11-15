@@ -19,8 +19,9 @@ import type {
   WorkspaceInfo,
   WorkflowRunView,
 } from '@shared/types';
-import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
+import { sanitizeXAgentSettings } from '@shared/xagent';
+import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
@@ -36,7 +37,6 @@ import { pathBaseName } from '@shared/remote';
 import type {
   PublicSettings,
   RemoteBrowserActionPreview,
-  RemoteTranscriptEntry,
   RemoteComputerActionPreview,
   RemoteCronTask,
   RemoteMessage,
@@ -46,6 +46,7 @@ import type {
   RemoteSkillProposalsView,
   RemoteSubagentEvent,
   RemoteTaskCardView,
+  RemoteTranscriptEntry,
   RemoteWorkspaceEntry,
   SafeSessionMeta,
   SessionDigest,
@@ -934,6 +935,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
     opencodeHiddenModels: s.opencodeHiddenModels ?? [],
     ompHiddenModels: s.ompHiddenModels ?? [],
+    xagent: sanitizeXAgentSettings(s.xagent),
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     // computerEnabled 叠加平台能力门禁（与 ScreencastHub 同一真源）——平台不支持时

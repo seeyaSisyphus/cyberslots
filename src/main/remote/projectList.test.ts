@@ -147,4 +147,19 @@ describe('project.list RPC 去重与排序', () => {
     const res = (await svc.rpc.handle('project.list', {}, ctx)) as RemoteProjectEntry[];
     expect(res.map((r) => r.name)).toEqual(['p2', 'p3', 'p1']);
   });
+
+  it('derivedFamilyTimestamps（含 XAgent 冒泡时间戳）带动所属项目排到前排且不改写宿主 updatedAt', async () => {
+    const m1 = meta({ id: 's1', cwd: 'D:\\p1', updatedAt: 100 });
+    const m2 = meta({ id: 's2', cwd: 'D:\\p2', updatedAt: 300 });
+    const svc = makeService([m1, m2]);
+    (svc as unknown as { deps: RemoteServiceDeps }).deps.sessions.derivedFamilyTimestamps = () =>
+      new Map([
+        ['s1', 900],
+        ['s2', 300],
+      ]);
+
+    const res = (await svc.rpc.handle('project.list', {}, ctx)) as RemoteProjectEntry[];
+    expect(res.map((r) => r.name)).toEqual(['p1', 'p2']);
+    expect(m1.updatedAt).toBe(100);
+  });
 });
