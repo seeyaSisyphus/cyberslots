@@ -151,6 +151,28 @@
 - `test/conformance/capability.subagentCard.test.ts` 钉住「子代理 brain transcript 尾随进 `progress.transcript`」这一格，能力表与实现同批改。
 - `tsc` 四配置（node / web / mobile / tests）零错误；`hooks-guard` / `check-reuse` / `ui-guard` / `rpc-wire-parity-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `agents-md check` 全通过。
 - 按契约 417 **未跑全量**。**待用户实测**：agy 会话派发子代理后，卡片展开应能看到子代理的思考、工具调用与完整输出；`⤢` 大窗在重启后仍能从本地转录回放完整历史。
+
+## 14. 自起接续回合的末尾统计行（2026-11-15）
+
+### 14.1 背景与判据
+
+用户反馈「agy 引擎对话结尾怎么没有统计行，这个不是通用逻辑吗」。核对确认属**功能设计遗漏**：统计行本身是通用逻辑（渲染层只认消息流里有没有 `kind:'turn_end'` 的消息，有就统一出 `<TurnStats />`），但 `turn_end` 的**生成条件**由引擎的 `turn.ended` 载荷决定 —— `@shared/messageFold` 对 `stopReason === 'background' | 'error'` 的回合**只有显式带 `showStats: true` 才生成 `turn_end`**，否则整条统计消息被丢弃。
+
+其余五个引擎在用户可见的后台接续回合都显式带了 `showStats`（omp `ompTurnLifecycle` / dsh `DshAdapter` / opencode `OpencodeAdapter` / claude `claudeResultRouter` / kimi `KimiKapAdapter`），唯独 `antigravity` 的 `buildAntigravityTurnEnd` 只标了 `backgroundKind:'task'` 与 `backgroundPending`，**漏了 `showStats`** —— 于是 agy 被后台任务唤醒后自起接续（`selfResumed` + `stopReason:'background'`）产出的最终回答，末尾没有任何统计行。
+
+现场取证（本机会话 `赛马Rail隐藏支持`）：Turn 1 以 `end_turn + backgroundPending:true` 收尾并生成唯一一条 `turn_end`；其后 Turn 2–8 全部是后台任务唤醒后的自起接续回合，**一条 `turn_end` 都没有**，用量只进了 `usage-checkpoint-ledger.json`（渲染层不展示）。
+
+### 14.2 改法
+
+- **载荷层翻译（`src/main/engine/antigravity/antigravityTurnEnd.ts`）** —— `AntigravityTurnEndInput` 新增可选字段 `hasVisibleOutput`；`buildAntigravityTurnEnd` 在 `selfResumed && stopReason === 'background'` 且 `hasVisibleOutput !== false` 时发出 `showStats: true`。其余路径（用户回合、`end_turn`、`error`）一律不带该键。
+- **可见产出判据（`AntigravityAdapter.ts`）** —— 复用适配器既有的 `turnHasVisibleOutput` 标记（非空白 `text.delta` / `thinking.delta`、非空 `plan.update`、`plan.document`、`ask_user` 表单、本回合**新开**的非 `todo` 工具卡；仅回写历史回合旧卡不算）。适配器已在 `finishTurn` 把它随 `hasVisibleOutput` 传给收尾编排，本轮只补载荷层对该字段的消费。
+- **空接续不产孤立统计行** —— 只有后台完成通知回写旧卡、自身无任何可见产出且静默超时的接续回合，`hasVisibleOutput === false` → 不带 `showStats` → 渲染层不生成 `turn_end`，避免出现无正文、无用量可显示的孤立统计行。
+
+### 14.3 验证
+
+- 定向 `npx vitest run src/main/engine/antigravity/antigravityTurnEnd.test.ts src/main/engine/antigravity/antigravityTurnFinish.test.ts src/main/engine/antigravity/AntigravityAdapter.test.ts src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts test/conformance/capability.anchors.test.ts` —— 新增/修改用例全绿：载荷层钉住「有产出带 `showStats` / 空回合不带 / `end_turn` 与 `error` 不带」；适配器层钉住「自起接续有产出 → `turn.ended` 带 `showStats:true`」与「空接续静默超时 → 不带 `showStats`、消息流只留 Turn 1 的 `turn_end`」；continuation 层钉住「真机形态接续回合落 `turn_end` 统计行且折叠后仍在末尾」。
+- 该修复同时消除了 HEAD 上 `AntigravityAdapter` 传 `hasVisibleOutput` 而载荷层不认该字段的**类型断裂**（`tsc` 的 `TS2353: 'hasVisibleOutput' does not exist in type 'TurnFinishInput'`），并让两条 antigravity conformance 锚点（`antigravity.steer`）由红转绿。
+- 按契约 417 **未跑全量**。**待用户实测**：agy 会话触发一次后台任务唤醒式自起接续并产出可见回复，等会话回到空闲后，末尾应出现统计行（耗时 / token / 调用次数 / 复制）；纯静默超时的空接续不应多出孤立统计行。
 ## 15. 后台接续 pending 保鲜期（2026-11-15）
 
 ### 15.1 背景与现场取证
@@ -179,4 +201,4 @@
 
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出」**
