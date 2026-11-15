@@ -316,7 +316,10 @@ export default function App(): JSX.Element {
             className={`flex w-full justify-center ${toastAnim.leaving ? 'overlay-out' : 'overlay-in'} ${lastToastRef.current.actionLabel ? 'pointer-events-auto' : 'pointer-events-none'}`}
           >
             <div
-              className={`flex items-center gap-3 rounded-full py-1.5 pl-4 pr-2 text-[12.5px] ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
+              data-mobile-toast="1"
+              className={`flex max-w-full items-center gap-3 rounded-[20px] py-2 pl-4 text-[12.5px] leading-[18px] ${
+                lastToastRef.current.actionLabel ? 'pr-2' : 'pr-4'
+              } ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
               style={{
                 background: 'var(--bg-active)',
                 color: 'var(--ink)',
@@ -324,15 +327,16 @@ export default function App(): JSX.Element {
                 boxShadow: '0 4px 16px rgba(0,0,0,.25)',
               }}
             >
-              <span className={lastToastRef.current.actionLabel ? '' : 'pr-2'}>{lastToastRef.current.message}</span>
+              <span className="min-w-0 text-left">{lastToastRef.current.message}</span>
               {lastToastRef.current.actionLabel && (
                 <button
+                  type="button"
                   onClick={() => {
                     const fn = lastToastRef.current.onAction;
                     useRemoteStore.setState({ toast: null });
                     fn?.();
                   }}
-                  className="rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold transition-transform active:scale-95"
+                  className="inline-flex h-6 shrink-0 items-center justify-center whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-semibold leading-none transition-transform active:scale-95"
                   style={{
                     background: 'var(--accent)',
                     color: '#fff',

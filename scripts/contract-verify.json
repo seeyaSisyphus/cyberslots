@@ -1,5 +1,17 @@
 {
   "contracts": {
+    "29": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/TurnParts.taskCard.test.tsx",
+        "src/shared-ui/components/AgentOrbitRing.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/TurnParts.tsx",
+        "src/shared-ui/components/AgentOrbitRing.tsx",
+        "src/renderer/src/components/MessageItem.tsx"
+      ]
+    },
     "62": {
       "kind": "invariant",
       "verify": [
@@ -9,6 +21,28 @@
       "owner": [
         "mobile/src/components/GoalStatusPill.tsx",
         "mobile/src/rpc/protocol.ts"
+      ]
+    },
+    "69": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/SessionPage.forkBack.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/SessionPage.tsx",
+        "mobile/src/pages/sessionSearchReturn.ts",
+        "mobile/src/store/remoteStore.ts"
+      ]
+    },
+    "79": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/StatusBadge.test.tsx",
+        "mobile/src/components/SessionCard.bgBadge.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/StatusBadge.tsx",
+        "mobile/src/components/SessionCard.tsx"
       ]
     },
     "80": {
@@ -47,6 +81,18 @@
         "src/renderer/src/store/queueDispatchDiagnostics.ts"
       ]
     },
+    "133": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/lanRelayReclaim.test.ts",
+        "src/main/remote/lanRelayWiring.test.ts"
+      ],
+      "owner": [
+        "src/main/remote/lanRelay.ts",
+        "src/main/remote/lanRelayReclaim.ts",
+        "resources/relay-server/relay.js"
+      ]
+    },
     "141": {
       "kind": "invariant",
       "verify": [
@@ -62,6 +108,16 @@
         "src/renderer/src/effort.ts",
         "src/renderer/src/store/chatStore.ts",
         "src/renderer/src/components/Composer.tsx"
+      ]
+    },
+    "143": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/ScheduledView.dshPreset.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ScheduledView.tsx",
+        "src/renderer/src/components/SlideTabs.tsx"
       ]
     },
     "145": {
@@ -116,6 +172,17 @@
         "src/main/engine/SessionManager.ts",
         "src/renderer/src/components/Composer.tsx",
         "mobile/src/components/GoalStatusPill.tsx"
+      ]
+    },
+    "169": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/MessageBubble.sentAsGoal.test.tsx",
+        "src/renderer/src/components/MessageItem.sentAsGoal.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/stream/leaves/UserBubble.tsx",
+        "mobile/src/components/MessageBubble.tsx"
       ]
     },
     "173": {
@@ -365,6 +432,19 @@
         "mobile/src/components/SessionToolbar.tsx"
       ]
     },
+    "263": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/Composer.goalRounds.test.tsx",
+        "mobile/src/components/GoalStatusPill.test.tsx",
+        "src/main/engine/dsh/DshAdapter.goalRounds.test.ts"
+      ],
+      "owner": [
+        "src/shared/types.ts",
+        "src/renderer/src/components/Composer.tsx",
+        "mobile/src/components/GoalStatusPill.tsx"
+      ]
+    },
     "265": {
       "kind": "visual",
       "verify": [
@@ -515,6 +595,15 @@
         "src/main/slash/slashService.ts"
       ]
     },
+    "319": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/NewSessionView.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/NewSessionView.tsx"
+      ]
+    },
     "325": {
       "kind": "visual",
       "verify": [
@@ -628,6 +717,18 @@
       ],
       "owner": [
         "scripts/**"
+      ]
+    },
+    "345": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.workflowTranscript.test.ts",
+        "src/renderer/src/store/chatStore.truncationNotice.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/dsh/DshServerHost.ts",
+        "src/shared/types.ts"
       ]
     },
     "351": {
@@ -1064,6 +1165,26 @@
       ],
       "owner": [
         "src/shared/engineGlyphs.ts"
+      ]
+    },
+    "486": {
+      "kind": "process",
+      "verify": [
+        "src/main/engine/engineAdapterFacet.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/EngineAdapter.ts",
+        "src/shared/engineCapabilities.ts"
+      ]
+    },
+    "487": {
+      "kind": "process",
+      "verify": [
+        "src/main/engine/engineEventOwnership.test.ts"
+      ],
+      "owner": [
+        "src/shared/types.ts",
+        "src/main/engine/EngineAdapter.ts"
       ]
     },
     "489": {
@@ -1579,127 +1700,6 @@
         "mobile/src/pages/prependAnchor.ts"
       ]
     },
-    "263": {
-      "kind": "visual",
-      "verify": [
-        "src/renderer/src/components/Composer.goalRounds.test.tsx",
-        "mobile/src/components/GoalStatusPill.test.tsx",
-        "src/main/engine/dsh/DshAdapter.goalRounds.test.ts"
-      ],
-      "owner": [
-        "src/shared/types.ts",
-        "src/renderer/src/components/Composer.tsx",
-        "mobile/src/components/GoalStatusPill.tsx"
-      ]
-    },
-    "345": {
-      "kind": "invariant",
-      "verify": [
-        "src/main/engine/SessionManager.workflowTranscript.test.ts",
-        "src/renderer/src/store/chatStore.truncationNotice.test.ts"
-      ],
-      "owner": [
-        "src/main/engine/SessionManager.ts",
-        "src/main/engine/dsh/DshServerHost.ts",
-        "src/shared/types.ts"
-      ]
-    },
-    "169": {
-      "kind": "visual",
-      "verify": [
-        "mobile/src/components/MessageBubble.sentAsGoal.test.tsx",
-        "src/renderer/src/components/MessageItem.sentAsGoal.test.tsx"
-      ],
-      "owner": [
-        "src/renderer/src/components/stream/leaves/UserBubble.tsx",
-        "mobile/src/components/MessageBubble.tsx"
-      ]
-    },
-    "319": {
-      "kind": "visual",
-      "verify": [
-        "src/renderer/src/components/NewSessionView.test.tsx"
-      ],
-      "owner": [
-        "src/renderer/src/components/NewSessionView.tsx"
-      ]
-    },
-    "143": {
-      "kind": "visual",
-      "verify": [
-        "src/renderer/src/components/ScheduledView.dshPreset.test.tsx"
-      ],
-      "owner": [
-        "src/renderer/src/components/ScheduledView.tsx",
-        "src/renderer/src/components/SlideTabs.tsx"
-      ]
-    },
-    "79": {
-      "kind": "visual",
-      "verify": [
-        "mobile/src/components/StatusBadge.test.tsx",
-        "mobile/src/components/SessionCard.bgBadge.test.tsx"
-      ],
-      "owner": [
-        "mobile/src/components/StatusBadge.tsx",
-        "mobile/src/components/SessionCard.tsx"
-      ]
-    },
-    "69": {
-      "kind": "invariant",
-      "verify": [
-        "mobile/src/pages/SessionPage.forkBack.test.tsx"
-      ],
-      "owner": [
-        "mobile/src/pages/SessionPage.tsx",
-        "mobile/src/pages/sessionSearchReturn.ts",
-        "mobile/src/store/remoteStore.ts"
-      ]
-    },
-    "29": {
-      "kind": "visual",
-      "verify": [
-        "mobile/src/components/TurnParts.taskCard.test.tsx",
-        "src/shared-ui/components/AgentOrbitRing.test.tsx"
-      ],
-      "owner": [
-        "mobile/src/components/TurnParts.tsx",
-        "src/shared-ui/components/AgentOrbitRing.tsx",
-        "src/renderer/src/components/MessageItem.tsx"
-      ]
-    },
-    "133": {
-      "kind": "invariant",
-      "verify": [
-        "src/main/remote/lanRelayReclaim.test.ts",
-        "src/main/remote/lanRelayWiring.test.ts"
-      ],
-      "owner": [
-        "src/main/remote/lanRelay.ts",
-        "src/main/remote/lanRelayReclaim.ts",
-        "resources/relay-server/relay.js"
-      ]
-    },
-    "486": {
-      "kind": "process",
-      "verify": [
-        "src/main/engine/engineAdapterFacet.test.ts"
-      ],
-      "owner": [
-        "src/main/engine/EngineAdapter.ts",
-        "src/shared/engineCapabilities.ts"
-      ]
-    },
-    "487": {
-      "kind": "process",
-      "verify": [
-        "src/main/engine/engineEventOwnership.test.ts"
-      ],
-      "owner": [
-        "src/shared/types.ts",
-        "src/main/engine/EngineAdapter.ts"
-      ]
-    },
     "551": {
       "kind": "invariant",
       "verify": [
@@ -1773,6 +1773,20 @@
         "mobile/src/components/sessionTree.tsx"
       ]
     },
+    "565": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/remoteService.taskProgress.test.ts",
+        "mobile/src/store/remoteStore.taskProgress.test.ts",
+        "mobile/src/components/TurnParts.taskProgress.test.tsx"
+      ],
+      "owner": [
+        "src/main/remote/taskProgressCoalescer.ts",
+        "src/main/remote/remoteService.ts",
+        "mobile/src/store/taskProgressOverlay.ts",
+        "mobile/src/components/useTranscriptSheetPoll.ts"
+      ]
+    },
     "566": {
       "kind": "visual",
       "verify": [
@@ -1782,6 +1796,32 @@
       "owner": [
         "mobile/src/components/UsageStatsTab.tsx",
         "src/shared/antigravity.ts"
+      ]
+    },
+    "567": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceStatusPill.render.test.tsx",
+        "mobile/src/components/RaceStatusPill.render.test.tsx",
+        "mobile/src/App.toast.test.tsx",
+        "src/shared/dismissedRails.test.ts"
+      ],
+      "owner": [
+        "src/shared/dismissedRails.ts",
+        "src/renderer/src/store/raceRailDismiss.ts",
+        "src/renderer/src/components/race/RaceStatusPill.tsx",
+        "mobile/src/store/raceRailDismiss.ts",
+        "mobile/src/components/RaceStatusPill.tsx",
+        "mobile/src/App.tsx"
+      ]
+    },
+    "570": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/Tip.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/Tip.tsx"
       ]
     },
     "571": {
@@ -1798,29 +1838,6 @@
         "mobile/src/pages/RacePage.tsx",
         "mobile/src/components/RaceDecisionCard.tsx",
         "mobile/src/components/RaceLaneSheet.tsx"
-      ]
-    },
-    "565": {
-      "kind": "invariant",
-      "verify": [
-        "src/main/remote/remoteService.taskProgress.test.ts",
-        "mobile/src/store/remoteStore.taskProgress.test.ts",
-        "mobile/src/components/TurnParts.taskProgress.test.tsx"
-      ],
-      "owner": [
-        "src/main/remote/taskProgressCoalescer.ts",
-        "src/main/remote/remoteService.ts",
-        "mobile/src/store/taskProgressOverlay.ts",
-        "mobile/src/components/useTranscriptSheetPoll.ts"
-      ]
-    },
-    "570": {
-      "kind": "invariant",
-      "verify": [
-        "src/renderer/src/components/Tip.test.tsx"
-      ],
-      "owner": [
-        "src/renderer/src/components/Tip.tsx"
       ]
     },
     "572": {

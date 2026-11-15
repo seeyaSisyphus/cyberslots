@@ -75,7 +75,7 @@ import EngineSwitchOverDialog from './EngineSwitchOverDialog';
 import { escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMarkers';
 import { copyRich, copyText } from '../lib/clipboard';
 import { RaceHorse } from './RaceHorse';
-import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
+import RaceStatusPill, { racesForComposer, useComposerRaceRail } from './race/RaceStatusPill';
 import {
   AddMenuExpandItem,
   ComposerCornerExpandButton,
@@ -1532,7 +1532,7 @@ export function TopRails({
   // 编辑/回合结束自动重取；接受/回退的手动刷新走 chatStore nonce，全实例同步）。
   const changesRail = useChangesRailState(sessionId);
   const visibleChanges = changesRail.visible;
-  const hasRace = useRaceStore((s) => !!activeComposerRace(Object.values(s.races), sessionId));
+  const hasRace = useComposerRaceRail(sessionId) !== null;
   // 合流条可见性同处一栏（precheck 懒拉在 hook 内，切会话/回合收尾自动重取）。
   const mergeBar = useWorktreeMergeBarState(sessionId);
   // 「定时任务去向」rail（fork / 切引擎产物的未表态任务去向）：可见性同处一栏。

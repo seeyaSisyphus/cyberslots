@@ -6,12 +6,14 @@
  * 轮询一次（P0，后续 race.updated 推送到达后改为事件驱动 + 兜底轮询）。
  */
 
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { persistRaceRailDismissed, useRaceRailDismissed } from '../store/raceRailDismiss';
 import { EngineIcon } from './EngineIcon';
 import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell } from './RailRow';
+import { SwipeRail } from './SwipeRail';
 import { BrandSpinner } from './BrandSpinner';
 import RaceArtifactSheet from './RaceArtifactSheet';
 import type { OpenLocalFile } from './MobileMdLink';
@@ -26,6 +28,7 @@ import type {
 } from '../rpc/protocol';
 import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
+import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { raceMemberStatus, type RaceMemberStatus } from '@shared/raceMemberStatus';
 import { deriveRacePill, type RacePillFacts, type RacePillKind } from '@shared/raceView';
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
@@ -176,6 +179,27 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
   if (doneWithPlan.length > 0) return doneWithPlan[0];
 
   return undefined;
+}
+
+/**
+ * 手机端会话赛马行条可见性（单一真源）：
+ * `SessionPage` 的 `railSlots`（空壳守卫 / separator）与 `MobileRaceStatusPill` 共用，
+ * 被手动隐藏（签名匹配 `raceRailDismissed[sessionId]`）后同步退避；
+ * 换代 / 阶段推进 / 状态变化 / `updatedAt` 推进后自动复活。
+ */
+export function resolveVisibleMobileRace(
+  races: readonly RemoteRaceGroup[] | undefined,
+  sessionId: string,
+  dismissed: string | undefined,
+): RemoteRaceGroup | null {
+  return resolveVisibleRaceNotice(activeMobileRace(races, sessionId), dismissed);
+}
+
+/** 订阅 store 中当前会话可见的赛马行条对象（已折入手动隐藏记忆）。 */
+export function useVisibleMobileRace(sessionId: string): RemoteRaceGroup | null {
+  const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
+  const dismissed = useRaceRailDismissed(sessionId);
+  return useMemo(() => resolveVisibleMobileRace(races, sessionId, dismissed), [races, sessionId, dismissed]);
 }
 
 /** 手机端色档：共享层只统一「是什么状态」，颜色档位保留各端现有设计 ——
@@ -398,14 +422,36 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   separator?: boolean;
 }): JSX.Element | null {
   const t = useT();
-  const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const showToast = useRemoteStore((s) => s.showToast);
   const [open, setOpen] = useState(false);
   const [viewArtifactKind, setViewArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
 
-  const race = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
+  const race = useVisibleMobileRace(sessionId);
+  // 隐藏签名 = 关闭那一刻的赛马快照（阶段 / 状态 / updatedAt）；赛马推进后签名变化即自动复活。
+  const signature = race ? raceNoticeSignature(race) : '';
+  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
+  const dismissing = dismissingSig !== null && dismissingSig === signature;
+  const latestSigRef = useRef(signature);
+  useEffect(() => {
+    latestSigRef.current = signature;
+  }, [signature]);
+  const dismissTimerRef = useRef<number | null>(null);
+  const dismissResolveRef = useRef<((ok: boolean) => void) | null>(null);
+  useEffect(
+    () => () => {
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+      if (dismissResolveRef.current) {
+        dismissResolveRef.current(false);
+        dismissResolveRef.current = null;
+      }
+    },
+    [],
+  );
   // P0 轮询：5s 一次。race.updated 推送接入后改为事件驱动，轮询降为 30s 兜底。
   useEffect(() => {
     void refreshRaces(sessionId);
@@ -551,8 +597,54 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
       .finally(() => setResuming(false));
   };
 
+  // 左滑隐藏：落库前复核签名（离场动画窗口内赛马有进展则不落库、不谎报「已隐藏」）。
+  const handleDismiss = (): Promise<boolean> => {
+    if (!signature || dismissing) return Promise.resolve(false);
+    const clickedSig = signature;
+    setOpen(false);
+    setDismissingSig(clickedSig);
+    if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
+    if (dismissResolveRef.current) {
+      dismissResolveRef.current(false);
+      dismissResolveRef.current = null;
+    }
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    dismissResolveRef.current = resolve;
+    dismissTimerRef.current = window.setTimeout(() => {
+      dismissTimerRef.current = null;
+      const settledResolve = dismissResolveRef.current;
+      dismissResolveRef.current = null;
+      const committed = latestSigRef.current === clickedSig;
+      if (committed) persistRaceRailDismissed(sessionId, clickedSig);
+      setDismissingSig(null);
+      settledResolve?.(committed);
+    }, 210);
+    return promise;
+  };
+
+  // 撤销隐藏：清掉挂起的落库定时器并删键，行条立刻回来。
+  const handleUndoDismiss = (): void => {
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+    if (dismissResolveRef.current) {
+      dismissResolveRef.current(false);
+      dismissResolveRef.current = null;
+    }
+    persistRaceRailDismissed(sessionId, '');
+    setDismissingSig(null);
+  };
+
   return (
     <RailShell separator={separator}>
+      <SwipeRail
+        onDismiss={handleDismiss}
+        onUndoDismiss={handleUndoDismiss}
+        dismissToastText={t('raceRailDismissToast')}
+        dismissing={dismissing}
+        style={{ background: 'transparent' }}
+      >
       <RailRow style={{ color: 'var(--ink-faint)' }}>
         <RailRowButton variant="bare" onClick={handleRowClick} expanded={open}>
           {/* 行首唯一 20px 图标槽（与其它行条同轴）：赛场马 + 外侧公转/状态点仍在槽内。 */}
@@ -732,6 +824,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
           </div>
         </div>
       </div>
+      </SwipeRail>
 
       {/* 产物正文查看抽屉：点击具体产物的查看时弹出 */}
       {isDonePlan && (

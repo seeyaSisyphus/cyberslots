@@ -8,7 +8,12 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { parseDismissedSignatures, serializeDismissedSignatures } from './dismissedRails';
+import {
+  clearSessionDismissMaps,
+  commitDismissSignature,
+  parseDismissedSignatures,
+  serializeDismissedSignatures,
+} from './dismissedRails';
 
 describe('parseDismissedSignatures', () => {
   it('正常表原样读出', () => {
@@ -49,5 +54,36 @@ describe('serializeDismissedSignatures', () => {
 
   it('空表序列化为 {}（清空后不留残留键）', () => {
     expect(serializeDismissedSignatures({})).toBe('{}');
+  });
+});
+
+describe('commitDismissSignature & clearSessionDismissMaps', () => {
+  it('默认保留空串、omitEmpty=true 时删键且按需落盘', () => {
+    const writes: Array<[string, Record<string, string | undefined>]> = [];
+    const persist = (k: string, v: Record<string, string | undefined>) => writes.push([k, v]);
+    const a = commitDismissSignature({ s0: 'old' }, 's1', '', persist, 'k1');
+    expect(a).toEqual({ s0: 'old', s1: '' });
+    const b = commitDismissSignature(a, 's1', '', persist, 'k1', true);
+    expect(b).toEqual({ s0: 'old' });
+    expect('s1' in b).toBe(false);
+    expect(writes).toHaveLength(2);
+    const c = commitDismissSignature({}, 's1', 'sig');
+    expect(c).toEqual({ s1: 'sig' });
+  });
+
+  it('clearSessionDismissMaps 从多张表清空指定会话并逐表落盘', () => {
+    const writes: Array<[string, Record<string, string | undefined>]> = [];
+    const patch = clearSessionDismissMaps(
+      { planDismissed: 'cs.plan', raceRailDismissed: 'cs.race' },
+      { planDismissed: { s1: 'p1', s2: 'p2' }, raceRailDismissed: { s1: 'r1' } },
+      's1',
+      (k, v) => writes.push([k, v]),
+    );
+    expect(patch.planDismissed).toEqual({ s1: undefined, s2: 'p2' });
+    expect(patch.raceRailDismissed).toEqual({ s1: undefined });
+    expect(writes).toEqual([
+      ['cs.plan', { s1: undefined, s2: 'p2' }],
+      ['cs.race', { s1: undefined }],
+    ]);
   });
 });

@@ -13,6 +13,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RemoteRaceGroup } from '../rpc/protocol';
+import { raceNoticeSignature } from '@shared/raceNotice';
 
 // 一键继续用例要断言 `race.resume` 真的发出（走 store 的 client 单例）。
 // 工厂必须用动态 import —— `vi.mock` 被提升到文件顶部，顶层 import 拿不到。
@@ -26,6 +27,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import MobileRaceStatusPill from './RaceStatusPill';
 import { useI18nStore } from '../i18n';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { readRaceRailDismissed, resetRaceRailDismissed } from '../store/raceRailDismiss';
 
 
 
@@ -127,7 +129,8 @@ describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测�
     expect(horseIcon!.getAttribute('style')).toBeNull();
 
     // 5. 展开角色列表后，已完成的角色展示“已冲线 🏁”
-    const toggleBtn = container.querySelector('button');
+    // （行条包在 SwipeRail 里：取滑动轨道内的行按钮，避开隐藏胶囊）
+    const toggleBtn = container.querySelector<HTMLButtonElement>('.swipe-track button');
     await act(async () => {
       toggleBtn?.click();
     });
@@ -256,7 +259,7 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
     });
     // 展开
     await act(async () => {
-      container.querySelector('button')?.click();
+      container.querySelector<HTMLButtonElement>('.swipe-track button')?.click();
     });
     const spans = Array.from(container.querySelectorAll('span')).map((el) => el.textContent?.trim());
     expect(spans).not.toContain('者');
@@ -282,6 +285,9 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
 describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引用闭环', () => {
   let container: HTMLDivElement;
   let root: Root;
+  // 本组把 store 的 toast 动作换成 mock 供「引用」用例断言；afterEach 必须还原，
+  // 否则后续用例组永远拿不到 Toast（跨组污染）。
+  const realShowToast = useRemoteStore.getState().showToast;
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
@@ -304,6 +310,9 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       root.unmount();
     });
     container.remove();
+    // 还原真实 showToast：本组把 store 的 toast 动作换成了 mock（供「引用」用例断言），
+    // 不还原会连带让后续用例组永远拿不到 Toast（跨组污染）。
+    useRemoteStore.setState({ showToast: realShowToast });
     vi.restoreAllMocks();
   });
 
@@ -322,8 +331,8 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
     });
 
-    // 点击横条展开
-    const toggleBtn = container.querySelector('button');
+    // 点击横条展开（行条本体包在 SwipeRail 里，取滑动轨道内的行按钮，避开隐藏胶囊）
+    const toggleBtn = container.querySelector<HTMLButtonElement>('.swipe-track button');
     expect(toggleBtn).toBeTruthy();
     // 折叠箭头统一挂在**行尾尾标槽**（2026-11-08 桌面/移动端对齐收口）：行首只留
     // 唯一 20px 类别图标槽，整行点击语义不变。
@@ -364,7 +373,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
 
     // 点击展开
     await act(async () => {
-      container.querySelector('button')?.click();
+      container.querySelector<HTMLButtonElement>('.swipe-track button')?.click();
     });
 
     // 找到「引用到对话」按钮并点击
@@ -382,5 +391,145 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     expect(draft).toContain('最终方案 v1');
     expect(draft).toContain('已交付代码');
     expect(toastMock).toHaveBeenCalledWith('已引用产物到输入框草稿');
+  });
+});
+
+describe('MobileRaceStatusPill · SwipeRail 左滑隐藏、撤销与变更复活', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    localStorage.clear();
+    // 模块级隐藏记忆跨用例不自动重置：显式清账，否则上一个用例的隐藏态会污染下一个。
+    resetRaceRailDismissed();
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({
+      races: [],
+      toast: null,
+      refreshRaces: vi.fn().mockResolvedValue(undefined),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  async function swipeToReveal(): Promise<void> {
+    const track = container.querySelector('.swipe-track') as HTMLDivElement | null;
+    expect(track).not.toBeNull();
+    await act(async () => {
+      track!.dispatchEvent(
+        new TouchEvent('touchstart', {
+          bubbles: true,
+          touches: [{ clientX: 200, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track!.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [{ clientX: 165, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+  }
+
+  it('★ 进行中左滑可隐藏：210ms 后落库、弹 Toast，有新进展时自动重现', async () => {
+    const race = makeRace({ stage: 'planning', prompt: '竞速规划架构', updatedAt: 2000 });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<MobileRaceStatusPill sessionId="sess-host" />);
+    });
+    expect(container.querySelector('[data-swipe-disabled]'), '进行中赛马也必须允许左滑隐藏').toBeNull();
+
+    await swipeToReveal();
+    const hideBtn = container.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement | null;
+    expect(hideBtn).not.toBeNull();
+    await act(async () => {
+      hideBtn!.click();
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+
+    const expectedSig = raceNoticeSignature(race);
+    expect(readRaceRailDismissed('sess-host')).toBe(expectedSig);
+    const persisted = JSON.parse(localStorage.getItem('cs.raceRailDismissed') ?? '{}') as Record<string, string>;
+    expect(persisted['sess-host']).toBe(expectedSig);
+    expect(container.innerHTML, '隐藏后行条必须从 DOM 消失').toBe('');
+    expect(useRemoteStore.getState().toast?.message).toBe('赛马条已隐藏，有新进展时会自动出现，也可从 + 菜单进入');
+
+    // 赛马推进（judging + awaitingDecision + updatedAt 推进）→ 自动重新出现
+    await act(async () => {
+      useRemoteStore.setState({
+        races: [{ ...race, stage: 'judging', awaitingDecision: true, updatedAt: 5000 }],
+      });
+    });
+    expect(container.textContent).toContain('竞速规划架构');
+  });
+
+  it('★ 隐藏后点 Toast 撤销：清除隐藏键并让赛马行条重新出现', async () => {
+    const race = makeRace({ stage: 'done', hasFinalPlan: true, finalPlanVersion: 1, updatedAt: 3000 });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<MobileRaceStatusPill sessionId="sess-host" />);
+    });
+
+    await swipeToReveal();
+    await act(async () => {
+      (container.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+    expect(container.innerHTML).toBe('');
+
+    const toast = useRemoteStore.getState().toast;
+    expect(toast?.actionLabel).toBe('撤销');
+    await act(async () => {
+      toast?.onAction?.();
+    });
+
+    expect(readRaceRailDismissed('sess-host')).toBeUndefined();
+    expect(container.textContent).toContain('最终方案 v1');
+  });
+
+  it('★ 210ms 离场窗口内赛马有进展：不落库、不弹「已隐藏」Toast', async () => {
+    const race = makeRace({ stage: 'planning', prompt: '动态赛马', updatedAt: 2000 });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<MobileRaceStatusPill sessionId="sess-host" />);
+    });
+    await swipeToReveal();
+    await act(async () => {
+      (container.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement).click();
+    });
+
+    // 210ms 动画窗口内赛马进入执行阶段 → 签名变化 → 不落库、不弹 Toast
+    await act(async () => {
+      useRemoteStore.setState({
+        races: [{ ...race, stage: 'building', updatedAt: 2500 }],
+      });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+
+    expect(readRaceRailDismissed('sess-host')).toBeUndefined();
+    expect(useRemoteStore.getState().toast).toBeNull();
+    expect(container.textContent).toContain('动态赛马');
   });
 });

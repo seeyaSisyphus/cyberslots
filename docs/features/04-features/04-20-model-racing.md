@@ -631,4 +631,22 @@
 
 **行为口诀**：**「调整角色一枚滑杆走天下，齿轮符从文案里清干净」**。
 
+## 赛马状态行条双端可手动隐藏 · 变更即复活（2026-11-15 追加，契约 567）
+
+**用户诉求**：赛马状态行条（桌面输入框上方 / 手机端输入卡上方）常驻遮挡输入区，用户要求「**赛马 rail 也要支持隐藏，反正可以从加号菜单进入**」。
+
+**判据：功能设计遗漏补齐** —— 其它同族行条（待办 / 变更 / 工作流 / 后台任务 / 塔 / 影子 Git / 上下文超窗）早已接入「手动关闭 + 状态真变化后自动复活」的隐藏记忆，唯独**赛马状态行条从无关闭入口**：桌面 `RaceStatusPill` 的 `RailHeaderRow` 没传 `dismiss`（`DESKTOP_RAIL_ALIGNMENT` 里该项 `dismissible: false`），手机端 `MobileRaceStatusPill` 未接 `SwipeRail`（同行条家族里只有它没有左滑隐藏）。属「同一交互族只规划了其中一条入口」的设计遗漏，非实现 bug。
+
+**落地**：
+
+- **① 共享隐藏签名单一真源（`src/shared/dismissedRails.ts`）** —— 新增 `commitDismissSignature`（更新单条「按会话 id 键控的隐藏签名」并按需落盘；`omitEmpty` 为真时空串**删键**而非落 `""`）；签名本体复用既有 `@shared/raceNotice` 的 `raceNoticeSignature` / `resolveVisibleRaceNotice`（阶段 + 状态 + `updatedAt` 三元组），**赛马换代 / 阶段推进 / 报错变化 / 新进展 ⇒ 签名变化 ⇒ 行条自动复活**，隐藏不是永久静音。
+- **② 桌面端（`src/renderer/src/components/race/RaceStatusPill.tsx` + 独立小模块 `src/renderer/src/store/raceRailDismiss.ts`）** —— 新增 `useComposerRaceRail(sessionId)` 单一真源 Hook：返回 `{ race, signature }` 或 `null`（含隐藏记忆判定，错误档以实时 `errors[race.id]` 为准而非重启可能残留的 `race.error`）；`Composer.TopRails` 的槽位空壳守卫与行条渲染**同源消费该 Hook**（隐藏后不再残留空壳边框）；`RailHeaderRow` 接入 `dismiss`（提示语 `raceRailDismissHint`），点击收起展开区并落库签名。隐藏记忆落在**独立小模块** `raceRailDismiss.ts`（`useRaceRailDismissed` + `persistRaceRailDismissed`，键 `cs.raceRailDismissed`，空串 = 撤销删键）—— **刻意不塞进 `chatStore.ts`**：该文件已逼近架构体量棘轮上限（`arch-budget-guard`），且本状态与其余职责无关；独立成模块后本次改动对 `chatStore` **零字节增量**。
+- **③ 手机端（`mobile/src/components/RaceStatusPill.tsx` + 独立小模块 `mobile/src/store/raceRailDismiss.ts`）** —— 新增 `resolveVisibleMobileRace` / `useVisibleMobileRace`（同一签名判定）；行条本体包进 `SwipeRail`（左滑露出「隐藏」胶囊 / 贯穿长滑直接隐藏），落库前**复核签名**：离场动画窗口（210ms）内赛马有进展则**不落库、不弹「已隐藏」Toast**（不谎报），签名未变才落库；Toast 带「撤销」按钮，撤销即删键、行条立刻回来；`SessionPage` 的 `railSlots` 空壳守卫与分割线改用 `useVisibleMobileRace`（隐藏后行条与多余分割线一并退场）；隐藏记忆同样落在独立小模块（对 `remoteStore` **零字节增量**）。
+- **④ 移动端 Toast 版式收口（`mobile/src/App.tsx`）** —— 用户实测反馈「**这个撤销按钮不应该换行，同时要注意和左侧内容的对齐**」：长文案（如「赛马条已隐藏，有新进展时会自动出现，也可从 + 菜单进入」）与「撤销」按钮同屏时，原 `rounded-full` 药丸把按钮挤成两行竖排（「撤 / 销」）。收口：Toast 卡片改 `rounded-[20px]` + `py-2 pl-4 pr-2/pr-4`（有/无按钮两态对称留白），文案列 `min-w-0 text-left` 吸收折行，撤销按钮 `inline-flex h-6 shrink-0 items-center justify-center whitespace-nowrap` —— **绝不换行、绝不压缩**，并与左侧文案 `items-center` 垂直居中对齐。
+- **⑤ 关键文件**：`src/shared/dismissedRails.ts`、`src/renderer/src/store/raceRailDismiss.ts`、`src/renderer/src/components/race/RaceStatusPill.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/i18n/domains/race.ts`、`mobile/src/store/raceRailDismiss.ts`、`mobile/src/components/RaceStatusPill.tsx`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/App.tsx`、`mobile/src/i18n/{types,zh,en}.ts`、`docs/agents/ui.md`（契约 567）。
+- **⑥ 验证** —— 定向 `npx vitest run` **16 文件 / 159 例全绿**（新增 `src/shared/dismissedRails.test.ts` 共享签名层用例、桌面 `RaceStatusPill.render.test.tsx`「隐藏后 TopRails 彻底消失（无空壳边框）」与「隐藏后同快照保持隐藏 / 阶段推进 / errors 到来 / 新赛马开跑时自动重现」用例、手机 `RaceStatusPill.render.test.tsx`「进行中左滑可隐藏 / 撤销复活 / 210ms 窗口内不落库」三例、手机 `RaceStatusPill.test.ts` `resolveVisibleMobileRace` 用例、新增 `mobile/src/App.toast.test.tsx` Toast 版式用例；另含 `rails.conformance` / `i18nParity` / `RailAlignment` / `Composer.barAdaptive` / `PlanWidget.rail` / `WorkflowRail` / `WorkflowRailPill` / `HomePage.raceStrip` / `SessionPage.sessionRefine` 等同族回归）；`npm run typecheck` 四配置通过；`npm run lint` 通过（基线内无新增违规）；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard`（对 `chatStore` / `remoteStore` **零新增债务**，两条棘轮违例与 HEAD 一致）/ `agents-md check` / `contract-verify` 全部通过；按契约 417 **未跑全量**。**待用户实测**：桌面端悬停赛马条点右侧隐藏钮 → 行条消失且不留空壳边框；手机端左滑赛马条点「隐藏」→ Toast 弹「赛马条已隐藏，有新进展时会自动出现，也可从 + 菜单进入」，「撤销」**单行不折行**且与左侧文案垂直居中；隐藏期间仍能从桌面工具栏 / 手机 `+` 菜单进入赛马；赛马推进后行条自动重现。
+
+**行为口诀**：**「行条能藏不挡输入，签名一变就回来；撤销单行不折行，加号菜单照样进」**。
+
+
 > [← 返回总览](../index.md)

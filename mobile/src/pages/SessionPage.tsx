@@ -78,7 +78,7 @@ import { ExportSheet } from '../components/ExportSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
 import { LiveScreenPill } from '../components/LiveScreenPill';
 import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
-import MobileRaceStatusPill, { activeMobileRace } from '../components/RaceStatusPill';
+import MobileRaceStatusPill, { useVisibleMobileRace } from '../components/RaceStatusPill';
 import WorkflowRailPill from '../components/WorkflowRailPill';
 import BackgroundRailPill, {
   BACKGROUND_RAIL_TERMINAL_GRACE_MS,
@@ -503,7 +503,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const setRuntime = useRemoteStore((s) => s.setRuntime);
   const queue = useRemoteStore((s) => s.queues[sessionId]);
   const consumedQueuedList = useRemoteStore((s) => s.consumedQueued[sessionId]);
-  const activeRace = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
+  // 赛马行条可见性（含「手动隐藏」记忆）：隐藏后行条与空壳分割线一并退场。
+  const activeRace = useVisibleMobileRace(sessionId);
   const hasRace = activeRace != null;
   // 画面观测：能力投影（settings.screencast）决定入口显隐；acting 投影经 useLinger
   // 驻留驱动 Pill（瞬逝 acting 直挂会一闪而过来不及点）。
