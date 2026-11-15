@@ -11,6 +11,7 @@ import { useRaceStore } from './raceStore';
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
 import { showCompactSessionError, showToast } from './toastStore';
 import { runContinueTurn } from './continueTurnAction';
+import { clearXAgentAskReturn, initXAgentSubscriptions } from './xagentStore';
 // 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
 // useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
@@ -1947,6 +1948,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (settings.computerUse) {
       void window.cyberslots.computerGetState().then((state) => set({ computer: state })).catch(() => undefined);
     }
+    initXAgentSubscriptions(get, useChatStore.subscribe);
     // 内置浏览器：视图状态分桶推送 + 批注提交 + view 内白名单快捷键。
     webEventUnsubscribe?.();
     webEventUnsubscribe = window.cyberslots.onWebEvent((state) => {
@@ -3584,6 +3586,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 在途标记：引擎启动中也允许发送（主进程 prompt 会等启动完再投递），
     // 期间后续消息据此走排队，避免并发 prompt 打架。
     set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
+    clearXAgentAskReturn(sessionId);
     // First user message becomes the session title.
     const session = get().sessions.find((s) => s.id === sessionId);
     // 分支（fork / 切引擎）不自动命名：分支标题继承自源会话，首条消息只属于
@@ -4631,6 +4634,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     for (const t of get().terminals[id] ?? []) void window.cyberslots.terminalDispose(t.id);
     for (const a of get().draftAttachments?.[id] ?? []) if (a.preview) URL.revokeObjectURL(a.preview);
     useRaceStore.getState().setRaceView(id, undefined);
+    clearXAgentAskReturn(id);
     set((s) => ({
       sessions: s.sessions.filter((m) => m.id !== id),
       activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,

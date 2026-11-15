@@ -54,6 +54,7 @@ import { useRaceStore } from '../store/raceStore';
 import { useT, useLang, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useComposerDraft } from '../hooks/useComposerDraft';
+import { useXAgentComposerPresence } from '../hooks/useXAgentComposerPresence';
 import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useComposerExpand';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -352,6 +353,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 中止钮 —— 鼠标原地左键即停、草稿原样保留；指针移开 / 回合收尾 / 草稿清空 /
   // 切会话自动翻回。空输入时本就显示停止钮，无需翻面（canFlipStop 依赖 busy）。
   const hasDraft = !!text.trim() || attachments.length > 0 || selections.length > 0;
+  useXAgentComposerPresence(sessionId, text, hasDraft, archived);
   const canFlipStop = busy && hasDraft;
   const [stopFlip, setStopFlip] = useState(false);
   // 翻回（unflip）时给时钟钮一次入场动画：只在「曾翻面」的路径点亮，正常挂载不播。

@@ -406,6 +406,10 @@ export const zh = {
   bgRailHide: "隐藏后台任务",
   bgRailDismissHint: "隐藏这条后台任务栏（任务有变化后自动恢复）",
   bgRailRunning: "运行中",
+  xagentAskReturnReady: "子代理已完成（{n}），等待回传结果",
+  xagentAskReturnBtn: "回传结果 ({n})",
+  xagentAskReturnFailed: "回传子代理结果失败，请稍后重试",
+  xagentCancelTask: "中止子代理任务",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -811,4 +815,8 @@ export const en: Record<keyof typeof zh, string> = {
   bgRailHide: "Hide background tasks",
   bgRailDismissHint: "Hide this background task bar (reappears when tasks change)",
   bgRailRunning: "Running",
+  xagentAskReturnReady: "{n} subagent task(s) finished — ready to send back",
+  xagentAskReturnBtn: "Send results ({n})",
+  xagentAskReturnFailed: "Failed to send subagent results back — please retry",
+  xagentCancelTask: "Stop subagent task",
 };

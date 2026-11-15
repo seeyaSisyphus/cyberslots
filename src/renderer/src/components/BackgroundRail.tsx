@@ -11,9 +11,9 @@
  * 按任务结构签名比对 —— 任务集合/状态真变化即自动重现。
  */
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, Bot, Radar, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, Radar, Square, TerminalSquare } from 'lucide-react';
 
-import { fmtDurationShort } from '@shared/format';
+import { fmtCost, fmtDurationShort, fmtTokens } from '@shared/format';
 import {
   backgroundTaskSignature,
   isTerminalBackgroundTaskStatus,
@@ -24,9 +24,19 @@ import {
 import { deriveBackgroundTasks, isGenericBackgroundTask } from '@shared/backgroundRailState';
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
+import { useXAgentStore } from '../store/xagentStore';
 import { useT } from '../i18n';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
+import {
+  RailHeaderRow,
+  RailHint,
+  RailLeadIcon,
+  RailMetrics,
+  RailRow,
+  RailTrail,
+  RailTrailingAction,
+} from './railRow';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
 const EMPTY_TASKS: BackgroundTaskView[] = [];
@@ -38,6 +48,8 @@ export interface BackgroundRailData {
   /** 计数兜底的在途数（alive 存活 + pending 待接续）：引擎只上报计数、无任务级
    *  明细时，rail 仍须可见 —— 输入框 placeholder 已按同一计数提示「后台任务运行中」。 */
   counts?: { alive: number; pending: number };
+  /** `ask` 模式已就绪待手动回传的子代理结果数（host-owned）。 */
+  askReturnCount?: number;
 }
 
 /** 在途任务每秒重算耗时；无任务时不挂定时器。激活瞬间先对一次表（长时间隐藏
@@ -70,8 +82,9 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
   // 是否挂每秒时钟：隐藏/无任务期间必须停表，否则 Composer 会空转重渲染。
   const [ticking, setTicking] = useState(false);
   const now = useNow(ticking);
+  const askReturn = useXAgentStore((s) => s.askReturn[sessionId]);
 
-  const data = useMemo<BackgroundRailData | null>(() => {
+  const baseData = useMemo<BackgroundRailData | null>(() => {
     // `now` 只作「每秒重算」的触发器；取时一律用渲染时的墙钟 —— 起表首帧的
     // `now` 还是上次激活时的旧值（可能早于任务 createdAt），直接用会闪一帧负耗时。
     const at = Date.now();
@@ -108,6 +121,24 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     if (derived.length === 0) return countsOnly();
     return { tasks: derived, signature: backgroundTaskSignature(derived), source: 'derived' };
   }, [snapshot, messages, bgPending, now, engine]);
+
+  const data = useMemo<BackgroundRailData | null>(() => {
+    if (!askReturn || askReturn.length === 0) return baseData;
+    const askSuffix = `|ask:${askReturn.map((t) => t.taskId).join(',')}`;
+    if (!baseData) {
+      return {
+        tasks: [],
+        signature: `xagent${askSuffix}`,
+        source: 'native',
+        askReturnCount: askReturn.length,
+      };
+    }
+    return {
+      ...baseData,
+      signature: `${baseData.signature}${askSuffix}`,
+      askReturnCount: askReturn.length,
+    };
+  }, [baseData, askReturn]);
 
   const visible = data !== null && dismissed !== data.signature;
   useEffect(() => {
@@ -155,6 +186,16 @@ function kindLabel(kind: BackgroundTaskKind, t: ReturnType<typeof useT>): string
   }
 }
 
+function formatTaskDetailMeta(detail: BackgroundTaskView['detail'], currency: 'usd' | 'cny'): string | null {
+  if (!detail) return null;
+  const parts: string[] = [];
+  if (detail.agentType) parts.push(detail.agentType);
+  if (detail.model) parts.push(detail.model);
+  if (detail.tokens !== undefined) parts.push(`${fmtTokens(detail.tokens)} tok`);
+  if (detail.cost !== undefined) parts.push(fmtCost(detail.cost, currency));
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 export function BackgroundRail({
   sessionId,
   data,
@@ -164,6 +205,8 @@ export function BackgroundRail({
 }): JSX.Element | null {
   const t = useT();
   const dismissBackgroundRail = useChatStore((s) => s.dismissBackgroundRail);
+  const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
+  const isDispatching = useXAgentStore((s) => Boolean(s.dispatching[sessionId]));
   const [open, setOpen] = useState(false);
   const [detailId, setDetailId] = useState<string | null>(null);
 
@@ -174,8 +217,11 @@ export function BackgroundRail({
   // 行条仍要出现（与输入框 placeholder 同源），但不可展开（没有内容可展开）。
   const countsTotal = data.counts ? data.counts.alive + data.counts.pending : 0;
   const countsOnly = data.tasks.length === 0 && countsTotal > 0;
-  if (!current && !countsOnly) return null;
+  const askReturnCount = data.askReturnCount ?? 0;
+  const hasAskReturn = askReturnCount > 0;
+  if (!current && !countsOnly && !hasAskReturn) return null;
 
+  const expandable = data.tasks.length > 0;
   const runningCount = countsOnly ? countsTotal : activeTasks.length;
   const at = Date.now();
   const currentElapsed = current ? elapsedOf(current, at) : undefined;
@@ -204,13 +250,42 @@ export function BackgroundRail({
             </span>
           ) : undefined
         }
-        summary={countsOnly ? t('bgRailRunning') : current?.title}
-        onClick={countsOnly ? undefined : () => setOpen((v) => !v)}
-        expanded={countsOnly ? undefined : open}
-        ariaLabel={countsOnly ? undefined : open ? t('bgRailCollapse') : t('bgRailExpand')}
-        trail={countsOnly ? 'none' : 'chevron'}
+        summary={
+          countsOnly
+            ? t('bgRailRunning')
+            : !current && hasAskReturn
+              ? t('xagentAskReturnReady', { n: askReturnCount })
+              : current?.title
+        }
+        actions={
+          hasAskReturn ? (
+            <button
+              type="button"
+              data-xagent-return-btn
+              disabled={isDispatching}
+              onClick={(e) => {
+                e.stopPropagation();
+                void useXAgentStore
+                  .getState()
+                  .dispatchReturn(sessionId)
+                  .then((res) => {
+                    if (!res.dispatched && res.reason !== 'no_pending' && res.reason !== 'in_flight') {
+                      showToast({ message: t('xagentAskReturnFailed'), kind: 'error' });
+                    }
+                  });
+              }}
+              className="inline-flex h-5 shrink-0 items-center rounded bg-accent/15 px-1.5 text-[11px] font-medium leading-none text-accent transition hover:bg-accent/25 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {t('xagentAskReturnBtn', { n: askReturnCount })}
+            </button>
+          ) : undefined
+        }
+        onClick={!expandable ? undefined : () => setOpen((v) => !v)}
+        expanded={!expandable ? undefined : open}
+        ariaLabel={!expandable ? undefined : open ? t('bgRailCollapse') : t('bgRailExpand')}
+        trail={!expandable ? 'none' : 'chevron'}
         metrics={
-          !countsOnly && (current?.eventCount != null || currentElapsed != null) ? (
+          expandable && (current?.eventCount != null || currentElapsed != null) ? (
             <>
               {current?.eventCount != null && <span>{t('bgRailEvents', { n: current.eventCount })}</span>}
               {currentElapsed != null && <span>{fmtDurationShort(currentElapsed)}</span>}
@@ -220,43 +295,64 @@ export function BackgroundRail({
         dismiss={{ label: t('bgRailDismissHint'), onClick: () => dismissBackgroundRail(sessionId, data.signature) }}
       />
 
-      <CollapsibleGroup expanded={open}>
+      <CollapsibleGroup expanded={expandable && open}>
         <div className="pb-1.5">
           {data.tasks.map((task) => {
             const messageId = task.link?.messageId;
             const detailOpen = detailId === task.id;
+            const detailMeta = formatTaskDetailMeta(task.detail, currency);
             const hasDetail =
-              task.progressText != null || task.lastEvent != null || task.exitCode != null;
+              detailMeta != null ||
+              task.progressText != null ||
+              task.lastEvent != null ||
+              task.exitCode != null ||
+              task.error != null;
+            const canCancelXAgent =
+              task.owner === 'host' && task.cancellable === true && task.id.startsWith('xagent:');
             return (
               <div key={task.id}>
-                <RailRow
-                  as="button"
-                  onClick={() => {
-                    if (messageId) {
-                      locate(messageId);
-                      return;
-                    }
-                    setDetailId((prev) => (prev === task.id ? null : task.id));
-                  }}
-                >
-                  <RailLeadIcon tone="text-accent/80">{kindIcon(task.kind)}</RailLeadIcon>
-                  <span className="shrink-0 rounded border border-line bg-bg-panel px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-soft">
-                    {kindLabel(task.kind, t)}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px] text-ink">{task.title}</span>
-                  <RailMetrics>
-                    {task.eventCount != null && <span>{t('bgRailEvents', { n: task.eventCount })}</span>}
-                    {elapsedOf(task, at) != null && <span>{fmtDurationShort(elapsedOf(task, at)!)}</span>}
-                  </RailMetrics>
-                  <RailTrail />
-                </RailRow>
+                <div className="group/task relative">
+                  <RailRow
+                    as="button"
+                    onClick={() => {
+                      if (messageId) {
+                        locate(messageId);
+                        return;
+                      }
+                      setDetailId((prev) => (prev === task.id ? null : task.id));
+                    }}
+                  >
+                    <RailLeadIcon tone="text-accent/80">{kindIcon(task.kind)}</RailLeadIcon>
+                    <span className="shrink-0 rounded border border-line bg-bg-panel px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-soft">
+                      {kindLabel(task.kind, t)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px] text-ink">{task.title}</span>
+                    <RailMetrics>
+                      {task.eventCount != null && <span>{t('bgRailEvents', { n: task.eventCount })}</span>}
+                      {elapsedOf(task, at) != null && <span>{fmtDurationShort(elapsedOf(task, at)!)}</span>}
+                    </RailMetrics>
+                    <RailTrail />
+                  </RailRow>
+                  {canCancelXAgent && (
+                    <RailTrailingAction
+                      label={t('xagentCancelTask')}
+                      attrs={{ 'data-xagent-cancel': task.id }}
+                      onClick={() => void useXAgentStore.getState().cancelTask(task.id.slice('xagent:'.length), sessionId)}
+                      className="hover:text-err"
+                    >
+                      <Square size={10} />
+                    </RailTrailingAction>
+                  )}
+                </div>
                 {!messageId && detailOpen && hasDetail && (
                   <RailHint className="space-y-0.5 pb-1 text-[11px] leading-[16px] text-ink-faint">
+                    {detailMeta != null && <div className="break-words text-ink-soft">{detailMeta}</div>}
                     {task.progressText != null && <div className="break-words">{task.progressText}</div>}
                     {task.lastEvent != null && (
                       <div className="break-words font-mono text-[10.5px]">{task.lastEvent}</div>
                     )}
                     {task.exitCode != null && <div>{t('bgMonitorExitCode', { code: task.exitCode })}</div>}
+                    {task.error != null && <div className="break-words text-err">{task.error}</div>}
                   </RailHint>
                 )}
               </div>
