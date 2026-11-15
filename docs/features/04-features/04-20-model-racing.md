@@ -649,4 +649,27 @@
 **行为口诀**：**「行条能藏不挡输入，签名一变就回来；撤销单行不折行，加号菜单照样进」**。
 
 
+## 赛马执行页「调整角色」与「打开执行会话」水平对齐（2026-11-15 追加，契约 573）
+
+**用户诉求**：用户附桌面端截图报「**这里调整选手和右边文字没有水平对齐**」，箭头指向执行者泳道底栏右侧的「↗ 打开执行会话 —— 右侧「变更」面板可逐文件查看 diff / 拒绝回退」。
+
+**判据：纯代码 bug（实现与既定行内混排对齐规范不符），非功能设计遗漏** —— 同一行内两段文字的基线对齐早已有既定规范（契约 390「行内等宽与无衬线混排必须基线对齐」与 `docs/agents/ui.md`「行内混排对齐规范」），本处是实现未遵守：`BuilderSection` 执行/修复环节那条横向行容器用 `items-center`（只对齐行盒、不统一基线），而链接自身还挂死了 `self-start`（把该节点顶到行首高度）。两者叠加使右侧文字整体上飘。
+
+**根因与实测**：Electron 离屏逐像素实测（真实编译样式 `out/renderer/assets/index-Be4hWyXj.css` + `Noto Sans SC`）：左侧「调整角色」按钮 `text-[11.5px]`、右侧链接 `text-[12px]`，两者 ascent/descent 比例不同 —— 修复前两段文字墨迹质心差 **Δ = -4.18px**（中位差 -4px），与用户截图观感一致；摘掉 `self-start` 并把容器改 `items-baseline` 后 **Δ = -0.18px**（残差 < 0.2px）。
+
+**落地**：
+
+- **① 横向行容器改基线对齐（`src/renderer/src/components/race/RaceView.tsx` 的 `BuilderSection`）** —— 执行/修复环节那条 `flex shrink-0 flex-wrap items-center gap-2` 改为 `items-baseline`；两段文字字号不同（11.5px / 12px）时只有基线对齐能让墨迹落同一条线。
+- **② 链接摘掉 `self-start`（同一文件）** —— `self-start` 只对「独立成行的 flex-col 直系子项」有意义（完成页里独占一行的链接按钮靠它防横向铺满整宽）；进入横向行容器必须摘掉。链接类名改为 `max-w-full shrink-0 text-left text-[12px] text-accent transition hover:underline` 并**条件挂** `self-start`（仅完成页分支），另补 `max-w-full` / `text-left` 防窄屏折行后居中。
+- **③ 完成页分支零回归** —— `done` 阶段链接仍独立成行并保留 `self-start`，视觉与行为不变。
+- **④ 回归锚点（`RaceView.tuneEntry.test.tsx`）** —— 新增「『调整角色』与『打开执行会话』水平对齐」用例组：`building` / `repairing` 两态断言两者同处一个行容器、容器含 `items-baseline`、链接不含 `self-start`；`done` 态断言链接保留 `self-start`。**可失败性自检**：临时回退 `RaceView.tsx` 后该用例按预期报红（1 failed | 14 passed），恢复后全绿。
+- **⑤ 研发规范沉淀** —— `docs/agents/ui.md` 新增契约 573「同行混排文字必须走基线对齐、严禁 `self-start` 顶格上飘契约」，并在 `scripts/contract-verify.json` 登记可执行绑定（`verify` = `RaceView.tuneEntry.test.tsx`，`owner` = `RaceView.tsx`）；`node scripts/agents-md.mjs sync` 已重生成 `docs/agents/INDEX.md`。
+- **⑥ 避坑模式登记** —— `docs/bug-patterns/index.md` 新增 `BP-UI-015`「flex 行内文字挂 `self-start` 顶格上飘，与同行按钮基线错位约 4px」（次数 2：2026-10-24 移动端等待卡同根因 + 本次）。
+- **⑦ 关键文件**：`src/renderer/src/components/race/RaceView.tsx`、`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`、`docs/agents/ui.md`（契约 573）、`docs/bug-patterns/index.md`（BP-UI-015）。
+- **⑧ 验证** —— 定向 `npx vitest run src/renderer/src/components/race/` **16 文件 / 169 例全绿**；`npx tsc --noEmit -p tsconfig.web.json` 零错误；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 全通过，改动文件 `oxlint` 0 违规；`agents-md sync` + `agents-md check` + `contract-verify` 通过（契约 573 已绑定）。`arch-budget-guard` 报的 10 条越界全部属并发会话在途改动（`remoteStore.ts` / `settings.ts` / `SessionManager.ts` / `rpcHandler.ts` / `chatStore.ts` / `types.ts`），本对话改动文件不在其列。按契约 417 **未跑全量**。
+
+**待用户实测**：桌面端赛马执行/修复环节，底栏左侧「调整角色」与右侧「↗ 打开执行会话…」应落在同一水平线上；完成页的链接仍独立左对齐、不铺满整宽。
+
+**行为口诀**：**「同行两段字，基线才是线；`self-start` 只留给独行，混排顶格必上飘」**。
+
 > [← 返回总览](../index.md)

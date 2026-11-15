@@ -56,6 +56,7 @@
 | BP-BROWSER-005 | 不可信块内页面文本只按字段净化，`</browser-recording>` 可提前闭合块 | 1 | browser | 页面可控文本统一过 `safeText()` 剥 `<`，新增字段必须走同一出口并补注入回归 | ✅ 单测锚点 | 2026-11-10 |
 | BP-UI-013 | 终端自适应尺寸忽略父容器内边距与滚动条，最右列文字被滚动条遮挡 | 1 | ui | calculateTerminalDimensions 扣除宿主 padding 与 TERMINAL_SCROLLBAR_GUTTER (14px) | ✅ 契约 547 + 单测锚点 | 2026-11-11 |
 | BP-UI-014 | CSS Grid 折叠容器默认 min-width:auto，长单行标题撑破窄侧栏致 loading 与操作外溢 | 1 | ui | .group-collapse 与 inner 显式 min-width:0，nav 补 overflow-x-hidden | ✅ 契约 548 + 单测锚点 | 2026-11-11 |
+| BP-UI-015 | flex 行内文字挂 `self-start` 顶格上飘，与同行按钮基线错位约 4px | 2 | ui | 同行不同字号文字一律 `items-baseline`；`self-start` 只留给独立成行的 flex-col 子项 | ✅ 契约 573 + 单测锚点 | 2026-11-15 |
 
 ## 归档
 

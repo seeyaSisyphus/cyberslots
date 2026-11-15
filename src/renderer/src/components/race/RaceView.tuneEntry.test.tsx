@@ -260,3 +260,31 @@ describe('RaceView · 调整角色按钮图标统一为 SlidersHorizontal', () =
     expect(icon!.getAttribute('class') ?? '').toContain('self-center');
   });
 });
+
+describe('BuilderSection · 「调整角色」与「打开执行会话」水平对齐', () => {
+  /** 「↗ 打开执行会话」链接按钮（按文案定位，避开角色卡同名入口）。 */
+  const openBuilderLink = (c: HTMLElement): HTMLButtonElement | undefined =>
+    Array.from(c.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('打开执行会话')) as
+      | HTMLButtonElement
+      | undefined;
+
+  it('building / repairing：与「调整角色」同行，容器走 items-baseline，链接不得挂 self-start', async () => {
+    for (const stage of ['building', 'repairing'] as const) {
+      const c = await mount(race({ stage, sessions: { builder: 'sess-builder' } }));
+      const tune = tuneEntries(c).find((b) => (b.textContent ?? '').includes('调整角色'));
+      const open = openBuilderLink(c);
+      expect(tune, stage).toBeDefined();
+      expect(open, stage).toBeDefined();
+      expect(open!.parentElement, `${stage}：两者必须同处一个行容器`).toBe(tune!.parentElement);
+      expect(open!.parentElement!.className, `${stage}：同行文字必须按基线对齐`).toContain('items-baseline');
+      expect(open!.className, `${stage}：self-start 会把链接顶格上飘 ~4px`).not.toContain('self-start');
+    }
+  });
+
+  it('done：独立成行挂在 flex-col 下，保留 self-start 防按钮铺满整宽', async () => {
+    const c = await mount(race({ stage: 'done', sessions: { builder: 'sess-builder' }, delivered: true }));
+    const open = openBuilderLink(c);
+    expect(open).toBeDefined();
+    expect(open!.className).toContain('self-start');
+  });
+});

@@ -1873,6 +1873,15 @@
         "mobile/src/pages/SessionPage.tsx",
         "mobile/src/components/SideChatOverlay.tsx"
       ]
+    },
+    "573": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceView.tuneEntry.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceView.tsx"
+      ]
     }
   }
 }

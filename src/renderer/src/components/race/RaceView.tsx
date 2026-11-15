@@ -1068,14 +1068,20 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       sendSteering={building && builderSessionId ? sendBuilderSteering : undefined}
     />
   );
-  const openLink = race.sessions.builder && (
+  // done 分支直接挂在 flex-col 下，需要 self-start 防止按钮横向铺满；
+  // 执行/修复分支与 TuneEntryButton 同处横向行（items-baseline），不得挂 self-start，
+  // 否则右侧文字会顶格上飘 ~4px，与「调整角色」基线错位（2026-11-15 用户报障）。
+  const doneLayout = race.stage === 'done' && !review;
+  const openLink = race.sessions.builder ? (
     <button
       onClick={() => void openBuilderSession(race.sessions.builder!)}
-      className="shrink-0 self-start text-[12px] text-accent transition hover:underline"
+      className={`max-w-full shrink-0 text-left text-[12px] text-accent transition hover:underline${
+        doneLayout ? ' self-start' : ''
+      }`}
     >
       {t('raceOpenBuilder')}
     </button>
-  );
+  ) : null;
   const laneZoom = zoomed && (
     <LaneZoom
       title={t('raceRoleBuilder')}
@@ -1119,7 +1125,9 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
           此前审计卡用 `max-h-[60vh] shrink-0` 时，1024×728 窗口下它会独占整个
           容器，泳道被压成一条标题（用户报「执行者都被压没了」）。 */}
       <div className="flex min-h-[45%] min-w-0 flex-1 flex-col">{lane}</div>
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
+      {/* 行内文字必须走 items-baseline：「调整角色」按钮（11.5px）与「打开执行会话」
+          （12px）字号不同，items-center 只对齐行盒，基线仍差 ~4px（2026-11-15 逐像素实测）。 */}
+      <div className="flex shrink-0 flex-wrap items-baseline gap-2">
         {!race.interrupted && (race.stage === 'building' || race.stage === 'repairing') && (
           <TuneEntryButton onClick={openTune} compact />
         )}
