@@ -55,9 +55,11 @@ describe('remoteRpc.fetchOlderPage —— 锚点校验', () => {
 
     expect(page).toEqual({ items: [msg('a'), msg('b')], total: 10 });
     expect(call).toHaveBeenCalledTimes(1);
+    // 有锚点时必须带 beforeId（契约：锚点分页靠 beforeId + items[count].id 双向校验 ——
+    // 只靠 offset 会在活跃回合前插时错位）。
     expect(call).toHaveBeenCalledWith(
       'session.getMessages',
-      { sessionId: 's1', offset: 2, limit: 3 },
+      { sessionId: 's1', offset: 2, limit: 3, beforeId: 'anchor' },
       30_000,
     );
   });
