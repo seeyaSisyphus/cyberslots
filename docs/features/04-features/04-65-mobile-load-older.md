@@ -45,6 +45,28 @@ while (probe && boundary && older[0] && boundary.turnId === older[0].turnId && g
 
 分页回包先过手势闸：手指在屏或离手惯性未停时，`waitForPrependIdle` 延后提交，避免主线程写 `scrollTop` 掐断原生滚动。停稳后由 `mobile/src/pages/prependAnchor.ts` 采集最多 6 个候选锚点（普通前插用内容坐标、gap 回填用视口坐标），`applyPrependCompensation` 取首个存活项同帧归位；边界回合折叠组改座导致首选锚点消失时自动顺延，不再退回单锚点或 `scrollHeight` 差猜测。程序化补偿同步滚动/触摸基线，防止紧随的 scroll 回声被误判为用户上滑。详见 §4.69「长对话按需加载边界与前插手势避让」。
 
+## 点击必达与失败退避止闪（2026-11-15，功能设计遗漏补齐 + 交互收口）
+
+**用户诉求**：「顶部那个点击或上滑加载，经常点击后出现加载中，然后又回到该按钮，并没有加载成功呢，有时候还几种状态反复快速的来回切换」。
+
+**判据与根因**：属**功能设计遗漏补齐 + 交互收口**。按需加载此前只规划了「尾窗首屏 / 暖窗封顶 / 手势期不前插 / 锚点校验」四件事，缺三段设计：
+
+1. **在途分页遇上并发尾刷如何落地** —— 提交闸用「窗口形状必须完全不变」（`total` / `start` / `gap` 三者全等）。活跃会话一次尾刷就把 `total` 顶高，在途页被判不兼容而**静默丢弃**（既不报错、也不计失败），用户看到的正是「转圈 → 回到按钮 → 内容没长」。窗口合并侧另有两处配套缺口：前插页合并不保留既有 `gap`；尾窗与旧前缀尾部相接时丢掉已拉到的连续后缀并让 `gap.end` 持续右移 —— 使补洞页长期失效、每 900ms 白重试一轮。
+2. **连续失败时的退避与止闪** —— 无失败冷却、无连败上限，顶部边缘的程序化位移修正 / 微颤会反复把按钮拉回加载态，形成高频闪切。
+3. **整页被折叠组吞没怎么办** —— 整页前插若被顶层 `Worked for` / `ActivityGroup` 吞没、顶层可见项 0 增长，用户「点了没反应」。
+
+**落地细节**：
+
+1. **并发尾刷保页（`mobile/src/pages/messageWindow.ts`）** —— 新增 `applyOlderSlice` / `canApplyOlderSlice`：提交闸从「形状全等」改为「**锚点与切片前缀对齐即可合入**」，兼容 `total` 增长、尾端新开缺口、缺口右收缩、尾窗向左扩展；内容已被 refetch 覆盖时识别为 `'satisfied'`（幂等，不重复插入）。`mergeTailWindow` / `mergeOlderWindow` 同步修好 gap 保留与尾窗对齐。抢跑重抓预算 `OLDER_RACE_MAX_RETRIES = 2`。
+2. **失败退避与止闪** —— `resetOlderFailure` / `recordOlderFailure` / `nextOlderCooldownBackoffMs` / `nextOlderWarmRetryDelayMs` / `finishOlderLoadCycle` 收口失败计数与退避（`OLDER_ERROR_DELAY_MS = 900` 起指数退避，上限 `OLDER_RETRY_MAX_BACKOFF_MS = 8_000`）；连败期滚动通道只接受**明确主动上滑**（程序化位移修正 / 微颤一律不触发），自动暖加载重试上限 `OLDER_FAIL_AUTO_MAX = 3`，超过即停手；**手动点击（`manual: true`）立即清零计数并绕过冷却**。
+3. **可见推进保证** —— `OLDER_VISIBLE_STEP_MAX = 12`：整页前插若被顶层折叠组整体吞没、顶层可见项 0 增长，则继续向前翻页直到露出新可见项或抵达起点（手动点击恒开；顶壁 `scrollTop ≤ 4` 亦开）。
+4. **按钮不再重挂重播动画（`mobile/src/pages/SessionPage.tsx`）** —— 顶部加载条去掉 `key={loadingOlder ? 'history-loading' : 'history-more'}` 动态 key（状态切换时容器卸载重挂、入场动画重播 → 高度抖动与高频闪切），改固定 `min-h-[26px]` + `leading-[16px]`，加载态只换按钮内部内容、按钮 DOM 不重挂。
+5. **侧分支同源（`mobile/src/components/SideChatOverlay.tsx`）** —— 分支对话覆盖层同样接入手动绕过 + 连败冷却 + 有限抢跑重抓 + 固定高度按钮。
+
+**验证**：新增 `mobile/src/pages/messageWindow.test.ts` 3 例（前插保留 gap / 尾窗对齐不右移 / 并发尾增长时 `applyOlderSlice` 仍合入）与 `mobile/src/pages/SessionPage.onDemandScroll.test.tsx` 2 例（活跃会话尾刷改 `total` 时点击一次成功且按钮 DOM 不反复闪烁重挂 / 顶部连败退避停手且手动点击绕过冷却）；最终定向 8 套件 / 82 例全绿（`messageWindow` 11 · `messageWindow.anchor` 6 · `SessionPage.onDemandScroll` 7 · `SessionPage.adaptivePage` 4 · `SessionPage.questionJump` 16 · `store/adaptivePage` 22 · `services/remoteRpc` 11 · `SideChatOverlay.attachments` 5）。`typecheck:mobile` / `typecheck:tests` / `typecheck:node` / `tsc -p tsconfig.web.json` 通过；`hooks-guard` / `check-reuse` / `ui-guard` 通过，改动文件 `oxlint` 0 error；`arch-budget-guard` 显示 `SessionPage.tsx` 体量收敛至基线以下。按契约 417 **未跑全量**。**待用户实测**：超过 200 条消息且仍在产生新消息的会话，上滑或点击顶部「加载更早消息」应真实插入更早消息、按钮不直接跳回原状；弱网下连点不应高频闪切，网络恢复后再次点击应立即重新加载。
+
+**行为口诀**：**「尾刷并发不丢页，折叠吞页继续翻；连败退避不再闪，手点立即绕过算」**。
+
 ## 配套性能改动
 
 配合服务端 `getMessages` clamp 100 → 500（见 §4.59），手机端初始拉取也可一次到 400 条——大多数会话初次即拉全，无需翻页。

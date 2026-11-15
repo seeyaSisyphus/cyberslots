@@ -9,13 +9,21 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronRight, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
+import { Check, ChevronRight, Folder, Layers, MessageSquare, Minus, Search, X } from 'lucide-react';
 
 import { rangeMinTs, type TimeRange } from '@shared/dates';
-import { baseName, timeAgo } from '@shared/format';
-import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, computeMobileRailProps } from '../sessionTree';
+import { timeAgo } from '@shared/format';
+import {
+  CompactBranchRail,
+  CompactParentDownLine,
+  arrangeSessions,
+  computeMobileRailProps,
+  filterCollapsedBranches,
+  mergeSessionUniverse,
+} from '../sessionTree';
+import { groupSessionsByProject, type ProjectGroup } from '../../pages/projectGroups';
 
-import type { SessionSummary } from '../../rpc/protocol';
+import type { RemoteWorkspaceEntry, SessionSummary } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
 import { useI18nStore, useT } from '../../i18n';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
@@ -25,73 +33,12 @@ import { EngineIcon } from '../EngineIcon';
 import { Segmented } from '../Segmented';
 
 type TimeField = 'created' | 'updated';
+const EMPTY_WORKSPACES: RemoteWorkspaceEntry[] = [];
 // TimeRange 与 rangeMinTs 已下沉 @shared/dates（与桌面端 SessionPickerModal 同一口径）。
 
 /** 所选字段的时间戳：createdAt 为可选投影，旧桌面不下发时回退 updatedAt（规则 75）。 */
 function tsOf(m: SessionSummary, field: TimeField): number {
   return field === 'created' ? (m.createdAt ?? m.updatedAt) : m.updatedAt;
-}
-
-interface SessionGroup {
-  key: string;
-  label: string;
-  isChat: boolean;
-  sessions: SessionSummary[];
-}
-
-/** 移动端会话选择器单行导轨组件（1.5px 极简半透明圆角引线，与父级 Checkbox 中心绝对同轴贯通） */
-function PickerBranchRail({
-  depth,
-  isLastChild,
-  hasAncestorSibling = false,
-}: {
-  depth: number;
-  isLastChild: boolean;
-  hasAncestorSibling?: boolean;
-}): JSX.Element {
-  const isDepth2 = depth >= 2;
-  // depth=1 导轨干线钉在 left: 24px（对齐上一级 depth=0 Checkbox 中心 24px）；
-  // depth=2 钉在 left: 44px（对齐上一级 depth=1 Checkbox 中心 44px）
-  const trunkLeft = isDepth2 ? 44 : 24;
-  const lineColor = 'color-mix(in srgb, var(--ink) 12%, transparent)';
-  return (
-    <div
-      className="pointer-events-none absolute -top-0.5 bottom-0 left-0 overflow-visible"
-      aria-hidden="true"
-    >
-      {/* 祖先层级穿透线：当 depth >= 2 且一级兄弟分支在后续仍有存活，在 left: 24px 处整行贯穿 */}
-      {isDepth2 && hasAncestorSibling && (
-        <span
-          className="absolute bottom-0 top-0 w-[1.5px]"
-          style={{ left: 24, background: lineColor }}
-        />
-      )}
-      {/* 顶部进线：自上一行底边无缝垂下至拐角弧线顶端 */}
-      <span
-        className="absolute top-0 w-[1.5px]"
-        style={{ left: trunkLeft, height: 'calc(50% - 7px)', background: lineColor }}
-      />
-      {/* 拐角横向弧线：高 8px 底边锁定在 50% 轴线，以 8px 饱满圆角平滑拐向右侧 12px 严密贴合 Checkbox 方块左边框 */}
-      <span
-        className="absolute rounded-bl-[8px]"
-        style={{
-          left: trunkLeft,
-          top: 'calc(50% - 8px)',
-          width: 12,
-          height: 8,
-          borderLeft: `1.5px solid ${lineColor}`,
-          borderBottom: `1.5px solid ${lineColor}`,
-        }}
-      />
-      {/* 若非末尾兄弟，主干轴自 50% 拐弯处向下贯通至本行底部（bottom: 0），末尾兄弟绝无任何多余下延线 */}
-      {!isLastChild && (
-        <span
-          className="absolute bottom-0 w-[1.5px]"
-          style={{ left: trunkLeft, top: '50%', background: lineColor }}
-        />
-      )}
-    </div>
-  );
 }
 
 export function SessionPickerSheet({
@@ -110,6 +57,8 @@ export function SessionPickerSheet({
   const t = useT();
   const sessions = useRemoteStore((s) => s.sessions);
   const archivedSessions = useRemoteStore((s) => s.archivedSessions);
+  const rawWorkspaces = useRemoteStore((s) => s.settings?.workspaces);
+  const workspaces = Array.isArray(rawWorkspaces) ? rawWorkspaces : EMPTY_WORKSPACES;
   // 树形宇宙含归档成员：父级归档后子会话仍沿 parentId 链挂靠最近存活祖先。
   const treeUniverse = useMemo(
     () => mergeSessionUniverse(sessions, archivedSessions),
@@ -134,9 +83,9 @@ export function SessionPickerSheet({
 
   useBackIntercept(open, onClose, { modal: 'cron-session-picker' });
 
-  // 按项目/聊天分组（与首页 groupSessions 同口径：worktree 归源项目组，纯聊天归「聊天」组）；
-  // 搜索 + 时间筛选叠加后按所选字段倒序，组序由首次出现顺序（组内最近活跃）自然决定。
-  const groups = useMemo<SessionGroup[]>(() => {
+  // 按命名工作区/项目/聊天分组（与首页 groupSessionsByProject 同口径）；
+  // 搜索 + 时间筛选叠加后按所选字段倒序，组序由首次出现顺序自然决定。
+  const groups = useMemo<ProjectGroup<SessionSummary>[]>(() => {
     const q = query.trim().toLowerCase();
     const minTs = rangeMinTs(timeRange);
     const sorted = sessions
@@ -144,20 +93,8 @@ export function SessionPickerSheet({
       .filter((m) => tsOf(m, timeField) >= minTs)
       .slice()
       .sort((a, b) => tsOf(b, timeField) - tsOf(a, timeField));
-    const map = new Map<string, SessionSummary[]>();
-    for (const m of sorted) {
-      const key = m.chatMode === 'work' && (m.worktreeSource ?? m.cwd) ? (m.worktreeSource ?? m.cwd)! : '';
-      const list = map.get(key);
-      if (list) list.push(m);
-      else map.set(key, [m]);
-    }
-    return [...map.entries()].map(([key, list]) => ({
-      key,
-      label: key ? baseName(key) : t('cronPickerChats'),
-      isChat: !key,
-      sessions: list,
-    }));
-  }, [sessions, query, timeField, timeRange, t]);
+    return groupSessionsByProject(sorted, workspaces, t('cronPickerChats'));
+  }, [sessions, workspaces, query, timeField, timeRange, t]);
 
   const preselected = new Set(selectedIds);
   const added = [...checked].filter((id) => !preselected.has(id));
@@ -317,10 +254,12 @@ export function SessionPickerSheet({
                     )}
                   </span>
                   <span className="flex h-4 w-4 shrink-0 items-center justify-center self-center">
-                    {g.isChat ? (
-                      <MessageSquare size={13} className="text-ink-soft" />
-                    ) : (
+                    {g.kind === 'workspace' ? (
+                      <Layers size={13} style={{ color: 'var(--accent)' }} />
+                    ) : g.kind === 'project' ? (
                       <Folder size={13} style={{ color: 'var(--accent)' }} />
+                    ) : (
+                      <MessageSquare size={13} className="text-ink-soft" />
                     )}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[12px] font-semibold tracking-tight" style={{ color: 'var(--ink)' }}>
@@ -343,7 +282,6 @@ export function SessionPickerSheet({
                     const arranged = arrangeSessions(g.sessions, treeUniverse);
                     const visibleRows = filterCollapsedBranches(arranged, collapsedBranchIds);
                     const railProps = computeMobileRailProps(visibleRows);
-                    const lineColor = 'color-mix(in srgb, var(--ink) 12%, transparent)';
                     return visibleRows.map((row, idx) => {
                       const m = row.session;
                       const on = checked.has(m.id);
@@ -358,9 +296,9 @@ export function SessionPickerSheet({
                             paddingLeft: row.depth === 1 ? '28px' : row.depth >= 2 ? '48px' : '8px',
                           }}
                         >
-                          {/* 分支导轨引线 */}
+                          {/* 复用 sessionTree CompactBranchRail 分支导轨引线 */}
                           {row.isBranch && (
-                            <PickerBranchRail
+                            <CompactBranchRail
                               depth={row.depth}
                               isLastChild={railProps[idx]?.isLastChild ?? row.isLastChild}
                               hasAncestorSibling={railProps[idx]?.hasAncestorSibling ?? false}
@@ -369,14 +307,9 @@ export function SessionPickerSheet({
 
                           {/* 父节点有展开的子分支时，从 Checkbox 底边向下引出垂直垂线贯通接续下一行 */}
                           {row.hasChildren && !row.childrenCollapsed && (
-                            <span
-                              className="pointer-events-none absolute w-[1.5px]"
-                              style={{
-                                left: row.depth === 0 ? 24 : 44,
-                                top: 'calc(50% + 8px)',
-                                bottom: 0,
-                                background: lineColor,
-                              }}
+                            <CompactParentDownLine
+                              left={row.depth === 0 ? 24 : 44}
+                              top="calc(50% + 8px)"
                             />
                           )}
 

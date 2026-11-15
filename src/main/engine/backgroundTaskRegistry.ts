@@ -22,6 +22,21 @@ import {
   type BackgroundTaskStatus,
   type BackgroundTaskView,
 } from '@shared/backgroundTask';
+import type { EngineEvent } from '@shared/types';
+
+export type BackgroundTaskEngineEvent = Extract<
+  EngineEvent,
+  { type: 'background.task.upsert' | 'background.task.settled' | 'background.task.lost' | 'background.task.reset' }
+>;
+
+export function isBackgroundTaskEvent(event: EngineEvent): event is BackgroundTaskEngineEvent {
+  return (
+    event.type === 'background.task.upsert' ||
+    event.type === 'background.task.settled' ||
+    event.type === 'background.task.lost' ||
+    event.type === 'background.task.reset'
+  );
+}
 
 /** 纯进度帧的合并窗口（ms）。 */
 export const BACKGROUND_TASK_PROGRESS_EMIT_MS = 200;
@@ -131,13 +146,13 @@ export class BackgroundTaskRegistry {
     this.emitNow();
   }
 
-  /** 引擎连接丢失：全部活跃任务标 lost（终态任务保持原状）。 */
+  /** 引擎连接丢失：全部引擎侧活跃任务标 lost（终态与 host 归属任务保持原状）。 */
   markLost(reason?: string): void {
     if (this.disposed) return;
     const at = this.now();
     let changed = false;
     for (const task of this.tasks.values()) {
-      if (!isActiveBackgroundTask(task)) continue;
+      if (!isActiveBackgroundTask(task) || task.owner === 'host') continue;
       task.status = 'lost';
       task.endedAt = at;
       task.updatedAt = at;
@@ -150,13 +165,50 @@ export class BackgroundTaskRegistry {
     this.emitNow();
   }
 
-  /** 清空台账（会话重置 / 引擎重启）。 */
-  reset(): void {
+  /** 是否存在由宿主（main 进程，如跨引擎子代理）持有的任务。 */
+  hasHostTasks(): boolean {
+    for (const task of this.tasks.values()) {
+      if (task.owner === 'host') return true;
+    }
+    return false;
+  }
+
+  /** 清空台账（会话重置 / 引擎重启）。keepHost=true 时仅清引擎任务、保留 host 任务。 */
+  reset(opts?: { keepHost?: boolean }): void {
     if (this.disposed) return;
-    this.tasks.clear();
+    if (opts?.keepHost) {
+      let removed = false;
+      for (const [id, task] of this.tasks) {
+        if (task.owner === 'host') continue;
+        this.tasks.delete(id);
+        removed = true;
+      }
+      if (!removed) return;
+    } else {
+      this.tasks.clear();
+    }
     this.revision += 1;
     this.structuralRevision += 1;
     this.emitNow();
+  }
+
+  /** 应用一条后台任务事件到当前台账。 */
+  applyEvent(event: BackgroundTaskEngineEvent): void {
+    if (event.type === 'background.task.upsert') {
+      this.upsert(event.task);
+    } else if (event.type === 'background.task.settled') {
+      this.settle(event.taskId, {
+        status: event.status,
+        exitCode: event.exitCode,
+        error: event.error,
+        timedOut: event.timedOut,
+        endedAt: event.endedAt,
+      });
+    } else if (event.type === 'background.task.lost') {
+      this.markLost(event.reason);
+    } else {
+      this.reset({ keepHost: true });
+    }
   }
 
   /** 当前快照（深拷贝；tasks 按 startedAt 再 id 排序）。

@@ -67,7 +67,9 @@ function useTaskbarBadge(): void {
     // 宿主已归档的赛马不计入角标（与总控台/侧栏口径一致）。
     const archivedIds = new Set(sessions.filter((m) => m.archived).map((m) => m.id));
     const count =
-      sessions.filter((m) => !m.archived && !m.raceId && !m.sidechat && (m.status === 'awaiting' || m.status === 'error')).length +
+      sessions.filter(
+        (m) => !m.archived && !m.raceId && !m.sidechat && m.derivedKind !== 'xagent' && (m.status === 'awaiting' || m.status === 'error'),
+      ).length +
       Object.values(races).filter((g) => raceAwaitingDecision(g) && !raceHostArchived(g, archivedIds)).length;
     if (count === 0) {
       void window.cyberslots.badgeSet(null, '');

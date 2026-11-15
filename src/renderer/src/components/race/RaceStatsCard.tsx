@@ -9,24 +9,13 @@
  * settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
 
-import { useEffect, useState } from 'react';
-import type { RaceGroup, RaceStageStats } from '@shared/race';
+import type { RaceGroup } from '@shared/race';
+import { resolveRaceStats, stageAccumulatedMs } from '@shared/race';
 import { raceStageKey, useT } from '../../i18n';
-import { RACE_WORK_STAGES } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { fmtCost, fmtDurationPadded, fmtTokens } from '@shared/format';
-
-function useNow(active: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [active]);
-  return now;
-}
+import { useRaceNow } from './StageElapsed';
 
 
 export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Element | null {
@@ -37,39 +26,31 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
   // 走针只在「本阶段有 AI 在跑」时启动：stageAt 由主进程按角色回合运行窗
   // 维护（等用户决策/批注/审核期间为空 → 停表，与 stats 用时同口径）。
   const ticking = race.stage !== 'done' && !race.interrupted && race.stageAt != null;
-  const now = useNow(ticking);
-  const stats = race.stats;
-  if (!stats) return null;
-  const rows = RACE_WORK_STAGES.flatMap((stage) => {
-    const s = stats[stage];
-    return s ? [[stage, s] as const] : [];
-  });
-  if (rows.length === 0) return null;
-  const liveStage = race.stage !== 'done' ? race.stage : null;
-  const liveElapsed = liveStage && race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
-
-  const total = rows.reduce<RaceStageStats>(
-    (acc, [stage, s]) => {
-      const isCur = stage === liveStage;
-      const stageDuration = isCur ? s.durationMs + liveElapsed : s.durationMs;
-      return {
-        durationMs: acc.durationMs + stageDuration,
-        inputTokens: acc.inputTokens + s.inputTokens,
-        outputTokens: acc.outputTokens + s.outputTokens,
-        cachedTokens: (acc.cachedTokens ?? 0) + (s.cachedTokens ?? 0),
-        costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
-      };
-    },
-    { durationMs: 0, inputTokens: 0, outputTokens: 0 },
-  );
+  const now = useRaceNow(ticking);
+  const currentStageElapsedMs =
+    race.stage !== 'done'
+      ? stageAccumulatedMs(race.stats, race.stage) +
+        (race.stageAt != null ? Math.max(0, now - race.stageAt) : 0)
+      : 0;
+  const resolved = resolveRaceStats(race, currentStageElapsedMs);
+  if (!resolved) return null;
+  const { rows, total, liveStage } = resolved;
+  const anySettled = rows.some((r) => r.settled);
 
   return (
     <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4">
       <div className="mb-2 flex items-baseline gap-3 text-[13px] font-semibold text-ink">
         {t('raceStatsTitle')}
         <span className="font-mono text-[11px] font-normal text-ink-soft">
-          {t('raceStatsTotalTime')} {fmtDurationPadded(total.durationMs)} · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
-          （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')} {fmtCost(total.costUsd ?? 0, currency, cnyRate)}
+          {t('raceStatsTotalTime')} {fmtDurationPadded(total.durationMs)}
+          {anySettled && (
+            <>
+              {' '}
+              · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
+              （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')}{' '}
+              {fmtCost(total.costUsd ?? 0, currency, cnyRate)}
+            </>
+          )}
         </span>
       </div>
       <table className="w-full text-[11.5px]">
@@ -86,7 +67,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
           </tr>
         </thead>
         <tbody className="font-mono text-ink-soft">
-          {rows.map(([stage, s]) => (
+          {rows.map(({ stage, stats: s, settled, durationMs }) => (
             <tr key={stage} className="border-t border-line/60">
               <td className="py-1 font-sans text-ink">{t(raceStageKey(stage, hasRacerC))}</td>
               <td className="py-1 text-right">
@@ -96,23 +77,23 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
                     {/* 无 AI 在跑（等人工/故障待处理）时显示「已暂停」而不是
                         「进行中」—— 停表却报运行中会让人以为 AI 还在干活。 */}
                     <span>
-                      {liveElapsed > 0
-                        ? fmtDurationPadded(s.durationMs + liveElapsed)
-                        : ticking
-                          ? t('raceLaneRunning')
-                          : t('raceStatsPaused')}
+                      {!ticking
+                        ? t('raceStatsPaused')
+                        : durationMs > 0
+                          ? fmtDurationPadded(durationMs)
+                          : t('raceLaneRunning')}
                     </span>
                   </span>
                 ) : (
-                  fmtDurationPadded(s.durationMs)
+                  fmtDurationPadded(durationMs)
                 )}
               </td>
-              <td className="py-1 text-right">{fmtTokens(s.inputTokens + s.outputTokens)}</td>
-              <td className="py-1 text-right">{fmtTokens(s.inputTokens)}</td>
-              <td className="py-1 text-right">{fmtTokens(s.cachedTokens ?? 0)}</td>
-              <td className="py-1 text-right">{fmtTokens(s.inputTokens - (s.cachedTokens ?? 0))}</td>
-              <td className="py-1 text-right">{fmtTokens(s.outputTokens)}</td>
-              <td className="py-1 text-right tabular-nums">{fmtCost(s.costUsd ?? 0, currency, cnyRate)}</td>
+              <td className="py-1 text-right">{settled ? fmtTokens(s.inputTokens + s.outputTokens) : '—'}</td>
+              <td className="py-1 text-right">{settled ? fmtTokens(s.inputTokens) : '—'}</td>
+              <td className="py-1 text-right">{settled ? fmtTokens(s.cachedTokens ?? 0) : '—'}</td>
+              <td className="py-1 text-right">{settled ? fmtTokens(s.inputTokens - (s.cachedTokens ?? 0)) : '—'}</td>
+              <td className="py-1 text-right">{settled ? fmtTokens(s.outputTokens) : '—'}</td>
+              <td className="py-1 text-right tabular-nums">{settled ? fmtCost(s.costUsd ?? 0, currency, cnyRate) : '—'}</td>
             </tr>
           ))}
         </tbody>

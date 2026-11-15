@@ -23,6 +23,8 @@ interface Failure {
   quotaExhausted?: boolean;
 }
 
+export type AntigravityRecoveryOutcome = 'resumed' | 'cancelled' | 'failed';
+
 export interface AntigravityRecoveryHost {
   session(sessionId: string): { slot?: AntigravityAccountSlotId; modelId: string } | undefined;
   autoSwitchEnabled(sessionId: string): boolean;
@@ -30,6 +32,7 @@ export interface AntigravityRecoveryHost {
   findFailover(slot: AntigravityAccountSlotId, modelId: string): Promise<AntigravityFailoverResult>;
   cancelProbe(slot: AntigravityAccountSlotId): Promise<void>;
   markRestricted(slot: AntigravityAccountSlotId): void;
+  activateSlot?: (slot: AntigravityAccountSlotId) => void;
   handover(sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean): Promise<void>;
   announce(sessionId: string, text: string): Promise<void>;
   resume(sessionId: string, text: string, attachments: string[] | undefined, effort: string | undefined): Promise<void>;
@@ -41,6 +44,8 @@ export class AntigravityRecovery {
   private readonly failures = new Map<string, Failure>();
   private readonly queuedFailures = new Map<string, { failure: Failure; attempt?: Attempt }>();
   private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly inFlightOutcomes = new Map<string, Promise<AntigravityRecoveryOutcome>>();
+  private readonly handovering = new Set<string>();
   private readonly cancelled = new Set<string>();
   private disposed = false;
 
@@ -112,6 +117,18 @@ export class AntigravityRecovery {
     return this.inFlight.get(sessionId);
   }
 
+  pendingOutcome(sessionId: string): Promise<AntigravityRecoveryOutcome> | undefined {
+    return this.inFlightOutcomes.get(sessionId);
+  }
+
+  isHandovering(sessionId: string): boolean {
+    return this.handovering.has(sessionId);
+  }
+
+  activateSlot(slot: AntigravityAccountSlotId): void {
+    this.host.activateSlot?.(slot);
+  }
+
   async cancel(sessionId: string): Promise<void> {
     this.cancelled.add(sessionId);
     this.attempts.delete(sessionId);
@@ -128,9 +145,23 @@ export class AntigravityRecovery {
     const attempt = this.attempts.get(sessionId);
     const current = this.host.session(sessionId);
     if (!attempt || !current) return;
+    const restrictedFailure = failure.code === 'antigravity-account-restricted';
+    const quotaFailure = failure.quotaExhausted === true || failure.code === 'antigravity-quota-exhausted';
+    if (!restrictedFailure && (!quotaFailure || !this.canContinue(sessionId, attempt))) {
+      if (this.attempts.get(sessionId) === attempt) {
+        this.attempts.delete(sessionId);
+        this.failures.delete(sessionId);
+      }
+      return;
+    }
     const slot = current.slot ?? 1;
+    let outcome: AntigravityRecoveryOutcome = 'failed';
+    let resolveOutcome!: (value: AntigravityRecoveryOutcome) => void;
+    const outcomePromise = new Promise<AntigravityRecoveryOutcome>((resolve) => {
+      resolveOutcome = resolve;
+    });
     const task = (async () => {
-      if (failure.code === 'antigravity-account-restricted') {
+      if (restrictedFailure) {
         this.host.markRestricted(slot);
         const multiAccount = this.host.multiAccountSupported?.() ?? true;
         await this.host.announce(sessionId, multiAccount
@@ -144,10 +175,11 @@ export class AntigravityRecovery {
             ));
         return;
       }
-      if (!failure.quotaExhausted && failure.code !== 'antigravity-quota-exhausted') return;
-      if (!this.canContinue(sessionId, attempt)) return;
       const decision = await this.host.findFailover(slot, current.modelId);
-      if (!this.canContinue(sessionId, attempt)) return;
+      if (!this.canContinue(sessionId, attempt)) {
+        if (this.cancelled.has(sessionId) || this.disposed) outcome = 'cancelled';
+        return;
+      }
       if (decision.kind === 'unconfirmed') {
         await this.host.announce(sessionId, L(
           '⚠ Antigravity 未能通过当前账号的 /usage 坐实额度耗尽，未自动切号，也未重放原任务。',
@@ -170,8 +202,16 @@ export class AntigravityRecovery {
         return;
       }
       if (decision.kind !== 'switch') return;
-      await this.host.handover(sessionId, decision.slot, !attempt.toolSeen);
-      if (!this.canContinue(sessionId, attempt)) return;
+      this.handovering.add(sessionId);
+      try {
+        await this.host.handover(sessionId, decision.slot, !attempt.toolSeen);
+      } finally {
+        this.handovering.delete(sessionId);
+      }
+      if (!this.canContinue(sessionId, attempt)) {
+        if (this.cancelled.has(sessionId) || this.disposed) outcome = 'cancelled';
+        return;
+      }
       if (attempt.goalObjective && !attempt.toolSeen) {
         await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments);
       } else {
@@ -182,6 +222,7 @@ export class AntigravityRecovery {
           attempt.effort,
         );
       }
+      outcome = 'resumed';
       await this.host.announce(sessionId, L(
         `⚠ Antigravity 已坐实账号 ${slot} 的当前模型通道额度耗尽，切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
         `⚠ Antigravity confirmed quota exhaustion on account ${slot}. Switched to account ${decision.slot} and resumed in the same chat.`,
@@ -190,17 +231,23 @@ export class AntigravityRecovery {
       log.warn('engine.antigravity', 'automatic account failover failed', { sessionId, error: error instanceof Error ? error.message : String(error) });
     }).finally(() => {
       this.inFlight.delete(sessionId);
+      this.inFlightOutcomes.delete(sessionId);
+      const wasCancelled = this.cancelled.has(sessionId);
       this.cancelled.delete(sessionId);
+      if (wasCancelled || this.disposed) outcome = 'cancelled';
       const next = this.queuedFailures.get(sessionId);
       this.queuedFailures.delete(sessionId);
-      if (next && !this.disposed && this.attempts.get(sessionId) === next.attempt) {
+      if (next && !this.disposed && !wasCancelled && this.attempts.get(sessionId) === next.attempt) {
         void this.recover(sessionId, next.failure);
+        outcome = this.inFlightOutcomes.has(sessionId) ? 'resumed' : 'failed';
       } else if (this.attempts.get(sessionId) === attempt) {
         this.attempts.delete(sessionId);
         this.failures.delete(sessionId);
       }
+      resolveOutcome(outcome);
     });
     this.inFlight.set(sessionId, task);
+    this.inFlightOutcomes.set(sessionId, outcomePromise);
     await task;
   }
 

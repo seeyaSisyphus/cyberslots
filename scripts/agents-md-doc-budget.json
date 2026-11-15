@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 142024,
-      "updatedAt": "2026-11-11",
-      "reason": "G7 首个压缩样本：契约 200 正文压缩（保留全部规则，删历史叙述），字节棘轮随之下调"
+      "max": 143133,
+      "updatedAt": "2026-11-15",
+      "reason": "合并 main 引入契约 575（showStats 末尾统计行），sync 领域文档体积预算"
     }
   },
   "history": [
@@ -28,6 +28,13 @@
       "from": 142875,
       "to": 142024,
       "reason": "G7 首个压缩样本：契约 200 正文压缩（保留全部规则，删历史叙述），字节棘轮随之下调"
+    },
+    {
+      "at": "2026-11-15",
+      "file": "engine.md",
+      "from": 142024,
+      "to": 143133,
+      "reason": "合并 main 引入契约 575（showStats 末尾统计行），sync 领域文档体积预算"
     }
   ]
 }

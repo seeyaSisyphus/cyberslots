@@ -57,6 +57,8 @@ export interface BackgroundTaskView {
   link?: { toolCallId?: string; messageId?: string; toolName?: string };
   parentId?: string;
   source: 'engine' | 'derived';
+  /** 任务生命周期归属：'host' 任务（如主进程代管的跨引擎 Subagent）不受引擎进程重启/断连 reset 或 markLost 影响。 */
+  owner?: 'engine' | 'host';
   detail?: { agentType?: string; model?: string; tokens?: number; toolCount?: number; cost?: number };
 }
 

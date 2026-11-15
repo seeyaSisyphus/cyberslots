@@ -28,6 +28,8 @@
 | BP-ENG-013 | 录制器按内容嗅探决定脱敏，把审批选项令牌化，回放把伪影固化成期望 | 1 | engine | 脱敏只按帧类型/字段名/枚举白名单，禁按 title 文案分支；`snapshot.json` 记脱敏策略版本，重录后逐条人审期望 | ⚠️ 已重录纠偏，嗅探待收敛 | 2026-11-11 |
 | BP-ENG-014 | 适配器瘦身拆叶子时搬移代码改了语义（正则/清理序/发帧入口） | 4 | engine | 拆分只搬不改：正则与清理序逐字保留，工具卡走统一入口，对照基线补回归锚点 | ✅ 单测锚点 | 2026-11-13 |
 | BP-ENG-015 | 宽松正则从任意输出嗅出 task id，前台命令被误标后台并卡死 rail | 1 | engine | 回执只认输出头锚定的 `<session>/task-<id>`、仅 execute 入账；终态/取消同源清账 | ✅ 单测锚点 | 2026-11-14 |
+| BP-ENG-016 | 后台自动任务用 force 查询绕过粘性暂停，周期性弹 OAuth 并重复触发同周期动作 | 1 | engine | 后台路径只走非 force 查询；鉴权失效回报粘性暂停；同资源串行队列去重 | ✅ 单测锚点 | 2026-11-15 |
+| BP-ENG-017 | 取消终态通知未识别，后台账本永挂、等待队列不自动发出 | 1 | engine | 终态回执枚举 finished / was canceled 全变体并与发送者同源校验；取消态不期待接续回合 | ⚠️ 观察中 | 2026-11-15 |
 | BP-SHARED-001 | 按码元截断劈开 UTF-16 代理对，孤立代理项毒死 codex 整行 | 1 | shared | 走 `@shared/text` 的 `cutEnd`/`cutText`/`cutTail`；侧车成对写出 | ✅ 契约 456 | 2026-10-30 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 7 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-10 |
@@ -51,6 +53,7 @@
 | BP-UI-011 | Tailwind 非预设 z-index 类漏写方括号致规则缺失，遮罩反骑内容全屏模糊 | 1 | ui | 必须使用预设阶梯（z-10/z-20/z-30）或显式任意值 z-[N]，单测断言层叠关系 | ✅ 单测锚点 | 2026-11-05 |
 | BP-UI-012 | 悬浮浮层触发行用 mouse、浮层用 pointer，跨入后落定成「已离开」致闪关 | 2 | ui | 悬浮两侧统一 pointer 事件族；回归用例按真实派发顺序（pointer 先、mouse 后）断言 | ✅ 单测锚点 | 2026-11-10 |
 | BP-WORKTREE-001 | scoped add 把空 status 当待重试，单个失效路径拖垮整次 diff | 1 | worktree | status 空且非忽略即跳过 pathspec；真实 add 失败仍 ok=false | ✅ 单测锚点 | 2026-11-06 |
+| BP-WORKTREE-002 | 影子 git 残留 index.lock 致基线恒缺，变更清单整栏静默消失 | 1 | worktree | 锁龄超阈值即自愈重试；无 diff 数据时 E2/E3 按 tracked:false 降级展示并提示 | ✅ 契约 578 + 单测锚点 | 2026-11-15 |
 | BP-BROWSER-005 | 不可信块内页面文本只按字段净化，`</browser-recording>` 可提前闭合块 | 1 | browser | 页面可控文本统一过 `safeText()` 剥 `<`，新增字段必须走同一出口并补注入回归 | ✅ 单测锚点 | 2026-11-10 |
 | BP-UI-013 | 终端自适应尺寸忽略父容器内边距与滚动条，最右列文字被滚动条遮挡 | 1 | ui | calculateTerminalDimensions 扣除宿主 padding 与 TERMINAL_SCROLLBAR_GUTTER (14px) | ✅ 契约 547 + 单测锚点 | 2026-11-11 |
 | BP-UI-014 | CSS Grid 折叠容器默认 min-width:auto，长单行标题撑破窄侧栏致 loading 与操作外溢 | 1 | ui | .group-collapse 与 inner 显式 min-width:0，nav 补 overflow-x-hidden | ✅ 契约 548 + 单测锚点 | 2026-11-11 |

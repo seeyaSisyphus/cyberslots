@@ -45,12 +45,25 @@ function makeService(): RemoteService {
       list: () => [META],
       remoteRuntimeSnapshot: () => undefined,
       remoteBackgroundCounts: () => ({ ...counts }),
+      backgroundTasksSnapshot: () => undefined,
+      messageStampForRemote: () => '1',
+      getMessages: () => [],
+      isDispatching: () => false,
+      isUndoing: () => false,
       // buildRuntimeView 同处读取判拒投影（ShadowGitPill 数据源）；本用例不涉判拒。
       shadowRefusalFor: () => null,
       usageSnapshotFor: () => undefined,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
     cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+    xagent: {
+      listTasksForParent: () => [],
+      getParentSignal: () => ({ activeAt: 8800, active: true }),
+      dispatchPendingReturn: async () => ({ dispatched: false, count: 0 }),
+      cancelTaskFromUi: async () => false,
+      setComposerPresence: () => {},
+      onParentUserTurn: () => {},
+    },
   };
   const svc = new RemoteService(deps, () => undefined);
   (svc as unknown as { enabled: () => boolean }).enabled = () => true;
@@ -103,5 +116,51 @@ describe('RemoteService 后台任务投影', () => {
   it('会话不在（无记录）→ 缺省 0/0，客户端按缺省隐藏徽标', () => {
     const svc = makeService();
     expect(svc.buildRuntimeView(META).bg).toEqual({ alive: 0, pending: 0 });
+  });
+
+  it('background.tasks 与 markSessionUpdated 均标记 session.updated，session.digests 投影 bgActive 与 xagentAt', async () => {
+    const svc = makeService();
+    svc.ingestEngineEvents([
+      env({
+        type: 'background.tasks',
+        snapshot: {
+          sessionId: 's1',
+          revision: 1,
+          structuralRevision: 1,
+          generation: 1,
+          activeCount: 1,
+          updatedAt: 1000,
+          tasks: [
+            {
+              id: 'bg-1',
+              owner: 'engine',
+              kind: 'subagent',
+              engine: 'omp',
+              title: 'sub',
+              status: 'running',
+              cancellable: false,
+              tracking: 'live',
+              source: 'engine',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          ],
+        },
+      }),
+    ]);
+    expect((svc as unknown as { updatedPending: Set<string> }).updatedPending.has('s1')).toBe(true);
+
+    (svc as unknown as { updatedPending: Set<string> }).updatedPending.clear();
+    svc.markSessionUpdated('s1');
+    expect((svc as unknown as { updatedPending: Set<string> }).updatedPending.has('s1')).toBe(true);
+
+    const digests = (await svc.rpc.handle('session.digests', {}, { connId: 'c1', deviceId: 'd1' })) as Array<{
+      id: string;
+      bgActive?: boolean;
+      xagentAt?: number;
+    }>;
+    expect(digests).toHaveLength(1);
+    expect(digests[0]!.bgActive).toBe(true);
+    expect(digests[0]!.xagentAt).toBe(8800);
   });
 });

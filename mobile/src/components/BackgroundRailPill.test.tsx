@@ -21,6 +21,7 @@ import BackgroundRailPill, {
   buildBackgroundRailItems,
   createBackgroundRailClock,
   hasVisibleBackgroundRail,
+  useBackgroundRailVisible,
   visibleBackgroundRailItems,
 } from './BackgroundRailPill';
 import { useI18nStore } from '../i18n';
@@ -304,6 +305,167 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     });
     expect(onLocate).toHaveBeenCalledWith('msg-1');
     expect(collapsible.classList.contains('open')).toBe(false);
+  });
+
+  it('★ 仅有待回传 askReturnCount 且无后台任务时：显示摘要 + 回传按钮、不可展开，签名含 |ask:N', async () => {
+    const onDispatch = vi.fn().mockResolvedValue(true);
+    render({
+      sessionId: 's1',
+      tasks: [],
+      messages: [],
+      askReturnCount: 2,
+      onDispatchAskReturn: onDispatch,
+    });
+
+    expect(host.textContent).toContain('子代理已完成（2），等待回传');
+    const btn = host.querySelector<HTMLButtonElement>('[data-xagent-return-btn]');
+    expect(btn).not.toBeNull();
+    expect(btn!.textContent).toContain('回传结果 (2)');
+    expect(host.querySelector('button[aria-expanded]')).toBeNull();
+
+    expect(
+      hasVisibleBackgroundRail({
+        tasks: [],
+        messages: [],
+        bg: undefined,
+        dismissed: undefined,
+        askReturnCount: 2,
+        now: NOW,
+      }),
+    ).toBe(true);
+    // 左滑隐藏：签名变化（askCount 从 2 涨到 3）后重新弹出。
+    expect(
+      hasVisibleBackgroundRail({
+        tasks: [],
+        messages: [],
+        bg: undefined,
+        dismissed: 'xagent|ask:2',
+        askReturnCount: 2,
+        now: NOW,
+      }),
+    ).toBe(false);
+    expect(
+      hasVisibleBackgroundRail({
+        tasks: [],
+        messages: [],
+        bg: undefined,
+        dismissed: 'xagent|ask:2',
+        askReturnCount: 3,
+        now: NOW,
+      }),
+    ).toBe(true);
+
+    await act(async () => {
+      btn!.click();
+      await Promise.resolve();
+    });
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('★ 同时存在后台任务与待回传：点回传不误触展开，回传失败弹失败 toast', async () => {
+    const showToast = vi.fn();
+    useRemoteStore.setState({ showToast } as never);
+    const onDispatch = vi.fn().mockResolvedValue(false);
+
+    render({
+      sessionId: 's1',
+      tasks: [makeTask({ id: 'xagent:t1', kind: 'subagent', owner: 'host', title: 'claude · review' })],
+      askReturnCount: 1,
+      onDispatchAskReturn: onDispatch,
+    });
+
+    const row = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
+    expect(row).not.toBeNull();
+    const btn = host.querySelector<HTMLButtonElement>('[data-xagent-return-btn]')!;
+    expect(btn.closest('button[aria-expanded]')).toBeNull();
+
+    await act(async () => {
+      btn.click();
+      await Promise.resolve();
+    });
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+    expect(row.getAttribute('aria-expanded')).toBe('false');
+    expect(showToast).toHaveBeenCalledWith('回传结果失败，请重试');
+  });
+
+  it('★ 仅 owner=host & cancellable & xagent: 前缀任务渲染中止钮，并展示失败任务 error 摘要', async () => {
+    const onCancel = vi.fn().mockResolvedValue(true);
+    render({
+      sessionId: 's1',
+      tasks: [
+        makeTask({
+          id: 'xagent:task-run-1',
+          kind: 'subagent',
+          owner: 'host',
+          cancellable: true,
+          status: 'running',
+          title: 'claude: inspect logs',
+        }),
+        makeTask({
+          id: 'xagent:task-err-2',
+          kind: 'subagent',
+          owner: 'host',
+          cancellable: false,
+          status: 'failed',
+          title: 'kimi: analyze trace',
+          error: 'child crashed with exit 1',
+          settledAgoMs: 500,
+        }),
+        makeTask({
+          id: 'native-engine-3',
+          kind: 'subagent',
+          owner: 'engine',
+          cancellable: true,
+          status: 'running',
+          title: 'engine owned subagent',
+        }),
+      ],
+      onCancelHostTask: onCancel,
+    });
+
+    toggleExpand();
+    const cancelBtn = host.querySelector<HTMLButtonElement>('[data-xagent-cancel="xagent:task-run-1"]');
+    expect(cancelBtn).not.toBeNull();
+    expect(host.querySelector('[data-xagent-cancel="xagent:task-err-2"]')).toBeNull();
+    expect(host.querySelector('[data-xagent-cancel="native-engine-3"]')).toBeNull();
+    expect(host.textContent).toContain('child crashed with exit 1');
+
+    await act(async () => {
+      cancelBtn!.click();
+      await Promise.resolve();
+    });
+    expect(onCancel).toHaveBeenCalledWith('xagent:task-run-1');
+  });
+
+  it('useBackgroundRailVisible 与 hasVisibleBackgroundRail 同步终态 5s 退场与 askReturnCount', () => {
+    let latest = false;
+    function Probe({ ask }: { ask: number }): null {
+      latest = useBackgroundRailVisible({
+        tasks: [makeTask({ status: 'completed', updatedAt: NOW - 1000, settledAgoMs: 1000 })],
+        messages: [],
+        bg: undefined,
+        dismissed: undefined,
+        askReturnCount: ask,
+      });
+      return null;
+    }
+
+    act(() => {
+      root.render(React.createElement(Probe, { ask: 0 }));
+    });
+    expect(latest).toBe(true);
+
+    // 终态满 5s（> BACKGROUND_RAIL_TERMINAL_GRACE_MS）：定时器重算后自动退场。
+    act(() => {
+      vi.advanceTimersByTime(BACKGROUND_RAIL_TERMINAL_GRACE_MS);
+    });
+    expect(latest).toBe(false);
+
+    // askReturnCount 变为 1 → 即使终态已过窗口，行条依然可见。
+    act(() => {
+      root.render(React.createElement(Probe, { ask: 1 }));
+    });
+    expect(latest).toBe(true);
   });
 });
 

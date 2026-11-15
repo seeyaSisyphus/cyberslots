@@ -16,6 +16,30 @@ import type {
   RemoteRaceRoleDefault,
 } from '@shared/remote';
 import type { ReviewFindings } from '@shared/types';
+import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
+export type { XAgentSettings, XAgentTaskPublicView };
+import type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+} from '@shared/antigravityWarmup';
+export type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+};
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
@@ -603,6 +627,9 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** session.taskProgress 推送：桌面 @shared/remote 同名类型再导出（防手抄分叉）。 */
+export type { RemoteTaskProgressEvent } from '@shared/remote';
+
 /** session.workflowTranscript 返回 —— Workflow 子代理逐字转录（按需拉取）。
  *  形状与 @shared/types 的 WorkflowAgentTranscript 同构；条目 IR 复用 RemoteTranscriptEntry。
  *  **手写拷贝**（本文件无 parity 守卫，改桌面类型须同步此文件）。 */
@@ -1129,8 +1156,8 @@ export interface RemoteGoalView {
  *  `shadowRefusalRender` 的兜底分支、显示成「影子仓库超限」——**静默分裂**。
  *  改桌面侧那个联合类型时，务必同步这里。 */
 export interface RemoteShadowRefusal {
-  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout';
-  /** 判拒时观测到的规模（drive-root 无）。 */
+  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout' | 'snapshot-failed';
+  /** 判拒时观测到的规模（drive-root / snapshot-failed 无）。 */
   files?: number;
   bytes?: number;
 }
@@ -1220,6 +1247,7 @@ export interface RemoteBackgroundTask {
   timedOut?: boolean;
   cancellable: boolean;
   tracking: 'live' | 'detached' | 'unknown';
+  owner?: 'engine' | 'host';
   toolCallId?: string;
   messageId?: string;
 }
@@ -1300,6 +1328,8 @@ export interface SessionRuntimeView {
     unified?: { model: string; force: boolean };
     appliesOnSuspend?: boolean;
   };
+  /** 跨引擎子代理 ask 模式下待手动回传的终态任务数（缺省/0 = 无待回传）。 */
+  xagentAskReturnCount?: number;
 }
 
 // ── 赛马 wire 类型 ────────────────────────────────────────────────────────
@@ -1341,6 +1371,10 @@ export interface SessionDigest {
    *  消息文件签名，而 bg 变化不写消息 —— 服务端必须在 if/else 之后统一 overlay，
    *  否则「后台任务启动之后才连上手机的会话」永远看不到徽标。 */
   bg?: { alive: number; pending: number };
+  /** 后台任务台账存在非终态工作（含 XAgent 宿主任务与引擎台账任务，不污染 bg 计数以守契约 502）。 */
+  bgActive?: boolean;
+  /** 宿主派生 XAgent 子任务最近活动时间（含未回传/已结算留存时间，纯排序期冒泡用）。 */
+  xagentAt?: number;
   plan?: { done: number; total: number };
   activity?: string;
 }
@@ -1783,6 +1817,7 @@ export interface PublicSettings {
   computerUse: boolean;
   computerUseMode: string;
   antigravityAutoSwitch?: boolean;
+  antigravityWarmup?: AntigravityWarmupSettings;
   engineTurnTimeoutMin: number;
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
@@ -1829,6 +1864,8 @@ export interface PublicSettings {
   opencodeHiddenModels?: string[];
   /** omp 的隐藏模型黑名单。 */
   ompHiddenModels?: string[];
+  /** 跨引擎子代理（cyberslots-agents MCP）配置。 */
+  xagent?: XAgentSettings;
 }
 
 export interface PublicRaceSettingsPatch {
@@ -1844,7 +1881,7 @@ export interface PublicRaceSettingsPatch {
  *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）
  *  同样排除：写入走 `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'usageGrouping' | 'race'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'antigravityWarmup' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'usageGrouping' | 'race' | 'xagent'>
 > & {
   race?: PublicRaceSettingsPatch;
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
@@ -1854,6 +1891,9 @@ export type PublicSettingsPatch = Partial<
   engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
   stt?: PublicSTTSettingsPatch;
   deviceMonitor?: Partial<DeviceMonitorSettings>;
+  /** 预热配置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
+  antigravityWarmup?: AntigravityWarmupSettingsPatch;
+  xagent?: Partial<XAgentSettings>;
   /** 模型展示黑名单：**增量**写（`{add,remove}`），主进程对权威当前值合并。
    *  不是整表 —— 整表会替用户没看过的 slug 做断言并静默抹掉另一端的改动。 */
   opencodeHiddenModelsDelta?: HiddenModelsDelta;

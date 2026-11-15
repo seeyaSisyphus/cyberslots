@@ -32,13 +32,18 @@ import { writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
  *  防超大 body 打满内存。 */
 export const MCP_CALL_BODY_MAX = 64 * 1024;
 
-/** 日志 scope（与各域服务一致：browser / computer）。 */
-export type McpLoopbackScope = 'browser' | 'computer';
+/** 日志 scope（按域传入，如 browser / computer / xagent.call）。 */
+export type McpLoopbackScope = 'browser' | 'computer' | 'xagent.call' | (string & {});
 
 /** MCP 工具调用结果（MCP content 数组形状，stdio 脚本侧原样透传）。 */
 export interface McpToolResult {
   content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
   isError?: boolean;
+}
+
+export interface McpToolCallMeta {
+  /** server.mjs 侧或 loopback 自动分配的调用追踪 id。 */
+  callId: string;
 }
 
 export interface McpLoopbackCfg {
@@ -49,7 +54,12 @@ export interface McpLoopbackCfg {
   /** tools/list 清单（每会话经 env 或 manifest 文件注入；调用方按设置现算，故为函数）。 */
   manifestJson: () => string;
   /** /call 转发到服务侧工具执行出口（审批/审计/预算都在那里完成）。 */
-  onCall: (sessionId: string, name: string, args: Record<string, unknown>) => Promise<McpToolResult>;
+  onCall: (
+    sessionId: string,
+    name: string,
+    args: Record<string, unknown>,
+    meta?: McpToolCallMeta,
+  ) => Promise<McpToolResult>;
   /** MCP server 名（取自 @shared/extensionRegistry 的 BUILTIN_MCP_SERVER_NAMES）。 */
   serverName: string;
   /** 预生成的 stdio 脚本（infra/mcpServerScript 工厂产物）。 */
@@ -309,8 +319,9 @@ export class McpLoopback {
       }
       // 上限按域取（各服务传入自己的 maxBodyBytes）。
       const body = await readBody(req, this.cfg.maxBodyBytes);
-      const payload = JSON.parse(body) as { sessionId?: string; name?: string; args?: unknown };
+      const payload = JSON.parse(body) as { sessionId?: string; callId?: string; name?: string; args?: unknown };
       if (!payload.name) throw new Error('missing tool name');
+      const callId = typeof payload.callId === 'string' && payload.callId ? payload.callId : undefined;
       // 审计：受管 stdio MCP 子进程一律带 X-Cyberslots-Client 头（见
       // mcpServerScript）；缺头多半是本机其它进程读到 token 直连 loopback ——
       // 不阻断（token 已鉴权），但留痕供排查（三域统一口径，审计修正 ③）。
@@ -321,11 +332,10 @@ export class McpLoopback {
           sessionId: payload.sessionId,
         });
       }
-      const result = await this.cfg.onCall(
-        payload.sessionId ?? '',
-        payload.name,
-        normalizeArgs(payload.args),
-      );
+      const normArgs = normalizeArgs(payload.args);
+      const result = callId
+        ? await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs, { callId })
+        : await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs);
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

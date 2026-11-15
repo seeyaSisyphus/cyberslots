@@ -17,7 +17,7 @@ export async function markInterruptedOnQuit(manager: SessionManager): Promise<nu
   const at = Date.now();
   const targets = manager
     .list()
-    .filter((m) => !m.archived && !m.raceId && !m.sidechat && manager.hasPendingWork(m.id, true));
+    .filter((m) => !m.archived && !m.raceId && !m.sidechat && m.derivedKind !== 'xagent' && manager.hasPendingWork(m.id, true));
   for (const meta of targets) {
     meta.interrupted = { at };
     meta.unread = true;

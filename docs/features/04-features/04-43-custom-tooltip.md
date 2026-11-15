@@ -85,6 +85,20 @@
   - 侧栏 `WorkspaceGroup` 接入 `interactive`，内部列表升级为 `maxHeight: min(15rem, calc(var(--tip-avail-h, 15rem) - 16px))` 结合 `overflow-y-auto overscroll-contain scroll-quiet` 自适应静默滚动。
 - **测试**：`Tip.test.tsx` 扩充至 12 例全绿，经契约 203 可失败性反例自检；`Sidebar.grouping.test.tsx` 扩充至 28 例全绿；真实 Chromium 离屏探针 `scripts/_ws-tip-probe.cjs` 10 项断言 PASS（含 300px 矮视口几何实测）。
 
+## 悬浮提示卡死与外部点击关闭收口（2026-11-15 追加，功能设计遗漏补齐）
+
+- **背景与根因**：用户反馈「有时候左侧菜单的 tip 会卡住，我鼠标 clickoutside 了还存在」。核对确认属**功能设计遗漏**：`Tip` 的收起链路只挂在触发元素的 `pointerleave` 上 —— 浏览器在窗口切换、拖拽区吞事件、侧栏行重排（React 换走节点）时会漏派发 `pointerleave`，此时提示浮层永久滞留；同时外部点击关闭**只对 `pinOnClick` 锁定态注册**（`useEffect` 内的 `document` 捕获 `pointerdown`），普通截断提示、`interactive` 浮窗与 `pinOnClick` 悬停预览态都没有 click-outside 出口，用户点页面别处提示也不消失。
+- **改法（`src/renderer/src/components/Tip.tsx`）**：
+  - **① 活跃注册表（模块级 `activeTipEntries: Set` + `syncGlobalTipListeners()`）** —— 只在至少一个 Tip 处于「待触发（pending）」或「可见」态时才挂载 `document` 捕获 `pointerdown` / `pointermove`、`window` `blur`、`document` `visibilitychange` 与 `window` 捕获 `scroll`；登记在 `show()` 与 `pinOnClick` 升格锁定时**同步**完成（不经 `useEffect`），消除「首帧 effect 未跑 → 用户已点击外部」的时间窗；密集会话列表零空转（无活跃 Tip 时不挂任何全局监听）。
+  - **② 外部点击即收起，且不劫持宿主交互** —— 外部 `pointerdown` 走 `hideImmediate()`；**不调用** `stopPropagation()` / `preventDefault()`，外部按钮的 `pointerdown` / `click` 处理器照常触发（`DotMenu`、`PopoverSurface`、会话行等浮窗与点击零回归）。落在 `interactive` 浮层内部、或落在 `pinOnClick` 触发元素本体的点击**不**收起（浮层内可点选/划选复制、再次点击触发器切锁定态仍按契约 136 走）。
+  - **③ 指针位置兜底校准** —— `document` 捕获 `pointermove`：指针既不在触发元素、也不在 `interactive` 浮层内时判定为「`pointerleave` 已漏派发」，立即收起；`interactive` 已展开且正处于 180ms 跨越间隙宽限（`PANEL_GRACE`）内时**保留**既有宽限计时器，不抢先瞬关也不续命。
+  - **④ 失焦与可见性** —— `window` `blur`（切窗口）与 `document` `visibilitychange`（隐藏）时收起（`pinOnClick` 锁定态除外，它本就该常驻）。
+  - **⑤ 待触发期不留幽灵** —— `show()` 重设 `enterTimer` 前清旧定时器；定时器回调校验 `hoveredRef`、`el.isConnected` 与 `display/visibility`，触发器已被换走或不可见则放弃弹；`pointercancel`（系统手势打断）立即收起；待触发期的滚动若指针已不在触发元素上则取消弹层。
+  - **⑥ `disabled` / 空 `content` 收口** —— `suppressed = disabled || !content` 为真时同步清理可见态 / 悬停态 / 定时器，避免菜单关闭或 `disabled` 恢复 `false` 后提示「复活」。
+- **关键文件**：`src/renderer/src/components/Tip.tsx`、`src/renderer/src/components/Tip.test.tsx`。
+- **测试**：`Tip.test.tsx` 新增 5 例（漏派发 `pointerleave` 时 click-outside 立即关闭且不拦截外部按钮点击 · 待触发定时器可被 click-outside / 重复进入+离开 / `blur` / `pointercancel` / 滚离取消 · `document` `pointermove` 兜底收起 · `interactive` 浮层穿越间隙与内部点击/滚动仍保持展开 · `disabled` 切换不复活），定向 6 文件 **66 例全绿**（`Tip` 17 + `SettingRow` 6 + `SessionCard.origin` 2 + `Sidebar.rowActions` 8 + `Sidebar.grouping` 30 + `Sidebar.narrow` 3）；`npm run typecheck:web`（含 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard`）通过，`npm run lint` 基线外无新增违规。按契约 417 **未跑全量**。**待用户实测**：左侧会话行长标题提示卡住后点外部区域应立即消失；工作区目录浮窗（`interactive`）与设置页 ⓘ 锁定说明（`pinOnClick`）仍可正常点选、滚动与外部点击收起。
+- **行为口诀**：**「提示永不滞留，外部一点即收；浮窗内部照旧，宿主点击不被吞」**。
+
 ## 视觉规范
 
 - **色板**：背景 `var(--bg-panel)`、边框 `var(--line)`、文字 `var(--ink)`，与项目其他 popover/菜单/dialog 同族，主题切换自动跟随。

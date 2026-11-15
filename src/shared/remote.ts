@@ -7,6 +7,28 @@
  */
 
 import type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+} from './antigravityWarmup';
+export type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+};
+import type {
   AppSettings,
   BrowserActionPreview,
   ChatSelection,
@@ -40,7 +62,9 @@ import type { RemoteSubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskKind, BackgroundTaskStatus } from './backgroundTask';
 import type { PublicSTTSettings } from './stt';
 import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
+import type { XAgentSettings, XAgentTaskPublicView } from './xagent';
 export * from './stt';
+export type { XAgentSettings, XAgentTaskPublicView };
 
 export interface RemoteEngineModelOption {
   value: string;
@@ -156,17 +180,17 @@ export interface RemotePushDeviceView {
   lastSeenAt?: number;
 }
 
-/** 手机可见会话 = 桌面侧栏普通会话，不含归档/赛马角色/sidechat。 */
-export function isRemoteVisible(m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId'>): boolean {
-  return !m.archived && !m.sidechat && !m.raceId;
+/** 手机可见会话 = 桌面侧栏普通会话，不含归档/赛马角色/sidechat/隐藏派生子会话。 */
+export function isRemoteVisible(m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId' | 'derivedKind'>): boolean {
+  return !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent';
 }
 
-/** 事件推送可见性 = 非归档、非赛马（**放行 sidechat 分支**）。sidechat 不进
+/** 事件推送可见性 = 非归档、非赛马、非隐藏派生子会话（**放行 sidechat 分支**）。sidechat 不进
  *  手机会话列表（防幻影条目），但手机 SideChatOverlay 需要它的 stream /
  *  invalidate / turnEnded / runtime 事件 —— 仅供事件门槛使用，列表投影
  *  仍用 isRemoteVisible。 */
-export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId'>): boolean {
-  return !m.archived && !m.raceId;
+export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId' | 'derivedKind'>): boolean {
+  return !m.archived && !m.raceId && m.derivedKind !== 'xagent';
 }
 
 /** 模型展示黑名单是否真的变了（opencode / omp）。
@@ -775,6 +799,20 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** session.taskProgress 推送：子代理 / 工作流卡的轻量进度增量（300ms 节流合并；终态立即冲刷）。 */
+export interface RemoteTaskProgressEvent {
+  sessionId: string;
+  messageId: string;
+  status: ToolCallStatus;
+  runEpoch?: number;
+  line?: string;
+  transcriptReset?: boolean;
+  transcript?: RemoteTranscriptEntry[];
+  transcriptIds?: string[];
+  activity?: RemoteSubagentActivity;
+  workflow?: WorkflowRunView;
+}
+
 /** Claude Code Monitor 工具的监控任务视图（桌面 MonitorTaskView 同构投影）。
  *  手机端只读展示：目标、有界事件尾部、状态、超时。`target` 是命令原文/URL；
  *  `events` 原样下发（主进程已按 50 条有界，数据层不截断）。
@@ -1160,6 +1198,7 @@ export interface RemoteBackgroundTask {
   timedOut?: boolean;
   cancellable: boolean;
   tracking: 'live' | 'detached' | 'unknown';
+  owner?: 'engine' | 'host';
   toolCallId?: string;
   messageId?: string;
 }
@@ -1252,6 +1291,8 @@ export interface SessionRuntimeView {
     unified?: { model: string; force: boolean };
     appliesOnSuspend?: boolean;
   };
+  /** 跨引擎子代理 ask 模式下待手动回传的终态任务数（缺省/0 = 无待回传）。 */
+  xagentAskReturnCount?: number;
 }
 
 /** 赛马角色配置投影：只给手机端展示字段（引擎/模型/思考档/agent preset），不泄露权限配置。
@@ -1269,6 +1310,8 @@ export interface RemoteRaceRoleConfig {
 export interface RemoteRaceRoleView {
   /** 角色会话状态；会话尚未创建时缺省。 */
   status?: SessionStatus;
+  /** 角色会话虽回 idle，但主进程 awaitingBgDrain 或后台子代理/任务仍在运行（双端仍按运行中展示）。 */
+  backgroundPending?: boolean;
   /** 最新活动摘要（工具/正文/思考，截 60 字）；无消息缺省。 */
   activity?: string;
   /** 该角色当前阶段产物已落盘（冲线判定与桌面 RacePitWall 同口径）。 */
@@ -1287,6 +1330,12 @@ export interface RemoteRaceRoleView {
   costPartial?: boolean;
   /** 完整对话脉络的实际交接回执；user-only / builder / auditor 缺省。 */
   contextHandover?: import('./raceContext').RaceHandoverReceipt;
+  /** 角色当前在飞回合已流逝时长（ms，由主进程 TurnClock 采样；无活跃回合缺省）。 */
+  turnElapsedMs?: number;
+  /** 活跃回合身份键（与 `turnElapsedMs` 配对用于跨端单调时钟去重/防倒流）。 */
+  turnClockId?: string;
+  /** 角色在当前工作阶段已累计的总 AI 用时（ms：已落账 + 当前在飞；无纪录缺省）。 */
+  stageRoleDurationMs?: number;
 }
 
 /** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */
@@ -1297,6 +1346,11 @@ export interface RemoteRaceGroup {
   /** 当前阶段 **AI 运行窗起点**（无 AI 在跑时缺省 = 停表：等用户决策/批注/
    *  审核、阶段间隙、故障待处理）。手机端走针据此起停，与桌面同口径。 */
   stageAt?: number;
+  /** 当前阶段主进程采样的累计总用时（ms = 已落账 + 当前运行窗）；
+   *  与 `stageClockId` 配对供手机端走单调外推（契约 347），避免跨机时钟差/乱序倒退。 */
+  stageElapsedMs?: number;
+  /** 当前阶段时钟身份键（`raceId:stage`）；切阶段时换键重锚。 */
+  stageClockId?: string;
   interrupted?: boolean;
   error?: string;
   repairRound: number;
@@ -1402,6 +1456,10 @@ export interface SessionDigest {
    *  消息文件签名，而 bg 变化不写消息 —— 服务端必须在 if/else 之后统一 overlay，
    *  否则「后台任务启动之后才连上手机的会话」永远看不到徽标。 */
   bg?: { alive: number; pending: number };
+  /** 后台任务台账存在非终态工作（含 XAgent 宿主任务与引擎台账任务，不污染 bg 计数以守契约 502）。 */
+  bgActive?: boolean;
+  /** 宿主派生 XAgent 子任务最近活动时间（含未回传/已结算留存时间，纯排序期冒泡用）。 */
+  xagentAt?: number;
   /** 最新计划完成度（todo done/total；无 plan 消息缺省）。 */
   plan?: { done: number; total: number };
   /** 当前执行内容一行文字（按状态语义从消息尾部扫出；换行折空格、截 160 字）。
@@ -1562,6 +1620,7 @@ export interface PublicSettings {
   computerUse: boolean;
   computerUseMode: string;
   antigravityAutoSwitch?: boolean;
+  antigravityWarmup?: AntigravityWarmupSettings;
     engineTurnTimeoutMin: number;
     /** 每引擎新会话默认（模型/思考深度/系统提示词/agent preset） 设置页引擎分类用。
      *  注意：这是**内联类型**（非引用 EngineDefaults）—— 加字段时两处都要改，
@@ -1618,6 +1677,8 @@ export interface PublicSettings {
   opencodeHiddenModels?: string[];
   /** omp 的隐藏模型黑名单（slug 与 oh-my-pi 模型目录同源）。 */
   ompHiddenModels?: string[];
+  /** 跨引擎子代理（cyberslots-agents MCP）配置。 */
+  xagent?: XAgentSettings;
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */

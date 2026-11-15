@@ -15,6 +15,7 @@ import type { ErrorDetail } from './errorDetail';
 import type { SubagentActivity } from './subagentLiveness';
 import type { SkillProposalsView } from './skillProposal';
 import type { EngineStreamEvent, HostSessionEvent, ProductFeatureEvent } from './engineEventOwnership';
+import type { XAgentSettings } from './xagent';
 export type { EngineConfigsSnapshot } from './engineConfigs';
 
 // ---------------------------------------------------------------- engines
@@ -484,6 +485,8 @@ export interface SessionMeta {
   /** Sidechat 临时分支标记：不入侧栏，只活在主对话右侧 SideChatPanel；
    *  关 tab 即删（阅后即焚）。持久化到 sessions.json，重启后仍不入侧栏。 */
   sidechat?: boolean;
+  /** 派生后台会话类别（仅主进程内部派生会话使用：raceRole / xagent）。 */
+  derivedKind?: 'raceRole' | 'xagent';
   /** 赛马角色会话标记：所属 RaceGroup id。侧栏隐藏，仅从宿主对话的
    *  赛马菜单进入赛马视图查看（赛马寄生于发起它的对话）。 */
   raceId?: string;
@@ -1745,9 +1748,11 @@ export interface FsGuardRule {
  */
 export interface ShadowRefusal {
   /** `scan-timeout` = 规模扫描未在时限内走完（**不是**真超限，见 ShadowGit.assessRoot）：
-   *  它与 too-large 的后果完全不同 —— 不得销毁仓库、不得停用回退能力。 */
-  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout';
-  /** 判拒时观测到的规模（drive-root 无）。 */
+   *  它与 too-large 的后果完全不同 —— 不得销毁仓库、不得停用回退能力。
+   *  `snapshot-failed` = 运行期快照写入失败（索引被外部进程锁住 / 索引写失败），
+   *  同样是**瞬时**判据：仓库与已有基线都还在，锁解除后下一次快照即恢复。 */
+  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout' | 'snapshot-failed';
+  /** 判拒时观测到的规模（drive-root / snapshot-failed 无）。 */
   files?: number;
   bytes?: number;
 }
@@ -3249,6 +3254,7 @@ export interface AppSettings {
   claudeCliPath?: string;
   antigravityCliPath?: string;
   antigravityAutoSwitch?: boolean;
+  antigravityWarmup?: import('./antigravityWarmup').AntigravityWarmupSettings;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;
   /** Pi CLI 显式路径覆盖（空 = 自动解析：npm 全局包 → PATH）。 */
@@ -3401,6 +3407,8 @@ export interface AppSettings {
   contextMenuEnabled?: boolean;
   /** 语音转文字（STT / Voice Input）配置。 */
   stt?: STTSettings;
+  /** 跨引擎子代理（cyberslots-agents MCP）开关、Auto-Return 与超时设置。 */
+  xagent?: XAgentSettings;
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */

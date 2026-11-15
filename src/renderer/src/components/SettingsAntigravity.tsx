@@ -8,6 +8,7 @@ import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { AntigravityAccountsCard } from './AntigravityAccountsCard';
+import { AntigravityWarmupSection } from './AntigravityWarmupSection';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 
 export function AntigravityConfigCard({
@@ -105,6 +106,7 @@ export function AntigravityConfigCard({
         )}
       </SettingGroup>
       <AntigravityAccountsCard onPoolChange={setPool} />
+      <AntigravityWarmupSection pool={pool} activeModels={models} activeCatalogLoading={catalogLoading} />
     </div>
   );
 }

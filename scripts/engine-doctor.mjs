@@ -80,7 +80,6 @@ export const DOCTOR_SCENARIOS = Object.freeze([
   'approval',
   'shell',
   'shell-error',
-  'steer',
   'subagent',
 ]);
 

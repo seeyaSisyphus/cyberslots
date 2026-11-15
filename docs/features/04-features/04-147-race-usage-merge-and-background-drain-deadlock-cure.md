@@ -72,6 +72,66 @@
 
 ---
 
+## 赛马角色后台挂起等 drain 的双端运行态投影（2026-11-15 追加）
+
+### 一、背景与用户诉求
+
+用户实拍手机端赛马页报「执行修复后状态是已停止」，并追问后续如何处理。截图现场：执行者（`kimi/k3.1-pro`）在修复回合把全量测试挂到后台期间显示「已停止」，审计员却显示「已冲线 🏁」，顶部还挂着上一轮审计的「人工放行」。
+
+核对日志与运行数据确认，该场赛马的执行者回合以 `turn.ended { backgroundPending: true }` 收尾（后台全量测试 / `check:ci` 仍在跑），引擎适配器随即将会话置回 `idle`；主进程 `RaceManager.awaitingBgDrain` 刻意**扣留交卷**等待后台任务或接续回合收口（绝对上限 15 分钟，超时才按现有 transcript 强制交卷）。**这段时间角色仍在跑**，但共享判定 `raceMemberStatus` 只认 `starting / running / awaiting` 为忙态，`idle` 一律落到 `stopped` —— 双端（桌面 `RaceStatusPill` / `RacePitWall` / `RaceLane` / 审计卡 + 手机 `RaceStatusPill`）一律渲染成「已停止」并误现「重试」入口，用户无从判断该等还是该点。
+
+判定为**功能设计遗漏补齐**：系统此前规划了「后台挂起等 drain」这一编排机制（§4.147 第三节），但**没有把它贯通到展示层状态判定** —— 挂起是「还在跑」的业务事实，展示层却没有这条事实的入口。
+
+### 二、改法与实现
+
+1. **共享判定层（`src/shared/raceMemberStatus.ts`）**
+   - `RaceMemberStatusInput` 增加 `backgroundPending?: boolean`（角色会话虽回 `idle`，但引擎仍在跑后台任务或主进程仍在等 drain）。
+   - 新增 `isRaceSessionBusy(status, backgroundPending)`：`undefined`（会话表尚未收录）/ `starting` / `running` / `awaiting` 判忙；`idle` **仅在** `backgroundPending === true` 时保持忙；`error` / `closed` 恒为非忙（真实故障与关闭不得被后台挂起掩盖）。
+   - 新增 `isRaceRoleBackgroundPending(sessionId, bgDrainSessions, bgPending, tasks)`：后台挂起账本 ∪ 实时后台计数 ∪ 活跃后台台账三源合取，后两者复用 `@shared/toolPresentation.hasActiveBackgroundWork`（与输入框占位、后台 rail 同源）。
+   - `raceMemberStatus` 的忙态分支改走 `isRaceSessionBusy`；既有 `finished` → `failed` → `!active` → `!hasSession` → `interrupted` 优先级**一条不动**。
+
+2. **主进程权威账本与事件（`src/main/race/RaceManager.ts`）**
+   - `RaceGroup` 增加**运行时（不落盘）**字段 `bgDrainSessions?: string[]`，承载 `awaitingBgDrain` 正在等 drain 的角色会话 id。
+   - 新增 `isAwaitingBgDrain(sessionId)` 查询口与 `syncBgDrainOnGroup(sessionId, awaiting)`：挂起登记（`markBgDrain`）、摘除（`unmarkBgDrain`）、15 分钟超时兜底、整场结束清理四处路径统一同步账本，并推 `race.bgDrain { sessionId, awaiting }` 事件（`race.done` 与 `interrupted` 不推）。
+   - `persist()` 落盘前**剔除** `bgDrainSessions` —— 这是进程内实时等待账本，写进 `races.json` 会造成重启后假活。
+
+3. **远程投影（`src/main/remote/raceProjection.ts` + `src/shared/remote.ts`）**
+   - `RemoteRaceRoleView` 增加 `backgroundPending?: boolean`。
+   - `roleView` 综合四源推导该位：`g.bgDrainSessions`（主进程权威账本，跨重载恢复不丢）、主进程 `isAwaitingBgDrain` 回调、`sessions.remoteBackgroundCounts`（引擎后台计数）、`sessions.backgroundTasksSnapshot`（任务级台账）。
+   - `interrupted` 与终态（`done`）一律不下发 —— 真实停摆与整场结束不得被后台挂起掩盖。
+
+4. **双端 UI 消费**
+   - 桌面 `RaceStatusPill`（成员行）、`RacePitWall`（阶段芯片）、`RaceLane`（泳道，含中止/重试按钮取舍）、`RaceView`（审计卡）统一改走 `isRaceSessionBusy` / `isRaceRoleBackgroundPending`；桌面泳道额外读 `raceStore.bgDrainSessions`（热重载恢复后仍保「进行中」）。
+   - 手机 `mobileMemberStatus` 透传 `view.backgroundPending`，`RacePage` 与 `RaceLaneSheet` 同源生效。
+
+5. **跨端事件接线（`src/renderer/src/store/raceStore.ts`）**
+   - 消费 `race.bgDrain` 增量更新 `bgDrainSessions`；`race.done` 时清空（终态不留假忙态）。
+
+### 三、自动化测试与验证
+
+| 测试文件 | 覆盖点 |
+| --- | --- |
+| `src/shared/raceMemberStatus.test.ts` | `idle + backgroundPending` → `running`；`error / closed` 不被掩盖；`finished / failed / interrupted / !active` 优先级高于挂起；`isRaceSessionBusy` 与 `isRaceRoleBackgroundPending` 全分支 |
+| `src/main/race/RaceManager.bgDrain.test.ts` | 主进程挂起登记 / 摘除 / 超时兜底与 `bgDrainSessions` 账本同步、`race.bgDrain` 事件推送 |
+| `src/main/remote/raceProjection.test.ts` | 四源投影 `backgroundPending=true`；`interrupted` / `done` 终态不下发 |
+| `src/renderer/src/components/race/RaceLane.test.tsx` | 泳道在 `bgPending` 或 `raceStore.bgDrainSessions` 下保持「进行中」+ 中止按钮，不误显示「已停止」 |
+| `src/renderer/src/components/race/RacePitWall.test.tsx` | 阶段芯片在 `bgDrainSessions` 下保持「运行中」；`error` 状态退回「已停止」 |
+| `src/renderer/src/components/race/RaceStatusPill.test.ts` | `pillMemberStatus` 的挂起分支与故障优先级 |
+| `src/renderer/src/components/race/RaceView.auditCard.test.tsx` | 审计员在 `bgDrainSessions` 下保持「进行中」+ 中止按钮 |
+| `mobile/src/components/RaceStatusPill.test.ts` | 手机端 `mobileMemberStatus` 的挂起分支与优先级 |
+
+- 定向 `npx vitest run`：**8 文件 / 115 例全绿**。
+- 三配置 `tsc --noEmit` 与 HEAD 基线逐条对比：**零新增错误**（node 122→122 / web 2→2 / mobile 79→0；既有缺口来自并行会话在 HEAD 上留下的部分提交，非本改动引入）。
+- `npm run typecheck`（工作树四配置：node / web / mobile / tests，含 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `notes-guard` / `check-deps` / `contract-verify` 等守卫）：全绿。
+- 按契约 417 **未跑全量**（`npm run test:full`）。
+- **待用户实测**：桌面与手机端赛马页在角色「后台挂起等 drain」窗口内应显示「进行中」+ 中止按钮，不显示「已停止」/「重试」；drain 收口或被用户中止后应如实切回「已停止」。
+
+### 四、行为口诀
+
+> **前台收笔只是回 idle，后台还在跑就不是停；挂起账本双端同源，终态与故障照实说话。**
+
+---
+
 ## 三、研发与设计规范沉淀（`AGENTS.md`）
 
 在根目录 `AGENTS.md`【多引擎切换与用量归属契约】与【引擎进程销毁与热重启串行等死透契约】对应章节增补沉淀两项核心架构契约：

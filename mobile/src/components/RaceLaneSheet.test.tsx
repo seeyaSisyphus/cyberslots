@@ -347,6 +347,77 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     const dots = headerStatusRow?.querySelectorAll("span[style*='border-radius: 99']");
     expect(dots?.length ?? 0).toBe(0);
   });
+
+  it("抽屉头部：显示角色耗时并按秒走针，停表冻结且无计时字段时不渲染占位", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100_000);
+      const runningTimedRace: RemoteRaceGroup = {
+        ...RACE,
+        roleViews: {
+          racerB: {
+            status: "running",
+            finished: false,
+            active: true,
+            turnElapsedMs: 65_000,
+            turnClockId: "sb:1",
+            stageRoleDurationMs: 65_000,
+          },
+        },
+      };
+      seedLane("racerB", RUNNING_MSGS);
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const r = createRoot(host);
+      root = r;
+
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r1" race={runningTimedRace} role="racerB" onClose={() => undefined} />);
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 05s");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 07s");
+
+      // 同角色停表时若收到较小的滞后样本，按高水位冻结在 1m 07s 不倒退
+      const stoppedSameRace: RemoteRaceGroup = {
+        ...RACE,
+        roleViews: {
+          racerB: { status: "idle", finished: true, active: false, stageRoleDurationMs: 64_000 },
+        },
+      };
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r1" race={stoppedSameRace} role="racerB" onClose={() => undefined} />);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 07s");
+
+      // 新场次已冲线保留本阶段用时；无计时字段则不渲染占位
+      const finishedTimedRace: RemoteRaceGroup = {
+        ...RACE,
+        id: "r2",
+        roleViews: {
+          racerB: { status: "idle", finished: true, active: false, stageRoleDurationMs: 45_000 },
+        },
+      };
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r2" race={finishedTimedRace} role="racerB" onClose={() => undefined} />);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 45s");
+
+      await act(async () => {
+        r.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+      });
+      expect(host.querySelector('[data-testid="race-role-elapsed"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 /**
@@ -708,5 +779,189 @@ describe('RaceLaneSheet 单角色操作', () => {
     });
     root = r.root;
     expect(btn(r.host, '调整角色')).toBeNull();
+  });
+
+  it('长回合超过 120 条时：展示顶部加载更早入口，点击后前插最早历史且后续轮询保留前缀', async () => {
+    const all: RemoteMessage[] = Array.from({ length: 145 }, (_, i) => ({
+      kind: 'text',
+      id: `lane-m-${i}`,
+      turnId: i,
+      text: `lane line ${i}`,
+      streaming: false,
+      createdAt: i * 10,
+    }));
+
+    const { windowFromTail, mergeTailWindow, applyOlderSlice, olderPageAnchorId } = await import('../pages/messageWindow');
+    const loadRaceMessages = vi.fn().mockImplementation(async () => {
+      const tail = all.slice(-120);
+      const key = 'r1:builder';
+      const prev = useRemoteStore.getState().raceMessageWindows[key];
+      const next = prev ? mergeTailWindow(prev, all.length, tail) : windowFromTail('r1:builder:sBuild', all.length, tail);
+      useRemoteStore.setState({
+        raceMessageWindows: { ...useRemoteStore.getState().raceMessageWindows, [key]: next },
+        raceMessages: { ...useRemoteStore.getState().raceMessages, [key]: next.items },
+      });
+      return true;
+    });
+    const loadOlderRaceMessages = vi.fn().mockImplementation(async (_r, _role, opts) => {
+      const key = 'r1:builder';
+      const snap = useRemoteStore.getState().raceMessageWindows[key]!;
+      const fetchStart = Math.max(0, snap.start - 80);
+      const count = snap.start - fetchStart;
+      expect(olderPageAnchorId(snap)).toBe(`lane-m-${snap.start}`);
+      const slice = all.slice(fetchStart, fetchStart + count);
+      opts?.beforeApply?.(Boolean(snap.gap));
+      const res = applyOlderSlice(snap, snap, fetchStart, slice, all.length);
+      if (!res || res === 'satisfied') return 'satisfied';
+      useRemoteStore.setState({
+        raceMessageWindows: { ...useRemoteStore.getState().raceMessageWindows, [key]: res.next },
+        raceMessages: { ...useRemoteStore.getState().raceMessages, [key]: res.next.items },
+      });
+      return 'applied';
+    });
+
+    useRemoteStore.setState({
+      races: [BUILDER_RACE],
+      raceMessages: {},
+      raceMessageWindows: {},
+      loadRaceMessages,
+      loadOlderRaceMessages,
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet raceId="r1" race={BUILDER_RACE} role="builder" onClose={() => undefined} />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 首屏只见最后 120 条（lane line 25..144），顶部出现「加载更早消息」按钮
+    expect(host.textContent).toContain('lane line 25');
+    expect(host.textContent).not.toContain('lane line 0');
+    const olderBtn = host.querySelector<HTMLButtonElement>('[data-testid="stream-pane-load-older"]');
+    expect(olderBtn).not.toBeNull();
+
+    // 点击加载更早消息 → 回到最早一条且顶部入口随之收起
+    await act(async () => {
+      olderBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(loadOlderRaceMessages).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain('lane line 0');
+    expect(host.querySelector('[data-testid="stream-pane-load-older"]')).toBeNull();
+
+    // 下一轮 2s tail 轮询追平最新输出时，先前加载的 lane line 0 仍保留不丢失
+    all.push({
+      kind: 'text',
+      id: 'lane-m-145',
+      turnId: 145,
+      text: 'lane line 145',
+      streaming: false,
+      createdAt: 1450,
+    });
+    await act(async () => {
+      await loadRaceMessages('r1', 'builder');
+    });
+    expect(host.textContent).toContain('lane line 0');
+    expect(host.textContent).toContain('lane line 145');
+  });
+
+  it('契约 339：非运行态抽屉首拉未完成前隐藏旧缓存分页入口，就绪后恢复', async () => {
+    const { windowFromTail } = await import('../pages/messageWindow');
+    const stoppedRace = { ...STOPPED_BUILDER_RACE, sessions: { builder: 'sBuild' } };
+    const cached = Array.from({ length: 120 }, (_, i) => ({
+      kind: 'text' as const,
+      id: `c-${i}`,
+      turnId: i + 30,
+      text: `cached ${i + 30}`,
+      streaming: false,
+      createdAt: i,
+    }));
+    const win = windowFromTail('r1:builder:sBuild', 150, cached);
+
+    let resolveFetch!: (ok: boolean) => void;
+    const loadRaceMessages = vi.fn().mockImplementation(
+      () => new Promise<boolean>((resolve) => { resolveFetch = resolve; }),
+    );
+    useRemoteStore.setState({
+      races: [stoppedRace],
+      raceMessages: { 'r1:builder': win.items },
+      raceMessageWindows: { 'r1:builder': win },
+      loadRaceMessages,
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet raceId="r1" race={stoppedRace} role="builder" onClose={() => undefined} />,
+      );
+    });
+
+    expect(host.querySelector('[data-testid="stream-pane-load-older"]')).toBeNull();
+    expect(host.textContent).not.toContain('cached 30');
+
+    await act(async () => {
+      resolveFetch(true);
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('cached 30');
+    expect(host.querySelector('[data-testid="stream-pane-load-older"]')).not.toBeNull();
+  });
+
+  it('轮询出现窗口缺口时自动发起一次缺口回填且失败不死循环', async () => {
+    const { mergeTailWindow, windowFromTail } = await import('../pages/messageWindow');
+    const tail1 = Array.from({ length: 20 }, (_, i) => ({
+      kind: 'text' as const,
+      id: `g-${i}`,
+      turnId: i,
+      text: `g-${i}`,
+      streaming: false,
+      createdAt: i,
+    }));
+    const burstTail = Array.from({ length: 20 }, (_, i) => ({
+      kind: 'text' as const,
+      id: `g-${i + 50}`,
+      turnId: i + 50,
+      text: `g-${i + 50}`,
+      streaming: false,
+      createdAt: i + 50,
+    }));
+    const initial = windowFromTail('r1:builder:sBuild', 20, tail1);
+    const gapped = mergeTailWindow(initial, 70, burstTail); // gap: [20, 50)
+    expect(gapped.gap).toEqual({ start: 20, end: 50 });
+
+    const loadRaceMessages = vi.fn().mockResolvedValue(true);
+    const loadOlderRaceMessages = vi.fn().mockResolvedValue('failed');
+    useRemoteStore.setState({
+      races: [BUILDER_RACE],
+      raceMessages: { 'r1:builder': gapped.items },
+      raceMessageWindows: { 'r1:builder': gapped },
+      loadRaceMessages,
+      loadOlderRaceMessages,
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet raceId="r1" race={BUILDER_RACE} role="builder" onClose={() => undefined} />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(loadOlderRaceMessages).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="stream-pane-load-older"]')).not.toBeNull();
   });
 });

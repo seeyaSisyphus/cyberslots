@@ -14,10 +14,17 @@ import type { SessionPolicy } from '@shared/sessionPolicy';
 import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { log } from '../../log/logger';
-import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../../usage/pricing';
+import {
+  entryCurrency,
+  estimateRowCost,
+  estimateRowCostUsd,
+  findPricingWithGatewayFallback,
+  pricingTable,
+} from '../../usage/pricing';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../../usage/phantomCheckpointRows';
 import { UsageGroupBuckets } from '../../usage/usageGrouping';
+import { rollupDerivedUsageCost, type DerivedUsageSnapshot } from '../../usage/derivedCostRollup';
 import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
 import type { MessageStartupFacts } from '../messageStore';
 import { TurnOutputDurationTracker } from '../outputDuration';
@@ -58,6 +65,8 @@ export interface UsageRuntimeHost {
   persistMetas: () => void;
   forward: (sessionId: string, event: EngineEvent) => void;
   raceRoleSessionsOf: (sessionId: string) => string[];
+  derivedSessionSources?: (sessionId: string) => Array<{ id: string; isRace: boolean }>;
+  derivedClosedSnapshots?: (sessionId: string) => DerivedUsageSnapshot[];
   usageRows: (
     sessionId: string,
     fallbackModel?: string,
@@ -145,61 +154,19 @@ export class SessionUsageRuntimeCoordinator {
     };
     const meta = this.host.sessions.get(sessionId)?.meta;
     if (!meta || this.host.policyOf(meta).usageRollupExcluded) return out;
-    const modelMap = new Map(
-      out.byModel.map((m) => [
-        m.model.toLowerCase(),
-        {
-          ...m,
-          priced: m.unpriced !== true,
-          hasUnpriced: m.unpriced === true,
-          costPartial: m.costPartial === true,
-        },
-      ]),
-    );
-    const seen = new Set<string>();
-    for (const roleId of this.host.raceRoleSessionsOf(sessionId)) {
-      if (!roleId || roleId === sessionId || seen.has(roleId)) continue;
-      seen.add(roleId);
-      const sub = this.host.ownUsageCost(roleId);
-      if (!sub) continue;
-      out.race.sessions += 1;
-      out.race.calls += sub.rows.calls;
-      out.race.input += sub.rows.input;
-      out.race.output += sub.rows.output;
-      out.race.cached += sub.rows.cached;
-      out.race.genMs += sub.genMs;
-      out.race.rateMs = (out.race.rateMs ?? 0) + sub.rateMs;
-      out.race.rateOutput = (out.race.rateOutput ?? 0) + sub.rateOutput;
-      out.race.costUsd += sub.cost.costUsd;
-      out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
-      out.costUsd += sub.cost.costUsd;
-      out.costPartial = out.costPartial || sub.cost.costPartial;
-      for (const mb of sub.cost.byModel) {
-        const key = mb.model.toLowerCase();
-        const cur = modelMap.get(key) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0, priced: false, hasUnpriced: false, costPartial: false };
-        cur.costUsd += mb.costUsd;
-        cur.input += mb.input;
-        cur.output += mb.output;
-        cur.cached += mb.cached;
-        if (mb.unpriced === true) cur.hasUnpriced = true;
-        else cur.priced = true;
-        if (mb.costPartial === true) cur.costPartial = true;
-        modelMap.set(key, cur);
-      }
-    }
-    if (out.race.sessions > 0) {
-      out.byModel = [...modelMap.values()]
-        .map(({ priced, hasUnpriced, costPartial, unpriced: _unpriced, ...m }) => {
-          const partial = costPartial || (priced && hasUnpriced);
-          return {
-            ...m,
-            ...(priced ? {} : { unpriced: true as const }),
-            ...(partial ? { costPartial: true as const } : {}),
-          };
-        })
-        .sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
-    }
-    return out;
+    const derivedSources: Array<{ id: string; isRace: boolean }> = [
+      ...this.host.raceRoleSessionsOf(sessionId).map((id) => ({ id, isRace: true })),
+      ...(this.host.derivedSessionSources?.(sessionId) ?? []),
+    ];
+    const closedSnapshots = this.host.derivedClosedSnapshots?.(sessionId) ?? [];
+    const cnyRate = this.host.settings.get().cnyRate;
+    const pricingTbl = pricingTable();
+    const usageGroupingEnabled = this.host.settings.get().usageGrouping?.enabled === true;
+    return rollupDerivedUsageCost(sessionId, out, derivedSources, closedSnapshots, {
+      ownUsageCost: (id) => this.host.ownUsageCost(id),
+      priceRow: (r) => priceRowSegments(r, cnyRate, pricingTbl),
+      usageGroupingEnabled,
+    });
   }
 
   ownUsageCost(sessionId: string): {

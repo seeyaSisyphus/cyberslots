@@ -102,6 +102,41 @@ export function RailMetrics({ children, className = '' }: { children?: ReactNode
   );
 }
 
+/**
+ * ⑤ 展开行右侧 32px 槽位动作按钮（24×24，绝对定位贴齐 `RailDismissButton` 槽线）：
+ * 作为 `<RailRow>` 兄弟节点置于 `relative` 容器内，不打断 `<button>` 主行与指标列垂线。
+ */
+export function RailTrailingAction({
+  label,
+  onClick,
+  children,
+  attrs,
+  className = '',
+}: {
+  label: string;
+  onClick: () => void;
+  children: ReactNode;
+  attrs?: Record<`data-${string}`, string>;
+  className?: string;
+}): JSX.Element {
+  return (
+    <Tip content={label}>
+      <button
+        {...attrs}
+        type="button"
+        aria-label={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClick();
+        }}
+        className={`absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-ink-faint transition hover:bg-bg-hover ${className}`.trim()}
+      >
+        {children}
+      </button>
+    </Tip>
+  );
+}
+
 export interface RailHeaderRowProps {
   /** ① 类别图标（必填）：唯一 16px 行首槽，进行态只在外侧叠星轨（契约 49）。 */
   icon: ReactNode;

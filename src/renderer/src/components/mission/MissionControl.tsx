@@ -26,9 +26,10 @@ import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup } from '@shared/race';
 import { RACE_STAGE_ORDER, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
 import { raceCircuitRank } from '@shared/raceRoleState';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { useXAgentStore } from '../../store/xagentStore';
 import { raceStageKey, useT } from '../../i18n';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
 import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
@@ -131,6 +132,7 @@ export default function MissionControl(): JSX.Element {
   // 引擎侧后台任务仍存活/待接续的会话：回合已收尾但工作没结束，看板必须留在
   // 「活跃工作台」（主进程同样不盖 completedAt、不发完成通知，见 SessionManager）。
   const bgRunning = useBackgroundRunningIds();
+  const xagentSignals = useXAgentStore((s) => s.parentSignals);
   const races = useRaceStore((s) => s.races);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [confirmStopAll, setConfirmStopAll] = useState(false);
@@ -159,7 +161,9 @@ export default function MissionControl(): JSX.Element {
     // 必须基于全量 sessions 计算 —— 看板已折叠 chained 祖先、滤掉赛马角色/
     // sidechat/归档成员，这些不可见子孙的活动仍应把父卡顶到最新（与侧栏/
     // 托盘同口径：家族宇宙 = 全量会话，展示子集只做呈现）。
-    const familyTimes = computeFamilyTimestamps(sessions);
+    const familyTimes = computeFamilyTimestamps(
+      withDerivedFamilyNodes(sessions, xagentSignals, '__xagent__'),
+    );
     const byUpdated = (a: SessionMeta, b: SessionMeta): number =>
       (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt);
     // 进行中列走稳定排序（持 ref 快照）；最近完成列按完成时刻（completedAt），
@@ -170,7 +174,7 @@ export default function MissionControl(): JSX.Element {
     interrupted.sort(byUpdated);
     done.sort(byCompletionDesc);
     return { running, inbox, interrupted, done: done.slice(0, 30) };
-  }, [visible, sending, dispatching, bgRunning, sessions]);
+  }, [visible, sending, dispatching, bgRunning, sessions, xagentSignals]);
   // 「全部停止」只认真实回合（running / 发送或主进程投递在途）：后台任务挂起的会话
   // 主回合已收尾，对它调 cancel 停不掉引擎侧后台工作，反而会留下 userStopPending /
   // cancelRequested 挂账，误杀随后的自动接续回合（ClaudeAdapter.cancel 空窗期记账语义）。

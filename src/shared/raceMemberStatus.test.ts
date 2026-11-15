@@ -10,6 +10,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   RACE_MEMBER_BUSY_STATUSES,
+  isRaceRoleBackgroundPending,
+  isRaceSessionBusy,
   raceMemberStatus,
   type RaceMemberStatusInput,
 } from './raceMemberStatus';
@@ -94,5 +96,41 @@ describe('raceMemberStatus · RACE_MEMBER_BUSY_STATUSES', () => {
     expect(RACE_MEMBER_BUSY_STATUSES.has('idle')).toBe(false);
     expect(RACE_MEMBER_BUSY_STATUSES.has('error')).toBe(false);
     expect(RACE_MEMBER_BUSY_STATUSES.has('closed')).toBe(false);
+  });
+});
+
+describe('raceMemberStatus · backgroundPending / isRaceSessionBusy / isRaceRoleBackgroundPending', () => {
+  it('idle 且 backgroundPending=true → running，不误报「已停止」', () => {
+    expect(raceMemberStatus(input({ status: 'idle', backgroundPending: true }))).toBe('running');
+  });
+
+  it('error / closed 即使带 backgroundPending=true 仍按 stopped 收场', () => {
+    expect(raceMemberStatus(input({ status: 'error', backgroundPending: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ status: 'closed', backgroundPending: true }))).toBe('stopped');
+  });
+
+  it('finished / failed / interrupted / !active 优先级高于 backgroundPending', () => {
+    expect(raceMemberStatus(input({ finished: true, status: 'idle', backgroundPending: true }))).toBe('finished');
+    expect(raceMemberStatus(input({ failed: true, status: 'idle', backgroundPending: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'idle', backgroundPending: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ active: false, status: 'idle', backgroundPending: true }))).toBe('waiting');
+  });
+
+  it('isRaceSessionBusy 判据：undefined/忙状态为真，idle 仅在 backgroundPending 为真时保持忙碌', () => {
+    expect(isRaceSessionBusy(undefined)).toBe(true);
+    expect(isRaceSessionBusy('running')).toBe(true);
+    expect(isRaceSessionBusy('idle')).toBe(false);
+    expect(isRaceSessionBusy('idle', true)).toBe(true);
+    expect(isRaceSessionBusy('error', true)).toBe(false);
+    expect(isRaceSessionBusy('closed', true)).toBe(false);
+  });
+
+  it('isRaceRoleBackgroundPending 综合 bgDrainSessions 与实时后台计数/台账', () => {
+    expect(isRaceRoleBackgroundPending(undefined, ['s1'], { alive: 1, pending: 0 })).toBe(false);
+    expect(isRaceRoleBackgroundPending('s1', ['s1'])).toBe(true);
+    expect(isRaceRoleBackgroundPending('s1', ['s2'], { alive: 1, pending: 0 })).toBe(true);
+    expect(isRaceRoleBackgroundPending('s1', undefined, { alive: 0, pending: 1 })).toBe(true);
+    expect(isRaceRoleBackgroundPending('s1', undefined, undefined, [{ status: 'running' }])).toBe(true);
+    expect(isRaceRoleBackgroundPending('s1', undefined, { alive: 0, pending: 0 }, [{ status: 'completed' }])).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type {
@@ -43,6 +43,11 @@ import { asSubagentInspectable } from '../EngineAdapter';
 import { repairUsageInputNormalization } from '../usageInputNormalization';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import type { MessageStore } from '../messageStore';
+import {
+  readTaskSubagentTranscriptFile,
+  resolveDerivedSubagentSessionFile,
+  SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES,
+} from '../subagentTranscriptFile';
 import {
   SUBAGENT_TRANSCRIPT_CACHE_MAX,
   type LiveSession,
@@ -88,17 +93,13 @@ export interface PersistenceHost {
   onMessagesReplaced: (sessionId: string, messages: UnifiedMessage[]) => void;
   messagesFile: (sessionId: string) => string;
   diskMtimeMs: (sessionId: string) => number;
-  ompSubagentTranscriptMaxEntries: number;
+  derivedFamilyTimestamps?: (metas: readonly SessionMeta[]) => Map<string, number>;
   readHostSubagentTranscript: (
     engine: EngineId,
     parentEngineId: string,
     agentId: string,
   ) => Promise<WorkflowAgentTranscript | undefined>;
   readWorkflowAgentTranscript: (dir: string, agentId: string) => Promise<WorkflowAgentTranscript>;
-  readOmpSubagentTranscriptFile: (
-    filePath: string,
-    opts: { parentSessionFile: string; cwd?: string; fromByte: number; seqBase: number },
-  ) => Promise<WorkflowAgentTranscript>;
   stripLegacyStaleCapabilities: (meta: SessionMeta) => boolean | undefined;
 }
 
@@ -186,10 +187,15 @@ export class SessionPersistenceCoordinator {
     const ids = sub.transcriptIds ?? [];
     const primaryId = ids[0];
     let agentId: string | undefined = ids.includes(requestedAgentId) ? requestedAgentId : primaryId;
+    const meta = this.host.sessions.get(sessionId)?.meta;
     let sessionFile: string | undefined = agentId !== undefined && agentId === primaryId ? sub.sessionFile : undefined;
-    if (sessionFile === undefined && sub.sessionFile !== undefined && agentId !== undefined) {
-      const derived = join(dirname(sub.sessionFile), `${agentId}.jsonl`);
-      if (existsSync(derived)) sessionFile = derived;
+    if (sessionFile === undefined && agentId !== undefined) {
+      sessionFile = resolveDerivedSubagentSessionFile({
+        meta,
+        userDataDir: this.host.userDataDir,
+        primarySessionFile: sub.sessionFile,
+        agentId,
+      });
     }
     if (agentId === undefined && sessionFile === undefined) {
       const s = this.host.sessions.get(sessionId);
@@ -228,29 +234,29 @@ export class SessionPersistenceCoordinator {
     sessionFile: string | undefined,
   ): Promise<WorkflowAgentTranscript> {
     const s = this.host.sessions.get(sessionId);
-    const parentSessionFile = s?.meta.engineSessionId;
-    const cwd = s?.meta.cwd;
     const cached = this.subagentTranscriptCache.get(key);
     const fileToRead = sessionFile ?? cached?.sessionFile;
     const legacyIds = card.content?.subagent?.transcriptIds ?? [];
     const legacyNonPrimary = legacyIds.length > 1 && agentId !== legacyIds[0];
 
-    if (fileToRead !== undefined && parentSessionFile !== undefined) {
-      const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
-      const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
-      const fileRead = await this.host.readOmpSubagentTranscriptFile(fileToRead, {
-        parentSessionFile,
-        ...(cwd !== undefined ? { cwd } : {}),
-        fromByte,
-        seqBase,
-      });
+    const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
+    const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
+    const fileOutcome = await readTaskSubagentTranscriptFile({
+      meta: s?.meta,
+      userDataDir: this.host.userDataDir,
+      agentId,
+      fileToRead,
+      fromByte,
+      seqBase,
+    });
+    if (fileOutcome) {
+      const { result: fileRead, sessionFile: resolvedSessionFile } = fileOutcome;
       if (!fileRead.unavailable && !fileRead.missing) {
         const base = fileRead.reset || cached?.source !== 'file' ? [] : cached.entries;
         const merged = base.concat(fileRead.entries);
-        const maxEntries = this.host.ompSubagentTranscriptMaxEntries;
         const entries =
-          merged.length > maxEntries
-            ? merged.slice(merged.length - maxEntries)
+          merged.length > SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES
+            ? merged.slice(merged.length - SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES)
             : merged;
         const nextSeq =
           fileRead.nextSeq ?? (fileRead.entries.at(-1)?.seq ?? (cached?.nextSeq ?? 0) - 1) + 1;
@@ -264,7 +270,7 @@ export class SessionPersistenceCoordinator {
           ...(taskPrompt !== undefined ? { taskPrompt } : {}),
           ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
           source: 'file',
-          sessionFile: fileToRead,
+          sessionFile: resolvedSessionFile,
         });
         return {
           entries,
@@ -476,7 +482,9 @@ export class SessionPersistenceCoordinator {
     const hits: SearchHit[] = [];
     const scope = req.sessionIds ? new Set(req.sessionIds) : undefined;
     const allMetas = [...this.host.sessions.values()].map((s) => s.meta);
-    const familyTimes = computeFamilyTimestamps(allMetas);
+    const familyTimes = this.host.derivedFamilyTimestamps
+      ? this.host.derivedFamilyTimestamps(allMetas)
+      : computeFamilyTimestamps(allMetas);
     const sorted = (scope ? allMetas.filter((meta) => scope.has(meta.id)) : allMetas).sort(
       (a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
     );

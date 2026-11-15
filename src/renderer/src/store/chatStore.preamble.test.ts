@@ -66,7 +66,7 @@ describe('foldMessage question preamble ordering', () => {
       const messages: UnifiedMessage[] = [
         { kind: 'user', id: 'echo-1', turnId: 0, text: '手机提问', createdAt: 1 },
       ];
-      const next = foldMessage(messages, { type: 'turn.started', turnId: 7 });
+      const next = foldMessage(messages, { type: 'turn.started', turnId: 7 }, { dispatchOwner: { messageId: 'echo-1', origin: 'user' } });
       expect(next[0]).toMatchObject({ kind: 'user', turnId: 7 });
     });
 
@@ -74,7 +74,7 @@ describe('foldMessage question preamble ordering', () => {
       const messages: UnifiedMessage[] = [
         { kind: 'user', id: 'local-1', turnId: -1, text: '本地提问', createdAt: 1 },
       ];
-      const next = foldMessage(messages, { type: 'turn.started', turnId: 8 });
+      const next = foldMessage(messages, { type: 'turn.started', turnId: 8 }, { dispatchOwner: { messageId: 'local-1', origin: 'user' } });
       expect(next[0]).toMatchObject({ kind: 'user', turnId: 8 });
     });
   });

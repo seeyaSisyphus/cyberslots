@@ -5,7 +5,7 @@
  * 分模型明细 + 自绘 SVG 趋势图。数据通过远程 RPC `usage.stats` 从桌面主进程获取。
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, LayoutGrid, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
@@ -17,7 +17,13 @@ import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
-import { antigravityAccountPoolToOmpQuota, antigravityVisibleAccounts, type AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import {
+  antigravityAccountPoolToOmpQuota,
+  antigravityQuotaTone,
+  antigravityVisibleAccounts,
+  type AntigravityAccountPoolSnapshot,
+  type AntigravityQuotaTone,
+} from '@shared/antigravity';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
 import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
@@ -602,7 +608,10 @@ export default function UsageStatsTab(): JSX.Element {
           {omp?.ok && omp.accounts.length > 0 && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
               <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Oh My Pi</h2>
-              <div className="space-y-2">
+              <div
+                className="divide-y divide-[color-mix(in_srgb,var(--line)_45%,transparent)] overflow-hidden rounded-xl"
+                style={{ background: 'var(--bg-input)' }}
+              >
                 {omp.accounts.map((acc, i) => (
                   <OmpAccountRow key={acc.label ?? acc.email ?? i} account={acc} lang={lang} />
                 ))}
@@ -639,7 +648,10 @@ export default function UsageStatsTab(): JSX.Element {
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (
-                <div className="space-y-2">
+                <div
+                  className="divide-y divide-[color-mix(in_srgb,var(--line)_45%,transparent)] overflow-hidden rounded-xl"
+                  style={{ background: 'var(--bg-input)' }}
+                >
                   {antigravityQuota.accounts.map((account, i) => (
                     <OmpAccountRow key={account.label ?? account.email ?? i} account={account} lang={lang} />
                   ))}
@@ -746,31 +758,95 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
   );
 }
 
-/** 通道 → 徽标（与桌面 `channelTheme` 同构）。`gemini-argon` = Gemini 4 Argon
- *  独立周桶，方案 B：独立第 3 徽标组，紫青与 Gemini 主池蓝拉开。 */
-function mobileChannelStyle(channel?: string): { name: string; badgeClass: string } {
-  if (channel === 'gemini-argon') {
-    return {
-      name: 'Gemini Argon',
-      badgeClass: 'text-violet-600 dark:text-violet-400 bg-violet-500/10 border border-violet-500/20',
-    };
-  }
-  if (channel === 'gemini') {
-    return {
-      name: 'Gemini',
-      badgeClass: 'text-blue-600 dark:text-blue-400 bg-blue-500/10 border border-blue-500/20',
-    };
-  }
-  if (channel === 'claude') {
-    return {
-      name: 'Claude',
-      badgeClass: 'text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20',
-    };
-  }
-  return {
-    name: channel ? channel.toUpperCase() : 'Model',
-    badgeClass: 'text-ink-soft bg-bg-hover border border-line',
-  };
+const QUOTA_TONE_CSS: Record<AntigravityQuotaTone, string> = {
+  ok: 'var(--ok)',
+  warn: 'var(--warn)',
+  err: 'var(--err)',
+};
+
+/** 通道短展示名（手机用量页保持精简：Claude / Gemini / Argon）。 */
+function mobileChannelName(channel?: string, channelLabel?: string): string {
+  if (channel === 'claude') return 'Claude';
+  if (channel === 'gemini') return 'Gemini';
+  if (channel === 'gemini-argon') return 'Argon';
+  return channelLabel ?? (channel ? channel.toUpperCase() : 'Model');
+}
+
+function windowPercent(w: OmpQuotaWindow): number | undefined {
+  if (w.remainingFraction == null || !Number.isFinite(w.remainingFraction)) return undefined;
+  return Math.max(0, Math.min(100, Math.round(w.remainingFraction * 100)));
+}
+
+/** 通道最低剩余比例（统一口径：`min(5h, 7d)`，单窗口通道自然等于自身）。 */
+function channelMinPercent(windows: OmpQuotaWindow[]): number | undefined {
+  const remains = windows.map(windowPercent).filter((v): v is number => v !== undefined);
+  return remains.length > 0 ? Math.min(...remains) : undefined;
+}
+
+/** 极简垂直水位胶囊：圆角玻璃框 + 从底向上按木桶最小值填充的液面与健康色阶。 */
+function QuotaLevelGlyph({ percent }: { percent: number }): JSX.Element {
+  const clipId = `quota-tank-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  const tone = antigravityQuotaTone(clamped);
+  const color = QUOTA_TONE_CSS[tone];
+  const innerX = 2.1;
+  const innerY = 2.1;
+  const innerW = 5.8;
+  const innerH = 9.8;
+  const fillH = clamped <= 0 ? 0 : Math.max(1.8, (clamped / 100) * innerH);
+  const fillY = innerY + (innerH - fillH);
+  const borderColor =
+    tone === 'err'
+      ? 'color-mix(in srgb, var(--err) 72%, var(--line))'
+      : `color-mix(in srgb, ${color} 45%, var(--line))`;
+  const trackBg =
+    clamped <= 0
+      ? 'color-mix(in srgb, var(--err) 10%, transparent)'
+      : 'color-mix(in srgb, var(--line) 24%, transparent)';
+
+  return (
+    <svg
+      width="10"
+      height="14"
+      viewBox="0 0 10 14"
+      fill="none"
+      aria-hidden="true"
+      data-quota-level={clamped}
+      data-quota-tone={tone}
+      className="shrink-0"
+    >
+      <defs>
+        <clipPath id={clipId}>
+          <rect x={innerX} y={innerY} width={innerW} height={innerH} rx="1.4" />
+        </clipPath>
+      </defs>
+      <rect
+        x="0.8"
+        y="0.8"
+        width="8.4"
+        height="12.4"
+        rx="2.6"
+        fill={trackBg}
+        stroke={borderColor}
+        strokeWidth="1.15"
+      />
+      {fillH > 0 && (
+        <g clipPath={`url(#${clipId})`}>
+          <rect x={innerX} y={fillY} width={innerW} height={fillH} fill={color} fillOpacity={0.86} />
+          {clamped < 96 && <rect x={innerX} y={fillY} width={innerW} height="0.9" fill={color} />}
+        </g>
+      )}
+    </svg>
+  );
+}
+
+/** 账号汇总状态圆点色：全健康(>30%)→绿、含低余量/部分耗尽→琥珀、全耗尽→红。 */
+function accountStatusColor(windows: OmpQuotaWindow[]): string | undefined {
+  const remains = windows.map(windowPercent).filter((v): v is number => v !== undefined);
+  if (remains.length === 0) return undefined;
+  if (remains.every((v) => v <= 0)) return 'var(--err)';
+  if (remains.some((v) => v <= 30)) return 'var(--warn)';
+  return 'var(--ok)';
 }
 
 function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
@@ -805,13 +881,13 @@ function groupMobileWindows(windows: OmpQuotaWindow[]): Array<{ channel: string;
 export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: string }): JSX.Element {
   const groups = groupMobileWindows(account.windows);
   const title = account.label ?? account.email;
-  const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
+  const statusColor = accountStatusColor(account.windows);
   if (account.pending) {
     return (
-      <div className="rounded-xl p-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
+      <div className="px-3 py-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
         {title && (
-          <div className="mb-2.5 flex items-center justify-between gap-2">
-            <span className="truncate font-medium text-[12px]" style={{ color: 'var(--ink)' }}>{title}</span>
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="truncate text-[12.5px] font-semibold" style={{ color: 'var(--ink)' }}>{title}</span>
           </div>
         )}
         <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
@@ -821,69 +897,99 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
       </div>
     );
   }
+  // 方案 Y（左 1fr 水位+短通道名，右侧三列与套餐余量卡片同轴右对齐）：
+  // 通道按 `min(5h, 7d)` 绘制水位与色阶，并在跨双窗口行时垂直居中对齐。
+  const cdByWindow = new Map(account.windows.map((w) => [w, countdown(w.resetsAt)]));
+  const hasAnyCd = [...cdByWindow.values()].some(Boolean);
+  let nextRow = 1;
+  const channelLayouts = groups.map((g, gi) => {
+    const spacerRow = gi > 0 ? nextRow++ : undefined;
+    const startRow = nextRow;
+    nextRow += g.windows.length;
+    return { group: g, spacerRow, startRow };
+  });
+  const gridCols = hasAnyCd
+    ? (lang === 'zh' ? 'grid-cols-[1fr_auto_auto_minmax(60px,auto)]' : 'grid-cols-[1fr_auto_auto_minmax(44px,auto)]')
+    : 'grid-cols-[1fr_auto_auto]';
+
   return (
-    <div className="rounded-xl p-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
+    <div className="px-3 py-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
       {title && (
         <div className="mb-2.5 flex items-center justify-between gap-2">
-          <span className="truncate font-medium text-[12px]" style={{ color: 'var(--ink)' }}>
+          <span className="truncate text-[12.5px] font-semibold leading-snug" style={{ color: 'var(--ink)' }}>
             {title}
           </span>
-          {hasRemain && (
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: 'var(--ok)' }} />
+          {statusColor && (
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: statusColor }} />
           )}
         </div>
       )}
-      <div className="space-y-2.5">
-        {groups.map((g) => {
-          const fam = mobileChannelStyle(g.channel);
-          // 契约 86：多行时间窗必须三列 Grid 对齐 —— 标签 1fr 左对齐，百分比
-          // 列 justify-self-end（`%` 绝对右对齐），倒计时列 justify-self-start
-          // （多行「恢复」同一条垂线）。整组共用一个 Grid，列轨道跨行共享。
-          const cds = g.windows.map((w) => countdown(w.resetsAt));
-          const hasAnyCd = cds.some((cd) => Boolean(cd));
+      <div className={`grid ${gridCols} items-baseline gap-x-2.5 gap-y-0.5 tabular-nums`}>
+        {channelLayouts.map(({ group: g, spacerRow, startRow }) => {
+          const channelName = mobileChannelName(g.channel, g.channelLabel);
+          const minRemain = channelMinPercent(g.windows);
+          const spanCount = g.windows.length;
           return (
-            <div key={g.channel} className="space-y-1.5">
-              <div className="flex items-center gap-1.5">
-                <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${fam.badgeClass}`}>
-                  {g.channelLabel ?? fam.name}
+            <Fragment key={g.channel}>
+              {spacerRow !== undefined && (
+                <div
+                  aria-hidden="true"
+                  className="h-2"
+                  style={{ gridColumn: '1 / -1', gridRow: spacerRow }}
+                />
+              )}
+              <div
+                className="flex min-w-0 items-center gap-2 self-center pr-2"
+                style={{
+                  gridColumn: 1,
+                  gridRow: spanCount > 1 ? `${startRow} / span ${spanCount}` : startRow,
+                }}
+              >
+                {minRemain != null ? (
+                  <QuotaLevelGlyph percent={minRemain} />
+                ) : (
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ background: 'var(--ink-faint)' }}
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="truncate text-[12px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+                  {channelName}
                 </span>
               </div>
-              <div
-                className={`grid ${hasAnyCd ? 'grid-cols-[1fr_auto_auto]' : 'grid-cols-[1fr_auto]'} items-center gap-x-2.5 gap-y-0 tabular-nums text-[11px]`}
-              >
-                {g.windows.map((w, wi) => {
-                  const remain = w.remainingFraction == null ? undefined : Math.max(0, Math.round(w.remainingFraction * 100));
-                  const color = remain == null ? 'var(--ink-faint)' : remain > 30 ? 'var(--ok)' : remain > 10 ? 'var(--warn)' : 'var(--err)';
-                  const cd = cds[wi];
-                  const label = mobileWindowLabel(w, lang);
-                  return (
-                    <Fragment key={`${w.channel ?? ''}-${w.windowId}`}>
-                      <span style={{ color: 'var(--ink-faint)' }}>{label}</span>
-                      <span className="justify-self-end text-right font-semibold" style={{ color }}>
-                        {remain != null ? `${remain}%` : '—'}
-                      </span>
-                      {hasAnyCd && (
-                        <span className="justify-self-start text-left text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                          {cd ? (lang === 'zh' ? `恢复 ${cd}` : cd) : ''}
-                        </span>
-                      )}
-                      <div
-                        className="relative col-span-full mb-1.5 mt-1 h-1 w-full overflow-hidden rounded-full last:mb-0"
-                        style={{ background: 'var(--line)' }}
+              {g.windows.map((w, wi) => {
+                const remain = windowPercent(w);
+                const color = remain == null ? 'var(--ink-faint)' : QUOTA_TONE_CSS[antigravityQuotaTone(remain)];
+                const cd = cdByWindow.get(w);
+                const label = mobileWindowLabel(w, lang);
+                const row = startRow + wi;
+                return (
+                  <Fragment key={`${w.channel ?? ''}-${w.windowId}`}>
+                    <span
+                      className="self-baseline text-[11px]"
+                      style={{ gridColumn: 2, gridRow: row, color: 'var(--ink-faint)' }}
+                    >
+                      {label}
+                    </span>
+                    <span
+                      className="justify-self-end self-baseline text-right text-[12.5px] font-semibold"
+                      style={{ gridColumn: 3, gridRow: row, color }}
+                    >
+                      {remain != null ? `${remain}%` : '—'}
+                    </span>
+                    {hasAnyCd && (
+                      <span
+                        className="justify-self-start self-baseline text-left text-[10.5px]"
+                        style={{ gridColumn: 4, gridRow: row, color: 'var(--ink-faint)' }}
                       >
-                        <span
-                          className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300"
-                          style={{
-                            width: `${remain ?? 0}%`,
-                            background: color,
-                          }}
-                        />
-                      </div>
-                    </Fragment>
-                  );
-                })}
-              </div>
-            </div>
+                        {cd ? (lang === 'zh' ? `恢复 ${cd}` : cd) : ''}
+                      </span>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </Fragment>
           );
         })}
       </div>

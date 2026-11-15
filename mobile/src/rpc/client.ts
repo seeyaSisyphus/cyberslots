@@ -141,6 +141,8 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 引擎目录：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
   // 冷启动实测可达 4–46s（20s 默认值会把设置页的模型/档位选择器砍成空表）。
   'engine.settingsCatalog': 60_000,
+  'xagent.dispatchReturn': 60_000,
+  'xagent.cancel': 30_000,
 };
 
 // ================================================ 中继故障切换（PTC）纯函数层

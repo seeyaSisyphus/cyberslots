@@ -106,14 +106,18 @@ export function antigravityCliLogDir(env?: NodeJS.ProcessEnv): string {
   return join(geminiHome, 'antigravity-cli', 'log');
 }
 
+function latestAntigravityLogFile(logDir: string, pid?: number): string | undefined {
+  const suffix = pid ? `-${pid}.log` : '.log';
+  const files = readdirSync(logDir)
+    .filter((name) => name.startsWith('acp-server-') && name.endsWith(suffix))
+    .map((name) => join(logDir, name));
+  return files.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+}
+
 /** 回合开始时记下当前 ACP 进程日志的文件与偏移，避免把历史错误当成本回合原因。 */
 export function antigravityFailureLogMark(logDir: string, pid?: number): AntigravityFailureLogMark | undefined {
   try {
-    const suffix = pid ? `-${pid}.log` : '.log';
-    const files = readdirSync(logDir)
-      .filter((name) => name.startsWith('acp-server-') && name.endsWith(suffix))
-      .map((name) => join(logDir, name));
-    const file = files.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+    const file = latestAntigravityLogFile(logDir, pid);
     return file ? { file, offset: statSync(file).size } : undefined;
   } catch {
     return undefined;
@@ -128,19 +132,51 @@ function readFdTail(fd: number, start: number, size: number): string {
   return buffer.toString('utf8');
 }
 
+function readLogTail(file: string, offset: number): { nextOffset: number; detail?: AntigravityFailureDetail } {
+  const stat = statSync(file);
+  if (stat.size === offset) return { nextOffset: offset };
+  const effectiveOffset = stat.size < offset ? 0 : offset;
+  const start = Math.max(effectiveOffset, stat.size - LOG_TAIL_BYTES);
+  const fd = openSync(file, 'r');
+  try {
+    return { nextOffset: stat.size, detail: parseAntigravityFailureLog(readFdTail(fd, start, stat.size)) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** 只读取回合标记之后新增的日志，并从中提取可展示的真实错误。 */
 export function readAntigravityFailureLog(mark: AntigravityFailureLogMark): AntigravityFailureDetail | undefined {
   try {
-    const stat = statSync(mark.file);
-    if (stat.size <= mark.offset) return undefined;
-    const start = Math.max(mark.offset, stat.size - LOG_TAIL_BYTES);
-    const fd = openSync(mark.file, 'r');
-    try {
-      return parseAntigravityFailureLog(readFdTail(fd, start, stat.size));
-    } finally {
-      closeSync(fd);
-    }
+    return readLogTail(mark.file, mark.offset).detail;
   } catch {
     return undefined;
+  }
+}
+
+export interface AntigravityFailurePollResult {
+  mark: AntigravityFailureLogMark | undefined;
+  detail: AntigravityFailureDetail | undefined;
+}
+
+/** 增量轮询自起接续回合期间新增的 ACP 进程日志，推进游标避免同波日志重复告警。 */
+export function pollAntigravityFailureLog(
+  mark: AntigravityFailureLogMark | undefined,
+  logDir: string,
+  pid?: number,
+): AntigravityFailurePollResult {
+  try {
+    let target = mark;
+    const latest = latestAntigravityLogFile(logDir, pid);
+    if (!target) {
+      if (!latest) return { mark: undefined, detail: undefined };
+      target = { file: latest, offset: pid === undefined ? statSync(latest).size : 0 };
+    } else if (latest && latest !== target.file) {
+      target = { file: latest, offset: pid === undefined ? statSync(latest).size : 0 };
+    }
+    const read = readLogTail(target.file, target.offset);
+    return { mark: { file: target.file, offset: read.nextOffset }, detail: read.detail };
+  } catch {
+    return { mark, detail: undefined };
   }
 }

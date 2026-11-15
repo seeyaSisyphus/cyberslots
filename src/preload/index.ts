@@ -10,7 +10,9 @@ import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
+import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
+import type { XAgentTaskPublicView } from '@shared/xagent';
 
 // 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
 // additionalArguments 传到这里。必须在页面脚本执行前同步设置
@@ -209,11 +211,20 @@ const api: CyberSlotsApi = {
   piCatalogGet: (force) => ipcRenderer.invoke(IPC.piCatalogGet, force),
   antigravityCatalogGet: (force, slot) => ipcRenderer.invoke(IPC.antigravityCatalogGet, force, slot),
   antigravityAccountsGet: (refresh) => ipcRenderer.invoke(IPC.antigravityAccountsGet, refresh),
+  antigravityAccountAdd: () => ipcRenderer.invoke(IPC.antigravityAccountAdd),
+  antigravityAccountRemove: (slot) => ipcRenderer.invoke(IPC.antigravityAccountRemove, slot),
   antigravityAccountSelect: (slot) => ipcRenderer.invoke(IPC.antigravityAccountSelect, slot),
   antigravityAccountLogin: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogin, slot),
   antigravityAccountAuthSubmit: (slot, input) => ipcRenderer.invoke(IPC.antigravityAccountAuthSubmit, slot, input),
   antigravityAccountLoginCancel: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLoginCancel, slot),
   antigravityAccountLogout: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogout, slot),
+  antigravityWarmupStatus: () => ipcRenderer.invoke(IPC.antigravityWarmupStatus),
+  antigravityWarmupRun: (slots) => ipcRenderer.invoke(IPC.antigravityWarmupRun, slots),
+  onAntigravityWarmupUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, status: AntigravityWarmupStatus): void => listener(status);
+    ipcRenderer.on(IPC.antigravityWarmupUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.antigravityWarmupUpdated, wrapped);
+  },
   qoderCatalogGet: (force) => ipcRenderer.invoke(IPC.qoderCatalogGet, force),
   onDshCatalogUpdated: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, catalog: DshCatalog): void => listener(catalog);
@@ -580,6 +591,27 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, metrics: DevicePerformanceMetrics): void => listener(metrics);
     ipcRenderer.on(IPC.deviceMetrics, wrapped);
     return () => ipcRenderer.removeListener(IPC.deviceMetrics, wrapped);
+  },
+  xagentTasks: (sessionId) => ipcRenderer.invoke(IPC.xagentTasks, sessionId),
+  xagentParentSignals: () => ipcRenderer.invoke(IPC.xagentParentSignals),
+  xagentCancel: (taskId, parentSessionId) => ipcRenderer.invoke(IPC.xagentCancel, taskId, parentSessionId),
+  xagentReturnDispatch: (parentSessionId) => ipcRenderer.invoke(IPC.xagentReturnDispatch, parentSessionId),
+  xagentComposerPresence: (sessionId, active) => ipcRenderer.send(IPC.xagentComposerPresence, sessionId, active),
+  onXAgentTasksChanged: (listener) => {
+    const wrapped = (
+      _e: Electron.IpcRendererEvent,
+      payload: { parentSessionId: string; tasks: XAgentTaskPublicView[] },
+    ): void => listener(payload);
+    ipcRenderer.on(IPC.xagentTasksChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.xagentTasksChanged, wrapped);
+  },
+  onXAgentAskReturnReady: (listener) => {
+    const wrapped = (
+      _e: Electron.IpcRendererEvent,
+      payload: { parentSessionId: string; tasks: XAgentTaskPublicView[] },
+    ): void => listener(payload);
+    ipcRenderer.on(IPC.xagentAskReturnReady, wrapped);
+    return () => ipcRenderer.removeListener(IPC.xagentAskReturnReady, wrapped);
   },
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile: (file) => webUtils.getPathForFile(file),

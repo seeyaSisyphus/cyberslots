@@ -131,6 +131,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     Object.values(s.races).some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
   );
   const ui = useChatStore((s) => s.ui[sessionId]);
+  const pending = useChatStore((s) => s.pendingMessages[sessionId]) ?? EMPTY_MESSAGES;
   const creating = useChatStore((s) => s.creating);
   // 发送/主进程投递在途（用户刚发消息、引擎尚未回 starting/running 的窗口），
   // 心跳与忙碌提示统一按「启动中」处理，避免误显空闲或「执行中」。
@@ -202,7 +203,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const [migrateOpen, setMigrateOpen] = useState(false);
   const [migrateInspect, setMigrateInspect] = useState<WorktreeInspectResult | null>(null);
 
-  const messages = ui?.messages ?? EMPTY_MESSAGES;
+  const persistedMessages = ui?.messages ?? EMPTY_MESSAGES;
+  const messages = useMemo(
+    () => (pending.length > 0 ? [...persistedMessages, ...pending] : persistedMessages),
+    [persistedMessages, pending],
+  );
   const isWork = meta?.chatMode === 'work';
   // 定时任务徽标：只统计绑定到本会话的任务；hover 显示数量与最近一次触发时刻。
   const cronTasks = useChatStore((s) => s.cronTasks);

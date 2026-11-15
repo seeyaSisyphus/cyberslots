@@ -37,6 +37,8 @@ export interface McpServerScriptConfig {
   notReadyText: string;
   /** 转发失败（含超时）文案前缀，后接 err.message。 */
   timeoutTextPrefix: string;
+  /** 单次 /call 超时预算（ms）；缺省用 MCP_SCRIPT_TIMEOUT_MS。 */
+  callTimeoutMs?: number;
 }
 
 /** 两域配置（差异唯一清单）：server 名一律取自 @shared/extensionRegistry。 */
@@ -111,6 +113,7 @@ async function callTool(name, args) {
     return { content: [{ type: 'text', text: NOT_READY_TEXT }], isError: true };
   }
   let res;
+  let text;
   try {
     res = await fetch(url, {
       method: 'POST',
@@ -120,14 +123,14 @@ async function callTool(name, args) {
         // 受管 stdio 子进程身份标记：主进程据此区分本机其它进程的直连调用（审计）。
         'x-cyberslots-client': 'mcp-stdio pid=' + process.pid,
       },
-      body: JSON.stringify({ sessionId: SESSION_ID, name, args: args || {} }),
-      // 主进程最坏路径 = 审批 120s + 工具 30s；留 30s 余量，防引擎侧无限挂起。
-      signal: AbortSignal.timeout(${MCP_SCRIPT_TIMEOUT_MS}),
+      body: JSON.stringify({ sessionId: SESSION_ID, callId: globalThis.crypto?.randomUUID?.(), name, args: args || {} }),
+      // 主进程最坏路径（如 审批 120s + 工具 30s）；按域配置并留余量，防引擎侧无限挂起。
+      signal: AbortSignal.timeout(${cfg.callTimeoutMs ?? MCP_SCRIPT_TIMEOUT_MS}),
     });
+    text = await res.text();
   } catch (err) {
     return { content: [{ type: 'text', text: TIMEOUT_TEXT_PREFIX + ((err && err.message) || String(err)) }], isError: true };
   }
-  const text = await res.text();
   let payload;
   try { payload = JSON.parse(text); } catch { payload = { content: [{ type: 'text', text }] }; }
   if (!res.ok) {

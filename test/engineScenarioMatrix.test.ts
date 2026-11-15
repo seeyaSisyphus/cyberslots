@@ -37,7 +37,6 @@ const SCENARIOS = [
   'question-multi',
   'shell',
   'shell-error',
-  'steer',
   'subagent',
 ] as const;
 

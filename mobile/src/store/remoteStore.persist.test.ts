@@ -208,3 +208,29 @@ describe('remoteStore persist —— draftFiles 口径', () => {
     expect(persisted.draftFiles['s-0']).toEqual([{ name: 'f0-new', path: '/p/0' }]);
   });
 });
+
+describe('remoteStore persist —— queues retryAt 口径', () => {
+  it('retryAt 有值时按原值落盘，未设置时不写 undefined 键', () => {
+    const withRetry: QueuedMessage = {
+      id: 'q-retry',
+      text: '重试消息',
+      createdAt: 1_700_000_000_000,
+      retryNonce: 'nonce-1',
+      retryAt: 1_700_000_005_000,
+    };
+    const withoutRetry: QueuedMessage = {
+      id: 'q-plain',
+      text: '普通消息',
+      createdAt: 1_700_000_001_000,
+      synced: true,
+    };
+    useRemoteStore.setState({ queues: { 's-retry': [withRetry, withoutRetry] } });
+
+    const persisted = partialize();
+    const list = persisted.queues['s-retry'];
+    expect(list).toHaveLength(2);
+    expect(list[0].retryAt).toBe(1_700_000_005_000);
+    expect('retryAt' in list[1]).toBe(false);
+  });
+});
+

@@ -3,8 +3,8 @@
  *
  * 钉住语义：
  *  ① 引擎真确认（flush confirmed=true）只发 user.echo，不写协议审计；
- *  ② 60s 超时兜底发 user.echo + 恰好一次 `steer-unconfirmed` 审计（文案秒数
- *     按实际 timeoutMs 计算），并清登记；
+ *  ② 60s 超时只发恰好一次 `steer-unconfirmed` 审计（文案秒数按实际
+ *     timeoutMs 计算），保留登记且不合成 user.echo；
  *  ③ cancel / clear / 会话已删三条路径都不补发、不审计；
  *  ④ 同 messageId 重复 track 只保留一个定时器；hasPending 与登记同生共死。
  */
@@ -66,7 +66,7 @@ describe('SteerEchoTracker', () => {
     tracker.track('s1', 'm1', '补一句', ['C:/tmp/a.png']);
     expect(tracker.hasPending('s1')).toBe(true);
 
-    tracker.flush('s1', 'm1', 7, true);
+    tracker.flush('s1', 'm1', 7);
 
     expect(events).toHaveLength(1);
     expect(events[0]).toEqual({
@@ -78,21 +78,17 @@ describe('SteerEchoTracker', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('超时兜底：发 user.echo + 恰好一次 steer-unconfirmed 审计并清登记', async () => {
+  it('超时：只写 steer-unconfirmed 审计，保留挂起且不伪造回显', async () => {
     const { tracker, events, audits } = makeTracker({ engines: { s1: 'claude' } });
     tracker.track('s1', 'm1', '补一句');
 
     await vi.advanceTimersByTimeAsync(STEER_CONFIRM_TIMEOUT_MS);
 
-    expect(events).toHaveLength(1);
-    expect(events[0]).toEqual({
-      sessionId: 's1',
-      event: { type: 'user.echo', turnId: 0, text: '补一句', attachments: undefined, messageId: 'm1' },
-    });
+    expect(events).toHaveLength(0);
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ engine: 'claude', kind: 'steer-unconfirmed', detail: 'steer' });
     expect(audits[0]!.raw).toContain('60s');
-    expect(tracker.hasPending('s1')).toBe(false);
+    expect(tracker.hasPending('s1')).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -119,7 +115,7 @@ describe('SteerEchoTracker', () => {
     expect(audits).toHaveLength(0);
   });
 
-  it('clear 只清该会话全部定时器，其他会话照常兜底', async () => {
+  it('clear 只清该会话全部定时器，其他会话超时只审计且仍可真确认', async () => {
     const { tracker, events, audits, sessions } = makeTracker({ engines: { s1: 'claude', s2: 'claude' } });
     sessions.add('s2');
     tracker.track('s1', 'm1', '一');
@@ -132,9 +128,11 @@ describe('SteerEchoTracker', () => {
     expect(tracker.hasPending('s1')).toBe(false);
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(STEER_CONFIRM_TIMEOUT_MS);
+    expect(events).toHaveLength(0);
+    expect(audits).toHaveLength(1);
+    tracker.flush('s2', 'm3');
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ sessionId: 's2', event: { type: 'user.echo', messageId: 'm3' } });
-    expect(audits).toHaveLength(1);
   });
 
   it('会话已删除：到点只清登记，不回显不审计', async () => {
@@ -150,13 +148,15 @@ describe('SteerEchoTracker', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('同 messageId 重复 track 只保留一个定时器，回显取最后一次文本', async () => {
+  it('同 messageId 重复 track 只保留一个定时器，真实回显取最后一次文本', async () => {
     const { tracker, events } = makeTracker({ engines: { s1: 'claude' } });
     tracker.track('s1', 'm1', '旧文本');
     tracker.track('s1', 'm1', '新文本');
 
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(STEER_CONFIRM_TIMEOUT_MS);
+    expect(events).toHaveLength(0);
+    tracker.flush('s1', 'm1');
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ event: { text: '新文本', messageId: 'm1' } });
   });
@@ -166,7 +166,7 @@ describe('SteerEchoTracker', () => {
     expect(tracker.hasPending('s1')).toBe(false);
     tracker.track('s1', 'm1', '补一句');
     expect(tracker.hasPending('s1')).toBe(true);
-    tracker.flush('s1', 'm1', 0, true);
+    tracker.flush('s1', 'm1', 0);
     expect(tracker.hasPending('s1')).toBe(false);
 
     tracker.track('s1', 'm2', '补一句');

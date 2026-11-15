@@ -50,6 +50,19 @@ describe('mcpToolHints 文案组装', () => {
   it('两者均未注入返回空串（调用方跳过追加）', () => {
     expect(mcpInjectedToolHint({ browser: false, computer: false })).toBe('');
   });
+
+  it('仅注入 agents 或与 browser/computer 合并时包含 cyberslots-agents 提示', () => {
+    const agentsOnly = mcpInjectedToolHint({ browser: false, computer: false, agents: true });
+    expect(agentsOnly).toContain('cyberslots-agents');
+    expect(agentsOnly).toContain('mcp__cyberslots-agents__agent_spawn');
+    expect(agentsOnly).not.toContain('cyberslots-browser');
+
+    setMainLang('en');
+    const merged = mcpInjectedToolHint({ browser: true, computer: false, agents: true });
+    expect(merged).toContain('[Tool notice]');
+    expect(merged).toContain('[Cross-engine subagent notice]');
+    expect(merged).toContain('cyberslots-agents');
+  });
 });
 
 describe('codexDeveloperInstructionsArgs（-c developer_instructions= 注入）', () => {

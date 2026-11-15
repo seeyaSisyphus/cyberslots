@@ -108,7 +108,7 @@
 - **compact**：需 ACP 正式压缩入口、完成状态与压缩后水位回流；四项齐全后再恢复适配器方法、native 声明、压缩卡、双端入口与 conformance 正锚点。
 - **Goal**：需创建/暂停/恢复/清除、active/paused/complete/blocked 状态事件、用量与续跑语义；齐全后再恢复 `setGoal` / `controlGoal` / `goal.update` 与双端 GoalBar。
 - **后台任务与异步子代理**：当前身份/终态依赖本地 `transcript_full.jsonl` 的 `GENERIC`/`SYSTEM_MESSAGE`；ACP 仍没有 task_started/task_notification 直连事件。每次升级必须复核转录路径、回执文案、`plannerStep + 1 + callIndex` 关系与 `conversationId` 字段，缺失时只允许有界降级，不得把回执当终态。
-- **原生 fork/delete 与逐子代理过程流/用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 只有成员卡，没有 Roster/Posts 事件流，不虚构 board。
+- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 只有成员卡，没有 Roster/Posts 事件流，不虚构 board。**（逐子代理「过程流」已于 2026-11-15 由本地 brain 转录补齐，见 §13，不再属本条待办。）**
 - **费用字段**：`usage_update.cost` 已归一并有模拟测试，但真机 1.5.8 录制未出现；上游补字段后重录再宣称真机费用。
 - **额度**：ACP 需提供账号级剩余量、窗口、重置时间与模型池分项，才能替换 `/usage` 的 stream-json 例外。
 - 每次恢复能力必须同步 `src/shared/engineCapabilities.ts`、适配器、双端入口、能力锚点与 conformance；不得只恢复实现而漏声明，也不得只改声明而假报支持。
@@ -120,6 +120,85 @@
 - `npm run typecheck`（node/web/mobile/tests）、`npm run lint`、`npm run build`、`npm run build:mobile`、桌面目录包与独立 Linux 目录包构建通过；夹具隐私 381 个 0 命中；按契约 417 **未跑全量**。
 - 真实链路证据：原生绑定成功后收到子会话完成通知，父 ACP 进程继续自起接续；截图中的已收灰历史卡不会自动改写，新派发才按新逻辑运行。**待用户实测**。
 
+## 13. 子代理执行过程流接入（本地 brain 转录尾随 + 完整历史直读，2026-11-15）
+
+### 13.1 背景与现场取证
+
+用户问「agy 的 subagent 没法录到执行过程吗」。核对结论是**能录，但本端当时没接**：
+
+- **ACP 父流确实不带子代理过程**：父会话 `session/update` 对 `invoke_subagent` 只有 `tool_call`（入参 `Prompt` / `Role` / `TypeName`）与派发回执，**没有** `parent_tool_use_id`，也没有子代理内部的 `thinking` / `text` / `tool_call` 帧。
+- **但 agy 自己把子代理过程落盘了**：真机实测（agy 1.5.8）派发一个 `research` 子代理后，子会话目录
+  `<appDataDir>/brain/<childConversationId>/.system_generated/logs/transcript_full.jsonl` **按 step 增量写入**：
+  - `step 0` `SYSTEM / SYSTEM_MESSAGE` = 父代理派发的任务书；
+  - `step 1` `MODEL / PLANNER_RESPONSE` = 思考正文 + 工具调用（入参）+ token 三桶；
+  - `step 2..4` `MODEL / GENERIC` = 各工具的**完整输出**（无截断）；
+  - 后续 step 为最终回复与收尾 token 统计。
+  - 写入时机：子代理**尚未**把结果发回父会话时，子目录里就已经有 6 行（18KB）——即**按 step 落盘，不必等整个子代理跑完**。
+  - `transcript.jsonl` 是同内容的**截断版**（大工具输出标 `truncated_fields: ["content"]`），完整历史必须读 `transcript_full.jsonl`。
+- **可解析性**：仓库既有 `parseAntigravityTranscriptStep` / `buildTranscriptToolCallUpdate` 直接吃这套 JSONL —— 实跑 8 行全部解析为 `planner` / `generic`，思考、正文、工具入参、`toolKind` 映射（`read_file` → `kind: 'read'`）都正常。
+
+### 13.2 改法
+
+- **实时尾随（`src/main/engine/antigravity/antigravitySubagentTranscript.ts`）** —— 新增 `AntigravitySubagentTranscriptTailer`：按子会话 `conversationId` 独立尾随其 `transcript_full.jsonl`，经共享 `SubagentStream` 归一为 `think` / `tool_call` / `tool_result` / `text` 条目；跳过 `step 0` 的父派发帧（它会被误认成 `subagentMessage`，触发假的子代理完成结算）；同卡多成员用 `seqBase` 与 `toolCallId` 前缀隔离；文件被压缩截短时跳过已消费的 `stepIndex`，不重复写入。
+- **控制器接线（`antigravitySubagentController.ts`）** —— `dispatch` 绑定 `childId` 后启动尾随，运行中持续把 `progress.line` / `progress.transcript` 与 `subagent.sessionFile` 写回父卡；`complete` / `interrupt` 时同步冲刷末段并清理定时器。
+- **完整历史直读（`src/main/engine/subagentTranscriptFile.ts`）** —— 新增按引擎布局分流的直读器（`subagentTranscriptFileLayoutOf`：`antigravity-brain` / `omp-sibling`）：agy 侧按 `childId` + 账号槽定位子会话转录，omp 侧沿用既有同目录派生；**路径必须锚定**（`realpath` 同目录校验），绝不读锚外的任意 `.jsonl`。
+- **能力声明** —— `SUBAGENT_CARD_FIELDS.antigravity.transcript` 由 `unsupported` 升级为 `native`（此前声明的理由「agy ACP 父流拿不到子代理内部过程流」只对协议面成立，未覆盖本地转录旁路）。
+- **模块文档同步** —— `docs/features/04-342-antigravity-acp-boundary.md` 的「待官方能力与升级复核清单」中「原生 fork/delete 与逐子代理过程流/用量」一条同步改写：过程流**已**由本地 brain 转录补齐，剩 `fork/delete` 与逐子代理**用量**仍待 ACP 正式通道。
+
+### 13.3 验证
+
+- 定向 `npx vitest run src/main/engine/antigravity/` **37 文件 / 476 例全绿**（含新增 `antigravitySubagentTranscript.test.ts`：工具入参保真、`GENERIC(RUNNING→DONE)` 状态迁移、文件截短跳重、多成员 seq 隔离、锚外路径拒绝、槽位隔离）。
+- `test/conformance/capability.subagentCard.test.ts` 钉住「子代理 brain transcript 尾随进 `progress.transcript`」这一格，能力表与实现同批改。
+- `tsc` 四配置（node / web / mobile / tests）零错误；`hooks-guard` / `check-reuse` / `ui-guard` / `rpc-wire-parity-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `agents-md check` 全通过。
+- 按契约 417 **未跑全量**。**待用户实测**：agy 会话派发子代理后，卡片展开应能看到子代理的思考、工具调用与完整输出；`⤢` 大窗在重启后仍能从本地转录回放完整历史。
+
+## 14. 自起接续回合的末尾统计行（2026-11-15）
+
+### 14.1 背景与判据
+
+用户反馈「agy 引擎对话结尾怎么没有统计行，这个不是通用逻辑吗」。核对确认属**功能设计遗漏**：统计行本身是通用逻辑（渲染层只认消息流里有没有 `kind:'turn_end'` 的消息，有就统一出 `<TurnStats />`），但 `turn_end` 的**生成条件**由引擎的 `turn.ended` 载荷决定 —— `@shared/messageFold` 对 `stopReason === 'background' | 'error'` 的回合**只有显式带 `showStats: true` 才生成 `turn_end`**，否则整条统计消息被丢弃。
+
+其余五个引擎在用户可见的后台接续回合都显式带了 `showStats`（omp `ompTurnLifecycle` / dsh `DshAdapter` / opencode `OpencodeAdapter` / claude `claudeResultRouter` / kimi `KimiKapAdapter`），唯独 `antigravity` 的 `buildAntigravityTurnEnd` 只标了 `backgroundKind:'task'` 与 `backgroundPending`，**漏了 `showStats`** —— 于是 agy 被后台任务唤醒后自起接续（`selfResumed` + `stopReason:'background'`）产出的最终回答，末尾没有任何统计行。
+
+现场取证（本机会话 `赛马Rail隐藏支持`）：Turn 1 以 `end_turn + backgroundPending:true` 收尾并生成唯一一条 `turn_end`；其后 Turn 2–8 全部是后台任务唤醒后的自起接续回合，**一条 `turn_end` 都没有**，用量只进了 `usage-checkpoint-ledger.json`（渲染层不展示）。
+
+### 14.2 改法
+
+- **载荷层翻译（`src/main/engine/antigravity/antigravityTurnEnd.ts`）** —— `AntigravityTurnEndInput` 新增可选字段 `hasVisibleOutput`；`buildAntigravityTurnEnd` 在 `selfResumed && stopReason === 'background'` 且 `hasVisibleOutput !== false` 时发出 `showStats: true`。其余路径（用户回合、`end_turn`、`error`）一律不带该键。
+- **可见产出判据（`AntigravityAdapter.ts`）** —— 复用适配器既有的 `turnHasVisibleOutput` 标记（非空白 `text.delta` / `thinking.delta`、非空 `plan.update`、`plan.document`、`ask_user` 表单、本回合**新开**的非 `todo` 工具卡；仅回写历史回合旧卡不算）。适配器已在 `finishTurn` 把它随 `hasVisibleOutput` 传给收尾编排，本轮只补载荷层对该字段的消费。
+- **空接续不产孤立统计行** —— 只有后台完成通知回写旧卡、自身无任何可见产出且静默超时的接续回合，`hasVisibleOutput === false` → 不带 `showStats` → 渲染层不生成 `turn_end`，避免出现无正文、无用量可显示的孤立统计行。
+
+### 14.3 验证
+
+- 定向 `npx vitest run src/main/engine/antigravity/antigravityTurnEnd.test.ts src/main/engine/antigravity/antigravityTurnFinish.test.ts src/main/engine/antigravity/AntigravityAdapter.test.ts src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts test/conformance/capability.anchors.test.ts` —— 新增/修改用例全绿：载荷层钉住「有产出带 `showStats` / 空回合不带 / `end_turn` 与 `error` 不带」；适配器层钉住「自起接续有产出 → `turn.ended` 带 `showStats:true`」与「空接续静默超时 → 不带 `showStats`、消息流只留 Turn 1 的 `turn_end`」；continuation 层钉住「真机形态接续回合落 `turn_end` 统计行且折叠后仍在末尾」。
+- 该修复同时消除了 HEAD 上 `AntigravityAdapter` 传 `hasVisibleOutput` 而载荷层不认该字段的**类型断裂**（`tsc` 的 `TS2353: 'hasVisibleOutput' does not exist in type 'TurnFinishInput'`），并让两条 antigravity conformance 锚点（`antigravity.steer`）由红转绿。
+- 按契约 417 **未跑全量**。**待用户实测**：agy 会话触发一次后台任务唤醒式自起接续并产出可见回复，等会话回到空闲后，末尾应出现统计行（耗时 / token / 调用次数 / 复制）；纯静默超时的空接续不应多出孤立统计行。
+## 15. 后台接续 pending 保鲜期（2026-11-15）
+
+### 15.1 背景与现场取证
+
+用户问「这个 agy 引擎对话的子代理返回结果了吗，怎么没识别到没自动接续」。核对结论是**子代理回报了、父代理也产出了汇总，只是接续监听提前关掉了**：
+
+- **接续信号只来自本地转录**：agy 的 ACP 父流在 `end_turn` 之后不再发帧，子代理完成通知是父会话 `brain/<id>/.system_generated/logs/transcript_full.jsonl` 里的 `SYSTEM / SYSTEM_MESSAGE`，父代理被唤醒后的回复是随后的 `MODEL / PLANNER_RESPONSE`（见 §13）。
+- **转录是整步落盘，不是流式落盘**：真机实测（agy 1.5.8，本机会话 `f36a710b` / engine session `0f322980`）—— 三路子代理在 `18:37:53` 全部结清，父代理随后用 xhigh 合成最终报告，`PLANNER_RESPONSE`（step 518，`output_tokens` 10660）直到整步 DONE 才写下一行；这段时间 `transcript_full.jsonl` **零增长**（文件最后写入 `18:38:00`）。
+- **保鲜期沿用了别的引擎的语义**：`BackgroundLedger` 的 `pendingTtlMs` 表示「后台已结清、接续回合尚未开始」的等待窗，claude / KAP 侧取 30s —— 那两个引擎被唤醒时**立刻**播 `turn.started`，30s 足够。agy 不是：唤醒后的第一帧要等父代理思考完整步落盘。于是末路子代理结清后 `pending = 1` 的 30s 在思考途中到期 → `pending` 清零 → `AntigravityTranscriptWatcher` 判 `hasBackgroundPending() === false` **停止轮询** → 汇总落盘时已无人监听。`main-2026-11-14.jsonl` 里对应只有 `turn ended with background` 与 `background drained and engine quiet: deferred completion realized`，之后没有任何 `turn.started`。
+- 判据：这属**功能设计遗漏**（设计只建模了「唤醒即播」的引擎，没给 agy 的整步落盘留窗），不是转录解析 bug —— 同一批转录在保鲜期内是能被正常接续消费的。
+
+### 15.2 改法
+
+- **常量与注入位（`src/main/engine/antigravity/AntigravityAdapter.ts`）** —— 新增导出常量 `ANTIGRAVITY_BG_PENDING_TIMEOUT_MS = 5 * 60_000` 与 `AntigravityAdapterOptions.backgroundPendingTimeoutMs?: number`；`BackgroundLedger` 构造改取 `pendingTtlMs: opts.backgroundPendingTimeoutMs ?? ANTIGRAVITY_BG_PENDING_TIMEOUT_MS`。其他引擎的 30s 语义**不动**（它们唤醒即播，短窗反而是正确的快速失败）。
+- **超时路径入日志（同文件）** —— ledger 的 `log` 钩子接 `log.info('engine.antigravity', msg, fields)`，`background continuation never started — pending count reset` 从此落 `main-YYYY-MM-DD.jsonl`；此前这条超时只在内存里发生，事后查不到「为什么没接续」。
+- **为什么不是无限等** —— agy 侧确实存在「唤醒后永远没有接续转录」的情形（用户停止父回合 / 进程退出 / 上游丢帧），保鲜期必须有界：5 分钟覆盖 xhigh 深度合成（实测单步 60s 量级）加整步落盘延迟，超时仍走既有 `timeout` 路径清零 pending 并停轮询，行为与改动前一致。
+
+### 15.3 验证
+
+- 新增 `src/main/engine/antigravity/antigravityPendingTtl.test.ts` 2 例：
+  - 「末路子代理回传后父回合思考超过 30 秒才落盘 `PLANNER_RESPONSE`」—— 冻结时钟推进 60s，期间**不得**出现 `background.status.timeout`，`pending` 保持 1；随后写入 `PLANNER_RESPONSE` 应自动接续、产出 `text.delta`、以 `background / task / backgroundPending:false` 收尾并 `reset`，回合不变量账本零违例。
+  - 「超过 `ANTIGRAVITY_BG_PENDING_TIMEOUT_MS` 仍无接续转录」—— 断言 `timeout` 清零 pending、`log.info('engine.antigravity', 'background continuation never started — pending count reset', { pending: 1 })` 被调用、且此后写入的转录行不再触发接续回合。
+- **反例已跑**：把常量回退成 `30_000`，第 1 例在「60s 思考期间不得出现 timeout」处转红（`expected true to be false`），证明该用例真守这条行为。
+- 当前共享工作树里 `antigravityFailure.ts` 缺 `pollAntigravityFailureLog`（他人在途，非本次改动），上述两例在隔离副本中验证；按契约 417 **未跑全量**。**待用户实测**：agy 会话派发子代理，等子代理回报后父代理长时间合成，汇总回复应自动接续并正常收尾，不再出现「回来了但没接续」。
+- **行为口诀**：**「接续保鲜看引擎落盘时延，不照搬他引擎 30 秒」**。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出」**

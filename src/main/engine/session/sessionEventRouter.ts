@@ -36,7 +36,7 @@ import type { NotifyOptions } from '../../notify';
 import { asCancelableEngineRetry, asContextWindowAware } from '../EngineAdapter';
 import { isSameWorkspacePath, workspacePathKey } from '../../workspace/workspacePaths';
 import type { PromptOrigin } from '../automatedPromptGuard';
-import type { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
+import { isBackgroundTaskEvent, type BackgroundTaskRegistry } from '../backgroundTaskRegistry';
 import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
@@ -44,10 +44,10 @@ import { trackToolUpsertAttribution } from '../fileMutationRisk';
 import { RetryChain, type RetryCancelReason, type RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
-import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { classifyTurnError, TURN_RETRY_TEXT } from '../turnRetry';
 import { formatLiveTextSnippet, formatToolUpsert, isTowerToolEvent } from './sessionPersistenceHelpers';
+import type { TurnOrdering } from './turnOrdering';
 import type { LiveSession, RenderTarget, TurnErrorEntry } from './sessionTypes';
 
 export interface RuntimeSnap {
@@ -74,8 +74,10 @@ export interface EventRouterHost {
     | 'noteToolTerminal'
   >;
   readonly turnInvariants: Pick<TurnInvariantMonitor, 'observe'>;
-  readonly computerTools?: ComputerToolProvider;
-  readonly browserTools?: BrowserToolProvider;
+  readonly turnOrdering: Pick<
+    TurnOrdering,
+    'dropRetiredEvent' | 'beforeEngineEvent' | 'retireTurn' | 'dispatchOwnerFor' | 'completeTurnStart'
+  >;
   readonly turnError: Map<string, TurnErrorEntry>;
   readonly retryChains: Map<string, RetryChain>;
   readonly userStopPending: Set<string>;
@@ -134,8 +136,9 @@ export interface EventRouterHost {
   scheduleDeferredRealize: (sessionId: string) => void;
   queueBgNotice: (sessionId: string, name?: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
-  flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number, confirmed?: boolean) => void;
+  flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;
   cancelPendingSteerEcho: (sessionId: string, messageId: string) => void;
+  notifyBuiltinMcpTurnEnded: (sessionId: string) => void;
   replaySeedBudgetForSync: (sessionId: string) => number;
   queueSeedDocumentUpgrade: (sessionId: string, seed: string) => void;
   notifySubagentApply?: (engine: EngineId) => void;
@@ -548,32 +551,8 @@ export class SessionEventRouter {
   }
 
   private handleBackgroundTaskLedgerFrame(sessionId: string, event: EngineEvent): boolean {
-    if (
-      event.type !== 'background.task.upsert' &&
-      event.type !== 'background.task.settled' &&
-      event.type !== 'background.task.lost' &&
-      event.type !== 'background.task.reset'
-    ) {
-      return false;
-    }
-    const registry = this.host.bgTasksFor(sessionId);
-    if (registry) {
-      if (event.type === 'background.task.upsert') {
-        registry.upsert(event.task);
-      } else if (event.type === 'background.task.settled') {
-        registry.settle(event.taskId, {
-          status: event.status,
-          exitCode: event.exitCode,
-          error: event.error,
-          timedOut: event.timedOut,
-          endedAt: event.endedAt,
-        });
-      } else if (event.type === 'background.task.lost') {
-        registry.markLost(event.reason);
-      } else {
-        registry.reset();
-      }
-    }
+    if (!isBackgroundTaskEvent(event)) return false;
+    this.host.bgTasksFor(sessionId)?.applyEvent(event);
     return true;
   }
 
@@ -582,6 +561,8 @@ export class SessionEventRouter {
     if (this.handleBackgroundTaskLedgerFrame(sessionId, event)) return;
 
     event = this.host.withSessionTurnId(sessionId, event);
+    if (this.host.turnOrdering.dropRetiredEvent(sessionId, event)?.action === 'drop') return;
+    this.host.turnOrdering.beforeEngineEvent(sessionId, event);
     this.host.turnInvariants.observe(sessionId, this.host.sessions.get(sessionId)?.meta.engine, event);
     this.host.observeAgyRecovery(sessionId, event);
     event = this.host.trackTurnOutputDuration(sessionId, event);
@@ -611,6 +592,7 @@ export class SessionEventRouter {
     this.trackTurnText(sessionId, event);
     this.host.emitLocal(sessionId, event);
     this.host.forward(sessionId, event);
+    if (event.type === 'turn.ended') this.host.turnOrdering.retireTurn(sessionId, event.turnId);
   }
 
   private handleEngineStreamEvent(
@@ -667,7 +649,7 @@ export class SessionEventRouter {
       return { stop: false, event };
     }
     if (event.type === 'steer.confirmed') {
-      this.host.flushPendingSteerEcho(sessionId, event.messageId, event.turnId, true);
+      this.host.flushPendingSteerEcho(sessionId, event.messageId, event.turnId);
       return { stop: true };
     }
     if (event.type === 'steer.cancelled') {
@@ -973,9 +955,7 @@ export class SessionEventRouter {
         .then(() => this.host.changes.scanTurnEnd(s.meta.id, s.meta.cwd))
         .catch((err) => log.warn('session', 'turn-end change scan failed', { sessionId: s.meta.id }, err)),
     );
-    this.host.computerTools?.releaseOwnerForSession?.(s.meta.id);
-    this.host.browserTools?.turnEnded?.(s.meta.id);
-    this.host.computerTools?.turnEnded?.(s.meta.id);
+    this.host.notifyBuiltinMcpTurnEnded(s.meta.id);
     return nextEvent;
   }
 
@@ -1179,18 +1159,23 @@ export class SessionEventRouter {
   // ---------------------------------------------------------- fold & batch forward
 
   private foldCtxFor(sessionId: string, event: EngineEvent): FoldCtx {
-    const meta = this.host.sessions.get(sessionId)?.meta;
+    const live = this.host.sessions.get(sessionId);
+    const meta = live?.meta;
     const planModeBefore = event.type === 'modes.update' ? this.host.foldPrevPlanMode.get(sessionId) : undefined;
     if (event.type === 'modes.update') this.host.foldPrevPlanMode.delete(sessionId);
-    return buildFoldCtx({
-      event,
-      engine: meta?.engine,
-      modelId: meta?.modelId,
-      agentPreset: meta?.agentPreset,
-      planMode: meta?.planMode,
-      planModeBefore,
-      lang: this.host.settings.get().language === 'en' ? 'en' : 'zh',
-    });
+    const owner = event.type === 'turn.started' ? this.host.turnOrdering.dispatchOwnerFor(sessionId, live?.adapterEpoch ?? 0) : undefined;
+    return {
+      ...buildFoldCtx({
+        event,
+        engine: meta?.engine,
+        modelId: meta?.modelId,
+        agentPreset: meta?.agentPreset,
+        planMode: meta?.planMode,
+        planModeBefore,
+        lang: this.host.settings.get().language === 'en' ? 'en' : 'zh',
+      }),
+      ...(owner ? { dispatchOwner: owner } : {}),
+    };
   }
 
   steerCancelKey(sessionId: string, messageId: string): string {
@@ -1212,6 +1197,14 @@ export class SessionEventRouter {
       } catch (err) {
         log.error('session', 'message fold failed', { sessionId, type: event.type }, err);
       }
+    }
+    if (event.type === 'turn.started') {
+      const ownership = this.host.turnOrdering.completeTurnStart(sessionId, event, ops, !!this.host.sessions.get(sessionId)?.starting);
+      log.info('session', 'turn started ownership resolved', {
+        sessionId,
+        turnId: event.turnId,
+        ...ownership,
+      });
     }
     const envelope: EngineEventEnvelope = { sessionId, event, ts: Date.now(), ...(ops?.length ? { ops } : {}) };
     const queue = this.host.getBatchQueue();

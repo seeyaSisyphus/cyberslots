@@ -534,7 +534,7 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     seam: 'event-family',
     normalized: 'steer.confirmed（turnId/messageId：引擎真正消费该 steer 时）',
     consumers: ['编排层 SessionManager（延迟 user.echo 到真正消费）', '桌面/移动端 引导回显时序'],
-    degradation: '不发射该族：steer 成功后立即回显（不延迟），UI 观感与官方客户端略有差异',
+    degradation: '不发射该族：受理后挂起，在工具终态与下段新输出之间（无新输出则 turn_end 前）回显；不伪造确认',
   },
   contextLostSignal: {
     seam: 'event-family',
@@ -650,7 +650,7 @@ export const ENGINE_CAPABILITIES = {
       '档位选择器用静态/快照值域，不等待事件回声',
     ),
     steerAck: E(
-      'SessionManager.steerInner：steer 成功后立即回显（无 steer.confirmed 事件）',
+      'SessionManager.steerInner：无 steer.confirmed；受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'kimi 负锚点：不产 steer.confirmed（引擎无该事件）' },
       { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
     ),
@@ -873,8 +873,8 @@ export const ENGINE_CAPABILITIES = {
     ),
     // 引擎对**每条** inbox 条目都会在真正消费时发 `session.inbox.delivered`（带 inboxID）
     // —— 恰是 steer 的确认锚点。适配器按「我们投过的 inboxID」过滤后发 `steer.confirmed`，
-    // 故 `steerConfirmable = true`：`SessionManager` 不再「接受即回显」，改为等真确认
-    // （60s 超时兜底仍在，最长等待与旧行为一致）。
+    // 故 `steerConfirmable = true`：`SessionManager` 等真实消费确认；60s 仅审计，
+    // 未确认项在 turn.ended 前按 steer.cancelled(reason:'engine') 结清，不补假回显。
     steerAck: N('test/conformance/capability.anchors.test.ts', 'opencode.steerAck：session.inbox.delivered 命中 inboxID → steer.confirmed'),
     contextLostSignal: U(
       'opencode SSE 无上下文丢失专用事件；会话丢失走通用 error/重建通道',
@@ -1011,7 +1011,7 @@ export const ENGINE_CAPABILITIES = {
       '`set_thinking_level` **无 data 回执**（raw/29/thinking：事件先于响应、非法值静默降级、xhigh→high clamp）→「生效」只认 `thinking_level_changed` / `config_update` 两个事件，绝不把「发出去」当「已生效」（红线 1 的 omp 思考档旧伤就出在这里）。',
     ),
     steerAck: E(
-      'SessionManager.steerInner：omp 不打 steerConfirmable（RPC 的 steer 不回声任何 client id），steer 成功后立即回显，超时兜底与旧行为一致',
+      'SessionManager.steerInner：omp 不打 steerConfirmable（RPC 的 steer 不回声任何 client id），受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不产 steer.confirmed（不打 steerConfirmable）' },
       { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
     ),
@@ -1353,9 +1353,9 @@ export const ENGINE_CAPABILITIES = {
       '`get_available_thinking_levels` 返回当前模型支持的档（非 reasoning 模型只有 off；xhigh/max 需 thinkingLevelMap 显式映射）；`thinking_level_changed` 是权威回声。1.4.0 的 `set_thinking_level` 默认 session-only，不写用户全局设置。',
     ),
     steerAck: E(
-      'SessionManager.steerInner：pi 不打 steerConfirmable（1.4.0 的 steer 不回声 per-message id；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ steer 受理后立即回显（诚实降级）',
+      'SessionManager.steerInner：pi 不打 steerConfirmable（1.4.0 的 steer 不回声 per-message id；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ 受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）' },
-      { file: 'test/piSteerEcho.test.ts', title: 'pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）' },
+      { file: 'test/piSteerEcho.test.ts', title: 'pi 降级路径：工具终态后、下段输出前回显，不伪造确认也不重复派发' },
     ),
     contextLostSignal: U(
       'Pi 无上下文丢失专用事件；会话文件损坏/恢复失败走进程退出与 resume 降级通道',
@@ -1373,9 +1373,12 @@ export const ENGINE_CAPABILITIES = {
       'agy ACP 无 Goal 面，因此也没有 busy 时替换目标的语义',
       '双端无 Goal 编辑入口（与 goal 面同为 unsupported）',
     ),
-    steer: N('test/conformance/capability.anchors.test.ts', 'antigravity.steer：在途 session/prompt 接管同一回合（返回 true）'),
+    steer: U(
+      'ACP session/prompt 没有原生回合内逐条注入与确认帧语义；并发第二个 prompt 会混流，不能冒充 steer',
+      '双端忙碌时直接队首插队并提示「已在队首，本轮结束后自动发送」',
+    ),
     steerCancel: U(
-      'agy ACP 能注入在途 prompt，但没有按 messageId 撤回已受理输入的端点；session/cancel 只能整回合中止',
+      'agy ACP 无 steer 注入面；session/cancel 只能整回合中止，不能按 messageId 撤回',
       '引导中行不显示撤回图标；只能整回合停止',
     ),
     fork: E(
@@ -1462,10 +1465,9 @@ export const ENGINE_CAPABILITIES = {
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'antigravity.subagentCards：invoke_subagent 开子代理任务卡'),
     subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）'),
     thinkingTier: N('test/conformance/capability.anchors.test.ts', 'antigravity.thinkingTier：configOptions.thought_level 归一为 thinking.update'),
-    steerAck: E(
-      'SessionManager.steerInner：agy ACP 没有独立 steer 消费确认帧，steer 成功后立即回显',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不产 steer.confirmed（无独立确认帧）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    steerAck: U(
+      'ACP 没有 steer.confirmed 消费确认帧；也不存在可支持的回合内 steer 注入面',
+      '不伪造确认；忙碌时按 steer=unsupported 走队首降级',
     ),
     contextLostSignal: U(
       'agy ACP 没有上下文丢失专用事件；会话丢失走 session/load 失败与 resumeDowngraded 通道',
@@ -1870,9 +1872,10 @@ export const SUBAGENT_CARD_FIELDS = {
       'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
       'invoke_subagent 的真实派发入参经 captureTaskPrompt 归一，不用展示摘要代替任务书。',
     ),
-    transcript: U(
-      'agy ACP 父流没有 parent_tool_use_id 或子代理转录帧，拿不到子代理内部过程流',
-      '子代理卡不伪造过程流；展开只展示任务书与协议实际提供的结果或回执说明',
+    transcript: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：子代理 brain transcript 尾随进 progress.transcript',
+      'invoke_subagent 回执携带子 conversationId 后，适配器增量尾随该子代理 brain 目录的 transcript_full.jsonl（跳过 step 0 系统派发帧），经 SubagentStream 归一化出 think/tool_call/text，并挂出 sessionFile 供完整历史通道直读。',
     ),
     resultText: N(
       'test/conformance/capability.subagentCard.test.ts',
@@ -1994,6 +1997,20 @@ export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityF
  */
 export function engineSupportsAskUserFreeText(engine: string | undefined): boolean {
   return capabilityOf(engine, 'askUserFreeText')?.state === 'native';
+}
+
+export type SubagentTranscriptFileLayout = 'antigravity-brain' | 'omp-sibling';
+
+const SUBAGENT_TRANSCRIPT_FILE_LAYOUT: Partial<Record<EngineId, SubagentTranscriptFileLayout>> = {
+  antigravity: 'antigravity-brain',
+  omp: 'omp-sibling',
+};
+
+/** 子代理卡本地直读转录文件的目录布局分类（非声明引擎返回 `undefined`）。 */
+export function subagentTranscriptFileLayoutOf(
+  engine: EngineId | undefined,
+): SubagentTranscriptFileLayout | undefined {
+  return engine ? SUBAGENT_TRANSCRIPT_FILE_LAYOUT[engine] : undefined;
 }
 
 /**
@@ -2280,4 +2297,21 @@ export function anchorExists(anchor: CapabilityAnchor, readSource: (rel: string)
   // 一起，中间参数（可含括号，如 `a && b()`）用贪心 `.*` 吞掉，末尾要求 `)(`。
   if (/\.(skipIf|runIf)\(.*\)\(['"`]?$/.test(compact)) return false;
   return true;
+}
+
+/** 回合结束静默判定窗口（ms）：codex 内部回合间隔实测可达 3-4s，统一收口到 8s，其余引擎 2s。 */
+export const ENGINE_TURN_SETTLE_QUIET_MS: Record<EngineId, number> = {
+  claude: 2_000,
+  codex: 8_000,
+  kimi: 2_000,
+  opencode: 2_000,
+  omp: 2_000,
+  pi: 2_000,
+  antigravity: 2_000,
+  qoder: 2_000,
+  dsh: 2_000,
+};
+
+export function engineTurnSettleQuietMs(engine: EngineId): number {
+  return ENGINE_TURN_SETTLE_QUIET_MS[engine] ?? 2_000;
 }

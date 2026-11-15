@@ -1620,7 +1620,12 @@ export class RaceOrchestrator {
     const ownerStage = isWorkStage(g.stage) ? g.stage : undefined;
     // 计时窗：回合真正发出前后开，任何收尾路径（正常/异常/打断/派发失败）
     // 都必须关窗 —— 漏关会让赛马永远显示「AI 在跑」且用时虚增。
-    const closeWindow = this.openTurnWindow(g);
+    const closeTurnWindow = this.openTurnWindow(g);
+    const closeRoleWindow = this.openRoleTurnWindow(g, sessionId);
+    const closeWindow = (): void => {
+      closeRoleWindow();
+      closeTurnWindow();
+    };
     return new Promise<string>((resolve, reject) => {
       const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd) => {
         this.pendingTurns.delete(sessionId);
@@ -1730,6 +1735,11 @@ export class RaceOrchestrator {
    *  计时口径（只算 AI 在跑的时间）与并集语义的唯一实现在 tracker.openTurn。 */
   private openTurnWindow(g: RaceGroup): () => void {
     return this.tracker.openTurn(g);
+  }
+
+  /** 开一个角色级回合用时窗（与阶段墙钟并集解耦，独立累计单角色用时）。 */
+  private openRoleTurnWindow(g: RaceGroup, sessionId: string): () => void {
+    return this.tracker.openRoleTurn(g, sessionId);
   }
 
   /** 结转当前阶段的 AI 用时增量进 stats（阶段切换/收尾时调用）。 */

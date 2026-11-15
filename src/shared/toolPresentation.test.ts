@@ -615,6 +615,27 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
     expect(isWaitToolEntry({ toolName: 'read_file', toolKind: 'read' })).toBe(false);
   });
 
+  it('cyberslots-agents（XAgent）工具识别为 agent 类别，且仅 agent_wait 切为 Waiting… 窗头', () => {
+    expect(isAgentToolName('mcp__cyberslots-agents__agent_spawn')).toBe(true);
+    expect(isAgentToolName('mcp__cyberslots_agents__agent_wait')).toBe(true);
+    expect(isAgentToolName('cyberslots-agents/agent_send')).toBe(true);
+    expect(isAgentToolName('agent_cancel')).toBe(true);
+    expect(isAgentToolName('agent_status')).toBe(true);
+    expect(isAgentToolName('mcp__other_server__agent_spawn')).toBe(false);
+    expect(isAgentToolName('mcp__cyberslots-browser__click')).toBe(false);
+
+    expect(activityCategoryOf(tool({ toolKind: 'other', toolName: 'mcp__cyberslots-agents__agent_spawn' }))).toBe('agent');
+    expect(isWaitToolEntry({ toolName: 'mcp__cyberslots-agents__agent_wait', toolKind: 'other' })).toBe(true);
+    expect(isWaitToolEntry({ toolName: 'agent_wait', toolKind: 'other' })).toBe(true);
+    expect(isWaitToolEntry({ toolName: 'mcp__cyberslots-agents__agent_spawn', toolKind: 'other' })).toBe(false);
+
+    const hdr = resolveActivityWindowHeader(
+      [entry('tool_call', { toolKind: 'other', toolName: 'mcp__cyberslots-agents__agent_wait', status: 'in_progress' })],
+      { awaiting: false, bgActive: false },
+    );
+    expect(hdr?.mode).toBe('waiting');
+  });
+
   it('hasActiveBackgroundWork：认 bgPending（alive+pending>0）与非终态 tasks，忽略已终态任务', () => {
     expect(hasActiveBackgroundWork(undefined, undefined)).toBe(false);
     expect(hasActiveBackgroundWork({ alive: 0, pending: 0 }, [{ status: 'completed' }, { status: 'failed' }])).toBe(false);

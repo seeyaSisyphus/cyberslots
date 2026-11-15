@@ -1,5 +1,13 @@
 # 4.3 对话流
 
+- **rail 展开与队列出列后的自动贴底续跟（2026-11-12，功能设计遗漏补齐，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：用户在自动贴底滚动时点击展开输入框上方的等待队列 rail，一轮回合结束后队列首条出列执行，**正文末尾却不再贴底**（末尾被 rail 遮住）。核对确认属**功能设计遗漏**：贴底跟随的三道闸（输入层打断 / 位置归属校验 / 复挂门禁）都只把「scrollTop 变小」当作用户上翻信号，而 rail 展开会**改变消息区可见高度**、浏览器随之做 scroll anchoring 补偿并派发 scroll 事件 —— 该位移没有 wheel / 触摸输入信号，被误判为用户上翻而解除跟随。落地：
+  - **① 视口尺寸变化成为独立判据** —— 桌面共享 `useStickToBottom` 新增 `prevClientHeight` 记录上次观察到的视口高度；`onScroll` 与 `ResizeObserver` 两处都比对 `clientHeight` 变化，命中即认定「纯视口缩放」：不计入用户上翻、不解除跟随，跟随态下直接补滚到**新的可见底部**（正文末尾位于 rail 顶缘之上）；RO 分支额外补一次「解除离底假象 + 恢复跟随」，防 scroll 事件先于 RO 到达时把跟随态判死。
+  - **② 位置归属闸保留** —— 纯内容增长（流式输出 / 折叠动画）仍走既有位置归属校验与复挂门禁：用户主动上翻后阅读位置不被抢回，用户手动回底后才恢复跟随。
+  - **③ 移动端同源接线** —— `mobile/src/pages/SessionPage.tsx` 以 `lastViewportHeightRef` 做同一判据；纯视口变化期间**不重复做离底锚点补偿**（浏览器已按新布局完成排版，再按内容锚点补一次会把视口推偏）。
+  - **④ 关键文件** —— `src/renderer/src/hooks/useStickToBottom.ts`、`mobile/src/pages/SessionPage.tsx`、`src/renderer/src/hooks/useStickToBottom.test.tsx`、`mobile/src/pages/SessionPage.stickyBottom.test.tsx`。
+  - **⑤ 验证** —— 定向 **2 文件 / 21 例全绿**（桌面「rail 展开缩小视口：浏览器锚定位移不得被当成用户上翻，须贴到新的可见底部」；移动端「贴底时展开等待队列仍跟随可见底部；主动上翻后展开不抢滚动」）；`git diff --check` 通过。按契约 417 **未跑全量**。**待用户实测**：桌面与手机端贴底时展开等待队列 / 变更 rail，队首出列并开始新一轮执行后，正文末尾应始终位于 rail 上方且不出现「回到底部」按钮；主动上翻后展开 rail 不应把视口拽回底部。
+  - **行为口诀**：**「栏高变化非上翻，末尾始终贴新底；主动上翻不抢位，回底方才续跟」**。
+
 - **工具活动窗顶栏四态与等待期停扫停表（2026-11-13，功能设计遗漏收口，契约 560 / 契约 515，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：用户附手机端截图反馈：「工具调用完了再等待其他后台任务，这时候还是 running，但其实根本没 running」。核对确认属**功能设计遗漏**：上一轮的「流尾驻留」（契约 515）只解决了「几何上不收起」（`holdOpen` 撑住活动窗、减少页面跳变），未规划驻留期间的**语义与动效** —— 顶栏动词、扫描线、秒表沿用「组内历史累计类别」（`activityLeadKind(counts)`），工具全部完成后仍假报 `Running` + 扫光 + 秒表虚涨。落地：
   - **① 共享状态机（`src/shared/toolPresentation.ts`）** —— `resolveActivityWindowHeader` 推导 4 态 5 模式 + `formatActivityWindowMeta` / `hasActiveBackgroundWork` / `isWaitToolEntry`：**awaiting**（审批，优先级最高）→ 静态琥珀点 + 无流光 `Waiting for approval`；**waiting**（在途条目全是阻塞等待工具，或工具全完但 `bgPending` / 后台台账仍活跃）→ `Waiting…`；**working**（仅 `holdOpen` 驻留的纯模型间隙）→ `Working…`；**running / exploring** 只看**当前仍在跑**的工具（命令类才 `Running`，否则 `Exploring`），流式思考在场不算等待态。
   - **② 选项 A：停扫停表（ΔH = 0）** —— `showElapsed === false` 时 1s 计时器根本不挂（双端不再空转每秒重渲染），`.tool-scan` 换成静态 1px 线 `data-tool-divider`，右侧只留 `N steps`（真实进行中仍 `N steps · Xs` 走表）；顶栏 22px 与 3 行视窗高度不变，只换态不换高，下一条工具进来即恢复扫光与走表。

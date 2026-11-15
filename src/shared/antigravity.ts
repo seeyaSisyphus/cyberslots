@@ -13,13 +13,56 @@ export function antigravityAccountPoolSupported(engine: string | undefined): boo
   return engine !== undefined && filterKnownEngineIds([engine]).some((id) => ACCOUNT_POOL_ENGINES[id] === true);
 }
 
-export const ANTIGRAVITY_ACCOUNT_SLOTS = [1, 2, 3, 4] as const;
-export type AntigravityAccountSlotId = (typeof ANTIGRAVITY_ACCOUNT_SLOTS)[number];
+export const ANTIGRAVITY_DEFAULT_SLOTS = [1, 2, 3, 4] as const;
+export const ANTIGRAVITY_ACCOUNT_SLOTS = ANTIGRAVITY_DEFAULT_SLOTS;
+export const ANTIGRAVITY_MAX_SLOT_ID = 9999;
+export type AntigravityAccountSlotId = number;
 export type AntigravityQuotaChannel = 'argon' | 'gemini' | 'thirdParty';
+export type AntigravityQuotaModelChannel = AntigravityQuotaChannel | 'unknown';
 export type AntigravityQuotaWindowId = '5h' | 'weekly';
 
+export const ANTIGRAVITY_QUOTA_CHANNELS: readonly AntigravityQuotaChannel[] = ['thirdParty', 'gemini', 'argon'] as const;
+
+export function antigravityChannelForModel(modelId: string): AntigravityQuotaModelChannel {
+  const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
+  if (!id) return 'unknown';
+  if (id.includes('argon')) return 'argon';
+  if (id.includes('claude') || id.includes('gpt-oss') || /^gpt(?:-|$)/.test(id)) return 'thirdParty';
+  if (id.startsWith('gemini-') || id.startsWith('gemma-')) return 'gemini';
+  return 'unknown';
+}
+
+export function antigravityRequiredQuotaWindows(channel: AntigravityQuotaChannel): readonly AntigravityQuotaWindowId[] {
+  return channel === 'argon' ? ['weekly'] : ['5h', 'weekly'];
+}
+
 export function isAntigravityAccountSlot(value: unknown): value is AntigravityAccountSlotId {
-  return typeof value === 'number' && ANTIGRAVITY_ACCOUNT_SLOTS.includes(value as AntigravityAccountSlotId);
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= ANTIGRAVITY_MAX_SLOT_ID;
+}
+
+/** 账号已有 `/usage` 额度桶但完全不含目标模型通道（如纯 Gemini 免费号没有 `thirdParty` / `argon` 桶）。 */
+export function antigravityQuotaLacksChannel(
+  quota: AntigravityAccountQuotaView | undefined,
+  channel: AntigravityQuotaModelChannel,
+): boolean {
+  if (!quota || quota.windows.length === 0 || channel === 'unknown') return false;
+  return !quota.windows.some((item) => item.channel === channel);
+}
+
+/** 计算账号在目标通道之外额外拥有多少高阶稀缺通道（`gemini` 时优先消耗纯 Gemini 号、保留 Claude/Argon 号）。 */
+export function antigravityQuotaExtraHigherChannels(
+  quota: AntigravityAccountQuotaView | undefined,
+  channel: AntigravityQuotaModelChannel,
+): number {
+  if (!quota || quota.windows.length === 0) return 0;
+  let extra = 0;
+  if (channel === 'gemini') {
+    if (quota.windows.some((item) => item.channel === 'thirdParty')) extra += 1;
+    if (quota.windows.some((item) => item.channel === 'argon')) extra += 1;
+  } else if (channel === 'thirdParty') {
+    if (quota.windows.some((item) => item.channel === 'argon')) extra += 1;
+  }
+  return extra;
 }
 
 const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh)$/i;
@@ -118,7 +161,7 @@ export function antigravityMultiAccountSupported(
 }
 
 /**
- * 返回设置页应展示的账号列表：多账号平台展示全部槽位（1–4），
+ * 返回设置页应展示的账号列表：多账号平台展示全部动态槽位（1..N），
  * 非隔离平台（如 Windows/macOS）收敛为默认账号（槽 1）。
  */
 export function antigravityVisibleAccounts(
@@ -136,9 +179,10 @@ export interface AntigravityAccountRowActionState {
   needsLogin: boolean;
   showSelect: boolean;
   showAuthAction: boolean;
+  showRemove: boolean;
 }
 
-/** 统一计算账号行在不同平台能力下的「激活/切换/登录/退出」按钮显隐口径（双端共用）。 */
+/** 统一计算账号行在不同平台能力下的「激活/切换/登录/退出/移除」按钮显隐口径（双端共用）。 */
 export function antigravityAccountRowActions(
   account: AntigravityAccountView,
   activeSlot: AntigravityAccountSlotId | undefined,
@@ -152,7 +196,8 @@ export function antigravityAccountRowActions(
   const active = multiAccount && activeSlot === account.slot;
   const showSelect = multiAccount && configured && !needsLogin;
   const showAuthAction = (multiAccount && account.slot !== 1) || needsLogin;
-  return { active, configured, needsLogin, showSelect, showAuthAction };
+  const showRemove = multiAccount && account.slot !== 1;
+  return { active, configured, needsLogin, showSelect, showAuthAction, showRemove };
 }
 
 export interface AntigravityCatalogModelView {
@@ -249,4 +294,113 @@ export function antigravityAccountPoolToOmpQuota(
     });
   }
   return { ok: true, accounts, queriedAt: snapshot.queriedAt };
+}
+
+/** 获取某个账号实测拥有的额度通道集合；`quota` 未拉取或为空时返回 `undefined`（未知分级）。 */
+export function antigravityAccountAvailableChannels(
+  account: Pick<AntigravityAccountView, 'quota'> | undefined,
+): Set<AntigravityQuotaChannel> | undefined {
+  const windows = account?.quota?.windows;
+  if (!windows || windows.length === 0) return undefined;
+  return new Set(windows.map((win) => win.channel));
+}
+
+export type AntigravityQuotaTone = 'ok' | 'warn' | 'err';
+
+export interface AntigravityChannelQuotaWindowSummary {
+  window: AntigravityQuotaWindowId;
+  percent: number;
+  tone: AntigravityQuotaTone;
+}
+
+export interface AntigravityChannelQuotaSummary {
+  channel: AntigravityQuotaChannel;
+  /** 设置页紧凑展示短名（Claude / Gemini / Argon）。 */
+  label: string;
+  /** 用量与悬浮提示完整展示名（Claude / GPT / Gemini / Gemini Argon）。 */
+  fullLabel: string;
+  windows: AntigravityChannelQuotaWindowSummary[];
+}
+
+const ANTIGRAVITY_CHANNEL_META: Record<AntigravityQuotaChannel, { label: string; fullLabel: string }> = {
+  thirdParty: { label: 'Claude', fullLabel: 'Claude / GPT' },
+  gemini: { label: 'Gemini', fullLabel: 'Gemini' },
+  argon: { label: 'Argon', fullLabel: 'Gemini Argon' },
+};
+
+/** 剩余百分比着色语义（双端共用）：>30% 健康绿，11–30% 警示黄，≤10% 耗尽/危急红。 */
+export function antigravityQuotaTone(percent: number): AntigravityQuotaTone {
+  if (percent > 30) return 'ok';
+  if (percent > 10) return 'warn';
+  return 'err';
+}
+
+/**
+ * 提取单个账号在设置页账号池展示的紧凑三通道 5h/7d 额度摘要（双端共用真源）。
+ * - 通道固定按 `thirdParty → gemini → argon` 排序；
+ * - 通道内固定按 `5h → weekly` 排序（同窗口去重）；
+ * - `configured === false` 或无有效额度数据时返回空数组，不展示残留缓存。
+ */
+export function antigravityAccountQuotaSummary(
+  account: Pick<AntigravityAccountView, 'configured' | 'quota'> | undefined,
+): AntigravityChannelQuotaSummary[] {
+  if (!account || account.configured === false) return [];
+  const windows = account.quota?.windows;
+  if (!windows || windows.length === 0) return [];
+
+  const byChannel = new Map<AntigravityQuotaChannel, Map<AntigravityQuotaWindowId, number>>();
+  for (const bucket of windows) {
+    if (!Number.isFinite(bucket.remainingFraction)) continue;
+    const percent = Math.max(0, Math.min(100, Math.round(bucket.remainingFraction * 100)));
+    let channelMap = byChannel.get(bucket.channel);
+    if (!channelMap) {
+      channelMap = new Map();
+      byChannel.set(bucket.channel, channelMap);
+    }
+    channelMap.set(bucket.window, percent);
+  }
+
+  const out: AntigravityChannelQuotaSummary[] = [];
+  for (const channel of ANTIGRAVITY_QUOTA_CHANNELS) {
+    const channelMap = byChannel.get(channel);
+    if (!channelMap || channelMap.size === 0) continue;
+    const meta = ANTIGRAVITY_CHANNEL_META[channel];
+    const items = [...channelMap.entries()]
+      .sort((a, b) => ANTIGRAVITY_WINDOW_ORDER[a[0]] - ANTIGRAVITY_WINDOW_ORDER[b[0]])
+      .map(([windowId, percent]) => ({ window: windowId, percent, tone: antigravityQuotaTone(percent) }));
+    out.push({ channel, label: meta.label, fullLabel: meta.fullLabel, windows: items });
+  }
+  return out;
+}
+
+/** 合并多份 Antigravity 模型目录（跨账号去重、补全展示名与思考档位并集）。 */
+export function mergeAntigravityCatalogModels(
+  ...lists: ReadonlyArray<readonly AntigravityCatalogModelView[] | undefined>
+): AntigravityCatalogModelView[] {
+  const bySlug = new Map<string, AntigravityCatalogModelView>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const model of list) {
+      if (!model.slug) continue;
+      const existing = bySlug.get(model.slug);
+      if (!existing) {
+        bySlug.set(model.slug, {
+          ...model,
+          efforts: [...model.efforts],
+        });
+        continue;
+      }
+      const effortSet = new Set(existing.efforts);
+      for (const effort of model.efforts) effortSet.add(effort);
+      bySlug.set(model.slug, {
+        ...existing,
+        ...(!existing.displayName && model.displayName ? { displayName: model.displayName } : {}),
+        ...(!existing.description && model.description ? { description: model.description } : {}),
+        ...(!existing.defaultEffort && model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
+        ...(!existing.contextWindow && model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+        efforts: [...effortSet],
+      });
+    }
+  }
+  return [...bySlug.values()];
 }

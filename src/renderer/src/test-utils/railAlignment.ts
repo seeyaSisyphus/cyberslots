@@ -115,7 +115,7 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     headerRows: 1,
     interactive: true,
     subRows: true,
-    dismissible: false,
+    dismissible: true,
     trail: 'chevron',
     note: '赛马：单 16px 类别槽（状态字形贴标题）；CTA 在 actions、耗时在 metrics、箭头在尾标槽',
   },

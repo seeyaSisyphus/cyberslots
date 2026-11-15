@@ -55,6 +55,7 @@ import { useRaceStore } from '../store/raceStore';
 import { useT, useLang, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useComposerDraft } from '../hooks/useComposerDraft';
+import { useXAgentComposerPresence } from '../hooks/useXAgentComposerPresence';
 import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useComposerExpand';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -76,7 +77,7 @@ import EngineSwitchOverDialog from './EngineSwitchOverDialog';
 import { escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMarkers';
 import { copyRich, copyText } from '../lib/clipboard';
 import { RaceHorse } from './RaceHorse';
-import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
+import RaceStatusPill, { racesForComposer, useComposerRaceRail } from './race/RaceStatusPill';
 import {
   AddMenuExpandItem,
   ComposerCornerExpandButton,
@@ -353,6 +354,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 中止钮 —— 鼠标原地左键即停、草稿原样保留；指针移开 / 回合收尾 / 草稿清空 /
   // 切会话自动翻回。空输入时本就显示停止钮，无需翻面（canFlipStop 依赖 busy）。
   const hasDraft = !!text.trim() || attachments.length > 0 || selections.length > 0;
+  useXAgentComposerPresence(sessionId, text, hasDraft, archived);
   const canFlipStop = busy && hasDraft;
   const [stopFlip, setStopFlip] = useState(false);
   // 翻回（unflip）时给时钟钮一次入场动画：只在「曾翻面」的路径点亮，正常挂载不播。
@@ -1533,7 +1535,7 @@ export function TopRails({
   // 编辑/回合结束自动重取；接受/回退的手动刷新走 chatStore nonce，全实例同步）。
   const changesRail = useChangesRailState(sessionId);
   const visibleChanges = changesRail.visible;
-  const hasRace = useRaceStore((s) => !!activeComposerRace(Object.values(s.races), sessionId));
+  const hasRace = useComposerRaceRail(sessionId) !== null;
   // 合流条可见性同处一栏（precheck 懒拉在 hook 内，切会话/回合收尾自动重取）。
   const mergeBar = useWorktreeMergeBarState(sessionId);
   // 「定时任务去向」rail（fork / 切引擎产物的未表态任务去向）：可见性同处一栏。

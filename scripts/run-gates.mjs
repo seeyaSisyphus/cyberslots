@@ -547,6 +547,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/test-policy-guard.mjs', '--selftest'],
   },
+  'xagent-boundary': {
+    label: 'XAgent 跨引擎边界守卫（SessionManager 零入侵 / 核心隔离 / 日志收敛 / 组合根唯一）',
+    cmd: process.execPath,
+    args: ['scripts/xagent-boundary-guard.mjs'],
+  },
+  'xagent-boundary:selftest': {
+    label: 'XAgent 边界守卫自检（反例拦截 + 正例放行）',
+    cmd: process.execPath,
+    args: ['scripts/xagent-boundary-guard.mjs', '--selftest'],
+  },
   // 跨平台定向测试（Windows/Linux 同 SHA）：清单唯一真源在 scripts/test-platform.mjs，
   // 本门禁只负责编排（契约 344）。CI 的 platform job 在两个 OS 上调用同一聚合；
   // CI 的全量 lane 只在 windows-latest 跑，故本门禁不是「Linux 全量」的替代品。
@@ -704,6 +714,8 @@ const AGGREGATES = {
     'scope:selftest',
     'test-policy',
     'test-policy:selftest',
+    'xagent-boundary',
+    'xagent-boundary:selftest',
     'stream-kernel:guard',
     'precommit:guard',
     'precommit:selftest',

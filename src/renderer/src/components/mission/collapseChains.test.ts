@@ -24,10 +24,11 @@ const meta = (id: string, parentId?: string, chained?: boolean): SessionMeta => 
 const ids = (sessions: SessionMeta[]): string[] => sessions.map((s) => s.id);
 
 describe('任务面板共享展示集', () => {
-  it('过滤历史赛马角色、临时分支、无时间戳归档与已被接管的旧会话', () => {
+  it('过滤历史赛马角色、临时分支、xagent 派生子会话、无时间戳归档与已被接管的旧会话', () => {
     const sessions: SessionMeta[] = [
       { ...meta('old-racer'), raceId: 'removed-race', status: 'error' },
       { ...meta('sidechat'), sidechat: true, status: 'awaiting' },
+      { ...meta('xagent-child', 'actionable'), derivedKind: 'xagent', status: 'error' },
       { ...meta('archived'), archived: true, status: 'error' },
       { ...meta('parent'), status: 'error' },
       { ...meta('current', 'parent', true), status: 'running' },
@@ -194,5 +195,13 @@ describe('collapseChainedAncestors', () => {
     const root = meta('r');
     const sessions = [root];
     expect(collapseChainedAncestors(sessions)).toBe(sessions);
+  });
+
+  it('isBackgroundRunning 在 tasks 数组或活跃布尔信号为真时识别后台任务与 XAgent', () => {
+    expect(isBackgroundRunning('idle', undefined, false, [{ status: 'running' }])).toBe(true);
+    expect(isBackgroundRunning('closed', undefined, false, [{ status: 'completed' }])).toBe(false);
+    expect(isBackgroundRunning('idle', undefined, false, true)).toBe(true);
+    expect(isBackgroundRunning('idle', undefined, true, true)).toBe(false);
+    expect(isBackgroundRunning('running', undefined, false, true)).toBe(false);
   });
 });

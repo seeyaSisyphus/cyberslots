@@ -198,14 +198,17 @@ export function applyOps(messages: UnifiedMessage[], ops: MessageOp[]): UnifiedM
 }
 
 /**
- * 渲染层**视图**专用的宽容重放：永不抛错。
+ * 容错重放：永不抛错。正常 journal 仍必须走 applyOps 严格重放。
  *
- * 与 applyOps（journal 重放，严格）的分工：视图里可能混有主进程不知道的乐观
- * 消息（未确认的发送气泡等），锚点缺失是常态而非损坏 —— 放下身段尽量应用
- * （put 锚丢失 → 落到尾部；truncate/remove 锚丢失 → 跳过），残余分叉由
- * turn.ended 的 digest 对账或下次水合收敛。严禁用于落盘/journal 路径。
+ * 视图缺锚时不盲插尾部，而是报告调用方触发权威重水合；truncate/remove
+ * 锚丢失跳过。只有损坏快照的恢复方才允许经回调显式返回 'append'，
+ * 捞回 msg 自包含的增量；渲染层不得选择该恢复语义。
  */
-export function applyOpsTolerant(messages: UnifiedMessage[], ops: MessageOp[]): UnifiedMessage[] {
+export function applyOpsTolerant(
+  messages: UnifiedMessage[],
+  ops: MessageOp[],
+  onMissingAnchor?: (op: Extract<MessageOp, { op: 'put' }>) => 'append' | void,
+): UnifiedMessage[] {
   let arr = messages.slice();
   for (const op of ops) {
     switch (op.op) {
@@ -216,12 +219,16 @@ export function applyOpsTolerant(messages: UnifiedMessage[], ops: MessageOp[]): 
           continue;
         }
         if (op.afterId === null) {
-          arr.unshift(op.msg);
+          // 空视图才能确认是头部；非空视图缺 id 可能是本地缺消息，先回权威源对齐。
+          if (arr.length === 0 || onMissingAnchor?.(op) === 'append') arr.push(op.msg);
           continue;
         }
         const anchor = arr.findIndex((m) => m.id === op.afterId);
-        if (anchor < 0) arr.push(op.msg);
-        else arr.splice(anchor + 1, 0, op.msg);
+        if (anchor < 0) {
+          if (onMissingAnchor?.(op) === 'append') arr.push(op.msg);
+          continue;
+        }
+        arr.splice(anchor + 1, 0, op.msg);
         continue;
       }
       case 'appendText': {

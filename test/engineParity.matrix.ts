@@ -317,6 +317,13 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     probe: { kind: 'file-presence', file: 'test/engineCapability.rules.ts', pattern: 'CAPABILITY_CONSUMER_FILES' },
     stage: 'P2',
   },
+  {
+    id: 'registry.turnSettleQuietMs',
+    kind: 'registry',
+    consequence: '回合结算静默等待表缺项 → 子代理回传 / 任务完结等待节拍退化或引擎间行为分叉',
+    probe: { kind: 'binding-object', file: 'src/shared/engineCapabilities.ts', binding: 'ENGINE_TURN_SETTLE_QUIET_MS' },
+    stage: 'P2',
+  },
 ];
 
 export type FaceId = (typeof ENGINE_PARITY_FACES)[number]['id'];
@@ -661,5 +668,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   'capability.matrix': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
   },
   'capability.consumed': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  },
+  'registry.turnSettleQuietMs': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
   },
 };

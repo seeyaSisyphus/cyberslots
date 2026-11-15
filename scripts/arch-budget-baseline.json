@@ -16,19 +16,19 @@
   },
   "grandfathered": {
     "mobile/src/components/TurnParts.tsx": {
-      "branches": 499,
-      "statements": 581,
-      "bytes": 112539
+      "branches": 480,
+      "statements": 522,
+      "bytes": 108804
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1369,
-      "statements": 3320,
-      "bytes": 357947
+      "branches": 1363,
+      "statements": 3310,
+      "bytes": 356917
     },
     "mobile/src/store/remoteStore.ts": {
-      "branches": 407,
-      "statements": 1382,
-      "bytes": 152470
+      "branches": 404,
+      "statements": 1387,
+      "bytes": 153310
     },
     "src/main/browser/BrowserService.ts": {
       "branches": 644,
@@ -36,24 +36,24 @@
       "bytes": 160197
     },
     "src/main/config/settings.ts": {
-      "branches": 545,
-      "statements": 728,
-      "bytes": 71311
+      "branches": 547,
+      "statements": 734,
+      "bytes": 72011
     },
     "src/main/engine/changeTracker.ts": {
-      "branches": 849,
-      "statements": 2018,
-      "bytes": 187502
+      "branches": 837,
+      "statements": 1998,
+      "bytes": 187043
     },
     "src/main/remote/remoteService.ts": {
-      "branches": 470,
-      "statements": 1057,
-      "bytes": 102857
+      "branches": 448,
+      "statements": 1032,
+      "bytes": 100910
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1229,
-      "statements": 2319,
-      "bytes": 258943
+      "branches": 1119,
+      "statements": 2183,
+      "bytes": 236463
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1013,
@@ -67,13 +67,13 @@
     },
     "src/renderer/src/components/Composer.tsx": {
       "branches": 797,
-      "statements": 1495,
-      "bytes": 202496
+      "statements": 1497,
+      "bytes": 202606
     },
     "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 614,
-      "statements": 1076,
-      "bytes": 206926
+      "branches": 615,
+      "statements": 1078,
+      "bytes": 207402
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -81,9 +81,9 @@
       "bytes": 149431
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1070,
-      "statements": 2453,
-      "bytes": 313165
+      "branches": 1064,
+      "statements": 2450,
+      "bytes": 311719
     }
   },
   "history": [
@@ -8086,6 +8086,182 @@
         "bytes": 313165
       },
       "reason": "实测下降：statements 2456→2453, bytes 313204→313165"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 499,
+        "statements": 581,
+        "bytes": 112539
+      },
+      "to": {
+        "branches": 480,
+        "statements": 522,
+        "bytes": 108804
+      },
+      "reason": "实测下降：branches 499→480, statements 581→522, bytes 112539→108804"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1369,
+        "statements": 3320,
+        "bytes": 357947
+      },
+      "to": {
+        "branches": 1363,
+        "statements": 3310,
+        "bytes": 356917
+      },
+      "reason": "实测下降：branches 1369→1363, statements 3320→3310, bytes 357947→356917"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 407,
+        "statements": 1382,
+        "bytes": 152470
+      },
+      "to": {
+        "branches": 404,
+        "statements": 1387,
+        "bytes": 153310
+      },
+      "reason": "合并 main 引入赛马尾窗分页、Antigravity 7d 预热、中断/steer 隔离与 XAgent 配置页"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 545,
+        "statements": 728,
+        "bytes": 71311
+      },
+      "to": {
+        "branches": 547,
+        "statements": 734,
+        "bytes": 72011
+      },
+      "reason": "合并 main 引入赛马尾窗分页、Antigravity 7d 预热、中断/steer 隔离与 XAgent 配置页"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "lower",
+      "from": {
+        "branches": 849,
+        "statements": 2018,
+        "bytes": 187502
+      },
+      "to": {
+        "branches": 837,
+        "statements": 1998,
+        "bytes": 187043
+      },
+      "reason": "实测下降：branches 849→837, statements 2018→1998, bytes 187502→187043"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 470,
+        "statements": 1057,
+        "bytes": 102857
+      },
+      "to": {
+        "branches": 448,
+        "statements": 1034,
+        "bytes": 101075
+      },
+      "reason": "实测下降：branches 470→448, statements 1057→1034, bytes 102857→101075"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1229,
+        "statements": 2319,
+        "bytes": 258943
+      },
+      "to": {
+        "branches": 1119,
+        "statements": 2183,
+        "bytes": 236463
+      },
+      "reason": "实测下降：branches 1229→1119, statements 2319→2183, bytes 258943→236463"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 797,
+        "statements": 1495,
+        "bytes": 202496
+      },
+      "to": {
+        "branches": 797,
+        "statements": 1497,
+        "bytes": 202606
+      },
+      "reason": "合并 main 引入赛马尾窗分页、Antigravity 7d 预热、中断/steer 隔离与 XAgent 配置页"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 614,
+        "statements": 1076,
+        "bytes": 206926
+      },
+      "to": {
+        "branches": 615,
+        "statements": 1078,
+        "bytes": 207402
+      },
+      "reason": "合并 main 引入赛马尾窗分页、Antigravity 7d 预热、中断/steer 隔离与 XAgent 配置页"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1070,
+        "statements": 2453,
+        "bytes": 313165
+      },
+      "to": {
+        "branches": 1064,
+        "statements": 2450,
+        "bytes": 311719
+      },
+      "reason": "实测下降：branches 1070→1064, statements 2453→2450, bytes 313165→311719"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 448,
+        "statements": 1034,
+        "bytes": 101075
+      },
+      "to": {
+        "branches": 448,
+        "statements": 1032,
+        "bytes": 100910
+      },
+      "reason": "实测下降：statements 1034→1032, bytes 101075→100910"
     }
   ],
   "policyHistory": []

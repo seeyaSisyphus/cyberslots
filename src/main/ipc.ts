@@ -31,6 +31,7 @@ import type { CronService } from './cron/CronService';
 import { actCronRail, attachCronRail } from './cron/rail';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from './engine/dsh/DshCatalog';
+import type { XAgentService } from './xagent/XAgentService';
 import type { TerminalService } from './terminal/TerminalService';
 import type { RaceManager } from './race/RaceManager';
 import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
@@ -40,6 +41,7 @@ import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalog
 import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './engine/qoder/qoderCatalogProbe';
 import { warmAntigravityCatalog, antigravityCatalogSnapshotFromProbe } from './engine/antigravity/antigravityCatalogProbe';
 import { antigravityAccountPool } from './providers/antigravity/accountPool';
+import { getAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
 import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
@@ -191,6 +193,7 @@ export function registerIpc(
    *  的同一工厂（仅供测试/容错构造），**不得**在这里另写一份业务逻辑。 */
   application?: ApplicationServices,
   relaunchApp?: () => void,
+  xagent?: XAgentService,
 ): void {
   // 唯一装配点：缺省时**懒建**。注册期不调用工厂 —— 生产入口恒显式注入，
   // 测试/容错构造则等真正读取某个服务时才落一次，避免注册阶段提前求值副作用。
@@ -223,15 +226,16 @@ export function registerIpc(
   handle(IPC.sessionCreate, (_e, req: SessionCreateRequest) => sessions.create(req));
   handle(IPC.trustCheck, (_e, req: TrustCheckRequest) => trustService.isTrusted(req.engine, req.cwd));
   handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
-  handle(IPC.sessionList, () => sessions.list());
-  handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) =>
-    sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin, {
+  handle(IPC.sessionList, () => sessions.list().filter((m) => m.derivedKind !== 'xagent'));
+  handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) => {
+    xagent?.onParentUserTurn(req.sessionId);
+    return sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin, {
       selections: req.selections,
       webDebugCard: req.webDebugCard,
       raceResult: req.raceResult,
       displayText: req.displayText,
-    }, req.ack),
-  );
+    }, req.ack);
+  });
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
   handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
     sessions.cancelSubagents(sessionId, subagentIds),
@@ -367,9 +371,10 @@ export function registerIpc(
   handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
     sessions.undoToMessage(sessionId, messageId),
   );
-  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string) =>
-    sessions.steer(sessionId, text, attachments, messageId, displayText),
-  );
+  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string) => {
+    xagent?.onParentUserTurn(sessionId);
+    return sessions.steer(sessionId, text, attachments, messageId, displayText);
+  });
   // 引导中撤回：只撤「已受理、尚未消费」的 steer；'consumed' 如实返回给渲染层
   // 提示「已进入当前回合，无法撤回」（不静默删除队列项）。
   handle(IPC.sessionCancelSteer, (_e, sessionId: string, messageId: string) =>
@@ -790,6 +795,8 @@ export function registerIpc(
     return antigravityCatalogSnapshotFromProbe(result);
   });
   handle(IPC.antigravityAccountsGet, (_e, refresh?: boolean) => accountPool().queryAll(!!refresh));
+  handle(IPC.antigravityAccountAdd, () => accountPool().addSlot());
+  handle(IPC.antigravityAccountRemove, (_e, slot: unknown) => accountPool().removeSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountLogin, (_e, slot: unknown) => accountPool().login(accountSlot(slot)));
   handle(IPC.antigravityAccountAuthSubmit, (_e, slot: unknown, input: string) => accountPool().submitLogin(accountSlot(slot), input), 'ipc', (args) => [
@@ -797,6 +804,14 @@ export function registerIpc(
   ]);
   handle(IPC.antigravityAccountLoginCancel, (_e, slot: unknown) => accountPool().cancelLogin(accountSlot(slot)));
   handle(IPC.antigravityAccountLogout, (_e, slot: unknown) => accountPool().logout(accountSlot(slot)));
+  handle(IPC.antigravityWarmupStatus, () =>
+    getAntigravityWarmupService()?.status() ?? { running: false, activeSlots: [], accounts: [] },
+  );
+  handle(IPC.antigravityWarmupRun, (_e, slots?: unknown) => {
+    const validSlots = Array.isArray(slots) ? slots.filter(isAntigravityAccountSlot) : undefined;
+    const svc = getAntigravityWarmupService();
+    return svc ? svc.runNow(validSlots) : { running: false, activeSlots: [], accounts: [] };
+  });
   // Qoder ACP 模型目录 — 无活会话时起一次性只读 ACP 探针（initialize → session/new
   // → 逐模型 reasoning_effort → 清理）。force = 显式刷新（绕过成功缓存与失败冷却）。
   handle(IPC.qoderCatalogGet, async (_e, force?: boolean) => {
@@ -1155,4 +1170,15 @@ export function registerIpc(
   handle(IPC.htmlPreviewRelease, (_e, id: string) => releasePreview(id));
   handle(IPC.htmlPreviewOpenExternal, (_e, id: string) => openPreviewExternal(id));
   handle(IPC.htmlPreviewSave, (e, id: string) => savePreviewAs(id, BrowserWindow.fromWebContents(e.sender)));
+  handle(IPC.xagentTasks, (_e, sessionId: string) => xagent?.listTasksForParent(sessionId) ?? []);
+  handle(IPC.xagentParentSignals, () => xagent?.listParentSignals() ?? {});
+  handle(IPC.xagentCancel, (_e, taskId: string, parentSessionId?: string) =>
+    xagent?.cancelTaskFromUi(taskId, parentSessionId) ?? Promise.resolve(false),
+  );
+  handle(IPC.xagentReturnDispatch, (_e, parentSessionId: string) =>
+    xagent?.dispatchPendingReturn(parentSessionId) ?? Promise.resolve({ dispatched: false, count: 0, reason: 'unavailable' }),
+  );
+  ipcMain.on(IPC.xagentComposerPresence, (_e, sessionId: string, active: boolean) => {
+    xagent?.setComposerPresence(sessionId, !!active);
+  });
 }

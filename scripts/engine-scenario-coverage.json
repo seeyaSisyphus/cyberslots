@@ -9,7 +9,6 @@
     "question-multi",
     "shell",
     "shell-error",
-    "steer",
     "subagent"
   ],
   "engines": [
@@ -24,9 +23,9 @@
     "qoder"
   ],
   "summary": {
-    "covered": 81,
+    "covered": 80,
     "legacy": 4,
-    "n/a": 14,
+    "n/a": 15,
     "extra": 29,
     "byEngine": {
       "claude": {
@@ -53,8 +52,8 @@
         "total": 17
       },
       "antigravity": {
-        "covered": 13,
-        "n/a": 1,
+        "covered": 12,
+        "n/a": 2,
         "total": 14
       },
       "opencode": {
@@ -75,10 +74,10 @@
       }
     },
     "byDriverType": {
-      "adapter": 108,
+      "adapter": 107,
       "normalize-only": 6,
       "production-composition": 0,
-      "adapterEquivalent": 108
+      "adapterEquivalent": 107
     },
     "plannedScenarios": 0,
     "notRecordableScenarios": 1,
@@ -823,10 +822,8 @@
     {
       "engine": "antigravity",
       "scenario": "steer",
-      "status": "covered",
-      "source": "recorded",
-      "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "status": "n/a",
+      "reason": "main 提交 780697b6 已移除 AntigravityAdapter.steer 并发双 prompt 通道并将 antigravity.steer / steerAck 降级 unsupported，录制器会拒绝无 steer 通道的适配器。"
     },
     {
       "engine": "antigravity",

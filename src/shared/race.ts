@@ -592,6 +592,17 @@ export function stageAccumulatedMs(stats: RaceStats | undefined, stage: RaceStag
   return stats?.[stage]?.durationMs ?? 0;
 }
 
+/** 该角色在指定阶段内已结算落账的累计 AI 用时（ms）；旧持久化数据缺省返回 0。 */
+export function roleStageAccumulatedMs(
+  stats: RaceStats | undefined,
+  stage: RaceStage,
+  role: RaceRole,
+): number {
+  if (!isWorkStage(stage)) return 0;
+  return stats?.[stage]?.roleDurations?.[role] ?? 0;
+}
+
+
 /** 统计卡的阶段展示顺序（repairing 排在 auditing 之后）。 */
 export const RACE_WORK_STAGES: readonly RaceWorkStage[] = [
   'planning',
@@ -622,9 +633,75 @@ export interface RaceStageStats {
   /** 估算费用（USD，官方名义价折算；未匹配费率的回合不计入，
    *  缺省 = 该阶段尚无费用数据）。 */
   costUsd?: number;
+  /** 本阶段内各角色已落账的累计 AI 运行时长（ms）。 */
+  roleDurations?: Partial<Record<RaceRole, number>>;
 }
 
 export type RaceStats = Partial<Record<RaceWorkStage, RaceStageStats>>;
+
+export interface ResolvedRaceStatsRow {
+  stage: RaceWorkStage;
+  stats: RaceStageStats;
+  /** 是否已有正式阶段统计落账；false = 首回合在飞合成占位行（token/费用尚未落账）。 */
+  settled: boolean;
+  /** 该阶段总耗时（ms）：已结算落账 + 当前在飞窗口实时增量。 */
+  durationMs: number;
+  isCurrent: boolean;
+}
+
+export interface ResolvedRaceStats {
+  rows: ResolvedRaceStatsRow[];
+  total: RaceStageStats;
+  liveStage: RaceWorkStage | null;
+}
+
+/**
+ * 赛马统计卡双端共享投影（桌面 / 手机同一份明细 + 总计真源）。
+ * `currentStageElapsedMs` = 当前工作阶段总用时（已落账 + 当前在飞窗口）；
+ * 当当前工作阶段已起表（`stageAt != null` 或 `currentStageElapsedMs > 0`），
+ * 即便首回合尚未落账，也会合成一条 `settled: false` 的实时占位行以便即时展示用时。
+ */
+export function resolveRaceStats(
+  race: { stage: RaceStage; stats?: RaceStats; stageAt?: number },
+  currentStageElapsedMs = 0,
+): ResolvedRaceStats | null {
+  const stats = race.stats;
+  const liveStage: RaceWorkStage | null = isWorkStage(race.stage) ? race.stage : null;
+  const liveRunning = liveStage != null && (race.stageAt != null || currentStageElapsedMs > 0);
+  const rows: ResolvedRaceStatsRow[] = [];
+
+  for (const stage of RACE_WORK_STAGES) {
+    const s = stats?.[stage];
+    const isCurrent = stage === liveStage;
+    if (s) {
+      const durationMs = isCurrent ? Math.max(s.durationMs, currentStageElapsedMs) : s.durationMs;
+      rows.push({ stage, stats: s, settled: true, durationMs, isCurrent });
+    } else if (isCurrent && liveRunning) {
+      rows.push({
+        stage,
+        stats: { durationMs: 0, inputTokens: 0, outputTokens: 0 },
+        settled: false,
+        durationMs: Math.max(0, currentStageElapsedMs),
+        isCurrent: true,
+      });
+    }
+  }
+
+  if (rows.length === 0) return null;
+
+  const total = rows.reduce<RaceStageStats>(
+    (acc, row) => ({
+      durationMs: acc.durationMs + row.durationMs,
+      inputTokens: acc.inputTokens + row.stats.inputTokens,
+      outputTokens: acc.outputTokens + row.stats.outputTokens,
+      cachedTokens: (acc.cachedTokens ?? 0) + (row.stats.cachedTokens ?? 0),
+      costUsd: (acc.costUsd ?? 0) + (row.stats.costUsd ?? 0),
+    }),
+    { durationMs: 0, inputTokens: 0, outputTokens: 0 },
+  );
+
+  return { rows, total, liveStage };
+}
 
 /**
  * 双方冻结产物：plan 文档与「攻击对方/自我辩驳」正文（裁判阶段干净
@@ -739,6 +816,8 @@ export interface RaceGroup {
   designateStrategy?: RaceAdoptStrategy;
   /** designate 模式下的评语（指导裁判出方案）。 */
   designateComment?: string;
+  /** 运行时（不落盘）：主进程 `RaceManager.awaitingBgDrain` 正在等后台任务 drain 收尾的角色会话 id。 */
+  bgDrainSessions?: string[];
   createdAt: number;
   updatedAt: number;
 }
@@ -821,6 +900,8 @@ export type RaceEvent =
   | { type: 'race.repair'; repairHistory: RaceRepairRound[] }
   /** 阶段用时/token 统计更新（阶段收尾或角色回合记账时推送）。 */
   | { type: 'race.stats'; stats: RaceStats }
+  /** 角色回合后台挂起等待 drain 状态变化（awaiting=true 时客户端应维持「运行中」）。 */
+  | { type: 'race.bgDrain'; sessionId: string; awaiting: boolean }
   /** Recoverable orchestration error (a role failed, etc.). */
   | { type: 'race.error'; message: string; role?: RaceRole }
   /** Whole race finished (audit passed, repair budget exhausted, or user

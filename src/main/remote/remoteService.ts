@@ -23,7 +23,6 @@ import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
 import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
-import { isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskView } from '@shared/backgroundTask';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { filterHiddenSlugs, hiddenModelSlugs, visibleProviderNames } from '@shared/modelCatalog';
@@ -39,7 +38,6 @@ import {
   type EngineInfo,
   type PendingApproval,
   type RelayEnvelope,
-  type RemoteBackgroundTask,
   type RemoteNotificationItem,
   type RemoteQueueConsumedItem,
   type RemoteQueuedItem,
@@ -59,9 +57,14 @@ import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import type { RaceManager } from '../race/RaceManager';
 import type { SkillService } from '../extension/skillService';
+import { projectRemoteBackgroundTasks } from './backgroundTaskProjection';
+import { xagentRuntimeFields, type XAgentRemotePort } from './xagentRpc';
 import { getDeviceMonitor } from '../system/deviceMonitor';
+
+export { projectRemoteBackgroundTasks };
 import { log } from '../log/logger';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
+import { projectSessionOrderingEvent } from './sessionOrderingProjection';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
 import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
@@ -77,49 +80,8 @@ import type { BrowserService } from '../browser/BrowserService';
 import type { ComputerService } from '../computer/ComputerService';
 import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
+import { TaskProgressCoalescer } from './taskProgressCoalescer';
 const SCOPE = 'remote';
-
-/** 后台台账 → 手机通用 rail：排除 Workflow / Tower 与桌面专用重字段，`link` 摊平；
- *  缺省字段不落键。`elapsedMs` / `settledAgoMs` 是投影时刻年龄，消费端按收帧锚点外推，
- *  不得本地减远端时间戳（契约 347/44）。 */
-export function projectRemoteBackgroundTasks(
-  tasks: readonly BackgroundTaskView[],
-  now: number = Date.now(),
-): RemoteBackgroundTask[] {
-  return tasks.filter(isGenericBackgroundTask).map((task) => {
-    const active = isActiveBackgroundTask(task);
-    const settledAt = task.endedAt ?? task.updatedAt;
-    const byClock = active
-      ? task.startedAt !== undefined
-        ? Math.max(0, now - task.startedAt)
-        : undefined
-      : task.startedAt !== undefined
-        ? Math.max(0, settledAt - task.startedAt)
-        : undefined;
-    const candidates = [task.elapsedMs, byClock].filter((v): v is number => v !== undefined);
-    const elapsedMs = candidates.length > 0 ? Math.max(...candidates) : undefined;
-    return {
-      id: task.id,
-      kind: task.kind,
-      status: task.status,
-      title: task.title,
-      ...(task.subtitle !== undefined ? { subtitle: task.subtitle } : {}),
-      ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
-      updatedAt: task.updatedAt,
-      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
-      ...(active ? {} : { settledAgoMs: Math.max(0, now - settledAt) }),
-      ...(task.progressText !== undefined ? { progressText: task.progressText } : {}),
-      ...(task.eventCount !== undefined ? { eventCount: task.eventCount } : {}),
-      ...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
-      ...(task.error !== undefined ? { error: task.error } : {}),
-      ...(task.timedOut !== undefined ? { timedOut: task.timedOut } : {}),
-      cancellable: task.cancellable,
-      tracking: task.tracking,
-      ...(task.link?.toolCallId !== undefined ? { toolCallId: task.link.toolCallId } : {}),
-      ...(task.link?.messageId !== undefined ? { messageId: task.link.messageId } : {}),
-    };
-  });
-}
 
 /**
  * 硬件指标推送门（纯函数，便于测试锚定 —— 契约 203）。
@@ -242,6 +204,8 @@ export interface RemoteServiceDeps {
      *  缺省时 RpcHandler 回落到 getSharedSkillService(settings) 的同一实例）。 */
     skillService?: SkillService;
     application?: import('../composition/application').ApplicationServices;
+    /** 可选：跨引擎子代理协调服务端口（xagent.* RPC 与 runtime ask 计数用）。 */
+    xagent?: XAgentRemotePort;
 }
 
 export class RemoteService {
@@ -366,6 +330,7 @@ export class RemoteService {
       onSettingsChanged: deps.onSettingsChanged,
       skillService: deps.skillService,
       application: deps.application,
+      xagent: deps.xagent,
       hub: this.hub,
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
@@ -520,8 +485,7 @@ export class RemoteService {
     this.runtimePushedJson.clear();
     for (const t of this.turnEndedTimers.values()) clearTimeout(t);
     this.turnEndedTimers.clear();
-    for (const t of this.activityTimers.values()) clearTimeout(t);
-    this.activityTimers.clear();
+    this.taskProgress.resetTimers();
     if (!this.enabled()) this.tracker.reconcile([]);
     if (!this.enabled()) {
       // 远程停用 = 信任域整体关闭：观测流全停、全部口令放行即时作废。
@@ -562,9 +526,7 @@ export class RemoteService {
     powerMonitor.off('unlock-screen', this.onPowerWake);
     for (const buf of this.streamBuffers.values()) clearTimeout(buf.timer);
     this.streamBuffers.clear();
-    for (const t of this.activityTimers.values()) clearTimeout(t);
-    this.activityTimers.clear();
-    this.activityLastPushAt.clear();
+    this.taskProgress.dispose();
     this.clearConns();
     if (this.eventTimer) clearTimeout(this.eventTimer);
     if (this.updatedTimer) clearTimeout(this.updatedTimer);
@@ -1061,8 +1023,10 @@ export class RemoteService {
         // 数据源）。与 bg 计数同形：事件喂缓存 + 推 runtime。**刻意不动 bg
         // 计数**：两者来源不同（台账 vs 旧式 background.status 镜像），拿任务
         // 数反推计数会把「已结算但仍在 rail 保留窗」的任务算成在跑。
+        // 与 background.status 同理：不写消息文件签名，故 markUpdated 驱动首页摘要跟进。
         if (meta) {
           this.runtimeFor(meta).backgroundTasks = projectRemoteBackgroundTasks(ev.snapshot.tasks);
+          this.markUpdated(meta.id);
           this.pushRuntime(meta);
         }
         break;
@@ -1165,9 +1129,7 @@ export class RemoteService {
           this.streamBuffers.delete(env.sessionId);
         }
         // 收口在途 activity invalidate：turnEnded 已带全量 refetch，不再叠加。
-        const at = this.activityTimers.get(env.sessionId);
-        if (at) clearTimeout(at);
-        this.activityTimers.delete(env.sessionId);
+        this.taskProgress.onTurnEnded(env.sessionId);
         this.markUpdated(env.sessionId);
         // 本轮计时收表（SessionManager 在 turn.ended 已 clear）→ 重推 runtime，
         // 手机端胶囊即刻消失，不留「已收表但界面还在走表」的窗口。
@@ -1279,20 +1241,20 @@ export class RemoteService {
         // 同时思考流是 text 段边界（桌面 foldMessage 同规则收尾上一段）。
         if (meta && isRemoteEventVisible(meta)) {
           this.noteStreamDivider(env.sessionId, ev.turnId);
-          this.noteActivityInvalidate(env.sessionId);
+          this.taskProgress.noteActivityInvalidate(env.sessionId);
         }
         break;
       case 'tool.upsert':
         // 执行过程可见性：工具行 → 节流 invalidate（手机端三段式 refetch 拉最新
-        // 消息）。此前这些事件被丢弃，长工具链期间手机一片死寂。新工具行同时是
-        // text 段边界（同 id 就地刷新不切，见 noteToolDivider）。
+        // 消息），并对 task/workflow 卡按 300ms 合并增量推 `session.taskProgress`。
         if (meta && isRemoteEventVisible(meta)) {
           this.noteToolDivider(env.sessionId, ev.turnId, ev.toolCallId);
-          this.noteActivityInvalidate(env.sessionId);
+          this.taskProgress.noteToolUpsert(env, ev.toolCallId);
+          this.taskProgress.noteActivityInvalidate(env.sessionId);
         }
         break;
       case 'plan.update':
-        if (meta && isRemoteEventVisible(meta)) this.noteActivityInvalidate(env.sessionId);
+        if (meta && isRemoteEventVisible(meta)) this.taskProgress.noteActivityInvalidate(env.sessionId);
         break;
       case 'usage.update':
         // 上下文占用（手机端 ContextRing 数据源）：进 runtime 缓存并推送。
@@ -1316,7 +1278,10 @@ export class RemoteService {
         }
         break;
       default:
-        break; // 明确丢弃（MVP）：text.delta/tool.upsert/plan.update 等
+        projectSessionOrderingEvent(meta, env, {
+          invalidate: (sessionId) => this.push('session.invalidate', { sessionId }),
+          dispatchAborted: (params) => this.push('session.dispatchAborted', params),
+        });
     }
   }
 
@@ -1379,12 +1344,7 @@ export class RemoteService {
       clearTimeout(stream.timer);
       this.streamBuffers.delete(sessionId);
     }
-    const activity = this.activityTimers.get(sessionId);
-    if (activity) {
-      clearTimeout(activity);
-      this.activityTimers.delete(sessionId);
-    }
-    this.activityLastPushAt.delete(sessionId);
+    this.taskProgress.dropSession(sessionId);
     const turnEnded = this.turnEndedTimers.get(sessionId);
     if (turnEnded) {
       clearTimeout(turnEnded);
@@ -1545,6 +1505,7 @@ export class RemoteService {
       // 后退、换回合才允许回表」（2026-10-06 真机报障「连上后时间跳变」的根治）。
       turnElapsedMs: turnClock?.ms,
       turnClockId: turnClock?.id,
+      ...xagentRuntimeFields(this.deps.xagent, this.deps.settings.get(), meta.id),
     };
   }
 
@@ -1777,23 +1738,16 @@ export class RemoteService {
   // 计划卡、思考卡）。间隔取 2.5s：一次 refetch ≈ 1–2 个 RPC，稳态 < 1 req/s，
   // 远低于 per-conn 限速；同时保证执行中的界面最多滞后 ~3s。
 
-  /** 同会话两次 invalidate 的最小间隔。 */
-  private static readonly ACTIVITY_MIN_INTERVAL_MS = 2_500;
+  /** 同会话两次 invalidate 的最小间隔与子代理增量合批（实现见 taskProgressCoalescer.ts）。 */
+  private readonly taskProgress = new TaskProgressCoalescer({
+    pushInvalidate: (sessionId) => this.push('session.invalidate', { sessionId }),
+    pushTaskProgress: (p) => this.push('session.taskProgress', p),
+    getSessionMessages: (sessionId) => this.deps.sessions.getMessages?.(sessionId),
+  });
 
-  private activityTimers = new Map<string, NodeJS.Timeout>();
-  private activityLastPushAt = new Map<string, number>();
-
-  private noteActivityInvalidate(sessionId: string): void {
-    if (this.activityTimers.has(sessionId)) return; // 已有在途定时器：合并
-    const last = this.activityLastPushAt.get(sessionId) ?? 0;
-    const wait = Math.max(0, RemoteService.ACTIVITY_MIN_INTERVAL_MS - (Date.now() - last));
-    const timer = setTimeout(() => {
-      this.activityTimers.delete(sessionId);
-      this.activityLastPushAt.set(sessionId, Date.now());
-      this.push('session.invalidate', { sessionId });
-    }, wait);
-    if (timer.unref) timer.unref();
-    this.activityTimers.set(sessionId, timer);
+  /** 通知移动端对应会话的投影/摘要已变更（XAgent 状态/进度变化触发）。 */
+  markSessionUpdated(sessionId: string): void {
+    this.markUpdated(sessionId);
   }
 
   private markUpdated(sessionId: string): void {
@@ -1982,7 +1936,7 @@ export class RemoteService {
         .sort()
         .join(',');
       const visible = metas
-        .filter((m) => !m.sidechat && !m.raceId)
+        .filter((m) => !m.sidechat && !m.raceId && m.derivedKind !== 'xagent')
         .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       const signature = `${sidechatIds}#${visible
         .map((m) => `${m.id}${m.title}${m.archived ? 1 : 0}${m.archivedAt ?? 0}${m.pinned ? 1 : 0}${m.locked ? 1 : 0}`)

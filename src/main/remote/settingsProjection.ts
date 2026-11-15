@@ -14,10 +14,13 @@ import type {
   MonitorTaskView,
   RaceSettings,
   SessionMeta,
+  SubagentTranscriptEntry,
   UnifiedMessage,
   WorkspaceInfo,
   WorkflowRunView,
 } from '@shared/types';
+import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
+import { sanitizeXAgentSettings } from '@shared/xagent';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
@@ -43,6 +46,7 @@ import type {
   RemoteSkillProposalsView,
   RemoteSubagentEvent,
   RemoteTaskCardView,
+  RemoteTranscriptEntry,
   RemoteWorkspaceEntry,
   SafeSessionMeta,
   SessionDigest,
@@ -283,6 +287,24 @@ function toRemoteSkillProposals(
   };
 }
 
+/** 单条子代理过程流条目投影（`toRemoteTaskView` 与 `TaskProgressCoalescer` 共用，防手抄分叉）。 */
+export function toRemoteTranscriptEntry(e: SubagentTranscriptEntry): RemoteTranscriptEntry {
+  return {
+    seq: e.seq,
+    kind: e.kind,
+    text: e.text == null ? undefined : e.text,
+    input: e.input == null ? undefined : e.input,
+    output: e.output == null ? undefined : e.output,
+    toolCallId: e.toolCallId,
+    toolKind: e.toolKind,
+    toolName: e.toolName,
+    streaming: e.streaming,
+    noticeLevel: e.noticeLevel,
+    ok: e.ok,
+    ts: e.ts,
+  };
+}
+
 /** UnifiedMessage(tool_call) → 手机子代理任务卡视图：仅 task 类调用携带，判定复用
  *  `@shared/toolPresentation.toolPresentationOf`（双端 dispatch 同一份真源，本地不再
  *  重复实现 —— 历史本地判据「携带 progress 即 task」过宽，kimi 给命令卡写的流式
@@ -313,23 +335,7 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   // 同样按条数砍 —— 与上面 events 同理，手机端拿不回被砍掉的段。上限由**上游**的
   // 环形窗口（`subagentStream.SUBAGENT_TRANSCRIPT_MAX`）单点承担，投影层不再二次收窄。
   const rawTx = transcriptDeferred ? undefined : c?.progress?.transcript;
-  const transcript =
-    rawTx?.length
-      ? rawTx.map((e) => ({
-          seq: e.seq,
-          kind: e.kind,
-          text: e.text == null ? undefined : e.text,
-          input: e.input == null ? undefined : e.input,
-          output: e.output == null ? undefined : e.output,
-          toolCallId: e.toolCallId,
-          toolKind: e.toolKind,
-          toolName: e.toolName,
-          streaming: e.streaming,
-          noticeLevel: e.noticeLevel,
-          ok: e.ok,
-          ts: e.ts,
-        }))
-      : undefined;
+  const transcript = rawTx?.length ? rawTx.map(toRemoteTranscriptEntry) : undefined;
   // 存活信号（`@shared/subagentLiveness`）：只在卡**在途**时下发 —— 终态卡的存活判据没有
   // 意义；`at` 在此折算成 `idleMs`（主进程时钟），手机端不裸减桌面时钟（契约 44）。
   const activity = !deferred && c?.progress?.activity ? toRemoteSubagentActivity(c.progress.activity, Date.now()) : undefined;
@@ -645,7 +651,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
  *  同口径判定）：仅 Claude Code 的 Workflow 工具调用携带（契约 76 范式 —— 投影不得剥离，
  *  否则手机端把工作流降级成一行普通工具明细）。视图结构（phases/agents/usage）直接复用
  *  `@shared/types` 的 WorkflowRunView，不另立精简类型。 */
-function toRemoteWorkflowView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): WorkflowRunView | undefined {
+export function toRemoteWorkflowView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): WorkflowRunView | undefined {
   const isWorkflow =
     raw.toolKind === 'workflow' || (raw.toolName ?? '').toLowerCase() === 'workflow';
   if (!isWorkflow) return undefined;
@@ -896,6 +902,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     computerUse: s.computerUse,
     computerUseMode: s.computerUseMode,
     antigravityAutoSwitch: s.antigravityAutoSwitch === true,
+    antigravityWarmup: sanitizeAntigravityWarmup(s.antigravityWarmup),
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
     deviceMonitor: s.deviceMonitor,
     engineDefaults: s.engineDefaults ?? {},
@@ -928,6 +935,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
     opencodeHiddenModels: s.opencodeHiddenModels ?? [],
     ompHiddenModels: s.ompHiddenModels ?? [],
+    xagent: sanitizeXAgentSettings(s.xagent),
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     // computerEnabled 叠加平台能力门禁（与 ScreencastHub 同一真源）——平台不支持时

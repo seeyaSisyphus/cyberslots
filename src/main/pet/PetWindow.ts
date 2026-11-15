@@ -169,7 +169,12 @@ export class PetWindow {
       const lane = boardSessionLane(
         s,
         this.sessions?.isDispatching(s.id),
-        isBackgroundRunning(s.status, this.sessions?.remoteBackgroundCounts(s.id)),
+        isBackgroundRunning(
+          s.status,
+          this.sessions?.remoteBackgroundCounts(s.id),
+          false,
+          this.sessions?.backgroundTasksSnapshot(s.id)?.tasks,
+        ),
       );
       if (lane === null || lane === 'done') continue;
       if (lane === 'inbox' && s.status === 'awaiting') {
@@ -273,7 +278,12 @@ export class PetWindow {
       const lane = boardSessionLane(
         s,
         this.sessions.isDispatching(s.id),
-        isBackgroundRunning(s.status, this.sessions.remoteBackgroundCounts(s.id)),
+        isBackgroundRunning(
+          s.status,
+          this.sessions.remoteBackgroundCounts(s.id),
+          false,
+          this.sessions.backgroundTasksSnapshot(s.id)?.tasks,
+        ),
       );
       if (lane === 'inbox' && s.status === 'awaiting') {
         nextMood = 'awaiting';

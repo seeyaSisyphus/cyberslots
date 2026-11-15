@@ -13,8 +13,9 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionCard } from './SessionCard';
-import type { SessionStatus, SessionSummary } from '../rpc/protocol';
+import type { SessionDigest, SessionStatus, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
+import { resetMobileXAgentStore, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useI18nStore } from '../i18n';
 
 const SID = 's-bg';
@@ -57,11 +58,16 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+    resetMobileXAgentStore();
   });
 
   /** 渲染（断言在测试体内做，卸载交给 afterEach —— 先卸载会清空 DOM 拿到 null）。 */
-  async function render(session: SessionSummary, bg?: { alive: number; pending: number }): Promise<void> {
-    useRemoteStore.setState({ digests: bg ? { [SID]: { id: SID, bg } } : {} });
+  async function render(
+    session: SessionSummary,
+    bg?: { alive: number; pending: number },
+    extraDigest?: Partial<SessionDigest>,
+  ): Promise<void> {
+    useRemoteStore.setState({ digests: bg || extraDigest ? { [SID]: { id: SID, bg, ...extraDigest } } : {} });
     await act(async () => {
       root.render(<SessionCard session={session} onOpen={vi.fn()} depth={0} isBranch={false} />);
     });
@@ -111,5 +117,28 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     await render(sessionOf('idle', true), { alive: 1, pending: 0 });
     expect(orbit(host)).not.toBeNull();
     expect(titleSpinner(host)).toBeNull();
+  });
+
+  it('digest.bgActive 与实时 XAgent parentSignals 均能点亮空闲会话星轨且不越过状态门槛', async () => {
+    await render(sessionOf('idle'), undefined, { bgActive: true });
+    expect(orbit(host)).not.toBeNull();
+
+    await render(sessionOf('awaiting'), undefined, { bgActive: true });
+    expect(orbit(host)).toBeNull();
+
+    useMobileXAgentStore.getState().syncTasks(SID, [
+      {
+        taskId: 'tx-1',
+        parentSessionId: SID,
+        engine: 'claude',
+        access: 'shared',
+        status: 'running',
+        startedAt: 1000,
+        updatedAt: 2000,
+        elapsedMs: 1000,
+      },
+    ]);
+    await render(sessionOf('idle'));
+    expect(orbit(host)).not.toBeNull();
   });
 });

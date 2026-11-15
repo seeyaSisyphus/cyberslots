@@ -44,7 +44,8 @@ import type {
   TowerBranchList,
   TowerInboxView,
 } from '@shared/types';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import type { AntigravityAccountSlotId } from '@shared/antigravity';
+import { computeFamilyTimestamps, type SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
 import { sidechatIsolation } from '@shared/sidechat';
 import { type RaceGroup } from '@shared/race';
@@ -87,9 +88,11 @@ import { type MarkReadOptions } from './session/markReadPatch';
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
+import { hasOpenToolCards as messagesHaveOpenToolCards, TurnOrdering } from './session/turnOrdering';
 import { sessionCatalogReadyFromFile, ShadowGitGuard } from './session/shadowGitGuard';
 import { runUsageSeedOnStart } from './session/usageSeedStart';
-import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
+import { BackgroundTaskRegistry, type BackgroundTaskEngineEvent } from './backgroundTaskRegistry';
+import { classifyHostEvent } from './session/hostEventFilter';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
@@ -104,11 +107,20 @@ import { log } from '../log/logger';
 import { writeJsonAtomic } from '../util/atomicFile';
 import { UsageLedger, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
 import { type AuthoritativeRow } from '../usage/phantomCheckpointRows';
+import { type DerivedUsageSnapshot } from '../usage/derivedCostRollup';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { RuntimeWireRecorder, isRuntimeWireRecorderEnabled } from './runtimeWire/recorder';
 import { routeWireFrameBySession } from './runtimeWire/sessionRoute';
 import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
-import { antigravityAccountPool, createAntigravityRecoveryPoolPort, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
+import { createAntigravityRecoveryPoolPort, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
+import {
+  adaptLegacyToolProvider,
+  collectBuiltinMcp,
+  notifyBuiltinMcpTurnEnded,
+  releaseBuiltinMcpSession,
+  type BuiltinMcpProvider,
+} from './builtinMcp';
+import { PermissionRouter, type PermissionHandler } from './permissionRouter';
 import { engineEffortsFor as resolveEngineEffortsFor } from './engineEffortProviders';
 import type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
@@ -136,7 +148,6 @@ import { repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
 import { reconcileOmpToolPlaceholderHistory } from './ompShared/toolPlaceholder';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
-import { OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES, readOmpSubagentTranscriptFile } from './omp/subagentTranscript';
 import { type PromptOrigin } from './automatedPromptGuard';
 import { RetryChain, type RetryCancelReason, type RetryRecord } from './lifecycle/retryChain';
 import { formatGoalDuration } from '@shared/goal';
@@ -233,6 +244,22 @@ export class SessionManager {
   private readonly changes = new ChangeTracker();
   /** 运行时回合不变量观测（生产侧；测试期监视器的同源规则，只留痕不拦截）。 */
   private readonly turnInvariants = new TurnInvariantMonitor();
+  private readonly turnOrdering = new TurnOrdering({
+    turnOpen: (sessionId) => this.turnOpen.has(sessionId),
+    activeTurnId: (sessionId) => this.activeTurnIdForCancel(sessionId),
+    adapterEpoch: (sessionId) => this.sessions.get(sessionId)?.adapterEpoch ?? 0,
+    toolCallExists: (sessionId, toolCallId) =>
+      this.getMessages(sessionId).some((m) => m.kind === 'tool_call' && m.toolCallId === toolCallId),
+    hasOpenToolCards: (sessionId, turnId) => messagesHaveOpenToolCards(this.getMessages(sessionId), turnId),
+    forward: (sessionId, event) => this.forward(sessionId, event),
+    pendingConfirmableSteerIds: (sessionId) => this.steerEcho.pendingIds(sessionId),
+    cancelConfirmableSteer: (sessionId, messageId) => {
+      this.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'engine' });
+      this.cancelPendingSteerEcho(sessionId, messageId);
+    },
+    onCancelQuiescenceTimeout: (sessionId, turnId, epoch) => this.retireCancelQuiescenceAdapter(sessionId, turnId, epoch),
+    log: (level, message, data) => log[level]('session', message, data),
+  });
   /** 进程退出在途（disposeAll）：此后的适配器事件一律入口丢弃 —— 退出时已无
    *  「当前代」可比，dispose 终态不得触发通知/重试/落账。 */
   private shuttingDown = false;
@@ -371,13 +398,22 @@ export class SessionManager {
     if (!rec) return undefined;
     if (!rec.bgTasks) {
       // 已关闭的会话不再建台账：close() 已 dispose，迟到的引擎帧不得把 rail
-      // 复活。undo/重启路径会先把 status 改回 starting，故不影响重新开跑。
-      if (rec.meta.status === 'closed') return undefined;
+      // 复活。undo/重启路径会先把 status 改回 starting，antigravity 切号交接窗口也保留宿主账本。
+      if (rec.meta.status === 'closed' && !this.agyRecovery.isHandovering(sessionId)) return undefined;
       rec.bgTasks = new BackgroundTaskRegistry(sessionId, (snapshot) => {
         this.forward(sessionId, { type: 'background.tasks', snapshot });
       });
     }
     return rec.bgTasks;
+  }
+
+  private resetEngineBgTasks(s: LiveSession): void {
+    if (!s.bgTasks) return;
+    s.bgTasks.reset({ keepHost: true });
+    if (!s.bgTasks.hasHostTasks()) {
+      s.bgTasks.dispose();
+      s.bgTasks = undefined;
+    }
   }
 
   /** 远程摘要签名：驻留会话用 store rev（内存权威，快照有滞后）；未驻留用文件
@@ -587,15 +623,11 @@ export class SessionManager {
   private readonly agyRecovery = createAntigravitySessionRecovery({
     accountPool: createAntigravityRecoveryPoolPort({ rootDir: () => join(this.userDataDir, 'antigravity'), cliPath: () => this.settings.get().antigravityCliPath }),
     meta: (id) => this.sessions.get(id)?.meta,
-    enabled: (meta) => ENGINE_REGISTRY[meta.engine].hasNativeAccountRecovery && this.settings.get().antigravityAutoSwitch === true && this.policyOf(meta).retryable && !meta.archived,
+    enabled: (meta) => ENGINE_REGISTRY[meta.engine].hasNativeAccountRecovery && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
     handover: (sessionId, slot, replayOriginal) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),
-    resume: async (sessionId, text, attachments, effort) => {
-      await this.prompt(sessionId, text, attachments, effort, undefined, 'auto', undefined, 'dispatch', true);
-    },
-    resumeGoal: async (sessionId, objective, attachments) => {
-      await this.setGoal(sessionId, objective, attachments);
-    },
+    resume: (id, text, atts, effort) => this.prompt(id, text, atts, effort, undefined, 'auto', undefined, 'dispatch', true).then(() => {}),
+    resumeGoal: (id, obj, atts) => this.setGoal(id, obj, atts),
   });
 
   constructor(
@@ -650,12 +682,11 @@ export class SessionManager {
       messageStore: this.messageStore,
       settings: this.settings,
       userDataDir: this.userDataDir,
-      ompSubagentTranscriptMaxEntries: OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES,
       readHostSubagentTranscript: (engine, parentEngineId, agentId) =>
         ENGINE_REGISTRY[engine].readHostSubagentTranscript?.(this.dshHost, parentEngineId, agentId) ??
         Promise.resolve({ entries: [], unavailable: true }),
       readWorkflowAgentTranscript,
-      readOmpSubagentTranscriptFile,
+      derivedFamilyTimestamps: (metas) => this.derivedFamilyTimestamps(metas),
       stripLegacyStaleCapabilities: (meta) => ENGINE_REGISTRY[meta.engine].stripLegacyStaleCapabilities?.(meta),
       turnText: this.turnText,
       turnFallback: this.turnFallback,
@@ -719,6 +750,12 @@ export class SessionManager {
       notifyTaskComplete: (meta) => this.notifyTaskComplete(meta),
       flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
       ownUsageCost: (sessionId) => this.ownUsageCost(sessionId),
+      derivedSessionSources: (sessionId) =>
+        [...this.derivedSessionResolvers.entries()].flatMap(([kind, fn]) =>
+          fn(sessionId).map((id) => ({ id, isRace: kind === 'race' })),
+        ),
+      derivedClosedSnapshots: (sessionId) =>
+        [...this.derivedUsageResolvers.values()].flatMap((fn) => fn(sessionId)),
     });
     this.eventRouter = new SessionEventRouter({
       notify: (opts) => notifyWithSession(opts),
@@ -728,8 +765,8 @@ export class SessionManager {
       messageStore: this.messageStore,
       get changes() { return smRef.changes; },
       turnInvariants: this.turnInvariants,
-      get computerTools() { return smRef.computerTools; },
-      get browserTools() { return smRef.browserTools; },
+      turnOrdering: this.turnOrdering,
+      notifyBuiltinMcpTurnEnded: (sessionId) => notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), sessionId),
       turnError: this.turnError,
       retryChains: this.retryChains,
       userStopPending: this.userStopPending,
@@ -789,8 +826,8 @@ export class SessionManager {
       queueBgNotice: (sessionId, name) => this.queueBgNotice(sessionId, name),
       announceGoalDone: (sessionId, objective, timeUsedSeconds) =>
         this.announceGoalDone(sessionId, objective, timeUsedSeconds),
-      flushPendingSteerEcho: (sessionId, messageId, turnId, confirmed) =>
-        this.flushPendingSteerEcho(sessionId, messageId, turnId, confirmed),
+      flushPendingSteerEcho: (sessionId, messageId, turnId) =>
+        this.flushPendingSteerEcho(sessionId, messageId, turnId),
       cancelPendingSteerEcho: (sessionId, messageId) => this.cancelPendingSteerEcho(sessionId, messageId),
       replaySeedBudgetForSync: (sessionId) => this.replaySeedBudgetForSync(sessionId),
       queueSeedDocumentUpgrade: (sessionId, seed) => this.queueSeedDocumentUpgrade(sessionId, seed),
@@ -888,8 +925,9 @@ export class SessionManager {
       goalDispatchInFlight: this.goalDispatchInFlight,
       goalStatus: this.goalStatus,
       markPromptTimeoutMs: this.MARK_PROMPT_TIMEOUT_MS,
-      getBrowserTools: () => this.browserTools,
-      getComputerTools: () => this.computerTools,
+      turnOrdering: this.turnOrdering,
+      activeTurnIdForCancel: (sessionId) => this.activeTurnIdForCancel(sessionId),
+      notifyBuiltinMcpTurnEnded: (sessionId) => notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), sessionId),
       require: (sessionId) => this.require(sessionId),
       ensureRuntime: (s) => this.ensureRuntime(s),
       cancelTurnRetry: (sessionId, reason) =>
@@ -969,17 +1007,17 @@ export class SessionManager {
       persistUsageRowCacheNow: () => this.persistUsageRowCacheNow(),
       clearBackgroundTimers: () => this.clearBackgroundTimers(),
       disposeAccountPool: () => disposeAntigravityAccountPool(),
-      setActiveAccountSlot: (slot) =>
-        antigravityAccountPool({
-          rootDir: join(this.userDataDir, 'antigravity'),
-          cliPath: this.settings.get().antigravityCliPath,
-        }).setActiveSlot(slot),
+      setActiveAccountSlot: (slot) => this.agyRecovery.activateSlot(slot),
       close: (sessionId) => this.close(sessionId),
       getMessages: (sessionId) => this.getMessages(sessionId),
       forward: (sessionId, event) => this.forward(sessionId, event),
       onEngineEvent: (sessionId, event, adapterEpoch) => this.onEngineEvent(sessionId, event, adapterEpoch),
       adapterEpochFor: (s) => this.adapterEpochFor(s),
       resetModelFailureLimitFor: (s) => { s.modelFailureCount?.clear(); },
+      bumpOrderingEpoch: (sessionId) => this.turnOrdering.bumpEpoch(sessionId),
+      hasPendingSteer: (sessionId) => this.turnOrdering.hasPendingSteer(sessionId),
+      clearTurnOrdering: () => this.turnOrdering.clearAll(),
+      resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
     });
     this.subagentCoordinator = new SessionSubagentCoordinator({
       sessions: this.sessions,
@@ -1025,6 +1063,8 @@ export class SessionManager {
       noteRuntimeSnap: (sessionId, patch) => this.noteRuntimeSnap(sessionId, patch),
       syncContextWindowForModel: (sessionId, modelId) => this.syncContextWindowForModel(sessionId, modelId),
       getPermissionInterceptor: () => this.permissionInterceptor,
+      dispatchPermissionRoute: (requestId, optionId, note) => this.permissionRouter.dispatch(requestId, optionId, note),
+      resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
       getOnSubagentApplyStatus: () => this.onSubagentApplyStatus,
       getOnEngineIdleForCliUpdate: () => this.onEngineIdleForCliUpdate,
     });
@@ -1112,8 +1152,11 @@ export class SessionManager {
       abortPendingDispatches: (sessionId) => this.abortPendingDispatches(sessionId),
       clearSubagentTranscriptCache: (sessionId) => this.clearSubagentTranscriptCache(sessionId),
       flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
-      getBrowserTools: () => this.browserTools,
-      getComputerTools: () => this.computerTools,
+      hasActiveDerived: (sessionId) => [...this.derivedActiveResolvers.values()].some((fn) => fn(sessionId)),
+      isHandovering: (sessionId) => this.agyRecovery.isHandovering(sessionId),
+      closeOrderingSession: (sessionId) => this.turnOrdering.closeSession(sessionId),
+      resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
+      releaseBuiltinMcpSession: (sessionId) => releaseBuiltinMcpSession(this.builtinMcpProviders.values(), sessionId),
       emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
       onSessionClosed: (sessionId) => this.onSessionClosed?.(sessionId),
       pruneSubagentApplyPending: (sessionId) => this.pruneSubagentApplyPending(sessionId),
@@ -1176,7 +1219,7 @@ export class SessionManager {
 
   /** 生命周期策略唯一入口：按 raceId/sidechat 改变语义的判断一律经此，禁止内联散落。
    *  语义见 `@shared/sessionPolicy`；赛马业务（结果卡/家族写入/用量归并计算）不走这里。 */
-  private policyOf(meta: Pick<SessionMeta, 'raceId' | 'sidechat'>): SessionPolicy {
+  private policyOf(meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>): SessionPolicy {
     return sessionPolicyFor(meta);
   }
 
@@ -1241,28 +1284,91 @@ export class SessionManager {
     this.target = target;
   }
 
-  /** browser use 工具服务提供方（可选；flag 开时由 index.ts 注入）。 */
-  private browserTools: BrowserToolProvider | undefined;
-  /** computer use 工具服务提供方（可选；flag 开时由 index.ts 注入）。 */
-  private computerTools: ComputerToolProvider | undefined;
-  /** 工具服务层审批应答拦截器（requestId 前缀 `browser:`/`computer:` 路由，不进引擎）。 */
-  private permissionInterceptor: ((requestId: string, optionId?: string) => boolean) | undefined;
+  /** N 路内置 MCP 工具提供方（browser / computer / 未来通用 MCP 服务）；key 为 provider.id。 */
+  private readonly builtinMcpProviders = new Map<string, BuiltinMcpProvider>();
+  /** 前缀路由式审批应答器（browser: / computer: / 宿主转发前缀，不进引擎）。 */
+  private readonly permissionRouter = new PermissionRouter();
+  /** 遗留单槽审批应答拦截器（保持向后兼容，优先于前缀路由器或与其协同）。 */
+  private permissionInterceptor: PermissionHandler | undefined;
+  /** 注册通用内置 MCP 提供方（按 provider.id 去重），返回取消函数。 */
+  registerBuiltinMcpProvider(provider: BuiltinMcpProvider): () => void {
+    this.builtinMcpProviders.set(provider.id, provider);
+    return () => {
+      if (this.builtinMcpProviders.get(provider.id) === provider) this.builtinMcpProviders.delete(provider.id);
+    };
+  }
 
   setBrowserTools(provider: BrowserToolProvider | undefined): void {
-    this.browserTools = provider;
+    if (!provider) this.builtinMcpProviders.delete('browser');
+    else this.registerBuiltinMcpProvider(adaptLegacyToolProvider('browser', 'browser', provider, (ctx) => ctx.settings.browserUse.enabled));
   }
 
   setComputerTools(provider: ComputerToolProvider | undefined): void {
-    this.computerTools = provider;
+    if (!provider) this.builtinMcpProviders.delete('computer');
+    else this.registerBuiltinMcpProvider(adaptLegacyToolProvider('computer', 'computer', provider, (ctx) => ctx.settings.computerUse));
   }
 
   /** 按宿主会话查其发起的全部赛马的角色会话 id（sessionUsageCost 赛马归并用）。
    *  注入而非直接依赖 RaceManager —— 依赖方向是 RaceManager → SessionManager，
    *  反向直接引用会成环；index.ts 在两者都构造完成后装配。 */
   private raceRoleSessionsOf: (parentSessionId: string) => string[] = () => [];
+  private readonly derivedSessionResolvers = new Map<string, (parentSessionId: string) => string[]>();
+  private readonly derivedUsageResolvers = new Map<string, (parentSessionId: string) => DerivedUsageSnapshot[]>();
+  private readonly derivedActiveResolvers = new Map<string, (parentSessionId: string) => boolean>();
+  private readonly derivedFamilyResolvers = new Map<string, () => SessionFamilyNode[]>();
 
   setRaceRoleSessionsResolver(resolver: (parentSessionId: string) => string[]): void {
     this.raceRoleSessionsOf = resolver;
+  }
+
+  /** 注册派生子会话解析器（用量归并到宿主对话总账），返回取消函数。 */
+  registerDerivedSessionsResolver(
+    kind: string,
+    resolver: (parentSessionId: string) => string[],
+  ): () => void {
+    this.derivedSessionResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedSessionResolvers.get(kind) === resolver) this.derivedSessionResolvers.delete(kind);
+    };
+  }
+
+  /** 注册已删派生子会话的持久化用量快照提供者（子会话销毁后仍保留总账归并）。 */
+  registerDerivedUsageResolver(
+    kind: string,
+    resolver: (parentSessionId: string) => DerivedUsageSnapshot[],
+  ): () => void {
+    this.derivedUsageResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedUsageResolvers.get(kind) === resolver) this.derivedUsageResolvers.delete(kind);
+    };
+  }
+
+  /** 注册宿主在途派生任务判定器（归档前拦截在跑子代理）。 */
+  registerDerivedActiveResolver(kind: string, resolver: (parentSessionId: string) => boolean): () => void {
+    this.derivedActiveResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedActiveResolvers.get(kind) === resolver) this.derivedActiveResolvers.delete(kind);
+    };
+  }
+
+  /** 注册派生任务虚拟家族节点提供器（排序期冒泡，不改写宿主 updatedAt）。 */
+  registerDerivedFamilyResolver(kind: string, resolver: () => SessionFamilyNode[]): () => void {
+    this.derivedFamilyResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedFamilyResolvers.get(kind) === resolver) this.derivedFamilyResolvers.delete(kind);
+    };
+  }
+
+  /** 计算全量家族时间戳（真实会话 ∪ 派生虚拟节点，防遗漏已释放派生任务）。 */
+  derivedFamilyTimestamps(metas: readonly SessionMeta[]): Map<string, number> {
+    if (this.derivedFamilyResolvers.size === 0) return computeFamilyTimestamps([...metas]);
+    const nodes: SessionFamilyNode[] = [...metas];
+    for (const resolve of this.derivedFamilyResolvers.values()) nodes.push(...resolve());
+    return computeFamilyTimestamps(nodes);
+  }
+
+  registerPermissionHandler(prefix: string, handler: PermissionHandler): () => void {
+    return this.permissionRouter.register(prefix, handler);
   }
 
   /** 按 raceId 取赛马权威终局态（加载期收敛对齐赛马结果卡用）。
@@ -1300,7 +1406,7 @@ export class SessionManager {
     return this.promptCoordinator.withoutForcedExtractedDocuments(attachments, forcedExtractExtensions);
   }
 
-  setPermissionInterceptor(fn: ((requestId: string, optionId?: string) => boolean) | undefined): void {
+  setPermissionInterceptor(fn: PermissionHandler | undefined): void {
     this.permissionInterceptor = fn;
   }
 
@@ -1309,7 +1415,7 @@ export class SessionManager {
    *  updatedAt 保持真实 —— 展示时间与排序解耦。 */
   list(): SessionMeta[] {
     const metas = [...this.sessions.values()].map((s) => s.meta);
-    const familyTimes = computeFamilyTimestamps(metas);
+    const familyTimes = this.derivedFamilyTimestamps(metas);
     return metas.sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt));
   }
 
@@ -1526,6 +1632,24 @@ export class SessionManager {
     return this.runtimeLifecycle.bumpAdapterEpoch(s);
   }
 
+  private activeTurnIdForCancel(sessionId: string): number {
+    return this.inFlightTurn.get(sessionId)?.turnId ?? this.maxSessionTurnId.get(sessionId) ?? 0;
+  }
+
+  private retireCancelQuiescenceAdapter(sessionId: string, turnId: number, epoch: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const adapter = this.retireAdapter(s);
+    this.onEngineEvent(sessionId, {
+      type: 'turn.ended',
+      turnId,
+      stopReason: 'cancelled',
+      userStopped: true,
+    }, epoch);
+    this.bumpAdapterEpoch(s);
+    void adapter?.dispose().catch(() => undefined);
+  }
+
   /** 摘除当前适配器引用并**同步推进事件世代**：这是「旧代消亡」的唯一正确姿势。 */
   private detachAdapter(s: LiveSession): FacetedEngineAdapter | undefined {
     return this.runtimeLifecycle.detachAdapter(s);
@@ -1686,7 +1810,21 @@ export class SessionManager {
     return this.promptCoordinator.automatedPromptBlockingStatus(sessionId);
   }
 
-  /** Sidechat: fork an existing session into an independent branch. */
+  pendingAccountRecovery(sessionId: string) {
+    return this.agyRecovery.pendingOutcome(sessionId);
+  }
+
+  /**
+   * Sidechat: fork an existing session into an independent branch.
+   * Preferred path is the engine's native session/fork; kimi CLI 0.29.1
+   * rejects it (-32601, scripts/probe-fork.mjs), so we fall back to a
+   * fresh engine session seeded with the serialized parent history on
+   * first prompt. Either way the full parent context is preserved (native
+   * engineSessionId or contextSeed) and the folded history is copied into
+   * the branch's message store so it survives restarts — but the branch
+   * records forkSeedCount so SideChatPanel can hide that inherited history
+   * and only render questions asked inside the branch (§4.8).
+   */
   async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
     return this.switchCoordinator.fork(sessionId, opts);
   }
@@ -1921,7 +2059,22 @@ export class SessionManager {
     this.lifecycleOpsCoordinator.linkChanges(hostSessionId, builderSessionId);
   }
 
-  /** 补齐历史赛马角色会话的宿主家族挂接（幂等；旧数据迁移用）。 */
+  /** 把同工作区派生子会话（XAgent `'shared'`）的变更台账吸纳进宿主台账（子会话即将删除时保账用）。 */
+  absorbChanges(hostSessionId: string, sourceSessionId: string): void {
+    this.lifecycleOpsCoordinator.absorbChanges(hostSessionId, sourceSessionId);
+  }
+
+  /** 补齐历史赛马角色会话的宿主家族挂接（幂等；旧数据迁移用）。
+   *
+   *  2026-09-25 之前的赛马角色会话落盘时没有 parentId —— 于是「按更新时间
+   *  排序」时角色会话的活动顶不起宿主行（用户实证：宿主显示 13:41，同名
+   *  下角色会话已到 21:47）。挂接只写 family 关系，绝不物理改写宿主
+   *  updatedAt（红线见契约 22「会话展示时间与家族排序键解耦」）。
+   *
+   *  调用方在启动时传入 raceId → 宿主会话 id 的投影；只对**尚无 parentId**
+   *  的角色会话落值，已有挂接（或角色会话/宿主已被删）一律跳过，重复启动
+   *  无副作用。
+   */
   linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void {
     this.lifecycleOpsCoordinator.linkRaceRoleFamilies(hostOfRace);
   }
@@ -1975,9 +2128,9 @@ export class SessionManager {
     this.promptCoordinator.cancelPendingSteerEcho(sessionId, messageId);
   }
 
-  /** 确认/超时路径统一出口（审计与回显语义见 session/steerEchoTracker.ts）。 */
-  private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0, confirmed = false): void {
-    this.promptCoordinator.flushPendingSteerEcho(sessionId, messageId, turnId, confirmed);
+  /** 真实 steer.confirmed 的回显出口。 */
+  private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0): void {
+    this.promptCoordinator.flushPendingSteerEcho(sessionId, messageId, turnId);
   }
 
   private clearPendingSteerEcho(sessionId: string): void {
@@ -2920,7 +3073,7 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- private
 
-  private async handoverAntigravityAccount(sessionId: string, slot: 1 | 2 | 3 | 4, replayOriginal: boolean): Promise<void> {
+  private async handoverAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean): Promise<void> {
     return this.runtimeLifecycle.handoverAntigravityAccount(sessionId, slot, replayOriginal);
   }
 
@@ -2936,12 +3089,12 @@ export class SessionManager {
     const settings = this.settings.get();
     const sink = this.adapterEventSink(meta.id, adapterEpoch);
     const extraRoots = this.extraRootsOf(meta.id);
-    const browserTools = this.browserTools;
-    const computerTools = this.computerTools;
-    const acpMcpServers = [
-      ...(browserTools?.acpMcpServers(meta.id) ?? []),
-      ...(computerTools?.acpMcpServers(meta.id) ?? []),
-    ];
+    const builtinMcp = collectBuiltinMcp(this.builtinMcpProviders.values(), {
+      sessionId: meta.id,
+      meta,
+      settings,
+      engine: meta.engine,
+    });
     const mcpEntries = settings.mcpManager ? settings.mcpServers : [];
     const effectiveResumeSessionId = engineDescriptorOf(meta.engine).isResumeBlockedByCwd(meta, resumeSessionId)
       ? undefined
@@ -2968,9 +3121,7 @@ export class SessionManager {
       quietResumeFallback,
       startupFacts,
       extraRoots,
-      browserTools,
-      computerTools,
-      acpMcpServers,
+      builtinMcp,
       mcpEntries,
       runtimeWire,
       subagentDefs,
@@ -3047,6 +3198,35 @@ export class SessionManager {
    *  覆盖为最新累计值（非增量，永不叠加），强杀最多丢最后一个间隔。 */
   private sweepUsageCheckpoints(): void {
     this.usageRuntimeCoordinator.sweepUsageCheckpoints();
+  }
+
+  /** 宿主服务受控事件注入白名单口（不经 adapterEpoch/withSessionTurnId/turnOrdering）。
+   *  仅放行 tool.upsert / permission.request|resolved / background.task.*，关闭状态拒收。 */
+  injectHostEvent(sessionId: string, event: EngineEvent): boolean {
+    if (this.shuttingDown) return false;
+    const s = this.sessions.get(sessionId);
+    if (!s || (s.meta.status === 'closed' && !this.agyRecovery.isHandovering(sessionId))) return false;
+    const verdict = classifyHostEvent(
+      event,
+      (taskId) => this.backgroundTasksSnapshot(sessionId)?.tasks.some((t) => t.id === taskId && t.owner === 'host') === true,
+    );
+    if (verdict.kind === 'background') {
+      this.bgTasksFor(sessionId)?.applyEvent(event as BackgroundTaskEngineEvent);
+      return true;
+    }
+    if (verdict.kind === 'reject') {
+      if (verdict.unsupportedType) {
+        log.warn('session', 'injectHostEvent rejected unsupported event type', { sessionId, type: event.type });
+      }
+      return false;
+    }
+    this.maybeNotify(s.meta, event);
+    this.emitLocal(sessionId, event);
+    this.forward(sessionId, event);
+    if (!this.turnOpen.has(sessionId)) {
+      this.messageStore.flush(sessionId);
+    }
+    return true;
   }
 
   private onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {

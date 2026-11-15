@@ -268,3 +268,110 @@ describe('AntigravityRecovery · 停止与事件归属', () => {
     expect(host.handover).toHaveBeenCalledWith('s', 2, true);
   });
 });
+
+describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot', () => {
+  it('pendingOutcome 分别在成功切号/探测失败/取消/非配额场景返回 resumed / failed / cancelled / undefined', async () => {
+    const ok = harness();
+    ok.recovery.notePrompt('s', { text: 'ok' });
+    ok.recovery.observe('s', quotaError);
+    ok.recovery.observe('s', quotaEnded);
+    await expect(ok.recovery.pendingOutcome('s')).resolves.toBe('resumed');
+    expect(ok.recovery.pendingOutcome('s')).toBeUndefined();
+
+    const exhausted = harness({ kind: 'exhausted' });
+    exhausted.recovery.notePrompt('s', { text: 'exhausted' });
+    exhausted.recovery.observe('s', quotaError);
+    exhausted.recovery.observe('s', quotaEnded);
+    await expect(exhausted.recovery.pendingOutcome('s')).resolves.toBe('failed');
+
+    const cancelled = harness();
+    const probes: Array<(result: AntigravityFailoverResult) => void> = [];
+    cancelled.host.findFailover = vi.fn(() => new Promise<AntigravityFailoverResult>((resolve) => { probes.push(resolve); }));
+    cancelled.host.cancelProbe = vi.fn(async () => { for (const resolve of probes.splice(0)) resolve({ kind: 'unconfirmed' }); });
+    cancelled.recovery.notePrompt('s', { text: 'cancel' });
+    cancelled.recovery.observe('s', quotaError);
+    cancelled.recovery.observe('s', quotaEnded);
+    const outcome = cancelled.recovery.pendingOutcome('s');
+    expect(outcome).toBeDefined();
+    await cancelled.recovery.cancel('s');
+    await expect(outcome).resolves.toBe('cancelled');
+
+    const nonQuota = harness();
+    nonQuota.recovery.notePrompt('s', { text: 'transient' });
+    nonQuota.recovery.observe('s', { type: 'error', turnId: 1, source: 'provider', message: '429', code: 'antigravity-transient', transient: true });
+    nonQuota.recovery.observe('s', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    expect(nonQuota.recovery.pendingOutcome('s')).toBeUndefined();
+
+    const disabled = harness({ kind: 'switch', slot: 2 }, { autoSwitchEnabled: vi.fn(() => false) });
+    disabled.recovery.notePrompt('s', { text: 'disabled' });
+    disabled.recovery.observe('s', quotaError);
+    disabled.recovery.observe('s', quotaEnded);
+    expect(disabled.recovery.pendingOutcome('s')).toBeUndefined();
+  });
+
+  it('连续切号排队时先登记下一轮 pendingOutcome 再兑现上一轮；后续非配额失败则按 failed 落定', async () => {
+    const chain = harness();
+    let resumeCount = 0;
+    chain.host.findFailover = vi.fn()
+      .mockResolvedValueOnce({ kind: 'switch', slot: 2 })
+      .mockResolvedValueOnce({ kind: 'switch', slot: 3 });
+    chain.host.resume = vi.fn(async () => {
+      resumeCount += 1;
+      if (resumeCount === 1) {
+        chain.recovery.observe('s', { type: 'turn.started', turnId: 2 });
+        chain.recovery.observe('s', { ...quotaError, turnId: 2 });
+        chain.recovery.observe('s', { ...quotaEnded, turnId: 2 });
+      }
+    });
+    chain.recovery.notePrompt('s', { text: 'chain' });
+    chain.recovery.observe('s', quotaError);
+    chain.recovery.observe('s', quotaEnded);
+    const first = chain.recovery.pendingOutcome('s');
+    expect(first).toBeDefined();
+    let secondFromCallback: ReturnType<typeof chain.recovery.pendingOutcome>;
+    await first?.then((res) => {
+      expect(res).toBe('resumed');
+      secondFromCallback = chain.recovery.pendingOutcome('s');
+    });
+    expect(secondFromCallback).toBeDefined();
+    expect(secondFromCallback).not.toBe(first);
+    await expect(secondFromCallback).resolves.toBe('resumed');
+
+    const chainThenTransient = harness();
+    chainThenTransient.host.resume = vi.fn(async () => {
+      chainThenTransient.recovery.observe('s', { type: 'turn.started', turnId: 2 });
+      chainThenTransient.recovery.observe('s', { type: 'error', turnId: 2, source: 'provider', message: '500', code: 'antigravity-transient', transient: true });
+      chainThenTransient.recovery.observe('s', { type: 'turn.ended', turnId: 2, stopReason: 'error' });
+    });
+    chainThenTransient.recovery.notePrompt('s', { text: 'chain-nonquota' });
+    chainThenTransient.recovery.observe('s', quotaError);
+    chainThenTransient.recovery.observe('s', quotaEnded);
+    await expect(chainThenTransient.recovery.pendingOutcome('s')).resolves.toBe('failed');
+    expect(chainThenTransient.recovery.pendingOutcome('s')).toBeUndefined();
+  });
+
+  it('isHandovering 仅在 host.handover 期间为 true（含抛错恢复），activateSlot 透传宿主实现', async () => {
+    const activateSlot = vi.fn();
+    let releaseHandover: (() => void) | undefined;
+    const { host, recovery } = harness({ kind: 'switch', slot: 2 }, {
+      activateSlot,
+      handover: vi.fn(() => new Promise<void>((resolve, reject) => {
+        releaseHandover = () => reject(new Error('handover-failed'));
+        void resolve;
+      })),
+    });
+    expect(recovery.isHandovering('s')).toBe(false);
+    recovery.notePrompt('s', { text: 'handover-window' });
+    recovery.observe('s', quotaError);
+    recovery.observe('s', quotaEnded);
+    await vi.waitFor(() => expect(host.handover).toHaveBeenCalled());
+    expect(recovery.isHandovering('s')).toBe(true);
+    const outcome = recovery.pendingOutcome('s');
+    releaseHandover?.();
+    await expect(outcome).resolves.toBe('failed');
+    expect(recovery.isHandovering('s')).toBe(false);
+
+    recovery.activateSlot(3);
+    expect(activateSlot).toHaveBeenCalledWith(3);
+  });
+});

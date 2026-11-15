@@ -101,7 +101,7 @@ describe('SessionManager.fork · codex 惰性分叉', () => {
     expect(branch.contextSeed).toBeUndefined();
     expect(branch.engineSessionId).toBeUndefined(); // 分支首启才拿到线程 id
     // 安静源不得写忙源公告。
-    expect(branchNotes(sm, branch.id).some((t) => t.includes('派生期间有任务执行'))).toBe(false);
+    expect(branchNotes(sm, branch.id).some((t) => t.includes('切换时有任务执行'))).toBe(false);
   });
 
   it('★ 锚点缺失时只落源线程（全量分叉），不留 undefined 键', async () => {
@@ -176,10 +176,12 @@ describe('SessionManager.fork · 源会话进行中', () => {
     expect(source.find((m) => m.kind === 'thinking')).toMatchObject({ streaming: true });
     expect(source.find((m) => m.kind === 'tool_call')).toMatchObject({ status: 'in_progress' });
 
-    expect(branchNotes(sm, branch.id).some((t) => t.includes('派生期间有任务执行'))).toBe(true);
+    expect(branchNotes(sm, branch.id)).toContain(
+      '源会话在切换时有任务执行：分支保留切换时的消息记录，未完成的步骤显示为已取消；后续进展请查看源会话。',
+    );
   });
 
-  it('★ 忙时源 + worktree：披露代码按复制时现状携带、消息与文件非原子快照', async () => {
+  it('★ 忙时源 + worktree：公告说明保留切换时的消息和代码', async () => {
     const sm = makeSM();
     const parent = injectParent(sm, {
       forkSource: async () => {
@@ -200,8 +202,9 @@ describe('SessionManager.fork · 源会话进行中', () => {
       expect(forkFrom).toHaveBeenCalledTimes(1);
       expect(branch.worktree?.branch).toBe('cs/branch');
       const notes = branchNotes(sm, branch.id);
-      expect(notes.some((t) => t.includes('派生期间有任务执行'))).toBe(true);
-      expect(notes.some((t) => t.includes('原子快照'))).toBe(true);
+      expect(notes).toContain(
+        '源会话在切换时有任务执行：分支保留切换时的消息记录和代码，未完成的步骤显示为已取消；后续进展请查看源会话。',
+      );
       expect(branch.contextSeed).toBeTruthy();
     } finally {
       forkFrom.mockRestore();
@@ -217,7 +220,7 @@ describe('SessionManager.fork · 源会话进行中', () => {
 
     expect(parent.sessions.get('p1')!.adapter).toBeUndefined();
     expect(branch.contextSeed).toBeTruthy();
-    expect(branchNotes(sm, branch.id).some((t) => t.includes('派生期间有任务执行'))).toBe(true);
+    expect(branchNotes(sm, branch.id).some((t) => t.includes('切换时有任务执行'))).toBe(true);
   });
 });
 
@@ -244,8 +247,8 @@ describe('SessionManager.fork · 派生前置判据', () => {
     expect(branch.forkPendingFromId).toBeUndefined();
     expect(branch.contextSeed).toBeTruthy();
     expect(branch.contextSeed).toContain('被中断');
-    // 恢复 ≠ 忙源：不得谎报「派生期间有任务执行」。
-    expect(branchNotes(sm, branch.id).some((t) => t.includes('派生期间有任务执行'))).toBe(false);
+    // 恢复 ≠ 忙源：不得谎报「切换时有任务执行」。
+    expect(branchNotes(sm, branch.id).some((t) => t.includes('切换时有任务执行'))).toBe(false);
   });
 
   it('★ 裸 starting（warmup）不算忙：可原生分叉且无忙源公告', async () => {
@@ -264,7 +267,7 @@ describe('SessionManager.fork · 派生前置判据', () => {
 
     expect(calls).toEqual(['forkSource']);
     expect(branch.forkPendingFromId).toBe('thread-parent');
-    expect(branchNotes(sm, branch.id).some((t) => t.includes('派生期间有任务执行'))).toBe(false);
+    expect(branchNotes(sm, branch.id).some((t) => t.includes('切换时有任务执行'))).toBe(false);
   });
 
   it('★ 正常 end_turn 后的跨回合后台卡：分支 canceled，源保持 in_progress', async () => {
@@ -296,7 +299,7 @@ describe('SessionManager.fork · 派生前置判据', () => {
     // 源会话仍持有执行所有权：原卡保持 in_progress（冷加载 restart 语义不变）。
     const sourceCard = sm.getMessages('p1').find((m) => m.kind === 'tool_call');
     expect(sourceCard).toMatchObject({ status: 'in_progress' });
-    expect(branchNotes(sm, branch.id).some((t) => t.includes('派生期间有任务执行'))).toBe(false);
+    expect(branchNotes(sm, branch.id).some((t) => t.includes('切换时有任务执行'))).toBe(false);
   });
 });
 

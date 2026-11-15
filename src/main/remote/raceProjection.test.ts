@@ -415,3 +415,109 @@ describe('raceProjection · activeAt（手机端家族冒泡信号）', () => {
     expect(toRemoteRaceGroup(makeRace({ sessions: {} }), sessionsMock({}, [])).activeAt).toBeUndefined();
   });
 });
+
+describe('raceProjection · backgroundPending（后台挂起等 drain）', () => {
+  it('idle 会话处于 bgDrainSessions / awaitingBgDrain / 后台计数 / 活跃台账时投影 backgroundPending=true', () => {
+    const gDrain = makeRace({ stage: 'building', sessions: { builder: 'sBuild' }, bgDrainSessions: ['sBuild'] });
+    const gPlain = makeRace({ stage: 'building', sessions: { builder: 'sBuild' } });
+    const idleMeta = [meta('sBuild', 'idle')];
+
+    expect(toRemoteRaceGroup(gDrain, sessionsMock({}, idleMeta)).roleViews.builder?.backgroundPending).toBe(true);
+    expect(
+      toRemoteRaceGroup(gPlain, sessionsMock({}, idleMeta), (sid) => sid === 'sBuild').roleViews.builder?.backgroundPending,
+    ).toBe(true);
+
+    const sessionsWithCounts = {
+      ...sessionsMock({}, idleMeta),
+      remoteBackgroundCounts: (sid: string) => (sid === 'sBuild' ? { alive: 1, pending: 0 } : { alive: 0, pending: 0 }),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+    expect(toRemoteRaceGroup(gPlain, sessionsWithCounts).roleViews.builder?.backgroundPending).toBe(true);
+
+    const sessionsWithTask = {
+      ...sessionsMock({}, idleMeta),
+      backgroundTasksSnapshot: (sid: string) =>
+        sid === 'sBuild'
+          ? { sessionId: sid, tasks: [{ status: 'running' }], updatedAt: 1 }
+          : { sessionId: sid, tasks: [], updatedAt: 1 },
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+    expect(toRemoteRaceGroup(gPlain, sessionsWithTask).roleViews.builder?.backgroundPending).toBe(true);
+  });
+
+  it('无后台工作或处于 interrupted / done 终态时不投影 backgroundPending', () => {
+    const sessions = {
+      ...sessionsMock({}, [meta('sBuild', 'idle')]),
+      remoteBackgroundCounts: () => ({ alive: 1, pending: 1 }),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    expect(
+      toRemoteRaceGroup(makeRace({ stage: 'building', sessions: { builder: 'sBuild' } }), sessionsMock({}, [meta('sBuild', 'idle')]))
+        .roleViews.builder?.backgroundPending,
+    ).toBeUndefined();
+    expect(
+      toRemoteRaceGroup(makeRace({ stage: 'building', interrupted: true, bgDrainSessions: ['sBuild'], sessions: { builder: 'sBuild' } }), sessions)
+        .roleViews.builder?.backgroundPending,
+    ).toBeUndefined();
+    expect(
+      toRemoteRaceGroup(makeRace({ stage: 'done', bgDrainSessions: ['sBuild'], sessions: { builder: 'sBuild' } }), sessions)
+        .roleViews.builder?.backgroundPending,
+    ).toBeUndefined();
+  });
+});
+
+describe('raceProjection · 角色与阶段单调计时投影', () => {
+  it('活跃角色投影 TurnClock 的 turnElapsedMs/turnClockId 及累加 stageRoleDurationMs', () => {
+    const g = makeRace({
+      stage: 'building',
+      sessions: { builder: 'sBuild', racerA: 'sA' },
+      stats: {
+        building: {
+          durationMs: 90_000,
+          inputTokens: 100,
+          outputTokens: 50,
+          roleDurations: { builder: 90_000 },
+        },
+      },
+      stageAt: Date.now() - 12_000,
+    });
+    const sessions = {
+      ...sessionsMock({}, [meta('sBuild', 'running'), meta('sA', 'idle')]),
+      turnElapsedFor: (sid: string) => (sid === 'sBuild' ? { id: 'sBuild:2', ms: 12_500 } : undefined),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.builder?.turnElapsedMs).toBe(12_500);
+    expect(r.roleViews.builder?.turnClockId).toBe('sBuild:2');
+    expect(r.roleViews.builder?.stageRoleDurationMs).toBe(102_500);
+    expect(r.stageClockId).toBe(`${g.id}:building`);
+    expect(r.stageElapsedMs).toBeGreaterThanOrEqual(101_900);
+    expect(r.stageElapsedMs).toBeLessThan(105_000);
+  });
+
+  it('停表或非活跃阶段（done/interrupted）不外发 live turnElapsedMs，保留本阶段已落账时长', () => {
+    const g = makeRace({
+      stage: 'building',
+      interrupted: true,
+      sessions: { builder: 'sBuild' },
+      stats: {
+        building: {
+          durationMs: 45_000,
+          inputTokens: 10,
+          outputTokens: 5,
+          roleDurations: { builder: 45_000 },
+        },
+      },
+      stageAt: Date.now() - 8_000,
+    });
+    const sessions = {
+      ...sessionsMock({}, [meta('sBuild', 'idle')]),
+      turnElapsedFor: () => ({ id: 'sBuild:1', ms: 8_000 }),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.builder?.turnElapsedMs).toBeUndefined();
+    expect(r.roleViews.builder?.turnClockId).toBeUndefined();
+    expect(r.roleViews.builder?.stageRoleDurationMs).toBe(45_000);
+    // interrupted 停表，stageElapsedMs 只保留已结算值
+    expect(r.stageElapsedMs).toBe(45_000);
+  });
+});

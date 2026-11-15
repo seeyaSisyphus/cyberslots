@@ -25,7 +25,9 @@ import {
 import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import { isBackgroundRunning } from '@shared/boardSessions';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore } from '../../store/chatStore';
+import { useXAgentStore } from '../../store/xagentStore';
 import { useT } from '../../i18n';
 import { pathBaseName, sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
@@ -288,9 +290,15 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   // 后台任务挂起（回合收尾后仍有后台任务存活/待接续）：徽章按「进行中」展示，
   // 与侧栏 RowIndicator 同表达；显示优先级同侧栏（盖过 interrupted/unread）。
   const bg = ui?.bgPending;
+  const xagentActive = useXAgentStore((s) => !!s.parentSignals[meta.id]?.active);
   // 唯一门槛见 @shared/boardSessions.isBackgroundRunning（看板分桶 / 侧栏筛选 /
-  // 萌宠 / 手机端排序同源）：只有回合已收尾（idle/closed）且计数非零才算后台运行中。
-  const bgRunning = isBackgroundRunning(meta.status, bg, dispatching);
+  // 萌宠 / 手机端排序同源）：只有回合已收尾（idle/closed）且后台或 XAgent 活跃才算后台运行中。
+  const bgRunning = isBackgroundRunning(
+    meta.status,
+    bg,
+    dispatching,
+    hasActiveBackgroundWork(undefined, ui?.backgroundTasks?.tasks) || xagentActive,
+  );
   const style = STATUS_STYLE[bgRunning ? 'bgRunning' : meta.interrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
   // 对话进行中 = running / awaiting / 发送或主进程投递在途；starting 不在此列。
   const live = meta.status === 'running' || meta.status === 'awaiting' || dispatching;

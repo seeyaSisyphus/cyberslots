@@ -146,10 +146,12 @@ export function decodeCodexItemToToolFrame(
     }
     case 'mcpToolCall': {
       const status = mapCodexItemStatus(String(item.status ?? 'inProgress'));
+      const qualifiedName = `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`;
       return decodeCodexToolUpsertFrame({
         turnId,
         toolCallId: id,
-        title: `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`,
+        title: qualifiedName,
+        toolName: qualifiedName,
         toolKind: 'other',
         status,
       });

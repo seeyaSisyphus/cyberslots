@@ -9,9 +9,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import { raceNoticeSignature } from '@shared/raceNotice';
 import RaceStatusPill from './RaceStatusPill';
+import { TopRails } from '../Composer';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
+import { readRaceRailDismissed, resetRaceRailDismissed } from '../../store/raceRailDismiss';
 
 const roots: Root[] = [];
 
@@ -569,5 +572,160 @@ describe('RaceStatusPill · 完赛态极简交互（方案 B：去除假按钮 c
     });
     expect(container.textContent).toContain('最终方案 v1');
     expect(container.textContent).toContain('选手 A · 方案');
+  });
+});
+
+describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线', () => {
+  let container: HTMLDivElement;
+  let prevCyberslots: unknown;
+
+  beforeEach(() => {
+    if (typeof window !== 'undefined' && !window.matchMedia) {
+      window.matchMedia = (query: string): MediaQueryList =>
+        ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addListener: () => undefined,
+          removeListener: () => undefined,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+          dispatchEvent: () => false,
+        }) as MediaQueryList;
+    }
+    prevCyberslots = window.cyberslots;
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      ...(window.cyberslots ?? {}),
+      sessionChangesList: vi.fn(async () => []),
+    };
+    localStorage.clear();
+    // 模块级隐藏记忆跨用例不自动重置：显式清账，否则上一个用例的隐藏态会污染下一个。
+    resetRaceRailDismissed();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    useChatStore.setState({
+      settings: { language: 'zh' } as never,
+      sessions: [],
+      ui: {},
+      queues: {},
+      goals: {},
+      planDismissed: {},
+      dismissedChanges: {},
+      dismissedShadowRefusal: {},
+      dismissedContextOverflow: {},
+      dismissedTower: {},
+      workflowDismissed: {},
+      sidechats: {},
+      activeSessionId: 'parent-1',
+    });
+    useRaceStore.setState({ races: {}, errors: {}, activeRaceId: null });
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    (window as unknown as { cyberslots: unknown }).cyberslots = prevCyberslots;
+    document.body.innerHTML = '';
+    localStorage.clear();
+  });
+
+  it('进行中亦可点右侧隐藏钮，落库签名并让唯一行条的 TopRails 彻底消失（无空壳边框）', async () => {
+    const race = makeRace({ stage: 'planning', updatedAt: 200 });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <TopRails
+          sessionId="parent-1"
+          onEditGoal={() => undefined}
+          onEditItem={() => undefined}
+          onViewSelection={() => undefined}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('三规划');
+    const dismissBtn = container.querySelector('button[data-rail-dismiss]') as HTMLButtonElement | null;
+    expect(dismissBtn).not.toBeNull();
+    expect(dismissBtn?.getAttribute('aria-label')).toContain('隐藏');
+
+    await act(async () => {
+      dismissBtn!.click();
+    });
+
+    const expectedSig = raceNoticeSignature({ ...race, error: undefined });
+    expect(readRaceRailDismissed('parent-1')).toBe(expectedSig);
+    const persisted = JSON.parse(localStorage.getItem('cs.raceRailDismissed') ?? '{}') as Record<string, string>;
+    expect(persisted['parent-1']).toBe(expectedSig);
+    expect(container.innerHTML, '唯一行条隐藏后 TopRails 必须整体返回 null，不得留空壳').toBe('');
+  });
+
+  it('隐藏后同快照保持隐藏；阶段推进 / errors[raceId] 到来 / 新赛马开跑时自动重新出现', async () => {
+    const race = makeRace({ id: 'r1', stage: 'planning', updatedAt: 200 });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    const dismissBtn = container.querySelector('button[data-rail-dismiss]') as HTMLButtonElement;
+    await act(async () => {
+      dismissBtn.click();
+    });
+    expect(container.innerHTML).toBe('');
+
+    // 同一快照（仅无关键变化或重推同一 race）：保持隐藏
+    await act(async () => {
+      useRaceStore.setState({ races: { [race.id]: { ...race } } });
+    });
+    expect(container.innerHTML).toBe('');
+
+    // 实时报错 errors[race.id] 到来（未等 updatedAt 推进）：立即重新出现
+    await act(async () => {
+      useRaceStore.setState({ errors: { [race.id]: 'network timeout' } });
+    });
+    expect(container.textContent).toContain('需要处理');
+
+    // 再次隐藏错误态后，阶段推进（judging + updatedAt 推进）自动复活
+    const dismissErrBtn = container.querySelector('button[data-rail-dismiss]') as HTMLButtonElement;
+    await act(async () => {
+      dismissErrBtn.click();
+    });
+    expect(container.innerHTML).toBe('');
+
+    await act(async () => {
+      useRaceStore.setState({
+        errors: {},
+        races: {
+          [race.id]: { ...race, stage: 'judging', updatedAt: 500 },
+        },
+      });
+    });
+    expect(container.textContent).toContain('等你选采纳策略');
+
+    // 隐藏旧赛马，同会话新赛马 r2 开跑 → 自动重现
+    const dismissJudgeBtn = container.querySelector('button[data-rail-dismiss]') as HTMLButtonElement;
+    await act(async () => {
+      dismissJudgeBtn.click();
+    });
+    expect(container.innerHTML).toBe('');
+
+    const race2 = makeRace({ id: 'r2', prompt: '下一场赛马任务', stage: 'planning', updatedAt: 900 });
+    await act(async () => {
+      useRaceStore.setState({
+        races: {
+          [race.id]: { ...race, stage: 'done', delivered: true, outcome: 'delivered', updatedAt: 600 },
+          [race2.id]: race2,
+        },
+      });
+    });
+    expect(container.textContent).toContain('下一场赛马任务');
   });
 });

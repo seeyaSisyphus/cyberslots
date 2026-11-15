@@ -12,7 +12,6 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { McpServer } from '@agentclientprotocol/sdk';
 
 import {
   ENGINE_CAPABILITIES,
@@ -39,7 +38,13 @@ import { registryAcpServers, tomlScalar } from '../extension/mcpProjection';
 import type { LedgerEngineId, UsageRow } from '../usage/usageLedger';
 import type { EngineEventSink, FacetedEngineAdapter } from './EngineAdapter';
 import type { MessageStartupFacts } from './messageStore';
-import type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
+import {
+  logRegistryMcpDegraded,
+  mergeClaudeMcpConfigs,
+  projectOmpHostMcpServers,
+  projectPiMcpServers,
+  type CollectedBuiltinMcp,
+} from './builtinMcp';
 import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
 import { mergeSystemPrompt } from './systemPromptSeed';
 import { catalogEntryBySlug } from './modelContextWindow';
@@ -64,9 +69,7 @@ import { buildOpencodeSubagentConfig } from './opencode/subagentConfig';
 import { OmpAdapter, OMP_GOAL_OVERLAY_YAML } from './omp/OmpAdapter';
 import { OmpTransport } from './omp/rpcTransport';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
-import type { HostMcpServerSpec } from './omp/hostToolsBridge';
 import { PiAdapter } from './pi/PiAdapter';
-import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './pi/piMcp';
 import { piSessionsDir } from './pi/resolvePi';
 import { DshAdapter } from './dsh/DshAdapter';
 import type { DshServerHost } from './dsh/DshServerHost';
@@ -78,7 +81,7 @@ import { reconcileAntigravityToolHistory } from './antigravity/antigravityAcp';
 import { resolveAntigravitySessionAccount } from '../providers/antigravity/accountPool';
 import { QoderAdapter } from './qoder/QoderAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
-import { claudeMergedMcpConfigPath, registryCodexArgsSafe } from './claude/claudeMcpConfig';
+import { registryCodexArgsSafe } from './claude/claudeMcpConfig';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows } from './claude/cumulativeUsageRepair';
 import { DSH_TRANSCRIPT_MAX_MESSAGES, DSH_TRANSCRIPT_TAIL_ENTRIES } from './session/sessionTypes';
 
@@ -101,9 +104,7 @@ export interface EngineAdapterBuildContext {
   quietResumeFallback?: boolean;
   startupFacts?: MessageStartupFacts;
   extraRoots: string[];
-  browserTools?: BrowserToolProvider;
-  computerTools?: ComputerToolProvider;
-  acpMcpServers: McpServer[];
+  builtinMcp: CollectedBuiltinMcp;
   mcpEntries: McpServerEntry[];
   runtimeWire?: RuntimeWireRecorder;
   subagentDefs: ResolvedSubagentDef[];
@@ -217,13 +218,6 @@ export function buildOpencodeGlobalSubagentConfig(
   return buildOpencodeSubagentConfig(settings.subagentRoles?.opencode ?? []);
 }
 
-function acpServerToHostSpec(server: McpServer): HostMcpServerSpec | undefined {
-  if ('type' in server && server.type === 'http') return { name: server.name, type: 'http', url: server.url, headers: server.headers };
-  if ('type' in server && server.type === 'sse') return { name: server.name, type: 'sse', url: server.url, headers: server.headers };
-  if ('command' in server) return { name: server.name, command: server.command, args: server.args, env: server.env };
-  return undefined;
-}
-
 export function codexSubagentOverrideArgsFor(defs: ResolvedSubagentDef[]): string[] {
   const args: string[] = [];
   if (!defs.length) return args;
@@ -284,13 +278,6 @@ function ompConfigFilesFor(userDataDir: string, defs: ResolvedSubagentDef[]): st
   return files;
 }
 
-function logKimiRegistryDegraded(entries: McpServerEntry[]): void {
-  const count = entries.filter((e) => e.engines.kimi).length;
-  if (count > 0) {
-    log.info('extension.mcp', 'engine MCP surface not wired on this channel, registry MCP servers degraded off', { engine: 'kimi', count });
-  }
-}
-
 function defaultCwdResumeBlocked(meta: SessionMeta, resumeId?: string): boolean {
   return cwdBoundResumeBlocked(meta, resumeId);
 }
@@ -332,7 +319,7 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
       }
     },
     createAdapter: async (ctx) => {
-      const { meta, settings, sink, hosts, resumeSessionId, quietResumeFallback, browserTools, computerTools, mcpEntries, runtimeWire } = ctx;
+      const { meta, settings, sink, hosts, resumeSessionId, quietResumeFallback, builtinMcp, mcpEntries, runtimeWire } = ctx;
       const kimiOpts = {
         cwd: meta.cwd,
         modelId: meta.modelId,
@@ -345,9 +332,8 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
         turnTimeoutMin: settings.engineTurnTimeoutMin,
       };
       await hosts.kapHost.ensure();
-      browserTools?.logDegraded('kimi');
-      computerTools?.logDegraded('kimi');
-      logKimiRegistryDegraded(mcpEntries);
+      builtinMcp.logDegraded('kimi');
+      logRegistryMcpDegraded('kimi', mcpEntries);
       return new KimiKapAdapter(
         {
           ...kimiOpts,
@@ -372,7 +358,7 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
     supportsHostSubagentTranscript: false,
     isResumeBlockedByCwd: defaultCwdResumeBlocked,
     createAdapter: async (ctx) => {
-      const { meta, settings, sink, resumeSessionId, quietResumeFallback, extraRoots, browserTools, computerTools, mcpEntries, runtimeWire, subagentDefs } = ctx;
+      const { meta, settings, sink, resumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire, subagentDefs } = ctx;
       const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
       let availableModels: string[] = [];
       const codexCfg = readCodexConfig();
@@ -382,16 +368,12 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
       if (codexCfg.model && !availableModels.includes(codexCfg.model)) availableModels.unshift(codexCfg.model);
       const configuredModelId = meta.modelId || codexCfg.model || '';
       const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === configuredModelId)?.inputModalities;
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-      });
+      const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
       const mcpOverrideArgs = [
-        ...(browserTools?.codexConfigArgs(meta.id) ?? []),
-        ...(computerTools?.codexConfigArgs(meta.id) ?? []),
+        ...builtinMcp.codexConfigArgs,
         ...registryCodexArgsSafe(mcpEntries),
       ];
-      browserTools?.prewarm?.();
+      builtinMcp.prewarm();
       return new CodexAdapter(
         {
           ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
@@ -454,9 +436,8 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
       return hit.entry.contextWindow === undefined ? 'window-not-declared' : undefined;
     },
     createAdapter: async (ctx) => {
-      const { meta, settings, sink, hosts, effectiveResumeSessionId, quietResumeFallback, extraRoots, browserTools, computerTools, runtimeWire } = ctx;
-      browserTools?.logDegraded('opencode');
-      computerTools?.logDegraded('opencode');
+      const { meta, settings, sink, hosts, effectiveResumeSessionId, quietResumeFallback, extraRoots, builtinMcp, runtimeWire } = ctx;
+      builtinMcp.logDegraded('opencode');
       return new OpencodeAdapter(
         {
           cwd: meta.cwd,
@@ -499,26 +480,11 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
       return false;
     },
     createAdapter: async (ctx) => {
-      const { meta, settings, userDataDir, sink, effectiveResumeSessionId, extraRoots, browserTools, computerTools, acpMcpServers, mcpEntries, runtimeWire, subagentDefs } = ctx;
+      const { meta, settings, userDataDir, sink, effectiveResumeSessionId, extraRoots, builtinMcp, mcpEntries, runtimeWire, subagentDefs } = ctx;
       const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
-      const hostMcpServers: HostMcpServerSpec[] = [
-        ...acpMcpServers,
-        ...registryAcpServers(mcpEntries, 'omp'),
-      ].flatMap((server) => {
-        const spec = acpServerToHostSpec(server);
-        if (!spec) {
-          log.warn('extension.mcp', 'mcp server has unsupported transport for omp host tools, skipped', {
-            sessionId: meta.id,
-            name: server.name,
-          });
-        }
-        return spec ? [spec] : [];
-      });
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-      });
-      browserTools?.prewarm?.();
+      const hostMcpServers = projectOmpHostMcpServers(meta.id, builtinMcp.acpMcpServers, mcpEntries);
+      const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
+      builtinMcp.prewarm();
       return new OmpAdapter(
         {
           ...(runtimeWire ? { createTransport: createRuntimeRecordingOmpTransport(OmpTransport, runtimeWire) } : {}),
@@ -552,7 +518,7 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
     isResumeBlockedByCwd: defaultCwdResumeBlocked,
     reconcileToolHistory: (messages, sessionId) => reconcileAntigravityToolHistory(messages, sessionId),
     createAdapter: async (ctx) => {
-      const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, extraRoots, browserTools, computerTools, acpMcpServers, mcpEntries, runtimeWire } = ctx;
+      const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire } = ctx;
       const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
       const cliPath = settings.antigravityCliPath || undefined;
       const { account, quota } = resolveAntigravitySessionAccount({
@@ -561,9 +527,9 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
         slot: meta.antigravityAccountSlot,
       });
       meta.antigravityAccountSlot = account.slot;
-      const antigravityMcpServers = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')];
-      const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
-      browserTools?.prewarm?.();
+      const antigravityMcpServers = [...builtinMcp.acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')];
+      const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
+      builtinMcp.prewarm();
       return new AntigravityAdapter({
         cwd: meta.cwd,
         modelId: meta.modelId,
@@ -611,18 +577,17 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
     isResumeBlockedByCwd: defaultCwdResumeBlocked,
     isMissingResumeTarget: (engineSessionId) => !findClaudeTranscript(engineSessionId),
     createAdapter: async (ctx) => {
-      const { meta, settings, userDataDir, sink, resumeSessionId, quietResumeFallback, extraRoots, browserTools, computerTools, mcpEntries, runtimeWire, subagentDefs } = ctx;
+      const { meta, settings, userDataDir, sink, resumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire, subagentDefs } = ctx;
       const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
-      const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
-      const claudeMcp = claudeMergedMcpConfigPath({
+      const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
+      const claudeMcp = mergeClaudeMcpConfigs({
         sessionId: meta.id,
-        browserTools,
-        computerTools,
+        providers: builtinMcp.active,
         mcpEntries,
         legacyPath: settings.claudeMcpConfig || undefined,
         userDataDir,
       });
-      browserTools?.prewarm?.();
+      builtinMcp.prewarm();
       return new ClaudeAdapter({
         ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
         cwd: meta.cwd,
@@ -689,9 +654,8 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
       };
     },
     createAdapter: async (ctx) => {
-      const { meta, settings, sink, hosts, effectiveResumeSessionId, quietResumeFallback, browserTools, computerTools } = ctx;
-      browserTools?.logDegraded('dsh');
-      computerTools?.logDegraded('dsh');
+      const { meta, settings, sink, hosts, effectiveResumeSessionId, quietResumeFallback, builtinMcp } = ctx;
+      builtinMcp.logDegraded('dsh');
       await hosts.dshHost.ensure({ cliPath: settings.dshCliPath, sourceDir: settings.dshSourceDir });
       return new DshAdapter({
         cwd: meta.cwd,
@@ -721,25 +685,11 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
     supportsHostSubagentTranscript: false,
     isResumeBlockedByCwd: defaultCwdResumeBlocked,
     createAdapter: async (ctx) => {
-      const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, browserTools, computerTools, acpMcpServers, mcpEntries, runtimeWire } = ctx;
+      const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, builtinMcp, mcpEntries, runtimeWire } = ctx;
       const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-      });
-      const builtinMcp = acpMcpServers.flatMap((server) => {
-        const config = piMcpConfigFromAcp(server);
-        if (!config) {
-          log.warn('extension.mcp', 'mcp server has unsupported transport for pi, skipped', {
-            sessionId: meta.id,
-            name: server.name,
-          });
-          return [];
-        }
-        return [{ name: server.name, config }];
-      });
-      const mcpServers = mergePiMcpServers(builtinMcp, piMcpServersFromRegistry(mcpEntries));
-      browserTools?.prewarm?.();
+      const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
+      const mcpServers = projectPiMcpServers(meta.id, builtinMcp.acpMcpServers, mcpEntries);
+      builtinMcp.prewarm();
       return new PiAdapter(
         {
           cwd: meta.cwd,
@@ -776,9 +726,9 @@ export const ENGINE_REGISTRY: Readonly<Record<EngineId, EngineDescriptor>> = {
     supportsHostSubagentTranscript: false,
     isResumeBlockedByCwd: defaultCwdResumeBlocked,
     createAdapter: async (ctx) => {
-      const { meta, settings, sink, effectiveResumeSessionId, quietResumeFallback, extraRoots, browserTools, acpMcpServers, mcpEntries, runtimeWire } = ctx;
-      const qoderMcpServers = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'qoder')];
-      browserTools?.prewarm?.();
+      const { meta, settings, sink, effectiveResumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire } = ctx;
+      const qoderMcpServers = [...builtinMcp.acpMcpServers, ...registryAcpServers(mcpEntries, 'qoder')];
+      builtinMcp.prewarm();
       return new QoderAdapter({
         cwd: meta.cwd,
         modelId: meta.modelId,

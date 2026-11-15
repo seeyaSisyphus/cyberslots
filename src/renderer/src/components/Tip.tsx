@@ -285,6 +285,71 @@ function resolveAnchorRect(
   return { rect: list[index]!, index };
 }
 
+interface ActiveTipHandlers {
+  onDocPointerDown: (e: PointerEvent) => void;
+  onDocPointerMove: (e: PointerEvent) => void;
+  onWindowBlur: () => void;
+  onPendingScroll: () => void;
+}
+
+// 共享的活跃/待触发 tooltip 注册表：
+// - 只在至少有一个 Tip 处于 pending 或 visible 时才挂全局捕获监听（密集列表零空转）；
+// - show()/onClick 同步注册，消除 passive useEffect 首帧之前点击外部漏关的时间窗，
+//   且不触发额外的 React state 重渲染。
+const activeTipEntries = new Set<ActiveTipHandlers>();
+let globalListenersAttached = false;
+
+function handleGlobalPointerDown(e: PointerEvent): void {
+  for (const entry of Array.from(activeTipEntries)) entry.onDocPointerDown(e);
+}
+
+function handleGlobalPointerMove(e: PointerEvent): void {
+  for (const entry of Array.from(activeTipEntries)) entry.onDocPointerMove(e);
+}
+
+function handleGlobalBlur(): void {
+  for (const entry of Array.from(activeTipEntries)) entry.onWindowBlur();
+}
+
+function handleGlobalVisibilityChange(): void {
+  if (typeof document === 'undefined' || !document.hidden) return;
+  for (const entry of Array.from(activeTipEntries)) entry.onWindowBlur();
+}
+
+function handleGlobalPendingScroll(): void {
+  for (const entry of Array.from(activeTipEntries)) entry.onPendingScroll();
+}
+
+function syncGlobalTipListeners(): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const need = activeTipEntries.size > 0;
+  if (need === globalListenersAttached) return;
+  globalListenersAttached = need;
+  if (need) {
+    document.addEventListener('pointerdown', handleGlobalPointerDown, true);
+    document.addEventListener('pointermove', handleGlobalPointerMove, true);
+    window.addEventListener('blur', handleGlobalBlur);
+    document.addEventListener('visibilitychange', handleGlobalVisibilityChange);
+    window.addEventListener('scroll', handleGlobalPendingScroll, true);
+  } else {
+    document.removeEventListener('pointerdown', handleGlobalPointerDown, true);
+    document.removeEventListener('pointermove', handleGlobalPointerMove, true);
+    window.removeEventListener('blur', handleGlobalBlur);
+    document.removeEventListener('visibilitychange', handleGlobalVisibilityChange);
+    window.removeEventListener('scroll', handleGlobalPendingScroll, true);
+  }
+}
+
+function registerActiveTip(entry: ActiveTipHandlers): void {
+  activeTipEntries.add(entry);
+  syncGlobalTipListeners();
+}
+
+function unregisterActiveTip(entry: ActiveTipHandlers): void {
+  if (!activeTipEntries.delete(entry)) return;
+  syncGlobalTipListeners();
+}
+
 export function Tip({
   content,
   side = 'top',
@@ -322,18 +387,101 @@ export function Tip({
   const panelHoveredRef = useRef(false);
   /** 指针离开触发元素后的宽限定时器：留出「穿越间隙进入浮层」的窗口。 */
   const graceTimer = useRef<ReturnType<typeof setTimeout>>();
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const pinnedRef = useRef(false);
+  const pinOnClickRef = useRef(pinOnClick);
+  pinOnClickRef.current = pinOnClick;
+  const effectiveInteractiveRef = useRef(effectiveInteractive);
+  effectiveInteractiveRef.current = effectiveInteractive;
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
 
+  const hideRef = useRef<() => void>(() => {});
+  const hideImmediateRef = useRef<() => void>(() => {});
+  const pointerStillInsideRef = useRef<() => boolean>(() => true);
+  const activeEntryRef = useRef<ActiveTipHandlers | null>(null);
+  const getActiveEntry = useCallback((): ActiveTipHandlers => {
+    if (!activeEntryRef.current) {
+      activeEntryRef.current = {
+        onDocPointerDown: (e) => {
+          const target = e.target as Node | null;
+          if (target) {
+            if (effectiveInteractiveRef.current && tipRef.current?.contains(target)) return;
+            if ((pinnedRef.current || pinOnClickRef.current) && triggerRef.current?.contains(target)) return;
+          }
+          // 不阻止冒泡/默认行为，避免影响其它浮窗（DotMenu/PopoverSurface 等）与外部点击操作
+          hideImmediateRef.current();
+        },
+        onDocPointerMove: (e) => {
+          if (pinnedRef.current) return;
+          const target = e.target as Node | null;
+          if (!target) return;
+          if (triggerRef.current?.contains(target)) return;
+          if (effectiveInteractiveRef.current && tipRef.current?.contains(target)) return;
+
+          // 指针已移至触发器（及 interactive 浮层）之外却漏派发 pointerleave：兜底校准收起。
+          // interactive 已展开且正处于 180ms 跨越间隙宽限内时保留现有 graceTimer，避免闪烁或续命。
+          if (effectiveInteractiveRef.current && visibleRef.current) {
+            hoveredRef.current = false;
+            panelHoveredRef.current = false;
+            pointerRef.current = null;
+            anchorIndexRef.current = -1;
+            if (graceTimer.current == null) hideRef.current();
+            return;
+          }
+          hideImmediateRef.current();
+        },
+        onWindowBlur: () => {
+          if (pinnedRef.current) return;
+          hideImmediateRef.current();
+        },
+        onPendingScroll: () => {
+          if (visibleRef.current || pinnedRef.current) return;
+          if (!pointerStillInsideRef.current()) hideImmediateRef.current();
+        },
+      };
+    }
+    return activeEntryRef.current;
+  }, []);
+
+  const resetHoverState = useCallback(() => {
+    hoveredRef.current = false;
+    panelHoveredRef.current = false;
+    pointerRef.current = null;
+    anchorIndexRef.current = -1;
+  }, []);
+
   const show = useCallback(() => {
+    clearTimeout(enterTimer.current);
+    enterTimer.current = undefined;
     clearTimeout(graceTimer.current);
+    graceTimer.current = undefined;
     clearTimeout(leaveTimer.current);
+    leaveTimer.current = undefined;
     setLeaving(false);
+    const entry = getActiveEntry();
+    registerActiveTip(entry);
     enterTimer.current = setTimeout(() => {
+      enterTimer.current = undefined;
+      const el = triggerRef.current;
+      if (!hoveredRef.current || !el?.isConnected) {
+        resetHoverState();
+        unregisterActiveTip(entry);
+        return;
+      }
+      if (typeof getComputedStyle === 'function') {
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') {
+          resetHoverState();
+          unregisterActiveTip(entry);
+          return;
+        }
+      }
+      visibleRef.current = true;
       setVisible(true);
     }, delay);
-  }, [delay]);
+  }, [delay, getActiveEntry, resetHoverState]);
 
   /**
    * 收起。interactive 浮层多一段宽限：指针离开触发元素后先等 PANEL_GRACE，若这期间已进入
@@ -341,39 +489,63 @@ export function Tip({
    * 半途被判定为「已离开」而闪收，长列表根本来不及滚动。
    */
   const collapse = useCallback((): void => {
+    clearTimeout(enterTimer.current);
+    enterTimer.current = undefined;
+    clearTimeout(graceTimer.current);
+    graceTimer.current = undefined;
+    clearTimeout(leaveTimer.current);
+    leaveTimer.current = undefined;
     pinnedRef.current = false;
     setPinned(false);
     setLeaving(true);
+    const entry = getActiveEntry();
     leaveTimer.current = setTimeout(() => {
+      leaveTimer.current = undefined;
+      visibleRef.current = false;
+      unregisterActiveTip(entry);
       setVisible(false);
       setLeaving(false);
     }, 100); // 与 tip-out 动画时长同步
-  }, []);
+  }, [getActiveEntry]);
 
   const hide = useCallback(() => {
     clearTimeout(enterTimer.current);
+    enterTimer.current = undefined;
     clearTimeout(graceTimer.current);
+    graceTimer.current = undefined;
     if (pinnedRef.current) return;
-    if (!visible) { setVisible(false); return; }
+    if (!visibleRef.current) {
+      unregisterActiveTip(getActiveEntry());
+      setVisible(false);
+      return;
+    }
     if (effectiveInteractive) {
       graceTimer.current = setTimeout(() => {
-        if (!panelHoveredRef.current && !pinnedRef.current) collapse();
+        graceTimer.current = undefined;
+        if (!hoveredRef.current && !panelHoveredRef.current && !pinnedRef.current) collapse();
       }, PANEL_GRACE);
       return;
     }
     collapse();
-  }, [visible, effectiveInteractive, collapse]);
+  }, [effectiveInteractive, collapse, getActiveEntry]);
+  hideRef.current = hide;
 
   const hideImmediate = useCallback(() => {
     clearTimeout(enterTimer.current);
+    enterTimer.current = undefined;
     clearTimeout(leaveTimer.current);
+    leaveTimer.current = undefined;
     clearTimeout(graceTimer.current);
-    panelHoveredRef.current = false;
+    graceTimer.current = undefined;
+    resetHoverState();
     pinnedRef.current = false;
+    visibleRef.current = false;
+    unregisterActiveTip(getActiveEntry());
     setPinned(false);
     setVisible(false);
     setLeaving(false);
-  }, []);
+  }, [resetHoverState, getActiveEntry]);
+  hideImmediateRef.current = hideImmediate;
 
   useEffect(() => {
     onOpenChangeRef.current?.({ open: visible && !leaving, pinned: visible && !leaving && pinned });
@@ -392,21 +564,14 @@ export function Tip({
 
   useEffect(() => {
     if (!pinOnClick || !visible || !pinned) return;
-    const onDocPointerDown = (e: PointerEvent): void => {
-      const target = e.target as Node | null;
-      if (target && (triggerRef.current?.contains(target) || tipRef.current?.contains(target))) return;
-      hideImmediate();
-    };
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       hideImmediate();
     };
-    document.addEventListener('pointerdown', onDocPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      document.removeEventListener('pointerdown', onDocPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [pinOnClick, visible, pinned, hideImmediate]);
@@ -452,6 +617,7 @@ export function Tip({
     }
     return list.some((rect) => isPointInRect(pointer, rect));
   }, []);
+  pointerStillInsideRef.current = pointerStillInside;
 
   /**
    * 指针是否落在 interactive 浮层内部。浮层自身滚动时指针会停在浮层里（触发元素早已
@@ -552,14 +718,32 @@ export function Tip({
     );
   }, [content, visible, side, align]);
 
-  // 清理定时器
+  // disabled 或 content 变空时会提前 return children：同步清理已有可见态/悬停态/定时器，
+  // 避免菜单关闭或 disabled 恢复 false 后幽灵复活。
+  const suppressed = Boolean(disabled || !content);
+  useEffect(() => {
+    if (!suppressed) return;
+    if (
+      activeTipEntries.has(getActiveEntry()) ||
+      visible ||
+      leaving ||
+      pinnedRef.current ||
+      hoveredRef.current ||
+      panelHoveredRef.current
+    ) {
+      hideImmediate();
+    }
+  }, [suppressed, visible, leaving, getActiveEntry, hideImmediate]);
+
+  // 清理定时器与全局活跃登记
   useEffect(() => () => {
     clearTimeout(enterTimer.current);
     clearTimeout(leaveTimer.current);
     clearTimeout(graceTimer.current);
-  }, []);
+    unregisterActiveTip(getActiveEntry());
+  }, [getActiveEntry]);
 
-  if (disabled || !content) {
+  if (suppressed) {
     return children;
   }
 
@@ -588,7 +772,10 @@ export function Tip({
     onPointerMove: (e: PointerEvent) => {
       pointerRef.current = { x: e.clientX, y: e.clientY };
       // interactive 浮层：宽限期内回到触发元素要撤销待收起。
-      if (effectiveInteractive) clearTimeout(graceTimer.current);
+      if (effectiveInteractive) {
+        clearTimeout(graceTimer.current);
+        graceTimer.current = undefined;
+      }
       // 同一元素内跨行移动（链接折行）：换片段即重锚，避免 tip 停在旧那一行。
       if (visible) scheduleReposition();
       if (typeof childProps.onPointerMove === 'function') (childProps.onPointerMove as (e: PointerEvent) => void)(e);
@@ -601,6 +788,10 @@ export function Tip({
       // （hide 内部走宽限，进入浮层后由 panelHoveredRef 接管）；宽限期结束仍未进入才收。
       hide();
       if (typeof childProps.onPointerLeave === 'function') (childProps.onPointerLeave as (e: PointerEvent) => void)(e);
+    },
+    onPointerCancel: (e: PointerEvent) => {
+      if (!pinnedRef.current) hideImmediate();
+      if (typeof childProps.onPointerCancel === 'function') (childProps.onPointerCancel as (e: PointerEvent) => void)(e);
     },
     onPointerDown: (e: PointerEvent) => {
       if (pinOnClick) {
@@ -616,11 +807,16 @@ export function Tip({
             e.stopPropagation();
             e.preventDefault();
             clearTimeout(enterTimer.current);
+            enterTimer.current = undefined;
             clearTimeout(leaveTimer.current);
+            leaveTimer.current = undefined;
             clearTimeout(graceTimer.current);
-            if (!visible || leaving) {
+            graceTimer.current = undefined;
+            if (!visibleRef.current || leaving) {
               setLeaving(false);
               pinnedRef.current = true;
+              visibleRef.current = true;
+              registerActiveTip(getActiveEntry());
               setPinned(true);
               setVisible(true);
             } else if (!pinnedRef.current) {
@@ -654,6 +850,7 @@ export function Tip({
                 onPointerEnter: () => {
                   panelHoveredRef.current = true;
                   clearTimeout(graceTimer.current);
+                  graceTimer.current = undefined;
                 },
                 onPointerMove: (e) => {
                   // 只刷新指针坐标（几何判据用），刻意不重锚：浮层在指针下移动会立刻
@@ -663,6 +860,10 @@ export function Tip({
                 onPointerLeave: () => {
                   panelHoveredRef.current = false;
                   hide();
+                },
+                onPointerCancel: () => {
+                  panelHoveredRef.current = false;
+                  if (!pinnedRef.current) hideImmediate();
                 },
               }
             : null)}

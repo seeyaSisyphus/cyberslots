@@ -239,7 +239,7 @@ function cronTask(attachments: unknown[]): Record<string, unknown> {
 const CROC_SAVE_CTX = ctx;
 
 describe('session.send —— 文档落盘与类型/额度闸', () => {
-  it('文档落盘：保留 name、归一 MIME，路径进 announceUser 与 prompt', async () => {
+  it('文档落盘：保留 name、归一 MIME，路径进统一 prompt 投递', async () => {
     const { rpc, sessions } = makeSessionRpc();
     await rpc.handle(
       'session.send',
@@ -255,9 +255,9 @@ describe('session.send —— 文档落盘与类型/额度闸', () => {
     expect(root).toBe(join(state.dir, 'remote-attachments'));
     expect(sessionId).toBe('s1');
     expect(items).toEqual([{ name: '季度报告.pdf', mime: 'application/pdf', dataBase64: 'QUJD' }]);
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
     expect(sessions.prompt).toHaveBeenCalledTimes(1);
-    const attachmentsArg = sessions.announceUser.mock.calls[0]![2] as string[];
+    const promptArgs = sessions.prompt.mock.calls[0] as unknown as [string, string, string[] | undefined];
+    const attachmentsArg = promptArgs[2];
     expect(attachmentsArg).toEqual(['C:/tmp/saved-0-季度报告.pdf']);
   });
 
@@ -295,7 +295,7 @@ describe('session.send —— 文档落盘与类型/额度闸', () => {
   it('文档张数 10 放行 / 11 拒（invalid_params: too many attachments，先于落盘）', async () => {
     const ok = makeSessionRpc();
     await ok.rpc.handle('session.send', { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: docs(10) }, ctx);
-    expect(ok.sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(ok.sessions.prompt).toHaveBeenCalledTimes(1);
     expect(saveRemoteAttachments).toHaveBeenCalledTimes(1);
 
     const over = makeSessionRpc();
@@ -315,7 +315,7 @@ describe('session.send —— 文档落盘与类型/额度闸', () => {
       { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: [{ name: 'big.pdf', mime: 'application/pdf', dataBase64: 'a'.repeat(MOBILE_DOCUMENT_BASE64_MAX) }] },
       ctx,
     );
-    expect(exact.sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(exact.sessions.prompt).toHaveBeenCalledTimes(1);
 
     const over = makeSessionRpc();
     const err = await rpcError(
@@ -363,7 +363,7 @@ describe('session.send —— 文档落盘与类型/额度闸', () => {
       { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: [...images(10), ...docs(10)] },
       ctx,
     );
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
     expect(vi.mocked(saveRemoteAttachments).mock.calls[0]![2]).toHaveLength(20);
   });
 });

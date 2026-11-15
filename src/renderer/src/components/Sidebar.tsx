@@ -16,6 +16,7 @@ import { Archive, CalendarClock, LayoutDashboard, Plus, Search, X } from 'lucide
 import { useChatStore } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useRaceStore } from '../store/raceStore';
+import { useXAgentStore } from '../store/xagentStore';
 import { raceAwaitingDecision, raceHostArchived } from '@shared/race';
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useT } from '../i18n';
@@ -71,12 +72,13 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const sending = useChatStore((s) => s.sending);
   const dispatching = useChatStore((s) => s.dispatching);
   const bgRunning = useBackgroundRunningIds();
+  const xagentSignals = useXAgentStore((s) => s.parentSignals);
   const races = useRaceStore((s) => s.races);
   // 赛马状态按宿主会话预聚合（行/组头 O(1) 查表，替代每行 Object.values 扫描）。
   const raceIndex = useMemo(() => indexRacesByHost(races), [races]);
   const sortSignals = useMemo(
-    () => ({ sending, dispatching, raceIndex, bgRunning }),
-    [sending, dispatching, raceIndex, bgRunning],
+    () => ({ sending, dispatching, raceIndex, bgRunning, derivedFamilySignals: xagentSignals }),
+    [sending, dispatching, raceIndex, bgRunning, xagentSignals],
   );
   const visible = useMemo(
     () => applyFilter(sessions.filter(isSidebarMember), filter, worktreePending, sessions, bgRunning, sortSignals),
@@ -415,7 +417,11 @@ export {
   ArrangedRows,
   LEAD_SLOT_CLS,
   RowIndicator,
+  SessionBranchChevron,
+  SessionBranchConnector,
+  SessionBranchRail,
   SessionRow,
+  SessionTreeRowShell,
   SidebarLeadSlot,
   SidebarRaceIndexContext,
   useHostRaces,

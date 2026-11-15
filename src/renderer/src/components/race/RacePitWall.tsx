@@ -15,7 +15,8 @@
 import { useEffect, useState } from 'react';
 
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
-import { preJudgeFailed } from '@shared/race';
+import { preJudgeFailed, stageAccumulatedMs } from '@shared/race';
+import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
 import {
   preJudgeVisible,
   raceLatestActivity,
@@ -32,6 +33,7 @@ import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { FinishFlag } from './RaceStatusPill';
+import { useRaceNow } from './StageElapsed';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { EdgeFade } from '../FadeScroll';
 import { useEdgeFade } from '../../hooks/useEdgeFade';
@@ -96,6 +98,8 @@ function RacePitChip({
   const modelLabel = useEngineModelLabel();
   const sessionId = race.sessions[role];
   const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
+  const bgPending = useChatStore((s) => (sessionId ? s.ui[sessionId]?.bgPending : undefined));
+  const bgTasks = useChatStore((s) => (sessionId ? s.ui[sessionId]?.backgroundTasks?.tasks : undefined));
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
   const hydrated = useChatStore((s) => (sessionId ? s.ui[sessionId]?.hydrated : undefined));
   const hydrateSession = useChatStore((s) => s.hydrateSession);
@@ -108,11 +112,22 @@ function RacePitChip({
 
   const finished = raceRoleFinished(race, role, stage, race.stage);
   const active = raceRoleActive(race, role, race.stage);
+  const backgroundPending =
+    !race.interrupted && isRaceRoleBackgroundPending(sessionId, race.bgDrainSessions, bgPending, bgTasks);
+  // 与 RaceLane 一致：会话已创建但 renderer 会话表尚未收录时先按忙碌
+  // 处理（列表刷新前防闪「已停止」）；idle 但有后台任务/awaitingBgDrain 同样维持忙碌。
+  const busy =
+    live &&
+    active &&
+    !!sessionId &&
+    isRaceSessionBusy(meta?.status, backgroundPending) &&
+    !race.interrupted;
   const settling =
     live &&
     active &&
     !finished &&
     !!sessionId &&
+    !busy &&
     meta?.status === 'idle' &&
     lastStopReason(messages) !== 'cancelled';
 
@@ -129,14 +144,6 @@ function RacePitChip({
     return () => window.clearTimeout(timer);
   }, [settling]);
 
-  // 与 RaceLane 一致：会话已创建但 renderer 会话表尚未收录时先按忙碌
-  // 处理（列表刷新前防闪「已停止」）。
-  const busy =
-    live &&
-    active &&
-    !!sessionId &&
-    (meta === undefined || meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting') &&
-    !race.interrupted;
   const status: RaceChipStatus =
     stage === 'done'
       ? 'done'
@@ -195,17 +202,20 @@ function RacePitChip({
 }
 
 
-/** 阶段计时：有 AI 在跑（since 非空）时每秒走针；等人工/回看不续跑计时。 */
-function StageElapsed({ since, live }: { since?: number; live: boolean }): JSX.Element | null {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!live || since == null) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [live, since]);
-  if (since == null) return null;
-  return <span className="tabular-nums">{fmtElapsed(Math.max(0, now - since))}</span>;
+/** 阶段计时：已落账累计 + 在飞窗实时增量（停表/回看保留累计值，不闪 0）。 */
+function PitStageElapsed({
+  accumulatedMs,
+  since,
+  live,
+}: {
+  accumulatedMs: number;
+  since?: number;
+  live: boolean;
+}): JSX.Element | null {
+  const now = useRaceNow(live && since != null);
+  const totalMs = accumulatedMs + (since != null ? Math.max(0, now - since) : 0);
+  if (totalMs <= 0) return null;
+  return <span className="tabular-nums">{fmtElapsed(totalMs)}</span>;
 }
 
 /** 态势条右端 meta：当前阶段实时用时 + 已入账的阶段 token/费用。 */
@@ -213,13 +223,14 @@ function RacePitMeta({ race, stage, live }: { race: RaceGroup; stage: RaceStage;
   const t = useT();
   const stats = (stage === 'config' || stage === 'done' ? undefined : race.stats?.[stage]);
   const since = live && race.stage === stage ? race.stageAt : undefined;
-  if (stats === undefined && since == null) return null;
+  const accumulatedMs = stage === 'config' || stage === 'done' ? 0 : stageAccumulatedMs(race.stats, stage);
+  if (stats === undefined && since == null && accumulatedMs <= 0) return null;
   return (
     <div className="race-pit-meta shrink-0">
-      {since != null && (
+      {(since != null || accumulatedMs > 0) && (
         <span className="flex items-center gap-1">
           <span className="text-ink-faint">{t('racePitStageElapsed')}</span>
-          <StageElapsed since={since} live={live} />
+          <PitStageElapsed accumulatedMs={accumulatedMs} since={since} live={live} />
         </span>
       )}
       {stats && (

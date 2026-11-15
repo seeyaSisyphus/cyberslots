@@ -65,3 +65,14 @@ export async function reconcilePushNotifications(keepTags: string[]): Promise<vo
 export function approvalPushTag(requestId: string): string {
   return `approval:${requestId}`;
 }
+
+/** 按「未读通知 + 待审批」最新权威状态统一对账系统通知栏。 */
+export function reconcileActivePushNotifications(
+  notifications: ReadonlyArray<Pick<RemoteNotificationItem, 'kind' | 'sessionId' | 'requestId' | 'read'>>,
+  approvals: ReadonlyArray<{ requestId: string }>,
+): void {
+  void reconcilePushNotifications([
+    ...notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
+    ...approvals.map((a) => approvalPushTag(a.requestId)),
+  ]);
+}

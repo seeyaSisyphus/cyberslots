@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import RaceLane from './RaceLane';
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
 
 const roots: Root[] = [];
 
@@ -232,5 +233,91 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     const contentBox = scrollContainer?.querySelector('.flex.min-w-0.flex-col');
     expect(contentBox?.className).toContain('pb-6');
     expect(contentBox?.className).toContain('px-0');
+  });
+
+  it('★ 会话回 idle 但存在 bgPending 或 raceStore.bgDrainSessions 时，泳道保持「进行中」+ 中止按钮，不误显示「已停止」', async () => {
+    useChatStore.setState((state) => ({
+      sessions: state.sessions.map((m) => ({ ...m, status: 'idle' as const })),
+      ui: {
+        ...state.ui,
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          bgPending: { alive: 1, pending: 0 },
+        },
+      },
+    }));
+    const onStop = vi.fn();
+    const onRetry = vi.fn();
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Kimi · k3.1-pro"
+          sessionId="sess-builder"
+          running
+          onStop={onStop}
+          onRetry={onRetry}
+          fill
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('进行中');
+    expect(container.textContent).not.toContain('已停止');
+    expect(container.textContent).not.toContain('重试');
+    expect(container.querySelector('svg.lucide-square')).not.toBeNull();
+
+    // 清除 ui.bgPending 后仅靠 raceStore.bgDrainSessions 同样保持「进行中」（模拟热重载恢复）
+    useChatStore.setState((state) => ({
+      ui: {
+        ...state.ui,
+        'sess-builder': { ...state.ui['sess-builder']!, bgPending: undefined },
+      },
+    }));
+    useRaceStore.setState({
+      races: {
+        r1: {
+          id: 'r1',
+          stage: 'building',
+          sessions: { builder: 'sess-builder' },
+          bgDrainSessions: ['sess-builder'],
+        } as never,
+      },
+    });
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Kimi · k3.1-pro"
+          sessionId="sess-builder"
+          running
+          onStop={onStop}
+          onRetry={onRetry}
+          fill
+        />,
+      );
+    });
+    expect(container.textContent).toContain('进行中');
+    expect(container.textContent).not.toContain('已停止');
+
+    useRaceStore.setState({ races: {} });
+  });
+
+  it('首条消息尚未到达前即从 chatStore.ui.turnStartedAt 起表走针', async () => {
+    Object.assign(window.cyberslots, { sessionShadowRefusal: vi.fn().mockResolvedValue(null) });
+    const now = Date.now();
+    const prevUi = useChatStore.getState().ui['sess-builder'];
+    useChatStore.setState({
+      ui: { 'sess-builder': { ...prevUi, messages: [], turnStartedAt: now - 15_000 } },
+    } as never);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="执行者" subtitle="" badge="🔨" sessionId="sess-builder" tone="neutral" running />);
+    });
+    expect(container.textContent).toMatch(/1[45]s/);
   });
 });

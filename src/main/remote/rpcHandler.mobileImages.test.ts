@@ -190,14 +190,14 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
     expect(sessions.announceUser).not.toHaveBeenCalled();
 
     await rpc.handle('session.send', { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: images(5) }, ctx);
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
     expect(saveRemoteAttachments).toHaveBeenCalledTimes(1);
   });
 
   it('非 omp 会话：10 张放行，11 张拒', async () => {
     const { rpc, sessions } = makeSessionRpc('codex');
     await rpc.handle('session.send', { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: images(10) }, ctx);
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
     expect(saveRemoteAttachments).toHaveBeenCalledTimes(1);
 
     const err = await rpcError(
@@ -205,7 +205,7 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
     );
     expect(err.code).toBe(-32602);
     expect(err.message).toBe('invalid_params: too many attachments');
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
   });
 
   it('单张恰 7MiB base64 放行；7MiB+1 拒 attachment_too_large（> 才拒）', async () => {
@@ -215,7 +215,7 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
       { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: [{ mime: 'image/png', dataBase64: 'a'.repeat(MOBILE_IMAGE_BASE64_MAX) }] },
       ctx,
     );
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
 
     const err = await rpcError(
       rpc.handle(
@@ -231,7 +231,7 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
     );
     expect(err.code).toBe(-32602);
     expect(err.message).toBe('attachment_too_large');
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
     expect(saveRemoteAttachments).toHaveBeenCalledTimes(1);
   });
 

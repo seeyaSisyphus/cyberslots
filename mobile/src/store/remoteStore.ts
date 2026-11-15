@@ -83,7 +83,7 @@ import { isContextOverflow } from '@shared/contextWindowNotice';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
 import { mlog, setSink } from '../log/logger';
 import { translate } from '../i18n';
-import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
+import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
 import {
   COLD_START_PAGE_LIMIT,
@@ -105,6 +105,10 @@ import { PERSIST_KEY, partializePersistedState, type PersistedState } from './re
 import type { DraftFileChip } from '@shared/fileChips';
 import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
+import { normalizeDispatchAborted, type DispatchAbortedNotice } from './dispatchAborted';
+import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
+import type { MessageWindow } from '../pages/messageWindow';
+import { bumpRaceWindowEpoch, loadOlderRaceMessagesAction, loadRaceMessagesAction, type LoadOlderRaceOptions, type RaceOlderLoadResult } from './raceMessageWindow';
 import {
   SUBAGENT_APPLY_EVENT,
   SUBAGENT_APPLY_RPC,
@@ -113,6 +117,12 @@ import {
   replaceSubagentApplyStatus,
   shouldAnnounceSubagentApply,
 } from '@shared/subagentApply';
+import {
+  applyTaskProgressEvent,
+  applyToolActivityEvent,
+  pruneTaskProgressForSession,
+  type TaskProgressMap,
+} from './taskProgressOverlay';
 
 /** 输入框文件引用魔法贴草稿（按会话记忆；类型同共享 fileChips 单实现）。 */
 export type DraftFileRef = DraftFileChip;
@@ -229,6 +239,8 @@ export interface QueuedMessage {
    *  时即原 nonce；session.enqueue 超时时为兜底项新生成），且在补发前先与历史
    *  对账，若消息已落盘则直接撤单，避免「桌面已接单 + 本机队列又补发」的重复。 */
   retryNonce?: string;
+  /** 最近一次派发尝试时间戳（不确定结果回插或重复补发时前移，用于拓宽历史对账时间窗上界）。 */
+  retryAt?: number;
   /** session.enqueue 超时兜底项关联的原 clientId：桌面快照若包含该 id，说明委托
    *  实际成功，对账时撤掉本机兜底项，防止同一条消息出现 synced/本机两个重复行。 */
   fallbackForClientId?: string;
@@ -296,6 +308,7 @@ interface RemoteStore extends PersistedState {
   digests: Record<string, SessionDigest>;
   /** 桌面赛马默认配置（race.defaults；旧桌面无此方法时 null）。 */
   raceDefaults: RemoteRaceDefaults | null;
+  antigravityWarmupStatus: AntigravityWarmupStatus | null;
   approvals: PendingApproval[];
   notifications: RemoteNotificationItem[];
   crons: RemoteCronTask[];
@@ -310,6 +323,7 @@ interface RemoteStore extends PersistedState {
   racesLoaded: boolean;
   /** 赛马角色消息缓存（key = raceId:role；按需拉取）。 */
   raceMessages: Record<string, RemoteMessage[]>;
+  raceMessageWindows: Record<string, MessageWindow>;
   /** 赛马产物正文缓存（key = raceId:kind；race.artifact 按需拉取，冻结产物不变、finalPlan 随版本重拉）。 */
   raceArtifacts: Record<string, string>;
   /** 工具卡**大正文**缓存（key = sessionId:messageId；session.messageBody 按需拉取）。
@@ -319,9 +333,12 @@ interface RemoteStore extends PersistedState {
    *  全局唯一性未证实，不赌。 */
   messageBodies: Record<string, RemoteMessageBody>;
   dispatching: Record<string, boolean>;
+  dispatchAborted: Record<string, DispatchAbortedNotice | undefined>;
   /** browser/computer 工具 acting 投影（session.toolActivity 推送）：LivePill 数据源。
    *  sessionId → 按源分类的最近活动；acting=false 事件落地即复位该源。 */
   toolActivity: Record<string, { browser?: RemoteToolActivity; computer?: RemoteToolActivity }>;
+  /** 子代理 / 工作流卡增量进度叠加层（`${sessionId}\0${messageId}` → TaskProgressOverlay）。 */
+  taskProgressByKey: TaskProgressMap;
   /** 流式回显（sessionId → 当前回合累计正文）：session.stream 增量追加。
    *  回合收尾（turnEnded / session.updated 回 idle）不再立即删除条目，只标
    *  ended=true——mergeStreamEcho 的前缀对齐会让 live 气泡随落盘 refetch 逐段
@@ -385,6 +402,7 @@ interface RemoteStore extends PersistedState {
   fireRace: (input: RaceFireInput) => Promise<RemoteRaceCreateResult | null>;
   loadRace: (raceId: string) => Promise<void>;
   loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
+  loadOlderRaceMessages: (raceId: string, role: RemoteRaceRole, opts?: LoadOlderRaceOptions) => Promise<RaceOlderLoadResult>;
   stopRace: (raceId: string) => Promise<void>;
   /** 单角色停止：只中止该角色当前回合（race.stopRole；不终止整场赛马）。 */
   stopRaceRole: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
@@ -798,6 +816,7 @@ export const useRemoteStore = create<RemoteStore>()(
       crons: [],
       cronRuns: [],
       raceMessages: {},
+      raceMessageWindows: {},
       raceArtifacts: {},
       messageBodies: {},
       settings: null,
@@ -806,8 +825,11 @@ export const useRemoteStore = create<RemoteStore>()(
       races: [],
       racesLoaded: false,
       raceDefaults: null,
+      antigravityWarmupStatus: null,
       dispatching: {},
+      dispatchAborted: {},
       toolActivity: {},
+      taskProgressByKey: {},
       streamBySession: {},
       metaBySession: {},
       messagesInvalidated: {},
@@ -905,7 +927,8 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
+        bumpRaceWindowEpoch();
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
 
       refreshAll: async (reason?: string) => {
@@ -975,10 +998,7 @@ export const useRemoteStore = create<RemoteStore>()(
           const visible = mergeVisibleSessions(get().sessions, sR.v.filter((s) => !isSessionBuried(s.id)));
           set({ ...archivedPatch, sessions: visible, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
         }
-        void reconcilePushNotifications([
-          ...safeNotifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-          ...safeApprovals.map((a) => approvalPushTag(a.requestId)),
-        ]);
+        reconcileActivePushNotifications(safeNotifications, safeApprovals);
         // 成功口径 = 六个投影**全部** resolve（与旧实现逐字一致，勿按「列表落地」放宽）：
         // `HomePage` 的手动下拉刷新会读这个布尔值决定成败触觉与 toast
         // （`handleManualRefresh` 里 `listRes.value === true`）。用户在限流下等到的必须是
@@ -1171,22 +1191,8 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      loadRaceMessages: async (raceId, role) => {
-        try {
-          // tail 模式拉最新窗口：lane 直播只关心尾部；长回合从头分页永远拉不到新内容。
-          const result = await client.call<{ total: number; items: RemoteMessage[] }>(
-            'race.messages',
-            { raceId, role, limit: 120, tail: true },
-            30_000,
-          );
-          const key = `${raceId}:${role}`;
-          set({ raceMessages: { ...get().raceMessages, [key]: result.items } });
-          return true;
-        } catch {
-          // 失败保留旧缓存：lane Sheet 据此区分「仍在加载/加载失败」与「真的没有输出」。
-          return false;
-        }
-      },
+      loadRaceMessages: (raceId, role) => loadRaceMessagesAction(client, set, get, raceId, role),
+      loadOlderRaceMessages: (raceId, role, opts) => loadOlderRaceMessagesAction(client, set, get, raceId, role, opts),
 
       stopRace: async (raceId) => {
         await client.call('race.stop', { raceId }, 15_000);
@@ -1677,6 +1683,10 @@ export const useRemoteStore = create<RemoteStore>()(
             set({ deviceMetrics: p as unknown as DevicePerformanceMetrics });
             break;
           }
+          case 'antigravity.warmup': {
+            set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
+            break;
+          }
           case 'settings.updated': {
             // 桌面侧任意来源的设置变更（桌面设置页、手机端另一设备）→ 权威投影直接覆盖：
             // 否则本机 store 会拿着旧快照继续渲染/回写，跨端互相覆盖。
@@ -1726,6 +1736,11 @@ export const useRemoteStore = create<RemoteStore>()(
             }
             break;
           }
+          case 'session.dispatchAborted': {
+            const sid = String(p.sessionId);
+            set({ dispatchAborted: { ...get().dispatchAborted, [sid]: normalizeDispatchAborted(p) } });
+            break;
+          }
           case 'session.dispatching': {
             const dispatching = { ...get().dispatching, [String(p.sessionId)]: !!p.active };
             set({ dispatching });
@@ -1753,6 +1768,8 @@ export const useRemoteStore = create<RemoteStore>()(
             // 触发三段式 refetch 拉最新消息（工具行、计划卡、思考卡）。
             const sid = String(p.sessionId);
             if (p.reason === 'undo') get().clearStream(sid);
+            // undo 回退：清掉该会话的子代理叠加层（回退后卡内容已变，旧增量不得留存）。
+            if (p.reason === 'undo') set({ taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid) });
             get().invalidateMessages(sid);
             break;
           }
@@ -1815,20 +1832,14 @@ export const useRemoteStore = create<RemoteStore>()(
             set({ approvals });
             // 审片卡已解决：对应系统通知也不再有效，并按最新权威状态整体对账。
             void dismissPushNotifications([approvalPushTag(rid)]);
-            void reconcilePushNotifications([
-              ...get().notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-              ...approvals.map((a) => approvalPushTag(a.requestId)),
-            ]);
+            reconcileActivePushNotifications(get().notifications, approvals);
             break;
           }
           case 'notification.updated': {
             const next = Array.isArray(p.items) ? (p.items as RemoteNotificationItem[]) : [];
             set({ notifications: next });
             // 任意端已读/清空后，系统通知栏按「未读 + 待审批」的最新权威状态对账。
-            void reconcilePushNotifications([
-              ...next.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-              ...get().approvals.map((a) => approvalPushTag(a.requestId)),
-            ]);
+            reconcileActivePushNotifications(next, get().approvals);
             break;
           }
           case 'cron.updated':
@@ -1859,15 +1870,13 @@ export const useRemoteStore = create<RemoteStore>()(
           case 'session.toolActivity': {
             // browser/computer 工具 acting 投影（LivePill 数据源）：按源落位，
             // acting=false 边沿即复位（桌面 pushState 边沿推送，天然收口）。
-            // 合并而非替换：收口事件不带 summary（JSON 丢 undefined 键），保留最近
-            // 一次动作摘要供 Pill 驻留态展示。
-            const a = p as unknown as RemoteToolActivity;
-            const sid = String(a.sessionId ?? '');
-            if (!sid || (a.kind !== 'browser' && a.kind !== 'computer')) break;
-            const cur = get().toolActivity[sid] ?? {};
-            const prev = cur[a.kind];
-            const merged = prev ? { ...prev, ...a } : a;
-            set({ toolActivity: { ...get().toolActivity, [sid]: { ...cur, [a.kind]: merged } } });
+            set({ toolActivity: applyToolActivityEvent(get().toolActivity, p) });
+            break;
+          }
+          case 'session.taskProgress': {
+            // 子代理 / 工作流卡的 300ms 增量叠加层：手机端过程流实时跟随，
+            // 不必等 2.5s 整窗 refetch（否则步数跳变、抽屉滞后）。
+            set({ taskProgressByKey: applyTaskProgressEvent(get().taskProgressByKey, p) });
             break;
           }
           default:

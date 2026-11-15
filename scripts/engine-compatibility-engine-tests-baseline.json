@@ -22,6 +22,26 @@
       "hash": "660b35f87e4e37f3c69a3ca5ac0988ada827cf1abef64f94a201fad29092ce17"
     },
     {
+      "file": "src/main/engine/antigravity/antigravityWarmup.test.ts",
+      "hash": "01fe3b3042cc5aeb92f9dfb449aa227f0d4bed43f18bb46fda19a05e518b5554"
+    },
+    {
+      "file": "src/main/engine/antigravity/antigravityWarmup.test.ts",
+      "hash": "23081e70f2604f05e8b4d1830de0cc5c286e022970dc78479ccd30bc1031fe59"
+    },
+    {
+      "file": "src/main/engine/antigravity/antigravityWarmup.test.ts",
+      "hash": "9476ec332cde2c5a82b0db3d248c36791370258f440465e520a83de5500da234"
+    },
+    {
+      "file": "src/main/engine/antigravity/antigravityWarmup.test.ts",
+      "hash": "9e0f3a41fe6f7e0145c5e5f4eeeb14b70e06947e0e52ca39f2c6fab30d9f51dd"
+    },
+    {
+      "file": "src/main/engine/antigravity/antigravityWarmup.test.ts",
+      "hash": "f69b68c62da2da62e280dd061cd19932ce0f0611ee96ddbcbb34ea02549e243a"
+    },
+    {
       "file": "src/main/engine/changeTracker.test.ts",
       "hash": "22ec3f392068f8534a271f7cb7ee768a13fa2f940e90faf255cbcce22da7f432"
     },
@@ -1356,6 +1376,26 @@
     {
       "file": "src/main/engine/engineCapabilityAudit.test.ts",
       "hash": "fbdb2de6ec9fdb17e3707777dbed451196e2ed60499dd18c51291f22762deba0"
+    },
+    {
+      "file": "src/main/engine/engineCatalogFacade.test.ts",
+      "hash": "06668c87b71ca0e54c5f6867884a1013a2fdf4ac084b07e1cb0137d818ed330d"
+    },
+    {
+      "file": "src/main/engine/engineCatalogFacade.test.ts",
+      "hash": "96827dd470a042d1f0d7406971e053e7fb29783e34b1834111e5e8d6d4efd93b"
+    },
+    {
+      "file": "src/main/engine/engineCatalogFacade.test.ts",
+      "hash": "96827dd470a042d1f0d7406971e053e7fb29783e34b1834111e5e8d6d4efd93b"
+    },
+    {
+      "file": "src/main/engine/engineCatalogFacade.test.ts",
+      "hash": "96827dd470a042d1f0d7406971e053e7fb29783e34b1834111e5e8d6d4efd93b"
+    },
+    {
+      "file": "src/main/engine/engineCatalogFacade.test.ts",
+      "hash": "d953f7ae07779c332967f69212a6a658a486898fbfe45f8b841a76178a73751c"
     },
     {
       "file": "src/main/engine/engineCliUpdate.test.ts",
@@ -3119,7 +3159,15 @@
     },
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",
-      "hash": "1d0eda5392e359e9ab23ea1337a11a2111b7b47c6909072f09dc3da6391349d1"
+      "hash": "094a90ae51625195eb51fdaea053ae80a57634c0c4db6c7671be92801bab11b7"
+    },
+    {
+      "file": "src/main/engine/SessionManager.antigravity.test.ts",
+      "hash": "094c4627a619d2b96a9c90df8910d75c002816a417c4a2c73b91215657161364"
+    },
+    {
+      "file": "src/main/engine/SessionManager.antigravity.test.ts",
+      "hash": "0a3afcd25089edf256979d7681233fcf1d0370360b6a3f705319f8934879118a"
     },
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",
@@ -3132,6 +3180,10 @@
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",
       "hash": "28a30fe58add8b1403dd7894c0500a41cb1180d95cdc1f006cc5b6ba1e5917ce"
+    },
+    {
+      "file": "src/main/engine/SessionManager.antigravity.test.ts",
+      "hash": "2f27c900f6b6668401796b253ac26e1c655cc624a190d5c66ed75251c3e7270f"
     },
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",
@@ -3168,6 +3220,14 @@
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",
       "hash": "710472e847643dab52509c91c135de4b7f69e8a88f2a012381045c5da43fa683"
+    },
+    {
+      "file": "src/main/engine/SessionManager.antigravity.test.ts",
+      "hash": "710472e847643dab52509c91c135de4b7f69e8a88f2a012381045c5da43fa683"
+    },
+    {
+      "file": "src/main/engine/SessionManager.antigravity.test.ts",
+      "hash": "91c509df9f85ef3af9d5ef329cd66758e1c52053c9002451393fd2e300d3cfca"
     },
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",
@@ -3303,6 +3363,54 @@
     },
     {
       "file": "src/main/engine/SessionManager.askUser.test.ts",
+      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "0886da33d88ce5be18546a7428fe22d9980938ec455d7c55f3ea1a5d7fab99b7"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "2504560a69fb3e47e4ca51dacd0da551ba37d091f6f0aca829f8f8873e5f3a19"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "2868fe9dbf894bb9bb87aa95c7dfdf3d163d0e1718940176cbdffa1a479745b8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "359fbbd056f08001d189842c46529928d0408c53444c769a30dc2a7543006ba0"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "406b3340856bd57c558cacf097639026717d3ddc28454e8c83779226d8f4aa7f"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "406b3340856bd57c558cacf097639026717d3ddc28454e8c83779226d8f4aa7f"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "406b3340856bd57c558cacf097639026717d3ddc28454e8c83779226d8f4aa7f"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "ac4bf034d8e40e184b4ce73cdf9c305c44ee21cceef2e46dccd1a067f2ac02b3"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "f3699fcf7d04a751b1bfd345a23efdef1ff54fa72bb40c59ccbd32f3d2bf3d1d"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
+      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.builtinMcp.test.ts",
       "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
     },
     {
@@ -4004,10 +4112,6 @@
     {
       "file": "src/main/engine/SessionManager.displayText.test.ts",
       "hash": "359fbbd056f08001d189842c46529928d0408c53444c769a30dc2a7543006ba0"
-    },
-    {
-      "file": "src/main/engine/SessionManager.displayText.test.ts",
-      "hash": "81ef39ac3a4d899a57d08717a925e539f42bdbc22db4141a59beb30ec0f7fe2e"
     },
     {
       "file": "src/main/engine/SessionManager.displayText.test.ts",
@@ -5495,14 +5599,6 @@
     },
     {
       "file": "src/main/engine/SessionManager.steerEcho.test.ts",
-      "hash": "e59ba64e61c9d144d946e55b5cb57f82d2d06c99be8d5692de672ac627c8267c"
-    },
-    {
-      "file": "src/main/engine/SessionManager.steerEcho.test.ts",
-      "hash": "e59ba64e61c9d144d946e55b5cb57f82d2d06c99be8d5692de672ac627c8267c"
-    },
-    {
-      "file": "src/main/engine/SessionManager.steerEcho.test.ts",
       "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
     },
     {
@@ -6575,6 +6671,50 @@
     },
     {
       "file": "src/main/engine/SessionManager.worktreeOpsGuard.test.ts",
+      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "2868fe9dbf894bb9bb87aa95c7dfdf3d163d0e1718940176cbdffa1a479745b8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "2ee7ed63ad2835ed327b550f1b8fc1773285c2c4973c2cf86abcbafa0de2025f"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "359fbbd056f08001d189842c46529928d0408c53444c769a30dc2a7543006ba0"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "73e77c0f19307daf8f7ff949bb55eaa047389461e9a266603b63372a40d9f131"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "94cde38aaa8775e10d91a8956addb61080f5bdf75323ec6aa9e7895012b17552"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "a0089346fafa240f12cdbc0c11d00336e70690a8d16ea88e7021802a902bdb60"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "e05bbe9de64a3dd6ecd24d17e005e33b6b8454f933652d83031e5028164b63a0"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
+      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
+    },
+    {
+      "file": "src/main/engine/SessionManager.xagentSeams.test.ts",
       "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
     },
     {

@@ -11,7 +11,8 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { CodeSelection, EngineEvent, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import { serializeSelections } from '@shared/selectionChips';
 
 import { SessionManager } from './SessionManager';
 import { hasUnsettledToolCards } from './historyRecovery';
@@ -28,6 +29,7 @@ const dirs: string[] = [];
  *  ENOENT（「渲染层全程不在场」用例由此随机红）。 */
 const managers: SessionManager[] = [];
 afterEach(async () => {
+  vi.useRealTimers();
   for (const sm of managers.splice(0)) {
     await sm.flushMessageWrites().catch(() => undefined);
   }
@@ -75,8 +77,9 @@ function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
   });
 }
 
-const fire = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
+const fire = (sm: SessionManager, sessionId: string, event: EngineEvent): void => {
   (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent(sessionId, event);
+};
 
 const snapFile = (id: string) => join(state.dir, 'messages', `${id}.json`);
 const jrnlFile = (id: string) => join(state.dir, 'messages', `${id}.journal.jsonl`);
@@ -109,6 +112,234 @@ function cardOf(
   );
 }
 
+interface OrderingAdapter {
+  prompt: ReturnType<typeof vi.fn>;
+  steer: ReturnType<typeof vi.fn>;
+  cancel: ReturnType<typeof vi.fn>;
+  dispose: ReturnType<typeof vi.fn>;
+}
+
+function orderingAdapter(sm: SessionManager, id: string, onPrompt?: () => void): OrderingAdapter {
+  return {
+    prompt: vi.fn(async () => onPrompt?.()),
+    steer: vi.fn(async () => true),
+    cancel: vi.fn(async () => undefined),
+    dispose: vi.fn(async () => undefined),
+  };
+}
+
+function injectOrderingSession(sm: SessionManager, id: string, engine: EngineId, adapter: OrderingAdapter): void {
+  sessionsOf(sm).set(id, {
+    meta: { ...metaOf(id, engine), status: 'running' },
+    adapter,
+    adapterEpoch: 0,
+    adapterLastUsedAt: Date.now(),
+    bgAlive: 0,
+    bgPending: 0,
+  });
+}
+
+function orderingLive(sm: SessionManager, id: string): { adapter?: OrderingAdapter; starting?: Promise<void> } {
+  return sessionsOf(sm).get(id) as { adapter?: OrderingAdapter; starting?: Promise<void> };
+}
+
+const messageKinds = (messages: UnifiedMessage[]): string[] => messages.map((message) => message.kind);
+const orderingTicks = async (): Promise<void> => {
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+};
+
+describe('中断静默栅栏与已退场回合门控', () => {
+  it('cancel 后紧邻 prompt 等旧 turn.ended；旧新帧被拦截而已有工具终态原位放行', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1', () => {
+      fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+      fire(sm, 's1', { type: 'text.delta', turnId: 2, text: 'T2' });
+      fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+    });
+    injectOrderingSession(sm, 's1', 'claude', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+
+    await sm.cancel('s1');
+    let earlyResolved = false;
+    const delivery = sm.prompt('s1', '继续', undefined, undefined, 'u2', 'user', undefined, 'dispatch');
+    void delivery.then(() => {
+      earlyResolved = true;
+    });
+    await orderingTicks();
+    const earlyPromptCalls = adapter.prompt.mock.calls.length;
+    expect(earlyResolved).toBe(false);
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+    await delivery;
+    await orderingTicks();
+
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: 'OLD_LATE' });
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 'old-new-tool', status: 'in_progress' });
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+
+    const messages = sm.getMessages('s1');
+    expect(earlyPromptCalls).toBe(0);
+    expect(messageKinds(messages)).toEqual(['tool_call', 'turn_end', 'user', 'text', 'turn_end']);
+    expect(messages.map((m) => m.id)).not.toContain('old-new-tool');
+    expect(messages.some((m) => m.kind === 'text' && m.text.includes('OLD_LATE'))).toBe(false);
+    expect(messages[0]).toMatchObject({ kind: 'tool_call', toolCallId: 't1', status: 'completed' });
+    expect(messages[2]).toMatchObject({ kind: 'user', id: 'u2', turnId: 2 });
+  });
+
+  it('starting 恢复完成也不能越过取消屏障提前落库或抢占 turn.started', async () => {
+    const sm = makeSM();
+    injectOrderingSession(sm, 's1', 'antigravity', orderingAdapter(sm, 's1'));
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    await sm.cancel('s1');
+
+    const nextAdapter = orderingAdapter(sm, 's1', () => {
+      fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+      fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+    });
+    const live = orderingLive(sm, 's1');
+    live.adapter = nextAdapter;
+    let finishStart!: () => void;
+    live.starting = new Promise<void>((resolve) => {
+      finishStart = resolve;
+    });
+
+    const delivery = sm.prompt('s1', '继续', undefined, undefined, 'u2', 'user', undefined, 'dispatch');
+    finishStart();
+    await orderingTicks();
+    const earlyPromptCalls = nextAdapter.prompt.mock.calls.length;
+    const earlyPersisted = sm.getMessages('s1').some((m) => m.id === 'u2');
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+    await delivery;
+    await orderingTicks();
+
+    expect(earlyPromptCalls).toBe(0);
+    expect(earlyPersisted).toBe(false);
+    expect(messageKinds(sm.getMessages('s1'))).toEqual(['turn_end', 'user', 'turn_end']);
+    expect(sm.getMessages('s1')[1]).toMatchObject({ id: 'u2', turnId: 2 });
+  });
+
+  it('启动失败未落库时也通知撤下 pending，同时保留原始错误', async () => {
+    const sm = makeSM();
+    injectOrderingSession(sm, 's1', 'claude', orderingAdapter(sm, 's1'));
+    orderingLive(sm, 's1').starting = Promise.reject(new Error('spawn failed'));
+    const batches = attachTarget(sm);
+
+    await expect(sm.prompt('s1', '继续', undefined, undefined, 'u2', 'user', undefined, 'dispatch')).rejects.toThrow('spawn failed');
+
+    expect(sm.getMessages('s1').some((m) => m.id === 'u2')).toBe(false);
+    flushBatch(sm);
+    expect(batches.flat().map((envelope) => envelope.event).find((event) => event.type === 'session.dispatchAborted')).toMatchObject({
+      type: 'session.dispatchAborted',
+      messageId: 'u2',
+      origin: 'user',
+      persisted: false,
+      phase: 'runtime',
+    });
+  });
+
+  it('turn.ended 不到达时按有界超时退役旧适配器并放行下一次发送', async () => {
+    vi.useFakeTimers();
+    const sm = makeSM();
+    const oldAdapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'claude', oldAdapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    await sm.cancel('s1');
+
+    const nextAdapter = orderingAdapter(sm, 's1', () => {
+      fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+      fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+    });
+    const live = orderingLive(sm, 's1');
+    let finishStart!: () => void;
+    live.starting = new Promise<void>((resolve) => {
+      finishStart = resolve;
+    });
+    const delivery = sm.prompt('s1', '继续', undefined, undefined, 'u2', 'user', undefined, 'dispatch');
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(oldAdapter.prompt).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    live.adapter = nextAdapter;
+    finishStart();
+    await delivery;
+
+    expect(oldAdapter.dispose).toHaveBeenCalledTimes(1);
+    expect(messageKinds(sm.getMessages('s1'))).toEqual(['turn_end', 'user', 'turn_end']);
+    expect(sm.getMessages('s1')[1]).toMatchObject({ id: 'u2', turnId: 2 });
+  });
+});
+
+describe('无逐条确认引擎的 steer 消费边界', () => {
+  it('工具原位收尾后、下段新输出前回显；不在受理时插入工具组', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'kimi', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+
+    await expect(sm.steer('s1', '换个方向', undefined, 'guide-1')).resolves.toBe(true);
+    const echoedAtAccept = sm.getMessages('s1').some((m) => m.id === 'guide-1');
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+    expect(sm.getMessages('s1')[0]).toMatchObject({ toolCallId: 't1', status: 'completed' });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '新输出' });
+
+    const messages = sm.getMessages('s1');
+    expect(echoedAtAccept).toBe(false);
+    expect(messageKinds(messages)).toEqual(['tool_call', 'user', 'text']);
+    expect(messages[1]).toMatchObject({ id: 'guide-1', turnId: 1, text: '换个方向' });
+    expect(adapter.steer).toHaveBeenCalledTimes(1);
+  });
+
+  it('回合无新输出时在 turn_end 前兑现且不二次 prompt', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'pi', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+    await expect(sm.steer('s1', '收尾后调整', undefined, 'guide-2')).resolves.toBe(true);
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    expect(messageKinds(sm.getMessages('s1'))).toEqual(['tool_call', 'user', 'turn_end']);
+    expect(sm.getMessages('s1')[1]).toMatchObject({ id: 'guide-2', turnId: 1 });
+    expect(adapter.steer).toHaveBeenCalledTimes(1);
+    expect(adapter.prompt).not.toHaveBeenCalled();
+  });
+
+  it('steer 回显取显示文本：排队项引导进回合后气泡无信封', async () => {
+    const codeSel: CodeSelection = {
+      id: 'sel-1',
+      path: 'D:/repo/src/tracer.js',
+      fileName: 'tracer.js',
+      ext: 'js',
+      startLine: 116,
+      endLine: 119,
+      text: 'const a = 1;\nconst b = 2;',
+    };
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    const texts: string[] = [];
+    const live = sessionsOf(sm).get('s1') as { adapter?: unknown };
+    live.adapter = {
+      prompt: async (text: string) => {
+        texts.push(text);
+      },
+      steer: async (text: string) => {
+        texts.push(text);
+        return true;
+      },
+      cancel: async () => undefined,
+      dispose: async () => undefined,
+      snapshotInFlightUsage: () => null,
+    };
+    const typed = '改成先判空再初始化';
+    await sm.steer('s1', serializeSelections([codeSel]) + typed, undefined, 'q-1', typed);
+
+    expect(texts[0]!.startsWith('用户引用了以下代码选区')).toBe(true);
+    fire(sm, 's1', { type: 'turn.ended', turnId: 0, stopReason: 'end_turn' });
+    expect(sm.getMessages('s1').find((message) => message.id === 'q-1')).toMatchObject({ kind: 'user', text: typed });
+  });
+});
+
 describe('SessionManager × messageStore 接线', () => {
   it('引擎事件折叠进主进程消息库：磁盘真相不依赖渲染层', async () => {
     const sm = makeSM();
@@ -122,10 +353,10 @@ describe('SessionManager × messageStore 接线', () => {
     fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
     await sm.flushMessageWrites('s1');
 
-    // 消息库内容：user 回填回合号 + 正文拼接 + turn_end 盖章
+    // 无 dispatchOwner 的手工 echo 不得按末尾位置抢占回合；正文拼接 + turn_end 盖章
     const msgs = sm.getMessages('s1');
     expect(msgs.map((m) => m.kind)).toEqual(['user', 'text', 'turn_end']);
-    expect(msgs[0]).toMatchObject({ kind: 'user', turnId: 1, text: '干活' });
+    expect(msgs[0]).toMatchObject({ kind: 'user', turnId: 0, text: '干活' });
     expect(msgs[1]).toMatchObject({ text: '先看再说 `code`', streaming: false });
     expect(msgs[2]).toMatchObject({ kind: 'turn_end', engine: 'claude', modelId: 'deepseek-chat' });
 

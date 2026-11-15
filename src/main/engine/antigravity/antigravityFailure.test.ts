@@ -77,3 +77,53 @@ describe('antigravityFailure · 通用终止与真实错误提取', () => {
     expect(readAntigravityFailureLog(mark!)).toMatchObject({ kind: 'location', detail: 'User location is not supported for the API use.' });
   });
 });
+
+describe('pollAntigravityFailureLog', () => {
+  it('按 pid 增量追踪日志游标，同一条错误不重复上报，并切换读取新日志文件', async () => {
+    const { mkdtempSync, appendFileSync, rmSync, utimesSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { pollAntigravityFailureLog } = await import('./antigravityFailure');
+
+    const dir = mkdtempSync(join(tmpdir(), 'ag-failure-poll-'));
+    try {
+      expect(pollAntigravityFailureLog(undefined, dir, 4321)).toEqual({ mark: undefined, detail: undefined });
+
+      const firstLog = join(dir, 'acp-server-first-4321.log');
+      writeFileSync(firstLog, '');
+      const t0 = pollAntigravityFailureLog(undefined, dir, 4321);
+      expect(t0.mark).toEqual({ file: firstLog, offset: 0 });
+      expect(t0.detail).toBeUndefined();
+
+      appendFileSync(
+        firstLog,
+        'E1110 errorreport.go: agent executor error: generating and executing: FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n',
+      );
+      const t1 = pollAntigravityFailureLog(t0.mark, dir, 4321);
+      expect(t1.detail).toMatchObject({ kind: 'location', detail: 'User location is not supported for the API use.' });
+      expect((t1.mark?.offset ?? 0) > 0).toBe(true);
+
+      // 游标已推进：未追加新内容时重复轮询不再重复报错
+      const t2 = pollAntigravityFailureLog(t1.mark, dir, 4321);
+      expect(t2.mark).toEqual(t1.mark);
+      expect(t2.detail).toBeUndefined();
+
+      // 同 pid 新日志文件出现且 mtime 更新：切到新文件从 0 读取
+      const secondLog = join(dir, 'acp-server-second-4321.log');
+      writeFileSync(
+        secondLog,
+        'E1110 errorreport.go: agent executor error: RESOURCE_EXHAUSTED (code 429): Quota exceeded for model\n',
+      );
+      const future = new Date(Date.now() + 10_000);
+      utimesSync(secondLog, future, future);
+
+      const t3 = pollAntigravityFailureLog(t2.mark, dir, 4321);
+      expect(t3.mark?.file).toBe(secondLog);
+      expect((t3.mark?.offset ?? 0) > 0).toBe(true);
+      expect(t3.detail).toMatchObject({ kind: 'quota' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+

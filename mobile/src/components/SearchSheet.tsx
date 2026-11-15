@@ -28,6 +28,7 @@ import {
 
 import type { SearchHit, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { mergeMobileXAgentSignals, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { timeAgo } from '@shared/format';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
@@ -35,7 +36,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { mergeSessionUniverse, raceFamilyUniverse } from './sessionTree';
 import { raceHostSignals } from './RaceStatusPill';
 import { baseName as pathBaseName } from '@shared/format';
@@ -86,6 +87,8 @@ export function SearchSheet({
   const sessions = archivedOnly ? archivedSessions : visibleSessions;
   const connState = useRemoteStore((s) => s.connState);
   const races = useRemoteStore((s) => s.races);
+  const digests = useRemoteStore((s) => s.digests);
+  const xagentLiveSignals = useMobileXAgentStore((s) => s.parentSignals);
 
   const [query, setQuery] = useState(initialReturn?.query ?? '');
   // 已提交搜索词（trim 后）：回车才更新。所有结果驱动（RPC 聚合、本地降级过滤、
@@ -279,12 +282,18 @@ export function SearchSheet({
     () => mergeSessionUniverse(visibleSessions, archivedSessions),
     [visibleSessions, archivedSessions],
   );
+  const xagentSignals = useMemo(
+    () => mergeMobileXAgentSignals(digests, xagentLiveSignals),
+    [digests, xagentLiveSignals],
+  );
   const recentSessions = useMemo(() => {
     const arr = [...sessions];
-    const familyTimes = computeFamilyTimestamps(raceFamilyUniverse(familyUniverse, raceHostSignals(races)));
+    const familyTimes = computeFamilyTimestamps(
+      withDerivedFamilyNodes(raceFamilyUniverse(familyUniverse, raceHostSignals(races)), xagentSignals, '__xagent__'),
+    );
     const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
     return arr.sort((a, b) => recencyOf(b) - recencyOf(a)).slice(0, 5);
-  }, [sessions, familyUniverse, races]);
+  }, [sessions, familyUniverse, races, xagentSignals]);
 
   const handlePick = (sessionId: string, messageId?: string): void => {
     haptics.impact('light');

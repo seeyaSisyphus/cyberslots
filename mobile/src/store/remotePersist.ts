@@ -40,6 +40,7 @@ interface ProjectableQueuedMessage {
   fileAttachments?: string[];
   synced?: boolean;
   retryNonce?: string;
+  retryAt?: number;
   fallbackForClientId?: string;
 }
 
@@ -53,6 +54,7 @@ interface PersistedQueuedMessage {
   fileAttachments?: string[];
   synced?: boolean;
   retryNonce?: string;
+  retryAt?: number;
   fallbackForClientId?: string;
 }
 
@@ -103,6 +105,7 @@ export function partializePersistedState(s: PersistedState): PersistedState {
             fileAttachments: q.fileAttachments,
             synced: q.synced,
             retryNonce: q.retryNonce,
+            ...(q.retryAt !== undefined ? { retryAt: q.retryAt } : {}),
             fallbackForClientId: q.fallbackForClientId,
           }),
         ),

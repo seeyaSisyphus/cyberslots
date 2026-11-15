@@ -41,12 +41,12 @@ import { estimateSeedTokens } from '../historySeed';
 import type { RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
 import { requestNativeContinue } from '../nativeContinue';
-import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders';
 import { withWorkspaceFacts, workspaceFactsText } from '../workspaceFacts';
 import type { RuntimeSnap } from './sessionEventRouter';
 import { assertTowerBaseSafe } from './sessionPersistenceHelpers';
 import type { SteerEchoTracker } from './steerEchoTracker';
 import type { TurnClock } from './turnClock';
+import type { TurnOrdering } from './turnOrdering';
 import { awaitFirstCommandCatalog, type EngineHandoverReceipt, type LiveSession } from './sessionTypes';
 
 export interface PromptHost {
@@ -57,6 +57,16 @@ export interface PromptHost {
   readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'>;
   readonly turnClock: Pick<TurnClock, 'elapsed' | 'stamp' | 'clear'>;
   readonly steerEcho: Pick<SteerEchoTracker, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
+  readonly turnOrdering: Pick<
+    TurnOrdering,
+    | 'hasPendingSteer'
+    | 'dispatchOwnerFor'
+    | 'clearDispatchOwner'
+    | 'setDispatchOwner'
+    | 'waitCancelQuiescence'
+    | 'armCancelQuiescence'
+    | 'queueBoundarySteer'
+  >;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
@@ -88,8 +98,8 @@ export interface PromptHost {
   sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
   hasNativeAccountRecovery: (engine: EngineId) => boolean;
-  getBrowserTools: () => BrowserToolProvider | undefined;
-  getComputerTools: () => ComputerToolProvider | undefined;
+  activeTurnIdForCancel: (sessionId: string) => number;
+  notifyBuiltinMcpTurnEnded: (sessionId: string) => void;
   require: (sessionId: string) => LiveSession;
   ensureRuntime: (s: LiveSession) => Promise<void>;
   cancelTurnRetry: (sessionId: string, reason: 'user-cancel' | 'superseded' | 'session-closed') => void;
@@ -144,6 +154,7 @@ export class SessionPromptCoordinator {
       this.host.dispatchingCount.has(sessionId) ||
       this.host.pendingDispatchAborts.has(sessionId) ||
       this.host.steerEcho.hasPending(sessionId) ||
+      this.host.turnOrdering.hasPendingSteer(sessionId) ||
       this.host.undoingSessions.has(sessionId) ||
       this.host.turnOpen.has(sessionId) ||
       this.host.worktreeOpsBusy.has(sessionId) ||
@@ -248,6 +259,10 @@ export class SessionPromptCoordinator {
         .filter((m): m is { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' } => !!m)
         .map((m) => ({ id: m.userMessageId, kind: m.kind })),
     });
+    const owner = this.host.turnOrdering.dispatchOwnerFor(sessionId, this.host.sessions.get(sessionId)?.adapterEpoch ?? 0);
+    if (owner && [...set].some((ctrl) => this.host.pendingDispatchMeta.get(ctrl)?.userMessageId === owner.messageId)) {
+      this.host.turnOrdering.clearDispatchOwner(sessionId, owner.messageId);
+    }
     for (const ctrl of set) ctrl.abort();
     return true;
   }
@@ -359,6 +374,7 @@ export class SessionPromptCoordinator {
       try {
         await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, userMsgExtras, dispatchState);
       } catch (err) {
+        this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
         if (ctrl.signal.aborted && !dispatched) {
           let rolledBack = false;
           if (persisted && userMessageId) {
@@ -450,19 +466,31 @@ export class SessionPromptCoordinator {
   ): Promise<void> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
+    await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
+    throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin);
     this.host.agyRecovery.notePrompt(sessionId, { text, attachments, effort });
     const displayText = userMsgExtras?.displayText ?? text;
     const appendUser = (): void => {
-      this.host.appendUserMessageFromPrompt(sessionId, {
-        userMessageId,
-        text: displayText,
-        attachments,
-        selections: userMsgExtras?.selections,
-        webDebugCard: userMsgExtras?.webDebugCard,
-        raceResult: userMsgExtras?.raceResult,
-      });
-      if (userMessageId) dispatchState?.markPersisted();
+      if (userMessageId) {
+        this.host.turnOrdering.setDispatchOwner(sessionId, { messageId: userMessageId, origin, epoch: s.adapterEpoch ?? 0 });
+        this.host.forward(sessionId, {
+          type: 'user.echo',
+          turnId: -1,
+          text: displayText,
+          attachments,
+          messageId: userMessageId,
+        });
+        this.host.appendUserMessageFromPrompt(sessionId, {
+          userMessageId,
+          text: displayText,
+          attachments,
+          selections: userMsgExtras?.selections,
+          webDebugCard: userMsgExtras?.webDebugCard,
+          raceResult: userMsgExtras?.raceResult,
+        });
+        dispatchState?.markPersisted();
+      }
     };
     if (s.meta.interrupted) {
       s.meta.interrupted = undefined;
@@ -683,6 +711,7 @@ export class SessionPromptCoordinator {
   async cancel(sessionId: string): Promise<{ goalPauseFailed?: boolean }> {
     log.info('session', 'turn cancel requested', { sessionId });
     const s = this.host.require(sessionId);
+    this.host.turnOrdering.clearDispatchOwner(sessionId);
     this.host.cancelTurnRetry(sessionId, 'user-cancel');
     if (this.host.hasNativeAccountRecovery(s.meta.engine)) await this.host.agyRecovery.cancel(sessionId);
     let goalPauseFailed = false;
@@ -707,13 +736,13 @@ export class SessionPromptCoordinator {
     }
     if (activeTurn || !pendingAborted) {
       this.host.userStopPending.add(sessionId);
+      const cancelTurnId = activeTurn || this.host.turnOpen.has(sessionId) ? this.host.activeTurnIdForCancel(sessionId) : 0;
       await s.adapter?.cancel();
+      if (cancelTurnId > 0) this.host.turnOrdering.armCancelQuiescence(s.meta.id, cancelTurnId);
     } else {
       log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
     }
-    this.host.getBrowserTools()?.turnEnded?.(sessionId);
-    this.host.getComputerTools()?.turnEnded?.(sessionId);
-    this.host.getComputerTools()?.releaseOwnerForSession?.(sessionId);
+    this.host.notifyBuiltinMcpTurnEnded(sessionId);
     return { goalPauseFailed: goalPauseFailed || undefined };
   }
 
@@ -792,6 +821,8 @@ export class SessionPromptCoordinator {
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
+    await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
+    throwIfAborted(signal);
     const steerable = asSteerable(s.adapter);
     if (!steerable) return false;
     const confirmable = !!steerable.steerConfirmable && !!messageId;
@@ -828,7 +859,8 @@ export class SessionPromptCoordinator {
     if (!ok) return false;
     this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
     if (!confirmable) {
-      this.host.forward(sessionId, { type: 'user.echo', turnId: 0, text: echoText, attachments: sendAttachments, messageId });
+      const activeTurnId = this.host.activeTurnIdForCancel(sessionId);
+      this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, activeTurnId });
     }
     return true;
   }
@@ -845,8 +877,8 @@ export class SessionPromptCoordinator {
     this.host.steerEcho.cancel(sessionId, messageId);
   }
 
-  flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0, confirmed = false): void {
-    this.host.steerEcho.flush(sessionId, messageId, turnId, confirmed);
+  flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0): void {
+    this.host.steerEcho.flush(sessionId, messageId, turnId);
   }
 
   clearPendingSteerEcho(sessionId: string): void {
@@ -890,6 +922,7 @@ export class SessionPromptCoordinator {
     if (!goalable) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
     this.host.agyRecovery.noteGoal(sessionId, objective, attachments);
     if (userMessageId) {
+      this.host.turnOrdering.setDispatchOwner(sessionId, { messageId: userMessageId, origin: 'user', epoch: s.adapterEpoch ?? 0 });
       this.host.appendUserMessageFromPrompt(sessionId, { userMessageId, text: objective, attachments, sentAsGoal: true });
     }
     try {
@@ -918,6 +951,7 @@ export class SessionPromptCoordinator {
       markDispatched();
       await goalable.setGoal(text);
     } catch (err) {
+      this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
       if (userMessageId) this.host.messageStore.remove(sessionId, userMessageId);
       throw err;
     }

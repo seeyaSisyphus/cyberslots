@@ -609,4 +609,93 @@
 
 **行为口诀**：**「角色行只留一份，模式看会话有没有；没建可切，建了锁死；换引擎往返不丢值」**。
 
+## 赛马「调整角色」按钮图标双端统一为滑杆（SlidersHorizontal）（2026-11-15 追加）
+
+**用户诉求**：用户实拍截图报「**调整角色的按钮图标为何没统一**」，并圈出两处 —— 桌面端执行者泳道头右上角那枚**纯图标**按钮（滑杆状）与独立审计卡右上角那枚**带文案**按钮（文字前挂一枚齿轮符 `⚙`）并存于同一屏，要求统一。
+
+**判据：功能设计遗漏收口（视觉一致性）** —— 同一「调整角色」入口在桌面端**并存两套图标实现**：
+- 泳道头 / 顶栏总控 / 弹窗标题 / 手机端全量入口走 `lucide-react` 的 `<SlidersHorizontal />`（矢量滑杆图标）；
+- 带文案的环节级按钮走**写死在 i18n 文案里的 Unicode 字符 `⚙`**（`raceTuneRacers` / `raceTuneRoles` 文案自带 `⚙ ` 前缀）。
+
+成因是历史两批改动各写各的：`fcc33378` 抽 `TuneEntryButton` 时沿用了旧文案（保留 `⚙`），同期新加的泳道头纯图标按钮无处放文字、只能换用矢量图标；`4157cd04` 做顶栏整场总控时把新入口统一改成 `<SlidersHorizontal />` + 无前缀纯文本，却**漏掉** `TuneEntryButton`、打断/错误横幅与裁判台手写按钮三处 —— 即「同一交互只规划了一条入口的图标」，属设计遗漏收口（非实现 bug）。
+
+**落地**：
+
+- **① 统一入口组件（`src/renderer/src/components/race/TuneEntryButton.tsx`）** —— 组件内改渲染 `<SlidersHorizontal size={12} className="shrink-0 self-center" />` + `<span>{t(labelKey)}</span>`（图标在前、文案在后），与泳道头 / 顶栏总控 / `RoleTuneDialog` 弹窗标题 / 手机端 `RacePage`·`RaceDecisionCard`·`RaceLaneSheet` **同款图标**；按钮容器改 `inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap`（`items-baseline` 保证与同行文字链接（如「↗ 打开执行会话」）基线对齐，`self-center` 保证图标自身垂直居中）。新增三档样式 `variant`（`panel` = 面板/卡片内（默认，`compact` 窄空间档）/`banner` = 打断与错误横幅 / `action` = 裁判台底栏）与可选 `tipKey` / `labelKey`，供各面板、横幅与裁判台复用同一组件而非各写一份按钮。
+- **② 三处手写按钮收归组件** —— 桌面 `RaceView.tsx` 打断横幅与错误横幅改用 `<TuneEntryButton onClick={openTune} variant="banner" tipKey="raceTuneRacersTitle" />`；桌面 `JudgePanel.tsx` 的 `AdoptStep`（选策略关口）与 `ReviewStep`（方案评审关口）改用 `<TuneEntryButton ... variant="action" />`（`ReviewStep` 传 `labelKey="raceTuneRoles"`）。
+- **③ i18n 清字符** —— `src/renderer/src/i18n/domains/race.ts` 移除中英文 `raceTuneRacers` / `raceTuneRoles` 文案里的 `⚙ ` 前缀，以及 `raceLaneStopTitle` / `raceLaneRetryTitle` 两条 tooltip 文案里的 `⚙`（这两条提示的是「可随后调整配置并重试」，写死齿轮符会让人误以为另有齿轮按钮）。
+- **④ 回归锚点（`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`）** —— 新增「调整角色按钮图标统一为 SlidersHorizontal」用例组：逐环节（planning / rebuttal / judging 四态 / building / auditing / repairing）与打断、报错横幅遍历页面上**每一个**「调整角色」按钮，断言其内含 `svg.lucide-sliders-horizontal`、文案与 `aria-label` 均不含 Unicode `⚙`；另加「`BuilderSection` 内 `TuneEntryButton` 保持基线对齐」用例（按钮 `items-baseline` + 图标 `self-center`）。
+- **⑤ 研发规范沉淀** —— `docs/agents/race.md` 新增契约 571「赛马「调整角色」入口图标双端统一为矢量滑杆契约」，并在 `scripts/contract-verify.json` 登记可执行绑定（`verify` = `RaceView.tuneEntry.test.tsx`，`owner` = 双端八个相关源码路径）；`node scripts/agents-md.mjs sync` 已重生成 `docs/agents/INDEX.md`。
+- **⑥ 关键文件**：`src/renderer/src/components/race/TuneEntryButton.tsx`、`src/renderer/src/components/race/RaceView.tsx`、`src/renderer/src/components/race/JudgePanel.tsx`、`src/renderer/src/i18n/domains/race.ts`、`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`。
+- **⑦ 验证** —— 定向 `npx vitest run` **7 文件 / 68 例全绿**（`RaceView.tuneEntry` / `RaceView.interruptedTune` / `JudgePanel.preJudge` / `RaceView.auditCard` / `RoleTuneDialog` / `RaceLane` / `test/i18nParity`）；**可失败性自检**：临时摘掉组件内 `<SlidersHorizontal />` 后新图标用例按预期报红（2 failed | 13 passed），恢复后全绿；改动文件 `npx oxlint` 0 warning / 0 error；`typecheck:web`（`tsc` / `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 全通过，后续 `arch-budget-guard` 因并发会话改动的 `AntigravityAdapter.ts` / `SessionManager.ts` 报错退出，**非本对话改动**）、`typecheck:mobile` / `typecheck:tests` 通过，`agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` 通过；`typecheck:node` 仅剩并发会话在途的 `src/main/ipc.ts` 1 错。按契约 417 **未跑全量**。**待用户实测**：桌面端赛马页执行者泳道头、独立审计卡头、执行/修复工具行、裁判台底栏与打断/报错横幅上的「调整角色」应**全部显示同一枚滑杆图标**，不再出现齿轮符 `⚙`，且执行/修复工具行的「调整角色」与右侧「↗ 打开执行会话」文字基线对齐、图标垂直居中。
+
+**行为口诀**：**「调整角色一枚滑杆走天下，齿轮符从文案里清干净」**。
+
+## 赛马状态行条双端可手动隐藏 · 变更即复活（2026-11-15 追加，契约 567）
+
+**用户诉求**：赛马状态行条（桌面输入框上方 / 手机端输入卡上方）常驻遮挡输入区，用户要求「**赛马 rail 也要支持隐藏，反正可以从加号菜单进入**」。
+
+**判据：功能设计遗漏补齐** —— 其它同族行条（待办 / 变更 / 工作流 / 后台任务 / 塔 / 影子 Git / 上下文超窗）早已接入「手动关闭 + 状态真变化后自动复活」的隐藏记忆，唯独**赛马状态行条从无关闭入口**：桌面 `RaceStatusPill` 的 `RailHeaderRow` 没传 `dismiss`（`DESKTOP_RAIL_ALIGNMENT` 里该项 `dismissible: false`），手机端 `MobileRaceStatusPill` 未接 `SwipeRail`（同行条家族里只有它没有左滑隐藏）。属「同一交互族只规划了其中一条入口」的设计遗漏，非实现 bug。
+
+**落地**：
+
+- **① 共享隐藏签名单一真源（`src/shared/dismissedRails.ts`）** —— 新增 `commitDismissSignature`（更新单条「按会话 id 键控的隐藏签名」并按需落盘；`omitEmpty` 为真时空串**删键**而非落 `""`）；签名本体复用既有 `@shared/raceNotice` 的 `raceNoticeSignature` / `resolveVisibleRaceNotice`（阶段 + 状态 + `updatedAt` 三元组），**赛马换代 / 阶段推进 / 报错变化 / 新进展 ⇒ 签名变化 ⇒ 行条自动复活**，隐藏不是永久静音。
+- **② 桌面端（`src/renderer/src/components/race/RaceStatusPill.tsx` + 独立小模块 `src/renderer/src/store/raceRailDismiss.ts`）** —— 新增 `useComposerRaceRail(sessionId)` 单一真源 Hook：返回 `{ race, signature }` 或 `null`（含隐藏记忆判定，错误档以实时 `errors[race.id]` 为准而非重启可能残留的 `race.error`）；`Composer.TopRails` 的槽位空壳守卫与行条渲染**同源消费该 Hook**（隐藏后不再残留空壳边框）；`RailHeaderRow` 接入 `dismiss`（提示语 `raceRailDismissHint`），点击收起展开区并落库签名。隐藏记忆落在**独立小模块** `raceRailDismiss.ts`（`useRaceRailDismissed` + `persistRaceRailDismissed`，键 `cs.raceRailDismissed`，空串 = 撤销删键）—— **刻意不塞进 `chatStore.ts`**：该文件已逼近架构体量棘轮上限（`arch-budget-guard`），且本状态与其余职责无关；独立成模块后本次改动对 `chatStore` **零字节增量**。
+- **③ 手机端（`mobile/src/components/RaceStatusPill.tsx` + 独立小模块 `mobile/src/store/raceRailDismiss.ts`）** —— 新增 `resolveVisibleMobileRace` / `useVisibleMobileRace`（同一签名判定）；行条本体包进 `SwipeRail`（左滑露出「隐藏」胶囊 / 贯穿长滑直接隐藏），落库前**复核签名**：离场动画窗口（210ms）内赛马有进展则**不落库、不弹「已隐藏」Toast**（不谎报），签名未变才落库；Toast 带「撤销」按钮，撤销即删键、行条立刻回来；`SessionPage` 的 `railSlots` 空壳守卫与分割线改用 `useVisibleMobileRace`（隐藏后行条与多余分割线一并退场）；隐藏记忆同样落在独立小模块（对 `remoteStore` **零字节增量**）。
+- **④ 移动端 Toast 版式收口（`mobile/src/App.tsx`）** —— 用户实测反馈「**这个撤销按钮不应该换行，同时要注意和左侧内容的对齐**」：长文案（如「赛马条已隐藏，有新进展时会自动出现，也可从 + 菜单进入」）与「撤销」按钮同屏时，原 `rounded-full` 药丸把按钮挤成两行竖排（「撤 / 销」）。收口：Toast 卡片改 `rounded-[20px]` + `py-2 pl-4 pr-2/pr-4`（有/无按钮两态对称留白），文案列 `min-w-0 text-left` 吸收折行，撤销按钮 `inline-flex h-6 shrink-0 items-center justify-center whitespace-nowrap` —— **绝不换行、绝不压缩**，并与左侧文案 `items-center` 垂直居中对齐。
+- **⑤ 关键文件**：`src/shared/dismissedRails.ts`、`src/renderer/src/store/raceRailDismiss.ts`、`src/renderer/src/components/race/RaceStatusPill.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/i18n/domains/race.ts`、`mobile/src/store/raceRailDismiss.ts`、`mobile/src/components/RaceStatusPill.tsx`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/App.tsx`、`mobile/src/i18n/{types,zh,en}.ts`、`docs/agents/ui.md`（契约 567）。
+- **⑥ 验证** —— 定向 `npx vitest run` **16 文件 / 149 例全绿**（新增 `src/shared/dismissedRails.test.ts` 10 例、桌面 `src/renderer/src/components/race/RaceStatusPill.render.test.tsx` 14 例含「隐藏后 TopRails 彻底消失（无空壳边框）」与「隐藏后同快照保持隐藏 / 阶段推进 / errors 到来 / 新赛马开跑时自动重现」、手机 `mobile/src/components/RaceStatusPill.render.test.tsx` 12 例含「进行中左滑可隐藏 / Toast 撤销复活 / 210ms 窗口内不落库」三例、手机 `mobile/src/components/RaceStatusPill.test.ts` 18 例含 `resolveVisibleMobileRace` 隐藏与复活断言、`mobile/src/App.toast.test.tsx` 2 例 Toast 版式用例；另含 `SwipeRail.test.tsx` 8 / `SessionPage.sessionRefine.test.tsx` 4 / `HomePage.raceStrip.test.tsx` 5 / `WorkflowRailPill.test.tsx` 13 / `WorkflowRail.test.tsx` 8 / `PlanWidget.rail.test.tsx` 3 / `Composer.barAdaptive.test.tsx` 4 / `RailAlignment.test.tsx` 13 / `rails.conformance.test.ts` 19 / `i18nParity.test.ts` 6 / `raceNotice.test.ts` 10 等同族回归）；`oxlint` 对恢复的 2 个文件（`SessionPage.tsx` / `RaceStatusPill.test.ts`）0 warning / 0 error；`hooks-guard` / `ui-guard` / `check-reuse` / `airspace-guard` 全通过；`arch-budget-guard` 对 `SessionPage.tsx`（358277B < 基线 358292B）及 `chatStore` / `remoteStore` **零新增越界**（剩余 6 条违例属工作区并发会话在途改动）；`typecheck:mobile` 与 `agents-md check` / `contract-verify` 失败项均属并发会话在途文件/契约，契约 567 与本改动文件零错误；按契约 417 **未跑全量**。**待用户实测**：桌面端悬停赛马条点右侧隐藏钮 → 行条消失且不留空壳边框；手机端左滑赛马条点「隐藏」→ Toast 弹「赛马条已隐藏，有新进展时会自动出现，也可从 + 菜单进入」，「撤销」**单行不折行**且与左侧文案垂直居中；隐藏期间仍能从桌面工具栏 / 手机 `+` 菜单进入赛马；赛马推进后行条自动重现。
+
+**行为口诀**：**「行条能藏不挡输入，签名一变就回来；撤销单行不折行，加号菜单照样进」**。
+
+
+## 赛马执行页「调整角色」与「打开执行会话」水平对齐（2026-11-15 追加，契约 573）
+
+**用户诉求**：用户附桌面端截图报「**这里调整选手和右边文字没有水平对齐**」，箭头指向执行者泳道底栏右侧的「↗ 打开执行会话 —— 右侧「变更」面板可逐文件查看 diff / 拒绝回退」。
+
+**判据：纯代码 bug（实现与既定行内混排对齐规范不符），非功能设计遗漏** —— 同一行内两段文字的基线对齐早已有既定规范（契约 390「行内等宽与无衬线混排必须基线对齐」与 `docs/agents/ui.md`「行内混排对齐规范」），本处是实现未遵守：`BuilderSection` 执行/修复环节那条横向行容器用 `items-center`（只对齐行盒、不统一基线），而链接自身还挂死了 `self-start`（把该节点顶到行首高度）。两者叠加使右侧文字整体上飘。
+
+**根因与实测**：Electron 离屏逐像素实测（真实编译样式 `out/renderer/assets/index-Be4hWyXj.css` + `Noto Sans SC`）：左侧「调整角色」按钮 `text-[11.5px]`、右侧链接 `text-[12px]`，两者 ascent/descent 比例不同 —— 修复前两段文字墨迹质心差 **Δ = -4.18px**（中位差 -4px），与用户截图观感一致；摘掉 `self-start` 并把容器改 `items-baseline` 后 **Δ = -0.18px**（残差 < 0.2px）。
+
+**落地**：
+
+- **① 横向行容器改基线对齐（`src/renderer/src/components/race/RaceView.tsx` 的 `BuilderSection`）** —— 执行/修复环节那条 `flex shrink-0 flex-wrap items-center gap-2` 改为 `items-baseline`；两段文字字号不同（11.5px / 12px）时只有基线对齐能让墨迹落同一条线。
+- **② 链接摘掉 `self-start`（同一文件）** —— `self-start` 只对「独立成行的 flex-col 直系子项」有意义（完成页里独占一行的链接按钮靠它防横向铺满整宽）；进入横向行容器必须摘掉。链接类名改为 `max-w-full shrink-0 text-left text-[12px] text-accent transition hover:underline` 并**条件挂** `self-start`（仅完成页分支），另补 `max-w-full` / `text-left` 防窄屏折行后居中。
+- **③ 完成页分支零回归** —— `done` 阶段链接仍独立成行并保留 `self-start`，视觉与行为不变。
+- **④ 回归锚点（`RaceView.tuneEntry.test.tsx`）** —— 新增「『调整角色』与『打开执行会话』水平对齐」用例组：`building` / `repairing` 两态断言两者同处一个行容器、容器含 `items-baseline`、链接不含 `self-start`；`done` 态断言链接保留 `self-start`。**可失败性自检**：临时回退 `RaceView.tsx` 后该用例按预期报红（1 failed | 14 passed），恢复后全绿。
+- **⑤ 研发规范沉淀** —— `docs/agents/ui.md` 新增契约 573「同行混排文字必须走基线对齐、严禁 `self-start` 顶格上飘契约」，并在 `scripts/contract-verify.json` 登记可执行绑定（`verify` = `RaceView.tuneEntry.test.tsx`，`owner` = `RaceView.tsx`）；`node scripts/agents-md.mjs sync` 已重生成 `docs/agents/INDEX.md`。
+- **⑥ 避坑模式登记** —— `docs/bug-patterns/index.md` 新增 `BP-UI-015`「flex 行内文字挂 `self-start` 顶格上飘，与同行按钮基线错位约 4px」（次数 2：2026-10-24 移动端等待卡同根因 + 本次）。
+- **⑦ 关键文件**：`src/renderer/src/components/race/RaceView.tsx`、`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`、`docs/agents/ui.md`（契约 573）、`docs/bug-patterns/index.md`（BP-UI-015）。
+- **⑧ 验证** —— 定向 `npx vitest run src/renderer/src/components/race/` **16 文件 / 169 例全绿**；`npx tsc --noEmit -p tsconfig.web.json` 零错误；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 全通过，改动文件 `oxlint` 0 违规；`agents-md sync` + `agents-md check` + `contract-verify` 通过（契约 573 已绑定）。`arch-budget-guard` 报的 10 条越界全部属并发会话在途改动（`remoteStore.ts` / `settings.ts` / `SessionManager.ts` / `rpcHandler.ts` / `chatStore.ts` / `types.ts`），本对话改动文件不在其列。按契约 417 **未跑全量**。
+
+**待用户实测**：桌面端赛马执行/修复环节，底栏左侧「调整角色」与右侧「↗ 打开执行会话…」应落在同一水平线上；完成页的链接仍独立左对齐、不铺满整宽。
+
+**行为口诀**：**「同行两段字，基线才是线；`self-start` 只留给独行，混排顶格必上飘」**。
+
+## 赛马角色/阶段用时双端可见 —— 角色级耗时投影 + 跨端单调外推 + 首回合统计行补齐（2026-11-15 追加）
+
+**用户诉求**：用户实拍手机端赛马页两张截图报「**赛马执行者看不到进行了多久**」—— 第一张执行环节进行中，执行者卡片右上角只写「进行中」、左下角只写「进行中 →」，底部「赛马统计」虽有 `执行 1h 42m`，但**角色级用时全链路缺失**；第二张点开「执行过程」抽屉，头部仍只有「进行中」而无任何时长。同时追问「**其他环节有这个问题吗**」。
+
+**判据：功能设计遗漏补齐（非纯代码 bug）** —— 逐条排查后确认是**同一处设计缺口在七个环节的连片盲区**：
+
+- **协议层从未投影角色时长** —— `RemoteRaceRoleView` 只有 `status` / `activity` / `finished` / `active` / `failed` / token / 费用，**无任何计时字段**；主进程 `raceProjection.roleView` 也没取任何计时（`SessionManager.turnElapsedFor` 这套现成的回合计时台账从未被赛马投影消费）。
+- **视图层从未留时长槽位** —— 手机端 `RacePage` 角色卡只有状态文字、`RaceLaneSheet` 抽屉头只有状态文字；桌面端虽有 `RaceLane` 的 `· {fmtElapsed(now - turnStart)}`，但 `turnStart` 来自 `scopedMessages` 首条消息时间，**首包返回前是空窗**，且回合停下/冲线后直接消失（回看无记录）。
+- **阶段统计首回合整行消失** —— 双端 `RaceStatsCard` 都只遍历 `stats[stage]` **已落账**的行，`stats[stage]` 为 `undefined` 时（首回合尚无 `turn_end` / `settleStage`）**当前阶段整行不渲染**；桌面端统计卡更只在 `stage === 'done'` 才挂载。
+- **初审等待卡无时长** —— 桌面 `JudgePanel` 的「AI 初审评审中…」卡片是纯 `BrandHero` + 文案，无任何计时。
+- **修复回环单轮耗时未展示** —— `RaceRepairRound` 已落盘 `startedAt` / `endedAt`，但双端均未渲染。
+
+即：**阶段累计用时（契约 273 的「只算 AI 跑的时间」）早已规划并实现，但「单个角色这一棒跑了多久」与「环节进行中的实时用时」两个维度从未规划**，属设计遗漏。
+
+**落地**：
+
+- **① 共享层（`src/shared/race.ts`）** —— `RaceStageStats` 增 `roleDurations?: Partial<Record<RaceRole, number>>`（本阶段内各角色**已落账**的累计 AI 运行时长，旧持久化数据缺省为 0）；新增 `roleStageAccumulatedMs(stats, stage, role)` 与 **`resolveRaceStats(race, currentStageElapsedMs)`（双端统计卡单一真源）** —— 返回 `{ rows, total, liveStage }`，每行带 `settled` 标记与 `durationMs`；当前工作阶段已起表（`stageAt != null` 或 `currentStageElapsedMs > 0`）但**尚无正式落账**时，**合成一条 `settled: false` 的实时占位行**，使首回合阶段行不再整行消失。
+- **② 主进程角色级计时（`src/main/race/raceStatsTracker.ts` + `RaceOrchestrator.ts`）** —— tracker 增 `roleWindows`（角色级运行时窗，独立于阶段墙钟并集）与 `openRoleTurn(g, sessionId)`：开窗时按 `g.sessions` 反查角色与阶段，回合收尾/中止时把该角色本次运行的时长累加进 `g.stats[stage].roleDurations[role]`（**阶段并集 `durationMs` 不重复计**）；`resetAll` / `beginStage` / `settleStage` 三处联动清理与结算。编排器 `runTurn` 在既有 `openTurnWindow(g)` 旁并列开 `openRoleTurnWindow(g, sessionId)`，两者成对闭合。
+- **③ 跨端投影（`src/main/remote/raceProjection.ts` + `src/shared/remote.ts`）** —— `RemoteRaceRoleView` 增 `turnElapsedMs` / `turnClockId`（主进程 `TurnClock` 采样的**在飞回合**已流逝毫秒 + 回合身份键，配对下发）与 `stageRoleDurationMs`（该角色在本阶段的**累计**用时 = 已落账 + 在飞）；`RemoteRaceGroup` 增 `stageElapsedMs` / `stageClockId`（当前阶段累计总用时 + 阶段时钟身份键）。**严格只下发已流逝毫秒，绝不下发起点时间戳**（契约 347：跨端禁止裸减对方时钟）。
+- **④ 跨端单调外推（`src/shared/monotonicClock.ts` + `mobile/src/hooks/useMonotonicElapsed.ts`）** —— 新增共享单调时钟：`stepMonotonicClock` 保证「同一 `clockId` 只前进不后退」（乱序迟到的更小样本整帧忽略）、「`clockId` 变化立即重锚」、「停表不叠加本地增量并按已展示高水位冻结防回跳」；移动端 Hook 只在 `ticking` 为真时启 1s 定时器（停表零开销），老桌面端 / 单测夹具缺省 `elapsedMs` 时回落 `fallbackBaseMs + (now - fallbackSinceMs)`。
+- **⑤ 双端 UI** —— 手机端：新增 `RaceRoleElapsed` 组件（角色卡与抽屉头共用），`RacePage` 规划选手卡 / 裁决实施角色卡右端与 `RaceLaneSheet` 抽屉头副标题行接入；`RaceStatsCard` 与 `RaceStatusPill` 改走 `useMonotonicElapsed` + `resolveRaceStats`（首回合占位行的 token / 费用列显示 `—` 而非 `0`，与已结算值区分）。桌面端：新增 `StageElapsed.tsx`（`useRaceNow` / `StageElapsed` / `SpanElapsed`），`RaceStatsCard` 改走 `resolveRaceStats`；`RaceLane` 的走针**优先取 `chatStore.ui[sessionId].turnStartedAt`**（空闲→忙碌跳变即盖章，消除首包前空窗），缺失时才回落消息组起点；`JudgePanel` 初审等待卡补 `<SpanElapsed>`；`RacePitWall` 阶段耗时改「已落账累计 + 在飞增量」（暂停态保留累计值，不闪 0）；`RaceView` 审计卡 / `BuilderSection`（执行与修复环节）统一挂 `<StageElapsed>`，`RepairRoundView` 逐轮补 `<SpanElapsed>`。
+- **⑥ 关键文件**：`src/shared/race.ts`、`src/shared/race.test.ts`、`src/shared/remote.ts`、`src/shared/monotonicClock.ts`、`src/main/race/raceStatsTracker.ts`、`src/main/race/RaceOrchestrator.ts`、`src/main/remote/raceProjection.ts`、`mobile/src/hooks/useMonotonicElapsed.ts`、`mobile/src/components/RaceRoleElapsed.tsx`、`mobile/src/components/RaceStatsCard.tsx`、`mobile/src/components/RaceStatusPill.tsx`、`mobile/src/components/RaceLaneSheet.tsx`、`mobile/src/pages/RacePage.tsx`、`src/renderer/src/components/race/StageElapsed.tsx`、`src/renderer/src/components/race/RaceStatsCard.tsx`、`src/renderer/src/components/race/RaceLane.tsx`、`src/renderer/src/components/race/JudgePanel.tsx`、`src/renderer/src/components/race/RacePitWall.tsx`、`src/renderer/src/components/race/RaceView.tsx`。
+- **⑦ 验证** —— 定向 `npx vitest run` **52 文件 / 576 例全绿**（新增 `src/shared/monotonicClock.test.ts`、`mobile/src/hooks/useMonotonicElapsed.test.tsx`、`mobile/src/components/RaceElapsed.test.tsx`、`src/renderer/src/components/race/RaceStatsCard.firstTurn.test.tsx` 四组回归锚点；另含 `src/shared/race.test.ts`、`src/main/race/` 全量、`src/main/remote/raceProjection.test.ts`、双端 `RaceStatusPill` / `RaceLaneSheet` / `RacePage`、桌面 `race/` 全部组件）；`npm run typecheck:mobile` 通过；改动文件 `npx oxlint` 0 warning / 0 error；`hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `contract-verify` / `notes-guard` / `check-deps` / `check-engine-literals` / `verify:artifacts` 全部通过（新增越界 0）。`typecheck:node` 与 `typecheck:web` / `typecheck:tests` 各自仅剩**并发会话在途**的 `src/main/engine/qoder/QoderAdapter.ts`（`TS2339`）与 `src/renderer/src/store/chatStore.ts`（`TS2304`）报错，本对话改动文件 **0 错误**。按契约 417 **未跑全量**。**待用户实测**：手机端赛马页各角色卡右端与「执行过程」抽屉头部应显示实时走针用时（执行者首回合未结束时亦可见），底部统计表在首回合即出现当前阶段行（token / 费用显示 `—`）；桌面端泳道头计时在首包返回前即起步，初审等待卡与修复轮次行显示各自耗时。
+
+**行为口诀**：**「角色这一棒跑多久，阶段这一关跑多久，双端一处真源；只发毫秒不发明戳，乱序迟帧永不倒退；首回合先亮行，再补数不填零」**。
+
 > [← 返回总览](../index.md)

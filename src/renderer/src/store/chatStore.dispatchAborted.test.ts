@@ -13,11 +13,19 @@
 //  2. `undoToMessage` 报「未找到该提问」→ 就地移除该气泡（主进程已权威否定），
 //     不再只靠重水合（`mergeHydratedMessages` 会保留 `turnId:-1`，救不回来）。
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineEventEnvelope, SessionMeta, UnifiedMessage } from '@shared/types';
 
-import { useChatStore, applySessionDispatchAborted } from './chatStore';
+import { SessionManager } from '../../../main/engine/SessionManager';
+import { useChatStore, applyEnvelope, applySessionDispatchAborted } from './chatStore';
+
+const mainState = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => mainState.dir } }));
 
 const SID = 's-abort';
 
@@ -81,6 +89,7 @@ function seed(messages: UnifiedMessage[]): void {
         hydrated: true,
       },
     },
+    pendingMessages: {},
     queues: {},
     turnRetry: {},
     undoing: {},
@@ -143,6 +152,140 @@ describe('投递期中止（session.dispatchAborted）', () => {
     abort('s-other', 'ghost', 'user');
 
     expect(useChatStore.getState().ui['s-other']).toBeUndefined();
+  });
+
+  it('pending 中的未送达气泡被撤下并恢复草稿', () => {
+    seed([userMsg('u1', 1)]);
+    useChatStore.setState({ pendingMessages: { [SID]: [userMsg('ghost', -1, '待恢复正文')] } } as never);
+
+    abort(SID, 'ghost', 'user');
+
+    expect(useChatStore.getState().pendingMessages[SID]).toEqual([]);
+    expect(useChatStore.getState().composerDrafts[SID]?.text).toBe('待恢复正文');
+  });
+
+  it('冷启动发送先写独立 pending，user.echo 到达后移除', async () => {
+    seed([]);
+    let resolvePrompt!: (value: { delivered: boolean }) => void;
+    (window.cyberslots as unknown as Record<string, unknown>).sessionPrompt = vi.fn(
+      () => new Promise<{ delivered: boolean }>((resolve) => {
+        resolvePrompt = resolve;
+      }),
+    );
+
+    const dispatch = useChatStore.getState().sendPromptTo(SID, '冷启动提问');
+    expect(view()).toEqual([]);
+    expect(useChatStore.getState().pendingMessages[SID]?.map((m) => (m.kind === 'user' ? m.text : ''))).toEqual(['冷启动提问']);
+    resolvePrompt({ delivered: true });
+    await dispatch;
+
+    applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: SID,
+      event: { type: 'user.echo', turnId: -1, text: '冷启动提问', messageId: useChatStore.getState().pendingMessages[SID]![0]!.id },
+      ts: Date.now(),
+    });
+    expect(useChatStore.getState().pendingMessages[SID]).toEqual([]);
+  });
+
+  it('ops 缺锚不尾插，防抖强水合对齐主进程', async () => {
+    const a = textMsg('a', 1);
+    const b = textMsg('b', 1);
+    persisted = [a, b];
+    seed([a]);
+
+    applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: SID,
+      event: { type: 'tool.upsert', turnId: 1, toolCallId: 'tool-b', status: 'completed' },
+      ops: [{ op: 'put', id: 'b', afterId: 'missing-anchor', msg: b }],
+      ts: Date.now(),
+    });
+    expect(view().map((m) => m.id)).toEqual(['a']);
+    await vi.waitFor(() => expect(view().map((m) => m.id)).toEqual(['a', 'b']));
+  });
+});
+
+describe('SessionManager 真实广播与 pending 收敛', () => {
+  async function withManager(run: (sm: SessionManager) => Promise<void>): Promise<void> {
+    mainState.dir = mkdtempSync(join(tmpdir(), 'sm-ui-echo-'));
+    const sm = new SessionManager(
+      { get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }) } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+    try {
+      await run(sm);
+    } finally {
+      await sm.disposeAll().catch(() => undefined);
+      rmSync(mainState.dir, { recursive: true, force: true });
+    }
+  }
+
+  function wirePrompt(sm: SessionManager): void {
+    const fire = (event: EngineEventEnvelope['event']): void => {
+      (sm as unknown as { onEngineEvent: (sessionId: string, event: EngineEventEnvelope['event']) => void }).onEngineEvent(SID, event);
+    };
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta; adapter?: unknown }> }).sessions.set(SID, {
+      meta: meta(),
+      adapter: {
+        prompt: async () => {
+          fire({ type: 'turn.started', turnId: 1 });
+          fire({ type: 'text.delta', turnId: 1, text: '回答' });
+          fire({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+        },
+        cancel: async () => undefined,
+        dispose: async () => undefined,
+      },
+    });
+    (sm as unknown as {
+      attach: (target: { isDestroyed: () => boolean; send: (channel: string, batch: EngineEventEnvelope[]) => void }) => void;
+    }).attach({
+      isDestroyed: () => false,
+      send: (_channel, batch) => {
+        for (const envelope of batch) applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, envelope);
+      },
+    });
+  }
+
+  it('冷启动：echo 先产生末尾 put，pending 移除后消息仍在，turn.started 不头插', async () => {
+    seed([]);
+    useChatStore.setState({ pendingMessages: { [SID]: [userMsg('u-cold', -1, '冷启动提问')] } } as never);
+    await withManager(async (sm) => {
+      wirePrompt(sm);
+      await sm.prompt(SID, '冷启动提问', undefined, undefined, 'u-cold', 'user', undefined, 'dispatch');
+      await vi.waitFor(() => expect(view()).toHaveLength(3));
+    });
+
+    expect(view().map((message) => [message.kind, message.id])).toEqual([
+      ['user', 'u-cold'],
+      ['text', view()[1]!.id],
+      ['turn_end', view()[2]!.id],
+    ]);
+    expect(view()[0]).toMatchObject({ turnId: 1 });
+    expect(useChatStore.getState().pendingMessages[SID]).toEqual([]);
+  });
+
+  it('普通/远程同源及分支 seed：新消息留在历史之后而非索引 0', async () => {
+    seed([userMsg('u-old', 1), textMsg('a-old', 1)]);
+    useChatStore.setState({ pendingMessages: { [SID]: [userMsg('u-new', -1, '继续')] } } as never);
+    await withManager(async (sm) => {
+      const store = (sm as unknown as { messageStore: { append: (id: string, message: UnifiedMessage) => void } }).messageStore;
+      store.append(SID, userMsg('u-old', 1));
+      store.append(SID, textMsg('a-old', 1));
+      (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesGet = vi.fn(async () => sm.getMessages(SID));
+      wirePrompt(sm);
+      await sm.prompt(SID, '继续', undefined, undefined, 'u-new', 'user', undefined, 'dispatch');
+      await vi.waitFor(() => expect(view()).toHaveLength(5));
+    });
+
+    expect(view().slice(0, 2).map((message) => message.id)).toEqual(['u-old', 'a-old']);
+    expect(view()[2]).toMatchObject({ id: 'u-new', turnId: 1 });
+    expect(view().slice(2).map((message) => message.kind)).toEqual(['user', 'text', 'turn_end']);
+    expect(view().slice(2)[0]).toMatchObject({ id: 'u-new' });
+    expect(useChatStore.getState().pendingMessages[SID]).toEqual([]);
   });
 });
 

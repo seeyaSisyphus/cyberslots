@@ -31,8 +31,8 @@ describe('RemoteShadowRefusal 与 ShadowRefusal 的 reason 集合必须相等', 
 
   it('★ 逐成员确认（列出当前全部 reason，新增时本清单会编译失败提醒更新）', () => {
     // 用 satisfies 穷举：桌面侧新增成员后，下面这个数组会因缺项而报错。
-    const all: Array<ShadowRefusal['reason']> = ['drive-root', 'too-large', 'repo-too-large', 'scan-timeout'];
+    const all: Array<ShadowRefusal['reason']> = ['drive-root', 'too-large', 'repo-too-large', 'scan-timeout', 'snapshot-failed'];
     const remote: Array<RemoteShadowRefusal['reason']> = all;
-    expect(remote).toHaveLength(4);
+    expect(remote).toHaveLength(5);
   });
 });

@@ -32,6 +32,7 @@ import { PiAdapter } from '../../src/main/engine/pi/PiAdapter';
 import { QoderAdapter } from '../../src/main/engine/qoder/QoderAdapter';
 import { FakeQoderChannel } from '../../src/main/engine/qoder/fixtures/fakeChannel';
 import { FakePiChannel } from '../../src/main/engine/pi/fixtures/fakeChannel';
+import type { EngineAdapter } from '../../src/main/engine/EngineAdapter';
 import type { EngineEvent } from '@shared/types';
 
 type Json = Record<string, unknown>;
@@ -1988,20 +1989,16 @@ describe('锚点 · antigravity（ACP）', () => {
     return h;
   };
 
-  it('antigravity.steer：在途 session/prompt 接管同一回合（返回 true）', async () => {
+  it('antigravity.steer 负锚点：无 steer 实现，忙碌时不并发第二个 session/prompt', async () => {
     const h = agy({
-      promptHandler: `
-        if (promptCount === 1) continue;
-        result(message.id - 1, { stopReason: 'end_turn' });
-        result(message.id, { stopReason: 'end_turn' });
-      `,
+      promptHandler: `setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 25);`,
     });
     await h.adapter.start();
     const turn = h.adapter.prompt('write a long answer');
     await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
-    await expect(h.adapter.steer('take over this turn')).resolves.toBe(true);
+    expect((h.adapter as EngineAdapter).steer).toBeUndefined();
     await turn;
-    expect(h.requests().filter((message) => message.method === 'session/prompt')).toHaveLength(2);
+    expect(h.requests().filter((message) => message.method === 'session/prompt')).toHaveLength(1);
     expect(of(h.events, 'turn.ended')).toHaveLength(1);
   });
 
@@ -2178,21 +2175,12 @@ describe('锚点 · antigravity（ACP）', () => {
     });
   });
 
-  it('antigravity 负锚点：不产 steer.confirmed（无独立确认帧）', async () => {
-    const h = agy({
-      promptHandler: `
-        if (promptCount === 1) continue;
-        result(message.id - 1, { stopReason: 'end_turn' });
-        result(message.id, { stopReason: 'end_turn' });
-      `,
-    });
+  it('antigravity 负锚点：无 steer 实现，也不产确认或撤回帧', async () => {
+    const h = agy({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
     await h.adapter.start();
-    // 诚实降级：不设置 steerConfirmable → SessionManager 在 steer 受理后立即回显。
+    expect((h.adapter as EngineAdapter).steer).toBeUndefined();
     expect((h.adapter as unknown as { steerConfirmable?: boolean }).steerConfirmable).toBeUndefined();
-    const turn = h.adapter.prompt('hi');
-    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
-    expect(await h.adapter.steer('change direction')).toBe(true);
-    await turn;
+    await h.adapter.prompt('hi');
     expect(of(h.events, 'steer.confirmed')).toEqual([]);
     expect(of(h.events, 'steer.cancelled')).toEqual([]);
   });

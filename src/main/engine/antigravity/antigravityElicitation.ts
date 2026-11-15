@@ -8,6 +8,8 @@ import { isRecord, str } from './antigravityProtocol';
 
 export interface ElicitationField {
   key: string;
+  /** 伴生自由文本键（如 agy `ask_question` 为选项题配的 `q{n}_other`），与主卡合并作答。 */
+  otherKey?: string;
   title: string;
   description?: string;
   options: PermissionOptionView[];
@@ -22,16 +24,30 @@ export interface ElicitationForm {
   fields: ElicitationField[];
 }
 
+function appendEnumStrings(out: PermissionOptionView[], values: unknown): void {
+  if (!Array.isArray(values)) return;
+  for (const value of values) {
+    if (typeof value === 'string') out.push({ optionId: value, name: value, kind: 'allow_once' });
+  }
+}
+
+function appendConstOptions(out: PermissionOptionView[], options: unknown): void {
+  if (!Array.isArray(options)) return;
+  for (const option of options) {
+    if (!isRecord(option) || typeof option.const !== 'string') continue;
+    out.push({ optionId: option.const, name: str(option.title) ?? option.const, kind: 'allow_once' });
+  }
+}
+
 function enumOptions(schema: ElicitationPropertySchema): PermissionOptionView[] {
   const out: PermissionOptionView[] = [];
-  if ('enum' in schema && Array.isArray(schema.enum)) {
-    for (const value of schema.enum) out.push({ optionId: value, name: value, kind: 'allow_once' });
-  }
-  if ('oneOf' in schema && Array.isArray(schema.oneOf)) {
-    for (const option of schema.oneOf) {
-      if (!isRecord(option) || typeof option.const !== 'string') continue;
-      out.push({ optionId: option.const, name: str(option.title) ?? option.const, kind: 'allow_once' });
-    }
+  if ('enum' in schema) appendEnumStrings(out, schema.enum);
+  if ('oneOf' in schema) appendConstOptions(out, schema.oneOf);
+  if (schema.type === 'array' && 'items' in schema && isRecord(schema.items)) {
+    const items = schema.items;
+    if ('enum' in items) appendEnumStrings(out, items.enum);
+    if ('anyOf' in items) appendConstOptions(out, items.anyOf);
+    if ('oneOf' in items) appendConstOptions(out, items.oneOf);
   }
   if (schema.type === 'boolean') {
     out.push(
@@ -42,20 +58,55 @@ function enumOptions(schema: ElicitationPropertySchema): PermissionOptionView[] 
   return out;
 }
 
+/** 识别 agy `ask_question` 等协议为选项题配对下发的可选 `*_other` 自由文本伴生字段。 */
+function isCompanionOtherProperty(
+  baseKey: string,
+  baseProperty: ElicitationPropertySchema,
+  baseOptionsCount: number,
+  otherRaw: unknown,
+  otherRequired: boolean,
+): boolean {
+  if (baseKey.endsWith('_other') || otherRequired) return false;
+  if (baseOptionsCount === 0 && baseProperty.type !== 'array') return false;
+  if (!isRecord(otherRaw) || otherRaw.type !== 'string') return false;
+  if ('enum' in otherRaw || 'oneOf' in otherRaw || 'items' in otherRaw) return false;
+  const title = str(otherRaw.title);
+  const desc = str(otherRaw.description);
+  if (title === 'Other' || desc?.startsWith('Optional free-form answer to:') === true) return true;
+  // 回放脱敏夹具将 title 统一改写为 `<text:length=N>`，按 `q{n}` + `q{n}_other` 协议配对兜底识别。
+  return /^q\d+$/.test(baseKey) && (title === undefined || /^<text:length=\d+>$/.test(title));
+}
+
 export function parseElicitationForm(request: CreateElicitationRequest): ElicitationForm | undefined {
   if (request.mode !== 'form' || !isRecord(request.requestedSchema)) return undefined;
   const schema = request.requestedSchema;
   const properties = isRecord(schema.properties) ? schema.properties : {};
-  const fields: ElicitationField[] = [];
+  const required = new Set(
+    Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : [],
+  );
+  const otherByPrimary = new Map<string, string>();
+  const foldedOthers = new Set<string>();
   for (const [key, raw] of Object.entries(properties)) {
     if (!isRecord(raw)) continue;
+    const property = raw as ElicitationPropertySchema;
+    const otherKey = `${key}_other`;
+    if (isCompanionOtherProperty(key, property, enumOptions(property).length, properties[otherKey], required.has(otherKey))) {
+      otherByPrimary.set(key, otherKey);
+      foldedOthers.add(otherKey);
+    }
+  }
+  const fields: ElicitationField[] = [];
+  for (const [key, raw] of Object.entries(properties)) {
+    if (foldedOthers.has(key) || !isRecord(raw)) continue;
     const property = raw as ElicitationPropertySchema;
     const title = str(property.title) ?? key;
     const description = str(property.description);
     const options = enumOptions(property);
     const prefill = 'default' in property && property.default != null ? String(property.default) : undefined;
+    const otherKey = otherByPrimary.get(key);
     fields.push({
       key,
+      ...(otherKey ? { otherKey } : {}),
       title,
       ...(description ? { description } : {}),
       options,

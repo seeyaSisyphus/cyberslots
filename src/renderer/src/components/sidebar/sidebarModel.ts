@@ -16,10 +16,21 @@
 
 import { GROUP_VISIBLE_DEFAULT } from '@shared/groupExpand';
 import {
+  arrangeSessionTree,
+  computeTreeRailLines,
+  RAIL_BASE_X,
+  RAIL_LEAD_W,
+  RAIL_LINE_COLOR,
+  RAIL_STEP,
+  type RailLine,
+} from '@shared/sessionTree';
+import {
   bubbleFamilyRanks,
   computeFamilyTimestamps,
   effectiveSessionRank,
   SESSION_STATUS_RANK,
+  withDerivedFamilyNodes,
+  type DerivedFamilySignal,
 } from '@shared/sessionFamily';
 import { isRaceActive, raceAwaitingDecision, type RaceGroup } from '@shared/race';
 import { baseName } from '@shared/format';
@@ -74,6 +85,8 @@ export interface SidebarSortSignals {
   raceIndex?: ReadonlyMap<string, RaceGroup[]>;
   /** 后台任务运行中会话 id 集（与 useBackgroundRunningIds / bgPending 同源）。 */
   bgRunning?: ReadonlySet<string>;
+  /** 派生/不可见子代理（如 XAgent）向宿主冒泡的排序信号（不改变真实 SessionMeta）。 */
+  derivedFamilySignals?: Readonly<Record<string, DerivedFamilySignal>>;
 }
 
 /** 计算单个会话在「进行中优先」下的有效梯队（数值越小越靠前）。
@@ -149,8 +162,10 @@ export function groupSessions(
 
   // Project 组常驻：会话全部归档（或被筛选器滤空）后项目不消失，空置显示。
   // cwd 集合与排序时间戳都从全量列表推导，谓词与上面的分组规则一致。
-  // 排序时间用家族时间戳（分支活动 = 项目最近使用）。
-  const familyTimes = computeFamilyTimestamps(allSessions);
+  // 排序时间用家族时间戳（分支活动 = 项目最近使用；含 XAgent 等派生信号）。
+  const familyTimes = computeFamilyTimestamps(
+    withDerivedFamilyNodes(allSessions, signals?.derivedFamilySignals, '__xagent__'),
+  );
   const latestByCwd = new Map<string, number>();
   // 「按创建时间」口径：项目不存在显式 createdAt，取组内成员最早创建时间作为
   // 项目诞生时刻（与工作区 workspace.createdAt 同语义：先出现的排前面）。
@@ -268,7 +283,9 @@ export function applyFilter(
   // 仅看待合流：有待合流提交（ahead>0）/未提交改动（dirty）/冲突解决中
   // （merging）的隔离会话；不在汇总表里（探测失败/非隔离）一律视为无待合流。
   if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0 || pending[s.id]!.dirty));
-  const familyTimes = computeFamilyTimestamps(allSessions);
+  const familyTimes = computeFamilyTimestamps(
+    withDerivedFamilyNodes(allSessions, signals?.derivedFamilySignals, '__xagent__'),
+  );
   if (f.sort === 'created') {
     return [...out].sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -299,40 +316,10 @@ export interface ArrangedRow {
 }
 
 export function arrange(sessions: SessionMeta[], allSessions: SessionMeta[]): ArrangedRow[] {
-  const ids = new Set(sessions.map((s) => s.id));
-  const byId = new Map(allSessions.map((s) => [s.id, s]));
-  const byParent = new Map<string, SessionMeta[]>();
-  const roots: SessionMeta[] = [];
-
-  /** Nearest visible ancestor still present in the display set; null = root. */
-  const nearestAncestor = (s: SessionMeta): string | null => {
-    let cur: string | undefined = s.parentId;
-    const seen = new Set<string>();
-    while (cur) {
-      if (seen.has(cur)) return null; // cycle in ancestry -> treat as root
-      seen.add(cur);
-      if (ids.has(cur)) return cur;
-      cur = byId.get(cur)?.parentId; // archived/filtered/absent -> keep walking up
-    }
-    return null;
-  };
-
-  for (const s of sessions) {
-    const anchor = nearestAncestor(s);
-    if (anchor) byParent.set(anchor, [...(byParent.get(anchor) ?? []), s]);
-    else roots.push(s);
-  }
-
-  const out: ArrangedRow[] = [];
-  const walk = (meta: SessionMeta, depth: number, stack: Set<string>): void => {
-    if (stack.has(meta.id)) return; // defensive: break cycles in data
-    stack.add(meta.id);
-    out.push({ meta, depth });
-    for (const child of byParent.get(meta.id) ?? []) walk(child, Math.min(depth + 1, 3), stack);
-    stack.delete(meta.id);
-  };
-  for (const r of roots) walk(r, 0, new Set());
-  return out;
+  return arrangeSessionTree(sessions, allSessions, { maxDepth: 3 }).map(({ item, depth }) => ({
+    meta: item,
+    depth,
+  }));
 }
 
 /** 分组内默认可见的会话上限（共享阶梯单一真源 `@shared/groupExpand`）：渲染与导航序列共用。 */
@@ -506,73 +493,7 @@ export function hostRaceState(list: RaceGroup[] | undefined): HostRaceState {
   return { busy, hint: awaiting ? 'awaiting' : running ? 'running' : null, latest, latestActive };
 }
 
-// ------------------------------------------------------------ tree rails
+// ------------------------------------------------------------ tree rails（唯一真源 @shared/sessionTree，契约 202）
 
-export interface RailLine {
-  /** 干线层级（1 表示 depth 0 延伸到 depth 1，2 表示 depth 1 延伸到 depth 2 ...） */
-  level: number;
-  /** 线的种类：'branch' 表示在当前行有拐弯引线接入；'pass' 表示祖先贯穿直垂线 */
-  kind: 'branch' | 'pass';
-  /** 对于 'branch'，若后续仍有同一父级的兄弟分支，则竖线继续向下延伸至行底 */
-  continueDown?: boolean;
-}
-
-export const RAIL_BASE_X = 15;
-export const RAIL_STEP = 24;
-/** 拐弯横向引线宽度：精准衔接缩进卡片左边缘（RAIL_BASE_X + RAIL_LEAD_W === RAIL_STEP = 24px） */
-export const RAIL_LEAD_W = 9;
-export const RAIL_LINE_COLOR = 'color-mix(in srgb, var(--ink) 12%, transparent)';
-
-/**
- * 为可见会话树计算每一行需要绘制的导轨线（祖先贯穿轴线 + 当前级接入拐弯线）。
- * 深度 D = 0 的根会话无导轨线；深度 D > 0 的分支会话按层级生成连接线与贯穿线。
- */
-export function computeTreeRailLines(
-  items: Array<{ row: { depth: number } }>,
-  depthOffset = 0,
-): RailLine[][] {
-  const n = items.length;
-  const result: RailLine[][] = [];
-
-  for (let i = 0; i < n; i++) {
-    const depth = items[i]!.row.depth + depthOffset;
-    if (depth <= 0) {
-      result.push([]);
-      continue;
-    }
-
-    const lines: RailLine[] = [];
-
-    // 1. 祖先贯穿线：深度 1 到 depth - 1
-    for (let a = 1; a < depth; a++) {
-      let hasLaterSibling = false;
-      for (let j = i + 1; j < n; j++) {
-        const d = items[j]!.row.depth + depthOffset;
-        if (d < a) break; // 跳出了祖先 a 的分支范围
-        if (d === a) {
-          hasLaterSibling = true;
-          break;
-        }
-      }
-      if (hasLaterSibling) {
-        lines.push({ level: a, kind: 'pass' });
-      }
-    }
-
-    // 2. 当前级的接入线：深度 depth
-    let continueDown = false;
-    for (let j = i + 1; j < n; j++) {
-      const d = items[j]!.row.depth + depthOffset;
-      if (d < depth) break; // 跳出了当前层级的父树范围
-      if (d === depth) {
-        continueDown = true;
-        break;
-      }
-    }
-    lines.push({ level: depth, kind: 'branch', continueDown });
-
-    result.push(lines);
-  }
-
-  return result;
-}
+export { computeTreeRailLines, RAIL_BASE_X, RAIL_LEAD_W, RAIL_LINE_COLOR, RAIL_STEP };
+export type { RailLine };

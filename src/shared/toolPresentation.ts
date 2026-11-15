@@ -25,6 +25,7 @@
 
 import { isActiveBackgroundTask, type BackgroundTaskStatus } from './backgroundTask';
 import { isCompactionTitle } from './compaction';
+import { extractXAgentToolName } from './mcpToolName';
 
 /** 工具结果的呈现形态：七类卡片 + 命令卡 + 默认工具行。 */
 export type ToolPresentation =
@@ -193,6 +194,7 @@ export interface ActivityEntryView extends ToolPresentationView {
 const AGENT_TOOL_NAMES = new Set(['sendmessage', 'listagents', 'send_message', 'list_agents']);
 
 export function isAgentToolName(toolName: string | undefined): boolean {
+  if (extractXAgentToolName(toolName) !== undefined) return true;
   return AGENT_TOOL_NAMES.has((toolName ?? '').toLowerCase());
 }
 
@@ -430,6 +432,7 @@ const WAIT_TOOL_RE = /^(?:wait|wait_agents?|wait_tasks?|wait_?for(?:_[a-z0-9_]+)
 export function isWaitToolEntry(entry: ToolPresentationView): boolean {
   if (entry.toolKind === 'execute') return false;
   if (entry.content?.bgWait === true) return true;
+  if (extractXAgentToolName(entry.toolName) === 'agent_wait') return true;
   const name = (entry.toolName ?? '').trim().toLowerCase();
   if (!name) return false;
   return WAIT_TOOL_RE.test(name) || name === 'sleep';

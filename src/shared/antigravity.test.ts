@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest';
 
 import {
   antigravityAccountPoolToOmpQuota,
+  antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
   antigravityCanonicalModelId,
   antigravityEffortFromModelId,
   antigravityMultiAccountSupported,
+  antigravityQuotaExtraHigherChannels,
+  antigravityQuotaLacksChannel,
+  antigravityQuotaTone,
   antigravityVisibleAccounts,
+  isAntigravityAccountSlot,
   type AntigravityAccountPoolSnapshot,
 } from './antigravity';
 
@@ -244,6 +249,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       needsLogin: false,
       showSelect: false,
       showAuthAction: false,
+      showRemove: false,
     });
     expect(antigravityAccountRowActions(slot1Ready, 1, true)).toEqual({
       active: true,
@@ -251,6 +257,17 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       needsLogin: false,
       showSelect: true,
       showAuthAction: false,
+      showRemove: false,
+    });
+
+    const slot5Empty = { slot: 5, isolated: true, configured: false, status: 'auth-required' as const };
+    expect(antigravityAccountRowActions(slot5Empty, 1, true)).toMatchObject({
+      showRemove: true,
+      showAuthAction: true,
+      showSelect: false,
+    });
+    expect(antigravityAccountRowActions(slot5Empty, 1, false)).toMatchObject({
+      showRemove: false,
     });
 
     const slot1AuthRequired = { slot: 1 as const, isolated: false, configured: true, status: 'auth-required' as const };
@@ -279,5 +296,102 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       showSelect: false,
       showAuthAction: true,
     });
+  });
+
+  it('antigravityAccountQuotaSummary：按通道序与 5h→weekly 排序并计算颜色分级；未配置或无数据返回空数组', () => {
+    expect(antigravityQuotaTone(31)).toBe('ok');
+    expect(antigravityQuotaTone(30)).toBe('warn');
+    expect(antigravityQuotaTone(11)).toBe('warn');
+    expect(antigravityQuotaTone(10)).toBe('err');
+    expect(antigravityQuotaTone(0)).toBe('err');
+
+    expect(antigravityAccountQuotaSummary(undefined)).toEqual([]);
+    expect(antigravityAccountQuotaSummary({ configured: false, quota: { queriedAt: 1, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 1 }] } })).toEqual([]);
+    expect(antigravityAccountQuotaSummary({ configured: true, quota: { queriedAt: 1, windows: [] } })).toEqual([]);
+
+    const summary = antigravityAccountQuotaSummary({
+      configured: true,
+      quota: {
+        queriedAt: 1,
+        windows: [
+          { channel: 'argon', window: 'weekly', remainingFraction: 1.2 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 0.71 },
+          { channel: 'gemini', window: '5h', remainingFraction: -0.1 },
+          { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.25 },
+          { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+          { channel: 'thirdParty', window: '5h', remainingFraction: Number.NaN },
+        ],
+      },
+    });
+    expect(summary).toEqual([
+      {
+        channel: 'thirdParty',
+        label: 'Claude',
+        fullLabel: 'Claude / GPT',
+        windows: [
+          { window: '5h', percent: 100, tone: 'ok' },
+          { window: 'weekly', percent: 25, tone: 'warn' },
+        ],
+      },
+      {
+        channel: 'gemini',
+        label: 'Gemini',
+        fullLabel: 'Gemini',
+        windows: [
+          { window: '5h', percent: 0, tone: 'err' },
+          { window: 'weekly', percent: 71, tone: 'ok' },
+        ],
+      },
+      {
+        channel: 'argon',
+        label: 'Argon',
+        fullLabel: 'Gemini Argon',
+        windows: [
+          { window: 'weekly', percent: 100, tone: 'ok' },
+        ],
+      },
+    ]);
+  });
+
+  it('isAntigravityAccountSlot 支持扩展槽位（>= 5）并拒绝非法数字', () => {
+    expect(isAntigravityAccountSlot(1)).toBe(true);
+    expect(isAntigravityAccountSlot(5)).toBe(true);
+    expect(isAntigravityAccountSlot(9999)).toBe(true);
+    expect(isAntigravityAccountSlot(0)).toBe(false);
+    expect(isAntigravityAccountSlot(-1)).toBe(false);
+    expect(isAntigravityAccountSlot(1.5)).toBe(false);
+    expect(isAntigravityAccountSlot(10000)).toBe(false);
+    expect(isAntigravityAccountSlot('2')).toBe(false);
+  });
+
+  it('antigravityQuotaLacksChannel 与 antigravityQuotaExtraHigherChannels 识别纯 Gemini 与全通道账号', () => {
+    const geminiOnly = {
+      queriedAt: 1,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'gemini' as const, window: 'weekly' as const, remainingFraction: 1 },
+      ],
+    };
+    const proAccount = {
+      queriedAt: 1,
+      windows: [
+        ...geminiOnly.windows,
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 0.9 },
+        { channel: 'thirdParty' as const, window: 'weekly' as const, remainingFraction: 0.9 },
+        { channel: 'argon' as const, window: 'weekly' as const, remainingFraction: 0.9 },
+      ],
+    };
+    expect(antigravityQuotaLacksChannel(undefined, 'thirdParty')).toBe(false);
+    expect(antigravityQuotaLacksChannel({ queriedAt: 1, windows: [] }, 'thirdParty')).toBe(false);
+    expect(antigravityQuotaLacksChannel(geminiOnly, 'thirdParty')).toBe(true);
+    expect(antigravityQuotaLacksChannel(geminiOnly, 'argon')).toBe(true);
+    expect(antigravityQuotaLacksChannel(geminiOnly, 'gemini')).toBe(false);
+    expect(antigravityQuotaLacksChannel(geminiOnly, 'unknown')).toBe(false);
+    expect(antigravityQuotaLacksChannel(proAccount, 'thirdParty')).toBe(false);
+
+    expect(antigravityQuotaExtraHigherChannels(geminiOnly, 'gemini')).toBe(0);
+    expect(antigravityQuotaExtraHigherChannels(proAccount, 'gemini')).toBe(2);
+    expect(antigravityQuotaExtraHigherChannels(proAccount, 'thirdParty')).toBe(1);
+    expect(antigravityQuotaExtraHigherChannels(proAccount, 'argon')).toBe(0);
   });
 });

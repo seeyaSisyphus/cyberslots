@@ -14,9 +14,9 @@
  *                （重复命运帧幂等）、`cancel_async_message` → cancelled(user)；
  *   · codex    — steer N / cancel U / ack N：`item/started userMessage.clientId` → confirmed；
  *                `turn.completed` 后清账，迟到的 pending input 不再确认；
- *   · kimi/omp/pi/antigravity — steer N / cancel U / ack E：受理即 true，不产
+ *   · kimi/omp/pi — steer N / cancel U / ack E：受理即 true，不产
  *                `steer.confirmed`，`cancelSteer` 返回 `'unsupported'`；
- *   · qoder    — steer U / cancel U：公开接口不存在（负锚点）。
+ *   · antigravity / qoder — steer U / cancel U / ack U：公开接口不存在（负锚点）。
  *
  * 契约：504（未消费 steer 在 `turn.ended` 前逐条 `steer.cancelled`）、
  *       BP-ENG-006（撤回后再引导 409 必须返回未投递）。
@@ -1466,23 +1466,12 @@ describe('pi steer 生命周期（公开管线，诚实降级）', () => {
 
 // ------------------------------------------------------- antigravity（agy）
 
-describe('antigravity steer 生命周期（真实 ACP 子进程 → 公开管线）', () => {
-  it('受理即 true；不产 steer.confirmed；cancelSteer 为 unsupported 且不回合中止', async () => {
+describe('antigravity steer 负锚点（真实 ACP 子进程 → 公开管线）', () => {
+  it('能力面 unsupported；不并发第二个 prompt，普通回合仍可完成', async () => {
     const source = createEngineEventSource();
-    const triggerPath = join(cwd, 'agy-steer-finish-turn');
     const harness = createAntigravityHarness({
       eventSink: source.emit,
-      promptHandler: `
-        const myId = message.id;
-        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } });
-        const trigger = ${JSON.stringify(triggerPath)};
-        const timer = setInterval(() => {
-          if (!fs.existsSync(trigger)) return;
-          clearInterval(timer);
-          result(myId, { stopReason: 'end_turn' });
-        }, 20);
-        timer.unref?.();
-      `,
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
     });
     try {
       const driver = new EngineTestDriver({
@@ -1495,56 +1484,20 @@ describe('antigravity steer 生命周期（真实 ACP 子进程 → 公开管线
       });
       try {
         await driver.start();
-        const prompt = driver.prompt('开始');
-        await waitForTurnStarted(driver);
-
-        expect(await driver.steer('插一句话', undefined, 'agy-steer-1')).toBe(true);
-        const promptCalls = () =>
-          harness
-            .requests()
-            .filter((message) => message.method === 'session/prompt')
-            .map((message) => (message.params ?? {}) as Record<string, unknown>);
-        await vi.waitFor(() => {
-          expect(promptCalls().length).toBeGreaterThanOrEqual(2);
-        }, { timeout: 15_000 });
-        // 第二个 session/prompt 的出站 text 块 = steer 的真实正文。
-        expect(promptCalls()[1]?.['prompt']).toEqual([{ type: 'text', text: '插一句话' }]);
-
-        // 空正文 + 图片：只有 image 块（不造空 text 块）。用 .webp 避开 nativeImage。
-        const imagePath = writeProbeImage(harness.dir, 'probe.webp');
-        expect(await driver.steer('', [imagePath], 'agy-steer-2')).toBe(true);
-        await vi.waitFor(() => {
-          expect(promptCalls()).toHaveLength(3);
-        }, { timeout: 15_000 });
-        const imagePrompt = promptCalls()[2]?.['prompt'] as Array<Record<string, unknown>>;
-        expect(imagePrompt).toHaveLength(1);
-        expect(imagePrompt[0]).toMatchObject({ type: 'image', mimeType: 'image/webp' });
-        expect(
-          imagePrompt.some((block) => block['type'] === 'text' && block['text'] === ''),
-        ).toBe(false);
-
-        // 非图片附件：resource_link（uri + name），正文原文保留。
-        const blobPath = writeProbeFile(harness.dir);
-        expect(await driver.steer('带附件', [blobPath], 'agy-steer-3')).toBe(true);
-        await vi.waitFor(() => {
-          expect(promptCalls()).toHaveLength(4);
-        }, { timeout: 15_000 });
-        expect(promptCalls()[3]?.['prompt']).toEqual([
-          { type: 'text', text: '带附件' },
-          { type: 'resource_link', uri: pathToFileURL(blobPath).href, name: basename(blobPath) },
-        ]);
-
         const publicAdapter: FacetedEngineAdapter = harness.adapter;
+        expect(capabilityOf('antigravity', 'steer')).toMatchObject({ state: 'unsupported' });
+        expect(capabilityOf('antigravity', 'steerAck')).toMatchObject({ state: 'unsupported' });
+        expect(publicAdapter.steer).toBeUndefined();
         expect(publicAdapter.steerConfirmable).toBeUndefined();
-        expect(eventsOf(driver.events, 'steer.confirmed')).toEqual([]);
-
+        await expect(driver.steer('不该并发注入', undefined, 'agy-steer-1')).rejects.toThrow(/does not implement steer/);
         await expect(driver.cancelSteer('agy-steer-1')).resolves.toBe('unsupported');
+        expect(eventsOf(driver.events, 'steer.confirmed')).toEqual([]);
         expect(eventsOf(driver.events, 'steer.cancelled')).toEqual([]);
 
-        writeFileSync(triggerPath, '1', 'utf8');
-        await prompt;
+        await driver.prompt('普通提问');
         await driver.settleChanges();
         expect(eventsOf(driver.events, 'turn.ended')).toHaveLength(1);
+        expect(harness.requests().filter((message) => message.method === 'session/prompt')).toHaveLength(1);
         expect(driver.finalize().violations).toEqual([]);
       } finally {
         await driver.dispose().catch(() => undefined);

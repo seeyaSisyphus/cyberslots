@@ -392,4 +392,30 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
     expect(spans2[0].style.height).toBe('calc(50% - 7px)');
     expect(spans2[1].style.height).toBe('8px');
   });
+
+  it('工作区分组：多目录命名工作区聚合成单一组头并显示 Layers 图标，孤儿 workspaceId 回落 cwd 项目组', async () => {
+    useRemoteStore.setState({
+      settings: {
+        workspaces: [
+          { id: 'ws-team', name: '协同工作区', folderCount: 2, folders: ['alpha', 'beta'] },
+        ],
+      } as never,
+      sessions: [
+        mkSession({ id: 'w1', title: '工作区甲', workspaceId: 'ws-team', chatMode: 'work', cwd: 'D:\\ws\\alpha', updatedAt: NOW }),
+        mkSession({ id: 'w2', title: '工作区乙', workspaceId: 'ws-team', chatMode: 'work', cwd: 'D:/ws/beta', updatedAt: NOW - 1000 }),
+        mkSession({ id: 'o1', title: '孤儿项目', workspaceId: 'ws-deleted', chatMode: 'work', cwd: 'D:\\solo\\gamma', updatedAt: NOW - 2000 }),
+      ] as never,
+    });
+    await render();
+
+    const headers = groupHeaders();
+    expect(headers).toHaveLength(2);
+    expect(headers[0].textContent).toContain('协同工作区');
+    expect(headers[0].textContent).toContain('0/2');
+    expect(headers[0].querySelector('svg.lucide-layers')).toBeTruthy();
+
+    expect(headers[1].textContent).toContain('gamma');
+    expect(headers[1].textContent).toContain('0/1');
+    expect(headers[1].querySelector('svg.lucide-folder')).toBeTruthy();
+  });
 });

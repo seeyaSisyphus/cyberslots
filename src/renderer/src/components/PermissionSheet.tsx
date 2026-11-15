@@ -63,8 +63,8 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
   // 必须用自己的 sessionId 应答 — store.answerPermission 只看
   // activeSessionId，在 sidechat 面板里会把答复发给主会话，导致分支
   // 授权永远无响应（e2e 实测死锁根因）。
-  const answer = (requestId: string, optionId?: string | string[]): void => {
-    void window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId });
+  const answer = (requestId: string, optionId?: string | string[], note?: string): void => {
+    void window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
   };
   const pendingAll = useMemo(
     () =>
@@ -174,9 +174,10 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
               // 支持（2026-10-01 实测事故）。改为查表后，**再加引擎不会再漏**：
               // 漏填能力表是 typecheck 红（`Record` 穷举），填了 unsupported 才降级。
               useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
+              const isXAgent = current.requestId.startsWith('xagent:');
               const engine = useChatStore.getState().sessions.find((m) => m.id === sessionId)?.engine;
-              if (engineSupportsAskUserFreeText(engine)) {
-                void window.cyberslots.sessionAnswerPermission({ sessionId, requestId: current.requestId, note: text });
+              if (isXAgent || engineSupportsAskUserFreeText(engine)) {
+                answer(current.requestId, undefined, text);
               } else {
                 answer(current.requestId);
                 useChatStore.getState().enqueueTo(sessionId, text);

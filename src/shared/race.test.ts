@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
 import type { RaceRoleConfig } from './race';
-import { allTuneableRoles, isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode, stageAccumulatedMs, tuneableRolesForStage, tuneRolePhase } from './race';
+import { allTuneableRoles, isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRaceStats, resolveRoleMode, roleStageAccumulatedMs, stageAccumulatedMs, tuneableRolesForStage, tuneRolePhase } from './race';
 
 function cfg(engine: RaceRoleConfig['engine'], extra?: Partial<RaceRoleConfig>): RaceRoleConfig {
   return { engine, modelId: 'm', ...extra };
@@ -349,5 +349,65 @@ describe('tuneRolePhase（角色相对当前环节的位置）', () => {
     expect(tuneRolePhase('builder', 'repairing')).toBe('current');
     expect(tuneRolePhase('auditor', 'repairing')).toBe('current');
     expect(tuneRolePhase('racerA', 'repairing')).toBe('past');
+  });
+});
+
+describe('roleStageAccumulatedMs & resolveRaceStats', () => {
+  it('roleStageAccumulatedMs 仅读取工作阶段对应角色落账用时，非工作/缺省返回 0', () => {
+    const stats = {
+      building: { durationMs: 120_000, inputTokens: 100, outputTokens: 20, roleDurations: { builder: 118_500 } },
+    };
+    expect(roleStageAccumulatedMs(stats, 'building', 'builder')).toBe(118_500);
+    expect(roleStageAccumulatedMs(stats, 'building', 'auditor')).toBe(0);
+    expect(roleStageAccumulatedMs(stats, 'config', 'builder')).toBe(0);
+    expect(roleStageAccumulatedMs(stats, 'done', 'builder')).toBe(0);
+    expect(roleStageAccumulatedMs(undefined, 'building', 'builder')).toBe(0);
+  });
+
+  it('resolveRaceStats 在首回合未落账（stats 空或当前阶段无 stats）时合成实时占位行', () => {
+    // 规划首回合刚开跑（stats 尚未产生）：仍生成 planning 占位行
+    const planLive = resolveRaceStats({ stage: 'planning', stageAt: 1_000 }, 12_000);
+    expect(planLive).not.toBeNull();
+    expect(planLive!.rows).toHaveLength(1);
+    expect(planLive!.rows[0]).toMatchObject({
+      stage: 'planning',
+      settled: false,
+      durationMs: 12_000,
+      isCurrent: true,
+    });
+    expect(planLive!.total.durationMs).toBe(12_000);
+
+    // 前序阶段已落账 + 执行者首回合在飞（stats.building 尚未落账）
+    const buildLive = resolveRaceStats(
+      {
+        stage: 'building',
+        stageAt: 50_000,
+        stats: {
+          planning: { durationMs: 60_000, inputTokens: 1_000, outputTokens: 200, costUsd: 1.5 },
+        },
+      },
+      30_000,
+    );
+    expect(buildLive!.rows.map((r) => [r.stage, r.settled, r.durationMs])).toEqual([
+      ['planning', true, 60_000],
+      ['building', false, 30_000],
+    ]);
+    expect(buildLive!.total.durationMs).toBe(90_000);
+    expect(buildLive!.total.inputTokens).toBe(1_000);
+  });
+
+  it('resolveRaceStats 无统计且未开跑时返回 null；非运行态不凭空合成占位行', () => {
+    expect(resolveRaceStats({ stage: 'config', stats: undefined }, 0)).toBeNull();
+    expect(resolveRaceStats({ stage: 'planning', stats: undefined }, 0)).toBeNull();
+
+    // judging 刚进入等待人工决策（stageAt 缺省），之前规划已落账 → 不提前生成 judging 占位行
+    const awaiting = resolveRaceStats(
+      {
+        stage: 'judging',
+        stats: { planning: { durationMs: 10_000, inputTokens: 500, outputTokens: 100 } },
+      },
+      0,
+    );
+    expect(awaiting!.rows.map((r) => r.stage)).toEqual(['planning']);
   });
 });

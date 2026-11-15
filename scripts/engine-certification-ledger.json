@@ -16,13 +16,12 @@
         "resume",
         "shell",
         "shell-error",
-        "steer",
         "subagent"
       ],
-      "evidenceSha256": "a9bf8f41e550ddf72fb05614c17b257a4e7540bfd6aef102cbb4ca039af98b56",
-      "recordedAt": null,
+      "evidenceSha256": "663fbaa2960d2148766e7af4f1a08b2da4a7f9c8ef7fea7003a248e677cc19d6",
+      "recordedAt": "2026-11-13T13:04:32.114Z",
       "engineVersionSource": "probe",
-      "sanitizerPolicy": "legacy-unknown-v0",
+      "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [],
       "evidenceStatus": "live"
     },

@@ -6,18 +6,21 @@
  * - 最新活动摘要（tool 优先于 text/thinking/user，忽略 turn_end）
  */
 
-import { describe, expect, it } from 'vitest';
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { RaceGroup, RaceStage } from '@shared/race';
 import type { UnifiedMessage } from '@shared/types';
 
-import {
+import RacePitWall, {
   preJudgeVisible,
   raceLatestActivity,
   racePitRolesForStage,
   raceRoleActive,
   raceRoleFinished,
 } from './RacePitWall';
+import { useChatStore } from '../../store/chatStore';
 
 function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
   return {
@@ -152,5 +155,61 @@ describe('RacePitWall · raceLatestActivity', () => {
   it('空消息 / undefined 返回 null', () => {
     expect(raceLatestActivity(undefined)).toBeNull();
     expect(raceLatestActivity([])).toBeNull();
+  });
+});
+
+describe('RacePitWall · 后台挂起等 drain 运行态', () => {
+  const roots: Root[] = [];
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('★ 会话回 idle 但处于 bgDrainSessions / 实时后台任务计数时，芯片保持「运行中」不误显示「已停止」', async () => {
+    const race = makeRace({
+      stage: 'building',
+      sessions: { builder: 'sBuild', auditor: 'sAudit' },
+      bgDrainSessions: ['sBuild'],
+    });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sBuild', engine: 'kimi', title: 'builder', cwd: 'C:/work', chatMode: 'work', modelId: 'k3', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sAudit', engine: 'omp', title: 'auditor', cwd: 'C:/work', chatMode: 'work', modelId: 'deepseek', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {
+        sBuild: { hydrated: true, messages: [], models: { current: 'k3', available: ['k3'] }, modes: { current: 'default', available: ['default'], planMode: false }, commands: [] },
+        sAudit: { hydrated: true, messages: [], models: { current: 'deepseek', available: ['deepseek'] }, modes: { current: 'default', available: ['default'], planMode: false }, commands: [] },
+      },
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(<RacePitWall race={race} stage="building" live />);
+    });
+
+    const buttons = [...container.querySelectorAll('button.race-pit-chip')];
+    const builderChip = buttons.find((b) => b.textContent?.includes('执行者'));
+    expect(builderChip?.className).toContain('race-pit-chip--running');
+    expect(builderChip?.textContent).toContain('进行中');
+    expect(builderChip?.textContent).not.toContain('已停止');
+
+    // error 状态不被后台挂起掩盖：退回「已停止」
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === 'sBuild' ? { ...m, status: 'error' as const } : m)),
+      }));
+      root.render(<RacePitWall race={race} stage="building" live />);
+    });
+    const builderChipError = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
+    expect(builderChipError?.className).not.toContain('race-pit-chip--running');
+    expect(builderChipError?.textContent).toContain('已停止');
   });
 });

@@ -4,7 +4,7 @@ import type { EngineEvent } from '@shared/types';
 
 import { AntigravityAdapter, type AntigravityAdapterOptions } from './AntigravityAdapter';
 import type { AntigravityAcpProcess } from './AntigravityAcpProcess';
-import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from './fixtures/fakeAgent';
+import { createAntigravityHarness, type AntigravityHarnessOptions } from './fixtures/fakeAgent';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -128,27 +128,6 @@ describe('Antigravity 用量口径（实测：PromptResponse.usage 是逐回合�
     // 差分口径会得到 7009 / 5144 / 82（把重复携带的上下文系统性漏记）。
     expect(ended.map((event) => event.usage?.totalTokens)).toEqual([7012, 12156, 12238]);
     expect(ended.map((event) => event.usage?.contextUsed)).toEqual([7009, 12153, 12235]);
-  });
-
-  it('steer：旧 prompt 空回执不结算，最新 prompt 的整份用量只结算一次', async () => {
-    const h = harness({
-      promptHandler: `
-        if (promptCount === 1) continue;
-        result(message.id - 1, { stopReason: 'end_turn' });
-        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STEER_OK' } });
-        result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 2050, outputTokens: 12, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 2062 } });
-      `,
-    });
-    await h.adapter.start();
-    const turn = h.adapter.prompt('write a long answer');
-    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
-    await expect(h.adapter.steer('replace with STEER_OK')).resolves.toBe(true);
-    await turn;
-    expect(of(h.events, 'turn.ended')).toHaveLength(1);
-    expect(of(h.events, 'turn.ended')[0]).toMatchObject({
-      stopReason: 'end_turn',
-      usage: { inputTokens: 2050, outputTokens: 12, totalTokens: 2062, contextUsed: 2050 },
-    });
   });
 
   it('模型不支持目标思考档位时 start 不失败，也不下发 set_config_option', async () => {

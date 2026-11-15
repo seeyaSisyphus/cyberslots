@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { projectSessionCapabilities } from '@shared/engineCapabilities';
 import { redactErrorRaw } from '@shared/errorDetail';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
+import type { AntigravityAccountSlotId } from '@shared/antigravity';
 import type { AppSettings, EngineEvent, EngineId, GoalInfo, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { L } from '../../i18n';
@@ -115,7 +116,11 @@ export interface RuntimeLifecycleHost {
   persistUsageRowCacheNow: () => Promise<void>;
   clearBackgroundTimers: () => void;
   disposeAccountPool: () => Promise<void>;
-  setActiveAccountSlot: (slot: 1 | 2 | 3 | 4) => void;
+  setActiveAccountSlot: (slot: AntigravityAccountSlotId) => void;
+  bumpOrderingEpoch: (sessionId: string) => void;
+  hasPendingSteer: (sessionId: string) => boolean;
+  clearTurnOrdering?: () => void;
+  resetEngineBgTasks: (s: LiveSession) => void;
   close: (sessionId: string) => Promise<void>;
   getMessages: (sessionId: string) => UnifiedMessage[];
   forward: (sessionId: string, event: EngineEvent) => void;
@@ -344,7 +349,7 @@ export class SessionRuntimeLifecycle {
       if (CWD_BOUND_SESSION_ENGINES.has(s.meta.engine)) s.meta.engineSessionCwd = s.meta.cwd;
       await this.host.injectPendingNativeHandover(s, adapter);
       const pendingSeed = s.meta.contextSeed;
-      const isForkBranch = (!!s.meta.parentId && !s.meta.raceId) || !!s.meta.chained;
+      const isForkBranch = (!!s.meta.parentId && sessionPolicyFor(s.meta).familyLinked) || !!s.meta.chained;
       const continuedSession =
         !!priorEngineSessionId &&
         (priorEngineSessionId === engineSessionId ||
@@ -493,6 +498,7 @@ export class SessionRuntimeLifecycle {
   }
 
   bumpAdapterEpoch(s: LiveSession): number {
+    this.host.bumpOrderingEpoch(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
     return s.adapterEpoch;
   }
@@ -637,6 +643,7 @@ export class SessionRuntimeLifecycle {
     if (!sessionPolicyFor(s.meta).suspendable) return false;
     if (this.host.isDispatching(id)) return false;
     if (this.host.hasPendingDispatchAbort(id)) return false;
+    if (this.host.hasPendingSteer(id)) return false;
     if (this.host.steerEcho.hasPending(id)) return false;
     if (this.host.undoingSessions.has(id)) return false;
     if (this.host.turnOpen.has(id)) return false;
@@ -668,9 +675,7 @@ export class SessionRuntimeLifecycle {
     this.markRetiredEpoch(s);
     this.bumpAdapterEpoch(s);
     this.host.flushBackgroundUsage(s.meta.id, adapter);
-    s.bgTasks?.reset();
-    s.bgTasks?.dispose();
-    s.bgTasks = undefined;
+    this.host.resetEngineBgTasks(s);
     s.adapter = undefined;
     log.info('session', 'suspending engine adapter', {
       sessionId: s.meta.id,
@@ -702,9 +707,7 @@ export class SessionRuntimeLifecycle {
     this.host.forward(s.meta.id, { type: 'session.status', status: 'starting' });
     this.host.flushBackgroundUsage(s.meta.id, adapter);
     this.host.checkpointInFlightUsage(s.meta.id, adapter);
-    s.bgTasks?.reset();
-    s.bgTasks?.dispose();
-    s.bgTasks = undefined;
+    this.host.resetEngineBgTasks(s);
     await adapter?.dispose().catch(() => undefined);
     if ((s.runtimeGen ?? 0) !== genAtStart) {
       log.info('session', 'engine rehome raced reset, skipping restart', {
@@ -727,6 +730,7 @@ export class SessionRuntimeLifecycle {
 
   async disposeAll(): Promise<void> {
     this.host.setShuttingDown(true);
+    this.host.clearTurnOrdering?.();
     await this.host.agyRecovery.dispose();
     this.host.clearBackgroundTimers();
     for (const chain of this.host.retryChains.values()) chain.dispose();
@@ -781,7 +785,7 @@ export class SessionRuntimeLifecycle {
     await this.host.disposeAccountPool();
   }
 
-  async handoverAntigravityAccount(sessionId: string, slot: 1 | 2 | 3 | 4, replayOriginal: boolean): Promise<void> {
+  async handoverAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean): Promise<void> {
     this.host.messageStore.flush(sessionId);
     await this.host.seedHistoryFor(sessionId, { replayOriginal });
     const s = this.host.require(sessionId);

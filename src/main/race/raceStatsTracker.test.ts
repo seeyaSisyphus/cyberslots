@@ -308,3 +308,54 @@ describe('RaceStatsTracker 用量记账', () => {
     expect(g.stats?.repairing?.costUsd).toBeCloseTo(0.03, 10);
   });
 });
+
+  it('T7 openRoleTurn 独立累加单角色本阶段用时，并发/多次恢复均不双计阶段并集时长', () => {
+    const g = makeGroup({ stage: 'planning', sessions: { racerA: 'sA', racerB: 'sB' } });
+    const h = makeTracker();
+
+    vi.setSystemTime(1_000);
+    const closeStageA = h.tracker.openTurn(g);
+    const closeRoleA = h.tracker.openRoleTurn(g, 'sA');
+    const closeStageB = h.tracker.openTurn(g);
+    const closeRoleB = h.tracker.openRoleTurn(g, 'sB');
+
+    // A 在 +300ms 先收尾：立刻写入 roleDurations.racerA = 300，阶段墙钟仍继续跑。
+    vi.setSystemTime(1_300);
+    closeRoleA();
+    closeStageA();
+    expect(g.stats?.planning?.roleDurations?.racerA).toBe(300);
+    expect(g.stats?.planning?.durationMs).toBe(0);
+
+    // B 在 +700ms 收尾：阶段总墙钟并集为 700ms，B 角色为 700ms。
+    vi.setSystemTime(1_700);
+    closeRoleB();
+    closeStageB();
+    expect(g.stats?.planning?.durationMs).toBe(700);
+    expect(g.stats?.planning?.roleDurations).toEqual({ racerA: 300, racerB: 700 });
+  });
+
+  it('T8 openRoleTurn 在 beginStage/resetAll 作废后晚到关窗不落账；settleStage 可就地落账', () => {
+    const g = makeGroup({ stage: 'building', sessions: { builder: 'sBuild' } });
+    const h = makeTracker();
+
+    vi.setSystemTime(2_000);
+    const closeRole1 = h.tracker.openRoleTurn(g, 'sBuild');
+    vi.setSystemTime(2_450);
+    h.tracker.settleStage(g);
+    expect(g.stats?.building?.roleDurations?.builder).toBe(450);
+
+    // 重复关窗不双计
+    vi.setSystemTime(3_000);
+    closeRole1();
+    expect(g.stats?.building?.roleDurations?.builder).toBe(450);
+
+    // beginStage 作废旧窗
+    vi.setSystemTime(4_000);
+    const closeRole2 = h.tracker.openRoleTurn(g, 'sBuild');
+    g.stage = 'auditing';
+    h.tracker.beginStage(g);
+    vi.setSystemTime(4_500);
+    closeRole2();
+    expect(g.stats?.auditing).toBeUndefined();
+    expect(g.stats?.building?.roleDurations?.builder).toBe(450);
+  });

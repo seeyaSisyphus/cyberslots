@@ -377,4 +377,27 @@ describe('applyFilter & groupSessions · 进行中优先（status 排序）', ()
     expect(byStatus.projects.map((g) => g.cwd)).toEqual(['C:\\proj-active', 'C:\\proj-idle']);
   });
 
+  it('derivedFamilySignals 沿祖先链冒泡 XAgent 活跃时间，并与 bgRunning 联动置顶「进行中优先」', () => {
+    const root = meta('root', { cwd: 'C:\\proj-xagent', chatMode: 'work', status: 'idle', updatedAt: 100 });
+    const host = meta('host', { parentId: 'root', cwd: 'C:\\proj-xagent', chatMode: 'work', status: 'idle', updatedAt: 200 });
+    const newerIdle = meta('newer', { cwd: 'C:\\proj-other', chatMode: 'work', status: 'idle', updatedAt: 5000 });
+    const all = [root, host, newerIdle];
+    const signals = {
+      derivedFamilySignals: { host: { activeAt: 9000 } },
+    };
+
+    const byUpdated = applyFilter(all, { ...DEFAULT_FILTER, sort: 'updated' }, {}, all, undefined, signals);
+    expect(byUpdated.map((m) => m.id)).toEqual(['root', 'host', 'newer']);
+    // 父与宿主自身 updatedAt 保持真实不被改写
+    expect(root.updatedAt).toBe(100);
+    expect(host.updatedAt).toBe(200);
+
+    const byGroupUpdated = groupSessions(byUpdated, [], all, 'updated', signals);
+    expect(byGroupUpdated.projects.map((g) => g.cwd)).toEqual(['C:\\proj-xagent', 'C:\\proj-other']);
+
+    const bgRunning = new Set(['host']);
+    const statusSignals = { ...signals, bgRunning };
+    const byStatus = applyFilter(all, statusFilter, {}, all, bgRunning, statusSignals);
+    expect(byStatus.map((m) => m.id)).toEqual(['root', 'host', 'newer']);
+  });
 });

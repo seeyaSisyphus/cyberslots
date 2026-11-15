@@ -151,25 +151,6 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'tool.upsert').find((event) => event.toolCallId === 'call-agent')).toMatchObject({ toolKind: 'task' });
   });
 
-  it('steer：旧 prompt 空回执不结算，最新 prompt 的正文和整段用量只结算一次', async () => {
-    const h = harness({
-      promptHandler: `
-        if (promptCount === 1) continue;
-        result(message.id - 1, { stopReason: 'end_turn' });
-        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STEER_OK' } });
-        result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 12, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 212 } });
-      `,
-    });
-    await h.adapter.start();
-    const turn = h.adapter.prompt('write a long answer');
-    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
-    await expect(h.adapter.steer('replace with STEER_OK')).resolves.toBe(true);
-    await turn;
-    expect(of(h.events, 'turn.ended')).toHaveLength(1);
-    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 12 } });
-    expect(of(h.events, 'text.delta').map((event) => event.text).join('')).toBe('STEER_OK');
-  });
-
   it('permission：审批卡应答 selected，工具终态与回合只结算一次', async () => {
     const h = harness({
       promptHandler: `
@@ -486,21 +467,14 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'text.delta')).toHaveLength(0);
   });
 
-  it('steer 的 429 拒绝按瞬时错误结算，不静默吞掉', async () => {
+  it('429 限流拒绝按瞬时错误结算，不静默吞掉', async () => {
     const h = harness({
       promptHandler: `
-        if (promptCount === 1) continue;
-        result(message.id - 1, { stopReason: 'end_turn' });
         send({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: '429 rate limit' } });
       `,
     });
     await h.adapter.start();
-    const turn = h.adapter.prompt('first');
-    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
-    await expect(h.adapter.steer('latest')).resolves.toBe(true);
-    await waitFor(() => h.requests().filter((message) => message.method === 'session/prompt').length === 2);
-    await waitFor(() => of(h.events, 'turn.ended').length === 1);
-    await turn;
+    await h.adapter.prompt('first');
     expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-transient', transient: true });
     expect(of(h.events, 'turn.ended')).toHaveLength(1);
     expect(h.requests().some((message) => message.method === 'session/cancel')).toBe(true);
@@ -565,27 +539,6 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-upstream-terminated' });
     expect(of(h.events, 'error').at(-1)?.message).toContain('未能从 agy 日志取得具体原因');
     expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
-  });
-
-  it('steer 前已有正文时，最新请求返回额度通知仍进入恢复链', async () => {
-    const h = harness({
-      promptHandler: `
-        if (promptCount === 1) {
-          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_DRAFT\\n' } });
-          continue;
-        }
-        result(message.id - 1, { stopReason: 'end_turn' });
-        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 54.3s.' } });
-        result(message.id, { stopReason: 'end_turn' });
-      `,
-    });
-    await h.adapter.start();
-    const turn = h.adapter.prompt('draft');
-    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
-    await expect(h.adapter.steer('continue')).resolves.toBe(true);
-    await turn;
-    expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
-    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error', quotaExhausted: true });
   });
 
   it('429 与 quota 同时出现时是硬额度耗尽，不按普通限流处理', async () => {

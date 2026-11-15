@@ -102,6 +102,25 @@
         "kimi",
         "omp"
       ]
+    },
+    {
+      "scenario": "steer",
+      "kind": "deferred-baseline",
+      "reason": "steer 已由五个 T1 引擎录制（claude / codex / dsh / kimi / omp）及两个 T2 引擎录制（opencode / pi）；main 提交 780697b6 已将 antigravity.steer 降级 unsupported（qoder 亦无 steer 通道），因此 steer 退出共享基础矩阵并由 extras 按支持引擎逐家要求。",
+      "evidence": [
+        "test/snapshot/claude.replay.test.ts",
+        "test/snapshot/codex.appServer.replay.test.ts",
+        "test/snapshot/dsh.replay.test.ts",
+        "test/snapshot/kimi.replay.test.ts",
+        "test/snapshot/omp.replay.test.ts"
+      ],
+      "requiredBy": [
+        "claude",
+        "codex",
+        "dsh",
+        "kimi",
+        "omp"
+      ]
     }
   ],
   "planned": [],
@@ -150,6 +169,11 @@
       "engine": "qoder",
       "scenario": "steer",
       "reason": "QoderAdapter 没有 steer 通道（无 steer/补充指令 API），录制器会直接报「该适配器没有 steer 通道」。"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "steer",
+      "reason": "main 提交 780697b6 已移除 AntigravityAdapter.steer 并发双 prompt 通道并将 antigravity.steer / steerAck 降级 unsupported，录制器会拒绝无 steer 通道的适配器。"
     },
     {
       "engine": "opencode",

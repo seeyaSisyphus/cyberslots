@@ -106,12 +106,14 @@ describe('sanitize（手编容错：非法丢弃计数、不阻塞）', () => {
     expect(r.dropped).toBe(3);
   });
 
-  it('mcpServers：已退役的 builtin:vision 伪条目必须丢弃（不能变成幽灵 server）', () => {
+  it('mcpServers：已退役的 builtin:vision 与内置 agents 伪条目必须丢弃（不能变成幽灵 server）', () => {
     const r = sanitizeMcpServerEntries([
       { id: 'v1', name: 'cyberslots-vision', transport: { type: 'stdio', command: 'x' }, builtin: 'vision' },
+      { id: 'a1', name: BUILTIN_MCP_SERVER_NAMES.agents, transport: { type: 'stdio', command: 'x' }, builtin: 'agents' },
     ]);
     expect(r.entries).toEqual([]);
-    expect(r.dropped).toBe(1);
+    expect(r.dropped).toBe(2);
+    expect(BUILTIN_MCP_SERVER_NAMES.agents).toBe('cyberslots-agents');
   });
 
   it('skills：合法保留、非法计入 dropped', () => {

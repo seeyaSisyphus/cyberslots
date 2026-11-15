@@ -6,12 +6,14 @@
  * 轮询一次（P0，后续 race.updated 推送到达后改为事件驱动 + 兜底轮询）。
  */
 
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { ArrowLeft, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
+import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
 import { useRemoteStore } from '../store/remoteStore';
-import { EngineIcon } from './EngineIcon';
+import { persistRaceRailDismissed, useRaceRailDismissed } from '../store/raceRailDismiss';
 import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell } from './RailRow';
+import { SwipeRail } from './SwipeRail';
 import { BrandSpinner } from './BrandSpinner';
 import RaceArtifactSheet from './RaceArtifactSheet';
 import type { OpenLocalFile } from './MobileMdLink';
@@ -26,6 +28,7 @@ import type {
 } from '../rpc/protocol';
 import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
+import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { raceMemberStatus, type RaceMemberStatus } from '@shared/raceMemberStatus';
 import { deriveRacePill, type RacePillFacts, type RacePillKind } from '@shared/raceView';
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
@@ -178,6 +181,27 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
   return undefined;
 }
 
+/**
+ * 手机端会话赛马行条可见性（单一真源）：
+ * `SessionPage` 的 `railSlots`（空壳守卫 / separator）与 `MobileRaceStatusPill` 共用，
+ * 被手动隐藏（签名匹配 `raceRailDismissed[sessionId]`）后同步退避；
+ * 换代 / 阶段推进 / 状态变化 / `updatedAt` 推进后自动复活。
+ */
+export function resolveVisibleMobileRace(
+  races: readonly RemoteRaceGroup[] | undefined,
+  sessionId: string,
+  dismissed: string | undefined,
+): RemoteRaceGroup | null {
+  return resolveVisibleRaceNotice(activeMobileRace(races, sessionId), dismissed);
+}
+
+/** 订阅 store 中当前会话可见的赛马行条对象（已折入手动隐藏记忆）。 */
+export function useVisibleMobileRace(sessionId: string): RemoteRaceGroup | null {
+  const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
+  const dismissed = useRaceRailDismissed(sessionId);
+  return useMemo(() => resolveVisibleMobileRace(races, sessionId, dismissed), [races, sessionId, dismissed]);
+}
+
 /** 手机端色档：共享层只统一「是什么状态」，颜色档位保留各端现有设计 ——
  *  手机把「终态未交付」归 error（桌面归 attention）。 */
 const MOBILE_TONE_BY_KIND: Record<RacePillKind, MobileRaceTone> = {
@@ -275,6 +299,7 @@ export function mobileMemberStatus(
     active: view?.active ?? false,
     hasSession,
     status: view?.status,
+    backgroundPending: view?.backgroundPending,
     interrupted,
   });
 }
@@ -398,14 +423,36 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   separator?: boolean;
 }): JSX.Element | null {
   const t = useT();
-  const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const showToast = useRemoteStore((s) => s.showToast);
   const [open, setOpen] = useState(false);
   const [viewArtifactKind, setViewArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
 
-  const race = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
+  const race = useVisibleMobileRace(sessionId);
+  // 隐藏签名 = 关闭那一刻的赛马快照（阶段 / 状态 / updatedAt）；赛马推进后签名变化即自动复活。
+  const signature = race ? raceNoticeSignature(race) : '';
+  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
+  const dismissing = dismissingSig !== null && dismissingSig === signature;
+  const latestSigRef = useRef(signature);
+  useEffect(() => {
+    latestSigRef.current = signature;
+  }, [signature]);
+  const dismissTimerRef = useRef<number | null>(null);
+  const dismissResolveRef = useRef<((ok: boolean) => void) | null>(null);
+  useEffect(
+    () => () => {
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+      if (dismissResolveRef.current) {
+        dismissResolveRef.current(false);
+        dismissResolveRef.current = null;
+      }
+    },
+    [],
+  );
   // P0 轮询：5s 一次。race.updated 推送接入后改为事件驱动，轮询降为 30s 兜底。
   useEffect(() => {
     void refreshRaces(sessionId);
@@ -425,21 +472,35 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
     setViewArtifactKind(null);
   }, [race?.id]);
 
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    // 走针只在有 AI 在跑时启动（stageAt 为空 = 等人工/无在飞回合 → 停表）。
-    if (!race || race.interrupted || race.stageAt == null) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [race, race?.interrupted, race?.stageAt]);
+  const stageTicking = Boolean(race && !race.interrupted && race.stageAt != null && !isTerminalStage(race.stage));
+  // 走针口径 = **本阶段累积的 AI 运行时间**（优先消费主进程 stageElapsedMs + stageClockId
+  // 走契约 347 单调锚点外推；老桌面/单测夹具缺省 stageElapsedMs 时退回 stageAccumulatedMs + liveMs）。
+  const elapsedMs = useMonotonicElapsed({
+    elapsedMs: race?.stageElapsedMs,
+    clockId: race?.stageClockId,
+    ticking: stageTicking,
+    fallbackBaseMs: race ? stageElapsedMs(race.stats, race.stage) : 0,
+    fallbackSinceMs: race?.stageAt,
+  });
 
   // 当前会话在赛马里的角色槽位：hook 必须在 early return 之前无条件执行（React Hook 规则）。
   const currentRole = useMemo(() => (race ? findSessionRole(race, sessionId) : null), [race, sessionId]);
   const isDonePlan = Boolean(race && isTerminalStage(race.stage) && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0));
+  /**
+   * 原地展开只对「正常完赛且已交付最终方案」开放（2026-11-15 用户裁决，契约 576）：
+   * 未完赛（进行中 / 待决策 / 打断 / 报错）与「未交付终态」一律走**整行直达赛马页** ——
+   * 这两种态原地展开只能看到各角色一行状态，既解决不了「选策略 / 定稿批注 / 重试当前阶段」，
+   * 还得再点一次才能进赛马页。
+   */
+  const canExpandInline = Boolean(
+    race && isDonePlan && !raceTerminalNeedsAttention(race) && !race.error,
+  );
+  useEffect(() => {
+    if (!canExpandInline) setOpen(false);
+  }, [canExpandInline]);
   const artifacts = useMemo(
-    () => (race && isDonePlan ? getMobileRaceArtifactEntries(race, t) : []),
-    [race, isDonePlan, t],
+    () => (race && canExpandInline ? getMobileRaceArtifactEntries(race, t) : []),
+    [race, canExpandInline, t],
   );
   // 一键继续的在途态：同 hook 规则，必须在 `if (!race) return null` 之前声明。
   const [resuming, setResuming] = useState(false);
@@ -476,14 +537,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                   ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
                   : t('raceStageDone')
                 : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
-  // 走针口径 = **本阶段累积的 AI 运行时间**（与桌面同源，见桌面 RaceStatusPill 的
-  // 长注释）：已结算累计 `stats[stage].durationMs` + 在飞窗实时增量。两者不重叠
-  // （窗口关闭时既已入账、stageAt 也清空），故相加不重复计数；人工等待自然停表。
-  const stageAccumulatedMs = stageElapsedMs(race.stats, race.stage);
-  const liveMs = race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
-  const elapsedMs = stageAccumulatedMs + liveMs;
   const elapsed = elapsedMs > 0 ? fmtElapsedClock(elapsedMs) : null;
-  const roles = mobileRaceRolesForStage(race, race.stage);
 
   const handleOpenRace = (): void => {
     haptics.impact('light');
@@ -551,10 +605,60 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
       .finally(() => setResuming(false));
   };
 
+  // 左滑隐藏：落库前复核签名（离场动画窗口内赛马有进展则不落库、不谎报「已隐藏」）。
+  const handleDismiss = (): Promise<boolean> => {
+    if (!signature || dismissing) return Promise.resolve(false);
+    const clickedSig = signature;
+    setOpen(false);
+    setDismissingSig(clickedSig);
+    if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
+    if (dismissResolveRef.current) {
+      dismissResolveRef.current(false);
+      dismissResolveRef.current = null;
+    }
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    dismissResolveRef.current = resolve;
+    dismissTimerRef.current = window.setTimeout(() => {
+      dismissTimerRef.current = null;
+      const settledResolve = dismissResolveRef.current;
+      dismissResolveRef.current = null;
+      const committed = latestSigRef.current === clickedSig;
+      if (committed) persistRaceRailDismissed(sessionId, clickedSig);
+      setDismissingSig(null);
+      settledResolve?.(committed);
+    }, 210);
+    return promise;
+  };
+
+  // 撤销隐藏：清掉挂起的落库定时器并删键，行条立刻回来。
+  const handleUndoDismiss = (): void => {
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+    if (dismissResolveRef.current) {
+      dismissResolveRef.current(false);
+      dismissResolveRef.current = null;
+    }
+    persistRaceRailDismissed(sessionId, '');
+    setDismissingSig(null);
+  };
+
   return (
     <RailShell separator={separator}>
+      <SwipeRail
+        onDismiss={handleDismiss}
+        onUndoDismiss={handleUndoDismiss}
+        dismissToastText={t('raceRailDismissToast')}
+        dismissing={dismissing}
+        style={{ background: 'transparent' }}
+      >
       <RailRow style={{ color: 'var(--ink-faint)' }}>
-        <RailRowButton variant="bare" onClick={handleRowClick} expanded={open}>
+        <RailRowButton
+          variant="bare"
+          onClick={canExpandInline ? handleRowClick : handleOpenRace}
+          expanded={canExpandInline ? open : undefined}
+        >
           {/* 行首唯一 20px 图标槽（与其它行条同轴）：赛场马 + 外侧公转/状态点仍在槽内。 */}
           <RailIconSlot className="relative overflow-visible">
             <RaceHorseOrbitIcon
@@ -619,25 +723,27 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
             {t('racePageResume')}
           </button>
         )}
+        {/* 尾标槽（20px、右缘 px-3）与行内主行为同源：未完赛整行（含尾标）直达赛马页，
+            已完赛有最终方案保留原地展开。**删除原 13px `↗`（ArrowUpRight）小图标** ——
+            它与尾标微箭头并排时两个箭头撞脸，且 20×20px 热区在手机上极难点中
+            （2026-11-15 用户报障「从 rail 进入赛马要精准点击那个箭头小图标」，契约 576）。 */}
         <button
           type="button"
-          aria-label={t('racePillOpen')}
-          onClick={handleOpenRace}
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded active:bg-bg-hover"
-          style={{ color: 'var(--ink-faint)' }}
+          tabIndex={-1}
+          aria-hidden
+          onClick={canExpandInline ? handleRowClick : handleOpenRace}
+          className="flex shrink-0 items-center justify-center transition active:opacity-70"
         >
-          <ArrowUpRight size={13} />
+          <RailChevron expanded={canExpandInline && open} />
         </button>
-        {/* 折叠箭头恒为**最右侧尾标槽**（20px、右缘 px-3）：与待办/变更/后台任务同一条竖线。
-            行内动作（返回宿主 / 继续 / ↗）一律排在它左侧。 */}
-        <RailChevron expanded={open} />
       </RailRow>
 
-      {/* 原地展开：使用 collapsible 机制 */}
-      <div className={`collapsible ${open ? 'open' : ''}`}>
-        <div>
-          <div className="space-y-1 px-3 pb-2 pt-1 border-t" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
-            {isDonePlan ? (
+      {/* 原地展开：仅「正常完赛且已交付最终方案」开放（未完赛整行直达赛马页，契约 576），
+          使用 collapsible 机制 */}
+      {canExpandInline && (
+        <div className={`collapsible ${open ? 'open' : ''}`}>
+          <div>
+            <div className="space-y-1 px-3 pb-2 pt-1 border-t" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
               <div className="space-y-1">
                 {artifacts.map((a) => (
                   <div
@@ -684,57 +790,24 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                   </div>
                 ))}
               </div>
-            ) : (
-              roles.map((role) => {
-                const view = race.roleViews[role];
-                const cfg = race.roles[role];
-                const hasSession = !!race.sessions[role];
-                const status = mobileMemberStatus(view, hasSession, race.interrupted);
-                const statusText =
-                  status === 'finished'
-                    ? `${t('racePillFinished')} 🏁`
-                    : status === 'running'
-                      ? t('racePillRunningShort')
-                      : status === 'stopped'
-                        ? t('racePillStopped')
-                        : t('racePillWaiting');
-                return (
-                  <div
-                    key={role}
-                    onClick={handleOpenRace}
-                    className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11px] active:opacity-70 transition cursor-pointer"
-                  >
-                    {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
-                    <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
-                      {t(MOBILE_ROLE_KEYS[role])}
-                    </span>
-                    <span
-                      className="shrink-0 text-[10px]"
-                      style={{
-                        color:
-                          status === 'running' || status === 'finished'
-                            ? 'var(--accent)'
-                            : status === 'stopped'
-                              ? 'var(--warn)'
-                              : 'var(--ink-faint)',
-                        fontWeight: status === 'running' || status === 'finished' ? 500 : 400,
-                      }}
-                    >
-                      {statusText}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                      {view?.activity ?? ''}
-                    </span>
-                  </div>
-                );
-              })
-            )}
+              {/* 展开区底部保留「打开赛马视图」通栏入口：完赛态删除主行 `↗` 后，
+                  仍需一处明确入口进赛马页（看完整赛程 / 审计 / 各选手产物）。 */}
+              <button
+                type="button"
+                onClick={handleOpenRace}
+                className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-[11px] font-medium text-ink-soft transition active:opacity-70"
+              >
+                <span>{t('racePillOpen')}</span>
+                <ChevronRight size={12} className="shrink-0 text-ink-faint" />
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      )}
+      </SwipeRail>
 
-      {/* 产物正文查看抽屉：点击具体产物的查看时弹出 */}
-      {isDonePlan && (
+      {/* 产物正文查看抽屉：点击具体产物的查看时弹出（与原地展开同口径） */}
+      {canExpandInline && (
         <RaceArtifactSheet
           race={race}
           raceId={race.id}

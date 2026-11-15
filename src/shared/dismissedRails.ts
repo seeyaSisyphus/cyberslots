@@ -38,3 +38,38 @@ export function serializeDismissedSignatures(value: Record<string, string | unde
   }
   return JSON.stringify(clean);
 }
+
+export type DismissPersistFn = (storageKey: string, value: Record<string, string | undefined>) => void;
+
+/** 更新单条「按 id 键控的行条关闭/隐藏签名」并按需落盘（双端 store 共用；
+ *  `omitEmpty` 为 true 时，空串签名删键而非落 `""`）。 */
+export function commitDismissSignature(
+  current: Record<string, string | undefined>,
+  id: string,
+  signature: string,
+  persist?: DismissPersistFn,
+  storageKey?: string,
+  omitEmpty = false,
+): Record<string, string | undefined> {
+  const next = { ...current };
+  if (omitEmpty && !signature) delete next[id];
+  else next[id] = signature;
+  if (persist && storageKey) persist(storageKey, next);
+  return next;
+}
+
+/** 从一组按会话 id 键控的关闭签名表中移除 `id` 并逐表落盘（会话删除清理共用）。 */
+export function clearSessionDismissMaps<K extends string>(
+  keys: Record<K, string>,
+  state: Record<NoInfer<K>, Record<string, string | undefined>>,
+  id: string,
+  persist: DismissPersistFn,
+): Record<K, Record<string, string | undefined>> {
+  const patch = {} as Record<K, Record<string, string | undefined>>;
+  for (const field of Object.keys(keys) as K[]) {
+    const next = { ...state[field], [id]: undefined };
+    persist(keys[field], next);
+    patch[field] = next;
+  }
+  return patch;
+}

@@ -240,6 +240,14 @@ describe('RaceStatusPill · pillMemberStatus', () => {
     const race = makeRace({ stage: 'planning' });
     expect(pillMemberStatus(race, 'racerA', undefined, 'sA')).toBe('running');
   });
+
+  it('★ 后台挂起等 drain（idle + backgroundPending=true）→ 保持 running，不误报「已停止」', () => {
+    const race = makeRace({ stage: 'planning' });
+    expect(pillMemberStatus(race, 'racerA', makeMeta('idle'), 'sA', true)).toBe('running');
+    // error / closed 优先级高于后台挂起（故障与关闭不得被后台挂起掩盖）。
+    expect(pillMemberStatus(race, 'racerA', makeMeta('error'), 'sA', true)).toBe('stopped');
+    expect(pillMemberStatus(race, 'racerA', makeMeta('closed'), 'sA', true)).toBe('stopped');
+  });
 });
 
 describe('RaceStatusPill · pillActivityForRace', () => {

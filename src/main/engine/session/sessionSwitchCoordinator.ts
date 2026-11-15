@@ -131,12 +131,12 @@ export class SessionSwitchCoordinator {
   async appendBusyHandoverNote(branchSessionId: string, worktreeForked: boolean): Promise<void> {
     const text = worktreeForked
       ? L(
-          '源会话在派生期间有任务执行：分支保留复制时的消息内容，并按崩溃重启语义收口进行中状态；代码按复制时现状携带，可能包含进行中的改动，消息与文件不是原子快照；后续进展请查看源会话。',
-          'The source session had work running while this branch was derived: this branch keeps the messages as copied and settles in-progress states as a crash recovery would; code is carried as it was at copy time and may include in-flight edits, so messages and files are not an atomic snapshot. Follow the source session for further progress.',
+          '源会话在切换时有任务执行：分支保留切换时的消息记录和代码，未完成的步骤显示为已取消；后续进展请查看源会话。',
+          'The source session had work running during the switch. This branch keeps the messages and code from that moment; unfinished steps are shown as canceled. Follow the source session for further progress.',
         )
       : L(
-          '源会话在派生期间有任务执行：分支保留复制时的消息内容，并按崩溃重启语义收口进行中状态；后续进展请查看源会话。',
-          'The source session had work running while this branch was derived: this branch keeps the messages as copied and settles in-progress states as a crash recovery would. Follow the source session for further progress.',
+          '源会话在切换时有任务执行：分支保留切换时的消息记录，未完成的步骤显示为已取消；后续进展请查看源会话。',
+          'The source session had work running during the switch. This branch keeps the messages from that moment; unfinished steps are shown as canceled. Follow the source session for further progress.',
         );
     await this.host.appendSystemNote(branchSessionId, {
       kind: 'system',

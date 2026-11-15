@@ -23,6 +23,7 @@ import { asSessionLifecycleFacet, asSubagentConfigurable, type FacetedEngineAdap
 import type { EngineCliUpdateBlocker } from '../engineCliUpdate';
 import { cliUpdateBlockersOf, type CliUpdateBusyFacts } from '../cliUpdateBusyGate';
 import type { MessageStore } from '../messageStore';
+import { persistAskUserAnswer } from './askUserPatch';
 import type { LiveSession } from './sessionTypes';
 
 export interface SubagentHost {
@@ -56,6 +57,8 @@ export interface SubagentHost {
   ) => void;
   syncContextWindowForModel: (sessionId: string, modelId: string) => void;
   getPermissionInterceptor: () => ((requestId: string, optionId?: string) => boolean) | undefined;
+  dispatchPermissionRoute?: (requestId: string, optionId?: string | string[], note?: string) => boolean;
+  resetEngineBgTasks?: (s: LiveSession) => void;
   getOnSubagentApplyStatus: () => ((status: SubagentApplyStatus) => void) | undefined;
   getOnEngineIdleForCliUpdate: () => ((engine: EngineId) => void) | undefined;
   listEngineIds: () => readonly EngineId[];
@@ -394,9 +397,13 @@ export class SessionSubagentCoordinator {
     for (const s of this.host.sessions.values()) {
       if (s.meta.engine !== engine) continue;
       this.host.flushBackgroundUsage(s.meta.id, s.adapter);
-      s.bgTasks?.reset();
-      s.bgTasks?.dispose();
-      s.bgTasks = undefined;
+      if (this.host.resetEngineBgTasks) {
+        this.host.resetEngineBgTasks(s);
+      } else {
+        s.bgTasks?.reset();
+        s.bgTasks?.dispose();
+        s.bgTasks = undefined;
+      }
       if (s.adapter) {
         const adapter = s.adapter;
         this.host.markRetiredEpoch(s);
@@ -468,38 +475,20 @@ export class SessionSubagentCoordinator {
     optionId?: string | string[],
     note?: string,
   ): void {
-    if (this.host.getPermissionInterceptor()?.(requestId, Array.isArray(optionId) ? optionId[0] : optionId)) {
+    const routedOption = Array.isArray(optionId) ? (optionId.length > 1 ? optionId : optionId[0]) : optionId;
+    const singleOption = Array.isArray(optionId) ? optionId[0] : optionId;
+    persistAskUserAnswer(
+      this.host.getMessages(sessionId),
+      (id, updater) => this.host.messageStore.patch(sessionId, id, updater),
+      requestId,
+      optionId,
+      note,
+    );
+    if (
+      this.host.dispatchPermissionRoute?.(requestId, routedOption, note) ||
+      this.host.getPermissionInterceptor()?.(requestId, singleOption)
+    ) {
       return;
-    }
-    const cleanNote = note?.trim();
-    if (cleanNote || optionId !== undefined) {
-      try {
-        const ids = this.host
-          .getMessages(sessionId)
-          .filter((m) => m.kind === 'ask_user' && m.requestId === requestId)
-          .map((m) => m.id);
-        for (const id of ids) {
-          this.host.messageStore.patch(sessionId, id, (m) =>
-            m.kind !== 'ask_user' || m.requestId !== requestId
-              ? m
-              : {
-                  ...m,
-                  answeredNote: cleanNote ? note : m.answeredNote,
-                  answeredOptionId:
-                    (Array.isArray(optionId) ? optionId[0] : optionId) ??
-                    (cleanNote
-                      ? m.answeredOptionId && m.answeredOptionId !== '__cancelled__'
-                        ? m.answeredOptionId
-                        : '__note__'
-                      : '__cancelled__'),
-                  answeredOptionIds: Array.isArray(optionId) ? optionId : m.answeredOptionIds,
-                  resolvedAt: Date.now(),
-                },
-          );
-        }
-      } catch {
-        /* best effort */
-      }
     }
     this.host.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
   }

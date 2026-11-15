@@ -38,7 +38,6 @@ import type { MessageStore } from '../messageStore';
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { asSessionLifecycleFacet } from '../EngineAdapter';
-import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders';
 import { applyMarkReadMetaPatch, type MarkReadOptions } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { RemoteQueueAckTracker } from './remoteQueueAckTracker';
@@ -67,6 +66,7 @@ export interface LifecycleOpsHost {
     | 'revertSafety'
     | 'undoLastRevert'
     | 'link'
+    | 'absorb'
     | 'undoPreview'
     | 'undoRevert'
     | 'dropMark'
@@ -88,7 +88,7 @@ export interface LifecycleOpsHost {
   readonly scanSettle: Map<string, Promise<void>>;
   getTarget: () => RenderTarget | undefined;
   require: (sessionId: string) => LiveSession;
-  policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat'>) => SessionPolicy;
+  policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>) => SessionPolicy;
   effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
   makeScratchDir: (id: string) => string;
   forkWindowFor: (engine: EngineId, modelId: string, persisted?: number) => Promise<number | undefined>;
@@ -119,8 +119,11 @@ export interface LifecycleOpsHost {
   abortPendingDispatches: (sessionId: string) => boolean;
   clearSubagentTranscriptCache: (sessionId: string) => void;
   flushBackgroundUsage: (sessionId: string, adapterOverride?: LiveSession['adapter']) => void;
-  getBrowserTools: () => BrowserToolProvider | undefined;
-  getComputerTools: () => ComputerToolProvider | undefined;
+  hasActiveDerived?: (sessionId: string) => boolean;
+  isHandovering?: (sessionId: string) => boolean;
+  closeOrderingSession?: (sessionId: string) => void;
+  resetEngineBgTasks: (s: LiveSession) => void;
+  releaseBuiltinMcpSession: (sessionId: string) => void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   onSessionClosed: (sessionId: string) => void;
   pruneSubagentApplyPending: (sessionId: string) => void;
@@ -225,8 +228,9 @@ export class SessionLifecycleOpsCoordinator {
       workspaceId: workspace?.id,
       workspaceRoots: effectiveRoots,
       worktree: worktreeMeta,
+      derivedKind: req.raceId ? 'raceRole' : req.derivedKind,
       raceId: req.raceId,
-      parentId: req.raceId ? req.parentSessionId : undefined,
+      parentId: req.raceId || req.derivedKind === 'xagent' ? req.parentSessionId : undefined,
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
       modelId,
       effort: req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined,
@@ -361,6 +365,22 @@ export class SessionLifecycleOpsCoordinator {
       return;
     }
     this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+  }
+
+  absorbChanges(hostSessionId: string, sourceSessionId: string): void {
+    const host = this.host.sessions.get(hostSessionId);
+    const source = this.host.sessions.get(sourceSessionId);
+    if (!host || !source || !host.meta.cwd || !source.meta.cwd) return;
+    if (!isSameWorkspacePath(host.meta.cwd, source.meta.cwd)) {
+      log.warn('changes', 'derived session cwd differs from host; skip change absorbing', {
+        hostSessionId,
+        sourceSessionId,
+        hostCwd: host.meta.cwd,
+        sourceCwd: source.meta.cwd,
+      });
+      return;
+    }
+    this.host.changes.absorb(hostSessionId, sourceSessionId, host.meta.cwd);
   }
 
   linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void {
@@ -576,10 +596,12 @@ export class SessionLifecycleOpsCoordinator {
     }
     if (archived && !this.host.policyOf(s.meta).archivable) {
       throw new Error(
-        L(
-          '赛马角色会话不可归档（随赛马收官自动结束）',
-          'Race role sessions cannot be archived (they end with the race)',
-        ),
+        s.meta.derivedKind === 'xagent'
+          ? L('子代理派生会话不可归档（随任务结束自动销毁）', 'Derived subagent sessions cannot be archived')
+          : L(
+              '赛马角色会话不可归档（随赛马收官自动结束）',
+              'Race role sessions cannot be archived (they end with the race)',
+            ),
       );
     }
     if (
@@ -596,6 +618,11 @@ export class SessionLifecycleOpsCoordinator {
     if (archived && this.host.raceActiveForHost(sessionId)) {
       throw new Error(
         L('名下赛马进行中，结束后才能归档', 'A race under this session is running — finish it before archiving'),
+      );
+    }
+    if (archived && this.host.hasActiveDerived?.(sessionId)) {
+      throw new Error(
+        L('名下子代理运行中，结束后才能归档', 'Subagent tasks under this session are running — finish them before archiving'),
       );
     }
     s.meta.archived = archived;
@@ -674,6 +701,7 @@ export class SessionLifecycleOpsCoordinator {
     s.closedByUser = true;
     s.runtimeGen = (s.runtimeGen ?? 0) + 1;
     this.host.markRetiredEpoch(s);
+    this.host.closeOrderingSession?.(sessionId);
     this.host.bumpAdapterEpoch(s);
     this.host.clearPendingSteerEcho(sessionId);
     this.host.cancelTurnRetry(sessionId, 'closed', false);
@@ -686,8 +714,8 @@ export class SessionLifecycleOpsCoordinator {
     s.adapter = undefined;
     await adapter?.dispose().catch(() => undefined);
     this.host.forgetSessionRuntimeStateOnClose(sessionId);
-    void this.host.getBrowserTools()?.releaseSession?.(sessionId)?.catch(() => undefined);
-    void this.host.getComputerTools()?.releaseSession?.(sessionId)?.catch(() => undefined);
+    const handovering = this.host.isHandovering?.(sessionId) ?? false;
+    this.host.releaseBuiltinMcpSession(sessionId);
     try {
       rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), {
         force: true,
@@ -696,17 +724,23 @@ export class SessionLifecycleOpsCoordinator {
       /* ignore */
     }
     s.meta.status = 'closed';
-    s.bgTasks?.reset();
-    s.bgTasks?.dispose();
-    s.bgTasks = undefined;
+    if (handovering) {
+      this.host.resetEngineBgTasks(s);
+    } else {
+      s.bgTasks?.reset();
+      s.bgTasks?.dispose();
+      s.bgTasks = undefined;
+    }
     if (s.bgAlive > 0 || s.bgPending > 0) {
       s.bgAlive = 0;
       s.bgPending = 0;
       this.host.forward(sessionId, { type: 'background.status', change: 'reset', alive: 0, pending: 0 });
     }
     await this.host.messageStore.evict(sessionId).catch(() => undefined);
-    this.host.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
-    this.host.onSessionClosed(sessionId);
+    if (!handovering) {
+      this.host.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
+      this.host.onSessionClosed(sessionId);
+    }
     this.host.pruneSubagentApplyPending(sessionId);
     log.info('session', 'session closed', {
       sessionId,
@@ -725,7 +759,7 @@ export class SessionLifecycleOpsCoordinator {
       ![...this.host.sessions.values()].some(
         (x) => x.meta.id !== sessionId && this.host.sharesWorktree(x.meta.worktree, wt),
       );
-    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat) {
+    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat && deletedMeta.derivedKind !== 'xagent') {
       const pre = await this.host.worktree.precheckDelete(wt);
       if (pre.dirty) {
         throw this.host.createWorktreeError(

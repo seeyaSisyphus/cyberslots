@@ -28,6 +28,9 @@ export function createAntigravitySessionRecovery(deps: {
       await deps.accountPool.cancelUsage(slot);
     },
     markRestricted: (slot) => deps.accountPool.markRestricted(slot),
+    activateSlot: (slot) => {
+      deps.accountPool.activateSlot(slot);
+    },
     handover: (sessionId, slot, replayOriginal) => deps.handover(sessionId, slot, replayOriginal),
     announce: deps.announce,
     resume: deps.resume,

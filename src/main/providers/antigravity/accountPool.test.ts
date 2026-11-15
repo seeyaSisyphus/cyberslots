@@ -433,6 +433,7 @@ describe('accountPool · /usage 缓存与并发', () => {
 describe('accountPool · findFailover 选号', () => {
   it('当前槽硬额度耗尽 → 冷却并切到可用槽', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
     const queried: number[] = [];
     const pool = makePool(
       root,
@@ -451,6 +452,7 @@ describe('accountPool · findFailover 选号', () => {
 
   it('Claude 通道周额度耗尽时切到仍有 thirdParty 余额的账号 2', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
     const thirdParty = (weekly: number, fiveHour: number): WindowInput[] => [
       ...GEMINI_READY,
       ['thirdParty', 'weekly', weekly],
@@ -463,6 +465,8 @@ describe('accountPool · findFailover 选号', () => {
 
   it('候选槽额度未知时顺序后移，不误判为可用', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
     const queried: number[] = [];
     const pool = makePool(
       root,
@@ -480,6 +484,7 @@ describe('accountPool · findFailover 选号', () => {
 
   it('额度耗尽且 reset 缺失 → 冷却回退 5 分钟', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
     const pool = makePool(
       root,
       async (account) => account.slot === 1
@@ -493,6 +498,7 @@ describe('accountPool · findFailover 选号', () => {
 
   it('Argon 只按独立周桶判定：Gemini 主池全满也救不了 Argon 耗尽', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
     const queried: number[] = [];
     const pool = makePool(
       root,
@@ -575,6 +581,8 @@ describe('accountPool · findFailover 选号', () => {
 
   it('冷却中的候选槽直接跳过，过期后才重新查询', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
     seedState(root, { version: 1, activeSlot: 1, accounts: { 2: { cooldownUntil: 5000 }, 3: { cooldownUntil: 500 } } });
     const clock = { now: 1000 };
     const queried: number[] = [];
@@ -598,6 +606,8 @@ describe('accountPool · findFailover 选号', () => {
 
   it('仅 5h 耗尽时冷却取 5h 重置而非 weekly，且 /usage 恢复可用后立即清掉陈旧冷却', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
     const clock = { now: 1_000 };
     let slot2FiveHour = 0;
     const thirdParty = (fiveHour: number, weekly: number): WindowInput[] => [
@@ -834,6 +844,7 @@ describe('accountPool · restricted 熔断', () => {
 
   it('候选槽 /usage 返回 403 → 整条链停止并持久化 restrictedAt', async () => {
     const root = makeRoot();
+    seedCredentials(root, 2);
     const queried: number[] = [];
     const pool = makePool(
       root,
@@ -1080,5 +1091,403 @@ describe('accountPool · 强制刷新与选择提交', () => {
     await expect(first).resolves.toMatchObject({ status: 'error', error: '额度查询已被更新请求取代' });
     expect(pool.snapshot().accounts[0]?.status).toBe('ready');
     expect(calls).toBe(2);
+  });
+});
+
+describe('accountPool · 并发换号探测复用与串行化', () => {
+  it('同源槽同通道并发 findFailover 复用同一轮 /usage 探测，不互相误杀为 unconfirmed', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedCredentials(root, 4);
+    let releaseFirstProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => { releaseFirstProbe = resolve; });
+    const queriedSlots: number[] = [];
+
+    const pool = makePool(root, async (account) => {
+      queriedSlots.push(account.slot);
+      if (account.slot === 3) {
+        await probeGate;
+        return quota(GEMINI_EMPTY, 2000);
+      }
+      if (account.slot === 4) return quota(GEMINI_READY, 2000);
+      return quota(GEMINI_EMPTY, 2000);
+    }, () => 1000);
+
+    const p1 = pool.findFailover(3, 'gemini-4-hydrogen');
+    const p2 = pool.findFailover(3, 'gemini-4-hydrogen');
+    const p3 = pool.findFailover(3, 'gemini-4-hydrogen');
+    await Promise.resolve();
+    releaseFirstProbe();
+
+    await expect(Promise.all([p1, p2, p3])).resolves.toEqual([
+      { kind: 'switch', slot: 4 },
+      { kind: 'switch', slot: 4 },
+      { kind: 'switch', slot: 4 },
+    ]);
+    expect(queriedSlots).toEqual([3, 1, 2, 4]);
+  });
+
+  it('不同通道并发 findFailover 排队串行探测，各自切到可用候选槽', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    let releaseGemini!: () => void;
+    const geminiGate = new Promise<void>((resolve) => { releaseGemini = resolve; });
+
+    const pool = makePool(root, async (account) => {
+      if (account.slot === 1) {
+        await geminiGate;
+        return quota([...GEMINI_EMPTY, ['thirdParty', '5h', 0, 5000], ['thirdParty', 'weekly', 0, 6000]], 2000);
+      }
+      if (account.slot === 2) {
+        return quota([...GEMINI_READY, ['thirdParty', '5h', 0, 5000], ['thirdParty', 'weekly', 0, 6000]], 2000);
+      }
+      return quota([...GEMINI_EMPTY, ['thirdParty', '5h', 1, 7000], ['thirdParty', 'weekly', 1, 8000]], 2000);
+    }, () => 1000);
+
+    const geminiFailover = pool.findFailover(1, 'gemini-4-hydrogen');
+    const claudeFailover = pool.findFailover(1, 'claude-opus-5-5');
+    await Promise.resolve();
+    releaseGemini();
+
+    await expect(geminiFailover).resolves.toEqual({ kind: 'switch', slot: 2 });
+    await expect(claudeFailover).resolves.toEqual({ kind: 'switch', slot: 3 });
+  });
+
+  it('共享探测因 cancelUsage 中断返回 unconfirmed 时，仍在等待的合流方会重探一次并切号', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 3);
+    seedCredentials(root, 4);
+    let attempts = 0;
+    let releaseFirstAttempt!: () => void;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseFirstAttempt = resolve; });
+
+    const pool = makePool(root, async (account) => {
+      if (account.slot === 3) {
+        attempts += 1;
+        if (attempts === 1) {
+          markFirstStarted();
+          await gate;
+          throw new AntigravityUsageError('protocol', '额度查询已取消');
+        }
+        return quota(GEMINI_EMPTY, 2000);
+      }
+      if (account.slot === 4) return quota(GEMINI_READY, 2000);
+      return quota(GEMINI_EMPTY, 2000);
+    }, () => 1000);
+
+    const canceledCaller = pool.findFailover(3, 'gemini-4-hydrogen');
+    const survivingCaller = pool.findFailover(3, 'gemini-4-hydrogen');
+    await firstStarted;
+    await pool.cancelUsage(3);
+    releaseFirstAttempt();
+
+    await expect(canceledCaller).resolves.toEqual({ kind: 'unconfirmed' });
+    await expect(survivingCaller).resolves.toEqual({ kind: 'switch', slot: 4 });
+    expect(attempts).toBe(2);
+  });
+});
+
+describe('accountPool · 舰队动态增删槽位与磁盘发现', () => {
+  it('多账号平台可动态新增与移除槽位（>= 5）并在重启后保留，默认 1–4 保持旧格式', async () => {
+    const root = makeRoot();
+    const pool = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    expect(pool.getSlots()).toEqual([1, 2, 3, 4]);
+
+    const added5 = pool.addSlot();
+    expect(added5.accounts.map((a) => a.slot)).toEqual([1, 2, 3, 4, 5]);
+    const added6 = pool.addSlot();
+    expect(added6.accounts.map((a) => a.slot)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(readState(root)).toMatchObject({ slots: [1, 2, 3, 4, 5, 6] });
+
+    seedCredentials(root, 5);
+    pool.setActiveSlot(5);
+    expect(pool.activeSlot).toBe(5);
+    expect(existsSync(join(root, 'accounts', 'slot-5'))).toBe(true);
+
+    // 移除当前激活槽 5：清理目录并将 activeSlot 回退到 1
+    const afterRemove5 = await pool.removeSlot(5);
+    expect(afterRemove5.activeSlot).toBe(1);
+    expect(afterRemove5.accounts.map((a) => a.slot)).toEqual([1, 2, 3, 4, 6]);
+    expect(existsSync(join(root, 'accounts', 'slot-5'))).toBe(false);
+
+    // 新建实例从 accounts.json 恢复自定义槽位列表
+    const reloaded = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    expect(reloaded.getSlots()).toEqual([1, 2, 3, 4, 6]);
+
+    // 移除槽 6 后若回到 [1, 2, 3, 4]，持久化省略 slots 字段与旧版完全兼容
+    await reloaded.removeSlot(6);
+    expect(reloaded.getSlots()).toEqual([1, 2, 3, 4]);
+    expect('slots' in JSON.parse(readFileSync(join(root, 'accounts.json'), 'utf8'))).toBe(false);
+
+    await expect(reloaded.removeSlot(1)).rejects.toThrow(/槽 1/);
+  });
+
+  it('磁盘已存在 accounts/slot-7 目录时冷启动自动发现并纳入舰队', () => {
+    const root = makeRoot();
+    seedCredentials(root, 7);
+    const pool = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    expect(pool.getSlots()).toEqual([1, 2, 3, 4, 7]);
+    expect(pool.snapshot().accounts.find((a) => a.slot === 7)).toMatchObject({ slot: 7, configured: true, isolated: true });
+  });
+
+  it('非隔离平台禁止新增或移除槽位', async () => {
+    const root = makeRoot();
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath: join(root, 'fake-agy.cjs'),
+      now: () => 1000,
+      queryUsage: async () => quota(GEMINI_READY),
+      isolatedCredentialsSupported: false,
+    });
+    pools.push(pool);
+    expect(() => pool.addSlot()).toThrow(/共享凭据/);
+    await expect(pool.removeSlot(2)).rejects.toThrow(/共享凭据/);
+  });
+});
+
+describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
+  it('跳过未配置空槽与粘性 auth-required 槽，不触发额外 /usage 探测也不创建空目录', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 3);
+    seedCredentials(root, 4);
+    // 槽 2 未配置凭据；槽 3 有 authRequiredAt（晚于凭据 mtime）；槽 4 正常可用
+    const now = Date.now() + 5_000;
+    seedState(root, { version: 1, activeSlot: 1, accounts: { 3: { authRequiredAt: now - 100 } } });
+    const queried: number[] = [];
+    const pool = makePool(root, async (account) => {
+      queried.push(account.slot);
+      return account.slot === 1 ? quota(GEMINI_EMPTY, now) : quota(GEMINI_READY, now);
+    }, () => now);
+
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 4 });
+    expect(queried).toEqual([1, 4]);
+    expect(existsSync(join(root, 'accounts', 'slot-2'))).toBe(false);
+  });
+
+  it('Claude / Argon 切换自动 0ms 跳过纯 Gemini 账号（即使来自冷启动 quota-cache.json）', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedCredentials(root, 5);
+    writeFileSync(
+      join(root, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          // 槽 2、槽 3 为普通账号：仅有 gemini 桶，无 thirdParty / argon
+          2: quota(GEMINI_READY, 500),
+          3: quota(GEMINI_READY, 500),
+        },
+      }),
+    );
+    const queried: number[] = [];
+    const pool = makePool(root, async (account) => {
+      queried.push(account.slot);
+      if (account.slot === 1) {
+        return quota([
+          ...GEMINI_READY,
+          ['thirdParty', '5h', 0, 5000],
+          ['thirdParty', 'weekly', 0, 6000],
+          ['argon', 'weekly', 0, 7000],
+        ], 1000);
+      }
+      return quota([
+        ...GEMINI_READY,
+        ['thirdParty', '5h', 1, 9000],
+        ['thirdParty', 'weekly', 0.8, 9000],
+        ['argon', 'weekly', 0.9, 9000],
+      ], 1000);
+    }, () => 1000);
+
+    await expect(pool.findFailover(1, 'claude-opus-4-6')).resolves.toEqual({ kind: 'switch', slot: 5 });
+    expect(queried).toEqual([1, 5]);
+  });
+
+  it('Gemini 切换优先消耗纯 Gemini 号、保留含 Claude/Argon 的 Pro 号；纯 Gemini 耗尽后再兜底 Pro 号', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 5);
+    const clock = { now: 1000 };
+    const pool = makePool(root, async (account) => {
+      if (account.slot === 1) return quota(GEMINI_EMPTY, clock.now);
+      if (account.slot === 2) {
+        return quota([
+          ...GEMINI_READY,
+          ['thirdParty', '5h', 1, 9000],
+          ['thirdParty', 'weekly', 1, 9000],
+          ['argon', 'weekly', 1, 9000],
+        ], clock.now);
+      }
+      if (account.slot === 5) {
+        return quota(clock.now >= 40_000 ? GEMINI_EMPTY : GEMINI_READY, clock.now);
+      }
+      return quota(GEMINI_EMPTY, clock.now);
+    }, () => clock.now);
+    pool.addSlot();
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(5, true);
+
+    // 1) 槽 2（全通道 Pro）与槽 5（纯 Gemini）均可用时，Gemini 模型优先切槽 5
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 5 });
+
+    // 2) 稍后纯 Gemini 槽 5 也耗尽（推进时钟避开缓存并刷新槽 5），兜底切回 Pro 槽 2
+    clock.now = 50_000;
+    await pool.queryAccount(5, true);
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+  });
+
+  it('近期内存就绪缓存（<30s 且余量 >=5%）与刚确认耗尽的源槽（<15s）免去重复 /usage 实现 0ms 秒切', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 10_000 };
+    const queried: number[] = [];
+    const pool = makePool(root, async (account) => {
+      queried.push(account.slot);
+      if (account.slot === 1) return quota([['thirdParty', '5h', 0, 60_000], ['thirdParty', 'weekly', 0, 90_000]], clock.now);
+      if (account.slot === 2) return quota([['thirdParty', '5h', 0.8, 60_000], ['thirdParty', 'weekly', 0.5, 90_000]], clock.now);
+      return quota([['thirdParty', '5h', 0.02, 60_000], ['thirdParty', 'weekly', 0.5, 90_000]], clock.now);
+    }, () => clock.now);
+
+    // 先做一次常规刷新使槽 2 进入 <30s ready 缓存，且槽 3 余额 <5%（需实查）
+    await pool.queryAccount(2, true);
+    queried.length = 0;
+
+    // 第一次切换：只查源槽 1，候选槽 2 命中 <30s ready 缓存直接 0ms 秒切（不查槽 2）
+    clock.now = 15_000;
+    await expect(pool.findFailover(1, 'claude-sonnet-4-6')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried).toEqual([1]);
+
+    // 2 秒后源槽 1 再次同通道触发（模拟并发/另一窗口未及换槽）：<15s 内源槽也在冷却中，免复查源槽
+    clock.now = 17_000;
+    queried.length = 0;
+    await expect(pool.findFailover(1, 'claude-sonnet-4-6')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried).toEqual([]);
+
+    // 若候选只剩 <5% 余量（槽 3），不得盲切缓存，必须实时 /usage 核验一次
+    await pool.queryAccount(3, true);
+    await pool.removeSlot(2);
+    clock.now = 20_000;
+    queried.length = 0;
+    await expect(pool.findFailover(1, 'claude-sonnet-4-6')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(queried).toEqual([3]);
+  });
+
+  it('refreshAll 对 8+ 账号舰队限流并发执行（最大 4 路并发）', async () => {
+    const root = makeRoot();
+    for (const s of [2, 3, 4, 5, 6, 7, 8]) seedCredentials(root, s);
+    let active = 0;
+    let maxActive = 0;
+    const pool = makePool(root, async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 10));
+      active -= 1;
+      return quota(GEMINI_READY, 1000);
+    }, () => 1000);
+
+    const snap = await pool.queryAll(true);
+    expect(snap.accounts.map((a) => a.slot)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(snap.accounts.every((a) => a.status === 'ready')).toBe(true);
+    expect(maxActive).toBeGreaterThanOrEqual(2);
+    expect(maxActive).toBeLessThanOrEqual(4);
+  });
+
+  it('显式 Individual quota reached 重置时长可兜底 /usage 短时 available，并钉住冷却跨周期查询与重启直到真正恢复', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 10_000 };
+    let slot1FiveHour = 0.25;
+    let slot1FiveHourReset = clock.now + 4_044_000;
+    const pool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1) {
+          return quota([
+            ['gemini', '5h', slot1FiveHour, slot1FiveHourReset],
+            ['gemini', 'weekly', 0.48, clock.now + 7 * 86_400_000],
+          ], clock.now);
+        }
+        return quota(GEMINI_READY, clock.now);
+      },
+      () => clock.now,
+    );
+
+    // 1) 无显式重置上下文时仍坚守严格 /usage 判定（available → unconfirmed）。
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'unconfirmed' });
+
+    // 2) 带上上游显式 Individual quota reached 重置时长：/usage 验证未受限且未掉登录后即可坐实并切到 2。
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4_044_000 })).resolves.toEqual({
+      kind: 'switch',
+      slot: 2,
+    });
+    expect(readState(root).accounts?.['1']?.cooldowns).toEqual({ gemini: 10_000 + 4_044_000 });
+
+    // 3) 随后周期刷新与冷重启仍看到 /usage=0.25（如 3.8 Flash 有余量而 Hydrogen 耗尽），冷却不得被误清，防止切回 1 打乒乓。
+    clock.now += 300_000;
+    await pool.queryAccount(1, true);
+    expect(readState(root).accounts?.['1']?.cooldowns).toEqual({ gemini: 10_000 + 4_044_000 });
+    const restarted = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1) {
+          return quota([
+            ['gemini', '5h', slot1FiveHour, slot1FiveHourReset],
+            ['gemini', 'weekly', 0.48, clock.now + 7 * 86_400_000],
+          ], clock.now);
+        }
+        return quota(GEMINI_EMPTY, clock.now);
+      },
+      () => clock.now,
+    );
+    expect(readState(root).accounts?.['1']?.cooldowns).toEqual({ gemini: 10_000 + 4_044_000 });
+
+    // 4) 若此时槽 2 也耗尽而槽 3 不可用，槽 1 因钉住冷却会被跳过而不是切回 1。
+    await expect(restarted.findFailover(2, 'gemini-4-hydrogen', { quotaResetMs: 600_000 })).resolves.toEqual({ kind: 'exhausted' });
+
+    // 5) 之后若 /usage 真正恢复满额（0.25 → 1.0），钉住冷却解除并清除。
+    clock.now += 60_000;
+    slot1FiveHour = 1;
+    slot1FiveHourReset += 18_000_000;
+    await restarted.queryAccount(1, true);
+    expect(readState(root).accounts?.['1']).toBeUndefined();
+  });
+
+  it('即使带显式重置时长，遇受限 / 查询失败 / 缺桶 / 未知通道仍严格熔断或拒切，且候选槽浮点底噪视作耗尽', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const pool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1) {
+          return quota([['gemini', '5h', 0.3, 5000], ['gemini', 'weekly', 0.8, 90_000]], 1000);
+        }
+        if (account.slot === 2) {
+          // 浮点底噪残余（0.0004）视作已耗尽，不得选中为可用候选槽。
+          return quota([['gemini', '5h', 0.0004, 5000], ['gemini', 'weekly', 0.8, 90_000]], 1000);
+        }
+        return quota(GEMINI_READY, 1000);
+      },
+      () => 1000,
+    );
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    const missingBucket = makePool(makeRoot(), async () => quota([['gemini', '5h', 0.3, 5000]]), () => 1000);
+    await expect(missingBucket.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
+
+    const failed = makePool(makeRoot(), async () => { throw new AntigravityUsageError('unavailable', 'timeout'); }, () => 1000);
+    await expect(failed.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
+
+    const restricted = makePool(makeRoot(), async () => { throw new AntigravityUsageError('restricted', '403 suspended'); }, () => 1000);
+    await expect(restricted.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'restricted' });
+
+    const unknownChannel = makePool(makeRoot(), async () => quota(GEMINI_READY), () => 1000);
+    await expect(unknownChannel.findFailover(1, 'qwen3-coder', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
   });
 });

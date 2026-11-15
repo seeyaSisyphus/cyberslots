@@ -1,0 +1,115 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import type { EngineEvent } from '@shared/types';
+import type { OpenExecuteToolSummary } from './antigravityBackgroundTask';
+import { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
+import { BackgroundLedger } from '../backgroundLedger';
+
+function makeTracker(options?: {
+  turnActive?: () => boolean;
+  commandArgs?: Record<string, string>;
+  openTools?: OpenExecuteToolSummary<'in_progress'>[];
+}) {
+  const events: EngineEvent[] = [];
+  const upserts: Array<{
+    update: Record<string, unknown>;
+    isUpdate: boolean;
+    extraContent?: Record<string, unknown>;
+    forcedStatus?: string;
+  }> = [];
+  const continueReasons: string[] = [];
+  let failureLatchCleared = 0;
+
+  const background = new BackgroundLedger(
+    { emit: (s) => events.push({ type: 'background.status', ...s }), log: () => undefined },
+    { pendingChannel: true, pendingTtlMs: 5_000 },
+  );
+
+  const tracker = new AntigravityBackgroundCommandTracker({
+    background,
+    emit: (ev) => events.push(ev),
+    upsertTool: (update, isUpdate, extraContent, forcedStatus) => {
+      upserts.push({ update, isUpdate, extraContent: extraContent as Record<string, unknown> | undefined, forcedStatus });
+    },
+    getCommandArg: (callId) => options?.commandArgs?.[callId],
+    listOpenExecuteTools: () => options?.openTools ?? [],
+    isTurnActive: options?.turnActive ?? (() => true),
+    clearFailureLatch: () => {
+      failureLatchCleared += 1;
+    },
+    continueTurn: (reason) => continueReasons.push(reason),
+  });
+
+  return { tracker, background, events, upserts, continueReasons, getFailureLatchCleared: () => failureLatchCleared };
+}
+
+describe('AntigravityBackgroundCommandTracker', () => {
+  it('tracks task-<n> background execute commands, settles on completion, and resets cleanly', () => {
+    const ctx = makeTracker({ commandArgs: { 'call-1': 'npm run build' } });
+
+    ctx.tracker.track(
+      {
+        toolCallId: 'call-1',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: sess/task-7\nTask Description: build' } }],
+      },
+      'in_progress',
+      'Run build',
+    );
+    expect(ctx.tracker.hasCall('call-1')).toBe(true);
+    expect(ctx.background.hasPending()).toBe(true);
+    expect(ctx.events.some((e) => e.type === 'background.task.upsert' && e.task.id === 'sess/task-7' && e.task.status === 'running')).toBe(true);
+
+    // Non-terminal update keeps background tracking intact
+    const keep = ctx.tracker.resolveToolUpdateExtra('call-1', 'in_progress', { toolCallId: 'call-1' }, { text: 'working' });
+    expect(keep).toEqual({ text: 'working' });
+
+    // Waiting input updates task view to waiting
+    ctx.tracker.markWaiting({ taskId: 'sess/task-7', text: 'Continue? [y/N]' });
+    expect(ctx.events.some((e) => e.type === 'background.task.upsert' && e.task.id === 'sess/task-7' && e.task.status === 'waiting')).toBe(true);
+
+    // Task completion closes card, settles detail/ledger, clears failure latch, and continues turn
+    ctx.tracker.settle({ taskId: 'sess/task-7', text: 'done', output: 'ok', exitCode: 0 }, true);
+    expect(ctx.tracker.hasCall('call-1')).toBe(false);
+    expect(ctx.getFailureLatchCleared()).toBe(1);
+    expect(ctx.continueReasons).toEqual(['background-task']);
+    expect(ctx.upserts.some((u) => u.update.toolCallId === 'call-1' && u.forcedStatus === 'completed')).toBe(true);
+    expect(ctx.events.some((e) => e.type === 'background.task.settled' && e.taskId === 'sess/task-7' && e.status === 'completed')).toBe(true);
+
+    // Track a second active task so clear() resets open detail entries
+    ctx.tracker.track(
+      {
+        toolCallId: 'call-2',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: sess/task-8\nTask Description: test' } }],
+      },
+      'in_progress',
+      'Run test',
+    );
+    ctx.tracker.clear();
+    expect(ctx.events.some((e) => e.type === 'background.task.reset')).toBe(true);
+  });
+
+  it('promotes open execute tools at turn end, links late task-<n>, and strips background on direct terminal update', () => {
+    const promoteCtx = makeTracker({
+      openTools: [{ id: 'call-open', title: 'sleep 20', command: 'sleep 20', status: 'in_progress' }],
+    });
+
+    promoteCtx.tracker.promoteAtTurnEnd([]);
+    expect(promoteCtx.tracker.hasCall('call-open')).toBe(true);
+    expect(promoteCtx.tracker.unlinked).toHaveLength(1);
+    expect(promoteCtx.upserts.some((u) => u.update.toolCallId === 'call-open' && u.extraContent?.background === true)).toBe(true);
+
+    // Late task-<n> links cleanly without changing ledger key
+    promoteCtx.tracker.linkUnlinked('sess/task-99');
+    expect(promoteCtx.tracker.unlinked).toHaveLength(0);
+    expect(promoteCtx.tracker.byTask.get('sess/task-99')?.ledgerKey).toBe('call:call-open');
+
+    // Direct terminal update without receipt strips background and settles ledger
+    const stripped = promoteCtx.tracker.resolveToolUpdateExtra('call-open', 'failed', { toolCallId: 'call-open' }, { text: 'boom' });
+    expect(stripped).toEqual({ background: false, text: 'boom' });
+    expect(promoteCtx.tracker.hasCall('call-open')).toBe(false);
+    expect(promoteCtx.events.some((e) => e.type === 'background.task.settled' && e.taskId === 'call:call-open' && e.status === 'failed')).toBe(true);
+
+    // Prevent unused vi import warning check
+    expect(vi).toBeDefined();
+  });
+});

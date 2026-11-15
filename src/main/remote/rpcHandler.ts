@@ -19,7 +19,7 @@ import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import { SKILL_TARGET_IDS } from '@shared/extensionRegistry';
 import { getSharedSkillService, SkillService } from '../extension/skillService';
 import { normalizeExpectedHash, skillProposalStatuses } from '../extension/skillProposalStatus';
-import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SkillTargetId, SubagentApplyStatus, SteerCancelResult, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SkillTargetId, SubagentApplyStatus, SteerCancelResult, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
   TurnUsageCostRequest,
   WorkflowAgentTranscript,
   TowerInboxView,
@@ -28,14 +28,14 @@ import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapsh
 import {
   ENGINE_LABELS,
   LEGACY_OMP_RPC_HIDDEN_MODELS_DELTA_KEY,
-  OMP_BASE_EFFORTS,
   coerceEngineId,
 } from '@shared/types';
 import { engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
-import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { antigravityAccountRpc, hydrateAntigravityAccountCatalog, warmAntigravityAccountCatalog } from './antigravityAccounts';
-import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
-import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
+import { antigravityWarmupRpc, validateAndMergeWarmupPatch } from './antigravityWarmupRpc';
+import { sanitizeRemoteSttPatch } from './sttPatch';
+import { dispatchXAgentRpc, sanitizeXAgentPublicPatch, xagentDigestFields, type XAgentRemotePort } from './xagentRpc';
+import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import { extractFileChips } from '@shared/fileChips';
@@ -78,9 +78,8 @@ import {
   type SessionSummary,
   type SessionRuntimeView,
   type RemotePushDeviceView,
-    type RemoteEngineModelOption,
-    type RemoteEngineSettingsCatalog,
-    type RemoteSlashItem,
+  type RemoteEngineSettingsCatalog,
+  type RemoteSlashItem,
     type WorktreeMergePrecheckRpcResult,
     type WorktreePendingSummary,
     type WorktreeQuickCommitResult,
@@ -104,11 +103,18 @@ import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { sanitizeKimiSubagentModel, type SettingsStore } from '../config/settings';
-import { readEngineConfigs } from '../config/engineConfigs';
+import {
+  DSH_CATALOG_BUDGET_MS,
+  OPENCODE_CATALOG_BUDGET_MS,
+  getEngineSettingsCatalog,
+  invalidateEngineSettingsCatalog,
+  listAvailableEngines,
+  loadEngineConfigsSnap,
+  settleSegment,
+} from '../engine/engineCatalogFacade';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
 import { getQoderCatalog } from '../engine/qoder/qoderCatalog';
-import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from '../engine/qoder/qoderCatalogProbe';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import { assertFsEditAllowed } from '../fs/guard';
@@ -166,11 +172,10 @@ import { queryOmpQuota } from '../usage/ompQuota';
 import { listSlashItems } from '../slash/slashService';
 import { buildTencentAsrWsUrl, generateTencentVoiceId } from '../stt/tencent/TencentAsrAuth';
 import { issueVertexClientToken } from '../stt/vertex/VertexAuth';
-import { GEMINI_TRANSCRIBE_LIVE_MODEL, resolveVertexCredentialsPatch, type STTProviderType } from '@shared/stt';
+import { GEMINI_TRANSCRIBE_LIVE_MODEL } from '@shared/stt';
 import type { TerminalService } from '../terminal/TerminalService';
 import { SCREENCAST_ERR } from './inputUnlock';
 import type { ScreencastHub } from './screencastHub';
-import { withTimeout } from '../util/async';
 const SCOPE = 'remote.rpc';
 
 /** 技能提案保存的结构化失败（手机端据 code 分流文案，不解析文案）。 */
@@ -419,12 +424,13 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   if (p.computerUse !== undefined) {
     if (typeof p.computerUse === 'boolean') patch.computerUse = p.computerUse;
   }
-  if (p.antigravityAutoSwitch !== undefined) {
-    if (typeof p.antigravityAutoSwitch === 'boolean') patch.antigravityAutoSwitch = p.antigravityAutoSwitch;
+  if (typeof p.antigravityAutoSwitch === 'boolean') patch.antigravityAutoSwitch = p.antigravityAutoSwitch;
+  if (p.antigravityWarmup !== undefined) {
+    const merged = validateAndMergeWarmupPatch(p.antigravityWarmup, current.antigravityWarmup);
+    if (!merged.ok) return null;
+    patch.antigravityWarmup = merged.value;
   }
-  if (p.computerUseMode !== undefined) {
-    if (p.computerUseMode === 'foreground' || p.computerUseMode === 'background') patch.computerUseMode = p.computerUseMode;
-  }
+  if (p.computerUseMode === 'foreground' || p.computerUseMode === 'background') patch.computerUseMode = p.computerUseMode;
     if (p.fullLoadRttMs !== undefined) {
       if (typeof p.fullLoadRttMs === 'number' && Number.isFinite(p.fullLoadRttMs)) {
         patch.fullLoadRttMs = Math.max(50, Math.min(2000, Math.round(p.fullLoadRttMs)));
@@ -587,63 +593,11 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     patch.subagentRoles = p.subagentRoles as AppSettings['subagentRoles'];
   }
   if (p.stt !== undefined) {
-    if (p.stt && typeof p.stt === 'object' && !Array.isArray(p.stt)) {
-      const rawStt = p.stt as Record<string, unknown>;
-      const curStt = current.stt;
-      const curTencent = curStt?.tencentAsr;
-      const curVertex = curStt?.vertex;
-
-      let nextTencent = curTencent;
-      if (rawStt.tencentAsr && typeof rawStt.tencentAsr === 'object' && !Array.isArray(rawStt.tencentAsr)) {
-        const t = rawStt.tencentAsr as Record<string, unknown>;
-        nextTencent = {
-          secretId: typeof t.secretId === 'string' ? t.secretId.trim() : (curTencent?.secretId ?? ''),
-          secretKey: typeof t.secretKey === 'string' && t.secretKey.trim().length > 0 ? t.secretKey : (curTencent?.secretKey ?? ''),
-          appId: typeof t.appId === 'string' ? t.appId.trim() : curTencent?.appId,
-          engineModelType: typeof t.engineModelType === 'string' && t.engineModelType.trim() ? t.engineModelType.trim() : (curTencent?.engineModelType ?? '16k_zh'),
-          voiceFormat: typeof t.voiceFormat === 'number' ? t.voiceFormat : (curTencent?.voiceFormat ?? 1),
-          filterDirty: typeof t.filterDirty === 'number' ? t.filterDirty : (curTencent?.filterDirty ?? 0),
-          filterModal: typeof t.filterModal === 'number' ? t.filterModal : (curTencent?.filterModal ?? 0),
-          filterPunc: typeof t.filterPunc === 'number' ? t.filterPunc : (curTencent?.filterPunc ?? 0),
-          convertNumMode: typeof t.convertNumMode === 'number' ? t.convertNumMode : (curTencent?.convertNumMode ?? 1),
-          hotwordId: typeof t.hotwordId === 'string' ? t.hotwordId.trim() : curTencent?.hotwordId,
-          customizationId: typeof t.customizationId === 'string' ? t.customizationId.trim() : curTencent?.customizationId,
-        };
-      }
-
-      // Vertex 凭据：与腾讯云同口径——私钥传空串表示「保留原有」，绝不因手机端
-      // 未回传私钥（它本来就看不到）而把已配置的凭据清空。
-      // 拆解/归一化的单一实现在 @shared/stt（与桌面 sanitize 同口径）。
-      let nextVertex = curVertex;
-      if (rawStt.vertex && typeof rawStt.vertex === 'object' && !Array.isArray(rawStt.vertex)) {
-        const resolved = resolveVertexCredentialsPatch(rawStt.vertex as Record<string, unknown>, curVertex);
-        if (resolved) nextVertex = resolved;
-      }
-
-      const rawProvider = rawStt.provider;
-      const provider: STTProviderType =
-        rawProvider === 'tencent-asr' || rawProvider === 'gemini-vertex'
-          ? rawProvider
-          : (curStt?.provider ?? 'tencent-asr');
-
-      patch.stt = {
-        enabled: typeof rawStt.enabled === 'boolean' ? rawStt.enabled : (curStt?.enabled ?? false),
-        provider,
-        languageCodes: Array.isArray(rawStt.languageCodes)
-          ? rawStt.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
-          : (curStt?.languageCodes ?? []),
-        customVocabulary: Array.isArray(rawStt.customVocabulary)
-          ? rawStt.customVocabulary
-              .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-              .map((c) => c.trim())
-              .slice(0, 1000)
-          : (curStt?.customVocabulary ?? []),
-        ...(nextVertex ? { vertex: nextVertex } : {}),
-        ...(nextTencent ? { tencentAsr: nextTencent } : {}),
-      };
-    }
+    const sttPatch = sanitizeRemoteSttPatch(p.stt, current.stt);
+    if (sttPatch) patch.stt = sttPatch;
   }
-
+  const xagentPatch = sanitizeXAgentPublicPatch(p.xagent, current);
+  if (xagentPatch) patch.xagent = xagentPatch;
 
   return patch;
 }
@@ -683,120 +637,8 @@ const SEND_DEDUPE_TTL_MS = 120_000;
 /** goal 提交的同 nonce 去重（独立于 send：同 nonce 语义各管各的通道）。 */
 const goalInFlight = new Map<string, SendInFlightEntry>();
 
-/** 引擎目录快照缓存（engine.listAvailable）。SWR 口径：
- *  - 新鲜窗口（60s）内直接命中；
- *  - 过期也**立即返回旧值**并单飞后台重探 —— 探测是 spawn CLI 的秒级重操作
- *    （kimi/codex --version + 各引擎快照读取，Windows 上尤慢），手机「新建
- *    对话」每次打开都现探会卡数秒；可用性属弱一致数据，旧值无害。
- *  - force=true 才绕过缓存同步等全新结果。 */
-const ENGINES_SNAP_FRESH_MS = 60_000;
-let enginesCache: { at: number; snap: EngineConfigsSnapshot } | null = null;
-let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
-
-/** 手机端引擎目录整包缓存（engine.settingsCatalog）。目录探测要 spawn omp CLI +
- *  走 opencode serve / dsh server 代理，单次实测 4–46s；设置页每次进入「引擎」分类
- *  都会拉一次，缓存后重复调用（切引擎 chip、重进设置页）秒回。
- *  新鲜窗口内直接命中，过期重探；force=true 绕过（显式刷新入口）。
- *  refresh=true 只绕本缓存（不向各段传播 force）—— 手机端「重试」按钮用。 */
-const ENGINE_CATALOG_FRESH_MS = 60_000;
-let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog } | null = null;
-let engineCatalogLoading: Promise<RemoteEngineSettingsCatalog> | null = null;
-
-/** 作废聚合目录缓存（模块级，故导出为函数供**两条写入路径**调用：手机 RPC
- *  `settings.update` 与桌面 `IPC.settingsSet`）。
- *
- *  为什么必须：`visibility.rows` 与 `models` 都随隐藏黑名单变化，而缓存 TTL 是 60s。
- *  一端刚隐藏一个模型、另一端立刻拉目录会命中旧缓存 → 看到改动前的目录，用户侧表现为
- *  「开关点了没反应 / 列表不更新」。目录探测本身是秒级重操作，故这里只作废、不预热。
- *
- *  **世代号**（不只是置空）：置空只管「已有缓存」，管不住**在途加载** —— 在途那份 build
- *  读的是作废前的 settings，落地时若只看「缓存为空」就会把旧目录重新装回去、还白拿
- *  60s TTL（用户隐藏后整整一分钟看不到变化）。世代号让在途结果自知过期、拒绝装缓存。 */
-let engineCatalogGeneration = 0;
-/** 在途那次 build 所属的世代（与 `engineCatalogLoading` 同生命周期）。
- *  合流前必须比对：作废后仍合流会把过期目录当成本次结果交出去。 */
-let engineCatalogLoadingGen = -1;
-/** build 序号：refresh 会新开一次 build；旧 build 后落地时不得回写缓存（否则
- *  用户显式重试拿到的新目录会被更早的旧结果覆盖）。 */
-let engineCatalogLoadSeq = 0;
-
-export function invalidateEngineSettingsCatalog(): void {
-  engineCatalogGeneration += 1;
-  engineCatalogCache = null;
-}
-
-/** 单引擎目录段的**硬预算** —— 聚合目录是「快照式」的：当下拿得到什么就给什么，
- *  绝不为了等一个慢段/挂段把整包扣住。
- *
- *  为什么必须有这层（线上实证，本机主进程日志全量聚合）：
- *  - dsh 段 `DshCatalogService.get()` 首行 `await host.ensure()`，就绪上限 75s、
- *    失败要等子进程 exit 才 reject（健康冷启动 p50 23.8s / max 39.7s；失败
- *    spawn→exit p50 12.9s / max 80.4s）。整包曾因此被扣到 57.6s / 64.4s / 75.5s。
- *  - opencode 段 `getCatalog()` 同样 `await ensure()`，其就绪上限 30s
- *    （健康 spawn→ready p50 2.4s / max 15.5s）。
- *  - 而 `engine.settingsCatalog` 的 54 次调用里 p50 = 1ms（缓存命中）：这个 RPC
- *    正常态是**瞬时**的，被单段拖到分钟级完全不可接受。
- *
- * 取值依据：
- *  - DSH 5s：只覆盖「dsh 服务已在跑（ensure 立即返回）时的本地目录 RPC」——
- *    实测暖路径（ready → 目录拉取）n=16 全部 ≤0.1s，5s 有 50 倍余量。冷启动
- *    （p50 23.8s）一律不等，改由其就绪后的**自愈作废**兜（见 engineSettingsCatalog）。
- *    调大这个常量只会让每次调用都多等，不会提高 dsh 段的命中率 —— 除非实测
- *    暖路径 p90 逼近 5s（届时按日志里的 'model catalog fetched' 分位回调）。
- *  - OPENCODE 15s：其自身 HTTP 拉取超时是 12s（OpencodeServerHost.getCatalog），
- *    15s 覆盖正常路径，同时把「挂住不退出」从 30s 收到 15s。
- *  - omp 不加包装：fetchOmpCatalog 内部已有 15s 硬超时且**恒 resolve**
- *    （超时也返回 {models:[], error}），已是硬上界；再包一层是冗余。 */
-export const DSH_CATALOG_BUDGET_MS = 5_000;
-export const OPENCODE_CATALOG_BUDGET_MS = 15_000;
-
-/** 三段引擎目录的公共形状（三个数据源都把失败编码为 resolve 的 `error` 字段，
- *  成功则给 `models`）。只取自愈判据用得到的两个字段，避免为此 import 三套目录类型。 */
-type SegmentCatalog = { models: ReadonlyArray<unknown>; error?: string };
-
-/** 段级结算：超预算/失败/段缺失一律收敛为 null（= 本次没有该段），绝不向上抛。
- *  被放弃的原 promise 仍会在后台跑完并落各自的进程级缓存（三段都写在**内层**
- *  promise 上），这正是「自愈作废」的前提。 */
-function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promise<T | null> {
-  const settled = budgetMs > 0 ? withTimeout(p, budgetMs, `${label} 目录探测超预算`) : p;
-  return settled.catch(() => null);
-}
-
-
-const availabilityFromSnap = engineAvailabilityFromSnapshot;
-
-/** 单飞重探：并发调用共享同一 Promise（失败同样传播，调用方各自兜）；
- *  完成/失败都清在途标记。 */
-function startEngineSnapLoad(settings: SettingsStore): Promise<EngineConfigsSnapshot> {
-  if (enginesLoading) return enginesLoading;
-  const opts = {
-    claudeCliPath: settings.get().claudeCliPath,
-    dshCliPath: settings.get().dshCliPath,
-    dshSourceDir: settings.get().dshSourceDir,
-    piCliPath: settings.get().piCliPath,
-    qoderCliPath: settings.get().qoderCliPath,
-    antigravityCliPath: settings.get().antigravityCliPath,
-  };
-  const p = readEngineConfigs(opts).then((snap) => {
-    enginesCache = { at: Date.now(), snap };
-    return snap;
-  });
-  const chained = p.finally(() => {
-    enginesLoading = null;
-  });
-  enginesLoading = chained;
-  return chained;
-}
-
-async function loadEngineSnap(force: boolean, settings: SettingsStore): Promise<EngineConfigsSnapshot> {
-  // 强制刷新或首次：同步等一轮探测（单飞合并并发）。
-  if (force || !enginesCache) return startEngineSnapLoad(settings);
-  // 新鲜窗口内直接命中。
-  if (Date.now() - enginesCache.at < ENGINES_SNAP_FRESH_MS) return enginesCache.snap;
-  // 过期：立即回旧值，后台单飞刷新供下次使用（失败静默，保留旧缓存）。
-  void startEngineSnapLoad(settings).catch(() => undefined);
-  return enginesCache.snap;
-}
+/** 从 `@main/engine/engineCatalogFacade` 透传给现有调用方与测试的常量/作废函数。 */
+export { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, invalidateEngineSettingsCatalog };
 
 export class RpcHandler {
   constructor(
@@ -830,6 +672,7 @@ export class RpcHandler {
          *  缺省时经 composition 唯一工厂兜底（测试/容错构造），不复制业务逻辑；
          *  生产入口 `main/index.ts` 显式注入同一实例。 */
         application?: ApplicationServices;
+        xagent?: XAgentRemotePort;
     },
   ) {}
 
@@ -848,237 +691,28 @@ export class RpcHandler {
     }));
   }
 
-  /** engine.listAvailable 数据源（remoteService 转发用）。 */
+  /** engine.listAvailable 数据源（remoteService 转发用，委托 engineCatalogFacade）。 */
   async engineList(force: boolean): Promise<EngineInfo[]> {
-    const snap = await loadEngineSnap(force, this.deps.settings);
-    const avail = availabilityFromSnap(snap);
-    const order = this.deps.settings.get().engineOrder;
-    return order.map((id) => ({ id, label: ENGINE_LABELS[id], available: avail[id] }));
+    return listAvailableEngines(force, this.deps.settings);
   }
 
-  /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录。
-   *  整包缓存 + 单飞：目录探测是秒级～数十秒的重操作，重复调用（切引擎 chip、
-   *  重进设置页）必须秒回；force=true 才重探。
-   *  refresh=true 只绕**本聚合缓存**（不向各段传播 force）—— 手机端「重试」按钮用：
-   *  段级失败（如 dsh 启动失败）时若仍走缓存，60s 内重试永远得到同一份缺段目录。
-   *  refresh 会透传给 opencode 段（跳过 host 对未就绪目录的 10s 重拉节流），但
-   *  **不传播 force**：opencode 段的 force 语义是「杀掉 serve 进程再拉」，一个
-   *  重试按钮不该顺手结束在途回合。 */
+  /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录（委托 engineCatalogFacade）。 */
   async engineSettingsCatalog(force: boolean, ctx?: RpcCtx, refresh = false): Promise<RemoteEngineSettingsCatalog> {
-    if (!force && !refresh && engineCatalogCache && Date.now() - engineCatalogCache.at < ENGINE_CATALOG_FRESH_MS) {
-      if (ctx) ctx.diag = { cache: 'hit', ageMs: Date.now() - engineCatalogCache.at };
-      return engineCatalogCache.data;
-    }
-    if (!force && !refresh && engineCatalogLoading && engineCatalogLoadingGen === engineCatalogGeneration) {
-      // 与另一次加载合流：耗时含「等前一次」的时间，必须标明，否则会误判成本次加载慢。
-      // **世代号必须比对**：作废后（隐藏黑名单变更）在途那份读的是旧 settings，
-      // 合流等于把过期目录当作本次结果交给调用方 —— 手机端会看到「刚隐藏的模型还在」。
-      // 世代不符就不合流，往下走新开一次 build。
-      if (ctx) ctx.diag = { cache: 'coalesced' };
-      return engineCatalogLoading;
-    }
-    const t0 = Date.now();
-    // 世代号：作废（隐藏黑名单变更）可能发生在本次 build 的 await 期间。在途这份读的是
-    // 作废前的 settings，落地时若只看「缓存为空」就会把旧目录重新装回去、白拿 60s TTL。
-    const gen = engineCatalogGeneration;
-    const loadSeq = ++engineCatalogLoadSeq;
-    const load = this.buildEngineSettingsCatalog(force, refresh).then(({ data, pending }) => {
-      // 作废竞态守卫：加载期间黑名单变过 → 这份目录已过期，不装缓存（下次调用重探）。
-      // 仍把 data 返回给本次调用方（它已经等到了，给旧值好过给错误）。
-      if (gen !== engineCatalogGeneration) return data;
-      // 被更新的 refresh/force build 超越：本次结果不写缓存（调用方仍拿到自己的 data）。
-      if (loadSeq !== engineCatalogLoadSeq) return data;
-      engineCatalogCache = { at: Date.now(), data };
-      // ── 自愈：被预算放弃的段在后台跑完后，若它**确实拿到了可用目录**，就作废
-      //    本聚合缓存，让下一次调用即刻补上该段（不必等 60s 新鲜窗口过期）。
-      //    判据必须看**落地值**而不是「有没有 resolve」：dsh/opencode/omp 三个数据源
-      //    都把失败编码为 resolve 的 `{models:[], error}`（不是 reject），若按
-      //    resolve 就作废，则 dsh 持续慢失败（其 dshRpc 超时 12s > 5s 预算）时
-      //    缓存会被反复作废、每次调用都重付预算 —— 比不加这层更糟。
-      //    身份守卫：只作废「仍是本次那一份」的缓存，防 force 并发覆写后误清新值。
-      for (const p of pending) {
-        void p.then(
-          (seg) => {
-            // 只看「拿到目录」这一个信号：错误值（error 非空）与 reject 一视同仁忽略。
-            const usable = !!seg && !seg.error && seg.models.length > 0;
-            if (usable && engineCatalogCache?.data === data) engineCatalogCache = null;
-          },
-          () => undefined,
-        );
-      }
-      return data;
-    });
-    let tracked: Promise<RemoteEngineSettingsCatalog>;
-    tracked = load.finally(() => {
-      if (engineCatalogLoading === tracked) {
-        engineCatalogLoading = null;
-        engineCatalogLoadingGen = -1;
-      }
-      // 成因：冷加载还是 force 重探、实际构建耗时（含各引擎目录 spawn）。
-      // 线上 15.1s 那次就是这条 —— 只有数字没有成因，无法判断该不该加缓存。
-      if (ctx) ctx.diag = { cache: 'miss', force, refresh, buildMs: Date.now() - t0 };
-    });
-    engineCatalogLoading = tracked;
-    engineCatalogLoadingGen = gen;
-    return tracked;
+    return getEngineSettingsCatalog(
+      {
+        settings: this.deps.settings,
+        opencodeHost: this.deps.opencodeHost,
+        dshCatalog: this.deps.dshCatalog,
+        warmAntigravity: warmAntigravityAccountCatalog,
+        onOcProviderNames: (names) => this.deps.service.setModelProviderNames('opencode', names),
+      },
+      {
+        force,
+        refresh,
+        onDiag: ctx ? (diag) => { ctx.diag = diag; } : undefined,
+      },
+    );
   }
-
-  /** 构建聚合目录。返回 `{ data, pending }`：`pending` = 被预算放弃的段原 promise，
-   *  调用方据此注册「段就绪即作废聚合缓存」的自愈回调。
-   *
-   *  各段独立预算（见 DSH/OPENCODE_CATALOG_BUDGET_MS）：任一段慢/挂只让自己缺席，
-   *  绝不拖住整包。**载荷契约**：段不可得（超预算/失败/段缺失）→ **不下发该键**，
-   *  手机端据此区分「确实没有该引擎的目录」与「这次没拿到」（类型本就是 Partial，
-   *  无需改线协议）；真实空目录（无 error、models 为空）照常下发，如实表达「确实没有」。 */
-  private async buildEngineSettingsCatalog(
-    force: boolean,
-    refresh = false,
-  ): Promise<{ data: RemoteEngineSettingsCatalog; pending: Promise<SegmentCatalog | null>[] }> {
-    const snap = await loadEngineSnap(force, this.deps.settings);
-    // 各段独立降级；缓存自愈只订阅原始 promise，而非已到期的预算包装。
-    const ocRaw = this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force, refresh) : null;
-    const ompRaw = fetchOmpCatalogCached(force);
-    const dshRaw = this.deps.dshCatalog ? this.deps.dshCatalog.get(force) : null;
-    const probeForce = force || refresh;
-    const qoderRaw = warmQoderCatalog({
-      explicitPath: this.deps.settings.get().qoderCliPath,
-      force: probeForce,
-    }).then((r) => qoderCatalogSnapshotFromProbe(r));
-    const agy = warmAntigravityAccountCatalog(this.deps.settings.get().antigravityCliPath, probeForce, settleSegment);
-    const ps = {
-      oc: ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null),
-      omp: settleSegment(ompRaw, 0, 'omp'),
-      dsh: dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null),
-      qoder: settleSegment(qoderRaw, 15_000, 'qoder'),
-      agy: agy.settled,
-    };
-    const [ocCatalog, ompCatalog, dshCatalog, qoderCatalog, agyCatalog] = await Promise.all([ps.oc, ps.omp, ps.dsh, ps.qoder, ps.agy]);
-    // 被放弃的段：结果非 null 说明它是**自己**落地的（含失败值），无需自愈回调；
-    // null = 本次没拿到，等它的原 promise 落地后作废缓存。
-    const r: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, qoderRaw, agy.raw];
-    const pending = r
-      .filter((_, index) => [ocCatalog, dshCatalog, qoderCatalog, agyCatalog][index] === null)
-      .filter((raw): raw is Promise<SegmentCatalog> => raw !== null);
-    const settings = this.deps.settings.get();
-    const hidden = new Set(hiddenModelSlugs(settings, 'opencode'));
-    const ompHidden = new Set(hiddenModelSlugs(settings, 'omp'));
-    const out: RemoteEngineSettingsCatalog = {};
-
-    // label 语义不变（预拼长名，兼容旧 PWA bundle）；provider/providerLabel 是加法字段
-    // （providerLabel 缺省时由消费端按静态 provider 表回落，见 @shared/modelCatalog）。
-    const modelOption = (value: string, label: string, efforts: string[], provider?: string, providerLabel?: string): RemoteEngineModelOption => ({ value, label, efforts, provider, providerLabel });
-    type CatalogBody = Omit<NonNullable<RemoteEngineSettingsCatalog[EngineId]>, 'defaultEfforts'>;
-    const flatModels = (seg: { error?: string; models: ReadonlyArray<{ slug: string; displayName?: string; efforts?: string[] }> } | null): CatalogBody | undefined => {
-      if (!seg || seg.error) return undefined;
-      return {
-        models: seg.models.map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts ?? [], undefined)),
-      };
-    };
-    const buildVisibility = <T extends { slug: string; displayName?: string; contextWindow?: number }>(
-      list: readonly T[] | undefined,
-      providerId: (m: T) => string,
-      providerName: (m: T) => string,
-      label: (m: T) => string,
-    ) => ({
-      rows: (list ?? []).map((m) => ({
-        slug: m.slug,
-        providerID: providerId(m),
-        providerName: providerName(m),
-        label: label(m),
-        ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
-      })),
-    });
-
-    // 载荷契约：段不可得 → builder 返回 undefined → 不下发该键（手机端据此区分
-    // 「确实没有该引擎目录」与「这次没拿到」，后者走「目录刷新失败 + 重试」）。
-    const engineBuilders: Record<EngineId, () => CatalogBody | undefined> = {
-      codex: () => ({
-        models: (snap.codex.catalogModels ?? []).map((m) =>
-          modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : CODEX_FALLBACK_EFFORTS),
-        ),
-      }),
-      kimi: () => {
-        // kimi 的模型 id 是 config.toml 别名键（可无 `/`）→ provider 只能来自 config 分组。
-        const kimiProviderOf = new Map<string, string>();
-        for (const provider of snap.kimi.providers ?? []) for (const model of provider.models) kimiProviderOf.set(model.alias, provider.id);
-        const aliases = [...new Set((snap.kimi.providers ?? []).flatMap((p) => p.models.map((m) => m.alias)))];
-        return {
-          models: aliases.map((a) => {
-            const entry = (snap.kimi.providers ?? []).flatMap((p) => p.models).find((m) => m.alias === a);
-            return modelOption(a, a, entry?.efforts?.length && entry.efforts.length >= 2 ? entry.efforts : [], kimiProviderOf.get(a));
-          }),
-        };
-      },
-      opencode: () => {
-        if (!ocCatalog || ocCatalog.error) return undefined;
-        return {
-          models: ocCatalog.models
-            .filter((m) => !hidden.has(m.slug))
-            .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.providerID, m.providerName ?? m.providerID)),
-          // 模型展示管理行（**未过滤**黑名单）：label 取**裸展示名**，与桌面 SettingsView 的 VisibilityRow 同源。
-          visibility: buildVisibility(ocCatalog.models, (m) => m.providerID, (m) => m.providerName ?? m.providerID, (m) => m.displayName ?? m.modelID),
-        };
-      },
-      omp: () => {
-        if (!ompCatalog || ompCatalog.error) return undefined;
-        // 目录来自 `omp models --json`，黑名单是 `ompHiddenModels`。
-        return {
-          models: ompCatalog.models
-            .filter((m) => !ompHidden.has(m.slug))
-            .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? [...OMP_BASE_EFFORTS, ...m.efforts] : OMP_BASE_EFFORTS, m.provider)),
-          visibility: buildVisibility(ompCatalog.models, (m) => m.provider, (m) => m.providerName ?? m.provider, (m) => m.displayName ?? m.modelID),
-        };
-      },
-      claude: () => ({
-        // 与桌面设置/赛马/定时任务**同一份**枚举（@shared/engineModelCatalog）
-        models: claudeModelOptions(snap.claude, settings.language).map((m) =>
-          modelOption(m.value, m.label, CLAUDE_EFFORTS),
-        ),
-        // claude 别名槽位 → 展示名：手机端内置代理文案与桌面同源
-        ...(snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
-      }),
-      pi: () => {
-        const piCatalog = getPiCatalog();
-        if (!piCatalog) return undefined;
-        return {
-          models: piCatalog.models.map((m) =>
-            modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider),
-          ),
-        };
-      },
-      qoder: () => flatModels(qoderCatalog),
-      antigravity: () => flatModels(agyCatalog),
-      dsh: () => {
-        if (!dshCatalog || (dshCatalog.error && (dshCatalog.presets?.length ?? 0) === 0)) return undefined;
-        // segUsable 已放行「带 error 但有 presets」的情形 → models 恒取空表，presets 仍在下发。
-        return {
-          models: (!dshCatalog.error ? dshCatalog.models : [])
-            .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? [], m.provider)),
-          presets: dshCatalog.presets.map((p) => ({
-            id: p.id,
-            ...(p.label ? { label: p.label } : {}),
-            ...(p.description ? { description: p.description } : {}),
-            ...(p.isDefault ? { isDefault: true as const } : {}),
-          })),
-          ...(dshCatalog.presetsDegraded ? { presetsDegraded: dshCatalog.presetsDegraded } : {}),
-        };
-      },
-    };
-
-    for (const engine of REMOTE_ENGINE_IDS) {
-      const body = engineBuilders[engine]?.();
-      if (!body) continue;
-      out[engine] = {
-        ...body,
-        defaultEfforts: engineDefaultEfforts(engine),
-      };
-    }
-    // provider 友好名（opencode 的 providerName ≠ providerID）：对话抽屉与设置页组头同源。
-    const ocProviderNames = collectProviderNames(ocCatalog?.models ?? []);
-    if (Object.keys(ocProviderNames).length) this.deps.service.setModelProviderNames('opencode', ocProviderNames);
-    return { data: out, pending };
-  }
-
 
   async handle(method: string, params: Record<string, unknown>, ctx: RpcCtx): Promise<unknown> {
     switch (method) {
@@ -1239,12 +873,17 @@ export class RpcHandler {
       case 'usage.ompQuota':
         return queryOmpQuota(params.force === true);
       case 'antigravity.accounts':
+      case 'antigravity.accountAdd':
+      case 'antigravity.accountRemove':
       case 'antigravity.accountSelect':
       case 'antigravity.accountLogin':
       case 'antigravity.accountAuthSubmit':
       case 'antigravity.accountLoginCancel':
       case 'antigravity.accountLogout':
         return antigravityAccountRpc(method, params, this.deps.settings.get().antigravityCliPath);
+      case 'antigravity.warmupStatus':
+      case 'antigravity.warmupRun':
+        return antigravityWarmupRpc(method, params);
       case 'session.usageCost':
         return this.sessionUsageCost(params);
       case 'session.turnUsageCosts':
@@ -1424,6 +1063,14 @@ export class RpcHandler {
         return this.screencastUnlockInput(params, ctx);
       case 'screencast.stat':
         return this.screencastStat(params);
+      case 'xagent.tasks':
+      case 'xagent.dispatchReturn':
+      case 'xagent.cancel':
+      case 'xagent.composerPresence':
+        return dispatchXAgentRpc(method, params, {
+          xagent: this.deps.xagent,
+          requireSession: (id) => requireRemoteSession(this.deps.sessions, id),
+        });
       default:
         throw new RemoteError(-32601, 'method_not_found');
     }
@@ -1893,6 +1540,7 @@ export class RpcHandler {
         ...digest,
         usage: runtime.usage && runtime.usage.size > 0 ? { used: runtime.usage.used, size: runtime.usage.size } : undefined,
         bg: runtime.bg,
+        ...xagentDigestFields(this.deps.xagent, meta.id, runtime.backgroundTasks),
       };
       out.push(digest);
     }
@@ -2494,7 +2142,6 @@ export class RpcHandler {
     // 撤气泡回显输入框。与桌面渲染层同构：announce 后台投递、状态走事件推送。
     const messageId = randomUUID();
     this.autoTitleRemote(meta.id, text, fileRefPaths);
-    sessions.announceUser(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, messageId);
     // 思考深度所见即所得：与桌面 sendPromptTo 同解析口径。会话显式选档优先；
     // 未显选时 codex/kimi/claude/omp 下发 buildRuntimeView 解析出的默认档，
     // opencode/dsh 无默认声明则不下发、跟随引擎当前档。
@@ -2502,11 +2149,8 @@ export class RpcHandler {
     // sidechat 只读护栏（kimi/opencode）：投引擎文本前置只读指令，气泡仍显示原文
     // （对齐桌面 sendPromptTo 的 enginePrefix 语义；codex 分支由 plan 模式硬隔离）。
     const engineText = meta.sidechat && sidechatNeedsGuard(meta.engine) ? `${SIDECHAT_GUARD}\n\n${text}` : text;
-    // displayText 显式下发：announceUser 先落的是显示文本，若 prompt 落库仍用
-    // engineText，同 id 的原位替换会把护栏写进气泡（与桌面同一条双轨口径）。
-    // .catch 不再静默吞：投递期被中止/启动失败在手机端本不可见（气泡已由
-    // announceUser 落库，refetch 必命中），但必须留痕才能排查「消息在库里、
-    // 引擎没跑」这一类假成功（字段只含 id 与原因，无正文）。
+    // displayText 保持引擎下发文本与气泡文本双轨；投递中止由 session.dispatchAborted 收敛 pending。
+    this.deps.xagent?.onParentUserTurn(meta.id);
     void sessions
       .prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user', { displayText: text })
       .then((delivery) => {
@@ -2576,6 +2220,7 @@ export class RpcHandler {
         // 而**桌面库里那条气泡仍在**，用户按提示重发即产生第二条同文本消息
         //（2026-10-01 审核发现的「已落库却报失败」错位）。
         await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId);
+        this.deps.xagent?.onParentUserTurn(meta.id);
       } catch (err) {
         // 业务错误透传 message（同 sessionUndo 的 4000 模式）：kimi「已有进行中的
         // Goal，请先停止当前回合再改目标」/「引擎不支持原生 Goal」这类可操作指导
@@ -2783,6 +2428,7 @@ export class RpcHandler {
       ...this.ingestFileAttachments(meta, params.fileAttachments),
     ];
     const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, id);
+    if (steered) this.deps.xagent?.onParentUserTurn(meta.id);
     log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered });
     return { ok: true, steered };
   }
@@ -2942,7 +2588,7 @@ export class RpcHandler {
    *  目录**确无展示名**才清表（回落原始 slug）；拉取失败一律跳过，保留旧表防抖动。 */
   private async hydrateEngineCatalog(meta: SessionMeta): Promise<void> {
     try {
-      const snap = await loadEngineSnap(false, this.deps.settings);
+      const snap = await loadEngineConfigsSnap(false, this.deps.settings);
       type HydratedCatalog = {
         efforts?: string[];
         defaultEffort?: string;
@@ -3125,7 +2771,7 @@ export class RpcHandler {
     const wsIds = new Set(this.deps.settings.get().workspaces.map((w) => w.id));
     const metas = this.deps.sessions.list();
     // 项目排序时间用家族时间戳（分支活动 = 项目最近使用），与桌面 NewSessionView 同口径。
-    const familyTimes = computeFamilyTimestamps(metas);
+    const familyTimes = this.deps.sessions.derivedFamilyTimestamps?.(metas) ?? computeFamilyTimestamps(metas);
     const byKey = new Map<string, { cwd: string; latest: number }>();
     for (const s of metas) {
       if (!isRemoteVisible(s)) continue;

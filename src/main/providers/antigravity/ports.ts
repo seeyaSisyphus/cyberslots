@@ -32,4 +32,5 @@ export interface AntigravityRecoveryPoolPort {
   findFailover(slot: AntigravityAccountSlotId, modelId: string): Promise<AntigravityFailoverResult>;
   cancelUsage(slot: AntigravityAccountSlotId): void;
   markRestricted(slot: AntigravityAccountSlotId): void;
+  activateSlot(slot: AntigravityAccountSlotId): void;
 }

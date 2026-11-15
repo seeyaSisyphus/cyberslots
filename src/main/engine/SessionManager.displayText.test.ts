@@ -174,32 +174,6 @@ describe('用户气泡不得泄露引擎信封（选区魔法贴）', () => {
     expect(texts[0]).toBe('定时任务正文');
   });
 
-  it('★ steer 回显取显示文本：排队项引导进回合后气泡无信封', async () => {
-    const sm = makeSM();
-    injectSession(sm, 's1', 'kimi');
-    const texts: string[] = [];
-    const s = (sm as unknown as Internals).sessions.get('s1')!;
-    s.adapter = {
-      prompt: async (t: string) => {
-        texts.push(t);
-      },
-      // 无确认能力的引擎：接受即回显（kimi ACP 路径）
-      steer: async (t: string) => {
-        texts.push(t);
-        return true;
-      },
-      cancel: async () => undefined,
-      dispose: async () => undefined,
-      snapshotInFlightUsage: () => null,
-    };
-    const typed = '改成先判空再初始化';
-    await sm.steer('s1', serializeSelections([codeSel]) + typed, undefined, 'q-1', typed);
-    // 引擎收到信封
-    expect(texts[0]!.startsWith('用户引用了以下代码选区')).toBe(true);
-    // 回显（落库 + 渲染层）只有显示文本
-    const echoed = sm.getMessages('s1').find((m) => m.id === 'q-1');
-    expect(echoed).toMatchObject({ kind: 'user', text: typed });
-  });
 
   it('★ 加载期收敛：历史脏行（信封 + 护栏）就地剥离且幂等', async () => {
     const typed = '这里有必要初始化url吗，时序正确吗';

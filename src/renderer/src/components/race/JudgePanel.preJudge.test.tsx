@@ -183,4 +183,19 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
     expect(short).toBeTruthy();
     expect(short!.className).toBe(fixedClass);
   });
+  it('AI 初审等待态显示实时已耗时（取 turnStartedAt / race.stageAt）', async () => {
+    const now = Date.now();
+    useChatStore.setState({
+      sessions: [{ id: 'sess-pre', forkSeedCount: 0, status: 'running' } as never],
+      ui: { 'sess-pre': { messages: [], turnStartedAt: now - 25_000 } },
+    } as never);
+    const race = makeRace({
+      preJudgeMode: 'suggest',
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', preJudge: 'sess-pre' },
+    });
+    await act(async () => {
+      root.render(<JudgePanel race={race} />);
+    });
+    expect(container.textContent).toContain('25s');
+  });
 });

@@ -1,5 +1,5 @@
 /**
- * antigravity 13 类真实录制 ACP 回放——用真实 `AntigravityAdapter` 公开
+ * antigravity 12 类真实录制 ACP 回放——用真实 `AntigravityAdapter` 公开
  * start/prompt/answerPermission/cancel/dispose 回放录制 wire。
  *
  * 回放方式（与 codex app-server / claude 的录制回放同构）：
@@ -98,7 +98,6 @@ const SCENARIOS = [
   'shell-error',
   'plan',
   'background',
-  'steer',
   'resume',
   'subagent',
 ] as const;
@@ -118,7 +117,6 @@ const EXPECTED_STOP_REASON: Record<ScenarioName, string> = {
   'shell-error': 'end_turn',
   plan: 'end_turn',
   background: 'end_turn',
-  steer: 'end_turn',
   resume: 'end_turn',
   subagent: 'end_turn',
 };
@@ -258,14 +256,24 @@ function recordedModelId(outPayloads: readonly Json[]): string | undefined {
 /**
  * 录制里应产出的可作答卡片数：
  *   · `session/request_permission` → 1 张；
- *   · `elicitation/create` → 表单每个字段 1 张（适配器逐字段提问）。
+ *   · `elicitation/create` → 每个独立问题字段 1 张（配对的 `*_other` 伴生自由文本折叠进主卡）。
  */
 function recordedCardCount(inPayloads: readonly Json[]): number {
   let count = 0;
   for (const payload of inPayloads) {
     if (payload.method === 'elicitation/create') {
-      const properties = asRecord(asRecord(payload.params)?.requestedSchema)?.properties;
-      count += asRecord(properties) ? Object.keys(properties as Json).length : 0;
+      const properties = asRecord(asRecord(asRecord(payload.params)?.requestedSchema)?.properties);
+      if (!properties) continue;
+      for (const [key, raw] of Object.entries(properties)) {
+        if (key.endsWith('_other')) {
+          const base = asRecord(properties[key.slice(0, -'_other'.length)]);
+          const prop = asRecord(raw);
+          if (base && prop?.type === 'string' && !Array.isArray(prop.enum) && !Array.isArray(prop.oneOf)) {
+            continue;
+          }
+        }
+        count += 1;
+      }
       continue;
     }
     if (isServerRequest(payload)) count += 1;
@@ -649,20 +657,6 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   });
 
   const controller: ControllerState = { answered: 0, cancelled: false };
-  // steer：录制里第二个 `session/prompt` 就是注入正文（第一个是 prompt 本身）。
-  const steerText = (() => {
-    const prompts = outPayloads
-      .filter((payload) => payload.method === 'session/prompt')
-      .map((payload) => {
-        const block = Array.isArray(asRecord(payload.params)?.prompt)
-          ? asRecord((asRecord(payload.params)!.prompt as unknown[])[0])
-          : undefined;
-        return asString(block?.text);
-      })
-      .filter((text): text is string => text !== undefined);
-    return prompts[1];
-  })();
-  let steerSent = false;
   const questionAnswer = recordedQuestionAnswer(outPayloads);
   const permissionOption = recordedPermissionOption(outPayloads);
   const unsubscribe = source.subscribe((event) => {
@@ -672,16 +666,6 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
       controller.answered += 1;
       // 公开作答路径：适配器据此写真实 JSON-RPC 应答，假 ACP 服务端的节拍随之继续。
       driver.answerPermission(event.requestId, optionId);
-      return;
-    }
-    // steer 场景：首条增量到达后注入补充 prompt（AG 的 steer = 接力一次 session/prompt）。
-    if (
-      scenario === 'steer' &&
-      !steerSent &&
-      (event.type === 'thinking.delta' || event.type === 'text.delta')
-    ) {
-      steerSent = true;
-      void driver.steer(steerText ?? '').catch(() => undefined);
       return;
     }
     // cancel 场景：首条思考/正文增量到达后触发真实停止（适配器发 session/cancel 通知）。
@@ -1293,9 +1277,29 @@ for (const scenario of SCENARIOS) {
       expect(stripTailClose(requests)).toHaveLength(stripTailClose(data.outPayloads).length);
 
       // 出站帧与录制 out 逐条对齐（同长占位判定）。
+      // 历史 question / question-multi 录制于修复前，客户端会给伴生 `q{n}_other` 多发一个 `"skip"`（4 字符）；
+      // 修复后伴生字段已折叠进主卡，未填写自由文本时不再回传 `q{n}_other`。
+      const stripFoldedOtherSkip = (frame: Json | undefined): Json | undefined => {
+        if (!frame) return frame;
+        const result = asRecord(frame.result);
+        const content = asRecord(result?.content);
+        if (result?.action !== 'accept' || !content) return frame;
+        const cleaned: Json = {};
+        for (const [key, value] of Object.entries(content)) {
+          if (
+            key.endsWith('_other') &&
+            value === '<text:length=4>' &&
+            content[key.slice(0, -'_other'.length)] !== undefined
+          ) {
+            continue;
+          }
+          cleaned[key] = value;
+        }
+        return { ...frame, result: { ...result, content: cleaned } };
+      };
       for (let index = 0; index < data.outPayloads.length; index += 1) {
         const actual = normalizeOutbound([requests[index] ?? {}], data.cwd)[0];
-        const recorded = data.outPayloads[index];
+        const recorded = stripFoldedOtherSkip(data.outPayloads[index]);
         expect(
           matchesRecordedPlaceholder(actual, recorded),
           `${scenario} 第 ${index + 1} 条出站帧与录制不符：${JSON.stringify(actual)} vs ${JSON.stringify(recorded)}`,
@@ -1316,9 +1320,6 @@ for (const scenario of SCENARIOS) {
       }
       const prompt = requests.find((request) => request.method === 'session/prompt');
       expect(asRecord(prompt?.params)?.sessionId).toBe(data.sessionId);
-      if (scenario === 'steer') {
-        expect(requests.filter((request) => request.method === 'session/prompt')).toHaveLength(2);
-      }
       const titleUpdates = data.inPayloads
         .map((payload) => asRecord(asRecord(payload.params)?.update))
         .filter((update): update is Json => update?.sessionUpdate === 'session_info_update');

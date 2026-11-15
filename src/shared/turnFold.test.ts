@@ -2922,6 +2922,46 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
     expect(foldFinishedTurns(stream, msgs)).toEqual(stream);
   });
 
+  it('同回合 steer 用户气泡切开 Worked for，后续工具不回吸到气泡上方', () => {
+    resetCorpusSeq();
+    const before = tool(1, 'read');
+    const after = tool(1, 'shell');
+    const steer = user(1, '引导');
+    const msgs = [user(1, '任务'), before, steer, after, text(1, '完成'), turnEnd(1)];
+    const folded = foldFinishedTurns(buildStream(msgs), msgs);
+    const worked = folded.filter((it) => it.type === 'worked');
+    const idsOf = (items: typeof worked[number]['items']): string[] => items.flatMap((item) => {
+      if (item.type === 'tools') return item.entries.map((entry) => (entry as CorpusMsg).id);
+      return item.type === 'msg' ? [item.msg.id] : [];
+    });
+    expect(worked).toHaveLength(2);
+    expect(new Set(worked.map((it) => it.key)).size).toBe(2);
+    expect(idsOf(worked[0]!.items)).toContain(before.id);
+    expect(idsOf(worked[0]!.items)).not.toContain(after.id);
+    expect(idsOf(worked[1]!.items)).toContain(after.id);
+    expect(folded.findIndex((it) => it.type === 'msg' && it.msg.id === steer.id)).toBeLessThan(
+      folded.findIndex((it) => it.type === 'worked' && it.key === worked[1]!.key),
+    );
+  });
+
+  it('首条用户气泡前已有工具时也切段，不依赖前一条 user 消息', () => {
+    resetCorpusSeq();
+    const before = tool(1, 'read');
+    const steer = user(1, '引导');
+    const after = tool(1, 'shell');
+    const msgs = [before, steer, after, text(1, '完成'), turnEnd(1)];
+    const folded = foldFinishedTurns(buildStream(msgs), msgs);
+    const worked = folded.filter((it) => it.type === 'worked');
+
+    expect(worked).toHaveLength(2);
+    expect(JSON.stringify(worked[0]!.items)).toContain(before.id);
+    expect(JSON.stringify(worked[0]!.items)).not.toContain(after.id);
+    expect(JSON.stringify(worked[1]!.items)).toContain(after.id);
+    expect(folded.findIndex((it) => it.type === 'msg' && it.msg.id === steer.id)).toBeLessThan(
+      folded.findIndex((it) => it.type === 'worked' && it.key === worked[1]!.key),
+    );
+  });
+
   // ── 流尾「是否还有未收尾回合」与 Working… 准入判据（2026-10-13 真机报障：
   //    中止回答后「已停止」统计行下方透出半截 Working…，会话状态投影晚于消息流
   //    落地时旧门控只看 status 就会渲染虚假进行态）。契约 8 的互斥子句在此钉死。
@@ -3396,6 +3436,65 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(agentMessageView({ toolName: undefined })).toBeUndefined();
     // 同名但非代理消息语义（别的引擎自造）→ 解析不出就回落，不会误改动词
     expect(toolLabel({ title: 'Read', toolKind: 'read', toolName: 'read', locations: ['a/b.ts'] } as never)).toEqual({ verb: 'Read', object: 'b.ts' });
+  });
+
+  it('cyberslots-agents 五个 XAgent 工具各自渲染语义动词 + 短对象，不再全落成 Messaged', () => {
+    expect(
+      toolLabel({
+        title: 'agent_spawn',
+        toolKind: 'other',
+        toolName: 'mcp__cyberslots-agents__agent_spawn',
+        content: { text: JSON.stringify({ ok: true, taskId: 'xt-1', engine: 'codex', role: 'auditor', access: 'shared' }) },
+      } as never),
+    ).toEqual({ verb: 'Delegated', object: 'auditor · codex' });
+
+    const waitCall = {
+      title: 'agent_wait',
+      toolKind: 'other',
+      toolName: 'mcp__cyberslots_agents__agent_wait',
+      content: {
+        text: JSON.stringify({
+          ok: true,
+          settled: true,
+          tasks: [{ taskId: 'xt-1', engine: 'codex', role: 'auditor', status: 'completed', resultSummary: 'done' }],
+        }),
+      },
+    };
+    expect(toolLabel(waitCall as never)).toEqual({ verb: 'Waited', object: '1 agent' });
+    expect(agentMessageDetail(waitCall)).toContain('xt-1 (auditor · codex): completed — done');
+
+    expect(
+      toolLabel({
+        title: 'agent_send',
+        toolKind: 'other',
+        toolName: 'cyberslots-agents/agent_send',
+        content: { text: JSON.stringify({ ok: true, taskId: 'xt-1', status: 'running', steered: true }) },
+      } as never),
+    ).toEqual({ verb: 'Messaged', object: 'xt-1' });
+
+    expect(
+      toolLabel({
+        title: 'agent_cancel',
+        toolKind: 'other',
+        toolName: 'agent_cancel',
+        content: { text: JSON.stringify({ ok: true, taskId: 'xt-1', cancelled: true, status: 'cancelled' }) },
+      } as never),
+    ).toEqual({ verb: 'Cancelled', object: 'xt-1' });
+
+    expect(
+      toolLabel({
+        title: 'agent_status',
+        toolKind: 'other',
+        toolName: 'mcp:cyberslots-agents:agent_status',
+        content: { text: JSON.stringify({ ok: true, tasks: [{ taskId: 'xt-1', status: 'running' }, { taskId: 'xt-2', status: 'completed' }] }) },
+      } as never),
+    ).toEqual({ verb: 'Checked', object: '2 agents' });
+
+    // 在途无 JSON 结果时只给语义动词、不造对象
+    expect(toolLabel({ title: 'agent_spawn', toolKind: 'other', toolName: 'mcp__cyberslots-agents__agent_spawn' } as never)).toEqual({
+      verb: 'Delegated',
+      object: undefined,
+    });
   });
 });
 

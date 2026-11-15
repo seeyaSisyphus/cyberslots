@@ -21,9 +21,19 @@ export function shadowRefusalSignature(refusal: ShadowRefusal): string {
 
 export interface ShadowRefusalRender {
   /** 主文案键：一句话说清「什么被停用 + 为什么」。 */
-  key: 'shadowRefusalDriveRoot' | 'shadowRefusalTooLarge' | 'shadowRefusalRepoTooLarge' | 'shadowRefusalScanTimeout';
+  key:
+    | 'shadowRefusalDriveRoot'
+    | 'shadowRefusalTooLarge'
+    | 'shadowRefusalRepoTooLarge'
+    | 'shadowRefusalScanTimeout'
+    | 'shadowRefusalSnapshotFailed';
   /** 补充说明键：后果 + 建议 / 恢复路径（展开后展示）。 */
-  hintKey: 'shadowRefusalDriveRootHint' | 'shadowRefusalTooLargeHint' | 'shadowRefusalRepoTooLargeHint' | 'shadowRefusalScanTimeoutHint';
+  hintKey:
+    | 'shadowRefusalDriveRootHint'
+    | 'shadowRefusalTooLargeHint'
+    | 'shadowRefusalRepoTooLargeHint'
+    | 'shadowRefusalScanTimeoutHint'
+    | 'shadowRefusalSnapshotFailedHint';
   params: Record<string, string | number>;
 }
 
@@ -44,6 +54,12 @@ function sizeParam(bytes: number | undefined): string {
 export function shadowRefusalRender(refusal: ShadowRefusal): ShadowRefusalRender {
   if (refusal.reason === 'drive-root') {
     return { key: 'shadowRefusalDriveRoot', hintKey: 'shadowRefusalDriveRootHint', params: {} };
+  }
+  // 快照写失败（索引被外部进程锁住 / 索引写失败）同为**瞬时**判据：锁解除后
+  // 下一次快照即恢复，故措辞与 scan-timeout 同形 —— 说清「稍后自动恢复」，
+  // 且明确「改动清单仍可见、只是暂不能回退」，避免用户误以为改动丢了。
+  if (refusal.reason === 'snapshot-failed') {
+    return { key: 'shadowRefusalSnapshotFailed', hintKey: 'shadowRefusalSnapshotFailedHint', params: {} };
   }
   // 扫描超时是**瞬时**的（I/O 抖动/机器繁忙），与真超限的后果不同：仓库与已有
   // 基线都还在，稍后自动重扫即恢复。措辞必须说清「稍后自动恢复」，别让用户以为
