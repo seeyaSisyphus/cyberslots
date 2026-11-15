@@ -334,4 +334,84 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     }
   });
 
+  it('支持动态添加/移除舰队槽位，单账号平台隐藏增删按钮', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const fleetPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'm2@example.com' },
+        { slot: 3, isolated: true, configured: false, status: 'auth-required' },
+      ],
+    };
+    const addedPool: AntigravityAccountPoolSnapshot = {
+      ...fleetPool,
+      accounts: [...fleetPool.accounts, { slot: 4, isolated: true, configured: false, status: 'auth-required' }],
+    };
+    const afterRemove3: AntigravityAccountPoolSnapshot = {
+      ...addedPool,
+      accounts: addedPool.accounts.filter((a) => a.slot !== 3),
+    };
+    const afterRemove2: AntigravityAccountPoolSnapshot = {
+      ...afterRemove3,
+      accounts: afterRemove3.accounts.filter((a) => a.slot !== 2),
+    };
+    callMock.mockImplementation(async (method: string, params?: unknown) => {
+      const slot = (params as { slot?: number } | undefined)?.slot;
+      if (method === 'antigravity.accountsGet') return fleetPool;
+      if (method === 'antigravity.accountAdd') return addedPool;
+      if (method === 'antigravity.accountRemove' && slot === 3) return afterRemove3;
+      if (method === 'antigravity.accountRemove' && slot === 2) return afterRemove2;
+      return fleetPool;
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    await click(container, '添加槽位');
+    expect(callMock).toHaveBeenCalledWith('antigravity.accountAdd', {}, 60_000);
+    expect(container.textContent).toContain('账号 4');
+
+    const directRemove = container.querySelector<HTMLButtonElement>('button[aria-label="移除槽位"]');
+    expect(directRemove).toBeTruthy();
+    await act(async () => {
+      directRemove?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(callMock).toHaveBeenCalledWith('antigravity.accountRemove', { slot: 3 }, 60_000);
+
+    const moreBtn = container.querySelector<HTMLButtonElement>('button[aria-label="账号更多操作"]');
+    expect(moreBtn).toBeTruthy();
+    await act(async () => {
+      moreBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(document.body, '移除槽位');
+    expect(callMock).not.toHaveBeenCalledWith('antigravity.accountRemove', { slot: 2 }, 60_000);
+    await click(container, '确认移除');
+    expect(callMock).toHaveBeenCalledWith('antigravity.accountRemove', { slot: 2 }, 60_000);
+
+    callMock.mockImplementation(async () => ({
+      activeSlot: 1,
+      multiAccountSupported: false,
+      accounts: [{ slot: 1, isolated: false, configured: false, status: 'auth-required' }],
+    }));
+    const singleContainer = document.createElement('div');
+    document.body.appendChild(singleContainer);
+    const singleRoot = createRoot(singleContainer);
+    roots.push(singleRoot);
+    await act(async () => {
+      singleRoot.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect([...singleContainer.querySelectorAll('button')].filter((b) => b.textContent?.includes('添加槽位'))).toHaveLength(0);
+    expect(singleContainer.querySelectorAll('button[aria-label="移除槽位"]')).toHaveLength(0);
+  });
 });

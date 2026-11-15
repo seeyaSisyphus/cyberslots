@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Check, Copy, LogOut, MoreHorizontal, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2 } from 'lucide-react';
 
 import {
   antigravityAccountQuotaSummary,
@@ -47,12 +47,16 @@ function MobileAccountOverflowMenu({
   disabled,
   triggerLabel,
   logoutLabel,
+  removeLabel,
   onLogout,
+  onRemove,
 }: {
   disabled: boolean;
   triggerLabel: string;
   logoutLabel: string;
+  removeLabel?: string;
   onLogout: () => void;
+  onRemove?: () => void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -134,6 +138,20 @@ function MobileAccountOverflowMenu({
                 <LogOut size={13} className="shrink-0" />
                 <span>{logoutLabel}</span>
               </button>
+              {onRemove && removeLabel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    close();
+                    onRemove();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12px] font-medium text-err transition active:scale-[0.98] active:bg-err/10"
+                >
+                  <Trash2 size={13} className="shrink-0" />
+                  <span>{removeLabel}</span>
+                </button>
+              )}
             </div>
           </div>,
           document.body,
@@ -154,6 +172,7 @@ export function AntigravityAccounts({
   const [error, setError] = useState<string>();
   const [loginSlot, setLoginSlot] = useState<AntigravityAccountSlotId>();
   const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
+  const [removeSlot, setRemoveSlot] = useState<AntigravityAccountSlotId>();
   const [authDrafts, setAuthDrafts] = useState<AuthDrafts>({});
   const [copiedUrl, setCopiedUrl] = useState(false);
   const onPoolChangeRef = useRef(onPoolChange);
@@ -233,6 +252,7 @@ export function AntigravityAccounts({
     haptic.impact('light');
     setLoginSlot(slot);
     setLogoutSlot(undefined);
+    setRemoveSlot(undefined);
     setDraft(slot, '');
     void call(`login-${slot}`, () => client.call('antigravity.accountLogin', { slot }, 60_000));
   };
@@ -259,6 +279,20 @@ export function AntigravityAccounts({
           <div className="mt-0.5 text-[11.5px] leading-normal text-ink-faint">{t(multiAccount ? 'antigravityAccountsHint' : 'antigravitySingleAccountHint')}</div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          {multiAccount && (
+            <button
+              type="button"
+              disabled={busy !== undefined}
+              onClick={() => {
+                haptic.impact('light');
+                void call('add-slot', () => client.call('antigravity.accountAdd', {}, 60_000));
+              }}
+              className="flex h-8 items-center gap-1 whitespace-nowrap rounded-xl border border-line/50 bg-bg-panel/75 px-2.5 text-[11px] font-medium text-ink-soft transition active:scale-[0.95] active:bg-bg-hover active:text-ink disabled:opacity-40"
+            >
+              <Plus size={13} />
+              <span>{t('antigravityAddSlot')}</span>
+            </button>
+          )}
           <button
             type="button"
             aria-label={t('antigravityRefreshQuotas')}
@@ -277,7 +311,7 @@ export function AntigravityAccounts({
       {visibleAccounts.length > 0 && (
         <SettingGroup>
           {visibleAccounts.map((account) => {
-            const { active, configured, needsLogin, showSelect, showAuthAction } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
+            const { active, configured, needsLogin, showSelect, showAuthAction, showRemove } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
             const login = account.login;
             const loginReady = login?.status === 'ready';
             const showLogin = !loginReady && (loginSlot === account.slot || login !== undefined);
@@ -297,7 +331,7 @@ export function AntigravityAccounts({
                       {account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot })}
                     </div>
                   </div>
-                  {(showSelect || showAuthAction) && (
+                  {(showSelect || showAuthAction || showRemove) && (
                     <div className="flex shrink-0 items-center justify-end gap-1.5">
                       {showSelect && (active ? (
                         <span className="inline-flex h-7 items-center gap-1 whitespace-nowrap px-1.5 text-[11px] font-medium text-accent">
@@ -323,8 +357,16 @@ export function AntigravityAccounts({
                           triggerLabel={t('antigravityAccountActions')}
                           logoutLabel={t('antigravityLogout')}
                           onLogout={() => {
+                            setRemoveSlot(undefined);
                             setLogoutSlot(account.slot);
                           }}
+                          {...(showRemove ? {
+                            removeLabel: t('antigravityRemoveSlot'),
+                            onRemove: () => {
+                              setLogoutSlot(undefined);
+                              setRemoveSlot(account.slot);
+                            },
+                          } : {})}
                         />
                       ) : (
                         <>
@@ -336,6 +378,25 @@ export function AntigravityAccounts({
                           >
                             {busy === `login-${account.slot}` ? <BrandSpinner size={12} color="var(--accent)" /> : t('antigravityLogin')}
                           </button>
+                          {showRemove && (
+                            <button
+                              type="button"
+                              aria-label={t('antigravityRemoveSlot')}
+                              disabled={busy !== undefined}
+                              onClick={() => {
+                                haptic.impact('light');
+                                if (configured) {
+                                  setLogoutSlot(undefined);
+                                  setRemoveSlot(account.slot);
+                                } else {
+                                  void call(`remove-${account.slot}`, () => client.call('antigravity.accountRemove', { slot: account.slot }, 60_000));
+                                }
+                              }}
+                              className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-faint transition active:scale-[0.95] active:bg-err/10 active:text-err disabled:opacity-40"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
                         </>
                       ))}
                     </div>
@@ -407,6 +468,41 @@ export function AntigravityAccounts({
                       className="flex h-8 items-center justify-center gap-1.5 rounded-xl bg-err px-3.5 text-[11px] font-medium text-white shadow-xs transition active:scale-[0.98] active:bg-err/90 disabled:opacity-40"
                     >
                       {busy === `logout-${account.slot}` ? <BrandSpinner size={11} color="#ffffff" /> : t('antigravityLogoutConfirm')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {multiAccount && removeSlot === account.slot && (
+                <div className="mt-3 rounded-2xl border border-err/20 bg-err/[0.04] p-3.5">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-err">
+                    <AlertTriangle size={13} className="shrink-0" />
+                    <span>{t('antigravityRemoveSlotConfirm')}</span>
+                  </div>
+                  <div className="mt-1.5 text-[11.5px] leading-relaxed text-ink-soft">
+                    {t('antigravityRemoveSlotConfirmBody')}
+                  </div>
+                  <div className="mt-3 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRemoveSlot(undefined)}
+                      className="flex h-8 items-center justify-center rounded-xl border border-line bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                    >
+                      {t('antigravityLoginCancel')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== undefined}
+                      onClick={() => {
+                        haptic.impact('light');
+                        void call(`remove-${account.slot}`, async () => {
+                          const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accountRemove', { slot: account.slot }, 60_000);
+                          setRemoveSlot(undefined);
+                          return next;
+                        });
+                      }}
+                      className="flex h-8 items-center justify-center gap-1.5 rounded-xl bg-err px-3.5 text-[11px] font-medium text-white shadow-xs transition active:scale-[0.98] active:bg-err/90 disabled:opacity-40"
+                    >
+                      {busy === `remove-${account.slot}` ? <BrandSpinner size={11} color="#ffffff" /> : t('antigravityRemoveSlotConfirm')}
                     </button>
                   </div>
                 </div>

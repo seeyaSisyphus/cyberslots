@@ -37,6 +37,8 @@ type ApiMocks = {
   antigravityAccountAuthSubmit: ReturnType<typeof vi.fn>;
   antigravityAccountLoginCancel: ReturnType<typeof vi.fn>;
   antigravityAccountLogout: ReturnType<typeof vi.fn>;
+  antigravityAccountAdd: ReturnType<typeof vi.fn>;
+  antigravityAccountRemove: ReturnType<typeof vi.fn>;
 };
 
 function mockApi(overrides: Partial<ApiMocks> = {}): ApiMocks {
@@ -47,6 +49,8 @@ function mockApi(overrides: Partial<ApiMocks> = {}): ApiMocks {
     antigravityAccountAuthSubmit: overrides.antigravityAccountAuthSubmit ?? vi.fn(async () => pool),
     antigravityAccountLoginCancel: overrides.antigravityAccountLoginCancel ?? vi.fn(async () => pool),
     antigravityAccountLogout: overrides.antigravityAccountLogout ?? vi.fn(async () => pool),
+    antigravityAccountAdd: overrides.antigravityAccountAdd ?? vi.fn(async () => pool),
+    antigravityAccountRemove: overrides.antigravityAccountRemove ?? vi.fn(async () => pool),
   };
   Object.defineProperty(window, 'cyberslots', { value: api, configurable: true });
   return api;
@@ -354,6 +358,75 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(api.antigravityAccountLogin).toHaveBeenCalledWith(1);
   });
 
+  it('支持动态添加/移除舰队槽位，超过 6 个槽位启用滚动容器，单账号环境隐藏增删按钮', async () => {
+    const fleetPool: AntigravityAccountPoolSnapshot = {
+      ...pool,
+      activeSlot: 1,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'slot1@example.com' },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'slot2@example.com' },
+        { slot: 3, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 4, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 5, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 6, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 7, isolated: true, configured: false, status: 'auth-required' },
+      ],
+    };
+    const addedPool: AntigravityAccountPoolSnapshot = {
+      ...fleetPool,
+      accounts: [...fleetPool.accounts, { slot: 8, isolated: true, configured: false, status: 'auth-required' }],
+    };
+    const api = mockApi({
+      antigravityAccountsGet: vi.fn(async () => fleetPool),
+      antigravityAccountAdd: vi.fn(async () => addedPool),
+      antigravityAccountRemove: vi.fn(async (slot: number) => ({
+        ...addedPool,
+        accounts: addedPool.accounts.filter((account) => account.slot !== slot),
+      })),
+    });
+    const container = await mount();
+
+    expect(container.querySelector('.max-h-\\[420px\\].overflow-y-auto')).toBeTruthy();
+
+    await click(container, '添加槽位');
+    expect(api.antigravityAccountAdd).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('账号 8');
+
+    // 未登录槽 3 直接点击移除按钮（无需二次确认）
+    const directRemoveBtns = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="移除槽位"]')];
+    expect(directRemoveBtns.length).toBeGreaterThanOrEqual(1);
+    await act(async () => {
+      directRemoveBtns[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.antigravityAccountRemove).toHaveBeenCalledWith(3);
+
+    // 已登录槽 2 通过「更多」菜单（Portal 渲染于 document.body）进入内联确认后再移除
+    const moreBtn = container.querySelector<HTMLButtonElement>('button[aria-label="账号更多操作"]');
+    expect(moreBtn).toBeTruthy();
+    await act(async () => {
+      moreBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(document.body, '移除槽位');
+    expect(api.antigravityAccountRemove).not.toHaveBeenCalledWith(2);
+    expect(container.textContent).toContain('移除后将删除该槽位的独立配置目录与登录凭据');
+    await click(container, '确认移除');
+    expect(api.antigravityAccountRemove).toHaveBeenCalledWith(2);
+
+    // 单账号平台隐藏「添加槽位」与「移除槽位」
+    const singlePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [{ slot: 1, isolated: false, configured: false, status: 'auth-required' }],
+    };
+    mockApi({ antigravityAccountsGet: vi.fn(async () => singlePool) });
+    const singleContainer = await mount();
+    expect([...singleContainer.querySelectorAll('button')].filter((b) => b.textContent?.includes('添加槽位'))).toHaveLength(0);
+    expect(singleContainer.querySelectorAll('button[aria-label="移除槽位"]')).toHaveLength(0);
+  });
 });
 
 describe('AntigravityConfigCard · 自动切号开关按平台能力显隐', () => {

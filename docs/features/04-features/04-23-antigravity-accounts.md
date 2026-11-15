@@ -2,6 +2,8 @@
 
 > **当前状态：已恢复（2026-11-09）**。当前实现为 4 槽账号池（账号 1 默认配置；账号 2–4 仅在具备独立文件凭据隔离的宿主启用，见 2026-11-13 小节）、官方 OAuth 登录、三通道五窗口 `/usage` 额度、双端账号卡与串行自动切号。详见 [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md)。
 >
+> **2026-11-15 追加（账号舰队：4 固定槽位 → 动态无限槽位）**：槽位不再固定为 4 个 —— 双端账号卡可按需「添加槽位 / 移除槽位」，槽位集合落盘并随 `accounts/slot-<N>` 目录自动发现；自动切号同时新增**按模型通道权限跳号**（纯 Gemini 账号不再承接 Claude / Argon 模型）与**短期缓存 + 并发刷新**提速。详见 [04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-352-antigravity-account-fleet-and-channel-aware-failover.md) 与文末「2026-11-15」小节。
+>
 > **2026-11-13 追加（平台能力真源与非隔离平台单账号收敛）**：账号快照新增 `multiAccountSupported`（由主进程 `credentialIsolated(2)` 判定），双端一律经 `antigravityVisibleAccounts` 取可见账号；Windows/macOS 等共享 OS 凭据的平台收敛为「默认账号」单卡并隐藏自动切号开关，Linux 保持 4 槽。详见文末「2026-11-13」小节。
 >
 > **2026-11-12 追加（登录态失效的后台探测纪律）**：实测 `agy` 未登录时 `-p /usage` 会**自己拉起系统浏览器**打开 Google OAuth 并等 60s。为不让「后台额度探测」退化成周期性弹窗：① headless 一旦在 stderr 看到 `authentication required` 就立刻杀进程（`antigravityHeadless.ts`）；② 账号池把 `auth-required` 记成**粘性状态**（`accounts.json.authRequiredAt`），非 `force` 查询不再 spawn，解除条件只有「应用内登录成功 / 隔离槽 token mtime 变新 / 用户点刷新」；③ `queryAll(false)` 加 60s 自动刷新地板，端上「refreshing 期间轮询」不会再无限续命。决策记录见 `.agents/notes/implemented/bug-fix/2026-11-12-antigravity-login-popup-storm.md`。
@@ -38,17 +40,14 @@
 
 **待用户实测**：Windows 桌面端与手机端「设置 → 引擎 → Antigravity」只剩「当前账号 / 默认账号」一张卡，无槽 2–4、选号、退出与自动切号开关，未登录 / 受限仍可点「登录」；Linux 仍为 4 槽与开关。
 
-## 2026-11-15：账号池额度摘要与「当前使用 / 切换 / ⋯」交互收口
+## 2026-11-15：账号舰队（4 固定槽位 → 动态无限槽位）
 
-**判据**：属**功能设计遗漏补齐**（选号决策信息缺口 + 状态与动作混排）。① 账号池设置页按「只管选号/登录/状态」规划，**刻意不展示额度**（旧单测甚至断言设置卡不得出现通道名与百分比），于是「该切到哪个号」只能在设置页与用量页之间来回切 —— 实测某账号 Claude 7 天已 `0%`、Gemini 5 小时已 `0%`，设置页却仍亮绿点写「已登录，额度查询成功」；② 「用于新会话」与「新会话当前使用」两条同族文案同列排布，**状态与动作在视觉上无法区分**，用户误以为「用于新会话」是已生效状态；③ 低频高危的「退出登录」常驻成一排红色按钮，既抢视觉重心又挤占横向空间。
+**判据**：属**功能设计遗漏补齐**。槽位隔离机制（槽 2 起按 `accounts/slot-<N>/home` 分配独立 `HOME` / `GEMINI_HOME` / `XDG_CONFIG_HOME`）本就没有数量上限，但槽位集合被写死为 `ANTIGRAVITY_ACCOUNT_SLOTS = [1, 2, 3, 4]` 且**没有任何增删入口** —— 用户账号多于 4 个时，多出来的账号根本无法进入切号候选池。
 
-**实现**：
+**实现（详见 [04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-352-antigravity-account-fleet-and-channel-aware-failover.md)）**：
 
-- **① 共享额度摘要真源（`src/shared/antigravity.ts`）** —— 新增 `antigravityAccountQuotaSummary(account)`：通道序固定 `thirdParty → gemini → argon`，通道内窗口序固定 `5h → weekly`，同窗口去重，`configured === false` 或无有效额度数据时返回空数组（不展示残留缓存）；每个窗口百分比带 `tone` 色阶，由新增的 `antigravityQuotaTone(percent)` 统一判定（`>30%` → `ok` 绿 / `11–30%` → `warn` 琥珀 / `≤10%` → `err` 红）；通道同时给出短名（`Claude` / `Gemini` / `Argon`，设置页与手机端用量页用）与完整名（`Claude / GPT` / `Gemini` / `Gemini Argon`，桌面端悬浮提示用）。
-- **② 双端账号卡展示紧凑三通道 `5h/7d` 摘要（`src/renderer/src/components/AntigravityAccountsCard.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 状态行下方新增一行无进度条、无边框胶囊的通道摘要（通道色点 + 短名 + `100%/48%` 斜杠串，百分比按色阶着色）；桌面端另提供**通道完整名与 5 小时/7 天明细**的悬浮提示。用户在设置页即可判断各号余量，重置倒计时仍引导至「用量」页。
-- **③ 状态与动作拆开（双端账号卡）** —— 当前生效槽改为**无边框纯状态标识 `✓ 当前使用`**（不再是可点击按钮）；其余已登录槽保留纯动词按钮 **`切换`**（不再是「用于新会话」）；未登录 / 失效槽保留 `登录`。
-- **④ 低频高危动作收进 `⋯` 更多菜单（双端账号卡）** —— `退出登录` 收进行末 `⋯`：桌面端复用 `PopoverSurface` + `useMenuAnimation` + `useEscClose`（Esc 仅关菜单，不误关设置弹窗），手机端为 Portal 浮层 + `useEnterLeave` + `useBackIntercept`（返回键收起）+ 滚动/缩放自动收起；点击后仍在行内**原地**展开二次确认框，防误删凭据。
-- **⑤ 文案精简（双端 i18n）** —— `已登录，额度查询成功` → `已登录`；`新会话当前使用` → `当前使用`；`用于新会话` → `切换`；新增 `antigravityAccountActions`（`账号更多操作`）；提示语「三通道详细额度见「用量」页」→「重置倒计时见「用量」页」（额度已在本页展示，倒计时仍在用量页）。
-- **关键文件**：`src/shared/antigravity.ts`、`src/shared/antigravity.test.ts`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`src/renderer/src/components/AntigravityAccountsCard.test.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`、`mobile/src/components/settings/AntigravityAccounts.test.tsx`、`mobile/src/i18n/{types,zh,en}.ts`、`src/renderer/src/i18n/domains/antigravity.ts`。
-- **测试与验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts mobile/src/components/settings/AntigravityAccounts.test.tsx src/renderer/src/components/AntigravityAccountsCard.test.tsx test/i18nParity.test.ts` **4 文件 / 34 例全绿**（新增锚点：摘要的通道序/窗口序/去重/色阶阈值与空数组兜底、`✓ 当前使用` 为非按钮文本、`切换` 按钮触发 `antigravity.accountSelect`、`⋯` 菜单默认不渲染「退出登录」且展开后可见、展开后点击触发原地二次确认、Esc 关闭菜单、单账号平台不出现 `⋯` 与 `切换`）；`tsc --noEmit -p tsconfig.web.json` 与 `-p mobile/tsconfig.json` 双配置零错误；`hooks-guard` / `ui-guard` / `check-reuse` / `airspace-guard` / `agents-md check` / `contract-verify` 全通过。按契约 417 **未跑全量**。
-- **待用户实测**：设置 → 引擎 → Antigravity 账号池，每个已登录账号应直接列出三通道 `5h/7d` 百分比（余量低的显红/显琥珀）；当前账号显示无框 `✓ 当前使用`、其余显示 `切换` 按钮；「退出登录」默认隐藏在 `⋯` 内，点开后在该行原地出现确认框，取消不生效、确认才退出。
+- **共享层**：`AntigravityAccountSlotId` 放开为 `number`（`ANTIGRAVITY_DEFAULT_SLOTS` 仅作初始值、`ANTIGRAVITY_MAX_SLOT_ID = 9999` 作上限），`isAntigravityAccountSlot` 改为「正整数且 ≤ 上限」；`antigravityAccountRowActionState` 新增 `showRemove`。
+- **主进程**：`managedSlots` 动态槽位集合 + `addSlot()` / `removeSlot(slot)` + `discoverDiskSlots()`（扫描 `accounts/slot-<N>` 目录自动并入）；与默认集合一致时不落 `slots` 字段，保持旧 `accounts.json` 兼容。
+- **双端 UI**：账号卡标题栏新增「添加槽位」；未登录槽直接给删除图标，已登录槽收进「账号更多操作」浮层并原地二次确认移除；桌面端槽位 >6 时账号组启用滚动容器。非隔离平台（Windows / macOS）仍收敛为单账号，不展示增删入口。
+
+**验证**：定向 14 文件 / 187 例全绿（见 4.352 第 5 节）；`npm run typecheck` 各配置通过；按契约 417 **未跑全量**。**待用户实测**：见 4.352 第 6 节。

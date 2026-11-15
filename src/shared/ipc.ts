@@ -240,6 +240,8 @@ export const IPC = {
   piCatalogGet: 'pi:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
   antigravityAccountsGet: 'antigravity:accounts-get',
+  antigravityAccountAdd: 'antigravity:account-add',
+  antigravityAccountRemove: 'antigravity:account-remove',
   antigravityAccountSelect: 'antigravity:account-select',
   antigravityAccountLogin: 'antigravity:account-login',
   antigravityAccountAuthSubmit: 'antigravity:account-auth-submit',
@@ -1961,6 +1963,8 @@ export interface CyberSlotsApi {
   /** Antigravity ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
   antigravityCatalogGet(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot>;
   antigravityAccountsGet(refresh?: boolean): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountAdd(): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountRemove(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountAuthSubmit(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;

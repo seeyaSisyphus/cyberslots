@@ -2,9 +2,19 @@ import { join } from 'node:path';
 
 import { app } from 'electron';
 
-import { isAntigravityAccountSlot, type AntigravityAccountPoolSnapshot, type AntigravityAccountSlotId } from '@shared/antigravity';
+import {
+  antigravityAccountAvailableChannels,
+  antigravityChannelForModel,
+  antigravityMultiAccountSupported,
+  isAntigravityAccountSlot,
+  mergeAntigravityCatalogModels,
+  type AntigravityAccountPoolSnapshot,
+  type AntigravityAccountSlotId,
+  type AntigravityQuotaChannel,
+} from '@shared/antigravity';
 
 import { antigravityAccountPool } from '../engine/antigravity/accountPool';
+import { getAntigravityCatalog } from '../engine/antigravity/antigravityCatalog';
 import { warmAntigravityCatalog, antigravityCatalogSnapshotFromProbe } from '../engine/antigravity/antigravityCatalogProbe';
 import { RemoteError } from './deviceRegistry';
 import { log } from '../log/logger';
@@ -18,10 +28,12 @@ export function antigravityAccountRpc(method: string, params: Record<string, unk
   if (!method.startsWith('antigravity.account')) return undefined;
   return Promise.resolve().then(() => {
     const pool = antigravityAccountPool({ rootDir: join(app.getPath('userData'), 'antigravity'), cliPath });
-    const slot = method === 'antigravity.accounts' ? undefined : slotOf(params.slot);
+    const slot = method === 'antigravity.accounts' || method === 'antigravity.accountAdd' ? undefined : slotOf(params.slot);
     log.info('engine.antigravity', 'account RPC', { method, slot });
     switch (method) {
       case 'antigravity.accounts': return pool.queryAll(params.refresh === true);
+      case 'antigravity.accountAdd': return pool.addSlot();
+      case 'antigravity.accountRemove': return pool.removeSlot(slot!);
       case 'antigravity.accountSelect': return pool.setActiveSlot(slot!);
       case 'antigravity.accountLogin': return pool.login(slot!);
       case 'antigravity.accountAuthSubmit':
@@ -45,15 +57,77 @@ export function antigravityAccountFor(cliPath: string | undefined, slot?: Antigr
   return account;
 }
 
+async function warmMergedCatalogForRemote(
+  cliPath: string | undefined,
+  force: boolean,
+) {
+  const pool = antigravityAccountPool({ rootDir: join(app.getPath('userData'), 'antigravity'), cliPath });
+  const activeAccount = antigravityAccountFor(cliPath);
+  const primaryResult = await warmAntigravityCatalog({ cliPath, account: activeAccount, force });
+  const primarySnap = antigravityCatalogSnapshotFromProbe(primaryResult);
+  const snap = pool.snapshot();
+  if (!antigravityMultiAccountSupported(snap) || primarySnap.error) return primarySnap;
+
+  const collected = [primarySnap.models];
+  const covered = new Set<AntigravityQuotaChannel>();
+  for (const model of primarySnap.models) {
+    const ch = antigravityChannelForModel(model.slug);
+    if (ch !== 'unknown') covered.add(ch);
+  }
+  const probeTargets: AntigravityAccountSlotId[] = [];
+  for (const account of snap.accounts) {
+    if (account.slot === activeAccount.slot) continue;
+    if (account.configured === false || account.status === 'auth-required' || account.status === 'restricted' || account.status === 'unverified') continue;
+    const accEnv = pool.account(account.slot);
+    if (!accEnv.credentialIsolated) continue;
+    const cached = !force ? getAntigravityCatalog(accEnv.catalogKey) : undefined;
+    if (cached?.models.length) {
+      collected.push(cached.models);
+      for (const m of cached.models) {
+        const ch = antigravityChannelForModel(m.slug);
+        if (ch !== 'unknown') covered.add(ch);
+      }
+      continue;
+    }
+    const tierChannels = antigravityAccountAvailableChannels(account);
+    const hasMissing = tierChannels
+      ? [...tierChannels].some((ch) => !covered.has(ch))
+      : false;
+    if (hasMissing) probeTargets.push(account.slot);
+  }
+  if (probeTargets.length > 0) {
+    // 只补充探测缺失高阶桶的已配账号，避免阻塞聚合目录超时窗口
+    for (const extraSlot of probeTargets) {
+      const extraEnv = pool.account(extraSlot);
+      const res = await warmAntigravityCatalog({ cliPath, account: extraEnv, force });
+      const extraSnap = antigravityCatalogSnapshotFromProbe(res);
+      if (extraSnap.models.length > 0) {
+        collected.push(extraSnap.models);
+        for (const m of extraSnap.models) {
+          const ch = antigravityChannelForModel(m.slug);
+          if (ch !== 'unknown') covered.add(ch);
+        }
+      }
+      if (covered.has('thirdParty') && covered.has('gemini') && covered.has('argon')) break;
+    }
+  }
+  return {
+    ...primarySnap,
+    models: mergeAntigravityCatalogModels(...collected),
+  };
+}
+
 export function warmAntigravityAccountCatalog(
   cliPath: string | undefined,
   force: boolean,
   settle: <T>(promise: Promise<T>, budgetMs: number, label: string) => Promise<T | null>,
   slot?: AntigravityAccountSlotId,
 ) {
-  const raw = Promise.resolve().then(() => antigravityAccountFor(cliPath, slot))
-    .then((account) => warmAntigravityCatalog({ cliPath, account, force }))
-    .then((result) => antigravityCatalogSnapshotFromProbe(result));
+  const raw = slot !== undefined
+    ? Promise.resolve().then(() => antigravityAccountFor(cliPath, slot))
+        .then((account) => warmAntigravityCatalog({ cliPath, account, force }))
+        .then((result) => antigravityCatalogSnapshotFromProbe(result))
+    : warmMergedCatalogForRemote(cliPath, force);
   return { raw, settled: settle(raw, 20_000, 'antigravity') };
 }
 

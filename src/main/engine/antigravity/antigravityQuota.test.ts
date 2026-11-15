@@ -9,6 +9,7 @@ import {
   antigravityRequiredQuotaWindows,
   classifyAntigravityAccountError,
   isAntigravityQuotaNoticeText,
+  parseAntigravityQuotaResetMs,
   parseAntigravityUsage,
 } from './antigravityQuota';
 
@@ -280,5 +281,74 @@ describe('antigravityQuota', () => {
       response: '',
       command: { name: 'usage', data: { groups: [{ name: 'Unknown pool', buckets: [{ window: 'weekly', remaining_fraction: 1 }] }] } },
     });
+  });
+
+  it('单精度浮点残余噪点（≤0.001）视作已耗尽且冷却只取该窗口 reset，不影响 2% 真余额', () => {
+    const residual = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Claude and GPT models',
+                buckets: [
+                  { window: '5h', remaining_fraction: 0.0007999999797903001, reset_time: '2026-11-09T14:00:00.000Z' },
+                  { window: 'weekly', remaining_fraction: 0.48, reset_time: '2026-11-16T00:00:00.000Z' },
+                ],
+              },
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { window: '5h', remaining_fraction: 0.02, reset_time: '2026-11-09T13:00:00.000Z' },
+                  { window: 'weekly', remaining_fraction: 0.41, reset_time: '2026-11-15T00:00:00.000Z' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaStatus(residual, 'thirdParty')).toBe('exhausted');
+    expect(antigravityQuotaResetAt(residual, 'thirdParty')).toBe(RESET_3P_5H);
+    expect(antigravityQuotaStatus(residual, 'gemini')).toBe('available');
+  });
+
+  it('parseAntigravityQuotaResetMs 从官方额度耗尽原文提取精确重置时长并拒绝泛化文案', () => {
+    expect(
+      parseAntigravityQuotaResetMs(
+        'Antigravity 当前账号或模型通道额度已耗尽：RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h7m24s.',
+      ),
+    ).toBe((3600 + 7 * 60 + 24) * 1000);
+    expect(
+      parseAntigravityQuotaResetMs(
+        'Individual quota reached. Please upgrade your subscription\nto increase your limits. Resets in 2h3m.',
+      ),
+    ).toBe((2 * 3600 + 3 * 60) * 1000);
+    expect(
+      parseAntigravityQuotaResetMs(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 54.3s.',
+      ),
+    ).toBe(54_300);
+    expect(
+      parseAntigravityQuotaResetMs(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 0s.',
+      ),
+    ).toBe(0);
+    expect(
+      isAntigravityQuotaNoticeText(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h3m.',
+      ),
+    ).toBe(true);
+    expect(parseAntigravityQuotaResetMs('RESOURCE_EXHAUSTED: quota exceeded')).toBeUndefined();
+    expect(parseAntigravityQuotaResetMs('Resets in 1h7m24s.')).toBeUndefined();
+    expect(
+      parseAntigravityQuotaResetMs(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 123.',
+      ),
+    ).toBeUndefined();
   });
 });

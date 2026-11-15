@@ -791,6 +791,8 @@ export function registerIpc(
     return antigravityCatalogSnapshotFromProbe(result);
   });
   handle(IPC.antigravityAccountsGet, (_e, refresh?: boolean) => accountPool().queryAll(!!refresh));
+  handle(IPC.antigravityAccountAdd, () => accountPool().addSlot());
+  handle(IPC.antigravityAccountRemove, (_e, slot: unknown) => accountPool().removeSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountLogin, (_e, slot: unknown) => accountPool().login(accountSlot(slot)));
   handle(IPC.antigravityAccountAuthSubmit, (_e, slot: unknown, input: string) => accountPool().submitLogin(accountSlot(slot), input), 'ipc', (args) => [

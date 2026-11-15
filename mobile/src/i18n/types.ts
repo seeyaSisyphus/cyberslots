@@ -909,6 +909,8 @@ export interface MobileTranslations {
   shadowRefusalRepoTooLargeHint: string;
   shadowRefusalScanTimeout: string;
   shadowRefusalScanTimeoutHint: string;
+  shadowRefusalSnapshotFailed: string;
+  shadowRefusalSnapshotFailedHint: string;
   shadowRefusalDismissToast: string;
   browseDir: string;
   noChanges: string;
@@ -1188,6 +1190,7 @@ export interface MobileTranslations {
     raceHomeStripError: string;
     raceHomeStripUndelivered: string;
     raceNoticeDismissToast: string;
+    raceRailDismissToast: string;
     raceHomeStripEnter: string;
     raceHomeMultiTitle: string;
     raceHomeMultiDecision: string;
@@ -1643,6 +1646,10 @@ export interface MobileTranslations {
 
   antigravityAccountsTitle: string;
   antigravityAccountsHint: string;
+  antigravityAddSlot: string;
+  antigravityRemoveSlot: string;
+  antigravityRemoveSlotConfirm: string;
+  antigravityRemoveSlotConfirmBody: string;
   antigravityAccountN: string;
   antigravityDefaultProfile: string;
   antigravityIsolatedProfile: string;
@@ -1706,6 +1713,30 @@ export interface MobileTranslations {
   antigravityWarmupResultsButton: string;
   antigravityWarmupResultsTitle: string;
   antigravityWarmupResultsEmpty: string;
+  xagentAskReturnReady: string;
+  xagentAskReturnBtn: string;
+  xagentAskReturnFailed: string;
+  xagentCancelTask: string;
+  settingsToolXAgent: string;
+  settingsToolXAgentHint: string;
+  xagentSectionTitle: string;
+  xagentSectionHint: string;
+  xagentEnabledLabel: string;
+  xagentEnabledHint: string;
+  xagentReturnModeLabel: string;
+  xagentReturnModeHint: string;
+  xagentReturnModeAlways: string;
+  xagentReturnModeAsk: string;
+  xagentReturnModeOff: string;
+  xagentTaskTimeoutLabel: string;
+  xagentTaskTimeoutHint: string;
+  xagentWaitTimeoutLabel: string;
+  xagentWaitTimeoutHint: string;
+  xagentMinutesUnit: string;
+  xagentSecondsUnit: string;
+  xagentEngineMatrixTitle: string;
+  xagentCallerEnginesHint: string;
+  xagentCalleeEnginesHint: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;
