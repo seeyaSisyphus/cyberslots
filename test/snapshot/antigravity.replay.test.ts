@@ -257,14 +257,24 @@ function recordedModelId(outPayloads: readonly Json[]): string | undefined {
 /**
  * 录制里应产出的可作答卡片数：
  *   · `session/request_permission` → 1 张；
- *   · `elicitation/create` → 表单每个字段 1 张（适配器逐字段提问）。
+ *   · `elicitation/create` → 每个独立问题字段 1 张（配对的 `*_other` 伴生自由文本折叠进主卡）。
  */
 function recordedCardCount(inPayloads: readonly Json[]): number {
   let count = 0;
   for (const payload of inPayloads) {
     if (payload.method === 'elicitation/create') {
-      const properties = asRecord(asRecord(payload.params)?.requestedSchema)?.properties;
-      count += asRecord(properties) ? Object.keys(properties as Json).length : 0;
+      const properties = asRecord(asRecord(asRecord(payload.params)?.requestedSchema)?.properties);
+      if (!properties) continue;
+      for (const [key, raw] of Object.entries(properties)) {
+        if (key.endsWith('_other')) {
+          const base = asRecord(properties[key.slice(0, -'_other'.length)]);
+          const prop = asRecord(raw);
+          if (base && prop?.type === 'string' && !Array.isArray(prop.enum) && !Array.isArray(prop.oneOf)) {
+            continue;
+          }
+        }
+        count += 1;
+      }
       continue;
     }
     if (isServerRequest(payload)) count += 1;
@@ -1291,9 +1301,29 @@ for (const scenario of SCENARIOS) {
       expect(stripTailClose(requests)).toHaveLength(stripTailClose(data.outPayloads).length);
 
       // 出站帧与录制 out 逐条对齐（同长占位判定）。
+      // 历史 question / question-multi 录制于修复前，客户端会给伴生 `q{n}_other` 多发一个 `"skip"`（4 字符）；
+      // 修复后伴生字段已折叠进主卡，未填写自由文本时不再回传 `q{n}_other`。
+      const stripFoldedOtherSkip = (frame: Json | undefined): Json | undefined => {
+        if (!frame) return frame;
+        const result = asRecord(frame.result);
+        const content = asRecord(result?.content);
+        if (result?.action !== 'accept' || !content) return frame;
+        const cleaned: Json = {};
+        for (const [key, value] of Object.entries(content)) {
+          if (
+            key.endsWith('_other') &&
+            value === '<text:length=4>' &&
+            content[key.slice(0, -'_other'.length)] !== undefined
+          ) {
+            continue;
+          }
+          cleaned[key] = value;
+        }
+        return { ...frame, result: { ...result, content: cleaned } };
+      };
       for (let index = 0; index < data.outPayloads.length; index += 1) {
         const actual = normalizeOutbound([requests[index] ?? {}], data.cwd)[0];
-        const recorded = data.outPayloads[index];
+        const recorded = stripFoldedOtherSkip(data.outPayloads[index]);
         expect(
           matchesRecordedPlaceholder(actual, recorded),
           `${scenario} 第 ${index + 1} 条出站帧与录制不符：${JSON.stringify(actual)} vs ${JSON.stringify(recorded)}`,

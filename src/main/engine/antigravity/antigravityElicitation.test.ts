@@ -10,7 +10,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { buildElicitationStep, type ElicitationForm } from './antigravityElicitation';
+import { buildElicitationStep, parseElicitationForm, type ElicitationForm } from './antigravityElicitation';
 
 function form(over: Partial<ElicitationForm> = {}): ElicitationForm {
   return {
@@ -90,5 +90,111 @@ describe('buildElicitationStep', () => {
     expect(step.multi).toBe(true);
     expect(step.event.multiSelect).toBe(true);
     expect(step.event.prefill).toBe('预设值');
+  });
+});
+
+describe('parseElicitationForm', () => {
+  it('把 agy 配对的 q{n}_other（含多问乱序键与多选 items.anyOf）折叠进主问题字段', () => {
+    const parsed = parseElicitationForm({
+      sessionId: 's1',
+      mode: 'form',
+      message: 'Please answer',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: {
+            type: 'string',
+            title: '第一问？',
+            oneOf: [
+              { const: '1', title: '选项 A' },
+              { const: '2', title: '选项 B' },
+            ],
+          },
+          q10: {
+            type: 'array',
+            title: '第十问（多选）？',
+            items: {
+              anyOf: [
+                { const: '1', title: '多选 X' },
+                { const: '2', title: '多选 Y' },
+              ],
+            },
+          },
+          q10_other: {
+            type: 'string',
+            title: 'Other',
+            description: 'Optional free-form answer to: 第十问（多选）？',
+          },
+          q1_other: {
+            type: 'string',
+            title: 'Other',
+            description: 'Optional free-form answer to: 第一问？',
+          },
+        },
+      },
+    });
+
+    expect(parsed?.fields).toHaveLength(2);
+    expect(parsed?.fields[0]).toMatchObject({
+      key: 'q1',
+      otherKey: 'q1_other',
+      title: '第一问？',
+      multiSelect: false,
+    });
+    expect(parsed?.fields[0]?.options.map((o) => o.optionId)).toEqual(['1', '2']);
+    expect(parsed?.fields[1]).toMatchObject({
+      key: 'q10',
+      otherKey: 'q10_other',
+      title: '第十问（多选）？',
+      multiSelect: true,
+    });
+    expect(parsed?.fields[1]?.options.map((o) => o.optionId)).toEqual(['1', '2']);
+  });
+
+  it('单问配对折叠后只出 1 张卡且标题不再带 (1/2) 编号；脱敏回放夹具同样折叠', () => {
+    const parsed = parseElicitationForm({
+      sessionId: 's1',
+      mode: 'form',
+      message: '<text:length=25>',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: {
+            type: 'string',
+            title: '<text:length=26>',
+            oneOf: [{ const: '<text:length=1>', title: '<text:length=17>' }],
+          },
+          q1_other: {
+            type: 'string',
+            title: '<text:length=5>',
+            description: '<text:length=56>',
+          },
+        },
+      },
+    });
+    expect(parsed?.fields).toHaveLength(1);
+    const step = buildElicitationStep({ flowId: 'e1', form: parsed!, index: 0, turnId: 1 });
+    expect(step.kind === 'field' && step.event.title).toBe('<text:length=26>');
+  });
+
+  it('没有对应选项题的独立 q1_other（无选项自由输入题）与非 Other 语义字段不被误折叠', () => {
+    const parsed = parseElicitationForm({
+      sessionId: 's1',
+      mode: 'form',
+      message: 'Please answer',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1_other: { type: 'string', title: '请输入自定义路径' },
+          mode: { type: 'string', enum: ['fast', 'safe'], title: '模式' },
+          mode_other: { type: 'string', title: '附言理由' },
+        },
+      },
+    });
+    expect(parsed?.fields.map((f) => ({ key: f.key, otherKey: f.otherKey }))).toEqual([
+      { key: 'q1_other', otherKey: undefined },
+      { key: 'mode', otherKey: undefined },
+      { key: 'mode_other', otherKey: undefined },
+    ]);
   });
 });

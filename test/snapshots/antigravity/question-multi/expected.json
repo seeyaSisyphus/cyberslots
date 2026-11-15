@@ -247,23 +247,6 @@
       "multiSelect": false,
       "options": [
         {
-          "kind": "reject_once",
-          "optionId": "skip"
-        }
-      ],
-      "planReview": false,
-      "type": "permission.request"
-    },
-    {
-      "optionId": "skip",
-      "type": "permission.resolved"
-    },
-    {
-      "canBack": true,
-      "isQuestion": true,
-      "multiSelect": false,
-      "options": [
-        {
           "kind": "allow_once",
           "optionId": "<text:length=1>"
         },
@@ -284,32 +267,7 @@
       "type": "permission.resolved"
     },
     {
-      "canBack": true,
-      "isQuestion": true,
-      "multiSelect": false,
-      "options": [
-        {
-          "kind": "reject_once",
-          "optionId": "skip"
-        }
-      ],
-      "planReview": false,
-      "type": "permission.request"
-    },
-    {
-      "optionId": "skip",
-      "type": "permission.resolved"
-    },
-    {
       "status": "running",
-      "type": "session.status"
-    },
-    {
-      "status": "awaiting",
-      "type": "session.status"
-    },
-    {
-      "status": "awaiting",
       "type": "session.status"
     },
     {
@@ -406,16 +364,6 @@
       "turnId": 1
     },
     {
-      "answeredOptionId": "skip",
-      "canBack": true,
-      "kind": "ask_user",
-      "multiSelect": false,
-      "optionIds": [
-        "skip"
-      ],
-      "turnId": 1
-    },
-    {
       "answeredOptionId": "<text:length=1>",
       "canBack": true,
       "kind": "ask_user",
@@ -423,16 +371,6 @@
       "optionIds": [
         "<text:length=1>",
         "<text:length=1>",
-        "skip"
-      ],
-      "turnId": 1
-    },
-    {
-      "answeredOptionId": "skip",
-      "canBack": true,
-      "kind": "ask_user",
-      "multiSelect": false,
-      "optionIds": [
         "skip"
       ],
       "turnId": 1
@@ -498,16 +436,6 @@
       "turnId": 1
     },
     {
-      "answeredOptionId": "skip",
-      "canBack": true,
-      "kind": "ask_user",
-      "multiSelect": false,
-      "optionIds": [
-        "skip"
-      ],
-      "turnId": 1
-    },
-    {
       "answeredOptionId": "<text:length=1>",
       "canBack": true,
       "kind": "ask_user",
@@ -515,16 +443,6 @@
       "optionIds": [
         "<text:length=1>",
         "<text:length=1>",
-        "skip"
-      ],
-      "turnId": 1
-    },
-    {
-      "answeredOptionId": "skip",
-      "canBack": true,
-      "kind": "ask_user",
-      "multiSelect": false,
-      "optionIds": [
         "skip"
       ],
       "turnId": 1
@@ -615,9 +533,7 @@
           "action": "accept",
           "content": {
             "q1": "<text:length=1>",
-            "q1_other": "skip",
-            "q2": "<text:length=1>",
-            "q2_other": "skip"
+            "q2": "<text:length=1>"
           }
         }
       },

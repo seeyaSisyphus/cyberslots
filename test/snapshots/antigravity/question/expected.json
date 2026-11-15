@@ -242,28 +242,7 @@
       "type": "permission.resolved"
     },
     {
-      "canBack": true,
-      "isQuestion": true,
-      "multiSelect": false,
-      "options": [
-        {
-          "kind": "reject_once",
-          "optionId": "skip"
-        }
-      ],
-      "planReview": false,
-      "type": "permission.request"
-    },
-    {
-      "optionId": "skip",
-      "type": "permission.resolved"
-    },
-    {
       "status": "running",
-      "type": "session.status"
-    },
-    {
-      "status": "awaiting",
       "type": "session.status"
     },
     {
@@ -356,16 +335,6 @@
       "turnId": 1
     },
     {
-      "answeredOptionId": "skip",
-      "canBack": true,
-      "kind": "ask_user",
-      "multiSelect": false,
-      "optionIds": [
-        "skip"
-      ],
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
       "text": "<text:length=16>",
@@ -421,16 +390,6 @@
       "optionIds": [
         "<text:length=1>",
         "<text:length=1>",
-        "skip"
-      ],
-      "turnId": 1
-    },
-    {
-      "answeredOptionId": "skip",
-      "canBack": true,
-      "kind": "ask_user",
-      "multiSelect": false,
-      "optionIds": [
         "skip"
       ],
       "turnId": 1
@@ -520,8 +479,7 @@
         "result": {
           "action": "accept",
           "content": {
-            "q1": "<text:length=1>",
-            "q1_other": "skip"
+            "q1": "<text:length=1>"
           }
         }
       },

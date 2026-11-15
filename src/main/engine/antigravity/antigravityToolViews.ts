@@ -72,6 +72,19 @@ export function elicitationAnswersOf(
   pending.form.fields.forEach((field, index) => {
     const answer = lookup(pending.id, index);
     if (answer === undefined) return;
+    if (field.otherKey !== undefined) {
+      const hasSchemaSkip = field.options.some((option) => option.optionId === 'skip');
+      const selected = answer.selected.filter((id) => Boolean(id) && (hasSchemaSkip || id !== 'skip'));
+      if (selected.length > 0) {
+        const value = elicitationValue(field, selected, undefined);
+        if (value !== undefined) answers[field.key] = value;
+      }
+      // 自由文本路由到伴生 `*_other` 键（不把自由文本塞进 `oneOf` 选项字段，也不写入 `'skip'`）。
+      if (answer.custom !== undefined && answer.custom.trim()) {
+        answers[field.otherKey] = answer.custom;
+      }
+      return;
+    }
     const value = elicitationValue(
       field,
       answer.selected.length > 0 ? [...answer.selected] : undefined,

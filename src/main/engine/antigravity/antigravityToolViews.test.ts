@@ -185,4 +185,47 @@ describe('elicitationAnswersOf', () => {
     }));
     expect(onlyCustom.tags).toEqual(['custom-only']);
   });
+
+  it('★ 折叠伴生 otherKey：选选项不回填 other、填自由文本路由到 otherKey、跳过不写 skip', () => {
+    const q1 = field('q1', {
+      otherKey: 'q1_other',
+      options: [
+        { optionId: '1', name: 'Opt 1', kind: 'allow_once' },
+        { optionId: '2', name: 'Opt 2', kind: 'allow_once' },
+      ],
+    });
+    const q2 = field('q2', {
+      otherKey: 'q2_other',
+      multiSelect: true,
+      options: [
+        { optionId: '1', name: 'A', kind: 'allow_once' },
+        { optionId: '2', name: 'B', kind: 'allow_once' },
+      ],
+    });
+    const q3Standalone = field('q3_other');
+    const foldedForm: ElicitationForm = { title: 't', fields: [q1, q2, q3Standalone] };
+
+    const picked = elicitationAnswersOf({ id: 'eq1', form: foldedForm }, (_id, index) => {
+      if (index === 0) return { selected: ['1'] };
+      if (index === 1) return { selected: ['skip'] };
+      return { selected: [], custom: 'free text' };
+    });
+    expect(picked).toEqual({ q1: '1', q3_other: 'free text' });
+    expect('q1_other' in picked).toBe(false);
+    expect('q2' in picked).toBe(false);
+    expect('q2_other' in picked).toBe(false);
+
+    const customOnly = elicitationAnswersOf({ id: 'eq2', form: { title: 't', fields: [q1] } }, () => ({
+      selected: [],
+      custom: '  my custom answer  ',
+    }));
+    expect(customOnly).toEqual({ q1_other: '  my custom answer  ' });
+    expect('q1' in customOnly).toBe(false);
+
+    const multiWithNote = elicitationAnswersOf({ id: 'eq3', form: { title: 't', fields: [q2] } }, () => ({
+      selected: ['1', '2'],
+      custom: 'extra note',
+    }));
+    expect(multiWithNote).toEqual({ q2: ['1', '2'], q2_other: 'extra note' });
+  });
 });
