@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Bot, Box, CalendarDays, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
@@ -41,6 +41,7 @@ import { createPortal } from 'react-dom';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
+import { XAgentSection } from './SettingsXAgent';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
@@ -61,7 +62,7 @@ import { ENGINE_CONFIG_CARDS, ENGINE_DEFAULTS_HINTS, useEngineCatalogReload } fr
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-worktree' | 'tool-title' | 'tool-remote';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-documents' | 'tool-mcp' | 'tool-xagent' | 'tool-skills' | 'tool-worktree' | 'tool-title' | 'tool-remote';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
 type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
@@ -87,6 +88,7 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
   { id: 'tool-voice', key: 'settingsToolVoice', icon: <Mic size={15} />, hintKey: 'settingsToolVoiceHint' },
   { id: 'tool-documents', key: 'settingsToolDocuments', icon: <FileText size={15} />, hintKey: 'settingsToolDocumentsHint' },
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
+  { id: 'tool-xagent', key: 'settingsToolXAgent', icon: <Bot size={15} />, hintKey: 'settingsToolXAgentHint' },
   { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
   { id: 'tool-worktree', key: 'settingsToolWorktree', icon: <GitBranch size={15} />, hintKey: 'settingsToolWorktreeHint' },
   { id: 'tool-title', key: 'settingsToolTitle', icon: <Sparkles size={15} />, hintKey: 'settingsToolTitleHint' },
@@ -175,6 +177,10 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   'tool-mcp': [
     'mcpSection', 'mcpManagerLabel', 'mcpAddBtn', 'mcpImportCodex', 'mcpImportClaude',
     'mcpJsonBtn', 'mcpTest', 'mcpEngines', 'mcpTools',
+  ],
+  'tool-xagent': [
+    'xagentSectionTitle', 'xagentSectionHint', 'xagentEnabledLabel', 'xagentReturnModeLabel',
+    'xagentTaskTimeoutLabel', 'xagentWaitTimeoutLabel', 'xagentEngineMatrixTitle',
   ],
   'tool-skills': [
     'skillSection', 'skillManagerLabel', 'skillManagedList', 'skillTargetGeneric',
@@ -1178,6 +1184,8 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
       return <DocumentsSection settings={settings} commit={commit} />;
     case 'tool-mcp':
       return <McpServersSection settings={settings} commit={commit} />;
+    case 'tool-xagent':
+      return <XAgentSection settings={settings} commit={commit} />;
     case 'tool-skills':
       return <SkillsSection settings={settings} commit={commit} />;
     case 'tool-title':
