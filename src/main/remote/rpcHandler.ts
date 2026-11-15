@@ -34,6 +34,7 @@ import {
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { antigravityAccountRpc, hydrateAntigravityAccountCatalog, warmAntigravityAccountCatalog } from './antigravityAccounts';
+import { antigravityWarmupRpc, validateAndMergeWarmupPatch } from './antigravityWarmupRpc';
 import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
@@ -421,6 +422,11 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   }
   if (p.antigravityAutoSwitch !== undefined) {
     if (typeof p.antigravityAutoSwitch === 'boolean') patch.antigravityAutoSwitch = p.antigravityAutoSwitch;
+  }
+  if (p.antigravityWarmup !== undefined) {
+    const merged = validateAndMergeWarmupPatch(p.antigravityWarmup, current.antigravityWarmup);
+    if (!merged.ok) return null;
+    patch.antigravityWarmup = merged.value;
   }
   if (p.computerUseMode !== undefined) {
     if (p.computerUseMode === 'foreground' || p.computerUseMode === 'background') patch.computerUseMode = p.computerUseMode;
@@ -1236,6 +1242,9 @@ export class RpcHandler {
       case 'antigravity.accountLoginCancel':
       case 'antigravity.accountLogout':
         return antigravityAccountRpc(method, params, this.deps.settings.get().antigravityCliPath);
+      case 'antigravity.warmupStatus':
+      case 'antigravity.warmupRun':
+        return antigravityWarmupRpc(method, params);
       case 'session.usageCost':
         return this.sessionUsageCost(params);
       case 'session.turnUsageCosts':

@@ -3557,6 +3557,7 @@ export interface AppSettings {
   claudeCliPath?: string;
   antigravityCliPath?: string;
   antigravityAutoSwitch?: boolean;
+  antigravityWarmup?: import('./antigravityWarmup').AntigravityWarmupSettings;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;
   /** Pi CLI 显式路径覆盖（空 = 自动解析：npm 全局包 → PATH）。 */

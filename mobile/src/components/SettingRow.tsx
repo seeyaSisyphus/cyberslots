@@ -142,3 +142,35 @@ export function SettingRow({ label, hint, subtitle, children }: SettingRowProps)
     </div>
   );
 }
+
+export function Toggle({
+  checked,
+  onChange,
+  disabled,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+  ariaLabel?: string;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label={ariaLabel}
+      aria-pressed={checked}
+      onClick={() => {
+        haptics.impact('light');
+        onChange(!checked);
+      }}
+      className="h-5 w-9 shrink-0 rounded-full transition disabled:cursor-not-allowed disabled:opacity-40"
+      style={{ background: checked ? 'var(--accent)' : 'var(--bg-active)' }}
+    >
+      <span
+        className="block h-4 w-4 rounded-full bg-white shadow-sm transition"
+        style={{ transform: checked ? 'translateX(18px)' : 'translateX(2px)' }}
+      />
+    </button>
+  );
+}

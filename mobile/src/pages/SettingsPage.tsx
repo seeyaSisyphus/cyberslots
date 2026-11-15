@@ -31,11 +31,13 @@ import {
 
 import { BrandSpinner } from '../components/BrandSpinner';
 import { AntigravityAccounts } from '../components/settings/AntigravityAccounts';
+import { AntigravityWarmup } from '../components/settings/AntigravityWarmup';
 import {
   antigravityAccountPoolSupported,
   antigravityMultiAccountSupported,
   type AntigravityAccountPoolSnapshot,
 } from '@shared/antigravity';
+import { mergeAntigravityWarmupPatch } from '@shared/antigravityWarmup';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
@@ -45,7 +47,7 @@ import { RaceSettingsPanel } from '../components/RaceSettingsPanel';
 import { MobileSelect } from '../components/SelectSheet';
 import { ModelVisibilitySheet } from '../components/ModelVisibilitySheet';
 import { Segmented } from '../components/Segmented';
-import { SettingAccordionScope, SettingGroup, SettingRow } from '../components/SettingRow';
+import { SettingAccordionScope, SettingGroup, SettingRow, Toggle } from '../components/SettingRow';
 import { SubagentApplyStatusLine } from '../components/SubagentApplyStatusLine';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
@@ -119,7 +121,7 @@ const CATEGORIES: CategoryItem[] = [
   { id: 'info', key: 'catDevice' },
 ];
 
-function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPatch): PublicSettings {
+export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPatch): PublicSettings {
   // 命令字段（`*Delta`）先剥离：它们是**写形态**，不是设置项。顶层 `...patch` spread 会把
   // 它们原样挂进本地 settings（`{opencodeHiddenModelsDelta: {...}}`），既污染本地快照，
   // 又让下游 `settings.opencodeHiddenModels` 的语义变得可疑 —— 服务端同样要剥离
@@ -242,6 +244,9 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
         }
       : prev.deviceMonitor,
     browserUse: patch.browserUse ? { ...prev.browserUse, ...patch.browserUse } : prev.browserUse,
+    antigravityWarmup: patch.antigravityWarmup
+      ? mergeAntigravityWarmupPatch(prev.antigravityWarmup, patch.antigravityWarmup)
+      : prev.antigravityWarmup,
     stt,
     race,
     engineDefaults,
@@ -592,26 +597,6 @@ function KimiSubagentSection({ models }: { models: readonly WireModelOption[] })
       {/* 生效进度：还在跑的 kimi 会话挡着 KAP server 换代；外部实例接管则明确说未应用。 */}
       <SubagentApplyStatusLine engine="kimi" />
     </Section>
-  );
-}
-
-function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }): JSX.Element {
-  return (
-    <button
-      disabled={disabled}
-      onClick={() => {
-        haptics.impact('light');
-        onChange(!checked);
-      }}
-      className="h-5 w-9 shrink-0 rounded-full transition disabled:cursor-not-allowed disabled:opacity-40"
-      style={{ background: checked ? 'var(--accent)' : 'var(--bg-active)' }}
-      aria-pressed={checked}
-    >
-      <span
-        className="block h-4 w-4 rounded-full bg-white shadow-sm transition"
-        style={{ transform: checked ? 'translateX(18px)' : 'translateX(2px)' }}
-      />
-    </button>
   );
 }
 
@@ -1295,7 +1280,10 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               </div>
             )}
             {antigravityAccountPoolSupported(selectedEngine) && (
-              <AntigravityAccounts onPoolChange={setAntigravityPool} />
+              <>
+                <AntigravityAccounts onPoolChange={setAntigravityPool} />
+                <AntigravityWarmup pool={antigravityPool} models={engineModels} commit={commit} />
+              </>
             )}
 
             {/* 模型展示管理（opencode / omp）：**独立 Section**，不塞进上面 engineDefaults 的

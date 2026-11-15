@@ -1,28 +1,21 @@
-import type {
-  AntigravityAccountQuotaView,
-  AntigravityQuotaChannel as KnownQuotaChannel,
-  AntigravityQuotaWindowId,
-  AntigravityQuotaWindowView,
+import {
+  antigravityChannelForModel,
+  antigravityRequiredQuotaWindows,
+  type AntigravityAccountQuotaView,
+  type AntigravityQuotaChannel as KnownQuotaChannel,
+  type AntigravityQuotaModelChannel,
+  type AntigravityQuotaWindowId,
+  type AntigravityQuotaWindowView,
 } from '@shared/antigravity';
 
 import type { AntigravityHeadlessResult } from './antigravityHeadless';
 import { isRecord, num, str } from './antigravityProtocol';
 
-export type AntigravityQuotaChannel = KnownQuotaChannel | 'unknown';
+export type AntigravityQuotaChannel = AntigravityQuotaModelChannel;
 export type AntigravityQuotaWindow = AntigravityQuotaWindowId;
 
-export function antigravityChannelForModel(modelId: string): AntigravityQuotaChannel {
-  const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
-  if (!id) return 'unknown';
-  if (id.includes('argon')) return 'argon';
-  if (id.includes('claude') || id.includes('gpt-oss') || /^gpt(?:-|$)/.test(id)) return 'thirdParty';
-  if (id.startsWith('gemini-') || id.startsWith('gemma-')) return 'gemini';
-  return 'unknown';
-}
-
-export function antigravityRequiredQuotaWindows(channel: KnownQuotaChannel): readonly AntigravityQuotaWindow[] {
-  return channel === 'argon' ? ['weekly'] : ['5h', 'weekly'];
-}
+/** 通道判定与必需窗口已上提 @shared/antigravity（双端预热分桶与主进程额度核对共用同一份真源）。 */
+export { antigravityChannelForModel, antigravityRequiredQuotaWindows };
 
 export class AntigravityUsageError extends Error {
   constructor(readonly kind: 'auth-required' | 'restricted' | 'protocol' | 'unavailable', message: string) {

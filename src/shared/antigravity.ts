@@ -16,7 +16,23 @@ export function antigravityAccountPoolSupported(engine: string | undefined): boo
 export const ANTIGRAVITY_ACCOUNT_SLOTS = [1, 2, 3, 4] as const;
 export type AntigravityAccountSlotId = (typeof ANTIGRAVITY_ACCOUNT_SLOTS)[number];
 export type AntigravityQuotaChannel = 'argon' | 'gemini' | 'thirdParty';
+export type AntigravityQuotaModelChannel = AntigravityQuotaChannel | 'unknown';
 export type AntigravityQuotaWindowId = '5h' | 'weekly';
+
+/** 模型 id → 所属额度通道（无法判定时 unknown）。预热分桶与额度核对共用这一份真源。 */
+export function antigravityChannelForModel(modelId: string): AntigravityQuotaModelChannel {
+  const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
+  if (!id) return 'unknown';
+  if (id.includes('argon')) return 'argon';
+  if (id.includes('claude') || id.includes('gpt-oss') || /^gpt(?:-|$)/.test(id)) return 'thirdParty';
+  if (id.startsWith('gemini-') || id.startsWith('gemma-')) return 'gemini';
+  return 'unknown';
+}
+
+/** 通道的必需额度窗口（argon 只有周窗口，其余 5h + weekly 各一）。 */
+export function antigravityRequiredQuotaWindows(channel: AntigravityQuotaChannel): readonly AntigravityQuotaWindowId[] {
+  return channel === 'argon' ? ['weekly'] : ['5h', 'weekly'];
+}
 
 /** 额度通道展示顺序（用量页与设置页共用真源）。 */
 export const ANTIGRAVITY_QUOTA_CHANNELS: readonly AntigravityQuotaChannel[] = ['thirdParty', 'gemini', 'argon'] as const;
@@ -252,6 +268,47 @@ export function antigravityAccountPoolToOmpQuota(
     });
   }
   return { ok: true, accounts, queriedAt: snapshot.queriedAt };
+}
+
+/** 获取某个账号实测拥有的额度通道集合；quota 未拉取或为空时返回 undefined（未知分级）。 */
+export function antigravityAccountAvailableChannels(
+  account: Pick<AntigravityAccountView, 'quota'> | undefined,
+): Set<AntigravityQuotaChannel> | undefined {
+  const windows = account?.quota?.windows;
+  if (!windows || windows.length === 0) return undefined;
+  return new Set(windows.map((win) => win.channel));
+}
+
+/** 合并多份 Antigravity 模型目录（跨账号去重、补全展示名与思考档位并集）。 */
+export function mergeAntigravityCatalogModels(
+  ...lists: ReadonlyArray<readonly AntigravityCatalogModelView[] | undefined>
+): AntigravityCatalogModelView[] {
+  const bySlug = new Map<string, AntigravityCatalogModelView>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const model of list) {
+      if (!model.slug) continue;
+      const existing = bySlug.get(model.slug);
+      if (!existing) {
+        bySlug.set(model.slug, {
+          ...model,
+          efforts: [...model.efforts],
+        });
+        continue;
+      }
+      const effortSet = new Set(existing.efforts);
+      for (const effort of model.efforts) effortSet.add(effort);
+      bySlug.set(model.slug, {
+        ...existing,
+        ...(!existing.displayName && model.displayName ? { displayName: model.displayName } : {}),
+        ...(!existing.description && model.description ? { description: model.description } : {}),
+        ...(!existing.defaultEffort && model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
+        ...(!existing.contextWindow && model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+        efforts: [...effortSet],
+      });
+    }
+  }
+  return [...bySlug.values()];
 }
 
 export type AntigravityQuotaTone = 'ok' | 'warn' | 'err';

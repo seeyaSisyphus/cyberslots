@@ -40,6 +40,9 @@ import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteSafely, registerRemoteIpc } from './remote';
 import { createApplicationServices } from './composition/application';
 import { toPublicSettings } from './remote/settingsProjection';
+import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
+import { antigravityAccountPool } from './engine/antigravity/accountPool';
+import { disposeAntigravityWarmupService, initAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
@@ -721,6 +724,13 @@ function startApp(): void {
     const application = createApplicationServices({
       settings, sessions, cron: cron!, race, notifications: notificationCenter(),
     });
+    const agyRoot = join(app.getPath('userData'), 'antigravity');
+    const antigravityWarmup = initAntigravityWarmupService({
+      rootDir: agyRoot,
+      getSettings: () => settings.get().antigravityWarmup ?? defaultAntigravityWarmupSettings(),
+      getCliPath: () => settings.get().antigravityCliPath,
+      getPool: () => antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath }),
+    });
     webBrowser = new WebBrowserService(settings);
     // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
     // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），
@@ -851,6 +861,7 @@ function startApp(): void {
         // 硬件告警阈值：手机端改的阈值必须与桌面路径同口径回流监控单例，
         // 否则「显示已生效、判定未生效」会静默分裂到下次重启（或桌面任意一次写设置）。
         applyDeviceThresholds(next);
+        antigravityWarmup.onSettingsUpdated();
       },
     }, (err) => {
       // 远程只是可选能力：初始化失败绝不影响窗口/IPC/定时任务/托盘。
@@ -866,6 +877,10 @@ function startApp(): void {
           ),
         });
       }
+    });
+    antigravityWarmup.onStatusChange((status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityWarmupUpdated, status);
+      remote?.push('antigravity.warmup', status);
     });
     race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));
     // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
@@ -929,6 +944,7 @@ function startApp(): void {
       log.error('remote.init', 'registerRemoteIpc failed; remote IPC may be partially registered', undefined, err);
     }
     cron.start();
+    antigravityWarmup.start();
     // 非工作日日历（法定节假日 + 调休补班）— 计费口径的输入，必须在任何
     // 费用估算之前注入：先同步读缓存（零网络），网络刷新在下面 20s 批次里。
     setHolidayCalendar(loadHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json')));
@@ -947,6 +963,7 @@ function startApp(): void {
         remote?.push('settings.updated', toPublicSettings(next));
         // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
         applyDeviceThresholds(next);
+        antigravityWarmup.onSettingsUpdated();
       },
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
@@ -1095,6 +1112,7 @@ function startApp(): void {
         .catch((err) => log.warn('app.shutdown', 'mark interrupted sessions failed', undefined, err));
       remote?.dispose();
       cron?.stop();
+      disposeAntigravityWarmupService();
       opencodeHost?.stop();
       kapHost?.stop();
       dshHost?.stop();

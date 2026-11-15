@@ -5,6 +5,7 @@
  */
 
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
+import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -244,6 +245,9 @@ export const IPC = {
   antigravityAccountAuthSubmit: 'antigravity:account-auth-submit',
   antigravityAccountLoginCancel: 'antigravity:account-login-cancel',
   antigravityAccountLogout: 'antigravity:account-logout',
+  antigravityWarmupStatus: 'antigravity:warmup-status',
+  antigravityWarmupRun: 'antigravity:warmup-run',
+  antigravityWarmupUpdated: 'antigravity:warmup-updated',
   qoderCatalogGet: 'qoder:catalog-get',
   ompQuota: 'omp:quota',
   themeSync: 'window:theme-sync',
@@ -1962,6 +1966,9 @@ export interface CyberSlotsApi {
   antigravityAccountAuthSubmit(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLoginCancel(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLogout(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityWarmupStatus(): Promise<AntigravityWarmupStatus>;
+  antigravityWarmupRun(slots?: AntigravityAccountSlotId[]): Promise<AntigravityWarmupStatus>;
+  onAntigravityWarmupUpdated(listener: (status: AntigravityWarmupStatus) => void): () => void;
   /** Qoder ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
   qoderCatalogGet(force?: boolean): Promise<QoderCatalogSnapshot>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */

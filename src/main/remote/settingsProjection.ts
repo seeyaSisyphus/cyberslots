@@ -20,6 +20,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
+import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
@@ -900,6 +901,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     computerUse: s.computerUse,
     computerUseMode: s.computerUseMode,
     antigravityAutoSwitch: s.antigravityAutoSwitch === true,
+    antigravityWarmup: sanitizeAntigravityWarmup(s.antigravityWarmup),
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
     deviceMonitor: s.deviceMonitor,
     engineDefaults: s.engineDefaults ?? {},

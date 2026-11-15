@@ -18,6 +18,7 @@ import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/e
 import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch, sanitizeCliSettings } from '@shared/engineDefaults';
+import { defaultAntigravityWarmupSettings, mergeAntigravityWarmupPatch, sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { builtinAgentSwitchKey, engineBuiltinAgent, mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
@@ -583,6 +584,7 @@ const DEFAULTS: AppSettings = {
   qoderCliPath: '',
   antigravityCliPath: '',
   antigravityAutoSwitch: false,
+  antigravityWarmup: defaultAntigravityWarmupSettings(),
   browserUse: {
     enabled: false,
     mode: 'managed',
@@ -990,6 +992,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     claudeSkillProposals:
       typeof s.claudeSkillProposals === 'boolean' ? s.claudeSkillProposals : DEFAULTS.claudeSkillProposals,
     ...sanitizeCliSettings(s as Record<string, unknown>, DEFAULTS),
+    antigravityWarmup: sanitizeAntigravityWarmup(s.antigravityWarmup),
     // 活性看门狗分钟数（全引擎）：0–720 取整；0 = 关闭（超长无人值守任务显式放手）。
     engineTurnTimeoutMin: timeoutMin(s.engineTurnTimeoutMin) ?? timeoutMin(s.claudeTurnTimeoutMin) ?? DEFAULTS.engineTurnTimeoutMin,
     engineWireRuntime:
@@ -1331,6 +1334,7 @@ export class SettingsStore {
     if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
+    if (patch.antigravityWarmup !== undefined) clean.antigravityWarmup = mergeAntigravityWarmupPatch(this.get().antigravityWarmup, patch.antigravityWarmup);
     if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit });
     // 硬件告警阈值：与 migrate 共用同一消毒（set 通道同样可能收到越界/非法值）；
     // 非法输入保留用户原值（传 current 作 fallback），不静默重置为默认。

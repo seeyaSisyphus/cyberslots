@@ -7,6 +7,28 @@
  */
 
 import type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+} from './antigravityWarmup';
+export type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+};
+import type {
   AppSettings,
   BrowserActionPreview,
   ChatSelection,
@@ -1576,6 +1598,7 @@ export interface PublicSettings {
   computerUse: boolean;
   computerUseMode: string;
   antigravityAutoSwitch?: boolean;
+  antigravityWarmup?: AntigravityWarmupSettings;
     engineTurnTimeoutMin: number;
     /** 每引擎新会话默认（模型/思考深度/系统提示词/agent preset） 设置页引擎分类用。
      *  注意：这是**内联类型**（非引用 EngineDefaults）—— 加字段时两处都要改，

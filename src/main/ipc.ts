@@ -40,6 +40,7 @@ import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalog
 import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './engine/qoder/qoderCatalogProbe';
 import { warmAntigravityCatalog, antigravityCatalogSnapshotFromProbe } from './engine/antigravity/antigravityCatalogProbe';
 import { antigravityAccountPool } from './engine/antigravity/accountPool';
+import { getAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
 import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
@@ -797,6 +798,14 @@ export function registerIpc(
   ]);
   handle(IPC.antigravityAccountLoginCancel, (_e, slot: unknown) => accountPool().cancelLogin(accountSlot(slot)));
   handle(IPC.antigravityAccountLogout, (_e, slot: unknown) => accountPool().logout(accountSlot(slot)));
+  handle(IPC.antigravityWarmupStatus, () =>
+    getAntigravityWarmupService()?.status() ?? { running: false, activeSlots: [], accounts: [] },
+  );
+  handle(IPC.antigravityWarmupRun, (_e, slots?: unknown) => {
+    const validSlots = Array.isArray(slots) ? slots.filter(isAntigravityAccountSlot) : undefined;
+    const svc = getAntigravityWarmupService();
+    return svc ? svc.runNow(validSlots) : { running: false, activeSlots: [], accounts: [] };
+  });
   // Qoder ACP 模型目录 — 无活会话时起一次性只读 ACP 探针（initialize → session/new
   // → 逐模型 reasoning_effort → 清理）。force = 显式刷新（绕过成功缓存与失败冷却）。
   handle(IPC.qoderCatalogGet, async (_e, force?: boolean) => {

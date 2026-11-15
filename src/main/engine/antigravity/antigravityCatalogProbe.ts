@@ -73,7 +73,7 @@ function modelNameWithoutEffort(name: string): string {
 }
 
 /** configOptions.model 的 canonical 选项（ACP 权威模型身份）。 */
-function canonicalModelOptions(options: SessionConfigOption[]): Array<{ slug: string; name?: string; description?: string }> {
+export function canonicalModelOptions(options: SessionConfigOption[]): Array<{ slug: string; name?: string; description?: string }> {
   const option = configOption(options, 'model');
   if (!option || !('options' in option) || !Array.isArray(option.options)) return [];
   const out: Array<{ slug: string; name?: string; description?: string }> = [];
@@ -97,7 +97,7 @@ function canonicalModelOptions(options: SessionConfigOption[]): Array<{ slug: st
 }
 
 /** 没有 model configOptions 时的兜底：把 availableModels 的 variant 矩阵按基名折叠。 */
-function fallbackModelOptions(availableModels: ReadonlyArray<{ modelId: string; name?: string }>): Array<{ slug: string; name?: string }> {
+export function fallbackModelOptions(availableModels: ReadonlyArray<{ modelId: string; name?: string }>): Array<{ slug: string; name?: string }> {
   const ids = availableModels.map((model) => model.modelId).filter(Boolean);
   const seen = new Set<string>();
   const out: Array<{ slug: string; name?: string }> = [];
@@ -112,10 +112,20 @@ function fallbackModelOptions(availableModels: ReadonlyArray<{ modelId: string; 
 }
 
 export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions = {}): Promise<AntigravityCatalogProbeResult> {
-  const spec = (options.resolveSpawn ?? resolveAntigravityCli)(options.account?.acpArgs ?? ['acp'], options.cliPath);
+  let spec: ReturnType<typeof resolveAntigravityCli>;
+  try {
+    spec = (options.resolveSpawn ?? resolveAntigravityCli)(options.account?.acpArgs ?? ['acp'], options.cliPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log.warn('engine.antigravity', 'catalog resolve cli failed', { slot: options.account?.slot, error: message });
+    return Promise.resolve({ ok: false, models: 0, error: message });
+  }
   const cliIdentity = options.account?.catalogKey ?? spec.entry ?? antigravityCliIdentity(options.cliPath) ?? spec.command;
   const env = options.account?.env ?? options.env;
-  setAntigravityCatalogAuthority(cliIdentity);
+  // 备用槽探针不得改写全局 authority（默认槽才是「当前账号」的权威目录）。
+  if (!options.account || options.account.slot === 1) {
+    setAntigravityCatalogAuthority(cliIdentity);
+  }
   if (!options.force && getAntigravityCatalog(cliIdentity)) return Promise.resolve(cached(cliIdentity));
   const failed = failedAt.get(cliIdentity);
   if (!options.force && failed && Date.now() - failed < FAIL_TTL_MS) {

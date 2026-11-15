@@ -105,6 +105,7 @@ import { PERSIST_KEY, partializePersistedState, type PersistedState } from './re
 import type { DraftFileChip } from '@shared/fileChips';
 import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
+import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import {
   SUBAGENT_APPLY_EVENT,
   SUBAGENT_APPLY_RPC,
@@ -302,6 +303,7 @@ interface RemoteStore extends PersistedState {
   digests: Record<string, SessionDigest>;
   /** 桌面赛马默认配置（race.defaults；旧桌面无此方法时 null）。 */
   raceDefaults: RemoteRaceDefaults | null;
+  antigravityWarmupStatus: AntigravityWarmupStatus | null;
   approvals: PendingApproval[];
   notifications: RemoteNotificationItem[];
   crons: RemoteCronTask[];
@@ -814,6 +816,7 @@ export const useRemoteStore = create<RemoteStore>()(
       races: [],
       racesLoaded: false,
       raceDefaults: null,
+      antigravityWarmupStatus: null,
       dispatching: {},
       toolActivity: {},
       taskProgressByKey: {},
@@ -1684,6 +1687,10 @@ export const useRemoteStore = create<RemoteStore>()(
         switch (method) {
           case 'device.metrics': {
             set({ deviceMetrics: p as unknown as DevicePerformanceMetrics });
+            break;
+          }
+          case 'antigravity.warmup': {
+            set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
             break;
           }
           case 'settings.updated': {

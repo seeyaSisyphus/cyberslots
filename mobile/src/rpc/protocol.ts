@@ -16,6 +16,28 @@ import type {
   RemoteRaceRoleDefault,
 } from '@shared/remote';
 import type { ReviewFindings } from '@shared/types';
+import type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+} from '@shared/antigravityWarmup';
+export type {
+  AntigravityWarmupAccountStatus,
+  AntigravityWarmupChannelConfig,
+  AntigravityWarmupChannelOutcome,
+  AntigravityWarmupChannelPatch,
+  AntigravityWarmupChannelResult,
+  AntigravityWarmupChannelsConfig,
+  AntigravityWarmupSettings,
+  AntigravityWarmupSettingsPatch,
+  AntigravityWarmupStatus,
+};
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
@@ -1786,6 +1808,7 @@ export interface PublicSettings {
   computerUse: boolean;
   computerUseMode: string;
   antigravityAutoSwitch?: boolean;
+  antigravityWarmup?: AntigravityWarmupSettings;
   engineTurnTimeoutMin: number;
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
@@ -1847,7 +1870,7 @@ export interface PublicRaceSettingsPatch {
  *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）
  *  同样排除：写入走 `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'usageGrouping' | 'race'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'antigravityWarmup' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'usageGrouping' | 'race'>
 > & {
   race?: PublicRaceSettingsPatch;
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
@@ -1857,6 +1880,8 @@ export type PublicSettingsPatch = Partial<
   engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
   stt?: PublicSTTSettingsPatch;
   deviceMonitor?: Partial<DeviceMonitorSettings>;
+  /** 预热配置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
+  antigravityWarmup?: AntigravityWarmupSettingsPatch;
   /** 模型展示黑名单：**增量**写（`{add,remove}`），主进程对权威当前值合并。
    *  不是整表 —— 整表会替用户没看过的 slug 做断言并静默抹掉另一端的改动。 */
   opencodeHiddenModelsDelta?: HiddenModelsDelta;

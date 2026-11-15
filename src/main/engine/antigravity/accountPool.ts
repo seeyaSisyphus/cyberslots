@@ -480,6 +480,29 @@ export class AntigravityAccountPool {
     this.persist();
   }
 
+  /** 由预热等后台执行器上报登录失效：复用粘性暂停并刷新缓存视图，避免后续自动探测继续弹登录页。 */
+  noteAuthRequired(slot: AntigravityAccountSlotId): void {
+    this.markAuthRequired(slot);
+    const prev = this.views.get(slot);
+    this.views.set(slot, {
+      slot,
+      isolated: slot !== 1,
+      status: 'auth-required',
+      error: 'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
+      ...(prev?.quota ? { quota: prev.quota } : {}),
+    });
+  }
+
+  private readonly quotaListeners = new Set<(slot: AntigravityAccountSlotId, view: AntigravityAccountView) => void>();
+
+  /** 额度快照更新订阅（预热调度器据此及时评估周限额重置）。 */
+  onQuotaUpdated(listener: (slot: AntigravityAccountSlotId, view: AntigravityAccountView) => void): () => void {
+    this.quotaListeners.add(listener);
+    return () => {
+      this.quotaListeners.delete(listener);
+    };
+  }
+
   snapshot(): AntigravityAccountPoolSnapshot {
     return {
       activeSlot: this.state.activeSlot,
@@ -591,6 +614,7 @@ export class AntigravityAccountPool {
       // 只缓存额度比例/重置时刻：下次冷启动先画旧值，再由后台刷新覆盖。
       this.persistQuota(slot, { queriedAt: quota.queriedAt, windows: quota.windows.map((window) => ({ ...window })) });
       log.info('engine.antigravity', 'account quota checked', { slot, windows: quota.windows.length });
+      for (const listener of this.quotaListeners) listener(slot, view);
       return view;
     } catch (error) {
       if (!current()) return { slot, isolated: slot !== 1, status: 'error', error: '额度查询已被更新请求取代' };

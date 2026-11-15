@@ -8,6 +8,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView, WindowChromeState } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
+import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
@@ -214,6 +215,13 @@ const api: CyberSlotsApi = {
   antigravityAccountAuthSubmit: (slot, input) => ipcRenderer.invoke(IPC.antigravityAccountAuthSubmit, slot, input),
   antigravityAccountLoginCancel: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLoginCancel, slot),
   antigravityAccountLogout: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogout, slot),
+  antigravityWarmupStatus: () => ipcRenderer.invoke(IPC.antigravityWarmupStatus),
+  antigravityWarmupRun: (slots) => ipcRenderer.invoke(IPC.antigravityWarmupRun, slots),
+  onAntigravityWarmupUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, status: AntigravityWarmupStatus): void => listener(status);
+    ipcRenderer.on(IPC.antigravityWarmupUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.antigravityWarmupUpdated, wrapped);
+  },
   qoderCatalogGet: (force) => ipcRenderer.invoke(IPC.qoderCatalogGet, force),
   onDshCatalogUpdated: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, catalog: DshCatalog): void => listener(catalog);

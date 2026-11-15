@@ -1676,6 +1676,36 @@ export interface MobileTranslations {
   antigravitySingleAccountHint: string;
   antigravityDefaultAccount: string;
   antigravityAccountRestrictedSingle: string;
+  antigravityWarmupTitle: string;
+  antigravityWarmupHint: string;
+  antigravityWarmupEnabled: string;
+  antigravityWarmupEnabledHint: string;
+  antigravityWarmupPrompt: string;
+  antigravityWarmupPromptHint: string;
+  antigravityWarmupAccounts: string;
+  antigravityWarmupAccountsHint: string;
+  antigravityWarmupChannels: string;
+  antigravityWarmupChannelEnabled: string;
+  antigravityWarmupModel: string;
+  antigravityWarmupEffort: string;
+  antigravityWarmupModelAuto: string;
+  antigravityWarmupEffortDefault: string;
+  antigravityWarmupNoBucketModels: string;
+  antigravityWarmupRunNow: string;
+  antigravityWarmupRunning: string;
+  antigravityWarmupLastRun: string;
+  antigravityWarmupNeverRun: string;
+  antigravityWarmupOutcomeOk: string;
+  antigravityWarmupOutcomeSkippedTier: string;
+  antigravityWarmupOutcomeSkippedCooldown: string;
+  antigravityWarmupOutcomeSkippedNoModel: string;
+  antigravityWarmupOutcomeError: string;
+  antigravityWarmupNeedAccount: string;
+  antigravityWarmupTierProbed: string;
+  antigravityWarmupTierUnprobed: string;
+  antigravityWarmupResultsButton: string;
+  antigravityWarmupResultsTitle: string;
+  antigravityWarmupResultsEmpty: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;
