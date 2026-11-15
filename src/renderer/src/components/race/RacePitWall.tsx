@@ -16,6 +16,7 @@ import { useEffect, useState } from 'react';
 
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { preJudgeFailed } from '@shared/race';
+import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
 import {
   preJudgeVisible,
   raceLatestActivity,
@@ -96,6 +97,8 @@ function RacePitChip({
   const modelLabel = useEngineModelLabel();
   const sessionId = race.sessions[role];
   const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
+  const bgPending = useChatStore((s) => (sessionId ? s.ui[sessionId]?.bgPending : undefined));
+  const bgTasks = useChatStore((s) => (sessionId ? s.ui[sessionId]?.backgroundTasks?.tasks : undefined));
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
   const hydrated = useChatStore((s) => (sessionId ? s.ui[sessionId]?.hydrated : undefined));
   const hydrateSession = useChatStore((s) => s.hydrateSession);
@@ -108,11 +111,22 @@ function RacePitChip({
 
   const finished = raceRoleFinished(race, role, stage, race.stage);
   const active = raceRoleActive(race, role, race.stage);
+  const backgroundPending =
+    !race.interrupted && isRaceRoleBackgroundPending(sessionId, race.bgDrainSessions, bgPending, bgTasks);
+  // 与 RaceLane 一致：会话已创建但 renderer 会话表尚未收录时先按忙碌
+  // 处理（列表刷新前防闪「已停止」）；idle 但有后台任务/awaitingBgDrain 同样维持忙碌。
+  const busy =
+    live &&
+    active &&
+    !!sessionId &&
+    isRaceSessionBusy(meta?.status, backgroundPending) &&
+    !race.interrupted;
   const settling =
     live &&
     active &&
     !finished &&
     !!sessionId &&
+    !busy &&
     meta?.status === 'idle' &&
     lastStopReason(messages) !== 'cancelled';
 
@@ -129,14 +143,6 @@ function RacePitChip({
     return () => window.clearTimeout(timer);
   }, [settling]);
 
-  // 与 RaceLane 一致：会话已创建但 renderer 会话表尚未收录时先按忙碌
-  // 处理（列表刷新前防闪「已停止」）。
-  const busy =
-    live &&
-    active &&
-    !!sessionId &&
-    (meta === undefined || meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting') &&
-    !race.interrupted;
   const status: RaceChipStatus =
     stage === 'done'
       ? 'done'

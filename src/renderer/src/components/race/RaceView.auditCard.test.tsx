@@ -448,4 +448,32 @@ describe('AuditCard · 审计走针口径', () => {
     // 累计 90s + 在飞 ~2s ≈ 1:32；旧实现只会显示 0:02
     expect(c.textContent ?? '').toMatch(/1:3\d/);
   });
+
+  it('★ 审计员回合回 idle 但仍处于 bgDrainSessions / 后台任务运行中时，保持「进行中」不误显示「已停止」', async () => {
+    const AUDITOR = 'sess-auditor-bgdrain';
+    const race = {
+      id: 'r-bgdrain',
+      stage: 'auditing',
+      roles: { auditor: { engine: 'kimi', modelId: 'k3.1-pro' } },
+      sessions: { auditor: AUDITOR },
+      bgDrainSessions: [AUDITOR],
+      delivered: false,
+    } as unknown as RaceGroup;
+    useChatStore.setState({
+      sessions: [
+        {
+          id: AUDITOR, engine: 'kimi', title: '独立审计', cwd: 'D:/repo', chatMode: 'work',
+          modelId: 'k3.1-pro', permissionMode: 'default', planMode: false, status: 'idle',
+          createdAt: 1, updatedAt: 1, pinned: false, raceId: 'r-bgdrain',
+        },
+      ],
+      ui: { [AUDITOR]: { hydrated: true, messages: [] } },
+    } as never);
+
+    const c = await mount(<AuditCard race={race} layout="dock" />);
+
+    expect(c.textContent).toContain('进行中');
+    expect(c.textContent).not.toContain('已停止');
+    expect(c.querySelector('svg.lucide-square')).not.toBeNull();
+  });
 });

@@ -729,6 +729,8 @@ export interface RaceGroup {
   designateStrategy?: RaceAdoptStrategy;
   /** designate 模式下的评语（指导裁判出方案）。 */
   designateComment?: string;
+  /** 运行时（不落盘）：主进程 `RaceManager.awaitingBgDrain` 正在等后台任务 drain 收尾的角色会话 id。 */
+  bgDrainSessions?: string[];
   createdAt: number;
   updatedAt: number;
 }
@@ -811,6 +813,8 @@ export type RaceEvent =
   | { type: 'race.repair'; repairHistory: RaceRepairRound[] }
   /** 阶段用时/token 统计更新（阶段收尾或角色回合记账时推送）。 */
   | { type: 'race.stats'; stats: RaceStats }
+  /** 角色回合后台挂起等待 drain 状态变化（awaiting=true 时客户端应维持「运行中」）。 */
+  | { type: 'race.bgDrain'; sessionId: string; awaiting: boolean }
   /** Recoverable orchestration error (a role failed, etc.). */
   | { type: 'race.error'; message: string; role?: RaceRole }
   /** Whole race finished (audit passed, repair budget exhausted, or user

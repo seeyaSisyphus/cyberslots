@@ -1798,21 +1798,26 @@
         "src/shared/antigravity.ts"
       ]
     },
-    "567": {
-      "kind": "visual",
+    "569": {
+      "kind": "invariant",
       "verify": [
-        "src/renderer/src/components/race/RaceStatusPill.render.test.tsx",
-        "mobile/src/components/RaceStatusPill.render.test.tsx",
-        "mobile/src/App.toast.test.tsx",
-        "src/shared/dismissedRails.test.ts"
+        "src/shared/raceMemberStatus.test.ts",
+        "src/main/race/RaceManager.bgDrain.test.ts",
+        "src/main/remote/raceProjection.test.ts",
+        "src/renderer/src/components/race/RaceLane.test.tsx",
+        "src/renderer/src/components/race/RacePitWall.test.tsx",
+        "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
+        "mobile/src/components/RaceStatusPill.test.ts"
       ],
       "owner": [
-        "src/shared/dismissedRails.ts",
-        "src/renderer/src/store/raceRailDismiss.ts",
+        "src/shared/raceMemberStatus.ts",
+        "src/main/race/RaceManager.ts",
+        "src/main/remote/raceProjection.ts",
         "src/renderer/src/components/race/RaceStatusPill.tsx",
-        "mobile/src/store/raceRailDismiss.ts",
-        "mobile/src/components/RaceStatusPill.tsx",
-        "mobile/src/App.tsx"
+        "src/renderer/src/components/race/RacePitWall.tsx",
+        "src/renderer/src/components/race/RaceLane.tsx",
+        "src/renderer/src/components/race/RaceView.tsx",
+        "mobile/src/components/RaceStatusPill.tsx"
       ]
     },
     "570": {

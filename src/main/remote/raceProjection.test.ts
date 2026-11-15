@@ -415,3 +415,51 @@ describe('raceProjection · activeAt（手机端家族冒泡信号）', () => {
     expect(toRemoteRaceGroup(makeRace({ sessions: {} }), sessionsMock({}, [])).activeAt).toBeUndefined();
   });
 });
+
+describe('raceProjection · backgroundPending（后台挂起等 drain）', () => {
+  it('idle 会话处于 bgDrainSessions / awaitingBgDrain / 后台计数 / 活跃台账时投影 backgroundPending=true', () => {
+    const gDrain = makeRace({ stage: 'building', sessions: { builder: 'sBuild' }, bgDrainSessions: ['sBuild'] });
+    const gPlain = makeRace({ stage: 'building', sessions: { builder: 'sBuild' } });
+    const idleMeta = [meta('sBuild', 'idle')];
+
+    expect(toRemoteRaceGroup(gDrain, sessionsMock({}, idleMeta)).roleViews.builder?.backgroundPending).toBe(true);
+    expect(
+      toRemoteRaceGroup(gPlain, sessionsMock({}, idleMeta), (sid) => sid === 'sBuild').roleViews.builder?.backgroundPending,
+    ).toBe(true);
+
+    const sessionsWithCounts = {
+      ...sessionsMock({}, idleMeta),
+      remoteBackgroundCounts: (sid: string) => (sid === 'sBuild' ? { alive: 1, pending: 0 } : { alive: 0, pending: 0 }),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+    expect(toRemoteRaceGroup(gPlain, sessionsWithCounts).roleViews.builder?.backgroundPending).toBe(true);
+
+    const sessionsWithTask = {
+      ...sessionsMock({}, idleMeta),
+      backgroundTasksSnapshot: (sid: string) =>
+        sid === 'sBuild'
+          ? { sessionId: sid, tasks: [{ status: 'running' }], updatedAt: 1 }
+          : { sessionId: sid, tasks: [], updatedAt: 1 },
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+    expect(toRemoteRaceGroup(gPlain, sessionsWithTask).roleViews.builder?.backgroundPending).toBe(true);
+  });
+
+  it('无后台工作或处于 interrupted / done 终态时不投影 backgroundPending', () => {
+    const sessions = {
+      ...sessionsMock({}, [meta('sBuild', 'idle')]),
+      remoteBackgroundCounts: () => ({ alive: 1, pending: 1 }),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    expect(
+      toRemoteRaceGroup(makeRace({ stage: 'building', sessions: { builder: 'sBuild' } }), sessionsMock({}, [meta('sBuild', 'idle')]))
+        .roleViews.builder?.backgroundPending,
+    ).toBeUndefined();
+    expect(
+      toRemoteRaceGroup(makeRace({ stage: 'building', interrupted: true, bgDrainSessions: ['sBuild'], sessions: { builder: 'sBuild' } }), sessions)
+        .roleViews.builder?.backgroundPending,
+    ).toBeUndefined();
+    expect(
+      toRemoteRaceGroup(makeRace({ stage: 'done', bgDrainSessions: ['sBuild'], sessions: { builder: 'sBuild' } }), sessions)
+        .roleViews.builder?.backgroundPending,
+    ).toBeUndefined();
+  });
+});

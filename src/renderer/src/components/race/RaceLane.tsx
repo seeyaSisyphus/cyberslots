@@ -11,6 +11,7 @@ import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { BrandHero, BrandSpinner } from '../brand';
 
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
 import { useT } from '../../i18n';
 import { usePasteImages } from '../../hooks/usePasteImages';
@@ -21,6 +22,7 @@ import MessageList from '../MessageList';
 import { PastedImageTray } from '../PastedImageTray';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
+import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 
@@ -138,10 +140,15 @@ export default function RaceLane({
   // 先当作忙碌（防列表未刷到就闪“已停止”）；没有会话（如调参换
   // 引擎后待重建）则不存在运行中回合，老实显示已停止 + 重试入口。
   const status = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId)?.status : undefined));
-  const busy =
-    running &&
-    !!sessionId &&
-    (status === undefined || status === 'running' || status === 'awaiting' || status === 'starting');
+  const bgPending = useChatStore((s) => (sessionId ? s.ui[sessionId]?.bgPending : undefined));
+  const bgTasks = useChatStore((s) => (sessionId ? s.ui[sessionId]?.backgroundTasks?.tasks : undefined));
+  const bgDrain = useRaceStore((s) =>
+    sessionId
+      ? Object.values(s.races).some((r) => !r.interrupted && r.stage !== 'done' && r.bgDrainSessions?.includes(sessionId))
+      : false,
+  );
+  const backgroundPending = bgDrain || isRaceRoleBackgroundPending(sessionId, undefined, bgPending, bgTasks);
+  const busy = running && !!sessionId && isRaceSessionBusy(status, backgroundPending);
   const done = finished ?? !running;
   // 另一侧空窗：回合正常收笔（status→idle）与产物落盘（race.artifacts）
   // 是两条 IPC 链路，前者先到会闪一帧「已停止」再翻「已冲线」。正常

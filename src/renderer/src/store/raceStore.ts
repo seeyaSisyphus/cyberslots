@@ -178,10 +178,19 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
       case 'race.stats':
         next.stats = event.stats;
         break;
+      case 'race.bgDrain': {
+        const cur = g.bgDrainSessions ?? [];
+        const updated = event.awaiting
+          ? (cur.includes(event.sessionId) ? cur : [...cur, event.sessionId])
+          : cur.filter((id) => id !== event.sessionId);
+        next.bgDrainSessions = updated.length ? updated : undefined;
+        break;
+      }
       case 'race.done': {
         const parentSessionId = g.parentSessionId;
         if (g.stage !== 'done') entered = 'done';
         next.stage = 'done';
+        next.bgDrainSessions = undefined;
         next.delivered = event.delivered;
         next.auditOverridden = event.overridden;
         // 产出回流宿主对话：把最终方案 + 执行结果发给宿主对话的引擎，

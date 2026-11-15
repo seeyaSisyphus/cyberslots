@@ -243,6 +243,11 @@ export class RaceManager implements RaceSessionHost {
     return this.orchestrator.get(raceId) ?? null;
   }
 
+  /** 该角色会话是否正处于后台挂起等 drain 窗口（供测试/投影查询）。 */
+  isAwaitingBgDrain(sessionId: string): boolean {
+    return this.awaitingBgDrain.has(sessionId);
+  }
+
   /** 用户选定采纳策略（+可选评语）→ 裁判产出最终方案。 */
   adopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'adopt' })) return;
@@ -668,22 +673,43 @@ export class RaceManager implements RaceSessionHost {
   /** 登记后台挂起并挂绝对超时（已挂起 = 保持原定时器不重置，日志只记一次）。
    *  超时回调由登记处的订阅闭包提供（拿得到 settle/acc/cb），标记清除即
    *  定时器清除，绝不会过期误火。 */
+  private syncBgDrainOnGroup(sessionId: string, awaiting: boolean, emitEvent = true): void {
+    for (const g of this.orchestrator.list()) {
+      if (!Object.values(g.sessions).includes(sessionId)) continue;
+      const prev = g.bgDrainSessions ?? [];
+      const has = prev.includes(sessionId);
+      if (awaiting && !has) g.bgDrainSessions = [...prev, sessionId];
+      else if (!awaiting && has) {
+        const next = prev.filter((id) => id !== sessionId);
+        if (next.length) g.bgDrainSessions = next;
+        else delete g.bgDrainSessions;
+      }
+      if (emitEvent && g.stage !== 'done' && !g.interrupted) {
+        this.emit(g.id, { type: 'race.bgDrain', sessionId, awaiting });
+      }
+      return;
+    }
+  }
+
   private markBgDrain(sessionId: string, onTimeout: () => void): void {
     if (this.awaitingBgDrain.has(sessionId)) return;
     const timer = setTimeout(() => {
       this.awaitingBgDrain.delete(sessionId);
+      this.syncBgDrainOnGroup(sessionId, false);
       onTimeout();
     }, BG_DRAIN_MAX_WAIT_MS);
     this.awaitingBgDrain.set(sessionId, timer);
+    this.syncBgDrainOnGroup(sessionId, true);
     log.info('race', 'role turn withheld pending background drain', { sessionId });
   }
 
   /** 摘挂起标记（并清超时定时器）；返回是否曾挂起（语义同原 Set.delete）。 */
-  private unmarkBgDrain(sessionId: string): boolean {
+  private unmarkBgDrain(sessionId: string, emitEvent = true): boolean {
     const timer = this.awaitingBgDrain.get(sessionId);
     if (!timer) return false;
     clearTimeout(timer);
     this.awaitingBgDrain.delete(sessionId);
+    this.syncBgDrainOnGroup(sessionId, false, emitEvent);
     return true;
   }
 
@@ -729,7 +755,15 @@ export class RaceManager implements RaceSessionHost {
   }
 
   persist(groups: RaceGroup[]): void {
-    this.repo.save(groups);
+    // bgDrainSessions 是进程内实时等待账本，绝不写进 races.json 造成重启后假活。
+    const cleaned = groups.some((g) => g.bgDrainSessions !== undefined)
+      ? groups.map((g) => {
+          if (g.bgDrainSessions === undefined) return g;
+          const { bgDrainSessions: _drop, ...rest } = g;
+          return rest;
+        })
+      : groups;
+    this.repo.save(cleaned);
   }
 
   // ---------------------------------------------------------------- private
@@ -783,7 +817,7 @@ export class RaceManager implements RaceSessionHost {
     if (!sessions) return;
     let cleared = 0;
     for (const sid of Object.values(sessions)) {
-      if (sid && this.unmarkBgDrain(sid)) cleared += 1;
+      if (sid && this.unmarkBgDrain(sid, false)) cleared += 1;
     }
     if (cleared) log.info('race', 'cleared background-drain marks on race finish', { raceId, cleared });
   }

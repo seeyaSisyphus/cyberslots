@@ -7,6 +7,7 @@
 
 import type { RaceGroup, RaceRole } from '@shared/race';
 import { RACE_ROLES, isTerminalStage, preJudgeFailed, raceAwaitingDecision } from '@shared/race';
+import { isRaceRoleBackgroundPending } from '@shared/raceMemberStatus';
 import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import { sliceInheritedHistory } from '@shared/raceContext';
@@ -27,7 +28,12 @@ function roleTokens(messages: readonly UnifiedMessage[]): { inputTokens?: number
   return { inputTokens: input, outputTokens: output };
 }
 
-function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): RemoteRaceRoleView {
+function roleView(
+  g: RaceGroup,
+  role: RaceRole,
+  sessions: SessionManager,
+  isAwaitingBgDrain?: (sessionId: string) => boolean,
+): RemoteRaceRoleView {
   const sessionId = g.sessions[role];
   const meta = sessionId ? sessions.metaOf(sessionId) : undefined;
   const { messages, handover } = raceRoleMessages(sessions, sessionId, meta);
@@ -46,8 +52,19 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
     sessionId && (isTerminalStage(g.stage) || g.interrupted === true)
       ? sessions.sessionUsageCost(sessionId)
       : undefined;
+  const backgroundPending =
+    sessionId && !g.interrupted && !isTerminalStage(g.stage)
+      ? (isAwaitingBgDrain?.(sessionId) ?? false) ||
+        isRaceRoleBackgroundPending(
+          sessionId,
+          g.bgDrainSessions,
+          sessions.remoteBackgroundCounts?.(sessionId),
+          sessions.backgroundTasksSnapshot?.(sessionId)?.tasks,
+        )
+      : false;
   return {
     status: meta?.status,
+    ...(backgroundPending ? { backgroundPending: true } : {}),
     // 态势判据一律走 @shared/raceRoleState（与桌面 RacePitWall/RaceStatusPill
     // 同源）：done 恒冲线、在飞工具补「…」都只在那里定义一次。
     activity: raceLatestActivity(messages) ?? undefined,
@@ -94,7 +111,11 @@ function claudeRaceLabels(roles: RaceGroup['roles']): Record<string, string> | u
   return Object.keys(labels).length ? labels : undefined;
 }
 
-export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): RemoteRaceGroup {
+export function toRemoteRaceGroup(
+  g: RaceGroup,
+  sessions: SessionManager,
+  isAwaitingBgDrain?: (sessionId: string) => boolean,
+): RemoteRaceGroup {
   // claude 别名槽位 → 展示名：与桌面 claudeModelLabels / 手机端 SessionToolbar
   // 同源（同一个 readClaudeAliasModelMap）。角色行与产物芯片的「引擎 · 模型」位
   // 据此把 sonnet 等槽位别名显示为转接后的真实模型名 —— 少了这份投影，手机端
@@ -115,7 +136,7 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
         agentPreset: cfg.agentPreset || undefined,
       };
     }
-    roleViews[role] = roleView(g, role, sessions);
+    roleViews[role] = roleView(g, role, sessions, isAwaitingBgDrain);
   }
   // preJudge 不在 RACE_ROLES 配置遍历里，但手机端 AI 初审卡片/直播 lane
   // 需要它的配置与实时视图（activity = 正在输出的一行）。
@@ -131,7 +152,7 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
         agentPreset: cfg.agentPreset || undefined,
       };
     }
-    roleViews.preJudge = roleView(g, 'preJudge', sessions);
+    roleViews.preJudge = roleView(g, 'preJudge', sessions, isAwaitingBgDrain);
   }
   const art = g.artifacts ?? {};
   // 角色会话最大 updatedAt → 手机端家族冒泡的唯一信号源。角色会话不进手机端

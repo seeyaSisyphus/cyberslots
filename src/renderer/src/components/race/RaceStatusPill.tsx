@@ -13,7 +13,7 @@ import { ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 
 import type { RaceGroup, RaceRole } from '@shared/race';
 import { preJudgeFailed, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
-import { raceMemberStatus } from '@shared/raceMemberStatus';
+import { isRaceRoleBackgroundPending, raceMemberStatus } from '@shared/raceMemberStatus';
 import {
   raceLatestActivity,
   racePitRolesForStage,
@@ -22,14 +22,12 @@ import {
   raceRoleFinished,
 } from '@shared/raceRoleState';
 import { racesForSession } from '@shared/raceSelect';
-import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { deriveRacePill, type RacePillActionKind, type RacePillFacts, type RacePillKind } from '@shared/raceView';
 import type { RaceArtifactSelection, SessionMeta, UnifiedMessage } from '@shared/types';
 import { sliceInheritedHistory } from '@shared/raceContext';
 
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
-import { persistRaceRailDismissed, useRaceRailDismissed } from '../../store/raceRailDismiss';
 import { useRaceStore } from '../../store/raceStore';
 import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
@@ -62,24 +60,6 @@ export function activeComposerRace(races: readonly RaceGroup[], sessionId: strin
   if (needsAttention) return needsAttention;
   // 完赛且有方案：保留在 TopRails 供审阅最终方案、查看各环节产物与引用（与移动端同构）
   return mine.find((r) => r.stage === 'done' && (r.finalPlan || (r.finalPlanVersion ?? 0) > 0));
-}
-
-/**
- * 桌面端 Composer 上方赛马行条可见性 + 隐藏签名（单一真源）：
- * `Composer.TopRails` 用它判槽位空壳，`RaceStatusPill` 用它渲染并提交隐藏签名。
- * 错误档以实时 `errors[race.id]` 为准（不读重启可能残留的 `race.error`）。
- */
-export function useComposerRaceRail(sessionId: string): { race: RaceGroup; signature: string } | null {
-  const races = useRaceStore((s) => s.races);
-  const errors = useRaceStore((s) => s.errors);
-  const dismissed = useRaceRailDismissed(sessionId);
-  return useMemo(() => {
-    const active = activeComposerRace(Object.values(races), sessionId);
-    if (!active) return null;
-    const signal = { ...active, error: errors[active.id] };
-    if (resolveVisibleRaceNotice(signal, dismissed) === null) return null;
-    return { race: active, signature: raceNoticeSignature(signal) };
-  }, [races, errors, dismissed, sessionId]);
 }
 
 /** pill 色调：error > 待人工（中断/待决策/待定稿/终态未交付） > 运行中。
@@ -197,6 +177,7 @@ export function pillMemberStatus(
   role: RaceRole,
   meta: SessionMeta | undefined,
   sessionId: string | undefined,
+  backgroundPending = isRaceRoleBackgroundPending(sessionId, race.bgDrainSessions),
 ): RaceChipStatus {
   return raceMemberStatus({
     finished: raceRoleFinished(race, role, race.stage, race.stage),
@@ -204,6 +185,7 @@ export function pillMemberStatus(
     active: raceRoleActive(race, role, race.stage),
     hasSession: !!sessionId,
     status: meta?.status,
+    backgroundPending,
     interrupted: race.interrupted,
   });
 }
@@ -425,15 +407,17 @@ function artifactSummaryPreview(text: string): string {
 
 export default function RaceStatusPill({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  const visible = useComposerRaceRail(sessionId);
+  const races = useRaceStore((s) => s.races);
   const errors = useRaceStore((s) => s.errors);
   const openRace = useRaceStore((s) => s.openRace);
   const resumeRaceById = useRaceStore((s) => s.resumeRaceById);
   const sessions = useChatStore((s) => s.sessions);
   const ui = useChatStore((s) => s.ui);
 
-  const race = visible?.race;
-  const signature = visible?.signature ?? '';
+  const race = useMemo(
+    () => activeComposerRace(Object.values(races), sessionId),
+    [races, sessionId],
+  );
   const [open, setOpen] = useState(false);
   // 「继续」在途态：按钮从「纯导航」变成「真动作」后，连点不再无害 —— 必须在
   // early return 之前声明（React Hook 规则），并与手机端同款禁用。
@@ -481,11 +465,18 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const memberRows = roles.map((role) => {
     const roleSessionId = race.sessions[role];
     const meta = sessions.find((s) => s.id === roleSessionId);
+    const roleUi = roleSessionId ? ui[roleSessionId] : undefined;
+    const backgroundPending = isRaceRoleBackgroundPending(
+      roleSessionId,
+      race.bgDrainSessions,
+      roleUi?.bgPending,
+      roleUi?.backgroundTasks?.tasks,
+    );
     return {
       role,
       sessionId: roleSessionId,
       meta,
-      status: pillMemberStatus(race, role, meta, roleSessionId),
+      status: pillMemberStatus(race, role, meta, roleSessionId, backgroundPending),
       activity: roleSessionId ? raceLatestActivity(roleActivityMessages(ui, sessions, roleSessionId)) : null,
     };
   });
@@ -601,13 +592,6 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
           </>
         }
         metrics={elapsed ? <span className="text-[11px] text-ink-faint">{elapsed}</span> : undefined}
-        dismiss={{
-          label: t('raceRailDismissHint'),
-          onClick: () => {
-            setOpen(false);
-            persistRaceRailDismissed(sessionId, signature);
-          },
-        }}
       />
 
       {/* 原地展开区：完赛显示产物清单与引用入口，进行中显示成员态势 */}

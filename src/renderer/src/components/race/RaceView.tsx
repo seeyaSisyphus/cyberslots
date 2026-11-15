@@ -29,6 +29,7 @@ import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
+import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
 import { raceRoleFinished } from '@shared/raceRoleState';
 import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
@@ -765,6 +766,11 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   );
   const auditorCancelling = useChatStore((s) => (auditorSessionId ? !!s.cancelling[auditorSessionId] : false));
   const auditorStatus = useChatStore((s) => (auditorSessionId ? s.sessions.find((m) => m.id === auditorSessionId)?.status : undefined));
+  const auditorBgPending = useChatStore((s) => (auditorSessionId ? s.ui[auditorSessionId]?.bgPending : undefined));
+  const auditorBgTasks = useChatStore((s) => (auditorSessionId ? s.ui[auditorSessionId]?.backgroundTasks?.tasks : undefined));
+  const auditorBackgroundPending =
+    !race.interrupted &&
+    isRaceRoleBackgroundPending(auditorSessionId, race.bgDrainSessions, auditorBgPending, auditorBgTasks);
   // 最近一次收笔原因（选择器只返回字符串：流式期间每拍同值，不触发重渲染）。
   const auditorLastStop = useChatStore((s) => {
     const msgs = auditorSessionId ? s.ui[auditorSessionId]?.messages : undefined;
@@ -782,7 +788,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
     !race.interrupted &&
     race.stage === 'auditing' &&
     !!auditorSessionId &&
-    (auditorStatus === undefined || auditorStatus === 'running' || auditorStatus === 'awaiting' || auditorStatus === 'starting');
+    isRaceSessionBusy(auditorStatus, auditorBackgroundPending);
   // 收笔宽限（与 RaceLane / RacePitWall 同策略）：回合正常收笔（status→idle）与阶段事件
   // （race.audit / 自动重审 / stage 翻转）是两条 IPC 链路，前者先到会闪一帧「已停止」。
   // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即如实显示已停止。
