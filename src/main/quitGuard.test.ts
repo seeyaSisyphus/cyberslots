@@ -4,8 +4,10 @@ import {
   QuitConfirmation,
   countQueuedMessages,
   inspectQuitWork,
+  prepareQuitDialogParent,
   resolveQuitPrompt,
   type QuitDialogCopy,
+  type QuitDialogParentWindow,
   type QuitWorkSnapshot,
   type RaceQuitFacts,
 } from './quitGuard';
@@ -252,5 +254,55 @@ describe('QuitConfirmation', () => {
     confirmation.dispose();
     answerDialog?.({ response: 0, checkboxChecked: false });
     await expect(pending).resolves.toBe(false);
+  });
+});
+
+function fakeParentWindow(patch: Partial<{
+  destroyed: boolean;
+  visible: boolean;
+  minimized: boolean;
+}> = {}): QuitDialogParentWindow & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    isDestroyed: () => patch.destroyed ?? false,
+    isVisible: () => patch.visible ?? true,
+    isMinimized: () => patch.minimized ?? false,
+    restore: () => { calls.push('restore'); },
+    moveTop: () => { calls.push('moveTop'); },
+    focus: () => { calls.push('focus'); },
+  };
+}
+
+describe('prepareQuitDialogParent', () => {
+  it('returns undefined when window is missing, destroyed, or hidden', () => {
+    const focusApp = vi.fn();
+    expect(prepareQuitDialogParent(undefined, focusApp)).toBeUndefined();
+    expect(prepareQuitDialogParent(null, focusApp)).toBeUndefined();
+
+    const destroyed = fakeParentWindow({ destroyed: true });
+    expect(prepareQuitDialogParent(destroyed, focusApp)).toBeUndefined();
+    expect(destroyed.calls).toEqual([]);
+
+    const hidden = fakeParentWindow({ visible: false });
+    expect(prepareQuitDialogParent(hidden, focusApp)).toBeUndefined();
+    expect(hidden.calls).toEqual([]);
+    expect(focusApp).toHaveBeenCalledTimes(4);
+  });
+
+  it('raises and focuses a visible window before attaching the quit dialog', () => {
+    const win = fakeParentWindow({ visible: true, minimized: false });
+    const calls = win.calls;
+    const result = prepareQuitDialogParent(win, () => calls.push('focusApp'));
+    expect(result).toBe(win);
+    expect(calls).toEqual(['moveTop', 'focus', 'focusApp']);
+  });
+
+  it('restores a minimized visible window before raising and focusing it', () => {
+    const win = fakeParentWindow({ visible: true, minimized: true });
+    const calls = win.calls;
+    const result = prepareQuitDialogParent(win, () => calls.push('focusApp'));
+    expect(result).toBe(win);
+    expect(calls).toEqual(['restore', 'moveTop', 'focus', 'focusApp']);
   });
 });

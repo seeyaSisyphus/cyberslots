@@ -79,10 +79,11 @@
 - **背景**：退出路径原先只有防孤儿清理 —— 关窗、托盘退出、系统关机都直接拆服务，正在跑的回合 / 子代理 / 后台任务 / 赛马 / 引擎升级 / 排队消息被静默打断，用户也不知道应用关闭期间已启用的定时任务不会运行。本轮补齐「先盘任务、再让用户决定」。
 - **检查口径（`quitGuard.ts`）**：`inspectQuitWork` 输出 `activeTasks` 与 `scheduledTasks` 两类。活跃工作 = 有在途工作的会话（`SessionManager.hasPendingWork(id, true)`）∪ 未结束且非纯人工等待的赛马 ∪ 运行中的定时任务 ∪ 运行中 / 排队中的引擎升级 ∪ outbox 排队消息；定时任务 = 已启用、未因归档暂停、且存在自动计划（`cronTaskHasNoSchedule` 为 false）。`goalHasPendingWork` 在退出口径下只认 `active` Goal；`countQueuedMessages` 只读 `userData/outbox.json` 计数、不改写。
 - **确认弹窗（`QuitConfirmation`，同文件）**：空闲且无定时任务时静默放行；`resolveQuitPrompt` 按 `active` / `scheduled` / `both` 选择文案；按钮固定「退出 / 取消」，`defaultId = cancelId = 1`，回车与 Esc 都不会误退出；检查抛错 fail-closed 按有活跃任务处理，原生弹窗失败保持应用不退出；并发确认复用同一个 Promise 并唤回窗口，`dispose()` 后迟到的批准不生效；Windows 附应用图标。
+- **确认框挂靠主窗（2026-11-15，功能设计遗漏补齐）**：`prepareQuitDialogParent` 在弹窗前选取可见宿主 —— 窗口存在、未销毁且可见时，最小化先 `restore()`、再 `moveTop()` + `focus()`，并作为 `dialog.showMessageBox(parent, options)` 的父窗；Linux 下无父窗弹窗缺 transient-for / 模态关系，会被主窗盖在底下。窗口缺失 / 已销毁 / 隐藏（如 Windows 缩到托盘）时退回无父窗弹窗，**不强行拉出主窗**；重复触发关闭的 `focus` 复用同一逻辑置顶。
 - **退出时序（`quitFlow.ts`）**：`before-quit` 两段式 —— 首段 `preventDefault` 等待确认，批准后仅重新发起退出；第二段才 `dispose` 确认器、置 `quitting`、同步停 relay / cron / 引擎宿主 / 终端 / 浏览器 / 电脑控制，开发态 fire-and-forget、生产态等待 `allSettled` 后再退出；`cleanedUp` 后的第三段不再拦截，保证子进程树杀完才落地。系统关机、启动早期（sessions 尚未就绪）直接放行。
 - **关窗与系统关机（`index.ts`）**：`mainWindowCloseAction` 统一三路 —— Windows 托盘模式只隐藏；其余关窗先 `preventDefault` 再 `app.quit()` 进入确认，取消后窗口、滚动位置与草稿现场保持原样；`quitting` / `osSessionEnding` 放行。Windows `session-end` 是确定关机信号；`powerMonitor.shutdown` 跨平台置位；macOS / Linux 关机可被其他程序撤销，窗口重新 `focus` / `show` 即清除标记。
 - **判据同源**：`SessionManager.hasPendingWork(id, ignoreIdleAdapter = false)` 取代原 `isMessageResidentProtected`，消息常驻淘汰（默认保护空闲 adapter）与退出检查（忽略空闲 adapter）共用；新增自动重试 `turnRetries` 保护。赛马「judging 纯人工等待」由 `@shared/race.raceWaitingForUser` 单一真源提供，`RaceRepository.reconcileLoaded` 与退出检查同判据 —— 重启可原样恢复的等待态不算会打断的工作，预审仍在途时仍拦。
-- **测试**：`src/main/quitGuard.test.ts`（29）、`src/main/quitFlow.test.ts`（13）、`src/main/engine/SessionManager.quitWork.test.ts`（14），共 56 例。
+- **测试**：`src/main/quitGuard.test.ts`（32，含 `prepareQuitDialogParent` 父窗选取 3 例）、`src/main/quitFlow.test.ts`（14）、`src/main/engine/SessionManager.quitWork.test.ts`（18），共 64 例。
 
 ## 实现文件索引
 
@@ -105,5 +106,6 @@
 - `npm run build`：electron-vite 生产构建通过。
 - 定向单测：`src/main/extension/mcpTest.test.ts`、`src/main/engine/sessionExport.test.ts`、`src/renderer/src/components/MdLink.test.tsx`、`src/renderer/src/chipMarkers.test.ts` 全部通过；本地文件链接三键分流定向单测 MdLink.test.tsx 15 例全绿；npm test 353 文件 / 2938 用例全绿。
 - 退出任务确认闸门（2026-11-03）：`src/main/quitGuard.test.ts` 29 例 + `src/main/quitFlow.test.ts` 13 例 + `src/main/engine/SessionManager.quitWork.test.ts` 14 例，共 56 例全绿；`npm run typecheck` 四配置通过、`oxlint` 0 warning / 0 error；真机弹窗与关窗现场保持**待用户实测**（按契约 417 未跑全量）。
+- 退出确认弹窗挂靠主窗（2026-11-15）：定向 `src/main/quitGuard.test.ts` 32 例 + `src/main/quitFlow.test.ts` 14 例 + `src/main/engine/SessionManager.quitWork.test.ts` 18 例，共 64 例全绿；`npm run typecheck`、`npm run lint`、`scope:check` 通过；Linux 真机弹窗层级保持**待用户实测**（按契约 417 未跑全量）。
 
 > [← 返回总览](../index.md)

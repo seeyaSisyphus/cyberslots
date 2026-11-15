@@ -45,7 +45,12 @@ import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
 import { loadOutbox } from './outbox';
-import { QuitConfirmation, countQueuedMessages, inspectQuitWork } from './quitGuard';
+import {
+  QuitConfirmation,
+  countQueuedMessages,
+  inspectQuitWork,
+  prepareQuitDialogParent,
+} from './quitGuard';
 import { QuitFlow, mainWindowCloseAction } from './quitFlow';
 import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
 import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
@@ -1052,6 +1057,10 @@ function startApp(): void {
     installPreviewProtocol();
 
     createWindow(settings.get());
+    const focusQuitApp = (): void => {
+      if (process.platform === 'darwin') app.focus({ steal: true });
+      else if (process.platform === 'win32') app.focus();
+    };
     quitConfirmation = new QuitConfirmation({
       copy: {
         title: L('赛博老虎机', 'CyberSlots'),
@@ -1090,9 +1099,12 @@ function startApp(): void {
         });
         return snapshot;
       },
-      show: (options) => dialog.showMessageBox(options),
+      show: (options) => {
+        const parent = prepareQuitDialogParent(mainWindow, focusQuitApp);
+        return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
+      },
       focus: () => {
-        if (process.platform === 'darwin') app.focus({ steal: true });
+        prepareQuitDialogParent(mainWindow, focusQuitApp);
       },
       ...(process.platform === 'win32'
         ? { icon: nativeImage.createFromPath(appIconPath()) }

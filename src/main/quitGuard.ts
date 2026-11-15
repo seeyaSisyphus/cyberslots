@@ -85,6 +85,36 @@ export interface QuitDialogCopy {
   cancel: string;
 }
 
+export interface QuitDialogParentWindow {
+  isDestroyed(): boolean;
+  isVisible(): boolean;
+  isMinimized(): boolean;
+  restore(): void;
+  moveTop(): void;
+  focus(): void;
+}
+
+/**
+ * 为退出确认框选取并唤起可见的宿主窗口。
+ * Linux 下无父窗口的 `dialog.showMessageBox(options)` 不带 transient-for/modal 关系，
+ * 容易被主窗口盖在底下；绑定可见主窗并置顶聚焦可使弹窗稳定保持在主窗之上。
+ * 窗口已销毁或处于隐藏态（如 Windows 缩到托盘）时不强行拉出主窗，退回无父窗弹窗。
+ */
+export function prepareQuitDialogParent<W extends QuitDialogParentWindow>(
+  win: W | null | undefined,
+  focusApp?: () => void,
+): W | undefined {
+  if (!win || win.isDestroyed() || !win.isVisible()) {
+    focusApp?.();
+    return undefined;
+  }
+  if (win.isMinimized()) win.restore();
+  win.moveTop();
+  win.focus();
+  focusApp?.();
+  return win;
+}
+
 export interface QuitConfirmationOptions {
   copy: QuitDialogCopy;
   inspect: () => QuitWorkSnapshot | Promise<QuitWorkSnapshot>;

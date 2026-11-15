@@ -1963,6 +1963,16 @@
         "src/main/engine/dsh/DshAdapter.ts",
         "src/main/engine/opencode/OpencodeAdapter.ts"
       ]
+    },
+    "579": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/quitGuard.test.ts"
+      ],
+      "owner": [
+        "src/main/quitGuard.ts",
+        "src/main/index.ts"
+      ]
     }
   }
 }

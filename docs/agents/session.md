@@ -150,3 +150,5 @@
 563. **「进行中优先」排序跨端单一真源契约（强制）**：桌面侧栏与移动端首页的「进行中优先」必须共用 `@shared/sessionFamily` 的 `SESSION_STATUS_RANK` / `statusRank` / `effectiveSessionRank` / `bubbleFamilyRanks`（严禁端内各写副本）；状态梯队与家族冒泡一律在全量家族宇宙上推导、只向上冒泡、排序期内存计算不落盘，`awaiting` / `error` 不被后台任务或赛马信号越权改写。桌面 `applyFilter` / `groupSessions` 与快捷键 `orderedSessionIds` 必须传入同一份 `SidebarSortSignals`，保证 Workspace/Project 组按最小家族梯队顶置、`Alt+↑/↓` 导航序与侧栏视觉严格同源。
 
 568. **回合栅栏与用户消息唯一落库点契约（强制）**：用户消息落库**只允许一个时点** —— `SessionManager.promptInner` 在中断排空屏障 + `ensureRuntime()` + 启动期恢复全部完成后、调用适配器派发的前一拍写入（严禁 `rpcHandler` 等外层抢先 `announceUser`）；已 `turn.ended` 的回合其迟到帧一律经 `retiredTurnIds` 门控丢弃（**例外**：既有 `toolCallId` 的原位终态刷新与状态快照必须放行），`turn.started` 的用户气泡回填**只认 `dispatchOwner`**，严禁按消息位置猜测（自起 / 压缩 / 回放回合不得抢占末尾用户气泡）；渲染层未落库的本地尾部气泡一律放独立 `pendingMessages`，缺锚 op **严禁**尾插旧消息（改为触发强水合对齐），`diffMessages` 的既有 id 相对次序不得重排。
+
+579. **退出确认弹窗必须挂靠可见主窗并置于前台契约（强制）**：退出确认等主进程原生弹窗必须优先以**可见且未销毁**的主窗口为模态父窗（Linux 下无父窗弹窗缺 transient-for，会被主窗盖在底下）；可见主窗最小化时先 `restore()` 再 `moveTop()` + `focus()`，窗口隐藏 / 已销毁时退回无父窗弹窗、**严禁**强行拉出隐藏主窗；同一确认重复触发必须复用同一 Promise 并再次置顶聚焦。回归锚点：`src/main/quitGuard.test.ts`（`prepareQuitDialogParent`）。

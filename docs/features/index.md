@@ -9,6 +9,16 @@
 >
 > 最后更新：2026-11-15（**移动端后台任务行条展开项与主行右缘对齐** —— 内滚容器 `scroll-quiet` → `no-scrollbar` · 定向 47 例全绿，待用户实测）
 
+> 🆕 **2026-11-15 追加（Linux 退出确认弹窗挂靠主窗置顶 —— 模态父窗绑定 · 最小化先恢复 · 隐藏态不强行拉窗，功能设计遗漏补齐，详见 [04-features/04-41-desktop-shell-chat-ux.md](04-features/04-41-desktop-shell-chat-ux.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报障「有时候本机 linux 退出的提示被 cyberslots 程序盖住在底下，导致关程序时根本看不到这个弹窗」。核对确认属**功能设计遗漏** —— 退出确认闸门（2026-11-03）只规划了提示文案与取消语义，**未规划确认框挂靠哪个宿主窗口、以什么层级呈现**：`show` 直接调无父窗口的 `dialog.showMessageBox(options)`，Linux 下该对话框不带 transient-for / 模态关系，窗口管理器可将其压在主窗之下；重复触发关闭时的 `focus` 回调又只在 macOS 生效，Linux 无法把弹窗带回前台。落地：
+> - **① 父窗选取与唤起（`src/main/quitGuard.ts`）** —— 新增 `QuitDialogParentWindow` 与 `prepareQuitDialogParent(win, focusApp)`：窗口存在、未销毁且可见时，最小化先 `restore()`、再 `moveTop()` + `focus()` 并返回该窗作为父窗；窗口缺失 / 已销毁 / 隐藏（如 Windows 缩到托盘）时不强行拉出主窗，退回无父窗弹窗。
+> - **② 退出确认框绑定父窗（`src/main/index.ts`）** —— `show` 改为 `prepareQuitDialogParent(mainWindow, focusQuitApp)`，有可用父窗时走 `dialog.showMessageBox(parent, options)`（模态挂靠主窗、稳定居于其上），否则保持无父窗调用；`focus` 复用同一逻辑，重复触发关闭时连同模态弹窗一起置顶；`focusQuitApp` 保留 darwin `app.focus({ steal: true })` / win32 `app.focus()` 原语义。
+> - **③ 回归锚点（`src/main/quitGuard.test.ts`）** —— 新增 `prepareQuitDialogParent` 3 例：缺失 / 已销毁 / 隐藏均返回 `undefined` 且不触碰窗口；可见窗按 `moveTop → focus → focusApp` 顺序唤起；最小化窗先 `restore` 再置顶聚焦。
+> - **关键文件**：`src/main/quitGuard.ts`、`src/main/index.ts`、`src/main/quitGuard.test.ts`、`docs/agents/session.md`（契约 579）。
+> - **验证** —— 定向 `npx vitest run src/main/quitGuard.test.ts src/main/quitFlow.test.ts src/main/engine/SessionManager.quitWork.test.ts` **3 文件 / 64 例全绿**；`npm run typecheck`（node / web / mobile / tests 四配置 + 静态守卫）与 `npm run lint`（基线外无新增）通过；`scope:check` 通过（仅上述 3 个源码 / 测试文件）。按契约 417 **未跑全量**。**待用户实测**：Linux 下保持主窗可见触发退出 → 「退出 CyberSlots？」确认框始终显示在主窗之上；点主窗任意区域不会把弹窗压到下面；点「取消」主窗现场（滚动 / 草稿）保持原样，点「退出」正常关闭。
+> - **行为口诀**：**「退确认挂主窗，最小化先复原；隐藏不拉窗，重复触发再置顶」**。
+>
+> 最后更新：2026-11-15（**Linux 退出确认弹窗挂靠主窗置顶** —— 模态父窗绑定 · 最小化先恢复 · 隐藏态不强行拉窗 · 定向 64 例全绿，待用户实测）
+
 > 🆕 **2026-11-15 追加（引擎架构第二代全面升级 —— Canonical IR 规范内核 · 9 引擎无状态 Wire 解码器 · SessionManager 十大协同器解耦 · 差量门禁加速分流，架构升级与生命周期收口，详见 [04-features/04-355-engine-arch-v2-canonical-ir-and-coordinators.md](04-features/04-355-engine-arch-v2-canonical-ir-and-coordinators.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：为根治多引擎适配层私有状态机各自为政、事件生命周期旁路频现、`SessionManager` 近万行单体高耦合以及门禁缺乏细粒度分流等历史架构包袱，全仓完成**第二代引擎架构（Engine Architecture v2）重构与全链路验证**：
 > - **① Canonical IR 规范内核（`src/main/engine/ir/`）** —— 建立统一的不可篡改强类型事件模型与 `CanonicalLifecycleKernel`，统一各引擎事件流与生命周期状态转移校验；配合 `engine-lifecycle:guard` AST 门禁，硬性阻断适配器裸发终态/工具更新的私有旁路。
 > - **② 9 引擎无状态 Wire 解码器（Stateless Decoders）纯函数化解耦** —— 9 大引擎报文解析逻辑从适配器中彻底抽离为独立纯函数模块（`antigravityWireDecoder` / `claudeWireDecoder` / `codexWireDecoder` / `dshWireDecoder` / `kimiWireDecoder` / `ompWireDecoder` / `opencodeWireDecoder` / `piWireDecoder` / `qoderWireDecoder`），零状态、无副作用，脱机单测覆盖率达 100%。
