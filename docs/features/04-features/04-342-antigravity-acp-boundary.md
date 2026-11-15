@@ -108,7 +108,7 @@
 - **compact**：需 ACP 正式压缩入口、完成状态与压缩后水位回流；四项齐全后再恢复适配器方法、native 声明、压缩卡、双端入口与 conformance 正锚点。
 - **Goal**：需创建/暂停/恢复/清除、active/paused/complete/blocked 状态事件、用量与续跑语义；齐全后再恢复 `setGoal` / `controlGoal` / `goal.update` 与双端 GoalBar。
 - **后台任务与异步子代理**：当前身份/终态依赖本地 `transcript_full.jsonl` 的 `GENERIC`/`SYSTEM_MESSAGE`；ACP 仍没有 task_started/task_notification 直连事件。每次升级必须复核转录路径、回执文案、`plannerStep + 1 + callIndex` 关系与 `conversationId` 字段，缺失时只允许有界降级，不得把回执当终态。
-- **原生 fork/delete 与逐子代理过程流/用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 只有成员卡，没有 Roster/Posts 事件流，不虚构 board。
+- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 只有成员卡，没有 Roster/Posts 事件流，不虚构 board。**（逐子代理「过程流」已于 2026-11-15 由本地 brain 转录补齐，见 §13，不再属本条待办。）**
 - **费用字段**：`usage_update.cost` 已归一并有模拟测试，但真机 1.5.8 录制未出现；上游补字段后重录再宣称真机费用。
 - **额度**：ACP 需提供账号级剩余量、窗口、重置时间与模型池分项，才能替换 `/usage` 的 stream-json 例外。
 - 每次恢复能力必须同步 `src/shared/engineCapabilities.ts`、适配器、双端入口、能力锚点与 conformance；不得只恢复实现而漏声明，也不得只改声明而假报支持。
@@ -120,6 +120,37 @@
 - `npm run typecheck`（node/web/mobile/tests）、`npm run lint`、`npm run build`、`npm run build:mobile`、桌面目录包与独立 Linux 目录包构建通过；夹具隐私 381 个 0 命中；按契约 417 **未跑全量**。
 - 真实链路证据：原生绑定成功后收到子会话完成通知，父 ACP 进程继续自起接续；截图中的已收灰历史卡不会自动改写，新派发才按新逻辑运行。**待用户实测**。
 
+## 13. 子代理执行过程流接入（本地 brain 转录尾随 + 完整历史直读，2026-11-15）
+
+### 13.1 背景与现场取证
+
+用户问「agy 的 subagent 没法录到执行过程吗」。核对结论是**能录，但本端当时没接**：
+
+- **ACP 父流确实不带子代理过程**：父会话 `session/update` 对 `invoke_subagent` 只有 `tool_call`（入参 `Prompt` / `Role` / `TypeName`）与派发回执，**没有** `parent_tool_use_id`，也没有子代理内部的 `thinking` / `text` / `tool_call` 帧。
+- **但 agy 自己把子代理过程落盘了**：真机实测（agy 1.5.8）派发一个 `research` 子代理后，子会话目录
+  `<appDataDir>/brain/<childConversationId>/.system_generated/logs/transcript_full.jsonl` **按 step 增量写入**：
+  - `step 0` `SYSTEM / SYSTEM_MESSAGE` = 父代理派发的任务书；
+  - `step 1` `MODEL / PLANNER_RESPONSE` = 思考正文 + 工具调用（入参）+ token 三桶；
+  - `step 2..4` `MODEL / GENERIC` = 各工具的**完整输出**（无截断）；
+  - 后续 step 为最终回复与收尾 token 统计。
+  - 写入时机：子代理**尚未**把结果发回父会话时，子目录里就已经有 6 行（18KB）——即**按 step 落盘，不必等整个子代理跑完**。
+  - `transcript.jsonl` 是同内容的**截断版**（大工具输出标 `truncated_fields: ["content"]`），完整历史必须读 `transcript_full.jsonl`。
+- **可解析性**：仓库既有 `parseAntigravityTranscriptStep` / `buildTranscriptToolCallUpdate` 直接吃这套 JSONL —— 实跑 8 行全部解析为 `planner` / `generic`，思考、正文、工具入参、`toolKind` 映射（`read_file` → `kind: 'read'`）都正常。
+
+### 13.2 改法
+
+- **实时尾随（`src/main/engine/antigravity/antigravitySubagentTranscript.ts`）** —— 新增 `AntigravitySubagentTranscriptTailer`：按子会话 `conversationId` 独立尾随其 `transcript_full.jsonl`，经共享 `SubagentStream` 归一为 `think` / `tool_call` / `tool_result` / `text` 条目；跳过 `step 0` 的父派发帧（它会被误认成 `subagentMessage`，触发假的子代理完成结算）；同卡多成员用 `seqBase` 与 `toolCallId` 前缀隔离；文件被压缩截短时跳过已消费的 `stepIndex`，不重复写入。
+- **控制器接线（`antigravitySubagentController.ts`）** —— `dispatch` 绑定 `childId` 后启动尾随，运行中持续把 `progress.line` / `progress.transcript` 与 `subagent.sessionFile` 写回父卡；`complete` / `interrupt` 时同步冲刷末段并清理定时器。
+- **完整历史直读（`src/main/engine/subagentTranscriptFile.ts`）** —— 新增按引擎布局分流的直读器（`subagentTranscriptFileLayoutOf`：`antigravity-brain` / `omp-sibling`）：agy 侧按 `childId` + 账号槽定位子会话转录，omp 侧沿用既有同目录派生；**路径必须锚定**（`realpath` 同目录校验），绝不读锚外的任意 `.jsonl`。
+- **能力声明** —— `SUBAGENT_CARD_FIELDS.antigravity.transcript` 由 `unsupported` 升级为 `native`（此前声明的理由「agy ACP 父流拿不到子代理内部过程流」只对协议面成立，未覆盖本地转录旁路）。
+- **模块文档同步** —— `docs/features/04-342-antigravity-acp-boundary.md` 的「待官方能力与升级复核清单」中「原生 fork/delete 与逐子代理过程流/用量」一条同步改写：过程流**已**由本地 brain 转录补齐，剩 `fork/delete` 与逐子代理**用量**仍待 ACP 正式通道。
+
+### 13.3 验证
+
+- 定向 `npx vitest run src/main/engine/antigravity/` **37 文件 / 476 例全绿**（含新增 `antigravitySubagentTranscript.test.ts`：工具入参保真、`GENERIC(RUNNING→DONE)` 状态迁移、文件截短跳重、多成员 seq 隔离、锚外路径拒绝、槽位隔离）。
+- `test/conformance/capability.subagentCard.test.ts` 钉住「子代理 brain transcript 尾随进 `progress.transcript`」这一格，能力表与实现同批改。
+- `tsc` 四配置（node / web / mobile / tests）零错误；`hooks-guard` / `check-reuse` / `ui-guard` / `rpc-wire-parity-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `agents-md check` 全通过。
+- 按契约 417 **未跑全量**。**待用户实测**：agy 会话派发子代理后，卡片展开应能看到子代理的思考、工具调用与完整输出；`⤢` 大窗在重启后仍能从本地转录回放完整历史。
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡」**

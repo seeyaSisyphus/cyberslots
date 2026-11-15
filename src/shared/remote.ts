@@ -775,6 +775,20 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** session.taskProgress 推送：子代理 / 工作流卡的轻量进度增量（300ms 节流合并；终态立即冲刷）。 */
+export interface RemoteTaskProgressEvent {
+  sessionId: string;
+  messageId: string;
+  status: ToolCallStatus;
+  runEpoch?: number;
+  line?: string;
+  transcriptReset?: boolean;
+  transcript?: RemoteTranscriptEntry[];
+  transcriptIds?: string[];
+  activity?: RemoteSubagentActivity;
+  workflow?: WorkflowRunView;
+}
+
 /** Claude Code Monitor 工具的监控任务视图（桌面 MonitorTaskView 同构投影）。
  *  手机端只读展示：目标、有界事件尾部、状态、超时。`target` 是命令原文/URL；
  *  `events` 原样下发（主进程已按 50 条有界，数据层不截断）。

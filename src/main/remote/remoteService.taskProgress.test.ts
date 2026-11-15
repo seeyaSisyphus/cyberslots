@@ -1,0 +1,265 @@
+/**
+ * RemoteService — 子代理 / 工作流 `session.taskProgress` 300ms 增量推送回归：
+ *  1) 300ms 合批窗口内多次 `tool.upsert` 合并为一条增量包，且不重复发送未变化旧条目；
+ *  2) 就地更新同一 seq（如 streaming -> ok: true）能准确进入 delta，普通工具卡不触发；
+ *  3) 终态（completed/failed/canceled）立即冲刷、不滞留 300ms；
+ *  4) `runEpoch` 递增（拆卡重试）携带 `transcriptReset: true` 並清空基线；
+ *  5) WorkflowCard（`toolKind='workflow'`）走同管道推送 `toRemoteWorkflowView`（剥除 `transcriptDir`）；
+ *  6) `turn.ended` 与 `dropSession` 正确收口/清理定时器。
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  app: { getName: () => 'CyberSlots', getVersion: () => '0.1.0', getPath: () => 'C:/cyberslots-test-data' },
+  BrowserWindow: class {},
+  powerMonitor: { on: vi.fn(), off: vi.fn() },
+}));
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import type { EngineEventEnvelope, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
+import type { RemoteTaskProgressEvent } from '@shared/remote';
+import type { SettingsStore } from '../config/settings';
+import { RemoteService, type RemoteServiceDeps } from './remoteService';
+
+function makeService(getMessages?: (sid: string) => UnifiedMessage[] | undefined) {
+  const pushed: Array<{ method: string; params: unknown }> = [];
+  const deps: RemoteServiceDeps = {
+    settings: {
+      get: () => ({
+        remote: { enabled: true, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 168 },
+      }),
+      set: () => ({
+        remote: { enabled: true, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 168 },
+      }),
+    } as unknown as SettingsStore,
+    sessions: {
+      list: () => [{ id: 's1', archived: false, sidechat: false }],
+      getMessages: getMessages ?? (() => []),
+    } as unknown as RemoteServiceDeps['sessions'],
+    notifications: { markReadForRequest: vi.fn() } as unknown as RemoteServiceDeps['notifications'],
+    cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+  };
+  const svc = new RemoteService(deps, () => undefined);
+  (svc as unknown as { enabled: () => boolean }).enabled = () => true;
+  (svc as unknown as { push: (method: string, params: unknown) => void }).push = (method, params) => {
+    pushed.push({ method, params });
+  };
+  const taskPushes = () => pushed.filter((m) => m.method === 'session.taskProgress').map((m) => m.params as RemoteTaskProgressEvent);
+  const invalidatePushes = () => pushed.filter((m) => m.method === 'session.invalidate');
+  return { svc, pushed, taskPushes, invalidatePushes };
+}
+
+function makeTaskMsg(opts: {
+  id?: string;
+  toolCallId?: string;
+  status?: Extract<UnifiedMessage, { kind: 'tool_call' }>['status'];
+  line?: string;
+  runEpoch?: number;
+  transcript?: SubagentTranscriptEntry[];
+}): Extract<UnifiedMessage, { kind: 'tool_call' }> {
+  return {
+    kind: 'tool_call',
+    id: opts.id ?? 'msg-task-1',
+    turnId: 1,
+    toolCallId: opts.toolCallId ?? 'tc-task-1',
+    toolName: 'Agent',
+    toolKind: 'task',
+    title: 'Explore codebase',
+    status: opts.status ?? 'in_progress',
+    createdAt: 100,
+    content: {
+      progress: {
+        line: opts.line ?? 'Step running',
+        transcript: opts.transcript,
+      },
+      subagent: {
+        transcriptIds: ['sub-1'],
+        ...(opts.runEpoch !== undefined ? { runEpoch: opts.runEpoch } : {}),
+      },
+    },
+  };
+}
+
+function envFor(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): EngineEventEnvelope {
+  return {
+    sessionId: 's1',
+    ts: Date.now(),
+    event: {
+      type: 'tool.upsert',
+      turnId: msg.turnId,
+      toolCallId: msg.toolCallId,
+      status: msg.status,
+    },
+    ops: [{ op: 'put', id: msg.id, afterId: null, msg }],
+  };
+}
+
+describe('RemoteService session.taskProgress 增量推送', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('300ms 窗口合批并只下发增量条目；就地变更的 seq 同步刷新', () => {
+    vi.useFakeTimers();
+    const { svc, taskPushes } = makeService();
+
+    const initial: SubagentTranscriptEntry[] = Array.from({ length: 26 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'tool_call',
+      text: `Step ${i + 1}`,
+      toolName: 'Read',
+      toolCallId: `c${i + 1}`,
+      ts: i + 1,
+    }));
+
+    // 同一 300ms 窗内连发两次 upsert，应合批并输出第 1..26 条
+    svc.ingestEngineEvents([envFor(makeTaskMsg({ transcript: initial.slice(0, 25), line: 'Step 25' }))]);
+    vi.advanceTimersByTime(100);
+    svc.ingestEngineEvents([envFor(makeTaskMsg({ transcript: initial, line: 'Step 26' }))]);
+    expect(taskPushes()).toHaveLength(0);
+
+    vi.advanceTimersByTime(220);
+    expect(taskPushes()).toHaveLength(1);
+    expect(taskPushes()[0]?.transcript?.map((e) => e.seq)).toHaveLength(26);
+    expect(taskPushes()[0]?.line).toBe('Step 26');
+
+    // 下一个步进：第 26 条就地从 streaming -> ok: true，且新增第 27 条
+    const nextBatch: SubagentTranscriptEntry[] = [
+      ...initial.slice(0, 25),
+      { ...initial[25]!, streaming: undefined, ok: true, output: 'done-26' },
+      { seq: 27, kind: 'tool_call', text: 'Step 27', toolName: 'Grep', toolCallId: 'c27', streaming: true, ts: 27 },
+    ];
+    svc.ingestEngineEvents([envFor(makeTaskMsg({ transcript: nextBatch, line: 'Step 27' }))]);
+    vi.advanceTimersByTime(310);
+
+    expect(taskPushes()).toHaveLength(2);
+    // 绝不重复发送第 1..25 条
+    expect(taskPushes()[1]?.transcript?.map((e) => e.seq)).toEqual([26, 27]);
+    expect(taskPushes()[1]?.transcript?.[0]?.output).toBe('done-26');
+  });
+
+  it('终态立即冲刷，普通 execute 工具（即使带 progress.line）不推 taskProgress', () => {
+    vi.useFakeTimers();
+    const { svc, taskPushes } = makeService();
+
+    const bashMsg: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      kind: 'tool_call',
+      id: 'msg-bash',
+      turnId: 1,
+      toolCallId: 'tc-bash',
+      toolName: 'Bash',
+      toolKind: 'execute',
+      title: 'npm test',
+      status: 'in_progress',
+      createdAt: 1,
+      content: { progress: { line: 'running bash...' } },
+    };
+    svc.ingestEngineEvents([envFor(bashMsg)]);
+    vi.advanceTimersByTime(400);
+    expect(taskPushes()).toHaveLength(0);
+
+    svc.ingestEngineEvents([
+      envFor(makeTaskMsg({
+        status: 'in_progress',
+        transcript: [{ seq: 1, kind: 'tool_call', text: 'Read', toolCallId: 'c1', ts: 1 }],
+      })),
+    ]);
+    vi.advanceTimersByTime(310);
+    expect(taskPushes()).toHaveLength(1);
+
+    // 终态立即冲刷，不需要等 300ms
+    svc.ingestEngineEvents([
+      envFor(makeTaskMsg({
+        status: 'completed',
+        transcript: [
+          { seq: 1, kind: 'tool_call', text: 'Read', toolCallId: 'c1', ts: 1 },
+          { seq: 2, kind: 'text', text: 'all done', ts: 2 },
+        ],
+      })),
+    ]);
+    expect(taskPushes()).toHaveLength(2);
+    expect(taskPushes()[1]?.status).toBe('completed');
+    expect(taskPushes()[1]?.transcript?.map((e) => e.seq)).toEqual([2]);
+  });
+
+  it('runEpoch 递增（拆卡重试）发 transcriptReset=true；dropSession 清理未冲刷定时器', () => {
+    vi.useFakeTimers();
+    const { svc, taskPushes } = makeService();
+
+    svc.ingestEngineEvents([
+      envFor(makeTaskMsg({
+        runEpoch: 1,
+        transcript: [{ seq: 1, kind: 'tool_call', text: 'Old step', toolCallId: 'old', ts: 1 }],
+      })),
+    ]);
+    vi.advanceTimersByTime(310);
+    expect(taskPushes()).toHaveLength(1);
+
+    svc.ingestEngineEvents([
+      envFor(makeTaskMsg({
+        runEpoch: 2,
+        transcript: [{ seq: 1, kind: 'tool_call', text: 'Retry step 1', toolCallId: 'new1', ts: 2 }],
+      })),
+    ]);
+    vi.advanceTimersByTime(310);
+    expect(taskPushes()).toHaveLength(2);
+    expect(taskPushes()[1]?.transcriptReset).toBe(true);
+    expect(taskPushes()[1]?.runEpoch).toBe(2);
+    expect(taskPushes()[1]?.transcript?.[0]?.text).toBe('Retry step 1');
+
+    // 待冲刷进度在 dropSession 后不得再发出
+    svc.ingestEngineEvents([
+      envFor(makeTaskMsg({
+        runEpoch: 2,
+        transcript: [
+          { seq: 1, kind: 'tool_call', text: 'Retry step 1', toolCallId: 'new1', ts: 2 },
+          { seq: 2, kind: 'tool_call', text: 'Retry step 2', toolCallId: 'new2', ts: 3 },
+        ],
+      })),
+    ]);
+    svc.dropSession('s1');
+    vi.advanceTimersByTime(400);
+    expect(taskPushes()).toHaveLength(2);
+  });
+
+  it('WorkflowCard 增量走同管道推送并剥除主机 transcriptDir', () => {
+    vi.useFakeTimers();
+    const { svc, taskPushes } = makeService();
+
+    const wfMsg: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      kind: 'tool_call',
+      id: 'msg-wf-1',
+      turnId: 1,
+      toolCallId: 'tc-wf-1',
+      toolName: 'Workflow',
+      toolKind: 'workflow',
+      title: 'deep-research',
+      status: 'in_progress',
+      createdAt: 100,
+      content: {
+        workflow: {
+          name: 'deep-research',
+          status: 'in_progress',
+          transcriptDir: '/Users/secret/host-path',
+          phases: [
+            {
+              title: 'Phase 1',
+              agents: [{ id: 'a1', label: 'Worker 1', state: 'running', toolCalls: 5 }],
+            },
+          ],
+          agentsTotal: 1,
+          agentsDone: 0,
+        },
+      },
+    };
+    svc.ingestEngineEvents([envFor(wfMsg)]);
+    vi.advanceTimersByTime(310);
+    expect(taskPushes()).toHaveLength(1);
+    const sentWf = taskPushes()[0]?.workflow as Record<string, unknown> | undefined;
+    expect(sentWf?.transcriptDir).toBeUndefined();
+    expect(taskPushes()[0]?.workflow?.phases[0]?.agents[0]?.toolCalls).toBe(5);
+  });
+});

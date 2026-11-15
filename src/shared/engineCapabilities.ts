@@ -1846,9 +1846,10 @@ export const SUBAGENT_CARD_FIELDS = {
       'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
       'invoke_subagent 的真实派发入参经 captureTaskPrompt 归一，不用展示摘要代替任务书。',
     ),
-    transcript: U(
-      'agy ACP 父流没有 parent_tool_use_id 或子代理转录帧，拿不到子代理内部过程流',
-      '子代理卡不伪造过程流；展开只展示任务书与协议实际提供的结果或回执说明',
+    transcript: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：子代理 brain transcript 尾随进 progress.transcript',
+      'invoke_subagent 回执携带子 conversationId 后，适配器增量尾随该子代理 brain 目录的 transcript_full.jsonl（跳过 step 0 系统派发帧），经 SubagentStream 归一化出 think/tool_call/text，并挂出 sessionFile 供完整历史通道直读。',
     ),
     resultText: N(
       'test/conformance/capability.subagentCard.test.ts',
@@ -1970,6 +1971,20 @@ export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityF
  */
 export function engineSupportsAskUserFreeText(engine: string | undefined): boolean {
   return capabilityOf(engine, 'askUserFreeText')?.state === 'native';
+}
+
+export type SubagentTranscriptFileLayout = 'antigravity-brain' | 'omp-sibling';
+
+const SUBAGENT_TRANSCRIPT_FILE_LAYOUT: Partial<Record<EngineId, SubagentTranscriptFileLayout>> = {
+  antigravity: 'antigravity-brain',
+  omp: 'omp-sibling',
+};
+
+/** 子代理卡本地直读转录文件的目录布局分类（非声明引擎返回 `undefined`）。 */
+export function subagentTranscriptFileLayoutOf(
+  engine: EngineId | undefined,
+): SubagentTranscriptFileLayout | undefined {
+  return engine ? SUBAGENT_TRANSCRIPT_FILE_LAYOUT[engine] : undefined;
 }
 
 /**

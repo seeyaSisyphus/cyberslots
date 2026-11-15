@@ -1783,6 +1783,20 @@
         "mobile/src/components/UsageStatsTab.tsx",
         "src/shared/antigravity.ts"
       ]
+    },
+    "565": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/remoteService.taskProgress.test.ts",
+        "mobile/src/store/remoteStore.taskProgress.test.ts",
+        "mobile/src/components/TurnParts.taskProgress.test.tsx"
+      ],
+      "owner": [
+        "src/main/remote/taskProgressCoalescer.ts",
+        "src/main/remote/remoteService.ts",
+        "mobile/src/store/taskProgressOverlay.ts",
+        "mobile/src/components/useTranscriptSheetPoll.ts"
+      ]
     }
   }
 }

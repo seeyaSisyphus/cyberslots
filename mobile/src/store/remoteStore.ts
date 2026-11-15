@@ -113,6 +113,12 @@ import {
   replaceSubagentApplyStatus,
   shouldAnnounceSubagentApply,
 } from '@shared/subagentApply';
+import {
+  applyTaskProgressEvent,
+  applyToolActivityEvent,
+  pruneTaskProgressForSession,
+  type TaskProgressMap,
+} from './taskProgressOverlay';
 
 /** 输入框文件引用魔法贴草稿（按会话记忆；类型同共享 fileChips 单实现）。 */
 export type DraftFileRef = DraftFileChip;
@@ -322,6 +328,8 @@ interface RemoteStore extends PersistedState {
   /** browser/computer 工具 acting 投影（session.toolActivity 推送）：LivePill 数据源。
    *  sessionId → 按源分类的最近活动；acting=false 事件落地即复位该源。 */
   toolActivity: Record<string, { browser?: RemoteToolActivity; computer?: RemoteToolActivity }>;
+  /** 子代理 / 工作流卡增量进度叠加层（`${sessionId}\0${messageId}` → TaskProgressOverlay）。 */
+  taskProgressByKey: TaskProgressMap;
   /** 流式回显（sessionId → 当前回合累计正文）：session.stream 增量追加。
    *  回合收尾（turnEnded / session.updated 回 idle）不再立即删除条目，只标
    *  ended=true——mergeStreamEcho 的前缀对齐会让 live 气泡随落盘 refetch 逐段
@@ -808,6 +816,7 @@ export const useRemoteStore = create<RemoteStore>()(
       raceDefaults: null,
       dispatching: {},
       toolActivity: {},
+      taskProgressByKey: {},
       streamBySession: {},
       metaBySession: {},
       messagesInvalidated: {},
@@ -905,7 +914,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
 
       refreshAll: async (reason?: string) => {
@@ -1753,6 +1762,8 @@ export const useRemoteStore = create<RemoteStore>()(
             // 触发三段式 refetch 拉最新消息（工具行、计划卡、思考卡）。
             const sid = String(p.sessionId);
             if (p.reason === 'undo') get().clearStream(sid);
+            // undo 回退：清掉该会话的子代理叠加层（回退后卡内容已变，旧增量不得留存）。
+            if (p.reason === 'undo') set({ taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid) });
             get().invalidateMessages(sid);
             break;
           }
@@ -1859,15 +1870,13 @@ export const useRemoteStore = create<RemoteStore>()(
           case 'session.toolActivity': {
             // browser/computer 工具 acting 投影（LivePill 数据源）：按源落位，
             // acting=false 边沿即复位（桌面 pushState 边沿推送，天然收口）。
-            // 合并而非替换：收口事件不带 summary（JSON 丢 undefined 键），保留最近
-            // 一次动作摘要供 Pill 驻留态展示。
-            const a = p as unknown as RemoteToolActivity;
-            const sid = String(a.sessionId ?? '');
-            if (!sid || (a.kind !== 'browser' && a.kind !== 'computer')) break;
-            const cur = get().toolActivity[sid] ?? {};
-            const prev = cur[a.kind];
-            const merged = prev ? { ...prev, ...a } : a;
-            set({ toolActivity: { ...get().toolActivity, [sid]: { ...cur, [a.kind]: merged } } });
+            set({ toolActivity: applyToolActivityEvent(get().toolActivity, p) });
+            break;
+          }
+          case 'session.taskProgress': {
+            // 子代理 / 工作流卡的 300ms 增量叠加层：手机端过程流实时跟随，
+            // 不必等 2.5s 整窗 refetch（否则步数跳变、抽屉滞后）。
+            set({ taskProgressByKey: applyTaskProgressEvent(get().taskProgressByKey, p) });
             break;
           }
           default:

@@ -657,3 +657,246 @@ describe('AntigravitySubagentController', () => {
     expect(h.aliveKeys()).toEqual(['call:task-1']);
   });
 });
+
+describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
+  it('dispatch 绑定后持续尾随子代理日志，complete 前同步补读末条并落盘 progress/sessionFile', async () => {
+    const { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-tx-'));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempHome;
+    process.env.USERPROFILE = tempHome;
+    vi.useFakeTimers();
+
+    try {
+      const child = '11111111-1111-4111-8111-111111111111';
+      const logsDir = join(tempHome, '.gemini', 'antigravity-cli', 'brain', child, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      const txFile = join(logsDir, 'transcript_full.jsonl');
+      writeFileSync(
+        txFile,
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content: 'system init',
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            thinking: 'Checking workspace files',
+            tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls -la' } }],
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const h = createHost();
+      h.controller.dispatch(
+        { toolCallId: 'task-tx-1', status: 'in_progress', rawOutput: [{ conversationId: child }] },
+        brief(1),
+        'in_progress',
+        'Auditor 1',
+      );
+
+      // dispatch 同步首读 + SubagentStream 节流刷新后即推送实时 progress 与 sessionFile
+      vi.advanceTimersByTime(150);
+      const liveCards = h.cards.filter(
+        (c) => c.update.toolCallId === 'task-tx-1' && c.extra?.progress?.transcript,
+      );
+      expect(liveCards.at(-1)).toMatchObject({
+        isUpdate: true,
+        update: { toolCallId: 'task-tx-1', status: 'in_progress' },
+        extra: {
+          subagent: { transcriptIds: [child], sessionFile: txFile },
+          progress: { line: '⚙ ls -la' },
+        },
+      });
+      const mergedLive = new Map<number, { seq: number; kind: string }>();
+      for (const c of liveCards) {
+        for (const e of c.extra?.progress?.transcript ?? []) mergedLive.set(e.seq, e);
+      }
+      expect([...mergedLive.values()].map((e) => e.kind)).toEqual(['think', 'tool_call']);
+
+      // 结算前夕追加末条工具结果与正文，不推进定时器直接触发 complete
+      appendFileSync(
+        txFile,
+        [
+          JSON.stringify({
+            step_index: 2,
+            source: 'MODEL',
+            type: 'GENERIC',
+            status: 'DONE',
+            content: 'fileA.ts',
+          }),
+          JSON.stringify({
+            step_index: 3,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'Tail last step',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      expect(h.controller.complete({ childId: child, text: 'done' })).toBe(true);
+      const settled = h.cards.at(-1);
+      expect(settled).toMatchObject({
+        update: { toolCallId: 'task-tx-1', status: 'completed' },
+        extra: {
+          background: false,
+          receipt: false,
+          text: 'done',
+          subagent: { transcriptIds: [child], sessionFile: txFile },
+        },
+      });
+      expect(settled?.extra?.progress?.transcript?.map((e: { kind: string }) => e.kind)).toEqual([
+        'think',
+        'tool_call',
+        'text',
+      ]);
+      expect(settled?.extra?.progress?.transcript?.[1]).toMatchObject({
+        kind: 'tool_call',
+        ok: true,
+        output: 'fileA.ts',
+      });
+
+      // 完成后定时器停表，再追加内容也不刷卡
+      const countAfterSettle = h.cards.length;
+      appendFileSync(
+        txFile,
+        JSON.stringify({
+          step_index: 4,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'should not stream',
+        }) + '\n',
+        'utf8',
+      );
+      vi.advanceTimersByTime(500);
+      expect(h.cards).toHaveLength(countAfterSettle);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('dispatch 失败撤销与 interrupt/dispose 清理子代理尾随定时器并保留已捕获 progress', async () => {
+    const { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-int-'));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempHome;
+    process.env.USERPROFILE = tempHome;
+    vi.useFakeTimers();
+
+    try {
+      const failChild = '22222222-2222-4222-8222-222222222222';
+      const intChild = '33333333-3333-4333-8333-333333333333';
+      const makeLog = (id: string, text: string) => {
+        const dir = join(tempHome, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs');
+        mkdirSync(dir, { recursive: true });
+        const file = join(dir, 'transcript_full.jsonl');
+        writeFileSync(
+          file,
+          JSON.stringify({
+            step_index: 0,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: text,
+          }) + '\n',
+          'utf8',
+        );
+        return file;
+      };
+      makeLog(failChild, 'fail-child-step');
+      const intFile = makeLog(intChild, 'int-step-1');
+
+      const h = createHost();
+      h.controller.dispatch(
+        { toolCallId: 'task-fail', status: 'in_progress', rawOutput: [{ conversationId: failChild }] },
+        brief(1),
+        'in_progress',
+        'Auditor Fail',
+      );
+      h.controller.dispatch(
+        { toolCallId: 'task-fail', status: 'failed' },
+        brief(1),
+        'failed',
+        'Auditor Fail',
+      );
+      const countAfterFail = h.cards.length;
+      vi.advanceTimersByTime(300);
+      expect(h.cards).toHaveLength(countAfterFail);
+
+      h.controller.dispatch(
+        { toolCallId: 'task-int', status: 'in_progress', rawOutput: [{ conversationId: intChild }] },
+        brief(2),
+        'in_progress',
+        'Auditor Int',
+      );
+      appendFileSync(
+        intFile,
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'before interrupt',
+        }) + '\n',
+        'utf8',
+      );
+
+      h.controller.interrupt();
+      const canceled = h.cards.find((c) => c.update.toolCallId === 'task-int' && c.forcedStatus === 'canceled');
+      expect(canceled).toMatchObject({
+        update: { toolCallId: 'task-int', status: 'canceled' },
+        extra: {
+          background: false,
+          subagent: { transcriptIds: [intChild], sessionFile: intFile },
+        },
+      });
+      expect(canceled?.extra?.progress?.transcript?.map((e: { text?: string }) => e.text)).toEqual([
+        'int-step-1\n\nbefore interrupt',
+      ]);
+
+      // interrupt 后再追加并推进时间不应再发射卡
+      const countAfterInt = h.cards.length;
+      appendFileSync(
+        intFile,
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'after interrupt',
+        }) + '\n',
+        'utf8',
+      );
+      vi.advanceTimersByTime(500);
+      expect(h.cards).toHaveLength(countAfterInt);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+});

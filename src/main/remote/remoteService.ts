@@ -78,6 +78,7 @@ import type { BrowserService } from '../browser/BrowserService';
 import type { ComputerService } from '../computer/ComputerService';
 import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
+import { TaskProgressCoalescer } from './taskProgressCoalescer';
 const SCOPE = 'remote';
 
 /** 后台台账 → 手机通用 rail：排除 Workflow / Tower 与桌面专用重字段，`link` 摊平；
@@ -521,8 +522,7 @@ export class RemoteService {
     this.runtimePushedJson.clear();
     for (const t of this.turnEndedTimers.values()) clearTimeout(t);
     this.turnEndedTimers.clear();
-    for (const t of this.activityTimers.values()) clearTimeout(t);
-    this.activityTimers.clear();
+    this.taskProgress.resetTimers();
     if (!this.enabled()) this.tracker.reconcile([]);
     if (!this.enabled()) {
       // 远程停用 = 信任域整体关闭：观测流全停、全部口令放行即时作废。
@@ -563,9 +563,7 @@ export class RemoteService {
     powerMonitor.off('unlock-screen', this.onPowerWake);
     for (const buf of this.streamBuffers.values()) clearTimeout(buf.timer);
     this.streamBuffers.clear();
-    for (const t of this.activityTimers.values()) clearTimeout(t);
-    this.activityTimers.clear();
-    this.activityLastPushAt.clear();
+    this.taskProgress.dispose();
     this.clearConns();
     if (this.eventTimer) clearTimeout(this.eventTimer);
     if (this.updatedTimer) clearTimeout(this.updatedTimer);
@@ -1166,9 +1164,7 @@ export class RemoteService {
           this.streamBuffers.delete(env.sessionId);
         }
         // 收口在途 activity invalidate：turnEnded 已带全量 refetch，不再叠加。
-        const at = this.activityTimers.get(env.sessionId);
-        if (at) clearTimeout(at);
-        this.activityTimers.delete(env.sessionId);
+        this.taskProgress.onTurnEnded(env.sessionId);
         this.markUpdated(env.sessionId);
         // 本轮计时收表（SessionManager 在 turn.ended 已 clear）→ 重推 runtime，
         // 手机端胶囊即刻消失，不留「已收表但界面还在走表」的窗口。
@@ -1280,20 +1276,20 @@ export class RemoteService {
         // 同时思考流是 text 段边界（桌面 foldMessage 同规则收尾上一段）。
         if (meta && isRemoteEventVisible(meta)) {
           this.noteStreamDivider(env.sessionId, ev.turnId);
-          this.noteActivityInvalidate(env.sessionId);
+          this.taskProgress.noteActivityInvalidate(env.sessionId);
         }
         break;
       case 'tool.upsert':
         // 执行过程可见性：工具行 → 节流 invalidate（手机端三段式 refetch 拉最新
-        // 消息）。此前这些事件被丢弃，长工具链期间手机一片死寂。新工具行同时是
-        // text 段边界（同 id 就地刷新不切，见 noteToolDivider）。
+        // 消息），并对 task/workflow 卡按 300ms 合并增量推 `session.taskProgress`。
         if (meta && isRemoteEventVisible(meta)) {
           this.noteToolDivider(env.sessionId, ev.turnId, ev.toolCallId);
-          this.noteActivityInvalidate(env.sessionId);
+          this.taskProgress.noteToolUpsert(env, ev.toolCallId);
+          this.taskProgress.noteActivityInvalidate(env.sessionId);
         }
         break;
       case 'plan.update':
-        if (meta && isRemoteEventVisible(meta)) this.noteActivityInvalidate(env.sessionId);
+        if (meta && isRemoteEventVisible(meta)) this.taskProgress.noteActivityInvalidate(env.sessionId);
         break;
       case 'usage.update':
         // 上下文占用（手机端 ContextRing 数据源）：进 runtime 缓存并推送。
@@ -1380,12 +1376,7 @@ export class RemoteService {
       clearTimeout(stream.timer);
       this.streamBuffers.delete(sessionId);
     }
-    const activity = this.activityTimers.get(sessionId);
-    if (activity) {
-      clearTimeout(activity);
-      this.activityTimers.delete(sessionId);
-    }
-    this.activityLastPushAt.delete(sessionId);
+    this.taskProgress.dropSession(sessionId);
     const turnEnded = this.turnEndedTimers.get(sessionId);
     if (turnEnded) {
       clearTimeout(turnEnded);
@@ -1812,24 +1803,12 @@ export class RemoteService {
   // 计划卡、思考卡）。间隔取 2.5s：一次 refetch ≈ 1–2 个 RPC，稳态 < 1 req/s，
   // 远低于 per-conn 限速；同时保证执行中的界面最多滞后 ~3s。
 
-  /** 同会话两次 invalidate 的最小间隔。 */
-  private static readonly ACTIVITY_MIN_INTERVAL_MS = 2_500;
-
-  private activityTimers = new Map<string, NodeJS.Timeout>();
-  private activityLastPushAt = new Map<string, number>();
-
-  private noteActivityInvalidate(sessionId: string): void {
-    if (this.activityTimers.has(sessionId)) return; // 已有在途定时器：合并
-    const last = this.activityLastPushAt.get(sessionId) ?? 0;
-    const wait = Math.max(0, RemoteService.ACTIVITY_MIN_INTERVAL_MS - (Date.now() - last));
-    const timer = setTimeout(() => {
-      this.activityTimers.delete(sessionId);
-      this.activityLastPushAt.set(sessionId, Date.now());
-      this.push('session.invalidate', { sessionId });
-    }, wait);
-    if (timer.unref) timer.unref();
-    this.activityTimers.set(sessionId, timer);
-  }
+  /** 同会话两次 invalidate 的最小间隔与子代理增量合批（实现见 taskProgressCoalescer.ts）。 */
+  private readonly taskProgress = new TaskProgressCoalescer({
+    pushInvalidate: (sessionId) => this.push('session.invalidate', { sessionId }),
+    pushTaskProgress: (p) => this.push('session.taskProgress', p),
+    getSessionMessages: (sessionId) => this.deps.sessions.getMessages?.(sessionId),
+  });
 
   private markUpdated(sessionId: string): void {
     this.updatedPending.add(sessionId);

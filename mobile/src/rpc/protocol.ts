@@ -603,6 +603,9 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** session.taskProgress 推送：桌面 @shared/remote 同名类型再导出（防手抄分叉）。 */
+export type { RemoteTaskProgressEvent } from '@shared/remote';
+
 /** session.workflowTranscript 返回 —— Workflow 子代理逐字转录（按需拉取）。
  *  形状与 @shared/types 的 WorkflowAgentTranscript 同构；条目 IR 复用 RemoteTranscriptEntry。
  *  **手写拷贝**（本文件无 parity 守卫，改桌面类型须同步此文件）。 */

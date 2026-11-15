@@ -14,7 +14,7 @@
  *   · 完成通知不能先被 `background.settle` 卡死：未知 child 先缓冲，已知 child 先
  *     幂等结算 lifecycle；账本回滚/tombstone 不能吞掉真实结果正文。
  */
-import type { ToolCallStatus } from '@shared/types';
+import type { SubagentTranscriptEntry, ToolCallStatus } from '@shared/types';
 
 import { log } from '../../log/logger';
 import { acpToolStatus } from '../acp/acpWire';
@@ -30,8 +30,13 @@ import {
 import type { AntigravitySubagentMessage } from './antigravityContinuation';
 import { str } from './antigravityProtocol';
 import { AntigravitySubagentLifecycle } from './antigravitySubagentLifecycle';
+import { AntigravitySubagentTranscriptTailer } from './antigravitySubagentTranscript';
 import { subagentViewOf } from './antigravityToolViews';
-import type { AntigravityTranscriptWatcher } from './antigravityTranscriptWatch';
+import {
+  antigravityTranscriptCandidates,
+  resolveAntigravityTranscriptFile,
+  type AntigravityTranscriptWatcher,
+} from './antigravityTranscriptWatch';
 
 /** 空回执等待原生派发证据的默认窗口（毫秒）。 */
 export const DEFAULT_SUBAGENT_BIND_TIMEOUT_MS = 5_000;
@@ -68,8 +73,17 @@ export interface AntigravitySubagentControllerHost {
   /** 父代理计算：`!disposed && started && !turnActive && background.hasPending()`。 */
   canWatch(): boolean;
   isDisposed(): boolean;
+  cwd?: () => string;
+  acpArgs?: () => readonly string[];
+  env?: () => NodeJS.ProcessEnv | undefined;
   pollMs: number;
   bindTimeoutMs: number;
+}
+
+interface CallProgressMeta {
+  title: string;
+  rawInput: Record<string, unknown>;
+  transcriptIds: string[];
 }
 
 export class AntigravitySubagentController {
@@ -81,6 +95,15 @@ export class AntigravitySubagentController {
   private readonly buffered = new Map<string, BufferedCompletion>();
   /** 已登记占位的 callId；真实 child 到达/超时/失败/中断时据此无重复地释放账本。 */
   private readonly placeholders = new Set<string>();
+  private readonly callMeta = new Map<string, CallProgressMeta>();
+  private readonly tailer = new AntigravitySubagentTranscriptTailer(() => ({
+    cwd: () => this.host.cwd?.() ?? '',
+    acpArgs: () => this.host.acpArgs?.() ?? ['acp'],
+    env: () => this.host.env?.(),
+    pollMs: () => this.host.pollMs,
+    isDisposed: () => this.disposed || this.host.isDisposed(),
+    onProgress: (callId, progress) => this.emitCardProgress(callId, progress),
+  }));
   private flushScheduled = false;
 
   constructor(private readonly hostRef: () => AntigravitySubagentControllerHost) {}
@@ -96,6 +119,10 @@ export class AntigravitySubagentController {
   /** 该 call 是否仍在等待原生证据；父代理据此让待绑定卡不占 `liveToolIds`。 */
   isBindingPending(callId: string): boolean {
     return this.lifecycle.isBindingPending(callId);
+  }
+
+  hasChild(childId: string): boolean {
+    return this.lifecycle.hasChild(childId);
   }
 
   /** watcher 去重用：该 child 的完成通知已经结算或已进入有界缓冲。 */
@@ -126,6 +153,8 @@ export class AntigravitySubagentController {
       if (kind !== 'task') return;
       // 派发占位不是真实成员：失败只撤销占位，不能播完成快照。
       this.releasePlaceholder(callId);
+      this.tailer.forgetCall(callId);
+      this.callMeta.delete(callId);
       const owned = this.lifecycle.forget(callId);
       const revoked = new Set(owned);
       for (const childId of owned) host.background.revoke(childId);
@@ -155,6 +184,8 @@ export class AntigravitySubagentController {
       // 真实 child 已到：先撤销占位再登记，账本净增仍是一个任务。
       this.releasePlaceholder(callId);
       for (const childId of added) host.background.register(childId, { title });
+      this.recordCallChildren(callId, title, rawInput ?? {}, added);
+      this.tailer.track(callId, added);
     } else if (frameChildIds.length === 0 && this.lifecycle.isBindingPending(callId)) {
       // 空回执没有 child 可登记：先占一条 `call:<id>`，让 backgroundPending 有
       // 可撤销/可结算的账，而不是一个永远无法 drain 的布尔值。
@@ -258,6 +289,8 @@ export class AntigravitySubagentController {
    */
   interrupt(): void {
     this.clearBinding();
+    const snapshots = this.tailer.interruptAll();
+    this.callMeta.clear();
     const { active, unbound } = this.lifecycle.interrupt();
     this.buffered.clear();
     // 占位用 terminated 快照收口；真实成员照旧 revoke（未真正跑起来的不得报完成）。
@@ -270,6 +303,9 @@ export class AntigravitySubagentController {
       }
     }
     for (const call of [...active, ...unbound]) {
+      const progress = snapshots.get(call.callId);
+      const primaryId = call.transcriptIds[0];
+      const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
       this.host.upsertTool({
         toolCallId: call.callId,
         title: call.title,
@@ -277,8 +313,14 @@ export class AntigravitySubagentController {
         rawInput: call.rawInput,
       }, true, {
         background: false,
+        ...(progress ? { progress } : {}),
         ...(call.transcriptIds.length > 0
-          ? { subagent: { transcriptIds: [...call.transcriptIds] } }
+          ? {
+              subagent: {
+                transcriptIds: [...call.transcriptIds],
+                ...(sessionFile ? { sessionFile } : {}),
+              },
+            }
           : {}),
       }, 'canceled');
     }
@@ -294,6 +336,8 @@ export class AntigravitySubagentController {
     if (this.disposed) return;
     this.disposed = true;
     this.clearBinding();
+    this.tailer.dispose();
+    this.callMeta.clear();
     this.lifecycle.clear();
     this.buffered.clear();
     this.handled.clear();
@@ -304,6 +348,20 @@ export class AntigravitySubagentController {
   private settleCompletion(message: AntigravitySubagentMessage): boolean {
     const result = this.lifecycle.complete(message.childId, message.text);
     if (!result) return false;
+    const progress = this.tailer.settleChild(
+      message.childId,
+      !this.disposed && !this.host.isDisposed(),
+    );
+    if (result.done) {
+      this.callMeta.delete(result.callId);
+    } else {
+      const prevMeta = this.callMeta.get(result.callId);
+      this.callMeta.set(result.callId, {
+        title: result.title,
+        rawInput: result.rawInput,
+        transcriptIds: [...(prevMeta?.transcriptIds ?? result.transcriptIds)],
+      });
+    }
     // 先 lifecycle 后账本：账本被 rollback / tombstone 时真实结果仍要写卡。
     this.host.background.settle({
       key: message.childId,
@@ -311,6 +369,8 @@ export class AntigravitySubagentController {
       expectContinuation: true,
     });
     const subagent = subagentViewOf(result.rawInput, {}, result.done ? 'completed' : 'in_progress');
+    const primaryId = result.transcriptIds[0];
+    const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
     this.host.upsertTool({
       toolCallId: result.callId,
       title: result.title,
@@ -322,9 +382,66 @@ export class AntigravitySubagentController {
       receipt: false,
       bgTracking: 'live',
       text: result.text,
-      subagent: { ...(subagent ?? {}), transcriptIds: [...result.transcriptIds] },
+      ...(progress ? { progress } : {}),
+      subagent: {
+        ...(subagent ?? {}),
+        transcriptIds: [...result.transcriptIds],
+        ...(sessionFile ? { sessionFile } : {}),
+      },
     }, undefined);
     return true;
+  }
+
+  private recordCallChildren(
+    callId: string,
+    title: string,
+    rawInput: Record<string, unknown>,
+    added: readonly string[],
+  ): void {
+    const prev = this.callMeta.get(callId);
+    const ids = prev ? [...prev.transcriptIds] : [];
+    for (const id of added) {
+      if (!ids.includes(id)) ids.push(id);
+    }
+    this.callMeta.set(callId, {
+      title: title || prev?.title || callId,
+      rawInput: Object.keys(rawInput).length > 0 ? rawInput : (prev?.rawInput ?? {}),
+      transcriptIds: ids,
+    });
+  }
+
+  private emitCardProgress(
+    callId: string,
+    progress: { line?: string; transcript?: SubagentTranscriptEntry[] },
+  ): void {
+    if (this.disposed || this.host.isDisposed()) return;
+    const meta = this.callMeta.get(callId);
+    if (!meta) return;
+    const primaryId = meta.transcriptIds[0];
+    const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
+    const subagent = subagentViewOf(meta.rawInput, {}, 'in_progress');
+    this.host.upsertTool({
+      toolCallId: callId,
+      title: meta.title,
+      status: 'in_progress',
+      rawInput: meta.rawInput,
+    }, true, {
+      background: true,
+      bgTracking: 'live',
+      progress,
+      subagent: {
+        ...(subagent ?? {}),
+        transcriptIds: [...meta.transcriptIds],
+        ...(sessionFile ? { sessionFile } : {}),
+      },
+    }, undefined);
+  }
+
+  private resolveSessionFile(childId: string): string | undefined {
+    const acpArgs = this.host.acpArgs?.() ?? ['acp'];
+    const env = this.host.env?.();
+    return resolveAntigravityTranscriptFile(childId, acpArgs, env)
+      ?? antigravityTranscriptCandidates(childId, acpArgs, env)[0];
   }
 
   private bufferCompletion(message: AntigravitySubagentMessage): void {

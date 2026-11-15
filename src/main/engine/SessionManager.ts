@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir as mkdirAsync, stat as statAsync } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { WebContents } from 'electron';
 
@@ -196,7 +196,11 @@ import {
   type CwdRehomeHost,
 } from './sessionRehome';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
-import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from './omp/subagentTranscript';
+import {
+  readTaskSubagentTranscriptFile,
+  resolveDerivedSubagentSessionFile,
+  SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES,
+} from './subagentTranscriptFile';
 import { buildDshTranscript } from './dsh/dshTranscript';
 import { prepareRaceHandover, raceHandoverMetaFields, raceSeedWithInitial } from './session/raceHandover';
 import { sliceInheritedHistory } from '@shared/raceContext';
@@ -7732,10 +7736,15 @@ export class SessionManager {
     // `<agentId>.jsonl`（omp 子代理转写与父会话同目录，文件名 = 引擎 id；读盘仍走
     // readOmpSubagentTranscriptFile 的父会话目录/realpath 安全校验）。派生不到再让
     // RPC 按 id 解析，避免「标题是 A、内容是 B」。
+    const meta = this.sessions.get(sessionId)?.meta;
     let sessionFile: string | undefined = agentId !== undefined && agentId === primaryId ? sub.sessionFile : undefined;
-    if (sessionFile === undefined && sub.sessionFile !== undefined && agentId !== undefined) {
-      const derived = join(dirname(sub.sessionFile), `${agentId}.jsonl`);
-      if (existsSync(derived)) sessionFile = derived;
+    if (sessionFile === undefined && agentId !== undefined) {
+      sessionFile = resolveDerivedSubagentSessionFile({
+        meta,
+        userDataDir: this.userDataDir,
+        primarySessionFile: sub.sessionFile,
+        agentId,
+      });
     }
     if (agentId === undefined && sessionFile === undefined) {
       const s = this.sessions.get(sessionId);
@@ -7779,8 +7788,6 @@ export class SessionManager {
     sessionFile: string | undefined,
   ): Promise<WorkflowAgentTranscript> {
     const s = this.sessions.get(sessionId);
-    const parentSessionFile = s?.meta.engineSessionId;
-    const cwd = s?.meta.cwd;
     const cached = this.subagentTranscriptCache.get(key);
     const fileToRead = sessionFile ?? cached?.sessionFile;
     // 旧版批量卡：卡级 taskPrompt 是 last-writer（可能属于另一个成员）。非主成员必须
@@ -7788,22 +7795,25 @@ export class SessionManager {
     const legacyIds = card.content?.subagent?.transcriptIds ?? [];
     const legacyNonPrimary = legacyIds.length > 1 && agentId !== legacyIds[0];
 
-    if (fileToRead !== undefined && parentSessionFile !== undefined) {
-      const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
-      const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
-      const fileRead = await readOmpSubagentTranscriptFile(fileToRead, {
-        parentSessionFile,
-        ...(cwd !== undefined ? { cwd } : {}),
-        fromByte,
-        seqBase,
-      });
+    const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
+    const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
+    const fileOutcome = await readTaskSubagentTranscriptFile({
+      meta: s?.meta,
+      userDataDir: this.userDataDir,
+      agentId,
+      fileToRead,
+      fromByte,
+      seqBase,
+    });
+    if (fileOutcome) {
+      const { result: fileRead, sessionFile: resolvedSessionFile } = fileOutcome;
       if (!fileRead.unavailable && !fileRead.missing) {
         // 写时复制：绝不原地 push 缓存数组（并发轮询会重复追加）。
         const base = fileRead.reset || cached?.source !== 'file' ? [] : cached.entries;
         const merged = base.concat(fileRead.entries);
         const entries =
-          merged.length > OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES
-            ? merged.slice(merged.length - OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES)
+          merged.length > SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES
+            ? merged.slice(merged.length - SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES)
             : merged;
         const nextSeq =
           fileRead.nextSeq ?? (fileRead.entries.at(-1)?.seq ?? (cached?.nextSeq ?? 0) - 1) + 1;
@@ -7817,7 +7827,7 @@ export class SessionManager {
           ...(taskPrompt !== undefined ? { taskPrompt } : {}),
           ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
           source: 'file',
-          sessionFile: fileToRead,
+          sessionFile: resolvedSessionFile,
         });
         return {
           entries,

@@ -860,4 +860,32 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - 按契约 417 **未跑全量**；`arch-budget-guard` 仍红（`omp/OmpAdapter.ts` 作为正名后的新路径超新文件上限、`settings.ts` / `RaceOrchestrator.ts` 等属他会话正名批次；`TurnParts.tsx` statements/bytes 为本功能净增），需合并期统一 `--update-baseline` / `--accept-regression`。
 - **待用户实测**：真机一次派发两个 scout → 正文两张成员卡、无派发卡、rail 两条、点各自 ⤢ 是自己的转录；点成员 B 停止只停 B；旧批量卡成员名单与按成员抽屉。
 
+
+## 23. 手机端子代理过程流增量推送与抽屉即时唤醒（2026-11-15，功能设计遗漏补齐，新增契约 565）
+
+### 23.1 根因（功能设计遗漏：过程流只有「整窗同步」一条通道，没有增量通道）
+
+用户实测报障：「现在子代理在手机端查看执行过程，会跳变，26 step 等几秒没变化，然后一下变成 30 step」。
+
+核对实现链路确认这不是渲染抖动，而是**通道设计缺口**：
+
+1. **主进程侧**：手机端过程流只能靠 `session.invalidate` 触发的**整页 refetch** 拿到，而 `session.invalidate` 对执行过程是 **2.5s 节流**（`remoteService.noteActivityInvalidate`：同会话两次 invalidate 最小间隔 2.5s，为的是稳态 < 1 req/s、不撞 per-conn 限速）。故子代理每一步工具调用都要等 ≥2.5s 才反映到手机，**必然**表现为「步数冻结数秒 → 一次跳多步」。
+2. **手机端侧**：大抽屉（`⤢`）另走 `session.workflowTranscript` 按需拉取，轮询阶梯是 3s → 10s → 30s 的**零推进退避**（契约 355）。该阶梯是为「后台 run 崩溃导致恒 unavailable」兜底，代价是**正常推进期间**也按 3s 起步；慢定时器在途时过程流完全不刷新。
+3. **缺口本身**：整窗同步有节流兜底，但**增量过程流从未规划独立通道** —— 桌面端有 `SubagentStream` 逐帧下发，手机端却没有对应的增量面。
+
+### 23.2 改法
+
+- **① 主进程增量通道（`src/main/remote/taskProgressCoalescer.ts`）** —— 新增 `TaskProgressCoalescer`：对 `toolPresentationOf(msg) === 'task'` 的 task 卡与带 `workflow` 视图的工作流卡，按卡 **300ms 合批**推 `session.taskProgress` 增量；载荷 `RemoteTaskProgressEvent`（`src/shared/remote.ts` 新增，移端 `protocol.ts` 直接再导出）含状态 / 进度行 / 转录条目增量 / `runEpoch` / 换代重置位，**终态立即冲刷**（不等下一个合批窗口）。普通工具行**不受影响**（普通工具行仍走 2.5s invalidate）。原 2.5s `session.invalidate` 整窗同步保留作兜底；其节流状态从祖父基线 `remoteService.ts` 迁出（守体量棘轮）。
+- **② 移动端叠加层与单调合并（`mobile/src/store/taskProgressOverlay.ts`）** —— 新增 `taskProgressByKey`（键 = `sessionId\0messageId`，上限 120 条、终态优先淘汰）与 `resolveEffectiveTaskState` / `resolveEffectiveWorkflowState`：按 `runEpoch` → 运行态 → 内容长度**单调取更前者**。这是关键点：`session.invalidate` 触发的整页 refetch 与增量推送**并发**，若不单调合并，旧快照会把更新的增量覆盖回去（表现为步数来回跳）。`session.invalidate { reason: 'undo' }` 清掉该会话叠加层（回退后卡内容已变，旧增量不得留存）。
+- **③ 抽屉即时唤醒（`mobile/src/components/useTranscriptSheetPoll.ts`）** —— 新增共享 Hook，替换 `WorkflowCard` / `TaskCard` 两份重复的轮询实现：保留零推进退避停表（阶梯仍在 `@shared/subagentTranscript` 单一真源，契约 355 不动），**同时**新增增量唤醒路径 —— 收到 `session.taskProgress` 推进信号即重置退避、取消慢定时器并立即拉取 `session.workflowTranscript`（带最小间隔与在途排重，防风暴）。
+- **④ 投影复用** —— 单条转录投影抽为 `toRemoteTranscriptEntry`（`settingsProjection.ts` 导出），合批器与消息投影共用同一份字段映射，杜绝两处手抄分叉（分叉即静默丢字段，如 `toolName` / `streaming`）。
+
+### 23.3 验证
+
+- 终态复核在**仅含本次改动的暂存树**上执行（并行会话的在途改动不入账）：`tsc` 四配置（node / web / mobile / tests）零错误。
+- 定向 `npx vitest run` **15 文件 / 276 例全绿**：新增 `remoteService.taskProgress.test.ts`（4）、`remoteStore.taskProgress.test.ts`（4）、`TurnParts.taskProgress.test.tsx`（3）；另含 `TurnParts.workflowCard`（31）、`TurnParts.taskCard`（69）、`SubagentTranscript`（20）、`RaceLaneSheet`（26）、`WorkflowCard.execModal`（24）、`settingsProjection`（65）、`remoteService.streamDivider` / `subagentsView` / `backgroundTasks`、`remoteStore.streamEnd`、`transcriptCrossEnd.parity`、`packGate.smoke`。
+- `src/main/engine/antigravity/` + `capability.subagentCard` + `SessionManager.workflowTranscript` + `engineCapabilities` 定向 **37 文件 / 476 例全绿**。
+- 门禁：`hooks-guard` / `check-reuse` / `ui-guard` / `rpc-wire-parity-guard` / `arch-budget-guard`（新增越界 0、基线增长 0）/ `check-deps` / `check-engine-literals` / `contract-verify` / `agents-md check` 全通过；`oxlint` 改动文件 0 error。
+- 按契约 417 **未跑全量**。**待用户实测**：手机端打开运行中的子代理任务卡，步数应约每 0.3–1s 平滑递增而非数秒一跳；点 `⤢` 打开过程抽屉，新步骤应在几百毫秒内出现；子代理完结后抽屉自动转终态并停止轮询。
+
 > [← 返回功能索引](../index.md)

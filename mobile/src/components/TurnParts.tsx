@@ -13,7 +13,7 @@ import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 
 import { isUserStoppedTurn, type RenderItemOf } from '@shared/turnFold';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
-import type { RemoteMessage, RemoteTurnUsageCost, RemoteWorkflowAgentTranscript, RemoteWorkflowPhaseView } from '../rpc/protocol';
+import type { RemoteMessage, RemoteTurnUsageCost, RemoteWorkflowPhaseView } from '../rpc/protocol';
 
 type RenderItem = RenderItemOf<RemoteMessage>;
 import { fmtCostNative, fmtDurationShort, fmtInt, fmtTokens, fmtWorkedStages } from '@shared/format';
@@ -43,7 +43,6 @@ import {
   type WorkflowCardExpansion,
 } from '@shared/workflowCardState';
 import {
-  isWorkflowStatusActive,
   workflowEmptyStateKey,
   workflowStatusLabelKey,
   workflowStatusTone,
@@ -51,7 +50,7 @@ import {
 } from '@shared/workflowStatus';
 import { WORKFLOW_FAILURE_MISSING_KEY, workflowFailureView } from '@shared/workflowFailure';
 import { workflowMemberTally } from '@shared/workflowMembers';
-import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { shouldRenderSubagentResult } from '@shared/subagentTranscript';
 import { useLongBodyFold } from '@shared-ui/hooks/useLongBodyFold';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
@@ -69,6 +68,8 @@ import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } fr
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { CompactionCard } from './CompactionCard';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { resolveEffectiveTaskState, resolveEffectiveWorkflowState, taskProgressKey } from '../store/taskProgressOverlay';
+import { useTranscriptSheetPoll } from './useTranscriptSheetPoll';
 import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 // 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
 import { resolveEditCardBody, useMessageBody } from './useToolBody';
@@ -191,11 +192,17 @@ export function WorkflowCard({
   // 说明揭示态：**瞬态 UI 用本地态**（与展开偏好相反 —— 那是跨卸载要保留的用户选择，故进
   // 共享 store；说明是「看一眼就关」的浮层，契约 306「瞬态 UI 反馈禁持久化」同精神）。
   const [descOpen, setDescOpen] = useState(false);
-  const wf = msg.workflow;
-  // 在途判据与状态语义一律走共享访问器：端内再写一份三元就是 failed 在两端变成
-  // 「转圈」与「已完成」两种结论的根因（契约 202/206）。
-  const active = isWorkflowStatusActive(msg.status);
-  const statusTone = workflowStatusTone(msg.status);
+  const overlay = useRemoteStore((s) =>
+    sessionId ? s.taskProgressByKey?.[taskProgressKey(sessionId, msg.id)] : undefined,
+  );
+  // 在途判据与状态语义一律走共享访问器：叠加层（session.taskProgress 300ms 增量推送）与
+  // 主消息同步按单调进度合并，不因 refetch 竞态回退（契约 202/206）。
+  const { status: wfStatus, workflow: wf, active } = resolveEffectiveWorkflowState({
+    msgStatus: msg.status,
+    workflow: msg.workflow,
+    overlay,
+  });
+  const statusTone = workflowStatusTone(wfStatus);
   const phases = wf?.phases ?? [];
   // 成员数与「实际会渲染的阶段数」只有共享件一份归一：端内各写 `?? 求和` + `Math.max`
   // 时，任一端改一处就会让空态、卡头计数与失败原因块对「这张卡有没有成员」给出不同结论
@@ -226,7 +233,7 @@ export function WorkflowCard({
   // 失败视图：清洗 `<tool_use_error>`、识别引擎内部兜底串、error 回落 summary、
   // 同文摘要去重与卡头点击意图全部在共享件里判一次；端内不得再读 `wf.error/summary`。
   const failure = workflowFailureView({
-    status: msg.status,
+    status: wfStatus,
     error: wf?.error,
     summary: wf?.summary,
     memberCount,
@@ -259,7 +266,7 @@ export function WorkflowCard({
   }));
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
   // 状态词由共享件给键：proposed 是「排队中」而不是旧三元的「已完成」。
-  const statusText = t(workflowStatusLabelKey(msg.status));
+  const statusText = t(workflowStatusLabelKey(wfStatus));
   // 1s 走针（契约 273 / 双端同构）：仅运行态挂定时器、终态不跑，卸载清理；Hook 无条件顶层。
   // 与桌面 WorkflowCard 同口径 —— 引擎只在 workflow_agent 帧到达时刷新时间戳，帧间会冻结
   // （用户报障「时间怎么是跳变的」）。run 起点取 msg.createdAt（落库字段，重挂载后仍在）。
@@ -288,71 +295,28 @@ export function WorkflowCard({
     haptics.impact('light');
     setExecAgent({ id, label });
   }, []);
-  // execData 打上归属标记（forId）：切换查看对象时旧 agent 的转录**绝不在新标题下闪现**
-  // （拉取在途期间 execView 为 null，而非上一位的内容）。
-  const [execData, setExecData] = useState<{ forId: string; data: RemoteWorkflowAgentTranscript } | null>(null);
   const laneWfFetch = useWorkflowTranscriptFetcher();
-  // 当前被查看 agent 的最新状态（渲染期同步进 ref，供轮询停表判据；避免把 phases 放进 effect deps）。
-  const execAgentState = execAgent
-    ? phases.flatMap((p) => p.agents).find((a) => a.id === execAgent.id)?.state
+  const viewingAgent = execAgent
+    ? phases.flatMap((p) => p.agents).find((a) => a.id === execAgent.id)
     : undefined;
+  const execAgentState = viewingAgent?.state;
   const execStateRef = useRef<string | undefined>(undefined);
   execStateRef.current = execAgentState;
-  // 卡级（run）状态同法入 ref：成员状态卡在 running（agent-end 丢失）时，run 终态
-  // （run-end 兜底收口）也能收停轮询，杜绝无上界拉取（与桌面 ExecTranscriptModalHost 同口径）。
   const runActiveRef = useRef(false);
   runActiveRef.current = active;
-  useEffect(() => {
-    if (!execAgent) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    // 零推进退避（阶梯在 @shared/subagentTranscript，双端同构）：指纹 = 尾条 seq。卡与
-    // 成员状态都卡在运行态（后台 run 期间 server 崩溃，无 turn.ended / run-end 收口）
-    // 时终态判据永不满足，恒 unavailable 的零推进轮询在阶梯放慢后停表，杜绝无上界；
-    // 重开抽屉即重试（与拉取异常不续排同款出口）。
-    let lastSeq: number | undefined;
-    let stall = 0;
-    const pull = async (): Promise<void> => {
-      let failed = false;
-      let advanced = false;
-      try {
-        const r = laneWfFetch
-          ? await laneWfFetch(msg.id, execAgent.id)
-          : await client.call<RemoteWorkflowAgentTranscript>(
-            'session.workflowTranscript',
-            { sessionId: sessionId, messageId: msg.id, agentId: execAgent.id },
-            30_000,
-          );
-        if (!cancelled) {
-          setExecData({ forId: execAgent.id, data: r });
-          const tail = r.entries.at(-1)?.seq;
-          // 推进只认「尾 seq 前进」：unavailable/missing 的空 entries（tail=undefined）
-          // 不算推进；内容从有到无（引擎侧异常）同样不算。
-          advanced = tail !== undefined && tail !== lastSeq;
-          lastSeq = tail;
-        }
-      } catch {
-        failed = true;
-        if (!cancelled) setExecData({ forId: execAgent.id, data: { entries: [], unavailable: true } });
-      } finally {
-        if (!cancelled && !failed) {
-          const st = execStateRef.current;
-          if (runActiveRef.current && (st === 'running' || st === 'queued')) {
-            stall = advanced ? 0 : stall + 1;
-            if (stall < TRANSCRIPT_STALL_LIMIT) {
-              timer = setTimeout(() => void pull(), transcriptPollDelayMs(stall));
-            }
-          }
-        }
-      }
-    };
-    void pull();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [execAgent, msg.id, sessionId, laneWfFetch]);
-  const execView = execData && execAgent && execData.forId === execAgent.id ? execData.data : null;
+  const wfWakeSig = execAgent
+    ? `${wfStatus}|${phases.length}|${execAgentState ?? ''}|${viewingAgent?.toolCalls ?? ''}|${viewingAgent?.lastProgressAt ?? ''}|${viewingAgent?.lastToolName ?? ''}|${viewingAgent?.lastToolSummary ?? ''}`
+    : undefined;
+  const execView = useTranscriptSheetPoll({
+    enabled: !!execAgent,
+    targetId: execAgent?.id,
+    sessionId,
+    messageId: msg.id,
+    laneFetcher: laneWfFetch,
+    isLive: () => runActiveRef.current && (execStateRef.current === 'running' || execStateRef.current === 'queued'),
+    fingerprintOf: (r) => r.entries.at(-1)?.seq,
+    wakeSignal: wfWakeSig,
+  });
   // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅**运行态且卡头下方确有
   // 分行内容**时才挂；终态一律不挂，防误导「仍在运行」。阶段行只在 `memberCount > 0` 时渲染
   // （`phaseCount` 即实际渲染的阶段数），0 成员时预建空阶段不产下行，故不得再用
@@ -579,7 +543,7 @@ export function WorkflowCard({
         } border-t border-line/60 bg-bg-panel/40 pl-3 pr-2 py-2 space-y-2`}
         style={collapsible ? { scrollbarGutter: 'stable' } : undefined}
       >
-        {memberCount === 0 && <div className="py-1 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(msg.status))}</div>}
+        {memberCount === 0 && <div className="py-1 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(wfStatus))}</div>}
         {/* 0 成员时连预建的空阶段头也不渲染：`Phase 1 0/0` 对用户是纯噪声，空态句已说明。 */}
         {phaseCount > 0 && phases.map((phase, phaseIdx) => {
           // 阶段多状态细分判据：
@@ -1012,9 +976,20 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const sessionId = useSessionId();
   const [open, setOpen] = useState(false);
   const [sheet, setSheet] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
-  const failed = msg.status === 'failed';
+  const overlay = useRemoteStore((s) =>
+    sessionId ? s.taskProgressByKey?.[taskProgressKey(sessionId, msg.id)] : undefined,
+  );
+  const { body, loading: bodyLoading, ensure: ensureBody } = useMessageBody(msg);
   const taskView = msg.task;
+  const effective = resolveEffectiveTaskState({
+    msgStatus: msg.status,
+    taskView,
+    bodyProgress: body?.progress,
+    overlay,
+  });
+  const active = effective.active;
+  const failed = effective.status === 'failed';
+  const canceled = effective.status === 'canceled';
   const sub = taskView?.subagent;
   // 运行中子代理的单独停止：能力由数据在场判定（卡上有引擎侧 ids），不按引擎名
   // 硬编码；前台/后台都显示（OMP 的 cancel_subagent 支持任意运行中成员，且不打断
@@ -1100,73 +1075,32 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       : sub?.resultSource === 'preview'
         ? t('subagentResultPreview')
         : t('subagentResult');
-  const progressLine = taskView?.progress?.line;
-  const activity = taskView?.progress?.activity;
-  // 子代理过程流三数组终态超阈值时未随帧（*Deferred）→ 展开时经 session.messageBody 取回。
-  // summary 取 msg.detail：task 卡的 detail 是卡面结果摘要，主进程**恒内联**（不 defer）——
-  // 否则下面 briefOnly 的 `summary === taskView.taskPrompt` 等值比较会被击穿。
-  const { body, loading: bodyLoading, ensure: ensureBody } = useMessageBody(msg);
+  const progressLine = effective.progressLine;
+  const activity = effective.activity;
   const events = taskView?.progress?.events ?? body?.progress?.events ?? [];
-  const transcript = taskView?.progress?.transcript ?? body?.progress?.transcript ?? [];
+  const transcript = effective.transcript;
   const tail = taskView?.progress?.tail ?? body?.progress?.tail;
   const summary = msg.detail;
-  // 完整历史：抽屉打开时按需拉取（直接读文件为主、引擎 RPC 一次性兜底）。
-  // 运行中按同一零推进退避轮询；泳道（赛马角色会话）经 useWorkflowTranscriptFetcher
-  // 覆盖走 race.workflowTranscript，与 WorkflowCard 同款。
   const laneWfFetch = useWorkflowTranscriptFetcher();
-  // 旧版批量卡（一张卡聚合多个成员）：transcriptIds 长度 >1 是唯一 legacy 判据；
-  // 新拆卡每卡只有一个成员。legacy 卡不再冒认单个成员 —— 卡头显示成员名、卡身列
-  // 成员名单、抽屉按选中成员寻址（每成员自己的任务书/转录）。
-  const legacyMembers = sub?.transcriptIds ?? [];
+  const legacyMembers = effective.transcriptIds ?? [];
   const legacyBatch = legacyMembers.length > 1;
   const [selectedMemberId, setSelectedMemberId] = useState<string | undefined>(undefined);
-  const taskTranscriptId = legacyBatch ? (selectedMemberId ?? legacyMembers[0]) : sub?.transcriptIds?.[0];
+  const taskTranscriptId = legacyBatch ? (selectedMemberId ?? legacyMembers[0]) : legacyMembers[0];
   const badges = legacyBadgeVisibility({ legacyBatch, role: roleBadge, model: modelBadge, retry: retryBadge, execBadge });
-  const [taskExec, setTaskExec] = useState<{ forId: string; data: RemoteWorkflowAgentTranscript } | null>(null);
-  useEffect(() => {
-    if (!sheet || !taskTranscriptId) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let lastAdvance: number | undefined;
-    let stall = 0;
-    const pull = async (): Promise<void> => {
-      let failed = false;
-      let advanced = false;
-      try {
-        const r = laneWfFetch
-          ? await laneWfFetch(msg.id, taskTranscriptId)
-          : await client.call<RemoteWorkflowAgentTranscript>(
-              'session.workflowTranscript',
-              { sessionId, messageId: msg.id, agentId: taskTranscriptId },
-              30_000,
-            );
-        if (!cancelled) {
-          setTaskExec({ forId: taskTranscriptId, data: r });
-          const fingerprint = r.nextByte ?? r.entries.at(-1)?.seq;
-          advanced = fingerprint !== undefined && fingerprint !== lastAdvance;
-          lastAdvance = fingerprint;
-        }
-      } catch {
-        failed = true;
-        if (!cancelled) {
-          setTaskExec({ forId: taskTranscriptId, data: { entries: [], unavailable: true } });
-        }
-      } finally {
-        if (!cancelled && !failed && active) {
-          stall = advanced ? 0 : stall + 1;
-          if (stall < TRANSCRIPT_STALL_LIMIT) {
-            timer = setTimeout(() => void pull(), transcriptPollDelayMs(stall));
-          }
-        }
-      }
-    };
-    void pull();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [sheet, taskTranscriptId, msg.id, sessionId, laneWfFetch, active]);
-  const taskExecView = taskExec && taskExec.forId === taskTranscriptId ? taskExec.data : null;
+  const taskActiveRef = useRef(false);
+  taskActiveRef.current = active;
+  const tailTx = transcript.at(-1);
+  const taskWakeSig = `${effective.status}|${sub?.runEpoch ?? ''}|${transcript.length}|${tailTx?.seq ?? ''}|${tailTx?.text?.length ?? ''}|${tailTx?.output?.length ?? ''}|${tailTx?.streaming ? '1' : '0'}|${progressLine ?? ''}`;
+  const taskExecView = useTranscriptSheetPoll({
+    enabled: sheet && !!taskTranscriptId,
+    targetId: taskTranscriptId,
+    sessionId,
+    messageId: msg.id,
+    laneFetcher: laneWfFetch,
+    isLive: () => taskActiveRef.current,
+    fingerprintOf: (r) => r.nextByte ?? r.entries.at(-1)?.seq,
+    wakeSignal: taskWakeSig,
+  });
   // 完整历史非空才覆盖 live；拉取失败时不能把仍在更新的 live 窗口换成空白。
   const fullTaskEntries = taskExecView?.entries?.length ? taskExecView.entries : undefined;
   const taskNotice = taskTranscriptNotice({
@@ -1204,7 +1138,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const deferredMissing =
     (!!taskView?.eventsDeferred && events.length === 0) ||
     (!!taskView?.tailDeferred && !tail?.length) ||
-    (!!taskView?.transcriptDeferred && transcript.length === 0);
+    (!!taskView?.transcriptDeferred && effective.rawTranscriptLen === 0);
   const openWithBody = (): void => {
     if (open || !deferredMissing) {
       setOpen(!open);
@@ -1231,7 +1165,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const showSweep = active && hasBottomContent;
   // 拆卡（有 runEpoch）但尚无真实 transcript id（receipt 卡或 ack 只给占位 id）：
   // ⤢ 不得打开空抽屉；旧卡（无 runEpoch）即使只有任务书也保留放大入口（原有行为）。
-  const hasZoom = !(sub?.runEpoch !== undefined && (sub?.transcriptIds?.length ?? 0) === 0)
+  const hasZoom = !(sub?.runEpoch !== undefined && legacyMembers.length === 0)
     && (transcript.length > 0 || !!taskView?.taskPrompt || taskView?.transcriptDeferred
       || taskView?.eventsDeferred || taskView?.tailDeferred);
 
@@ -1294,7 +1228,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             </span>
             {failed ? (
               <span className="shrink-0 text-[11px] font-medium text-err">Failed</span>
-            ) : msg.status === 'canceled' ? (
+            ) : canceled ? (
               <span className="shrink-0 text-[11px] text-ink-faint">Canceled</span>
             ) : null}
           </div>

@@ -19,7 +19,13 @@ import type {
 import { antigravityCanonicalModelId, antigravityEffortFromModelId } from '@shared/antigravity';
 import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
 import { shellCommandTitle } from '@shared/shellCommand';
-import type { PermissionMode, ToolCallContent, ToolCallStatus, UsageInfo } from '@shared/types';
+import type {
+  PermissionMode,
+  ToolCallContent,
+  ToolCallStatus,
+  UsageInfo,
+  WorkflowAgentTranscript,
+} from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -93,6 +99,10 @@ import {
   subagentViewOf,
 } from './antigravityToolViews';
 import { AntigravityTranscriptWatcher, DEFAULT_TRANSCRIPT_POLL_MS } from './antigravityTranscriptWatch';
+import {
+  attachAntigravitySubagentSessionFile,
+  readAntigravityAdapterSubagentTranscript,
+} from './antigravitySubagentTranscript';
 import {
   AntigravitySubagentController,
   DEFAULT_SUBAGENT_BIND_TIMEOUT_MS,
@@ -290,6 +300,9 @@ export class AntigravityAdapter implements EngineAdapter {
       upsertTool: (update, isUpdate, extraContent, forcedStatus) => this.upsertTool(update, isUpdate, extraContent, forcedStatus),
       canWatch: () => !this.disposed && this.started && !this.turnActive && this.background.hasPending(),
       isDisposed: () => this.disposed,
+      cwd: () => this.opts.cwd,
+      acpArgs: () => this.acpArgsForSubagent(),
+      env: () => this.opts.env,
       pollMs: this.opts.transcriptPollMs ?? DEFAULT_TRANSCRIPT_POLL_MS,
       bindTimeoutMs: this.opts.subagentDispatchBindTimeoutMs ?? DEFAULT_SUBAGENT_BIND_TIMEOUT_MS,
     }));
@@ -886,6 +899,19 @@ export class AntigravityAdapter implements EngineAdapter {
     if (this.core.setContextWindow(size)) {
       this.emitUsageUpdate();
     }
+  }
+
+  readSubagentTranscript(
+    ref: { subagentId?: string; sessionFile?: string },
+    fromByte?: number,
+  ): Promise<WorkflowAgentTranscript> {
+    return readAntigravityAdapterSubagentTranscript({
+      ref,
+      ...(fromByte !== undefined ? { fromByte } : {}),
+      cwd: this.opts.cwd,
+      acpArgs: this.acpArgsForSubagent(),
+      env: this.opts.env,
+    });
   }
 
   async dispose(): Promise<void> {
@@ -1549,12 +1575,20 @@ export class AntigravityAdapter implements EngineAdapter {
     }
   }
 
+  private acpArgsForSubagent(): readonly string[] {
+    return this.activeAcpArgs.length > 0 ? this.activeAcpArgs : (this.opts.acpArgs ?? ['acp']);
+  }
+
   private subagentView(
     rawInput: Record<string, unknown> | undefined,
     update: Record<string, unknown>,
     status: string | undefined,
   ): NonNullable<ToolCallContent['subagent']> | undefined {
-    return subagentViewOf(rawInput, update, status);
+    return attachAntigravitySubagentSessionFile(
+      subagentViewOf(rawInput, update, status),
+      this.acpArgsForSubagent(),
+      this.opts.env,
+    );
   }
 
   private async onPermissionRequest(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {

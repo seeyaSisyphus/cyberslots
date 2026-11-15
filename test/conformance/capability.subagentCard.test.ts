@@ -40,7 +40,7 @@
  * 但不要把它们当作守卫强度的证据。
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -49,7 +49,7 @@ import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { normalizeFollowItem } from '../../src/main/engine/dsh/protocol';
-import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
+import { createAntigravityHarness, waitFor } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import {
@@ -638,8 +638,85 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
     await p.dispose();
   });
 
+  it('antigravity.subagentCardFields：子代理 brain transcript 尾随进 progress.transcript', async () => {
+    const childId = 'b411d8e7-3b91-4cf0-a7ff-e0eb31dac842';
+    const h = createAntigravityHarness({
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-tx', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: '检查日志', Role: 'Inspector', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-tx', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{"conversationId":"${childId}"}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+      adapter: { transcriptPollMs: 5 },
+    });
+    const logsDir = join(h.dir, '.gemini', 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const childFile = join(logsDir, 'transcript_full.jsonl');
+    const prevHome = process.env.HOME;
+    // 子进程之外、主进程尾随读盘默认按 HOME 解析 slot-1 的 .gemini 目录。
+    process.env.HOME = h.dir;
+    writeFileSync(
+      childFile,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: '[Message] sender=parent content=ignore',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thinking: '先列目录',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls -la' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'total 0',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '检查完成',
+        }),
+      ].join('\n') + '\n',
+    );
+    try {
+      await h.adapter.start();
+      await h.adapter.prompt('go');
+      await waitFor(() => {
+        const transcript = (cardContent(h.events)?.progress as { transcript?: unknown[] } | undefined)?.transcript;
+        return Array.isArray(transcript) && transcript.some((entry) => (entry as { kind?: string; text?: string }).kind === 'text' && (entry as { text?: string }).text === '检查完成');
+      });
+      const c = cardContent(h.events)!;
+      const entries = (c.progress as Json).transcript as Array<Record<string, unknown>>;
+      expect(entries.map((e) => e.kind)).toEqual(['think', 'tool_call', 'text']);
+      expect(entries[1]).toMatchObject({
+        toolKind: 'execute',
+        toolName: 'run_command',
+        text: 'ls -la',
+        ok: true,
+        output: 'total 0',
+      });
+      expect((c.progress as Json).line).toBeTruthy();
+      expect((c.subagent as Json).sessionFile).toBe(childFile);
+      cover('antigravity.transcript');
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      await h.cleanup();
+    }
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: CapabilityEngine[] = ['kimi', 'claude', 'codex', 'opencode', 'omp', 'dsh'];
+    const covered: CapabilityEngine[] = ['kimi', 'claude', 'codex', 'opencode', 'omp', 'dsh', 'antigravity'];
     const missing = nativesOf('transcript').filter((e) => !covered.includes(e));
     expect(missing, `transcript 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -1158,6 +1235,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
   it('qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）', async () => {
     const events: EngineEvent[] = [];
     const ref: { channel?: FakeQoderChannel } = {};
+    let finishPrompt!: (value: unknown) => void;
     const adapter = new QoderAdapter(
       {
         cwd: '.',
@@ -1171,7 +1249,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
             respond: (method) => {
               if (method === 'initialize') return { protocolVersion: 1 };
               if (method === 'session/new') return { sessionId: 'q1' };
-              if (method === 'session/prompt') return { stopReason: 'end_turn' };
+              if (method === 'session/prompt') return new Promise((resolve) => { finishPrompt = resolve; });
               return {};
             },
           });
@@ -1211,6 +1289,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
         },
       },
     });
+    finishPrompt({ stopReason: 'end_turn' });
     await turn;
     const c = cardContent(events)!;
     expect(c.taskPrompt).toBe('找出登录入口');

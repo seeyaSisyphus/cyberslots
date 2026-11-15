@@ -1,0 +1,198 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * mobile remoteStore `session.taskProgress` 叠加层与单调合并回归：
+ *  1) 增量合并按 seq 递增拼接（26 -> 27 -> 30），并能就地升级同 seq 状态（streaming -> settled）；
+ *  2) 并发 getMessagesTail 返回更晚终态消息时，迟到或旧流式 overlay 绝不回退已完成步骤；
+ *  3) runEpoch 递增与 transcriptReset 正确清空旧代叠加；
+ *  4) `session.invalidate { reason: 'undo' }` 只清除对应会话叠加；超过上限时优先淘汰终态最旧条目。
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
+
+import { useRemoteStore } from './remoteStore';
+import {
+  applyTaskProgressEvent,
+  resolveEffectiveTaskState,
+  resolveEffectiveWorkflowState,
+  taskProgressKey,
+} from './taskProgressOverlay';
+import type { RemoteTaskCardView, RemoteWorkflowRunView } from '../rpc/protocol';
+
+const handle = (method: string, params: Record<string, unknown>): void =>
+  useRemoteStore.getState().handleEvent(method, params);
+
+describe('remoteStore taskProgress 叠加层', () => {
+  beforeEach(() => {
+    useRemoteStore.setState({
+      sessions: [],
+      taskProgressByKey: {},
+      messagesInvalidated: {},
+    });
+  });
+
+  it('增量合并按 seq 拼接，不整包丢弃也不让旧 streaming 覆盖已完成条目', () => {
+    const step26Streaming = {
+      seq: 26,
+      kind: 'tool_call' as const,
+      text: 'Grep',
+      toolName: 'Grep',
+      toolCallId: 'c26',
+      streaming: true,
+      ts: 26,
+    };
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm1',
+      status: 'in_progress',
+      line: 'Running grep',
+      transcript: [step26Streaming],
+    });
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm1',
+      status: 'in_progress',
+      transcript: [
+        { ...step26Streaming, streaming: undefined, ok: true, output: 'match-found' },
+        { seq: 27, kind: 'tool_call', text: 'Read', toolName: 'Read', toolCallId: 'c27', ts: 27 },
+      ],
+    });
+
+    const overlay = useRemoteStore.getState().taskProgressByKey[taskProgressKey('s1', 'm1')];
+    expect(overlay?.transcript?.map((e) => e.seq)).toEqual([26, 27]);
+    expect(overlay?.transcript?.[0]?.streaming).toBeUndefined();
+    expect(overlay?.transcript?.[0]?.output).toBe('match-found');
+
+    // 当 getMessagesTail 基线已有更晚的 settled 第 27 条，而旧 overlay 第 27 条仍为 streaming，绝不回退
+    const baseTask: RemoteTaskCardView = {
+      progress: {
+        line: 'Step 28',
+        transcript: [
+          { seq: 25, kind: 'tool_call', text: 'List', toolCallId: 'c25', ok: true, ts: 25 },
+          { seq: 26, kind: 'tool_call', text: 'Grep', toolCallId: 'c26', ok: true, output: 'match-found', ts: 26 },
+          { seq: 27, kind: 'tool_call', text: 'Read', toolCallId: 'c27', ok: true, output: 'file-contents', ts: 27 },
+        ],
+      },
+    };
+    const eff = resolveEffectiveTaskState({
+      msgStatus: 'in_progress',
+      taskView: baseTask,
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm1',
+        status: 'in_progress',
+        updatedAt: 1,
+        transcript: [
+          { seq: 27, kind: 'tool_call', text: 'Read', toolCallId: 'c27', streaming: true, ts: 27 },
+          { seq: 28, kind: 'tool_call', text: 'Edit', toolCallId: 'c28', streaming: true, ts: 28 },
+        ],
+      },
+    });
+    expect(eff.transcript.map((e) => e.seq)).toEqual([25, 26, 27, 28]);
+    // 第 27 条保持 base 的已完成态，不会被旧 streaming overlay 退回
+    expect(eff.transcript[2]?.streaming).toBeUndefined();
+    expect(eff.transcript[2]?.output).toBe('file-contents');
+  });
+
+  it('runEpoch 升级忽略陈旧 overlay，保留 transcriptDeferred 触发按需取回信号', () => {
+    const deferredTask: RemoteTaskCardView = {
+      transcriptDeferred: true,
+      subagent: { runEpoch: 2, transcriptIds: ['sub-1'] },
+    };
+    const eff = resolveEffectiveTaskState({
+      msgStatus: 'completed',
+      taskView: deferredTask,
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm1',
+        status: 'in_progress',
+        runEpoch: 1,
+        updatedAt: 1,
+        transcript: [{ seq: 1, kind: 'tool_call', text: 'Old run', ts: 1 }],
+      },
+    });
+    expect(eff.status).toBe('completed');
+    expect(eff.transcript).toEqual([]);
+    expect(eff.rawTranscriptLen).toBe(0);
+
+    // 同代 deferred 卡尚未加载 body 时，rawTranscriptLen 必须仍为 0（不拦 ensureBody）
+    const sameEpochDeferred = resolveEffectiveTaskState({
+      msgStatus: 'completed',
+      taskView: { transcriptDeferred: true, subagent: { runEpoch: 2, transcriptIds: ['sub-1'] } },
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm1',
+        status: 'completed',
+        runEpoch: 2,
+        updatedAt: 2,
+        transcript: [{ seq: 27, kind: 'tool_call', text: 'Late delta', ts: 27 }],
+      },
+    });
+    expect(sameEpochDeferred.rawTranscriptLen).toBe(0);
+  });
+
+  it('undo invalidate 只清当前会话 overlay，LRU 上限优先淘汰终态旧条目', () => {
+    handle('session.taskProgress', { sessionId: 's1', messageId: 'm1', status: 'in_progress', line: 'A' });
+    handle('session.taskProgress', { sessionId: 's2', messageId: 'm2', status: 'in_progress', line: 'B' });
+
+    handle('session.invalidate', { sessionId: 's1', reason: 'undo' });
+    expect(useRemoteStore.getState().taskProgressByKey[taskProgressKey('s1', 'm1')]).toBeUndefined();
+    expect(useRemoteStore.getState().taskProgressByKey[taskProgressKey('s2', 'm2')]).toBeDefined();
+
+    // 超过 120 条上限时，活跃条目留存、最旧终态条目被淘汰
+    let map = {};
+    map = applyTaskProgressEvent(map, { sessionId: 's1', messageId: 'active-old', status: 'in_progress', line: 'live' }, 1);
+    map = applyTaskProgressEvent(map, { sessionId: 's1', messageId: 'settled-oldest', status: 'completed', line: 'done' }, 2);
+    for (let i = 0; i < 119; i++) {
+      map = applyTaskProgressEvent(map, { sessionId: 's1', messageId: `m-${i}`, status: 'completed' }, 10 + i);
+    }
+    expect(Object.keys(map)).toHaveLength(120);
+    expect((map as Record<string, unknown>)[taskProgressKey('s1', 'active-old')]).toBeDefined();
+    expect((map as Record<string, unknown>)[taskProgressKey('s1', 'settled-oldest')]).toBeUndefined();
+  });
+
+  it('resolveEffectiveWorkflowState 单调推进，终态不被活跃旧快照回退', () => {
+    const baseWf: RemoteWorkflowRunView = {
+      name: 'wf',
+      status: 'in_progress',
+      phases: [{ title: 'P1', agents: [{ id: 'a1', label: 'A1', state: 'running', toolCalls: 26 }] }],
+      agentsTotal: 1,
+      agentsDone: 0,
+    };
+    const newerWf: RemoteWorkflowRunView = {
+      name: 'wf',
+      status: 'in_progress',
+      phases: [{ title: 'P1', agents: [{ id: 'a1', label: 'A1', state: 'running', toolCalls: 29 }] }],
+      agentsTotal: 1,
+      agentsDone: 0,
+    };
+    const eff1 = resolveEffectiveWorkflowState({
+      msgStatus: 'in_progress',
+      workflow: baseWf,
+      overlay: { sessionId: 's1', messageId: 'wf1', status: 'in_progress', workflow: newerWf, updatedAt: 5 },
+    });
+    expect(eff1.workflow?.phases[0]?.agents[0]?.toolCalls).toBe(29);
+
+    // 基线已终态时，活跃态旧 overlay 不得把卡回退为运行态
+    const settledBase: RemoteWorkflowRunView = {
+      name: 'wf',
+      status: 'completed',
+      phases: [{ title: 'P1', agents: [{ id: 'a1', label: 'A1', state: 'done', toolCalls: 30 }] }],
+      agentsTotal: 1,
+      agentsDone: 1,
+    };
+    const eff2 = resolveEffectiveWorkflowState({
+      msgStatus: 'completed',
+      workflow: settledBase,
+      overlay: { sessionId: 's1', messageId: 'wf1', status: 'in_progress', workflow: baseWf, updatedAt: 6 },
+    });
+    expect(eff2.active).toBe(false);
+    expect(eff2.workflow?.phases[0]?.agents[0]?.toolCalls).toBe(30);
+  });
+});
