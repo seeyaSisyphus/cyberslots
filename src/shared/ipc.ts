@@ -4,6 +4,7 @@
  * (types only) so both sides can import it.
  */
 
+import type { DerivedSessionKind } from './sessionPolicy';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type {
@@ -66,6 +67,7 @@ TowerBranchList,
   TowerInboxView,
 } from './types';
 import type { DevicePerformanceMetrics } from './deviceMetrics';
+import type { XAgentParentSignal, XAgentTaskPublicView } from './xagent';
 import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { BackgroundTaskSnapshot } from './backgroundTask';
@@ -535,6 +537,13 @@ export const IPC = {
   trustConfirm: 'trust:confirm',
   deviceGetMetrics: 'device:get-metrics',
   deviceMetrics: 'device:metrics',
+  xagentTasks: 'xagent:tasks',
+  xagentParentSignals: 'xagent:parent-signals',
+  xagentCancel: 'xagent:cancel',
+  xagentReturnDispatch: 'xagent:return-dispatch',
+  xagentComposerPresence: 'xagent:composer-presence',
+  xagentTasksChanged: 'xagent:tasks-changed',
+  xagentAskReturnReady: 'xagent:ask-return-ready',
 } as const;
 
 export interface SessionCreateRequest {
@@ -554,6 +563,8 @@ export interface SessionCreateRequest {
   workspaceId?: string;
   /** 赛马角色会话：所属 RaceGroup id（侧栏隐藏标记）。 */
   raceId?: string;
+  /** 派生后台会话类别（xagent 子代理会话，侧栏隐藏并透传审批至宿主）。 */
+  derivedKind?: DerivedSessionKind;
   /** 赛马角色会话的宿主对话 id（总控台直发无宿主 = 省略）。
    *  角色会话是宿主对话的**家族成员**：宿主行靠家族时间戳冒泡被顶到
    *  「最近更新」前列（见 @shared/sessionFamily）—— 赛马在跑时宿主对话
@@ -2403,6 +2414,14 @@ export interface CyberSlotsApi {
   // --- 硬件健康度监控（CPU / 内存） ---
   deviceGetMetrics(): Promise<DevicePerformanceMetrics | null>;
   onDeviceMetrics(listener: (metrics: DevicePerformanceMetrics) => void): () => void;
+  // --- 跨引擎子代理（XAgent） ---
+  xagentTasks(sessionId: string): Promise<XAgentTaskPublicView[]>;
+  xagentParentSignals(): Promise<Record<string, XAgentParentSignal>>;
+  xagentCancel(taskId: string, parentSessionId?: string): Promise<boolean>;
+  xagentReturnDispatch(parentSessionId: string): Promise<{ dispatched: boolean; count: number; reason?: string }>;
+  xagentComposerPresence(sessionId: string, active: boolean): void;
+  onXAgentTasksChanged(listener: (payload: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void): () => void;
+  onXAgentAskReturnReady(listener: (payload: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void): () => void;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

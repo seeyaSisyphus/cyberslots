@@ -1,4 +1,6 @@
 import type { SessionMeta } from './types';
+import type { BackgroundTaskStatus } from './backgroundTask';
+import { hasActiveBackgroundWork } from './toolPresentation';
 
 /**
  * 切引擎分支（`chained`）在数据上仍是独立新会话，但视觉上“接管”父会话：
@@ -92,7 +94,9 @@ export function collapseChainedAncestors(sessions: SessionMeta[]): SessionMeta[]
 
 /** 总控台与萌宠共用的会话展示集；内部角色与已被接管的祖先不单独展示。 */
 export function selectBoardSessions(sessions: SessionMeta[]): SessionMeta[] {
-  return collapseChainedAncestors(sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat));
+  return collapseChainedAncestors(
+    sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat && s.derivedKind !== 'xagent'),
+  );
 }
 
 /** 引擎后台任务计数快照（`background.status` 的 alive/pending）。 */
@@ -116,10 +120,12 @@ export function isBackgroundRunning(
   status: SessionMeta['status'],
   bg: BackgroundCounts | undefined,
   dispatching = false,
+  tasksOrActive?: boolean | readonly { status: BackgroundTaskStatus }[],
 ): boolean {
   if (dispatching) return false;
   if (status !== 'idle' && status !== 'closed') return false;
-  return !!bg && bg.alive + bg.pending > 0;
+  if (typeof tasksOrActive === 'boolean') return hasActiveBackgroundWork(bg, undefined) || tasksOrActive;
+  return hasActiveBackgroundWork(bg, tasksOrActive);
 }
 
 /**

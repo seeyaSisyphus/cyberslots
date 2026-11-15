@@ -23,6 +23,32 @@ export interface SessionFamilyNode {
   updatedAt: number;
 }
 
+export interface DerivedFamilySignal {
+  activeAt?: number;
+}
+
+/**
+ * 为不可见/已销毁派生任务（如 XAgent 子代理、赛马等）合成排序期虚拟家族后代节点：
+ * 仅参与 `computeFamilyTimestamps` 排序冒泡，不进展示集、不落盘、不改写宿主 `updatedAt`（契约 24）。
+ */
+export function withDerivedFamilyNodes(
+  universe: readonly SessionFamilyNode[],
+  signals?: Readonly<Record<string, DerivedFamilySignal>> | ReadonlyMap<string, DerivedFamilySignal>,
+  prefix = '__derived__',
+): SessionFamilyNode[] {
+  if (!signals) return [...universe];
+  const entries: Iterable<[string, DerivedFamilySignal]> =
+    signals instanceof Map ? signals.entries() : Object.entries(signals);
+  let nodes: SessionFamilyNode[] | undefined;
+  for (const [hostId, sig] of entries) {
+    const ts = sig?.activeAt ?? 0;
+    if (ts <= 0) continue;
+    if (!nodes) nodes = [...universe];
+    nodes.push({ id: `${prefix}${hostId}`, parentId: hostId, updatedAt: ts });
+  }
+  return nodes ?? [...universe];
+}
+
 /** 会话状态排序权重 SSOT（「进行中优先」等状态排序按会话自身状态取值）：running
  *  最优先，awaiting（待审批/提问）次之，error 再次；starting 仅引擎生命周期、
  *  不算对话进行中，与 idle/closed 同级。 */

@@ -62,7 +62,9 @@ import type { RemoteSubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskKind, BackgroundTaskStatus } from './backgroundTask';
 import type { PublicSTTSettings } from './stt';
 import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
+import type { XAgentSettings, XAgentTaskPublicView } from './xagent';
 export * from './stt';
+export type { XAgentSettings, XAgentTaskPublicView };
 
 export interface RemoteEngineModelOption {
   value: string;
@@ -178,17 +180,17 @@ export interface RemotePushDeviceView {
   lastSeenAt?: number;
 }
 
-/** 手机可见会话 = 桌面侧栏普通会话，不含归档/赛马角色/sidechat。 */
-export function isRemoteVisible(m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId'>): boolean {
-  return !m.archived && !m.sidechat && !m.raceId;
+/** 手机可见会话 = 桌面侧栏普通会话，不含归档/赛马角色/sidechat/隐藏派生子会话。 */
+export function isRemoteVisible(m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId' | 'derivedKind'>): boolean {
+  return !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent';
 }
 
-/** 事件推送可见性 = 非归档、非赛马（**放行 sidechat 分支**）。sidechat 不进
+/** 事件推送可见性 = 非归档、非赛马、非隐藏派生子会话（**放行 sidechat 分支**）。sidechat 不进
  *  手机会话列表（防幻影条目），但手机 SideChatOverlay 需要它的 stream /
  *  invalidate / turnEnded / runtime 事件 —— 仅供事件门槛使用，列表投影
  *  仍用 isRemoteVisible。 */
-export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId'>): boolean {
-  return !m.archived && !m.raceId;
+export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId' | 'derivedKind'>): boolean {
+  return !m.archived && !m.raceId && m.derivedKind !== 'xagent';
 }
 
 /** 模型展示黑名单是否真的变了（opencode / omp）。
@@ -1196,6 +1198,7 @@ export interface RemoteBackgroundTask {
   timedOut?: boolean;
   cancellable: boolean;
   tracking: 'live' | 'detached' | 'unknown';
+  owner?: 'engine' | 'host';
   toolCallId?: string;
   messageId?: string;
 }
@@ -1288,6 +1291,8 @@ export interface SessionRuntimeView {
     unified?: { model: string; force: boolean };
     appliesOnSuspend?: boolean;
   };
+  /** 跨引擎子代理 ask 模式下待手动回传的终态任务数（缺省/0 = 无待回传）。 */
+  xagentAskReturnCount?: number;
 }
 
 /** 赛马角色配置投影：只给手机端展示字段（引擎/模型/思考档/agent preset），不泄露权限配置。
@@ -1451,6 +1456,10 @@ export interface SessionDigest {
    *  消息文件签名，而 bg 变化不写消息 —— 服务端必须在 if/else 之后统一 overlay，
    *  否则「后台任务启动之后才连上手机的会话」永远看不到徽标。 */
   bg?: { alive: number; pending: number };
+  /** 后台任务台账存在非终态工作（含 XAgent 宿主任务与引擎台账任务，不污染 bg 计数以守契约 502）。 */
+  bgActive?: boolean;
+  /** 宿主派生 XAgent 子任务最近活动时间（含未回传/已结算留存时间，纯排序期冒泡用）。 */
+  xagentAt?: number;
   /** 最新计划完成度（todo done/total；无 plan 消息缺省）。 */
   plan?: { done: number; total: number };
   /** 当前执行内容一行文字（按状态语义从消息尾部扫出；换行折空格、截 160 字）。
@@ -1668,6 +1677,8 @@ export interface PublicSettings {
   opencodeHiddenModels?: string[];
   /** omp 的隐藏模型黑名单（slug 与 oh-my-pi 模型目录同源）。 */
   ompHiddenModels?: string[];
+  /** 跨引擎子代理（cyberslots-agents MCP）配置。 */
+  xagent?: XAgentSettings;
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */
