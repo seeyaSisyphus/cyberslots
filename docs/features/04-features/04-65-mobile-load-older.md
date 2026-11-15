@@ -63,7 +63,7 @@ while (probe && boundary && older[0] && boundary.turnId === older[0].turnId && g
 4. **按钮不再重挂重播动画（`mobile/src/pages/SessionPage.tsx`）** —— 顶部加载条去掉 `key={loadingOlder ? 'history-loading' : 'history-more'}` 动态 key（状态切换时容器卸载重挂、入场动画重播 → 高度抖动与高频闪切），改固定 `min-h-[26px]` + `leading-[16px]`，加载态只换按钮内部内容、按钮 DOM 不重挂。
 5. **侧分支同源（`mobile/src/components/SideChatOverlay.tsx`）** —— 分支对话覆盖层同样接入手动绕过 + 连败冷却 + 有限抢跑重抓 + 固定高度按钮。
 
-**验证**：新增 `mobile/src/pages/messageWindow.test.ts` 3 例（前插保留 gap / 尾窗对齐不右移 / 并发尾增长时 `applyOlderSlice` 仍合入）与 `mobile/src/pages/SessionPage.onDemandScroll.test.tsx` 2 例（活跃会话尾刷改 `total` 时点击一次成功且按钮 DOM 不反复闪烁重挂 / 顶部连败退避停手且手动点击绕过冷却）；最终定向 8 套件 / 86 例全绿（`messageWindow` 11 · `messageWindow.anchor` 6 · `SessionPage.onDemandScroll` 7 · `SessionPage.adaptivePage` 4 · `SessionPage.questionJump` 16 · `store/adaptivePage` 22 · `services/remoteRpc` 11 · `SideChatOverlay.attachments` 5；`services/remoteRpc` 1 例为并行会话 `9f15700e` 引入 `beforeId` 后未同步断言的存量红，与本次改动无关）。`typecheck:mobile` / `typecheck:tests` / `typecheck:node` / `tsc -p tsconfig.web.json` 通过；`hooks-guard` / `check-reuse` / `ui-guard` 通过，改动文件 `oxlint` 0 error；`arch-budget-guard` 显示 `SessionPage.tsx` 体量收敛至基线以下。按契约 417 **未跑全量**。**待用户实测**：超过 200 条消息且仍在产生新消息的会话，上滑或点击顶部「加载更早消息」应真实插入更早消息、按钮不直接跳回原状；弱网下连点不应高频闪切，网络恢复后再次点击应立即重新加载。
+**验证**：新增 `mobile/src/pages/messageWindow.test.ts` 3 例（前插保留 gap / 尾窗对齐不右移 / 并发尾增长时 `applyOlderSlice` 仍合入）与 `mobile/src/pages/SessionPage.onDemandScroll.test.tsx` 2 例（活跃会话尾刷改 `total` 时点击一次成功且按钮 DOM 不反复闪烁重挂 / 顶部连败退避停手且手动点击绕过冷却）；最终定向 8 套件 / 82 例全绿（`messageWindow` 11 · `messageWindow.anchor` 6 · `SessionPage.onDemandScroll` 7 · `SessionPage.adaptivePage` 4 · `SessionPage.questionJump` 16 · `store/adaptivePage` 22 · `services/remoteRpc` 11 · `SideChatOverlay.attachments` 5）。`typecheck:mobile` / `typecheck:tests` / `typecheck:node` / `tsc -p tsconfig.web.json` 通过；`hooks-guard` / `check-reuse` / `ui-guard` 通过，改动文件 `oxlint` 0 error；`arch-budget-guard` 显示 `SessionPage.tsx` 体量收敛至基线以下。按契约 417 **未跑全量**。**待用户实测**：超过 200 条消息且仍在产生新消息的会话，上滑或点击顶部「加载更早消息」应真实插入更早消息、按钮不直接跳回原状；弱网下连点不应高频闪切，网络恢复后再次点击应立即重新加载。
 
 **行为口诀**：**「尾刷并发不丢页，折叠吞页继续翻；连败退避不再闪，手点立即绕过算」**。
 
@@ -77,20 +77,4 @@ while (probe && boundary && older[0] && boundary.turnId === older[0].turnId && g
 - 改动 = `mobile/src/pages/SessionPage.tsx`（`loadOlder` + `prependAnchorRef` + 顶部按钮 + `onListScroll` 上滑触发）
 - 不动：服务端 `getMessages` 接口形态（limit clamp 改动见 §4.59）
 
-## 赛马泳道抽屉同源接入按需加载（2026-11-15，功能设计遗漏补齐）
-
-**用户诉求**：手机端赛马执行过程抽屉里报「**赛马选手怎么无法上滑查看之前的内容，这块组件不是复用的吗**」。
-
-**判据与根因**：属**功能设计遗漏** —— 泳道抽屉复用了主对话的**渲染**出口（`StreamItems` / `buildRenderItems`，契约 95），却没复用**数据**管线。主对话早在 §4.55 就有「尾窗首屏 + 点击/上滑按需加载 + 前插零跳变」，而泳道的取数入口把 `race.messages` 写死成 `{ tail: true, limit: 120 }` 并丢弃返回的 `total`，2s 轮询还整组覆盖 `raceMessages`。长回合里每段思考、每次工具调用、每段正文各算一条消息，很容易越过 120 条 —— 顶部历史被永久切掉，且抽屉里没有任何入口补回来（桌面 `RaceLane` 走 `hydrateSession` 拉全量持久化消息，所以只有手机端有这个缺陷）。这是「同一交互族只规划了主对话一条入口」的遗漏，非实现 bug。
-
-**落地细节**：
-
-1. **赛马窗口状态机（`mobile/src/store/raceMessageWindow.ts`，新增）** —— 新增 `raceMessageWindows`（key = `raceId:role`，与既有 `raceMessages` 同步写，老调用方零改动）。`loadRaceMessagesAction` 在**同一次角色会话**下用 `mergeTailWindow` 融合尾窗刷新，已向上翻开的前缀在 2s 轮询期间原地保留；角色重跑/调参换了会话（`raceWindowSessionId` 比对 `raceId:role:sessionId`）则 `windowFromTail` 重建，不与旧会话历史混拼；`bumpRaceWindowEpoch()` 在断连/unpair 推进代次，拦截在途 `race.messages` 回写已清空的 store。
-2. **向上翻页（同一模块）** —— `loadOlderRaceMessagesAction`：先回填窗口内部缺口（`gap`）、再按 `offset` 拉紧邻上方一页；页大小走 `adaptivePageLimit('race:key', 80)` 且封顶 `OLDER_PAGE_MAX_WITH_ANCHOR`；回包用 `olderPageAnchorId` 做锚点校验（与主对话共用同一实现 `fetchOlderPageWith`），合入走 `applyOlderSlice` 原子提交（`applied` / `satisfied` / `failed` 三态，`satisfied` 幂等不重复插入）。
-3. **抽屉接线（`mobile/src/components/RaceLaneSheet.tsx`）** —— 消费 `raceMessageWindows` 并校验窗口与 `raceMessages` 同源（`winValid`）：非运行态的旧缓存不露出分页入口（契约 339 口径不变，就绪后恢复）；`handleLoadOlder` 经 `StreamPanePrependHandle.capture/waitForIdle` 过手势闸（拖拽/惯性期不前插、不写 `scrollTop`）；轮询突发产生缺口时自动回填一次并去重（`autoGapTriedRef`），失败不死循环。
-4. **共享阅读区与 RPC** —— `StreamPane` 的顶部「↑ 加载更早消息 / 正在加载更早历史…」入口、近顶自动预取、**内容不满一屏时继续上划也能触发**、失败指数退避且手动点击绕过冷却、前插多候选锚点同帧归位，均为 §4.55 同源实现（泳道与子代理转录共用该阅读区）；`remoteRpc` 新增 `fetchOlderRacePage`（与 `fetchOlderPage` 共用锚点校验）与 `loadRaceTailWindow`（tail 120）。
-
-**验证**：定向 `npx vitest run` **9 文件 / 135 例全绿**（`remoteStore.raceFire` 21 · `StreamPane.pagination` 5 · `StreamPane` 9 · `RaceLaneSheet` 26 · `RacePage` 41 · `SubagentTranscript` 20 · `RaceDecisionCard` 4 · `rpcHandler.raceMessages` 3 · `i18nParity` 6；新增「长回合 >120 条点击加载更早并保留前缀」「窗口缺口自动回填不死循环」「非运行态旧缓存不露分页入口」「offset + 锚点分页」「尾窗轮询不丢已展开前缀」等用例）；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 与 `tsc -p tsconfig.web.json` 通过；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard` / `rpc-wire-parity-guard` / `ipc-surface-parity-guard` 通过，`oxlint` 改动文件 0 违规；按契约 417 **未跑全量**。**待用户实测**：手机端点开任一超过 120 条过程的赛马角色抽屉，上滑到顶（或内容不满一屏时继续上划）应出现「↑ 加载更早消息」，点击/上划后回到最早的过程且阅读位置不跳；选手仍在跑时停在历史处等过 2s 轮询，已加载的历史不被顶掉。
-
-**行为口诀**：**「泳道不只共用渲染，也要共用分页；轮询只追尾巴，不掀已翻开的顶」**。
 > [← 返回总览](../index.md)

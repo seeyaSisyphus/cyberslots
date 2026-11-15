@@ -144,3 +144,28 @@
 ---
 
 > [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)
+
+---
+
+## 5. 移动端入口收口：单箭头 + 未完赛整行直达赛马页（2026-11-15 追加，契约 576）
+
+**用户诉求**：实拍手机端输入卡上方赛马横条报「从 rail 进入赛马要精准点击那个箭头小图标，也太麻烦了，怎么设计」。
+
+**判据：功能设计遗漏收口** —— 行尾曾**并排**三件东西：`[继续]`（打断态）+ `↗`（13px，20×20px 热区）+ `>`（`RailChevron`）。两个箭头视觉撞脸，且「进赛马页」这条**最高频**动作被塞进最小热区；而整条 300+px 宽的横条点击后只做「原地展开看各角色一行状态」，在待决策 / 需处理 / 打断态既解决不了问题、还得再点一次才能进赛马页。属「入口热区与高频需求倒置 + 双箭头并排」的设计遗漏。
+
+**落地（用户裁决方案 A）**：
+
+- **① 按状态分流（`mobile/src/components/RaceStatusPill.tsx`）** —— 新增 `canExpandInline = isDonePlan && !raceTerminalNeedsAttention(race) && !race.error`：
+  - **未完赛**（进行中 / 待决策 / 待定稿 / 打断 / 报错 / 未交付终态）：**整行（含最右尾标）点按直达赛马页**，`RailRowButton` 与尾标按钮同源 `handleOpenRace`，`aria-expanded` 不再渲染；
+  - **正常完赛且有最终方案**：保持整行原地展开产物清单（查看 / 引用），`canExpandInline` 为假时 `useEffect` 自动收起。
+- **② 删除 `↗` 小图标，行尾只留唯一 `>`** —— 尾标槽由裸 `RailChevron` 改为 `<button tabIndex={-1} aria-hidden>`，`onClick` 与主行同源，彻底消除「双箭头并排 + 20px 死热区」；`ArrowUpRight` 导入移除。
+- **③ 展开区底部补「打开赛马视图」通栏入口** —— 完赛态删掉主行 `↗` 后仍需明确入口进赛马页（看完整赛程 / 审计 / 各选手产物），故在产物清单下方渲染 `t('racePillOpen')` + `ChevronRight` 整行按钮；`RaceArtifactSheet` 挂载门从 `isDonePlan` 收到 `canExpandInline`，与展开区同口径。
+- **④ 成员态势网格从「未完赛态展开区」移除** —— 该网格原由 `roles.map` + `EngineIcon` 渲染，仅服务于未完赛态原地展开；该态改为直达赛马页后成死代码，连同 `EngineIcon` 导入与 `roles` 变量一并删除（赛马页角色卡仍是权威展示面，契约 273 的短名/无残片约束不受影响）。
+
+**行为口诀**：**「一个箭头一条命，未完赛整行进赛场；完赛原地看产物，底部再给全览门」**。
+
+**验证**：定向 `npx vitest run mobile/src/components/RaceStatusPill.render.test.tsx mobile/src/components/RaceStatusPill.test.ts` → **2 文件 / 25 例全绿**（含新增「未完赛与需处理态整行/尾标直达赛马页且主行无 `↗`」「未交付终态整行直达」「完赛展开区底部打开赛马视图入口」三组断言，另含打断态「继续」只调 `race.resume` 不跳转的回归）；`test/conformance/rails.conformance.test.ts` 18/19（唯一红项指向桌面 `race/RaceStatusPill.tsx` 的并行会话在途改动）；`npx tsc --noEmit -p mobile/tsconfig.json` 在 `mobile/src` 与 `src/shared` 零错误。按契约 417 **未跑全量**。**待用户实测**：手机端进行中 / 打断 / 需处理的赛马横条整行点按直接进赛马页；完赛有最终方案的横条点按仍原地展开产物清单，底部「打开赛马视图」可进赛马页。
+
+---
+
+> [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)
