@@ -36,16 +36,30 @@ beforeEach(() => {
 import { beforeEach } from 'vitest';
 
 describe('foldMessages · 旧 foldMessage 分支', () => {
-  it('turn.started：仅当末尾是 turnId -1/0 的 user 气泡才回填回合号', () => {
+  it('turn.started：只回填当前 dispatchOwner 的气泡，自起/回放不得按末尾位置抢占', () => {
     const bubble = user('u1', -1, '你好');
-    expect((fold([bubble], { type: 'turn.started', turnId: 7 }, ctx)[0] as { turnId: number }).turnId).toBe(7);
+    const unclaimed = fold([bubble], { type: 'turn.started', turnId: 7 }, ctx);
+    expect((unclaimed[0] as { turnId: number }).turnId).toBe(-1);
+    const owned = fold([bubble], { type: 'turn.started', turnId: 7 }, {
+      ...ctx,
+      dispatchOwner: { messageId: 'u1', origin: 'user' },
+    });
+    expect((owned[0] as { turnId: number }).turnId).toBe(7);
+    const otherOwner = fold([bubble], { type: 'turn.started', turnId: 7 }, {
+      ...ctx,
+      dispatchOwner: { messageId: 'someone-else', origin: 'user' },
+    });
+    expect((otherOwner[0] as { turnId: number }).turnId).toBe(-1);
+
     const echo = user('u2', 0, '远程');
-    expect((fold([echo], { type: 'turn.started', turnId: 9 }, ctx)[0] as { turnId: number }).turnId).toBe(9);
-    // 气泡后面已有内容 → 不误贴（引擎自发回合）
+    const ownedEcho = fold([echo], { type: 'turn.started', turnId: 9 }, {
+      ...ctx,
+      dispatchOwner: { messageId: 'u2', origin: 'user' },
+    });
+    expect((ownedEcho[0] as { turnId: number }).turnId).toBe(9);
     const tail = text('t1', 3, '已有回答');
     const same = fold([user('u3', -1, '旧'), tail], { type: 'turn.started', turnId: 5 }, ctx);
     expect((same[0] as { turnId: number }).turnId).toBe(-1);
-    // 末尾不是 user → 原样
     const keep = fold([tail], { type: 'turn.started', turnId: 5 }, ctx);
     expect(keep[0]).toBe(tail);
   });

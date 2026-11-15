@@ -78,7 +78,7 @@ import { ExportSheet } from '../components/ExportSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
 import { LiveScreenPill } from '../components/LiveScreenPill';
 import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
-import MobileRaceStatusPill, { useVisibleMobileRace } from '../components/RaceStatusPill';
+import MobileRaceStatusPill, { activeMobileRace } from '../components/RaceStatusPill';
 import WorkflowRailPill from '../components/WorkflowRailPill';
 import BackgroundRailPill, {
   BACKGROUND_RAIL_TERMINAL_GRACE_MS,
@@ -115,6 +115,7 @@ import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
 import { replaceSessionRoute, useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
 import { useDripText } from '../hooks/useDripText';
+import { useDispatchAbortedEffect } from '../store/dispatchAborted';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
 import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
@@ -503,8 +504,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const setRuntime = useRemoteStore((s) => s.setRuntime);
   const queue = useRemoteStore((s) => s.queues[sessionId]);
   const consumedQueuedList = useRemoteStore((s) => s.consumedQueued[sessionId]);
-  // 赛马行条可见性（含「手动隐藏」记忆）：隐藏后行条与空壳分割线一并退场。
-  const activeRace = useVisibleMobileRace(sessionId);
+  const activeRace = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
   const hasRace = activeRace != null;
   // 画面观测：能力投影（settings.screencast）决定入口显隐；acting 投影经 useLinger
   // 驻留驱动 Pill（瞬逝 acting 直挂会一闪而过来不及点）。
@@ -692,6 +692,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     pendingRef.current = pending;
   }, [pending]);
   const [previews, setPreviews] = useState<Record<string, string[]>>({});
+  const dispatchAborted = useRemoteStore((s) => s.dispatchAborted[sessionId]);
+  useDispatchAbortedEffect(dispatchAborted, setPending, setPreviews);
   /** 历史用户消息图片 data URL（session.getUserImages 拉取，按 messageId 缓存）。 */
   const [userImages, setUserImages] = useState<Record<string, string[]>>(() => getCachedUserImages(sessionId) ?? {});
   /** 输入框缩略图点击后的全屏预览索引（多图共用灯箱可左右滑动切换；index=null 即关闭）。 */

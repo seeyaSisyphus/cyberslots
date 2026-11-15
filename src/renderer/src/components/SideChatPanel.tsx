@@ -26,6 +26,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const ui = useChatStore((s) => s.ui[sessionId]);
+  const pending = useChatStore((s) => s.pendingMessages[sessionId]);
   const cancelling = useChatStore((s) => !!s.cancelling[sessionId]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   // 未发送草稿与图片附件按分支会话保留：初始化/卸载写回/图片预览恢复统一走
@@ -57,7 +58,10 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     restoreAttachmentPaths(undoDraft.attachments ?? []);
     textareaRef.current?.focus();
   }, [undoDraft, sessionId]);
-  const messages = ui?.messages ?? [];
+  const messages = useMemo(
+    () => [...(ui?.messages ?? []), ...(pending ?? [])],
+    [ui?.messages, pending],
+  );
   // 分支起始继承的历史仅作上下文（引擎侧仍完整可见），面板不重复渲染主对话——
   // 只显示分支内新产生的问答；forkSeedCount 为 fork 时的历史条数。
   const seed = meta?.forkSeedCount ?? 0;

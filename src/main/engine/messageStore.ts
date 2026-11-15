@@ -946,7 +946,14 @@ export class MessageStore {
         if (ops.length > 0) {
           replayedJournal = true;
           if (snapshotCorrupt) {
-            messages = applyOpsTolerant(messages, ops);
+            messages = applyOpsTolerant(messages, ops, (op) => {
+              log.warn('messageStore', 'snapshot lost journal anchor; salvaging complete message', {
+                sessionId,
+                messageId: op.id,
+                afterId: op.afterId,
+              });
+              return 'append';
+            });
           } else {
             // 快照完好 + 锚丢失 = 中间丢 op 的真损坏： strict 重放，抛错则保快照。
             try {

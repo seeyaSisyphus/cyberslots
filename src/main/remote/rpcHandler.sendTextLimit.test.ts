@@ -51,7 +51,7 @@ function metaOf(id: string): SessionMeta {
 /** 最小 RPC 替身：只保留发送链路真正碰到的面（可见性/忙碌判定/落账/投递）。 */
 function makeRpc() {
   const announceUser = vi.fn();
-  const prompt = vi.fn(async () => undefined);
+  const prompt = vi.fn(async () => ({ delivered: true }));
   const sessions = {
     list: vi.fn(() => [metaOf('s1')]),
     require: vi.fn(() => metaOf('s1')),
@@ -90,8 +90,8 @@ describe('发送类文本无产品级字数上限', () => {
     const text = 'x'.repeat(200_000);
     await rpc.handle('session.send', { sessionId: 's1', text, nonce: NONCE }, ctx);
     // 必须原样落账，一字不差
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
-    expect((sessions.announceUser.mock.calls[0]![1] as string).length).toBe(200_000);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+    expect((sessions.prompt.mock.calls[0] as unknown as [string, string])[1].length).toBe(200_000);
   });
 
   it('★ 远超旧上限的长文（100 万字符）同样放行', async () => {
@@ -100,7 +100,7 @@ describe('发送类文本无产品级字数上限', () => {
     // nonce 必须换：sendInFlight 按 deviceId|sessionId|nonce 去重（120s TTL），
     // 复用同一个 nonce 会命中上一用例的缓存而不再落账。
     await rpc.handle('session.send', { sessionId: 's1', text, nonce: 'n-ffffffffffff' }, ctx);
-    expect((sessions.announceUser.mock.calls[0]![1] as string).length).toBe(1_000_000);
+    expect((sessions.prompt.mock.calls[0] as unknown as [string, string])[1].length).toBe(1_000_000);
   });
 
   it('护栏 + 附件体积（按字节）严格低于 relay ⇄ host 的 32MiB 单帧硬闸', () => {

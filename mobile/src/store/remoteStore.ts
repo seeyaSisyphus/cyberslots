@@ -105,6 +105,7 @@ import { PERSIST_KEY, partializePersistedState, type PersistedState } from './re
 import type { DraftFileChip } from '@shared/fileChips';
 import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
+import { normalizeDispatchAborted, type DispatchAbortedNotice } from './dispatchAborted';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { MessageWindow } from '../pages/messageWindow';
 import { bumpRaceWindowEpoch, loadOlderRaceMessagesAction, loadRaceMessagesAction, type LoadOlderRaceOptions, type RaceOlderLoadResult } from './raceMessageWindow';
@@ -330,6 +331,7 @@ interface RemoteStore extends PersistedState {
    *  全局唯一性未证实，不赌。 */
   messageBodies: Record<string, RemoteMessageBody>;
   dispatching: Record<string, boolean>;
+  dispatchAborted: Record<string, DispatchAbortedNotice | undefined>;
   /** browser/computer 工具 acting 投影（session.toolActivity 推送）：LivePill 数据源。
    *  sessionId → 按源分类的最近活动；acting=false 事件落地即复位该源。 */
   toolActivity: Record<string, { browser?: RemoteToolActivity; computer?: RemoteToolActivity }>;
@@ -823,6 +825,7 @@ export const useRemoteStore = create<RemoteStore>()(
       raceDefaults: null,
       antigravityWarmupStatus: null,
       dispatching: {},
+      dispatchAborted: {},
       toolActivity: {},
       taskProgressByKey: {},
       streamBySession: {},
@@ -1732,6 +1735,11 @@ export const useRemoteStore = create<RemoteStore>()(
               if (cur && !cur.ended) s[summary.id] = { ...cur, ended: true };
               if (hadD || (cur && !cur.ended)) set({ dispatching: d, streamBySession: s });
             }
+            break;
+          }
+          case 'session.dispatchAborted': {
+            const sid = String(p.sessionId);
+            set({ dispatchAborted: { ...get().dispatchAborted, [sid]: normalizeDispatchAborted(p) } });
             break;
           }
           case 'session.dispatching': {

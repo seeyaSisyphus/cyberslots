@@ -63,6 +63,7 @@ import type { SkillService } from '../extension/skillService';
 import { getDeviceMonitor } from '../system/deviceMonitor';
 import { log } from '../log/logger';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
+import { projectSessionOrderingEvent } from './sessionOrderingProjection';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
 import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
@@ -1313,7 +1314,10 @@ export class RemoteService {
         }
         break;
       default:
-        break; // 明确丢弃（MVP）：text.delta/tool.upsert/plan.update 等
+        projectSessionOrderingEvent(meta, env, {
+          invalidate: (sessionId) => this.push('session.invalidate', { sessionId }),
+          dispatchAborted: (params) => this.push('session.dispatchAborted', params),
+        });
     }
   }
 

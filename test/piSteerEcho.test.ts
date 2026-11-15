@@ -3,8 +3,9 @@
  *
  * Pi 1.4.0 的 `steer` 不回声 per-message id，且官方在 user `message_start` **之前**
  * 就移出队列并发 `queue_update`（core/agent-session.ts）—— 文本匹配必然晚一拍。
- * 适配器不设 `steerConfirmable`，客户端必须走 SessionManager 的「受理即回显」分支：
- * steer 返回 true 后立刻发 `user.echo`，**不**登记待确认、不产生 60s 超时审计。
+ * 适配器不设 `steerConfirmable`，客户端走 SessionManager 的干净边界回显分支：
+ * steer 返回 true 后登记边界挂起，在工具终态与下段输出之间（无输出则在回合
+ * 页脚前）发 `user.echo`，**不**伪造确认、不产生 60s 超时审计或二次派发。
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -81,20 +82,20 @@ function metaOf(id: string): SessionMeta {
 interface SmInternals {
   sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
   forward: (sessionId: string, event: EngineEvent) => void;
+  onEngineEvent: (sessionId: string, event: EngineEvent) => void;
 }
 
 function internals(sm: SessionManager): SmInternals {
   return sm as unknown as SmInternals;
 }
 
-describe('SessionManager · Pi steer 降级（无 steerConfirmable → 受理即回显）', () => {
-  it('pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）', async () => {
+describe('SessionManager · Pi steer 降级（无 steerConfirmable → 干净边界回显）', () => {
+  it('pi 降级路径：工具终态后、下段输出前回显，不伪造确认也不重复派发', async () => {
     const sm = makeSM();
+    const adapter = { steer: vi.fn(async () => true), prompt: vi.fn(async () => undefined), dispose: async () => undefined };
     internals(sm).sessions.set('s-pi', {
       meta: metaOf('s-pi'),
-      // Pi 1.4.0 的 steer 不回声 per-message id（官方在 message_start 前移出队列），
-      // 适配器不设 steerConfirmable —— 客户端必须走「受理即回显」的诚实降级。
-      adapter: { steer: vi.fn(async () => true), dispose: async () => undefined },
+      adapter,
       adapterLastUsedAt: Date.now(),
       bgAlive: 0,
       bgPending: 0,
@@ -104,14 +105,21 @@ describe('SessionManager · Pi steer 降级（无 steerConfirmable → 受理即
       forwarded.push({ sessionId, event });
     };
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    internals(sm).onEngineEvent('s-pi', { type: 'turn.started', turnId: 1 });
+    internals(sm).onEngineEvent('s-pi', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
 
+    const echoes = () => forwarded.filter((entry) => entry.event.type === 'user.echo');
     await expect(sm.steer('s-pi', 'hi', undefined, 'm-pi')).resolves.toBe(true);
-    expect(forwarded).toEqual([
-      { sessionId: 's-pi', event: { type: 'user.echo', turnId: 0, text: 'hi', attachments: undefined, messageId: 'm-pi' } },
+    expect(echoes()).toHaveLength(0);
+    internals(sm).onEngineEvent('s-pi', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+    internals(sm).onEngineEvent('s-pi', { type: 'text.delta', turnId: 1, text: 'next' });
+    expect(echoes()).toEqual([
+      { sessionId: 's-pi', event: { type: 'user.echo', turnId: 1, text: 'hi', attachments: undefined, messageId: 'm-pi' } },
     ]);
-    // 不登记待确认：60s 后不得再补发、也不得产生 steer-unconfirmed 审计。
     await vi.advanceTimersByTimeAsync(60_100);
-    expect(forwarded).toHaveLength(1);
+    expect(echoes()).toHaveLength(1);
     expect(record).not.toHaveBeenCalled();
+    expect(adapter.steer).toHaveBeenCalledTimes(1);
+    expect(adapter.prompt).not.toHaveBeenCalled();
   });
 });

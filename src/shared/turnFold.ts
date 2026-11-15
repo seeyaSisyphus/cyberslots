@@ -315,9 +315,28 @@ export function foldFinishedTurns<T extends StreamMsg>(
   if (turnEnds.size === 0) return applyTailHold(items, messages, options.turnActive);
 
   const view = items as unknown as Array<StreamItemOf<AnyMsg>>;
-  const itemGenKey = (it: StreamItemOf<AnyMsg>): string => {
+  const baseGenKey = (it: StreamItemOf<AnyMsg>): string => {
     const head = itemHead(it);
     return `${head.turnId}#${genOf.get(head.id) ?? 0}`;
+  };
+  const userSegmentOf = new Map<string, number>();
+  const nextUserSegment = new Map<string, number>();
+  const nonUserBeforeFirstUser = new Set<string>();
+  const splitBaseKeys = new Set<string>();
+  for (const message of messages) {
+    const base = `${message.turnId}#${genOf.get(message.id) ?? 0}`;
+    if (message.kind === 'user') {
+      const segment = (nextUserSegment.get(base) ?? 0) + 1;
+      nextUserSegment.set(base, segment);
+      if (segment > 1 || nonUserBeforeFirstUser.has(base)) splitBaseKeys.add(base);
+    } else {
+      nonUserBeforeFirstUser.add(base);
+    }
+    userSegmentOf.set(message.id, nextUserSegment.get(base) ?? 0);
+  }
+  const itemGenKey = (it: StreamItemOf<AnyMsg>): string => {
+    const base = baseGenKey(it);
+    return splitBaseKeys.has(base) ? `${base}#u${userSegmentOf.get(itemHead(it).id) ?? 0}` : base;
   };
 
   // 各回合最后一个过程块的位置 — 之后的 text 是最终结论（pinned）。
@@ -345,7 +364,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
 
   const collapsed = (it: StreamItemOf<AnyMsg>, i: number): boolean => {
     const key = itemGenKey(it);
-    const end = turnEnds.get(key);
+    const end = turnEnds.get(baseGenKey(it));
     if (!end) return false; // 进行中回合一律走现状。
     // 用户主动停止的回合不折叠（保留现场）——整回合所有条目原样保留原位。
     // userStopped 是权威盖章：stopReason 在注入回合可能退化成 end_turn/background。
@@ -411,7 +430,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
     const key = itemGenKey(it);
     let w = workedByTurn.get(key);
     if (!w) {
-      const end = turnEnds.get(key)!;
+      const end = turnEnds.get(baseGenKey(it))!;
       // 历史数据缺 durationMs → 退回「首个过程块 → turn_end」时间跨度。
       const start = itemHead(it).createdAt ?? 0;
       const fallback = end.createdAt > start ? end.createdAt - start : undefined;

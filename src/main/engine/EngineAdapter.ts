@@ -151,7 +151,9 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
   steer?(text: string, attachments?: string[], messageId?: string): Promise<boolean>;
   /**
    * steer 返回 true 后引擎会异步 emit `steer.confirmed`（真正消费该输入时）。
-   * 无此能力的引擎（kimi KAP 等）由 SessionManager 在 steer 成功后立即回显。
+   * 无逐条确认回声的引擎由 SessionManager 在工具终态与下段新输出之间（无新输出则
+   * turn_end 前）回显；可确认引擎未消费项必须在 turn.ended 前以 steer.cancelled 结清。
+   * 任何引擎都不得在该 turn.ended 后投送新正文/思考/新工具帧；既有工具终态除外。
    */
   steerConfirmable?: boolean;
   /**

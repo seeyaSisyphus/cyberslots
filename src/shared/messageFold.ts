@@ -50,6 +50,8 @@ export interface FoldCtx {
   now?: () => number;
   /** 测试注入点：id 生成。 */
   uuid?: () => string;
+  /** 当前显式 prompt 的唯一认领者；自起/回放回合不得按消息位置猜测。 */
+  dispatchOwner?: { messageId: string; origin: string };
 }
 
 // ------------------------------------------------------------------ 计划文档
@@ -354,16 +356,15 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
   const uuid = ctx?.uuid ?? (() => crypto.randomUUID());
   switch (event.type) {
     case 'turn.started': {
-      // 回合号回填：乐观写入的 user 气泡（turnId=-1）与主进程 user.echo
-      // （turnId=0，远程直发 / cron / race）此刻才拿到真实回合号，TurnRail
-      // 等按 turnId 配对提问与回答的消费者依赖它。仅在该气泡仍是最后一条
-      // 消息时回填——之后已有事件落地说明它不属于本回合（如引擎自发的
-      // goal/compact 回合），不要误贴。
-      const last = messages[messages.length - 1];
-      if (last && last.kind === 'user' && (last.turnId === -1 || last.turnId === 0)) {
-        return [...messages.slice(0, -1), { ...last, turnId: event.turnId }];
-      }
-      return messages;
+      const owner = ctx?.dispatchOwner;
+      if (!owner) return messages;
+      const idx = messages.findIndex((m) => m.id === owner.messageId);
+      if (idx < 0) return messages;
+      const target = messages[idx]!;
+      if (target.kind !== 'user' || (target.turnId !== -1 && target.turnId !== 0)) return messages;
+      const next = messages.slice();
+      next[idx] = { ...target, turnId: event.turnId };
+      return next;
     }
 
     case 'user.echo': {
@@ -377,32 +378,38 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // 原位替换语义：后到者以最新文本/附件为准（回显通常先到、落库后到，
       // 两者内容一致；若不一致，后到者即用户可见的权威版本）。
       const existingIdx = messages.findIndex((m) => m.id === echoId);
-      const echo: UnifiedMessage = {
-        kind: 'user',
-        id: echoId,
-        turnId: event.turnId,
-        text: event.text,
-        attachments: event.attachments,
-        // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注。
-        sentAsGoal: event.sentAsGoal || undefined,
-        createdAt: now,
-      };
+      const prev = existingIdx >= 0 ? messages[existingIdx]! : undefined;
+      const echo: UnifiedMessage = prev?.kind === 'user'
+        ? {
+            ...prev,
+            turnId: event.turnId,
+            text: event.text,
+            attachments: event.attachments,
+            sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
+          }
+        : {
+            kind: 'user',
+            id: echoId,
+            turnId: event.turnId,
+            text: event.text,
+            attachments: event.attachments,
+            sentAsGoal: event.sentAsGoal || undefined,
+            createdAt: now,
+          };
+      if (
+        prev?.kind === 'user' &&
+        prev.turnId === echo.turnId &&
+        prev.text === echo.text &&
+        prev.sentAsGoal === echo.sentAsGoal
+      ) {
+        return messages;
+      }
       if (existingIdx >= 0) {
-        const prev = messages[existingIdx]!;
-        // 已是同一条（内容一致）→ 原样返回，避免无意义 ops（幂等零开销）。
-        if (
-          prev.kind === 'user' &&
-          prev.turnId === echo.turnId &&
-          prev.text === echo.text &&
-          prev.sentAsGoal === echo.sentAsGoal
-        ) {
-          return messages;
-        }
         const next = messages.slice();
         next[existingIdx] = echo;
         return next;
       }
-      return [...messages, echo];
+      return [...endStreaming(messages, now), echo];
     }
 
     case 'text.delta':

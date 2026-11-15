@@ -21,14 +21,14 @@
       "bytes": 112854
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1419,
-      "statements": 3362,
-      "bytes": 358186
+      "branches": 1371,
+      "statements": 3330,
+      "bytes": 358292
     },
     "mobile/src/store/remoteStore.ts": {
-      "branches": 407,
-      "statements": 1382,
-      "bytes": 152535
+      "branches": 404,
+      "statements": 1387,
+      "bytes": 153629
     },
     "src/main/browser/BrowserService.ts": {
       "branches": 644,
@@ -56,9 +56,9 @@
       "bytes": 104451
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1257,
-      "statements": 2363,
-      "bytes": 261380
+      "branches": 1262,
+      "statements": 2370,
+      "bytes": 261420
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1013,
@@ -7872,6 +7872,54 @@
         "bytes": 207091
       },
       "reason": "实测下降：branches 646→624, statements 1092→1076, bytes 221497→207091"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1419,
+        "statements": 3362,
+        "bytes": 358186
+      },
+      "to": {
+        "branches": 1371,
+        "statements": 3330,
+        "bytes": 358292
+      },
+      "reason": "中断/steer 时序栅栏、用户消息唯一落库点与双端 pending 隔离：回合栅栏下沉 turnOrdering；sessionSend 收回抢先 announceUser（用户消息统一由 promptInner 落库）；手机端 dispatchAborted 撤下未送达气泡"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 407,
+        "statements": 1382,
+        "bytes": 152535
+      },
+      "to": {
+        "branches": 404,
+        "statements": 1387,
+        "bytes": 153629
+      },
+      "reason": "中断/steer 时序栅栏、用户消息唯一落库点与双端 pending 隔离：回合栅栏下沉 turnOrdering；sessionSend 收回抢先 announceUser（用户消息统一由 promptInner 落库）；手机端 dispatchAborted 撤下未送达气泡"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1257,
+        "statements": 2363,
+        "bytes": 261380
+      },
+      "to": {
+        "branches": 1262,
+        "statements": 2370,
+        "bytes": 261420
+      },
+      "reason": "中断/steer 时序栅栏、用户消息唯一落库点与双端 pending 隔离：回合栅栏下沉 turnOrdering；sessionSend 收回抢先 announceUser（用户消息统一由 promptInner 落库）；手机端 dispatchAborted 撤下未送达气泡"
     }
   ],
   "policyHistory": []

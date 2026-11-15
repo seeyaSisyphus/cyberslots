@@ -2496,7 +2496,6 @@ export class RpcHandler {
     // 撤气泡回显输入框。与桌面渲染层同构：announce 后台投递、状态走事件推送。
     const messageId = randomUUID();
     this.autoTitleRemote(meta.id, text, fileRefPaths);
-    sessions.announceUser(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, messageId);
     // 思考深度所见即所得：与桌面 sendPromptTo 同解析口径。会话显式选档优先；
     // 未显选时 codex/kimi/claude/omp 下发 buildRuntimeView 解析出的默认档，
     // opencode/dsh 无默认声明则不下发、跟随引擎当前档。
@@ -2504,11 +2503,7 @@ export class RpcHandler {
     // sidechat 只读护栏（kimi/opencode）：投引擎文本前置只读指令，气泡仍显示原文
     // （对齐桌面 sendPromptTo 的 enginePrefix 语义；codex 分支由 plan 模式硬隔离）。
     const engineText = meta.sidechat && sidechatNeedsGuard(meta.engine) ? `${SIDECHAT_GUARD}\n\n${text}` : text;
-    // displayText 显式下发：announceUser 先落的是显示文本，若 prompt 落库仍用
-    // engineText，同 id 的原位替换会把护栏写进气泡（与桌面同一条双轨口径）。
-    // .catch 不再静默吞：投递期被中止/启动失败在手机端本不可见（气泡已由
-    // announceUser 落库，refetch 必命中），但必须留痕才能排查「消息在库里、
-    // 引擎没跑」这一类假成功（字段只含 id 与原因，无正文）。
+    // displayText 保持引擎下发文本与气泡文本双轨；投递中止由 session.dispatchAborted 收敛 pending。
     void sessions
       .prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user', { displayText: text })
       .then((delivery) => {

@@ -232,15 +232,38 @@ describe('appendText 增量 op', () => {
 });
 
 describe('applyOpsTolerant（渲染层视图口径：永不抛错）', () => {
-  it('put 锚丢失落到尾部；truncate/remove 锚丢失跳过；appendText 目标缺失跳过', () => {
+  it('put 缺锚不尾插，报告缺锚并等待强水合；其余容错规则不变', () => {
     const a = { kind: 'text', id: 'a', turnId: 1, text: 'a', streaming: false, createdAt: 1 } as UnifiedMessage;
     const b = { kind: 'text', id: 'b', turnId: 1, text: 'b', streaming: false, createdAt: 2 } as UnifiedMessage;
+    const missing: string[] = [];
     const out = applyOpsTolerant([a], [
       { op: 'put', id: 'b', afterId: 'ghost-anchor', msg: b },
       { op: 'truncate', afterId: 'ghost' },
       { op: 'remove', id: 'ghost' },
       { op: 'appendText', id: 'ghost', text: 'x' },
-    ]);
-    expect(out.map((m) => m.id)).toEqual(['a', 'b']);
+    ], (op) => {
+      if (op.op === 'put' && op.afterId) missing.push(op.afterId);
+    });
+    expect(out.map((m) => m.id)).toEqual(['a']);
+    expect(missing).toEqual(['ghost-anchor']);
+  });
+
+  it('同 id 原位替换不受缺锚影响，仍不移动既有 id 顺序', () => {
+    const a = { kind: 'text', id: 'a', turnId: 1, text: 'a', streaming: false, createdAt: 1 } as UnifiedMessage;
+    const next = { ...a, text: 'a2' };
+    const out = applyOpsTolerant([a], [{ op: 'put', id: 'a', afterId: 'missing', msg: next }]);
+    expect(out).toEqual([next]);
+  });
+
+  it('非空视图缺失 id 且 afterId=null 时不头插，报告缺锚并等待重水合', () => {
+    const a = { kind: 'text', id: 'a', turnId: 1, text: 'a', streaming: false, createdAt: 1 } as UnifiedMessage;
+    const b = { kind: 'user', id: 'b', turnId: 2, text: 'b', createdAt: 2 } as UnifiedMessage;
+    let reports = 0;
+    const out = applyOpsTolerant([a], [{ op: 'put', id: 'b', afterId: null, msg: b }], () => {
+      reports += 1;
+    });
+    expect(out).toEqual([a]);
+    expect(reports).toBe(1);
+    expect(applyOpsTolerant([], [{ op: 'put', id: 'b', afterId: null, msg: b }])).toEqual([b]);
   });
 });

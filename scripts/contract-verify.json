@@ -1807,6 +1807,25 @@
         "src/shared/antigravity.ts"
       ]
     },
+    "568": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.messageStore.test.ts",
+        "src/main/engine/SessionManager.steerEcho.test.ts",
+        "src/shared/messageFold.test.ts",
+        "src/shared/messageOps.test.ts",
+        "src/renderer/src/store/chatStore.dispatchAborted.test.ts",
+        "test/piSteerEcho.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/turnOrdering.ts",
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/session/steerEchoTracker.ts",
+        "src/renderer/src/store/pendingMessages.ts",
+        "src/shared/messageFold.ts",
+        "src/shared/messageOps.ts"
+      ]
+    },
     "567": {
       "kind": "visual",
       "verify": [

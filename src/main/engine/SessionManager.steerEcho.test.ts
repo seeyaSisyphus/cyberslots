@@ -1,13 +1,12 @@
 /**
  * SteerEchoTracker 接线回归（Phase 1 抽取新增）。
  *
- * 既有 SessionManager.displayText.test.ts 只覆盖 kimi（无 steerConfirmable）的
- * 立即回显、SessionManager.messageStore.test.ts 只手工 fire user.echo 的折叠落库、
- * ClaudeAdapter.steer.test.ts 只覆盖适配器侧时间线 —— 三者都不经过
- * `track → steer.confirmed → flush(confirmed=true)` 与 60s 超时兜底的生产路径。
- * 本文件钉住这两条路径，以及 close / 会话已删两条清理路径确实走 SteerEchoTracker：
+ * SessionManager.messageStore.test.ts 只手工 fire user.echo 的折叠落库、
+ * ClaudeAdapter.steer.test.ts 只覆盖适配器侧时间线 —— 二者都不经过
+ * `track → steer.confirmed → flush` 与超时审计、回合末取消的生产路径。
+ * 本文件钉住这些路径，以及 close / 会话已删两条清理路径确实走 SteerEchoTracker：
  *  - steer.confirmed：恰好一条 user.echo，compatAudit.record 零调用；
- *  - 60s 超时：一条 user.echo + 恰好一次 steer-unconfirmed 审计；
+ *  - 60s 超时：只写一次 steer-unconfirmed 审计；turn.ended 前取消未确认项；
  *  - close：清定时器后推进时钟不回显不审计；
  *  - 会话已删：到点只清登记，不回显不审计。
  */
@@ -86,6 +85,7 @@ interface SmInternals {
   sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
   onEngineEvent: (sessionId: string, event: EngineEvent) => void;
   forward: (sessionId: string, event: EngineEvent) => void;
+  steerEcho: { hasPending(sessionId: string): boolean };
 }
 
 function internals(sm: SessionManager): SmInternals {
@@ -136,24 +136,26 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
-  it('60s 超时：一条 user.echo + 恰好一次 steer-unconfirmed 审计', async () => {
+  it('60s 超时：只审计未确认，不写假 user.echo；turn.ended 前先清账', async () => {
     const sm = makeSM();
     injectConfirmableSession(sm, 's1');
     const forwarded = captureForward(sm);
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
 
     await expect(sm.steer('s1', 'hi', undefined, 'm1')).resolves.toBe(true);
-    expect(forwarded).toHaveLength(0);
-
     await vi.advanceTimersByTimeAsync(60_100);
-
-    expect(forwarded).toHaveLength(1);
-    expect(forwarded[0]).toMatchObject({
-      sessionId: 's1',
-      event: { type: 'user.echo', turnId: 0, text: 'hi', messageId: 'm1' },
-    });
+    expect(forwarded).toHaveLength(0);
     expect(record).toHaveBeenCalledTimes(1);
     expect(record).toHaveBeenCalledWith('claude', 'steer-unconfirmed', 'steer', expect.stringContaining('60s'));
+    expect(internals(sm).steerEcho.hasPending('s1')).toBe(true);
+
+    internals(sm).onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+    expect(forwarded.map((x) => x.event)).toEqual([
+      { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' },
+      expect.objectContaining({ type: 'turn.ended', turnId: 1 }),
+    ]);
+    expect(forwarded.some((x) => x.event.type === 'user.echo')).toBe(false);
+    expect(internals(sm).steerEcho.hasPending('s1')).toBe(false);
   });
 
   it('steer.cancelled：清待回显登记，60s 后不再补 user.echo 或误报已送达', async () => {
@@ -171,15 +173,13 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     await vi.advanceTimersByTimeAsync(60_100);
     expect(forwarded).toHaveLength(1);
     expect(record).not.toHaveBeenCalled();
-    expect((sm as unknown as { steerEcho: { hasPending(id: string): boolean } }).steerEcho.hasPending('s1')).toBe(false);
+    expect(internals(sm).steerEcho.hasPending('s1')).toBe(false);
   });
 
-  it('pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）', async () => {
+  it('pi 降级路径：受理后登记边界挂起，不立即回显也不伪造确认', async () => {
     const sm = makeSM();
     internals(sm).sessions.set('s-pi', {
       meta: metaOf('s-pi', 'pi'),
-      // Pi 1.4.0 的 steer 不回声 per-message id（官方在 message_start 前移出队列），
-      // 适配器不设 steerConfirmable —— 客户端必须走「受理即回显」的诚实降级。
       adapter: { steer: vi.fn(async () => true), dispose: async () => undefined },
       adapterLastUsedAt: Date.now(),
       bgAlive: 0,
@@ -189,12 +189,9 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
 
     await expect(sm.steer('s-pi', 'hi', undefined, 'm-pi')).resolves.toBe(true);
-    expect(forwarded).toEqual([
-      { sessionId: 's-pi', event: { type: 'user.echo', turnId: 0, text: 'hi', attachments: undefined, messageId: 'm-pi' } },
-    ]);
-    // 不登记待确认：60s 后不得再补发、也不得产生 steer-unconfirmed 审计。
+    expect(forwarded).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(60_100);
-    expect(forwarded).toHaveLength(1);
+    expect(forwarded).toHaveLength(0);
     expect(record).not.toHaveBeenCalled();
   });
 
@@ -224,6 +221,6 @@ describe('SessionManager SteerEchoTracker 接线', () => {
 
     expect(forwarded).toHaveLength(0);
     expect(record).not.toHaveBeenCalled();
-    expect((sm as unknown as { steerEcho: { hasPending(id: string): boolean } }).steerEcho.hasPending('s1')).toBe(false);
+    expect(internals(sm).steerEcho.hasPending('s1')).toBe(false);
   });
 });

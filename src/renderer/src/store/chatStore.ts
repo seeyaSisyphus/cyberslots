@@ -87,6 +87,15 @@ import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelC
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
+import {
+  applySessionDispatchAborted,
+  appendPendingMessage,
+  confirmPendingMessages,
+  removePendingMessage as removePendingMessageFromState,
+  scheduleMissingAnchorHydration,
+} from './pendingMessages';
+
+export { applySessionDispatchAborted } from './pendingMessages';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { loadPiCatalogAction } from './piCatalogLoader';
@@ -186,6 +195,8 @@ export interface SettingEffectNotice {
 export interface ChatState {
   sessions: SessionMeta[];
   ui: Record<string, SessionUiState>;
+  /** 尚未被主进程落库确认的本地尾部用户消息；不参与权威消息锚点。 */
+  pendingMessages: Record<string, UnifiedMessage[]>;
   activeSessionId: string | null;
   creating: boolean;
   /** 正在创建的会话引擎 — 落地页据此显示「正在启动 X」。creating 是全局标记，
@@ -1215,54 +1226,6 @@ export function applySessionMessagesTruncated(
   }));
 }
 
-/**
- * 投递期中止（`session.dispatchAborted`）的视图收敛：撤下那条**从未送达引擎**
- * 的乐观气泡，并把内容回填输入框（用户不丢字）。
- *
- * 为什么必须由主进程驱动：落库点在 `await runtime`（引擎冷启，实测可达 8s+）
- * **之后**，投递期被中止时 `appendUser()` 从未执行，而 `prompt()` 的取消分支
- * 此前静默 resolve —— 渲染层收不到任何失败信号，`sending` 又在 finally 里被清掉，
- * 气泡就此永驻成幽灵（用户点它的回退入口即报「未找到该提问」，库里根本没这条）。
- *
- * 与 `applySessionMessagesTruncated` 的区别：那条是「截断锚点及其之后全移除」，
- * 本条只移除**指定 id 这一条**（用户可能已经在它之后发了别的消息）。
- *
- * 回填走 `composerDrafts`（nonce 驱动、Composer 消费即清）——与回退成功后的
- * 回填同一条链路，图片附件/选区魔法贴的原位还原能力一并复用。
- * 找不到该 id（未水合视图 / 已被别的路径移除）时仍回填文本：用户输入不能丢。
- * 导出供测试直喂（与 applySessionMessagesTruncated 同口径）。
- */
-export function applySessionDispatchAborted(
-  set: SetFn,
-  get: GetFn,
-  payload: { sessionId: string; messageId?: string; origin: PromptOrigin },
-): void {
-  const { sessionId, messageId } = payload;
-  // 用户来源才回填：cron/赛马等自动来源没有渲染层输入框草稿语义，回填会污染
-  // 用户正在编辑的内容（它们的气泡由 announceUser 先落库，本就不产生幽灵）。
-  if (payload.origin !== 'user') return;
-  const ui = get().ui[sessionId];
-  if (!ui) return;
-  const target = messageId ? ui.messages.find((m) => m.kind === 'user' && m.id === messageId) : undefined;
-  if (messageId) {
-    mutateUi(set, sessionId, (u) => ({ ...u, messages: u.messages.filter((m) => m.id !== messageId) }));
-  }
-  if (!target || target.kind !== 'user') return;
-  // 队列来源的空闲引导在投递前被中止时，原队列项仍保留；再回填输入框会造成
-  // 同文双份，用户发输入框后队列又自动补发一次。此时只撤乐观气泡，保留队列真源。
-  if ((get().queues[sessionId] ?? []).some((q) => q.text === target.text && !q.steering)) return;
-  set((s) => ({
-    composerDrafts: {
-      ...s.composerDrafts,
-      [sessionId]: {
-        text: target.text,
-        attachments: target.attachments,
-        selections: target.selections,
-        nonce: Date.now(),
-      },
-    },
-  }));
-}
 
 /**
  * 主进程已就地改写赛马结果卡（人工放行的交付态翻案）→ 同步内存视图：
@@ -1545,6 +1508,7 @@ function buildExternalAnnotationMessage(payload: WebExternalAnnotationPayload, z
 export const useChatStore = create<ChatState>((set, get) => ({
   sessions: [],
   ui: {},
+  pendingMessages: {},
   activeSessionId: null,
   creating: false,
   creatingEngine: null,
@@ -2464,7 +2428,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const commit = (list: UnifiedMessage[]): number => {
         const live = get().ui[id]?.messages ?? [];
         const { messages: merged, dropped } = mergeHydratedMessages(list, live);
+        const persistedIds = new Set(list.map((m) => m.id));
         set((s) => ({
+          ...confirmPendingMessages(s, id, persistedIds),
           ui: {
             ...s.ui,
             [id]: {
@@ -3612,7 +3578,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       createdAt: Date.now(),
     };
     // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
-    mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
+    set((s) => appendPendingMessage(s, sessionId, userMsg));
     // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
     stampTurnStart(set, get, sessionId);
     // 在途标记：引擎启动中也允许发送（主进程 prompt 会等启动完再投递），
@@ -3681,7 +3647,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 弹信任框，确认信任后整体重发本条（避免重复消息）。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           const m = get().sessions.find((x) => x.id === sessionId);
-          mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
+          removePendingMessage(set, sessionId, userMsg.id);
           // dispatch ack 的调用方必须知道「尚未投递」；steerQueued 会把恢复动作
           // 接回自身，避免这里吞掉信任等待并误删队列项。
           if (ack === 'dispatch') throw err;
@@ -3697,7 +3663,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 主进程安全门复验拦截（转写/启动期间会话变忙）：撤回乐观气泡，
         // 转入同一 FIFO 队列，等空闲后自动补发 —— 自动消息不丢也不硬闯。
         if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED) && origin === 'auto') {
-          mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
+          removePendingMessage(set, sessionId, userMsg.id);
           get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto' });
           return;
         }
@@ -4681,6 +4647,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       turnRetry: Object.fromEntries(Object.entries(s.turnRetry).filter(([k]) => k !== id)),
       undoing: Object.fromEntries(Object.entries(s.undoing).filter(([k]) => k !== id)),
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
+      pendingMessages: Object.fromEntries(Object.entries(s.pendingMessages ?? {}).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
       dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
       dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
@@ -4931,6 +4898,10 @@ export function selectSubagentRows(s: ChatState, sessionId: string): SubagentRow
   return roles.map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
 }
 
+function removePendingMessage(set: SetFn, sessionId: string, messageId: string): void {
+  set((s) => removePendingMessageFromState(s, sessionId, messageId));
+}
+
 function mutateUi(set: SetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState): void {
   set((s) => ({ ui: { ...s.ui, [sessionId]: fn(s.ui[sessionId] ?? emptyUi()) } }));
 }
@@ -5136,7 +5107,15 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
   // 消息视图只应用主进程折叠产出的 ops（渲染层不再折叠/落盘）。tolerant 口径：
   // 视图可能混有主进程不知道的乐观气泡，锚点缺失属常态，残余分叉由 turn.ended
   // 的 digest 对账或下次水合收敛。
-  if (ops?.length) mutateUi(set, sessionId, (ui) => ({ ...ui, messages: applyOpsTolerant(ui.messages, ops) }));
+  if (event.type === 'user.echo' && event.messageId) removePendingMessage(set, sessionId, event.messageId);
+  if (ops?.length) {
+    mutateUi(set, sessionId, (ui) => ({
+      ...ui,
+      messages: applyOpsTolerant(ui.messages, ops, (op) => {
+        scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
+      }),
+    }));
+  }
   // 新回合起跑 = 用户停止闩锁的解除点（「排队消息下次回合后再续发」）。
   if (event.type === 'turn.started') userStopLatch.delete(sessionId);
   // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
