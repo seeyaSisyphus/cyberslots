@@ -492,4 +492,34 @@ describe('注册面（脚本物化 / ACP / claude / codex）', () => {
     // 原子写：tmp 文件必须已被 rename 吃掉，不在目录里残留。
     expect(readdirSync(dir).filter((n) => n.includes('.tmp-'))).toEqual([]);
   });
+
+  it('扩展 scope（如 xagent.call）与 callId 按需透传', async () => {
+    const receivedMeta: Array<string | undefined> = [];
+    const loop = makeLoop({
+      scope: 'xagent.call',
+      serverName: 'cyberslots-agents',
+      onCall: async (_sid, _name, _args, meta) => {
+        receivedMeta.push(meta?.callId);
+        return { content: [{ type: 'text', text: meta?.callId ?? 'none' }] };
+      },
+    });
+    await loop.ensure();
+    const token = tokenOf(loop);
+
+    const resExplicit = await call(loop.port, {
+      token,
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ sessionId: 's1', callId: 'cid-123', name: 'delegate', args: {} }),
+    });
+    expect(resExplicit.status).toBe(200);
+    expect(receivedMeta[0]).toBe('cid-123');
+
+    const resOmitted = await call(loop.port, {
+      token,
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ sessionId: 's1', name: 'delegate', args: {} }),
+    });
+    expect(resOmitted.status).toBe(200);
+    expect(receivedMeta[1]).toBeUndefined();
+  });
 });

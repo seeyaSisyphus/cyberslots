@@ -1,4 +1,4 @@
-本章 325 个功能模块（编号至 4.352）已按模块拆分为独立文件：
+本章 326 个功能模块（编号至 4.353）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -336,3 +336,4 @@
 | 4.350 移动端重启中断任务一键恢复（首页聚合恢复卡（会话 + 定时批量运行 + 批量恢复）· 会话卡标题行就地继续 · 会话详情输入框上方恢复行条 · 赛马条原地续跑 · 已读与 `interrupted` 解耦 · `session.resumeInterrupted` 单一提示词真源，契约 561） | [04-350-mobile-restart-interrupted-resume.md](04-350-mobile-restart-interrupted-resume.md) |
 | 4.351 Antigravity (agy) 周限额预热（7d 起表）—— 账号 × 限额桶双端配置 · 5 分钟巡检 + 到期唤醒 · 一次性只读 ACP 执行器 · 台账原子落盘防同周期重复 · 结果收进弹窗（账号邮箱与限额桶严格分行） | [04-351-antigravity-weekly-quota-warmup.md](04-351-antigravity-weekly-quota-warmup.md) |
 | 4.352 Antigravity 账号舰队（动态无限槽位 · 通道权限跳号 · 短期缓存与并发刷新提速切号 · 双端增删槽位与滚动容器） | [04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-352-antigravity-account-fleet-and-channel-aware-failover.md) |
+| 4.353 跨引擎子代理 `cyberslots-agents` MCP（一个对话里的 agent 可派单给另一引擎 · 五工具一套统一实现 · 深度硬上限 1 与权限只收不放 · 审批转发复合 ID · Auto-Return 三档合并回传 · 宿主 `owner:'host'` 后台任务与排序冒泡 · 边界门禁 + 诊断 skill，契约 570） | [04-353-cross-engine-subagent-mcp.md](04-353-cross-engine-subagent-mcp.md) |

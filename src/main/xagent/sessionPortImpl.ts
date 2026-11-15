@@ -1,0 +1,171 @@
+/**
+ * sessionPortImpl — 将 Electron 主进程服务（SessionManager / SettingsStore / Catalog / Pricing）
+ * 适配为 XAgent 领域层窄端口（无 Electron UI 依赖，零引擎硬编码）。
+ */
+
+import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
+import type { XAgentEngineSnapshot } from '@shared/xagentResolve';
+import type { EngineEvent, EngineId, SessionMeta, SessionStatus, UsageInfo } from '@shared/types';
+import type { SettingsStore } from '../config/settings';
+import type { DshCatalogService } from '../engine/dsh/DshCatalog';
+import { getEngineSettingsCatalog, listAvailableEngines, type WarmAntigravityFn } from '../engine/engineCatalogFacade';
+import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
+import type { SessionManager } from '../engine/SessionManager';
+import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
+import type { XAgentCatalogPort, XAgentCreateDerivedRequest, XAgentSessionPort, XAgentSettingsPort } from './ports';
+
+export function createXAgentSessionPort(
+  sessions: SessionManager,
+  settings: SettingsStore,
+  normalizeModelName: (raw: string) => string,
+  settleWindowFn: (engine: EngineId) => number,
+): XAgentSessionPort {
+  return {
+    metaOf(sessionId: string): SessionMeta | undefined {
+      return sessions.metaOf(sessionId);
+    },
+    hasSession(sessionId: string): boolean {
+      return !!sessions.metaOf(sessionId);
+    },
+    statusOf(sessionId: string): SessionStatus | undefined {
+      return sessions.metaOf(sessionId)?.status;
+    },
+    createDerivedSession(req: XAgentCreateDerivedRequest): Promise<SessionMeta> {
+      return sessions.create({
+        engine: req.engine,
+        cwd: req.cwd,
+        workspaceId: req.workspaceId,
+        modelId: req.modelId,
+        effort: req.effort,
+        agentPreset: req.agentPreset,
+        permissionMode: req.permissionMode,
+        planMode: req.planMode,
+        worktree: req.worktree ? { mode: 'new' } : undefined,
+        title: req.title,
+        parentSessionId: req.parentSessionId,
+        derivedKind: req.derivedKind,
+      });
+    },
+    prompt(
+      sessionId: string,
+      text: string,
+      attachments?: string[],
+      effort?: string,
+      origin: 'auto' | 'user' = 'auto',
+    ) {
+      return sessions.prompt(sessionId, text, attachments, effort, undefined, origin);
+    },
+    steer(sessionId: string, text: string, attachments?: string[]): Promise<boolean> {
+      return sessions.steer(sessionId, text, attachments);
+    },
+    async cancel(sessionId: string): Promise<void> {
+      await sessions.cancel(sessionId);
+    },
+    async closeAndDeleteDerived(sessionId: string): Promise<void> {
+      await sessions.close(sessionId);
+      await sessions.delete(sessionId, { worktreeForce: true });
+    },
+    subscribe(sessionId: string, listener: (event: EngineEvent) => void): () => void {
+      return sessions.subscribe(sessionId, listener);
+    },
+    transcript(sessionId: string): string {
+      return sessions.transcript(sessionId);
+    },
+    automatedPromptBlockingStatus(sessionId: string): string | null {
+      return sessions.automatedPromptBlockingStatus(sessionId);
+    },
+    pendingAccountRecovery(sessionId: string) {
+      return sessions.pendingAccountRecovery(sessionId);
+    },
+    answerPermission(sessionId: string, requestId: string, optionId?: string | string[], note?: string): void {
+      sessions.answerPermission(sessionId, requestId, optionId, note);
+    },
+    injectHostEvent(sessionId: string, event: EngineEvent): boolean {
+      return sessions.injectHostEvent(sessionId, event);
+    },
+    announceUser(sessionId: string, text: string): void {
+      sessions.announceUser(sessionId, text);
+    },
+    linkChanges(parentSessionId: string, childSessionId: string): void {
+      sessions.linkChanges(parentSessionId, childSessionId);
+    },
+    absorbChanges(parentSessionId: string, childSessionId: string): void {
+      sessions.absorbChanges(parentSessionId, childSessionId);
+    },
+    estimateCostUsd(
+      sessionId: string,
+      usage: UsageInfo,
+      contextUsed?: number,
+      resolvedModel?: string,
+    ): number | undefined {
+      const meta = sessions.metaOf(sessionId);
+      const raw = (resolvedModel?.trim() || meta?.modelId || '').trim();
+      if (!raw) return undefined;
+      const table = pricingTable();
+      const entry =
+        findPricingWithGatewayFallback(raw, table) ??
+        findPricingWithGatewayFallback(normalizeModelName(raw), table);
+      if (!entry) return undefined;
+      const input = usage.inputTokens ?? 0;
+      const output = usage.outputTokens ?? 0;
+      const cached = usage.cachedInputTokens ?? 0;
+      return estimateRowCostUsd(entry, Date.now(), input, output, cached, settings.get().cnyRate, contextUsed);
+    },
+    settleWindowMs(engine: EngineId): number {
+      return settleWindowFn(engine);
+    },
+  };
+}
+
+export function createXAgentCatalogPort(
+  settings: SettingsStore,
+  extras?: {
+    opencodeHost?: OpencodeServerHost;
+    dshCatalog?: DshCatalogService;
+    warmAntigravity?: WarmAntigravityFn;
+    onOcProviderNames?: (names: Record<string, string>) => void;
+  },
+): XAgentCatalogPort {
+  return {
+    async getCatalog(): Promise<readonly XAgentEngineSnapshot[]> {
+      const [availList, modelCatalog] = await Promise.all([
+        listAvailableEngines(false, settings),
+        getEngineSettingsCatalog({
+          settings,
+          opencodeHost: extras?.opencodeHost,
+          dshCatalog: extras?.dshCatalog,
+          warmAntigravity: extras?.warmAntigravity,
+          onOcProviderNames: extras?.onOcProviderNames,
+        }).catch(() => undefined),
+      ]);
+      const defs = settings.get().engineDefaults;
+      return availList.map((item) => {
+        const seg = modelCatalog?.[item.id];
+        const models = seg?.models?.map((m) => ({
+          id: m.value,
+          label: m.label,
+          efforts: m.efforts,
+        }));
+        return {
+          id: item.id,
+          available: item.available,
+          defaultModelId: defs?.[item.id]?.modelId ?? models?.[0]?.id,
+          models,
+        };
+      });
+    },
+  };
+}
+
+export function createXAgentSettingsPort(settings: SettingsStore): XAgentSettingsPort {
+  return {
+    getSettings() {
+      const s = settings.get();
+      return {
+        xagent: s.xagent ?? DEFAULT_XAGENT_SETTINGS,
+        engineDefaults: s.engineDefaults,
+        claudeMcpConfig: s.claudeMcpConfig,
+      };
+    },
+  };
+}

@@ -35,6 +35,7 @@ export const SKILL_TARGET_IDS: SkillTargetId[] = ['codex', 'kimi', 'claude', 'op
 export const BUILTIN_MCP_SERVER_NAMES = {
   browser: 'cyberslots-browser',
   computer: 'cyberslots-computer',
+  agents: 'cyberslots-agents',
 } as const;
 
 /** MCP server 名字符集：TOML bare key 子集（codex `-c mcp_servers.<name>.*` 直接拼键）。 */
@@ -212,7 +213,7 @@ export function sanitizeMcpServerEntries(raw: unknown): SanitizeResult<McpServer
     // 含已退役的 'vision' 伪值（视觉子系统已移除）—— 旧文件里若残留也一律丢弃。
     if (
       isRecord(item) &&
-      (item.builtin === 'browser' || item.builtin === 'computer' || item.builtin === 'vision')
+      (item.builtin === 'browser' || item.builtin === 'computer' || item.builtin === 'vision' || item.builtin === 'agents')
     ) {
       dropped++;
       continue;

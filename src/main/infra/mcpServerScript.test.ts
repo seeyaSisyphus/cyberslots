@@ -387,9 +387,16 @@ describe('MCP server 脚本（stdio → HTTP 转发）', () => {
         expect(lastCall.name).toBe('take_screenshot');
         expect((lastCall.args as { uid?: number } | undefined)?.uid).toBe(7);
         expect(lastCall.args).toEqual({ uid: 7, nested: { ok: true } });
+        expect(typeof (lastCall as { callId?: unknown }).callId).toBe('string');
       } finally {
         proc.kill();
       }
     }, 60_000);
+
+    it('支持按域配置 callTimeoutMs（缺省保持 MCP_SCRIPT_TIMEOUT_MS）', () => {
+      const custom = buildMcpServerScript({ ...MCP_SERVER_CONFIGS.browser, name: 'cyberslots-agents', callTimeoutMs: 45_000 });
+      expect(custom).toContain('AbortSignal.timeout(45000)');
+      expect(custom).not.toContain(`AbortSignal.timeout(${MCP_SCRIPT_TIMEOUT_MS})`);
+    });
   });
 });
