@@ -136,6 +136,17 @@ interface Live {
   closedByUser?: boolean;
 }
 
+/**
+ * 会话级后台台账的最小替身。`hasHostTasks` 是「宿主（main 进程）自持任务」的探针：
+ * 引擎换代时台账只在没有宿主任务时才被拆掉（有则保留，否则宿主任务会随引擎消失），
+ * 所以每个替身都必须如实给位，缺了会在 `resetEngineBgTasks` 里直接抛 TypeError。
+ */
+interface BgTasksFake {
+  reset: () => void;
+  dispose: () => void;
+  hasHostTasks: () => boolean;
+}
+
 interface Internals {
   sessions: Map<string, Live>;
   turnInvariants: {
@@ -170,7 +181,7 @@ interface Internals {
   turnClock: { forgetSession: (id: string) => void };
   usageCheckpointLedger: { append: (...a: unknown[]) => unknown; flush?: () => Promise<void> };
   messageStore: { evict: (id: string) => Promise<void>; fold: (...a: unknown[]) => unknown };
-  bgTasksFor: (id: string) => { reset: () => void; dispose: () => void; upsert: (task: unknown) => void } | undefined;
+  bgTasksFor: (id: string) => (BgTasksFake & { upsert: (task: unknown) => void }) | undefined;
   persistMetasTimer: ReturnType<typeof setTimeout> | null;
   metaWriteChain: Promise<void>;
 }
@@ -542,7 +553,10 @@ describe('adapterEpoch：销毁/换代的旧代事件闸门', () => {
     const dispose = vi.fn(async () => sink(cancelled(1)));
     const resetBg = vi.fn();
     const disposeBg = vi.fn();
-    (live as unknown as { bgTasks: { reset: () => void; dispose: () => void } }).bgTasks = { reset: resetBg, dispose: disposeBg };
+    // `hasHostTasks`：resetEngineBgTasks 只在「无宿主任务残留」时拆台账（宿主任务由
+    // 主进程持有，引擎换代不得清掉）。本用例无宿主任务 → 必须走 dispose 分支。
+    const bgFake: BgTasksFake = { reset: resetBg, dispose: disposeBg, hasHostTasks: () => false };
+    (live as unknown as { bgTasks: { reset: () => void; dispose: () => void } }).bgTasks = bgFake;
     live.adapter = {
       dispose,
       takeBackgroundUsage: () => ({ inputTokens: 4, outputTokens: 2, apiCalls: 1 }),
@@ -573,7 +587,8 @@ describe('adapterEpoch：销毁/换代的旧代事件闸门', () => {
     const sink = sinkFor(sm, 's10', epoch0);
     const resetBg = vi.fn();
     const disposeBg = vi.fn();
-    (live as unknown as { bgTasks: { reset: () => void; dispose: () => void } }).bgTasks = { reset: resetBg, dispose: disposeBg };
+    const bgFake: BgTasksFake = { reset: resetBg, dispose: disposeBg, hasHostTasks: () => false };
+    (live as unknown as { bgTasks: { reset: () => void; dispose: () => void } }).bgTasks = bgFake;
     live.adapter = {
       dispose: vi.fn(async () => sink(cancelled(1))),
       takeBackgroundUsage: () => ({ inputTokens: 7, outputTokens: 3, apiCalls: 2 }),
@@ -1085,10 +1100,8 @@ describe('W5：销毁信号 / 退出闸门 / detach 世代 / 重试与台账', (
     } as unknown as EngineAdapter;
     const bgReset = vi.fn();
     const bgDispose = vi.fn();
-    (live as unknown as { bgTasks?: { reset: () => void; dispose: () => void } }).bgTasks = {
-      reset: bgReset,
-      dispose: bgDispose,
-    };
+    const bgFake: BgTasksFake = { reset: bgReset, dispose: bgDispose, hasHostTasks: () => false };
+    (live as unknown as { bgTasks?: { reset: () => void; dispose: () => void } }).bgTasks = bgFake;
     const forward = spyForward(sm);
     const checkpoint = vi.spyOn(internals(sm).usageCheckpointLedger, 'append');
     internals(sm).buildAdapter = vi.fn(async (_meta: SessionMeta, _resume?: string, _facts?: unknown, epoch?: number) => ({
