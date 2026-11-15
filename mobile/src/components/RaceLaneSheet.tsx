@@ -17,7 +17,7 @@
  *    steer 通道即时注入当前回合，**仅引擎确认后回执成功**，不可注入如实报错
  *    并保留草稿（不做「排队到下一条」假成功：执行/审计常常没有下一条 prompt）。
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CircleAlert, GitFork, ImagePlus, MessageCircle, Paperclip, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
@@ -36,7 +36,8 @@ import { tuneableRolesForStage } from '@shared/race';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
-import { StreamPane } from './StreamPane';
+import { StreamPane, type StreamPanePrependHandle } from './StreamPane';
+import { hasOlderMessages } from '../pages/messageWindow';
 import { SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { client, type DraftDocument, type LocalImage } from '../store/remoteStore';
@@ -87,7 +88,9 @@ export default function RaceLaneSheet({
   const retryRacer = useRemoteStore((s) => s.retryRacer);
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const raceMessages = useRemoteStore((s) => s.raceMessages);
+  const raceMessageWindows = useRemoteStore((s) => s.raceMessageWindows);
   const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
+  const loadOlderRaceMessages = useRemoteStore((s) => s.loadOlderRaceMessages);
   const loadRaceMessageBody = useRemoteStore((s) => s.loadRaceMessageBody);
   const approvals = useRemoteStore((s) => s.approvals);
 
@@ -96,7 +99,10 @@ export default function RaceLaneSheet({
   if (role) lastRoleRef.current = role;
   const shownRole = role ?? lastRoleRef.current;
   const laneKey = shownRole ? `${raceId}:${shownRole}` : '';
-  const messages = shownRole ? raceMessages[laneKey] ?? EMPTY_MESSAGES : EMPTY_MESSAGES;
+  const rawMessages = shownRole ? raceMessages[laneKey] : undefined;
+  const msgWindow = shownRole ? raceMessageWindows[laneKey] : undefined;
+  const winValid = !!msgWindow && (!rawMessages || msgWindow.items === rawMessages);
+  const messages = rawMessages ?? msgWindow?.items ?? EMPTY_MESSAGES;
   const handover = shownRole ? race?.roleViews[shownRole]?.contextHandover : undefined;
 
   const [fetch, setFetch] = useState<{ key: string; state: 'loading' | 'ready' | 'failed' }>({ key: '', state: 'loading' });
@@ -137,6 +143,60 @@ export default function RaceLaneSheet({
   // 缓存可能是上次打开（选手还在跑）时的快照，会把已收笔的回合渲染成「子代理仍在执行」，
   // 与抽屉头「已冲线」自相矛盾。运行态泳道保留旧缓存即刻上屏（近实时直播不闪空）。
   const staleCache = fetchState !== 'ready' && state !== 'running';
+  const hasOlder = !staleCache && winValid && hasOlderMessages(msgWindow);
+  const gapKey =
+    !staleCache && winValid && msgWindow.gap
+      ? `${laneKey}:${msgWindow.gap.start}:${msgWindow.gap.end}`
+      : '';
+
+  const prependRef = useRef<StreamPanePrependHandle | null>(null);
+  const loadingOlderRef = useRef(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderOpGenRef = useRef(0);
+  const autoGapTriedRef = useRef('');
+
+  useEffect(() => {
+    olderOpGenRef.current += 1;
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
+    autoGapTriedRef.current = '';
+  }, [laneKey]);
+
+  const handleLoadOlder = useCallback(
+    async (opts: { manual?: boolean; trigger?: 'scroll' | 'program' } = {}): Promise<boolean> => {
+      if (!shownRole || loadingOlderRef.current) return true;
+      const opGen = ++olderOpGenRef.current;
+      const isProgrammatic = opts.trigger === 'program';
+      loadingOlderRef.current = true;
+      setLoadingOlder(true);
+      try {
+        const res = await loadOlderRaceMessages(raceId, shownRole, {
+          waitForIdle: (shouldAbort) =>
+            prependRef.current
+              ? prependRef.current.waitForIdle(() => shouldAbort() || olderOpGenRef.current !== opGen)
+              : Promise.resolve(true),
+          beforeApply: (hasGap) => {
+            if (olderOpGenRef.current !== opGen) return;
+            prependRef.current?.capture({ viewport: hasGap, preservePin: isProgrammatic });
+          },
+        });
+        return res !== 'failed';
+      } finally {
+        if (olderOpGenRef.current === opGen) {
+          loadingOlderRef.current = false;
+          setLoadingOlder(false);
+        }
+      }
+    },
+    [raceId, shownRole, loadOlderRaceMessages],
+  );
+
+  useEffect(() => {
+    if (!gapKey || !role || loadingOlderRef.current || autoGapTriedRef.current === gapKey) return;
+    autoGapTriedRef.current = gapKey;
+    void handleLoadOlder({ trigger: 'program' });
+  }, [gapKey, role, handleLoadOlder]);
+
   const items = useMemo(
     () =>
       messages.length > 0 && !staleCache
@@ -616,7 +676,15 @@ export default function RaceLaneSheet({
               : null
           }
         >
-        <StreamPane items={items} ctx={ctx} scrollKey={laneKey} before={<>
+        <StreamPane
+          items={items}
+          ctx={ctx}
+          scrollKey={laneKey}
+          hasOlder={hasOlder}
+          loadingOlder={loadingOlder}
+          onLoadOlder={handleLoadOlder}
+          prependHandleRef={prependRef}
+          before={<>
           {handover && (
             <div className="mb-2.5 flex items-center justify-center gap-1.5 px-3 text-center text-[11px] leading-5" style={{ color: 'var(--ink-faint)' }} data-testid="race-context-handover">
               <GitFork size={12} className="shrink-0 rotate-180" />

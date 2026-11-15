@@ -106,6 +106,8 @@ import type { DraftFileChip } from '@shared/fileChips';
 import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
+import type { MessageWindow } from '../pages/messageWindow';
+import { bumpRaceWindowEpoch, loadOlderRaceMessagesAction, loadRaceMessagesAction, type LoadOlderRaceOptions, type RaceOlderLoadResult } from './raceMessageWindow';
 import {
   SUBAGENT_APPLY_EVENT,
   SUBAGENT_APPLY_RPC,
@@ -318,6 +320,7 @@ interface RemoteStore extends PersistedState {
   racesLoaded: boolean;
   /** 赛马角色消息缓存（key = raceId:role；按需拉取）。 */
   raceMessages: Record<string, RemoteMessage[]>;
+  raceMessageWindows: Record<string, MessageWindow>;
   /** 赛马产物正文缓存（key = raceId:kind；race.artifact 按需拉取，冻结产物不变、finalPlan 随版本重拉）。 */
   raceArtifacts: Record<string, string>;
   /** 工具卡**大正文**缓存（key = sessionId:messageId；session.messageBody 按需拉取）。
@@ -395,6 +398,7 @@ interface RemoteStore extends PersistedState {
   fireRace: (input: RaceFireInput) => Promise<RemoteRaceCreateResult | null>;
   loadRace: (raceId: string) => Promise<void>;
   loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
+  loadOlderRaceMessages: (raceId: string, role: RemoteRaceRole, opts?: LoadOlderRaceOptions) => Promise<RaceOlderLoadResult>;
   stopRace: (raceId: string) => Promise<void>;
   /** 单角色停止：只中止该角色当前回合（race.stopRole；不终止整场赛马）。 */
   stopRaceRole: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
@@ -808,6 +812,7 @@ export const useRemoteStore = create<RemoteStore>()(
       crons: [],
       cronRuns: [],
       raceMessages: {},
+      raceMessageWindows: {},
       raceArtifacts: {},
       messageBodies: {},
       settings: null,
@@ -917,7 +922,8 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
+        bumpRaceWindowEpoch();
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
 
       refreshAll: async (reason?: string) => {
@@ -1183,22 +1189,8 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      loadRaceMessages: async (raceId, role) => {
-        try {
-          // tail 模式拉最新窗口：lane 直播只关心尾部；长回合从头分页永远拉不到新内容。
-          const result = await client.call<{ total: number; items: RemoteMessage[] }>(
-            'race.messages',
-            { raceId, role, limit: 120, tail: true },
-            30_000,
-          );
-          const key = `${raceId}:${role}`;
-          set({ raceMessages: { ...get().raceMessages, [key]: result.items } });
-          return true;
-        } catch {
-          // 失败保留旧缓存：lane Sheet 据此区分「仍在加载/加载失败」与「真的没有输出」。
-          return false;
-        }
-      },
+      loadRaceMessages: (raceId, role) => loadRaceMessagesAction(client, set, get, raceId, role),
+      loadOlderRaceMessages: (raceId, role, opts) => loadOlderRaceMessagesAction(client, set, get, raceId, role, opts),
 
       stopRace: async (raceId) => {
         await client.call('race.stop', { raceId }, 15_000);

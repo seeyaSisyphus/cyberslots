@@ -13,6 +13,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { hasOlderMessages } from '../pages/messageWindow';
 
 vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
@@ -308,5 +309,137 @@ describe('remoteStore 持久化投影：文档载荷剥离与计数保留', () =
       queues: { s1: [{ id: 'q1', text: 't', createdAt: 1, documentCount: 3 }] },
     });
     expect((persisted.queues.s1![0]! as unknown as Record<string, unknown>).documentCount).toBe(3);
+  });
+});
+
+function makeRaceTextMsgs(start: number, endExclusive: number): RemoteMessage[] {
+  const out: RemoteMessage[] = [];
+  for (let i = start; i < endExclusive; i++) {
+    out.push({
+      kind: 'text',
+      id: `m-${i}`,
+      turnId: i,
+      text: `step ${i}`,
+      streaming: false,
+      createdAt: i * 10,
+    });
+  }
+  return out;
+}
+
+describe('loadRaceMessages + loadOlderRaceMessages · 泳道窗口分页与保顶', () => {
+  beforeEach(() => {
+    useRemoteStore.getState().unpair();
+    callMock.mockReset();
+    useRemoteStore.setState({
+      races: [{ ...group, id: 'r-win', sessions: { racerA: 'sess-1' } }],
+    });
+  });
+
+  it('tail 初始化窗口后可按 offset + 锚点分页拉回更早消息，且 2s 尾部轮询不丢弃已展开前缀', async () => {
+    const all = makeRaceTextMsgs(0, 160);
+    callMock.mockImplementation(async (method, params) => {
+      if (method !== 'race.messages') return {};
+      const p = params as { tail?: boolean; offset?: number; limit?: number };
+      const limit = p.limit ?? 120;
+      const items = p.tail ? all.slice(-limit) : all.slice(p.offset ?? 0, (p.offset ?? 0) + limit);
+      return { total: all.length, items };
+    });
+
+    // 1. 首轮拉取 tail 120 条（[30..149]）
+    const ok = await useRemoteStore.getState().loadRaceMessages('r-win', 'racerA');
+    expect(ok).toBe(true);
+    let win = useRemoteStore.getState().raceMessageWindows['r-win:racerA']!;
+    expect(win.start).toBe(40);
+    expect(win.total).toBe(160);
+    expect(hasOlderMessages(win)).toBe(true);
+    expect(useRemoteStore.getState().raceMessages['r-win:racerA']![0]!.id).toBe('m-40');
+
+    // 2. 向上翻页：请求 { offset: 0, limit: 41 }（含 1 条锚点 m-40）并执行 beforeApply
+    const beforeApply = vi.fn();
+    const res = await useRemoteStore.getState().loadOlderRaceMessages('r-win', 'racerA', { beforeApply });
+    expect(res).toBe('applied');
+    expect(beforeApply).toHaveBeenCalledWith(false);
+    expect(callMock).toHaveBeenLastCalledWith('race.messages', {
+      raceId: 'r-win',
+      role: 'racerA',
+      offset: 0,
+      limit: 41,
+    }, 30_000);
+
+    win = useRemoteStore.getState().raceMessageWindows['r-win:racerA']!;
+    expect(win.start).toBe(0);
+    expect(hasOlderMessages(win)).toBe(false);
+    expect(useRemoteStore.getState().raceMessages['r-win:racerA']).toHaveLength(160);
+    expect(useRemoteStore.getState().raceMessages['r-win:racerA']![0]!.id).toBe('m-0');
+
+    // 3. 2s 尾部轮询：服务端新增 10 条（total=170），tail 120 返回 [50..169]；前缀 [0..49] 必须保留！
+    all.push(...makeRaceTextMsgs(160, 170));
+    await useRemoteStore.getState().loadRaceMessages('r-win', 'racerA');
+    const finalMsgs = useRemoteStore.getState().raceMessages['r-win:racerA']!;
+    expect(finalMsgs).toHaveLength(170);
+    expect(finalMsgs[0]!.id).toBe('m-0');
+    expect(finalMsgs[169]!.id).toBe('m-169');
+  });
+
+  it('锚点校验失败（紧邻其后消息 id 不符）拒绝前插并返回 failed', async () => {
+    const all = makeRaceTextMsgs(0, 150);
+    callMock.mockResolvedValueOnce({ total: 150, items: all.slice(30, 150) });
+    await useRemoteStore.getState().loadRaceMessages('r-win', 'racerA');
+
+    // 第 count 条（下标 30）返回错位 id
+    const shifted = makeRaceTextMsgs(0, 31);
+    shifted[30] = { ...shifted[30]!, id: 'wrong-anchor' };
+    callMock.mockResolvedValueOnce({ total: 155, items: shifted });
+
+    const beforeApply = vi.fn();
+    const res = await useRemoteStore.getState().loadOlderRaceMessages('r-win', 'racerA', { beforeApply });
+    expect(res).toBe('failed');
+    expect(beforeApply).not.toHaveBeenCalled();
+    expect(useRemoteStore.getState().raceMessages['r-win:racerA']).toHaveLength(120);
+  });
+
+  it('尾部突发跳过中间一段时保留缺口并由 loadOlderRaceMessages 先补齐 gap', async () => {
+    const all = makeRaceTextMsgs(0, 120);
+    callMock.mockResolvedValueOnce({ total: 120, items: all });
+    await useRemoteStore.getState().loadRaceMessages('r-win', 'racerA');
+
+    // 一次突发推高 140 条：total=260，tail 120 只覆盖 [140..259]，留下 gap [120..140)
+    const burst = makeRaceTextMsgs(0, 260);
+    callMock.mockResolvedValueOnce({ total: 260, items: burst.slice(140, 260) });
+    await useRemoteStore.getState().loadRaceMessages('r-win', 'racerA');
+
+    let win = useRemoteStore.getState().raceMessageWindows['r-win:racerA']!;
+    expect(win.gap).toEqual({ start: 120, end: 140 });
+    expect(hasOlderMessages(win)).toBe(true);
+
+    // 补缺口请求 { offset: 120, limit: 21 }（含锚点 m-140）
+    callMock.mockResolvedValueOnce({ total: 260, items: burst.slice(120, 141) });
+    const beforeApply = vi.fn();
+    const res = await useRemoteStore.getState().loadOlderRaceMessages('r-win', 'racerA', { beforeApply });
+    expect(res).toBe('applied');
+    expect(beforeApply).toHaveBeenCalledWith(true);
+
+    win = useRemoteStore.getState().raceMessageWindows['r-win:racerA']!;
+    expect(win.gap).toBeUndefined();
+    expect(useRemoteStore.getState().raceMessages['r-win:racerA']).toHaveLength(260);
+  });
+
+  it('角色会话更换（重跑/调参）时以新会话重建窗口，不与旧会话历史混拼', async () => {
+    callMock.mockResolvedValueOnce({ total: 140, items: makeRaceTextMsgs(20, 140) });
+    await useRemoteStore.getState().loadRaceMessages('r-win', 'racerA');
+    expect(useRemoteStore.getState().raceMessageWindows['r-win:racerA']?.start).toBe(20);
+
+    // 角色重开新 session
+    useRemoteStore.setState({
+      races: [{ ...group, id: 'r-win', sessions: { racerA: 'sess-2' } }],
+    });
+    callMock.mockResolvedValueOnce({ total: 2, items: makeRaceTextMsgs(0, 2) });
+    await useRemoteStore.getState().loadRaceMessages('r-win', 'racerA');
+
+    const win = useRemoteStore.getState().raceMessageWindows['r-win:racerA']!;
+    expect(win.sessionId).toBe('r-win:racerA:sess-2');
+    expect(win.start).toBe(0);
+    expect(win.items).toHaveLength(2);
   });
 });
