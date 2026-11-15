@@ -4,7 +4,7 @@
  * 2. 忙闸：running/starting/dispatching → 4009（手机端据 code 置灰）；
  * 3. precheck 复合包：lastRef 按 sharesWorktree 扫全部会话算出；
  * 4. mergeDispatch：主进程按 settings.worktreePrompts 模板 + 语言构建 prompt，
- *    经 sessionSend 同链投递（announceUser 落账断言）；title 仅单脏仓注入；
+ *    经 sessionSend 同链投递（`sessions.prompt` 的正文参数即派发提示词）；title 仅单脏仓注入；
  * 5. finalize 成功显式补推 session.updated（冷会话无引擎事件兜底）。
  */
 
@@ -90,6 +90,8 @@ const precheckOf = (entries: WorktreeMergePrecheck['entries']): WorktreeMergePre
 });
 
 interface SessionsMock {
+  // 保留位：派发链自 2026-11 起走 `prompt`（用户消息唯一落库点），announceUser 只服务
+  // goal 类消息。这里仍如实挂上，方便用例断言「没有走另一条路」。
   announceUser: ReturnType<typeof vi.fn>;
   prompt: ReturnType<typeof vi.fn>;
   notifyMetasChanged: ReturnType<typeof vi.fn>;
@@ -162,6 +164,16 @@ async function codeOf(p: Promise<unknown>): Promise<number | undefined> {
   }
 }
 
+/**
+ * mergeDispatch 的投递口径：走 `sessionSend`（= `sessions.prompt`，用户消息唯一落库点），
+ * **不再**是 `announceUser`。第 0 参 sessionId，第 1 参是投给引擎的正文 —— 模板拼装结果就看它。
+ */
+function dispatchedText(sessions: SessionsMock, index = 0): string {
+  const call = sessions.prompt.mock.calls[index] as unknown[] | undefined;
+  expect(call, `第 ${index + 1} 次 prompt 未发生（派发链断了）`).toBeTruthy();
+  return String(call![1]);
+}
+
 describe('worktree 合流 RPC', () => {
   it('未知/不可见会话：4004', async () => {
     const { svc } = makeService([meta({ worktree: WT })]);
@@ -215,18 +227,21 @@ describe('worktree 合流 RPC', () => {
       ctx,
     )) as { accepted: true; messageId: string };
     expect(r.accepted).toBe(true);
-    expect(sessions.announceUser).toHaveBeenCalledTimes(1);
-    const text = sessions.announceUser.mock.calls[0]![1] as string;
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+    const text = dispatchedText(sessions);
     expect(text).toContain('TPL 提交 C:\\wt\\task-1');
     // 模板与 title 可叠加（模板定流程、标题定提交名，同桌面面板口径）
     expect(text).toContain('feat: 我的标题');
+    // 气泡原文与引擎正文双轨：displayText 与投给引擎的正文同源（本路径无 sidechat 前缀）
+    const opts = (sessions.prompt.mock.calls[0] as unknown[])[6] as { displayText?: string } | undefined;
+    expect(opts?.displayText).toBe(text);
 
     // 内置模板 + title：注入「就用」行
-    sessions.announceUser.mockClear();
+    sessions.prompt.mockClear();
     const solo = makeService([meta({ worktree: WT })]);
     solo.sessions.worktreeMergePrecheck.mockResolvedValue(precheckOf([entry({ dirtyFiles: ['a.ts'] })]));
     await solo.svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's1', kind: 'commit', title: 'fix: 单仓标题' }, ctx);
-    const soloText = solo.sessions.announceUser.mock.calls[0]![1] as string;
+    const soloText = dispatchedText(solo.sessions);
     expect(soloText).toContain('fix: 单仓标题');
 
     // 双脏仓：title 不注入，两仓 prompt 以 \n\n 拼接
@@ -235,7 +250,7 @@ describe('worktree 合流 RPC', () => {
       precheckOf([entry({ dirtyFiles: ['a.ts'] }), entry({ path: 'C:\\wt\\task-2', dirtyFiles: ['b.ts'] })]),
     );
     await multi.svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's1', kind: 'commit', title: 'x' }, ctx);
-    const multiText = multi.sessions.announceUser.mock.calls[0]![1] as string;
+    const multiText = dispatchedText(multi.sessions);
     expect(multiText).not.toContain('“x”');
     expect(multiText.split('\n\n')).toHaveLength(2);
   });
@@ -246,7 +261,7 @@ describe('worktree 合流 RPC', () => {
       precheckOf([entry({ mergeInProgress: true, unresolvedFiles: ['src/a.ts', 'src/b.ts'] })]),
     );
     await svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's1', kind: 'conflict' }, ctx);
-    const text = sessions.announceUser.mock.calls[0]![1] as string;
+    const text = dispatchedText(sessions);
     expect(text).toContain('src/a.ts');
     expect(text).toContain('src/b.ts');
     expect(text).toContain('cs/task-1');
@@ -259,14 +274,14 @@ describe('worktree 合流 RPC', () => {
     expect(await codeOf(svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's1', kind: 'commit' }, ctx))).toBe(-32602);
     expect(await codeOf(svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's1', kind: 'conflict' }, ctx))).toBe(-32602);
     expect(await codeOf(svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's1', kind: 'bogus' }, ctx))).toBe(-32602);
-    expect(sessions.announceUser).not.toHaveBeenCalled();
+    expect(sessions.prompt).not.toHaveBeenCalled();
   });
 
   it('dispatch：会话 busy 由 sessionSend 兜底 4009', async () => {
     const { svc, sessions } = makeService([meta({ worktree: WT, status: 'running' })]);
     sessions.worktreeMergePrecheck.mockResolvedValue(precheckOf([entry({ dirtyFiles: ['a.ts'] })]));
     expect(await codeOf(svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's1', kind: 'commit' }, ctx))).toBe(4009);
-    expect(sessions.announceUser).not.toHaveBeenCalled();
+    expect(sessions.prompt).not.toHaveBeenCalled();
   });
 
   it('finalize：cleanup 透传为 cleanup+returnToSource 同真；成功补推 session.updated', async () => {
