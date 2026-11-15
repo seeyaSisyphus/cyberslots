@@ -62,7 +62,7 @@ beforeEach(() => {
   } as never);
 });
 
-function feed(event: EngineEvent, extra?: Pick<EngineEventEnvelope, 'ops' | 'digest'>): void {
+function feed(event: EngineEvent, extra?: Pick<EngineEventEnvelope, 'ops' | 'digest' | 'resync'>): void {
   applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
     sessionId: SID,
     event,
@@ -136,6 +136,22 @@ describe('ops 驱动消息视图', () => {
       ui: { ...s.ui, [SID]: { ...s.ui[SID]!, hydrated: false } },
     }) as never);
     feed({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { digest: '9:zz:100' });
+    expect(messagesGet).not.toHaveBeenCalled();
+  });
+
+  it('resync: true → 已水合会话立即强制重水合自愈，未水合保持轻量', async () => {
+    persisted = [textMsg('m1', '权威恢复')];
+    feed({ type: 'text.delta', turnId: 1, text: 'dropped' }, { resync: true });
+    expect(messagesGet).toHaveBeenCalledWith(SID);
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().ui[SID]?.messages.map((m) => m.id)).toEqual(['m1']);
+    });
+
+    messagesGet.mockClear();
+    useChatStore.setState((s) => ({
+      ui: { ...s.ui, [SID]: { ...s.ui[SID]!, hydrated: false } },
+    }) as never);
+    feed({ type: 'text.delta', turnId: 1, text: 'dropped' }, { resync: true });
     expect(messagesGet).not.toHaveBeenCalled();
   });
 });

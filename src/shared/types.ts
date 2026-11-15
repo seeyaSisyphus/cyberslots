@@ -2319,6 +2319,9 @@ export interface EngineEventEnvelope {
   /** turn.ended 专属：主进程消息库的对账摘要（count:lastId:totalChars）。
    *  渲染层应用 ops 后比对，不一致即重新水合自愈。 */
   digest?: string;
+  /** 主进程消息折叠异常降级标记：省略 half-baked ops 并通知端侧触发重新水合 / 失效刷新，
+   *  避免单次异常演变为桌面与手机端持久分叉。 */
+  resync?: true;
 }
 
 // ------------------------------------------------------------ compat audit

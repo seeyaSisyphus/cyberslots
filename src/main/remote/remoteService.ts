@@ -64,7 +64,7 @@ import { getDeviceMonitor } from '../system/deviceMonitor';
 export { projectRemoteBackgroundTasks };
 import { log } from '../log/logger';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
-import { projectSessionOrderingEvent } from './sessionOrderingProjection';
+import { ingestIsolatedBatch, projectEnvelopeResync, projectSessionOrderingEvent } from './sessionOrderingProjection';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
 import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
@@ -954,15 +954,9 @@ export class RemoteService {
     this.push(SUBAGENT_APPLY_EVENT, status);
   }
 
-  /** engine:event 旁路（SessionManager flushBatch / Browser/Computer 直发点）。
-   *  disabled 时直接 return（tap 常驻但零副作用）。 */
   ingestEngineEvents(batch: EngineEventEnvelope[]): void {
     if (this.disposed || !this.enabled()) return;
-    try {
-      for (const env of batch) this.ingestEnvelope(env);
-    } catch (err) {
-      log.warn(SCOPE, 'ingest failed', undefined, err instanceof Error ? err : undefined);
-    }
+    ingestIsolatedBatch(batch, (env) => this.ingestEnvelope(env));
   }
 
   private metaOf(sessionId: string): SessionMeta | undefined {
@@ -972,6 +966,7 @@ export class RemoteService {
   private ingestEnvelope(env: EngineEventEnvelope): void {
     const ev = env.event;
     const meta = this.metaOf(env.sessionId);
+    if (env.resync) projectEnvelopeResync(meta, env, { invalidateRuntime: (id) => this.invalidateRuntime(id), markUpdated: (id) => this.markUpdated(id), invalidate: (id) => this.push('session.invalidate', { sessionId: id }) });
     switch (ev.type) {
       case 'models.update':
         if (meta) {

@@ -92,12 +92,14 @@ import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import {
   applySessionDispatchAborted,
   appendPendingMessage,
+  coalesceEngineEventEnvelopes,
   confirmPendingMessages,
   removePendingMessage as removePendingMessageFromState,
   scheduleMissingAnchorHydration,
+  triggerFoldResyncIfNeeded,
 } from './pendingMessages';
 
-export { applySessionDispatchAborted } from './pendingMessages';
+export { applySessionDispatchAborted, coalesceEngineEventEnvelopes } from './pendingMessages';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { loadPiCatalogAction } from './piCatalogLoader';
@@ -5037,66 +5039,6 @@ export function seedEffortsFromMetas(
   return next;
 }
 
-type StreamDeltaEvent = Extract<EngineEvent, { type: 'text.delta' | 'thinking.delta' }>;
-
-function isStreamDelta(event: EngineEvent): event is StreamDeltaEvent {
-  return event.type === 'text.delta' || event.type === 'thinking.delta';
-}
-
-/**
- * 把同一批 IPC envelope 里相邻的同会话/同回合/同类型 text|thinking delta
- * 合并为一个事件。主进程折叠本就会把相邻 delta 拼成同一消息对象（对应 ops
- * 是连续 appendText），这里提前合并只是减少中间态渲染，不改变最终消息内容；
- * 合并时必须拼接两信封的 ops、digest 取后到者（反映最新库态），否则视图丢增量。
- * thinking 的 durationMs 取合并段最后一个非空值（与逐条折叠的最终值一致）。
- */
-export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): EngineEventEnvelope[] {
-  const out: EngineEventEnvelope[] = [];
-  for (const envelope of envelopes) {
-    const prev = out[out.length - 1];
-    if (
-      prev &&
-      prev.sessionId === envelope.sessionId &&
-      isStreamDelta(prev.event) &&
-      isStreamDelta(envelope.event) &&
-      prev.event.type === envelope.event.type &&
-      prev.event.turnId === envelope.event.turnId
-    ) {
-      // ops/digest 随合并透传：ops 顺序拼接，digest 取后到信封。
-      const ops = [...(prev.ops ?? []), ...(envelope.ops ?? [])];
-      const digest = envelope.digest ?? prev.digest;
-      const carry = { ...(ops.length ? { ops } : {}), ...(digest ? { digest } : {}) };
-      if (prev.event.type === 'thinking.delta' && envelope.event.type === 'thinking.delta') {
-        out[out.length - 1] = {
-          sessionId: envelope.sessionId,
-          ts: envelope.ts,
-          event: {
-            type: 'thinking.delta',
-            turnId: envelope.event.turnId,
-            text: prev.event.text + envelope.event.text,
-            durationMs: envelope.event.durationMs ?? prev.event.durationMs,
-          },
-          ...carry,
-        };
-      } else {
-        out[out.length - 1] = {
-          sessionId: envelope.sessionId,
-          ts: envelope.ts,
-          event: {
-            type: prev.event.type,
-            turnId: envelope.event.turnId,
-            text: prev.event.text + envelope.event.text,
-          },
-          ...carry,
-        };
-      }
-      continue;
-    }
-    out.push(envelope);
-  }
-  return out;
-}
-
 /** 错误回合的未读抑制判定（turn.ended 分支用）：仅当确实存在进行中的
  *  重试链（waiting/running）才抑制未读角标；无条目（不可重试的终态错误、
  *  重试被禁用）与 exhausted 都照常点亮，与主进程 turnRetries.has 口径一致。 */
@@ -5105,7 +5047,7 @@ export function turnErrorRetryInFlight(stopReason: string, retry: TurnRetryViewS
 }
 
 /** 引擎事件归约入口（onEngineEvent 合批后逐条调用；导出供测试直喂）。 */
-export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, digest }: EngineEventEnvelope): void {
+export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, digest, resync }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
   // 消息视图只应用主进程折叠产出的 ops（渲染层不再折叠/落盘）。tolerant 口径：
@@ -5120,6 +5062,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       }),
     }));
   }
+  triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
   // 新回合起跑 = 用户停止闩锁的解除点（「排队消息下次回合后再续发」）。
   if (event.type === 'turn.started') userStopLatch.delete(sessionId);
   // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。

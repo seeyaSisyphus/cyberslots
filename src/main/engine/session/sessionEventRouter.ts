@@ -1191,10 +1191,12 @@ export class SessionEventRouter {
       void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
     }
     let ops: MessageOp[] | undefined;
+    let foldFailed = false;
     if (this.host.sessions.has(sessionId)) {
       try {
         ops = this.host.messageStore.fold(sessionId, event, this.foldCtxFor(sessionId, event));
       } catch (err) {
+        foldFailed = true;
         log.error('session', 'message fold failed', { sessionId, type: event.type }, err);
       }
     }
@@ -1206,7 +1208,13 @@ export class SessionEventRouter {
         ...ownership,
       });
     }
-    const envelope: EngineEventEnvelope = { sessionId, event, ts: Date.now(), ...(ops?.length ? { ops } : {}) };
+    const envelope: EngineEventEnvelope = {
+      sessionId,
+      event,
+      ts: Date.now(),
+      ...(ops?.length ? { ops } : {}),
+      ...(foldFailed ? { resync: true } : {}),
+    };
     const queue = this.host.getBatchQueue();
     queue.push(envelope);
     if (event.type === 'turn.ended') {
@@ -1218,7 +1226,7 @@ export class SessionEventRouter {
       }
       this.host.messageStore.flush(sessionId);
       void this.host.messageStore.snapshot(sessionId);
-      envelope.digest = this.host.messageStore.digestOf(sessionId);
+      if (!foldFailed) envelope.digest = this.host.messageStore.digestOf(sessionId);
     }
     if (!this.host.getBatchTimer()) {
       this.host.setBatchTimer(setTimeout(() => this.flushBatch(), this.host.batchWindowMs));
@@ -1250,7 +1258,13 @@ export class SessionEventRouter {
     this.host.setBatchTimer(null);
     const batch = this.host.getBatchQueue();
     this.host.setBatchQueue([]);
-    if (batch.length > 0) this.host.getEngineEventTap()?.(batch);
+    if (batch.length > 0) {
+      try {
+        this.host.getEngineEventTap()?.(batch);
+      } catch (err) {
+        log.error('session', 'engine event tap failed', { count: batch.length }, err);
+      }
+    }
     const target = this.host.getTarget();
     if (!target || target.isDestroyed()) {
       this.host.failDroppedRemoteOps(batch);

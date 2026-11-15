@@ -6,15 +6,35 @@
  * 与 `'@shared/remote'` 再导出（唯一放宽是角色配置的 `engine`，见下方注释）。
  */
 
-import type { BackgroundTaskKind, BackgroundTaskStatus } from '@shared/backgroundTask';
 import type { ErrorDetail } from '@shared/errorDetail';
-import type { RemoteSubagentActivity } from '@shared/subagentLiveness';
 import type {
   RemoteRaceResult,
   RemoteRaceRoleConfig as SharedRemoteRaceRoleConfig,
   RemoteRaceDefaults,
   RemoteRaceRoleDefault,
+  SessionSummary as SharedSessionSummary,
+  SafeSessionMeta as SharedSafeSessionMeta,
+  RpcRequest,
+  RpcResponse,
+  RpcEvent,
+  PublicScreencastSettings,
+  RemoteTranscriptEntry,
+  RemoteTaskCardView,
+  RemoteMonitorView,
+  RemoteSkillProposalsView,
+  RemoteSelectionRef,
+  RemoteTowerSnapshot,
+  RemoteBackgroundTask,
+  RemoteWorkspaceEntry,
+  RemoteUserAttachment,
+  RemoteCronAttachment,
+  RemoteEngineModelOption,
+  RemoteVisibilityRow,
+  HiddenModelsDelta,
 } from '@shared/remote';
+import type { PermissionMode, SessionCapabilities, ToolCallStatus, PlanEntry, SubagentRole, SkillTargetId, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
+import type { STTProviderType, PublicSTTSettings } from '@shared/stt';
+import type { CronRailSkipReason } from '@shared/ipc';
 import type { ReviewFindings } from '@shared/types';
 import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
 export type { XAgentSettings, XAgentTaskPublicView };
@@ -45,24 +65,6 @@ export const REMOTE_PROTOCOL_VERSION = 1;
 
 export { mergeSessionListTitles, mergeSessionTitle, upsertSessionSummary } from '@shared/sessionTitle';
 
-export interface RpcRequest {
-  jsonrpc: '2.0';
-  id: number;
-  method: string;
-  params?: unknown;
-}
-export interface RpcResponse {
-  jsonrpc: '2.0';
-  id: number;
-  result?: unknown;
-  error?: { code: number; message: string; data?: unknown };
-}
-export interface RpcEvent {
-  jsonrpc: '2.0';
-  method: string;
-  params: unknown;
-}
-
 /** relay 控制帧（手机只关心 host 的生死）。 */
 export interface RelayControlFrame {
   v: 1;
@@ -73,145 +75,128 @@ export interface RelayControlFrame {
 export type Envelope = { v: 1; rpc: RpcResponse | RpcEvent | RpcRequest };
 
 export type EngineId = string;
-export type PermissionMode = 'default' | 'auto' | 'yolo';
-export type SessionStatus = 'starting' | 'idle' | 'running' | 'awaiting' | 'error' | 'closed';
 
-export interface SessionCapabilities {
-  goal: boolean;
-  steer: boolean;
-  fork: boolean;
-  compact: boolean;
-  swarm?: boolean;
-  /** 中途替换 goal（busy 时编辑立即生效、不打断在跑回合）：codex 支持；
-   *  不支持的引擎 busy 时隐藏 goal 编辑入口、goal 提交退回队列。 */
-  goalLiveEdit?: boolean;
-  /** 引擎原生塔模式开关（kimi KAP tower_mode）；无原生面的引擎不渲染。
-   *  手机端只读展示（塔的开关与看板在桌面操作）。 */
-  tower?: boolean;
-  /** 「引导中可撤回」：桌面端 claude/opencode/dsh 提供撤回通道；手机端只读投影，
-   *  旧快照缺此字段 = 不支持。 */
-  steerCancel?: boolean;
-}
+// ── 从 @shared/* 直接再导出（单一真源，避免手抄漂移）────────────────────
+export type {
+  RpcRequest,
+  RpcResponse,
+  RpcEvent,
+  RemoteQueuedItem,
+  RemoteSteerQueuedResult,
+  RemoteQueueConsumedItem,
+  RemoteTerminalOpenResult,
+  RemoteTerminalEntry,
+  RemoteScreencastKind,
+  RemoteScreencastDesired,
+  RemoteScreencastFrameMeta,
+  RemoteScreencastFrame,
+  RemoteScreencastPauseReason,
+  RemoteScreencastState,
+  RemoteToolActivity,
+  RemoteScreencastSubscribeResult,
+  RemoteScreencastSnapshotResult,
+  RemoteScreencastUnlockResult,
+  PublicScreencastSettings,
+  WorktreeMergePrecheckRpcResult,
+  WorktreeMergeDispatchRequest,
+  SidechatOpenResult,
+  RemoteSubagentEvent,
+  RemoteTranscriptEntry,
+  RemoteTaskCardView,
+  RemoteMonitorView,
+  RemoteSkillProposalItem,
+  RemoteSkillProposalsView,
+  RemoteMessageBody,
+  RemoteSelectionRef,
+  RemoteTowerSnapshot,
+  RemoteBackgroundTask,
+  SessionDigest,
+  RemoteProjectEntry,
+  RemoteWorkspaceEntry,
+  RemoteWorkspaceCreateResult,
+  RemoteFsEntry,
+  RemoteFsListing,
+  RemoteFsResolveResult,
+  RemoteFsNode,
+  RemoteFsTreeResult,
+  RemoteFileContent,
+  RemoteGitStatusResult,
+  RemoteGitBaseContent,
+  RemoteSessionChangeEntry,
+  RemoteSessionChangeDiff,
+  RemoteUndoSkipReason,
+  RemoteUndoPreview,
+  RemoteSlashItem,
+  RemoteUserAttachment,
+  RemoteCronAttachment,
+  WebPushSubscription,
+  WebPushConfig,
+  RemotePushDeviceView,
+  RemoteEngineModelOption,
+  RemoteVisibilityRow,
+  HiddenModelsDelta,
+  RemoteTurnUsageCost,
+  AuthResult,
+  PairingOffer,
+  RemoteTurnOutlineItem,
+  RemoteTurnOutlineResult,
+} from '@shared/remote';
+export type {
+  PermissionMode,
+  SessionStatus,
+  SessionCapabilities,
+  CronRailDecision,
+  CronRailState,
+  ToolCallStatus,
+  PlanEntry,
+  SubagentRole,
+  SkillTargetId,
+  DeviceMonitorSettings,
+  EngineSwitchHandoverMode,
+  CronRunItemStatus,
+  CronRunItem,
+  CronRun,
+  UsageBucket,
+  SessionModelCost,
+  SessionUsageCost,
+  QuotaProviderId,
+  QuotaTierInfo,
+  ProviderQuotaInfo,
+  OmpModelFamily,
+  OmpQuotaChannel,
+  OmpQuotaWindow,
+  OmpAccountQuota,
+  OmpQuota,
+  ModelUsageRow,
+  ShadowRefusal as RemoteShadowRefusal,
+} from '@shared/types';
+export type {
+  STTProviderType,
+  PublicTencentASRCredentials,
+  PublicVertexCredentials,
+  PublicSTTSettings,
+} from '@shared/stt';
+export type {
+  CronRailSkipReason,
+  WorktreeInspectResult,
+  WorktreeMergePrecheckEntry,
+  WorktreeMergePrecheck,
+  WorktreeMergeApplyEntry,
+  WorktreeMergeApplyResult,
+  WorktreeMergeFinalizeEntry,
+  WorktreeMergeFinalizeResult,
+  WorktreeQuickCommitEntry,
+  WorktreeQuickCommitResult,
+  WorktreePendingSummary,
+  SearchHit,
+} from '@shared/ipc';
 
-/** 桌面排队队列投影（session.queued 推送 / session.getQueued 拉取；桌面
- *  shared/remote.ts RemoteQueuedItem 同构拷贝）。 */
-export interface RemoteQueuedItem {
-  id: string;
-  text: string;
-  imageCount?: number;
-  /** 手机上传的非图片附件张数（remote-attachments 文档；队列行徽标）。 */
-  documentCount?: number;
-  /** 文件引用路径（非图片附件）：手机端魔法贴气泡/编辑回填切分用。 */
-  fileAttachments?: string[];
-  /** 引导已注入运行中回合、等待引擎消费（user.echo）。 */
-  steering?: boolean;
-  /** steer 是否已被引擎受理：false = 仍在途/尚未受理（只显示 spinner，不显示撤回入口）；
-   *  缺省（旧快照）= 已受理。 */
-  steerAcked?: boolean;
-  /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
-  goal?: boolean;
-}
-
-export interface RemoteSteerQueuedResult {
-  ok: true;
-  steered?: boolean;
-  /** 桌面回执超窗，操作仍未决；以队列快照对账，不按失败处理。 */
-  pending?: boolean;
-}
-
-/** 队列项被桌面派发消费的通知载荷（session.queueConsumed 推送；桌面
- *  shared/remote.ts RemoteQueueConsumedItem 同构拷贝）。仅派发消费时推送，
- *  手动删除/编辑不推——供消息流桥接 pending 气泡精确区分两者。 */
-export interface RemoteQueueConsumedItem {
-  id: string;
-  text: string;
-  imageCount?: number;
-  /** 手机上传的非图片附件张数（桥接 pending 气泡显示文档徽标）。 */
-  documentCount?: number;
-  /** 文件引用路径（非图片附件）：桥接 pending 气泡的魔法贴切分用。 */
-  fileAttachments?: string[];
-  goal?: boolean;
-}
-
-/** terminal.open 返回：replay = 既有 PTY 的原始输出回放（新建 PTY 时为空串），
- *  手机端 xterm 据此重建滚动历史。事件流走 terminal.data（{ sessionId, data, terminalId? }：
- *  terminalId 存在 = 桌面 tab 只读附着源的输出，缺省 = 手机自己的 remote 终端）。 */
-export interface RemoteTerminalOpenResult {
-  replay: string;
-}
-
-/** terminal.list 返回的桌面终端条目（手机端只读查看候选；id = 桌面 PTY key，
- *  attach/detach 回传用）。 */
-export interface RemoteTerminalEntry {
-  id: string;
-  cwd: string;
-}
+/** 会话摘要投影：canonical 的 engine 是 EngineId 联合，移端按 string 放宽；其余字段经 Omit 继承 canonical。 */
+export type SessionSummary = Omit<SharedSessionSummary, 'engine'> & { engine: EngineId };
+/** 安全会话元信息投影：canonical 用 Pick<SessionMeta, ...> 维护，移端仅放宽 engine，新增字段自动跟随。 */
+export type SafeSessionMeta = Omit<SharedSafeSessionMeta, 'engine'> & { engine: EngineId };
 
 // ─── 远程画面观测（screencast；桌面 src/shared/remote.ts 同构拷贝）───
-
-export type RemoteScreencastKind = 'browser' | 'computer';
-export type RemoteScreencastDesired = 'auto' | RemoteScreencastKind;
-
-export interface RemoteScreencastFrameMeta {
-  title?: string;
-  url?: string;
-  deviceWidth?: number;
-  deviceHeight?: number;
-  screenWidth?: number;
-  screenHeight?: number;
-}
-
-/** screencast.frame 推送：data = base64 JPEG；滞后 >1.5s 的帧直接丢弃。
- *  二进制通道（screencastBinary 线格式）解码后 data 填本地 blob: URL 并以
- *  blob=true 标记（随用随 revoke，不可持久化）。 */
-export interface RemoteScreencastFrame {
-  sessionId: string;
-  frameId: number;
-  timestamp: number;
-  kind: RemoteScreencastKind;
-  data: string;
-  blob?: boolean;
-  width: number;
-  height: number;
-  metadata?: RemoteScreencastFrameMeta;
-}
-
-export type RemoteScreencastPauseReason = 'occluded' | 'locked' | 'unavailable' | 'error';
-
-export interface RemoteScreencastState {
-  sessionId: string;
-  activeKind?: RemoteScreencastKind | null;
-  paused?: boolean;
-  reason?: RemoteScreencastPauseReason;
-  /** degraded=true 表示处于 poll 兜底档（低帧率）。 */
-  degraded?: boolean;
-  observers?: number;
-  message?: string;
-}
-
-/** session.toolActivity 推送：browser/computer 工具 acting 投影（LivePill 数据源）。 */
-export interface RemoteToolActivity {
-  sessionId: string;
-  kind: RemoteScreencastKind;
-  acting: boolean;
-  running: number;
-  summary?: string;
-  at: number;
-}
-
-export interface RemoteScreencastSubscribeResult {
-  ok: true;
-  activeKind: RemoteScreencastKind | null;
-}
-
-export interface RemoteScreencastSnapshotResult {
-  frame: { kind: RemoteScreencastKind; data: string; width: number; height: number } | null;
-}
-
-export interface RemoteScreencastUnlockResult {
-  ok: true;
-  expiresAt: number;
-}
 
 /** screencast.input 载荷：x/y 为帧像素坐标（桌面侧按帧元数据反算注入坐标）。 */
 export interface RemoteScreencastInputRequest {
@@ -224,17 +209,6 @@ export interface RemoteScreencastInputRequest {
   text?: string;
 }
 
-/** 观测能力投影（settings.getPublic 的 screencast 字段）。 */
-export interface PublicScreencastSettings {
-  browserEnabled: boolean;
-  computerEnabled: boolean;
-  inputEnabled: boolean;
-  pinSet: boolean;
-  ttlMin: number;
-  everydayInput: 'off' | 'pin';
-  computerInput: 'off' | 'pin';
-}
-
 /** screencast 相关 RPC 错误码（与桌面 rpcHandler 约定）。 */
 export const SCREENCAST_ERR = {
   unavailable: 4020,
@@ -244,29 +218,6 @@ export const SCREENCAST_ERR = {
   pinNotSet: 4024,
   inputDisabled: 4025,
 } as const;
-
-/** 「定时任务去向」rail 表态动作：move=跟随迁移 / copy=复制一份 / keep=保持原样。 */
-export type CronRailDecision = 'move' | 'copy' | 'keep';
-
-/**
- * 「定时任务去向」rail（桌面 SessionMeta.cronRail 的远程投影）：fork / 切引擎
- * 产生新会话时挂在子会话上的一次性把关。taskIds 是创建那一刻源会话绑定任务的
- * id 快照（成员资格冻结，之后新增的任务不进候选），行内容对这批 id 实时读取；
- * 用户表态（decision 落定）后 rail 永久消失，不再因源会话变化重新点亮。
- */
-export interface CronRailState {
-  /** 源会话（fork / 切引擎时的父会话）。 */
-  from: string;
-  /** 创建 rail 时源会话绑定任务的 id 快照。 */
-  taskIds: string[];
-  /** 已表态；缺省 = 未表态（rail 展示中）。 */
-  decision?: CronRailDecision;
-  /** 表态落定时间（ms）。 */
-  at?: number;
-}
-
-/** rail 表态里某项未能处理的原因（rail 保留时的说明文案依据）。 */
-export type CronRailSkipReason = 'missing' | 'notBound' | 'running' | 'onceCopy';
 
 /** cron.railAct 响应：主进程权威的表态结果 + 表态后的本会话投影。 */
 export interface CronRailActResult {
@@ -282,189 +233,7 @@ export interface CronRailActResult {
   session: SessionSummary;
 }
 
-export interface SessionSummary {
-  id: string;
-  engine: EngineId;
-  title: string;
-  titleUpdatedAt?: number;
-  cwd: string;
-  /** 命名多目录工作区实体 id（普通项目/聊天会话缺省）——首页按工作区聚合分组，
-   *  不随 active 目录切换而分裂；实体已删（孤儿）时消费侧按 cwd 回落项目分组。 */
-  workspaceId?: string;
-  /** 会话级多根工作区（普通项目会话缺省）；列表卡显示「cwd 基名 +N」。 */
-  workspaceRoots?: string[];
-  status: SessionStatus;
-  chatMode: 'chat' | 'work';
-  modelId: string;
-  effort?: string;
-  permissionMode: PermissionMode;
-  planMode: boolean;
-  /** dsh 会话的 agent preset（仅 dsh 有值）—— 与桌面 shared/remote.ts 的
-   *  SessionSummary 同构。手机端 Plan 开关门控消费它（planModeSupported 按 preset
-   *  分档：minimal 不支持）。 */
-  agentPreset?: string;
-  unread?: boolean;
-  pinned: boolean;
-  /** 锁定对话：锁定时禁止归档，手机端归档入口需禁用/提示。 */
-  locked?: boolean;
-  updatedAt: number;
-  /** 创建时刻（可选投影：旧桌面不下发，消费处 `?? updatedAt` 回退，规则 75）。 */
-  createdAt?: number;
-  archivedAt?: number;
-  completedAt?: number;
-  interrupted?: { at: number };
-  /** 父会话 ID（fork 或切引擎产生）。 */
-  parentId?: string;
-  /** 切换引擎接管标记（forkToEngine 产物）。 */
-  chained?: boolean;
-  /** 「定时任务去向」rail 状态（fork / 切引擎产物的子会话；表态后 decision 落定）。 */
-  cronRail?: CronRailState;
-  /** 隔离 worktree 任务分支名（非 worktree 会话缺省）——列表/头部徽标展示用。 */
-  worktreeBranch?: string;
-  /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——项目名/分组键用。 */
-  worktreeSource?: string;
-  /** 隔离检出 → 源仓库的逐条目映射（非 worktree 会话缺省）——工作区管理把检出路径
-   *  换回用户可读的源项目名/路径展示（桌面 shared/remote.ts 同构）。 */
-  worktreeEntries?: { path: string; sourceRepo: string }[];
-}
-
-/** worktree.inspect 响应 — 创建流「隔离 worktree」开关可用性预查：
- *  available = 至少一个 git 目录；nonGitFolders = 无 git 将直通源路径的目录。 */
-export interface WorktreeInspectResult {
-  available: boolean;
-  nonGitFolders: string[];
-}
-
 // ─── worktree 合流（手机端抽屉；桌面 shared/ipc.ts 同构精简拷贝）───
-
-/** 合流预检单条目（逐仓库）。全部只读探测：脏/提交计数/基分支状态/冲突预演。 */
-export interface WorktreeMergePrecheckEntry {
-  sourceRepo: string;
-  branch: string;
-  path: string;
-  /** 合流目标分支（记录值或回落解析值）。 */
-  baseBranch: string;
-  /** baseBranch 是回落解析的（旧数据无记录 + 仓内 config 缺失）——UI 明示确认。 */
-  baseBranchFallback: boolean;
-  /** 基分支引用已不存在（合并不可能；只能清理）。 */
-  baseMissing: boolean;
-  /** 检出内当前分支已被外部切走（≠ 记录分支）——合并前须切回。 */
-  branchSwitched: boolean;
-  /** worktree 检出路径已丢失（ensureAlive 可按分支重建）。 */
-  checkoutMissing: boolean;
-  /** 检出内有进行中的合并（MERGE_HEAD 存在）——UI 恢复冲突解决态。 */
-  mergeInProgress: boolean;
-  /** 进行中合并的未解冲突文件（mergeInProgress 时有效；空 = 已全部解决待提交）。 */
-  unresolvedFiles: string[];
-  dirtyFiles: string[];
-  commitsAhead: number;
-  /** 基分支自基准后已前进（merge-base ≠ baseTip）。 */
-  baseMoved: boolean;
-  /** 基分支领先提交数（baseMoved 时 >0）。 */
-  behind: number;
-  /** 分支已全并入基线（外部合并）：无需合并动作，只剩清理路径。 */
-  alreadyMerged?: boolean;
-  /** merge-tree 虚拟合并预演的冲突文件清单；null = 未预演。 */
-  conflictFiles: string[] | null;
-  /** 基分支当前检出处（finalize 走 ff-only merge）；null = 未检出（update-ref CAS）。 */
-  baseCheckedOutAt: string | null;
-  /** 源目录与合流触及文件**类型对撞**的未提交改动清单：非空 = 阻断，须回源目录提交或 stash。 */
-  baseDirtyFiles?: string[];
-  /** 源目录与合流触及文件**纯修改型重叠**的未提交改动清单：不阻断 —— finalize 走
-   *  临时 stash 自动通道（行级冲突全回滚），面板如实披露将临时收起。 */
-  baseAutoStashFiles?: string[];
-}
-
-/** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
-export interface WorktreeMergePrecheck {
-  entries: WorktreeMergePrecheckEntry[];
-  /** 任一条目有脏文件 —— 须先提交（可让 AI 提交）。 */
-  dirty: boolean;
-  /** 任一条目可合流（commitsAhead>0 且非 baseMissing/branchSwitched）。 */
-  mergeable: boolean;
-  /** 全部条目无新增提交 —— 无需合并，可直接清理。 */
-  nothingToMerge: boolean;
-  /** 回到主目录需重建引擎会话且历史超重播预算将精简早期工具输出（仅无可用 NativeCodec 且超预算时为 true）。 */
-  returnTrimsContext?: boolean;
-}
-
-/** 合流第一步（worktree 内 merge 基分支）逐条目结果。 */
-export interface WorktreeMergeApplyEntry {
-  sourceRepo: string;
-  branch: string;
-  /** noop = 无新提交/基线已含全部；ready = 基线未动可直接 ff；
-   *  merged = worktree 内合并已完成（等 finalize）；conflicted = 进入冲突态；
-   *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
-  status: 'noop' | 'ready' | 'merged' | 'conflicted' | 'error';
-  conflictFiles?: string[];
-  error?: string;
-}
-
-export interface WorktreeMergeApplyResult {
-  entries: WorktreeMergeApplyEntry[];
-  /** 任一条目进入冲突态 —— UI 转冲突解决流（AI/中止）。 */
-  conflicted: boolean;
-  /** 全部应合并条目均已就绪（finalize 可一口气走完）。 */
-  readyToFinalize: boolean;
-}
-
-export interface WorktreeMergeFinalizeEntry {
-  sourceRepo: string;
-  branch: string;
-  status: 'done' | 'error';
-  /** 基分支 ff 后的新 tip（done 时）。 */
-  baseTip?: string;
-  /** 本次 ff 临时收起并在合流后自动恢复的源目录未提交改动文件数（缺省 = 未动用）。 */
-  autoStashCount?: number;
-  error?: string;
-}
-
-export interface WorktreeMergeFinalizeResult {
-  entries: WorktreeMergeFinalizeEntry[];
-  ok: boolean;
-  /** 会话已回到源目录（cleanup 自动绑定 returnToSource 且全部成功）。 */
-  returned: boolean;
-}
-
-/** worktree.mergePrecheck 响应：precheck 为 null = 非 worktree 会话。
- *  lastRef = 当前会话是隔离区最后一个引用（false 时禁用「合并后删除隔离区」）。 */
-export interface WorktreeMergePrecheckRpcResult {
-  precheck: WorktreeMergePrecheck | null;
-  lastRef: boolean;
-}
-
-/** worktree.mergeDispatch 请求：主进程按设置模板 + 语言构建 AI 派发提示词
- *  （提交脏仓 / 解决冲突），经 session.send 同链路投递。 */
-export interface WorktreeMergeDispatchRequest {
-  sessionId: string;
-  kind: 'commit' | 'conflict';
-  /** 自定义提交标题（仅 kind='commit' 且单个脏仓时注入，同桌面面板口径）。 */
-  title?: string;
-}
-
-/** worktree.quickCommit 逐条目结果（抽屉「立即提交」程序化路径，主进程纯 git 不经引擎，
- *  桌面 src/shared/ipc.ts 同构拷贝）。 */
-export interface WorktreeQuickCommitEntry {
-  sourceRepo: string;
-  branch: string;
-  /** done = 已提交（hash 为短哈希）；noop = 本条目无脏改动；
-   *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
-  status: 'done' | 'noop' | 'error';
-  hash?: string;
-  error?: string;
-}
-
-export interface WorktreeQuickCommitResult {
-  entries: WorktreeQuickCommitEntry[];
-  ok: boolean;
-}
-
-/** worktree.pendingSummary 响应 — 首页「仅看待合流」筛选 + 分支图标默认高亮数据源
- *  （桌面 remote.ts 同构精简拷贝）：key = sessionId（仅手机可见、未归档的 worktree 会话）；
- *  某会话缺席 = 无数据（视为无待合流）。ahead = 隔离区分叉点起尚未被基线包含的提交计数
- *  合计；merging = 有进行中的合并；dirty = 有未提交改动（含 untracked）。旧桌面不返回
- *  dirty 字段（undefined 按 false 处理，消费端勿用严格相等）。 */
-export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean; dirty?: boolean }>;
 
 /** session.create 响应：桌面直接回传新会话投影，手机端插入本地列表即可
  *  立即跳转渲染，不必再等 session.list 刷新往返。旧桌面可能缺 session 字段，
@@ -474,14 +243,6 @@ export interface SessionCreateResult {
   session?: SessionSummary;
 }
 
-
-export interface SearchHit {
-  sessionId: string;
-  messageId?: string;
-  kind: 'title' | 'content';
-  snippet: string;
-  msgKind?: string;
-}
 /** session.fork 响应：普通永久分支会话（进入手机会话列表，不打开 Sidechat）。 */
 export interface ForkChatResult {
   sessionId: string;
@@ -538,55 +299,11 @@ export interface RemoteEngineSwitchPlan {
   keepProseFit?: RemoteEngineSwitchFit;
 }
 
-
-export type SafeSessionMeta = SessionSummary & {
-  createdAt: number;
-  parentId?: string;
-  chained?: boolean;
-  /** 会话级工作区（slot 顺序）；旧桌面/普通项目会话可能缺省。 */
-  workspaceId?: string;
-  workspaceRoots?: string[];
-};
-
-/** sidechat.open 响应：分支 meta 投影 + fork 锚点信息（手机端据此切片种子
- *  历史、展示分叉缝）。forkSeedCount 为 fork 时从父会话继承的历史条数。 */
-export type SidechatOpenResult = SafeSessionMeta & {
-  forkSeedCount?: number;
-  forkAnchorText?: string;
-};
-
-export type ToolCallStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'canceled' | 'proposed';
-
-export interface PlanEntry {
-  content: string;
-  status: 'pending' | 'in_progress' | 'completed';
-  priority?: string;
-}
-
 export interface PermissionOptionViewLite {
   optionId: string;
   name: string;
   kind: string;
   description?: string;
-}
-
-/** 子代理任务卡过程事件（桌面 RemoteSubagentEvent 同构，kind 宽化为 string）。 */
-export interface RemoteSubagentEvent {
-  kind: string;
-  title: string;
-  detail?: string;
-}
-
-/** 子代理角色（桌面 SubagentRole 同构）：手机端只编辑 model，其余字段原样回传不丢。 */
-export interface SubagentRole {
-  slug: string;
-  displayName: string;
-  icon?: string;
-  description: string;
-  prompt: string;
-  tools?: string[];
-  /** 'inherit' = 不覆盖（引擎自身解析）。 */
-  model: string;
 }
 
 /** 子代理配置「生效进度」（桌面 SubagentApplyStatus 同构）：引擎级，主进程算是唯一
@@ -606,25 +323,6 @@ export interface SubagentApplyStatus {
   /** 最近一次下发的证据档（主进程 SSOT）：ack = 引擎回执 / assumed = 未回执或被拒。
    *  与 pending/degraded 正交 —— pending=0 也可能带 evidence（只记「最近一次」）。 */
   evidence?: 'ack' | 'assumed';
-}
-
-/** 子代理过程流条目（桌面 SubagentTranscriptEntry 同构投影，字段已按远端上限截断）。 */
-export interface RemoteTranscriptEntry {
-  seq: number;
-  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice';
-  text?: string;
-  input?: string;
-  output?: string;
-  toolCallId?: string;
-  toolKind?: string;
-  /** 引擎原始工具名（与展示目标 `text` 分离；旧数据缺省时按 `text` 兜底）。 */
-  toolName?: string;
-  /** 工具执行中增量输出标记：true 时即使已有 output 仍为 in_progress。 */
-  streaming?: boolean;
-  /** notice 条目的严重级别。 */
-  noticeLevel?: 'info' | 'warning' | 'error';
-  ok?: boolean;
-  ts: number;
 }
 
 /** session.taskProgress 推送：桌面 @shared/remote 同名类型再导出（防手抄分叉）。 */
@@ -694,125 +392,6 @@ export interface RemoteWorkflowRunView {
   summary?: string;
   error?: string;
 }
-
-/** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带。
- *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
-export interface RemoteTaskCardView {
-  /** 原始派发任务，与回执/结果分开保留。 */
-  taskPrompt?: string;
-  taskPromptTruncated?: boolean;
-  /** 引擎未下发任务书（中性占位；与 taskPrompt 互斥）。 */
-  taskPromptMissing?: boolean;
-  /** oh-my-pi headless 子代理强制免审批标（原样透传）。 */
-  autoApproved?: boolean;
-  /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
-  receipt?: boolean;
-  /** 后台子代理标记（与 ToolCallContent.background 同源）：
-   *  跨回合在引擎侧后台运行，真终态由引擎后续事件驱动。 */
-  background?: boolean;
-  /** 跟踪能力（源 ToolCallContent.bgTracking）：detached = 引擎无逐任务终态事件，
-   *  手机端据此渲染中性「已派发 · 不再跟踪」微标（与桌面同判据，见 @shared/taskExecBadge）。 */
-  bgTracking?: 'live' | 'detached';
-  /** 兜底收尾标记（源 ToolCallContent.bgFallbackSettled）：回合结束兜底收敛，
-   *  手机端据此渲染「可能仍在引擎侧继续」的中性说明（后续引擎帧到达即由折叠层擦除）。 */
-  bgFallbackSettled?: boolean;
-  /** 后台任务等待卡标记（原样透传，源 UnifiedMessage.content.bgWait）：卡头图标
-   *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
-  wait?: boolean;
-  /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
-  /** `activity` = 子代理存活信号（`@shared/subagentLiveness`；已折算成 `idleMs`）。 */
-  progress?: {
-    line?: string;
-    tail?: string[];
-    events?: RemoteSubagentEvent[];
-    transcript?: RemoteTranscriptEntry[];
-    activity?: RemoteSubagentActivity;
-  };
-  /** 大正文「未随帧下发」标记（truthy-only，只发 true；缺省即已内联）：
-   *  终态且超阈值的字段不随投影下发，手机端展开时经 `session.messageBody` 取回全文。
-   *  标记 ≠ 截断：数据层仍是全文，只是把传输时机从「进会话」挪到「展开」。 */
-  eventsDeferred?: true;
-  tailDeferred?: true;
-  transcriptDeferred?: true;
-  /** 子代理实际模型与执行统计。 */
-  subagent?: {
-    model?: string;
-    /** 引擎侧同级唯一子代理名（dsh catalog v3；与 ToolCallContent.subagent.name 同源）。 */
-    name?: string;
-    /** 模型来源：engine = 引擎自报（权威，claude 的 resolvedModel / codex spawn item 的 model）；
-     *  inherited = 引擎未报，按引擎语义（子代理继承主模型）推断 —— 卡面必须以 ≈ 与权威值区分
-     *  渲染，不得伪装成实测值（与桌面 ToolCallContent.subagent.modelSource 同形同口径）。 */
-    modelSource?: 'engine' | 'inherited' | 'configured';
-    modelsUsed?: string[];
-    /** 本应用为该角色配置的模型 + 是否发生漂移（与桌面 ToolCallContent.subagent 同源）。 */
-    configured?: string;
-    drift?: boolean;
-    /** 子代理类别（各引擎派发入参的类别名，卡头徽标数据源）。 */
-    agentType?: string;
-    /** 引擎侧子代理 id（单独取消的寻址键；不是展示字段）。批量派发一张卡多个 id。 */
-    ids?: string[];
-    /** 该卡全部成员 id（含已终态；完整历史按 [0] 寻址）。 */
-    transcriptIds?: string[];
-    stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
-    /** 拆卡重试代次（仅拆卡路径；折叠层据此 reset 旧 run 的转录/正文）。 */
-    runEpoch?: number;
-    /** 结果正文来源（preview 时卡面显示「预览」中性标注）。 */
-    resultSource?: 'output' | 'preview' | 'merge';
-  };
-}
-
-/** Claude Code Monitor 工具的监控任务视图（桌面 MonitorTaskView 同构投影）。
- *  手机端只读展示：目标、有界事件尾部、状态、超时。`target` 是命令原文/URL；
- *  `events` 原样下发（主进程已按 50 条有界，数据层不截断）。
- *  **不带 startedAt**：耗时一律用主进程算好的 `elapsedMs`（契约 347，禁止跨机时钟）。 */
-export interface RemoteMonitorView {
-  kind: 'command' | 'ws';
-  target: string;
-  timeoutMs: number;
-  elapsedMs?: number;
-  eventCount?: number;
-  lastEvent?: string;
-  events?: string[];
-  exitCode?: number;
-  timedOut?: boolean;
-}
-
-/** 技能提案条目（与 src/shared/remote.ts 的 RemoteSkillProposalItem 同步维护）。
- *  `skillMd` 是完整 SKILL.md 原文：内联或按需下发只影响传输时机，内容永不截断。 */
-export interface RemoteSkillProposalItem {
-  name: string;
-  kind: 'new' | 'improvement';
-  target?: string;
-  description: string;
-  evidence?: string[];
-  /** 完整 SKILL.md；`skillMdDeferred` 置位时缺省，展开时经 `session.messageBody` 取回。 */
-  skillMd?: string;
-  /** skillMd 未随帧下发（truthy-only）：终端态且超阈值。标记 ≠ 截断。 */
-  skillMdDeferred?: true;
-}
-
-/** 一次工具调用的技能提案视图（与桌面同构）。 */
-export interface RemoteSkillProposalsView {
-  items: RemoteSkillProposalItem[];
-}
-
-/** session.messageBody 返回 —— 单条工具调用的**全文正文**（按需拉取，替代随帧下发）。
- *  投影只带「未下发」标记时，展开卡片前用本方法取回；**恒回全文、永不截断**。
- *  与 src/shared/remote.ts 同步维护（R3 协议 parity 门禁配对）。 */
-export interface RemoteMessageBody {
-  detail?: string;
-  command?: string;
-  patch?: string;
-  diff?: { path: string; oldText?: string; newText?: string };
-  progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
-  /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
-  skillProposals?: RemoteSkillProposalsView;
-  /** 拆卡 runEpoch / 结果来源：延迟正文取回时用于判断 body 是否属于旧 run。 */
-  subagent?: { runEpoch?: number; resultSource?: 'output' | 'preview' | 'merge' };
-}
-
-/** 技能投影目标（桌面 @shared/types 的 SkillTargetId 同形镜像）。 */
-export type SkillTargetId = 'codex' | 'kimi' | 'claude' | 'opencode' | 'generic';
 
 /** skill.proposalSave 请求：只传定位信息，提案正文由主进程回读权威消息取得。
  *  `messageId` 是消息库主键（UnifiedMessage.id），不是 toolCallId。 */
@@ -929,18 +508,6 @@ export interface RemoteSkillProposalStatusRequest {
 export type RemoteSkillProposalStatusResult =
   | { ok: true; items: RemoteSkillProposalItemStatus[] }
   | { ok: false; code: string; error: string; items?: RemoteSkillProposalItemStatus[] };
-
-/** 选区引用魔法贴投影（桌面 shared/remote.ts RemoteSelectionRef 同构拷贝）：
- *  marker 由桌面主进程预计算，手机端直接用作气泡切分锚点；快照正文经
- *  session.selectionSnapshot 按需拉取。 */
-export interface RemoteSelectionRef {
-  id: string;
-  kind: 'code' | 'terminal' | 'annotation' | 'race_artifact';
-  marker: string;
-  name: string;
-  rangeLabel?: string;
-  path: string;
-}
 
 /** session.selectionSnapshot 返回的选区快照（桌面 shared/types.ts ChatSelection 同构拷贝）。 */
 export interface RemoteCodeSelection {
@@ -1147,59 +714,6 @@ export interface RemoteGoalView {
   updatedAtMs?: number;
 }
 
-/** 影子 git 判拒（桌面 ShadowRefusal 同构精简拷贝）：工作区级能力状态 ——
- *  该工作区的改动回退底座失效（盘根 / 工作树超限 / 影子仓库超限 / 规模扫描超时）。
- *
- *  ⚠️ **reason 联合类型必须与 `@shared/types.ShadowRefusal.reason` 逐字对齐**：
- *  本类型是手写拷贝、无 parity 守卫覆盖（`scripts/check-reuse.mjs` 的 R3 只比对
- *  它登记过的协议面），漏一个成员不会编译失败，只会让手机端把新 reason 落进
- *  `shadowRefusalRender` 的兜底分支、显示成「影子仓库超限」——**静默分裂**。
- *  改桌面侧那个联合类型时，务必同步这里。 */
-export interface RemoteShadowRefusal {
-  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout' | 'snapshot-failed';
-  /** 判拒时观测到的规模（drive-root / snapshot-failed 无）。 */
-  files?: number;
-  bytes?: number;
-}
-
-/** 塔（Tower）只读快照 —— 桌面 `TowerSnapshot` 的同构拷贝（契约：RPC 投影
- *  **不含任何绝对路径**；`worktree` 只给相对名）。字段与桌面逐项对齐，
- *  `check-reuse.mjs` 的 R3 parity 会校验两侧声明一致。 */
-export interface RemoteTowerSnapshot {
-  status: 'ok' | 'not-initialized' | 'unowned-legacy' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
-  base?: string;
-  mode?: string;
-  createdAt?: string;
-  missions: Array<{
-    id: string;
-    title: string;
-    kind: string;
-    status: string;
-    branch: string;
-    worktree: string;
-    owner?: string;
-    deps: string[];
-    tasksDone: number;
-    tasksTotal: number;
-    tasksDropped: number;
-    blocker?: string;
-    blockerCount: number;
-  }>;
-  roster: Array<{
-    name: string;
-    kind: string;
-    missionId?: string;
-    reviewTarget?: string;
-    died: boolean;
-    stoppedByUser: boolean;
-    deathStatus?: string;
-  }>;
-  reviewGate: Array<{ target: string; round: number; status: string; merge: string }>;
-  inboxCount: number;
-  findingsCount: number;
-  readAt: number;
-}
-
 /**
  * 塔收件箱 —— 桌面 `TowerInboxView` / `TowerInboxMessage` 的同构拷贝
  *（字段与桌面逐项对齐，`check-reuse.mjs` 的 R3 parity 校验两侧声明一致）。
@@ -1221,35 +735,6 @@ export interface RemoteTowerInboxView {
   reason?: 'not-initialized' | 'unreadable';
   messages: RemoteTowerInboxMessage[];
   omitted: number;
-}
-
-/** 跨引擎后台任务台账的远程投影（`SessionRuntimeView.backgroundTasks` 元素）。
- *  与 `src/shared/remote.ts` 的同名声明逐字段同构（R3 parity），仅依赖
- *  `@shared/backgroundTask` 的 kind/status 值域；`link` 已摊平为
- *  toolCallId/messageId，桌面专用重字段（outputTail/detail/lastEvent 等）不下发。 */
-export interface RemoteBackgroundTask {
-  id: string;
-  kind: BackgroundTaskKind;
-  status: BackgroundTaskStatus;
-  title: string;
-  subtitle?: string;
-  startedAt?: number;
-  updatedAt: number;
-  /** 主进程在**投影时刻**现算的已流逝毫秒 / 最终耗时。消费端以收帧时刻为锚点
-   *  本地外推，**绝不本地时钟减远端时间戳**（契约 347/44）。 */
-  elapsedMs?: number;
-  /** 终态任务在**投影时刻**已结算多久（ms）：保留窗按收帧锚点本地外推。 */
-  settledAgoMs?: number;
-  progressText?: string;
-  eventCount?: number;
-  exitCode?: number;
-  error?: string;
-  timedOut?: boolean;
-  cancellable: boolean;
-  tracking: 'live' | 'detached' | 'unknown';
-  owner?: 'engine' | 'host';
-  toolCallId?: string;
-  messageId?: string;
 }
 
 export interface SessionRuntimeView {
@@ -1361,97 +846,10 @@ export type {
 /** 赛马角色配置投影：canonical 的 engine 是 EngineId 联合，移端按 string 放宽。 */
 export type RemoteRaceRoleConfig = Omit<SharedRemoteRaceRoleConfig, 'engine'> & { engine: EngineId };
 
-/** 会话摘要（session.digests；桌面 src/shared/remote.ts SessionDigest 同构拷贝）：
- *  首页卡片 = 总控台同款驾驶舱的数据源 —— 上下文占用环 / todo 计划进度 /
- *  当前执行内容一行文字。全部字段可缺省，按缺省隐藏。 */
-export interface SessionDigest {
-  id: string;
-  usage?: { used: number; size: number };
-  /** 引擎后台任务计数：首页会话行的「后台运行中」徽标数据源。digest 的陈旧判据是
-   *  消息文件签名，而 bg 变化不写消息 —— 服务端必须在 if/else 之后统一 overlay，
-   *  否则「后台任务启动之后才连上手机的会话」永远看不到徽标。 */
-  bg?: { alive: number; pending: number };
-  /** 后台任务台账存在非终态工作（含 XAgent 宿主任务与引擎台账任务，不污染 bg 计数以守契约 502）。 */
-  bgActive?: boolean;
-  /** 宿主派生 XAgent 子任务最近活动时间（含未回传/已结算留存时间，纯排序期冒泡用）。 */
-  xagentAt?: number;
-  plan?: { done: number; total: number };
-  activity?: string;
-}
-
 export interface EngineInfo {
   id: EngineId;
   label: string;
   available: boolean;
-}
-
-/** project.list 条目 — 桌面 NewSessionView 同口径（work 会话 cwd 去重）。 */
-export interface RemoteProjectEntry {
-  cwd: string;
-  name: string;
-}
-
-/** workspace.list 条目 — 多目录工作区。`folders` 是工作区成员的**显示名**（路径末段，
- *  如 `alpha`）：首页「N 目录」胶囊点开要能看到成员清单，而完整绝对路径属桌面磁盘
- *  结构，永不下发（与既有「路径不外发」同一隐私边界）。 */
-export interface RemoteWorkspaceEntry {
-  id: string;
-  name: string;
-  folderCount: number;
-  folders?: string[];
-}
-
-/** workspace.create 返回 — reused=true 表示该目录集合命中已有工作区实体，
- *  桌面侧直接复用（不产生重复实体）。 */
-export interface RemoteWorkspaceCreateResult {
-  workspace: RemoteWorkspaceEntry;
-  reused: boolean;
-}
-
-/** fs.browse 条目 — 目录浏览器条目（只列子目录，不含文件）。 */
-export interface RemoteFsEntry {
-  name: string;
-  path: string;
-  /** 修改时间戳（毫秒） */
-  mtime?: number;
-}
-
-/** fs.browse 返回 — path='' 表示根层（Windows 盘符列表）；parent 缺省 = 无上级。 */
-export interface RemoteFsListing {
-  path: string;
-  parent?: string;
-  dirs: RemoteFsEntry[];
-  truncated?: boolean;
-}
-
-/** fs.resolve 返回 — 相对文件引用解析出的工作区内绝对路径。 */
-export interface RemoteFsResolveResult {
-  path: string;
-}
-
-/** fs.tree 条目 — 手机端只读文件树节点（目录 + 文件）。 */
-export interface RemoteFsNode {
-  name: string;
-  path: string;
-  dir: boolean;
-}
-
-/** fs.tree 返回 — 单层条目超过 5000 时截断（防巨型目录撑破手机 RPC/渲染）。 */
-export interface RemoteFsTreeResult {
-  nodes: RemoteFsNode[];
-  truncated?: boolean;
-}
-
-/** fs.read 返回 — 手机端文件预览/编辑读取（默认截断 512KB；full=true 全量读，
- *  超 2MB 拒回 file_too_large 由手机端拒绝进入编辑）。imageUrl 命中时优先渲染图片。 */
-export interface RemoteFileContent {
-  path: string;
-  text: string;
-  truncated: boolean;
-  ext: string;
-  size: number;
-  binary?: boolean;
-  imageUrl?: string;
 }
 
 /** fs.exists 返回 — 已打开文件的失效探针（删除/重命名后预览与编辑态据此失效）。
@@ -1461,68 +859,7 @@ export interface RemoteFsExistsResult {
   exists: boolean;
 }
 
-/** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）+ 被忽略
- *  路径清单（文件树置灰）。ignored 目录整条折叠、叶子文件逐条（桌面同源）。 */
-export interface RemoteGitStatusResult {
-  status: Record<string, string>;
-  ignored: string[];
-  truncated?: boolean;
-}
-
-/** fs.gitBase 返回 — 文件相对 HEAD 的基准内容与状态（预览 git gutter 用）。 */
-export interface RemoteGitBaseContent {
-  base: string | null;
-  status: string;
-}
-
-/** session.changesList 条目 — 桌面 ChangeTracker 台账只读投影。 */
-export interface RemoteSessionChangeEntry {
-  path: string;
-  name: string;
-  adds: number;
-  dels: number;
-  status: 'modified' | 'added' | 'deleted' | 'accepted';
-  sessions: number;
-  tracked?: boolean;
-  /** 归属证据强度：confirmed = 有回合归因；suspected = 仅工具窗口 mtime（E4
-   *  疑似轨）；legacy = 旧台账或只有 touched、无回合记录。 */
-  confidence?: 'confirmed' | 'suspected' | 'legacy';
-  /** 回合落账后磁盘又被回合外改动（UI 可提示「外部修改」）。 */
-  externalModified?: boolean;
-  /** 回合统计里的「纯格式」增删近似（缺省 = 语言不安全或无法分解）。 */
-  formatting?: { adds: number; dels: number; only: boolean };
-}
-
-/** session.changesDiff 返回 — 单个变更文件的 before/after（null = 不存在）。 */
-export interface RemoteSessionChangeDiff {
-  path: string;
-  before: string | null;
-  after: string | null;
-  /** before/after 单侧超 512KB 时截断（防超大 diff 撑破手机 WebSocket）。 */
-  truncated?: boolean;
-}
-
 /** 「回退到某提问」预览投影（session.undoPreview）。 */
-/** 回退预览里「不会回退」的逐文件原因（与桌面 `UndoSkipReason` 同形）。 */
-export type RemoteUndoSkipReason =
-  | 'shared-no-attribution'
-  | 'external-after-claim'
-  | 'git-invisible'
-  | 'suspect-only'
-  | 'merge-conflict';
-
-export interface RemoteUndoPreview {
-  files: RemoteSessionChangeEntry[];
-  unattributed: number;
-  /** 回合落账后又被外部改写的绝对路径（仅提示，不阻断）。 */
-  stale?: string[];
-  /** 无法判断是否被外部改写的绝对路径（不是 stale）。 */
-  unknown?: string[];
-  /** 本次回退会主动跳过的文件 → 原因（仅提示，不阻断）。 */
-  skipped?: Record<string, RemoteUndoSkipReason>;
-  /** 该提问属于进行中的回合（steer）：回退会一并撤销本回合更早的编辑。 */
-  sharedTurn?: boolean;
-}
 
 /** session.undo 返回（被移除的提问文本与附件，供输入框回填）。 */
 export interface RemoteUndoResult {
@@ -1540,15 +877,6 @@ export interface RemoteUndoResult {
   sentAsGoal?: boolean;
 }
 
-/** slash.list 返回 — 斜线命令候选投影（桌面 shared/remote.ts 同构拷贝）。 */
-export interface RemoteSlashItem {
-  name: string;
-  description: string;
-  kind: 'skill' | 'command' | 'builtin';
-  scope: 'global' | 'project';
-}
-
-
 /** session.workspaceUpdate 返回 — 与桌面投影同构；ambiguous 命中多个同名
  *  工作区实体时让用户选择后带 workspaceId 重试；untrusted 需先 trust.confirm。 */
 export interface RemoteSessionWorkspaceUpdateResult {
@@ -1556,19 +884,6 @@ export interface RemoteSessionWorkspaceUpdateResult {
   ambiguous?: RemoteWorkspaceEntry[];
   untrusted?: { engine: EngineId; cwd: string };
 }
-
-/** session.send 附件载荷（图片或文档，base64；主进程落盘后走既有附件管线）。
- *  图片走 png/jpeg/webp/gif；文档按 `@shared/mobileAttachmentPolicy` 的白名单
- *  （pdf / office / 文本 / 代码）归一后落盘。 */
-export interface RemoteUserAttachment {
-  name?: string;
-  mime: string;
-  dataBase64: string;
-}
-
-/** 定时任务附件：桌面已有路径（string）或手机新上传的图片/文档载荷（base64）。 */
-export type RemoteCronAttachment = string | RemoteUserAttachment;
-
 
 export interface PendingApproval {
   sessionId: string;
@@ -1627,32 +942,9 @@ export interface ComputerActionPreview {
   outbound?: { captures: string; endpoint: string };
 }
 
-/** 浏览器 PushSubscription.toJSON() 形态；push.register RPC 提交给桌面。 */
-export interface WebPushSubscription {
-  endpoint: string;
-  expirationTime?: number | null;
-  keys: { p256dh: string; auth: string };
-}
-
-/** push.config RPC 响应。 */
-export interface WebPushConfig {
-  supported: boolean;
-  publicKey: string;
-}
-
 /** push.status RPC 响应：桌面侧当前设备是否有订阅。 */
 export interface WebPushStatus {
   registered: boolean;
-}
-
-/** 推送订阅设备管理视图（与桌面端同构）。 */
-export interface RemotePushDeviceView {
-  deviceId: string;
-  deviceName: string;
-  endpointHost: string;
-  createdAt: number;
-  updatedAt: number;
-  lastSeenAt?: number;
 }
 
 export interface RemoteNotificationItem {
@@ -1684,18 +976,6 @@ export interface PublicEngineDefaults {
   agentPreset?: string;
 }
 
-export interface RemoteEngineModelOption {
-  value: string;
-  /** 预拼长名（`provider / 展示名`）—— 语义不变；短名由
-   *  `@shared/modelCatalog.modelOptionsFromWire` 在消费侧派生。 */
-  label: string;
-  efforts: string[];
-  /** 引擎权威 provider id（分组键）。缺省 = 该引擎无 provider 概念。 */
-  provider?: string;
-  /** provider 友好名（组头文案）。缺省回落 provider。 */
-  providerLabel?: string;
-}
-
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
 export type RemoteEngineSettingsCatalog = Partial<
   Record<
@@ -1724,45 +1004,6 @@ export type RemoteEngineSettingsCatalog = Partial<
   >
 >;
 
-/** 模型展示管理行（`visibility.rows`）：与桌面设置页的 `VisibilityRow` 同形同源。
- *  `label` 是**裸展示名**，provider 分组靠 `providerID`/`providerName`，严禁切分 label。 */
-export interface RemoteVisibilityRow {
-  slug: string;
-  providerID: string;
-  providerName: string;
-  label: string;
-  contextWindow?: number;
-}
-
-export type STTProviderType = 'tencent-asr' | 'gemini-vertex';
-
-export interface PublicTencentASRCredentials {
-  secretId: string;
-  hasSecretKey: boolean;
-  appId?: string;
-  engineModelType?: string;
-  hotwordId?: string;
-}
-
-/** Vertex 脱敏公开凭据：只给配置状态，私钥永不下发（hasPrivateKey 供手机端判断是否已配好）。 */
-export interface PublicVertexCredentials {
-  projectId: string;
-  location: string;
-  clientEmail: string;
-  hasPrivateKey: boolean;
-}
-
-export interface PublicSTTSettings {
-  enabled: boolean;
-  provider: STTProviderType;
-  /** Vertex 专用：识别语言偏置（BCP-47，空数组 = 自动检测并允许代码混合）。 */
-  languageCodes: string[];
-  /** Vertex 专用：自定义词汇偏置。 */
-  customVocabulary: string[];
-  vertex?: PublicVertexCredentials;
-  tencentAsr?: PublicTencentASRCredentials;
-}
-
 export interface PublicSTTSettingsPatch {
   enabled?: boolean;
   provider?: STTProviderType;
@@ -1784,11 +1025,6 @@ export interface PublicSTTSettingsPatch {
     engineModelType?: string;
     hotwordId?: string;
   };
-}
-
-export interface DeviceMonitorSettings {
-  thresholdPercent: number;
-  minDurationSec: number;
 }
 
 export interface PublicSettings {
@@ -1900,12 +1136,6 @@ export type PublicSettingsPatch = Partial<
   ompHiddenModelsDelta?: HiddenModelsDelta;
 };
 
-/** 模型展示黑名单增量（与 `@shared/remote` 的 `HiddenModelsDelta` 同构）。 */
-export interface HiddenModelsDelta {
-  add?: string[];
-  remove?: string[];
-}
-
 export interface RemoteCronTask {
   id: string;
   name: string;
@@ -1947,89 +1177,10 @@ export interface RemoteCronTask {
 
 // ------------------------------------------------------------ cron runs（多目标批量任务运行台账）
 
-/** 交接口径的值域（桌面 `@shared/types` 的 `EngineSwitchHandoverMode` **同形镜像**；
- *  check-reuse 的 R3 按**文本**比对声明，故这里必须同名同形，不能写成字面量联合）。
- *  keep-prose = 正文全留、工具输出按目标可用窗口回填；cron 自动交接装不下时走它。
- *  **`recent` 已删除**（2026-09-27）；但**旧持久化台账里可能仍有**，展示侧须有「旧档」
- *  兜底文案，不得让它落进 else 被报成 keep-prose。 */
-export type EngineSwitchHandoverMode = 'full' | 'keep-prose';
-
-export type CronRunItemStatus = 'pending' | 'dispatching' | 'running' | 'done' | 'error' | 'skipped' | 'canceled';
-
-export interface CronRunItem {
-  /** 当前目标会话（lazy fork 后更新为新 id）。 */
-  sessionId: string;
-  /** fork 前的原 id。 */
-  originSessionId?: string;
-  status: CronRunItemStatus;
-  /** 失败/跳过原因（摘要，不堆栈）。 */
-  error?: string;
-  /** 本次自动交接的实际口径（仅发生过换引擎的 item 写；运行台账披露用）。
-   *  - `truncated` = 轮内尾部硬截断（保底轮次仍超预算），droppedTurns 不反映它；
-   *  - 文本档写 `estTokens`（真实种子字符数按 1 token/字符 估算）；
-   *  - **原生档**（`native: true`，codec 写引擎原生会话文件）**不写 `estTokens`**：
-   *    其种子字符数含 base64 图片（一张 4MB 截图 ≈ 5.6M 字符），换算成 token 会夸大
-   *    数个数量级，改以 `toolCalls`/`images`/`imagesSkipped` 如实披露（与桌面同口径）。 */
-  handover?: {
-    mode: EngineSwitchHandoverMode;
-    turns: number;
-    droppedTurns: number;
-    estTokens?: number;
-    window?: number;
-    truncated?: boolean;
-    native?: boolean;
-    toolCalls?: number;
-    images?: number;
-    imagesSkipped?: number;
-    /** keep-prose 的真实取舍（桌面同构）：保留完整输出 / 只剩标题行 / 其中子代理结论条数。 */
-    keptToolOutputs?: number;
-    droppedToolOutputs?: number;
-    keptSubagentOutputs?: number;
-  };
-  startedAt?: number;
-  endedAt?: number;
-}
-
-export interface CronRun {
-  id: string;
-  taskId: string;
-  firedAt: number;
-  trigger: 'schedule' | 'manual';
-  /** partial = 有成功有失败；error = 全部失败。 */
-  status: 'running' | 'done' | 'partial' | 'error' | 'canceled';
-  /** 应用退出中断自愈标记（启动时 zombie 收敛打出；旧桌面可能不下发，消费方按缺省 false 处理）。 */
-  interrupted?: boolean;
-  items: CronRunItem[];
-  endedAt?: number;
-}
-
 export interface UsageStatsQuery {
   startTs: number;
   endTs: number;
   engine?: string;
-}
-
-export interface UsageBucket {
-  ts: number;
-  questions: number;
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  costUsd: number;
-}
-
-export interface ModelUsageRow {
-  model: string;
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  costUsd: number;
-  /** 「自动合并」开启时才有：整组无命中费率 → 渲染「—」。 */
-  unpriced?: boolean;
-  /** 「自动合并」开启时才有：有价+无价混存 → 渲染「≥」。 */
-  costPartial?: boolean;
 }
 
 export interface EngineUsageRow {
@@ -2056,123 +1207,6 @@ export interface UsageStatsResult {
   };
   byModel: ModelUsageRow[];
   byEngine: EngineUsageRow[];
-}
-
-export interface SessionModelCost {
-  model: string;
-  costUsd: number;
-  input: number;
-  output: number;
-  cached: number;
-  /** true = 该模型未匹配到费率（有实际用量但算不出价）→ 渲染层显示「—」而非 `¥0`。 */
-  unpriced?: boolean;
-  /** true = 该行有价+无价混存（自动合并把多来源并一行时）→ 金额为下限，加「≥」。 */
-  costPartial?: boolean;
-}
-
-export interface SessionUsageCost {
-  costUsd: number;
-  costPartial: boolean;
-  byModel: SessionModelCost[];
-  /** genMs = 台账行携带的派生流生成时长；rateMs / rateOutput = 可信输出速率样本。 */
-  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number; rateMs?: number; rateOutput?: number };
-  /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
-   *  会话消耗合计；costUsd 已并入总额与 byModel。genMs = LLM 耗时，
-   *  rateMs / rateOutput = 纯输出速率样本（旧快照缺省）。 */
-  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number; rateMs?: number; rateOutput?: number };
-  /** 存量回算的派生流生成时长（历史字段：ACP 时代 omp 会话只读回算；当前主进程
-   *  不再产出，仅旧快照可能携带；只进速率分母不进分子）。 */
-  backfillGenMs?: number;
-}
-
-/** 单回合预估费用（远程 RPC `session.turnUsageCosts`）。与桌面
- *  `TurnUsageCost` 同口径：费率表与算价代码恒留在主进程，手机端只取结果。 */
-export interface RemoteTurnUsageCost {
-  /** turn_end 消息 id（结果按它回填）。 */
-  messageId: string;
-  /** 原币金额（单位与 currency 一致）。 */
-  cost: number;
-  /** 费率条目原币。 */
-  currency: 'usd' | 'cny';
-}
-
-export type QuotaProviderId = 'kimi' | 'minimax' | 'deepseek';
-
-export interface QuotaTierInfo {
-  name: 'five_hour' | 'weekly';
-  utilization: number;
-  resetsAt?: number;
-}
-
-export interface ProviderQuotaInfo {
-  provider: QuotaProviderId;
-  ok: boolean;
-  error?: string;
-  tiers?: QuotaTierInfo[];
-  balances?: Array<{ currency: string; amount: number }>;
-  queriedAt: number;
-}
-export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
-
-/**
- * 配额通道（与桌面 `@shared/types` 同源）：
- * `gemini-argon` = Gemini 4 Argon 的独立周桶，必须与 `gemini` 主池**分开**分组
- * 展示（独立第 3 徽标组）；两者 window.id 同为 'weekly'，只有 channel 能区分。
- */
-export type OmpQuotaChannel = 'claude' | 'gemini' | 'gemini-argon';
-
-export interface OmpQuotaWindow {
-  family?: OmpModelFamily;
-  /** 分组/去重键；旧版桌面投影可能缺省 → 回落 `family`。 */
-  channel?: OmpQuotaChannel;
-  windowId: string;
-  windowLabel: string;
-  remainingFraction: number | undefined;
-  resetsAt: number | undefined;
-  /** 可选通道展示名（如 Antigravity 的 thirdParty 归入 claude 通道后展示
-   *  「Claude / GPT」）；缺省回落通道徽标名，旧数据行为不变。 */
-  channelLabel?: string;
-  status: string;
-}
-
-export interface OmpAccountQuota {
-  /** 账号展示名（如 Antigravity 账号槽位「账号 1」）；缺省回落 email。 */
-  label?: string;
-  email?: string;
-  windows: OmpQuotaWindow[];
-  /** true = 账号已存在、额度仍在后台查询（首屏先出账号卡）。 */
-  pending?: boolean;
-}
-
-export interface OmpQuota {
-  ok: boolean;
-  error?: string;
-  accounts: OmpAccountQuota[];
-  queriedAt: number;
-}
-
-export interface AuthResult {
-  ok: true;
-  protocolVersion: number;
-  deviceId: string;
-  deviceName: string;
-  hostName: string;
-  appVersion: string;
-  deviceToken?: string;
-  /** 桌面当前生效的全部中继候选（多归）；每次 auth 成功刷新本机候选列表。 */
-  relays?: string[];
-}
-
-export interface PairingOffer {
-  v: 1;
-  protocolVersion: 1;
-  relay: string;
-  /** 全部候选中继（含主地址，多归）；缺省回退 [relay]。 */
-  relays?: string[];
-  hostId: string;
-  invite: string;
-  expiresAt: number;
-  hostName: string;
 }
 
 /** 已配对上下文  独立 PWA/浏览器上下文的一次性迁移码（10 分钟有效）。 */
@@ -2249,19 +1283,3 @@ export interface RemoteBootVerdict {
   errors?: { scope: string; name?: string; message: string }[];
 }
 
-/** session.getTurnOutline 单条回合目录投影（全量历史轻量摘要，不含工具调用大报文）。 */
-export interface RemoteTurnOutlineItem {
-  id: string;
-  turnIndex: number;
-  msgIndex: number;
-  question: string;
-  imageOnly?: boolean;
-  heading?: string;
-  snippet?: string;
-}
-
-/** session.getTurnOutline 返回体。 */
-export interface RemoteTurnOutlineResult {
-  totalMessages: number;
-  items: RemoteTurnOutlineItem[];
-}

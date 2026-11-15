@@ -4,10 +4,6 @@
     "D4|src/main/race/RaceManager.ts->src/main/engine/SessionManager.ts",
     "D4|src/main/race/RaceManager.ts->src/main/engine/automatedPromptGuard.ts",
     "D4|src/main/race/RaceOrchestrator.ts->src/main/engine/automatedPromptGuard.ts",
-    "D6|src/main/composition/desktop.ts->src/main/cron/CronService.ts",
-    "D6|src/main/composition/desktop.ts->src/main/race/RaceManager.ts",
-    "D6|src/main/composition/full.ts->src/main/cron/CronService.ts",
-    "D6|src/main/composition/full.ts->src/main/race/RaceManager.ts",
     "D6|src/main/remoteHost.ts->src/main/race/RaceManager.ts"
   ],
   "cycles": [
@@ -79,6 +75,12 @@
       "reason": "Stage 4: move shared SpawnSpec to cliSpawnSpec.ts to eliminate all D5 cross-engine dependencies",
       "added": 0,
       "removed": 2
+    },
+    {
+      "date": "2026-11-15",
+      "reason": "Phase 0.1: remove dead Phase X parallel composition and command stubs",
+      "added": 0,
+      "removed": 4
     }
   ]
 }
