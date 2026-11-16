@@ -2,7 +2,7 @@ import { isContextOverflow } from '@shared/contextWindowNotice';
 import { qoderContextWindowFromModelId } from '@shared/qoderModel';
 import type { EngineId, KimiCatalogModel } from '@shared/types';
 
-import type { ChatState } from './chatStore';
+import type { ChatState } from './chatStoreTypes';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 
 type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;

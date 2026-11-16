@@ -1,5 +1,5 @@
 import type { EngineEvent, EngineEventEnvelope, PromptOrigin, UnifiedMessage } from '@shared/types';
-import type { ChatState } from './chatStore';
+import type { ChatState } from './chatStoreTypes';
 import { rlog } from '../log/logger';
 
 type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;

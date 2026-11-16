@@ -15,7 +15,7 @@ import { raceOutcome } from '@shared/race';
 import { raceRoleKey, translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
-import { announceSystem, autoTitleIfDefault, useChatStore } from './chatStore';
+import { getChatRaceBridge } from './chatRaceBridge';
 
 interface RaceState {
   /** raceId → 最新快照（编排事件就地合并；缺失时整体拉取）。 */
@@ -150,7 +150,7 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         next.sessions = { ...next.sessions, [event.role]: event.sessionId };
         // 角色会话由主进程创建，renderer 会话表未收录 → 拉一次，
         // 使泳道能读到该会话真实运行状态（后续 session.status 实时更新）。
-        void window.cyberslots.sessionList().then((sessions) => useChatStore.setState({ sessions }));
+        void window.cyberslots.sessionList().then((sessions) => getChatRaceBridge().setSessions(sessions));
         break;
       }
       case 'race.artifacts':
@@ -160,7 +160,10 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         next.eliminated = [...(g.eliminated ?? []), event.role];
         // 剔除痕迹回流宿主对话；若错误横幅正是被剔者贡献的，一并清掉。
         if (g.parentSessionId) {
-          announceSystem(g.parentSessionId, translate('raceAnnounceEliminated', { role: translate(raceRoleKey(event.role)) }));
+          getChatRaceBridge().announceSystem(
+            g.parentSessionId,
+            translate('raceAnnounceEliminated', { role: translate(raceRoleKey(event.role)) }),
+          );
         }
         return { races: { ...s.races, [raceId]: next }, errors: { ...s.errors, [raceId]: undefined } };
       }
@@ -199,7 +202,7 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         if (parentSessionId && g.finalPlan) {
           const sid = parentSessionId;
           const plan = g.finalPlan;
-          void useChatStore.getState().sendRaceResult(sid, {
+          void getChatRaceBridge().sendRaceResult(sid, {
             raceId: g.id,
             prompt: g.prompt,
             finalPlan: plan,
@@ -211,7 +214,7 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
           }).catch((err) => {
             rlog.error('race', 'sendRaceResult failed, fallback to announce', { raceId: g.id }, err);
             // 降级：发不出去至少留一条公告，用户知道赛马完成了。
-            announceSystem(
+            getChatRaceBridge().announceSystem(
               sid,
               event.overridden
                 ? translate('raceAnnounceDoneDeliveredOverride', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
@@ -224,7 +227,7 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
           });
         } else if (parentSessionId) {
           // 无最终方案（中止/修复耗尽）→ 仍发公告告知用户。
-          announceSystem(
+          getChatRaceBridge().announceSystem(
             parentSessionId,
             event.overridden
               ? translate('raceAnnounceDoneDeliveredOverride', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
@@ -302,7 +305,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     // workspaceTrust 预查：任一参赛引擎未信任该目录 → 弹信任框，确认后重试整场。
     const trustEngines = [...new Set(Object.values(roles).map((r) => r?.engine).filter((e): e is NonNullable<typeof e> => !!e))];
     // 自动信任开启时跳过预查 — 主进程 create 卡口会逐会话静默落信任。
-    const autoTrust = useChatStore.getState().settings?.workspaceAutoTrust ?? false;
+    const autoTrust = getChatRaceBridge().getWorkspaceAutoTrust();
     for (const engine of autoTrust ? [] : trustEngines) {
       const chk = await window.cyberslots.trustCheck({ engine, cwd }).catch(() => undefined);
       if (chk && !chk.trusted) {
@@ -322,9 +325,9 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     // 发起痕迹回流宿主对话 —— 历史里能翻到"这里跑过一场赛马"。
     if (parentSessionId) {
       const announceKey = roles?.racerC ? 'raceAnnounceStartedThree' : 'raceAnnounceStarted';
-      announceSystem(parentSessionId, translate(announceKey, { prompt: prompt.slice(0, 40) }));
+      getChatRaceBridge().announceSystem(parentSessionId, translate(announceKey, { prompt: prompt.slice(0, 40) }));
       // 无提问直发赛马：宿主对话仍是默认标题时，用赛马任务当首条消息命名。
-      autoTitleIfDefault(parentSessionId, prompt);
+      getChatRaceBridge().autoTitleIfDefault(parentSessionId, prompt);
     }
     set((s) => ({
       races: { ...s.races, [g.id]: g },
@@ -336,7 +339,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   },
 
   openRace(raceId) {
-    const activeSessionId = useChatStore.getState().activeSessionId;
+    const activeSessionId = getChatRaceBridge().getActiveSessionId();
     set((s) => ({
       activeRaceId: raceId,
       ...(activeSessionId ? { raceViews: { ...s.raceViews, [activeSessionId]: raceId } } : {}),
