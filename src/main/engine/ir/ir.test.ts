@@ -62,6 +62,23 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
       { kind: 'goal.update', goal: null },
       { kind: 'background.status', change: 'started', alive: 1, pending: 0 },
       {
+        kind: 'background.task.upsert',
+        task: {
+          id: 'bg-1',
+          engine: 'omp',
+          kind: 'subagent',
+          status: 'running',
+          title: 'worker',
+          updatedAt: 1,
+          cancellable: true,
+          tracking: 'live',
+          source: 'engine',
+        },
+      },
+      { kind: 'background.task.settled', taskId: 'bg-1', status: 'completed' },
+      { kind: 'background.task.lost', reason: 'exit' },
+      { kind: 'background.task.reset' },
+      {
         kind: 'turn.retry.scheduled',
         turnId: 1,
         retryId: 'r-1',

@@ -148,6 +148,18 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
         errors.push('background.status 缺少有限数值 alive / pending');
       }
       break;
+    case 'background.task.upsert':
+      if (!isPlainRecord(f.task) || !isNonEmptyStr(f.task.id)) {
+        errors.push('background.task.upsert.task 缺少 id');
+      }
+      break;
+    case 'background.task.settled':
+      if (!isNonEmptyStr(f.taskId)) errors.push('background.task.settled 缺少 taskId');
+      if (!isNonEmptyStr(f.status)) errors.push('background.task.settled 缺少 status');
+      break;
+    case 'background.task.lost':
+    case 'background.task.reset':
+      break;
     case 'turn.retry.scheduled':
       if (!isFiniteNum(f.turnId)) errors.push('turn.retry.scheduled 缺少 turnId');
       if (!isNonEmptyStr(f.retryId)) errors.push('turn.retry.scheduled 缺少 retryId');

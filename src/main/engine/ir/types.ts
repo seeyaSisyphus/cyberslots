@@ -14,6 +14,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import type { ErrorDetail, ErrorRawDetail } from '@shared/errorDetail';
+import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
 import type { ToolCardFrameMode } from '../lifecycle/toolCardController';
 export type { ToolCardFrameMode };
 
@@ -115,6 +116,18 @@ export type CanonicalFrame =
       pending: number;
       title?: string;
     }
+  | { kind: 'background.task.upsert'; task: BackgroundTaskView }
+  | {
+      kind: 'background.task.settled';
+      taskId: string;
+      status: BackgroundTaskStatus;
+      exitCode?: number;
+      error?: string;
+      timedOut?: boolean;
+      endedAt?: number;
+    }
+  | { kind: 'background.task.lost'; reason?: string }
+  | { kind: 'background.task.reset' }
   | {
       kind: 'turn.retry.scheduled';
       turnId: number;
@@ -217,6 +230,10 @@ export const IR_FRAME_KINDS = [
   'tower.members',
   'goal.update',
   'background.status',
+  'background.task.upsert',
+  'background.task.settled',
+  'background.task.lost',
+  'background.task.reset',
   'turn.retry.scheduled',
   'turn.retry.started',
   'turn.retry.recovered',
