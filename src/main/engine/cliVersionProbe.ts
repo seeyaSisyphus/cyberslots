@@ -31,7 +31,7 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import type { SpawnSpec } from './cliSpawnSpec';
 import { spawnProbe } from './spawnProbe';
 
-function statFileIdentity(filePath: string): string | undefined {
+export function statFileIdentity(filePath: string): string | undefined {
   try {
     const st = statSync(filePath);
     if (!st.isFile()) return undefined;

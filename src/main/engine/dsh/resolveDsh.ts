@@ -36,7 +36,7 @@ import { classifyEntry, type CliInstallType } from '../cliInstallType';
 
 import type { DshConfigSnapshot } from '@shared/types';
 import { L } from '../../i18n';
-import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
+import { binaryStatFingerprint, createCliVersionProbe, parseCliSemverToken, statFileIdentity } from '../cliVersionProbe';
 import { spawnProbe } from '../spawnProbe';
 
 /** dsh 启动解析的输入（接线任务把 settings 字段映射进来；全部可选）。 */
@@ -327,6 +327,12 @@ const cliProbe = createCliVersionProbe<DshResolveInput>({
   },
   // 探测输入变化（cliPath / sourceDir 改动）即作废缓存 —— 沿用本文件原本的键口径。
   cacheKey: (input) => `${input.cliPath?.trim() ?? ''}|${input.sourceDir?.trim() ?? ''}`,
+  fingerprint: (input, resolved) => {
+    const src = input.sourceDir?.trim();
+    const pkgFp = src ? statFileIdentity(join(src, 'apps', 'cli', 'package.json')) : undefined;
+    const binFp = resolved ? binaryStatFingerprint(resolved.command, resolved.env, resolved.args) : undefined;
+    return `${pkgFp ?? ''}|${binFp ?? ''}`;
+  },
 });
 
 /** 版本探测：CLI 形态跑 `dsh --version`；源码树形态读根 package.json。
