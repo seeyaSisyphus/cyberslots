@@ -330,7 +330,7 @@ export type HostSessionEvent =
    *  渲染层指令）——渲染层按 id 命中队列项后走 steerQueued 全语义（steering
    *  标记 / user.echo 确认移除 / 不可注入降级队首）。手机入队时已把镜像 id 经
    *  clientId 传给桌面（两端同 id）；text 仅为兼容旧镜像的回退匹配键。
-   *  opId：远程 ack 回环关联 id（渲染层应用后经 remote:queue-op-ack 回执）。 */
+   *  opId 为旧回环关联字段（主进程 Outbox 接管后保留类型兼容）。 */
   | { type: 'remote.steer'; id: string; text: string; opId?: string }
   /** 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队桌面队列；
    *  未命中（本机项桌面本无对应）静默忽略（幂等：不存在即视为已删）。 */

@@ -16,7 +16,6 @@ vi.mock('./pendingMessages', () => ({
   scheduleMissingAnchorHydration: vi.fn(),
   triggerFoldResyncIfNeeded: vi.fn(),
 }));
-vi.mock('./remoteSteerAck', () => ({ handleRemoteSteerAck: vi.fn() }));
 vi.mock('./modelContextWindow', () => ({
   clearOverflowDismissIfResolved: vi.fn(),
   syncUsageContextWindow: vi.fn(),

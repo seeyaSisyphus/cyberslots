@@ -40,7 +40,6 @@ import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLed
 import { asSessionLifecycleFacet } from '../EngineAdapter';
 import { applyMarkReadMetaPatch, type MarkReadOptions } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
-import type { RemoteQueueAckTracker } from './remoteQueueAckTracker';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { LiveSession, RenderTarget } from './sessionTypes';
 import { extractUsageRows } from './sessionUsageLedgerCoordinator';
@@ -85,7 +84,6 @@ export interface LifecycleOpsHost {
   readonly undoingSessions: Set<string>;
   readonly retiredPromptMarks: Map<string, Set<string>>;
   readonly recoveredChangeSessions: Set<string>;
-  readonly remoteQueueAck: Pick<RemoteQueueAckTracker, 'ack' | 'forward'>;
   readonly queueCoordinator?: Pick<
     SessionQueueCoordinator,
     | 'enqueueCron'
@@ -547,17 +545,6 @@ export class SessionLifecycleOpsCoordinator {
     return '';
   }
 
-  ackRemoteQueueOp(opId: string, ok: boolean): void {
-    this.host.remoteQueueAck.ack(opId, ok);
-  }
-
-  private forwardRemoteQueueOp(
-    sessionId: string,
-    event: Extract<EngineEvent, { type: 'remote.enqueue' | 'remote.steer' | 'remote.remove' | 'remote.move' }>,
-  ): Promise<boolean> {
-    return this.host.remoteQueueAck.forward(sessionId, event);
-  }
-
   enqueueRemote(
     sessionId: string,
     text: string,
@@ -565,37 +552,23 @@ export class SessionLifecycleOpsCoordinator {
     clientId?: string,
     goal?: boolean,
   ): Promise<boolean> {
-    if (this.host.queueCoordinator) {
-      return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal);
-    }
-    return this.forwardRemoteQueueOp(sessionId, {
-      type: 'remote.enqueue',
-      text,
-      attachments,
-      clientId,
-      ...(goal ? { goal: true } : {}),
-    });
+    if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
+    return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal);
   }
 
   steerRemoteQueued(sessionId: string, id: string, text: string): Promise<boolean> {
-    if (this.host.queueCoordinator) {
-      return this.host.queueCoordinator.steerRemoteQueued(sessionId, id, text);
-    }
-    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.steer', id, text });
+    if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
+    return this.host.queueCoordinator.steerRemoteQueued(sessionId, id, text);
   }
 
   removeRemoteQueued(sessionId: string, id: string): Promise<boolean> {
-    if (this.host.queueCoordinator) {
-      return this.host.queueCoordinator.removeRemoteQueued(sessionId, id);
-    }
-    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.remove', id });
+    if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
+    return this.host.queueCoordinator.removeRemoteQueued(sessionId, id);
   }
 
   moveRemoteQueued(sessionId: string, id: string, to: number): Promise<boolean> {
-    if (this.host.queueCoordinator) {
-      return this.host.queueCoordinator.moveRemoteQueued(sessionId, id, to);
-    }
-    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.move', id, to });
+    if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
+    return this.host.queueCoordinator.moveRemoteQueued(sessionId, id, to);
   }
 
   rename(sessionId: string, title: string): void {

@@ -44,7 +44,6 @@ describe('desktopEventProjector', () => {
     (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
       sessionMarkRead: vi.fn(async () => {}),
       sessionMessagesGet: vi.fn(async () => []),
-      remoteQueueOpAck: vi.fn(async () => {}),
     };
     useChatStore.setState({
       sessions: [baseSession()],

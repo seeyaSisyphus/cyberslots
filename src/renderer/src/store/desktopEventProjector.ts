@@ -28,7 +28,6 @@ import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 import { rlog } from '../log/logger';
 import { isMainOwnedOutbox, isMainOwnedQueueEvent, scheduleOutboxPersist, scheduleQueueSync } from './outboxBridge';
 import { applySessionDispatchAborted, scheduleMissingAnchorHydration, triggerFoldResyncIfNeeded } from './pendingMessages';
-import { handleRemoteSteerAck } from './remoteSteerAck';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { useWebAcceptStore } from './webAcceptStore';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
@@ -682,27 +681,23 @@ function processDesktopEnvelope(
           ...(event.goal ? { goal: true } : {}),
         });
       }
-      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
     }
-    case 'remote.steer':
-      handleRemoteSteerAck(get, sessionId, event);
+    case 'remote.steer': {
+      const id = event.id ?? (get().queues[sessionId] ?? [])[0]?.id;
+      if (id) void get().steerQueued(sessionId, id);
       return;
+    }
     case 'remote.remove': {
       const target = (get().queues[sessionId] ?? []).find((q) => q.id === event.id);
-      if (target?.steering) {
-        if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, false);
-        return;
-      }
+      if (target?.steering) return;
       get().removeQueued(sessionId, event.id);
-      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
     }
     case 'remote.move': {
       const list = get().queues[sessionId] ?? [];
       const from = list.findIndex((q) => q.id === event.id);
       if (from >= 0 && from !== event.to) get().moveQueued(sessionId, from, event.to);
-      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
     }
     case 'session.dispatching':

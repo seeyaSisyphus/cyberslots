@@ -522,10 +522,6 @@ export const IPC = {
    *  消费队列项时发出，主进程转发手机（session.queueConsumed）供桥接 pending
    *  气泡；手动删除/编辑出队不发，手机端据此精确区分。 */
   remoteQueueConsumed: 'remote:queue-consumed',
-  /** renderer → main 远程队列操作回执（invoke）：渲染层应用 remote.enqueue /
-   *  steer / remove / move 指令后回执 opId，主进程据此落定 RPC 应答（ack =
-   *  渲染层已应用，不是「已转发」）。 */
-  remoteQueueOpAck: 'remote:queue-op-ack',
   outboxLoad: 'outbox:load',
   outboxSave: 'outbox:save',
   outboxSnapshot: 'outbox:snapshot',
@@ -2444,8 +2440,6 @@ export interface CyberSlotsApi {
   /** 队列项派发消费通知（fire-and-forget）：主进程转发手机 session.queueConsumed，
    *  供手机端把消失的队列行桥接成消息流 pending 气泡；失败静默。 */
   remoteQueueConsumed(entry: { sessionId: string; item: RemoteQueueConsumedItem }): void;
-  /** 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后回执 opId。 */
-  remoteQueueOpAck(opId: string, ok: boolean): Promise<void>;
   /** 主进程 OutboxStore 是否为唯一排队真源（显式标记，避免 test Proxy mock 误判）。 */
   readonly mainOwnedOutbox?: boolean;
   outboxEnqueue(req: OutboxEnqueueRequest): Promise<OutboxMutationResult>;

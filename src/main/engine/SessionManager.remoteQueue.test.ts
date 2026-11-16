@@ -1,13 +1,8 @@
 /**
- * SessionManager 远程队列回执（ack 回环）+ markPlanImplemented 回归测试 ——
- * 「手机端假成功」第二批修复：
+ * SessionManager 主进程权威 Outbox 队列 + markPlanImplemented 回归测试。
  *
- * A1. session.enqueue/removeQueued/moveQueued/steerQueued 的 ok 必须代表
- *     「渲染层已实际应用」（桌面队列是唯一权威），而不是「事件已转发」：
- *     - 渲染帧销毁/不可用时立即 reject（不等 5s 超时），RPC 层转错误码让手机走本机兜底；
- *     - 合批被 flushBatch 丢弃时在途操作立即失败；
- *     - 渲染层 remote:queue-op-ack 回执 ok=false 时 reject；
- *     - 回执超时（5s）reject。
+ * A1. session.enqueue/removeQueued/moveQueued/steerQueued 直接由主进程 OutboxStore
+ *     与 SessionQueueCoordinator 权威受理并持久化，无渲染窗亦可排队与按 clientId 幂等。
  * A2. markPlanImplemented 主进程直写磁盘后必须推送渲染层同步内存标记
  *    （否则渲染层陈旧内存防抖回写会把标记覆盖掉，按钮复活），且幂等。
  */
@@ -166,11 +161,6 @@ describe('SessionManager 远程队列与主进程权威 Outbox', () => {
     await expect(sm.moveRemoteQueued('s1', 'q1', 0)).rejects.toThrow(
       'queued item not found or currently steering',
     );
-  });
-
-  it('未知 opId 的回执静默忽略（幂等）', () => {
-    const sm = makeSM();
-    expect(() => sm.ackRemoteQueueOp('no-such-op', true)).not.toThrow();
   });
 });
 

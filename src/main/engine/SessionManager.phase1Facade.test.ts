@@ -58,7 +58,6 @@ function makeSM(): SessionManager {
 
 /** 公共入口 + 迁移前 fn.length（可选参数 `?` 计入，默认参数不计入）。 */
 const PUBLIC_FACADES: Array<[name: string, arity: number]> = [
-  ['ackRemoteQueueOp', 2],
   ['enqueueRemote', 5],
   ['steerRemoteQueued', 3],
   ['removeRemoteQueued', 2],
@@ -70,8 +69,6 @@ const PUBLIC_FACADES: Array<[name: string, arity: number]> = [
 
 /** 私有委托：只断言存在（签名由各自集成/单测覆盖）。 */
 const PRIVATE_DELEGATES = [
-  'forwardRemoteQueueOp',
-  'failDroppedRemoteOps',
   'stampTurnClock',
   'clearTurnClock',
   'trackPendingSteerEcho',
@@ -81,7 +78,7 @@ const PRIVATE_DELEGATES = [
 ];
 
 describe('Phase 1 门面 parity', () => {
-  it('8 个公共入口存在且 fn.length 不变', () => {
+  it('7 个公共入口存在且 fn.length 不变', () => {
     const sm = makeSM() as unknown as Record<string, unknown>;
     for (const [name, arity] of PUBLIC_FACADES) {
       expect(typeof sm[name], name).toBe('function');
@@ -89,7 +86,7 @@ describe('Phase 1 门面 parity', () => {
     }
   });
 
-  it('8 个私有委托存在', () => {
+  it('6 个私有委托存在', () => {
     const sm = makeSM() as unknown as Record<string, unknown>;
     for (const name of PRIVATE_DELEGATES) {
       expect(typeof sm[name], name).toBe('function');

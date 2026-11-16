@@ -88,7 +88,6 @@ import { type MarkReadOptions } from './session/markReadPatch';
 import { OutboxStore, type OutboxEnqueueInput, type OutboxMoveDirection } from '../outbox';
 import { CommandCausalityTracker, type CommandSettlement } from './session/commandCausality';
 import { SessionQueueCoordinator } from './session/sessionQueueCoordinator';
-import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
 import { hasOpenToolCards as messagesHaveOpenToolCards, TurnOrdering } from './session/turnOrdering';
@@ -677,12 +676,6 @@ export class SessionManager {
       now: () => Date.now(),
       newId: () => randomUUID(),
     });
-    // 回执台账的 host 全部晚绑定：attach() 在构造之后才设置 target，forward 也
-    // 会被测试替换（usageSeed/modelHeal/turnRetry 共 6 处 spy）。
-    this.remoteQueueAck = new RemoteQueueAckTracker({
-      isTargetUsable: () => !!this.target && !this.target.isDestroyed(),
-      send: (sessionId, event) => this.forward(sessionId, event),
-    });
     this.outbox = new OutboxStore({
       filePath: join(this.userDataDir, 'outbox.json'),
     });
@@ -847,7 +840,6 @@ export class SessionManager {
       getBatchTimer: () => this.batchTimer,
       setBatchTimer: (t) => { this.batchTimer = t; },
       getEngineEventTap: () => this.engineEventTap,
-      failDroppedRemoteOps: (batch) => this.failDroppedRemoteOps(batch),
       bgTasksFor: (sessionId) => this.bgTasksFor(sessionId),
       withSessionTurnId: (sessionId, event) => this.withSessionTurnId(sessionId, event),
       observeAgyRecovery: (sessionId, event) => this.agyRecovery.observe(sessionId, event),
@@ -1181,7 +1173,6 @@ export class SessionManager {
       undoingSessions: this.undoingSessions,
       retiredPromptMarks: this.retiredPromptMarks,
       recoveredChangeSessions: this.recoveredChangeSessions,
-      remoteQueueAck: this.remoteQueueAck,
       queueCoordinator: this.queueCoordinator,
       scanSettle: this.scanSettle,
       getTarget: () => this.target,
@@ -2657,28 +2648,9 @@ export class SessionManager {
     return this.lifecycleOpsCoordinator.enqueueCron(sessionId, text, attachments, taskName);
   }
 
-  /** 远程队列回执台账（deprecated compat；主进程 OutboxStore 接管后仅保留接口兼容）。 */
-  private readonly remoteQueueAck: RemoteQueueAckTracker;
   readonly outbox: OutboxStore;
   readonly commandCausality = new CommandCausalityTracker();
   private readonly queueCoordinator: SessionQueueCoordinator;
-
-  /** 渲染层回执入口（remote:queue-op-ack IPC）→ RemoteQueueAckTracker.ack。 */
-  ackRemoteQueueOp(opId: string, ok: boolean): void {
-    this.lifecycleOpsCoordinator.ackRemoteQueueOp(opId, ok);
-  }
-
-  private forwardRemoteQueueOp(
-    sessionId: string,
-    event: Extract<EngineEvent, { type: 'remote.enqueue' | 'remote.steer' | 'remote.remove' | 'remote.move' }>,
-  ): Promise<boolean> {
-    return this.remoteQueueAck.forward(sessionId, event);
-  }
-
-  /** 合批被丢弃时立即失败其中的远程队列操作（语义见 session/remoteQueueAckTracker）。 */
-  private failDroppedRemoteOps(batch: EngineEventEnvelope[]): void {
-    this.remoteQueueAck.failDropped(batch);
-  }
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO */
   enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string, goal?: boolean): Promise<boolean> {
@@ -3195,7 +3167,6 @@ export class SessionManager {
     this.usageLedgerCoordinator.clearAll();
     this.eventRouter.clearAll();
     this.steerEcho.clearAll();
-    this.remoteQueueAck.clearAll();
     this.queueCoordinator.clearAll();
     this.outbox.dispose();
     this.commandCausality.clearAll();
