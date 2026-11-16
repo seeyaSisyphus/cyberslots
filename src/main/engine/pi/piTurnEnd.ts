@@ -27,7 +27,7 @@ export interface PiTurnEndInput {
 }
 
 export interface PiTurnEndPayload {
-  type: 'turn.ended';
+  kind: 'turn.ended';
   turnId: number;
   stopReason: string;
   usage: UsageInfo | undefined;
@@ -38,7 +38,7 @@ export interface PiTurnEndPayload {
 export function buildPiTurnEnd(input: PiTurnEndInput): PiTurnEndPayload {
   const durationMs = input.turnStartAt ? input.now - input.turnStartAt : undefined;
   return {
-    type: 'turn.ended',
+    kind: 'turn.ended',
     turnId: input.turnId,
     stopReason: input.stopReason,
     usage: input.usage,

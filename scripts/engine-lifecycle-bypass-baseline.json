@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-16",
-  "reason": "Phase 1B: migrate antigravity onto TurnLifecycleKernel and PureWireDecoder",
+  "reason": "Phase 1B: migrate pi onto TurnLifecycleKernel and PureWireDecoder",
   "files": {
     "src/main/engine/kimi/KimiKapAdapter.ts": {
       "raw": 0,
@@ -22,12 +22,6 @@
       "terminal": 0,
       "rawSessionStatus": 1,
       "fingerprint": "1d0b0c332a3a9b29"
-    },
-    "src/main/engine/pi/piTurnEnd.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawTurnEnded": 1,
-      "fingerprint": "2093aaab8e09c32d"
     }
   }
 }

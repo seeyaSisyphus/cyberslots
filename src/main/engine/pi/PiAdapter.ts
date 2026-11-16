@@ -39,7 +39,6 @@ import type {
   Compactable,
   ContextWindowAware,
   EngineAdapter,
-  EngineEventSink,
   ForkSourceable,
   Forkable,
   InFlightUsageSnapshot,
@@ -49,7 +48,7 @@ import type {
 } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
-import { CanonicalLifecycleKernel, reportProtocolIssue } from '../ir';
+import { TurnLifecycleKernel, reportProtocolIssue, type EmittedEventSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
@@ -99,7 +98,6 @@ import {
   decodePiToolStartFrame,
   decodePiToolUpdateFrame,
   decodePiTurnEndFrame,
-  decodePiTurnStartedFrame,
   decodePiUiCardToCanonical,
   decodePiUsageFrame,
 } from './piWireDecoder';
@@ -181,7 +179,7 @@ export class PiAdapter
     ContextWindowAware
 {
   private readonly opts: PiAdapterOptions;
-  private readonly kernel: CanonicalLifecycleKernel;
+  private readonly kernel: TurnLifecycleKernel;
   private channel: PiChannel | undefined;
   private started = false;
   private disposed = false;
@@ -206,7 +204,7 @@ export class PiAdapter
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
   private spontaneous = false;
   private readonly toolArgs = new Map<string, Record<string, unknown>>();
-  /** 主工具卡控制器（经 CanonicalLifecycleKernel 驱动，开卡与终态均传显式 mode）。 */
+  /** 主工具卡控制器（经 TurnLifecycleKernel 驱动，开卡与终态均传显式 mode）。 */
   private readonly toolCards: ToolCardController;
   private readonly toolProgressAt = new Map<string, number>();
   private streamText = '';
@@ -235,9 +233,12 @@ export class PiAdapter
   /** 无原生撤回通道（`clear_queue` 是整队清空，不能按 id 撤单条）。 */
   private readonly modelSlugOf = (model: PiModel | undefined): string => piModelSlug(model);
 
-  constructor(opts: PiAdapterOptions, emit: EngineEventSink) {
+  private static nextKernelSeq = 0;
+
+  constructor(opts: PiAdapterOptions, emit: EmittedEventSink) {
     this.opts = opts;
-    this.kernel = new CanonicalLifecycleKernel({
+    this.kernel = new TurnLifecycleKernel({
+      sessionId: opts.resumeSessionId ?? `pi:${opts.cwd}#${++PiAdapter.nextKernelSeq}`,
       engine: 'pi',
       emit,
       toolCardOptions: {
@@ -1038,8 +1039,12 @@ export class PiAdapter
     this.clearPauseReasons();
     this.toolArgs.clear();
     this.toolProgressAt.clear();
-    this.kernel.ingest(decodePiTurnStartedFrame(this.turnId));
-    this.kernel.ingest(decodePiSessionStatusFrame('running'));
+    if (spontaneous) {
+      this.kernel.emitTurnStarted(this.turnId);
+      this.kernel.setStatus('running');
+    } else {
+      this.kernel.beginPrompt({ turnId: this.turnId });
+    }
     this.turnWatchdog.arm();
   }
 
@@ -1165,6 +1170,7 @@ export class PiAdapter
       await channel?.dispose();
     } finally {
       this.kernel.ingest(decodePiSessionStatusFrame('closed', 'engine-exited'));
+      this.kernel.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
     }
   }
 

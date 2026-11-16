@@ -16,7 +16,7 @@ describe('buildPiTurnEnd · backgroundKind 有才带', () => {
   it('★ 普通回合：载荷里没有 backgroundKind 键（不能把正常回答当后台任务结算）', () => {
     const payload = buildPiTurnEnd(BASE);
     expect('backgroundKind' in payload).toBe(false);
-    expect(Object.keys(payload).sort()).toEqual(['durationMs', 'stopReason', 'turnId', 'type', 'usage']);
+    expect(Object.keys(payload).sort()).toEqual(['durationMs', 'kind', 'stopReason', 'turnId', 'usage']);
   });
 
   it.each(['compact', 'goal-idle', 'task'] as const)('★ %s 回合：backgroundKind 原样带上', (kind) => {
@@ -45,7 +45,7 @@ describe('buildPiTurnEnd · 其余字段原样', () => {
     // UsageInfo 全字段可选，不需要任何类型断言（旁路断言会被引擎旁路棘轮判新增）。
     const usage = { inputTokens: 1, outputTokens: 2 };
     const payload = buildPiTurnEnd({ ...BASE, stopReason: 'aborted', usage });
-    expect(payload.type).toBe('turn.ended');
+    expect(payload.kind).toBe('turn.ended');
     expect(payload.turnId).toBe(3);
     expect(payload.stopReason).toBe('aborted');
     expect(payload.usage).toBe(usage);
