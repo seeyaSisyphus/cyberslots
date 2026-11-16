@@ -231,6 +231,95 @@ describe('promote 唯一合法路径', () => {
     expect(result.ledger.entries).toEqual(entries);
   });
 
+  it('结构 BLOCKING 只有「已人工审阅接受」才放行；INCONCLUSIVE 即便被接受也拒绝', () => {
+    const candidateRoot = join(temp, 'candidate');
+    const liveRoot = join(temp, 'live');
+    const archiveRoot = join(temp, 'archive');
+    const ledgerPathFor = ledgerFile();
+    fixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe' });
+    fixture(candidateRoot, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      modelId: 'model-a',
+      configProfile: 'probe-default',
+    });
+    const withStructural = (verdict: 'BLOCKING' | 'INCONCLUSIVE', accepted: boolean) => {
+      const evaluation = makePassEvaluation(candidateRoot, 'demo', ['turn'], 'REVIEW');
+      evaluation.scenarios = evaluation.scenarios.map((row) => ({
+        ...row,
+        structural: {
+          skipped: false,
+          verdict,
+          summary: { structural: 2, added: 2, removed: 0 },
+          ...(accepted
+            ? { accepted: { kind: 'structural-change', reason: '上游新增 attachedToThreadId（null）' } }
+            : {}),
+        },
+      }));
+      return evaluation;
+    };
+    const baseVerdict = {
+      blocking: [],
+      evidenceSha256: evidenceSha256('demo', ['turn'], candidateRoot),
+      engineVersionSource: 'probe',
+    };
+
+    // 已接受 → 放行（理由进 anomalies，且台账保留 accepted-structural-change）。
+    const accepted = promote({
+      candidateRoot,
+      liveRoot,
+      archiveRoot,
+      engine: 'demo',
+      verdict: {
+        ...baseVerdict,
+        reviewReason: '已逐条核对新增字段，均为可选/null',
+        evaluation: withStructural('BLOCKING', true),
+      },
+      stageExpected: stageStub(),
+      ledgerPath: ledgerPathFor,
+    });
+    expect(accepted.entry.version).toBe('2.0.0');
+
+    // 未标 accepted（审阅理由没进评估行）→ 拒绝。
+    const fresh = (): string => {
+      const path = join(temp, `ledger-${Math.random().toString(36).slice(2)}.json`);
+      writeLedger({ version: 1, entries: [] }, path);
+      return path;
+    };
+    expect(() =>
+      promote({
+        candidateRoot,
+        liveRoot,
+        archiveRoot: join(temp, 'archive2'),
+        engine: 'demo',
+        verdict: {
+          ...baseVerdict,
+          reviewReason: '只有理由，行上没 accepted',
+          evaluation: withStructural('BLOCKING', false),
+        },
+        stageExpected: stageStub(),
+        ledgerPath: fresh(),
+      }),
+    ).toThrow(/结构判定阻断/);
+
+    // INCONCLUSIVE（方差吃掉信号）即便标了 accepted 也拒绝。
+    expect(() =>
+      promote({
+        candidateRoot,
+        liveRoot,
+        archiveRoot: join(temp, 'archive3'),
+        engine: 'demo',
+        verdict: {
+          ...baseVerdict,
+          reviewReason: '想直接接受方差',
+          evaluation: withStructural('INCONCLUSIVE', true),
+        },
+        stageExpected: stageStub(),
+        ledgerPath: fresh(),
+      }),
+    ).toThrow(/结构判定阻断/);
+  });
+
   it('拒绝：无 evaluation / REVIEW 无理由 / wireSha 失配 / 缺 recordedAt / 无 verdict / blocking 非空 / sha 不一致 / flag 来源 / 非 recorded', () => {
     const candidateRoot = join(temp, 'candidate');
     const liveRoot = join(temp, 'live');

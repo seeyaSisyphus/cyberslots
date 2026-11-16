@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   ENGINE_REPLAY_TESTS,
+  acceptStructuralChanges,
   aggregateVerdict,
   evaluateCandidate,
   parseArgs,
@@ -188,6 +189,37 @@ describe('evaluateCandidate', () => {
     expect(report.scenarios[0].structural.verdict).toBe('BLOCKING');
   });
 
+  it('带 --accept-structural-change 时结构 BLOCKING 降级为 REVIEW 并记录审阅理由（差异事实不变）', () => {
+    const candidate = dir();
+    const baseline = dir();
+    writeScenario(candidate, 'kimi', 'basic-turn', { type: 'demo', n: 1, extra: true });
+    writeScenario(baseline, 'kimi', 'basic-turn', { type: 'demo', n: 1 });
+    const reason = '上游新增 extra 字段，已按 wire diff 逐条确认可接受';
+
+    const report = evaluateCandidate(
+      {
+        engine: 'kimi',
+        from: candidate,
+        out: join(dir(), 'report'),
+        dryRun: true,
+        timeoutSec: 1,
+        acceptStructuralChange: reason,
+      },
+      { baselineRoot: baseline, log: () => {} },
+    );
+    expect(report.overall.verdict).toBe('REVIEW');
+    expect(report.overall.structuralAccepted).toBe(true);
+    expect(report.acceptStructuralChange?.reason).toBe(reason);
+    expect(report.acceptStructuralChange?.scenarios).toEqual(['basic-turn']);
+    // 事实口径不变：结构差异计数与 BLOCKING 判定仍在，只是被显式接受。
+    expect(report.scenarios[0].structural.verdict).toBe('BLOCKING');
+    expect(report.scenarios[0].structural.summary.structural).toBe(1);
+    expect(report.scenarios[0].structural.accepted?.reason).toBe(reason);
+    expect(readFileSync(join(report.outDir, 'report.md'), 'utf8')).toContain(
+      '结构变化已按人工审阅接受',
+    );
+  });
+
   it('基线缺失时证据不完整 → 总判定 BLOCKED（不能误放行 PASS）', () => {
     const candidate = dir();
     const baseline = dir();
@@ -257,5 +289,56 @@ describe('aggregateVerdict', () => {
         { drive: 'ok', structural: { skipped: true, reason: 'missing baseline' } },
       ]),
     ).toBe('BLOCKED');
+  });
+
+  it('已人工审阅接受的结构 BLOCKING 降级为 REVIEW；INCONCLUSIVE 即使被接受也仍然 BLOCKED', () => {
+    const accepted = { kind: 'structural-change', reason: '上游新增字段已逐条确认' };
+    expect(
+      aggregateVerdict([
+        { drive: 'ok', structural: { skipped: false, verdict: 'BLOCKING', summary: {}, accepted } },
+      ]),
+    ).toBe('REVIEW');
+    // 方差没有被消除 → 归因不成立，接受理由不能把它洗成绿。
+    expect(
+      aggregateVerdict([
+        { drive: 'ok', structural: { skipped: false, verdict: 'INCONCLUSIVE', summary: {}, accepted } },
+      ]),
+    ).toBe('BLOCKED');
+  });
+});
+
+describe('acceptStructuralChanges', () => {
+  it('只接受可审阅的结构 BLOCKING，且理由必填', () => {
+    const rows = [
+      { scenario: 'a', drive: 'ok', structural: { skipped: false, verdict: 'BLOCKING', summary: {} } },
+      { scenario: 'b', drive: 'ok', structural: { skipped: false, verdict: 'CLEAN', summary: {} } },
+      { scenario: 'c', drive: 'ok', structural: { skipped: true, reason: 'missing baseline' } },
+      { scenario: 'd', drive: 'ok', structural: { skipped: false, verdict: 'INCONCLUSIVE', summary: {} } },
+      { scenario: 'e', drive: 'failed', structural: { skipped: false, verdict: 'BLOCKING', summary: {} } },
+      { scenario: 'f', drive: 'ok', structural: { skipped: false, verdict: 'BLOCKING', error: 'parse error' } },
+    ];
+    expect(acceptStructuralChanges(rows, '   ')).toEqual([]);
+    expect(rows.every((row) => row.structural.accepted === undefined)).toBe(true);
+
+    expect(acceptStructuralChanges(rows, '上游新增 usage 帧，已按 diff 逐条确认')).toEqual(['a']);
+    expect(rows[0].structural.accepted?.reason).toBe('上游新增 usage 帧，已按 diff 逐条确认');
+    // 证据不足 / 驱动失败 / 解析失败一律不接受（不许把 fail-closed 换成 fail-open）。
+    expect(rows[2].structural.accepted).toBeUndefined();
+    expect(rows[3].structural.accepted).toBeUndefined();
+    expect(rows[4].structural.accepted).toBeUndefined();
+    expect(rows[5].structural.accepted).toBeUndefined();
+  });
+
+  it('--accept-structural-change 必须带理由（空值/下一个开关都算缺理由）', () => {
+    expect(() => parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change'])).toThrow(
+      /缺少理由/,
+    );
+    expect(() =>
+      parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change', '--json']),
+    ).toThrow(/缺少理由/);
+    expect(
+      parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change', ' 已审阅 '])
+        .acceptStructuralChange,
+    ).toBe('已审阅');
   });
 });

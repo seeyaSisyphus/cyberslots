@@ -572,6 +572,10 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
         timeoutSec: args.timeoutSec,
         json: false,
         dryRun: isDryRun,
+        // 只有晋级通道才携带「已审阅接受」的理由：`--evaluate` 单独跑时结构差异仍是阻断事实。
+        ...(args.acceptStructuralChange === undefined
+          ? {}
+          : { acceptStructuralChange: args.acceptStructuralChange }),
       },
       {
         baselineRoot: io.snapshotsRoot,
@@ -656,11 +660,17 @@ function assertPromoteEvaluationGate({ report, outDir, engine, scenarios, args, 
       throw new Error(`语义评估场景 ${item.scenario} 存在未解决错误：${String(row.error)}`);
     }
     const sv = row.structural?.verdict;
+    // 结构 BLOCKING 只有在「已人工审阅接受」（structural.accepted）且晋级命令确实带了理由时才降级为
+    // REVIEW；INCONCLUSIVE（方差吃掉信号）/ 基线缺失 / 解析失败无论带什么理由都仍阻断。
+    const acceptedStructural =
+      sv === 'BLOCKING' &&
+      row.structural?.accepted !== undefined &&
+      (args.acceptStructuralChange ?? '').trim() !== '';
     if (
       row.structural?.skipped === true ||
       row.structural?.error !== undefined ||
-      sv === 'BLOCKING' ||
-      sv === 'INCONCLUSIVE'
+      sv === 'INCONCLUSIVE' ||
+      (sv === 'BLOCKING' && !acceptedStructural)
     ) {
       throw new Error(
         `语义评估场景 ${item.scenario} 结构判定阻断（${String(sv ?? row.structural?.reason ?? row.structural?.error)}）`,
@@ -2599,6 +2609,110 @@ function selftest() {
         acceptedCall.verdict.anomalies[0].startsWith('accepted-structural-change:'),
       '接受结构变化的理由必须以 string[] 写进 verdict.anomalies（符合 engine-evidence schema）',
     );
+    // 反例锚点（真实评估口径）：真实 engine-candidate-eval 对结构差异给的是**行级 BLOCKING**，
+    // 上面 passEval 给的是 CLEAN —— 用 CLEAN 行测「接受后放行」等于把这条闸测成假绿
+    // （2026-11-16 实测：真实评估 BLOCKED，--accept-structural-change 在两道闸上都不生效）。
+    const structuralRowsEval = (verdict, accepted) => (evalArgs, evalIo) => {
+      const report = passEval(evalArgs, evalIo, 'REVIEW');
+      report.scenarios = report.scenarios.map((row) => ({
+        ...row,
+        structural: {
+          skipped: false,
+          verdict,
+          summary: { structural: 3, added: 3, removed: 0 },
+          ...(accepted
+            ? {
+                accepted: {
+                  kind: 'structural-change',
+                  reason: String(evalArgs.acceptStructuralChange ?? ''),
+                },
+              }
+            : {}),
+        },
+      }));
+      return report;
+    };
+    const promoteStub = (input) => ({
+      entry: { evidenceSha256: input.verdict.evidenceSha256 },
+      ledger: { entries: [{}] },
+      archived: [],
+      nextSteps: [],
+    });
+    const acceptedReal = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(featureDir, 'promote-structural-accepted-real'),
+        timeoutSec: 1,
+        promote: true,
+        write: true,
+        acceptStructuralChange: '已逐条审阅 kimi 2.0.0 的 wire diff（新增 usage 帧）',
+      },
+      {
+        spawnSync: structuralSpawn,
+        snapshotsRoot: baselineRoot,
+        evaluate: structuralRowsEval('BLOCKING', true),
+        stageExpected: fakeStage,
+        promote: promoteStub,
+        log: () => {},
+      },
+    );
+    assert(
+      acceptedReal.promotion?.written === true,
+      '行级结构 BLOCKING 已人工审阅接受时必须放行 --promote --write',
+    );
+
+    bad = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(featureDir, 'promote-structural-not-accepted-real'),
+          timeoutSec: 1,
+          promote: true,
+          write: true,
+          acceptStructuralChange: '只有命令带了理由、评估行却没标 accepted',
+        },
+        {
+          spawnSync: structuralSpawn,
+          snapshotsRoot: baselineRoot,
+          evaluate: structuralRowsEval('BLOCKING', false),
+          stageExpected: fakeStage,
+          promote: promoteStub,
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      bad = /结构判定阻断/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, '评估行未标 accepted（审阅理由没进评估）时必须拒绝晋级');
+
+    bad = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(featureDir, 'promote-structural-inconclusive-real'),
+          timeoutSec: 1,
+          promote: true,
+          write: true,
+          acceptStructuralChange: '方差没消掉，但想直接接受',
+        },
+        {
+          spawnSync: structuralSpawn,
+          snapshotsRoot: baselineRoot,
+          evaluate: structuralRowsEval('INCONCLUSIVE', true),
+          stageExpected: fakeStage,
+          promote: promoteStub,
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      bad = /结构判定阻断/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, 'INCONCLUSIVE（方差吃掉信号）即使带接受理由也必须拒绝晋级');
     // 用真实 promoteEvidence 在临时根目录走通闭环（并同步更新临时 engineCertification.ts 副本）。
     const realLiveRoot = join(featureDir, 'real-live');
     cpSync(baselineRoot, realLiveRoot, { recursive: true });

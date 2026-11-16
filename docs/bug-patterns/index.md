@@ -60,6 +60,7 @@
 | BP-ENG-018 | 解码器硬编码 20K 静默截断工具结果正文，超长输出无提示丢失且可劈断代理对 | 1 | engine | 数据层禁截断（契约 225）：删硬编码 slice，实时与回放双路径补全文保真用例 | ✅ 单测锚点 | 2026-11-16 |
 | BP-REMOTE-002 | partial 清账帧用 `undefined` 表达清零，JSON 序列化丢键致手机端旧值永不消失 | 1 | remote | 清零一律用 JSON 安全值（`null` + 消费端归一化删除），单测必须做 `JSON.parse(JSON.stringify())` 往返 | ✅ 单测锚点 | 2026-11-16 |
 | BP-PROC-006 | 门禁按 `git ls-files` 扫工作区，已删未提交文件报「无法读取」假红并阻断打包 | 1 | process | 叠加 `git ls-files --deleted` 剔除工作区已删项；非删除不可读仍红，补两组 selftest 反例 | ✅ selftest | 2026-11-16 |
+| BP-PROC-007 | 晋级门禁无条件拒结构变化，自检喂 CLEAN 假行使该闸假绿 | 2 | process | 接受标记三处同源放行（只降级 REVIEW，INCONCLUSIVE 不可接受）；自检必须喂真实评估的行级 BLOCKING | ✅ 单测锚点（`scripts/engine-candidate-eval.test.ts` + doctor selftest） | 2026-11-16 |
 
 ## 归档
 

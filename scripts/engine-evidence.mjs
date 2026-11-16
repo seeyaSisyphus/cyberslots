@@ -457,11 +457,15 @@ function validateEvaluationForPromote(verdict, scenarios, version, candidateMeta
       throw new Error(`verdict.evaluation.${scenario} 存在未解决错误：${String(row.error)}`);
     }
     const sv = row.structural?.verdict;
+    // 结构 BLOCKING 只有「已人工审阅接受」（structural.accepted）且本次晋级带了审阅理由时才放行；
+    // INCONCLUSIVE（方差吃掉信号）/ 基线缺失 / 解析失败属于证据不足，任何理由都不放行。
+    const acceptedStructural =
+      sv === 'BLOCKING' && row.structural?.accepted !== undefined && (reviewReason.length > 0 || hasReviewAnomaly);
     if (
       row.structural?.skipped === true ||
-      sv === 'BLOCKING' ||
       sv === 'INCONCLUSIVE' ||
-      row.structural?.error !== undefined
+      row.structural?.error !== undefined ||
+      (sv === 'BLOCKING' && !acceptedStructural)
     ) {
       throw new Error(
         `verdict.evaluation.${scenario} 结构判定阻断（${String(sv ?? row.structural?.reason ?? row.structural?.error)}）`,

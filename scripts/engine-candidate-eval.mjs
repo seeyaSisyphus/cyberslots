@@ -23,6 +23,8 @@
  * 用法：
  *   node scripts/engine-candidate-eval.mjs --engine kimi --from .dev/engine-doctor/kimi-xxx
  *   node scripts/engine-candidate-eval.mjs --engine omp --from <root> --json --timeout 600
+ *   node scripts/engine-candidate-eval.mjs --engine codex --from <root> \
+ *     --accept-structural-change "<看过哪些帧/字段，为什么可接受>"
  *   node scripts/engine-candidate-eval.mjs --selftest
  *
  * 退出码：0 = 全部驱动成功且无结构 BLOCKING；1 = 有场景驱动失败或结构 BLOCKING
@@ -98,6 +100,7 @@ export function parseArgs(argv) {
     out: undefined,
     json: false,
     timeoutSec: DEFAULT_TIMEOUT_SEC,
+    acceptStructuralChange: undefined,
     selftest: false,
     dryRun: false,
     help: false,
@@ -112,6 +115,14 @@ export function parseArgs(argv) {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value) || value <= 0) throw new Error('--timeout 必须是正数（秒）');
       args.timeoutSec = value;
+    } else if (flag === '--accept-structural-change') {
+      const value = argv[++i];
+      if (typeof value !== 'string' || value.trim() === '' || value.startsWith('--')) {
+        throw new Error(
+          '--accept-structural-change 缺少理由：可以接受结构变化，但必须写明看了什么、为什么可接受',
+        );
+      }
+      args.acceptStructuralChange = value.trim();
     } else if (flag === '--selftest') args.selftest = true;
     // 仅供自检/装配验证：跳过 vitest，不伪装成真实驱动结果（报告里标 dryRun）。
     else if (flag === '--dry-run') args.dryRun = true;
@@ -345,6 +356,9 @@ export function runReplayScenario({
     vitestEntry,
     'run',
     ...testFiles,
+    // vitest 把位置参数作子串匹配：并发工作树（如 .dev/wt-*）含同名 replay 测试，不排除会双跑并误触发旧分支失败。
+    '--exclude',
+    '.dev/**',
     `--testNamePattern=${scenarioTestPattern(scenario)}`,
     '--reporter=json',
     `--outputFile=${reportPath}`,
@@ -465,17 +479,53 @@ export function recomputeStagedExpected({
   }
 }
 
-/** 总判定：驱动失败/结构破坏/基线缺失（证据不完整）→ BLOCKED；仅值差异 → REVIEW；否则 PASS。 */
+/**
+ * 把「已人工审阅并接受的结构变化」记到对应场景的结构判定上（纯函数，selftest 直接钉）。
+ *
+ * 语义边界（与 SKILL S4 的 `--accept-structural-change` 同源）：
+ *  · 只对**可审阅的结构增删**（`verdict === 'BLOCKING'`）生效，且理由必填；
+ *  · `skipped`（基线缺失）/ `error`（解析失败）/ `INCONCLUSIVE`（方差吃掉信号）**一律不可接受**
+ *    —— 那是「证据不足」，不是「审阅意见」，接受它等于把 fail-closed 换成 fail-open；
+ *  · 接受只是把该场景的判定从「结构阻断」降级为「需审阅（REVIEW）」，不改结构差异事实
+ *    （`summary` / `structural` 计数原样保留），台账侧仍必须写明理由。
+ */
+export function acceptStructuralChanges(rows, reason) {
+  const text = typeof reason === 'string' ? reason.trim() : '';
+  if (text === '') return [];
+  const accepted = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const structural = row?.structural;
+    if (structural === undefined || structural === null) continue;
+    if (structural.verdict !== 'BLOCKING') continue;
+    if (structural.skipped === true || structural.error !== undefined) continue;
+    if (row.drive !== 'ok') continue;
+    structural.accepted = { kind: 'structural-change', reason: text };
+    accepted.push(row.scenario);
+  }
+  return accepted;
+}
+
+/**
+ * 总判定：驱动失败/结构破坏/基线缺失（证据不完整）→ BLOCKED；仅值差异 → REVIEW；否则 PASS。
+ *
+ * 结构 `BLOCKING` 只有在**已带显式审阅接受**（`structural.accepted`）时才降级为 REVIEW；
+ * `INCONCLUSIVE`（方差 ≥ 差异）即便带接受理由也仍然 BLOCKED —— 方差没有被消除，归因不成立。
+ */
 export function aggregateVerdict(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return 'BLOCKED';
   if (rows.some((row) => row.drive !== 'ok')) return 'BLOCKED';
   const structures = rows.map((row) => row.structural).filter(Boolean);
   if (structures.length !== rows.length) return 'BLOCKED';
   if (structures.some((item) => item.error !== undefined || item.skipped === true)) return 'BLOCKED';
-  if (structures.some((item) => item.verdict === 'BLOCKING' || item.verdict === 'INCONCLUSIVE')) {
+  if (structures.some((item) => item.verdict === 'INCONCLUSIVE')) return 'BLOCKED';
+  if (
+    structures.some((item) => item.verdict === 'BLOCKING' && item.accepted === undefined)
+  ) {
     return 'BLOCKED';
   }
-  if (structures.some((item) => item.verdict === 'REVIEW')) return 'REVIEW';
+  if (structures.some((item) => item.verdict === 'BLOCKING' || item.verdict === 'REVIEW')) {
+    return 'REVIEW';
+  }
   return 'PASS';
 }
 
@@ -579,6 +629,7 @@ export function evaluateCandidate(args, io = {}) {
     };
   })();
 
+  const acceptedScenarios = acceptStructuralChanges(rows, args.acceptStructuralChange);
   const verdict = aggregateVerdict(rows);
   const report = {
     engine,
@@ -605,7 +656,18 @@ export function evaluateCandidate(args, io = {}) {
           row.structural?.verdict === 'INCONCLUSIVE',
       ),
       missingBaseline: rows.some((row) => row.structural?.skipped === true),
+      // 事实口径不变（结构差异确实存在）；另记「谁被人工审阅接受」，供晋级闸判定与台账留痕。
+      structuralAccepted: acceptedScenarios.length > 0,
+      acceptedScenarios,
     },
+    ...(acceptedScenarios.length === 0
+      ? {}
+      : {
+          acceptStructuralChange: {
+            reason: String(args.acceptStructuralChange).trim(),
+            scenarios: acceptedScenarios,
+          },
+        }),
     scenarios: rows,
     // 覆盖盘面（引擎 × 场景总表汇总）：候选评估只回答「这次候选跑得怎么样」，
     // 覆盖到哪些场景才是判断「这次评估能证明多少」的前提。
@@ -639,6 +701,12 @@ export function formatMarkdown(report) {
     '- 结构层：基线 wire vs 候选 wire（`buildReport`，只比结构）',
     '- expected：**未重算**（候选根 refresh 被 `assertRecordAllowed` 拒绝，只允许基线根显式授权）',
     `- 总判定：**${report.overall.verdict}**`,
+    ...(report.acceptStructuralChange === undefined
+      ? []
+      : [
+          `- 结构变化已按人工审阅接受（\`--accept-structural-change\`）：${report.acceptStructuralChange.reason}`,
+          `  · 接受场景：${report.acceptStructuralChange.scenarios.join(', ')}（结构差异计数不变，仅降级为 REVIEW）`,
+        ]),
     '',
     '| 场景 | drive | 结构 | 新增 | 删除 | 类型变化 | 疑似搬家 | label 变化 | 结构判定 |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
@@ -651,7 +719,11 @@ export function formatMarkdown(report) {
         summary?.added ?? '-'
       } | ${summary?.removed ?? '-'} | ${summary?.['type-changed'] ?? '-'} | ${summary?.moved ?? '-'} | ${
         summary?.['label-changed'] ?? '-'
-      } | ${row.structural?.verdict ?? (row.structural?.skipped === true ? 'skipped' : 'error')} |`,
+      } | ${
+        row.structural?.accepted === undefined
+          ? (row.structural?.verdict ?? (row.structural?.skipped === true ? 'skipped' : 'error'))
+          : `${String(row.structural?.verdict)}（已人工审阅接受）`
+      } |`,
     );
   }
   for (const row of report.scenarios) {
@@ -857,6 +929,9 @@ function usage() {
     '  --json     打印与 report.md 同结构的 JSON\n' +
     '  --timeout  单个场景 replay 子进程超时（秒，默认 600）\n' +
     '  --dry-run  仅验证装配、跳过 vitest（自检用；报告会标 dry-run）\n' +
+    '  --accept-structural-change <理由>\n' +
+    '             结构增删经人工逐条审阅后接受（只降级为 REVIEW 并记录理由；\n' +
+    '             INCONCLUSIVE / 基线缺失 / 解析失败严格不可接受）\n' +
     '  --selftest 反例自检（合成夹具，不依赖真实引擎）'
   );
 }
