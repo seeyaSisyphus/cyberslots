@@ -66,15 +66,23 @@ describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
     expect(menuInBody!.textContent).toContain('隐藏无对话的工作区与项目');
     expect(menuInBody!.textContent).toContain('重置');
 
-    // 点击「进行中优先」应切换到 status 排序，触发按钮变高亮
-    const statusSortBtn = Array.from(menuInBody!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('进行中优先'),
+    // 「排序条件」项序 = 优先级：默认项「进行中优先」在第一位，其后才是更新时间/创建时间。
+    const sortButtons = Array.from(menuInBody!.querySelectorAll('button')).filter((b) =>
+      ['进行中优先', '更新时间', '创建时间'].some((label) => b.textContent?.trim() === label),
     );
-    expect(statusSortBtn).toBeDefined();
-    await act(async () => {
-      statusSortBtn!.click();
-    });
+    expect(sortButtons.map((b) => b.textContent?.trim())).toEqual(['进行中优先', '更新时间', '创建时间']);
+    // 默认排序即「进行中优先」：该项已带勾选，筛选按钮不处于「已改过」的高亮态。
+    const statusSortBtn = sortButtons[0]!;
+    const updatedSortBtn = sortButtons[1]!;
     expect(useChatStore.getState().filter.sort).toBe('status');
+    expect(statusSortBtn.querySelector('svg')).not.toBeNull();
+    expect(trigger!.className).not.toContain('text-accent');
+
+    // 切到「更新时间」后排序变化，触发按钮变高亮
+    await act(async () => {
+      updatedSortBtn.click();
+    });
+    expect(useChatStore.getState().filter.sort).toBe('updated');
     expect(trigger!.className).toContain('text-accent');
 
     // 默认开启；点击后关闭，且落盘为显式 '0'

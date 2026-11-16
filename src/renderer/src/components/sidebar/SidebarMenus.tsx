@@ -355,8 +355,9 @@ export function FilterMenu(): JSX.Element {
         className="w-52 max-h-[calc(100vh-80px)] overflow-y-auto scroll-quiet rounded-[18px] border border-line/70 bg-bg-input p-1.5 shadow-xl"
       >
         <MenuSection label={t('sortBy')} />
-        <MenuCheck label={t('sortUpdated')} checked={filter.sort === 'updated'} onClick={() => patch({ sort: 'updated' })} />
+        {/* 顺序 = 优先级：默认项「进行中优先」置顶（DEFAULT_FILTER.sort）。 */}
         <MenuCheck label={t('sortStatus')} checked={filter.sort === 'status'} onClick={() => patch({ sort: 'status' })} />
+        <MenuCheck label={t('sortUpdated')} checked={filter.sort === 'updated'} onClick={() => patch({ sort: 'updated' })} />
         <MenuCheck label={t('sortCreated')} checked={filter.sort === 'created'} onClick={() => patch({ sort: 'created' })} />
         <MenuSection label={t('filterStatus')} />
         {statusItems.map((s) => (

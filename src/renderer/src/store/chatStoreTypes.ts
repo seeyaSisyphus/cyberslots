@@ -65,7 +65,7 @@ import type { ChipDraftSnapshot } from '../chipMarkers';
 import type { EngineConfigsRefreshResult } from './engineConfigsRefresh';
 
 export interface SidebarFilter {
-  sort: 'updated' | 'created' | 'status';
+  sort: 'status' | 'updated' | 'created';
   status: 'all' | 'running' | 'done' | 'awaiting' | 'error';
   unreadOnly: boolean;
   /** 仅看待合流：只留有待合流提交/未提交改动/冲突解决中的 worktree 隔离会话
@@ -76,7 +76,9 @@ export interface SidebarFilter {
 }
 
 export const DEFAULT_FILTER: SidebarFilter = {
-  sort: 'updated',
+  // 默认「进行中优先」：在跑 / 待审批的对话与所在分组始终浮在最前，
+  // 空闲家族按家族更新时间排列（用户可切「更新时间 / 创建时间」）。
+  sort: 'status',
   status: 'all',
   unreadOnly: false,
   pendingMergeOnly: false,
