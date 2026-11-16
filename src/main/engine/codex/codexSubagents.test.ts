@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { CodexSubagents, type CodexBgEmitPayload, type CodexSubagentsHost } from './codexSubagents';
 
 function createHost(): {
@@ -10,13 +10,15 @@ function createHost(): {
 } {
   const events: EngineEvent[] = [];
   const bgStatuses: CodexBgEmitPayload[] = [];
-  const toolCards = new ToolCardController({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'codex-subagents-test',
+    engine: 'codex',
     emit: (ev) => events.push(ev),
-    getCwd: () => '/repo',
-    cleanTitle: 'execute-only',
+    toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'execute-only' },
   });
+  const toolCards = kernel.toolCards;
   const host: CodexSubagentsHost = {
-    emit: (ev) => events.push(ev),
+    ingest: (frame) => kernel.ingest(frame),
     toolCards,
     emitBackgroundStatus: (status) => bgStatuses.push(status),
     emitTaskCardOpen: (card) =>

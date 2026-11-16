@@ -5,7 +5,6 @@
 
 import type {
   CodexMultiAgentVersion,
-  EngineEvent,
   ToolCallContent,
   ToolCallStatus,
   UsageInfo,
@@ -18,6 +17,7 @@ import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
 import { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
+import type { CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
@@ -60,7 +60,7 @@ import {
 export type CodexBgEmitPayload = Parameters<ConstructorParameters<typeof BackgroundLedger>[0]['emit']>[0];
 
 export interface CodexSubagentsHost {
-  emit(event: EngineEvent): void;
+  readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   emitBackgroundStatus(status: CodexBgEmitPayload): void;
   emitTaskCardOpen(card: { turnId: number; toolCallId: string; title: string; content?: ToolCallContent }): void;
@@ -684,7 +684,7 @@ export class CodexSubagents {
     else if (V2_ONLY_COLLAB_TOOLS.has(t)) next = 'v2';
     if (!next || next === this.curMultiAgentVersion) return;
     this.curMultiAgentVersion = next;
-    this.host.emit({ type: 'session.meta', patch: { codexMultiAgentVersion: next } });
+    this.host.ingest({ kind: 'session.meta', patch: { codexMultiAgentVersion: next } });
     log.info('engine.codex', 'multi-agent version inferred from collab tool', { tool: t, version: next });
   }
 }

@@ -3,12 +3,13 @@
  * backfill/fallback, background turn lifecycle, and busy/tool-hold timing.
  */
 
-import type { EngineEvent, GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
+import type { GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { formatCompactionTitle } from '../compactionFormat';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
+import type { TurnLifecycleKernel } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
@@ -34,7 +35,7 @@ import {
 import { decodeCodexGoalPayload, decodeCodexItemToToolFrame } from './codexWireDecoder';
 
 export interface CodexTurnStreamHost {
-  emit(event: EngineEvent): void;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnStarted' | 'emitTurnEnded'>;
   emitPlanUpdate(turnId: number, entries: PlanEntry[]): void;
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
@@ -145,13 +146,13 @@ export class CodexTurnStream {
         this.onTurnStarted(params);
         return;
       case 'item/agentMessage/delta':
-        this.host.emit({ type: 'text.delta', turnId, text: String(params.delta ?? '') });
+        this.host.kernel.ingest({ kind: 'text.delta', turnId, text: String(params.delta ?? '') });
         return;
       case 'item/plan/delta':
         return;
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta':
-        this.host.emit({ type: 'thinking.delta', turnId, text: String(params.delta ?? '') });
+        this.host.kernel.ingest({ kind: 'thinking.delta', turnId, text: String(params.delta ?? '') });
         return;
       case 'item/started':
       case 'item/completed': {
@@ -239,9 +240,9 @@ export class CodexTurnStream {
       }
       this.bgUsageBaseline = this.latestTotalUsage;
       this.bgApiCalls = 0;
-      this.host.emit({ type: 'turn.started', turnId: this.backgroundLocalTurnId });
+      this.host.kernel.emitTurnStarted(this.backgroundLocalTurnId);
       this.subagents.settleBackgroundLedgerOnTurnStart();
-      this.host.emit({ type: 'session.status', status: 'running' });
+      this.host.kernel.setStatus('running');
     }
   }
 
@@ -305,7 +306,7 @@ export class CodexTurnStream {
     const status = String(turn?.status ?? 'completed');
     if (status === 'interrupted') {
       for (const messageId of this.pendingSteerIds) {
-        this.host.emit({ type: 'steer.cancelled', messageId, reason: 'engine' });
+        this.host.kernel.ingest({ kind: 'steer.cancelled', messageId, reason: 'engine' });
       }
     }
     this.pendingSteerIds.clear();
@@ -322,8 +323,8 @@ export class CodexTurnStream {
     if (status === 'failed' && err) {
       const failMessage = String(err.message ?? 'turn failed');
       const code = codexErrorCode(err);
-      this.host.emit({
-        type: 'error',
+      this.host.kernel.ingest({
+        kind: 'error',
         turnId,
         source: 'provider',
         message: failMessage,
@@ -344,8 +345,7 @@ export class CodexTurnStream {
     const wallMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
     const apiDurationMs = wallMs > 0 ? Math.max(0, wallMs - this.turnBusyMs) : undefined;
     this.interactions.settleOpenQuestions('turn-end', { turnId });
-    this.host.emit({
-      type: 'turn.ended',
+    this.host.kernel.emitTurnEnded({
       turnId,
       stopReason: status === 'completed' ? 'end_turn' : status,
       usage: this.subagents.mergeSubagentUsage(usage),
@@ -364,8 +364,8 @@ export class CodexTurnStream {
       return;
     }
     const code = codexErrorCode(err);
-    this.host.emit({
-      type: 'error',
+    this.host.kernel.ingest({
+      kind: 'error',
       turnId,
       source: 'provider',
       message,
@@ -484,8 +484,8 @@ export class CodexTurnStream {
     const err = turn?.error as CodexJson | undefined;
     if (status === 'failed' && err) {
       const bgFailMessage = String(err.message ?? 'turn failed');
-      this.host.emit({
-        type: 'error',
+      this.host.kernel.ingest({
+        kind: 'error',
         turnId: localTurn,
         source: 'provider',
         message: bgFailMessage,
@@ -506,8 +506,7 @@ export class CodexTurnStream {
       this.settleCompactCardFallback(compactStatus, localTurn);
     }
     this.bgUsageBaseline = undefined;
-    this.host.emit({
-      type: 'turn.ended',
+    this.host.kernel.emitTurnEnded({
       turnId: localTurn,
       stopReason: 'background',
       backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
@@ -517,7 +516,7 @@ export class CodexTurnStream {
       backgroundPending: this.subagents.hasPendingBackground(),
     });
     if (!this.host.hasTurnDone() && !this.host.isDisposed()) {
-      this.host.emit({ type: 'session.status', status: 'idle' });
+      this.host.kernel.setStatus('idle');
     }
   }
 

@@ -8,9 +8,16 @@
  *  · 直接复用于 `CodexAdapter`、`codexTurnStream`、`codexWire` 与 `codexWireDecoder.test.ts`。
  */
 
-import type { EngineEvent, GoalInfo, PlanEntry, ToolCallStatus } from '@shared/types';
+import type { GoalInfo, PlanEntry, ToolCallStatus } from '@shared/types';
 import { L } from '../../i18n';
-import type { CanonicalFrame, CanonicalToolUpsertFrame, ToolCardFrameMode } from '../ir';
+import {
+  decodeResult,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type PureWireDecoder,
+  type ToolCardFrameMode,
+  type WireDecodeResult,
+} from '../ir';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
 
 export type CodexDecoderJson = Record<string, unknown>;
@@ -211,24 +218,6 @@ export function decodeCodexItemToToolFrame(
   }
 }
 
-/** 将 `CodexAdapter` 产生的标准协议 `EngineEvent` 映射为强类型 `CanonicalFrame`。 */
-export function decodeCodexEngineEventToCanonical(
-  event: EngineEvent,
-  mode?: ToolCardFrameMode,
-): CanonicalFrame {
-  if (event.type === 'tool.upsert') {
-    const { type: _type, locations, ...rest } = event;
-    return {
-      kind: 'tool.upsert',
-      mode: mode ?? (isTerminalToolStatus(event.status) ? 'patch' : 'snapshot'),
-      ...rest,
-      ...(locations === undefined ? {} : { locations: [...locations] }),
-    };
-  }
-  const { type, ...rest } = event;
-  return { kind: type, ...rest } as CanonicalFrame;
-}
-
 function unwrapNotification(raw: unknown): { method: string; params: CodexDecoderJson } | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
@@ -349,3 +338,12 @@ export function decodeCodexWireRecord(
   }
   return out;
 }
+
+/** `PureWireDecoder` 契约入口：将单帧或录制序列解码为 `{ intents, issues }`。 */
+export const decodeCodexWireResult: PureWireDecoder<unknown, CodexWireDecodeContext> = (
+  raw,
+  ctx = {},
+): WireDecodeResult => {
+  const intents = Array.isArray(raw) ? decodeCodexWireRecord(raw, ctx) : decodeCodexWireFrame(raw, ctx);
+  return decodeResult(intents);
+};

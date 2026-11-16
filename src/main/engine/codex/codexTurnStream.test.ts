@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { CodexInteractions } from './codexInteractions';
 import { CodexSubagents } from './codexSubagents';
 import { CodexTurnStream, type CodexTurnStreamHost } from './codexTurnStream';
@@ -14,15 +14,17 @@ function createFixture() {
   const holdTool = vi.fn();
   const releaseTool = vi.fn();
 
-  const toolCards = new ToolCardController({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'codex-turn-stream-test',
+    engine: 'codex',
     emit: (ev) => events.push(ev),
-    getCwd: () => '/repo',
-    cleanTitle: 'execute-only',
+    toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'execute-only' },
   });
+  const toolCards = kernel.toolCards;
   const subagents = new CodexSubagents({
-    emit: (ev) => events.push(ev),
+    ingest: (frame) => kernel.ingest(frame),
     toolCards,
-    emitBackgroundStatus: (s) => events.push({ type: 'background.status', ...s }),
+    emitBackgroundStatus: (s) => kernel.ingest({ kind: 'background.status', ...s }),
     emitTaskCardOpen: () => undefined,
     captureTaskPrompt: () => undefined,
     getCwd: () => '/repo',
@@ -35,8 +37,7 @@ function createFixture() {
     },
   });
   const interactions = new CodexInteractions({
-    emit: (ev) => events.push(ev),
-    emitQuestionRequest: (req) => events.push({ type: 'permission.request', isQuestion: true, ...req }),
+    kernel,
     getTurnId: () => turnId,
     isTurnRunning: () => turnDone,
     isDisposed: () => false,
@@ -49,12 +50,12 @@ function createFixture() {
     busyRemove: (k) => stream.busyRemove(k),
   });
   const host: CodexTurnStreamHost = {
-    emit: (ev) => events.push(ev),
-    emitPlanUpdate: (id, entries) => events.push({ type: 'plan.update', turnId: id, entries }),
-    emitPlanDocument: (id, text) => events.push({ type: 'plan.document', turnId: id, text }),
-    emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
-    emitGoalUpdate: (goal) => events.push({ type: 'goal.update', goal }),
-    emitSteerConfirmed: (id, messageId) => events.push({ type: 'steer.confirmed', turnId: id, messageId }),
+    kernel,
+    emitPlanUpdate: (id, entries) => kernel.ingest({ kind: 'plan.update', turnId: id, entries }),
+    emitPlanDocument: (id, text) => kernel.ingest({ kind: 'plan.document', turnId: id, text }),
+    emitUsageUpdate: (used, size) => kernel.ingest({ kind: 'usage.update', used, size }),
+    emitGoalUpdate: (goal) => kernel.ingest({ kind: 'goal.update', goal }),
+    emitSteerConfirmed: (id, messageId) => kernel.ingest({ kind: 'steer.confirmed', turnId: id, messageId }),
     emitModels: vi.fn(),
     getCwd: () => '/repo',
     getThreadId: () => 'main-thread',

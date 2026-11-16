@@ -2,12 +2,12 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel, validateCanonicalFrame } from '../ir';
+import { CanonicalLifecycleKernel, TurnLifecycleKernel, validateCanonicalFrame } from '../ir';
 import {
-  decodeCodexEngineEventToCanonical,
   decodeCodexToolUpsertFrame,
   decodeCodexWireFrame,
   decodeCodexWireRecord,
+  decodeCodexWireResult,
 } from './codexWireDecoder';
 
 const CODEX_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'codex');
@@ -67,7 +67,7 @@ describe('codexWireDecoder (pure wire -> CanonicalFrame)', () => {
     });
   });
 
-  it('produces schema-valid CanonicalFrames for item, plan, goal, usage, error, and turn frames', () => {
+  it('produces schema-valid CanonicalFrames for item, plan, goal, usage, error, and turn frames', async () => {
     const frames = [
       ...decodeCodexWireFrame({ method: 'item/agentMessage/delta', params: { delta: 'hello' } }, { turnId: 1 }),
       ...decodeCodexWireFrame({ method: 'item/reasoning/textDelta', params: { delta: 'thinking' } }, { turnId: 1 }),
@@ -123,8 +123,19 @@ describe('codexWireDecoder (pure wire -> CanonicalFrame)', () => {
     for (const frame of frames) {
       expect(validateCanonicalFrame(frame)).toEqual({ ok: true });
     }
-    const statusFrame = decodeCodexEngineEventToCanonical({ type: 'session.status', status: 'idle' });
-    expect(statusFrame).toEqual({ kind: 'session.status', status: 'idle' });
+    const decoded = decodeCodexWireResult(
+      [{ method: 'item/agentMessage/delta', params: { delta: 'hi' } }],
+      { turnId: 1 },
+    );
+    expect(decoded.issues).toEqual([]);
+    expect(decoded.intents).toEqual([{ kind: 'text.delta', turnId: 1, text: 'hi' }]);
+
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({ sessionId: 'codex-tk-test', engine: 'codex', emit: (e) => emitted.push(e) });
+    const h = tk.beginPrompt({ turnId: 1 });
+    expect(h.initial.status).toBe('commandAccepted');
+    tk.advanceEpoch();
+    await expect(h.whenSettled()).resolves.toMatchObject({ status: 'commandRejected', staleEpoch: true });
   });
 
   it('extracts MCP tool call result content, structuredContent, error message, and durationMs', () => {
