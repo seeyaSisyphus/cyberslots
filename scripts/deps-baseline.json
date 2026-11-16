@@ -1,38 +1,6 @@
 {
-  "violations": [
-    "D4|src/main/cron/CronService.ts->src/main/engine/historySeed.ts",
-    "D4|src/main/race/RaceManager.ts->src/main/engine/SessionManager.ts",
-    "D4|src/main/race/RaceManager.ts->src/main/engine/automatedPromptGuard.ts",
-    "D4|src/main/race/RaceOrchestrator.ts->src/main/engine/automatedPromptGuard.ts",
-    "D6|src/main/remoteHost.ts->src/main/race/RaceManager.ts"
-  ],
-  "cycles": [
-    [
-      "mobile/src/components/MessageBubble.tsx",
-      "mobile/src/components/StreamItems.tsx",
-      "mobile/src/components/StreamPane.tsx",
-      "mobile/src/components/SubagentTranscript.tsx",
-      "mobile/src/components/TurnParts.tsx"
-    ],
-    [
-      "src/main/worktree/WorktreeService.ts",
-      "src/main/worktree/ownership.ts"
-    ],
-    [
-      "src/renderer/src/components/SettingsDocuments.tsx",
-      "src/renderer/src/components/SettingsExtensions.tsx",
-      "src/renderer/src/components/SettingsRemote.tsx",
-      "src/renderer/src/components/SettingsView.tsx",
-      "src/renderer/src/components/SettingsVoice.tsx",
-      "src/renderer/src/components/SettingsWebBrowser.tsx",
-      "src/renderer/src/components/WorktreeManager.tsx"
-    ],
-    [
-      "src/renderer/src/i18n.ts",
-      "src/renderer/src/store/chatStore.ts",
-      "src/renderer/src/store/raceStore.ts"
-    ]
-  ],
+  "violations": [],
+  "cycles": [],
   "history": [
     {
       "date": "2026-10-23",
@@ -81,6 +49,36 @@
       "reason": "Phase 0.1: remove dead Phase X parallel composition and command stubs",
       "added": 0,
       "removed": 4
+    },
+    {
+      "date": "2026-11-15",
+      "reason": "Phase 3: move estimateSeedTokens/automatedPromptGuard and inject SessionPort + RemoteHostRaceTarget to clear all D4/D6 violations",
+      "added": 0,
+      "removed": 5
+    },
+    {
+      "date": "2026-11-15",
+      "reason": "Phase 3 break WorktreeService-ownership cycle",
+      "added": 0,
+      "removed": 1
+    },
+    {
+      "date": "2026-11-15",
+      "reason": "Phase 3 Step 3A: break Cycle 3 via SettingsPrimitives",
+      "added": 0,
+      "removed": 1
+    },
+    {
+      "date": "2026-11-15",
+      "reason": "Phase 3 Step 3B break Cycle 4 via i18nLang + chatRaceBridge",
+      "added": 0,
+      "removed": 1
+    },
+    {
+      "date": "2026-11-15",
+      "reason": "Phase 3 Step 3D: break mobile Cycle 2 via streamContext, LongBodyMd, ToolLeafCards, and TurnStats",
+      "added": 0,
+      "removed": 1
     }
   ]
 }

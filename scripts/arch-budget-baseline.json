@@ -14,73 +14,7 @@
     "metricVersion": "ts-ast-cf-bytes-v1",
     "parserVersion": "5.7.2"
   },
-  "grandfathered": {
-    "mobile/src/components/TurnParts.tsx": {
-      "branches": 480,
-      "statements": 522,
-      "bytes": 108804
-    },
-    "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1363,
-      "statements": 3310,
-      "bytes": 356917
-    },
-    "mobile/src/store/remoteStore.ts": {
-      "branches": 401,
-      "statements": 1385,
-      "bytes": 152646
-    },
-    "src/main/browser/BrowserService.ts": {
-      "branches": 642,
-      "statements": 1710,
-      "bytes": 160092
-    },
-    "src/main/config/settings.ts": {
-      "branches": 547,
-      "statements": 734,
-      "bytes": 72011
-    },
-    "src/main/engine/changeTracker.ts": {
-      "branches": 837,
-      "statements": 1998,
-      "bytes": 187043
-    },
-    "src/main/remote/rpcHandler.ts": {
-      "branches": 1118,
-      "statements": 2178,
-      "bytes": 236173
-    },
-    "src/main/webbrowser/WebBrowserService.ts": {
-      "branches": 1013,
-      "statements": 2523,
-      "bytes": 224811
-    },
-    "src/main/worktree/WorktreeService.ts": {
-      "branches": 438,
-      "statements": 1141,
-      "bytes": 108929
-    },
-    "src/renderer/src/components/Composer.tsx": {
-      "branches": 797,
-      "statements": 1497,
-      "bytes": 202606
-    },
-    "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 615,
-      "statements": 1078,
-      "bytes": 207402
-    },
-    "src/renderer/src/components/workspace/FilePreview.tsx": {
-      "branches": 643,
-      "statements": 1674,
-      "bytes": 149431
-    },
-    "src/renderer/src/store/chatStore.ts": {
-      "branches": 871,
-      "statements": 2145,
-      "bytes": 275826
-    }
-  },
+  "grandfathered": {},
   "history": [
     {
       "date": "2026-10-21",
@@ -8353,6 +8287,422 @@
         "bytes": 275826
       },
       "reason": "实测下降：branches 1064→871, statements 2450→2145, bytes 311719→275826"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/worktree/WorktreeService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 438,
+        "statements": 1141,
+        "bytes": 108929
+      },
+      "to": {
+        "branches": 330,
+        "statements": 885,
+        "bytes": 85511
+      },
+      "reason": "实测下降：branches 438→330, statements 1141→885, bytes 108929→85511"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/worktree/WorktreeService.ts",
+      "action": "prune",
+      "from": {
+        "branches": 330,
+        "statements": 885,
+        "bytes": 85511
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/config/settings.ts",
+      "action": "lower",
+      "from": {
+        "branches": 547,
+        "statements": 734,
+        "bytes": 72011
+      },
+      "to": {
+        "branches": 202,
+        "statements": 296,
+        "bytes": 39005
+      },
+      "reason": "实测下降：branches 547→202, statements 734→296, bytes 72011→39005"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/config/settings.ts",
+      "action": "prune",
+      "from": {
+        "branches": 202,
+        "statements": 296,
+        "bytes": 39005
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "lower",
+      "from": {
+        "branches": 837,
+        "statements": 1998,
+        "bytes": 187043
+      },
+      "to": {
+        "branches": 340,
+        "statements": 863,
+        "bytes": 94997
+      },
+      "reason": "实测下降：branches 837→340, statements 1998→863, bytes 187043→94997"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "prune",
+      "from": {
+        "branches": 340,
+        "statements": 863,
+        "bytes": 94997
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1118,
+        "statements": 2178,
+        "bytes": 236173
+      },
+      "to": {
+        "branches": 274,
+        "statements": 461,
+        "bytes": 59745
+      },
+      "reason": "实测下降：branches 1118→274, statements 2178→461, bytes 236173→59745"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "prune",
+      "from": {
+        "branches": 274,
+        "statements": 461,
+        "bytes": 59745
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 615,
+        "statements": 1078,
+        "bytes": 207402
+      },
+      "to": {
+        "branches": 241,
+        "statements": 501,
+        "bytes": 98015
+      },
+      "reason": "实测下降：branches 615→241, statements 1078→501, bytes 207402→98015"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "prune",
+      "from": {
+        "branches": 241,
+        "statements": 501,
+        "bytes": 98015
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 871,
+        "statements": 2145,
+        "bytes": 275826
+      },
+      "to": {
+        "branches": 346,
+        "statements": 817,
+        "bytes": 92671
+      },
+      "reason": "实测下降：branches 871→346, statements 2145→817, bytes 275826→92671"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "prune",
+      "from": {
+        "branches": 346,
+        "statements": 817,
+        "bytes": 92671
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 797,
+        "statements": 1497,
+        "bytes": 202606
+      },
+      "to": {
+        "branches": 368,
+        "statements": 795,
+        "bytes": 119281
+      },
+      "reason": "实测下降：branches 797→368, statements 1497→795, bytes 202606→119281"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "prune",
+      "from": {
+        "branches": 368,
+        "statements": 795,
+        "bytes": 119281
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 643,
+        "statements": 1674,
+        "bytes": 149431
+      },
+      "to": {
+        "branches": 284,
+        "statements": 721,
+        "bytes": 68486
+      },
+      "reason": "实测下降：branches 643→284, statements 1674→721, bytes 149431→68486"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "action": "prune",
+      "from": {
+        "branches": 284,
+        "statements": 721,
+        "bytes": 68486
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 480,
+        "statements": 522,
+        "bytes": 108804
+      },
+      "to": {
+        "branches": 256,
+        "statements": 242,
+        "bytes": 66954
+      },
+      "reason": "实测下降：branches 480→256, statements 522→242, bytes 108804→66954"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "prune",
+      "from": {
+        "branches": 256,
+        "statements": 242,
+        "bytes": 66954
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1363,
+        "statements": 3310,
+        "bytes": 356917
+      },
+      "to": {
+        "branches": 241,
+        "statements": 558,
+        "bytes": 70511
+      },
+      "reason": "实测下降：branches 1363→241, statements 3310→558, bytes 356917→70511"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "prune",
+      "from": {
+        "branches": 241,
+        "statements": 558,
+        "bytes": 70511
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 401,
+        "statements": 1385,
+        "bytes": 152646
+      },
+      "to": {
+        "branches": 321,
+        "statements": 941,
+        "bytes": 125011
+      },
+      "reason": "实测下降：branches 401→321, statements 1385→941, bytes 152646→125011"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "prune",
+      "from": {
+        "branches": 321,
+        "statements": 941,
+        "bytes": 125011
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 642,
+        "statements": 1710,
+        "bytes": 160092
+      },
+      "to": {
+        "branches": 275,
+        "statements": 939,
+        "bytes": 97190
+      },
+      "reason": "实测下降：branches 642→275, statements 1710→939, bytes 160092→97190"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "prune",
+      "from": {
+        "branches": 275,
+        "statements": 939,
+        "bytes": 97190
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1013,
+        "statements": 2523,
+        "bytes": 224811
+      },
+      "to": {
+        "branches": 363,
+        "statements": 1078,
+        "bytes": 94953
+      },
+      "reason": "实测下降：branches 1013→363, statements 2523→1078, bytes 224811→94953"
+    },
+    {
+      "date": "2026-11-15",
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "action": "prune",
+      "from": {
+        "branches": 363,
+        "statements": 1078,
+        "bytes": 94953
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
     }
   ],
   "policyHistory": []
