@@ -18,7 +18,7 @@
         "shell-error",
         "subagent"
       ],
-      "evidenceSha256": "663fbaa2960d2148766e7af4f1a08b2da4a7f9c8ef7fea7003a248e677cc19d6",
+      "evidenceSha256": "60a1cdcda7205c44d335cda79f5e88b276bb96f3292d426bc146298c43790a59",
       "recordedAt": "2026-11-13T13:04:32.114Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
@@ -44,7 +44,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "5788a78018e51656b3c1df99418fc102756dc9be91217038e1fa7eebf7e63ef5",
+      "evidenceSha256": "33f758630a6711b43dc8389cde1c977a5308d514e6fcd762b7f94ed48574a93e",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -69,7 +69,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "2a72e001233c3adbce6f186aa769e0326aba778a0b000575242ae8e7680482ee",
+      "evidenceSha256": "c3d25cf176ba812a9fdbac4cdae9a746914c451397dfb50cce9444da777fe845",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -110,7 +110,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "9ea634bb677fcf571474adf45920eafef1d5005a000908afdaccea556e6a154b",
+      "evidenceSha256": "ec9b7c7656cc9f048a2645d086f14a0dafc1d8d1be5dab8a40b447e0bee44469",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -136,7 +136,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "0af1fceb055e626c9db8329a437f8651f90b746fa2f672cfb47e56091b2a7144",
+      "evidenceSha256": "7a22aaf71eeac8ca065ef010f26682789546ebf37540e0a23173f4802dc936d4",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -161,7 +161,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "5030e13eaec7bb623954fbab2fc1a0e4028e9f3c4836fa8bbd3c859555d9df56",
+      "evidenceSha256": "a51ca5b16822d81d62187990f1509ff11c827d57a6a711e692d2931a83c78c37",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -186,7 +186,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "b1c0bc82b172316e37637ec356fe2868c302a6a69c3e64c7565bc485cacf9752",
+      "evidenceSha256": "bfbbbc6429b605547da97387332d4967cd2151b05d0ce507830175d1502a10d3",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -204,7 +204,7 @@
         "shell",
         "steer"
       ],
-      "evidenceSha256": "6dee4b6f2ff72e599d17a3957f637d2f9e0cd735b2e36e76b9b9d9c0996d6d5a",
+      "evidenceSha256": "772b0dd7515ec51ea8e0dedef0dc193c70c77fb73fef36409aa82bcf123ae28e",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -223,7 +223,7 @@
         "shell",
         "subagent"
       ],
-      "evidenceSha256": "1430f5c038fa90de09c22920852dbb51791ea373e736a2ab55b5656f156fb936",
+      "evidenceSha256": "a3231f72e7dc460a0e584ff74d0bf8665e7c3cf7e53acb61759031492683de5c",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",

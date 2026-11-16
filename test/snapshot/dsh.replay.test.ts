@@ -975,12 +975,15 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
     fs.rmSync(hoisted.userDataDir, { recursive: true, force: true });
   });
 
-  it('场景目录非空且按职责显式声明 adapter / normalize-only driverType（防隐式兜底）', () => {
+  it('场景目录非空且按职责显式声明 production-composition / adapter / normalize-only driverType（防隐式兜底）', () => {
     expect(scenarios.length).toBeGreaterThan(0);
     for (const scenario of scenarios) {
-      expect(inferDriverType(readMeta({ engine: ENGINE, scenario }))).toBe(
-        PROTOCOL_FRAGMENT_SCENARIOS.has(scenario) ? 'normalize-only' : 'adapter',
-      );
+      const expected = PROTOCOL_FRAGMENT_SCENARIOS.has(scenario)
+        ? 'normalize-only'
+        : scenario === 'basic-turn'
+          ? 'production-composition'
+          : 'adapter';
+      expect(inferDriverType(readMeta({ engine: ENGINE, scenario }))).toBe(expected);
     }
   });
 

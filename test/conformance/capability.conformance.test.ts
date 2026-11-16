@@ -315,7 +315,7 @@ function makePi(responder?: FakeResponder): Probe & { adapter: PiAdapter; channe
       permissionMode: 'default',
       turnTimeoutMin: 0,
       createChannel: (opts) => channel.attach(opts),
-      probeVersion: () => '1.4.0',
+      probeVersion: () => '1.5.2',
       resolveSpawn: (args) => ({ command: 'pi', args }),
     },
     (e) => events.push(e),

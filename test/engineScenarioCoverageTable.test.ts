@@ -155,12 +155,16 @@ describe('引擎×场景 覆盖总表', () => {
 
   it('表结构：planned 是全局列表（不逐引擎铺行），行内带版本归属', () => {
     const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
-      summary?: { plannedScenarios?: number };
+      summary?: {
+        plannedScenarios?: number;
+        byDriverType?: Record<string, number>;
+      };
       planned?: unknown[];
       rows?: Array<{ status?: string; engineVersion?: string }>;
     };
     expect(Array.isArray(table.planned)).toBe(true);
     expect(table.summary?.plannedScenarios).toBe(table.planned?.length);
+    expect(table.summary?.byDriverType?.['production-composition'] ?? 0).toBeGreaterThan(0);
     // planned 不许混进逐引擎行（否则一个全局场景会被铺成 9 行噪音）。
     expect((table.rows ?? []).filter((row) => row.status === 'planned')).toEqual([]);
     // covered 行必须带 engineVersion（判断夹具归属/陈旧度用）。

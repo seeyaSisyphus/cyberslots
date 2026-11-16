@@ -465,11 +465,13 @@ describe('opencode snapshot replay (adapter + EngineTestDriver)', () => {
     fs.rmSync(hoisted.userDataDir, { recursive: true, force: true });
   });
 
-  it('discovers all 14 opencode baseline scenarios with adapter driverType', () => {
+  it('discovers all 14 opencode baseline scenarios with adapter-equivalent driverType', () => {
     expect(scenarios.length).toBeGreaterThanOrEqual(14);
     for (const scenario of scenarios) {
       const meta = readMeta({ engine: 'opencode', scenario });
-      expect(inferDriverType(meta)).toBe('adapter');
+      expect(inferDriverType(meta)).toBe(
+        scenario === 'basic-turn' ? 'production-composition' : 'adapter',
+      );
     }
   });
 

@@ -41,7 +41,7 @@ function makeHarness(overrides: Partial<PiAdapterOptions> = {}, channel = new Fa
     permissionMode: 'default',
     turnTimeoutMin: 0,
     createChannel: (opts) => channel.attach(opts),
-    probeVersion: () => '1.4.0',
+    probeVersion: () => '1.5.2',
     resolveSpawn: (args) => ({ command: 'pi', args }),
     ...overrides,
   };

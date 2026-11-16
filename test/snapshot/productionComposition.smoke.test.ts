@@ -45,7 +45,13 @@ import { DirectUsageRecorder } from '../../src/main/usage/directUsage';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import { FakeKapServer } from '../helpers/engineCompatibility/kimiDriver';
 import { PI_TEST_SESSION_ID } from '../helpers/engineCompatibility/piDriver';
-import type { ReplayDriverType } from './replay';
+import {
+  assertAdapterEquivalent,
+  inferDriverType,
+  readMeta,
+  readWireFrames,
+  type ReplayDriverType,
+} from './replay';
 
 export const PRODUCTION_COMPOSITION_DRIVER_TYPE: ReplayDriverType = 'production-composition';
 
@@ -61,7 +67,59 @@ const ALL_ENGINES: readonly EngineId[] = [
   'qoder',
 ];
 
-type SmokeMode = 'basic' | 'interactive';
+type SmokeMode = 'basic' | 'interactive' | 'fixture-basic-turn';
+
+interface RecordedEnvelope {
+  channel: string;
+  direction: 'in' | 'out';
+  payload: Record<string, unknown>;
+}
+
+function asJsonObj(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function replaceCwdPlaceholders(value: unknown, cwd: string): unknown {
+  if (typeof value === 'string') return value.split('<cwd>').join(cwd);
+  if (Array.isArray(value)) return value.map((item) => replaceCwdPlaceholders(item, cwd));
+  const obj = asJsonObj(value);
+  if (!obj) return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) out[k] = replaceCwdPlaceholders(v, cwd);
+  return out;
+}
+
+function loadBasicTurnEnvelopes(engine: EngineId, cwd: string): RecordedEnvelope[] {
+  const out: RecordedEnvelope[] = [];
+  for (const raw of readWireFrames({ engine, scenario: 'basic-turn' })) {
+    const env = asJsonObj(raw);
+    if (!env) continue;
+    const direction = env.direction;
+    if (direction !== 'in' && direction !== 'out') continue;
+    const payload = asJsonObj(replaceCwdPlaceholders(env.payload, cwd));
+    if (!payload) continue;
+    out.push({ channel: String(env.channel ?? ''), direction, payload });
+  }
+  return out;
+}
+
+function sanitizeKimiRecordedFrame(frame: Record<string, unknown>): Record<string, unknown> {
+  if (frame.type !== 'transcript.ops') return frame;
+  const payload = asJsonObj(frame.payload);
+  if (!payload || !Array.isArray(payload.ops)) return frame;
+  const ops = payload.ops.filter((rawOp) => {
+    const op = asJsonObj(rawOp);
+    if (!op) return false;
+    if (op.op === 'append') return false;
+    if (op.op !== 'frame.upsert') return true;
+    const inner = asJsonObj(op.frame);
+    if (!inner || (inner.kind !== 'text' && inner.kind !== 'thinking')) return true;
+    return inner.text !== '<text:length=0>';
+  });
+  return { ...frame, payload: { ...payload, ops } };
+}
 
 interface SpawnBehavior {
   mode: SmokeMode;
@@ -163,8 +221,18 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
   };
 
   // 按引擎分支的最小入站→出站协议脚本（真实传输流走 PassThrough stdout/stdin）。
+  const fixtureEnvelopes =
+    cfg.mode === 'fixture-basic-turn' ? loadBasicTurnEnvelopes(engine, cfg.cwd) : [];
   let acpPromptId: string | number | undefined;
-  let acpSessionId = `${engine}-prod-session`;
+  const recordedAcpSessionId = fixtureEnvelopes
+    .filter((env) => env.direction === 'in')
+    .map((env) => asJsonObj(env.payload.result)?.sessionId)
+    .find((val): val is string => typeof val === 'string' && val.length > 0);
+  const acpSessionId = recordedAcpSessionId ?? `${engine}-prod-session`;
+  const recordedCodexThreadId = fixtureEnvelopes
+    .filter((env) => env.direction === 'in')
+    .map((env) => asJsonObj(asJsonObj(env.payload.result)?.thread)?.id)
+    .find((val): val is string => typeof val === 'string' && val.length > 0);
   let codexPendingApprovalResolve: ((decision: string) => void) | undefined;
   let claudePendingApprovalResolve: (() => void) | undefined;
   let piPendingConfirmResolve: (() => void) | undefined;
@@ -251,6 +319,22 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
         return;
       }
       if (method === 'session/prompt') {
+        if (cfg.mode === 'fixture-basic-turn') {
+          const promptOutIdx = fixtureEnvelopes.findIndex(
+            (env) => env.direction === 'out' && env.payload.method === 'session/prompt',
+          );
+          let promptResult: Record<string, unknown> = { stopReason: 'end_turn' };
+          for (const env of fixtureEnvelopes.slice(Math.max(0, promptOutIdx + 1))) {
+            if (env.direction !== 'in') continue;
+            if (env.payload.method === 'session/update') {
+              sendLine({ jsonrpc: '2.0', ...env.payload });
+            } else if ('result' in env.payload && asJsonObj(env.payload.result)) {
+              promptResult = asJsonObj(env.payload.result)!;
+            }
+          }
+          sendLine({ jsonrpc: '2.0', id, result: promptResult });
+          return;
+        }
         if (cfg.mode === 'basic') {
           sendLine({
             jsonrpc: '2.0',
@@ -334,6 +418,12 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
         return;
       }
       if (msg.type === 'user') {
+        if (cfg.mode === 'fixture-basic-turn') {
+          for (const env of fixtureEnvelopes) {
+            if (env.direction === 'in') sendLine(env.payload);
+          }
+          return;
+        }
         sendLine({
           type: 'system',
           subtype: 'init',
@@ -429,7 +519,7 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
           jsonrpc: '2.0',
           id,
           result: {
-            thread: { id: 'codex-thread-1' },
+            thread: { id: recordedCodexThreadId ?? 'codex-thread-1' },
             model: 'gpt-5-codex',
             cwd: cfg.cwd,
           },
@@ -437,6 +527,26 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
         return;
       }
       if (method === 'turn/start') {
+        if (cfg.mode === 'fixture-basic-turn') {
+          const turnOutIdx = fixtureEnvelopes.findIndex(
+            (env) => env.direction === 'out' && env.payload.method === 'turn/start',
+          );
+          const afterTurnOut = fixtureEnvelopes.slice(Math.max(0, turnOutIdx + 1));
+          const recordedTurnResp = afterTurnOut.find(
+            (env) => env.direction === 'in' && 'result' in env.payload && !('method' in env.payload),
+          );
+          sendLine({
+            jsonrpc: '2.0',
+            id,
+            result: recordedTurnResp?.payload.result ?? { turn: { id: 'codex-turn-1', status: 'inProgress', items: [] } },
+          });
+          for (const env of afterTurnOut) {
+            if (env.direction === 'in' && typeof env.payload.method === 'string') {
+              sendLine(env.payload);
+            }
+          }
+          return;
+        }
         const turnId = 'codex-turn-1';
         sendLine({
           jsonrpc: '2.0',
@@ -611,6 +721,15 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
       }
       if (cmdType === 'prompt') {
         sendLine({ type: 'response', id, command: 'prompt', success: true });
+        if (cfg.mode === 'fixture-basic-turn') {
+          const promptOutIdx = fixtureEnvelopes.findIndex(
+            (env) => env.direction === 'out' && env.payload.type === 'prompt',
+          );
+          for (const env of fixtureEnvelopes.slice(Math.max(0, promptOutIdx + 1))) {
+            if (env.direction === 'in') sendLine(env.payload);
+          }
+          return;
+        }
         sendLine({ type: 'agent_start' });
         const text = cfg.mode === 'basic' ? 'pi basic ok' : 'pi interactive ok';
         const messageObj = {
@@ -698,6 +817,18 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
       }
       if (cmdType === 'prompt') {
         sendLine({ type: 'response', id, command: 'prompt', success: true, data: { accepted: true } });
+        if (cfg.mode === 'fixture-basic-turn') {
+          const promptOutIdx = fixtureEnvelopes.findIndex(
+            (env) => env.direction === 'out' && env.payload.type === 'prompt',
+          );
+          for (const env of fixtureEnvelopes.slice(Math.max(0, promptOutIdx + 1))) {
+            if (env.direction !== 'in') continue;
+            const pType = env.payload.type;
+            if (pType === 'ready' || pType === 'response') continue;
+            sendLine(pType === 'prompt_result' ? { ...env.payload, id } : env.payload);
+          }
+          return;
+        }
         const text = cfg.mode === 'basic' ? 'omp basic ok' : 'omp interactive ok';
         const message = {
           role: 'assistant',
@@ -819,7 +950,7 @@ vi.mock('node:child_process', async () => {
     spawnSync: (command: string, args: readonly string[] = [], options?: unknown) => {
       const joined = `${command} ${args.join(' ')}`;
       if (args.includes('--version')) {
-        if (/fake-pi\.js/.test(joined)) return { status: 0, stdout: '1.4.0\n', stderr: '', pid: 1, output: [] };
+        if (/fake-pi\.js/.test(joined)) return { status: 0, stdout: '1.5.2\n', stderr: '', pid: 1, output: [] };
         if (/fake-agy\.js/.test(joined)) return { status: 0, stdout: '1.5.8\n', stderr: '', pid: 1, output: [] };
         if (/fake-qoder\.js/.test(joined)) return { status: 0, stdout: 'qodercli 1.1.82\n', stderr: '', pid: 1, output: [] };
         if (/fake-claude\.js/.test(joined)) return { status: 0, stdout: '2.1.100 (Claude Code)\n', stderr: '', pid: 1, output: [] };
@@ -963,7 +1094,22 @@ async function wireHttpEngineBoundary(
   deps: ReturnType<typeof createProductionHarness>,
 ): Promise<void> {
   if (engine === 'kimi') {
+    const fixtureEnvelopes =
+      mode === 'fixture-basic-turn' ? loadBasicTurnEnvelopes('kimi', harness.cwd) : [];
+    const recordedSub = fixtureEnvelopes.find(
+      (env) => env.channel === 'ws' && env.payload.type === 'subscribe_v2',
+    );
+    const recordedSessionId = asJsonObj(recordedSub?.payload.payload)?.session_id;
+    const recordedReset = fixtureEnvelopes.find(
+      (env) => env.channel === 'ws' && env.direction === 'in' && env.payload.type === 'transcript.reset',
+    );
+    const recordedResetPrompts = asJsonObj(asJsonObj(recordedReset?.payload.payload)?.snapshot)?.prompts;
+    const recordedPromptId =
+      Array.isArray(recordedResetPrompts) && asJsonObj(recordedResetPrompts[0])?.promptId;
+
     const kapServer = await FakeKapServer.start({
+      ...(typeof recordedSessionId === 'string' && recordedSessionId ? { sessionId: recordedSessionId } : {}),
+      ...(typeof recordedPromptId === 'string' && recordedPromptId ? { promptId: recordedPromptId } : {}),
       recordedHttp: [
         {
           method: 'GET',
@@ -1000,6 +1146,21 @@ async function wireHttpEngineBoundary(
       clearInterval(poll);
       void (async () => {
         await kapServer.waitForSubscription();
+        if (mode === 'fixture-basic-turn') {
+          const promptOutIdx = fixtureEnvelopes.findIndex(
+            (env) =>
+              env.channel === 'http' &&
+              env.direction === 'out' &&
+              String(env.payload.url ?? '').endsWith('/prompts'),
+          );
+          for (const env of fixtureEnvelopes.slice(Math.max(0, promptOutIdx + 1))) {
+            if (env.channel !== 'ws' || env.direction !== 'in') continue;
+            const frameType = String(env.payload.type ?? '');
+            if (frameType === 'server_hello' || frameType === 'ack') continue;
+            kapServer.sendRecordedFrame(sanitizeKimiRecordedFrame(env.payload));
+          }
+          return;
+        }
         kapServer.sendReset();
         const promptId = kapServer.promptId;
         const turnId = 't0';
@@ -1095,8 +1256,14 @@ async function wireHttpEngineBoundary(
   }
 
   if (engine === 'opencode') {
+    const fixtureEnvelopes =
+      mode === 'fixture-basic-turn' ? loadBasicTurnEnvelopes('opencode', harness.cwd) : [];
+    const recordedOcSession = fixtureEnvelopes
+      .filter((env) => env.channel === 'ws' && env.direction === 'in')
+      .map((env) => asJsonObj(env.payload.data)?.sessionID)
+      .find((val): val is string => typeof val === 'string' && val.length > 0);
     let ocListener: ((ev: OpencodeSseEvent) => void) | undefined;
-    const ocSessionId = 'oc-prod-session';
+    const ocSessionId = recordedOcSession ?? 'oc-prod-session';
     let replyCount = 0;
     let ocSeq = 0;
     const pushOcEvent = (type: string, data: Record<string, unknown> = {}): void => {
@@ -1156,6 +1323,21 @@ async function wireHttpEngineBoundary(
         }
         res.end(JSON.stringify({ data: { id: echoedId } }));
         queueMicrotask(() => {
+          if (mode === 'fixture-basic-turn') {
+            const startIdx = fixtureEnvelopes.findIndex(
+              (env) =>
+                env.channel === 'ws' &&
+                env.direction === 'in' &&
+                env.payload.type === 'session.execution.started',
+            );
+            for (const env of fixtureEnvelopes.slice(Math.max(0, startIdx))) {
+              if (env.channel !== 'ws' || env.direction !== 'in') continue;
+              const evType = typeof env.payload.type === 'string' ? env.payload.type : '';
+              const evData = asJsonObj(env.payload.data) ?? {};
+              if (evType) pushOcEvent(evType, evData);
+            }
+            return;
+          }
           if (mode === 'basic') {
             pushOcEvent('session.text.delta', {
               assistantMessageID: 'oc-msg-1',
@@ -1211,6 +1393,15 @@ async function wireHttpEngineBoundary(
   }
 
   // dsh
+  const fixtureEnvelopes =
+    mode === 'fixture-basic-turn' ? loadBasicTurnEnvelopes('dsh', harness.cwd) : [];
+  const recordedDshSession = fixtureEnvelopes
+    .filter((env) => env.channel === 'http' && env.direction === 'out')
+    .map((env) =>
+      asJsonObj(asJsonObj(asJsonObj(env.payload.body)?.payload)?.args)?.request,
+    )
+    .map((req) => asJsonObj(req)?.sessionId)
+    .find((val): val is string => typeof val === 'string' && val.length > 0);
   let dshListener: ((ev: DshNormalizedEvent) => void) | undefined;
   let dshSessionId = '';
   const pushDshFollow = (frame: unknown): void => {
@@ -1234,7 +1425,7 @@ async function wireHttpEngineBoundary(
     const rpcId = parsed.rpcId ?? 'rpc-1';
     const endpoint = parsed.method ?? pathname.replace(/^\/api\//, '');
     if (endpoint === 'session/create') {
-      dshSessionId = String(parsed.payload?.args?.sessionId ?? 'dsh-prod-session');
+      dshSessionId = recordedDshSession ?? String(parsed.payload?.args?.sessionId ?? 'dsh-prod-session');
       res.end(JSON.stringify({
         type: 'server-response',
         rpcId,
@@ -1245,6 +1436,15 @@ async function wireHttpEngineBoundary(
     if (endpoint === 'session/prompt') {
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: {} } }));
       queueMicrotask(() => {
+        if (mode === 'fixture-basic-turn') {
+          const followPrefix = `follow:${dshSessionId}`;
+          for (const env of fixtureEnvelopes) {
+            if (env.channel !== 'ws' || env.direction !== 'in') continue;
+            if (env.payload.type !== 'item' || env.payload.streamId !== followPrefix) continue;
+            pushDshFollow(env.payload.value);
+          }
+          return;
+        }
         pushDshFollow({
           type: 'event',
           event: { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } },
@@ -1398,6 +1598,17 @@ describe(`生产装配全链路冒烟（driverType=${PRODUCTION_COMPOSITION_DRIV
 
     it(`${engine} · interactive：经 SessionManager.buildAdapter 装配 + 交互审批往返 + 不变量零违例`, async () => {
       await runProductionCompositionSmoke(engine, 'interactive');
+    }, 60_000);
+  }
+});
+
+describe(`生产装配真实快照回放（driverType=${PRODUCTION_COMPOSITION_DRIVER_TYPE}）`, () => {
+  for (const engine of ALL_ENGINES) {
+    it(`${engine}/basic-turn：经 SessionManager.buildAdapter 回放真实录制 wire.jsonl`, async () => {
+      const meta = readMeta({ engine, scenario: 'basic-turn' });
+      assertAdapterEquivalent(meta, `${engine}/basic-turn`);
+      expect(inferDriverType(meta)).toBe(PRODUCTION_COMPOSITION_DRIVER_TYPE);
+      await runProductionCompositionSmoke(engine, 'fixture-basic-turn');
     }, 60_000);
   }
 });

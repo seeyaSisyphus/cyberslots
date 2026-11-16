@@ -13,5 +13,5 @@
     "cwd": "temp"
   },
   "modelId": "minimax/MiniMax-M3.1-Flash",
-  "driverType": "adapter"
+  "driverType": "production-composition"
 }

@@ -13,5 +13,5 @@
     "cwd": "temp"
   },
   "modelId": "wb/deepseek-flash",
-  "driverType": "adapter"
+  "driverType": "production-composition"
 }

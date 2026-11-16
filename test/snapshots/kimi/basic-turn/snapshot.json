@@ -12,5 +12,5 @@
     "home": "real",
     "cwd": "temp"
   },
-  "driverType": "adapter"
+  "driverType": "production-composition"
 }

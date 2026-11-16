@@ -81,7 +81,7 @@ export class PiTestDriver extends EngineTestDriver {
       // 看门狗在测试里没有意义，关闭避免长定时器。
       turnTimeoutMin: 0,
       createChannel: (transport) => channel.attach(transport),
-      probeVersion: () => '1.4.0',
+      probeVersion: () => '1.5.2',
       resolveSpawn: (args) => ({ command: 'pi', args }),
     };
     const adapter = new PiAdapter(adapterOptions, source.emit);
