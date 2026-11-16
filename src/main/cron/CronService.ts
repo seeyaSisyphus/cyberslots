@@ -19,7 +19,7 @@ import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, No
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
-import { estimateSeedTokens } from '../engine/historySeed';
+import { estimateSeedTokens } from '@shared/seedTokens';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';

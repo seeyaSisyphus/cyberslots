@@ -20,10 +20,10 @@ import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import { RaceNotDeliveredError } from './raceChainError';
 import { raceImageLimitForEngines } from '@shared/mobileImagePolicy';
-import { SessionManager } from '../engine/SessionManager';
+import type { SessionPort } from '../app/sessionPort';
 import { BG_DRAIN_MAX_WAIT_MS, isNoOpTurnEnd, settleEngineTurn } from '../infra/turnSettle';
 import type { SettingsStore } from '../config/settings';
-import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
+import { automatedPromptBlockedError } from '../infra/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
@@ -99,7 +99,7 @@ export class RaceManager implements RaceSessionHost {
     (role) => this.defaultEngineFor(role),
   );
 
-  constructor(private readonly sessions: SessionManager, private readonly settings: SettingsStore) {
+  constructor(private readonly sessions: SessionPort, private readonly settings: SettingsStore) {
     const { groups: persisted, needsWrite, authoritative } = this.repo.load(new Set(this.sessions.list().map((s) => s.id)));
     // 只有成功解析 races.json 才允许清理；文件缺失/损坏都不是「全部已删除」的授权。
     if (authoritative) {
@@ -501,7 +501,8 @@ export class RaceManager implements RaceSessionHost {
     // 顺序不能反：裸 `deepseek-flash` 在内置表有价时，`wb/g:deepseek-flash`
     // 的用户定制价也必须优先，而不是被内置价抢先短路。
     const table = pricingTable();
-    const entry = findPricingWithGatewayFallback(raw, table) ?? findPricingWithGatewayFallback(SessionManager.normalizeModelName(raw), table);
+    const normalized = this.sessions.normalizeModelName?.(raw) ?? raw;
+    const entry = findPricingWithGatewayFallback(raw, table) ?? findPricingWithGatewayFallback(normalized, table);
     if (!entry) return undefined;
     const cached = Math.min(usage.cachedInputTokens ?? 0, input);
     return estimateRowCostUsd(entry, Date.now(), input, output, cached, this.settings.get().cnyRate, contextUsed);

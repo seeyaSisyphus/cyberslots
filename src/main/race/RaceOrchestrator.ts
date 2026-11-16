@@ -38,7 +38,7 @@ import { RACE_ROLES, RACER_ROLES, isWorkStage, raceOutcome, readOnlyMode, resolv
 import { raceCommandAllowed, raceTerminalPatch } from '@shared/raceMachine';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
-import { automatedPromptBlockedDisplayText } from '../engine/automatedPromptGuard';
+import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard';
 import {
   AUDIT_STALL_FLAG,
   QUOTA_FLAG,

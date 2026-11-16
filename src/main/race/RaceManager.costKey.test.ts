@@ -144,6 +144,7 @@ describe('RaceManager 角色回合费用出口（端到端）', () => {
     return {
       engineRef: () => ({ engine: 'claude' as const }),
       sessionModelOf: () => modelId,
+      normalizeModelName: SessionManager.normalizeModelName,
       automatedPromptBlockingStatus: () => false,
       subscribe: (_sid: string, cb: (e: unknown) => void) => {
         listeners.push(cb);
