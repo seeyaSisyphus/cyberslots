@@ -79,7 +79,7 @@ describe('engineCompatBanner', () => {
     expect(key1).not.toBe(key2);
   });
 
-  it('detects only newly added fingerprints between audit snapshots', () => {
+  it('detects newly added fingerprints and count growth between audit snapshots', () => {
     const prev: CompatAuditSnapshot = {
       logFile: '/tmp/compat.jsonl',
       engines: {
@@ -96,7 +96,6 @@ describe('engineCompatBanner', () => {
       },
     };
     const added = findNewCompatAuditFingerprints(prev, next);
-    expect(added).toHaveLength(1);
-    expect(added[0]!.key).toBe('pi:parse-error:bad-json');
+    expect(added.map((a) => a.key)).toEqual(['pi:unknown-event:event:a', 'pi:parse-error:bad-json']);
   });
 });

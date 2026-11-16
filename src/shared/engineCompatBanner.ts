@@ -89,7 +89,7 @@ export function findNewCompatAuditFingerprints(
     for (const entry of list) {
       const fp = `${entry.kind}:${entry.detail}`;
       const old = prevMap.get(fp);
-      if (!old) {
+      if (!old || entry.count > old.count) {
         added.push({ engine, key: `${engine}:${fp}`, entry });
       }
     }
