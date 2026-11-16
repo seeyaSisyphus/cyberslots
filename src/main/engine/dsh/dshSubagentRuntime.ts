@@ -7,7 +7,6 @@
  */
 
 import { compatAudit } from '../compatAudit';
-import type { EngineEventSink } from '../EngineAdapter';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
 import type { DshServerHost } from './DshServerHost';
@@ -88,7 +87,6 @@ export interface DshSubagentRuntimeHost {
   getSessionId: () => string;
   getTurnId: () => number;
   isTurnRunning: () => boolean;
-  emit: EngineEventSink;
   emitToolOpen: (frame: ToolCardFrame) => void;
   emitToolSettle: (frame: ToolCardFrame) => void;
   registerBg: (id: string, opts: { title: string }) => void;

@@ -55,7 +55,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { syntheticCardId } from '../toolCard';
-import { CanonicalLifecycleKernel } from '../ir';
+import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
@@ -69,7 +69,6 @@ import type {
   ContextWindowAware,
   Continuable,
   EngineAdapter,
-  EngineEventSink,
   Forkable,
   Goalable,
   InFlightUsageSnapshot,
@@ -94,7 +93,6 @@ import { probeDshSession } from './dshSessionProbe';
 import { parseJsonObject } from './dshFileEdit';
 import {
   decodeDshDefaultPermissionOptions,
-  decodeDshEngineEventToCanonical,
   decodeDshErrorFrame,
   decodeDshGoalUpdateFrame,
   decodeDshModelsFrame,
@@ -115,7 +113,6 @@ import {
   decodeDshToolCardFrame,
   decodeDshToolResultFrame,
   decodeDshTurnEndedFrame,
-  decodeDshTurnStartedFrame,
   decodeDshUsageFrame,
 } from './dshWireDecoder';
 import { requestDshContinuation } from './dshContinuation';
@@ -280,7 +277,7 @@ export class DshAdapter
   readonly commandsReady: Promise<void>;
   private turnDone: (() => void) | undefined;
   /** 统一生命周期内核 + 工具卡控制器（开卡与终态均传显式 mode）。 */
-  private readonly kernel: CanonicalLifecycleKernel;
+  private readonly kernel: TurnLifecycleKernel;
   private readonly toolCards: ToolCardController;
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
@@ -376,24 +373,37 @@ export class DshAdapter
     return this.workflow.workflowTerminalErrors;
   }
 
+  private static nextKernelSeq = 0;
+
   constructor(
     private readonly opts: DshAdapterOptions,
     private readonly host: DshServerHostLike,
-    emit: EngineEventSink,
+    emit: EmittedEventSink,
     catalog?: DshCatalogService,
   ) {
-    this.kernel = new CanonicalLifecycleKernel({
+    this.kernel = new TurnLifecycleKernel({
+      sessionId: opts.sessionId ?? opts.resumeSessionId ?? `dsh:${opts.cwd}#${++DshAdapter.nextKernelSeq}`,
+      engine: 'dsh',
       emit,
       toolCardOptions: { getCwd: () => this.opts.cwd },
     });
     this.toolCards = this.kernel.toolCards;
-    const kernelEmit: EngineEventSink = (ev) => this.kernel.ingest(decodeDshEngineEventToCanonical(ev));
-    this.questions = new QuestionFlowController<DshQuestionFlow>({ emit: kernelEmit });
+    this.questions = new QuestionFlowController<DshQuestionFlow>({
+      emit: (ev) => {
+        if (ev.type !== 'permission.resolved') return;
+        this.kernel.ingest({
+          kind: 'permission.resolved',
+          requestId: ev.requestId,
+          ...(ev.optionId !== undefined ? { optionId: ev.optionId } : {}),
+          ...(ev.note !== undefined ? { note: ev.note } : {}),
+        });
+      },
+    });
     this.bg = new BackgroundLedger(
       { emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }) },
       { pendingChannel: false },
     );
-    this.railTasks = new DshRailTasks(emit);
+    this.railTasks = new DshRailTasks((frame) => this.kernel.ingest(frame));
     this.subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
     this.modelId = opts.modelId ?? '';
     this.explicitModel = this.modelId.includes('/');
@@ -412,7 +422,6 @@ export class DshAdapter
       getSessionId: () => this.sessionID,
       getTurnId: () => this.turnId,
       isTurnRunning: () => this.turnDone !== undefined,
-      emit: kernelEmit,
       emitToolOpen: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame, 'patch')),
       emitToolSettle: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame, 'snapshot')),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
@@ -460,7 +469,7 @@ export class DshAdapter
       conn: () => this.host.conn(),
       isDisposed: () => this.disposed,
       getSessionId: () => this.sessionID,
-      emit: kernelEmit,
+      ingest: (frame) => this.kernel.ingest(frame),
       onCommandsChanged: (cb) => this.host.onCommandsChanged(cb),
       onPluginsChanged: (cb) => this.host.onPluginsChanged(cb),
       runCompact: () => this.compact(),
@@ -648,9 +657,9 @@ export class DshAdapter
     // 双双失效）。
     this.goalSnapshot = null;
     this.turnWatchdog.disarm();
-    // 会话销毁：主工具卡状态机同组作废（dispose 不广播收卡，与子代理/工作流卡同口径；
+    // 会话销毁：主工具卡状态机与内核同组作废（dispose 不广播收卡，与子代理/工作流卡同口径；
     // 对齐 claude/kimi/codex 的 dispose 清账点）。
-    this.toolCards.clear();
+    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false });
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 
@@ -983,6 +992,7 @@ export class DshAdapter
   private async ensureLive(): Promise<void> {
     await this.host.ensure();
     if (this.host.gen === this.boundGen) return;
+    if (this.boundGen !== -1) this.kernel.advanceEpoch();
     // 同一会话在新 server 进程中仍存在时，**只重订阅**，绝不 session/create。
     // 确实不存在才换全新 id，并显式告知 SessionManager“引擎侧历史已丢、需补种”。
     const previousSessionId = this.sessionID;
@@ -1774,8 +1784,7 @@ export class DshAdapter
     // 跨回合沿用旧账只会在前缀比对上误判。
     this.liveAttempt = undefined;
     this.liveUsageSeen = false;
-    this.kernel.ingest(decodeDshTurnStartedFrame(turnId));
-    this.kernel.ingest(decodeDshSessionStatusFrame('running'));
+    this.kernel.beginPrompt({ turnId });
 
     try {
       const done = new Promise<void>((resolve) => {
@@ -1929,8 +1938,8 @@ export class DshAdapter
     const turnId = ++this.turnId;
     this.engineTurn = undefined;
     this.retryAnnounced.clear();
-    this.kernel.ingest(decodeDshTurnStartedFrame(turnId));
-    this.kernel.ingest(decodeDshSessionStatusFrame('running'));
+    this.kernel.emitTurnStarted(turnId);
+    this.kernel.setStatus('running');
     this.turnWatchdog.arm();
     // finishTurn 的收尾回调 = runTurn finally 的等价物（回收看门狗）。
     this.turnDone = () => this.turnWatchdog.disarm();

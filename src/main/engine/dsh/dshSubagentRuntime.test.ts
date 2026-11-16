@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { EngineEvent } from '@shared/types';
 import type { ToolCardFrame } from '../toolCard';
 import { compatAudit } from '../compatAudit';
 import {
@@ -11,7 +10,6 @@ import {
 import type { DshNormalizedEvent } from './protocol';
 
 function createHarness() {
-  const events: EngineEvent[] = [];
   const opens: ToolCardFrame[] = [];
   const settles: ToolCardFrame[] = [];
   const bgRegisters: Array<{ id: string; title: string }> = [];
@@ -45,7 +43,6 @@ function createHarness() {
     getSessionId: () => 'parent-ses',
     getTurnId: () => turnId,
     isTurnRunning: () => turnRunning,
-    emit: (e) => events.push(e),
     emitToolOpen: (frame) => opens.push(frame),
     emitToolSettle: (frame) => settles.push(frame),
     registerBg: (id, opts) => bgRegisters.push({ id, title: opts.title }),
@@ -65,7 +62,6 @@ function createHarness() {
 
   return {
     rt: new DshSubagentRuntime(host),
-    events,
     opens,
     settles,
     bgRegisters,

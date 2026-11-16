@@ -26,7 +26,7 @@
  * `clear()` 与 `quietReset()` 同批（dispose 期不广播）。
  */
 import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
-import type { EngineEvent } from '@shared/types';
+import type { CanonicalFrameSink } from '../ir';
 
 /** workflow run 与子代理/作业分属两个 id 空间（runId 与 childId 都可能撞字符串）。 */
 const RUN_ID_PREFIX = 'dsh:run:';
@@ -38,7 +38,7 @@ export class DshRailTasks {
   /** 已上报过的明细 id：只结算自己造过的（迟到/重复终态不得凭空补一条）。 */
   private readonly live = new Set<string>();
 
-  constructor(private readonly emit: (event: EngineEvent) => void) {}
+  constructor(private readonly ingest: CanonicalFrameSink) {}
 
   /** `tool-workflow/run-start`：workflow run 入账（专属 rail 承载，通用 rail 会过滤）。 */
   workflowStart(runId: string, title: string): void {
@@ -64,7 +64,7 @@ export class DshRailTasks {
   reset(): void {
     if (this.live.size === 0) return;
     this.live.clear();
-    this.emit({ type: 'background.task.reset' });
+    this.ingest({ kind: 'background.task.reset' });
   }
 
   /** 静默清空（dispose 期，与 `BackgroundLedger.quietReset()` 同语义：不广播）。 */
@@ -90,11 +90,11 @@ export class DshRailTasks {
       source: 'engine',
     };
     this.live.add(id);
-    this.emit({ type: 'background.task.upsert', task });
+    this.ingest({ kind: 'background.task.upsert', task });
   }
 
   private settle(id: string, status: BackgroundTaskStatus): void {
     if (!this.live.delete(id)) return;
-    this.emit({ type: 'background.task.settled', taskId: id, status });
+    this.ingest({ kind: 'background.task.settled', taskId: id, status });
   }
 }

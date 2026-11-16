@@ -10,14 +10,19 @@
 
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type {
-  EngineEvent,
   GoalInfo,
   PermissionMode,
   PermissionOptionView,
   PlanEntry,
   UsageInfo,
 } from '@shared/types';
-import type { CanonicalFrame, CanonicalToolUpsertFrame } from '../ir';
+import {
+  decodeResult,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type PureWireDecoder,
+  type WireDecodeResult,
+} from '../ir';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
 import { dshToolCardParts } from './dshFileEdit';
@@ -534,7 +539,19 @@ export function decodeDshModelSlug(sel: DshModelSelection | undefined): string |
   return `${sel.provider}/${sel.model}`;
 }
 
-export function decodeDshEngineEventToCanonical(event: EngineEvent): CanonicalFrame {
-  const { type, ...rest } = event;
-  return { kind: type, ...rest } as CanonicalFrame;
+export interface DshWireDecodeContext {
+  turnId: number;
+  sessionId?: string;
+  localize?: (zh: string, en: string) => string;
 }
+
+/** `PureWireDecoder` 契约入口：将单条或批量 DSH wire 记录解码为 `{ intents, issues }`。 */
+export const decodeDshWireResult: PureWireDecoder<unknown, DshWireDecodeContext> = (
+  raw,
+  context,
+): WireDecodeResult => {
+  const intents = Array.isArray(raw)
+    ? raw.flatMap((line) => decodeDshWireRecord(line, context))
+    : decodeDshWireRecord(raw, context);
+  return decodeResult(intents);
+};

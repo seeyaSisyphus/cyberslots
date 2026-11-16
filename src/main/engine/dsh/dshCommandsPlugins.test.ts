@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { DshCommandsPlugins, type DshCommandsPluginsHost } from './dshCommandsPlugins';
 
 const PNG_1X1 = Buffer.from(
@@ -14,6 +15,11 @@ const tempDirs: string[] = [];
 
 function createHarness() {
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'dsh-cmd-plugins-test',
+    engine: 'dsh',
+    emit: (e) => events.push(e),
+  });
   const cmdListeners = new Set<() => void>();
   const pluginListeners = new Set<(reason: string) => void>();
   let disposed = false;
@@ -24,7 +30,7 @@ function createHarness() {
     conn: () => ({ origin: 'http://127.0.0.1:9999', cookie: 'dsh-auth=test' }),
     isDisposed: () => disposed,
     getSessionId: () => sessionId,
-    emit: (e) => events.push(e),
+    ingest: (f) => kernel.ingest(f),
     onCommandsChanged: (cb) => {
       cmdListeners.add(cb);
       return () => cmdListeners.delete(cb);
