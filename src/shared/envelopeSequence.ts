@@ -21,6 +21,9 @@ export function envelopeCursorKey(sessionId: string, lane: EngineEventLane = 'se
   return `${sessionId}\0${lane}`;
 }
 
+/** Classification of an incoming `(producerEpoch, seq)` relative to a tracked cursor. */
+export type EnvelopeSequenceKind = 'unsequenced' | 'stale' | 'contiguous' | 'gap';
+
 /**
  * Determine whether an incoming sequenced payload is stale relative to `cursor`.
  * Missing `epoch` or `seq` never triggers rejection (synthetic fixtures / legacy hosts).
@@ -34,6 +37,26 @@ export function isSequenceStale(
   if (epoch < cursor.producerEpoch) return true;
   if (epoch > cursor.producerEpoch) return false;
   return seq <= cursor.seq;
+}
+
+/**
+ * Classify incoming `(epoch, seq)` against `cursor` for ordered consumers that recover gaps:
+ * - `'unsequenced'`: missing `epoch` or `seq`
+ * - `'stale'`: older epoch, duplicate `seq`, or earlier `seq` in the same epoch
+ * - `'contiguous'`: first sequenced frame (`!cursor`), bumped epoch, or exact `cursor.seq + 1`
+ * - `'gap'`: same epoch with `seq > cursor.seq + 1`
+ */
+export function classifyEnvelopeSequence(
+  cursor: EnvelopeCursor | undefined,
+  epoch: number | undefined,
+  seq: number | undefined,
+): EnvelopeSequenceKind {
+  if (epoch === undefined || seq === undefined) return 'unsequenced';
+  if (!cursor) return 'contiguous';
+  if (epoch < cursor.producerEpoch) return 'stale';
+  if (epoch > cursor.producerEpoch) return 'contiguous';
+  if (seq <= cursor.seq) return 'stale';
+  return seq === cursor.seq + 1 ? 'contiguous' : 'gap';
 }
 
 /**

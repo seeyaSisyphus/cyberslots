@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MainEnvelopeSequencer,
   advanceEnvelopeCursor,
+  classifyEnvelopeSequence,
   envelopeCursorKey,
   isSequenceStale,
   type EnvelopeCursor,
@@ -60,5 +61,18 @@ describe('envelopeSequence', () => {
     expect(isSequenceStale(cursors.get(kSession), 11, 1)).toBe(false);
     expect(advanceEnvelopeCursor(cursors, kSession, 11, 1)).toBe(true);
     expect(cursors.get(kSession)).toEqual({ producerEpoch: 11, seq: 1 });
+  });
+
+  it('classifies unsequenced, stale, contiguous, and gap frames relative to cursor', () => {
+    const cur: EnvelopeCursor = { producerEpoch: 2, seq: 5 };
+    expect(classifyEnvelopeSequence(cur, undefined, 1)).toBe('unsequenced');
+    expect(classifyEnvelopeSequence(cur, 2, undefined)).toBe('unsequenced');
+    expect(classifyEnvelopeSequence(undefined, 2, 10)).toBe('contiguous');
+    expect(classifyEnvelopeSequence(cur, 1, 99)).toBe('stale');
+    expect(classifyEnvelopeSequence(cur, 2, 5)).toBe('stale');
+    expect(classifyEnvelopeSequence(cur, 2, 4)).toBe('stale');
+    expect(classifyEnvelopeSequence(cur, 2, 6)).toBe('contiguous');
+    expect(classifyEnvelopeSequence(cur, 2, 7)).toBe('gap');
+    expect(classifyEnvelopeSequence(cur, 3, 1)).toBe('contiguous');
   });
 });

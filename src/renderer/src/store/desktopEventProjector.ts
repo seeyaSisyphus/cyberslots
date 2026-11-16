@@ -9,7 +9,7 @@
  */
 
 import {
-  advanceEnvelopeCursor,
+  classifyEnvelopeSequence,
   envelopeCursorKey,
   type EnvelopeCursor,
 } from '@shared/envelopeSequence';
@@ -23,7 +23,7 @@ import {
   type SessionMeta,
   type TurnRetryViewState,
 } from '@shared/types';
-import { mergeSessionTitle } from '@shared/remote';
+import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 
 import { rlog } from '../log/logger';
 import { isMainOwnedOutbox, isMainOwnedQueueEvent, scheduleOutboxPersist, scheduleQueueSync } from './outboxBridge';
@@ -63,8 +63,33 @@ export interface DesktopProjectorHost {
 
 const envelopeCursors = new Map<string, EnvelopeCursor>();
 
-/** 仅供单测清理模块级信封排序游标，防止相邻用例串味。 */
+interface PendingGapItem {
+  set: DesktopSetFn;
+  get: DesktopGetFn;
+  host: DesktopProjectorHost;
+  envelope: EngineEventEnvelope;
+}
+
+interface PendingGapBuffer {
+  producerEpoch: number;
+  queued: PendingGapItem[];
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+const gapBuffers = new Map<string, PendingGapBuffer>();
+const DESKTOP_SEQ_GAP_GRACE_MS = 50;
+const DESKTOP_SEQ_GAP_MAX_BUFFERED = 64;
+
+function clearGapBuffer(cursorKey: string): void {
+  const existing = gapBuffers.get(cursorKey);
+  if (!existing) return;
+  if (existing.timer !== undefined) clearTimeout(existing.timer);
+  gapBuffers.delete(cursorKey);
+}
+
+/** 仅供单测清理模块级信封排序游标与乱序缓冲，防止相邻用例串味。 */
 export function resetDesktopEnvelopeCursorsForTest(): void {
+  for (const key of [...gapBuffers.keys()]) clearGapBuffer(key);
   envelopeCursors.clear();
 }
 
@@ -378,6 +403,128 @@ function handleDefaultEventSideEffects(
   host.noteActivity(set, get, sessionId, event);
 }
 
+function flushGapRecovery(cursorKey: string): void {
+  const entry = gapBuffers.get(cursorKey);
+  if (!entry) return;
+  if (entry.timer !== undefined) clearTimeout(entry.timer);
+  gapBuffers.delete(cursorKey);
+  if (entry.queued.length === 0) return;
+
+  const expectedFromSeq = (envelopeCursors.get(cursorKey)?.seq ?? 0) + 1;
+  const firstBufferedSeq = entry.queued[0]!.envelope.seq;
+  for (const item of entry.queued) {
+    const envEpoch = item.envelope.producerEpoch;
+    const envSeq = item.envelope.seq;
+    if (envEpoch !== undefined && envSeq !== undefined) {
+      envelopeCursors.set(cursorKey, { producerEpoch: envEpoch, seq: envSeq });
+    }
+    processDesktopEnvelope(item.set, item.get, item.host, item.envelope);
+  }
+
+  const last = entry.queued[entry.queued.length - 1]!;
+  const sessionId = last.envelope.sessionId;
+  const get = last.get;
+  const set = last.set;
+  const host = last.host;
+  const drainedCursor = envelopeCursors.get(cursorKey);
+  rlog.warn('chat', 'desktop envelope seq gap; resyncing session', {
+    sessionId,
+    cursorKey,
+    expectedFromSeq,
+    firstBufferedSeq,
+    resumedAtSeq: drainedCursor?.seq,
+  });
+  if (!get().sessions.some((m) => m.id === sessionId)) return;
+  if (get().ui[sessionId]?.hydrated && typeof get().hydrateSession === 'function') {
+    get().hydrateSession(sessionId, { force: true });
+  }
+  if (typeof window !== 'undefined' && typeof window.cyberslots?.sessionList === 'function') {
+    void window.cyberslots
+      .sessionList()
+      .then((list) => {
+        const cur = envelopeCursors.get(cursorKey);
+        if (
+          drainedCursor &&
+          cur &&
+          (cur.producerEpoch !== drainedCursor.producerEpoch || cur.seq !== drainedCursor.seq)
+        ) {
+          return;
+        }
+        if (!get().sessions.some((m) => m.id === sessionId)) return;
+        set((s) => ({ sessions: mergeSessionListTitles(s.sessions, list) }));
+        const fresh = list.find((m) => m.id === sessionId);
+        if (fresh) {
+          host.mutateUi(set, sessionId, (ui) => ({
+            ...ui,
+            models: { ...ui.models, current: fresh.modelId },
+            modes: {
+              ...ui.modes,
+              current: fresh.permissionMode,
+              planMode: planModeSupported(fresh.engine, fresh.agentPreset) ? !!fresh.planMode : false,
+            },
+          }));
+        }
+      })
+      .catch(() => undefined);
+  }
+}
+
+function enqueueGapFrame(cursorKey: string, item: PendingGapItem): void {
+  const producerEpoch = item.envelope.producerEpoch!;
+  const seq = item.envelope.seq!;
+  let buffer = gapBuffers.get(cursorKey);
+  if (buffer && buffer.producerEpoch < producerEpoch) {
+    clearGapBuffer(cursorKey);
+    buffer = undefined;
+  }
+  if (!buffer) {
+    buffer = { producerEpoch, queued: [], timer: undefined };
+    gapBuffers.set(cursorKey, buffer);
+  }
+  if (!buffer.queued.some((q) => q.envelope.seq === seq)) {
+    buffer.queued.push(item);
+    buffer.queued.sort((a, b) => (a.envelope.seq ?? 0) - (b.envelope.seq ?? 0));
+  }
+  if (buffer.queued.length >= DESKTOP_SEQ_GAP_MAX_BUFFERED) {
+    flushGapRecovery(cursorKey);
+    return;
+  }
+  if (buffer.timer === undefined) {
+    buffer.timer = setTimeout(() => flushGapRecovery(cursorKey), DESKTOP_SEQ_GAP_GRACE_MS);
+  }
+}
+
+function drainContiguousGapFrames(cursorKey: string): void {
+  const buffer = gapBuffers.get(cursorKey);
+  if (!buffer) return;
+  const initialCount = buffer.queued.length;
+  while (buffer.queued.length > 0) {
+    const cur = envelopeCursors.get(cursorKey);
+    const head = buffer.queued[0]!;
+    if (!cur || head.envelope.producerEpoch !== cur.producerEpoch) {
+      clearGapBuffer(cursorKey);
+      return;
+    }
+    const headSeq = head.envelope.seq!;
+    if (headSeq <= cur.seq) {
+      buffer.queued.shift();
+      continue;
+    }
+    if (headSeq !== cur.seq + 1) break;
+    buffer.queued.shift();
+    envelopeCursors.set(cursorKey, { producerEpoch: cur.producerEpoch, seq: headSeq });
+    processDesktopEnvelope(head.set, head.get, head.host, head.envelope);
+  }
+  if (buffer.queued.length === 0) {
+    clearGapBuffer(cursorKey);
+    return;
+  }
+  if (buffer.queued.length < initialCount && buffer.timer !== undefined) {
+    clearTimeout(buffer.timer);
+    buffer.timer = setTimeout(() => flushGapRecovery(cursorKey), DESKTOP_SEQ_GAP_GRACE_MS);
+  }
+}
+
 /** 桌面渲染层事件归约入口（由 `chatStore.applyEnvelope` 委托调用）。 */
 export function applyDesktopEnvelope(
   set: DesktopSetFn,
@@ -385,9 +532,34 @@ export function applyDesktopEnvelope(
   host: DesktopProjectorHost,
   envelope: EngineEventEnvelope,
 ): void {
-  const { sessionId, event, ops, digest, resync, lane, producerEpoch, seq, runtimePatch } = envelope;
+  const { sessionId, lane, producerEpoch, seq } = envelope;
   const cursorKey = envelopeCursorKey(sessionId, lane ?? 'session');
-  if (!advanceEnvelopeCursor(envelopeCursors, cursorKey, producerEpoch, seq)) return;
+  const prevCursor = envelopeCursors.get(cursorKey);
+  const kind = classifyEnvelopeSequence(prevCursor, producerEpoch, seq);
+  if (kind === 'stale') return;
+  if (kind === 'gap') {
+    enqueueGapFrame(cursorKey, { set, get, host, envelope });
+    return;
+  }
+  if (kind === 'contiguous') {
+    if (prevCursor && producerEpoch! > prevCursor.producerEpoch) {
+      clearGapBuffer(cursorKey);
+    }
+    envelopeCursors.set(cursorKey, { producerEpoch: producerEpoch!, seq: seq! });
+  }
+  processDesktopEnvelope(set, get, host, envelope);
+  if (kind === 'contiguous') {
+    drainContiguousGapFrames(cursorKey);
+  }
+}
+
+function processDesktopEnvelope(
+  set: DesktopSetFn,
+  get: DesktopGetFn,
+  host: DesktopProjectorHost,
+  envelope: EngineEventEnvelope,
+): void {
+  const { sessionId, event, ops, digest, resync, runtimePatch } = envelope;
 
   host.mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
   if (event.type === 'user.echo' && event.messageId) host.removePendingMessage(set, sessionId, event.messageId);

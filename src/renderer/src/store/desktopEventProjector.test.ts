@@ -155,6 +155,106 @@ describe('desktopEventProjector', () => {
     });
     expect(useChatStore.getState().ui[SID]?.thinking).toEqual({ current: 'high', available: ['low', 'high'] });
   });
+
+  it('buffers seq N+1 on gap, applies late seq N then drains N+1 without losing N', () => {
+    vi.useFakeTimers();
+    const hydrateSpy = vi.fn();
+    const origHydrate = useChatStore.getState().hydrateSession;
+    try {
+      useChatStore.setState({ hydrateSession: hydrateSpy } as never);
+      const feed = (env: Partial<EngineEventEnvelope> & Pick<EngineEventEnvelope, 'event'>) => {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: Date.now(),
+          lane: 'session',
+          producerEpoch: 1,
+          ...env,
+        });
+      };
+
+      feed({ seq: 1, event: { type: 'models.update', current: 'm1', available: ['m1', 'm3'] } });
+      expect(useChatStore.getState().ui[SID]?.models.current).toBe('m1');
+
+      // seq=3 arrives before seq=2 -> held pending until seq=2 arrives.
+      feed({ seq: 3, event: { type: 'models.update', current: 'm3', available: ['m1', 'm3'] } });
+      expect(useChatStore.getState().ui[SID]?.models.current).toBe('m1');
+
+      // Late seq=2 (e.g. goal.update) is NOT rejected as stale and triggers ordered drain 2 -> 3.
+      feed({
+        seq: 2,
+        event: {
+          type: 'goal.update',
+          goal: {
+            status: 'active',
+            objective: 'recover-goal',
+            maxGoalRounds: 5,
+            roundsStarted: 1,
+            tokensUsed: 0,
+            timeUsedSeconds: 0,
+          },
+        },
+      });
+      expect(useChatStore.getState().goals[SID]?.objective).toBe('recover-goal');
+      expect(useChatStore.getState().ui[SID]?.models.current).toBe('m3');
+
+      vi.advanceTimersByTime(100);
+      expect(hydrateSpy).not.toHaveBeenCalled();
+    } finally {
+      useChatStore.setState({ hydrateSession: origHydrate } as never);
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers force rehydrate and sessionList resync when missing seq never arrives within grace window', async () => {
+    vi.useFakeTimers();
+    const hydrateSpy = vi.fn();
+    const origHydrate = useChatStore.getState().hydrateSession;
+    try {
+      const win = window as unknown as { cyberslots: Record<string, unknown> };
+      win.cyberslots.sessionList = vi.fn(async () => [baseSession({ modelId: 'm-snapshot', permissionMode: 'yolo' })]);
+      useChatStore.setState({
+        hydrateSession: hydrateSpy,
+        ui: {
+          [SID]: {
+            hydrated: true,
+            messages: [],
+            models: { current: 'm1', available: ['m1', 'm-snapshot'] },
+            modes: { current: 'default', available: ['default', 'yolo'], planMode: false },
+            commands: [],
+            unread: false,
+            unreadCount: 0,
+            lastActivityAt: 0,
+          },
+        },
+      } as never);
+
+      const feed = (env: Partial<EngineEventEnvelope> & Pick<EngineEventEnvelope, 'event'>) => {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: Date.now(),
+          lane: 'session',
+          producerEpoch: 1,
+          ...env,
+        });
+      };
+
+      feed({ seq: 1, event: { type: 'models.update', current: 'm1', available: ['m1', 'm-snapshot'] } });
+      feed({ seq: 3, event: { type: 'usage.update', used: 500, size: 8000 } });
+      expect(useChatStore.getState().ui[SID]?.usage).toBeUndefined();
+
+      vi.advanceTimersByTime(60);
+      expect(useChatStore.getState().ui[SID]?.usage).toEqual({ used: 500, size: 8000 });
+      expect(hydrateSpy).toHaveBeenCalledWith(SID, { force: true });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useChatStore.getState().ui[SID]?.models.current).toBe('m-snapshot');
+      expect(useChatStore.getState().ui[SID]?.modes.current).toBe('yolo');
+    } finally {
+      useChatStore.setState({ hydrateSession: origHydrate } as never);
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('coalesceEngineEventEnvelopes metadata preservation', () => {
