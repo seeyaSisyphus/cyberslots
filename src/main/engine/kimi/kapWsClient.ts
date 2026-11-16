@@ -6,7 +6,8 @@
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 
-import type { EngineEvent, KimiCatalogModel } from '@shared/types';
+import type { KimiCatalogModel } from '@shared/types';
+import type { CanonicalFrameSink } from '../ir';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
@@ -43,7 +44,7 @@ export const KAP_GLOBAL_SESSION_ID = '__global__';
 const GLOBAL_REFRESH_DEBOUNCE_MS = 1_000;
 
 export interface KapWsClientHost {
-  emit(event: EngineEvent): void;
+  ingest: CanonicalFrameSink;
   audit(kind: string, summary: KapAuditSummary): void;
   getServerHost(): Pick<KapServerHost, 'ensure' | 'fetchServerMeta'>;
   getSessionId(): string;
@@ -241,8 +242,8 @@ export class KapWsClient {
           if (this.ws === ws) this.ws = undefined;
           this.scheduleReconnect();
           if (this.helloTimeouts >= 2) {
-            this.host.emit({
-              type: 'system.notice',
+            this.host.ingest({
+              kind: 'system.notice',
               turnId: -1,
               text: L('引擎握手超时，未收到 server_hello', 'Engine handshake timed out — no server_hello received'),
             });
@@ -325,8 +326,8 @@ export class KapWsClient {
         .catch(() => {
           if (this.host.isDisposed()) return;
           if (this.wire?.transport === 'unsupported') {
-            this.host.emit({
-              type: 'error',
+            this.host.ingest({
+              kind: 'error',
               source: 'engine',
               message: L(
                 `Kimi Code 版本过低，最低要求 ${KAP_MIN_VERSION}，请升级 kimi-code 后重试`,
@@ -344,8 +345,8 @@ export class KapWsClient {
     if (this.host.isDisposed() || !this.ws) return;
     if (this.subscribeRetries >= 2) {
       this.host.audit('v2-session-not-found', { id: this.host.getSessionId(), count: this.subscribeRetries });
-      this.host.emit({
-        type: 'error',
+      this.host.ingest({
+        kind: 'error',
         source: 'engine',
         message: L(
           'Kimi 会话不存在或已失效（重试后仍无法订阅），请重载或新建会话',
@@ -482,8 +483,8 @@ export class KapWsClient {
                 : from;
             if (prevModel !== from && curModel !== from) return;
             const followed = curModel !== from;
-            this.host.emit({
-              type: 'system.notice',
+            this.host.ingest({
+              kind: 'system.notice',
               turnId: -1,
               text: followed
                 ? L(

@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame } from '../ir';
 import {
   decodeKapCompactFrame,
   decodeKapErrorFrame,
@@ -18,6 +19,7 @@ import {
   decodeKapToolResultFrame,
   decodeKapToolStartedFrame,
   decodeKimiWireEnvelope,
+  decodeKimiWireResult,
 } from './kimiWireDecoder';
 
 const KIMI_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'kimi');
@@ -213,6 +215,18 @@ describe('kimiWireDecoder (pure wire -> CanonicalFrame)', () => {
         expect(decoded.some((f) => f.kind === 'permission.request')).toBe(true);
         expect(decoded.some((f) => f.kind === 'permission.resolved')).toBe(true);
       }
+
+      const events: EngineEvent[] = [];
+      const kernel = new TurnLifecycleKernel({
+        sessionId: `kimi-${scenario}`,
+        engine: 'kimi',
+        emit: (event) => events.push(event),
+      });
+      const result = decodeKimiWireResult(entries, { turnId: 1 });
+      expect(result.issues).toEqual([]);
+      expect(result.intents).toEqual(decoded);
+      kernel.applyDecodeResult(result);
+      expect(events.length, `${scenario} produced zero kernel events`).toBeGreaterThan(0);
     }
   });
 });

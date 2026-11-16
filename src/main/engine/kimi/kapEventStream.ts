@@ -2,13 +2,12 @@
  * Kimi KAP 主线程事件路由、工具卡派发、压缩合成回合、goal 状态同步与用量账本。
  */
 
-import type { EngineEvent, GoalInfo, KimiCatalogModel, PermissionMode } from '@shared/types';
+import type { GoalInfo, KimiCatalogModel, PermissionMode } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
 import { formatCompactionTitle } from '../compactionFormat';
-import type { ToolCardController } from '../lifecycle/toolCardController';
-import { CanonicalLifecycleKernel } from '../ir';
+import type { TurnLifecycleKernel } from '../ir';
 import { syntheticCardId } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import {
@@ -105,18 +104,6 @@ const KNOWN_IGNORED_EVENTS = new Set([
 ]);
 
 export interface KapEventStreamHost {
-  emit(event: EngineEvent): void;
-  emitGoalUpdate(goal: GoalInfo | null): void;
-  emitUsageUpdate(used: number, size: number): void;
-  emitSwarmUpdate(active: boolean): void;
-  emitTowerUpdate(active: boolean): void;
-  emitBgTurnEnded(input: {
-    turnId: number;
-    goalActive: boolean;
-    usage?: ReturnType<TurnUsageAccumulator['finish']>;
-    durationMs?: number;
-    backgroundPending: boolean;
-  }): void;
   emitModels(current: string): void;
   syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean;
   requestPendingInteractions(): void;
@@ -158,21 +145,12 @@ export class KapEventStream {
   private readonly notifyToolCalls = new Set<string>();
   private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
   private compactCardId: { turnId: number; id: string } | undefined;
-  private readonly kernel: CanonicalLifecycleKernel;
 
   constructor(
     private readonly host: KapEventStreamHost,
-    private readonly toolCards: ToolCardController,
     private readonly subagentEvents: KapSubagentEvents,
-    kernel?: CanonicalLifecycleKernel,
-  ) {
-    this.kernel =
-      kernel ??
-      new CanonicalLifecycleKernel({
-        emit: (event) => this.host.emit(event),
-        toolCards: this.toolCards,
-      });
-  }
+    private readonly kernel: TurnLifecycleKernel,
+  ) {}
 
   clearOnTerminate(): void {
     this.planToolCalls.clear();
@@ -193,7 +171,7 @@ export class KapEventStream {
       this.host.getCurModel() || this.host.getConfiguredModelId(),
     );
     if (d.nextCtx) this.lastCtx = d.nextCtx;
-    if (d.emit) this.host.emitUsageUpdate(d.emit.used, d.emit.size);
+    if (d.emit) this.kernel.ingest({ kind: 'usage.update', used: d.emit.used, size: d.emit.size });
     this.turnUsage.setContext({ used: this.lastCtx?.used ? this.lastCtx.used : undefined, max: this.lastCtx?.size });
   }
 
@@ -214,13 +192,13 @@ export class KapEventStream {
     if (!raw) {
       this.host.setLastGoalStatus(undefined);
       this.host.stopGoalPoll();
-      this.host.emitGoalUpdate(null);
+      this.kernel.ingest({ kind: 'goal.update', goal: null });
       return;
     }
     const goal: GoalInfo = mapGoalInfo(raw);
     this.host.setLastGoalStatus(goal.status);
     this.host.syncGoalPoll(goal.status);
-    this.host.emitGoalUpdate(goal);
+    this.kernel.ingest({ kind: 'goal.update', goal });
   }
 
   currentTurn(): number {
@@ -355,8 +333,8 @@ export class KapEventStream {
     const bgTurn = { engineTurnId: Number(p.turnId ?? -1), localTurn };
     this.host.setBgTurn(bgTurn);
     this.turnUsage.reset();
-    this.host.emit({ type: 'turn.started', turnId: bgTurn.localTurn });
-    this.host.emit({ type: 'session.status', status: 'running' });
+    this.kernel.emitTurnStarted(bgTurn.localTurn);
+    this.kernel.setStatus('running');
   }
 
   private handleTurnEnded(p: Json, fromMain: boolean): void {
@@ -384,15 +362,17 @@ export class KapEventStream {
       this.host.setBgTurn(undefined);
       this.subagentEvents.cancelSubagentCoalescers();
       this.syncUsageContext();
-      this.host.emitBgTurnEnded({
+      this.kernel.emitTurnEnded({
         turnId: local,
-        goalActive: this.host.getLastGoalStatus() === 'active',
+        stopReason: 'background',
+        ...(this.host.getLastGoalStatus() === 'active' ? {} : { backgroundKind: 'goal-idle' }),
+        showStats: true,
         usage: this.turnUsage.finish(),
         durationMs: p.durationMs == null ? undefined : Number(p.durationMs),
         backgroundPending: this.subagentEvents.hasPendingBackground(),
       });
       if (!this.host.getActive() && !this.host.isTerminated()) {
-        this.host.emit({ type: 'session.status', status: 'idle' });
+        this.kernel.setStatus('idle');
       }
     }
   }
@@ -498,7 +478,7 @@ export class KapEventStream {
           )
         : L('已派发后台子代理，完成后自动汇报', 'Dispatched a background subagent — it will report back on completion');
       const merged = [...this.subagentEvents.subagents.values()].some((v) => v.toolCallId === toolCallId);
-      const existingStatus = this.toolCards.get(toolCallId)?.status;
+      const existingStatus = this.kernel.toolCards.get(toolCallId)?.status;
       const receiptFrame = decodeKapToolResultFrame({
         turnId,
         toolCallId,
@@ -527,8 +507,8 @@ export class KapEventStream {
       this.subagentEvents.bg.claimPending();
       const compactTurn = this.host.incrementTurnId();
       this.host.setCompactTurn(compactTurn);
-      this.host.emit({ type: 'turn.started', turnId: compactTurn });
-      this.host.emit({ type: 'session.status', status: 'running' });
+      this.kernel.emitTurnStarted(compactTurn);
+      this.kernel.setStatus('running');
       this.emitCompactCard({
         turnId: compactTurn,
         toolCallId: this.compactCardIdFor(),
@@ -598,8 +578,8 @@ export class KapEventStream {
       });
       this.finishCompactTurn(compactTurn);
     } else if (type === 'compaction.blocked') {
-      this.host.emit({
-        type: 'error',
+      this.kernel.ingest({
+        kind: 'error',
         source: 'engine',
         message: L('压缩未执行：引擎正忙或上下文不足', 'Compaction not performed: engine busy or insufficient context'),
       });
@@ -627,12 +607,12 @@ export class KapEventStream {
     if (p.swarmMode != null && (p.swarmMode === true) !== this.host.getCurSwarm()) {
       const next = p.swarmMode === true;
       this.host.setCurSwarm(next);
-      this.host.emitSwarmUpdate(next);
+      this.kernel.ingest({ kind: 'swarm.update', active: next });
     }
     if (p.towerMode != null && (p.towerMode === true) !== this.host.getCurTower()) {
       const next = p.towerMode === true;
       this.host.setCurTower(next);
-      this.host.emitTowerUpdate(next);
+      this.kernel.ingest({ kind: 'tower.update', active: next });
     }
     const phase = p.phase as Json | undefined;
     if (phase?.kind === 'awaiting_approval') {
@@ -660,8 +640,7 @@ export class KapEventStream {
   }
 
   private finishCompactTurn(turnId: number): void {
-    this.host.emit({
-      type: 'turn.ended',
+    this.kernel.emitTurnEnded({
       turnId,
       stopReason: 'background',
       backgroundKind: 'compact',
@@ -670,7 +649,7 @@ export class KapEventStream {
     this.host.setCompactTurn(undefined);
     this.subagentEvents.cancelSubagentCoalescers();
     if (!this.host.getActive() && !this.host.getBgTurn() && !this.host.isTerminated()) {
-      this.host.emit({ type: 'session.status', status: 'idle' });
+      this.kernel.setStatus('idle');
     }
   }
 }

@@ -7,7 +7,7 @@
  */
 
 import { L } from '../../i18n';
-import type { EngineEvent } from '@shared/types';
+import type { CanonicalFrameSink } from '../ir';
 import type { KapAuditSummary } from './kapCommon';
 import { buildApprovalBody, classifyInteractionError } from './kapInteractionWire';
 
@@ -105,7 +105,7 @@ export interface KapInteractionLifecycleHost {
   planOptionLabels: KapStringMapLike;
   questionFlows: KapStringMapLike;
   questionSteps: KapQuestionStepsLike;
-  emit(event: EngineEvent): void;
+  ingest: CanonicalFrameSink;
   markResolved(id: string): void;
   audit(kind: string, summary: KapAuditSummary): void;
   resumeWatchdog(): void;
@@ -126,8 +126,8 @@ export class KapInteractionLifecycle {
     let hit = false;
     if (this.host.pendingApprovals.delete(interactionId)) {
       this.host.planOptionLabels.delete(interactionId);
-      this.host.emit({
-        type: 'permission.resolved',
+      this.host.ingest({
+        kind: 'permission.resolved',
         requestId: interactionId,
         ...(answer?.optionId === undefined ? {} : { optionId: answer.optionId }),
         ...(answer?.note ? { note: answer.note } : {}),
@@ -139,15 +139,15 @@ export class KapInteractionLifecycle {
     const echo = answer && steps.length === 1 ? answer : undefined;
     for (const requestId of steps) {
       this.host.questionSteps.delete(requestId);
-      this.host.emit(
+      this.host.ingest(
         echo
           ? {
-              type: 'permission.resolved',
+              kind: 'permission.resolved',
               requestId,
               ...(echo.optionId === undefined ? {} : { optionId: echo.optionId }),
               ...(echo.note ? { note: echo.note } : {}),
             }
-          : { type: 'permission.resolved', requestId },
+          : { kind: 'permission.resolved', requestId },
       );
     }
     if (steps.length > 0) {
@@ -158,7 +158,7 @@ export class KapInteractionLifecycle {
     if (!hit) this.host.audit('interaction-resolve-unknown', { id: interactionId });
     if (this.host.pendingApprovals.size === 0 && this.host.questionSteps.size === 0) this.host.resumeWatchdog();
     // v2 应答成功/跨宿主 ended 收卡后必须恢复会话状态；否则侧栏/总控台停在 awaiting。
-    if (hit) this.host.emit({ type: 'session.status', status: this.host.busy() ? 'running' : 'idle' });
+    if (hit) this.host.ingest({ kind: 'session.status', status: this.host.busy() ? 'running' : 'idle' });
   }
 
   /** 宿主本地是否仍持有该 interaction（ingress 换代 tombstone 后的 ended 收卡判据）。 */
@@ -189,13 +189,13 @@ export class KapInteractionLifecycle {
   /** 会话终态（引擎侧归档/删除）时收掉所有交互卡：只发本地 resolved，不回写死会话。 */
   cancelAll(): void {
     for (const requestId of this.host.pendingApprovals.values()) {
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.ingest({ kind: 'permission.resolved', requestId });
       this.host.markResolved(requestId);
     }
     this.host.pendingApprovals.clear();
     this.host.planOptionLabels.clear();
     for (const requestId of this.host.questionSteps.keys()) {
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.ingest({ kind: 'permission.resolved', requestId });
     }
     for (const qid of this.host.questionFlows.keys()) this.host.markResolved(qid);
     this.host.questionSteps.clear();
