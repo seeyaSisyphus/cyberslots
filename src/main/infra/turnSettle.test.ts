@@ -199,4 +199,125 @@ describe('turnSettle', () => {
     expect(settled[0]?.usage).toEqual({ inputTokens: 40, outputTokens: 10, cachedInputTokens: 0 });
     off();
   });
+
+  it('folds apiCalls, apiCallsEstimated, and byModel across multiple internal turns without losing single-turn compatibility', async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    // Turn 1: explicit apiCalls + multi-model breakdown
+    h.emit({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      resolvedModel: 'kimi/k3.1-pro',
+      usage: {
+        inputTokens: 1000,
+        outputTokens: 200,
+        cachedInputTokens: 500,
+        apiCalls: 4,
+        byModel: [
+          { model: 'kimi/k3.1-pro', inputTokens: 800, outputTokens: 150, cachedInputTokens: 500, calls: 3 },
+          { model: 'kimi/k3.1-pro-highspeed', inputTokens: 200, outputTokens: 50, calls: 1 },
+        ],
+      },
+    });
+    h.emit({ type: 'turn.started', turnId: 2 });
+    // Turn 2: plain usage without byModel / apiCalls -> folds into pending/resolvedModel segment and +1 call
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      resolvedModel: 'kimi/k3.1-pro-highspeed',
+      usage: {
+        inputTokens: 300,
+        outputTokens: 40,
+        cachedInputTokens: 100,
+        apiCalls: 2,
+        apiCallsEstimated: true,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(120);
+    expect(h.settled).toEqual([
+      {
+        stopReason: 'end_turn',
+        usage: {
+          inputTokens: 1300,
+          outputTokens: 240,
+          cachedInputTokens: 600,
+          apiCalls: 6,
+          apiCallsEstimated: true,
+          byModel: [
+            { model: 'kimi/k3.1-pro', inputTokens: 800, outputTokens: 150, cachedInputTokens: 500, calls: 3 },
+            { model: 'kimi/k3.1-pro-highspeed', inputTokens: 500, outputTokens: 90, cachedInputTokens: 100, calls: 3 },
+          ],
+        },
+        quotaExhausted: undefined,
+        contextUsed: undefined,
+        resolvedModel: 'kimi/k3.1-pro-highspeed',
+      },
+    ]);
+    h.off();
+  });
+
+  it('backfills earlier non-byModel turn into byModel once a later turn emits byModel', async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    h.emit({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      resolvedModel: 'kimi/k3.1-pro',
+      usage: { inputTokens: 500, outputTokens: 50 },
+    });
+    h.emit({ type: 'turn.started', turnId: 2 });
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      resolvedModel: 'kimi/k3.1-pro-highspeed',
+      usage: {
+        inputTokens: 200,
+        outputTokens: 30,
+        apiCalls: 2,
+        byModel: [{ model: 'kimi/k3.1-pro-highspeed', inputTokens: 200, outputTokens: 30, calls: 2 }],
+      },
+    });
+    await vi.advanceTimersByTimeAsync(120);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.usage.apiCalls).toBe(3);
+    expect(h.settled[0]?.usage.apiCallsEstimated).toBe(true);
+    expect(h.settled[0]?.usage.byModel).toEqual([
+      { model: 'kimi/k3.1-pro', inputTokens: 500, outputTokens: 50, calls: 1 },
+      { model: 'kimi/k3.1-pro-highspeed', inputTokens: 200, outputTokens: 30, calls: 2 },
+    ]);
+    h.off();
+  });
+
+  it('drops byModel when an earlier model-less turn prevents exact sum equality (Contract 213)', async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    h.emit({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 400, outputTokens: 20 },
+    });
+    h.emit({ type: 'turn.started', turnId: 2 });
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      resolvedModel: 'kimi/k3.1-pro',
+      usage: {
+        inputTokens: 200,
+        outputTokens: 30,
+        byModel: [{ model: 'kimi/k3.1-pro', inputTokens: 200, outputTokens: 30 }],
+      },
+    });
+    await vi.advanceTimersByTimeAsync(120);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.usage.inputTokens).toBe(600);
+    expect(h.settled[0]?.usage.outputTokens).toBe(50);
+    expect(h.settled[0]?.usage.byModel).toBeUndefined();
+    h.off();
+  });
 });

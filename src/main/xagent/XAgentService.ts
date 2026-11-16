@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { cutText } from '@shared/text';
 import { extractXAgentToolName } from '@shared/mcpToolName';
 import { XAGENT_MAX_DEPTH, type XAgentParentSignal, type XAgentTaskPublicView, type XAgentTaskRecord } from '@shared/xagent';
-import type { EngineId } from '@shared/types';
+import type { EngineId, UsageModelSegment } from '@shared/types';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import {
   checkCanSendToXAgentTask,
@@ -22,7 +22,12 @@ import {
   summarizeXAgentParentSignal,
   summarizeXAgentParentSignals,
 } from '@shared/xagentStateMachine';
-import { isCallerEngineSupportedForXAgent, resolveXAgentTarget, type XAgentEngineSnapshot } from '@shared/xagentResolve';
+import {
+  isCallerEngineSupportedForXAgent,
+  resolveXAgentTarget,
+  type XAgentCatalogModelEntry,
+  type XAgentEngineSnapshot,
+} from '@shared/xagentResolve';
 import { ApprovalRelay } from './ApprovalRelay';
 import { ChildRunner, type ChildRunnerSettleOverrides } from './ChildRunner';
 import type { XAgentCatalogPort, XAgentNotifyPort, XAgentSessionPort, XAgentSettingsPort } from './ports';
@@ -34,6 +39,21 @@ import { xlog } from './xlog';
 export interface McpToolResult {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
+}
+
+function selectCatalogModelsForStatus(
+  models: readonly XAgentCatalogModelEntry[] | undefined,
+  defaultModelId: string | undefined,
+  limit = 20,
+): readonly XAgentCatalogModelEntry[] {
+  if (!models || models.length <= limit) return models ?? [];
+  const head = models.slice(0, limit);
+  if (!defaultModelId) return head;
+  const defLower = defaultModelId.trim().toLowerCase();
+  const hasDefault = head.some((m) => m.id.toLowerCase() === defLower || m.alias?.toLowerCase() === defLower);
+  if (hasDefault) return head;
+  const match = models.find((m) => m.id.toLowerCase() === defLower || m.alias?.toLowerCase() === defLower);
+  return match ? [match, ...head.slice(0, limit - 1)] : head;
 }
 
 export interface XAgentServiceDeps {
@@ -102,7 +122,12 @@ export class XAgentService {
         return;
       }
       this.cachedEnginesHint = avail
-        .map((e) => (e.defaultModelId ? `${e.id}(default:${e.defaultModelId})` : e.id))
+        .map((e) => {
+          if (!e.defaultModelId) return e.id;
+          return e.defaultEffort
+            ? `${e.id}(default:${e.defaultModelId},effort:${e.defaultEffort})`
+            : `${e.id}(default:${e.defaultModelId})`;
+        })
         .join(', ');
     } catch {
       // ignore
@@ -118,15 +143,25 @@ export class XAgentService {
         name: 'agent_spawn',
         description:
           'Spawn an asynchronous cross-engine subagent task and return immediately with taskId.' +
+          ' ONLY use this when the user explicitly requests "xagent", cross-engine delegation, or another specific AI engine; for ordinary "subagent" requests, ALWAYS prefer the current engine\'s own native subagent mechanism instead of this MCP tool.' +
           enginesSuffix +
+          ' IMPORTANT: omit "model" and "effort" to use the user\'s configured defaultModelId/defaultEffort unless the user explicitly specifies another model or effort (do NOT switch to -highspeed, flash, or other variants on your own during retries or parallel splits).' +
           ' Use agent_wait to wait for results, agent_status to poll, agent_send to steer/follow-up, or agent_cancel to abort.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
             engine: { type: 'string', description: 'Target engine ID (optional; defaults to parent engine).' },
-            model: { type: 'string', description: 'Optional model ID, alias, or suffix within target engine.' },
-            effort: { type: 'string', description: 'Optional reasoning effort (e.g. low/medium/high).' },
+            model: {
+              type: 'string',
+              description:
+                'Optional model ID, alias, or suffix within target engine. OMIT by default so the engine uses the user\'s configured defaultModelId; set this ONLY when the user explicitly requests a specific non-default model.',
+            },
+            effort: {
+              type: 'string',
+              description:
+                'Optional reasoning effort (e.g. low/medium/high/max). OMIT by default so the engine uses the user\'s configured defaultEffort; ONLY set when the user explicitly requests an effort, and pick only from the target model\'s supported efforts in agent_status.',
+            },
             agent: { type: 'string', description: 'Optional target engine agent preset.' },
             role: { type: 'string', description: 'Short display role label for UI/task card (e.g. "auditor", "researcher").' },
             access: {
@@ -193,7 +228,7 @@ export class XAgentService {
       {
         name: 'agent_status',
         description:
-          'Check live status/results of one subagent task, or omit task_id to list all tasks in this session and currently available engines.',
+          'Check live status/results of one subagent task, or omit task_id to list all tasks in this session and currently available engines (including defaultModelId, defaultEffort, and per-model supported efforts).',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -275,6 +310,7 @@ export class XAgentService {
     output: number;
     cached: number;
     calls?: number;
+    byModel?: UsageModelSegment[];
     costUsd?: number;
     ts: number;
   }> {
@@ -286,6 +322,7 @@ export class XAgentService {
       output: number;
       cached: number;
       calls?: number;
+      byModel?: UsageModelSegment[];
       costUsd?: number;
       ts: number;
     }> = [];
@@ -303,6 +340,7 @@ export class XAgentService {
         output,
         cached,
         ...(t.usage?.apiCalls !== undefined ? { calls: t.usage.apiCalls } : {}),
+        ...(t.usage?.byModel?.length ? { byModel: t.usage.byModel } : {}),
         ...(t.costUsd !== undefined ? { costUsd: t.costUsd } : {}),
         ts: t.endedAt ?? t.updatedAt ?? t.startedAt,
       });
@@ -668,12 +706,20 @@ export class XAgentService {
     return jsonResult({
       ok: true,
       tasks: this.listTasksForParent(parentSessionId),
+      defaultModelPolicy:
+        'Omit "model" and "effort" in agent_spawn to use each engine\'s user-configured defaultModelId/defaultEffort unless the user explicitly requested a different model or effort.',
       availableEngines: catalog
         .filter((e) => e.available)
         .map((e) => ({
           id: e.id,
           defaultModelId: e.defaultModelId,
-          models: e.models?.slice(0, 20).map((m) => ({ id: m.id, label: m.label, alias: m.alias })),
+          ...(e.defaultEffort ? { defaultEffort: e.defaultEffort } : {}),
+          models: selectCatalogModelsForStatus(e.models, e.defaultModelId, 20).map((m) => ({
+            id: m.id,
+            label: m.label,
+            alias: m.alias,
+            ...(m.efforts?.length ? { efforts: [...m.efforts] } : {}),
+          })),
         })),
     });
   }

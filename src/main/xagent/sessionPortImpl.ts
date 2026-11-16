@@ -11,12 +11,14 @@ import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import { getEngineSettingsCatalog, listAvailableEngines, type WarmAntigravityFn } from '../engine/engineCatalogFacade';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { SessionManager } from '../engine/SessionManager';
+import { priceRowSegments } from '../engine/session/sessionUsageLedgerCoordinator';
 import { SubagentStream } from '../engine/subagentStream';
-import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
+import { pricingTable } from '../usage/pricing';
 import type {
   XAgentCatalogPort,
   XAgentCreateDerivedRequest,
   XAgentSessionPort,
+  XAgentSessionUsageSnapshot,
   XAgentSettingsPort,
   XAgentStreamFrame,
   XAgentSubagentStream,
@@ -111,16 +113,39 @@ export function createXAgentSessionPort(
     ): number | undefined {
       const meta = sessions.metaOf(sessionId);
       const raw = (resolvedModel?.trim() || meta?.modelId || '').trim();
-      if (!raw) return undefined;
-      const table = pricingTable();
-      const entry =
-        findPricingWithGatewayFallback(raw, table) ??
-        findPricingWithGatewayFallback(normalizeModelName(raw), table);
-      if (!entry) return undefined;
+      if (!raw && !usage.byModel?.length) return undefined;
       const input = usage.inputTokens ?? 0;
       const output = usage.outputTokens ?? 0;
       const cached = usage.cachedInputTokens ?? 0;
-      return estimateRowCostUsd(entry, Date.now(), input, output, cached, settings.get().cnyRate, contextUsed);
+      if (input + output + cached <= 0) return undefined;
+      const table = pricingTable();
+      const segs = priceRowSegments(
+        {
+          ts: Date.now(),
+          calls: usage.apiCalls ?? 1,
+          input,
+          output,
+          cached,
+          contextUsed,
+          model: raw ? normalizeModelName(raw) : '',
+          ...(raw ? { display: raw } : {}),
+          ...(usage.byModel?.length ? { byModel: usage.byModel } : {}),
+        },
+        settings.get().cnyRate,
+        table,
+      );
+      let sum = 0;
+      let anyPriced = false;
+      for (const s of segs) {
+        if (s.pricing) {
+          anyPriced = true;
+          sum += s.costUsd;
+        }
+      }
+      return anyPriced ? sum : undefined;
+    },
+    captureUsageSnapshot(sessionId: string): XAgentSessionUsageSnapshot | undefined {
+      return sessions.snapshotSessionUsage(sessionId);
     },
     settleWindowMs(engine: EngineId): number {
       return settleWindowFn(engine);
@@ -160,10 +185,13 @@ export function createXAgentCatalogPort(
           label: m.label,
           efforts: m.efforts,
         }));
+        const defaultModelId = defs?.[item.id]?.modelId?.trim() || models?.[0]?.id;
+        const defaultEffort = defs?.[item.id]?.effort?.trim() || undefined;
         return {
           id: item.id,
           available: item.available,
-          defaultModelId: defs?.[item.id]?.modelId ?? models?.[0]?.id,
+          ...(defaultModelId ? { defaultModelId } : {}),
+          ...(defaultEffort ? { defaultEffort } : {}),
           models,
         };
       });

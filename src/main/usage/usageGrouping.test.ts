@@ -37,6 +37,45 @@ describe('resolveUsageGroup — 渠道 + 家族', () => {
     expect(c.label).toBe('qoder/k3.1 pro');
   });
 
+  it('k3.1-pro-highspeed 与 k3.1-pro 必须分桶（费率相差 2 倍，绝不混为多种费率）', () => {
+    const pro = group('kimi/k3.1-pro', 'kimi-k3.1-pro');
+    const hi = group('kimi/k3.1-pro-highspeed', 'kimi-k3.1-pro-highspeed');
+    const hiBare = group('k3.1-pro-highspeed', 'k3.1-pro-highspeed');
+    const hiWb = group('wb/cn:k3.1-pro-highspeed', 'k3.1-pro-highspeed');
+
+    expect(hi.key).not.toBe(pro.key);
+    expect(hi.key).toBe(hiBare.key);
+    expect(hi.label).toBe('kimi/k3.1 pro highspeed');
+    expect(hiWb.key).not.toBe(hi.key);
+    expect(hiWb.label).toBe('wb/cn:k3.1 pro highspeed');
+
+    const b = new UsageGroupBuckets(true);
+    b.add({
+      model: 'kimi-k3.1-pro',
+      display: 'kimi/k3.1-pro',
+      input: 1000,
+      output: 100,
+      cached: 0,
+      calls: 2,
+      costUsd: 0.02,
+      pricing: priced('kimi-k3.1-pro', 13),
+    });
+    b.add({
+      model: 'kimi-k3.1-pro-highspeed',
+      display: 'kimi/k3.1-pro-highspeed',
+      input: 1000,
+      output: 100,
+      cached: 0,
+      calls: 1,
+      costUsd: 0.04,
+      pricing: priced('kimi-k3.1-pro-highspeed', 26),
+    });
+    const rows = b.rows();
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.model)).toEqual(['kimi/k3.1 pro', 'kimi/k3.1 pro highspeed']);
+    expect(rows.every((r) => r.pricing !== undefined)).toBe(true);
+  });
+
   it('WorkBuddy 国际的各种写法同组；裸 deepseek-flash 是 DS 官方另一组', () => {
     const keys = [
       group('wb/g:deepseek-flash', 'deepseek-flash'),

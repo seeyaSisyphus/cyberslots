@@ -10,12 +10,12 @@
  */
 
 import { cutText } from '@shared/text';
-import type { EngineEvent } from '@shared/types';
+import type { EngineEvent, UsageInfo } from '@shared/types';
 import { XAGENT_RESULT_MAX_CHARS, type XAgentAccess, type XAgentTaskRecord } from '@shared/xagent';
 import { isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
 import { settleEngineTurn, type TurnSettleResult } from '../infra/turnSettle';
 import type { ApprovalRelay } from './ApprovalRelay';
-import type { XAgentSessionPort, XAgentStreamFrame, XAgentSubagentStream } from './ports';
+import type { XAgentSessionPort, XAgentSessionUsageSnapshot, XAgentStreamFrame, XAgentSubagentStream } from './ports';
 import {
   buildHostBackgroundEvent,
   buildXAgentToolOpenEvent,
@@ -31,6 +31,7 @@ export interface ChildRunnerSettleOverrides {
   verifyMs?: number;
   busyMaxWaitMs?: number;
   bgDrainMaxWaitMs?: number;
+  cancelAbortWaitMs?: number;
 }
 
 export interface ChildRunnerHooks {
@@ -48,6 +49,7 @@ interface ActiveChildRun {
   access: XAgentAccess;
   settled: boolean;
   cancelled: boolean;
+  timedOut: boolean;
   parentClosed: boolean;
   released: boolean;
   childDeleted: boolean;
@@ -62,11 +64,40 @@ interface ActiveChildRun {
   unsubEvents?: () => void;
   unsubSettle?: () => void;
   timeoutTimer?: NodeJS.Timeout;
+  stopGate?: Promise<void>;
+  pendingSettleResult?: TurnSettleResult;
+  abortOutcome?: 'done' | 'err' | 'timeout';
   releasePromise?: Promise<void>;
 }
 
 const PROGRESS_THROTTLE_MS = 1_200;
 const ACTIVITY_NOTIFY_THROTTLE_MS = 3_000;
+const CANCEL_ABORT_WAIT_MS = 2_000;
+
+function totalUsageTokens(usage?: UsageInfo): number {
+  if (!usage) return 0;
+  return (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) + (usage.cachedInputTokens ?? 0);
+}
+
+function hasPositiveUsageTokens(usage?: UsageInfo): boolean {
+  return totalUsageTokens(usage) > 0;
+}
+
+async function raceWithTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  if (ms <= 0) return Promise.race([promise, Promise.resolve(fallback)]);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export class ChildRunner {
   private readonly runs = new Map<string, ActiveChildRun>();
@@ -97,6 +128,7 @@ export class ChildRunner {
       access: task.access,
       settled: false,
       cancelled: !!opts?.cancelled,
+      timedOut: false,
       parentClosed: !!opts?.parentClosed,
       released: false,
       childDeleted: false,
@@ -247,11 +279,12 @@ export class ChildRunner {
 
     const worktreePath = childMeta.worktree?.entries?.[0]?.path;
     const cur = this.store.get(task.id);
-    if (run.cancelled || run.settled || !cur || isXAgentTerminalStatus(cur.status) || !this.sessions.hasSession(task.parentSessionId)) {
+    if (run.cancelled || run.timedOut || run.settled || !cur || isXAgentTerminalStatus(cur.status) || !this.sessions.hasSession(task.parentSessionId)) {
       this.store.update(task.id, {
         childSessionId: childMeta.id,
         worktreePath,
       });
+      if (run.stopGate) await run.stopGate;
       if (!run.settled && cur && !isXAgentTerminalStatus(cur.status)) {
         await this.finishTerminal(run, {
           status: 'cancelled',
@@ -291,7 +324,7 @@ export class ChildRunner {
 
     try {
       const res = await this.sessions.prompt(childMeta.id, initialPrompt, attachments, task.effort, 'auto');
-      if (!run.settled && res && typeof res === 'object' && res.delivered === false) {
+      if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut && res && typeof res === 'object' && res.delivered === false) {
         await this.finishTerminal(run, {
           status: 'failed',
           closeReason: 'failed',
@@ -299,7 +332,7 @@ export class ChildRunner {
         });
       }
     } catch (err) {
-      if (!run.settled) {
+      if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut) {
         await this.finishTerminal(run, {
           status: 'failed',
           closeReason: 'failed',
@@ -316,7 +349,7 @@ export class ChildRunner {
   ): Promise<{ ok: boolean; steered?: boolean; error?: string }> {
     const run = this.runs.get(taskId);
     const task = this.store.get(taskId);
-    if (!run || run.settled || !task || isXAgentTerminalStatus(task.status) || !task.childSessionId) {
+    if (!run || run.settled || run.cancelled || run.timedOut || run.stopGate || !task || isXAgentTerminalStatus(task.status) || !task.childSessionId) {
       return { ok: false, error: 'Task is not running' };
     }
     xlog('info', 'child.prompted', {
@@ -354,8 +387,14 @@ export class ChildRunner {
     const task = this.store.get(taskId);
     if (!task) return;
     if (run) {
-      run.cancelled = true;
-      if (opts?.parentClosed) run.parentClosed = true;
+      if (run.settled) {
+        await this.releaseRun(run, opts?.reason ?? 'already_settled');
+        return;
+      }
+      if (!run.stopGate) {
+        run.cancelled = true;
+        if (opts?.parentClosed) run.parentClosed = true;
+      }
     }
     if (isXAgentTerminalStatus(task.status)) {
       if (run) await this.releaseRun(run, opts?.reason ?? 'already_terminal');
@@ -366,21 +405,11 @@ export class ChildRunner {
     const targetRun: ActiveChildRun = run ?? this.createRun(task, { cancelled: true, parentClosed: !!opts?.parentClosed });
     this.runs.set(taskId, targetRun);
 
-    xlog('info', 'task.cancelled', {
-      taskId,
-      parentSessionId: task.parentSessionId,
-      reason: opts?.reason ?? closeReason,
-    });
-
-    await this.finishTerminal(targetRun, {
+    await this.terminateWithAbort(targetRun, {
       status: 'cancelled',
       closeReason,
-      skipTerminalXlog: true,
+      logCancel: { parentSessionId: task.parentSessionId, reason: opts?.reason ?? closeReason },
     });
-
-    if (task.childSessionId && this.sessions.hasSession(task.childSessionId)) {
-      void this.sessions.cancel(task.childSessionId).catch(() => undefined);
-    }
   }
 
   private attachChildSubscriptions(run: ActiveChildRun, childSessionId: string, timeoutMin: number): void {
@@ -500,32 +529,151 @@ export class ChildRunner {
   }
 
   private async handleTimeout(run: ActiveChildRun, timeoutMin: number): Promise<void> {
-    if (run.settled) return;
+    if (run.settled || run.cancelled || run.timedOut || run.stopGate) return;
+    run.timedOut = true;
     xlog('warn', 'task.timed_out', {
       taskId: run.taskId,
       parentSessionId: run.parentSessionId,
       childSessionId: run.childSessionId,
       timeoutMin,
     });
-    if (run.childSessionId && this.sessions.hasSession(run.childSessionId)) {
-      void this.sessions.cancel(run.childSessionId).catch(() => undefined);
-    }
-    await this.finishTerminal(run, {
+    await this.terminateWithAbort(run, {
       status: 'timed_out',
       closeReason: 'timed_out',
       error: `Subagent timed out after ${timeoutMin} minute(s)`,
-      skipTerminalXlog: true,
     });
   }
 
+  /** 按单一完整口径择优挑选用量快照（B3：防跨口径混拼，防双计）。
+   *  优先级：取消后单调增强的会话累计快照 → 取消前会话累计快照 → settle 回合累计。 */
+  private pickAuthoritativeUsage(
+    childSessionId: string | undefined,
+    postSnap: XAgentSessionUsageSnapshot | undefined,
+    preSnap: XAgentSessionUsageSnapshot | undefined,
+    settleResult: TurnSettleResult | undefined,
+    fallbackModel?: string,
+  ): XAgentSessionUsageSnapshot | undefined {
+    const postTok = totalUsageTokens(postSnap?.usage);
+    const preTok = totalUsageTokens(preSnap?.usage);
+    let chosen: XAgentSessionUsageSnapshot | undefined;
+    if (postSnap && postTok > 0 && postTok >= preTok) {
+      chosen = postSnap;
+    } else if (preSnap && preTok > 0) {
+      chosen = preSnap;
+    } else if (settleResult && hasPositiveUsageTokens(settleResult.usage)) {
+      const model = settleResult.resolvedModel ?? fallbackModel;
+      const usageWithCtx =
+        settleResult.usage.contextUsed === undefined && settleResult.contextUsed !== undefined
+          ? { ...settleResult.usage, contextUsed: settleResult.contextUsed }
+          : settleResult.usage;
+      chosen = {
+        usage: usageWithCtx,
+        ...(model ? { resolvedModel: model } : {}),
+      };
+    }
+    if (!chosen) return undefined;
+    if (chosen.costUsd === undefined && childSessionId) {
+      const costUsd = this.sessions.estimateCostUsd?.(
+        childSessionId,
+        chosen.usage,
+        chosen.usage.contextUsed,
+        chosen.resolvedModel ?? fallbackModel,
+      );
+      if (costUsd !== undefined) {
+        return { ...chosen, costUsd };
+      }
+    }
+    return chosen;
+  }
+
+  /** 先取快照再真正 abort 子会话（待有限窗口后才进 finishTerminal 删会话），
+   *  通过 `stopGate` 防止 wait 期间 `handleSettled` 抢跑删会话（B2）。 */
+  private async terminateWithAbort(
+    run: ActiveChildRun,
+    opts: {
+      status: 'cancelled' | 'timed_out';
+      closeReason: 'cancelled' | 'parent_closed' | 'timed_out';
+      error?: string;
+      logCancel?: { parentSessionId: string; reason: string };
+    },
+  ): Promise<void> {
+    if (run.settled) return;
+    if (run.stopGate) {
+      await run.stopGate;
+      return;
+    }
+
+    let releaseGate!: () => void;
+    run.stopGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    try {
+      const childSessionId = run.childSessionId ?? this.store.get(run.taskId)?.childSessionId;
+      if (childSessionId && !run.childSessionId) run.childSessionId = childSessionId;
+      const preSnap = childSessionId ? this.sessions.captureUsageSnapshot?.(childSessionId) : undefined;
+
+      if (opts.logCancel) {
+        xlog('info', 'task.cancelled', {
+          taskId: run.taskId,
+          parentSessionId: opts.logCancel.parentSessionId,
+          reason: opts.logCancel.reason,
+        });
+      }
+
+      if (childSessionId && this.sessions.hasSession(childSessionId)) {
+        const waitMs = this.hooks.settleOverrides?.cancelAbortWaitMs ?? CANCEL_ABORT_WAIT_MS;
+        run.abortOutcome = await raceWithTimeout(
+          this.sessions.cancel(childSessionId).then(
+            () => 'done' as const,
+            () => 'err' as const,
+          ),
+          waitMs,
+          'timeout' as const,
+        );
+      }
+
+      if (run.settled) return;
+      const postSnap = childSessionId ? this.sessions.captureUsageSnapshot?.(childSessionId) : undefined;
+      const picked = this.pickAuthoritativeUsage(
+        childSessionId,
+        postSnap,
+        preSnap,
+        run.pendingSettleResult,
+        run.lastObservedModel,
+      );
+
+      await this.finishTerminal(run, {
+        status: opts.status,
+        closeReason: opts.closeReason,
+        ...(opts.error !== undefined ? { error: opts.error } : {}),
+        ...(picked?.usage ? { usage: picked.usage } : {}),
+        ...(picked?.costUsd !== undefined ? { costUsd: picked.costUsd } : {}),
+        ...(picked?.resolvedModel ? { resolvedModel: picked.resolvedModel } : {}),
+        skipTerminalXlog: true,
+      });
+    } finally {
+      run.stopGate = undefined;
+      releaseGate();
+    }
+  }
+
   private async handleSettled(run: ActiveChildRun, result: TurnSettleResult): Promise<void> {
+    if (run.stopGate) {
+      run.pendingSettleResult = result;
+      await run.stopGate;
+    }
     if (run.settled) return;
     const mapped = mapTurnStopReasonToXAgentStatus(result.stopReason, {
       parentClosed: run.parentClosed,
+      timedOut: run.timedOut,
     });
     if (run.cancelled && mapped.status !== 'cancelled') {
       mapped.status = 'cancelled';
       mapped.closeReason = run.parentClosed ? 'parent_closed' : 'cancelled';
+    } else if (run.timedOut && mapped.status !== 'timed_out') {
+      mapped.status = 'timed_out';
+      mapped.closeReason = 'timed_out';
     }
     const transcript = run.childSessionId ? this.sessions.transcript(run.childSessionId).trim() : '';
     const summary = transcript ? cutText(transcript, XAGENT_RESULT_MAX_CHARS) : undefined;
@@ -533,9 +681,23 @@ export class ChildRunner {
       mapped.status = 'failed';
       mapped.closeReason = 'failed';
     }
-    const costUsd = run.childSessionId
-      ? this.sessions.estimateCostUsd?.(run.childSessionId, result.usage, result.contextUsed, result.resolvedModel)
-      : undefined;
+    const snap = run.childSessionId ? this.sessions.captureUsageSnapshot?.(run.childSessionId) : undefined;
+    const useSnapshot =
+      snap &&
+      hasPositiveUsageTokens(snap.usage) &&
+      (!hasPositiveUsageTokens(result.usage) || (result.usage.approx === true && snap.usage.approx !== true));
+    const effectiveUsage = useSnapshot ? snap.usage : result.usage;
+    const effectiveModel = useSnapshot ? (snap.resolvedModel ?? result.resolvedModel) : result.resolvedModel;
+    const costUsd = useSnapshot && snap.costUsd !== undefined
+      ? snap.costUsd
+      : run.childSessionId
+        ? this.sessions.estimateCostUsd?.(
+            run.childSessionId,
+            effectiveUsage,
+            effectiveUsage.contextUsed ?? result.contextUsed,
+            effectiveModel ?? run.lastObservedModel,
+          )
+        : undefined;
     const error =
       mapped.status === 'failed'
         ? (run.lastError ?? (result.quotaExhausted ? 'Quota exhausted' : 'Subagent failed'))
@@ -546,9 +708,9 @@ export class ChildRunner {
       closeReason: mapped.closeReason,
       resultSummary: summary,
       error,
-      usage: result.usage,
+      usage: effectiveUsage,
       costUsd,
-      resolvedModel: result.resolvedModel,
+      resolvedModel: effectiveModel,
       stopReason: result.stopReason,
     });
   }
@@ -709,6 +871,7 @@ export class ChildRunner {
           parentSessionId: run.parentSessionId,
           childSessionId: run.childSessionId,
           reason,
+          ...(run.abortOutcome ? { abortOutcome: run.abortOutcome } : {}),
         });
       }
       if (this.runs.get(run.taskId) === run) {
@@ -724,6 +887,20 @@ export class ChildRunner {
     for (const run of activeRuns) {
       this.cleanupTimersAndSubs(run);
       this.approvals.cancelForTask(run.taskId, 'disposed');
+      if (!run.settled && !run.stopGate && run.childSessionId && this.sessions.hasSession(run.childSessionId)) {
+        const snap = this.sessions.captureUsageSnapshot?.(run.childSessionId);
+        if (snap && hasPositiveUsageTokens(snap.usage)) {
+          const fallbackModel = snap.resolvedModel ?? run.lastObservedModel;
+          const costUsd =
+            snap.costUsd ??
+            this.sessions.estimateCostUsd?.(run.childSessionId, snap.usage, snap.usage.contextUsed, fallbackModel);
+          this.store.update(run.taskId, {
+            usage: snap.usage,
+            ...(costUsd !== undefined ? { costUsd } : {}),
+            ...(fallbackModel ? { resolvedModel: fallbackModel } : {}),
+          });
+        }
+      }
     }
     await Promise.all(activeRuns.map((run) => this.releaseRun(run, 'disposed')));
   }

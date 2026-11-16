@@ -56,6 +56,10 @@ describe('mcpToolHints 文案组装', () => {
     expect(agentsOnly).toContain('cyberslots-agents');
     expect(agentsOnly).toContain('mcp__cyberslots-agents__agent_spawn');
     expect(agentsOnly).toContain('timeout_sec <= 120');
+    expect(agentsOnly).toContain('省略 model 与 effort');
+    expect(agentsOnly).toContain('-highspeed');
+    expect(agentsOnly).toContain('原生子代理');
+    expect(agentsOnly).toContain('未明确要求使用 xagent');
     expect(agentsOnly).not.toContain('cyberslots-browser');
 
     setMainLang('en');
@@ -63,6 +67,9 @@ describe('mcpToolHints 文案组装', () => {
     expect(merged).toContain('[Tool notice]');
     expect(merged).toContain('[Cross-engine subagent notice]');
     expect(merged).toContain('cyberslots-agents');
+    expect(merged).toContain('OMIT both "model" and "effort"');
+    expect(merged).toContain('-highspeed');
+    expect(merged).toContain("current engine's OWN native subagent");
   });
 });
 

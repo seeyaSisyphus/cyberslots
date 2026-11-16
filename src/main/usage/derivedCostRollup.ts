@@ -8,7 +8,7 @@
  *     自此返回 null；若不在归并时回落到 XAgentTaskStore 落盘的最终 usage 快照，
  *     子代理消耗会从父会话用量气泡里神秘消失。
  */
-import type { EngineId, PricingEntry, SessionUsageCost } from '@shared/types';
+import type { EngineId, PricingEntry, SessionUsageCost, UsageModelSegment } from '@shared/types';
 import type { UsageRow } from './usageLedger';
 import { UsageGroupBuckets } from './usageGrouping';
 
@@ -28,6 +28,7 @@ export interface DerivedUsageSnapshot {
   output: number;
   cached: number;
   calls?: number;
+  byModel?: UsageModelSegment[];
   costUsd?: number;
   ts: number;
 }
@@ -175,6 +176,7 @@ export function rollupDerivedUsageCost(
       output: snap.output,
       cached: snap.cached,
       calls: snap.calls ?? 1,
+      ...(snap.byModel?.length ? { byModel: snap.byModel } : {}),
       ts: snap.ts,
     };
     const pricedSegs = deps.priceRow(row);

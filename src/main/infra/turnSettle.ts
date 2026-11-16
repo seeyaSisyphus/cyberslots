@@ -13,7 +13,7 @@
  *   8. 跨内部回合累计 `UsageInfo`、末回合 `contextUsed` 与末回合 `resolvedModel`。
  */
 
-import type { EngineEvent, UsageInfo } from '@shared/types';
+import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
 import { log } from '../log/logger';
 
 export const BG_DRAIN_MAX_WAIT_MS = 15 * 60_000;
@@ -85,14 +85,82 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   const acc: UsageInfo = { inputTokens: 0, outputTokens: 0 };
   let lastContextUsed: number | undefined;
   let lastResolvedModel: string | undefined;
+  let sawExplicitApiCalls = false;
+  let explicitApiCalls = 0;
+  let implicitCallTurns = 0;
+  let sawExplicitByModel = false;
+  const byModelMap = new Map<string, UsageModelSegment>();
+  const pendingPlainTurns: UsageModelSegment[] = [];
 
-  const fold = (usage?: UsageInfo): void => {
+  const addModelSegment = (seg: UsageModelSegment): void => {
+    const model = seg.model.trim();
+    if (!model) return;
+    const key = model.toLowerCase();
+    const prev = byModelMap.get(key);
+    if (!prev) {
+      byModelMap.set(key, {
+        model,
+        inputTokens: seg.inputTokens,
+        outputTokens: seg.outputTokens,
+        ...(seg.cachedInputTokens != null ? { cachedInputTokens: seg.cachedInputTokens } : {}),
+        ...(seg.calls != null ? { calls: seg.calls } : {}),
+      });
+      return;
+    }
+    prev.inputTokens += seg.inputTokens;
+    prev.outputTokens += seg.outputTokens;
+    if (seg.cachedInputTokens != null) {
+      prev.cachedInputTokens = (prev.cachedInputTokens ?? 0) + seg.cachedInputTokens;
+    }
+    if (seg.calls != null) {
+      prev.calls = (prev.calls ?? 0) + seg.calls;
+    }
+  };
+
+  const fold = (usage?: UsageInfo, turnModel?: string): void => {
     if (!usage) return;
-    acc.inputTokens = (acc.inputTokens ?? 0) + (usage.inputTokens ?? 0);
-    acc.outputTokens = (acc.outputTokens ?? 0) + (usage.outputTokens ?? 0);
-    acc.cachedInputTokens = (acc.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0);
+    const input = usage.inputTokens ?? 0;
+    const output = usage.outputTokens ?? 0;
+    const cached = usage.cachedInputTokens ?? 0;
+    const tokens = input + output + cached;
+    acc.inputTokens = (acc.inputTokens ?? 0) + input;
+    acc.outputTokens = (acc.outputTokens ?? 0) + output;
+    acc.cachedInputTokens = (acc.cachedInputTokens ?? 0) + cached;
     if (usage.contextUsed != null) lastContextUsed = usage.contextUsed;
     if (usage.approx) acc.approx = true;
+
+    if (typeof usage.apiCalls === 'number' && Number.isFinite(usage.apiCalls)) {
+      sawExplicitApiCalls = true;
+      explicitApiCalls += Math.max(0, usage.apiCalls);
+    } else if (tokens > 0) {
+      implicitCallTurns += 1;
+    }
+    if (sawExplicitApiCalls) {
+      acc.apiCalls = explicitApiCalls + implicitCallTurns;
+      if (implicitCallTurns > 0) acc.apiCallsEstimated = true;
+    }
+    if (usage.apiCallsEstimated || (usage.approx && usage.apiCalls != null)) {
+      acc.apiCallsEstimated = true;
+    }
+
+    if (usage.byModel?.length) {
+      if (!sawExplicitByModel) {
+        sawExplicitByModel = true;
+        for (const p of pendingPlainTurns) addModelSegment(p);
+        pendingPlainTurns.length = 0;
+      }
+      for (const seg of usage.byModel) addModelSegment(seg);
+    } else if (tokens > 0 && turnModel) {
+      const turnSeg = {
+        model: turnModel,
+        inputTokens: input,
+        outputTokens: output,
+        ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+        ...(typeof usage.apiCalls === 'number' ? { calls: usage.apiCalls } : { calls: 1 }),
+      };
+      if (sawExplicitByModel) addModelSegment(turnSeg);
+      else pendingPlainTurns.push(turnSeg);
+    }
   };
 
   const markBgDrain = opts.onMarkBgDrain
@@ -131,9 +199,28 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     active = false;
     clearSettle();
     unmarkBgDrain();
+    let finalUsage: UsageInfo = acc;
+    if (byModelMap.size > 0) {
+      const segs = [...byModelMap.values()];
+      let segIn = 0;
+      let segOut = 0;
+      let segCached = 0;
+      for (const s of segs) {
+        segIn += s.inputTokens;
+        segOut += s.outputTokens;
+        segCached += s.cachedInputTokens ?? 0;
+      }
+      if (
+        segIn === (acc.inputTokens ?? 0) &&
+        segOut === (acc.outputTokens ?? 0) &&
+        segCached === (acc.cachedInputTokens ?? 0)
+      ) {
+        finalUsage = { ...acc, byModel: segs };
+      }
+    }
     opts.onSettled({
       stopReason,
-      usage: acc,
+      usage: finalUsage,
       quotaExhausted,
       contextUsed: lastContextUsed,
       resolvedModel: lastResolvedModel,
@@ -207,8 +294,8 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     }
     if (event.type !== 'turn.ended') return;
     if (isForeignTurn(event.turnId)) return;
-    fold(event.usage);
     if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;
+    fold(event.usage, event.resolvedModel?.trim() || lastResolvedModel);
     const reason = event.stopReason;
     if (reason === 'error' || reason === 'cancelled' || reason === 'interrupted') {
       clearSettle();

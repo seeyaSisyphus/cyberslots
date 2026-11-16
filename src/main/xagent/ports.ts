@@ -42,6 +42,12 @@ export interface XAgentSubagentStream {
   cancel(): void;
 }
 
+export interface XAgentSessionUsageSnapshot {
+  usage: UsageInfo;
+  costUsd?: number;
+  resolvedModel?: string;
+}
+
 export interface XAgentCreateDerivedRequest {
   engine: EngineId;
   cwd: string;
@@ -83,6 +89,7 @@ export interface XAgentSessionPort {
   linkChanges(parentSessionId: string, childSessionId: string): void;
   absorbChanges?(parentSessionId: string, childSessionId: string): void;
   estimateCostUsd?(sessionId: string, usage: UsageInfo, contextUsed?: number, resolvedModel?: string): number | undefined;
+  captureUsageSnapshot?(sessionId: string): XAgentSessionUsageSnapshot | undefined;
   settleWindowMs(engine: EngineId): number;
   createSubagentStream(emit: (frame: XAgentStreamFrame) => void): XAgentSubagentStream;
 }

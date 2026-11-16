@@ -8,6 +8,7 @@ import {
   type TurnUsageCost,
   type TurnUsageCostRequest,
   type UnifiedMessage,
+  type UsageInfo,
   type UsageModelSegment,
 } from '@shared/types';
 import type { SessionPolicy } from '@shared/sessionPolicy';
@@ -170,6 +171,167 @@ export class SessionUsageRuntimeCoordinator {
     });
   }
 
+  private collectEffectiveRows(sessionId: string, meta: SessionMeta): { liveRows: UsageRow[]; ledgerRows: UsageRow[] } {
+    const liveRows = this.host.usageRows(sessionId, meta.modelId, meta.engine);
+    const ledgerRows: UsageRow[] = [];
+    const seenTurnIds = new Set(liveRows.map((r) => r.turnId).filter((t): t is number => t !== undefined));
+    const phantomBase = this.host.usageCheckpointLedger.entries().some((e) => e.sessionId === sessionId)
+      ? this.host.authoritativeRowsFor(sessionId)
+      : [];
+    for (const ledger of [this.host.usageRollbackLedger, this.host.usageCheckpointLedger]) {
+      for (const e of ledger.entries()) {
+        if (e.sessionId !== sessionId) continue;
+        const repairedRows = this.host.repairLedgerRows(sessionId, e.engine, e.rows);
+        const rows =
+          ledger === this.host.usageCheckpointLedger
+            ? dropPhantomCheckpointRows(repairedRows, phantomBase)
+            : repairedRows;
+        for (const r0 of rows) {
+          if (r0.turnId !== undefined) {
+            if (seenTurnIds.has(r0.turnId)) continue;
+            seenTurnIds.add(r0.turnId);
+          }
+          ledgerRows.push(r0);
+        }
+      }
+    }
+    return { liveRows, ledgerRows };
+  }
+
+  /** 按当前生效行（消息文件 + 回退/检查点台账 + 实时在途快照，按 turnId 去重取大）
+   *  提取未分组的原样用量快照与估算费用（供子会话回收前留档，严禁双计）。 */
+  snapshotSessionUsage(sessionId: string): { usage: UsageInfo; costUsd?: number; resolvedModel?: string } | undefined {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return undefined;
+    const { liveRows, ledgerRows } = this.collectEffectiveRows(sessionId, s.meta);
+    const effectiveRows: UsageRow[] = [...liveRows, ...ledgerRows];
+    const liveTurnIds = new Set(liveRows.map((r) => r.turnId).filter((t): t is number => t !== undefined));
+
+    const inflight = this.host.inFlightTurn.get(sessionId);
+    const liveSnap = inflight ? asTelemetryReadable(s.adapter)?.snapshotInFlightUsage?.() : undefined;
+    if (
+      inflight &&
+      liveSnap &&
+      liveSnap.inputTokens + liveSnap.outputTokens + liveSnap.cachedInputTokens > 0 &&
+      !liveTurnIds.has(inflight.turnId)
+    ) {
+      const inflightRow = this.checkpointRow(
+        inflight.turnId,
+        inflight.model,
+        liveSnap.apiCalls || 1,
+        liveSnap.inputTokens,
+        liveSnap.outputTokens,
+        liveSnap.cachedInputTokens,
+        liveSnap.contextUsed,
+        Date.now(),
+        inflight.engine,
+        liveSnap.byModel,
+        liveSnap.durationMs,
+        liveSnap.toolCalls,
+      );
+      const snapTok = inflightRow.input + inflightRow.output + inflightRow.cached;
+      let maxExistingTok = -1;
+      for (const r of effectiveRows) {
+        if (r.turnId === inflight.turnId) {
+          const tok = r.input + r.output + r.cached;
+          if (tok > maxExistingTok) maxExistingTok = tok;
+        }
+      }
+      if (snapTok >= maxExistingTok) {
+        for (let i = effectiveRows.length - 1; i >= 0; i -= 1) {
+          if (effectiveRows[i]!.turnId === inflight.turnId) effectiveRows.splice(i, 1);
+        }
+        effectiveRows.push(inflightRow);
+      }
+    }
+
+    if (effectiveRows.length === 0) return undefined;
+    const cnyRate = this.host.settings.get().cnyRate;
+    const pricingTbl = pricingTable();
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cachedInputTokens = 0;
+    let apiCalls = 0;
+    let contextUsed: number | undefined;
+    let resolvedModel = s.meta.modelId || '';
+    let latestTurnId = -1;
+    let latestTs = -1;
+    let costUsd = 0;
+    let anyPriced = false;
+    let sawExplicitByModel = false;
+    const byModelMap = new Map<string, UsageModelSegment>();
+
+    for (const r of effectiveRows) {
+      inputTokens += r.input;
+      outputTokens += r.output;
+      cachedInputTokens += r.cached;
+      apiCalls += r.calls;
+      if (typeof r.contextUsed === 'number' && Number.isFinite(r.contextUsed) && r.contextUsed > 0) {
+        contextUsed = r.contextUsed;
+      }
+      if (r.byModel?.length) sawExplicitByModel = true;
+
+      const segs = rowSegments(r);
+      const rowDisplay = (segs[0]?.display || r.display || r.model).trim();
+      const rTurn = r.turnId ?? -1;
+      if (rowDisplay && (rTurn > latestTurnId || (rTurn === latestTurnId && r.ts >= latestTs))) {
+        latestTurnId = rTurn;
+        latestTs = r.ts;
+        resolvedModel = rowDisplay;
+      }
+
+      for (const seg of segs) {
+        const segName = (seg.display || seg.model).trim();
+        if (!segName) continue;
+        const key = segName.toLowerCase();
+        const cur = byModelMap.get(key);
+        if (!cur) {
+          byModelMap.set(key, {
+            model: segName,
+            inputTokens: seg.input,
+            outputTokens: seg.output,
+            ...(seg.cached > 0 ? { cachedInputTokens: seg.cached } : {}),
+            ...(seg.calls != null ? { calls: seg.calls } : {}),
+          });
+        } else {
+          cur.inputTokens += seg.input;
+          cur.outputTokens += seg.output;
+          if (seg.cached > 0) cur.cachedInputTokens = (cur.cachedInputTokens ?? 0) + seg.cached;
+          if (seg.calls != null) cur.calls = (cur.calls ?? 0) + seg.calls;
+        }
+      }
+
+      for (const ps of priceRowSegments(r, cnyRate, pricingTbl)) {
+        if (ps.pricing) {
+          anyPriced = true;
+          costUsd += ps.costUsd;
+        }
+      }
+    }
+
+    if (contextUsed === undefined) {
+      const snapCtx = this.host.lastUsageSnapshot.get(sessionId)?.used;
+      if (typeof snapCtx === 'number' && Number.isFinite(snapCtx) && snapCtx > 0) {
+        contextUsed = snapCtx;
+      }
+    }
+    if (inputTokens + outputTokens + cachedInputTokens <= 0 && apiCalls <= 0) return undefined;
+
+    const usage: UsageInfo = {
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      ...(apiCalls > 0 ? { apiCalls } : {}),
+      ...(contextUsed !== undefined ? { contextUsed } : {}),
+      ...(byModelMap.size > 1 || sawExplicitByModel ? { byModel: [...byModelMap.values()] } : {}),
+    };
+    return {
+      usage,
+      ...(anyPriced ? { costUsd } : {}),
+      ...(resolvedModel ? { resolvedModel } : {}),
+    };
+  }
+
   ownUsageCost(sessionId: string): {
     cost: SessionUsageCost;
     rows: { calls: number; input: number; output: number; cached: number };
@@ -189,7 +351,7 @@ export class SessionUsageRuntimeCoordinator {
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
     const bucketsForModel = new UsageGroupBuckets(this.host.settings.get().usageGrouping?.enabled === true);
-    const liveRows = this.host.usageRows(sessionId, meta.modelId, meta.engine);
+    const { liveRows, ledgerRows } = this.collectEffectiveRows(sessionId, meta);
     const pricingTbl = pricingTable();
     const accumRow = (r: UsageRow): void => {
       for (const s of priceRowSegments(r, cnyRate, pricingTbl)) {
@@ -205,41 +367,23 @@ export class SessionUsageRuntimeCoordinator {
       rows.cached += r.cached;
       accumRow(r);
     }
-    const seenTurnIds = new Set(liveRows.map((r) => r.turnId).filter((t): t is number => t !== undefined));
-    const phantomBase = this.host.usageCheckpointLedger.entries().some((e) => e.sessionId === sessionId)
-      ? this.host.authoritativeRowsFor(sessionId)
-      : [];
-    for (const ledger of [this.host.usageRollbackLedger, this.host.usageCheckpointLedger]) {
-      for (const e of ledger.entries()) {
-        if (e.sessionId !== sessionId) continue;
-        const repairedRows = this.host.repairLedgerRows(sessionId, e.engine, e.rows);
-        const ledgerRows =
-          ledger === this.host.usageCheckpointLedger
-            ? dropPhantomCheckpointRows(repairedRows, phantomBase)
-            : repairedRows;
-        for (const r0 of ledgerRows) {
-          if (r0.turnId !== undefined) {
-            if (seenTurnIds.has(r0.turnId)) continue;
-            seenTurnIds.add(r0.turnId);
-          }
-          out.ledger.calls += r0.calls;
-          out.ledger.input += r0.input;
-          out.ledger.output += r0.output;
-          out.ledger.cached += r0.cached;
-          out.ledger.genMs += r0.genMs ?? 0;
-          const ms = Math.max(0, r0.outputDurationMs ?? 0);
-          if (ms > 0 && r0.output > 0) {
-            out.ledger.rateMs! += ms;
-            out.ledger.rateOutput! += r0.output;
-          }
-          out.ledger.toolCalls += r0.toolCalls ?? 0;
-          rows.calls += r0.calls;
-          rows.input += r0.input;
-          rows.output += r0.output;
-          rows.cached += r0.cached;
-          accumRow(r0);
-        }
+    for (const r0 of ledgerRows) {
+      out.ledger.calls += r0.calls;
+      out.ledger.input += r0.input;
+      out.ledger.output += r0.output;
+      out.ledger.cached += r0.cached;
+      out.ledger.genMs += r0.genMs ?? 0;
+      const ms = Math.max(0, r0.outputDurationMs ?? 0);
+      if (ms > 0 && r0.output > 0) {
+        out.ledger.rateMs! += ms;
+        out.ledger.rateOutput! += r0.output;
       }
+      out.ledger.toolCalls += r0.toolCalls ?? 0;
+      rows.calls += r0.calls;
+      rows.input += r0.input;
+      rows.output += r0.output;
+      rows.cached += r0.cached;
+      accumRow(r0);
     }
     for (const v of bucketsForModel.rows()) {
       out.byModel.push({

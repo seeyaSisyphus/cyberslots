@@ -145,6 +145,56 @@
 
 ---
 
+## 12. 2026-11-16 收口：派单边界 · 默认模型/思考档 · 终止用量留档
+
+用户诉求：「**我这说的派子代理，如果不说 xagent，就不要走 mcp 的 agent，就走引擎自己的 subagent**」；并追问「**xagent 的用量能正确记录到 cyberslots 里吗**」。附截图显示一次会话里 44 次工具调用中「Queried 8 agents」全部走了 `cyberslots-agents`。
+
+**定性：三处均属功能设计遗漏**（不是纯代码 bug）—— ① 提示词只规划了「需要委派给其他引擎时调 `agent_spawn`」，漏了「未点名 xagent 时必须走引擎自身原生子代理」这条边界；② `agent_spawn` 的 `model` / `effort` 只写了 "optional"，`agent_status` 也不暴露默认思考档与各模型支持档位，模型便自行填了变体模型；③ 取消 / 超时路径只规划了「尽快终止」，先 `finishTerminal` 删子会话再 `cancel`，会话一删用量快照就取不到，子代理已产生的消耗凭空消失。
+
+### ① 派单路由边界（契约 584）
+
+- `mcpInjectedToolHint`（`src/main/engine/mcpToolHints.ts`）在 `cyberslots-agents` 提示首段补**中英双语硬约束**：用户只说「派子代理 / subagent」而未点名 xagent / 跨引擎 / 具体其他引擎时，**必须**用当前引擎自身原生子代理（`invoke_subagent` / `Agent` / `spawn_agent` / `task` 等），严禁擅自走 MCP；只有明确点名才允许调用。五个支持 MCP 的引擎插件（claude / codex / omp / pi / antigravity）共用这一处文案。
+- `agent_spawn.description`（`src/main/xagent/XAgentService.ts`）写入同口径约束 —— 只看工具描述、不看系统提示的引擎同样受约束。
+- `agent_status` 的清单与 `tools/list` 摘要补 `defaultEffort` 与各模型 `efforts`（`refreshCatalogSummary` 输出 `engine(default:<model>,effort:<effort>)`），`selectCatalogModelsForStatus` 保证默认模型不会被前 20 条截断挤出。
+
+### ② 默认模型 / 思考档保真（契约 584）
+
+- `resolveXAgentTarget`（`src/shared/xagentResolve.ts`）：`requestedModel` 缺省时取 `engineDefaults.modelId`（非空白才算）→ 再退 `entry.defaultModelId`，不再被空串短路；目标条目按 id / alias / label / provider 后缀匹配。
+- 思考档阶梯夹紧：目标模型声明了 `efforts` 时，请求档位按 `off → none → minimal → low → medium → high → xhigh → max → ultra` 排序取「不高于请求档的最高支持档」，请求档位不被支持时再退默认档；未声明 `efforts` 的模型保持原样透传。
+- `createXAgentCatalogPort`（`src/main/xagent/sessionPortImpl.ts`）补 `defaultEffort`，并把空白 `defaultModelId` 视为缺省（回落到 `models[0]`）。
+
+### ③ 终止用量留档（契约 585）
+
+- 新端口 `XAgentSessionPort.captureUsageSnapshot`（`src/main/xagent/ports.ts`）→ `SessionManager.snapshotSessionUsage`（`src/main/engine/session/sessionUsageRuntimeCoordinator.ts`）：消息行 + 回退 / 检查点台账 + **实时在途快照**（`snapshotInFlightUsage`，按 `turnId` 取大整组替换，绝不与正式行双计）合成未分组 `UsageInfo`，带 `apiCalls`、`costUsd`、`resolvedModel` 与 `byModel`。
+- `ChildRunner.terminateWithAbort`（`src/main/xagent/ChildRunner.ts`）统一取消与超时：**先采 `preSnap` → 立 `stopGate` 门闩 → `await sessions.cancel()`（有界窗口 `cancelAbortWaitMs`，默认 2s）→ 采 `postSnap` → 再 `finishTerminal` 删会话**。门闩期间 `handleSettled` 只把结果存进 `pendingSettleResult` 并等待，不会抢跑删会话。
+- 防双计：`pickAuthoritativeUsage` **整源择一**（单调增强的 `postSnap` → `preSnap` → settle 结果），严禁逐字段拼装两套口径；`handleSettled` 仅在 settle 用量为空或仅 `approx` 而快照非 `approx` 时才改用快照；`dispose()` 对在途任务兜底落盘。
+- `estimateCostUsd` 改走共享 `priceRowSegments` 分段计价（多模型各按自身费率求和，任一段有价即可出账）；`rollupDerivedUsageCost`（`src/main/usage/derivedCostRollup.ts`）透传 `byModel`，子会话删除后归并父会话仍保留分模型分账。
+
+### ④ 跨内部回合折叠守恒（契约 585）
+
+`settleEngineTurn`（`src/main/infra/turnSettle.ts`）：`fold()` 跨内部回合累加 `apiCalls`（混合显式 / 隐式回合置 `apiCallsEstimated: true`）与 `byModel` 分段（隐式回合按末回合 `resolvedModel` 补段，先暂存待显式分段出现后回填）；出账前校验 `Σ(各段 input/output/cached) ≡ 总量`，不匹配则整批放弃 `byModel`（宁少计分段也不违契约 213）。
+
+### ⑤ 计费变体单列（契约 586，详见 [04-16-usage-stats.md](04-16-usage-stats.md)）
+
+`FAMILY_RULES` 在 `k3.1-pro` 之前插入 `k3.1-pro-highspeed` 家族（标签 `k3.1 pro highspeed`），两倍费率不再被基础家族正则的 `\b` 吞并成一行「多种费率」。
+
+### 关键文件
+
+`src/main/engine/mcpToolHints.ts`、`src/main/xagent/{XAgentService,ChildRunner,ports,sessionPortImpl}.ts`、`src/shared/xagentResolve.ts`、`src/main/engine/session/sessionUsageRuntimeCoordinator.ts`、`src/main/engine/SessionManager.ts`、`src/main/infra/turnSettle.ts`、`src/main/usage/{usageGrouping,derivedCostRollup}.ts`。
+
+### 验证
+
+- 定向 `npx vitest run src/main/engine/mcpToolHints.test.ts src/main/xagent/XAgentService.test.ts src/main/engine/builtinMcp.test.ts src/main/infra/turnSettle.test.ts src/main/usage/usageGrouping.test.ts src/main/usage/derivedCostRollup.test.ts src/shared/xagentResolve.test.ts src/main/engine/SessionManager.xagentSeams.test.ts` → **8 文件 / 69 例全绿**；新增锚点覆盖「取消先 abort 后删会话并落盘快照 usage/apiCalls/byModel/costUsd」「effort 阶梯夹紧与默认档继承」「提示词原生子代理优先（中英双语）」「Σ分段 ≡ 总量才输出 byModel」「highspeed 与标准版异桶」。
+- `xagent-boundary-guard` / `hooks-guard` / `arch-budget-guard` 通过；`npx oxlint` 改动文件 0 warning / 0 error；`tsc --noEmit`（node / web）本任务涉及文件 0 报错。按契约 417 **未跑全量**。
+
+### 待用户实测
+
+1. 只说「派子代理帮我检查某个文件」（不提 xagent / 其他引擎）→ 主 AI 应调引擎自己的原生子代理，**不出现** `cyberslots-agents` 工具卡。
+2. 明确说「派 kimi xagent 审核……」（不指定模型 / 档位）→ `agent_spawn` 不传 `model` / `effort`，实际落在设置里的默认模型与默认档位。
+3. 子代理跑到一半点停止（或等到超时）→ 任务卡与 `xagent-tasks.json` 保留取消前的 token / `apiCalls` / `costUsd`，父会话「本对话累计用量」同步包含该消耗。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）

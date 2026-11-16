@@ -71,6 +71,7 @@ const CHANNEL_RULES: readonly ChannelRule[] = [
 /** 家族规则（有序，首条命中）。 */
 const FAMILY_RULES: readonly FamilyRule[] = [
   { field: 'billingKey', re: /^cantus\b/i, family: 'cantus' },
+  { field: 'billingKey', re: /(?:^|[- ])k3\.1[- ]?pro[- ]?highspeed\b/i, family: 'k3.1-pro-highspeed' },
   { field: 'billingKey', re: /(?:^|[- ])k3\.1[- ]?pro\b/i, family: 'k3.1-pro' },
   { field: 'billingKey', re: /^gemini-4-argon/i, family: 'gemini-4-argon' },
   { field: 'billingKey', re: /^deepseek-flash$/i, family: 'deepseek-flash' },
@@ -94,6 +95,7 @@ const CHANNEL_PREFIX: Readonly<Record<string, string>> = {
 /** 家族显示名（用户裁决：`k3.1 pro` 带空格；其余小写）。 */
 const FAMILY_LABEL: Readonly<Record<string, string>> = {
   cantus: 'cantus',
+  'k3.1-pro-highspeed': 'k3.1 pro highspeed',
   'k3.1-pro': 'k3.1 pro',
   'deepseek-flash': 'deepseek-flash',
   'gemini-4-argon': 'gemini 4 argon',

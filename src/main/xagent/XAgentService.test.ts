@@ -16,6 +16,7 @@ import type {
   XAgentCreateDerivedRequest,
   XAgentNotifyPort,
   XAgentSessionPort,
+  XAgentSessionUsageSnapshot,
   XAgentSettingsPort,
   XAgentStreamFrame,
   XAgentSubagentStream,
@@ -46,6 +47,9 @@ class FakeSessionHarness implements XAgentSessionPort {
   permissionAnswers: Array<{ sessionId: string; requestId: string; optionId?: string }> = [];
   deletedIds: string[] = [];
   cancelledIds: string[] = [];
+  lifecycleOps: string[] = [];
+  usageSnapshots = new Map<string, XAgentSessionUsageSnapshot>();
+  cancelHook?: (sessionId: string) => Promise<void> | void;
   steerSupported = true;
   private childSeq = 0;
 
@@ -138,6 +142,8 @@ class FakeSessionHarness implements XAgentSessionPort {
 
   async cancel(sessionId: string): Promise<void> {
     this.cancelledIds.push(sessionId);
+    this.lifecycleOps.push(`cancel:${sessionId}`);
+    if (this.cancelHook) await this.cancelHook(sessionId);
     const s = this.sessions.get(sessionId);
     if (s) {
       s.meta.status = 'idle';
@@ -145,7 +151,12 @@ class FakeSessionHarness implements XAgentSessionPort {
     }
   }
 
+  captureUsageSnapshot(sessionId: string): XAgentSessionUsageSnapshot | undefined {
+    return this.sessions.has(sessionId) ? this.usageSnapshots.get(sessionId) : undefined;
+  }
+
   async closeAndDeleteDerived(sessionId: string): Promise<void> {
+    this.lifecycleOps.push(`delete:${sessionId}`);
     this.deletedIds.push(sessionId);
     this.sessions.delete(sessionId);
   }
@@ -890,6 +901,182 @@ describe('XAgentService', () => {
     expect(cardB.content?.background).toBe(false);
     expect(cardB.content?.subagent?.ids).toEqual([]);
     expect(cardB.content?.text).toBe('worktree creation failed');
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('exposes defaultModelPolicy/efforts in agent_status & manifestJson and clamps invalid requested effort on spawn', async () => {
+    harness.addParent('p-1', 'antigravity', 'yolo');
+    const manyModels = Array.from({ length: 22 }, (_, i) => ({
+      id: `kimi/extra-${i}`,
+      efforts: ['off', 'low', 'high', 'max'],
+    }));
+    manyModels.push({ id: 'kimi/k3.1-pro', efforts: ['off', 'low', 'high', 'max'] });
+    manyModels.push({ id: 'kimi/k3.1-pro-highspeed', efforts: ['off', 'low', 'high', 'max'] });
+    catalogList = [
+      {
+        id: 'kimi',
+        available: true,
+        defaultModelId: 'kimi/k3.1-pro',
+        defaultEffort: 'max',
+        models: manyModels,
+      },
+    ];
+
+    await service.refreshCatalogSummary();
+    const manifest = JSON.parse(service.manifestJson()) as Array<{
+      name: string;
+      description: string;
+      inputSchema: { properties: Record<string, { description?: string }> };
+    }>;
+    const spawnSpec = manifest.find((t) => t.name === 'agent_spawn')!;
+    expect(spawnSpec.description).toContain('kimi(default:kimi/k3.1-pro,effort:max)');
+    expect(spawnSpec.description).toContain('omit "model" and "effort"');
+    expect(spawnSpec.description).toContain("prefer the current engine's own native subagent");
+    expect(spawnSpec.description).toContain('explicitly requests "xagent"');
+    expect(spawnSpec.inputSchema.properties.model!.description).toContain('OMIT by default');
+    expect(spawnSpec.inputSchema.properties.effort!.description).toContain('OMIT by default');
+
+    const status = parseResult(await service.handleToolCall('p-1', 'agent_status', {}));
+    expect(status.defaultModelPolicy).toContain('Omit "model" and "effort"');
+    const kimiEngine = (status.availableEngines as Array<Record<string, unknown>>).find((e) => e.id === 'kimi')!;
+    expect(kimiEngine.defaultModelId).toBe('kimi/k3.1-pro');
+    expect(kimiEngine.defaultEffort).toBe('max');
+    const models = kimiEngine.models as Array<{ id: string; efforts?: string[] }>;
+    expect(models).toHaveLength(20);
+    expect(models.find((m) => m.id === 'kimi/k3.1-pro')?.efforts).toEqual(['off', 'low', 'high', 'max']);
+
+    // Unsupported effort='medium' on kimi/k3.1-pro-highspeed gets clamped to 'low' before child session creation
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', {
+        engine: 'kimi',
+        model: 'kimi/k3.1-pro-highspeed',
+        effort: 'medium',
+        prompt: 'audit',
+      }),
+    );
+    expect(spawned.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    const task = store.get(spawned.taskId as string)!;
+    expect(task.effort).toBe('low');
+    expect(harness.metaOf(task.childSessionId!)?.effort).toBe('low');
+  });
+
+  it('cancels child session BEFORE closing/deleting it and persists snapshot usage, apiCalls, byModel, and costUsd on cancel & timeout', async () => {
+    harness.addParent('p-1', 'codex', 'yolo');
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', {
+        engine: 'kimi',
+        prompt: 'long audit',
+      }),
+    );
+    expect(spawned.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    const task1 = store.get(spawned.taskId as string)!;
+    const child1 = task1.childSessionId!;
+
+    // Simulate pre-cancel 30s checkpoint + post-cancel additional tokens flushed by adapter
+    harness.usageSnapshots.set(child1, {
+      usage: {
+        inputTokens: 1_000_000,
+        outputTokens: 10_000,
+        cachedInputTokens: 500_000,
+        apiCalls: 14,
+      },
+      resolvedModel: 'kimi/k3.1-pro',
+    });
+    harness.cancelHook = async (sid) => {
+      // Simulate adapter flushing final increment on abort AND stopGate preventing premature settle-delete
+      harness.emit(sid, {
+        type: 'session.status',
+        status: 'closed',
+        detail: 'destroyed',
+      });
+      await Promise.resolve();
+      expect(harness.sessions.has(sid)).toBe(true);
+      harness.usageSnapshots.set(sid, {
+        usage: {
+          inputTokens: 1_200_000,
+          outputTokens: 12_000,
+          cachedInputTokens: 600_000,
+          apiCalls: 18,
+          byModel: [
+            { model: 'kimi/k3.1-pro', inputTokens: 1_200_000, outputTokens: 12_000, cachedInputTokens: 600_000, calls: 18 },
+          ],
+        },
+        resolvedModel: 'kimi/k3.1-pro',
+      });
+    };
+
+    const cancelRes = parseResult(
+      await service.handleToolCall('p-1', 'agent_cancel', { task_id: task1.id, reason: 'too slow' }),
+    );
+    expect(cancelRes.ok).toBe(true);
+    expect(harness.lifecycleOps).toEqual([`cancel:${child1}`, `delete:${child1}`]);
+
+    const afterCancel = store.get(task1.id)!;
+    expect(afterCancel.status).toBe('cancelled');
+    expect(afterCancel.usage).toEqual({
+      inputTokens: 1_200_000,
+      outputTokens: 12_000,
+      cachedInputTokens: 600_000,
+      apiCalls: 18,
+      byModel: [
+        { model: 'kimi/k3.1-pro', inputTokens: 1_200_000, outputTokens: 12_000, cachedInputTokens: 600_000, calls: 18 },
+      ],
+    });
+    expect(afterCancel.costUsd).toBeCloseTo((1_200_000 + 12_000) * 0.00001, 6);
+    expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
+      {
+        derivedSessionId: child1,
+        model: 'kimi/k3.1-pro',
+        engine: 'kimi',
+        input: 1_200_000,
+        output: 12_000,
+        cached: 600_000,
+        calls: 18,
+        byModel: [
+          { model: 'kimi/k3.1-pro', inputTokens: 1_200_000, outputTokens: 12_000, cachedInputTokens: 600_000, calls: 18 },
+        ],
+        costUsd: afterCancel.costUsd,
+        ts: afterCancel.endedAt,
+      },
+    ]);
+
+    // Case 2: empty turn.ended(cancelled) wipes nothing -> preSnap wins cleanly on timeout
+    harness.cancelHook = undefined;
+    harness.lifecycleOps = [];
+    const spawned2 = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', {
+        engine: 'kimi',
+        prompt: 'timeout audit',
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const task2 = store.get(spawned2.taskId as string)!;
+    const child2 = task2.childSessionId!;
+    harness.usageSnapshots.set(child2, {
+      usage: { inputTokens: 50_000, outputTokens: 2_000, cachedInputTokens: 10_000, apiCalls: 5 },
+      costUsd: 0.42,
+      resolvedModel: 'kimi/k3.1-pro',
+    });
+    harness.cancelHook = async (sid) => {
+      // Simulate engine dropping usage snapshot on abort
+      harness.usageSnapshots.delete(sid);
+    };
+
+    await vi.advanceTimersByTimeAsync(120 * 60_000 + 50);
+    expect(harness.lifecycleOps).toEqual([`cancel:${child2}`, `delete:${child2}`]);
+    const timedOut = store.get(task2.id)!;
+    expect(timedOut.status).toBe('timed_out');
+    expect(timedOut.usage).toEqual({
+      inputTokens: 50_000,
+      outputTokens: 2_000,
+      cachedInputTokens: 10_000,
+      apiCalls: 5,
+    });
+    expect(timedOut.costUsd).toBe(0.42);
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);

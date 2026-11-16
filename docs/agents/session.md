@@ -159,3 +159,7 @@
 
 583. **折叠 / 运行时归约失败只许发 resync 控制帧契约（强制）**：消息折叠或运行时归约任一失败时，信封**必须**省略 `ops` / `runtimePatch` / `turn.ended` 的 `digest` 并置 `resync: true`，且清空该会话的运行时归约缓存（防陈旧状态继续参与后续 patch）；消费端收到 `resync` 必须**只做重水合**并在重水合前跳过 `ops` 应用与事件副作用（`session.status` / `turn.ended` / 队列事件等一律不得先行生效）。远程侧 `(producerEpoch, seq)` 游标**必须在事件处理成功后**才推进（严禁先推进后处理，否则单条抛错即永久吞掉该 `seq`），`resync` 帧投影完即返回、不得继续推 `session.stream` 半残增量；通知类 tap 必须逐条隔离。回归锚点：`src/main/engine/session/sessionEventRouter.errorIsolation.test.ts`、`src/renderer/src/store/chatStore.opsView.test.ts`、`src/main/remote/remoteService.errorIsolation.test.ts`。
 
+585. **子代理终止用量留档与分段守恒契约（强制）**：取消 / 超时 / 父会话关闭 / 进程退出等终止路径必须**先采子会话用量快照、再 abort 子会话、最后删会话**（abort 前后各采一次：`captureUsageSnapshot` → `snapshotSessionUsage`），并以 `stopGate` 门闩阻止 `turn.ended` 结算在窗口内抢先释放会话；快照与回合结算之间必须**整源择一**（后采快照 → 前采快照 → settle 结果），严禁逐字段拼装两套口径（会双计或漏计）。跨内部回合折叠出的 `byModel` 必须满足 Σ(各段 input/output/cached) ≡ 总量才允许输出，否则整批放弃分段；派生会话归并父会话时 `byModel` 必须原样透传。回归锚点：`src/main/xagent/XAgentService.test.ts`、`src/main/infra/turnSettle.test.ts`、`src/main/usage/derivedCostRollup.test.ts`。
+
+586. **用量模型分桶的费率变体必须单列契约（强制）**：模型家族分桶规则必须为费率不同的档位变体（如 `k3.1-pro-highspeed` 与 `k3.1-pro`、`wb/g:` 国际站与裸名国内站）各自保留独立家族规则并排在基础家族之前，严禁被基础家族正则的 `\b` 吞并后合并成一行显示「多种费率」。新增变体必须同时补家族标签与同桶 / 异桶双向回归用例。回归锚点：`src/main/usage/usageGrouping.test.ts`。
+

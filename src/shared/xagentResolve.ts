@@ -20,6 +20,7 @@ export interface XAgentEngineSnapshot {
   id: EngineId;
   available: boolean;
   defaultModelId?: string;
+  defaultEffort?: string;
   models?: readonly XAgentCatalogModelEntry[];
 }
 
@@ -56,19 +57,56 @@ export function isCallerEngineSupportedForXAgent(engine: EngineId, callerDepth =
   return MCP_TOOL_SUPPORT[engine] === 'supported';
 }
 
-function matchCatalogModel(requested: string, models: readonly XAgentCatalogModelEntry[] | undefined): string | undefined {
-  if (!models || models.length === 0) return requested;
+const EFFORT_SCALE = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+
+function effortRank(effort: string): number {
+  return EFFORT_SCALE.indexOf(effort.trim().toLowerCase() as (typeof EFFORT_SCALE)[number]);
+}
+
+function clampEffortToSupported(requested: string, supported: readonly string[]): string | undefined {
+  const exact =
+    supported.find((s) => s === requested) ??
+    supported.find((s) => s.toLowerCase() === requested.toLowerCase());
+  if (exact) return exact;
+  const askedRank = effortRank(requested);
+  if (askedRank < 0) return undefined;
+  const lowerReq = requested.toLowerCase();
+  const isOff = lowerReq === 'off' || lowerReq === 'none';
+  const pool = isOff
+    ? supported
+    : (() => {
+        const nonOff = supported.filter((s) => {
+          const lower = s.toLowerCase();
+          return lower !== 'off' && lower !== 'none';
+        });
+        return nonOff.length > 0 ? nonOff : supported;
+      })();
+  const ranked = pool
+    .map((s, index) => ({ value: s, rank: effortRank(s), index }))
+    .filter((item) => item.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || a.index - b.index);
+  if (ranked.length === 0) return undefined;
+  for (let i = ranked.length - 1; i >= 0; i -= 1) {
+    if (ranked[i]!.rank <= askedRank) return ranked[i]!.value;
+  }
+  return ranked[0]!.value;
+}
+
+function matchCatalogEntry(
+  requested: string,
+  models: readonly XAgentCatalogModelEntry[] | undefined,
+): XAgentCatalogModelEntry | undefined {
+  if (!models || models.length === 0) return undefined;
   const q = requested.trim().toLowerCase();
   const exact = models.find((m) => m.id.toLowerCase() === q);
-  if (exact) return exact.id;
+  if (exact) return exact;
   const aliasOrLabel = models.find((m) => m.alias?.toLowerCase() === q || m.label?.toLowerCase() === q);
-  if (aliasOrLabel) return aliasOrLabel.id;
+  if (aliasOrLabel) return aliasOrLabel;
   // Suffix match after '/' or ':' (e.g. "sonnet" or "gpt-5.4" matching provider-prefixed id)
-  const suffix = models.find((m) => {
+  return models.find((m) => {
     const idLower = m.id.toLowerCase();
     return idLower.endsWith(`/${q}`) || idLower.endsWith(`:${q}`);
   });
-  return suffix?.id;
 }
 
 export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveResult {
@@ -109,23 +147,30 @@ export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveRes
 
   const defaults = input.engineDefaults?.[engine];
   let modelId: string | undefined;
+  let matchedEntry: XAgentCatalogModelEntry | undefined;
   if (input.requestedModel !== undefined && input.requestedModel.trim() !== '') {
     const requested = input.requestedModel.trim();
-    const matched = matchCatalogModel(requested, entry.models);
-    if (!matched && entry.models && entry.models.length > 0) {
-      // Allow explicit model strings that aren't obviously bogus when catalog is dynamic,
-      // unless caller passed an empty/invalid token — keep exact requested fallback only if no strict mismatch?
-      // Better: pass through unknown custom model IDs if user passed explicit full ID, but report clearly only if requested matches nothing?
-      // Wait: if user/model specifies a custom gateway model like "wb/g:deepseek-flash", pass it through!
-      modelId = requested;
-    } else {
-      modelId = matched ?? requested;
-    }
+    matchedEntry = matchCatalogEntry(requested, entry.models);
+    modelId = matchedEntry?.id ?? requested;
   } else {
-    modelId = defaults?.modelId ?? entry.defaultModelId;
+    modelId = defaults?.modelId?.trim() || entry.defaultModelId;
+    if (modelId) matchedEntry = matchCatalogEntry(modelId, entry.models);
   }
 
-  const effort = input.requestedEffort?.trim() || defaults?.effort;
+  const reqEffort = input.requestedEffort?.trim();
+  const defEffort = defaults?.effort?.trim() || entry.defaultEffort?.trim();
+  const supportedEfforts = matchedEntry?.efforts;
+  let effort: string | undefined;
+  if (supportedEfforts && supportedEfforts.length > 0) {
+    if (reqEffort) {
+      effort = clampEffortToSupported(reqEffort, supportedEfforts);
+      if (!effort && defEffort) effort = clampEffortToSupported(defEffort, supportedEfforts);
+    } else if (defEffort) {
+      effort = clampEffortToSupported(defEffort, supportedEfforts);
+    }
+  } else {
+    effort = reqEffort || defEffort || undefined;
+  }
   const agentPreset = input.requestedAgentPreset?.trim() || defaults?.agentPreset;
 
   // 子代理权限严格 <= 父会话权限（globalDefault 兜底给 'default' 防止 pi->其他 意外提权）

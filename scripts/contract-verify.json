@@ -2022,6 +2022,42 @@
         "src/main/remote/remoteService.ts",
         "src/main/index.ts"
       ]
+    },
+    "584": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/mcpToolHints.test.ts",
+        "src/main/xagent/XAgentService.test.ts",
+        "src/shared/xagentResolve.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/mcpToolHints.ts",
+        "src/main/xagent/XAgentService.ts",
+        "src/shared/xagentResolve.ts"
+      ]
+    },
+    "585": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/xagent/XAgentService.test.ts",
+        "src/main/infra/turnSettle.test.ts",
+        "src/main/usage/derivedCostRollup.test.ts"
+      ],
+      "owner": [
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/engine/session/sessionUsageRuntimeCoordinator.ts",
+        "src/main/infra/turnSettle.ts",
+        "src/main/usage/derivedCostRollup.ts"
+      ]
+    },
+    "586": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/usage/usageGrouping.test.ts"
+      ],
+      "owner": [
+        "src/main/usage/usageGrouping.ts"
+      ]
     }
   }
 }
