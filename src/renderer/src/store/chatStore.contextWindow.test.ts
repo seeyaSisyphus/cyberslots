@@ -43,9 +43,6 @@ const snap = {
   antigravityModels: [
     { slug: 'gemini-3.8-flash-low', displayName: 'Gemini 3.8 Flash (Low)', efforts: ['low', 'medium', 'high'] },
   ],
-  qoderModels: [
-    { slug: 'auto', displayName: 'Auto (default)', efforts: [] },
-  ],
 };
 
 describe('contextWindowForModel', () => {
@@ -76,9 +73,6 @@ describe('contextWindowForModel', () => {
     expect(contextWindowForModel(snap, 'pi', 'anthropic/nope')).toBeUndefined();
   });
 
-  it('qoder defaults to the ACP 1M window (never falls back to codex)', () => {
-    expect(contextWindowForModel(snap, 'qoder', 'auto')).toBe(1_000_000);
-  });
 
   it('returns undefined for unknown models / engines without catalog info', () => {
     expect(contextWindowForModel(snap, 'codex', 'nope')).toBeUndefined();

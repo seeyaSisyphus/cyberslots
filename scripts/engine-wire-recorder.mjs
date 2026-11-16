@@ -198,10 +198,6 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'then retry the exact same command once with sandbox_permissions set to danger-full-access plus a ' +
         'one-sentence justification, and wait for the approval prompt. Do not ask any clarifying questions. ' +
         'Then report the output.',
-      qoder:
-        'Use your bash tool to run exactly: echo WIRE_APPROVAL_OK > /tmp/wire-approval-probe.txt . ' +
-        'Wait for any approval prompt, then report the command output. ' +
-        'Do not ask any clarifying questions.',
     }),
   }),
   shell: Object.freeze({

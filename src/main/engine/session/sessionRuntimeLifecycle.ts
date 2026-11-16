@@ -5,14 +5,19 @@ import { join } from 'node:path';
 import { projectSessionCapabilities } from '@shared/engineCapabilities';
 import { redactErrorRaw } from '@shared/errorDetail';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import type { AntigravityAccountSlotId } from '@shared/antigravity';
-import type { AppSettings, EngineEvent, EngineId, GoalInfo, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
+import {
+  antigravityAccountPoolSupported,
+  isAntigravityAccountSlot,
+  type AntigravityAccountSlotId,
+} from '@shared/antigravity';
+import { isKnownEngineId, type AppSettings, type EngineEvent, type EngineId, type GoalInfo, type SessionMeta, type SessionWorktree, type UnifiedMessage } from '@shared/types';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { workspacePathKey } from '../../workspace/workspacePaths';
 import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
+import { isAntigravityModelUnavailableError } from '../antigravity/antigravityTurnError';
 import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
@@ -41,7 +46,22 @@ export interface RuntimeLifecycleHost {
   readonly userDataDir: string;
   readonly messageStore: Pick<MessageStore, 'readStartupFactsAsync' | 'isResident' | 'evict' | 'flushAll' | 'flush'>;
   readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'>;
-  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'dispose'>;
+  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'dispose'> &
+    Partial<
+      Pick<
+        AntigravityRecovery,
+        | 'hasSlot'
+        | 'isLoggedOut'
+        | 'isSlotUsable'
+        | 'pickUsableSlot'
+        | 'autoSwitchEnabled'
+        | 'failoverModelUnavailableSlot'
+        | 'isSlotModelUnavailable'
+        | 'slotEmail'
+        | 'runManualHandover'
+        | 'isHandovering'
+      >
+    >;
   readonly turnClock: Pick<TurnClock, 'forgetSession' | 'clearAll'>;
   readonly steerEcho: Pick<SteerEchoTracker, 'hasPending'>;
   readonly usageLedger: Pick<UsageLedger, 'flush'>;
@@ -49,6 +69,7 @@ export interface RuntimeLifecycleHost {
   readonly usageCheckpointLedger: Pick<UsageLedger, 'append' | 'flush'>;
   readonly closingSessions: Set<string>;
   readonly undoingSessions: Set<string>;
+  readonly compactingSessions?: Set<string>;
   readonly adapterDisposals: Map<string, Promise<void>>;
   readonly turnIdBase: Map<string, number>;
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
@@ -70,6 +91,7 @@ export interface RuntimeLifecycleHost {
   setShuttingDown: (value: boolean) => void;
   isDispatching: (sessionId: string) => boolean;
   hasPendingDispatchAbort: (sessionId: string) => boolean;
+  hasPendingWork?: (sessionId: string, ignoreIdleAdapter?: boolean, ignoreStarting?: boolean) => boolean;
   require: (sessionId: string) => LiveSession;
   ensureRuntime: (s: LiveSession) => Promise<void>;
   startRuntime: (s: LiveSession) => Promise<void>;
@@ -113,10 +135,13 @@ export interface RuntimeLifecycleHost {
   flushBatch: () => void;
   persistMetas: () => void;
   persistMetasNow: () => Promise<void>;
+  notifyMetasChanged?: () => void;
   persistUsageRowCacheNow: () => Promise<void>;
   clearBackgroundTimers: () => void;
   disposeAccountPool: () => Promise<void>;
   setActiveAccountSlot: (slot: AntigravityAccountSlotId) => void;
+  appendSystemText?: (sessionId: string, text: string) => Promise<void>;
+  cancel?: (sessionId: string) => Promise<unknown>;
   bumpOrderingEpoch: (sessionId: string) => void;
   hasPendingSteer: (sessionId: string) => boolean;
   clearTurnOrdering?: () => void;
@@ -127,6 +152,7 @@ export interface RuntimeLifecycleHost {
   onEngineEvent: (sessionId: string, event: EngineEvent, adapterEpoch: number) => void;
   adapterEpochFor: (s: LiveSession) => number;
   resetModelFailureLimitFor?: (s: LiveSession) => void;
+  clearSessionRuntimeModels?: (sessionId: string) => void;
   onRuntimeIdle?: (sessionId: string) => void;
   readonly worktree: {
     ensureAlive: (wt: SessionWorktree) => Promise<void>;
@@ -216,7 +242,7 @@ export class SessionRuntimeLifecycle {
   async warmUp(sessionId: string): Promise<void> {
     await this.host.agyRecovery.pending(sessionId);
     const s = this.host.sessions.get(sessionId);
-    if (!s || s.adapter) return;
+    if (!s || s.adapter || !isKnownEngineId(s.meta.engine)) return;
     await this.host.ensureRuntime(s).catch(() => undefined);
   }
 
@@ -226,6 +252,14 @@ export class SessionRuntimeLifecycle {
     }
     if (this.host.closingSessions.has(s.meta.id)) {
       throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
+    }
+    if (!isKnownEngineId(s.meta.engine)) {
+      throw new Error(
+        L(
+          `引擎 "${s.meta.engine}" 已退役或不可用，历史记录保持只读；可切引擎或分支后继续`,
+          `Engine "${s.meta.engine}" is retired or unavailable; history remains read-only — switch or fork to continue`,
+        ),
+      );
     }
     const startTs = Date.now();
     this.noteAdapterUse(s);
@@ -264,7 +298,7 @@ export class SessionRuntimeLifecycle {
     }
   }
 
-  async startRuntimeInner(s: LiveSession, healBudget = 1): Promise<void> {
+  async startRuntimeInner(s: LiveSession, healBudget = 1, agySwitchBudget = 2): Promise<void> {
     if (this.host.isShuttingDown()) {
       throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
     }
@@ -294,6 +328,8 @@ export class SessionRuntimeLifecycle {
     let adapter: FacetedEngineAdapter | undefined;
     try {
       await this.awaitAdapterDisposal(s.meta.id);
+      await this.reconcileAntigravitySlotBeforeStart(s, genAtStart, epochAtStart);
+      if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) return;
       if (
         s.meta.engineSessionId &&
         !s.meta.forkPendingFromId &&
@@ -416,8 +452,9 @@ export class SessionRuntimeLifecycle {
       this.host.sweepIdleAdapters();
     } catch (err) {
       const modelErrorCandidate =
-        this.host.supportsModelNotFoundHeal(s.meta.engine) &&
-        isModelNotFoundError(err instanceof Error ? err.message : String(err));
+        (this.host.supportsModelNotFoundHeal(s.meta.engine) &&
+          isModelNotFoundError(err instanceof Error ? err.message : String(err))) ||
+        (antigravityAccountPoolSupported(s.meta.engine) && isAntigravityModelUnavailableError(err));
       const stillCurrent = modelErrorCandidate
         ? this.runtimeStartAliveForHeal(s, genAtStart)
         : this.runtimeStartStillCurrent(s, genAtStart, epochAtStart);
@@ -431,8 +468,12 @@ export class SessionRuntimeLifecycle {
         if (adapter) await adapter.dispose().catch(() => undefined);
         return;
       }
-      if (healBudget > 0) {
-        const healed = await this.healUnavailableModel(s, err, genAtStart);
+      if (healBudget > 0 || (antigravityAccountPoolSupported(s.meta.engine) && agySwitchBudget > 0)) {
+        const modelHealed = healBudget > 0 ? await this.healUnavailableModel(s, err, genAtStart) : false;
+        const agyHealed = !modelHealed && agySwitchBudget > 0
+          ? await this.healAntigravityUnavailableAccount(s, err, genAtStart)
+          : false;
+        const healed = modelHealed || agyHealed;
         if (!this.runtimeStartAliveForHeal(s, genAtStart)) {
           log.info('session', 'model heal raced close, late failure dropped', {
             sessionId: s.meta.id,
@@ -462,7 +503,11 @@ export class SessionRuntimeLifecycle {
             });
             return;
           }
-          return this.startRuntimeInner(s, healBudget - 1);
+          return this.startRuntimeInner(
+            s,
+            modelHealed ? healBudget - 1 : healBudget,
+            agyHealed ? agySwitchBudget - 1 : agySwitchBudget,
+          );
         }
       }
       this.host.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
@@ -799,10 +844,306 @@ export class SessionRuntimeLifecycle {
     s.meta.engineSessionId = undefined;
     s.meta.engineSessionCwd = undefined;
     s.meta.towerRetainFromEngineSessionId = undefined;
+    this.host.clearSessionRuntimeModels?.(sessionId);
     await this.host.persistMetasNow();
     await this.host.close(sessionId);
     this.host.setActiveAccountSlot(slot);
     this.host.forward(sessionId, { type: 'session.meta', patch: { antigravityAccountSlot: slot, engineSessionId: '', engineSessionCwd: '' } });
+  }
+
+  private assertManualSwitchPreconditions(s: LiveSession, sessionId: string, targetSlot: AntigravityAccountSlotId): void {
+    const busy =
+      this.host.hasPendingWork?.(sessionId, true, true) === true ||
+      this.host.compactingSessions?.has(sessionId) === true ||
+      s.meta.status === 'running' ||
+      s.meta.status === 'awaiting' ||
+      s.meta.status === 'starting';
+    if (busy) {
+      throw new Error(
+        L(
+          '当前对话有回合或任务正在进行中，请等待结束或停止后再切换账号',
+          'A turn or task is active in this conversation. Wait for it to finish or stop it before switching accounts',
+        ),
+      );
+    }
+    const recovery = this.host.agyRecovery;
+    if (recovery.hasSlot && !recovery.hasSlot(targetSlot)) {
+      throw new Error(L(`Antigravity 账号槽 ${targetSlot} 不存在`, `Antigravity account slot ${targetSlot} does not exist`));
+    }
+    if (recovery.isSlotUsable && !recovery.isSlotUsable(targetSlot)) {
+      throw new Error(
+        L(
+          `Antigravity 账号 ${targetSlot} 当前不可用（未登录、受限或凭据未隔离）`,
+          `Antigravity account ${targetSlot} is currently unavailable (signed out, restricted, or not isolated)`,
+        ),
+      );
+    }
+    if (s.meta.modelId && recovery.isSlotModelUnavailable?.(targetSlot, s.meta.modelId)) {
+      throw new Error(
+        L(
+          `Antigravity 账号 ${targetSlot} 不支持当前模型 ${s.meta.modelId}（可能缺少 Pro 会员或对应模型通道），请先更换模型或选择其他账号`,
+          `Antigravity account ${targetSlot} does not support model ${s.meta.modelId} (Pro membership or required channel missing). Pick another model or account`,
+        ),
+      );
+    }
+  }
+
+  /**
+   * 手动将单条 Antigravity 会话切换到指定账号槽（不修改全局 activeSlot、不中断其余对话）。
+   * 全程与 prompt/队列/自动迁移互斥；先校验忙碌与通道资格，再写盘并唤醒滞留队列。
+   */
+  async switchAntigravityAccountManual(sessionId: string, targetSlot: AntigravityAccountSlotId): Promise<SessionMeta> {
+    const initial = this.host.require(sessionId);
+    if (!antigravityAccountPoolSupported(initial.meta.engine)) {
+      throw new Error(L('仅 Antigravity 对话支持按会话切换账号', 'Per-conversation account switching is only supported for Antigravity chats'));
+    }
+    if (!isAntigravityAccountSlot(targetSlot)) {
+      throw new Error(L('无效的 Antigravity 账号槽位', 'Invalid Antigravity account slot'));
+    }
+    this.assertManualSwitchPreconditions(initial, sessionId, targetSlot);
+    if (initial.meta.antigravityAccountSlot === targetSlot) return initial.meta;
+
+    const recovery = this.host.agyRecovery;
+    const executeSwitch = async (): Promise<void> => {
+      const s = this.host.require(sessionId);
+      if (this.host.sessions.get(sessionId) !== s || this.host.isShuttingDown() || this.host.closingSessions.has(sessionId)) {
+        return;
+      }
+      this.assertManualSwitchPreconditions(s, sessionId, targetSlot);
+      if (s.meta.antigravityAccountSlot === targetSlot) return;
+
+      const fromSlot = s.meta.antigravityAccountSlot;
+      const hadMessages = this.host.getMessages(sessionId).length > 0;
+      this.host.messageStore.flush(sessionId);
+      await this.host.seedHistoryFor(sessionId, { replayOriginal: false });
+      if (this.host.sessions.get(sessionId) !== s || this.host.isShuttingDown()) return;
+      this.assertManualSwitchPreconditions(s, sessionId, targetSlot);
+
+      s.meta.antigravityAccountSlot = targetSlot;
+      s.meta.engineSessionId = undefined;
+      s.meta.engineSessionCwd = undefined;
+      s.meta.towerRetainFromEngineSessionId = undefined;
+      s.modelFailureCount?.clear();
+      this.host.clearSessionRuntimeModels?.(sessionId);
+      await this.host.persistMetasNow();
+      await this.host.close(sessionId);
+      this.host.forward(sessionId, {
+        type: 'session.meta',
+        patch: { antigravityAccountSlot: targetSlot, engineSessionId: '', engineSessionCwd: '', status: s.meta.status },
+      });
+      this.host.notifyMetasChanged?.();
+      if (hadMessages) {
+        const email = recovery.slotEmail?.(targetSlot);
+        const emailNote = email ? ` (${email})` : '';
+        try {
+          await this.host.appendSystemText?.(
+            sessionId,
+            L(
+              `⇄ 已将本对话账号切换为 Antigravity 账号 ${targetSlot}${emailNote}，后续提问将携带本地上下文继续。`,
+              `⇄ Switched this conversation to Antigravity account ${targetSlot}${emailNote}. Future turns will continue with local context.`,
+            ),
+          );
+        } catch (err) {
+          log.warn('session', 'antigravity switch system notice failed after commit', { sessionId, toSlot: targetSlot }, err instanceof Error ? err : undefined);
+        }
+      }
+      log.info('session', 'antigravity manual account switch completed', {
+        sessionId,
+        fromSlot,
+        toSlot: targetSlot,
+        modelId: s.meta.modelId,
+      });
+    };
+
+    try {
+      if (recovery.runManualHandover) {
+        await recovery.runManualHandover(sessionId, executeSwitch);
+      } else {
+        await executeSwitch();
+      }
+    } finally {
+      if (this.host.sessions.has(sessionId) && !this.host.isShuttingDown()) {
+        this.host.onRuntimeIdle?.(sessionId);
+      }
+    }
+    return this.host.require(sessionId).meta;
+  }
+
+  private async commitAntigravitySlotMigration(
+    s: LiveSession,
+    fromSlot: AntigravityAccountSlotId,
+    toSlot: AntigravityAccountSlotId,
+    noticeText: string | undefined,
+  ): Promise<void> {
+    s.meta.antigravityAccountSlot = toSlot;
+    s.meta.engineSessionId = undefined;
+    s.meta.engineSessionCwd = undefined;
+    s.meta.towerRetainFromEngineSessionId = undefined;
+    this.host.clearSessionRuntimeModels?.(s.meta.id);
+    await this.host.persistMetasNow();
+    this.host.setActiveAccountSlot(toSlot);
+    this.host.forward(s.meta.id, {
+      type: 'session.meta',
+      patch: { antigravityAccountSlot: toSlot, engineSessionId: '', engineSessionCwd: '' },
+    });
+    if (noticeText && this.host.getMessages(s.meta.id).length > 0) {
+      await this.host.appendSystemText?.(s.meta.id, noticeText);
+    }
+    log.info('session', 'antigravity session migrated across slots', {
+      sessionId: s.meta.id,
+      fromSlot,
+      toSlot,
+      modelId: s.meta.modelId,
+    });
+  }
+
+  private async reconcileAntigravitySlotBeforeStart(
+    s: LiveSession,
+    genAtStart: number,
+    epochAtStart: number,
+  ): Promise<void> {
+    if (!antigravityAccountPoolSupported(s.meta.engine)) return;
+    const slot = s.meta.antigravityAccountSlot;
+    if (slot === undefined) return;
+    const recovery = this.host.agyRecovery;
+    if (!recovery?.isSlotUsable || recovery.isSlotUsable(slot)) return;
+    const nextSlot = recovery.pickUsableSlot?.({ excludeSlot: slot, modelId: s.meta.modelId });
+    if (nextSlot === undefined) {
+      throw new Error(
+        L(
+          `Antigravity 账号槽 ${slot} 不可用或已被移除，且没有其他可用账号`,
+          `Antigravity account slot ${slot} is unavailable or removed, and no other usable account is available`,
+        ),
+      );
+    }
+    this.host.messageStore.flush(s.meta.id);
+    await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
+    if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) return;
+    await this.commitAntigravitySlotMigration(
+      s,
+      slot,
+      nextSlot,
+      L(
+        `⚠ Antigravity 账号 ${slot} 不可用或已被移除，已自动切换到账号 ${nextSlot} 并交接上下文。`,
+        `⚠ Antigravity account ${slot} is unavailable or removed. Automatically switched to account ${nextSlot} and handed over context.`,
+      ),
+    );
+  }
+
+  private async healAntigravityUnavailableAccount(
+    s: LiveSession,
+    err: unknown,
+    genAtStart: number,
+  ): Promise<boolean> {
+    if (!antigravityAccountPoolSupported(s.meta.engine)) return false;
+    if (!isAntigravityModelUnavailableError(err)) return false;
+    const failoverFn = this.host.agyRecovery.failoverModelUnavailableSlot;
+    if (!failoverFn) return false;
+    const res = await failoverFn.call(this.host.agyRecovery, s.meta.id);
+    if (res.kind !== 'switch') return false;
+    this.host.messageStore.flush(s.meta.id);
+    await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
+    if (!this.runtimeStartAliveForHeal(s, genAtStart)) return false;
+    await this.commitAntigravitySlotMigration(
+      s,
+      res.fromSlot,
+      res.toSlot,
+      L(
+        `⚠ Antigravity 账号 ${res.fromSlot} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到账号 ${res.toSlot} 并交接上下文。`,
+        `⚠ Model ${res.modelId} is unavailable on Antigravity account ${res.fromSlot} (Pro membership may have expired). Automatically switched to account ${res.toSlot} and handed over context.`,
+      ),
+    );
+    return true;
+  }
+
+  async reconcileInvalidatedAntigravitySlot(
+    slot: AntigravityAccountSlotId,
+    reason: 'removed' | 'logged-out',
+  ): Promise<void> {
+    await this.migrateInvalidAntigravitySessions(
+      (s) => antigravityAccountPoolSupported(s.meta.engine) && !s.meta.archived && s.meta.antigravityAccountSlot === slot,
+      reason,
+    );
+  }
+
+  async reconcileUnavailableAntigravitySlots(): Promise<void> {
+    const recovery = this.host.agyRecovery;
+    if (!recovery?.hasSlot) return;
+    await this.migrateInvalidAntigravitySessions(
+      (s) => {
+        if (!antigravityAccountPoolSupported(s.meta.engine) || s.meta.archived) return false;
+        const slot = s.meta.antigravityAccountSlot;
+        if (slot === undefined) return false;
+        const removed = recovery.hasSlot ? !recovery.hasSlot(slot) : false;
+        const loggedOut = recovery.isLoggedOut ? recovery.isLoggedOut(slot) : false;
+        const unusable = slot > 1 && recovery.isSlotUsable ? !recovery.isSlotUsable(slot) : false;
+        return removed || loggedOut || unusable;
+      },
+      'unusable',
+    );
+  }
+
+  private async migrateInvalidAntigravitySessions(
+    predicate: (s: LiveSession) => boolean,
+    reason: 'removed' | 'logged-out' | 'unusable',
+  ): Promise<void> {
+    const recovery = this.host.agyRecovery;
+    if (!recovery?.pickUsableSlot) return;
+    const targets = [...this.host.sessions.values()].filter(predicate);
+    for (const s of targets) {
+      const pending = recovery.pending?.(s.meta.id);
+      if (pending) await pending.catch(() => undefined);
+      if (this.host.isShuttingDown() || this.host.closingSessions.has(s.meta.id)) continue;
+      if (this.host.sessions.get(s.meta.id) !== s) continue;
+      if (recovery.isHandovering?.(s.meta.id)) continue;
+      if (!predicate(s)) continue;
+      const runMigration = async (): Promise<void> => {
+        if (this.host.isShuttingDown() || this.host.closingSessions.has(s.meta.id)) return;
+        if (this.host.sessions.get(s.meta.id) !== s || !predicate(s)) return;
+        const fromSlot = s.meta.antigravityAccountSlot;
+        if (fromSlot === undefined) return;
+        const nextSlot = recovery.pickUsableSlot?.({ excludeSlot: fromSlot, modelId: s.meta.modelId });
+        if (nextSlot === undefined) return;
+        const active =
+          s.meta.status === 'running' ||
+          s.meta.status === 'awaiting' ||
+          this.host.turnOpen.has(s.meta.id) ||
+          this.host.isDispatching(s.meta.id);
+        if (active) {
+          await this.host.cancel?.(s.meta.id).catch(() => undefined);
+          if (this.host.sessions.get(s.meta.id) !== s || this.host.isShuttingDown()) return;
+        }
+        await this.handoverAntigravityAccount(s.meta.id, nextSlot, false);
+        if (this.host.getMessages(s.meta.id).length > 0) {
+          const reasonZh = reason === 'removed' ? '已移除' : reason === 'logged-out' ? '已退出登录' : '已不可用';
+          const reasonEn = reason === 'removed' ? 'was removed' : reason === 'logged-out' ? 'was signed out' : 'became unavailable';
+          try {
+            await this.host.appendSystemText?.(
+              s.meta.id,
+              L(
+                `⚠ Antigravity 账号 ${fromSlot} ${reasonZh}，已自动将该会话迁移到账号 ${nextSlot}，并携带本地上下文继续。`,
+                `⚠ Antigravity account ${fromSlot} ${reasonEn}. Automatically migrated this session to account ${nextSlot} with local context.`,
+              ),
+            );
+          } catch (err) {
+            log.warn('session', 'antigravity migration notice failed', { sessionId: s.meta.id, toSlot: nextSlot }, err instanceof Error ? err : undefined);
+          }
+        }
+      };
+      try {
+        if (recovery.runManualHandover) {
+          await recovery.runManualHandover(s.meta.id, runMigration);
+        } else {
+          await runMigration();
+        }
+      } catch (err) {
+        log.warn('session', 'antigravity slot migration skipped after lock conflict', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
+      } finally {
+        if (this.host.sessions.has(s.meta.id) && !this.host.isShuttingDown()) {
+          this.host.onRuntimeIdle?.(s.meta.id);
+        }
+      }
+    }
   }
 
   adapterEventSink(sessionId: string, adapterEpoch: number): (event: EngineEvent) => void {

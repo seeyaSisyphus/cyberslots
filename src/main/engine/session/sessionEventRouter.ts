@@ -1321,15 +1321,24 @@ export class SessionEventRouter {
       this.host.queueCoordinator?.onUserEcho(sessionId, event.messageId);
     }
     const stamp = this.sequencer.next(sessionId, 'session');
-    const runtimePatch = this.nextRuntimePatch(sessionId, event);
+    let runtimePatch: Partial<SessionRuntimeFoldState> | undefined;
+    if (!foldFailed) {
+      try {
+        runtimePatch = this.nextRuntimePatch(sessionId, event);
+      } catch (err) {
+        foldFailed = true;
+        this.runtimeFolds.delete(sessionId);
+        log.error('session', 'runtime fold failed', { sessionId, type: event.type }, err);
+      }
+    }
     const envelope: EngineEventEnvelope = {
       sessionId,
       event,
       ts: Date.now(),
       ...stamp,
-      ...(ops?.length ? { ops } : {}),
+      ...(!foldFailed && ops?.length ? { ops } : {}),
       ...(foldFailed ? { resync: true } : {}),
-      ...(runtimePatch ? { runtimePatch } : {}),
+      ...(!foldFailed && runtimePatch ? { runtimePatch } : {}),
     };
     const queue = this.host.getBatchQueue();
     queue.push(envelope);
@@ -1373,10 +1382,21 @@ export class SessionEventRouter {
   emitExternalEnvelope(raw: EngineEventEnvelope): EngineEventEnvelope {
     const lane: EngineEventLane = raw.lane ?? 'tool-approval';
     const stamp = this.sequencer.next(raw.sessionId, lane);
-    const runtimePatch = raw.runtimePatch ?? this.nextRuntimePatch(raw.sessionId, raw.event);
+    let runtimePatch = raw.runtimePatch;
+    let resync = raw.resync;
+    if (!runtimePatch) {
+      try {
+        runtimePatch = this.nextRuntimePatch(raw.sessionId, raw.event);
+      } catch (err) {
+        resync = true;
+        this.runtimeFolds.delete(raw.sessionId);
+        log.error('session', 'external runtime fold failed', { sessionId: raw.sessionId, type: raw.event.type }, err);
+      }
+    }
     const envelope: EngineEventEnvelope = {
       ...raw,
       ...stamp,
+      ...(resync ? { resync: true } : {}),
       ...(runtimePatch ? { runtimePatch } : {}),
     };
     try {

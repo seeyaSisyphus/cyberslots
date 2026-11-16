@@ -63,7 +63,7 @@ export const DOCTOR_ENGINES = Object.freeze(['dsh', 'kimi', 'omp', 'claude', 'co
  * 可做**候选体检**的 T2 引擎（不进入 T1 常备名单、不承担 10 场景默认要求）：
  * 它们有录制通道与回放通道，升级验证只需对显式指定的场景负责。
  */
-export const DOCTOR_T2_ENGINES = Object.freeze(['pi', 'opencode', 'qoder']);
+export const DOCTOR_T2_ENGINES = Object.freeze(['pi', 'opencode']);
 
 /** 两段式录制场景（resume / compact）：doctor 的 spawn 预算要按两倍给。 */
 const TWO_PHASE_SCENARIOS = new Set(['resume', 'compact']);
@@ -1819,7 +1819,7 @@ function selftest() {
   assert(bad, '非法 scenario 必须拒绝');
 
   // T2 引擎：不给显式场景时**按现场已 recorded 的夹具推断**（不承担 T1 的 10 场景要求）；
-  // 一个夹具都没有的 T2（如 qoder）必须拒绝，提示先录一轮。
+  // 一个夹具都没有的 T2 必须拒绝，提示先录一轮。
   const piAll = recordedScenariosFor('pi');
   const piSlow = piAll.filter((scenario) => scenario === 'resume' || scenario === 'compact');
   const piAuto = parseArgs(['--engine', 'pi']);
@@ -1859,17 +1859,6 @@ function selftest() {
   assert(
     parseArgs(['--engine', 'pi', '--scenarios', 'basic-turn']).scenarios.join(',') === 'basic-turn',
     'T2 显式场景应原样保留',
-  );
-  // 2026-11-12：qoder 登录后已有真机夹具（5 场景），不再能当「零夹具」样本 ——
-  // 拒绝路径改用纯函数反例证明（否则这条断言会随覆盖推进变成恒绿/假红）。
-  const qoderAuto = recordedScenariosFor('qoder');
-  assert(qoderAuto.length > 0, 'qoder 已接入录制，应能推断出场景');
-  // T2 自动推断会跳过慢场景（resume/compact）——qoder 现在有 resume 夹具，
-  // 断言必须按同一口径比较，否则会误判成「推断漏了场景」。
-  const qoderAutoFast = qoderAuto.filter((scenario) => !SLOW_SCENARIOS.has(scenario));
-  assert(
-    parseArgs(['--engine', 'qoder']).scenarios.join(',') === qoderAutoFast.join(','),
-    'qoder 自动推断应与现场夹具一致（慢场景按策略跳过）',
   );
   bad = false;
   try {
@@ -2004,7 +1993,7 @@ function selftest() {
   assert(certified.length > 0, '认证清单解析为空（doctor 引擎清单无从核对）');
   // 单向包含：doctor 能体检的引擎必须都已进入认证清单（否则「doctor 通过」只是
   // 一个不在认证体系里的孤立结论）。**反向不成立**：doctor 是 T1 操作工具名单，
-  // 认证是证据结论 —— T2 引擎（opencode / pi / qoder）可以有 probe 认证与回放证据，
+  // 认证是证据结论 —— T2 引擎（opencode / pi）可以有 probe 认证与回放证据，
   // 却没有 doctor 常备名单所需的全部场景夹具（2026-11-12 实测：pi 1.5.2 已认证，
   // 现场证据只有 6 个场景，doctor 默认 10 场景必然缺 question/approval/subagent）。
   // 认证证据的完整性由 engineCertification.snapshots 按**台账声明的场景**单独校验。

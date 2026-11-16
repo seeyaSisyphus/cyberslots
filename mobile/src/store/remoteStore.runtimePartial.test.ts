@@ -12,6 +12,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { useRemoteStore } from './remoteStore';
+import { resetMobileRuntimeCursors } from './remoteRuntimePush';
 import type { SessionRuntimeView } from '../rpc/protocol';
 
 function runtime(over: Partial<SessionRuntimeView>): SessionRuntimeView {
@@ -19,6 +20,7 @@ function runtime(over: Partial<SessionRuntimeView>): SessionRuntimeView {
 }
 
 beforeEach(() => {
+  resetMobileRuntimeCursors();
   useRemoteStore.setState({
     runtimeBySession: {
       s1: runtime({
@@ -91,5 +93,24 @@ describe('手机端 session.runtime 半帧合并', () => {
       },
     });
     expect(useRemoteStore.getState().runtimeBySession.s1.models.current).toBe('k4');
+  });
+
+  it('partial 半帧经 JSON 序列化往返后仍能用 retry: null 清掉旧 retry', () => {
+    const wirePayload = JSON.parse(
+      JSON.stringify({
+        sessionId: 's1',
+        producerEpoch: 10,
+        runtimeSeq: 4,
+        runtime: { retry: null },
+        partial: true,
+      }),
+    ) as Record<string, unknown>;
+    useRemoteStore.getState().handleEvent('session.runtime', wirePayload);
+
+    const view = useRemoteStore.getState().runtimeBySession.s1;
+    expect(view.retry).toBeUndefined();
+    expect('retry' in view).toBe(false);
+    expect(view.models).toEqual({ current: 'k3', available: ['k3'] });
+    expect(view.usage).toEqual({ used: 120, size: 1000 });
   });
 });

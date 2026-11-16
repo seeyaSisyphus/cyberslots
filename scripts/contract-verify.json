@@ -1987,6 +1987,41 @@
         "src/main/engine/session/sessionPromptCoordinator.ts",
         "src/main/engine/historyRecovery.ts"
       ]
+    },
+    "581": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.legacyNotes.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionRuntimeLifecycle.ts",
+        "src/main/engine/session/sessionPromptCoordinator.ts",
+        "src/main/engine/SessionManager.ts"
+      ]
+    },
+    "582": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.messageStore.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/turnOrdering.ts",
+        "src/main/engine/SessionManager.ts"
+      ]
+    },
+    "583": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionEventRouter.errorIsolation.test.ts",
+        "src/renderer/src/store/chatStore.opsView.test.ts",
+        "src/main/remote/remoteService.errorIsolation.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionEventRouter.ts",
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "src/main/remote/remoteService.ts",
+        "src/main/index.ts"
+      ]
     }
   }
 }

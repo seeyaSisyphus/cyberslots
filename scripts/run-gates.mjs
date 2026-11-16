@@ -1595,8 +1595,8 @@ async function cmdSelftest() {
     if (parsed.engine !== 'kimi' || parsed.names.join() !== 'engine-upgrade' || parsed.failFast !== false) {
       problems.push(`[selftest] parseRunGatesArgs 解析异常：${JSON.stringify(parsed)}`);
     }
-    const parsedEq = parseRunGatesArgs(['--engine=qoder', 'engine-upgrade']);
-    if (parsedEq.engine !== 'qoder' || parsedEq.names.join() !== 'engine-upgrade') {
+    const parsedEq = parseRunGatesArgs(['--engine=pi', 'engine-upgrade']);
+    if (parsedEq.engine !== 'pi' || parsedEq.names.join() !== 'engine-upgrade') {
       problems.push(`[selftest] parseRunGatesArgs (--engine=) 解析异常：${JSON.stringify(parsedEq)}`);
     }
     let missingEngineThrew = false;
@@ -1624,22 +1624,21 @@ async function cmdSelftest() {
       kimiScope.tier !== 1 ||
       !kimiBuild.extraGates['engine-upgrade:decoder']?.args?.includes('src/main/engine/kimi/kimiWireDecoder.test.ts') ||
       !kimiBuild.extraGates['engine-upgrade:replay']?.args?.includes('test/snapshot/kimi.replay.test.ts') ||
-      kimiBuild.extraGates['engine-upgrade:replay']?.args?.includes('test/snapshot/codex.replay.test.ts') ||
       !kimiBuild.extraGates['engine-upgrade:smoke']?.args?.includes('kimi · ') ||
       !kimiBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.conformance.test.ts')
     ) {
       problems.push('[selftest] --engine kimi 定向选测未准确锁定 Tier 1 解码/回放/装配冒烟/一致性');
     }
 
-    const qoderScope = classifyEngineUpgradeScope({ engine: 'qoder', changedFiles: [], tiers });
-    const qoderBuild = buildEngineUpgradeGates({ scope: qoderScope, tiers, afterGate: 'engine-compatibility-guard' });
+    const piScope = classifyEngineUpgradeScope({ engine: 'pi', changedFiles: [], tiers });
+    const piBuild = buildEngineUpgradeGates({ scope: piScope, tiers, afterGate: 'engine-compatibility-guard' });
     if (
-      qoderScope.mode !== 'single-engine' ||
-      qoderScope.tier !== 2 ||
-      !qoderBuild.extraGates['engine-upgrade:decoder']?.args?.includes('src/main/engine/qoder/qoderWireDecoder.test.ts') ||
-      qoderBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.conformance.test.ts')
+      piScope.mode !== 'single-engine' ||
+      piScope.tier !== 2 ||
+      !piBuild.extraGates['engine-upgrade:decoder']?.args?.includes('src/main/engine/pi/piWireDecoder.test.ts') ||
+      piBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.conformance.test.ts')
     ) {
-      problems.push('[selftest] --engine qoder 未按 Tier 2 差异化精简外围契约检查');
+      problems.push('[selftest] --engine pi 未按 Tier 2 差异化精简外围契约检查');
     }
 
     const isolatedChanged = classifyEngineUpgradeScope({
@@ -1658,7 +1657,7 @@ async function cmdSelftest() {
     ]) {
       const esc = classifyEngineUpgradeScope({ changedFiles: [coreFile], tiers });
       if (esc.mode !== 'shared-core' || esc.engines.length !== tiers.size) {
-        problems.push(`[selftest] 共享核改动 ${coreFile} 未触发 9 引擎全量：${JSON.stringify(esc)}`);
+        problems.push(`[selftest] 共享核改动 ${coreFile} 未触发全量（${tiers.size} 引擎）：${JSON.stringify(esc)}`);
       }
     }
 

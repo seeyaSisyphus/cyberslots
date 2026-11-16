@@ -76,6 +76,8 @@ const api: CyberSlotsApi = {
   sessionSetEffort: (sessionId, effort) => ipcRenderer.invoke(IPC.sessionSetEffort, sessionId, effort),
   sessionSetMode: (sessionId, mode) => ipcRenderer.invoke(IPC.sessionSetMode, sessionId, mode),
   sessionSetPlanMode: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetPlanMode, sessionId, active),
+  sessionSwitchAntigravityAccount: (sessionId, slot) =>
+    ipcRenderer.invoke(IPC.sessionSwitchAntigravityAccount, sessionId, slot),
   sessionAnswerPermission: (req) => ipcRenderer.invoke(IPC.sessionAnswerPermission, req),
   sessionClose: (sessionId) => ipcRenderer.invoke(IPC.sessionClose, sessionId),
   sessionRename: (sessionId, title) => ipcRenderer.invoke(IPC.sessionRename, sessionId, title),
@@ -225,7 +227,6 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.antigravityWarmupUpdated, wrapped);
     return () => ipcRenderer.removeListener(IPC.antigravityWarmupUpdated, wrapped);
   },
-  qoderCatalogGet: (force) => ipcRenderer.invoke(IPC.qoderCatalogGet, force),
   onDshCatalogUpdated: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, catalog: DshCatalog): void => listener(catalog);
     ipcRenderer.on(IPC.dshCatalogUpdated, wrapped);

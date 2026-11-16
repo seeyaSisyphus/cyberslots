@@ -28,7 +28,6 @@ import type { SettingsStore } from '../config/settings';
 import { withTimeout } from '../util/async';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 import { getPiCatalog } from './pi/piCatalog';
-import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './qoder/qoderCatalogProbe';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
 
@@ -95,7 +94,6 @@ function startEngineSnapLoad(settings: SettingsStore): Promise<EngineConfigsSnap
     dshCliPath: s.dshCliPath,
     dshSourceDir: s.dshSourceDir,
     piCliPath: s.piCliPath,
-    qoderCliPath: s.qoderCliPath,
     antigravityCliPath: s.antigravityCliPath,
   }).then((snap) => {
     enginesCache = { at: Date.now(), snap };
@@ -133,7 +131,6 @@ export async function listAvailableEngines(
 type OcCatalogData = Awaited<ReturnType<OpencodeServerHost['getCatalog']>>;
 type OmpCatalogData = Awaited<ReturnType<typeof fetchOmpCatalogCached>>;
 type DshCatalogData = Awaited<ReturnType<DshCatalogService['get']>>;
-type QoderCatalogData = ReturnType<typeof qoderCatalogSnapshotFromProbe>;
 type AgyCatalogData = { models: ReadonlyArray<{ slug: string; displayName?: string; efforts?: string[] }>; error?: string };
 
 interface BuildContext {
@@ -144,7 +141,6 @@ interface BuildContext {
   ocCatalog: OcCatalogData | null;
   ompCatalog: OmpCatalogData | null;
   dshCatalog: DshCatalogData | null;
-  qoderCatalog: QoderCatalogData | null;
   agyCatalog: AgyCatalogData | null;
 }
 
@@ -237,13 +233,6 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
       defaultEfforts: engineDefaultEfforts('pi'),
     };
   }],
-  ['qoder', ({ qoderCatalog }) => {
-    if (!qoderCatalog || qoderCatalog.error) return undefined;
-    return {
-      models: qoderCatalog.models.map((m) => opt(m.slug, m.displayName ?? m.slug, m.efforts ?? [], undefined)),
-      defaultEfforts: engineDefaultEfforts('qoder'),
-    };
-  }],
   ['antigravity', ({ agyCatalog }) => {
     if (!agyCatalog || agyCatalog.error) return undefined;
     return {
@@ -279,25 +268,20 @@ async function buildCatalog(
   const ompRaw = fetchOmpCatalogCached(force);
   const dshRaw = deps.dshCatalog ? deps.dshCatalog.get(force) : null;
   const probeForce = force || refresh;
-  const qoderRaw = warmQoderCatalog({
-    explicitPath: deps.settings.get().qoderCliPath,
-    force: probeForce,
-  }).then((r) => qoderCatalogSnapshotFromProbe(r));
   const agy = deps.warmAntigravity
     ? deps.warmAntigravity(deps.settings.get().antigravityCliPath, probeForce, settleSegment)
     : { raw: null, settled: Promise.resolve(null) };
 
-  const [ocCatalog, ompCatalog, dshCatalog, qoderCatalog, agyCatalog] = await Promise.all([
+  const [ocCatalog, ompCatalog, dshCatalog, agyCatalog] = await Promise.all([
     ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null),
     settleSegment(ompRaw, 0, 'omp'),
     dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null),
-    settleSegment(qoderRaw, 15_000, 'qoder'),
     agy.settled as Promise<AgyCatalogData | null>,
   ]);
 
-  const rawList: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, qoderRaw, agy.raw];
+  const rawList: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, agy.raw];
   const pending = rawList
-    .filter((_, idx) => [ocCatalog, dshCatalog, qoderCatalog, agyCatalog][idx] === null)
+    .filter((_, idx) => [ocCatalog, dshCatalog, agyCatalog][idx] === null)
     .filter((raw): raw is Promise<SegmentCatalog> => raw !== null);
 
   const settings = deps.settings.get();
@@ -309,7 +293,6 @@ async function buildCatalog(
     ocCatalog,
     ompCatalog,
     dshCatalog,
-    qoderCatalog,
     agyCatalog,
   };
 

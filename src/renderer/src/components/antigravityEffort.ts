@@ -2,7 +2,7 @@ import type { AntigravityCatalogModelView } from '@shared/antigravity';
 import { engineAcpEffortCatalog } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 
-type AcpEffortEngine = 'antigravity' | 'qoder';
+type AcpEffortEngine = 'antigravity';
 type AcpEffortModel = Pick<AntigravityCatalogModelView, 'slug' | 'efforts' | 'defaultEffort'>;
 
 export function acpEffortSelectionSupported(engine: EngineId | undefined): engine is AcpEffortEngine {

@@ -1173,8 +1173,8 @@ export async function runSelftest(options = {}) {
         onlyOpenFailed = /未体现失败/.test(err?.message ?? '');
       }
       assert(onlyOpenFailed, '只有开卡（in_progress）时 shell-error 必须拒绝');
-      // 协议不把非零退出映射到状态机的引擎（agy/qoder/opencode）：终态 completed 放行。
-      for (const statuslessEngine of ['antigravity', 'dsh', 'opencode', 'pi', 'qoder']) {
+      // 协议不把非零退出映射到状态机的引擎（agy/opencode/pi/dsh）：终态 completed 放行。
+      for (const statuslessEngine of ['antigravity', 'dsh', 'opencode', 'pi']) {
         assertScenarioOutcome(
           'shell-error',
           { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'completed' }] },
@@ -1314,7 +1314,7 @@ export async function runSelftest(options = {}) {
       for (const engine of ENGINE_NAMES) {
         assert(derivedMessage.includes(engine), `引擎报错未从注册表派生：缺少 ${engine}`);
       }
-      assert(ENGINE_NAMES.length === 9, `注册表引擎数应为 9，实际 ${ENGINE_NAMES.length}`);
+      assert(ENGINE_NAMES.length === 8, `注册表引擎数应为 8，实际 ${ENGINE_NAMES.length}`);
       let badScenario = false;
       try {
         parseArgs(['--engine', 'omp', '--scenario', '../escape']);

@@ -330,7 +330,6 @@ export function useComposerBarLayout(
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
   const antigravityModels = useChatStore((s) => s.antigravityModels);
-  const qoderModels = useChatStore((s) => s.qoderModels);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const overrideEffort = useChatStore((s) => s.efforts[sessionId]);
@@ -349,7 +348,6 @@ export function useComposerBarLayout(
     opencodeCatalog: ocCatalog,
     piModels,
     antigravityModels,
-    qoderModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
   });
   const activeModelId = current || available[0] || '';
@@ -381,7 +379,6 @@ export function useComposerBarLayout(
     dshCatalog,
     piModels,
     antigravityModels,
-    qoderModels,
     ompThinking: ui?.thinking,
   });
   const effortLabel = resolvedEffort

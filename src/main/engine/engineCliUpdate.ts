@@ -2,7 +2,7 @@
  * engineCliUpdate — 引擎 CLI「版本检测 + 一键升级已装引擎」的主进程唯一实现。
  *
  * ## 覆盖范围（重要）
- * 覆盖：kimi / codex / opencode / omp / claude / pi / qoder / **dsh（仅 npm 全局形态）**。
+ * 覆盖：kimi / codex / opencode / omp / claude / pi / **dsh（仅 npm 全局形态）**。
  * 按安装形态分流：
  *   · npm 全局根 → 本程序锚定后执行 npm 安装；
  *   · 原生安装 / 只能经 PATH 解析 → **委托引擎自带更新器**（omp `update`、

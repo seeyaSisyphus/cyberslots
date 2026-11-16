@@ -999,12 +999,16 @@ function startApp(): void {
     // NotificationCenter.push 会同时回显桌面铃铛与手机通知 tab。
     const markNotifTap = (batch: EngineEventEnvelope[]): void => {
       for (const env of batch) {
-        const ev = env.event;
-        if (ev.type === 'permission.resolved') {
-          notificationCenter().markReadForRequest(env.sessionId, ev.requestId);
-        } else if (ev.type === 'turn.ended' || ev.type === 'session.contextLost') {
-          notificationCenter().markReadForKind(env.sessionId, 'question');
-          if (ev.type === 'turn.ended') xagent?.onParentTurnEnded(env.sessionId);
+        try {
+          const ev = env.event;
+          if (ev.type === 'permission.resolved') {
+            notificationCenter().markReadForRequest(env.sessionId, ev.requestId);
+          } else if (ev.type === 'turn.ended' || ev.type === 'session.contextLost') {
+            notificationCenter().markReadForKind(env.sessionId, 'question');
+            if (ev.type === 'turn.ended') xagent?.onParentTurnEnded(env.sessionId);
+          }
+        } catch (err) {
+          log.warn('remote', 'notification tap event failed', { sessionId: env?.sessionId, type: env?.event?.type }, err instanceof Error ? err : undefined);
         }
       }
       // 远程服务可能未初始化（容错启动）：tap 照常接线，远程侧自然 no-op。

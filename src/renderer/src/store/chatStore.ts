@@ -251,7 +251,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   ompCatalog: null,
   piModels: [],
   antigravityModels: [],
-  qoderModels: [],
   dshCatalog: null,
   dshCatalogLoading: false,
   engineAvailability: null,
@@ -1316,7 +1315,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       dshCatalog: get().dshCatalog,
       piModels: get().piModels,
       antigravityModels: get().antigravityModels,
-      qoderModels: get().qoderModels,
       ompThinking: get().ui[sessionId]?.thinking,
     });
     try {

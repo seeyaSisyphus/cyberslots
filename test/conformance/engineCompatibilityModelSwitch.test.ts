@@ -11,7 +11,6 @@
  *   · opencode — `next-turn`：本地立刻翻，会话级 `POST …/model` 与 `…/agent` 推迟到下一条 prompt；
  *   · kimi     — `hot`：profile 写 model / permission_mode / plan_mode；
  *   · pi       — `hot`：会话级 `set_model`；无权限/plan 面时显式失败（不伪造）；
- *   · qoder    — `hot`：ACP `session/set_model` / `session/set_mode`；失败回滚本地档；
  *   · antigravity — `hot`：`session/set_model` / `setSessionConfigOption`；失败回滚并广播旧档；
  *   · claude   — `hot`：运行中 `control_request{set_model|set_permission_mode}`；模式被拒回滚；
  *   · codex    — `next-turn`：session settings + 下一条 `turn/start` 携带新模型；
@@ -75,7 +74,6 @@ import {
   OpencodeTestDriver,
 } from '../helpers/engineCompatibility/opencodeDriver';
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
-import { QoderTestDriver } from '../helpers/engineCompatibility/qoderDriver';
 
 const SESSION_ID = 'dsh-switch-session';
 const roots: string[] = [];
@@ -734,76 +732,6 @@ describe('pi 模型/模式热切（公开管线，诚实失败）', () => {
   });
 });
 
-// --------------------------------------------------------------- qoder（hot）
-
-describe('qoder 模型/模式热切（公开 ACP 会话方法）', () => {
-  it('hot：set_model / session/set_mode 即时下发并回 models/modes.update', async () => {
-    const driver = new QoderTestDriver({ cwd });
-    try {
-      await driver.start();
-      expect(MODEL_SWITCH_EFFECT.qoder).toBe('hot');
-
-      await driver.setModel('qwen3-max');
-      expect(
-        driver.channel.calls.find((call) => call.method === 'session/set_model')?.params,
-      ).toEqual({ sessionId: 'qoder-public-pipeline', modelId: 'qwen3-max' });
-      expect(eventsOf(driver.events, 'models.update').at(-1)?.current).toBe('qwen3-max');
-
-      await driver.setMode('yolo');
-      expect(
-        driver.channel.calls.findLast((call) => call.method === 'session/set_mode')?.params,
-      ).toEqual({ sessionId: 'qoder-public-pipeline', modeId: 'bypass_permissions' });
-      expect(eventsOf(driver.events, 'modes.update').at(-1)).toMatchObject({
-        current: 'yolo',
-        planMode: false,
-      });
-
-      await driver.setPlanMode(true);
-      expect(
-        driver.channel.calls.findLast((call) => call.method === 'session/set_mode')?.params,
-      ).toEqual({ sessionId: 'qoder-public-pipeline', modeId: 'plan' });
-      // 两轴正交：进 plan 不覆写权限档。
-      expect(eventsOf(driver.events, 'modes.update').at(-1)).toMatchObject({
-        current: 'yolo',
-        planMode: true,
-      });
-      expect(driver.finalize().violations).toEqual([]);
-    } finally {
-      await driver.dispose().catch(() => undefined);
-      await driver.settleChanges().catch(() => undefined);
-    }
-  });
-
-  it('失败语义：session/set_mode 拒绝时回滚本地档（后续 plan 退出按 default 下发）', async () => {
-    const driver = new QoderTestDriver({ cwd });
-    try {
-      await driver.start();
-      let failOnce = true;
-      driver.channel.setResponder((method) => {
-        if (method === 'session/set_mode' && failOnce) {
-          failOnce = false;
-          return Promise.reject(new Error('mode disabled'));
-        }
-        return {};
-      });
-      const before = eventsOf(driver.events, 'modes.update').length;
-      await expect(driver.setMode('yolo')).rejects.toThrow(/mode disabled/);
-      // 失败不广播假成功（本地已回滚；UI 由 reject 回滚）。
-      expect(eventsOf(driver.events, 'modes.update')).toHaveLength(before);
-
-      // 回滚证据：plan 退出时下发的权限档必须是 default，而不是失败前的 bypass。
-      await driver.setPlanMode(true);
-      await driver.setPlanMode(false);
-      expect(
-        driver.channel.calls.findLast((call) => call.method === 'session/set_mode')?.params,
-      ).toEqual({ sessionId: 'qoder-public-pipeline', modeId: 'default' });
-      expect(driver.finalize().violations).toEqual([]);
-    } finally {
-      await driver.dispose().catch(() => undefined);
-      await driver.settleChanges().catch(() => undefined);
-    }
-  });
-});
 
 // --------------------------------------------------------- antigravity（hot）
 

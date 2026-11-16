@@ -88,7 +88,6 @@ import {
 } from '../helpers/engineCompatibility/kimiDriver';
 import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDriver';
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
-import { QoderTestDriver } from '../helpers/engineCompatibility/qoderDriver';
 import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import type {
   TranscriptOp,
@@ -1484,8 +1483,8 @@ describe('compact 公开管线 · codex（契约 413：ContextCompaction item �
 // ------------------------------------------------- 无 compact 能力引擎（负锚点）
 
 describe('compact 负锚点 · 能力表显式 unsupported', () => {
-  it('qoder / antigravity：compact 声明 unsupported 且带机制级理由', () => {
-    for (const engine of ['qoder', 'antigravity'] as const) {
+  it('antigravity：compact 声明 unsupported 且带机制级理由', () => {
+    for (const engine of ['antigravity'] as const) {
       const declaration = capabilityOf(engine, 'compact');
       expect(declaration?.state).toBe('unsupported');
       if (declaration?.state !== 'unsupported') throw new Error(`${engine} compact 声明形态不符`);
@@ -1493,18 +1492,6 @@ describe('compact 负锚点 · 能力表显式 unsupported', () => {
     }
   });
 
-  it('qoder：适配器无 compact 方法 → 不产压缩卡/不接 compact 请求/不造回合', async () => {
-    const driver = new QoderTestDriver({ cwd });
-    trackDriver(driver);
-    await driver.start();
-    await expect(driver.compact()).rejects.toThrow(/does not implement compact/);
-
-    expect(eventsOf(driver.events, 'tool.upsert').filter((event) => event.toolKind === 'compact')).toEqual([]);
-    expect(eventsOf(driver.events, 'turn.started')).toEqual([]);
-    expect(eventsOf(driver.events, 'turn.ended')).toEqual([]);
-    await driver.dispose();
-    expect(driver.finalize().violations).toEqual([]);
-  });
 
   it('antigravity：适配器无 compact 方法 → 不产压缩卡/不接 compact 请求/不造回合', async () => {
     const source = createEngineEventSource();

@@ -561,6 +561,10 @@ function processDesktopEnvelope(
   const { sessionId, event, ops, digest, resync, runtimePatch } = envelope;
 
   host.mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
+  if (resync) {
+    triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
+    return;
+  }
   if (event.type === 'user.echo' && event.messageId) host.removePendingMessage(set, sessionId, event.messageId);
   if (ops?.length) {
     host.mutateUi(set, sessionId, (ui) => ({
@@ -570,7 +574,6 @@ function processDesktopEnvelope(
       }),
     }));
   }
-  triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
   if (event.type === 'turn.started') host.userStopLatch.delete(sessionId);
   if (get().ui[sessionId]?.hydrated) host.touchHistory(sessionId);
   if (isMainOwnedQueueEvent(event)) return;

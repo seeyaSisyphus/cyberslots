@@ -17,7 +17,6 @@ import { KimiKapAdapter } from '../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../src/main/engine/opencode/OpencodeAdapter';
 import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
-import { QoderAdapter } from '../src/main/engine/qoder/QoderAdapter';
 import { AntigravityAdapter } from '../src/main/engine/antigravity/AntigravityAdapter';
 import type { FacetedEngineAdapter } from '../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
@@ -46,8 +45,5 @@ export function buildStubAdapters(): Record<EngineId, () => FacetedEngineAdapter
     // Pi：构造期不起进程、不探测版本（都在 start() 里）——未 start 的实例即可反映
     // 「原型上有哪些能力方法」。
     pi: () => new PiAdapter({ cwd: '.', sessionDir: '/tmp/pi-sessions', permissionMode: 'default', turnTimeoutMin: 0 }, () => undefined),
-    // Qoder：构造期不起进程（spawn/initialize 都在 start()）；未 start 的实例即可
-    // 反映原型上的能力方法（fork / setContextWindow / setModel / setMode / setPlanMode）。
-    qoder: () => new QoderAdapter({ cwd: '.', permissionMode: 'default', turnTimeoutMin: 0 }, () => undefined),
   };
 }

@@ -12,9 +12,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineId } from '@shared/types';
 import { SessionManager } from './SessionManager';
 import type { RetryChain } from './lifecycle/retryChain';
+import type { TurnErrorEntry } from './session/sessionTypes';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  installMethodSpy,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -31,60 +39,29 @@ beforeEach(() => {
   dirs.push(state.dir);
 });
 
-const ERROR_RETRY = { enabled: true, maxAttempts: 5, initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0.25 };
+const ERROR_RETRY: AppSettings['errorRetry'] = {
+  enabled: true,
+  maxAttempts: 5,
+  initialDelayMs: 5_000,
+  maxDelayMs: 300_000,
+  jitterRatio: 0.25,
+};
 
-/** 构造被测对象：其余 7 个构造依赖在本功能路径上零调用，空桩即可
- *（settings.workspaces 必须存在 —— 构造函数会跑 sweepWorktreeWorkspaceEntities）。 */
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ errorRetry: ERROR_RETRY, notifications: {}, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { errorRetry: ERROR_RETRY }).sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: {
-      id,
-      engine,
-      title: id,
-      cwd: '',
-      chatMode: 'chat',
-      modelId: 'glm',
-      permissionMode: 'default',
-      planMode: false,
-      status: 'idle',
-      createdAt: 1,
-      updatedAt: 1,
-      pinned: false,
-    } as SessionMeta,
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
+  const meta = makeTestSessionMeta(id, engine, {
+    chatMode: 'chat',
+    modelId: 'glm',
+    createdAt: 1,
+    updatedAt: 1,
   });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta, { adapterLastUsedAt: Date.now() }));
 }
 
-type TurnErrorEntry = {
-  turnId: number;
-  source: 'client' | 'engine' | 'provider';
-  message: string;
-  quotaExhausted?: boolean;
-  code?: string;
-  transient?: boolean;
-  retryText?: string;
-  retryDisplayText?: string;
-  retryMaxAttempts?: number;
-  retryDelayMs?: number;
-};
-
-const turnErrorOf = (sm: SessionManager): Map<string, TurnErrorEntry> =>
-  (sm as unknown as { turnError: Map<string, TurnErrorEntry> }).turnError;
+const turnErrorOf = (sm: SessionManager): Map<string, TurnErrorEntry> => sessionManagerSeam(sm).turnError;
 
 /** 只读取链实例（生产接缝 `retryChainFor`，不暴露可变记录）；状态操作走 RetryChain API。 */
 const chainOf = (sm: SessionManager, sessionId: string): RetryChain | undefined =>
@@ -98,12 +75,10 @@ const beginWithTurn = (sm: SessionManager, sessionId: string, turnId: number): v
   chain.get()!.activeTurnId = turnId;
 };
 
-const endTurn = (sm: SessionManager, sessionId: string, turnId: number, stopReason: string): void =>
-  (sm as unknown as { handleTurnEndedRetry: (s: string, e: EngineEvent) => void }).handleTurnEndedRetry(sessionId, {
-    type: 'turn.ended',
-    turnId,
-    stopReason,
-  } as EngineEvent);
+type TurnEndedEvent = Extract<EngineEvent, { type: 'turn.ended' }>;
+
+const endTurn = (sm: SessionManager, sessionId: string, turnId: number, stopReason: TurnEndedEvent['stopReason']): void =>
+  sessionManagerSeam(sm).handleTurnEndedRetry(sessionId, { type: 'turn.ended', turnId, stopReason });
 
 const seedError = (sm: SessionManager, sessionId: string, turnId: number, message: string): void => {
   turnErrorOf(sm).set(sessionId, { turnId, source: 'provider', message });
@@ -147,7 +122,7 @@ describe('SessionManager 回合自动重试状态机', () => {
   it('fireTurnRetry 把纠正提示发给引擎，用户气泡只用本地化短标签', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp');
-    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
+    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({ delivered: true });
     turnErrorOf(sm).set('s1', {
       turnId: 1,
       source: 'provider',
@@ -252,12 +227,15 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
   const OVERFLOW_400 =
     "API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1153198 tokens (1121198 in the messages, 32000 in the completion). Please reduce the length of the messages or completion. (request_id: e0def8b7-d9c9-4ce5-96de-ff6dca8867be)";
 
-  type Sink = { forward: (id: string, e: EngineEvent) => void };
-  type Emitter = { onEngineEvent: (id: string, e: EngineEvent) => void; lastUsageSnapshot: Map<string, { used: number; size: number }> };
-
   function captureFrames(sm: SessionManager): EngineEvent[] {
     const frames: EngineEvent[] = [];
-    (sm as unknown as Sink).forward = (_id, e) => frames.push(e);
+    installMethodSpy<[string, EngineEvent], void, (_id: string, e: EngineEvent) => void>(
+      sm,
+      'forward',
+      () => (_id, e) => {
+        frames.push(e);
+      },
+    );
     return frames;
   }
 
@@ -265,10 +243,10 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'claude');
     // 现场还原：旧路由的读数（1M 窗口、环上 60%）
-    (sm as unknown as Emitter).lastUsageSnapshot.set('s1', { used: 602_372, size: 1_000_000 });
+    sessionManagerSeam(sm).lastUsageSnapshot.set('s1', { used: 602_372, size: 1_000_000 });
     const frames = captureFrames(sm);
 
-    (sm as unknown as Emitter).onEngineEvent('s1', {
+    sessionManagerSeam(sm).onEngineEvent('s1', {
       type: 'error',
       turnId: 17,
       source: 'engine',
@@ -295,10 +273,10 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
   it('非超窗错误不动占用读数（429/503 照旧可重试）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'claude');
-    (sm as unknown as Emitter).lastUsageSnapshot.set('s1', { used: 602_372, size: 1_000_000 });
+    sessionManagerSeam(sm).lastUsageSnapshot.set('s1', { used: 602_372, size: 1_000_000 });
     const frames = captureFrames(sm);
 
-    (sm as unknown as Emitter).onEngineEvent('s1', {
+    sessionManagerSeam(sm).onEngineEvent('s1', {
       type: 'error',
       turnId: 3,
       source: 'provider',
@@ -320,11 +298,15 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
  * 仍走全局指数退避 + jitter。
  */
 describe('SessionManager 回合重试的产出点退避基准', () => {
-  type Sink = { forward: (id: string, e: EngineEvent) => void };
-
   function captureFrames(sm: SessionManager): EngineEvent[] {
     const frames: EngineEvent[] = [];
-    (sm as unknown as Sink).forward = (_id, e) => frames.push(e);
+    installMethodSpy<[string, EngineEvent], void, (_id: string, e: EngineEvent) => void>(
+      sm,
+      'forward',
+      () => (_id, e) => {
+        frames.push(e);
+      },
+    );
     return frames;
   }
 
@@ -336,7 +318,7 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
       turnId: 1,
       source: 'provider',
       message: '上游模型排队/限流',
-      code: 'qoder-upstream-queue',
+      code: 'upstream-queue',
       transient: true,
       retryMaxAttempts: 1,
       retryDelayMs: 65_000,
@@ -356,12 +338,12 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp');
     const frames = captureFrames(sm);
-    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
+    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({ delivered: true });
     turnErrorOf(sm).set('s1', {
       turnId: 1,
       source: 'provider',
       message: '上游模型排队/限流',
-      code: 'qoder-upstream-queue',
+      code: 'upstream-queue',
       transient: true,
       retryMaxAttempts: 1,
       retryDelayMs: 65_000,
@@ -388,8 +370,8 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     turnErrorOf(sm).set('s1', {
       turnId: 1,
       source: 'provider',
-      message: 'Qoder 账号额度已用完',
-      code: 'qoder-quota-exhausted',
+      message: '账号额度已用完',
+      code: 'provider-quota-exhausted',
       transient: false,
       quotaExhausted: true,
     });
@@ -403,12 +385,12 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp');
     const frames = captureFrames(sm);
-    vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
+    vi.spyOn(sm, 'prompt').mockResolvedValue({ delivered: true });
     turnErrorOf(sm).set('s1', {
       turnId: 1,
       source: 'provider',
       message: '上游模型排队/限流',
-      code: 'qoder-upstream-queue',
+      code: 'upstream-queue',
       transient: true,
       retryDelayMs: 65_000,
     });
@@ -420,7 +402,7 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
       turnId: 2,
       source: 'provider',
       message: '上游模型排队/限流',
-      code: 'qoder-upstream-queue',
+      code: 'upstream-queue',
       transient: true,
     });
     endTurn(sm, 's1', 2, 'error');

@@ -113,3 +113,21 @@
 ## 行为口诀
 
 **「解析走纯函数解码器，流向走标准规范内核；协同器各司其职，未投递异常必撤库；改单引擎跑单引擎，动共享核全量回放」**
+
+---
+
+## 七、错误隔离第二段：resync 半残事件闸门与线网清零语义（2026-11-16，前者功能设计遗漏补齐（契约 583）、后者纯代码 bug）
+
+架构整改 Phase 0.3 的「单条异常隔离」此前只做到**第一段**：fold 抛错时置 `resync: true` 并省略 `ops`，但仍把原始事件塞进信封继续广播。四路只读审计（IR/插件、队列因果、双端投影、门禁指标）复核后确认还有五处缺口，本轮一次性收口：
+
+- **① 折叠/运行时归约失败只发控制帧（`src/main/engine/session/sessionEventRouter.ts`）** —— `nextRuntimePatch` 补 `try/catch`：运行时归约抛错时清空该会话 `runtimeFolds`（防陈旧状态继续参与后续 patch）、置 `foldFailed`，与消息折叠失败走同一出口；`foldFailed === true` 时信封统一省略 `ops` / `runtimePatch` / `turn.ended` 的 `digest`。`emitExternalEnvelope` 同样补隔离并透传 `resync`。
+- **② 桌面收到 resync 只重水合（`src/renderer/src/store/desktopEventProjector.ts`）** —— `processDesktopEnvelope` 在 `resync` 为真时先触发 `triggerFoldResyncIfNeeded`（已水合会话强制重水合）并**立即 return**，不再执行 `ops` 应用、`user.echo` 待发清理与 `switch (event.type)` 的副作用（`session.status` / `turn.ended` / 队列事件等）——否则半残事件会在重水合前把状态改坏。
+- **③ 远程侧游标后置推进 + resync 短路（`src/main/remote/remoteService.ts`）** —— `ingestEnvelope` 改为先用 `isSequenceStale` 判旧，**处理成功后才 `advanceEnvelopeCursor`**（此前先推进游标，handler 抛错后该 `seq` 被永久视为已消费）；`env.resync === true` 时投影完 `session.invalidate` / `markUpdated` / `invalidateRuntime` 即返回，不再推 `session.stream` 等半残增量。
+- **④ 通知 tap 逐条隔离（`src/main/index.ts`）** —— `markNotifTap` 内通知中心置已读与 `xagent.onParentTurnEnded` 改逐条 `try/catch`，单条异常不再截断后续通知与 `remote.ingestEngineEvents(batch)`。
+- **⑤ 手机端 `partial` runtime 清账改 JSON 安全载荷（纯代码 bug）** —— 会话销毁时主进程推 `runtime: { retry: undefined }, partial: true`，而 `undefined` 经 `JSON.stringify` 不上 wire，手机端做浅合并时收到 `{}` **什么都清不掉**，旧 `retry` 残留成幽灵重试条（既有单测直接传内存对象、未做 JSON 往返，故一直假绿）。现 `SessionRuntimeView.retry` 放宽为 `| null`（双端 `shared/remote.ts` 与 `mobile/rpc/protocol.ts` 同构），主进程改发 `retry: null`，`foldMobileRuntimePush` 把 `null` 归一化删除 `retry` 键；补 `JSON.parse(JSON.stringify(...))` 往返用例。
+
+**关键文件**：`src/main/engine/session/sessionEventRouter.ts`、`src/renderer/src/store/desktopEventProjector.ts`、`src/main/remote/remoteService.ts`、`src/main/index.ts`、`src/shared/remote.ts`、`mobile/src/rpc/protocol.ts`、`mobile/src/store/remoteRuntimePush.ts`、`docs/agents/session.md`（契约 583）。
+
+**验证**：`sessionEventRouter.errorIsolation.test.ts`（运行时归约抛错 → `resync` 且省略 `ops`/`runtimePatch`，后续事件不受影响）、`chatStore.opsView.test.ts`（`resync` 阻断半残 `turn.ended` 副作用，仅重水合）、`remoteService.errorIsolation.test.ts`（`resync` 不推 stream；失败事件不预烧 `seq`，同 `seq` 重放可正常投影；`dropSession` 清账帧经 JSON 往返仍是 `retry: null`）、`remoteStore.runtimePartial.test.ts`（JSON 往返后 `retry` 键被删除、`models`/`usage` 保留）全部通过。
+
+**行为口诀**：**「失败只发 resync，半残事件不许穿透；游标处理完再走，清零走 JSON 安全值」**。

@@ -115,4 +115,18 @@
   - **验证**：定向 `npx vitest run`（`SessionManager.steerEcho` / `SessionManager.messageStore` / `messageFold` / `messageOps` / `chatStore.dispatchAborted` / `piSteerEcho` 等）**6 文件 / 128 例全绿**（含：cancel 后紧邻 prompt 等旧 `turn.ended` 时旧新帧被拦截而已有工具终态原位放行、starting 恢复完成不越过取消屏障提前落库或抢占 `turn.started`、`turn.ended` 不到达时按有界超时退役旧适配器并放行下一次发送、工具原位收尾后下段新输出前回显且不在受理时插入工具组、回合无新输出时在 `turn_end` 前兑现且不二次 prompt、ops 缺锚不尾插而防抖强水合、冷启动发送先写独立 pending 且 `user.echo` 到达后移除）；`npm run typecheck`（node / web / mobile / tests 四配置 + hooks 守卫 + 能力穷举 + 契约验证链）**通过**；`arch-budget-guard` 通过（新增越界 0）；按契约 417 **未跑全量**。**待用户实测**：手机端打开长执行会话 → 点停止至出现「(i) 已停止」或在「✨ 启动中」期间立即发送「继续」→ 气泡应即时在底部渲染、就绪后稳固落在「已停止」下方、后续工具组全在「继续」下方顺序展开；在长耗时工具执行中发送引导 → 气泡不打穿仍在执行的工具组中间，双端切换与重载后无双气泡 / 无倒挂 / 无错位折叠。
   - **行为口诀**：**「先静默再落库，认领只认主人；旧帧不许越界，工具终态原地收；引导等干净边界，超时只记审计」**。
 
+- **steer 干净边界判据豁免后台卡 + 排队项投递中止因果对账（2026-11-16，前者功能设计遗漏补齐（契约 582）、后者纯代码 bug）**：
+  - **① 后台卡阻塞 steer 边界回显（功能设计遗漏补齐）**
+    - **背景与痛点**：用户报障「`omp` 会话里回合进行中发 steer，引擎侧已受理并在回答，但这条用户消息始终不出现、Rail 停在『引导中…』，直到整回合结束（13 分 27 秒后）才出现并掉到输出末尾」。
+    - **根因**：无逐条确认引擎（`omp` / `kimi` / `pi`）走「受理后挂起、到干净输出边界再补发 `user.echo`」通道（契约 504）。干净边界判据 `hasOpenToolCards` 只按 `turnId` 筛 `status ∈ {in_progress, pending}`，**未区分前台工具与跨回合存活的后台卡**；而同一回合里有 3 张 `content.background: true` 的后台子代理卡全程 `in_progress`，使边界判据恒为真、回显被一路扣到 `turn_end`。这与 `@shared/messageFold`（回合收尾对 `content.background` 显式豁免）和 `hasUnsettledToolCards`（`bgFallbackSettled` 豁免）的口径互相矛盾。
+    - **实现**：`hasOpenToolCards` 判据显式豁免 `content.background` 与 `content.bgFallbackSettled`；前台阻塞卡（含 `bgWait`、尚未 detached 的同步 `task` 派发窗）仍照常拦截，不插穿前台工具组。既有后台卡的增量 `tool.upsert` 仍不算「新输出」，不会提前触发回显。
+    - **关键文件**：`src/main/engine/session/turnOrdering.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/SessionManager.messageStore.test.ts`、`docs/agents/session.md`（契约 582）。
+    - **验证**：`SessionManager.messageStore.test.ts` 新增两例（同回合 3 张 `background` 卡时 `outboxEnqueue → outboxSteer` 后下一段新输出前即时回显并清队列；后台卡 / `bgFallbackSettled` 卡与前台 `bgWait` 并存时只等前台终态），定向 12 文件 / 102 例全绿。
+  - **② 排队项投递中止被误当「已送达」消费（纯代码 bug）**
+    - **根因**：`PromptDeliveryResult.persisted` 的既有语义是「曾落库，且主进程已把它回滚出库」（`src/shared/types.ts` 注释明写「落库即回滚」）。但 `SessionQueueCoordinator` 的出队判据写成 `delivery.delivered || delivery.persisted`，把「已回滚的未送达中止」也当成投递成功：队列项被删、`CommandCausalityTracker` 留下孤儿 `dispatched` 项，污染该会话下一次 `turn.started` 的 FIFO 绑定（Race 阶段链可永久悬挂、Cron 等待吃满超时），`origin: 'auto'` 来源还没有草稿恢复兜底。
+    - **实现**：`PromptDeliveryResult` 增 `rolledBack?: boolean`，`promptInner` 在 `persisted` 分支如实回传回滚结果；`dispatchQueuedItem` 与 `steerQueued` 空闲直发共用同一判据 —— 只有 `delivered === true`，或「回滚失败、气泡确仍在库」（`persisted === true && rolledBack === false`）才消费出队并 `settleCommand('aborted')`；其余一律保留队列项并 `onDispatchRequeued(item.commandId)`。
+    - **关键文件**：`src/main/engine/session/sessionPromptCoordinator.ts`、`src/main/engine/session/sessionQueueCoordinator.ts`、`src/shared/types.ts`、`src/main/engine/session/sessionQueueCoordinator.auditFixes.test.ts`。
+    - **验证**：`sessionQueueCoordinator.auditFixes.test.ts` 新增 B8 用例（`{delivered:false, persisted:true, rolledBack:true}` 时队列项仍在、`consumedEvents` 为空、`commandCausality` 回到 `queued`；`steerQueued` 空闲直发同判据），定向全绿。
+  - **行为口诀**：**「后台卡不算在途，引导照边界回显；回滚即未送达，队列项绝不消费」**。
+
 > [← 返回总览](../index.md)

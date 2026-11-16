@@ -13,7 +13,7 @@ import { Tip } from './Tip';
 import { TriangleAlert } from 'lucide-react';
 import { useId, useMemo } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from '@shared/engineGlyphs';
 import type { EngineId } from '@shared/types';
 import { ENGINE_LABELS, ENGINE_SHORT_LABELS, coerceEngineId, engineLabel } from '@shared/types';
 import { enginePseudoWsKey, useT } from '../i18n';
@@ -29,7 +29,7 @@ export { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel };
 // 新增引擎一律**追加到末尾**（与 dsh 当时一致）：`useEngineOrder` 对已有用户把
 // settings.engineOrder 里缺失的引擎补到末尾，中插会与真实展示序不符。
 // omp（「Oh My Pi」）是 oh-my-pi 的唯一接入形态。
-export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'qoder', 'antigravity'];
+export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'antigravity'];
 
 /** 「非原生工作区」琥珀警示小图标 — 多目录工作区选引擎处标注无原生多根的引擎，
  *  悬浮显「非原生工作区 — 完整说明」；不用文字徽标以免撑宽/截断引擎名。
@@ -108,19 +108,6 @@ export function EngineIcon({
           </linearGradient>
         </defs>
         {wrapInk(<path d={ENGINE_PATHS['omp']} />)}
-      </svg>
-    );
-  }
-  // qoder：官方 favicon Q 标（206×206，fill + 3.5px 描边细节原样内联），随 currentColor。
-  if (id === 'qoder') {
-    return (
-      <svg width={size} height={size} viewBox={QODER_MARK_VIEWBOX} fill="none" aria-hidden="true" className={className}>
-        {wrapInk(
-          <g>
-            <path d={QODER_MARK_PATH} fill="currentColor" fillRule="evenodd" clipRule="evenodd" />
-            <path d={QODER_MARK_STROKE_PATH} fill="none" stroke="currentColor" strokeWidth={QODER_MARK_STROKE_WIDTH} />
-          </g>,
-        )}
       </svg>
     );
   }

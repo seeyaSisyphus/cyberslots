@@ -18,7 +18,7 @@ import type { EngineEvent, PermissionMode } from '@shared/types';
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
 import type { ToolUpsertEvent } from '../toolCard';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 /** 原始 SessionWireEvent 帧（{type, seq, time, data}）。 */
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
   return { type: 'event', event: { type, seq, time: seq, data } };
@@ -27,6 +27,7 @@ function wire(type: string, seq: number, data: Record<string, unknown>): Record<
 interface Harness {
   events: EngineEvent[];
   feed: (frame: Record<string, unknown>) => void;
+  setTurnId: (turnId: number) => void;
 }
 
 const adapters: DshAdapter[] = [];
@@ -35,16 +36,18 @@ function makeAdapter(): Harness {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
+    setTurnId: (turnId) => seam.setTurnId(turnId),
   };
 }
 
@@ -84,7 +87,7 @@ describe('dsh 兜底工具卡 id 唯一性（跨适配器代撞号回归）', ()
     // 而消息折叠只按 toolCallId 认卡 → 新卡被并进旧卡（正文看不到新卡）。
     const collect = (): string[] => {
       const h = makeAdapter();
-      (h as unknown as { turnId: number }).turnId = 1; // 两代都从 1 起
+      h.setTurnId(1); // 两代都从 1 起
       h.feed(wire('turn/start', 1, { turn: 1 }));
       h.feed(bareCall(2, 'pwsh'));
       h.feed(wire('tool/result', 3, { turn: 1, step: 1, message: { id: 'r-3', role: 'tool', content: [{ type: 'text', text: 'out' }] } }));
@@ -99,7 +102,7 @@ describe('dsh 兜底工具卡 id 唯一性（跨适配器代撞号回归）', ()
 
   it('兜底 id 不与旧形态同名（call-<数字>-<name> / result-<数字> 不再出现）', () => {
     const h = makeAdapter();
-    (h as unknown as { turnId: number }).turnId = 7;
+    h.setTurnId(7);
     h.feed(wire('turn/start', 1, { turn: 1 }));
     h.feed(bareCall(2, 'pwsh'));
     h.feed(wire('tool/result', 3, { turn: 1, step: 1, message: { id: 'r-3', role: 'tool', content: [{ type: 'text', text: 'out' }] } }));
@@ -215,5 +218,16 @@ describe('dsh 工具卡对账（session-format v4）', () => {
     expect(settled?.content?.diff).toEqual({ path: 'a.ts', oldText: 'old', newText: 'new' });
     // 全部路径进 locations → 变更归因（fileMutationRisk 的 mutationPathsForEvent）能逐文件认领。
     expect(settled?.locations).toEqual(['a.ts', 'b.ts']);
+  });
+
+  it('实时 tool/result 正文超过 20,000 字符且边界含代理对 emoji 时全文保真不截断', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(wire('tool/call', 2, { turn: 1, step: 1, callId: 'call-long', name: 'bash', arguments: '{"command":"cat big"}' }));
+    const longOut = `${'x'.repeat(19_999)}🚀${'y'.repeat(500)}`;
+    h.feed(resultFrame(3, 'call-long', longOut));
+    const settled = upserts(h.events).find((c) => c.toolCallId === 'call-long' && c.status === 'completed');
+    expect(settled?.content?.text).toBe(longOut);
+    expect(settled?.content?.text?.length).toBe(longOut.length);
   });
 });

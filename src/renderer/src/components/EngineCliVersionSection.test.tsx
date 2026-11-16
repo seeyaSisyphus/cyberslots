@@ -212,7 +212,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
     installApi({
       versions: [
         base({ engine: 'pi', state: 'not-installed', channel: 'unknown' }),
-        base({ engine: 'qoder', state: 'unknown', channel: 'unknown' }),
+        base({ engine: 'dsh', state: 'unknown', channel: 'unknown' }),
       ],
       updating: [],
       queued: [],
@@ -226,7 +226,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
     installApi({
       versions: [
         base({
-          engine: 'qoder',
+          engine: 'dsh',
           state: 'unmanaged',
           channel: 'path',
           reason: '未探到版本（当前经 PATH 解析），无法确认安装状态',
@@ -238,7 +238,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
     await renderSection();
     await act(async () => {
       root.render(
-        <EngineCliVersionSection statusOf={(id) => (id === 'qoder' ? { installed: false } : {})} />,
+        <EngineCliVersionSection statusOf={(id) => (id === 'dsh' ? { installed: false } : {})} />,
       );
     });
     const text = document.body.textContent ?? '';
@@ -1227,12 +1227,12 @@ describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
   });
 
   it('无认证体系的引擎 → 不显示徽标（全部真实引擎已建体系，用未登记 id 守分支）', async () => {
-    // 2026-11-12 qoder 1.1.86 认证后，9 个真实引擎全部有认证体系 —— 「无体系」这条分支
+    // 8 个真实引擎全部有认证体系 —— 「无体系」这条分支
     // 只能用未登记 id 走同一张查表路径（不是造数据：判据本来就是「清单未命中」）。
     installApi({
       versions: [
         base({
-          engine: 'qoder-legacy' as EngineCliVersionInfo['engine'],
+          engine: 'unregistered-engine' as EngineCliVersionInfo['engine'],
           state: 'current',
           current: '1.0.0',
           latest: '1.0.0',
@@ -1245,10 +1245,10 @@ describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
     expect(text).not.toContain(BADGE);
   });
 
-  it('已建体系但当前版本未认证（qoder 1.0.0）→ 显示徽标', async () => {
+  it('已建体系但当前版本未认证（dsh 0.1.0）→ 显示徽标', async () => {
     // 反向锚点：证明上一条的「不显示」不是因为「组件从不显示徽标」。
     installApi({
-      versions: [base({ engine: 'qoder', state: 'current', current: '1.0.0', latest: '1.0.0' })],
+      versions: [base({ engine: 'dsh', state: 'current', current: '0.1.0', latest: '0.1.0' })],
       updating: [],
       queued: [],
     });

@@ -16,7 +16,7 @@
  *                `turn.completed` 后清账，迟到的 pending input 不再确认；
  *   · kimi/omp/pi — steer N / cancel U / ack E：受理即 true，不产
  *                `steer.confirmed`，`cancelSteer` 返回 `'unsupported'`；
- *   · antigravity / qoder — steer U / cancel U / ack U：公开接口不存在（负锚点）。
+ *   · antigravity — steer U / cancel U / ack U：公开接口不存在（负锚点）。
  *
  * 契约：504（未消费 steer 在 `turn.ended` 前逐条 `steer.cancelled`）、
  *       BP-ENG-006（撤回后再引导 409 必须返回未投递）。
@@ -82,7 +82,6 @@ import {
   type OmpTestHarness,
 } from '../helpers/engineCompatibility/ompDriver';
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
-import { QoderTestDriver } from '../helpers/engineCompatibility/qoderDriver';
 
 const SESSION_ID = 'dsh-steer-session';
 const roots: string[] = [];
@@ -1509,17 +1508,3 @@ describe('antigravity steer 负锚点（真实 ACP 子进程 → 公开管线）
   });
 });
 
-// ---------------------------------------------------------------- qoder
-
-describe('qoder steer 负锚点', () => {
-  it('能力面 unsupported，适配器没有 steer/cancelSteer（公开接口不存在）', async () => {
-    const driver = new QoderTestDriver({ cwd });
-    const publicAdapter: FacetedEngineAdapter = driver.adapter;
-    expect(capabilityOf('qoder', 'steer')).toMatchObject({ state: 'unsupported' });
-    expect(capabilityOf('qoder', 'steerCancel')).toMatchObject({ state: 'unsupported' });
-    expect(publicAdapter.steer).toBeUndefined();
-    await expect(driver.steer('不该投递', undefined, 'qoder-steer-1')).rejects.toThrow(
-      /does not implement steer/,
-    );
-  });
-});

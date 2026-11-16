@@ -45,14 +45,13 @@ export const ENGINE_PROTOCOL_ROOTS = {
   },
 };
 
-/** 诚实缺席：本机无上游协议产物或产物不是生成物（与 ENGINE_PROTOCOL_ROOTS 共同覆盖全部 9 个引擎）。 */
+/** 诚实缺席：本机无上游协议产物或产物不是生成物（与 ENGINE_PROTOCOL_ROOTS 共同覆盖全部 8 个引擎）。 */
 export const UNSUPPORTED_PROTOCOL_ENGINES = {
   opencode: '上游协议产物不是生成物（手写 SDK 类型），不能做确定性结构 diff',
   pi: '本机无上游协议产物树',
   dsh: '本机无上游协议产物树',
   claude: '上游协议无确定性生成 Schema 产物树（Claude Code CLI / SDK 手写契约）',
   antigravity: '本机无上游协议产物树（闭源语言服务器通道）',
-  qoder: '本机无上游协议产物树（闭源 CLI 通道）',
 };
 
 export const ASK_UI_REQUEST_COUNTEREXAMPLE =
@@ -554,15 +553,15 @@ function runSelftest() {
 
   const tiersSource = readFileSync(join(ROOT, 'src', 'shared', 'engineTiers.ts'), 'utf8');
   const knownEngines = parseEngineTiersFromSource(tiersSource);
-  assert(knownEngines.length === 9, `期望 9 引擎，实际解析出 ${knownEngines.length}`);
+  assert(knownEngines.length === 8, `期望 8 引擎，实际解析出 ${knownEngines.length}`);
   assertFullEngineCoverage(ENGINE_PROTOCOL_ROOTS, UNSUPPORTED_PROTOCOL_ENGINES, knownEngines);
 
-  // 反例自检：漏报任意引擎（例如 qoder）或重复申报（supported ∩ unsupported 非空）必须抛错。
-  const missingQoder = { ...UNSUPPORTED_PROTOCOL_ENGINES };
-  delete missingQoder.qoder;
+  // 反例自检：漏报任意引擎（例如 pi）或重复申报（supported ∩ unsupported 非空）必须抛错。
+  const missingPi = { ...UNSUPPORTED_PROTOCOL_ENGINES };
+  delete missingPi.pi;
   assertThrowsWith(
-    () => assertFullEngineCoverage(ENGINE_PROTOCOL_ROOTS, missingQoder, knownEngines),
-    'qoder',
+    () => assertFullEngineCoverage(ENGINE_PROTOCOL_ROOTS, missingPi, knownEngines),
+    'pi',
     '漏声明引擎反例',
   );
   assertThrowsWith(

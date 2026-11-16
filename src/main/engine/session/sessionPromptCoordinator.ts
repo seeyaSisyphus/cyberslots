@@ -1,16 +1,18 @@
+import { randomUUID } from 'node:crypto';
 import { capabilityOf } from '@shared/engineCapabilities';
-import type {
-  AppSettings,
-  ChatSelection,
-  EngineEvent,
-  EngineId,
-  GoalControlAction,
-  GoalInfo,
-  PromptDeliveryResult,
-  SessionMeta,
-  SessionWorktree,
-  UnifiedMessage,
-  WebDebugCard,
+import {
+  isKnownEngineId,
+  type AppSettings,
+  type ChatSelection,
+  type EngineEvent,
+  type EngineId,
+  type GoalControlAction,
+  type GoalInfo,
+  type PromptDeliveryResult,
+  type SessionMeta,
+  type SessionWorktree,
+  type UnifiedMessage,
+  type WebDebugCard,
 } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -18,6 +20,7 @@ import { goalHasPendingWork } from '../../quitGuard';
 import { isNativeSlashText, planPromptDispatch, routeSlashPrompt, skillReadInstruction } from '../../slash/slashService';
 import { throwIfAborted } from '../../util/async';
 import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
+import { isAntigravityModelUnavailableError } from '../antigravity/antigravityTurnError';
 import { inlineImageMime } from '../attachments';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from '../automatedPromptGuard';
 import type { ChangeTracker } from '../changeTracker';
@@ -28,6 +31,7 @@ import {
   asCommandCatalogAware,
   asDocumentCapable,
   asGoalable,
+  asPromptPreparable,
   asSkillPromptable,
   asSteerCancellable,
   asSteerable,
@@ -55,7 +59,8 @@ export interface PromptHost {
   readonly settings: { get: () => Pick<AppSettings, 'documentAttachments'> };
   readonly messageStore: Pick<MessageStore, 'remove'>;
   readonly changes: Pick<ChangeTracker, 'dropMark' | 'markPrompt'>;
-  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'>;
+  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'> &
+    Partial<Pick<AntigravityRecovery, 'recoverModelUnavailableBeforeTurn'>>;
   readonly turnClock: Pick<TurnClock, 'elapsed' | 'stamp' | 'clear'>;
   readonly steerEcho: Pick<SteerEchoTracker, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
   readonly turnOrdering: Pick<
@@ -67,7 +72,8 @@ export interface PromptHost {
     | 'waitCancelQuiescence'
     | 'armCancelQuiescence'
     | 'queueBoundarySteer'
-  >;
+  > &
+    Partial<Pick<TurnOrdering, 'beginCancel'>>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
@@ -364,7 +370,6 @@ export class SessionPromptCoordinator {
     const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, causalOrigin);
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'prompt' });
-    if (!skipAccountRecoveryWait) await this.abortable(ctrl.signal, this.host.agyRecovery.pending(sessionId) ?? Promise.resolve());
     this.dispatchingBegin(sessionId);
     let dispatched = false;
     let notifyDispatchAck: (() => void) | undefined;
@@ -400,6 +405,7 @@ export class SessionPromptCoordinator {
           userMsgExtras,
           dispatchState,
           causalCommandId,
+          skipAccountRecoveryWait,
         );
       } catch (err) {
         this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
@@ -442,7 +448,7 @@ export class SessionPromptCoordinator {
           phase,
           origin,
         });
-        result = { delivered: false, reason: 'aborted', persisted, phase };
+        result = { delivered: false, reason: 'aborted', persisted, ...(persisted ? { rolledBack } : {}), phase };
       } finally {
         this.untrackPendingDispatchAbort(sessionId, ctrl);
         this.dispatchingEnd(sessionId);
@@ -504,9 +510,23 @@ export class SessionPromptCoordinator {
     },
     dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking') => void },
     commandId?: string,
+    skipAccountRecoveryWait = false,
   ): Promise<void> {
     throwIfAborted(signal);
+    if (!skipAccountRecoveryWait) {
+      const pendingRecovery = this.host.agyRecovery.pending(sessionId);
+      if (pendingRecovery) await this.abortable(signal, pendingRecovery);
+    }
+    throwIfAborted(signal);
     const s = this.host.require(sessionId);
+    if (!isKnownEngineId(s.meta.engine)) {
+      throw new Error(
+        L(
+          `引擎 "${s.meta.engine}" 已退役或不可用，历史记录保持只读；可切引擎或分支后继续`,
+          `Engine "${s.meta.engine}" is retired or unavailable; history remains read-only — switch or fork to continue`,
+        ),
+      );
+    }
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin);
@@ -546,12 +566,13 @@ export class SessionPromptCoordinator {
     const marking = userMessageId && s.meta.cwd
       ? this.markPromptBestEffort(sessionId, s.meta.cwd, userMessageId, signal)
       : undefined;
-    const runtime = this.abortable(signal, this.host.ensureRuntime(s));
+    const initialContextSeed = s.meta.contextSeed;
+    let runtime = this.abortable(signal, this.host.ensureRuntime(s));
     const nativeSlash = isNativeSlashText(s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands);
     const wt = s.meta.worktree;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
     const mapped = wt?.entries?.length ? roots.map((r) => this.host.mapRootToWorktree(wt, r)) : roots;
-    const facts = nativeSlash ? undefined : workspaceFactsText(s.meta, mapped, s.meta.contextSeed);
+    let facts = nativeSlash ? undefined : workspaceFactsText(s.meta, mapped, s.meta.contextSeed);
     const expandForFacts = !!s.meta.contextSeed || !!facts;
     const routePromise = text.startsWith('/')
       ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands, { expandForFacts }).catch(() => null)
@@ -625,107 +646,170 @@ export class SessionPromptCoordinator {
     seedAttached = plan.seedAttached;
     engineText = plan.engineText;
     route = plan.route;
-    if (route) {
-      if (route.type === 'command') {
-        await runtime;
-        const cmdAware = asCommandCatalogAware(s.adapter);
-        if (cmdAware?.command) {
-          appendUser();
-          await this.abortable(signal, marking ?? Promise.resolve());
-          throwIfAborted(signal);
-          const prepared = await prepareAttachments(route.args);
-          throwIfAborted(signal);
-          this.guardAutomatedPrompt(s, origin);
-          markDispatched();
-          await cmdAware.command(
-            route.name,
-            prepared?.text ?? route.args,
-            prepared ? prepared.attachments : attachments,
-            route.path,
-            route.skill,
-            effort,
-          );
-          this.host.touch(s.meta);
-          return;
-        }
-      }
-      if (route.type === 'skill') {
-        const skillPromptable = asSkillPromptable(s.adapter);
-        if (skillPromptable) {
-          await runtime;
-          appendUser();
-          await this.abortable(signal, marking ?? Promise.resolve());
-          throwIfAborted(signal);
-          const prepared = await prepareAttachments(route.args ?? '');
-          throwIfAborted(signal);
-          this.guardAutomatedPrompt(s, origin);
-          markDispatched();
-          await skillPromptable.promptSkill(route.name, route.path, prepared?.text ?? route.args ?? '');
-          this.host.touch(s.meta);
-          return;
-        }
-        engineText = skillReadInstruction(route.path, route.args);
-      }
-    }
-    const preparedTask = attachments?.length ? prepareAttachments(engineText) : undefined;
-    let engineAttachments = attachments;
-    await runtime;
-    appendUser();
-    dispatchState?.setPhase('marking');
-    await this.abortable(signal, marking ?? Promise.resolve());
-    throwIfAborted(signal);
-    this.host.touch(s.meta);
-    if (preparedTask) {
-      const prepared = await preparedTask;
+    const prepareToken = randomUUID();
+    let prepareStarted = false;
+    let handedOffToAdapter = false;
+    const runPreparePrompt = async (): Promise<void> => {
+      const preparable = asPromptPreparable(s.adapter);
+      if (!preparable) return;
+      prepareStarted = true;
+      await this.abortable(signal, preparable.preparePrompt(effort, prepareToken));
       throwIfAborted(signal);
-      engineText = prepared?.text ?? engineText;
-      engineAttachments = prepared ? prepared.attachments : engineAttachments;
-    }
-    engineText = withWorkspaceFacts(engineText, facts);
-    const promptStart = Date.now();
-    log.info('session', 'prompt dispatched', {
-      sessionId,
-      engine: s.meta.engine,
-      modelId: s.meta.modelId || 'engine-default',
-      chars: engineText.length,
-      attachments: engineAttachments?.length ?? 0,
-      effort: effort ?? 'engine-current',
-      slashCommand: plan.expanded,
-    });
-    throwIfAborted(signal);
-    try {
-      this.guardAutomatedPrompt(s, origin);
-      markDispatched();
-      if (seedAttached) this.host.seedPreserve.add(s.meta.id);
-      await s.adapter?.prompt(engineText, engineAttachments, effort);
-      const erred = this.host.seedErroredTurns.delete(s.meta.id);
-      this.host.seedPreserve.delete(s.meta.id);
-      if (seedAttached && !erred) {
-        s.meta.contextSeed = undefined;
-        s.meta.contextSeedIsHandover = undefined;
-        if (s.meta.raceHandoverReceipt?.pending) {
-          s.meta.raceHandoverReceipt = { ...s.meta.raceHandoverReceipt, pending: undefined };
-          this.host.forward(s.meta.id, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
+    };
+    const cleanupPreparedPrompt = (): void => {
+      if (prepareStarted && !handedOffToAdapter) {
+        asPromptPreparable(s.adapter)?.cancelPreparedPrompt?.(prepareToken);
+      }
+      prepareStarted = false;
+    };
+    const ensurePreparedForTurn = async (): Promise<void> => {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await runtime;
+          await runPreparePrompt();
+          break;
+        } catch (err) {
+          cleanupPreparedPrompt();
+          if (
+            attempt === 0 &&
+            this.host.hasNativeAccountRecovery(s.meta.engine) &&
+            isAntigravityModelUnavailableError(err) &&
+            this.host.agyRecovery.recoverModelUnavailableBeforeTurn
+          ) {
+            throwIfAborted(signal);
+            const switched = await this.abortable(
+              signal,
+              this.host.agyRecovery.recoverModelUnavailableBeforeTurn(sessionId),
+            );
+            if (switched) {
+              throwIfAborted(signal);
+              runtime = this.abortable(signal, this.host.ensureRuntime(s));
+              continue;
+            }
+          }
+          throw err;
         }
-        this.host.persistMetas();
       }
-      if (!s.meta.contextSeed) this.host.handoverReceipts.delete(s.meta.id);
-      log.info('session', 'prompt turn completed', { sessionId, ms: Date.now() - promptStart });
-    } catch (err) {
-      if (engineAttachments?.length) {
-        this.host.documentFailureCache.rememberFromError(
-          s.meta.engine,
-          s.meta.modelId || 'engine-default',
-          engineAttachments,
-          err,
-        );
+      if (s.meta.contextSeed !== initialContextSeed) {
+        const replanned = planPromptDispatch({ engine: s.meta.engine, seed: s.meta.contextSeed, route, text, nativeSlash });
+        seedAttached = replanned.seedAttached;
+        engineText = replanned.engineText;
+        route = replanned.route;
+        facts = nativeSlash ? undefined : workspaceFactsText(s.meta, mapped, s.meta.contextSeed);
       }
-      log.error('session', 'prompt turn failed', { sessionId, ms: Date.now() - promptStart }, err);
-      this.host.seedPreserve.delete(s.meta.id);
-      this.host.seedErroredTurns.delete(s.meta.id);
-      throw err;
+    };
+    try {
+      if (route) {
+        if (route.type === 'command') {
+          await runtime;
+          const cmdAware = asCommandCatalogAware(s.adapter);
+          if (cmdAware?.command) {
+            await ensurePreparedForTurn();
+            const prepared = await prepareAttachments(route.args);
+            throwIfAborted(signal);
+            appendUser();
+            dispatchState?.setPhase('marking');
+            await this.abortable(signal, marking ?? Promise.resolve());
+            throwIfAborted(signal);
+            this.guardAutomatedPrompt(s, origin);
+            markDispatched();
+            handedOffToAdapter = true;
+            await cmdAware.command(
+              route.name,
+              prepared?.text ?? route.args,
+              prepared ? prepared.attachments : attachments,
+              route.path,
+              route.skill,
+              effort,
+            );
+            this.host.touch(s.meta);
+            return;
+          }
+        }
+        if (route.type === 'skill') {
+          const skillPromptable = asSkillPromptable(s.adapter);
+          if (skillPromptable) {
+            await ensurePreparedForTurn();
+            const prepared = await prepareAttachments(route.args ?? '');
+            throwIfAborted(signal);
+            appendUser();
+            dispatchState?.setPhase('marking');
+            await this.abortable(signal, marking ?? Promise.resolve());
+            throwIfAborted(signal);
+            this.guardAutomatedPrompt(s, origin);
+            markDispatched();
+            handedOffToAdapter = true;
+            await skillPromptable.promptSkill(route.name, route.path, prepared?.text ?? route.args ?? '');
+            this.host.touch(s.meta);
+            return;
+          }
+          engineText = skillReadInstruction(route.path, route.args);
+        }
+      }
+      const preparedTask = attachments?.length ? prepareAttachments(engineText) : undefined;
+      preparedTask?.catch(() => undefined);
+      let engineAttachments = attachments;
+      await ensurePreparedForTurn();
+      if (preparedTask) {
+        const prepared = await preparedTask;
+        throwIfAborted(signal);
+        engineText = prepared?.text ?? engineText;
+        engineAttachments = prepared ? prepared.attachments : engineAttachments;
+      }
+      appendUser();
+      dispatchState?.setPhase('marking');
+      await this.abortable(signal, marking ?? Promise.resolve());
+      throwIfAborted(signal);
+      this.host.touch(s.meta);
+      engineText = withWorkspaceFacts(engineText, facts);
+      const promptStart = Date.now();
+      log.info('session', 'prompt dispatched', {
+        sessionId,
+        engine: s.meta.engine,
+        modelId: s.meta.modelId || 'engine-default',
+        chars: engineText.length,
+        attachments: engineAttachments?.length ?? 0,
+        effort: effort ?? 'engine-current',
+        slashCommand: plan.expanded,
+      });
+      throwIfAborted(signal);
+      try {
+        this.guardAutomatedPrompt(s, origin);
+        markDispatched();
+        handedOffToAdapter = true;
+        if (seedAttached) this.host.seedPreserve.add(s.meta.id);
+        await s.adapter?.prompt(engineText, engineAttachments, effort);
+        const erred = this.host.seedErroredTurns.delete(s.meta.id);
+        this.host.seedPreserve.delete(s.meta.id);
+        if (seedAttached && !erred) {
+          s.meta.contextSeed = undefined;
+          s.meta.contextSeedIsHandover = undefined;
+          if (s.meta.raceHandoverReceipt?.pending) {
+            s.meta.raceHandoverReceipt = { ...s.meta.raceHandoverReceipt, pending: undefined };
+            this.host.forward(s.meta.id, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
+          }
+          this.host.persistMetas();
+        }
+        if (!s.meta.contextSeed) this.host.handoverReceipts.delete(s.meta.id);
+        log.info('session', 'prompt turn completed', { sessionId, ms: Date.now() - promptStart });
+      } catch (err) {
+        if (engineAttachments?.length) {
+          this.host.documentFailureCache.rememberFromError(
+            s.meta.engine,
+            s.meta.modelId || 'engine-default',
+            engineAttachments,
+            err,
+          );
+        }
+        log.error('session', 'prompt turn failed', { sessionId, ms: Date.now() - promptStart }, err);
+        this.host.seedPreserve.delete(s.meta.id);
+        this.host.seedErroredTurns.delete(s.meta.id);
+        throw err;
+      }
+      this.host.touch(s.meta);
+    } finally {
+      cleanupPreparedPrompt();
     }
-    this.host.touch(s.meta);
   }
 
   async cancelSubagents(
@@ -763,37 +847,48 @@ export class SessionPromptCoordinator {
     const s = this.host.require(sessionId);
     this.host.turnOrdering.clearDispatchOwner(sessionId);
     this.host.cancelTurnRetry(sessionId, 'user-cancel');
-    if (this.host.hasNativeAccountRecovery(s.meta.engine)) await this.host.agyRecovery.cancel(sessionId);
-    let goalPauseFailed = false;
-    const pendingAborted = this.abortPendingDispatches(sessionId);
-    const activeTurn = s.meta.status === 'running' || s.meta.status === 'awaiting';
-    const goalCommandInFlight = !pendingAborted && this.host.goalDispatchInFlight.has(sessionId);
-    const goalable = asGoalable(s.adapter);
-    if ((activeTurn || goalCommandInFlight) && this.host.goalStatus.get(sessionId) === 'active' && goalable?.controlGoal) {
-      let pauseRejected = false;
-      const pause = goalable.controlGoal('pause').catch((err) => {
-        pauseRejected = true;
-        log.warn('session', 'goal pause on cancel failed', { sessionId, error: String(err) });
-      });
-      const settled = await Promise.race([
-        pause.then(
-          () => 'ok' as const,
-          () => 'err' as const,
-        ),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 3000)),
-      ]);
-      goalPauseFailed = pauseRejected || settled === 'timeout';
+    const releaseCancel = this.host.turnOrdering.beginCancel?.(sessionId);
+    try {
+      const pendingAborted = this.abortPendingDispatches(sessionId);
+      if (this.host.hasNativeAccountRecovery(s.meta.engine)) await this.host.agyRecovery.cancel(sessionId);
+      let goalPauseFailed = false;
+      const activeTurnAtStart = s.meta.status === 'running' || s.meta.status === 'awaiting' || this.host.turnOpen.has(sessionId);
+      const goalCommandInFlight = !pendingAborted && this.host.goalDispatchInFlight.has(sessionId);
+      const goalable = asGoalable(s.adapter);
+      if ((activeTurnAtStart || goalCommandInFlight) && this.host.goalStatus.get(sessionId) === 'active' && goalable?.controlGoal) {
+        let pauseRejected = false;
+        const pause = goalable.controlGoal('pause').catch((err) => {
+          pauseRejected = true;
+          log.warn('session', 'goal pause on cancel failed', { sessionId, error: String(err) });
+        });
+        const settled = await Promise.race([
+          pause.then(
+            () => 'ok' as const,
+            () => 'err' as const,
+          ),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 3000)),
+        ]);
+        goalPauseFailed = pauseRejected || settled === 'timeout';
+      }
+      const hasOpenTurn =
+        activeTurnAtStart || s.meta.status === 'running' || s.meta.status === 'awaiting' || this.host.turnOpen.has(sessionId);
+      if (hasOpenTurn || !pendingAborted) {
+        this.host.userStopPending.add(sessionId);
+        const preCancelTurnId = this.host.turnOpen.has(sessionId) ? this.host.activeTurnIdForCancel(sessionId) : 0;
+        await s.adapter?.cancel();
+        const postCancelTurnId = this.host.turnOpen.has(sessionId) ? this.host.activeTurnIdForCancel(sessionId) : 0;
+        const cancelTurnId = postCancelTurnId > 0 ? postCancelTurnId : preCancelTurnId;
+        if (cancelTurnId > 0 && this.host.turnOpen.has(sessionId)) {
+          this.host.turnOrdering.armCancelQuiescence(s.meta.id, cancelTurnId);
+        }
+      } else {
+        log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
+      }
+      this.host.notifyBuiltinMcpTurnEnded(sessionId);
+      return { goalPauseFailed: goalPauseFailed || undefined };
+    } finally {
+      releaseCancel?.();
     }
-    if (activeTurn || !pendingAborted) {
-      this.host.userStopPending.add(sessionId);
-      const cancelTurnId = activeTurn || this.host.turnOpen.has(sessionId) ? this.host.activeTurnIdForCancel(sessionId) : 0;
-      await s.adapter?.cancel();
-      if (cancelTurnId > 0) this.host.turnOrdering.armCancelQuiescence(s.meta.id, cancelTurnId);
-    } else {
-      log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
-    }
-    this.host.notifyBuiltinMcpTurnEnded(sessionId);
-    return { goalPauseFailed: goalPauseFailed || undefined };
   }
 
   async continueTurn(sessionId: string): Promise<boolean> {
@@ -816,15 +911,16 @@ export class SessionPromptCoordinator {
   async steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean> {
     if (this.host.undoingSessions.has(sessionId)) return false;
     if (this.worktreeOpBlocking(sessionId)) return false;
+    const effectiveMessageId = messageId?.trim() ? messageId : randomUUID();
     const ctrl = new AbortController();
-    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId: messageId, kind: 'steer' });
+    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId: effectiveMessageId, kind: 'steer' });
     let dispatched = false;
     const markDispatched = (): void => {
       dispatched = true;
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      return await this.steerInner(sessionId, text, attachments, messageId, ctrl.signal, markDispatched, displayText);
+      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText);
     } catch (err) {
       if (ctrl.signal.aborted && !dispatched) return false;
       throw err;
@@ -864,7 +960,7 @@ export class SessionPromptCoordinator {
     sessionId: string,
     text: string,
     attachments: string[] | undefined,
-    messageId: string | undefined,
+    messageId: string,
     signal: AbortSignal,
     markDispatched: () => void,
     displayText?: string,
@@ -875,7 +971,7 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     const steerable = asSteerable(s.adapter);
     if (!steerable) return false;
-    const confirmable = !!steerable.steerConfirmable && !!messageId;
+    const confirmable = !!steerable.steerConfirmable;
     const echoText = displayText ?? text;
     let sendText = text;
     let sendAttachments = attachments;
@@ -890,18 +986,19 @@ export class SessionPromptCoordinator {
     }
     let ok = false;
     throwIfAborted(signal);
+    const preTurnOpen = this.host.turnOpen.has(sessionId);
     if (confirmable) {
-      this.trackPendingSteerEcho(sessionId, messageId!, echoText, sendAttachments);
+      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments);
     }
     try {
-      if (messageId && s.meta.cwd) {
+      if (s.meta.cwd) {
         await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
       }
       throwIfAborted(signal);
       markDispatched();
       ok = await steerable.steer(sendText, sendAttachments, messageId);
     } finally {
-      if (!ok && messageId) {
+      if (!ok) {
         await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
         if (confirmable) this.cancelPendingSteerEcho(sessionId, messageId);
       }
@@ -909,8 +1006,30 @@ export class SessionPromptCoordinator {
     if (!ok) return false;
     this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
     if (!confirmable) {
-      const activeTurnId = this.host.activeTurnIdForCancel(sessionId);
-      this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, activeTurnId });
+      const postTurnOpen = this.host.turnOpen.has(sessionId);
+      if (preTurnOpen && !postTurnOpen) {
+        this.host.forward(sessionId, {
+          type: 'user.echo',
+          turnId: 0,
+          text: echoText,
+          attachments: sendAttachments,
+          messageId,
+        });
+        log.info('session', 'steer accepted as turn ended; echoed immediately after turn_end', {
+          sessionId,
+          messageId,
+        });
+      } else if (!postTurnOpen) {
+        this.host.turnOrdering.queueBoundarySteer(sessionId, {
+          messageId,
+          text: echoText,
+          attachments: sendAttachments,
+          boundaryReady: true,
+        });
+      } else {
+        const activeTurnId = this.host.activeTurnIdForCancel(sessionId);
+        this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, activeTurnId });
+      }
     }
     return true;
   }
@@ -983,6 +1102,9 @@ export class SessionPromptCoordinator {
     userMessageId?: string,
     commandId?: string,
   ): Promise<void> {
+    throwIfAborted(signal);
+    const pendingRecovery = this.host.agyRecovery.pending(sessionId);
+    if (pendingRecovery) await this.abortable(signal, pendingRecovery);
     throwIfAborted(signal);
     await this.abortable(signal, this.host.ensureRuntime(s));
     throwIfAborted(signal);

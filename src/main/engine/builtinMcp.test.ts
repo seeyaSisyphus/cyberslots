@@ -110,7 +110,6 @@ describe('builtinMcp', () => {
           omp: false,
           pi: false,
           antigravity: false,
-          qoder: false,
           kimi: false,
           opencode: false,
           dsh: false,

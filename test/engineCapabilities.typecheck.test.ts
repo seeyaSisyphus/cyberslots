@@ -31,7 +31,7 @@ function stageDecl(dir: string, extra: string): string {
   // 必须同步这里，否则声明表按新引擎填的格会变成多余的 TS2353 而非缺格断言）。
   const patched = src.replace(
     "import type { EngineId } from './types';",
-    `type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | 'qoder' | '${FAKE}';`,
+    `type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | '${FAKE}';`,
   );
   const file = join(dir, 'engineCapabilities.ts');
   writeFileSync(file, extra ? `${patched}\n${extra}\n` : patched);

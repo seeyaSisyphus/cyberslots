@@ -121,15 +121,6 @@ const ENGINE_VERSION_PROBES = {
     const spec = mod.resolveOpencodeCli(['--version']);
     return probeCliSpec(spec, OPENCODE_SEMVER_RE, deps);
   },
-  async qoder(mod) {
-    const version = await mod.probeQoderVersion();
-    return {
-      ok: Boolean(version && version !== 'unknown'),
-      version,
-      command: 'qodercli',
-      reason: version ? undefined : 'probeQoderVersion 未返回版本',
-    };
-  },
   async antigravity(mod, deps) {
     const spec = mod.resolveAntigravityCli(['--version']);
     return probeCliSpec(spec, ANTIGRAVITY_SEMVER_RE, deps);
@@ -381,64 +372,6 @@ const ENGINE_RUNNERS = {
     return runStandardLifecycle(makeAdapter, { engine: 'pi', args, observer, recorder, supportsCompact: true });
   },
 
-  async qoder({ mod, args, recorder, cwd }) {
-    const observer = createScenarioObserver(args.scenario);
-    const recordingChannel = (options) => {
-      const channel = mod.createQoderProcessChannel({
-        ...options,
-        onMessage: (msg) => {
-          recorder.record('rpc', 'in', msg);
-          options.onMessage(msg);
-        },
-      });
-      const request = channel.request.bind(channel);
-      const notify = channel.notify.bind(channel);
-      const respond = channel.respond.bind(channel);
-      const respondError = channel.respondError.bind(channel);
-      channel.request = (method, params, opts) => {
-        recorder.record('rpc', 'out', { method, params });
-        return request(method, params, opts).then(
-          (result) => {
-            recorder.record('rpc', 'in', { method, result });
-            return result;
-          },
-          (err) => {
-            recorder.record('rpc', 'in', {
-              method,
-              error: { code: err?.code, message: err?.message ?? String(err) },
-            });
-            throw err;
-          },
-        );
-      };
-      channel.notify = (method, params) => {
-        recorder.record('rpc', 'out', { method, params });
-        notify(method, params);
-      };
-      channel.respond = (id, result) => {
-        recorder.record('rpc', 'out', { id, result });
-        respond(id, result);
-      };
-      channel.respondError = (id, code, message) => {
-        recorder.record('rpc', 'out', { id, error: { code, message } });
-        respondError(id, code, message);
-      };
-      return channel;
-    };
-    const makeAdapter = (extra = {}) =>
-      new mod.QoderAdapter(
-        {
-          cwd,
-          permissionMode: 'default',
-          turnTimeoutMin: 10,
-          ...(args.modelId ? { modelId: args.modelId } : {}),
-          createChannel: recordingChannel,
-          ...extra,
-        },
-        observer.emit,
-      );
-    return runStandardLifecycle(makeAdapter, { engine: 'qoder', args, observer, recorder, supportsCompact: false });
-  },
 
   async opencode({ mod, args, recorder, cwd }) {
     if (args.configProfile === 'permission-ask') {

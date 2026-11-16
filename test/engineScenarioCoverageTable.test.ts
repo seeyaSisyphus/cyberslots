@@ -112,12 +112,10 @@ describe('引擎×场景 覆盖总表', () => {
       const sum = statuses.reduce((acc, [, value]) => acc + value, 0);
       expect(bucket.total, `${engine} 的 total 与分状态之和不一致`).toBe(sum);
     }
-    // T2 引擎（pi / opencode / qoder）不进 G2 基线要求，因此 covered 恒为 0，
+    // T2 引擎（pi / opencode）不进 G2 基线要求，因此 covered 恒为 0，
     // 但各自都有真机录制记入 extra —— 防止退回零录制或错计入 covered。
     expect(byEngine.opencode?.covered ?? 0).toBe(0);
     expect(byEngine.opencode?.extra ?? 0).toBeGreaterThan(0);
-    expect(byEngine.qoder?.covered ?? 0).toBe(0);
-    expect(byEngine.qoder?.extra ?? 0).toBeGreaterThan(0);
     expect(byEngine.pi?.covered ?? 0).toBe(0);
     // pi 已重录六个场景（basic-turn / edit / shell / cancel / steer / resume），全部记
     // extra（T2 不进基线要求）。
@@ -127,13 +125,16 @@ describe('引擎×场景 覆盖总表', () => {
 
   it('严格档：有 legacy / drift 时对应开关必须退出 1，无该类问题时必须 0', () => {
     const drift = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-drift'], { encoding: 'utf8' });
-    // dsh 的 3 条旧协议参照夹具是**已登记**的受控漂移：drift 档只拦「未登记漂移」，
-    // 所以这里必须绿（未登记漂移的反例由 engineScenarioUnrecordable/表等式覆盖）。
-    expect(drift.status, `--fail-on-drift 只应拦未登记漂移：${drift.stderr}`).toBe(0);
+    expect(drift.status, `当前无版本漂移时 --fail-on-drift 必须放行：${drift.stderr}`).toBe(0);
+    expect(
+      strictFailuresFor({ blocked: 0, legacy: 0, unregisteredDrift: 1 }, [], { drift: true }),
+    ).toEqual(['unregisteredDrift=1']);
     const legacy = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-legacy'], { encoding: 'utf8' });
-    expect(legacy.status, '--fail-on-legacy 在存在 legacy 夹具时必须非零').toBe(1);
-    expect(legacy.stderr).toContain('严格档未通过');
-    // 发布前档：当前**已无 blocked 格**（qoder 登录后 5 场景真机录成），所以实跑必须放行；
+    expect(legacy.status, `当前无 legacy 夹具时 --fail-on-legacy 必须放行：${legacy.stderr}`).toBe(0);
+    expect(
+      strictFailuresFor({ blocked: 0, legacy: 1, unregisteredDrift: 0 }, [], { legacy: true }),
+    ).toEqual(['legacy=1']);
+    // 发布前档：当前已无 blocked 格，所以实跑必须放行；
     // 「真会红」由下面的纯函数反例证明（脚本内联 if 无法在单测里被证伪）。
     const blocked = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-blocked'], {
       encoding: 'utf8',
@@ -141,11 +142,10 @@ describe('引擎×场景 覆盖总表', () => {
     expect(blocked.status, `当前没有环境阻塞时 --fail-on-blocked 必须放行：${blocked.stderr}`).toBe(0);
     const blockedFailures = strictFailuresFor(
       { blocked: 1, legacy: 0, unregisteredDrift: 0 },
-      [{ engine: 'qoder', scenario: 'basic-turn', status: 'blocked' }],
+      [{ engine: 'pi', scenario: 'basic-turn', status: 'blocked' }],
       { blocked: true },
     );
-    expect(blockedFailures).toEqual(['blocked=1（qoder/basic-turn）']);
-    // 开关未开时不得误报（否则发布前档就没法按需关闭）。
+    expect(blockedFailures).toEqual(['blocked=1（pi/basic-turn）']);
     expect(strictFailuresFor({ blocked: 1 }, [], { blocked: false })).toEqual([]);
 
     // 反向：普通 check 不受影响。

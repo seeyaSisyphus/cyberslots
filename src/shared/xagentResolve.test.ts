@@ -16,7 +16,7 @@ const catalog: XAgentEngineSnapshot[] = [
     models: [{ id: 'claude-sonnet-4-6', alias: 'sonnet' }],
   },
   { id: 'kimi', available: true, defaultModelId: 'k2' },
-  { id: 'qoder', available: false },
+  { id: 'omp', available: false },
 ];
 
 describe('xagentResolve & settings', () => {
@@ -82,7 +82,7 @@ describe('xagentResolve & settings', () => {
       resolveXAgentTarget({
         parentEngine: 'codex',
         parentPermissionMode: 'default',
-        requestedEngine: 'qoder',
+        requestedEngine: 'omp',
         catalog,
       }),
     ).toMatchObject({ ok: false, code: 'engine_unavailable' });
@@ -104,5 +104,82 @@ describe('xagentResolve & settings', () => {
       taskTimeoutMin: 1440,
       waitTimeoutSec: 600,
     });
+  });
+
+  it('clamps unsupported effort to target model supported efforts and inherits defaultEffort', () => {
+    const richCatalog: XAgentEngineSnapshot[] = [
+      {
+        id: 'kimi',
+        available: true,
+        defaultModelId: 'kimi/k3.1-pro',
+        defaultEffort: 'max',
+        models: [
+          { id: 'kimi/k3.1-pro', efforts: ['off', 'low', 'high', 'max'] },
+          { id: 'kimi/k3.1-pro-highspeed', efforts: ['off', 'low', 'high', 'max'] },
+          { id: 'kimi/k3', efforts: [] },
+        ],
+      },
+    ];
+
+    // 1. Unsupported 'medium' on ['off', 'low', 'high', 'max'] clamps to 'low' (non-off <= medium)
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'antigravity',
+        parentPermissionMode: 'yolo',
+        requestedEngine: 'kimi',
+        requestedModel: 'kimi/k3.1-pro-highspeed',
+        requestedEffort: 'medium',
+        catalog: richCatalog,
+      }),
+    ).toMatchObject({ ok: true, engine: 'kimi', modelId: 'kimi/k3.1-pro-highspeed', effort: 'low' });
+
+    // 2. 'ultra' clamps down to 'max'; 'minimal' clamps to 'low' (not 'off')
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'antigravity',
+        parentPermissionMode: 'yolo',
+        requestedEngine: 'kimi',
+        requestedEffort: 'ultra',
+        catalog: richCatalog,
+      }),
+    ).toMatchObject({ ok: true, modelId: 'kimi/k3.1-pro', effort: 'max' });
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'antigravity',
+        parentPermissionMode: 'yolo',
+        requestedEngine: 'kimi',
+        requestedEffort: 'minimal',
+        catalog: richCatalog,
+      }),
+    ).toMatchObject({ ok: true, modelId: 'kimi/k3.1-pro', effort: 'low' });
+
+    // 3. Explicit 'off' stays 'off'; unrecognized effort falls back to defaultEffort; empty engineDefaults falls back to catalog default
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'antigravity',
+        parentPermissionMode: 'yolo',
+        requestedEngine: 'kimi',
+        requestedEffort: 'off',
+        catalog: richCatalog,
+      }),
+    ).toMatchObject({ ok: true, effort: 'off' });
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'antigravity',
+        parentPermissionMode: 'yolo',
+        requestedEngine: 'kimi',
+        requestedEffort: 'bogus',
+        catalog: richCatalog,
+      }),
+    ).toMatchObject({ ok: true, effort: 'max' });
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'antigravity',
+        parentPermissionMode: 'yolo',
+        requestedEngine: 'kimi',
+        catalog: richCatalog,
+        engineDefaults: { kimi: { modelId: '  ', effort: 'high' } },
+      }),
+    ).toMatchObject({ ok: true, modelId: 'kimi/k3.1-pro', effort: 'high' });
   });
 });

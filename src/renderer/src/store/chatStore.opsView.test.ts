@@ -154,4 +154,14 @@ describe('ops 驱动消息视图', () => {
     feed({ type: 'text.delta', turnId: 1, text: 'dropped' }, { resync: true });
     expect(messagesGet).not.toHaveBeenCalled();
   });
+
+  it('resync: true 阻断半残 turn.ended/status 副作用，仅重水合不篡改状态', async () => {
+    persisted = [textMsg('m1', '权威恢复')];
+    useChatStore.setState((s) => ({
+      sessions: s.sessions.map((m) => (m.id === SID ? { ...m, status: 'running' as const } : m)),
+    }));
+    feed({ type: 'turn.ended', turnId: 1, stopReason: 'error' }, { resync: true });
+    expect(messagesGet).toHaveBeenCalledWith(SID);
+    expect(useChatStore.getState().sessions.find((m) => m.id === SID)?.status).toBe('running');
+  });
 });

@@ -90,10 +90,6 @@ export async function buildRecorderBundle(tempRoot, electronHome = REAL_HOME) {
       // pi：JSON-RPC 通道（createChannel）与解析器。
       `export { PiAdapter } from ${modulePath('src/main/engine/pi/PiAdapter.ts')};`,
       `export { createPiProcessChannel } from ${modulePath('src/main/engine/pi/PiTransport.ts')};`,
-      // qoder：ACP 通道（createChannel 接缝）+ CLI 探测。
-      `export { QoderAdapter } from ${modulePath('src/main/engine/qoder/QoderAdapter.ts')};`,
-      `export { createQoderProcessChannel } from ${modulePath('src/main/engine/qoder/QoderTransport.ts')};`,
-      `export { probeQoderVersion } from ${modulePath('src/main/engine/qoder/resolveQoder.ts')};`,
       // opencode：适配器 onSseTap 旁路（SSE 解码后事件），host/hub 与生产同源。
       `export { OpencodeAdapter } from ${modulePath('src/main/engine/opencode/OpencodeAdapter.ts')};`,
       `export { OpencodeServerHost } from ${modulePath('src/main/engine/opencode/OpencodeServerHost.ts')};`,
@@ -172,9 +168,6 @@ export async function checkRecorderBundle() {
       'resolveAntigravityCli',
       'PiAdapter',
       'createPiProcessChannel',
-      'QoderAdapter',
-      'createQoderProcessChannel',
-      'probeQoderVersion',
       'OpencodeAdapter',
       'OpencodeServerHost',
       'OpencodeEventHub',

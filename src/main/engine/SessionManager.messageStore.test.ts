@@ -266,6 +266,130 @@ describe('中断静默栅栏与已退场回合门控', () => {
     expect(messageKinds(sm.getMessages('s1'))).toEqual(['turn_end', 'user', 'turn_end']);
     expect(sm.getMessages('s1')[1]).toMatchObject({ id: 'u2', turnId: 2 });
   });
+
+  it('cancel 异步执行期间发起 prompt 必须等 cancel 完成与 turn.ended 收口后再落库', async () => {
+    const sm = makeSM();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    const adapter = orderingAdapter(sm, 's1', () => {
+      fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+      fire(sm, 's1', { type: 'text.delta', turnId: 2, text: 'T2' });
+      fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+    });
+    adapter.cancel.mockImplementation(() => cancelGate);
+    injectOrderingSession(sm, 's1', 'antigravity', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: 'OLD_PART' });
+
+    const cancelling = sm.cancel('s1');
+    const delivery = sm.prompt('s1', '继续', undefined, undefined, 'u2', 'user', undefined, 'dispatch');
+    await orderingTicks();
+
+    expect(adapter.prompt).not.toHaveBeenCalled();
+    expect(sm.getMessages('s1').some((m) => m.id === 'u2')).toBe(false);
+
+    releaseCancel();
+    await cancelling;
+    await orderingTicks();
+    expect(adapter.prompt).not.toHaveBeenCalled();
+    expect(sm.getMessages('s1').some((m) => m.id === 'u2')).toBe(false);
+
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+    await delivery;
+    await orderingTicks();
+
+    expect(messageKinds(sm.getMessages('s1'))).toEqual(['text', 'turn_end', 'user', 'text', 'turn_end']);
+    expect(sm.getMessages('s1')[2]).toMatchObject({ id: 'u2', turnId: 2 });
+  });
+
+  it('adapter.preparePrompt 期间出现的自起接续先收口于用户消息之前，不抢占 dispatchOwner', async () => {
+    const sm = makeSM();
+    const preparePrompt = vi.fn(async () => {
+      fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+      fire(sm, 's1', { type: 'thinking.delta', turnId: 1, text: 'PRE_PROMPT_SELF_RESUME' });
+      fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'background' });
+    });
+    const adapter = {
+      ...orderingAdapter(sm, 's1', () => {
+        fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+        fire(sm, 's1', { type: 'text.delta', turnId: 2, text: 'ANSWER_TO_U2' });
+        fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+      }),
+      preparePrompt,
+    };
+    sessionsOf(sm).set('s1', {
+      meta: { ...metaOf('s1', 'antigravity'), status: 'idle' },
+      adapter,
+      adapterEpoch: 0,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+
+    await sm.prompt('s1', '我的新问题', undefined, undefined, 'u2', 'user', undefined, 'dispatch');
+    const msgs = sm.getMessages('s1');
+    expect(preparePrompt).toHaveBeenCalledTimes(1);
+    expect(messageKinds(msgs)).toEqual(['thinking', 'user', 'text', 'turn_end']);
+    expect(msgs[0]).toMatchObject({ kind: 'thinking', text: 'PRE_PROMPT_SELF_RESUME', turnId: 1 });
+    expect(msgs[1]).toMatchObject({ kind: 'user', id: 'u2', turnId: 2 });
+    expect(msgs[2]).toMatchObject({ kind: 'text', text: 'ANSWER_TO_U2', turnId: 2 });
+  });
+
+  it('并发 preparePrompt 中陈旧调用失败取消时带各自 token，不得误用无参 cancelPreparedPrompt 抹掉新调用持有', async () => {
+    const sm = makeSM();
+    let releasePrepA!: () => void;
+    let releasePrepB!: () => void;
+    const cancelCalls: Array<string | undefined> = [];
+    const tokensSeen: Array<string | undefined> = [];
+    const preparePrompt = vi.fn((_effort?: string, token?: string) => {
+      tokensSeen.push(token);
+      if (tokensSeen.length === 1) {
+        return new Promise<void>((resolve) => {
+          releasePrepA = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        releasePrepB = resolve;
+      });
+    });
+    const cancelPreparedPrompt = vi.fn((token?: string) => {
+      cancelCalls.push(token);
+    });
+    let releasePromptB!: () => void;
+    const adapter = {
+      ...orderingAdapter(sm, 's1', () => new Promise<void>((resolve) => { releasePromptB = resolve; })),
+      preparePrompt,
+      cancelPreparedPrompt,
+    };
+    sessionsOf(sm).set('s1', {
+      meta: { ...metaOf('s1', 'antigravity'), status: 'idle' },
+      adapter,
+      adapterEpoch: 0,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+
+    const pA = sm.prompt('s1', 'A', undefined, undefined, 'uA', 'user');
+    await vi.waitFor(() => expect(tokensSeen).toHaveLength(1));
+    // 让 A 在进入 prompt 内（adapter handoff 前）处于已持有 prepareToken 的窗口；期间 B 并发进入 preparePrompt
+    const pB = sm.prompt('s1', 'B', undefined, undefined, 'uB', 'user');
+    await vi.waitFor(() => expect(tokensSeen).toHaveLength(2));
+    expect(tokensSeen[0]).toBeTruthy();
+    expect(tokensSeen[1]).toBeTruthy();
+    expect(tokensSeen[0]).not.toBe(tokensSeen[1]);
+
+    // 取消全局/当前在途或让 A 先被 abort：验证 A 清理传入的是 tokenA，而非无参或 tokenB
+    await sm.cancel('s1');
+    releasePrepA();
+    releasePrepB();
+    releasePromptB?.();
+    await Promise.allSettled([pA, pB]);
+    expect(cancelCalls).toContain(tokensSeen[0]);
+    expect(cancelCalls).toContain(tokensSeen[1]);
+  });
 });
 
 describe('无逐条确认引擎的 steer 消费边界', () => {
@@ -337,6 +461,244 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     expect(texts[0]!.startsWith('用户引用了以下代码选区')).toBe(true);
     fire(sm, 's1', { type: 'turn.ended', turnId: 0, stopReason: 'end_turn' });
     expect(sm.getMessages('s1').find((message) => message.id === 'q-1')).toMatchObject({ kind: 'user', text: typed });
+  });
+
+  it('无逐条确认引擎在正文流式输出中途 steer：不得劈开正在流式的同一句并插在句中', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'pi', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '前半段输出' });
+
+    await expect(sm.steer('s1', '新引导指令', undefined, 'guide-stream')).resolves.toBe(true);
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '继续原句' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    const messages = sm.getMessages('s1');
+    expect(messageKinds(messages)).toEqual(['text', 'user', 'turn_end']);
+    expect(messages[0]).toMatchObject({ kind: 'text', text: '前半段输出继续原句' });
+    expect(messages[1]).toMatchObject({ kind: 'user', id: 'guide-stream', turnId: 1 });
+  });
+
+  it('steer 在途期间原回合已 turn.ended 且 steer 受理成功：user.echo 仍落在该 turn_end 之后，不永久滞留', async () => {
+    const sm = makeSM();
+    let releaseSteer!: (v: boolean) => void;
+    const adapter = orderingAdapter(sm, 's1');
+    adapter.steer.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseSteer = resolve;
+        }),
+    );
+    injectOrderingSession(sm, 's1', 'kimi', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '原回合结尾' });
+
+    const steerPromise = sm.steer('s1', '晚一拍的引导', undefined, 'guide-race');
+    await orderingTicks();
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    releaseSteer(true);
+    await expect(steerPromise).resolves.toBe(true);
+
+    const messages = sm.getMessages('s1');
+    expect(messageKinds(messages)).toEqual(['text', 'turn_end', 'user']);
+    expect(messages[2]).toMatchObject({ kind: 'user', id: 'guide-race' });
+  });
+
+  it('可确认引擎未显式传 messageId 调 steer（如 xagent 派发）时补全非空 id，不走 messageIds:[null] 盲兜底', async () => {
+    const sm = makeSM();
+    const adapter = {
+      ...orderingAdapter(sm, 's1'),
+      steerConfirmable: true,
+    };
+    injectOrderingSession(sm, 's1', 'claude', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '先说一半' });
+
+    await expect(sm.steer('s1', '子代理引导')).resolves.toBe(true);
+    const passedMessageId = adapter.steer.mock.calls[0]?.[2];
+    expect(typeof passedMessageId).toBe('string');
+    expect(passedMessageId).toBeTruthy();
+
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '后一半' });
+    // 未收到 steer.confirmed 前不应被当作无确认引擎在句中强插
+    expect(sm.getMessages('s1').some((m) => m.kind === 'user')).toBe(false);
+
+    fire(sm, 's1', { type: 'steer.confirmed', turnId: 1, messageId: passedMessageId as string });
+    const steerBubble = sm.getMessages('s1').find((m) => m.kind === 'user');
+    expect(steerBubble).toMatchObject({ id: passedMessageId, text: '子代理引导', turnId: 1 });
+  });
+
+  it('steer 在 turnOpen=false（如新回合 turn.started 尚未抵达）受理后不得绑死在旧回合号，新回合开始后必随新回合消费', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'kimi', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '首轮回答' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    // 此时 turnOpen 已关，maxSessionTurnId = 1；以未绑定项挂起，受理时仍不早 echo 也不绑死在 turn 1
+    await expect(sm.steer('s1', '回合外补充', undefined, 'guide-pre-open')).resolves.toBe(true);
+    expect(sm.getMessages('s1').some((m) => m.id === 'guide-pre-open')).toBe(false);
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 2, text: '次轮回答' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+
+    const msgs = sm.getMessages('s1');
+    expect(msgs.filter((m) => m.id === 'guide-pre-open')).toHaveLength(1);
+    expect(messageKinds(msgs)).toEqual(['text', 'turn_end', 'user', 'text', 'turn_end']);
+    expect(msgs[2]).toMatchObject({ kind: 'user', id: 'guide-pre-open', turnId: 2 });
+  });
+
+  it('steer + SteerBoundaryNotifying 真实边界通知链：句中续字不劈开，边界就绪后在下段输出前恰好落库一次', async () => {
+    const sm = makeSM();
+    let boundaryCb: (() => void) | undefined;
+    const adapter = {
+      ...orderingAdapter(sm, 's1'),
+      setSteerBoundaryListener: (cb?: () => void) => {
+        boundaryCb = cb;
+      },
+    };
+    // 借 buildAdapter 相同语义直接测 turnOrdering + session 状态：把适配器装入 session 后触发 noteSteerBoundary
+    const live = {
+      meta: { ...metaOf('s1', 'pi'), status: 'idle' as const },
+      adapter,
+      adapterEpoch: 0,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    };
+    sessionsOf(sm).set('s1', live);
+    adapter.setSteerBoundaryListener(() => {
+      (sm as unknown as { turnOrdering: { noteSteerBoundary: (sid: string) => void } }).turnOrdering.noteSteerBoundary('s1');
+    });
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '第一句前半', messageId: 'msg-1' });
+    await expect(sm.steer('s1', '切段引导', undefined, 'guide-listener')).resolves.toBe(true);
+
+    // 同句后续 delta（无论是否同 messageId）在 boundaryReady=false 时不得劈开原句
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '第一句后半', messageId: 'msg-1' });
+    expect(sm.getMessages('s1').some((m) => m.id === 'guide-listener')).toBe(false);
+
+    // 适配器通过 SteerBoundaryNotifying 发出干净边界通知后，新输出前立刻插入 steer 气泡
+    boundaryCb?.();
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '第二段新回复', messageId: 'msg-1' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    const msgs = sm.getMessages('s1');
+    expect(msgs.filter((m) => m.id === 'guide-listener')).toHaveLength(1);
+    expect(messageKinds(msgs)).toEqual(['text', 'user', 'text', 'turn_end']);
+    expect(msgs[0]).toMatchObject({ kind: 'text', text: '第一句前半第一句后半' });
+    expect(msgs[1]).toMatchObject({ kind: 'user', id: 'guide-listener', text: '切段引导' });
+    expect(msgs[2]).toMatchObject({ kind: 'text', text: '第二段新回复' });
+  });
+
+  it('同回合存在后台 in_progress 子代理卡（background:true）时，steer 仍在下一段新输出前即时回显并清掉队列引导态', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'omp', adapter);
+    attachTarget(sm);
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 25 });
+    for (const index of [0, 1, 2]) {
+      fire(sm, 's1', {
+        type: 'tool.upsert',
+        turnId: 25,
+        toolCallId: `subagent-card:call_370c56a9400d47bba0252847:${index}`,
+        toolKind: 'task',
+        toolName: 'task',
+        status: 'in_progress',
+        content: { background: true, progress: { line: 'Running…' } },
+      });
+    }
+
+    sm.outboxEnqueue({
+      sessionId: 's1',
+      id: 'steer-bg-1',
+      text: '授权你点击登录，你全权推进',
+    });
+    const steerRes = await sm.outboxSteer('s1', 'steer-bg-1');
+    expect(steerRes.outcome).toBe('steered');
+    expect(sm.outboxList('s1')).toMatchObject([{ id: 'steer-bg-1', steering: true, steerAcked: true }]);
+    expect(sm.getMessages('s1').some((m) => m.id === 'steer-bg-1')).toBe(false);
+
+    // 既有后台卡的增量更新不是新输出，不得提前触发回显
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 25,
+      toolCallId: 'subagent-card:call_370c56a9400d47bba0252847:0',
+      status: 'in_progress',
+      content: { background: true, progress: { line: 'Step 2…' } },
+    });
+    expect(sm.getMessages('s1').some((m) => m.id === 'steer-bg-1')).toBe(false);
+
+    // 主流收到针对 steer 的新输出时，必须在 turn_end 前立即回显 user.echo 并清出队列
+    fire(sm, 's1', { type: 'text.delta', turnId: 25, text: '已点击登录，继续推进', messageId: 'msg-after-steer' });
+
+    const beforeTurnEnd = sm.getMessages('s1');
+    expect(messageKinds(beforeTurnEnd)).toEqual(['tool_call', 'tool_call', 'tool_call', 'user', 'text']);
+    expect(beforeTurnEnd[3]).toMatchObject({ id: 'steer-bg-1', turnId: 25, text: '授权你点击登录，你全权推进' });
+    expect(beforeTurnEnd[4]).toMatchObject({ kind: 'text', text: '已点击登录，继续推进' });
+    expect(sm.outboxList('s1')).toEqual([]);
+
+    fire(sm, 's1', { type: 'turn.ended', turnId: 25, stopReason: 'end_turn', backgroundPending: true });
+    const afterTurnEnd = sm.getMessages('s1');
+    expect(afterTurnEnd.filter((m) => m.id === 'steer-bg-1')).toHaveLength(1);
+    expect(messageKinds(afterTurnEnd)).toEqual(['tool_call', 'tool_call', 'tool_call', 'user', 'text', 'turn_end']);
+  });
+
+  it('后台卡/兜底已结算卡与前台阻塞工具并存时：只等前台工具终态，不因后台卡无限扣留', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'kimi', adapter);
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg-subagent',
+      toolKind: 'task',
+      status: 'in_progress',
+      content: { background: true },
+    });
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg-fallback',
+      toolKind: 'other',
+      status: 'in_progress',
+      content: { bgFallbackSettled: true },
+    });
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'fg-wait',
+      toolKind: 'other',
+      status: 'in_progress',
+      content: { bgWait: true },
+    });
+
+    await expect(sm.steer('s1', '前台完成后切入', undefined, 'guide-mixed')).resolves.toBe(true);
+    // 前台工具仍未终态时，哪怕同行又新开了第二个前台工具，也不得打穿工具组中间
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'fg-2',
+      toolKind: 'execute',
+      status: 'in_progress',
+    });
+    expect(sm.getMessages('s1').some((m) => m.id === 'guide-mixed')).toBe(false);
+
+    // 前台工具全部完成后，尽管两张后台/兜底卡仍为 in_progress，下段新输出前立刻回显
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 'fg-wait', status: 'completed' });
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 'fg-2', status: 'completed' });
+    fire(sm, 's1', { type: 'thinking.delta', turnId: 1, text: '继续执行', messageId: 'm-next' });
+
+    const msgs = sm.getMessages('s1');
+    expect(messageKinds(msgs)).toEqual(['tool_call', 'tool_call', 'tool_call', 'tool_call', 'user', 'thinking']);
+    expect(msgs[4]).toMatchObject({ id: 'guide-mixed', turnId: 1, text: '前台完成后切入' });
   });
 });
 

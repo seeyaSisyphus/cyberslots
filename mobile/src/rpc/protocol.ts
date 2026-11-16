@@ -804,7 +804,7 @@ export interface SessionRuntimeView {
     phase: 'waiting' | 'running' | 'exhausted';
     message?: string;
     nextAt?: number;
-  };
+  } | null;
   /** 本会话子代理模型（会话级覆盖 ⊕ 全局角色表，inherit 已折叠为 model 缺省）。 */
   subagents?: {
     rows: Array<{ slug: string; displayName: string; icon?: string; description?: string; model?: string }>;

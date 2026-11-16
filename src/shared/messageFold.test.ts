@@ -547,11 +547,9 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     out = fold(
       out,
       {
-        type: 'error',
+        type: 'system.notice',
         turnId: 1,
-        message: '上游排队超时，本轮未执行；正在自动重试',
-        source: 'provider',
-        code: 'qoder-upstream-queue',
+        text: '上游排队超时，本轮未执行；正在自动重试',
       },
       ctx,
     );

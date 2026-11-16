@@ -19,7 +19,6 @@ import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatSto
 import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
 import { loadPiCatalogAction } from './piCatalogLoader';
-import { loadQoderCatalogAction } from './qoderCatalogLoader';
 import {
   bindOutboxSnapshotListener,
   flushOutboxPersist,
@@ -69,7 +68,6 @@ export type ChatCatalogInitActions = Pick<
   | 'loadDshCatalog'
   | 'loadPiCatalog'
   | 'loadAntigravityCatalog'
-  | 'loadQoderCatalog'
   | 'refreshEngineConfigsTracked'
   | 'refreshEngineConfigs'
   | 'maybeRefreshEngineConfigs'
@@ -180,21 +178,15 @@ export function createChatCatalogInitActions(
       });
     },
 
-    async loadAntigravityCatalog(force) {
+    async loadAntigravityCatalog(force, slot) {
       return loadAntigravityCatalogAction({
         get: () => get(),
         set: (patch) => set(patch),
         force,
+        slot,
       });
     },
 
-    async loadQoderCatalog(force) {
-      return loadQoderCatalogAction({
-        get: () => get(),
-        set: (patch) => set(patch),
-        force,
-      });
-    },
 
     /** 配置文件是磁盘上的活物（主进程带短 TTL 缓存现读）— 这里是渲染层唯一的重读入口。 */
     async refreshEngineConfigsTracked(force) {

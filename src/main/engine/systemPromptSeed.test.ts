@@ -48,8 +48,8 @@ describe('buildInitialContextSeed（无注入面引擎系统提示词降级）',
 });
 
 describe('CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 集合', () => {
-  it('仅 kimi / opencode / dsh / qoder（真注入面引擎不在）', () => {
-    expect([...CONTEXT_SEED_SYSTEM_PROMPT_ENGINES].sort()).toEqual(['dsh', 'kimi', 'opencode', 'qoder']);
+  it('仅 kimi / opencode / dsh（真注入面引擎不在）', () => {
+    expect([...CONTEXT_SEED_SYSTEM_PROMPT_ENGINES].sort()).toEqual(['dsh', 'kimi', 'opencode']);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('claude')).toBe(false);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('omp')).toBe(false);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('codex')).toBe(false);

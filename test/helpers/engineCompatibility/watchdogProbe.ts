@@ -19,10 +19,7 @@ import { OmpAdapter } from '../../../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../../../src/main/engine/opencode/OpencodeAdapter';
 import { OpencodeEventHub } from '../../../src/main/engine/opencode/OpencodeEventHub';
 import { PiAdapter, type PiAdapterOptions } from '../../../src/main/engine/pi/PiAdapter';
-import { QoderAdapter, type QoderAdapterOptions } from '../../../src/main/engine/qoder/QoderAdapter';
 import { FakePiChannel } from '../../../src/main/engine/pi/fixtures/fakeChannel';
-import { FakeQoderChannel } from '../../../src/main/engine/qoder/fixtures/fakeChannel';
-import type { JsonRpcMessage } from '../../../src/main/engine/qoder/qoderProtocol';
 import type { PiFrame } from '../../../src/main/engine/pi/piProtocol';
 import type { OmpFrame } from '../../../src/main/engine/omp/rpcTransport';
 import {
@@ -277,148 +274,7 @@ export async function createPiWatchdogPipeline(options: {
   };
 }
 
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-}
 
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-/** 真实 ACP 通道 dispose 会拒绝所有待回执；fake 默认只置 disposed，需补同语义，
- *  否则强杀后的 `session/prompt` 永远悬空（公开 prompt 无法兑现）。 */
-class DisposeRejectsQoderChannel extends FakeQoderChannel {
-  onDispose: (() => void) | undefined;
-
-  override async dispose(): Promise<void> {
-    this.onDispose?.();
-    await super.dispose();
-  }
-}
-
-export interface QoderWatchdogPipeline extends WatchdogPipeline {
-  readonly channel: FakeQoderChannel;
-  prompt(text: string): Promise<void>;
-  promptPending(): boolean;
-  pushUpdate(update: Record<string, unknown>): void;
-  pushPermissionRequest(id: number | string, params: Record<string, unknown>): void;
-  completeTurn(stopReason?: string): void;
-  answerPermission(id: string, optionId?: string): void;
-}
-
-const QODER_TEST_MODELS = {
-  currentModelId: 'qwen3-coder',
-  availableModels: [{ modelId: 'qwen3-coder', name: 'Qwen3 Coder' }],
-};
-const QODER_TEST_MODES = {
-  currentModeId: 'default',
-  availableModes: [
-    { id: 'default', name: 'Default' },
-    { id: 'auto', name: 'Auto' },
-    { id: 'bypass_permissions', name: 'Bypass' },
-    { id: 'plan', name: 'Plan' },
-  ],
-};
-
-export async function createQoderWatchdogPipeline(options: { cwd: string }): Promise<QoderWatchdogPipeline> {
-  const source = createEngineEventSource();
-  const sessionId = 'qoder-watchdog';
-  let channel: FakeQoderChannel | undefined;
-  let pendingPrompt: Deferred<unknown> | undefined;
-  const adapterOptions: QoderAdapterOptions = {
-    cwd: options.cwd,
-    permissionMode: 'default',
-    turnTimeoutMin: PROBE_TURN_TIMEOUT_MIN,
-    probeVersion: () => '1.1.82',
-    resolveSpawn: (args) => ({ command: 'qodercli', args, label: 'qodercli', installType: 'native' }),
-    createChannel: (transport) =>
-      {
-        const created = new DisposeRejectsQoderChannel({
-          onMessage: (message: JsonRpcMessage) => transport.onMessage(message),
-          onExit: (info) => transport.onExit(info),
-          respond: (method) => {
-            switch (method) {
-              case 'initialize':
-                return { protocolVersion: 1, agentInfo: { name: 'qoder-cli', version: '1.1.82' } };
-              case 'session/new':
-                return { sessionId, models: QODER_TEST_MODELS, modes: QODER_TEST_MODES };
-              case 'session/prompt': {
-                const pending = deferred<unknown>();
-                pendingPrompt = pending;
-                return pending.promise;
-              }
-              default:
-                return {};
-            }
-          },
-        });
-        created.onDispose = () => {
-          pendingPrompt?.reject(new Error('qoder channel disposed'));
-          pendingPrompt = undefined;
-        };
-        channel = created;
-        return created;
-      },
-  };
-  const adapter = new QoderAdapter(adapterOptions, source.emit);
-  const driver = new EngineTestDriver({
-    adapter,
-    engine: 'qoder',
-    sessionId,
-    cwd: options.cwd,
-    eventSource: source,
-    modelId: 'qwen3-coder',
-  });
-  await driver.start();
-  return {
-    driver,
-    get channel() {
-      if (!channel) throw new Error('qoder watchdog: channel not created yet');
-      return channel;
-    },
-    prompt: (text) => driver.prompt(text),
-    promptPending: () => pendingPrompt !== undefined,
-    pushUpdate(update) {
-      if (!channel) throw new Error('qoder watchdog: channel not created yet');
-      channel.push({
-        jsonrpc: '2.0',
-        method: 'session/update',
-        params: { sessionId, update },
-      });
-    },
-    pushPermissionRequest(id, params) {
-      if (!channel) throw new Error('qoder watchdog: channel not created yet');
-      channel.push({
-        jsonrpc: '2.0',
-        id,
-        method: 'session/request_permission',
-        params: { sessionId, ...params },
-      });
-    },
-    completeTurn(stopReason = 'end_turn') {
-      const pending = pendingPrompt;
-      if (!pending) throw new Error('qoder watchdog: no in-flight session/prompt');
-      pendingPrompt = undefined;
-      pending.resolve({
-        stopReason,
-        usage: { inputTokens: 12, outputTokens: 5, cachedReadTokens: 0, totalTokens: 17 },
-      });
-    },
-    answerPermission: (id, optionId) => driver.answerPermission(id, optionId),
-    async dispose() {
-      await driver.dispose();
-      await driver.settleChanges().catch(() => undefined);
-    },
-  };
-}
 
 export interface OpencodeWatchdogPipeline extends WatchdogPipeline {
   readonly http: FakeOpencodeHttp;

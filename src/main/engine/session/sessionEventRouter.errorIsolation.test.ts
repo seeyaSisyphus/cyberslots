@@ -227,4 +227,26 @@ describe('SessionEventRouter error isolation', () => {
     expect(sentPayloads[0]).toHaveLength(1);
     expect(sentPayloads[0]![0]!.sessionId).toBe('s1');
   });
+
+  it('nextRuntimePatch 抛错时标 resync: true、清空陈旧 runtimeFold 并省略 ops/runtimePatch', () => {
+    const fold = vi.fn<EventRouterHost['messageStore']['fold']>(() => [{ op: 'appendText', id: 'm1', text: 'x' }]);
+    const { router, sentPayloads } = makeRouterHarness({ fold });
+
+    const badRuntimeEv: Parameters<SessionEventRouter['forward']>[1] = JSON.parse(
+      '{"type":"background.tasks","snapshot":null}',
+    );
+    expect(() => router.forward('s1', badRuntimeEv)).not.toThrow();
+    router.forward('s2', { type: 'usage.update', used: 100, size: 2000 });
+    router.flushBatchNow();
+
+    expect(sentPayloads).toHaveLength(1);
+    const batch = sentPayloads[0]!;
+    expect(batch).toHaveLength(2);
+    expect(batch[0]!.sessionId).toBe('s1');
+    expect(batch[0]!.resync).toBe(true);
+    expect(batch[0]!.ops).toBeUndefined();
+    expect(batch[0]!.runtimePatch).toBeUndefined();
+    expect(batch[1]!.sessionId).toBe('s2');
+    expect(batch[1]!.runtimePatch?.usage).toEqual({ used: 100, size: 2000 });
+  });
 });

@@ -33,7 +33,6 @@ import type {
   OmpQuota,
   PermissionMode,
   PiConfigModelView,
-  QoderCatalogModelView,
   PricingSourceEntry,
   PromptDeliveryResult,
   PromptOrigin,
@@ -103,6 +102,8 @@ export const IPC = {
   sessionSetEffort: 'session:set-effort',
   sessionSetMode: 'session:set-mode',
   sessionSetPlanMode: 'session:set-plan-mode',
+  /** 手动将单条 Antigravity 对话切换到指定账号槽位（不影响全局默认账号）。 */
+  sessionSwitchAntigravityAccount: 'session:switch-antigravity-account',
   sessionAnswerPermission: 'session:answer-permission',
   sessionClose: 'session:close',
   sessionRename: 'session:rename',
@@ -252,7 +253,6 @@ export const IPC = {
   antigravityWarmupStatus: 'antigravity:warmup-status',
   antigravityWarmupRun: 'antigravity:warmup-run',
   antigravityWarmupUpdated: 'antigravity:warmup-updated',
-  qoderCatalogGet: 'qoder:catalog-get',
   ompQuota: 'omp:quota',
   themeSync: 'window:theme-sync',
   badgeSet: 'window:badge-set',
@@ -1706,17 +1706,6 @@ export interface PiCatalogSnapshot {
   revision?: number;
 }
 
-/** `qoderCatalogGet` IPC 返回体：无活会话时由主进程一次性 ACP 探针拉取的目录。
- *  `models` 为空时 `error` 说明原因（未登录/未安装/探针超时），调用方如实展示。 */
-export interface QoderCatalogSnapshot {
-  models: QoderCatalogModelView[];
-  error?: string;
-  /** 本次结果所属 CLI（identity 解析失败时缺省 = 无身份，调用方不得回落到旧 authority）。 */
-  cliIdentity?: string;
-  /** 目录缓存 revision（与配置快照对账）。 */
-  revision?: number;
-}
-
 export interface AntigravityCatalogSnapshot {
   models: AntigravityCatalogModelView[];
   error?: string;
@@ -1757,6 +1746,8 @@ export interface CyberSlotsApi {
   sessionSetMode(sessionId: string, mode: PermissionMode): Promise<PermissionMode>;
   /** 计划模式独立开关；返回生效值（与权限档解耦，退 plan 不动权限）。 */
   sessionSetPlanMode(sessionId: string, active: boolean): Promise<boolean>;
+  /** 手动将单条 Antigravity 会话切换到指定账号槽位（不改全局默认槽、不中断其余并发会话）。 */
+  sessionSwitchAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId): Promise<SessionMeta>;
   sessionAnswerPermission(req: AnswerPermissionRequest): Promise<void>;
   sessionClose(sessionId: string): Promise<void>;
   sessionRename(sessionId: string, title: string): Promise<void>;
@@ -2015,8 +2006,6 @@ export interface CyberSlotsApi {
   antigravityWarmupStatus(): Promise<AntigravityWarmupStatus>;
   antigravityWarmupRun(slots?: AntigravityAccountSlotId[]): Promise<AntigravityWarmupStatus>;
   onAntigravityWarmupUpdated(listener: (status: AntigravityWarmupStatus) => void): () => void;
-  /** Qoder ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
-  qoderCatalogGet(force?: boolean): Promise<QoderCatalogSnapshot>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */
   onDshCatalogUpdated(listener: (catalog: DshCatalog) => void): () => void;
   /** omp 当前 session 账号的 Claude 系列余量（_omp/usage ext method；force 跳缓存）。 */

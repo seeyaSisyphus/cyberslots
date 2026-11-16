@@ -116,7 +116,6 @@ const ENGINE_ADAPTERS = Object.freeze({
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',
-  qoder: 'src/main/engine/qoder/QoderAdapter.ts',
   antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
 });
 

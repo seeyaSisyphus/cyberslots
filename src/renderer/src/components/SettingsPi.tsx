@@ -180,7 +180,6 @@ export function useEngineCatalogReload(engine: EngineId): (force: boolean) => Pr
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
   const loadAntigravityCatalog = useChatStore((s) => s.loadAntigravityCatalog);
-  const loadQoderCatalog = useChatStore((s) => s.loadQoderCatalog);
   return useCallback(
     (force: boolean): Promise<void> => {
       if (!force) return Promise.resolve();
@@ -190,12 +189,11 @@ export function useEngineCatalogReload(engine: EngineId): (force: boolean) => Pr
         'dsh-catalog': loadDshCatalog,
         'pi-probe': (force) => loadPiCatalog(force).then(() => undefined),
         'antigravity-probe': (force) => loadAntigravityCatalog(force).then(() => undefined),
-        'qoder-probe': (force) => loadQoderCatalog(force).then(() => undefined),
       };
       const source = engineManifest(engine)?.modelCatalogSource;
       return (source ? loaders[source]?.(true) : undefined) ?? Promise.resolve();
     },
-    [engine, loadOmpCatalog, loadOpencodeCatalog, loadDshCatalog, loadPiCatalog, loadAntigravityCatalog, loadQoderCatalog],
+    [engine, loadOmpCatalog, loadOpencodeCatalog, loadDshCatalog, loadPiCatalog, loadAntigravityCatalog],
   );
 }
 

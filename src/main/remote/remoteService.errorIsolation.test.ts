@@ -114,4 +114,63 @@ describe('RemoteService.ingestEngineEvents error isolation', () => {
     expect(marked).toContain('s1');
     expect(pushed).toContainEqual({ method: 'session.invalidate', params: { sessionId: 's1' } });
   });
+
+  it('envelope.resync === true 时不继续推 session.stream 或折叠残缺 runtime，且失败事件不预烧 sequence 游标', () => {
+    const { svc, pushed } = makeService([metaOf('s1')]);
+
+    svc.ingestEngineEvents([
+      {
+        sessionId: 's1',
+        ts: Date.now(),
+        lane: 'session',
+        producerEpoch: 1,
+        seq: 1,
+        resync: true,
+        event: { type: 'text.delta', turnId: 1, text: 'half-baked-delta' },
+      },
+    ]);
+    expect(pushed.some((p) => p.method === 'session.stream')).toBe(false);
+    expect(pushed).toContainEqual({ method: 'session.invalidate', params: { sessionId: 's1' } });
+
+    const badSeq2 = {
+      sessionId: 's1',
+      ts: Date.now(),
+      lane: 'session',
+      producerEpoch: 1,
+      seq: 2,
+      event: { type: 'background.tasks', snapshot: null },
+    } as unknown as EngineEventEnvelope;
+    svc.ingestEngineEvents([badSeq2]);
+
+    // 同一 seq=2 重放正常信封时不得被先前失败的抛错当作 stale 吞掉
+    svc.ingestEngineEvents([
+      {
+        sessionId: 's1',
+        ts: Date.now(),
+        lane: 'session',
+        producerEpoch: 1,
+        seq: 2,
+        event: { type: 'usage.update', used: 512, size: 4000 },
+      },
+    ]);
+    const usagePush = pushed.find((p) => p.method === 'session.runtime');
+    expect(usagePush).toBeDefined();
+    expect((usagePush!.params as { runtime: { usage?: { used: number; size: number } } }).runtime.usage).toEqual({
+      used: 512,
+      size: 4000,
+    });
+  });
+
+  it('dropSession 发送的 partial retry 清账帧经 JSON 往返后仍保留显式 retry: null', () => {
+    const { svc, pushed } = makeService([metaOf('s1')]);
+    svc.dropSession('s1');
+    const runtimePush = pushed.find((p) => p.method === 'session.runtime');
+    expect(runtimePush).toBeDefined();
+    const wire = JSON.parse(JSON.stringify(runtimePush!.params)) as {
+      partial?: boolean;
+      runtime?: Record<string, unknown>;
+    };
+    expect(wire.partial).toBe(true);
+    expect(wire.runtime).toEqual({ retry: null });
+  });
 });

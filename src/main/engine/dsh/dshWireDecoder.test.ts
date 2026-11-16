@@ -100,6 +100,18 @@ describe('dshWireDecoder unit behavior', () => {
     expect(validateCanonicalFrame(frame).ok).toBe(true);
   });
 
+  it('preserves toolResult text beyond 20,000 chars without cutting surrogate-pair emoji', () => {
+    const longText = `${'a'.repeat(19_999)}🧪${'b'.repeat(250)}`;
+    const frame = decodeDshToolResultFrame({
+      turnId: 1,
+      toolCallId: 'call-long-res',
+      isError: false,
+      text: longText,
+    });
+    expect(frame.content?.text).toBe(longText);
+    expect(frame.content?.text?.length).toBe(longText.length);
+  });
+
   it('decodes subagent open/hydrate frames with explicit patch mode and decodeDshToolCardFrame infers snapshot on terminal statuses', () => {
     const open = decodeDshSubagentOpenFrame({
       turnId: 1,

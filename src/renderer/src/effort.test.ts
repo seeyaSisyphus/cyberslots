@@ -232,12 +232,4 @@ describe('resolveEffectiveEffort — ACP 引擎档位', () => {
     expect(resolveEffectiveEffort(ompCtx({ engine: 'antigravity', activeModel: 'unknown', antigravityModels: [] }))).toBeUndefined();
   });
 
-  it('Qoder 读取自己的目录，不落 Antigravity 或 codex 值域', () => {
-    const r = resolveEffectiveEffort(ompCtx({
-      engine: 'qoder', activeModel: 'q-model',
-      qoderModels: [{ slug: 'q-model', efforts: ['minimal', 'medium'], defaultEffort: 'medium' }],
-      antigravityModels: [{ slug: 'q-model', efforts: ['low', 'high'], defaultEffort: 'high' }],
-    }));
-    expect(r).toMatchObject({ value: 'medium', options: ['minimal', 'medium'], explicit: true });
-  });
 });

@@ -7,7 +7,6 @@ import type {
   OmpConfigSnapshot,
   OpencodeConfigSnapshot,
   PiConfigSnapshot,
-  QoderConfigSnapshot,
 } from './types';
 
 export interface EngineConfigsSnapshot {
@@ -19,5 +18,4 @@ export interface EngineConfigsSnapshot {
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
   pi: PiConfigSnapshot;
-  qoder: QoderConfigSnapshot;
 }

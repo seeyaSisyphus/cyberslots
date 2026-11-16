@@ -596,4 +596,26 @@
 
 行为口诀：**「解析走纯函数解码器，流向走标准规范内核；协同器各司其职，未投递异常必撤库；改单引擎跑单引擎，动共享核全量回放」**。
 
+## 退役引擎历史会话只读保护与 DSH 工具结果全文保真（2026-11-16，前者功能设计遗漏补齐（契约 581）、后者纯代码 bug）
+
+**① 退役引擎历史会话只读保护（功能设计遗漏补齐）**
+
+- **背景与痛点**：引擎下线（`EngineId` 收窄、注册表与插件目录物理删除）只规划了「新代码不再产出该引擎」，**未规划存量 `sessions.json` 里旧 `engineId` 的去向**。实测后果分三档：`warmUp` 照常拉起 → `buildAdapter` 抛 `Unknown engine`；`agyRecovery` 的 `enabled(meta)` 与 `SessionManager` 内 16 处 `ENGINE_REGISTRY[engine].*` 直索引在旧值上抛 `Cannot read properties of undefined`；用户只看到一条无从理解的内部报错，历史会话读得进、一操作就炸。
+- **实现**：
+  - `SessionRuntimeLifecycle.warmUp` 对 `!isKnownEngineId(meta.engine)` 静默跳过 —— 历史正文照常可读，不触发 spawn、不产生错误卡。
+  - `SessionRuntimeLifecycle.startRuntime` 与 `SessionPromptCoordinator.promptInner`（落库前）给出明确的「引擎已退役或不可用，历史记录保持只读；可切引擎或分支后继续」本地化报错。
+  - `SessionManager` 内全部 `ENGINE_REGISTRY[engine].*` 访问改可选链 + 布尔兜底（`?.x === true` / `?.x?.(...)`），旧 `engineId` 不再抛空指针；`attachHostConfigProviders` 仍遍历现役注册表。
+  - `cron`（未知引擎回退 + 立即落盘）、`race`（角色默认引擎回退）、`usage`（历史只读 `LedgerEngineId`）三条既有兜底保持不变。
+- **关键文件**：`src/main/engine/session/sessionRuntimeLifecycle.ts`、`src/main/engine/session/sessionPromptCoordinator.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/SessionManager.legacyNotes.test.ts`、`docs/agents/session.md`（契约 581）。
+- **验证**：`SessionManager.legacyNotes.test.ts` 新增用例（含旧 `engineId` 的 `sessions.json` 可恢复、历史消息可读、`warmUp` 静默跳过、`prompt` 抛只读报错）。
+
+**② DSH 工具结果 20K 静默截断移除（纯代码 bug）**
+
+- **根因**：`dshWireDecoder.decodeDshToolResultFrame` 里 `text: input.text ? input.text.slice(0, 20_000) : undefined` 是硬编码截断，且被实时适配器 `DshAdapter` 直接调用 —— 超过 20,000 字符的工具输出被无提示丢弃（无 `ProtocolIssue`、无截断标记、无全文取回通道），并按 UTF-16 码元切分有劈断代理对的风险。与契约 225「数据层去截断」直接冲突。
+- **实现**：移除该 `slice`，保留全文；补两条保真用例覆盖 >20,000 字符且边界含 emoji 的两条路径（纯解码器、实时适配器 `tool/result`）。
+- **关键文件**：`src/main/engine/dsh/dshWireDecoder.ts`、`src/main/engine/dsh/dshWireDecoder.test.ts`、`src/main/engine/dsh/DshAdapter.toolResult.test.ts`。
+- **验证**：`npx vitest run src/main/engine/dsh/dshWireDecoder.test.ts src/main/engine/dsh/DshAdapter.toolResult.test.ts test/snapshot/dsh.replay.test.ts` 全绿。
+
+**行为口诀**：**「退役引擎只读不崩，历史正文照常开；工具结果全文保真，数据层不许动刀」**。
+
 > [← 返回总览](../index.md)

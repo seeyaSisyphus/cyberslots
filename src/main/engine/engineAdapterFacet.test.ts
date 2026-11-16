@@ -122,9 +122,8 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
     expect(caps, '能力面必须保留 adapter 成员名映射').toMatch(/FACE_ADAPTER_MEMBER|adapterMember/);
   });
 
-  it('★ 9 个内置适配器显式声明 EngineAdapter + 各自实现的 facet（编译期强制契约，Claude 不得再强转 undefined as unknown）', () => {
+  it('★ 8 个内置适配器显式声明 EngineAdapter + 各自实现的 facet（编译期强制契约，Claude 不得再强转 undefined as unknown）', () => {
     const adapters: Array<{ file: string; cls: string; expectedFacets: string[] }> = [
-      { file: 'src/main/engine/qoder/QoderAdapter.ts', cls: 'QoderAdapter', expectedFacets: ['Forkable', 'CommandCatalogAware', 'ContextWindowAware'] },
       { file: 'src/main/engine/antigravity/AntigravityAdapter.ts', cls: 'AntigravityAdapter', expectedFacets: ['CommandCatalogAware', 'ContextWindowAware'] },
       { file: 'src/main/engine/claude/ClaudeAdapter.ts', cls: 'ClaudeAdapter', expectedFacets: ['SubagentConfigurable', 'Compactable', 'Steerable', 'SteerCancellable', 'Partial<Goalable>', 'TelemetryReadable', 'ContextWindowAware'] },
       { file: 'src/main/engine/codex/CodexAdapter.ts', cls: 'CodexAdapter', expectedFacets: ['SubagentConfigurable', 'ForkSourceable', 'Compactable', 'SkillPromptable', 'Steerable', 'DocumentCapable', 'Goalable', 'TelemetryReadable'] },

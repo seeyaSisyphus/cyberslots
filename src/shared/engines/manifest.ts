@@ -61,7 +61,6 @@ export type EngineModelCatalogSource =
   | 'dsh-catalog'
   | 'pi-probe'
   | 'antigravity-probe'
-  | 'qoder-probe'
   | 'claude-aliases';
 
 export interface EngineManifest<Id extends EngineId = EngineId> {
@@ -95,13 +94,12 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly effortStrategy: EffortSelectionStrategy;
   readonly effortControl: EffortControlVariant;
   readonly defaultEfforts: readonly string[];
-  readonly acpEffortCatalog?: 'antigravity' | 'qoder';
+  readonly acpEffortCatalog?: 'antigravity';
   readonly usesOmpCatalog?: boolean;
   readonly usesOpencodeCatalog?: boolean;
   readonly usesDshCatalog?: boolean;
   readonly usesPiProbeCatalog?: boolean;
   readonly usesAntigravityProbeCatalog?: boolean;
-  readonly usesQoderProbeCatalog?: boolean;
   readonly usesCatalogProvider?: boolean;
   readonly sharesOmpRuntimeCatalog?: boolean;
   readonly usesClaudeModelLabels?: boolean;

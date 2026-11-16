@@ -78,24 +78,10 @@
     },
     {
       "engine": "dsh",
-      "version": "0.1.7-rc.2",
-      "scenarios": [
-        "assistant-stream-text",
-        "snapshot-projections",
-        "tool-result-v4"
-      ],
-      "evidenceSha256": "59936d88e1e2b0ccc4d63cb9e71cd3dba804a0583ec20ed669928f66df0afa57",
-      "recordedAt": null,
-      "engineVersionSource": "legacy-unknown",
-      "sanitizerPolicy": "legacy-unknown-v0",
-      "anomalies": [],
-      "evidenceStatus": "live"
-    },
-    {
-      "engine": "dsh",
       "version": "0.2.2-rc.1",
       "scenarios": [
         "approval",
+        "assistant-stream-text",
         "background",
         "basic-turn",
         "cancel",
@@ -107,13 +93,15 @@
         "resume",
         "shell",
         "shell-error",
+        "snapshot-projections",
         "steer",
-        "subagent"
+        "subagent",
+        "tool-result-v4"
       ],
-      "evidenceSha256": "ec9b7c7656cc9f048a2645d086f14a0dafc1d8d1be5dab8a40b447e0bee44469",
+      "evidenceSha256": "26e6a44dce55655c19d152504d2989193596428535dee05dc1f7c202d7572c84",
       "recordedAt": null,
       "engineVersionSource": "probe",
-      "sanitizerPolicy": "legacy-unknown-v0",
+      "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [],
       "evidenceStatus": "live"
     },
@@ -184,9 +172,10 @@
         "resume",
         "shell",
         "steer",
-        "subagent"
+        "subagent",
+        "todowrite"
       ],
-      "evidenceSha256": "bfbbbc6429b605547da97387332d4967cd2151b05d0ce507830175d1502a10d3",
+      "evidenceSha256": "7b72e2e5e1cb1cef25d2d859d8624b637e9d998fd0d2b70bf04bcc3ff6276f42",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
@@ -205,25 +194,6 @@
         "steer"
       ],
       "evidenceSha256": "772b0dd7515ec51ea8e0dedef0dc193c70c77fb73fef36409aa82bcf123ae28e",
-      "recordedAt": null,
-      "engineVersionSource": "probe",
-      "sanitizerPolicy": "legacy-unknown-v0",
-      "anomalies": [],
-      "evidenceStatus": "live"
-    },
-    {
-      "engine": "qoder",
-      "version": "1.1.86",
-      "scenarios": [
-        "approval",
-        "basic-turn",
-        "cancel",
-        "edit",
-        "resume",
-        "shell",
-        "subagent"
-      ],
-      "evidenceSha256": "a3231f72e7dc460a0e584ff74d0bf8665e7c3cf7e53acb61759031492683de5c",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",

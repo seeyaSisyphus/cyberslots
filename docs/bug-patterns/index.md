@@ -57,6 +57,9 @@
 | BP-BROWSER-005 | 不可信块内页面文本只按字段净化，`</browser-recording>` 可提前闭合块 | 1 | browser | 页面可控文本统一过 `safeText()` 剥 `<`，新增字段必须走同一出口并补注入回归 | ✅ 单测锚点 | 2026-11-10 |
 | BP-UI-013 | 终端自适应尺寸忽略父容器内边距与滚动条，最右列文字被滚动条遮挡 | 1 | ui | calculateTerminalDimensions 扣除宿主 padding 与 TERMINAL_SCROLLBAR_GUTTER (14px) | ✅ 契约 547 + 单测锚点 | 2026-11-11 |
 | BP-UI-014 | CSS Grid 折叠容器默认 min-width:auto，长单行标题撑破窄侧栏致 loading 与操作外溢 | 1 | ui | .group-collapse 与 inner 显式 min-width:0，nav 补 overflow-x-hidden | ✅ 契约 548 + 单测锚点 | 2026-11-11 |
+| BP-ENG-018 | 解码器硬编码 20K 静默截断工具结果正文，超长输出无提示丢失且可劈断代理对 | 1 | engine | 数据层禁截断（契约 225）：删硬编码 slice，实时与回放双路径补全文保真用例 | ✅ 单测锚点 | 2026-11-16 |
+| BP-REMOTE-002 | partial 清账帧用 `undefined` 表达清零，JSON 序列化丢键致手机端旧值永不消失 | 1 | remote | 清零一律用 JSON 安全值（`null` + 消费端归一化删除），单测必须做 `JSON.parse(JSON.stringify())` 往返 | ✅ 单测锚点 | 2026-11-16 |
+| BP-PROC-006 | 门禁按 `git ls-files` 扫工作区，已删未提交文件报「无法读取」假红并阻断打包 | 1 | process | 叠加 `git ls-files --deleted` 剔除工作区已删项；非删除不可读仍红，补两组 selftest 反例 | ✅ selftest | 2026-11-16 |
 
 ## 归档
 

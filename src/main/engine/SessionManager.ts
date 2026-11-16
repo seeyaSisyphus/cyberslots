@@ -36,6 +36,7 @@ import type {
   TurnUsageCost,
   TurnUsageCostRequest,
   UnifiedMessage,
+  UsageInfo,
   UsageModelSegment,
   UsageStatsQuery,
   UsageStatsResult,
@@ -78,6 +79,7 @@ import type {
 import { IPC, type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
 import {
   asCompactable,
+  asSteerBoundaryNotifying,
   asTowerable,
   type FacetedEngineAdapter,
   type SteerCancelResult,
@@ -254,6 +256,22 @@ export class SessionManager {
     toolCallExists: (sessionId, toolCallId) =>
       this.getMessages(sessionId).some((m) => m.kind === 'tool_call' && m.toolCallId === toolCallId),
     hasOpenToolCards: (sessionId, turnId) => messagesHaveOpenToolCards(this.getMessages(sessionId), turnId),
+    hasStreamingTail: (sessionId, turnId, incomingType, incomingMessageId) => {
+      const last = this.getMessages(sessionId).at(-1);
+      if (!last || last.turnId !== turnId || (last.kind !== 'text' && last.kind !== 'thinking') || last.streaming !== true) {
+        return false;
+      }
+      if (
+        incomingMessageId !== undefined &&
+        last.messageId !== undefined &&
+        last.messageId !== incomingMessageId &&
+        ((incomingType === 'text.delta' && last.kind === 'text') ||
+          (incomingType === 'thinking.delta' && last.kind === 'thinking'))
+      ) {
+        return false;
+      }
+      return true;
+    },
     forward: (sessionId, event) => this.forward(sessionId, event),
     pendingConfirmableSteerIds: (sessionId) => this.steerEcho.pendingIds(sessionId),
     cancelConfirmableSteer: (sessionId, messageId) => {
@@ -536,8 +554,8 @@ export class SessionManager {
           repairCumulativeClaudeUsage,
           reconcileOmpToolPlaceholders: reconcileOmpToolPlaceholderHistory,
           reconcileToolHistory: (engine, msgs, sid) =>
-            ENGINE_REGISTRY[engine].reconcileToolHistory?.(msgs, sid) ?? msgs,
-          stripsImplausibleContextUsed: (engine) => ENGINE_REGISTRY[engine].stripsImplausibleContextUsed,
+            ENGINE_REGISTRY[engine]?.reconcileToolHistory?.(msgs, sid) ?? msgs,
+          stripsImplausibleContextUsed: (engine) => ENGINE_REGISTRY[engine]?.stripsImplausibleContextUsed === true,
         },
       ),
     // 常驻预算淘汰的忙碌保护：在跑回合 / 在途投递 / 隔离区写操作 / 后台任务账本
@@ -637,10 +655,11 @@ export class SessionManager {
   /** 共享 server 引擎「改不了」不做缓存：归属随时可能翻转（用户先改设置、之后
    *  才开 kimi 会话触发 adopt；或外部实例被停掉后自有 server 接管），缓存会留下
    *  永不消散的假「未应用」/ 漏报。判据见 subagentApplyDegradedFor。 */
+  private readonly offAgySlotInvalidated: () => void;
   private readonly agyRecovery = createAntigravitySessionRecovery({
     accountPool: createAntigravityRecoveryPoolPort({ rootDir: () => join(this.userDataDir, 'antigravity'), cliPath: () => this.settings.get().antigravityCliPath }),
     meta: (id) => this.sessions.get(id)?.meta,
-    enabled: (meta) => ENGINE_REGISTRY[meta.engine].hasNativeAccountRecovery && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
+    enabled: (meta) => ENGINE_REGISTRY[meta.engine]?.hasNativeAccountRecovery === true && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
     handover: (sessionId, slot, replayOriginal) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),
     resume: (id, text, atts, effort) => this.prompt(id, text, atts, effort, undefined, 'auto', undefined, 'dispatch', true).then(() => {}),
@@ -690,6 +709,7 @@ export class SessionManager {
       isDispatching: (sessionId) => this.isDispatching(sessionId),
       isUndoing: (sessionId) => this.isUndoing(sessionId),
       isClosing: (sessionId) => this.closingSessions.has(sessionId),
+      isAccountHandovering: (sessionId) => this.agyRecovery.isHandovering(sessionId),
       worktreeOpBlocking: (sessionId) => this.worktreeOpBlocking(sessionId),
       hasActiveTurnRetry: (sessionId) => this.turnRetryOf(sessionId) !== undefined,
       isShuttingDown: () => this.shuttingDown,
@@ -718,11 +738,11 @@ export class SessionManager {
       settings: this.settings,
       userDataDir: this.userDataDir,
       readHostSubagentTranscript: (engine, parentEngineId, agentId) =>
-        ENGINE_REGISTRY[engine].readHostSubagentTranscript?.(this.dshHost, parentEngineId, agentId) ??
+        ENGINE_REGISTRY[engine]?.readHostSubagentTranscript?.(this.dshHost, parentEngineId, agentId) ??
         Promise.resolve({ entries: [], unavailable: true }),
       readWorkflowAgentTranscript,
       derivedFamilyTimestamps: (metas) => this.derivedFamilyTimestamps(metas),
-      stripLegacyStaleCapabilities: (meta) => ENGINE_REGISTRY[meta.engine].stripLegacyStaleCapabilities?.(meta),
+      stripLegacyStaleCapabilities: (meta) => ENGINE_REGISTRY[meta.engine]?.stripLegacyStaleCapabilities?.(meta) === true,
       turnText: this.turnText,
       turnFallback: this.turnFallback,
       turnPlanDoc: this.turnPlanDoc,
@@ -906,9 +926,9 @@ export class SessionManager {
       forkEngineInflight: this.forkEngineInflight,
       compactingSessions: this.compactingSessions,
       worktree: worktreeService,
-      supportsAgentPreset: (engine) => ENGINE_REGISTRY[engine].supportsAgentPreset,
+      supportsAgentPreset: (engine) => ENGINE_REGISTRY[engine]?.supportsAgentPreset === true,
       checkTargetModelIssue: (engine, modelId) =>
-        ENGINE_REGISTRY[engine].checkTargetModelIssue?.(modelId, {
+        ENGINE_REGISTRY[engine]?.checkTargetModelIssue?.(modelId, {
           opencodeHost: this.opencodeHost,
           dshCatalog: this.dshCatalog,
         }) ?? Promise.resolve(undefined),
@@ -932,6 +952,7 @@ export class SessionManager {
       forwardPatchedMessage: (sessionId, message, afterId) =>
         this.forwardPatchedMessage(sessionId, message, afterId),
       documentPlan: (s) => this.documentPlan(s),
+      agyRecovery: this.agyRecovery,
     });
     this.promptCoordinator = new SessionPromptCoordinator({
       sessions: this.sessions,
@@ -954,7 +975,7 @@ export class SessionManager {
       documentFailureCache,
       sharesWorktree,
       mapRootToWorktree,
-      hasNativeAccountRecovery: (engine) => ENGINE_REGISTRY[engine].hasNativeAccountRecovery,
+      hasNativeAccountRecovery: (engine) => ENGINE_REGISTRY[engine]?.hasNativeAccountRecovery === true,
       seedErroredTurns: this.seedErroredTurns,
       handoverReceipts: this.handoverReceipts,
       usageSeedCache: this.usageSeedCache,
@@ -995,10 +1016,10 @@ export class SessionManager {
       trust: trustService,
       createUntrustedWorkspaceError: (engine, cwd) => new UntrustedWorkspaceError(engine, cwd),
       isMissingResumeTarget: (engine, engineSessionId) =>
-        ENGINE_REGISTRY[engine].isMissingResumeTarget?.(engineSessionId) === true,
+        ENGINE_REGISTRY[engine]?.isMissingResumeTarget?.(engineSessionId) === true,
       matchesLiveSessionRef: (engine, cwd, priorId, newId) =>
-        Boolean(ENGINE_REGISTRY[engine].matchesLiveSessionRef?.(cwd, priorId, newId)),
-      supportsModelNotFoundHeal: (engine) => ENGINE_REGISTRY[engine].supportsModelNotFoundHeal,
+        Boolean(ENGINE_REGISTRY[engine]?.matchesLiveSessionRef?.(cwd, priorId, newId)),
+      supportsModelNotFoundHeal: (engine) => ENGINE_REGISTRY[engine]?.supportsModelNotFoundHeal === true,
       refreshOmpCatalog: () => fetchOmpCatalogCached(true),
       messageStore: this.messageStore,
       turnInvariants: this.turnInvariants,
@@ -1010,6 +1031,7 @@ export class SessionManager {
       usageCheckpointLedger: this.usageCheckpointLedger,
       closingSessions: this.closingSessions,
       undoingSessions: this.undoingSessions,
+      compactingSessions: this.compactingSessions,
       adapterDisposals: this.adapterDisposals,
       turnIdBase: this.turnIdBase,
       lastUsageSnapshot: this.lastUsageSnapshot,
@@ -1028,6 +1050,8 @@ export class SessionManager {
       setShuttingDown: (value) => { this.shuttingDown = value; },
       isDispatching: (sessionId) => this.isDispatching(sessionId),
       hasPendingDispatchAbort: (sessionId) => (this.pendingDispatchAborts.get(sessionId)?.size ?? 0) > 0,
+      hasPendingWork: (sessionId, ignoreIdleAdapter, ignoreStarting) =>
+        this.hasPendingWork(sessionId, ignoreIdleAdapter, ignoreStarting),
       require: (sessionId) => this.require(sessionId),
       ensureRuntime: (s) => this.ensureRuntime(s),
       startRuntime: (s) => this.startRuntime(s),
@@ -1049,16 +1073,30 @@ export class SessionManager {
       flushBatch: () => this.flushBatch(),
       persistMetas: () => this.persistMetas(),
       persistMetasNow: () => this.persistMetasNow(),
+      notifyMetasChanged: () => this.notifyMetasChanged(),
       persistUsageRowCacheNow: () => this.persistUsageRowCacheNow(),
       clearBackgroundTimers: () => this.clearBackgroundTimers(),
-      disposeAccountPool: () => disposeAntigravityAccountPool(),
+      disposeAccountPool: () => {
+        this.offAgySlotInvalidated();
+        return disposeAntigravityAccountPool();
+      },
       setActiveAccountSlot: (slot) => this.agyRecovery.activateSlot(slot),
+      appendSystemText: (sessionId, text) => this.appendSystemText(sessionId, text),
+      cancel: (sessionId) => this.cancel(sessionId),
       close: (sessionId) => this.close(sessionId),
       getMessages: (sessionId) => this.getMessages(sessionId),
       forward: (sessionId, event) => this.forward(sessionId, event),
       onEngineEvent: (sessionId, event, adapterEpoch) => this.onEngineEvent(sessionId, event, adapterEpoch),
       adapterEpochFor: (s) => this.adapterEpochFor(s),
       resetModelFailureLimitFor: (s) => { s.modelFailureCount?.clear(); },
+      clearSessionRuntimeModels: (sessionId) => {
+        const snap = this.runtimeSnaps.get(sessionId);
+        if (!snap) return;
+        const next = { ...snap };
+        delete next.models;
+        delete next.thinking;
+        this.runtimeSnaps.set(sessionId, next);
+      },
       onRuntimeIdle: (sessionId) => this.queueCoordinator.onSessionStatus(sessionId, 'idle'),
       bumpOrderingEpoch: (sessionId) => this.turnOrdering.bumpEpoch(sessionId),
       hasPendingSteer: (sessionId) => this.turnOrdering.hasPendingSteer(sessionId),
@@ -1079,13 +1117,13 @@ export class SessionManager {
         }
       },
       restartSharedHostForSubagents: (engine) =>
-        ENGINE_REGISTRY[engine].restartSharedHostForSubagents?.(this.hostsForRegistry),
+        ENGINE_REGISTRY[engine]?.restartSharedHostForSubagents?.(this.hostsForRegistry),
       subagentApplyDegradedReason: (engine) =>
-        ENGINE_REGISTRY[engine].subagentApplyDegradedReason?.(this.settings.get(), this.hostsForRegistry),
+        ENGINE_REGISTRY[engine]?.subagentApplyDegradedReason?.(this.settings.get(), this.hostsForRegistry),
       externalEngineRunning: (engine) =>
-        ENGINE_REGISTRY[engine].externalEngineRunning?.(this.hostsForRegistry) === true,
+        ENGINE_REGISTRY[engine]?.externalEngineRunning?.(this.hostsForRegistry) === true,
       stopSharedHostSync: (engine) => {
-        ENGINE_REGISTRY[engine].stopSharedHostSync?.(this.hostsForRegistry);
+        ENGINE_REGISTRY[engine]?.stopSharedHostSync?.(this.hostsForRegistry);
       },
       resolveSubagentDefsForMeta,
       turnOpen: this.turnOpen,
@@ -1161,7 +1199,7 @@ export class SessionManager {
       createWorktreeError: (code, message) => new WorktreeError(code, message),
       mapRootToWorktree,
       sharesWorktree,
-      supportsAgentPreset: (engine) => ENGINE_REGISTRY[engine].supportsAgentPreset,
+      supportsAgentPreset: (engine) => ENGINE_REGISTRY[engine]?.supportsAgentPreset === true,
       retainTowerSessionHint,
       messageStore: this.messageStore,
       get changes() { return smRef.changes; },
@@ -1229,6 +1267,10 @@ export class SessionManager {
     });
 
     this.loadPersistedMetas();
+    this.offAgySlotInvalidated = this.agyRecovery.onSlotInvalidated((slot, reason) => {
+      void this.runtimeLifecycle.reconcileInvalidatedAntigravitySlot(slot, reason);
+    });
+    void this.runtimeLifecycle.reconcileUnavailableAntigravitySlots();
     this.loadUsageRowCache();
     this.scheduleWarmupUsageRowCache();
     this.idleAdapterSweep = setInterval(() => {
@@ -2475,6 +2517,10 @@ export class SessionManager {
     return this.subagentCoordinator.reloadSession(sessionId);
   }
 
+  async switchAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId): Promise<SessionMeta> {
+    return this.runtimeLifecycle.switchAntigravityAccountManual(sessionId, slot);
+  }
+
   /** 子代理模型会话覆盖：写 meta 并持久化，随后通知活跃 adapter（claude 会在
    *  下一条消息回合边界重启生效）。模型值 'inherit' 会压过全局具体模型。 */
   async setSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void> {
@@ -3104,6 +3150,11 @@ export class SessionManager {
     return this.usageRuntimeCoordinator.sessionUsageCost(sessionId);
   }
 
+  /** 读取单会话当前累计用量与费用快照（不含赛马归并；用于派生会话终止回收前留档）。 */
+  snapshotSessionUsage(sessionId: string): { usage: UsageInfo; costUsd?: number; resolvedModel?: string } | undefined {
+    return this.usageRuntimeCoordinator.snapshotSessionUsage(sessionId);
+  }
+
   /** 单会话自身消耗（不含赛马归并） */
   private ownUsageCost(sessionId: string): {
     cost: SessionUsageCost;
@@ -3252,7 +3303,7 @@ export class SessionManager {
       : undefined;
     const runtimeWire = this.runtimeWireRecorderFor(meta);
     const subagentDefs = this.resolveSubagentDefs(meta);
-    return buildEngineAdapterFromRegistry({
+    const adapter = await buildEngineAdapterFromRegistry({
       meta,
       settings,
       userDataDir: this.userDataDir,
@@ -3274,6 +3325,12 @@ export class SessionManager {
       runtimeWire,
       subagentDefs,
     });
+    asSteerBoundaryNotifying(adapter)?.setSteerBoundaryListener(() => {
+      if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) {
+        this.turnOrdering.noteSteerBoundary(meta.id);
+      }
+    });
+    return adapter;
   }
 
   /** 适配器局部回合号 → 会话全局回合号（同一适配器代内 base 恒定、局部号 单调递增 → 全局号单调）。 */

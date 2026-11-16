@@ -1,5 +1,5 @@
 /**
- * 运行期 wire 采集的**接线**守卫（9/9 引擎）。
+ * 运行期 wire 采集的**接线**守卫（8/8 引擎）。
  *
  * 为什么需要它：`runtimeWire/*Tap.ts` 各自的单测只能证明「包一层通道能落帧」，
  * 证明不了「SessionManager 真的把它挂到该引擎的适配器上」。后者只有两条检测路径：
@@ -52,9 +52,8 @@ const INJECTIONS: ReadonlyArray<readonly [EngineId, RegExp]> = [
   ['omp', /createRuntimeRecordingOmpTransport\(OmpTransport, runtimeWire\)/],
   // opencode：只有 SSE 事件流（与录制器同口径 ws:in）。
   ['opencode', /createOpencodeRuntimeTap\(runtimeWire\)/],
-  // pi / qoder：stdio JSON-RPC 的 createChannel 接缝。
+  // pi：stdio JSON-RPC 的 createChannel 接缝。
   ['pi', /createPiRuntimeTap\(runtimeWire\)/],
-  ['qoder', /createQoderRuntimeTap\(runtimeWire\)/],
   // antigravity：ACP 进程层的只读 tap（ondWrite/onRead 原始 NDJSON）。
   ['antigravity', /createAntigravityRuntimeTap\(runtimeWire\)/],
 ] as const;
@@ -71,9 +70,9 @@ const ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
 /** 注入形态按引擎索引（数组 → Map；完备性由 `ENGINE_IDS` 逐台核对）。 */
 const INJECTION = new Map<EngineId, RegExp>(INJECTIONS);
 
-describe('运行期 wire 采集 · 9 台引擎的接线守卫', () => {
+describe('运行期 wire 采集 · 8 台引擎的接线守卫', () => {
   it('★ 每台引擎都有显式注入点（漏一台 = 该引擎导出包里静默没有 wire）', () => {
-    expect(ENGINE_IDS.length, '引擎名单必须有意义').toBeGreaterThanOrEqual(9);
+    expect(ENGINE_IDS.length, '引擎名单必须有意义').toBeGreaterThanOrEqual(8);
     const sourceFor = (engine: EngineId) => (engine === 'dsh' ? SESSION_MANAGER : pluginSource(engine));
     const missing = ENGINE_IDS.filter((engine) => !INJECTION.get(engine)!.test(sourceFor(engine)));
     expect(missing, `以下引擎没有挂载运行期 wire tap：${missing.join(', ')}`).toEqual([]);

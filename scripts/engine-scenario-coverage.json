@@ -19,23 +19,20 @@
     "dsh",
     "antigravity",
     "opencode",
-    "pi",
-    "qoder"
+    "pi"
   ],
   "summary": {
     "covered": 80,
-    "legacy": 4,
-    "n/a": 15,
-    "extra": 29,
+    "n/a": 9,
+    "extra": 23,
     "byEngine": {
       "claude": {
         "covered": 14,
         "total": 14
       },
       "codex": {
-        "legacy": 3,
         "covered": 13,
-        "total": 16
+        "total": 13
       },
       "kimi": {
         "covered": 14,
@@ -53,77 +50,37 @@
       },
       "antigravity": {
         "covered": 12,
-        "n/a": 2,
-        "total": 14
+        "n/a": 1,
+        "total": 13
       },
       "opencode": {
-        "extra": 13,
+        "extra": 14,
         "n/a": 1,
-        "legacy": 1,
         "total": 15
       },
       "pi": {
-        "n/a": 7,
+        "n/a": 6,
         "extra": 6,
-        "total": 13
-      },
-      "qoder": {
-        "extra": 7,
-        "n/a": 4,
-        "total": 11
+        "total": 12
       }
     },
     "byDriverType": {
-      "adapter": 98,
-      "normalize-only": 6,
-      "production-composition": 9,
-      "adapterEquivalent": 107
+      "adapter": 95,
+      "normalize-only": 0,
+      "production-composition": 8,
+      "adapterEquivalent": 103
     },
     "plannedScenarios": 0,
     "notRecordableScenarios": 1,
-    "driftEngines": 1,
+    "driftEngines": 0,
     "unregisteredDrift": 0
   },
-  "versionDrift": [
-    {
-      "engine": "dsh",
-      "registered": true,
-      "versions": [
-        {
-          "engineVersion": "0.1.7-rc.2",
-          "scenarios": [
-            "assistant-stream-text",
-            "snapshot-projections",
-            "tool-result-v4"
-          ]
-        },
-        {
-          "engineVersion": "0.2.2-rc.1",
-          "scenarios": [
-            "approval",
-            "background",
-            "basic-turn",
-            "cancel",
-            "compact",
-            "edit",
-            "plan",
-            "question",
-            "question-multi",
-            "resume",
-            "shell",
-            "shell-error",
-            "steer",
-            "subagent"
-          ]
-        }
-      ]
-    }
-  ],
+  "versionDrift": [],
   "planned": [],
   "notRecordable": [
     {
       "scenario": "auto-retry",
-      "reason": "auto-retry 是 **SessionManager 层**的行为（retryChain），录制器直连适配器走不到重试链 —— 所以它本质上不是「录制场景」，而是「错误码 → 重试判定」的真值表问题。该真值表已用 scripts/engine-retry-codes.json + turnRetry.engineCodes.test.ts 冻结（59 组 code×hints，新增码/判定翻转都会红）；重试链状态机另有 turnRetry.test.ts 与 SessionManager.turnRetry.test.ts 覆盖。"
+      "reason": "auto-retry 是 **SessionManager 层**的行为（retryChain），录制器直连适配器走不到重试链 —— 所以它本质上不是「录制场景」，而是「错误码 → 重试判定」的真值表问题。该真值表已用 scripts/engine-retry-codes.json + turnRetry.engineCodes.test.ts 冻结（新增码/判定翻转都会红）；重试链状态机另有 turnRetry.test.ts 与 SessionManager.turnRetry.test.ts 覆盖。"
     }
   ],
   "rows": [
@@ -241,14 +198,6 @@
     },
     {
       "engine": "codex",
-      "scenario": "agent-message-delta",
-      "status": "legacy",
-      "source": "legacy-unverified",
-      "driverType": "normalize-only",
-      "engineVersion": "app-server v2"
-    },
-    {
-      "engine": "codex",
       "scenario": "approval",
       "status": "covered",
       "source": "recorded",
@@ -273,14 +222,6 @@
     },
     {
       "engine": "codex",
-      "scenario": "command-execution",
-      "status": "legacy",
-      "source": "legacy-unverified",
-      "driverType": "normalize-only",
-      "engineVersion": "app-server v2"
-    },
-    {
-      "engine": "codex",
       "scenario": "compact",
       "status": "covered",
       "source": "recorded",
@@ -294,14 +235,6 @@
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "0.167.0"
-    },
-    {
-      "engine": "codex",
-      "scenario": "parent-child-thread-split",
-      "status": "legacy",
-      "source": "legacy-unverified",
-      "driverType": "normalize-only",
-      "engineVersion": "app-server v2"
     },
     {
       "engine": "codex",
@@ -602,8 +535,8 @@
       "scenario": "assistant-stream-text",
       "status": "extra",
       "source": "recorded",
-      "driverType": "normalize-only",
-      "engineVersion": "0.1.7-rc.2"
+      "driverType": "adapter",
+      "engineVersion": "0.2.2-rc.1"
     },
     {
       "engine": "dsh",
@@ -698,8 +631,8 @@
       "scenario": "snapshot-projections",
       "status": "extra",
       "source": "recorded",
-      "driverType": "normalize-only",
-      "engineVersion": "0.1.7-rc.2"
+      "driverType": "adapter",
+      "engineVersion": "0.2.2-rc.1"
     },
     {
       "engine": "dsh",
@@ -722,8 +655,8 @@
       "scenario": "tool-result-v4",
       "status": "extra",
       "source": "recorded",
-      "driverType": "normalize-only",
-      "engineVersion": "0.1.7-rc.2"
+      "driverType": "adapter",
+      "engineVersion": "0.2.2-rc.1"
     },
     {
       "engine": "antigravity",
@@ -818,12 +751,6 @@
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "1.5.8"
-    },
-    {
-      "engine": "antigravity",
-      "scenario": "steer",
-      "status": "n/a",
-      "reason": "main 提交 780697b6 已移除 AntigravityAdapter.steer 并发双 prompt 通道并将 antigravity.steer / steerAck 降级 unsupported，录制器会拒绝无 steer 通道的适配器。"
     },
     {
       "engine": "antigravity",
@@ -946,22 +873,16 @@
     {
       "engine": "opencode",
       "scenario": "todowrite",
-      "status": "legacy",
-      "source": "legacy-unverified",
+      "status": "extra",
+      "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.2.2"
+      "engineVersion": "2.2.7"
     },
     {
       "engine": "pi",
       "scenario": "approval",
       "status": "n/a",
       "reason": "pi 在录制模式（permissionMode=default 的非交互会话）不发出 permission 请求：实测 shell/编辑回合都没有可审批的 permission.request，走不到审批路径。"
-    },
-    {
-      "engine": "pi",
-      "scenario": "background",
-      "status": "n/a",
-      "reason": "PiAdapter 没有后台账本接线（全仓仅 `stopReason:background` 的回合语义，没有 BackgroundLedger / background.status 事件面），引擎侧也没有可观测的后台派发通道；录制器实测提示词点名 task+background 后模型改走 bash，得到 1 条 error 事件与 auto_retry。"
     },
     {
       "engine": "pi",
@@ -1040,86 +961,6 @@
       "scenario": "subagent",
       "status": "n/a",
       "reason": "PiAdapter 没有子代理卡通道（全文件 0 处 subagent 引用，工具执行只落通用工具卡）；实测提示词点名 task/subagent 后仍无子代理卡，故 pi 的子代理展示未接，录不出该场景。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "approval",
-      "status": "extra",
-      "source": "recorded",
-      "driverType": "adapter",
-      "engineVersion": "1.1.86"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "basic-turn",
-      "status": "extra",
-      "source": "recorded",
-      "driverType": "production-composition",
-      "engineVersion": "1.1.86"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "cancel",
-      "status": "extra",
-      "source": "recorded",
-      "driverType": "adapter",
-      "engineVersion": "1.1.86"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "edit",
-      "status": "extra",
-      "source": "recorded",
-      "driverType": "adapter",
-      "engineVersion": "1.1.86"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "plan",
-      "status": "n/a",
-      "reason": "qoder 的 ACP `session/new` 只返回 default/acceptEdits/auto/dontAsk/yolo 五个模式，没有 plan 档；适配器的计划模式走模式切换，引擎侧不存在「计划模式」状态，调用直接报错。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "question",
-      "status": "n/a",
-      "reason": "qoder 适配器的 permission 通路固定 `isQuestion:false`（QoderAdapter.ts:1263/1270），ACP 侧没有提问帧映射 —— 不是提示词问题，是这条引擎**没有提问面**（与 qoder 的「无提问能力」一致）。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "resume",
-      "status": "extra",
-      "source": "recorded",
-      "driverType": "adapter",
-      "engineVersion": "1.1.86"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "shell",
-      "status": "extra",
-      "source": "recorded",
-      "driverType": "adapter",
-      "engineVersion": "1.1.86"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "shell-error",
-      "status": "n/a",
-      "reason": "qoder 的 ACP `tool_call_update.status` 对非零退出仍回 `completed`（实测），错误只在正文（脱敏后不可判）—— 与 antigravity 同型，失败分支在状态机层不可判。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "steer",
-      "status": "n/a",
-      "reason": "QoderAdapter 没有 steer 通道（无 steer/补充指令 API），录制器会直接报「该适配器没有 steer 通道」。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "subagent",
-      "status": "extra",
-      "source": "recorded",
-      "driverType": "adapter",
-      "engineVersion": "1.1.86"
     }
   ]
 }

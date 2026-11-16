@@ -19,7 +19,6 @@ import type {
 import { OMP_MANIFEST } from './omp.manifest';
 import { OPENCODE_MANIFEST } from './opencode.manifest';
 import { PI_MANIFEST } from './pi.manifest';
-import { QODER_MANIFEST } from './qoder.manifest';
 
 export type {
   EffortControlVariant,
@@ -42,7 +41,6 @@ export const ENGINE_MANIFESTS = {
   claude: CLAUDE_MANIFEST,
   dsh: DSH_MANIFEST,
   pi: PI_MANIFEST,
-  qoder: QODER_MANIFEST,
 } as const satisfies Record<EngineId, EngineManifest>;
 
 export const ENGINE_IDS: readonly EngineId[] = Object.keys(ENGINE_MANIFESTS) as EngineId[];
@@ -95,6 +93,6 @@ export function engineEffortControl(engine: EngineId | string | undefined): Effo
   return engineManifest(engine)?.effortControl ?? 'pill-follow-default';
 }
 
-export function engineAcpEffortCatalog(engine: EngineId | string | undefined): 'antigravity' | 'qoder' | undefined {
+export function engineAcpEffortCatalog(engine: EngineId | string | undefined): 'antigravity' | undefined {
   return engineManifest(engine)?.acpEffortCatalog;
 }

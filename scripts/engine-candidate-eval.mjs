@@ -72,27 +72,16 @@ export function scenarioTestPattern(scenario) {
 /** 基线夹具根（只读；绝不写入）。 */
 export const BASELINE_SNAPSHOTS_ROOT = join(ROOT, 'test', 'snapshots');
 
-/** 支持的引擎 → 对应 replay 测试文件。pi 的测试不在 test/snapshot/ 下。
- *
- * 值可以是单个文件路径，也可以是**文件数组**：同一引擎的夹具可能由多条通道覆盖
- * （codex 就是这种情形）——新 appServer 通道覆盖 6 个 recorded 夹具（真实子进程 +
- * 真实适配器），旧 onNotification 通道自己按场景白名单只覆盖 agent-message-delta /
- * command-execution / parent-child-thread-split 三个 legacy 夹具。数组里的文件
- * 一并交给 vitest，`--testNamePattern=<scenario>` 只会在真正包含该场景的文件里
- * 命中，另一文件全部 skip 不影响判定（两文件都不命中仍按「没跑」判失败）。 */
+/** 支持的引擎 → 对应 replay 测试文件。pi 的测试不在 test/snapshot/ 下。 */
 export const ENGINE_REPLAY_TESTS = Object.freeze({
   kimi: join(ROOT, 'test', 'snapshot', 'kimi.replay.test.ts'),
   omp: join(ROOT, 'test', 'snapshot', 'omp.replay.test.ts'),
   dsh: join(ROOT, 'test', 'snapshot', 'dsh.replay.test.ts'),
   claude: join(ROOT, 'test', 'snapshot', 'claude.replay.test.ts'),
-  codex: Object.freeze([
-    join(ROOT, 'test', 'snapshot', 'codex.appServer.replay.test.ts'),
-    join(ROOT, 'test', 'snapshot', 'codex.replay.test.ts'),
-  ]),
+  codex: join(ROOT, 'test', 'snapshot', 'codex.appServer.replay.test.ts'),
   opencode: join(ROOT, 'test', 'snapshot', 'opencode.replay.test.ts'),
   antigravity: join(ROOT, 'test', 'snapshot', 'antigravity.replay.test.ts'),
   pi: join(ROOT, 'test', 'piSnapshot.replay.test.ts'),
-  qoder: join(ROOT, 'test', 'snapshot', 'qoder.replay.test.ts'),
 });
 
 /** 候选场景只允许有这两个文件被装配进临时根（expected 故意不参与）。 */

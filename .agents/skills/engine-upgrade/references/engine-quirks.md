@@ -36,8 +36,8 @@
 
 - **`kimi`**：`detectKap()` + `KapServerHost({ adoptExternal: false })` 确保录制不接管用户正在运行的外部实例。
 - **`opencode`**：本机配置通常在 provider 下（未传可用 `--model-id <provider>/<model>` 时默认档可能 401）；`approval` 场景须用 `--config-profile permission-ask` 在隔离环境注入 agent 级权限询问；结束/超时须通过 `killPortListeners`（限定 `lsof -ti tcp:<port> -sTCP:LISTEN`）清理 double-fork 守护进程；`idle-timeout` 看门狗对持续发 SSE 心跳的挂起无效。
-- **`pi`**：要求高版本 Node，可用 `PI_NODE` 指向当前兼容运行时；`input`/`editor` 类 `extension_ui_request` 不可合成提交按钮；无 `plan`/`subagent` 通道。
-- **`qoder`**：`QoderTransport` 的 request 回执不走 `onMessage`，`createChannel` tap 须在 `channel.request` 边界补记 `{ method, result }`；取消方法为 `cancel()`。
+- **`pi`**：要求高版本 Node，可用 `PI_NODE` 指向当前兼容运行时；`input`/`editor` 类 `extension_ui_request` 不可合成提交按钮；无 `plan`/`subagent` 通道；升级对齐须同步覆盖 `pi.manifest.ts` 与扩展录制场景。
+- **`qoder`**：已冻结待后续移除（只保留既有编译与基线回放门禁，不再新增特性投入或录制扩面）；`QoderTransport` 的 request 回执不走 `onMessage`，`createChannel` tap 须在 `channel.request` 边界补记 `{ method, result }`；取消方法为 `cancel()`。
 - **`claude` / `codex`**：
   - `claude` 的 `steer` 会另起一回合（`waitForEndTurns(2)`），`result.modelUsage` 为会话累计，多回合/压缩场景按差分核算。
   - `codex` 在 `thread/resume` 后可能补发上一回合累计 `thread/tokenUsage/updated`，须按 `turnId` 过滤归属；`subagent` 先开 `toolName:'subagent'` 壳，任务书来自异步 `thread/list`。

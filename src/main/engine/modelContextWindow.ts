@@ -189,12 +189,6 @@ const MODEL_CONTEXT_WINDOW_RESOLVERS: Record<
     // 如实 miss（调用方回退已学窗口/静态地板，不编造）。
     return resolveCatalogWindow('pi', modelId, getPiCatalog());
   },
-  'qoder-probe': async () => {
-    // Qoder 的上下文窗口由 ACP `usage_update.size` 在回合内自报；ACP 的
-    // ModelInfo 不带窗口元数据，故静态查询如实 miss（调用方回退已学窗口 /
-    // 引擎自报值，绝不落 codex 目录编造）。
-    return undefined;
-  },
   'claude-aliases': async (modelId) => {
     // modelId 是别名槽位；习得表按实际模型 id 登记（custom 槽位取
     // ANTHROPIC_CUSTOM_MODEL_OPTION 原值），lookup 内部兜变体后缀。

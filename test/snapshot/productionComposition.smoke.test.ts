@@ -64,7 +64,6 @@ const ALL_ENGINES: readonly EngineId[] = [
   'claude',
   'dsh',
   'pi',
-  'qoder',
 ];
 
 type SmokeMode = 'basic' | 'interactive' | 'fixture-basic-turn';
@@ -189,7 +188,7 @@ vi.mock('electron', () => {
   };
 });
 
-function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antigravity' | 'qoder', cfg: SpawnBehavior) {
+function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antigravity', cfg: SpawnBehavior) {
   const emitter = new EventEmitter();
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -246,7 +245,7 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
       return;
     }
 
-    if (engine === 'antigravity' || engine === 'qoder') {
+    if (engine === 'antigravity') {
       const id = msg.id as string | number | undefined;
       const method = typeof msg.method === 'string' ? msg.method : '';
       // Client response to session/request_permission
@@ -291,16 +290,15 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
             protocolVersion: 1,
             agentCapabilities: { loadSession: true },
             agentInfo: {
-              name: engine === 'qoder' ? 'qoder-cli' : 'antigravity',
-              version: engine === 'qoder' ? '1.1.82' : '1.5.8',
+              name: 'antigravity',
+              version: '1.5.8',
             },
-            authMethods: [],
           },
         });
         return;
       }
       if (method === 'session/new') {
-        const model = engine === 'qoder' ? 'qwen3-coder' : 'gemini-3.8-flash';
+        const model = 'gemini-3.8-flash';
         sendLine({
           jsonrpc: '2.0',
           id,
@@ -930,12 +928,11 @@ vi.mock('node:child_process', async () => {
   const detectSpawnEngine = (
     command: string,
     args: readonly string[] = [],
-  ): 'codex' | 'claude' | 'pi' | 'omp' | 'antigravity' | 'qoder' | undefined => {
+  ): 'codex' | 'claude' | 'pi' | 'omp' | 'antigravity' | undefined => {
     const joined = `${command} ${args.join(' ')}`;
     if (args.includes('app-server') || /(?:^|[\\/ ])codex(?:\.js|\.cmd|\.exe)?\b/.test(joined)) return 'codex';
     if (args.includes('stream-json') || /fake-claude\.js/.test(joined)) return 'claude';
     if (args.includes('rpc-ui') || /\bomp\b/.test(joined)) return 'omp';
-    if (args.includes('--acp') || /fake-qoder\.js/.test(joined)) return 'qoder';
     if (args.includes('acp') || /fake-agy\.js/.test(joined)) return 'antigravity';
     if ((args.includes('--mode') && args.includes('rpc')) || /fake-pi\.js/.test(joined)) return 'pi';
     return undefined;
@@ -952,7 +949,6 @@ vi.mock('node:child_process', async () => {
       if (args.includes('--version')) {
         if (/fake-pi\.js/.test(joined)) return { status: 0, stdout: '1.5.2\n', stderr: '', pid: 1, output: [] };
         if (/fake-agy\.js/.test(joined)) return { status: 0, stdout: '1.5.8\n', stderr: '', pid: 1, output: [] };
-        if (/fake-qoder\.js/.test(joined)) return { status: 0, stdout: 'qodercli 1.1.82\n', stderr: '', pid: 1, output: [] };
         if (/fake-claude\.js/.test(joined)) return { status: 0, stdout: '2.1.100 (Claude Code)\n', stderr: '', pid: 1, output: [] };
         if (/codex/.test(joined)) return { status: 0, stdout: 'codex-cli 0.145.0\n', stderr: '', pid: 1, output: [] };
         if (/\bomp\b/.test(joined)) return { status: 0, stdout: '0.68.0\n', stderr: '', pid: 1, output: [] };
@@ -1032,7 +1028,7 @@ beforeEach(() => {
   harness.cwd = join(base, 'workspace');
   mkdirSync(join(harness.userDataDir, 'logs'), { recursive: true });
   mkdirSync(harness.cwd, { recursive: true });
-  for (const name of ['fake-claude.js', 'fake-pi.js', 'fake-agy.js', 'fake-qoder.js']) {
+  for (const name of ['fake-claude.js', 'fake-pi.js', 'fake-agy.js']) {
     writeFileSync(join(base, name), '// fake cli\n', { mode: 0o755 });
   }
 });
@@ -1065,7 +1061,6 @@ function createProductionHarness(mode: SmokeMode) {
     claudeCliPath: join(base, 'fake-claude.js'),
     piCliPath: join(base, 'fake-pi.js'),
     antigravityCliPath: join(base, 'fake-agy.js'),
-    qoderCliPath: join(base, 'fake-qoder.js'),
     engineTurnTimeoutMin: 0,
     errorRetry: { enabled: false, maxAttempts: 1, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
   });

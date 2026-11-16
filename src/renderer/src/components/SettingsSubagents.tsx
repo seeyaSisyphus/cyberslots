@@ -305,7 +305,6 @@ export function KimiSubagentCard({ snap }: { snap?: EngineConfigsSnapshot | null
     dshCatalog: null,
     piModels: [],
     antigravityModels: [],
-    qoderModels: [],
     settings,
     lang,
   });

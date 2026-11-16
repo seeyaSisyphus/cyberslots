@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type GoalControlAction, type McpToolSupport, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
@@ -90,6 +91,11 @@ import {
   PERM_ICON_TINTS,
   PERM_LABEL_KEYS,
 } from './composer/composerHelpers';
+import {
+  AntigravityAccountSubmenu,
+  AntigravityAddMenuRow,
+  useAntigravityMenuPool,
+} from './composer/AntigravityAccountMenu';
 import {
   AddMenuItems,
   AnimatedBarItem,
@@ -1212,6 +1218,9 @@ export function ModelPicker({
   const usesDshCatalog = engineUsesDshCatalog(meta?.engine);
   const usesOpencodeCatalog = engineUsesOpencodeCatalog(meta?.engine);
   const piCatalogEngine = needsPiCatalog(meta?.engine);
+  const agyCatalogEngine = antigravityAccountPoolSupported(meta?.engine);
+  const agyAccountSlot = meta?.antigravityAccountSlot;
+  const loadAntigravityCatalog = useChatStore((s) => s.loadAntigravityCatalog);
   useEffect(() => {
     if (usesOmpCatalog) void loadOmpCatalog();
   }, [usesOmpCatalog, loadOmpCatalog]);
@@ -1225,6 +1234,12 @@ export function ModelPicker({
   useEffect(() => {
     if (piCatalogEngine) void loadPiCatalog();
   }, [piCatalogEngine, loadPiCatalog]);
+  // Antigravity 目录按会话绑定槽位刷新，切槽或切会话后避免沿用上一账号目录。
+  useEffect(() => {
+    if (agyCatalogEngine && agyAccountSlot !== undefined) {
+      void loadAntigravityCatalog(false, agyAccountSlot);
+    }
+  }, [agyCatalogEngine, agyAccountSlot, loadAntigravityCatalog]);
   const ompLoading =
     usesOmpCatalog && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
   const ocLoading =
@@ -1234,7 +1249,6 @@ export function ModelPicker({
   const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const antigravityModels = useChatStore((s) => s.antigravityModels);
-  const qoderModels = useChatStore((s) => s.qoderModels);
 
   const catalogSlugs = catalog.map((c) => c.slug);
   // 与 Ctrl+M 共用同一目录 fallback（R2 P2）：runtime → 引擎目录 → current，
@@ -1248,7 +1262,6 @@ export function ModelPicker({
     opencodeCatalog: ocCatalog,
     piModels,
     antigravityModels,
-    qoderModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
   });
   const [open, setOpen] = useState(false);
@@ -1321,7 +1334,6 @@ export function ModelPicker({
     dshCatalog,
     piModels,
     antigravityModels,
-    qoderModels,
     ompThinking,
   });
 
@@ -1363,7 +1375,6 @@ export function ModelPicker({
       dshCatalog,
       piModels,
       antigravityModels,
-      qoderModels,
       kimiCatalog: uiModels?.catalog,
       kimiModels,
       ompThinking,
@@ -1563,7 +1574,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
   const antigravityModels = useChatStore((s) => s.antigravityModels);
-  const qoderModels = useChatStore((s) => s.qoderModels);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
@@ -1621,7 +1631,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     dshCatalog,
     piModels,
     antigravityModels,
-    qoderModels,
     ompThinking,
   });
   // kimi：值域来自 config.toml 声明（off + support_efforts，always_thinking
@@ -2164,13 +2173,18 @@ export function AddMenu({
 }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const [menuView, setMenuView] = useState<'root' | 'accounts'>('root');
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
+  useEffect(() => {
+    if (!open) setMenuView('root');
+  }, [open]);
   const { menuOpen, leaving } = useMenuAnimation(open);
   const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  const agyPool = useAntigravityMenuPool(antigravityAccountPoolSupported(meta?.engine), open && !disabled);
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
   // kimi 走唯一的 KAP 通道（无注入面）；meta 瞬态缺失不置灰。
   const toolSupport: McpToolSupport = !meta ? 'supported' : MCP_TOOL_SUPPORT[meta.engine];
@@ -2259,29 +2273,52 @@ export function AddMenu({
         </button>
       </Tip>
       {menuOpen && !disabled && (
-        <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
-          <AddMenuItems
-            expanded={expanded}
-            blockedHint={blockedHint}
-            toolSupport={toolSupport}
-            collapsed={collapsed}
-            planSupported={planSupported}
-            isPlan={isPlan}
-            permCurrent={perm.current}
-            permCycle={perm.cycle}
-            swarmOn={swarmOn}
-            raceRunning={raceRunning}
-            unfinishedRacesCount={unfinishedRaces.length}
-            goalOn={goalOn}
-            onClose={() => setOpen(false)}
-            onPickFiles={onPickFiles}
-            onExpand={onExpand}
-            onOpenControl={openControl}
-            onTogglePlan={onTogglePlan}
-            onToggleSwarm={toggleSwarm}
-            onHandleRace={handleRace}
-            onToggleGoal={onToggleGoal}
-          />
+        <Dropdown
+          onClose={menuView === 'accounts' ? () => setMenuView('root') : () => setOpen(false)}
+          overlayOnClose={() => setOpen(false)}
+          leaving={leaving}
+        >
+          {menuView === 'accounts' ? (
+            <AntigravityAccountSubmenu
+              sessionId={sessionId}
+              meta={meta}
+              pool={agyPool.pool}
+              refreshing={agyPool.refreshing}
+              onRefresh={() => agyPool.refresh(true)}
+              onBack={() => setMenuView('root')}
+              onClose={() => setOpen(false)}
+            />
+          ) : (
+            <AddMenuItems
+              expanded={expanded}
+              blockedHint={blockedHint}
+              toolSupport={toolSupport}
+              collapsed={collapsed}
+              planSupported={planSupported}
+              isPlan={isPlan}
+              permCurrent={perm.current}
+              permCycle={perm.cycle}
+              swarmOn={swarmOn}
+              raceRunning={raceRunning}
+              unfinishedRacesCount={unfinishedRaces.length}
+              goalOn={goalOn}
+              antigravitySwitch={
+                <AntigravityAddMenuRow
+                  meta={meta}
+                  pool={agyPool.pool}
+                  onOpenAccounts={() => setMenuView('accounts')}
+                />
+              }
+              onClose={() => setOpen(false)}
+              onPickFiles={onPickFiles}
+              onExpand={onExpand}
+              onOpenControl={openControl}
+              onTogglePlan={onTogglePlan}
+              onToggleSwarm={toggleSwarm}
+              onHandleRace={handleRace}
+              onToggleGoal={onToggleGoal}
+            />
+          )}
         </Dropdown>
       )}
     </div>

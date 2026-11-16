@@ -43,34 +43,6 @@ export function parseOmpUpdateCheck(out: string): SelfCheckResult | undefined {
 }
 
 /**
- * 解析 `qodercli update --check` 的输出（纯函数，导出供单测直接钉）。
- *
- * 真机实测（2026-11-10，qodercli/1.1.86，已是最新时）：
- *   Qoder CLI update (check only)
- *
- *   Checking for updates...
- *   Already at the latest version (1.1.86).
- * 有新版时的文案取自 1.1.86 二进制里的字符串 `Update available: `（是否同时打印
- * 当前版本未知），故只认目标版本，`current` 交给快照补齐。
- *
- * 认不出就返回 undefined：编排层按 `delegated` 处理，**不编造目标版本** ——
- * 一个假的「有新版」会换来一次假的升级与一次假回滚。
- */
-export function parseQoderUpdateCheck(out: string): SelfCheckResult | undefined {
-  const clean = out.replace(/\x1b\[[0-9;]*m/g, '');
-  const VERSION = String.raw`v?\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?`;
-  const upToDate = new RegExp(`already at the latest version\\s*\\(\\s*(${VERSION})\\s*\\)`, 'i').exec(clean);
-  const upToDateVersion = upToDate?.[1];
-  if (upToDateVersion) {
-    const version = upToDateVersion.replace(/^v/i, '');
-    return { current: version, latest: version, hasUpdate: false };
-  }
-  const availableVersion = new RegExp(`update available:\\s*(${VERSION})`, 'i').exec(clean)?.[1];
-  if (availableVersion) return { latest: availableVersion.replace(/^v/i, ''), hasUpdate: true };
-  return undefined;
-}
-
-/**
  * 把 npm 的 `ETARGET` 失败读成「镜像滞后」这一具体事实（读不出返回 undefined）。
  *
  * 只在自定义 registry 下给出提示：官方源报 ETARGET 就是版本真的不存在，

@@ -428,9 +428,9 @@ describe('engineCapabilities · native 集钉板（表改动即红，强制复�
     expect(nativesOf('goalLiveEdit')).toEqual(['codex']);
   });
 
-  it('★ turnEnvelope native = 八家（antigravity 由适配器接管自起内容帧合成回合）；ACP 无独立回合边界的 qoder 不硬标', () => {
+  it('★ turnEnvelope native = 全部 8 家（antigravity 由适配器接管自起内容帧合成回合）', () => {
     expect(nativesOf('turnEnvelope')).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
-    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].turnEnvelope.state === 'unsupported').sort()).toEqual(['qoder']);
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].turnEnvelope.state === 'unsupported')).toEqual([]);
   });
 
   it('★ nativeSlashCommand native = {dsh, opencode, pi}', () => {

@@ -152,3 +152,10 @@
 568. **回合栅栏与用户消息唯一落库点契约（强制）**：用户消息落库**只允许一个时点** —— `SessionManager.promptInner` 在中断排空屏障 + `ensureRuntime()` + 启动期恢复全部完成后、调用适配器派发的前一拍写入（严禁 `rpcHandler` 等外层抢先 `announceUser`）；已 `turn.ended` 的回合其迟到帧一律经 `retiredTurnIds` 门控丢弃（**例外**：既有 `toolCallId` 的原位终态刷新与状态快照必须放行），`turn.started` 的用户气泡回填**只认 `dispatchOwner`**，严禁按消息位置猜测（自起 / 压缩 / 回放回合不得抢占末尾用户气泡）；渲染层未落库的本地尾部气泡一律放独立 `pendingMessages`，缺锚 op **严禁**尾插旧消息（改为触发强水合对齐），`diffMessages` 的既有 id 相对次序不得重排。
 
 579. **退出确认弹窗必须挂靠可见主窗并置于前台契约（强制）**：退出确认等主进程原生弹窗必须优先以**可见且未销毁**的主窗口为模态父窗（Linux 下无父窗弹窗缺 transient-for，会被主窗盖在底下）；可见主窗最小化时先 `restore()` 再 `moveTop()` + `focus()`，窗口隐藏 / 已销毁时退回无父窗弹窗、**严禁**强行拉出隐藏主窗；同一确认重复触发必须复用同一 Promise 并再次置顶聚焦。回归锚点：`src/main/quitGuard.test.ts`（`prepareQuitDialogParent`）。
+
+581. **引擎退役必须保留历史会话只读打开契约（强制）**：下线引擎只收窄 `EngineId` / 注册表 / 插件目录**不够** —— 存量 `sessions.json` 里旧 `engineId` 必须仍可加载与只读浏览：`warmUp` 对未知引擎**静默跳过**（不 spawn、不产生错误卡），`promptInner` 必须在落库前给出明确的「已退役 / 只读」本地化报错，`SessionManager` 与协同器内一切 `ENGINE_REGISTRY[engine].*` 访问必须可选链兜底（严禁直索引抛空指针）；`cron` / `race` / `usage` 的未知引擎回退语义保持不变。回归锚点：`src/main/engine/SessionManager.legacyNotes.test.ts`。
+
+582. **无逐条确认引擎的 steer 干净边界判据必须豁免后台卡契约（强制）**：`hasOpenToolCards` 一类「本回合是否仍有未终态工具」的判据必须显式豁免 `content.background`（跨回合存活的后台子代理 / 后台命令卡）与 `content.bgFallbackSettled`（回合已正常收尾、本应用不再拥有在途产出），与 `@shared/messageFold` 的回合收尾豁免、`hasUnsettledToolCards` 同口径；前台阻塞卡（含 `bgWait`、尚未 detached 的同步 `task` 派发窗）仍必须拦截，严禁把引导气泡插进前台工具组中间。漏豁免的后果是 steer 回显被扣到 `turn_end`（实测 13 分 27 秒），对话流与 Rail「引导中」双端同步卡死。回归锚点：`src/main/engine/SessionManager.messageStore.test.ts`。
+
+583. **折叠 / 运行时归约失败只许发 resync 控制帧契约（强制）**：消息折叠或运行时归约任一失败时，信封**必须**省略 `ops` / `runtimePatch` / `turn.ended` 的 `digest` 并置 `resync: true`，且清空该会话的运行时归约缓存（防陈旧状态继续参与后续 patch）；消费端收到 `resync` 必须**只做重水合**并在重水合前跳过 `ops` 应用与事件副作用（`session.status` / `turn.ended` / 队列事件等一律不得先行生效）。远程侧 `(producerEpoch, seq)` 游标**必须在事件处理成功后**才推进（严禁先推进后处理，否则单条抛错即永久吞掉该 `seq`），`resync` 帧投影完即返回、不得继续推 `session.stream` 半残增量；通知类 tap 必须逐条隔离。回归锚点：`src/main/engine/session/sessionEventRouter.errorIsolation.test.ts`、`src/renderer/src/store/chatStore.opsView.test.ts`、`src/main/remote/remoteService.errorIsolation.test.ts`。
+

@@ -1,3 +1,8 @@
+import {
+  createFakeDshCatalogService,
+  createFakeEngineConfigsSnapshot,
+  createFakeSettingsStore,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings, EngineConfigsSnapshot, EngineId } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
@@ -6,8 +11,6 @@ import type { SettingsStore } from '../config/settings';
 const mockReadEngineConfigs = vi.fn();
 const mockFetchOmpCatalogCached = vi.fn();
 const mockGetPiCatalog = vi.fn();
-const mockWarmQoderCatalog = vi.fn();
-const mockQoderSnapshotFromProbe = vi.fn();
 
 vi.mock('../config/engineConfigs', () => ({
   readEngineConfigs: (...args: unknown[]) => mockReadEngineConfigs(...args),
@@ -21,45 +24,42 @@ vi.mock('./pi/piCatalog', () => ({
   getPiCatalog: (...args: unknown[]) => mockGetPiCatalog(...args),
 }));
 
-vi.mock('./qoder/qoderCatalogProbe', () => ({
-  warmQoderCatalog: (...args: unknown[]) => mockWarmQoderCatalog(...args),
-  qoderCatalogSnapshotFromProbe: (...args: unknown[]) => mockQoderSnapshotFromProbe(...args),
-}));
 
 function makeSettingsStore(overrides: Partial<AppSettings> = {}): SettingsStore {
-  const settings = {
+  return createFakeSettingsStore({
     language: 'zh',
     engineOrder: Object.keys(ENGINE_LABELS) as EngineId[],
     opencodeHiddenModels: [],
     ompHiddenModels: [],
     ...overrides,
-  } as AppSettings;
-  return {
-    get: () => settings,
-  } as unknown as SettingsStore;
+  });
 }
 
 function makeSnapshot(): EngineConfigsSnapshot {
-  return {
+  return createFakeEngineConfigsSnapshot({
     codex: {
-      installed: true,
+      home: '',
+      configPath: '',
+      exists: true,
+      authMode: 'none',
+      providers: [],
       catalogModels: [{ slug: 'gpt-5', displayName: 'GPT-5', efforts: ['low', 'high'] }],
     },
     claude: {
       installed: true,
-      hasCustomConfig: false,
     },
     kimi: {
-      installed: false,
-      providers: [{ id: 'moonshot', models: [{ alias: 'kimi-k2', efforts: ['medium', 'high'] }] }],
+      home: '',
+      configPath: '',
+      exists: false,
+      providers: [{ id: 'moonshot', type: 'openai', baseUrl: '', hasKey: false, models: [{ alias: 'kimi-k2', model: 'kimi-k2', efforts: ['medium', 'high'] }] }],
     },
     opencode: { installed: true },
     omp: { installed: true },
     pi: { installed: true },
-    qoder: { installed: false },
     antigravity: { installed: false },
     dsh: { installed: true },
-  } as unknown as EngineConfigsSnapshot;
+  });
 }
 
 describe('engineCatalogFacade', () => {
@@ -72,8 +72,6 @@ describe('engineCatalogFacade', () => {
       models: [{ slug: 'anthropic/claude-sonnet', provider: 'anthropic', modelID: 'claude-sonnet', displayName: 'Claude Sonnet' }],
     });
     mockGetPiCatalog.mockReturnValue(null);
-    mockWarmQoderCatalog.mockResolvedValue({ models: [], error: 'unavailable' });
-    mockQoderSnapshotFromProbe.mockReturnValue({ models: [], error: 'unavailable' });
   });
 
   afterEach(() => {
@@ -171,19 +169,17 @@ describe('engineCatalogFacade', () => {
     const { getEngineSettingsCatalog, DSH_CATALOG_BUDGET_MS } = await import('./engineCatalogFacade');
     const settings = makeSettingsStore();
 
-    let resolveDsh!: (v: { models: Array<{ slug: string; provider: string; model: string }>; presets: Array<{ id: string }>; error?: string }) => void;
-    const dshCatalog = {
-      get: vi.fn().mockImplementation(
-        () =>
-          new Promise((r) => {
-            resolveDsh = r;
-          }),
-      ),
-    };
+    const dshDeferred = Promise.withResolvers<{
+      models: Array<{ slug: string; provider: string; model: string; displayName: string }>;
+      presets: Array<{ id: string }>;
+      error?: string;
+    }>();
+    const dshCatalog = createFakeDshCatalogService();
+    const getSpy = vi.spyOn(dshCatalog, 'get').mockImplementationOnce(() => dshDeferred.promise);
 
     const p1 = getEngineSettingsCatalog({
       settings,
-      dshCatalog: dshCatalog as never,
+      dshCatalog,
     });
     await vi.advanceTimersByTimeAsync(DSH_CATALOG_BUDGET_MS + 10);
     const first = await p1;
@@ -192,24 +188,24 @@ describe('engineCatalogFacade', () => {
     // Still cached before slow segment finishes
     const hitBeforeResolve = await getEngineSettingsCatalog({
       settings,
-      dshCatalog: dshCatalog as never,
+      dshCatalog,
     });
     expect(hitBeforeResolve).toBe(first);
 
     // Late resolution with usable models invalidates cached partial catalog
-    resolveDsh({
-      models: [{ slug: 'openai/o4-mini', provider: 'openai', model: 'o4-mini' }],
+    dshDeferred.resolve({
+      models: [{ slug: 'openai/o4-mini', provider: 'openai', model: 'o4-mini', displayName: 'o4-mini' }],
       presets: [{ id: 'default' }],
     });
     await vi.advanceTimersByTimeAsync(0);
 
-    dshCatalog.get.mockResolvedValueOnce({
-      models: [{ slug: 'openai/o4-mini', provider: 'openai', model: 'o4-mini' }],
+    getSpy.mockResolvedValueOnce({
+      models: [{ slug: 'openai/o4-mini', provider: 'openai', model: 'o4-mini', displayName: 'o4-mini' }],
       presets: [{ id: 'default' }],
     });
     const second = await getEngineSettingsCatalog({
       settings,
-      dshCatalog: dshCatalog as never,
+      dshCatalog,
     });
     expect(second.dsh?.models[0]?.value).toBe('openai/o4-mini');
 

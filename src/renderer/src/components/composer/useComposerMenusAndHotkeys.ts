@@ -83,7 +83,6 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
         opencodeCatalog: s.opencodeCatalog,
         piModels: s.piModels,
         antigravityModels: s.antigravityModels,
-        qoderModels: s.qoderModels,
         hidden: hiddenModelSlugs(s.settings, m.engine),
       });
     };
@@ -120,7 +119,6 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
         dshCatalog: s.dshCatalog,
         piModels: s.piModels,
         antigravityModels: s.antigravityModels,
-        qoderModels: s.qoderModels,
         ompThinking: uiState?.thinking,
       });
       if (!resolved || resolved.options.length < 2) return;

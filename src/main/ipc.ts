@@ -38,7 +38,6 @@ import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebB
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
 import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalogProbe';
-import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './engine/qoder/qoderCatalogProbe';
 import { warmAntigravityCatalog, antigravityCatalogSnapshotFromProbe } from './engine/antigravity/antigravityCatalogProbe';
 import { antigravityAccountPool } from './providers/antigravity/accountPool';
 import { getAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
@@ -110,10 +109,10 @@ function invalidateEngineConfigsSnapshot(): void {
 
 function readEngineConfigsCached(
   force: boolean,
-  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; qoderCliPath?: string; antigravityCliPath?: string },
+  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; antigravityCliPath?: string },
 ): Promise<EngineConfigsSnapshot> {
   // 缓存键覆盖所有影响探测结果的设置项，改路径后下一次读取自动失效。
-  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.qoderCliPath ?? ''}|${opts.antigravityCliPath ?? ''}`;
+  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.antigravityCliPath ?? ''}`;
   const now = Date.now();
   if (
     !force &&
@@ -603,7 +602,7 @@ export function registerIpc(
   // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
   handle(IPC.engineConfigsGet, (_e, force?: boolean) => {
     const s = settings.get();
-    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, qoderCliPath: s.qoderCliPath, antigravityCliPath: s.antigravityCliPath });
+    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, antigravityCliPath: s.antigravityCliPath });
   });
   // Claude ProposeSkills 能力探针（设置页开关用；5min 缓存，force = 重新检测）。
   handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) => {
@@ -625,7 +624,6 @@ export function registerIpc(
       dshCliPath: s.dshCliPath,
       dshSourceDir: s.dshSourceDir,
       piCliPath: s.piCliPath,
-      qoderCliPath: s.qoderCliPath,
       antigravityCliPath: s.antigravityCliPath,
     });
     const versions = await computeAllEngineCliPlans(s, engineCliReadingsFromSnapshot(snap), !!force);
@@ -656,7 +654,6 @@ export function registerIpc(
         dshCliPath: s.dshCliPath,
         dshSourceDir: s.dshSourceDir,
         piCliPath: s.piCliPath,
-        qoderCliPath: s.qoderCliPath,
         antigravityCliPath: s.antigravityCliPath,
       });
       return engineCliReadingFromSnapshot(snap, e).version;
@@ -796,6 +793,9 @@ export function registerIpc(
   handle(IPC.antigravityAccountAdd, () => accountPool().addSlot());
   handle(IPC.antigravityAccountRemove, (_e, slot: unknown) => accountPool().removeSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));
+  handle(IPC.sessionSwitchAntigravityAccount, (_e, sessionId: string, slot: unknown) =>
+    sessions.switchAntigravityAccount(sessionId, accountSlot(slot)),
+  );
   handle(IPC.antigravityAccountLogin, (_e, slot: unknown) => accountPool().login(accountSlot(slot)));
   handle(IPC.antigravityAccountAuthSubmit, (_e, slot: unknown, input: string) => accountPool().submitLogin(accountSlot(slot), input), 'ipc', (args) => [
     { slot: (summarizeIpcArgs([args[0]]) as unknown[])[0], input: { len: typeof args[1] === 'string' ? (args[1] as string).length : 0 } },
@@ -809,13 +809,6 @@ export function registerIpc(
     const validSlots = Array.isArray(slots) ? slots.filter(isAntigravityAccountSlot) : undefined;
     const svc = getAntigravityWarmupService();
     return svc ? svc.runNow(validSlots) : { running: false, activeSlots: [], accounts: [] };
-  });
-  // Qoder ACP 模型目录 — 无活会话时起一次性只读 ACP 探针（initialize → session/new
-  // → 逐模型 reasoning_effort → 清理）。force = 显式刷新（绕过成功缓存与失败冷却）。
-  handle(IPC.qoderCatalogGet, async (_e, force?: boolean) => {
-    const s = settings.get();
-    const result = await warmQoderCatalog({ explicitPath: s.qoderCliPath, force: !!force });
-    return qoderCatalogSnapshotFromProbe(result);
   });
   // omp Claude 系列余量 — 调 `omp usage --json --provider google-antigravity`，无需活跃会话。
   handle(IPC.ompQuota, (_e, force?: boolean) => queryOmpQuota(!!force));

@@ -865,28 +865,6 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
     }
 
     case 'error': {
-      // BYOK 上游排队不是错误卡：并入最近一条排队状态行（灰色），避免每次重试
-      // 都新增一张红卡。事件本身仍会进入 SessionManager 的重试分类。
-      if (event.code === 'qoder-upstream-queue') {
-        const text = normalizeErrorMessage(event.message) ?? event.message;
-        const idx = lastQueueNoticeIndex(messages);
-        if (idx >= 0) {
-          const next = [...messages];
-          const prev = next[idx] as Extract<UnifiedMessage, { kind: 'system' }>;
-          next[idx] = { ...prev, text };
-          return next;
-        }
-        return [
-          ...messages,
-          {
-            kind: 'system',
-            id: uuid(),
-            turnId: -1,
-            text,
-            createdAt: now,
-          },
-        ];
-      }
       // 标准错误事实（detail）优先；旧适配器仍只发 source/code/status/raw，
       // 这里兜底归一。原文的脱敏与截断在适配层出口完成（见 @shared/errorDetail），
       // 此处只做形状归一；全空则不带 detail（卡面维持现状，不渲染空 meta 行）。

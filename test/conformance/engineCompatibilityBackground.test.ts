@@ -60,7 +60,6 @@ import { DshTestDriver } from '../helpers/engineCompatibility/dshDriver';
 import { createOmpTestHarness, type OmpTestHarness } from '../helpers/engineCompatibility/ompDriver';
 import { writeFakeClaudeCli } from '../helpers/engineCompatibility/claudeFakeCli';
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
-import { QoderTestDriver } from '../helpers/engineCompatibility/qoderDriver';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
@@ -80,7 +79,6 @@ const kimiRigs: KimiPublicPipeline[] = [];
 const ompHarnesses: OmpTestHarness[] = [];
 const opencodeDrivers: OpencodeTestDriver[] = [];
 const piDrivers: PiTestDriver[] = [];
-const qoderDrivers: QoderTestDriver[] = [];
 
 let cwd = '';
 
@@ -152,18 +150,6 @@ afterEach(async () => {
     }
   }
   for (const driver of piDrivers.splice(0)) {
-    try {
-      await driver.dispose();
-    } catch {
-      // 同上
-    }
-    try {
-      await driver.settleChanges();
-    } catch {
-      // 同上
-    }
-  }
-  for (const driver of qoderDrivers.splice(0)) {
     try {
       await driver.dispose();
     } catch {
@@ -362,11 +348,11 @@ describe('omp 后台任务生命周期（真实 RPC 帧 → fold → ChangeTrack
 
 // ------------------------------------------------- 无后台台账引擎（负锚点）
 
-describe('pi / qoder：结构上无后台台账（不硬造）', () => {
+describe('pi：结构上无后台台账（不硬造）', () => {
   it('能力表显式 unsupported（机制级理由：无 task/background 事件族）', () => {
     // antigravity 已不在列：它的 execute 卡后台回执与 turn-end 晋升都会进 BackgroundLedger，
     // 能力表声明 native（positive 证据见 capability.conformance 后台账本面）。
-    for (const engine of ['pi', 'qoder'] as const) {
+    for (const engine of ['pi'] as const) {
       const declaration = capabilityOf(engine, 'backgroundLedger');
       expect(declaration?.state).toBe('unsupported');
       if (declaration?.state !== 'unsupported') throw new Error(`${engine} backgroundLedger 声明形态不符`);
@@ -397,25 +383,6 @@ describe('pi / qoder：结构上无后台台账（不硬造）', () => {
     expect(driver.finalize().violations).toEqual([]);
   });
 
-  it('qoder：普通回合不产 background.*，回合终态不挂 backgroundPending', async () => {
-    const driver = new QoderTestDriver({ cwd });
-    qoderDrivers.push(driver);
-    await driver.start();
-    const prompt = driver.prompt('run a foreground tool');
-    await vi.waitFor(() => expect(driver.promptPending).toBe(true), { timeout: 15_000 });
-    driver.pushText('working');
-    driver.pushToolCall({ toolCallId: 'tool-qoder-1', title: 'bash', kind: 'other', status: 'in_progress' });
-    driver.pushToolUpdate({ toolCallId: 'tool-qoder-1', status: 'completed', content: [{ type: 'text', text: 'ok' }] });
-    driver.completeTurn();
-    await prompt;
-    await driver.settleChanges();
-
-    expect(driver.events.filter((event) => event.type.startsWith('background.'))).toEqual([]);
-    const ends = eventsOf(driver.events, 'turn.ended');
-    expect(ends).toHaveLength(1);
-    expect(ends[0]?.backgroundPending).not.toBe(true);
-    expect(driver.finalize().violations).toEqual([]);
-  });
 
   it('antigravity：普通 ACP 回合不产 background.*，回合终态不挂 backgroundPending', async () => {
     const source = createEngineEventSource();

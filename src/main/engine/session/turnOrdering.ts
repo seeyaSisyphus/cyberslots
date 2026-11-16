@@ -3,7 +3,12 @@ import type { MessageOp } from '@shared/messageOps';
 
 export function hasOpenToolCards(messages: UnifiedMessage[], turnId: number): boolean {
   return messages.some(
-    (message) => message.kind === 'tool_call' && message.turnId === turnId && (message.status === 'in_progress' || message.status === 'pending'),
+    (message) =>
+      message.kind === 'tool_call' &&
+      message.turnId === turnId &&
+      (message.status === 'in_progress' || message.status === 'pending') &&
+      !message.content?.background &&
+      !message.content?.bgFallbackSettled,
   );
 }
 
@@ -18,7 +23,14 @@ export interface PendingSteerBoundary {
   messageId?: string;
   text: string;
   attachments?: string[];
-  activeTurnId: number;
+  activeTurnId?: number;
+  boundaryReady?: boolean;
+}
+
+interface PendingCancelEntry {
+  count: number;
+  promise: Promise<void>;
+  settle: () => void;
 }
 
 interface CancelQuiescenceEntry {
@@ -36,6 +48,12 @@ export interface TurnOrderingHost {
   adapterEpoch(sessionId: string): number;
   toolCallExists(sessionId: string, toolCallId: string): boolean;
   hasOpenToolCards(sessionId: string, turnId: number): boolean;
+  hasStreamingTail?: (
+    sessionId: string,
+    turnId: number,
+    incomingType?: EngineEvent['type'],
+    incomingMessageId?: string,
+  ) => boolean;
   forward(sessionId: string, event: EngineEvent): void;
   pendingConfirmableSteerIds(sessionId: string): string[];
   cancelConfirmableSteer(sessionId: string, messageId: string): void;
@@ -52,6 +70,7 @@ export type TurnStartOwnership = {
 export class TurnOrdering {
   private readonly dispatchOwners = new Map<string, DispatchOwner>();
   private readonly retiredTurnIds = new Map<string, Set<number>>();
+  private readonly pendingCancels = new Map<string, PendingCancelEntry>();
   private readonly cancelQuiescence = new Map<string, CancelQuiescenceEntry>();
   private readonly pendingSteerBoundaries = new Map<string, PendingSteerBoundary[]>();
   private readonly retiredTurnDrops = new Map<string, number>();
@@ -133,8 +152,45 @@ export class TurnOrdering {
     this.cancelQuiescence.set(sessionId, entry);
   }
 
-  waitCancelQuiescence(sessionId: string): Promise<void> {
-    return this.cancelQuiescence.get(sessionId)?.promise ?? Promise.resolve();
+  beginCancel(sessionId: string): () => void {
+    let entry = this.pendingCancels.get(sessionId);
+    if (!entry) {
+      let settle!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      entry = { count: 0, promise, settle };
+      this.pendingCancels.set(sessionId, entry);
+    }
+    entry.count += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const current = this.pendingCancels.get(sessionId);
+      if (!current || current !== entry) return;
+      current.count -= 1;
+      if (current.count <= 0) {
+        this.pendingCancels.delete(sessionId);
+        current.settle();
+      }
+    };
+  }
+
+  async waitCancelQuiescence(sessionId: string): Promise<void> {
+    for (;;) {
+      const pending = this.pendingCancels.get(sessionId)?.promise;
+      if (pending) {
+        await pending;
+        continue;
+      }
+      const barrier = this.cancelQuiescence.get(sessionId)?.promise;
+      if (barrier) {
+        await barrier;
+        continue;
+      }
+      return;
+    }
   }
 
   settleCancelQuiescence(sessionId: string, turnId: number, reason: 'ended' | 'timeout' | 'closed'): void {
@@ -170,6 +226,18 @@ export class TurnOrdering {
   }
 
   beforeEngineEvent(sessionId: string, event: EngineEvent): void {
+    if (event.type === 'turn.started') {
+      const pending = this.pendingSteerBoundaries.get(sessionId);
+      if (pending?.length) {
+        for (const item of pending) {
+          if (item.activeTurnId === undefined) {
+            item.activeTurnId = event.turnId;
+            item.boundaryReady = true;
+          }
+        }
+      }
+      return;
+    }
     if (event.type === 'turn.ended') {
       this.flushBoundarySteers(sessionId, event.turnId, 'turn-end');
       const messageIds = this.host.pendingConfirmableSteerIds(sessionId);
@@ -189,7 +257,7 @@ export class TurnOrdering {
 
   queueBoundarySteer(sessionId: string, item: PendingSteerBoundary): void {
     const pending = this.pendingSteerBoundaries.get(sessionId) ?? [];
-    pending.push(item);
+    pending.push({ ...item, boundaryReady: item.boundaryReady ?? false });
     this.pendingSteerBoundaries.set(sessionId, pending);
     this.host.log('info', 'steer accepted and held for clean output boundary', {
       sessionId,
@@ -199,22 +267,31 @@ export class TurnOrdering {
     });
   }
 
+  noteSteerBoundary(sessionId: string): void {
+    const pending = this.pendingSteerBoundaries.get(sessionId);
+    if (!pending?.length) return;
+    for (const item of pending) item.boundaryReady = true;
+  }
+
   hasPendingSteer(sessionId: string): boolean {
     return this.pendingSteerBoundaries.has(sessionId);
   }
 
-  private flushBoundarySteers(sessionId: string, turnId: number | undefined, reason: string): void {
+  private flushBoundarySteers(sessionId: string, turnId: number | undefined, reason: string, onlyReady = false): void {
     const pending = this.pendingSteerBoundaries.get(sessionId);
     if (!pending?.length) return;
-    const selected = turnId === undefined ? pending : pending.filter((item) => item.activeTurnId === turnId);
+    const matches = (item: PendingSteerBoundary): boolean =>
+      (turnId === undefined || item.activeTurnId === undefined || item.activeTurnId === turnId) &&
+      (!onlyReady || item.boundaryReady === true);
+    const selected = pending.filter(matches);
     if (selected.length === 0) return;
-    const remaining = turnId === undefined ? [] : pending.filter((item) => item.activeTurnId !== turnId);
+    const remaining = pending.filter((item) => !matches(item));
     if (remaining.length > 0) this.pendingSteerBoundaries.set(sessionId, remaining);
     else this.pendingSteerBoundaries.delete(sessionId);
     for (const item of selected) {
       this.host.forward(sessionId, {
         type: 'user.echo',
-        turnId: item.activeTurnId,
+        turnId: item.activeTurnId ?? turnId ?? 0,
         text: item.text,
         attachments: item.attachments,
         messageId: item.messageId,
@@ -236,7 +313,10 @@ export class TurnOrdering {
     const turnId = event.turnId;
     if (this.host.hasOpenToolCards(sessionId, turnId)) return;
     const newOutput = event.type !== 'tool.upsert' || !this.host.toolCallExists(sessionId, event.toolCallId);
-    if (newOutput) this.flushBoundarySteers(sessionId, turnId, 'before-output');
+    if (!newOutput) return;
+    const incomingMessageId = event.type === 'text.delta' || event.type === 'thinking.delta' ? event.messageId : undefined;
+    const streamingTail = this.host.hasStreamingTail?.(sessionId, turnId, event.type, incomingMessageId) ?? false;
+    this.flushBoundarySteers(sessionId, turnId, 'before-output', streamingTail);
   }
 
   bumpEpoch(sessionId: string): void {
@@ -247,6 +327,11 @@ export class TurnOrdering {
 
   closeSession(sessionId: string): void {
     this.flushBoundarySteers(sessionId, undefined, 'close');
+    const pendingCancel = this.pendingCancels.get(sessionId);
+    if (pendingCancel) {
+      this.pendingCancels.delete(sessionId);
+      pendingCancel.settle();
+    }
     this.settleCancelQuiescence(sessionId, 0, 'closed');
     this.dispatchOwners.delete(sessionId);
     this.retiredTurnIds.delete(sessionId);
@@ -256,6 +341,8 @@ export class TurnOrdering {
   }
 
   clearAll(): void {
+    for (const pendingCancel of this.pendingCancels.values()) pendingCancel.settle();
+    this.pendingCancels.clear();
     for (const entry of this.cancelQuiescence.values()) clearTimeout(entry.timer);
     this.cancelQuiescence.clear();
     this.dispatchOwners.clear();

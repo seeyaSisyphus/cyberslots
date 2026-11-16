@@ -72,12 +72,6 @@ export const ENGINE_DEFAULTS = Object.freeze({
     driverType: 'adapter',
     preserveKeys: Object.freeze(['id', 'toolCallId', 'sessionId']),
   }),
-  qoder: Object.freeze({
-    normalizer: 'qoder.acp',
-    protocolGen: 'qoder.acp.v1',
-    driverType: 'adapter',
-    preserveKeys: Object.freeze(['sessionId', 'id', 'toolCallId', 'jsonrpc', 'sessionUpdate']),
-  }),
   opencode: Object.freeze({
     normalizer: 'opencode.onSse',
     protocolGen: 'opencode.sse.v2',
@@ -169,7 +163,6 @@ export const REQUIRED_CHANNELS = Object.freeze({
   antigravity: Object.freeze(['proc:out', 'proc:in']),
   opencode: Object.freeze(['ws:in']),
   pi: Object.freeze(['rpc:out', 'rpc:in']),
-  qoder: Object.freeze(['rpc:out', 'rpc:in']),
 });
 
 /** 兼容旧导出名（同一份注册表，不另存副本）。 */
@@ -177,7 +170,7 @@ export const REQUIRED_CHANNEL_DIRECTIONS = REQUIRED_CHANNELS;
 
 /** 协议层不把「命令非零退出」映射到状态机的引擎。 */
 export const STATUSLESS_FAILURE_ENGINES = Object.freeze(
-  new Set(['antigravity', 'dsh', 'opencode', 'pi', 'qoder']),
+  new Set(['antigravity', 'dsh', 'opencode', 'pi']),
 );
 
 /** 各引擎 cancel 场景可接受的终态。claude/codex 的适配器发 `interrupted`。 */
@@ -190,7 +183,6 @@ export const CANCEL_STATES = Object.freeze({
   antigravity: Object.freeze(['cancelled']),
   pi: Object.freeze(['cancelled']),
   opencode: Object.freeze(['cancelled']),
-  qoder: Object.freeze(['cancelled', 'interrupted']),
 });
 
 export function acceptedCancelStates(engine) {

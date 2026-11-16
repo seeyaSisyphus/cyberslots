@@ -5,7 +5,6 @@ import type {
   CronRailActResult,
   OpenerAvailability,
   PiCatalogSnapshot,
-  QoderCatalogSnapshot,
   SessionCreateRequest,
   WorktreeDeletePrecheck,
   WorktreePendingSummary,
@@ -39,7 +38,6 @@ import type {
   PermissionMode,
   PiConfigModelView,
   PromptOrigin,
-  QoderCatalogModelView,
   QueuedMessage,
   SessionMeta,
   ShadowRefusal,
@@ -422,10 +420,7 @@ export interface ChatState {
   loadPiCatalog(force?: boolean): Promise<PiCatalogSnapshot | undefined>;
   /** Antigravity ACP 模型目录（主进程一次性 ACP 探针；无活会话时为空）。 */
   antigravityModels: AntigravityCatalogModelView[];
-  loadAntigravityCatalog(force?: boolean): Promise<AntigravityCatalogSnapshot | undefined>;
-  /** Qoder ACP 模型目录（主进程一次性 ACP 探针；无活会话时为空）。 */
-  qoderModels: QoderCatalogModelView[];
-  loadQoderCatalog(force?: boolean): Promise<QoderCatalogSnapshot | undefined>;
+  loadAntigravityCatalog(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot | undefined>;
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
   dshCatalog: DshCatalog | null;
   /** dsh 目录拉取在途标记（源码树形态 dsh web 冷启动可达十几秒 — UI 据此显「读取中」）。 */

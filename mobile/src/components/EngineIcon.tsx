@@ -7,7 +7,7 @@
 
 import { useId } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
 import { coerceEngineId } from '@shared/types';
 
 type EngineId = string;
@@ -64,19 +64,6 @@ export function EngineIcon({
           </linearGradient>
         </defs>
         {wrapInk(<path d={ENGINE_PATHS['omp']} />)}
-      </svg>
-    );
-  }
-  // qoder：官方 favicon Q 标（206×206，fill + 3.5px 描边细节原样内联），随 currentColor。
-  if (id === 'qoder') {
-    return (
-      <svg width={size} height={size} viewBox={QODER_MARK_VIEWBOX} fill="none" aria-hidden="true" className={className}>
-        {wrapInk(
-          <g>
-            <path d={QODER_MARK_PATH} fill="currentColor" fillRule="evenodd" clipRule="evenodd" />
-            <path d={QODER_MARK_STROKE_PATH} fill="none" stroke="currentColor" strokeWidth={QODER_MARK_STROKE_WIDTH} />
-          </g>,
-        )}
       </svg>
     );
   }

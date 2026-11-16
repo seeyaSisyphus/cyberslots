@@ -36,7 +36,6 @@ import {
   type OmpCatalog,
   type OpencodeCatalog,
   type PiConfigModelView,
-  type QoderCatalogModelView,
 } from './types';
 import {
   applyHiddenModels,
@@ -88,7 +87,6 @@ export interface EngineModelSource {
   dshCatalog: DshCatalog | null;
   piModels: readonly PiConfigModelView[];
   antigravityModels: readonly AntigravityCatalogModelView[];
-  qoderModels: readonly QoderCatalogModelView[];
   /** 设置快照：隐藏黑名单经共享 `hiddenModelSlugs` 读取（引擎→字段判断走共享表）。 */
   settings: AppSettings | null | undefined;
   lang: 'zh' | 'en';
@@ -119,7 +117,7 @@ export function claudeModelOptions(
 /** 引擎 → 模型选择项（短名 + provider 分组 + 隐藏过滤）的**唯一枚举入口**。
  *  纯函数：不读 store、不碰 DOM，数据全部由 `src` 注入。 */
 export function enumerateEngineModelOptions(engine: EngineId, src: EngineModelSource): ModelOption[] {
-  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, qoderModels, lang } = src;
+  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, lang } = src;
   const hidden = hiddenModelSlugs(src.settings, engine);
   const visible = (options: ModelOption[]): ModelOption[] => [...applyHiddenModels(options, hidden)];
   const source = engineManifest(engine)?.modelCatalogSource;
@@ -162,7 +160,6 @@ export function enumerateEngineModelOptions(engine: EngineId, src: EngineModelSo
       groupLabel: modelProviderLabel(m.provider),
     }))),
     'antigravity-probe': () => visible(antigravityModels.map((m) => ({ value: m.slug, label: m.displayName ?? m.slug }))),
-    'qoder-probe': () => visible(qoderModels.map((m) => ({ value: m.slug, label: m.displayName ?? m.slug }))),
     'opencode-catalog': () => visible((ocCatalog?.models ?? []).map((m) => ({
       value: m.slug,
       label: m.displayName ?? m.modelID,
@@ -174,7 +171,7 @@ export function enumerateEngineModelOptions(engine: EngineId, src: EngineModelSo
 }
 
 export function engineModelDefault(engine: EngineId, src: EngineModelSource): string {
-  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, qoderModels } = src;
+  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels } = src;
   const source = engineManifest(engine)?.modelCatalogSource;
   if (!source) return '';
   const defaults: Record<EngineModelCatalogSource, () => string> = {
@@ -188,7 +185,6 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
     'dsh-catalog': () => dshCatalog?.models[0]?.slug ?? '',
     'pi-probe': () => piModels[0]?.slug ?? '',
     'antigravity-probe': () => antigravityModels[0]?.slug ?? '',
-    'qoder-probe': () => qoderModels[0]?.slug ?? '',
     'opencode-catalog': () => {
       if (!ocCatalog) return '';
       const hidden = new Set(hiddenModelSlugs(src.settings, engine));
@@ -201,7 +197,7 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
 }
 
 export function engineModelEfforts(engine: EngineId, modelId: string, src: EngineModelSource): string[] {
-  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, qoderModels } = src;
+  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels } = src;
   const source = engineManifest(engine)?.modelCatalogSource;
   if (!source) return [];
   const readers: Record<EngineModelCatalogSource, () => string[] | undefined> = {
@@ -220,7 +216,6 @@ export function engineModelEfforts(engine: EngineId, modelId: string, src: Engin
       const canonical = antigravityCanonicalModelId(modelId, antigravityModels.map((m) => m.slug));
       return antigravityModels.find((m) => m.slug === canonical)?.efforts;
     },
-    'qoder-probe': () => qoderModels.find((m) => m.slug === modelId)?.efforts,
     'omp-catalog': () => {
       const entry = ompCatalog?.models.find((m) => m.slug === modelId);
       if (entry && entry.reasoning === false) return [];
@@ -246,7 +241,6 @@ export function modelDisplayLabel(
     dshCatalog?: DshCatalog | null;
     piModels?: PiConfigModelView[];
     antigravityModels?: AntigravityCatalogModelView[];
-    qoderModels?: QoderCatalogModelView[];
     kimiCatalog?: KimiCatalogModel[];
     kimiModels?: KimiConfigModel[];
     claudeLabels?: Record<string, string> | null;
@@ -282,11 +276,6 @@ export function modelDisplayLabel(
     'antigravity-probe': () =>
       sharedModelDisplayLabel(id, {
         labels: catalogLabelMap(ctx.antigravityModels, (m) => m.slug, (m) => m.displayName),
-        lang,
-      }),
-    'qoder-probe': () =>
-      sharedModelDisplayLabel(id, {
-        labels: catalogLabelMap(ctx.qoderModels, (m) => m.slug, (m) => m.displayName),
         lang,
       }),
     'kimi-catalog': () =>
@@ -340,7 +329,6 @@ const THINKING_FALLBACK_BY_SOURCE: Record<
   'opencode-catalog': catalogThinkingRule(1, false),
   'dsh-catalog': catalogThinkingRule(1, false),
   'antigravity-probe': catalogThinkingRule(1, false),
-  'qoder-probe': catalogThinkingRule(1, false),
   'claude-aliases': () => ({ efforts: CLAUDE_EFFORTS, defaultEffort: 'max' }),
   'omp-catalog': (fb) => {
     const efforts = fb?.efforts?.length ? fb.efforts : OMP_BASE_EFFORTS;

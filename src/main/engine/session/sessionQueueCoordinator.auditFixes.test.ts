@@ -89,7 +89,7 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     workspaces: [],
     opencodeHiddenModels: [],
     ompHiddenModels: [],
-    engineOrder: ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi', 'qoder'] as EngineId[],
+    engineOrder: ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'] as EngineId[],
     engineTurnTimeoutMin: 30,
     engineWireRuntime: false,
     subagentRoles: {},
@@ -98,7 +98,6 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     dshCliPath: '',
     dshSourceDir: '',
     piCliPath: '',
-    qoderCliPath: '',
     antigravityCliPath: '',
     antigravityAutoSwitch: false,
     browserUse: {
@@ -650,5 +649,36 @@ describe('SessionQueueCoordinator / Router / Causality 对抗审计修复回归'
     expect(r2.commandId).toBe('cmd-first');
     expect(h.commandCausality.entryOf('cmd-first')?.status).toBe('queued');
     expect(h.commandCausality.entryOf('cmd-dup')).toBeUndefined();
+  });
+
+  it('B8: 队列项落库后但在引擎受理前中止并已回滚（delivered:false, persisted:true, rolledBack:true）时，绝不提前出队也不遗留 orphaned dispatched 因果项', async () => {
+    vi.useFakeTimers();
+    const h = makeCoordinatorHarness({
+      dispatchDelayMs: 50,
+      promptImpl: async (sid, _text, _atts, _eff, _uid, _origin, _extras, _ack, _skip, cmdId) => {
+        if (cmdId) h.commandCausality.registerDispatch(cmdId, sid, 'queue');
+        return { delivered: false, reason: 'aborted', persisted: true, rolledBack: true, phase: 'marking' };
+      },
+    });
+
+    const enq = h.coordinator.enqueue({ sessionId: 's1', text: 'abort-after-persist', commandId: 'cmd-b8' });
+    await vi.advanceTimersByTimeAsync(60);
+
+    expect(h.outbox.get('s1').map((x) => x.id)).toEqual([enq.enqueued!.id]);
+    expect(h.consumedEvents).toEqual([]);
+    expect(h.commandCausality.entryOf('cmd-b8')?.status).toBe('queued');
+
+    // steerQueued 空闲直发同样遵守同一判据
+    const h2 = makeCoordinatorHarness({
+      promptImpl: async (sid, _text, _atts, _eff, _uid, _origin, _extras, _ack, _skip, cmdId) => {
+        if (cmdId) h2.commandCausality.registerDispatch(cmdId, sid, 'queue');
+        return { delivered: false, reason: 'aborted', persisted: true };
+      },
+    });
+    const enq2 = h2.coordinator.enqueue({ sessionId: 's1', text: 'steer-idle-abort', commandId: 'cmd-b8-steer' });
+    const steerRes = await h2.coordinator.steerQueued('s1', enq2.enqueued!.id);
+    expect(steerRes.outcome).toBe('rejected');
+    expect(h2.outbox.get('s1').map((x) => x.id)).toEqual([enq2.enqueued!.id]);
+    expect(h2.commandCausality.entryOf('cmd-b8-steer')?.status).toBe('queued');
   });
 });

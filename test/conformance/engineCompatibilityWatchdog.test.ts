@@ -50,7 +50,6 @@ import {
   createOmpWatchdogPipeline,
   createOpencodeWatchdogPipeline,
   createPiWatchdogPipeline,
-  createQoderWatchdogPipeline,
   eventsOf,
   FIRE_WINDOW_MS,
   KILL_GRACE_MS,
@@ -62,7 +61,6 @@ import {
   type OmpWatchdogPipeline,
   type OpencodeWatchdogPipeline,
   type PiWatchdogPipeline,
-  type QoderWatchdogPipeline,
   type WatchdogPipeline,
 } from '../helpers/engineCompatibility/watchdogProbe';
 
@@ -796,7 +794,7 @@ describe('omp 看门狗接线（假时钟）', () => {
   });
 });
 
-// ---------------------------------------------------------------- pi / qoder
+// ---------------------------------------------------------------- pi
 
 function piPipeline(): Promise<PiWatchdogPipeline> {
   const sessionDir = join(cwd, '.pi-watchdog-sessions');
@@ -928,145 +926,6 @@ describe('pi 看门狗接线（假时钟）', () => {
   });
 });
 
-function qoderPipeline(): Promise<QoderWatchdogPipeline> {
-  return createQoderWatchdogPipeline({ cwd }).then((pipeline) => {
-    pipelines.push(pipeline);
-    return pipeline;
-  });
-}
-
-describe('qoder 看门狗接线（假时钟，真实 createChannel）', () => {
-  it('fire：静默超时 → 一次公告 + 一次 session/cancel；取消应答后恰好一次 turn.ended', async () => {
-    const pipeline = await qoderPipeline();
-    const prompt = pipeline.prompt('hang this turn');
-    await pumpUntil(() => pipeline.promptPending(), 'qoder prompt pending');
-
-    await advance(FIRE_WINDOW_MS + 1_000);
-    expect(
-      eventsOf(pipeline.driver.events, 'system.notice').filter((event) => /无进展|no progress/i.test(event.text)),
-    ).toHaveLength(1);
-    expect(pipeline.channel.notifications.filter((frame) => frame.method === 'session/cancel')).toHaveLength(1);
-
-    pipeline.completeTurn('cancelled');
-    await prompt;
-    await pipeline.driver.settleChanges();
-    expect(eventsOf(pipeline.driver.events, 'turn.ended')).toHaveLength(1);
-    expect(eventsOf(pipeline.driver.events, 'turn.ended')[0]?.stopReason).toBe('cancelled');
-    expect(pipeline.driver.finalize().violations).toEqual([]);
-
-    // 队列/回合可继续：火灾后的新回合正常开合。
-    const nextPrompt = pipeline.prompt('after watchdog fire');
-    await pumpUntil(() => pipeline.promptPending(), 'qoder prompt pending');
-    expect(eventsOf(pipeline.driver.events, 'turn.started')).toHaveLength(2);
-    pipeline.completeTurn();
-    await nextPrompt;
-    await pipeline.driver.settleChanges();
-    expect(eventsOf(pipeline.driver.events, 'turn.ended')).toHaveLength(2);
-  });
-
-  it('hold：工具在途期间不火灾，结算后按剩余窗口重排', async () => {
-    const pipeline = await qoderPipeline();
-    const prompt = pipeline.prompt('long foreground tool');
-    await pumpUntil(() => pipeline.promptPending(), 'qoder prompt pending');
-    pipeline.pushUpdate({
-      sessionUpdate: 'tool_call',
-      toolCallId: 'tool-qoder-hold',
-      title: 'bash',
-      kind: 'other',
-      status: 'in_progress',
-    });
-
-    await advance(FIRE_WINDOW_MS + 1_000);
-    expect(
-      eventsOf(pipeline.driver.events, 'system.notice').filter((event) => /无进展|no progress/i.test(event.text)),
-    ).toEqual([]);
-
-    pipeline.pushUpdate({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'tool-qoder-hold',
-      status: 'completed',
-      content: [{ type: 'text', text: 'done' }],
-    });
-    await advance(FIRE_WINDOW_MS + 1_000);
-    expect(
-      eventsOf(pipeline.driver.events, 'system.notice').filter((event) => /无进展|no progress/i.test(event.text)),
-    ).toHaveLength(1);
-
-    pipeline.completeTurn('cancelled');
-    await prompt;
-    await pipeline.driver.settleChanges();
-    expect(pipeline.driver.finalize().violations).toEqual([]);
-  });
-
-  it('pause：session/request_permission 挂起期间不火灾，作答后 resume', async () => {
-    const pipeline = await qoderPipeline();
-    const prompt = pipeline.prompt('wait for permission');
-    await pumpUntil(() => pipeline.promptPending(), 'qoder prompt pending');
-    pipeline.pushPermissionRequest('perm-watchdog-1', {
-      toolCall: { toolCallId: 'tool-perm-1', title: 'bash', kind: 'other', status: 'pending' },
-      options: [
-        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
-        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
-      ],
-    });
-    await pumpUntil(
-      () => eventsOf(pipeline.driver.events, 'permission.request').length === 1,
-      'qoder permission.request',
-    );
-
-    await advance(3 * FIRE_WINDOW_MS);
-    expect(
-      eventsOf(pipeline.driver.events, 'system.notice').filter((event) => /无进展|no progress/i.test(event.text)),
-    ).toEqual([]);
-
-    pipeline.answerPermission('perm-watchdog-1', 'once');
-    await advance(FIRE_WINDOW_MS + 1_000);
-    expect(
-      eventsOf(pipeline.driver.events, 'system.notice').filter((event) => /无进展|no progress/i.test(event.text)),
-    ).toHaveLength(1);
-
-    pipeline.completeTurn('cancelled');
-    await prompt;
-    await pipeline.driver.settleChanges();
-    expect(pipeline.driver.finalize().violations).toEqual([]);
-  });
-
-  it('kill：宽限期满 → 一次强杀错误（qoder-watchdog）+ 一次 error 终态 + closed', async () => {
-    const pipeline = await qoderPipeline();
-    const prompt = pipeline.prompt('engine is wedged');
-    await pumpUntil(() => pipeline.promptPending(), 'qoder prompt pending');
-    await advance(FIRE_WINDOW_MS + 1_000);
-    await advance(KILL_GRACE_MS + 1_000);
-    const kills = watchdogErrorsOf(pipeline.driver.events, 'qoder-watchdog');
-    expect(kills).toHaveLength(1);
-    expect(kills[0]).toMatchObject({ source: 'provider', transient: true });
-    expect(
-      eventsOf(pipeline.driver.events, 'turn.ended').filter((event) => event.stopReason === 'error'),
-    ).toHaveLength(1);
-    await pumpUntil(
-      () =>
-        eventsOf(pipeline.driver.events, 'session.status').some(
-          (event) => event.status === 'closed' && event.detail === 'engine-exited',
-        ),
-      'qoder session.status closed',
-    );
-    await prompt;
-    await pipeline.driver.settleChanges();
-    expect(eventsOf(pipeline.driver.events, 'turn.ended')).toHaveLength(1);
-  });
-
-  it('dispose 撤防：销毁后推进再久也不再火灾', async () => {
-    const pipeline = await qoderPipeline();
-    const prompt = pipeline.prompt('dispose while running');
-    await pumpUntil(() => pipeline.promptPending(), 'qoder prompt pending');
-    await pipeline.dispose();
-    await prompt;
-    await advance(2 * 60 * 60_000);
-    expect(
-      eventsOf(pipeline.driver.events, 'system.notice').filter((event) => /无进展|no progress/i.test(event.text)),
-    ).toEqual([]);
-  });
-});
 
 // ---------------------------------------------------------------- opencode
 

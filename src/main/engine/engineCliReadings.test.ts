@@ -21,14 +21,13 @@ function snapshot(over: Partial<EngineConfigsSnapshot> = {}): EngineConfigsSnaps
     claude: { installed: false },
     dsh: { installed: false },
     pi: { installed: false },
-    qoder: { installed: false },
     antigravity: { installed: false },
     ...over,
   };
 }
 
 describe('engineCliReadingFromSnapshot — installed 口径', () => {
-  it.each(['opencode', 'dsh', 'pi', 'qoder'] as const)(
+  it.each(['opencode', 'dsh', 'pi'] as const)(
     '%s：快照 installed=false 原样透传（计划层据此判 not-installed）',
     (engine) => {
       expect(engineCliReadingFromSnapshot(snapshot(), engine)).toEqual({
@@ -94,18 +93,9 @@ describe('engineCliReadingFromSnapshot — installed 口径', () => {
     ).toMatchObject({ installed: true, version: '1.0.0' });
   });
 
-  it('qoder：版本与安装态同时给出', () => {
-    expect(
-      engineCliReadingFromSnapshot(
-        snapshot({ qoder: { installed: true, version: '1.1.82', cliPath: '/home/x/.local/bin/qodercli' } }),
-        'qoder',
-      ),
-    ).toEqual({ version: '1.1.82', installed: true });
-  });
-
-  it('全引擎映射覆盖 9 个引擎（EngineManifest 编译期穷举）', () => {
+  it('全引擎映射覆盖 8 个引擎（EngineManifest 编译期穷举）', () => {
     expect(Object.keys(engineCliReadingsFromSnapshot(snapshot())).sort()).toEqual(
-      ['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi', 'qoder'].sort(),
+      ['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi'].sort(),
     );
   });
 });

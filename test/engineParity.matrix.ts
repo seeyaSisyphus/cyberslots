@@ -328,7 +328,6 @@ export const PARITY_ENGINES: readonly EngineId[] = [
   'claude',
   'dsh',
   'pi',
-  'qoder',
   'antigravity',
 ];
 
@@ -366,11 +365,11 @@ const W = (reason: string): Cell => ({ kind: 'waived', reason });
  * 由 G0 断言双向相等 —— 这是「新增引擎必须逐面表态」的强制点。
  */
 export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
-  'registry.engineLabels': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'registry.engineLabels': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
-  'registry.mcpToolSupport': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'registry.mcpToolSupport': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
-  'registry.planModeSupport': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'registry.planModeSupport': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
   'registry.mcpEngineId': {
     kimi: R,
@@ -380,7 +379,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     dsh: W('dsh 共享 server 无 per-session 注入面，启动即 logDegraded'),
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
   'registry.engineGlyphs': {
     kimi: R,
@@ -391,9 +390,8 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: R,
     pi: W('pi 品牌 mark 走 PI_MARK_PATHS 官方三色多 path 分支（表按 Exclude 收窄，刻意不在单 path 表内），图标仍由 EngineIcon 渲染'),
     antigravity: W('Antigravity 官方拱线走 AGY_ARCH_PATH + AGY_STOPS 专用渐变描边分支（单 path 表按 Exclude 收窄），图标仍由双端 EngineIcon 渲染'),
-    qoder: W('qoder 品牌 mark 走 QODER_MARK_PATH + QODER_MARK_STROKE_PATH 官方 favicon 两条 path 专用分支（单 path 表按 Exclude 收窄），图标仍由 EngineIcon 渲染'),
   },
-  'registry.engineHintKeys': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'registry.engineHintKeys': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
   'registry.enginePseudoWsKeys': {
     kimi: R,
@@ -404,7 +402,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: R,
     pi: R,
     antigravity: W('agy ACP 的 session/new 与 initialize 均自报 additionalDirectories，属原生多根，不需要「伪工作区」提示'),
-    qoder: W('qoder ACP 的 session/new 有 additionalDirectories（initialize 的 sessionCapabilities 自报），属原生多根，不需要「伪工作区」提示'),
   },
   'registry.engineBuiltinAgents': {
     kimi: W('kimi 无编译期内置角色：子代理走统一 secondary_model 档，不存在「引擎硬编码、本端改不动」的具名代理'),
@@ -415,11 +412,10 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: W('dsh 无编译期内置代理名（spawn provider 是宿主插件，不向本端暴露具名代理），无内置代理可登记'),
     pi: W('Pi 无编译期内置代理名：工具面是 read/bash/edit/write/grep/find/ls 等扁平工具，没有「引擎硬编码、本端改不动」的具名代理可登记'),
     antigravity: W('agy ACP 不暴露 CLI 编译期内置代理台账；本端不登记不可改写的内置代理，自定义 agent 由 CLI 自有文件管理'),
-    qoder: W('ACP 的 agents 字段是客户端自定义注册面，不暴露 CLI 编译期内置代理台账；本端不登记不可改写的内置代理'),
   },
-  'registry.defaultEngineOrder': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'registry.defaultEngineOrder': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
-  'registry.settingsEngineIds': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'registry.settingsEngineIds': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
   'registry.subagentCapabilities': {
     kimi: R,
@@ -430,7 +426,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: W('dsh 的子代理是宿主级 spawn（无逐角色模型定义面）：其 `subagent` 工具只有 description/prompt 入参，`subagent/descriptor` 的 agentModel 在**子会话**里，本端不在父会话侧改写'),
     pi: W('Pi 核心无子代理工具与 agent 定义面：模型不能派生子会话，逐角色模型入口会造出永不下发/永不出卡的假入口'),
     antigravity: W('agy 有 invoke_subagent，但 ACP 的 session/new 没有逐角色模型定义面（只有 mcpServers/additionalDirectories），设置页不渲染逐角色编辑器'),
-    qoder: W('qoder 有 Task 子代理，但 ACP 的 session/new 没有逐角色模型定义面（只有 mcpServers/additionalDirectories），设置页不渲染逐角色编辑器'),
   },
   'registry.builtinSubagentRoles': {
     kimi: W('kimi 无出厂角色表：其子代理走「统一模型」unified 档（引擎级 secondary_model），无逐角色语义'),
@@ -441,7 +436,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: W('同 subagentCapabilities：无逐角色定义面（子代理角色由宿主的 spawn provider 决定，本端不可配置）'),
     pi: W('Pi 无出厂子代理角色表（无子代理概念），不存在逐角色语义'),
     antigravity: W('agy 的内置代理由 CLI 自身提供，ACP 不暴露角色目录；本端无出厂角色表可登记（不写用户 agent 文件）'),
-    qoder: W('qoder 的内置代理由 CLI 自身提供，ACP 不暴露角色目录；本端无出厂角色表可登记（与 claude 的 restore 模板路径不同）'),
   },
   'registry.builtinRoleInherit': {
     kimi: W('无出厂角色表，故无别名语义需要声明（同 builtinSubagentRoles）'),
@@ -452,7 +446,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: W('dsh 的子代理无角色定义层：`subagent` 工具只有 description/prompt，descriptor 里的 agentModel 在子会话侧，不存在 inherit 别名语义'),
     pi: W('Pi 无子代理角色定义面，不存在 inherit 别名语义'),
     antigravity: W('无出厂角色表，故无「别名 → 真实模型」映射需要声明（同 builtinSubagentRoles）'),
-    qoder: W('无出厂角色表，故无「别名 → 真实模型」映射需要声明（同 builtinSubagentRoles）'),
   },
   'registry.cwdBound': {
     kimi: W('kimi 的 engineSessionId 全局唯一，resume 与 cwd 无关（会话存储不按目录分项目）'),
@@ -465,7 +458,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     // antigravity 已接：ACP session/load 的 sessionParams 携带 cwd，换目录后 resume 会把工具钉在
     // 旧 conversation 的 cwd —— 2026-11-10 起登记进 CWD_BOUND_SESSION_ENGINES（见 sessionCwdBinding.ts 文件头）。
     antigravity: R,
-    qoder: R,
   },
   'registry.contextSeedSysPrompt': {
     kimi: R,
@@ -476,7 +468,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: R,
     pi: W('Pi 有真注入面（--append-system-prompt）：入名单会与真注入双份重复，故刻意不入（与 claude/omp 同口径）'),
     antigravity: W('agy 有真注入面（_meta.antigravity.systemPrompt.append，session/new/load/resume），入名单会与真注入双份重复'),
-    qoder: R,
   },
   'registry.nativeSlash': {
     kimi: R,
@@ -486,7 +477,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     dsh: W('dsh 不入 NATIVE_SLASH_ENGINES：它没有「引擎自解析斜杠原文」的通道（0.1.2 起宿主 prompt 通道不再拦截斜杠），命令改走**命令注册表** commands/list → commands/execute 派发'),
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
   'registry.mcpEngineIds': {
     kimi: R,
@@ -496,7 +487,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     dsh: W('dsh 共享 server 无 per-session 注入面，启动即 logDegraded'),
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
   'registry.docOverrideEngines': {
     kimi: R,
@@ -512,7 +503,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: W('dsh 未声明 nativeDocumentExtensions → 覆盖不可达（同 codex）'),
     pi: W('Pi 未声明 nativeDocumentExtensions（prompt 只收文本与图片块），文档覆盖开关对它不可达 —— 不入名单是正确态（与 codex 同判据）'),
     antigravity: W('agy 未声明 nativeDocumentExtensions（ACP prompt 只有 text/image/resource_link）→ 文档覆盖开关对它不可达，不入名单是正确态'),
-    qoder: W('qoder 未声明 nativeDocumentExtensions（ACP prompt 只有 text/image/resource_link）→ 文档覆盖开关对它不可达，不入名单是正确态'),
   },
   'registry.buildAdapter': {
     kimi: R,
@@ -522,7 +512,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     dsh: R,
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
 
   'fallback.contextWindowForModel': {
@@ -533,7 +523,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     dsh: R,
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
   'fallback.thinkingTier': {
     kimi: R,
@@ -543,7 +533,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     dsh: R,
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
   'fallback.engineModelCatalog': {
     kimi: R,
@@ -555,7 +545,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     dsh: R,
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
   'fallback.settingEffectToast': {
     kimi: R,
@@ -567,7 +557,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     // 热切权限预设 + auto/yolo 自动放行挂起审批），不再落 default 显示 codex 文案。
     dsh: R,
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
   'fallback.settingsSubagents': {
     // **核实后撤诉**（原 fixTask 的前提不成立）：① kimi 走 unified 单卡
@@ -583,7 +573,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: W('无逐角色子代理模型能力，设置页不渲染该区'),
     pi: W('Pi 无子代理能力（见 subagentCapabilities）：设置页不渲染逐角色编辑器，不存在落到别家模型源的问题'),
     antigravity: W('agy 无逐角色子代理模型能力（ACP 无该面），设置页不渲染逐角色编辑器'),
-    qoder: W('qoder 无逐角色子代理模型能力（ACP 无该面），设置页不渲染逐角色编辑器'),
   },
   'fallback.settingsViewSysPrompt': {
     // 现已统一由各引擎 `.manifest.ts` 显式声明 `systemPromptInjection`（'developer' | 'context-seed' | 'append'）。
@@ -595,7 +584,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: R,
     pi: R,
     antigravity: R,
-    qoder: R,
   },
   'fallback.raceReadOnlyMode': {
     kimi: R,
@@ -606,7 +594,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: R,
     pi: R,
     antigravity: R,
-    qoder: R,
   },
   'fallback.engineDefaultEfforts': {
     // 真源 `@shared/engineModelCatalog.engineDefaultEfforts`：只列 codex/claude/omp/pi
@@ -621,7 +608,6 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: R,
     pi: R,
     antigravity: R,
-    qoder: R,
   },
   'fallback.engineEffortsFor': {
     // 撤诉（已核实并成文）：本函数是**运行时目录型**水合器 —— omp/opencode/dsh 的档位值域
@@ -635,19 +621,19 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: W('claude 的档位来自静态表 CLAUDE_EFFORTS（rpcHandler 的 claude 分支），不走运行时目录水合'),
     dsh: R,
     pi: R,
-    antigravity: R, qoder: R,
+    antigravity: R,
   },
-  'fallback.planStreamsAsText': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'fallback.planStreamsAsText': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
-  'fallback.trustConsequence': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'fallback.trustConsequence': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
 
   // 能力面：**逐引擎都必须表态**（新引擎漏填 = G0 直接红）。
   // 这两面的真伪由 engineCapability.rules 核对，矩阵只保证「引擎被提到」。
-  'capability.matrix': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'capability.matrix': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
-  'capability.consumed': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'capability.consumed': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
-  'registry.turnSettleQuietMs': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R, qoder: R,
+  'registry.turnSettleQuietMs': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
 };

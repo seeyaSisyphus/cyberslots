@@ -31,6 +31,7 @@ import {
   MainEnvelopeSequencer,
   advanceEnvelopeCursor,
   envelopeCursorKey,
+  isSequenceStale,
   type EnvelopeCursor,
 } from '@shared/envelopeSequence';
 import {
@@ -975,10 +976,14 @@ export class RemoteService {
 
   private ingestEnvelope(env: EngineEventEnvelope): void {
     const cursorKey = envelopeCursorKey(env.sessionId, env.lane ?? 'session');
-    if (!advanceEnvelopeCursor(this.envelopeCursors, cursorKey, env.producerEpoch, env.seq)) return;
+    if (isSequenceStale(this.envelopeCursors.get(cursorKey), env.producerEpoch, env.seq)) return;
     const ev = env.event;
     const meta = this.metaOf(env.sessionId);
-    if (env.resync) projectEnvelopeResync(meta, env, { invalidateRuntime: (id) => this.invalidateRuntime(id), markUpdated: (id) => this.markUpdated(id), invalidate: (id) => this.push('session.invalidate', { sessionId: id }) });
+    if (env.resync) {
+      projectEnvelopeResync(meta, env, { invalidateRuntime: (id) => this.invalidateRuntime(id), markUpdated: (id) => this.markUpdated(id), invalidate: (id) => this.push('session.invalidate', { sessionId: id }) });
+      advanceEnvelopeCursor(this.envelopeCursors, cursorKey, env.producerEpoch, env.seq);
+      return;
+    }
     if (meta) {
       if (ev.type === 'session.meta' && typeof ev.patch.engine === 'string') {
         this.invalidateRuntime(meta.id);
@@ -1178,6 +1183,7 @@ export class RemoteService {
           dispatchAborted: (params) => this.push('session.dispatchAborted', params),
         });
     }
+    advanceEnvelopeCursor(this.envelopeCursors, cursorKey, env.producerEpoch, env.seq);
   }
 
   /** runtime 视图折叠缓存句柄：miss 时建空态（models/modes 在 selectRuntimeView 由 meta 兜底）。 */
@@ -1240,7 +1246,7 @@ export class RemoteService {
     if (meta && isRemoteVisible(meta)) {
       this.push('session.runtime', {
         sessionId,
-        runtime: { retry: undefined },
+        runtime: { retry: null },
         partial: true,
         ...this.nextRuntimeSeq(sessionId),
       });

@@ -11,7 +11,6 @@ import { KIMI_PLUGIN } from './kimi.plugin';
 import { OMP_PLUGIN } from './omp.plugin';
 import { OPENCODE_PLUGIN } from './opencode.plugin';
 import { PI_PLUGIN } from './pi.plugin';
-import { QODER_PLUGIN } from './qoder.plugin';
 import type { MainEnginePlugin } from './types';
 
 export type {
@@ -43,7 +42,6 @@ export const ENGINE_PLUGINS: Readonly<Record<EngineId, MainEnginePlugin>> = {
   claude: CLAUDE_PLUGIN,
   dsh: DSH_PLUGIN,
   pi: PI_PLUGIN,
-  qoder: QODER_PLUGIN,
 };
 
 export function enginePlugin(engine: EngineId | string | undefined): MainEnginePlugin | undefined {

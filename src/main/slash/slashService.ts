@@ -435,7 +435,7 @@ export type RegistryCommandInfo = SlashCommandInfo & { source?: string };
  *  + skill:name 引擎侧解析）与 KAP（适配器拦截走 :activate）；
  *  **omp**（`available_commands_update` 推送命令目录即自解析的证据）——
  *  同样透传，不得让客户端展开。 */
-const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp', 'antigravity', 'pi', 'qoder']);
+const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp', 'antigravity', 'pi']);
 // 豁免说明：本集合 = 引擎自解析斜杠文本的**透传短路**，与能力表的
 // `nativeSlashCommand` / `nativeSkillPrompt` 面正交；membership 由
 // test/engineParity 的 registry.nativeSlash 面看守，刻意不建 32 面表新 face

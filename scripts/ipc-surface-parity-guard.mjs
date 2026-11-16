@@ -81,17 +81,23 @@ function isProductionFile(rel) {
 
 function listTrackedFiles(root, dir) {
   try {
-    const out = execFileSync('git', ['ls-files', '--', dir], {
+    const out = execFileSync('git', ['ls-files', '-z', '--', dir], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
+    const deletedOut = execFileSync('git', ['ls-files', '-z', '--deleted', '--', dir], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const deleted = new Set(deletedOut.split('\0').map((s) => s.trim()).filter(Boolean));
     return {
       ok: true,
       files: out
-        .split('\n')
+        .split('\0')
         .map((s) => s.trim())
-        .filter(Boolean)
+        .filter((rel) => rel && !deleted.has(rel))
         .map((rel) => path.join(root, rel)),
     };
   } catch {
@@ -1155,10 +1161,30 @@ const AGGREGATES = {
     assert(warn.status === 0, `--warn 应 exit 0，实际 ${warn.status}`);
   });
 
+  check('工作区已删的已跟踪文件不触发无法读取假红', () => {
+    setup();
+    writeFixture(tmp, 'src/main/retired.ts', 'export const retired = 1;\n');
+    execFileSync('git', ['init'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    rmSync(path.join(tmp, 'src/main/retired.ts'));
+    const r = analyze(tmp, { floors });
+    assert(r.problems.length === 0, r.problems.join('; '));
+  });
+
+  check('非删除的不可读已跟踪路径仍必红', () => {
+    setup();
+    writeFixture(tmp, 'src/main/broken.ts', 'export const broken = 1;\n');
+    execFileSync('git', ['init'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    rmSync(path.join(tmp, 'src/main/broken.ts'));
+    mkdirSync(path.join(tmp, 'src/main/broken.ts'), { recursive: true });
+    const r = analyze(tmp, { floors });
+    assert(r.problems.some((p) => p.includes('无法读取 main 文件：src/main/broken.ts')), r.problems.join('; '));
+  });
+
   rmSync(tmp, { recursive: true, force: true });
 
-  if (results.length < 41) problems.push(`[selftest] 夹具数量不足（期望至少 41 组，实际 ${results.length}）`);
-
+  if (results.length < 43) problems.push(`[selftest] 夹具数量不足（期望至少 43 组，实际 ${results.length}）`);
   const failed = results.filter((r) => r.startsWith('FAIL'));
   if (failed.length === 0) {
     log(`[ipc-parity] selftest OK — ${results.length} 组夹具（含接线不变量）全部命中`);

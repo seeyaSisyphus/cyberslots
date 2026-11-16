@@ -43,15 +43,9 @@ vi.mock('../config/engineConfigs', () => ({
 // 工厂只捕获绑定、读发生在 async 调用时，故模块级 `let` 声明在其后也安全。
 let ompModels: Array<{ slug: string; provider: string; providerName?: string; modelID: string; displayName?: string }> = [];
 vi.mock('../engine/ompShared/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
-// qoder 段：与 omp 同理桩成秒回空目录。否则会真实 spawn qodercli；本文件用
-// fake timers，真实探针的超时计时不会推进，用例永远不结束（2026-11-05 实测）。
 vi.mock('./antigravityAccounts', async (importOriginal) => ({
   ...await importOriginal<typeof import('./antigravityAccounts')>(),
   warmAntigravityAccountCatalog: () => ({ raw: Promise.resolve({ models: [] }), settled: Promise.resolve({ models: [] }) }),
-}));
-vi.mock('../engine/qoder/qoderCatalogProbe', () => ({
-  warmQoderCatalog: async () => ({ ok: true, models: 0, cliIdentity: 'test-qoder' }),
-  qoderCatalogSnapshotFromProbe: () => ({ models: [] }),
 }));
 
 import type { AppSettings } from '@shared/types';

@@ -705,7 +705,7 @@ export class SessionUsageLedgerCoordinator {
       totals.outputTokens += r.output;
       totals.cachedTokens += r.cached;
       totals.costUsd += cost;
-      if (engine !== 'vision' && engine !== 'titlegen') {
+      if (engine !== 'vision' && engine !== 'titlegen' && engine !== 'qoder') {
         let eb = byEngineMap.get(engine);
         if (!eb) {
           eb = { engine, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };

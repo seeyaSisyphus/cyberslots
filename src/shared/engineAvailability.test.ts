@@ -12,16 +12,14 @@ const snap = {
   claude: { installed: true },
   dsh: { installed: false },
   pi: { installed: true },
-  qoder: { installed: false },
 } as unknown as EngineConfigsSnapshot;
 
 describe('engineAvailabilityFromSnapshot', () => {
   it('按各自安装/配置事实映射全引擎，缺 Antigravity 段时保守为不可用', () => {
     const result = engineAvailabilityFromSnapshot(snap);
-    expect(Object.keys(result).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi', 'qoder']);
+    expect(Object.keys(result).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
     expect(result.antigravity).toBe(true);
     expect(result.codex).toBe(false);
-    expect(result.qoder).toBe(false);
     const { antigravity: _removed, ...withoutAntigravity } = snap;
     expect(engineAvailabilityFromSnapshot(withoutAntigravity as EngineConfigsSnapshot).antigravity).toBe(false);
     const { pi: _pi, ...withoutPi } = snap;

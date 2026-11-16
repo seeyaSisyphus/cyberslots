@@ -57,6 +57,7 @@ import type {
   ToolCallStatus,
   WorkflowRunView,
 } from './types';
+import type { AntigravityAccountSlotId } from './antigravity';
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { ErrorDetail } from './errorDetail';
 import type { RemoteSubagentActivity } from './subagentLiveness';
@@ -481,6 +482,8 @@ export interface SessionSummary {
   planMode: boolean;
   /** dsh 会话的 agent preset（仅 dsh 有值）；渲染层据此显示当前模式。 */
   agentPreset?: string;
+  /** Antigravity 多账号会话绑定的账号槽位（非 antigravity 会话缺省）。 */
+  antigravityAccountSlot?: AntigravityAccountSlotId;
   unread?: boolean;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，手机端归档入口需据此禁用/提示。 */
@@ -523,6 +526,7 @@ export type SafeSessionMeta = Pick<
   | 'permissionMode'
   | 'planMode'
   | 'agentPreset'
+  | 'antigravityAccountSlot'
   | 'status'
   | 'createdAt'
   | 'updatedAt'
@@ -1274,7 +1278,7 @@ export interface SessionRuntimeView {
     phase: 'waiting' | 'running' | 'exhausted';
     message?: string;
     nextAt?: number;
-  };
+  } | null;
   /** 本会话的子代理模型（会话级覆盖 ⊕ 全局角色表，已折叠 inherit）；
    *  appliesOnSuspend=true 表示改动要等引擎挂起才生效（codex/omp）。
    *  引擎无逐角色能力 / 无角色时缺省。 */

@@ -11,7 +11,6 @@
  */
 
 import type { GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
-import type { EmittedEventSink } from './ir/lifecycleKernel';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
  *  · `cancelled`   —— 引擎已撤销，该输入不会再进入当前回合；
@@ -61,9 +60,8 @@ export interface EngineAdapter {
    *
    *  **dispose 仍会做内部结算**（结清挂起 UI、给未完成回合补终态），逐引擎实际
    *  产出（2026-11 生命周期矩阵核对，改动实现时同步更新本清单）：
-   *   · `dsh` / `omp` / `antigravity` / `pi` —— 未完成回合补发 `turn.ended`；
-   *     `pi` 另先发 `error`（adapter disposed），qoder 只发 `session.status closed`
-   *     （不补回合终态）；
+   *   · `dsh` / `omp` / `antigravity` / `pi` —— 未完成回合补发 `turn.ended`
+   *     （`pi` 另先发 `error` adapter disposed）；
    *   · `kimi` / `claude` / `codex` / `opencode` —— 只做内部清理，不广播业务终态。
    *  这些帧只服务适配器自身状态机，**不是业务终态**：消费方（SessionManager）在
    *  适配器换代时推进事件世代，旧代 sink 发出的帧在入口丢弃，不得折叠、广播、
@@ -330,6 +328,21 @@ export interface Continuable {
   continueTurn(): Promise<boolean>;
 }
 
+/**
+ * 提示前预处理 facet（契约 486）：在持久化用户消息前先完成慢预处理（如转录游标同步与档位切换）并抑制残帧抢占 dispatchOwner。
+ */
+export interface PromptPreparable {
+  preparePrompt(effort?: string, token?: string): Promise<void>;
+  cancelPreparedPrompt?(token?: string): void;
+}
+
+/**
+ * 非逐条确认引擎的干净切段边界通知 facet（契约 486）：step / turn / 非助手 message 边界就绪时通知宿主放行排队的 steer 气泡，避免在流式句子中间切段。
+ */
+export interface SteerBoundaryNotifying {
+  setSteerBoundaryListener(listener?: () => void): void;
+}
+
 /** 全部独立 facet 的可选并集。 */
 export type EngineAdapterFacets = Partial<
   CancelableEngineRetry &
@@ -350,7 +363,9 @@ export type EngineAdapterFacets = Partial<
     ContextWindowAware &
     SubagentInspectable &
     NativeInjectable &
-    Continuable
+    Continuable &
+    PromptPreparable &
+    SteerBoundaryNotifying
 >;
 
 /** 宿主持有的适配器完整句柄（核心必选面 + 可选能力 facets）。 */
@@ -455,5 +470,11 @@ export function asContinuable(adapter: FacetedEngineAdapter | undefined): Contin
   return hasMethod(adapter, 'continueTurn') ? adapter : undefined;
 }
 
-/** @deprecated 请统一使用 `EmittedEventSink`（仅保留兼容冻结引擎 qoder）。 */
-export type EngineEventSink = EmittedEventSink;
+export function asPromptPreparable(adapter: FacetedEngineAdapter | undefined): PromptPreparable | undefined {
+  return hasMethod(adapter, 'preparePrompt') ? adapter : undefined;
+}
+
+export function asSteerBoundaryNotifying(adapter: FacetedEngineAdapter | undefined): SteerBoundaryNotifying | undefined {
+  return hasMethod(adapter, 'setSteerBoundaryListener') ? adapter : undefined;
+}
+

@@ -42,10 +42,11 @@ export function foldMobileRuntimePush(
   // 缓存的 models / usage 抹空，直到下次懒唤醒才有完整投影。半帧一律合并，
   // 完整投影仍整帧替换（保持既有的「缺键即清空」语义）。
   const base = payload.partial === true ? { ...(prevView ?? ({} as SessionRuntimeView)), ...view } : view;
+  const normalized = base.retry === null ? (({ retry: _dropped, ...rest }) => rest)(base) : base;
   const merged: SessionRuntimeView =
     producerEpoch !== undefined && runtimeSeq !== undefined
-      ? { ...base, producerEpoch, runtimeSeq }
-      : base;
+      ? { ...normalized, producerEpoch, runtimeSeq }
+      : normalized;
   return { sessionId: sid, merged, usage: view.usage };
 }
 

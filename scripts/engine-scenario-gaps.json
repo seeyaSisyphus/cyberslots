@@ -23,15 +23,16 @@
     {
       "scenario": "assistant-stream-text",
       "kind": "extra-evidence",
-      "reason": "dsh 专有的逐字流/用量结算录制（chunk 嵌套层级与 attemptId 位置漂移回归），不进通用 10 场景基线，由 dsh 公开管线用例引用。（本轮已用当前 dsh 0.2.2-rc.1 重录，dsh 夹具版本已统一。）",
+      "reason": "dsh 专有的逐字流/用量结算录制（0.2.2-rc.1 真机重录，已接入 DshAdapter + EngineTestDriver 与公开管线用例）。",
       "evidence": [
+        "test/snapshot/dsh.replay.test.ts",
         "test/conformance/publicPipeline.dsh.test.ts"
       ]
     },
     {
       "scenario": "snapshot-projections",
       "kind": "extra-evidence",
-      "reason": "dsh follow 首帧快照投影录制（模型/上下文压力/goal/todos/plan 五投影）。由 dsh.replay 动态发现并回放，且带场景级断言：必须解出 followSnapshot、带历史窗口与 contextPressure 投影。（本轮已用当前 dsh 0.2.2-rc.1 重录，dsh 夹具版本已统一。）",
+      "reason": "dsh follow 首帧快照投影录制（0.2.2-rc.1 真机重录），由 dsh.replay 通过真实 DshAdapter + EngineTestDriver 回放并断言 followSnapshot。",
       "evidence": [
         "test/snapshot/dsh.replay.test.ts"
       ]
@@ -39,9 +40,17 @@
     {
       "scenario": "tool-result-v4",
       "kind": "extra-evidence",
-      "reason": "dsh tool/call → tool/result 两代形态与中断补偿录制（v4 一等工具消息 / v3 ToolResultBlock 包装）。由 dsh.replay 的 listScenarios 动态发现并回放，且带场景级断言：结果帧必须能按 callId 对回调用卡（防调用卡永远停在 in_progress）。（本轮已用当前 dsh 0.2.2-rc.1 重录，dsh 夹具版本已统一。）",
+      "reason": "dsh tool/call → tool/result 工具卡对账录制（0.2.2-rc.1 真机重录），由 dsh.replay 通过真实 DshAdapter + EngineTestDriver 回放并断言 callId 对账。",
       "evidence": [
         "test/snapshot/dsh.replay.test.ts"
+      ]
+    },
+    {
+      "scenario": "todowrite",
+      "kind": "extra-evidence",
+      "reason": "opencode todowrite 工具到 plan.update 投影的真机录制（2.2.7），由 opencode.replay 通过真实 OpencodeAdapter + EngineTestDriver 回放并校验不变量。",
+      "evidence": [
+        "test/snapshot/opencode.replay.test.ts"
       ]
     },
     {
@@ -106,7 +115,7 @@
     {
       "scenario": "steer",
       "kind": "deferred-baseline",
-      "reason": "steer 已由五个 T1 引擎录制（claude / codex / dsh / kimi / omp）及两个 T2 引擎录制（opencode / pi）；main 提交 780697b6 已将 antigravity.steer 降级 unsupported（qoder 亦无 steer 通道），因此 steer 退出共享基础矩阵并由 extras 按支持引擎逐家要求。",
+      "reason": "steer 已由五个 T1 引擎录制（claude / codex / dsh / kimi / omp）及两个 T2 引擎录制（opencode / pi）；main 提交 780697b6 已将 antigravity.steer 降级 unsupported，因此 steer 退出共享基础矩阵并由 extras 按支持引擎逐家要求。",
       "evidence": [
         "test/snapshot/claude.replay.test.ts",
         "test/snapshot/codex.appServer.replay.test.ts",
@@ -156,39 +165,9 @@
       "reason": "pi 的 compact 只按「可压缩的会话内容」判定，单轮长提示词不构成历史：实测单轮 70k / 120k token（335KB / 526KB 提示词）仍回「会话内容太少，无需压缩」，说明阈值看**多轮累积的对话历史**而非单条上下文占用；录制器只跑单轮 prompt，要触发需先有多轮真实会话（成本与稳定性都不可控）。"
     },
     {
-      "engine": "qoder",
-      "scenario": "plan",
-      "reason": "qoder 的 ACP `session/new` 只返回 default/acceptEdits/auto/dontAsk/yolo 五个模式，没有 plan 档；适配器的计划模式走模式切换，引擎侧不存在「计划模式」状态，调用直接报错。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "question",
-      "reason": "qoder 适配器的 permission 通路固定 `isQuestion:false`（QoderAdapter.ts:1263/1270），ACP 侧没有提问帧映射 —— 不是提示词问题，是这条引擎**没有提问面**（与 qoder 的「无提问能力」一致）。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "steer",
-      "reason": "QoderAdapter 没有 steer 通道（无 steer/补充指令 API），录制器会直接报「该适配器没有 steer 通道」。"
-    },
-    {
-      "engine": "antigravity",
-      "scenario": "steer",
-      "reason": "main 提交 780697b6 已移除 AntigravityAdapter.steer 并发双 prompt 通道并将 antigravity.steer / steerAck 降级 unsupported，录制器会拒绝无 steer 通道的适配器。"
-    },
-    {
       "engine": "opencode",
       "scenario": "shell-error",
       "reason": "opencode 把「命令非零退出」记为 `session.tool.success`（终态卡 status=completed），错误只出现在正文而正文一律脱敏成占位串 —— 失败分支在状态机层不可判，硬录只能产出弱证据。"
-    },
-    {
-      "engine": "qoder",
-      "scenario": "shell-error",
-      "reason": "qoder 的 ACP `tool_call_update.status` 对非零退出仍回 `completed`（实测），错误只在正文（脱敏后不可判）—— 与 antigravity 同型，失败分支在状态机层不可判。"
-    },
-    {
-      "engine": "pi",
-      "scenario": "background",
-      "reason": "PiAdapter 没有后台账本接线（全仓仅 `stopReason:background` 的回合语义，没有 BackgroundLedger / background.status 事件面），引擎侧也没有可观测的后台派发通道；录制器实测提示词点名 task+background 后模型改走 bash，得到 1 条 error 事件与 auto_retry。"
     },
     {
       "engine": "pi",
@@ -201,39 +180,13 @@
       "reason": "PiAdapter 没有子代理卡通道（全文件 0 处 subagent 引用，工具执行只落通用工具卡）；实测提示词点名 task/subagent 后仍无子代理卡，故 pi 的子代理展示未接，录不出该场景。"
     }
   ],
-  "versionDrift": [
-    {
-      "engine": "dsh",
-      "reason": "dsh 的 3 条协议形态夹具（assistant-stream-text / snapshot-projections / tool-result-v4）停留在 0.1.7-rc.2：它们是旧协议的**回放参照**，被 conformance 的 dsh 公开管线/故障注入用例直接消费；用 0.2.2-rc.1 重录会改变帧语义（正文帧形态与工具结果数量都不同）导致那些用例失去参照，故保留旧版本并如实登记漂移。其余 14 条已是 0.2.2-rc.1。"
-    }
-  ],
+  "versionDrift": [],
   "notRecordable": [
     {
       "scenario": "auto-retry",
-      "reason": "auto-retry 是 **SessionManager 层**的行为（retryChain），录制器直连适配器走不到重试链 —— 所以它本质上不是「录制场景」，而是「错误码 → 重试判定」的真值表问题。该真值表已用 scripts/engine-retry-codes.json + turnRetry.engineCodes.test.ts 冻结（59 组 code×hints，新增码/判定翻转都会红）；重试链状态机另有 turnRetry.test.ts 与 SessionManager.turnRetry.test.ts 覆盖。"
+      "reason": "auto-retry 是 **SessionManager 层**的行为（retryChain），录制器直连适配器走不到重试链 —— 所以它本质上不是「录制场景」，而是「错误码 → 重试判定」的真值表问题。该真值表已用 scripts/engine-retry-codes.json + turnRetry.engineCodes.test.ts 冻结（新增码/判定翻转都会红）；重试链状态机另有 turnRetry.test.ts 与 SessionManager.turnRetry.test.ts 覆盖。"
     }
   ],
-  "legacyAccepted": [
-    {
-      "engine": "codex",
-      "scenario": "agent-message-delta",
-      "reason": "旧 onNotification 通道（codex ≤0.14x）仍受支持，这条夹具保护该通道的帧形态；当前录制器只走 app-server 通道，产不出 onNotification 帧，故保留 legacy-unverified。"
-    },
-    {
-      "engine": "codex",
-      "scenario": "command-execution",
-      "reason": "同上：旧 onNotification 通道的命令执行帧形态，由 legacy 回放测试（非 app-server 通道）消费，无法用当前录制器重录。"
-    },
-    {
-      "engine": "codex",
-      "scenario": "parent-child-thread-split",
-      "reason": "同上：旧通道的子线程分裂帧，属于历史协议兼容面，保留 legacy 夹具以守护老版本对接。"
-    },
-    {
-      "engine": "opencode",
-      "scenario": "todowrite",
-      "reason": "早先在仓外 mock provider 下录制的遗留夹具：当前录制器虽已支持 opencode（onSseTap），但现代模型在该路径不固定触发相同 `todowrite` 帧，保留本条 legacy 以守护 `session.tool.input.started -> success` 的 toolNames 缓存回归，不计入认证。"
-    }
-  ],
+  "legacyAccepted": [],
   "environmentBlocked": []
 }

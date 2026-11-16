@@ -22,7 +22,7 @@ describe('modelSwitchEffect · 逐引擎生效方式', () => {
     // omp 的 `set_model` 是会话级 RPC 请求（有回执、立即刷新目录与上下文水位）
     // → hot（见 MODEL_SWITCH_EFFECT 的同款注释）。pi 同理（1.4.0 默认 persist:false）。
     const hot = ENGINES.filter((e) => MODEL_SWITCH_EFFECT[e] === 'hot');
-    expect(hot.sort()).toEqual(['antigravity', 'claude', 'kimi', 'omp', 'pi', 'qoder']);
+    expect(hot.sort()).toEqual(['antigravity', 'claude', 'kimi', 'omp', 'pi']);
   });
 
   it('★ dsh 保守登记 next-turn（有 selectModel 端点，但生效条件受限、失败不阻断）', () => {

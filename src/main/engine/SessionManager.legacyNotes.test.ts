@@ -19,7 +19,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
-import type { EngineAdapter } from './EngineAdapter';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import type { EngineId, SessionMeta } from '@shared/types';
 import { SessionManager } from './SessionManager';
 
@@ -38,45 +44,18 @@ beforeEach(() => {
 });
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'default',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 0,
-    updatedAt: 0,
-  } as unknown as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId: 'default', createdAt: 0, updatedAt: 0 });
 }
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-}
-
-function stubAdapter(): EngineAdapter {
-  return {
-    dispose: async () => undefined,
-  } as unknown as EngineAdapter;
+  return createTestSessionManager(state.dir).sm;
 }
 
 function injectSession(sm: SessionManager, id: string): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, 'claude'),
-    adapter: stubAdapter(),
-    adapterLastUsedAt: Date.now(),
-  });
+  sessionManagerSeam(sm).sessions.set(
+    id,
+    createTestLiveSession(metaOf(id, 'claude'), { adapter: makeFakeEngineAdapter() }),
+  );
 }
 
 describe('文件链接历史遗留系统消息加载期剥离（reconcilePersistedMessages）', () => {
@@ -270,5 +249,41 @@ describe('文件链接历史遗留系统消息加载期剥离（reconcilePersist
 
     const out = sm.getMessages('s1');
     expect(out.map((m) => m.id)).toEqual(['a1']);
+  });
+});
+
+describe('退役引擎（qoder）历史会话加载与只读保护', () => {
+  it('含 qoder 会话的 sessions.json 可恢复历史，warmUp 静默跳过，prompt 返回明确只读报错', async () => {
+    writeFileSync(
+      join(state.dir, 'sessions.json'),
+      JSON.stringify([
+        {
+          id: 'qoder-old-1',
+          engine: 'qoder',
+          title: 'Legacy Qoder Chat',
+          cwd: state.dir,
+          chatMode: 'chat',
+          modelId: 'qoder-hub/Ultimate-200K',
+          permissionMode: 'default',
+          planMode: false,
+          status: 'idle',
+          createdAt: 1,
+          updatedAt: 2,
+          pinned: false,
+        },
+      ]),
+      'utf8',
+    );
+    writeMessages('qoder-old-1', [
+      { kind: 'user', id: 'qu1', turnId: 1, text: '历史提问', createdAt: 1 },
+      { kind: 'text', id: 'qa1', turnId: 1, text: '历史回答', streaming: false, createdAt: 2 },
+    ]);
+
+    const sm = makeSM();
+    expect(sm.list().some((m) => m.id === 'qoder-old-1')).toBe(true);
+    expect(sm.getMessages('qoder-old-1').map((m) => m.id)).toEqual(['qu1', 'qa1']);
+
+    await expect(sm.warmUp('qoder-old-1')).resolves.toBeUndefined();
+    await expect(sm.prompt('qoder-old-1', '继续')).rejects.toThrow(/retired|已退役/);
   });
 });

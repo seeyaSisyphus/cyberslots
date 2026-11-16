@@ -83,7 +83,6 @@ import {
 } from '../helpers/engineCompatibility/ompDriver';
 import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDriver';
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
-import { QoderTestDriver } from '../helpers/engineCompatibility/qoderDriver';
 import type {
   TranscriptOp,
   TranscriptStep,
@@ -131,17 +130,6 @@ function writePng(name = 'tiny.png'): string {
   return path;
 }
 
-function makeQoderDriver(): QoderTestDriver {
-  const driver = new QoderTestDriver({ cwd });
-  cleanups.push(async () => {
-    try {
-      await driver.dispose();
-    } finally {
-      await driver.settleChanges().catch(() => undefined);
-    }
-  });
-  return driver;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -151,100 +139,6 @@ function isUnknownArray(value: unknown): value is unknown[] {
   return Array.isArray(value);
 }
 
-/** `session/prompt` 的 params（公开通道记录），返回内容块数组。 */
-function qoderPromptBlocks(driver: QoderTestDriver): unknown[] {
-  const call = driver.channel.calls.findLast((entry) => entry.method === 'session/prompt');
-  const params = call?.params;
-  if (!isRecord(params) || !Array.isArray(params.prompt)) {
-    throw new Error('qoder: session/prompt 没有内容块');
-  }
-  return params.prompt;
-}
-
-describe('qoder 附件公开管线', () => {
-  it('图片附件：prompt 以 ACP image 块内联真实 PNG 字节（base64 + mimeType）', async () => {
-    const driver = makeQoderDriver();
-    await driver.start();
-
-    const png = writePng();
-    const prompt = driver.prompt('描述这张图', [png]);
-    await vi.waitFor(() => expect(driver.promptPending).toBe(true), { timeout: 15_000 });
-
-    expect(qoderPromptBlocks(driver)).toEqual([
-      { type: 'text', text: '描述这张图' },
-      { type: 'image', data: PNG_1X1_BASE64, mimeType: 'image/png' },
-    ]);
-
-    driver.completeTurn('end_turn');
-    await prompt;
-    await driver.settleChanges();
-
-    expect(driver.finalize().violations).toEqual([]);
-  });
-
-  it('非图片附件：文本走 resource_link 原生通道；白名单外图片退化为 resource_link 不丢失', async () => {
-    const driver = makeQoderDriver();
-    await driver.start();
-
-    const note = join(cwd, 'notes.md');
-    writeFileSync(note, '# 会议纪要\n', 'utf8');
-    const unsupported = writePng('diagram.bmp');
-    const prompt = driver.prompt('看附件', [note, unsupported]);
-    await vi.waitFor(() => expect(driver.promptPending).toBe(true), { timeout: 15_000 });
-
-    expect(qoderPromptBlocks(driver)).toEqual([
-      { type: 'text', text: '看附件' },
-      { type: 'resource_link', uri: pathToFileURL(note).href, name: basename(note) },
-      { type: 'resource_link', uri: pathToFileURL(unsupported).href, name: basename(unsupported) },
-    ]);
-
-    driver.completeTurn('end_turn');
-    await prompt;
-    await driver.settleChanges();
-
-    expect(driver.finalize().violations).toEqual([]);
-  });
-
-  it('空文本 + 只有图片：不产生空 text 块，图片块仍送达', async () => {
-    const driver = makeQoderDriver();
-    await driver.start();
-
-    const png = writePng();
-    const prompt = driver.prompt('', [png]);
-    await vi.waitFor(() => expect(driver.promptPending).toBe(true), { timeout: 15_000 });
-
-    const blocks = qoderPromptBlocks(driver);
-    expect(blocks).toEqual([{ type: 'image', data: PNG_1X1_BASE64, mimeType: 'image/png' }]);
-    expect(blocks.some((block) => isRecord(block) && block.type === 'text')).toBe(false);
-
-    driver.completeTurn('end_turn');
-    await prompt;
-    await driver.settleChanges();
-
-    expect(driver.finalize().violations).toEqual([]);
-  });
-
-  it('空正文 + 纯文档：resource_link 照发；无正文且无附件：拒发且不开回合', async () => {
-    const driver = makeQoderDriver();
-    await driver.start();
-    const note = join(cwd, 'notes.md');
-    writeFileSync(note, '# 纪要\n', 'utf8');
-
-    const docOnly = driver.prompt('', [note]);
-    await vi.waitFor(() => expect(driver.promptPending).toBe(true), { timeout: 15_000 });
-    expect(qoderPromptBlocks(driver)).toEqual([
-      { type: 'resource_link', uri: pathToFileURL(note).href, name: basename(note) },
-    ]);
-    driver.completeTurn('end_turn');
-    await docOnly;
-    await driver.settleChanges();
-
-    const turnsBefore = driver.events.filter((event) => event.type === 'turn.started').length;
-    await expect(driver.prompt('', [])).rejects.toThrow(/空内容|empty content/i);
-    expect(driver.events.filter((event) => event.type === 'turn.started')).toHaveLength(turnsBefore);
-    expect(driver.finalize().violations).toEqual([]);
-  });
-});
 
 function makePiDriver(): PiTestDriver {
   const sessionDir = join(cwd, '.pi-sessions');
@@ -540,27 +434,6 @@ async function finishKimiTurn(
   await rig.driver.settleChanges();
 }
 
-describe('qoder 附件负例', () => {
-  it('读取失败的图片（路径不存在）退化为 resource_link，不静默丢弃', async () => {
-    const driver = makeQoderDriver();
-    await driver.start();
-
-    const missing = join(cwd, 'gone.png');
-    const prompt = driver.prompt('看这张图', [missing]);
-    await vi.waitFor(() => expect(driver.promptPending).toBe(true), { timeout: 15_000 });
-
-    expect(qoderPromptBlocks(driver)).toEqual([
-      { type: 'text', text: '看这张图' },
-      { type: 'resource_link', uri: pathToFileURL(missing).href, name: basename(missing) },
-    ]);
-
-    driver.completeTurn('end_turn');
-    await prompt;
-    await driver.settleChanges();
-
-    expect(driver.finalize().violations).toEqual([]);
-  });
-});
 
 // ---------------------------------------------------------------- claude
 

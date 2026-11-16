@@ -22,7 +22,6 @@ import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines, loadEngineConfigsSnap, settleSegment } from '../engine/engineCatalogFacade';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
-import { getQoderCatalog } from '../engine/qoder/qoderCatalog';
 import { WorktreeError } from '../worktree/WorktreeService';
 import { handleSessionMarkRead, handleSessionResumeInterrupted } from './rpcSessionInterrupted';
 import { isRaceActive } from '@shared/race';
@@ -415,6 +414,8 @@ export class RpcHandler {
         return sessionControlHandlers.sessionSetMode(this.sessionControlHost(), params);
       case 'session.setPlanMode':
         return sessionControlHandlers.sessionSetPlanMode(this.sessionControlHost(), params);
+      case 'session.switchAntigravityAccount':
+        return sessionControlHandlers.sessionSwitchAntigravityAccount(this.sessionControlHost(), params);
       case 'session.setTower':
         return sessionControlHandlers.sessionSetTower(this.sessionControlHost(), params);
       case 'session.towerInbox':
@@ -790,20 +791,6 @@ export class RpcHandler {
             settleSegment,
             (modelId, catalogKey) => this.deps.sessions.engineEffortsFor(meta.engine, modelId, catalogKey),
           ),
-        'qoder-probe': async () => {
-          const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
-          const q = getQoderCatalog();
-          return {
-            efforts: info?.efforts,
-            defaultEffort: info?.defaultEffort,
-            catalog: q?.models.map((m) => ({
-              slug: m.slug,
-              displayName: m.displayName,
-              efforts: m.efforts,
-              defaultEffort: m.defaultEffort,
-            })),
-          };
-        },
         'opencode-catalog': () => hydrateFromRuntimeCatalog(this.deps.opencodeHost ? () => this.deps.opencodeHost!.getCatalog(false) : undefined),
         'dsh-catalog': () => hydrateFromRuntimeCatalog(this.deps.dshCatalog ? () => this.deps.dshCatalog!.get(false) : undefined),
       };

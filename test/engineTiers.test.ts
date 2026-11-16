@@ -55,15 +55,15 @@ function assertTierTable(table: TierTable): void {
 }
 
 describe('引擎档位一致性门禁', () => {
-  it('① 9 个引擎全部有档位，键集与能力表（EngineId 穷举）一致', () => {
-    expect(CANONICAL_ENGINES).toHaveLength(9);
+  it('① 8 个引擎全部有档位，键集与能力表（EngineId 穷举）一致', () => {
+    expect(CANONICAL_ENGINES).toHaveLength(8);
     expect(Object.keys(ENGINE_TIER).sort()).toEqual(CANONICAL_ENGINES);
     expect(missingTierEngines(ENGINE_TIER)).toEqual([]);
   });
 
-  it('① T1 = claude/codex/kimi/omp/dsh/antigravity，T2 = opencode/pi/qoder', () => {
+  it('① T1 = claude/codex/kimi/omp/dsh/antigravity，T2 = opencode/pi', () => {
     expect([...enginesByTier(1)].sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp']);
-    expect([...enginesByTier(2)].sort()).toEqual(['opencode', 'pi', 'qoder']);
+    expect([...enginesByTier(2)].sort()).toEqual(['opencode', 'pi']);
     for (const engine of [...enginesByTier(1), ...enginesByTier(2)]) {
       expect(tierOf(engine), `${engine} 的 tierOf 与表不一致`).toBe(ENGINE_TIER[engine]);
     }
@@ -89,7 +89,7 @@ describe('引擎档位一致性门禁', () => {
     );
 
     // 反转后原 T2 成为 T1：**没有 doctor/recorder 证据能力**的必须被抓。
-    // 2026-11-12 qoder 接入录制闭环后，T2 三家（opencode/pi/qoder）全部具备证据能力 →
+    // T2 两家（opencode/pi）全部具备证据能力 →
     // 真实表反转后**已无缺口**（这条断言本身就在守「T2 全覆盖」）。「缺口会红」由下面的
     // 合成引擎证明，不再依赖「碰巧还有一个引擎没接」。
     expect(tierCapabilityGaps(reversed)).toEqual([]);
@@ -112,10 +112,10 @@ describe('引擎档位一致性门禁', () => {
     expect(() => assertTierTable(withoutKimi)).toThrow(/缺引擎：kimi/);
 
     // T2 缺档同样不允许：档位表没有「不写就是默认」这一档。
-    const withoutQoder: TierTable = { ...ENGINE_TIER };
-    delete withoutQoder.qoder;
-    expect(missingTierEngines(withoutQoder)).toEqual(['qoder']);
-    expect(() => assertTierTable(withoutQoder)).toThrow(/缺引擎：qoder/);
+    const withoutPi: TierTable = { ...ENGINE_TIER };
+    delete withoutPi.pi;
+    expect(missingTierEngines(withoutPi)).toEqual(['pi']);
+    expect(() => assertTierTable(withoutPi)).toThrow(/缺引擎：pi/);
   });
 
   it('档位表运行期冻结（门禁输入不可被就地改写）', () => {

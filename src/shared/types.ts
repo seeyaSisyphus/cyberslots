@@ -25,7 +25,7 @@ export type { EngineConfigsSnapshot } from './engineConfigs';
 // id 永久稳定（进会话元数据/设置/赛马角色/远端协议）。2026-10-21 由 `omp-rpc` 正名而来
 // —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
 // 新代码一律不再产出。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | 'qoder';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi';
 
 export type EngineMap<T> = Record<EngineId, T>;
 export type PartialEngineMap<T> = Partial<Record<EngineId, T>>;
@@ -262,6 +262,8 @@ export interface PromptDeliveryResult {
   reason?: 'aborted' | 'superseded';
   /** 中止时该条用户消息是否曾落库（落库即回滚，供调用方如实记账）。 */
   persisted?: boolean;
+  /** `persisted` 且投递期被中止时，主进程是否成功将其从 messageStore 回滚移除。 */
+  rolledBack?: boolean;
   /** 中止发生的阶段（判别用）。 */
   phase?: 'runtime' | 'marking' | 'appended';
 }
@@ -2312,7 +2314,7 @@ export type McpTransport =
 /** MCP 条目可投影的引擎（opencode 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
-export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'antigravity' | 'claude' | 'pi' | 'qoder';
+export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'antigravity' | 'claude' | 'pi';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
 /** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
@@ -2679,31 +2681,7 @@ export interface PiConfigModelView {
   defaultEffort?: string;
 }
 
-/** Qoder ACP 模型目录的只读投影（设置页/赛马/手机端共用）。
- *  ACP 的 `session/new` 只给 modelId/name/description；`efforts` 由一次性探针
- *  逐个 `session/set_model` 读 `reasoning_effort` 配置项得到（无该配置项 = []）。 */
-export interface QoderCatalogModelView {
-  /** ACP modelId（`session/set_model` 的值）。 */
-  slug: string;
-  displayName?: string;
-  description?: string;
-  /** 该模型支持的思考档（`reasoning_effort` 值域；无 = 不支持推理）。 */
-  efforts: string[];
-  defaultEffort?: string;
-  /** 模型 id 变体自带的上下文窗口（`-200K/-400K/-1M`）；无后缀 = 未声明。 */
-  contextWindow?: number;
-}
-
 /** Pi CLI 只读快照（目录/凭据由 Pi 管理；`models` 为进程内缓存，无会话时为空）。 */
-/** Qoder CLI（`qodercli --acp`）只读快照：模型目录/登录态由 CLI 自身管理，
- *  本程序只读版本与可执行路径。 */
-export interface QoderConfigSnapshot {
-  installed: boolean;
-  version?: string;
-  cliPath?: string;
-  error?: string;
-}
-
 export interface PiConfigSnapshot {
   installed: boolean;
   version?: string;
@@ -3184,8 +3162,6 @@ export interface AppSettings {
   dshCliPath?: string;
   /** Pi CLI 显式路径覆盖（空 = 自动解析：npm 全局包 → PATH）。 */
   piCliPath?: string;
-  /** Qoder CLI 显式路径覆盖（空 = 自动解析：~/.local/bin → ~/.qoder/bin → PATH）。 */
-  qoderCliPath?: string;
   /** DSH 源码树目录（从源码运行的开发形态）：目录下存在 apps/cli/src/bin.ts 时
    *  经 `node --import tsx/esm <dir>/apps/cli/src/bin.ts --profile web` 启动。
    *  空 = 不使用源码树。 */

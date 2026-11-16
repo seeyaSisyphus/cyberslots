@@ -55,7 +55,7 @@ export { sanitizeBuiltinAgentSwitches, sanitizeBuiltinAgentTakeovers, sanitizeKi
 // 顺序即「全新安装的默认展示序」（engineOrder = [...ENGINE_IDS]）→ 必须与
 // `EngineIcon.tsx` 的 DEFAULT_ENGINE_ORDER 及 i18n 的 engineHint 序号（第N引擎）
 // 一致：新引擎一律**追加到末尾**（老用户 sanitizeEngineOrder 也是补到末尾）。
-const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'qoder', 'antigravity'];
+const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'antigravity'];
 
 
 const DEFAULTS: AppSettings = {
@@ -88,7 +88,6 @@ const DEFAULTS: AppSettings = {
   dshCliPath: '',
   dshSourceDir: '',
   piCliPath: '',
-  qoderCliPath: '',
   antigravityCliPath: '',
   antigravityAutoSwitch: false,
   antigravityWarmup: defaultAntigravityWarmupSettings(),

@@ -82,7 +82,7 @@ function makeSession(patch: Omit<Partial<LiveSession>, 'meta'> & { meta?: Partia
   };
 }
 
-const TEST_ENGINE_ORDER: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi', 'qoder'];
+const TEST_ENGINE_ORDER: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'];
 
 function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
   return {
@@ -111,7 +111,6 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     dshCliPath: '',
     dshSourceDir: '',
     piCliPath: '',
-    qoderCliPath: '',
     antigravityCliPath: '',
     antigravityAutoSwitch: false,
     browserUse: {

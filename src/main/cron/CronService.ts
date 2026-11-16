@@ -1379,7 +1379,7 @@ export class CronService {
   private async probeEngineUsable(engine: EngineId): Promise<boolean> {
     try {
       const s = this.settings.get();
-      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, qoderCliPath: s.qoderCliPath, antigravityCliPath: s.antigravityCliPath });
+      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, antigravityCliPath: s.antigravityCliPath });
       return engineAvailabilityFromSnapshot(snap)[engine];
     } catch {
       return true;

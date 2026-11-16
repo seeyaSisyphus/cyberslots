@@ -16,6 +16,7 @@
  *    共享同一二进制，任一会话在跑都不能动 exe。
  */
 
+import { makeTestAppSettings } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -42,7 +43,7 @@ import {
   phaseFromUpdaterLine,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
-import { explainNpmFailure, parseOmpUpdateCheck, parseQoderUpdateCheck } from './engineCliUpdateParsers';
+import { explainNpmFailure, parseOmpUpdateCheck } from './engineCliUpdateParsers';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { log } from '../log/logger';
 import { ENGINE_LABELS, type EngineCliUpdateProgress, type PartialEngineMap } from '@shared/types';
@@ -71,7 +72,6 @@ const resolveStub = vi.hoisted(() => ({
   opencode: { command: 'opencode', args: [], shell: true } as Record<string, unknown>,
   'omp': { command: 'omp', args: [], shell: true } as Record<string, unknown>,
   claude: { command: 'claude', args: [], shell: true } as Record<string, unknown>,
-  qoder: { command: 'qodercli', args: [], shell: true, installType: 'native' } as Record<string, unknown>,
   antigravity: { command: 'antigravity', args: [], shell: true, installType: 'path' } as Record<string, unknown>,
   dsh: { command: 'dsh', args: [], shell: true, installType: 'path' } as Record<string, unknown>,
 }));
@@ -84,11 +84,6 @@ vi.mock('./ompShared/resolveOmp', () => ({
   lastOmpVersionError: () => ompVersionErrorStub.fn(),
 }));
 vi.mock('./claude/resolveClaude', () => ({ resolveClaudeCli: () => resolveStub.claude }));
-// qoder：原生安装 + 自带 `update --check`（本文件钉 check 结果的解读）。
-vi.mock('./qoder/resolveQoder', () => ({
-  QODER_NPM_PACKAGE: '@qoder-ai/qodercli',
-  resolveQoderCli: () => resolveStub.qoder,
-}));
 vi.mock('./antigravity/resolveAntigravity', () => ({
   resolveAntigravityCli: () => resolveStub.antigravity,
 }));
@@ -193,7 +188,7 @@ function installPathNpm(root: string): { binDir: string; cli: string } {
   return { binDir, cli };
 }
 
-const settings = { claudeCliPath: '', dshCliPath: '', dshSourceDir: '' } as never;
+const settings = makeTestAppSettings({ dshCliPath: '', dshSourceDir: '' });
 
 beforeEach(() => {
   npmRoots.value = [NODE_MODULES];
@@ -295,35 +290,6 @@ describe('parseOmpUpdateCheck — 原生频道的检查真源', () => {
       latest: '18.12.2',
       hasUpdate: false,
     });
-  });
-});
-
-describe('parseQoderUpdateCheck — 原生安装唯一的 check-only 通道', () => {
-  it('已最新：真机输出 Already at the latest version (1.1.86).', () => {
-    expect(
-      parseQoderUpdateCheck(
-        'Qoder CLI update (check only)\n\nChecking for updates...\nAlready at the latest version (1.1.86).\n',
-      ),
-    ).toEqual({ current: '1.1.86', latest: '1.1.86', hasUpdate: false });
-  });
-
-  it('有新版：Update available: <ver>（文案取自 1.1.86 二进制）', () => {
-    expect(parseQoderUpdateCheck('Checking for updates...\nUpdate available: 1.1.87\n')).toEqual({
-      latest: '1.1.87',
-      hasUpdate: true,
-    });
-  });
-
-  it('剥掉 ANSI 颜色后再匹配', () => {
-    expect(
-      parseQoderUpdateCheck('\u001b[2mAlready at the latest version (1.1.86).\u001b[0m\n'),
-    ).toEqual({ current: '1.1.86', latest: '1.1.86', hasUpdate: false });
-  });
-
-  it('认不出返回 undefined（不编造目标版本）', () => {
-    expect(parseQoderUpdateCheck('Checking for updates...\nnetwork error')).toBeUndefined();
-    // 「不是最新」的否定句不能被读成已最新。
-    expect(parseQoderUpdateCheck('Not at the latest version')).toBeUndefined();
   });
 });
 
@@ -557,7 +523,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toBeUndefined();
   });
 
-  it.each(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'] as const)(
+  it.each(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'] as const)(
     '%s：installed=false 且无版本读数 → not-installed（不再落 unmanaged / 不再输出「无法确认安装状态」）',
     async (engine) => {
       const { info, plan } = await computeEngineCliPlan({
@@ -621,7 +587,6 @@ describe('computeEngineCliPlan — 状态判定', () => {
       claude: { installed: false },
       dsh: { installed: false },
       pi: { installed: false },
-      qoder: { installed: false },
       antigravity: { installed: false },
     };
     const plans = await computeAllEngineCliPlans(settings, readings, false);
@@ -788,54 +753,6 @@ describe('computeEngineCliPlan — 状态判定', () => {
     );
   });
 
-  it('qoder 原生安装：update --check 报已最新 → current（不再是无结论的 delegated）', async () => {
-    resolveStub.qoder = { command: '/home/x/.local/bin/qodercli', args: [], installType: 'native' };
-    spawnProbeStub.fn.mockResolvedValueOnce({
-      status: 0,
-      stdout: 'Qoder CLI update (check only)\n\nChecking for updates...\nAlready at the latest version (1.1.86).\n',
-      stderr: '',
-      timedOut: false,
-    });
-    const { info, plan } = await computeEngineCliPlan({
-      engine: 'qoder',
-      settings,
-      currentVersion: '1.1.86',
-      force: true,
-    });
-    expect(info.state).toBe('current');
-    expect(info.latest).toBe('1.1.86');
-    expect(info.channel).toBe('native');
-    // 已最新不给计划：否则用户点「升级」只会得到一次空跑。
-    expect(plan).toBeUndefined();
-    // 必须真的跑了 check（否则「跳过 check」也会得到 current，测试会假绿）。
-    expect(spawnProbeStub.fn).toHaveBeenCalledWith(
-      expect.objectContaining({ args: ['update', '--check'] }),
-      expect.any(Number),
-    );
-    // 原生频道不查 npm registry（两条分发不同源）。
-    expect(fetchStub.fn).not.toHaveBeenCalled();
-  });
-
-  it('qoder 原生安装：check 报有新版 → outdated，目标以更新器为准', async () => {
-    resolveStub.qoder = { command: '/home/x/.local/bin/qodercli', args: [], installType: 'native' };
-    spawnProbeStub.fn.mockResolvedValueOnce({
-      status: 0,
-      stdout: 'Checking for updates...\nUpdate available: 1.1.87\n',
-      stderr: '',
-      timedOut: false,
-    });
-    const { info, plan } = await computeEngineCliPlan({
-      engine: 'qoder',
-      settings,
-      currentVersion: '1.1.86',
-      force: true,
-    });
-    expect(info.state).toBe('outdated');
-    expect(info.latest).toBe('1.1.87');
-    expect(plan).toMatchObject({ method: 'self', from: '1.1.86', to: '1.1.87' });
-    expect(fetchStub.fn).not.toHaveBeenCalled();
-  });
-
   it('claude 原生安装 → delegated/native 且执行 claude update（不再误报「经 PATH 解析」）', async () => {
     resolveStub.claude = {
       command: 'C:/Users/x/.local/bin/claude.exe',
@@ -890,7 +807,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     primeDistTags({ next: '0.2.2-rc.1' });
     const { info, plan } = await computeEngineCliPlan({
       engine: 'dsh',
-      settings: { ...(settings as object), dshSourceDir: 'D:/src/dsh' } as never,
+      settings: { ...settings, dshSourceDir: 'D:/src/dsh' },
       currentVersion: '1.0.0',
       force: true,
     });

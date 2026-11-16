@@ -81,7 +81,6 @@ export const AGENT_PRESET_ENGINES: Record<EngineId, boolean> = {
   claude: false,
   dsh: true,
   pi: false,
-  qoder: false,
 };
 
 export function engineSupportsAgentPreset(engine: string | undefined): boolean {
@@ -105,7 +104,6 @@ export const TOOL_TERMINAL_SEMANTICS: Record<EngineId, ToolTerminalSemantics> = 
   antigravity: 'fold-merged',
   claude: 'fold-merged',
   pi: 'fold-merged',
-  qoder: 'fold-merged',
 };
 
 export function toolTerminalCarriesStructure(engine: EngineId): boolean {
@@ -1475,145 +1473,6 @@ export const ENGINE_CAPABILITIES = {
     ),
   },
 
-  // ---------------------------------------------------------------- qoder（ACP）
-  // 协议面 = Qoder CLI 的 ACP server（`qodercli --acp`）。ACP 0.23 自带
-  // session/new(models/modes/configOptions) / prompt(usage) / update(工具/计划/命令/水位) /
-  // request_permission；**没有** goal、steer、compact、后台任务、子代理过程流、
-  // elicitation 通道 —— 这些面按 unsupported 如实登记（机制级理由，不冒充「本端没接」）。
-  qoder: {
-    goal: U(
-      'Qoder ACP 没有 goal 方法/事件（initialize 与 session/new 能力清单均无 goal 面）；命令目录里只有 `/goal` 文本命令，没有状态/控制帧，无法投影 GoalBar',
-      '双端隐藏 goal 入口；`/goal` 仍可作为原生斜杠文本透传（但 UI 不显示目标状态）',
-    ),
-    goalLiveEdit: U(
-      '无 goal 面即无中途替换语义（supportsLiveGoalEdit 缺省），不存在可替换的引擎级目标槽',
-      'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
-    ),
-    steer: U(
-      'ACP 的 prompt 是整回合请求（session/prompt 在回合结束才 resolve），协议没有「注入在途回合」的方法；prompt queueing 只是排队，不是 steer',
-      '渲染层退回 FIFO 排队投递（回合结束后派发），不显示引导中态',
-    ),
-    steerCancel: U(
-      'ACP 没有按消息 id 撤回已受理输入的端点（session/cancel 只能整回合中止）',
-      '引导中行不显示撤回图标；只能整回合停止',
-    ),
-    fork: N(
-      'test/conformance/capability.anchors.test.ts',
-      'qoder.fork：session/fork 返回新 sessionId（原生分叉）',
-      'initialize 的 sessionCapabilities.fork 为真（2026-11-04 实测响应）；适配器先 session/load 父会话再 session/fork，失败回落 session/new + resumeDowngraded。',
-    ),
-    compact: U(
-      'ACP 0.23 没有压缩端点/压缩事件；Qoder 的自动压缩在引擎内部执行，协议不暴露手动 compact 入口',
-      '双端隐藏手动压缩入口（自动压缩仍由引擎内部生效）',
-    ),
-    swarm: U(
-      'Qoder ACP 没有会话级 swarm 模式位（initialize/session/new 能力清单无 swarm）',
-      '桌面不渲染 ⚡ Swarm 控件',
-    ),
-    tower: U(
-      'Qoder ACP 没有塔/多 Agent 编排层（无 mission/worktree/成员台账方法）',
-      '不渲染塔开关与塔行条',
-    ),
-    subagentRoles: U(
-      'ACP 的 session/new 没有逐角色模型定义面（只有 mcpServers/additionalDirectories），子代理由引擎内部 Task 工具派生',
-      '设置页不渲染子代理角色区',
-    ),
-    builtinAgentSwitches: U(
-      'ACP 没有「引擎内置代理开关」的注入面（initialize 的 agents 字段是客户端注册自定义 agent，不是改内置代理模型）',
-      '设置页不渲染内置代理开关区',
-    ),
-    builtinAgentTakeovers: U(
-      'ACP 没有把本应用角色顶到引擎原生 agent 名上注册的通道（agents 字段按客户端自定义名注册）',
-      '设置页不渲染同名接管区',
-    ),
-    nativeSlashCommand: U(
-      'Qoder CLI 自解析斜杠文本（NATIVE_SLASH_ENGINES 名单），ACP 没有独立的 command() 端点；斜杠原文经 session/prompt 透传',
-      '斜杠路由按「引擎自解析」处理，不调 command()',
-    ),
-    commandCatalog: E(
-      'QoderAdapter.handleUpdate：session/update 的 available_commands_update → commands.update（ACP 无目录拉取端点）',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'qoder 负锚点：不实现 refreshCommands（目录随 available_commands_update 推送）' },
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'qoder 命令目录路径：available_commands_update → commands.update' },
-    ),
-    nativeSkillPrompt: U(
-      'ACP 的 prompt 只有 text/image/resource_link 内容块，没有独立 skill 输入项；技能只能走斜杠文本或文件展开',
-      '技能路由退回「读技能文件全文 + base dir 提示」的文本展开路径',
-    ),
-    nativeInject: U(
-      'ACP 没有历史注入端点（session/load 只能打开已有会话，不能写入一段合成历史）',
-      '换引擎交接回落 historySeed 文本重放',
-    ),
-    nativeDocumentAttach: U(
-      'ACP 的 promptCapabilities 只有 image / embeddedContext，没有原生文档 part；文档只能本地提取后注入',
-      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
-    ),
-    modelDocDetection: U(
-      'ACP 的 ModelInfo 只有 modelId/name/description，没有文档模态元数据，无法自动识别',
-      '按「信任原生发送」的保守口径处理；文档实际走本地提取',
-    ),
-    inFlightUsage: U(
-      'ACP 只在 PromptResponse 给回合总量（usage），回合中途没有 token 桶帧；usage_update 只有上下文 used/size，不能当在途 token 账',
-      '中途检查点拿不到在途量（返回 null），崩溃回合只保留已落账的结算行',
-    ),
-    contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'qoder.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
-    askUserForm: U(
-      'ACP 0.23 只有 session/request_permission（选项式审批），没有 elicitation / AskUserQuestion 表单通道',
-      '不渲染提问表单；引擎若把提问塞进审批，只按选项式审批卡呈现',
-    ),
-    askUserFreeText: U(
-      'ACP 的 permission 应答只有「选中某个 optionId / cancelled」两态，没有自由文本承载位',
-      '提问卡不提供自定义回答输入行（不伪造「已把自由文本发给引擎」）',
-    ),
-    planStream: N(
-      'test/conformance/capability.anchors.test.ts',
-      'qoder.planStream：session/update.plan 与 ExitPlanMode 计划文档归一为 plan.update/plan.document',
-      'ACP 的 `plan` update 是原生原子任务清单（entries）；ExitPlanMode 工具入参 plan 另投 plan.document（不按行正则拆计划正文）。',
-    ),
-    backgroundLedger: U(
-      'ACP 没有 task_started/task_notification/background_tasks 事件族，无法维护后台任务台账（只向少计方向容错也不可行：没有事件源）',
-      '后台计数恒 0（UI 不显示后台态），回合边界即结束',
-    ),
-    turnEnvelope: U(
-      'Qoder ACP 的 SessionUpdate 无独立 turn.started/agent_start 与回合结束边界，PromptResponse 只收尾本端 session/prompt；适配器仅 prompt() 开络，空闲内容帧不合成自起包络',
-      '不出现续跑忙态；完成语义不延迟，负锚点守空闲 session/update 不产 turn.started/running/background 收尾',
-    ),
-    usageMetering: N(
-      'test/conformance/capability.anchors.test.ts',
-      'qoder.usageMetering：PromptResponse.usage 归一为 turn.ended 用量',
-      'ACP PromptResponse.usage 是**本回合**的 input/output/cached 三桶（不是会话累计），无需差分；`totalTokens` 用于判别 input 是否含缓存，避免双计。',
-    ),
-    goalState: U(
-      'Qoder ACP 没有 goal 状态事件（goal 只存在于 CLI 的 stream-json 控制通道）',
-      'GoalBar 不出现',
-    ),
-    swarmState: U(
-      'Qoder ACP 没有 swarm 模式位，不存在 swarm.update 事件源',
-      '不渲染 swarm 回声控件',
-    ),
-    towerState: U(
-      'Qoder ACP 没有塔模式位，不存在 tower.update 事件源',
-      '不渲染塔回声控件（与 tower 面同为 unsupported）',
-    ),
-    subagentCards: N(
-      'test/conformance/capability.anchors.test.ts',
-      'qoder.subagentCards：Task 工具调用开子代理卡（toolKind=task）',
-      'ACP 的 Task 是普通 tool_call；本端按 rawInput.subagent_type / description+prompt 识别并打 task 卡。过程流与后台台账不在 ACP 帧里（见 subagentCardFields 的逐字段表态）。',
-    ),
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）'),
-    thinkingTier: N(
-      'test/conformance/capability.anchors.test.ts',
-      'qoder.thinkingTier：configOptions 的 reasoning_effort 归一为 thinking.update',
-      'ACP 的 session/new/config_option_update 会在支持推理的模型（如 ultimate）上带 reasoning_effort 选择器（实测值域 xhigh/high/medium/low/max/none）；auto 模型没有该配置项 → 选择器隐藏。',
-    ),
-    steerAck: U(
-      'ACP 没有 steer 通道，故不存在 steer 消费确认帧',
-      '不显示「引导中」与确认态',
-    ),
-    contextLostSignal: U(
-      'ACP 没有上下文丢失专用事件；会话丢失走 session/load 失败 + 通用 error 通道',
-      '上下文丢失提示由通用 error 卡承载',
-    ),
-  },
 } satisfies Record<CapabilityEngineId, Record<CapabilityFaceId, CapabilityDeclaration>>;
 
 // ---------------------------------------------------------------- 字段级并列表
@@ -1911,51 +1770,6 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
   },
 
-  // ---------------------------------------------------------------- qoder（ACP 子代理卡）
-  // ACP 只把 Task 当普通 tool_call：任务书在 rawInput、结果在 tool_call_update 的
-  // content/rawOutput、角色在 rawInput.subagent_type。**没有**过程流 / 后台任务 /
-  // 逐代理用量帧 —— 逐格写死，防下个接入者把「协议没有」写成「本端没接」。
-  qoder: {
-    taskPrompt: N(
-      'test/conformance/capability.subagentCard.test.ts',
-      'qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
-      'Task tool_call 的 rawInput.prompt 是引擎线网上的真实派发入参，经 `captureTaskPrompt` 归一（不截断）。',
-    ),
-    transcript: U(
-      'ACP 没有 parent_tool_use_id / 子代理转录帧；Task 的中间过程不在协议里，只有最终 tool_call_update',
-      '子代理卡不渲染过程流区（展开只看到任务书与结果）',
-    ),
-    resultText: N(
-      'test/conformance/capability.subagentCard.test.ts',
-      'qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
-      'Task 的 tool_call_update content（ACP content/text 块）就是子代理结果正文；rawOutput 若为字符串亦作为兜底。',
-    ),
-    stats: U(
-      'ACP 的 tool_call_update 没有逐子代理 token/时长/工具次数元数据（rawOutput 是引擎自由形态，不保证有 usage）',
-      '子代理卡不显示 stats 微标（statsMissing 缺省即不渲染）',
-    ),
-    background: U(
-      'ACP 没有跨回合后台任务事件，Task 是否后台运行不可判定',
-      '子代理卡不显示后台徽标',
-    ),
-    bgTracking: U(
-      'ACP 没有 task_notification 终态通道，本应用无法确认子代理完成（只能看到工具卡状态）',
-      '子代理卡不显示跟踪微标（缺省按 live 呈现的是「有终态事件」的引擎，本引擎必须显式不承诺）',
-    ),
-    agentType: N(
-      'test/conformance/capability.subagentCard.test.ts',
-      'qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
-      'Task tool_call 的 rawInput.subagent_type 是引擎自报的角色名（如 Explore/general-purpose）。',
-    ),
-    model: U(
-      'ACP 的 Task tool_call 不带子代理模型元数据（ModelInfo 只描述会话当前模型）',
-      '子代理卡不显示模型徽标',
-    ),
-    name: U(
-      'ACP 的 Task tool_call 不带逐子代理实例名；rawInput.subagent_type 是角色类别，不是实例名',
-      '卡面不渲染名字徽标（角色徽标仍按 subagent_type 显示）',
-    ),
-  },
 } satisfies Record<CapabilityEngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;
 
 // ---------------------------------------------------------------- 快照投影
@@ -2036,7 +1850,6 @@ const UNSTARTED_GOAL_SUPPORTED: Record<EngineId, boolean> = {
   dsh: false,
   pi: false,
   antigravity: false,
-  qoder: false,
 };
 
 /** 未启动会话（尚无能力快照）是否默认支持 Goal（仅 codex 无条件支持；kimi 视通道而定）。 */
@@ -2055,7 +1868,6 @@ const GOAL_BLOCKED_IS_TERMINAL: Record<EngineId, boolean> = {
   omp: false,
   pi: false,
   antigravity: false,
-  qoder: false,
 };
 
 /** blocked 态 Goal 是否属不可恢复终态（仅 Claude Stop hook 结构性失效无法经 resume 重启）。 */
@@ -2074,7 +1886,6 @@ const MAGIC_KEYWORD_ENGINES: Record<EngineId, boolean> = {
   dsh: false,
   pi: false,
   antigravity: false,
-  qoder: false,
 };
 
 /** 正文魔法关键词（ultrathink/orchestrate/workflowz）提示开关（仅 omp 生效）。 */
@@ -2093,7 +1904,6 @@ const ENGINE_HIDES_APPROX_TOKENS: Record<EngineId, boolean> = {
   dsh: false,
   pi: false,
   antigravity: false,
-  qoder: false,
 };
 
 /** 回合用量卡片是否展示 token 数（kimi ACP 降级会话的 approx 字符估算只留用时，不误导显示 token）。 */
@@ -2308,7 +2118,6 @@ export const ENGINE_TURN_SETTLE_QUIET_MS: Record<EngineId, number> = {
   omp: 2_000,
   pi: 2_000,
   antigravity: 2_000,
-  qoder: 2_000,
   dsh: 2_000,
 };
 

@@ -100,7 +100,7 @@ export function decodeDshToolResultFrame(input: {
   const exitCode = input.meta ? numOr(input.meta.exitCode) : undefined;
   const matches = input.meta ? numOr(input.meta.total) : undefined;
   const resultContent = buildToolContent({
-    text: input.text ? input.text.slice(0, 20_000) : undefined,
+    text: input.text ? input.text : undefined,
     ...(patch.diff ? { diff: patch.diff } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(matches !== undefined ? { matches } : {}),

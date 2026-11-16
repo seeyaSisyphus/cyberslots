@@ -1,6 +1,6 @@
 {
   "note": "引擎错误码 → 重试判定冻结表（由 turnRetry.engineCodes.test.ts 生成）。改语义需显式 refresh 并评审 diff。",
-  "generatedAt": "2026-11-14T00:19:12.227Z",
+  "generatedAt": "2026-11-16T08:35:09.746Z",
   "rows": [
     {
       "code": "antigravity-account-restricted",
@@ -67,6 +67,32 @@
       "reason": "not-retryable",
       "files": [
         "src/main/engine/antigravity/antigravityStopPolicy.ts"
+      ]
+    },
+    {
+      "code": "antigravity-model-unavailable",
+      "hints": [
+        "none"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/antigravity/AntigravityAdapter.ts",
+        "src/main/engine/antigravity/antigravityFailure.ts",
+        "src/main/engine/antigravity/antigravityTurnError.ts"
+      ]
+    },
+    {
+      "code": "antigravity-model-unavailable",
+      "hints": [
+        "transient-false"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/antigravity/AntigravityAdapter.ts",
+        "src/main/engine/antigravity/antigravityFailure.ts",
+        "src/main/engine/antigravity/antigravityTurnError.ts"
       ]
     },
     {
@@ -162,7 +188,7 @@
     {
       "code": "antigravity-upstream-terminated",
       "hints": [
-        "none"
+        "transient-false"
       ],
       "retryable": false,
       "reason": "not-retryable",
@@ -435,138 +461,6 @@
       "reason": "engine-transient",
       "files": [
         "src/main/engine/pi/PiAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-cancel-timeout",
-      "hints": [
-        "none"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-max-tokens",
-      "hints": [
-        "none"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-process-exited",
-      "hints": [
-        "transient-true"
-      ],
-      "retryable": true,
-      "reason": "engine-transient",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-quota-exhausted",
-      "hints": [
-        "quota"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-quota-exhausted",
-      "hints": [
-        "transient-false"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-set-mode-failed",
-      "hints": [
-        "none"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-set-model-failed",
-      "hints": [
-        "none"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-set-plan-failed",
-      "hints": [
-        "none"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-spawn-failed",
-      "hints": [
-        "none"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-upstream-queue",
-      "hints": [
-        "transient-false"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-version-too-old",
-      "hints": [
-        "none"
-      ],
-      "retryable": false,
-      "reason": "not-retryable",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
-      ]
-    },
-    {
-      "code": "qoder-watchdog",
-      "hints": [
-        "transient-true"
-      ],
-      "retryable": true,
-      "reason": "engine-transient",
-      "files": [
-        "src/main/engine/qoder/QoderAdapter.ts"
       ]
     },
     {

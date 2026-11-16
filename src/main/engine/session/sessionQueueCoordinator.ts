@@ -40,6 +40,7 @@ export interface QueueCoordinatorHost {
   isDispatching(sessionId: string): boolean;
   isUndoing(sessionId: string): boolean;
   isClosing(sessionId: string): boolean;
+  isAccountHandovering?(sessionId: string): boolean;
   isCancelling?(sessionId: string): boolean;
   worktreeOpBlocking(sessionId: string): boolean;
   hasActiveTurnRetry(sessionId: string): boolean;
@@ -265,7 +266,8 @@ export class SessionQueueCoordinator {
             false,
             item.commandId,
           );
-          if (!delivery.delivered && !delivery.persisted) {
+          const keptInStore = delivery.persisted === true && delivery.rolledBack === false;
+          if (!delivery.delivered && !keptInStore) {
             this.host.commandCausality.onDispatchRequeued(item.commandId);
             return {
               sessionId,
@@ -273,6 +275,9 @@ export class SessionQueueCoordinator {
               outcome: 'rejected',
               error: L('投递前被取消，消息保留在队列中', 'Dispatch aborted before reaching engine'),
             };
+          }
+          if (!delivery.delivered && item.commandId) {
+            this.host.commandCausality.settleCommand(item.commandId, 'aborted');
           }
         }
       } catch (err) {
@@ -557,7 +562,12 @@ export class SessionQueueCoordinator {
       this.queueDispatchArmed.delete(sessionId);
       if ((this.dispatchEpoch.get(sessionId) ?? 0) !== armedEpoch) return;
       const currentSession = this.host.sessions.get(sessionId);
-      if (!currentSession || this.host.isShuttingDown() || this.host.isClosing(sessionId)) return;
+      if (!currentSession || this.host.isShuttingDown()) return;
+      if (this.host.isAccountHandovering?.(sessionId)) {
+        if (!opts?.noRetry) this.tryDispatchNext(sessionId);
+        return;
+      }
+      if (this.host.isClosing(sessionId)) return;
       if (this.userStopLatch.has(sessionId)) return;
       const head = this.host.outbox.get(sessionId).find((m) => !m.steering);
       if (!head) return;
@@ -619,8 +629,12 @@ export class SessionQueueCoordinator {
         item.commandId,
         confirmAccepted,
       );
-      if (delivery.delivered || delivery.persisted) {
+      const keptInStore = delivery.persisted === true && delivery.rolledBack === false;
+      if (delivery.delivered || keptInStore) {
         confirmAccepted();
+        if (!delivery.delivered && item.commandId) {
+          this.host.commandCausality.settleCommand(item.commandId, 'aborted');
+        }
         return;
       }
       log.warn('session', 'outbox dispatch aborted before engine acceptance; item kept queued', {
@@ -650,6 +664,7 @@ export class SessionQueueCoordinator {
 
   private blockReason(sessionId: string, s: LiveSession): string | null {
     if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.starting) return 'status';
+    if (this.host.isAccountHandovering?.(sessionId)) return 'handovering';
     if (this.host.isClosing(sessionId)) return 'closing';
     if (this.queueDispatchArmed.has(sessionId)) return 'armed';
     if (this.host.isDispatching(sessionId)) return 'dispatching';

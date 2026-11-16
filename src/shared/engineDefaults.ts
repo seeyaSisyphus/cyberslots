@@ -12,11 +12,11 @@
 
 import { ENGINE_LABELS, type AppSettings, type EngineDefaults, type EngineId, type PartialEngineMap } from './types';
 
-type CliPathKey = 'claudeCliPath' | 'dshCliPath' | 'dshSourceDir' | 'piCliPath' | 'qoderCliPath' | 'antigravityCliPath';
+type CliPathKey = 'claudeCliPath' | 'dshCliPath' | 'dshSourceDir' | 'piCliPath' | 'antigravityCliPath';
 type CliSettings = Pick<AppSettings, CliPathKey | 'antigravityAutoSwitch'>;
 
 export function sanitizeCliSettings(source: Record<string, unknown>, defaults: CliSettings): CliSettings {
-  const keys: CliPathKey[] = ['claudeCliPath', 'dshCliPath', 'dshSourceDir', 'piCliPath', 'qoderCliPath', 'antigravityCliPath'];
+  const keys: CliPathKey[] = ['claudeCliPath', 'dshCliPath', 'dshSourceDir', 'piCliPath', 'antigravityCliPath'];
   return {
     ...Object.fromEntries(keys.map((key) => [key, typeof source[key] === 'string' ? source[key] : defaults[key]])) as CliSettings,
     antigravityAutoSwitch: typeof source.antigravityAutoSwitch === 'boolean' ? source.antigravityAutoSwitch : defaults.antigravityAutoSwitch,

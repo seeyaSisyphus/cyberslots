@@ -70,7 +70,6 @@
     "conformance/engineCompatibility.claude.test.ts",
     "conformance/publicPipeline.antigravity.test.ts",
     "conformance/publicPipeline.pi.test.ts",
-    "conformance/publicPipeline.qoder.test.ts",
     "conformance/publicPipeline.opencode.test.ts",
     "conformance/engineCompatibilityBackground.test.ts",
     "conformance/engineCompatibilityAttachments.test.ts",

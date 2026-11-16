@@ -1,6 +1,5 @@
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
-import { qoderContextWindowFromModelId } from '@shared/qoderModel';
 import type { EngineId, KimiCatalogModel } from '@shared/types';
 
 import type { ChatState } from './chatStoreTypes';
@@ -11,7 +10,7 @@ type GetFn = () => ChatState;
 
 export type ModelContextWindowSource = Pick<
   ChatState,
-  'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog' | 'piModels' | 'antigravityModels' | 'qoderModels'
+  'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog' | 'piModels' | 'antigravityModels'
 >;
 
 /** 引擎+模型 → 目录里声明的上下文窗口大小（token）。目录无此模型或未声明
@@ -32,7 +31,6 @@ export function contextWindowForModel(
     'dsh-catalog': () => snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
     'pi-probe': () => snap.piModels.find((m) => m.slug === modelId)?.contextWindow,
     'antigravity-probe': () => snap.antigravityModels.find((m) => m.slug === modelId)?.contextWindow,
-    'qoder-probe': () => snap.qoderModels.find((m) => m.slug === modelId)?.contextWindow ?? qoderContextWindowFromModelId(modelId) ?? 1_000_000,
     'codex-config': () => snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow,
     'claude-aliases': () => undefined,
   };

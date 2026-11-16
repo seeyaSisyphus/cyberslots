@@ -8,7 +8,7 @@
  * 用 Record 表而非 engine 字面量比较（契约 311/450），新增引擎只登记一张表。
  */
 
-import type { EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView, QoderCatalogModelView } from '@shared/types';
+import type { EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
 import { antigravityCanonicalModelId, type AntigravityCatalogModelView } from '@shared/antigravity';
 import { engineManifest, engineUsesOmpCatalog, engineUsesOpencodeCatalog, type EngineModelCatalogSource } from '@shared/engines';
 import { engineSharesOmpRuntimeCatalog } from '@shared/engineModelCatalog';
@@ -17,7 +17,6 @@ import { filterHiddenSlugs, withCurrent } from '@shared/modelCatalog';
 
 import { needsPiCatalog } from '../store/piCatalogLoader';
 import { needsAntigravityCatalog } from '../store/antigravityCatalogLoader';
-import { needsQoderCatalog } from '../store/qoderCatalogLoader';
 
 export { hiddenModelSlugs } from '@shared/modelCatalog';
 
@@ -30,7 +29,6 @@ export interface ModelPickerFallbackInput {
   opencodeCatalog: OpencodeCatalog | null | undefined;
   piModels: readonly PiConfigModelView[];
   antigravityModels: readonly AntigravityCatalogModelView[];
-  qoderModels: readonly QoderCatalogModelView[];
   hidden: readonly string[];
 }
 
@@ -41,7 +39,6 @@ interface Slugs {
   ocSlugs: readonly string[];
   piSlugs: readonly string[];
   antigravitySlugs: readonly string[];
-  qoderSlugs: readonly string[];
 }
 
 type FallbackFn = (input: ModelPickerFallbackInput, slugs: Slugs) => string[];
@@ -66,8 +63,6 @@ const FALLBACKS: Partial<Record<EngineModelCatalogSource, FallbackFn>> = {
     s.piSlugs.length ? [...s.piSlugs] : s.current ? [s.current] : [],
   'antigravity-probe': (_input, s) =>
     s.antigravitySlugs.length ? [...s.antigravitySlugs] : s.current ? [s.current] : [],
-  'qoder-probe': (_input, s) =>
-    s.qoderSlugs.length ? [...s.qoderSlugs] : s.current ? [s.current] : [],
 };
 
 export function modelPickerFallback(input: ModelPickerFallbackInput): {
@@ -90,7 +85,6 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
     ocSlugs,
     piSlugs: needsPiCatalog(input.engine) ? input.piModels.map((m) => m.slug) : [],
     antigravitySlugs: needsAntigravityCatalog(input.engine) ? input.antigravityModels.map((m) => m.slug) : [],
-    qoderSlugs: needsQoderCatalog(input.engine) ? input.qoderModels.map((m) => m.slug) : [],
   };
   const fallback = manifest ? FALLBACKS[manifest.modelCatalogSource] : undefined;
   let raw = input.runtimeAvailable.length

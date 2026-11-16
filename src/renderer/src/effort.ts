@@ -13,7 +13,7 @@
  * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
  */
 
-import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type PiConfigModelView, type QoderCatalogModelView } from '@shared/types';
+import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type PiConfigModelView } from '@shared/types';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
 import { engineEffortStrategy, type EffortSelectionStrategy } from '@shared/engines';
 import type { AntigravityCatalogModelView } from '@shared/antigravity';
@@ -63,7 +63,6 @@ export interface EffortResolveContext {
   /** Pi 模型目录投影（活会话写入主进程缓存后经 engineConfigs 下发；空 = 未知）。 */
   piModels?: PiConfigModelView[];
   antigravityModels?: readonly AntigravityCatalogModelView[];
-  qoderModels?: readonly QoderCatalogModelView[];
   /** omp 运行时推送的 thinking 配置选项值域（优先于静态目录）。
    *  model = 该值域所属模型；与 activeModel 不符即整份作废（见 omp 分支）。 */
   ompThinking?: { current: string; available: string[]; model?: string };
@@ -76,7 +75,7 @@ function finalize(override: string | undefined, options: string[], fallback: str
 
 function resolveAcpEffort(ctx: EffortResolveContext): EffectiveEffort | undefined {
   if (!ctx.engine) return undefined;
-  const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels ?? [], qoder: ctx.qoderModels ?? [] });
+  const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels ?? [] });
   const selection = resolveAcpEffortSelection(ctx.ompThinking, ctx.activeModel ?? '', models);
   if (selection.newOptions.length < 2) return undefined;
   return finalize(ctx.override, selection.newOptions, selection.defaultEffort ?? selection.newOptions[selection.newOptions.length - 1]!);
@@ -176,7 +175,6 @@ export interface PickedModelEffortContext {
   dshCatalog?: DshCatalog | null;
   piModels: readonly PiConfigModelView[];
   antigravityModels: readonly AntigravityCatalogModelView[];
-  qoderModels: readonly QoderCatalogModelView[];
   kimiCatalog?: ReadonlyArray<KimiCatalogModel>;
   kimiModels: ReadonlyArray<KimiConfigModel>;
   ompThinking?: { model?: string; available: string[]; current?: string };
@@ -228,7 +226,7 @@ const PICKED_MODEL_EFFORT_RESOLVERS: Record<
     };
   },
   'acp-runtime-or-catalog': (ctx) => {
-    const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels, qoder: ctx.qoderModels });
+    const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels });
     return resolveAcpEffortSelection(ctx.ompThinking, ctx.modelId, models);
   },
   'pi-runtime-or-catalog': (ctx) => {

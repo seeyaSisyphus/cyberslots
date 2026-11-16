@@ -37,7 +37,6 @@ const PARITY_ENGINES: readonly EngineId[] = [
   'claude',
   'dsh',
   'pi',
-  'qoder',
 ];
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -130,6 +129,7 @@ const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record
     towerState: 'KAP wire corpus lacks tower toggle; covered by executable anchor',
   },
   codex: {
+    planStream: 'codex plan snapshot flips planMode without turn/plan/updated frame; covered by executable anchor',
     subagentCardFields: 'codex subagent wire snapshot emits task card without subagent metadata object; covered by subagentCard anchor',
     steerAck: 'codex steer wire snapshot did not record pending drain steer.confirmed; covered by executable anchor',
   },
@@ -160,9 +160,6 @@ const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record
     askUserForm: 'pi 6-scenario wire corpus has no extension_ui question; covered by executable anchor',
     turnEnvelope: 'pi 6-scenario wire corpus has no async background follow-up turn; covered by executable anchor',
     thinkingTier: 'pi 6-scenario wire corpus has no set_thinking_level switch; covered by executable anchor',
-  },
-  qoder: {
-    planStream: 'qoder 7-scenario wire corpus has no session/update.plan frame; covered by executable anchor',
   },
 };
 
@@ -338,15 +335,13 @@ describe('事件型面 · 声明 ↔ 运行时行为 / 负向目录禁排对账'
     for (const face of EVENT_FAMILY_FACES) {
       expect(NEGATIVE_EVENT_GUARDS[face], `${face} 缺负向守卫正则`).toBeDefined();
     }
-    expect(PARITY_ENGINES).toHaveLength(9);
+    expect(PARITY_ENGINES).toHaveLength(8);
   });
 
-  it('★ 目录发现无漏网：qoder / antigravity / pi 子目录文件全部纳入扫描（无手工清单覆盖冲突）', () => {
-    const qoderFiles = collectEngineNonTestFiles('qoder');
-    expect(qoderFiles).toContain('src/main/engine/qoder/QoderAdapter.ts');
-    expect(qoderFiles).toContain('src/main/engine/qoder/qoderToolPatch.ts');
-    expect(qoderFiles).toContain('src/main/engine/qoder/qoderProtocol.ts');
-
+  it('★ 目录发现无漏网：antigravity / pi 子目录文件全部纳入扫描（无手工清单覆盖冲突）', () => {
+    const piFiles = collectEngineNonTestFiles('pi');
+    expect(piFiles).toContain('src/main/engine/pi/PiAdapter.ts');
+    expect(piFiles).toContain('src/main/engine/pi/piWireDecoder.ts');
     const agyFiles = collectEngineNonTestFiles('antigravity');
     expect(agyFiles).toContain('src/main/engine/antigravity/AntigravityAdapter.ts');
     expect(agyFiles).toContain('src/main/engine/antigravity/antigravityElicitation.ts');
@@ -419,7 +414,7 @@ describe('事件型面 · 声明 ↔ 运行时行为 / 负向目录禁排对账'
     }
   });
 
-  it('★ 运行时快照明细（expected.json）：全 9 引擎均非空且实际发出的事件族绝不能在矩阵中标为 unsupported/emulated；未豁免的 native 面必须真有事件产出', () => {
+  it('★ 运行时快照明细（expected.json）：全 8 引擎均非空且实际发出的事件族绝不能在矩阵中标为 unsupported/emulated；未豁免的 native 面必须真有事件产出', () => {
     for (const engine of PARITY_ENGINES) {
       const events = loadSnapshotEngineEvents(engine);
       expect(events.length, `${engine} 快照 expected.json 解析出的 EngineEvent 集合不得为空（禁止静默跳过）`).toBeGreaterThan(0);
@@ -548,10 +543,10 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     ).toBe(false);
   });
 
-  it('★ 关键格复核：dsh 为 native，qoder 为 unsupported', () => {
-    expect(ENGINE_CAPABILITIES.dsh.askUserFreeText.state).toBe('native');
+  it('★ 关键格复核：全部 8 引擎的 askUserFreeText 均为 native 且消费 note', () => {
+    expect(PARITY_ENGINES.every((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native')).toBe(true);
     expect(consumesFreeText(readEngineNonTestCode('dsh'))).toBe(true);
-    expect(ENGINE_CAPABILITIES.qoder.askUserFreeText.state).toBe('unsupported');
-    expect(consumesFreeText(readEngineNonTestCode('qoder'))).toBe(false);
+    expect(consumesFreeText(readEngineNonTestCode('codex'))).toBe(true);
+    expect(consumesFreeText(readEngineNonTestCode('pi'))).toBe(true);
   });
 });

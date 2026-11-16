@@ -4,7 +4,7 @@
  * 档位语义（用户已拍板）：
  *   · **T1 = 全功能对齐承诺**：claude / codex / kimi / omp / dsh / antigravity。
  *     新特性、能力面、场景覆盖按「全功能」要求对齐，缺项必须显式补或说明。
- *   · **T2 = 核心面**：opencode / pi / qoder。只承诺核心对话/工具闭环；
+ *   · **T2 = 核心面**：opencode / pi。只承诺核心对话/工具闭环；
  *     外围能力面允许显式 `unsupported`（仍须表态，不得静默漏配）。
  *
  * 本轮范围（重要）：
@@ -36,7 +36,6 @@ export const ENGINE_TIER: Record<EngineId, EngineTier> = Object.freeze({
   antigravity: 1,
   opencode: 2,
   pi: 2,
-  qoder: 2,
 });
 
 /** 该引擎的档位。表是完整 `Record`，不存在「未登记」返回值。 */

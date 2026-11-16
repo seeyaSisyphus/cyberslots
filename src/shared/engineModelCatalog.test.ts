@@ -42,7 +42,6 @@ const source = (over: Partial<EngineModelSource> = {}): EngineModelSource => ({
   dshCatalog: null,
   piModels: [],
   antigravityModels: [],
-  qoderModels: [],
   settings: null,
   lang: 'zh',
   ...over,
@@ -202,30 +201,3 @@ describe('engineModelDefault · 默认模型', () => {
   });
 });
 
-describe('qoder · 目录型引擎（ACP 探针）', () => {
-  const qoderModels = [
-    { slug: 'qoder/ultimate', displayName: 'Qoder Ultimate', efforts: ['low', 'high'], defaultEffort: 'high' },
-    { slug: 'qoder/flash', displayName: 'Qoder Flash', efforts: [] },
-  ];
-
-  it('模型列表：短名取 displayName，无 provider 分组', () => {
-    const opts = enumerateEngineModelOptions('qoder', source({ qoderModels }));
-    expect(opts).toEqual([
-      { value: 'qoder/ultimate', label: 'Qoder Ultimate' },
-      { value: 'qoder/flash', label: 'Qoder Flash' },
-    ]);
-  });
-
-  it('默认模型取目录首项；档位取模型声明；引擎级兜底为空（ACP 无 thought_level）', () => {
-    const src = source({ qoderModels });
-    expect(engineModelDefault('qoder', src)).toBe('qoder/ultimate');
-    expect(engineModelEfforts('qoder', 'qoder/ultimate', src)).toEqual(['low', 'high']);
-    expect(engineModelEfforts('qoder', 'qoder/flash', src)).toEqual([]);
-    expect(engineDefaultEfforts('qoder')).toEqual([]);
-  });
-
-  it('展示名：目录命中用 displayName，缺条目去 provider 前缀', () => {
-    expect(modelDisplayLabel('qoder', 'qoder/ultimate', { qoderModels, lang: 'zh' })).toBe('Qoder Ultimate');
-    expect(modelDisplayLabel('qoder', 'qoder/unknown', { qoderModels, lang: 'zh' })).toBe('unknown');
-  });
-});

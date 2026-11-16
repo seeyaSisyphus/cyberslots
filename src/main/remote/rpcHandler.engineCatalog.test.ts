@@ -36,10 +36,6 @@ vi.mock('./antigravityAccounts', async (importOriginal) => ({
   ...await importOriginal<typeof import('./antigravityAccounts')>(),
   warmAntigravityAccountCatalog: () => ({ raw: Promise.resolve({ models: [] }), settled: Promise.resolve({ models: [] }) }),
 }));
-vi.mock('../engine/qoder/qoderCatalogProbe', () => ({
-  warmQoderCatalog: async () => ({ ok: true, models: 0, cliIdentity: 'test-qoder' }),
-  qoderCatalogSnapshotFromProbe: () => ({ models: [] }),
-}));
 
 import type { RemoteEngineSettingsCatalog } from '@shared/remote';
 import type { AppSettings } from '@shared/types';

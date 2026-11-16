@@ -189,7 +189,6 @@ const ENGINE_DOT_DIRS = new Set([
   '.omp',
   '.opencode',
   '.pi',
-  '.qoder',
   '.dsh',
 ]);
 
@@ -239,7 +238,7 @@ const SENSITIVE_SEGMENT_RE =
  * 规则：
  *  1. 先按路径形态（POSIX / Windows）折叠 `.` 与 `..`，杜绝 `/home/u/.claude/../../etc/passwd` 伪装；
  *  2. 定位引擎目录（`.gemini` / `.claude` / `.codex` / `.kimi-code` / `.omp` / `.opencode` / `.pi` /
- *     `.qoder` / `.dsh` 等）或本应用受管产物目录（`antigravity/accounts/slot-*` / `scratch/*` /
+ *     `.dsh` 等）或本应用受管产物目录（`antigravity/accounts/slot-*` / `scratch/*` /
  *     `browser-payloads/*` / `remote-uploads` / `remote-attachments` / `pasted`）；
  *  3. 严格拦截引擎目录内的 OAuth token、凭据、密钥与配置文件（如 `antigravity-oauth-token`、
  *     `.credentials.json`、`auth.json`、`config.toml`、`settings.json`、`mcp.json`、`.env*`、`*.key`）。
