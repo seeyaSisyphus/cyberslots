@@ -9,51 +9,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
-import { HeightMorph } from './HeightMorph';
 import {
-  ArrowUp,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
-  CornerDownRight,
   CircleAlert,
-  ClipboardList,
-  Flame,
-  Globe,
-  Hand,
-  Monitor,
-  Paperclip,
   Pause,
   Pencil,
   Play,
   Plus,
-  Search,
-  ShieldCheck,
-  Square,
   Target,
   Trash2,
-  Users,
-  X,
-  Zap,
 } from 'lucide-react';
 
-import type { FsNode, SlashItem } from '@shared/ipc';
-import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type CodexCatalogModel, type EngineId, type GoalControlAction, type McpToolSupport, type OmpModelEntry, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type CodexCatalogModel, type GoalControlAction, type McpToolSupport, type OmpModelEntry, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
+import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
 import { engineDefaultsToGoalSupported, engineGoalBlockedIsTerminal, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
-import { engineUsesCatalogProvider, engineUsesDshCatalog } from '@shared/engineModelCatalog';
-import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
+import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { cleanGoalObjective } from '@shared/goal';
-import { fmtCtxWindow, fmtElapsedClock, fmtTokens } from '@shared/format';
-import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
-import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
+import { fmtElapsedClock, fmtTokens } from '@shared/format';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
-import { useT, useLang, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
-import { registerComposerHandler } from '../shortcuts';
+import { useT, useLang, raceStageKey } from '../i18n';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useXAgentComposerPresence } from '../hooks/useXAgentComposerPresence';
 import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useComposerExpand';
@@ -63,23 +40,18 @@ import { usePermissionModes } from './permissionModes';
 import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
 import { needsPiCatalog } from '../store/piCatalogLoader';
 import { acpEffortModels, acpEffortSelectionSupported, resolveAcpEffortSelection } from './antigravityEffort';
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
-import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { showToast } from '../store/toastStore';
 import TowerGlyph from './TowerGlyph';
-import { Select } from './Select';
 import { Tip } from './Tip';
-import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import SelectionViewerModal from './SelectionViewerModal';
 import EngineSwitchOverDialog from './EngineSwitchOverDialog';
-import { escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMarkers';
-import { copyRich, copyText } from '../lib/clipboard';
+import { type ChipDraftSnapshot } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
 import RaceStatusPill, { racesForComposer, useComposerRaceRail } from './race/RaceStatusPill';
 import {
-  AddMenuExpandItem,
   ComposerCornerExpandButton,
   ComposerExpandShell,
   resolveDesktopComposerClasses,
@@ -88,19 +60,10 @@ import { resolveAddMenuCollapsedState, useComposerBarLayout } from './composerBa
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
-import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { CLAUDE_EFFORTS, EFFORTS, OMP_BASE_EFFORTS, resolveEffectiveEffort } from '../effort';
+import { modelDisplayLabel, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { activeFirstRoots } from '../workspaceContext';
-import { modelDisplayLabel } from '@shared/engineModelCatalog';
-import {
-  filterModelOptions,
-  modelProviderLabel,
-  shouldShowModelSearch,
-  withCurrent,
-  type ModelOption,
-} from '@shared/modelCatalog';
-import { ModelList } from './ModelList';
-import { TREE_NODE_MIME } from './workspace/FileTree';
+import { type ModelOption } from '@shared/modelCatalog';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import ChangesBar from './ChangesBar';
@@ -115,117 +78,42 @@ import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
 import { RailHeaderRow, RailHint } from './railRow';
 import { QueuePanel } from './QueuePanel';
+import {
+  advanceGoalBarClock,
+  clearGoalClockLedger,
+  composerPlaceholderText,
+  EFFORT_LABEL_KEYS,
+  MAGIC_KEYWORD_RE,
+  NO_SELECTIONS,
+  PERM_DESC_KEYS,
+  PERM_ICONS,
+  PERM_ICON_TINTS,
+  PERM_LABEL_KEYS,
+} from './composer/composerHelpers';
+import {
+  AddMenuItems,
+  AnimatedBarItem,
+  ComposerSendButton,
+  DropdownItem,
+  EffortSlider,
+  GoalDeleteDialog,
+  IconBtn,
+  PlanToggle,
+  SwarmToggle,
+  TowerBasePickerBody,
+} from './composer/ComposerBars';
+import { executeComposerSend } from './composer/composerSendAction';
+import { buildModelChoices } from './composer/modelPickerHelpers';
+import {
+  ModelCatalogView,
+  ModelPickerDashboard,
+  ModelSubagentsView,
+  OpenCodeDetailCard,
+} from './composer/ModelPickerViews';
+import { useComposerMediaAndDrafts } from './composer/useComposerMediaAndDrafts';
+import { useComposerMenusAndHotkeys } from './composer/useComposerMenusAndHotkeys';
 
-/** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
-const NO_SELECTIONS: ChatSelection[] = [];
-
-/** 批注/录制引用携带的附件路径：录制引用是**多图**（attachmentPaths，逐步裁图），
- *  普通批注引用仍是单张 attachmentPath —— 只取单张会丢 N-1 张并留下孤儿文件。 */
-function annotationAttachmentPaths(sels: ChatSelection[]): string[] {
-  const out: string[] = [];
-  for (const s of sels) {
-    if (!isAnnotationSelection(s)) continue;
-    if (s.attachmentPaths?.length) out.push(...s.attachmentPaths);
-    else if (s.attachmentPath) out.push(s.attachmentPath);
-  }
-  return out;
-}
-
-const PERM_LABEL_KEYS: Record<PermissionMode, MsgKey> = {
-  default: 'permManual',
-  auto: 'permAuto',
-  yolo: 'permYolo',
-};
-
-/** 需要「无活会话也拉一次目录」的引擎判定见 `needsPiCatalog`（单一真源）。 */
-
-/** 权限下拉项副标题（codex 同款两行布局）— 一句话说清审批/沙箱差异。 */
-const PERM_DESC_KEYS: Record<PermissionMode, MsgKey> = {
-  default: 'permManualDesc',
-  auto: 'permAutoDesc',
-  yolo: 'permYoloDesc',
-};
-
-/** 权限档位图标 — 举手拦截 → 沙箱内放行 → 火焰狂奔（与 ShieldCheck 拉开轮廓差异）。 */
-const PERM_ICONS: Record<PermissionMode, typeof Hand> = {
-  default: Hand,
-  auto: ShieldCheck,
-  yolo: Flame,
-};
-
-/** 下拉列表里的图标着色（询问=蓝 安全=绿 危险=橙）——仅限列表，
- *  输入框触发按钮上的选中图标保持中性灰，避免控件条里过于抢眼。 */
-const PERM_ICON_TINTS: Record<PermissionMode, string> = {
-  default: 'text-info',
-  auto: 'text-ok',
-  yolo: 'text-warn',
-};
-
-const EFFORT_LABEL_KEYS: Record<string, MsgKey> = {
-  low: 'effortLow',
-  medium: 'effortMedium',
-  high: 'effortHigh',
-  xhigh: 'effortXhigh',
-  max: 'effortMax',
-  off: 'effortOff',
-  auto: 'effortAuto',
-};
-
-/** omp 的思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
-
-/** oh-my-pi 魔法关键词（独立小写词触发，代码块/路径内不算 — 这里只做宽松提示）。 */
-const MAGIC_KEYWORD_RE = /(^|\s)(ultrathink|orchestrate|workflowz)(\s|$)/;
-
-type Attachment = DraftAttachment;
-
-/** 从文本中移除已知附件路径对应的 `name(path)` 序列化标记。
- *  回退/队列回填的消息文本可能包含旧格式的嵌入式芯片文本——
- *  现在芯片走独立 DOM 通道，需剥离文本中的冗余副本避免双重显示。 */
-function stripChipRefs(text: string, paths: string[]): string {
-  let out = text;
-  for (const p of paths) {
-    if (IMAGE_RE.test(p)) continue;
-    const name = p.split(/[\\/]/).pop() ?? p;
-    // 精确匹配 `name(path)` 后跟可选空格（serialize 在 chip 后追加 nbsp→空格）。
-    const marker = `${name}(${p})`;
-    let idx = out.indexOf(marker);
-    while (idx >= 0) {
-      let end = idx + marker.length;
-      if (end < out.length && (out[end] === ' ' || out[end] === '\u00A0')) end++;
-      out = out.slice(0, idx) + out.slice(end);
-      idx = out.indexOf(marker);
-    }
-  }
-  return out;
-}
-
-/** 底栏模式开关的平滑收放包装容器（水平宽度/透明度/缩放协同平滑过渡，右外边距抵消父级 gap）。
- *  ⚠ 收放靠 overflow-hidden + scale 实现：容器会裁剪后代浮层，且 transform 会把后代的
- *  position:fixed 降级为「相对本容器」定位。故子项内的弹层（权限档位菜单 / 赛马菜单 /
- *  上下文面板）必须 createPortal 出容器、再按触发钮 rect 做 fixed 定位 —— 就地渲染会被
- *  整块裁掉，表现为「点了没反应、菜单弹不出来」。 */
-function AnimatedBarItem({
-  visible,
-  children,
-}: {
-  visible: boolean;
-  children: React.ReactNode;
-}): JSX.Element {
-  return (
-    <div
-      className={`flex shrink-0 items-center overflow-hidden transition-all duration-200 ease-out ${
-        visible
-          ? 'max-w-[120px] opacity-100 scale-100'
-          : 'pointer-events-none max-w-0 opacity-0 scale-90 -mr-1.5'
-      }`}
-      style={{
-        transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
-      }}
-    >
-      {children}
-    </div>
-  );
-}
+export { PlanToggle };
 
 export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
@@ -278,9 +166,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [viewingSels, setViewingSels] = useState<ChatSelection[] | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
-  const restoringDraft = useRef(false);
-  const knownSelIds = useRef<Set<string>>(new Set());
-  // （原地上浮直接复用同一个 ChipInput 实例，无需跨编辑器搬运纯文本光标快照）
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 控件条响应式收缩：右侧面板挤压变窄时，核心认知资产（模型名/发送按钮）死守到底；
@@ -303,7 +188,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   const sendPrompt = useChatStore((s) => s.sendPrompt);
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
-  const removeSelection = useChatStore((s) => s.removeSelection);
   const cancel = useChatStore((s) => s.cancel);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
   const cancelling = useChatStore((s) => !!s.cancelling[sessionId]);
@@ -385,129 +269,46 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
 
-  // 回退后把被移除的提问回填输入框（nonce 驱动，消费即清）。
-  // 回填用 msg.text 里的 `name(path)` 标记原位解析（与气泡渲染同一套
-  // splitChipMarkers），不能 strip 后把文件胶囊插到当前光标/末尾 ——
-  // 那会把「胶囊在正文前」的消息还原成「正文在前、胶囊在后」。
-  const undoDraft = useChatStore((s) => s.composerDrafts[sessionId]);
-  useEffect(() => {
-    if (!undoDraft) return;
-    // 归档态不回填：undo 事务入口已禁止，这里仅消费掉竞态窗口的残留信号。
-    if (archived) {
-      useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
-      return;
-    }
-    restoredDraft.current = true; // 回退回填优先，普通草稿不得覆盖它。
-    restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections);
-    // goal 提问回退后仍以 goal 重发（= goal 编辑语义，与队列项编辑路径同口径）。
-    // 能力守卫：引擎不支持 goal 时置 goalMode 会让用户困在无出口的目标模式
-    //（目标开关按 showGoal 隐藏），退化为普通消息回填。
-    if (undoDraft.goal && goalCapable) setGoalMode(true);
-    chipRef.current?.focus();
-    useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
-  }, [undoDraft, sessionId, archived, goalCapable]);
+  const media = useComposerMediaAndDrafts({
+    sessionId,
+    archived,
+    goalCapable,
+    text,
+    attachments,
+    selections,
+    setText,
+    setAttachments,
+    restoreAttachmentPaths,
+    setGoalMode,
+    chipRef,
+    draftSnapshotRef,
+    restoredDraft,
+    t,
+  });
 
-  // 快捷键体系（shortcuts.ts）：注册输入框聚焦/插字能力；切会话挂载即自动聚焦
-  //（ChatView 按 key 整树重建 → 每次切会话聚焦一次），读消息用 Esc 乒乓切焦点。
-  useEffect(() => {
-    if (!archived) chipRef.current?.focus();
-    return registerComposerHandler({
-      focus: () => chipRef.current?.focus(),
-      insertText: (s) => chipRef.current?.insertTextAtCaret(s),
+  const send = (opts?: { force?: boolean }): void =>
+    executeComposerSend({
+      sessionId,
+      archived,
+      chipRef,
+      text,
+      attachments,
+      selections,
+      goalMode,
+      inFlight,
+      undoing,
+      goalLiveEdit,
+      ctxFull,
+      injectable,
+      setText,
+      setAttachments,
+      setGoalMode,
+      setCtxFullOpen,
+      collapseExpanded,
+      sendPrompt,
+      t,
+      force: opts?.force,
     });
-  }, [sessionId, archived]);
-
-  // 普通草稿只有一个恢复入口：有序快照优先，旧附件清单仅作兼容。
-  useEffect(() => {
-    if (restoredDraft.current || archived) return;
-    restoredDraft.current = true;
-    const state = useChatStore.getState();
-    const snapshot = state.draftSegments[sessionId];
-    if (snapshot && snapshot.text === (state.drafts[sessionId] ?? '')) {
-      const ids = new Set((state.selections[sessionId] ?? []).map((s) => s.id));
-      const parts = snapshot.segments.filter((s) => (s.type !== 'sel' && s.type !== 'ann') || ids.has(s.id));
-      knownSelIds.current = new Set(parts.flatMap((s) => s.type === 'sel' || s.type === 'ann' ? [s.id] : []));
-      // 快照之外的新选区由后续选区 effect 补入，恢复期间不得按 DOM 剪掉它们。
-      restoringDraft.current = true;
-      try { chipRef.current?.setSegments(parts, true); }
-      finally { restoringDraft.current = false; }
-    } else {
-      for (const f of state.draftAttachments[sessionId] ?? []) {
-        if (!f.isImage) chipRef.current?.insertFileChip(f.name, f.path, f.dir, true);
-      }
-      draftSnapshotRef.current = chipRef.current?.getDraftSnapshot() ?? null;
-    }
-  }, [sessionId, archived]);
-
-  const send = (opts?: { force?: boolean }): void => {
-    if (archived) return;
-    // text state 不含胶囊文本（chip 走 attachments 独立通道）；发送时取
-    // DOM 的完整序列化（含 `name(path)`），供 UserBubble 解析回行内 chip。
-    const fullText = chipRef.current?.getSerializedText()?.trim() ?? text.trim();
-    if (!fullText && attachments.length === 0 && selections.length === 0) return;
-    // Goal 模式：发送 = 把输入作为 objective 提交（codex thread/goal/set），
-    // 与 codex `/goal <objective>` 的提交语义一致，不产出普通对话回合。
-    // 附件（图片/文件）随 objective 一起上送 —— 主进程侧转写或路径附注
-    // （goal API 无附件载体）；此前静默丢弃，图片发不出去。
-    if (goalMode) {
-      if (!fullText) return;
-      const annPaths = annotationAttachmentPaths(selections);
-      const paths = attachments.length || annPaths.length ? [...attachments.map((a) => a.path), ...annPaths] : undefined;
-      setText('');
-      for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
-      setAttachments([]);
-      setGoalMode(false);
-      chipRef.current?.setPlainText('');
-      collapseExpanded();
-      // busy/投递/回退期间 goal 提交入 FIFO 队列 —— 否则主进程虽然会
-      // 串行等待空闲，但可能抢在已排队普通消息之前动笔（按钮此时显示的就是
-      // 「加入等待队列」图标，行为必须与图标一致）。例外：具备中途替换能力
-      // 的引擎（goalLiveEdit，codex）且非回退事务时直发 —— 「替换原 goal
-      // 继续任务」而非排队等新 goal；回退事务在重置引擎绑定，直发会撞车，
-      // 一律入队。
-      if (inFlight && (undoing || !goalLiveEdit)) {
-        useChatStore.getState().enqueueTo(sessionId, fullText, paths, undefined, { goal: true });
-      } else {
-        void useChatStore.getState().setGoal(fullText, paths);
-      }
-      chipRef.current?.focus();
-      return;
-    }
-    // 上下文 100%：先弹确认弹窗要求压缩，避免静默丢失早期内容。
-    // busy 也弹——运行中发送会入队，压缩按钮禁用，但至少让用户知道这条
-    // 消息带着超窗上下文排队（回合结束后照常补发）。
-    if (ctxFull && !opts?.force) {
-      setCtxFullOpen(true);
-      return;
-    }
-    const annPaths = annotationAttachmentPaths(selections);
-    const paths = attachments.length || annPaths.length ? [...attachments.map((a) => a.path), ...annPaths] : undefined;
-    const sels = selections.length ? selections : undefined;
-    setText('');
-    for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
-    setAttachments([]);
-    if (sels) useChatStore.getState().clearSelections(sessionId);
-    // 清空行内胶囊（文件 + 选区），避免发送后胶囊残留在输入框里。
-    chipRef.current?.setPlainText('');
-    collapseExpanded();
-    // 在途注入：见 `injectable` 判据（等待后台任务/塔模式 → 立即注入当前回合）。
-    // 引擎拒绝注入时 steerLive 内部自动降级入队（附件与选区一并带走）。
-    if (injectable) {
-      void useChatStore
-        .getState()
-        .steerLive(sessionId, fullText, paths, sels)
-        .then((r) => {
-          if (r === 'steered') showToast({ message: t('injectedIntoRunningTurn') });
-        })
-        .catch(() => undefined);
-    } else if (inFlight) {
-      // 忙碌/投递在途时入队，回合结束（或投递完成开跑）后自动依次发送
-      useChatStore.getState().enqueue(fullText, paths, sels);
-    } else {
-      void sendPrompt(fullText, paths, sels);
-    }
-    chipRef.current?.focus();
-  };
 
   /** 🎯 Goal — 目标是「模式」而非即时发送：点击只切换目标编辑模式
    *（不提交），随后按发送/回车才把输入作为 objective 提交给引擎
@@ -546,616 +347,31 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     void setPlanMode(!isPlan);
   };
 
-  // Ctrl+Tab / Shift+Tab 全局切 Agent/Plan — 必须挂在 window 上：焦点不在
-  // 输入框时浏览器默认的 Tab 导航会把焦点跳到其它按钮（黄色 focus 框）。
-  useEffect(() => {
-    const togglePlanMode = (): void => {
-      const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
-      if (meta?.archived || (meta && !planModeSupported(meta.engine, meta.agentPreset))) return;
-      const next = !(useChatStore.getState().ui[sessionId]?.modes.planMode === true);
-      if (next) setGoalMode(false); // 进入 Plan → 退出目标模式
-      void useChatStore.getState().setPlanMode(next);
-    };
-    const onGlobalKey = (e: KeyboardEvent): void => {
-      if (e.key !== 'Tab') return;
-      const ctrlTab = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
-      const shiftTab = e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
-      if (!ctrlTab && !shiftTab) return;
-      e.preventDefault();
-      togglePlanMode();
-    };
-    window.addEventListener('keydown', onGlobalKey);
-    return () => window.removeEventListener('keydown', onGlobalKey);
-  }, [sessionId]);
-
-  // Ctrl+M / Ctrl+Shift+M 循环模型、Ctrl+E / Ctrl+Shift+E 循环思考深度 —
-  // 全局 window 级（焦点不在输入框也生效）；无可用列表 / 无思考档位面时
-  // 静默无动作，不打扰。
-  useEffect(() => {
-    type ChatSnapshot = ReturnType<typeof useChatStore.getState>;
-    /** ModelPicker / Ctrl+M / Ctrl+E 的唯一目录 fallback（含 Pi 探针目录、omp 运行时
-     *  provider、黑名单）。快捷键不得复制第二份解析（R2/R3 P2）。 */
-    const fallbackFor = (s: ChatSnapshot, meta: ChatSnapshot['sessions'][number]) => {
-      const uiModels = s.ui[sessionId]?.models;
-      return modelPickerFallback({
-        engine: meta.engine,
-        current: uiModels?.current || meta.modelId || '',
-        runtimeAvailable: uiModels?.available ?? [],
-        codexSlugs: s.codexCatalog.map((c) => c.slug),
-        ompCatalog: s.ompCatalog,
-        opencodeCatalog: s.opencodeCatalog,
-        piModels: s.piModels,
-        antigravityModels: s.antigravityModels,
-        qoderModels: s.qoderModels,
-        hidden: hiddenModelSlugs(s.settings, meta.engine),
-      });
-    };
-
-    const cycleModel = (dir: 1 | -1): void => {
-      const s = useChatStore.getState();
-      const meta = s.sessions.find((m) => m.id === sessionId);
-      if (!meta || meta.archived) return;
-      const { current, available } = fallbackFor(s, meta);
-      if (available.length < 2) return;
-      const idx = available.indexOf(current);
-      const next =
-        idx >= 0 ? available[(idx + dir + available.length) % available.length]! : available[dir === 1 ? 0 : available.length - 1]!;
-      if (next !== current) void s.setModel(next, sessionId);
-    };
-
-    const cycleEffort = (dir: 1 | -1): void => {
-      const s = useChatStore.getState();
-      const meta = s.sessions.find((m) => m.id === sessionId);
-      if (!meta || meta.archived) return;
-      const ui = s.ui[sessionId];
-      // 与 ModelPicker 的 activeId 同源：current || 目录首个（冷目录 Pi 也能直接 E）。
-      const { current, available } = fallbackFor(s, meta);
-      const activeModel = current || available[0] || meta.modelId || '';
-      const resolved = resolveEffectiveEffort({
-        engine: meta.engine,
-        override: s.efforts[sessionId],
-        activeModel,
-        kimiModels: s.kimiModels,
-        kimiCatalog: ui?.models?.catalog,
-        codexCatalog: s.codexCatalog,
-        codexDefaultEffort: s.codexDefaultEffort,
-        opencodeCatalog: s.opencodeCatalog,
-        ompCatalog: s.ompCatalog,
-        dshCatalog: s.dshCatalog,
-        piModels: s.piModels,
-        antigravityModels: s.antigravityModels,
-        qoderModels: s.qoderModels,
-        ompThinking: ui?.thinking,
-      });
-      if (!resolved || resolved.options.length < 2) return;
-      const next = resolved.options[(resolved.index + dir + resolved.options.length) % resolved.options.length]!;
-      useChatStore.getState().setSessionEffort(sessionId, next);
-    };
-
-    const onKey = (e: KeyboardEvent): void => {
-      if (!e.ctrlKey || e.altKey || e.metaKey) return;
-      const dir: 1 | -1 = e.shiftKey ? -1 : 1;
-      const key = e.key.toLowerCase();
-      if (key === 'm') {
-        e.preventDefault();
-        cycleModel(dir);
-      } else if (key === 'e') {
-        e.preventDefault();
-        cycleEffort(dir);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [sessionId]);
-
-  // 切换会话时重置目标编辑模式（Composer 不随会话 remount）。
-  useEffect(() => setGoalMode(false), [sessionId]);
-
-  // ---------------------------------------------------------- 斜线命令菜单
-  // 触发：输入仅为 `/token`（/ 开头、无空格无换行）— 与各引擎「/name 须在
-  // 消息起始处生效」的语义一致；goal 模式（输入是 objective）不触发。
-  const [slashItems, setSlashItems] = useState<SlashItem[]>([]);
-  const [slashActive, setSlashActive] = useState(0);
-  // 引擎运行时推送的命令（claude init.slash_commands / kimi / omp
-  // available_commands / kimi KAP skills / opencode 服务端命令）—— 传给主进程，
-  // 由主进程用全生态扫描索引回贴来源（全局/项目 + skill/command 类别）。
-  const engineCmds = useChatStore((s) => s.ui[sessionId]?.commands);
-  // Esc 关闭 = 记住关闭时的文本，文本不变不再弹出（继续输入即恢复）。
-  const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
-  const slashQuery = !goalMode && /^\/[^\s]*$/.test(text) ? text.slice(1) : null;
-  const slashOpen = !archived && slashQuery !== null && slashDismissed !== text;
-
-  // ------------------------------------------------------------ @ 文件补全
-  // 触发来自 ChipInput 光标上下文（而非 text 全串）：仅 work 会话 + 光标前
-  // 未闭合 @query 时打开；候选 = 工作区目录（query 含路径时进入对应子目录）。
-  const [atQuery, setAtQuery] = useState<string | null>(null);
-  const [atItems, setAtItems] = useState<FsNode[]>([]);
-  const [atActive, setAtActive] = useState(0);
-  const [atLoading, setAtLoading] = useState(false);
-  const settings = useChatStore((s) => s.settings);
-  const workspace = meta?.workspaceId ? settings?.workspaces.find((w) => w.id === meta.workspaceId) : undefined;
-  // 候选 = 会话级 roots；active 目录优先（命中排序与默认路径基准一致）。
-  const atRoots = meta?.chatMode === 'work' ? activeFirstRoots(meta, workspace) : [];
-  const atOpen = !archived && !slashOpen && !goalMode && atQuery !== null && atRoots.length > 0;
-
-  // text/选区变化后重读光标上下文（ChipInput 的 onChange 同步回调里选区仍有效）。
-  useEffect(() => {
-    setAtQuery(chipRef.current?.atMentionQuery()?.query ?? null);
-  }, [text, goalMode, sessionId]);
-
-  // 查询变化 → 从根/子目录拉一页候选。名字前缀优先、子串次之；目录排在文件前。
-  useEffect(() => {
-    if (!atOpen || atQuery === null) {
-      setAtItems([]);
-      setAtLoading(false);
-      return;
-    }
-    let live = true;
-    setAtLoading(true);
-    const q = atQuery.replace(/\\/g, '/');
-    const sep = q.lastIndexOf('/');
-    const dirPart = sep >= 0 ? q.slice(0, sep) : '';
-    const namePart = sep >= 0 ? q.slice(sep + 1) : q;
-    const lower = namePart.toLowerCase();
-    void Promise.all(
-      atRoots.map((root) => window.cyberslots.fsTree(root, dirPart).catch(() => [] as FsNode[])),
-    )
-      .then((groups) => {
-        if (!live) return;
-        const seen = new Set<string>();
-        const nodes: FsNode[] = [];
-        for (const group of groups) {
-          for (const node of group) {
-            if (seen.has(node.path)) continue;
-            const name = node.name.toLowerCase();
-            if (lower && !name.startsWith(lower) && !name.includes(lower)) continue;
-            seen.add(node.path);
-            nodes.push(node);
-          }
-        }
-        const rank = (node: FsNode): number => (node.name.toLowerCase().startsWith(lower) ? 0 : 1);
-        nodes.sort((a, b) => (a.dir === b.dir ? rank(a) - rank(b) || a.name.localeCompare(b.name) : a.dir ? -1 : 1));
-        if (live) setAtItems(nodes.slice(0, 20));
-      })
-      .catch(() => live && setAtItems([]))
-      .finally(() => live && setAtLoading(false));
-    return () => {
-      live = false;
-    };
-  }, [atOpen, atQuery, atRoots.join('\n')]);
-
-  useEffect(() => setAtActive(0), [atQuery]);
-
-  // 每次唤起都重新扫描（目录扫描很轻；用户可能刚装了新 skill/command），
-  // 并带上引擎推送命令交主进程合并、回贴来源后回传完整候选池。
-  // 引擎从 starting 转 ready 也重扫：启动期空结果只显示「引擎启动中」，
-  // ready 后引擎命令清单才可能到齐（部分引擎不推 commands.update）。
-  useEffect(() => {
-    if (!slashOpen) return;
-    let live = true;
-    void window.cyberslots
-      .slashList({ cwd: meta?.cwd ?? '', engine: meta?.engine ?? 'codex', pushedCommands: engineCmds ?? [], sessionId })
-      .then((items) => live && setSlashItems(items))
-      .catch(() => live && setSlashItems([]));
-    return () => {
-      live = false;
-    };
-    // 只依赖真正影响扫描范围/时机的字段（meta 引用每轮渲染都变）。
-  }, [slashOpen, starting, sessionId, meta?.cwd, meta?.engine, engineCmds]);
-
-  // 实时过滤：名称精确 > 前缀 > 子串 > 描述命中；组内相关度+字母序，
-  // 展示顺序 命令组 → 技能组 → 引擎命令组。slashItems 已是主进程合并
-  //（目录扫描项 + 回贴来源的推送命令）后的完整候选池，此处只做过滤/排序/分组。
-  const slashMatches = useMemo(() => {
-    if (slashQuery === null) return [];
-    const q = slashQuery.toLowerCase();
-    const rank = (it: SlashItem): number => {
-      if (!q) return 0;
-      const name = it.name.toLowerCase();
-      if (name === q) return 0;
-      if (name.startsWith(q)) return 1;
-      if (name.includes(q)) return 2;
-      return it.description.toLowerCase().includes(q) ? 3 : -1;
-    };
-    const hit = slashItems.filter((it) => rank(it) >= 0);
-    hit.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-    return [
-      ...hit.filter((i) => i.kind === 'command'),
-      ...hit.filter((i) => i.kind === 'skill'),
-      ...hit.filter((i) => i.kind === 'builtin'),
-    ];
-  }, [slashItems, slashQuery]);
-
-  // 查询串变化时回到第一项。
-  useEffect(() => setSlashActive(0), [slashQuery]);
-
-  const slashActiveClamped = slashMatches.length ? Math.min(slashActive, slashMatches.length - 1) : 0;
-
-  /** 选中候选：把输入整体替换为触发词 `/name `（尾部空格使触发条件失效，菜单自然关闭）。 */
-  const acceptSlash = (item: SlashItem): void => {
-    chipRef.current?.setPlainText(`/${item.name} `);
-    setSlashDismissed(null);
-  };
-
-  /** @ 候选：目录 → 原样写回 @dir/ 继续深入；文件 → 替换为文件胶囊。 */
-  const acceptAt = (node: FsNode): void => {
-    if (node.dir) {
-      chipRef.current?.completeAtMentionText(`@${node.name}/`);
-    } else {
-      chipRef.current?.completeAtMentionFile(node.name, node.path);
-    }
-  };
-
-  const atActiveClamped = atItems.length ? Math.min(atActive, atItems.length - 1) : 0;
-
-  // 新选区到达 → 行内胶囊插到输入框光标处（而非顶部卡片行），光标落在
-  // 胶囊之后可直接提问。切会话只刷新名单不插入；队列编辑回填的选区
-  // 文本里已有标记，用 skip 标志跳过插胶囊（只回填 store 快照）。
-  const selSessionRef = useRef(sessionId);
-  const skipSelInsert = useRef(false);
-  useEffect(() => {
-    const isSwitch = selSessionRef.current !== sessionId;
-    selSessionRef.current = sessionId;
-    const prev = knownSelIds.current;
-    knownSelIds.current = new Set(selections.map((s) => s.id));
-    if (isSwitch) return;
-    const added = selections.filter((s) => !prev.has(s.id));
-    if (!added.length) return;
-    if (skipSelInsert.current) {
-      skipSelInsert.current = false;
-      return;
-    }
-    // 补插整批事务化：每颗插入都会 emit，若途中按 DOM 存活名单剪枝，
-    // 会把同批尚未插入的选区从 store 误删（快照之外多新选区时复现）。
-    restoringDraft.current = true;
-    try {
-      for (const s of added) {
-        if (isAnnotationSelection(s)) {
-          chipRef.current?.insertAnnotationChip(s, t('annChipLabel', { text: s.instruction }));
-           continue;
-         }
-        if (isRaceArtifactSelection(s)) {
-          chipRef.current?.insertSelectionChip({
-            id: s.id,
-            fileName: s.title,
-            rangeLabel: s.roleLabel ? ` (${s.roleLabel})` : '',
-            path: `race:${s.raceId}:${s.artifactKind}`,
-          });
-          continue;
-        }
-         chipRef.current?.insertSelectionChip({
-          id: s.id,
-          fileName: s.fileName,
-          rangeLabel: isTerminalSelection(s) ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s),
-          path: isTerminalSelection(s) ? s.cwd : s.path,
-        });
-      }
-    } finally {
-      restoringDraft.current = false;
-      // 插入会顺带删掉光标处的旧节点（如新旧替换），事务期被屏蔽的
-      // 对账在这里按最终 DOM 补做一次，保证 store 与胶囊存活一致。
-      const el = chipRef.current;
-      if (el) {
-        const ids = el.getDraftSnapshot().segments.flatMap((s) => (s.type === 'sel' || s.type === 'ann' ? [s.id] : []));
-        const cur = useChatStore.getState().selections[sessionId] ?? [];
-        for (const s of cur) if (!ids.includes(s.id)) removeSelection(sessionId, s.id);
-      }
-    }
-  }, [selections, sessionId, t]);
-
-  /** 输入框里的选区胶囊被删（退格/剪切/清空）→ 同步移除 store 快照，
-   *  避免发送时夹带看不见的选区块。 */
-  const syncSelChips = (ids: string[]): void => {
-    if (restoringDraft.current) return;
-    const cur = useChatStore.getState().selections[sessionId] ?? [];
-    for (const s of cur) if (!ids.includes(s.id)) removeSelection(sessionId, s.id);
-  };
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
-    if (archived) return;
-    // Shift+Tab 由上面的 window 监听统一处理（避免双重触发）。
-    // @ 文件菜单优先于斜线菜单（两者不会同时打开）。
-    if (atOpen && !e.nativeEvent.isComposing) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const n = atItems.length;
-        if (n > 0) setAtActive((i) => (i + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
-        return;
-      }
-      if ((e.key === 'Enter' || e.key === 'Tab') && atItems.length > 0) {
-        e.preventDefault();
-        acceptAt(atItems[atActiveClamped]!);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setAtQuery(null);
-        return;
-      }
-    }
-    // 斜线菜单打开时优先接管导航/确认/关闭键（IME 组合中不拦截，让输入法先用键）。
-    if (slashOpen && !e.nativeEvent.isComposing) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const n = slashMatches.length;
-        if (n > 0) setSlashActive((i) => (i + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
-        return;
-      }
-      if ((e.key === 'Enter' || e.key === 'Tab') && slashMatches.length > 0) {
-        e.preventDefault();
-        acceptSlash(slashMatches[slashActiveClamped]!);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        // 拦截冒泡：这次 Esc 已消费（关菜单），不再触发 shortcuts.ts 的焦点乒乓。
-        e.stopPropagation();
-        setSlashDismissed(text);
-        return;
-      }
-    }
-    if (e.key === 'Escape' && !e.nativeEvent.isComposing && canEscapeCollapse()) {
-      e.preventDefault();
-      // 拦截冒泡：Esc 在上浮态优先收起大输入框并保留框内焦点，不触发 shortcuts.ts 焦点乒乓。
-      e.stopPropagation();
-      collapseExpanded();
-      return;
-    }
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-    // 发送键可配：Enter 发送（Shift+Enter 换行）/ Ctrl+Enter 发送（Enter 换行）
-    if (sendKey === 'ctrl-enter') {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        send();
-      }
-      return;
-    }
-    if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
-      e.preventDefault();
-      send();
-    }
-  };
-
-  /** 回填路径列表（回退/队列编辑）：先按 path 去重进附件并回填图片预览
-   *  （共享 useComposerDraft），非图片再按 insertChips 插行内胶囊。
-   *  insertChips=false 时只同步附件状态/图片预览，行内文件胶囊改由
-   *  setSegments 按原位置重建（避免「先插胶囊、再被 value 回填 effect
-   *  统一追加到正文末尾」的顺序失真）。
-   *  silent —— 状态由调用方同步，不触发 emit（避免正文被回写清掉）。 */
-  const restorePaths = (paths: string[], insertChips = true): void => {
-    if (!paths.length) return;
-    restoreAttachmentPaths(paths);
-    if (insertChips) {
-      for (const p of paths) {
-        if (!IMAGE_RE.test(p)) chipRef.current?.insertFileChip(p.split(/[\\/]/).pop() ?? p, p, undefined, true);
-      }
-    }
-  };
-
-  // 录制复核「放入输入框」的追加交付（store.composerAppends）：文本插到当前光标、
-  // 图片并进附件行 —— 非破坏性，用户已有草稿/胶囊/附件原样保留（与 restoreMessage
-  // 的整段回填相反）。消费即清；归档会话直接丢弃载荷（输入框只读）。
-  const appendDraft = useChatStore((s) => s.composerAppends[sessionId]);
-  useEffect(() => {
-    if (!appendDraft) return;
-    useChatStore.setState((s) => ({ composerAppends: { ...s.composerAppends, [sessionId]: undefined } }));
-    if (archived) return;
-    if (appendDraft.text) {
-      // 分隔判定用**含胶囊**的序列化文本：输入框里可能只有文件/选区胶囊（纯文本
-      // state 为空），只按 state 判会让备注紧贴胶囊写进同一段。
-      const hasContent = (chipRef.current?.getSerializedText() ?? text).trim().length > 0;
-      const prefix = hasContent ? '\n\n' : '';
-      chipRef.current?.insertTextAtCaret(prefix + appendDraft.text);
-    }
-    if (appendDraft.images?.length) restorePaths(appendDraft.images, false);
-  }, [appendDraft, sessionId, archived]);
-
-  /** 按消息全文原位回填输入框（回退/队列编辑共用）：
-   *  - 有已知附件路径时，用 splitChipMarkers 把 `name(path)` 标记切回
-   *    segment，再交给 ChipInput.setSegments 按原顺序重建 DOM；
-   *  - 无标记（旧格式/纯文本）退回 strip + 追加胶囊的兼容路径；
-   *  - 队列项携带的选区引用先注册进 store（skipSelInsert 防止自动插入
-   *    重复胶囊 —— setSegments 已按标记位置重建选区胶囊）。 */
-  const restoreMessage = (text: string, attachments?: string[], selections?: ChatSelection[]): void => {
-    const parts =
-      attachments?.length || selections?.length
-        ? splitChipMarkers(text, attachments, selections, t)
-        : null;
-    if (selections?.length) {
-      skipSelInsert.current = true;
-      for (const sel of selections) useChatStore.getState().addSelection(sessionId, sel);
-    }
-    if (parts && chipRef.current) {
-      restorePaths(attachments ?? [], false);
-      chipRef.current.setSegments(parts);
-    } else {
-      const cleanText = attachments?.length ? stripChipRefs(text, attachments) : text;
-      setText(cleanText);
-      restorePaths(attachments ?? []);
-    }
-  };
-
-  /** 非图片文件/文件夹 → 行内胶囊插到光标处（attachments 由 onFileChipsChange
-   *  从 DOM 同步），彻底绕开「胶囊可见但发送时丢」的旧病。 */
-  const insertFileChips = (items: Array<{ name: string; path: string; dir?: boolean }>): void => {
-    for (const it of items) chipRef.current?.insertFileChip(it.name, it.path, it.dir);
-  };
-
-  // FileTree 右键「添加到对话」→ store 信号 → 自动插入行内文件胶囊。
-  const pendingComposerFiles = useChatStore((s) => s.pendingComposerFiles[sessionId]);
-  useEffect(() => {
-    if (!pendingComposerFiles?.length) return;
-    if (archived) {
-      // 归档后丢弃插入信号：输入框只读，不能把文件胶囊塞进 DOM。
-      useChatStore.setState((s) => ({ pendingComposerFiles: { ...s.pendingComposerFiles, [sessionId]: [] } }));
-      return;
-    }
-    for (const it of pendingComposerFiles) chipRef.current?.insertFileChip(it.name, it.path, it.dir);
-    useChatStore.setState((s) => ({ pendingComposerFiles: { ...s.pendingComposerFiles, [sessionId]: [] } }));
-  }, [pendingComposerFiles, sessionId, archived]);
-
-  const addFiles = (fileList: File[]): void => {
-    if (archived) return;
-    const imgs: Attachment[] = [];
-    const refs: Array<{ name: string; path: string }> = [];
-    for (const file of fileList) {
-      const path = window.cyberslots.getPathForFile(file);
-      if (!path) continue;
-      if (IMAGE_RE.test(path)) {
-        // 图片：缩略图附件（可预览）。
-        if (attachments.some((a) => a.path === path)) continue;
-        imgs.push({ path, name: file.name, isImage: true, preview: URL.createObjectURL(file) });
-      } else {
-        // 非图片：行内胶囊插到光标处（与文本同一行）。
-        refs.push({ name: file.name, path });
-      }
-    }
-    if (imgs.length) setAttachments((prev) => [...prev, ...imgs]);
-    if (refs.length) insertFileChips(refs);
-  };
-
-  const onDrop = (e: React.DragEvent): void => {
-    e.preventDefault();
-    if (archived) return;
-    // 右侧文件树内部拖拽 → 没有 File 对象，读自定义 MIME（自带目录标记）。
-    const rawNode = e.dataTransfer.getData(TREE_NODE_MIME);
-    if (rawNode) {
-      try {
-        const node = JSON.parse(rawNode) as { name: string; path: string; dir: boolean };
-        if (!node.dir && IMAGE_RE.test(node.path)) {
-          // 工作区图片 → 图片附件（无 File 对象，缩略图用图标占位；
-          // 异步读盘加载预览 data URL，同 restorePaths）。
-          if (!attachments.some((a) => a.path === node.path)) {
-            setAttachments((prev) =>
-              prev.some((a) => a.path === node.path) ? prev : [...prev, { path: node.path, name: node.name, isImage: true }],
-            );
-            window.cyberslots.attachmentDataUrl(node.path).then((dataUrl) => {
-              if (!dataUrl) return;
-              setAttachments((prev) =>
-                prev.map((a) => (a.path === node.path && !a.preview ? { ...a, preview: dataUrl } : a)),
-              );
-            });
-          }
-        } else {
-          // 工作区文件/文件夹 → 行内胶囊插到光标处（与文本同一行）。
-          insertFileChips([{ name: node.name, path: node.path, dir: node.dir }]);
-        }
-      } catch {
-        // 损坏的拖拽数据 → 忽略。
-      }
-      return;
-    }
-    addFiles(Array.from(e.dataTransfer.files));
-  };
-
-  // 粘贴图片（Ctrl+V）：剪贴板里是原始图像数据（无文件路径），写临时
-  // 文件拿到路径再当附件加入；预览直接用 File 生成 object URL。
-  // 返回 true = 含图片已处理（ChipInput 据此阻止默认粘贴）。
-  const handleImagePaste = (items: DataTransferItem[]): boolean => {
-    if (archived) return true;
-    const imageItems = items.filter((it) => it.type.startsWith('image/'));
-    if (imageItems.length === 0) return false;
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
-      const preview = URL.createObjectURL(file);
-      void file.arrayBuffer().then(async (buf) => {
-        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-        setAttachments((prev) =>
-          prev.some((a) => a.path === path)
-            ? prev
-            : [...prev, { path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }],
-        );
-      });
-    }
-    return true;
-  };
-
-  const removeAttachment = (path: string): void =>
-    setAttachments((prev) => {
-      const hit = prev.find((a) => a.path === path);
-      if (hit?.preview) URL.revokeObjectURL(hit.preview);
-      return prev.filter((a) => a.path !== path);
-    });
-
-  /** DOM 文件胶囊存活清单 → attachments（图片仍以 state 为准；删除胶囊 =
-   *  删除附件，发送不夹带看不见的引用）。 */
-  const syncFileChips = (refs: Array<{ name: string; path: string; dir: boolean }>): void => {
-    setAttachments((prev) => {
-      const imgs = prev.filter((a) => a.isImage);
-      const files = refs.map((r) => ({ path: r.path, name: r.name, isImage: false, dir: r.dir || undefined }));
-      const next = [...imgs, ...files];
-      if (next.length === prev.length && next.every((a, i) => a.path === prev[i]!.path)) return prev;
-      return next;
-    });
-  };
-
-  /** 输入框「全选 → 复制/剪切」：图片缩略图在 editable 之外，由 ChipInput
-   *  判定全选后交到这里异步写剪贴板。与「复制提问」共用 data-cyberslots-copy
-   *  契约（图片 <img data-copy-img> + 选区快照 data-sels + 胶囊 data-chip），
-   *  粘贴回任一输入框走 ChipInput.onPaste 既有还原通道。cut 时同步清空图片
-   *  附件（文本/胶囊已由 ChipInput 同步删除）。 */
-  const onFullCopyCut = (
-    e: React.ClipboardEvent<HTMLDivElement>,
-    { text, html, selids, cut }: { text: string; html: string; selids: string[]; cut: boolean },
-  ): void => {
-    const images = attachments.filter((a) => a.isImage);
-    if (!text && !images.length) return; // 空输入框无图片：无可复制内容。
-    e.preventDefault();
-    // 只带当前输入框里活着的选区快照（跨会话粘贴回注册，胶囊可点可发送）。
-    const sels = selids.length ? selections.filter((s) => selids.includes(s.id)) : [];
-    void (async () => {
-      // text/plain = 序列化正文（外部应用兼容）；text/html = 应用内可还原容器；
-      // 单图再附原生位图，外部应用（微信/Word 等）可直接粘出图片。
-      // 富路径失败由 copyRich 内部退回纯文本（剪贴板不可用时也不会同步抛）。
-      const imgDataUrls: string[] = [];
-      for (const img of images) {
-        // 取位图失败（附件在 attach 后被删、IPC 抖动）不该拖垮整条复制：
-        // 兜住它，让 text/plain + text/html 照常写进去。
-        const dataUrl = await window.cyberslots.attachmentDataUrl(img.path).catch(() => null);
-        if (dataUrl) imgDataUrls.push(dataUrl);
-      }
-      const imgTags = imgDataUrls.map((d) => `<img data-copy-img="1" src="${d}" alt="">`);
-      const selsAttr = sels.length ? ` data-sels="${escapeAttr(JSON.stringify(sels))}"` : '';
-      const container = `<div data-cyberslots-copy="1"${selsAttr}>${imgTags.join('')}${html}</div>`;
-      const ok = await copyRich({
-        text,
-        html: container,
-        imageDataUrl: imgDataUrls.length === 1 ? imgDataUrls[0] : undefined,
-      });
-      if (cut && ok) {
-        // 剪切只在**复制真的落地后**才生效。此前是先清附件再复制，而兜底那句
-        // `copyText('')` 在空串守卫下返回 false —— 纯图片输入（text 为空，见入口
-        // 判据）一旦富路径失败，就真的变成「图没了、剪贴板也空」，注释声称防住的
-        // 正是这一条。失败时保留附件 = 与编辑器里「剪切失败内容不动」一致。
-        for (const img of images) if (img.preview) URL.revokeObjectURL(img.preview);
-        setAttachments((prev) => prev.filter((a) => !a.isImage));
-      }
-    })().catch(() => {
-      // 前置步骤抛了也不能静默：退回纯文本复制。cut 尚未生效（附件仍在原处），
-      // 不存在静默丢失。
-      void copyText(text);
-    });
-  };
+  const menus = useComposerMenusAndHotkeys({
+    sessionId,
+    archived,
+    goalMode,
+    starting,
+    meta,
+    text,
+    sendKey,
+    chipRef,
+    setGoalMode,
+    collapseExpanded,
+    canEscapeCollapse,
+    onSend: () => send(),
+  });
 
   const images = attachments.filter((a) => a.isImage);
-  const composerPlaceholder = archived
-    ? t('inputArchived')
-    : goalMode
-      ? t('goalPlaceholder')
-      : isPlan && !inFlight && !starting && !bgRunning
-        ? t('planPlaceholder')
-      : starting && !inFlight
-        ? t('inputStarting')
-        : inFlight
-          ? t('inputBusy')
-          : bgRunning
-            ? t('inputBgRunning')
-            : sendKey === 'ctrl-enter'
-              ? t('inputPlaceholderCtrl')
-              : t('inputPlaceholder');
+  const composerPlaceholder = composerPlaceholderText(t, {
+    archived,
+    goalMode,
+    isPlan,
+    inFlight,
+    starting,
+    bgRunning,
+    sendKey,
+  });
 
   const { imagesRowClass, inputClass } = resolveDesktopComposerClasses({
     expanded,
@@ -1171,7 +387,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         collapsedHeight={collapsedHeight}
         slotRef={expandSlotRef}
         cardRef={cardRef}
-        onDrop={onDrop}
+        onDrop={media.onDrop}
         onDragOver={(e) => {
           e.preventDefault();
           e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
@@ -1188,7 +404,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             }}
             onEditItem={(item) => {
               if (archived) return;
-              restoreMessage(item.text, item.attachments, item.selections);
+              media.restoreMessage(item.text, item.attachments, item.selections);
               if (item.goal) setGoalMode(true); // goal 队列项编辑后仍以 goal 提交
               useChatStore.getState().removeQueued(sessionId, item.id);
               chipRef.current?.focus();
@@ -1198,26 +414,26 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         }
       >
           {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
-          {atOpen && (
+          {menus.atOpen && (
             <AtFileMenu
-              query={atQuery ?? ''}
-              items={atItems}
-              active={atActiveClamped}
-              loading={atLoading}
+              query={menus.atQuery ?? ''}
+              items={menus.atItems}
+              active={menus.atActiveClamped}
+              loading={menus.atLoading}
               inside={expanded}
-              onActiveChange={setAtActive}
-              onPick={acceptAt}
+              onActiveChange={menus.setAtActive}
+              onPick={menus.acceptAt}
             />
           )}
           {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起；上浮态同构锚定卡内底栏上方）*/}
-          {slashOpen && (
+          {menus.slashOpen && (
             <SlashMenu
-              items={slashMatches}
-              active={slashActiveClamped}
+              items={menus.slashMatches}
+              active={menus.slashActiveClamped}
               starting={starting}
               inside={expanded}
-              onActiveChange={setSlashActive}
-              onPick={acceptSlash}
+              onActiveChange={menus.setSlashActive}
+              onPick={menus.acceptSlash}
             />
           )}
           {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除；右上角收放钮在位时预留 pr-11）*/}
@@ -1229,7 +445,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                   att={a}
                   onOpen={() => setLightbox(i)}
                   onRemove={() => {
-                    if (!archived) removeAttachment(a.path);
+                    if (!archived) media.removeAttachment(a.path);
                   }}
                 />
               ))}
@@ -1244,25 +460,18 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             value={text}
             onChange={setText}
             disabled={archived}
-            onKeyDown={onKeyDown}
-            onImagePaste={handleImagePaste}
-            onSelChipsChange={syncSelChips}
-            onFileChipsChange={syncFileChips}
-            onSelectionsPaste={(sels) => {
-              if (archived) return;
-              // 「复制提问」粘贴还原：快照回注册目标会话 store；胶囊已由
-              // ChipInput 插进 DOM，用 skipSelInsert 跳过自动插入（与队列
-              // 回填同款防重，避免同一选区出现两颗胶囊）。
-              skipSelInsert.current = true;
-              for (const sel of sels) useChatStore.getState().addSelection(sessionId, sel);
-            }}
+            onKeyDown={menus.onKeyDown}
+            onImagePaste={media.handleImagePaste}
+            onSelChipsChange={media.syncSelChips}
+            onFileChipsChange={media.syncFileChips}
+            onSelectionsPaste={media.onSelectionsPaste}
             onSelectionClick={(selId) => {
               const cur = useChatStore.getState().selections[sessionId] ?? [];
               const found = cur.find((s) => s.id === selId);
               if (found) setViewingSels([found]);
             }}
             onFileClick={(p) => void requestFilePreviewWithFeedback(sessionId, p)}
-            onFullCopyCut={onFullCopyCut}
+            onFullCopyCut={media.onFullCopyCut}
             placeholder={composerPlaceholder}
             className={inputClass}
           />
@@ -1316,7 +525,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               className="hidden"
               onChange={(e) => {
                 const list = Array.from(e.target.files ?? []);
-                if (list.length) addFiles(list);
+                if (list.length) media.addFiles(list);
                 e.target.value = '';
               }}
             />
@@ -1377,95 +586,23 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <AnimatedBarItem visible={barLayout.barContextRing}>
               <ContextRing sessionId={sessionId} />
             </AnimatedBarItem>
-            {inFlight ? (
-              hasDraft ? (
-                // 有输入 → 常态为「加入等待队列」（时钟），本轮结束后自动发送。
-                // 彩蛋：右键就地翻面成中止钮（不打断草稿），移开指针自动翻回。
-                stopFlip ? (
-                  <Tip content={cancelling ? t('stopping') : t('stop')}>
-                    <button
-                      onClick={() => {
-                        // 不用 disabled：禁用态不派发指针事件，会吞掉下面的
-                        // pointerleave（翻面钮的「移开即翻回」全靠它）。
-                        if (!cancelling) void cancel();
-                      }}
-                      onContextMenu={(e) => {
-                        // 再右键翻回时钟（与翻面互为逆操作），不打断草稿。
-                        e.preventDefault();
-                        setStopFlip(false);
-                        setFlipBack(true);
-                      }}
-                      aria-disabled={cancelling}
-                      aria-label={cancelling ? t('stopping') : t('stop')}
-                      onPointerLeave={() => {
-                        // 已点停止（cancelling）就不再翻回：此刻按钮是「正在停止」
-                        // 的唯一反馈，指针移开仍须停在原地直到回合真正收尾。
-                        if (cancelling) return;
-                        setStopFlip(false);
-                        setFlipBack(true);
-                      }}
-                      className="composer-flip-in flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80"
-                    >
-                      {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
-                    </button>
-                  </Tip>
-                ) : (
-                  // 等待后台任务 / 塔模式：图标与行为必须一致（时钟 = 排队，
-                  // 折返箭头 = 注入当前回合）。右键翻面中止的彩蛋两种形态都保留。
-                  <Tip content={injectable ? t('injectIntoRun') : t('enqueue')}>
-                    <button
-                      onClick={() => send()}
-                      onContextMenu={(e) => {
-                        if (!canFlipStop) return; // busy 竞态（回合恰已收尾）：无回合可停，放行系统菜单
-                        e.preventDefault();
-                        setFlipBack(false);
-                        setStopFlip(true);
-                      }}
-                      onAnimationEnd={() => setFlipBack(false)}
-                      aria-label={injectable ? t('injectIntoRun') : t('enqueue')}
-                      className={`${flipBack ? 'composer-flip-back' : ''} flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90`}
-                    >
-                      {injectable ? <CornerDownRight size={15} /> : <Clock size={15} />}
-                    </button>
-                  </Tip>
-                )
-              ) : busy ? (
-                // 回合在跑且输入为空 → 同位显示中止按钮
-                <Tip content={cancelling ? t('stopping') : t('stop')}>
-                  <button
-                    onClick={() => void cancel()}
-                    disabled={cancelling}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
-                  >
-                    {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
-                  </button>
-                </Tip>
-              ) : (
-                // 广义在途且无可停对象（投递在途/回退事务/…来源只增不减）且输入为空
-                // → 只读进行中指示：尚无回合可停，不显示中止按钮（点了也停不下任何
-                // 东西，纯误导）。文案统一「正在处理」—— 在途来源枚举不完（回退事务
-                // 就曾漏标），不按来源写 tip。
-                <Tip content={t('working')}>
-                  <button
-                    disabled
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white"
-                  >
-                    <BrandSpinner size={14} color="#fff" />
-                  </button>
-                </Tip>
-              )
-            ) : (
-              <Tip content={goalMode ? t('goalSet') : undefined} disabled={!goalMode}>
-                <button
-                  onClick={() => send()}
-                  disabled={archived || (!text.trim() && attachments.length === 0 && selections.length === 0)}
-                  aria-label={goalMode ? t('goalSet') : t('send')}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
-                >
-                  {goalMode ? <Target size={14} /> : <ArrowUp size={15} />}
-                </button>
-              </Tip>
-            )}
+            <ComposerSendButton
+              inFlight={inFlight}
+              hasDraft={hasDraft}
+              stopFlip={stopFlip}
+              flipBack={flipBack}
+              cancelling={cancelling}
+              injectable={injectable}
+              busy={busy}
+              canFlipStop={canFlipStop}
+              archived={archived}
+              goalMode={goalMode}
+              emptyInput={!text.trim() && attachments.length === 0 && selections.length === 0}
+              onSend={() => send()}
+              onCancel={() => void cancel()}
+              setStopFlip={setStopFlip}
+              setFlipBack={setFlipBack}
+            />
           </div>
       </ComposerExpandShell>
 
@@ -1583,43 +720,6 @@ export function TopRails({
 }
 
 // ------------------------------------------------------------ mode/engine
-
-export function PlanToggle({
-  isPlan,
-  onToggle,
-  planSupported,
-}: {
-  isPlan: boolean;
-  onToggle: () => void;
-  compact?: boolean;
-  planSupported: boolean;
-}): JSX.Element {
-  const t = useT();
-  const tooltip = !planSupported
-    ? t('planUnsupportedDsh')
-    : isPlan
-      ? t('planModeActiveTip')
-      : t('planModeEnterTip');
-
-  return (
-    <Tip content={tooltip}>
-      <button
-        onClick={onToggle}
-        disabled={!planSupported}
-        aria-label={t('modePlan')}
-        className={`flex items-center rounded-full px-2.5 py-1 text-ui transition active:scale-[0.98] ${
-          !planSupported
-            ? 'cursor-not-allowed text-ink-faint/40'
-            : isPlan
-              ? 'bg-accent-soft font-medium text-accent shadow-xs hover:opacity-90'
-              : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-        }`}
-      >
-        <ClipboardList size={13} className="shrink-0" />
-      </button>
-    </Tip>
-  );
-}
 
 /** 导出供单测：切引擎入口的契约回归（必须走 beginEngineSwitch 预检，不得
  *  直接 forkToEngine —— 直接 fork 会绕过超窗闸门让主进程静默压历史）。 */
@@ -1797,35 +897,6 @@ export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Elem
   );
 }
 
-/** ⚡ Swarm — 仅 kimi KAP 有原生面（capabilities.swarm）：会话级 swarm_mode
- *  开关（引擎 IAgentSwarmService，强制并行模式），状态由 swarm.update 回声驱动（含引擎自发退出）。
- *  其余引擎无原生面不渲染 —— 子代理委派交由模型按任务自主决策，
- *  不再注入提示词软引导（swarmBoost 已废除）。 */
-function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element | null {
-  const t = useT();
-  const nativeCapable = useChatStore(
-    (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.swarm,
-  );
-  const on = useChatStore((s) => !!s.ui[sessionId]?.swarm);
-  if (!nativeCapable) return null;
-  const toggle = (): void => {
-    void useChatStore.getState().setSwarm(sessionId, !on);
-  };
-  return (
-    <Tip content={`${on ? t('swarmOn') : t('swarmOff')}${t('swarmNativeTag')}`}>
-      <button
-        onClick={toggle}
-        className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${on
-          ? 'bg-accent-soft font-medium text-accent'
-          : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-          }`}
-      >
-        <Zap size={13} fill={on ? 'currentColor' : 'none'} />
-      </button>
-    </Tip>
-  );
-}
-
 /**
  * 塔（Tower）开关 —— 仅 kimi KAP 有原生面（capabilities.tower）。
  *
@@ -1985,72 +1056,16 @@ export function TowerToggle({ sessionId }: { sessionId: string }): JSX.Element |
           align="left"
           overlay={false}
         >
-          <div className="w-[340px] space-y-3 p-3">
-            <div className="text-[12px] font-semibold text-ink">{t('towerBaseTitle')}</div>
-            <p className="text-[11.5px] leading-5 text-ink-faint">{t('towerBaseHint')}</p>
-            {branches === null ? (
-              <div className="flex items-center gap-2 text-[11.5px] leading-5 text-ink-faint">
-                <BrandSpinner size={12} color="var(--ink-faint)" />
-                {t('towerBaseLoading')}
-              </div>
-            ) : !branches.ok ? (
-              <div className="space-y-2">
-                {/* 失败态**分类**告知（见组件头注释的三态）：不是仓库 / git 不可用 /
-                    其它。笼统写一句「加载失败」会让用户查错方向 —— 例如 git 没装
-                    却跑去检查仓库。 */}
-                <p className="text-[11.5px] leading-5 text-err">
-                  {branches.reason === 'not-a-repo'
-                    ? t('towerBaseNotRepo')
-                    : branches.reason === 'unavailable'
-                      ? t('towerBaseUnavailable')
-                      : t('towerBaseLoadFailed')}
-                </p>
-                <button
-                  onClick={() => setReload((n) => n + 1)}
-                  className="rounded-full border border-line px-3 py-1 text-[12px] font-medium text-ink-soft transition hover:border-accent hover:bg-bg-hover"
-                >
-                  {t('towerBaseRetry')}
-                </button>
-              </div>
-            ) : branches.branches.length === 0 ? (
-              <p className="text-[11.5px] leading-5 text-ink-faint">{t('towerBaseEmpty')}</p>
-            ) : (
-              <Select
-                value={base}
-                onChange={setBase}
-                aria-label={t('towerBaseTitle')}
-                className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none"
-              >
-                {branches.branches.map((b) => (
-                  <option key={b} value={b}>
-                    {/* 当前分支在标签上标出来 —— 「默认选中它」的理由必须可见，
-                        否则用户会以为程序随便挑了一个。 */}
-                    {b === branches.current ? t('towerBaseCurrent', { branch: b }) : b}
-                  </option>
-                ))}
-              </Select>
-            )}
-            {/* 游离 HEAD：没有可默认的当前分支，且引擎无法自行推断 base —— 必须显式选。 */}
-            {branches?.ok && branches.current === null && (
-              <p className="text-[11px] leading-4 text-warn">{t('towerBaseDetached')}</p>
-            )}
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setBaseOpen(false)}
-                className="rounded-full px-3 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover"
-              >
-                {t('towerBaseCancel')}
-              </button>
-              <button
-                onClick={turnOn}
-                disabled={busy || !canTurnOn}
-                className="flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {busy && <BrandSpinner size={12} color="#fff" />}
-                {t('towerBaseConfirm')}
-              </button>
-            </div>
-          </div>
+          <TowerBasePickerBody
+            branches={branches}
+            base={base}
+            busy={busy}
+            canTurnOn={canTurnOn}
+            onChangeBase={setBase}
+            onRetry={() => setReload((n) => n + 1)}
+            onCancel={() => setBaseOpen(false)}
+            onConfirm={turnOn}
+          />
         </Dropdown>
       )}
     </>
@@ -2150,7 +1165,7 @@ export function ModelPicker({
   align = 'right',
   portal = false,
   hideEffort = false,
-  compact = false,
+  compact: _compact = false,
 }: {
   sessionId: string;
   align?: 'left' | 'right';
@@ -2446,58 +1461,24 @@ export function ModelPicker({
       : available.filter((m) => m !== 'default');
   const subagentOptions = claudeSubagentOptions;
 
-  /** omp 目录的 provider 友好名（`providerName` 实测多为空 → 只收非空值；
-   *  静态品牌表优先的回落链由 `@shared/modelCatalog.modelProviderLabel` 统一）。 */
-  const ompProviderNames: Record<string, string> = {};
-  for (const m of ompCatalog?.models ?? []) if (m.provider && m.providerName) ompProviderNames[m.provider] = m.providerName;
-
   /** 「模型 & 思考深度」二级列表的候选项：运行时 `available`（顺序与可见集真源）
    *  + 各引擎目录的短名 / provider 分组 / 行尾能力元数据。行渲染统一交给共享
    *  `ModelList`（本文件不再自己画模型行）。 */
   const modelChoices = (): ModelOption[] =>
-    available.map((slug) => {
-      const entry = entryOf(slug);
-      const oEntry = ompEntryOf(slug);
-      const ocEntry = ocEntryOf(slug);
-      const dEntry = isDsh ? dshCatalog?.models.find((m) => m.slug === slug) : undefined;
-      const pEntry = piCatalogEngine ? piModels.find((m) => m.slug === slug) : undefined;
-
-      let group = '';
-      let groupLabel = '';
-      if (isOmp) {
-        // 组头文案与赛马/设置/手机端同一份回落链（@shared/modelCatalog）。
-        group = oEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
-        groupLabel = group ? modelProviderLabel(group, ompProviderNames) : '';
-      } else if (isOpencode) {
-        group = ocEntry?.providerID ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
-        groupLabel = group ? (ocEntry?.providerName ?? group) : '';
-      } else if (isDsh) {
-        group = dEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
-        groupLabel = group ? modelProviderLabel(group) : '';
-      } else if (piCatalogEngine) {
-        group = pEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
-        groupLabel = group ? modelProviderLabel(group) : '';
-      } else if (engineUsesCatalogProvider(meta?.engine)) {
-        // kimi 的 provider 只认引擎目录的权威字段（slug 可能含空格/斜杠，不能拆）。
-        group = uiModels?.catalog?.find((m) => m.model === slug)?.provider ?? '';
-        groupLabel = group ? modelProviderLabel(group) : '';
-      }
-
-      const ctxWindow =
-        entry?.contextWindow ?? oEntry?.contextWindow ?? ocEntry?.contextWindow ?? dEntry?.contextWindow ?? pEntry?.contextWindow;
-      const image =
-        entry?.inputModalities?.includes('image') === true || ocEntry?.inputModalities?.includes('image') === true;
-      const metaInfo =
-        ctxWindow || image
-          ? { ...(ctxWindow ? { ctx: fmtCtxWindow(ctxWindow) } : {}), ...(image ? { image: true } : {}) }
-          : undefined;
-
-      return {
-        value: slug,
-        label: labelFor(slug),
-        ...(group ? { group, groupLabel: groupLabel || group } : {}),
-        ...(metaInfo ? { meta: metaInfo } : {}),
-      };
+    buildModelChoices({
+      engine: meta?.engine,
+      available,
+      isOmp,
+      isOpencode,
+      isDsh,
+      piCatalogEngine,
+      codexCatalog: catalog,
+      ompCatalog,
+      opencodeCatalog: ocCatalog,
+      dshCatalog,
+      piModels,
+      kimiCatalog: uiModels?.catalog,
+      labelFor: (slug) => labelFor(slug),
     });
 
   return (
@@ -2533,329 +1514,78 @@ export function ModelPicker({
         <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
           <div className="relative w-[320px] overflow-visible text-ui">
             {/* opencode 浮动能力详情卡（鼠标悬停模型行时从侧边浮出，openchamber 同款硬指标呈现） */}
-            {hoveredSlug && ocEntryOf(hoveredSlug) && (() => {
-              const detail = ocEntryOf(hoveredSlug)!;
-              return (
-                <div className={`pointer-events-none absolute bottom-0 z-50 w-60 rounded-xl border border-line/70 bg-bg-input p-3 shadow-xl backdrop-blur-md ${align === 'left' ? 'left-full ml-2' : 'right-full mr-2'}`}>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="min-w-0 truncate text-ui font-semibold text-ink">
-                      {detail.displayName ?? detail.modelID}
-                    </span>
-                  </div>
-                  <div className="mb-2 truncate font-mono text-[10px] text-ink-faint">
-                    {detail.slug}
-                  </div>
-                  <div className="space-y-1 text-[10.5px] leading-4 text-ink-soft">
-                    <div className="flex justify-between gap-3">
-                      <span className="shrink-0 text-ink-faint">{t('ocDetailCapability')}</span>
-                      <span className="min-w-0 truncate text-right">
-                        {[
-                          detail.toolCall && 'Tool calling',
-                          detail.reasoning && 'Reasoning',
-                          detail.attachment && t('ocDetailAttachment'),
-                        ]
-                          .filter(Boolean)
-                          .join(' · ') || '—'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between gap-3">
-                      <span className="shrink-0 text-ink-faint">{t('ocDetailIO')}</span>
-                      <span className="min-w-0 truncate text-right">
-                        {`${(detail.inputModalities ?? ['text']).join(',')} → ${(detail.outputModalities ?? ['text']).join(',')}`}
-                      </span>
-                    </div>
-                    <div className="flex justify-between gap-3">
-                      <span className="shrink-0 text-ink-faint">{t('ocDetailPrice')}</span>
-                      <span className="min-w-0 truncate text-right">
-                        {detail.costInput == null && detail.costOutput == null
-                          ? t('ocDetailUnpriced')
-                          : `In $${detail.costInput ?? '?'} · Out $${detail.costOutput ?? '?'}`}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
+            {hoveredSlug && ocEntryOf(hoveredSlug) && (
+              <OpenCodeDetailCard detail={ocEntryOf(hoveredSlug)!} align={align} />
+            )}
             {/* 状态 A: 纯单体算力仪表盘 (Monolithic Dashboard View) */}
             {cardView === 'dashboard' && (
-              <div className="space-y-3 p-3">
-                {/* 1. 主控模型识别行（水平居中，纯净大字，无 1M 杂质，整行点击切模型） */}
-                <button
-                  onClick={() => setCardView('models')}
-                  className="group flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-center transition hover:bg-bg-hover active:scale-[0.99]"
-                >
-                  <span className="shrink-0 text-accent text-[12px]">✦</span>
-                  <span className="truncate text-[13.5px] font-semibold text-ink transition-colors group-hover:text-accent">
-                    {labelFor(activeId)}
-                  </span>
-                  <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:text-ink" />
-                </button>
-
-                {/* 2. 思考深度星尘能量舱（紧随主脑，自然延展，无嵌套小框） */}
-                <HeightMorph open={!!resolved} duration={180}>
-                  {resolved ? (
-                    <div className="space-y-1.5 px-1 pt-0.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-medium text-ink-faint">
-                          {t('effort')}
-                        </span>
-                        <span className="text-[12px] font-medium text-ink transition-colors duration-200">
-                          {effortDisplay}
-                        </span>
-                      </div>
-                      <div className="py-0.5">
-                        <EffortSlider
-                          index={resolved.index}
-                          count={resolved.options.length}
-                          onSelect={handleEffortSelect}
-                        />
-                      </div>
-                      {resolved.options.length > 1 && (
-                        <div className="flex justify-between px-0.5 text-[10px] text-ink-faint transition-opacity duration-200">
-                          {resolved.options.map((e) => (
-                            <span
-                              key={e}
-                              className={`transition-colors duration-150 ${e === resolved.value ? 'font-semibold text-ink' : ''}`}
-                            >
-                              {effortItemLabel(e)}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ) : null}
-                </HeightMorph>
-
-                {/* 3. 子代理极简幽灵行（仅在支持多代理时透出，无沉重大盒子） */}
-                {(subagentEntryVisible || kimiUnifiedVisible) && (
-                  <button
-                    onClick={() => setCardView('subagents')}
-                    className="group flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1 text-left text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px]">
-                      <Users size={12} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
-                      <span className="truncate">
-                        {t('subagentModels')} ({kimiUnifiedVisible
-                          ? ((kimiUnified?.model ?? 'inherit') === 'inherit' ? '0' : '1') + '/1'
-                          : subagentSpecificCount + '/' + subagentRows.length})
-                      </span>
-                    </div>
-                    <ChevronRight size={12} className="shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:text-ink" />
-                  </button>
-                )}
-              </div>
+              <ModelPickerDashboard
+                activeLabel={labelFor(activeId)}
+                resolved={resolved ?? null}
+                effortDisplay={effortDisplay}
+                effortItemLabel={effortItemLabel}
+                onOpenModels={() => setCardView('models')}
+                onSelectEffort={handleEffortSelect}
+                showSubagentEntry={subagentEntryVisible}
+                kimiUnifiedVisible={kimiUnifiedVisible}
+                kimiUnifiedModel={kimiUnified?.model}
+                subagentSpecificCount={subagentSpecificCount}
+                subagentCount={subagentRows.length}
+                onOpenSubagents={() => setCardView('subagents')}
+              />
             )}
 
             {/* 状态 B: 主模型选择列表 (Model Catalog View) */}
-            {cardView === 'models' && (() => {
-              const choices = modelChoices();
-              const shown = filterModelOptions(choices, modelQuery);
-              return (
-                <div className="flex flex-col">
-                  {/* 1. 固顶吸顶导航栏（返回 + 搜索，不随列表滚动而滚出视口） */}
-                  <div className="flex shrink-0 items-center gap-1.5 border-b border-line/60 px-2.5 pb-2 pt-1.5">
-                    <button
-                      onClick={() => {
-                        setCardView('dashboard');
-                        setModelQuery('');
-                      }}
-                      data-nav="back"
-                      className="group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-left text-ui transition hover:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
-                      <span className="font-medium text-[12.5px] text-ink">{t('back')}</span>
-                    </button>
-                    {/* 搜索框显隐按「查询前、隐藏过滤后、并入当前值后」的候选数判定：
-                        用过滤后的可见数会让用户打两个字就把搜索框自己弄消失。 */}
-                    {shouldShowModelSearch(choices.length) ? (
-                      <div className="relative min-w-0 flex-1">
-                        <input
-                          type="text"
-                          autoFocus
-                          value={modelQuery}
-                          onChange={(e) => setModelQuery(e.target.value)}
-                          placeholder={t('ocSearchModel')}
-                          className="h-7 w-full rounded-lg border border-line/60 bg-bg pl-7 pr-6 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent/60"
-                        />
-                        <Search size={12} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-ink-faint" />
-                        {modelQuery && (
-                          <button
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => setModelQuery('')}
-                            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
-                          >
-                            <X size={12} />
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <span className="ml-auto pr-1 text-[11px] font-medium text-ink-faint">{t('model')}</span>
-                    )}
-                  </div>
-
-                  {/* 2. 独立滚动的模型列表区（max-h-80 语义保留在滚动容器上） */}
-                  <div className="min-h-0 max-h-80 overflow-y-auto overscroll-contain px-1.5 py-1">
-                    <ModelList
-                      items={shown}
-                      current={activeId}
-                      onPick={(v) => {
-                        pick(v);
-                        setCardView('dashboard');
-                        setModelQuery('');
-                        setHoveredSlug(null);
-                      }}
-                      onHover={setHoveredSlug}
-                      emptyText={t('ocNoMatch')}
-                    />
-                  </div>
-                </div>
-              );
-            })()}
+            {cardView === 'models' && (
+              <ModelCatalogView
+                choices={modelChoices()}
+                modelQuery={modelQuery}
+                activeId={activeId}
+                onBack={() => {
+                  setCardView('dashboard');
+                  setModelQuery('');
+                }}
+                onQueryChange={setModelQuery}
+                onPick={(v) => {
+                  pick(v);
+                  setCardView('dashboard');
+                  setModelQuery('');
+                  setHoveredSlug(null);
+                }}
+                onHover={setHoveredSlug}
+              />
+            )}
 
             {/* 状态 C: 子代理分配列表 (Subagents View) */}
             {cardView === 'subagents' && (
-              <div className="flex flex-col">
-                <div className="flex shrink-0 items-center gap-1.5 border-b border-line/60 px-2.5 pb-2 pt-1.5">
-                  <button
-                    onClick={() => {
-                      setCardView('dashboard');
-                      setExpandedSlug(null);
-                    }}
-                    className="group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-left text-ui transition hover:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
-                    <span className="font-medium text-[12.5px] text-ink">{t('subagentModels')}</span>
-                  </button>
-                  {/* 作用域 chip：一眼区分「改本对话」与「改整个引擎」（后者只读，去设置页改）。 */}
-                  <span className="ml-auto shrink-0 rounded-md bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
-                    {subagentCap?.scope === 'global' ? t('subagentScopeEngine') : t('subagentScopeSession')}
-                  </span>
-                </div>
-                <div className="min-h-0 max-h-80 overflow-y-auto overscroll-contain px-1.5 py-1">
-                {subagentConflict && (
-                  <div className="mx-3 my-1 rounded-md bg-warn/10 px-2 py-1.5 text-[10.5px] leading-4 text-warn">
-                    {t('subagentEnvConflict', { env: String(subagentUi?.conflictEnv ?? '') })}
-                  </div>
-                )}
-                {/* 引擎级作用域（opencode/kimi）：这里只读 —— 该引擎的子代理模型
-                    是全局的，在对话里改会静默影响全部对话，控件位置与作用域不符
-                    会误导。唯一写入口是引擎设置页。 */}
-                {subagentCap?.scope === 'global' && subagentEngine ? (
-                  <div className="px-3 py-2">
-                    <p className="mb-1.5 text-[10.5px] leading-4 text-ink-faint">
-                      {t('subagentReadonlyHint', { engine: ENGINE_LABELS[subagentEngine] })}
-                    </p>
-                    {kimiUnifiedVisible ? (
-                      <div className="flex items-center justify-between gap-2 rounded-lg bg-bg-hover/60 px-2 py-1.5">
-                        <span className="text-[11px] text-ink-soft">{t('kimiSubagentCardTitle')}</span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-ink">
-                          {(kimiUnified?.model ?? 'inherit') === 'inherit' ? t('subagentFollowMain') : kimiUnified?.model}
-                        </span>
-                      </div>
-                    ) : (
-                      subagentRows.map((row) => (
-                        <div key={row.slug} className="flex items-center justify-between gap-2 px-0.5 py-1">
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <span className="w-4 shrink-0 text-center text-[12px]">{row.icon ?? ''}</span>
-                            <span className="truncate text-[11.5px] text-ink-soft">{row.displayName}</span>
-                          </span>
-                          <span className="min-w-0 shrink-0 truncate font-mono text-[10.5px] text-ink-faint">
-                            {row.effective === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(row.effective)}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                    <button
-                      onClick={() => {
-                        // 先收起本弹层再跳设置页：留着开着会在设置页上继续盖着旧面板
-                        //（同「打开受管浏览器/桌面面板」的 openControl 既有范例）。
-                        setOpen(false);
-                        useChatStore.getState().openSettings({ engine: subagentEngine });
-                      }}
-                      className="mt-1.5 flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] text-accent transition hover:bg-bg-hover"
-                    >
-                      {t('subagentGoEngineSettings')} <ChevronRight size={11} />
-                    </button>
-                  </div>
-                ) : null}
-                {kimiUnifiedVisible && subagentCap?.scope !== 'global' && (
-                  <div className="px-1 py-1">
-                    <div className="px-3 pb-1 pt-0.5">
-                      <span className="block text-[10px] text-ink-faint">{t('kimiSubagentCardHint')}</span>
-                    </div>
-                    <DropdownItem active={(kimiUnified?.model ?? 'inherit') === 'inherit'} onClick={() => void saveSettings({ kimiSubagentModel: { model: 'inherit', force: false } })}>
-                      <span className="pl-6">{t('subagentFollowMain')}</span>
-                    </DropdownItem>
-                    {kimiModels.filter((m) => isValidSubagentModel('kimi', m.alias)).map((m) => (
-                      <DropdownItem key={m.alias} active={kimiUnified?.model === m.alias} onClick={() => void saveSettings({ kimiSubagentModel: { model: m.alias, force: false } })}>
-                        <span className="pl-6">{m.alias}</span>
-                      </DropdownItem>
-                    ))}
-                    <label className="mt-1 flex items-center gap-2 border-t border-line px-3 py-1.5">
-                      <input type="checkbox" disabled={(kimiUnified?.model ?? 'inherit') === 'inherit'} checked={kimiUnified?.force === true} onChange={(e) => void saveSettings({ kimiSubagentModel: { model: kimiUnified?.model ?? 'inherit', force: e.target.checked } })} />
-                      <span className="text-[11px] text-ink-soft">{t('kimiSubagentForce')}</span>
-                    </label>
-                  </div>
-                )}
-                {!kimiUnifiedVisible && subagentCap?.scope !== 'global' && subagentRows.map((row) => {
-                  const expanded = expandedSlug === row.slug;
-                  const value = row.effective === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(row.effective);
-                  return (
-                    <div key={row.slug}>
-                      <button
-                        disabled={subagentConflict}
-                        onClick={() => setExpandedSlug(expanded ? null : row.slug)}
-                        className="block w-full px-3 py-1.5 text-left transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-50"
-                      >
-                        <span className="flex items-center gap-2">
-                          <span className="w-4 shrink-0 text-center text-[12px]">{row.icon ?? ''}</span>
-                          <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{row.displayName}</span>
-                          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-soft">
-                            {value}
-                          </span>
-                          {expanded ? <ChevronDown size={12} className="shrink-0 text-ink-faint" /> : <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
-                        </span>
-                        <span className="mt-0.5 block truncate pl-6 text-[10px] text-ink-faint">{row.description}</span>
-                      </button>
-                      {expanded && !subagentConflict && (
-                        <div className="pb-1">
-                          <ModelList
-                            className="pl-6"
-                            items={withCurrent(
-                              [
-                                { value: 'inherit', label: subagentInheritLabel(t, subagentEngine, row.slug) },
-                                ...subagentOptions
-                                  .filter((m) => m !== 'inherit')
-                                  .map((m) => ({ value: m, label: labelFor(m) })),
-                              ],
-                              row.effective,
-                              (value) => ({
-                                value,
-                                label: value === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(value),
-                              }),
-                              'inherit',
-                            )}
-                            current={row.effective}
-                            onPick={(m) => {
-                              if (m !== row.effective) void setSubagentModel(sessionId, row.slug, m);
-                              setExpandedSlug(null);
-                            }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-                {/* 生效说明一行：仅在「改动要等引擎重启、且本会话引擎此刻在跑」时
-                    出现 —— 执行中的回合不受影响，下一条消息才用新模型。空闲时
-                    不渲染（主进程已把空闲会话的引擎挂起，下次发送天然读新配置）。 */}
-                {!subagentCap?.hotApply && subagentCap?.scope !== 'global' && effectBusy && (
-                  <p className="border-t border-line/60 px-3 pb-1 pt-1.5 text-[10.5px] leading-4 text-ink-faint">
-                    {t('subagentApplyBusyHint')}
-                  </p>
-                )}
-                </div>
-              </div>
+              <ModelSubagentsView
+                subagentCap={subagentCap ?? null}
+                subagentEngine={subagentEngine}
+                subagentConflict={subagentConflict}
+                conflictEnv={subagentUi?.conflictEnv}
+                kimiUnifiedVisible={kimiUnifiedVisible}
+                kimiUnified={kimiUnified}
+                kimiModels={kimiModels}
+                subagentRows={subagentRows}
+                expandedSlug={expandedSlug}
+                subagentOptions={subagentOptions}
+                effectBusy={effectBusy}
+                labelFor={(id) => labelFor(id)}
+                onBack={() => {
+                  setCardView('dashboard');
+                  setExpandedSlug(null);
+                }}
+                onGoEngineSettings={(engine) => {
+                  setOpen(false);
+                  useChatStore.getState().openSettings({ engine });
+                }}
+                onSaveKimiSubagent={(patch) => void saveSettings({ kimiSubagentModel: patch })}
+                onToggleExpand={setExpandedSlug}
+                onPickSubagentModel={(roleSlug, m, changed) => {
+                  if (changed) void setSubagentModel(sessionId, roleSlug, m);
+                  setExpandedSlug(null);
+                }}
+              />
             )}
 
             {(ompLoading || ocLoading) && (
@@ -3149,80 +1879,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   );
 }
 
-/** 4-stop slider: filled cosmic stardust track up to the thumb, dots on the rest.
- *  星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。 */
-function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
-  const trackRef = useRef<HTMLDivElement>(null);
-  const [isDragging, setIsDragging] = useState(false);
-  
-  // 单档位：不渲染滑轨，显示灰色提示文字
-  if (count <= 1) {
-    return (
-      <p className="py-1 text-[11px] text-ink-faint">
-        该模型只有一个思考深度
-      </p>
-    );
-  }
-
-  const steps = Math.max(1, count - 1);
-  const safeIndex = Math.max(0, Math.min(steps, index));
-  const safeRatio = safeIndex / steps;
-  const maxed = index >= steps;
-
-  const pick = (clientX: number): void => {
-    const el = trackRef.current;
-    if (!el || count < 2) return;
-    const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSelect(Math.round(ratio * steps));
-  };
-
-  const animCls = isDragging ? '!transition-none' : 'transition-all duration-200 ease-out';
-
-  return (
-    <div
-      ref={trackRef}
-      onPointerDown={(e) => {
-        setIsDragging(true);
-        (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-        pick(e.clientX);
-      }}
-      onPointerMove={(e) => isDragging && pick(e.clientX)}
-      onPointerUp={() => setIsDragging(false)}
-      onPointerCancel={() => setIsDragging(false)}
-      className="relative h-7 cursor-pointer touch-none select-none"
-    >
-      <div className="effort-track-base absolute left-0 right-0 top-1/2 h-5 -translate-y-1/2 rounded-full" />
-      <div
-        className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full ${animCls} ${
-          maxed ? 'effort-max-fill' : 'effort-energy-fill'
-        }`}
-        style={{
-          width: `calc(${safeRatio} * (100% - 20px) + 20px)`,
-          minWidth: 20,
-        }}
-      >
-        <div className="effort-stardust-particles absolute inset-0 opacity-40" />
-      </div>
-      {Array.from({ length: count }).map((_, i) => (
-        <span
-          key={`${count}-${i}`}
-          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
-            i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
-          }`}
-          style={{ left: `calc(${(i / steps)} * (100% - 20px) + 10px)` }}
-        />
-      ))}
-      <span
-        className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
-          maxed ? 'effort-max-thumb' : ''
-        }`}
-        style={{ left: `calc(${safeRatio} * (100% - 20px) + 10px)` }}
-      />
-    </div>
-  );
-}
-
 // ---------------------------------------------------------- context ring
 
 /** 上下文占用环 + 用量浮层（含「开始压缩」入口）。导出供测试直接驱动（同 AddMenu）。 */
@@ -3433,12 +2089,6 @@ function CtxFullDialog({
 
 // ------------------------------------------------------------------ goal
 
-/** GoalBar 计时锚点台账（模块级，按 sessionId）—— 引擎只在结算点（回合边界/
- *  goal 工具调用）推 timeUsedSeconds，两次推送间本地墙钟外推。放模块级而非
- *  组件 ref：切会话回来组件重挂载时 ref 归零、基线被重置成最后一次快照旧值，
- *  长回合（引擎中途不推送）表现为计时回跳「超过 N 分钟显示不出来」。 */
-const goalClockLedger = new Map<string, { objective: string; src: number; at: number; shown: number; clock?: GoalClock }>();
-
 /** Goal 状态行 —— 内嵌输入框顶部的一体行条（引擎真实 goal 状态，
  *  codex thread/goal/updated 推 objective/status/usage，无客户端伪造）。 */
 export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: string) => void }): JSX.Element | null {
@@ -3476,36 +2126,13 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
 
   // goal 清掉后回收台账条目（complete / clear 后 GoalBar 消失）。
   useEffect(() => {
-    if (!goal) goalClockLedger.delete(sessionId);
+    if (!goal) clearGoalClockLedger(sessionId);
   }, [sessionId, goal]);
 
   // codex 同款：plan 模式激活时隐藏 goal 状态（二者互斥）。
   if (!goal || isPlan) return null;
 
-  // 换了目标 = 新 goal，单调保护归零；快照值变化 → 重置外推基线。
-  // dsh 走**绝对时刻 + 暂停感知**（createdAtMs/updatedAtMs）：重挂载不再从 0 重计，
-  // 且「暂停→继续」不把暂停时长算进读数（见 @shared/goalDuration）。其余引擎无这些
-  // 字段，维持原「引擎已耗时 + 墙钟外推」。
-  let entry = goalClockLedger.get(sessionId);
-  if (!entry || entry.objective !== goal.objective) {
-    entry = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: 0, clock: undefined };
-  } else if (entry.src !== goal.timeUsedSeconds) {
-    entry = { ...entry, src: goal.timeUsedSeconds, at: Date.now() };
-  }
-  const adv = advanceGoalClock(entry.clock, goal);
-  if (adv.seconds !== null) {
-    // 绝对锚点轨：advanceGoalClock 自带 fresh 重置与单调保护，直接采信。
-    entry.clock = adv.clock ?? undefined;
-    entry.shown = adv.seconds;
-  } else {
-    const extrapolated =
-      goal.status === 'active'
-        ? entry.src + Math.floor((Date.now() - entry.at) / 1000)
-        : goal.timeUsedSeconds;
-    entry.shown = Math.max(entry.shown, extrapolated);
-  }
-  goalClockLedger.set(sessionId, entry);
-  const displaySeconds = entry.shown;
+  const displaySeconds = advanceGoalBarClock(sessionId, goal);
 
   const paused = goal.status === 'paused';
   // 轮次进度（dsh / claude）：引擎侧自动续跑的**第几轮**。
@@ -3633,84 +2260,6 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   );
 }
 
-/** 清除 Goal 确认弹窗 —— 清除不可逆（objective 与用量计数丢失），且「清除
- *  ≠ 停止任务」：引擎只是回合结束后不再自动续跑，当前回合照常跑完；执行中
- *  额外给「同时停止当前回合」选项（默认勾选，先停回合再清 goal，复用停止
- *  按钮的 cancelSession —— 它内部会先暂停 goal 防引擎中断后自动续跑）。 */
-function GoalDeleteDialog({
-  open,
-  sessionId,
-  objective,
-  busy,
-  onClose,
-}: {
-  open: boolean;
-  sessionId: string;
-  objective: string;
-  busy: boolean;
-  onClose: () => void;
-}): JSX.Element | null {
-  const t = useT();
-  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
-  const [alsoStop, setAlsoStop] = useState(true);
-  const [pending, setPending] = useState(false);
-  useEscClose(open, onClose);
-  if (!mounted) return null;
-
-  const confirm = (): void => {
-    if (pending) return;
-    setPending(true);
-    void (async () => {
-      const s = useChatStore.getState();
-      // 停止只看真实可停状态（回合在跑）；勾选时回合可能刚好已结束 → 重查。
-      const m = s.sessions.find((x) => x.id === sessionId);
-      const stillBusy = m?.status === 'running' || m?.status === 'awaiting' || !!s.sending[sessionId];
-      // 先停回合再清 goal：反过来先清的话 cancel 内部暂停 goal 会扑空报警告。
-      // 两个 action 内部各自捕获并公告错误，不抛出。
-      if (alsoStop && stillBusy) await s.cancelSession(sessionId);
-      await s.controlGoal('clear');
-      setPending(false);
-      onClose();
-    })();
-  };
-
-  return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
-        <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
-          <Target size={15} className="text-accent" />
-          {t('goalDeleteTitle')}
-        </div>
-        <Tip content={objective} side="bottom">
-          <div className="mb-3 truncate rounded-lg bg-bg-panel px-3 py-2 text-[12px] text-ink-soft">
-            {objective}
-          </div>
-        </Tip>
-        <p className="mb-4 text-ui leading-6 text-ink-soft">{t('goalDeleteBody')}</p>
-        {busy && (
-          <label className="mb-4 flex items-center gap-2 text-ui text-ink-soft">
-            <input type="checkbox" checked={alsoStop} onChange={(e) => setAlsoStop(e.target.checked)} />
-            {t('goalDeleteStopAlso')}
-          </label>
-        )}
-        <div className="flex justify-end gap-2">
-          <button onClick={onClose} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
-            {t('cancel')}
-          </button>
-          <button
-            onClick={confirm}
-            disabled={pending}
-            className="flex items-center gap-1.5 rounded-lg bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
-          >
-            {pending && <BrandSpinner size={12} color="#fff" />}
-            {t('goalDeleteConfirm')}
-          </button>
-        </div>
-      </div>
-    </ColumnOverlay>
-  );
-}
-
 // ----------------------------------------------------------- add (+) menu
 
 /** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器控制 / 电脑控制。
@@ -3776,9 +2325,6 @@ export function AddMenu({
   const blockedHint = !blocked
     ? undefined
     : t('mcpToolUnsupportedHint', { engine: ENGINE_LABELS[meta!.engine] });
-  const blockedCls = blocked ? ' opacity-45 cursor-not-allowed' : '';
-  const item =
-    'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
 
   // 打开受管浏览器/桌面面板：引擎无注入面 → 瞬态提示（点击有说明，悬浮另有
   // tooltip）；开关未开 → 跳设置页引导开启（项目无全局 toast，用设置跳转代替
@@ -3823,7 +2369,6 @@ export function AddMenu({
 
   // 3. Permission（值域/当前档/可见性/切换统一走 usePermissionModes）
   const perm = usePermissionModes(sessionId);
-  const CurrentPermIcon = PERM_ICONS[perm.current];
 
   // 4. Goal
   const goalOn = goalMode || goalActive;
@@ -3861,151 +2406,28 @@ export function AddMenu({
       </Tip>
       {menuOpen && !disabled && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
-          <button
-            onClick={() => {
-              setOpen(false);
-              onPickFiles();
-            }}
-            className={item}
-          >
-            <Paperclip size={13} className="text-ink-faint" />
-            {t('addFiles')}
-          </button>
-          <AddMenuExpandItem
+          <AddMenuItems
             expanded={expanded}
-            className={item}
-            onClick={() => {
-              setOpen(false);
-              onExpand();
-            }}
+            blockedHint={blockedHint}
+            toolSupport={toolSupport}
+            collapsed={collapsed}
+            planSupported={planSupported}
+            isPlan={isPlan}
+            permCurrent={perm.current}
+            permCycle={perm.cycle}
+            swarmOn={swarmOn}
+            raceRunning={raceRunning}
+            unfinishedRacesCount={unfinishedRaces.length}
+            goalOn={goalOn}
+            onClose={() => setOpen(false)}
+            onPickFiles={onPickFiles}
+            onExpand={onExpand}
+            onOpenControl={openControl}
+            onTogglePlan={onTogglePlan}
+            onToggleSwarm={toggleSwarm}
+            onHandleRace={handleRace}
+            onToggleGoal={onToggleGoal}
           />
-          <Tip content={blockedHint} disabled={!blockedHint}>
-            <button onClick={() => openControl('browser')} className={item + blockedCls}>
-              <Globe size={13} className="text-ink-faint" />
-              {t('browserControl')}
-            </button>
-          </Tip>
-          <Tip content={blockedHint} disabled={!blockedHint}>
-            <button onClick={() => openControl('computer')} className={item + blockedCls}>
-              <Monitor size={13} className="text-ink-faint" />
-              {t('computerControl')}
-            </button>
-          </Tip>
-
-          {/* 当有任意模式开关从底栏收起时，在此呈现分割线并逐项渲染收起的项 */}
-          {collapsed.hasAnyCollapsed && (
-            <>
-              <div className="my-1 border-t border-line" />
-
-              {/* Plan 进菜单 */}
-              {collapsed.planVisible && (
-                <Tip content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
-                  <button
-                    onClick={() => {
-                      setOpen(false);
-                      onTogglePlan?.();
-                    }}
-                    disabled={!planSupported}
-                    className={`${item} justify-between ${!planSupported ? 'opacity-45 cursor-not-allowed' : ''}`}
-                  >
-                    <span className="flex items-center gap-2">
-                      <ClipboardList size={13} className={isPlan ? 'text-accent' : 'text-ink-faint'} />
-                      <span>{t('modePlan')}</span>
-                    </span>
-                    {isPlan && (
-                      <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                        ON
-                      </span>
-                    )}
-                  </button>
-                </Tip>
-              )}
-
-              {/* Permission 进菜单（引擎只有一档 → 整条不渲染） */}
-              {collapsed.permCollapsedVisible && (
-                <button
-                  onClick={perm.cycle}
-                  className={`${item} justify-between`}
-                >
-                  <span className="flex items-center gap-2">
-                    <CurrentPermIcon size={13} className={PERM_ICON_TINTS[perm.current]} />
-                    <span>{t('permission')}</span>
-                  </span>
-                  <span className="text-[11px] font-medium text-ink-soft">
-                    {t(PERM_LABEL_KEYS[perm.current])}
-                  </span>
-                </button>
-              )}
-
-              {/* Swarm 进菜单（仅 kimi KAP 原生面） */}
-              {collapsed.swarmCollapsedVisible && (
-                <button
-                  onClick={() => {
-                    setOpen(false);
-                    toggleSwarm();
-                  }}
-                  className={`${item} justify-between`}
-                >
-                  <span className="flex items-center gap-2">
-                    <Zap size={13} className={swarmOn ? 'text-accent' : 'text-ink-faint'} fill={swarmOn ? 'currentColor' : 'none'} />
-                    <span>Swarm</span>
-                  </span>
-                  {swarmOn && (
-                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                      ON
-                    </span>
-                  )}
-                </button>
-              )}
-
-              {/* Race 进菜单 */}
-              {collapsed.raceCollapsedVisible && (
-                <button
-                  onClick={() => {
-                    setOpen(false);
-                    handleRace();
-                  }}
-                  className={`${item} justify-between`}
-                >
-                  <span className="flex items-center gap-2">
-                    <RaceHorse size={14} className={raceRunning ? 'text-accent' : 'text-ink-faint'} />
-                    <span>{t('composerRaceMenu')}</span>
-                  </span>
-                  {raceRunning ? (
-                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                      {t('statusRunning')}
-                    </span>
-                  ) : unfinishedRaces.length > 0 ? (
-                    <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
-                      {t('interrupted')}
-                    </span>
-                  ) : null}
-                </button>
-              )}
-
-              {/* Goal 进菜单（引擎不支持原生 Goal 时整体隐藏，与底栏同闸口） */}
-              {collapsed.goalCollapsedVisible && (
-                <button
-                  onClick={() => {
-                    setOpen(false);
-                    onToggleGoal?.();
-                  }}
-                  className={`${item} justify-between`}
-                >
-                  <span className="flex items-center gap-2">
-                    <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />
-                    <span>{t('goalSet')}</span>
-                  </span>
-                  {goalOn && (
-                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                      ON
-                    </span>
-                  )}
-                </button>
-              )}
-
-            </>
-          )}
         </Dropdown>
       )}
     </div>
@@ -4013,32 +2435,6 @@ export function AddMenu({
 }
 
 // ------------------------------------------------------------- primitives
-
-function IconBtn({
-  title,
-  onClick,
-  children,
-  disabled = false,
-}: {
-  title: string;
-  onClick: () => void;
-  children: React.ReactNode;
-  /** 在途禁用（GoalBar 的暂停/继续在途闩用）。 */
-  disabled?: boolean;
-}): JSX.Element {
-  return (
-    <Tip content={title}>
-      <button
-        onClick={onClick}
-        disabled={disabled}
-        aria-label={title}
-        className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-50 disabled:pointer-events-none"
-      >
-        {children}
-      </button>
-    </Tip>
-  );
-}
 
 function Dropdown({
   children,
@@ -4088,29 +2484,4 @@ function Dropdown({
     </>
   );
   return anchor ? createPortal(body, document.body) : body;
-}
-
-function DropdownItem({
-  children,
-  active,
-  onClick,
-  onMouseEnter,
-  onMouseLeave,
-}: {
-  children: React.ReactNode;
-  active: boolean;
-  onClick: () => void;
-  onMouseEnter?: () => void;
-  onMouseLeave?: () => void;
-}): JSX.Element {
-  return (
-    <button
-      onClick={onClick}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-      className={`block w-full px-3 py-1.5 text-left text-ui transition hover:bg-bg-hover ${active ? 'font-semibold text-accent' : 'text-ink'}`}
-    >
-      {children}
-    </button>
-  );
 }
