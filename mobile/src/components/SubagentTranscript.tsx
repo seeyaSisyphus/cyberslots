@@ -15,12 +15,12 @@ import { Md } from './MdBody';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
-import { Ic, LongBodyMd } from './TurnParts';
+import { Ic } from './activityLeaves';
+import { LongBodyMd } from './LongBodyMd';
 import { SubagentResultSectionView } from './SubagentResultSection';
 import { BrandSpinner } from './BrandSpinner';
-import { buildRenderItems } from './StreamItems';
+import { buildRenderItems, type StreamRenderContext } from './streamContext';
 import { StreamPane } from './StreamPane';
-import type { StreamRenderContext } from './StreamItems';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { copyText } from '../services/clipboard';
 

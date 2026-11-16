@@ -14,8 +14,7 @@
  * 的同构决策）。赛马泳道不显示回合 token 统计行（turn_end 仍在折叠计算里当
  * 回合边界，仅过滤掉最终渲染项，与桌面 RaceLane 口径一致）。
  */
-import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
-import type { TurnMetrics } from '@shared/usageSummary';
+import type { RemoteMessage } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（本地别名）。
 type RenderItem = RenderItemOf<RemoteMessage>;
@@ -23,69 +22,15 @@ type StreamItem = StreamItemOf<RemoteMessage>;
 import { memo } from 'react';
 import { MessageBubble } from './MessageBubble';
 import { ActivityGroup } from './ActivityGroup';
-import {
-  PermissionWaitRow,
-  QuestionRecordCard,
-  ThinkingBlock,
-  ToolStandalone,
-  TurnStats,
-  WorkedForRow,
-} from './TurnParts';
+import { ThinkingBlock } from './activityLeaves';
+import { ToolStandaloneView } from './ToolLeafCards';
+import { PermissionWaitRow, QuestionRecordCard, TurnStats, WorkedForRow } from './TurnStats';
 import { type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
-import { renderItemEqual, streamItemKey } from '@shared/streamItems';
-import type { RemoteSelectionRef } from '../rpc/protocol';
+import { renderItemEqual, renderItemKey, type StreamRenderContext } from './streamContext';
 
-// 纯管线逻辑（buildRenderItems / streamItemKey / 两个比较器）的唯一真源在
-// @shared/streamItems（双端共用）；这里保留同名导出维持公开面（契约 202）。
-// `renderItemKey` 刻意留在端内：手机端前缀 `worked:` 与桌面 `w-` 不同。
-export { buildRenderItems, renderItemEqual, streamItemEqual, streamItemKey } from '@shared/streamItems';
-
-/** 单项渲染上下文：可选项缺省时组件各自退化为只读/默认态。 */
-export interface StreamRenderContext {
-  /** turn_end 统计行信息卡用的会话引擎/模型（缺省仍渲染统计，只是没有引擎名）。 */
-  sessionEngine?: string;
-  sessionModelId?: string;
-  /** 各回合结论正文（TurnStats 复制结论用）；不传则统计行只给复制回答。 */
-  turnTexts?: Map<number, string[]>;
-  /** 各回合过程指标（键 = turn_end 消息 id，@shared/usageSummary.summarizeTurnMetrics 产出）。
-   *  **身份必须稳定**：本对象进 RenderItemNode 的 memo 比较器（p.ctx === n.ctx），
-   *  每次渲染新建 Map 会让全列表 memo 静默失效（见文件尾 memo 契约）。 */
-  turnMetrics?: Map<string, TurnMetrics>;
-  /** 各回合预估费用（键 = turn_end 消息 id，主进程算价；useTurnCosts 取回）。
-   *  **身份必须稳定**（同上）。 */
-  turnCosts?: Record<string, RemoteTurnUsageCost>;
-  onToast?: (text: string) => void;
-  /** 流内 Waiting 行 / 提问记录行点击定位审批卡（不传则行不可点，只留记录）。 */
-  onOpenApproval?: (requestId: string) => void;
-  onCopyUserPrompt?: (text: string) => void;
-  onRequestUndo?: (msgId: string, text: string) => void;
-  /** 文件引用点击打开预览（用户气泡魔法贴 + AI 正文 FileChip；缺省胶囊纯展示）。 */
-  onOpenFileRef?: (path: string) => void;
-  /** 选区/批注魔法贴点击打开快照查看（缺省胶囊纯展示）。 */
-  onOpenSelection?: (messageId: string, ref: RemoteSelectionRef) => void;
-  canUndo?: boolean;
-  /** 场景没有回退能力时直接隐藏菜单项（SideChat 等）。 */
-  hideUndo?: boolean;
-  onBusyUndoClick?: () => void;
-  onImplementPlan?: (msgId: string) => void;
-  /** 计划正文卡是否允许批注重审（仅主会话置 true；泳道/转录缺省 false → 批注 UI 不渲染）。 */
-  canReviewPlan?: boolean;
-  busy?: boolean;
-  /** 活动窗头部的会审状态与后台任务活性（唯一真源 @shared/toolPresentation.resolveActivityWindowHeader）。 */
-  awaiting?: boolean;
-  bgActive?: boolean;
-  /** user 消息本机预览图/缓存图（同 MessageBubble.previews 口径）。 */
-  userPreviews?: (msgId: string) => string[] | undefined;
-  /** AI 正文超阈值默认收起（子代理转录专用：那边单条正文无尺寸上限）。**主对话缺省
-   *  false** —— 提问/回答是用户要连读的正文，不能因为长就加一次点击；阈值与折叠件见
-   *  TurnParts 的 LongBodyMd（双端同阈值同口径）。 */
-  foldLongBody?: boolean;
-}
-
-/** 递归渲染项稳定 key：外层任务 Worked for 用其 key，内层再按流项口径。 */
-export function renderItemKey(it: RenderItem): string {
-  return it.type === 'worked' ? `worked:${it.key}` : streamItemKey(it);
-}
+// 纯管线逻辑与 StreamRenderContext 已收口在 ./streamContext（避免 SubagentTranscript → StreamPane
+// → StreamItems → TurnParts → SubagentTranscript 依赖环）；这里保留同名导出维持公开面（契约 202）。
+export { buildRenderItems, renderItemEqual, renderItemKey, streamItemEqual, streamItemKey, type StreamRenderContext } from './streamContext';
 
 const noopToast = (): void => undefined;
 
@@ -96,7 +41,9 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
   }
   const m = it.msg;
   if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
-  if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;
+  if (m.kind === 'tool_call') {
+    return ctx.renderToolCall ? ctx.renderToolCall(m) : <ToolStandaloneView msg={m} />;
+  }
   if (m.kind === 'turn_end') {
     return (
       <TurnStats

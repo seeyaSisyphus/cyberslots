@@ -37,6 +37,7 @@ import { tuneableRolesForStage } from '@shared/race';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
+import { renderToolStandalone } from './TurnParts';
 import { StreamPane, type StreamPanePrependHandle } from './StreamPane';
 import { hasOlderMessages } from '../pages/messageWindow';
 import { SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
@@ -409,6 +410,7 @@ export default function RaceLaneSheet({
       hideUndo: true,
       busy: state === 'running',
       awaiting,
+      renderToolCall: renderToolStandalone,
     }),
     [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t],
   );
