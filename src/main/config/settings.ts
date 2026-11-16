@@ -9,547 +9,53 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, BrowserUseSettings, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RaceRoleDefaultSetting, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, UsageGroupingSettings, WindowBounds } from '@shared/types';
+import type { AppSettings, EngineId, RaceRoleDefaultSetting, RemoteDeviceRecord } from '@shared/types';
 import { LEGACY_ENGINE_ID_OMP_RPC, LEGACY_OMP_RPC_HIDDEN_MODELS_KEY, coerceEngineId } from '@shared/types';
-import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
-import type { WebBrowserSettings } from '@shared/webBrowser';
-import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
-import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
+import { defaultSTTSettings } from '@shared/stt';
 import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch, sanitizeCliSettings } from '@shared/engineDefaults';
 import { defaultAntigravityWarmupSettings, mergeAntigravityWarmupPatch, sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
-import { builtinAgentSwitchKey, engineBuiltinAgent, mergeSubagentRolesPatch } from '@shared/subagentPresets';
-import { isValidSubagentModel } from '@shared/subagentCapabilities';
-import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
+import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 import { SCHEMA_VERSION } from './schemaVersion';
+import {
+  registryDroppedCount,
+  retentionDays,
+  sanitizeBrowserSettings,
+  sanitizeBrowserUseSettings,
+  sanitizeBuiltinAgentSwitches,
+  sanitizeBuiltinAgentTakeovers,
+  sanitizeDocumentAttachments,
+  sanitizeEngineDefaults,
+  sanitizeEngineOrder,
+  sanitizeErrorRetry,
+  sanitizeKimiSubagentModel,
+  sanitizeMcpServers,
+  sanitizeMotionPack,
+  sanitizePetPos,
+  sanitizePricingExcluded,
+  sanitizeRemoteSettings,
+  sanitizeShadowGitSettings,
+  sanitizeSkills,
+  sanitizeSTTSettings,
+  sanitizeSubagentRoles,
+  sanitizeUsageGrouping,
+  sanitizeUserPricing,
+  sanitizeWindowBounds,
+  sanitizeZoomFactor,
+  timeoutMin,
+} from './settingsSanitizers';
+
+export { sanitizeBuiltinAgentSwitches, sanitizeBuiltinAgentTakeovers, sanitizeKimiSubagentModel };
 
 // 顺序即「全新安装的默认展示序」（engineOrder = [...ENGINE_IDS]）→ 必须与
 // `EngineIcon.tsx` 的 DEFAULT_ENGINE_ORDER 及 i18n 的 engineHint 序号（第N引擎）
 // 一致：新引擎一律**追加到末尾**（老用户 sanitizeEngineOrder 也是补到末尾）。
 const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'qoder', 'antigravity'];
-
-/** 远程控制设置消毒（docs/远程控制实施规格.md §4.8）：migrate()/set() 两条
- *  入口都走这里。结构非法整体回退 undefined；字段级非法丢弃/回默认并留痕。 */
-function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    log.warn('settings', 'remote settings invalid, dropped');
-    return undefined;
-  }
-  const r = raw as Record<string, unknown>;
-  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  const mobileTheme = r.mobileTheme === 'light' || r.mobileTheme === 'system' || r.mobileTheme === 'dark' ? r.mobileTheme : undefined;
-  const mobileLanguage = r.mobileLanguage === 'en' || r.mobileLanguage === 'auto' || r.mobileLanguage === 'zh' ? r.mobileLanguage : undefined;
-  const out: RemoteSettings = {
-    enabled: false,
-    relayUrl: '',
-    hostId: '',
-    hostSecretEncrypted: '',
-    devices: [],
-    deviceTrustHours: sanitizeDeviceTrustHours(r.deviceTrustHours),
-    ...(mobileTheme ? { mobileTheme } : {}),
-    ...(mobileLanguage ? { mobileLanguage } : {}),
-  };
-  out.enabled = r.enabled === true; // 非布尔一律 false
-  if (r.lanRelayEnabled === true) out.lanRelayEnabled = true;
-  if (typeof r.relayUrl === 'string') {
-    try {
-      const u = new URL(r.relayUrl);
-      if ((u.protocol === 'wss:' || u.protocol === 'ws:') && u.hostname) out.relayUrl = r.relayUrl;
-    } catch {
-      /* 非法 → 空串（启用时设置页会要求重填） */
-    }
-  }
-  // 多归额外地址：逐条校验（ws/wss + hostname），剔空/去重/排除主地址，上限 4 条。
-  if (Array.isArray(r.relayExtraUrls)) {
-    const extras: string[] = [];
-    for (const raw of r.relayExtraUrls) {
-      if (typeof raw !== 'string') continue;
-      const v = raw.trim();
-      try {
-        const u = new URL(v);
-        if ((u.protocol !== 'wss:' && u.protocol !== 'ws:') || !u.hostname) continue;
-      } catch {
-        continue;
-      }
-      if (!v || v === out.relayUrl || extras.includes(v)) continue;
-      if (extras.length >= 4) break;
-      extras.push(v);
-    }
-    if (extras.length) out.relayExtraUrls = extras;
-  }
-  if (typeof r.hostId === 'string' && UUID_RE.test(r.hostId)) out.hostId = r.hostId.toLowerCase();
-  if (typeof r.hostSecretEncrypted === 'string' && r.hostSecretEncrypted.length >= 64 && r.hostSecretEncrypted.length <= 4096) {
-    out.hostSecretEncrypted = r.hostSecretEncrypted;
-  }
-  if (Array.isArray(r.devices)) {
-    for (const d of r.devices.slice(0, 8) as unknown[]) {
-      if (!d || typeof d !== 'object') continue;
-      const rec = d as Record<string, unknown>;
-      if (
-        typeof rec.deviceId !== 'string' ||
-        !UUID_RE.test(rec.deviceId) ||
-        typeof rec.tokenHash !== 'string' ||
-        !/^[0-9a-f]{64}$/.test(rec.tokenHash)
-      ) {
-        continue;
-      }
-      const name = typeof rec.deviceName === 'string' ? rec.deviceName.slice(0, 64) : 'device';
-      const pairedAt = typeof rec.pairedAt === 'number' && Number.isFinite(rec.pairedAt) ? rec.pairedAt : Date.now();
-      const lastSeenAt = typeof rec.lastSeenAt === 'number' && Number.isFinite(rec.lastSeenAt) ? rec.lastSeenAt : pairedAt;
-      out.devices.push({ deviceId: rec.deviceId, deviceName: name, tokenHash: rec.tokenHash, pairedAt, lastSeenAt } satisfies RemoteDeviceRecord);
-    }
-    if (Array.isArray(r.devices) && r.devices.length > 8) {
-      log.warn('settings', 'remote devices trimmed to cap', { count: r.devices.length });
-    }
-  }
-  // 触控接管配置：salt/hash 成对校验（缺一即双双丢弃 = 口令失效需重设，fail closed）；
-  // ttlMin 钳位 5–480（远端可自定义上限 8 小时，防「近似永久放行」绕过口令语义）。
-  if (r.screencastInput && typeof r.screencastInput === 'object' && !Array.isArray(r.screencastInput)) {
-    const si = r.screencastInput as Record<string, unknown>;
-    out.screencastInput = { ttlMin: sanitizeScreencastPinTtlMin(si.ttlMin) };
-    if (si.enabled === false) out.screencastInput.enabled = false;
-    if (si.everyday === 'off' || si.everyday === 'pin') out.screencastInput.everyday = si.everyday;
-    if (si.computer === 'off' || si.computer === 'pin') out.screencastInput.computer = si.computer;
-    const saltOk = typeof si.pinSalt === 'string' && /^[0-9a-f]{32}$/.test(si.pinSalt);
-    const hashOk = typeof si.pinHash === 'string' && /^[0-9a-f]{64}$/.test(si.pinHash);
-    if (saltOk && hashOk) {
-      out.screencastInput.pinSalt = si.pinSalt as string;
-      out.screencastInput.pinHash = si.pinHash as string;
-    } else if (saltOk !== hashOk) {
-      log.warn('settings', 'screencast pin salt/hash pair incomplete, dropped');
-    }
-  }
-  return out;
-}
-
-
-/** 引擎顺序消毒：剔非法 id + 去重 + 把缺失引擎补到末尾（新版本
- *  加引擎后老配置自动补全，不会掉项）。 */
-function sanitizeEngineOrder(raw: unknown): EngineId[] {
-  const stored = Array.isArray(raw)
-    ? raw.filter((x): x is EngineId => ENGINE_IDS.includes(x as EngineId))
-    : [];
-  return [...new Set([...stored, ...ENGINE_IDS])];
-}
-
-/** 每引擎新会话默认消毒：只留合法引擎与非空字段，空对象不落盘。 */
-function sanitizeEngineDefaults(raw: unknown): Partial<Record<EngineId, EngineDefaults>> | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const src = raw as Record<string, unknown>;
-  const out: Partial<Record<EngineId, EngineDefaults>> = {};
-  for (const id of ENGINE_IDS) {
-    const e = src[id];
-    if (!e || typeof e !== 'object') continue;
-    const entry = e as Record<string, unknown>;
-    const d: EngineDefaults = {};
-    if (typeof entry.modelId === 'string' && entry.modelId.trim()) d.modelId = entry.modelId.trim();
-    if (typeof entry.effort === 'string' && entry.effort.trim()) d.effort = entry.effort.trim();
-    // systemPrompt 是多行文本：只按 trim 判断非空，但保留原值（首尾空白/换行
-    //  对用户输入有意义，trim 存储会让回流值≠输入值 → 受控输入被打断）。
-    if (typeof entry.systemPrompt === 'string' && entry.systemPrompt.trim()) d.systemPrompt = entry.systemPrompt;
-    // dsh agent preset：单行短串，trim 存储（与 modelId/effort 同口径）。
-    if (typeof entry.agentPreset === 'string' && entry.agentPreset.trim()) d.agentPreset = entry.agentPreset.trim().slice(0, 64);
-    // keep 检查须覆盖全部字段（漏 agentPreset 会让「只配 preset」的条目在重启后蒸发）。
-    if (d.modelId || d.effort || d.systemPrompt || d.agentPreset) out[id] = d;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
-/** 注册表（mcpServers/skills/subagentRoles）非法条目丢弃计数 —— settings.json
- *  可被手编，migrate()/set() 逐条校验丢弃后在此累计，供设置页 UI 计数提示。 */
-const registryDropped = { mcp: 0, skills: 0, subagentRoles: 0 };
-
-/** 注册表非法条目丢弃计数（启动 migrate + set 通道累计；IPC 经此取数）。 */
-export function registryDroppedCount(): { mcp: number; skills: number; subagentRoles: number } {
-  return { ...registryDropped };
-}
-
-
-/** 子代理角色表消毒：slug 格式 + 引擎内去重 + 非空字段 + 模型值域。 */
-function sanitizeSubagentRoles(raw: unknown): AppSettings['subagentRoles'] {
-  if (raw === undefined) return {};
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    registryDropped.subagentRoles += 1;
-    log.warn('settings', 'subagentRoles 字段非法（非对象），已回退为空角色表', {});
-    return {};
-  }
-  const src = raw as Record<string, unknown>;
-  const out: Partial<Record<EngineId, SubagentRole[]>> = {};
-  for (const id of ENGINE_IDS) {
-    const list = src[id];
-    if (list === undefined) continue;
-    if (!Array.isArray(list)) {
-      registryDropped.subagentRoles += 1;
-      log.warn('settings', 'subagentRoles 引擎角色表非法（非数组），已丢弃', { engine: id });
-      continue;
-    }
-    const seen = new Set<string>();
-    const roles: SubagentRole[] = [];
-    for (const item of list) {
-      if (!item || typeof item !== 'object') {
-        registryDropped.subagentRoles += 1;
-        continue;
-      }
-      const r = item as Record<string, unknown>;
-      const slug = typeof r.slug === 'string' ? r.slug.trim() : '';
-      const displayName = typeof r.displayName === 'string' ? r.displayName.trim() : '';
-      const description = typeof r.description === 'string' ? r.description.trim() : '';
-      const prompt = typeof r.prompt === 'string' ? r.prompt : '';
-      const model = typeof r.model === 'string' ? r.model.trim() : 'inherit';
-      const icon = typeof r.icon === 'string' && r.icon.trim() ? r.icon.slice(0, 16) : undefined;
-      const tools = Array.isArray(r.tools)
-        ? [...new Set(r.tools.filter((t): t is string => typeof t === 'string' && !!t.trim()).map((t) => t.trim()).slice(0, 64))]
-        : undefined;
-      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || seen.has(slug) || !displayName || !description || (id === 'claude' && !prompt.trim()) || !isValidSubagentModel(id, model)) {
-        registryDropped.subagentRoles += 1;
-        log.warn('settings', 'subagentRoles 存在非法角色，已丢弃', { engine: id, slug: slug || '(empty)' });
-        continue;
-      }
-      seen.add(slug);
-      roles.push({ slug, displayName, description, prompt, model, ...(icon ? { icon } : {}), ...(tools?.length ? { tools } : {}) });
-    }
-    if (roles.length) out[id] = roles;
-  }
-  return out;
-}
-
-
-/** kimi KAP 统一子代理模型（全局作用域）：'inherit' 或模型别名 + 可选 force。 */
-/** 引擎内置代理开关集：只收**台账登记过、且带 escapeEnv** 的 `<engine>:<AgentId>`
- *  （其余一律丢弃）。用户值只做选择 —— 环境变量名永远取自代码台账，防任意 env 注入。
- *  空/非法 → undefined = 不注入任何变量（回到引擎原生行为）。 */
-export function sanitizeBuiltinAgentSwitches(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const sep = item.indexOf(':');
-    if (sep <= 0) continue;
-    const engine = item.slice(0, sep);
-    const agent = engineBuiltinAgent(engine, item.slice(sep + 1));
-    if (!agent?.escapeEnv) continue;
-    const key = builtinAgentSwitchKey(engine, agent.id);
-    if (!out.includes(key)) out.push(key);
-  }
-  return out.length ? out : undefined;
-}
-
-/** 同名接管键集：只收**台账登记过 takeover** 的 `<engine>:<AgentId>`（其余丢弃）。
- *  与开关集同款纪律：用户值只做选择，注册形态（原生名/来源角色）永远取自代码台账。 */
-export function sanitizeBuiltinAgentTakeovers(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const sep = item.indexOf(':');
-    if (sep <= 0) continue;
-    const engine = item.slice(0, sep);
-    const agent = engineBuiltinAgent(engine, item.slice(sep + 1));
-    if (!agent?.takeover) continue;
-    const key = builtinAgentSwitchKey(engine, agent.id);
-    if (!out.includes(key)) out.push(key);
-  }
-  return out.length ? out : undefined;
-}
-
-export function sanitizeKimiSubagentModel(raw: unknown): AppSettings['kimiSubagentModel'] {
-  if (raw === undefined) return undefined;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const model = typeof r.model === 'string' ? r.model.trim() : '';
-  // 准入语法**单一真源**在 @shared/subagentCapabilities：kimi 的值是用户自定义**别名**
-  // （config.toml 的 `[models.<alias>]` 键，实测含空格/斜杠：`GLM 5.3`、`wb/deepseek-flash`），
-  // 与逐角色引擎的模型 id 语法是两套。这里曾手写第二份正则（只收 `[A-Za-z0-9._:-]`）——
-  // 手机端下拉原样铺出目录别名、这里判非法 → RPC 回 -32602 →「设置保存失败」（2026-10-04）。
-  if (!model || !isValidSubagentModel('kimi', model)) return undefined;
-  return { model, force: r.force === true };
-}
-
-/** mcpServers 注册表消毒：与 validateMcpEntry 逐条校验，非法丢弃 + warn。 */
-function sanitizeMcpServers(raw: unknown): AppSettings['mcpServers'] {
-  if (raw === undefined) return DEFAULTS.mcpServers;
-  if (!Array.isArray(raw)) {
-    registryDropped.mcp += 1;
-    log.warn('settings', 'mcpServers 字段非法（非数组），已回退为空注册表', {});
-    return DEFAULTS.mcpServers;
-  }
-  const { entries, dropped } = sanitizeMcpServerEntries(raw);
-  if (dropped > 0) {
-    registryDropped.mcp += dropped;
-    log.warn('settings', 'mcpServers 注册表存在非法条目，已丢弃', { dropped });
-  }
-  return entries;
-}
-
-/** skills 注册表消毒：同 MCP 一套（逐条校验，非法丢弃 + warn）。 */
-function sanitizeSkills(raw: unknown): AppSettings['skills'] {
-  if (raw === undefined) return DEFAULTS.skills;
-  if (!Array.isArray(raw)) {
-    registryDropped.skills += 1;
-    log.warn('settings', 'skills 字段非法（非数组），已回退为空注册表', {});
-    return DEFAULTS.skills;
-  }
-  const { entries, dropped } = sanitizeManagedSkillEntries(raw);
-  if (dropped > 0) {
-    registryDropped.skills += dropped;
-    log.warn('settings', 'skills 注册表存在非法条目，已丢弃', { dropped });
-  }
-  return entries;
-}
-
-/** 主窗口 bounds 消毒：宽高有限且不小于最小值；x/y 可选有限数。 */
-function sanitizeWindowBounds(raw: unknown): WindowBounds | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const b = raw as Record<string, unknown>;
-  if (typeof b.width !== 'number' || !Number.isFinite(b.width) || b.width < 400) return undefined;
-  if (typeof b.height !== 'number' || !Number.isFinite(b.height) || b.height < 300) return undefined;
-  const out: WindowBounds = { width: Math.round(b.width), height: Math.round(b.height) };
-  if (typeof b.x === 'number' && Number.isFinite(b.x)) out.x = Math.round(b.x);
-  if (typeof b.y === 'number' && Number.isFinite(b.y)) out.y = Math.round(b.y);
-  return out;
-}
-
-/** 界面缩放消毒：0.75–1.5 之外回退 undefined（100%）。 */
-function sanitizeZoomFactor(raw: unknown): number | undefined {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
-  return Math.max(0.75, Math.min(1.5, Math.round(raw * 100) / 100));
-}
-
-/** 萌宠窗位置消毒：需是有限数字对；非法回退 undefined（用默认右下角）。 */
-function sanitizePetPos(raw: unknown): { x: number; y: number } | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const p = raw as Record<string, unknown>;
-  return typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y)
-    ? { x: p.x, y: p.y }
-    : undefined;
-}
-
-/** 文档附件策略消毒：非法字段回退默认；模型覆盖逐条校验，非法丢弃。 */
-function sanitizeDocumentAttachments(raw: unknown): DocumentAttachmentSettings {
-  const d = DEFAULTS.documentAttachments;
-  if (!raw || typeof raw !== 'object') return { ...d, overrides: [] };
-  const s = raw as Record<string, unknown>;
-  const mode = (v: unknown): DocumentAttachmentSettings['kimiKap'] =>
-    v === 'native' || v === 'extract' || v === 'auto' ? v : d.kimiKap;
-  const overrides: DocumentAttachmentSettings['overrides'] = [];
-  if (Array.isArray(s.overrides)) {
-    for (const item of s.overrides) {
-      if (!item || typeof item !== 'object') continue;
-      const o = item as Record<string, unknown>;
-      if (!ENGINE_IDS.includes(o.engine as EngineId)) continue;
-      if (typeof o.modelPattern !== 'string' || !o.modelPattern.trim()) continue;
-      if (o.mode !== 'native' && o.mode !== 'extract') continue;
-      const entry: DocumentAttachmentSettings['overrides'][number] = {
-        engine: o.engine as EngineId,
-        modelPattern: o.modelPattern.trim(),
-        mode: o.mode,
-      };
-      if (Array.isArray(o.extensions)) {
-        const exts = (o.extensions as unknown[])
-          .filter((x): x is string => typeof x === 'string' && !!x.trim())
-          .map((x) => {
-            const v = x.trim().toLowerCase();
-            return v.startsWith('.') ? v : `.${v}`;
-          });
-        if (exts.length) entry.extensions = [...new Set(exts)];
-      }
-      overrides.push(entry);
-    }
-  }
-  return {
-    kimiKap: mode(s.kimiKap),
-    opencodePdf: mode(s.opencodePdf),
-    overrides,
-  };
-}
-
-const WEB_PERMISSIONS = ['geolocation', 'notifications', 'media', 'pointerLock', 'fullscreen', 'openExternal'] as const;
-
-/** 网页权限策略消毒：只保留已知权限和 allow/deny/ask 三态，其余回默认。 */
-function sanitizeWebPermissions(
-  raw: unknown,
-  fallback: WebBrowserSettings['permissions'],
-): WebBrowserSettings['permissions'] {
-  if (!raw || typeof raw !== 'object') return { ...fallback };
-  const out: WebBrowserSettings['permissions'] = { ...fallback };
-  const r = raw as Record<string, unknown>;
-  for (const key of WEB_PERMISSIONS) {
-    if (r[key] === 'allow' || r[key] === 'deny' || r[key] === 'ask') out[key] = r[key];
-  }
-  return out;
-}
-
-/** 内置浏览器设置组消毒：逐字段校验，非法回退默认（tabLimit/viewLruLimit 见 §11 高级组）。 */
-function sanitizeBrowserSettings(raw: unknown): WebBrowserSettings {
-  const d = DEFAULTS.browser;
-  if (!raw || typeof raw !== 'object') return { ...d };
-  const s = raw as Partial<WebBrowserSettings>;
-  const clampInt = (v: unknown, min: number, max: number, fallback: number): number =>
-    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fallback;
-  return {
-    urlOpenPreference:
-      s.urlOpenPreference === 'internal' || s.urlOpenPreference === 'ask' ? s.urlOpenPreference : d.urlOpenPreference,
-    partitionScope: s.partitionScope === 'session' ? 'session' : d.partitionScope,
-    ownershipRules: Array.isArray(s.ownershipRules)
-      ? s.ownershipRules
-          .filter((r): r is WebBrowserSettings['ownershipRules'][number] => !!r && typeof r.pattern === 'string' && !!r.pattern.trim() && (r.kind === 'local' || r.kind === 'env'))
-          .map((r) => ({ pattern: r.pattern.trim().toLowerCase(), kind: r.kind }))
-      : d.ownershipRules,
-    trustedCerts: Array.isArray(s.trustedCerts)
-      ? s.trustedCerts.filter(
-          (c): c is WebBrowserSettings['trustedCerts'][number] => !!c && typeof c.host === 'string' && !!c.host && typeof c.fingerprint === 'string' && !!c.fingerprint,
-        )
-      : d.trustedCerts,
-    tabLimit: clampInt(s.tabLimit, 1, 20, d.tabLimit),
-    viewLruLimit: clampInt(s.viewLruLimit, 1, 20, d.viewLruLimit),
-    viewportDefault:
-      s.viewportDefault === 'adaptive' || WEB_VIEWPORT_PRESETS.some((p) => p.id === s.viewportDefault)
-        ? (s.viewportDefault as WebBrowserSettings['viewportDefault'])
-        : d.viewportDefault,
-    devtoolsMode: s.devtoolsMode === 'bottom' || s.devtoolsMode === 'right' ? s.devtoolsMode : d.devtoolsMode,
-    annotateDefaultAction: s.annotateDefaultAction === 'collect' ? 'collect' : d.annotateDefaultAction,
-    envAnnotateConfirm: typeof s.envAnnotateConfirm === 'boolean' ? s.envAnnotateConfirm : d.envAnnotateConfirm,
-    passwordManager: typeof s.passwordManager === 'boolean' ? s.passwordManager : d.passwordManager,
-    pageNotifications: typeof s.pageNotifications === 'boolean' ? s.pageNotifications : d.pageNotifications,
-    permissions: sanitizeWebPermissions(s.permissions, d.permissions),
-    ntlmWhitelist: typeof s.ntlmWhitelist === 'string' ? s.ntlmWhitelist : d.ntlmWhitelist,
-    popupBounds:
-      s.popupBounds &&
-      typeof s.popupBounds === 'object' &&
-      Number.isFinite(s.popupBounds.x) &&
-      Number.isFinite(s.popupBounds.y) &&
-      Number.isFinite(s.popupBounds.width) &&
-      Number.isFinite(s.popupBounds.height) &&
-      s.popupBounds.width >= 200 &&
-      s.popupBounds.height >= 150
-        ? {
-            x: Math.round(s.popupBounds.x),
-            y: Math.round(s.popupBounds.y),
-            width: Math.round(s.popupBounds.width),
-            height: Math.round(s.popupBounds.height),
-          }
-        : null,
-  };
-}
-
-/** browser use 设置组消毒。兼容旧版扁平字段（browserUse: boolean /
- *  browserUseMode / browserUseWarmStart / browserNavWhitelist）迁移。 */
-function sanitizeBrowserUseSettings(
-  raw: unknown,
-  legacy: { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown },
-): BrowserUseSettings {
-  const d = DEFAULTS.browserUse;
-  if (typeof raw === 'boolean') {
-    const legacyMode = legacy.browserUseMode === 'everyday' ? 'everyday' : legacy.browserUseMode === 'builtin' ? 'builtin' : d.mode;
-    const legacyWarm = typeof legacy.browserUseWarmStart === 'boolean' ? legacy.browserUseWarmStart : d.warmStart;
-    const legacyNav = Array.isArray(legacy.browserNavWhitelist)
-      ? legacy.browserNavWhitelist.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
-      : d.navWhitelist;
-    return { ...d, enabled: raw, mode: legacyMode, warmStart: legacyWarm, navWhitelist: legacyNav };
-  }
-  const s = (raw && typeof raw === 'object' ? raw : {}) as Partial<BrowserUseSettings> & {
-    enabled?: unknown;
-    mode?: unknown;
-    warmStart?: unknown;
-    navWhitelist?: unknown;
-    devtoolsWhitelist?: unknown;
-    agentTabs?: unknown;
-    devtoolsReadPolicy?: unknown;
-  };
-  const legacyEnabled = typeof legacy.browserUse === 'boolean' ? legacy.browserUse : undefined;
-  const mode = s.mode === 'everyday' ? 'everyday' : s.mode === 'builtin' ? 'builtin' : s.mode === 'managed' ? 'managed'
-    : legacy.browserUseMode === 'everyday' ? 'everyday' : legacy.browserUseMode === 'builtin' ? 'builtin' : d.mode;
-  const warmStart = typeof s.warmStart === 'boolean' ? s.warmStart
-    : typeof legacy.browserUseWarmStart === 'boolean' ? legacy.browserUseWarmStart : d.warmStart;
-  const navRaw = Array.isArray(s.navWhitelist) ? s.navWhitelist : legacy.browserNavWhitelist;
-  const devtoolsRaw = Array.isArray(s.devtoolsWhitelist) ? s.devtoolsWhitelist : [];
-  return {
-    enabled: typeof s.enabled === 'boolean' ? s.enabled : legacyEnabled ?? d.enabled,
-    mode,
-    warmStart,
-    navWhitelist: Array.isArray(navRaw)
-      ? navRaw.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
-      : d.navWhitelist,
-    devtoolsWhitelist: devtoolsRaw
-      .filter((x): x is string => typeof x === 'string' && !!x.trim())
-      .map((x) => x.trim().toLowerCase()),
-    agentTabs: typeof s.agentTabs === 'boolean' ? s.agentTabs : d.agentTabs,
-    devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : d.devtoolsReadPolicy,
-  };
-}
-/**
- * 语音转文字（STT）设置消毒：字段级非法回退默认值。
- *
- * provider 允许 'tencent-asr' 与 'gemini-vertex' 两值（双 provider 可切换）；
- * 非法值回退默认 provider。Vertex 私钥只存桌面，消毒时保留原值不做任何下发。
- *
- * @param currentVertex 已存凭据。**写入路径必须传**：用户清空某个字段（典型：全选删除
- *   projectId 准备重输）时，patch 会带上「该字段为空、其余字段完整」的对象；不传 current
- *   则三字段不齐 → 返回 null → 整套凭据连同私钥被静默删除，用户重输也救不回来。
- *   加载期（migrate）不传，维持「不完整即丢弃」的消毒语义。
- */
-function sanitizeSTTSettings(
-  raw: unknown,
-  currentVertex?: STTSettings['vertex'],
-): STTSettings {
-  const d = defaultSTTSettings();
-  if (!raw || typeof raw !== 'object') return d;
-  const s = raw as Record<string, unknown>;
-
-  const provider: STTProviderType =
-    s.provider === 'tencent-asr' || s.provider === 'gemini-vertex' ? s.provider : d.provider;
-
-  const languageCodes = Array.isArray(s.languageCodes)
-    ? s.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
-    : d.languageCodes;
-  const customVocabulary = Array.isArray(s.customVocabulary)
-    ? s.customVocabulary
-        .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-        .map((c) => c.trim())
-        .slice(0, 1000) // 官方上限 1000 词
-    : d.customVocabulary;
-
-  let vertex: STTSettings['vertex'] = undefined;
-  if (s.vertex && typeof s.vertex === 'object') {
-    // 拆解与归一化的单一实现放在 @shared/stt（桌面渲染层与手机 RPC 共用同一口径）：
-    // 整段 SA JSON 优先、逐字段兜底、字面 \n 还原、三字段不齐则回落 current（保留原凭据）。
-    const resolved = resolveVertexCredentialsPatch(s.vertex as Record<string, unknown>, currentVertex);
-    if (resolved) vertex = resolved;
-  }
-
-  let tencentAsr: STTSettings['tencentAsr'] = undefined;
-  if (s.tencentAsr && typeof s.tencentAsr === 'object') {
-    const t = s.tencentAsr as Record<string, unknown>;
-    tencentAsr = {
-      secretId: typeof t.secretId === 'string' ? t.secretId.trim() : '',
-      secretKey: typeof t.secretKey === 'string' ? t.secretKey.trim() : '',
-      ...(typeof t.appId === 'string' && t.appId.trim() ? { appId: t.appId.trim() } : {}),
-      engineModelType: typeof t.engineModelType === 'string' && t.engineModelType.trim() ? t.engineModelType.trim() : '16k_zh',
-      voiceFormat: typeof t.voiceFormat === 'number' ? t.voiceFormat : 1,
-      filterDirty: typeof t.filterDirty === 'number' ? t.filterDirty : 0,
-      filterModal: typeof t.filterModal === 'number' ? t.filterModal : 0,
-      filterPunc: typeof t.filterPunc === 'number' ? t.filterPunc : 0,
-      convertNumMode: typeof t.convertNumMode === 'number' ? t.convertNumMode : 1,
-      ...(typeof t.hotwordId === 'string' && t.hotwordId.trim() ? { hotwordId: t.hotwordId.trim() } : {}),
-      ...(typeof t.customizationId === 'string' && t.customizationId.trim() ? { customizationId: t.customizationId.trim() } : {}),
-    };
-  }
-
-  return {
-    enabled: typeof s.enabled === 'boolean' ? s.enabled : d.enabled,
-    provider,
-    languageCodes,
-    customVocabulary,
-    ...(vertex ? { vertex } : {}),
-    ...(tencentAsr ? { tencentAsr } : {}),
-  };
-}
 
 
 const DEFAULTS: AppSettings = {
@@ -688,143 +194,6 @@ const DEFAULTS: AppSettings = {
   stt: defaultSTTSettings(),
 };
 
-/** 动效包消毒：只接受四个已知 profile，非法/缺失回退 standard。 */
-function sanitizeMotionPack(raw: unknown): MotionPack {
-  return raw === 'snappy' || raw === 'calm' || raw === 'off' || raw === 'standard' ? raw : DEFAULTS.motionPack ?? 'standard';
-}
-
-/** 0–720 分钟取整消毒；非数值返回 undefined，由调用侧决定回退。 */
-function timeoutMin(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(720, Math.round(v))) : undefined;
-}
-
-/** 错误自动重试设置消毒：字段级非法回退 DEFAULTS.errorRetry。 */
-function sanitizeErrorRetry(raw: unknown): AppSettings['errorRetry'] {
-  const d = DEFAULTS.errorRetry;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return d;
-  const r = raw as Record<string, unknown>;
-  const num = (v: unknown, min: number, max: number, fallback: number): number =>
-    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fallback;
-  return {
-    enabled: typeof r.enabled === 'boolean' ? r.enabled : d.enabled,
-    maxAttempts: num(r.maxAttempts, 1, 20, d.maxAttempts),
-    initialDelayMs: num(r.initialDelayMs, 1_000, 300_000, d.initialDelayMs),
-    maxDelayMs: num(r.maxDelayMs, 1_000, 3_600_000, d.maxDelayMs),
-    jitterRatio:
-      typeof r.jitterRatio === 'number' && Number.isFinite(r.jitterRatio)
-        ? Math.max(0, Math.min(0.5, r.jitterRatio))
-        : d.jitterRatio,
-  };
-}
-
-/** 影子 git 容量闸门消毒：字段级非法回退 DEFAULTS.shadowGit。 */
-function sanitizeShadowGitSettings(raw: unknown): ShadowGitSettings {
-  const d = DEFAULTS.shadowGit;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return d;
-  const r = raw as Record<string, unknown>;
-  const num = (v: unknown, fallback: number): number =>
-    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : fallback;
-  return {
-    maxFiles: num(r.maxFiles, d.maxFiles),
-    maxBytes: num(r.maxBytes, d.maxBytes),
-    minFreeBytes: num(r.minFreeBytes, d.minFreeBytes),
-    maxRepoBytes: num(r.maxRepoBytes, d.maxRepoBytes),
-    allowDriveRoot: typeof r.allowDriveRoot === 'boolean' ? r.allowDriveRoot : d.allowDriveRoot,
-  };
-}
-
-/** 日志保留天数消毒：1–365 取整，非法/越界回退默认 14。 */
-function retentionDays(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) ? Math.max(1, Math.min(365, Math.round(v))) : DEFAULTS.logRetentionDays;
-}
-
-/** 用量「按渠道自动合并」消毒：只认显式布尔（缺省 = 关闭）。
- *  IPC / 手机载荷是信任边界：非对象、非布尔一律回退关闭（与
- *  `claudeSkillProposals` 同口径）。v1 没有自定义规则字段，故无需逐条校验。 */
-function sanitizeUsageGrouping(raw: unknown): UsageGroupingSettings {
-  const enabled = !!raw && typeof raw === 'object' && (raw as { enabled?: unknown }).enabled === true;
-  return { enabled };
-}
-
-/** 排除费率 key 消毒：字符串 trim + 小写、去重、剔空。 */
-function sanitizePricingExcluded(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return [...new Set(
-    raw
-      .filter((x): x is string => typeof x === 'string')
-      .map((x) => x.trim().toLowerCase())
-      .filter((x) => !!x),
-  )];
-}
-
-/** 用户费率覆盖消毒：单档三值须为 ≥0 有限数，model 归一（trim + 小写）、
- *  currency 只接受 usd/cny（缺省 = usd，不落字段以兼容旧数据）、
- *  offpeak 可选同校验且须带至少一条合法窗口（UTC 0–24、start≠end，允许环绕）、
- *  workdaysOnly（非工作日全天谷价）布尔透传；
- *  ignoredSyncFp（忽略同步指纹）字符串透传；剔非法条目、同名去重（保留最后一条）。 */
-function sanitizeUserPricing(raw: unknown): PricingEntry[] {
-  if (!Array.isArray(raw)) return [];
-  const tier = (v: unknown): PricingTier | undefined => {
-    if (!v || typeof v !== 'object') return undefined;
-    const t = v as Record<string, unknown>;
-    return ['input', 'output', 'cacheRead'].every((k) => typeof t[k] === 'number' && Number.isFinite(t[k]) && (t[k] as number) >= 0)
-      ? { input: t.input as number, output: t.output as number, cacheRead: t.cacheRead as number }
-      : undefined;
-  };
-  const windows = (v: unknown): { start: number; end: number }[] | undefined => {
-    if (!Array.isArray(v) || v.length === 0) return undefined;
-    const out: { start: number; end: number }[] = [];
-    for (const w of v) {
-      if (!w || typeof w !== 'object') return undefined;
-      const { start, end } = w as Record<string, unknown>;
-      const ok = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 24;
-      if (!ok(start) || !ok(end) || start === end) return undefined;
-      out.push({ start, end });
-    }
-    return out;
-  };
-  const byKey = new Map<string, PricingEntry>();
-  for (const r of raw) {
-    if (!r || typeof r !== 'object') continue;
-    const e = r as Record<string, unknown>;
-    const model = typeof e.model === 'string' ? e.model.trim().toLowerCase() : '';
-    const base = tier(e);
-    if (!model || !base) continue;
-    const currency = (v: unknown): PricingCurrency | undefined => (v === 'usd' || v === 'cny' ? v : undefined);
-    const entry: PricingEntry = { model, ...base };
-    const cur = currency(e.currency);
-    if (cur === 'cny') entry.currency = cur;
-    // 按上下文长度分档：每档三值同 tier 校验；max 可选（缺省 = 无上限）。
-    if (Array.isArray(e.contextTiers) && e.contextTiers.length > 0) {
-      const parsed: PricingEntry['contextTiers'] = [];
-      for (const r of e.contextTiers) {
-        if (!r || typeof r !== 'object') continue;
-        const t = r as Record<string, unknown>;
-        const base2 = tier(t);
-        if (!base2) continue;
-        const max = typeof t.max === 'number' && Number.isFinite(t.max) && t.max >= 0 ? t.max : undefined;
-        parsed.push({ ...base2, ...(max !== undefined ? { max } : {}) });
-      }
-      if (parsed.length > 0) {
-        parsed.sort((a, b) => (a.max ?? Number.POSITIVE_INFINITY) - (b.max ?? Number.POSITIVE_INFINITY));
-        entry.contextTiers = parsed;
-      }
-    }
-    const op = tier(e.offpeak);
-    const ws = windows((e.offpeak as Record<string, unknown> | undefined)?.windows);
-    if (op && ws) {
-      entry.offpeak = { ...op, windows: ws };
-      const tz = (e.offpeak as Record<string, unknown> | undefined)?.timezone;
-      if (tz === 'utc' || tz === 'beijing') entry.offpeak.timezone = tz;
-      // 非工作日全天谷价：只有显式 true 才落字段（缺省 = 旧行为，兼容存量条目）。
-      if ((e.offpeak as Record<string, unknown> | undefined)?.workdaysOnly === true) entry.offpeak.workdaysOnly = true;
-    }
-    if (typeof e.ignoredSyncFp === 'string' && e.ignoredSyncFp) entry.ignoredSyncFp = e.ignoredSyncFp;
-    byKey.set(model, entry); // 同名后者覆盖前者
-  }
-  return [...byKey.values()];
-}
-
 /** Backfill fields added over time; silently drop the legacy provider
  *  store (legacy builds kept providers/keys in settings.json). */
 function migrate(stored: Record<string, unknown>): AppSettings {
@@ -950,7 +319,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
 
   return {
     themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : DEFAULTS.themeMode),
-    motionPack: sanitizeMotionPack(s.motionPack),
+    motionPack: sanitizeMotionPack(s.motionPack, DEFAULTS.motionPack ?? 'standard'),
     language: s.language ?? DEFAULTS.language,
     closeBehavior: s.closeBehavior === 'quit' ? 'quit' : 'tray',
     folderPickerMode: s.folderPickerMode === 'native' ? 'native' : 'builtin',
@@ -970,7 +339,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         ? Math.max(1, Math.min(20, Math.round(s.cronParallelConcurrency)))
         : DEFAULTS.cronParallelConcurrency,
     notifications: { ...DEFAULTS.notifications, ...(s.notifications ?? {}) },
-    errorRetry: sanitizeErrorRetry(s.errorRetry),
+    errorRetry: sanitizeErrorRetry(s.errorRetry, DEFAULTS.errorRetry),
     titleGen: { ...DEFAULTS.titleGen, ...(s.titleGen ?? {}) },
     workspaces: s.workspaces ?? [],
     opencodeHiddenModels: Array.isArray(s.opencodeHiddenModels)
@@ -979,8 +348,8 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     ompHiddenModels: Array.isArray(s.ompHiddenModels)
       ? s.ompHiddenModels.filter((x): x is string => typeof x === 'string')
       : [],
-    engineOrder: sanitizeEngineOrder(s.engineOrder),
-      subagentRoles: sanitizeSubagentRoles(s.subagentRoles),
+    engineOrder: sanitizeEngineOrder(s.engineOrder, ENGINE_IDS),
+      subagentRoles: sanitizeSubagentRoles(s.subagentRoles, ENGINE_IDS),
       // 引擎内置代理开关（进程级 env 注入集）：非法条目丢弃，空表 = 不注入。
       ...(sanitizeBuiltinAgentSwitches(s.builtinAgentSwitches)
         ? { builtinAgentSwitches: sanitizeBuiltinAgentSwitches(s.builtinAgentSwitches) }
@@ -1000,7 +369,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     engineWireRuntime:
       typeof s.engineWireRuntime === 'boolean' ? s.engineWireRuntime : DEFAULTS.engineWireRuntime,
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
-    browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }),
+    browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }, DEFAULTS.browserUse),
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
     computerUseMode: s.computerUseMode === 'background' ? 'background' : DEFAULTS.computerUseMode,
     // 四个档位都是合法用户值（both 不再等于默认值，必须显式放行，否则被消毒成默认档）。
@@ -1010,15 +379,15 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         : DEFAULTS.controlGlow,
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
     petPos: sanitizePetPos(s.petPos),
-    documentAttachments: sanitizeDocumentAttachments(s.documentAttachments),
-    browser: sanitizeBrowserSettings(s.browser),
+    documentAttachments: sanitizeDocumentAttachments(s.documentAttachments, ENGINE_IDS, DEFAULTS.documentAttachments),
+    browser: sanitizeBrowserSettings(s.browser, DEFAULTS.browser),
     fsGuard: sanitizeFsGuardRules(s.fsGuard),
-    shadowGit: sanitizeShadowGitSettings(s.shadowGit),
+    shadowGit: sanitizeShadowGitSettings(s.shadowGit, DEFAULTS.shadowGit),
     deviceMonitor: sanitizeDeviceThresholds(
       (s.deviceMonitor && typeof s.deviceMonitor === 'object' ? s.deviceMonitor : {}) as Record<string, unknown>,
     ),
-    mcpServers: sanitizeMcpServers(s.mcpServers),
-    skills: sanitizeSkills(s.skills),
+    mcpServers: sanitizeMcpServers(s.mcpServers, DEFAULTS.mcpServers),
+    skills: sanitizeSkills(s.skills, DEFAULTS.skills),
     userPricing: sanitizeUserPricing(s.userPricing),
     pricingExcluded: sanitizePricingExcluded(s.pricingExcluded),
     displayCurrency: s.displayCurrency === 'cny' ? 'cny' : 'usd',
@@ -1055,7 +424,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     agentStatus: typeof s.agentStatus === 'boolean' ? s.agentStatus : DEFAULTS.agentStatus,
     onboardingCompleted:
       typeof s.onboardingCompleted === 'boolean' ? s.onboardingCompleted : DEFAULTS.onboardingCompleted,
-    logRetentionDays: retentionDays(s.logRetentionDays),
+    logRetentionDays: retentionDays(s.logRetentionDays, DEFAULTS.logRetentionDays),
     codeCollapseThreshold:
       typeof s.codeCollapseThreshold === 'number' && Number.isFinite(s.codeCollapseThreshold)
         ? Math.max(0, Math.min(200, Math.round(s.codeCollapseThreshold)))
@@ -1078,7 +447,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     zoomFactor: sanitizeZoomFactor(s.zoomFactor),
     remote: sanitizeRemoteSettings(s.remote),
     openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,
-    engineDefaults: sanitizeEngineDefaults(s.engineDefaults),
+    engineDefaults: sanitizeEngineDefaults(s.engineDefaults, ENGINE_IDS),
     stt: s.stt ? sanitizeSTTSettings(s.stt) : DEFAULTS.stt,
       ...(sanitizeKimiSubagentModel(s.kimiSubagentModel) ? { kimiSubagentModel: sanitizeKimiSubagentModel(s.kimiSubagentModel) } : {}),
 
@@ -1298,8 +667,8 @@ export class SettingsStore {
     patch = normalizeLegacyEngineIdsInPatch(patch);
     // 注册表字段走与 migrate 同一套逐条校验（set 通道同样可能收到非法条目）。
     const clean: Partial<AppSettings> = { ...patch };
-    if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
-    if (patch.motionPack !== undefined) clean.motionPack = sanitizeMotionPack(patch.motionPack);
+    if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers, DEFAULTS.mcpServers);
+    if (patch.motionPack !== undefined) clean.motionPack = sanitizeMotionPack(patch.motionPack, DEFAULTS.motionPack ?? 'standard');
     if (patch.claudeSkillProposals !== undefined) {
       // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。
       clean.claudeSkillProposals = typeof patch.claudeSkillProposals === 'boolean' ? patch.claudeSkillProposals : false;
@@ -1309,13 +678,14 @@ export class SettingsStore {
       clean.engineWireRuntime =
         typeof patch.engineWireRuntime === 'boolean' ? patch.engineWireRuntime : false;
     }
-    if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
+    if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills, DEFAULTS.skills);
       if (patch.subagentRoles !== undefined) {
         // 逐引擎合并（先合并再 sanitize：sanitize 会丢空数组键，之后就分不清
         // 「清空该引擎」与「未提供」）—— 跨端只提交自己改的引擎，整字段覆盖会
         // 洗掉其它引擎的角色表（同 engineDefaults 的教训）。
         clean.subagentRoles = sanitizeSubagentRoles(
           mergeSubagentRolesPatch(this.get().subagentRoles, patch.subagentRoles),
+          ENGINE_IDS,
         );
       }
       if (patch.kimiSubagentModel !== undefined) clean.kimiSubagentModel = sanitizeKimiSubagentModel(patch.kimiSubagentModel);
@@ -1332,13 +702,13 @@ export class SettingsStore {
     if (patch.displayCurrency !== undefined) clean.displayCurrency = patch.displayCurrency === 'cny' ? 'cny' : 'usd';
     if (patch.cnyRate !== undefined && Number.isFinite(patch.cnyRate) && patch.cnyRate > 0) clean.cnyRate = patch.cnyRate;
     if (patch.usageGrouping !== undefined) clean.usageGrouping = sanitizeUsageGrouping(patch.usageGrouping);
-    if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments);
-    if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);
-    if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});
+    if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments, ENGINE_IDS, DEFAULTS.documentAttachments);
+    if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser, DEFAULTS.browser);
+    if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {}, DEFAULTS.browserUse);
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
-    if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
+    if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry }, DEFAULTS.errorRetry);
     if (patch.antigravityWarmup !== undefined) clean.antigravityWarmup = mergeAntigravityWarmupPatch(this.get().antigravityWarmup, patch.antigravityWarmup);
-    if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit });
+    if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit }, DEFAULTS.shadowGit);
     if (patch.xagent !== undefined) clean.xagent = sanitizeXAgentSettings({ ...this.get().xagent, ...patch.xagent });
     // 硬件告警阈值：与 migrate 共用同一消毒（set 通道同样可能收到越界/非法值）；
     // 非法输入保留用户原值（传 current 作 fallback），不静默重置为默认。
