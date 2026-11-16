@@ -1,9 +1,0 @@
-{
-  "timestamp": "2026-10-29T15:57:10.030Z",
-  "full_package_size": "TBD (run after next phase)",
-  "expected_desktop_only_size": "TBD (<60% of full package)",
-  "core_files_count": "344",
-  "shared_types_count": "4109",
-  "protocol_lines_in_mobile": "2209",
-  "protocol_lines_in_shared": "1832"
-}

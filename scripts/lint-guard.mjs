@@ -30,13 +30,7 @@ const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const BASELINE_FILE = path.join(ROOT, 'scripts', 'oxlint-baseline.json');
 const OXLINT_BIN = path.join(ROOT, 'node_modules', 'oxlint', 'bin', 'oxlint');
 
-/** 扫描面：产品代码 + 测试 + 脚本。构建产物由 .oxlintrc.json 的 ignorePatterns 排除。
- *
- * 例外（写在 .oxlintrc.json 的 ignorePatterns 里，只有文件名、无注释可写）：
- * `scripts/phase-x-removal.cjs` / `scripts/phase-x-summary.cjs` 是 Phase X 归档的
- * 一次性 markdown 生成脚本（c80975b2 原样提交）：模板字符串里内嵌了**未转义**的
- * ``` 代码围栏，从诞生起就不是合法 JS（真正的产出物已是同名 .md）。它们不是可维护
- * 代码，修 JS 语法只会改写归档正文，故不纳入 lint 面；要归档就整份删除。 */
+/** 扫描面：产品代码 + 测试 + 脚本。构建产物由 .oxlintrc.json 的 ignorePatterns 排除。 */
 const TARGETS = ['src', 'mobile/src', 'test', 'scripts'];
 
 // ------------------------------------------------------------------ oxlint
