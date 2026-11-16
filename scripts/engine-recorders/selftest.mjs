@@ -61,6 +61,7 @@ export async function runSelftest(options = {}) {
   const {
     SCENARIO_DEFINITIONS,
     SCENARIO_NAMES,
+    defaultScenarioPrompt,
     parseArgs,
     usage,
     runWithRetry,
@@ -757,8 +758,13 @@ export async function runSelftest(options = {}) {
     await check('scenario 参数：七场景、默认 prompt、--prompt 覆盖/文件、互斥 home 开关', async () => {
       for (const scenario of SCENARIO_NAMES) {
         const parsed = parseArgs(['--engine', 'omp', '--scenario', scenario]);
-        assert(parsed.prompt === SCENARIO_DEFINITIONS[scenario].prompt, `${scenario} 默认 prompt 不符`);
+        assert(parsed.prompt === defaultScenarioPrompt(scenario, 'omp'), `${scenario} 默认 prompt 不符`);
       }
+      assert(
+        parseArgs(['--engine', 'omp', '--scenario', 'compact']).prompt ===
+          SCENARIO_DEFINITIONS.compact.promptByEngine.omp,
+        'omp compact 应使用长上下文 prompt',
+      );
       assert(
         parseArgs(['--engine', 'dsh', '--scenario', 'approval']).prompt ===
           SCENARIO_DEFINITIONS.approval.promptByEngine.dsh,

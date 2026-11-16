@@ -43,6 +43,7 @@ import {
   createIsolationPlan,
   createRecordingOmpTransport,
   createScenarioObserver,
+  defaultScenarioPrompt,
   engineDefaults,
   installFetchTap,
   installWsTap,
@@ -670,7 +671,7 @@ describe('CLI 参数与 selftest', () => {
     expect(engineDefaults('omp').protocolGen).toBe('omp.rpc.v2');
     for (const scenario of Object.keys(SCENARIO_DEFINITIONS) as Array<keyof typeof SCENARIO_DEFINITIONS>) {
       const parsed = parseArgs(['--engine', 'omp', '--scenario', scenario]);
-      expect(parsed.prompt).toBe(SCENARIO_DEFINITIONS[scenario].prompt);
+      expect(parsed.prompt).toBe(defaultScenarioPrompt(scenario, 'omp'));
     }
     expect(parseArgs(['--engine', 'kimi', '--scenario', 'basic-turn']).output).toContain(
       join('test', 'snapshots', 'kimi', 'basic-turn'),

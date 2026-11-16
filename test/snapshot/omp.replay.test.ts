@@ -1147,7 +1147,7 @@ describe('omp 真实录制回放', () => {
     else if (mode !== 'eval') expect(actual, 'shell-error 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(SHELL_ERROR_REF)));
   });
 
-  it('shell：两次真实 bash 审批回放出 execute 卡，逐项审批回执原样回传', async () => {
+  it('shell：真实 bash 审批回放出 execute 卡，逐项审批回执原样回传', async () => {
     const mode = snapshotMode();
     assertRecordAllowed(mode);
     const env = makeEnv();
@@ -1159,9 +1159,11 @@ describe('omp 真实录制回放', () => {
     const promptPromise = harness.driver.prompt('replay shell prompt');
     void promptPromise.catch(() => undefined);
 
-    // 录制里是两次独立 bash 执行、各一次 select 审批（18.18.6 的 shell 会先探测再执行）。
+    // 按录制实际审批次数推进闸门（18.18.6 会先探测再执行=2次，18.20.3 直接执行=1次）。
+    const expectedApprovals = plan.interactions?.length ?? 0;
+    expect(expectedApprovals).toBeGreaterThanOrEqual(1);
     const answered: string[] = [];
-    for (let index = 0; index < 2; index += 1) {
+    for (let index = 0; index < expectedApprovals; index += 1) {
       const approval = await waitForPermissionAt(harness, index);
       expect(approval.isQuestion).toBe(false);
       expect(approval.options.map((option) => option.optionId)).toEqual([
@@ -1174,7 +1176,7 @@ describe('omp 真实录制回放', () => {
     }
     await promptPromise;
 
-    expect(eventsOf(harness.driver.events, 'permission.request')).toHaveLength(2);
+    expect(eventsOf(harness.driver.events, 'permission.request')).toHaveLength(expectedApprovals);
     for (const requestId of answered) {
       expect(
         fake.outbound.find(
@@ -1257,7 +1259,13 @@ describe('omp 真实录制回放', () => {
     expect(taskCard!.status).toBe('completed');
     expect(taskCard!.content?.subagent?.model).toBeTruthy();
     expect(taskCard!.content?.subagent?.modelSource).toBe('engine');
-    expect(taskCard!.content?.subagent?.agentType).toBe('task');
+    const lifecycleAgent = fake.inbound
+      .map((frame) =>
+        frame.type === 'subagent_lifecycle' && isRecord(frame.payload) ? frame.payload.agent : undefined,
+      )
+      .find((agent): agent is string => typeof agent === 'string' && agent.length > 0);
+    expect(lifecycleAgent).toBeTruthy();
+    expect(taskCard!.content?.subagent?.agentType).toBe(lifecycleAgent);
     expect(taskCard!.content?.subagent?.stats?.totalTokens).toBeGreaterThan(0);
     const subagentIds = fake.inbound
       .filter((frame) => frame.type === 'subagent_progress')

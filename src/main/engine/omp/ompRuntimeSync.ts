@@ -8,6 +8,8 @@
  *  - `compact` / `setGoal` / `controlGoal` / `onTodoReminder` / `onCommandOutput` / `onNotice` / `onRpcFrameError`。
  */
 
+import { readFileSync } from 'node:fs';
+
 import type { GoalControlAction, GoalInfo, PlanEntry, SlashCommandInfo } from '@shared/types';
 import { classifyOmpCompactRejection } from '@shared/compaction';
 
@@ -28,9 +30,59 @@ import {
   mapOmpTodoPhases,
   mapOmpTodos,
   num,
+  resumeSessionFileExists,
   splitModelRef,
   str,
 } from './ompWire';
+
+/** 从 omp 会话 JSONL 尾部回溯最近一条有效的默认模型引用（供恢复路径保真，不瞎覆盖）。 */
+function readSavedResumeModel(resumePath: string): string | undefined {
+  if (!resumeSessionFileExists(resumePath)) return undefined;
+  try {
+    const raw = readFileSync(resumePath, 'utf8');
+    let saved: string | undefined;
+    let hasExplicitDefault = false;
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let entry: unknown;
+      try {
+        entry = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isRecord(entry)) continue;
+      if (entry.type === 'model_change') {
+        if (entry.resolvedModelIsFallback === true) continue;
+        const role = str(entry.role) ?? 'default';
+        if (role !== 'default') continue;
+        const explicit = str(entry.model);
+        if (explicit) {
+          saved = explicit;
+          hasExplicitDefault = true;
+        } else {
+          const provider = str(entry.provider);
+          const modelId = str(entry.modelId);
+          if (provider && modelId) {
+            saved = `${provider}/${modelId}`;
+            hasExplicitDefault = true;
+          }
+        }
+      } else if (!hasExplicitDefault && entry.type === 'message' && isRecord(entry.message)) {
+        const msg = entry.message;
+        if (msg.role !== 'assistant') continue;
+        const provider = str(msg.provider);
+        const model = str(msg.model);
+        if (provider && model && model !== '<synthetic>') {
+          saved = `${provider}/${model}`;
+        }
+      }
+    }
+    return saved;
+  } catch {
+    return undefined;
+  }
+}
 
 /** 启动前校验模型是否在最新的目录里；缺席则自动回退首项（断网/报错按原样透传）。 */
 export async function validateModelBeforeSpawn(
@@ -126,7 +178,15 @@ export class OmpRuntimeSync {
     if (!resume || this.host.getInitialModelId() || this.overrideModelId) return;
     try {
       const catalog = await fetchOmpCatalogCached(true);
-      const first = catalog?.models?.[0]?.slug;
+      const models = catalog?.models ?? [];
+      const saved = readSavedResumeModel(resume);
+      if (saved && saved !== 'unknown/unknown' && models.some((m) => m.slug === saved)) {
+        this.overrideModelId = saved;
+        this.currentModelId = saved;
+        log.info('engine.omp', 'resume model restored from session', { model: saved, resume });
+        return;
+      }
+      const first = models[0]?.slug;
       if (!first) {
         ompAudit('rejected-method', 'resume-model-fallback', 'catalog empty/unavailable');
         return;

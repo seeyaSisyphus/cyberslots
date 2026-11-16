@@ -156,6 +156,16 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
   }),
   compact: Object.freeze({
     prompt: 'Reply with exactly WIRE_COMPACT_A and do not call any tools.',
+    promptByEngine: Object.freeze({
+      omp:
+        'Reply with exactly WIRE_COMPACT_A and do not call any tools.\n\n' +
+        'Context history filler (exceeds keepRecentTokens=20000 for deterministic compaction):\n' +
+        Array.from(
+          { length: 2800 },
+          (_, index) =>
+            `Entry ${index + 1}: Routine diagnostic note confirming workspace state and preserving context until manual compaction runs.`,
+        ).join('\n'),
+    }),
   }),
   resume: Object.freeze({
     prompt: 'Remember the number 42 for later. Reply with exactly WIRE_RESUME_A and finish. Do not call any tools.',
