@@ -126,12 +126,16 @@
       transition: transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
     }
 
-    #stage.hover:not(.dragging) #lever {
-      transform: rotate(7deg);
+    #stage.lever-pull #lever {
+      animation: lever-pull 0.76s cubic-bezier(0.32, 0.72, 0, 1) 1;
     }
 
-    #stage.lever-pull #lever {
-      animation: lever-pull 0.68s cubic-bezier(0.32, 0.72, 0, 1) 1;
+    #stage.hover-pull #face-svg {
+      animation: face-jackpot-gleam 0.76s ease-out 1;
+    }
+
+    #stage.hover-pull #beacon-led {
+      opacity: 1;
     }
 
     /* 顶部皇冠指示灯微光晕（精准叠在香槟金顶灯上方） */
@@ -235,10 +239,11 @@
     .run-star {
       transform-box: fill-box;
       transform-origin: center;
+      animation: star-pulse 1.2s ease-in-out infinite;
     }
-    .run-star-a { animation: star-pulse 1.8s ease-in-out 0s infinite; }
-    .run-star-b { animation: star-pulse 1.8s ease-in-out -0.6s infinite; }
-    .run-star-c { animation: star-pulse 1.8s ease-in-out -1.2s infinite; }
+    .run-star-a { animation-delay: 0s; }
+    .run-star-b { animation-delay: -0.8s; }
+    .run-star-c { animation-delay: -0.4s; }
 
     .think-dot {
       transform-box: fill-box;
@@ -280,6 +285,10 @@
     /* 心境本体动态（保留并强化所有既有契约约束） */
     #stage.hover:not(.dragging):not(.mood-error) #body {
       transform: translateY(-2px) scale(1.03);
+    }
+
+    #stage.hover-pull:not(.dragging):not(.mood-error):not(.error-alarm) #body {
+      animation: pet-hover-slot 0.76s cubic-bezier(0.32, 0.72, 0, 1) 1;
     }
 
     #stage.mood-running #body {
@@ -386,9 +395,23 @@
 
     @keyframes lever-pull {
       0% { transform: rotate(0deg); }
-      38% { transform: rotate(27deg); }
-      72% { transform: rotate(-4deg); }
+      28% { transform: rotate(30deg); }
+      54% { transform: rotate(-7deg); }
+      76% { transform: rotate(4deg); }
       100% { transform: rotate(0deg); }
+    }
+
+    @keyframes pet-hover-slot {
+      0% { transform: translateY(0) scale(1); }
+      28% { transform: translateY(1.8px) scale(1.025, 0.965) rotate(1.6deg); }
+      52% { transform: translateY(-4px) scale(0.99, 1.035) rotate(-1deg); }
+      78% { transform: translateY(-1.5px) scale(1.02, 1.01); }
+      100% { transform: translateY(-2px) scale(1.03); }
+    }
+
+    @keyframes face-jackpot-gleam {
+      0%, 100% { filter: drop-shadow(0 0 2px rgba(236, 194, 108, 0.35)); }
+      38% { filter: drop-shadow(0 0 5px rgba(255, 224, 130, 0.88)) brightness(1.22); }
     }
 
     @keyframes beacon-pulse {
@@ -412,8 +435,14 @@
     }
 
     @keyframes star-pulse {
-      0%, 100% { opacity: 0.55; transform: scale(0.84); }
-      45% { opacity: 1; transform: scale(1.16); }
+      0%, 70%, 100% {
+        opacity: 0.16;
+        transform: scale(0.58) rotate(0deg);
+      }
+      35% {
+        opacity: 1;
+        transform: scale(1.12) rotate(45deg);
+      }
     }
 
     @keyframes analyze-dot {
@@ -468,16 +497,16 @@
               <path d="M51 54 Q63 62 75 54" stroke="#f1ca78" stroke-width="3.6" stroke-linecap="round" fill="none" opacity="0.88" />
             </g>
 
-            <!-- running: BrandSpinner 三星错峰脉冲 -->
+            <!-- running: BrandSpinner 三星错峰交替点亮（凹弧四瓣 + 45° 旋转脉冲） -->
             <g class="face-group face-running">
-              <g class="run-star run-star-a">
-                <path d="M31 24 L35.5 34.5 L46 39 L35.5 43.5 L31 54 L26.5 43.5 L16 39 L26.5 34.5 Z" fill="#f8d47c" />
+              <g transform="translate(30 39)">
+                <path class="run-star run-star-a" d="M 0 -17.5 C 1.838 -5.95 5.95 -1.838 17.5 0 C 5.95 1.838 1.838 5.95 0 17.5 C -1.838 5.95 -5.95 1.838 -17.5 0 C -5.95 -1.838 -1.838 -5.95 0 -17.5 Z" fill="#f8d47c" />
               </g>
-              <g class="run-star run-star-b">
-                <path d="M63 20 L68.5 33.5 L82 39 L68.5 44.5 L63 58 L57.5 44.5 L44 39 L57.5 33.5 Z" fill="#ffe4a0" />
+              <g transform="translate(63 39)">
+                <path class="run-star run-star-b" d="M 0 -18.5 C 1.943 -6.29 6.29 -1.943 18.5 0 C 6.29 1.943 1.943 6.29 0 18.5 C -1.943 6.29 -6.29 1.943 -18.5 0 C -6.29 -1.943 -1.943 -6.29 0 -18.5 Z" fill="#ffe6a8" />
               </g>
-              <g class="run-star run-star-c">
-                <path d="M95 24 L99.5 34.5 L110 39 L99.5 43.5 L95 54 L90.5 43.5 L80 39 L90.5 34.5 Z" fill="#f8d47c" />
+              <g transform="translate(96 39)">
+                <path class="run-star run-star-c" d="M 0 -17.5 C 1.838 -5.95 5.95 -1.838 17.5 0 C 5.95 1.838 1.838 5.95 0 17.5 C -1.838 5.95 -5.95 1.838 -17.5 0 C -5.95 -1.838 -1.838 -5.95 0 -17.5 Z" fill="#f8d47c" />
               </g>
             </g>
 
@@ -534,6 +563,9 @@
       var currentMood = 'idle';
       var alarmTimer = null;
       var leverTimer = null;
+      var hoverPullTimer = null;
+      var hoverSparkTimer = null;
+      var lastHoverPullAt = 0;
       var ERROR_ALARM_MS = 900;
 
       var ALL_MOODS = ['idle', 'running', 'analyzing', 'awaiting', 'completed', 'error', 'dragging'];
@@ -546,16 +578,16 @@
         leverTimer = setTimeout(function () {
           stage.classList.remove('lever-pull');
           leverTimer = null;
-        }, 720);
+        }, 780);
       }
 
-      function spawnSparkleBurst() {
+      function spawnSparkleBurst(lightweight) {
         if (!particles) return;
         particles.innerHTML = '';
-        var angles = [-135, -105, -75, -45, -15, 195, 165, 25];
+        var angles = lightweight ? [-120, -90, -60, -30] : [-135, -105, -75, -45, -15, 195, 165, 25];
         for (var i = 0; i < angles.length; i++) {
           var rad = (angles[i] * Math.PI) / 180;
-          var dist = 16 + (i % 3) * 7;
+          var dist = (lightweight ? 11 : 16) + (i % 3) * (lightweight ? 4 : 7);
           var el = document.createElement('span');
           el.className = 'spark';
           el.style.setProperty('--tx', (Math.cos(rad) * dist).toFixed(1) + 'px');
@@ -566,6 +598,33 @@
         setTimeout(function () {
           if (particles) particles.innerHTML = '';
         }, 850);
+      }
+
+      function triggerHoverSlot() {
+        if (isDown || stage.classList.contains('dragging')) return;
+        var now = Date.now();
+        if (now - lastHoverPullAt < 950) return;
+        lastHoverPullAt = now;
+
+        triggerLeverPull();
+        stage.classList.remove('hover-pull');
+        void stage.offsetWidth;
+        stage.classList.add('hover-pull');
+
+        if (hoverPullTimer) clearTimeout(hoverPullTimer);
+        hoverPullTimer = setTimeout(function () {
+          stage.classList.remove('hover-pull');
+          hoverPullTimer = null;
+        }, 780);
+
+        // 拉杆回弹到位瞬间从投币口弹出轻量金星，增强拉霸机械互动反馈
+        if (hoverSparkTimer) clearTimeout(hoverSparkTimer);
+        hoverSparkTimer = setTimeout(function () {
+          hoverSparkTimer = null;
+          if (stage.classList.contains('hover') && currentMood !== 'error') {
+            spawnSparkleBurst(true);
+          }
+        }, 240);
       }
 
       function setMood(mood) {
@@ -641,11 +700,17 @@
 
       stage.addEventListener('mouseenter', function () {
         stage.classList.add('hover');
+        triggerHoverSlot();
         window.petAPI && window.petAPI.hover && window.petAPI.hover(true);
       });
 
       stage.addEventListener('mouseleave', function () {
         stage.classList.remove('hover');
+        stage.classList.remove('hover-pull');
+        if (hoverSparkTimer) {
+          clearTimeout(hoverSparkTimer);
+          hoverSparkTimer = null;
+        }
         window.petAPI && window.petAPI.hover && window.petAPI.hover(false);
       });
 
@@ -666,6 +731,7 @@
         var dyTotal = e.screenY - downY;
         if (!moved && (Math.abs(dxTotal) > 3 || Math.abs(dyTotal) > 3)) {
           moved = true;
+          stage.classList.remove('hover-pull');
           stage.classList.add('dragging');
           targetLift = -3;
           ensureInertiaLoop();
