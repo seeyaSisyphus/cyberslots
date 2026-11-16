@@ -199,6 +199,36 @@
 - 当前共享工作树里 `antigravityFailure.ts` 缺 `pollAntigravityFailureLog`（他人在途，非本次改动），上述两例在隔离副本中验证；按契约 417 **未跑全量**。**待用户实测**：agy 会话派发子代理，等子代理回报后父代理长时间合成，汇总回复应自动接续并正常收尾，不再出现「回来了但没接续」。
 - **行为口诀**：**「接续保鲜看引擎落盘时延，不照搬他引擎 30 秒」**。
 
+## 16. 发问前的会话恢复不得把历史重放灌进新回合（2026-11-16）
+
+### 16.1 背景与现场取证
+
+用户发「现在能对标chrome devtools了吗」后发现自己的提问气泡**上方**先冒出一整段历史回复，追问「你看位置却跑到了上面」。
+
+取证（会话消息库 + agy ACP 日志）：
+
+- 该轮（turn 25）开头 292 条消息（15 段正文 + 74 段思考 + 203 个工具卡）逐字复刻 turn 12–24 的历史，全部挂在**新 `turnId`** 下；截图顶部的提问胶囊（`QuestionPin`）说明真实提问气泡已被顶出视口 —— 渲染顺序无误，是数据被灌脏。
+- ACP 日志时间线：`21:15:39.500 session/load` → `21:15:39.895` 回 RPC 结果 → `21:15:39.907 session/prompt`（新回合已起跑）→ `21:15:50.594 Stream goroutine exited`。即 `session/load` 的历史重放流**晚于 RPC 结果约 11 秒**才收尾。
+- 旧实现的抑制窗只有固定 50ms，且 `prompt()` 起跑前直接 `cancelReplaySettlements()` 把抑制计数清零 → 迟到重放帧全部被当作新回合内容落库。turn 18 同形（漏进 5 段 turn 13–17 旧正文），可复现。
+
+判据：属**功能设计遗漏 + 恢复路径设计不一致**——① 设计只按「RPC 返回即回放结束」规划抑制窗，未建模 agy 的「先回包、后台继续推流」；② 引擎已声明支持不回放历史的 `session/resume`，但游标同步仍写死 `session/load`；③ 转录旁路（`antigravityTranscriptWatch`）会消费 ACP 未见的步，却没把「已消费未同步」纳入 `needsTranscriptCursorSync`。
+
+### 16.2 改法
+
+- **① 无回放恢复优先（`antigravityAcp.ts`）** —— 新增 `resumeOrLoadAntigravitySession`：`preferNativeResume` 且连接支持 `resumeSession` 时先发 `session/resume`，仅在 `shouldFallback`（auth / restricted 之外的 `unavailable`）时回退 `session/load`；结果带 `expectReplay` 标记交给抑制层。`AntigravityAdapter.resumeOrLoadExistingSession()` 统一封装，发问前游标同步、权限重签 `respawnForPermissions`、`setModel` 的 systemPrompt 重载三处均改走它，不再各自硬调 `loadSession`。
+- **② 重放静默收敛后才派发（`antigravityTurnSuppression.ts`）** —— 废除固定 50ms 盲窗，改两段式：`endReplay({ expectReplay: false })` 且未见到内容帧 → **同步结算**（`session/resume` 零额外延迟）；有重放（或 load 回退）→ `initialQuietMs = 50` 起手，此后每来一帧非元信息 `session/update` 由 `noteReplayActivity()` 把结算窗顺延到 `activeQuietMs = 1200`，硬上限 `maxSettleMs = 25_000`（`AntigravityAdapterOptions.replayQuietMs` 可注入，测试用）。`waitForReplaySettled()` 供派发前等待，`cancelGeneration` 在 `suppressPostCancel()` / dispose 时递增并唤醒等待者。
+- **③ 抑制期不再放行既有工具卡** —— 旧 `shouldSuppressUpdate` 先判 `existingToolUpdate` 直接放行，重放里的历史工具卡因此能穿透抑制原位刷新；现改为 `replay > 0` 时**除元信息帧外一律抑制并续窗**，`existingToolUpdate` 只在无重放时放行。
+- **④ `prompt()` 不再强清抑制（`AntigravityAdapter.prompt`）** —— 起跑前若 `suppression.replay > 0` 先 `await waitForReplaySettled()`；等待期间 `cancel()` / `dispose()` 使 `cancelGeneration` 变化则放弃本次派发并释放 prepare 持有。`cancel()` 对自起接续回合额外置 `needsTranscriptCursorSync = true`。
+- **⑤ 转录旁路游标补齐（`antigravityTranscriptWatch.ts`）** —— watcher 新增 `consumedUnseenSteps`：`consumeStep()` 置位，`markPromptTurnStart()` 与显式 `clearConsumedUnseenSteps()` 归零。`preemptSelfResumed()`（`preparePrompt()` 与 `prompt()` 共用）在抢占自起接续回合、或 `hasConsumedUnseenSteps()` 为真时置 `needsTranscriptCursorSync`，保证下一轮先对齐 ACP 侧游标。
+
+### 16.3 验证
+
+- 新增 `src/main/engine/antigravity/antigravityTurnSuppression.test.ts` 6 例：`initialQuietMs` 起手、`activeQuietMs` 逐帧续窗且元信息帧不续窗、`maxSettleMs` 上限、`existingToolUpdate` 在重放期被拦而重放结束后按 post-cancel/idle 放行、`suppressPostCancel()` 立即唤醒等待者、`expectReplay:false` 零内容帧同步结算。
+- `AntigravityAdapter.continuation.test.ts` 钉住「回放帧在 RPC 返回后持续超过 100ms（含既有 `toolCallId`）时，新 prompt 必须等静默后再起跑且零污染」；`AntigravityAdapter.test.ts` 钉住「不支持 `session/resume` 时回退 `session/load` 仍携带 systemPrompt，并等异步重放安静后才跑后续 prompt」。
+- 定向 `npx vitest run src/main/engine/antigravity/ src/main/engine/SessionManager.antigravity.test.ts src/main/engine/SessionManager.messageStore.test.ts test/snapshot/antigravity.replay.test.ts test/conformance/capability.anchors.test.ts test/snapshot/productionComposition.smoke.test.ts` **39 文件 / 561 例全绿**；`npm run typecheck` 四配置 + 静态守卫链 0 错误；`oxlint` 改动文件 0 warning / 0 error。按契约 417 **未跑全量**。
+- **待用户实测**：在含后台命令 / 子代理尾随接续的 agy 会话里（接续结束后或接续中途）直接发新提问，新气泡应紧贴上一轮末尾，不再出现历史段落被塞进本轮；对应 ACP 日志应看到 `session/resume` 而非全量历史重放流。
+- **行为口诀**：**「能 resume 就不 load，回放没静不派发；旁路看过就补游标」**。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发」**

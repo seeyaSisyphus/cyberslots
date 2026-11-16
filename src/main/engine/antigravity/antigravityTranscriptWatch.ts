@@ -492,6 +492,7 @@ export class AntigravityTranscriptWatcher {
   private lastTurnEndTaskState: TurnEndTaskState = { startedTaskIds: [], completions: [] };
   private timer: NodeJS.Timeout | undefined;
   private projectingTurn = false;
+  private consumedUnseenSteps = false;
   private openedTools = new Map<number, string>();
   private usageTotal: UsageBreakdown = { ...ZERO_BREAKDOWN };
   private plannerCalls = 0;
@@ -513,10 +514,20 @@ export class AntigravityTranscriptWatcher {
     return this.projectingTurn;
   }
 
+  /** Whether watcher consumed any post-prompt transcript step not yet synced back to ACP SessionState. */
+  hasConsumedUnseenSteps(): boolean {
+    return this.consumedUnseenSteps;
+  }
+
+  clearConsumedUnseenSteps(): void {
+    this.consumedUnseenSteps = false;
+  }
+
   /** 用户 prompt 起跑时记下文件起点，供回合末提取本轮转入后台的 `task-<n>`。 */
   markPromptTurnStart(): void {
     this.stopTimer();
     this.resetTurnState();
+    this.consumedUnseenSteps = false;
     this.lastTurnEndTaskState = { startedTaskIds: [], completions: [] };
     const resolved = this.resolveFile();
     this.file = resolved;
@@ -719,6 +730,7 @@ export class AntigravityTranscriptWatcher {
   }
 
   private consumeStep(step: AntigravityTranscriptStep, now: number): void {
+    this.consumedUnseenSteps = true;
     if (step.kind === 'system') {
       if (step.taskCompletion) this.cb.onTaskCompletion(step.taskCompletion);
       else if (step.subagentMessage) this.cb.onSubagentMessage(step.subagentMessage);

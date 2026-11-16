@@ -1,4 +1,10 @@
-import type { ContentBlock, ToolCallContent as AcpToolCallContent } from '@agentclientprotocol/sdk';
+import type {
+  ClientSideConnection,
+  ContentBlock,
+  LoadSessionResponse,
+  NewSessionResponse,
+  ToolCallContent as AcpToolCallContent,
+} from '@agentclientprotocol/sdk';
 
 import type { UnifiedMessage } from '@shared/types';
 import { antigravityCanonicalModelId } from '@shared/antigravity';
@@ -7,6 +13,8 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { log } from '../../log/logger';
 import { acpText } from '../acp/acpWire';
 import { isRecord, num, str } from './antigravityProtocol';
+import type { AntigravitySessionParams } from './antigravitySessionInput';
+import type { AntigravityTurnSuppression } from './antigravityTurnSuppression';
 
 /** agy 的 rawInput 有两种形状：普通工具用小写键（`command` / `prompt`），
  *  `invoke_subagent` 这类 Go 结构体工具按导出字段原样透传（`Prompt` / `Role` /
@@ -360,3 +368,32 @@ export function resolveAntigravityModelId(
 }
 
 export type AntigravityPromptBlock = ContentBlock;
+
+/** Prefer history-free `session/resume` on an already-open session; fall back to `session/load` with replay suppression only when allowed. */
+export async function resumeOrLoadAntigravitySession(input: {
+  connection: Pick<ClientSideConnection, 'loadSession' | 'resumeSession'>;
+  params: AntigravitySessionParams & { sessionId: string };
+  preferNativeResume: boolean;
+  suppression: Pick<AntigravityTurnSuppression, 'runReplay'>;
+  shouldFallback: (error: unknown) => boolean;
+}): Promise<LoadSessionResponse & Partial<NewSessionResponse>> {
+  const outcome = await input.suppression.runReplay(
+    async () => {
+      if (input.preferNativeResume && typeof input.connection.resumeSession === 'function') {
+        try {
+          const session = await input.connection.resumeSession(input.params);
+          return { session, expectReplay: false };
+        } catch (error) {
+          if (!input.shouldFallback(error)) throw error;
+          log.debug('engine.antigravity', 'session/resume failed; falling back to session/load', {
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      const session = await input.connection.loadSession(input.params);
+      return { session, expectReplay: true };
+    },
+    (result) => result.expectReplay,
+  );
+  return outcome.session;
+}

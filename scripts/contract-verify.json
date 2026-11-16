@@ -2058,6 +2058,20 @@
       "owner": [
         "src/main/usage/usageGrouping.ts"
       ]
+    },
+    "587": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/antigravity/antigravityTurnSuppression.test.ts",
+        "src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts",
+        "src/main/engine/antigravity/AntigravityAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/antigravity/antigravityAcp.ts",
+        "src/main/engine/antigravity/antigravityTurnSuppression.ts",
+        "src/main/engine/antigravity/antigravityTranscriptWatch.ts",
+        "src/main/engine/antigravity/AntigravityAdapter.ts"
+      ]
     }
   }
 }
