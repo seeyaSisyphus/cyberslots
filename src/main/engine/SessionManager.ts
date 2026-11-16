@@ -798,7 +798,10 @@ export class SessionManager {
         ),
       derivedClosedSnapshots: (sessionId) =>
         [...this.derivedUsageResolvers.values()].flatMap((fn) => fn(sessionId)),
-      onDeferredRealized: (sessionId) => this.queueCoordinator.onBackgroundIdleTimeout(sessionId),
+      onDeferredRealized: (sessionId) => {
+        this.commandCausality.flushDeferredSettlement(sessionId);
+        this.queueCoordinator.onBackgroundIdleTimeout(sessionId);
+      },
     });
     this.eventRouter = new SessionEventRouter({
       notify: (opts) => notifyWithSession(opts),
@@ -1063,6 +1066,7 @@ export class SessionManager {
       onEngineEvent: (sessionId, event, adapterEpoch) => this.onEngineEvent(sessionId, event, adapterEpoch),
       adapterEpochFor: (s) => this.adapterEpochFor(s),
       resetModelFailureLimitFor: (s) => { s.modelFailureCount?.clear(); },
+      onRuntimeIdle: (sessionId) => this.queueCoordinator.onSessionStatus(sessionId, 'idle'),
       bumpOrderingEpoch: (sessionId) => this.turnOrdering.bumpEpoch(sessionId),
       hasPendingSteer: (sessionId) => this.turnOrdering.hasPendingSteer(sessionId),
       clearTurnOrdering: () => this.turnOrdering.clearAll(),
@@ -1336,6 +1340,7 @@ export class SessionManager {
   attach(target: WebContents): void {
     this.target = target;
     this.pushAllOutboxSnapshots();
+    this.queueCoordinator.onHostAttached();
   }
 
   private pushOutboxSnapshot(sessionId: string, items: QueuedMessage[]): void {
@@ -1670,8 +1675,21 @@ export class SessionManager {
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
     commandId?: string,
+    onAccepted?: () => void,
   ): Promise<PromptDeliveryResult> {
-    return this.promptCoordinator.prompt(sessionId, text, attachments, effort, userMessageId, origin, userMsgExtras, ack, skipAccountRecoveryWait, commandId);
+    return this.promptCoordinator.prompt(
+      sessionId,
+      text,
+      attachments,
+      effort,
+      userMessageId,
+      origin,
+      userMsgExtras,
+      ack,
+      skipAccountRecoveryWait,
+      commandId,
+      onAccepted,
+    );
   }
 
   private async promptInner(
@@ -2254,8 +2272,9 @@ export class SessionManager {
     attachments?: string[],
     userMessageId?: string,
     commandId?: string,
+    onAccepted?: () => void,
   ): Promise<void> {
-    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId);
+    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId, onAccepted);
   }
 
   async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {
@@ -3050,6 +3069,11 @@ export class SessionManager {
    *  （那边从目录侧、这边从用量侧），两处必须同口径。 */
   static normalizeModelName(model: string): string {
     return normalizeModelName(model);
+  }
+
+  /** 实例端口形态，供通过 `SessionQueryPort` 消费而不直接值引用 `SessionManager` 类。 */
+  normalizeModelName(model: string): string {
+    return SessionManager.normalizeModelName(model);
   }
 
   private loadUsageRowCache(): void {

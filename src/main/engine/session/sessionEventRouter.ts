@@ -165,7 +165,8 @@ export interface EventRouterHost {
   readonly commandCausality?: Pick<
     CommandCausalityTracker,
     'bindTurnStarted' | 'settleByTurn' | 'reopenTurnForRetry' | 'settleDispatched'
-  >;
+  > &
+    Partial<Pick<CommandCausalityTracker, 'deferTurnSettlement' | 'flushDeferredSettlement'>>;
   readonly queueCoordinator?: Pick<
     SessionQueueCoordinator,
     | 'onTurnStarted'
@@ -175,7 +176,8 @@ export interface EventRouterHost {
     | 'onUserEcho'
     | 'onRetrySettledOrDismissed'
     | 'onBackgroundIdleTimeout'
-  >;
+  > &
+    Partial<Pick<SessionQueueCoordinator, 'onSessionStatus' | 'onGoalSettled'>>;
   onTurnSettledWithCommand?: (
     sessionId: string,
     event: Extract<EngineStreamEvent, { type: 'turn.ended' }>,
@@ -261,6 +263,9 @@ export class SessionEventRouter {
     if (!chain?.get()) return;
     chain.cancel(reason, { notify: emit });
     if (this.retryChainFor(sessionId) === chain) this.host.retryChains.delete(sessionId);
+    if (reason !== 'closed') {
+      this.host.queueCoordinator?.onRetrySettledOrDismissed(sessionId);
+    }
   }
 
   /** 渲染层「取消自动重试」按钮：waiting 只清定时器；running 顺带中断当前重试回合。 */
@@ -792,7 +797,10 @@ export class SessionEventRouter {
     }
     if (event.status === 'running') s.meta.updatedAt = Date.now();
     this.host.persistMetas();
-    if (event.status === 'idle') this.host.sweepIdleAdapters();
+    if (event.status === 'idle') {
+      this.host.sweepIdleAdapters();
+      this.host.queueCoordinator?.onSessionStatus?.(sessionId, event.status);
+    }
     if (event.status === 'idle' || event.status === 'closed') this.host.flushEngineSubagentApply(s.meta.engine);
   }
 
@@ -1013,18 +1021,34 @@ export class SessionEventRouter {
             ? 'aborted'
             : 'completed';
       const errMsg = nextEvent.stopReason === 'error' ? this.host.turnError.get(sessionId)?.message : undefined;
-      const settled = this.host.commandCausality?.settleByTurn(sessionId, epoch, nextEvent.turnId, {
-        ok: reason === 'completed',
-        reason,
-        error: errMsg,
-      });
-      settledPrimaryCommandId = settled?.primaryCommandId;
-      this.host.onTurnSettledWithCommand?.(sessionId, nextEvent, settledPrimaryCommandId);
+      if (nextEvent.backgroundPending === true && nextEvent.userStopped !== true && nextEvent.stopReason !== 'error') {
+        this.host.commandCausality?.deferTurnSettlement?.(sessionId, epoch, nextEvent.turnId, {
+          ok: reason === 'completed',
+          reason,
+          error: errMsg,
+        });
+      } else {
+        const deferredResults =
+          this.host.commandCausality?.flushDeferredSettlement?.(
+            sessionId,
+            reason === 'completed' ? undefined : reason,
+            errMsg,
+          ) ?? [];
+        const deferredPrimaryCommandId = deferredResults.find((r) => r.primaryCommandId)?.primaryCommandId;
+        const settled = this.host.commandCausality?.settleByTurn(sessionId, epoch, nextEvent.turnId, {
+          ok: reason === 'completed',
+          reason,
+          error: errMsg,
+        });
+        settledPrimaryCommandId = settled?.primaryCommandId ?? deferredPrimaryCommandId;
+        this.host.onTurnSettledWithCommand?.(sessionId, nextEvent, settledPrimaryCommandId);
+      }
     }
     this.host.queueCoordinator?.onTurnEnded(sessionId, {
       stopReason: nextEvent.stopReason,
       userStopped: nextEvent.userStopped,
       backgroundPending: nextEvent.backgroundPending,
+      backgroundKind: nextEvent.backgroundKind,
       retrying,
     });
     return nextEvent;
@@ -1107,6 +1131,9 @@ export class SessionEventRouter {
       this.notifyGoalComplete(s.meta, event.goal.objective);
       const elapsed = tick.seconds ?? event.goal.timeUsedSeconds;
       this.host.announceGoalDone(sessionId, event.goal.objective, elapsed);
+    }
+    if (event.goal?.status === 'complete' || event.goal?.status === 'blocked') {
+      this.host.queueCoordinator?.onGoalSettled?.(sessionId);
     }
   }
 

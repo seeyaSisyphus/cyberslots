@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { OutboxMutationResult, QueueSteerOutcome } from '@shared/ipc';
 import { serializeSelections } from '@shared/selectionChips';
-import type { ChatSelection, PromptDeliveryResult, QueuedMessage } from '@shared/types';
+import type { ChatSelection, PromptDeliveryResult, QueuedMessage, SessionStatus } from '@shared/types';
 
 import type { SteerCancelResult } from '../EngineAdapter';
 import type { PromptOrigin } from '../automatedPromptGuard';
@@ -16,6 +17,7 @@ export interface QueueCoordinatorHost {
   readonly outbox: Pick<
     OutboxStore,
     | 'get'
+    | 'snapshot'
     | 'enqueue'
     | 'remove'
     | 'move'
@@ -56,10 +58,18 @@ export interface QueueCoordinatorHost {
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
     commandId?: string,
+    onAccepted?: () => void,
   ): Promise<PromptDeliveryResult>;
   steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
-  setGoal(sessionId: string, objective: string, attachments?: string[], userMessageId?: string, commandId?: string): Promise<void>;
+  setGoal(
+    sessionId: string,
+    objective: string,
+    attachments?: string[],
+    userMessageId?: string,
+    commandId?: string,
+    onAccepted?: () => void,
+  ): Promise<void>;
   onQueueConsumed?(sessionId: string, item: QueuedMessage): void;
   newId(): string;
   dispatchDelayMs?: number;
@@ -81,6 +91,7 @@ export class SessionQueueCoordinator {
   private readonly userStopLatch = new Set<string>();
   private readonly queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queueDispatchArmed = new Set<string>();
+  private readonly inFlightPreAccept = new Map<string, { itemId: string; commandId?: string }>();
   private readonly dispatchDelayMs: number;
 
   constructor(private readonly host: QueueCoordinatorHost) {
@@ -92,16 +103,19 @@ export class SessionQueueCoordinator {
   }
 
   enqueue(input: OutboxEnqueueInput): OutboxMutationResult {
-    const commandId = this.host.commandCausality.registerQueued(
-      input.commandId,
-      input.sessionId,
-      input.source === 'cron' ? 'cron' : input.source === 'auto' ? 'auto' : 'queue',
-    );
-    const res = this.host.outbox.enqueue({ ...input, commandId });
+    const candidateCommandId = input.commandId?.trim() || randomUUID();
+    const res = this.host.outbox.enqueue({ ...input, commandId: candidateCommandId });
+    const commandId = res.deduplicated
+      ? res.item.commandId ?? candidateCommandId
+      : this.host.commandCausality.registerQueued(
+          res.item.commandId ?? candidateCommandId,
+          input.sessionId,
+          input.source === 'cron' ? 'cron' : input.source === 'auto' ? 'auto' : 'queue',
+        );
     log.info('session', 'outbox queued item', {
       sessionId: input.sessionId,
       itemId: res.item.id,
-      commandId: res.item.commandId,
+      commandId,
       source: res.item.source ?? 'user',
       deduplicated: res.deduplicated,
       queueLength: res.items.length,
@@ -113,7 +127,7 @@ export class SessionQueueCoordinator {
       sessionId: input.sessionId,
       items: res.items,
       enqueued: res.item,
-      commandId: res.item.commandId,
+      commandId,
     };
   }
 
@@ -252,6 +266,7 @@ export class SessionQueueCoordinator {
             item.commandId,
           );
           if (!delivery.delivered && !delivery.persisted) {
+            this.host.commandCausality.onDispatchRequeued(item.commandId);
             return {
               sessionId,
               items: this.host.outbox.get(sessionId),
@@ -261,6 +276,7 @@ export class SessionQueueCoordinator {
           }
         }
       } catch (err) {
+        this.host.commandCausality.onDispatchRequeued(item.commandId);
         return {
           sessionId,
           items: this.host.outbox.get(sessionId),
@@ -387,17 +403,43 @@ export class SessionQueueCoordinator {
     this.userStopLatch.delete(sessionId);
   }
 
+  private readonly dispatchEpoch = new Map<string, number>();
+
   onTurnEnded(
     sessionId: string,
-    opts: { stopReason: string; userStopped?: boolean; backgroundPending?: boolean; retrying?: boolean },
+    opts: { stopReason: string; userStopped?: boolean; backgroundPending?: boolean; backgroundKind?: string; retrying?: boolean },
   ): void {
     if (opts.userStopped) {
       this.userStopLatch.add(sessionId);
       this.clearDispatchTimer(sessionId);
       return;
     }
-    if (opts.backgroundPending || opts.stopReason === 'error' || opts.retrying) return;
+    if (opts.stopReason === 'error' || opts.retrying) return;
+    if (opts.stopReason === 'background') {
+      if (!opts.backgroundKind || opts.backgroundPending === true) return;
+      this.tryDispatchNext(sessionId);
+      return;
+    }
+    if (opts.backgroundPending) return;
     this.tryDispatchNext(sessionId);
+  }
+
+  onSessionStatus(sessionId: string, status: SessionStatus): void {
+    if (status === 'idle') this.tryDispatchNext(sessionId);
+  }
+
+  onGoalSettled(sessionId: string): void {
+    this.tryDispatchNext(sessionId);
+  }
+
+  /** Probe persisted queued items when host attaches desktop or finishes boot recovery. */
+  onHostAttached(): void {
+    for (const sessionId of Object.keys(this.host.outbox.snapshot())) {
+      const s = this.host.sessions.get(sessionId);
+      if (s && s.meta.status === 'idle') {
+        this.tryDispatchNext(sessionId, { noRetry: true });
+      }
+    }
   }
 
   onBackgroundIdleTimeout(sessionId: string): void {
@@ -437,14 +479,20 @@ export class SessionQueueCoordinator {
 
   onSessionClosed(sessionId: string): void {
     this.clearDispatchTimer(sessionId);
+    const inflight = this.inFlightPreAccept.get(sessionId);
+    this.inFlightPreAccept.delete(sessionId);
     this.queueDispatchArmed.delete(sessionId);
     this.userStopLatch.delete(sessionId);
     this.host.outbox.resetTransientFlags(sessionId);
-    this.host.commandCausality.cancelSessionCommands(sessionId, 'closed');
+    if (inflight?.commandId) {
+      this.host.commandCausality.onDispatchRequeued(inflight.commandId);
+    }
+    this.host.commandCausality.cancelSessionCommands(sessionId, 'closed', { onlyInflight: true });
   }
 
   onSessionDeleted(sessionId: string): void {
     this.clearDispatchTimer(sessionId);
+    this.inFlightPreAccept.delete(sessionId);
     this.queueDispatchArmed.delete(sessionId);
     this.userStopLatch.delete(sessionId);
     this.host.outbox.clearSession(sessionId);
@@ -452,9 +500,17 @@ export class SessionQueueCoordinator {
   }
 
   clearAll(): void {
+    for (const sessionId of [...this.queueDispatchTimers.keys()]) this.clearDispatchTimer(sessionId);
     for (const timer of this.queueDispatchTimers.values()) clearTimeout(timer);
     this.queueDispatchTimers.clear();
+    for (const sessionId of this.queueDispatchArmed) {
+      this.dispatchEpoch.set(sessionId, (this.dispatchEpoch.get(sessionId) ?? 0) + 1);
+    }
     this.queueDispatchArmed.clear();
+    for (const inflight of this.inFlightPreAccept.values()) {
+      if (inflight.commandId) this.host.commandCausality.onDispatchRequeued(inflight.commandId);
+    }
+    this.inFlightPreAccept.clear();
     this.userStopLatch.clear();
   }
 
@@ -492,31 +548,25 @@ export class SessionQueueCoordinator {
       return;
     }
 
-    const consumed = this.host.outbox.consumeHeadEligible(sessionId).consumed;
-    if (!consumed) return;
-
+    // Keep item in OutboxStore across the dispatch delay and pre-acceptance window so quit/crash/start failures never drop it.
     this.queueDispatchArmed.add(sessionId);
-    try {
-      this.host.onQueueConsumed?.(sessionId, consumed);
-    } catch (err) {
-      log.warn('session', 'onQueueConsumed callback failed', { sessionId }, err);
-    }
+    const armedEpoch = this.dispatchEpoch.get(sessionId) ?? 0;
 
     const fire = (): void => {
       this.queueDispatchTimers.delete(sessionId);
       this.queueDispatchArmed.delete(sessionId);
+      if ((this.dispatchEpoch.get(sessionId) ?? 0) !== armedEpoch) return;
       const currentSession = this.host.sessions.get(sessionId);
-      if (!currentSession || this.host.isShuttingDown() || this.host.isClosing(sessionId)) {
-        this.host.outbox.requeueFront(sessionId, consumed);
-        this.host.commandCausality.onDispatchRequeued(consumed.commandId);
+      if (!currentSession || this.host.isShuttingDown() || this.host.isClosing(sessionId)) return;
+      if (this.userStopLatch.has(sessionId)) return;
+      const head = this.host.outbox.get(sessionId).find((m) => !m.steering);
+      if (!head) return;
+      if (currentSession.meta.archived && head.source !== 'cron' && head.source !== 'auto') return;
+      if (this.blockReason(sessionId, currentSession)) {
+        if (!opts?.noRetry) this.tryDispatchNext(sessionId);
         return;
       }
-      if (this.userStopLatch.has(sessionId)) {
-        this.host.outbox.requeueFront(sessionId, consumed);
-        this.host.commandCausality.onDispatchRequeued(consumed.commandId);
-        return;
-      }
-      void this.dispatchConsumedItem(sessionId, consumed);
+      void this.dispatchQueuedItem(sessionId, head);
     };
 
     if (this.dispatchDelayMs <= 0) {
@@ -528,10 +578,27 @@ export class SessionQueueCoordinator {
     this.queueDispatchTimers.set(sessionId, timer);
   }
 
-  private async dispatchConsumedItem(sessionId: string, item: QueuedMessage): Promise<void> {
+  private async dispatchQueuedItem(sessionId: string, item: QueuedMessage): Promise<void> {
+    let accepted = false;
+    const confirmAccepted = (): void => {
+      if (accepted) return;
+      accepted = true;
+      this.inFlightPreAccept.delete(sessionId);
+      const res = this.host.outbox.consumeById(sessionId, item.id);
+      const consumedItem = res.removed ?? item;
+      try {
+        this.host.onQueueConsumed?.(sessionId, consumedItem);
+      } catch (err) {
+        log.warn('session', 'onQueueConsumed callback failed', { sessionId }, err);
+      }
+    };
+
+    this.queueDispatchArmed.add(sessionId);
+    this.inFlightPreAccept.set(sessionId, { itemId: item.id, commandId: item.commandId });
     try {
       if (item.goal) {
-        await this.host.setGoal(sessionId, item.text, item.attachments, item.id, item.commandId);
+        await this.host.setGoal(sessionId, item.text, item.attachments, item.id, item.commandId, confirmAccepted);
+        confirmAccepted();
         return;
       }
       const origin: PromptOrigin = item.source === 'cron' || item.source === 'auto' ? 'auto' : 'user';
@@ -550,23 +617,34 @@ export class SessionQueueCoordinator {
         undefined,
         false,
         item.commandId,
+        confirmAccepted,
       );
-      if (!delivery.delivered && !delivery.persisted && delivery.reason === 'aborted') {
-        this.host.outbox.requeueFront(sessionId, item);
-        this.host.commandCausality.onDispatchRequeued(item.commandId);
+      if (delivery.delivered || delivery.persisted) {
+        confirmAccepted();
+        return;
       }
+      log.warn('session', 'outbox dispatch aborted before engine acceptance; item kept queued', {
+        sessionId,
+        itemId: item.id,
+        reason: delivery.reason,
+      });
+      this.host.commandCausality.onDispatchRequeued(item.commandId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('UNTRUSTED_WORKSPACE')) {
-        log.warn('session', 'outbox dispatch paused by untrusted workspace; requeued item', { sessionId, itemId: item.id });
-        this.host.outbox.requeueFront(sessionId, item);
+      if (!accepted) {
+        log.warn('session', 'outbox dispatch failed before engine acceptance; item kept queued', {
+          sessionId,
+          itemId: item.id,
+          commandId: item.commandId,
+          error: msg,
+        });
         this.host.commandCausality.onDispatchRequeued(item.commandId);
         return;
       }
-      log.error('session', 'outbox dispatch failed', { sessionId, itemId: item.id, commandId: item.commandId }, err);
-      if (item.commandId) {
-        this.host.commandCausality.settleCommand(item.commandId, 'error', msg);
-      }
+      log.error('session', 'outbox dispatch failed after acceptance', { sessionId, itemId: item.id, commandId: item.commandId }, err);
+    } finally {
+      this.inFlightPreAccept.delete(sessionId);
+      this.queueDispatchArmed.delete(sessionId);
     }
   }
 
@@ -584,6 +662,8 @@ export class SessionQueueCoordinator {
   }
 
   private clearDispatchTimer(sessionId: string): void {
+    this.dispatchEpoch.set(sessionId, (this.dispatchEpoch.get(sessionId) ?? 0) + 1);
+    this.queueDispatchArmed.delete(sessionId);
     const existing = this.queueDispatchTimers.get(sessionId);
     if (existing) {
       clearTimeout(existing);

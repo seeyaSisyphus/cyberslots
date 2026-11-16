@@ -345,6 +345,7 @@ export class SessionPromptCoordinator {
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
     commandId?: string,
+    onAccepted?: () => void,
   ): Promise<PromptDeliveryResult> {
     if (this.host.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
@@ -379,6 +380,7 @@ export class SessionPromptCoordinator {
     };
     const markDispatched = (): void => {
       dispatched = true;
+      onAccepted?.();
       this.untrackPendingDispatchAbort(sessionId, ctrl);
       notifyDispatchAck?.();
     };
@@ -423,7 +425,7 @@ export class SessionPromptCoordinator {
           phase,
         });
         if (!ctrl.signal.aborted) {
-          if (causalCommandId) {
+          if (causalCommandId && !this.host.commandCausality?.entryOf(causalCommandId)?.wasQueued) {
             this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
           }
           throw err;
@@ -935,6 +937,7 @@ export class SessionPromptCoordinator {
     attachments?: string[],
     userMessageId?: string,
     commandId?: string,
+    onAccepted?: () => void,
   ): Promise<void> {
     const s = this.host.require(sessionId);
     if (s.meta.archived) {
@@ -946,13 +949,16 @@ export class SessionPromptCoordinator {
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'goal' });
     this.dispatchingBegin(sessionId);
+    let goalDispatched = false;
     const markDispatched = (): void => {
+      goalDispatched = true;
+      onAccepted?.();
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
       await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched, userMessageId, causalCommandId);
     } catch (err) {
-      if (causalCommandId) {
+      if (causalCommandId && (goalDispatched || !this.host.commandCausality?.entryOf(causalCommandId)?.wasQueued)) {
         this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
       }
       throw err;

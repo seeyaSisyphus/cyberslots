@@ -53,6 +53,14 @@ export class CommandCausalityTracker {
   /** Bounded recent turnKey -> commandId lookup retained across settlement for post-turn subscribers. */
   private readonly settledTurnToCommand = new Map<string, string>();
   private readonly settledTurnOrder: string[] = [];
+  private readonly deferredBySession = new Map<
+    string,
+    Array<{
+      epoch: number;
+      turnId: number;
+      outcome: { ok: boolean; reason: 'completed' | 'error' | 'aborted' | 'cancelled'; error?: string };
+    }>
+  >();
   /** Steered commandIds attached to an in-flight turnKey so turn.ended settles them too. */
   private readonly steeredOnTurn = new Map<string, Set<string>>();
   private readonly listeners = new Map<string, Set<(s: CommandSettlement) => void>>();
@@ -285,6 +293,45 @@ export class CommandCausalityTracker {
     return { primaryCommandId, settledCommandIds };
   }
 
+  /**
+   * Hold primary/steered turn settlement while `turn.ended` has `backgroundPending: true`.
+   * Keeps `turnToCommand` & `bound` status live until deferred background work drains,
+   * then `flushDeferredSettlement()` completes settlement (or `cancelSessionCommands` clears it).
+   */
+  deferTurnSettlement(
+    sessionId: string,
+    epoch: number,
+    turnId: number,
+    outcome: { ok: boolean; reason: 'completed' | 'error' | 'aborted' | 'cancelled'; error?: string },
+  ): void {
+    const list = this.deferredBySession.get(sessionId) ?? [];
+    const idx = list.findIndex((item) => item.epoch === epoch && item.turnId === turnId);
+    const record = { epoch, turnId, outcome };
+    if (idx >= 0) list[idx] = record;
+    else list.push(record);
+    this.deferredBySession.set(sessionId, list);
+  }
+
+  flushDeferredSettlement(
+    sessionId: string,
+    overrideReason?: 'completed' | 'error' | 'aborted' | 'cancelled',
+    error?: string,
+  ): Array<{ primaryCommandId?: string; settledCommandIds: string[] }> {
+    const list = this.deferredBySession.get(sessionId);
+    if (!list?.length) return [];
+    this.deferredBySession.delete(sessionId);
+    return list.map((item) =>
+      this.settleByTurn(
+        sessionId,
+        item.epoch,
+        item.turnId,
+        overrideReason
+          ? { ok: overrideReason === 'completed', reason: overrideReason, error }
+          : item.outcome,
+      ),
+    );
+  }
+
   settleCommand(
     commandId: string,
     reason: CommandSettlementReason,
@@ -330,6 +377,7 @@ export class CommandCausalityTracker {
       if (opts?.onlyInflight && entry.status === 'queued') continue;
       ids.push(entry.commandId);
     }
+    this.deferredBySession.delete(sessionId);
     for (const id of ids) {
       this.settleCommand(id, reason);
     }
@@ -368,6 +416,7 @@ export class CommandCausalityTracker {
     this.settledTurnToCommand.clear();
     this.settledTurnOrder.length = 0;
     this.steeredOnTurn.clear();
+    this.deferredBySession.clear();
     this.listeners.clear();
     this.settled.clear();
     this.settledOrder.length = 0;
