@@ -1,16 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, GoalInfo } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { ClaudeGoalRuntime } from './claudeGoalRuntime';
 
 function setup(overrides?: { resuming?: boolean; hasActivity?: boolean }) {
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+  });
   const sent: Array<Record<string, unknown>> = [];
   let interruptCount = 0;
   let cancelCleared = 0;
   const runtime = new ClaudeGoalRuntime(
     {
-      emit: (e) => events.push(e),
+      ingest: (f) => kernel.ingest(f),
       emitGoalUpdate: (goal: GoalInfo | null) => events.push({ type: 'goal.update', goal: goal ? { ...goal } : null }),
       emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
       hasChild: () => true,

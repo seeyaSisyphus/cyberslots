@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PlanEntry, UsageInfo } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { ClaudeAgentInit } from './claudeAgentInit';
 import { ClaudeControlPlane } from './claudeControlPlane';
@@ -14,14 +14,20 @@ import { ClaudeWorkflows } from './claudeWorkflows';
 
 function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasResumeId?: boolean }) {
   const events: EngineEvent[] = [];
-  const emit = (e: EngineEvent) => events.push(e);
-  const toolCards = new ToolCardController({ emit, getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' });
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+  });
+  const ingest = (f: Parameters<typeof kernel.ingest>[0]) => kernel.ingest(f);
+  const toolCards = kernel.toolCards;
   let turnId = 1;
   let promptActive = overrides?.promptActive ?? true;
   let turnDoneCount = 0;
   const agentInit = new ClaudeAgentInit(
     {
-      emit,
+      ingest,
       toolCards,
       hasChild: () => false,
       send: () => true,
@@ -36,7 +42,6 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     {},
   );
   const workflows = new ClaudeWorkflows({
-    emit,
     toolCards,
     backgroundUsage: new TurnUsageAccumulator(),
     getCwd: () => '/tmp/proj',
@@ -51,7 +56,6 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
   let finishTurnFn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void =
     vi.fn();
   const subagents = new ClaudeSubagents({
-    emit,
     toolCards,
     getSessionId: () => 'sess-1',
     getTurnId: () => turnId,
@@ -67,7 +71,7 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     finishTurn: (sr, sa, u, d) => finishTurnFn(sr, sa, u, d),
   });
   const controlPlane = new ClaudeControlPlane({
-    emit,
+    kernel,
     emitSteerConfirmed: vi.fn(),
     emitQuestionCard: vi.fn(),
     hasChild: () => false,
@@ -87,7 +91,7 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
   });
   const goalRuntime = new ClaudeGoalRuntime(
     {
-      emit,
+      ingest,
       emitGoalUpdate: (goal) => events.push({ type: 'goal.update', goal }),
       emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
       hasChild: () => false,
@@ -105,7 +109,7 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     { mode: 'default', plan: false },
   );
   const messageRouter = new ClaudeMessageRouter({
-    emit,
+    ingest,
     toolCards,
     subagents,
     workflows,
@@ -119,7 +123,7 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     emitPlanUpdate: (tid: number, entries: PlanEntry[]) => events.push({ type: 'plan.update', turnId: tid, entries }),
   });
   const systemRouter = new ClaudeSystemRouter({
-    emit,
+    ingest,
     toolCards,
     agentInit,
     controlPlane,
@@ -144,7 +148,7 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
   });
   const resultRouter = new ClaudeResultRouter(
     {
-      emit,
+      kernel,
       toolCards,
       subagents,
       workflows,

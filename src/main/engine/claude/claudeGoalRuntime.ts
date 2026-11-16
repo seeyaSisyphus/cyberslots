@@ -13,7 +13,7 @@ import { CLAUDE_EFFORTS } from '@shared/engineModelCatalog';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import { syntheticCardId } from '../toolCard';
 import {
   clampEffortToListed,
@@ -32,7 +32,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 export interface ClaudeGoalRuntimeHost {
-  readonly emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   emitGoalUpdate: (goal: GoalInfo | null) => void;
   emitUsageUpdate: (used: number, size: number) => void;
   hasChild: () => boolean;
@@ -271,8 +271,8 @@ export class ClaudeGoalRuntime {
     this.effortFallbacks.add(requested);
     compatAudit.record('claude', 'rejected-method', `effort:${requested}`, { requested, listed, fallback });
     log.warn('engine.claude', 'effort level rejected by engine, clamping', { requested, listed, fallback });
-    this.host.emit({
-      type: 'system.notice',
+    this.host.ingest({
+      kind: 'system.notice',
       turnId: -1,
       text: fallback
         ? L(
@@ -293,13 +293,13 @@ export class ClaudeGoalRuntime {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.host.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.host.ingest({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     this.pushPermissionMode();
   }
 
   async setPlanMode(active: boolean): Promise<void> {
     this.plan = active;
-    this.host.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.host.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
     this.pushPermissionMode();
   }
 
@@ -328,9 +328,9 @@ export class ClaudeGoalRuntime {
     const prev = this.appliedMode;
     this.mode = prev.mode;
     this.plan = prev.plan;
-    this.host.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
-    this.host.emit({
-      type: 'system.notice',
+    this.host.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.host.ingest({
+      kind: 'system.notice',
       turnId: -1,
       text: L(
         `引擎拒绝切换权限模式（${reason}），已回退为 ${prev.mode}`,
@@ -461,8 +461,8 @@ export class ClaudeGoalRuntime {
       log.warn('engine.claude', '/goal command not claimed by a turn');
       this.goal = { ...this.goal, status: 'blocked' };
       this.emitGoalUpdate();
-      this.host.emit({
-        type: 'system.notice',
+      this.host.ingest({
+        kind: 'system.notice',
         turnId: -1,
         text: L(
           `⚠ 设置目标失败：${msg}。请检查 claude CLI 版本是否支持 /goal 命令。`,
@@ -713,8 +713,8 @@ export class ClaudeGoalRuntime {
         this.goalPauseRequested = false;
         this.goalInterruptCount = 0;
         this.emitGoalUpdate();
-        this.host.emit({
-          type: 'system.notice',
+        this.host.ingest({
+          kind: 'system.notice',
           turnId: -1,
           text: L(
             '⚠ 暂停无法生效，已自动清空目标（引擎 Stop hook 持续续跑）。',
@@ -750,8 +750,8 @@ export class ClaudeGoalRuntime {
             timeUsedSeconds: this.goalTimeSeconds(),
           };
           this.emitGoalUpdate();
-          this.host.emit({
-            type: 'system.notice',
+          this.host.ingest({
+            kind: 'system.notice',
             turnId: -1,
             text: L(
               '⚠ 目标停在中途（非完成）：Stop hook 报错导致自动续跑失效。可清除目标后以普通消息继续推进。',

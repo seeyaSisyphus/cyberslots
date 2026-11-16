@@ -1,32 +1,13 @@
 {
   "version": 1,
   "updatedAt": "2026-11-16",
-  "reason": "Phase 1B: migrate omp onto TurnLifecycleKernel and clear ompControlPlane/ompTurnLifecycle bypasses",
+  "reason": "Phase 1B: migrate claude onto TurnLifecycleKernel and PureWireDecoder",
   "files": {
     "src/main/engine/antigravity/antigravityTurnEnd.ts": {
       "raw": 0,
       "terminal": 0,
       "rawTurnEnded": 1,
       "fingerprint": "da2055f9c2aa40f7"
-    },
-    "src/main/engine/claude/ClaudeAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawSessionStatus": 8,
-      "fingerprint": "f09a5721c8d83b8d"
-    },
-    "src/main/engine/claude/claudeControlPlane.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawSessionStatus": 4,
-      "fingerprint": "16ea2d3e7a72d6c2"
-    },
-    "src/main/engine/claude/claudeResultRouter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawTurnEnded": 1,
-      "rawSessionStatus": 1,
-      "fingerprint": "87c551b40fbb90e2"
     },
     "src/main/engine/codex/CodexAdapter.ts": {
       "raw": 0,

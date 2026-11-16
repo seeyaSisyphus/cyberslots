@@ -1,18 +1,22 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, ResolvedSubagentDef } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { ClaudeAgentInit } from './claudeAgentInit';
 
 function setup(defs: ResolvedSubagentDef[] = []) {
   const events: EngineEvent[] = [];
-  const emit = (e: EngineEvent) => events.push(e);
-  const toolCards = new ToolCardController({ emit, getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' });
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+  });
   const sent: Record<string, unknown>[] = [];
   const init = new ClaudeAgentInit(
     {
-      emit,
-      toolCards,
+      ingest: (f) => kernel.ingest(f),
+      toolCards: kernel.toolCards,
       hasChild: () => true,
       send: (obj) => {
         sent.push(obj);

@@ -13,7 +13,8 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import type { EngineEventSink, SteerCancelResult } from '../EngineAdapter';
+import type { SteerCancelResult } from '../EngineAdapter';
+import type { TurnLifecycleKernel } from '../ir';
 import { QuestionFlowController, type QuestionSettleReason } from '../lifecycle/questionFlowController';
 import {
   isGoalProposalTool,
@@ -33,7 +34,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 export interface ClaudeControlPlaneHost {
-  readonly emit: EngineEventSink;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
   emitSteerConfirmed: (turnId: number, messageId: string) => void;
   emitQuestionCard: (payload: {
     turnId: number;
@@ -68,7 +69,15 @@ export class ClaudeControlPlane {
 
   constructor(private readonly host: ClaudeControlPlaneHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
-      emit: (event) => this.host.emit(event),
+      emit: (event) => {
+        if (event.type !== 'permission.resolved') return;
+        this.host.kernel.ingest({
+          kind: 'permission.resolved',
+          requestId: event.requestId,
+          ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
+          ...(event.note !== undefined ? { note: event.note } : {}),
+        });
+      },
     });
   }
 
@@ -89,7 +98,7 @@ export class ClaudeControlPlane {
   /** `conversation_reset`：关闭仍挂起的权限卡并作废整代提问卡。 */
   clearPromptsOnReset(): void {
     for (const uiId of this.pendingPermissions.keys()) {
-      this.host.emit({ type: 'permission.resolved', requestId: uiId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId: uiId });
     }
     this.pendingPermissions.clear();
     this.abandonOpenQuestions('cancel');
@@ -123,7 +132,7 @@ export class ClaudeControlPlane {
     for (const [uiId, pending] of [...this.pendingPermissions]) {
       if (pending.cliRequestId !== requestId) continue;
       this.pendingPermissions.delete(uiId);
-      this.host.emit({ type: 'permission.resolved', requestId: uiId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId: uiId });
       closed = true;
     }
     for (const [uiId, flow] of [...this.questions.flowsIterable()]) {
@@ -131,8 +140,8 @@ export class ClaudeControlPlane {
       this.questions.finishFlow(uiId, {
         settleOutcome: 'cancelled',
         emitResolved: (settled, echo) => {
-          this.host.emit({
-            type: 'permission.resolved',
+          this.host.kernel.ingest({
+            kind: 'permission.resolved',
             requestId: settled.requestId,
             ...(echo ?? {}),
           });
@@ -174,16 +183,16 @@ export class ClaudeControlPlane {
               (optionId === undefined ? L('用户取消', 'User cancelled') : L('用户拒绝', 'User rejected')),
           },
     );
-    this.host.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
+    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, optionId, note: noteText });
     this.emitStatusAfterAnswer();
   }
 
   /** 用户应答权限/提问后回落会话状态：回合在跑（含注入回合）回 running，否则 idle。 */
   emitStatusAfterAnswer(): void {
     if (this.host.isPromptActive() || this.host.isInjectedTurnActive()) {
-      this.host.emit({ type: 'session.status', status: 'running' });
+      this.host.kernel.setStatus('running');
     } else if (!this.host.isDisposed()) {
-      this.host.emit({ type: 'session.status', status: 'idle' });
+      this.host.kernel.setStatus('idle');
     }
   }
 
@@ -322,8 +331,8 @@ export class ClaudeControlPlane {
       { optionId: 'allow_once', name: L('允许', 'Allow'), kind: 'allow_once' },
       { optionId: 'reject_once', name: L('拒绝', 'Reject'), kind: 'reject_once' },
     ];
-    this.host.emit({
-      type: 'permission.request',
+    this.host.kernel.ingest({
+      kind: 'permission.request',
       turnId: this.host.getTurnId(),
       requestId: uiId,
       isQuestion: false,
@@ -332,7 +341,7 @@ export class ClaudeControlPlane {
       planReview,
       options,
     });
-    this.host.emit({ type: 'session.status', status: 'awaiting' });
+    this.host.kernel.setStatus('awaiting');
     this.host.pauseTurnWatchdog();
   }
 
@@ -415,7 +424,7 @@ export class ClaudeControlPlane {
       body: detail || undefined,
       options,
     });
-    this.host.emit({ type: 'session.status', status: 'awaiting' });
+    this.host.kernel.setStatus('awaiting');
     this.host.pauseTurnWatchdog();
   }
 
@@ -490,7 +499,7 @@ export class ClaudeControlPlane {
         behavior: 'deny',
         message: optionId === 'skip' ? L('用户跳过', 'User skipped') : L('用户取消', 'User cancelled'),
       });
-      this.host.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
       this.emitStatusAfterAnswer();
       return;
     }
@@ -505,7 +514,7 @@ export class ClaudeControlPlane {
       'skip',
     );
     flow.answers[flow.questions[idx]!.question] = noteText ?? (Array.isArray(optionId) ? optionId.join(', ') : String(optionId));
-    this.host.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
+    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
@@ -544,8 +553,8 @@ export class ClaudeControlPlane {
         compatAudit.record('claude', 'rejected-method', 'steer:command_lifecycle', `state=${state}`);
         if (entry.confirmed) {
           log.warn('engine.claude', 'steer confirmed earlier was revoked by engine', { messageId, uuid, state });
-          this.host.emit({
-            type: 'system.notice',
+          this.host.kernel.ingest({
+            kind: 'system.notice',
             turnId: -1,
             text: L(
               '已注入的引导随后被引擎撤销（回合被中止或命令被取消），模型可能没有看到这条输入',
@@ -561,8 +570,8 @@ export class ClaudeControlPlane {
               state,
             });
           } else {
-            this.host.emit({
-              type: 'system.notice',
+            this.host.kernel.ingest({
+              kind: 'system.notice',
               turnId: -1,
               text: L(
                 '这条引导未送达引擎（命令被取消或被拒），模型没有看到它，请重新发送',
@@ -570,7 +579,7 @@ export class ClaudeControlPlane {
               ),
             });
           }
-          this.host.emit({ type: 'steer.cancelled', messageId, reason: entry.cancelPending ? 'user' : 'engine' });
+          this.host.kernel.ingest({ kind: 'steer.cancelled', messageId, reason: entry.cancelPending ? 'user' : 'engine' });
           if (entry.cancelPending) this.settleSteerCancel(uuid, 'cancelled');
         }
         return;
@@ -597,7 +606,7 @@ export class ClaudeControlPlane {
       if (entry.confirmed) continue;
       this.pendingSteerUuids.delete(uuid);
       if (entry.cancelPending) this.settleSteerCancel(uuid, 'cancelled');
-      this.host.emit({ type: 'steer.cancelled', messageId: entry.messageId, reason: 'engine' });
+      this.host.kernel.ingest({ kind: 'steer.cancelled', messageId: entry.messageId, reason: 'engine' });
       log.info('engine.claude', 'steer cancelled by aborted turn', { messageId: entry.messageId, uuid });
     }
   }
@@ -724,7 +733,7 @@ export class ClaudeControlPlane {
     }
     if (cancelled) {
       this.pendingSteerUuids.delete(uuid);
-      this.host.emit({ type: 'steer.cancelled', messageId: rec.messageId, reason: 'user' });
+      this.host.kernel.ingest({ kind: 'steer.cancelled', messageId: rec.messageId, reason: 'user' });
       log.info('engine.claude', 'steer cancelled by user', { messageId: rec.messageId, uuid });
       this.settleSteerCancel(uuid, 'cancelled');
       return;

@@ -1,19 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { ClaudeWorkflows } from './claudeWorkflows';
 
 function setup() {
   const events: EngineEvent[] = [];
-  const toolCards = new ToolCardController({ emit: (e) => events.push(e), getCwd: () => '/tmp/proj' });
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+  });
   const backgroundUsage = new TurnUsageAccumulator();
   const settled = new Set<string>();
   let bgDurationMs = 0;
   const workflows = new ClaudeWorkflows({
-    emit: (e) => events.push(e),
-    toolCards,
+    toolCards: kernel.toolCards,
     backgroundUsage,
     getCwd: () => '/tmp/proj',
     getTurnId: () => 1,

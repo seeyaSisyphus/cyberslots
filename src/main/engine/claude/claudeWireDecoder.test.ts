@@ -2,12 +2,17 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel, validateCanonicalFrame } from '../ir';
 import {
-  decodeClaudeEngineEventToCanonical,
+  TurnLifecycleKernel,
+  validateCanonicalFrame,
+  type PureWireDecoder,
+} from '../ir';
+import {
   decodeClaudeToolUpsertFrame,
   decodeClaudeWireFrame,
   decodeClaudeWireRecord,
+  decodeClaudeWireResult,
+  type ClaudeWireDecodeContext,
 } from './claudeWireDecoder';
 
 const CLAUDE_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'claude');
@@ -45,7 +50,9 @@ describe('claudeWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(validateCanonicalFrame(end)).toEqual({ ok: true });
 
     const emitted: EngineEvent[] = [];
-    const kernel = new CanonicalLifecycleKernel({
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'claude-test',
+      engine: 'claude',
       emit: (ev) => emitted.push(ev),
       toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'execute-only' },
     });
@@ -92,11 +99,50 @@ describe('claudeWireDecoder (pure wire -> CanonicalFrame)', () => {
         { type: 'result', is_error: false, stop_reason: 'end_turn', total_cost_usd: 0.01, usage: { input_tokens: 100 } },
         { turnId: 1, contextWindow: 200000 },
       ),
-      decodeClaudeEngineEventToCanonical({ type: 'session.status', status: 'idle' }),
     ];
     for (const frame of frames) {
       expect(validateCanonicalFrame(frame), `invalid ${frame.kind}`).toEqual({ ok: true });
     }
+  });
+
+  it('exposes PureWireDecoder contract via decodeClaudeWireResult + TurnLifecycleKernel', async () => {
+    const decoder: PureWireDecoder<unknown, ClaudeWireDecodeContext> = decodeClaudeWireResult;
+    const emitted: EngineEvent[] = [];
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'claude-wire-test',
+      engine: 'claude',
+      emit: (ev) => emitted.push(ev),
+      toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'execute-only' },
+    });
+
+    const handle = kernel.beginPrompt({ turnId: 1 });
+    expect(handle.initial).toEqual({
+      status: 'commandAccepted',
+      key: { sessionId: 'claude-wire-test', adapterEpoch: 1 },
+      turnId: 1,
+    });
+
+    const res = decoder(
+      { type: 'result', is_error: false, stop_reason: 'end_turn', usage: { input_tokens: 42 } },
+      { turnId: 1, contextWindow: 200000 },
+    );
+    expect(res.issues).toEqual([]);
+    expect(res.intents.length).toBeGreaterThan(0);
+    kernel.applyDecodeResult(res);
+
+    await expect(handle.whenSettled()).resolves.toMatchObject({
+      status: 'turnSettled',
+      turnId: 1,
+      stopReason: 'end_turn',
+    });
+
+    const nextHandle = kernel.beginPrompt({ turnId: 2 });
+    const bumped = kernel.advanceEpoch();
+    expect(bumped).toBe(2);
+    await expect(nextHandle.whenSettled()).resolves.toMatchObject({
+      status: 'commandRejected',
+      key: { sessionId: 'claude-wire-test', adapterEpoch: 1 },
+    });
   });
 
   it('decodes every recorded wire.jsonl scenario into valid CanonicalFrames', () => {

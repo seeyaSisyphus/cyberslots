@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PlanEntry } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { ClaudeAgentInit } from './claudeAgentInit';
 import { ClaudeMessageRouter } from './claudeMessageRouter';
@@ -10,16 +10,18 @@ import { ClaudeWorkflows } from './claudeWorkflows';
 
 function setup() {
   const events: EngineEvent[] = [];
-  const emit = (e: EngineEvent) => events.push(e);
-  const toolCards = new ToolCardController({
-    emit,
-    getCwd: () => '/tmp/proj',
-    cleanTitle: 'execute-only',
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
   });
+  const ingest = (f: Parameters<typeof kernel.ingest>[0]) => kernel.ingest(f);
+  const toolCards = kernel.toolCards;
   let lastApiInput = 0;
   const agentInit = new ClaudeAgentInit(
     {
-      emit,
+      ingest,
       toolCards,
       hasChild: () => false,
       send: () => true,
@@ -34,7 +36,6 @@ function setup() {
     {},
   );
   const workflows = new ClaudeWorkflows({
-    emit,
     toolCards,
     backgroundUsage: new TurnUsageAccumulator(),
     getCwd: () => '/tmp/proj',
@@ -47,7 +48,6 @@ function setup() {
     addBackgroundDurationMs: vi.fn(),
   });
   const subagents = new ClaudeSubagents({
-    emit,
     toolCards,
     getSessionId: () => 'sess-1',
     getTurnId: () => 1,
@@ -63,7 +63,7 @@ function setup() {
     finishTurn: vi.fn(),
   });
   const router = new ClaudeMessageRouter({
-    emit,
+    ingest,
     toolCards,
     subagents,
     workflows,

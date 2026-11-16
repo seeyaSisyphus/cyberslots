@@ -8,8 +8,8 @@
  *  · 直接复用于 `ClaudeAdapter`、各 `claude*Router` 与 `claudeWireDecoder.test.ts`。
  */
 
-import type { EngineEvent, PlanEntry, ToolCallStatus } from '@shared/types';
-import type { CanonicalFrame, CanonicalToolUpsertFrame, ToolCardFrameMode } from '../ir';
+import type { PlanEntry, ToolCallStatus } from '@shared/types';
+import type { CanonicalFrame, CanonicalToolUpsertFrame, ToolCardFrameMode, WireDecodeResult } from '../ir';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
 import {
   classifyResultError,
@@ -55,24 +55,6 @@ export function decodeClaudeToolUpsertFrame(
     ...rest,
     ...(locations === undefined ? {} : { locations: [...locations] }),
   };
-}
-
-/** 将 `ClaudeAdapter` 产生的标准协议 `EngineEvent` 映射为强类型 `CanonicalFrame`。 */
-export function decodeClaudeEngineEventToCanonical(
-  event: EngineEvent,
-  mode?: ToolCardFrameMode,
-): CanonicalFrame {
-  if (event.type === 'tool.upsert') {
-    const { type: _type, locations, ...rest } = event;
-    return {
-      kind: 'tool.upsert',
-      mode: mode ?? (isTerminalToolStatus(event.status) ? 'patch' : 'snapshot'),
-      ...rest,
-      ...(locations === undefined ? {} : { locations: [...locations] }),
-    };
-  }
-  const { type, ...rest } = event;
-  return { kind: type, ...rest } as CanonicalFrame;
 }
 
 function decodeAssistantContent(
@@ -284,4 +266,15 @@ export function decodeClaudeWireRecord(
     return decodeClaudeWireFrame(obj, ctx);
   }
   return [];
+}
+
+/** `PureWireDecoder` 契约入口：将 `wire.jsonl` 记录或裸载荷解码为 `WireDecodeResult { intents, issues }`。 */
+export function decodeClaudeWireResult(
+  record: unknown,
+  ctx: ClaudeWireDecodeContext = {},
+): WireDecodeResult {
+  return {
+    intents: decodeClaudeWireRecord(record, ctx),
+    issues: [],
+  };
 }

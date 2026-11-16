@@ -12,7 +12,7 @@ import type { captureTaskPrompt as CaptureTaskPromptFn } from '@shared/subagentT
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import { bucketsToBreakdown } from '../turnUsage';
@@ -44,7 +44,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 export interface ClaudeMessageRouterHost {
-  readonly emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   readonly subagents: ClaudeSubagents;
   readonly workflows: ClaudeWorkflows;
@@ -271,7 +271,7 @@ export class ClaudeMessageRouter {
           });
           this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
         } else {
-          this.host.emit({ type: 'text.delta', turnId, text });
+          this.host.ingest({ kind: 'text.delta', turnId, text });
         }
       }
     } else if (dtype === 'thinking_delta') {
@@ -286,7 +286,7 @@ export class ClaudeMessageRouter {
           });
           this.host.subagents.subagentStream(subagentId)?.pushThink(text, { line: false });
         } else {
-          this.host.emit({ type: 'thinking.delta', turnId, text });
+          this.host.ingest({ kind: 'thinking.delta', turnId, text });
         }
       }
     }
@@ -398,7 +398,7 @@ export class ClaudeMessageRouter {
     if (!subagentId) {
       if (name === 'ExitPlanMode' || name === 'exit_plan_mode') {
         const planText = String(input.plan ?? input.planText ?? '');
-        if (planText) this.host.emit({ type: 'plan.document', turnId, text: planText });
+        if (planText) this.host.ingest({ kind: 'plan.document', turnId, text: planText });
       }
       if ((name === 'TodoWrite' || name === 'todo_write') && Array.isArray(input.todos)) {
         const entries: PlanEntry[] = [];

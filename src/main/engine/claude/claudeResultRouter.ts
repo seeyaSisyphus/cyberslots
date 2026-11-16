@@ -8,7 +8,7 @@ import type { UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { TurnLifecycleKernel } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { approxUsage, isZeroBreakdown, type UsageBreakdown } from '../turnUsage';
 import type { ClaudeControlPlane } from './claudeControlPlane';
@@ -39,7 +39,7 @@ function asModelUsageMap(value: unknown): ModelUsageMap {
 }
 
 export interface ClaudeResultRouterHost {
-  readonly emit: EngineEventSink;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnEnded'>;
   readonly toolCards: ToolCardController;
   readonly subagents: ClaudeSubagents;
   readonly workflows: ClaudeWorkflows;
@@ -131,7 +131,7 @@ export class ClaudeResultRouter {
     if (isError) {
       const msg = String(ev.result ?? ev.error ?? subtype ?? L('运行失败', 'Run failed'));
       if (subtype !== 'error_during_execution') {
-        this.host.emit({ type: 'error', turnId, source: classifyResultError(msg), message: msg });
+        this.host.kernel.ingest({ kind: 'error', turnId, source: classifyResultError(msg), message: msg });
       }
     }
     const u = asRecord(ev.usage) ?? {};
@@ -322,8 +322,7 @@ export class ClaudeResultRouter {
       (usageHasData(this.host.subagents.lastUsage) ? this.host.subagents.lastUsage : undefined) ??
       (this.host.messageRouter.turnOutputChars ? approxUsage(this.host.messageRouter.turnOutputChars) : undefined);
     const goal = this.host.goalRuntime.goal;
-    this.host.emit({
-      type: 'turn.ended',
+    this.host.kernel.emitTurnEnded({
       turnId: this.host.getTurnId(),
       stopReason,
       backgroundKind: compacting
@@ -342,7 +341,7 @@ export class ClaudeResultRouter {
       resolvedModel: this.host.getResolvedModel(),
     });
     this.host.systemRouter.compactPromptActive = false;
-    if (injected && !this.host.isDisposed()) this.host.emit({ type: 'session.status', status: 'idle' });
+    if (injected && !this.host.isDisposed()) this.host.kernel.setStatus('idle');
     this.host.completeTurnDone();
     this.host.goalRuntime.onTurnFinished(compacting, stopReason);
   }

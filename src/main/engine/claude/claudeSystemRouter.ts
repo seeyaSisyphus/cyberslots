@@ -12,7 +12,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
 import { parseContextOverflowError } from '../contextOverflowError';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import type { ClaudeAgentInit } from './claudeAgentInit';
@@ -30,7 +30,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 const TUI_ONLY_COMMANDS = new Set(['color', 'theme', 'config', 'heapdump', 'team-onboarding']);
 
 export interface ClaudeSystemRouterHost {
-  readonly emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   readonly agentInit: ClaudeAgentInit;
   readonly controlPlane: ClaudeControlPlane;
@@ -171,8 +171,8 @@ export class ClaudeSystemRouter {
       if (ev.key === 'stop-hook-error' && this.host.goalRuntime.goal?.status === 'active') {
         if (!this.host.goalRuntime.recordStopHookFailure()) return;
         log.warn('engine.claude', 'stop hook error while goal active — continuation may not work');
-        this.host.emit({
-          type: 'system.notice',
+        this.host.ingest({
+          kind: 'system.notice',
           turnId: -1,
           text: L(
             '⚠ 引擎 Stop hook 报错，目标的自动续跑可能失效（常见于评估小模型不被当前代理支持）。',
@@ -209,8 +209,8 @@ export class ClaudeSystemRouter {
     });
     if (!this.apiRetryNoticeSent && this.consecutiveApiErrors >= API_ERROR_NOTICE_THRESHOLD) {
       this.apiRetryNoticeSent = true;
-      this.host.emit({
-        type: 'system.notice',
+      this.host.ingest({
+        kind: 'system.notice',
         turnId: this.host.getTurnId(),
         text: L('引擎连续请求失败，正在自动重试…', 'The engine is retrying after repeated request failures…'),
       });
@@ -246,8 +246,8 @@ export class ClaudeSystemRouter {
       .filter((n) => !TUI_ONLY_COMMANDS.has(n) && !n.startsWith('__'));
     const unique = [...new Set(cmds)];
     if (unique.length) {
-      this.host.emit({
-        type: 'commands.update',
+      this.host.ingest({
+        kind: 'commands.update',
         commands: unique.map((name) => ({ name })),
       });
     }
