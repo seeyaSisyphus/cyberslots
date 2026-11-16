@@ -11,7 +11,14 @@ import {
   antigravityQuotaLacksChannel,
   antigravityQuotaTone,
   antigravityVisibleAccounts,
+  groupOmpQuotaWindows,
   isAntigravityAccountSlot,
+  isOmpWeeklyWindow,
+  ompAccountStatusTone,
+  ompChannelFullName,
+  ompChannelMinPercent,
+  ompChannelShortName,
+  ompWindowPercent,
   type AntigravityAccountPoolSnapshot,
 } from './antigravity';
 
@@ -393,5 +400,54 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(antigravityQuotaExtraHigherChannels(proAccount, 'gemini')).toBe(2);
     expect(antigravityQuotaExtraHigherChannels(proAccount, 'thirdParty')).toBe(1);
     expect(antigravityQuotaExtraHigherChannels(proAccount, 'argon')).toBe(0);
+  });
+
+  it('OmpQuota 共享派生 helper：木桶最小值、健康三态、通道短/全名、周窗判断与分组排序', () => {
+    expect(ompWindowPercent({ remainingFraction: undefined })).toBeUndefined();
+    expect(ompWindowPercent({ remainingFraction: Number.NaN })).toBeUndefined();
+    expect(ompWindowPercent({ remainingFraction: 1.2 })).toBe(100);
+    expect(ompWindowPercent({ remainingFraction: -0.1 })).toBe(0);
+    expect(ompWindowPercent({ remainingFraction: 0.484 })).toBe(48);
+
+    expect(ompChannelMinPercent([])).toBeUndefined();
+    expect(ompChannelMinPercent([{ remainingFraction: undefined }])).toBeUndefined();
+    expect(ompChannelMinPercent([{ remainingFraction: 1 }, { remainingFraction: 0.24 }])).toBe(24);
+    expect(ompChannelMinPercent([{ remainingFraction: 1 }, { remainingFraction: 0 }])).toBe(0);
+
+    expect(ompAccountStatusTone([])).toBeUndefined();
+    expect(ompAccountStatusTone([{ remainingFraction: 0 }, { remainingFraction: 0 }])).toBe('err');
+    expect(ompAccountStatusTone([{ remainingFraction: 1 }, { remainingFraction: 0 }])).toBe('warn');
+    expect(ompAccountStatusTone([{ remainingFraction: 0.8 }, { remainingFraction: 0.3 }])).toBe('warn');
+    expect(ompAccountStatusTone([{ remainingFraction: 0.8 }, { remainingFraction: 0.31 }])).toBe('ok');
+
+    expect(ompChannelShortName('claude', 'Claude / GPT')).toBe('Claude');
+    expect(ompChannelShortName('gemini')).toBe('Gemini');
+    expect(ompChannelShortName('gemini-argon')).toBe('Argon');
+    expect(ompChannelShortName('custom', 'Custom Label')).toBe('Custom Label');
+    expect(ompChannelShortName('custom')).toBe('CUSTOM');
+    expect(ompChannelShortName()).toBe('Model');
+
+    expect(ompChannelFullName('claude', 'Claude / GPT')).toBe('Claude / GPT');
+    expect(ompChannelFullName('claude')).toBe('Claude');
+    expect(ompChannelFullName('gemini')).toBe('Gemini');
+    expect(ompChannelFullName('gemini-argon')).toBe('Gemini Argon');
+    expect(ompChannelFullName('custom')).toBe('CUSTOM');
+
+    const now = 1_700_000_000_000;
+    expect(isOmpWeeklyWindow({ windowId: 'weekly', resetsAt: undefined }, now)).toBe(true);
+    expect(isOmpWeeklyWindow({ windowId: '7d', resetsAt: undefined }, now)).toBe(true);
+    expect(isOmpWeeklyWindow({ windowId: '7day', resetsAt: undefined }, now)).toBe(true);
+    expect(isOmpWeeklyWindow({ windowId: '5h', resetsAt: now + 2 * 86_400_000 }, now)).toBe(true);
+    expect(isOmpWeeklyWindow({ windowId: '5h', resetsAt: now + 3_600_000 }, now)).toBe(false);
+
+    const grouped = groupOmpQuotaWindows([
+      { channel: 'gemini-argon', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 1, resetsAt: undefined, status: 'ok' },
+      { channel: 'gemini', windowId: '5h', windowLabel: '5h', remainingFraction: 0.8, resetsAt: undefined, status: 'ok' },
+      { channel: 'claude', channelLabel: 'Claude / GPT', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt: undefined, status: 'ok' },
+      { family: 'gemini', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.4, resetsAt: undefined, status: 'ok' },
+    ]);
+    expect(grouped.map((g) => g.channel)).toEqual(['claude', 'gemini', 'gemini-argon']);
+    expect(grouped[0]?.channelLabel).toBe('Claude / GPT');
+    expect(grouped[1]?.windows).toHaveLength(2);
   });
 });

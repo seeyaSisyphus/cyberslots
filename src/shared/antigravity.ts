@@ -373,6 +373,84 @@ export function antigravityAccountQuotaSummary(
   return out;
 }
 
+export interface OmpAccountChannelGroup {
+  channel: string;
+  /** 通道展示名覆盖（如 thirdParty 归入 claude 后展示「Claude / GPT」）。 */
+  channelLabel?: string;
+  windows: OmpQuotaWindow[];
+}
+
+const OMP_CHANNEL_ORDER: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 2 };
+
+/** 判断 OmpQuotaWindow 是否为 7 天（weekly）滚动窗。 */
+export function isOmpWeeklyWindow(w: Pick<OmpQuotaWindow, 'windowId' | 'resetsAt'>, now = Date.now()): boolean {
+  const lo = w.windowId.toLowerCase();
+  if (lo === 'weekly' || lo === '7d' || lo === '7day') return true;
+  if (w.resetsAt && w.resetsAt - now > 86_400_000) return true;
+  return false;
+}
+
+/** 归一化 OmpQuotaWindow 剩余百分比（0–100 整数；无有效值返回 undefined）。 */
+export function ompWindowPercent(w: Pick<OmpQuotaWindow, 'remainingFraction'>): number | undefined {
+  if (w.remainingFraction == null || !Number.isFinite(w.remainingFraction)) return undefined;
+  return Math.max(0, Math.min(100, Math.round(w.remainingFraction * 100)));
+}
+
+/** 通道最低剩余比例（统一木桶口径：`min(5h, 7d)`，单窗口通道自然等于自身）。 */
+export function ompChannelMinPercent(
+  windows: ReadonlyArray<Pick<OmpQuotaWindow, 'remainingFraction'>>,
+): number | undefined {
+  const remains = windows.map(ompWindowPercent).filter((v): v is number => v !== undefined);
+  return remains.length > 0 ? Math.min(...remains) : undefined;
+}
+
+/** 账号汇总健康状态（双端共用）：全健康(>30%)→ok、含低余量(≤30%)→warn、全耗尽(≤0%)→err。 */
+export function ompAccountStatusTone(
+  windows: ReadonlyArray<Pick<OmpQuotaWindow, 'remainingFraction'>>,
+): AntigravityQuotaTone | undefined {
+  const remains = windows.map(ompWindowPercent).filter((v): v is number => v !== undefined);
+  if (remains.length === 0) return undefined;
+  if (remains.every((v) => v <= 0)) return 'err';
+  if (remains.some((v) => v <= 30)) return 'warn';
+  return 'ok';
+}
+
+/** 通道紧凑短名（双端用量卡片行首展示：Claude / Gemini / Argon）。 */
+export function ompChannelShortName(channel?: string, channelLabel?: string): string {
+  if (channel === 'claude') return 'Claude';
+  if (channel === 'gemini') return 'Gemini';
+  if (channel === 'gemini-argon') return 'Argon';
+  return channelLabel ?? (channel ? channel.toUpperCase() : 'Model');
+}
+
+/** 通道完整展示名（桌面端悬浮提示用：Claude / GPT、Gemini、Gemini Argon）。 */
+export function ompChannelFullName(channel?: string, channelLabel?: string): string {
+  if (channelLabel) return channelLabel;
+  if (channel === 'claude') return 'Claude';
+  if (channel === 'gemini') return 'Gemini';
+  if (channel === 'gemini-argon') return 'Gemini Argon';
+  return channel ? channel.toUpperCase() : 'Model';
+}
+
+/**
+ * 按通道分组 OmpQuotaWindow（不是按 family）：argon 与 gemini 主池同属 gemini，
+ * 只有 channel 能区分；旧版投影无 channel 时回落 family。
+ */
+export function groupOmpQuotaWindows(windows: readonly OmpQuotaWindow[]): OmpAccountChannelGroup[] {
+  const grouped: Record<string, OmpQuotaWindow[]> = {};
+  for (const w of windows) {
+    const c = w.channel ?? w.family ?? 'claude';
+    (grouped[c] ??= []).push(w);
+  }
+  return Object.keys(grouped)
+    .sort((a, b) => (OMP_CHANNEL_ORDER[a] ?? 99) - (OMP_CHANNEL_ORDER[b] ?? 99))
+    .map((channel) => ({
+      channel,
+      channelLabel: grouped[channel]!.find((w) => w.channelLabel)?.channelLabel,
+      windows: grouped[channel]!,
+    }));
+}
+
 /** 合并多份 Antigravity 模型目录（跨账号去重、补全展示名与思考档位并集）。 */
 export function mergeAntigravityCatalogModels(
   ...lists: ReadonlyArray<readonly AntigravityCatalogModelView[] | undefined>

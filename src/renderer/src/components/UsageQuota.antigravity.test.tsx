@@ -52,9 +52,9 @@ function poolFor(slot: AntigravityAccountSlotId, remainingFraction: number): Ant
   };
 }
 
-describe('OmpAccountsGrid · Antigravity 账号标签与通道展示名', () => {
-  it('优先用 label 展示与作 key，channelLabel 覆盖通道徽标，缺省时回落旧行为', async () => {
-    const resetsAt = Date.now() + 2 * 3_600_000 + 5 * 60_000;
+describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', () => {
+  it('优先用 label 展示，通道精简为 Claude/Gemini/Argon，右对齐无进度条且水位按 min(5h,7d)', async () => {
+    const resetsAt = Date.now() + 2 * 3_600_000 + 5 * 60_000 + 30_000;
     const data: OmpQuota = {
       ok: true,
       queriedAt: 1,
@@ -63,7 +63,8 @@ describe('OmpAccountsGrid · Antigravity 账号标签与通道展示名', () => 
           label: '账号 1',
           email: 'hidden@example.com',
           windows: [
-            { channel: 'claude', channelLabel: 'Claude / GPT', windowId: '5h', windowLabel: '5h', remainingFraction: 0.82, resetsAt, status: 'ok' },
+            { channel: 'claude', channelLabel: 'Claude / GPT', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt, status: 'ok' },
+            { channel: 'claude', channelLabel: 'Claude / GPT', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.25, resetsAt: undefined, status: 'ok' },
             { channel: 'gemini', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.4, resetsAt: undefined, status: 'ok' },
             { channel: 'gemini-argon', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.65, resetsAt: undefined, status: 'ok' },
           ],
@@ -71,7 +72,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与通道展示名', () => 
         {
           email: 'legacy@example.com',
           windows: [
-            { channel: 'gemini', windowId: '5h', windowLabel: '5h', remainingFraction: 0.12, resetsAt: undefined, status: 'ok' },
+            { channel: 'gemini', windowId: '5h', windowLabel: '5h', remainingFraction: 0, resetsAt: undefined, status: 'exhausted' },
           ],
         },
       ],
@@ -83,14 +84,43 @@ describe('OmpAccountsGrid · Antigravity 账号标签与通道展示名', () => 
     const text = container.textContent ?? '';
     expect(text).toContain('账号 1');
     expect(text).not.toContain('hidden@example.com');
-    expect(text).toContain('Claude / GPT');
-    expect(text).toContain('Gemini Argon');
+    expect(text).toContain('Claude');
+    expect(text).not.toContain('Claude / GPT');
+    expect(text).toContain('Argon');
+    expect(text).not.toContain('Gemini Argon');
     expect(text).toContain('legacy@example.com');
-    // 缺省 channelLabel 的旧数据仍走既有 Gemini 徽标（两个账号各一组）
     expect(text.match(/Gemini/g)?.length).toBeGreaterThanOrEqual(2);
-    expect(text).toContain('82%');
-    expect(text).toContain('12%');
-    expect(text).toMatch(/\(\d+h\d+m\)/);
+    expect(text).toContain('100%');
+    expect(text).toContain('25%');
+    expect(text).toContain('0%');
+    expect(text).toMatch(/恢复 \d+h\d+m/);
+
+    // 3 列桌面网格外壳 + 卡内右对齐网格 + 无水平进度条
+    const outerGrid = container.firstElementChild as HTMLElement;
+    expect(outerGrid.className).toContain('lg:grid-cols-3');
+    const innerGrids = [...container.querySelectorAll('.tabular-nums')];
+    expect(innerGrids[0]?.className).toContain('grid-cols-[1fr_auto_auto_minmax(56px,auto)]');
+    expect(innerGrids[1]?.className).toContain('grid-cols-[1fr_auto_auto]');
+    const bars = [...container.querySelectorAll('[style]')].filter((el) => /^\d+%$/.test((el as HTMLElement).style.width));
+    expect(bars).toEqual([]);
+
+    // 水位按通道 min(5h, 7d) 绘制且双窗口通道跨行垂直居中（1 / span 2）
+    const levels = [...container.querySelectorAll('svg[data-quota-level]')].map((el) => ({
+      level: el.getAttribute('data-quota-level'),
+      tone: el.getAttribute('data-quota-tone'),
+    }));
+    expect(levels).toEqual([
+      { level: '25', tone: 'warn' },
+      { level: '40', tone: 'ok' },
+      { level: '65', tone: 'ok' },
+      { level: '0', tone: 'err' },
+    ]);
+    const claudeCell = [...container.querySelectorAll('span')].find((el) => el.textContent === 'Claude')?.parentElement;
+    expect(claudeCell?.style.gridRow).toBe('1 / span 2');
+
+    // 账号级三态健康圆点：账号 1 含 25% → warn；账号 2 全 0% → err
+    const dots = [...container.querySelectorAll('[data-account-tone]')].map((el) => el.getAttribute('data-account-tone'));
+    expect(dots).toEqual(['warn', 'err']);
   });
 
   it('pending 账号先出卡：显示账号名与查询中，不显示空额度', async () => {

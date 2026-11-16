@@ -197,9 +197,11 @@ describe('UsageView 折线图图例点击显隐', () => {
 
     expect(container.textContent).toContain('Antigravity');
     expect(container.textContent).toContain('账号 1');
-    expect(container.textContent).toContain('Claude / GPT');
-    expect(container.textContent).toContain('Gemini Argon');
+    expect(container.textContent).toContain('Claude');
+    expect(container.textContent).toContain('Gemini');
+    expect(container.textContent).toContain('Argon');
     expect(container.textContent).toContain('82%');
+    expect(container.querySelectorAll('svg[data-quota-level]').length).toBe(3);
 
     const heading = [...container.querySelectorAll('h2')].find((item) => item.textContent === 'Antigravity')!;
     const refresh = heading.parentElement?.querySelector('button');

@@ -153,6 +153,16 @@
       "exports": ["ModelList"],
       "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "QuotaLevelGlyph",
+      "shared": "src/shared-ui/components/QuotaLevelGlyph.tsx",
+      "desktop": "src/renderer/src/components/QuotaLevelGlyph.tsx",
+      "mobile": "mobile/src/components/QuotaLevelGlyph.tsx",
+      "exports": ["QuotaLevelGlyph"],
+      "extraExports": ["QUOTA_TONE_CSS"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

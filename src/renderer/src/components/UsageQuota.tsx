@@ -5,12 +5,24 @@
  * - UsageQuickButton：侧栏底部入口（悬浮 → 今日用量精简小窗；点击 → 用量大窗）
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
+import { QuotaLevelGlyph } from './QuotaLevelGlyph';
 import { Tip } from './Tip';
 
 
-import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import {
+  antigravityQuotaTone,
+  groupOmpQuotaWindows,
+  isOmpWeeklyWindow,
+  ompAccountStatusTone,
+  ompChannelFullName,
+  ompChannelMinPercent,
+  ompChannelShortName,
+  ompWindowPercent,
+  type AntigravityAccountPoolSnapshot,
+  type AntigravityQuotaTone,
+} from '@shared/antigravity';
 import type { OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
@@ -150,25 +162,16 @@ export function useAntigravityAccountPool(active: boolean): {
   return { pool, refreshing: refreshing || pool?.refreshing === true, error, refresh };
 }
 
-/** windowId/resetsAt → 是否为 7d/weekly 周额度窗口。 */
-function isWeekly(w: OmpQuotaWindow): boolean {
-  const lo = w.windowId.toLowerCase();
-  if (lo === 'weekly' || lo === '7d' || lo === '7day') return true;
-  if (w.resetsAt && w.resetsAt - Date.now() > 86_400_000) return true;
-  return false;
-}
-
 /** window 智能本地化标签（区分 5小时 与 7天周额度）。 */
 function windowLabel(w: OmpQuotaWindow, t: (k: MsgKey) => string): string {
-  if (isWeekly(w)) return t('quota7d');
+  if (isOmpWeeklyWindow(w)) return t('quota7d');
   const lo = w.windowId.toLowerCase();
   // OMP 对接 Google Antigravity 的短期滚动窗（命名为 daily）统一恒定归一为 5小时
   if (lo === '5h' || lo === '5hour' || lo === 'daily') return t('quota5h');
   return w.windowLabel || w.windowId;
 }
 
-/** 通道 → 徽标样式/名称。`gemini-argon` 是 Gemini 4 Argon 独立周桶，
- *  与 Gemini 主池分组展示（方案 B：独立第 3 徽标组），色相用紫青与主池蓝拉开。 */
+/** 通道 → 徽标样式/名称（供紧凑列表行 OmpQuotaRow 使用）。 */
 function channelTheme(channel?: string): { badge: string; name: string } {
   if (channel === 'gemini-argon') {
     return {
@@ -194,31 +197,17 @@ function channelTheme(channel?: string): { badge: string; name: string } {
   };
 }
 
-interface AccountChannelGroup {
-  channel: string;
-  /** 通道展示名覆盖（如 thirdParty 归入 claude 后展示「Claude / GPT」）。 */
-  channelLabel?: string;
-  windows: OmpQuotaWindow[];
-}
+const TONE_TEXT_CLS: Record<AntigravityQuotaTone, string> = {
+  ok: 'text-ok',
+  warn: 'text-warn',
+  err: 'text-err',
+};
 
-const CHANNEL_ORDER: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 2 };
-
-/** 按通道分组（不是按 family）：argon 与 gemini 主池 family 同为 gemini，
- *  只有 channel 能区分；旧版桌面投影无 channel 时回落 family。 */
-function groupWindowsByChannel(windows: OmpQuotaWindow[]): AccountChannelGroup[] {
-  const grouped: Record<string, OmpQuotaWindow[]> = {};
-  for (const w of windows) {
-    const c = w.channel ?? w.family ?? 'claude';
-    (grouped[c] ??= []).push(w);
-  }
-  return Object.keys(grouped)
-    .sort((a, b) => (CHANNEL_ORDER[a] ?? 99) - (CHANNEL_ORDER[b] ?? 99))
-    .map((channel) => ({
-      channel,
-      channelLabel: grouped[channel]!.find((w) => w.channelLabel)?.channelLabel,
-      windows: grouped[channel]!,
-    }));
-}
+const TONE_DOT_CLS: Record<AntigravityQuotaTone, string> = {
+  ok: 'bg-ok',
+  warn: 'bg-warn',
+  err: 'bg-err',
+};
 
 /** omp Claude 余量行：全量列出所有已登录 Google 账号，每账号 email + 时间窗余量。
  *  5h 用 Clock 图标，7d 用 CalendarDays 图标视觉区分。
@@ -245,7 +234,7 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                     const remain = Math.max(0, Math.round((w.remainingFraction ?? 0) * 100));
                     const cd = countdown(w.resetsAt);
                     const label = windowLabel(w, t);
-                    const weekly = isWeekly(w);
+                    const weekly = isOmpWeeklyWindow(w);
                     const WinIcon = weekly ? CalendarDays : Clock;
                     const famTheme = channelTheme(w.channel ?? w.family);
                     const key = `${w.channel ?? w.family ?? ''}-${w.windowId}`;
@@ -293,11 +282,10 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
   );
 }
 
-/** omp / Antigravity 账号卡片网格（大窗专用）：每个账号一张卡。
- *  标题优先 `label`（如 Antigravity 槽位名），缺省回落 email。
- *  有余量账号 border-accent/50，耗尽账号 border-line。resetsAt → countdown 字符串。
- *  5h/7d 用不同图标（Clock / CalendarDays）+ 标签色区分；`channelLabel` 覆盖通道徽标。
- *  仅 1 个 window 时内部单列排布，消除右侧空白。 */
+/** omp / Antigravity 账号卡片网格（大窗专用）：方案 A 3 列卡片 + 卡内水位胶囊与右对齐网格。
+ *  标题优先 `label`（如邮箱或槽位名），缺省回落 email；
+ *  右侧三列贴卡右边缘对齐（时间窗 / 百分比 / 恢复倒计时），去进度条与外框徽标；
+ *  左侧水位胶囊统一按通道 `min(5h, 7d)` 绘制，跨双窗口时垂直居中，悬停展示完整通道名。 */
 export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
   const t = useT();
   if (!data.ok) {
@@ -310,8 +298,8 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
       {data.accounts.map((account, i) => {
         const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
-        const hasCd = account.windows.some((w) => Boolean(countdown(w.resetsAt)));
-        const groups = groupWindowsByChannel(account.windows);
+        const statusTone = ompAccountStatusTone(account.windows);
+        const groups = groupOmpQuotaWindows(account.windows);
         const title = account.label ?? account.email;
         if (account.pending) {
           return (
@@ -319,13 +307,27 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
               <div className="mb-2 flex items-center justify-between gap-2">
                 <div className="min-w-0 truncate text-[12px] font-semibold text-ink">{title ?? '—'}</div>
               </div>
-              <div className="flex flex-1 items-center gap-2 rounded-lg bg-bg-panel/80 p-2.5 text-[11px] text-ink-faint">
+              <div className="flex flex-1 items-center gap-2 rounded-lg bg-bg-panel/80 px-3 py-2.5 text-[11px] text-ink-faint">
                 <BrandSpinner size={12} color="var(--accent)" />
                 {t('quotaLoading')}
               </div>
             </div>
           );
         }
+
+        const cdByWindow = new Map(account.windows.map((w) => [w, countdown(w.resetsAt)]));
+        const hasAnyCd = [...cdByWindow.values()].some(Boolean);
+        let nextRow = 1;
+        const channelLayouts = groups.map((g, gi) => {
+          const spacerRow = gi > 0 ? nextRow++ : undefined;
+          const startRow = nextRow;
+          nextRow += g.windows.length;
+          return { group: g, spacerRow, startRow };
+        });
+        const gridCols = hasAnyCd
+          ? 'grid-cols-[1fr_auto_auto_minmax(56px,auto)]'
+          : 'grid-cols-[1fr_auto_auto]';
+
         return (
           <div
             key={title ?? i}
@@ -333,74 +335,99 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
               hasRemain ? 'border-accent/40 bg-accent/[0.03]' : 'border-line bg-bg'
             }`}
           >
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <Tip content={title} side="bottom">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <Tip content={title} side="bottom" align="start" onlyOverflow>
                 <div className="min-w-0 truncate text-[12px] font-semibold text-ink">
                   {title ?? '—'}
                 </div>
               </Tip>
-              {hasRemain && (
-                <Tip content={t('quotaLeft')}>
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
-                </Tip>
+              {statusTone && (
+                <span
+                  data-account-tone={statusTone}
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_DOT_CLS[statusTone]}`}
+                />
               )}
             </div>
 
-            <div className="flex flex-1 flex-col gap-2.5 rounded-lg bg-bg-panel/80 p-2.5">
+            <div className="flex-1 rounded-lg bg-bg-panel/80 px-3 py-2.5">
               {groups.length > 0 ? (
-                groups.map((g) => {
-                  const theme = channelTheme(g.channel);
-                  return (
-                    <div key={g.channel} className="flex flex-col gap-1.5">
-                      <div className="flex items-center justify-between">
-                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold ${theme.badge}`}>
-                          {g.channelLabel ?? theme.name}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-1 gap-2">
-                        {g.windows.map((w) => {
-                          const remain = w.remainingFraction !== undefined
-                            ? Math.max(0, Math.round(w.remainingFraction * 100))
-                            : undefined;
-                          const color = remain === undefined ? 'text-ink-faint'
-                            : remain > 30 ? 'text-ok' : remain > 10 ? 'text-warn' : 'text-err';
-                          const bar = remain === undefined ? 'bg-ink-faint/20'
-                            : remain > 30 ? 'bg-ok' : remain > 10 ? 'bg-warn' : 'bg-err';
+                <div className={`grid ${gridCols} items-baseline gap-x-2.5 gap-y-0.5 tabular-nums`}>
+                  {channelLayouts.map(({ group: g, spacerRow, startRow }) => {
+                    const shortName = ompChannelShortName(g.channel, g.channelLabel);
+                    const fullName = ompChannelFullName(g.channel, g.channelLabel);
+                    const minRemain = ompChannelMinPercent(g.windows);
+                    const spanCount = g.windows.length;
+                    return (
+                      <Fragment key={g.channel}>
+                        {spacerRow !== undefined && (
+                          <div
+                            aria-hidden="true"
+                            className="h-2"
+                            style={{ gridColumn: '1 / -1', gridRow: spacerRow }}
+                          />
+                        )}
+                        <Tip content={fullName} side="top" align="start" disabled={fullName === shortName}>
+                          <div
+                            className="flex min-w-0 items-center gap-2 self-center pr-2"
+                            style={{
+                              gridColumn: 1,
+                              gridRow: spanCount > 1 ? `${startRow} / span ${spanCount}` : startRow,
+                            }}
+                          >
+                            {minRemain != null ? (
+                              <QuotaLevelGlyph percent={minRemain} tone={antigravityQuotaTone(minRemain)} />
+                            ) : (
+                              <span
+                                className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-faint"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="truncate text-[12px] font-medium text-ink-soft">
+                              {shortName}
+                            </span>
+                          </div>
+                        </Tip>
+                        {g.windows.map((w, wi) => {
+                          const remain = ompWindowPercent(w);
+                          const color = remain == null ? 'text-ink-faint' : TONE_TEXT_CLS[antigravityQuotaTone(remain)];
+                          const cd = cdByWindow.get(w);
                           const label = windowLabel(w, t);
-                          const weekly = isWeekly(w);
-                          const WinIcon = weekly ? CalendarDays : Clock;
-                          const cd = countdown(w.resetsAt);
+                          const row = startRow + wi;
                           return (
-                            <div key={w.windowId} className="min-w-0">
-                              <div className="flex items-baseline justify-between gap-1 text-[11px]">
-                                <span className={`flex min-w-0 items-baseline gap-1 truncate font-medium ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
-                                  <WinIcon size={10} className="shrink-0 self-center" />
-                                  <span>{label}</span>
-                                </span>
-                                <span className="flex shrink-0 items-baseline gap-1.5">
-                                  <span className={`w-[34px] shrink-0 text-right font-mono font-semibold tabular-nums ${color}`}>
-                                    {remain !== undefined ? `${remain}%` : '—'}
+                            <Fragment key={`${w.channel ?? ''}-${w.windowId}`}>
+                              <span
+                                className="self-baseline text-[11px] text-ink-faint"
+                                style={{ gridColumn: 2, gridRow: row }}
+                              >
+                                {label}
+                              </span>
+                              <span
+                                className={`justify-self-end self-baseline text-right text-[12.5px] font-semibold ${color}`}
+                                style={{ gridColumn: 3, gridRow: row }}
+                              >
+                                {remain != null ? `${remain}%` : '—'}
+                              </span>
+                              {hasAnyCd && (
+                                <Tip
+                                  content={w.resetsAt ? new Date(w.resetsAt).toLocaleString() : ''}
+                                  side="top"
+                                  disabled={!cd || !w.resetsAt}
+                                >
+                                  <span
+                                    className="justify-self-start self-baseline text-left text-[10.5px] text-ink-faint"
+                                    style={{ gridColumn: 4, gridRow: row }}
+                                  >
+                                    {cd ? `${t('quotaResetsIn')} ${cd}` : ''}
                                   </span>
-                                  {hasCd && (
-                                    <span className="w-[48px] shrink-0 text-right text-[10px] tabular-nums text-ink-faint">
-                                      {cd ? `(${cd})` : ''}
-                                    </span>
-                                  )}
-                                </span>
-                              </div>
-                              <div className="relative mt-1 h-1.5 overflow-hidden rounded-full bg-bg-active/60">
-                                <span
-                                  className={`absolute inset-y-0 left-0 rounded-full ${bar} transition-[width] duration-500`}
-                                  style={{ width: `${remain ?? 0}%` }}
-                                />
-                              </div>
-                            </div>
+                                </Tip>
+                              )}
+                            </Fragment>
                           );
                         })}
-                      </div>
-                    </div>
-                  );
-                })
+                      </Fragment>
+                    );
+                  })}
+                </div>
               ) : (
                 <div className="text-[11px] text-ink-faint">—</div>
               )}

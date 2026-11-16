@@ -5,7 +5,7 @@
  * 分模型明细 + 自绘 SVG 趋势图。数据通过远程 RPC `usage.stats` 从桌面主进程获取。
  */
 
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, LayoutGrid, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
@@ -17,12 +17,18 @@ import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
+import { QUOTA_TONE_CSS, QuotaLevelGlyph } from './QuotaLevelGlyph';
 import {
   antigravityAccountPoolToOmpQuota,
   antigravityQuotaTone,
   antigravityVisibleAccounts,
+  groupOmpQuotaWindows,
+  isOmpWeeklyWindow,
+  ompAccountStatusTone,
+  ompChannelMinPercent,
+  ompChannelShortName,
+  ompWindowPercent,
   type AntigravityAccountPoolSnapshot,
-  type AntigravityQuotaTone,
 } from '@shared/antigravity';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
@@ -758,130 +764,22 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
   );
 }
 
-const QUOTA_TONE_CSS: Record<AntigravityQuotaTone, string> = {
-  ok: 'var(--ok)',
-  warn: 'var(--warn)',
-  err: 'var(--err)',
-};
-
-/** 通道短展示名（手机用量页保持精简：Claude / Gemini / Argon）。 */
-function mobileChannelName(channel?: string, channelLabel?: string): string {
-  if (channel === 'claude') return 'Claude';
-  if (channel === 'gemini') return 'Gemini';
-  if (channel === 'gemini-argon') return 'Argon';
-  return channelLabel ?? (channel ? channel.toUpperCase() : 'Model');
-}
-
-function windowPercent(w: OmpQuotaWindow): number | undefined {
-  if (w.remainingFraction == null || !Number.isFinite(w.remainingFraction)) return undefined;
-  return Math.max(0, Math.min(100, Math.round(w.remainingFraction * 100)));
-}
-
-/** 通道最低剩余比例（统一口径：`min(5h, 7d)`，单窗口通道自然等于自身）。 */
-function channelMinPercent(windows: OmpQuotaWindow[]): number | undefined {
-  const remains = windows.map(windowPercent).filter((v): v is number => v !== undefined);
-  return remains.length > 0 ? Math.min(...remains) : undefined;
-}
-
-/** 极简垂直水位胶囊：圆角玻璃框 + 从底向上按木桶最小值填充的液面与健康色阶。 */
-function QuotaLevelGlyph({ percent }: { percent: number }): JSX.Element {
-  const clipId = `quota-tank-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
-  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
-  const tone = antigravityQuotaTone(clamped);
-  const color = QUOTA_TONE_CSS[tone];
-  const innerX = 2.1;
-  const innerY = 2.1;
-  const innerW = 5.8;
-  const innerH = 9.8;
-  const fillH = clamped <= 0 ? 0 : Math.max(1.8, (clamped / 100) * innerH);
-  const fillY = innerY + (innerH - fillH);
-  const borderColor =
-    tone === 'err'
-      ? 'color-mix(in srgb, var(--err) 72%, var(--line))'
-      : `color-mix(in srgb, ${color} 45%, var(--line))`;
-  const trackBg =
-    clamped <= 0
-      ? 'color-mix(in srgb, var(--err) 10%, transparent)'
-      : 'color-mix(in srgb, var(--line) 24%, transparent)';
-
-  return (
-    <svg
-      width="10"
-      height="14"
-      viewBox="0 0 10 14"
-      fill="none"
-      aria-hidden="true"
-      data-quota-level={clamped}
-      data-quota-tone={tone}
-      className="shrink-0"
-    >
-      <defs>
-        <clipPath id={clipId}>
-          <rect x={innerX} y={innerY} width={innerW} height={innerH} rx="1.4" />
-        </clipPath>
-      </defs>
-      <rect
-        x="0.8"
-        y="0.8"
-        width="8.4"
-        height="12.4"
-        rx="2.6"
-        fill={trackBg}
-        stroke={borderColor}
-        strokeWidth="1.15"
-      />
-      {fillH > 0 && (
-        <g clipPath={`url(#${clipId})`}>
-          <rect x={innerX} y={fillY} width={innerW} height={fillH} fill={color} fillOpacity={0.86} />
-          {clamped < 96 && <rect x={innerX} y={fillY} width={innerW} height="0.9" fill={color} />}
-        </g>
-      )}
-    </svg>
-  );
-}
-
-/** 账号汇总状态圆点色：全健康(>30%)→绿、含低余量/部分耗尽→琥珀、全耗尽→红。 */
-function accountStatusColor(windows: OmpQuotaWindow[]): string | undefined {
-  const remains = windows.map(windowPercent).filter((v): v is number => v !== undefined);
-  if (remains.length === 0) return undefined;
-  if (remains.every((v) => v <= 0)) return 'var(--err)';
-  if (remains.some((v) => v <= 30)) return 'var(--warn)';
-  return 'var(--ok)';
-}
-
 function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
-  const lo = w.windowId.toLowerCase();
-  if (lo === 'weekly' || lo === '7d' || lo === '7day' || (w.resetsAt && w.resetsAt - Date.now() > 86_400_000)) {
+  if (isOmpWeeklyWindow(w)) {
     return lang === 'zh' ? '7天' : '7d';
   }
+  const lo = w.windowId.toLowerCase();
   if (lo === '5h' || lo === '5hour' || lo === 'daily') {
     return lang === 'zh' ? '5小时' : '5h';
   }
   return w.windowLabel || w.windowId;
 }
 
-/** 按通道分组（不是 family）：argon 与 gemini 主池 family 同为 gemini，
- *  只有 channel 能区分；旧版桌面投影无 channel 时回落 family。 */
-function groupMobileWindows(windows: OmpQuotaWindow[]): Array<{ channel: string; channelLabel?: string; windows: OmpQuotaWindow[] }> {
-  const grouped: Record<string, OmpQuotaWindow[]> = {};
-  for (const w of windows) {
-    const c = w.channel ?? w.family ?? 'claude';
-    (grouped[c] ??= []).push(w);
-  }
-  const order: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 2 };
-  return Object.keys(grouped)
-    .sort((a, b) => (order[a] ?? 99) - (order[b] ?? 99))
-    .map((channel) => ({
-      channel,
-      channelLabel: grouped[channel]!.find((w) => w.channelLabel)?.channelLabel,
-      windows: grouped[channel]!,
-    }));
-}
-
 export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: string }): JSX.Element {
-  const groups = groupMobileWindows(account.windows);
+  const groups = groupOmpQuotaWindows(account.windows);
   const title = account.label ?? account.email;
-  const statusColor = accountStatusColor(account.windows);
+  const statusTone = ompAccountStatusTone(account.windows);
+  const statusColor = statusTone ? QUOTA_TONE_CSS[statusTone] : undefined;
   if (account.pending) {
     return (
       <div className="px-3 py-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
@@ -926,8 +824,8 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
       )}
       <div className={`grid ${gridCols} items-baseline gap-x-2.5 gap-y-0.5 tabular-nums`}>
         {channelLayouts.map(({ group: g, spacerRow, startRow }) => {
-          const channelName = mobileChannelName(g.channel, g.channelLabel);
-          const minRemain = channelMinPercent(g.windows);
+          const channelName = ompChannelShortName(g.channel, g.channelLabel);
+          const minRemain = ompChannelMinPercent(g.windows);
           const spanCount = g.windows.length;
           return (
             <Fragment key={g.channel}>
@@ -946,7 +844,7 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
                 }}
               >
                 {minRemain != null ? (
-                  <QuotaLevelGlyph percent={minRemain} />
+                  <QuotaLevelGlyph percent={minRemain} tone={antigravityQuotaTone(minRemain)} />
                 ) : (
                   <span
                     className="h-1.5 w-1.5 shrink-0 rounded-full"
@@ -959,7 +857,7 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
                 </span>
               </div>
               {g.windows.map((w, wi) => {
-                const remain = windowPercent(w);
+                const remain = ompWindowPercent(w);
                 const color = remain == null ? 'var(--ink-faint)' : QUOTA_TONE_CSS[antigravityQuotaTone(remain)];
                 const cd = cdByWindow.get(w);
                 const label = mobileWindowLabel(w, lang);
