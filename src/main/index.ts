@@ -861,6 +861,9 @@ function startApp(): void {
     sessions.registerPermissionHandler('xagent:', (requestId, optionId, note) =>
       xagent?.answerPermission(requestId, optionId, note) ?? false,
     );
+    sessions.registerSubagentCancelHandler('xagent:', async (subagentId, sessionId) =>
+      xagent?.cancelTaskFromUi(subagentId.slice('xagent:'.length), sessionId) ?? false,
+    );
     // 锁屏状态：powerMonitor 事件维护布尔（默认 false），锁屏下 computer 写
     // 动作直接拒绝（SendInput 在 Winlogon 安全桌面下静默丢失）。
     let screenLocked = false;

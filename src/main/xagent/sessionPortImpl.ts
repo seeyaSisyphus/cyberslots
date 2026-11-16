@@ -11,8 +11,16 @@ import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import { getEngineSettingsCatalog, listAvailableEngines, type WarmAntigravityFn } from '../engine/engineCatalogFacade';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { SessionManager } from '../engine/SessionManager';
+import { SubagentStream } from '../engine/subagentStream';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
-import type { XAgentCatalogPort, XAgentCreateDerivedRequest, XAgentSessionPort, XAgentSettingsPort } from './ports';
+import type {
+  XAgentCatalogPort,
+  XAgentCreateDerivedRequest,
+  XAgentSessionPort,
+  XAgentSettingsPort,
+  XAgentStreamFrame,
+  XAgentSubagentStream,
+} from './ports';
 
 export function createXAgentSessionPort(
   sessions: SessionManager,
@@ -83,6 +91,9 @@ export function createXAgentSessionPort(
     injectHostEvent(sessionId: string, event: EngineEvent): boolean {
       return sessions.injectHostEvent(sessionId, event);
     },
+    currentTurnId(sessionId: string): number {
+      return sessions.currentTurnId(sessionId);
+    },
     announceUser(sessionId: string, text: string): void {
       sessions.announceUser(sessionId, text);
     },
@@ -113,6 +124,9 @@ export function createXAgentSessionPort(
     },
     settleWindowMs(engine: EngineId): number {
       return settleWindowFn(engine);
+    },
+    createSubagentStream(emit: (frame: XAgentStreamFrame) => void): XAgentSubagentStream {
+      return new SubagentStream({ emit });
     },
   };
 }

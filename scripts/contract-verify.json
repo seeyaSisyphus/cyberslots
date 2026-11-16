@@ -1973,6 +1973,21 @@
         "src/main/quitGuard.ts",
         "src/main/index.ts"
       ]
+    },
+    "580": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/xagent/XAgentService.test.ts",
+        "src/main/engine/SessionManager.cancelSubagents.test.ts",
+        "src/main/engine/historyRecovery.test.ts"
+      ],
+      "owner": [
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/xagent/projections.ts",
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/session/sessionPromptCoordinator.ts",
+        "src/main/engine/historyRecovery.ts"
+      ]
     }
   }
 }

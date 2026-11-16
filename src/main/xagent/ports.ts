@@ -4,7 +4,43 @@
 
 import type { XAgentEngineSnapshot } from '@shared/xagentResolve';
 import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
-import type { EngineEvent, EngineId, PermissionMode, SessionMeta, SessionStatus, UsageInfo } from '@shared/types';
+import type {
+  EngineEvent,
+  EngineId,
+  PermissionMode,
+  SessionMeta,
+  SessionStatus,
+  SubagentTranscriptEntry,
+  UsageInfo,
+} from '@shared/types';
+
+export interface XAgentStreamFrame {
+  line: string;
+  transcript?: SubagentTranscriptEntry[];
+}
+
+export interface XAgentSubagentStream {
+  readonly transcript: readonly SubagentTranscriptEntry[];
+  pushText(delta: string, opts?: { line?: string | false; kind?: 'text' | 'think' }): void;
+  pushThink(delta: string, opts?: { line?: string | false }): void;
+  pushToolCall(entry: {
+    toolCallId: string;
+    toolName?: string;
+    text?: string;
+    input?: string;
+    toolKind?: Extract<EngineEvent, { type: 'tool.upsert' }>['toolKind'];
+  }): void;
+  pushToolResult(entry: {
+    toolCallId: string;
+    toolName?: string;
+    text?: string;
+    output?: string;
+    ok?: boolean;
+  }): void;
+  setLine(line: string, opts?: { force?: boolean }): void;
+  close(): void;
+  cancel(): void;
+}
 
 export interface XAgentCreateDerivedRequest {
   engine: EngineId;
@@ -42,11 +78,13 @@ export interface XAgentSessionPort {
   pendingAccountRecovery(sessionId: string): Promise<'resumed' | 'cancelled' | 'failed'> | undefined;
   answerPermission(sessionId: string, requestId: string, optionId?: string | string[], note?: string): void;
   injectHostEvent(sessionId: string, event: EngineEvent): boolean;
+  currentTurnId?(sessionId: string): number;
   announceUser(sessionId: string, text: string): void;
   linkChanges(parentSessionId: string, childSessionId: string): void;
   absorbChanges?(parentSessionId: string, childSessionId: string): void;
   estimateCostUsd?(sessionId: string, usage: UsageInfo, contextUsed?: number, resolvedModel?: string): number | undefined;
   settleWindowMs(engine: EngineId): number;
+  createSubagentStream(emit: (frame: XAgentStreamFrame) => void): XAgentSubagentStream;
 }
 
 export interface XAgentCatalogPort {

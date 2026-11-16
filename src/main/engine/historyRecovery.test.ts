@@ -446,3 +446,56 @@ describe('recoverInterruptedMessages · handover 模式（派生分支无执行�
     expect(renderedCard.content?.workflow?.phases[0]!.agents[0]!.state).toBe('cancelled');
   });
 });
+
+describe('recoverInterruptedMessages · XAgent 跨引擎子代理卡重启收敛', () => {
+  it('★ XAgent 卡（toolCallId=xagent:*）：即使所在回合已正常 end_turn，restart 重启也直接收敛为 canceled 并清掉 background/ids', () => {
+    const runningCard = toolCallMsg({
+      id: 'xa-msg-1',
+      toolCallId: 'xagent:xa_1',
+      toolKind: 'task',
+      toolName: 'xagent',
+      status: 'in_progress',
+      content: {
+        background: true,
+        subagent: { agentType: 'Kimi Code', ids: ['xagent:xa_1'] },
+      },
+    });
+    const doneCard = toolCallMsg({
+      id: 'xa-msg-2',
+      toolCallId: 'xagent:xa_done',
+      toolKind: 'task',
+      toolName: 'xagent',
+      status: 'completed',
+      content: {
+        background: false,
+        text: 'finished before crash',
+        subagent: { agentType: 'Kimi Code', ids: [] },
+      },
+    });
+    const input: UnifiedMessage[] = [
+      { kind: 'user', id: 'user-1', turnId: 1, text: '派两个子代理', createdAt: 1 },
+      runningCard,
+      doneCard,
+      turnEndMsg(1, 'end_turn'),
+    ];
+
+    const out = recoverInterruptedMessages(input);
+
+    const recRunning = out[1]!;
+    if (recRunning.kind !== 'tool_call') throw new Error('unreachable');
+    expect(recRunning.status).toBe('canceled');
+    expect(recRunning.content?.background).toBe(false);
+    expect(recRunning.content?.subagent?.ids).toEqual([]);
+    expect(recRunning.content?.bgFallbackSettled).toBeUndefined();
+
+    const rendered = collectRenderMessages(buildRenderItems(out, { turnActive: false, taskRunSettled: true }));
+    expect(
+      rendered.some((m) => m.kind === 'tool_call' && (m.status === 'pending' || m.status === 'in_progress')),
+    ).toBe(false);
+
+    const recDone = out[2]!;
+    if (recDone.kind !== 'tool_call') throw new Error('unreachable');
+    expect(recDone.status).toBe('completed');
+    expect(recDone.content?.text).toBe('finished before crash');
+  });
+});

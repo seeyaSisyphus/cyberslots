@@ -1,8 +1,8 @@
 # 4.353 跨引擎子代理（`cyberslots-agents` MCP）—— 一个对话里的 agent 可派单给另一引擎 · 统一实现而非逐引擎对接
 
-> 状态：🟡 待用户实测 · 2026-11-15
-> 涉及端：主进程领域层（`src/main/xagent/`）+ 共享契约（`src/shared/`）+ 内置 MCP 基础设施（`src/main/infra/`、`src/main/engine/builtinMcp.ts`）+ 桌面设置页 + 移动端设置页
-> 影响范围：跨引擎多智能体协同、内置 MCP 注入面、子会话派生与审批转发、后台任务 rail、用量/费用归集
+> 状态：🟡 待用户实测 · 2026-11-16
+> 涉及端：主进程领域层（`src/main/xagent/`）+ 共享契约（`src/shared/`）+ 内置 MCP 基础设施（`src/main/infra/`、`src/main/engine/builtinMcp.ts`）+ 消息与折叠投影（`src/shared/turnFold.ts`、`messageFold.ts`、`mcpToolName.ts`）+ 多引擎解码层（Codex / Antigravity / Qoder / Claude / OpenCode / DSH）+ 桌面设置页 + 移动端设置页
+> 影响范围：跨引擎多智能体协同、对话流内联任务卡（TaskCard）、内置 MCP 注入与解码面、子会话派生与审批转发、后台任务 rail、用量/费用归集
 
 ---
 
@@ -46,7 +46,7 @@
 
 `tools/list` 的 description 会带上**实时可用引擎摘要**（`refreshCatalogSummary`，如 `codex(default:gpt-5.1), claude(...)`），避免模型凭空编造引擎名。
 
-工具名归一化统一收在 `@shared/mcpToolName`：`mcp__cyberslots-agents__agent_spawn`、`mcp__cyberslots_agents__agent_spawn`、`mcp:cyberslots-agents:agent_spawn`、`cyberslots-agents/agent_spawn`、omp host 的裸名 `agent_spawn` 都能解析；工具卡呈现（`@shared/toolPresentation`）把 `agent_wait` 归入等待型工具（不挂「执行结果」标签），`@shared/xagentMessageView` 给出 `Delegated / Waited / Messaged / Cancelled / Checked` 统一动词。
+工具名归一化统一收在 `@shared/mcpToolName`：剥离 `"Run "` 前缀（如 Antigravity ACP `Run mcp_cyberslots-agents_agent_wait`）、兼容单下划线 `mcp_cyberslots-agents_*`、双下划线 `mcp__*`、点号 `cyberslots-agents.*` 与直连下划线 `cyberslots-agents_*`，新增 `isBuiltinMcpTool` 判定；工具卡呈现（`@shared/toolPresentation`）把 `agent_wait` 归入等待型工具（不挂「执行结果」标签），`@shared/xagentMessageView` 给出 `Delegated / Waited / Messaged / Cancelled / Checked` 统一动词。`agent_wait` 输入 Schema 与 `mcpToolHints` 增加 `timeout_sec <= 120` 推荐，防宿主客户端 MCP 调用超时（~180s）。
 
 ---
 
@@ -75,8 +75,20 @@
 
 ---
 
-## 6. 宿主可见性（rail / 排序 / 用量）
+## 6. 宿主可见性（内联任务卡 TaskCard / rail / 排序 / 用量，契约 580）
 
+- **内联任务卡（`TaskCard` 契约 580）**：
+  - **开卡与目标提取**：`buildXAgentToolOpenEvent`（`toolName: 'xagent'`, `toolKind: 'task'`, `toolCallId: 'xagent:<taskId>'`），标题由 `summarizeXAgentObjective` 提取任务 Prompt 首行目标，带入完整 `taskPrompt`、引擎短名、角色、模型与活动标识 `ids: ['xagent:<taskId>']`，初始状态为 `in_progress` + `background: true`。
+  - **动态流式转录**：通过 `ports.ts` / `sessionPortImpl.ts` 接入 `SubagentStream`，子会话流式 thinking/tool/text 经增量节流推送至 `progress.transcript` 与进度行。
+  - **审批与模型漂移**：子会话 `session.meta` 模型修正时动态发射模型漂移补丁；子会话挂起权限时同步将卡片行置为 `Awaiting approval: ...`，批准后自动恢复 `Running…`。
+  - **终态与跨回合折算**：`buildXAgentToolTerminalEvent` 冲洗转录并转换为终态卡（`status: 'completed'|'failed'|'canceled'`），清空 `background: false` 与 `subagent.ids: []`，附带完整 `stats`（tokens、耗时、工具调用次数）；父会话回合先行收尾时卡片在后台保持运行态，不被过早折叠，待终态到达时就地更新同卡 ID。
+  - **宿主独立取消通道**：`SessionManager` 与 `sessionPromptCoordinator` 开放 `registerSubagentCancelHandler('xagent:', ...)`，点击内联卡或后台 rail 的停止按钮时，由宿主直接拦截取消对应子代理，即使父引擎没有原生适配器或不支持 `cancelSubagent` 也可正常终止。
+  - **重启中断收敛**：`historyRecovery.ts` 在 `restart` 模式下识别 `toolCallId.startsWith('xagent:')` 的非终态卡，即使所在父回合已有 `end_turn` 也强行收敛为 `canceled` 并清空后台与活动 ID，杜绝重启后卡片永久转圈。
+- **多引擎 MCP 解码与分类防碰撞**：
+  - **Codex**：`codexWireDecoder.ts` 补齐 MCP 工具返回的 `content` / `structuredContent` / `error.message` 文本抽取与耗时映射。
+  - **Antigravity**：`antigravityAcp.ts` 补齐 CallToolResult 多格式结果抽取，防止 exit_code 泄漏到卡片正文。
+  - **Qoder**：`qoderProtocol.ts` 拦截 `"Run mcp_*"` 避免被前缀规则误判为命令行。
+  - **Claude / OpenCode / DSH**：`claudeWire` / `workflowTranscript` / `opencodeFrames` / `dshWireDecoder` / `dshTranscript` 引入 `isBuiltinMcpTool` 白名单短路，防止内置工具名（如 find、screenshot）落入子串规则被错分类。
 - **宿主后台任务（`owner: 'host'`）**：`projections.toHostBackgroundTask` 把子任务投影成父会话的后台任务视图（标题 = 引擎短名 + 角色 + 模型），经 `injectHostEvent` 注入父会话 rail；`BackgroundTaskView.owner` 新增该字段，**引擎进程重启/断连的 `reset` / `markLost` 不得抹掉宿主任务**（它们不归引擎管）。
 - **rail 行（`BackgroundRail.tsx`）**：宿主任务可展开看进度/耗时/令牌/费用，可单条取消（`xagent:cancel`）；`ask` 模式待回传时行条即便没有在跑任务也**仍可见**（不挡输入），行内直接给「回传结果 (n)」按钮。
 - **排序冒泡（`XAgentParentSignal`）**：`listParentSignals` / `getDerivedFamilyNodes` 由账本派生 `activeAt`（活跃时刻）与 `active`（是否仍有在途任务），以虚拟家族节点 `__xagent__<parentId>` 参与 `derivedFamilyTimestamps` —— 宿主会话因此按「子代理刚有进展」浮到最近更新前列，但**绝不改写宿主自身 `meta.updatedAt`**；子会话被释放删除后，账本仍保留到终态 14 天，排序位次不回落。
@@ -103,7 +115,9 @@
 ## 9. 关键文件
 
 - 共享：`src/shared/xagent.ts`、`xagentStateMachine.ts`、`xagentResolve.ts`、`xagentReturnPolicy.ts`、`xagentLogEvents.ts`、`xagentMessageView.ts`、`mcpToolName.ts`、`backgroundTask.ts`（`owner`）、`toolPresentation.ts`、`extensionRegistry.ts`（`BUILTIN_MCP_SERVER_NAMES.agents`）
-- 主进程：`src/main/xagent/{XAgentService,XAgentTaskStore,ApprovalRelay,ReturnScheduler,ChildRunner,projections,sessionPortImpl,agentsMcpProvider,ports,xlog}.ts`、`src/main/engine/builtinMcp.ts`、`permissionRouter.ts`、`engineCatalogFacade.ts`、`mcpToolHints.ts`、`src/main/infra/{mcpLoopback,mcpServerScript,turnSettle}.ts`
+- 主进程领域层：`src/main/xagent/{XAgentService,XAgentTaskStore,ApprovalRelay,ReturnScheduler,ChildRunner,projections,sessionPortImpl,agentsMcpProvider,ports,xlog}.ts`
+- 基础设施与会话层：`src/main/engine/builtinMcp.ts`、`permissionRouter.ts`、`engineCatalogFacade.ts`、`mcpToolHints.ts`、`historyRecovery.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/session/sessionPromptCoordinator.ts`、`src/main/index.ts`、`src/main/infra/{mcpLoopback,mcpServerScript,turnSettle}.ts`
+- 多引擎适配/解码层：`codexWireDecoder.ts`、`antigravityAcp.ts`、`qoderProtocol.ts`、`claudeWire.ts`、`workflowTranscript.ts`、`opencodeFrames.ts`、`dshWireDecoder.ts`、`dshTranscript.ts`
 - 界面：`src/renderer/src/components/SettingsXAgent.tsx`、`BackgroundRail.tsx`、`src/renderer/src/store/xagentStore.ts`、`mobile/src/components/settings/XAgentSettings.tsx`
 - 门禁/诊断：`scripts/xagent-boundary-guard.mjs`、`.agents/skills/xagent-diagnostics/{SKILL.md,scan.mjs}`
 
@@ -111,11 +125,12 @@
 
 ## 10. 验证
 
-- 定向 `npx vitest run`：**23 个文件 / 328 例全绿**（`XAgentService` 工具语义与并发、`xagentStateMachine` 状态机与冒泡信号、`xagentResolve` 目标解析与权限继承、`xagentReturnPolicy` 三档让行、`mcpToolName` 五类命名变体、`builtinMcp` N 源投影、`permissionRouter` 前缀分派、`engineCatalogFacade` 目录聚合、`turnSettle` 交卷判定、`mcpLoopback`/`mcpServerScript` 超时与 callId、`mcpToolHints` agents 提示、`SessionManager.builtinMcp` / `.xagentSeams` 接缝、`xagentBoundaryGuard` 真实工作区全规则、`xagentLogEvents.skillSync` 白名单同步、`xagentAntigravityFailover` 切号回传）。
+- 定向 `npx vitest run`：**13 个核心测试文件 / 279 例全绿**（`mcpToolName.test.ts`、`turnFold.test.ts`、`mcpToolHints.test.ts`、`XAgentService.test.ts`（TaskCard 生命周期/流式/折算/审批/取消）、`historyRecovery.test.ts`（XAgent 卡重启收敛）、`SessionManager.cancelSubagents.test.ts`（宿主前缀独立取消）、`codexWireDecoder.test.ts`、`antigravityAcp.test.ts`、`qoderWireDecoder.test.ts`、`claudeWire.test.ts`、`opencodeWireDecoder.test.ts`、`dshWireDecoder.test.ts`、`dshTranscript.test.ts`）。
+- 既有 XAgent 领域与会话接缝测试（`backgroundRailState.test.ts` / `messageFold.test.ts` / `BackgroundRail.xagent.test.tsx` / `SessionManager.builtinMcp.test.ts` / `SessionManager.xagentSeams.test.ts` 等）**全部通过**。
 - `npm run typecheck` 四配置（node / web / mobile / tests）通过；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard` / `xagent-boundary-guard`（含 `--selftest`）/ `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `pricing-check --selftest` / `npm run lint` 全部通过。
 - 按契约 417 **未跑全量**。
 
-**落地状态**：领域层与共享契约、门禁、诊断 skill 随本次提交落地；`src/main/index.ts`（组合根装配）、`src/main/ipc.ts` / `src/shared/ipc.ts` / `src/preload/index.ts`（IPC 面）、`src/renderer/**` 与 `mobile/**` 的接线改动与并发会话共处同一批文件，由该会话的整合提交一并落地。
+**落地状态**：跨引擎子代理内联 TaskCard 全生命周期、全引擎独立取消通道、重启收敛以及多引擎 MCP 解码与工具名规范化已全量落地。
 
 ---
 
@@ -126,6 +141,7 @@
 3. 子代理完成后（`always` 模式）父会话自动收到一条合并结果回合；切到 `ask` 模式则应只在 rail 上出现「回传结果 (n)」按钮，点它才回灌。
 4. 子代理在跑时切到别的会话看侧栏 / 总控台 → 宿主会话按「最近更新」浮到前列（`进行中优先` 下置顶），宿主自身展示时间不变。
 5. 设置 → 工具 → 跨引擎子代理：关掉总开关后新会话不再出现 `cyberslots-agents` 工具；把等待上限改小后 `agent_wait` 按新上限返回 `timedOut`。
+6. **对话流内联 TaskCard 与独立取消（2026-11-16 补齐）**：发起派单后，对话流内立即出现独立的 `TaskCard` 卡片（显示初始 prompt 目标、引擎、角色、模型标签），并随子会话执行实时流式滚动思考与工具流；点击停止按钮可单独取消该子代理且不影响父会话主回合；子代理完成时卡片就地收口并展示统计信息与摘要。
 
 ---
 
@@ -136,5 +152,6 @@
 - §4.344 运行时生命周期不变量与事件世代闸门（`turnSettled` 复用基础）
 - §4.347 桌面 TopRails 五槽同轴网格与行壳插槽原语（rail 行原语）
 - `docs/agents/engine.md` 契约 570（XAgent 边界与日志收敛）
+- `docs/agents/engine.md` 契约 580（跨引擎子代理内联任务卡全生命周期与宿主独立取消）
 
 > [← 返回总览](../index.md)

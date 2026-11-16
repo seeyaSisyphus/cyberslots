@@ -60,14 +60,26 @@ export function recoverInterruptedMessages(
   const out = messages.map((m) => {
     if (m.kind === 'tool_call' && !isTerminalToolStatus(m.status)) {
       const stopReason = stopByTurn.get(m.turnId);
+      // 宿主自有的跨引擎子代理卡（`xagent:<taskId>`）在进程退出后子会话已释放，重启后绝无后续帧；
+      // 即使父回合已 normal `turn_end` 也必须在 restart 时直接收敛为 canceled，并摘除活跃 ids/background。
+      const isHostDeadTask = m.toolCallId.startsWith('xagent:');
       // 无 turn_end = 回合未完就被进程退出打断；明确中止词汇 = 用户/引擎取消。
       // handover：分支没有 adapter / 执行所有权，无论回合是否正常收尾都不会再有
       // 终态帧 —— 一律 canceled，绝不留下永久转圈的卡。
-      if (mode === 'handover' || stopReason === undefined || ABORT_STOP_REASONS.has(stopReason)) {
+      if (mode === 'handover' || isHostDeadTask || stopReason === undefined || ABORT_STOP_REASONS.has(stopReason)) {
         changed = true;
+        const prevSub = m.content?.subagent;
+        const content =
+          isHostDeadTask && (m.content?.background || prevSub?.ids?.length)
+            ? {
+                ...m.content,
+                ...(m.content?.background ? { background: false } : {}),
+                ...(prevSub?.ids?.length ? { subagent: { ...prevSub, ids: [] } } : {}),
+              }
+            : m.content;
         // 被重启打断 ≠ 工具真的报错：用 canceled 与 failed 区分（灰色而非红色）。
         // proposed（omp 两阶段编辑预览待确认）重启后同样永无后续 → 收敛。
-        const canceled = { ...m, status: 'canceled' as const };
+        const canceled = { ...m, status: 'canceled' as const, ...(content !== m.content ? { content } : {}) };
         return healWorkflowCardMessage(canceled) ?? canceled;
       }
       // restart：回合正常收尾、工具卡却没等到终态（后台任务跨回合存活 / 引擎漏发

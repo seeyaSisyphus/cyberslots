@@ -3,9 +3,186 @@
  */
 
 import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
-import { engineDisplayLabel, type EngineEvent } from '@shared/types';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { cutText } from '@shared/text';
+import {
+  engineDisplayLabel,
+  type EngineEvent,
+  type SubagentTranscriptEntry,
+  type ToolCallContent,
+  type ToolCallStatus,
+} from '@shared/types';
 import { isXAgentActiveStatus } from '@shared/xagentStateMachine';
 import type { XAgentTaskPublicView, XAgentTaskRecord, XAgentTaskStatus } from '@shared/xagent';
+
+export function xagentToolCallId(taskId: string): string {
+  return `xagent:${taskId}`;
+}
+
+function compactToolContent(raw: ToolCallContent): ToolCallContent | undefined {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (val !== undefined) cleaned[key] = val;
+  }
+  return Object.keys(cleaned).length > 0 ? (cleaned as ToolCallContent) : undefined;
+}
+
+function buildXAgentSubagentMeta(
+  task: XAgentTaskRecord,
+  opts?: {
+    resolvedModel?: string;
+    active?: boolean;
+    stats?: NonNullable<ToolCallContent['subagent']>['stats'];
+  },
+): NonNullable<ToolCallContent['subagent']> {
+  const agentType = engineDisplayLabel(task.engine, { short: true });
+  const configured = task.modelId;
+  const observed = opts?.resolvedModel ?? task.resolvedModel;
+  const model = observed || configured;
+  const modelSource = observed
+    ? 'engine'
+    : configured
+      ? 'configured'
+      : 'inherited';
+  const drift = !!(configured && observed && configured !== observed);
+  return {
+    agentType,
+    ...(task.role ? { name: task.role } : {}),
+    ...(model ? { model, modelSource } : {}),
+    ...(configured ? { configured } : {}),
+    ...(drift ? { drift: true } : {}),
+    ids: opts?.active ? [xagentToolCallId(task.id)] : [],
+    ...(opts?.stats ? { stats: opts.stats } : {}),
+  };
+}
+
+export function summarizeXAgentObjective(prompt?: string): string | undefined {
+  if (!prompt) return undefined;
+  for (const raw of prompt.split(/\r?\n/)) {
+    const normalized = raw.trim().replace(/\s+/g, ' ');
+    if (!normalized) continue;
+    if (normalized.length <= 96) return normalized;
+    return `${cutText(normalized, 95)}…`;
+  }
+  return undefined;
+}
+
+function xagentCardTitle(task: XAgentTaskRecord, initialPromptOrTitle?: string): string {
+  const obj = summarizeXAgentObjective(initialPromptOrTitle);
+  if (obj) return obj;
+  return engineDisplayLabel(task.engine, { short: true });
+}
+
+export function buildXAgentToolOpenEvent(
+  task: XAgentTaskRecord,
+  turnId: number,
+  initialPrompt?: string,
+): EngineEvent {
+  const promptCaptured = initialPrompt !== undefined ? captureTaskPrompt(initialPrompt) : undefined;
+  const title = xagentCardTitle(task, initialPrompt);
+  const content = compactToolContent({
+    ...(promptCaptured ?? {}),
+    background: true,
+    bgTracking: 'live',
+    subagent: buildXAgentSubagentMeta(task, { active: true }),
+    progress: { line: 'Spawning…', activity: { at: task.startedAt } },
+  });
+  return {
+    type: 'tool.upsert',
+    turnId,
+    toolCallId: xagentToolCallId(task.id),
+    toolName: 'xagent',
+    toolKind: 'task',
+    title,
+    status: 'in_progress',
+    ...(content ? { content } : {}),
+  };
+}
+
+export function buildXAgentToolPatchEvent(
+  task: XAgentTaskRecord,
+  turnId: number,
+  patch: {
+    progress?: ToolCallContent['progress'];
+    resolvedModel?: string;
+  },
+): EngineEvent {
+  const subagent =
+    patch.resolvedModel !== undefined
+      ? buildXAgentSubagentMeta(task, { resolvedModel: patch.resolvedModel, active: true })
+      : undefined;
+  const content = compactToolContent({
+    background: true,
+    ...(patch.progress ? { progress: patch.progress } : {}),
+    ...(subagent ? { subagent } : {}),
+  });
+  return {
+    type: 'tool.upsert',
+    turnId,
+    toolCallId: xagentToolCallId(task.id),
+    toolName: 'xagent',
+    toolKind: 'task',
+    status: 'in_progress',
+    ...(content ? { content } : {}),
+  };
+}
+
+export function buildXAgentToolTerminalEvent(
+  task: XAgentTaskRecord,
+  turnId: number,
+  opts?: {
+    title?: string;
+    resolvedModel?: string;
+    text?: string;
+    toolCallCount?: number;
+    transcript?: readonly SubagentTranscriptEntry[];
+  },
+): EngineEvent {
+  const status: ToolCallStatus =
+    task.status === 'completed' ? 'completed' : task.status === 'cancelled' ? 'canceled' : 'failed';
+  const totalTokens = (task.usage?.inputTokens ?? 0) + (task.usage?.outputTokens ?? 0);
+  const totalDurationMs = Math.max(0, (task.endedAt ?? Date.now()) - task.startedAt);
+  const totalToolUseCount = opts?.toolCallCount;
+  const stats =
+    totalTokens > 0 || totalDurationMs > 0 || (totalToolUseCount ?? 0) > 0
+      ? {
+          ...(totalTokens > 0 ? { totalTokens } : {}),
+          ...(totalDurationMs > 0 ? { totalDurationMs } : {}),
+          ...(totalToolUseCount && totalToolUseCount > 0 ? { totalToolUseCount } : {}),
+        }
+      : undefined;
+  const text = opts?.text ?? task.resultSummary ?? task.error;
+  const line =
+    status === 'completed'
+      ? 'Completed'
+      : status === 'canceled'
+        ? 'Cancelled'
+        : task.error || 'Failed';
+  const transcript = opts?.transcript && opts.transcript.length > 0 ? [...opts.transcript] : undefined;
+  const content = compactToolContent({
+    background: false,
+    ...(text !== undefined ? { text } : {}),
+    subagent: buildXAgentSubagentMeta(task, {
+      resolvedModel: opts?.resolvedModel,
+      active: false,
+      stats,
+    }),
+    progress: {
+      line,
+      ...(transcript ? { transcript } : {}),
+    },
+  });
+  return {
+    type: 'tool.upsert',
+    turnId,
+    toolCallId: xagentToolCallId(task.id),
+    toolName: 'xagent',
+    toolKind: 'task',
+    title: xagentCardTitle(task, opts?.title),
+    status,
+    ...(content ? { content } : {}),
+  };
+}
 
 export function toPublicTaskView(task: XAgentTaskRecord, now = Date.now()): XAgentTaskPublicView {
   const endTs = task.endedAt ?? now;

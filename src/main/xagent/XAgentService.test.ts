@@ -2,13 +2,24 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { EngineEvent, EngineId, PermissionMode, SessionMeta, SessionStatus, UsageInfo } from '@shared/types';
+import { foldMessages } from '@shared/messageFold';
+import { buildStream, foldFinishedTurns } from '@shared/turnFold';
+import type { EngineEvent, EngineId, PermissionMode, SessionMeta, SessionStatus, UnifiedMessage, UsageInfo } from '@shared/types';
 import type { XAgentEngineSnapshot } from '@shared/xagentResolve';
 import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
 import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
 import { log } from '../log/logger';
 import { AgentsMcpProvider } from './agentsMcpProvider';
-import type { XAgentCatalogPort, XAgentCreateDerivedRequest, XAgentNotifyPort, XAgentSessionPort, XAgentSettingsPort } from './ports';
+import { SubagentStream } from '../engine/subagentStream';
+import type {
+  XAgentCatalogPort,
+  XAgentCreateDerivedRequest,
+  XAgentNotifyPort,
+  XAgentSessionPort,
+  XAgentSettingsPort,
+  XAgentStreamFrame,
+  XAgentSubagentStream,
+} from './ports';
 import { XAgentService } from './XAgentService';
 import { XAgentTaskStore } from './XAgentTaskStore';
 
@@ -173,6 +184,12 @@ class FakeSessionHarness implements XAgentSessionPort {
     return true;
   }
 
+  readonly turnIds = new Map<string, number>();
+
+  currentTurnId(sessionId: string): number {
+    return this.turnIds.get(sessionId) ?? 0;
+  }
+
   announceUser(): void {}
 
   linkChanges(parentSessionId: string, childSessionId: string): void {
@@ -185,6 +202,10 @@ class FakeSessionHarness implements XAgentSessionPort {
 
   settleWindowMs(): number {
     return 10;
+  }
+
+  createSubagentStream(emit: (frame: XAgentStreamFrame) => void): XAgentSubagentStream {
+    return new SubagentStream({ emit });
   }
 
   completeChildTurn(childId: string, outputText: string, usage: UsageInfo = { inputTokens: 100, outputTokens: 50 }): void {
@@ -652,6 +673,223 @@ describe('XAgentService', () => {
     const parentReturns = harness.prompts.filter((p) => p.sessionId === 'p-1');
     expect(parentReturns).toHaveLength(1);
     expect(parentReturns[0]!.text).toContain('result ready during handover');
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('projects inline TaskCard lifecycle (spawn, model drift, stream transcript, approval, cross-turn fold & settle)', async () => {
+    harness.addParent('p-1', 'antigravity', 'default');
+    harness.turnIds.set('p-1', 3);
+
+    const spawnRes = await service.handleToolCall('p-1', 'agent_spawn', {
+      engine: 'kimi',
+      model: 'kimi-k2.5',
+      role: 'architect',
+      prompt: '  审阅架构设计\n第二行详细要求  ',
+    });
+    const taskId = parseResult(spawnRes).taskId as string;
+    const expectedCardId = `xagent:${taskId}`;
+
+    const hostEvs = () => harness.hostEvents.get('p-1') ?? [];
+    const cardUpserts = () =>
+      hostEvs().filter(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+          e.type === 'tool.upsert' && e.toolCallId === expectedCardId,
+      );
+
+    // 开卡帧立刻注入，且带入 taskPrompt、role/model 与活动 ids
+    expect(cardUpserts().length).toBeGreaterThanOrEqual(1);
+    const openCard = cardUpserts()[0]!;
+    expect(openCard.turnId).toBe(3);
+    expect(openCard.toolName).toBe('xagent');
+    expect(openCard.toolKind).toBe('task');
+    expect(openCard.title).toBe('审阅架构设计');
+    expect(openCard.status).toBe('in_progress');
+    expect(openCard.content?.background).toBe(true);
+    expect(openCard.content?.bgTracking).toBe('live');
+    expect(openCard.content?.taskPrompt).toContain('第二行详细要求');
+    expect(openCard.content?.subagent).toMatchObject({
+      agentType: 'Kimi Code',
+      name: 'architect',
+      model: 'kimi-k2.5',
+      modelSource: 'configured',
+      configured: 'kimi-k2.5',
+      ids: [expectedCardId],
+    });
+    expect(openCard.content?.progress?.line).toBe('Spawning…');
+
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(taskId)!.childSessionId!;
+
+    // 1. 子会话 session.meta 报实际生效模型 → 推模型漂移补丁卡
+    harness.emit(childId, {
+      type: 'session.meta',
+      patch: { modelId: 'kimi-k2.5-0905' },
+    });
+    const modelPatch = cardUpserts().find((e) => e.content?.subagent?.model === 'kimi-k2.5-0905');
+    expect(modelPatch?.content?.subagent).toMatchObject({
+      model: 'kimi-k2.5-0905',
+      modelSource: 'engine',
+      configured: 'kimi-k2.5',
+      drift: true,
+      ids: [expectedCardId],
+    });
+
+    // 2. 子会话流式 thinking / 幂等工具卡 / text → 经真实 SubagentStream 节流进 progress.transcript
+    harness.emit(childId, { type: 'thinking.delta', turnId: 1, text: 'Checking modules...' });
+    harness.emit(childId, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'c-grep',
+      toolName: 'Grep',
+      toolKind: 'search',
+      title: 'Search src/main',
+      status: 'in_progress',
+    });
+    // 同一工具再次推 in_progress patch 不应重复累计 toolCallCount
+    harness.emit(childId, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'c-grep',
+      toolName: 'Grep',
+      toolKind: 'search',
+      title: 'Search src/main',
+      status: 'in_progress',
+    });
+    harness.emit(childId, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'c-grep',
+      toolName: 'Grep',
+      toolKind: 'search',
+      title: 'Search src/main',
+      status: 'completed',
+      content: { text: '3 matches' },
+    });
+    harness.emit(childId, { type: 'text.delta', turnId: 1, text: 'Found issue A' });
+    await vi.advanceTimersByTimeAsync(350);
+
+    const streamedTranscriptKinds = cardUpserts()
+      .flatMap((e) => e.content?.progress?.transcript ?? [])
+      .map((entry) => entry.kind);
+    expect(streamedTranscriptKinds).toEqual(
+      expect.arrayContaining(['think', 'tool_call', 'tool_result', 'text']),
+    );
+
+    // 3. 审批挂起与批准放行同步更新卡状态行
+    harness.emit(childId, {
+      type: 'permission.request',
+      turnId: 1,
+      isQuestion: false,
+      requestId: 'req-ui-1',
+      title: 'Run vitest',
+      body: 'npm test',
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    });
+    const waitPatch = [...cardUpserts()].reverse()[0]!;
+    expect(waitPatch.content?.progress?.line).toBe('Awaiting approval: [Kimi Code · architect] Run vitest');
+
+    expect(service.answerPermission(`xagent:${taskId}:req-ui-1`, 'allow')).toBe(true);
+    const resumePatch = [...cardUpserts()].reverse()[0]!;
+    expect(resumePatch.content?.progress?.line).toBe('Running…');
+
+    // 4. 跨回合折算验证：父回合 3 先结束，任务仍在后台运行（不得折叠收口）
+    let msgs: UnifiedMessage[] = [];
+    for (const ev of hostEvs()) {
+      msgs = foldMessages(msgs, ev);
+    }
+    msgs = foldMessages(msgs, { type: 'turn.ended', turnId: 3, stopReason: 'end_turn', durationMs: 1000 });
+    const foldedInFlight = msgs.find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolCallId === expectedCardId)!;
+    expect(foldedInFlight.status).toBe('in_progress');
+    expect(foldedInFlight.content?.background).toBe(true);
+    expect(foldedInFlight.content?.progress?.transcript?.map((entry) => entry.kind)).toEqual(
+      expect.arrayContaining(['think', 'tool_call', 'tool_result', 'text']),
+    );
+    const itemsMidTurn = foldFinishedTurns(buildStream(msgs), msgs);
+    expect(
+      itemsMidTurn.some(
+        (it) => it.type === 'msg' && it.msg.kind === 'tool_call' && it.msg.toolCallId === expectedCardId,
+      ),
+    ).toBe(true);
+
+    // 5. 子代理完成交卷 → 终态卡清理 background/ids 并带上完整 stats、结果与冲洗后的 transcript
+    const evsBeforeFinish = hostEvs().length;
+    harness.completeChildTurn(childId, '架构审阅结论：OK', { inputTokens: 200, outputTokens: 80 });
+    await vi.advanceTimersByTimeAsync(150);
+
+    const lateEvs = hostEvs().slice(evsBeforeFinish);
+    const terminalCard = lateEvs.find(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+        e.type === 'tool.upsert' && e.toolCallId === expectedCardId && e.status === 'completed',
+    )!;
+    expect(terminalCard).toBeDefined();
+    expect(terminalCard.turnId).toBe(3);
+    expect(terminalCard.content?.background).toBe(false);
+    expect(terminalCard.content?.text).toBe('架构审阅结论：OK');
+    expect(terminalCard.content?.progress?.line).toBe('Completed');
+    expect(terminalCard.content?.progress?.transcript?.length).toBeGreaterThanOrEqual(4);
+    expect(terminalCard.content?.subagent?.ids).toEqual([]);
+    expect(terminalCard.content?.subagent?.stats?.totalTokens).toBe(280);
+    expect(terminalCard.content?.subagent?.stats?.totalToolUseCount).toBe(1);
+    expect(terminalCard.content?.subagent?.stats?.totalDurationMs).toBeGreaterThanOrEqual(0);
+
+    for (const ev of lateEvs) {
+      msgs = foldMessages(msgs, ev);
+    }
+    const matchingCards = msgs.filter((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolCallId === expectedCardId);
+    expect(matchingCards).toHaveLength(1);
+    expect(matchingCards[0]!.status).toBe('completed');
+    expect(matchingCards[0]!.content?.background).toBe(false);
+    expect(matchingCards[0]!.content?.subagent?.ids).toEqual([]);
+    expect(matchingCards[0]!.content?.taskPrompt).toContain('第二行详细要求');
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('settles inline TaskCard on UI cancel and on pre-child creation failure', async () => {
+    harness.addParent('p-1', 'codex', 'default');
+
+    // A. 用户点击 Stop 取消任务 → 卡收口为 canceled 并清掉 background/ids
+    const spawnA = await service.handleToolCall('p-1', 'agent_spawn', {
+      engine: 'kimi',
+      prompt: 'long running task',
+    });
+    const taskA = parseResult(spawnA).taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    await service.cancelTaskFromUi(taskA, 'p-1');
+
+    const cardA = [...(harness.hostEvents.get('p-1') ?? [])]
+      .reverse()
+      .find(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+          e.type === 'tool.upsert' && e.toolCallId === `xagent:${taskA}`,
+      )!;
+    expect(cardA.status).toBe('canceled');
+    expect(cardA.content?.background).toBe(false);
+    expect(cardA.content?.subagent?.ids).toEqual([]);
+    expect(cardA.content?.progress?.line).toBe('Cancelled');
+
+    // B. createDerivedSession 失败 → 卡收口为 failed 且带上错误信息
+    vi.spyOn(harness, 'createDerivedSession').mockRejectedValueOnce(new Error('worktree creation failed'));
+    const spawnB = await service.handleToolCall('p-1', 'agent_spawn', {
+      engine: 'codex',
+      prompt: 'fail before spawn',
+    });
+    const taskB = parseResult(spawnB).taskId as string;
+    await vi.advanceTimersByTimeAsync(50);
+
+    const cardB = [...(harness.hostEvents.get('p-1') ?? [])]
+      .reverse()
+      .find(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+          e.type === 'tool.upsert' && e.toolCallId === `xagent:${taskB}`,
+      )!;
+    expect(cardB.status).toBe('failed');
+    expect(cardB.content?.background).toBe(false);
+    expect(cardB.content?.subagent?.ids).toEqual([]);
+    expect(cardB.content?.text).toBe('worktree creation failed');
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);

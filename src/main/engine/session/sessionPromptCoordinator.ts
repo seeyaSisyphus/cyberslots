@@ -99,6 +99,7 @@ export interface PromptHost {
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
   hasNativeAccountRecovery: (engine: EngineId) => boolean;
   activeTurnIdForCancel: (sessionId: string) => number;
+  cancelHostSubagent?: (subagentId: string, sessionId: string) => Promise<boolean> | undefined;
   notifyBuiltinMcpTurnEnded: (sessionId: string) => void;
   require: (sessionId: string) => LiveSession;
   ensureRuntime: (s: LiveSession) => Promise<void>;
@@ -687,16 +688,19 @@ export class SessionPromptCoordinator {
   ): Promise<{ cancelled: number; noop: number; failed: number }> {
     const s = this.host.require(sessionId);
     const subInspectable = asSubagentInspectable(s.adapter);
-    if (!subInspectable?.cancelSubagent) {
+    const ids = [...new Set(subagentIds.filter((id) => typeof id === 'string' && id.length > 0))];
+    const hostAttempts = ids.map((id) => ({ id, hostPromise: this.host.cancelHostSubagent?.(id, sessionId) }));
+    if (hostAttempts.some((a) => a.hostPromise === undefined) && !subInspectable?.cancelSubagent) {
       throw new Error(L('该引擎不支持单独取消子代理', 'This engine does not support cancelling a subagent'));
     }
-    const ids = [...new Set(subagentIds.filter((id) => typeof id === 'string' && id.length > 0))];
     let cancelled = 0;
     let noop = 0;
     let failed = 0;
-    for (const id of ids) {
+    for (const { id, hostPromise } of hostAttempts) {
       try {
-        if (await subInspectable.cancelSubagent(id)) cancelled += 1;
+        const ok =
+          hostPromise !== undefined ? await hostPromise : await subInspectable!.cancelSubagent!(id);
+        if (ok) cancelled += 1;
         else noop += 1;
       } catch (err) {
         failed += 1;

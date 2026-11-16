@@ -15,8 +15,14 @@ import { XAGENT_RESULT_MAX_CHARS, type XAgentAccess, type XAgentTaskRecord } fro
 import { isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
 import { settleEngineTurn, type TurnSettleResult } from '../infra/turnSettle';
 import type { ApprovalRelay } from './ApprovalRelay';
-import type { XAgentSessionPort } from './ports';
-import { buildHostBackgroundEvent } from './projections';
+import type { XAgentSessionPort, XAgentStreamFrame, XAgentSubagentStream } from './ports';
+import {
+  buildHostBackgroundEvent,
+  buildXAgentToolOpenEvent,
+  buildXAgentToolPatchEvent,
+  buildXAgentToolTerminalEvent,
+  summarizeXAgentObjective,
+} from './projections';
 import type { XAgentTaskStore } from './XAgentTaskStore';
 import { xlog } from './xlog';
 
@@ -36,6 +42,8 @@ export interface ChildRunnerHooks {
 interface ActiveChildRun {
   taskId: string;
   parentSessionId: string;
+  turnId: number;
+  title?: string;
   childSessionId?: string;
   access: XAgentAccess;
   settled: boolean;
@@ -46,6 +54,11 @@ interface ActiveChildRun {
   lastError?: string;
   lastProgressPushAt: number;
   lastActivityNotifyAt?: number;
+  wasAwaitingApproval?: boolean;
+  lastObservedModel?: string;
+  toolCallCount: number;
+  seenTools: Map<string, { settled: boolean }>;
+  stream: XAgentSubagentStream;
   unsubEvents?: () => void;
   unsubSettle?: () => void;
   timeoutTimer?: NodeJS.Timeout;
@@ -70,31 +83,135 @@ export class ChildRunner {
     return !!run && !run.settled;
   }
 
+  private createRun(
+    task: XAgentTaskRecord,
+    opts?: { cancelled?: boolean; parentClosed?: boolean; title?: string },
+  ): ActiveChildRun {
+    const turnId = this.sessions.currentTurnId?.(task.parentSessionId) ?? 0;
+    const run: ActiveChildRun = {
+      taskId: task.id,
+      parentSessionId: task.parentSessionId,
+      turnId,
+      ...(opts?.title ? { title: opts.title } : {}),
+      childSessionId: task.childSessionId,
+      access: task.access,
+      settled: false,
+      cancelled: !!opts?.cancelled,
+      parentClosed: !!opts?.parentClosed,
+      released: false,
+      childDeleted: false,
+      lastProgressPushAt: 0,
+      toolCallCount: 0,
+      seenTools: new Map(),
+      stream: this.sessions.createSubagentStream((frame) => this.emitStreamFrame(run, frame)),
+    };
+    return run;
+  }
+
+  private emitStreamFrame(run: ActiveChildRun, frame: XAgentStreamFrame): void {
+    if (run.settled) return;
+    const task = this.store.get(run.taskId);
+    if (!task || isXAgentTerminalStatus(task.status)) return;
+    this.sessions.injectHostEvent(
+      run.parentSessionId,
+      buildXAgentToolPatchEvent(task, run.turnId, {
+        progress: {
+          line: frame.line,
+          ...(frame.transcript !== undefined ? { transcript: frame.transcript } : {}),
+          activity: { at: Date.now() },
+        },
+      }),
+    );
+  }
+
+  syncCardApprovalState(task: XAgentTaskRecord): void {
+    const run = this.runs.get(task.id);
+    if (!run || run.settled || isXAgentTerminalStatus(task.status)) return;
+    if (task.status === 'awaiting_approval') {
+      run.wasAwaitingApproval = true;
+      const line = task.pendingApproval?.title
+        ? `Awaiting approval: ${task.pendingApproval.title}`
+        : 'Awaiting approval…';
+      run.stream.setLine(line, { force: true });
+      this.sessions.injectHostEvent(
+        run.parentSessionId,
+        buildXAgentToolPatchEvent(task, run.turnId, {
+          progress: { line, activity: { at: Date.now() } },
+        }),
+      );
+      return;
+    }
+    if (run.wasAwaitingApproval && task.status === 'running') {
+      run.wasAwaitingApproval = false;
+      const line = 'Running…';
+      run.stream.setLine(line, { force: true });
+      this.sessions.injectHostEvent(
+        run.parentSessionId,
+        buildXAgentToolPatchEvent(task, run.turnId, {
+          progress: { line, activity: { at: Date.now() } },
+        }),
+      );
+    }
+  }
+
+  private recordChildToolEvent(run: ActiveChildRun, event: Extract<EngineEvent, { type: 'tool.upsert' }>): void {
+    const seen = run.seenTools.get(event.toolCallId);
+    const displayTitle = event.title || event.toolName || event.toolCallId;
+    const inputArg = event.content?.command ?? event.content?.diff?.path ?? event.locations?.[0];
+    const terminal = event.status === 'completed' || event.status === 'failed' || event.status === 'canceled';
+    if (!seen) {
+      run.toolCallCount += 1;
+      run.seenTools.set(event.toolCallId, { settled: terminal });
+      run.stream.pushToolCall({
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        text: displayTitle,
+        input: inputArg,
+        toolKind: event.toolKind,
+      });
+      if (terminal) {
+        run.stream.pushToolResult({
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          text: displayTitle,
+          output: event.content?.text,
+          ok: event.status !== 'failed' && event.status !== 'canceled',
+        });
+      }
+      return;
+    }
+    if (terminal && !seen.settled) {
+      seen.settled = true;
+      run.stream.pushToolResult({
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        text: displayTitle,
+        output: event.content?.text,
+        ok: event.status !== 'failed' && event.status !== 'canceled',
+      });
+    }
+  }
+
   async start(
     task: XAgentTaskRecord,
     initialPrompt: string,
     attachments: string[] | undefined,
     timeoutMin: number,
   ): Promise<void> {
+    const title = summarizeXAgentObjective(initialPrompt);
     const parentMeta = this.sessions.metaOf(task.parentSessionId);
     if (!parentMeta) {
-      await this.failBeforeChildCreated(task.id, 'Parent session not found');
+      await this.failBeforeChildCreated(task.id, 'Parent session not found', undefined, title);
       return;
     }
 
-    const run: ActiveChildRun = {
-      taskId: task.id,
-      parentSessionId: task.parentSessionId,
-      access: task.access,
-      settled: false,
-      cancelled: false,
-      parentClosed: false,
-      released: false,
-      childDeleted: false,
-      lastProgressPushAt: 0,
-    };
+    const run = this.createRun(task, { title });
     this.runs.set(task.id, run);
     this.armTimeout(run, timeoutMin);
+    this.sessions.injectHostEvent(
+      task.parentSessionId,
+      buildXAgentToolOpenEvent(task, run.turnId, initialPrompt),
+    );
 
     let childMeta;
     try {
@@ -135,7 +252,15 @@ export class ChildRunner {
         childSessionId: childMeta.id,
         worktreePath,
       });
-      await this.releaseRun(run, run.parentClosed ? 'parent_closed' : 'cancelled_during_spawn');
+      if (!run.settled && cur && !isXAgentTerminalStatus(cur.status)) {
+        await this.finishTerminal(run, {
+          status: 'cancelled',
+          closeReason: run.parentClosed ? 'parent_closed' : 'cancelled',
+          skipTerminalXlog: true,
+        });
+      } else {
+        await this.releaseRun(run, run.parentClosed ? 'parent_closed' : 'cancelled_during_spawn');
+      }
       return;
     }
 
@@ -146,6 +271,12 @@ export class ChildRunner {
     });
     if (runningTask) {
       this.sessions.injectHostEvent(task.parentSessionId, buildHostBackgroundEvent(runningTask, { lastEvent: 'running' }));
+      this.sessions.injectHostEvent(
+        task.parentSessionId,
+        buildXAgentToolPatchEvent(runningTask, run.turnId, {
+          progress: { line: 'Running…', activity: { at: Date.now() } },
+        }),
+      );
     }
     this.hooks.onTaskChanged(task.id);
 
@@ -232,18 +363,7 @@ export class ChildRunner {
     }
 
     const closeReason = opts?.parentClosed ? 'parent_closed' : 'cancelled';
-    const targetRun: ActiveChildRun = run ?? {
-      taskId,
-      parentSessionId: task.parentSessionId,
-      childSessionId: task.childSessionId,
-      access: task.access,
-      settled: false,
-      cancelled: true,
-      parentClosed: !!opts?.parentClosed,
-      released: false,
-      childDeleted: false,
-      lastProgressPushAt: 0,
-    };
+    const targetRun: ActiveChildRun = run ?? this.createRun(task, { cancelled: true, parentClosed: !!opts?.parentClosed });
     this.runs.set(taskId, targetRun);
 
     xlog('info', 'task.cancelled', {
@@ -303,12 +423,33 @@ export class ChildRunner {
         }
         return;
       }
+      if (event.type === 'session.meta') {
+        const modelId = typeof event.patch?.modelId === 'string' ? event.patch.modelId.trim() : '';
+        if (modelId && modelId !== 'default' && modelId !== run.lastObservedModel) {
+          run.lastObservedModel = modelId;
+          const updatedTask = this.store.update(run.taskId, { resolvedModel: modelId }) ?? this.store.get(run.taskId);
+          if (updatedTask && !isXAgentTerminalStatus(updatedTask.status)) {
+            this.sessions.injectHostEvent(
+              run.parentSessionId,
+              buildXAgentToolPatchEvent(updatedTask, run.turnId, { resolvedModel: modelId }),
+            );
+          }
+        }
+        return;
+      }
       if (event.type === 'tool.upsert') {
+        this.recordChildToolEvent(run, event);
         this.pushProgress(run, event.toolName ? `tool:${event.toolName}` : 'tool');
         return;
       }
-      if (event.type === 'text.delta' || event.type === 'thinking.delta') {
-        this.pushProgress(run, event.type === 'thinking.delta' ? 'thinking' : 'writing');
+      if (event.type === 'text.delta') {
+        run.stream.pushText(event.text);
+        this.pushProgress(run, 'writing');
+        return;
+      }
+      if (event.type === 'thinking.delta') {
+        run.stream.pushThink(event.text);
+        this.pushProgress(run, 'thinking');
       }
     });
 
@@ -412,20 +553,15 @@ export class ChildRunner {
     });
   }
 
-  private async failBeforeChildCreated(taskId: string, error: string, existingRun?: ActiveChildRun): Promise<void> {
+  private async failBeforeChildCreated(
+    taskId: string,
+    error: string,
+    existingRun?: ActiveChildRun,
+    title?: string,
+  ): Promise<void> {
     const task = this.store.get(taskId);
     if (!task) return;
-    const run: ActiveChildRun = existingRun ?? {
-      taskId,
-      parentSessionId: task.parentSessionId,
-      access: task.access,
-      settled: false,
-      cancelled: false,
-      parentClosed: false,
-      released: false,
-      childDeleted: false,
-      lastProgressPushAt: 0,
-    };
+    const run: ActiveChildRun = existingRun ?? this.createRun(task, { title });
     this.runs.set(taskId, run);
     await this.finishTerminal(run, {
       status: 'failed',
@@ -450,6 +586,9 @@ export class ChildRunner {
   ): Promise<void> {
     if (run.settled) return;
     run.settled = true;
+    // 先把在途正文/思考尾条同步冲进 run.stream.transcript，再清理定时器与订阅，
+    // 终态 Snapshot 卡片即可一次性带上完整转录，无竞态延迟帧。
+    run.stream.close();
     this.cleanupTimersAndSubs(run);
 
     // I5：终态转换前强行关闭并注销所有仍挂起的转发审批，避免孤儿审批留在父会话 UI。
@@ -512,6 +651,16 @@ export class ChildRunner {
         run.parentSessionId,
         buildHostBackgroundEvent(updated, { lastEvent: outcome.status }),
       );
+      this.sessions.injectHostEvent(
+        run.parentSessionId,
+        buildXAgentToolTerminalEvent(updated, run.turnId, {
+          title: run.title,
+          resolvedModel: outcome.resolvedModel ?? run.lastObservedModel,
+          text: outcome.resultSummary ?? outcome.error,
+          toolCallCount: run.toolCallCount,
+          transcript: run.stream.transcript,
+        }),
+      );
     }
 
     this.hooks.onTaskChanged(run.taskId);
@@ -521,6 +670,7 @@ export class ChildRunner {
   }
 
   private cleanupTimersAndSubs(run: ActiveChildRun): void {
+    run.stream.cancel();
     if (run.timeoutTimer) {
       clearTimeout(run.timeoutTimer);
       run.timeoutTimer = undefined;

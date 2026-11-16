@@ -155,7 +155,11 @@ export class XAgentService {
             },
             task_id: { type: 'string', description: 'Convenience alias for a single taskId.' },
             mode: { type: 'string', enum: ['all', 'any'], description: 'Wait for "all" (default) or "any" task to finish.' },
-            timeout_sec: { type: 'number', description: 'Max seconds to wait for this call.' },
+            timeout_sec: {
+              type: 'number',
+              description:
+                'Max seconds to wait for this call (prefer <= 120s per call when caller host limits MCP call duration; longer tasks still notify automatically on completion).',
+            },
           },
         },
       },
@@ -677,6 +681,7 @@ export class XAgentService {
   private emitTaskChanged(taskId: string): void {
     const task = this.deps.store.get(taskId);
     if (!task) return;
+    this.runner.syncCardApprovalState(task);
     this.notifyParent(task.parentSessionId);
   }
 

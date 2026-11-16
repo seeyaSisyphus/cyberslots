@@ -137,4 +137,63 @@ describe('SessionManager.cancelSubagents', () => {
     injectSession(sm, metaOf('s1'));
     await expect(sm.cancelSubagents('s1', ['a'])).rejects.toThrow('不支持单独取消子代理');
   });
+
+  it('★ 宿主机派生前缀（如 xagent:）通过 registerSubagentCancelHandler 独立取消，不依赖父引擎 adapter.cancelSubagent', async () => {
+    const sm = makeSM();
+    // 父会话无 adapter（或适配器不实现 cancelSubagent）均可通过宿主机处理器取消
+    injectSession(sm, metaOf('s-no-adapter'));
+    injectSession(sm, metaOf('s-no-cancel'), { setModel: async () => undefined });
+
+    const calls: Array<{ id: string; sessionId: string }> = [];
+    sm.registerSubagentCancelHandler('xagent:', async (id, sessionId) => {
+      calls.push({ id, sessionId });
+      if (id === 'xagent:done') return false;
+      if (id === 'xagent:boom') throw new Error('host error');
+      return true;
+    });
+
+    await expect(
+      sm.cancelSubagents('s-no-adapter', ['xagent:active', 'xagent:done', 'xagent:boom', 'xagent:active']),
+    ).resolves.toEqual({ cancelled: 1, noop: 1, failed: 1 });
+    expect(calls).toEqual([
+      { id: 'xagent:active', sessionId: 's-no-adapter' },
+      { id: 'xagent:done', sessionId: 's-no-adapter' },
+      { id: 'xagent:boom', sessionId: 's-no-adapter' },
+    ]);
+
+    // 混合批次在仅有 xagent: 走宿主机、其余走普通通道且无 cancelSubagent 时应拒绝普通 id；
+    // 若仅传 xagent: id，即使 adapter 无 cancelSubagent 也直接成功。
+    await expect(sm.cancelSubagents('s-no-cancel', ['xagent:active'])).resolves.toEqual({
+      cancelled: 1,
+      noop: 0,
+      failed: 0,
+    });
+    await expect(sm.cancelSubagents('s-no-cancel', ['xagent:active', 'native-1'])).rejects.toThrow(
+      '不支持单独取消子代理',
+    );
+  });
+
+  it('混合批次同时路由宿主机 xagent: 与原生 adapter.cancelSubagent', async () => {
+    const sm = makeSM();
+    const nativeCalls: string[] = [];
+    injectSession(sm, metaOf('s1'), {
+      cancelSubagent: async (id: string) => {
+        nativeCalls.push(id);
+        return true;
+      },
+    });
+    const hostCalls: string[] = [];
+    sm.registerSubagentCancelHandler('xagent:', async (id) => {
+      hostCalls.push(id);
+      return true;
+    });
+
+    await expect(sm.cancelSubagents('s1', ['xagent:xa_1', 'native-a'])).resolves.toEqual({
+      cancelled: 2,
+      noop: 0,
+      failed: 0,
+    });
+    expect(hostCalls).toEqual(['xagent:xa_1']);
+    expect(nativeCalls).toEqual(['native-a']);
+  });
 });

@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 143133,
-      "updatedAt": "2026-11-15",
-      "reason": "合并 main 引入契约 575（showStats 末尾统计行），sync 领域文档体积预算"
+      "max": 144009,
+      "updatedAt": "2026-11-16",
+      "reason": "契约 580：跨引擎子代理内联任务卡全生命周期与宿主独立取消"
     }
   },
   "history": [
@@ -35,6 +35,13 @@
       "from": 142024,
       "to": 143133,
       "reason": "合并 main 引入契约 575（showStats 末尾统计行），sync 领域文档体积预算"
+    },
+    {
+      "at": "2026-11-16",
+      "file": "engine.md",
+      "from": 143133,
+      "to": 144009,
+      "reason": "契约 580：跨引擎子代理内联任务卡全生命周期与宿主独立取消"
     }
   ]
 }

@@ -927,6 +927,7 @@ export class SessionManager {
       markPromptTimeoutMs: this.MARK_PROMPT_TIMEOUT_MS,
       turnOrdering: this.turnOrdering,
       activeTurnIdForCancel: (sessionId) => this.activeTurnIdForCancel(sessionId),
+      cancelHostSubagent: (subagentId, sid) => this.dispatchHostSubagentCancel(subagentId, sid),
       notifyBuiltinMcpTurnEnded: (sessionId) => notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), sessionId),
       require: (sessionId) => this.require(sessionId),
       ensureRuntime: (s) => this.ensureRuntime(s),
@@ -1288,6 +1289,10 @@ export class SessionManager {
   private readonly builtinMcpProviders = new Map<string, BuiltinMcpProvider>();
   /** 前缀路由式审批应答器（browser: / computer: / 宿主转发前缀，不进引擎）。 */
   private readonly permissionRouter = new PermissionRouter();
+  private readonly subagentCancelHandlers = new Map<
+    string,
+    (subagentId: string, sessionId: string) => Promise<boolean> | boolean
+  >();
   /** 遗留单槽审批应答拦截器（保持向后兼容，优先于前缀路由器或与其协同）。 */
   private permissionInterceptor: PermissionHandler | undefined;
   /** 注册通用内置 MCP 提供方（按 provider.id 去重），返回取消函数。 */
@@ -1369,6 +1374,27 @@ export class SessionManager {
 
   registerPermissionHandler(prefix: string, handler: PermissionHandler): () => void {
     return this.permissionRouter.register(prefix, handler);
+  }
+
+  registerSubagentCancelHandler(
+    prefix: string,
+    handler: (subagentId: string, sessionId: string) => Promise<boolean> | boolean,
+  ): () => void {
+    this.subagentCancelHandlers.set(prefix, handler);
+    return () => {
+      if (this.subagentCancelHandlers.get(prefix) === handler) {
+        this.subagentCancelHandlers.delete(prefix);
+      }
+    };
+  }
+
+  private dispatchHostSubagentCancel(subagentId: string, sessionId: string): Promise<boolean> | undefined {
+    for (const [prefix, handler] of this.subagentCancelHandlers) {
+      if (subagentId.startsWith(prefix)) {
+        return Promise.resolve(handler(subagentId, sessionId));
+      }
+    }
+    return undefined;
   }
 
   /** 按 raceId 取赛马权威终局态（加载期收敛对齐赛马结果卡用）。
@@ -1630,6 +1656,11 @@ export class SessionManager {
    *  的 dispose 窗口内旧终态仍可见）。 */
   private bumpAdapterEpoch(s: LiveSession): number {
     return this.runtimeLifecycle.bumpAdapterEpoch(s);
+  }
+
+  /** 当前活跃或最近回合的 turnId（宿主注入 `tool.upsert` 归属用）。 */
+  currentTurnId(sessionId: string): number {
+    return this.activeTurnIdForCancel(sessionId);
   }
 
   private activeTurnIdForCancel(sessionId: string): number {
