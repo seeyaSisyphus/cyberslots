@@ -19,6 +19,7 @@ import {
   planModeSupported,
   type EngineEvent,
   type EngineEventEnvelope,
+  type PermissionMode,
   type SessionMeta,
   type TurnRetryViewState,
 } from '@shared/types';
@@ -30,10 +31,10 @@ import { applySessionDispatchAborted, scheduleMissingAnchorHydration, triggerFol
 import { handleRemoteSteerAck } from './remoteSteerAck';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { useWebAcceptStore } from './webAcceptStore';
-import type { ChatState, SessionUiState } from './chatStore';
+import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
 
-export type DesktopSetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
-export type DesktopGetFn = () => ChatState;
+export type DesktopSetFn = ChatSetFn;
+export type DesktopGetFn = ChatGetFn;
 
 /**
  * 窄宿主接口：将 `chatStore.ts` 内部状态与模块级定时器/集合通过回调注入，
@@ -100,24 +101,29 @@ function applyRuntimePatchToUi(
   ui: SessionUiState,
   patch: Partial<SessionRuntimeFoldState>,
   planModeAllowed: boolean,
+  fallbackPermissionMode: PermissionMode = 'default',
 ): SessionUiState {
   const next: SessionUiState = { ...ui };
-  if ('models' in patch && patch.models) {
-    next.models = {
-      current: patch.models.current,
-      available: patch.models.available.length ? patch.models.available : ui.models.available,
-      catalog: patch.models.catalog?.length ? patch.models.catalog : ui.models.catalog,
-    };
+  if ('models' in patch) {
+    next.models = patch.models
+      ? {
+          current: patch.models.current,
+          available: patch.models.available.length ? patch.models.available : ui.models.available,
+          catalog: patch.models.catalog?.length ? patch.models.catalog : ui.models.catalog,
+        }
+      : { current: '', available: [] };
   }
-  if ('modes' in patch && patch.modes) {
-    next.modes = {
-      current: patch.modes.current,
-      available: patch.modes.available.length ? patch.modes.available : ui.modes.available,
-      planMode: planModeAllowed ? patch.modes.planMode : false,
-    };
+  if ('modes' in patch) {
+    next.modes = patch.modes
+      ? {
+          current: patch.modes.current,
+          available: patch.modes.available.length ? patch.modes.available : ui.modes.available,
+          planMode: planModeAllowed ? patch.modes.planMode : false,
+        }
+      : { current: fallbackPermissionMode, available: [], planMode: false };
   }
   if ('thinking' in patch) next.thinking = patch.thinking;
-  if ('commands' in patch && patch.commands) next.commands = patch.commands;
+  if ('commands' in patch) next.commands = patch.commands ?? [];
   if ('swarm' in patch) next.swarm = patch.swarm;
   if ('tower' in patch) next.tower = patch.tower;
   if ('towerSnapshot' in patch) next.towerSnapshot = patch.towerSnapshot;
@@ -399,8 +405,14 @@ export function applyDesktopEnvelope(
   if (isMainOwnedQueueEvent(event)) return;
 
   const sessionMeta = get().sessions.find((m) => m.id === sessionId);
-  const planModeAllowed = sessionMeta ? planModeSupported(sessionMeta.engine, sessionMeta.agentPreset) : true;
+  const metaPatch = event.type === 'session.meta' ? event.patch : undefined;
+  const effectiveEngine = metaPatch?.engine ?? sessionMeta?.engine;
+  const effectivePreset = metaPatch?.agentPreset ?? sessionMeta?.agentPreset;
+  const planModeAllowed = effectiveEngine ? planModeSupported(effectiveEngine, effectivePreset) : true;
+  const fallbackPermissionMode: PermissionMode =
+    metaPatch?.permissionMode ?? sessionMeta?.permissionMode ?? 'default';
   if (
+    event.type === 'session.meta' ||
     event.type === 'models.update' ||
     event.type === 'thinking.update' ||
     event.type === 'modes.update' ||
@@ -418,7 +430,7 @@ export function applyDesktopEnvelope(
   ) {
     host.mutateUi(set, sessionId, (ui) => {
       const patch = resolveRuntimePatch(ui, event, runtimePatch, planModeAllowed);
-      return patch ? applyRuntimePatchToUi(ui, patch, planModeAllowed) : ui;
+      return patch ? applyRuntimePatchToUi(ui, patch, planModeAllowed, fallbackPermissionMode) : ui;
     });
   }
 
