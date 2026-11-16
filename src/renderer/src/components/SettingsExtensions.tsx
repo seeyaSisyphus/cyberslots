@@ -22,7 +22,7 @@ import { rlog } from '../log/logger';
 import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { BrandSpinner } from './brand';
-import { Section, Segmented, Toggle } from './SettingsView';
+import { Section, Segmented, Toggle } from './SettingsPrimitives';
 import { SettingGroup, SettingRow } from './SettingRow';
 import { IconButton } from './IconButton';
 interface ExtPaneProps {

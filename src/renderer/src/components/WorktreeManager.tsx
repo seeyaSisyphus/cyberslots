@@ -32,7 +32,7 @@ import { showToast } from '../store/toastStore';
 import { BrandSpinner } from './brand';
 import DialogFrame from './DialogFrame';
 import { IconButton } from './IconButton';
-import { Section, Segmented } from './SettingsView';
+import { Section, Segmented } from './SettingsPrimitives';
 import { Tip } from './Tip';
 
 type Filter = 'all' | 'orphan' | 'pending' | 'clean';

@@ -20,7 +20,7 @@ import { confirmAction } from '../store/confirmStore';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
-import { Section, Segmented, Toggle } from './SettingsView';
+import { Section, Segmented, Toggle } from './SettingsPrimitives';
 const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
 const BTN_GHOST_CLS = 'shrink-0 rounded-lg border border-line px-3 py-1.5 text-ui transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40';
 
