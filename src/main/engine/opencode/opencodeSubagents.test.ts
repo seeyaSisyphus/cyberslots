@@ -179,4 +179,48 @@ describe('OpencodeSubagents', () => {
     h.sub.disposeAll();
     expect(h.childUnsubs).toContain('child-live');
   });
+
+  it('v2.3.0 恒后台：tool.success status=running 自动晋级后台且保持子订阅，仅由 inbox synthetic 元数据结算', () => {
+    const h = createHarness();
+    h.sub.markOpened('call-230', 3);
+    h.sub.onSessionCreated({
+      sessionID: 'child-230',
+      parentID: 'parent-1',
+      agent: 'general',
+      model: { providerID: 'google-vertex', id: 'gemini-3.8-flash' },
+    });
+    h.sub.subscribeChild('child-230', 'call-230', 'general');
+
+    // v2.3.0: input 无 background，但 tool.success 回 status='running'
+    h.sub.settleToolSubagent(
+      'call-230',
+      3,
+      'subagent',
+      { metadata: { sessionID: 'child-230', status: 'running' } },
+      'The subagent is working in the background',
+      false,
+      'Explore codebase',
+    );
+    expect(h.bgRegistered).toEqual([{ id: 'call-230', title: 'Explore codebase' }]);
+    // 仍在运行中，绝不可提前退订子会话
+    expect(h.childUnsubs).toEqual([]);
+    const runningCard = h.events
+      .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolCallId === 'call-230')
+      .at(-1)!;
+    expect(runningCard.status).toBe('in_progress');
+    expect(runningCard.content).toMatchObject({ receipt: true, background: true });
+
+    // 脱敏场景下 text 无 <subagent> 标签，靠 metadata.childID + metadata.state 结算
+    h.sub.settleBackgroundOnSynthetic({
+      text: '<text:length=126>',
+      metadata: { source: 'subagent', childID: 'child-230', agent: 'General', state: 'completed' },
+    });
+    expect(h.childUnsubs).toContain('child-230');
+    expect(h.bgSettled).toEqual([{ key: 'call-230', title: 'Explore codebase' }]);
+    expect(h.toolSingles.at(-1)).toMatchObject({
+      toolCallId: 'call-230',
+      status: 'completed',
+      text: '<text:length=126>',
+    });
+  });
 });

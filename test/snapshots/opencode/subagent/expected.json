@@ -1,13 +1,8 @@
 [
   {
-    "text": "<text:length=45>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
     "status": "in_progress",
     "title": "subagent",
-    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "toolCallId": "call_10927506448260919308",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -15,8 +10,8 @@
   },
   {
     "status": "in_progress",
-    "title": "<text:length=22>",
-    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "title": "<text:length=23>",
+    "toolCallId": "call_10927506448260919308",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -27,12 +22,12 @@
       "subagent": {
         "agentType": "general"
       },
-      "taskPrompt": "<text:length=210>",
+      "taskPrompt": "<text:length=30>",
       "taskPromptTruncated": false
     },
     "status": "in_progress",
-    "title": "<text:length=22>",
-    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "title": "<text:length=23>",
+    "toolCallId": "call_10927506448260919308",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -41,25 +36,34 @@
   {
     "content": {
       "subagent": {
-        "model": "<text:length=7>/MiniMax-M3.1-Flash",
+        "model": "<text:length=13>/gemini-3.8-flash",
         "modelSource": "engine"
       }
     },
-    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "toolCallId": "call_10927506448260919308",
     "turnId": 1,
     "type": "tool.upsert"
   },
   {
+    "alive": 1,
+    "change": "started",
+    "pending": 0,
+    "title": "<text:length=23>",
+    "type": "background.status"
+  },
+  {
     "content": {
+      "background": true,
+      "receipt": true,
       "subagent": {
-        "model": "<text:length=7>/MiniMax-M3.1-Flash",
+        "model": "<text:length=13>/gemini-3.8-flash",
         "modelSource": "engine"
       },
-      "text": "<text:length=95>"
+      "text": "<text:length=477>"
     },
-    "status": "completed",
-    "title": "<text:length=22>",
-    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "status": "in_progress",
+    "title": "<text:length=23>",
+    "toolCallId": "call_10927506448260919308",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -68,33 +72,66 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12142
+    "used": 12000
   },
   {
-    "text": "<text:length=71>",
+    "text": "<text:length=42>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=96>",
-    "turnId": 1,
-    "type": "text.delta"
+    "alive": 0,
+    "change": "terminated",
+    "pending": 0,
+    "title": "<text:length=23>",
+    "type": "background.status"
   },
   {
-    "text": "<text:length=28>",
+    "content": {
+      "background": false,
+      "receipt": false,
+      "subagent": {
+        "agentType": "general",
+        "model": "<text:length=13>/gemini-3.8-flash",
+        "modelSource": "engine"
+      },
+      "taskPrompt": "<text:length=30>",
+      "taskPromptTruncated": false,
+      "text": "<text:length=133>"
+    },
+    "status": "completed",
+    "title": "<text:length=23>",
+    "toolCallId": "call_10927506448260919308",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "text": "<text:length=47>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12248
+    "used": 12227
   },
   {
-    "costUsd": 0.0020880900000000003,
+    "text": "<text:length=64>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
     "size": 0,
     "type": "usage.update",
-    "used": 12248
+    "used": 12331
+  },
+  {
+    "costUsd": 0.013020825,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12331
   },
   {
     "backgroundPending": false,
@@ -102,12 +139,12 @@
     "turnId": 1,
     "type": "turn.ended",
     "usage": {
-      "apiCalls": 2,
-      "cachedInputTokens": 12166,
-      "contextUsed": 12248,
-      "inputTokens": 24230,
-      "outputTokens": 160,
-      "totalTokens": 24390
+      "apiCalls": 3,
+      "cachedInputTokens": 22921,
+      "contextUsed": 12331,
+      "inputTokens": 36200,
+      "outputTokens": 358,
+      "totalTokens": 36558
     }
   }
 ]

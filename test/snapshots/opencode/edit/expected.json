@@ -1,13 +1,8 @@
 [
   {
-    "text": "<text:length=26>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
     "status": "in_progress",
     "title": "write",
-    "toolCallId": "call_01a1cf7b8a4d755190328f5d",
+    "toolCallId": "call_6936356677840783689",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -18,11 +13,11 @@
       "text": "<text:length=12>"
     },
     "locations": [
-      "<cwd>/WIRE_EDIT.txt"
+      "<path:length=13>"
     ],
     "status": "in_progress",
-    "title": "<cwd>/WIRE_EDIT.txt",
-    "toolCallId": "call_01a1cf7b8a4d755190328f5d",
+    "title": "<path:length=13>",
+    "toolCallId": "call_6936356677840783689",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -33,11 +28,11 @@
       "text": "<text:length=40>"
     },
     "locations": [
-      "<cwd>/WIRE_EDIT.txt"
+      "<path:length=13>"
     ],
     "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
-    "toolCallId": "call_01a1cf7b8a4d755190328f5d",
+    "title": "<path:length=13>",
+    "toolCallId": "call_6936356677840783689",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -46,79 +41,28 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12094
+    "used": 11948
   },
   {
-    "text": "<text:length=150>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=24>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "status": "in_progress",
-    "title": "read",
-    "toolCallId": "call_01a1cf7b8f8d73778bd6a7b7",
-    "toolKind": "read",
-    "toolName": "read",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
-    "status": "in_progress",
-    "title": "<cwd>/WIRE_EDIT.txt",
-    "toolCallId": "call_01a1cf7b8f8d73778bd6a7b7",
-    "toolKind": "read",
-    "toolName": "read",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "content": {
-      "text": "<text:length=127>"
-    },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
-    "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
-    "toolCallId": "call_01a1cf7b8f8d73778bd6a7b7",
-    "toolKind": "read",
-    "toolName": "read",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "size": 0,
-    "type": "usage.update",
-    "used": 12209
-  },
-  {
-    "text": "<text:length=110>",
+    "text": "<text:length=26>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=51>",
+    "text": "<text:length=69>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12308
+    "used": 11994
   },
   {
-    "costUsd": 0.002299485,
+    "costUsd": 0.0119037,
     "size": 0,
     "type": "usage.update",
-    "used": 12308
+    "used": 11994
   },
   {
     "backgroundPending": false,
@@ -126,12 +70,12 @@
     "turnId": 1,
     "type": "turn.ended",
     "usage": {
-      "apiCalls": 3,
-      "cachedInputTokens": 24329,
-      "contextUsed": 12308,
-      "inputTokens": 36406,
-      "outputTokens": 205,
-      "totalTokens": 36611
+      "apiCalls": 2,
+      "cachedInputTokens": 9856,
+      "contextUsed": 11994,
+      "inputTokens": 23742,
+      "outputTokens": 200,
+      "totalTokens": 23942
     }
   }
 ]

@@ -1,8 +1,19 @@
 {
-  "description": "opencode 2.2.2 todowrite 真帧回放：name 只在 input.started、success 只有 metadata.todos —— 防上游把 name 补进/搬走、或把 todos 从 metadata 搬到 content 摘要导致待办条静默消失（不报错）。provenance：帧来自仓外本地 mock provider 真跑（/tmp/ocmock/todo-frames.json，已脱敏），未走 engine-wire-recorder 的通道完整性录制，仓内无法复核来源，故标 legacy-unverified，不得作为认证证据。",
-  "engineVersion": "2.2.2",
+  "description": "opencode todowrite: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "2.3.0",
   "protocolGen": "opencode.sse.v2",
-  "source": "legacy-unverified",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-16T15:50:06.127Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "opencode.onSse",
-  "driverType": "adapter"
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "modelId": "google-vertex/gemini-3.8-flash"
 }

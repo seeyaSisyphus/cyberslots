@@ -1,0 +1,120 @@
+[
+  {
+    "text": "<text:length=48>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "status": "in_progress",
+    "title": "question",
+    "toolCallId": "call_aNDujtxwBJoYydwIrJGzlahx",
+    "toolKind": "other",
+    "toolName": "question",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "status": "in_progress",
+    "title": "question",
+    "toolCallId": "call_aNDujtxwBJoYydwIrJGzlahx",
+    "toolKind": "other",
+    "toolName": "question",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "body": "<text:length=10>\n• <text:length=15> — <text:length=82>\n• <text:length=9> — <text:length=73>\n• <text:length=15> — <text:length=67>\n• <text:length=11> — <text:length=81>",
+    "canBack": false,
+    "isQuestion": true,
+    "options": [
+      {
+        "kind": "allow_once",
+        "name": "<text:length=15>",
+        "optionId": "<text:length=15>"
+      },
+      {
+        "kind": "allow_once",
+        "name": "<text:length=9>",
+        "optionId": "<text:length=9>"
+      },
+      {
+        "kind": "allow_once",
+        "name": "<text:length=15>",
+        "optionId": "<text:length=15>"
+      },
+      {
+        "kind": "allow_once",
+        "name": "<text:length=11>",
+        "optionId": "<text:length=11>"
+      },
+      {
+        "kind": "reject_once",
+        "name": "跳过",
+        "optionId": "skip"
+      }
+    ],
+    "requestId": "frm_1cf7c4a88001ex4tpQUUkh78ME#0",
+    "title": "<text:length=35>",
+    "turnId": 1,
+    "type": "permission.request"
+  },
+  {
+    "status": "awaiting",
+    "type": "session.status"
+  },
+  {
+    "requestId": "frm_1cf7c4a88001ex4tpQUUkh78ME#0",
+    "type": "permission.resolved"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "content": {
+      "text": "<text:length=144>"
+    },
+    "status": "completed",
+    "title": "question",
+    "toolCallId": "call_aNDujtxwBJoYydwIrJGzlahx",
+    "toolKind": "other",
+    "toolName": "question",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12343
+  },
+  {
+    "text": "<text:length=16>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12394
+  },
+  {
+    "costUsd": 0.002127495,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12394
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 12583,
+      "contextUsed": 12394,
+      "inputTokens": 24480,
+      "outputTokens": 257,
+      "totalTokens": 24737
+    }
+  }
+]

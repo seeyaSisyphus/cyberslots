@@ -145,6 +145,8 @@ export class OpencodeSubagents {
           toolKind: 'task',
           status: 'completed',
           content: buildToolContent({
+            receipt: false,
+            background: false,
             text: L('子代理已结束（结果随后自动汇报）', 'Subagent finished (result follows)'),
             ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
           }),
@@ -267,6 +269,21 @@ export class OpencodeSubagents {
     }
   }
 
+  private registerBackgroundCard(
+    callId: string,
+    turnId: number,
+    desc: string | undefined,
+    childId: string | undefined,
+  ): void {
+    const existing = this.bgTaskCards.get(callId);
+    if (existing) {
+      if (childId && !existing.childId) existing.childId = childId;
+      return;
+    }
+    this.host.registerBg(callId, { title: desc });
+    this.bgTaskCards.set(callId, { desc, childId, turnId, settled: false });
+  }
+
   /** `session.tool.called` 的后台子代理派发回执卡；命中 background=true 并已 emit 返回 true。 */
   emitBackgroundReceiptIfNeeded(
     callId: string,
@@ -279,8 +296,7 @@ export class OpencodeSubagents {
     if (this.bgTaskCards.get(callId)?.settled) return true;
     const desc = firstString(input.description);
     const childId = this.childIdFor(callId);
-    this.host.registerBg(callId, { title: desc });
-    this.bgTaskCards.set(callId, { desc, childId, turnId, settled: false });
+    this.registerBackgroundCard(callId, turnId, desc, childId);
     this.host.toolCards.emitOpen({
       turnId,
       toolCallId: callId,
@@ -324,30 +340,41 @@ export class OpencodeSubagents {
           : status === 'canceled' || status === 'cancelled'
             ? 'canceled'
             : 'completed';
+    // v2.3.0 起 subagent 恒在后台运行（无 input.background 字段），tool.success 立即返回 status='running'；
+    // 在此按后台回执晋级并登记后台账本，保持子会话订阅直到 synthetic/子会话终态到来。
+    const promotedToBg = !bgMeta && st === 'in_progress';
+    if (promotedToBg) {
+      const desc = fallbackTitle && fallbackTitle !== name ? fallbackTitle : undefined;
+      if (childId) this.subscribeChild(childId, callId);
+      this.registerBackgroundCard(callId, turnId, desc, childId);
+    }
+    const effectiveBg = bgMeta ?? (promotedToBg ? this.bgTaskCards.get(callId) : undefined);
     const resultText = stripSubagentEnvelope(output);
     const subagentMeta = this.subagentMetaFor(callId, childId);
     const content: ToolCallContent = {
       text: resultText || output,
+      ...(promotedToBg ? { receipt: true, background: true } : {}),
       ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
     };
     this.host.toolCards.emitUpsert({
-      turnId: bgMeta?.turnId ?? turnId,
+      turnId: effectiveBg?.turnId ?? turnId,
       toolCallId: callId,
       mode: 'patch',
-      title: bgMeta?.desc?.trim() || fallbackTitle || name,
+      title: effectiveBg?.desc?.trim() || fallbackTitle || name,
       toolKind: 'task',
       toolName: name,
       status: st,
       content,
     });
-    if (childId && !bgMeta) {
+    if (childId && !effectiveBg && st !== 'in_progress') {
       for (const [cid, view] of this.childSessions) {
         if (view.toolCallId === callId || cid === childId) this.releaseChild(cid);
       }
     }
-    if (bgMeta && st !== 'in_progress') {
-      bgMeta.settled = true;
-      this.host.settleBg({ key: callId, title: bgMeta.desc, onUnderflow: 'ignore' });
+    if (effectiveBg && st !== 'in_progress') {
+      effectiveBg.settled = true;
+      this.host.settleBg({ key: callId, title: effectiveBg.desc, onUnderflow: 'ignore' });
+      if (childId) this.releaseChild(childId);
     }
   }
 
@@ -360,16 +387,22 @@ export class OpencodeSubagents {
     return undefined;
   }
 
-  /** 子代理终态的合成消息收账（`<subagent sessionID="…" state="…">`）。 */
+  /** 子代理终态的合成消息收账（`<subagent sessionID="…" state="…">` 或 v2.3.0 `inbox.enqueued` 元数据）。 */
   settleBackgroundOnSynthetic(d: Json): void {
     const text = String(d.text ?? '');
+    const payloadMeta =
+      d.metadata && typeof d.metadata === 'object' && !Array.isArray(d.metadata)
+        ? (d.metadata as Json)
+        : undefined;
+    const fromSubagentMeta = payloadMeta?.source === 'subagent';
     const m = /<subagent sessionID="([^"]+)"[^>]*state="([^"]+)"/.exec(text);
-    if (!m) return;
-    const childId = m[1]!;
-    const state = m[2]!;
+    const childId = (fromSubagentMeta ? firstString(payloadMeta.childID, payloadMeta.childId) : undefined) ?? m?.[1];
+    const state = (fromSubagentMeta ? firstString(payloadMeta.state) : undefined) ?? m?.[2];
+    if (!childId || !state) return;
     for (const [callId, meta] of this.bgTaskCards) {
       if (meta.settled || meta.childId !== childId) continue;
       meta.settled = true;
+      this.releaseChild(childId);
       this.host.settleBg({ key: callId, title: meta.desc, onUnderflow: 'ignore' });
       const subagentMeta = this.subagentMetaFor(callId, childId);
       this.host.emitToolSingle({
@@ -380,6 +413,8 @@ export class OpencodeSubagents {
         toolName: SUBAGENT_TOOL,
         status: state === 'completed' ? 'completed' : state === 'error' ? 'failed' : 'canceled',
         content: buildToolContent({
+          receipt: false,
+          background: false,
           text: stripSubagentEnvelope(text) || text,
           ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
         }),

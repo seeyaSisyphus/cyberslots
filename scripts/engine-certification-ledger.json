@@ -180,7 +180,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "pi",
@@ -198,6 +198,41 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.3.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "steer",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "2a55c9923c85f737dffb0329e712c0b2f6f89f8bbb5b5642deaa8c5e9fae8613",
+      "recordedAt": "2026-11-16T15:50:06.127Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: v2.3.0 protocol changes reviewed across all 14 scenarios: added in:ws:session.step.first-token; background subagent removes input.background and completes asynchronously via session.inbox.enqueued synthetic payload.metadata.{source,childID,agent,state}; cancel streamed text frames before interrupt and plan answered read-only directly without external tools under google-vertex/gemini-3.8-flash (native.thoughtSignature added) (approval:9, background:10, basic-turn:7, cancel:25, compact:7, edit:9, plan:56, question:9, question-multi:9, resume:7, shell:9, steer:7, subagent:15, todowrite:9)",
+        "accepted-review: all 14 scenarios drive=ok via google-vertex/gemini-3.8-flash with run1 vs run2 variance=0 and v2.2.7 rollback replay verified"
+      ],
+      "revision": {
+        "gitHead": "c320b78cf77a1f9cdbe035240df90aa43702bd2b",
+        "dirty": true,
+        "filesSha256": "38fbb35231ae6e3dd948ca3c9e6aed2039e83cc54e01a4f6e2ab857eafbfec66"
+      },
+      "rollbackCompatible": true,
       "evidenceStatus": "live"
     }
   ]

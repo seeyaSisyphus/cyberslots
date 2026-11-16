@@ -1,10 +1,13 @@
 {
   "description": "opencode approval: 公开适配器直连录制（configProfile=permission-ask，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.2.7",
+  "engineVersion": "2.3.0",
   "protocolGen": "opencode.sse.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
+  "recordedAt": "2026-11-16T15:39:25.240Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "opencode.onSse",
+  "driverType": "adapter",
   "configProfile": "permission-ask",
   "assembly": "public-adapter-direct",
   "serverPolicy": "own-process",
@@ -12,6 +15,5 @@
     "home": "real",
     "cwd": "temp"
   },
-  "modelId": "minimax/MiniMax-M3.1-Flash",
-  "driverType": "adapter"
+  "modelId": "google-vertex/gemini-3.8-flash"
 }

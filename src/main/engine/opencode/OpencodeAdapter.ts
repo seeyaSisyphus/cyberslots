@@ -87,7 +87,6 @@ import {
   errMsg,
   firstString,
 } from './opencodeFrames';
-import { decodeOpencodeToolUpsertFrame } from './opencodeWireDecoder';
 import { OpencodeCompactionUsage, type OpencodeTokenBucket } from './opencodeCompactionUsage';
 import { OpencodeFormFlow, type PendingFormFlow } from './opencodeFormFlow';
 import { OpencodeSteerController } from './opencodeSteer';
@@ -157,6 +156,7 @@ const KNOWN_IGNORED_SSE = new Set([
   'vcs.branch.updated', 'project.updated', 'config.updated', 'models-dev.refreshed',
   'credential.updated', 'credential.switched', 'lsp.updated',
   'mcp.status.changed', 'mcp.tools.changed', 'mcp.resources.changed',
+  'experimental.mcp.event', 'experimental.mcp.subscription.changed',
   // 会话生命周期（本端不消费，属正常流量）
   'session.renamed', 'session.metadata.updated', 'session.viewed',
   // 正常流量：压缩增量是真实高频事件；`session.status` 在 ServerDefinitions 内
@@ -172,14 +172,13 @@ const KNOWN_IGNORED_SSE = new Set([
   'session.text.started', 'session.text.ended',
   'session.reasoning.started', 'session.reasoning.ended',
   'session.tool.input.delta', 'session.tool.input.ended',
-  'session.inbox.enqueued',
   'session.instructions.updated',
   // 服务端连接握手 / 全局
   'server.connected', 'global.disposed', 'location.shutdown',
   // v2 回合内生命周期（**正常流量**，本端不投影：收尾只认 execution.succeeded/failed/
   // interrupted，逐步用量只认 step.ended）。缺了这几条会把高频正常事件刷进兼容审计，
   // 把审计面板淹掉、并让真正的协议漂移看不见（真机 e2e 实测，2026-09-30）。
-  'session.step.started', 'session.step.streamed',
+  'session.step.started', 'session.step.first-token', 'session.step.streamed',
   'session.step.failed', 'session.retry.scheduled',
   // 本端不应答的回执（自己发的 resolved 已就地发过）。
   // ⚠ `form.cancelled` **不在**此表：它是引擎侧的权威结算（`core/form.ts` 的
@@ -438,7 +437,7 @@ export class OpencodeAdapter
       subscribeHub: (dir, sid, fn) => this.hub.subscribe(dir, sid, fn),
       toolCards: this.toolCards,
       ingest: (frame) => this.kernel.ingest(frame),
-      emitToolSingle: (frame) => this.kernel.ingest(decodeOpencodeToolUpsertFrame(frame, 'snapshot')),
+      emitToolSingle: (frame) => this.toolCards.emitSettle({ ...frame, mode: 'snapshot' }),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       settleBg: (bgOpts) => this.bg.settle(bgOpts),
       addTurnUsage: (raw, usageOpts) => this.usage.addChildTurnUsage(raw, usageOpts),
@@ -1331,6 +1330,18 @@ export class OpencodeAdapter
         if (this.cancelRequested || !this.turnActive) return;
         const delta = String(d.delta ?? '');
         if (delta) this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text: delta });
+        return;
+      }
+      case 'session.inbox.enqueued': {
+        // v2.3.0 起子代理完成通知通过 InboxEnqueued(item.type='synthetic') 派发；
+        // 其他 inbox 入队项仅作控制面正常流量静默忽略。
+        const item = d.item as Json | undefined;
+        if (item && typeof item === 'object' && item.type === 'synthetic') {
+          const payload = item.payload as Json | undefined;
+          if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+            this.subagents.settleBackgroundOnSynthetic(payload);
+          }
+        }
         return;
       }
       // 引擎确认「这条输入真的被消费了」—— steer 的**唯一**确认锚点。

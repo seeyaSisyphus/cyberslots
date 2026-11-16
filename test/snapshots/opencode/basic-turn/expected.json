@@ -7,13 +7,13 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12070
+    "used": 11797
   },
   {
-    "costUsd": 0.00179547,
+    "costUsd": 0.00895575,
     "size": 0,
     "type": "usage.update",
-    "used": 12070
+    "used": 11797
   },
   {
     "backgroundPending": false,
@@ -22,11 +22,10 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 128,
-      "contextUsed": 12070,
-      "inputTokens": 12065,
-      "outputTokens": 5,
-      "totalTokens": 12070
+      "contextUsed": 11797,
+      "inputTokens": 11761,
+      "outputTokens": 36,
+      "totalTokens": 11797
     }
   }
 ]

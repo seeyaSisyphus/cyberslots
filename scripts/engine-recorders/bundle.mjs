@@ -56,7 +56,59 @@ export function createBundleTempRoot(prefix) {
   return mkdtempSync(join(nodeModules, prefix));
 }
 
-export async function buildRecorderBundle(tempRoot, electronHome = REAL_HOME) {
+const ENGINE_BUNDLE_EXPORTS = Object.freeze({
+  dsh: [
+    ['DshAdapter', 'src/main/engine/dsh/DshAdapter.ts'],
+    ['DshServerHost', 'src/main/engine/dsh/DshServerHost.ts'],
+    ['readDshSnapshotAsync', 'src/main/engine/dsh/resolveDsh.ts'],
+  ],
+  kimi: [
+    ['KimiKapAdapter', 'src/main/engine/kimi/KimiKapAdapter.ts'],
+    ['KapServerHost', 'src/main/engine/kimi/KapServerHost.ts'],
+    ['detectKap', 'src/main/engine/kimi/KapServerHost.ts'],
+  ],
+  omp: [
+    ['OmpAdapter', 'src/main/engine/omp/OmpAdapter.ts'],
+    ['OmpTransport', 'src/main/engine/omp/rpcTransport.ts'],
+    ['readOmpSnapshotAsync', 'src/main/engine/ompShared/resolveOmp.ts'],
+  ],
+  // claude / codex：适配器构造期 createProcess 接缝（stdio tee）。
+  claude: [
+    ['ClaudeAdapter', 'src/main/engine/claude/ClaudeAdapter.ts'],
+    ['resolveClaudeCli', 'src/main/engine/claude/resolveClaude.ts'],
+  ],
+  codex: [
+    ['CodexAdapter', 'src/main/engine/codex/CodexAdapter.ts'],
+    ['resolveCodexCli', 'src/main/engine/codex/resolveCodex.ts'],
+  ],
+  // antigravity：适配器 createProcess 接缝返回 ACP 进程对象，录制器经 Stream tap 观测。
+  antigravity: [
+    ['AntigravityAdapter', 'src/main/engine/antigravity/AntigravityAdapter.ts'],
+    ['createAntigravityAcpProcess', 'src/main/engine/antigravity/AntigravityAcpProcess.ts'],
+    ['resolveAntigravityCli', 'src/main/engine/antigravity/resolveAntigravity.ts'],
+  ],
+  // pi：JSON-RPC 通道（createChannel）与解析器。
+  pi: [
+    ['PiAdapter', 'src/main/engine/pi/PiAdapter.ts'],
+    ['createPiProcessChannel', 'src/main/engine/pi/PiTransport.ts'],
+  ],
+  // opencode：适配器 onSseTap 旁路（SSE 解码后事件），host/hub 与生产同源。
+  opencode: [
+    ['OpencodeAdapter', 'src/main/engine/opencode/OpencodeAdapter.ts'],
+    ['OpencodeServerHost', 'src/main/engine/opencode/OpencodeServerHost.ts'],
+    ['OpencodeEventHub', 'src/main/engine/opencode/OpencodeEventHub.ts'],
+    ['resolveOpencodeCli', 'src/main/engine/opencode/resolveOpencode.ts'],
+  ],
+});
+
+function selectedBundleEntries(engine) {
+  if (engine && Object.prototype.hasOwnProperty.call(ENGINE_BUNDLE_EXPORTS, engine)) {
+    return ENGINE_BUNDLE_EXPORTS[engine];
+  }
+  return Object.values(ENGINE_BUNDLE_EXPORTS).flat();
+}
+
+export async function buildRecorderBundle(tempRoot, electronHome = REAL_HOME, engine = undefined) {
   const stubDir = join(tempRoot, 'stub');
   mkdirSync(stubDir, { recursive: true });
   mkdirSync(join(tempRoot, 'electron-user-data'), { recursive: true });
@@ -70,31 +122,9 @@ export async function buildRecorderBundle(tempRoot, electronHome = REAL_HOME) {
   writeFileSync(
     entry,
     [
-      `export { DshAdapter } from ${modulePath('src/main/engine/dsh/DshAdapter.ts')};`,
-      `export { DshServerHost } from ${modulePath('src/main/engine/dsh/DshServerHost.ts')};`,
-      `export { readDshSnapshotAsync } from ${modulePath('src/main/engine/dsh/resolveDsh.ts')};`,
-      `export { KimiKapAdapter } from ${modulePath('src/main/engine/kimi/KimiKapAdapter.ts')};`,
-      `export { KapServerHost, detectKap } from ${modulePath('src/main/engine/kimi/KapServerHost.ts')};`,
-      `export { OmpAdapter } from ${modulePath('src/main/engine/omp/OmpAdapter.ts')};`,
-      `export { OmpTransport } from ${modulePath('src/main/engine/omp/rpcTransport.ts')};`,
-      `export { readOmpSnapshotAsync } from ${modulePath('src/main/engine/ompShared/resolveOmp.ts')};`,
-      // claude / codex：适配器构造期 createProcess 接缝（stdio tee）。
-      `export { ClaudeAdapter } from ${modulePath('src/main/engine/claude/ClaudeAdapter.ts')};`,
-      `export { resolveClaudeCli } from ${modulePath('src/main/engine/claude/resolveClaude.ts')};`,
-      `export { CodexAdapter } from ${modulePath('src/main/engine/codex/CodexAdapter.ts')};`,
-      `export { resolveCodexCli } from ${modulePath('src/main/engine/codex/resolveCodex.ts')};`,
-      // antigravity：适配器 createProcess 接缝返回 ACP 进程对象，录制器经 Stream tap 观测。
-      `export { AntigravityAdapter } from ${modulePath('src/main/engine/antigravity/AntigravityAdapter.ts')};`,
-      `export { createAntigravityAcpProcess } from ${modulePath('src/main/engine/antigravity/AntigravityAcpProcess.ts')};`,
-      `export { resolveAntigravityCli } from ${modulePath('src/main/engine/antigravity/resolveAntigravity.ts')};`,
-      // pi：JSON-RPC 通道（createChannel）与解析器。
-      `export { PiAdapter } from ${modulePath('src/main/engine/pi/PiAdapter.ts')};`,
-      `export { createPiProcessChannel } from ${modulePath('src/main/engine/pi/PiTransport.ts')};`,
-      // opencode：适配器 onSseTap 旁路（SSE 解码后事件），host/hub 与生产同源。
-      `export { OpencodeAdapter } from ${modulePath('src/main/engine/opencode/OpencodeAdapter.ts')};`,
-      `export { OpencodeServerHost } from ${modulePath('src/main/engine/opencode/OpencodeServerHost.ts')};`,
-      `export { OpencodeEventHub } from ${modulePath('src/main/engine/opencode/OpencodeEventHub.ts')};`,
-      `export { resolveOpencodeCli } from ${modulePath('src/main/engine/opencode/resolveOpencode.ts')};`,
+      ...selectedBundleEntries(engine).map(
+        ([symbol, file]) => `export { ${symbol} } from ${modulePath(file)};`,
+      ),
       // 录制器 patch 的必须是适配器实际使用的同一个 ws 类：从同一 bundle 导出。
       `export { default as WebSocket } from 'ws';`,
     ].join('\n'),

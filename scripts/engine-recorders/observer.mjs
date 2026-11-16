@@ -28,8 +28,10 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
  * 只消费公开 EngineEvent；自动作答只调公开 `answerPermission`，不碰适配器私有态。
  */
 export function createScenarioObserver(scenario) {
+  const TERMINAL_BG_STATUSES = new Set(['completed', 'failed', 'canceled', 'lost']);
   const report = {
     scenario,
+    started: 0,
     ended: 0,
     endTurn: 0,
     cancelled: 0,
@@ -56,8 +58,30 @@ export function createScenarioObserver(scenario) {
     answerErrors: [],
   };
   const answered = new Set();
+  const activeBgTaskIds = new Set();
   let answerer;
   let waiters = [];
+  let conditionWaiters = [];
+  const flushConditionWaiters = () => {
+    for (let i = conditionWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = conditionWaiters[i];
+      if (!waiter.predicate()) continue;
+      conditionWaiters.splice(i, 1);
+      clearTimeout(waiter.timer);
+      waiter.resolve(true);
+    }
+  };
+  const waitUntil = (predicate, timeoutMs) => {
+    if (predicate()) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const waiter = { predicate, resolve, timer: undefined };
+      waiter.timer = setTimeout(() => {
+        conditionWaiters = conditionWaiters.filter((item) => item !== waiter);
+        resolve(predicate());
+      }, timeoutMs);
+      conditionWaiters.push(waiter);
+    });
+  };
   const markActivity = () => {
     report.activity = true;
     for (const waiter of waiters.splice(0)) {
@@ -75,13 +99,25 @@ export function createScenarioObserver(scenario) {
     } else if (event?.type === 'background.task.upsert') {
       report.backgroundTasks += 1;
       report.backgroundActive += 1;
+      const taskId = event.task?.id;
+      if (typeof taskId === 'string' && taskId) {
+        if (TERMINAL_BG_STATUSES.has(event.task?.status)) activeBgTaskIds.delete(taskId);
+        else activeBgTaskIds.add(taskId);
+      }
     } else if (event?.type === 'background.task.settled') {
       report.backgroundTasks += 1;
+      if (typeof event.taskId === 'string' && event.taskId) {
+        activeBgTaskIds.delete(event.taskId);
+      }
     }
     if (event?.type === 'session.started' && typeof event.engineSessionId === 'string' && event.engineSessionId) {
       report.engineSessionId = event.engineSessionId;
     }
     switch (event?.type) {
+      case 'turn.started': {
+        report.started += 1;
+        break;
+      }
       case 'permission.request': {
         report.permissions += 1;
         if (event.isQuestion === true) report.questions += 1;
@@ -149,6 +185,7 @@ export function createScenarioObserver(scenario) {
       default:
         break;
     }
+    flushConditionWaiters();
   };
   return {
     emit,
@@ -160,6 +197,7 @@ export function createScenarioObserver(scenario) {
       // 场景断言只看本次 prompt 回合：清掉 start/自发回合的终态、提问与工具卡证据；
       // 保留 errors/answerErrors（启动期故障同样应阻止写盘）与 answered 去重。
       report.activity = false;
+      report.started = 0;
       report.ended = 0;
       report.endTurn = 0;
       report.cancelled = 0;
@@ -170,18 +208,22 @@ export function createScenarioObserver(scenario) {
       report.questions = 0;
       report.planOutput = false;
       report.toolCards.length = 0;
+      activeBgTaskIds.clear();
+    },
+    hasOpenTurn() {
+      return report.started > report.ended;
     },
     /** 等「回合结束次数 ≥ count」（steer 可能另起一回合；超时返回 false 而不是抛错）。 */
     waitForEndTurns(count, timeoutMs) {
-      return new Promise((resolve) => {
-        const started = Date.now();
-        const tick = () => {
-          if (report.endTurn >= count) return resolve(true);
-          if (Date.now() - started >= timeoutMs) return resolve(false);
-          setTimeout(tick, 100);
-        };
-        tick();
-      });
+      return waitUntil(() => report.endTurn >= count, timeoutMs);
+    },
+    /** 等当前仍在途的后台子代理任务完成（用于异步 subagent 的真实完成收尾）。 */
+    waitForBackgroundSettled(timeoutMs) {
+      return waitUntil(() => activeBgTaskIds.size === 0, timeoutMs);
+    },
+    /** 等所有已开始但未收尾的回合关闭（防止 tail settle 窗口切在 Turn 2 半途）。 */
+    waitForOpenTurnsClosed(timeoutMs) {
+      return waitUntil(() => report.started <= report.ended, timeoutMs);
     },
 
     waitForActivity(timeoutMs = SCENARIO_ACTIVITY_TIMEOUT_MS) {
@@ -376,7 +418,23 @@ export async function runScenario(adapter, args, observer, options = {}) {
   if (!outcome.ok && args.scenario !== 'cancel') {
     throw outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
   }
+  const drainTimeoutMs = Math.min(activityTimeoutMs, 60_000);
+  const drainDeadline = Date.now() + drainTimeoutMs;
+  // 异步子代理引擎（如 opencode v2.3.0）Turn 1 先落 Running 回执再由子会话触发 Turn 2 总结：
+  // `subagent` 场景须等子代理与自发续跑回合一并收尾，避免截断成 `turn.open-at-finalize` 或双录方差。
+  if (args.scenario === 'subagent' && typeof observer.waitForBackgroundSettled === 'function') {
+    await observer.waitForBackgroundSettled(drainTimeoutMs);
+  }
   if (settleMs > 0) await sleep(settleMs);
+  if (args.scenario !== 'cancel' && typeof observer.waitForOpenTurnsClosed === 'function') {
+    while (observer.hasOpenTurn?.() === true) {
+      const remaining = drainDeadline - Date.now();
+      if (remaining <= 0) break;
+      const closed = await observer.waitForOpenTurnsClosed(remaining);
+      if (!closed) break;
+      if (settleMs > 0) await sleep(Math.min(settleMs, 200));
+    }
+  }
   return outcome;
 }
 
@@ -495,6 +553,12 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     }
     if (report.planOutput !== true) {
       failed('plan: 只有模式旗标，未观察到计划正文、plan.update 或计划产物');
+    }
+    return;
+  }
+  if (scenario === 'todowrite') {
+    if (report.planOutput !== true) {
+      failed('todowrite: 未观察到非空 plan.update（引擎未调用 todowrite 工具）');
     }
     return;
   }

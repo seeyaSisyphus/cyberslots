@@ -1824,6 +1824,59 @@ describe('OpencodeAdapter v2 子代理（subagent 工具 + 真子会话）', () 
     await done2;
     await t.adapter.dispose();
   });
+
+  it('★ v2.3.0：step.first-token / experimental.mcp.event 进已知忽略；无 input.background 时 tool.success(running) + inbox.enqueued(synthetic) 闭环', async () => {
+    const { compatAudit } = await import('../compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    const a = await makeChildAdapter();
+    const { done } = await startTurn(a);
+
+    a.onSse(sse('session.step.first-token', withSid({ assistantMessageID: 'm1' })));
+    a.onSse(sse('experimental.mcp.event', { id: 'sub_1', server: 's', name: 'done', eventId: 'e1', timestamp: 't', data: {}, cursor: null }));
+    expect(auditSpy).not.toHaveBeenCalled();
+
+    // Case 1: 同回合内快子代理完成（session.inbox.enqueued 先于 turn1 execution.succeeded），dispose 不误 sweep 为 canceled
+    a.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: 'call_fast', name: 'subagent' })));
+    a.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_fast', input: { description: 'fast job', prompt: 'run', agent: 'general' } })));
+    a.onDirEvent(sse('session.created', { sessionID: 'ses_fast', parentID: S, agent: 'general', model: { providerID: 'p1', id: 'm1' } }));
+    a.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: 'call_fast', metadata: { sessionID: 'ses_fast', status: 'running' } })));
+    a.onSse(sse('session.tool.success', withSid({
+      assistantMessageID: 'm1',
+      id: 'call_fast',
+      content: [{ type: 'text', text: 'working in background' }],
+      metadata: { sessionID: 'ses_fast', status: 'running', truncated: false },
+    })));
+    expect(bgStatus(a.events).at(-1)).toMatchObject({ change: 'started', alive: 1 });
+
+    // v2.3.0 子代理完成经 InboxEnqueued(synthetic) 递送
+    a.onSse(sse('session.inbox.enqueued', withSid({
+      inboxID: 'msg_syn_fast',
+      item: {
+        type: 'synthetic',
+        payload: {
+          text: '<subagent sessionID="ses_fast" state="completed">\nFAST_DONE\n</subagent>',
+          description: 'fast job',
+          metadata: { source: 'subagent', childID: 'ses_fast', agent: 'General', state: 'completed' },
+        },
+        delivery: 'steer',
+      },
+    })));
+    expect(bgStatus(a.events).at(-1)).toMatchObject({ change: 'terminated', alive: 0 });
+    const fastSettled = upserts(a.events).filter((e) => e.toolCallId === 'call_fast').at(-1)!;
+    expect(fastSettled.status).toBe('completed');
+    expect(fastSettled.content).toMatchObject({ text: 'FAST_DONE', receipt: false, background: false });
+    expect(fastSettled.content?.subagent).toMatchObject({ agentType: 'general', model: 'p1/m1' });
+
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    await done;
+    expect(turnEnded(a.events).at(-1)).toMatchObject({ backgroundPending: false });
+
+    const beforeDisposeCount = upserts(a.events).filter((e) => e.toolCallId === 'call_fast').length;
+    await a.adapter.dispose();
+    const afterDispose = upserts(a.events).filter((e) => e.toolCallId === 'call_fast');
+    expect(afterDispose).toHaveLength(beforeDisposeCount);
+    auditSpy.mockRestore();
+  });
 });
 
 describe('OpencodeAdapter resume 上下文水位补推（v2 /message 端点 · TUI 同口径）', () => {

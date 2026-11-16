@@ -1,0 +1,110 @@
+[
+  {
+    "text": "<text:length=41>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "status": "in_progress",
+    "title": "question",
+    "toolCallId": "call_147ec389c1d6939f4dfd3a2e",
+    "toolKind": "other",
+    "toolName": "question",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "status": "in_progress",
+    "title": "question",
+    "toolCallId": "call_147ec389c1d6939f4dfd3a2e",
+    "toolKind": "other",
+    "toolName": "question",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "body": "<text:length=5>\n• <text:length=3> — <text:length=20>\n• <text:length=4> — <text:length=21>",
+    "canBack": false,
+    "isQuestion": true,
+    "options": [
+      {
+        "kind": "allow_once",
+        "name": "<text:length=3>",
+        "optionId": "<text:length=3>"
+      },
+      {
+        "kind": "allow_once",
+        "name": "<text:length=4>",
+        "optionId": "<text:length=4>"
+      },
+      {
+        "kind": "reject_once",
+        "name": "跳过",
+        "optionId": "skip"
+      }
+    ],
+    "requestId": "frm_1cf7c65b40010C49ZeX4NqbFit#0",
+    "title": "(1/2) <text:length=26>",
+    "turnId": 1,
+    "type": "permission.request"
+  },
+  {
+    "status": "awaiting",
+    "type": "session.status"
+  },
+  {
+    "requestId": "frm_1cf7c65b40010C49ZeX4NqbFit#0",
+    "type": "permission.resolved"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "content": {
+      "text": "<text:length=160>"
+    },
+    "status": "completed",
+    "title": "question",
+    "toolCallId": "call_147ec389c1d6939f4dfd3a2e",
+    "toolKind": "other",
+    "toolName": "question",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12381
+  },
+  {
+    "text": "<text:length=42>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12449
+  },
+  {
+    "costUsd": 0.0011586,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12449
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 19840,
+      "contextUsed": 12449,
+      "inputTokens": 24580,
+      "outputTokens": 250,
+      "totalTokens": 24830
+    }
+  }
+]

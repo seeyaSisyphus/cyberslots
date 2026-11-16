@@ -1,0 +1,113 @@
+[
+  {
+    "text": "<text:length=45>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "status": "in_progress",
+    "title": "subagent",
+    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "status": "in_progress",
+    "title": "<text:length=22>",
+    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "subagent": {
+        "agentType": "general"
+      },
+      "taskPrompt": "<text:length=210>",
+      "taskPromptTruncated": false
+    },
+    "status": "in_progress",
+    "title": "<text:length=22>",
+    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "subagent": {
+        "model": "<text:length=7>/MiniMax-M3.1-Flash",
+        "modelSource": "engine"
+      }
+    },
+    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "subagent": {
+        "model": "<text:length=7>/MiniMax-M3.1-Flash",
+        "modelSource": "engine"
+      },
+      "text": "<text:length=95>"
+    },
+    "status": "completed",
+    "title": "<text:length=22>",
+    "toolCallId": "call_01a1cf7c82b0758380f95289",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12142
+  },
+  {
+    "text": "<text:length=71>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=96>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=28>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12248
+  },
+  {
+    "costUsd": 0.0020880900000000003,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12248
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 12166,
+      "contextUsed": 12248,
+      "inputTokens": 24230,
+      "outputTokens": 160,
+      "totalTokens": 24390
+    }
+  }
+]
