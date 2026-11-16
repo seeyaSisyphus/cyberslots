@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import {
   FORM_SKIP_OPTION_ID,
@@ -21,8 +22,22 @@ function makeHarness(opts: HarnessOpts = {}) {
   let paused = 0;
   let resumed = 0;
 
-  const questions = new QuestionFlowController<PendingFormFlow>({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'opencode-form-test',
+    engine: 'opencode',
     emit: (ev) => events.push(ev),
+  });
+
+  const questions = new QuestionFlowController<PendingFormFlow>({
+    emit: (ev) => {
+      if (ev.type !== 'permission.resolved') return;
+      kernel.ingest({
+        kind: 'permission.resolved',
+        requestId: ev.requestId,
+        ...(ev.optionId !== undefined ? { optionId: ev.optionId } : {}),
+        ...(ev.note !== undefined ? { note: ev.note } : {}),
+      });
+    },
   });
 
   const forms = new OpencodeFormFlow({
@@ -32,10 +47,10 @@ function makeHarness(opts: HarnessOpts = {}) {
     isDisposed: () => false,
     isUnattended: () => opts.unattended ?? false,
     questions,
-    emit: (ev) => events.push(ev),
+    kernel,
     emitQuestionRequest: (req) => {
       questionRequests.push(req);
-      events.push({ type: 'permission.request', ...req, isQuestion: true });
+      kernel.ingest({ kind: 'permission.request', ...req, isQuestion: true });
     },
     pauseWatchdog: () => {
       paused += 1;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { OpencodeCompactionUsage } from './opencodeCompactionUsage';
 
 function makeHarness(opts: {
@@ -8,10 +8,14 @@ function makeHarness(opts: {
   api?: (path: string) => Promise<{ ok: boolean; status: number; json: unknown }>;
 } = {}) {
   const events: EngineEvent[] = [];
-  const toolCards = new ToolCardController({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'opencode-usage-test',
+    engine: 'opencode',
     emit: (ev) => events.push(ev),
-    cleanTitle: 'never',
-    settledGuard: true,
+    toolCardOptions: {
+      cleanTitle: 'never',
+      settledGuard: true,
+    },
   });
 
   const usage = new OpencodeCompactionUsage({
@@ -21,9 +25,8 @@ function makeHarness(opts: {
     isTurnActive: () => opts.turnActive ?? true,
     isDisposed: () => false,
     getContextWindow: () => 200_000,
-    toolCards,
-    emit: (ev) => events.push(ev),
-    emitUsageUpdate: (u) => events.push({ type: 'usage.update', ...u }),
+    toolCards: kernel.toolCards,
+    emitUsageUpdate: (u) => kernel.ingest({ kind: 'usage.update', ...u }),
     api: async (path) => {
       if (opts.api) return opts.api(path);
       return { ok: true, status: 200, json: { data: [] } };

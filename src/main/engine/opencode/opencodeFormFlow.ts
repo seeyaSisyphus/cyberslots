@@ -8,7 +8,7 @@
 
 import type { PermissionOptionView } from '@shared/types';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { TurnLifecycleKernel } from '../ir';
 import {
   type QuestionFlowController,
   questionAnswerInputFrom,
@@ -79,7 +79,7 @@ export interface OpencodeFormFlowHost {
   isDisposed: () => boolean;
   isUnattended: () => boolean;
   questions: QuestionFlowController<PendingFormFlow>;
-  emit: EngineEventSink;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
   emitQuestionRequest: (req: QuestionRequestPayload) => void;
   pauseWatchdog: () => void;
   resumeWatchdog: () => void;
@@ -209,7 +209,7 @@ export class OpencodeFormFlow {
       body: detail || undefined,
       options,
     });
-    this.host.emit({ type: 'session.status', status: 'awaiting' });
+    this.host.kernel.setStatus('awaiting');
     this.host.pauseWatchdog();
   }
 
@@ -253,7 +253,7 @@ export class OpencodeFormFlow {
     }
     if (idx + 1 < flow.questions.length) {
       this.host.questions.settle(requestId, 'answered');
-      this.host.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId, optionId, note: noteText });
       this.surfaceFormStep(flow, idx + 1);
       return;
     }
@@ -275,7 +275,7 @@ export class OpencodeFormFlow {
         sessionId,
       );
       if (!settled) return;
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
       this.emitFormSettled();
       return;
     }
@@ -299,7 +299,7 @@ export class OpencodeFormFlow {
       return;
     }
     if (String(((form.state ?? {}) as Json).status ?? '') !== 'pending') {
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
       this.emitFormSettled();
       return;
     }
@@ -468,10 +468,10 @@ export class OpencodeFormFlow {
     }
     if (this.host.questions.getFlow(flow.formId) === flow) this.host.questions.finishFlow(flow.formId);
     for (const id of steps) {
-      this.host.emit(
+      this.host.kernel.ingest(
         settled?.requestId === id
-          ? { type: 'permission.resolved', requestId: id, optionId: settled.optionId, note: settled.note }
-          : { type: 'permission.resolved', requestId: id },
+          ? { kind: 'permission.resolved', requestId: id, optionId: settled.optionId, note: settled.note }
+          : { kind: 'permission.resolved', requestId: id },
       );
     }
   }
@@ -488,7 +488,7 @@ export class OpencodeFormFlow {
         typeof v === 'string' ? v : Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
       if (optionId) this.host.questions.answerPending(id, { selected: Array.isArray(optionId) ? optionId : [optionId] });
       this.host.questions.settle(id, optionId ? 'answered' : 'cancelled');
-      this.host.emit({ type: 'permission.resolved', requestId: id, optionId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId: id, optionId });
     }
     this.emitFormSettled();
   }
@@ -496,15 +496,15 @@ export class OpencodeFormFlow {
   private settleStepsOfForm(formId: string): void {
     this.host.questions.settleOpen('cancel', {
       filter: (state) => formIdOf(state.requestId) === formId,
-      emitResolved: (state) => this.host.emit({ type: 'permission.resolved', requestId: state.requestId }),
+      emitResolved: (state) => this.host.kernel.ingest({ kind: 'permission.resolved', requestId: state.requestId }),
       clearFlows: false,
     });
   }
 
   private emitFormSettled(): void {
     if (this.host.questions.pendingCount() === 0) this.host.resumeWatchdog();
-    if (this.host.isTurnRunning()) this.host.emit({ type: 'session.status', status: 'running' });
-    else if (!this.host.isDisposed()) this.host.emit({ type: 'session.status', status: 'idle' });
+    if (this.host.isTurnRunning()) this.host.kernel.setStatus('running');
+    else if (!this.host.isDisposed()) this.host.kernel.setStatus('idle');
   }
 
   private async resolveFormSession(formId: string): Promise<string | undefined> {
@@ -542,8 +542,8 @@ export class OpencodeFormFlow {
     if (quiet) return;
     const raw = normalizeErrorRaw(detail.raw);
     const status = normalizeErrorStatus(detail.status);
-    this.host.emit({
-      type: 'error',
+    this.host.kernel.ingest({
+      kind: 'error',
       turnId: this.host.getTurnId(),
       source: 'engine',
       code: 'form-channel-failed',

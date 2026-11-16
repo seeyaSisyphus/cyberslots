@@ -1,12 +1,11 @@
-import type { EngineEvent } from '@shared/types';
-
+import type { CanonicalFrameSink } from '../ir';
 import { L } from '../../i18n';
 
 const OPENCODE_RETRY_MAX_ATTEMPTS = 11;
 
 export interface EngineRetryHost {
   turnId: () => number;
-  emit: (event: EngineEvent) => void;
+  ingest: CanonicalFrameSink;
   now: () => number;
 }
 
@@ -58,8 +57,8 @@ export class EngineRetryTracker {
     if (assistantMessageId) active.assistantMessageId = assistantMessageId;
     this.active = active;
     const maxAttempts = Math.max(attempt, OPENCODE_RETRY_MAX_ATTEMPTS);
-    this.host.emit({
-      type: 'turn.retry.scheduled',
+    this.host.ingest({
+      kind: 'turn.retry.scheduled',
       turnId,
       retryId: active.retryId,
       attempt,
@@ -82,8 +81,8 @@ export class EngineRetryTracker {
     this.announced.add(active.retryId);
     const reason = active.message.replace(/\s+/g, ' ').trim().slice(0, 160);
     const budget = `${active.attempt}/${maxAttempts}`;
-    this.host.emit({
-      type: 'system.notice',
+    this.host.ingest({
+      kind: 'system.notice',
       turnId: active.turnId,
       text: reason
         ? L(
@@ -110,8 +109,8 @@ export class EngineRetryTracker {
     if (!active) return;
     this.active = undefined;
     if (kind === 'recovered') {
-      this.host.emit({
-        type: 'turn.retry.recovered',
+      this.host.ingest({
+        kind: 'turn.retry.recovered',
         turnId: active.turnId,
         retryId: active.retryId,
         attempts: active.attempt,
@@ -120,11 +119,11 @@ export class EngineRetryTracker {
       return;
     }
     if (kind === 'cancelled') {
-      this.host.emit({ type: 'turn.retry.cancelled', turnId: active.turnId, retryId: active.retryId });
+      this.host.ingest({ kind: 'turn.retry.cancelled', turnId: active.turnId, retryId: active.retryId });
       return;
     }
-    this.host.emit({
-      type: 'turn.retry.exhausted',
+    this.host.ingest({
+      kind: 'turn.retry.exhausted',
       turnId: active.turnId,
       retryId: active.retryId,
       attempts: active.attempt,

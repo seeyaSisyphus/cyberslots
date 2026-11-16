@@ -6,7 +6,8 @@
  * （允许一次 / 本会话总是允许 / 拒绝）。缺 resources 时正文必须是 `undefined` 而不是空串
  * （空 body 会被渲染层当成「有正文但为空」而撑行）。
  */
-import type { EngineEvent, PermissionOptionView } from '@shared/types';
+import type { PermissionOptionView } from '@shared/types';
+import type { CanonicalFrame } from '../ir';
 
 import { L } from '../../i18n';
 
@@ -18,14 +19,14 @@ export function opencodePermissionOptions(): PermissionOptionView[] {
   ];
 }
 
-export function buildPermissionAskedEvent(
+export function buildPermissionAskedFrame(
   d: Record<string, unknown>,
   id: string,
   turnId: number,
-): Extract<EngineEvent, { type: 'permission.request' }> {
+): Extract<CanonicalFrame, { kind: 'permission.request' }> {
   const resources = Array.isArray(d.resources) ? (d.resources as unknown[]).map((r) => String(r)) : [];
   return {
-    type: 'permission.request',
+    kind: 'permission.request',
     turnId,
     requestId: id,
     isQuestion: false,

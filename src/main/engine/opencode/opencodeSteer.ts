@@ -7,7 +7,7 @@
  */
 
 import type { SteerCancelResult } from '@shared/types';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { ocV2SessionRoute } from './opencodeProtocol';
@@ -30,7 +30,7 @@ export interface OpencodeSteerHost {
   hasActiveTurn: () => boolean;
   ensureLive: () => Promise<void>;
   buildAttachments: (attachments?: string[]) => { files: Json[]; pathNotes: string[] };
-  emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   emitSteerConfirmed: (turnId: number, messageId: string) => void;
   api: (
     path: string,
@@ -223,7 +223,7 @@ export class OpencodeSteerController {
     const userInitiated = this.pendingSteerCancels.has(inboxId);
     this.settleSteerCancel(inboxId, 'cancelled');
     if (!known) return;
-    this.host.emit({ type: 'steer.cancelled', messageId: messageId ?? inboxId, reason: userInitiated ? 'user' : 'engine' });
+    this.host.ingest({ kind: 'steer.cancelled', messageId: messageId ?? inboxId, reason: userInitiated ? 'user' : 'engine' });
     compatAudit.record(
       'opencode',
       'rejected-method',
@@ -239,7 +239,7 @@ export class OpencodeSteerController {
       this.pendingSteerAck.delete(inboxId);
       this.rememberCancelledInbox(inboxId);
       this.settleSteerCancel(inboxId, 'cancelled');
-      this.host.emit({ type: 'steer.cancelled', messageId, reason: 'engine' });
+      this.host.ingest({ kind: 'steer.cancelled', messageId, reason: 'engine' });
       compatAudit.record(
         'opencode',
         'rejected-method',

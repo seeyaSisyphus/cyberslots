@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-16",
-  "reason": "Phase 1B: migrate codex onto TurnLifecycleKernel and PureWireDecoder",
+  "reason": "Phase 1B: migrate opencode onto TurnLifecycleKernel and PureWireDecoder",
   "files": {
     "src/main/engine/antigravity/antigravityTurnEnd.ts": {
       "raw": 0,
@@ -28,19 +28,6 @@
       "terminal": 0,
       "rawSessionStatus": 1,
       "fingerprint": "1d0b0c332a3a9b29"
-    },
-    "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawTurnEnded": 1,
-      "rawSessionStatus": 10,
-      "fingerprint": "f45fbb8057e850f4"
-    },
-    "src/main/engine/opencode/opencodeFormFlow.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawSessionStatus": 3,
-      "fingerprint": "68b32980c6cb8c59"
     },
     "src/main/engine/pi/piTurnEnd.ts": {
       "raw": 0,

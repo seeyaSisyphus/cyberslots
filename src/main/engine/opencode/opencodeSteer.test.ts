@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { OpencodeSteerController } from './opencodeSteer';
 
 function makeHarness(opts: {
@@ -8,14 +9,19 @@ function makeHarness(opts: {
 } = {}) {
   const events: EngineEvent[] = [];
   const apiCalls: Array<{ path: string; init?: { method?: string; body?: string } }> = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'opencode-steer-test',
+    engine: 'opencode',
+    emit: (ev) => events.push(ev),
+  });
   const steer = new OpencodeSteerController({
     getSessionId: () => 'sess_1',
     getTurnId: () => 4,
     hasActiveTurn: () => opts.activeTurn ?? true,
     ensureLive: async () => undefined,
     buildAttachments: () => ({ files: [], pathNotes: [] }),
-    emit: (ev) => events.push(ev),
-    emitSteerConfirmed: (turnId, messageId) => events.push({ type: 'steer.confirmed', turnId, messageId }),
+    ingest: (frame) => kernel.ingest(frame),
+    emitSteerConfirmed: (turnId, messageId) => kernel.ingest({ kind: 'steer.confirmed', turnId, messageId }),
     api: async (path, init) => {
       apiCalls.push({ path, init });
       if (opts.api) return opts.api(path, init);

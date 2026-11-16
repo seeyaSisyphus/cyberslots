@@ -10,7 +10,7 @@
  */
 
 import type { UsageInfo } from '@shared/types';
-import type { EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent, syntheticCardId } from '../toolCard';
 import { addBreakdown, breakdownOf, bucketsToBreakdown, snapshotFromBreakdown, TurnUsageAccumulator } from '../turnUsage';
@@ -38,7 +38,6 @@ export interface OpencodeCompactionUsageHost {
   isDisposed: () => boolean;
   getContextWindow: (modelId: string) => number | undefined;
   toolCards: ToolCardController;
-  emit: EngineEventSink;
   emitUsageUpdate: (frame: { used: number; size: number; costUsd?: number }) => void;
   api: (path: string, init?: { method?: string; body?: string }) => Promise<{ ok: boolean; status: number; json: unknown }>;
 }

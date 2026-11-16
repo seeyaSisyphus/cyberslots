@@ -10,12 +10,18 @@
  */
 
 import type {
-  EngineEvent,
   PermissionMode,
   ToolCallContent,
   ToolCallStatus,
 } from '@shared/types';
-import type { CanonicalFrame, CanonicalToolUpsertFrame, ToolCardFrameMode } from '../ir';
+import {
+  decodeResult,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type PureWireDecoder,
+  type ToolCardFrameMode,
+  type WireDecodeResult,
+} from '../ir';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import { buildToolContent, syntheticCardId, type ToolCardFrame } from '../toolCard';
 import { firstString, mapToolKind, tokensOf, toolInputContent, toolResultText } from './opencodeFrames';
@@ -55,24 +61,6 @@ export function decodeOpencodeToolUpsertFrame(
     ...rest,
     ...(locations === undefined ? {} : { locations: [...locations] }),
   };
-}
-
-/** 将 `OpencodeAdapter` 产生的标准协议 `EngineEvent` 映射为强类型 `CanonicalFrame`。 */
-export function decodeOpencodeEngineEventToCanonical(
-  event: EngineEvent,
-  mode?: ToolCardFrameMode,
-): CanonicalFrame {
-  if (event.type === 'tool.upsert') {
-    const { type: _type, locations, ...rest } = event;
-    return {
-      kind: 'tool.upsert',
-      mode: mode ?? (isTerminalToolStatus(event.status) ? 'snapshot' : 'patch'),
-      ...rest,
-      ...(locations === undefined ? {} : { locations: [...locations] }),
-    };
-  }
-  const { type, ...rest } = event;
-  return { kind: type, ...rest } as CanonicalFrame;
 }
 
 export function decodeOpencodeModesFrame(
@@ -360,3 +348,14 @@ export function decodeOpencodeWireRecord(
   }
   return [];
 }
+
+/** `PureWireDecoder` 契约入口：将单条或批量 SSE/WS 录制记录解码为 `{ intents, issues }`。 */
+export const decodeOpencodeWireResult: PureWireDecoder<unknown, OpencodeWireDecodeContext> = (
+  raw,
+  ctx = {},
+): WireDecodeResult => {
+  const intents = Array.isArray(raw)
+    ? raw.flatMap((record) => decodeOpencodeWireRecord(record, ctx))
+    : decodeOpencodeWireRecord(raw, ctx);
+  return decodeResult(intents);
+};
