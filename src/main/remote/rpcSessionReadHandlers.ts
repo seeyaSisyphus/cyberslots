@@ -6,7 +6,8 @@ import { stat, writeFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import { app } from 'electron';
 import type { SearchHit } from '@shared/ipc';
-import type { ChatSelection, EngineId, SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import type { ChatSelection, SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import { ENGINE_MANIFESTS } from '@shared/engines';
 import { xagentDigestFields } from './xagentRpc';
 import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type SafeSessionMeta, type SessionDigest, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
@@ -19,30 +20,7 @@ import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { SCOPE, requireRemoteSession, requireRemoteSessionOrSidechatAllowArchived, str, type RpcDeps, msgLang, messageBodyOf } from './rpcShared';
 
-/** 可从引擎目录补水合运行时模型/思考档的引擎。
- *  Record 形状而非数组：新引擎接入时必须显式表态「目录从哪来」，漏填编译不过。
- *  kimi 另有 providers 快照兜底，claude 走同步别名映射，不经目录水合。 */
-const CATALOG_RUNTIME_ENGINES: Record<EngineId, boolean> = {
-  kimi: false,
-  codex: true,
-  opencode: true,
-  // omp 的模型目录来自 `fetchOmpCatalogCached` → 展示名同源可得。
-  'omp': true,
-  antigravity: true,
-  claude: false,
-  dsh: true,
-  // Pi 的模型目录来自活会话的 `get_available_models`（进程级缓存 `getPiCatalog`）——
-  // 展示名（`Model.name`）同源可得。
-  pi: true,
-  // Qoder 的 ACP 探针会写进程级目录；水合成功后投影展示名与思考档。
-  qoder: true,
-};
-
-/** 需补充水合思考档位的引擎（涵盖目录型引擎 + 依赖快照的 kimi）。 */
-const THINKING_HYDRATE_ENGINES: Record<EngineId, boolean> = {
-  ...CATALOG_RUNTIME_ENGINES,
-  kimi: true,
-};
+/** 运行时目录/思考档位补水合判定已统一收口到 EngineManifest（hydratesRemoteCatalog / hydratesThinkingFallback）。 */
 
 export interface RpcSessionReadHost {
   readonly deps: RpcDeps;
@@ -338,8 +316,9 @@ export async function sessionMarkPlanImplemented(host: RpcSessionReadHost, param
 export async function sessionGetRuntime(host: RpcSessionReadHost, params: Record<string, unknown>): Promise<unknown> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   let view = host.deps.service.buildRuntimeView(meta);
-  const needsThinking = !view.thinking && THINKING_HYDRATE_ENGINES[meta.engine];
-  const needsLabels = !view.models.labels && CATALOG_RUNTIME_ENGINES[meta.engine];
+  const manifest = ENGINE_MANIFESTS[meta.engine];
+  const needsThinking = !view.thinking && manifest.hydratesThinkingFallback;
+  const needsLabels = !view.models.labels && manifest.hydratesRemoteCatalog;
   if (needsThinking || needsLabels) {
     await host.hydrateEngineCatalog(meta);
     view = host.deps.service.buildRuntimeView(meta);

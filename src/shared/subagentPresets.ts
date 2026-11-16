@@ -1,4 +1,5 @@
-import type { EngineId, SubagentRole } from './types';
+import { mapPartialEngineManifests } from './engines';
+import type { EngineId, PartialEngineMap, SubagentRole } from './types';
 
 /**
  * Claude 出厂子代理模板。默认设置不自动启用（保持「零配置零行为变化」）；
@@ -45,53 +46,15 @@ export function restoreClaudeSubagentPresets(existing: SubagentRole[]): Subagent
   return [...bySlug.values()];
 }
 
-/** omp 18.x 实际内建 5 个角色（EMBEDDED_AGENT_DEFS）。早先的 librarian /
- *  designer 已被上游移除（omp CHANGELOG「Removed the librarian agent」/
- *  「Removed the bundled designer subagent」），列出只会得到永不生效的死配置。
- *  **omp 与 omp 同一二进制**（不同协议壳），内建角色逐字相同 —— 单一真源共享
- *  同一数组，禁止复制第二份（改一处漏一处的经典坑）。 */
-const OMP_BUILTIN_SUBAGENT_ROLES: SubagentRole[] = [
-  { slug: 'scout', displayName: 'Scout', icon: '🔍', description: 'omp 内置快速侦察代理。', prompt: '', model: 'inherit' },
-  { slug: 'sonic', displayName: 'Sonic', icon: '⚡', description: 'omp 内置极速代理。', prompt: '', model: 'inherit' },
-  { slug: 'task', displayName: 'Task', icon: '🛠', description: 'omp 内置任务执行代理。', prompt: '', model: 'inherit' },
-  { slug: 'reviewer', displayName: 'Reviewer', icon: '👁', description: 'omp 内置代码审查代理。', prompt: '', model: 'inherit' },
-  { slug: 'security-reviewer', displayName: 'Security Reviewer', icon: '🛡', description: 'omp 内置安全审查代理。', prompt: '', model: 'inherit' },
-];
+/** 引擎内置子代理角色清单（派生自 manifest：codex / opencode / omp）。 */
+export const BUILTIN_SUBAGENT_ROLES: PartialEngineMap<SubagentRole[]> = mapPartialEngineManifests(
+  (m) => (m.builtinSubagentRoles ? m.builtinSubagentRoles.map((r) => ({ ...r })) : undefined),
+);
 
-/** 引擎内置子代理角色清单：这些角色引擎本身就有，Cyberslots 只补充模型覆盖。
- *  prompt 留空 = 不覆盖引擎内置 system prompt/developer instructions。 */
-export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> = {
-  codex: [
-    { slug: 'default', displayName: 'Default', description: 'Codex 内置默认子代理。', prompt: '', model: 'inherit' },
-    { slug: 'explorer', displayName: 'Explorer', icon: '🔍', description: 'Codex 内置只读代码库探索者。', prompt: '', model: 'inherit' },
-    { slug: 'worker', displayName: 'Worker', icon: '🔧', description: 'Codex 内置执行工作员。', prompt: '', model: 'inherit' },
-  ],
-  opencode: [
-    { slug: 'general', displayName: 'general', description: 'opencode 内置通用子代理。', prompt: '', model: 'inherit' },
-    { slug: 'explore', displayName: 'explore', icon: '🔍', description: 'opencode 内置代码库探索者。', prompt: '', model: 'inherit' },
-  ],
-  'omp': OMP_BUILTIN_SUBAGENT_ROLES,
-};
-
-/** 内置角色「不覆盖」时引擎实际用哪个模型（只记与当前主模型**不一致**的）。
- *
- *  omp 的 agent frontmatter 用角色别名而非会话模型：scout/sonic = `@smol`、
- *  reviewer = `@slow`，二者经 `settings.modelRoles` 展开（未配置 smol/slow 时
- *  回落 `modelRoles.default`，即**引擎启动时**的主模型），因此运行时切换主模型
- *  **不会**改变这些子代理的模型 —— 与 task（`@task`，真跟随当前主模型）和
- *  security-reviewer（无 frontmatter，回落当前主模型）语义不同。
- *  见 packages/coding-agent/src/config/model-resolver.ts
- *  `shouldInheritDefaultBeforePriority` 与 prompts/agents/*.md frontmatter。
- *  读法：`BUILTIN_ROLE_INHERIT_PATTERN[engine]?.[slug]`。
- *  omp 即 oh-my-pi 的唯一接入形态；frontmatter 见
- *  `OMP_BUILTIN_SUBAGENT_ROLES` 的说明。 */
-export const BUILTIN_ROLE_INHERIT_PATTERN: Partial<Record<EngineId, Record<string, string>>> = {
-  'omp': {
-    scout: '@smol',
-    sonic: '@smol',
-    reviewer: '@slow',
-  },
-};
+/** 内置角色「不覆盖」时引擎实际用哪个模型（派生自 manifest）。 */
+export const BUILTIN_ROLE_INHERIT_PATTERN: PartialEngineMap<Record<string, string>> = mapPartialEngineManifests(
+  (m) => (m.builtinRoleInheritPattern ? { ...m.builtinRoleInheritPattern } : undefined),
+);
 
 /** 引擎编译期内置代理台账：模型解析被引擎硬编码，本应用**默认不注册也不覆盖**，
  *  只如实展示；能改写的两条口子都必须显式开启（见下）。
@@ -134,28 +97,9 @@ export interface EngineBuiltinAgent {
  *  security-reviewer）在引擎侧是**可逐角色覆盖模型**的（见 `BUILTIN_SUBAGENT_ROLES`
  *  + `task.agentModelOverrides`），不存在「编译期硬编码模型、只可展示」的内置代理 ——
  *  本表的用途（如实展示不可配置的硬编码解析 + 两条受控改写口子）对它们不成立。 */
-export const ENGINE_BUILTIN_AGENTS: Partial<Record<EngineId, EngineBuiltinAgent[]>> = {
-  claude: [
-    {
-      id: 'Explore',
-      displayName: 'Explore',
-      icon: '🔍',
-      description: 'CLI 编译期内置的只读搜索代理（宽泛撒网查代码，不做审查）。',
-      modelPolicy: { kind: 'alias', alias: 'opus' },
-      escapeEnv: { name: 'CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP', effect: 'inherit' },
-      // 唯一值得接管的：Explore 是引擎里**唯一**被硬编码钉住模型的内置代理，
-      // 且它对应的正是「深度探索」这个只读角色（Plan 真跟随主模型，接管只增风险）。
-      takeover: { appRoleSlug: 'explorer' },
-    },
-    {
-      id: 'Plan',
-      displayName: 'Plan',
-      icon: '📐',
-      description: 'CLI 编译期内置的架构/实施计划代理。',
-      modelPolicy: { kind: 'inherit' },
-    },
-  ],
-};
+export const ENGINE_BUILTIN_AGENTS: PartialEngineMap<EngineBuiltinAgent[]> = mapPartialEngineManifests(
+  (m) => (m.engineBuiltinAgents ? [...m.engineBuiltinAgents] : undefined),
+);
 
 /** 引擎内置代理查表（大小写不敏感：引擎侧 `Explore` 与应用侧小写 slug 会混用）。 */
 export function engineBuiltinAgent(engine: string | undefined, id: string | undefined): EngineBuiltinAgent | undefined {

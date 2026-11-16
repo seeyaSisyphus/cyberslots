@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel, validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame, type PureWireDecoder } from '../ir';
 import {
   decodePiCommandsFrame,
   decodePiErrorFrame,
@@ -20,6 +20,8 @@ import {
   decodePiUsageFrame,
   decodePiWireRecord,
   decodePiWireRecordWithIssues,
+  decodePiWireResult,
+  type PiWireDecodeContext,
 } from './piWireDecoder';
 
 const PI_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'pi');
@@ -80,7 +82,11 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(validateCanonicalFrame(end)).toEqual({ ok: true });
 
     const emitted: EngineEvent[] = [];
-    const kernel = new CanonicalLifecycleKernel({ emit: (ev) => emitted.push(ev) });
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'pi-wire-test',
+      engine: 'pi',
+      emit: (ev) => emitted.push(ev),
+    });
     kernel.ingest(start);
     if (update) kernel.ingest(update);
     kernel.ingest(end);
@@ -197,5 +203,34 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
 
     const parseFail = decodePiWireRecordWithIssues('{not-json', { turnId: 1 });
     expect(parseFail.issues).toMatchObject([{ kind: 'parse-fail', engine: 'pi', detail: 'invalid-pi-wire-record' }]);
+  });
+
+  it('exposes PureWireDecoder contract via decodePiWireResult + TurnLifecycleKernel', async () => {
+    const decoder: PureWireDecoder<unknown, PiWireDecodeContext> = decodePiWireResult;
+    const emitted: EngineEvent[] = [];
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'pi-tk-test',
+      engine: 'pi',
+      emit: (ev) => emitted.push(ev),
+    });
+
+    const handle = kernel.beginPrompt({ turnId: 1 });
+    expect(handle.initial.status).toBe('commandAccepted');
+
+    const decoded = decoder({ type: 'agent_settled', aborted: false }, { turnId: 1, now: 1200 });
+    expect(decoded.issues).toEqual([]);
+    kernel.applyDecodeResult(decoded);
+    await expect(handle.whenSettled()).resolves.toMatchObject({
+      status: 'turnSettled',
+      turnId: 1,
+      stopReason: 'end_turn',
+    });
+
+    const nextHandle = kernel.beginPrompt({ turnId: 2 });
+    kernel.advanceEpoch();
+    await expect(nextHandle.whenSettled()).resolves.toMatchObject({
+      status: 'commandRejected',
+      staleEpoch: true,
+    });
   });
 });

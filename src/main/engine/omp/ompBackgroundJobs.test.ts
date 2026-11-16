@@ -1,18 +1,24 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { BackgroundLedger } from '../backgroundLedger';
+import { TurnLifecycleKernel } from '../ir';
 import { OmpBackgroundJobs } from './ompBackgroundJobs';
 
 function makeJobs() {
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'bg-jobs-test',
+    engine: 'omp',
+    emit: (e) => events.push(e),
+  });
   const bgLedger = new BackgroundLedger(
-    { emit: (s) => events.push({ type: 'background.status', ...s }), log: () => {} },
+    { emit: (s) => kernel.ingest({ kind: 'background.status', ...s }), log: () => {} },
     { pendingChannel: false },
   );
   const backfillSubagentResults = vi.fn();
   const jobs = new OmpBackgroundJobs({
     bgLedger,
-    emit: (e) => events.push(e),
+    ingest: (f) => kernel.ingest(f),
     getSpawnGen: () => 2,
     getToolTitle: () => 'Read agent://SubA',
     findViewByEngineId: () => undefined,

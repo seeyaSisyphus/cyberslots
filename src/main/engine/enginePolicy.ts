@@ -2,6 +2,7 @@
  * Engine policy — 恢复策略和身份语义下沉。
  */
 
+import { engineManifest } from '@shared/engines';
 import type { EngineId, SessionMeta } from '@shared/types';
 
 /**
@@ -26,45 +27,10 @@ export interface EngineResumePolicy {
   resolveRef(ref: string): string | undefined;
 }
 
-const POLICIES: Partial<Record<EngineId, EngineResumePolicy>> = {
-  // cwd-bound 引擎
-  dsh: {
-    shouldSkipResume: (meta, ref) => {
-      return !!ref && !!meta.engineSessionCwd && meta.engineSessionCwd !== meta.cwd;
-    },
-    sameRef: (a, b) => a === b,
-    resolveRef: (ref) => ref,
-  },
-  omp: {
-    shouldSkipResume: (meta, ref) => {
-      return !!ref && !!meta.engineSessionCwd && meta.engineSessionCwd !== meta.cwd;
-    },
-    sameRef: (a, b) => a === b,
-    resolveRef: (ref) => ref,
-  },
-  opencode: {
-    shouldSkipResume: (meta, ref) => {
-      return !!ref && !!meta.engineSessionCwd && meta.engineSessionCwd !== meta.cwd;
-    },
-    sameRef: (a, b) => a === b,
-    resolveRef: (ref) => ref,
-  },
-  pi: {
-    shouldSkipResume: (meta, ref) => {
-      return !!ref && !!meta.engineSessionCwd && meta.engineSessionCwd !== meta.cwd;
-    },
-    sameRef: (a, b) => a === b,
-    resolveRef: (ref) => ref,
-  },
-  qoder: {
-    // Qoder 按项目目录落会话（~/.qoder/projects/<编码 cwd>/）；换目录后 resume
-    // 会把会话挂到错误的项目分区（工具仍在旧 cwd 跑），按 cwd 绑定处理。
-    shouldSkipResume: (meta, ref) => {
-      return !!ref && !!meta.engineSessionCwd && meta.engineSessionCwd !== meta.cwd;
-    },
-    sameRef: (a, b) => a === b,
-    resolveRef: (ref) => ref,
-  },
+const CWD_BOUND_POLICY: EngineResumePolicy = {
+  shouldSkipResume: (meta, ref) => !!ref && !!meta.engineSessionCwd && meta.engineSessionCwd !== meta.cwd,
+  sameRef: (a, b) => a === b,
+  resolveRef: (ref) => ref,
 };
 
 // 默认策略函数
@@ -75,5 +41,5 @@ const DEFAULT_POLICY: EngineResumePolicy = {
 };
 
 export function getResumePolicy(engine: EngineId): EngineResumePolicy {
-  return POLICIES[engine] ?? DEFAULT_POLICY;
+  return engineManifest(engine)?.cwdBoundResume ? CWD_BOUND_POLICY : DEFAULT_POLICY;
 }

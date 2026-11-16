@@ -1,17 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { ClaudeSubagents } from './claudeSubagents';
 
 function setup() {
   const events: EngineEvent[] = [];
-  const toolCards = new ToolCardController({ emit: (e) => events.push(e), getCwd: () => '/tmp/proj' });
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+  });
   const finishTurn = vi.fn();
   let lastActivityAt = 0;
   const subagents = new ClaudeSubagents({
-    emit: (e) => events.push(e),
-    toolCards,
+    toolCards: kernel.toolCards,
     getSessionId: () => 'sess-1',
     getTurnId: () => 2,
     isDisposed: () => false,

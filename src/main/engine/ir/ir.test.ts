@@ -1,9 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import {
   CanonicalLifecycleKernel,
   IR_FRAME_KINDS,
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
   assertValidCanonicalFrame,
+  canonicalFrameToEngineEvent,
+  decodeResult,
+  setProtocolIssueObserver,
   validateCanonicalFrame,
   type CanonicalFrame,
 } from './index';
@@ -56,6 +61,23 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
       { kind: 'tower.members', running: 0, total: 0 },
       { kind: 'goal.update', goal: null },
       { kind: 'background.status', change: 'started', alive: 1, pending: 0 },
+      {
+        kind: 'background.task.upsert',
+        task: {
+          id: 'bg-1',
+          engine: 'omp',
+          kind: 'subagent',
+          status: 'running',
+          title: 'worker',
+          updatedAt: 1,
+          cancellable: true,
+          tracking: 'live',
+          source: 'engine',
+        },
+      },
+      { kind: 'background.task.settled', taskId: 'bg-1', status: 'completed' },
+      { kind: 'background.task.lost', reason: 'exit' },
+      { kind: 'background.task.reset' },
       {
         kind: 'turn.retry.scheduled',
         turnId: 1,
@@ -221,5 +243,157 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
     kernel.ingest({ kind: 'text.delta', turnId: 2, text: 'zombie' });
     expect(emitted).toHaveLength(countBeforeLate);
     expect(anomalies).toContain('post-dispose-frame:text.delta');
+  });
+});
+
+describe('TurnLifecycleKernel · WireDecodeResult · ShadowDualRunComparator', () => {
+  afterEach(() => {
+    setProtocolIssueObserver(undefined);
+    vi.restoreAllMocks();
+  });
+
+  it('按 (sessionId, adapterEpoch) 键控，覆盖 6 态与 prompt 3 态结果', async () => {
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'sess-1',
+      engine: 'omp',
+      initialState: 'starting',
+      emit: (e) => emitted.push(e),
+    });
+
+    expect(tk.key()).toEqual({ sessionId: 'sess-1', adapterEpoch: 1 });
+    expect(tk.keyString()).toBe('sess-1:1');
+    expect(tk.state()).toBe('starting');
+
+    tk.setStatus('idle');
+    expect(tk.state()).toBe('idle');
+
+    // Stale expectedEpoch -> commandRejected without opening turn
+    const staleHandle = tk.beginPrompt({ expectedEpoch: 99 });
+    expect(staleHandle.initial).toMatchObject({
+      status: 'commandRejected',
+      staleEpoch: true,
+    });
+    await expect(staleHandle.whenSettled()).resolves.toMatchObject({ status: 'commandRejected' });
+
+    // Accepted prompt transitions idle -> running -> awaiting -> idle (turnSettled)
+    const h1 = tk.beginPrompt();
+    expect(h1.initial).toEqual({
+      status: 'commandAccepted',
+      key: { sessionId: 'sess-1', adapterEpoch: 1 },
+      turnId: 1,
+    });
+    expect(tk.state()).toBe('running');
+
+    tk.ingest({
+      kind: 'permission.request',
+      turnId: 1,
+      requestId: 'req-1',
+      isQuestion: false,
+      title: 'Approve',
+      options: [],
+    });
+    expect(tk.state()).toBe('awaiting');
+
+    tk.ingest({ kind: 'permission.resolved', requestId: 'req-1', optionId: 'allow' });
+    expect(tk.state()).toBe('running');
+
+    h1.settle('end_turn');
+    await expect(h1.whenSettled()).resolves.toEqual({
+      status: 'turnSettled',
+      key: { sessionId: 'sess-1', adapterEpoch: 1 },
+      turnId: 1,
+      stopReason: 'end_turn',
+    });
+    expect(tk.state()).toBe('idle');
+
+    // Epoch bump while prompt in-flight cleanly rejects pending prompt
+    const h2 = tk.beginPrompt();
+    expect(h2.initial.status).toBe('commandAccepted');
+    expect(tk.advanceEpoch()).toBe(2);
+    expect(tk.keyString()).toBe('sess-1:2');
+    await expect(h2.whenSettled()).resolves.toMatchObject({
+      status: 'commandRejected',
+      reason: 'adapter-epoch-advanced',
+      staleEpoch: true,
+    });
+    // Old handle settle is a safe no-op after epoch change
+    h2.settle('end_turn');
+    expect(emitted.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
+
+    // Idle error state + closed dispose
+    tk.setStatus('error', 'boom');
+    expect(tk.state()).toBe('error');
+    tk.dispose({ emitClosedStatus: true });
+    expect(tk.state()).toBe('closed');
+    const afterClose = tk.beginPrompt();
+    expect(afterClose.initial.status).toBe('commandRejected');
+  });
+
+  it('applyDecodeResult 统一吞吐 intents 与 ProtocolIssue（info 静默、warn/error 入 compatAudit）', async () => {
+    const { compatAudit } = await import('../compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    const observed: Array<{ kind: string; severity: string }> = [];
+    setProtocolIssueObserver((issue, severity) => observed.push({ kind: issue.kind, severity }));
+
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'sess-decode',
+      engine: 'claude',
+      emit: (e) => emitted.push(e),
+    });
+
+    tk.applyDecodeResult(
+      decodeResult(
+        [
+          { kind: 'turn.started', turnId: 1 },
+          { kind: 'text.delta', turnId: 1, text: 'hello' },
+        ],
+        [
+          { kind: 'safe-ignore', engine: 'claude', detail: 'rate_limit_event' },
+          { kind: 'unknown', engine: 'claude', detail: 'new_wire_event' },
+          { kind: 'parse-fail', engine: 'claude', detail: 'bad_json', severity: 'error' },
+        ],
+      ),
+    );
+
+    expect(emitted.map((e) => e.type)).toEqual(['turn.started', 'text.delta']);
+    expect(observed).toEqual([
+      { kind: 'safe-ignore', severity: 'info' },
+      { kind: 'unknown', severity: 'warn' },
+      { kind: 'parse-fail', severity: 'error' },
+    ]);
+    expect(auditSpy).toHaveBeenCalledTimes(2);
+    expect(auditSpy).toHaveBeenNthCalledWith(1, 'claude', 'unknown-event', 'new_wire_event', undefined);
+    expect(auditSpy).toHaveBeenNthCalledWith(2, 'claude', 'parse-error', 'bad_json', undefined);
+  });
+
+  it('ShadowDualRunComparator 在不双发的前提下捕获 legacy 与 kernel 分歧', () => {
+    const mismatches: string[] = [];
+    const comparator = new ShadowDualRunComparator({
+      sessionId: 'sess-shadow',
+      engine: 'omp',
+      onMismatch: (m) => mismatches.push(m.reason),
+    });
+
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'sess-shadow',
+      engine: 'omp',
+      emit: (e) => emitted.push(e),
+      shadowComparator: comparator,
+    });
+
+    tk.emitTurnStarted(1);
+    tk.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    expect(emitted).toHaveLength(2); // zero double emit
+
+    comparator.recordLegacy(canonicalFrameToEngineEvent({ kind: 'turn.started', turnId: 1 }));
+    comparator.recordLegacy(canonicalFrameToEngineEvent({ kind: 'turn.ended', turnId: 1, stopReason: 'error' }));
+
+    const sum = comparator.summary();
+    expect(sum.matched).toBe(1);
+    expect(sum.mismatched).toBe(1);
+    expect(mismatches).toEqual(['stopReason:error!=end_turn']);
   });
 });

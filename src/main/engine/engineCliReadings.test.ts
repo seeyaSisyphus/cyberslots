@@ -103,7 +103,7 @@ describe('engineCliReadingFromSnapshot — installed 口径', () => {
     ).toEqual({ version: '1.1.82', installed: true });
   });
 
-  it('全引擎映射覆盖 9 个引擎（Record<EngineId> 编译期穷举）', () => {
+  it('全引擎映射覆盖 9 个引擎（EngineManifest 编译期穷举）', () => {
     expect(Object.keys(engineCliReadingsFromSnapshot(snapshot())).sort()).toEqual(
       ['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi', 'qoder'].sort(),
     );

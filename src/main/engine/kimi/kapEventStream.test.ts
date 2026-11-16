@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { KapEventStream, type ActivePrompt, type KapEventStreamHost } from './kapEventStream';
 import { KapSubagentEvents, type KapSubagentEventsHost } from './kapSubagentEvents';
 
@@ -18,21 +18,15 @@ function createEventStreamHarness() {
   let mode: PermissionMode = 'default';
   let statusRefreshCount = 0;
 
-  const toolCards = new ToolCardController({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'kap-stream-test',
+    engine: 'kimi',
     emit: (e) => events.push(e),
-    getCwd: () => '/repo',
-    cleanTitle: 'always',
+    toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'always' },
   });
 
   const subHost: KapSubagentEventsHost = {
-    emitBackgroundStatus: (s) => events.push({ type: 'background.status', ...s }),
-    emitBackgroundTaskUpsert: (task) => events.push({ type: 'background.task.upsert', task }),
-    emitBackgroundTaskSettled: (taskId, status) =>
-      events.push({ type: 'background.task.settled', taskId, status }),
-    emitBackgroundTaskReset: () => events.push({ type: 'background.task.reset' }),
-    emitTowerMembers: (running, total) => events.push({ type: 'tower.members', running, total }),
-    emitPlanUpdate: (tid, entries) => events.push({ type: 'plan.update', turnId: tid, entries }),
-    emitCardPatch: (card) => events.push(card),
+    ingest: (frame) => kernel.ingest(frame),
     displayView: () => ({ title: 'tool', toolKind: 'other' }),
     getCwd: () => '/repo',
     getSessionId: () => 'sess-1',
@@ -49,26 +43,10 @@ function createEventStreamHarness() {
     applyTaskList: () => undefined,
     addStepUsage: (u, opts) => stream.addStepUsage(u, opts),
   };
-  const subagentEvents = new KapSubagentEvents(subHost, toolCards);
+  const subagentEvents = new KapSubagentEvents(subHost);
 
   const host: KapEventStreamHost = {
-    emit: (e) => events.push(e),
-    emitGoalUpdate: (goal) => events.push({ type: 'goal.update', goal }),
-    emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
-    emitSwarmUpdate: (a) => events.push({ type: 'swarm.update', active: a }),
-    emitTowerUpdate: (a) => events.push({ type: 'tower.update', active: a }),
-    emitBgTurnEnded: (input) =>
-      events.push({
-        type: 'turn.ended',
-        turnId: input.turnId,
-        stopReason: 'background',
-        backgroundKind: input.goalActive ? undefined : 'goal-idle',
-        showStats: true,
-        usage: input.usage,
-        durationMs: input.durationMs,
-        backgroundPending: input.backgroundPending,
-      }),
-    emitModels: (current) => events.push({ type: 'models.update', current, available: [] }),
+    emitModels: (current) => kernel.ingest({ kind: 'models.update', current, available: [] }),
     syncModeFromEngine: (reported) => {
       if (reported.perm) mode = reported.perm;
       return false;
@@ -121,7 +99,7 @@ function createEventStreamHarness() {
     },
   };
 
-  const stream = new KapEventStream(host, toolCards, subagentEvents);
+  const stream = new KapEventStream(host, subagentEvents, kernel);
   return {
     stream,
     events,

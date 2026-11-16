@@ -13,9 +13,10 @@ import { classifyOmpCompactRejection } from '@shared/compaction';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import type { OmpCompactCards } from './compactCard';
 import { fetchOmpCatalogCached, ompAudit } from './identity';
+import { decodeOmpModelsFrame, decodeOmpNoticeFrame } from './ompWireDecoder';
 import { OMP_NO_TIMEOUT, type OmpFrame, type OmpTransport } from './rpcTransport';
 import {
   CATALOG_REQUEST_TIMEOUT_MS,
@@ -69,7 +70,7 @@ export async function validateModelBeforeSpawn(
 }
 
 export interface OmpRuntimeSyncHost {
-  readonly emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   readonly compactCards: OmpCompactCards;
   getInitialModelId: () => string | undefined;
   getResumeSessionIdOpt: () => string | undefined;
@@ -195,7 +196,7 @@ export class OmpRuntimeSync {
     this.overrideModelId = modelId;
     this.applyModelInfo(isRecord(res.data) ? res.data : undefined);
     this.host.emitThinkingUpdate(this.currentThinkingLevel, this.modelEfforts ?? [], this.currentModelId);
-    this.host.emit({ type: 'models.update', current: modelId, available: this.modelValues });
+    this.host.ingest(decodeOmpModelsFrame(modelId, this.modelValues));
     void this.refreshModelCatalog();
     void this.refreshContextUsage('model-switch');
   }
@@ -293,7 +294,7 @@ export class OmpRuntimeSync {
       const info = commandInfoFrom(item);
       if (info) commands.push(info);
     }
-    this.host.emit({ type: 'commands.update', commands });
+    this.host.ingest({ kind: 'commands.update', commands });
     this.settleCommandsReady();
   }
 
@@ -333,7 +334,7 @@ export class OmpRuntimeSync {
   onCommandOutput(frame: OmpFrame): void {
     const text = str(frame.text);
     if (!text) return;
-    this.host.emit({ type: 'system.notice', turnId: -1, text });
+    this.host.ingest(decodeOmpNoticeFrame(-1, text));
   }
 
   onThinkingLevelChanged(frame: OmpFrame): void {
@@ -350,7 +351,7 @@ export class OmpRuntimeSync {
       const key = this.modelKeyOf(model);
       if (key) {
         this.currentModelId = key;
-        this.host.emit({ type: 'models.update', current: key, available: this.modelValues });
+        this.host.ingest(decodeOmpModelsFrame(key, this.modelValues));
         void this.refreshContextUsage('model-switch');
       }
     }
@@ -362,7 +363,7 @@ export class OmpRuntimeSync {
 
   onSessionInfoUpdate(frame: OmpFrame): void {
     const title = str(frame.title);
-    if (title) this.host.emit({ type: 'session.meta', patch: { title } });
+    if (title) this.host.ingest({ kind: 'session.meta', patch: { title } });
   }
 
   onNotice(frame: OmpFrame): void {
@@ -373,7 +374,7 @@ export class OmpRuntimeSync {
       this.host.emitError('engine', message, 'omp-notice-error');
       return;
     }
-    this.host.emit({ type: 'system.notice', turnId: -1, text: message });
+    this.host.ingest(decodeOmpNoticeFrame(-1, message));
   }
 
   onExtensionError(frame: OmpFrame): void {
@@ -462,7 +463,7 @@ export class OmpRuntimeSync {
       if (values.length > 0) {
         this.modelValues = values;
         if (this.currentModelId) {
-          this.host.emit({ type: 'models.update', current: this.currentModelId, available: values });
+          this.host.ingest(decodeOmpModelsFrame(this.currentModelId, values));
         }
       }
     } catch (err) {

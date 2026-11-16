@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel, validateCanonicalFrame } from '../ir';
+import { TurnLifecycleKernel, validateCanonicalFrame, type PureWireDecoder } from '../ir';
 import {
   decodeDshDefaultPermissionOptions,
   decodeDshNormalizedEvent,
@@ -14,7 +14,9 @@ import {
   decodeDshToolCardFrame,
   decodeDshToolResultFrame,
   decodeDshWireRecord,
+  decodeDshWireResult,
   mapDshToolKind,
+  type DshWireDecodeContext,
 } from './dshWireDecoder';
 
 describe('dshWireDecoder unit behavior', () => {
@@ -30,9 +32,13 @@ describe('dshWireDecoder unit behavior', () => {
     expect(mapDshToolKind('mcp__cyberslots-agents__agent_spawn')).toBe('other');
   });
 
-  it('decodes toolCall as patch mode and toolResult as snapshot mode while CanonicalLifecycleKernel retains opening edit structure', () => {
+  it('decodes toolCall as patch mode and toolResult as snapshot mode while TurnLifecycleKernel retains opening edit structure', () => {
     const emitted: EngineEvent[] = [];
-    const kernel = new CanonicalLifecycleKernel({ emit: (ev) => emitted.push(ev) });
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'dsh-wire-test',
+      engine: 'dsh',
+      emit: (ev) => emitted.push(ev),
+    });
 
     const openFrame = decodeDshToolCallFrame({
       turnId: 1,
@@ -164,6 +170,39 @@ describe('dshWireDecoder unit behavior', () => {
     });
     expect(retryMsg).toContain('HTTP 503');
     expect(retryMsg).toContain('1/3');
+  });
+
+  it('exposes PureWireDecoder contract via decodeDshWireResult + TurnLifecycleKernel', async () => {
+    const decoder: PureWireDecoder<unknown, DshWireDecodeContext> = decodeDshWireResult;
+    const emitted: EngineEvent[] = [];
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'dsh-tk-test',
+      engine: 'dsh',
+      emit: (ev) => emitted.push(ev),
+    });
+
+    const handle = kernel.beginPrompt({ turnId: 1 });
+    expect(handle.initial.status).toBe('commandAccepted');
+
+    const decoded = decoder(
+      { kind: 'textDelta', sessionId: 'ses1', text: 'hello' },
+      { turnId: 1 },
+    );
+    expect(decoded.issues).toEqual([]);
+    kernel.applyDecodeResult(decoded);
+    kernel.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    await expect(handle.whenSettled()).resolves.toMatchObject({
+      status: 'turnSettled',
+      turnId: 1,
+      stopReason: 'end_turn',
+    });
+
+    const nextHandle = kernel.beginPrompt({ turnId: 2 });
+    kernel.advanceEpoch();
+    await expect(nextHandle.whenSettled()).resolves.toMatchObject({
+      status: 'commandRejected',
+      staleEpoch: true,
+    });
   });
 });
 

@@ -10,7 +10,7 @@
  * - 条目清空后整条移除，不落空对象（同 settings.ts sanitizeEngineDefaults 口径）。
  */
 
-import { ENGINE_LABELS, type AppSettings, type EngineDefaults, type EngineId } from './types';
+import { ENGINE_LABELS, type AppSettings, type EngineDefaults, type EngineId, type PartialEngineMap } from './types';
 
 type CliPathKey = 'claudeCliPath' | 'dshCliPath' | 'dshSourceDir' | 'piCliPath' | 'qoderCliPath' | 'antigravityCliPath';
 type CliSettings = Pick<AppSettings, CliPathKey | 'antigravityAutoSwitch'>;
@@ -23,7 +23,7 @@ export function sanitizeCliSettings(source: Record<string, unknown>, defaults: C
   };
 }
 
-export type EngineDefaultsMap = Partial<Record<EngineId, EngineDefaults>>;
+export type EngineDefaultsMap = PartialEngineMap<EngineDefaults>;
 
 /** 字段长度上限（远程提交侧的防滥用约束；超长截断而非丢弃）。 */
 const FIELD_LIMITS: Array<[keyof EngineDefaults, number]> = [

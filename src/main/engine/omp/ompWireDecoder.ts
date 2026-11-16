@@ -9,7 +9,6 @@
  */
 
 import type {
-  EngineEvent,
   GoalInfo,
   PermissionMode,
   PlanEntry,
@@ -229,11 +228,6 @@ export function decodeOmpSubagentDurationFrame(durationMs: number, turnId?: numb
     ...(turnId !== undefined ? { turnId } : {}),
     durationMs,
   };
-}
-
-export function decodeOmpEngineEventToCanonical(event: EngineEvent): CanonicalFrame {
-  const { type, ...rest } = event;
-  return { kind: type, ...rest } as CanonicalFrame;
 }
 
 function modelKeyOfRecord(model: Record<string, unknown>): string | undefined {

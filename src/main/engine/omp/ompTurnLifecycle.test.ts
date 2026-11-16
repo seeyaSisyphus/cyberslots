@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { BackgroundLedger } from '../backgroundLedger';
-import { ToolCardController } from '../lifecycle/toolCardController';
-import { SettledTools, buildToolCard } from '../toolCard';
+import { TurnLifecycleKernel } from '../ir';
+import { SettledTools } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import { OmpApprovalMode } from './approvalMode';
@@ -13,10 +12,17 @@ import { OmpControlPlane } from './ompControlPlane';
 import { OmpSubagentBatch } from './ompSubagentBatch';
 import { OmpSubagentCoordinator } from './ompSubagentCoordinator';
 import { OmpTurnLifecycle } from './ompTurnLifecycle';
+import { decodeOmpTaskToolCardFrame } from './ompWireDecoder';
 
 function setup() {
   const events: EngineEvent[] = [];
   const settledTools = new SettledTools();
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'omp-tl-test',
+    engine: 'omp',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/project', settled: settledTools },
+  });
   const turnUsage = new TurnUsageAccumulator();
   const bgLedger = new BackgroundLedger({ emit: () => {}, log: () => {} }, { pendingChannel: false });
   const turnWatchdog = new TurnWatchdog(() => 5, () => {}, () => {});
@@ -32,11 +38,6 @@ function setup() {
     reportStatus: () => {},
     logError: () => {},
   });
-  const toolCards = new ToolCardController({
-    emit: (e) => events.push(e),
-    getCwd: () => '/tmp/project',
-    settled: settledTools,
-  });
 
   let coord!: OmpSubagentCoordinator;
   const batch = new OmpSubagentBatch({
@@ -51,7 +52,7 @@ function setup() {
   });
   const background = new OmpBackgroundJobs({
     bgLedger,
-    emit: (e) => events.push(e),
+    ingest: (f) => kernel.ingest(f),
     getSpawnGen: () => 1,
     getToolTitle: () => undefined,
     findViewByEngineId: (id) => batch.findViewByEngineId(id),
@@ -70,13 +71,10 @@ function setup() {
     getActiveTurnId: () => 1,
     isSessionSettled: () => false,
     requireTransport: () => ({ request: vi.fn().mockResolvedValue({ success: true }) }),
-    emitTaskToolCard: (input) => {
-      const c = buildToolCard({ ...input, toolKind: 'task', toolName: 'task' }, { cwd: '/tmp/project', settled: settledTools });
-      if (c) events.push(c);
-    },
+    emitTaskToolCard: (input) => kernel.ingest(decodeOmpTaskToolCardFrame(input)),
   });
   const controlPlane = new OmpControlPlane({
-    emit: (e) => events.push(e),
+    kernel,
     turnWatchdog,
     approvalMode,
     getCwd: () => '/tmp/project',
@@ -87,14 +85,13 @@ function setup() {
     getTransport: () => undefined,
     requireTransport: () => ({ request: vi.fn().mockResolvedValue({ success: true }) }),
     emitError: (source, message, code) => events.push({ type: 'error', source, message, ...(code ? { code } : {}) }),
-    emitQuestionRequest: (req) => events.push({ type: 'permission.request', ...req, isQuestion: true }),
+    emitQuestionRequest: (req) => kernel.ingest({ kind: 'permission.request', ...req, isQuestion: true }),
   });
 
   const tl = new OmpTurnLifecycle({
-    emit: (e) => events.push(e),
+    kernel,
     turnWatchdog,
     turnUsage,
-    toolCards,
     bgLedger,
     approvalMode,
     background,
@@ -102,7 +99,6 @@ function setup() {
     subagentCoord: coord,
     controlPlane,
     getCwd: () => '/tmp/project',
-    captureTaskPrompt,
     getLastUsageUsed: () => undefined,
     getEffectiveContextWindow: () => undefined,
     requireTransport: () => ({ request: vi.fn().mockResolvedValue({ success: true }) }),
@@ -119,7 +115,7 @@ function setup() {
     refreshContextUsage: async () => undefined,
   });
 
-  return { tl, events, bgLedger };
+  return { tl, kernel, events, bgLedger };
 }
 
 describe('OmpTurnLifecycle', () => {
@@ -149,5 +145,25 @@ describe('OmpTurnLifecycle', () => {
     tl.onAutoRetryEnd({ type: 'auto_retry_end', attempt: 1, success: true });
     expect(events.some((e) => e.type === 'turn.retry.scheduled' && e.retryId === 'omp-retry-42')).toBe(true);
     expect(events.some((e) => e.type === 'turn.retry.recovered' && e.retryId === 'omp-retry-42')).toBe(true);
+  });
+
+  it('routes prompt settlement through TurnLifecycleKernel and isolates stale epochs', async () => {
+    const { tl, kernel, events } = setup();
+    const pending = tl.beginPrompt('p-1');
+    expect(kernel.key()).toEqual({ sessionId: 'omp-tl-test', adapterEpoch: 1 });
+    expect(kernel.state()).toBe('running');
+
+    const waitPromise = tl.waitPromptSettled(pending);
+    tl.settleTurn('end_turn', { backgroundPending: false });
+    await expect(waitPromise).resolves.toBeUndefined();
+    expect(kernel.state()).toBe('idle');
+
+    // Advancing epoch isolates any in-flight prompt opened in the previous epoch.
+    const stale = tl.beginPrompt('p-2');
+    const staleWait = tl.waitPromptSettled(stale);
+    expect(kernel.advanceEpoch()).toBe(2);
+    await expect(staleWait).rejects.toThrow('adapter-epoch-advanced');
+    // Previous epoch turn.ended emitted only once (no duplicate on stale rejection).
+    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
   });
 });

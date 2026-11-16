@@ -1,16 +1,14 @@
+import { engineManifest } from './engines';
 import {
   filterKnownEngineIds,
-  type EngineId,
   type OmpAccountQuota,
   type OmpQuota,
   type OmpQuotaChannel,
   type OmpQuotaWindow,
 } from './types';
 
-const ACCOUNT_POOL_ENGINES: Partial<Record<EngineId, true>> = { antigravity: true };
-
 export function antigravityAccountPoolSupported(engine: string | undefined): boolean {
-  return engine !== undefined && filterKnownEngineIds([engine]).some((id) => ACCOUNT_POOL_ENGINES[id] === true);
+  return engine !== undefined && filterKnownEngineIds([engine]).some((id) => engineManifest(id)?.antigravityAccountPool === true);
 }
 
 export const ANTIGRAVITY_DEFAULT_SLOTS = [1, 2, 3, 4] as const;

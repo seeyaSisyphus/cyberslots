@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame, type PureWireDecoder } from '../ir';
 import {
   decodeAntigravityModelsFrame,
   decodeAntigravityModesFrame,
@@ -9,6 +10,8 @@ import {
   decodeAntigravityToolFrame,
   decodeAntigravityTurnEndFrames,
   decodeAntigravityWireEnvelope,
+  decodeAntigravityWireResult,
+  type AntigravityWireDecodeContext,
 } from './antigravityWireDecoder';
 
 const AGY_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'antigravity');
@@ -57,7 +60,7 @@ describe('antigravityWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(validateCanonicalFrame(settled.toolFrame)).toEqual({ ok: true });
   });
 
-  it('builds turn-end, permission, model, and mode CanonicalFrames matching validation rules', () => {
+  it('builds turn-end, permission, model, and mode CanonicalFrames matching validation rules', async () => {
     const endFrames = decodeAntigravityTurnEndFrames({
       turnId: 2,
       stopReason: 'error',
@@ -78,6 +81,31 @@ describe('antigravityWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(validateCanonicalFrame(perm)).toEqual({ ok: true });
     expect(validateCanonicalFrame(decodeAntigravityModelsFrame('m1', ['m1', 'm2']))).toEqual({ ok: true });
     expect(validateCanonicalFrame(decodeAntigravityModesFrame('auto', true, false))).toEqual({ ok: true });
+
+    const decoder: PureWireDecoder<unknown, AntigravityWireDecodeContext> = decodeAntigravityWireResult;
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'ag-tk-test',
+      engine: 'antigravity',
+      emit: (ev) => emitted.push(ev),
+    });
+    const handle = tk.beginPrompt({ turnId: 1 });
+    expect(handle.initial.status).toBe('commandAccepted');
+    const decoded = decoder({ result: { stopReason: 'end_turn' } }, { turnId: 1 });
+    expect(decoded.issues).toEqual([]);
+    tk.applyDecodeResult(decoded);
+    await expect(handle.whenSettled()).resolves.toMatchObject({
+      status: 'turnSettled',
+      turnId: 1,
+      stopReason: 'end_turn',
+    });
+
+    const nextHandle = tk.beginPrompt({ turnId: 2 });
+    tk.advanceEpoch();
+    await expect(nextHandle.whenSettled()).resolves.toMatchObject({
+      status: 'commandRejected',
+      staleEpoch: true,
+    });
   });
 
   it('decodes all real test/snapshots/antigravity/*/wire.jsonl fixtures into validated CanonicalFrames', () => {

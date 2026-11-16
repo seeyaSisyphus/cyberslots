@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { AppSettings, EngineId } from '@shared/types';
+import type { AppSettings, EngineMap } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import NewSessionView from './NewSessionView';
 
@@ -58,7 +58,7 @@ beforeEach(() => {
       engineOrder: ['codex', 'kimi'],
       language: 'zh',
     } as unknown as AppSettings,
-    engineAvailability: { codex: true, kimi: true, opencode: true, 'omp': true, claude: true, dsh: true } as Record<EngineId, boolean>,
+    engineAvailability: { codex: true, kimi: true, opencode: true, 'omp': true, claude: true, dsh: true } as EngineMap<boolean>,
     creating: false,
     creatingEngine: null,
     creatingWorktree: false,
@@ -325,7 +325,7 @@ describe('NewSessionView dsh 宿主不可用的可见性', () => {
         engineOrder: ['codex', 'dsh'],
         language: 'zh',
       } as unknown as AppSettings,
-      engineAvailability: { codex: true, dsh: true } as Record<EngineId, boolean>,
+      engineAvailability: { codex: true, dsh: true } as EngineMap<boolean>,
     });
   });
 
@@ -375,7 +375,7 @@ describe('NewSessionView dsh 模式选择器居中对齐与非顶起行为', () 
         engineOrder: ['codex', 'dsh'],
         language: 'zh',
       } as unknown as AppSettings,
-      engineAvailability: { codex: true, dsh: true } as Record<EngineId, boolean>,
+      engineAvailability: { codex: true, dsh: true } as EngineMap<boolean>,
       dshCatalog: {
         models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
         presets: [

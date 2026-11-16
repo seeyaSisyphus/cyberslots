@@ -331,8 +331,6 @@ export function registerIpc(
       sessions.exportRuntimeWireCapture(sessionId, 'session-log-export'),
     );
   });
-  // 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后落定 RPC 应答。
-  handle(IPC.remoteQueueOpAck, (_e, opId: string, ok: boolean) => sessions.ackRemoteQueueOp(opId, ok));
   // fork / 切引擎产出新会话时挂「定时任务去向」rail：源会话有绑定任务才挂，
   // 候选是当时的任务 id 快照（原地换引擎同 id、sidechat 临时分支都不挂）。
   handle(IPC.sessionFork, async (_e, sessionId: string, opts?: { sidechat?: boolean }) => {

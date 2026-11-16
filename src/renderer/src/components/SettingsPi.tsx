@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FileLock2, RefreshCw } from 'lucide-react';
 
+import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
 import type { EngineConfigsSnapshot, EngineId, PiConfigSnapshot } from '@shared/types';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
@@ -183,30 +184,30 @@ export function useEngineCatalogReload(engine: EngineId): (force: boolean) => Pr
   return useCallback(
     (force: boolean): Promise<void> => {
       if (!force) return Promise.resolve();
-      const loaders: Partial<Record<EngineId, (force: boolean) => Promise<void>>> = {
-        omp: loadOmpCatalog,
-        opencode: loadOpencodeCatalog,
-        dsh: loadDshCatalog,
-        pi: (force) => loadPiCatalog(force).then(() => undefined),
-        antigravity: (force) => loadAntigravityCatalog(force).then(() => undefined),
-        qoder: (force) => loadQoderCatalog(force).then(() => undefined),
+      const loaders: Partial<Record<EngineModelCatalogSource, (force: boolean) => Promise<void>>> = {
+        'omp-catalog': loadOmpCatalog,
+        'opencode-catalog': loadOpencodeCatalog,
+        'dsh-catalog': loadDshCatalog,
+        'pi-probe': (force) => loadPiCatalog(force).then(() => undefined),
+        'antigravity-probe': (force) => loadAntigravityCatalog(force).then(() => undefined),
+        'qoder-probe': (force) => loadQoderCatalog(force).then(() => undefined),
       };
-      return loaders[engine]?.(true) ?? Promise.resolve();
+      const source = engineManifest(engine)?.modelCatalogSource;
+      return (source ? loaders[source]?.(true) : undefined) ?? Promise.resolve();
     },
     [engine, loadOmpCatalog, loadOpencodeCatalog, loadDshCatalog, loadPiCatalog, loadAntigravityCatalog, loadQoderCatalog],
   );
 }
 
-/** 引擎子页的「额外配置卡」表（当前只有 Pi）。Record 形状而非 `engine === 'pi'`
- *  比较 —— 契约 311/450 的引擎字面量棘轮对比较计数，表键不受影响。 */
+/** 引擎子页的「额外配置卡」表（按 manifest.modelCatalogSource 分派）。 */
 export const ENGINE_CONFIG_CARDS: Partial<
-  Record<EngineId, (snap: EngineConfigsSnapshot, onSnap: (snap: EngineConfigsSnapshot) => void) => JSX.Element>
+  Record<EngineModelCatalogSource, (snap: EngineConfigsSnapshot, onSnap: (snap: EngineConfigsSnapshot) => void) => JSX.Element>
 > = {
-  pi: (snap, onSnap) => <PiConfigCard snap={snap.pi} onSnap={onSnap} />,
-  antigravity: (snap, onSnap) => <AntigravityConfigCard snap={snap.antigravity} onSnap={onSnap} />,
+  'pi-probe': (snap, onSnap) => <PiConfigCard snap={snap.pi} onSnap={onSnap} />,
+  'antigravity-probe': (snap, onSnap) => <AntigravityConfigCard snap={snap.antigravity} onSnap={onSnap} />,
 };
 
-/** 「每引擎新会话默认」卡内的目录来源提示（当前只有 Pi；空目录时如实说明）。 */
-export const ENGINE_DEFAULTS_HINTS: Partial<Record<EngineId, () => JSX.Element>> = {
-  pi: () => <PiCatalogHint />,
+/** 「每引擎新会话默认」卡内的目录来源提示（按 manifest.modelCatalogSource 分派）。 */
+export const ENGINE_DEFAULTS_HINTS: Partial<Record<EngineModelCatalogSource, () => JSX.Element>> = {
+  'pi-probe': () => <PiCatalogHint />,
 };

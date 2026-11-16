@@ -7,7 +7,6 @@ import type { MonitorTaskView, WorkflowRunView } from '@shared/types';
 import { settleWorkflowView } from '@shared/workflowSettle';
 
 import { compatAudit } from '../compatAudit';
-import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -32,7 +31,6 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 export interface ClaudeWorkflowsHost {
-  readonly emit: EngineEventSink;
   readonly toolCards: ToolCardController;
   readonly backgroundUsage: TurnUsageAccumulator;
   getCwd: () => string;

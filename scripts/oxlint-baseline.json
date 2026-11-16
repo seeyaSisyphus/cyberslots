@@ -558,16 +558,6 @@
       "count": 4
     },
     {
-      "path": "src/renderer/src/components/Composer.tsx",
-      "rule": "eslint(no-unused-vars)",
-      "count": 3
-    },
-    {
-      "path": "src/renderer/src/components/Composer.tsx",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
       "path": "src/renderer/src/components/HtmlPreviewZoom.test.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 7
@@ -661,11 +651,6 @@
       "path": "src/renderer/src/store/chatStore.opsView.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
-    },
-    {
-      "path": "src/renderer/src/store/chatStore.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 5
     },
     {
       "path": "src/shared/extensionRegistry.ts",

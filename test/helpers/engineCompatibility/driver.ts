@@ -25,7 +25,8 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 
-import type { EngineEventSink, FacetedEngineAdapter } from '../../../src/main/engine/EngineAdapter';
+import type { EmittedEventSink } from '../../../src/main/engine/ir';
+import type { FacetedEngineAdapter } from '../../../src/main/engine/EngineAdapter';
 import { ChangeTracker } from '../../../src/main/engine/changeTracker';
 import { trackToolUpsertAttribution } from '../../../src/main/engine/fileMutationRisk';
 import { toRemoteMessages } from '../../../src/main/remote/settingsProjection';
@@ -37,13 +38,13 @@ import {
 
 export interface EngineEventSource {
   /** 适配器构造器要的 sink；事件在无订阅者时先缓冲。 */
-  readonly emit: EngineEventSink;
+  readonly emit: EmittedEventSink;
   /** 订阅后按到达顺序重放缓冲，再持续转发。 */
-  subscribe(listener: EngineEventSink): () => void;
+  subscribe(listener: EmittedEventSink): () => void;
 }
 
 export function createEngineEventSource(): EngineEventSource {
-  const listeners = new Set<EngineEventSink>();
+  const listeners = new Set<EmittedEventSink>();
   const buffered: EngineEvent[] = [];
   return {
     emit(event) {

@@ -34,7 +34,6 @@ import { SessionSubagentCoordinator, type SubagentHost } from './sessionSubagent
 import { SessionWorktreeCoordinator, type WorktreeHost } from './sessionWorktreeCoordinator';
 import { SessionLifecycleOpsCoordinator, type LifecycleOpsHost } from './sessionLifecycleOpsCoordinator';
 import { SteerEchoTracker } from './steerEchoTracker';
-import { RemoteQueueAckTracker } from './remoteQueueAckTracker';
 import { TurnClock } from './turnClock';
 import type { LiveSession } from './sessionTypes';
 import { MessageStore } from '../messageStore';
@@ -401,7 +400,6 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     vi.useFakeTimers();
     let batchQueue: Parameters<EventRouterHost['setBatchQueue']>[0] = [];
     let batchTimer: ReturnType<typeof setTimeout> | null = null;
-    const droppedBatches: number[] = [];
     const sentPayloads: unknown[] = [];
     const host: EventRouterHost = {
       sessions: new Map([['s1', makeSession()]]),
@@ -476,7 +474,6 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
         batchTimer = t;
       },
       getEngineEventTap: () => undefined,
-      failDroppedRemoteOps: (b) => droppedBatches.push(b.length),
       bgTasksFor: () => undefined,
       withSessionTurnId: (_id, ev) => ev,
       observeAgyRecovery: () => undefined,
@@ -531,7 +528,6 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     router.clearAll();
     expect(batchTimer).toBeNull();
     expect(batchQueue).toHaveLength(0);
-    expect(droppedBatches).toEqual([1]);
     expect(sentPayloads).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -977,7 +973,6 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
 
     const sessions = new Map<string, LiveSession>();
     const calls: string[] = [];
-    const ack = new RemoteQueueAckTracker({ isTargetUsable: () => false, send: () => undefined });
     const host: LifecycleOpsHost = {
       sessions,
       settings: { get: () => makeSettings({ workspaceAutoTrust: true }) },
@@ -1038,7 +1033,6 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       undoingSessions: new Set(),
       retiredPromptMarks: new Map(),
       recoveredChangeSessions: new Set(),
-      remoteQueueAck: ack,
       scanSettle: new Map(),
       getTarget: () => undefined,
       require: (id) => sessions.get(id)!,

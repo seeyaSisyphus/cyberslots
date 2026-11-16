@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent, KimiCatalogModel } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { KAP_GLOBAL_SESSION_ID, KapWsClient, type KapWsClientHost } from './kapWsClient';
 import type { KimiWireSocket } from './wireSocket';
 
@@ -37,6 +38,11 @@ function createWsHarness(opts?: {
   api?: (method: string, path: string) => Promise<Json>;
 }) {
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'kap-ws-test',
+    engine: 'kimi',
+    emit: (e) => events.push(e),
+  });
   const audits: string[] = [];
   const taskFrames: Json[] = [];
   const taskListFrames: Json[] = [];
@@ -47,7 +53,7 @@ function createWsHarness(opts?: {
   let catalogEntries: KimiCatalogModel[] = [];
 
   const host: KapWsClientHost = {
-    emit: (e) => events.push(e),
+    ingest: (frame) => kernel.ingest(frame),
     audit: (kind) => audits.push(kind),
     getServerHost: () => ({
       ensure: async () => ({

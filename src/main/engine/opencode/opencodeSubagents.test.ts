@@ -1,16 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import type { OpencodeSseEvent } from './OpencodeEventHub';
 import { OpencodeSubagents, type OpencodeSubagentsHost } from './opencodeSubagents';
 
 function createHarness() {
   const events: EngineEvent[] = [];
-  const toolCards = new ToolCardController({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'opencode-subagents-test',
+    engine: 'opencode',
     emit: (ev) => events.push(ev),
-    cleanTitle: 'never',
-    settledGuard: true,
+    toolCardOptions: {
+      cleanTitle: 'never',
+      settledGuard: true,
+    },
   });
+  const toolCards = kernel.toolCards;
   const toolSingles: Array<{ turnId: number; toolCallId: string; status: string; text?: string }> = [];
   const bgRegistered: Array<{ id: string; title?: string }> = [];
   const bgSettled: Array<{ key: string; title?: string }> = [];
@@ -41,7 +46,7 @@ function createHarness() {
       };
     },
     toolCards,
-    emit: (e) => events.push(e),
+    ingest: (frame) => kernel.ingest(frame),
     emitToolSingle: (f) => toolSingles.push({ turnId: f.turnId, toolCallId: f.toolCallId, status: f.status, text: f.content?.text }),
     registerBg: (id, opts) => bgRegistered.push({ id, title: opts.title }),
     settleBg: (opts) => bgSettled.push({ key: opts.key, title: opts.title }),

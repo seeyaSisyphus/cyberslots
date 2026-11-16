@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const ENGINE_DIR = join(REPO_ROOT, 'src', 'main', 'engine');
 const ADAPTER_PATH = join(ENGINE_DIR, 'EngineAdapter');
+const IR_PATH = join(ENGINE_DIR, 'ir', 'index');
 const KILL_TREE_PATH = join(ENGINE_DIR, 'killTree');
 const LOGGER_PATH = join(REPO_ROOT, 'src', 'main', 'log', 'logger');
 
@@ -89,6 +90,7 @@ function main() {
       base,
       engineId,
       adapterImport: toImportPath(outDir, ADAPTER_PATH),
+      irImport: toImportPath(outDir, IR_PATH),
       killTreeImport: toImportPath(outDir, KILL_TREE_PATH),
       loggerImport: toImportPath(outDir, LOGGER_PATH),
     });
@@ -174,7 +176,7 @@ function displayPath(absPath) {
 }
 
 /** 生成适配器骨架源码（纯字符串模板，所有路径在生成期算好）。 */
-function buildAdapterSource({ base, engineId, adapterImport, killTreeImport, loggerImport }) {
+function buildAdapterSource({ base, engineId, adapterImport, irImport, killTreeImport, loggerImport }) {
   const adapterName = `${base}Adapter`;
   return `/**
  * ${adapterName} — ${base} 引擎适配器骨架（由 scripts/gen-engine-template.mjs 生成）。
@@ -184,9 +186,9 @@ function buildAdapterSource({ base, engineId, adapterImport, killTreeImport, log
  * 否则 SessionManager 会把失败当成功。
  *
  * 分层约束：
- *  · 构造签名 (opts, emit) 与既有适配器一致：opts 由 SessionManager 装配时下发，
- *    emit 是唯一事件出口；
- *  · 引擎 wire 帧一律归一为 @shared/types 的 EngineEvent 后经 emit 下发；
+ *  · 构造签名 (opts, emit: EmittedEventSink) 与既有适配器一致：opts 由 SessionManager 装配时下发，
+ *    内部统一经 TurnLifecycleKernel + PureWireDecoder 收敛并发射 EngineEvent；
+ *  · 解码器只产出 CanonicalFrame（{ kind: "..." }），禁止在适配器内手拼 \`{ type: "turn.ended" | "session.status" | "tool.upsert" }\`；
  *  · 进程生命周期统一走 killTree 的 killEngineTree + awaitEngineTreeExit（跨平台树杀：
  *    热重启必须等旧进程死透，否则旧进程持有的状态文件锁会让新进程启动即败）；
  *  · 日志只走 src/main/log/logger 的 log，禁止直接用 console 表达程序行为。
@@ -194,10 +196,16 @@ function buildAdapterSource({ base, engineId, adapterImport, killTreeImport, log
 
 import type { ChildProcess } from "node:child_process";
 
-import type { EngineEvent } from "@shared/types";
 import type { PermissionMode } from "@shared/types";
 
-import type { EngineAdapter, EngineEventSink } from "${adapterImport}";
+import type { EngineAdapter } from "${adapterImport}";
+import {
+  TurnLifecycleKernel,
+  decodeResult,
+  type CanonicalFrame,
+  type EmittedEventSink,
+  type PureWireDecoder,
+} from "${irImport}";
 import { awaitEngineTreeExit, killEngineTree } from "${killTreeImport}";
 import { log } from "${loggerImport}";
 
@@ -214,33 +222,38 @@ export interface ${base}Options {
 const SCOPE = "engine.${engineId}";
 
 /**
- * 引擎 wire 帧 → 共享 EngineEvent 的归一入口。
- * TODO: 按 ${base} 协议实现；未知帧忽略或记 debug 日志，不要把异常抛进事件循环。
+ * 引擎 wire 帧 → Canonical IR（\`{ intents, issues }\`）的无状态解码入口。
+ * TODO: 按 ${base} 协议实现；未知帧记 \`issues\`（\`kind: "unknown-frame"\`）而不抛进事件循环。
  */
-export function decode${base}Event(raw: unknown): EngineEvent {
+export const decode${base}WireResult: PureWireDecoder<unknown> = (raw) => {
   void raw;
-  throw new Error("TODO: decode${base}Event() 未实现");
-}
+  const intents: CanonicalFrame[] = [];
+  void decodeResult;
+  throw new Error("TODO: decode${base}WireResult() 未实现");
+  return decodeResult(intents);
+};
 
 export class ${adapterName} implements EngineAdapter {
   private readonly opts: ${base}Options;
-  private readonly emit: EngineEventSink;
+  private readonly kernel: TurnLifecycleKernel;
   private child: ChildProcess | null = null;
 
-  constructor(opts: ${base}Options, emit: EngineEventSink) {
+  constructor(opts: ${base}Options, emit: EmittedEventSink) {
     this.opts = opts;
-    this.emit = emit;
+    this.kernel = new TurnLifecycleKernel({
+      sessionId: "${engineId}:" + (opts.cwd ?? "."),
+      emit,
+      toolCardOptions: { getCwd: () => this.opts.cwd ?? "." },
+    });
   }
 
-  /** 传输层收到一帧后调用：归一为 EngineEvent 再下发。 */
+  /** 传输层收到一帧后调用：经 PureWireDecoder 归一，再交由 TurnLifecycleKernel 收敛发射。 */
   handleWireFrame(raw: unknown): void {
-    this.emit(decode${base}Event(raw));
+    this.kernel.applyDecodeResult(decode${base}WireResult(raw, {}));
   }
 
   async start(): Promise<{ engineSessionId: string }> {
-    // TODO: 拉起/连接 ${base} 并完成握手，返回引擎侧会话 id。
-    // 事件形状统一为 { type: "..." }（见 @shared/types 的 EngineEvent 联合）：
-    //   this.emit({ type: "session.status", status: "idle" });
+    // TODO: 拉起/连接 ${base} 并完成握手，返回引擎侧会话 id；状态更新走 kernel.setStatus("idle")。
     log.info(SCOPE, "start 尚未实现", { cwd: this.opts.cwd });
     throw new Error("TODO: ${adapterName}.start() 未实现");
   }
@@ -288,6 +301,7 @@ export class ${adapterName} implements EngineAdapter {
   async dispose(): Promise<void> {
     // 进程生命周期统一走 killTree：killEngineTree 只派单，awaitEngineTreeExit 等死透；
     // 热重启链路（dispose → 立即重 spawn）必须串行等旧进程退出。
+    this.kernel.dispose({ settleOpenTurn: false });
     const child = this.child;
     this.child = null;
     if (child) {

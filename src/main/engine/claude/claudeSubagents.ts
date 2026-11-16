@@ -9,7 +9,6 @@ import type { SubagentProgressEvent, ToolCallContent, UsageInfo } from '@shared/
 
 import { log } from '../../log/logger';
 import { BackgroundLedger, type BackgroundStatusSnapshot } from '../backgroundLedger';
-import type { EngineEventSink } from '../EngineAdapter';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
@@ -34,7 +33,6 @@ import {
 } from './claudeWire';
 
 export interface ClaudeSubagentsHost {
-  readonly emit: EngineEventSink;
   readonly toolCards: ToolCardController;
   getSessionId: () => string;
   getTurnId: () => number;

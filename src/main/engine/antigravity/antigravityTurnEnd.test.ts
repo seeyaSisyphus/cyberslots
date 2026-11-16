@@ -16,8 +16,8 @@ import { buildAntigravityTurnEnd } from './antigravityTurnEnd';
 const usage: UsageInfo = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
 
 describe('buildAntigravityTurnEnd', () => {
-  it('正常结束：无 error 事件，turn.ended 带用量/模型/时长', () => {
-    const { errorEvent, turnEnded } = buildAntigravityTurnEnd({
+  it('正常结束：无 error 帧，turn.ended 带用量/模型/时长', () => {
+    const { errorFrame, turnEndedFrame } = buildAntigravityTurnEnd({
       turnId: 3,
       stopReason: 'end_turn',
       selfResumed: false,
@@ -25,9 +25,9 @@ describe('buildAntigravityTurnEnd', () => {
       durationMs: 1200,
       resolvedModel: 'gemini-4-argon',
     });
-    expect(errorEvent).toBeUndefined();
-    expect(turnEnded).toMatchObject({
-      type: 'turn.ended',
+    expect(errorFrame).toBeUndefined();
+    expect(turnEndedFrame).toMatchObject({
+      kind: 'turn.ended',
       turnId: 3,
       stopReason: 'end_turn',
       usage,
@@ -36,16 +36,16 @@ describe('buildAntigravityTurnEnd', () => {
     });
   });
 
-  it('有错：error 事件 code 回落 message；transient/quota 原样透传', () => {
-    const { errorEvent, turnEnded } = buildAntigravityTurnEnd({
+  it('有错：error 帧 code 回落 message；transient/quota 原样透传', () => {
+    const { errorFrame, turnEndedFrame } = buildAntigravityTurnEnd({
       turnId: 4,
       stopReason: 'error',
       selfResumed: false,
       error: { message: 'quota exceeded', quotaExhausted: true },
       durationMs: 0,
     });
-    expect(errorEvent).toEqual({
-      type: 'error',
+    expect(errorFrame).toEqual({
+      kind: 'error',
       turnId: 4,
       source: 'provider',
       message: 'quota exceeded',
@@ -53,38 +53,38 @@ describe('buildAntigravityTurnEnd', () => {
       quotaExhausted: true,
     });
     // 配额透传到 turn.ended，供恢复器串行切号。
-    expect(turnEnded.quotaExhausted).toBe(true);
+    expect(turnEndedFrame.quotaExhausted).toBe(true);
     // durationMs 0（未起表）写成 undefined（键在、值不伪造）；无 usage 则整键不出现。
-    expect(turnEnded.durationMs).toBeUndefined();
-    expect('usage' in turnEnded).toBe(false);
+    expect(turnEndedFrame.durationMs).toBeUndefined();
+    expect('usage' in turnEndedFrame).toBe(false);
   });
 
   it('★ 自起接续回合：background 收尾带 backgroundKind=task，backgroundPending 按剩余活性', () => {
     const bg = buildAntigravityTurnEnd({ turnId: 5, stopReason: 'background', selfResumed: true });
-    expect(bg.turnEnded).toMatchObject({ backgroundKind: 'task', backgroundPending: false });
+    expect(bg.turnEndedFrame).toMatchObject({ backgroundKind: 'task', backgroundPending: false });
     // 自起但正常结束 → 不带 backgroundKind（不是后台续跑）。
     const normal = buildAntigravityTurnEnd({ turnId: 5, stopReason: 'end_turn', selfResumed: true });
-    expect('backgroundKind' in normal.turnEnded).toBe(false);
+    expect('backgroundKind' in normal.turnEndedFrame).toBe(false);
     // 非自起即使 stopReason=background 也不带（用户回合的 background 语义不同）。
     const userBg = buildAntigravityTurnEnd({ turnId: 5, stopReason: 'background', selfResumed: false });
-    expect('backgroundKind' in userBg.turnEnded).toBe(false);
+    expect('backgroundKind' in userBg.turnEndedFrame).toBe(false);
   });
 
   it('后台活性透传：普通回合带 backgroundPending，自起回合有其他子代理时不提前清零', () => {
     const normal = buildAntigravityTurnEnd({ turnId: 7, stopReason: 'end_turn', selfResumed: false, backgroundPending: true });
-    expect(normal.turnEnded.backgroundPending).toBe(true);
-    expect('backgroundKind' in normal.turnEnded).toBe(false);
+    expect(normal.turnEndedFrame.backgroundPending).toBe(true);
+    expect('backgroundKind' in normal.turnEndedFrame).toBe(false);
     const stillPending = buildAntigravityTurnEnd({ turnId: 8, stopReason: 'background', selfResumed: true, backgroundPending: true });
-    expect(stillPending.turnEnded).toMatchObject({ backgroundKind: 'task', backgroundPending: true });
+    expect(stillPending.turnEndedFrame).toMatchObject({ backgroundKind: 'task', backgroundPending: true });
   });
 
   it('transient 只在显式给出时出现（false 也要保留，供重试策略读）', () => {
-    const { errorEvent } = buildAntigravityTurnEnd({
+    const { errorFrame } = buildAntigravityTurnEnd({
       turnId: 6,
       stopReason: 'error',
       selfResumed: false,
       error: { message: 'boom', code: 'antigravity-x', transient: false },
     });
-    expect(errorEvent).toMatchObject({ code: 'antigravity-x', transient: false });
+    expect(errorFrame).toMatchObject({ code: 'antigravity-x', transient: false });
   });
 });

@@ -25,7 +25,7 @@ import { SessionPersistenceCoordinator } from './session/sessionPersistenceHelpe
 import { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator';
 import { SessionUsageLedgerCoordinator } from './session/sessionUsageLedgerCoordinator';
 import { SteerEchoTracker } from './session/steerEchoTracker';
-import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
+import { SessionQueueCoordinator } from './session/sessionQueueCoordinator';
 import { TurnClock } from './session/turnClock';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -106,7 +106,7 @@ describe('契约 448 · session/*.ts 运行时解耦边界与生产清理路径'
     const clearUsageLedger = vi.spyOn(SessionUsageLedgerCoordinator.prototype, 'clearAll');
     const clearRouter = vi.spyOn(SessionEventRouter.prototype, 'clearAll');
     const clearSteerEcho = vi.spyOn(SteerEchoTracker.prototype, 'clearAll');
-    const clearRemoteAck = vi.spyOn(RemoteQueueAckTracker.prototype, 'clearAll');
+    const clearQueueCoordinator = vi.spyOn(SessionQueueCoordinator.prototype, 'clearAll');
     const clearClock = vi.spyOn(TurnClock.prototype, 'clearAll');
 
     await sm.disposeAll();
@@ -114,7 +114,7 @@ describe('契约 448 · session/*.ts 运行时解耦边界与生产清理路径'
     expect(clearUsageLedger).toHaveBeenCalledTimes(1);
     expect(clearRouter).toHaveBeenCalledTimes(1);
     expect(clearSteerEcho).toHaveBeenCalledTimes(1);
-    expect(clearRemoteAck).toHaveBeenCalledTimes(1);
+    expect(clearQueueCoordinator).toHaveBeenCalledTimes(1);
     expect(clearClock).toHaveBeenCalledTimes(1);
     expect(seen3).toBeDefined();
   });

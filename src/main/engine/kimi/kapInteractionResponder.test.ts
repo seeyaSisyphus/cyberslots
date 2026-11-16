@@ -1,17 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 
 import { KapInteractionLifecycle, KapInteractionResponder } from './kapInteractionResponder';
 
 function makeLifecycle() {
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'kap-interaction-test',
+    engine: 'kimi',
+    emit: (e) => events.push(e),
+  });
   const lifecycle = new KapInteractionLifecycle({
     pendingApprovals: new Set(['int-a1']),
     planOptionLabels: new Map(),
     questionFlows: new Map(),
     questionSteps: new Map(),
-    emit: (event) => events.push(event),
+    ingest: (frame) => kernel.ingest(frame),
     markResolved: vi.fn(),
     audit: vi.fn(),
     resumeWatchdog: vi.fn(),

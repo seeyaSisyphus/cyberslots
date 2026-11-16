@@ -1,4 +1,5 @@
-import type { EngineId, ResolvedSubagentDef } from './types';
+import { engineManifest, mapPartialEngineManifests } from './engines';
+import type { EngineId, PartialEngineMap, ResolvedSubagentDef } from './types';
 
 /**
  * Subagent capability registry — UI 入口、生效方式、环境覆盖冲突均以此表为
@@ -27,23 +28,9 @@ export interface SubagentCapability {
   usesStaticModelSlots?: boolean;
 }
 
-export const SUBAGENT_CAPABILITIES: Partial<Record<EngineId, SubagentCapability>> = {
-  claude: {
-    level: 'per-role',
-    scope: 'session',
-    restartScope: 'process',
-    hotApply: true,
-    globalOverrideEnv: 'CLAUDE_CODE_SUBAGENT_MODEL',
-    hasDefaultPresets: true,
-    usesStaticModelSlots: true,
-  },
-  opencode: { level: 'per-role', scope: 'global', restartScope: 'server' },
-  codex: { level: 'per-role', scope: 'session', restartScope: 'session' },
-  // omp：逐角色覆盖经 spawn 级 config overlay（`task.agentModelOverrides`
-  // 写成 `--config` 文件）下发，改动要挂起引擎进程（下次发送懒唤醒并原生续接）。
-  'omp': { level: 'per-role', scope: 'session', restartScope: 'process' },
-  kimi: { level: 'unified', scope: 'global', restartScope: 'server' },
-};
+export const SUBAGENT_CAPABILITIES: PartialEngineMap<SubagentCapability> = mapPartialEngineManifests(
+  (m) => m.subagentCapability,
+);
 
 /** 已注册子代理能力的引擎名单（遍历/快照的单一真源：别再在手写引擎数组里漏引擎）。 */
 export const SUBAGENT_CAPABLE_ENGINES = Object.keys(SUBAGENT_CAPABILITIES) as EngineId[];
@@ -51,7 +38,7 @@ export const SUBAGENT_CAPABLE_ENGINES = Object.keys(SUBAGENT_CAPABILITIES) as En
 /** 引擎子代理能力查表。engine 放宽为 string：移动端 EngineId 是 string 别名
  *  （跨进程协议值不做类型收窄），未知引擎返回 undefined。 */
 export function subagentCapability(engine: string | undefined): SubagentCapability | undefined {
-  return engine ? (SUBAGENT_CAPABILITIES as Record<string, SubagentCapability | undefined>)[engine] : undefined;
+  return engine ? engineManifest(engine)?.subagentCapability : undefined;
 }
 
 /** Claude 子代理模型合法槽位：主模型选择器的 'default' 不适用于 AgentDefinition。 */
@@ -81,27 +68,13 @@ const KIMI_SUBAGENT_ALIAS_RE = /^[^\u0000-\u001F\u007F][^\u0000-\u001F\u007F]{0,
 const DEFAULT_SUBAGENT_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]{0,127}$/;
 const defaultSubagentModelValid = (model: string): boolean => DEFAULT_SUBAGENT_MODEL_RE.test(model);
 
-const SUBAGENT_MODEL_VALIDATORS: Record<EngineId, (model: string) => boolean> = {
-  // kimi 判的是别名语法（见上），与逐角色引擎的模型 id 语法是两套。
-  kimi: (model) => KIMI_SUBAGENT_ALIAS_RE.test(model.trim()),
-  claude: (model) => {
-    if (model === 'default') return false;
-    if ((CLAUDE_SUBAGENT_MODEL_SLUGS as readonly string[]).includes(model)) return true;
-    return defaultSubagentModelValid(model);
-  },
-  codex: defaultSubagentModelValid,
-  opencode: defaultSubagentModelValid,
-  dsh: defaultSubagentModelValid,
-  omp: defaultSubagentModelValid,
-  pi: defaultSubagentModelValid,
-  antigravity: defaultSubagentModelValid,
-  qoder: defaultSubagentModelValid,
-};
-
 export function isValidSubagentModel(engine: EngineId | undefined, model: string): boolean {
   if (!model || model === 'inherit' || model === 'custom') return true;
-  if (engine && Object.hasOwn(SUBAGENT_MODEL_VALIDATORS, engine)) {
-    return SUBAGENT_MODEL_VALIDATORS[engine](model);
+  const syntax = engineManifest(engine)?.subagentModelSyntax ?? 'default';
+  if (syntax === 'kimi-alias') return KIMI_SUBAGENT_ALIAS_RE.test(model.trim());
+  if (syntax === 'claude-slot-or-slug') {
+    if (model === 'default') return false;
+    if ((CLAUDE_SUBAGENT_MODEL_SLUGS as readonly string[]).includes(model)) return true;
   }
   return defaultSubagentModelValid(model);
 }

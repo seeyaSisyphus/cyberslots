@@ -14,12 +14,18 @@ import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 
 import { BackgroundLedger } from '../backgroundLedger';
+import { TurnLifecycleKernel } from '../ir';
 import { DshSubagentBackground } from './DshSubagentBackground';
 import { DshRailTasks } from './dshRailTasks';
 
 function makeRail(): { rail: DshRailTasks; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
-  return { rail: new DshRailTasks((e) => events.push(e)), events };
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'dsh-rail-test',
+    engine: 'dsh',
+    emit: (e) => events.push(e),
+  });
+  return { rail: new DshRailTasks((f) => kernel.ingest(f)), events };
 }
 
 const upserts = (events: EngineEvent[]) =>
@@ -100,11 +106,16 @@ describe('DshRailTasks 纯镜像', () => {
 describe('DshSubagentBackground：明细与计数同批（契约 506）', () => {
   function makeSubagentBackground(): { sub: DshSubagentBackground; rail: DshRailTasks; events: EngineEvent[] } {
     const events: EngineEvent[] = [];
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'dsh-sub-bg-test',
+      engine: 'dsh',
+      emit: (e) => events.push(e),
+    });
     const bg = new BackgroundLedger(
-      { emit: (s) => events.push({ type: 'background.status', ...s }) },
+      { emit: (s) => kernel.ingest({ kind: 'background.status', ...s }) },
       { pendingChannel: false },
     );
-    const rail = new DshRailTasks((e) => events.push(e));
+    const rail = new DshRailTasks((f) => kernel.ingest(f));
     return { sub: new DshSubagentBackground(bg, rail), rail, events };
   }
 

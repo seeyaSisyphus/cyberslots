@@ -7,7 +7,7 @@
  */
 
 import type { ToolCallContent, ToolCallStatus } from '@shared/types';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { ThinkSplitter } from '../thinkSplitter';
@@ -53,7 +53,7 @@ export interface OpencodeSubagentsHost {
   isDisposed: () => boolean;
   subscribeHub: OpencodeEventHub['subscribe'];
   toolCards: ToolCardController;
-  emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   emitToolSingle: (frame: {
     turnId: number;
     toolCallId: string;
@@ -455,8 +455,8 @@ export class OpencodeSubagents {
       if (view.stepStartMs) {
         stepDuration = now - view.stepStartMs;
         if (stepDuration > 0) {
-          this.host.emit({
-            type: 'usage.subagent-duration',
+          this.host.ingest({
+            kind: 'usage.subagent-duration',
             turnId: this.host.getTurnId(),
             durationMs: stepDuration,
           });

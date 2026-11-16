@@ -18,7 +18,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import Sidebar from './Sidebar';
 import { useChatStore } from '../store/chatStore';
 import type { SessionCreateRequest } from '@shared/ipc';
-import type { AppSettings, EngineId, SessionMeta } from '@shared/types';
+import type { AppSettings, EngineMap, SessionMeta } from '@shared/types';
 
 class FakeResizeObserver {
   observe(): void {}
@@ -114,7 +114,7 @@ describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
         engineOrder: ['codex', 'dsh'],
         folderPickerMode: 'builtin',
       },
-      engineAvailability: { codex: true, dsh: true } as Record<EngineId, boolean>,
+      engineAvailability: { codex: true, dsh: true } as EngineMap<boolean>,
       dshCatalog: {
         models: [],
         presets: [

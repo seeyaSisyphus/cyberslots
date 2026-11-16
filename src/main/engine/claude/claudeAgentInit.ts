@@ -13,7 +13,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { canonicalPathKey } from '../../util/pathIdentity';
 import { compatAudit } from '../compatAudit';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import {
@@ -33,7 +33,7 @@ import {
 } from './resolveClaude';
 
 export interface ClaudeAgentInitHost {
-  readonly emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   hasChild: () => boolean;
   send: (obj: Record<string, unknown>) => boolean;
@@ -73,7 +73,7 @@ export class ClaudeAgentInit {
     this.appliedAgentsKey = this.subagentDefs.length || this.builtinSwitches.length ? undefined : '';
     const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
     if (override && claudeSubagentModelOverridesAll(initial.cliEntry) && this.subagentDefs.some((d) => d.model)) {
-      this.host.emit({ type: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: true });
+      this.host.ingest({ kind: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: true });
     }
   }
 
@@ -89,8 +89,8 @@ export class ClaudeAgentInit {
     this.pendingAgentsKey = next;
     if (next === this.appliedAgentsKey) return;
     const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
-    this.host.emit({
-      type: 'subagents.conflict',
+    this.host.ingest({
+      kind: 'subagents.conflict',
       env: 'CLAUDE_CODE_SUBAGENT_MODEL',
       active: claudeSubagentModelOverridesAll(this.host.getCliEntry()) && !!override && defs.some((d) => d.model),
     });
@@ -272,8 +272,8 @@ export class ClaudeAgentInit {
     );
     this.host.emitSubagentsUpdate({ applied: true, key, degraded: !ok });
     if (!ok) {
-      this.host.emit({
-        type: 'system.notice',
+      this.host.ingest({
+        kind: 'system.notice',
         turnId: -1,
         text: L(
           '当前 Claude Code 版本不支持子代理角色配置，已按主线程模型继续运行',
@@ -338,8 +338,8 @@ export class ClaudeAgentInit {
     const parts: string[] = [];
     if (failed.length) parts.push(L(`连接失败：${failed.join('、')}`, `connection failed: ${failed.join(', ')}`));
     if (invalid.length) parts.push(L(`配置无效被跳过：${invalid.join('、')}`, `skipped (invalid config): ${invalid.join(', ')}`));
-    this.host.emit({
-      type: 'error',
+    this.host.ingest({
+      kind: 'error',
       source: 'client',
       message: L(
         `MCP 服务器${parts.join('；')}（不影响其余功能，检查其命令/环境后重开会话）。`,

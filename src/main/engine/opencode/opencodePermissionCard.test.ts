@@ -5,17 +5,17 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { buildPermissionAskedEvent, opencodePermissionOptions } from './opencodePermissionCard';
+import { buildPermissionAskedFrame, opencodePermissionOptions } from './opencodePermissionCard';
 
-describe('buildPermissionAskedEvent', () => {
+describe('buildPermissionAskedFrame', () => {
   it('action 作标题；resources 逐行拼正文', () => {
-    const event = buildPermissionAskedEvent(
+    const frame = buildPermissionAskedFrame(
       { action: 'bash', resources: ['/repo/a.ts', 'rm -rf build'] },
       'perm-1',
       7,
     );
-    expect(event).toMatchObject({
-      type: 'permission.request',
+    expect(frame).toMatchObject({
+      kind: 'permission.request',
       turnId: 7,
       requestId: 'perm-1',
       isQuestion: false,
@@ -25,13 +25,13 @@ describe('buildPermissionAskedEvent', () => {
   });
 
   it('★ 缺 resources → body 为 undefined（不是空串，避免渲染层撑行）', () => {
-    const event = buildPermissionAskedEvent({ action: 'edit' }, 'perm-2', 1);
-    expect(event.body).toBeUndefined();
-    expect(buildPermissionAskedEvent({ action: 'edit', resources: [] }, 'perm-2', 1).body).toBeUndefined();
+    const frame = buildPermissionAskedFrame({ action: 'edit' }, 'perm-2', 1);
+    expect(frame.body).toBeUndefined();
+    expect(buildPermissionAskedFrame({ action: 'edit', resources: [] }, 'perm-2', 1).body).toBeUndefined();
   });
 
   it('缺 action → 用「权限请求」兜底标题', () => {
-    expect(buildPermissionAskedEvent({}, 'perm-3', 1).title).toBe('权限请求');
+    expect(buildPermissionAskedFrame({}, 'perm-3', 1).title).toBe('权限请求');
   });
 
   it('options 恒三档，kind 决定渲染分流（allow_once / allow_always / reject_once）', () => {
@@ -41,6 +41,6 @@ describe('buildPermissionAskedEvent', () => {
       ['always', 'allow_always'],
       ['reject', 'reject_once'],
     ]);
-    expect(buildPermissionAskedEvent({}, 'perm-4', 1).options).toEqual(options);
+    expect(buildPermissionAskedFrame({}, 'perm-4', 1).options).toEqual(options);
   });
 });

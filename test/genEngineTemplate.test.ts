@@ -26,6 +26,7 @@ const require = createRequire(import.meta.url);
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const GENERATOR = join(ROOT, 'scripts', 'gen-engine-template.mjs');
 const ENGINE_ADAPTER = join(ROOT, 'src', 'main', 'engine', 'EngineAdapter.ts');
+const IR_INDEX = join(ROOT, 'src', 'main', 'engine', 'ir', 'index.ts');
 const KILL_TREE = join(ROOT, 'src', 'main', 'engine', 'killTree.ts');
 const LOGGER = join(ROOT, 'src', 'main', 'log', 'logger.ts');
 const TSC_BIN = require.resolve('typescript/bin/tsc');
@@ -85,16 +86,17 @@ function resolveImport(spec: string, fromDir: string): string {
 function assertAdapterContract(source: string, outDir: string, base: string): void {
   const adapterName = `${base}Adapter`;
 
-  // 1) 事件类型只认 @shared/types（不允许从 EngineAdapter 接缝臆造 EngineEvent）。
-  expect(source, 'EngineEvent 必须从 @shared/types 导入').toMatch(
-    /^import type \{ EngineEvent \} from "@shared\/types";$/mu,
-  );
+  // 1) @shared 类型与 IR 契约：从 @shared/types 仅导入 PermissionMode，通过 TurnLifecycleKernel + EmittedEventSink 收敛事件。
   expect(source).toMatch(/^import type \{ PermissionMode \} from "@shared\/types";$/mu);
 
-  // 2) 接缝 / 树杀 / logger 的导入路径必须按 out 深度解析到真实文件。
-  const adapterSpec = /^import type \{ EngineAdapter, EngineEventSink \} from "([^"]+)";$/mu.exec(source)?.[1];
-  expect(adapterSpec, '缺少 EngineAdapter/EngineEventSink 类型导入').toBeTruthy();
+  // 2) 接缝 / IR / 树杀 / logger 的导入路径必须按 out 深度解析到真实文件。
+  const adapterSpec = /^import type \{ EngineAdapter \} from "([^"]+)";$/mu.exec(source)?.[1];
+  expect(adapterSpec, '缺少 EngineAdapter 类型导入').toBeTruthy();
   expect(resolveImport(adapterSpec!, outDir), 'EngineAdapter 导入路径未解析到真实文件').toBe(ENGINE_ADAPTER);
+
+  const irSpec = /^import\s*\{[^}]*\bTurnLifecycleKernel\b[^}]*\}\s*from\s*"([^"]+)";/mu.exec(source)?.[1];
+  expect(irSpec, '缺少 TurnLifecycleKernel / EmittedEventSink IR 导入').toBeTruthy();
+  expect(resolveImport(irSpec!, outDir), 'IR 导入路径未解析到真实文件').toBe(IR_INDEX);
 
   const killSpec = /^import \{ awaitEngineTreeExit, killEngineTree \} from "([^"]+)";$/mu.exec(source)?.[1];
   expect(killSpec, '缺少 killTree 导入').toBeTruthy();
@@ -104,18 +106,20 @@ function assertAdapterContract(source: string, outDir: string, base: string): vo
   expect(loggerSpec, '缺少 logger 导入').toBeTruthy();
   expect(resolveImport(loggerSpec!, outDir), 'logger 导入路径未解析到真实文件').toBe(LOGGER);
 
-  // 3) 叶子纪律：相对导入只允许这三个接缝（不得 import electron / SessionManager / 具体引擎适配器）。
+  // 3) 叶子纪律：相对导入只允许这四个接缝（不得 import electron / SessionManager / 具体引擎适配器）。
   const relativeSpecs = [...source.matchAll(/from\s+["'](\.{1,2}\/[^"']+)["']/gu)].map((m) => m[1]!);
   expect(new Set(relativeSpecs.map((spec) => resolveImport(spec, outDir)))).toEqual(
-    new Set([ENGINE_ADAPTER, KILL_TREE, LOGGER]),
+    new Set([ENGINE_ADAPTER, IR_INDEX, KILL_TREE, LOGGER]),
   );
   expect(source).not.toMatch(/from\s+["']electron["']/u);
   expect(source).not.toMatch(/from\s+["'][^"']*SessionManager[^"']*["']/u);
 
-  // 4) 类名 / 文件名一致，且不出现 XAdapterAdapter。
+  // 4) 类名 / 文件名一致，构造签名为 EmittedEventSink + TurnLifecycleKernel，解码器走 PureWireDecoder。
   expect(source).toMatch(new RegExp(`^export class ${adapterName} implements EngineAdapter \\{$`, 'mu'));
   expect(source).not.toMatch(/AdapterAdapter/u);
-  expect(source).toContain(`constructor(opts: ${base}Options, emit: EngineEventSink)`);
+  expect(source).toContain(`constructor(opts: ${base}Options, emit: EmittedEventSink)`);
+  expect(source).toContain('this.kernel = new TurnLifecycleKernel(');
+  expect(source).toContain(`export const decode${base}WireResult: PureWireDecoder<unknown>`);
 
   // 5) EngineAdapter 全部非可选成员都在（未实现处抛 TODO Error，但类型满足）。
   for (const method of REQUIRED_METHODS) {
@@ -124,16 +128,17 @@ function assertAdapterContract(source: string, outDir: string, base: string): vo
     );
   }
 
-  // 6) dispose 必须走跨平台树杀，不能直接对 child 调 kill。
+  // 6) dispose 必须停内核并走跨平台树杀，不能直接对 child 调 kill。
   const disposeStart = source.indexOf('async dispose(): Promise<void> {');
   expect(disposeStart, '缺少 dispose()').toBeGreaterThanOrEqual(0);
   const disposeBody = source.slice(disposeStart);
+  expect(disposeBody, 'dispose 未调用 kernel.dispose').toContain('this.kernel.dispose(');
   expect(disposeBody, 'dispose 未使用 killEngineTree').toMatch(/killEngineTree\(child\)/u);
   expect(disposeBody, 'dispose 未等待 awaitEngineTreeExit').toMatch(/awaitEngineTreeExit\(child\)/u);
   expect(source, '生成物出现 child 直杀（绕过树杀）').not.toMatch(/\.kill\s*\(/u);
 
-  // 7) 事件形状只认 { type: ... }；日志只走 logger。
-  expect(source, '生成物出现旧 kind: 事件形状').not.toMatch(/\bkind\s*:/u);
+  // 7) 禁止裸构造 { type: 'turn.ended' | 'session.status' } 绕过内核；日志只走 logger。
+  expect(source, '生成物出现裸 emit({ type: ... }) 旁路').not.toMatch(/\bemit\s*\(\s*\{\s*type\s*:/u);
   expect(source, '生成物出现 console 直接日志').not.toMatch(/\bconsole\s*\./u);
   expect(source).toMatch(/log\.info\(SCOPE,/u);
 }
@@ -244,25 +249,25 @@ describe('gen-engine-template', () => {
     expect(unknown.stderr).toContain('未知参数');
   });
 
-  it('契约断言可失败：EngineEvent 改回接缝导入必须红', () => {
+  it('契约断言可失败：接缝导入改错必须红', () => {
     const { outDir, source } = generateSample();
-    const adapterSpec = /^import type \{ EngineAdapter, EngineEventSink \} from "([^"]+)";$/mu.exec(source)![1]!;
+    const adapterSpec = /^import type \{ EngineAdapter \} from "([^"]+)";$/mu.exec(source)![1]!;
     const mutated = source.replace(
-      'import type { EngineEvent } from "@shared/types";',
-      `import type { EngineEvent } from "${adapterSpec}";`,
+      `import type { EngineAdapter } from "${adapterSpec}";`,
+      `import type { EngineAdapter } from "${adapterSpec}Wrong";`,
     );
     expect(mutated).not.toBe(source);
-    expect(() => assertAdapterContract(mutated, outDir, 'MyEngine')).toThrow(/EngineEvent/u);
+    expect(() => assertAdapterContract(mutated, outDir, 'MyEngine')).toThrow(/EngineAdapter/u);
   });
 
-  it('契约断言可失败：kind 事件形状改回必须红', () => {
+  it('契约断言可失败：裸 emit({ type }) 旁路改回必须红', () => {
     const { outDir, source } = generateSample();
     const mutated = source.replace(
       'export class MyEngineAdapter implements EngineAdapter {',
-      'const legacyInitEvent = { kind: "init" };\n\nexport class MyEngineAdapter implements EngineAdapter {',
+      'const legacyEmit = (emit: (e: unknown) => void) => emit({ type: "session.status" });\nvoid legacyEmit;\n\nexport class MyEngineAdapter implements EngineAdapter {',
     );
     expect(mutated).not.toBe(source);
-    expect(() => assertAdapterContract(mutated, outDir, 'MyEngine')).toThrow(/kind/u);
+    expect(() => assertAdapterContract(mutated, outDir, 'MyEngine')).toThrow(/旁路/u);
   });
 
   it('契约断言可失败：dispose 绕过树杀 / 日志绕过 logger 必须红', () => {

@@ -13,7 +13,13 @@ import type {
   ToolCallContent,
   ToolCallStatus,
 } from '@shared/types';
-import type { CanonicalFrame, CanonicalToolUpsertFrame } from '../ir';
+import {
+  decodeResult,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type PureWireDecoder,
+  type WireDecodeResult,
+} from '../ir';
 import type { SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import { asRecord, mapGoalInfo, mapKapNotice, stringifyOutputFull } from './kapCommon';
@@ -586,3 +592,19 @@ function normalizeWireToolStatus(raw: unknown): ToolCallStatus | undefined {
       return undefined;
   }
 }
+
+export interface KimiWireDecodeContext {
+  turnId?: number;
+  agentId?: string;
+}
+
+/** `PureWireDecoder` 契约入口：将单条或批量 KAP wire 载荷解码为 `{ intents, issues }`。 */
+export const decodeKimiWireResult: PureWireDecoder<unknown, KimiWireDecodeContext> = (
+  raw,
+  ctx = {},
+): WireDecodeResult => {
+  const intents = Array.isArray(raw)
+    ? raw.flatMap((entry) => decodeKimiWireEnvelope(entry, ctx))
+    : decodeKimiWireEnvelope(raw, ctx);
+  return decodeResult(intents);
+};

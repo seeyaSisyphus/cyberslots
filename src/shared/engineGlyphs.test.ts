@@ -12,7 +12,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { EngineId } from './types';
+import type { EngineId, EngineMap } from './types';
 import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_INK, ENGINE_GLYPH_OPTICAL_SCALES, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from './engineGlyphs';
 
 function fingerprint(input: string): string {
@@ -89,7 +89,7 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
     expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi', 'qoder']);
     // DSH 是视觉基准：scale 保持 1.0 原汁原味
     expect(ENGINE_GLYPH_OPTICAL_SCALES.dsh).toBe(1.0);
-    const viewBoxes: Record<EngineId, number> = {
+    const viewBoxes: EngineMap<number> = {
       codex: 24,
       kimi: 24,
       opencode: 24,

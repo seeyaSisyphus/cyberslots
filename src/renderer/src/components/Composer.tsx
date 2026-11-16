@@ -19,10 +19,11 @@ import {
   Trash2,
 } from 'lucide-react';
 
-import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type CodexCatalogModel, type GoalControlAction, type McpToolSupport, type OmpModelEntry, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type GoalControlAction, type McpToolSupport, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
 import { engineDefaultsToGoalSupported, engineGoalBlockedIsTerminal, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
+import { engineEffortControl, engineUsesOmpCatalog, engineUsesOpencodeCatalog, type EffortControlVariant } from '@shared/engines';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -39,7 +40,6 @@ import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
 import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
 import { needsPiCatalog } from '../store/piCatalogLoader';
-import { acpEffortModels, acpEffortSelectionSupported, resolveAcpEffortSelection } from './antigravityEffort';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { showToast } from '../store/toastStore';
@@ -60,7 +60,7 @@ import { resolveAddMenuCollapsedState, useComposerBarLayout } from './composerBa
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
-import { CLAUDE_EFFORTS, EFFORTS, OMP_BASE_EFFORTS, resolveEffectiveEffort } from '../effort';
+import { resolveEffectiveEffort, resolvePickedModelEfforts } from '../effort';
 import { modelDisplayLabel, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { activeFirstRoots } from '../workspaceContext';
 import { type ModelOption } from '@shared/modelCatalog';
@@ -1208,29 +1208,27 @@ export function ModelPicker({
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  // omp 分支覆盖模型清单、off/auto+thinking[] 档位与 ompCatalog 懒加载
-  //（ModelPicker / EffortPicker 共用）。
-  const isOmp = meta?.engine === 'omp';
-  const isDsh = meta?.engine === 'dsh';
-  const isOpencode = meta?.engine === 'opencode';
+  const usesOmpCatalog = engineUsesOmpCatalog(meta?.engine);
+  const usesDshCatalog = engineUsesDshCatalog(meta?.engine);
+  const usesOpencodeCatalog = engineUsesOpencodeCatalog(meta?.engine);
   const piCatalogEngine = needsPiCatalog(meta?.engine);
   useEffect(() => {
-    if (isOmp) void loadOmpCatalog();
-  }, [isOmp, loadOmpCatalog]);
+    if (usesOmpCatalog) void loadOmpCatalog();
+  }, [usesOmpCatalog, loadOmpCatalog]);
   useEffect(() => {
-    if (isDsh) void loadDshCatalog();
-  }, [isDsh, loadDshCatalog]);
+    if (usesDshCatalog) void loadDshCatalog();
+  }, [usesDshCatalog, loadDshCatalog]);
   useEffect(() => {
-    if (isOpencode) void loadOpencodeCatalog();
-  }, [isOpencode, loadOpencodeCatalog]);
+    if (usesOpencodeCatalog) void loadOpencodeCatalog();
+  }, [usesOpencodeCatalog, loadOpencodeCatalog]);
   // Pi 目录：活会话启动时会写主进程缓存；恢复的会话/未启动会话走一次性只读探针。
   useEffect(() => {
     if (piCatalogEngine) void loadPiCatalog();
   }, [piCatalogEngine, loadPiCatalog]);
   const ompLoading =
-    isOmp && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
+    usesOmpCatalog && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
   const ocLoading =
-    isOpencode && (!ocCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
+    usesOpencodeCatalog && (!ocCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
   // 思考深度（Effort）状态与数据源
   const override = useChatStore((s) => s.efforts[sessionId]);
   const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
@@ -1298,9 +1296,7 @@ export function ModelPicker({
     return null;
   }
 
-  const entryOf = (id: string): CodexCatalogModel | undefined => catalog.find((c) => c.slug === id);
-  const ompEntryOf = (id: string): OmpModelEntry | undefined => (isOmp ? ompCatalog?.models.find((c) => c.slug === id) : undefined);
-  const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (isOpencode ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
+  const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
     modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
   const activeId = current || available[0]!;
@@ -1356,71 +1352,22 @@ export function ModelPicker({
     }
     void setModel(id, sessionId);
 
-    // 档位值域与默认档由当前引擎的运行时声明与目录共同决定；未知时保留用户选择。
-    let newOptions: string[] = [];
-    let defaultEffort: string | undefined;
-    let domainKnown = false;
-
-    if (isOmp) {
-      const oEntry = ompEntryOf(id);
-      // 运行时值域带 model 归属：命中本次选择的新模型才可用（旧模型的档位对
-      // 新模型无效，不能拿来当默认档）。
-      const rtOptions = ompThinking?.model === id && ompThinking.available.length ? ompThinking.available : undefined;
-      if (rtOptions) {
-        newOptions = [...rtOptions];
-        defaultEffort = newOptions[newOptions.length - 1];
-        domainKnown = true;
-      } else if (oEntry) {
-        domainKnown = true;
-        if (oEntry.reasoning !== false) {
-          newOptions = oEntry.efforts?.length ? [...OMP_BASE_EFFORTS, ...oEntry.efforts] : OMP_BASE_EFFORTS;
-          defaultEffort = newOptions[newOptions.length - 1];
-        }
-      }
-    } else if (isOpencode) {
-      const ocEntry = ocEntryOf(id);
-      domainKnown = !!ocEntry;
-      newOptions = ocEntry?.efforts ?? [];
-      defaultEffort = ocEntry?.defaultEffort ?? newOptions[0];
-    } else if (meta?.engine === 'dsh') {
-      const dEntry = dshCatalog?.models.find((m) => m.slug === id);
-      domainKnown = !!dEntry;
-      newOptions = dEntry?.efforts ?? [];
-      defaultEffort = dEntry?.defaultEffort;
-    } else if (acpEffortSelectionSupported(meta?.engine)) {
-      const models = acpEffortModels(meta?.engine, { antigravity: antigravityModels, qoder: qoderModels });
-      ({ newOptions, defaultEffort, domainKnown } = resolveAcpEffortSelection(ompThinking, id, models));
-    } else if (meta?.engine === 'pi') {
-      // 运行时 `thinking.update`（带 model 归属）优先：它由引擎的
-      // get_available_thinking_levels 归一，与当前模型严格同源。
-      const rtOptions = ompThinking?.model === id && ompThinking.available.length ? ompThinking.available : undefined;
-      const entry = piModels.find((m) => m.slug === id);
-      if (rtOptions) {
-        newOptions = [...rtOptions];
-        defaultEffort = ompThinking?.current ?? rtOptions[rtOptions.length - 1];
-        domainKnown = true;
-      } else if (entry) {
-        domainKnown = true;
-        newOptions = [...entry.efforts];
-        defaultEffort = entry.defaultEffort;
-      }
-    } else if (meta?.engine === 'kimi') {
-      // 目录优先、config 别名表回落（与 resolveEffectiveEffort 同源）：目录里有、
-      // config 未声明的模型也有档位面；目录缺该 id（用户自建别名）时才回落。
-      const kEntry = uiModels?.catalog?.find((m) => m.model === id) ?? kimiModels.find((m) => m.alias === id);
-      domainKnown = !!kEntry;
-      newOptions = kEntry?.efforts ?? [];
-      defaultEffort = kEntry?.defaultEffort;
-    } else if (meta?.engine === 'claude') {
-      newOptions = [...CLAUDE_EFFORTS];
-      defaultEffort = 'max';
-      domainKnown = true;
-    } else {
-      const entry = entryOf(id);
-      newOptions = entry?.efforts ?? EFFORTS;
-      defaultEffort = entry?.defaultEffort ?? cfgDefault ?? 'medium';
-      domainKnown = true;
-    }
+    // 档位值域与默认档由当前引擎的 manifest 策略 + 运行时声明与目录共同决定；未知时保留用户选择。
+    const { newOptions, defaultEffort, domainKnown } = resolvePickedModelEfforts({
+      engine: meta?.engine,
+      modelId: id,
+      codexCatalog: catalog,
+      codexDefaultEffort: cfgDefault,
+      ompCatalog,
+      opencodeCatalog: ocCatalog,
+      dshCatalog,
+      piModels,
+      antigravityModels,
+      qoderModels,
+      kimiCatalog: uiModels?.catalog,
+      kimiModels,
+      ompThinking,
+    });
 
     const cur = useChatStore.getState().efforts[sessionId];
     if (!domainKnown) {
@@ -1468,9 +1415,6 @@ export function ModelPicker({
     buildModelChoices({
       engine: meta?.engine,
       available,
-      isOmp,
-      isOpencode,
-      isDsh,
       piCatalogEngine,
       codexCatalog: catalog,
       ompCatalog,
@@ -1646,25 +1590,18 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     if (align === 'left') s.left = r.left; else s.right = Math.max(8, window.innerWidth - r.right);
     return s;
   };
-  // omp 分支覆盖模型清单、off/auto+thinking[] 档位与 ompCatalog 懒加载
-  //（ModelPicker / EffortPicker 共用）。
-  const isOmp = meta?.engine === 'omp';
-  // omp 精细档来自模型目录 thinking[]，目录是懒加载的 → 此前只有设置页
-  // 赛马面板会触发拉取，普通会话里 ompCatalog 恒为 null，档位退化成
-  // off/auto 两档。挂载即拉（in-flight 去重 + 主进程缓存，代价低）。
+  const usesOmpCatalog = engineUsesOmpCatalog(meta?.engine);
+  // omp 精细档来自模型目录 thinking[]，目录是懒加载的 → 挂载即拉（in-flight 去重 + 主进程缓存，代价低）。
   useEffect(() => {
-    if (isOmp) void loadOmpCatalog();
-  }, [isOmp, loadOmpCatalog]);
-  const isKimi = meta?.engine === 'kimi';
-  const isClaude = meta?.engine === 'claude';
+    if (usesOmpCatalog) void loadOmpCatalog();
+  }, [usesOmpCatalog, loadOmpCatalog]);
+  const effortControl = engineEffortControl(meta?.engine);
   const needsDshCatalogForEffort = engineUsesDshCatalog(meta?.engine);
   // dsh：思考档值域 = session/modelCatalog 目录 reasoning.efforts；目录是懒加载的，
   // 启动预拉未完成的窗口期挂载即补拉（in-flight 去重 + 主进程按代次缓存）。
   useEffect(() => {
     if (needsDshCatalogForEffort) void loadDshCatalog();
   }, [needsDshCatalogForEffort, loadDshCatalog]);
-  // claude：思考档 = /effort 斜杠命令；未显选时展示 max 并显式下发。
-  // 注：isClaude 分支在下方实体解析后（需 activeModel/open 已就绪）统一处理。
   // 档位列表优先取 catalog 里当前模型声明的档位。
   // 引擎未运行时回退到持久化的 meta.modelId。
   const activeModel = models?.current || models?.available[0] || meta?.modelId;
@@ -1703,166 +1640,43 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     useChatStore.getState().setSessionEffort(sessionId, value);
   };
 
-  if (isKimi) {
-    if (!resolved) return null;
-    const { value: kEffort, options: kEfforts, index: kIdx } = resolved;
-    const kSelect = makeEffortSelect(kEfforts, kEffort);
+  const spec = EFFORT_CONTROL_SPEC[effortControl];
+  // omp 目录未就绪（懒拉取中）且运行时未推送「当前模型」的 thinking 值域 →
+  // BrandSpinner 占位，避免先展示 off/auto 假两档误导选择；运行时已推送时跳过等待。
+  const rtForActiveModel =
+    !!ompThinking?.available.length &&
+    (!ompThinking.model || !activeModel || ompThinking.model === activeModel);
+  if (spec.waitForOmpCatalog && !ompCatalog && !rtForActiveModel) {
     return (
-      <div className="relative">
-        <>
-          <button
-            ref={btnRef}
-            onClick={() => {
-              if (!open) void maybeRefreshEngineConfigs();
-              setOpen(!open);
-            }}
-            className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-          >
-            <span>{labelForEffort(kEffort)}</span>
-          </button>
-        </>
-        {menuOpen && (
-          <>
-            <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
-              <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{labelForEffort(kEffort)}</span>
-              </div>
-              <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} value={kEffort} />
-              {kEfforts.length > 1 && (
-                <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                  {kEfforts.map((e) => (
-                    <span key={e}>{labelForEffort(e)}</span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </>
-        )}
-      </div>
+      <span className="flex items-center px-2 py-1 text-ink-faint">
+        <BrandSpinner size={12} color="var(--accent)" />
+      </span>
     );
   }
-  // omp：值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型隐控件。
-  if (isOmp) {
-    // 目录未就绪（懒拉取中）且运行时未推送「当前模型」的 thinking 值域 →
-    // BrandSpinner 占位，避免先展示 off/auto 假两档误导选择；运行时已推送时跳过
-    // 等待。运行时值域按 model 归属判定 —— 切模型后引擎未回推时旧值域等同未就绪。
-    const rtForActiveModel =
-      !!ompThinking?.available.length &&
-      (!ompThinking.model || !activeModel || ompThinking.model === activeModel);
-    if (!ompCatalog && !rtForActiveModel) {
-      return (
-        <>
-          <span className="flex items-center px-2 py-1 text-ink-faint">
-            <BrandSpinner size={12} color="var(--accent)" />
-          </span>
-        </>
-      );
-    }
-    if (!resolved) return null;
-    const { value: ompEffort, options: ompEfforts, index: ompIdx } = resolved;
-    const ompSelect = makeEffortSelect(ompEfforts, ompEffort);
-    return (
-      <div className="relative">
-        <>
-          <button
-            ref={btnRef}
-            onClick={() => setOpen(!open)}
-            className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-          >
-            <span>{labelForEffort(ompEffort)}</span>
-          </button>
-        </>
-        {menuOpen && (
-          <>
-            <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
-              <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{labelForEffort(ompEffort)}</span>
-              </div>
-              <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} value={ompEffort} />
-              {ompEfforts.length > 1 && (
-                <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                  {ompEfforts.map((e) => (
-                    <span key={e}>{labelForEffort(e)}</span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </>
-        )}
-      </div>
-    );
-  }
-  // claude：思考档 = /effort 斜杠命令的档位（回合间热切）；未显选时展示默认
-  // max（sendPromptTo 以该档显式下发）。
-  if (isClaude) {
-    if (!resolved) return null;
-    const { value: cEffort, options: CLAUDE_EFFORTS, index: cIdx } = resolved;
-    const cSelect = makeEffortSelect(CLAUDE_EFFORTS, cEffort);
-    return (
-      <div className="relative">
-        <>
-          <button
-            ref={btnRef}
-            onClick={() => setOpen(!open)}
-            className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-          >
-            <span>{labelForEffort(cEffort)}</span>
-          </button>
-        </>
-        {menuOpen && (
-          <>
-            <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
-              <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{labelForEffort(cEffort)}</span>
-              </div>
-              <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} value={cEffort} />
-              {CLAUDE_EFFORTS.length > 1 && (
-                <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                  {CLAUDE_EFFORTS.map((e) => (
-                    <span key={e}>{labelForEffort(e)}</span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </>
-        )}
-      </div>
-    );
-  }
-  // codex / opencode 统一壳：opencode 无 reasoning variants 的模型不渲染
-  // 思考深度控件（resolved 为 undefined）。
   if (!resolved) return null;
   const { value: effort, options: efforts, index: idx, explicit } = resolved;
-  // opencode 目录无默认档字段且未显选时，展示「跟随默认」而非具体档 —
-  // 发送侧 explicit=false 不下发，避免把预览档强加给服务端。
-  const showFollowDefault = !explicit;
-
+  const showFollowDefault = spec.followDefaultLabel && !explicit;
+  const displayLabel = showFollowDefault ? t('effortFollowDefault') : labelForEffort(effort);
   const select = makeEffortSelect(efforts, effort);
 
   return (
     <div className="relative">
-      <>
-        <button
-          ref={btnRef}
-          onClick={() => {
-            // 同 ModelPicker：展开时后台刷新（TTL 节流；档位元数据同源于 catalog）。
-            if (!open) void maybeRefreshEngineConfigs();
-            setOpen(!open);
-          }}
-          className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-        >
-          <span>{showFollowDefault ? t('effortFollowDefault') : labelForEffort(effort)}</span>
-        </button>
-      </>
+      <button
+        ref={btnRef}
+        onClick={() => {
+          if (spec.refreshOnOpen && !open) void maybeRefreshEngineConfigs();
+          setOpen(!open);
+        }}
+        className={spec.buttonClass}
+      >
+        <span>{displayLabel}</span>
+      </button>
       {menuOpen && (
         <>
           <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-          <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+          <div style={popupStyle()} className={`${spec.popupClass} ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium text-ink">{showFollowDefault ? t('effortFollowDefault') : labelForEffort(effort)}</span>
+              <span className="text-ui font-medium text-ink">{displayLabel}</span>
             </div>
             <EffortSlider index={idx} count={efforts.length} onSelect={select} value={effort} />
             {efforts.length > 1 && (
@@ -1878,6 +1692,46 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     </div>
   );
 }
+
+const EFFORT_CONTROL_SPEC: Record<
+  EffortControlVariant,
+  {
+    refreshOnOpen: boolean;
+    waitForOmpCatalog: boolean;
+    followDefaultLabel: boolean;
+    buttonClass: string;
+    popupClass: string;
+  }
+> = {
+  'compact-refresh': {
+    refreshOnOpen: true,
+    waitForOmpCatalog: false,
+    followDefaultLabel: false,
+    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
+    popupClass: 'z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg',
+  },
+  'pill-spinner-gated': {
+    refreshOnOpen: false,
+    waitForOmpCatalog: true,
+    followDefaultLabel: false,
+    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
+    popupClass: 'z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl',
+  },
+  'pill-direct': {
+    refreshOnOpen: false,
+    waitForOmpCatalog: false,
+    followDefaultLabel: false,
+    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
+    popupClass: 'z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl',
+  },
+  'pill-follow-default': {
+    refreshOnOpen: true,
+    waitForOmpCatalog: false,
+    followDefaultLabel: true,
+    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
+    popupClass: 'z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl',
+  },
+};
 
 // ---------------------------------------------------------- context ring
 

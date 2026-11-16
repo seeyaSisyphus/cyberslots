@@ -7,18 +7,12 @@
  *  developer_instructions）与 SessionManager.buildAdapter。
  */
 
-import type { EngineDefaults, EngineId } from '@shared/types';
+import { ENGINE_IDS, ENGINE_MANIFESTS } from '@shared/engines';
+import type { EngineDefaults, EngineId, PartialEngineMap } from '@shared/types';
 
-/** 无真 system prompt 注入面的引擎：engineDefaults.systemPrompt 只能降级拼进
- *  contextSeed（首条用户消息，恢复会话不重复）。claude/omp/codex 有真注入面
- *  （--append-system-prompt / developer_instructions），不在本集合内 — 若误塞
- *  会与真注入双份重复。dsh 经 web API
- *  投递消息、无 system prompt 注入面，同走 contextSeed 降级。pi 亦不在列：
- *  1.4.0 的 RPC 进程吃 `--append-system-prompt`（见 `PiAdapter.buildArgs`），
- *  属真注入面，入集会双份重复。
- *  **omp 亦不入**（与 omp 同通道）：RPC 面同样吃 `--append-system-prompt`
- *  （见 `buildOmpArgs`），属真注入面 —— 入集会双份重复。 */
-export const CONTEXT_SEED_SYSTEM_PROMPT_ENGINES: ReadonlySet<EngineId> = new Set(['kimi', 'opencode', 'dsh', 'qoder']);
+export const CONTEXT_SEED_SYSTEM_PROMPT_ENGINES: ReadonlySet<EngineId> = new Set(
+  ENGINE_IDS.filter((id) => ENGINE_MANIFESTS[id].systemPromptInjection === 'context-seed'),
+);
 
 /** 合并引擎系统提示词与系统工具提示：用户提示词在前（权重最高），工具提示
  *  在后；任一段为空则只保留另一段；两段全空返回 undefined（不注入）。 */
@@ -33,7 +27,7 @@ export function mergeSystemPrompt(userPrompt: string | undefined, toolHint: stri
  *  一次性 seed（首条后即清、会失忆，BP-WSF-001）。
  *  claude/omp/codex 有真注入面，不在此拼（防双份重复）。 */
 export function buildInitialContextSeed(
-  engineDefaults: Partial<Record<EngineId, EngineDefaults>> | undefined,
+  engineDefaults: PartialEngineMap<EngineDefaults> | undefined,
   engine: EngineId,
 ): string | undefined {
   const sysPrompt = CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has(engine)

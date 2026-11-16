@@ -26,6 +26,8 @@ import type {
   EngineCliVersionsSnapshot,
   EngineConfigsSnapshot,
   EngineId,
+  EngineMap,
+  PartialEngineMap,
   EngineSwitchOptions,
   EngineSwitchPlan,
   GoalControlAction,
@@ -404,7 +406,7 @@ export interface ChatState {
   maybeRefreshEngineConfigs(): Promise<void>;
   /** 各引擎本机可用性（CLI 安装/配置存在）：null = 尚未探测（不置灰）。
    *  引擎选择入口据此把未安装项置灰展示（可见不可选）。 */
-  engineAvailability: Record<EngineId, boolean> | null;
+  engineAvailability: EngineMap<boolean> | null;
   /** 「外部打开」程序的本机可用性（VS Code / Cursor / Antigravity / Git Bash）：
    *  null = 尚未探测（菜单先全显）；探测后菜单隐藏未安装项。 */
   openerAvailability: OpenerAvailability | null;
@@ -655,15 +657,15 @@ export interface ChatState {
    *  `--config` overlay 下发，非 adapter 方法，见 `@shared/engineCapabilities` 负锚点），
    *  主进程没有下发回执可报 → 三张表对 omp 恒缺省（0 / 无 evidence / 无 degraded），
    *  设置页按「无待生效」正常呈现。禁止为它造一条无源的 apply 行。 */
-  subagentApply: Partial<Record<EngineId, number>>;
+  subagentApply: PartialEngineMap<number>;
   /** 引擎内置/角色配置**最近一次下发的证据档**：ack = 引擎真回执（claude 的
    *  initialize 成功回执）；assumed = 引擎未回执/被拒，只算「已投递」。
    *  面板据此区分「确认生效」与「按投递处理」，不再把投递当生效。 */
-  subagentApplyEvidence: Partial<Record<EngineId, 'ack' | 'assumed'>>;
+  subagentApplyEvidence: PartialEngineMap<'ack' | 'assumed'>;
   /** 共享 server 引擎的降级标记：external = kimi 复用用户自跑的 web 实例（写不进去）；
    *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 删不掉（仍绑旧模型）。
    *  有值时设置页改提示未应用，且不弹「已生效」；两端按成因给不同文案。 */
-  subagentApplyDegraded: Partial<Record<EngineId, 'external' | 'residual'>>;
+  subagentApplyDegraded: PartialEngineMap<'external' | 'residual'>;
   setSubagentApply(status: SubagentApplyStatus): void;
 
   /** targetSessionId 缺省 = activeSessionId；sidechat 等非激活会话的面板必须显式传入，

@@ -20,7 +20,7 @@
 
 import { Lock } from 'lucide-react';
 
-import type { EngineId } from '@shared/types';
+import type { EngineId, PartialEngineMap } from '@shared/types';
 import type { ModelOption } from '@shared/modelCatalog';
 import { withCurrent } from '@shared/modelCatalog';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
@@ -84,7 +84,7 @@ export interface RaceRoleRowsProps {
   effortOptions: (engine: EngineId, modelId: string) => readonly string[];
   engineOrder: readonly EngineId[];
   /** 引擎可用性（未安装置灰）。 */
-  availability?: Partial<Record<EngineId, boolean>> | null;
+  availability?: PartialEngineMap<boolean> | null;
   mode?: RaceRoleRowsMode;
   /**
    * Builder 的 DSH 模式是否还可改。agent preset 是**创建角色会话时的参数**

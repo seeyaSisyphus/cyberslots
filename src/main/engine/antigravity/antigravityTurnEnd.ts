@@ -10,7 +10,8 @@
  * 为什么不把 emit 一起搬：事件顺序（先 cancelPending → usage 广播 → error → turn.ended →
  * idle）是编排职责，留在适配器；这里只保证**载荷形状**正确且可单测。
  */
-import type { EngineEvent, UsageInfo } from '@shared/types';
+import type { UsageInfo } from '@shared/types';
+import type { CanonicalFrame } from '../ir';
 
 export interface AntigravityTurnEndInput {
   turnId: number;
@@ -29,16 +30,16 @@ export interface AntigravityTurnEndInput {
   resolvedModel?: string;
 }
 
-export interface AntigravityTurnEndEvents {
-  errorEvent?: Extract<EngineEvent, { type: 'error' }>;
-  turnEnded: Extract<EngineEvent, { type: 'turn.ended' }>;
+export interface AntigravityTurnEndFrames {
+  errorFrame?: Extract<CanonicalFrame, { kind: 'error' }>;
+  turnEndedFrame: Extract<CanonicalFrame, { kind: 'turn.ended' }>;
 }
 
-export function buildAntigravityTurnEnd(input: AntigravityTurnEndInput): AntigravityTurnEndEvents {
+export function buildAntigravityTurnEnd(input: AntigravityTurnEndInput): AntigravityTurnEndFrames {
   const { turnId, stopReason, error } = input;
-  const errorEvent: AntigravityTurnEndEvents['errorEvent'] = error
+  const errorFrame: AntigravityTurnEndFrames['errorFrame'] = error
     ? {
-        type: 'error',
+        kind: 'error',
         turnId,
         source: 'provider',
         message: error.message,
@@ -48,9 +49,9 @@ export function buildAntigravityTurnEnd(input: AntigravityTurnEndInput): Antigra
       }
     : undefined;
   return {
-    ...(errorEvent ? { errorEvent } : {}),
-    turnEnded: {
-      type: 'turn.ended',
+    ...(errorFrame ? { errorFrame } : {}),
+    turnEndedFrame: {
+      kind: 'turn.ended',
       turnId,
       stopReason,
       // 自起接续回合按引擎自起回合的统一口径收尾（background/task）。

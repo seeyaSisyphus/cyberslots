@@ -71,7 +71,9 @@ import type {
   EngineCliUpdateResult,
   EngineCliVersionInfo,
   EngineId,
+  PartialEngineMap,
 } from '@shared/types';
+import { ENGINE_IDS } from '@shared/engines';
 import { certifiedVersionList } from '@shared/engineCertification';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -91,8 +93,6 @@ import {
 } from './engineCliUpdatePolicy';
 import {
   explainNpmFailure,
-  parseOmpUpdateCheck,
-  parseQoderUpdateCheck,
   type SelfCheckResult,
 } from './engineCliUpdateParsers';
 import { spawnProbe, spawnProbeWithProgress, type SpawnProbeProgressResult, type SpawnProbeResult } from './spawnProbe';
@@ -110,253 +110,11 @@ import {
   type ReleaseAsset,
 } from './engineResumableDownload';
 import { resolveSystemNode } from './systemNode';
-import { resolveClaudeCli } from './claude/resolveClaude';
-import { resolveCodexCli } from './codex/resolveCodex';
-import { resolveKimiCli } from './kimi/resolveKimi';
-import { resolveOmpCli, lastOmpVersionError } from './ompShared/resolveOmp';
-import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
-import { QODER_NPM_PACKAGE, resolveQoderCli } from './qoder/resolveQoder';
-import { resolveAntigravityCli } from './antigravity/resolveAntigravity';
-import { resolveOpencodeCli } from './opencode/resolveOpencode';
-import { resolveDshCliForUpdate } from './dsh/resolveDsh';
 import type { EngineCliPlanReading } from './engineCliReadings';
+import { ENGINE_PLUGINS, enginePlugin, type EngineCliSpec, type ResolvedCliSpec as ResolvedSpec } from './plugins';
 
 // --------------------------------------------------------------- 引擎声明表
-
-/** 解析产物里我们关心的字段（各 `resolve*Cli` 的公共子集）。 */
-interface ResolvedSpec {
-  command: string;
-  args: string[];
-  /** codex 直启 vendor exe 时回写：npm 托管包根（…/@openai/codex）。 */
-  managedRoot?: string;
-  /** 解析器产出的安装形态（npm / native / path）。 */
-  installType?: CliInstallType;
-  /** PATH 形态的 shell 解析开关（原生 exe 不需要）。 */
-  shell?: boolean;
-}
-
-/**
- * 厂商自带更新器声明。
- *
- * 为什么由各引擎声明、而不是编排层按引擎名写 `if`：五个引擎的更新子命令与
- * 非交互参数各不相同（omp `update`、claude `update`、opencode `upgrade`、
- * codex `update`、kimi `upgrade --yes`），新增引擎只填这里。
- *
- * `checkArgs` 是**可选**的：目前 omp（`update --check`）与 qoder（`update --check`）
- * 提供「只查不装」。没有 check 的引擎不能拿 npm registry 的 latest 当原生频道
- * 的目标（原生分发与 npm 分发不一定同源），因此只能显示「由更新器判断」，由用户
- * 显式点击后让更新器自己决定。
- */
-interface SelfUpdater {
-  /** 执行更新的子命令参数（追加到解析出的 CLI 之后）。 */
-  updateArgs: string[];
-  /** 仅检查不安装的子命令参数。 */
-  checkArgs?: string[];
-  /** 解析 check 输出。 */
-  parseCheck?: (out: string) => SelfCheckResult | undefined;
-  /** 更新执行硬超时（GitHub releases 大包；默认 45 分钟）。 */
-  timeoutMs?: number;
-  /** 停滞超时（无输出且无可观测文件增长）。omp 可观测临时文件 → 2 分钟；
-   *  其余更新器下载期间完全静默 → 给 10 分钟，避免把慢下载误杀。 */
-  stallTimeoutMs?: number;
-  /** check 超时（网络查询；默认 15 秒）。 */
-  checkTimeoutMs?: number;
-  /** 更新器按 PATH 反查自身二进制时，把解析到的 exe 目录前置到 PATH
-   *  （omp 实测：`omp update` 用 PATH 找 omp，而不是 process.execPath）。 */
-  prependCommandDir?: boolean;
-  /** 明确表示「已是最新」的输出（仅用于没有 check 目标的引擎）。 */
-  upToDatePattern?: RegExp;
-  /** 明确表示「未自动安装、需手动处理」的输出（退出码 0 也可能出现）。 */
-  manualPattern?: RegExp;
-  /**
-   * 可续传直连下载的资产声明（原生单 exe 形态）。
-   *
-   * 只在「更新器自己把下载包在硬超时里、且不支持 Range」时启用：此时慢网下
-   * 更新器必然在固定分钟数被杀，重试又从零开始。本程序按官方 release 元数据
-   * 的 size/digest 接管下载，`Range` 续传、校验后替换同一路径。
-   *
-   * 不声明 = 该引擎没有这条兜底通道，一切照旧委托更新器。
-   */
-  resumable?: {
-    /** GitHub `owner/repo`（release 资产的唯一真源）。 */
-    repo: string;
-    /** 平台/架构 → release 资产名；返回 undefined = 该平台不提供直连资产。 */
-    assetName: (platform: NodeJS.Platform, arch: string) => string | undefined;
-    /** 版本号 → release tag（omp 是 `v18.12.6`）。 */
-    tagOf: (version: string) => string;
-    /** 更新器自身的下载硬超时（超过它必然中断；用于「值不值得先试更新器」判定）。 */
-    updaterTimeoutMs?: number;
-  };
-}
-
-interface EngineCliSpec {
-  /** 声明的 npm 包名。锚定失败（PATH shim 形态）时用于兜底定位，并用于取 latest。
-   *  原生安装引擎为 undefined —— 它一律不可自动升级。 */
-  npmPackage?: string;
-  /** npm registry 的 dist-tag（缺省 `latest`）。dsh 的 rc 发布在 `next`，而 `latest`
-   *  反而停在更旧的 rc —— 用 latest 会得到「已领先/无更新」的假结论。 */
-  distTag?: string;
-  /** npm 11.19+ 的 install 脚本放行清单（顶层包名自动包含）。dsh 的传递原生依赖
-   *  （node-pty / koffi / subprocess helper 等）必须列全，否则升级 bump 到它们时
-   *  安装脚本被拦，装出一个「包在但跑不起来」的壳。 */
-  allowScripts?: readonly string[];
-  /** 解析当前生效的 CLI 启动形态（**不 spawn**，纯路径判定）。 */
-  resolve: (settings: AppSettings) => ResolvedSpec;
-  /** 原生/PATH 形态的委托更新器（npm 全局形态仍走 npm，不用它）。 */
-  selfUpdater?: SelfUpdater;
-  /** 当前版本读不到时，取最近一次版本探测失败的展示原因。
-   *  用途：包确实装着、但 CLI 起不来（如 omp 18.14.0 要求 Bun >= 1.4.4），
-   *  版本表不能把它写成「未安装」；同时把根因透给用户。 */
-  versionError?: () => string | undefined;
-}
-
-const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
-  kimi: {
-    npmPackage: '@moonshot-ai/kimi-code',
-    resolve: () => resolveKimiCli([]),
-    // `-y/--yes` 跳过确认提示（无 TTY 时不能等 stdin）。
-    selfUpdater: {
-      updateArgs: ['upgrade', '--yes'],
-      upToDatePattern: /already up to date/i,
-      manualPattern: /to update manually|manually, run/i,
-    },
-  },
-  codex: {
-    npmPackage: '@openai/codex',
-    resolve: () => resolveCodexCli([]),
-    selfUpdater: {
-      updateArgs: ['update'],
-      upToDatePattern: /(?:already|is)\s+up to date/i,
-      manualPattern: /please upgrade manually|update manually/i,
-    },
-  },
-  opencode: {
-    // v2 起包名是 @opencode/cli（旧名 opencode-ai）。**不写死**：锚定路径反推出的
-    // 包名才是这台机器上真正装着的那一个（两个都装着时也各归各）。
-    npmPackage: '@opencode/cli',
-    resolve: () => resolveOpencodeCli([]),
-    selfUpdater: {
-      updateArgs: ['upgrade'],
-      upToDatePattern: /(?:already|is)\s+up to date/i,
-      manualPattern: /please upgrade manually|update manually/i,
-    },
-  },
-  'omp': {
-    npmPackage: '@oh-my-pi/pi-coding-agent',
-    // oh-my-pi 的解析器接受显式路径参数，但 settings 里**没有** ompCliPath 字段
-    // （只有 claude / dsh 有路径覆盖）—— 故这里不传，与 SessionManager 的
-    // spawn 路径逐字一致（`resolveOmpCli(args, this.opts.cliPath)`，opts 恒空）。
-    resolve: () => resolveOmpCli([]),
-    // omp 的 npm 包在启动前校验 Bun 运行时（18.14.0 起 engines.bun >= 1.4.4）。
-    // 包升级成功但 Bun 太旧时 `omp --version` 直接失败 —— 版本表必须展示根因，
-    // 不能把「装上了但起不来」写成「未安装」。
-    versionError: lastOmpVersionError,
-    // 唯一提供「只检查不安装」的引擎：目标与是否有新版都以更新器输出为准，
-    // **绝不用 npm registry 的 latest 当原生频道目标**（两条分发不一定同源）。
-    selfUpdater: {
-      updateArgs: ['update'],
-      checkArgs: ['update', '--check'],
-      parseCheck: parseOmpUpdateCheck,
-      // 原生 exe 走 GitHub releases（约 214MB），5 分钟 npm 超时不够。
-      // 刻意比 omp 自己的 15 分钟上限**早 10 秒**触发：本程序先杀进程，omp 来不及
-      // 执行它 catch 里的 unlink，临时分片得以保留 → 随后被可续传直连接管补完。
-      // 若让 omp 自己超时，它会删掉分片，续传就没了（18.2.8/18.8.7/18.12.6 实测）。
-      timeoutMs: 15 * 60_000 - 10_000,
-      // 显式「检查更新」最多 15s；设置页首屏非 force 只等 5s，超时降级为
-      // 「可委托更新」，不让一个引擎拖住整块版本列表。
-      checkTimeoutMs: 15_000,
-      // omp update 用 PATH 反查自身二进制（实测不是 process.execPath）；把解析到的
-      // exe 目录前置，确保升级的就是本程序实际 spawn 的那一份。
-      prependCommandDir: true,
-      upToDatePattern: /already\s+up to date/i,
-      manualPattern: /kept up to date by|managed by|update manually|manually/i,
-      // 更新器自己的下载硬超时（18.2.8 / 18.8.7 / 18.12.6 实测同一常量）：
-      // 214 MiB 包在慢网下必然 15:00 被杀，且不支持 Range 续传 → 本程序可接管。
-      resumable: {
-        repo: 'can1357/oh-my-pi',
-        assetName: (platform, arch) => {
-          if (platform === 'win32') return arch === 'arm64' ? 'omp-windows-arm64.exe' : 'omp-windows-x64.exe';
-          if (platform === 'darwin') return arch === 'arm64' ? 'omp-darwin-arm64' : 'omp-darwin-x64';
-          if (platform === 'linux') return arch === 'arm64' ? 'omp-linux-arm64' : 'omp-linux-x64';
-          return undefined;
-        },
-        tagOf: (version) => `v${version.replace(/^v/i, '')}`,
-        updaterTimeoutMs: 15 * 60_000,
-      },
-    },
-  },
-  pi: {
-    npmPackage: PI_NPM_PACKAGE,
-    // 1.4.0 的官方自更新入口是包管理器子命令 `pi update self`（`package-manager-cli.ts`
-    // 的 update 族；`self` 是 `pi` 的别名）。原生 bun 二进制形态由 Pi 自己按安装形态
-    // 路由；不可自更新时它打印明确提示（manualPattern 捕获）。
-    resolve: (settings) => resolvePiCli([], settings.piCliPath),
-    selfUpdater: {
-      updateArgs: ['update', 'self'],
-      upToDatePattern: /already\s+up to date|is\s+up to date/i,
-      manualPattern: /cannot self-update|update manually|please upgrade manually/i,
-    },
-  },
-  qoder: {
-    npmPackage: QODER_NPM_PACKAGE,
-    resolve: (settings) => resolveQoderCli([], settings.qoderCliPath),
-    // 官方安装脚本装原生二进制，自带 `qodercli update`（Auto-Upgrade 默认开启）。
-    // npm 兼容形态由本模块锚定 npm 全局根后执行 npm 安装。
-    //
-    // **原生形态唯一能给出结论的引擎**：`update --check` 只查不装（实测 1.1.86：
-    // `Already at the latest version (1.1.86).`，退出码 0）。不接这条，Qoder 行就
-    // 永远停在「可委托更新」—— 用户点了「检查并更新」只得到一次什么都没变的成功。
-    selfUpdater: {
-      updateArgs: ['update'],
-      checkArgs: ['update', '--check'],
-      parseCheck: parseQoderUpdateCheck,
-      upToDatePattern: /already at the latest version|(?:already|is)\s+up to date/i,
-      manualPattern: /update manually|please upgrade manually|auto-?upgrade is disabled/i,
-    },
-  },
-  antigravity: {
-    resolve: (settings) => resolveAntigravityCli([], settings.antigravityCliPath),
-    selfUpdater: {
-      updateArgs: ['update'],
-      // 已最新时的真机文案是 `You are already on the latest version.`（取自 1.5.4
-      // 二进制）；旧 pattern 只认 "up to date"，认不出 → 收尾只能沉默。
-      // 注意：这里**只**识别输出，不做版本查询（agy 的版本源另议）。
-      upToDatePattern: /already on the latest version|(?:already|is)\s+up to date|no updates available/i,
-      manualPattern: /update manually|please upgrade manually|download interrupted/i,
-    },
-  },
-  claude: {
-    npmPackage: '@anthropic-ai/claude-code',
-    resolve: (settings) => resolveClaudeCli([], settings.claudeCliPath),
-    // `claude update` 自己按安装形态路由（native / npm-global / package-manager），
-    // 没有 check-only 子命令 → 原生/PATH 形态显示「由更新器判断」。
-    selfUpdater: {
-      updateArgs: ['update'],
-      upToDatePattern: /(?:already|is)\s+up to date/i,
-      manualPattern: /please upgrade manually|update manually|updates are disabled/i,
-    },
-  },
-  // dsh：只对 **npm 全局形态**提供升级，且只走 `next` 通道。
-  //   · 源码树形态（settings.dshSourceDir 指向用户的 git checkout）仍**不代管**：
-  //     resolver 返回 node + bin.ts，编排层按「自定义 JS 入口（源码检出）」判
-  //     unmanaged —— 升全局包在源码树形态下是假动作，代管用户检出越过红线；
-  //   · rc 频道：npm `latest` 反而停在更旧的 rc，真正的发布在 `next`（distTag）；
-  //     安装目标钉到本次查到的 next 版本，`versionState` 已保证绝不降级；
-  //   · `allowScripts` 必须覆盖 dsh 的传递原生依赖（见字段注释）。
-  dsh: {
-    npmPackage: '@deepseek-ai/dsh',
-    distTag: 'next',
-    allowScripts: [
-      '@deepseek-ai/dsh-subprocess-local',
-      'koffi',
-      'node-pty',
-      '@google/genai',
-      'protobufjs',
-    ],
-    resolve: (settings) =>
-      resolveDshCliForUpdate({ cliPath: settings.dshCliPath, sourceDir: settings.dshSourceDir }),
-  },
-};
+// 各引擎 EngineCliSpec 已收口至 `src/main/engine/plugins/<id>.plugin.ts`（cliSpec 字段）。
 
 // ------------------------------------------------------------- 锚定（核心）
 
@@ -1109,7 +867,7 @@ async function computeSelfPlan(
 
 export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliPlanInternal> {
   const { engine, settings, currentVersion, installed, force } = input;
-  const spec = ENGINE_CLI_SPECS[engine];
+  const spec = enginePlugin(engine)?.cliSpec;
   // 探不到版本时带上最近一次失败的根因（目前由 omp 声明）。它不是「未安装」的
   // 证据，只是「读不出版本」的解释；state 稍后按锚定结果纠正。
   const currentError = !currentVersion ? spec?.versionError?.() : undefined;
@@ -1797,7 +1555,7 @@ async function buildDirectPlan(
   exec: EngineCliExec,
   opts: { force?: boolean; out?: { asset?: ReleaseAsset } } = {},
 ): Promise<DirectPlan | undefined> {
-  const resumable = ENGINE_CLI_SPECS[engine]?.selfUpdater?.resumable;
+  const resumable = enginePlugin(engine)?.cliSpec?.selfUpdater?.resumable;
   if (!resumable) return undefined;
   if (!isPlainNativeBinary(exec)) return undefined;
   // **目标版本必须已知**：没有 check 目标时不能用 GitHub latest 猜 —— 原生频道可能
@@ -2039,7 +1797,7 @@ interface NpmInstallRun {
  */
 function spawnNpmInstall(
   plan: NpmUpdatePlan,
-  target = npmInstallTarget(ENGINE_CLI_SPECS[plan.engine], plan.to),
+  target = npmInstallTarget(enginePlugin(plan.engine)?.cliSpec, plan.to),
 ): Promise<NpmInstallRun> {
   // `--allow-scripts=<pkg>` 必须是**单个** `=` 形式参数：写成 `--allow-scripts <pkg>`
   // 会把包名当成该 flag 的值吞掉，安装目标随之丢失。`--prefix` 锚定到解析出的
@@ -2052,7 +1810,7 @@ function spawnNpmInstall(
 
   // 频道与 allow-scripts 都按引擎 spec 取：dsh 的 rc 在 `next`（latest 反而是旧版），
   // 且其传递原生依赖必须一起放行。普通引擎保持 `@latest` / 仅顶层包。
-  const spec = ENGINE_CLI_SPECS[plan.engine];
+  const spec = enginePlugin(plan.engine)?.cliSpec;
   const args = [
     'install',
     '-g',
@@ -2620,7 +2378,7 @@ async function runEngineCliUpdateCore(
           // 更新器明确说「由包管理器托管 / 请手动升级」时**不得**接管替换：
           // 那是外部工具的地盘，硬换会造出第二个安装点。
           const updaterOut = `${res.stderr}\n${res.stdout}`;
-          const updaterSpec = ENGINE_CLI_SPECS[engine]?.selfUpdater;
+          const updaterSpec = enginePlugin(engine)?.cliSpec?.selfUpdater;
           // 「由包管理器托管 / 请手动升级」或「已是最新」都不该触发全量直连。
           const managed =
             updaterSpec?.manualPattern?.test(updaterOut) === true ||
@@ -2713,7 +2471,7 @@ async function runEngineCliUpdateCore(
               target: plan.to,
               prefix: plan.prefix,
               allowScripts: plan.package
-                ? npmAllowScripts(plan.package, ENGINE_CLI_SPECS[engine])
+                ? npmAllowScripts(plan.package, enginePlugin(engine)?.cliSpec)
                 : undefined,
             })
           : undefined;
@@ -2779,7 +2537,7 @@ async function runEngineCliUpdateCore(
     // 旧逻辑 `after` 为空时跳过版本校验，UI 报成功、引擎却再也起不来，版本表随后
     // 显示「未安装」）。必须如实失败，并把根因（stderr）透给用户。
     if (plan.from && !after) {
-      const detail = ENGINE_CLI_SPECS[engine]?.versionError?.();
+      const detail = enginePlugin(engine)?.cliSpec?.versionError?.();
       log.warn('engine.update', 'engine CLI unreadable after upgrade', {
         engine,
         method,
@@ -2811,7 +2569,7 @@ async function runEngineCliUpdateCore(
         })),
       };
     }
-    const updater = ENGINE_CLI_SPECS[engine]?.selfUpdater;
+    const updater = enginePlugin(engine)?.cliSpec?.selfUpdater;
     const updaterOutput = `${res.stdout}\n${res.stderr}`;
     // 没有 check 目标的引擎（claude/opencode/codex/kimi）：退出码 0 不代表真的升级了。
     // 已知「请手动更新」输出必须如实报失败；已知「已最新」输出按成功；其余保持
@@ -2995,10 +2753,10 @@ async function runEngineCliUpdateCore(
  *  **版本与安装态** —— 只传版本会让计划层退回「靠版本号猜安装态」的旧病。 */
 export async function computeAllEngineCliPlans(
   settings: AppSettings,
-  readings: Partial<Record<EngineId, EngineCliPlanReading>>,
+  readings: PartialEngineMap<EngineCliPlanReading>,
   force: boolean,
 ): Promise<EngineCliVersionInfo[]> {
-  const engines = Object.keys(ENGINE_CLI_SPECS) as EngineId[];
+  const engines = ENGINE_IDS.filter((id) => ENGINE_PLUGINS[id].cliSpec !== undefined);
   // 显式「检查更新」必须真的重探 npm 全局根：`npm prefix -g` 失败会被进程级缓存成
   // null，用户修好 npm 后不重探就会一直停在「无法读取 npm 全局根」；nvm/volta 切换
   // 后旧 prefix 也会把升级锚到别的根。整批只重探一次（首个引擎 spawn，其余复用缓存）。

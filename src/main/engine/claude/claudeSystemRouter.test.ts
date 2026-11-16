@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PlanEntry } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { ClaudeAgentInit } from './claudeAgentInit';
 import { ClaudeControlPlane } from './claudeControlPlane';
@@ -13,15 +13,21 @@ import { ClaudeWorkflows } from './claudeWorkflows';
 
 function setup() {
   const events: EngineEvent[] = [];
-  const emit = (e: EngineEvent) => events.push(e);
-  const toolCards = new ToolCardController({ emit, getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' });
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+  });
+  const ingest = (f: Parameters<typeof kernel.ingest>[0]) => kernel.ingest(f);
+  const toolCards = kernel.toolCards;
   let turnId = 1;
   let caps = new Set<string>();
   let resolvedModel = '';
   let overflowTokens = 0;
   const agentInit = new ClaudeAgentInit(
     {
-      emit,
+      ingest,
       toolCards,
       hasChild: () => false,
       send: () => true,
@@ -36,7 +42,6 @@ function setup() {
     {},
   );
   const workflows = new ClaudeWorkflows({
-    emit,
     toolCards,
     backgroundUsage: new TurnUsageAccumulator(),
     getCwd: () => '/tmp/proj',
@@ -49,7 +54,6 @@ function setup() {
     addBackgroundDurationMs: vi.fn(),
   });
   const subagents = new ClaudeSubagents({
-    emit,
     toolCards,
     getSessionId: () => 'sess-1',
     getTurnId: () => turnId,
@@ -65,7 +69,7 @@ function setup() {
     finishTurn: vi.fn(),
   });
   const controlPlane = new ClaudeControlPlane({
-    emit,
+    kernel,
     emitSteerConfirmed: vi.fn(),
     emitQuestionCard: vi.fn(),
     hasChild: () => false,
@@ -85,7 +89,7 @@ function setup() {
   });
   const goalRuntime = new ClaudeGoalRuntime(
     {
-      emit,
+      ingest,
       emitGoalUpdate: (goal) => events.push({ type: 'goal.update', goal }),
       emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
       hasChild: () => false,
@@ -103,7 +107,7 @@ function setup() {
     { mode: 'default', plan: false },
   );
   const messageRouter = new ClaudeMessageRouter({
-    emit,
+    ingest,
     toolCards,
     subagents,
     workflows,
@@ -115,7 +119,7 @@ function setup() {
     emitPlanUpdate: (tid: number, entries: PlanEntry[]) => events.push({ type: 'plan.update', turnId: tid, entries }),
   });
   const systemRouter = new ClaudeSystemRouter({
-    emit,
+    ingest,
     toolCards,
     agentInit,
     controlPlane,

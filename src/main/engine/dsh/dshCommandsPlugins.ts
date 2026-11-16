@@ -11,7 +11,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import {
   COMMANDS_EXECUTE_ENDPOINT,
   COMMANDS_LIST_ENDPOINT,
@@ -31,7 +31,7 @@ export interface DshCommandsPluginsHost {
   conn: () => DshConnection | undefined;
   isDisposed: () => boolean;
   getSessionId: () => string;
-  emit: EngineEventSink;
+  ingest: CanonicalFrameSink;
   onCommandsChanged: DshServerHost['onCommandsChanged'];
   onPluginsChanged: DshServerHost['onPluginsChanged'];
   runCompact: () => Promise<void>;
@@ -130,7 +130,7 @@ export class DshCommandsPlugins {
           log.warn('dsh', 'commands/list dropped malformed descriptors', { sessionId: sid, dropped: parsed.dropped });
         }
         this.commandRegistry = parsed.commands;
-        this.host.emit({ type: 'commands.update', commands: parsed.commands });
+        this.host.ingest({ kind: 'commands.update', commands: parsed.commands });
         log.info('dsh', 'command registry fetched', { sessionId: sid, commands: parsed.commands.length });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -190,8 +190,8 @@ export class DshCommandsPlugins {
       this.reportedBundleFailures = signature;
       if (!signature) return false;
       const names = parsed.failed.map((b) => b.name).join('、');
-      this.host.emit({
-        type: 'system.notice',
+      this.host.ingest({
+        kind: 'system.notice',
         turnId: -1,
         text: L(
           `插件加载失败：${names}。已在 dsh 配置里启用的插件未能生效，请检查该插件的说明或 dsh 的输出。`,
@@ -265,7 +265,7 @@ export class DshCommandsPlugins {
     }
     const receipt = (exec.text ?? '').trim();
     if (opts.receipt && receipt) {
-      this.host.emit({ type: 'system.notice', turnId: -1, text: receipt });
+      this.host.ingest({ kind: 'system.notice', turnId: -1, text: receipt });
     }
     return receipt;
   }
@@ -274,8 +274,8 @@ export class DshCommandsPlugins {
   private noticePluginsChanged(): void {
     if (this.host.isDisposed() || this.pluginsChangeNoticed) return;
     this.pluginsChangeNoticed = true;
-    this.host.emit({
-      type: 'system.notice',
+    this.host.ingest({
+      kind: 'system.notice',
       turnId: -1,
       text: L(
         '插件配置已变更：已打开的会话沿用原插件组合，新工具/新命令要新建会话才生效。',

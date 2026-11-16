@@ -1,0 +1,100 @@
+/**
+ * 引擎声明式元数据总注册表（双端 + 主进程共享唯一真源）。
+ */
+
+import type { EngineId } from '../types';
+import { ANTIGRAVITY_MANIFEST } from './antigravity.manifest';
+import { CLAUDE_MANIFEST } from './claude.manifest';
+import { CODEX_MANIFEST } from './codex.manifest';
+import { DSH_MANIFEST } from './dsh.manifest';
+import { KIMI_MANIFEST } from './kimi.manifest';
+import type {
+  EffortControlVariant,
+  EffortSelectionStrategy,
+  EngineManifest,
+  PlanReviewNoteStrategy,
+  SubagentModelCatalogKind,
+  SystemPromptInjectionKind,
+} from './manifest';
+import { OMP_MANIFEST } from './omp.manifest';
+import { OPENCODE_MANIFEST } from './opencode.manifest';
+import { PI_MANIFEST } from './pi.manifest';
+import { QODER_MANIFEST } from './qoder.manifest';
+
+export type {
+  EffortControlVariant,
+  EffortSelectionStrategy,
+  EngineManifest,
+  EngineModelCatalogSource,
+  PlanReviewNoteStrategy,
+  SlashEnginePolicy,
+  SubagentModelCatalogKind,
+  SubagentModelSyntaxKind,
+  SystemPromptInjectionKind,
+} from './manifest';
+
+export const ENGINE_MANIFESTS = {
+  kimi: KIMI_MANIFEST,
+  codex: CODEX_MANIFEST,
+  opencode: OPENCODE_MANIFEST,
+  omp: OMP_MANIFEST,
+  antigravity: ANTIGRAVITY_MANIFEST,
+  claude: CLAUDE_MANIFEST,
+  dsh: DSH_MANIFEST,
+  pi: PI_MANIFEST,
+  qoder: QODER_MANIFEST,
+} as const satisfies Record<EngineId, EngineManifest>;
+
+export const ENGINE_IDS: readonly EngineId[] = Object.keys(ENGINE_MANIFESTS) as EngineId[];
+
+export function mapEngineManifests<T>(pick: (m: EngineManifest) => T): Record<EngineId, T> {
+  const out = {} as Record<EngineId, T>;
+  for (const id of ENGINE_IDS) out[id] = pick(ENGINE_MANIFESTS[id]);
+  return out;
+}
+
+export function mapPartialEngineManifests<T>(pick: (m: EngineManifest) => T | undefined): Partial<Record<EngineId, T>> {
+  const out: Partial<Record<EngineId, T>> = {};
+  for (const id of ENGINE_IDS) {
+    const val = pick(ENGINE_MANIFESTS[id]);
+    if (val !== undefined) out[id] = val;
+  }
+  return out;
+}
+
+export function engineManifest(engine: EngineId | string | undefined): EngineManifest | undefined {
+  if (!engine || !Object.hasOwn(ENGINE_MANIFESTS, engine)) return undefined;
+  return ENGINE_MANIFESTS[engine as EngineId];
+}
+
+export function engineUsesOmpCatalog(engine: EngineId | string | undefined): boolean {
+  return engineManifest(engine)?.usesOmpCatalog === true;
+}
+
+export function engineUsesOpencodeCatalog(engine: EngineId | string | undefined): boolean {
+  return engineManifest(engine)?.usesOpencodeCatalog === true;
+}
+
+export function enginePlanReviewNoteStrategy(engine: EngineId | string | undefined): PlanReviewNoteStrategy {
+  return engineManifest(engine)?.planReviewNoteStrategy ?? 'none';
+}
+
+export function engineSystemPromptInjection(engine: EngineId | string | undefined): SystemPromptInjectionKind {
+  return engineManifest(engine)?.systemPromptInjection ?? 'append';
+}
+
+export function engineSubagentModelCatalog(engine: EngineId | string | undefined): SubagentModelCatalogKind | undefined {
+  return engineManifest(engine)?.subagentModelCatalog;
+}
+
+export function engineEffortStrategy(engine: EngineId | string | undefined): EffortSelectionStrategy | undefined {
+  return engineManifest(engine)?.effortStrategy;
+}
+
+export function engineEffortControl(engine: EngineId | string | undefined): EffortControlVariant {
+  return engineManifest(engine)?.effortControl ?? 'pill-follow-default';
+}
+
+export function engineAcpEffortCatalog(engine: EngineId | string | undefined): 'antigravity' | 'qoder' | undefined {
+  return engineManifest(engine)?.acpEffortCatalog;
+}

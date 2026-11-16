@@ -1,0 +1,188 @@
+/**
+ * MainEnginePlugin — 主进程引擎插件的统一接口契约（仅 type，零运行时依赖）。
+ */
+
+import type { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import type { EngineTier } from '@shared/engineTiers';
+import type {
+  AppSettings,
+  EngineId,
+  EngineSwitchPlan,
+  McpServerEntry,
+  ResolvedSubagentDef,
+  SessionMeta,
+  UnifiedMessage,
+  WorkflowAgentTranscript,
+} from '@shared/types';
+import type { CollectedBuiltinMcp } from '../builtinMcp';
+import type { CliInstallType } from '../cliInstallType';
+import type { NativeCodec } from '../codec/types';
+import type { DshCatalogService } from '../dsh/DshCatalog';
+import type { DshServerHost } from '../dsh/DshServerHost';
+import type { FacetedEngineAdapter } from '../EngineAdapter';
+import type { SelfCheckResult } from '../engineCliUpdateParsers';
+import type { EmittedEventSink } from '../ir';
+import type { KapServerHost } from '../kimi/KapServerHost';
+import type { MessageStartupFacts } from '../messageStore';
+import type { OpencodeEventHub } from '../opencode/OpencodeEventHub';
+import type { OpencodeServerHost } from '../opencode/OpencodeServerHost';
+import type { RuntimeWireRecorder } from '../runtimeWire/recorder';
+
+export interface EngineHostRefs {
+  kapHost: KapServerHost;
+  opencodeHost: OpencodeServerHost;
+  opencodeHub: OpencodeEventHub;
+  dshHost: DshServerHost;
+  dshCatalog: DshCatalogService;
+}
+
+export interface EngineAdapterBuildContext {
+  meta: SessionMeta;
+  settings: AppSettings;
+  userDataDir: string;
+  sink: EmittedEventSink;
+  hosts: EngineHostRefs;
+  resumeSessionId?: string;
+  effectiveResumeSessionId?: string;
+  quietResumeFallback?: boolean;
+  startupFacts?: MessageStartupFacts;
+  extraRoots: string[];
+  builtinMcp: CollectedBuiltinMcp;
+  mcpEntries: McpServerEntry[];
+  runtimeWire?: RuntimeWireRecorder;
+  subagentDefs: ResolvedSubagentDef[];
+}
+
+export interface ResolvedCliSpec {
+  command: string;
+  args: string[];
+  managedRoot?: string;
+  installType?: CliInstallType;
+  shell?: boolean;
+}
+
+export interface CliSelfUpdater {
+  updateArgs: string[];
+  checkArgs?: string[];
+  parseCheck?: (out: string) => SelfCheckResult | undefined;
+  timeoutMs?: number;
+  stallTimeoutMs?: number;
+  checkTimeoutMs?: number;
+  prependCommandDir?: boolean;
+  upToDatePattern?: RegExp;
+  manualPattern?: RegExp;
+  resumable?: {
+    repo: string;
+    assetName: (platform: NodeJS.Platform, arch: string) => string | undefined;
+    tagOf: (version: string) => string;
+    updaterTimeoutMs?: number;
+  };
+}
+
+export interface EngineCliSpec {
+  npmPackage?: string;
+  distTag?: string;
+  allowScripts?: readonly string[];
+  resolve: (settings: AppSettings) => ResolvedCliSpec;
+  selfUpdater?: CliSelfUpdater;
+  versionError?: () => string | undefined;
+}
+
+export type EffortView = { efforts: string[]; defaultEffort?: string };
+export type EffortProviderHosts = { opencode: OpencodeServerHost; dsh: DshCatalogService; antigravityCatalogKey?: string };
+export type EngineEffortProvider = (
+  modelId: string,
+  hosts: EffortProviderHosts,
+) => EffortView | undefined | Promise<EffortView | undefined>;
+
+export interface KimiTrustBridgeLike {
+  check(cwd: string): Promise<boolean | undefined>;
+  confirm(cwd: string): Promise<void>;
+}
+
+export interface TrustDriverDeps {
+  kimiBridge?: KimiTrustBridgeLike;
+}
+
+export interface EngineTrustDriver {
+  read: (deps: TrustDriverDeps, cwd: string) => Promise<boolean | undefined>;
+  write: (deps: TrustDriverDeps, cwd: string) => Promise<boolean>;
+}
+
+/** 从引擎原生会话存储提取出的最近一次压缩摘要。 */
+export interface NativeCompactionExtract {
+  /** 压缩摘要正文。 */
+  summary: string;
+  /** 原生会话里位于最后一次压缩之后的真实用户提问轮数。 */
+  postUserTurns: number;
+  /** true = 该引擎自身原生压缩条目；false = 跨引擎交接继承的 `<compaction_summary>` 块。 */
+  nativeCompacted: boolean;
+}
+
+export type NativeCompactionReader = (sid: string, cwd: string) => NativeCompactionExtract | undefined;
+
+export interface FileLevelForkResult {
+  parentOverflowing: boolean;
+  engineSessionId?: string;
+  forkPendingFromId?: string;
+  claudeForkKind: 'file' | 'lazy' | false;
+  ompForkFile: boolean;
+}
+
+export type FileForkHandler = (
+  meta: Pick<SessionMeta, 'cwd'>,
+  sid: string,
+  targetCwd: string,
+) => FileLevelForkResult | undefined;
+
+export interface EngineDescriptor<Id extends EngineId = EngineId> {
+  readonly id: Id;
+  readonly tier: EngineTier;
+  readonly capability: (typeof ENGINE_CAPABILITIES)[Id];
+  readonly certification: readonly string[] | undefined;
+  readonly supportsAgentPreset: boolean;
+  readonly hasNativeAccountRecovery: boolean;
+  readonly tagsUsageRepairedOnWrite: boolean;
+  readonly supportsModelNotFoundHeal: boolean;
+  readonly stripsImplausibleContextUsed: boolean;
+  readonly supportsHostSubagentTranscript: boolean;
+  readonly isResumeBlockedByCwd: (meta: SessionMeta, resumeId?: string) => boolean;
+  readonly isMissingResumeTarget?: (engineSessionId: string) => boolean;
+  readonly matchesLiveSessionRef?: (cwd: string, priorId: string, newId: string) => boolean;
+  readonly stripLegacyStaleCapabilities?: (meta: SessionMeta) => boolean;
+  readonly reconcileToolHistory?: (messages: UnifiedMessage[], sessionId?: string) => UnifiedMessage[];
+  readonly isSharedHostRunning?: (hosts: EngineHostRefs) => boolean;
+  readonly stopSharedHostForUpdate?: (hosts: EngineHostRefs) => Promise<void>;
+  readonly sharedSubagentRefreshKind?: 'opencode' | 'kimi';
+  readonly externalEngineRunning?: (hosts: EngineHostRefs) => boolean;
+  readonly stopSharedHostSync?: (hosts: EngineHostRefs) => void;
+  readonly restartSharedHostForSubagents?: (hosts: EngineHostRefs) => 'restarted' | 'external-adopted';
+  readonly subagentApplyDegradedReason?: (
+    settings: AppSettings,
+    hosts: EngineHostRefs,
+  ) => 'external' | 'residual' | undefined;
+  readonly attachConfigProviders?: (
+    hosts: EngineHostRefs,
+    getSettings: () => AppSettings,
+    notifyApplyChange: () => void,
+  ) => void;
+  readonly checkTargetModelIssue?: (
+    modelId: string,
+    hosts: Pick<EngineHostRefs, 'opencodeHost' | 'dshCatalog'>,
+  ) => Promise<EngineSwitchPlan['targetModelIssue']>;
+  readonly readHostSubagentTranscript?: (
+    dshHost: DshServerHost,
+    parentEngineId: string,
+    agentId: string,
+  ) => Promise<WorkflowAgentTranscript>;
+  readonly createAdapter: (ctx: EngineAdapterBuildContext) => Promise<FacetedEngineAdapter>;
+}
+
+export interface MainEnginePlugin<Id extends EngineId = EngineId> extends EngineDescriptor<Id> {
+  readonly nativeCodec?: NativeCodec;
+  readonly effortsFor?: EngineEffortProvider;
+  readonly cliSpec?: EngineCliSpec;
+  readonly trustDriver?: EngineTrustDriver;
+  readonly compactionReader?: NativeCompactionReader;
+  readonly fileForkHandler?: FileForkHandler;
+}

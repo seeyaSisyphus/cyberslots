@@ -16,9 +16,35 @@ export {
   CanonicalLifecycleKernel,
   type CanonicalLifecycleDisposeOptions,
   type CanonicalLifecycleKernelOptions,
+  type EmittedEventSink,
 } from './lifecycleKernel';
 export {
+  issueSeverityOf,
   reportProtocolIssue,
+  reportProtocolIssues,
+  setProtocolIssueObserver,
   type ProtocolIssue,
   type ProtocolIssueKind,
+  type ProtocolIssueSeverity,
 } from './protocolIssue';
+export {
+  decodeResult,
+  emptyDecodeResult,
+  mergeDecodeResults,
+  type CanonicalFrameSink,
+  type NormalizedIntent,
+  type PureWireDecoder,
+  type WireDecodeResult,
+} from './decoderContract';
+export {
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
+  type BeginPromptOptions,
+  type PromptTurnHandle,
+  type PromptTurnOutcome,
+  type ShadowDualRunOptions,
+  type ShadowMismatch,
+  type TurnKernelKey,
+  type TurnLifecycleKernelOptions,
+  type TurnLifecycleState,
+} from './turnLifecycleKernel';

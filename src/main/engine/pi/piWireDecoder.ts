@@ -15,7 +15,14 @@ import type {
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
-import type { CanonicalFrame, CanonicalToolUpsertFrame, ProtocolIssue } from '../ir';
+import {
+  mergeDecodeResults,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type ProtocolIssue,
+  type PureWireDecoder,
+  type WireDecodeResult,
+} from '../ir';
 import { piToolStartContent } from './piAdapterInputs';
 import {
   isPiExtensionUIRequest,
@@ -194,8 +201,7 @@ export function decodePiTurnEndFrame(input: {
   backgroundKind?: PiBackgroundKind;
   now: number;
 }): CanonicalFrame {
-  const { type: _type, ...rest } = buildPiTurnEnd(input);
-  return { kind: 'turn.ended', ...rest };
+  return buildPiTurnEnd(input);
 }
 
 export function decodePiStreamDeltaFrame(
@@ -515,3 +521,26 @@ export function decodePiUiCardToCanonical(
 export function decodePiExtensionUiMethodName(req: PiExtensionUIRequest): string {
   return req.method;
 }
+
+export interface PiWireDecodeContext {
+  turnId: number;
+  now?: number;
+  localize?: (zh: string, en: string) => string;
+}
+
+/** `PureWireDecoder` 契约入口：将单条或批量 Pi wire 记录解码为 `{ intents, issues }`。 */
+export const decodePiWireResult: PureWireDecoder<unknown, PiWireDecodeContext> = (
+  raw,
+  context,
+): WireDecodeResult => {
+  if (Array.isArray(raw)) {
+    return mergeDecodeResults(
+      ...raw.map((entry) => {
+        const { frames, issues } = decodePiWireRecordWithIssues(entry, context);
+        return { intents: frames, issues };
+      }),
+    );
+  }
+  const { frames, issues } = decodePiWireRecordWithIssues(raw, context);
+  return { intents: frames, issues };
+};

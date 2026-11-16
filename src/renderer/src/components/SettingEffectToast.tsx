@@ -9,6 +9,7 @@ import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
 import { modelSwitchIsHot } from '@shared/modelSwitchEffect';
+import { engineManifest } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
@@ -29,19 +30,7 @@ const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
   subagents: 'settingEffectItemSubagents',
 };
 
-const PERMISSION_EFFECT_KEYS: Record<EngineId, MsgKey> = {
-  codex: 'settingEffectPermCodex',
-  opencode: 'settingEffectPermOpencode',
-  claude: 'settingEffectPermClaude',
-  kimi: 'settingEffectPermKimi',
-  omp: 'settingEffectPermOmp',
-  antigravity: 'settingEffectPermAntigravity',
-  dsh: 'settingEffectPermDsh',
-  pi: 'settingEffectPermPi',
-  qoder: 'settingEffectPermQoder',
-};
-
-/** 设置项 + 引擎 → 生效方式说明的 i18n key（每引擎一套，见 i18n/domains/settings）。 */
+/** 设置项 + 引擎 → 生效方式说明的 i18n key（每引擎一套，从 @shared/engines 读取）。 */
 function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): MsgKey {
   if (item === 'subagents') return 'settingEffectSubagents';
   if (item === 'effort') return 'settingEffectEffort';
@@ -50,7 +39,7 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
     // 禁止在渲染层就地硬编码引擎名列表）；本处只做「文案键」映射。
     return modelSwitchIsHot(engine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn';
   }
-  return PERMISSION_EFFECT_KEYS[engine ?? 'codex'] ?? PERMISSION_EFFECT_KEYS.codex;
+  return (engineManifest(engine)?.permissionEffectKey ?? 'settingEffectPermCodex') as MsgKey;
 }
 
 export default function SettingEffectToast(): JSX.Element | null {

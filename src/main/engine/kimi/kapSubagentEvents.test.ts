@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { TurnLifecycleKernel } from '../ir';
 import { KAP_MAIN_AGENT_ID, KapSubagentEvents, type KapSubagentEventsHost } from './kapSubagentEvents';
 import type { TranscriptTask } from './kapTranscriptIngress';
 
@@ -11,21 +11,15 @@ function createSubagentHarness() {
   const audits: Array<{ kind: string; summary: unknown }> = [];
   let watchdogFeeds = 0;
 
-  const toolCards = new ToolCardController({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'kap-subagent-test',
+    engine: 'kimi',
     emit: (e) => events.push(e),
-    getCwd: () => '/repo',
-    cleanTitle: 'always',
+    toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'always' },
   });
 
   const host: KapSubagentEventsHost = {
-    emitBackgroundStatus: (s) => events.push({ type: 'background.status', ...s }),
-    emitBackgroundTaskUpsert: (task) => events.push({ type: 'background.task.upsert', task }),
-    emitBackgroundTaskSettled: (taskId, status) =>
-      events.push({ type: 'background.task.settled', taskId, status }),
-    emitBackgroundTaskReset: () => events.push({ type: 'background.task.reset' }),
-    emitTowerMembers: (running, total) => events.push({ type: 'tower.members', running, total }),
-    emitPlanUpdate: (turnId, entries) => events.push({ type: 'plan.update', turnId, entries }),
-    emitCardPatch: (card) => events.push(card),
+    ingest: (frame) => kernel.ingest(frame),
     displayView: (d) => ({ title: String(d?.kind ?? 'tool'), toolKind: 'other' }),
     getCwd: () => '/repo',
     getSessionId: () => 'sess-1',
@@ -45,7 +39,7 @@ function createSubagentHarness() {
     addStepUsage: () => undefined,
   };
 
-  const sub = new KapSubagentEvents(host, toolCards);
+  const sub = new KapSubagentEvents(host);
   return {
     sub,
     events,

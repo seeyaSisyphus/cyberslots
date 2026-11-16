@@ -25,7 +25,7 @@ import {
   ENGINE_CAPABILITIES,
   type CapabilityFace,
 } from '../src/shared/engineCapabilities';
-import type { EngineId } from '../src/shared/types';
+import type { EngineId, PartialEngineMap } from '../src/shared/types';
 import { listScenarios } from './snapshot/replay';
 
 const PARITY_ENGINES: readonly EngineId[] = [
@@ -121,7 +121,7 @@ const ANCHOR_FACE_ASSERTION_GUARDS: Record<CapabilityFace, RegExp> = {
  * 允许暂缺录制场景覆蓋的 `(engine, face)`（必须同时有 verified native anchor，
  * 且一旦录制快照中出现该事件族就会立刻报「豁免已过期」，防止陈旧豁免残留）。
  */
-const SNAPSHOT_UNRECORDED_NATIVE_CELLS: Partial<Record<EngineId, Readonly<Partial<Record<CapabilityFace, string>>>>> = {
+const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record<CapabilityFace, string>>>> = {
   kimi: {
     planStream: 'KAP wire corpus lacks plan tool write_plan frame; covered by executable anchor',
     turnEnvelope: 'KAP wire corpus has no spontaneous background turn; covered by executable anchor',

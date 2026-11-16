@@ -3,13 +3,12 @@
  * 以及 background.task.* 计数与明细台账管理。
  */
 
-import type { EngineEvent, ToolCallStatus } from '@shared/types';
+import type { ToolCallStatus } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { BackgroundLedger, type BackgroundStatusSnapshot } from '../backgroundLedger';
-import { CanonicalLifecycleKernel } from '../ir';
+import { BackgroundLedger } from '../backgroundLedger';
+import type { CanonicalFrameSink } from '../ir';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
-import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   decodeKapSubagentCancelFrame,
   decodeKapSubagentModelFrame,
@@ -62,13 +61,7 @@ export interface SubagentView {
 }
 
 export interface KapSubagentEventsHost {
-  emitBackgroundStatus(status: BackgroundStatusSnapshot): void;
-  emitBackgroundTaskUpsert(task: NonNullable<ReturnType<typeof buildKapBackgroundTaskDetail>>): void;
-  emitBackgroundTaskSettled(taskId: string, status: ReturnType<typeof kapBackgroundTaskTerminalStatus>): void;
-  emitBackgroundTaskReset(): void;
-  emitTowerMembers(running: number, total: number): void;
-  emitPlanUpdate(turnId: number, entries: NonNullable<ReturnType<typeof mapTodoEntries>>): void;
-  emitCardPatch(card: EngineEvent): void;
+  ingest: CanonicalFrameSink;
   displayView(display: Json | undefined): KapToolView;
   getCwd(): string;
   getSessionId(): string;
@@ -104,22 +97,10 @@ export class KapSubagentEvents {
 
   private readonly subagentHistory: KapSubagentHistory;
 
-  private readonly kernel: CanonicalLifecycleKernel;
-
-  constructor(
-    private readonly host: KapSubagentEventsHost,
-    private readonly toolCards: ToolCardController,
-    kernel?: CanonicalLifecycleKernel,
-  ) {
-    this.kernel =
-      kernel ??
-      new CanonicalLifecycleKernel({
-        emit: (e) => this.host.emitCardPatch(e),
-        toolCards: this.toolCards,
-      });
+  constructor(private readonly host: KapSubagentEventsHost) {
     this.bg = new BackgroundLedger(
       {
-        emit: (s) => this.host.emitBackgroundStatus(s),
+        emit: (s) => this.host.ingest({ kind: 'background.status', ...s }),
         log: (message, fields) =>
           log.warn('engine.kimi', message, { sessionId: this.host.getSessionId(), ...fields }),
       },
@@ -128,7 +109,7 @@ export class KapSubagentEvents {
     this.towerBackground = new TowerBackground({
       bg: this.bg,
       members: this.towerMembers,
-      emitMembers: (running, total) => this.host.emitTowerMembers(running, total),
+      emitMembers: (running, total) => this.host.ingest({ kind: 'tower.members', running, total }),
       cancel: (agentId) => this.onSubagentLifecycle('subagent.cancelled', { subagentId: agentId }),
     });
     this.subagentHistory = new KapSubagentHistory({
@@ -315,7 +296,7 @@ export class KapSubagentEvents {
         adopt,
         childAgentId: id,
       });
-      if (spawnFrame) this.kernel.ingest(spawnFrame);
+      if (spawnFrame) this.host.ingest(spawnFrame);
       return;
     }
     const view = this.subagents.get(id);
@@ -331,7 +312,7 @@ export class KapSubagentEvents {
         model,
         agentType: view.agentType,
       });
-      if (modelFrame) this.kernel.ingest(modelFrame);
+      if (modelFrame) this.host.ingest(modelFrame);
       return;
     }
     if (type === 'subagent.suspended') {
@@ -360,7 +341,7 @@ export class KapSubagentEvents {
       status: terminal,
       summaryText,
     });
-    if (terminalFrame) this.kernel.ingest(terminalFrame);
+    if (terminalFrame) this.host.ingest(terminalFrame);
   }
 
   onSubagentStream(type: string, p: Json, view: SubagentView): void {
@@ -380,7 +361,11 @@ export class KapSubagentEvents {
       if (String(p.name ?? '') === 'TodoList') {
         const todos = (p.args as Json | undefined)?.todos;
         if (Array.isArray(todos)) {
-          this.host.emitPlanUpdate(this.host.getCurrentTurn(), mapTodoEntries(todos) ?? []);
+          this.host.ingest({
+            kind: 'plan.update',
+            turnId: this.host.getCurrentTurn(),
+            entries: mapTodoEntries(todos) ?? [],
+          });
         }
         return;
       }
@@ -417,7 +402,7 @@ export class KapSubagentEvents {
       toolCallId,
       progress: frame,
     });
-    if (progressFrame) this.kernel.ingest(progressFrame);
+    if (progressFrame) this.host.ingest(progressFrame);
   }
 
   cancelOpenSubagentCards(): void {
@@ -430,7 +415,7 @@ export class KapSubagentEvents {
         toolCallId: view.toolCallId,
         cancelText: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
       });
-      if (cancelFrame) this.kernel.ingest(cancelFrame);
+      if (cancelFrame) this.host.ingest(cancelFrame);
     }
   }
 
@@ -473,7 +458,7 @@ export class KapSubagentEvents {
     const task = buildKapBackgroundTaskDetail(info);
     if (!task || this.bgTaskDetailIds.has(task.id)) return;
     this.bgTaskDetailIds.add(task.id);
-    this.host.emitBackgroundTaskUpsert(task);
+    this.host.ingest({ kind: 'background.task.upsert', task });
   }
 
   private settleBackgroundTaskDetail(info: Json): void {
@@ -481,7 +466,11 @@ export class KapSubagentEvents {
     if (!taskId) return;
     const id = kapBackgroundTaskDetailId(taskId);
     if (!this.bgTaskDetailIds.delete(id)) return;
-    this.host.emitBackgroundTaskSettled(id, kapBackgroundTaskTerminalStatus(info.status));
+    this.host.ingest({
+      kind: 'background.task.settled',
+      taskId: id,
+      status: kapBackgroundTaskTerminalStatus(info.status),
+    });
   }
 
   private settleKapTask(taskId: string, title?: string): void {
@@ -499,7 +488,7 @@ export class KapSubagentEvents {
   resetBackgroundTaskDetails(): void {
     if (this.bgTaskDetailIds.size === 0) return;
     this.bgTaskDetailIds.clear();
-    this.host.emitBackgroundTaskReset();
+    this.host.ingest({ kind: 'background.task.reset' });
   }
 
   drainLedgerForGeneration(): void {

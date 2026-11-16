@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel } from '../ir';
+import { CanonicalLifecycleKernel, TurnLifecycleKernel } from '../ir';
 import { TurnWatchdog } from '../turnWatchdog';
 import { AcpSessionCore } from './acpSessionCore';
 import {
@@ -15,13 +15,15 @@ describe('AcpTurnDriver + TranscriptSyncPlugin / BackgroundCommandPlugin', () =>
     const calls: string[] = [];
     let clock = 1_000;
 
-    const core = new AcpSessionCore({
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'acp-driver-test',
+      engine: 'antigravity',
       emit: (e) => events.push(e),
-      getCwd: () => '/repo',
+      toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'execute-only', settledGuard: true },
     });
-    const kernel = new CanonicalLifecycleKernel({
-      emit: (e) => events.push(e),
-      toolCards: core.toolCards,
+    const core = new AcpSessionCore({
+      toolCards: kernel.toolCards,
+      getCwd: () => '/repo',
     });
     const watchdog = new TurnWatchdog(
       () => 5,

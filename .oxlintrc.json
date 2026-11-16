@@ -21,8 +21,6 @@
     "mobile/dist-prof/**",
     "resources/relay-server/mobile/**",
     "node_modules/**",
-    "scripts/_wfcard-height-probe.bundle.js",
-    "scripts/phase-x-removal.cjs",
-    "scripts/phase-x-summary.cjs"
+    "scripts/_wfcard-height-probe.bundle.js"
   ]
 }

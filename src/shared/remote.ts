@@ -36,6 +36,7 @@ import type {
   DeviceMonitorSettings,
   ComputerActionPreview,
   EngineId,
+  PartialEngineMap,
   GoalInfo,
   NotificationKind,
   OmpAccountQuota,
@@ -93,39 +94,34 @@ export interface RemoteVisibilityRow {
 }
 
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
-export type RemoteEngineSettingsCatalog = Partial<
-  Record<
-    EngineId,
-    {
-      models: RemoteEngineModelOption[];
-      /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
-       *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
-      defaultEfforts?: string[];
-      /** 别名槽位 → 展示名（claude：ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME 或实际模型 id）。
-       *  用途：内置代理文案「固定 opus 槽位 → {actual}」两端同口径显示真实模型名，
-       *  与桌面 claudeModelLabels 同源同值（同一个 readClaudeAliasModelMap）。 */
-      modelLabels?: Record<string, string>;
-      /** agent preset 清单（仅 dsh 有；与模型目录各自降级）。
-       *  手机端设置页的「默认模式」与新建页的模式选择据此渲染。
-       *  `isDefault` = 引擎侧 roster 默认（本程序未配时实际生效的那个）。
-       *  `label`/`description` 只有**用户自建** preset 才有（dsh 内置四档在 roster
-       *  里不带这两项）—— 展示名走 `@shared/dshPresets` 按 id 解析，两端同源。 */
-      presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
-      /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
-      presetsDegraded?: string;
-      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
-       *
-       *  为什么必须另开一份而**不能**直接读 `models`：`models` 是给选择器用的，
-       *  已经滤掉黑名单 —— 手机端若拿它渲染「隐藏模型管理」，刚隐藏的模型当场从
-       *  列表里消失，用户再也点不回来（无法取消隐藏）。故管理面走这份全量行，
-       *  选择面继续走 `models`（六处既有消费点零改动）。
-       *
-       *  缺省（不下发该键）= 该引擎无展示管理面，或桌面版本较旧 —— 手机端据此
-       *  隐藏入口而不是显示一个空列表。 */
-      visibility?: { rows: RemoteVisibilityRow[] };
-    }
-  >
->;
+export type RemoteEngineSettingsCatalog = PartialEngineMap<{
+  models: RemoteEngineModelOption[];
+  /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
+   *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
+  defaultEfforts?: string[];
+  /** 别名槽位 → 展示名（claude：ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME 或实际模型 id）。
+   *  用途：内置代理文案「固定 opus 槽位 → {actual}」两端同口径显示真实模型名，
+   *  与桌面 claudeModelLabels 同源同值（同一个 readClaudeAliasModelMap）。 */
+  modelLabels?: Record<string, string>;
+  /** agent preset 清单（仅 dsh 有；与模型目录各自降级）。
+   *  手机端设置页的「默认模式」与新建页的模式选择据此渲染。
+   *  `isDefault` = 引擎侧 roster 默认（本程序未配时实际生效的那个）。
+   *  `label`/`description` 只有**用户自建** preset 才有（dsh 内置四档在 roster
+   *  里不带这两项）—— 展示名走 `@shared/dshPresets` 按 id 解析，两端同源。 */
+  presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
+  /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
+  presetsDegraded?: string;
+  /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
+   *
+   *  为什么必须另开一份而**不能**直接读 `models`：`models` 是给选择器用的，
+   *  已经滤掉黑名单 —— 手机端若拿它渲染「隐藏模型管理」，刚隐藏的模型当场从
+   *  列表里消失，用户再也点不回来（无法取消隐藏）。故管理面走这份全量行，
+   *  选择面继续走 `models`（六处既有消费点零改动）。
+   *
+   *  缺省（不下发该键）= 该引擎无展示管理面，或桌面版本较旧 —— 手机端据此
+   *  隐藏入口而不是显示一个空列表。 */
+  visibility?: { rows: RemoteVisibilityRow[] };
+}>;
 
 export { type PairedDevicePublic, type RemoteDeviceRecord } from './types';
 export type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaTierInfo };
@@ -1628,11 +1624,11 @@ export interface PublicSettings {
     /** 每引擎新会话默认（模型/思考深度/系统提示词/agent preset） 设置页引擎分类用。
      *  注意：这是**内联类型**（非引用 EngineDefaults）—— 加字段时两处都要改，
      *  否则手机端设置通道在类型层就被拒绝（见 engineDefaults.ts 的合并口径）。 */
-    engineDefaults: Partial<Record<EngineId, { modelId?: string; effort?: string; systemPrompt?: string; agentPreset?: string }>>;
+    engineDefaults: PartialEngineMap<{ modelId?: string; effort?: string; systemPrompt?: string; agentPreset?: string }>;
     /** 子代理角色表（每引擎；引擎级作用域设置，手机端设置页引擎分类用）。
      *  与桌面 settings.subagentRoles 同源同形 —— 含 prompt/description 等全部字段，
      *  手机端只呈现「模型覆盖」部分，其余字段原样回传不丢。 */
-    subagentRoles: Partial<Record<EngineId, SubagentRole[]>>;
+    subagentRoles: PartialEngineMap<SubagentRole[]>;
     kimiSubagentModel?: { model: string; force: boolean };
     /** 引擎内置代理的引擎侧开关集（键形如 `claude:Explore`）：手机端设置页据此渲染
      *  勾选态并原样回传；空/缺省 = 不注入任何变量（与桌面 settings 同源同形）。 */

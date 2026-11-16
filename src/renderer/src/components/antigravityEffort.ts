@@ -1,24 +1,20 @@
 import type { AntigravityCatalogModelView } from '@shared/antigravity';
+import { engineAcpEffortCatalog } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 
 type AcpEffortEngine = 'antigravity' | 'qoder';
 type AcpEffortModel = Pick<AntigravityCatalogModelView, 'slug' | 'efforts' | 'defaultEffort'>;
-const ACP_EFFORT_ENGINES: Partial<Record<EngineId, true>> = { antigravity: true, qoder: true };
 
 export function acpEffortSelectionSupported(engine: EngineId | undefined): engine is AcpEffortEngine {
-  return engine !== undefined && ACP_EFFORT_ENGINES[engine] === true;
+  return engineAcpEffortCatalog(engine) !== undefined;
 }
 
 export function acpEffortModels(
   engine: EngineId | undefined,
   catalogs: Record<AcpEffortEngine, readonly AcpEffortModel[]>,
 ): readonly AcpEffortModel[] {
-  if (!acpEffortSelectionSupported(engine)) return [];
-  const models: Record<AcpEffortEngine, readonly AcpEffortModel[]> = {
-    antigravity: catalogs.antigravity,
-    qoder: catalogs.qoder,
-  };
-  return models[engine];
+  const key = engineAcpEffortCatalog(engine);
+  return key ? catalogs[key] : [];
 }
 
 export interface AcpEffortSelection {

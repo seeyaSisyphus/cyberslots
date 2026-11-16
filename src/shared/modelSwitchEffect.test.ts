@@ -14,7 +14,7 @@ import { ENGINE_LABELS, type EngineId } from './types';
 const ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
 
 describe('modelSwitchEffect · 逐引擎生效方式', () => {
-  it('★ 表覆盖全部引擎（新引擎漏填 = 这里红；编译期由 Record<EngineId,…> 兜底）', () => {
+  it('★ 表覆盖全部引擎（新引擎漏填 = 这里红；编译期由 EngineManifest 兜底）', () => {
     expect(Object.keys(MODEL_SWITCH_EFFECT).sort()).toEqual([...ENGINES].sort());
   });
 

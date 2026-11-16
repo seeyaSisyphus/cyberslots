@@ -1,0 +1,92 @@
+import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
+import { ENGINE_TIER } from '@shared/engineTiers';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { claudeTrusted, claudeTrustWrite } from '../../trust/trustDrivers';
+import { resolveClaudeCli } from '../claude/resolveClaude';
+import { claudeNativeCodec } from '../codec/claudeCodec';
+import { findClaudeTranscript, forkClaudeTranscript, readClaudeCompaction } from '../compactionReaders';
+import { mergeSystemPrompt } from '../systemPromptSeed';
+import { defaultCwdResumeBlocked } from './subagentHelpers';
+import type { MainEnginePlugin } from './types';
+
+export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
+  id: 'claude',
+  tier: ENGINE_TIER.claude,
+  capability: ENGINE_CAPABILITIES.claude,
+  certification: ENGINE_CERTIFIED_VERSIONS.claude,
+  supportsAgentPreset: false,
+  hasNativeAccountRecovery: false,
+  tagsUsageRepairedOnWrite: true,
+  supportsModelNotFoundHeal: false,
+  stripsImplausibleContextUsed: false,
+  supportsHostSubagentTranscript: false,
+  isResumeBlockedByCwd: defaultCwdResumeBlocked,
+  isMissingResumeTarget: (engineSessionId) => !findClaudeTranscript(engineSessionId),
+  nativeCodec: claudeNativeCodec,
+  cliSpec: {
+    npmPackage: '@anthropic-ai/claude-code',
+    resolve: (settings) => resolveClaudeCli([], settings.claudeCliPath),
+    selfUpdater: {
+      updateArgs: ['update'],
+      upToDatePattern: /(?:already|is)\s+up to date/i,
+      manualPattern: /please upgrade manually|update manually|updates are disabled/i,
+    },
+  },
+  trustDriver: {
+    read: (_d, cwd) => claudeTrusted(cwd),
+    write: async (_d, cwd) => {
+      await claudeTrustWrite(cwd);
+      return true;
+    },
+  },
+  compactionReader: (sid, cwd) => readClaudeCompaction(sid, cwd),
+  fileForkHandler: (meta, sid, targetCwd) => {
+    const copied = forkClaudeTranscript(sid, targetCwd !== meta.cwd ? targetCwd : undefined);
+    return copied
+      ? { parentOverflowing: false, engineSessionId: copied, claudeForkKind: 'file', ompForkFile: false }
+      : { parentOverflowing: false, forkPendingFromId: sid, claudeForkKind: 'lazy', ompForkFile: false };
+  },
+  createAdapter: async (ctx) => {
+    const { meta, settings, userDataDir, sink, resumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire, subagentDefs } = ctx;
+    const [{ spawn }, { mergeClaudeMcpConfigs }, { mcpInjectedToolHint }, { createRuntimeRecordingProcess }, { ClaudeAdapter }] =
+      await Promise.all([
+        import('node:child_process'),
+        import('../builtinMcp'),
+        import('../mcpToolHints'),
+        import('../runtimeWire/processTap'),
+        import('../claude/ClaudeAdapter'),
+      ]);
+    const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
+    const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
+    const claudeMcp = mergeClaudeMcpConfigs({
+      sessionId: meta.id,
+      providers: builtinMcp.active,
+      mcpEntries,
+      legacyPath: settings.claudeMcpConfig || undefined,
+      userDataDir,
+    });
+    builtinMcp.prewarm();
+    return new ClaudeAdapter({
+      ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
+      cwd: meta.cwd,
+      modelId: meta.modelId,
+      permissionMode: meta.permissionMode,
+      planMode: meta.planMode,
+      resumeSessionId,
+      quietResumeFallback,
+      extraDirs: extraRoots,
+      unattended: sessionPolicyFor(meta).unattended,
+      subagentRoles: subagentDefs,
+      builtinAgentSwitches: settings.builtinAgentSwitches,
+      builtinAgentTakeovers: settings.builtinAgentTakeovers,
+      skillProposals: settings.claudeSkillProposals === true,
+      forkFromSessionId: meta.forkPendingFromId,
+      mcpConfigPath: claudeMcp.path,
+      mcpServerNames: claudeMcp.serverNames,
+      systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+      cliEntry: settings.claudeCliPath || undefined,
+      turnTimeoutMin: settings.engineTurnTimeoutMin,
+    }, sink);
+  },
+};

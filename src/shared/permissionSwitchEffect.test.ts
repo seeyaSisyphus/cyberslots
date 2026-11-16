@@ -14,7 +14,7 @@ import { PERMISSION_SWITCH_EFFECT, permissionSwitchEffect } from './permissionSw
 const ALL_ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
 
 describe('permissionSwitchEffect 单一真源', () => {
-  it('Record<EngineId> 穷举：每个引擎都有基线生效方式', () => {
+  it('EngineManifest 穷举：每个引擎都有基线生效方式', () => {
     expect(Object.keys(PERMISSION_SWITCH_EFFECT).sort()).toEqual([...ALL_ENGINES].sort());
   });
 

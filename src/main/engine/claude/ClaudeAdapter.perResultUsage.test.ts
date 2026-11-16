@@ -45,7 +45,7 @@ const line = (ev: Json): string => JSON.stringify(ev);
 
 function armTurn(as: AdapterInternals): void {
   as.promptActive = true;
-  if (as.turnId < 1) as.turnId = 1;
+  as.turnId += 1;
   as.turnDone = () => {
     as.turnDone = undefined;
     as.promptActive = false;

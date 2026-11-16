@@ -1,17 +1,24 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { ClaudeControlPlane } from './claudeControlPlane';
 
 function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; promptActive?: boolean; hasLifecycleCap?: boolean }) {
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'sess-1',
+    engine: 'claude',
+    emit: (e) => events.push(e),
+    toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+  });
   const sent: Array<Record<string, unknown>> = [];
   let promptActive = overrides?.promptActive ?? true;
   let paused = 0;
   let resumed = 0;
   let goalApproved = 0;
   const control = new ClaudeControlPlane({
-    emit: (e) => events.push(e),
+    kernel,
     emitSteerConfirmed: (turnId, messageId) => events.push({ type: 'steer.confirmed', turnId, messageId }),
     emitQuestionCard: (payload) =>
       events.push({

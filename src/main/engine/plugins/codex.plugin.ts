@@ -1,0 +1,124 @@
+import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
+import { ENGINE_TIER } from '@shared/engineTiers';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { codexTrusted, codexTrustWrite } from '../../trust/trustDrivers';
+import { codexNativeCodec } from '../codec/codexCodec';
+import { resolveCodexCli } from '../codex/resolveCodex';
+import { readCodexCompaction } from '../compactionReaders';
+import { codexSubagentOverrideArgsForDir, defaultCwdResumeBlocked } from './subagentHelpers';
+import type { MainEnginePlugin } from './types';
+
+export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
+  id: 'codex',
+  tier: ENGINE_TIER.codex,
+  capability: ENGINE_CAPABILITIES.codex,
+  certification: ENGINE_CERTIFIED_VERSIONS.codex,
+  supportsAgentPreset: false,
+  hasNativeAccountRecovery: false,
+  tagsUsageRepairedOnWrite: false,
+  supportsModelNotFoundHeal: false,
+  stripsImplausibleContextUsed: false,
+  supportsHostSubagentTranscript: false,
+  isResumeBlockedByCwd: defaultCwdResumeBlocked,
+  nativeCodec: codexNativeCodec,
+  cliSpec: {
+    npmPackage: '@openai/codex',
+    resolve: () => resolveCodexCli([]),
+    selfUpdater: {
+      updateArgs: ['update'],
+      upToDatePattern: /(?:already|is)\s+up to date/i,
+      manualPattern: /please upgrade manually|update manually/i,
+    },
+  },
+  trustDriver: {
+    read: (_d, cwd) => codexTrusted(cwd),
+    write: async (_d, cwd) => {
+      await codexTrustWrite(cwd);
+      return true;
+    },
+  },
+  compactionReader: (sid) => readCodexCompaction(sid),
+  createAdapter: async (ctx) => {
+    const {
+      meta,
+      settings,
+      userDataDir,
+      sink,
+      resumeSessionId,
+      quietResumeFallback,
+      extraRoots,
+      builtinMcp,
+      mcpEntries,
+      runtimeWire,
+      subagentDefs,
+    } = ctx;
+    const [
+      { spawn },
+      { readCodexConfig },
+      { mcpInjectedToolHint },
+      { codexDeveloperInstructionsArgs },
+      { createRuntimeRecordingProcess },
+      { CodexAdapter },
+      { codexDirectCatalogArgs },
+      { registryCodexArgsSafe },
+    ] = await Promise.all([
+      import('node:child_process'),
+      import('../../config/engineConfigs'),
+      import('../mcpToolHints'),
+      import('../mcpToolHints'),
+      import('../runtimeWire/processTap'),
+      import('../codex/CodexAdapter'),
+      import('../codex/directExposureCatalog'),
+      import('../claude/claudeMcpConfig'),
+    ]);
+    const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
+    let availableModels: string[] = [];
+    const codexCfg = readCodexConfig();
+    const catalog = codexCfg.catalogModels ?? [];
+    if (catalog.length) availableModels = catalog.map((m) => m.slug);
+    else if (codexCfg.model) availableModels = [codexCfg.model];
+    if (codexCfg.model && !availableModels.includes(codexCfg.model)) availableModels.unshift(codexCfg.model);
+    const configuredModelId = meta.modelId || codexCfg.model || '';
+    const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === configuredModelId)?.inputModalities;
+    const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
+    const mcpOverrideArgs = [
+      ...builtinMcp.codexConfigArgs,
+      ...registryCodexArgsSafe(mcpEntries),
+    ];
+    builtinMcp.prewarm();
+    return new CodexAdapter(
+      {
+        ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
+        cwd: meta.cwd,
+        modelId: configuredModelId,
+        permissionMode: meta.permissionMode,
+        planMode: meta.planMode,
+        resumeThreadId: resumeSessionId,
+        quietResumeFallback,
+        forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
+        forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
+        unattended: sessionPolicyFor(meta).unattended,
+        configOverrideArgs: [
+          ...mcpOverrideArgs,
+          ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, userDataDir) : []),
+          ...codexDeveloperInstructionsArgs(codexCfg, mergeSystemPromptSafe(engineSysPrompt, toolHint)),
+          ...codexSubagentOverrideArgsForDir(subagentDefs, userDataDir),
+        ],
+        extraWritableRoots: extraRoots,
+        availableModels,
+        subagentRoleModels: Object.fromEntries(
+          subagentDefs.filter((d) => d.model).map((d) => [d.slug, d.model as string]),
+        ),
+        modelInputModalities: codexModelInputModalities,
+        turnTimeoutMin: settings.engineTurnTimeoutMin,
+      },
+      sink,
+    );
+  },
+};
+
+function mergeSystemPromptSafe(userPrompt: string | undefined, toolHint: string): string {
+  const parts = [userPrompt?.trim(), toolHint.trim()].filter(Boolean) as string[];
+  return parts.length ? parts.join('\n\n') : '';
+}

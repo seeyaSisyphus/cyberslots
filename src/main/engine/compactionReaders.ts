@@ -1,0 +1,418 @@
+/**
+ * 引擎原生会话转录读取与文件级分叉提取器（纯文件系统叶子，无 electron 依赖）。
+ */
+
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import { writeFileAtomicSync } from '../util/atomicFile';
+import { claudeProjectSlug } from './codec/claudeCodec';
+import { decodeDshFrames, dshSessionDir } from './codec/dshCodec';
+import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
+import { zstdBackend } from './codec/zstdFrames';
+import { codexHomeDir } from './codex/codexHome';
+import { dshHome } from './dsh/resolveDsh';
+import { resolveOmpResumeTarget } from './omp/resumeTarget';
+import { ompSessionStorage } from './ompShared/ompHome';
+import type { FileLevelForkResult, NativeCompactionExtract } from './plugins/types';
+
+export type { FileLevelForkResult, NativeCompactionExtract };
+
+export const SUMMARY_OPEN_TAG = '<compaction_summary>';
+export const SUMMARY_CLOSE_TAG = '</compaction_summary>';
+const MAX_CODEX_SCAN_FILES = 512;
+const DSH_NOTE_PREFIXES = ['【计划】', '【权限】', '【AI 提问】', '【错误】', '【子代理】'];
+
+/** 从跨引擎交接生成的首条用户消息中提取内嵌 `<compaction_summary>` 正文（多跳交接透传）。 */
+export function extractEmbeddedCompactionSummary(text: string): string | undefined {
+  const open = text.indexOf(SUMMARY_OPEN_TAG);
+  if (open < 0) return undefined;
+  const close = text.indexOf(SUMMARY_CLOSE_TAG, open + SUMMARY_OPEN_TAG.length);
+  if (close < 0) return undefined;
+  const body = text.slice(open + SUMMARY_OPEN_TAG.length, close).trim();
+  return body || undefined;
+}
+
+/** 在 `~/.claude/projects/<slug>/` 下定位 claude 会话的 transcript 文件路径。 */
+export function findClaudeTranscript(sessionId: string, cwd?: string): string | undefined {
+  if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return undefined;
+  try {
+    const root = join(homedir(), '.claude', 'projects');
+    if (cwd) {
+      const direct = join(root, claudeProjectSlug(cwd), `${sessionId}.jsonl`);
+      if (existsSync(direct)) return direct;
+    }
+    for (const dir of readdirSync(root)) {
+      const src = join(root, dir, `${sessionId}.jsonl`);
+      if (existsSync(src)) return src;
+    }
+  } catch {
+    /* 目录不存在 / 无权限 —— 视同找不到 */
+  }
+  return undefined;
+}
+
+/** 复制 claude 原生 transcript 到全新会话 id。 */
+export function forkClaudeTranscript(parentEngineSessionId: string, targetCwd?: string): string | undefined {
+  try {
+    const src = findClaudeTranscript(parentEngineSessionId);
+    if (!src) return undefined;
+    const lines = readCompleteJsonlLines(src);
+    if (lines.length === 0) return undefined;
+    const newId = randomUUID();
+    const outDir = targetCwd
+      ? join(homedir(), '.claude', 'projects', claudeProjectSlug(targetCwd))
+      : dirname(src);
+    mkdirSync(outDir, { recursive: true });
+    const rewritten = targetCwd
+      ? lines.map((line) => {
+          try {
+            const obj = JSON.parse(line) as Record<string, unknown>;
+            if (typeof obj.cwd === 'string') obj.cwd = targetCwd;
+            return JSON.stringify(obj);
+          } catch {
+            return line;
+          }
+        })
+      : lines;
+    writeFileAtomicSync(join(outDir, `${newId}.jsonl`), `${rewritten.join('\n')}\n`);
+    return newId;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 复制 omp 原生会话 `.jsonl` 到全新会话文件。 */
+export function forkOmpTranscript(
+  parentCwd: string,
+  targetCwd: string,
+  parentEngineSessionId: string,
+): string | undefined {
+  try {
+    const srcFile = resolveOmpResumeTarget(parentCwd, parentEngineSessionId);
+    if (!srcFile) return undefined;
+    const storage = ompSessionStorage();
+    if (!storage.verified) return undefined;
+    const lines = readCompleteJsonlLines(srcFile);
+    if (lines.length === 0) return undefined;
+    const header = JSON.parse(lines[0]!) as Record<string, unknown>;
+    if (header.type !== 'session') return undefined;
+    const now = Date.now();
+    const newId = uuidv7At(now);
+    const nextHeader = JSON.stringify({
+      ...header,
+      id: newId,
+      timestamp: new Date(now).toISOString(),
+      cwd: targetCwd,
+    });
+    const outDir = join(storage.sessionsRoot, ompSessionSlug(targetCwd, homedir(), tmpdir()));
+    mkdirSync(outDir, { recursive: true });
+    const outFile = join(outDir, ompSessionFileName(newId, now));
+    writeFileAtomicSync(outFile, `${[nextHeader, ...lines.slice(1)].join('\n')}\n`);
+    return outFile;
+  } catch {
+    return undefined;
+  }
+}
+
+function readCompleteJsonlLines(file: string): string[] {
+  const raw = readFileSync(file, 'utf8');
+  if (!raw) return [];
+  return raw
+    .split(/\r?\n/)
+    .slice(0, -1)
+    .filter((l) => l.trim().length > 0);
+}
+
+function extractTextFromBlocks(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if ((rec.type === 'text' || rec.type === 'input_text' || rec.type === 'output_text') && typeof rec.text === 'string') {
+      if (rec.text.trim()) parts.push(rec.text.trim());
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
+function isClaudeRealUserPrompt(obj: Record<string, unknown>): boolean {
+  if (obj.type !== 'user' || obj.isCompactSummary === true || obj.isMeta === true) return false;
+  const msg = obj.message as Record<string, unknown> | undefined;
+  const content = msg?.content;
+  if (Array.isArray(content) && content.some((b) => b && typeof b === 'object' && (b as Record<string, unknown>).type === 'tool_result')) {
+    return false;
+  }
+  const text = extractTextFromBlocks(content);
+  if (text.startsWith('<local-command-') || text.startsWith('<command-name>')) return false;
+  return text.length > 0 || (Array.isArray(content) && content.length > 0);
+}
+
+export function readClaudeCompaction(sessionId: string, cwd: string): NativeCompactionExtract | undefined {
+  try {
+    const file = findClaudeTranscript(sessionId, cwd);
+    if (!file) return undefined;
+    const lines = readCompleteJsonlLines(file);
+    let lastSummaryIdx = -1;
+    let lastSummary = '';
+    let firstUserText = '';
+    for (let i = 0; i < lines.length; i++) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(lines[i]!) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (!firstUserText && obj.type === 'user') {
+        const msg = obj.message as Record<string, unknown> | undefined;
+        firstUserText = extractTextFromBlocks(msg?.content);
+      }
+      if (obj.isCompactSummary === true) {
+        const msg = obj.message as Record<string, unknown> | undefined;
+        const text = extractTextFromBlocks(msg?.content);
+        if (text) {
+          lastSummaryIdx = i;
+          lastSummary = text;
+        }
+      }
+    }
+    if (lastSummaryIdx >= 0 && lastSummary) {
+      let postUserTurns = 0;
+      for (let i = lastSummaryIdx + 1; i < lines.length; i++) {
+        try {
+          const obj = JSON.parse(lines[i]!) as Record<string, unknown>;
+          if (isClaudeRealUserPrompt(obj)) postUserTurns++;
+        } catch {
+          /* ignore malformed tail line */
+        }
+      }
+      return { summary: lastSummary, postUserTurns, nativeCompacted: true };
+    }
+    const embedded = firstUserText ? extractEmbeddedCompactionSummary(firstUserText) : undefined;
+    return embedded ? { summary: embedded, postUserTurns: 0, nativeCompacted: false } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readOmpCompaction(cwd: string, engineSessionId: string): NativeCompactionExtract | undefined {
+  try {
+    const file = resolveOmpResumeTarget(cwd, engineSessionId);
+    if (!file) return undefined;
+    const lines = readCompleteJsonlLines(file);
+    const parsed: Record<string, unknown>[] = [];
+    for (const line of lines) {
+      try {
+        parsed.push(JSON.parse(line) as Record<string, unknown>);
+      } catch {
+        /* ignore */
+      }
+    }
+    let lastCompactIdx = -1;
+    let summary = '';
+    let firstKeptId = '';
+    let firstUserText = '';
+    for (let i = 0; i < parsed.length; i++) {
+      const obj = parsed[i]!;
+      if (!firstUserText && obj.type === 'message') {
+        const msg = obj.message as Record<string, unknown> | undefined;
+        if (msg?.role === 'user') firstUserText = extractTextFromBlocks(msg.content);
+      }
+      if (obj.type === 'compaction' && typeof obj.summary === 'string' && obj.summary.trim()) {
+        lastCompactIdx = i;
+        summary = obj.summary.trim();
+        firstKeptId = typeof obj.firstKeptEntryId === 'string' ? obj.firstKeptEntryId : '';
+      }
+    }
+    if (lastCompactIdx >= 0 && summary) {
+      let startIdx = lastCompactIdx + 1;
+      if (firstKeptId) {
+        const hit = parsed.findIndex((e) => e.id === firstKeptId);
+        if (hit >= 0) startIdx = hit;
+      }
+      let postUserTurns = 0;
+      for (let i = startIdx; i < parsed.length; i++) {
+        const obj = parsed[i]!;
+        if (obj.type !== 'message') continue;
+        const msg = obj.message as Record<string, unknown> | undefined;
+        if (msg?.role === 'user' && msg.attribution !== 'agent') postUserTurns++;
+      }
+      return { summary, postUserTurns, nativeCompacted: true };
+    }
+    const embedded = firstUserText ? extractEmbeddedCompactionSummary(firstUserText) : undefined;
+    return embedded ? { summary: embedded, postUserTurns: 0, nativeCompacted: false } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function findCodexRolloutFile(threadId: string): string | undefined {
+  if (!threadId || !/^[A-Za-z0-9_-]+$/.test(threadId)) return undefined;
+  const suffix = `-${threadId}.jsonl`;
+  const exact = `${threadId}.jsonl`;
+  const sessionsRoot = join(codexHomeDir(), 'sessions');
+  if (!existsSync(sessionsRoot)) return undefined;
+  let scanned = 0;
+  const stack: string[] = [sessionsRoot];
+  while (stack.length > 0 && scanned < MAX_CODEX_SCAN_FILES) {
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile()) {
+        scanned++;
+        if (ent.name === exact || ent.name.endsWith(suffix)) return full;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function readCodexCompaction(threadId: string): NativeCompactionExtract | undefined {
+  try {
+    const file = findCodexRolloutFile(threadId);
+    if (!file) return undefined;
+    const lines = readCompleteJsonlLines(file);
+    let lastIdx = -1;
+    let summary = '';
+    let firstUserText = '';
+    for (let i = 0; i < lines.length; i++) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(lines[i]!) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const payload = obj.payload as Record<string, unknown> | undefined;
+      if (!firstUserText && obj.type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
+        firstUserText = extractTextFromBlocks(payload.content);
+      }
+      if (obj.type === 'compacted' && payload) {
+        const direct = typeof payload.message === 'string' ? payload.message.trim() : '';
+        const fromHist = !direct && Array.isArray(payload.replacement_history)
+          ? payload.replacement_history
+              .map((item) => {
+                if (!item || typeof item !== 'object') return '';
+                return extractTextFromBlocks((item as Record<string, unknown>).content);
+              })
+              .filter(Boolean)
+              .join('\n\n')
+              .trim()
+          : '';
+        const text = direct || fromHist;
+        if (text) {
+          lastIdx = i;
+          summary = text;
+        }
+      }
+    }
+    if (lastIdx >= 0 && summary) {
+      let postUserTurns = 0;
+      for (let i = lastIdx + 1; i < lines.length; i++) {
+        try {
+          const obj = JSON.parse(lines[i]!) as Record<string, unknown>;
+          const payload = obj.payload as Record<string, unknown> | undefined;
+          if (obj.type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
+            const text = extractTextFromBlocks(payload.content);
+            if (!DSH_NOTE_PREFIXES.some((p) => text.startsWith(p))) postUserTurns++;
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      return { summary, postUserTurns, nativeCompacted: true };
+    }
+    const embedded = firstUserText ? extractEmbeddedCompactionSummary(firstUserText) : undefined;
+    return embedded ? { summary: embedded, postUserTurns: 0, nativeCompacted: false } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function findDshLogFile(cwd: string, sessionId: string): { file: string; zstd: boolean } | undefined {
+  if (!cwd || !sessionId) return undefined;
+  try {
+    const dir = dshSessionDir(dshHome(), cwd, sessionId);
+    if (!existsSync(dir)) return undefined;
+    const names = readdirSync(dir);
+    let best: { ver: number; file: string; zstd: boolean } | undefined;
+    for (const name of names) {
+      const m = /^session\.v(\d+)\.jsonl(\.zstd)?$/.exec(name);
+      if (!m) continue;
+      const ver = Number(m[1]);
+      if (!Number.isFinite(ver)) continue;
+      if (!best || ver > best.ver) {
+        best = { ver, file: join(dir, name), zstd: Boolean(m[2]) };
+      }
+    }
+    return best ? { file: best.file, zstd: best.zstd } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readDshCompaction(cwd: string, sessionId: string): NativeCompactionExtract | undefined {
+  try {
+    const found = findDshLogFile(cwd, sessionId);
+    if (!found) return undefined;
+    if (found.zstd && zstdBackend() === 'none') return undefined;
+    const rawLines = found.zstd
+      ? decodeDshFrames(readFileSync(found.file))
+      : readCompleteJsonlLines(found.file);
+    let lastSummaryIdx = -1;
+    let summary = '';
+    let firstUserText = '';
+    for (let i = 0; i < rawLines.length; i++) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(rawLines[i]!) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const data = obj.data as Record<string, unknown> | undefined;
+      if (!firstUserText && obj.type === 'user/message' && data) {
+        firstUserText = extractTextFromBlocks(data.content);
+      }
+      if (obj.type === 'compaction/summary' && data) {
+        const text = extractTextFromBlocks(data.summary);
+        if (text) {
+          lastSummaryIdx = i;
+          summary = text;
+        }
+      }
+    }
+    if (lastSummaryIdx >= 0 && summary) {
+      let postUserTurns = 0;
+      for (let i = lastSummaryIdx + 1; i < rawLines.length; i++) {
+        try {
+          const obj = JSON.parse(rawLines[i]!) as Record<string, unknown>;
+          const data = obj.data as Record<string, unknown> | undefined;
+          if (obj.type !== 'user/message' || !data) continue;
+          const src = data.source as Record<string, unknown> | undefined;
+          if (src?.kind !== 'user') continue;
+          const text = extractTextFromBlocks(data.content);
+          if (!DSH_NOTE_PREFIXES.some((p) => text.startsWith(p))) postUserTurns++;
+        } catch {
+          /* ignore */
+        }
+      }
+      return { summary, postUserTurns, nativeCompacted: true };
+    }
+    const embedded = firstUserText ? extractEmbeddedCompactionSummary(firstUserText) : undefined;
+    return embedded ? { summary: embedded, postUserTurns: 0, nativeCompacted: false } : undefined;
+  } catch {
+    return undefined;
+  }
+}

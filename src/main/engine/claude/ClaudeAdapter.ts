@@ -29,7 +29,6 @@ import type {
   Compactable,
   ContextWindowAware,
   EngineAdapter,
-  EngineEventSink,
   Goalable,
   InFlightUsageSnapshot,
   SteerCancellable,
@@ -42,7 +41,7 @@ import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { killEngineTree } from '../killTree';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { CanonicalLifecycleKernel } from '../ir';
+import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
 import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { createStdioLineReader } from '../stdioLines';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -55,7 +54,6 @@ import { ClaudeMessageRouter } from './claudeMessageRouter';
 import { ClaudeResultRouter } from './claudeResultRouter';
 import { ClaudeSubagents } from './claudeSubagents';
 import { ClaudeSystemRouter } from './claudeSystemRouter';
-import { decodeClaudeEngineEventToCanonical } from './claudeWireDecoder';
 import {
   type ClaudeAdapterOptions,
   type ClaudeMonitorCard,
@@ -154,9 +152,8 @@ export class ClaudeAdapter
     },
   });
 
-  private readonly emitSink: EngineEventSink;
-  private readonly emit: EngineEventSink;
-  private readonly kernel: CanonicalLifecycleKernel;
+  private readonly kernel: TurnLifecycleKernel;
+  private hasSpawnedOnce = false;
   private readonly toolCards: ToolCardController;
   private readonly agentInit: ClaudeAgentInit;
   private readonly subagents: ClaudeSubagents;
@@ -176,16 +173,17 @@ export class ClaudeAdapter
 
   constructor(
     private readonly opts: ClaudeAdapterOptions,
-    emit: EngineEventSink,
+    emit: EmittedEventSink,
   ) {
-    this.emitSink = emit;
     this.modelId = opts.modelId || 'default';
     this.skillProposals = opts.skillProposals === true;
     this.sessionId = opts.resumeSessionId ? opts.resumeSessionId : opts.forkFromSessionId ? '' : randomUUID();
     if (!opts.resumeSessionId && !opts.forkFromSessionId) this.ownSessionId = true;
 
-    this.kernel = new CanonicalLifecycleKernel({
-      emit: (ev) => this.emitSink(ev),
+    this.kernel = new TurnLifecycleKernel({
+      sessionId: this.sessionId || `claude:${opts.cwd}`,
+      engine: 'claude',
+      emit,
       toolCardOptions: {
         getCwd: () => this.opts.cwd,
         cleanTitle: 'execute-only',
@@ -198,13 +196,10 @@ export class ClaudeAdapter
       },
     });
     this.toolCards = this.kernel.toolCards;
-    this.emit = (ev) => {
-      this.kernel.ingest(decodeClaudeEngineEventToCanonical(ev));
-    };
 
     this.agentInit = new ClaudeAgentInit(
       {
-        emit: (ev) => this.emit(ev),
+        ingest: (frame) => this.kernel.ingest(frame),
         toolCards: this.toolCards,
         hasChild: () => !!this.child,
         send: (obj) => this.send(obj),
@@ -214,7 +209,7 @@ export class ClaudeAdapter
         getPlan: () => this.goalRuntime.plan,
         getPendingModePushCount: () => this.goalRuntime.pendingModePushes.size,
         getTurnId: () => this.turnId,
-        emitSubagentsUpdate: (patch) => this.emit({ type: 'subagents.update', ...patch }),
+        emitSubagentsUpdate: (patch) => this.kernel.ingest({ kind: 'subagents.update', ...patch }),
       },
       {
         subagentRoles: opts.subagentRoles,
@@ -225,7 +220,6 @@ export class ClaudeAdapter
     );
 
     this.subagents = new ClaudeSubagents({
-      emit: (ev) => this.emit(ev),
       toolCards: this.toolCards,
       getSessionId: () => this.sessionId,
       getTurnId: () => this.turnId,
@@ -238,12 +232,11 @@ export class ClaudeAdapter
       tryHandleMonitorNotification: (ev) => this.workflows.tryHandleMonitorNotification(ev),
       cancelOpenMonitorCards: (onCleanIds) => this.workflows.cancelOpenMonitorCards(onCleanIds),
       countAliveMonitors: () => this.workflows.countAliveMonitors(),
-      emitBackgroundStatus: (status) => this.emit({ type: 'background.status', ...status }),
+      emitBackgroundStatus: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
       finishTurn: (stopReason, startedAt, usage, durationMs) => this.finishTurn(stopReason, startedAt, usage, durationMs),
     });
 
     this.workflows = new ClaudeWorkflows({
-      emit: (ev) => this.emit(ev),
       toolCards: this.toolCards,
       backgroundUsage: this.subagents.backgroundUsage,
       getCwd: () => this.opts.cwd,
@@ -260,9 +253,9 @@ export class ClaudeAdapter
     });
 
     this.controlPlane = new ClaudeControlPlane({
-      emit: (ev) => this.emit(ev),
-      emitSteerConfirmed: (turnId, messageId) => this.emit({ type: 'steer.confirmed', turnId, messageId }),
-      emitQuestionCard: (payload) => this.emit({ type: 'permission.request', ...payload, isQuestion: true }),
+      kernel: this.kernel,
+      emitSteerConfirmed: (turnId, messageId) => this.kernel.ingest({ kind: 'steer.confirmed', turnId, messageId }),
+      emitQuestionCard: (payload) => this.kernel.ingest({ kind: 'permission.request', ...payload, isQuestion: true }),
       hasChild: () => !!this.child,
       send: (obj) => this.send(obj),
       hasCapability: (cap) => this.engineCapabilities.has(cap),
@@ -281,9 +274,9 @@ export class ClaudeAdapter
 
     this.goalRuntime = new ClaudeGoalRuntime(
       {
-        emit: (ev) => this.emit(ev),
-        emitGoalUpdate: (goal) => this.emit({ type: 'goal.update', goal: goal ? { ...goal } : null }),
-        emitUsageUpdate: (used, size) => this.emit({ type: 'usage.update', used, size }),
+        ingest: (frame) => this.kernel.ingest(frame),
+        emitGoalUpdate: (goal) => this.kernel.ingest({ kind: 'goal.update', goal: goal ? { ...goal } : null }),
+        emitUsageUpdate: (used, size) => this.kernel.ingest({ kind: 'usage.update', used, size }),
         hasChild: () => !!this.child,
         send: (obj) => this.send(obj),
         sendInterrupt: () => this.sendInterrupt(),
@@ -307,7 +300,7 @@ export class ClaudeAdapter
     );
 
     this.messageRouter = new ClaudeMessageRouter({
-      emit: (ev) => this.emit(ev),
+      ingest: (frame) => this.kernel.ingest(frame),
       toolCards: this.toolCards,
       subagents: this.subagents,
       workflows: this.workflows,
@@ -318,12 +311,12 @@ export class ClaudeAdapter
       updateLastApiInputTokens: (tokens) => {
         this.goalRuntime.lastApiInputTokens = tokens;
       },
-      emitPlanUpdate: (turnId, entries) => this.emit({ type: 'plan.update', turnId, entries }),
+      emitPlanUpdate: (turnId, entries) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
       captureTaskPrompt: (raw) => captureTaskPrompt(raw),
     });
 
     this.systemRouter = new ClaudeSystemRouter({
-      emit: (ev) => this.emit(ev),
+      ingest: (frame) => this.kernel.ingest(frame),
       toolCards: this.toolCards,
       agentInit: this.agentInit,
       controlPlane: this.controlPlane,
@@ -350,13 +343,13 @@ export class ClaudeAdapter
       },
       recordCompactOverflowTokens: (used) => {
         this.goalRuntime.lastApiInputTokens = used;
-        this.emit({ type: 'usage.update', used, size: 0 });
+        this.kernel.ingest({ kind: 'usage.update', used, size: 0 });
       },
     });
 
     this.resultRouter = new ClaudeResultRouter(
       {
-        emit: (ev) => this.emit(ev),
+        kernel: this.kernel,
         toolCards: this.toolCards,
         subagents: this.subagents,
         workflows: this.workflows,
@@ -378,7 +371,7 @@ export class ClaudeAdapter
         },
         clearTurnTimersOnFinish: () => this.clearTurnTimersOnFinish(),
         emitUsageUpdate: (used, size, costUsd) =>
-          this.emit({ type: 'usage.update', used, size, ...(costUsd !== undefined ? { costUsd } : {}) }),
+          this.kernel.ingest({ kind: 'usage.update', used, size, ...(costUsd !== undefined ? { costUsd } : {}) }),
       },
       !opts.resumeSessionId,
     );
@@ -396,20 +389,20 @@ export class ClaudeAdapter
   // ------------------------------------------------------------ lifecycle
 
   async start(): Promise<{ engineSessionId: string }> {
-    this.emit({ type: 'session.status', status: 'starting' });
+    this.kernel.setStatus('starting');
     this.spawnProcess();
     this.announceMeta();
-    this.emit({ type: 'goal.update', goal: null });
-    this.emit({ type: 'session.status', status: 'idle' });
+    this.kernel.ingest({ kind: 'goal.update', goal: null });
+    this.kernel.setStatus('idle');
     return { engineSessionId: this.sessionId };
   }
 
   private announceMeta(): void {
     if (this.announcedMeta) return;
     this.announcedMeta = true;
-    this.emit({ type: 'models.update', current: this.modelId, available: readClaudeModelSlugs() });
-    this.emit({
-      type: 'modes.update',
+    this.kernel.ingest({ kind: 'models.update', current: this.modelId, available: readClaudeModelSlugs() });
+    this.kernel.ingest({
+      kind: 'modes.update',
       current: this.goalRuntime.mode,
       available: ['default', 'auto', 'yolo'],
       planMode: this.goalRuntime.plan,
@@ -456,13 +449,13 @@ export class ClaudeAdapter
       this.stderrTail.length = 0;
       this.child = undefined;
       this.spawnProcess();
-      this.emit({
-        type: 'session.meta',
+      this.kernel.ingest({
+        kind: 'session.meta',
         patch: { engineSessionId: this.sessionId, ...(quiet ? {} : { resumeDowngraded: true }) },
       });
       if (!quiet) {
-        this.emit({
-          type: 'error',
+        this.kernel.ingest({
+          kind: 'error',
           source: 'engine',
           transient: false,
           code: 'conversation not found',
@@ -483,8 +476,8 @@ export class ClaudeAdapter
     });
     if (this.promptActive || this.goalRuntime.injectedTurnActive) {
       const tail = this.stderrTail.slice(-8).join('\n');
-      this.emit({
-        type: 'error',
+      this.kernel.ingest({
+        kind: 'error',
         source: classifyExit(tail),
         code: 'process exited unexpectedly',
         message: `${L('claude 进程意外退出', 'claude process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${tail}`.trim(),
@@ -493,7 +486,7 @@ export class ClaudeAdapter
     } else {
       this.emitStartupConfigErrorIfAny();
     }
-    this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
+    this.kernel.setStatus('error', 'engine-exited');
     this.child = undefined;
   }
 
@@ -502,8 +495,8 @@ export class ClaudeAdapter
     const config = parseClaudeConfigCorruption(fullTail);
     if (!config) return;
     const raw = normalizeErrorRaw(fullTail);
-    this.emit({
-      type: 'error',
+    this.kernel.ingest({
+      kind: 'error',
       source: 'engine',
       code: 'claude.config.corrupt',
       message: L(
@@ -524,6 +517,11 @@ export class ClaudeAdapter
   }
 
   private spawnProcess(): void {
+    if (this.hasSpawnedOnce) {
+      this.kernel.advanceEpoch();
+    } else {
+      this.hasSpawnedOnce = true;
+    }
     const args = this.buildSpawnArgs();
     const spec = resolveClaudeCli(args, this.opts.cliEntry);
     const spawnEnv = claudeSpawnEnvWithBuiltinSwitches(spec, this.agentInit.builtinSwitches, this.skillProposals);
@@ -574,8 +572,8 @@ export class ClaudeAdapter
     child.on('error', (err) => {
       if (this.disposed || this.child !== child) return;
       log.error('engine.claude', 'engine spawn failed', { command: spec.command }, err);
-      this.emit({ type: 'error', source: 'client', message: `${L('无法启动 claude CLI', 'Failed to launch the claude CLI')}: ${err.message}` });
-      this.emit({ type: 'session.status', status: 'error', detail: 'spawn-failed' });
+      this.kernel.ingest({ kind: 'error', source: 'client', message: `${L('无法启动 claude CLI', 'Failed to launch the claude CLI')}: ${err.message}` });
+      this.kernel.setStatus('error', 'spawn-failed');
     });
     child.on('exit', (code, signal) => {
       if (this.disposed || this.child !== child) return;
@@ -645,6 +643,7 @@ export class ClaudeAdapter
     this.systemRouter.dispose();
     this.resultRouter.dispose();
     this.goalRuntime.dispose();
+    this.kernel.dispose({ settleOpenTurn: false });
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
   }
@@ -669,8 +668,7 @@ export class ClaudeAdapter
       this.systemRouter.resetOnTurnStart();
       this.goalRuntime.clearGoalCompletionTimer();
       this.messageRouter.resetOnTurnStart();
-      this.emit({ type: 'turn.started', turnId });
-      this.emit({ type: 'session.status', status: 'running' });
+      this.kernel.beginPrompt({ turnId });
       const content = this.buildUserContent(text, attachments);
       this.send({ type: 'user', message: { role: 'user', content } });
       if (this.cancelRequested) {
@@ -684,7 +682,7 @@ export class ClaudeAdapter
       this.turnDone = () => {
         this.turnDone = undefined;
         this.promptActive = false;
-        if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+        if (!this.disposed) this.kernel.setStatus('idle');
         resolve();
       };
       this.watchdogPaused = false;
@@ -766,7 +764,7 @@ export class ClaudeAdapter
   async setModel(modelId: string): Promise<void> {
     this.modelId = modelId;
     this.goalRuntime.onModelChanged();
-    this.emit({ type: 'models.update', current: modelId, available: readClaudeModelSlugs() });
+    this.kernel.ingest({ kind: 'models.update', current: modelId, available: readClaudeModelSlugs() });
     if (this.child) {
       this.send({
         type: 'control_request',
@@ -807,7 +805,7 @@ export class ClaudeAdapter
     this.subagents.stopAllOutputPollers();
     const old = this.child;
     this.child = undefined;
-    this.emit({ type: 'session.status', status: 'starting' });
+    this.kernel.setStatus('starting');
     log.info('engine.claude', 'restarting engine to apply subagent models', {
       pid: old.pid,
       roles: this.agentInit.subagentDefs.length,
@@ -973,7 +971,7 @@ export class ClaudeAdapter
       this.resultRouter.clearReportedCallsOnConversationReset();
     }
     const hadPlan = this.messageRouter.resetOnConversationReset(!activeTurn);
-    if (hadPlan) this.emit({ type: 'plan.update', turnId: this.turnId, entries: [] });
+    if (hadPlan) this.kernel.ingest({ kind: 'plan.update', turnId: this.turnId, entries: [] });
     this.controlPlane.resetGenerationSteers();
     this.pendingInterruptIds.clear();
     this.cancelRequested = false;
@@ -992,12 +990,13 @@ export class ClaudeAdapter
     this.subagents.turnHeld = false;
     this.goalRuntime.resetOnConversationReset();
     this.controlPlane.clearPromptsOnReset();
-    this.emit({ type: 'usage.update', used: 0, size: 0 });
-    this.emit({ type: 'session.meta', patch: { engineSessionId: undefined } });
+    this.kernel.ingest({ kind: 'usage.update', used: 0, size: 0 });
+    this.kernel.ingest({ kind: 'session.meta', patch: { engineSessionId: undefined } });
+    if (!activeTurn) this.kernel.advanceEpoch();
     this.resumeTurnWatchdog();
     this.controlPlane.emitStatusAfterAnswer();
-    this.emit({
-      type: 'system.notice',
+    this.kernel.ingest({
+      kind: 'system.notice',
       turnId: -1,
       text: L(`对话已重置（${trigger ?? 'unknown'}）`, `Conversation reset (${trigger ?? 'unknown'})`),
     });
@@ -1009,8 +1008,8 @@ export class ClaudeAdapter
     this.systemRouter.resetOnInjectedTurnStart();
     this.subagents.settleBackgroundOnContinuation();
     const turnId = ++this.turnId;
-    this.emit({ type: 'turn.started', turnId });
-    this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.emitTurnStarted(turnId);
+    this.kernel.setStatus('running');
     if (this.cancelRequested) {
       this.cancelRequested = false;
       this.sendInterrupt();
@@ -1050,8 +1049,8 @@ export class ClaudeAdapter
       turnId: this.turnId,
       pid: this.child?.pid,
     });
-    this.emit({
-      type: 'error',
+    this.kernel.ingest({
+      kind: 'error',
       turnId: this.turnId,
       source: 'client',
       message: L(`claude 回合无响应（${min} 分钟无活动），已发送中断信号`, `claude turn unresponsive (no activity for ${min} min) — interrupt sent`),
@@ -1063,8 +1062,8 @@ export class ClaudeAdapter
       this.watchdogKillTimer = undefined;
       if ((!this.turnDone && !this.goalRuntime.injectedTurnActive) || !this.child || this.stopKilling) return;
       log.warn('engine.claude', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
-      this.emit({
-        type: 'error',
+      this.kernel.ingest({
+        kind: 'error',
         turnId: this.turnId,
         source: 'client',
         message: L('claude 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'claude interrupt ineffective — engine killed (session auto-resumes on next message)'),
@@ -1098,7 +1097,7 @@ export class ClaudeAdapter
       if (this.opts.forkFromSessionId && sid !== this.opts.forkFromSessionId) {
         this.opts.forkFromSessionId = undefined;
       }
-      this.emit({ type: 'session.meta', patch: { engineSessionId: sid } });
+      this.kernel.ingest({ kind: 'session.meta', patch: { engineSessionId: sid } });
     }
   }
 

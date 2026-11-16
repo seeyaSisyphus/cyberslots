@@ -1,0 +1,143 @@
+/**
+ * EngineManifest — 引擎声明式元数据包的单一契约（双端 + 主进程共享）。
+ *
+ * 依赖纪律（R2）：本文件及 `src/shared/engines/*.ts` 只允许 `import type`，
+ * 禁止引入 React / Electron / Node / 业务 runtime 模块，避免任何环形依赖。
+ */
+
+import type { EngineCliPlanReading } from '../engineCliReadings';
+import type { EngineTier } from '../engineTiers';
+import type { ToolTerminalSemantics, SubagentTranscriptFileLayout } from '../engineCapabilities';
+import type { HiddenModelField, ModelVisibilitySpec } from '../modelCatalog';
+import type { ModelSwitchEffect } from '../modelSwitchEffect';
+import type { PermissionSwitchEffect } from '../permissionSwitchEffect';
+import type { RaceRoleMode } from '../race';
+import type { SidechatIsolation } from '../sidechat';
+import type { SubagentCapability } from '../subagentCapabilities';
+import type { EngineBuiltinAgent } from '../subagentPresets';
+import type { EngineConfigsSnapshot, EngineId, McpToolSupport, PermissionMode, SubagentRole } from '../types';
+
+export type PlanReviewNoteStrategy = 'none' | 'reject-with-note' | 'note-only';
+
+export type SystemPromptInjectionKind = 'developer' | 'context-seed' | 'append';
+
+export type EffortSelectionStrategy =
+  | 'codex-config'
+  | 'kimi-catalog'
+  | 'opencode-catalog'
+  | 'omp-runtime-or-catalog'
+  | 'acp-runtime-or-catalog'
+  | 'pi-runtime-or-catalog'
+  | 'dsh-catalog'
+  | 'claude-static';
+
+export type EffortControlVariant =
+  | 'compact-refresh'
+  | 'pill-spinner-gated'
+  | 'pill-direct'
+  | 'pill-follow-default';
+
+export type SubagentModelCatalogKind = 'claude' | 'opencode' | 'codex' | 'omp';
+
+export type SubagentModelSyntaxKind = 'kimi-alias' | 'claude-slot-or-slug' | 'default';
+
+export interface SlashEnginePolicy {
+  readonly hideAllScanned?: boolean;
+  readonly hideUnnamedSkills?: boolean;
+  readonly hideGenericSkills?: boolean;
+  readonly narrowProjectGenericToGitRoot?: boolean;
+  readonly usesBuiltinFallbackCache?: boolean;
+  readonly skillCommandDispatch?: boolean;
+  readonly topLevelFlatMdSkills?: boolean;
+  readonly allowedHiddenSkillDir?: string;
+  readonly commandSeparator: ':' | '/';
+}
+
+export type EngineModelCatalogSource =
+  | 'codex-config'
+  | 'kimi-catalog'
+  | 'opencode-catalog'
+  | 'omp-catalog'
+  | 'dsh-catalog'
+  | 'pi-probe'
+  | 'antigravity-probe'
+  | 'qoder-probe'
+  | 'claude-aliases';
+
+export interface EngineManifest<Id extends EngineId = EngineId> {
+  readonly id: Id;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly tier: EngineTier;
+
+  // i18n keys（字符串字面量，具体类型窄化在渲染层消费端校验）
+  readonly hintKey: string;
+  readonly pseudoWsKey?: string;
+  readonly permissionEffectKey: string;
+  readonly trustConsequenceKey: string;
+
+  // 能力 / 开关 / 会话策略
+  readonly mcpToolSupport: McpToolSupport;
+  readonly planModeSupport: boolean;
+  readonly planModeWithPreset?: (agentPreset: string | undefined) => boolean;
+  readonly supportsAgentPreset: boolean;
+  readonly planStreamsAsText: boolean;
+  readonly planReviewCarriesNote: boolean;
+  readonly planReviewNoteStrategy: PlanReviewNoteStrategy;
+  readonly systemPromptInjection: SystemPromptInjectionKind;
+
+  readonly permissionModes: readonly PermissionMode[];
+  readonly permissionSwitchEffect: PermissionSwitchEffect;
+  readonly modelSwitchEffect: ModelSwitchEffect;
+
+  // 模型目录与思考深度策略
+  readonly modelCatalogSource: EngineModelCatalogSource;
+  readonly effortStrategy: EffortSelectionStrategy;
+  readonly effortControl: EffortControlVariant;
+  readonly defaultEfforts: readonly string[];
+  readonly acpEffortCatalog?: 'antigravity' | 'qoder';
+  readonly usesOmpCatalog?: boolean;
+  readonly usesOpencodeCatalog?: boolean;
+  readonly usesDshCatalog?: boolean;
+  readonly usesPiProbeCatalog?: boolean;
+  readonly usesAntigravityProbeCatalog?: boolean;
+  readonly usesQoderProbeCatalog?: boolean;
+  readonly usesCatalogProvider?: boolean;
+  readonly sharesOmpRuntimeCatalog?: boolean;
+  readonly usesClaudeModelLabels?: boolean;
+  readonly antigravityAccountPool?: boolean;
+  readonly stripsModelPrefix: boolean;
+  readonly canonicalizesModelId: boolean;
+  readonly hiddenModelField?: HiddenModelField;
+  readonly modelVisibilitySpec?: ModelVisibilitySpec;
+
+  // 子代理 / 侧聊 / 赛马 / UI / CLI 规格
+  readonly subagentCapability?: SubagentCapability;
+  readonly subagentModelCatalog?: SubagentModelCatalogKind;
+  readonly subagentModelSyntax: SubagentModelSyntaxKind;
+  readonly subagentTranscriptFileLayout?: SubagentTranscriptFileLayout;
+  readonly builtinSubagentRoles?: readonly SubagentRole[];
+  readonly builtinRoleInheritPattern?: Readonly<Record<string, string>>;
+  readonly engineBuiltinAgents?: readonly EngineBuiltinAgent[];
+  readonly sidechatIsolation: SidechatIsolation;
+  readonly raceReadOnlyMode: RaceRoleMode;
+  readonly fiveImageLimit: boolean;
+  readonly toolTerminalSemantics: ToolTerminalSemantics;
+  readonly turnSettleQuietMs: number;
+  readonly usageRepairedOnWrite: boolean;
+  readonly unstartedGoalSupported: boolean;
+  readonly goalBlockedIsTerminal: boolean;
+  readonly magicKeywords: boolean;
+  readonly hidesApproxTokens: boolean;
+  readonly glyphScale: number;
+  readonly defaultCliChannel: 'npm' | 'native';
+  readonly documentChannel?: 'kimiKap' | 'opencodePdf';
+  readonly handoverSinglePromptLimit?: number;
+  readonly cwdBoundResume: boolean;
+  readonly hydratesRemoteCatalog: boolean;
+  readonly hydratesThinkingFallback: boolean;
+  readonly slashPolicy: SlashEnginePolicy;
+  readonly multiRootSkillSubdirs?: { readonly skills: string; readonly commands: string };
+  readonly cliPlanReading: (snap: EngineConfigsSnapshot) => EngineCliPlanReading;
+  readonly availableInSnapshot: (snap: EngineConfigsSnapshot) => boolean;
+}

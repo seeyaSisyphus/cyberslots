@@ -2,15 +2,16 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel, validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame, type PureWireDecoder } from '../ir';
 import { mapToolKind } from './opencodeFrames';
 import {
-  decodeOpencodeEngineEventToCanonical,
   decodeOpencodeModesFrame,
   decodeOpencodeModelsFrame,
   decodeOpencodeToolUpsertFrame,
   decodeOpencodeWireFrame,
   decodeOpencodeWireRecord,
+  decodeOpencodeWireResult,
+  type OpencodeWireDecodeContext,
 } from './opencodeWireDecoder';
 
 const OPENCODE_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'opencode');
@@ -51,7 +52,12 @@ describe('opencodeWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(validateCanonicalFrame(end)).toEqual({ ok: true });
 
     const emitted: EngineEvent[] = [];
-    const kernel = new CanonicalLifecycleKernel({ emit: (ev) => emitted.push(ev), toolCardOptions: { cleanTitle: 'never' } });
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'opencode-wire-test',
+      engine: 'opencode',
+      emit: (ev) => emitted.push(ev),
+      toolCardOptions: { cleanTitle: 'never' },
+    });
     kernel.ingest(start);
     kernel.ingest(end);
 
@@ -66,7 +72,7 @@ describe('opencodeWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(mapToolKind('mcp__cyberslots-browser__find')).toBe('other');
   });
 
-  it('produces schema-valid CanonicalFrames for modes, models, errors, compaction, and permissions', () => {
+  it('produces schema-valid CanonicalFrames for modes, models, errors, compaction, and permissions', async () => {
     const frames: CanonicalFrame[] = [
       decodeOpencodeModesFrame('default', false),
       decodeOpencodeModelsFrame('openai/gpt-5', ['openai/gpt-5']),
@@ -81,8 +87,20 @@ describe('opencodeWireDecoder (pure wire -> CanonicalFrame)', () => {
     for (const frame of frames) {
       expect(validateCanonicalFrame(frame), `invalid ${frame.kind}`).toEqual({ ok: true });
     }
-    const roundTripped = decodeOpencodeEngineEventToCanonical({ type: 'session.status', status: 'idle' });
-    expect(validateCanonicalFrame(roundTripped)).toEqual({ ok: true });
+
+    const decoder: PureWireDecoder<unknown, OpencodeWireDecodeContext> = decodeOpencodeWireResult;
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({ sessionId: 'opencode-tk-test', engine: 'opencode', emit: (e) => emitted.push(e) });
+    const h = tk.beginPrompt({ turnId: 1 });
+    expect(h.initial.status).toBe('commandAccepted');
+    const decoded = decoder({ type: 'session.execution.succeeded', data: {} }, { turnId: 1 });
+    expect(decoded.issues).toEqual([]);
+    tk.applyDecodeResult(decoded);
+    await expect(h.whenSettled()).resolves.toMatchObject({ status: 'turnSettled', turnId: 1, stopReason: 'end_turn' });
+
+    const nextHandle = tk.beginPrompt({ turnId: 2 });
+    tk.advanceEpoch();
+    await expect(nextHandle.whenSettled()).resolves.toMatchObject({ status: 'commandRejected', staleEpoch: true });
   });
 
   it('decodes every recorded wire.jsonl scenario into valid CanonicalFrames', () => {

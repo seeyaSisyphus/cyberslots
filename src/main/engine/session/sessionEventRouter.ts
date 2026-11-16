@@ -117,7 +117,6 @@ export interface EventRouterHost {
   getBatchTimer: () => ReturnType<typeof setTimeout> | null;
   setBatchTimer: (timer: ReturnType<typeof setTimeout> | null) => void;
   getEngineEventTap: () => ((batch: EngineEventEnvelope[]) => void) | undefined;
-  failDroppedRemoteOps: (batch: EngineEventEnvelope[]) => void;
   bgTasksFor: (sessionId: string) => BackgroundTaskRegistry | undefined;
   withSessionTurnId: (sessionId: string, event: EngineEvent) => EngineEvent;
   observeAgyRecovery: (sessionId: string, event: EngineEvent) => void;
@@ -230,7 +229,6 @@ export class SessionEventRouter {
     const pendingBatch = this.host.getBatchQueue();
     if (pendingBatch.length > 0) {
       this.host.setBatchQueue([]);
-      this.host.failDroppedRemoteOps(pendingBatch);
     }
     this.adapterEpochWarnAt.clear();
     this.adapterEpochDropsSinceWarn.clear();
@@ -1431,14 +1429,13 @@ export class SessionEventRouter {
     }
     const target = this.host.getTarget();
     if (!target || target.isDestroyed()) {
-      this.host.failDroppedRemoteOps(batch);
       return;
     }
     if (batch.length === 0) return;
     try {
       target.send(IPC.engineEvent, batch);
     } catch {
-      this.host.failDroppedRemoteOps(batch);
+      /* 渲染帧不可用时忽略发送错误，状态由主进程 Outbox / MessageStore 兜底 */
     }
   }
 

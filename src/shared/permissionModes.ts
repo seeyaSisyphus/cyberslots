@@ -9,24 +9,12 @@
  * 本表把「每引擎可用的权限档」收敛为一处，消费方只调下面的纯函数，禁止在
  * 消费点写 engine 特判（契约 311/450）。
  *
- * `Record<EngineId, …>` 是编译期穷举：新增引擎必须显式表态，漏填即 typecheck 红。
+ * `src/shared/engines/` 编译期穷举：新增引擎必须在 manifest 显式表态，漏填即 typecheck 红。
  */
-import type { EngineId, PermissionMode } from './types';
+import { mapEngineManifests } from './engines';
+import type { EngineId, EngineMap, PermissionMode } from './types';
 
-export const PERMISSION_MODES: Record<EngineId, readonly PermissionMode[]> = {
-  kimi: ['default', 'auto', 'yolo'],
-  codex: ['default', 'auto', 'yolo'],
-  opencode: ['default', 'auto', 'yolo'],
-  omp: ['default', 'auto', 'yolo'],
-  antigravity: ['default', 'auto', 'yolo'],
-  claude: ['default', 'auto', 'yolo'],
-  dsh: ['default', 'auto', 'yolo'],
-  // Pi 核心无权限面：无逐工具审批、无沙箱档位；只有中性档 default。
-  pi: ['default'],
-  // Qoder ACP 的会话模式清单（session/new.modes）含 default/auto/bypass 三档；
-  // 运行期若清单缺某档，setMode 显式失败（不静默改档）。
-  qoder: ['default', 'auto', 'yolo'],
-};
+export const PERMISSION_MODES: EngineMap<readonly PermissionMode[]> = mapEngineManifests((m) => m.permissionModes);
 
 /** 该引擎可用的权限档（只读，按 UI 展示顺序）。 */
 export function permissionModesFor(engine: EngineId): readonly PermissionMode[] {

@@ -982,7 +982,7 @@ export interface PublicEngineDefaults {
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
 export type RemoteEngineSettingsCatalog = Partial<
   Record<
-    EngineId,
+    string,
     {
       models: RemoteEngineModelOption[];
       /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
@@ -1058,9 +1058,9 @@ export interface PublicSettings {
   antigravityAutoSwitch?: boolean;
   antigravityWarmup?: AntigravityWarmupSettings;
   engineTurnTimeoutMin: number;
-  engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
+  engineDefaults: Partial<Record<string, PublicEngineDefaults>>;
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
-  subagentRoles?: Partial<Record<EngineId, SubagentRole[]>>;
+  subagentRoles?: Partial<Record<string, SubagentRole[]>>;
   kimiSubagentModel?: { model: string; force: boolean };
   /** 引擎内置代理的引擎侧开关集（键形如 `claude:Explore`）：手机端设置页据此渲染
    *  勾选态并原样回传；空/缺省 = 不注入任何变量（与桌面 settings 同源同形）。 */
@@ -1127,7 +1127,7 @@ export type PublicSettingsPatch = Partial<
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
   notifications?: Partial<PublicSettings['notifications']>;
   browserUse?: Partial<PublicSettings['browserUse']>;
-  engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
+  engineDefaults?: Partial<Record<string, Partial<PublicEngineDefaults>>>;
   stt?: PublicSTTSettingsPatch;
   deviceMonitor?: Partial<DeviceMonitorSettings>;
   /** 预热配置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */

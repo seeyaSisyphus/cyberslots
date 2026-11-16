@@ -416,6 +416,11 @@ const PARITY_ALLOWLIST = [
   },
   { symbol: 'RemoteUndoResult', reason: '移端 selections 放宽为 unknown[]（不消费该字段）' },
   { symbol: 'SessionRuntimeView', reason: '字段集一致，仅类型放宽' },
+  {
+    symbol: 'RemoteEngineSettingsCatalog',
+    pair: 'src/shared/remote.ts',
+    reason: '移端把外层映射键从 EngineId 放宽为 string（Partial<Record<string, …>> vs PartialEngineMap），字段集与 canonical 一致',
+  },
 
   // ── 第二条链路（@shared/types ⇄ 移端 protocol.ts）的分叉 ──
   // 绝大部分同形类型已直接从 @shared/* 再导出；以下保留的是「移端把领域类型放宽为 string」的投影视图。

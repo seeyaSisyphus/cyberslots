@@ -12,6 +12,7 @@
  * can import it without pulling in Electron/engine code.
  */
 
+import { engineManifest } from './engines';
 import type { EngineId, PermissionMode } from './types';
 import { engineSupportsAgentPreset } from './engineCapabilities';
 import type { RaceContextRecipe } from './raceContext';
@@ -416,23 +417,8 @@ export interface RaceRoleMode {
  * 就绪态（挂 300s）」已**不再适用**—— 选手/裁判/审计现固定走 standard preset
  *（非持久 tool-bash，见 resolveRoleMode）。
  */
-const READ_ONLY_MODES: Record<EngineId, RaceRoleMode> = {
-  // pi 单独一组：它**没有权限面**（没有可「自动放行」的审批），permissionMode 只是
-  // 惰性字段；但**没有 plan 通道**，必须落 planMode:false 以挂 READONLY_GUARD
-  // （`needsGuard` 的判据）。用中性 'default' 而不是 'auto'，避免向 UI 谎报「自动放行」。
-  pi: { permissionMode: 'default', planMode: false },
-  kimi: { permissionMode: 'auto', planMode: false },
-  dsh: { permissionMode: 'auto', planMode: false },
-  omp: { permissionMode: 'auto', planMode: false },
-  codex: { permissionMode: 'default', planMode: true },
-  opencode: { permissionMode: 'default', planMode: true },
-  claude: { permissionMode: 'default', planMode: true },
-  antigravity: { permissionMode: 'default', planMode: true },
-  qoder: { permissionMode: 'default', planMode: true },
-};
-
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
-  return READ_ONLY_MODES[engine] ?? { permissionMode: 'default', planMode: true };
+  return engineManifest(engine)?.raceReadOnlyMode ?? { permissionMode: 'default', planMode: true };
 }
 
 /**

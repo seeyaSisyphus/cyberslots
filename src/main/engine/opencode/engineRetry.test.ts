@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 
 import { EngineRetryTracker } from './engineRetry';
 
@@ -8,9 +9,14 @@ function harness() {
   let turnId = 0;
   let now = 1_000;
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'opencode-retry-test',
+    engine: 'opencode',
+    emit: (event) => events.push(event),
+  });
   const tracker = new EngineRetryTracker({
     turnId: () => turnId,
-    emit: (event) => events.push(event),
+    ingest: (frame) => kernel.ingest(frame),
     now: () => now,
   });
   return {

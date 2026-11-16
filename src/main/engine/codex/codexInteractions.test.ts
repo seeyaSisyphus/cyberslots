@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { CodexInteractions, type CodexInteractionsHost } from './codexInteractions';
 
 function createHost(overrides: Partial<CodexInteractionsHost> = {}): {
@@ -11,9 +12,13 @@ function createHost(overrides: Partial<CodexInteractionsHost> = {}): {
   const events: EngineEvent[] = [];
   const busyAdd = vi.fn();
   const busyRemove = vi.fn();
-  const host: CodexInteractionsHost = {
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'codex-interactions-test',
+    engine: 'codex',
     emit: (ev) => events.push(ev),
-    emitQuestionRequest: (req) => events.push({ type: 'permission.request', isQuestion: true, ...req }),
+  });
+  const host: CodexInteractionsHost = {
+    kernel,
     getTurnId: () => 3,
     isTurnRunning: () => true,
     isDisposed: () => false,

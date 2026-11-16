@@ -10,6 +10,7 @@
  */
 
 import type { DocumentAttachmentSettings, DocumentModelOverride, EngineId } from '@shared/types';
+import { engineManifest } from '@shared/engines';
 import { documentFailureCache } from './documentFailureCache';
 
 export const DOCUMENT_NATIVE_EXTENSIONS = ['.pdf', '.doc', '.docx', '.xls', '.xlsx'] as const;
@@ -41,23 +42,11 @@ function findOverride(
   );
 }
 
-const CHANNEL_DEFAULT_MODE: Record<EngineId, ((s: DocumentAttachmentSettings) => 'native' | 'extract' | 'auto') | undefined> = {
-  // kimi 只有一个通道（KAP），文档默认档直接取该通道的设置（原按通道二选一已废弃）。
-  kimi: (s) => s.kimiKap,
-  opencode: (s) => s.opencodePdf,
-  codex: undefined,
-  claude: undefined,
-  dsh: undefined,
-  omp: undefined,
-  pi: undefined,
-  antigravity: undefined,
-  qoder: undefined,
-};
-
 function channelDefaultMode(engine: EngineId, settings: DocumentAttachmentSettings): 'native' | 'extract' | 'auto' {
   // 其余引擎当前没有原生文档通道；若未来某 adapter 声明了能力，则走 auto：
   // 有模型元数据就按元数据判定，没有就信任 adapter 声明。
-  return CHANNEL_DEFAULT_MODE[engine]?.(settings) ?? 'auto';
+  const channel = engineManifest(engine)?.documentChannel;
+  return channel ? settings[channel] : 'auto';
 }
 
 /**

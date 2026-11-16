@@ -58,14 +58,13 @@ import type {
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { CanonicalLifecycleKernel } from '../ir';
+import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type {
   CommandCatalogAware,
   Compactable,
   DocumentCapable,
   EngineAdapter,
-  EngineEventSink,
   Forkable,
   InFlightUsageSnapshot,
   NativeInjectable,
@@ -88,17 +87,14 @@ import {
   errMsg,
   firstString,
 } from './opencodeFrames';
-import {
-  decodeOpencodeEngineEventToCanonical,
-  decodeOpencodeToolUpsertFrame,
-} from './opencodeWireDecoder';
+import { decodeOpencodeToolUpsertFrame } from './opencodeWireDecoder';
 import { OpencodeCompactionUsage, type OpencodeTokenBucket } from './opencodeCompactionUsage';
 import { OpencodeFormFlow, type PendingFormFlow } from './opencodeFormFlow';
 import { OpencodeSteerController } from './opencodeSteer';
 import { OpencodeSubagents } from './opencodeSubagents';
 import { OpencodeToolEvents } from './opencodeToolEvents';
 import { splitOpencodeAttachments } from './opencodeAttachments';
-import { buildPermissionAskedEvent } from './opencodePermissionCard';
+import { buildPermissionAskedFrame } from './opencodePermissionCard';
 import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { EngineRetryTracker } from './engineRetry';
 import type { OpencodeServerHost } from './OpencodeServerHost';
@@ -287,7 +283,7 @@ export class OpencodeAdapter
   private turnHadError = false;
   private readonly engineRetry = new EngineRetryTracker({
     turnId: () => this.turnId,
-    emit: (event) => this.emit(event),
+    ingest: (frame) => this.kernel.ingest(frame),
     now: () => Date.now(),
   });
   /** 用户主动点停止 → cancel() 置 true，finishTurn 据此区分 cancelled vs error。 */
@@ -327,13 +323,21 @@ export class OpencodeAdapter
    * 落账，整单 `Form.Answer` 从账推导（`buildFormAnswer`）。
    */
   private readonly questions = new QuestionFlowController<PendingFormFlow>({
-    emit: (event) => this.emit(event),
+    emit: (event) => {
+      if (event.type !== 'permission.resolved') return;
+      this.kernel.ingest({
+        kind: 'permission.resolved',
+        requestId: event.requestId,
+        ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
+        ...(event.note !== undefined ? { note: event.note } : {}),
+      });
+    },
   });
   /** 服务端命令名拦截表（小写 → 清单原始名）。 */
   private serverCommands = new Map<string, string>();
   /** 后台子代理挂起账本（共享件）。 */
   private readonly bg = new BackgroundLedger({
-    emit: (s) => this.emit({ type: 'background.status', ...s }),
+    emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }),
     log: (m, f) => log.info('engine.opencode', m, f),
   });
   /** 自发回合包络标记 + 细分。
@@ -375,16 +379,14 @@ export class OpencodeAdapter
   private get toolTitles(): Map<string, string> {
     return this.toolEvents.toolTitles;
   }
-  /** **主工具卡 + 压缩卡控制器**（共享壳 `CanonicalLifecycleKernel` / `ToolCardController`）：
+  /** **主工具卡 + 压缩卡控制器**（共享壳 `TurnLifecycleKernel` / `ToolCardController`）：
    *  每条 `tool.upsert` 均通过显式 `mode: 'patch' | 'snapshot'` 决定部分补丁或全量快照，
    *  消除全局模式开关。
    *
    *  `SUBAGENT_TOOL` 的非终态/普通终态帧自有 `openedChildCards` / `bgTaskCards.settled` 守卫，
    *  不入本台账（避免 `receipt`/`background` 在合并态回吐给终态帧）。 */
-  private readonly kernel: CanonicalLifecycleKernel;
+  private readonly kernel: TurnLifecycleKernel;
   private readonly toolCards: ToolCardController;
-  private readonly emitSink: EngineEventSink;
-  private readonly emit: EngineEventSink;
   /** run-time 实时引导、inbox 确认与撤回状态机。 */
   private readonly steers: OpencodeSteerController;
   /** 单测私有桥接：保留 `pendingSteerAck` 读取入口。 */
@@ -392,22 +394,24 @@ export class OpencodeAdapter
     return this.steers.pendingSteerAck;
   }
 
+  private static nextKernelSeq = 0;
+
   constructor(
     private readonly opts: OpencodeAdapterOptions,
     private readonly host: OpencodeServerHostLike,
     private readonly hub: OpencodeEventHubLike,
-    emit: EngineEventSink,
+    emit: EmittedEventSink,
   ) {
-    this.emitSink = emit;
-    this.kernel = new CanonicalLifecycleKernel({
-      emit: (ev) => this.emitSink(ev),
+    this.kernel = new TurnLifecycleKernel({
+      sessionId: opts.resumeSessionId ?? `opencode:${opts.cwd}#${++OpencodeAdapter.nextKernelSeq}`,
+      engine: 'opencode',
+      emit,
       toolCardOptions: {
         cleanTitle: 'never',
         settledGuard: true,
       },
     });
     this.toolCards = this.kernel.toolCards;
-    this.emit = (ev) => this.kernel.ingest(decodeOpencodeEngineEventToCanonical(ev));
     this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
@@ -420,7 +424,6 @@ export class OpencodeAdapter
       isDisposed: () => this.disposed,
       getContextWindow: (modelId) => this.entryOf(modelId)?.contextWindow,
       toolCards: this.toolCards,
-      emit: (ev) => this.emit(ev),
       emitUsageUpdate: (u) => {
         this.kernel.ingest({ kind: 'usage.update', ...u });
       },
@@ -434,7 +437,7 @@ export class OpencodeAdapter
       isDisposed: () => this.disposed,
       subscribeHub: (dir, sid, fn) => this.hub.subscribe(dir, sid, fn),
       toolCards: this.toolCards,
-      emit: (ev) => this.emit(ev),
+      ingest: (frame) => this.kernel.ingest(frame),
       emitToolSingle: (frame) => this.kernel.ingest(decodeOpencodeToolUpsertFrame(frame, 'snapshot')),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       settleBg: (bgOpts) => this.bg.settle(bgOpts),
@@ -452,7 +455,7 @@ export class OpencodeAdapter
       isDisposed: () => this.disposed,
       isUnattended: () => this.opts.unattended === true,
       questions: this.questions,
-      emit: (ev) => this.emit(ev),
+      kernel: this.kernel,
       emitQuestionRequest: (req) => {
         this.kernel.ingest({ kind: 'permission.request', ...req, isQuestion: true });
       },
@@ -495,9 +498,9 @@ export class OpencodeAdapter
       hasActiveTurn: () => this.turnActive,
       ensureLive: () => this.ensureLive(),
       buildAttachments: (attachments) => this.buildAttachments(attachments),
-      emit: (ev) => this.emit(ev),
+      ingest: (frame) => this.kernel.ingest(frame),
       emitSteerConfirmed: (turnId, messageId) => {
-        this.emit({ type: 'steer.confirmed', turnId, messageId });
+        this.kernel.ingest({ kind: 'steer.confirmed', turnId, messageId });
       },
       api: (path, init, timeoutMs) => this.api(path, init, timeoutMs),
     });
@@ -511,7 +514,7 @@ export class OpencodeAdapter
   // ------------------------------------------------------------ lifecycle
 
   async start(): Promise<{ engineSessionId: string }> {
-    this.emit({ type: 'session.status', status: 'starting' });
+    this.kernel.setStatus('starting');
     // 启动链路含多个 await 长阻塞阶段，且 UI 在 start() resolve 前停在「启动中」。
     // 若某一环挂起，由外层 deadline 兜底：超时杀掉进程，避免僵尸 serve 毒害后续会话。
     return withDeadline(this.startInner(), OPENCODE_START_DEADLINE_MS, () => {
@@ -552,8 +555,8 @@ export class OpencodeAdapter
         const dir = firstString((data?.location as Json | undefined)?.directory);
         if (dir) this.applyDirectoryMove(dir);
       } else if (!this.opts.quietResumeFallback) {
-        this.emit({
-          type: 'error',
+        this.kernel.ingest({
+          kind: 'error',
           source: 'engine',
           message: L(`会话恢复失败（HTTP ${res.status}），已新建会话继续`, `Session resume failed (HTTP ${res.status}) — started a new session to continue`),
         });
@@ -587,12 +590,12 @@ export class OpencodeAdapter
       });
     }
     this.emitModels();
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 服务端命令清单 → 斜杠面板「引擎命令」组 + prompt 拦截表。best effort。
     await this.refreshCommands().catch(() => undefined);
     // 恢复会话补推上下文水位（v2 resume 不回推 usage）。
     if (resumed) void this.backfillContextUsage();
-    this.emit({ type: 'session.status', status: 'idle' });
+    this.kernel.setStatus('idle');
     return { engineSessionId: this.sessionID };
   }
 
@@ -606,19 +609,19 @@ export class OpencodeAdapter
       // 回合进行中服务器停机 = 真错误。**必须带 code/transient**：① 瞬时故障
       //（下次发送自动重启续接），不带则文案里的「中断」命中终态黑名单→永不重试；
       // ② turnError 是单槽，看门狗强杀路径也会走到这里，不带标记会覆盖掉那条。
-      this.emit({
-        type: 'error',
+      this.kernel.ingest({
+        kind: 'error',
         source: 'engine',
         code: 'server-exited',
         transient: true,
         message: L('opencode server 进程退出，当前回合中断（下次发送自动重启续接）', 'opencode server exited — current turn interrupted (auto-restarts on next send)'),
       });
-      this.emit({ type: 'session.status', status: 'error', detail: 'server-exited' });
+      this.kernel.setStatus('error', 'server-exited');
       // 自发回合 turnDone 为空，占位收尾且保持 error
       this.turnDone ??= () => undefined;
       this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
     } else {
-      this.emit({ type: 'session.status', status: 'closed', detail: 'server-stopped' });
+      this.kernel.setStatus('closed', 'server-stopped');
     }
   }
 
@@ -635,8 +638,6 @@ export class OpencodeAdapter
     this.dirUnsub?.();
     this.dirUnsub = undefined;
     this.subagents.disposeAll();
-    // 释放 = 本代工具卡账作废（对齐其余引擎的 dispose 清账点；此后只可能是迟到帧兜底）。
-    this.toolCards.clear();
     this.steers.disposeAll();
     this.hostExitUnsub?.();
     this.hostExitUnsub = undefined;
@@ -647,6 +648,8 @@ export class OpencodeAdapter
     // DELETE 会把用户「稍后回这个会话继续答」的可能性一并抹掉。真正的「不再等应答」
     // 由 cancel()（用户主动停止）与引擎侧的会话关闭兜底。
     this.questions.clear();
+    // 释放 = 本代内核与工具卡账作废（对齐其余引擎的 dispose 清账点；此后只可能是迟到帧兜底）。
+    this.kernel.dispose({ settleOpenTurn: false });
     this.turnWatchdog.disarm();
     this.turnDone?.();
     this.turnDone = undefined;
@@ -822,7 +825,7 @@ export class OpencodeAdapter
       }))
       .filter((c) => c.name);
     this.serverCommands = new Map(commands.map((c) => [c.name.toLowerCase(), c.name]));
-    if (commands.length) this.emit({ type: 'commands.update', commands });
+    if (commands.length) this.kernel.ingest({ kind: 'commands.update', commands });
   }
 
   /**
@@ -845,8 +848,7 @@ export class OpencodeAdapter
     // 迟到收尾，终态路径走 openAndSettle 单帧兜底（不丢卡）；这里清空只防跨回合
     // toolCallId 空间与台账无界增长。
     this.toolCards.clear();
-    this.emit({ type: 'turn.started', turnId });
-    this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.beginPrompt({ turnId });
     this.bg.drain();
 
     try {
@@ -867,7 +869,7 @@ export class OpencodeAdapter
     } finally {
       this.turnWatchdog.disarm();
       this.turnDone = undefined;
-      if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+      if (!this.disposed) this.kernel.setStatus('idle');
     }
   }
 
@@ -887,8 +889,8 @@ export class OpencodeAdapter
   private onTurnWatchdogFire(min: number): void {
     if (!this.turnActive) return;
     log.warn('engine.opencode', 'turn watchdog fired — no SSE activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
-    this.emit({
-      type: 'error',
+    this.kernel.ingest({
+      kind: 'error',
       turnId: this.turnId,
       source: 'client',
       message: L(`opencode 回合无响应（${min} 分钟无活动），已发送中断信号`, `opencode turn unresponsive (no activity for ${min} min) — interrupt sent`),
@@ -903,8 +905,8 @@ export class OpencodeAdapter
   private onTurnWatchdogKill(): void {
     if (!this.turnActive) return;
     log.warn('engine.opencode', 'interrupt failed to recover the turn — restarting shared opencode server', { sessionId: this.sessionID });
-    this.emit({
-      type: 'error',
+    this.kernel.ingest({
+      kind: 'error',
       turnId: this.turnId,
       source: 'client',
       message: L('opencode 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'opencode interrupt ineffective — engine killed (session auto-resumes on next message)'),
@@ -924,7 +926,7 @@ export class OpencodeAdapter
     // 引擎侧必须一并取消：v2 的 pending 表单 Cache `timeToLive = infinity`
     //（`core/form.ts`），不取消就永不回收，中断后模型仍卡在 question 工具上。
     this.questions.settleOpen('cancel', {
-      emitResolved: (state) => this.emit({ type: 'permission.resolved', requestId: state.requestId }),
+      emitResolved: (state) => this.kernel.ingest({ kind: 'permission.resolved', requestId: state.requestId }),
       clearFlows: true,
       onFlowCleared: (_flowId, flow) => {
         // 带 message 的 DELETE：question 工具据此返回 ToolFailure（模型可见反馈、继续），
@@ -962,7 +964,7 @@ export class OpencodeAdapter
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.kernel.ingest({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 切到 auto/yolo 时自动应答所有挂起的权限请求（纯权限轴行为）。
     if (mode === 'auto' || mode === 'yolo') {
       for (const id of [...this.pendingPermissions]) {
@@ -974,7 +976,7 @@ export class OpencodeAdapter
   /** plan 轴独立开关：下条 prompt 前的 syncSessionSelection 生效；权限档原样保留。 */
   async setPlanMode(active: boolean): Promise<void> {
     this.plan = active;
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
 
   /**
@@ -1025,8 +1027,8 @@ export class OpencodeAdapter
     const routeSession = this.childSessionByPermission.get(requestId) ?? this.sessionID;
     this.pendingPermissions.delete(requestId);
     this.childSessionByPermission.delete(requestId);
-    this.emit({ type: 'permission.resolved', requestId, optionId: optionId ?? 'reject', note });
-    if (this.turnActive) this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.ingest({ kind: 'permission.resolved', requestId, optionId: optionId ?? 'reject', note });
+    if (this.turnActive) this.kernel.setStatus('running');
     void this.api(ocV2SessionRoute(routeSession, `permission/${encodeURIComponent(requestId)}/reply`), {
       method: 'POST',
       body: JSON.stringify(note ? { decision, message: note } : { decision }),
@@ -1052,10 +1054,10 @@ export class OpencodeAdapter
       return;
     }
     this.pendingPermissions.add(id);
-    // 卡片载荷下沉为纯函数（`opencodePermissionCard.buildPermissionAskedEvent`）：
+    // 卡片载荷下沉为纯函数（`opencodePermissionCard.buildPermissionAskedFrame`）：
     // action 作标题、resources 逐行进正文、缺省 body 必须是 undefined。
-    this.emit(buildPermissionAskedEvent(d, id, this.turnId));
-    this.emit({ type: 'session.status', status: 'awaiting' });
+    this.kernel.ingest(buildPermissionAskedFrame(d, id, this.turnId));
+    this.kernel.setStatus('awaiting');
     this.turnWatchdog.pause();
   }
 
@@ -1082,8 +1084,8 @@ export class OpencodeAdapter
     await this.ensureLive();
     const res = await this.api(ocV2SessionRoute(this.sessionID, 'compact'), { method: 'POST', body: '{}' });
     if (!res.ok) {
-      this.emit({
-        type: 'error',
+      this.kernel.ingest({
+        kind: 'error',
         source: 'engine',
         message: L('压缩失败 (HTTP ' + res.status + ')', 'Compaction failed (HTTP ' + res.status + ')'),
       });
@@ -1140,7 +1142,7 @@ export class OpencodeAdapter
     const prev = this.currentDirectory;
     this.currentDirectory = next;
     // SessionManager 据此更新 meta.cwd/engineSessionCwd，并重置跨根的变更台账。
-    this.emit({ type: 'session.meta', patch: { cwd: next, engineSessionCwd: next } });
+    this.kernel.ingest({ kind: 'session.meta', patch: { cwd: next, engineSessionCwd: next } });
     log.info('engine.opencode', 'session working directory changed', { sessionId: this.sessionID, prev, next });
     // 命令清单按 location 解析；目录/表单读取都走 api()（已用 currentDirectory），无需另拉。
     void this.refreshCommands().catch(() => undefined);
@@ -1217,11 +1219,12 @@ export class OpencodeAdapter
       await this.reconcileDirectoryFromServer();
       return;
     }
+    if (this.boundGen !== -1) this.kernel.advanceEpoch();
     this.catalog = await this.host.getCatalog();
     const res = await this.api(ocV2SessionRoute(this.sessionID));
     if (!res.ok) {
       this.sessionID = await this.createSession();
-      this.emit({ type: 'session.meta', patch: { engineSessionId: this.sessionID } });
+      this.kernel.ingest({ kind: 'session.meta', patch: { engineSessionId: this.sessionID } });
     } else {
       // 换代/断线期间可能错过 `session.moved` —— 以服务端 location 对账。
       const data = (res.json as Json | undefined)?.data as Json | undefined;
@@ -1282,8 +1285,8 @@ export class OpencodeAdapter
           // 错误体可能回显 prompt / URL 令牌，而消息随后会落盘并进 RPC，
           // 一旦原样下去就是「凭据进 RPC」红线（契约 36）。
           const raw = normalizeErrorRaw((err.response as Json | undefined)?.body);
-          this.emit({
-            type: 'error',
+          this.kernel.ingest({
+            kind: 'error',
             turnId: this.turnId,
             source: 'provider',
             message: String(err.message ?? L('未知引擎错误', 'Unknown engine error')),
@@ -1320,14 +1323,14 @@ export class OpencodeAdapter
         const delta = String(d.delta ?? '');
         if (!delta) return;
         for (const p of this.splitter.push(delta)) {
-          this.emit({ type: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
+          this.kernel.ingest({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
         }
         return;
       }
       case 'session.reasoning.delta': {
         if (this.cancelRequested || !this.turnActive) return;
         const delta = String(d.delta ?? '');
-        if (delta) this.emit({ type: 'thinking.delta', turnId: this.turnId, text: delta });
+        if (delta) this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text: delta });
         return;
       }
       // 引擎确认「这条输入真的被消费了」—— steer 的**唯一**确认锚点。
@@ -1463,12 +1466,11 @@ export class OpencodeAdapter
     // （把「未送达」冒充成「已送达」）。
     if (stopReason === 'cancelled') this.steers.cancelUnconsumedSteers();
     for (const p of this.splitter.flush()) {
-      this.emit({ type: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
+      this.kernel.ingest({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
     }
     const usage = this.usage.finishTurnUsage();
     const durationMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined;
-    this.emit({
-      type: 'turn.ended',
+    this.kernel.emitTurnEnded({
       turnId: this.turnId,
       stopReason,
       usage,
@@ -1510,8 +1512,8 @@ export class OpencodeAdapter
     // 收尾走 openAndSettle 单帧兜底。工具名/标题缓存刻意不清 —— 接续回合里的同一调用
     // 仍要靠它们补 name/title。
     this.toolCards.clear();
-    this.emit({ type: 'turn.started', turnId });
-    this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.emitTurnStarted(turnId);
+    this.kernel.setStatus('running');
   }
 
   private settleTurn(promptReason: string): void {
@@ -1527,11 +1529,11 @@ export class OpencodeAdapter
     this.finishTurn('background', this.envelopeKind ?? 'task');
     this.turnDone = prev;
     // 无在途 prompt 且非抢跑代收时补发 idle
-    if (emitIdle && !prev && !this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+    if (emitIdle && !prev && !this.disposed) this.kernel.setStatus('idle');
   }
 
   private emitModels(): void {
-    this.emit({ type: 'models.update', current: this.modelId, available: this.catalog.models.map((m) => m.slug) });
+    this.kernel.ingest({ kind: 'models.update', current: this.modelId, available: this.catalog.models.map((m) => m.slug) });
   }
 
   private entryOf(slug: string): (typeof this.catalog.models)[number] | undefined {

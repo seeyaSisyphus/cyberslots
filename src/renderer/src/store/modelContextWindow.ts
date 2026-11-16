@@ -1,4 +1,5 @@
 import { isContextOverflow } from '@shared/contextWindowNotice';
+import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
 import { qoderContextWindowFromModelId } from '@shared/qoderModel';
 import type { EngineId, KimiCatalogModel } from '@shared/types';
 
@@ -22,18 +23,20 @@ export function contextWindowForModel(
   kimiCatalog?: ReadonlyArray<KimiCatalogModel>,
 ): number | undefined {
   if (!modelId || !engine) return undefined;
-  const readers: Record<EngineId, () => number | undefined> = {
-    kimi: () => kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ?? snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize,
-    omp: () => snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
-    opencode: () => snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
-    dsh: () => snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
-    pi: () => snap.piModels.find((m) => m.slug === modelId)?.contextWindow,
-    antigravity: () => snap.antigravityModels.find((m) => m.slug === modelId)?.contextWindow,
-    qoder: () => snap.qoderModels.find((m) => m.slug === modelId)?.contextWindow ?? qoderContextWindowFromModelId(modelId) ?? 1_000_000,
-    codex: () => snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow,
-    claude: () => undefined,
+  const source = engineManifest(engine)?.modelCatalogSource;
+  if (!source) return undefined;
+  const readers: Record<EngineModelCatalogSource, () => number | undefined> = {
+    'kimi-catalog': () => kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ?? snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize,
+    'omp-catalog': () => snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
+    'opencode-catalog': () => snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
+    'dsh-catalog': () => snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
+    'pi-probe': () => snap.piModels.find((m) => m.slug === modelId)?.contextWindow,
+    'antigravity-probe': () => snap.antigravityModels.find((m) => m.slug === modelId)?.contextWindow,
+    'qoder-probe': () => snap.qoderModels.find((m) => m.slug === modelId)?.contextWindow ?? qoderContextWindowFromModelId(modelId) ?? 1_000_000,
+    'codex-config': () => snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow,
+    'claude-aliases': () => undefined,
   };
-  return readers[engine]?.();
+  return readers[source]();
 }
 
 

@@ -138,7 +138,6 @@ function makeRouterHarness(opts: {
       batchTimer = t;
     },
     getEngineEventTap: () => opts.tap,
-    failDroppedRemoteOps: () => undefined,
     bgTasksFor: () => undefined,
     withSessionTurnId: (_id, ev) => ev,
     observeAgyRecovery: () => undefined,

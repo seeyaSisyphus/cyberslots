@@ -73,7 +73,6 @@
     104,
     105,
     106,
-    107,
     108,
     109,
     110,
@@ -111,7 +110,6 @@
     153,
     155,
     156,
-    157,
     159,
     160,
     161,
@@ -210,7 +208,6 @@
     329,
     330,
     337,
-    339,
     341,
     348,
     353,
@@ -717,6 +714,13 @@
       "reason": "补 487 强绑定",
       "unbound": 269,
       "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-16",
+      "reason": "Tighten after Milestone 3 engine manifest and plugin consolidation",
+      "unbound": 266,
+      "newlyBound": 3,
       "regressed": 0
     }
   ]
