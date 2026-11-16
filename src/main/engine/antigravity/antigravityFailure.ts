@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { L } from '../../i18n';
 import { antigravityDiagnostic } from './antigravityProtocol';
 
-const TERMINAL_FAILURE_PATTERN = /(?:^|\n)\s*⚠?\s*Agent execution terminated due to error\.\s*$/i;
+const TERMINAL_FAILURE_PATTERN = /(?:^|\n)\s*⚠?\s*(?:Agent execution terminated due to error\.|NOT_FOUND \(code 404\): Requested entity was not found\.)\s*$/i;
 const LOG_TAIL_BYTES = 128 * 1024;
 
 export type AntigravityFailureKind = 'location' | 'quota' | 'auth' | 'upstream';
@@ -69,7 +69,7 @@ export function antigravityFailureError(detail?: AntigravityFailureDetail): Anti
   };
 }
 
-/** agy 会把部分上游错误压成普通 assistant 文本 + end_turn；只认完整终止句。 */
+/** agy 会把部分上游错误压成普通 assistant 文本 + end_turn；只认末尾完整的终止句或官方状态行。 */
 export function antigravityTerminalFailure(text: string): string | undefined {
   return TERMINAL_FAILURE_PATTERN.exec(text)?.[0].trim();
 }
@@ -88,7 +88,7 @@ export function parseAntigravityFailureLog(text: string): AntigravityFailureDeta
   for (const line of lines.reverse()) {
     const locationPhrase = /User location is not supported for the API use\.|Your location is not eligible for this service at this time\./i.exec(line);
     if (locationPhrase) return locationError(locationPhrase[0]);
-    const match = /((?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INTERNAL|UNAVAILABLE)\b.*)$/i.exec(line);
+    const match = /((?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|NOT_FOUND|INTERNAL|UNAVAILABLE)\b.*)$/i.exec(line);
     if (!match?.[1]) continue;
     const raw = match[1];
     if (/LOCATION_NOT_ELIGIBLE/i.test(raw)) return locationError(raw);

@@ -527,6 +527,38 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
   });
 
+  it('agy 1.5.9 NOT_FOUND 没有通用终止句时也按实际上游错误收口', async () => {
+    const geminiHome = mkdtempSync(join(tmpdir(), 'agy-gemini-not-found-'));
+    cleanups.push(async () => rmSync(geminiHome, { recursive: true, force: true }));
+    const h = harness({
+      promptHandler: `
+        const path = require('node:path');
+        const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+        fs.appendFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), 'E1116 12:45:31.293253 731 errorreport.go:307] agent executor error: generating and executing: NOT_FOUND (code 404): Requested entity was not found.\\n');
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已完成部分修改。\\n' } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ NOT_FOUND (code 404): Requested entity was not found.\\n' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+      responseHandler: `
+        if (message.method === 'initialize') {
+          const path = require('node:path');
+          const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), '');
+        }
+      `,
+      adapter: { env: { ...process.env, GEMINI_HOME: geminiHome } },
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('continue');
+    const error = of(h.events, 'error').at(-1);
+    expect(error).toMatchObject({ code: 'antigravity-upstream-terminated' });
+    expect(error?.message).toContain('NOT_FOUND (code 404): Requested entity was not found.');
+    expect(error?.quotaExhausted).toBeUndefined();
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+    expect(of(h.events, 'turn.ended').at(-1)?.quotaExhausted).toBeUndefined();
+  });
+
   it('agy 通用终止句按失败收口，不再伪装成正常完成', async () => {
     const h = harness({
       promptHandler: `

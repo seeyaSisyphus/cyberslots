@@ -31,6 +31,21 @@ describe('antigravityFailure · 通用终止与真实错误提取', () => {
     expect(antigravityTerminalFailure('Agent execution terminated due to error. 这只是引用。')).toBeUndefined();
   });
 
+  it('识别 agy 1.5.9 末尾的 NOT_FOUND 终止状态，正文引用不误判', () => {
+    const notice = '⚠ NOT_FOUND (code 404): Requested entity was not found.';
+    expect(antigravityTerminalFailure(`已完成部分修改。\n${notice}\n`)).toBe(notice);
+    expect(antigravityTerminalFailure(`${notice} 这只是引用。`)).toBeUndefined();
+  });
+
+  it('从真实 404 日志提取上游失败，不误判为额度耗尽', () => {
+    const detail = parseAntigravityFailureLog(
+      'E1116 12:45:31.293253 731 errorreport.go:307] agent executor error: generating and executing: NOT_FOUND (code 404): Requested entity was not found.',
+    );
+    expect(detail).toEqual({ kind: 'upstream', detail: 'NOT_FOUND (code 404): Requested entity was not found.' });
+    expect(antigravityFailureError(detail)).toMatchObject({ code: 'antigravity-upstream-terminated' });
+    expect(antigravityFailureError(detail).quotaExhausted).toBeUndefined();
+  });
+
   it('从真实 400 日志提取地区限制，而不是只显示通用终止', () => {
     const log = 'E1110 16:24:53.739492 684 errorreport.go:273] agent executor error: generating and executing: FAILED_PRECONDITION (code 400): User location is not supported for the API use.';
     expect(parseAntigravityFailureLog(log)).toEqual({

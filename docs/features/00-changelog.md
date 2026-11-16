@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-16 追加（Antigravity 上游 `NOT_FOUND` 被误报为正常完成 —— 官方 404 状态行纳入终止识别 · 日志解析归入上游失败，纯代码 bug 修复，不新增功能条目）**：用户附手机端截图询问「那个404错误是cyberslots切换agy账号后上下文接续的问题吗」。核对主进程与 agy ACP 日志：切号已成功（账号 5 新建会话 `resumed:false`，交接种子 57,609 字），新会话正常执行约 10 分钟后上游在生成阶段返回 `NOT_FOUND (code 404): Requested entity was not found.`，不是旧会话跨账号恢复失败。缺陷在 `antigravityFailure.ts` 只识别通用终止句 `⚠ Agent execution terminated due to error.`；agy 1.5.9 仅输出末尾 `⚠ NOT_FOUND (code 404)…` 时未被识别，回合以正常 `end_turn` 收口并播报任务完成。
+> - **修复** —— `TERMINAL_FAILURE_PATTERN` 增加官方 404 状态行（只认消息末尾，正文引用不误判）；日志白名单增加 `NOT_FOUND`，映射为 `antigravity-upstream-terminated`，且不置位 `quotaExhausted`、不触发自动切号。切号与上下文交接逻辑未改。
+> - **关键文件** —— `src/main/engine/antigravity/antigravityFailure.ts`、`src/main/engine/antigravity/antigravityFailure.test.ts`、`src/main/engine/antigravity/AntigravityAdapter.test.ts`。
+> - **验证** —— 原实现下新增 3 例精准转红；修复后定向 5 个测试文件 / 90 例全绿；反向破坏终止识别后用例再次转红；`npm run typecheck` 四配置 + 静态守卫链通过；按契约 417 **未跑全量**。**待用户实测**：下次 agy 再返回同类 404 时应显示红色上游错误，不再播报任务完成，也不自动切号。
+> - **行为口诀**：**「404 状态行也是终止句，失败不报完成、额度标记不乱挂」**。
+>
+> 最后更新：2026-11-16（**Antigravity 上游 `NOT_FOUND` 误报正常完成** —— 官方 404 状态行纳入终止识别 · 日志归入上游失败 · 不触发切号 · 定向 90 例全绿，待用户实测）
+
 > 🆕 **2026-11-16 追加（Antigravity `session/load` 异步重放污染新回合 —— 无回放 `session/resume` 优先 · 重放静默收敛后才派发 · 转录旁路游标补齐，功能设计遗漏补齐 + 两处恢复路径收口，详见 [index.md](index.md) 与 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) §16 同日条目）**：用户发「**现在能对标chrome devtools了吗**」后发现自己的提问气泡下方先冒出一大段历史回复（截图里「已完成两位审核子代理反馈的全部 Blocker / Major / Minor 问题修复…」整段），追问「**你看位置却跑到了上面，分析原因**」。取证（会话消息库 + agy ACP 日志）：发问前的转录游标同步走了 `session/load`，agy 的 `session/load` **先回 RPC 结果、再在后台把历史逐帧重推**（现场 21:15:39 回包、21:15:50 才收流，约 11 秒）；适配器只在 `endReplay()` 后留 50ms 结算窗，且 `prompt()` 起跑前直接 `cancelReplaySettlements()` 把抑制计数清零，迟到重放帧因此全部以新 `turnId` 落库（turn 25 开头 292 条、203 个工具卡；turn 18 同形漏了 5 段）。判据：设计只规划了「开窗抑制 + 固定 50ms」，**未规划「回放可能晚于 RPC 结果持续推流」**，也未把已支持的无回放 `session/resume` 用到游标同步上 —— 属**功能设计遗漏 + 两处恢复路径设计不一致收口**。
 > - **① 无回放恢复优先（`antigravityAcp.ts`、`AntigravityAdapter.ts`）** —— 新增 `resumeOrLoadAntigravitySession`：支持 `session/resume` 时一律先走不回放历史的分支，仅在 auth / restricted 之外的 `unavailable` 错误上回退 `session/load`；发问前游标同步、权限重签 respawn、`setModel` 的 systemPrompt 重载三处统一改走该助手，只有回退才按「有重放」开窗。
 > - **② 重放静默收敛后再派发（`antigravityTurnSuppression.ts`、`AntigravityAdapter.prompt`）** —— 废除固定 50ms 盲窗：无内容帧且 `expectReplay:false` 时**同步结算**；有重放时 `initialQuietMs = 50` 起手、每帧非元信息 `session/update` 顺延 `activeQuietMs = 1200`、硬上限 `maxSettleMs = 25_000`（测试经 `replayQuietMs` 注入）。`replay > 0` 期间一切非元信息帧（含既有 `toolCallId` 的原位刷新）一律抑制并续窗，不再被 `existingToolUpdate` 绕过；`prompt()` 改 `waitForReplaySettled()` 等安静后再派发，`cancel()` / `dispose()` 经 `cancelGeneration` 立即唤醒并放弃派发。
