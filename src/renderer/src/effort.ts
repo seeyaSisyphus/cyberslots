@@ -15,8 +15,9 @@
 
 import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type PiConfigModelView, type QoderCatalogModelView } from '@shared/types';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
+import { engineEffortStrategy, type EffortSelectionStrategy } from '@shared/engines';
 import type { AntigravityCatalogModelView } from '@shared/antigravity';
-import { acpEffortModels, acpEffortSelectionSupported, resolveAcpEffortSelection } from './components/antigravityEffort';
+import { acpEffortModels, resolveAcpEffortSelection } from './components/antigravityEffort';
 
 /** codex 系通用四档（无 catalog 声明时的兜底值域）—— 与共享
  *  `CODEX_FALLBACK_EFFORTS` 同源（主进程目录水合 / 远端兜底 / 渲染层解析）。 */
@@ -94,8 +95,8 @@ function resolveCatalogVariantEffort(
   return finalize(undefined, options, options[0]!, false);
 }
 
-const EFFORT_RESOLVERS: Record<EngineId, (ctx: EffortResolveContext) => EffectiveEffort | undefined> = {
-  kimi: (ctx) => {
+const EFFORT_RESOLVERS: Record<EffortSelectionStrategy, (ctx: EffortResolveContext) => EffectiveEffort | undefined> = {
+  'kimi-catalog': (ctx) => {
     // 值域优先取 KAP 目录（引擎权威面，含未在 config.toml 声明过的模型；off 行
     // 规则两侧共用 @shared/kimiEfforts，不会分叉）；目录无该 id 时回落 config
     // 别名表，兜住用户自建别名。
@@ -108,7 +109,7 @@ const EFFORT_RESOLVERS: Record<EngineId, (ctx: EffortResolveContext) => Effectiv
   },
   // omp（RPC 协议的 oh-my-pi）档位面 = off/auto + 目录 thinking[] 精细档；
   // 非 reasoning 模型无档位面。
-  omp: (ctx) => {
+  'omp-runtime-or-catalog': (ctx) => {
     // 运行时推送的 thinking configOptions 优先（精细档 = off/auto/high/max 等）
     // —— 但该值域是「模型相关」的：thinking[] 随模型变化，而切模型后引擎不保证
     // 回推 config_option_update。快照带 model 归属时必须与当前模型一致才可用。
@@ -125,13 +126,13 @@ const EFFORT_RESOLVERS: Record<EngineId, (ctx: EffortResolveContext) => Effectiv
     const options = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
     return finalize(ctx.override, options, options[options.length - 1]!);
   },
-  claude: (ctx) =>
+  'claude-static': (ctx) =>
     // 固定五档；未显选时展示默认 max —— 下发即 /effort 显式设置。
     finalize(ctx.override, CLAUDE_EFFORTS, 'max'),
-  opencode: (ctx) =>
+  'opencode-catalog': (ctx) =>
     // 目录没有默认档字段：未显选时展示首个 variant 仅作预览，explicit=false。
     resolveCatalogVariantEffort(ctx.opencodeCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override),
-  pi: (ctx) => {
+  'pi-runtime-or-catalog': (ctx) => {
     // 运行时 `thinking.update`（带 model 归属）优先。
     if (
       ctx.ompThinking?.available.length &&
@@ -145,10 +146,10 @@ const EFFORT_RESOLVERS: Record<EngineId, (ctx: EffortResolveContext) => Effectiv
     if (options.length < 2) return undefined;
     return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
   },
-  dsh: (ctx) =>
+  'dsh-catalog': (ctx) =>
     // 值域 = session/modelCatalog 目录 reasoning.efforts。
     resolveCatalogVariantEffort(ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override),
-  codex: (ctx) => {
+  'codex-config': (ctx) => {
     // 与 codex 自身优先级一致：override → 配置 model_reasoning_effort → catalog 模型默认 → medium → 值域末档。
     const entry = ctx.codexCatalog.find((m) => m.slug === ctx.activeModel);
     const options = entry?.efforts ?? EFFORTS;
@@ -157,12 +158,123 @@ const EFFORT_RESOLVERS: Record<EngineId, (ctx: EffortResolveContext) => Effectiv
     }
     return finalize(undefined, options, options[options.length - 1]!);
   },
-  antigravity: resolveAcpEffort,
-  qoder: resolveAcpEffort,
+  'acp-runtime-or-catalog': resolveAcpEffort,
 };
 
 export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffort | undefined {
-  if (!ctx.engine) return undefined;
-  if (acpEffortSelectionSupported(ctx.engine)) return resolveAcpEffort(ctx);
-  return EFFORT_RESOLVERS[ctx.engine]?.(ctx);
+  const strategy = engineEffortStrategy(ctx.engine);
+  return strategy ? EFFORT_RESOLVERS[strategy](ctx) : undefined;
+}
+
+export interface PickedModelEffortContext {
+  engine: EngineId | undefined;
+  modelId: string;
+  codexCatalog: readonly CodexCatalogModel[];
+  codexDefaultEffort?: string;
+  ompCatalog?: OmpCatalog | null;
+  opencodeCatalog?: OpencodeCatalog | null;
+  dshCatalog?: DshCatalog | null;
+  piModels: readonly PiConfigModelView[];
+  antigravityModels: readonly AntigravityCatalogModelView[];
+  qoderModels: readonly QoderCatalogModelView[];
+  kimiCatalog?: ReadonlyArray<KimiCatalogModel>;
+  kimiModels: ReadonlyArray<KimiConfigModel>;
+  ompThinking?: { model?: string; available: string[]; current?: string };
+}
+
+export interface PickedModelEffortResult {
+  newOptions: string[];
+  defaultEffort?: string;
+  domainKnown: boolean;
+}
+
+const PICKED_MODEL_EFFORT_RESOLVERS: Record<
+  EffortSelectionStrategy,
+  (ctx: PickedModelEffortContext) => PickedModelEffortResult
+> = {
+  'omp-runtime-or-catalog': (ctx) => {
+    const oEntry = ctx.ompCatalog?.models.find((c) => c.slug === ctx.modelId);
+    const rtOptions =
+      ctx.ompThinking?.model === ctx.modelId && ctx.ompThinking.available.length
+        ? ctx.ompThinking.available
+        : undefined;
+    if (rtOptions) {
+      return { newOptions: [...rtOptions], defaultEffort: rtOptions[rtOptions.length - 1], domainKnown: true };
+    }
+    if (oEntry) {
+      if (oEntry.reasoning !== false) {
+        const newOptions = oEntry.efforts?.length ? [...OMP_BASE_EFFORTS, ...oEntry.efforts] : [...OMP_BASE_EFFORTS];
+        return { newOptions, defaultEffort: newOptions[newOptions.length - 1], domainKnown: true };
+      }
+      return { newOptions: [], domainKnown: true };
+    }
+    return { newOptions: [], domainKnown: false };
+  },
+  'opencode-catalog': (ctx) => {
+    const ocEntry = ctx.opencodeCatalog?.models.find((c) => c.slug === ctx.modelId);
+    const newOptions = ocEntry?.efforts ? [...ocEntry.efforts] : [];
+    return {
+      newOptions,
+      defaultEffort: ocEntry?.defaultEffort ?? newOptions[0],
+      domainKnown: !!ocEntry,
+    };
+  },
+  'dsh-catalog': (ctx) => {
+    const dEntry = ctx.dshCatalog?.models.find((m) => m.slug === ctx.modelId);
+    return {
+      newOptions: dEntry?.efforts ? [...dEntry.efforts] : [],
+      defaultEffort: dEntry?.defaultEffort,
+      domainKnown: !!dEntry,
+    };
+  },
+  'acp-runtime-or-catalog': (ctx) => {
+    const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels, qoder: ctx.qoderModels });
+    return resolveAcpEffortSelection(ctx.ompThinking, ctx.modelId, models);
+  },
+  'pi-runtime-or-catalog': (ctx) => {
+    const rtOptions =
+      ctx.ompThinking?.model === ctx.modelId && ctx.ompThinking.available.length
+        ? ctx.ompThinking.available
+        : undefined;
+    if (rtOptions) {
+      return {
+        newOptions: [...rtOptions],
+        defaultEffort: ctx.ompThinking?.current ?? rtOptions[rtOptions.length - 1],
+        domainKnown: true,
+      };
+    }
+    const entry = ctx.piModels.find((m) => m.slug === ctx.modelId);
+    if (entry) {
+      return { newOptions: [...entry.efforts], defaultEffort: entry.defaultEffort, domainKnown: true };
+    }
+    return { newOptions: [], domainKnown: false };
+  },
+  'kimi-catalog': (ctx) => {
+    const kEntry =
+      ctx.kimiCatalog?.find((m) => m.model === ctx.modelId) ?? ctx.kimiModels.find((m) => m.alias === ctx.modelId);
+    return {
+      newOptions: kEntry?.efforts ? [...kEntry.efforts] : [],
+      defaultEffort: kEntry?.defaultEffort,
+      domainKnown: !!kEntry,
+    };
+  },
+  'claude-static': () => ({
+    newOptions: [...CLAUDE_EFFORTS],
+    defaultEffort: 'max',
+    domainKnown: true,
+  }),
+  'codex-config': (ctx) => {
+    const entry = ctx.codexCatalog.find((c) => c.slug === ctx.modelId);
+    const newOptions = entry?.efforts ? [...entry.efforts] : [...EFFORTS];
+    return {
+      newOptions,
+      defaultEffort: entry?.defaultEffort ?? ctx.codexDefaultEffort ?? 'medium',
+      domainKnown: true,
+    };
+  },
+};
+
+export function resolvePickedModelEfforts(ctx: PickedModelEffortContext): PickedModelEffortResult {
+  const strategy = engineEffortStrategy(ctx.engine);
+  return strategy ? PICKED_MODEL_EFFORT_RESOLVERS[strategy](ctx) : { newOptions: [], domainKnown: false };
 }

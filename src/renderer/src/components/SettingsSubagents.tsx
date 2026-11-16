@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Pencil, Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
 import { ENGINE_LABELS, type CodexCatalogModel, type EngineConfigsSnapshot, type EngineId, type OmpCatalog, type OpencodeCatalog, type SubagentRole } from '@shared/types';
+import { engineSubagentModelCatalog, type SubagentModelCatalogKind } from '@shared/engines';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, builtinAgentSwitchKey, engineBuiltinAgents, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { hiddenModelSlugs, modelProviderLabel, withCurrent, type ModelOption } from '@shared/modelCatalog';
@@ -19,6 +20,21 @@ import { Select } from './Select';
  *  当前项即使被隐藏也由共享 `withCurrent` 补回（哨兵 `inherit` 之后）：`Select` 的
  *  「选中项不在候选里」会原样显示 value，但用户在下拉里找不到它、无法改回；
  *  与模型选择器「当前模型恒保留」同口径。纯函数，便于直接钉「过滤 + 保留」两条规则。 */
+const SUBAGENT_ROLE_SLUGS_BY_CATALOG: Record<
+  SubagentModelCatalogKind,
+  (c: {
+    claudeLabels: Record<string, string>;
+    ocCatalog: OpencodeCatalog | null | undefined;
+    codexCatalog: readonly CodexCatalogModel[] | undefined;
+    ompCatalog: OmpCatalog | null | undefined;
+  }) => string[]
+> = {
+  claude: ({ claudeLabels }) => ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])],
+  opencode: ({ ocCatalog }) => ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)],
+  codex: ({ codexCatalog }) => ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)],
+  omp: ({ ompCatalog }) => ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)],
+};
+
 export function subagentModelOptions(
   base: readonly string[],
   hidden: readonly string[],
@@ -261,15 +277,12 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
           // 故它不会被别的引擎走到。新引擎若接入本卡，**必须显式具名**加一支 ——
           // 落尾支等于「只给跟随主模型」（门禁的 fallback.settingsSubagents 面盯这条）。
           modelOptions={subagentModelOptions(
-            engine === 'claude'
-              ? ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])]
-              : engine === 'opencode'
-                ? ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)]
-                : engine === 'codex'
-                  ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)]
-                  : engine === 'omp'
-                    ? ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)]
-                    : ['inherit'],
+            (() => {
+              const catalogKind = engineSubagentModelCatalog(engine);
+              return catalogKind
+                ? SUBAGENT_ROLE_SLUGS_BY_CATALOG[catalogKind]({ claudeLabels, ocCatalog, codexCatalog, ompCatalog })
+                : ['inherit'];
+            })(),
             hidden,
             editing?.model ?? 'inherit',
           )}

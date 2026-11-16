@@ -1,5 +1,6 @@
 import { fmtCtxWindow } from '@shared/format';
-import { engineUsesCatalogProvider } from '@shared/engineModelCatalog';
+import { engineUsesCatalogProvider, engineUsesDshCatalog } from '@shared/engineModelCatalog';
+import { engineUsesOmpCatalog, engineUsesOpencodeCatalog } from '@shared/engines';
 import type { ModelOption } from '@shared/modelCatalog';
 import { modelProviderLabel } from '@shared/modelCatalog';
 import type {
@@ -15,9 +16,6 @@ import type {
 export interface BuildModelChoicesInput {
   engine: EngineId | undefined;
   available: string[];
-  isOmp: boolean;
-  isOpencode: boolean;
-  isDsh: boolean;
   piCatalogEngine: boolean;
   codexCatalog: CodexCatalogModel[];
   ompCatalog: OmpCatalog | null;
@@ -32,9 +30,6 @@ export function buildModelChoices(input: BuildModelChoicesInput): ModelOption[] 
   const {
     engine,
     available,
-    isOmp,
-    isOpencode,
-    isDsh,
     piCatalogEngine,
     codexCatalog,
     ompCatalog,
@@ -44,6 +39,9 @@ export function buildModelChoices(input: BuildModelChoicesInput): ModelOption[] 
     kimiCatalog,
     labelFor,
   } = input;
+  const usesOmpCatalog = engineUsesOmpCatalog(engine);
+  const usesOpencodeCatalog = engineUsesOpencodeCatalog(engine);
+  const usesDshCatalog = engineUsesDshCatalog(engine);
 
   /** omp 目录的 provider 友好名（仅收非空值，回落链由 `@shared/modelCatalog` 统一）。 */
   const ompProviderNames: Record<string, string> = {};
@@ -53,20 +51,20 @@ export function buildModelChoices(input: BuildModelChoicesInput): ModelOption[] 
 
   return available.map((slug) => {
     const entry = codexCatalog.find((c) => c.slug === slug);
-    const oEntry = isOmp ? ompCatalog?.models.find((c) => c.slug === slug) : undefined;
-    const ocEntry = isOpencode ? opencodeCatalog?.models.find((c) => c.slug === slug) : undefined;
-    const dEntry = isDsh ? dshCatalog?.models.find((m) => m.slug === slug) : undefined;
+    const oEntry = usesOmpCatalog ? ompCatalog?.models.find((c) => c.slug === slug) : undefined;
+    const ocEntry = usesOpencodeCatalog ? opencodeCatalog?.models.find((c) => c.slug === slug) : undefined;
+    const dEntry = usesDshCatalog ? dshCatalog?.models.find((m) => m.slug === slug) : undefined;
     const pEntry = piCatalogEngine ? piModels.find((m) => m.slug === slug) : undefined;
 
     let group = '';
     let groupLabel = '';
-    if (isOmp) {
+    if (usesOmpCatalog) {
       group = oEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
       groupLabel = group ? modelProviderLabel(group, ompProviderNames) : '';
-    } else if (isOpencode) {
+    } else if (usesOpencodeCatalog) {
       group = ocEntry?.providerID ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
       groupLabel = group ? (ocEntry?.providerName ?? group) : '';
-    } else if (isDsh) {
+    } else if (usesDshCatalog) {
       group = dEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
       groupLabel = group ? modelProviderLabel(group) : '';
     } else if (piCatalogEngine) {

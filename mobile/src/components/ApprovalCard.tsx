@@ -15,6 +15,7 @@ import {
   clampedQuote,
   isPlanReviewSurface,
   planReviewCarriesNote,
+  planReviewUsesNoteOnlySubmit,
   retryWhileBusy,
   type PlanAnnotation,
 } from '@shared/planAnnotation';
@@ -158,12 +159,12 @@ export function ApprovalCard({
     // dsh 的形态不同：它的计划评审是**提问卡**，引擎侧按 `custom` 判定反馈
     // （plan-mode 的 plan-review 分支：`custom !== undefined` 即 keep-planning + feedback），
     // 故必须发 note-only（optionId=null）——带 label 会同时提交 selected，语义不纯。
-    const isDshPlanReview = engine === 'dsh';
+    const isNoteOnlyPlanReview = planReviewUsesNoteOnlySubmit(engine);
     // note 载体集合走 @shared/planAnnotation 单一真源（{claude,kimi,dsh,opencode} 并集）；
-    // dsh 的 note-only（optionId=null）形态保留端内实现。
+    // note-only（optionId=null）形态由 manifest.planReviewNoteStrategy 宣告。
     if (planReviewCarriesNote(engine)) {
-      // dsh：纯 custom（null optionId）；claude/kimi/opencode：reject + note。
-      const ok = await respond(isDshPlanReview ? null : (rejectOpt?.optionId ?? (card.isQuestion ? null : 'reject')), prompt);
+      // note-only：纯 custom（null optionId）；其余载体引擎：reject + note。
+      const ok = await respond(isNoteOnlyPlanReview ? null : (rejectOpt?.optionId ?? (card.isQuestion ? null : 'reject')), prompt);
       if (!ok) {
         // 应答失败（卡片仍在）：批注原样留在输入框/清单里，用户可直接重试。
         // 服务端对超限 note 是显式 -32602（不再静默截断），此处按长度给出可操作文案。

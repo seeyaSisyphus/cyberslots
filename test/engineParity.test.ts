@@ -206,6 +206,57 @@ describe('engineParity 门禁自检（合成样本）', () => {
     expect(v.some((x) => x.face === 'f.ok')).toBe(false);
   });
 
+  it('manifest-field 探针能检出缺失/多余豁免，且显式 undefined 与嵌套键不误判', () => {
+    const ENGINES = ['kimi', 'omp'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
+    try {
+      __setSource('src/shared/engines/index.ts', 'export const ENGINE_MANIFESTS = { kimi: KIMI_MANIFEST, omp: OMP_MANIFEST };');
+      __setSource(
+        'src/shared/engines/kimi.manifest.ts',
+        [
+          'export const KIMI_MANIFEST = {',
+          '  id: "kimi",',
+          '  effortStrategy: "kimi-catalog",',
+          '  nested: { subagentModelCatalog: "fake" },',
+          '  subagentModelCatalog: undefined,',
+          '};',
+        ].join('\n'),
+      );
+      __setSource(
+        'src/shared/engines/omp.manifest.ts',
+        [
+          'export const OMP_MANIFEST = {',
+          '  id: "omp",',
+          '  // missing effortStrategy on purpose',
+          '  subagentModelCatalog: "omp",',
+          '};',
+        ].join('\n'),
+      );
+      const faces = [
+        { id: 'f.req', kind: 'fallback', consequence: 'req', probe: { kind: 'manifest-field', field: 'effortStrategy' }, stage: 'P3' },
+        { id: 'f.opt', kind: 'fallback', consequence: 'opt', probe: { kind: 'manifest-field', field: 'subagentModelCatalog' }, stage: 'P3' },
+      ] as unknown as Face[];
+      const v = collectViolations({
+        faces,
+        matrix: {
+          'f.req': { kimi: { kind: 'registered' }, omp: { kind: 'registered' } },
+          'f.opt': {
+            kimi: { kind: 'waived', reason: '无逐角色模型目录能力（属于机制级结构性缺席）' },
+            omp: { kind: 'waived', reason: '误写了豁免但实际在 manifest 里显式声明了该字段' },
+          },
+        },
+        engines: ENGINES,
+      });
+      expect(v.map((x) => `${x.face}:${x.engine}:${x.code}`).sort()).toEqual([
+        'f.opt:omp:WAIVER_STALE',
+        'f.req:omp:FACE_UNREGISTERED',
+      ]);
+    } finally {
+      __setSource('src/shared/engines/index.ts', undefined);
+      __setSource('src/shared/engines/kimi.manifest.ts', undefined);
+      __setSource('src/shared/engines/omp.manifest.ts', undefined);
+    }
+  });
+
   it('矩阵形状缺格会被拦（新增引擎未逐面表态）', () => {
     const file = '__selftest__/synthetic2.ts';
     __setSource(file, 'const T = { kimi: 1 };');

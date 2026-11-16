@@ -299,8 +299,116 @@ export interface Observation {
 
 export type Observed = Observation | { error: string };
 
+/** 解析单个 `<id>.manifest.ts` 内 `*_MANIFEST` 对象字面量顶层是否显式声明了非 `undefined` 的 `<field>`。 */
+export function hasManifestDeclaredField(src: string, field: string): boolean {
+  const bindingRe = /\b(?:const|let|var)\s+[A-Z0-9_]+_MANIFEST\b/g;
+  let match: RegExpExecArray | null;
+  let open = -1;
+  while ((match = bindingRe.exec(src))) {
+    if (inCommentLine(src, match.index)) continue;
+    const candidate = firstLiteralOpen(src, match.index + match[0].length);
+    if (candidate >= 0 && src[candidate] === '{') {
+      open = candidate;
+      break;
+    }
+  }
+  if (open < 0) return false;
+  const close = matchBracket(src, open);
+  if (close < 0) return false;
+  const body = src.slice(open + 1, close);
+
+  let depth = 0;
+  let quote: string | undefined;
+  let expectKey = true;
+
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    const next = body[i + 1];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      const nl = body.indexOf('\n', i + 2);
+      if (nl < 0) break;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = body.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      if (depth === 0 && expectKey) {
+        const start = i + 1;
+        i++;
+        while (i < body.length && (body[i] !== ch || body[i - 1] === '\\')) i++;
+        const keyName = body.slice(start, i);
+        let j = i + 1;
+        while (j < body.length && /\s/.test(body[j]!)) j++;
+        if (body[j] === ':') {
+          if (keyName === field) {
+            const rhs = stripComments(body.slice(j + 1)).trimStart();
+            return !/^undefined\b/.test(rhs);
+          }
+          expectKey = false;
+        }
+        continue;
+      }
+      quote = ch;
+      continue;
+    }
+    if (ch === '{' || ch === '[' || ch === '(') { depth++; expectKey = false; continue; }
+    if (ch === '}' || ch === ']' || ch === ')') { depth--; continue; }
+    if (depth === 0) {
+      if (ch === ',') {
+        expectKey = true;
+        continue;
+      }
+      if (expectKey && /[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < body.length && /[\w$]/.test(body[j]!)) j++;
+        const keyName = body.slice(i, j);
+        let k = j;
+        while (k < body.length && /\s/.test(body[k]!)) k++;
+        if (body[k] === ':') {
+          if (keyName === field) {
+            const rhs = stripComments(body.slice(k + 1)).trimStart();
+            return !/^undefined\b/.test(rhs);
+          }
+          expectKey = false;
+          i = k;
+          continue;
+        }
+        i = j - 1;
+      }
+    }
+  }
+  return false;
+}
+
 /** 按探针抽取实际「该面提到了哪些引擎」。 */
 export function observe(probe: Probe): Observed {
+  if (probe.kind === 'manifest-field') {
+    const indexPath = 'src/shared/engines/index.ts';
+    const indexSrc = readSource(indexPath);
+    if (indexSrc === undefined) return { error: `PROBE_FILE_MISSING ${indexPath}` };
+    const manifestEngines = extractObjectKeys(indexSrc, 'ENGINE_MANIFESTS');
+    if (manifestEngines === undefined) {
+      return { error: `PROBE_NOT_FOUND binding-object "ENGINE_MANIFESTS" in ${indexPath}` };
+    }
+    const ids = new Set<string>();
+    for (const id of manifestEngines) {
+      const manifestSrc = readSource(`src/shared/engines/${id}.manifest.ts`);
+      if (manifestSrc !== undefined && hasManifestDeclaredField(manifestSrc, probe.field)) {
+        ids.add(id);
+      }
+    }
+    return { ids, weak: false };
+  }
   if (probe.kind === 'multi') {
     const ids = new Set<string>();
     let weak = false;

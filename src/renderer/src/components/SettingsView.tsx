@@ -12,6 +12,8 @@ import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
+import { engineSystemPromptInjection, type SystemPromptInjectionKind } from '@shared/engines';
+import { engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
 import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
@@ -1624,10 +1626,14 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
  * 导出本函数以便单测钉住逐引擎取值（门禁的 `fallback.settingsViewSysPrompt` 面
  * 只能核「源码里提到了谁」，核不了「落到哪一支」）。
  */
+const SYS_PROMPT_HINT_KEY: Record<SystemPromptInjectionKind, MsgKey> = {
+  developer: 'engineSystemPromptCodex',
+  'context-seed': 'engineSystemPromptContextSeed',
+  append: 'engineSystemPromptAppend',
+};
+
 export function sysPromptHintKey(engine: EngineId): MsgKey {
-  if (engine === 'codex') return 'engineSystemPromptCodex';
-  if (engine === 'kimi' || engine === 'opencode' || engine === 'dsh' || engine === 'qoder') return 'engineSystemPromptContextSeed';
-  return 'engineSystemPromptAppend';
+  return SYS_PROMPT_HINT_KEY[engineSystemPromptInjection(engine)];
 }
 
 function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | null {
@@ -1641,7 +1647,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const models = modelOptions(engine);
   const efforts = effortOptions(engine, def.modelId ?? '');
   // dsh 目录冷启动拉取在途（dsh web spawn 可达十几秒）——显「读取中」并禁用，防误判永远拉不到。
-  const dshPending = engine === 'dsh' && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && dshCatalog.models.length > 0);
+  const dshPending = engineUsesDshCatalog(engine) && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && dshCatalog.models.length > 0);
   // 哨兵「跟随引擎默认」在首；当前模型不在目录里时由共享 withCurrent 补在哨兵之后。
   const modelItems = withCurrent(
     [{ value: '', label: dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow') }, ...models],

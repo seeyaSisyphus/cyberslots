@@ -7,19 +7,7 @@
  */
 
 import { cutText } from './text';
-import type { EngineId } from './types';
-
-const PLAN_REVIEW_CARRIES_NOTE: Record<EngineId, boolean> = {
-  claude: true,
-  kimi: true,
-  dsh: true,
-  opencode: true,
-  codex: false,
-  omp: false,
-  pi: false,
-  antigravity: false,
-  qoder: false,
-};
+import { engineManifest, enginePlanReviewNoteStrategy } from './engines';
 
 export interface PlanAnnotation {
   id: string;
@@ -222,6 +210,11 @@ export function isPlanReviewSurface(card: {
  *  误用会把 omp 拉进 reject+note 通道。
  *  - dsh 在移动端走 note-only（optionId=null）纯 custom，传输差异留在端内，不进谓词。 */
 export function planReviewCarriesNote(engine: string | undefined): boolean {
-  return Boolean(engine && Object.hasOwn(PLAN_REVIEW_CARRIES_NOTE, engine) && PLAN_REVIEW_CARRIES_NOTE[engine as EngineId]);
+  return engineManifest(engine)?.planReviewCarriesNote === true;
+}
+
+/** 该引擎在移动端计划审批拒绝/批注重审时是否走 note-only（optionId=null）通道。 */
+export function planReviewUsesNoteOnlySubmit(engine: string | undefined): boolean {
+  return enginePlanReviewNoteStrategy(engine) === 'note-only';
 }
 

@@ -43,7 +43,10 @@ export type SingleProbe =
   | { kind: 'function-body'; file: string; anchor: string }
   /** 文件级存在性 —— **粗探针**：大文件里引擎名可能因无关理由出现（假阳性），
    *  门禁对它只报告不失败（见 test 的 WEAK_PROBE 语义）。 */
-  | { kind: 'file-presence'; file: string; pattern: string };
+  | { kind: 'file-presence'; file: string; pattern: string }
+  /** 读取 `src/shared/engines/index.ts` 的 `ENGINE_MANIFESTS` 及各 `<id>.manifest.ts`，
+   *  确认引擎 manifest 顶层显式声明了非 `undefined` 的 `<field>`。 */
+  | { kind: 'manifest-field'; field: string };
 
 export type Probe = SingleProbe | { kind: 'multi'; probes: SingleProbe[]; strictEngines?: string[] };
 
@@ -213,15 +216,9 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.thinkingTier',
     kind: 'fallback',
     consequence: '★ 思考档按 codex 语义解析 → 档位名与档数全错，用户点了档位行为不符',
-    probe: {
-      kind: 'multi',
-      strictEngines: ['antigravity', 'qoder'],
-      probes: [
-        { kind: 'binding-object', file: 'src/renderer/src/components/antigravityEffort.ts', binding: 'ACP_EFFORT_ENGINES' },
-        { kind: 'regex-window', file: 'src/renderer/src/effort.ts', anchor: 'acpEffortSelectionSupported(ctx.engine)', window: 12 },
-        { kind: 'regex-window', file: 'src/renderer/src/components/Composer.tsx', anchor: 'const pick = (id: string)', window: 75 },
-      ],
-    },
+    // effort.ts 的 EFFORT_RESOLVERS 与 Composer.tsx 的 resolvePickedModelEfforts 统一通过
+    // EngineManifest.effortStrategy 分派；每家 manifest 必须显式声明该字段。
+    probe: { kind: 'manifest-field', field: 'effortStrategy' },
     stage: 'P3',
   },
   {
@@ -245,17 +242,16 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.settingsSubagents',
     kind: 'fallback',
     consequence: '子代理设置页的模型源落到 omp 目录 → 列出别的引擎的模型',
-    probe: { kind: 'regex-window', file: 'src/renderer/src/components/SettingsSubagents.tsx', anchor: 'modelOptions=', window: 12 },
+    probe: { kind: 'manifest-field', field: 'subagentModelCatalog' },
     stage: 'P3',
   },
   {
     id: 'fallback.settingsViewSysPrompt',
     kind: 'fallback',
     consequence: '设置页错误声称该引擎有「真系统提示注入面」（实际只能进 contextSeed）',
-    // 锚点跟着**真源**走：2026-09-20 把内联三元链提成导出的纯函数
-    // `sysPromptHintKey`（为的是能单测「dsh 落哪一支」——门禁只能核「提到了谁」）。
-    // 锚点不改就会被门禁正确判红（实测：4 家 FACE_UNREGISTERED）。
-    probe: { kind: 'regex-window', file: 'src/renderer/src/components/SettingsView.tsx', anchor: 'export function sysPromptHintKey', window: 8 },
+    // sysPromptHintKey 已统一经 EngineManifest.systemPromptInjection 查表分派，
+    // 每家 manifest 必须显式声明注入机制。
+    probe: { kind: 'manifest-field', field: 'systemPromptInjection' },
     stage: 'P3',
   },
   {
@@ -546,11 +542,8 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   },
   'fallback.thinkingTier': {
     kimi: R,
-    codex: W('codex 即该 if 链的 else 分支（默认语义 = codex 的 EFFORTS 兜底，源码如此设计）'),
+    codex: R,
     opencode: R,
-    // **本窗口显式具名**：Composer 的档位分派键是**派生布尔** `isOmp`
-    //（`ModelPicker` 顶部按 `meta?.engine === 'omp'` 求出），窗口内的 `pick` 命中
-    // `if (isOmp)` 分支并按模型目录 `ompEntryOf(id)` 解析档位值域 —— 已接，登记 R。
     'omp': R,
     claude: R,
     dsh: R,
@@ -598,24 +591,15 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     qoder: W('qoder 无逐角色子代理模型能力（ACP 无该面），设置页不渲染逐角色编辑器'),
   },
   'fallback.settingsViewSysPrompt': {
-    // 窗口收到 8 行 = 只罩住 `sysPromptHintKey` 的函数体（claude/omp 走**尾支**，体里不具名）。
-    // 原窗口 40 行 —— 对抗评审实测：那个宽度必然罩住无关的 `{engine === 'omp' && …}` JSX，
-    // 于是把链里任何具名分支整段删掉，探针照样看得到该引擎名、门禁照样绿（假阴性）。
+    // 现已统一由各引擎 `.manifest.ts` 显式声明 `systemPromptInjection`（'developer' | 'context-seed' | 'append'）。
     kimi: R,
     codex: R,
     opencode: R,
-    // 尾支 = `engineSystemPromptAppend`（「真追加」文案）。对这两家**成立**：与主进程真值
-    // `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`（见 registry.contextSeedSysPrompt 的 W 行）一致 ——
-    // omp 与 claude 都是 `--append-system-prompt`，确是真注入面。
-    'omp': W('本引擎刻意不在这条分派链里 —— 尾支「真追加」文案对它成立（omp 走 --append-system-prompt），与 registry.contextSeedSysPrompt 的真值一致'),
-    claude: W('同上：claude 有 --append-system-prompt，尾支文案成立'),
-    // 尾支对 dsh **不成立** —— dsh 是 contextSeed-only（在 CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 名单内），
-    // 而尾支会声称「真系统提示词注入」，即设置页对该引擎撒了谎。
-    // 已还清：dsh 显式具名走 engineSystemPromptContextSeed（与主进程真值
-    // CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 一致），尾支不再对它声称「真注入面」。
+    'omp': R,
+    claude: R,
     dsh: R,
-    pi: W('本引擎刻意不在这条分派链里 —— 尾支「真追加」文案对 Pi 成立（--append-system-prompt），与 registry.contextSeedSysPrompt 的真值一致'),
-    antigravity: W('本引擎刻意不在这条分派链里 —— 尾支「真追加」文案对 agy 成立（_meta.antigravity.systemPrompt.append），与 registry.contextSeedSysPrompt 的真值一致'),
+    pi: R,
+    antigravity: R,
     qoder: R,
   },
   'fallback.raceReadOnlyMode': {
