@@ -1,5 +1,4 @@
 import type { EngineEvent, EngineId, SessionStatus } from '@shared/types';
-import type { EngineEventSink } from '../EngineAdapter';
 import {
   ToolCardController,
   type ToolCardControllerCallOpts,
@@ -10,8 +9,10 @@ import { reportProtocolIssue } from './protocolIssue';
 import type { CanonicalFrame } from './types';
 import { validateCanonicalFrame } from './validator';
 
+export type EmittedEventSink = (event: EngineEvent) => void;
+
 export interface CanonicalLifecycleKernelOptions {
-  emit: EngineEventSink;
+  emit: EmittedEventSink;
   /** 可选引擎标识：配置后将在异常状态/校验降级时经 `reportProtocolIssue` 上报。 */
   engine?: EngineId;
   /** 初始进程代次（断连重起进程时经 `advanceEpoch()` 递增）。缺省 1。 */
@@ -58,7 +59,7 @@ export function canonicalFrameToEngineEvent(frame: CanonicalFrame): EngineEvent 
  */
 export class CanonicalLifecycleKernel {
   readonly toolCards: ToolCardController;
-  private readonly emitSink: EngineEventSink;
+  private readonly emitSink: EmittedEventSink;
   private readonly engine: EngineId | undefined;
   private readonly shouldValidate: boolean;
   private readonly onInvalid: 'throw' | 'warn';
