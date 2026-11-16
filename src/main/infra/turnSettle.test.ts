@@ -149,4 +149,54 @@ describe('turnSettle', () => {
     expect(h.settled[0]?.stopReason).toBe('cancelled');
     h.off();
   });
+
+  it('ignores foreign command turn.started and turn.ended when expectedCommandId is provided', async () => {
+    vi.useFakeTimers();
+    let listener: ((event: EngineEvent) => void) | undefined;
+    const settled: TurnSettleResult[] = [];
+    const owners = new Map<number, string>([
+      [1, 'cmd-other'],
+      [2, 'cmd-race'],
+    ]);
+    const off = settleEngineTurn({
+      sessionId: 's-1',
+      subscribe: (_sid, fn) => {
+        listener = fn;
+        return () => {
+          listener = undefined;
+        };
+      },
+      automatedPromptBlockingStatus: () => null,
+      expectedCommandId: 'cmd-race',
+      commandIdForTurn: (turnId) => owners.get(turnId),
+      settleMs: 100,
+      onSettled: (res) => settled.push(res),
+    });
+
+    // Foreign command's turn completes -> ignored cleanly.
+    listener?.({ type: 'turn.started', turnId: 1 });
+    listener?.({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 999, outputTokens: 999 },
+      durationMs: 1200,
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(settled).toHaveLength(0);
+
+    // Expected command's turn completes -> settles with only its own usage.
+    listener?.({ type: 'turn.started', turnId: 2 });
+    listener?.({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 40, outputTokens: 10 },
+      durationMs: 1200,
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(settled).toHaveLength(1);
+    expect(settled[0]?.usage).toEqual({ inputTokens: 40, outputTokens: 10, cachedInputTokens: 0 });
+    off();
+  });
 });

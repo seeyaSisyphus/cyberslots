@@ -127,6 +127,7 @@ export interface RuntimeLifecycleHost {
   onEngineEvent: (sessionId: string, event: EngineEvent, adapterEpoch: number) => void;
   adapterEpochFor: (s: LiveSession) => number;
   resetModelFailureLimitFor?: (s: LiveSession) => void;
+  onRuntimeIdle?: (sessionId: string) => void;
   readonly worktree: {
     ensureAlive: (wt: SessionWorktree) => Promise<void>;
     markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
@@ -160,7 +161,12 @@ export class SessionRuntimeLifecycle {
 
   trackStarting(s: LiveSession, p: Promise<void>): Promise<void> {
     const tracked = p.finally(() => {
-      if (s.starting === tracked) s.starting = undefined;
+      if (s.starting === tracked) {
+        s.starting = undefined;
+        if (s.meta.status === 'idle') {
+          this.host.onRuntimeIdle?.(s.meta.id);
+        }
+      }
     });
     s.starting = tracked;
     return tracked;

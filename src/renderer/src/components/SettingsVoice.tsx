@@ -10,7 +10,7 @@ import type { AppSettings } from '@shared/types';
 import type { STTSettings } from '@shared/stt';
 import { defaultSTTSettings, parseVertexServiceAccountJson } from '@shared/stt';
 import { useT } from '../i18n';
-import { Section, Toggle } from './SettingsView';
+import { Section, Toggle } from './SettingsPrimitives';
 import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { Select } from './Select';
 interface VoiceSectionProps {

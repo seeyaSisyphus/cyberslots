@@ -14,6 +14,7 @@ import { permissionSwitchEffect, type PermissionSwitchEffect } from '@shared/per
 
 import { translate, useI18nStore, type MobileMsgKey } from '../i18n';
 import type { SessionRuntimeView } from '../rpc/protocol';
+import { getRuntimePushGen } from '../store/remoteRuntimePush';
 import { client, useRemoteStore } from '../store/remoteStore';
 
 const EFFECT_KEYS: Record<PermissionSwitchEffect, MobileMsgKey> = {
@@ -40,9 +41,12 @@ export function switchPermissionMode(args: {
   closeMenu?.();
   void client
     .call('session.setMode', { sessionId, mode: to }, 60_000)
-    .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
-    .then((v) => {
-      useRemoteStore.getState().setRuntime(sessionId, v as SessionRuntimeView);
+    .then(() => {
+      const expectedPushGen = getRuntimePushGen(sessionId);
+      return client.call('session.getRuntime', { sessionId }, 60_000).then((v) => ({ v, expectedPushGen }));
+    })
+    .then(({ v, expectedPushGen }) => {
+      useRemoteStore.getState().setRuntime(sessionId, v as SessionRuntimeView, { expectedPushGen });
       // 空闲态不弹：切换即生效，不必每次点选都给一条提示（与桌面同口径）。
       if (busy && to !== from) {
         const effect = permissionSwitchEffect(engine, to);

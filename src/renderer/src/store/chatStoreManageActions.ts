@@ -1,0 +1,433 @@
+import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
+import { isRaceActive } from '@shared/race';
+import { mergeSessionListTitles } from '@shared/remote';
+import { sessionRootsOf } from '@shared/sessionRoots';
+import type { DiffComment } from '@shared/types';
+
+import { rlog } from '../log/logger';
+import {
+  CHANGES_DISMISS_KEY,
+  PLAN_DISMISS_KEY,
+  SHADOW_DISMISS_KEY,
+  TOWER_DISMISS_KEY,
+  WORKFLOW_DISMISS_KEY,
+  persistDiffComments,
+  resolvePanelPath,
+  resolveSessionFileFromSessions,
+  seedEffortsFromMetas,
+} from './chatStoreHelpers';
+import {
+  changePreviewSeq,
+  chatRuntimeFlags,
+  cleanupSessionRuntime,
+  dispatchNextQueued,
+  queueDispatchTimers,
+} from './chatStoreRuntime';
+import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
+import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
+import { scheduleOutboxPersist } from './outboxBridge';
+import { useRaceStore } from './raceStore';
+import { clearXAgentAskReturn } from './xagentStore';
+
+export type ChatManageActions = Pick<
+  ChatState,
+  | 'addDiffComment'
+  | 'deleteDiffComment'
+  | 'markDiffCommentsSent'
+  | 'clearSentDiffComments'
+  | 'requestFilePreview'
+  | 'requestChangePreview'
+  | 'renameSession'
+  | 'pinSession'
+  | 'lockSession'
+  | 'archiveSession'
+  | 'deleteSession'
+  | 'requestDeleteSession'
+  | 'confirmWorktreeDelete'
+  | 'closeWorktreeDeleteConfirm'
+  | 'openWorktreeMerge'
+  | 'closeWorktreeMerge'
+  | 'setWorktreeMergeActionError'
+  | 'clearWorktreeMergeActionError'
+  | 'refreshWorktreePending'
+  | 'bumpWorktreeDirty'
+  | 'loadCron'
+  | 'saveCron'
+  | 'deleteCron'
+  | 'runCronNow'
+  | 'loadCronRuns'
+  | 'cancelCronRun'
+  | 'openCronForSession'
+  | 'openCronListForSession'
+  | 'openCronEdit'
+  | 'actCronRail'
+>;
+
+export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatManageActions {
+  return {
+    addDiffComment(sessionId, path, line, body) {
+      const text = body.trim();
+      if (!text) return;
+      const comment: DiffComment = {
+        id: crypto.randomUUID(),
+        path,
+        line: Math.max(0, Math.round(line)),
+        body: text,
+        createdAt: Date.now(),
+      };
+      const next: Record<string, DiffComment[]> = {
+        ...get().diffComments,
+        [sessionId]: [...(get().diffComments[sessionId] ?? []), comment],
+      };
+      persistDiffComments(next);
+      set({ diffComments: next });
+    },
+
+    deleteDiffComment(sessionId, id) {
+      const next: Record<string, DiffComment[]> = {
+        ...get().diffComments,
+        [sessionId]: (get().diffComments[sessionId] ?? []).filter((c) => c.id !== id),
+      };
+      persistDiffComments(next);
+      set({ diffComments: next });
+    },
+
+    markDiffCommentsSent(sessionId, ids) {
+      const idSet = new Set(ids);
+      const next: Record<string, DiffComment[]> = {
+        ...get().diffComments,
+        [sessionId]: (get().diffComments[sessionId] ?? []).map((c) => (idSet.has(c.id) && !c.sentAt ? { ...c, sentAt: Date.now() } : c)),
+      };
+      persistDiffComments(next);
+      set({ diffComments: next });
+    },
+
+    clearSentDiffComments(sessionId, path) {
+      const next: Record<string, DiffComment[]> = {
+        ...get().diffComments,
+        [sessionId]: (get().diffComments[sessionId] ?? []).filter((c) => c.path !== path || !c.sentAt),
+      };
+      persistDiffComments(next);
+      set({ diffComments: next });
+    },
+
+    async requestFilePreview(sessionId, rawPath, line) {
+      const result = await resolveSessionFileFromSessions(get().sessions, sessionId, rawPath);
+      if (!result.ok) return result;
+      set((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: { path: result.path, nonce: Date.now(), ...(line ? { line } : {}) } } }));
+      return result;
+    },
+
+    requestChangePreview(sessionId, rawPath) {
+      const meta = get().sessions.find((m) => m.id === sessionId);
+      // 非 work 会话没有变更面板 — 点击回退为卡内展开（EditCard 自行判断）。
+      if (!meta || meta.chatMode !== 'work') return;
+      const roots = sessionRootsOf(meta);
+      if (roots.length === 0) return;
+      const seq = (changePreviewSeq.get(sessionId) ?? 0) + 1;
+      changePreviewSeq.set(sessionId, seq);
+      const fallback = resolvePanelPath(roots, meta.cwd, rawPath);
+      const open = (path: string): void => {
+        // 越界路径绝不进 changesDiff/changesRevert（主进程 diff 数据源仍锚 cwd，
+        // 但至少不能由本入口把工作区外文件带进读盘/回退链路）。切会话后迟到的
+        // 解析结果也作废，避免异步返回时把已离开的 changes tab 重新打开。
+        if (
+          changePreviewSeq.get(sessionId) !== seq ||
+          get().activeSessionId !== sessionId ||
+          !isPathInsideAnyRoot(path, roots)
+        ) {
+          return;
+        }
+        set((s) => ({ pendingChangePreview: { ...s.pendingChangePreview, [sessionId]: { path, nonce: Date.now() } } }));
+      };
+      if (ABS_PATH_RE.test(rawPath)) {
+        open(fallback);
+        return;
+      }
+      // 相对路径交给主进程按会话全部根解析（与文件预览同口径）；删除文件的
+      // diff 没有磁盘实体，解析失败时回落到同步拼装路径。但**裸文件名**（无目录
+      // 分隔符）无法区分「删除」与「多处同名歧义」，一律不回落 —— 与文件预览
+      // 「宁可 not-found 不猜」同口径。
+      const fallbackAllowed = /[\\/]/.test(rawPath);
+      void resolveSessionFileFromSessions(get().sessions, sessionId, rawPath).then((result) => {
+        if (result.ok) {
+          open(result.path);
+          return;
+        }
+        if (fallbackAllowed) open(fallback);
+      });
+    },
+
+    async renameSession(id, title) {
+      await window.cyberslots.sessionRename(id, title);
+      set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, title } : m)) }));
+    },
+
+    async pinSession(id, pinned) {
+      // 已归档会话只读：不改变置顶状态（菜单已禁用，这里兜底）。
+      if (get().sessions.find((m) => m.id === id)?.archived) return;
+      await window.cyberslots.sessionSetPinned(id, pinned);
+      set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, pinned } : m)) }));
+    },
+
+    async lockSession(id, locked) {
+      // 已归档会话只读：不改变锁定状态（菜单已禁用，这里兜底）。
+      if (get().sessions.find((m) => m.id === id)?.archived) return;
+      await window.cyberslots.sessionSetLocked(id, locked);
+      set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, locked } : m)) }));
+    },
+
+    async archiveSession(id, archived) {
+      // 拦截兜底：锁定对话 / 进行中的会话 / 等待应答中 / 赛马角色会话 / 名下有
+      // 进行中赛马的宿主不可归档（UI 入口已禁用/跳过，这里防未来新入口绕过；
+      // 还原不拦）。awaiting 与 raceId 两条与主进程 setArchived 的兜底同口径 ——
+      // 归档不停引擎，随后删除会让等在 turn.ended 上的调用方永久悬挂。
+      if (archived) {
+        const meta = get().sessions.find((m) => m.id === id);
+        const busy =
+          meta?.locked ||
+          meta?.status === 'running' ||
+          meta?.status === 'starting' ||
+          meta?.status === 'awaiting' ||
+          !!meta?.raceId ||
+          get().sending[id] ||
+          get().dispatching[id] ||
+          Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceActive(g));
+        if (busy) return;
+      }
+      await window.cyberslots.sessionSetArchived(id, archived);
+      // 主进程已暂停/恢复绑定到本会话的定时任务；刷新本地任务态（开关、下次运行）。
+      let cronTasks = get().cronTasks;
+      try {
+        cronTasks = await window.cyberslots.cronList();
+      } catch {
+        rlog.warn('chat', 'archiveSession cronList refresh failed', { sessionId: id });
+      }
+      if (archived) {
+        // 归档后不再派发该会话队列；已排的派发定时器一并摘掉（队列原样保留）。
+        const timer = queueDispatchTimers.get(id);
+        if (timer) clearTimeout(timer);
+        queueDispatchTimers.delete(id);
+      }
+      set((s) => ({
+        sessions: s.sessions.map((m) => (m.id === id ? { ...m, archived, archivedAt: archived ? Date.now() : undefined, unread: archived ? false : m.unread } : m)),
+        // 归档当前正打开的会话 → 退回新会话页（它已从侧栏消失）。
+        activeSessionId: archived && s.activeSessionId === id ? null : s.activeSessionId,
+        cronTasks,
+      }));
+      // 还原归档后恢复队列派发；归档时也会调用 —— 仅放行 cron/auto 队首，
+      // 普通用户排队消息保持原样，等还原后继续（dispatchNextQueued 内过滤）。
+      dispatchNextQueued(get, set, id);
+    },
+
+    async deleteSession(id, opts) {
+      rlog.info('chat', 'session delete requested', { sessionId: id, worktreeForce: !!opts?.worktreeForce });
+      await window.cyberslots.sessionDelete(id, opts).catch(async (err) => {
+        // worktree 防御兜底：脏工作区未走预检直删被主进程拦下 → 当作 dirty 处理，
+        // 重新预检并打开确认框（由确认动作带 force 重试）；原错误照常上抛。
+        if (String(err instanceof Error ? err.message : err).includes('WORKTREE_CONFIRM_REQUIRED')) {
+          const precheck = await window.cyberslots.worktreeDeletePrecheck(id).catch(() => null);
+          if (precheck) set({ worktreeDeleteConfirm: { sessionId: id, precheck } });
+        }
+        rlog.error('chat', 'sessionDelete ipc failed', { sessionId: id }, err);
+        throw err;
+      });
+      // 同步清理：该会话挂的终端 PTY，以及它在任意 sidechat 映射里的引用。
+      for (const t of get().terminals[id] ?? []) void window.cyberslots.terminalDispose(t.id);
+      for (const a of get().draftAttachments?.[id] ?? []) if (a.preview) URL.revokeObjectURL(a.preview);
+      useRaceStore.getState().setRaceView(id, undefined);
+      clearXAgentAskReturn(id);
+      set((s) => ({
+        sessions: s.sessions.filter((m) => m.id !== id),
+        activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
+        worktreeMergeSessionId: s.worktreeMergeSessionId === id ? null : s.worktreeMergeSessionId,
+        terminals: { ...s.terminals, [id]: undefined },
+        rightPanels: { ...s.rightPanels, [id]: undefined },
+        workspaceViews: Object.fromEntries(Object.entries(s.workspaceViews).filter(([k]) => k !== id)),
+        filePreviewViews: Object.fromEntries(Object.entries(s.filePreviewViews).filter(([k]) => k !== id)),
+        fsEvents: Object.fromEntries(Object.entries(s.fsEvents).filter(([k]) => k !== id)),
+        goals: { ...s.goals, [id]: undefined },
+        efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
+        queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
+        lastActivity: Object.fromEntries(Object.entries(s.lastActivity).filter(([k]) => k !== id)),
+        turnRetry: Object.fromEntries(Object.entries(s.turnRetry).filter(([k]) => k !== id)),
+        undoing: Object.fromEntries(Object.entries(s.undoing).filter(([k]) => k !== id)),
+        ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
+        pendingMessages: Object.fromEntries(Object.entries(s.pendingMessages ?? {}).filter(([k]) => k !== id)),
+        planDismissed: { ...s.planDismissed, [id]: undefined },
+        dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
+        dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
+        dismissedContextOverflow: { ...s.dismissedContextOverflow, [id]: undefined },
+        dismissedTower: { ...s.dismissedTower, [id]: undefined },
+        workflowDismissed: { ...s.workflowDismissed, [id]: undefined },
+        modelPickerRequests: Object.fromEntries(Object.entries(s.modelPickerRequests).filter(([k]) => k !== id)),
+        changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
+        diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
+        sidechats: Object.fromEntries(
+          Object.entries(s.sidechats).map(([k, v]) => [k, k === id ? undefined : v?.filter((x) => x !== id)]),
+        ),
+        draftAttachments: Object.fromEntries(Object.entries(s.draftAttachments).filter(([k]) => k !== id)),
+        draftSegments: Object.fromEntries(Object.entries(s.draftSegments).filter(([k]) => k !== id)),
+      }));
+      persistDismissMap(PLAN_DISMISS_KEY, get().planDismissed);
+      persistDismissMap(CHANGES_DISMISS_KEY, get().dismissedChanges);
+      persistDismissMap(SHADOW_DISMISS_KEY, get().dismissedShadowRefusal);
+      persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, get().dismissedContextOverflow);
+      persistDismissMap(TOWER_DISMISS_KEY, get().dismissedTower);
+      persistDismissMap(WORKFLOW_DISMISS_KEY, get().workflowDismissed);
+      persistDiffComments(get().diffComments);
+      scheduleOutboxPersist(get);
+      // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
+      cleanupSessionRuntime(id);
+    },
+
+    async requestDeleteSession(id) {
+      const meta = get().sessions.find((m) => m.id === id);
+      // sidechat 阅后即焚：无确认框，worktree 直接 force 清理（分支有提交仍保留）。
+      if (meta?.sidechat && meta.worktree) {
+        await get().deleteSession(id, { worktreeForce: true });
+        return;
+      }
+      if (!meta?.worktree) {
+        await get().deleteSession(id);
+        return;
+      }
+      const precheck = await window.cyberslots.worktreeDeletePrecheck(id).catch((err) => {
+        rlog.error('chat', 'worktreeDeletePrecheck ipc failed', { sessionId: id }, err);
+        return undefined;
+      });
+      // precheck 失败（undefined）/ 竞态返回 null / 全干净 → 走现有删除流不打扰
+      // （脏工作区有主进程 WORKTREE_CONFIRM_REQUIRED 兜底，deleteSession 会再弹框）。
+      if (!precheck || (!precheck.dirty && !precheck.hasCommits)) {
+        await get().deleteSession(id);
+        return;
+      }
+      set({ worktreeDeleteConfirm: { sessionId: id, precheck } });
+    },
+
+    async confirmWorktreeDelete() {
+      const c = get().worktreeDeleteConfirm;
+      if (!c) return;
+      set({ worktreeDeleteConfirm: null });
+      await get().deleteSession(c.sessionId, c.precheck.dirty ? { worktreeForce: true } : undefined);
+    },
+
+    closeWorktreeDeleteConfirm() {
+      set({ worktreeDeleteConfirm: null });
+    },
+
+    openWorktreeMerge(id) {
+      set({ worktreeMergeSessionId: id });
+    },
+
+    closeWorktreeMerge() {
+      set({ worktreeMergeSessionId: null });
+    },
+
+    setWorktreeMergeActionError(sessionId, msg) {
+      set((s) => ({
+        worktreeMergeActionError: { ...s.worktreeMergeActionError, [sessionId]: { msg, ts: Date.now() } },
+      }));
+    },
+
+    clearWorktreeMergeActionError(sessionId) {
+      set((s) => {
+        if (!(sessionId in s.worktreeMergeActionError)) return s;
+        const next = { ...s.worktreeMergeActionError };
+        delete next[sessionId];
+        return { worktreeMergeActionError: next };
+      });
+    },
+
+    async refreshWorktreePending() {
+      // 在途去重 + 尾随补拉：pendingSummary 每次要跑全套 git 探测，多触发点
+      // （回合收尾连发/面板动作叠启动首拉）合并为单次在途请求；在途期间的新
+      // 调用记尾随标记，完成后补拉一次防陈旧（如 quickCommit 恰逢回合收尾在途）。
+      if (chatRuntimeFlags.worktreePendingInflight) {
+        chatRuntimeFlags.worktreePendingQueued = true;
+        return;
+      }
+      chatRuntimeFlags.worktreePendingInflight = true;
+      try {
+        set({ worktreePending: await window.cyberslots.worktreePendingSummary() });
+      } catch (err) {
+        // 探测失败保留旧表（筛选/高亮按旧数据呈现），只落日志。
+        rlog.error('chat', 'worktreePendingSummary ipc failed', {}, err);
+      } finally {
+        chatRuntimeFlags.worktreePendingInflight = false;
+        if (chatRuntimeFlags.worktreePendingQueued) {
+          chatRuntimeFlags.worktreePendingQueued = false;
+          void get().refreshWorktreePending();
+        }
+      }
+    },
+
+    bumpWorktreeDirty() {
+      set((s) => ({ worktreeDirtyNonce: s.worktreeDirtyNonce + 1 }));
+    },
+
+    async loadCron() {
+      set({ cronTasks: await window.cyberslots.cronList() });
+    },
+
+    async saveCron(task) {
+      set({ cronTasks: await window.cyberslots.cronSave(task) });
+    },
+
+    async deleteCron(id) {
+      set({ cronTasks: await window.cyberslots.cronDelete(id) });
+    },
+
+    async runCronNow(id, onlySessionIds) {
+      await window.cyberslots.cronRunNow(id, onlySessionIds);
+      // Refresh sessions shortly after — the run creates a new visible session.
+      // 全量回拉按 titleUpdatedAt 合并：定时任务触发的列表快照可能早于一次
+      // 手机端自动命名，整表替换会把桌面刚收到的新标题打回旧值。
+      setTimeout(() => {
+        void window.cyberslots
+          .sessionList()
+          .then((sessions) => set((s) => {
+            const next = mergeSessionListTitles(s.sessions, sessions);
+            return { sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) };
+          }));
+      }, 1200);
+    },
+
+    async loadCronRuns() {
+      if (typeof window.cyberslots.cronRunsList !== 'function') return;
+      set({ cronRuns: await window.cyberslots.cronRunsList() });
+    },
+
+    async cancelCronRun(runId) {
+      await window.cyberslots.cronCancelRun(runId);
+      // 终态由 onCronRunsChanged 全量推送回填；这里补拉一次兜底（事件缺失时
+      // 行内进度也能在下一拍收敛）。
+      void get().loadCronRuns().catch(() => undefined);
+    },
+
+    /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
+    openCronForSession(sessionId) {
+      // 已归档会话只读：不允许新建定时任务；查看已有任务仍走 openCronListForSession。
+      if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
+      set({ cronAttachSessionId: sessionId, cronListSessionId: null, cronOpen: true });
+    },
+
+    /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表。 */
+    openCronListForSession(sessionId) {
+      set({ cronListSessionId: sessionId, cronAttachSessionId: null, cronEditTask: null, cronOpen: true });
+    },
+
+    /** 从面板进入：打开定时任务面板并载入该任务（编辑态）。 */
+    openCronEdit(task) {
+      set({ cronEditTask: task, cronListSessionId: null, cronOpen: true });
+    },
+
+    /** 「定时任务去向」rail 表态：主进程原子处理（候选归属实时校验 + 迁移 + 落定），
+     *  两端共用同一语义；返回后补拉任务列表，rail 是否留在由 meta.cronRail 决定。 */
+    async actCronRail(sessionId, decision) {
+      const result = await window.cyberslots.cronRailAct(sessionId, decision);
+      if (result.resolved) await get().loadCron();
+      return result;
+    },
+  };
+}

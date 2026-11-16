@@ -652,7 +652,7 @@ export const ENGINE_CAPABILITIES = {
     steerAck: E(
       'SessionManager.steerInner：无 steer.confirmed；受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'kimi 负锚点：不产 steer.confirmed（引擎无该事件）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '主进程权威队列：steer 未命中队列项 → reject' },
     ),
     contextLostSignal: U(
       'KAP 无上下文丢失专用事件；会话丢失走通用 error 通道（reason 无结构）',
@@ -1013,7 +1013,7 @@ export const ENGINE_CAPABILITIES = {
     steerAck: E(
       'SessionManager.steerInner：omp 不打 steerConfirmable（RPC 的 steer 不回声任何 client id），受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不产 steer.confirmed（不打 steerConfirmable）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '主进程权威队列：steer 未命中队列项 → reject' },
     ),
     contextLostSignal: U(
       'omp 无上下文丢失专用事件（协议没有 session.contextLost 形态）；超窗只有 `errorId` 位掩码，而它只出现在实时 assistant 帧、事后拉取拿不到 → 判据比专用事件弱',

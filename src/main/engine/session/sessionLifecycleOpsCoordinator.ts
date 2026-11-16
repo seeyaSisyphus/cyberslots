@@ -41,6 +41,7 @@ import { asSessionLifecycleFacet } from '../EngineAdapter';
 import { applyMarkReadMetaPatch, type MarkReadOptions } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { RemoteQueueAckTracker } from './remoteQueueAckTracker';
+import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { LiveSession, RenderTarget } from './sessionTypes';
 import { extractUsageRows } from './sessionUsageLedgerCoordinator';
 
@@ -85,6 +86,17 @@ export interface LifecycleOpsHost {
   readonly retiredPromptMarks: Map<string, Set<string>>;
   readonly recoveredChangeSessions: Set<string>;
   readonly remoteQueueAck: Pick<RemoteQueueAckTracker, 'ack' | 'forward'>;
+  readonly queueCoordinator?: Pick<
+    SessionQueueCoordinator,
+    | 'enqueueCron'
+    | 'enqueueRemote'
+    | 'steerRemoteQueued'
+    | 'removeRemoteQueued'
+    | 'moveRemoteQueued'
+    | 'onSessionUnarchived'
+    | 'onSessionClosed'
+    | 'onSessionDeleted'
+  >;
   readonly scanSettle: Map<string, Promise<void>>;
   getTarget: () => RenderTarget | undefined;
   require: (sessionId: string) => LiveSession;
@@ -527,8 +539,12 @@ export class SessionLifecycleOpsCoordinator {
     }
   }
 
-  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): void {
+  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): string {
+    if (this.host.queueCoordinator) {
+      return this.host.queueCoordinator.enqueueCron(sessionId, text, attachments, taskName);
+    }
     this.host.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
+    return '';
   }
 
   ackRemoteQueueOp(opId: string, ok: boolean): void {
@@ -549,6 +565,9 @@ export class SessionLifecycleOpsCoordinator {
     clientId?: string,
     goal?: boolean,
   ): Promise<boolean> {
+    if (this.host.queueCoordinator) {
+      return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal);
+    }
     return this.forwardRemoteQueueOp(sessionId, {
       type: 'remote.enqueue',
       text,
@@ -559,14 +578,23 @@ export class SessionLifecycleOpsCoordinator {
   }
 
   steerRemoteQueued(sessionId: string, id: string, text: string): Promise<boolean> {
+    if (this.host.queueCoordinator) {
+      return this.host.queueCoordinator.steerRemoteQueued(sessionId, id, text);
+    }
     return this.forwardRemoteQueueOp(sessionId, { type: 'remote.steer', id, text });
   }
 
   removeRemoteQueued(sessionId: string, id: string): Promise<boolean> {
+    if (this.host.queueCoordinator) {
+      return this.host.queueCoordinator.removeRemoteQueued(sessionId, id);
+    }
     return this.forwardRemoteQueueOp(sessionId, { type: 'remote.remove', id });
   }
 
   moveRemoteQueued(sessionId: string, id: string, to: number): Promise<boolean> {
+    if (this.host.queueCoordinator) {
+      return this.host.queueCoordinator.moveRemoteQueued(sessionId, id, to);
+    }
     return this.forwardRemoteQueueOp(sessionId, { type: 'remote.move', id, to });
   }
 
@@ -644,6 +672,9 @@ export class SessionLifecycleOpsCoordinator {
           detail: err instanceof Error ? err.message : String(err),
         });
       });
+    }
+    if (!archived) {
+      this.host.queueCoordinator?.onSessionUnarchived(sessionId);
     }
   }
 
@@ -739,6 +770,7 @@ export class SessionLifecycleOpsCoordinator {
     await this.host.messageStore.evict(sessionId).catch(() => undefined);
     if (!handovering) {
       this.host.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
+      this.host.queueCoordinator?.onSessionClosed(sessionId);
       this.host.onSessionClosed(sessionId);
     }
     this.host.pruneSubagentApplyPending(sessionId);
@@ -772,6 +804,7 @@ export class SessionLifecycleOpsCoordinator {
     const modelId = deletedMeta.modelId;
     await this.close(sessionId);
     this.host.sessions.delete(sessionId);
+    this.host.queueCoordinator?.onSessionDeleted(sessionId);
     this.host.onSessionDeletedState(sessionId, deletedMeta);
     const deletedCwd = deletedMeta.cwd;
     if (deletedCwd && ![...this.host.sessions.values()].some((x) => x.meta.cwd === deletedCwd)) {

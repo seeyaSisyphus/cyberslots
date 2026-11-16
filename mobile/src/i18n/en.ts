@@ -1697,4 +1697,9 @@ export const en: MobileTranslations = {
   xagentEngineMatrixTitle: 'Engine coverage',
   xagentCallerEnginesHint: 'Callers: {callers}',
   xagentCalleeEnginesHint: 'Targets: all installed engines (target-only: {targetsOnly})',
+  engineCompatAlertToast: '{engine} protocol warning: {detail}',
+  engineCompatBannerAudit: '{engine} has {count} protocol warning(s) ({detail})',
+  engineCompatBannerUncertified: '{engine} v{version} uncertified (certified {certified})',
+  engineCompatOpenDiagnostics: 'Diagnostics',
+  engineCompatDismiss: 'Dismiss',
 };

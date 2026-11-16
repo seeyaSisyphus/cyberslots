@@ -64,13 +64,22 @@ class CompatAudit {
   }
 
   get logFile(): string {
-    return join(app.getPath('userData'), 'logs', 'compat-audit.jsonl');
+    try {
+      const userData = app?.getPath?.('userData');
+      return userData ? join(userData, 'logs', 'compat-audit.jsonl') : '';
+    } catch {
+      return '';
+    }
   }
 
   private appendLog(engine: EngineId, kind: CompatAuditKind, detail: string, ts: number, raw?: unknown): void {
     try {
+      const targetFile = this.logFile;
+      if (!targetFile) return;
       if (!this.logDirReady) {
-        mkdirSync(join(app.getPath('userData'), 'logs'), { recursive: true });
+        const userData = app?.getPath?.('userData');
+        if (!userData) return;
+        mkdirSync(join(userData, 'logs'), { recursive: true });
         this.logDirReady = true;
       }
       let sample: string | undefined;
@@ -78,7 +87,7 @@ class CompatAudit {
         sample = typeof raw === 'string' ? raw : JSON.stringify(raw);
         if (sample && sample.length > SAMPLE_MAX_CHARS) sample = sample.slice(0, SAMPLE_MAX_CHARS) + '…';
       }
-      appendFileSync(this.logFile, JSON.stringify({ ts, engine, kind, detail, sample }) + '\n', 'utf8');
+      appendFileSync(targetFile, JSON.stringify({ ts, engine, kind, detail, sample }) + '\n', 'utf8');
     } catch (err) {
       log.error('compat', 'append audit log failed', undefined, err);
     }

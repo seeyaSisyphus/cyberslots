@@ -18,7 +18,6 @@ vi.mock('../log/logger', () => ({
 }));
 
 import type { AppSettings, SessionMeta, SteerCancelResult } from '@shared/types';
-import { RemoteQueueAckTimeoutError } from '../engine/session/remoteQueueAckTracker';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
 
 const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
@@ -117,28 +116,28 @@ describe('rpcHandler · session.cancelSteer', () => {
     expect(sessions.steer).toHaveBeenCalledWith('s1', 'hi', undefined, 'q1');
   });
 
-  it('synced steer 的 ack timeout 返回 pending，不伪装成明确失败', async () => {
+  it('主进程自有队列模式下 synced steer 成功即同步回 ok（不再伪返回 pending）', async () => {
     const { rpc, sessions } = makeRpc();
-    sessions.steerRemoteQueued.mockRejectedValue(new RemoteQueueAckTimeoutError());
+    sessions.steerRemoteQueued.mockResolvedValue(true);
 
     await expect(
       rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q1', text: 'hi', synced: true }, ctx),
-    ).resolves.toEqual({ ok: true, pending: true });
+    ).resolves.toEqual({ ok: true });
     expect(sessions.steerRemoteQueued).toHaveBeenCalledWith('s1', 'q1', 'hi');
   });
 
   it('synced steer 明确拒绝仍返回 desktop_queue_unavailable', async () => {
     const { rpc, sessions } = makeRpc();
-    sessions.steerRemoteQueued.mockRejectedValue(new Error('renderer rejected'));
+    sessions.steerRemoteQueued.mockRejectedValue(new Error('steer rejected'));
 
     await expect(
       rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q1', text: 'hi', synced: true }, ctx),
     ).rejects.toMatchObject({ code: -32000, message: 'desktop_queue_unavailable' });
   });
 
-  it('普通 enqueue 遇到同类 timeout 仍按失败处理，不返回 pending', async () => {
+  it('普通 enqueue 遇到拒绝仍按失败处理，返回 desktop_queue_unavailable', async () => {
     const { rpc, sessions } = makeRpc();
-    sessions.enqueueRemote.mockRejectedValue(new RemoteQueueAckTimeoutError());
+    sessions.enqueueRemote.mockRejectedValue(new Error('enqueue rejected'));
 
     await expect(
       rpc.handle('session.enqueue', { sessionId: 's1', text: 'queued', clientId: 'q1' }, ctx),

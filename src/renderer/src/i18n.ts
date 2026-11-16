@@ -11,7 +11,7 @@
 import type { RaceAdoptStrategy, RaceRole, RaceStage } from '@shared/race';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import type { EngineId } from '@shared/types';
-import { useChatStore } from './store/chatStore';
+import { getI18nLang, useI18nLang, type I18nLang } from './i18nLang';
 
 import { zh as zhAntigravity, en as enAntigravity } from './i18n/domains/antigravity';
 import { zh as zhComposer, en as enComposer } from './i18n/domains/composer';
@@ -68,7 +68,7 @@ const en: Record<MsgKey, string> = {
 export type MsgKey = keyof typeof zh;
 
 const DICTS = { zh, en } as const;
-type Lang = keyof typeof DICTS;
+type Lang = I18nLang;
 
 export type TParams = Record<string, string | number>;
 
@@ -83,23 +83,22 @@ function lookup(lang: Lang, key: MsgKey, params?: TParams): string {
 }
 
 export function useT(): (key: MsgKey, params?: TParams) => string {
-  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const lang = useI18nLang();
   return (key, params) => lookup(lang, key, params);
 }
 
 /** 当前语言（`@shared/dshPresets` 这类「共享字典 + 语言入参」的展示函数需要）。 */
 export function useLang(): Lang {
-  return useChatStore((s) => s.settings?.language ?? 'zh');
+  return useI18nLang();
 }
 
 /**
  * Non-hook translate for use outside React (stores, event-time system
- * announcements). Reads the current language synchronously from settings;
+ * announcements). Reads the current language synchronously from active language atom;
  * generated text is NOT retro-translated when the language later changes.
  */
 export function translate(key: MsgKey, params?: TParams): string {
-  const lang = (useChatStore.getState().settings?.language ?? 'zh') as Lang;
-  return lookup(lang, key, params);
+  return lookup(getI18nLang(), key, params);
 }
 
 const ZH_DOMAINS = [zhAntigravity, zhComposer, zhEngine, zhFiles, zhMisc, zhMission, zhOnboarding, zhPanels, zhRace, zhScheduled, zhSettings, zhShell, zhTranscript, zhUsage, zhWorkspace] as const;

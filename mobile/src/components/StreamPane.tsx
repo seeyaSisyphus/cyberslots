@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { RemoteMessage } from '../rpc/protocol';
-import { renderItemHeadId, renderItemKey } from '../pages/messageWindow';
+import { renderItemHeadId } from '../pages/messageWindow';
 import {
   applyPrependCompensation,
   capturePrependSnapshot,
@@ -20,7 +20,8 @@ import {
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 import { BackToBottom } from './BackToBottom';
-import { RenderItemNode, type buildRenderItems, type StreamRenderContext } from './StreamItems';
+import { renderItemKey, type buildRenderItems, type StreamRenderContext } from './streamContext';
+import { RenderItemNode } from './StreamItems';
 
 /** 距底 < 48px 视为「贴底」——跟随态判定口径。 */
 const NEAR_BOTTOM_PX = 48;

@@ -1197,6 +1197,10 @@ export interface QueuedMessage {
     goal?: boolean;
   /** source='cron' 时的任务名（角标 chip / tooltip 展示）。 */
   cronTaskName?: string;
+  /** Causal command identifier correlating enqueue -> turn dispatch -> settlement. */
+  commandId?: string;
+  /** Enqueue timestamp (ms) maintained by main-process OutboxStore. */
+  createdAt?: number;
 }
 
 /** AI diff 行批注（变更面板 / DiffView 内添加，可一键发回 agent）。
@@ -2313,12 +2317,23 @@ export interface EngineEventEnvelope {
   sessionId: string;
   event: EngineEvent;
   ts: number;
+  /** 逻辑投递车道：会话主事件、系统广播、或工具审批旁路，避免跨生产者序列号互相踩踏。 */
+  lane?: import('./envelopeSequence').EngineEventLane;
+  /** 主进程事件生产者世代号（重连 / clearAll 时递增），与 `seq` 配对用于乱序与回放去重。 */
+  producerEpoch?: number;
+  /** 同一 `(producerEpoch, sessionId, lane)` 下严格递增序列号（1 起步）。 */
+  seq?: number;
+  /** 宿主经统一纯归约器 `foldSessionRuntime` 算出的运行态增量补丁（显式 `undefined` 表示清零）。 */
+  runtimePatch?: Partial<import('./sessionRuntimeFold').SessionRuntimeFoldState>;
   /** 主进程权威折叠（messageStore）对本事件产出的消息变更 ops —— 渲染层
    *  据此增量更新消息视图（不再自行折叠/落盘）。缺省 = 消息列表无变化。 */
   ops?: import('./messageOps').MessageOp[];
   /** turn.ended 专属：主进程消息库的对账摘要（count:lastId:totalChars）。
    *  渲染层应用 ops 后比对，不一致即重新水合自愈。 */
   digest?: string;
+  /** 主进程消息折叠异常降级标记：省略 half-baked ops 并通知端侧触发重新水合 / 失效刷新，
+   *  避免单次异常演变为桌面与手机端持久分叉。 */
+  resync?: true;
 }
 
 // ------------------------------------------------------------ compat audit

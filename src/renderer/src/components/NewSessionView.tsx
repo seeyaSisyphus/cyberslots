@@ -19,7 +19,7 @@ import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import WorkspaceDialog from './WorkspaceDialog';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import DialogFrame from './DialogFrame';
-import { Toggle } from './SettingsView';
+import { Toggle } from './SettingsPrimitives';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';

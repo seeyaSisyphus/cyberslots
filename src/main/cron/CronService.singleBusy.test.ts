@@ -286,4 +286,61 @@ describe('CronService 调度触发的一次性任务在忙碌会话上排队（�
       vi.useRealTimers();
     }
   });
+
+  it('因果绑定 commandId：队列前方用户回合结束不提前触发 Cron 终态，仅目标 commandId 收口时结算', async () => {
+    const metas = [meta('s1')];
+    const listeners = new Map<string, Set<(e: EngineEvent) => void>>();
+    const cmdListeners = new Map<string, (s: { commandId: string; sessionId: string; ok: boolean; reason: string; error?: string; settledAt: number }) => void>();
+    const sessions = {
+      list: vi.fn(() => metas),
+      isArchived: vi.fn(() => false),
+      hasSession: vi.fn((id: string) => metas.some((m) => m.id === id)),
+      isSessionBusy: vi.fn(() => true),
+      enqueueCron: vi.fn(() => 'cmd-cron-1'),
+      onCommandSettled: vi.fn((cmdId: string, cb: (s: { commandId: string; sessionId: string; ok: boolean; reason: string; error?: string; settledAt: number }) => void) => {
+        cmdListeners.set(cmdId, cb);
+        return () => cmdListeners.delete(cmdId);
+      }),
+      announceUser: vi.fn(),
+      prompt: vi.fn(async () => undefined),
+      create: vi.fn(async () => metas[0]),
+      rename: vi.fn(),
+      subscribe: vi.fn((id: string, cb: (e: EngineEvent) => void) => {
+        let set = listeners.get(id);
+        if (!set) {
+          set = new Set();
+          listeners.set(id, set);
+        }
+        set.add(cb);
+        return () => set!.delete(cb);
+      }),
+    };
+    const settings = {
+      get: vi.fn(() => ({ titleGen: { mode: 'program' }, notifications: { taskComplete: true, error: true } })),
+    };
+    const svc = new CronService(sessions as never, settings as never);
+    svc.save(manualTask());
+    svc.runNow('t1');
+
+    await vi.waitFor(() => expect(sessions.enqueueCron).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(sessions.onCommandSettled).toHaveBeenCalledWith('cmd-cron-1', expect.any(Function)));
+
+    // Unrelated earlier turn starts & ends on the same session: Cron MUST NOT settle early.
+    for (const cb of [...(listeners.get('s1') ?? [])]) {
+      cb({ type: 'turn.started', turnId: 1 } as EngineEvent);
+      cb({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' } as EngineEvent);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(svc.list()[0]!.lastResult).toBeUndefined();
+
+    // Target commandId settles -> Cron records completion accurately.
+    cmdListeners.get('cmd-cron-1')?.({
+      commandId: 'cmd-cron-1',
+      sessionId: 's1',
+      ok: true,
+      reason: 'completed',
+      settledAt: Date.now(),
+    });
+    await vi.waitFor(() => expect(svc.list()[0]?.lastResult).toBe('ok'));
+  });
 });

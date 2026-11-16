@@ -233,11 +233,6 @@
       "count": 1
     },
     {
-      "path": "mobile/src/store/remoteStore.raceFire.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "mobile/src/store/remoteStore.rpcShapeGuard.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -500,7 +495,7 @@
     {
       "path": "src/main/pet/PetLiveAndBubble.test.ts",
       "rule": "eslint(no-unused-vars)",
-      "count": 2
+      "count": 1
     },
     {
       "path": "src/main/race/RaceManager.costKey.test.ts",
@@ -570,11 +565,6 @@
     {
       "path": "src/renderer/src/components/Composer.tsx",
       "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "src/renderer/src/components/cron/SessionPickerModal.test.tsx",
-      "rule": "eslint(no-unused-vars)",
       "count": 1
     },
     {

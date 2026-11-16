@@ -192,8 +192,7 @@
       ],
       "owner": [
         "src/renderer/src/store/chatStore.ts",
-        "src/main/engine/opencode/OpencodeServerHost.ts",
-        "src/main/app/catalogCommandService.ts"
+        "src/main/engine/opencode/OpencodeServerHost.ts"
       ]
     },
     "189": {

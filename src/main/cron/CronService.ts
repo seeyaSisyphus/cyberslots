@@ -19,7 +19,7 @@ import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, No
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
-import { estimateSeedTokens } from '../engine/historySeed';
+import { estimateSeedTokens } from '@shared/seedTokens';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -676,7 +676,7 @@ export class CronService {
             // 同一 FIFO），当前回合结束后自动出队作为新一轮发送。队列经渲染层
             // outbox 落盘（重启不丢）。排队期间占用 running 槽——同一任务在
             // 长会话忙碌期内不会按 cron 点重复入队堆叠重复 prompt。
-            this.sessions.enqueueCron(singleBound, task.prompt, task.attachments, task.name);
+            const commandId = this.sessions.enqueueCron(singleBound, task.prompt, task.attachments, task.name);
             fired = true;
             runSessionId = singleBound;
             this.current(task).lastSessionId = singleBound;
@@ -692,15 +692,9 @@ export class CronService {
               this.persist();
             }
             // 走到这里的形态（手动 run、重复任务、已停用留档的一次性任务）：
-            // 与多目标路径（runItemsParallel 的 busy 分支）同口径，等排队回合
-            // 真正收尾才记终态。入队不是结果——只写 lastRunAt 会把卡片留成
-            // 「上次 14:36:22 ·」这种没有结果的时间戳（桌面端还会误判成失败），
-            // 通知也一并后置。
-            // 已知近似（与多目标同款，见 awaitQueuedTurn 注释）：它认「订阅后
-            // 下一个 started→ended 回合」为本次结果，用户队列前还有别的消息、
-            // 或引擎自起链式回合时可能记账略早。手动 + delete 的删除时点因此
-            // 以「该回合收尾」为准，不保证严格等于本 prompt 跑完。
-            const outcome = await this.awaitQueuedTurn(singleBound, IDLE_WAIT_TIMEOUT_MS);
+            // 与多目标路径（runItemsParallel 的 busy 分支）同口径，等本次 enqueueCron
+            // 对应的 commandId 因果收尾才记终态（避免前方还有其他队列项时错认终态）。
+            const outcome = await this.awaitQueuedTurn(singleBound, IDLE_WAIT_TIMEOUT_MS, commandId);
             // 排队期间任务可能已被删除：与 finalizeRun 同口径，只收尾不写回
             // 不发通知（this.current 会回落成已脱离列表的旧对象）。
             if (!this.tasks.some((t) => t.id === task.id)) {
@@ -925,10 +919,10 @@ export class CronService {
       if (this.sessions.isSessionBusy(item.sessionId)) {
         // 沿用单绑逻辑：busy 插入排队队列（回合结束自动出队）；排队的 item 记
         // dispatching，终态靠订阅该会话排队回合的收尾回填（不杀不抢）。
-        this.sessions.enqueueCron(item.sessionId, task.prompt, task.attachments, task.name);
+        const commandId = this.sessions.enqueueCron(item.sessionId, task.prompt, task.attachments, task.name);
         this.setItem(runRec, item, 'dispatching', { startedAt: Date.now() });
         log.info('cron', 'run item queued (session busy)', { taskId: task.id, runId: runRec.id, sessionId: item.sessionId });
-        const outcome = await this.awaitQueuedTurn(item.sessionId, IDLE_WAIT_TIMEOUT_MS);
+        const outcome = await this.awaitQueuedTurn(item.sessionId, IDLE_WAIT_TIMEOUT_MS, commandId);
         if (outcome.ok) this.setItem(runRec, item, 'done');
         else this.setItem(runRec, item, 'error', { error: outcome.error });
         return;
@@ -1262,11 +1256,10 @@ export class CronService {
     });
   }
 
-  /** 并行 busy 排队项的终态回填：enqueueCron 无 promise 可等 —— 订阅该会话
-   *  引擎事件，当前在途回合结束后启动的下一个回合（FIFO 出队大概率即本次
-   *  排队的 prompt；用户队列前有其它消息时只是记账略早，不杀不抢）收尾即
-   *  终态；会话删除/超时兜底记 error。 */
-  private awaitQueuedTurn(sessionId: string, timeoutMs: number): Promise<{ ok: boolean; error?: string }> {
+  /** 并行/单绑 busy 排队项的终态回填：优先按 enqueueCron 返回的 commandId 精确订阅
+   *  CommandCausality 终态（不会误认队列前方其它回合的结束）；旧 mock 未实现
+   *  onCommandSettled 或缺 commandId 时回退到下一个 started→ended 回合。 */
+  private awaitQueuedTurn(sessionId: string, timeoutMs: number, commandId?: string): Promise<{ ok: boolean; error?: string }> {
     return new Promise((resolve) => {
       let sawStarted = false;
       let done = false;
@@ -1281,7 +1274,20 @@ export class CronService {
         if (deadline) clearTimeout(deadline);
         resolve(r);
       };
-      unsubscribe = this.sessions.subscribe(sessionId, (event) => {
+      let unsubEvent: (() => void) | undefined;
+      const unsubCommand =
+        commandId && typeof this.sessions.onCommandSettled === 'function'
+          ? this.sessions.onCommandSettled(commandId, (settlement) => {
+              finish({ ok: settlement.ok, error: settlement.error });
+            })
+          : undefined;
+      unsubscribe = () => {
+        unsubCommand?.();
+        unsubEvent?.();
+      };
+      unsubEvent = unsubCommand
+        ? undefined
+        : this.sessions.subscribe(sessionId, (event) => {
         if (event.type === 'turn.started') {
           sawStarted = true;
         } else if (event.type === 'session.status' && event.status === 'closed' && event.detail === 'destroyed') {

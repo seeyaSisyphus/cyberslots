@@ -10,12 +10,15 @@
  * 适配器自己拼一张 `status: 'completed'` 的卡，registry 就被绕过，回归锚点仍在
  * 单测里，线上照样丢字段。本门禁把「终态只能经 registry」从口头约定变成可执行论断。
  *
- * 两条规则：
+ * 五条规则：
  *   1. **零容忍**：引擎目录下不得出现 `type: 'tool.upsert'` 事件字面量构造
  *      （注释/测试不算；共享件 `toolCard.ts` 不在扫描面）。
  *   2. **棘轮**：`buildToolCard({... status: <终态字面量 / as const / 三元 / && / ||> })`
  *      属旁路，存量记基线（`scripts/engine-lifecycle-bypass-baseline.json`），只减不增；
  *      baseline 之外新增即红，减少则提示收紧基线；同文件等量替换构造点按指纹判红。
+ *   3. **棘轮**：引擎子目录内直接调用非终态 `buildToolCard(...)` 同理记基线只减不增。
+ *   4. **棘轮**：引擎子目录内裸构 `{ type: 'turn.ended', ... }`（绕过 `CanonicalLifecycleKernel` / `decode*Frame`）存量记基线，只减不增（pi/dsh/antigravity 等核驱引擎为零基准）。
+ *   5. **棘轮**：引擎子目录内裸构 `{ type: 'session.status', ... }` 存量记基线，只减不增。
  *      基线由**提交树**生成（HEAD），避免并发会话的脏工作区把存量算错。
  *
  * 明示局限（避免「结构上做不到」的过度宣称）：变量/简写/spread 传入终态、别名
@@ -154,12 +157,25 @@ export function scanSource(filePath, text) {
   const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
   const violations = [];
   const visit = (node) => {
-    // 规则 1：裸 tool.upsert 事件字面量。
+    // 规则 1 / 4 / 5：裸生命周期事件字面量（tool.upsert 零容忍；turn.ended / session.status 棘轮收敛）。
     if (ts.isObjectLiteralExpression(node)) {
       const typeProp = findProperty(node, 'type');
-      if (typeProp && stringValue(typeProp.initializer) === 'tool.upsert') {
+      const kindVal = typeProp ? stringValue(typeProp.initializer) : undefined;
+      if (kindVal === 'tool.upsert') {
         violations.push({
           kind: 'raw-tool-upsert',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      } else if (kindVal === 'turn.ended') {
+        violations.push({
+          kind: 'raw-turn-ended',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      } else if (kindVal === 'session.status') {
+        violations.push({
+          kind: 'raw-session-status',
           line: lineOf(source, node.getStart(source)),
           text: normalizeSource(node.getText(source)),
         });
@@ -221,19 +237,23 @@ export function evaluate(root, baseline = readBaseline(root)) {
       const raw = findings.filter((item) => item.kind === 'raw-tool-upsert').length;
       const terminal = findings.filter((item) => item.kind === 'terminal-build').length;
       const rawBuild = findings.filter((item) => item.kind === 'raw-build-tool-card').length;
+      const rawTurnEnded = findings.filter((item) => item.kind === 'raw-turn-ended').length;
+      const rawSessionStatus = findings.filter((item) => item.kind === 'raw-session-status').length;
       const fingerprint = findings.length
         ? createHash('sha256')
             .update(findings.map((item) => item.text).sort().join('\n'))
             .digest('hex')
             .slice(0, 16)
         : '';
-      if (raw + terminal + rawBuild > 0) counts.set(rel, { raw, terminal, rawBuild, fingerprint });
+      if (raw + terminal + rawBuild + rawTurnEnded + rawSessionStatus > 0) {
+        counts.set(rel, { raw, terminal, rawBuild, rawTurnEnded, rawSessionStatus, fingerprint });
+      }
       if (raw > 0) {
         for (const finding of findings.filter((item) => item.kind === 'raw-tool-upsert')) {
           violations.push({ file: rel, ...finding, rule: 'raw-tool-upsert' });
         }
       }
-      const allowed = baseline.files[rel] ?? { raw: 0, terminal: 0, rawBuild: 0 };
+      const allowed = baseline.files[rel] ?? { raw: 0, terminal: 0, rawBuild: 0, rawTurnEnded: 0, rawSessionStatus: 0 };
       if (terminal > (allowed.terminal ?? 0)) {
         for (const finding of findings.filter((item) => item.kind === 'terminal-build')) {
           violations.push({ file: rel, ...finding, rule: 'terminal-build' });
@@ -244,9 +264,24 @@ export function evaluate(root, baseline = readBaseline(root)) {
           violations.push({ file: rel, ...finding, rule: 'raw-build-tool-card' });
         }
       }
+      if (rawTurnEnded > (allowed.rawTurnEnded ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'raw-turn-ended')) {
+          violations.push({ file: rel, ...finding, rule: 'raw-turn-ended' });
+        }
+      }
+      if (rawSessionStatus > (allowed.rawSessionStatus ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'raw-session-status')) {
+          violations.push({ file: rel, ...finding, rule: 'raw-session-status' });
+        }
+      }
       // 等量替换：计数相同但构造点指纹不同，说明用一处新旁路抵掉了一处旧旁路。
-      const allowedTotal = (allowed.raw ?? 0) + (allowed.terminal ?? 0) + (allowed.rawBuild ?? 0);
-      const currentTotal = raw + terminal + rawBuild;
+      const allowedTotal =
+        (allowed.raw ?? 0) +
+        (allowed.terminal ?? 0) +
+        (allowed.rawBuild ?? 0) +
+        (allowed.rawTurnEnded ?? 0) +
+        (allowed.rawSessionStatus ?? 0);
+      const currentTotal = raw + terminal + rawBuild + rawTurnEnded + rawSessionStatus;
       if (
         allowedTotal === currentTotal &&
         allowed.fingerprint !== undefined &&
@@ -259,11 +294,13 @@ export function evaluate(root, baseline = readBaseline(root)) {
   }
   const tighten = [];
   for (const [file, count] of Object.entries(baseline.files)) {
-    const current = counts.get(file) ?? { raw: 0, terminal: 0, rawBuild: 0 };
+    const current = counts.get(file) ?? { raw: 0, terminal: 0, rawBuild: 0, rawTurnEnded: 0, rawSessionStatus: 0 };
     if (
       (count.raw ?? 0) > current.raw ||
       (count.terminal ?? 0) > current.terminal ||
-      (count.rawBuild ?? 0) > current.rawBuild
+      (count.rawBuild ?? 0) > current.rawBuild ||
+      (count.rawTurnEnded ?? 0) > current.rawTurnEnded ||
+      (count.rawSessionStatus ?? 0) > current.rawSessionStatus
     ) {
       tighten.push({ file, baseline: count, current });
     }
@@ -299,6 +336,8 @@ export function writeBaseline(root, result, reason, options = {}) {
       raw: count.raw,
       terminal: count.terminal,
       ...(count.rawBuild ? { rawBuild: count.rawBuild } : {}),
+      ...(count.rawTurnEnded ? { rawTurnEnded: count.rawTurnEnded } : {}),
+      ...(count.rawSessionStatus ? { rawSessionStatus: count.rawSessionStatus } : {}),
       fingerprint: count.fingerprint,
     };
   }
@@ -306,24 +345,33 @@ export function writeBaseline(root, result, reason, options = {}) {
   const seeded = Object.keys(previous.files).length === 0;
   if (!seeded && options.allowIncrease !== true) {
     for (const [file, next] of Object.entries(files)) {
-      const before = previous.files[file] ?? { raw: 0, terminal: 0, rawBuild: 0 };
+      const before = previous.files[file] ?? { raw: 0, terminal: 0, rawBuild: 0, rawTurnEnded: 0, rawSessionStatus: 0 };
       const grew =
         next.raw > (before.raw ?? 0) ||
         next.terminal > (before.terminal ?? 0) ||
-        (next.rawBuild ?? 0) > (before.rawBuild ?? 0);
-      const nextTotal = next.raw + next.terminal + (next.rawBuild ?? 0);
+        (next.rawBuild ?? 0) > (before.rawBuild ?? 0) ||
+        (next.rawTurnEnded ?? 0) > (before.rawTurnEnded ?? 0) ||
+        (next.rawSessionStatus ?? 0) > (before.rawSessionStatus ?? 0);
+      const nextTotal =
+        next.raw +
+        next.terminal +
+        (next.rawBuild ?? 0) +
+        (next.rawTurnEnded ?? 0) +
+        (next.rawSessionStatus ?? 0);
       const replaced =
         !grew &&
         nextTotal > 0 &&
         next.raw === (before.raw ?? 0) &&
         next.terminal === (before.terminal ?? 0) &&
         (next.rawBuild ?? 0) === (before.rawBuild ?? 0) &&
+        (next.rawTurnEnded ?? 0) === (before.rawTurnEnded ?? 0) &&
+        (next.rawSessionStatus ?? 0) === (before.rawSessionStatus ?? 0) &&
         before.fingerprint !== undefined &&
         before.fingerprint !== next.fingerprint;
       if (grew || replaced) {
         throw new Error(
-          `基线只许收紧：${file} 由 raw=${before.raw ?? 0}/terminal=${before.terminal ?? 0}/rawBuild=${before.rawBuild ?? 0} ` +
-            `变为 raw=${next.raw}/terminal=${next.terminal}/rawBuild=${next.rawBuild ?? 0}（${replaced ? '等量替换构造点' : '计数上涨'}）；` +
+          `基线只许收紧：${file} 由 raw=${before.raw ?? 0}/terminal=${before.terminal ?? 0}/rawBuild=${before.rawBuild ?? 0}/turnEnded=${before.rawTurnEnded ?? 0}/status=${before.rawSessionStatus ?? 0} ` +
+            `变为 raw=${next.raw}/terminal=${next.terminal}/rawBuild=${next.rawBuild ?? 0}/turnEnded=${next.rawTurnEnded ?? 0}/status=${next.rawSessionStatus ?? 0}（${replaced ? '等量替换构造点' : '计数上涨'}）；` +
             '新增旁路请先修代码，不许放宽基线',
         );
       }
@@ -446,13 +494,20 @@ export function runSelftest() {
     out = evaluateNow();
     assert(out.violations.length === 0 && out.tighten.length === 1, '减少必须绿并提示收紧');
 
-    // ⑩ 空扫描面拒绝空转。
+    // ⑩ 裸 turn.ended / session.status 事件字面量（绕过 CanonicalLifecycleKernel）→ 红。
+    rmSync(join(dir, BASELINE_FILE), { force: true });
+    write(adapter, "emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-turn-ended'), '裸 turn.ended 必须红');
+    write(adapter, "emit({ type: 'session.status', status: 'idle' });\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-session-status'), '裸 session.status 必须红');
+
+    // ⑪ 空扫描面拒绝空转。
     write(adapter, 'export const a = 1;\n');
     rmSync(join(dir, 'src', 'main', 'engine', 'fake'), { recursive: true, force: true });
     out = evaluateNow();
     assert(out.scanned === 0, '扫描面为空时 scanned=0');
 
-    console.log('engine-lifecycle-bypass-guard selftest：10 组正/反例全部通过（裸事件 / 直调 buildToolCard / 直接终态 / 三元 / as const / && / 属性访问 / ToolCardController 绿 / 测试与共享件忽略 / 基线棘轮与等量替换 / 减少收紧 / 空扫描拒绝）');
+    console.log('engine-lifecycle-bypass-guard selftest：11 组正/反例全部通过（裸事件 / 直调 buildToolCard / 直接终态 / 三元 / as const / && / 属性访问 / ToolCardController 绿 / 测试与共享件忽略 / 基线棘轮与等量替换 / 减少收紧 / 裸 turn.ended & session.status / 空扫描拒绝）');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

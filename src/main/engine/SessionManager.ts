@@ -26,6 +26,7 @@ import type {
   GoalInfo,
   PermissionMode,
   PromptDeliveryResult,
+  QueuedMessage,
   ResolvedSubagentDef,
   SessionMeta,
   SessionUsageCost,
@@ -74,8 +75,7 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateResult,
 } from '@shared/ipc';
-import type { SessionCreateRequest } from '@shared/ipc';
-import type { SessionRaceResultPatchRequest } from '@shared/ipc';
+import { IPC, type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
 import {
   asCompactable,
   asTowerable,
@@ -85,6 +85,9 @@ import {
 import type { KapServerHost } from './kimi/KapServerHost';
 import { ChangeTracker } from './changeTracker';
 import { type MarkReadOptions } from './session/markReadPatch';
+import { OutboxStore, type OutboxEnqueueInput, type OutboxMoveDirection } from '../outbox';
+import { CommandCausalityTracker, type CommandSettlement } from './session/commandCausality';
+import { SessionQueueCoordinator } from './session/sessionQueueCoordinator';
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
@@ -171,6 +174,7 @@ import { projectMetasForBroadcast } from './session/sessionTypes';
 import { SessionPersistenceCoordinator, reconcileLoadedMessages, towerSnapshotChanged } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator } from './session/sessionUsageRuntimeCoordinator';
+import type { SessionDomainEventPort } from './session/domainEventPort';
 import { SessionEventRouter } from './session/sessionEventRouter';
 import { SessionSwitchCoordinator } from './session/sessionSwitchCoordinator';
 import { SessionPromptCoordinator } from './session/sessionPromptCoordinator';
@@ -470,10 +474,24 @@ export class SessionManager {
     this.engineEventTap = cb;
   }
 
+  /** 窄领域事件订阅港（主进程跨子系统消费 Session / 工具事件，替代手写回调散接）。 */
+  get domainEvents(): SessionDomainEventPort {
+    return this.eventRouter.domainEvents;
+  }
+
+  /** 外部工具信封（Browser / Computer 审批）经路由器统一盖 monotonic 序并走旁路 tap。 */
+  emitExternalEnvelope(envelope: EngineEventEnvelope): EngineEventEnvelope {
+    return this.eventRouter.emitExternalEnvelope(envelope);
+  }
+
   /** 会话销毁清理回调（index.ts 接线：通知中心置已读 + RemoteService 清待审批/
    *  runtime 投影）。close 是 undo/换引擎/删除共用的复位口，统一在这里通知，
    *  避免每条调用路径各接线一次而漏清远端幽灵审批。 */
   onSessionClosed: ((sessionId: string) => void) | undefined;
+  /** 主进程 OutboxStore 队列快照变动回调（index.ts 转发给 RemoteService 推送手机端）。 */
+  onQueueSnapshot: ((sessionId: string, items: QueuedMessage[]) => void) | undefined;
+  /** 主进程队列自动出队发送时的「已消费」通知（index.ts 转发给 RemoteService 补 pending 气泡）。 */
+  onQueueConsumed: ((sessionId: string, item: QueuedMessage) => void) | undefined;
 
   /** 会话是否有主进程来源的投递在途（cron/赛马/远端发送等 dispatching 计数 >0）。 */
   isDispatching(sessionId: string): boolean {
@@ -665,6 +683,30 @@ export class SessionManager {
       isTargetUsable: () => !!this.target && !this.target.isDestroyed(),
       send: (sessionId, event) => this.forward(sessionId, event),
     });
+    this.outbox = new OutboxStore({
+      filePath: join(this.userDataDir, 'outbox.json'),
+    });
+    this.outbox.onChange((sessionId, items) => {
+      this.pushOutboxSnapshot(sessionId, items);
+      this.onQueueSnapshot?.(sessionId, items);
+    });
+    this.queueCoordinator = new SessionQueueCoordinator({
+      sessions: this.sessions,
+      outbox: this.outbox,
+      commandCausality: this.commandCausality,
+      isDispatching: (sessionId) => this.isDispatching(sessionId),
+      isUndoing: (sessionId) => this.isUndoing(sessionId),
+      isClosing: (sessionId) => this.closingSessions.has(sessionId),
+      worktreeOpBlocking: (sessionId) => this.worktreeOpBlocking(sessionId),
+      hasActiveTurnRetry: (sessionId) => this.turnRetryOf(sessionId) !== undefined,
+      isShuttingDown: () => this.shuttingDown,
+      prompt: (...args) => this.prompt(...args),
+      steer: (...args) => this.steer(...args),
+      cancelSteer: (...args) => this.cancelSteer(...args),
+      setGoal: (...args) => this.setGoal(...args),
+      onQueueConsumed: (sessionId, item) => this.onQueueConsumed?.(sessionId, item),
+      newId: () => randomUUID(),
+    });
     // steer 待回显台账的 host 全部晚绑定：sessions 表在构造后填充，forward 也
     // 会被测试替换；审计走注入回调，模块不持有 compatAudit 单例。
     this.steerEcho = new SteerEchoTracker({
@@ -756,6 +798,10 @@ export class SessionManager {
         ),
       derivedClosedSnapshots: (sessionId) =>
         [...this.derivedUsageResolvers.values()].flatMap((fn) => fn(sessionId)),
+      onDeferredRealized: (sessionId) => {
+        this.commandCausality.flushDeferredSettlement(sessionId);
+        this.queueCoordinator.onBackgroundIdleTimeout(sessionId);
+      },
     });
     this.eventRouter = new SessionEventRouter({
       notify: (opts) => notifyWithSession(opts),
@@ -766,6 +812,8 @@ export class SessionManager {
       get changes() { return smRef.changes; },
       turnInvariants: this.turnInvariants,
       turnOrdering: this.turnOrdering,
+      commandCausality: this.commandCausality,
+      queueCoordinator: this.queueCoordinator,
       notifyBuiltinMcpTurnEnded: (sessionId) => notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), sessionId),
       turnError: this.turnError,
       retryChains: this.retryChains,
@@ -942,6 +990,10 @@ export class SessionManager {
       forward: (sessionId, event) => this.forward(sessionId, event),
       touch: (meta) => this.touch(meta),
       refreshTowerSnapshot: (sessionId) => this.refreshTowerSnapshot(sessionId),
+      commandCausality: this.commandCausality,
+      onUserPromptDispatched: (sessionId) => this.queueCoordinator.onUserPromptDispatched(sessionId),
+      onUserCancel: (sessionId) => this.queueCoordinator.onUserCancel(sessionId),
+      onDispatchingEnded: (sessionId) => this.queueCoordinator.onDispatchingEnded(sessionId),
     });
     this.runtimeLifecycle = new SessionRuntimeLifecycle({
       sessions: this.sessions,
@@ -1015,6 +1067,7 @@ export class SessionManager {
       onEngineEvent: (sessionId, event, adapterEpoch) => this.onEngineEvent(sessionId, event, adapterEpoch),
       adapterEpochFor: (s) => this.adapterEpochFor(s),
       resetModelFailureLimitFor: (s) => { s.modelFailureCount?.clear(); },
+      onRuntimeIdle: (sessionId) => this.queueCoordinator.onSessionStatus(sessionId, 'idle'),
       bumpOrderingEpoch: (sessionId) => this.turnOrdering.bumpEpoch(sessionId),
       hasPendingSteer: (sessionId) => this.turnOrdering.hasPendingSteer(sessionId),
       clearTurnOrdering: () => this.turnOrdering.clearAll(),
@@ -1129,6 +1182,7 @@ export class SessionManager {
       retiredPromptMarks: this.retiredPromptMarks,
       recoveredChangeSessions: this.recoveredChangeSessions,
       remoteQueueAck: this.remoteQueueAck,
+      queueCoordinator: this.queueCoordinator,
       scanSettle: this.scanSettle,
       getTarget: () => this.target,
       require: (sessionId) => this.require(sessionId),
@@ -1159,7 +1213,10 @@ export class SessionManager {
       resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
       releaseBuiltinMcpSession: (sessionId) => releaseBuiltinMcpSession(this.builtinMcpProviders.values(), sessionId),
       emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
-      onSessionClosed: (sessionId) => this.onSessionClosed?.(sessionId),
+      onSessionClosed: (sessionId) => {
+        this.eventRouter.domainEvents.emitSessionClosed(sessionId);
+        this.onSessionClosed?.(sessionId);
+      },
       pruneSubagentApplyPending: (sessionId) => this.pruneSubagentApplyPending(sessionId),
       onSessionDeletedState: (sessionId, deletedMeta) => this.onSessionDeletedState(sessionId, deletedMeta),
       usageRows: (...args) => this.usageRows(...args),
@@ -1283,6 +1340,63 @@ export class SessionManager {
   /** Renderer webContents that receives engine events. */
   attach(target: WebContents): void {
     this.target = target;
+    this.pushAllOutboxSnapshots();
+    this.queueCoordinator.onHostAttached();
+  }
+
+  private pushOutboxSnapshot(sessionId: string, items: QueuedMessage[]): void {
+    const t = this.target as (WebContents & { isDestroyed?: () => boolean }) | undefined;
+    if (!t || t.isDestroyed?.()) return;
+    t.send(IPC.outboxSnapshot, sessionId, items);
+  }
+
+  private pushAllOutboxSnapshots(): void {
+    const t = this.target as (WebContents & { isDestroyed?: () => boolean }) | undefined;
+    if (!t || t.isDestroyed?.()) return;
+    for (const [sessionId, items] of Object.entries(this.outbox.snapshot())) {
+      t.send(IPC.outboxSnapshot, sessionId, items);
+    }
+  }
+
+  outboxSnapshot(): Record<string, QueuedMessage[]> {
+    return this.outbox.snapshot();
+  }
+
+  outboxList(sessionId: string): QueuedMessage[] {
+    return this.outbox.get(sessionId);
+  }
+
+  outboxEnqueue(req: OutboxEnqueueInput): OutboxMutationResult {
+    return this.queueCoordinator.enqueue(req);
+  }
+
+  outboxRemove(sessionId: string, itemId: string): OutboxMutationResult {
+    return this.queueCoordinator.remove(sessionId, itemId);
+  }
+
+  outboxMove(sessionId: string, itemId: string, direction: OutboxMoveDirection): OutboxMutationResult {
+    return this.queueCoordinator.move(sessionId, itemId, direction);
+  }
+
+  outboxSteer(sessionId: string, itemId: string): Promise<OutboxMutationResult> {
+    return this.queueCoordinator.steerQueued(sessionId, itemId);
+  }
+
+  outboxCancelSteer(sessionId: string, itemId: string): Promise<OutboxMutationResult> {
+    return this.queueCoordinator.cancelSteerQueued(sessionId, itemId);
+  }
+
+  outboxReplaceAll(next: Record<string, QueuedMessage[]>): void {
+    this.outbox.replaceAll(next);
+  }
+
+  commandIdForTurn(sessionId: string, turnId: number): string | undefined {
+    const epoch = this.sessions.get(sessionId)?.adapterEpoch ?? 0;
+    return this.commandCausality.commandIdForTurn(sessionId, epoch, turnId);
+  }
+
+  onCommandSettled(commandId: string, listener: (settlement: CommandSettlement) => void): () => void {
+    return this.commandCausality.onSettled(commandId, listener);
   }
 
   /** N 路内置 MCP 工具提供方（browser / computer / 未来通用 MCP 服务）；key 为 provider.id。 */
@@ -1586,8 +1700,22 @@ export class SessionManager {
     userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult']; displayText?: string },
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
+    commandId?: string,
+    onAccepted?: () => void,
   ): Promise<PromptDeliveryResult> {
-    return this.promptCoordinator.prompt(sessionId, text, attachments, effort, userMessageId, origin, userMsgExtras, ack, skipAccountRecoveryWait);
+    return this.promptCoordinator.prompt(
+      sessionId,
+      text,
+      attachments,
+      effort,
+      userMessageId,
+      origin,
+      userMsgExtras,
+      ack,
+      skipAccountRecoveryWait,
+      commandId,
+      onAccepted,
+    );
   }
 
   private async promptInner(
@@ -2169,8 +2297,15 @@ export class SessionManager {
   }
 
   /** Engine-native goal (codex thread/goal 或 kimi KAP goal_objective)。 */
-  async setGoal(sessionId: string, objective: string, attachments?: string[], userMessageId?: string): Promise<void> {
-    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId);
+  async setGoal(
+    sessionId: string,
+    objective: string,
+    attachments?: string[],
+    userMessageId?: string,
+    commandId?: string,
+    onAccepted?: () => void,
+  ): Promise<void> {
+    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId, onAccepted);
   }
 
   async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {
@@ -2516,14 +2651,17 @@ export class SessionManager {
     this.persistenceCoordinator.appendUserMessageFromPrompt(sessionId, opts);
   }
 
-  /** 定时任务在绑定会话忙碌时改为插入渲染层排队队列（与用户手打排队同一
-   *  FIFO，回合结束自动出队发送；渲染层 outbox 落盘，应用重启不丢）。 */
-  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): void {
-    this.lifecycleOpsCoordinator.enqueueCron(sessionId, text, attachments, taskName);
+  /** 定时任务在绑定会话忙碌时改为插入主进程 OutboxStore 排队队列（与用户手打排队同一
+   *  FIFO，回合结束自动出队发送；原子持久化，应用重启不丢）；返回因果关联 commandId。 */
+  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): string {
+    return this.lifecycleOpsCoordinator.enqueueCron(sessionId, text, attachments, taskName);
   }
 
-  /** 远程队列回执台账（opId → 待命 Promise；ack 语义红线见 session/remoteQueueAckTracker）。 */
+  /** 远程队列回执台账（deprecated compat；主进程 OutboxStore 接管后仅保留接口兼容）。 */
   private readonly remoteQueueAck: RemoteQueueAckTracker;
+  readonly outbox: OutboxStore;
+  readonly commandCausality = new CommandCausalityTracker();
+  private readonly queueCoordinator: SessionQueueCoordinator;
 
   /** 渲染层回执入口（remote:queue-op-ack IPC）→ RemoteQueueAckTracker.ack。 */
   ackRemoteQueueOp(opId: string, ok: boolean): void {
@@ -2964,6 +3102,11 @@ export class SessionManager {
     return normalizeModelName(model);
   }
 
+  /** 实例端口形态，供通过 `SessionQueryPort` 消费而不直接值引用 `SessionManager` 类。 */
+  normalizeModelName(model: string): string {
+    return SessionManager.normalizeModelName(model);
+  }
+
   private loadUsageRowCache(): void {
     this.usageLedgerCoordinator.loadUsageRowCache();
   }
@@ -3053,6 +3196,9 @@ export class SessionManager {
     this.eventRouter.clearAll();
     this.steerEcho.clearAll();
     this.remoteQueueAck.clearAll();
+    this.queueCoordinator.clearAll();
+    this.outbox.dispose();
+    this.commandCausality.clearAll();
     this.clearBgNoticeTimers();
     this.clearDeferredRealizeTimers();
     this.pendingGoalDoneMsg.clear();
@@ -3481,6 +3627,7 @@ export class SessionManager {
     this.foldPrevPlanMode.delete(sessionId);
     this.deferredCompletion.delete(sessionId);
     this.pendingGoalDoneMsg.delete(sessionId);
+    this.eventRouter.forgetRuntimeFold(sessionId);
     this.clearBgNoticeTimers(sessionId);
   }
 

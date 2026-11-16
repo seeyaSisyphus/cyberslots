@@ -11,7 +11,7 @@ import { GitBranch } from 'lucide-react';
 import { baseName } from '@shared/format';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
-import { Toggle } from './SettingsView';
+import { Toggle } from './SettingsPrimitives';
 import { Tip } from './Tip';
 
 

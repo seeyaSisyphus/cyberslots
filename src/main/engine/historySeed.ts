@@ -17,11 +17,14 @@
  *  不传 opts = 40k 预算 + SEED_RECENT_TURNS 轮全保真的分层档。
  */
 
+import { estimateSeedTokens } from '@shared/seedTokens';
 import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
 // 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
 import { isSubagentCard } from './codec/subagentCard';
 import { answeredLabel } from './codec/nativeShared';
+
+export { estimateSeedTokens };
 
 export const SEED_MAX_CHARS = 40_000; // 总预算（≈ 1–2 万 token，六引擎窗口均 ≥128k）
 /** 分层档的「最近 N 轮全保真」轮数（更早轮次压缩保留、超预算才整轮省略）。
@@ -126,14 +129,7 @@ function clip(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max)}…（截断 ${s.length - max} 字）` : s;
 }
 
-/** 字符数 → 上行 token 的**粗略估计**（按 1 token/字符）。
- *  **不是严格上界，只用于闸门**：中英混排实际约 0.5–0.7 token/字符（英文/代码
- *  偏 0.25），按 1:1 估对英文明显高估（可能把「其实装得下」的历史误判为 tight/over，
- *  由用户决策、不造成损失），对极端生僻中文/长 base64 也可能低估 —— 故 tier 判据
- *  另留 SEED_RESERVE_RATIO 的余量，不给「精确」承诺。 */
-export function estimateSeedTokens(chars: number): number {
-  return chars;
-}
+// estimateSeedTokens 已提取至 `@shared/seedTokens` 并由本模块原样重导出。
 
 /** 原文安全重放时只去掉最后一条失败提问及其错误尾帧，保留此前完整历史。 */
 export function dropTailUser(messages: readonly UnifiedMessage[]): UnifiedMessage[] {

@@ -1737,6 +1737,11 @@ export interface MobileTranslations {
   xagentEngineMatrixTitle: string;
   xagentCallerEnginesHint: string;
   xagentCalleeEnginesHint: string;
+  engineCompatAlertToast: string;
+  engineCompatBannerAudit: string;
+  engineCompatBannerUncertified: string;
+  engineCompatOpenDiagnostics: string;
+  engineCompatDismiss: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

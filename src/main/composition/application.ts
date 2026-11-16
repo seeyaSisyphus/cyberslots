@@ -13,7 +13,9 @@ import { UpdateSettingsService, type UpdateSettingsDeps } from '../app/updateSet
 import { SessionLifecycleService, type SessionLifecycleDeps } from '../app/sessionLifecycle';
 
 /** 应用服务的构造依赖（只放应用层认识的能力；传输层对象一律不进）。 */
-export interface ApplicationDeps extends UpdateSettingsDeps, SessionLifecycleDeps {}
+export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, Omit<SessionLifecycleDeps, 'sessions'> {
+  sessions: UpdateSettingsDeps['sessions'] & SessionLifecycleDeps['sessions'];
+}
 
 export interface ApplicationServices {
   /** 设置写入：桌面 `settingsSet` 与手机 `settings.update` 共用。 */

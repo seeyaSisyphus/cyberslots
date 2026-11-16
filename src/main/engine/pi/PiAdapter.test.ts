@@ -21,6 +21,7 @@ vi.mock('../imageCap', () => ({
 }));
 
 import { PiAdapter, type PiAdapterOptions } from './PiAdapter';
+import { compatAudit } from '../compatAudit';
 import { clearPiCatalog, getPiCatalog, piEffortsForModel, rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import { resolveModelContextWindow } from '../modelContextWindow';
 import { FakePiChannel, PI_TEST_MODELS } from './fixtures/fakeChannel';
@@ -1482,5 +1483,76 @@ describe('PiAdapter · 目录权威交接', () => {
     expect(getPiCatalog()?.cliIdentity).toBe('/opt/pi-b');
     expect(getPiCatalog()?.models[0]?.contextWindow).toBe(300_000);
     clearPiCatalog();
+  });
+});
+
+describe('PiAdapter Phase 1B 协议健壮性与核收尾对齐', () => {
+  it('★ shell non-zero exitCode even with isError=false 落 failed 终态卡', async () => {
+    const { adapter, channel, events } = makeAdapter();
+    await adapter.start();
+    const promptPromise = adapter.prompt('run failing command');
+    await waitFor(() => channel.sent.some((c) => c.type === 'prompt'));
+
+    channel.emit({ type: 'agent_start' });
+    channel.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'sh-1',
+      toolName: 'bash',
+      args: { command: 'false' },
+    });
+    channel.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'sh-1',
+      toolName: 'bash',
+      isError: false,
+      result: { details: { exitCode: 1 }, content: [{ type: 'text', text: 'failed exit 1' }] },
+    });
+    channel.emit({ type: 'agent_settled' });
+    await promptPromise;
+
+    const terminal = of(events, 'tool.upsert').filter((e) => e.toolCallId === 'sh-1' && e.status === 'failed');
+    expect(terminal).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('★ 未知协议帧经 reportProtocolIssue 入 compatAudit 且不崩溃；dispose 后拦截迟到帧', async () => {
+    const { adapter, channel, events } = makeAdapter();
+    await adapter.start();
+    const promptPromise = adapter.prompt('test');
+    await waitFor(() => channel.sent.some((c) => c.type === 'prompt'));
+
+    channel.emit({ type: 'pi_experimental_v99_event', extra: 42 });
+    const auditSnap = compatAudit.snapshot();
+    expect(auditSnap.engines.pi?.some((e) => e.detail === 'event:pi_experimental_v99_event')).toBe(true);
+
+    channel.emit({ type: 'agent_settled' });
+    await promptPromise;
+
+    await adapter.dispose();
+    const countAtDispose = events.length;
+    // dispose 之后异步到达的任何迟到消息必须被内核阻断，不能发射幽灵事件
+    channel.emit({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: 'late zombie delta' },
+    });
+    expect(events).toHaveLength(countAtDispose);
+  });
+
+  it('★ auto_retry_start -> auto_retry_end(success=true) 恢复后按正常 end_turn 结算', async () => {
+    const { adapter, channel, events } = makeAdapter();
+    await adapter.start();
+    const promptPromise = adapter.prompt('retry flow');
+    await waitFor(() => channel.sent.some((c) => c.type === 'prompt'));
+
+    channel.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 25, errorMessage: '429' });
+    channel.emit({ type: 'auto_retry_end', attempt: 1, success: true });
+    channel.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'recovered answer' } });
+    channel.emit({ type: 'agent_settled' });
+    await promptPromise;
+
+    expect(of(events, 'turn.retry.scheduled')).toHaveLength(1);
+    expect(of(events, 'turn.retry.recovered')).toHaveLength(1);
+    expect(of(events, 'turn.ended').at(-1)?.stopReason).toBe('end_turn');
+    await adapter.dispose();
   });
 });

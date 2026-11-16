@@ -12,7 +12,7 @@ const env = (
   sessionId: string,
   event: EngineEventEnvelope['event'],
   ts = 0,
-  extra?: Pick<EngineEventEnvelope, 'ops' | 'digest'>,
+  extra?: Pick<EngineEventEnvelope, 'ops' | 'digest' | 'resync'>,
 ): EngineEventEnvelope => ({
   sessionId,
   event,
@@ -81,5 +81,15 @@ describe('coalesceEngineEventEnvelopes', () => {
     ]);
     expect(out[0]).not.toHaveProperty('ops');
     expect(out[0]).not.toHaveProperty('digest');
+    expect(out[0]).not.toHaveProperty('resync');
+  });
+
+  it('合并的信封任一侧带 resync: true 时必须保留 resync 标记', () => {
+    const out = coalesceEngineEventEnvelopes([
+      env('s1', { type: 'text.delta', turnId: 1, text: 'a' }, 0, { resync: true }),
+      env('s1', { type: 'text.delta', turnId: 1, text: 'b' }),
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.resync).toBe(true);
   });
 });

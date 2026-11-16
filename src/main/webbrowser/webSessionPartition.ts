@@ -1,0 +1,480 @@
+/**
+ * 内置浏览器 partition/session 配置、客窗 window.open、本地文件滚动条与 WebContents 事件处理器
+ * （从 WebBrowserService 拆出以收窄文件体量，无循环依赖）。
+ */
+import { BrowserWindow, dialog, screen, session, shell } from 'electron';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { IPC } from '../../shared/ipc';
+import type {
+  WebBrowserSettings, WebConsoleEntry, WebOwnershipRule, WebPermission, WebShortcutEvent,
+} from '../../shared/webBrowser';
+import { SCROLLBAR_INK_PROBE, appScrollbarCss, isLocalFileUrl, sanitizeScrollbarInk } from '@shared/appScrollbar';
+import { log } from '../log/logger';
+import { L } from '../i18n';
+import { redactUrlForTool } from '../util/urlRedact';
+import { classifyWebUrl } from './urlClassify';
+import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
+import type { PopupDisplay } from './popupPlacement';
+import { clearNetBuffers } from './netCapture';
+import { noteRecordSignal } from './recordEvidence';
+import { schemeOfExternalUrl } from './protocolName';
+import { noteUrl as poolNoteUrl } from './urlPool';
+import type { WebGroup, WebTab } from './webBrowserTypes';
+
+export interface PartitionSessionEnv {
+  groups: Map<string, WebGroup>;
+  cfg: () => WebBrowserSettings;
+  userAgent: () => string;
+  gatePermission: (
+    wc: Electron.WebContents,
+    perm: string,
+    cb: (ok: boolean) => void,
+    details: unknown,
+  ) => Promise<void>;
+  trackDownload: (item: Electron.DownloadItem, wc: Electron.WebContents | undefined) => void;
+  pushState: (g: WebGroup) => void;
+}
+
+export function safeHost(url: string): string {
+  try { return new URL(url).hostname; } catch { return ''; }
+}
+
+/** 工程级 partition 名（persist:browser-<sha1(root) 前 16 位>）；空 root 归 global 桶。 */
+export function projectPartition(root: string): string {
+  const h = createHash('sha1').update(root || 'global').digest('hex').slice(0, 16);
+  return `persist:browser-${h}`;
+}
+
+export function partitionFor(sessionId: string, root: string, scope: WebBrowserSettings['partitionScope']): string {
+  if (scope === 'session') return `persist:browser-s-${sessionId}`;
+  return projectPartition(root);
+}
+
+/** 取或初始化 Electron partition session（UA + 权限闸 + 下载 + 网络错误捕获）。 */
+export function ensurePartitionSession(partition: string, env: PartitionSessionEnv): Electron.Session {
+  const ses = session.fromPartition(partition);
+  const ua = env.userAgent();
+  if (ses.getUserAgent() !== ua) ses.setUserAgent(ua);
+  const anyS = ses as unknown as { __csPermBound?: boolean; __csNetBound?: boolean; __csDownloadBound?: boolean };
+  if (!anyS.__csPermBound) {
+    anyS.__csPermBound = true;
+    const policyOf = (perm: string): WebBrowserSettings['permissions'][WebPermission] =>
+      env.cfg().permissions[perm as WebPermission] ?? 'ask';
+    ses.setPermissionRequestHandler((wc, perm, cb, details) => {
+      void env.gatePermission(wc, perm, cb, details);
+    });
+    ses.setPermissionCheckHandler((_wc, perm) => policyOf(perm) !== 'deny');
+    ses.setDevicePermissionHandler(() => policyOf('media') !== 'deny');
+  }
+  if (!anyS.__csDownloadBound) {
+    anyS.__csDownloadBound = true;
+    ses.on('will-download', (_event, item, wc) => env.trackDownload(item, wc));
+  }
+  if (!anyS.__csNetBound) {
+    anyS.__csNetBound = true;
+    const record = (webContentsId: number | undefined, entry: string): void => {
+      if (!webContentsId) return;
+      for (const g of env.groups.values()) {
+        const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId);
+        if (!tab) continue;
+        if (tab.netErrors[tab.netErrors.length - 1] === entry) return;
+        tab.netErrors.push(entry);
+        if (tab.netErrors.length > 20) tab.netErrors.shift();
+        env.pushState(g);
+        return;
+      }
+    };
+    const fmt = (method: string, url: string, why: string): string | null => {
+      const m = url.match(/^(https?:\/\/[^/?#]+)([^?#]*)/);
+      if (!m) return null;
+      return `${method} ${m[1]}${m[2] || '/'} — ${why}`.slice(0, 500);
+    };
+    ses.webRequest.onErrorOccurred((d) => {
+      if (d.error === 'net::ERR_ABORTED') return;
+      const entry = fmt(d.method, d.url, d.error);
+      if (entry) record(d.webContentsId, entry);
+    });
+    ses.webRequest.onCompleted((d) => {
+      if (d.statusCode < 400) return;
+      const entry = fmt(d.method, d.url, String(d.statusCode));
+      if (entry) record(d.webContentsId, entry);
+    });
+  }
+  return ses;
+}
+
+/** 组外窗口（罕见竞态）的原生确认框兜底。 */
+export function confirmFallbackPermission(
+  wc: Electron.WebContents,
+  perm: WebPermission,
+  winFallback: BrowserWindow | null,
+  cfg: WebBrowserSettings,
+  cb: (ok: boolean) => void,
+): void {
+  const policy = cfg.permissions[perm] ?? 'ask';
+  if (policy === 'allow') { cb(true); return; }
+  if (policy === 'deny') { cb(false); return; }
+  const win = BrowserWindow.fromWebContents(wc) ?? winFallback ?? undefined;
+  const msg = perm === 'geolocation' ? L('此网页想要获取你的位置信息', 'This page wants to know your location')
+    : perm === 'notifications' ? L('此网页想要发送通知', 'This page wants to send notifications')
+    : perm === 'media' ? L('此网页想要使用摄像头/麦克风', 'This page wants to use camera/microphone')
+    : perm === 'pointerLock' ? L('此网页想要锁定鼠标指针', 'This page wants to lock the pointer')
+    : perm === 'fullscreen' ? L('此网页想要进入全屏', 'This page wants to enter fullscreen')
+    : L('此网页想要打开外部应用', 'This page wants to open an external application');
+  const opts = {
+    type: 'question' as const,
+    title: 'CyberSlots',
+    message: msg,
+    buttons: [L('允许', 'Allow'), L('拒绝', 'Deny')],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+  };
+  void (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+    .then((r) => cb(r.response === 0))
+    .catch(() => cb(false));
+}
+
+export async function clearPartitionData(ses: Electron.Session, keepCookies: boolean): Promise<void> {
+  await ses.clearCache();
+  await ses.clearCodeCaches({});
+  if (!keepCookies) {
+    await ses.clearStorageData();
+  } else {
+    await ses.clearStorageData({
+      storages: ['filesystem', 'indexdb', 'localstorage', 'serviceworkers', 'cachestorage'],
+    });
+  }
+}
+
+export async function clearAllPartitionsData(params: {
+  groups: Iterable<WebGroup>;
+  roots: string[];
+  sessionIds: string[];
+  keepCookies: boolean;
+  getSession: (partition: string) => Electron.Session;
+}): Promise<void> {
+  const partitions = new Set<string>();
+  for (const g of params.groups) partitions.add(g.partition);
+  for (const root of params.roots) partitions.add(projectPartition(root));
+  for (const id of params.sessionIds) partitions.add(`persist:browser-s-${id}`);
+  let cleared = 0;
+  for (const p of partitions) {
+    const storagePath = params.getSession(p).getStoragePath();
+    if (storagePath && !existsSync(storagePath)) continue;
+    await clearPartitionData(params.getSession(p), params.keepCookies);
+    cleared += 1;
+  }
+  log.info('web.data', 'clearAllData done', { partitions: cleared, keepCookies: params.keepCookies });
+}
+
+export async function applyLocalFileScrollbar(g: WebGroup, tab: WebTab, wc: Electron.WebContents): Promise<void> {
+  try {
+    const url = wc.getURL() || tab.url;
+    if (!isLocalFileUrl(url)) return;
+
+    const staleKey = tab.scrollbarCssKey;
+    tab.scrollbarCssKey = undefined;
+    if (staleKey) {
+      try { await wc.removeInsertedCSS(staleKey); } catch { /* noop */ }
+      const liveAfterRemove = tab.view?.webContents;
+      if (!liveAfterRemove || liveAfterRemove.isDestroyed() || liveAfterRemove !== wc) return;
+    }
+
+    let ink: string | null = null;
+    try { ink = sanitizeScrollbarInk(await wc.executeJavaScript(SCROLLBAR_INK_PROBE, true)); } catch { ink = null; }
+
+    const liveBeforeInsert = tab.view?.webContents;
+    if (!liveBeforeInsert || liveBeforeInsert.isDestroyed() || liveBeforeInsert !== wc) return;
+
+    const key = await wc.insertCSS(appScrollbarCss(ink), { cssOrigin: 'user' });
+    const liveAfterInsert = tab.view?.webContents;
+    if (!liveAfterInsert || liveAfterInsert.isDestroyed() || liveAfterInsert !== wc) {
+      try { await wc.removeInsertedCSS(key); } catch { /* noop */ }
+      return;
+    }
+    tab.scrollbarCssKey = key;
+  } catch (err) {
+    log.warn('web.scrollbar', 'local file scrollbar injection failed', { sessionId: g.sessionId, tabId: tab.id }, err);
+  }
+}
+
+export function displaySnapshot(): PopupDisplay[] {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((d) => ({ workArea: d.workArea, primary: d.id === primaryId }));
+}
+
+export function existingPopupRects(groups: Iterable<WebGroup>): Array<{ x: number; y: number; width: number; height: number }> {
+  const out: Array<{ x: number; y: number; width: number; height: number }> = [];
+  for (const g of groups) {
+    const popup = g.popup;
+    if (!popup || popup.isDestroyed() || popup.isMinimized()) continue;
+    out.push(popup.getNormalBounds());
+  }
+  return out;
+}
+
+export function popupWindowOptions(
+  _g: WebGroup,
+  d: Extract<WindowOpenDecision, { kind: 'allow-popup' }>,
+  ses: Electron.Session,
+): Electron.BrowserWindowConstructorOptions {
+  const wa = screen.getDisplayNearestPoint({ x: d.x ?? 0, y: d.y ?? 0 }).workArea;
+  const width = Math.min(d.width, wa.width);
+  const height = Math.min(d.height, wa.height);
+  const opts: Electron.BrowserWindowConstructorOptions = {
+    width,
+    height,
+    autoHideMenuBar: true,
+    webPreferences: {
+      session: ses,
+      sandbox: true,
+      contextIsolation: true,
+      preload: join(import.meta.dirname, '../preload/webview.cjs'),
+    },
+  };
+  if (d.x !== undefined && d.y !== undefined) {
+    opts.x = Math.min(Math.max(d.x, wa.x), wa.x + wa.width - width);
+    opts.y = Math.min(Math.max(d.y, wa.y), wa.y + wa.height - height);
+  }
+  return opts;
+}
+
+export function executeWindowOpen(params: {
+  g: WebGroup;
+  d: WindowOpenDecision;
+  tab?: WebTab;
+  guestWin?: BrowserWindow;
+  loadTabUrl: (g: WebGroup, tab: WebTab, target: string) => void;
+  newTab: (g: WebGroup, target: string) => WebTab | null;
+  sessionFor: (partition: string) => Electron.Session;
+}): Electron.WindowOpenHandlerResponse {
+  const { g, d, tab, guestWin } = params;
+  const navCurrent = (target: string): void => {
+    if (tab) params.loadTabUrl(g, tab, target);
+    else if (guestWin && !guestWin.isDestroyed()) void guestWin.webContents.loadURL(target).catch(() => undefined);
+  };
+  switch (d.kind) {
+    case 'allow-popup':
+      log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height });
+      return {
+        action: 'allow',
+        outlivesOpener: true,
+        overrideBrowserWindowOptions: popupWindowOptions(g, d, params.sessionFor(g.partition)),
+      };
+    case 'new-tab':
+      log.info('web.pop', 'window.open → new tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
+      if (!params.newTab(g, d.target)) navCurrent(d.target);
+      return { action: 'deny' };
+    case 'navigate-current':
+      log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
+      navCurrent(d.target);
+      return { action: 'deny' };
+    case 'open-external': {
+      const scheme = schemeOfExternalUrl(d.url);
+      if (scheme && g.permDecisions.get(`ext:${scheme}`) === 'deny') {
+        log.info('web.pop', 'window.open → external suppressed by remembered deny', { sessionId: g.sessionId, scheme });
+        return { action: 'deny' };
+      }
+      log.info('web.pop', 'window.open → external', { sessionId: g.sessionId, url: redactUrlForTool(d.url) });
+      void shell.openExternal(d.url);
+      return { action: 'deny' };
+    }
+    default:
+      log.warn('web.pop', 'window.open denied', { sessionId: g.sessionId, reason: d.kind === 'deny' ? d.reason : 'unknown' });
+      return { action: 'deny' };
+  }
+}
+
+export function dispatchWindowOpen(params: {
+  g: WebGroup;
+  details: { url: string; features: string; disposition: string; postBody?: unknown };
+  openerUrl: string;
+  tab?: WebTab;
+  guestWin?: BrowserWindow;
+  rules: WebOwnershipRule[];
+  tabLimit: number;
+  blockFileNavigation: (g: WebGroup, url: string, tab?: WebTab) => boolean;
+  executeWindowOpen: (g: WebGroup, d: WindowOpenDecision, tab?: WebTab, guestWin?: BrowserWindow) => Electron.WindowOpenHandlerResponse;
+}): Electron.WindowOpenHandlerResponse {
+  if (params.blockFileNavigation(params.g, params.details.url, params.tab)) return { action: 'deny' };
+  const decision = decideWindowOpen({
+    url: params.details.url,
+    features: params.details.features,
+    disposition: params.details.disposition,
+    hasPostBody: params.details.postBody != null,
+    openerUrl: params.openerUrl,
+    root: params.g.root,
+    rules: params.rules,
+    tabFull: params.g.tabs.length >= params.tabLimit,
+    popupFull: params.g.popupGuests.size >= POPUP_LIMIT,
+  });
+  return params.executeWindowOpen(params.g, decision, params.tab, params.guestWin);
+}
+
+export function trackGuestPopup(params: {
+  g: WebGroup;
+  win: BrowserWindow;
+  activeTab: (g: WebGroup) => WebTab;
+  cfg: () => WebBrowserSettings;
+  tabLimit: () => number;
+  blockFileNavigation: (g: WebGroup, url: string) => boolean;
+  executeWindowOpen: (g: WebGroup, d: WindowOpenDecision, guestWin: BrowserWindow) => Electron.WindowOpenHandlerResponse;
+}): void {
+  const { g, win } = params;
+  noteRecordSignal(params.activeTab(g), 'popup', 'window.open');
+  if (win.isDestroyed()) return;
+  g.popupGuests.add(win);
+  const gwc = win.webContents;
+  log.info('web.pop', 'guest popup created', { sessionId: g.sessionId, count: g.popupGuests.size });
+  gwc.setWindowOpenHandler((details) =>
+    dispatchWindowOpen({
+      g,
+      details,
+      openerUrl: gwc.getURL(),
+      guestWin: win,
+      rules: params.cfg().ownershipRules,
+      tabLimit: params.tabLimit(),
+      blockFileNavigation: (grp, url) => params.blockFileNavigation(grp, url),
+      executeWindowOpen: (grp, d, _tab, gw) => params.executeWindowOpen(grp, d, gw!),
+    }));
+  gwc.on('will-navigate', (details) => {
+    if (params.blockFileNavigation(g, details.url)) details.preventDefault();
+  });
+  gwc.on('did-create-window', (child) => trackGuestPopup({ ...params, win: child }));
+  win.on('closed', () => {
+    g.popupGuests.delete(win);
+    log.info('web.pop', 'guest popup closed', { sessionId: g.sessionId, count: g.popupGuests.size });
+  });
+  gwc.on('render-process-gone', (_e, details) => {
+    log.warn('web.pop', 'guest popup render gone', { sessionId: g.sessionId, reason: details.reason });
+  });
+}
+
+export function syncTabNavigation(
+  g: WebGroup,
+  tab: WebTab,
+  wc: Electron.WebContents,
+  rules: WebOwnershipRule[],
+  hooks: {
+    pushState: (g: WebGroup) => void;
+    pushAnnotateMode: (g: WebGroup, tab: WebTab) => void;
+    onRecordNavigate: (g: WebGroup, tab: WebTab, url: string) => Promise<void>;
+  },
+): void {
+  const prevUrl = tab.url;
+  tab.url = wc.getURL();
+  tab.title = wc.getTitle();
+  const prevOwnership = tab.ownership;
+  tab.ownership = classifyWebUrl(tab.url, g.root, rules);
+  hooks.pushState(g);
+  if (tab.annotating && tab.ownership !== prevOwnership) hooks.pushAnnotateMode(g, tab);
+  if (tab.url) poolNoteUrl(g.root, tab.url, g.sessionId);
+  if (tab.id === g.activeTabId && tab.recording && !tab.recordPaused && tab.url && tab.url !== prevUrl) {
+    void hooks.onRecordNavigate(g, tab, tab.url);
+  }
+}
+
+export function handleDidStartNavigation(
+  id: string,
+  tab: WebTab,
+  isMainFrame: boolean,
+  send: (channel: string, payload: unknown) => void,
+): void {
+  if (!isMainFrame) return;
+  if (tab.debugPreserve) {
+    tab.netNavPending = true;
+    return;
+  }
+  tab.consoleLog = [];
+  clearNetBuffers(tab);
+  tab.debugPending = { console: [], network: [] };
+  if (tab.debugWatch) {
+    send(IPC.webDebugEvent, { sessionId: id, console: [], network: [], reset: true });
+  }
+}
+
+export function handleCertificateError(params: {
+  trustedCerts: WebBrowserSettings['trustedCerts'] | undefined;
+  g: WebGroup;
+  tab: WebTab;
+  event: Electron.Event;
+  url: string;
+  error: string;
+  fingerprint: string;
+  callback: (ok: boolean) => void;
+  isMainFrame: boolean;
+  pushState: (g: WebGroup) => void;
+}): void {
+  params.event.preventDefault();
+  const host = safeHost(params.url);
+  const trusted = params.trustedCerts ?? [];
+  const hit = trusted.find((t) => t.host === host && t.fingerprint === params.fingerprint);
+  if (hit) { params.callback(true); return; }
+  params.callback(false);
+  if (!params.isMainFrame) return;
+  params.tab.status = 'error';
+  params.tab.errorText = params.error;
+  params.tab.certError = { host, fingerprint: params.fingerprint };
+  params.pushState(params.g);
+}
+
+export function handleConsoleMessage(params: {
+  g: WebGroup;
+  tab: WebTab;
+  level: Electron.WebContentsConsoleMessageEventParams['level'];
+  message: string;
+  sourceId: string;
+  lineNumber: number;
+  debugPush: (g: WebGroup, tab: WebTab, kind: 'console', entry: WebConsoleEntry) => void;
+  pushState: (g: WebGroup) => void;
+}): void {
+  const level = params.level === 'warning' ? 'warn' : params.level;
+  const entry: WebConsoleEntry = {
+    id: ++params.tab.consoleSeq,
+    level,
+    text: String(params.message).slice(0, 1024),
+    source: params.sourceId ? `${params.sourceId}:${params.lineNumber}` : undefined,
+    ts: Date.now(),
+  };
+  params.tab.consoleLog.push(entry);
+  if (params.tab.consoleLog.length > 300) params.tab.consoleLog.shift();
+  params.debugPush(params.g, params.tab, 'console', entry);
+  if (level !== 'error') return;
+  params.tab.consoleErrors.push(`${params.message} (${params.sourceId}:${params.lineNumber})`.slice(0, 500));
+  if (params.tab.consoleErrors.length > 20) params.tab.consoleErrors.shift();
+  params.pushState(params.g);
+}
+
+export function handleBeforeInputEvent(params: {
+  id: string;
+  tab: WebTab;
+  event: Electron.Event;
+  input: Electron.Input;
+  send: (channel: string, payload: unknown) => void;
+  toggleDevtools: (id: string) => void;
+  annotate: (id: string, active: boolean) => Promise<void>;
+  setRecord: (id: string, active: boolean) => Promise<void>;
+}): void {
+  const { id, tab, event, input } = params;
+  if (input.type !== 'keyDown') return;
+  const mod = input.control || input.meta;
+  const key = input.key.toLowerCase();
+  if (mod) log.debug('web.key', 'mod keydown', { sessionId: id, key, shift: !!input.shift });
+  const emit = (k: WebShortcutEvent['key']): void => {
+    params.send(IPC.webShortcut, { sessionId: id, key: k });
+  };
+  if (mod && input.shift && key === 'i') { event.preventDefault(); params.toggleDevtools(id); return; }
+  if (mod && input.shift && key === 'a') { event.preventDefault(); void params.annotate(id, !tab.annotating); return; }
+  if (mod && input.shift && key === 'e') {
+    event.preventDefault();
+    if (!tab.recording && tab.recordSteps.length > 0) { emit('record-review'); return; }
+    void params.setRecord(id, !tab.recording);
+    return;
+  }
+  if (mod && key === 'l') { event.preventDefault(); emit('addressbar'); return; }
+  if (mod && !input.shift && key === 'f') { event.preventDefault(); emit('find'); return; }
+  if (mod && !input.shift && key === ',') { event.preventDefault(); emit('settings'); return; }
+}

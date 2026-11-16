@@ -1,0 +1,748 @@
+import type { MutableRefObject, ReactNode, RefObject } from 'react';
+import {
+  ArrowUpRight,
+  ArchiveRestore,
+  ClipboardList,
+  Flame,
+  Hand,
+  Image as ImageIcon,
+  Mic,
+  Plus,
+  ShieldCheck,
+  Square,
+  Target,
+  Trash2,
+} from 'lucide-react';
+import { useT } from '../../i18n';
+import { addImageFiles, triggerImagePicker } from '../../services/images';
+import { haptics } from '../../services/haptics';
+import type { SessionRuntimeView, SessionSummary } from '../../rpc/protocol';
+import type { DraftDocument, DraftFileRef, LocalImage as DraftImage } from '../../store/remoteStore';
+import { engineDisplayLabel } from '@shared/types';
+import {
+  AddFileMenuItem,
+  DocumentDraftRow,
+  FileChipDraftRow,
+  ImageDraftRow,
+} from '../../components/AttachmentDraftRow';
+import { BrandSpinner } from '../../components/BrandSpinner';
+import {
+  handleMobileComposerKeyDown,
+  MobileComposerBarExpandButton,
+  MobileComposerCornerCollapse,
+  MobileComposerExpandShell,
+  MobileMoreMenuExpandItem,
+  resolveMobileComposerViewProps,
+} from '../../components/ComposerExpandShell';
+import { ConnIndicator } from '../../components/ConnIndicator';
+import { DeviceOverloadIndicator } from '../../components/DeviceOverloadIndicator';
+import { EngineIcon } from '../../components/EngineIcon';
+import { Lightbox } from '../../components/Lightbox';
+import { switchPermissionMode } from '../../components/permissionSwitch';
+import { RaceHorse } from '../../components/RaceHorse';
+import { MobileSelect } from '../../components/SelectSheet';
+import { ContextRing, ModelEffortPicker, TowerSwitch } from '../../components/SessionToolbar';
+import { SlashSheet } from '../../components/SlashSheet';
+import { Ic } from '../../components/TurnParts';
+import { VoiceInputOverlay } from '../../components/VoiceInputOverlay';
+import { TOUCH } from './sessionScrollHelpers';
+
+export interface EnterLeaveState {
+  mounted: boolean;
+  leaving: boolean;
+}
+
+export interface SessionComposerFooterProps {
+  sessionId: string;
+  session: SessionSummary;
+  isZh: boolean;
+  effectiveArchivedView: boolean;
+  topRails: ReactNode;
+  showExpandedInput: boolean;
+  collapsedSlotHeight: number;
+  composerSlotRef: RefObject<HTMLDivElement>;
+  collapseExpandedInput: () => void;
+  toggleExpandedInput: () => void;
+  isOverThreeLines: boolean;
+  images: DraftImage[];
+  setImages: (update: DraftImage[] | ((prev: DraftImage[]) => DraftImage[])) => void;
+  imageLimit: number;
+  previewIndex: number | null;
+  setPreviewIndex: (idx: number | null) => void;
+  removeDraftImage: (previewUrl: string) => void;
+  docs: DraftDocument[];
+  removeDocument: (id: string) => void;
+  fileChips: DraftFileRef[];
+  onRemoveFileChip: (index: number) => void;
+  hasAttachmentRows: boolean;
+  inputRef: RefObject<HTMLTextAreaElement>;
+  fileInputRef: RefObject<HTMLInputElement>;
+  engineBtnRef: RefObject<HTMLButtonElement>;
+  planBtnRef: RefObject<HTMLButtonElement>;
+  goalBtnRef: RefObject<HTMLButtonElement>;
+  input: string;
+  setInput: (value: string) => void;
+  rememberInputCaret: (el: HTMLTextAreaElement) => void;
+  trackCaret: (el: HTMLTextAreaElement) => void;
+  recordSelection: (el: HTMLTextAreaElement) => void;
+  tailLoaded: boolean;
+  goalMode: boolean;
+  queueBusy: boolean;
+  busy: boolean;
+  bgRunning: boolean;
+  isPlan: boolean;
+  slashOpen: boolean;
+  slashQuery: string | null;
+  onAcceptSlash: (name: string) => void;
+  onDismissSlash: () => void;
+  sttEnabled: boolean;
+  sttActive: boolean;
+  sttReady: boolean;
+  sttLiveText: string;
+  sttVolume: number;
+  onToggleVoiceInput: () => void;
+  onStopVoiceInput: () => void;
+  onOpenEnginePicker: () => void;
+  moreMenu: EnterLeaveState;
+  setShowMore: (open: boolean) => void;
+  pickDocuments: (beforePick?: () => void) => void;
+  unfinishedRaceId: string | null;
+  lastFinishedRaceId: string | null;
+  onOpenRaceFire: () => void;
+  runtime: SessionRuntimeView | undefined;
+  sessionRunning: boolean;
+  planCapable: boolean;
+  goalCapable: boolean;
+  towerCapable: boolean;
+  towerActive: boolean;
+  onTogglePlanMode: (next: boolean) => void;
+  onToggleGoalMode: (next: boolean) => void;
+  onSetTowerMode: (next: boolean) => void;
+  setShowPlanTip: (update: boolean | ((v: boolean) => boolean)) => void;
+  setShowGoalTip: (update: boolean | ((v: boolean) => boolean)) => void;
+  turnBusy: boolean;
+  sending: boolean;
+  enqueuing: boolean;
+  inFlight: boolean;
+  hasDraft: boolean;
+  isStarting: boolean;
+  awaiting: boolean;
+  stopping: boolean;
+  stopFlipped: boolean;
+  flipBack: boolean;
+  setFlipBack: (v: boolean) => void;
+  actionBtnRef: MutableRefObject<HTMLButtonElement | null>;
+  onActionClick: () => void;
+  onActionTouchStart: (e: React.TouchEvent<HTMLButtonElement>) => void;
+  onActionTouchMove: (e: React.TouchEvent<HTMLButtonElement>) => void;
+  onActionTouchEnd: () => void;
+  onActionContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onSend: () => void;
+  onStopTurn: () => void;
+  showToast: (msg: string, opts?: { duration?: number }) => void;
+  archivedBusy: boolean;
+  onRestoreArchived: () => void;
+  onRequestDeleteArchived: () => void;
+}
+
+export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.Element {
+  const t = useT();
+  const {
+    sessionId,
+    session,
+    isZh,
+    effectiveArchivedView,
+    topRails,
+    showExpandedInput,
+    collapsedSlotHeight,
+    composerSlotRef,
+    collapseExpandedInput,
+    toggleExpandedInput,
+    isOverThreeLines,
+    images,
+    setImages,
+    imageLimit,
+    previewIndex,
+    setPreviewIndex,
+    removeDraftImage,
+    docs,
+    removeDocument,
+    fileChips,
+    onRemoveFileChip,
+    hasAttachmentRows,
+    inputRef,
+    fileInputRef,
+    engineBtnRef,
+    planBtnRef,
+    goalBtnRef,
+    input,
+    setInput,
+    rememberInputCaret,
+    trackCaret,
+    recordSelection,
+    tailLoaded,
+    goalMode,
+    queueBusy,
+    busy,
+    bgRunning,
+    isPlan,
+    slashOpen,
+    slashQuery,
+    onAcceptSlash,
+    onDismissSlash,
+    sttEnabled,
+    sttActive,
+    sttReady,
+    sttLiveText,
+    sttVolume,
+    onToggleVoiceInput,
+    onStopVoiceInput,
+    onOpenEnginePicker,
+    moreMenu,
+    setShowMore,
+    pickDocuments,
+    unfinishedRaceId,
+    lastFinishedRaceId,
+    onOpenRaceFire,
+    runtime,
+    sessionRunning,
+    planCapable,
+    goalCapable,
+    towerCapable,
+    towerActive,
+    onTogglePlanMode,
+    onToggleGoalMode,
+    onSetTowerMode,
+    setShowPlanTip,
+    setShowGoalTip,
+    turnBusy,
+    sending,
+    enqueuing,
+    inFlight,
+    hasDraft,
+    isStarting,
+    awaiting,
+    stopping,
+    stopFlipped,
+    flipBack,
+    setFlipBack,
+    actionBtnRef,
+    onActionClick,
+    onActionTouchStart,
+    onActionTouchMove,
+    onActionTouchEnd,
+    onActionContextMenu,
+    onSend,
+    onStopTurn,
+    showToast,
+    archivedBusy,
+    onRestoreArchived,
+    onRequestDeleteArchived,
+  } = props;
+
+  const { draftRowClass, textareaClass, enterKeyHint } = resolveMobileComposerViewProps({
+    touch: TOUCH,
+    expanded: showExpandedInput,
+    hasAttachmentRows,
+  });
+
+  return (
+    <>
+      {!effectiveArchivedView && (
+        <MobileComposerExpandShell
+          expanded={showExpandedInput}
+          collapsedSlotHeight={collapsedSlotHeight}
+          slotRef={composerSlotRef}
+          topRails={topRails}
+          aboveCard={
+            <>
+              <Lightbox
+                srcs={images.map((im) => im.previewUrl)}
+                index={previewIndex}
+                onIndexChange={setPreviewIndex}
+                onClose={() => setPreviewIndex(null)}
+              />
+              {slashOpen && (
+                <SlashSheet
+                  sessionId={sessionId}
+                  query={slashQuery}
+                  starting={session.status === 'starting'}
+                  inside={showExpandedInput}
+                  onPick={onAcceptSlash}
+                  onDismiss={onDismissSlash}
+                />
+              )}
+              <VoiceInputOverlay
+                active={sttActive}
+                ready={sttReady}
+                interimText={sttLiveText}
+                volume={sttVolume}
+                onComplete={onStopVoiceInput}
+              />
+            </>
+          }
+          footerStatus={
+            <div className="mt-1 flex items-center justify-center gap-1.5">
+              <DeviceOverloadIndicator compact />
+              <ConnIndicator compact />
+            </div>
+          }
+        >
+          <MobileComposerCornerCollapse expanded={showExpandedInput} onCollapse={collapseExpandedInput} />
+          <ImageDraftRow
+            images={images}
+            onOpen={setPreviewIndex}
+            onRemove={removeDraftImage}
+            className={draftRowClass}
+          />
+          <DocumentDraftRow
+            docs={docs}
+            onRemove={removeDocument}
+            className={draftRowClass}
+          />
+          <FileChipDraftRow
+            chips={fileChips}
+            removeLabel={t('removeFileRef')}
+            onRemove={onRemoveFileChip}
+          />
+          <textarea
+            ref={inputRef}
+            value={input}
+            onChange={(e) => {
+              setInput(e.target.value);
+              rememberInputCaret(e.currentTarget);
+            }}
+            onSelect={(e) => trackCaret(e.currentTarget)}
+            onClick={(e) => trackCaret(e.currentTarget)}
+            onKeyUp={(e) => trackCaret(e.currentTarget)}
+            onFocus={(e) => recordSelection(e.currentTarget)}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items ?? []);
+              const imageItems = items.filter((it) => it.type.startsWith('image/'));
+              if (imageItems.length > 0) {
+                e.preventDefault();
+                const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
+                addImageFiles(files, images, setImages, showToast, { limit: imageLimit });
+              }
+            }}
+            onKeyDown={(e) =>
+              handleMobileComposerKeyDown(e, {
+                touch: TOUCH,
+                expanded: showExpandedInput,
+                tailLoaded,
+                onCollapse: collapseExpandedInput,
+                onSend,
+              })
+            }
+            enterKeyHint={enterKeyHint}
+            rows={1}
+            placeholder={
+              goalMode
+                ? t('inputPlaceholderGoal')
+                : queueBusy
+                  ? isZh
+                    ? '执行中…（发送即排队）'
+                    : 'Running… (send to queue)'
+                  : busy
+                    ? isZh
+                      ? '引擎启动中…（发送后自动投递）'
+                      : 'Starting… (auto deliver)'
+                    : bgRunning
+                      ? t('inputBgRunning')
+                      : isPlan
+                        ? t('inputPlaceholderPlan')
+                        : t('inputPlaceholder')
+            }
+            className={textareaClass}
+          />
+          {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
+          <div className="flex shrink-0 items-center px-2 pb-2">
+            <div className="flex shrink-0 items-center">
+              <button
+                ref={engineBtnRef}
+                onClick={onOpenEnginePicker}
+                aria-label={`引擎：${engineDisplayLabel(session.engine)}`}
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90"
+              >
+                <EngineIcon engine={session.engine} size={15.5} />
+              </button>
+              <div className="relative -ml-1 shrink-0 self-center">
+                <button
+                  onClick={() => {
+                    haptics.impact('light');
+                    setShowMore(true);
+                  }}
+                  aria-label="会话选项"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:bg-bg-hover active:scale-90"
+                  style={{
+                    color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
+                  }}
+                >
+                  <Plus size={16} strokeWidth={2} />
+                </button>
+                {moreMenu.mounted && (
+                  <>
+                    <div
+                      className={`fixed inset-0 z-30 ${moreMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
+                      style={moreMenu.leaving ? { pointerEvents: 'none' } : undefined}
+                      onClick={() => setShowMore(false)}
+                    />
+                    <div
+                      style={{
+                        background: 'var(--bg)',
+                        pointerEvents: moreMenu.leaving ? 'none' : undefined,
+                        transformOrigin: 'bottom left',
+                      }}
+                      className={`absolute bottom-full left-0 z-40 mb-1 w-[min(270px,calc(100vw-59px))] rounded-sheet p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
+                      <div className="space-y-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerImagePicker(fileInputRef.current, () => setShowMore(false));
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                        >
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                            <ImageIcon size={14} className="text-info" />
+                          </span>
+                          <span className="min-w-0 flex-1 text-ink">{isZh ? '相册图片' : 'Photos'}</span>
+                          <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                            {isZh ? `最多 ${imageLimit} 张` : `Max ${imageLimit}`}
+                          </span>
+                        </button>
+                        <AddFileMenuItem onPick={() => pickDocuments(() => setShowMore(false))} />
+                        <MobileMoreMenuExpandItem
+                          expanded={showExpandedInput}
+                          onToggleFromMenu={() => {
+                            setShowMore(false);
+                            toggleExpandedInput();
+                          }}
+                        />
+                        {unfinishedRaceId ? (
+                          <button
+                            onClick={() => {
+                              haptics.impact('light');
+                              setShowMore(false);
+                              location.hash = `race/${unfinishedRaceId}`;
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                          >
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                              <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                            </span>
+                            <span className="min-w-0 flex-1 text-ink font-medium">{t('raceHomeStripEnter')}</span>
+                            <ArrowUpRight size={13} className="text-ink-faint shrink-0" />
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              onClick={() => {
+                                haptics.impact('light');
+                                setShowMore(false);
+                                onOpenRaceFire();
+                              }}
+                              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                            >
+                              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                              </span>
+                              <span className="min-w-0 flex-1 text-ink">{t('raceMenuFireNew')}</span>
+                            </button>
+                            {lastFinishedRaceId && (
+                              <button
+                                onClick={() => {
+                                  haptics.impact('light');
+                                  setShowMore(false);
+                                  location.hash = `race/${lastFinishedRaceId}`;
+                                }}
+                                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                              >
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <ArrowUpRight size={14} className="text-ink-soft" />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink-soft">{t('raceMenuReviewLast')}</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+
+                        {runtime?.modes && (
+                          <>
+                            {(runtime.modes.available?.length ?? 0) > 1 &&
+                              (() => {
+                                const mode = runtime.modes.current ?? 'default';
+                                const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
+                                const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
+                                return (
+                                  <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                      <PermIcon size={14} className={permTint} />
+                                    </span>
+                                    <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
+                                    <MobileSelect
+                                      title={t('permission')}
+                                      value={mode}
+                                      options={(runtime.modes.available?.length ? runtime.modes.available : [mode]).map((m) => ({
+                                        value: m,
+                                        label: { default: t('permAsk'), auto: t('permAuto'), yolo: 'YOLO' }[m] ?? m,
+                                      }))}
+                                      onChange={(m) =>
+                                        switchPermissionMode({
+                                          sessionId,
+                                          engine: session.engine,
+                                          from: mode,
+                                          to: m,
+                                          busy: sessionRunning,
+                                          closeMenu: () => setShowMore(false),
+                                        })
+                                      }
+                                      searchable={false}
+                                      renderTrigger={(selected, handleOpen) => (
+                                        <button
+                                          type="button"
+                                          onClick={handleOpen}
+                                          className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
+                                        >
+                                          <span className="font-mono">{selected?.label ?? runtime.modes?.current}</span>
+                                        </button>
+                                      )}
+                                    />
+                                  </div>
+                                );
+                              })()}
+
+                            {planCapable && (
+                              <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
+                                <button
+                                  onClick={() => {
+                                    haptics.impact('light');
+                                    onTogglePlanMode(!isPlan);
+                                    setShowMore(false);
+                                  }}
+                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                  style={{
+                                    borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                    background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
+                                    color: isPlan ? '#fff' : 'var(--ink-faint)',
+                                  }}
+                                >
+                                  {isPlan ? (isZh ? '已开启' : 'ON') : isZh ? '已关闭' : 'OFF'}
+                                </button>
+                              </div>
+                            )}
+
+                            {goalCapable && (
+                              <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <Target size={14} className={goalMode ? 'text-accent' : 'text-ink-soft'} />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
+                                <button
+                                  onClick={() => {
+                                    haptics.impact('light');
+                                    onToggleGoalMode(!goalMode);
+                                    if (goalCapable) setShowMore(false);
+                                  }}
+                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                  style={{
+                                    borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                    background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
+                                    color: goalMode ? '#fff' : 'var(--ink-faint)',
+                                  }}
+                                >
+                                  {goalMode ? (isZh ? '已开启' : 'ON') : isZh ? '已关闭' : 'OFF'}
+                                </button>
+                              </div>
+                            )}
+
+                            <TowerSwitch capable={towerCapable} active={towerActive} onSetTower={onSetTowerMode} />
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+              <MobileComposerBarExpandButton
+                isOverThreeLines={isOverThreeLines}
+                expanded={showExpandedInput}
+                onToggle={toggleExpandedInput}
+              />
+              {isPlan && (
+                <button
+                  ref={planBtnRef}
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    haptics.impact('light');
+                    setShowPlanTip((v) => !v);
+                  }}
+                  aria-label={t('planMode')}
+                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <ClipboardList size={14.5} />
+                </button>
+              )}
+              {goalMode && (
+                <button
+                  ref={goalBtnRef}
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    haptics.impact('light');
+                    setShowGoalTip((v) => !v);
+                  }}
+                  aria-label={t('goalMode')}
+                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <Target size={14.5} />
+                </button>
+              )}
+            </div>
+            <div className="min-w-0 flex-1" />
+            <div className="flex min-w-0 shrink items-center gap-1.5">
+              {runtime && (
+                <>
+                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} busy={turnBusy} />
+                  <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />
+                </>
+              )}
+              {sttEnabled && (
+                <button
+                  type="button"
+                  onClick={onToggleVoiceInput}
+                  aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                  aria-pressed={sttActive}
+                  className={`relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
+                    sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
+                  }`}
+                  style={{
+                    background: sttActive ? 'var(--err)' : 'transparent',
+                    boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
+                  }}
+                >
+                  {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
+                </button>
+              )}
+              {sending || enqueuing ? (
+                <button
+                  disabled
+                  aria-label={enqueuing ? '排队中' : '发送中'}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
+                  style={{ background: 'var(--accent)', opacity: 0.9 }}
+                >
+                  <BrandSpinner size={14} color="#fff" />
+                </button>
+              ) : inFlight ? (
+                hasDraft ? (
+                  <button
+                    ref={actionBtnRef}
+                    onClick={onActionClick}
+                    onTouchStart={onActionTouchStart}
+                    onTouchMove={onActionTouchMove}
+                    onTouchEnd={onActionTouchEnd}
+                    onTouchCancel={onActionTouchEnd}
+                    onContextMenu={onActionContextMenu}
+                    onAnimationEnd={() => setFlipBack(false)}
+                    disabled={stopFlipped ? stopping : !tailLoaded}
+                    aria-label={stopFlipped ? (stopping ? t('stopping') : t('stopTurn')) : queueBusy ? t('queue') : t('send')}
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none ${
+                      stopFlipped ? 'composer-flip-in' : flipBack ? 'composer-flip-back' : ''
+                    }`}
+                    style={
+                      stopFlipped
+                        ? { background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }
+                        : { background: 'var(--accent)', color: '#fff', opacity: !tailLoaded ? 0.3 : 1 }
+                    }
+                  >
+                    {stopFlipped ? (
+                      stopping ? (
+                        <BrandSpinner size={14} color="currentColor" />
+                      ) : (
+                        <Ic name="stop" size={13} />
+                      )
+                    ) : (
+                      <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
+                    )}
+                  </button>
+                ) : turnBusy && session && (session.status === 'running' || awaiting) ? (
+                  <button
+                    onClick={onStopTurn}
+                    disabled={stopping}
+                    aria-label="停止"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
+                    style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
+                  >
+                    {stopping ? <BrandSpinner size={14} color="currentColor" /> : <Ic name="stop" size={12.5} />}
+                  </button>
+                ) : (
+                  <button disabled aria-label="正在处理" className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150" style={{ background: 'var(--accent)' }}>
+                    <BrandSpinner size={14} color="#fff" />
+                  </button>
+                )
+              ) : isStarting && !hasDraft ? (
+                <button
+                  disabled
+                  aria-label={isZh ? '引擎启动中…（可直接输入发送）' : 'Starting… (auto deliver)'}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
+                  style={{ background: 'var(--accent)' }}
+                >
+                  <BrandSpinner size={14} color="#fff" />
+                </button>
+              ) : (
+                <button
+                  onClick={onSend}
+                  disabled={!tailLoaded || !hasDraft}
+                  aria-label={goalMode ? t('goalMode') : '发送'}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full bg-accent text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
+                >
+                  {goalMode ? <Target size={14.5} /> : <Ic name="send" size={14.5} />}
+                </button>
+              )}
+            </div>
+          </div>
+        </MobileComposerExpandShell>
+      )}
+
+      {effectiveArchivedView && (
+        <div className="shrink-0 px-3.5 pb-2 pt-1">
+          <div
+            className="rounded-sheet px-3 py-2 text-[11.5px] leading-5"
+            style={{ background: 'var(--bg-panel)', border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
+          >
+            {t('archivedReadOnly')}
+          </div>
+          <div className="mt-1.5 flex items-center gap-2">
+            <button
+              onClick={onRestoreArchived}
+              disabled={archivedBusy}
+              className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-50"
+              style={{ background: 'var(--accent)' }}
+            >
+              <ArchiveRestore size={14} />
+              {t('archivedRestore')}
+            </button>
+            <button
+              onClick={onRequestDeleteArchived}
+              disabled={archivedBusy}
+              className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-50"
+              style={{ background: 'var(--bg-hover)', color: 'var(--err)' }}
+            >
+              <Trash2 size={14} />
+              {t('archivedDelete')}
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

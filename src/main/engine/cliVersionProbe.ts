@@ -25,9 +25,72 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { realpathSync, statSync } from 'node:fs';
+import { delimiter, isAbsolute, join } from 'node:path';
 
 import type { SpawnSpec } from './cliSpawnSpec';
 import { spawnProbe } from './spawnProbe';
+
+export function statFileIdentity(filePath: string): string | undefined {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return undefined;
+    let canonical = filePath;
+    try {
+      canonical = realpathSync(filePath);
+    } catch {
+      /* symlink 不可展开时退回原路径 */
+    }
+    return `${canonical}:${Math.trunc(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function candidateNames(command: string): string[] {
+  if (process.platform !== 'win32') return [command];
+  if (/\.(?:exe|cmd|bat|ps1)$/i.test(command)) return [command];
+  return [command, `${command}.exe`, `${command}.cmd`, `${command}.bat`];
+}
+
+function resolveExecutableIdentity(command: string, env?: NodeJS.ProcessEnv): string {
+  const trimmed = command.trim();
+  if (!trimmed) return 'empty';
+  const hasSep = isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\');
+  if (hasSep) {
+    for (const name of candidateNames(trimmed)) {
+      const id = statFileIdentity(name);
+      if (id) return id;
+    }
+    return `missing:${trimmed}`;
+  }
+  const pathRaw = env?.PATH ?? env?.Path ?? process.env.PATH ?? process.env.Path ?? '';
+  for (const dir of pathRaw.split(delimiter).filter(Boolean)) {
+    for (const name of candidateNames(trimmed)) {
+      const id = statFileIdentity(join(dir, name));
+      if (id) return id;
+    }
+  }
+  return `missing:${trimmed}`;
+}
+
+/**
+ * 基于可执行文件（及可选 CLI 入口脚本参数）在磁盘上的 `realpath + mtimeMs + size`
+ * 构造版本缓存指纹：外部升级或原地覆盖二进制后立即使进程内旧版本缓存失效。
+ */
+export function binaryStatFingerprint(
+  command: string,
+  env?: NodeJS.ProcessEnv,
+  args?: readonly string[],
+): string {
+  const cmdId = resolveExecutableIdentity(command, env);
+  if (!args || args.length === 0) return cmdId;
+  // node / bun 等解释器驱动场景（args[0] 为真实入口脚本而非 -e/-c 标志）：把入口脚本的 stat 一并纳入指纹。
+  const entry = args.find((a) => typeof a === 'string' && a.length > 0 && !a.startsWith('-'));
+  if (!entry || (!isAbsolute(entry) && !entry.includes('/') && !entry.includes('\\'))) return cmdId;
+  const entryId = statFileIdentity(entry);
+  return entryId ? `${cmdId}|entry=${entryId}` : cmdId;
+}
 
 /** 探测失败的重试窗口（ms）：应用先启动、CLI 后安装时 5 分钟内重新探测。 */
 export const CLI_VERSION_FAIL_TTL_MS = 300_000;
@@ -100,9 +163,12 @@ export interface CliVersionProbeSpec<Arg> {
   /** 不 spawn 的捷径（dsh 源码树形态直接读 package.json：整棵依赖树冷启动太贵）。
    *  命中即返回，不再 spawn。 */
   readDirect?: (arg: Arg) => string | undefined;
-  /** 缓存键：键变化即作废旧缓存（**含失败态**）。缺省 = 单一进程级缓存，永不作废。
+  /** 缓存键：键变化即作废旧缓存（**含失败态**）。缺省 = 单一进程级缓存（但磁盘二进制
+   *  指纹变化时仍会自动作废，见 `fingerprint` / `binaryStatFingerprint`）。
    *  同键的异步并发调用共享一次 spawn；不同键各自独立（不会串结果）。 */
   cacheKey?: (arg: Arg) => string;
+  /** 可选自定义缓存指纹（如 package.json mtime+version）；缺省按已解析命令做 `binaryStatFingerprint`。 */
+  fingerprint?: (arg: Arg, resolved?: CliVersionSpawnSpec) => string;
   /** 失败 TTL 覆盖（缺省 `CLI_VERSION_FAIL_TTL_MS`）。 */
   failTtlMs?: number;
   /** 探测失败时从原始输出提取一句可展示的原因（stderr 优先）。
@@ -143,6 +209,8 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
   let cachedError: string | undefined;
   let failedAt = 0;
   let probedKey: string | undefined;
+  let lastResolvedSpec: CliVersionSpawnSpec | undefined;
+  let probedFingerprint: string | undefined;
   /** 作废代数：reset() 之后，作废前发出的在途探测不得再写回缓存。 */
   let generation = 0;
   /** 在途探测：**按 key** 存（单槽位实现下「A 在途 + B 到达」会把槽位顶掉，
@@ -151,19 +219,40 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
   const inFlight = new Map<string, Promise<string | undefined>>();
 
   const keyOf = (arg: Arg): string => spec.cacheKey?.(arg) ?? '';
-  /** 输入变化即作废（只对声明了 `cacheKey` 的引擎生效）。 */
-  const invalidateIfKeyChanged = (key: string): void => {
-    if (!spec.cacheKey || key === probedKey) return;
-    cached = undefined;
-    cachedError = undefined;
-    failedAt = 0;
-    probedKey = key;
+  const fingerprintOf = (arg: Arg, resolved?: CliVersionSpawnSpec): string | undefined => {
+    if (spec.fingerprint) return spec.fingerprint(arg, resolved);
+    if (!resolved) return undefined;
+    return binaryStatFingerprint(resolved.command, resolved.env, resolved.args);
+  };
+  /** 输入或磁盘二进制指纹变化即作废旧缓存（含失败态）。 */
+  const invalidateIfStale = (arg: Arg, key: string): void => {
+    if (spec.cacheKey && key !== probedKey) {
+      cached = undefined;
+      cachedError = undefined;
+      failedAt = 0;
+      probedKey = key;
+      lastResolvedSpec = undefined;
+      probedFingerprint = undefined;
+      return;
+    }
+    if (cached === undefined) return;
+    if (probedFingerprint === undefined && !spec.fingerprint) return;
+    const currentFp = fingerprintOf(arg, lastResolvedSpec);
+    if (currentFp !== undefined && currentFp !== probedFingerprint) {
+      cached = undefined;
+      cachedError = undefined;
+      failedAt = 0;
+      lastResolvedSpec = undefined;
+      probedFingerprint = undefined;
+      inFlight.delete(key);
+    }
   };
   /** 结果落缓存：`undefined` → 记失败时刻（TTL 起点）与原因。 */
-  const settle = (value: string | undefined, error?: string): string | undefined => {
+  const settle = (value: string | undefined, error?: string, fp?: string): string | undefined => {
     cached = value ?? null;
     cachedError = value === undefined ? error : undefined;
     if (cached === null) failedAt = Date.now();
+    probedFingerprint = fp;
     return cached ?? undefined;
   };
   /** 落缓存前先确认「这次探测的键仍是当前键」——交错时序下（先发的慢探测 + 后发换了
@@ -174,12 +263,13 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     value: string | undefined,
     gen: number,
     error?: string,
+    fp?: string,
   ): string | undefined => {
     // 已作废（引擎 CLI 升级替换包文件）：迟到结果只回调用方，不写缓存 ——
     // 否则「未安装」会被失败 TTL 记住 5 分钟，升级结束后仍显示未安装。
     if (gen !== generation) return value;
     if (spec.cacheKey && key !== probedKey) return value;
-    return settle(value, error);
+    return settle(value, error, fp);
   };
   const usable = (): string | undefined | 'miss' => {
     if (typeof cached === 'string') return cached;
@@ -187,10 +277,12 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     return 'miss';
   };
 
-  const spawnSyncOnce = (arg: Arg): { value?: string; error?: string } => {
+  const spawnSyncOnce = (arg: Arg): { value?: string; error?: string; fp?: string } => {
     const direct = spec.readDirect?.(arg);
-    if (direct) return { value: direct };
+    if (direct) return { value: direct, fp: fingerprintOf(arg) };
     const s = spec.resolve(arg);
+    lastResolvedSpec = s;
+    const fp = fingerprintOf(arg, s);
     const res = spawnSync(s.command, s.args, {
       shell: s.shell ?? false,
       windowsHide: true,
@@ -208,29 +300,30 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
         value === undefined
           ? spec.errorOf?.({ stdout, stderr, status: res.status ?? null })
           : undefined,
+      fp,
     };
   };
 
   const instance: CliVersionProbe<Arg> = {
     version(arg: Arg): string | undefined {
-      invalidateIfKeyChanged(keyOf(arg));
+      const key = keyOf(arg);
+      invalidateIfStale(arg, key);
       const hit = usable();
       if (hit !== 'miss') return hit;
-      const key = keyOf(arg);
       const gen = generation;
       try {
         const result = spawnSyncOnce(arg);
-        return settleByKey(key, result.value, gen, result.error);
+        return settleByKey(key, result.value, gen, result.error, result.fp);
       } catch {
-        return settleByKey(key, undefined, gen);
+        return settleByKey(key, undefined, gen, undefined, fingerprintOf(arg, lastResolvedSpec));
       }
     },
 
     versionAsync(arg: Arg): Promise<string | undefined> {
-      invalidateIfKeyChanged(keyOf(arg));
+      const key = keyOf(arg);
+      invalidateIfStale(arg, key);
       const hit = usable();
       if (hit !== 'miss') return Promise.resolve(hit);
-      const key = keyOf(arg);
       // 同键共享在途探测；不同键各自独立（迁移前共享同一 Promise 会把 A 的版本
       // 回给并发问 B 的调用方 —— 两个会话配了不同 CLI 路径时就会发生）。
       const running = inFlight.get(key);
@@ -239,8 +332,10 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       const promise = (async (): Promise<string | undefined> => {
         try {
           const direct = spec.readDirect?.(arg);
-          if (direct) return settleByKey(key, direct, gen);
+          if (direct) return settleByKey(key, direct, gen, undefined, fingerprintOf(arg));
           const s = spec.resolve(arg);
+          lastResolvedSpec = s;
+          const fp = fingerprintOf(arg, s);
           const res = await spawnProbe({ command: s.command, args: s.args, shell: s.shell ?? false, env: s.env }, spec.timeoutMs);
           const value = spec.parse(res.stdout);
           return settleByKey(
@@ -250,9 +345,10 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
             value === undefined
               ? spec.errorOf?.({ stdout: res.stdout, stderr: res.stderr, status: res.status })
               : undefined,
+            fp,
           );
         } catch {
-          return settleByKey(key, undefined, gen);
+          return settleByKey(key, undefined, gen, undefined, fingerprintOf(arg, lastResolvedSpec));
         }
       })().finally(() => {
         if (inFlight.get(key) === promise) inFlight.delete(key);
@@ -285,6 +381,8 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       cachedError = undefined;
       failedAt = 0;
       probedKey = undefined;
+      lastResolvedSpec = undefined;
+      probedFingerprint = undefined;
       inFlight.clear();
     },
   };

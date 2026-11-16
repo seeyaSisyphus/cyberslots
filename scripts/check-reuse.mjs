@@ -393,8 +393,14 @@ const PARITY_PAIRS = [
  * 原 RemoteRaceGroup / RemoteRaceDefaults 豁免随副本一并删除。
  */
 const PARITY_ALLOWLIST = [
-  { symbol: 'SessionSummary', debt: true, reason: '移端自持平面投影缺 lastMessagePreview（canonical 有）' },
-  { symbol: 'SafeSessionMeta', debt: true, reason: '移端手写投影，canonical 用 Pick<SessionMeta,N> 自动跟随新字段' },
+  {
+    symbol: 'SessionSummary',
+    reason: '移端把 engine 放宽为 string；其余字段经 Omit 继承 canonical，新增字段（含 lastMessagePreview）自动跟随',
+  },
+  {
+    symbol: 'SafeSessionMeta',
+    reason: '移端把 engine 放宽为 string；其余字段经 Omit 继承 canonical（Pick<SessionMeta,N> 自动跟随新字段）',
+  },
   { symbol: 'PermissionOptionViewLite', reason: '移端放宽 kind: string（canonical 为别名 PermissionOptionViewFull）' },
   { symbol: 'PublicSettings', reason: '字段集一致，仅类型放宽（移端为投影视图）' },
   // ⚠ 本条的豁免是**整体豁免**：R3 对 RemoteMessage 的字段级差异不报警（审核实测：
@@ -408,25 +414,16 @@ const PARITY_ALLOWLIST = [
     symbol: 'RemoteRaceRoleConfig',
     reason: '移端把 engine 放宽为 string（wire 上引擎 id 不参与判别，实测夹具可含 EngineId 联合外的 id）；其余字段经 Omit 继承 canonical，新增字段自动跟随',
   },
-  { symbol: 'RemoteScreencastPauseReason', reason: '仅书写形式差异（移端无前导 |），语义等价' },
   { symbol: 'RemoteUndoResult', reason: '移端 selections 放宽为 unknown[]（不消费该字段）' },
   { symbol: 'SessionRuntimeView', reason: '字段集一致，仅类型放宽' },
 
   // ── 第二条链路（@shared/types ⇄ 移端 protocol.ts）的分叉 ──
-  // 该链路的 30 条交集里 23 条逐字相同（纯重复，无需登记）；下面 7 条是全部差异，
-  // 6 条属「移端把领域类型放宽为 string」的投影视图（与上面若干条同源），1 条是真债。
+  // 绝大部分同形类型已直接从 @shared/* 再导出；以下保留的是「移端把领域类型放宽为 string」的投影视图。
   { symbol: 'EngineId', pair: 'src/shared/types.ts', reason: '移端放宽为 string（wire 上引擎 id 不参与判别）' },
-  { symbol: 'SessionStatus', pair: 'src/shared/types.ts', reason: '仅书写形式差异（移端无前导 |），语义等价' },
   { symbol: 'BrowserActionPreview', pair: 'src/shared/types.ts', reason: '移端把 tier 从 BrowserToolTier 放宽为 string' },
   { symbol: 'ComputerActionPreview', pair: 'src/shared/types.ts', reason: '移端把 tier 从 ComputerToolTier 放宽为 string' },
   { symbol: 'UsageStatsQuery', pair: 'src/shared/types.ts', reason: '移端把 engine 从 EngineId 放宽为 string' },
   { symbol: 'EngineUsageRow', pair: 'src/shared/types.ts', reason: '移端把 engine 从 EngineId 放宽为 string' },
-  {
-    symbol: 'ModelUsageRow',
-    pair: 'src/shared/types.ts',
-    debt: true,
-    reason: '移端手抄版缺 pricing?: PricingEntry（canonical 有）；手机端 UsageStatsTab 消费该型，补齐前看不到单价明细',
-  },
 ];
 
 /** R2：shared 里禁止出现的模块说明符（精确名 / 前缀）。 */

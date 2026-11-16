@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 
 import type { PermissionMode, SessionRuntimeView, SubagentApplyStatus } from '../rpc/protocol';
 import { client, loadRuntime, useRemoteStore } from '../store/remoteStore';
+import { getRuntimePushGen } from '../store/remoteRuntimePush';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { translate, useT, useI18nStore } from '../i18n';
@@ -563,7 +564,8 @@ export function ModelEffortPicker({
       )
       .catch(() => {
         onToast(t('failed'));
-        void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v)).catch(() => undefined);
+        const expectedPushGen = getRuntimePushGen(sessionId);
+        void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v, { expectedPushGen })).catch(() => undefined);
       });
   };
 

@@ -49,7 +49,7 @@ import type {
 } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
-import { CanonicalLifecycleKernel } from '../ir';
+import { CanonicalLifecycleKernel, reportProtocolIssue } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
@@ -238,6 +238,7 @@ export class PiAdapter
   constructor(opts: PiAdapterOptions, emit: EngineEventSink) {
     this.opts = opts;
     this.kernel = new CanonicalLifecycleKernel({
+      engine: 'pi',
       emit,
       toolCardOptions: {
         getCwd: () => this.opts.cwd,
@@ -846,6 +847,7 @@ export class PiAdapter
     this.failTurn(new Error('pi adapter disposed'));
     if (channel) await channel.dispose();
     this.kernel.ingest(decodePiSessionStatusFrame('closed', 'disposed'));
+    this.kernel.dispose({ settleOpenTurn: true, sweepReason: false, clearToolCards: false });
   }
 
   setContextWindow(size: number): void {
@@ -1286,7 +1288,12 @@ export class PiAdapter
         log.debug('engine.pi', 'extension ui display request ignored', { method: req.method });
         return;
       default:
-        compatAudit.record('pi', 'unknown-event', `extension-ui:${String((req as { method?: string }).method)}`);
+        reportProtocolIssue({
+          kind: 'unknown',
+          engine: 'pi',
+          detail: `extension-ui:${String((req as { method?: string }).method)}`,
+          raw: req,
+        });
     }
   }
 
@@ -1521,7 +1528,12 @@ export class PiAdapter
       case 'extension_error': {
         const detail = typeof frame.error === 'string' ? frame.error : 'extension error';
         const ext = typeof frame.extensionPath === 'string' ? frame.extensionPath : undefined;
-        compatAudit.record('pi', 'unknown-event', `extension-error:${frame.event ?? 'unknown'}`, detail);
+        reportProtocolIssue({
+          kind: 'unknown',
+          engine: 'pi',
+          detail: `extension-error:${frame.event ?? 'unknown'}`,
+          raw: detail,
+        });
         this.kernel.ingest(
           decodePiNoticeFrame(
             this.turnId,
@@ -1531,7 +1543,12 @@ export class PiAdapter
         return;
       }
       default:
-        compatAudit.record('pi', 'unknown-event', `event:${frame.type}`);
+        reportProtocolIssue({
+          kind: 'unknown',
+          engine: 'pi',
+          detail: `event:${frame.type}`,
+          raw: frame,
+        });
     }
   }
 

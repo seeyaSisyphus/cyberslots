@@ -11,6 +11,7 @@ export interface DispatchOwner {
   messageId: string;
   origin: string;
   epoch: number;
+  commandId?: string;
 }
 
 export interface PendingSteerBoundary {
@@ -45,6 +46,7 @@ export interface TurnOrderingHost {
 export type TurnStartOwnership = {
   source: 'dispatch-owner' | 'self-resumed' | 'replay-unclaimed';
   matchedMessageId?: string;
+  commandId?: string;
 };
 
 export class TurnOrdering {
@@ -86,6 +88,7 @@ export class TurnOrdering {
     return {
       source: owner ? 'dispatch-owner' : starting ? 'replay-unclaimed' : 'self-resumed',
       ...(claimed && owner ? { matchedMessageId: owner.messageId } : {}),
+      ...(owner?.commandId ? { commandId: owner.commandId } : {}),
     };
   }
 

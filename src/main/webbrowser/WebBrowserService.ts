@@ -12,37 +12,29 @@
  * IPC 注册在文件底部 registerWebBrowserIpc（由 main/ipc.ts 调用）。
  */
 import {
-  app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, session, shell,
-  WebContentsView,
+  app, BrowserWindow, clipboard, Menu, net, shell, WebContentsView,
 } from 'electron';
 import type { ContextMenuParams, WebContents } from 'electron';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { IPC } from '../../shared/ipc';
 import type {
-  WebAnnotation, WebAnnotationEvent, WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
-  WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDownloadCmd, WebDownloadEvent,
-  WebDownloadItem, WebDownloadState, WebPermission,
-  WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
-  WebShortcutEvent, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
-  WebRecordingAttachResult, WebRecordingEvent, WebRecordingEvidence, WebRecordingNetDetails, WebRecordingSignal, WebRecordingSnapshot, WebRecordingStep,
+  WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
+  WebChromeImportResult, WebChromeProfile, WebDebugSnapshot, WebDownloadCmd, WebDownloadItem,
+  WebErrorReport, WebPermission, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest,
+  WebRecaptureResult, WebSessionInfo, WebViewState, WebViewportPreset, WebRecordingAttachResult,
+  WebRecordingSnapshot,
 } from '../../shared/webBrowser';
 import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
 import type { ResolvedMode } from '../../shared/types';
-import { SCROLLBAR_INK_PROBE, appScrollbarCss, isLocalFileUrl, sanitizeScrollbarInk } from '@shared/appScrollbar';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
-import { handleIpc as handle } from '../util/ipcHandle';
 import { L } from '../i18n';
-import { saveTempAttachment } from '../fs/fsService';
 import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesNativeWindowControls } from '../windowTheme';
-import { classifyWebUrl, normalizeAddressBarInput, normalizeNavUrl } from './urlClassify';
+import { normalizeAddressBarInput, normalizeNavUrl } from './urlClassify';
 import {
   FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
 } from './fileNavGuard';
-import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
+import { type WindowOpenDecision } from './windowOpenPolicy';
 import { POPUP_TABSTRIP_H, resolvePopupBounds, type PopupDisplay } from './popupPlacement';
 import { popupViewBounds } from './popupOverlay';
 import { cssPxToDip } from '../windowPlacement';
@@ -50,31 +42,18 @@ import { cssPxToDip } from '../windowPlacement';
 // 数据出口唯一真源 —— 敏感 query 参数打码（token/auth/secret…）、hash 剥除。
 // 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
 import { redactUrlForTool } from '../util/urlRedact';
-import { attachEvidence, collectRecordEvidence, freezeEvidenceOnCrash, noteRecordSignal } from './recordEvidence';
-import { RECORD_ACTIONS, buildRecordingStep, normalizeSourcePath } from './recordStep';
-import { shrinkToDataUrl } from './recordFrame';
-import { ensureStepCrops, storeRecordCrop } from './recordCrop';
-import { PAGE_OUTLINE_EXPR, applyRecordOutline, freezeRecordNet, resetRecordState, sweepNetFiles } from './recordArtifacts';
+import { freezeEvidenceOnCrash } from './recordEvidence';
+import { sweepNetFiles } from './recordArtifacts';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
-import { ANNOTATION_LAYER_SRC } from './annotationLayer';
-import { WEB_NOTIFY_LAYER_SRC } from './webNotifyLayer';
-import { parseWebNotifyPayload } from './webNotifyPayload';
 import { pickLruVictim, shouldEvictGroup } from './webLru';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
 import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
 import { removeChromeHistory } from './chromeHistoryStore';
-import { WebDownloadStore, isTerminal, uniqueTargetPath, type DownloadRecord } from './downloadStore';
 import { WebPasswordStore } from './passwordStore';
 import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
-import { netEntryId } from './netEntryId';
-import {
-  clearNetBuffers, collectNetworkBodies, onAttachedToTarget, onNetEventSourceMessage, onNetExtraInfo,
-  onNetFailed, onNetFinished, onNetRequest, onNetResponse, onNetWebSocketClosed, onNetWebSocketCreated,
-  onNetWebSocketFrame, onNetWebSocketFrameError, onNetWebSocketHandshakeRequest,
-  onNetWebSocketHandshakeResponse, type NetBodyOutcome, type NetEntryPush,
-} from './netCapture';
+import { clearNetBuffers } from './netCapture';
 import type { NetBodyFetchOptions } from './netBodyFetch';
-import { CAPTURE_INIT_TOTAL_MS, CAPTURE_STAGE_TIMEOUT_MS, agentNetworkEntries, captureFlagsOf, clearedCaptureState, createCaptureInitDriver, ensureCaptureInit, initCaptureForTab, isCaptureReady, isCurrentCaptureWarmup, isTargetExposed, type CaptureFlags } from './captureDebugger';
+import { CAPTURE_INIT_TOTAL_MS, CAPTURE_STAGE_TIMEOUT_MS, captureFlagsOf, clearedCaptureState, createCaptureInitDriver, ensureCaptureInit, initCaptureForTab, isCaptureReady, isCurrentCaptureWarmup, type CaptureFlags } from './captureDebugger';
 import { stripWrapperTokens } from './userAgent';
 import { sleep } from '../util/async';
 import {
@@ -82,235 +61,72 @@ import {
   executeWebContextMenuAction,
   type WebContextMenuAction,
 } from './webContextMenu';
-
-/** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
- *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
-interface WebTab {
-  id: string;
-  /** tab 归属：user = 用户手动打开（agent 永不触碰）；agent = builtin browser use 创建（随会话回收）。 */
-  owner: WebTabOwner;
-  /** 创建/归属会话 id（组内所有 tab 与 g.sessionId 同源；保留字段便于将来跨组投影）。 */
-  sessionId: string;
-  view: WebContentsView | null;
-  frozen: boolean;
-  /** 页面保活（**默认 true**）：置真则该 tab 不被组内 LRU 自动冻结、后台不节流
-   *  —— 用户开着网页（IM/邮箱/看板）切走后仍能收消息、发通知。用户主动点雪花
-   *  休眠（setTabFrozen）会把它置回 false。**与网页通知无因果关系**：通知是被动
-   *  输出，绝不触发/改变本字段。 */
-  keepAlive: boolean;
-  /** 保活降级：后台 agent tab 被挂到零 bounds 视口区（区别于用户可视挂载）。 */
-  zeroMounted: boolean;
-  status: WebViewState['status'];
-  url: string;
-  title: string;
-  errorCode?: number;
-  errorText?: string;
-  certError?: WebTrustedCert;
-  ownership: WebUrlOwnership;
-  annotating: boolean;
-  /** 操作录制进行中（与 annotating 互斥，见 setRecord）。 */
-  recording: boolean;
-  /** 录制已暂停（步骤仍归属本 tab，切走/切回不丢）。 */
-  recordPaused: boolean;
-  /** 录制权威清单（**主进程 SSOT**：切 tab / 跨导航重挂均以它为准，渲染层只是镜像）。 */
-  recordSteps: WebRecordingStep[];
-  /** 起录时刻（页内条计时基准；重挂时回灌续接）。 */
-  recordStartedAt: number;
-  /** 暂停计时基准：暂停起点时间戳（0 = 未在暂停）。 */
-  recordPausedAt: number;
-  /** 累计暂停毫秒（elapsed 只计未暂停时长，口径与页内条一致）。 */
-  recordPausedMs: number;
-  /** 暂停/停录收口窗截止时刻：窗口内收口步不套 paused/recording 闸。 */
-  recordDrainUntil: number;
-  /** 录制期页面级信号（弹窗/新窗/下载）：不是步骤，丢了流程会凭空跳转。 */
-  recordSignals: WebRecordingSignal[];
-  /** 停止录制那一刻的页面骨架大纲（停录时采一次；交付时随证据输出）。 */
-  recordOutline?: string;
-  /** 大纲采集时刻：交付时据此判断属不属于本轮录制。 */
-  recordOutlineAt?: number;
-  /** 停录时冻结的三件产物：明细指针 / 明细载荷（内存）/ 证据快照。 */
-  recordNet?: WebRecordingNetDetails;
-  recordNetPayload?: { json: string; count: number; bytes: number };
-  recordEvidence?: WebRecordingEvidence;
-  /** 本 tab **未交付**的录制裁图目录（交付确认即脱离登记；丢弃/切走销毁回收）。
-   *  登记**按 tab 分账**：组级登记会让一个 tab 的丢弃/交付误伤另一个 tab 的裁图。 */
-  recordCropDirs: Set<string>;
-  /** 录制中 AI 注入步骤的打标时间窗（agentCdpSend 的输入类命令置位，见 markAgentInput）。 */
-  agentInputUntil: number;
-  /** 内存态 console error 环形缓冲（最多 20 条） */
-  consoleErrors: string[];
-  /** 内存态网络错误环形缓冲（最多 20 条；4xx/5xx/连接失败，URL 已剥 query/hash） */
-  netErrors: string[];
-  /** 全级别 console 环形缓冲（最多 300 条，text 截 1KB；调试抽屉数据源） */
-  consoleLog: WebConsoleEntry[];
-  /** console 条目 id 自增器 */
-  consoleSeq: number;
-  /** CDP Network 捕获环形缓冲（最多 100 条；调试抽屉数据源） */
-  netLog: WebNetworkEntry[];
-  /** requestId → mimeType（responseReceived 暂存；取体分类要用，交 trim/clear 统一回收）。 */
-  netMime: Map<string, string>;
-  /** requestId → ExtraInfo 头（**可能在 requestWillBeSent 之前到达**，故先暂存、建条目时合并）。
-   *  Cookie / Sec-Fetch-* / Accept-* / Host / Connection 这些由网络栈后加的头只在这里下发。 */
-  netExtra: Map<string, { req?: Record<string, string>; res?: Record<string, string> }>;
-  /** 已挂载的子 target：sessionId → target 类型（worker / iframe …，用于条目归属标注）。 */
-  netSessions: Map<string, string>;
-  /** Network 域 enable 失败的子 target session（取体给 `session-unsupported`，不白发命令）。
-   *  与 netSessions 同生命周期（detach / 视图销毁时清），不随条目缓冲清空。 */
-  netDisabledSessions: Set<string>;
-  /** 已结束的条目 id（loadingFinished / loadingFailed / webSocketClosed）：取体判 `still-loading`
-   *  的单一真源。shared `WebNetworkEntry` 不可加字段（C-1），故状态留在 tab 内部。 */
-  netFinished: Set<string>;
-  /** requestId → 重定向 hop 代次（旧跳迟到正文/请求体隔离）。 */
-  netHop: Map<string, number>;
-  /** 正文总量（字节）：与 NET_BODY_BUDGET 对账，超预算丢最旧条目的正文。 */
-  netBodyBytes: number;
-  /** 下一次建条目时打「导航开始」分隔标记（preserve 开时不再无痕断档，见 did-start-navigation）。 */
-  netNavPending: boolean;
-  /** 预热那一步 about:blank 的历史项下标**列表**（只认自己造的；按 URL 找「第一个 about:blank」
-   *  会误删用户页面自己停在白页的历史项）。用列表是因为「预热中途 detach → 下次闸门再预热」
-   *  会在同一 view 上留下两条白页，只记一个下标会让前一条永久留在历史栈里。 */
-  blankNavIndexes: number[];
-  /** 调试抽屉增量推送开关（渲染层打开抽屉时置真；切 tab 跟随到新的活动 tab） */
-  debugWatch: boolean;
-  /** F12 preserve log：true = 导航不清 console/network 缓冲；false = 主帧导航时清空。 */
-  debugPreserve: boolean;
-  /** 调试事件增量待发缓冲（300ms 节流 flush 成 webDebugEvent） */
-  debugPending: { console: WebConsoleEntry[]; network: WebNetworkEntry[] };
-  debugFlushTimer: ReturnType<typeof setTimeout> | null;
-  /** 采集就绪（net 阶段结束 = Network 域已尝试 enable）。**首次导航前的闸门判据**——
-   *  未就绪就导航 = 首个页面的请求进不可回收窗口（CDP 不回放已起飞的请求）。
-   *  它**不代表**目标可暴露：那还要求 frameReady && mainFrameId（`isTargetExposed`）。 */
-  captureReady: boolean;
-  /** frame tree 已落盘。失败/超时保留 dbg，下次从 frame 阶段续跑（不重复 attach/enable）。 */
-  frameReady: boolean;
-  /** 注入层（批注 binding + 注入脚本）已就位。 */
-  layerReady: boolean;
-  /** 在途 init 单飞：并发 ensureDebugger 共享同一条阶段序列。 */
-  initPromise: Promise<void> | null;
-  /** capture 代次：detach/destroy/新 init 递增，旧代不得回写。 */
-  captureEpoch: number;
-  /** 进行中的 renderer 预热（about:blank → enable）；同 tab 的多次导航共享同一条，
-   *  避免地址栏连续输入时并发开两次预热。 */
-  captureWarmup: Promise<void> | null;
-  /** 导航序号：预热期间又来新导航时，旧的一次作废（只让最新一次落地）。 */
-  navSeq: number;
-  /** DOM 拾取挂起中的 promise（webDomPick；注入层回包/取消/超时/销毁时兑现） */
-  domPickPending: { resolve: (r: WebDomPickResult | null) => void } | null;
-  domPickTimer: ReturnType<typeof setTimeout> | null;
-  dead: boolean;
-  devtoolsOpen: boolean;
-  /** 最近激活时刻（组内 LRU 自动冻结的受害序；永不冻活动 tab） */
-  lastActiveAt: number;
-  /* CDP 批注管线 */
-  dbg: Electron.Debugger | null;
-  /** 空白 tab 建组时未初始化 debugger，首次成功导航后补挂。 */
-  debuggerDeferred: boolean;
-  mainFrameId: string | null;
-  isoContextId: number | null;
-  /** frameId → cyber-annotate isolated world executionContextId（含 iframe）。 */
-  layerContexts: Map<string, number>;
-  /** 本地文件页注入的应用滚动条样式 key（重新导航/重建 view 前先摘掉，防重复叠加） */
-  scrollbarCssKey?: string;
-}
-
-/** 会话级视图组：一组 tab + 挂载/弹出/布局状态。一个时刻只挂载活动 tab 的 view。 */
-interface WebGroup {
-  sessionId: string;
-  root: string;
-  partition: string;
-  /** 组代次：与组内 `tab.id` 组成 agent 桥目标的稳定身份键 `(epoch, tabId)`。
-   *  组重建（destroyGroup 后再 createGroup）即换新代，旧键永不复用 —— tabSeq
-   *  在组内自增、组重建归零，单靠 tabId 无法区分「新组里同名的 tab」。 */
-  epoch: number;
-  tabs: WebTab[];
-  activeTabId: string;
-  /** tab id 自增器 */
-  tabSeq: number;
-  /** dock 区最近上报的布局矩形（切 tab/冻结重建时重放给新挂载的 view） */
-  dockRect: Electron.Rectangle | null;
-  /**
-   * 最近上报的**原始 CSS px 矩形**（渲染层 getBoundingClientRect 原值）。
-   * 缩放变化时渲染层不会重报（zoom 不触发 ResizeObserver / window resize），
-   * 只能靠这份原值按新 zoom 重算；存 DIP 再反解是错的（旧 zoom 已丢失）。
-   */
-  dockCssRect: Electron.Rectangle | null;
-  /** 活动 view 当前可见（dockRect 非空且未弹出） */
-  visible: boolean;
-  narrowViewport: boolean;
-  viewportPreset: WebViewportPreset;
-  /** 调试抽屉开关心愿（切 tab 时把 debugWatch 迁移到新活动 tab） */
-  debugWatchWanted: boolean;
-  /** 弹出态：活动 tab 的 view 迁挂在 popup BrowserWindow 上（dock bounds 同步暂停）。
-   *  多 tab × popup：popup 自绘页签条承载组内全部 tab，切/关/新建均走同一套
-   *  activateTab / tabClose / newTab 路径（挂载目标由本标志决定）。 */
-  popped: boolean;
-  popup: BrowserWindow | null;
-  /** 权限确认浮层正显示在 popup chrome 页上：期间页面 view 归零隐藏
-   *  （WebContentsView 恒在 chrome 页之上，HTML z-index 盖不住）。 */
-  popupOverlayOpen: boolean;
-  sessionTitle?: string;
-  /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
-   *  did-create-window 入组、closed 摘除；destroyGroup 统一销毁防孤儿。 */
-  popupGuests: Set<BrowserWindow>;
-  /** 网页权限记忆决策（键：`perm:<name>`；openExternal 为 `ext:<scheme>`）：纯内存，组销毁即失效 = 「本对话内」。 */
-  permDecisions: Map<string, 'allow' | 'deny'>;
-}
-
-const OFF = { x: 0, y: 0, width: 0, height: 0 };
-/**
- * AI 注入步骤打标时间窗（ms）。页面事件经 binding **异步**上报，与主进程置窗时刻
- * 无法严格对齐：给窗口留出 CDP 命令 → 页面派发 → 事件回传的往返余量。
- *
- * 刻意**不追求 100% 精确**：漏判表现为一个 AI 步骤未被标记（用户可在清单里删掉），
- * 误判表现为一个用户步骤被标红（用户也可删掉）。相比「录制期硬性丢弃 AI 步骤」
- * 造成的**带洞流程**（3 → 7 之间没有任何痕迹，AI 会照着有洞的流程改代码），
- * 带标噪声是安全得多的一侧。事后删除即是设计的一部分，不是妥协。
- */
-const AGENT_INPUT_WINDOW_MS = 1200;
-/** 录制裁图临时根（交付前的中转区；**交付确认**才脱离登记，丢弃/销毁时整体回收）。 */
-const REC_CROPS_ROOT = join(tmpdir(), 'cyberslots-rec');
-/** 暂停/停录收口采信窗：页面侧收口步先于 evaluate 响应抵达，极端乱序时窗内仍采信
- *  （窗口内页面侧已无新监听，不可能再产出用户步骤，见 onRecordStep 闸口）。 */
-const REC_FLUSH_DRAIN_MS = 600;
-/** 采集预热上限：超过即放行导航（预热本身继续跑，成功照样把 captureReady 置真）。 */
-const CAPTURE_WARMUP_MAX_MS = 5000;
-
-/** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
-const DEBUGGER_BOUND = new WeakSet<Electron.Debugger>();
-/** 弹出窗自绘工具条（chrome toolbar）高度（DIP）：位于页签条下方，包含前进后退刷新与胶囊地址栏。 */
-const POPUP_TOOLBAR_H = 38;
-/** 下载进度推送节流（ms）：DownloadItem 'updated' 触发极频，合并到此间隔再推明细事件。 */
-const DOWNLOAD_PUSH_MS = 200;
-/** chrome 总高 = 页签条 + 工具条：popup 内 WebContentsView 铺在这条线以下。 */
-const POPUP_CHROME_TOTAL_H = POPUP_TABSTRIP_H + POPUP_TOOLBAR_H;
-
-/** Page.getFrameTree 平铺用 frame 节点。 */
-interface LayerFrameNode { id: string; parentId?: string; url?: string; children?: LayerFrameNode[] }
+import { CAPTURE_WARMUP_MAX_MS, DEBUGGER_BOUND, OFF, POPUP_CHROME_TOTAL_H, type WebGroup, type WebTab } from './webBrowserTypes';
+import { WebDownloadHost } from './webDownloadHost';
+import { WebAgentBridgeHost } from './webAgentBridgeHost';
+import { WebAnnotationRecorder } from './webAnnotationRecorder';
+import {
+  applyLocalFileScrollbar, clearAllPartitionsData, clearPartitionData, confirmFallbackPermission,
+  dispatchWindowOpen, displaySnapshot, ensurePartitionSession, executeWindowOpen, existingPopupRects,
+  handleBeforeInputEvent, handleCertificateError, handleConsoleMessage, handleDidStartNavigation,
+  partitionFor, projectPartition, syncTabNavigation, trackGuestPopup,
+} from './webSessionPartition';
 
 export class WebBrowserService {
   private win: BrowserWindow | null = null;
   private groups = new Map<string, WebGroup>();
   /** 组代次自增器（服务级单调）：组重建不复用旧代次，供 agent 桥的 `(epoch, tabId)` 键。 */
   private groupSeq = 0;
-  /** agent CDP 桥的目标集变化回调（BuiltinBrowserHost 注册；null = 桥未启动）。 */
-  private agentTargetsNotify: (() => void) | null = null;
-  /** agent CDP 事件订阅（webContentsId → 回调集；桥每页面会话一条，扇出转发）。 */
-  private readonly agentCdpSubs = new Map<number, Set<(method: string, params: unknown) => void>>();
-  /** 「视图变可见」一次性订阅（sessionId → 回调集；活动 tab bounds 零→非零时兑现并清空）。 */
-  private readonly agentViewReadySubs = new Map<string, Set<() => void>>();
   /** 密码管理器（V2）：捕获/填充/确认闸全在里面；send 复用主窗推送，开关跟 settings 走。 */
   readonly passwords = new WebPasswordStore({
     send: (channel, payload) => this.send(channel, payload),
     enabled: () => this.cfg().passwordManager,
   });
-  /** 下载记录真源（SSOT：状态机 + 环形缓冲；落盘路径只在这里与 live 表里出现）。 */
-  private readonly downloads = new WebDownloadStore();
-  /** 在途下载的 Electron DownloadItem（pause/resume/cancel 要拿活的句柄；终态即摘）。 */
-  private readonly liveDownloads = new Map<string, Electron.DownloadItem>();
-  /** 进度事件节流时间戳（updated 触发极频，按 DOWNLOAD_PUSH_MS 合并推送）。 */
-  private readonly dlTick = new Map<string, number>();
-  /** 上次推送的计数签名（计数变化才 pushState，防逐帧全量广播）。 */
-  private readonly dlCountsCache = new Map<string, string>();
+  private readonly downloadHost = new WebDownloadHost({
+    groups: this.groups,
+    activeTab: (g) => this.activeTab(g),
+    send: (channel, payload) => this.send(channel, payload),
+    pushState: (g) => this.pushState(g),
+    findTabByWc: (wcId) => this.bridge.findTabByWc(wcId),
+  });
+  private readonly bridge = new WebAgentBridgeHost({
+    groups: this.groups,
+    getWin: () => this.win,
+    tabLimit: () => this.tabLimit(),
+    activeTab: (g) => this.activeTab(g),
+    createGroup: (sessionId, url, root) => this.createGroup(sessionId, url, root),
+    activateTab: (sessionId, tabId) => this.activateTab(sessionId, tabId),
+    tabClose: (sessionId, tabId) => this.tabClose(sessionId, tabId),
+    recreateTab: (g, tab) => this.recreateTab(g, tab),
+    buildView: (g, tab, deferred) => this.buildView(g, tab, deferred),
+    ensureDebugger: (g, tab) => this.ensureDebugger(g, tab),
+    captureFlags: (tab) => this.captureFlags(tab),
+    markAgentInput: (tab, method) => this.annotator.markAgentInput(tab, method),
+    onLayerMessage: (g, tab, payload, executionContextId) => this.annotator.onLayerMessage(g, tab, payload, executionContextId),
+    onNotifyMessage: (g, tab, payload) => this.annotator.onNotifyMessage(g, tab, payload),
+    pushState: (g) => this.pushState(g),
+    send: (channel, payload) => this.send(channel, payload),
+  });
+  private readonly annotator = new WebAnnotationRecorder({
+    groups: this.groups,
+    activeTab: (g) => this.activeTab(g),
+    annotateSupported: (g) => {
+      const tab = this.activeTab(g);
+      return /^https?:/.test(tab.url) && !tab.dead && !tab.frozen;
+    },
+    lang: () => (this.settings.get().language === 'en' ? 'en' : 'zh'),
+    theme: () => resolveMode(this.settings.get().themeMode),
+    cfg: () => this.cfg(),
+    ensureDebugger: (g, tab) => this.ensureDebugger(g, tab),
+    ensureCapture: (g, tab) => this.ensureCapture(g, tab),
+    focusMainWindow: () => this.focusMainWindow(),
+    pushState: (g) => this.pushState(g),
+    send: (channel, payload) => this.send(channel, payload),
+  });
+
+  private get agentTargetsNotify(): (() => void) | null {
+    return () => this.bridge.notifyTargetsChanged();
+  }
 
   constructor(private settings: SettingsStore) {}
 
@@ -326,13 +142,11 @@ export class WebBrowserService {
 
   /** 工程级 partition 名（persist:browser-<sha1(root) 前 16 位>）；空 root 归 global 桶。 */
   private projectPartition(root: string): string {
-    const h = createHash('sha1').update(root || 'global').digest('hex').slice(0, 16);
-    return `persist:browser-${h}`;
+    return projectPartition(root);
   }
 
   private partitionFor(sessionId: string, root: string): string {
-    if (this.cfg().partitionScope === 'session') return `persist:browser-s-${sessionId}`;
-    return this.projectPartition(root);
+    return partitionFor(sessionId, root, this.cfg().partitionScope);
   }
 
   /**
@@ -345,99 +159,20 @@ export class WebBrowserService {
   }
 
   private sessionFor(partition: string): Electron.Session {
-    const ses = session.fromPartition(partition);
-    // 网络身份：唯一 UA 策略源（「为什么只剥封装标记、不伪造能力」见 userAgent.ts）。
-    // **必须在本 session 供任何 WebContents 使用之前设好** —— Electron 33 文档原文：
-    // session 级 UA「doesn't affect existing WebContents」，只对之后创建的 wc 生效
-    // （真机探针 scripts/_ua-probe.cjs 实测复现：覆写前建的 wc 保持 Electron UA 不变）。
-    // 建内容出口的两处调用（buildView 的 tab view、popupWindowOptions 的 SSO 客窗）都是
-    // 先求值 session 再 new，顺序天然满足；新增加载外站内容的出口必须同样走 sessionFor
-    // （不要另建 session），否则 UA 从这里漏给外站。
-    // 注意 popOut 弹出窗不在此列：它只载本地 popup.html chrome 页（webPreferences 不设
-    // session，走默认 session），外部内容在被迁移的那个 tab view 里，UA 随 view 走。
-    // 只设一次（getUserAgent 回读比对）：避免每个新 tab 都重设，也把「省略
-    // acceptLanguages 是否清空 navigator.languages」的不确定性收敛到单次调用。
-    const ua = this.browserUserAgent();
-    if (ses.getUserAgent() !== ua) ses.setUserAgent(ua);
-    const anyS = ses as unknown as { __csPermBound?: boolean; __csNetBound?: boolean; __csDownloadBound?: boolean };
-    if (!anyS.__csPermBound) {
-      anyS.__csPermBound = true;
-      // §7.4 权限 API：按 settings.browser.permissions 执行 allow/deny/ask。
-      // ask 统一走自绘确认闸（gatePermission，覆盖全部权限类型）；仅组外窗口回退原生确认框。
-      const policyOf = (perm: string): WebBrowserSettings['permissions'][WebPermission] =>
-        this.cfg().permissions[perm as WebPermission] ?? 'ask';
-      ses.setPermissionRequestHandler((wc, perm, cb, details) => {
-        void this.gatePermission(wc, perm, cb, details);
-      });
-      ses.setPermissionCheckHandler((_wc, perm) => policyOf(perm) !== 'deny');
-      ses.setDevicePermissionHandler(() => policyOf('media') !== 'deny');
-    }
-    if (!anyS.__csDownloadBound) {
-      anyS.__csDownloadBound = true;
-      // 下载：统一落到 Downloads/CyberSlots；同名文件加时间戳，不覆盖已有文件。
-      // 状态机 / 环形缓冲 / 投影在 downloadStore（纯模块），这里只做 Electron 事件接线。
-      ses.on('will-download', (_event, item, wc) => this.trackDownload(item, wc));
-    }
-    if (!anyS.__csNetBound) {
-      anyS.__csNetBound = true;
-      // 网络错误捕获：partition 级挂一次，按 webContentsId 路由到对应 tab。
-      // 只进内存环形缓冲（一键反馈给 agent 用），不落盘不进日志。
-      const record = (webContentsId: number | undefined, entry: string): void => {
-        if (!webContentsId) return;
-        for (const g of this.groups.values()) {
-          const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId);
-          if (!tab) continue;
-          if (tab.netErrors[tab.netErrors.length - 1] === entry) return; // 连续重试去重
-          tab.netErrors.push(entry);
-          if (tab.netErrors.length > 20) tab.netErrors.shift();
-          this.pushState(g);
-          return;
-        }
-      };
-      const fmt = (method: string, url: string, why: string): string | null => {
-        const m = url.match(/^(https?:\/\/[^/?#]+)([^?#]*)/);
-        if (!m) return null; // 只记 http(s)；ws/data 等跳过
-        return `${method} ${m[1]}${m[2] || '/'} — ${why}`.slice(0, 500);
-      };
-      ses.webRequest.onErrorOccurred((d) => {
-        if (d.error === 'net::ERR_ABORTED') return; // 主动取消/导航覆盖，非错误
-        const entry = fmt(d.method, d.url, d.error);
-        if (entry) record(d.webContentsId, entry);
-      });
-      ses.webRequest.onCompleted((d) => {
-        if (d.statusCode < 400) return;
-        const entry = fmt(d.method, d.url, String(d.statusCode));
-        if (entry) record(d.webContentsId, entry);
-      });
-    }
-    return ses;
+    return ensurePartitionSession(partition, {
+      groups: this.groups,
+      cfg: () => this.cfg(),
+      userAgent: () => this.browserUserAgent(),
+      gatePermission: (wc, perm, cb, details) => this.gatePermission(wc, perm, cb, details),
+      trackDownload: (item, wc) => this.downloadHost.trackDownload(item, wc),
+      pushState: (g) => this.pushState(g),
+    });
   }
 
   /** 组外窗口（罕见竞态）的原生确认框兜底：权限请求找不到所属 WebGroup 时只能
    *  贴着发起窗口弹系统框；组内请求（含 SSO 客窗）一律走自绘闸（gatePermission）。 */
   private confirmPermission(wc: Electron.WebContents, perm: WebPermission, cb: (ok: boolean) => void): void {
-    const policy = this.cfg().permissions[perm] ?? 'ask';
-    if (policy === 'allow') { cb(true); return; }
-    if (policy === 'deny') { cb(false); return; }
-    const win = BrowserWindow.fromWebContents(wc) ?? this.win ?? undefined;
-    const msg = perm === 'geolocation' ? L('此网页想要获取你的位置信息', 'This page wants to know your location')
-      : perm === 'notifications' ? L('此网页想要发送通知', 'This page wants to send notifications')
-      : perm === 'media' ? L('此网页想要使用摄像头/麦克风', 'This page wants to use camera/microphone')
-      : perm === 'pointerLock' ? L('此网页想要锁定鼠标指针', 'This page wants to lock the pointer')
-      : perm === 'fullscreen' ? L('此网页想要进入全屏', 'This page wants to enter fullscreen')
-      : L('此网页想要打开外部应用', 'This page wants to open an external application');
-    const opts = {
-      type: 'question' as const,
-      title: 'CyberSlots',
-      message: msg,
-      buttons: [L('允许', 'Allow'), L('拒绝', 'Deny')],
-      defaultId: 1,
-      cancelId: 1,
-      noLink: true,
-    };
-    void (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
-      .then((r) => cb(r.response === 0))
-      .catch(() => cb(false));
+    confirmFallbackPermission(wc, perm, this.win, this.cfg(), cb);
   }
 
   // ---------- 网页权限统一自绘确认闸 ----------
@@ -563,7 +298,7 @@ export class WebBrowserService {
   private buildState(g: WebGroup): WebViewState {
     const tab = this.activeTab(g);
     const nav = tab.view?.webContents.navigationHistory;
-    const dc = this.downloads.counts(g.sessionId);
+    const dc = this.downloadHost.counts(g.sessionId);
     return {
       sessionId: g.sessionId,
       status: tab.status,
@@ -893,12 +628,12 @@ export class WebBrowserService {
     if (prev && prev.id !== tab.id) {
       if (prev.annotating) {
         prev.annotating = false;
-        void this.evalInLayer(g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setActive(false)').catch(() => undefined);
+        void this.annotator.evalInLayer(g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setActive(false)').catch(() => undefined);
       }
       // 录制**刻意偏离**批注的「切走即取消」语义：取消 = 丢数据，不可接受。
       // 步骤归属各自 tab，切走只卸监听（暂停捕获），切回续录——页内条随新 tab 隐藏。
       if (prev.recording) {
-        void this.evalInLayer(
+        void this.annotator.evalInLayer(
           g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setRecord(false)',
         ).catch(() => undefined);
       }
@@ -925,7 +660,7 @@ export class WebBrowserService {
     tab.debugWatch = g.debugWatchWanted;
     this.enforceTabLru(g);
     // 切回录制的 tab：重新装上录制监听（计数/计时续接，不丢已录步骤）
-    if (tab.recording && tab.id === g.activeTabId) void this.applyRecordState(g, tab, {});
+    if (tab.recording && tab.id === g.activeTabId) void this.annotator.applyRecordState(g, tab, {});
     this.pushState(g);
     log.info('web.tab', 'tab activated', { sessionId, tabId: tab.id });
   }
@@ -1083,7 +818,7 @@ export class WebBrowserService {
     // 旧 view 的 init 可能永久悬挂（空 view 上 Page.enable 不回包）：清单飞缓存，
     // 否则下一次 ensureDebugger 会一直 await 这条旧 promise（net 阶段无超时）。
     tab.initPromise = null;
-    if (wcId !== undefined) this.agentCdpSubs.delete(wcId); // 桥的页面会话订阅随 view 销毁
+    if (wcId !== undefined) this.bridge.clearCdpSub(wcId); // 桥的页面会话订阅随 view 销毁
     if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
     tab.debugPending = { console: [], network: [] };
     clearNetBuffers(tab);
@@ -1124,32 +859,13 @@ export class WebBrowserService {
     const id = g.sessionId;
 
     const syncNav = (): void => {
-      const prevUrl = tab.url;
-      tab.url = wc.getURL();
-      tab.title = wc.getTitle();
-      const prevOwnership = tab.ownership;
-      tab.ownership = classifyWebUrl(tab.url, g.root, this.cfg().ownershipRules);
-      this.pushState(g);
-      // 外部站点注入收紧（V1.5 二档）：归属翻转时给常驻注入层重发模式标志（regionOnly），
-      // 不整页重载；跨文档导航的上下文重建由 did-stop-loading 的 rearmAnnotation 兜底。
-      if (tab.annotating && tab.ownership !== prevOwnership) this.pushAnnotateMode(g, tab);
-      if (tab.url) poolNoteUrl(g.root, tab.url, id);
-      // 录制：导航边沿（含 SPA 路由）即一步 navigate。URL 未变则不记（did-navigate-in-page
-      // 可能因 hash 之外的原地变化重复触发）；**仅活动 tab** —— 后台 tab 的自动跳转/
-      // 刷新不是用户演示的步骤，记进去会污染流程（切回由 activateTab 重挂续录）。
-      if (tab.id === g.activeTabId && tab.recording && !tab.recordPaused && tab.url && tab.url !== prevUrl) {
-        void this.onRecordStep(g, tab, { action: 'navigate', url: tab.url });
-      }
+      syncTabNavigation(g, tab, wc, this.cfg().ownershipRules, {
+        pushState: (grp) => this.pushState(grp),
+        pushAnnotateMode: (grp, t) => this.annotator.pushAnnotateMode(grp, t),
+        onRecordNavigate: (grp, t, url) => this.annotator.onRecordStep(grp, t, { action: 'navigate', url }),
+      });
     };
 
-    // 本地文件闸门：页面自身发起的顶层导航（<a href="file://…">、相对链接、window.location、
-    // 以及把文件拖到 view 上）命中不可渲染类型时直接 preventDefault，绝不放行 Chromium。
-    // will-navigate 不覆盖 in-page（#hash）与程序化 loadURL，http(s) 导航同样不受影响。
-    //
-    // Electron 35 起 will-navigate 改推 Event<WebContentsWillNavigateEventParams>（details.url），
-    // 旧的位置参数 (event, url, isInPlace, isMainFrame) 已标 @deprecated。与 console-message
-    // 同批迁移：旧参数当下仍被填充，但一旦移除，url 会变 undefined，本闸门会**静默失效**
-    // （不再拦 file: 导航）—— 这类失效不抛错，故必须提前收敛到新形态。
     wc.on('will-navigate', (details) => {
       if (this.blockFileNavigation(g, details.url, tab)) details.preventDefault();
     });
@@ -1161,44 +877,21 @@ export class WebBrowserService {
     wc.on('did-stop-loading', () => {
       if (tab.status === 'loading') tab.status = 'ready';
       syncNav();
-      // 首载前被 applyViewport 红线守卫跳过的设备模拟，此处补应用（仅活动 tab 有效）
       if (tab.id === g.activeTabId) this.applyViewport(g);
-      if (tab.annotating) void this.rearmAnnotation(g, tab);
-      // 录制跨导航续挂：注入层跨文档存活但上下文重建需重激活，且必须回灌
-      // 计数/计时/暂停态——否则断录且页内条归零（用户以为白录了）。仅活动 tab：
-      // 后台页面重挂监听 = 采信其程序化事件（切走已卸监听），切回由 activateTab 回灌。
-      if (tab.recording && tab.id === g.activeTabId) void this.applyRecordState(g, tab, {});
+      if (tab.annotating) void this.annotator.rearmAnnotation(g, tab);
+      if (tab.recording && tab.id === g.activeTabId) void this.annotator.applyRecordState(g, tab, {});
     });
     wc.on('did-start-navigation', (_e, _url, _isInPlace, isMainFrame) => {
-      if (!isMainFrame) return;
-      if (tab.debugPreserve) {
-        // preserve 开：不清空 —— 但要给新页面画一条分隔（F12 的 document 分隔线口径），
-        // 否则两页的请求混在一起读不出边界。标记挂在导航后的第一条条目上，由面板渲染。
-        tab.netNavPending = true;
-        return;
-      }
-      {
-        // F12 preserve log 未开：新导航开始即清空旧页数据；之后到达的 document/子资源
-        // 都属于新页面，避免在 did-navigate 清空把新页首个 document 请求一起抹掉。
-        tab.consoleLog = [];
-        clearNetBuffers(tab);
-        tab.debugPending = { console: [], network: [] };
-        if (tab.debugWatch) {
-          // 抽屉开着时主动推 reset，渲染层立即清空，不必等下次快照。
-          this.send(IPC.webDebugEvent, { sessionId: id, console: [], network: [], reset: true });
-        }
-      }
+      handleDidStartNavigation(id, tab, isMainFrame, (ch, payload) => this.send(ch, payload));
     });
     wc.on('did-navigate', syncNav);
     wc.on('did-navigate-in-page', syncNav);
     wc.on('page-title-updated', (_e, title) => {
       tab.title = title;
-      // 页面标题变化也走 pushState 出口：弹出态下它顺带刷新 popup 的 OS 层标题
-      // （活动 tab 换标题 → 后缀跟随），无需在此重复接线 setTitle。
       this.pushState(g);
     });
     wc.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
-      if (!isMainFrame || code === -3) return; // -3 = ERR_ABORTED（用户主动停/跳转覆盖）
+      if (!isMainFrame || code === -3) return;
       log.warn('web.nav', 'did-fail-load', { sessionId: id, code, desc });
       tab.status = 'error';
       tab.errorCode = code;
@@ -1206,14 +899,9 @@ export class WebBrowserService {
       this.pushState(g);
     });
     wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: redactUrlForTool(wc.getURL()) }));
-    // 本地文件页滚动条视觉：dom-ready = 新文档 DOM 就绪，逐文档重新注入（每 view 只挂一次，
-    // 与 HTML 预览沙箱共用 @shared/appScrollbar 真源；详见 applyLocalFileScrollbar）。
     wc.on('dom-ready', () => {
       void this.applyLocalFileScrollbar(g, tab, wc);
-      // 网页通知层补注入：`Page.addScriptToEvaluateOnNewDocument` 只对**新文档**生效，
-      // 而 debugger 可能是页面加载后才挂的（那时当前文档没有注入层）。ensureDebugger
-      // 已覆盖后续文档，这里补当前文档。注入层自带幂等守卫，重复无害。
-      void this.ensureNotifyInjected(g, tab).catch(() => undefined);
+      void this.annotator.ensureNotifyInjected(g, tab).catch(() => undefined);
     });
 
     wc.on('render-process-gone', (_e, details) => {
@@ -1229,94 +917,45 @@ export class WebBrowserService {
       if (tab.status === 'unresponsive') { tab.status = 'ready'; this.pushState(g); }
     });
 
-    // 证书错误：host+fingerprint pin 命中才放行；否则展示证书错误占位（§6.4）
     wc.on('certificate-error', (event, url, error, certificate, callback, isMainFrame) => {
-      event.preventDefault();
-      const host = safeHost(url);
-      const trusted = this.cfg().trustedCerts ?? [];
-      const hit = trusted.find((t) => t.host === host && t.fingerprint === certificate.fingerprint);
-      if (hit) { callback(true); return; }
-      callback(false);
-      if (!isMainFrame) return;
-      tab.status = 'error';
-      tab.errorText = error;
-      tab.certError = { host, fingerprint: certificate.fingerprint };
-      this.pushState(g);
+      handleCertificateError({
+        trustedCerts: this.cfg().trustedCerts,
+        g, tab, event, url, error, fingerprint: certificate.fingerprint,
+        callback, isMainFrame, pushState: (grp) => this.pushState(grp),
+      });
     });
 
-    // preload 加载失败（沙箱下 require 相对 chunk、语法错误等）通常不会出现在
-    // console-message 里；显式落主进程日志，否则密码管理器这类静默失效无从排查。
     wc.on('preload-error', (_e, preloadPath, error) => {
       log.error('web.preload', 'preload failed', { sessionId: id, preloadPath }, error);
     });
 
-    // Electron 35 起 console-message 改推 Event<WebContentsConsoleMessageEventParams>
-    // （details.level 为字符串 'info'|'warning'|'error'|'debug'，对应旧数字档
-    // verbose/info/warning/error），旧的位置参数 (level:number, message, line,
-    // sourceId) 已标记 deprecated 并会发告警，故直接改用新形态。渲染层消费的
-    // WebConsoleEntry.level 仍是 5 档短名，此处只把 Electron 的 'warning' 收敛为
-    // 既有的 'warn'（WebDebugDrawer 的筛选与配色按 'warn' 建键），其余同名直传。
     wc.on('console-message', (details) => {
-      const level = details.level === 'warning' ? 'warn' : details.level;
-      const entry: WebConsoleEntry = {
-        id: ++tab.consoleSeq,
-        level,
-        text: String(details.message).slice(0, 1024),
-        source: details.sourceId ? `${details.sourceId}:${details.lineNumber}` : undefined,
-        ts: Date.now(),
-      };
-      tab.consoleLog.push(entry);
-      if (tab.consoleLog.length > 300) tab.consoleLog.shift();
-      this.debugPush(g, tab, 'console', entry);
-      if (level !== 'error') return; // 以下保持原 error 级缓冲逻辑不变
-      tab.consoleErrors.push(`${details.message} (${details.sourceId}:${details.lineNumber})`.slice(0, 500));
-      if (tab.consoleErrors.length > 20) tab.consoleErrors.shift();
-      this.pushState(g);
+      handleConsoleMessage({
+        g, tab, level: details.level, message: details.message,
+        sourceId: details.sourceId, lineNumber: details.lineNumber,
+        debugPush: (grp, t, kind, entry) => this.bridge.debugPush(grp, t, kind, entry),
+        pushState: (grp) => this.pushState(grp),
+      });
     });
 
-    // window.open / target=_blank（§8.1 扩展）：纯函数 windowOpenPolicy 出决策
-    // （真实 popup 客窗 / 新 tab / 当前 tab 导航 / 交系统），这里只执行副作用。
-    wc.setWindowOpenHandler((details) => {
-      // file: 闸门跑在策略之前：blocked 的本地文件既不新开内置 tab / 真实 popup，
-      // 也不落进策略层的 open-external 分支甩给系统浏览器（策略模块语义保持不动）。
-      if (this.blockFileNavigation(g, details.url, tab)) return { action: 'deny' };
-      const decision = decideWindowOpen({
-        url: details.url, features: details.features, disposition: details.disposition,
-        hasPostBody: details.postBody != null,
-        openerUrl: wc.getURL(), root: g.root, rules: this.cfg().ownershipRules,
-        tabFull: g.tabs.length >= this.tabLimit(),
-        popupFull: g.popupGuests.size >= POPUP_LIMIT,
-      });
-      return this.executeWindowOpen(g, decision, tab);
-    });
-    // 放行的真实 popup 客窗入组跟踪（关闭摘除、嵌套弹窗递归、组销毁统一收）。
+    wc.setWindowOpenHandler((details) =>
+      dispatchWindowOpen({
+        g, details, openerUrl: wc.getURL(), tab,
+        rules: this.cfg().ownershipRules,
+        tabLimit: this.tabLimit(),
+        blockFileNavigation: (grp, url, t) => this.blockFileNavigation(grp, url, t),
+        executeWindowOpen: (grp, d, t, gw) => this.executeWindowOpen(grp, d, t, gw),
+      }));
     wc.on('did-create-window', (win) => this.trackGuestPopup(g, win));
 
-    // 键盘白名单（§8.2）：view 获焦时渲染层快捷键全失效，主进程 before-input-event 拦
     wc.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown') return;
-      const mod = input.control || input.meta;
-      const key = input.key.toLowerCase();
-      if (mod) log.debug('web.key', 'mod keydown', { sessionId: id, key, shift: !!input.shift });
-      const emit = (k: WebShortcutEvent['key']): void => {
-        this.send(IPC.webShortcut, { sessionId: id, key: k });
-      };
-      if (mod && input.shift && key === 'i') { event.preventDefault(); this.toggleDevtools(id); return; }
-      if (mod && input.shift && key === 'a') { event.preventDefault(); void this.annotate(id, !tab.annotating); return; }
-      // Ctrl+Shift+E = 操作录制。刻意**不占用 Ctrl+Shift+R**：那是浏览器「硬刷新」的
-      // 行业肌肉记忆，而应用内 webHardReload（清缓存）正是该键的合法归属（尚未绑键）。
-      // 用户录制时正在浏览器里操作、会真的去按组合键，抢这个键等于制造误操作。
-      if (mod && input.shift && key === 'e') {
-        event.preventDefault();
-        // 停录未交付时再按 = 打开复核弹层（绝不静默起录：起录会作废旧清单并回收
-        // 未交付裁图）。起/停语义与工具栏一致，复核层里丢弃后才能开新一轮。
-        if (!tab.recording && tab.recordSteps.length > 0) { emit('record-review'); return; }
-        void this.setRecord(id, !tab.recording);
-        return;
-      }
-      if (mod && key === 'l') { event.preventDefault(); emit('addressbar'); return; }
-      if (mod && !input.shift && key === 'f') { event.preventDefault(); emit('find'); return; }
-      if (mod && !input.shift && key === ',') { event.preventDefault(); emit('settings'); return; }
+      handleBeforeInputEvent({
+        id, tab, event, input,
+        send: (ch, payload) => this.send(ch, payload),
+        toggleDevtools: (sid) => this.toggleDevtools(sid),
+        annotate: (sid, active) => this.annotate(sid, active),
+        setRecord: (sid, active) => this.setRecord(sid, active),
+      });
     });
 
     // 页面右键菜单（契约 415）：Electron webContents 无自带右键菜单，必须监听
@@ -1345,169 +984,35 @@ export class WebBrowserService {
     });
   }
 
-  /**
-   * 本地文件页（file:）应用滚动条注入：与 HTML 预览沙箱共用 `@shared/appScrollbar`
-   * 视觉真源（4px 纤细胶囊 + 透明轨道 + 无箭头按钮 + thumb 三态墨色），消除 Chromium
-   * 默认粗边滚动条与主程序视觉的割裂。
-   *
-   * 契约：
-   *  - 只覆盖 file: —— http(s)/about:blank 等站点自带设计语言，一律不碰；
-   *  - 注入走 `cssOrigin: 'user'`（user normal 级低于 author normal 级）：页面作者
-   *    自己写的 `::-webkit-scrollbar` 仍然优先，只有没设计滚动条的本地文件才收敛到主程序视觉；
-   *  - 每次导航都是全新文档：旧 key 先摘再注入（防重复叠加）；导航/重建竞态下已插入的
-   *    样式 best-effort 摘除；
-   *  - 全程静默：任何一步失败只 warn 日志，绝不抛出、绝不阻断导航。
-   */
   private async applyLocalFileScrollbar(g: WebGroup, tab: WebTab, wc: Electron.WebContents): Promise<void> {
-    try {
-      const url = wc.getURL() || tab.url;
-      if (!isLocalFileUrl(url)) return;
-
-      // 先清字段再摘旧样式：旧 key 属于上一份文档，导航后已无意义（摘除失败忽略）。
-      const staleKey = tab.scrollbarCssKey;
-      tab.scrollbarCssKey = undefined;
-      if (staleKey) {
-        try { await wc.removeInsertedCSS(staleKey); } catch { /* noop */ }
-        // await 期间 view 可能已被换掉/销毁：重新校验后才继续。
-        const liveAfterRemove = tab.view?.webContents;
-        if (!liveAfterRemove || liveAfterRemove.isDestroyed() || liveAfterRemove !== wc) return;
-      }
-
-      // 页面画布明度探测：亮底暗墨 / 暗底亮墨；探不到（null）时样式表回落 currentColor。
-      let ink: string | null = null;
-      try { ink = sanitizeScrollbarInk(await wc.executeJavaScript(SCROLLBAR_INK_PROBE, true)); } catch { ink = null; }
-
-      // 注入前再校验一次（探测 await 期间 view 同样可能被换掉/销毁）。
-      const liveBeforeInsert = tab.view?.webContents;
-      if (!liveBeforeInsert || liveBeforeInsert.isDestroyed() || liveBeforeInsert !== wc) return;
-
-      const key = await wc.insertCSS(appScrollbarCss(ink), { cssOrigin: 'user' });
-      const liveAfterInsert = tab.view?.webContents;
-      if (!liveAfterInsert || liveAfterInsert.isDestroyed() || liveAfterInsert !== wc) {
-        // await 期间 view 已被换掉/销毁：刚插入的 key 立即 best-effort 摘除，字段不写。
-        try { await wc.removeInsertedCSS(key); } catch { /* noop */ }
-        return;
-      }
-      tab.scrollbarCssKey = key;
-    } catch (err) {
-      log.warn('web.scrollbar', 'local file scrollbar injection failed', { sessionId: g.sessionId, tabId: tab.id }, err);
-    }
+    await applyLocalFileScrollbar(g, tab, wc);
   }
 
-  /** 显示器快照（落位纯函数用；每次现取，热插拔后立即生效）。 */
   private displaySnapshot(): PopupDisplay[] {
-    const primaryId = screen.getPrimaryDisplay().id;
-    return screen.getAllDisplays().map((d) => ({ workArea: d.workArea, primary: d.id === primaryId }));
+    return displaySnapshot();
   }
 
-  /** 当前已存在的弹出窗矩形（同屏多开级联错开用；跳过已销毁与最小化窗口）。 */
   private existingPopupRects(): Array<{ x: number; y: number; width: number; height: number }> {
-    const out: Array<{ x: number; y: number; width: number; height: number }> = [];
-    for (const g of this.groups.values()) {
-      const popup = g.popup;
-      if (!popup || popup.isDestroyed() || popup.isMinimized()) continue;
-      out.push(popup.getNormalBounds());
-    }
-    return out;
+    return existingPopupRects(this.groups.values());
   }
 
-  /** popup 客窗窗口参数：同 partition session + 沙箱 preload（密码捕获同 SSO 旧分支），
-   *  尺寸按决策并 clamp 到最近显示器工作区。 */
-  private popupWindowOptions(g: WebGroup, d: Extract<WindowOpenDecision, { kind: 'allow-popup' }>): Electron.BrowserWindowConstructorOptions {
-    const wa = screen.getDisplayNearestPoint({ x: d.x ?? 0, y: d.y ?? 0 }).workArea;
-    const width = Math.min(d.width, wa.width);
-    const height = Math.min(d.height, wa.height);
-    const opts: Electron.BrowserWindowConstructorOptions = {
-      width, height,
-      autoHideMenuBar: true,
-      webPreferences: {
-        session: this.sessionFor(g.partition), sandbox: true, contextIsolation: true,
-        preload: join(import.meta.dirname, '../preload/webview.cjs'),
-      },
-    };
-    if (d.x !== undefined && d.y !== undefined) {
-      opts.x = Math.min(Math.max(d.x, wa.x), wa.x + wa.width - width);
-      opts.y = Math.min(Math.max(d.y, wa.y), wa.y + wa.height - height);
-    }
-    return opts;
-  }
-
-  /** windowOpenPolicy 决策的副作用执行（tab 的 handler 与客窗递归 handler 共用）。
-   *  navigate-current：tab 上下文走 loadTabUrl；客窗上下文降级为客窗就地导航。 */
   private executeWindowOpen(g: WebGroup, d: WindowOpenDecision, tab?: WebTab, guestWin?: BrowserWindow): Electron.WindowOpenHandlerResponse {
-    const navCurrent = (target: string): void => {
-      if (tab) this.loadTabUrl(g, tab, target);
-      else if (guestWin && !guestWin.isDestroyed()) void guestWin.webContents.loadURL(target).catch(() => undefined);
-    };
-    switch (d.kind) {
-      case 'allow-popup':
-        log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height });
-        return {
-          action: 'allow',
-          // opener（tab view）关闭/冻结销毁不连坐客窗；组销毁由 destroyGroup 统一收。
-          outlivesOpener: true,
-          overrideBrowserWindowOptions: this.popupWindowOptions(g, d),
-        };
-      case 'new-tab':
-        log.info('web.pop', 'window.open → new tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
-        // 决策已按 tabFull 分流，超限理论不可达；兜底回退当前上下文导航。
-        if (!this.newTab(g, d.target)) navCurrent(d.target);
-        return { action: 'deny' };
-      case 'navigate-current':
-        log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
-        navCurrent(d.target);
-        return { action: 'deny' };
-      case 'open-external': {
-        // 组记忆（本对话×协议）deny：window.open 直交系统的路径同样收口，不再拉起。
-        const scheme = schemeOfExternalUrl(d.url);
-        if (scheme && g.permDecisions.get(`ext:${scheme}`) === 'deny') {
-          log.info('web.pop', 'window.open → external suppressed by remembered deny', { sessionId: g.sessionId, scheme });
-          return { action: 'deny' };
-        }
-        log.info('web.pop', 'window.open → external', { sessionId: g.sessionId, url: redactUrlForTool(d.url) });
-        void shell.openExternal(d.url);
-        return { action: 'deny' };
-      }
-      default:
-        log.warn('web.pop', 'window.open denied', { sessionId: g.sessionId, reason: d.kind === 'deny' ? d.reason : 'unknown' });
-        return { action: 'deny' };
-    }
+    return executeWindowOpen({
+      g, d, tab, guestWin,
+      loadTabUrl: (grp, t, target) => this.loadTabUrl(grp, t, target),
+      newTab: (grp, target) => this.newTab(grp, target),
+      sessionFor: (partition) => this.sessionFor(partition),
+    });
   }
 
-  /** 真实 popup 客窗接管：入组计数、嵌套弹窗递归同一决策、关闭摘除、崩溃留痕。 */
   private trackGuestPopup(g: WebGroup, win: BrowserWindow): void {
-    // 开新窗：记信号不记步骤（客窗里没有可点的目标，对应 playwright-mcp 的 openPage）。
-    noteRecordSignal(this.activeTab(g), 'popup', 'window.open');
-    if (win.isDestroyed()) return;
-    g.popupGuests.add(win);
-    const gwc = win.webContents;
-    log.info('web.pop', 'guest popup created', { sessionId: g.sessionId, count: g.popupGuests.size });
-    gwc.setWindowOpenHandler((details) => {
-      // 客窗递归开窗同样过闸（客窗无 tab 上下文：只拒绝 + 日志）。
-      if (this.blockFileNavigation(g, details.url)) return { action: 'deny' };
-      const decision = decideWindowOpen({
-        url: details.url, features: details.features, disposition: details.disposition,
-        hasPostBody: details.postBody != null,
-        openerUrl: gwc.getURL(), root: g.root, rules: this.cfg().ownershipRules,
-        tabFull: g.tabs.length >= this.tabLimit(),
-        popupFull: g.popupGuests.size >= POPUP_LIMIT,
-      });
-      return this.executeWindowOpen(g, decision, undefined, win);
-    });
-    // 客窗再开客窗同样入组（did-create-window 挂在 opener 的 webContents 上）。
-    // 客窗顶层导航（含 SSO 之后由页面改 location）同一不变量：不可渲染的本地文件一律
-    // 拒绝；客窗没有错误占位 UI，命中只落日志不导航。
-    // 同 tab：走 Electron 35+ 的 details 形态（见上方 will-navigate 注释）。
-    gwc.on('will-navigate', (details) => {
-      if (this.blockFileNavigation(g, details.url)) details.preventDefault();
-    });
-    gwc.on('did-create-window', (child) => this.trackGuestPopup(g, child));
-    win.on('closed', () => {
-      g.popupGuests.delete(win);
-      log.info('web.pop', 'guest popup closed', { sessionId: g.sessionId, count: g.popupGuests.size });
-    });
-    gwc.on('render-process-gone', (_e, details) => {
-      log.warn('web.pop', 'guest popup render gone', { sessionId: g.sessionId, reason: details.reason });
+    trackGuestPopup({
+      g, win,
+      activeTab: (grp) => this.activeTab(grp),
+      cfg: () => this.cfg(),
+      tabLimit: () => this.tabLimit(),
+      blockFileNavigation: (grp, url) => this.blockFileNavigation(grp, url),
+      executeWindowOpen: (grp, d, gw) => this.executeWindowOpen(grp, d, undefined, gw),
     });
   }
 
@@ -1599,8 +1104,8 @@ export class WebBrowserService {
     g.popupGuests.clear();
     for (const tab of g.tabs) this.destroyView(g, tab);
     g.tabs = [];
-    this.agentViewReadySubs.delete(g.sessionId);
-    this.dlCountsCache.delete(g.sessionId);
+    this.bridge.clearViewReadySubs(g.sessionId);
+    this.downloadHost.clearCountsCache(g.sessionId);
     this.groups.delete(g.sessionId);
   }
 
@@ -2144,42 +1649,20 @@ export class WebBrowserService {
 
   async clearData(sessionId: string, keepCookies: boolean, rootFallback: string): Promise<void> {
     const g = this.groups.get(sessionId);
-    await this.clearPartitionData(g ? g.partition : this.partitionFor(sessionId, rootFallback), keepCookies);
-  }
-
-  /** 单 partition 清数据：缓存 + 代码缓存全清；keepCookies=true 时保留 cookies（登录态）。 */
-  private async clearPartitionData(partition: string, keepCookies: boolean): Promise<void> {
-    const ses = this.sessionFor(partition);
-    await ses.clearCache();
-    await ses.clearCodeCaches({});
-    if (!keepCookies) {
-      await ses.clearStorageData();
-    } else {
-      await ses.clearStorageData({
-        // Electron 43 起 storages 联合类型不再含 'websql'（WebSQL 功能本身早在
-        // Electron 31 就被 Chromium 上游移除），继续传会被类型闸口拒绝且运行期无效，
-        // 故剔除。集差恰为 {websql}，无其他 storage 被顺手丢掉。
-        storages: ['filesystem', 'indexdb', 'localstorage', 'serviceworkers', 'cachestorage'],
-      });
-    }
+    await clearPartitionData(this.sessionFor(g ? g.partition : this.partitionFor(sessionId, rootFallback)), keepCookies);
   }
 
   /** 设置页「清理全部」（V1.5 §9）：现存视图的 partition + 渲染层按会话列表上送的
    *  roots/sessionIds 复原出的 partition 全清（两种 scope 命名都覆盖；磁盘上从未
    *  落盘的分区跳过——fromPartition 不会为空会话建目录，不制造垃圾目录）。 */
   async clearAllData(roots: string[], sessionIds: string[], keepCookies: boolean): Promise<void> {
-    const partitions = new Set<string>();
-    for (const g of this.groups.values()) partitions.add(g.partition);
-    for (const root of roots) partitions.add(this.projectPartition(root));
-    for (const id of sessionIds) partitions.add(`persist:browser-s-${id}`);
-    let cleared = 0;
-    for (const p of partitions) {
-      const storagePath = this.sessionFor(p).getStoragePath();
-      if (storagePath && !existsSync(storagePath)) continue; // 无落盘数据可清
-      await this.clearPartitionData(p, keepCookies);
-      cleared += 1;
-    }
-    log.info('web.data', 'clearAllData done', { partitions: cleared, keepCookies });
+    await clearAllPartitionsData({
+      groups: this.groups.values(),
+      roots,
+      sessionIds,
+      keepCookies,
+      getSession: (partition) => this.sessionFor(partition),
+    });
   }
 
   // ---------- 会话清单对账（§4：删除/归档/root 变更即整组销毁） ----------
@@ -2316,7 +1799,7 @@ export class WebBrowserService {
     if (DEBUGGER_BOUND.has(dbg)) return;
     DEBUGGER_BOUND.add(dbg);
     dbg.on('message', (_e, method, params, sessionId) =>
-      this.onDebuggerMessage(g, tab, method, params as Record<string, unknown>, sessionId));
+      this.bridge.onDebuggerMessage(g, tab, method, params as Record<string, unknown>, sessionId));
     dbg.on('detach', () => {
       // 四标志 + mainFrameId 同清：只清 captureReady 会让 frameReady 残留为真。
       tab.dbg = null;
@@ -2330,1907 +1813,67 @@ export class WebBrowserService {
     });
   }
 
-  private onDebuggerMessage(g: WebGroup, tab: WebTab, method: string, params: Record<string, unknown>, sessionId?: string): void {
-    // agent CDP 桥扇出先行：桥的页面会话订阅按 webContentsId 路由，事件透传
-    // （agent 通道的闸口在 BrowserService policy 层，与下方调试抽屉采集互不干扰）。
-    //
-    // **收窄口径（子 target 采集引入）**：只透传「页面会话」的非 Target.* 事件。
-    // 理由：桥的 attachTarget 会把收到的每个方法原样 send 给 playwright 会话
-    // （builtinCdpBridge.attachTarget），而桥自己的目标集是**自建自播**的
-    // （Target.setAutoAttach 应答后重放自造 attachedToTarget）。于是：
-    //   · 抽屉为采子 target 打开的 auto-attach 会送来真 Target.attachedToTarget
-    //     —— 透传下去会让 playwright 收到它没申请过的会话（且带的是 Electron 侧 sessionId）；
-    //   · 子 target 的 Network 事件透传后会被标成「页面会话」的事件 —— 归属错乱。
-    // 这两类事件在本改动之前根本不存在，收窄即「桥的输入与改动前完全一致」。
-    const wcId = tab.view?.webContents.id;
-    if (wcId !== undefined && !sessionId && !method.startsWith('Target.')) {
-      const subs = this.agentCdpSubs.get(wcId);
-      if (subs) for (const cb of subs) cb(method, params);
-    }
-    // JS 弹窗：不是 DOM，点不到 —— 只能记「发生过」（丢了它流程会凭空跳转）。
-    if (method === 'Page.javascriptDialogOpening') {
-      const d = params as { type?: string; message?: string };
-      noteRecordSignal(tab, 'dialog', String(d.type || 'dialog') + (d.message ? ' "' + String(d.message).slice(0, 60) + '"' : ''));
-      return;
-    }
-    if (method === 'Runtime.executionContextCreated') {
-      const ctx = params.context as { id: number; name?: string; auxData?: { frameId?: string } };
-      if (ctx.name === 'cyber-annotate' && ctx.auxData?.frameId) {
-        tab.layerContexts.set(ctx.auxData.frameId, ctx.id);
-        if (tab.mainFrameId && ctx.auxData.frameId === tab.mainFrameId) tab.isoContextId = ctx.id;
-      }
-      return;
-    }
-    if (method === 'Runtime.executionContextsCleared') {
-      tab.isoContextId = null;
-      tab.layerContexts.clear();
-      return;
-    }
-    if (method === 'Page.frameNavigated') {
-      const frame = (params as { frame?: { id?: string; parentId?: string } }).frame;
-      if (frame) tab.layerContexts.delete(frame.id ?? '');
-      if (frame && !frame.parentId) {
-        const prevMainFrameId = tab.mainFrameId;
-        tab.mainFrameId = frame.id ?? tab.mainFrameId;
-        tab.isoContextId = null; // 等 executionContextCreated 重建
-        // 主 frame id 变化（跨进程换 renderer）= 桥 targetId 变了：立刻触发目标集
-        // 重 diff（旧 target detached/新 target attached，等价真实 Chrome 的跨进程
-        // target swap），不等下一次 pushState 消除时序窗。
-        if (tab.mainFrameId !== prevMainFrameId) this.agentTargetsNotify?.();
-      }
-      return;
-    }
-    if (method === 'Runtime.bindingCalled') {
-      const p = params as { name?: string; payload?: string; executionContextId?: number };
-      if (p.name === '__cyberAnnotateSend' && typeof p.payload === 'string') {
-        void this.onLayerMessage(g, tab, p.payload, p.executionContextId);
-      } else if (p.name === '__cyberNotifySend' && typeof p.payload === 'string') {
-        this.onNotifyMessage(g, tab, p.payload);
-      }
-      return;
-    }
-    // 子 target（OOPIF / Worker）：页面会话上开 auto-attach 后它们作为独立 target 挂进来，
-    // 内部子资源不再进页面的 Network 流（真机探针实测：iframe 内 2 条、worker 内 1 条静默丢失）。
-    if (method === 'Target.attachedToTarget') { void onAttachedToTarget(tab, params); return; }
-    if (method === 'Target.detachedFromTarget') {
-      const sid = (params as { sessionId?: string }).sessionId ?? '';
-      tab.netSessions.delete(sid);
-      tab.netDisabledSessions.delete(sid);
-      return;
-    }
-    // 子 target 的事件带 sessionId：其 requestId 只在各自 session 内唯一，跨 session 必须加前缀
-    // （页面上两个 target 的 requestId 都是 "1234.5" 这种短号，混用会撞条目）。
-    if (sessionId && method.startsWith('Network.')) {
-      params = { ...params, requestId: netEntryId(sessionId, String((params as { requestId?: unknown }).requestId ?? '')) };
-    }
-    // 调试抽屉 Network 捕获（条目只进内存缓冲，不落日志），不按 ownership 区分。
-    // 事件处理与批量取体在 netCapture 叶子模块（S4 搬出，§4.4 的 arch budget 减法）；
-    // 这里只做分发与推送适配（push = debugPush 的 network 分支，带条目副本）。
-    if (method.startsWith('Network.')) {
-      const push = this.netPush(g, tab);
-      // ExtraInfo：Cookie / Sec-Fetch-* / Accept-* / Host / Connection / Set-Cookie 只在这里下发
-      // （requestWillBeSent 只带 UA 等少数头）——不订阅就永远看不到这些头。
-      if (method === 'Network.requestWillBeSentExtraInfo') { onNetExtraInfo(tab, params, 'req', push); return; }
-      if (method === 'Network.responseReceivedExtraInfo') { onNetExtraInfo(tab, params, 'res', push); return; }
-      if (method === 'Network.requestWillBeSent') { onNetRequest(tab, params, push); return; }
-      if (method === 'Network.responseReceived') { onNetResponse(tab, params, push); return; }
-      if (method === 'Network.loadingFinished') { void onNetFinished(tab, params, push); return; }
-      if (method === 'Network.loadingFailed') { onNetFailed(tab, params, push); return; }
-      // WebSocket：不会走普通 request/response 生命周期，单独建条目并摘要握手与帧。
-      if (method === 'Network.webSocketCreated') { onNetWebSocketCreated(tab, params, push); return; }
-      if (method === 'Network.webSocketWillSendHandshakeRequest') { onNetWebSocketHandshakeRequest(tab, params, push); return; }
-      if (method === 'Network.webSocketHandshakeResponseReceived') { onNetWebSocketHandshakeResponse(tab, params, push); return; }
-      if (method === 'Network.webSocketFrameSent') { onNetWebSocketFrame(tab, params, 'sent', push); return; }
-      if (method === 'Network.webSocketFrameReceived') { onNetWebSocketFrame(tab, params, 'received', push); return; }
-      if (method === 'Network.webSocketFrameError') { onNetWebSocketFrameError(tab, params, push); return; }
-      if (method === 'Network.webSocketClosed') { onNetWebSocketClosed(tab, params, push); return; }
-      // SSE：普通请求条目之外，把流式 event 摘要追加到 body。
-      if (method === 'Network.eventSourceMessageReceived') { onNetEventSourceMessage(tab, params, push); return; }
-    }
-  }
-
-  // ---------- agent CDP 桥后端（V2「agent 操作内置浏览器」，browserUseMode='builtin'） ----------
-  //
-  // 安全红线（prompt-injection 威胁评估落点）：本组方法是 agent 触达「持有用户
-  // 企业登录态」页面的唯一通道 —— 只提供协议转发/事件订阅/截图原语，自身不做
-  // 内容脱敏；工具返回值的脱敏纪律在 BrowserService/snapshot.ts（password value
-  // 剥离、AX 属性白名单、上下文预算截断）。本组任何方法的返回值/事件都不得携带
-  // cookie、localStorage、密码字段内容（passwordStore 的凭据永不进 CDP 面）。
-
-  /** 桥注册/摘除目标集变化回调（BuiltinBrowserHost ensure/stop 时调用）。 */
-  setAgentTargetsListener(fn: (() => void) | null): void {
-    this.agentTargetsNotify = fn;
-  }
-
-  /** agent 视图就绪判定：活动 tab 的 view bounds 非零（dock 展开 / popup 弹出均算；
-   *  overlay 打开时渲染层上报 null → bounds OFF → false）。view 0×0 时截图拦截层
-   *  报「视图不可见」、导航提交也会被后台节流拖慢 —— builtin 会话页解析前先等
-   *  本判定通过，顺带请求展开面板让用户能看到 agent 在操作什么。 */
-  agentViewReady(sessionId: string): boolean {
-    const g = this.groups.get(sessionId);
-    const tab = g && (g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0]);
-    const b = tab?.view?.getBounds();
-    return !!b && b.width > 0 && b.height > 0;
-  }
-
-  /** 订阅「活动 tab view bounds 由零变非零」（视图变可见）：一次性，兑现即摘；
-   *  返回退订函数（等待超时/会话回收路径必须退订防泄；组销毁统一丢弃）。 */
-  onAgentViewReady(sessionId: string, cb: () => void): () => void {
-    let set = this.agentViewReadySubs.get(sessionId);
-    if (!set) {
-      set = new Set();
-      this.agentViewReadySubs.set(sessionId, set);
-    }
-    set.add(cb);
-    return () => {
-      set.delete(cb);
-      if (!set.size) this.agentViewReadySubs.delete(sessionId);
-    };
-  }
-
-  /** bounds 零→非零挂点（setBounds/mountTab/fitPopup）统一走这里：确有等待方
-   *  且视图真就绪才兑现（防 tab.view 缺位时的假唤醒）。 */
-  private maybeEmitAgentViewReady(g: WebGroup): void {
-    const set = this.agentViewReadySubs.get(g.sessionId);
-    if (!set?.size || !this.agentViewReady(g.sessionId)) return;
-    this.agentViewReadySubs.delete(g.sessionId);
-    for (const cb of set) cb();
-  }
-
-  /** 当前暴露给 agent 的 CDP 目标集：该会话全部 agent tabs + 当前用户活动 tab
-   *  （view 存活 + mainFrameId 就绪才暴露）。agent tab 不入用户活动 tab 展示
-   *  焦点，但用户点击 rail 后它就是活动 tab（active=true）。
-   *  每条带 `epoch`（= 所属 `WebGroup.epoch`）：`(epoch, tabId)` 是跨 Page 重建
-   *  稳定的身份键（pageId 映射用；targetId 会随跨进程导航换 frame id）。 */
-  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean }> {
-    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean }> = [];
-    for (const g of this.groups.values()) {
-      for (const tab of g.tabs) {
-        if (tab.owner !== 'agent' && tab.id !== g.activeTabId) continue;
-        const wc = tab.view?.webContents;
-        // 暴露判据单一真源 = isTargetExposed（frameReady && mainFrameId，I13）。
-        if (!wc || wc.isDestroyed() || !isTargetExposed(this.captureFlags(tab))) continue;
-        out.push({
-          targetId: tab.mainFrameId!, // isTargetExposed 已保证非空
-          sessionId: g.sessionId,
-          webContentsId: wc.id,
-          url: tab.url,
-          title: tab.title,
-          tabId: tab.id,
-          epoch: g.epoch,
-          owner: tab.owner,
-          active: tab.id === g.activeTabId,
-        });
-      }
-    }
-    return out;
-  }
-
-  /** BrowserService 多页桶视角：仅该会话目标（agent tabs + 用户活动 tab）。 */
-  agentListTabs(sessionId: string): ReturnType<WebBrowserService['agentListTargets']> {
-    return this.agentListTargets().filter((t) => t.sessionId === sessionId);
-  }
-  /** agent 目标 tab 就位：无组 → 按 root 建组（空白 tab）；活动 tab 冻结 → 惰性
-   *  重建；崩溃 → 原地重建。空白 tab（从未导航 → 无 renderer 进程/主 frame）必须
-   *  先导航 about:blank —— 无 renderer 时 debugger 页面级命令挂死不回包（实测
-   *  Page.enable 永久 pending），buildView 悬死的 ensureDebugger 初始化也要
-   *  detach 后重跑（批注绑定/脚本注入只在 init 序列里装）。返回 null = 建不了。 */
-  async agentEnsureActiveTab(sessionId: string, root: string): Promise<{ targetId: string; webContentsId: number; tabId: string } | null> {
-    let g = this.groups.get(sessionId);
-    if (!g) g = this.createGroup(sessionId, '', root);
-    let tab = this.activeTab(g);
-    if (tab.frozen) {
-      this.activateTab(sessionId, tab.id); // 内含惰性重建 + 挂载
-      tab = this.activeTab(g);
-    }
-    if (tab.dead) this.recreateTab(g, tab);
-    if (!tab.url && tab.view) {
-      try {
-        await tab.view.webContents.loadURL('about:blank');
-      } catch {
-        /* 已销毁/竞态：后续命令会得到可诊断错误 */
-      }
-      try {
-        tab.dbg?.detach(); // 'detach' 事件回调清 tab.dbg → 下方 ensureDebugger 全新重跑
-      } catch {
-        /* 已断开 */
-      }
-      tab.debuggerDeferred = false;
-      await this.ensureDebugger(g, tab).catch(() => undefined);
-    }
-    const wc = tab.view?.webContents;
-    if (!wc || wc.isDestroyed()) return null;
-    // 桥 targetId = 真实主 frame CDP id（playwright 的 targetId==frameId 硬性要求，
-    // 见 agentListTargets 注释）。mainFrameId 缺失 = debugger 尚未初始化（空白 tab
-    // 延后/初始化在途），补上并短轮询等在途初始化落盘；仍拿不到说明 tab 真的坏了。
-    if (!isTargetExposed(this.captureFlags(tab))) {
-      await this.ensureDebugger(g, tab).catch(() => undefined);
-      const deadline = Date.now() + 2_000;
-      while (!isTargetExposed(this.captureFlags(tab)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
-    }
-    if (!isTargetExposed(this.captureFlags(tab))) {
-      log.warn('web.view', 'agentEnsureActiveTab: main frame id unavailable', { sessionId, tabId: tab.id });
-      return null;
-    }
-    return { targetId: tab.mainFrameId!, webContentsId: wc.id, tabId: tab.id };
-  }
-
-  /** 桥命令转发：目标 tab 的共享 debugger 通道（与批注/调试捕获同一条 tab.dbg）。 */
-  async agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> {
-    const hit = this.findTabByWc(webContentsId);
-    if (!hit) throw new Error('目标标签页不存在或已切换（活动 tab 已变更）');
-    const dbg = await this.ensureDebugger(hit.g, hit.tab);
-    // 录制期人机区分唯一可靠点：页面侧 isTrusted 恒 true（探针实测），只能在主进程
-    // 按**单条 CDP 命令**置窗（不可用 ActingLedger 的工具级窗口，会把用户手动步骤一并吞掉）。
-    this.markAgentInput(hit.tab, method);
-    return dbg.sendCommand(method, params);
-  }
-
-  /** 桥事件订阅：按 webContentsId 挂到该 tab 的 debugger 事件扇出；返回摘订阅函数。 */
-  agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void {
-    let set = this.agentCdpSubs.get(webContentsId);
-    if (!set) {
-      set = new Set();
-      this.agentCdpSubs.set(webContentsId, set);
-    }
-    set.add(cb);
-    return () => {
-      set.delete(cb);
-      if (!set.size) this.agentCdpSubs.delete(webContentsId);
-    };
-  }
-
-  /** 桥截图原语：整视口 JPEG（base64）。CDP Page.captureScreenshot 在 WCV 上挂起
-   *  不回包（探针 p12 实测），故桥层统一拦截改走本方法；视图隐藏（bounds 归零 =
-   *  后台会话/overlay 打开）时抛错快速失败 —— 0×0 视口截不出有效帧。 */
-  async agentCaptureJpeg(webContentsId: number, quality: number): Promise<string> {
-    const hit = this.findTabByWc(webContentsId);
-    const view = hit?.tab.view;
-    if (!hit || !view) throw new Error('目标标签页不存在或已销毁');
-    const b = view.getBounds();
-    if (b.width <= 0 || b.height <= 0)
-      throw new Error(
-        '内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可改用 snapshot/extract_content 等文本工具',
-      );
-    const img = await view.webContents.capturePage();
-    if (img.isEmpty()) throw new Error('截图为空');
-    // capturePage 输出设备像素（2x 屏 = 2x 图），重采样回 CSS 尺寸对齐 CDP 语义（同 cropElement）
-    const size = img.getSize();
-    const dsf = size.width / b.width;
-    const out = dsf > 1.01 ? img.resize({ width: b.width, height: Math.round(size.height / dsf), quality: 'good' }) : img;
-    return out.toJPEG(Math.max(0, Math.min(100, Math.round(quality)))).toString('base64');
-  }
-
-  /** 新建后台 agent tab：WCV 对象存活但不挂载（不抢用户焦点）。先 about:blank
-   *  激活 renderer 并挂 debugger；可选 URL 由 BrowserService 用 Playwright goto。 */
-  async agentNewTab(sessionId: string, root: string): Promise<{ targetId: string; tabId: string } | null> {
-    let g = this.groups.get(sessionId);
-    if (!g) g = this.createGroup(sessionId, '', root);
-    const tab = this.createAgentTab(g);
-    if (!tab) return null;
-    try {
-      const view = tab.view;
-      if (view) await view.webContents.loadURL('about:blank');
-      tab.debuggerDeferred = false;
-      await this.ensureDebugger(g, tab);
-    } catch (err) {
-      log.warn('web.view', 'agentNewTab: background tab renderer/debugger init failed', { sessionId, tabId: tab.id }, err);
-    }
-    const wc = tab.view?.webContents;
-    if (!wc || wc.isDestroyed() || !isTargetExposed(this.captureFlags(tab))) {
-      log.warn('web.view', 'agentNewTab: main frame id unavailable', { sessionId, tabId: tab.id });
-      return null;
-    }
-    this.pushState(g);
-    return { targetId: tab.mainFrameId!, tabId: tab.id };
-  }
-
-  /** 创建 agent tab（不激活、不挂载、不入用户焦点；rail 可见）。 */
-  private createAgentTab(g: WebGroup): WebTab | null {
-    if (g.tabs.length >= this.tabLimit()) {
-      log.warn('web.tab', 'tab limit reached (agent tab)', { sessionId: g.sessionId, limit: this.cfg().tabLimit });
-      return null;
-    }
-    const tab: WebTab = {
-      id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, keepAlive: false, zeroMounted: false,
-      status: 'ready', url: '', title: '', ownership: 'external',
-      annotating: false, recording: false, recordPaused: false,
-      recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0, recordSignals: [],
-      recordCropDirs: new Set(),
-      agentInputUntil: 0,
-      consoleErrors: [], netErrors: [],
-      consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(), netExtra: new Map(), netSessions: new Map(), netDisabledSessions: new Set(), netFinished: new Set(), netHop: new Map(), netBodyBytes: 0, netNavPending: false, blankNavIndexes: [],
-      debugWatch: false, debugPreserve: false,
-      debugPending: { console: [], network: [] }, debugFlushTimer: null,
-      captureReady: false, frameReady: false, layerReady: false, initPromise: null, captureEpoch: 0, captureWarmup: null, navSeq: 0,
-      domPickPending: null, domPickTimer: null,
-      dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
-      dbg: null, debuggerDeferred: true, mainFrameId: null, isoContextId: null,
-      layerContexts: new Map(),
-    };
-    g.tabs.push(tab);
-    tab.view = this.buildView(g, tab, false);
-    log.info('web.tab', 'agent tab created', { sessionId: g.sessionId, tabId: tab.id });
-    this.pushState(g);
-    return tab;
-  }
-
-  /** 关闭 agent tab（用户 tab 恒拒）。 */
-  async agentCloseTab(sessionId: string, tabId: string): Promise<boolean> {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab || tab.owner !== 'agent') return false;
-    this.tabClose(sessionId, tabId);
-    return true;
-  }
-
-  /** 会话回收/回合结束：关闭该会话全部 agent tab（用户 tab 永不触碰）。 */
-  closeAgentTabs(sessionId: string): void {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const agentTabs = g.tabs.filter((t) => t.owner === 'agent');
-    let closed = 0;
-    for (const tab of agentTabs) {
-      if (!g.tabs.includes(tab)) continue;
-      this.tabClose(sessionId, tab.id);
-      closed++;
-    }
-    if (closed > 0) log.info('web.tab', 'agent tabs closed for session', { sessionId, closed });
-  }
-
-  /** 后台 tab 保活降级：未挂载的 WCV 挂到零 bounds 视口区（不改变可视活动 tab）。 */
-  agentMountZeroBounds(sessionId: string, tabId: string): void {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    const view = tab?.view;
-    if (!g || !tab || !view || tab.id === g.activeTabId || tab.zeroMounted) return;
-    try {
-      if (this.win && !this.win.isDestroyed() && !view.webContents.isDestroyed()) {
-        this.win.contentView.addChildView(view);
-        view.setBounds(OFF);
-        view.webContents.setBackgroundThrottling(false);
-        tab.zeroMounted = true;
-      }
-    } catch (err) {
-      log.warn('web.view', 'agentMountZeroBounds failed', { sessionId, tabId }, err);
-    }
-  }
-
-  /** 后台 agent tab 的虚拟布局视口：WCV 保持 0×0 不可见，但页面按正常桌面尺寸
-   *  布局（否则 innerWidth=0，响应式/懒加载/元素点击都失真）。须已有已提交文档
-   *  （P13：首载前 enableDeviceEmulation 会崩主进程），调用点保证 agent tab 已
-   *  load about:blank。 */
-  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    const wc = tab?.view?.webContents;
-    if (!g || !tab || tab.owner !== 'agent' || !wc || wc.isDestroyed()) return;
-    if (!wc.getURL()) return;
-    try {
-      wc.enableDeviceEmulation({
-        screenPosition: 'desktop',
-        screenSize: { width, height },
-        viewSize: { width, height },
-        deviceScaleFactor: 1,
-        viewPosition: { x: 0, y: 0 },
-        scale: 1,
-      });
-    } catch (err) {
-      log.warn('web.view', 'agent background viewport failed', { sessionId, tabId }, err);
-    }
-  }
-
-  /** agent 数据工具只读出口：指定 tab 的采集缓冲快照（原样返回，脱敏在 BrowserService）。
-   *  **network 条目剔除 `body`**：正文走 `agentNetworkBodies` 按需取（见 `agentNetworkEntries`）；
-   *  调试抽屉的 `debugSnapshot` 仍原样带 body（用户本机查看）。 */
-  async agentDebugSnapshot(sessionId: string, tabId: string): Promise<{
-    url: string;
-    title: string;
-    consoleErrors: string[];
-    netErrors: string[];
-    console: WebConsoleEntry[];
-    network: WebNetworkEntry[];
-  } | null> {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab) return null;
-    try {
-      if (tab.view && !tab.dead) await this.ensureDebugger(g, tab);
-    } catch {
-      /* 返回已捕获缓冲 */
-    }
-    return {
-      url: tab.url,
-      title: tab.title,
-      consoleErrors: [...tab.consoleErrors],
-      netErrors: [...tab.netErrors],
-      console: [...tab.consoleLog],
-      network: agentNetworkEntries(tab.netLog),
-    };
-  }
-
-  /** includeBody 批量取体（§5.7 / I14-I16）：缓冲优先 → 失败分类 → 有界并发（4 / 单条 2s /
-   *  总预算 6s / 首超熔断）→ 末次存活复核。返回 Map 与 ids 一一对应：成功给正文，
-   *  失败给 `netBodyFetch.bodyFailureText` 的可行动文案（不折叠成一句 cdp-error）。
-   *
-   *  **单一入口**：旧的逐条 `agentNetworkBody` 已删除（它还会 ensureDebugger，与
-   *  「取体不 ensure」相反）；取体只走本方法。
-   *
-   * **不**调用 `ensureDebugger`：采集未就绪是确定性失败码（capture-not-ready），在工具调用里
-   * 再等一次冷启动只会把会话锁拖长（§5.7 步骤 5）。取体仍在会话锁内（R4）。
-   */
-  async agentNetworkBodies(
-    sessionId: string,
-    tabId: string,
-    ids: readonly string[],
-    opts?: NetBodyFetchOptions,
-  ): Promise<Map<string, NetBodyOutcome>> {
-    const tab = this.groups.get(sessionId)?.tabs.find((t) => t.id === tabId);
-    return collectNetworkBodies(tab, ids, opts);
-  }
-
-  /** localStorage 读取走 CDP DOMStorage 域（按当前页 origin）。values=false 时不返回 value。 */
-  async agentStorageSnapshot(sessionId: string, tabId: string, values: boolean, keys?: string[]): Promise<{
-    origin: string;
-    entries: Array<[key: string, value: string, chars: number]>;
-  } | null> {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab || tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
-    try {
-      const dbg = await this.ensureDebugger(g, tab);
-      await dbg.sendCommand('DOMStorage.enable');
-      const origin = new URL(tab.url).origin;
-      const res = await dbg.sendCommand('DOMStorage.getDOMStorageItems', {
-        storageId: { securityOrigin: origin, isLocalStorage: true },
-      }) as { entries?: Array<[string, string]> } | undefined;
-      const wanted = keys && keys.length > 0 ? new Set(keys) : undefined;
-      const entries = (res?.entries ?? [])
-        .filter(([key]) => !wanted || wanted.has(key))
-        .map(([key, value]) => [key, String(value).slice(0, 8192), String(value).length] as [string, string, number]);
-      log.info('web.debug', 'localStorage snapshot for agent tool', { sessionId, tabId, origin, count: entries.length, values, keys: keys?.length ?? 0 });
-      return {
-        origin,
-        entries: values ? entries : entries.map(([key, , chars]) => [key, '', chars] as [string, string, number]),
-      };
-    } catch (err) {
-      log.warn('web.debug', 'agent DOMStorage snapshot failed', { sessionId, tabId }, err);
-      return null;
-    }
-  }  /** 该 webContents 是否属于内置浏览器（mTLS/证书等 app 级事件过滤用）。 */
-  ownsWebContents(webContentsId: number): boolean {
-    for (const g of this.groups.values()) {
-      for (const tab of g.tabs) {
-        if (tab.view && !tab.view.webContents.isDestroyed() && tab.view.webContents.id === webContentsId) return true;
-      }
-    }
-    return false;
-  }
-
-  /** webContentsId → (group, tab) 反查（桥路由键 → 内部结构）。 */
-  private findTabByWc(webContentsId: number): { g: WebGroup; tab: WebTab } | null {
-    for (const g of this.groups.values()) {
-      for (const tab of g.tabs) {
-        const wc = tab.view?.webContents;
-        if (wc && !wc.isDestroyed() && wc.id === webContentsId) return { g, tab };
-      }
-    }
-    return null;
-  }
-
-  // ---------- 调试捕获（console/network 缓冲 + 增量推送 + localStorage + DOM 拾取） ----------
-
-  /** network 条目推送适配器（netCapture 叶子模块只认「推一条条目」的回调；
-   *  先复制再推，避免后续同步修改反写进待发缓冲 / 调试快照）。 */
-  private netPush(g: WebGroup, tab: WebTab): NetEntryPush {
-    return (entry) => this.debugPush(g, tab, 'network', { ...entry });
-  }
-
-  /** 增量推送：debugWatch 开时条目进待发缓冲，300ms 节流 flush 给主窗（network 同 id 合并）。 */
-  private debugPush(g: WebGroup, tab: WebTab, kind: 'console' | 'network', entry: WebConsoleEntry | WebNetworkEntry): void {
-    if (!tab.debugWatch) return;
-    if (kind === 'network') {
-      const buf = tab.debugPending.network;
-      const i = buf.findIndex((e) => e.id === (entry as WebNetworkEntry).id);
-      if (i >= 0) buf[i] = entry as WebNetworkEntry;
-      else buf.push(entry as WebNetworkEntry);
-    } else {
-      tab.debugPending.console.push(entry as WebConsoleEntry);
-    }
-    if (!tab.debugFlushTimer) {
-      tab.debugFlushTimer = setTimeout(() => {
-        tab.debugFlushTimer = null;
-        this.flushDebug(g, tab);
-      }, 300);
-    }
-  }
-
-  private flushDebug(g: WebGroup, tab: WebTab): void {
-    const pending = tab.debugPending;
-    if (!pending.console.length && !pending.network.length) return;
-    tab.debugPending = { console: [], network: [] };
-    if (this.groups.get(g.sessionId) !== g) return; // 组已销毁
-    this.send(IPC.webDebugEvent, { sessionId: g.sessionId, console: pending.console, network: pending.network });
-  }
-
-  /** F12 清空按钮：只清当前会话活动 tab 的 console/network 缓冲；其他 tab 不动。 */
-  debugClear(sessionId: string): void {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.activeTab(g);
-    tab.consoleLog = [];
-    clearNetBuffers(tab);
-    tab.debugPending = { console: [], network: [] };
-    if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
-    // 抽屉开着时主动推 reset，渲染层同步清空。
-    this.send(IPC.webDebugEvent, { sessionId, console: [], network: [], reset: true });
-  }
-
-  /** 弹出窗工具条：请求主窗渲染层开/关调试抽屉（经 webShortcut 镜像转发）。 */
-  debugDrawerToggle(sessionId: string): void {
-    this.send(IPC.webShortcut, { sessionId, key: 'debugdrawer' });
-  }
-
-  // ---------- 下载 ----------
-
-  /** will-download 接线：登记记录 → 钉死落盘路径 → 节流推进度 → 终态收口。 */
-  private trackDownload(item: Electron.DownloadItem, wc: Electron.WebContents | undefined): void {
-    const dlHit = wc ? this.findTabByWc(wc.id) : null;
-    if (dlHit) noteRecordSignal(dlHit.tab, 'download', String(item.getFilename() || 'download').slice(0, 60));
-    const g = this.ownerGroupOfWc(wc);
-    const sessionId = g?.sessionId ?? '';
-    const url = item.getURL();
-    const dir = join(app.getPath('downloads'), 'CyberSlots');
-    try { mkdirSync(dir, { recursive: true }); } catch { /* 目录不可写时让 Electron 走默认路径 */ }
-    const name = item.getFilename() || `download-${Date.now()}`;
-    const target = uniqueTargetPath(dir, name, existsSync);
-    item.setSavePath(target);
-    const rec = this.downloads.add({
-      sessionId,
-      filename: name,
-      host: safeHost(url),
-      url,
-      savePath: target,
-      totalBytes: item.getTotalBytes(),
-      wcId: wc && !wc.isDestroyed() ? wc.id : 0,
-      startedAt: Date.now(),
-    });
-    this.liveDownloads.set(rec.id, item);
-    // 进度：updated 触发极频 → 节流推送；状态流转（暂停 / 可续传能力变化）恒推。
-    item.on('updated', () => {
-      const cur = this.downloads.get(rec.id);
-      // 终态守卫：done 之后迟到的 updated 不得把终态改回在途（否则该行永远不可移除、
-      // downloadActive 永远 +1，且不可自愈）。
-      if (!cur || isTerminal(cur.state)) return;
-      const total = item.getTotalBytes();
-      // 状态取值以 Electron 为准（getState 给 progressing/interrupted），
-      // 暂停态由 isPaused 叠加 —— 不用布尔硬算，否则「暂停中被中断」会闪回 progressing。
-      const state: WebDownloadState = item.getState() === 'interrupted'
-        ? 'interrupted'
-        : item.isPaused() ? 'paused' : 'progressing';
-      const resumable = item.canResume();
-      const changed = state !== cur.state || resumable !== cur.resumable;
-      this.downloads.patch(rec.id, {
-        receivedBytes: item.getReceivedBytes(),
-        totalBytes: total > 0 ? total : cur.totalBytes,
-        state,
-        resumable,
-      });
-      const now = Date.now();
-      if (!changed && now - (this.dlTick.get(rec.id) ?? 0) < DOWNLOAD_PUSH_MS) return;
-      this.dlTick.set(rec.id, now);
-      const next = this.downloads.get(rec.id);
-      if (next) this.emitDownload(sessionId, next);
-      if (changed) this.syncDownloadCounts(sessionId);
-    });
-    item.once('done', (_e, state) => {
-      this.liveDownloads.delete(rec.id);
-      this.dlTick.delete(rec.id);
-      const terminal = state === 'completed' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'interrupted';
-      const done = this.downloads.finish(rec.id, terminal, Date.now());
-      log.info('web.download', 'download finished', { path: target, state });
-      if (!done) return;
-      this.emitDownload(sessionId, done);
-      this.syncDownloadCounts(sessionId);
-    });
-    this.emitDownload(sessionId, rec);
-    this.syncDownloadCounts(sessionId);
-    log.info('web.download', 'download started', { sessionId, host: rec.host, totalBytes: rec.totalBytes });
-  }
-
-  /** 下载发起方 → 所属组：先查组内 tab 的 view，再查原生客窗（都找不到 = 无归属）。 */
-  private ownerGroupOfWc(wc: Electron.WebContents | undefined): WebGroup | null {
-    if (!wc || wc.isDestroyed()) return null;
-    const id = wc.id;
-    for (const g of this.groups.values()) {
-      const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === id);
-      if (tab) return g;
-      for (const guest of g.popupGuests) {
-        if (!guest.isDestroyed() && guest.webContents.id === id) return g;
-      }
-    }
-    return null;
-  }
-
-  /** 下载明细推送（主窗 + 弹出窗同源，与 pushState 同一扇出口径）。 */
-  private emitDownload(sessionId: string, rec: DownloadRecord): void {
-    if (!sessionId) return;
-    this.emitDownloadEvent(sessionId, { sessionId, item: this.downloads.toView(rec) });
-  }
-
-  private emitDownloadRemoved(sessionId: string, ids: string[]): void {
-    if (!sessionId || ids.length === 0) return;
-    this.emitDownloadEvent(sessionId, { sessionId, removed: ids });
-  }
-
-  private emitDownloadEvent(sessionId: string, evt: WebDownloadEvent): void {
-    this.send(IPC.webDownloadEvent, evt);
-    const g = this.groups.get(sessionId);
-    if (g?.popup && !g.popup.isDestroyed()) g.popup.webContents.send(IPC.webDownloadEvent, evt);
-  }
-
-  /** 计数变化才 pushState：进度事件只走明细通道，避免逐帧全量广播。 */
-  private syncDownloadCounts(sessionId: string): void {
-    if (!sessionId) return;
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const c = this.downloads.counts(sessionId);
-    const sig = `${c.active}|${c.unread}|${c.failed}`;
-    if (this.dlCountsCache.get(sessionId) === sig) return;
-    this.dlCountsCache.set(sessionId, sig);
-    this.pushState(g);
-  }
-
-  /** 下载明细快照（新的在前）。 */
-  downloadSnapshot(sessionId: string): WebDownloadItem[] {
-    return this.downloads.list(sessionId).map((r) => this.downloads.toView(r));
-  }
-
-  /** 打开下载抽屉 = 已读（清零工具条徽标未读计数）。 */
-  downloadMarkRead(sessionId: string): void {
-    if (this.downloads.markRead(sessionId)) this.syncDownloadCounts(sessionId);
-  }
-
-  /** 清空该会话的终态下载记录（在途保留）；返回清空后的列表。 */
-  downloadClear(sessionId: string): WebDownloadItem[] {
-    this.emitDownloadRemoved(sessionId, this.downloads.clearTerminal(sessionId));
-    this.syncDownloadCounts(sessionId);
-    return this.downloadSnapshot(sessionId);
-  }
-
-  /**
-   * 单条下载动作（渲染层只给 id）。
-   * 返回是否生效 —— 渲染层据此给「文件已不存在 / 无法重试」等就地反馈，
-   * 不生效时一条记录也不动（避免「点了没反应还丢了行」）。
-   */
-  downloadCmd(sessionId: string, id: string, cmd: WebDownloadCmd): boolean {
-    const rec = this.downloads.get(id);
-    if (!rec || rec.sessionId !== sessionId) return false; // 跨会话越权操作直接拒
-    switch (cmd) {
-      case 'open': return this.openDownloaded(rec);
-      case 'reveal': return this.revealDownloaded(rec);
-      case 'pause': return this.pauseDownload(rec);
-      case 'resume': return this.resumeDownload(rec);
-      case 'cancel': {
-        const live = this.liveDownloads.get(id);
-        if (!live || isTerminal(rec.state)) return false;
-        live.cancel(); // 终态由 done 事件收口（'cancelled'）
-        return true;
-      }
-      case 'retry': return this.retryDownload(rec);
-      case 'remove': {
-        if (!this.downloads.remove(id)) return false;
-        this.emitDownloadRemoved(sessionId, [id]);
-        this.syncDownloadCounts(sessionId);
-        return true;
-      }
-      default: return false;
-    }
-  }
-
-  /** 「打开」：仅已完成的存活文件（路径由主进程查表，渲染层碰不到）。 */
-  private openDownloaded(rec: DownloadRecord): boolean {
-    if (rec.state !== 'completed' || !existsSync(rec.savePath)) return false;
-    void shell.openPath(rec.savePath);
-    return true;
-  }
-
-  /** 「在文件夹中显示」：中断/取消的记录也允许（文件可能已部分落盘）。 */
-  private revealDownloaded(rec: DownloadRecord): boolean {
-    if (!existsSync(rec.savePath)) return false;
-    shell.showItemInFolder(rec.savePath);
-    return true;
-  }
-
-  private pauseDownload(rec: DownloadRecord): boolean {
-    const live = this.liveDownloads.get(rec.id);
-    if (!live || isTerminal(rec.state) || live.isPaused() || !live.canResume()) return false;
-    live.pause();
-    this.applyLiveDownload(rec, 'paused');
-    return true;
-  }
-
-  private resumeDownload(rec: DownloadRecord): boolean {
-    const live = this.liveDownloads.get(rec.id);
-    if (!live || isTerminal(rec.state) || !live.isPaused()) return false;
-    live.resume();
-    this.applyLiveDownload(rec, 'progressing');
-    return true;
-  }
-
-  /** 暂停/继续立刻改状态并推送（updated 事件随后会再确认一次，幂等）。 */
-  private applyLiveDownload(rec: DownloadRecord, state: WebDownloadState): void {
-    const next = this.downloads.patch(rec.id, { state });
-    if (!next) return;
-    this.emitDownload(rec.sessionId, next);
-    this.syncDownloadCounts(rec.sessionId);
-  }
-
-  /**
-   * 断点重试：回到原页面重新发起（原 webContents 已销毁则退到该组活动 tab）。
-   * 发起成功即摘掉旧记录 —— 新的 will-download 会登记一条替换它（Chrome 心智：
-   * 重试 = 那行重来，不是多出一行）。
-   */
-  private retryDownload(rec: DownloadRecord): boolean {
-    if (!isTerminal(rec.state) || !rec.url) return false;
-    const g = this.groups.get(rec.sessionId);
-    const wc = this.retryWebContents(rec, g);
-    if (!wc) return false;
-    // 先发起、后摘行：downloadURL 同步抛错（如 blob: 文档已销毁）时记录原样保留，
-    // 不会出现「点了重试，行消失、新下载也没起来」的静默丢失。
-    try {
-      wc.downloadURL(rec.url);
-    } catch {
-      return false;
-    }
-    this.downloads.remove(rec.id);
-    this.emitDownloadRemoved(rec.sessionId, [rec.id]);
-    this.syncDownloadCounts(rec.sessionId);
-    return true;
-  }
-
-  private retryWebContents(rec: DownloadRecord, g: WebGroup | undefined): Electron.WebContents | null {
-    if (!g) return null;
-    const origin = rec.wcId
-      ? g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === rec.wcId)
-      : undefined;
-    const tab = origin ?? this.activeTab(g);
-    if (tab?.view && !tab.view.webContents.isDestroyed()) return tab.view.webContents;
-    for (const guest of g.popupGuests) if (!guest.isDestroyed()) return guest.webContents;
-    return null;
-  }
-
-  /** 弹出窗工具条「下载」：抽屉只住主窗「网页」面板，经 webShortcut 转发
-   *  （与调试数据同款分工；不抢焦点 —— 主窗该不该前置由用户决定）。 */
-  downloadDrawerToggle(sessionId: string): void {
-    this.send(IPC.webShortcut, { sessionId, key: 'downloaddrawer' });
-  }
-
-  /** 打开浏览器默认下载目录（Downloads/CyberSlots；路径不出主进程）。 */
-  downloadOpenFolder(): boolean {
-    const dir = join(app.getPath('downloads'), 'CyberSlots');
-    try { mkdirSync(dir, { recursive: true }); } catch { /* noop */ }
-    void shell.openPath(dir);
-    return true;
-  }
-
-  /** 弹出窗工具条「复核录制」：复核层住在主窗面板（弹出态页面不回嵌），经 webShortcut 转发。
-   *  主窗渲染层据此展开「网页」面板并弹出复核层（与 debugdrawer 同一布局口径）。 */
-  recordReviewOpen(sessionId: string): void {
-    this.send(IPC.webShortcut, { sessionId, key: 'record-review' });
-  }
-
-  /** 弹出窗工具条：请求主窗渲染层执行「一键反馈报错」。 */
-  errorReportSend(sessionId: string): void {
-    const g = this.groups.get(sessionId);
-    const tab = g ? this.activeTab(g) : undefined;
-    if (!tab || (tab.consoleErrors.length === 0 && tab.netErrors.length === 0)) return;
-    // 确认闸/发送结果都在主窗渲染层：先把主窗唤到前台，避免弹窗挡在 popup 后面像「没反应」。
-    this.focusMainWindow();
-    this.send(IPC.webShortcut, { sessionId, key: 'weberrorreport' });
-  }
-
-  /** 调试抽屉：活动 tab console/network 全量缓冲快照。先确保 debugger/Network 域已挂，
-   *  避免「面板打开但 Network.enable 从未生效」导致 network 一直为空。 */
-  async debugSnapshot(sessionId: string): Promise<WebDebugSnapshot> {
-    const g = this.groups.get(sessionId);
-    if (!g) return { console: [], network: [] };
-    const tab = this.activeTab(g);
-    try {
-      if (tab.view && !tab.dead) await this.ensureCapture(g, tab);
-    } catch {
-      /* debugger 不可用：返回已捕获缓冲（可能为空） */
-    }
-    return { console: [...tab.consoleLog], network: tab.netLog.map((e) => ({ ...e })) };
-  }
-
-  /** 调试增量推送开关（关时清待发，防重开抽屉补发旧账）。作用于活动 tab；
-   *  心愿记 group.debugWatchWanted，切 tab 时跟随迁移。 */
-  async debugWatch(sessionId: string, on: boolean, preserve?: boolean): Promise<void> {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    g.debugWatchWanted = on;
-    const tab = this.activeTab(g);
-    if (typeof preserve === 'boolean') tab.debugPreserve = preserve;
-    tab.debugWatch = on;
-    if (on) {
-      // 打开抽屉时兜底重挂/补发 Network.enable（初次创建 view 时可能尚在异步竞态中）。
-      try {
-        if (tab.view && !tab.dead) {
-          await this.ensureCapture(g, tab);
-          await tab.dbg?.sendCommand('Network.enable');
-        }
-      } catch { /* 采集保持 best-effort，失败不阻塞 UI */ }
-    }
-    if (!on) {
-      tab.debugPending = { console: [], network: [] };
-      if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
-    }
-  }
-
-  /** 活动 tab 当前页 localStorage 快照（value 截 8KB；非 http 页/异常返回 null）。 */
-  async localStorageEntries(sessionId: string): Promise<{ entries: [string, string][] } | null> {
-    const g = this.groups.get(sessionId);
-    if (!g) return null;
-    const tab = this.activeTab(g);
-    if (tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
-    try {
-      const raw = await tab.view.webContents.executeJavaScript('JSON.stringify(Object.entries(localStorage))', true);
-      if (typeof raw !== 'string') return null;
-      const parsed = JSON.parse(raw) as unknown;
-      if (!Array.isArray(parsed)) return null;
-      const entries = parsed.map((p) => [String(p[0]), String(p[1]).slice(0, 8192)] as [string, string]);
-      log.info('web.debug', 'localStorage snapshot', { sessionId, count: entries.length });
-      return { entries };
-    } catch { return null; }
-  }
-
-  /** DOM 拾取：确保注入层在 → isolated world 里 startDomPick()；挂起等回包，5 分钟超时。
-   *  外部站点收紧：拒绝（不对外站页面注入拾取探针）。 */
-  async domPick(sessionId: string): Promise<WebDomPickResult | null> {
-    const g = this.groups.get(sessionId);
-    if (!g) return null;
-    const tab = this.activeTab(g);
-    if (tab.dead || tab.ownership === 'external' || !this.buildState(g).annotateSupported) return null;
-    this.resolveDomPick(tab, null); // 上一次未完成的拾取先取消
-    try {
-      await this.ensureLayerWorld(g, tab);
-      const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
-      const theme = resolveMode(this.settings.get().themeMode);
-      const started = await this.evalInLayer(
-        g, tab,
-        `window.__cyberAnnotate && typeof window.__cyberAnnotate.startDomPick === 'function'`
-        + ` ? (window.__cyberAnnotate.startDomPick(${JSON.stringify({ lang, theme })}), true) : false`,
-      );
-      if (started !== true) return null;
-    } catch (err) {
-      log.warn('web.dompick', 'start failed', { sessionId }, err);
-      return null;
-    }
-    log.info('web.dompick', 'pick started', { sessionId });
-    return new Promise<WebDomPickResult | null>((resolve) => {
-      tab.domPickPending = { resolve };
-      tab.domPickTimer = setTimeout(() => {
-        log.warn('web.dompick', 'pick timeout', { sessionId });
-        this.resolveDomPick(tab, null);
-      }, 5 * 60 * 1000);
-    });
-  }
-
-  /** 兑现挂起中的 DOM 拾取（回包/取消/超时/切 tab/视图销毁共用）。 */
-  private resolveDomPick(tab: WebTab, r: WebDomPickResult | null): void {
-    if (tab.domPickTimer) { clearTimeout(tab.domPickTimer); tab.domPickTimer = null; }
-    const p = tab.domPickPending;
-    tab.domPickPending = null;
-    p?.resolve(r);
-  }
-
-  private async evalInLayer(g: WebGroup, tab: WebTab, expression: string): Promise<unknown> {
-    const dbg = await this.ensureDebugger(g, tab);
-    if (!tab.isoContextId) await new Promise((r) => setTimeout(r, 150)); // 老文档 context 可能未建好
-    const call = async (contextId?: number): Promise<unknown> => {
-      const res = await dbg.sendCommand('Runtime.evaluate', {
-        expression, contextId, returnByValue: true, awaitPromise: true,
-      }) as { result?: { value?: unknown }; exceptionDetails?: unknown };
-      if (res.exceptionDetails) throw new Error('layer eval failed');
-      return res.result?.value;
-    };
-    if (tab.isoContextId) return call(tab.isoContextId);
-    return call(undefined); // 主世界兜底（注入层缺席时功能降级可用）
-  }
-
-  /**
-   * 确保当前文档的批注隔离世界已建好（批注 / DOM 拾取共用链路）：
-   * 懒挂 debugger → 无隔离世界时 Page.createIsolatedWorld + 注入 ANNOTATION_LAYER_SRC
-   * + binding 按 id 补注册。
-   */
-  private async ensureLayerWorld(g: WebGroup, tab: WebTab): Promise<void> {
-    const dbg = await this.ensureDebugger(g, tab);
-    if (tab.isoContextId || !tab.mainFrameId) return;
-    const { executionContextId } = await dbg.sendCommand('Page.createIsolatedWorld', {
-      frameId: tab.mainFrameId, worldName: 'cyber-annotate', grantUniveralAccess: true,
-    }) as { executionContextId: number };
-    tab.isoContextId = executionContextId;
-    // 名字匹配的 addBinding 不保证补发给「之后手工创建」的世界（提交会无声
-    // 丢失，实测踩坑）——按 id 显式补注册；若名字注册其实已生效则报重复，忽略。
-    try {
-      await dbg.sendCommand('Runtime.addBinding', { name: '__cyberAnnotateSend', executionContextId });
-    } catch { /* binding 已存在 */ }
-    await dbg.sendCommand('Runtime.evaluate', { expression: ANNOTATION_LAYER_SRC, contextId: executionContextId });
-  }
-
-  /**
-   * 为**当前文档**补注入网页通知层（主世界）。
-   *
-   * 与批注层（`ensureLayerWorld` 建 isolated world）的关键差异：通知层必须在
-   * **主世界**才能 hook 页面的 `window.Notification`，故 `Runtime.evaluate` 不带
-   * contextId（主世界执行，见 evalInLayer 的兜底口径）。注入层自带幂等守卫
-   * （`window.__cyberNotifyInstalled`），重复注入无害。
-   *
-   * 失败静默：只等于「本页网页通知看不到」，不影响其它功能。
-   */
-  private async ensureNotifyInjected(g: WebGroup, tab: WebTab): Promise<void> {
-    if (tab.dead || !tab.view || tab.view.webContents.isDestroyed()) return;
-    // 只在 debugger 已就绪时补当前文档：未就绪说明预热闸门还没跑（首次导航前）或
-    // debugger 被 DevTools 抢占。此时**不**在此触发整段 ensureDebugger（Page/Runtime/
-    // DOM/Network enable + setAutoAttach 全串）—— 那会让每次 dom-ready 都付一次重挂
-    // 成本。后续文档由 ensureDebugger 里的 addScriptToEvaluateOnNewDocument 覆盖。
-    if (!tab.captureReady) return;
-    const dbg = await this.ensureDebugger(g, tab);
-    await dbg.sendCommand('Runtime.evaluate', { expression: WEB_NOTIFY_LAYER_SRC });
-  }
-
-  /** 批注模式开关（活动 tab）。失败（注入层缺席/页面不支持）= 状态不变。 */
-  async annotate(sessionId: string, active: boolean): Promise<void> {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.activeTab(g);
-    if (tab.dead || !this.buildState(g).annotateSupported) return;
-    if (active === tab.annotating) return;
-    // 与录制互斥（**对称**于 setRecord 起录时先关批注）：录制中点批注会让注入层把
-    // mode 切成 annotate 却不卸录制监听 —— 用户之后的每次批注点击都被录成步骤。
-    // 先停录（已录步骤保留，可继续交付）再激活批注。
-    if (active && tab.recording) await this.setRecord(sessionId, false);
-    try {
-      // addScriptToEvaluateOnNewDocument 只对新文档生效——若 debugger 是页面加载后
-      // 才挂的，当前文档没有注入层也没有隔离世界，需为当前文档显式建世界并注入，
-      // 否则 window.__cyberAnnotate 永远 undefined、开关静默无效（实测踩坑）。
-      await this.ensureLayerWorld(g, tab);
-      const ok = await this.evalInLayer(
-        g, tab,
-        `window.__cyberAnnotate ? window.__cyberAnnotate.setActive(${active}, ${JSON.stringify(this.annotateOpts(tab))}) : false`,
-      );
-      if (ok !== true) {
-        log.warn('web.annotate', 'layer activation rejected', { sessionId, active });
-        return;
-      }
-      tab.annotating = active;
-      this.pushState(g);
-    } catch (err) {
-      log.warn('web.annotate', 'activate failed', { sessionId, active }, err);
-    }
-  }
-
-  /* ------------------------------------------------------------ 操作录制 */
-
-  /**
-   * 录制开关（活动 tab）。三态：`pause` 缺省 = 起/停；显式布尔 = 暂停/继续。
-   *
-   * 与批注的**关键差异**：切 tab 时录制不取消（取消 = 丢数据），改为归属 tab 持有、
-   * 切走暂停捕获、切回续录（见 activateTab）。跨导航由 did-stop-loading 重挂续接。
-   */
-  async setRecord(sessionId: string, active: boolean, pause?: boolean): Promise<void> {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.activeTab(g);
-    if (tab.dead || !this.buildState(g).annotateSupported) return;
-    if (typeof pause === 'boolean') {
-      if (!tab.recording) return; // 未录制时暂停无意义
-      if (pause === tab.recordPaused) return;
-      await this.applyRecordState(g, tab, { paused: pause });
-      return;
-    }
-    if (active === tab.recording) return;
-    if (active) {
-      // 与批注互斥：录制的监听集与批注的拦截集不能共存于同一注入层实例
-      if (tab.annotating) await this.annotate(sessionId, false);
-      // 组内录制互斥：同组只允许一个 tab 在录。否则在 B 起录后切回 A，A 那条挂起
-      // 的录制会被 activateTab 重新挂上监听「静默复活」（页内条再现、清单换成 A 的），
-      // 用户以为早已停录；交付对象也会随活动 tab 漂移。清单按 tab 保留，切回仍可交付。
-      for (const other of g.tabs) {
-        if (other.id !== tab.id && other.recording) await this.applyRecordState(g, other, { recording: false });
-      }
-      // 起录 = 旧清单作废：它的未交付裁图登记一并回收（防永久孤儿）
-      this.sweepRecordCrops(tab);
-      resetRecordState(tab);
-      tab.recordStartedAt = Date.now();
-    }
-    await this.applyRecordState(g, tab, { recording: active });
-  }
-
-  /** 把录制态推给注入层（装配/卸下监听 + 回灌计数与计时）。
-   *
-   *  **时序契约**：页面侧在暂停/停录前会先 flush 在途 fill（`setRecordState` /
-   *  `disableRecord`），该收口步经 binding 在 evaluate 内同步发出、先于响应抵达 ——
-   *  权威标志的翻转必须放在 evaluate **之后**，否则收口步会被 `recordPaused` /
-   *  `!recording` 闸吞掉（用户最后一段输入整句丢失，不是丢 600ms 窗口）。
-   *  drain 窗为 CDP 事件/回执的极端乱序兜底（见 onRecordStep 闸口）。
-   */
-  private async applyRecordState(
-    g: WebGroup, tab: WebTab,
-    next: { recording?: boolean; paused?: boolean },
-  ): Promise<void> {
-    const targetRecording = typeof next.recording === 'boolean' ? next.recording : tab.recording;
-    const targetPaused = typeof next.paused === 'boolean' ? next.paused : tab.recordPaused;
-    // 停录前先冻结停录产物（页面还在）
-    if (next.recording === false && tab.recording) await this.captureRecordOutline(g, tab);
-    if (targetPaused || !targetRecording) tab.recordDrainUntil = Date.now() + REC_FLUSH_DRAIN_MS;
-    try {
-      await this.ensureLayerWorld(g, tab);
-      const state = {
-        count: tab.recordSteps.length,
-        elapsed: this.recordElapsedSec(tab),
-        paused: targetPaused,
-      };
-      const ok = await this.evalInLayer(
-        g, tab,
-        `window.__cyberAnnotate && window.__cyberAnnotate.setRecord(${targetRecording}, ${JSON.stringify({
-          lang: this.settings.get().language === 'en' ? 'en' : 'zh',
-          theme: resolveMode(this.settings.get().themeMode),
-        })}, ${JSON.stringify(state)})`,
-      );
-      if (ok !== true && targetRecording) {
-        log.warn('web.record', 'record activation rejected', { sessionId: g.sessionId });
-        tab.recording = false;
-        tab.recordPaused = false;
-        tab.recordPausedAt = 0;
-      } else {
-        this.commitRecordState(tab, targetRecording, targetPaused);
-      }
-    } catch (err) {
-      log.warn('web.record', 'activate failed', { sessionId: g.sessionId, on: targetRecording }, err);
-      // 停录失败同样收敛（否则清单已清而 recording 仍为真：页内条继续灌步骤、
-      // 渲染层清完又冒新步）；起录失败回滚为未录制（旧语义）。
-      if (next.recording === true) tab.recording = false;
-      else if (next.recording === false) this.commitRecordState(tab, false, false);
-    }
-    this.pushState(g);
-  }
-
-  /** 录制权威态提交（标志 + 暂停计时基准；起录时计时归零，暂停/继续不重置）。
-   *  页内条发起的暂停经 record-paused binding 也走这里，口径唯一。 */
-  private commitRecordState(tab: WebTab, recording: boolean, paused: boolean): void {
-    const now = Date.now();
-    if (recording && !tab.recording) {
-      tab.recordStartedAt = now;
-      tab.recordPausedMs = 0;
-      tab.recordPausedAt = 0;
-    }
-    const p = recording && paused;
-    if (p && tab.recordPausedAt === 0) tab.recordPausedAt = now;
-    else if (!p && tab.recordPausedAt !== 0) {
-      tab.recordPausedMs += now - tab.recordPausedAt;
-      tab.recordPausedAt = 0;
-    }
-    tab.recording = recording;
-    tab.recordPaused = p;
-  }
-
-  /** 页内条同口径计时（秒）：扣掉累计暂停与当前暂停段 —— 主进程若按墙钟算，
-   *  每次跨导航/切 tab 回灌都会把暂停时长灌回页内条（实测跳变）。 */
-  private recordElapsedSec(tab: WebTab): number {
-    if (!tab.recordStartedAt) return 0;
-    const now = Date.now();
-    const inPause = tab.recordPausedAt ? now - tab.recordPausedAt : 0;
-    return Math.max(0, Math.floor((now - tab.recordStartedAt - tab.recordPausedMs - inPause) / 1000));
-  }
-
-  /** 录制快照（渲染层切会话/面板重挂时恢复清单）。 */
-  recordSnapshot(sessionId: string): WebRecordingSnapshot {
-    const g = this.groups.get(sessionId);
-    const tab = g ? this.activeTab(g) : null;
-    return {
-      sessionId,
-      active: tab?.recording ?? false,
-      paused: tab?.recordPaused ?? false,
-      startedAt: tab?.recordStartedAt ?? 0,
-      steps: tab ? [...tab.recordSteps] : [],
-    };
-  }
-
-  /** 清空录制清单（丢弃 / 交付后）。停止录制并复位页内条。
-   *
-   *  **顺序关键**：先停录再清清单 —— 停录 evaluate 会触发页面侧收口在途 fill，
-   *  收口步在 evaluate 内抵达并入账；反序会让它落在已清空的清单里成为幽灵步骤。
-   *
-   *  `keepCrops` = 交付确认：附件已被消息/输入框引用，目录**脱离登记**永久保留
-   *  （回收会让用户回看时图裂）；否则整批裁图无人引用，立即回收。 */
-  async recordClear(sessionId: string, keepCrops = false): Promise<void> {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.activeTab(g);
-    if (tab.recording) await this.applyRecordState(g, tab, { recording: false });
-    resetRecordState(tab, keepCrops);
-    tab.recordStartedAt = 0;
-    if (keepCrops) tab.recordCropDirs.clear();
-    else this.sweepRecordCrops(tab);
-    this.pushState(g);
-  }
-
-  /** 摘除单步（主进程权威清单；渲染层镜像同调，防快照拉齐时复活/顺序错位）。
-   *  该步已生成的全分辨率裁图随步骤作废 —— 未交付登记的目录直接回收，不留孤儿。 */
-  recordRemoveStep(sessionId: string, stepId: string): void {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.activeTab(g);
-    const step = tab.recordSteps.find((s) => s.id === stepId);
-    if (!step) return;
-    tab.recordSteps = tab.recordSteps.filter((s) => s.id !== stepId);
-    if (step.attachmentPath) {
-      const dir = dirname(step.attachmentPath);
-      // 只回收**未交付登记**目录：已交付确认的裁图可能被消息引用，不可删
-      if (tab.recordCropDirs.delete(dir)) {
-        try { rmSync(dir, { recursive: true, force: true }); } catch { /* 占用/权限：交给 OS 清理 */ }
-      }
-    }
-    this.pushState(g);
-  }
-
-  /** 重排单步（delta = ±1，与渲染层上/下移同语义；越界不动）。交付顺序以主进程
-   *  清单为准（recordAttach 按它过滤返回），镜像必须同源，否则用户排序在交付时失效。 */
-  recordMoveStep(sessionId: string, stepId: string, delta: number): void {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.activeTab(g);
-    const i = tab.recordSteps.findIndex((s) => s.id === stepId);
-    const j = i + delta;
-    if (i < 0 || j < 0 || j >= tab.recordSteps.length) return;
-    const list = [...tab.recordSteps];
-    const a = list[i];
-    const b = list[j];
-    if (!a || !b) return;
-    list[i] = b;
-    list[j] = a;
-    tab.recordSteps = list;
-    this.pushState(g);
-  }
-
-  /**
-   * 录制中的 AI 注入打标时间窗。
-   *
-   * **为什么必须在此打标**：探针实测 CDP `Input.dispatchMouseEvent` / `insertText` /
-   * `sendInputEvent` 注入的事件 `isTrusted` **恒为 true** —— 页面侧拿不到任何
-   * 「谁点的」信号，人机区分只能在主进程做。`agentCdpSend` 是 browser use 桥的
-   * 唯一命令出口，但**粒度必须是单条 CDP 命令**而非整个工具调用：`ActingLedger`
-   * 的窗口覆盖一次 `snapshot`+点击序列的全过程，用它打标会把用户在该窗口内的
-   * 手动步骤一并吞掉。
-   */
-  private markAgentInput(tab: WebTab, method: string): void {
-    if (!tab.recording || tab.recordPaused) return;
-    // 只有会改页面状态的输入类命令才置窗；snapshot/eval/截图等只读命令绝不置窗
-    if (method === 'Input.dispatchMouseEvent' || method === 'Input.dispatchKeyEvent' || method === 'Input.insertText') {
-      tab.agentInputUntil = Date.now() + AGENT_INPUT_WINDOW_MS;
-    }
-  }
-
-  /** 单步入账：补全页面上下文 → 打 AI 注入标 → 缩略图 → 推渲染层。 */
-  private async onRecordStep(
-    g: WebGroup, tab: WebTab, raw: Record<string, unknown>, executionContextId?: number,
-  ): Promise<void> {
-    // 暂停/停录的**收口步**必须放行：页面侧先 flush 在途 fill 再翻转标志，该步先于
-    // evaluate 响应抵达（正常时序下此处标志尚未提交）；drain 窗兜住极端乱序 ——
-    // 窗口内页面侧监听已卸/已无输入，不可能再产出新的用户步骤。
-    const draining = Date.now() <= tab.recordDrainUntil;
-    if (!draining && (!tab.recording || tab.recordPaused)) return;
-    const action = raw.action as WebRecordingStep['action'];
-    if (!RECORD_ACTIONS.has(action)) return;
-    const step = buildRecordingStep(raw, {
-      id: `rec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      title: tab.title,
-      fallbackUrl: tab.url,
-      root: g.root,
-      ownership: tab.ownership,
-      byAgent: Date.now() < tab.agentInputUntil ? true : undefined,
-      createdAt: Date.now(),
-    });
-    let box = step.box;
-    // **先入账再补细节**：iframe 穿透要多次 CDP 往返（layerFrameLocation），若等它
-    // 回来才 push，期间到达的 pause / stop / clear 会把入账顺序打乱（丢弃后还冒幽灵
-    // 步）；对象按引用在后续原地补 framePath/box，推渲染层的事件仍在补完之后才发。
-    tab.recordSteps.push(step);
-    // iframe 深度穿透：binding 的 executionContextId → frameId → root→leaf 路径 + 坐标偏移
-    // （与批注 onLayerMessage 同口径，回放时才能在正确的 frame 内重定位）。
-    if (executionContextId !== undefined) {
-      const frameId = [...tab.layerContexts.entries()].find(([, ctx]) => ctx === executionContextId)?.[0];
-      if (frameId && frameId !== tab.mainFrameId) {
-        const loc = await this.layerFrameLocation(tab, frameId).catch(() => ({ path: [] as string[], offset: { x: 0, y: 0 } }));
-        if (loc.path.length) step.framePath = loc.path;
-        if (box) {
-          box = { ...box, x: box.x + loc.offset.x, y: box.y + loc.offset.y };
-          step.box = box.width > 0 && box.height > 0 ? box : undefined;
-        }
-      }
-    }
-    // 缩略图：小尺寸、**不落盘**（批注的 cropElement 每步 mkdtemp + 全分辨率 PNG 是
-    // 离散场景的量级，录制每步都截会放大 N 倍；全图仅在交付时按需生成）
-    if (step.box) step.thumbDataUrl = await this.recordThumb(tab, step.box).catch(() => undefined);
-    // 入账后又被丢弃/清空/单步删除（都可能发生在上面几个 await 期间）→ 不再推事件，
-    // 杜绝「丢弃后幽灵步」回到渲染层镜像。
-    const index = tab.recordSteps.indexOf(step);
-    if (index < 0) return;
-    const evt: WebRecordingEvent = {
-      sessionId: g.sessionId, tabId: tab.id, step, index, total: tab.recordSteps.length,
-    };
-    this.send(IPC.webRecordingEvent, evt);
-    this.pushState(g);
-  }
-
-  /** 停录时冻结骨架与明细（见 recordArtifacts）。 */
-  private async captureRecordOutline(g: WebGroup, tab: WebTab): Promise<void> {
-    applyRecordOutline(tab, await this.evalInLayer(g, tab, PAGE_OUTLINE_EXPR).catch(() => ''));
-    freezeRecordNet(tab);
-    // 证据也在此刻定格：交付前用户可能关复核层继续浏览，主帧导航会清空 net/console 缓冲
-    tab.recordEvidence = collectRecordEvidence(tab, tab.recordSteps);
-  }
-
-  /** 交付用：补齐全分辨率裁图（仅真要发送时）+ 取停录时冻结的证据。
-   *  `stepIds` 只决定补图范围；返回**全量**权威清单（否则无 box 步骤在交付时整类消失）。
-   *  裁图保持登记直到交付确认（`recordClear(keepCrops=true)`）。 */
-  async recordAttach(sessionId: string, stepIds: string[], includeNetwork = false): Promise<WebRecordingAttachResult> {
-    const g = this.groups.get(sessionId);
-    if (!g) return { steps: [] };
-    const tab = this.activeTab(g);
-    // 交付前先让页面侧收口在途聚合（fill 600ms / click 240ms 窗）：否则「刚输入完
-    // 就点交付」的最后一步不在清单里。收口步经 binding 在 evaluate 内同步入账，
-    // 因此本次读取到的清单已含该步（补图按调用方给的 id 集合，缺图不阻塞交付）。
-    await this.evalInLayer(
-      g, tab,
-      'window.__cyberAnnotate && window.__cyberAnnotate.flushPending ? window.__cyberAnnotate.flushPending() : false',
-    ).catch(() => undefined);
-    await ensureStepCrops(tab.recordSteps, new Set(stepIds), (s) => this.cropRecordingStep(tab, s.box!, s));
-    // **返回全量权威清单**（不是被请求的子集）：调用方用返回值直接生成交付文本，
-    // 只回子集会让无 box 的步骤（navigate / document 级 press）在交付时整类消失。
-    return { steps: [...tab.recordSteps], evidence: attachEvidence(tab, tab.recordSteps, includeNetwork) };
-  }
-
-  /** 步骤缩略图：最长边 ≤200px 的 data URL，不落盘（清单展示用）。 */
-  private async recordThumb(tab: WebTab, box: WebAnnotation['box']): Promise<string | undefined> {
-    const img = await this.captureElementCrop(tab, box, 16);
-    return img ? shrinkToDataUrl(img, 200) : undefined;
-  }
-
-  /** 注入层激活 opts（语言/主题/主按钮 + regionOnly 收紧标志），annotate/rearm/模式重发共用。 */
-  private annotateOpts(tab: WebTab): { lang: string; primary: WebBrowserSettings['annotateDefaultAction']; theme: string; regionOnly: boolean } {
-    return {
-      lang: this.settings.get().language === 'en' ? 'en' : 'zh',
-      primary: this.cfg().annotateDefaultAction,
-      theme: resolveMode(this.settings.get().themeMode),
-      regionOnly: tab.ownership === 'external', // 外部站点收紧：仅自由框选截图批注
-    };
-  }
-
-  /** 归属翻转时给常驻注入层重发模式标志（regionOnly 切换，不整页重载）。
-   *  仅对同文档（in-page 导航）生效：跨文档导航时隔离世界尚未建好，evaluate 落空，
-   *  由 did-stop-loading 的 rearmAnnotation 以新 opts 兜底。 */
-  private pushAnnotateMode(g: WebGroup, tab: WebTab): void {
-    void this.evalInLayer(
-      g, tab,
-      `window.__cyberAnnotate && window.__cyberAnnotate.setActive(true, ${JSON.stringify(this.annotateOpts(tab))})`,
-    ).catch(() => { /* 隔离世界未建好：rearmAnnotation 兜底 */ });
-  }
-
-  /** 导航/HMR 全量刷新后重挂（§5.4：注入层跨导航存活，但上下文重建需重激活） */
-  private async rearmAnnotation(g: WebGroup, tab: WebTab): Promise<void> {
-    const wasOn = tab.annotating;
-    tab.annotating = false;
-    if (!wasOn) return;
-    try {
-      const ok = await this.evalInLayer(
-        g, tab,
-        `window.__cyberAnnotate ? window.__cyberAnnotate.setActive(true, ${JSON.stringify(this.annotateOpts(tab))}) : false`,
-      );
-      tab.annotating = ok === true;
-    } catch { tab.annotating = false; }
-    this.pushState(g);
-  }
-
-  /**
-   * 框架源码定位路径归一化（注入层透传原始值）：统一斜杠、剥 dev 工具协议前缀
-   * （webpack-internal:///、webpack://<ns>、file:// 等），绝对路径位于工程根之
-   * 下（大小写不敏感）则转工程相对；尾部 :行(:列) 原样保留。
-   */
-  /** Page.getFrameTree → 平铺 frame 列表。 */
-  private async listLayerFrames(tab: WebTab): Promise<LayerFrameNode[]> {
-    const tree = await tab.dbg?.sendCommand('Page.getFrameTree') as
-      { frameTree?: { frame?: LayerFrameNode } } | undefined;
-    const out: LayerFrameNode[] = [];
-    const walk = (f?: LayerFrameNode): void => {
-      if (!f) return;
-      out.push(f);
-      for (const c of f.children ?? []) walk(c);
-    };
-    walk(tree?.frameTree?.frame);
-    return out;
-  }
-
-  /** 子 frame 在父文档中的 iframe 元素 selector + 内容盒。 */
-  private async layerFrameOwner(tab: WebTab, childFrameId: string): Promise<{ selector: string; box: { x: number; y: number; width: number; height: number } } | null> {
-    const dbg = tab.dbg;
-    if (!dbg) return null;
-    try {
-      const owner = await dbg.sendCommand('DOM.getFrameOwner', { frameId: childFrameId }) as { backendNodeId?: number };
-      if (!owner.backendNodeId) return null;
-      const resolved = await dbg.sendCommand('DOM.resolveNode', { backendNodeId: owner.backendNodeId }) as { object?: { objectId?: string } };
-      const objectId = resolved.object?.objectId;
-      if (!objectId) return null;
-      const sel = await dbg.sendCommand('Runtime.callFunctionOn', {
-        objectId,
-        returnByValue: true,
-        functionDeclaration: `function(){
-          const el = this;
-          const esc = (v) => (window.CSS && CSS.escape) ? CSS.escape(v) : v.replace(/[^a-zA-Z0-9_-]/g, (c) => '\\' + c);
-          if (el.id) return '#' + esc(el.id);
-          for (const attr of ['data-testid','data-cy','data-test']) {
-            const v = el.getAttribute && el.getAttribute(attr);
-            if (v) return '[' + attr + '="' + v.replace(/"/g, '\\"') + '"]';
-          }
-          const parts = [];
-          let cur = el;
-          for (let d = 0; cur && cur.nodeType === 1 && d < 6; d++) {
-            let part = cur.localName || cur.tagName.toLowerCase();
-            if (cur.id) { part += '#' + esc(cur.id); parts.unshift(part); break; }
-            const parent = cur.parentElement;
-            if (parent) {
-              const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
-              if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')';
-            }
-            parts.unshift(part);
-            cur = cur.parentElement;
-          }
-          return parts.join(' > ');
-        }`,
-      }) as { result?: { value?: unknown } };
-      const box = await dbg.sendCommand('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }) as
-        { model?: { content?: number[] } } | undefined;
-      const c = box?.model?.content;
-      if (!c || c.length < 8) return null;
-      return {
-        selector: typeof sel.result?.value === 'string' && sel.result.value ? sel.result.value : `iframe[data-frame="${childFrameId}"]`,
-        box: { x: c[0]!, y: c[1]!, width: c[2]! - c[0]!, height: c[7]! - c[1]! },
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  /** 目标 frame 的 root→leaf iframe selector 路径与累计偏移（CSS px，顶层视口坐标）。 */
-  private async layerFrameLocation(tab: WebTab, targetFrameId: string): Promise<{ path: string[]; offset: { x: number; y: number } }> {
-    const frames = await this.listLayerFrames(tab);
-    const byId = new Map(frames.map((f) => [f.id, f]));
-    const chain: LayerFrameNode[] = [];
-    let cur = byId.get(targetFrameId);
-    while (cur) {
-      chain.unshift(cur);
-      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
-    }
-    const path: string[] = [];
-    const offset = { x: 0, y: 0 };
-    for (let i = 1; i < chain.length; i++) {
-      const owner = await this.layerFrameOwner(tab, chain[i]!.id);
-      if (!owner) return { path, offset };
-      path.push(owner.selector);
-      offset.x += owner.box.x;
-      offset.y += owner.box.y;
-    }
-    return { path, offset };
-  }
-
-  /**
-   * 网页通知 binding 回包（主世界注入层 → 主进程）。payload 是**不可信页面数据**：
-   * 形状校验/截断走纯函数 `parseWebNotifyPayload`；日志只记长度摘要，**绝不落
-   * title/body 原文**（同批注层的隐私红线）。
-   *
-   * 只转发「保活 tab 或当前活动 tab」的通知：休眠（frozen）tab 不会产生通知，
-   * 但注入层可能在被冻结前的窗口里回包，过滤掉避免陈旧通知混入。
-   */
-  private onNotifyMessage(g: WebGroup, tab: WebTab, payload: string): void {
-    const parsed = parseWebNotifyPayload(payload);
-    if (!parsed) return;
-    if (parsed.type === 'badge') {
-      // 角标：仅留痕（应用级角标展示不在本次范围；注入层已 hook 住，避免它走
-      // native 路径）。**只记数量，不记任何页面内容**。
-      log.info('web.notify', 'badge', { sessionId: g.sessionId, tabId: tab.id, count: parsed.count });
-      return;
-    }
-    if (!tab.keepAlive && tab.id !== g.activeTabId) return;
-    // 设置闸：用户关掉「抓取网页通知」后不再推送（注入层仍 hook 住以免走 OS toast）。
-    if (!this.cfg().pageNotifications) return;
-    log.info('web.notify', 'notification', {
-      sessionId: g.sessionId, tabId: tab.id, titleLen: parsed.title.length, bodyLen: parsed.body.length,
-    });
-    this.send(IPC.webNotify, {
-      sessionId: g.sessionId,
-      tabId: tab.id,
-      title: parsed.title,
-      body: parsed.body,
-      tag: parsed.tag,
-      ts: parsed.ts,
-    });
-  }
-
-  private async onLayerMessage(g: WebGroup, tab: WebTab, payload: string, executionContextId?: number): Promise<void> {
-    let data: Record<string, unknown>;
-    try { data = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
-    log.info('web.annotate', 'layer message', { sessionId: g.sessionId, type: String(data.type ?? '?') });
-    if (data.type === 'exit') {
-      tab.annotating = false;
-      this.pushState(g);
-      return;
-    }
-    // DOM 拾取回包：componentSource 在此统一归一化，并补元素裁剪图；
-    // 取消/兜底都兑现挂起的 promise。
-    if (data.type === 'dom-pick') {
-      // 注入层字段平铺在消息顶层；info/payload 键是防御旧版负载的兜底
-      const info = (data.info ?? data.payload ?? data) as Record<string, unknown>;
-      const box = info.box && typeof info.box === 'object' ? info.box as WebAnnotation['box'] : undefined;
-      const result: WebDomPickResult = {
-        selector: String(info.selector ?? ''),
-        componentPath: typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
-        componentSource: typeof info.componentSource === 'string' && info.componentSource
-          ? normalizeSourcePath(info.componentSource, g.root) : undefined,
-        elementText: typeof info.elementText === 'string' && info.elementText ? info.elementText : undefined,
-        box: box && box.width > 0 && box.height > 0 ? box : undefined,
-        styleSummary: typeof info.styleSummary === 'string' && info.styleSummary ? info.styleSummary : undefined,
-        html: String(info.html ?? ''),
-        truncated: info.truncated === true,
-      };
-      if (result.box) {
-        try {
-          // DOM pick 要求精确元素截图（与 Orca design mode 同语义），0 padding。
-          const img = await this.captureElementCrop(tab, result.box, 0);
-          if (img) result.screenshotDataUrl = img.toDataURL();
-        } catch { /* 截图失败不阻塞拾取 */ }
-      }
-      this.resolveDomPick(tab, result);
-      return;
-    }
-    if (data.type === 'dom-pick-cancel') {
-      this.resolveDomPick(tab, null);
-      return;
-    }
-    if (data.type === 'record-step') {
-      await this.onRecordStep(g, tab, (data.step ?? {}) as Record<string, unknown>, executionContextId);
-      return;
-    }
-    if (data.type === 'record-paused') {
-      if (tab.recording) {
-        // 页内条发起的暂停/继续：同一提交口维护暂停计时基准（elapsed 口径唯一）
-        this.commitRecordState(tab, true, data.paused === true);
-        this.pushState(g);
-      }
-      return;
-    }
-    if (data.type === 'record-stop') {
-      // 完成 = 保留清单（交付由渲染层发起）；丢弃 = 主进程清空。骨架采集已收敛进
-      // applyRecordState（所有停录路径共用一处）。
-      if (data.discard === true) void this.recordClear(g.sessionId);
-      else void this.applyRecordState(g, tab, { recording: false });
-      return;
-    }
-    if (data.type !== 'submit') return;
-    const info = (data.info ?? {}) as Record<string, unknown>;
-    const action = data.action === 'collect' ? 'collect' : data.action === 'tochat' ? 'tochat' : 'send';
-    // iframe 深度穿透：binding 的 executionContextId → frameId → root→leaf 路径 + 坐标偏移。
-    let framePath: string[] | undefined;
-    let box = (info.box as WebAnnotation['box']) ?? { x: 0, y: 0, width: 0, height: 0 };
-    if (executionContextId !== undefined) {
-      const frameId = [...tab.layerContexts.entries()].find(([, ctx]) => ctx === executionContextId)?.[0];
-      if (frameId && frameId !== tab.mainFrameId) {
-        const loc = await this.layerFrameLocation(tab, frameId).catch(() => ({ path: [] as string[], offset: { x: 0, y: 0 } }));
-        if (loc.path.length) framePath = loc.path;
-        box = { ...box, x: box.x + loc.offset.x, y: box.y + loc.offset.y };
-      }
-    }
-    const shadowPath = Array.isArray(info.shadowPath)
-      ? (info.shadowPath as unknown[]).filter((x): x is string => typeof x === 'string')
-      : undefined;
-    // 「附带定位信息」勾选（缺省 true：旧版注入层无此字段时行为不变）；
-    // 不勾 = 只发指令+截图+页面上下文，selector/组件/样式等解析信息全部剥掉。
-    const withDom = data.includeDomInfo !== false;
-    const ann: WebAnnotation = {
-      id: `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      url: tab.url,
-      title: tab.title,
-      ownership: tab.ownership,
-      selector: withDom ? String(info.selector ?? '') : '',
-      framePath: withDom ? framePath : undefined,
-      shadowPath: withDom && shadowPath?.length ? shadowPath : undefined,
-      componentPath: withDom && typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
-      microApp: withDom && info.microApp && typeof info.microApp === 'object'
-        ? {
-            name: String((info.microApp as Record<string, unknown>).name ?? ''),
-            url: String((info.microApp as Record<string, unknown>).url ?? ''),
-          }
-        : undefined,
-      // 框架源码定位单独成字段（不再 join 进 componentPath），路径在此统一归一化
-      componentSource: withDom && typeof info.componentSource === 'string' && info.componentSource
-        ? normalizeSourcePath(info.componentSource, g.root) : undefined,
-      elementText: withDom && typeof info.elementText === 'string' ? info.elementText : undefined,
-      box,
-      styleSummary: withDom && typeof info.styleSummary === 'string' ? info.styleSummary : undefined,
-      viewport: (info.viewport as WebAnnotation['viewport']) ?? { width: 0, height: 0, dpr: 1 },
-      scroll: (info.scroll as WebAnnotation['scroll']) ?? { x: 0, y: 0 },
-      instruction: String(data.instruction ?? ''),
-      // 外部站点收紧：不附带 console 缓冲（注入层 regionOnly 下已隐藏该勾选，此处双保险）
-      consoleErrors: data.includeConsoleErrors === true && tab.ownership !== 'external' ? [...tab.consoleErrors] : undefined,
-      region: info.region === true ? true : undefined,
-      frameStale: typeof data.frameHash === 'string' && data.frameHash !== data.enableHash,
-      createdAt: Date.now(),
-    };
-    // 批注卡片里粘贴的图片：解码校验后落 userData/pasted，路径挂 ann.pastedPaths 随批注事件
-    // 下发（渲染层当消息附件发送）。整段 try/catch —— 单张非法只跳过该项，任何失败都不阻断
-    // 批注提交，也不影响下面的元素裁剪。
-    try {
-      const rawImages = Array.isArray(data.images) ? (data.images as unknown[]) : [];
-      const pastedPaths: string[] = [];
-      for (const item of rawImages.slice(0, 4)) {
-        const dataUrl = item && typeof item === 'object' && typeof (item as { dataUrl?: unknown }).dataUrl === 'string'
-          ? (item as { dataUrl: string }).dataUrl
-          : '';
-        // 只认注入层 FileReader 产出的四类图片 data URL；载荷体必须整体是合法 base64（不符即跳过）
-        const m = /^data:image[/](png|jpe?g|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl);
-        if (!m) continue;
-        const bytes = Buffer.from(m[2]!, 'base64');
-        if (!bytes.length || bytes.length > 6 * 1024 * 1024) continue;
-        // jpeg → jpg（与 saveTempAttachment 的白名单扩展名同口径）
-        const ext = m[1] === 'jpeg' ? 'jpg' : m[1]!;
-        pastedPaths.push(saveTempAttachment(bytes, ext));
-      }
-      if (pastedPaths.length) ann.pastedPaths = pastedPaths;
-    } catch { /* 粘贴图落盘失败不阻断批注 */ }
-    // 元素裁剪图（§5.4：box ±16px，region 框选批注用 0 = 用户框的就是精确区域；
-    // 附录 E/P4 实测 capturePage 输出恒乘 DSF → 重采样回 1x）
-    try {
-      const crop = await this.cropElement(tab, ann.box, ann.region === true ? 0 : 16);
-      if (crop) { ann.attachmentPath = crop.path; ann.thumbDataUrl = crop.dataUrl; }
-    } catch { /* 截图失败不阻塞批注 */ }
-    const evt: WebAnnotationEvent = { sessionId: g.sessionId, action, annotation: ann };
-    this.send(IPC.webAnnotation, evt);
-    if (action === 'collect' && tab.annotating) {
-      // 回拨序号徽章：清单计数由渲染层维护，这里只闪一个确认点
-      void this.evalInLayer(g, tab, `window.__cyberAnnotate && window.__cyberAnnotate.flashBadge(1, ${JSON.stringify(ann.box)})`).catch(() => undefined);
-    }
-    if (action === 'send') {
-      tab.annotating = false;
-      this.pushState(g);
-    }
-  }
-
-  /** 元素/区域裁剪：capturePage(clip) 并按 DSF 归一化到 1x。
-   *  DOM pick 只需要 data URL 预览，批注需要同时落盘附件，故拆成两段。 */
-  private async captureElementCrop(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<Electron.NativeImage | null> {
-    const view = tab.view;
-    if (!view) return null;
-    const b = view.getBounds();
-    if (b.width === 0 || b.height === 0) return null;
-    const clip = {
-      x: Math.max(0, Math.round(box.x - pad)),
-      y: Math.max(0, Math.round(box.y - pad)),
-      width: Math.min(b.width, Math.round(box.width + pad * 2)),
-      height: Math.min(b.height, Math.round(box.height + pad * 2)),
-    };
-    if (clip.width <= 0 || clip.height <= 0) return null;
-    const img = await view.webContents.capturePage(clip);
-    if (img.isEmpty()) return null;
-    const dsf = img.getSize().width / clip.width; // 实测缩放（displayScaleFactor）
-    return dsf > 1.01 ? img.resize({ width: clip.width, height: clip.height, quality: 'good' }) : img;
-  }
-
-  private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string } | null> {
-    const out = await this.captureElementCrop(tab, box, pad);
-    if (!out) return null;
-    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-ann-'));
-    const p = join(dir, `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
-    writeFileSync(p, out.toPNG());
-    return { path: p, dataUrl: out.toDataURL() };
-  }
-
-  /**
-   * 录制交付裁图：与 `cropElement` 同源，但落在**登记过的**临时目录里。
-   *
-   * 清理策略刻意保守——只有「从未确认交付」的录制裁图会被回收：
-   *  - 交付确认（`recordClear(keepCrops=true)`）→ 目录**脱离登记**，永久保留。附件已被
-   *    消息/输入框引用，回收会让用户回看时图裂（批注现有行为即如此，不为此改动已有语义）；
-   *  - 交付前取消（脱敏确认闸取消、面板收起、只带走首图）→ 仍在登记，可被下次交付复用，
-   *    或随丢弃回收（生成即脱离登记会留下永久孤儿文件）；
-   *  - 丢弃/替换、组销毁（`recordClear` / `sweepRecordCrops`）→ 该批裁图无人引用，立即回收。
-   * 这样 N 步录制不会在系统临时目录留下 N 份无人认领的全分辨率 PNG。
-   */
-  private async cropRecordingStep(
-    tab: WebTab, box: WebAnnotation['box'], step?: WebRecordingStep,
-  ): Promise<string | undefined> {
-    const out = await this.captureElementCrop(tab, box, 16);
-    // 空白帧退化（判定与写盘都在 recordCrop）：交付重裁在「点完就收起」的元素上只剩白底，
-    // 交付它等于给模型一条误导性证据 —— 退回采集时刻缩略图，没有就不附图。
-    const saved = storeRecordCrop({ root: REC_CROPS_ROOT, image: out, thumbDataUrl: step?.thumbDataUrl });
-    if (!saved) return undefined;
-    tab.recordCropDirs.add(saved.dir);
-    return saved.path;
-  }
-
-  /** 回收本 tab 未交付的录制临时裁图（丢弃/清空/组销毁时调用）。交付确认过的目录
-   *  已脱离登记，不受影响；按 tab 分账避免误伤同会话其它 tab 的在途裁图。 */
-  private sweepRecordCrops(tab: WebTab | undefined): void {
-    if (!tab || !tab.recordCropDirs.size) return;
-    let removed = 0;
-    for (const dir of [...tab.recordCropDirs]) {
-      try { rmSync(dir, { recursive: true, force: true }); removed++; } catch { /* 占用/权限：交给 OS 清理 */ }
-    }
-    tab.recordCropDirs.clear();
-    if (removed) log.debug('web.record', 'recording crops swept', { sessionId: tab.sessionId, removed });
-  }
-
-  /** iframe + shadow 深度选择器：逐 frame 进入，最终在叶子文档里穿过 shadowRoot 查询并返回顶层坐标。 */
-  private async evalDeepRect(
-    tab: WebTab,
-    framePath: string[] | undefined,
-    shadowPath: string[] | undefined,
-    selector: string,
-  ): Promise<{ x: number; y: number; width: number; height: number } | null> {
-    const dbg = tab.dbg;
-    if (!dbg || !tab.mainFrameId) return null;
-    let frameId = tab.mainFrameId;
-    let offset = { x: 0, y: 0 };
-    try {
-      for (const frameSel of framePath ?? []) {
-        const contextId = tab.layerContexts.get(frameId) ?? (frameId === tab.mainFrameId ? tab.isoContextId : undefined);
-        if (!contextId) return null;
-        const found = await dbg.sendCommand('Runtime.evaluate', {
-          expression: `document.querySelector(${JSON.stringify(frameSel)})`,
-          contextId,
-          returnByValue: false,
-        }) as { result?: { objectId?: string } };
-        const objectId = found.result?.objectId;
-        if (!objectId) return null;
-        const node = await dbg.sendCommand('DOM.requestNode', { objectId }) as { backendNodeId?: number };
-        if (!node.backendNodeId) return null;
-        const box = await dbg.sendCommand('DOM.getBoxModel', { backendNodeId: node.backendNodeId }) as
-          { model?: { content?: number[] } } | undefined;
-        const c = box?.model?.content;
-        if (c && c.length >= 8) {
-          offset = { x: offset.x + c[0]!, y: offset.y + c[1]! };
-        }
-        const desc = await dbg.sendCommand('DOM.describeNode', { backendNodeId: node.backendNodeId }) as { node?: { frameId?: string } };
-        if (!desc.node?.frameId) return null;
-        frameId = desc.node.frameId;
-      }
-      const leafContext = tab.layerContexts.get(frameId) ?? (frameId === tab.mainFrameId ? tab.isoContextId : undefined);
-      if (!leafContext) return null;
-      const expression = `(function(){
-        let root = document;
-        for (const s of ${JSON.stringify(shadowPath ?? [])}) {
-          const host = root.querySelector(s);
-          if (!host || !host.shadowRoot) return null;
-          root = host.shadowRoot;
-        }
-        const el = root.querySelector(${JSON.stringify(selector)});
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        return { x: r.x, y: r.y, width: r.width, height: r.height };
-      })()`;
-      const res = await dbg.sendCommand('Runtime.evaluate', {
-        expression,
-        contextId: leafContext,
-        returnByValue: true,
-      }) as { result?: { value?: { x: number; y: number; width: number; height: number } } };
-      const rect = res.result?.value;
-      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-      return { ...rect, x: rect.x + offset.x, y: rect.y + offset.y };
-    } catch {
-      return null;
-    }
-  }
-
-  /** 清单发送前逐条探活（§5.4：selector 在 live DOM 是否仍命中） */
-  async annotateProbe(sessionId: string, selector: string, framePath?: string[], shadowPath?: string[]): Promise<boolean> {
-    const g = this.groups.get(sessionId);
-    if (!g) return false;
-    const tab = this.activeTab(g);
-    if (tab.dead) return false;
-    try {
-      if (framePath?.length || shadowPath?.length) {
-        return (await this.evalDeepRect(tab, framePath, shadowPath, selector)) !== null;
-      }
-      return (await this.evalInLayer(g, tab, `!!document.querySelector(${JSON.stringify(selector)})`)) === true;
-    } catch { return false; }
-  }
-
-  /**
-   * 验收闭环「复验」重裁（§5.6）：对该会话活动 tab 重截当前元素/区域图。
-   * 元素批注（有 selector）→ 重定位 getBoundingClientRect（元素可能已移动）按新
-   * rect 裁剪；region 框选 → 原 box + scroll 换算当前视口位置；external 站点禁
-   * 执行 JS（与调试收紧同规）→ 一律退化为原 box 纯截图。full = 整视口截图兜底。
-   */
-  async recapture(sessionId: string, req: WebRecaptureRequest): Promise<WebRecaptureResult> {
-    const g = this.groups.get(sessionId);
-    if (!g) return { ok: false, reason: 'no-view' };
-    const tab = this.activeTab(g);
-    if (tab.dead || !tab.view) return { ok: false, reason: 'no-view' };
-    const done = (crop: { path: string; dataUrl: string } | null): WebRecaptureResult =>
-      crop ? { ok: true, attachmentPath: crop.path, dataUrl: crop.dataUrl } : { ok: false, reason: 'error' };
-    try {
-      if (req.full) {
-        const b = tab.view.getBounds();
-        if (b.width === 0 || b.height === 0) return { ok: false, reason: 'no-view' };
-        return done(await this.cropElement(tab, { x: 0, y: 0, width: b.width, height: b.height }, 0));
-      }
-      if (!req.box) return { ok: false, reason: 'error' };
-      const pad = req.region === true ? 0 : 16; // 与批注时刻同口径（§5.4：region 不留边）
-      if (tab.ownership !== 'external') {
-        if (req.selector) {
-          // 选择器失效/非 CSS 形态 → stale，UI 给整页截图兜底；
-          // iframe/shadow 路径走 CDP 深度查询，rect 已换算到顶层视口坐标。
-          let rect: { x: number; y: number; width: number; height: number } | null = null;
-          try {
-            if (req.framePath?.length || req.shadowPath?.length) {
-              rect = await this.evalDeepRect(tab, req.framePath, req.shadowPath, req.selector);
-            } else {
-              rect = await this.evalInLayer(
-                g, tab,
-                `(function(){const el=document.querySelector(${JSON.stringify(req.selector)});if(!el)return null;`
-                + 'const r=el.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};})()',
-              ) as { x: number; y: number; width: number; height: number } | null;
-            }
-          } catch { rect = null; }
-          if (!rect) return { ok: false, reason: 'stale' };
-          return done(await this.cropElement(tab, rect, pad));
-        }
-        if (req.region === true && req.scroll) {
-          // 文档坐标 = 原视口坐标 + 原滚动；当前视口坐标 = 文档坐标 - 当前滚动。
-          // 读取当前滚动失败则退化为原 box 直裁。
-          const cur = await this.evalInLayer(g, tab, '({x: window.scrollX, y: window.scrollY})').catch(() => null);
-          if (cur && typeof cur === 'object') {
-            const s = cur as { x: number; y: number };
-            return done(await this.cropElement(tab, {
-              x: req.box.x + req.scroll.x - s.x,
-              y: req.box.y + req.scroll.y - s.y,
-              width: req.box.width,
-              height: req.box.height,
-            }, 0));
-          }
-        }
-      }
-      return done(await this.cropElement(tab, req.box, pad));
-    } catch {
-      return { ok: false, reason: 'error' };
-    }
-  }
+  private maybeEmitAgentViewReady(g: WebGroup): void { this.bridge.maybeEmitAgentViewReady(g); }
+  private resolveDomPick(tab: WebTab, r: Parameters<WebAnnotationRecorder['resolveDomPick']>[1]): void { this.annotator.resolveDomPick(tab, r); }
+  private sweepRecordCrops(tab: WebTab | undefined): void { this.annotator.sweepRecordCrops(tab); }
+
+  // ---------- agent CDP 桥 / 调试捕获（委托 WebAgentBridgeHost） ----------
+
+  setAgentTargetsListener(fn: (() => void) | null): void { this.bridge.setAgentTargetsListener(fn); }
+  agentViewReady(sessionId: string): boolean { return this.bridge.agentViewReady(sessionId); }
+  onAgentViewReady(sessionId: string, cb: () => void): () => void { return this.bridge.onAgentViewReady(sessionId, cb); }
+  agentListTargets(): ReturnType<WebAgentBridgeHost['agentListTargets']> { return this.bridge.agentListTargets(); }
+  agentListTabs(sessionId: string): ReturnType<WebAgentBridgeHost['agentListTabs']> { return this.bridge.agentListTabs(sessionId); }
+  agentEnsureActiveTab(sessionId: string, root: string): ReturnType<WebAgentBridgeHost['agentEnsureActiveTab']> { return this.bridge.agentEnsureActiveTab(sessionId, root); }
+  agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> { return this.bridge.agentCdpSend(webContentsId, method, params); }
+  agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void { return this.bridge.agentCdpOn(webContentsId, cb); }
+  agentCaptureJpeg(webContentsId: number, quality: number): Promise<string> { return this.bridge.agentCaptureJpeg(webContentsId, quality); }
+  agentNewTab(sessionId: string, root: string): ReturnType<WebAgentBridgeHost['agentNewTab']> { return this.bridge.agentNewTab(sessionId, root); }
+  agentCloseTab(sessionId: string, tabId: string): Promise<boolean> { return this.bridge.agentCloseTab(sessionId, tabId); }
+  closeAgentTabs(sessionId: string): void { this.bridge.closeAgentTabs(sessionId); }
+  agentMountZeroBounds(sessionId: string, tabId: string): void { this.bridge.agentMountZeroBounds(sessionId, tabId); }
+  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void { this.bridge.agentSetBackgroundViewport(sessionId, tabId, width, height); }
+  agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }
+  agentNetworkBodies(sessionId: string, tabId: string, ids: string[], opts?: NetBodyFetchOptions): ReturnType<WebAgentBridgeHost['agentNetworkBodies']> { return this.bridge.agentNetworkBodies(sessionId, tabId, ids, opts); }
+  agentStorageSnapshot(sessionId: string, tabId: string, values: boolean, keys?: string[]): ReturnType<WebAgentBridgeHost['agentStorageSnapshot']> { return this.bridge.agentStorageSnapshot(sessionId, tabId, values, keys); }
+  ownsWebContents(webContentsId: number): boolean { return this.bridge.ownsWebContents(webContentsId); }
+  debugClear(sessionId: string): void { this.bridge.debugClear(sessionId); }
+  debugDrawerToggle(sessionId: string): void { this.bridge.debugDrawerToggle(sessionId); }
+
+  // ---------- 下载（委托 WebDownloadHost） ----------
+
+  downloadSnapshot(sessionId: string): WebDownloadItem[] { return this.downloadHost.downloadSnapshot(sessionId); }
+  downloadMarkRead(sessionId: string): void { this.downloadHost.downloadMarkRead(sessionId); }
+  downloadClear(sessionId: string): WebDownloadItem[] { return this.downloadHost.downloadClear(sessionId); }
+  downloadCmd(sessionId: string, id: string, cmd: WebDownloadCmd): boolean { return this.downloadHost.downloadCmd(sessionId, id, cmd); }
+  downloadDrawerToggle(sessionId: string): void { this.downloadHost.downloadDrawerToggle(sessionId); }
+  downloadOpenFolder(): boolean { return this.downloadHost.downloadOpenFolder(); }
+
+  // ---------- 批注与录制（委托 WebAnnotationRecorder） ----------
+
+  recordReviewOpen(sessionId: string): void { this.annotator.recordReviewOpen(sessionId); }
+  errorReportSend(sessionId: string): void { this.annotator.errorReportSend(sessionId); }
+  debugSnapshot(sessionId: string): Promise<WebDebugSnapshot> { return this.annotator.debugSnapshot(sessionId); }
+  debugWatch(sessionId: string, on: boolean, preserve?: boolean): Promise<void> { return this.annotator.debugWatch(sessionId, on, preserve); }
+  localStorageEntries(sessionId: string): ReturnType<WebAnnotationRecorder['localStorageEntries']> { return this.annotator.localStorageEntries(sessionId); }
+  domPick(sessionId: string): ReturnType<WebAnnotationRecorder['domPick']> { return this.annotator.domPick(sessionId); }
+  annotate(sessionId: string, active: boolean): Promise<void> { return this.annotator.annotate(sessionId, active); }
+  setRecord(sessionId: string, active: boolean, pause?: boolean): Promise<void> { return this.annotator.setRecord(sessionId, active, pause); }
+  recordSnapshot(sessionId: string): WebRecordingSnapshot { return this.annotator.recordSnapshot(sessionId); }
+  recordClear(sessionId: string, keepCrops = false): Promise<void> { return this.annotator.recordClear(sessionId, keepCrops); }
+  recordRemoveStep(sessionId: string, stepId: string): void { this.annotator.recordRemoveStep(sessionId, stepId); }
+  recordMoveStep(sessionId: string, stepId: string, delta: number): void { this.annotator.recordMoveStep(sessionId, stepId, delta); }
+  recordAttach(sessionId: string, stepIds: string[], includeNetwork = false): Promise<WebRecordingAttachResult> { return this.annotator.recordAttach(sessionId, stepIds, includeNetwork); }
+  annotateProbe(sessionId: string, selector: string, framePath?: string[], shadowPath?: string[]): Promise<boolean> { return this.annotator.annotateProbe(sessionId, selector, framePath, shadowPath); }
+  recapture(sessionId: string, req: WebRecaptureRequest): Promise<WebRecaptureResult> { return this.annotator.recapture(sessionId, req); }
 
   dispose(): void {
     this.passwords.dispose();
+    this.bridge.clearAll();
+    this.downloadHost.clearAll();
     for (const g of [...this.groups.values()]) this.destroyGroup(g);
     this.groups.clear();
   }
 }
 
-function safeHost(url: string): string {
-  try { return new URL(url).hostname; } catch { return ''; }
-}
-
-/** IPC 注册（main/ipc.ts 在 registerIpc 内调用；cwdOf 来自 SessionManager）。 */
-export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: string) => string): void {
-  handle(IPC.webOpen, (_e, a: { sessionId: string; url?: string }) =>
-    service.open(a.sessionId, a.url ?? '', cwdOf(a.sessionId) ?? ''));
-  handle(IPC.webClose, (_e, a: { sessionId: string }) => service.close(a.sessionId));
-  // 地址栏手动输入：组尚未建立时需要 root（工作区归属/分区），与 webOpen 同源。
-  handle(IPC.webNavigate, (_e, a: { sessionId: string; url: string }) =>
-    service.navigate(a.sessionId, a.url, cwdOf(a.sessionId) ?? ''));
-  handle(IPC.webTabNew, (_e, a: { sessionId: string; url?: string }) => service.tabNew(a.sessionId, a.url));
-  handle(IPC.webTabClose, (_e, a: { sessionId: string; tabId: string }) => service.tabClose(a.sessionId, a.tabId));
-  handle(IPC.webTabActivate, (_e, a: { sessionId: string; tabId: string }) => service.activateTab(a.sessionId, a.tabId));
-  handle(IPC.webTabFreeze, (_e, a: { sessionId: string; tabId: string; frozen: boolean }) =>
-    service.setTabFrozen(a.sessionId, a.tabId, a.frozen === true));
-  handle(IPC.webGoBack, (_e, a: { sessionId: string }) => service.goBack(a.sessionId));
-  handle(IPC.webGoForward, (_e, a: { sessionId: string }) => service.goForward(a.sessionId));
-  handle(IPC.webReload, (_e, a: { sessionId: string; hard?: boolean }) => service.reload(a.sessionId, a.hard === true));
-  handle(IPC.webSetBounds, (_e, a: { sessionId: string; rect: Electron.Rectangle | null }) => {
-    if (a.rect) service.touch(a.sessionId);
-    service.setBounds(a.sessionId, a.rect);
-  });
-  handle(IPC.webGetState, (_e, a: { sessionId: string }) => service.getState(a.sessionId));
-  handle(IPC.webSetViewport, (_e, a: { sessionId: string; preset: WebViewportPreset }) =>
-    service.setViewport(a.sessionId, a.preset));
-  handle(IPC.webOpenDevtools, (_e, a: { sessionId: string }) => service.toggleDevtools(a.sessionId));
-  handle(IPC.webSetDevtoolsMode, (_e, a: { sessionId: string; mode: WebBrowserSettings['devtoolsMode'] }) => service.setDevtoolsMode(a.sessionId, a.mode));
-  handle(IPC.webDevtoolsModeMenu, (_e, a: { sessionId: string }) => service.devtoolsModeMenu(a.sessionId));
-  handle(IPC.webAnnotate, (_e, a: { sessionId: string; active: boolean }) =>
-    service.annotate(a.sessionId, a.active));
-  handle(IPC.webRecord, (_e, a: { sessionId: string; active: boolean; pause?: boolean }) =>
-    service.setRecord(a.sessionId, a.active, a.pause));
-  handle(IPC.webRecordSnapshot, (_e, a: { sessionId: string }) => service.recordSnapshot(a.sessionId));
-  handle(IPC.webRecordClear, (_e, a: { sessionId: string; keepCrops?: boolean }) =>
-    service.recordClear(a.sessionId, a.keepCrops === true));
-  handle(IPC.webRecordRemoveStep, (_e, a: { sessionId: string; stepId: string }) =>
-    service.recordRemoveStep(a.sessionId, a.stepId));
-  handle(IPC.webRecordMoveStep, (_e, a: { sessionId: string; stepId: string; delta: number }) =>
-    service.recordMoveStep(a.sessionId, a.stepId, a.delta));
-  handle(IPC.webRecordAttach, (_e, a: { sessionId: string; stepIds: string[]; includeNetwork?: boolean }) =>
-    service.recordAttach(a.sessionId, a.stepIds, a.includeNetwork === true));
-  handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string; framePath?: string[]; shadowPath?: string[] }) =>
-    service.annotateProbe(a.sessionId, a.selector, a.framePath, a.shadowPath));
-  handle(IPC.webRecapture, (_e, a: WebRecaptureRequest) => service.recapture(a.sessionId, a));
-  handle(IPC.webErrorReport, (_e, a: { sessionId: string }) => service.errorReport(a.sessionId));
-  handle(IPC.webPopToggle, (_e, a: { sessionId: string; title?: string }) => service.popToggle(a.sessionId, a.title));
-  handle(IPC.webPopupPin, (_e, a: { sessionId: string }) => service.popupPin(a.sessionId));
-  handle(IPC.webPopupFocus, (_e, a: { sessionId: string }) => service.popupFocus(a.sessionId));
-  handle(IPC.webFocusSession, (_e, a: { sessionId: string }) => service.focusSession(a.sessionId));
-  handle(IPC.webTrustCert, (_e, a: { sessionId: string }) => service.trustCert(a.sessionId));
-  handle(IPC.webClearData, (_e, a: { sessionId: string; keepCookies: boolean }) =>
-    service.clearData(a.sessionId, a.keepCookies, cwdOf(a.sessionId) ?? ''));
-  handle(IPC.webClearAllData, (_e, a: { roots: string[]; sessionIds: string[]; keepCookies: boolean }) =>
-    service.clearAllData(a.roots ?? [], a.sessionIds ?? [], a.keepCookies === true));
-  handle(IPC.webSyncSessions, (_e, a: { sessions: WebSessionInfo[] }) => service.syncSessions(a.sessions));
-  handle(IPC.webUrlSeen, (_e, a: { root: string; url: string; sessionId?: string }) => service.noteUrl(a.root, a.url, a.sessionId));
-  handle(IPC.webUrlPool, (_e, a: { root: string }) => service.urlPool(a.root));
-  handle(IPC.webUrlRemove, (_e, a: { root: string; url: string }) => service.urlRemove(a.root, a.url));
-  handle(IPC.webUrlProbe, (_e, a: { url: string }) => service.urlProbe(a.url));
-  // Chrome 数据导入（历史 → 地址栏建议；书签 → 内置浏览器书签条）
-  handle(IPC.webChromeProfiles, () => service.chromeProfiles());
-  handle(IPC.webChromeImport, (_e, a: WebChromeImportRequest) => service.importChrome(a));
-  handle(IPC.webChromeHistory, () => service.chromeHistory());
-  handle(IPC.webChromeHistoryRemove, (_e, a: { url: string }) => service.chromeHistoryRemove(a.url));
-  handle(IPC.webBookmarkList, () => service.bookmarks());
-  handle(IPC.webBookmarkAdd, (_e, a: { url: string; title: string }) => service.bookmarkAdd(a.url, a.title));
-  handle(IPC.webBookmarkRemove, (_e, a: { id: string }) => service.bookmarkRemove(a.id));
-  // 下载（落盘路径不出主进程：open/reveal 由主进程按 id 查表执行）
-  handle(IPC.webDownloadSnapshot, (_e, a: { sessionId: string }) => service.downloadSnapshot(a.sessionId));
-  handle(IPC.webDownloadCmd, (_e, a: { sessionId: string; id: string; cmd: WebDownloadCmd }) =>
-    service.downloadCmd(a.sessionId, a.id, a.cmd));
-  handle(IPC.webDownloadClear, (_e, a: { sessionId: string }) => service.downloadClear(a.sessionId));
-  handle(IPC.webDownloadMarkRead, (_e, a: { sessionId: string }) => service.downloadMarkRead(a.sessionId));
-  handle(IPC.webDownloadDrawerToggle, (_e, a: { sessionId: string }) => service.downloadDrawerToggle(a.sessionId));
-  handle(IPC.webDownloadOpenFolder, () => service.downloadOpenFolder());
-  // 主题同步：弹出窗原生 titleBarOverlay + popup chrome 页 data-theme 一起跟随。
-  handle(IPC.webThemeSync, (_e, a: { mode: ResolvedMode }) => service.syncTheme(a.mode));
-  handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));
-  handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean; preserve?: boolean }) => service.debugWatch(a.sessionId, a.on, a.preserve));
-  handle(IPC.webDebugDrawerToggle, (_e, a: { sessionId: string }) => service.debugDrawerToggle(a.sessionId));
-  handle(IPC.webRecordReview, (_e, a: { sessionId: string }) => service.recordReviewOpen(a.sessionId));
-  handle(IPC.webDebugClear, (_e, a: { sessionId: string }) => service.debugClear(a.sessionId));
-  handle(IPC.webFindInPage, (_e, a: { sessionId: string; text: string; findNext?: boolean }) => service.findInPage(a.sessionId, a.text, a.findNext === true));
-  handle(IPC.webStopFind, (_e, a: { sessionId: string }) => service.stopFind(a.sessionId));
-  handle(IPC.webErrorReportSend, (_e, a: { sessionId: string }) => service.errorReportSend(a.sessionId));
-  handle(IPC.webLocalStorage, (_e, a: { sessionId: string }) => service.localStorageEntries(a.sessionId));
-  handle(IPC.webDomPick, (_e, a: { sessionId: string }) => service.domPick(a.sessionId));
-  // 密码管理器（V2）。capture/fill 是 web view preload 专用通道：校验上报方 frame
-  // 的 origin 与声明一致——防页面脚本伪造他站捕获、或套取他站凭据（fill 回传明文）。
-  ipcMain.on(IPC.webPasswordCapture, (e, a: WebPasswordCapture) => {
-    if (!a || frameOriginOf(e) !== a.origin) return;
-    service.passwords.capture(a);
-  });
-  handle(IPC.webPasswordFill, (e, a: { origin: string }) => {
-    if (!a || frameOriginOf(e) !== a.origin) return null;
-    return service.passwords.fill(a.origin);
-  });
-  // 设置页管理与确认框答复（主窗渲染层；渲染层只见 origin/username，不见密码）。
-  handle(IPC.webPasswordSaveAnswer, (_e, a: { requestId: string; decision: WebPasswordSaveDecision }) =>
-    service.passwords.answer(a.requestId, a.decision));
-  // 网页权限自绘确认框答复（allow/deny=仅本次；always-*=记忆 本对话×权限类型，openExternal 为 本对话×协议）。
-  handle(IPC.webPermissionAnswer, (_e, a: { requestId: string; decision: WebPermissionDecision }) =>
-    service.answerPermission(a.requestId, a.decision));
-  handle(IPC.webPasswordList, () => service.passwords.snapshot());
-  handle(IPC.webPasswordDelete, (_e, a: { id: string }) => service.passwords.remove(a.id));
-  handle(IPC.webPasswordClear, () => service.passwords.clearAll());
-  handle(IPC.webPasswordBlacklistRemove, (_e, a: { origin: string }) =>
-    service.passwords.blacklistRemove(a.origin));
-}
-
-/** IPC 上报方 frame 的 origin（capture/fill 防伪造用；解析失败 = ''，匹配不上任何 http origin）。 */
-function frameOriginOf(e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): string {
-  try {
-    return new URL(e.senderFrame?.url ?? '').origin;
-  } catch {
-    return '';
-  }
-}
-
+export { registerWebBrowserIpc } from './webBrowserIpc';

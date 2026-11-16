@@ -14,5 +14,11 @@ export {
 export {
   canonicalFrameToEngineEvent,
   CanonicalLifecycleKernel,
+  type CanonicalLifecycleDisposeOptions,
   type CanonicalLifecycleKernelOptions,
 } from './lifecycleKernel';
+export {
+  reportProtocolIssue,
+  type ProtocolIssue,
+  type ProtocolIssueKind,
+} from './protocolIssue';

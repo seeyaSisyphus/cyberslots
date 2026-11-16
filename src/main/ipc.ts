@@ -10,7 +10,7 @@ import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
 import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from './engine/upgradeMarker';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import type { AppSettings, CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
@@ -75,7 +75,7 @@ import { explainScript } from './scriptExplain';
 import { L } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
-import { loadOutbox, saveOutbox } from './outbox';
+import type { OutboxMoveDirection } from './outbox';
 import { listDirs, listRoots, listStart } from './fs/browse';
 import { handleIpc as handle, summarizeIpcArgs } from './util/ipcHandle';
 
@@ -234,7 +234,7 @@ export function registerIpc(
       webDebugCard: req.webDebugCard,
       raceResult: req.raceResult,
       displayText: req.displayText,
-    }, req.ack);
+    }, req.ack, undefined, req.commandId);
   });
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
   handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
@@ -1160,9 +1160,18 @@ export function registerIpc(
   handle(IPC.notificationMarkAllRead, () => notificationCenter().markAllRead());
   handle(IPC.notificationClearRead, () => notificationCenter().clearRead());
 
-  // 排队队列（outbox）持久化：渲染层防抖写、启动恢复读。
-  handle(IPC.outboxLoad, () => loadOutbox());
-  handle(IPC.outboxSave, (_e, outbox: Record<string, QueuedMessage[]>) => saveOutbox(outbox));
+  // 排队队列（outbox）主进程单一真相源：渲染层加载与队列变更直达 SessionManager。
+  handle(IPC.outboxLoad, () => sessions.outboxSnapshot());
+  handle(IPC.outboxSave, (_e, outbox: Record<string, QueuedMessage[]>) => sessions.outboxReplaceAll(outbox));
+  handle(IPC.outboxEnqueue, (_e, req: OutboxEnqueueRequest) => sessions.outboxEnqueue(req));
+  handle(IPC.outboxRemove, (_e, sessionId: string, itemId: string) => sessions.outboxRemove(sessionId, itemId));
+  handle(IPC.outboxMove, (_e, sessionId: string, itemId: string, direction: OutboxMoveDirection) =>
+    sessions.outboxMove(sessionId, itemId, direction),
+  );
+  handle(IPC.outboxSteer, (_e, sessionId: string, itemId: string) => sessions.outboxSteer(sessionId, itemId));
+  handle(IPC.outboxCancelSteer, (_e, sessionId: string, itemId: string) =>
+    sessions.outboxCancelSteer(sessionId, itemId),
+  );
 
   // HTML 代码块预览：发布/释放走内存 store（cs-preview:// 协议承载），出口走
   // 系统浏览器与另存对话框。失败一律结构化结果，不向上抛（publish 侧自身吞异常）。

@@ -1,0 +1,428 @@
+import { buildRecordingSelectionText } from '@shared/selectionChips';
+import type { AnnotationSelection } from '@shared/types';
+import type { WebErrorReport, WebRecordingEvidence } from '@shared/webBrowser';
+
+import {
+  buildExternalAnnotationMessage,
+  buildWebAnnotationMessage,
+  buildWebErrorReportMessage,
+} from './chatStoreHelpers';
+import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
+import { useWebAcceptStore } from './webAcceptStore';
+import { gateWebSend, scanTextSensitive } from './webSendGateStore';
+
+export type ChatWebActions = Pick<
+  ChatState,
+  | 'webOpenInPanel'
+  | 'consumeWebDebugDrawerRequest'
+  | 'consumeWebDownloadDrawerRequest'
+  | 'consumeWebErrorReportRequest'
+  | 'setWebDownloads'
+  | 'upsertWebDownload'
+  | 'removeWebAnnotation'
+  | 'updateWebAnnotation'
+  | 'onWebAnnotationEvent'
+  | 'sendWebAnnotations'
+  | 'appendWebRecordingStep'
+  | 'setWebRecording'
+  | 'removeWebRecordingStep'
+  | 'moveWebRecordingStep'
+  | 'deliverWebRecording'
+  | 'discardWebRecording'
+  | 'appendComposerDraft'
+  | 'sendExternalAnnotation'
+  | 'sendWebErrorReport'
+>;
+
+export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebActions {
+  return {
+    webOpenInPanel(sessionId, url, expand) {
+      get().setRightPanel(sessionId, { open: true, activeTab: 'web' });
+      if (expand && !get().dockFocus) get().toggleDockFocus();
+      return window.cyberslots.webOpen(sessionId, url);
+    },
+
+    consumeWebDebugDrawerRequest(sessionId) {
+      set((s) => {
+        if (s.webDebugDrawerRequests[sessionId] === undefined) return s;
+        const webDebugDrawerRequests = { ...s.webDebugDrawerRequests };
+        delete webDebugDrawerRequests[sessionId];
+        return { webDebugDrawerRequests };
+      });
+    },
+
+    consumeWebDownloadDrawerRequest(sessionId) {
+      set((s) => {
+        if (s.webDownloadDrawerRequests[sessionId] === undefined) return s;
+        const webDownloadDrawerRequests = { ...s.webDownloadDrawerRequests };
+        delete webDownloadDrawerRequests[sessionId];
+        return { webDownloadDrawerRequests };
+      });
+    },
+
+    consumeWebErrorReportRequest(sessionId) {
+      set((s) => {
+        if (s.webErrorReportRequests[sessionId] === undefined) return s;
+        const webErrorReportRequests = { ...s.webErrorReportRequests };
+        delete webErrorReportRequests[sessionId];
+        return { webErrorReportRequests };
+      });
+    },
+
+    setWebDownloads(sessionId, items) {
+      set((s) => ({ webDownloads: { ...s.webDownloads, [sessionId]: items } }));
+    },
+
+    upsertWebDownload(evt) {
+      set((s) => {
+        const prev = s.webDownloads[evt.sessionId] ?? [];
+        let next = prev;
+        const item = evt.item;
+        if (item) {
+          const i = prev.findIndex((d) => d.id === item.id);
+          // 新条目落在表头（主进程快照同为「新的在前」，增量与快照次序一致）。
+          next = i >= 0 ? prev.map((d, k) => (k === i ? item : d)) : [item, ...prev];
+        }
+        if (evt.removed?.length) {
+          const gone = new Set(evt.removed);
+          next = next.filter((d) => !gone.has(d.id));
+        }
+        return { webDownloads: { ...s.webDownloads, [evt.sessionId]: next } };
+      });
+    },
+
+    removeWebAnnotation(sessionId, annotationId) {
+      set((s) => ({
+        webAnnotations: {
+          ...s.webAnnotations,
+          [sessionId]: (s.webAnnotations[sessionId] ?? []).filter((a) => a.id !== annotationId),
+        },
+      }));
+    },
+
+    updateWebAnnotation(sessionId, annotationId, instruction) {
+      set((s) => ({
+        webAnnotations: {
+          ...s.webAnnotations,
+          [sessionId]: (s.webAnnotations[sessionId] ?? []).map((a) =>
+            a.id === annotationId ? { ...a, instruction } : a),
+        },
+      }));
+    },
+
+    onWebAnnotationEvent(evt) {
+      const { sessionId, action, annotation } = evt;
+      if (action === 'collect') {
+        set((s) => ({
+          webAnnotations: {
+            ...s.webAnnotations,
+            [sessionId]: [...(s.webAnnotations[sessionId] ?? []), annotation],
+          },
+        }));
+        return;
+      }
+      // send：单条立即走现有发送管线（元素裁剪图作为附件）。工程环境/外部站点
+      // 先过脱敏确认闸（V1.5：envAnnotateConfirm 开启时；批注为截图+文字，
+      // 无 key 可扫，确认框走「截图可能含敏感信息」文案）。
+      void gateWebSend({
+        kind: 'annotations',
+        n: 1,
+        n2: annotation.attachmentPath ? 1 : 0,
+        url: annotation.url,
+        ownership: annotation.ownership,
+        confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+      }).then((ok) => {
+        if (!ok) return;
+        // 验收闭环（§5.6）：批次快照登记（待锚定），回合结束台账有改动才转待验收。
+        useWebAcceptStore.getState().recordAnnotations(sessionId, [annotation]);
+        const text = buildWebAnnotationMessage([annotation], get().settings?.language !== 'en');
+        // 元素裁剪图 + 用户粘贴图（批注卡片里 Ctrl+V 的图主进程已落盘）
+        const attachments = [annotation.attachmentPath, ...(annotation.pastedPaths ?? [])]
+          .filter((p): p is string => !!p);
+        void get()
+          .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
+          .catch(() => undefined);
+      });
+    },
+
+    async sendWebAnnotations(sessionId) {
+      const items = get().webAnnotations[sessionId] ?? [];
+      if (!items.length) return;
+      // 清单里混入工程环境/外部站点批注时先过脱敏确认闸（取消则清单原样保留）。
+      const envItem = items.find((a) => a.ownership !== 'local');
+      if (envItem) {
+        const ok = await gateWebSend({
+          kind: 'annotations',
+          n: items.length,
+          n2: items.filter((a) => a.attachmentPath || a.pastedPaths?.length).length,
+          url: envItem.url,
+          ownership: envItem.ownership,
+          confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+        });
+        if (!ok) return;
+      }
+      // 逐条探活：selector 在 live DOM 不再命中 → 该条降级（文本标注失效，裁剪图仍附上）。
+      const probed = await Promise.all(
+        items.map(async (a) => {
+          if (!a.selector) return { a, alive: false };
+          try {
+            return { a, alive: await window.cyberslots.webAnnotateProbe(sessionId, a.selector, a.framePath, a.shadowPath) };
+          } catch {
+            return { a, alive: false };
+          }
+        }),
+      );
+      // STALE 降级只对有 selector 的条目标记（未附带定位信息的条目无 selector，谈不上探活）
+      const lines = probed.map(({ a, alive }) => (alive || !a.selector ? a : { ...a, selector: `${a.selector}  ⚠ STALE (element not found on current page)` }));
+      const text = buildWebAnnotationMessage(lines, get().settings?.language !== 'en');
+      const attachments = items
+        .flatMap((a) => [a.attachmentPath, ...(a.pastedPaths ?? [])])
+        .filter((p): p is string => !!p);
+      // 立即清空清单：sendPromptTo 的 Promise 要等回合结束才 resolve，await 它再清
+      // 会让清单在引擎输出期间一直挂着（实测：直到中止输出才消失）。
+      set((s) => ({ webAnnotations: { ...s.webAnnotations, [sessionId]: [] } }));
+      // 验收闭环（§5.6）：批次快照取原始条目（不带 STALE 降级标注，复验仍按原 selector 重定位）。
+      useWebAcceptStore.getState().recordAnnotations(sessionId, items);
+      void get()
+        .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
+        .catch(() => undefined);
+    },
+
+    appendWebRecordingStep(sessionId, step, index) {
+      set((s) => {
+        const list = s.webRecordings[sessionId] ?? [];
+        // 新录制的首步（index 0）= 主进程已清空清单：镜像必须同步归零，
+        // 否则上一轮的步骤会与新步骤混在同一份清单里。
+        if (index === 0) return { webRecordings: { ...s.webRecordings, [sessionId]: [step] } };
+        // 按 id 去重：跨导航重挂与事件重放存在竞态窗口，同一 id 只应存在一条
+        if (list.some((x) => x.id === step.id)) return {};
+        const next = [...list];
+        next.splice(Math.max(0, Math.min(index, next.length)), 0, step);
+        return { webRecordings: { ...s.webRecordings, [sessionId]: next } };
+      });
+    },
+
+    setWebRecording(sessionId, steps) {
+      set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: steps } }));
+    },
+
+    removeWebRecordingStep(sessionId, stepId) {
+      set((s) => ({
+        webRecordings: {
+          ...s.webRecordings,
+          [sessionId]: (s.webRecordings[sessionId] ?? []).filter((x) => x.id !== stepId),
+        },
+      }));
+      // 主进程是权威清单（快照拉齐与交付取序都按它）：镜像删了必须同调，
+      // 否则录制中一次 refetch 就把已删步骤捞回来。
+      void window.cyberslots.webRecordRemoveStep(sessionId, stepId).catch(() => undefined);
+    },
+
+    moveWebRecordingStep(sessionId, stepId, delta) {
+      set((s) => {
+        const list = [...(s.webRecordings[sessionId] ?? [])];
+        const i = list.findIndex((x) => x.id === stepId);
+        const j = i + delta;
+        const a = list[i];
+        const b = list[j];
+        if (!a || !b) return {};
+        list[i] = b;
+        list[j] = a;
+        return { webRecordings: { ...s.webRecordings, [sessionId]: list } };
+      });
+      // 排序同样落到权威清单：recordAttach 按主进程顺序过滤返回，
+      // 只改镜像会让用户在清单里的上/下移在交付消息里完全失效（越界由主进程自判）。
+      void window.cyberslots.webRecordMoveStep(sessionId, stepId, delta).catch(() => undefined);
+    },
+
+    async deliverWebRecording(sessionId, mode, opts) {
+      const steps = get().webRecordings[sessionId] ?? [];
+      if (!steps.length) return;
+      // 归档会话只读：交付入口 UI 已禁用，这里兜底 —— 必须先于裁图脱离登记，
+      // 否则清完清单再发送失败会让一段录制凭空消失。
+      const meta = get().sessions.find((m) => m.id === sessionId);
+      if (meta?.archived) return;
+      const zh = get().settings?.language !== 'en';
+      // 复核弹层载荷：意图输入（可空）与粘贴图片（已落临时文件）。
+      const note = opts?.note?.trim() ?? '';
+      const pasted = (opts?.attachments ?? []).filter((p) => !!p);
+      /**
+       * 交付确认：裁图登记**同步**脱离（必须先于建消息，否则组销毁/丢弃会扫掉消息里
+       * 还在引用的图）。上限 1.2s —— 页面主线程卡死时不能让「发送」被无超时的 CDP
+       * 往返无限期拖住（超时后照常发送，仅保留毫秒级竞态窗口）。
+       */
+      const claimCrops = async (): Promise<void> => {
+        await Promise.race([
+          window.cyberslots.webRecordClear(sessionId, true).catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, 1200)),
+        ]);
+      };
+      // 全分辨率裁图**仅在交付时刻**生成（列表演示用缩略图，避免 N 步 N 份全图落盘）；
+      // 同一趟还取回**交付证据**（console/网络计数 + 每步 `effect`）—— 证据只在主进程
+      // 手上有（netLog/consoleLog），渲染层拼不出，所以必须随 attach 一起拿。
+      let withShots = steps;
+      let evidence: WebRecordingEvidence | undefined;
+      try {
+        const ids = steps.filter((s) => s.box).map((s) => s.id);
+        const res = await window.cyberslots.webRecordAttach(sessionId, ids, opts?.includeNetwork === true);
+        withShots = res.steps;
+        evidence = res.evidence;
+      } catch {
+        withShots = steps; // 补图/取证失败不阻塞交付（文本步骤本身可用）
+      }
+      const text = buildRecordingSelectionText(withShots, zh, evidence);
+      // 交付前脱敏确认闸（工程环境/外部站点）：**send 与 tochat 两条交付路径同闸**——
+      // 只给 send 挂闸会让「放入输入框」把站点结构信息绕过确认直接送进引擎。
+      const envItem = withShots.find((s) => s.ownership !== 'local');
+      if (envItem) {
+        const ok = await gateWebSend({
+          kind: 'annotations',
+          n: withShots.length,
+          n2: withShots.filter((s) => s.attachmentPath).length,
+          url: envItem.url ?? envItem.title ?? '',
+          ownership: envItem.ownership,
+          confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+        });
+        if (!ok) return;
+      }
+      const crops = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
+      // 附件序：逐步裁图在前（录制本体），用户粘贴的见图殿后。
+      const attachments = [...crops, ...pasted];
+      if (mode === 'send') {
+        // 复核弹层补充的意图在前、录制块在后（块内自带不可信数据声明）。
+        const body = note ? `${note}\n\n${text}` : text;
+        set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
+        await claimCrops();
+        // 忙碌语义对齐普通输入框：回合进行中/投递在途不裸发（并发 prompt 会被引擎
+        // 拒收且静默丢失），转排队等空闲后自动派发；starting 不拦（主进程会等启动完）。
+        const status = meta?.status;
+        if (status === 'running' || status === 'awaiting' || get().sending[sessionId]) {
+          get().enqueueTo(sessionId, body, attachments.length ? attachments : undefined);
+          return;
+        }
+        void get().sendPromptTo(sessionId, body, attachments.length ? attachments : undefined).catch(() => undefined);
+        return;
+      }
+      // tochat：作为选区引用进输入框（胶囊），用户可先补一句再发 —— 激活既有 tochat 语义。
+      // **必须携带完整步骤**：AnnotationSelection 的既有字段只有 instruction/url，
+      // 发送时由 serializeAnnotationSelection 序列化，缺 recording 就只剩一句标题。
+      // 多图全带上：只留首图会让 N-1 张裁图既丢交付、又脱离登记变孤儿。
+      // 粘贴图刻意不进 attachmentPaths：Composer 发送时会把它与自身附件合并，
+      // 双写会重复上送 —— 粘贴图只经 composerDrafts 回填输入框附件通道。
+      const ann: AnnotationSelection = {
+        id: `rec-${Date.now().toString(36)}`,
+        kind: 'annotation',
+        instruction: zh ? `录制: ${withShots.length} 步` : `Recording: ${withShots.length} steps`,
+        url: withShots[0]?.url ?? '',
+        attachmentPath: crops[0],
+        attachmentPaths: crops.length ? crops : undefined,
+        // 缩略图（base64 data URL）剥掉再入胶囊：选区随消息落盘，N 步缩略图会把会话
+        // JSON 撑到数百 KB～MB 级；展示层一律按附件路径重新读图，不依赖这份内联副本。
+        recording: withShots.map((s) => (s.thumbDataUrl ? { ...s, thumbDataUrl: undefined } : s)),
+        // 证据只在主进程手上有，tochat 要等用户真正发送才序列化 —— 不随选区存就永远缺。
+        // 但**明细指针不带**：选区会随会话落盘并投影到手机端，本机绝对路径在那边无意义
+        // 且暴露目录结构；L2 只走「直接发送」这一条路径。
+        evidence: evidence ? { ...evidence, net: undefined } : undefined,
+      };
+      get().addSelection(sessionId, ann);
+      // 与 send 同源：主进程清空并停止录制（页内条随之收起），镜像同帧归零。
+      // 只清镜像会让 next 快照把步骤捞回来，与已进输入框的胶囊重复。
+      set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
+      // 胶囊已引用这批裁图（随后随消息发出）：同 send 一样在返回前完成交付确认。
+      await claimCrops();
+      // 复核弹层的意图文字与粘贴图片**追加**回输入框（非破坏性：不动用户已有
+      // 草稿/胶囊/附件）：Composer 消费即清，用户可继续编辑、与其他上下文合并后再发。
+      if (note || pasted.length) {
+        get().appendComposerDraft(sessionId, { text: note, images: pasted });
+      }
+    },
+
+    async discardWebRecording(sessionId) {
+      set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
+      await window.cyberslots.webRecordClear(sessionId).catch(() => undefined);
+    },
+
+    appendComposerDraft(sessionId, payload) {
+      const text = payload.text?.trim() ?? '';
+      const images = (payload.images ?? []).filter((p) => !!p);
+      if (!text && !images.length) return;
+      set((s) => ({
+        composerAppends: {
+          ...s.composerAppends,
+          [sessionId]: { text: text || undefined, images: images.length ? images : undefined, nonce: Date.now() },
+        },
+      }));
+    },
+
+    async sendExternalAnnotation(sessionId, payload) {
+      if (!payload.items.length) return false;
+      // 外部窗口截图一律按 external 过脱敏闸（V1.5 降级形态；截图无 key 可扫，走截图文案）。
+      const ok = await gateWebSend({
+        kind: 'extShots',
+        n: payload.items.length,
+        n2: payload.items.length + 1 + (payload.extraAttachmentPaths?.length ?? 0),
+        url: payload.windowTitle,
+        ownership: 'external',
+        confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+      });
+      // 闸上取消：返回 false 让编辑浮层保留框与指令（对齐清单合并发送「取消则保留」语义）
+      if (!ok) return false;
+      const text = buildExternalAnnotationMessage(payload, get().settings?.language !== 'en');
+      // 附件序：各框裁剪图在前，整窗截图殿后（agent 先看局部再看全局），用户粘贴图收尾。
+      const attachments = [
+        ...payload.items.map((i) => i.attachmentPath),
+        payload.fullShotPath,
+        ...(payload.extraAttachmentPaths ?? []),
+      ];
+      // 不进验收闭环：§5.6 复验依赖内置浏览器视图按 selector/box 重裁，
+      // 任意外部窗口无法重截，登记了只会得到无法复验的待验收卡（刻意跳过 record）。
+      void get()
+        .sendPromptTo(sessionId, text, attachments)
+        .catch(() => undefined);
+      return true;
+    },
+
+    async sendWebErrorReport(sessionId, opts) {
+      let rep: WebErrorReport | null = null;
+      try {
+        rep = await window.cyberslots.webErrorReport(sessionId);
+      } catch {
+        return false;
+      }
+      if (!rep || (!rep.consoleErrors.length && !rep.netErrors.length)) return false;
+      // 工程环境先过脱敏确认闸：报错串里的 key=value 形态扫一遍敏感 key。
+      const ok = await gateWebSend({
+        kind: 'errorReport',
+        n: rep.consoleErrors.length,
+        n2: rep.netErrors.length,
+        url: rep.url,
+        ownership: rep.ownership,
+        confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+        hits: scanTextSensitive([...rep.consoleErrors, ...rep.netErrors]),
+      });
+      if (!ok) return false;
+      // 验收闭环（§5.6）：报错反馈同属批注类批次（无图条目，只参与回合归因/待验收转换）。
+      useWebAcceptStore.getState().recordErrorReport(sessionId, rep);
+      const reportText = buildWebErrorReportMessage(rep, get().settings?.language !== 'en');
+      const note = opts?.note?.trim() ?? '';
+      const text = note ? `${note}\n\n${reportText}` : reportText;
+      const attachments = (opts?.attachments ?? []).filter((p): p is string => !!p);
+      // 忙碌语义对齐普通输入框/steer：回合进行中（running/awaiting）或在途投递
+      // （sending）时不裸发 —— 并发 prompt 在 claude 下会被引擎拒收且静默丢失，
+      // 转排队等 turn.ended 后自动派发。starting 不拦（主进程会等启动完再投递，
+      // 排队反而滞留到下个 turn.ended）。归档会话只读：不排队不发送。
+      const meta = get().sessions.find((m) => m.id === sessionId);
+      if (!meta?.archived) {
+        const status = meta?.status;
+        if (status === 'running' || status === 'awaiting' || get().sending[sessionId]) {
+          get().enqueueTo(sessionId, text, attachments.length ? attachments : undefined);
+          return true;
+        }
+      }
+      void get()
+        .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
+        .catch(() => undefined);
+      return true;
+    },
+  };
+}

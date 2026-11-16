@@ -7,12 +7,17 @@
  *   • 为 desktop-only 构建提供 stub 实现（返回 undefined）
  */
 
+import type { RaceEvent } from '@shared/race';
 import type { SettingsStore } from './config/settings';
-import type { SessionManager } from './engine/SessionManager';
+import type { SessionPort } from './app/sessionPort';
 import type { NotificationCenter } from './notify/NotificationCenter';
-import type { RaceManager } from './race/RaceManager';
 import type { BrowserService } from './browser/BrowserService';
 import type { ComputerService } from './computer/ComputerService';
+
+/** RemoteHost 对赛马协调器的窄端口（结构子类型兼容 RaceManager，不耦合 race 实现目录）。 */
+export interface RemoteHostRaceTarget {
+  setRemoteEmitter(emitter: (raceId: string, event: RaceEvent) => void): void;
+}
 
 /** RemoteHost 端口定义 —— core 层只依赖此接口，不直接 import remote 实现 */
 export interface RemoteHost {
@@ -27,8 +32,8 @@ export interface RemoteHost {
   
   /** 注册所有 event taps（需在 start 前完成） */
   attachTaps(
-    race: RaceManager,
-    sessions: SessionManager,
+    race: RemoteHostRaceTarget,
+    sessions: SessionPort,
     browser: BrowserService,
     computer: ComputerService,
     notifications: NotificationCenter,
@@ -44,8 +49,8 @@ export const RemoteHostStub: RemoteHost = {
   dispose(): void { /* no-op */ },
   registerIpc(_settings: SettingsStore): void { /* no-op */ },
   attachTaps(
-    _race: RaceManager,
-    _sessions: SessionManager,
+    _race: RemoteHostRaceTarget,
+    _sessions: SessionPort,
     _browser: BrowserService,
     _computer: ComputerService,
     _notifications: NotificationCenter,

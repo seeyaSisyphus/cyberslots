@@ -1,0 +1,687 @@
+import { lazy, Suspense, type CSSProperties, type RefObject } from 'react';
+import { ClipboardList, Target } from 'lucide-react';
+import { isPlanReviewSurface } from '@shared/planAnnotation';
+import { collectTurnOutline, MIN_TURNS } from '@shared/turnOutline';
+import { useT } from '../../i18n';
+import type {
+  EngineInfo,
+  PendingApproval,
+  RemoteEngineSwitchHandover,
+  RemoteEngineSwitchPlan,
+  RemoteMessage,
+  RemoteUndoPreview,
+  SafeSessionMeta,
+  SessionSummary,
+  SidechatOpenResult,
+} from '../../rpc/protocol';
+import type { DraftFileRef } from '../../store/remoteStore';
+import { hasOlderMessages, type MessageWindow } from '../messageWindow';
+import { ApprovalCard } from '../../components/ApprovalCard';
+import { BrandSpinner } from '../../components/BrandSpinner';
+import { ConfirmDialog } from '../../components/ConfirmDialog';
+import CronSheet from '../../components/CronSheet';
+import { EngineSwitchPicker } from '../../components/EnginePicker';
+import { ExportSheet } from '../../components/ExportSheet';
+import { LiveScreenOverlay } from '../../components/LiveScreenOverlay';
+import RaceFireSheet from '../../components/RaceFireSheet';
+import { SelectionViewSheet, type SelectionViewTarget } from '../../components/SelectionViewSheet';
+import { SessionTitleMenu } from '../../components/SessionTitleMenu';
+import { SessionUsageSheet } from '../../components/SessionUsageSheet';
+import { Sheet } from '../../components/Sheet';
+import SideChatOverlay from '../../components/SideChatOverlay';
+import { TurnOutlineSheet } from '../../components/TurnOutlineSheet';
+import { UndoSheet } from '../../components/UndoSheet';
+import WorktreeMergeSheet from '../../components/WorktreeMergeSheet';
+import { WorkspaceFilesSheet } from '../../components/workspace/WorkspaceFilesSheet';
+import { WorkspaceSheet } from '../../components/WorkspaceSheet';
+import { haptics } from '../../services/haptics';
+import type { EnterLeaveState } from './SessionComposerFooter';
+import { groupDigits, keepProseFitDetail } from './sessionScrollHelpers';
+
+const TerminalOverlay = lazy(() => import('../../components/TerminalOverlay'));
+
+export interface SessionOverlaysProps {
+  sessionId: string;
+  session: SessionSummary;
+  isZh: boolean;
+  effectiveArchivedView: boolean;
+  liveCapable: boolean;
+  shown: RemoteMessage[];
+  messages: RemoteMessage[];
+  msgWindow: MessageWindow;
+  turnBusy: boolean;
+  listRef: RefObject<HTMLDivElement>;
+  planTipMenu: EnterLeaveState;
+  planPopupRef: (el: HTMLElement | null) => void;
+  setShowPlanTip: (open: boolean) => void;
+  togglePlanMode: (active: boolean) => void;
+  goalTipMenu: EnterLeaveState;
+  goalPopupRef: (el: HTMLElement | null) => void;
+  setShowGoalTip: (open: boolean) => void;
+  setGoalMode: (active: boolean) => void;
+  showTitleMenu: boolean;
+  setShowTitleMenu: (open: boolean) => void;
+  titleMenuStyle: () => CSSProperties;
+  forking: boolean;
+  showRename: boolean;
+  setShowRename: (open: boolean) => void;
+  renameDraft: string;
+  setRenameDraft: (v: string) => void;
+  renaming: boolean;
+  renameInputRef: RefObject<HTMLInputElement>;
+  onSubmitRename: () => void;
+  onOpenWorkspaceSheet: () => void;
+  onOpenFilesSheet: () => void;
+  setShowTerm: (open: boolean) => void;
+  setShowLive: (open: boolean) => void;
+  onTogglePin: () => void;
+  onToggleLock: () => void;
+  onOpenSidechat: () => void;
+  onForkChat: () => void;
+  onArchiveSession: () => void;
+  setCronInitialCreate: (v: boolean) => void;
+  setShowCron: (open: boolean) => void;
+  setShowTurnOutline: (open: boolean) => void;
+  setShowExport: (open: boolean) => void;
+  setShowUsageSheet: (open: boolean) => void;
+  engineMenu: EnterLeaveState;
+  enginePopupRef: (el: HTMLElement | null) => void;
+  setShowEnginePicker: (open: boolean) => void;
+  showEnginePicker: boolean;
+  engines: EngineInfo[];
+  dshPresets: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
+  forkingEngine: string | null;
+  engineSwitchPlanning: string | null;
+  onRequestEngineSwitch: (engineId: string, agentPreset?: string) => void;
+  showApproval: boolean;
+  setShowApproval: (open: boolean) => void;
+  currentApproval: PendingApproval | undefined;
+  canOpenFileRef: ((path: string) => void) | undefined;
+  onRespondApproval: (optionId: string | string[] | null, note?: string) => Promise<unknown>;
+  wsMeta: SafeSessionMeta | null;
+  setWsMeta: (m: SafeSessionMeta | null) => void;
+  showFiles: boolean;
+  setShowFiles: (open: boolean) => void;
+  filesInitialTab: 'files' | 'changes';
+  workspaceRefreshKey: string;
+  appendDraftSnippet: (snippet: string) => void;
+  addDraftFileRef: (ref: DraftFileRef) => void;
+  fileRefOpen: { path: string; nonce: number } | null;
+  selView: SelectionViewTarget | null;
+  setSelView: (v: SelectionViewTarget | null) => void;
+  showWs: boolean;
+  setShowWs: (open: boolean) => void;
+  onWorkspaceChanged: () => void;
+  showUsageSheet: boolean;
+  showExport: boolean;
+  showTurnOutline: boolean;
+  onJumpToTurn: (msgId: string) => void;
+  termOverlay: EnterLeaveState;
+  liveOverlay: EnterLeaveState;
+  sidechatVisible: boolean;
+  sidechat: SidechatOpenResult | null;
+  sidechatOpening: boolean;
+  onRetrySidechat: () => void;
+  onCloseSidechat: () => void;
+  showToast: (msg: string, opts?: { duration?: number }) => void;
+  undoTarget: { msgId: string; text: string } | null;
+  setUndoTarget: (v: { msgId: string; text: string } | null) => void;
+  undoPreview: RemoteUndoPreview | null | undefined;
+  setUndoPreview: (v: RemoteUndoPreview | null | undefined) => void;
+  undoing: boolean;
+  onConfirmUndo: () => Promise<void>;
+  raceFireOpen: boolean;
+  setRaceFireOpen: (open: boolean) => void;
+  showCron: boolean;
+  cronInitialCreate: boolean;
+  mergeOpen: boolean;
+  setMergeOpen: (open: boolean) => void;
+  onMergeChanged: () => void;
+  onMergeFinalized: () => void;
+  confirmArchivedDelete: boolean;
+  setConfirmArchivedDelete: (open: boolean) => void;
+  archivedBusy: boolean;
+  onConfirmArchivedDelete: () => void;
+  engineSwitchOver: { engineId: string; plan: RemoteEngineSwitchPlan; agentPreset?: string } | null;
+  engineSwitchOverOpen: boolean;
+  setEngineSwitchOverOpen: (open: boolean) => void;
+  onForkToEngine: (
+    engineId: string,
+    handover: RemoteEngineSwitchHandover,
+    progressMsg?: string,
+    agentPreset?: string,
+  ) => Promise<void>;
+}
+
+export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
+  const t = useT();
+  const {
+    sessionId,
+    session,
+    isZh,
+    effectiveArchivedView,
+    liveCapable,
+    shown,
+    messages,
+    msgWindow,
+    turnBusy,
+    listRef,
+    planTipMenu,
+    planPopupRef,
+    setShowPlanTip,
+    togglePlanMode,
+    goalTipMenu,
+    goalPopupRef,
+    setShowGoalTip,
+    setGoalMode,
+    showTitleMenu,
+    setShowTitleMenu,
+    titleMenuStyle,
+    forking,
+    showRename,
+    setShowRename,
+    renameDraft,
+    setRenameDraft,
+    renaming,
+    renameInputRef,
+    onSubmitRename,
+    onOpenWorkspaceSheet,
+    onOpenFilesSheet,
+    setShowTerm,
+    setShowLive,
+    onTogglePin,
+    onToggleLock,
+    onOpenSidechat,
+    onForkChat,
+    onArchiveSession,
+    setCronInitialCreate,
+    setShowCron,
+    setShowTurnOutline,
+    setShowExport,
+    setShowUsageSheet,
+    engineMenu,
+    enginePopupRef,
+    setShowEnginePicker,
+    showEnginePicker,
+    engines,
+    dshPresets,
+    forkingEngine,
+    engineSwitchPlanning,
+    onRequestEngineSwitch,
+    showApproval,
+    setShowApproval,
+    currentApproval,
+    canOpenFileRef,
+    onRespondApproval,
+    wsMeta,
+    setWsMeta,
+    showFiles,
+    setShowFiles,
+    filesInitialTab,
+    workspaceRefreshKey,
+    appendDraftSnippet,
+    addDraftFileRef,
+    fileRefOpen,
+    selView,
+    setSelView,
+    showWs,
+    setShowWs,
+    onWorkspaceChanged,
+    showUsageSheet,
+    showExport,
+    showTurnOutline,
+    onJumpToTurn,
+    termOverlay,
+    liveOverlay,
+    sidechatVisible,
+    sidechat,
+    sidechatOpening,
+    onRetrySidechat,
+    onCloseSidechat,
+    showToast,
+    undoTarget,
+    setUndoTarget,
+    undoPreview,
+    setUndoPreview,
+    undoing,
+    onConfirmUndo,
+    raceFireOpen,
+    setRaceFireOpen,
+    showCron,
+    cronInitialCreate,
+    mergeOpen,
+    setMergeOpen,
+    onMergeChanged,
+    onMergeFinalized,
+    confirmArchivedDelete,
+    setConfirmArchivedDelete,
+    archivedBusy,
+    onConfirmArchivedDelete,
+    engineSwitchOver,
+    engineSwitchOverOpen,
+    setEngineSwitchOverOpen,
+    onForkToEngine,
+  } = props;
+
+  const swPlan = engineSwitchOver?.plan;
+  const swKeep = swPlan?.keepProseFit;
+
+  return (
+    <>
+      {planTipMenu.mounted && (
+        <div
+          className={`fixed inset-0 z-30 ${planTipMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
+          style={planTipMenu.leaving ? { pointerEvents: 'none' } : undefined}
+          onClick={() => setShowPlanTip(false)}
+        >
+          <div
+            ref={planPopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
+            className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <div
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
+                  style={{ background: 'var(--accent)', color: '#fff' }}
+                >
+                  <ClipboardList size={13} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+                    {t('planModeTipTitle')}
+                  </div>
+                  <div className="truncate text-[11px] leading-tight mt-0.5" style={{ color: 'var(--ink-soft)' }}>
+                    {t('planModeTipDesc')}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  haptics.impact('light');
+                  setShowPlanTip(false);
+                  togglePlanMode(false);
+                }}
+                className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
+                style={{ background: 'var(--bg-active)', color: 'var(--ink)' }}
+              >
+                {t('exitPlanModeShort')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {goalTipMenu.mounted && (
+        <div
+          className={`fixed inset-0 z-30 ${goalTipMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
+          style={goalTipMenu.leaving ? { pointerEvents: 'none' } : undefined}
+          onClick={() => setShowGoalTip(false)}
+        >
+          <div
+            ref={goalPopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
+            className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <div
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
+                  style={{ background: 'var(--accent)', color: '#fff' }}
+                >
+                  <Target size={13} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+                    {t('goalModeTipTitle')}
+                  </div>
+                  <div className="truncate text-[11px] leading-tight mt-0.5" style={{ color: 'var(--ink-soft)' }}>
+                    {t('goalModeTipDesc')}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  haptics.impact('light');
+                  setShowGoalTip(false);
+                  setGoalMode(false);
+                }}
+                className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
+                style={{ background: 'var(--bg-active)', color: 'var(--ink)' }}
+              >
+                {t('exitPlanModeShort')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <SessionTitleMenu
+        open={showTitleMenu}
+        onClose={() => setShowTitleMenu(false)}
+        getAnchorStyle={titleMenuStyle}
+        session={session}
+        archivedView={effectiveArchivedView}
+        liveCapable={liveCapable}
+        forking={forking}
+        showTurnOutline={collectTurnOutline(shown).length >= MIN_TURNS || hasOlderMessages(msgWindow)}
+        turnCount={hasOlderMessages(msgWindow) ? undefined : collectTurnOutline(shown).length}
+        onRename={() => {
+          setShowTitleMenu(false);
+          setRenameDraft(session?.title ?? '');
+          setShowRename(true);
+          setTimeout(() => renameInputRef.current?.select(), 60);
+        }}
+        onOpenWorkspace={onOpenWorkspaceSheet}
+        onOpenFiles={onOpenFilesSheet}
+        onOpenTerm={() => {
+          setShowTitleMenu(false);
+          setShowTerm(true);
+        }}
+        onOpenLive={() => {
+          setShowTitleMenu(false);
+          setShowLive(true);
+        }}
+        onTogglePin={onTogglePin}
+        onToggleLock={onToggleLock}
+        onOpenSidechat={onOpenSidechat}
+        onForkChat={onForkChat}
+        onArchive={onArchiveSession}
+        onCreateCron={() => {
+          setShowTitleMenu(false);
+          setCronInitialCreate(true);
+          setShowCron(true);
+        }}
+        onViewCron={() => {
+          setShowTitleMenu(false);
+          setCronInitialCreate(false);
+          setShowCron(true);
+        }}
+        onOpenTurnOutline={() => {
+          setShowTitleMenu(false);
+          setShowTurnOutline(true);
+        }}
+        onOpenExport={() => {
+          setShowTitleMenu(false);
+          setShowExport(true);
+        }}
+        onOpenUsage={() => {
+          setShowTitleMenu(false);
+          setShowUsageSheet(true);
+        }}
+      />
+
+      <Sheet open={showRename} onClose={() => setShowRename(false)} dismissable={false}>
+        <div className="text-[13px] font-medium">重命名对话</div>
+        <input
+          ref={renameInputRef}
+          value={renameDraft}
+          onChange={(e) => setRenameDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !renaming && renameDraft.trim()) onSubmitRename();
+          }}
+          maxLength={80}
+          autoFocus
+          className="mt-3 w-full rounded-xl px-3.5 py-2.5 text-[13px] outline-none"
+          style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+        />
+        <p className="mt-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+          最长 80 字；桌面端会话列表同步更新。
+        </p>
+        <div className="mt-3 flex justify-end gap-2">
+          <button
+            onClick={() => setShowRename(false)}
+            className="rounded-full px-3.5 py-1.5 text-[12px]"
+            style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+          >
+            取消
+          </button>
+          <button
+            onClick={onSubmitRename}
+            disabled={renaming || !renameDraft.trim()}
+            className="flex h-[30px] items-center gap-1.5 rounded-full px-4 py-1.5 text-[12px]"
+            style={{
+              background: 'var(--accent)',
+              color: '#fff',
+              opacity: renaming || !renameDraft.trim() ? 0.4 : 1,
+            }}
+          >
+            {renaming ? (
+              <>
+                <BrandSpinner size={12} color="#fff" /> 保存中…
+              </>
+            ) : (
+              '确定'
+            )}
+          </button>
+        </div>
+      </Sheet>
+
+      {engineMenu.mounted && (
+        <div
+          className={`fixed inset-0 z-30 ${engineMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
+          style={engineMenu.leaving ? { pointerEvents: 'none' } : undefined}
+          onClick={() => setShowEnginePicker(false)}
+        >
+          <div
+            ref={enginePopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
+            className={`rounded-sheet p-3.5 border border-line/60 popup-ambient-shadow ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-0.5 text-[13px] font-medium text-ink">{isZh ? '切换引擎（将 fork 新会话）' : 'Switch Engine (forks new session)'}</div>
+            <p className="mt-1 px-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              {isZh ? '当前对话上下文完整保留在新分支中；原会话不受影响。' : 'Current context is carried over to the new branch; original session remains unchanged.'}
+            </p>
+            <div className="mt-3">
+              <EngineSwitchPicker
+                open={showEnginePicker}
+                engines={engines}
+                currentEngine={session.engine}
+                currentPreset={session.agentPreset}
+                dshPresets={dshPresets}
+                disabled={forkingEngine !== null || engineSwitchPlanning !== null}
+                onSwitch={onRequestEngineSwitch}
+              />
+            </div>
+            {(forkingEngine || engineSwitchPlanning) && (
+              <p className="mt-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                {isZh ? '正在复制上下文并启动新引擎，可能需要几十秒…' : 'Copying context and launching new engine, may take tens of seconds…'}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      <Sheet
+        open={showApproval && !!currentApproval}
+        onClose={() => setShowApproval(false)}
+        dock={Boolean(currentApproval && isPlanReviewSurface(currentApproval))}
+        cardClassName={currentApproval && isPlanReviewSurface(currentApproval) ? 'h-[85vh] max-h-[88vh] flex flex-col p-0' : ''}
+      >
+        {currentApproval && (
+          <ApprovalCard
+            key={currentApproval.requestId}
+            card={currentApproval}
+            dock={isPlanReviewSurface(currentApproval)}
+            onOpenFile={canOpenFileRef}
+            onSnooze={() => setShowApproval(false)}
+            onClose={() => void onRespondApproval(null)}
+            onDone={() => {
+              /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */
+            }}
+          />
+        )}
+      </Sheet>
+
+      {wsMeta && (
+        <WorkspaceFilesSheet
+          open={showFiles}
+          sessionId={sessionId}
+          meta={wsMeta}
+          initialTab={filesInitialTab}
+          refreshKey={workspaceRefreshKey}
+          onClose={() => setShowFiles(false)}
+          onAddToDraft={appendDraftSnippet}
+          onAddFileRef={addDraftFileRef}
+          openFile={fileRefOpen}
+        />
+      )}
+
+      <SelectionViewSheet open={selView !== null} onClose={() => setSelView(null)} sessionId={sessionId} target={selView} />
+
+      {wsMeta && (
+        <WorkspaceSheet
+          open={showWs}
+          meta={wsMeta}
+          onClose={() => setShowWs(false)}
+          onChanged={(m) => {
+            setWsMeta(m);
+            onWorkspaceChanged();
+          }}
+        />
+      )}
+
+      <SessionUsageSheet
+        open={showUsageSheet}
+        onClose={() => setShowUsageSheet(false)}
+        sessionId={sessionId}
+        messages={messages}
+        sessionCreatedAt={session?.createdAt}
+      />
+
+      <ExportSheet
+        open={showExport}
+        onClose={() => setShowExport(false)}
+        sessionId={sessionId}
+        sessionTitle={session?.title}
+        sessionCwd={session?.cwd}
+      />
+
+      <TurnOutlineSheet
+        open={showTurnOutline}
+        onClose={() => setShowTurnOutline(false)}
+        sessionId={sessionId}
+        localMessages={shown}
+        hasOlder={hasOlderMessages(msgWindow)}
+        turnBusy={turnBusy}
+        scrollRef={listRef}
+        onJump={onJumpToTurn}
+      />
+
+      {termOverlay.mounted && session && (
+        <Suspense fallback={null}>
+          <TerminalOverlay
+            sessionId={session.id}
+            cwd={session.cwd}
+            leaving={termOverlay.leaving}
+            onClose={() => setShowTerm(false)}
+          />
+        </Suspense>
+      )}
+
+      {liveOverlay.mounted && (
+        <LiveScreenOverlay
+          sessionId={sessionId}
+          messages={messages}
+          leaving={liveOverlay.leaving}
+          onClose={() => setShowLive(false)}
+        />
+      )}
+
+      {sidechatVisible && (
+        <SideChatOverlay
+          branch={sidechat}
+          opening={sidechatOpening}
+          onRetry={onRetrySidechat}
+          onClose={onCloseSidechat}
+          onToast={showToast}
+        />
+      )}
+
+      <UndoSheet
+        open={!!undoTarget}
+        promptText={undoTarget?.text}
+        preview={undoPreview}
+        onConfirm={onConfirmUndo}
+        onClose={() => {
+          if (!undoing) {
+            setUndoTarget(null);
+            setUndoPreview(undefined);
+          }
+        }}
+      />
+
+      <RaceFireSheet
+        open={raceFireOpen}
+        onClose={() => setRaceFireOpen(false)}
+        sessionId={sessionId}
+        historyWindow={msgWindow}
+      />
+
+      <CronSheet
+        open={showCron}
+        onClose={() => setShowCron(false)}
+        sessionId={sessionId}
+        initialCreate={cronInitialCreate}
+      />
+
+      <WorktreeMergeSheet
+        open={mergeOpen}
+        sessionId={sessionId}
+        busy={turnBusy}
+        onClose={() => setMergeOpen(false)}
+        onChanged={onMergeChanged}
+        onFinalized={onMergeFinalized}
+      />
+
+      <ConfirmDialog
+        open={confirmArchivedDelete}
+        title={t('archivedDeleteConfirmTitle')}
+        message={t('archivedDeleteConfirmMessage')}
+        confirmLabel={t('archivedDelete')}
+        danger
+        busy={archivedBusy}
+        onConfirm={onConfirmArchivedDelete}
+        onClose={() => {
+          if (!archivedBusy) setConfirmArchivedDelete(false);
+        }}
+      />
+
+      <ConfirmDialog
+        open={engineSwitchOverOpen}
+        title={t('engineSwitchOverTitle')}
+        message={[
+          t('engineSwitchOverBody', {
+            chars: swPlan ? groupDigits(swPlan.estTokens) : '',
+            window: swPlan?.window ? groupDigits(swPlan.window) : '—',
+            pct: swPlan?.ratio != null ? `${Math.round(swPlan.ratio * 100)}%` : '—',
+          }),
+          keepProseFitDetail(t, swPlan ?? null),
+          swKeep ? '' : swPlan?.window == null ? t('engineSwitchOverKeepProseNoWindow') : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n')}
+        {...(swKeep
+          ? {
+              secondaryLabel:
+                swKeep.keptToolOutputs > 0
+                  ? t('engineSwitchOverKeepProse', { kept: String(swKeep.keptToolOutputs) })
+                  : t('engineSwitchOverKeepProseNone'),
+              onSecondary: () => {
+                const target = engineSwitchOver?.engineId;
+                const preset = engineSwitchOver?.agentPreset;
+                setEngineSwitchOverOpen(false);
+                if (target) void onForkToEngine(target, { mode: 'keep-prose' }, undefined, preset);
+              },
+            }
+          : {})}
+        onClose={() => setEngineSwitchOverOpen(false)}
+      />
+    </>
+  );
+}

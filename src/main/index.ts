@@ -55,7 +55,8 @@ import { QuitFlow, mainWindowCloseAction } from './quitFlow';
 import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
 import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
 import { isBackgroundRunning } from '@shared/boardSessions';
-import { isRemoteEventVisible } from '@shared/remote';
+import { projectQueuedAttachments } from '@shared/mobileAttachmentPolicy';
+import { isRemoteEventVisible, type RemoteQueuedItem } from '@shared/remote';
 import { antigravityAccountPool } from './providers/antigravity/accountPool';
 import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from './providers/antigravity/antigravityQuota';
 import { disposeAntigravityWarmupService, initAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
@@ -727,6 +728,35 @@ function startApp(): void {
       // 未启用/无连接时 ingest 内部直接 return）。手机断线期丢的事件由快照 RPC 补齐。
       remote?.ingestSubagentApplyStatus(status);
     };
+    const toRemoteQueuedItem = (q: {
+      id: string;
+      text: string;
+      attachments?: string[];
+      steering?: boolean;
+      steerAcked?: boolean;
+      goal?: boolean;
+    }): RemoteQueuedItem => ({
+      id: q.id,
+      text: q.text,
+      ...projectQueuedAttachments(q.attachments),
+      ...(q.steering ? { steering: true } : {}),
+      ...(q.steerAcked === false ? { steerAcked: false } : {}),
+      ...(q.goal ? { goal: true } : {}),
+    });
+    sessions.onQueueSnapshot = (sessionId, items) => {
+      remote?.handleQueuesSync([{ sessionId, items: items.map(toRemoteQueuedItem) }]);
+    };
+    sessions.onQueueConsumed = (sessionId, item) => {
+      remote?.handleQueueConsumed({
+        sessionId,
+        item: {
+          id: item.id,
+          text: item.text,
+          ...projectQueuedAttachments(item.attachments),
+          ...(item.goal ? { goal: true } : {}),
+        },
+      });
+    };
     cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
@@ -952,6 +982,13 @@ function startApp(): void {
         });
       }
     });
+    const initialQueueEntries = Object.entries(sessions.outboxSnapshot()).map(([sessionId, items]) => ({
+      sessionId,
+      items: items.map(toRemoteQueuedItem),
+    }));
+    if (initialQueueEntries.length > 0) {
+      remote?.handleQueuesSync(initialQueueEntries);
+    }
     antigravityWarmup.onStatusChange((status) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityWarmupUpdated, status);
       remote?.push('antigravity.warmup', status);
@@ -988,8 +1025,15 @@ function startApp(): void {
       }
       remote?.ingestEngineEvents([envelope]);
     };
-    browser.setActionTap(toolTap);
-    computer.setActionTap(toolTap);
+    const forwardExternalToolEnvelope = (envelope: EngineEventEnvelope): void => {
+      if (sessions) {
+        sessions.emitExternalEnvelope(envelope);
+        return;
+      }
+      toolTap(envelope);
+    };
+    browser.setExternalEmitter(forwardExternalToolEnvelope);
+    computer.setExternalEmitter(forwardExternalToolEnvelope);
     notificationCenter().setOnChanged((items) => remote?.handleNotificationsChanged(items));
     sessions.onMetasChanged(() => remote?.scheduleListChanged());
     // 会话台账变更（远程新建/归档、cron 无头会话等）→ 直接推全量列表给渲染层，
@@ -1093,7 +1137,7 @@ function startApp(): void {
           runningCronCount: cron?.runningCount() ?? 0,
           runningCliUpdateCount: engineCliUpdateRunning().length,
           queuedCliUpdateCount: engineCliUpdateQueued().length,
-          queuedMessageCount: countQueuedMessages(loadOutbox()),
+          queuedMessageCount: countQueuedMessages(manager ? manager.outboxSnapshot() : loadOutbox()),
           tasks: cron?.list() ?? [],
         });
         log.info('app.shutdown', 'quit inspection', {

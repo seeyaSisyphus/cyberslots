@@ -17,7 +17,7 @@ import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { confirmAction } from '../store/confirmStore';
 import { useChatStore } from '../store/chatStore';
-import { Section, Segmented, Toggle } from './SettingsView';
+import { Section, Segmented, Toggle } from './SettingsPrimitives';
 import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { IconButton } from './IconButton';
 import { Select } from './Select';

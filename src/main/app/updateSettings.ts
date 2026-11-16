@@ -16,11 +16,14 @@ import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagent
 import { setMainLang } from '../i18n';
 import { setPricingExcluded, setUserPricing } from '../usage/pricing';
 import type { SettingsStore } from '../config/settings';
-import type { SessionManager } from '../engine/SessionManager';
+import type { SessionCommandPort } from './sessionPort';
 
 export interface UpdateSettingsDeps {
   settings: SettingsStore;
-  sessions: SessionManager;
+  sessions: Pick<
+    SessionCommandPort,
+    'refreshSubagentRoles' | 'refreshBuiltinAgentOverrides' | 'requestSubagentApply'
+  >;
 }
 
 export interface UpdateSettingsResult {

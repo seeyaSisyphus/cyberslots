@@ -13,7 +13,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import type { AppSettings, DocumentAttachmentSettings, DocumentModelOverride, EngineId } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { useT } from '../i18n';
-import { Section } from './SettingsView';
+import { Section } from './SettingsPrimitives';
 import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { IconButton } from './IconButton';
 import { Select } from './Select';

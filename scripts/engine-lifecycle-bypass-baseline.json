@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-15",
+  "reason": "Phase 1B ratchet: freeze legacy raw turn.ended and session.status emits; zero new lifecycle bypasses",
+  "files": {
+    "src/main/engine/antigravity/antigravityTurnEnd.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 1,
+      "fingerprint": "da2055f9c2aa40f7"
+    },
+    "src/main/engine/claude/ClaudeAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawSessionStatus": 8,
+      "fingerprint": "f09a5721c8d83b8d"
+    },
+    "src/main/engine/claude/claudeControlPlane.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawSessionStatus": 4,
+      "fingerprint": "16ea2d3e7a72d6c2"
+    },
+    "src/main/engine/claude/claudeResultRouter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 1,
+      "rawSessionStatus": 1,
+      "fingerprint": "87c551b40fbb90e2"
+    },
+    "src/main/engine/codex/CodexAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 3,
+      "rawSessionStatus": 7,
+      "fingerprint": "286a068d2fd862a9"
+    },
+    "src/main/engine/codex/codexInteractions.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawSessionStatus": 4,
+      "fingerprint": "16ea2d3e7a72d6c2"
+    },
+    "src/main/engine/codex/codexTurnStream.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 2,
+      "rawSessionStatus": 2,
+      "fingerprint": "6b9c3c0c86b1172c"
+    },
+    "src/main/engine/kimi/KimiKapAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 7,
+      "rawSessionStatus": 9,
+      "fingerprint": "e4c95ae29c881af6"
+    },
+    "src/main/engine/kimi/kapEventStream.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 1,
+      "rawSessionStatus": 4,
+      "fingerprint": "5c2a3b6832084a4f"
+    },
+    "src/main/engine/kimi/kapInteractionResponder.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawSessionStatus": 1,
+      "fingerprint": "1d0b0c332a3a9b29"
+    },
+    "src/main/engine/omp/ompControlPlane.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawSessionStatus": 7,
+      "fingerprint": "60304ad444d9a9d8"
+    },
+    "src/main/engine/omp/ompTurnLifecycle.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 1,
+      "rawSessionStatus": 2,
+      "fingerprint": "fd531ebc430e685b"
+    },
+    "src/main/engine/opencode/OpencodeAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 1,
+      "rawSessionStatus": 10,
+      "fingerprint": "f45fbb8057e850f4"
+    },
+    "src/main/engine/opencode/opencodeFormFlow.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawSessionStatus": 3,
+      "fingerprint": "68b32980c6cb8c59"
+    },
+    "src/main/engine/pi/piTurnEnd.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawTurnEnded": 1,
+      "fingerprint": "2093aaab8e09c32d"
+    }
+  }
+}

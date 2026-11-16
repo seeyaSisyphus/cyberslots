@@ -10,13 +10,13 @@
  * Electron/composition，也不做任何端内守卫（可见性/归档态/locked/busy 由调用方判）。
  */
 
-import type { SessionManager } from '../engine/SessionManager';
+import type { SessionCommandPort } from './sessionPort';
 import type { CronService } from '../cron/CronService';
 import type { RaceManager } from '../race/RaceManager';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 
 export interface SessionLifecycleDeps {
-  sessions: SessionManager;
+  sessions: Pick<SessionCommandPort, 'setArchived' | 'delete'>;
   cron: CronService;
   /** 可选：手机 RPC 的容错构造可能没有赛马服务；桌面与生产入口恒有。 */
   race?: RaceManager;
