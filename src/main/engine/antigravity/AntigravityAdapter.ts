@@ -42,9 +42,8 @@ import type {
   CommandCatalogAware,
   ContextWindowAware,
   EngineAdapter,
-  EngineEventSink,
 } from '../EngineAdapter';
-import { CanonicalLifecycleKernel, type CanonicalFrame } from '../ir';
+import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
@@ -238,13 +237,21 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   private readonly turnWatchdog: TurnWatchdog;
   /** ACP 会话共享核（Knife 2）：工具卡控制器、toolArgs/planText、usage 水位、configOptions 与 pendingPermissions。 */
   private readonly core: AcpSessionCore<PendingPermission, SessionConfigOption>;
-  /** 统一生命周期内核（CanonicalFrame IR 校验 + 工具卡收敛 + EngineEvent 投影）。 */
-  private readonly kernel: CanonicalLifecycleKernel;
+  /** 统一生命周期内核（(sessionId, adapterEpoch) 状态机 + 工具卡收敛 + EngineEvent 投影）。 */
+  private readonly kernel: TurnLifecycleKernel;
   /** 组合式 ACP 回合驱动（回合序号、活跃状态、看门狗租约 + TranscriptSync / BackgroundCommand 插件）。 */
   private readonly turnDriver: AcpTurnDriver<PendingPermission, SessionConfigOption>;
   /** 提问卡生命周期控制器（内核件 `lifecycle/questionFlowController`）：Elicitation 多问流与作答真源。 */
   private readonly questions = new QuestionFlowController<PendingElicitation>({
-    emit: (ev) => this.emit(ev),
+    emit: (ev) => {
+      if (ev.type !== 'permission.resolved') return;
+      this.kernel.ingest({
+        kind: 'permission.resolved',
+        requestId: ev.requestId,
+        ...(ev.optionId !== undefined ? { optionId: ev.optionId } : {}),
+        ...(ev.note !== undefined ? { note: ev.note } : {}),
+      });
+    },
   });
   /** 自起回合内尚未终态的工具；静默收口前必须清空，避免长命令执行中被误判结束。 */
   private readonly liveToolIds = new Set<string>();
@@ -279,10 +286,35 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   private readonly quota: AntigravityQuotaClassifier;
   private markCommandsReady: (() => void) | undefined;
 
+  private static nextKernelSeq = 0;
+
   constructor(
     private readonly opts: AntigravityAdapterOptions,
-    private readonly emit: EngineEventSink,
+    emit: EmittedEventSink,
   ) {
+    this.sessionId = opts.resumeSessionId ?? '';
+    this.model = opts.modelId ?? '';
+    this.permissionMode = opts.permissionMode ?? 'default';
+    this.planActive = opts.planMode === true;
+    this.kernel = new TurnLifecycleKernel({
+      sessionId: this.sessionId || `antigravity:${opts.cwd}#${++AntigravityAdapter.nextKernelSeq}`,
+      engine: 'antigravity',
+      emit,
+      toolCardOptions: {
+        getCwd: () => this.opts.cwd,
+        cleanTitle: 'execute-only',
+        settledGuard: true,
+      },
+    });
+    this.core = new AcpSessionCore<PendingPermission, SessionConfigOption>({
+      toolCards: this.kernel.toolCards,
+      getCwd: () => this.opts.cwd,
+      initialContextSize: opts.contextWindow ?? 0,
+      onToolNonTerminal: (id) => {
+        if (this.selfResumed) this.liveToolIds.add(id);
+      },
+      onToolTerminal: (id) => this.liveToolIds.delete(id),
+    });
     this.quota = opts.quota ?? NOOP_QUOTA_CLASSIFIER;
     this.selfResumedQuiet = new SelfResumedQuiet(opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS);
     this.background = new BackgroundLedger(
@@ -297,7 +329,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     );
     this.bgCommands = new AntigravityBackgroundCommandTracker({
       background: this.background,
-      emit: this.emit,
+      ingest: (frame) => this.kernel.ingest(frame),
       upsertTool: (update, isUpdate, extraContent, forcedStatus) =>
         this.upsertTool(update, isUpdate, extraContent, forcedStatus),
       getCommandArg: (callId) =>
@@ -374,23 +406,6 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       pollMs: this.opts.transcriptPollMs ?? DEFAULT_TRANSCRIPT_POLL_MS,
       bindTimeoutMs: this.opts.subagentDispatchBindTimeoutMs ?? DEFAULT_SUBAGENT_BIND_TIMEOUT_MS,
     }));
-    this.sessionId = opts.resumeSessionId ?? '';
-    this.model = opts.modelId ?? '';
-    this.permissionMode = opts.permissionMode ?? 'default';
-    this.planActive = opts.planMode === true;
-    this.core = new AcpSessionCore<PendingPermission, SessionConfigOption>({
-      emit: (ev) => this.emit(ev),
-      getCwd: () => this.opts.cwd,
-      initialContextSize: opts.contextWindow ?? 0,
-      onToolNonTerminal: (id) => {
-        if (this.selfResumed) this.liveToolIds.add(id);
-      },
-      onToolTerminal: (id) => this.liveToolIds.delete(id),
-    });
-    this.kernel = new CanonicalLifecycleKernel({
-      emit: (ev) => this.emit(ev),
-      toolCards: this.core.toolCards,
-    });
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin || DEFAULT_TURN_WATCHDOG_MIN,
       (minutes) => this.onWatchdogFire(minutes),
@@ -495,11 +510,11 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     // 跨代迟到终态走 openAndSettle 单帧兜底，不因清账丢卡）。
     this.core.clearGenerationState();
     this.questions.clear();
-    this.kernel.ingest({ kind: 'session.status', status: 'starting' });
+    this.kernel.setStatus('starting');
     if (this.opts.credentialIsolated === false) {
       const message = L('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号', 'This agy profile shares OS credentials. The backup slot is not a verified independent account; startup was blocked to prevent account confusion');
       this.kernel.ingest({ kind: 'error', source: 'provider', message, code: 'antigravity-account-unverified' });
-      this.kernel.ingest({ kind: 'session.status', status: 'error', detail: 'account-unverified' });
+      this.kernel.setStatus('error', 'account-unverified');
       throw new Error(message);
     }
     const version = (this.opts.probeVersion ?? probeAntigravityVersion)(this.opts.cliPath);
@@ -509,7 +524,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
         `Antigravity CLI is too old (${version ?? 'unknown'}); this adapter requires >= ${ANTIGRAVITY_ACP_VERIFIED_VERSION}. Run agy update`,
       );
       this.kernel.ingest({ kind: 'error', source: 'engine', message, code: 'antigravity-version-too-old' });
-      this.kernel.ingest({ kind: 'session.status', status: 'error', detail: 'version-too-old' });
+      this.kernel.setStatus('error', 'version-too-old');
       throw new Error(message);
     }
 
@@ -537,7 +552,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
         `Failed to launch agy ACP: ${error instanceof Error ? error.message : String(error)}`,
       );
       this.kernel.ingest({ kind: 'error', source: 'client', message, code: 'antigravity-spawn-failed' });
-      this.kernel.ingest({ kind: 'session.status', status: 'error', detail: 'spawn-failed' });
+      this.kernel.setStatus('error', 'spawn-failed');
       throw new Error(message);
     }
 
@@ -579,7 +594,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       this.started = true;
       this.resetFailureLogMark();
       this.emitUsageUpdate();
-      this.kernel.ingest({ kind: 'session.status', status: 'idle' });
+      this.kernel.setStatus('idle');
       const commandTimer = setTimeout(() => this.markCommandsReady?.(), 5_000);
       commandTimer.unref?.();
       return { engineSessionId: this.sessionId };
@@ -601,7 +616,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
         message,
         code: auth ? 'antigravity-auth-required' : restricted ? 'antigravity-account-restricted' : 'antigravity-start-failed',
       });
-      this.kernel.ingest({ kind: 'session.status', status: 'error', detail: auth ? 'auth-required' : restricted ? 'account-restricted' : 'start-failed' });
+      this.kernel.setStatus('error', auth ? 'auth-required' : restricted ? 'account-restricted' : 'start-failed');
       await this.dispose();
       throw new Error(message);
     }
@@ -956,7 +971,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     if (!this.turnActive || this.core.pendingPermissions.size > 0 || this.questions.pendingCount() > 0) return;
     // 只有真实结清全部待答审批/提问卡后才恢复看门狗：多问换题期、无效 requestId 或尚有并发卡时保持暂停。
     this.turnWatchdog.resume();
-    this.kernel.ingest({ kind: 'session.status', status: 'running' });
+    this.kernel.setStatus('running');
   }
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
@@ -1065,6 +1080,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     // 释放即作废本代工具卡与提问流（本回合已在上一条收口；此后只可能是迟到帧兜底）。
     this.core.clearGenerationState();
     this.questions.clear();
+    this.kernel.dispose({ settleOpenTurn: false });
     this.turnWatchdog.disarm();
     // 若刚才结清了 ACP 挂起请求，让 SDK 的 cancel 回包异步写入微任务排干，避免立刻 stdin.end() 触发 WRITE_AFTER_END。
     if (hadPending) await new Promise<void>((resolve) => setImmediate(resolve));
@@ -1468,6 +1484,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     this.bgCommands.clear();
     try {
       await previousProcess?.dispose();
+      this.kernel.advanceEpoch();
       const args = this.buildAcpArgs();
       this.activeAcpArgs = args;
       this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
@@ -1588,7 +1605,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
         options: decision.options,
       }),
     );
-    this.kernel.ingest({ kind: 'session.status', status: 'awaiting' });
+    this.kernel.setStatus('awaiting');
     return response;
   }
 
@@ -1638,9 +1655,9 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       turnId: this.turnId,
       header: pending.form.title,
     });
-    const { type: stepType, ...stepRest } = step.event;
-    this.kernel.ingest({ kind: stepType, ...stepRest } as CanonicalFrame);
-    this.kernel.ingest({ kind: 'session.status', status: 'awaiting' });
+    const { type: _stepType, ...stepRest } = step.event;
+    this.kernel.ingest({ kind: 'permission.request', ...stepRest });
+    this.kernel.setStatus('awaiting');
   }
 
   private cancelPendingRequests(reason: QuestionSettleReason = 'cancel'): void {
@@ -1667,7 +1684,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     this.process = undefined;
     void process?.dispose();
     log.warn('engine.antigravity', 'ACP process exited', { code: info.code, signal: info.signal, stderrTail: info.stderrTail.slice(-8) });
-    this.kernel.ingest({ kind: 'session.status', status: 'closed', detail: 'engine-exited' });
+    this.kernel.setStatus('closed', 'engine-exited');
     if (!this.turnActive) return;
     this.turnError = {
       message: info.error?.message

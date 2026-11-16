@@ -11,7 +11,7 @@
  * 差异语义（Antigravity 自起回合/Elicitation/quota 文案；Qoder BYOK 重试/排队公告/
  * error 前缀剥离）及顶层 capability emit 锚点仍保留在各自适配器中。
  */
-import type { EngineEventSink } from '../EngineAdapter';
+import type { EmittedEventSink } from '../ir';
 import type { ToolCallContent, ToolCallStatus, UsageInfo } from '@shared/types';
 
 import { ToolCardController, type ToolCardFrameMode } from '../lifecycle/toolCardController';
@@ -22,7 +22,8 @@ import type { TurnWatchdog } from '../turnWatchdog';
 import { acpConfigOption, isAcpRecord, type AcpConfigOptionLike } from './acpWire';
 
 export interface AcpSessionCoreOptions {
-  emit: EngineEventSink;
+  emit?: EmittedEventSink;
+  toolCards?: ToolCardController;
   getCwd: () => string | undefined;
   initialContextSize?: number;
   onToolNonTerminal?: (toolCallId: string) => void;
@@ -70,12 +71,18 @@ export class AcpSessionCore<
     this.contextSize = opts.initialContextSize ?? 0;
     this.onToolNonTerminal = opts.onToolNonTerminal;
     this.onToolTerminal = opts.onToolTerminal;
-    this.toolCards = new ToolCardController({
-      emit: opts.emit,
-      getCwd: opts.getCwd,
-      cleanTitle: 'execute-only',
-      settledGuard: true,
-    });
+    if (opts.toolCards) {
+      this.toolCards = opts.toolCards;
+    } else if (opts.emit) {
+      this.toolCards = new ToolCardController({
+        emit: opts.emit,
+        getCwd: opts.getCwd,
+        cleanTitle: 'execute-only',
+        settledGuard: true,
+      });
+    } else {
+      throw new Error('AcpSessionCore requires either toolCards or emit');
+    }
   }
 
   /** 合并并持久化同一 toolCallId 的增量 rawInput。 */

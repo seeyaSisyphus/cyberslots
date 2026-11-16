@@ -2,7 +2,7 @@ import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroun
 import { shellCommandTitle } from '@shared/shellCommand';
 import type { ToolCallStatus } from '@shared/types';
 
-import type { EngineEventSink } from '../EngineAdapter';
+import type { CanonicalFrameSink } from '../ir';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
 import type { buildToolContent } from '../toolCard';
@@ -34,7 +34,7 @@ export interface BackgroundCommandMeta {
 
 export interface AntigravityBackgroundCommandTrackerDeps {
   readonly background: BackgroundLedger;
-  readonly emit: EngineEventSink;
+  readonly ingest: CanonicalFrameSink;
   readonly upsertTool: (
     update: Record<string, unknown>,
     isUpdate: boolean,
@@ -210,7 +210,7 @@ export class AntigravityBackgroundCommandTracker {
 
   /** 清空当前世代全部后台命令索引与宿主明细视图。 */
   clear(): void {
-    if (this.detailIds.size > 0) this.deps.emit({ type: 'background.task.reset' });
+    if (this.detailIds.size > 0) this.deps.ingest({ kind: 'background.task.reset' });
     this.detailIds.clear();
     this.byTask.clear();
     this.byCall.clear();
@@ -257,13 +257,13 @@ export class AntigravityBackgroundCommandTracker {
       source: 'engine',
     };
     this.detailIds.add(taskId);
-    this.deps.emit({ type: 'background.task.upsert', task });
+    this.deps.ingest({ kind: 'background.task.upsert', task });
   }
 
   private settleDetail(taskId: string, status: BackgroundTaskStatus, exitCode?: number): void {
     if (!this.detailIds.delete(taskId)) return;
-    this.deps.emit({
-      type: 'background.task.settled',
+    this.deps.ingest({
+      kind: 'background.task.settled',
       taskId,
       status,
       ...(exitCode === undefined ? {} : { exitCode }),

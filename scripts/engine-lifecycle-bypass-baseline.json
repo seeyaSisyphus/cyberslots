@@ -1,14 +1,8 @@
 {
   "version": 1,
   "updatedAt": "2026-11-16",
-  "reason": "Phase 1B: migrate opencode onto TurnLifecycleKernel and PureWireDecoder",
+  "reason": "Phase 1B: migrate antigravity onto TurnLifecycleKernel and PureWireDecoder",
   "files": {
-    "src/main/engine/antigravity/antigravityTurnEnd.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawTurnEnded": 1,
-      "fingerprint": "da2055f9c2aa40f7"
-    },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
       "raw": 0,
       "terminal": 0,

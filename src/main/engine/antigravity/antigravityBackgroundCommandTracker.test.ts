@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import type { OpenExecuteToolSummary } from './antigravityBackgroundTask';
 import { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -11,6 +12,11 @@ function makeTracker(options?: {
   openTools?: OpenExecuteToolSummary<'in_progress'>[];
 }) {
   const events: EngineEvent[] = [];
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'ag-bg-tracker-test',
+    engine: 'antigravity',
+    emit: (ev) => events.push(ev),
+  });
   const upserts: Array<{
     update: Record<string, unknown>;
     isUpdate: boolean;
@@ -21,13 +27,13 @@ function makeTracker(options?: {
   let failureLatchCleared = 0;
 
   const background = new BackgroundLedger(
-    { emit: (s) => events.push({ type: 'background.status', ...s }), log: () => undefined },
+    { emit: (s) => kernel.ingest({ kind: 'background.status', ...s }), log: () => undefined },
     { pendingChannel: true, pendingTtlMs: 5_000 },
   );
 
   const tracker = new AntigravityBackgroundCommandTracker({
     background,
-    emit: (ev) => events.push(ev),
+    ingest: (frame) => kernel.ingest(frame),
     upsertTool: (update, isUpdate, extraContent, forcedStatus) => {
       upserts.push({ update, isUpdate, extraContent: extraContent as Record<string, unknown> | undefined, forcedStatus });
     },

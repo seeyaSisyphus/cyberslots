@@ -1,5 +1,5 @@
 import type { UsageInfo } from '@shared/types';
-import type { CanonicalLifecycleKernel } from '../ir';
+import type { CanonicalLifecycleKernel, TurnLifecycleKernel } from '../ir';
 import type { TurnWatchdog } from '../turnWatchdog';
 import type { AcpConfigOptionLike } from './acpWire';
 import type { AcpSessionCore } from './acpSessionCore';
@@ -47,7 +47,7 @@ export interface AcpTurnDriverOptions<
   TConfigOpt extends AcpConfigOptionLike = AcpConfigOptionLike,
 > {
   core: AcpSessionCore<TPerm, TConfigOpt>;
-  kernel: CanonicalLifecycleKernel;
+  kernel: TurnLifecycleKernel | CanonicalLifecycleKernel;
   watchdog: TurnWatchdog;
   plugins?: readonly AcpTurnPlugin[];
   now?: () => number;
@@ -101,8 +101,12 @@ export class AcpTurnDriver<
       startedAt: this.turnStartAt,
       selfResumed: this.selfResumed,
     };
-    this.opts.kernel.ingest({ kind: 'turn.started', turnId: this.turnId });
-    this.opts.kernel.ingest({ kind: 'session.status', status: 'running' });
+    if ('beginPrompt' in this.opts.kernel) {
+      this.opts.kernel.beginPrompt({ turnId: this.turnId });
+    } else {
+      this.opts.kernel.ingest({ kind: 'turn.started', turnId: this.turnId });
+      this.opts.kernel.ingest({ kind: 'session.status', status: 'running' });
+    }
     this.opts.watchdog.arm();
 
     if (isSelfResumed && opts?.adoptReason) {

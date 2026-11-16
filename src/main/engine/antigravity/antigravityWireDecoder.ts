@@ -16,7 +16,13 @@ import type {
 } from '@shared/types';
 import { dispatchAcpSessionUpdate, acpSessionUpdateKind } from '../acp/acpSession';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
-import type { CanonicalFrame, CanonicalToolUpsertFrame } from '../ir';
+import {
+  decodeResult,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type PureWireDecoder,
+  type WireDecodeResult,
+} from '../ir';
 import type { buildToolContent } from '../toolCard';
 import { isRecord, str } from './antigravityProtocol';
 import { buildAntigravityToolPatch, type ToolPatchInput, type ToolPatchResult } from './antigravityToolPatch';
@@ -95,14 +101,10 @@ export function decodeAntigravityToolFrame(input: {
 export function decodeAntigravityTurnEndFrames(
   input: Omit<AntigravityTurnEndInput, 'stopReason'> & { stopReason: string },
 ): CanonicalFrame[] {
-  const { errorEvent, turnEnded } = buildAntigravityTurnEnd(input);
+  const { errorFrame, turnEndedFrame } = buildAntigravityTurnEnd(input);
   const frames: CanonicalFrame[] = [];
-  if (errorEvent) {
-    const { type: _type, ...rest } = errorEvent;
-    frames.push({ kind: 'error', ...rest });
-  }
-  const { type: _endType, ...endRest } = turnEnded;
-  frames.push({ kind: 'turn.ended', ...endRest });
+  if (errorFrame) frames.push(errorFrame);
+  frames.push(turnEndedFrame);
   frames.push({ kind: 'session.status', status: 'idle' });
   return frames;
 }
@@ -269,3 +271,18 @@ export function decodeAntigravityWireEnvelope(
 
   return [];
 }
+
+export interface AntigravityWireDecodeContext {
+  turnId?: number;
+}
+
+/** `PureWireDecoder` 契约入口：将单条或批量 ACP 录制载荷解码为 `{ intents, issues }`。 */
+export const decodeAntigravityWireResult: PureWireDecoder<unknown, AntigravityWireDecodeContext> = (
+  raw,
+  ctx = {},
+): WireDecodeResult => {
+  const intents = Array.isArray(raw)
+    ? raw.flatMap((line) => decodeAntigravityWireEnvelope(line, ctx))
+    : decodeAntigravityWireEnvelope(raw, ctx);
+  return decodeResult(intents);
+};

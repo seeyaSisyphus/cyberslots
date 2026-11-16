@@ -412,6 +412,12 @@ export class TurnLifecycleKernel {
     this.ingest(intent, toolOpts);
   }
 
+  ingestAll(frames: readonly CanonicalFrame[]): void {
+    for (const frame of frames) {
+      this.ingest(frame);
+    }
+  }
+
   applyDecodeResult(result: WireDecodeResult, toolOpts?: Omit<ToolCardControllerCallOpts, 'emit'>): void {
     if (result.issues.length > 0) {
       reportProtocolIssues(result.issues);
