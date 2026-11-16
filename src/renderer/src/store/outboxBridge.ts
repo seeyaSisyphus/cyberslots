@@ -157,6 +157,28 @@ export function bindOutboxSnapshotListener<S extends OutboxBridgeState>(set: Bri
   });
 }
 
+function handleBridgeFailure<S extends OutboxBridgeState>(
+  set: BridgeSet<S>,
+  sessionId: string,
+  prevQueue: QueuedMessage[] | undefined,
+  seqAtSend: number,
+  opLabel: string,
+  err: unknown,
+): void {
+  rlog.error('chat', `${opLabel} ipc failed`, { sessionId }, err);
+  if (snapshotSeq.get(sessionId) === seqAtSend) {
+    setSessionQueue(set, sessionId, prevQueue);
+  }
+  const load = window.cyberslots?.outboxLoad;
+  if (typeof load !== 'function') return;
+  void load()
+    .then((all) => {
+      if (snapshotSeq.get(sessionId) !== seqAtSend || !all || typeof all !== 'object') return;
+      setSessionQueue(set, sessionId, (all as Record<string, QueuedMessage[]>)[sessionId]);
+    })
+    .catch((loadErr) => rlog.error('chat', 'outbox resync failed', { sessionId }, loadErr));
+}
+
 export function bridgeEnqueue<S extends OutboxBridgeState>(
   set: BridgeSet<S>,
   sessionId: string,
@@ -177,9 +199,13 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     goal: extra?.goal,
     createdAt: Date.now(),
   };
-  set((s) => ({
-    queues: { ...s.queues, [sessionId]: [...(s.queues[sessionId] ?? []), optimistic] },
-  }) as Partial<S>);
+  let prevQueue: QueuedMessage[] | undefined;
+  set((s) => {
+    prevQueue = s.queues[sessionId];
+    return {
+      queues: { ...s.queues, [sessionId]: [...(prevQueue ?? []), optimistic] },
+    } as Partial<S>;
+  });
 
   void window.cyberslots
     .outboxEnqueue({
@@ -193,13 +219,15 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
       goal: extra?.goal,
     })
     .then((res) => applyIfCurrentSeq(set, sessionId, seq, res.items))
-    .catch((err) => rlog.error('chat', 'outboxEnqueue ipc failed', { sessionId }, err));
+    .catch((err) => handleBridgeFailure(set, sessionId, prevQueue, seq, 'outboxEnqueue', err));
 }
 
 export function bridgeRemoveQueued<S extends OutboxBridgeState>(set: BridgeSet<S>, sessionId: string, id: string): void {
   const seq = nextSnapshotSeq(sessionId);
+  let prevQueue: QueuedMessage[] | undefined;
   set((s) => {
-    const next = (s.queues[sessionId] ?? []).filter((q) => q.id !== id || q.steering === true);
+    prevQueue = s.queues[sessionId];
+    const next = (prevQueue ?? []).filter((q) => q.id !== id || q.steering === true);
     if (next.length === 0) {
       if (!(sessionId in s.queues)) return {};
       const cloned = { ...s.queues };
@@ -212,7 +240,7 @@ export function bridgeRemoveQueued<S extends OutboxBridgeState>(set: BridgeSet<S
   void window.cyberslots
     .outboxRemove(sessionId, id)
     .then((res) => applyIfCurrentSeq(set, sessionId, seq, res.items))
-    .catch((err) => rlog.error('chat', 'outboxRemove ipc failed', { sessionId }, err));
+    .catch((err) => handleBridgeFailure(set, sessionId, prevQueue, seq, 'outboxRemove', err));
 }
 
 export function bridgeMoveQueued<S extends OutboxBridgeState>(
@@ -222,7 +250,8 @@ export function bridgeMoveQueued<S extends OutboxBridgeState>(
   from: number,
   to: number,
 ): void {
-  const list = get().queues[sessionId] ?? [];
+  const prevQueue = get().queues[sessionId];
+  const list = prevQueue ?? [];
   if (from < 0 || from >= list.length || to < 0 || to >= list.length || from === to) return;
   const moving = list[from];
   if (!moving) return;
@@ -240,7 +269,7 @@ export function bridgeMoveQueued<S extends OutboxBridgeState>(
   void window.cyberslots
     .outboxMove(sessionId, moving.id, to)
     .then((res) => applyIfCurrentSeq(set, sessionId, seq, res.items))
-    .catch((err) => rlog.error('chat', 'outboxMove ipc failed', { sessionId }, err));
+    .catch((err) => handleBridgeFailure(set, sessionId, prevQueue, seq, 'outboxMove', err));
 }
 
 export async function bridgeSteerQueued<S extends OutboxBridgeState>(
