@@ -1155,7 +1155,9 @@ export class RemoteService {
         if (meta) {
           this.pushRuntime(meta);
           // 手机端 case 'usage.update' 的独立出口（rpc-wire 门禁曾判「桌面从不 push」）。
-          if (isRemoteEventVisible(meta)) this.push('usage.update', { sessionId: meta.id, used: ev.used, size: ev.size });
+          if (isRemoteEventVisible(meta)) {
+            this.push('usage.update', { sessionId: meta.id, used: ev.used, size: ev.size, ...this.nextRuntimeSeq(meta.id) });
+          }
         }
         break;
       case 'session.noteAppended':
@@ -1205,8 +1207,11 @@ export class RemoteService {
     this.runtimePushedJson.delete(sessionId);
   }
 
+  private readonly lastRuntimeCursor = new Map<string, { producerEpoch: number; runtimeSeq: number }>();
+
   private forgetSessionCursors(sessionId: string): void {
     this.runtimePushSequencer.forgetSession(sessionId);
+    this.lastRuntimeCursor.delete(sessionId);
     const prefix = `${sessionId}\0`;
     for (const key of [...this.envelopeCursors.keys()]) {
       if (key.startsWith(prefix)) this.envelopeCursors.delete(key);
@@ -1215,12 +1220,17 @@ export class RemoteService {
 
   private nextRuntimeSeq(sessionId: string): { producerEpoch: number; runtimeSeq: number } {
     const { producerEpoch, seq } = this.runtimePushSequencer.next(sessionId, 'session');
+    this.lastRuntimeCursor.set(sessionId, { producerEpoch, runtimeSeq: seq });
     return { producerEpoch, runtimeSeq: seq };
+  }
+
+  getRuntimeCursor(sessionId: string): { producerEpoch: number; runtimeSeq: number } | undefined {
+    return this.lastRuntimeCursor.get(sessionId);
   }
 
   /** 会话销毁（close/delete）的远程侧清账：清待审批卡并补发 resolved、清 runtime
    *  投影与流/计时缓存，再走既有 `session.updated` 单播通道让手机端立刻刷新会话头。 */
-  dropSession(sessionId: string): void {
+  dropSession(sessionId: string, opts?: { deleted?: boolean }): void {
     for (const removed of this.tracker.clearSession(sessionId)) {
       this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
       this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
@@ -1235,7 +1245,9 @@ export class RemoteService {
         ...this.nextRuntimeSeq(sessionId),
       });
     }
-    this.queueMirror.delete(sessionId);
+    if (opts?.deleted || !meta) {
+      this.queueMirror.delete(sessionId);
+    }
     const stream = this.streamBuffers.get(sessionId);
     if (stream) {
       clearTimeout(stream.timer);
