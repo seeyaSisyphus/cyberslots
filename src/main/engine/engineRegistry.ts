@@ -36,7 +36,8 @@ import { log } from '../log/logger';
 import { readCodexConfig } from '../config/engineConfigs';
 import { registryAcpServers, tomlScalar } from '../extension/mcpProjection';
 import type { LedgerEngineId, UsageRow } from '../usage/usageLedger';
-import type { EngineEventSink, FacetedEngineAdapter } from './EngineAdapter';
+import type { EmittedEventSink } from './ir';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import type { MessageStartupFacts } from './messageStore';
 import {
   logRegistryMcpDegraded,
@@ -97,7 +98,7 @@ export interface EngineAdapterBuildContext {
   meta: SessionMeta;
   settings: AppSettings;
   userDataDir: string;
-  sink: EngineEventSink;
+  sink: EmittedEventSink;
   hosts: EngineHostRefs;
   resumeSessionId?: string;
   effectiveResumeSessionId?: string;

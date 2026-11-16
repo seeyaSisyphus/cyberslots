@@ -13,7 +13,8 @@ import {
 } from '@shared/backgroundTask';
 import type { EngineEvent } from '@shared/types';
 
-import type { EngineAdapter, EngineEventSink } from '../../src/main/engine/EngineAdapter';
+import type { EngineAdapter } from '../../src/main/engine/EngineAdapter';
+import type { EmittedEventSink } from '../../src/main/engine/ir';
 import {
   EngineTestDriver,
   createEngineEventSource,
@@ -85,7 +86,7 @@ function permissionRequest(
 
 /** f3183b76 的最小复现：答案照常回传，但适配器只发裸 resolved。 */
 class BareResolvedPermissionAdapter implements EngineAdapter {
-  constructor(private readonly emit: EngineEventSink) {}
+  constructor(private readonly emit: EmittedEventSink) {}
 
   async start(): Promise<{ engineSessionId: string }> {
     return { engineSessionId: 'fake-permission-session' };

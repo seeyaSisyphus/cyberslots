@@ -10,7 +10,8 @@
  * `FacetedEngineAdapter` 与运行时窄化守卫消费。
  */
 
-import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
+import type { GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
+import type { EmittedEventSink } from './ir/lifecycleKernel';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
  *  · `cancelled`   —— 引擎已撤销，该输入不会再进入当前回合；
@@ -454,4 +455,5 @@ export function asContinuable(adapter: FacetedEngineAdapter | undefined): Contin
   return hasMethod(adapter, 'continueTurn') ? adapter : undefined;
 }
 
-export type EngineEventSink = (event: EngineEvent) => void;
+/** @deprecated 请统一使用 `EmittedEventSink`（仅保留兼容冻结引擎 qoder）。 */
+export type EngineEventSink = EmittedEventSink;
