@@ -229,6 +229,35 @@
 - **待用户实测**：在含后台命令 / 子代理尾随接续的 agy 会话里（接续结束后或接续中途）直接发新提问，新气泡应紧贴上一轮末尾，不再出现历史段落被塞进本轮；对应 ACP 日志应看到 `session/resume` 而非全量历史重放流。
 - **行为口诀**：**「能 resume 就不 load，回放没静不派发；旁路看过就补游标」**。
 
+## 17. `yolo` 与唤醒回合中段 `ask_question` 交互挂载（2026-11-17）
+
+### 17.1 背景与现场取证
+
+用户附对话日志截图反馈：Antigravity 会话在 `yolo` 模式下派发后台任务后由后台完成唤醒续跑（`self-resumed`），中段模型调用 `ask_question` 时卡片停在 `Run ask_question` 黄色进行中、桌面与手机均未弹出提问卡，挂死 37 分钟直至其他会话耗尽账号额度才暴露异常。
+
+取证（主进程日志 + agy `acp-server` 日志 + 转录文件）：
+
+- 首轮结束时 agy 的 ACP `session/prompt` 返回并退出 `Stream goroutine`；随后后台唤醒回合仅靠 `AntigravityTranscriptWatcher` 轮询 `transcript_full.jsonl` 投影进度，不会经 ACP stdio 主动推 `elicitation/create`。
+- 既有的 `onInteractionStall` 兜底（等待 `stallMs` 无 `GENERIC` 后发最小 continuation prompt `'Continue.'` 把流重新挂回来）存在三处设计盲区：
+  1. `consumeStep` 以 `!skipPermissions()` 为前提，`yolo` 模式整批跳过 stall 检测 —— 但 **`ask_question` 在 `yolo` 下依然强制挂起等待人工输入**；
+  2. 同一条件要求 `!projectingTurn`，仅识别唤醒回合第一步，先执行过若干普通工具的**中段 `ask_question`** 被直接放行并提前落成孤立 `tx_step_*` 卡；
+  3. `runInteractionContinuationPrompt` 在 `turnActive === true` 时直接 `return`，无法复用已打开的 `self-resumed` 回合；同时 `selfResumedQuiet` 静默定时器的忙碌判据漏了 `hasTurnResponse` 与 `waitingOnStall`，若 `selfResumedQuietMs < stallMs` 还会把等待中的回合提前按 `background` 结束。
+
+判据：属**功能设计遗漏补齐**（原交互挂起兜底只建模了「非 `yolo` + 唤醒首步 + 尚未开回合」形态）。
+
+### 17.2 改法
+
+- **① `yolo` 提问工具与回合中段 stall 放行（`antigravityTranscriptWatch.ts`）** —— 新增 `isInteractiveQuestionTool(name)`（剥离冒号命名空间后匹配 `ask_question` / `ask_user_question` / `askquestion`）与 `isWaitingOnStall` getter；`consumeStep` 在 `step.toolCalls.length > 0` 且「`!skipPermissions()` 或含交互提问工具」时武装 `stalledPlanner`（不再限制 `!this.projectingTurn`）并暂存该步待 `stallMs`，常规工具在 `yolo` 下仍零延迟直出、不预广播孤立 `ask_question` 与重复思考。
+- **② 复用已开启的 `self-resumed` 回合挂载 ACP 流（`antigravityContinuation.ts`、`AntigravityAdapter.ts`）** —— 将 `isSelfResumedTurnBusy` 与 `runAntigravityInteractionContinuation` 抽入 `antigravityContinuation.ts`：当挂起发生在中段（`continuingMidTurn = turnActive && selfResumed && !hasTurnResponse`）时，清理 `idleSuppressed` 与 `selfResumedQuiet`、停掉转录投影并**复用当前 `self-resumed` 回合**派发 `'Continue.'`（不重发 `turn.started`，`continuationInFlight` 防重入）；未开回合场景仍按既有路径新起 `self-resumed` 回合。
+- **③ 静默收口定时器避让（`antigravityContinuation.ts`、`AntigravityAdapter.ts`）** —— `isSelfResumedTurnBusy` 新增 `hasTurnResponse` 与 `waitingOnStall` 判据，且 `onSessionUpdate` 仅在 `this.selfResumed && !this.turnResponse` 时重新武装 `selfResumedQuiet`，防止等待 `stallMs` 或 continuation 响应期间被提前以 `background` 收尾。
+
+### 17.3 验证
+
+- 新增回归用例：`antigravityTranscriptWatch.test.ts` 覆盖「`yolo` 下唤醒中段普通工具零延迟输出、`ask_question` 武装 `isWaitingOnStall` 而不提前广播重复卡/思考并在 `stallMs` 到期触发 `onInteractionStall`」；`AntigravityAdapter.continuation.test.ts` 覆盖「`yolo` 模式 `selfResumedQuietMs(30) < interactionStallMs(50)` 竞态下，中段 `ask_question` 复用既有 `self-resumed` 回合挂载 `'Continue.'`、弹出 `isQuestion: true` 提问卡并完成作答结算（无重复 `turn.started` 与 `thinking.delta`）」。
+- 基于当前 `HEAD` 的隔离快照（剔除其他并行会话未提交改动）复核：`AntigravityAdapter.ts` / `antigravityTranscriptWatch.ts` / `antigravityContinuation.ts` 及对应测试 `tsc` 0 错误、`arch-budget-guard` 0 新增越界、`oxlint` 0 error / 0 warning；定向 `npx vitest run src/main/engine/antigravity/antigravityTranscriptWatch.test.ts src/main/engine/antigravity/antigravityContinuation.test.ts src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts src/main/engine/antigravity/AntigravityAdapter.test.ts` **4 文件 / 85 例全绿**。按契约 417 **未跑全量**。
+- **待用户实测**：在 `yolo` 模式下启动 Antigravity 会话并派发后台任务，待首轮转入后台并唤醒续跑中途调用 `ask_question`；等待约 2 秒后桌面端与手机端均应弹出可交互提问卡，作答后模型继续完成该回合而非无限卡在 `Run ask_question`。
+- **行为口诀**：**「yolo 不跳真提问，中段唤醒原回合续流；等待挂载不抢收」**。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流」**

@@ -72,7 +72,9 @@ import {
   type OpenExecuteToolSummary,
 } from './antigravityBackgroundTask';
 import {
+  isSelfResumedTurnBusy,
   parseAntigravitySubagentMessage,
+  runAntigravityInteractionContinuation,
   type AntigravitySubagentMessage,
 } from './antigravityContinuation';
 import { buildElicitationStep, parseElicitationForm, type ElicitationForm } from './antigravityElicitation';
@@ -221,6 +223,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   private planActive: boolean;
   private turnUsageUpdateSeen = false;
   private turnResponse: Promise<PromptResponse> | undefined;
+  private continuationInFlight = false;
   private turnTextTail = '';
   /** 本适配器生命周期内已发出过 tool.upsert 的工具卡 ID；用于区分本回合新建工具卡与对历史回合卡片的状态回写。 */
   private readonly seenToolCallIds = new Set<string>();
@@ -1130,9 +1133,13 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     // background 收尾（重计/清除语义都有单测）。
     this.selfResumedQuiet.arm(
       () =>
-        this.core.pendingPermissions.size > 0 ||
-        this.questions.flowCount > 0 ||
-        this.liveToolIds.size > 0,
+        isSelfResumedTurnBusy({
+          pendingPermissions: this.core.pendingPermissions.size,
+          questionFlows: this.questions.flowCount,
+          liveTools: this.liveToolIds.size,
+          hasTurnResponse: this.turnResponse !== undefined,
+          waitingOnStall: this.transcriptWatcher.isWaitingOnStall,
+        }),
       () => {
         log.info('engine.antigravity', 'self-resumed turn settled after quiet window', { turnId: this.turnId });
         this.finishTurn('background');
@@ -1194,7 +1201,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       return;
     }
     if (!this.turnActive && kind && SELF_RESUME_UPDATE_KINDS.has(kind)) this.adoptSelfResumedTurn(kind);
-    if (this.selfResumed) this.armSelfResumedQuiet();
+    if (this.selfResumed && !this.turnResponse) this.armSelfResumedQuiet();
     dispatchAcpSessionUpdate(update, {
       planWithPriority: true,
       onAgentText: (text) => {
@@ -1433,23 +1440,40 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   }
 
   private async runInteractionContinuationPrompt(): Promise<void> {
-    if (this.suppression.adoptionBlocked()) {
-      this.suppression.noteSuppressedFrame(this.turnId, 'interaction-continuation-guard', 'transcript');
-      return;
-    }
-    if (this.disposed || !this.started || this.turnActive || !this.sessionId) return;
-    log.info('engine.antigravity', 'attaching continuation prompt for stalled interaction', {
-      nextTurnId: this.turnId + 1,
+    await runAntigravityInteractionContinuation({
+      adoptionBlocked: () => this.suppression.adoptionBlocked(),
+      noteSuppressedFrame: (turnId) =>
+        this.suppression.noteSuppressedFrame(turnId, 'interaction-continuation-guard', 'transcript'),
+      turnId: () => this.turnId,
+      continuationInFlight: () => this.continuationInFlight,
+      setContinuationInFlight: (active) => {
+        this.continuationInFlight = active;
+      },
+      disposed: () => this.disposed,
+      started: () => this.started,
+      sessionId: () => this.sessionId,
+      turnActive: () => this.turnActive,
+      selfResumed: () => this.selfResumed,
+      hasTurnResponse: () => this.turnResponse !== undefined,
+      transcriptProjecting: () => this.transcriptWatcher.isProjectingTurn,
+      stopTranscriptWatcher: () => this.transcriptWatcher.stop(),
+      clearIdleSuppressed: () => this.suppression.setIdleSuppressed(false),
+      clearSelfResumedQuiet: () => this.selfResumedQuiet.clear(),
+      startSelfResumedTurn: () => this.turnDriver.startTurn({ selfResumed: true }),
+      markPromptDispatch: () => this.turnDriver.markPromptDispatch(),
+      dispatchContinuePrompt: (sessionId) =>
+        this.connection().prompt({
+          sessionId,
+          prompt: [{ type: 'text', text: 'Continue.' }],
+        }),
+      attachTurnResponse: async (response) => {
+        this.turnResponse = response;
+        await this.awaitTurn(response);
+      },
+      finishTurnError: () => {
+        this.finishTurn('error');
+      },
     });
-    this.suppression.setIdleSuppressed(false);
-    this.turnDriver.startTurn({ selfResumed: true });
-    this.turnDriver.markPromptDispatch();
-    const response = this.connection().prompt({
-      sessionId: this.sessionId,
-      prompt: [{ type: 'text', text: 'Continue.' }],
-    });
-    this.turnResponse = response;
-    await this.awaitTurn(response);
   }
 
   private async syncTranscriptCursorBeforePrompt(): Promise<void> {

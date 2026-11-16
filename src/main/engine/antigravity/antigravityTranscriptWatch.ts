@@ -481,6 +481,12 @@ export interface TurnEndTaskState {
   completions: readonly AntigravityTaskCompletion[];
 }
 
+function isInteractiveQuestionTool(name: string): boolean {
+  const normalized = name.trim().toLowerCase();
+  const bare = normalized.includes(':') ? normalized.slice(normalized.lastIndexOf(':') + 1) : normalized;
+  return bare === 'ask_question' || bare === 'ask_user_question' || bare === 'askquestion';
+}
+
 export class AntigravityTranscriptWatcher {
   private readonly pollMs: number;
   private readonly stallMs: number;
@@ -512,6 +518,10 @@ export class AntigravityTranscriptWatcher {
 
   get isProjectingTurn(): boolean {
     return this.projectingTurn;
+  }
+
+  get isWaitingOnStall(): boolean {
+    return this.stalledPlanner !== undefined;
   }
 
   /** Whether watcher consumed any post-prompt transcript step not yet synced back to ACP SessionState. */
@@ -721,7 +731,7 @@ export class AntigravityTranscriptWatcher {
     }
 
     if (this.stalledPlanner && now - this.stalledPlanner.since >= this.stallMs) {
-      // 非跳过权限模式下，唤醒后的工具调用长时间未落盘 GENERIC → 卡在确认/提问，
+      // 非跳过权限下工具确认或任意模式下 ask_question 长时间未落盘 GENERIC → 卡在确认/提问，
       // 交由适配器发 continuation prompt 挂载真实交互流（此前未广播该步骤，无重复）。
       this.stalledPlanner = undefined;
       this.stopTimer();
@@ -742,7 +752,10 @@ export class AntigravityTranscriptWatcher {
         this.emitPlannerStep(this.stalledPlanner.step);
         this.stalledPlanner = undefined;
       }
-      if (!this.cb.skipPermissions() && step.toolCalls.length > 0 && !this.projectingTurn) {
+      const mayAwaitInteraction =
+        step.toolCalls.length > 0 &&
+        (!this.cb.skipPermissions() || step.toolCalls.some((tool) => isInteractiveQuestionTool(tool.name)));
+      if (mayAwaitInteraction) {
         this.stalledPlanner = { step, since: now };
         return;
       }

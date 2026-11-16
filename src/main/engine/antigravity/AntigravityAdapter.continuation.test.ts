@@ -1145,4 +1145,110 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     });
     expect(of(h.events, 'background.status').at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
   });
+
+  it('yolo 模式唤醒后中段出现 ask_question 时接管 continuation prompt 并弹出提问卡完成回答', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-tx-yolo-ask-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const txFile = join(logsDir, 'transcript_full.jsonl');
+    writeFileSync(txFile, '', 'utf8');
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 15,
+        interactionStallMs: 50,
+        selfResumedQuietMs: 30,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        if (promptCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'call_bg_yolo', kind: 'execute', title: 'sleep 5', status: 'in_progress', rawInput: { CommandLine: 'sleep 5' } });
+          result(message.id, { stopReason: 'end_turn' });
+          continue;
+        }
+        update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'ASK_THOUGHT_ONCE' } });
+        send({
+          jsonrpc: '2.0',
+          id: 92,
+          method: 'elicitation/create',
+          params: {
+            sessionId: state.sessionId,
+            mode: 'form',
+            message: 'Choose upgrade path',
+            requestedSchema: {
+              type: 'object',
+              title: 'Upgrade',
+              properties: {
+                q0: { type: 'string', title: 'Which path?', enum: ['halt', 'continue'] },
+              },
+              required: ['q0'],
+            },
+          },
+        });
+      `,
+      responseHandler: `
+        if (message.id === 92 && message.result) {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ASK_ANSWERED:' + JSON.stringify(message.result.content) } });
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true });
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('run');
+
+    // 先跑一个已落盘的常规工具步骤，使回合进入 mid-turn (projectingTurn=true, turnActive=true)，再触发 ask_question
+    appendFileSync(
+      txFile,
+      [
+        JSON.stringify({
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${FAKE_AGENT_SESSION_ID}/task-1 content=Task id "${FAKE_AGENT_SESSION_ID}/task-1" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'git status' } }],
+        }),
+        JSON.stringify({
+          step_index: 4,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'ok',
+        }),
+        JSON.stringify({
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thinking: 'ASK_THOUGHT_ONCE',
+          tool_calls: [{ name: 'ask_question', args: { questions: '[]' } }],
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    // 必须沿用已打开的 self-resumed 回合，不重复发射 turn.started / thinking.delta
+    expect(of(h.events, 'turn.started')).toHaveLength(2);
+    expect(of(h.events, 'thinking.delta').filter((e) => e.text === 'ASK_THOUGHT_ONCE')).toHaveLength(1);
+    const req = of(h.events, 'permission.request')[0]!;
+    expect(req).toMatchObject({ requestId: 'elicitation-1:0', isQuestion: true });
+
+    h.adapter.answerPermission(req.requestId, 'continue');
+    await waitFor(() => of(h.events, 'turn.ended').length === 2);
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({ stopReason: 'background', backgroundPending: false });
+    expect(of(h.events, 'text.delta').some((e) => e.text.includes('"q0":"continue"'))).toBe(true);
+  });
 });

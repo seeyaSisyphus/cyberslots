@@ -1,3 +1,7 @@
+import type { PromptResponse } from '@agentclientprotocol/sdk';
+
+import { log } from '../../log/logger';
+
 const SUBAGENT_SENDER_RE = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\b(?!\/)/i;
 const MESSAGE_CONTENT_RE = /\bcontent=([\s\S]*)$/;
 const TRAILING_TAG_RE = /\s*<\/SYSTEM_MESSAGE>\s*$/i;
@@ -17,4 +21,90 @@ export function parseAntigravitySubagentMessage(text: string): AntigravitySubage
   if (!content) return undefined;
   const cleaned = (content[1] ?? '').replace(TRAILING_TAG_RE, '').trim();
   return { childId: sender[1], text: cleaned };
+}
+
+export interface IdleTranscriptWatchState {
+  disposed: boolean;
+  started: boolean;
+  turnActive: boolean;
+  postCancel: boolean;
+  subagentBindingPending: boolean;
+  backgroundPending: boolean;
+}
+
+export function canResumeIdleTranscriptWatch(s: IdleTranscriptWatchState): boolean {
+  return !s.disposed && s.started && !s.turnActive && !s.postCancel && !s.subagentBindingPending && s.backgroundPending;
+}
+
+export interface SelfResumedBusyState {
+  pendingPermissions: number;
+  questionFlows: number;
+  liveTools: number;
+  hasTurnResponse: boolean;
+  waitingOnStall: boolean;
+}
+
+export function isSelfResumedTurnBusy(s: SelfResumedBusyState): boolean {
+  return s.pendingPermissions > 0 || s.questionFlows > 0 || s.liveTools > 0 || s.hasTurnResponse || s.waitingOnStall;
+}
+
+export interface AntigravityContinuationHost {
+  adoptionBlocked: () => boolean;
+  noteSuppressedFrame: (turnId: number) => void;
+  turnId: () => number;
+  continuationInFlight: () => boolean;
+  setContinuationInFlight: (active: boolean) => void;
+  disposed: () => boolean;
+  started: () => boolean;
+  sessionId: () => string | undefined;
+  turnActive: () => boolean;
+  selfResumed: () => boolean;
+  hasTurnResponse: () => boolean;
+  transcriptProjecting: () => boolean;
+  stopTranscriptWatcher: () => void;
+  clearIdleSuppressed: () => void;
+  clearSelfResumedQuiet: () => void;
+  startSelfResumedTurn: () => void;
+  markPromptDispatch: () => void;
+  dispatchContinuePrompt: (sessionId: string) => Promise<PromptResponse>;
+  attachTurnResponse: (response: Promise<PromptResponse>) => Promise<void>;
+  finishTurnError: () => void;
+}
+
+/** 唤醒回合交互挂起时的 continuation prompt 接管：复用已打开的 self-resumed 转录回合或开启新合成回合，避免重复开卡或双发 turn.started。 */
+export async function runAntigravityInteractionContinuation(host: AntigravityContinuationHost): Promise<void> {
+  if (host.adoptionBlocked()) {
+    host.noteSuppressedFrame(host.turnId());
+    return;
+  }
+  const sessionId = host.sessionId();
+  if (host.continuationInFlight() || host.disposed() || !host.started() || !sessionId) return;
+  const continuingMidTurn = host.turnActive() && host.selfResumed() && !host.hasTurnResponse();
+  if (host.turnActive() && !continuingMidTurn) return;
+  host.setContinuationInFlight(true);
+  try {
+    log.info('engine.antigravity', 'attaching continuation prompt for stalled interaction', {
+      nextTurnId: continuingMidTurn ? host.turnId() : host.turnId() + 1,
+      midTurn: continuingMidTurn,
+    });
+    host.clearIdleSuppressed();
+    host.clearSelfResumedQuiet();
+    if (continuingMidTurn) {
+      if (host.transcriptProjecting()) host.stopTranscriptWatcher();
+    } else {
+      host.startSelfResumedTurn();
+    }
+    host.markPromptDispatch();
+    let response: Promise<PromptResponse>;
+    try {
+      response = host.dispatchContinuePrompt(sessionId);
+    } catch (err) {
+      log.error('engine.antigravity', 'interaction continuation prompt dispatch failed', undefined, err);
+      if (host.turnActive()) host.finishTurnError();
+      return;
+    }
+    await host.attachTurnResponse(response);
+  } finally {
+    host.setContinuationInFlight(false);
+  }
 }

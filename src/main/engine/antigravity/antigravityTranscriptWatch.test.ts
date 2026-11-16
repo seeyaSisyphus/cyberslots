@@ -530,4 +530,84 @@ describe('antigravityTranscriptWatch', () => {
     watcher.pollOnce(1_000);
     expect(events).toEqual([]);
   });
+
+  it('yolo 模式下唤醒回合中段出现 ask_question 仍武装 stall 检测且不延误普通工具卡', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-yolo-midturn-ask');
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher(
+      {
+        sessionId: () => sessionId,
+        cwd: '/repo',
+        acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+        skipPermissions: () => true,
+        isBusyOnAcp: () => false,
+        hasBackgroundPending: () => false,
+        isSubagentMessageConsumed: () => false,
+        onTaskCompletion: (task) => events.push(`task:${task.taskId}`),
+        onSubagentMessage: () => {},
+        onOpenTurn: () => events.push('open'),
+        onThinking: (text) => events.push(`thinking:${text}`),
+        onText: (text) => events.push(`text:${text}`),
+        onToolCall: (u, isUpdate) => events.push(`${isUpdate ? 'tool_up' : 'tool'}:${u.title}:${u.status}`),
+        onTurnComplete: () => events.push('done'),
+        onInteractionStall: () => events.push('stall'),
+      },
+      { stallMs: 2_000 },
+    );
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 1,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${sessionId}/task-1 content=Task id "${sessionId}/task-1" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'git status' } }],
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'clean',
+        },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+    watcher.pollOnce(1_000);
+    expect(events).toEqual([`task:${sessionId}/task-1`, 'open', 'tool:git status:in_progress', 'tool_up:undefined:completed']);
+    expect(watcher.isProjectingTurn).toBe(true);
+
+    // 回合中段出现 ask_question：不提前广播重复卡片/思考，等 stallMs 到期后触发 onInteractionStall
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 4,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        thinking: 'ASK_THOUGHT',
+        tool_calls: [{ name: 'ask_question', args: { questions: '[]' } }],
+      }) + '\n',
+      'utf8',
+    );
+    watcher.pollOnce(1_100);
+    expect(watcher.isWaitingOnStall).toBe(true);
+    expect(events.filter((e) => e.includes('ask_question') || e.includes('ASK_THOUGHT') || e === 'stall')).toEqual([]);
+
+    watcher.pollOnce(2_000);
+    expect(events.includes('stall')).toBe(false);
+
+    watcher.pollOnce(3_150);
+    expect(watcher.isWaitingOnStall).toBe(false);
+    expect(events.at(-1)).toBe('stall');
+  });
 });
