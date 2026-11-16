@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-15",
-  "reason": "Phase 1B ratchet: freeze legacy raw turn.ended and session.status emits; zero new lifecycle bypasses",
+  "updatedAt": "2026-11-16",
+  "reason": "Phase 1B: migrate omp onto TurnLifecycleKernel and clear ompControlPlane/ompTurnLifecycle bypasses",
   "files": {
     "src/main/engine/antigravity/antigravityTurnEnd.ts": {
       "raw": 0,
@@ -67,19 +67,6 @@
       "terminal": 0,
       "rawSessionStatus": 1,
       "fingerprint": "1d0b0c332a3a9b29"
-    },
-    "src/main/engine/omp/ompControlPlane.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawSessionStatus": 7,
-      "fingerprint": "60304ad444d9a9d8"
-    },
-    "src/main/engine/omp/ompTurnLifecycle.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawTurnEnded": 1,
-      "rawSessionStatus": 2,
-      "fingerprint": "fd531ebc430e685b"
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "raw": 0,

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel } from '../ir';
+import { TurnLifecycleKernel } from '../ir';
 import { SettledTools } from '../toolCard';
 import { OmpCompactCards } from './compactCard';
 import { OmpRuntimeSync } from './ompRuntimeSync';
@@ -9,7 +9,9 @@ import { OmpRuntimeSync } from './ompRuntimeSync';
 function setup() {
   const events: EngineEvent[] = [];
   const settled = new SettledTools();
-  const kernel = new CanonicalLifecycleKernel({
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'rs-test',
+    engine: 'omp',
     emit: (e) => events.push(e),
     toolCardOptions: { getCwd: () => '/tmp/project', settled },
   });
@@ -43,7 +45,7 @@ function setup() {
   });
 
   sync = new OmpRuntimeSync({
-    emit: (e) => events.push(e),
+    ingest: (f) => kernel.ingest(f),
     compactCards,
     getInitialModelId: () => 'openai/gpt-5',
     getResumeSessionIdOpt: () => undefined,

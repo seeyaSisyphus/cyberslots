@@ -12,9 +12,6 @@
 import type { ToolCallContent, ToolCallStatus, UsageInfo } from '@shared/types';
 import { endsWithToolCallEcho } from '@shared/mdFence';
 import { classifyOmpCompactRejection } from '@shared/compaction';
-import type { captureTaskPrompt as CaptureTaskPromptFn } from '@shared/subagentTranscript';
-import { shellCommandTitle } from '@shared/shellCommand';
-import { ompToolKind } from '@shared/ompTool';
 import {
   detectOmpTextToolTranscriptStall,
   TEXT_SINCE_TOOL_CAP,
@@ -25,10 +22,9 @@ import { OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { PromptTurnHandle, TurnLifecycleKernel } from '../ir';
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { QuestionSettleReason } from '../lifecycle/questionFlowController';
-import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import type { TurnUsageAccumulator } from '../turnUsage';
 import type { TurnWatchdog } from '../turnWatchdog';
@@ -38,13 +34,13 @@ import type { OmpBackgroundJobs } from './ompBackgroundJobs';
 import type { OmpControlPlane } from './ompControlPlane';
 import type { OmpSubagentBatch } from './ompSubagentBatch';
 import type { OmpSubagentCoordinator } from './ompSubagentCoordinator';
+import { decodeOmpToolCardPayload } from './ompWireDecoder';
 import {
   type ActiveTurn,
   CONTROL_REQUEST_TIMEOUT_MS,
   GENERATION_FAILED_RE,
   type TurnFailure,
   asyncJobOf,
-  batchTaskOf,
   isRecord,
   num,
   parseTaskResultEnvelopes,
@@ -55,11 +51,18 @@ import {
 import type { OmpFrame, OmpTransport } from './rpcTransport';
 import { resultText, toolResultLocationsFor } from './toolResult';
 
+export interface OmpPendingPrompt {
+  id: string;
+  turnId: number;
+  handle: PromptTurnHandle;
+  rejectedError?: Error;
+  cancelledBeforeAwait?: boolean;
+}
+
 export interface OmpTurnLifecycleHost {
-  readonly emit: EngineEventSink;
+  readonly kernel: TurnLifecycleKernel;
   readonly turnWatchdog: TurnWatchdog;
   readonly turnUsage: TurnUsageAccumulator;
-  readonly toolCards: ToolCardController;
   readonly bgLedger: BackgroundLedger;
   readonly approvalMode: OmpApprovalMode;
   readonly background: OmpBackgroundJobs;
@@ -67,7 +70,6 @@ export interface OmpTurnLifecycleHost {
   readonly subagentCoord: OmpSubagentCoordinator;
   readonly controlPlane: OmpControlPlane;
   getCwd: () => string;
-  captureTaskPrompt: typeof CaptureTaskPromptFn;
   getLastUsageUsed: () => number | undefined;
   getEffectiveContextWindow: () => number | undefined;
   requireTransport: () => Pick<OmpTransport, 'request'>;
@@ -87,9 +89,7 @@ export class OmpTurnLifecycle {
   promptSettled = false;
   turnId = 0;
   activeTurn: ActiveTurn | undefined;
-  pendingPrompt:
-    | { id: string; turnId: number; resolve: () => void; reject: (error: Error) => void }
-    | undefined;
+  pendingPrompt: OmpPendingPrompt | undefined;
   readonly toolTitles = new Map<string, string>();
 
   private currentMessageId: string | undefined;
@@ -105,7 +105,13 @@ export class OmpTurnLifecycle {
 
   constructor(private readonly host: OmpTurnLifecycleHost) {
     this.toolPlaceholders = new OmpToolPlaceholderFilter({
-      emit: (event) => this.host.emit(event),
+      emit: (event) =>
+        this.host.kernel.ingest({
+          kind: event.type,
+          turnId: event.turnId,
+          text: event.text,
+          ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
+        }),
       accumulateText: (text) => this.accumulateTurnText(text),
     });
   }
@@ -121,7 +127,35 @@ export class OmpTurnLifecycle {
     return this.openTurn(host);
   }
 
-  openTurn(host: boolean): number {
+  beginPrompt(promptId: string): OmpPendingPrompt {
+    this.openTurn(true, promptId);
+    return this.pendingPrompt!;
+  }
+
+  async waitPromptSettled(pendingRef: OmpPendingPrompt): Promise<void> {
+    const outcome = await pendingRef.handle.whenSettled();
+    if (this.pendingPrompt === pendingRef) this.pendingPrompt = undefined;
+    if (outcome.status !== 'commandRejected' || pendingRef.cancelledBeforeAwait || outcome.reason === 'disposed') {
+      return;
+    }
+    throw pendingRef.rejectedError ?? new Error(outcome.reason);
+  }
+
+  abortUnsentPrompt(pendingRef: OmpPendingPrompt, reason: string): void {
+    pendingRef.cancelledBeforeAwait = true;
+    if (this.pendingPrompt === pendingRef) this.pendingPrompt = undefined;
+    pendingRef.handle.reject(reason);
+  }
+
+  rejectPendingPrompt(error: Error, reason = error.message): void {
+    const pending = this.pendingPrompt;
+    if (!pending) return;
+    this.pendingPrompt = undefined;
+    pending.rejectedError = error;
+    pending.handle.reject(reason);
+  }
+
+  openTurn(host: boolean, promptId?: string): number {
     this.turnId += 1;
     const id = this.turnId;
     this.host.turnUsage.reset();
@@ -133,8 +167,13 @@ export class OmpTurnLifecycle {
     this.turnDurationObservedMs = undefined;
     this.activeTurn = { id, host, startedAt: Date.now(), backgroundPending: false };
     this.host.turnWatchdog.arm();
-    this.host.emit({ type: 'turn.started', turnId: id });
-    this.host.emit({ type: 'session.status', status: 'running' });
+    if (host) {
+      const handle = this.host.kernel.beginPrompt({ turnId: id });
+      this.pendingPrompt = { id: promptId ?? `turn-${id}`, turnId: id, handle };
+    } else {
+      this.host.kernel.emitTurnStarted(id);
+      this.host.kernel.setStatus('running');
+    }
     return id;
   }
 
@@ -341,8 +380,8 @@ export class OmpTurnLifecycle {
     const retryId = errorId !== undefined ? `omp-retry-${errorId}` : 'omp-retry';
     this.engineRetryId = retryId;
     this.engineRetryAttempts = attempt;
-    this.host.emit({
-      type: 'turn.retry.scheduled',
+    this.host.kernel.ingest({
+      kind: 'turn.retry.scheduled',
       turnId,
       retryId,
       attempt,
@@ -360,11 +399,11 @@ export class OmpTurnLifecycle {
     this.engineRetryAttempts = 0;
     const attempts = num(frame.attempt) ?? 1;
     if (frame.success === true) {
-      this.host.emit({ type: 'turn.retry.recovered', turnId: this.ensureTurn(false), retryId, attempts, source: 'engine' });
+      this.host.kernel.ingest({ kind: 'turn.retry.recovered', turnId: this.ensureTurn(false), retryId, attempts, source: 'engine' });
       return;
     }
-    this.host.emit({
-      type: 'turn.retry.exhausted',
+    this.host.kernel.ingest({
+      kind: 'turn.retry.exhausted',
       turnId: this.ensureTurn(false),
       retryId,
       attempts,
@@ -412,8 +451,7 @@ export class OmpTurnLifecycle {
     this.currentMessageId = undefined;
     const usage = this.finishUsage();
     const durationMs = Date.now() - turn.startedAt;
-    this.host.emit({
-      type: 'turn.ended',
+    this.host.kernel.emitTurnEnded({
       turnId: turn.id,
       stopReason: finalStop,
       ...(usage ? { usage } : {}),
@@ -423,11 +461,10 @@ export class OmpTurnLifecycle {
       ...(extra.backgroundKind ? { backgroundKind: extra.backgroundKind } : {}),
       ...(extra.showStats ? { showStats: true } : {}),
     });
-    this.host.emit({ type: 'session.status', status: 'idle' });
+    this.host.kernel.setStatus('idle');
     const pending = this.pendingPrompt;
     if (pending && pending.turnId === turn.id) {
       this.pendingPrompt = undefined;
-      pending.resolve();
     }
     this.host.approvalMode.turnSettled();
     void this.host.refreshContextUsage(undefined);
@@ -461,8 +498,8 @@ export class OmpTurnLifecycle {
       if (!isRecord(block) || block.type !== 'thinking' || block.narration !== true) continue;
       const text = str(block.thinking);
       if (text === undefined) continue;
-      this.host.emit({
-        type: 'thinking.promote',
+      this.host.kernel.ingest({
+        kind: 'thinking.promote',
         turnId,
         text,
         ...(messageId !== undefined ? { messageId } : {}),
@@ -576,35 +613,19 @@ export class OmpTurnLifecycle {
     extra: { title?: string; status?: ToolCallStatus; content?: ToolCallContent; locations?: readonly string[] },
   ): void {
     if (this.host.batch.batchTaskParents.has(toolCallId)) return;
-    const isTask = toolName === 'task';
-    const rawTitle = extra.title;
-    const cleaned =
-      rawTitle !== undefined && rawTitle !== ''
-        ? shellCommandTitle(rawTitle, { cwd: this.host.getCwd() }) || rawTitle
-        : undefined;
-    let content = extra.content;
-    if (isTask && args) {
-      if (!content?.taskPrompt) {
-        const captured = this.host.captureTaskPrompt(args.task) ?? this.host.captureTaskPrompt(batchTaskOf(args));
-        if (captured) content = { ...(content ?? {}), ...captured };
-      }
-    }
-    const toolKind = ompToolKind(toolName);
-    const mode =
-      extra.status === 'completed' || extra.status === 'failed' || extra.status === 'canceled'
-        ? 'snapshot'
-        : 'patch';
-    this.host.toolCards.emitUpsert({
-      mode,
-      turnId,
-      toolCallId,
-      ...(cleaned !== undefined ? { title: cleaned } : {}),
-      toolKind,
-      ...(toolName ? { toolName } : {}),
-      ...(extra.status !== undefined ? { status: extra.status } : {}),
-      ...(content !== undefined ? { content } : {}),
-      ...(extra.locations !== undefined ? { locations: extra.locations } : {}),
-    });
+    this.host.kernel.ingest(
+      decodeOmpToolCardPayload({
+        turnId,
+        toolCallId,
+        toolName,
+        cwd: this.host.getCwd(),
+        ...(args !== undefined ? { args } : {}),
+        ...(extra.title !== undefined ? { title: extra.title } : {}),
+        ...(extra.status !== undefined ? { status: extra.status } : {}),
+        ...(extra.content !== undefined ? { content: extra.content } : {}),
+        ...(extra.locations !== undefined ? { locations: extra.locations } : {}),
+      }),
+    );
   }
 
   private settleEngineRetry(stopReason: string): void {
@@ -613,10 +634,10 @@ export class OmpTurnLifecycle {
     const turnId = this.activeTurn?.id ?? this.turnId;
     const attempts = Math.max(1, this.engineRetryAttempts);
     if (stopReason === 'cancelled') {
-      this.host.emit({ type: 'turn.retry.cancelled', turnId, retryId });
+      this.host.kernel.ingest({ kind: 'turn.retry.cancelled', turnId, retryId });
     } else if (stopReason === 'error') {
-      this.host.emit({
-        type: 'turn.retry.exhausted',
+      this.host.kernel.ingest({
+        kind: 'turn.retry.exhausted',
         turnId,
         retryId,
         attempts,
@@ -624,7 +645,7 @@ export class OmpTurnLifecycle {
         source: 'engine',
       });
     } else {
-      this.host.emit({ type: 'turn.retry.recovered', turnId, retryId, attempts, source: 'engine' });
+      this.host.kernel.ingest({ kind: 'turn.retry.recovered', turnId, retryId, attempts, source: 'engine' });
     }
     this.engineRetryId = undefined;
     this.engineRetryAttempts = 0;

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { BackgroundLedger } from '../backgroundLedger';
+import { TurnLifecycleKernel } from '../ir';
 import { SettledTools, buildToolCard } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { OmpBackgroundJobs } from './ompBackgroundJobs';
@@ -11,6 +12,11 @@ import { OmpSubagentCoordinator } from './ompSubagentCoordinator';
 function setup() {
   const events: EngineEvent[] = [];
   const settledTools = new SettledTools();
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'coord-test',
+    engine: 'omp',
+    emit: (e) => events.push(e),
+  });
   const turnUsage = new TurnUsageAccumulator();
   const bgLedger = new BackgroundLedger({ emit: () => {}, log: () => {} }, { pendingChannel: false });
   let coord!: OmpSubagentCoordinator;
@@ -28,7 +34,7 @@ function setup() {
 
   const background = new OmpBackgroundJobs({
     bgLedger,
-    emit: (e) => events.push(e),
+    ingest: (f) => kernel.ingest(f),
     getSpawnGen: () => 1,
     getToolTitle: () => undefined,
     findViewByEngineId: (id) => batch.findViewByEngineId(id),

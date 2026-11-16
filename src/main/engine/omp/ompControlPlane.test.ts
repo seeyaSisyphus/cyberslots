@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { TurnLifecycleKernel } from '../ir';
 import { TurnWatchdog } from '../turnWatchdog';
 import { OmpApprovalMode } from './approvalMode';
 import { OmpControlPlane } from './ompControlPlane';
@@ -10,6 +11,11 @@ function setup(unattended = false) {
   const events: EngineEvent[] = [];
   const sent: OmpFrame[] = [];
   const requestMock = vi.fn().mockResolvedValue({ success: true });
+  const kernel = new TurnLifecycleKernel({
+    sessionId: 'cp-test',
+    engine: 'omp',
+    emit: (e) => events.push(e),
+  });
   const turnWatchdog = new TurnWatchdog(() => 5, () => {}, () => {});
   const approvalMode = new OmpApprovalMode('default', {
     hasActiveTurn: () => true,
@@ -25,7 +31,7 @@ function setup(unattended = false) {
   });
 
   const cp = new OmpControlPlane({
-    emit: (e) => events.push(e),
+    kernel,
     turnWatchdog,
     approvalMode,
     getCwd: () => '/tmp/project',

@@ -7,11 +7,12 @@
  *  - `<task-result>` 增量扫描去重与 `session_settled`/`dispose`/`exit` 的 lost 收口。
  */
 
-import type { EngineEvent, SubagentTranscriptEntry, ToolCallStatus } from '@shared/types';
+import type { SubagentTranscriptEntry, ToolCallStatus } from '@shared/types';
 import type { BackgroundTaskKind, BackgroundTaskView } from '@shared/backgroundTask';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import type { CanonicalFrameSink } from '../ir';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { SUBAGENT_LINE_MAX } from '../subagentStream';
 import { OMP_ENGINE_ID, ompAudit } from './identity';
@@ -33,7 +34,7 @@ import {
 
 export interface OmpBackgroundJobsHost {
   readonly bgLedger: BackgroundLedger;
-  emit: (event: EngineEvent) => void;
+  ingest: CanonicalFrameSink;
   getSpawnGen: () => number;
   getToolTitle: (toolCallId: string) => string | undefined;
   findViewByEngineId: (id: string) => SubagentView | undefined;
@@ -232,8 +233,8 @@ export class OmpBackgroundJobs {
       ...(view.agentType !== undefined ? { agentType: view.agentType } : {}),
       ...(view.model !== undefined ? { model: view.model } : {}),
     };
-    this.host.emit({
-      type: 'background.task.upsert',
+    this.host.ingest({
+      kind: 'background.task.upsert',
       task: {
         id: taskId,
         engine: OMP_ENGINE_ID,
@@ -289,8 +290,8 @@ export class OmpBackgroundJobs {
       ...(eventCount !== undefined ? { toolCount: eventCount } : {}),
     };
     const toolCallId = this.subagentLinkToolCallId(view);
-    this.host.emit({
-      type: 'background.task.upsert',
+    this.host.ingest({
+      kind: 'background.task.upsert',
       task: {
         id: taskId,
         engine: OMP_ENGINE_ID,
@@ -323,8 +324,8 @@ export class OmpBackgroundJobs {
     if (!this.bgTaskSigs.delete(taskId)) return;
     const error = errorTextOf(detail);
     const exitCode = detail ? num(detail.exitCode) : undefined;
-    this.host.emit({
-      type: 'background.task.settled',
+    this.host.ingest({
+      kind: 'background.task.settled',
       taskId,
       status: backgroundStatusFromTerminal(rawStatus),
       ...(exitCode !== undefined ? { exitCode } : {}),
@@ -342,8 +343,8 @@ export class OmpBackgroundJobs {
     if (this.bgAsyncTaskIds.has(taskId)) return;
     this.bgAsyncTaskIds.add(taskId);
     const kind: BackgroundTaskKind = type === 'bash' ? 'shell' : 'job';
-    this.host.emit({
-      type: 'background.task.upsert',
+    this.host.ingest({
+      kind: 'background.task.upsert',
       task: {
         id: taskId,
         engine: OMP_ENGINE_ID,
@@ -363,7 +364,7 @@ export class OmpBackgroundJobs {
   settleAsyncBackgroundTask(jobId: string, rawState: string | undefined): void {
     const taskId = this.asyncTaskId(jobId);
     if (!this.bgAsyncTaskIds.delete(taskId)) return;
-    this.host.emit({ type: 'background.task.settled', taskId, status: backgroundStatusFromAsyncState(rawState) });
+    this.host.ingest({ kind: 'background.task.settled', taskId, status: backgroundStatusFromAsyncState(rawState) });
   }
 
   settleLostBackgroundTasks(reason?: string): void {
@@ -372,7 +373,7 @@ export class OmpBackgroundJobs {
     for (const view of this.host.getSubagents()) {
       const taskId = this.subagentTaskId(view);
       const reported = this.bgTaskSigs.delete(taskId);
-      if (reported) this.host.emit({ type: 'background.task.settled', taskId, status: 'lost', error });
+      if (reported) this.host.ingest({ kind: 'background.task.settled', taskId, status: 'lost', error });
       if (view.terminated) continue;
       const shouldSettle = view.splitCard ? !view.resultSettled : view.detached === true;
       if (!shouldSettle) continue;
@@ -400,7 +401,7 @@ export class OmpBackgroundJobs {
     }
     for (const taskId of [...this.bgAsyncTaskIds]) {
       this.bgAsyncTaskIds.delete(taskId);
-      this.host.emit({ type: 'background.task.settled', taskId, status: 'lost', error });
+      this.host.ingest({ kind: 'background.task.settled', taskId, status: 'lost', error });
     }
     if (lostViews.length > 0) this.host.harvestSubagentUsage();
   }

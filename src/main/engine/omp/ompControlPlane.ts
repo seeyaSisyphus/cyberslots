@@ -11,7 +11,7 @@ import { ASK_BACK_OPTION_ID, type PermissionOptionView } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { EngineEventSink } from '../EngineAdapter';
+import type { TurnLifecycleKernel } from '../ir';
 import {
   QuestionFlowController,
   type QuestionSettleReason,
@@ -55,7 +55,7 @@ import {
 } from './ompWire';
 
 export interface OmpControlPlaneHost {
-  readonly emit: EngineEventSink;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
   readonly turnWatchdog: TurnWatchdog;
   readonly approvalMode: OmpApprovalMode;
   getCwd: () => string;
@@ -91,7 +91,17 @@ export class OmpControlPlane {
   private readonly pendingHostCalls = new Map<string, PendingHostCall>();
 
   constructor(private readonly host: OmpControlPlaneHost) {
-    this.questions = new QuestionFlowController<AskFlow>({ emit: host.emit });
+    this.questions = new QuestionFlowController<AskFlow>({
+      emit: (event) => {
+        if (event.type !== 'permission.resolved') return;
+        this.host.kernel.ingest({
+          kind: 'permission.resolved',
+          requestId: event.requestId,
+          ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
+          ...(event.note !== undefined ? { note: event.note } : {}),
+        });
+      },
+    });
   }
 
   pendingApprovalIds(): string[] {
@@ -144,7 +154,7 @@ export class OmpControlPlane {
       const message = str(frame.message);
       if (message) {
         if (str(frame.notifyType) === 'error') this.host.emitError('engine', message, 'omp-notify-error');
-        else this.host.emit({ type: 'system.notice', turnId: -1, text: message });
+        else this.host.kernel.ingest({ kind: 'system.notice', turnId: -1, text: message });
       }
       return;
     }
@@ -181,15 +191,15 @@ export class OmpControlPlane {
   withdrawPendingInputs(reason: QuestionSettleReason = 'cancel'): void {
     for (const [requestId] of this.pendingApprovals) {
       this.respondUi(requestId, { cancelled: true });
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
     }
     this.questions.settleOpen(reason, { clearFlows: false });
     for (const [uiId, flow] of this.questions.flowsIterable()) {
       this.respondUi(uiId, { cancelled: true });
       for (let idx = 0; idx < flow.questions.length; idx += 1) {
         const requestId = `${uiId}#${idx}`;
-        this.host.emit({
-          type: 'permission.resolved',
+        this.host.kernel.ingest({
+          kind: 'permission.resolved',
           requestId,
           ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
         });
@@ -197,8 +207,8 @@ export class OmpControlPlane {
     }
     for (const [requestId, pending] of this.pendingSingles) {
       this.respondUi(pending.uiId, { cancelled: true });
-      this.host.emit({
-        type: 'permission.resolved',
+      this.host.kernel.ingest({
+        kind: 'permission.resolved',
         requestId,
         ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
       });
@@ -369,7 +379,7 @@ export class OmpControlPlane {
 
   private withdrawRequest(requestId: string): void {
     if (this.pendingApprovals.delete(requestId)) {
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
       this.host.turnWatchdog.resume();
       return;
     }
@@ -378,8 +388,8 @@ export class OmpControlPlane {
       this.questions.dropStep(requestId);
       this.questions.deleteFlow(step.flowId);
       this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
-      this.host.emit({
-        type: 'permission.resolved',
+      this.host.kernel.ingest({
+        kind: 'permission.resolved',
         requestId,
         ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
       });
@@ -391,7 +401,7 @@ export class OmpControlPlane {
         settleOutcome: 'cancelled',
         skipOptionId: SKIP_OPTION_ID,
         emitResolved: (settled, echo) => {
-          this.host.emit({ type: 'permission.resolved', requestId: settled.requestId, ...(echo ?? {}) });
+          this.host.kernel.ingest({ kind: 'permission.resolved', requestId: settled.requestId, ...(echo ?? {}) });
         },
       });
       this.host.turnWatchdog.resume();
@@ -401,8 +411,8 @@ export class OmpControlPlane {
     if (single) {
       this.pendingSingles.delete(requestId);
       this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
-      this.host.emit({
-        type: 'permission.resolved',
+      this.host.kernel.ingest({
+        kind: 'permission.resolved',
         requestId,
         ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
       });
@@ -427,8 +437,8 @@ export class OmpControlPlane {
     this.host.turnWatchdog.pause();
     const turnId = this.host.getTurnId();
     const body = approvalBody(descriptor);
-    this.host.emit({
-      type: 'permission.request',
+    this.host.kernel.ingest({
+      kind: 'permission.request',
       turnId,
       requestId: id,
       isQuestion: false,
@@ -436,7 +446,7 @@ export class OmpControlPlane {
       ...(body ? { body } : {}),
       options: approvalOptionViews(options),
     });
-    this.host.emit({ type: 'session.status', status: 'awaiting' });
+    this.host.kernel.setStatus('awaiting');
   }
 
   private answerApproval(
@@ -460,8 +470,8 @@ export class OmpControlPlane {
         ompAudit('protocol-mismatch', 'permission-option-unmapped', { requestId, optionId: selected });
       }
     }
-    this.host.emit({ type: 'permission.resolved', requestId, optionId: selected, note });
-    if (this.host.hasActiveTurn()) this.host.emit({ type: 'session.status', status: 'running' });
+    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, optionId: selected, note });
+    if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
   }
 
   private onAskRequest(id: string, frame: OmpFrame): void {
@@ -522,7 +532,7 @@ export class OmpControlPlane {
       ...(bodyLines.length > 0 ? { body: bodyLines.join('\n') } : {}),
       options,
     });
-    this.host.emit({ type: 'session.status', status: 'awaiting' });
+    this.host.kernel.setStatus('awaiting');
   }
 
   private answerAskStep(
@@ -549,7 +559,7 @@ export class OmpControlPlane {
         return;
       }
       const { echo } = this.questions.recordAnswer(requestId, { selected: [] }, 'answered', SKIP_OPTION_ID);
-      this.host.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
       if (flow.questions.length > idx + 1) this.surfaceAskStep(flow, idx + 1);
       else this.finishAskFlow(flow);
       return;
@@ -560,9 +570,9 @@ export class OmpControlPlane {
       this.questions.dropStep(requestId);
       this.questions.deleteFlow(flow.uiId);
       this.respondUi(flow.uiId, { cancelled: true });
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
       this.settleOpenQuestions('cancel');
-      if (this.host.hasActiveTurn()) this.host.emit({ type: 'session.status', status: 'running' });
+      if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
       return;
     }
 
@@ -581,7 +591,7 @@ export class OmpControlPlane {
       'answered',
       SKIP_OPTION_ID,
     );
-    this.host.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
+    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
 
     if (idx + 1 < flow.questions.length) {
       this.surfaceAskStep(flow, idx + 1);
@@ -600,7 +610,7 @@ export class OmpControlPlane {
     });
     this.questions.deleteFlow(flow.uiId);
     this.respondUi(flow.uiId, { answers });
-    if (this.host.hasActiveTurn()) this.host.emit({ type: 'session.status', status: 'running' });
+    if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
   }
 
   private onSingleValueRequest(id: string, frame: OmpFrame): void {
@@ -637,7 +647,7 @@ export class OmpControlPlane {
       ...(bodyParts.length > 0 ? { body: bodyParts.join('\n') } : {}),
       options,
     });
-    this.host.emit({ type: 'session.status', status: 'awaiting' });
+    this.host.kernel.setStatus('awaiting');
   }
 
   private answerSingleQuestion(
@@ -683,8 +693,8 @@ export class OmpControlPlane {
             ...(noteText === undefined ? {} : { note: noteText }),
           }
         : this.questions.echo(requestId, SKIP_OPTION_ID);
-    this.host.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
-    if (this.host.hasActiveTurn()) this.host.emit({ type: 'session.status', status: 'running' });
+    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+    if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
   }
 
   private async executeHostCall(pending: PendingHostCall, args: Record<string, unknown>): Promise<void> {
