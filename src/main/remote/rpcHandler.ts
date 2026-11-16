@@ -8,7 +8,8 @@
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { app } from 'electron';
-import { type AppSettings, type EngineId, type SessionMeta, type SubagentApplyStatus, coerceEngineId } from '@shared/types';
+import { type AppSettings, type SessionMeta, type SubagentApplyStatus, coerceEngineId } from '@shared/types';
+import { ENGINE_MANIFESTS, type EngineModelCatalogSource } from '@shared/engines';
 import { engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { antigravityAccountRpc, hydrateAntigravityAccountCatalog, warmAntigravityAccountCatalog } from './antigravityAccounts';
 import { antigravityWarmupRpc } from './antigravityWarmupRpc';
@@ -726,15 +727,15 @@ export class RpcHandler {
           ...(cat && !cat.error ? { catalog: cat.models } : {}),
         };
       };
-      const hydrators: Record<EngineId, () => Promise<HydratedCatalog>> = {
-        codex: async () => {
+      const hydrators: Record<EngineModelCatalogSource, () => Promise<HydratedCatalog>> = {
+        'codex-config': async () => {
           const models = snap.codex.catalogModels;
           const entry = models?.find((m) => m.slug === meta.modelId);
           const efforts = entry?.efforts ?? CODEX_FALLBACK_EFFORTS;
           const defaultEffort = [snap.codex.reasoningEffort, entry?.defaultEffort, 'medium'].find((e) => e && efforts?.includes(e)) ?? efforts[efforts.length - 1];
           return { efforts, defaultEffort, ...(models ? { catalog: models } : {}) };
         },
-        kimi: async () => {
+        'kimi-catalog': async () => {
           // KAP 目录是引擎权威面（含未在 config.toml 声明过的模型）：展示名与思考
           // 档位同源取一次（server 级共享缓存）。目录缺该 id（用户自建别名）时回落
           // config 别名表 —— 别名即展示名，alias/model 两个键都命中。
@@ -762,9 +763,9 @@ export class RpcHandler {
           }
           return { efforts, defaultEffort, catalog };
         },
-        claude: async () => ({ efforts: CLAUDE_EFFORTS, defaultEffort: 'max' }),
-        omp: async () => hydrateFromRuntimeCatalog(() => fetchOmpCatalogCached()),
-        pi: async () => {
+        'claude-aliases': async () => ({ efforts: CLAUDE_EFFORTS, defaultEffort: 'max' }),
+        'omp-catalog': async () => hydrateFromRuntimeCatalog(() => fetchOmpCatalogCached()),
+        'pi-probe': async () => {
           const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
           const piCatalog = getPiCatalog();
           return {
@@ -781,7 +782,7 @@ export class RpcHandler {
             })),
           };
         },
-        antigravity: () =>
+        'antigravity-probe': () =>
           hydrateAntigravityAccountCatalog(
             this.deps.settings.get().antigravityCliPath,
             meta.antigravityAccountSlot,
@@ -789,7 +790,7 @@ export class RpcHandler {
             settleSegment,
             (modelId, catalogKey) => this.deps.sessions.engineEffortsFor(meta.engine, modelId, catalogKey),
           ),
-        qoder: async () => {
+        'qoder-probe': async () => {
           const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
           const q = getQoderCatalog();
           return {
@@ -803,10 +804,11 @@ export class RpcHandler {
             })),
           };
         },
-        opencode: () => hydrateFromRuntimeCatalog(this.deps.opencodeHost ? () => this.deps.opencodeHost!.getCatalog(false) : undefined),
-        dsh: () => hydrateFromRuntimeCatalog(this.deps.dshCatalog ? () => this.deps.dshCatalog!.get(false) : undefined),
+        'opencode-catalog': () => hydrateFromRuntimeCatalog(this.deps.opencodeHost ? () => this.deps.opencodeHost!.getCatalog(false) : undefined),
+        'dsh-catalog': () => hydrateFromRuntimeCatalog(this.deps.dshCatalog ? () => this.deps.dshCatalog!.get(false) : undefined),
       };
-      const { efforts, defaultEffort, catalog } = await (hydrators[meta.engine]?.() ?? Promise.resolve({} as HydratedCatalog));
+      const source = ENGINE_MANIFESTS[meta.engine].modelCatalogSource;
+      const { efforts, defaultEffort, catalog } = await hydrators[source]();
       if (efforts?.length) this.deps.service.setThinkingFallback(meta.engine, meta.modelId, efforts, defaultEffort);
       if (catalog) {
         this.deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));

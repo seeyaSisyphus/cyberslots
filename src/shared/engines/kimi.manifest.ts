@@ -26,6 +26,7 @@ export const KIMI_MANIFEST = {
   usesCatalogProvider: true,
   stripsModelPrefix: false,
   canonicalizesModelId: false,
+  subagentCapability: { level: 'unified', scope: 'global', restartScope: 'server' },
   subagentModelSyntax: 'kimi-alias',
   sidechatIsolation: 'guard',
   raceReadOnlyMode: { permissionMode: 'auto', planMode: false },
@@ -39,4 +40,14 @@ export const KIMI_MANIFEST = {
   hidesApproxTokens: true,
   glyphScale: 0.911,
   defaultCliChannel: 'npm',
+  documentChannel: 'kimiKap',
+  cwdBoundResume: false,
+  hydratesRemoteCatalog: false,
+  hydratesThinkingFallback: true,
+  slashPolicy: { narrowProjectGenericToGitRoot: true, topLevelFlatMdSkills: true, commandSeparator: '/' },
+  cliPlanReading: (snap) => ({
+    version: snap.kimi.version,
+    installed: snap.kimi.version !== undefined || snap.kimi.kap?.installed === true ? true : undefined,
+  }),
+  availableInSnapshot: (snap) => snap.kimi?.exists ?? false,
 } as const satisfies EngineManifest<'kimi'>;

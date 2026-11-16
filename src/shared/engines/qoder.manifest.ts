@@ -39,4 +39,10 @@ export const QODER_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1.08,
   defaultCliChannel: 'native',
+  cwdBoundResume: true,
+  hydratesRemoteCatalog: true,
+  hydratesThinkingFallback: true,
+  slashPolicy: { commandSeparator: '/' },
+  cliPlanReading: (snap) => ({ version: snap.qoder.version, installed: snap.qoder.installed }),
+  availableInSnapshot: (snap) => snap.qoder?.installed ?? false,
 } as const satisfies EngineManifest<'qoder'>;

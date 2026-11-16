@@ -20,7 +20,8 @@
  */
 
 import { claudeModelLabel } from './claudeModelLabels';
-import type { AppSettings, EngineId } from './types';
+import { mapPartialEngineManifests } from './engines';
+import type { AppSettings, EngineId, PartialEngineMap } from './types';
 
 /** 选择器条目（两端同形、全仓唯一）。`value` 是下发真值；`label` 是**短展示名** ——
  *  provider 由分组头表达，禁止再把 `<provider> / ` 拼进 label（那正是图一「qoder /
@@ -264,10 +265,9 @@ export type HiddenModelSettings = Readonly<Partial<Record<HiddenModelField, read
 
 /** 引擎 → `AppSettings` 隐藏黑名单字段（**读**语义单一真源）。
  *  写语义仍由 `@shared/remote` 的 `HiddenModelsCarrier`（opencode/omp 增量）承担。 */
-export const HIDDEN_MODEL_FIELDS: Readonly<Partial<Record<EngineId, HiddenModelField>>> = {
-  opencode: 'opencodeHiddenModels',
-  omp: 'ompHiddenModels',
-};
+export const HIDDEN_MODEL_FIELDS: Readonly<PartialEngineMap<HiddenModelField>> = mapPartialEngineManifests(
+  (m) => m.hiddenModelField,
+);
 
 /** 手机端「模型展示管理」抽屉的引擎规格（读字段 / 增量写字段 / 提示文案键）。 */
 export interface ModelVisibilitySpec {
@@ -276,10 +276,9 @@ export interface ModelVisibilitySpec {
   hintKey: 'ocHideHint' | 'ompHideHint';
 }
 
-export const MODEL_VISIBILITY_SPECS: Readonly<Partial<Record<EngineId, ModelVisibilitySpec>>> = {
-  opencode: { field: 'opencodeHiddenModels', deltaField: 'opencodeHiddenModelsDelta', hintKey: 'ocHideHint' },
-  omp: { field: 'ompHiddenModels', deltaField: 'ompHiddenModelsDelta', hintKey: 'ompHideHint' },
-};
+export const MODEL_VISIBILITY_SPECS: Readonly<PartialEngineMap<ModelVisibilitySpec>> = mapPartialEngineManifests(
+  (m) => m.modelVisibilitySpec,
+);
 
 /** 查询支持模型黑名单管理的引擎规格；不支持则返回 undefined。 */
 export function modelVisibilitySpec(engine: string | undefined): ModelVisibilitySpec | undefined {

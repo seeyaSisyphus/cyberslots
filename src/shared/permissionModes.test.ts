@@ -18,7 +18,7 @@ import {
 const ALL_ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
 
 describe('permissionModes 单一能力真源', () => {
-  it('Record<EngineId> 穷举：每个引擎都有非空值域且必含 default', () => {
+  it('EngineManifest 穷举：每个引擎都有非空值域且必含 default', () => {
     expect(Object.keys(PERMISSION_MODES).sort()).toEqual([...ALL_ENGINES].sort());
     for (const engine of ALL_ENGINES) {
       expect(permissionModesFor(engine).length).toBeGreaterThan(0);

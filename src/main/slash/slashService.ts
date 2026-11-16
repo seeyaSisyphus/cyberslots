@@ -51,6 +51,7 @@ import { app } from 'electron';
 
 import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
+import { ENGINE_IDS, ENGINE_MANIFESTS, engineManifest, type EngineManifest, type SlashEnginePolicy } from '@shared/engines';
 import { capabilityOf } from '@shared/engineCapabilities';
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { writeJsonAtomicSync } from '../util/atomicFile';
@@ -149,9 +150,9 @@ interface Root {
  * 注：子目录按引擎各自声明（而非共用一个 `.claude/...` 常量）—— 将来登记
  * 别的引擎时不会误扫 claude 的路径。
  */
-const MULTI_ROOT_SKILL_SUBDIRS: Partial<Record<EngineId, { skills: string; commands: string }>> = {
-  claude: { skills: '.claude/skills', commands: '.claude/commands' },
-};
+/**
+ * 额外工作区根子目录声明见 `EngineManifest.multiRootSkillSubdirs`（仅 claude 登记）。
+ */
 
 /**
  * 项目级扫描目录链：git 根 → cwd 每一级，**按离 cwd 由近到远返回**（scanAll
@@ -234,7 +235,7 @@ function scanRoots(
   // 会把引擎没加载的条目摆进菜单 = 幽灵入口）。**不扫 .agents/skills** ——
   // claude 不认该根（实测 dsh 型目录 14 个技能对 claude 完全不可见），扫了
   // 就是一批点击即报错的幽灵。
-  const subdirs = engine ? MULTI_ROOT_SKILL_SUBDIRS[engine] : undefined;
+  const subdirs = engine ? engineManifest(engine)?.multiRootSkillSubdirs : undefined;
   if (engine && subdirs && extraRoots.length) {
     for (const root of extraRoots) {
       if (!root || isSamePath(root, cwd)) continue;
@@ -255,36 +256,12 @@ function scanRoots(
  *   命令 omp 也自行聚合推送）——扫描仅用于推送项的来源回贴；
  * - opencode 不注册无 frontmatter name 的技能 → 无名项隐藏。
  */
-interface SlashEnginePolicy {
-  readonly hideAllScanned?: boolean;
-  readonly hideUnnamedSkills?: boolean;
-  readonly hideGenericSkills?: boolean;
-  readonly narrowProjectGenericToGitRoot?: boolean;
-  readonly usesBuiltinFallbackCache?: boolean;
-  readonly skillCommandDispatch?: boolean;
-  readonly topLevelFlatMdSkills?: boolean;
-  readonly allowedHiddenSkillDir?: string;
-  readonly commandSeparator: ':' | '/';
-}
-
-const SLASH_POLICY: Record<EngineId, SlashEnginePolicy> = {
-  omp: { hideAllScanned: true, commandSeparator: '/' },
-  opencode: { hideUnnamedSkills: true, skillCommandDispatch: true, commandSeparator: '/' },
-  claude: { hideGenericSkills: true, usesBuiltinFallbackCache: true, commandSeparator: ':' },
-  kimi: { narrowProjectGenericToGitRoot: true, topLevelFlatMdSkills: true, commandSeparator: '/' },
-  codex: { allowedHiddenSkillDir: '.system', commandSeparator: '/' },
-  dsh: { commandSeparator: '/' },
-  pi: { commandSeparator: '/' },
-  antigravity: { commandSeparator: '/' },
-  qoder: { commandSeparator: '/' },
-};
-
 function slashPolicyFor(engine: SlashItem['engine']): SlashEnginePolicy | undefined {
-  return engine === 'generic' ? undefined : SLASH_POLICY[engine];
+  return engine === 'generic' ? undefined : ENGINE_MANIFESTS[engine].slashPolicy;
 }
 
 function visible(item: SlashItem, engine: EngineId, gitRoot?: string): boolean {
-  const policy = SLASH_POLICY[engine];
+  const policy: SlashEnginePolicy = ENGINE_MANIFESTS[engine].slashPolicy;
   if (policy.hideAllScanned) return false;
   if (item.unnamed && item.kind === 'skill' && policy.hideUnnamedSkills) return false;
   if (item.engine === 'generic') {
@@ -320,7 +297,7 @@ export async function listSlashItems(
   }
   // Claude 内置斜杠能力的动态 fallback：真实 init 推送后缓存，
   // 本地扫描项或引擎推送同名项优先。
-  if (SLASH_POLICY[engine].usesBuiltinFallbackCache) {
+  if ((ENGINE_MANIFESTS[engine].slashPolicy as SlashEnginePolicy).usesBuiltinFallbackCache) {
     if (pushed?.length) cacheClaudeBuiltins(all, pushed);
     if (!claudeBuiltinFallback.length) claudeBuiltinFallback = loadClaudeBuiltinCache();
     const shownNames = new Set(out.map((i) => i.name.toLowerCase()));
@@ -475,7 +452,9 @@ const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp', 'antigr
  * 导出供 probe-slash 断言（不在此抛错：模块加载期抛异常会连累整个主进程）。
  */
 export function multiRootWhitelistViolations(): EngineId[] {
-  return (Object.keys(MULTI_ROOT_SKILL_SUBDIRS) as EngineId[]).filter((e) => !NATIVE_SLASH_ENGINES.has(e));
+  return ENGINE_IDS.filter(
+    (e) => (ENGINE_MANIFESTS[e] as EngineManifest).multiRootSkillSubdirs !== undefined && !NATIVE_SLASH_ENGINES.has(e),
+  );
 }
 
 // ------------------------------- 发送侧组合决策（纯决策；命令形状仅一次根目录探针）
@@ -719,7 +698,7 @@ export async function routeSlashPrompt(
     if (expandForFacts) {
       return { type: 'text', text: buildSkillExpansionText(item.path, await readCommandBody(item.path), args) };
     }
-    if (SLASH_POLICY[engine].skillCommandDispatch) {
+    if ((ENGINE_MANIFESTS[engine].slashPolicy as SlashEnginePolicy).skillCommandDispatch) {
       return { type: 'command', name: item.name, args, path: item.path, skill: true };
     }
     if (capabilityOf(engine, 'nativeSkillPrompt')?.state === 'native') {

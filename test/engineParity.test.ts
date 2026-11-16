@@ -257,6 +257,74 @@ describe('engineParity 门禁自检（合成样本）', () => {
     }
   });
 
+  it('plugin-field 探针与 manifest-field equals 过滤均能检出缺失/多余豁免且不误判嵌套键', () => {
+    const ENGINES = ['kimi', 'omp'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
+    try {
+      __setSource('src/main/engine/plugins/index.ts', 'export const ENGINE_PLUGINS = { kimi: KIMI_PLUGIN, omp: OMP_PLUGIN };');
+      __setSource(
+        'src/main/engine/plugins/kimi.plugin.ts',
+        [
+          'export const KIMI_PLUGIN = {',
+          '  id: "kimi",',
+          '  nested: { effortsFor: () => undefined },',
+          '  effortsFor: undefined,',
+          '  createAdapter: async () => null,',
+          '};',
+        ].join('\n'),
+      );
+      __setSource(
+        'src/main/engine/plugins/omp.plugin.ts',
+        [
+          'export const OMP_PLUGIN = {',
+          '  id: "omp",',
+          '  effortsFor: (modelId) => modelId,',
+          '  // missing createAdapter on purpose',
+          '};',
+        ].join('\n'),
+      );
+      __setSource('src/shared/engines/index.ts', 'export const ENGINE_MANIFESTS = { kimi: KIMI_MANIFEST, omp: OMP_MANIFEST };');
+      __setSource(
+        'src/shared/engines/kimi.manifest.ts',
+        'export const KIMI_MANIFEST = { id: "kimi", cwdBoundResume: false };',
+      );
+      __setSource(
+        'src/shared/engines/omp.manifest.ts',
+        'export const OMP_MANIFEST = { id: "omp", cwdBoundResume: true };',
+      );
+      const faces = [
+        { id: 'f.pluginReq', kind: 'registry', consequence: 'req', probe: { kind: 'plugin-field', field: 'createAdapter' }, stage: 'P2' },
+        { id: 'f.pluginOpt', kind: 'fallback', consequence: 'opt', probe: { kind: 'plugin-field', field: 'effortsFor' }, stage: 'P3' },
+        { id: 'f.boolEq', kind: 'registry', consequence: 'eq', probe: { kind: 'manifest-field', field: 'cwdBoundResume', equals: 'true' }, stage: 'P2' },
+      ] as unknown as Face[];
+      const v = collectViolations({
+        faces,
+        matrix: {
+          'f.pluginReq': { kimi: { kind: 'registered' }, omp: { kind: 'registered' } },
+          'f.pluginOpt': {
+            kimi: { kind: 'waived', reason: 'kimi 思考档来自 providers 快照而非运行时探测器' },
+            omp: { kind: 'waived', reason: '误写了豁免但实际在 plugin 里显式声明了 effortsFor' },
+          },
+          'f.boolEq': {
+            kimi: { kind: 'waived', reason: 'kimi cwdBoundResume 为 false，跨 cwd 仍可恢复' },
+            omp: { kind: 'registered' },
+          },
+        },
+        engines: ENGINES,
+      });
+      expect(v.map((x) => `${x.face}:${x.engine}:${x.code}`).sort()).toEqual([
+        'f.pluginOpt:omp:WAIVER_STALE',
+        'f.pluginReq:omp:FACE_UNREGISTERED',
+      ]);
+    } finally {
+      __setSource('src/main/engine/plugins/index.ts', undefined);
+      __setSource('src/main/engine/plugins/kimi.plugin.ts', undefined);
+      __setSource('src/main/engine/plugins/omp.plugin.ts', undefined);
+      __setSource('src/shared/engines/index.ts', undefined);
+      __setSource('src/shared/engines/kimi.manifest.ts', undefined);
+      __setSource('src/shared/engines/omp.manifest.ts', undefined);
+    }
+  });
+
   it('矩阵形状缺格会被拦（新增引擎未逐面表态）', () => {
     const file = '__selftest__/synthetic2.ts';
     __setSource(file, 'const T = { kimi: 1 };');

@@ -16,6 +16,7 @@ import type { SubagentActivity } from './subagentLiveness';
 import type { SkillProposalsView } from './skillProposal';
 import type { EngineStreamEvent, HostSessionEvent, ProductFeatureEvent } from './engineEventOwnership';
 import type { XAgentSettings } from './xagent';
+import { engineManifest, mapEngineManifests } from './engines';
 export type { EngineConfigsSnapshot } from './engineConfigs';
 
 // ---------------------------------------------------------------- engines
@@ -25,6 +26,9 @@ export type { EngineConfigsSnapshot } from './engineConfigs';
 // —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
 // 新代码一律不再产出。
 export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | 'qoder';
+
+export type EngineMap<T> = Record<EngineId, T>;
+export type PartialEngineMap<T> = Partial<Record<EngineId, T>>;
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -130,33 +134,11 @@ export const OMP_RUNTIME_PROVIDERS: readonly string[] = ['codebuddy'];
  *  桌面 effort 解析、远端目录水合、手机端兜底共用此单一真源。 */
 export const OMP_BASE_EFFORTS: string[] = ['off', 'auto'];
 
-/** 引擎展示名 — renderer 徽标与主进程系统公告共用（单一真源，勿在别处再定义）。 */
-export const ENGINE_LABELS: Record<EngineId, string> = {
-  codex: 'Codex',
-  kimi: 'Kimi Code',
-  opencode: 'opencode',
-  omp: 'Oh My Pi',
-  antigravity: 'Antigravity',
-  claude: 'Claude Code',
-  dsh: 'DeepSeek Harness',
-  pi: 'Pi',
-  qoder: 'Qoder CLI',
-};
+/** 引擎展示名 — 派生自 `@shared/engines` manifest（唯一真源）。 */
+export const ENGINE_LABELS: EngineMap<string> = mapEngineManifests((m) => m.label);
 
-/** 引擎短名（空间敏感位：移动端网格、赛马发令角色行、紧凑徽标等）。
- *  仅 dsh 精简为 DSH，其余引擎本身较短（≤11字符）保持不变。 */
-export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
-  codex: 'Codex',
-  kimi: 'Kimi Code',
-  opencode: 'opencode',
-  // 空间敏感位也给全名「Oh My Pi」（8 字符，放得下）；品牌名不缩写。
-  omp: 'Oh My Pi',
-  antigravity: 'Antigravity',
-  claude: 'Claude Code',
-  dsh: 'DSH',
-  pi: 'Pi',
-  qoder: 'Qoder',
-};
+/** 引擎短名（空间敏感位）— 派生自 `@shared/engines` manifest（唯一真源）。 */
+export const ENGINE_SHORT_LABELS: EngineMap<string> = mapEngineManifests((m) => m.shortLabel);
 
 /** 已退役的引擎 id：2026-10-21 引擎正名 `omp-rpc` → `omp`（oh-my-pi 只剩一条协议壳）。
  *  **只用于兼容存量数据与旧客户端载荷**（会话元数据/设置/定时任务/赛马/远端协议），
@@ -226,97 +208,25 @@ export function engineLabel(id: EngineId, opts?: { short?: boolean }): string {
  *  注意：此矩阵只管 cyberslots 自家工具的挂载——引擎自身配置文件
  * （mcp.json / ~/.codex / opencode.json）里的 MCP 由引擎自己加载，不受影响。 */
 export type McpToolSupport = 'supported' | 'unsupported';
-export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
-  codex: 'supported',
-  kimi: 'unsupported',
-  opencode: 'unsupported',
-  // omp 走 **host tools 桥**（`set_host_tools` 注册 + 进程内 `host_tool_call`
-  // 直连，见 `src/main/engine/omp/hostToolsBridge.ts`）——RPC 面没有 ACP 的
-  // `mcpServers` 字段，注入面换桥但**支持**。
-  'omp': 'supported',
-  antigravity: 'supported',
-  claude: 'supported',
-  dsh: 'unsupported',
-  // Pi 核心**有** MCP（1.4.0 起 `@earendil-works/pi-mcp` + codemode）：配置面是
-  // `~/.pi/agent/mcp.json`（用户全局，本程序不写）与项目 `.pi/mcp.json`（需 project
-  // trust）。本程序走**官方扩展 API** `pi.registerMcpServer` 做 per-session 注入
-  // （扩展文件由 `src/main/engine/pi/resolvePi.ts` 生成，经 `--extension` 加载）——
-  // 不写用户全局配置、不在用户仓库落文件、也不注入任何审批扩展。
-  pi: 'supported',
-  // Qoder ACP 的 `session/new` 自带 `mcpServers`（stdio 必支持，http/sse 由
-  // `mcpCapabilities` 自报），本端按会话注入注册表条目与内置工具服务。
-  qoder: 'supported',
-};
+export const MCP_TOOL_SUPPORT: EngineMap<McpToolSupport> = mapEngineManifests((m) => m.mcpToolSupport);
 
-/** 引擎是否支持 Plan 模式独立开关。dsh 行恒 false —— 它只表示「不看 preset 的
- *  最小保证」，实际可用性由 {@link planModeSupported} 按 preset 细化（见该函数）。
- *  主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。
- *
- *  ⚠ 两表语义不得互并：dsh 行恒 false 是「不看 preset 的最小保证」；UI 的**轴
- *  可见性**（该引擎有没有 Plan 轴）用 {@link planModeEngineSupported}（dsh 恒 true
- *  特判），**实例可用性**（当前 preset 下能不能开）才用 {@link planModeSupported}。 */
-export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
-  codex: true,
-  kimi: true,
-  opencode: true,
-  // omp **无 plan 模式**（用户裁决 ⑤）：RPC 面没有 plan 通道，计划轴整体走 todo 轴
-  //（`plan.update` 仍按 native 表态，见 `@shared/engineCapabilities`）。引擎级不支持 →
-  // UI Plan 入口隐藏（不是置灰）。
-  'omp': false,
-  antigravity: true,
-  claude: true,
-  dsh: false,
-  // Pi 核心没有 plan 模式（无 plan 通道、无只读沙箱）：Plan 轴整体隐藏（不是置灰）。
-  pi: false,
-  // Qoder ACP 的会话模式清单可能含 plan 档；运行时以 session/new 的 modes 为准
-  //（没有 plan 档时 setPlanMode(true) 显式失败，不伪造开启）。
-  qoder: true,
-};
+/** 引擎是否支持 Plan 模式独立开关（派生自 `@shared/engines` manifest）。 */
+export const PLAN_MODE_SUPPORT: EngineMap<boolean> = mapEngineManifests((m) => m.planModeSupport);
 
 /**
  * 按会话实际形态判定 Plan 开关是否可用 —— dsh 下收看 preset，其余引擎恒用矩阵。
- *
- * 为什么 dsh 要按 preset 分档：dsh 的 plan 模式是 `plan-mode` 插件提供的
- *（standard / ptc / cordis 挂载，`minimal` 未挂载 ——
- * `packages/bundle/web-app/presets/*.patch.yml`）。`minimal` 会话切 plan 是
- * 命令未注册的死路径，故 UI 不给按钮；其余档位 plan 走 `/plan` + `exit_plan_mode`
- * 的 user-questions 审批，链路可用。
- *
  * @param engine 会话引擎。
- * @param agentPreset dsh 会话的 agent preset。两种缺省形态统一按「dsh web 默认
- *  standard」判支持：① 历史会话未存此字段；② 未显式指定且引擎默认也未设
- *  （SessionManager 不钉死 standard，留由 dsh roster 兜底，而 web 默认即 standard）。
- *  只有显式落到 `minimal` 才判不支持。**必填**（可显式传 `undefined`）：漏传会让
- *  dsh minimal 会话静默按 standard 判支持（漏闸），故由类型层强制调用方表态。
- *  引擎级轴可见性（不看 preset）请用 {@link planModeEngineSupported}。 */
-const ENGINE_PRESET_PLAN_RULE: Record<EngineId, ((agentPreset: string | undefined) => boolean) | undefined> = {
-  dsh: (agentPreset) => agentPreset !== 'minimal',
-  codex: undefined,
-  kimi: undefined,
-  opencode: undefined,
-  claude: undefined,
-  omp: undefined,
-  pi: undefined,
-  antigravity: undefined,
-  qoder: undefined,
-};
-
+ * @param agentPreset dsh 会话的 agent preset。**必填**（可显式传 `undefined`）。
+ */
 export function planModeSupported(engine: EngineId, agentPreset: string | undefined): boolean {
-  return ENGINE_PRESET_PLAN_RULE[engine]?.(agentPreset) ?? PLAN_MODE_SUPPORT[engine];
+  const m = engineManifest(engine);
+  return m?.planModeWithPreset?.(agentPreset) ?? m?.planModeSupport ?? false;
 }
 
-/**
- * 引擎是否**设有 Plan 轴**（引擎级轴可见性，不看会话 preset）。
- *
- *  - dsh 恒 true：standard / ptc / cordis 都挂载了 plan-mode，只有 `minimal` 没有 ——
- *    这与改动前单参调用 `planModeSupported('dsh') === true` 逐字等价；
- *  - 其余引擎查 {@link PLAN_MODE_SUPPORT}（如 omp = false → UI Plan 入口整条隐藏）。
- *
- *  ⚠ 严禁写成 `return PLAN_MODE_SUPPORT[engine]`：该表 dsh 行恒 false，是「最小保证」
- *  语义；误用会把 dsh 全部会话的 Plan 行从可见翻成隐藏（行为变更）。
- *  实例可用性（当前 preset 能否开）走 {@link planModeSupported}。 */
+/** 引擎是否**设有 Plan 轴**（引擎级轴可见性，不看会话 preset）。 */
 export function planModeEngineSupported(engine: EngineId): boolean {
-  return Boolean(ENGINE_PRESET_PLAN_RULE[engine]) || PLAN_MODE_SUPPORT[engine];
+  const m = engineManifest(engine);
+  return Boolean(m?.planModeWithPreset) || (m?.planModeSupport ?? false);
 }
 
 /** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
@@ -502,7 +412,7 @@ export interface SessionMeta {
    *  换引擎/sidechat 原样继承（同任务接力/同现场内问答，共享目录不新建）。 */
   worktree?: SessionWorktree;
   /** 会话级子代理模型覆盖：engine → (roleSlug → model)。缺省 = 跟随全局角色表。 */
-  subagentOverrides?: Partial<Record<EngineId, Record<string, string>>>;
+  subagentOverrides?: PartialEngineMap<Record<string, string>>;
 
   /** Marks sessions that finished a turn while not being viewed. */
   unread?: boolean;
@@ -2382,7 +2292,7 @@ export interface CompatAuditEntry {
 
 /** compat:audit-get 返回体，也是 compat:audit 推送体。 */
 export interface CompatAuditSnapshot {
-  engines: Partial<Record<EngineId, CompatAuditEntry[]>>;
+  engines: PartialEngineMap<CompatAuditEntry[]>;
   /** JSONL 审计日志绝对路径（UI「打开日志位置」用）。 */
   logFile: string;
 }
@@ -3319,9 +3229,9 @@ export interface AppSettings {
   deviceMonitor: DeviceMonitorSettings;
   /** 每引擎新会话默认（模型/思考深度）。空字段 = 跟随引擎自身配置默认；
    *  只影响新建会话 —— 历史对话继续使用会话里已选过的配置。 */
-  engineDefaults?: Partial<Record<EngineId, EngineDefaults>>;
+  engineDefaults?: PartialEngineMap<EngineDefaults>;
   /** 子代理角色表（每引擎自定义 Task/SpawnAgent/task 角色）。 */
-  subagentRoles: Partial<Record<EngineId, SubagentRole[]>>;
+  subagentRoles: PartialEngineMap<SubagentRole[]>;
   /** kimi KAP 统一子代理模型（全局作用域；model='inherit' = 未启用）。 */
   kimiSubagentModel?: { model: string; force: boolean };
   /** 引擎内置代理的「引擎侧开关」启用集（键形如 `claude:Explore`，见

@@ -159,6 +159,12 @@ export const session = { defaultSession: {}, fromPartition: () => ({}) };
 export const clipboard = { writeText: () => undefined, readText: () => '' };
 export const screen = { getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }) };
 export const powerMonitor = { on: () => undefined };
+export const nativeImage = {
+  createEmpty: () => ({ isEmpty: () => true }),
+  createFromPath: () => ({ isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }), resize: () => ({}), toPNG: () => Buffer.alloc(0), toJPEG: () => Buffer.alloc(0) }),
+  createFromBuffer: () => ({ isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }), resize: () => ({}), toPNG: () => Buffer.alloc(0), toJPEG: () => Buffer.alloc(0) }),
+};
+export const safeStorage = { isEncryptionAvailable: () => false, encryptString: (s) => Buffer.from(s), decryptString: (b) => b.toString('utf8') };
 `;
 
 const LOGGER_STUB = `

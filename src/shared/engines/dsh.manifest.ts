@@ -40,4 +40,10 @@ export const DSH_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1,
   defaultCliChannel: 'npm',
+  cwdBoundResume: true,
+  hydratesRemoteCatalog: true,
+  hydratesThinkingFallback: true,
+  slashPolicy: { commandSeparator: '/' },
+  cliPlanReading: (snap) => ({ version: snap.dsh?.version, installed: snap.dsh?.installed }),
+  availableInSnapshot: (snap) => snap.dsh?.installed ?? false,
 } as const satisfies EngineManifest<'dsh'>;

@@ -1,13 +1,12 @@
 import type { AntigravityCatalogSnapshot } from '@shared/ipc';
 import type { AntigravityCatalogModelView } from '@shared/antigravity';
+import { engineManifest } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 
 import { rlog } from '../log/logger';
 
-const ANTIGRAVITY_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { antigravity: true };
-
 export function needsAntigravityCatalog(engine: EngineId | undefined): boolean {
-  return !!engine && ANTIGRAVITY_CATALOG_ENGINES[engine] === true;
+  return engineManifest(engine)?.usesAntigravityProbeCatalog === true;
 }
 
 export interface AntigravityCatalogLoaderSlice {

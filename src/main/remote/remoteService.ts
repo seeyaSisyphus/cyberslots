@@ -22,7 +22,7 @@ import { hostname } from 'node:os';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
-import { planModeSupported, type AppSettings, type EngineEventEnvelope, type EngineId, type NotificationCenterItem, type SessionMeta } from '@shared/types';
+import { planModeSupported, type AppSettings, type EngineEventEnvelope, type EngineId, type NotificationCenterItem, type PartialEngineMap, type SessionMeta } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { hiddenModelSlugs } from '@shared/modelCatalog';
@@ -1358,7 +1358,7 @@ export class RemoteService {
    *  （codex/omp/opencode/dsh）的展示名只有目录里有，手机端不持有目录 ——
    *  没有这份投影它只能显示原始 slug（provider 前缀剥掉后的技术 id）。
    *  rpcHandler 目录水合结果落位，buildRuntimeView 是唯一读取方。 */
-  private readonly modelLabels: Partial<Record<EngineId, Record<string, string>>> = {};
+  private readonly modelLabels: PartialEngineMap<Record<string, string>> = {};
 
   /** rpcHandler 目录水合结果落位（空表 = 目录确无展示名 → 清掉旧表，
    *  手机端回落原始 slug；拉取失败**不调本方法**，保留旧表防瞬态抖动）。 */
@@ -1372,7 +1372,7 @@ export class RemoteService {
    *  把同一 provider 拆成无组头的中间块 —— 本表是分组的权威面（KAP 目录的
    *  `provider`）。与 labels 同源同生命周期：空表 = 引擎未提供 → 清掉旧表回落
    *  slug 前缀；拉取失败不调本方法，保留旧表防抖。 */
-  private readonly modelProviders: Partial<Record<EngineId, Record<string, string>>> = {};
+  private readonly modelProviders: PartialEngineMap<Record<string, string>> = {};
 
   setModelProviders(engine: EngineId, providers: Record<string, string>): void {
     if (Object.keys(providers).length === 0) delete this.modelProviders[engine];
@@ -1380,7 +1380,7 @@ export class RemoteService {
   }
 
   /** `provider id → 友好名` 表（组头文案；opencode 的 providerName 唯一来源）。 */
-  private readonly modelProviderNames: Partial<Record<EngineId, Record<string, string>>> = {};
+  private readonly modelProviderNames: PartialEngineMap<Record<string, string>> = {};
 
   setModelProviderNames(engine: EngineId, names: Record<string, string>): void {
     if (Object.keys(names).length === 0) delete this.modelProviderNames[engine];
@@ -1389,7 +1389,7 @@ export class RemoteService {
 
   /** 引擎模型目录的**暂定兜底**（契约 380：主进程投影，消费端不本地判定）。
    *  只在事件缓存/快照都没有真实 available 列表时启用；空数组 = 清掉旧表。 */
-  private readonly modelFallbacks: Partial<Record<EngineId, string[]>> = {};
+  private readonly modelFallbacks: PartialEngineMap<string[]> = {};
 
   setModelFallback(engine: EngineId, models: string[]): void {
     if (models.length === 0) delete this.modelFallbacks[engine];

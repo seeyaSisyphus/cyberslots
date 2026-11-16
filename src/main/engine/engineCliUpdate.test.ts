@@ -45,7 +45,7 @@ import {
 import { explainNpmFailure, parseOmpUpdateCheck, parseQoderUpdateCheck } from './engineCliUpdateParsers';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { log } from '../log/logger';
-import { ENGINE_LABELS, type EngineCliUpdateProgress, type EngineId } from '@shared/types';
+import { ENGINE_LABELS, type EngineCliUpdateProgress, type PartialEngineMap } from '@shared/types';
 
 // npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
 const npmRoots = vi.hoisted(() => ({ value: [] as string[] }));
@@ -613,7 +613,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
   });
 
   it('computeAllEngineCliPlans 把快照读数里的 installed=false 透传给计划层', async () => {
-    const readings: Partial<Record<EngineId, { installed: boolean }>> = {
+    const readings: PartialEngineMap<{ installed: boolean }> = {
       kimi: { installed: false },
       codex: { installed: false },
       opencode: { installed: false },

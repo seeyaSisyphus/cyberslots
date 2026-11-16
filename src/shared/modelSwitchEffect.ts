@@ -8,7 +8,7 @@
  * 点名的形态：漏改不报错，只静默套用别家语义。手机端要显示「同款生效说明」时若各自
  * 再抄一份列表，两端必然各自漂移（一端说「已热切」、另一端说「下次提问生效」）。
  *
- * 本表把这份判定收成一处：`Record<EngineId, …>` 编译期穷举（新引擎不填 = typecheck 红），
+ * 本表把这份判定收成一处：`EngineManifest` 编译期穷举（新引擎不填 = typecheck 红），
  * 双端只消费 `modelSwitchEffect`。
  *
  * ⚠ 这里判的是**提示文案口径**（我们敢不敢承诺「已生效」），不是「引擎有没有这个协议面」——
@@ -32,27 +32,13 @@
  * 一律按 `next-turn`（最保守：不承诺热切）—— 与旧渲染层兜底行为逐字一致。
  */
 
-import type { EngineId } from './types';
+import { mapEngineManifests } from './engines';
+import type { EngineMap } from './types';
 
 /** 生效方式：`hot` = 引擎会话级热切换（下一次模型调用即用新模型）；`next-turn` = 下一条消息生效。 */
 export type ModelSwitchEffect = 'hot' | 'next-turn';
 
-export const MODEL_SWITCH_EFFECT: Record<EngineId, ModelSwitchEffect> = {
-  kimi: 'hot',
-  codex: 'next-turn',
-  opencode: 'next-turn',
-  // omp 的 `set_model` 是会话级 RPC 请求（有 data 回执，立即刷新目录/上下文水位）
-  // —— 下一次模型调用即用新模型，故『hot』。
-  'omp': 'hot',
-  antigravity: 'hot',
-  claude: 'hot',
-  dsh: 'next-turn',
-  // Pi 的 `set_model` 是**会话级** RPC（1.4.0 默认 persist:false），有 data 回执且
-  // 下一次模型调用即生效 —— 与 omp 同口径『hot』。
-  pi: 'hot',
-  // Qoder ACP `session/set_model` 是会话级热切（有回执，下一次模型调用即生效）。
-  qoder: 'hot',
-};
+export const MODEL_SWITCH_EFFECT: EngineMap<ModelSwitchEffect> = mapEngineManifests((m) => m.modelSwitchEffect);
 
 /** 该引擎的切模型生效方式；未知引擎返回 `next-turn`（保守侧：绝不谎报「已热切」）。 */
 export function modelSwitchEffect(engine: string | undefined): ModelSwitchEffect {

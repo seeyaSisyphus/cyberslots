@@ -13,6 +13,7 @@
 
 import { readCodexConfigAsync, readKimiConfigAsync } from '../config/engineConfigs';
 import { log } from '../log/logger';
+import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 import type { DshCatalogService } from './dsh/DshCatalog';
 import { getPiCatalog } from './pi/piCatalog';
@@ -141,10 +142,10 @@ function resolveCatalogWindow(
 }
 
 const MODEL_CONTEXT_WINDOW_RESOLVERS: Record<
-  EngineId,
+  EngineModelCatalogSource,
   (modelId: string, deps: ModelContextWindowDeps) => Promise<number | undefined>
 > = {
-  kimi: async (modelId) => {
+  'kimi-catalog': async (modelId) => {
     const snap = await readKimiConfigAsync();
     const all = snap.providers.flatMap((p) => p.models);
     for (const p of snap.providers) {
@@ -154,7 +155,7 @@ const MODEL_CONTEXT_WINDOW_RESOLVERS: Record<
     logWindowMiss('kimi', modelId, { models: all }, all.some((m) => m.alias === modelId));
     return undefined;
   },
-  codex: async (modelId) => {
+  'codex-config': async (modelId) => {
     const snap = await readCodexConfigAsync();
     const models = snap.catalogModels ?? [];
     // 目录 slug 与「用户实际选定的 model 值」未必逐字相同：cc-switch 生成的目录把
@@ -165,43 +166,43 @@ const MODEL_CONTEXT_WINDOW_RESOLVERS: Record<
     // 只在唯一命中时采纳（多义即不猜，维持 undefined 的既有契约）。
     return resolveCatalogWindow('codex', modelId, { models });
   },
-  omp: async (modelId) => {
+  'omp-catalog': async (modelId) => {
     // omp 的模型目录来自 `fetchOmpCatalogCached`（进程级缓存），窗口读数
     // 与目录同源。
     const catalog = await fetchOmpCatalogCached(false);
     // 同 codex：omp 目录 slug 也可能带 `workbuddy/` 之类前缀，而会话 meta 里存短名。
     return resolveCatalogWindow('omp', modelId, catalog);
   },
-  opencode: async (modelId, deps) => {
+  'opencode-catalog': async (modelId, deps) => {
     const catalog = await deps.opencodeHost?.getCatalog(false);
     return resolveCatalogWindow('opencode', modelId, catalog);
   },
-  dsh: async (modelId, deps) => {
+  'dsh-catalog': async (modelId, deps) => {
     const catalog = await deps.dshCatalog?.get(false);
     // dsh 目录**不声明** contextWindow（窗口由会话内 request/context 学得），
     // 所以这里不把「命中条目但无窗口」当异常；调用方会回退已学窗口。
     return resolveCatalogWindow('dsh', modelId, catalog, false);
   },
-  pi: async (modelId) => {
+  'pi-probe': async (modelId) => {
     // Pi 目录只能从活会话的 `get_available_models` 得到（无独立 CLI 目录命令），
     // 故读进程级缓存（适配器启动/切模型时写入）。缓存空 = 尚无会话拉过目录 →
     // 如实 miss（调用方回退已学窗口/静态地板，不编造）。
     return resolveCatalogWindow('pi', modelId, getPiCatalog());
   },
-  qoder: async () => {
+  'qoder-probe': async () => {
     // Qoder 的上下文窗口由 ACP `usage_update.size` 在回合内自报；ACP 的
     // ModelInfo 不带窗口元数据，故静态查询如实 miss（调用方回退已学窗口 /
     // 引擎自报值，绝不落 codex 目录编造）。
     return undefined;
   },
-  claude: async (modelId) => {
+  'claude-aliases': async (modelId) => {
     // modelId 是别名槽位；习得表按实际模型 id 登记（custom 槽位取
     // ANTHROPIC_CUSTOM_MODEL_OPTION 原值），lookup 内部兜变体后缀。
     const actual = modelId === 'custom' ? resolveClaudeCustomModelId() : resolveClaudeActualModelId(modelId);
     return actual ? claudeModelWindows().lookup(actual) : undefined;
   },
   // 其余引擎无目录源。
-  antigravity: async () => undefined,
+  'antigravity-probe': async () => undefined,
 };
 
 export async function resolveModelContextWindow(
@@ -210,8 +211,10 @@ export async function resolveModelContextWindow(
   deps: ModelContextWindowDeps,
 ): Promise<number | undefined> {
   if (!engine || !modelId) return undefined;
+  const source = engineManifest(engine)?.modelCatalogSource;
+  if (!source) return undefined;
   try {
-    return await MODEL_CONTEXT_WINDOW_RESOLVERS[engine]?.(modelId, deps);
+    return await MODEL_CONTEXT_WINDOW_RESOLVERS[source](modelId, deps);
   } catch (err) {
     log.warn('session', 'model context window resolve failed', { engine, modelId }, err instanceof Error ? err : undefined);
     return undefined;

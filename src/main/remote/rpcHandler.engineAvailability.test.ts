@@ -38,7 +38,7 @@ function snapOf(dshInstalled: boolean) {
     'omp': { installed: true },
     claude: { installed: true },
     dsh: { installed: dshInstalled },
-    // Pi 快照（新增引擎：EngineConfigsSnapshot 是 Record<EngineId,…>，夹具必须补格）。
+    // Pi 快照（新增引擎：EngineConfigsSnapshot 按引擎全量建构，夹具必须补格）。
     pi: { installed: false },
   };
 }

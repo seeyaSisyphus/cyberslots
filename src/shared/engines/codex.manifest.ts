@@ -24,8 +24,14 @@ export const CODEX_MANIFEST = {
   defaultEfforts: ['low', 'medium', 'high', 'xhigh'],
   stripsModelPrefix: false,
   canonicalizesModelId: false,
+  subagentCapability: { level: 'per-role', scope: 'session', restartScope: 'session' },
   subagentModelCatalog: 'codex',
   subagentModelSyntax: 'default',
+  builtinSubagentRoles: [
+    { slug: 'default', displayName: 'Default', description: 'Codex 内置默认子代理。', prompt: '', model: 'inherit' },
+    { slug: 'explorer', displayName: 'Explorer', icon: '🔍', description: 'Codex 内置只读代码库探索者。', prompt: '', model: 'inherit' },
+    { slug: 'worker', displayName: 'Worker', icon: '🔧', description: 'Codex 内置执行工作员。', prompt: '', model: 'inherit' },
+  ],
   sidechatIsolation: 'plan',
   raceReadOnlyMode: { permissionMode: 'default', planMode: true },
   fiveImageLimit: false,
@@ -38,4 +44,13 @@ export const CODEX_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 0.786,
   defaultCliChannel: 'npm',
+  cwdBoundResume: false,
+  hydratesRemoteCatalog: true,
+  hydratesThinkingFallback: true,
+  slashPolicy: { allowedHiddenSkillDir: '.system', commandSeparator: '/' },
+  cliPlanReading: (snap) => ({
+    version: snap.codex.version,
+    installed: snap.codex.version !== undefined ? true : undefined,
+  }),
+  availableInSnapshot: (snap) => snap.codex?.exists ?? false,
 } as const satisfies EngineManifest<'codex'>;

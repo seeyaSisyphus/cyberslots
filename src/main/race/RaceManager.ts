@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId, UsageInfo } from '@shared/types';
+import { engineManifest } from '@shared/engines';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
@@ -42,23 +43,9 @@ import { randomUUID } from 'node:crypto';
  *     stamp 自身不含下划线/字母表外字符）。
  *  取不到 UUID 形状 = 不解，返回 undefined（`inlineOmpLocalArtifacts` 原样返回，
  *  由 finalPlanProblems 的虚拟引用门槛兜底）——不猜键、不误配到别的会话目录。 */
-/** 按引擎声明本地工件目录键提取策略：未登记时返回 undefined。 */
-const OMP_SESSION_REF_EXTRACTORS: Record<EngineId, ((engineSessionId: string) => string | undefined) | undefined> = {
-  // 旧 races.json 仍可能存着历史键形态 —— 按会话 id 原值返回，保持既有行为不变。
-  omp: (engineSessionId) => engineSessionId,
-  codex: undefined,
-  kimi: undefined,
-  opencode: undefined,
-  claude: undefined,
-  dsh: undefined,
-  pi: undefined,
-  antigravity: undefined,
-  qoder: undefined,
-};
-
 function ompLocalSessionRef(engine: EngineId | undefined, engineSessionId: string | undefined): string | undefined {
   if (!engine || !engineSessionId) return undefined;
-  return OMP_SESSION_REF_EXTRACTORS[engine]?.(engineSessionId);
+  return engineManifest(engine)?.sharesOmpRuntimeCatalog ? engineSessionId : undefined;
 }
 
 export { isNoOpTurnEnd };

@@ -5,13 +5,17 @@
  * 禁止引入 React / Electron / Node / 业务 runtime 模块，避免任何环形依赖。
  */
 
+import type { EngineCliPlanReading } from '../engineCliReadings';
 import type { EngineTier } from '../engineTiers';
 import type { ToolTerminalSemantics, SubagentTranscriptFileLayout } from '../engineCapabilities';
+import type { HiddenModelField, ModelVisibilitySpec } from '../modelCatalog';
 import type { ModelSwitchEffect } from '../modelSwitchEffect';
 import type { PermissionSwitchEffect } from '../permissionSwitchEffect';
 import type { RaceRoleMode } from '../race';
 import type { SidechatIsolation } from '../sidechat';
-import type { EngineId, McpToolSupport, PermissionMode } from '../types';
+import type { SubagentCapability } from '../subagentCapabilities';
+import type { EngineBuiltinAgent } from '../subagentPresets';
+import type { EngineConfigsSnapshot, EngineId, McpToolSupport, PermissionMode, SubagentRole } from '../types';
 
 export type PlanReviewNoteStrategy = 'none' | 'reject-with-note' | 'note-only';
 
@@ -36,6 +40,18 @@ export type EffortControlVariant =
 export type SubagentModelCatalogKind = 'claude' | 'opencode' | 'codex' | 'omp';
 
 export type SubagentModelSyntaxKind = 'kimi-alias' | 'claude-slot-or-slug' | 'default';
+
+export interface SlashEnginePolicy {
+  readonly hideAllScanned?: boolean;
+  readonly hideUnnamedSkills?: boolean;
+  readonly hideGenericSkills?: boolean;
+  readonly narrowProjectGenericToGitRoot?: boolean;
+  readonly usesBuiltinFallbackCache?: boolean;
+  readonly skillCommandDispatch?: boolean;
+  readonly topLevelFlatMdSkills?: boolean;
+  readonly allowedHiddenSkillDir?: string;
+  readonly commandSeparator: ':' | '/';
+}
 
 export type EngineModelCatalogSource =
   | 'codex-config'
@@ -92,11 +108,17 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly antigravityAccountPool?: boolean;
   readonly stripsModelPrefix: boolean;
   readonly canonicalizesModelId: boolean;
+  readonly hiddenModelField?: HiddenModelField;
+  readonly modelVisibilitySpec?: ModelVisibilitySpec;
 
-  // 子代理 / 侧聊 / 赛马 / UI 规格
+  // 子代理 / 侧聊 / 赛马 / UI / CLI 规格
+  readonly subagentCapability?: SubagentCapability;
   readonly subagentModelCatalog?: SubagentModelCatalogKind;
   readonly subagentModelSyntax: SubagentModelSyntaxKind;
   readonly subagentTranscriptFileLayout?: SubagentTranscriptFileLayout;
+  readonly builtinSubagentRoles?: readonly SubagentRole[];
+  readonly builtinRoleInheritPattern?: Readonly<Record<string, string>>;
+  readonly engineBuiltinAgents?: readonly EngineBuiltinAgent[];
   readonly sidechatIsolation: SidechatIsolation;
   readonly raceReadOnlyMode: RaceRoleMode;
   readonly fiveImageLimit: boolean;
@@ -109,4 +131,13 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly hidesApproxTokens: boolean;
   readonly glyphScale: number;
   readonly defaultCliChannel: 'npm' | 'native';
+  readonly documentChannel?: 'kimiKap' | 'opencodePdf';
+  readonly handoverSinglePromptLimit?: number;
+  readonly cwdBoundResume: boolean;
+  readonly hydratesRemoteCatalog: boolean;
+  readonly hydratesThinkingFallback: boolean;
+  readonly slashPolicy: SlashEnginePolicy;
+  readonly multiRootSkillSubdirs?: { readonly skills: string; readonly commands: string };
+  readonly cliPlanReading: (snap: EngineConfigsSnapshot) => EngineCliPlanReading;
+  readonly availableInSnapshot: (snap: EngineConfigsSnapshot) => boolean;
 }

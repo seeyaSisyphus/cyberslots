@@ -27,6 +27,7 @@ export type {
   EngineManifest,
   EngineModelCatalogSource,
   PlanReviewNoteStrategy,
+  SlashEnginePolicy,
   SubagentModelCatalogKind,
   SubagentModelSyntaxKind,
   SystemPromptInjectionKind,
@@ -43,6 +44,23 @@ export const ENGINE_MANIFESTS = {
   pi: PI_MANIFEST,
   qoder: QODER_MANIFEST,
 } as const satisfies Record<EngineId, EngineManifest>;
+
+export const ENGINE_IDS: readonly EngineId[] = Object.keys(ENGINE_MANIFESTS) as EngineId[];
+
+export function mapEngineManifests<T>(pick: (m: EngineManifest) => T): Record<EngineId, T> {
+  const out = {} as Record<EngineId, T>;
+  for (const id of ENGINE_IDS) out[id] = pick(ENGINE_MANIFESTS[id]);
+  return out;
+}
+
+export function mapPartialEngineManifests<T>(pick: (m: EngineManifest) => T | undefined): Partial<Record<EngineId, T>> {
+  const out: Partial<Record<EngineId, T>> = {};
+  for (const id of ENGINE_IDS) {
+    const val = pick(ENGINE_MANIFESTS[id]);
+    if (val !== undefined) out[id] = val;
+  }
+  return out;
+}
 
 export function engineManifest(engine: EngineId | string | undefined): EngineManifest | undefined {
   if (!engine || !Object.hasOwn(ENGINE_MANIFESTS, engine)) return undefined;

@@ -9,7 +9,7 @@
  * （omp 的档位是 spawn 参数）。若两端各自就地按引擎名分派，必然一端说「已即时放行」、
  * 另一端说「下次提问生效」——且新增引擎时静默套用别家语义（契约 311）。
  *
- * 本表把「哪一刻切」收成一处：`Record<EngineId, …>` 编译期穷举（新引擎不填 = typecheck
+ * 本表把「哪一刻切」收成一处：`EngineManifest` 编译期穷举（新引擎不填 = typecheck
  * 红）。手机端直接消费 {@link permissionSwitchEffect} 并按 kind 取文案；桌面
  * `SettingEffectToast` 仍按引擎给更细的说明（由 engineParity 的
  * `fallback.settingEffectToast` 面看守），但其口径**不得与本表矛盾** ——
@@ -36,7 +36,8 @@
  * 未知引擎一律回落 `next-turn`（最保守：绝不承诺「已生效」）。
  */
 
-import type { EngineId, PermissionMode } from './types';
+import { mapEngineManifests } from './engines';
+import type { EngineId, EngineMap, PermissionMode } from './types';
 
 /** 执行中切权限档的生效方式（文案分派用；语义见文件头逐条证据）。 */
 export type PermissionSwitchEffect =
@@ -48,18 +49,7 @@ export type PermissionSwitchEffect =
   | 'none';
 
 /** 每引擎的**基线**生效方式；omp 的 YOLO、opencode/dsh 的降档在函数里再细分。 */
-export const PERMISSION_SWITCH_EFFECT: Record<EngineId, PermissionSwitchEffect> = {
-  kimi: 'live-pending',
-  codex: 'next-turn',
-  opencode: 'live',
-  omp: 'turn-end',
-  antigravity: 'live-pending',
-  claude: 'live-pending',
-  dsh: 'live',
-  pi: 'none',
-  // Qoder 的 `session/set_mode` 是会话级热切；已弹出的审批卡仍需用户处理。
-  qoder: 'live-pending',
-};
+export const PERMISSION_SWITCH_EFFECT: EngineMap<PermissionSwitchEffect> = mapEngineManifests((m) => m.permissionSwitchEffect);
 
 /**
  * 该引擎**切到 `to` 档**时的生效方式。

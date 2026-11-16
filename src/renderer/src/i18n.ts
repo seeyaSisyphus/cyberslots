@@ -10,6 +10,7 @@
 
 import type { RaceAdoptStrategy, RaceRole, RaceStage } from '@shared/race';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
+import { engineManifest } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 import { getI18nLang, useI18nLang, type I18nLang } from './i18nLang';
 
@@ -182,18 +183,8 @@ export function adoptStrategyLabel(t: (k: MsgKey, p?: TParams) => string, strate
   return key ? t(key) : strategy;
 }
 
-const ENGINE_HINT_KEYS: Record<EngineId, MsgKey> = {
-  codex: 'engineHintCodex',
-  opencode: 'engineHintOpencode',
-  kimi: 'engineHintKimi',
-  claude: 'engineHintClaude',
-  dsh: 'engineHintDsh',
-  'omp': 'engineHintOmp',
-  antigravity: 'engineHintAntigravity',
-  pi: 'engineHintPi',
-  qoder: 'engineHintQoder',
-};
-export const engineHintKey = (engine: EngineId): MsgKey => ENGINE_HINT_KEYS[engine];
+export const engineHintKey = (engine: EngineId): MsgKey =>
+  (engineManifest(engine)?.hintKey ?? 'engineHintCodex') as MsgKey;
 
 /** 引擎悬浮 tooltip 前缀：新建会话胶囊的悬浮提示去掉「主引擎/第N引擎」序号，
  *  设置页引擎总览仍保留完整文案（engineHint* 原文不变）。 */
@@ -207,16 +198,8 @@ export function engineHintTooltip(
   return t(engineHintKey(engine)).replace(ENGINE_HINT_ORDINAL_RE, '');
 }
 
-const ENGINE_PSEUDO_WS_KEYS: Partial<Record<EngineId, MsgKey>> = {
-  opencode: 'enginePseudoWsOpencode',
-  kimi: 'enginePseudoWsKimi',
-  dsh: 'enginePseudoWsDsh',
-  pi: 'enginePseudoWsPi',
-  // **omp 刻意不在列**：`--add-dir`（可重复）给出原生多根工作区 —— 真多根
-  // 引擎不显示「非原生工作区」琥珀警示（{@link PseudoWorkspaceBadge} 对缺省项
-  // 返回 null）。
-};
-export const enginePseudoWsKey = (engine: EngineId): MsgKey | undefined => ENGINE_PSEUDO_WS_KEYS[engine];
+export const enginePseudoWsKey = (engine: EngineId): MsgKey | undefined =>
+  engineManifest(engine)?.pseudoWsKey as MsgKey | undefined;
 
 
 

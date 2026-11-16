@@ -7,7 +7,8 @@
  * 的品牌色各自保留官方取色，其余引擎 fill="currentColor" 随主题墨色自适应。
  */
 
-import type { EngineId } from './types';
+import { mapEngineManifests } from './engines';
+import type { EngineId, EngineMap } from './types';
 
 /** 单 path 字形（viewBox 0 0 24 24；dsh 为 0 0 50 50）。
  *  pi / qoder 走官方多 path mark，不在本表。 */
@@ -72,10 +73,13 @@ export type EngineGlyphId = keyof typeof ENGINE_GLYPH_PATHS;
  *  （= 100% 视窗，不留白边）并把墨迹中心平移到视窗中心；只做 `<g transform>` 呈现缩放，
  *  path 字节与官方 viewBox 一字不改（契约 478「官方 mark 原样内联」）。
  */
-export const ENGINE_GLYPH_INK: Record<
-  EngineId,
-  { vb: number; x: number; y: number; w: number; h: number }
-> = {
+export const ENGINE_GLYPH_INK: EngineMap<{
+  vb: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}> = {
   codex: { vb: 24, x: 0.16, y: 0, w: 23.68, h: 24 },
   kimi: { vb: 24, x: 1.44, y: 0.51, w: 21.12, h: 20.51 },
   opencode: { vb: 24, x: 4, y: 0.5, w: 16, h: 23 },
@@ -105,18 +109,7 @@ export const ENGINE_GLYPH_INK: Record<
  *
  * 所有位置（选择网格、会话卡圆片、侧栏、输入框）真正有图案的区域视觉等大且居中。
  */
-export const ENGINE_GLYPH_OPTICAL_SCALES: Record<EngineId, number> = {
-  dsh: 1.0,
-  codex: 0.786,
-  kimi: 0.911,
-  opencode: 0.865,
-  omp: 1.303,
-  claude: 0.814,
-  pi: 1.315,
-  // 墨迹 143×147，缩放到 14px 视窗约 10.8px 高 —— 与 dsh/pi 同视觉体量。
-  qoder: 1.08,
-  antigravity: 0.935,
-};
+export const ENGINE_GLYPH_OPTICAL_SCALES: EngineMap<number> = mapEngineManifests((m) => m.glyphScale);
 
 /** 把字形墨迹按光学比例缩放并居中的 SVG transform（缩放/平移都在原 viewBox 坐标系内完成）。
  *  未知/脏引擎 id 返回 undefined（保持旧行为：图标位置留空，不得整树崩溃）。 */

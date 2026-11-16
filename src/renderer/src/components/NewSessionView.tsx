@@ -8,7 +8,7 @@ import { Folder, FolderGit2, FolderOpen, GitBranch, MessageCircle, Layers, Spark
 import { useEscClose } from '../hooks/useEscClose';
 import { isEditableTarget } from '../shortcuts';
 
-import type { EngineId, WorkspaceInfo } from '@shared/types';
+import type { EngineId, PartialEngineMap, WorkspaceInfo } from '@shared/types';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
@@ -161,7 +161,7 @@ export default function NewSessionView(): JSX.Element {
     } catch {}
   };
   // 滑动高亮胶囊：测量选中按钮在容器内的位置，用 transform/宽度过渡实现平移而非瞬移。
-  const tabRefs = useRef<Partial<Record<EngineId, HTMLButtonElement | null>>>({});
+  const tabRefs = useRef<PartialEngineMap<HTMLButtonElement | null>>({});
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   // dsh 模式段的滑动胶囊（与引擎段同机制：测量选中项在容器内的位置）。
   const presetRefs = useRef<Partial<Record<string, HTMLButtonElement | null>>>({});

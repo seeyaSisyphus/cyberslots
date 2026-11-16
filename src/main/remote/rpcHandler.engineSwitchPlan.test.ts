@@ -26,7 +26,7 @@ vi.mock('../config/engineConfigs', () => ({
     'omp': { installed: true },
     claude: { installed: true },
     dsh: { installed: false },
-    // Pi 快照（EngineConfigsSnapshot 是 Record<EngineId,…>：夹具补格，缺失即 TypeError）。
+    // Pi 快照（EngineConfigsSnapshot 按引擎全量建构：夹具补格，缺失即 TypeError）。
     pi: { installed: false },
   }),
 }));

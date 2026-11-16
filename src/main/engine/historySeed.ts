@@ -18,6 +18,7 @@
  */
 
 import { estimateSeedTokens } from '@shared/seedTokens';
+import { engineManifest } from '@shared/engines';
 import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
 // 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
@@ -56,11 +57,7 @@ export const SEED_REPLAY_MAX_CHARS = 600_000;
  *  给渲染层、并作为一条消息塞给引擎 —— 必然发不出去且仅在成功后才清种子。
  *  取值 = 2 × SEED_REPLAY_MAX_CHARS（现实最大窗口 1M 的两倍余量，超出即无窗口可容）。 */
 export const SEED_ABSOLUTE_MAX_CHARS = 1_200_000;
-/** Antigravity ACP 单次文本投递上限（字符）：2026-11-09 实测 24k / 48k / 96k 字符
- *  的单条 prompt 全部 end_turn，头/中/尾标记均被模型复述 → 96k 通过。取通过值
- *  ×0.6 ≈ 57.6k：最坏 CJK（3 字节/字符）约 173KB，仍低于此前观察到的约 180KB
- *  单条截断阈值，并给 JSON 转义留余量。 */
-const HANDOVER_SINGLE_PROMPT_LIMITS: Partial<Record<EngineId, number>> = { antigravity: 57_600 };
+/** Antigravity ACP 单次文本投递上限已在 EngineManifest.handoverSinglePromptLimit 声明（57_600）。 */
 /** 「丢上下文 → 重播」的种子预算（字符）：取本会话已知窗口的一半（另一半留给
  *  系统提示/工具定义/本轮消息/输出），夹在 [SEED_MAX_CHARS, SEED_REPLAY_MAX_CHARS]。
  *  窗口未知（引擎从未上报）→ 回落缺省预算 —— 宁可少带，不可发不出去。 */
@@ -494,7 +491,8 @@ export function serializeHistory(messages: UnifiedMessage[]): string {
  *  夹了会让「预算」这个数在双端文案里变得难以解释。 */
 export function handoverSeedBudget(windowTokens: number | undefined, engine?: EngineId): number {
   const base = !windowTokens || windowTokens <= 0 ? SEED_MAX_CHARS : Math.max(SEED_MAX_CHARS, Math.floor(windowTokens * (1 - SEED_RESERVE_RATIO)));
-  return Math.min(base, engine ? HANDOVER_SINGLE_PROMPT_LIMITS[engine] ?? base : base);
+  const limit = engine ? engineManifest(engine)?.handoverSinglePromptLimit : undefined;
+  return limit !== undefined ? Math.min(base, limit) : base;
 }
 
 /** 全量**文本种子**能否作为一条消息投递（切引擎「原生失败回落」共用）。
@@ -502,7 +500,7 @@ export function handoverSeedBudget(windowTokens: number | undefined, engine?: En
  *  **只该有一个实现**：预检的 seedChars 与 fork 侧的实际种子必须同源，两处各写
  *  一份就会出现「下界过、实际超限」的静默超限种子。 */
 export function textSeedFits(windowTokens: number | undefined, chars: number, engine?: EngineId): boolean {
-  const protocolLimit = engine ? HANDOVER_SINGLE_PROMPT_LIMITS[engine] ?? SEED_ABSOLUTE_MAX_CHARS : SEED_ABSOLUTE_MAX_CHARS;
+  const protocolLimit = (engine ? engineManifest(engine)?.handoverSinglePromptLimit : undefined) ?? SEED_ABSOLUTE_MAX_CHARS;
   return windowTokens && windowTokens > 0
     ? chars <= Math.min(windowTokens * (1 - SEED_RESERVE_RATIO), protocolLimit)
     : chars <= protocolLimit;

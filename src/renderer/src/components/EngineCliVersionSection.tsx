@@ -45,7 +45,9 @@ import type {
   EngineCliVersionInfo,
   EngineCliVersionsSnapshot,
   EngineId,
+  PartialEngineMap,
 } from '@shared/types';
+import { engineManifest } from '@shared/engines';
 import { fmtBytes } from '@shared/format';
 import { certifiedState } from '@shared/engineCertification';
 import { engineHintKey, useT } from '../i18n';
@@ -89,22 +91,6 @@ const CHANNEL_KEY: Record<NonNullable<EngineCliVersionInfo['channel']>, 'cliChan
   unknown: 'cliChannelUnknown',
 };
 
-/** 未通过 EngineCliVersionsSnapshot 报告的引擎缺省安装渠道表（表驱动，严禁字面量比较）。 */
-const DEFAULT_FALLBACK_CHANNEL: Record<EngineId, NonNullable<EngineCliVersionInfo['channel']>> = {
-  kimi: 'npm',
-  codex: 'npm',
-  opencode: 'npm',
-  omp: 'npm',
-  claude: 'npm',
-  dsh: 'npm',
-  pi: 'npm',
-  antigravity: 'native',
-  // Qoder CLI 官方安装脚本装的是原生独立可执行（~/.qoder/bin/qodercli），
-  // 升级委托厂商自带更新器（qodercli update）。
-  qoder: 'native',
-};
-
-/** 阶段 → 文案 key。SSOT：主进程只下发阶段枚举，文案在渲染层。 */
 const PHASE_KEY: Record<
   EngineCliUpdatePhase,
   'cliPhasePreparing' | 'cliPhaseStopping' | 'cliPhaseDownloading' | 'cliPhaseVerifying' | 'cliPhaseInstalling' | 'cliPhaseDone'
@@ -178,14 +164,13 @@ export function EngineCliVersionSection({
   const [busy, setBusy] = useState(true);
   const [pending, setPending] = useState<PendingUpdate | null>(null);
   // 就地失败详情：挂在对应行下（不自动消失，用户看够了自行重试）。
-  const [failures, setFailures] = useState<Partial<Record<EngineId, FailureInfo>>>({});
-  // 「更新器报告已是最新」回执：只给无目标版本的 self 形态用。没有它，点完
-  // 「检查并更新」界面一个像素都不变，用户会以为按钮没生效（真实报障）。
-  const [notes, setNotes] = useState<Partial<Record<EngineId, string>>>({});
+  const [failures, setFailures] = useState<PartialEngineMap<FailureInfo>>({});
+  // 「更新器报告已是最新」回 receipt
+  const [notes, setNotes] = useState<PartialEngineMap<string>>({});
   /** 未认证拦截：{ version } = 被拦下的目标版本（可能未知）。用户可显式「仍要升级」。 */
-  const [uncertified, setUncertified] = useState<Partial<Record<EngineId, { version?: string }>>>({});
+  const [uncertified, setUncertified] = useState<PartialEngineMap<{ version?: string }>>({});
   // 实时进度：主进程节流推送；无字节可观测时字段缺省（走不确定态）。
-  const [progress, setProgress] = useState<Partial<Record<EngineId, EngineCliUpdateProgress>>>({});
+  const [progress, setProgress] = useState<PartialEngineMap<EngineCliUpdateProgress>>({});
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
   const [settling, setSettling] = useState<Set<EngineId>>(() => new Set());
   // 「检查更新」在途（**全表作用域**）：首屏尚无快照时以及标题栏按钮置位期间，所有行统一显示「检查中」。
@@ -287,12 +272,12 @@ export function EngineCliVersionSection({
 
   // 已清理代次：主进程收尾后不再发，但已入队的 send 可能晚于 invoke 回复到达；
   // 用 updatedAt 与清理时刻比较，丢掉上一代的迟到事件，避免行卡在「升级中」。
-  const clearedAt = useRef<Partial<Record<EngineId, number>>>({});
+  const clearedAt = useRef<PartialEngineMap<number>>({});
 
   // 本组件实例发起的升级：终态事件不重复收尾（runUpdate 的 finally 会做）。
   const runningHere = useRef<Set<EngineId>>(new Set());
   /** 本实例最近一次收尾时刻：事件若晚于 invoke 回复到达，靠它去重。 */
-  const settledAt = useRef<Partial<Record<EngineId, number>>>({});
+  const settledAt = useRef<PartialEngineMap<number>>({});
 
   // 请求代次：并发 load（例如取消排队后立刻重拉）时，旧响应不得覆盖新快照。
   const loadGen = useRef(0);
@@ -378,7 +363,7 @@ export function EngineCliVersionSection({
         engine: engineId,
         state: isInstalled === false ? 'not-installed' : 'unmanaged',
         // 没装就不该再标「原生安装 / PATH」等渠道：那会被读成「装了但升不了」。
-        channel: isInstalled === false ? 'unknown' : DEFAULT_FALLBACK_CHANNEL[engineId],
+        channel: isInstalled === false ? 'unknown' : (engineManifest(engineId)?.defaultCliChannel ?? 'npm'),
         current: st?.version,
       };
     },

@@ -45,8 +45,11 @@ export type SingleProbe =
    *  门禁对它只报告不失败（见 test 的 WEAK_PROBE 语义）。 */
   | { kind: 'file-presence'; file: string; pattern: string }
   /** 读取 `src/shared/engines/index.ts` 的 `ENGINE_MANIFESTS` 及各 `<id>.manifest.ts`，
-   *  确认引擎 manifest 顶层显式声明了非 `undefined` 的 `<field>`。 */
-  | { kind: 'manifest-field'; field: string };
+   *  确认引擎 manifest 顶层显式声明了非 `undefined`（且可选等于 `equals`）的 `<field>`。 */
+  | { kind: 'manifest-field'; field: string; equals?: string }
+  /** 读取 `src/main/engine/plugins/index.ts` 的 `ENGINE_PLUGINS` 及各 `<id>.plugin.ts`，
+   *  确认主进程引擎插件顶层显式声明了非 `undefined`（且可选等于 `equals`）的 `<field>`。 */
+  | { kind: 'plugin-field'; field: string; equals?: string };
 
 export type Probe = SingleProbe | { kind: 'multi'; probes: SingleProbe[]; strictEngines?: string[] };
 
@@ -74,21 +77,21 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'registry.engineLabels',
     kind: 'registry',
     consequence: '引擎在选择器/侧栏/公告里没有显示名（渲染层徽标与主进程公告共用此表）',
-    probe: { kind: 'binding-object', file: 'src/shared/types.ts', binding: 'ENGINE_LABELS' },
+    probe: { kind: 'manifest-field', field: 'label' },
     stage: 'P2',
   },
   {
     id: 'registry.mcpToolSupport',
     kind: 'registry',
     consequence: 'MCP 注入面矩阵缺项 → 内置浏览器/电脑控制/视觉菜单按错误的能力位显隐',
-    probe: { kind: 'binding-object', file: 'src/shared/types.ts', binding: 'MCP_TOOL_SUPPORT' },
+    probe: { kind: 'manifest-field', field: 'mcpToolSupport' },
     stage: 'P2',
   },
   {
     id: 'registry.planModeSupport',
     kind: 'registry',
     consequence: 'Plan 轴支持位缺项 → 引擎不支持 Plan 却渲染切换入口，或反之',
-    probe: { kind: 'binding-object', file: 'src/shared/types.ts', binding: 'PLAN_MODE_SUPPORT' },
+    probe: { kind: 'manifest-field', field: 'planModeSupport' },
     stage: 'P2',
   },
   {
@@ -109,14 +112,14 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'registry.engineHintKeys',
     kind: 'registry',
     consequence: '新建会话页缺引擎提示文案（并在 i18n 跨域重键检查处抛错）',
-    probe: { kind: 'binding-object', file: 'src/renderer/src/i18n.ts', binding: 'ENGINE_HINT_KEYS' },
+    probe: { kind: 'manifest-field', field: 'hintKey' },
     stage: 'P2',
   },
   {
     id: 'registry.enginePseudoWsKeys',
     kind: 'registry',
     consequence: '「伪工作区」提示文案缺项（有原生多根的引擎才需要）',
-    probe: { kind: 'binding-object', file: 'src/renderer/src/i18n.ts', binding: 'ENGINE_PSEUDO_WS_KEYS' },
+    probe: { kind: 'manifest-field', field: 'pseudoWsKey' },
     stage: 'P2',
   },
   {
@@ -137,42 +140,42 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'registry.subagentCapabilities',
     kind: 'registry',
     consequence: '子代理能力表缺项 → 设置页无「子代理模型」入口，且 setSubagentModels 永不下发',
-    probe: { kind: 'binding-object', file: 'src/shared/subagentCapabilities.ts', binding: 'SUBAGENT_CAPABILITIES' },
+    probe: { kind: 'manifest-field', field: 'subagentCapability' },
     stage: 'P2',
   },
   {
     id: 'registry.builtinSubagentRoles',
     kind: 'registry',
     consequence: '出厂子代理角色表缺项 → 该引擎读不到内置角色（只有自定义角色可用）',
-    probe: { kind: 'binding-object', file: 'src/shared/subagentPresets.ts', binding: 'BUILTIN_SUBAGENT_ROLES' },
+    probe: { kind: 'manifest-field', field: 'builtinSubagentRoles' },
     stage: 'P2',
   },
   {
     id: 'registry.builtinRoleInherit',
     kind: 'registry',
     consequence: 'inherit 别名语义缺项 → 角色模型「跟随主模型」的判定落空或显示不实',
-    probe: { kind: 'binding-object', file: 'src/shared/subagentPresets.ts', binding: 'BUILTIN_ROLE_INHERIT_PATTERN' },
+    probe: { kind: 'manifest-field', field: 'builtinRoleInheritPattern' },
     stage: 'P2',
   },
   {
     id: 'registry.engineBuiltinAgents',
     kind: 'registry',
     consequence: '★ 引擎编译期内置代理台账缺项 → 设置页/任务卡无从如实标注其模型解析（claude 内置 Explore 实测固定落 opus 槽位），面板显示的「跟随主模型」与引擎实际行为相反（静默谎言）',
-    probe: { kind: 'binding-object', file: 'src/shared/subagentPresets.ts', binding: 'ENGINE_BUILTIN_AGENTS' },
+    probe: { kind: 'manifest-field', field: 'engineBuiltinAgents' },
     stage: 'P2',
   },
   {
     id: 'registry.cwdBound',
     kind: 'registry',
     consequence: '★ 服务端「会话 id ↔ cwd 焊死」的引擎漏登记 → 换目录（合流回源/迁移）后 resume 必败、会话永久卡死',
-    probe: { kind: 'binding-array', file: 'src/main/engine/sessionCwdBinding.ts', binding: 'CWD_BOUND_SESSION_ENGINES' },
+    probe: { kind: 'manifest-field', field: 'cwdBoundResume', equals: 'true' },
     stage: 'P2',
   },
   {
     id: 'registry.contextSeedSysPrompt',
     kind: 'registry',
     consequence: '★ 有真 system 注入面的引擎误入名单 → systemPrompt 双份重复注入（或反之：无注入面的引擎漏入 → 系统提示词静默丢失）',
-    probe: { kind: 'binding-array', file: 'src/main/engine/systemPromptSeed.ts', binding: 'CONTEXT_SEED_SYSTEM_PROMPT_ENGINES' },
+    probe: { kind: 'manifest-field', field: 'systemPromptInjection', equals: "'context-seed'" },
     stage: 'P2',
   },
   {
@@ -200,7 +203,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'registry.buildAdapter',
     kind: 'registry',
     consequence: '★ 没有构造分支 → 建会话时抛「未知引擎」，引擎完全不可用（这是全仓唯一强制分发点）',
-    probe: { kind: 'binding-object', file: 'src/main/engine/engineRegistry.ts', binding: 'ENGINE_REGISTRY' },
+    probe: { kind: 'plugin-field', field: 'createAdapter' },
     stage: 'P2',
   },
 
@@ -209,7 +212,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.contextWindowForModel',
     kind: 'fallback',
     consequence: '★ 切模型后按 codex 目录查上下文窗口 → ContextRing 占比全错且无任何报错',
-    probe: { kind: 'binding-object', file: 'src/renderer/src/store/modelContextWindow.ts', binding: 'readers' },
+    probe: { kind: 'manifest-field', field: 'modelCatalogSource' },
     stage: 'P3',
   },
   {
@@ -225,17 +228,14 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.engineModelCatalog',
     kind: 'fallback',
     consequence: '★ 引擎模型目录 fallthrough 到 opencode → 选单里出现别的引擎的模型',
-    // 探针跟**真源**走：2026-11-05 把枚举从 `race/modelCatalogs.ts` 提到
-    // `@shared/engineModelCatalog`（桌面与主进程共用），锚点改为枚举函数本身。
-    // readers 是唯一的枚举分派表；直接读键，不让相邻的默认模型/展示名分支顶包。
-    probe: { kind: 'binding-object', file: 'src/shared/engineModelCatalog.ts', binding: 'readers' },
+    probe: { kind: 'manifest-field', field: 'modelCatalogSource' },
     stage: 'P3',
   },
   {
     id: 'fallback.settingEffectToast',
     kind: 'fallback',
     consequence: '设置生效提示显示 codex 的权限文案（误导用户以为改了别的引擎）',
-    probe: { kind: 'regex-window', file: 'src/renderer/src/components/SettingEffectToast.tsx', anchor: 'settingEffectPermCodex', window: 25 },
+    probe: { kind: 'manifest-field', field: 'permissionEffectKey' },
     stage: 'P3',
   },
   {
@@ -258,40 +258,35 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.raceReadOnlyMode',
     kind: 'fallback',
     consequence: '赛马只读角色默认进 plan 沙箱组 → 无 Plan 面的引擎会误配权限',
-    probe: { kind: 'binding-object', file: 'src/shared/race.ts', binding: 'READ_ONLY_MODES' },
+    probe: { kind: 'manifest-field', field: 'raceReadOnlyMode' },
     stage: 'P3',
   },
   {
     id: 'fallback.engineDefaultEfforts',
     kind: 'fallback',
     consequence: '手机端默认思考档落到空数组 → 档位选择器隐藏',
-    // 探针跟**真源**走：2026-11-05 主进程的 `defaultEffortsFor` 删掉，改由
-    // `@shared/engineModelCatalog.engineDefaultEfforts` 统一（桌面与主进程共用）。
-    // 窗口 8 只罩该函数体（pi/codex/claude/omp 四个显式分支 + return []）：
-    // 原窗口 25 会罩到紧邻的 `availabilityFromSnap`（按引擎的可用性标志表，与本面无关），
-    // 于是 agy 的豁免被判成「源码里提到了它」而红（实测 WAIVER_STALE 假阳性）。
-    probe: { kind: 'binding-object', file: 'src/shared/engineModelCatalog.ts', binding: 'DEFAULT_EFFORTS_BY_ENGINE' },
+    probe: { kind: 'manifest-field', field: 'defaultEfforts' },
     stage: 'P3',
   },
   {
     id: 'fallback.engineEffortsFor',
     kind: 'fallback',
     consequence: '手机端思考档水合返回 undefined → 档位值域无法回填',
-    probe: { kind: 'binding-object', file: 'src/main/engine/engineEffortProviders.ts', binding: 'providers' },
+    probe: { kind: 'plugin-field', field: 'effortsFor' },
     stage: 'P3',
   },
   {
     id: 'fallback.planStreamsAsText',
     kind: 'fallback',
     consequence: '★ 计划是否经正文流产出：缺省 true → 普通回复被提升成「计划卡」',
-    probe: { kind: 'binding-object', file: 'src/shared/messageFold.ts', binding: 'PLAN_STREAMS_AS_TEXT' },
+    probe: { kind: 'manifest-field', field: 'planStreamsAsText' },
     stage: 'P3',
   },
   {
     id: 'fallback.trustConsequence',
     kind: 'fallback',
     consequence: '信任弹窗的引擎后果文案为空（动态拼 key + as MsgKey 断言绕过类型检查）',
-    probe: { kind: 'binding-object', file: 'src/renderer/src/components/TrustDialog.tsx', binding: 'TRUST_CONSEQUENCE_KEY' },
+    probe: { kind: 'manifest-field', field: 'trustConsequenceKey' },
     stage: 'P3',
   },
 

@@ -12,7 +12,7 @@ import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
-import { engineSystemPromptInjection, type SystemPromptInjectionKind } from '@shared/engines';
+import { engineManifest, engineSystemPromptInjection, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
 import { engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
@@ -1539,16 +1539,16 @@ const SUBAGENT_CARD: Partial<
   unified: (_engine, ctx) => <KimiSubagentCard snap={ctx.snap} />,
 };
 
-/** 引擎只读配置卡映射表（由 EnginePane 渲染，避免 JSX 链式引擎比较）。 */
+/** 引擎只读配置卡映射表（按 manifest.modelCatalogSource 分派，避免 JSX 链式引擎比较）。 */
 const SNAPSHOT_CONFIG_CARDS: Partial<
-  Record<EngineId, (snap: EngineConfigsSnapshot) => JSX.Element>
+  Record<EngineModelCatalogSource, (snap: EngineConfigsSnapshot) => JSX.Element>
 > = {
-  codex: (s) => <CodexConfigCard snap={s.codex} />,
-  kimi: (s) => <KimiConfigCard snap={s.kimi} />,
-  opencode: (s) => <OpencodeConfigCard snap={s.opencode} />,
-  omp: (s) => <OmpConfigCard snap={s['omp']} />,
-  claude: (s) => <ClaudeConfigCard snap={s.claude} />,
-  dsh: (s) => <DshConfigCard snap={s.dsh} />,
+  'codex-config': (s) => <CodexConfigCard snap={s.codex} />,
+  'kimi-catalog': (s) => <KimiConfigCard snap={s.kimi} />,
+  'opencode-catalog': (s) => <OpencodeConfigCard snap={s.opencode} />,
+  'omp-catalog': (s) => <OmpConfigCard snap={s['omp']} />,
+  'claude-aliases': (s) => <ClaudeConfigCard snap={s.claude} />,
+  'dsh-catalog': (s) => <DshConfigCard snap={s.dsh} />,
 };
 
 // 每引擎一个子页：只读展示 CLI 自己的配置（本程序永不写入）+ 该引擎的
@@ -1578,6 +1578,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
 
   // 子代理卡映射表驱动（能力级别单一真源）；未注册能力的引擎（dsh）不渲染。
   const subagentCard = SUBAGENT_CARD[subagentCapability(engine)?.level ?? 'none'];
+  const catalogSource = engineManifest(engine)?.modelCatalogSource;
 
   return (
     <div className="space-y-5">
@@ -1602,8 +1603,8 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         </div>
       ) : (
         <>
-          {SNAPSHOT_CONFIG_CARDS[engine]?.(snap)}
-          {ENGINE_CONFIG_CARDS[engine]?.(snap, () => undefined)}
+          {catalogSource ? SNAPSHOT_CONFIG_CARDS[catalogSource]?.(snap) : null}
+          {catalogSource ? ENGINE_CONFIG_CARDS[catalogSource]?.(snap, () => undefined) : null}
         </>
       )}
       <CompatAuditCard engine={engine} />
@@ -1693,7 +1694,10 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
           />
         </label>
-        {ENGINE_DEFAULTS_HINTS[engine]?.()}
+        {(() => {
+          const catalogSource = engineManifest(engine)?.modelCatalogSource;
+          return catalogSource ? ENGINE_DEFAULTS_HINTS[catalogSource]?.() : null;
+        })()}
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('effort')}</span>
           <Select

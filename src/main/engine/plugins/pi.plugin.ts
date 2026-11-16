@@ -1,0 +1,68 @@
+import { join } from 'node:path';
+
+import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
+import { ENGINE_TIER } from '@shared/engineTiers';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { piEffortsForModel } from '../pi/piCatalog';
+import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli } from '../pi/resolvePi';
+import { mergeSystemPrompt } from '../systemPromptSeed';
+import { defaultCwdResumeBlocked } from './subagentHelpers';
+import type { MainEnginePlugin } from './types';
+
+export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
+  id: 'pi',
+  tier: ENGINE_TIER.pi,
+  capability: ENGINE_CAPABILITIES.pi,
+  certification: ENGINE_CERTIFIED_VERSIONS.pi,
+  supportsAgentPreset: false,
+  hasNativeAccountRecovery: false,
+  tagsUsageRepairedOnWrite: false,
+  supportsModelNotFoundHeal: false,
+  stripsImplausibleContextUsed: false,
+  supportsHostSubagentTranscript: false,
+  isResumeBlockedByCwd: defaultCwdResumeBlocked,
+  effortsFor: (modelId) => piEffortsForModel(modelId),
+  cliSpec: {
+    npmPackage: PI_NPM_PACKAGE,
+    resolve: (settings) => resolvePiCli([], settings.piCliPath),
+    selfUpdater: {
+      updateArgs: ['update', 'self'],
+      upToDatePattern: /already\s+up to date|is\s+up to date/i,
+      manualPattern: /cannot self-update|update manually|please upgrade manually/i,
+    },
+  },
+  createAdapter: async (ctx) => {
+    const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, builtinMcp, mcpEntries, runtimeWire } = ctx;
+    const [{ projectPiMcpServers }, { mcpInjectedToolHint }, { createPiRuntimeTap }, { PiAdapter }] = await Promise.all([
+      import('../builtinMcp'),
+      import('../mcpToolHints'),
+      import('../runtimeWire/piTap'),
+      import('../pi/PiAdapter'),
+    ]);
+    const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
+    const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
+    const mcpServers = projectPiMcpServers(meta.id, builtinMcp.acpMcpServers, mcpEntries);
+    builtinMcp.prewarm();
+    return new PiAdapter(
+      {
+        cwd: meta.cwd,
+        modelId: meta.modelId,
+        permissionMode: meta.permissionMode,
+        planMode: meta.planMode,
+        resumeSessionId: effectiveResumeSessionId,
+        forkFromSessionPath: effectiveResumeSessionId ? undefined : meta.forkPendingFromId,
+        quietResumeFallback,
+        systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+        sessionDir: piSessionsDir(userDataDir),
+        cliPath: settings.piCliPath || undefined,
+        extensionDir: join(userDataDir, 'pi-extensions'),
+        mcpServers: mcpServers.length ? mcpServers : undefined,
+        unattended: sessionPolicyFor(meta).unattended,
+        turnTimeoutMin: settings.engineTurnTimeoutMin,
+        ...(runtimeWire ? { createChannel: createPiRuntimeTap(runtimeWire) } : {}),
+      },
+      sink,
+    );
+  },
+};

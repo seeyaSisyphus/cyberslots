@@ -13,7 +13,8 @@
  * plan 也不挂 guard），收紧属行为变更，需产品裁决。
  */
 
-import type { EngineId } from './types';
+import { mapEngineManifests } from './engines';
+import type { EngineId, EngineMap } from './types';
 
 /** kimi/opencode 分支的只读护栏：逐条消息前置（不进气泡，由发送方拼接）。 */
 export const SIDECHAT_GUARD =
@@ -27,17 +28,7 @@ export const SIDECHAT_GUARD =
  *    不改变行为）。 */
 export type SidechatIsolation = 'plan' | 'guard' | 'none';
 
-export const SIDECHAT_ISOLATION: Record<EngineId, SidechatIsolation> = {
-  codex: 'plan',
-  kimi: 'guard',
-  opencode: 'guard',
-  claude: 'none',
-  dsh: 'none',
-  omp: 'none',
-  pi: 'none',
-  antigravity: 'none',
-  qoder: 'none',
-};
+export const SIDECHAT_ISOLATION: EngineMap<SidechatIsolation> = mapEngineManifests((m) => m.sidechatIsolation);
 
 /** 需要文本护栏的引擎（其余引擎由 plan 模式或自身机制隔离）。 */
 export function sidechatNeedsGuard(engine: string): boolean {

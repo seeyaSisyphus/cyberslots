@@ -39,4 +39,10 @@ export const PI_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1.315,
   defaultCliChannel: 'npm',
+  cwdBoundResume: true,
+  hydratesRemoteCatalog: true,
+  hydratesThinkingFallback: true,
+  slashPolicy: { commandSeparator: '/' },
+  cliPlanReading: (snap) => ({ version: snap.pi.version, installed: snap.pi.installed }),
+  availableInSnapshot: (snap) => snap.pi?.installed ?? false,
 } as const satisfies EngineManifest<'pi'>;

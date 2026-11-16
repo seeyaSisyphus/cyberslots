@@ -41,4 +41,11 @@ export const ANTIGRAVITY_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 0.935,
   defaultCliChannel: 'native',
+  handoverSinglePromptLimit: 57_600,
+  cwdBoundResume: true,
+  hydratesRemoteCatalog: true,
+  hydratesThinkingFallback: true,
+  slashPolicy: { commandSeparator: '/' },
+  cliPlanReading: (snap) => ({ version: snap.antigravity.version, installed: snap.antigravity.installed }),
+  availableInSnapshot: (snap) => snap.antigravity?.installed ?? false,
 } as const satisfies EngineManifest<'antigravity'>;

@@ -14,6 +14,7 @@
  * claude（--resume 跨 project 目录全局查找，有零 API 探针实证）。
  */
 
+import { ENGINE_IDS, ENGINE_MANIFESTS } from '@shared/engines';
 import type { EngineId, SessionMeta } from '@shared/types';
 
 import { isSameWorkspacePath } from '../workspace/workspacePaths';
@@ -28,7 +29,9 @@ import { isSameWorkspacePath } from '../workspace/workspacePaths';
  *  antigravity 同列：ACP `session/load` 的 sessionParams 携带 cwd（工作区语义随会话
  *  目录固定），换目录后 resume 会把工具继续钉在旧 conversation 的 cwd；按 cwd 绑定
  *  跳过 resume，改由 contextSeed 在新会话重播历史。 */
-export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp', 'opencode', 'pi', 'qoder', 'antigravity']);
+export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(
+  ENGINE_IDS.filter((id) => ENGINE_MANIFESTS[id].cwdBoundResume),
+);
 
 /**
  * 是否应跳过本次 resume：cwd 绑死引擎 + 有恢复目标 + 锚点 cwd 与当前 cwd

@@ -301,7 +301,7 @@ describe('engineCapabilities · 编译期穷举的运行时证据', () => {
   });
 
   it('★ 假引擎演练：只加 EngineId 不填声明 → 缺失面数 == 面总数', () => {
-    // `satisfies Record<EngineId, …>` 的编译期强制无法在运行时「新增一个 EngineId」，
+    // `satisfies EngineMap<…>` 的编译期强制无法在运行时「新增一个 EngineId」，
     // 故这里证明**等价命题**：空行在运行时判据下报出的缺失面数 = 面总数。
     // （编译期那一半由 `test/engineCapabilities.typecheck.test.ts` 用 tsc 实证。）
     const emptyRow = {} as Record<string, never>;

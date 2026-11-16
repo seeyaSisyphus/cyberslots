@@ -5,6 +5,7 @@ import type {
   EngineDefaults,
   EngineId,
   MotionPack,
+  PartialEngineMap,
   PricingCurrency,
   PricingEntry,
   PricingTier,
@@ -141,10 +142,10 @@ export function sanitizeEngineOrder(raw: unknown, engineIds: readonly EngineId[]
 export function sanitizeEngineDefaults(
   raw: unknown,
   engineIds: readonly EngineId[],
-): Partial<Record<EngineId, EngineDefaults>> | undefined {
+): PartialEngineMap<EngineDefaults> | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const src = raw as Record<string, unknown>;
-  const out: Partial<Record<EngineId, EngineDefaults>> = {};
+  const out: PartialEngineMap<EngineDefaults> = {};
   for (const id of engineIds) {
     const e = src[id];
     if (!e || typeof e !== 'object') continue;
@@ -172,7 +173,7 @@ export function sanitizeSubagentRoles(raw: unknown, engineIds: readonly EngineId
     return {};
   }
   const src = raw as Record<string, unknown>;
-  const out: Partial<Record<EngineId, SubagentRole[]>> = {};
+  const out: PartialEngineMap<SubagentRole[]> = {};
   for (const id of engineIds) {
     const list = src[id];
     if (list === undefined) continue;

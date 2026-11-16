@@ -11,17 +11,14 @@
  */
 
 import type { PiCatalogSnapshot } from '@shared/ipc';
+import { engineManifest } from '@shared/engines';
 import type { EngineId, PiConfigModelView } from '@shared/types';
 
 import { rlog } from '../log/logger';
 import { setPiCatalogRevision } from './piCatalogRevision';
 
-/** 需要一次性只读目录探针的引擎（当前只有 Pi）。**单一真源**：所有消费点
- *  一律调 `needsPiCatalog`，不得再复制一份引擎表（契约 202/450）。 */
-const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
-
 export function needsPiCatalog(engine: EngineId | undefined): boolean {
-  return !!engine && PI_CATALOG_ENGINES[engine] === true;
+  return engineManifest(engine)?.usesPiProbeCatalog === true;
 }
 
 export interface PiCatalogLoaderSlice {

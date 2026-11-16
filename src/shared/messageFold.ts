@@ -23,18 +23,9 @@ import type {
   UnifiedMessage,
 } from './types';
 import { planModeSupported } from './types';
+import { engineManifest, mapEngineManifests } from './engines';
 
-const USAGE_REPAIRED_ON_WRITE: Record<EngineId, boolean> = {
-  claude: true,
-  codex: false,
-  kimi: false,
-  opencode: false,
-  dsh: false,
-  omp: false,
-  pi: false,
-  antigravity: false,
-  qoder: false,
-};
+const USAGE_REPAIRED_ON_WRITE = mapEngineManifests((m) => m.usageRepairedOnWrite);
 import { pendingQuestionInsertIndex } from './messageOrder';
 import { isEngineProbeNotice } from './engineProbeNotice';
 import { buildErrorDetail, normalizeErrorMessage } from './errorDetail';
@@ -84,34 +75,9 @@ export interface FoldCtx {
  *  `planStreamsAsText('opencode')` 必须为 `true` —— 否则计划模式会「有待办行条、
  *  却永远没有方案正文卡」。
  */
-const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
-  kimi: false,
-  claude: false,
-  opencode: true,
-  // omp **无 plan 模式**（PLAN_MODE_SUPPORT=false），但它有专属的 todo 轴事件
-  //（`plan.update`，按 native 表态，见 `@shared/engineCapabilities` 的 planStream 面）
-  // —— 普通回复不该被提升成计划卡，故 false。
-  'omp': false,
-  antigravity: false,
-  codex: false,
-  dsh: true,
-  // Pi 核心无计划模式/计划通道（PLAN_MODE_SUPPORT=false，planStream 面 unsupported）
-  // → 计划只能经正文产出，普通回复不得被提升成计划卡。
-  pi: true,
-  // Qoder ACP 有原生 plan 帧（session/update.plan）与 ExitPlanMode 计划文档；
-  // 计划走原生通道，不靠 planDoc 正文提升（普通回复不得被提升成计划卡）。
-  qoder: false,
-};
-
-/** 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
- *  逐引擎核查过上游：kimi / claude / codex 的计划模式有专属事件通道
- *  （`plan.update` / `plan.document`），正文流只是普通回复 —— 提升会把回复摘要
- *  误判成计划卡。**opencode 不在此列**：它有原生的 `plan.update`（待办行条），
- *  但没有 `plan.document` —— 计划模式的方案正文仍只能经本表提升成卡
- *  （见 `PLAN_STREAMS_AS_TEXT` 的收口说明）。 */
 export function planStreamsAsText(engine: EngineId | undefined): boolean {
   // 未知引擎（类型外的脏值）保守取 true —— 与旧实现的缺省同口径。
-  return engine ? (PLAN_STREAMS_AS_TEXT[engine] ?? true) : true;
+  return engine ? (engineManifest(engine)?.planStreamsAsText ?? true) : true;
 }
 
 /** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */

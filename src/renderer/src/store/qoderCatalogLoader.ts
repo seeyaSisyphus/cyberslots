@@ -6,15 +6,13 @@
  */
 
 import type { QoderCatalogSnapshot } from '@shared/ipc';
+import { engineManifest } from '@shared/engines';
 import type { EngineId, QoderCatalogModelView } from '@shared/types';
 
 import { rlog } from '../log/logger';
 
-/** 需要一次性 ACP 目录探针的引擎（当前只有 Qoder）。单一真源。 */
-const QODER_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { qoder: true };
-
 export function needsQoderCatalog(engine: EngineId | undefined): boolean {
-  return !!engine && QODER_CATALOG_ENGINES[engine] === true;
+  return engineManifest(engine)?.usesQoderProbeCatalog === true;
 }
 
 export interface QoderCatalogLoaderSlice {
