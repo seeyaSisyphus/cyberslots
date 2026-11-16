@@ -815,6 +815,9 @@ export interface SessionRuntimeView {
   };
   /** 跨引擎子代理 ask 模式下待手动回传的终态任务数（缺省/0 = 无待回传）。 */
   xagentAskReturnCount?: number;
+  /** 服务端最新运行时序号游标（与 shared/remote.ts 同构，防 getRuntime 覆盖更新的实时推送）。 */
+  producerEpoch?: number;
+  runtimeSeq?: number;
 }
 
 // ── 赛马 wire 类型 ────────────────────────────────────────────────────────
