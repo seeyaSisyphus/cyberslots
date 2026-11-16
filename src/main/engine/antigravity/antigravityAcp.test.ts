@@ -103,4 +103,38 @@ describe('acpToolContent', () => {
     ).toMatchObject({ exitCode: 0 });
     expect(acpToolContent({ kind: 'execute', rawOutput: { exit_code: '1' } }, {})).not.toHaveProperty('exitCode');
   });
+
+  it('extracts MCP CallToolResult content blocks, result, and ok JSON without leaking exit-only objects', () => {
+    expect(
+      acpToolContent(
+        {
+          kind: 'other',
+          rawOutput: { content: [{ type: 'text', text: '{"ok":true,"taskId":"xa_1"}' }] },
+        },
+        {},
+      ),
+    ).toMatchObject({ text: '{"ok":true,"taskId":"xa_1"}' });
+
+    expect(
+      acpToolContent(
+        {
+          kind: 'other',
+          rawOutput: { result: { ok: true, settled: true } },
+        },
+        {},
+      ),
+    ).toMatchObject({ text: '{"ok":true,"settled":true}' });
+
+    expect(
+      acpToolContent(
+        {
+          kind: 'other',
+          rawOutput: { ok: true, tasks: [] },
+        },
+        {},
+      ),
+    ).toMatchObject({ text: '{"ok":true,"tasks":[]}' });
+
+    expect(acpToolContent({ kind: 'execute', rawOutput: { exit_code: 1 } }, {})).not.toHaveProperty('text');
+  });
 });

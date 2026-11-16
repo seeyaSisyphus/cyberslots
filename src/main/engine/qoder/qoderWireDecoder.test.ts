@@ -116,6 +116,24 @@ describe('qoderWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(validateCanonicalFrame(decodeQoderUsageFrame({ used: 1200, size: 128000, costUsd: 0.02 }))).toEqual({ ok: true });
   });
 
+  it('classifies Run-prefixed MCP tool names as other rather than execute shell cards', () => {
+    const mcpOpen = decodeQoderToolFrame({
+      turnId: 4,
+      id: 'tc-q-mcp',
+      update: {
+        title: 'Run mcp_cyberslots-agents_agent_spawn',
+        name: 'Run mcp_cyberslots-agents_agent_spawn',
+        kind: 'other',
+        status: 'in_progress',
+      },
+      isUpdate: false,
+    });
+    expect(mcpOpen.toolFrame).toMatchObject({
+      kind: 'tool.upsert',
+      toolKind: 'other',
+    });
+  });
+
   it('decodes all real test/snapshots/qoder/*/wire.jsonl fixtures into validated CanonicalFrames', () => {
     const scenarios = existsSync(QODER_SNAPSHOT_ROOT)
       ? readdirSync(QODER_SNAPSHOT_ROOT).filter((d) =>

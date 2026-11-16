@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { CanonicalLifecycleKernel, validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import { mapToolKind } from './opencodeFrames';
 import {
   decodeOpencodeEngineEventToCanonical,
   decodeOpencodeModesFrame,
@@ -61,6 +62,8 @@ describe('opencodeWireDecoder (pure wire -> CanonicalFrame)', () => {
       locations: ['a.ts'],
       content: { text: 'written' },
     });
+    expect(mapToolKind('cyberslots-agents_agent_spawn')).toBe('other');
+    expect(mapToolKind('mcp__cyberslots-browser__find')).toBe('other');
   });
 
   it('produces schema-valid CanonicalFrames for modes, models, errors, compaction, and permissions', () => {

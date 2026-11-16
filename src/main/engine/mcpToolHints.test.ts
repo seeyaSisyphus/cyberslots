@@ -55,6 +55,7 @@ describe('mcpToolHints 文案组装', () => {
     const agentsOnly = mcpInjectedToolHint({ browser: false, computer: false, agents: true });
     expect(agentsOnly).toContain('cyberslots-agents');
     expect(agentsOnly).toContain('mcp__cyberslots-agents__agent_spawn');
+    expect(agentsOnly).toContain('timeout_sec <= 120');
     expect(agentsOnly).not.toContain('cyberslots-browser');
 
     setMainLang('en');

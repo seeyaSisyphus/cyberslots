@@ -13,6 +13,7 @@
 import { realpath, stat, readFile, open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
+import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
 
 /** agentId 严格白名单：实测 76/76 全为 `[A-Za-z0-9-]+`；任何分隔符 / 点号一律拒绝。 */
@@ -149,6 +150,7 @@ function blockContentText(c: unknown): string {
 }
 /** 工具名 → 统一 toolKind（与主对话 ShellCard/ToolLine 分派同口径）。 */
 export function mapToolKind(name: string): string {
+  if (isBuiltinMcpTool(name)) return 'other';
   const n = name.toLowerCase();
   if (n === 'bash' || n === 'shell' || n.includes('command')) return 'execute';
   if (n === 'edit' || n === 'write' || n === 'str_replace_editor' || n.includes('edit') || n.includes('write')) return 'edit';

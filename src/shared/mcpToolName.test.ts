@@ -42,10 +42,41 @@ describe('mcpToolName', () => {
     });
   });
 
+  it('parses Antigravity ACP Run-prefixed, single-underscore, Codex dot, and OpenCode underscore forms', () => {
+    expect(parseMcpToolName('Run mcp_cyberslots-agents_agent_spawn')).toEqual({
+      server: 'cyberslots-agents',
+      tool: 'agent_spawn',
+    });
+    expect(parseMcpToolName('Run mcp_cyberslots-agents_agent_wait')).toEqual({
+      server: 'cyberslots-agents',
+      tool: 'agent_wait',
+    });
+    expect(parseMcpToolName('Run mcp_cyberslots-browser_navigate_page')).toEqual({
+      server: 'cyberslots-browser',
+      tool: 'navigate_page',
+    });
+    expect(parseMcpToolName('Run mcp_github_get_issue')).toEqual({
+      server: 'github',
+      tool: 'get_issue',
+    });
+    expect(parseMcpToolName('cyberslots-agents.agent_wait')).toEqual({
+      server: 'cyberslots-agents',
+      tool: 'agent_wait',
+    });
+    expect(parseMcpToolName('cyberslots-agents_agent_send')).toEqual({
+      server: 'cyberslots-agents',
+      tool: 'agent_send',
+    });
+    expect(parseMcpToolName('Run npm test')).toBeUndefined();
+  });
+
   it('extracts canonical XAgentToolName only for cyberslots-agents tools', () => {
     for (const tool of XAGENT_TOOL_NAMES) {
       expect(extractXAgentToolName(`mcp__cyberslots-agents__${tool}`)).toBe(tool);
       expect(extractXAgentToolName(`mcp__cyberslots_agents__${tool}`)).toBe(tool);
+      expect(extractXAgentToolName(`Run mcp_cyberslots-agents_${tool}`)).toBe(tool);
+      expect(extractXAgentToolName(`cyberslots-agents.${tool}`)).toBe(tool);
+      expect(extractXAgentToolName(`cyberslots-agents_${tool}`)).toBe(tool);
       expect(extractXAgentToolName(tool)).toBe(tool);
     }
     expect(extractXAgentToolName('mcp__cyberslots-browser__click')).toBeUndefined();

@@ -51,6 +51,8 @@ describe('claudeWire pure helpers', () => {
     expect(mapToolKind('ReportFindings')).toBe('review');
     expect(mapToolKind('propose_skills')).toBe('skill_proposal');
     expect(mapToolKind('NotebookEdit')).toBe('edit');
+    expect(mapToolKind('mcp__cyberslots-browser__find')).toBe('other');
+    expect(mapToolKind('mcp__cyberslots-agents__agent_wait')).toBe('other');
     expect(toolSubject('Agent', { description: 'Audit logs', subagent_type: 'Explore' })).toBe('Audit logs');
     expect(toolSubject('Bash', { command: 'pnpm test' })).toBe('pnpm test');
     expect(backgroundTaskTitle('Bash', { command: 'cd /repo && npm test\necho done' }, '/repo')).toBe('npm test');

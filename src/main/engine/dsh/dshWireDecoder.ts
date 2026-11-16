@@ -8,6 +8,7 @@
  *  · 直接复用于 `DshAdapter` 与 `dshWireDecoder.test.ts` 的真实 `wire.jsonl` 回放验证。
  */
 
+import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type {
   EngineEvent,
   GoalInfo,
@@ -36,6 +37,7 @@ function strOf(v: unknown): string | undefined {
 
 /** DSH 工具种类按名兜底（0.1.2 起无 view.kind 词表可透传）。 */
 export function mapDshToolKind(name: string): string {
+  if (isBuiltinMcpTool(name)) return 'other';
   const t = name.toLowerCase();
   if (t.includes('bash') || t.includes('shell') || t.includes('pwsh')) return 'execute';
   if (t.includes('edit') || t.includes('write') || t.includes('patch')) return 'edit';

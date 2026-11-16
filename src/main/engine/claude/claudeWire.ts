@@ -15,6 +15,7 @@ import type {
   ToolCallContent,
 } from '@shared/types';
 import { CLAUDE_EFFORTS } from '@shared/engineModelCatalog';
+import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { normalizeSkillProposals } from '@shared/skillProposal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
@@ -284,6 +285,7 @@ export function num(v: unknown): number | undefined {
 export function mapToolKind(name: string): string {
   if (isSkillProposalTool(name)) return 'skill_proposal';
   if (isReviewTool(name)) return 'review';
+  if (isBuiltinMcpTool(name)) return 'other';
   const t = name.toLowerCase();
   if (t === 'bash' || t.includes('command') || t.includes('shell') || t.includes('exec')) return 'execute';
   if (t === 'edit' || t === 'write' || t === 'notebookedit' || t.includes('edit') || t.includes('write')) return 'edit';

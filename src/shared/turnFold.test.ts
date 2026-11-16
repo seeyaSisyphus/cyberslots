@@ -3495,6 +3495,26 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
       verb: 'Delegated',
       object: undefined,
     });
+    // Antigravity ACP `Run mcp_cyberslots-agents_*` 无 content 时也不得回落为 `Delegated Run mcp_...`
+    expect(toolLabel({ title: 'Run mcp_cyberslots-agents_agent_wait', toolKind: 'other', toolName: 'Run mcp_cyberslots-agents_agent_wait' } as never)).toEqual({
+      verb: 'Waited',
+      object: undefined,
+    });
+    expect(toolLabel({ title: 'Run mcp_cyberslots-agents_agent_status', toolKind: 'other', toolName: 'Run mcp_cyberslots-agents_agent_status' } as never)).toEqual({
+      verb: 'Checked',
+      object: undefined,
+    });
+    expect(
+      toolLabel({
+        title: 'cyberslots-agents.agent_wait',
+        toolKind: 'other',
+        toolName: 'cyberslots-agents.agent_wait',
+        content: { text: JSON.stringify({ ok: true, settled: true, tasks: [{ taskId: 'xa_1', status: 'completed' }] }) },
+      } as never),
+    ).toEqual({
+      verb: 'Waited',
+      object: '1 agent',
+    });
   });
 });
 

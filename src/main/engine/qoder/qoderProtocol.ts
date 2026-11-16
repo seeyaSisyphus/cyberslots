@@ -24,6 +24,7 @@
 
 import { pathToFileURL } from 'node:url';
 
+import { parseMcpToolName } from '@shared/mcpToolName';
 import type { UsageInfo } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
@@ -151,6 +152,7 @@ function kindToolKind(kind: unknown): string {
  *  映射口径与上面的 `kindToolKind` 保持一致：search/fetch 归 read（ACP 词表
  *  里它们本就是读类），write/delete/move 归 edit（渲染层只认 `edit` 卡型）。 */
 function toolKindFromName(name: string | undefined): string {
+  if (parseMcpToolName(name) !== undefined) return 'other';
   const head = (name ?? '').trim().split(/\s+/, 1)[0]?.toLowerCase();
   switch (head) {
     case 'read':

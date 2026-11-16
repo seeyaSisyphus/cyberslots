@@ -76,8 +76,8 @@ export function mcpInjectedToolHint(tools: McpToolHintFlags): string {
     const srv = BUILTIN_MCP_SERVER_NAMES.agents;
     parts.push(
       L(
-        `【跨引擎子代理提示】本会话已注入 ${srv} MCP 工具（mcp__${srv}__agent_spawn / agent_wait / agent_status / agent_send / agent_cancel）。需要把独立子任务委派给其他 AI 引擎或模型协同完成时，先调 agent_status（不传 task_id）查看当前可用引擎与模型，再调 agent_spawn 异步派单，并用 agent_wait / agent_send / agent_cancel 管理生命周期。日常小任务无需委派。不要用 list_mcp_resources 判定工具是否存在。`,
-        `[Cross-engine subagent notice] This session has ${srv} MCP tools injected (mcp__${srv}__agent_spawn / agent_wait / agent_status / agent_send / agent_cancel). When delegating an independent subtask to another AI engine or model, call agent_status (without task_id) first to inspect available engines and models, then call agent_spawn to dispatch asynchronously and manage it with agent_wait / agent_send / agent_cancel. Do not delegate trivial tasks. Do NOT use list_mcp_resources to judge tool existence.`,
+        `【跨引擎子代理提示】本会话已注入 ${srv} MCP 工具（mcp__${srv}__agent_spawn / agent_wait / agent_status / agent_send / agent_cancel）。需要把独立子任务委派给其他 AI 引擎或模型协同完成时，先调 agent_status（不传 task_id）查看当前可用引擎与模型，再调 agent_spawn 异步派单，并用 agent_wait / agent_send / agent_cancel 管理生命周期；若单次 agent_wait 可能耗时较长，建议传 timeout_sec <= 120 分段等待或依托完成后自动回传，避免触发宿主单次 MCP 调用超时。日常小任务无需委派。不要用 list_mcp_resources 判定工具是否存在。`,
+        `[Cross-engine subagent notice] This session has ${srv} MCP tools injected (mcp__${srv}__agent_spawn / agent_wait / agent_status / agent_send / agent_cancel). When delegating an independent subtask to another AI engine or model, call agent_status (without task_id) first to inspect available engines and models, then call agent_spawn to dispatch asynchronously and manage it with agent_wait / agent_send / agent_cancel. For longer runs, pass timeout_sec <= 120 per agent_wait call (or rely on automatic return) so caller MCP call timeouts are not exceeded. Do not delegate trivial tasks. Do NOT use list_mcp_resources to judge tool existence.`,
       ),
     );
   }

@@ -26,6 +26,8 @@ describe('dshWireDecoder unit behavior', () => {
     expect(mapDshToolKind('web_fetch')).toBe('fetch');
     expect(mapDshToolKind('todo')).toBe('think');
     expect(mapDshToolKind('custom_tool')).toBe('other');
+    expect(mapDshToolKind('mcp__cyberslots-browser__find')).toBe('other');
+    expect(mapDshToolKind('mcp__cyberslots-agents__agent_spawn')).toBe('other');
   });
 
   it('decodes toolCall as patch mode and toolResult as snapshot mode while CanonicalLifecycleKernel retains opening edit structure', () => {

@@ -93,10 +93,50 @@ export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, t
   return 'other';
 }
 
+function mcpContentText(raw: unknown): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parts: string[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item) {
+      parts.push(item);
+      continue;
+    }
+    if (!isRecord(item)) continue;
+    if ((item.type === 'text' || item.type === undefined) && typeof item.text === 'string' && item.text) {
+      parts.push(item.text);
+    }
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
 function rawOutputText(rawOutput: unknown): string | undefined {
   if (typeof rawOutput === 'string') return rawOutput;
+  if (Array.isArray(rawOutput)) return mcpContentText(rawOutput);
   if (!isRecord(rawOutput)) return undefined;
-  return str(rawOutput.output) ?? str(rawOutput.text) ?? str(rawOutput.error);
+  const direct = str(rawOutput.output) ?? str(rawOutput.text) ?? str(rawOutput.error);
+  if (direct) return direct;
+  const contentText = mcpContentText(rawOutput.content);
+  if (contentText) return contentText;
+  if (rawOutput.result !== undefined && rawOutput.result !== null) {
+    if (typeof rawOutput.result === 'string') return rawOutput.result;
+    const nested = rawOutputText(rawOutput.result);
+    if (nested) return nested;
+    if (isRecord(rawOutput.result) && Object.keys(rawOutput.result).length > 0) {
+      try {
+        return JSON.stringify(rawOutput.result);
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  if (typeof rawOutput.ok === 'boolean') {
+    try {
+      return JSON.stringify(rawOutput);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** ACP 内容块与 rawOutput 的合并正文。回执识别与卡片正文必须读同一份文本，

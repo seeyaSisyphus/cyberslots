@@ -29,11 +29,17 @@ export interface ParsedMcpToolName {
 }
 
 const BUILTIN_SERVER_PREFIX = /^(cyberslots[-_](?:agents|browser|computer))$/i;
+const MCP_RUN_PREFIX_RE = /^(?:mcp__|mcp_|mcp:|cyberslots[-_](?:agents|browser|computer)[:/._])/i;
 
 export function isBuiltinAgentsServerName(server: string | undefined): boolean {
   if (!server) return false;
   const normalized = server.toLowerCase().replace(/_/g, '-');
   return normalized === 'cyberslots-agents';
+}
+
+export function isBuiltinMcpTool(rawName: string | undefined): boolean {
+  const parsed = parseMcpToolName(rawName);
+  return parsed?.server !== undefined && BUILTIN_SERVER_PREFIX.test(parsed.server);
 }
 
 export function isXAgentToolName(tool: string | undefined): tool is XAgentToolName {
@@ -47,7 +53,13 @@ export function isXAgentToolName(tool: string | undefined): tool is XAgentToolNa
 export function parseMcpToolName(rawName: string | undefined): ParsedMcpToolName | undefined {
   const trimmed = rawName?.trim();
   if (!trimmed) return undefined;
-  const name = trimmed.replace(/^xd:\/\//i, '');
+  let name = trimmed.replace(/^xd:\/\//i, '');
+  // Antigravity ACP 常在展示工具名前拼 `"Run "`（如 `"Run mcp_cyberslots-agents_agent_wait"`），
+  // 仅当后续片段明确为 MCP 前缀/内置服务器名时才剥除，避免误伤 `"Run npm test"` 等命令标题。
+  const runMatch = /^run\s+(.+)$/i.exec(name);
+  if (runMatch?.[1] && MCP_RUN_PREFIX_RE.test(runMatch[1])) {
+    name = runMatch[1];
+  }
 
   // 1. Standard `mcp__<server>__<tool>` (handles `xd://mcp__cyberslots-agents__agent_spawn` too)
   const dbl = /^mcp__(.+?)__(.+)$/.exec(name);
@@ -61,20 +73,26 @@ export function parseMcpToolName(rawName: string | undefined): ParsedMcpToolName
     return { server: colon[1], tool: colon[2] };
   }
 
-  // 3. Flattened builtin prefix `mcp__cyberslots_agents_agent_spawn`
-  const flatBuiltin = /^mcp__(cyberslots[-_](?:agents|browser|computer))_(.+)$/i.exec(name);
+  // 3. Flattened builtin prefix `mcp__cyberslots_agents_agent_spawn` or `mcp_cyberslots-agents_agent_spawn`
+  const flatBuiltin = /^mcp__?(cyberslots[-_](?:agents|browser|computer))_(.+)$/i.exec(name);
   if (flatBuiltin && flatBuiltin[1] && flatBuiltin[2] && BUILTIN_SERVER_PREFIX.test(flatBuiltin[1])) {
     return { server: flatBuiltin[1], tool: flatBuiltin[2] };
   }
 
-  // 4. Colon, slash, or dot directly on builtin server name: `cyberslots-agents/agent_spawn` or `cyberslots-agents.agent_spawn`
-  const directServer = /^(cyberslots[-_](?:agents|browser|computer))[:/.](.+)$/i.exec(name);
+  // 4. Single-underscore MCP prefix `mcp_<server>_<tool>` (e.g. Antigravity ACP external MCP)
+  const single = /^mcp_([a-z0-9][a-z0-9-]*)_(.+)$/i.exec(name);
+  if (single && single[1] && single[2]) {
+    return { server: single[1], tool: single[2] };
+  }
+
+  // 5. Direct builtin server prefix: `cyberslots-agents/agent_spawn`, `cyberslots-agents.agent_wait`, `cyberslots-agents_agent_send`
+  const directServer = /^(cyberslots[-_](?:agents|browser|computer))[:/._](.+)$/i.exec(name);
   if (directServer && directServer[1] && directServer[2]) {
     return { server: directServer[1], tool: directServer[2] };
   }
 
-  // 5. Bare xagent tool name (e.g. omp host tools)
-  const lower = trimmed.toLowerCase();
+  // 6. Bare xagent tool name (e.g. omp host tools)
+  const lower = name.toLowerCase();
   if (XAGENT_TOOL_SET.has(lower)) {
     return { server: 'cyberslots-agents', tool: lower };
   }

@@ -127,6 +127,82 @@ describe('codexWireDecoder (pure wire -> CanonicalFrame)', () => {
     expect(statusFrame).toEqual({ kind: 'session.status', status: 'idle' });
   });
 
+  it('extracts MCP tool call result content, structuredContent, error message, and durationMs', () => {
+    const completed = decodeCodexWireFrame(
+      {
+        method: 'item/completed',
+        params: {
+          item: {
+            type: 'mcpToolCall',
+            id: 'mcp-1',
+            server: 'cyberslots-agents',
+            tool: 'agent_wait',
+            status: 'completed',
+            durationMs: 1450,
+            result: {
+              content: [{ type: 'text', text: '{"ok":true,"settled":true,"tasks":[]}' }],
+            },
+          },
+        },
+      },
+      { turnId: 2 },
+    );
+    expect(completed[0]).toMatchObject({
+      kind: 'tool.upsert',
+      toolCallId: 'mcp-1',
+      toolName: 'cyberslots-agents.agent_wait',
+      toolKind: 'other',
+      status: 'completed',
+      content: {
+        text: '{"ok":true,"settled":true,"tasks":[]}',
+        elapsedMs: 1450,
+      },
+    });
+
+    const structured = decodeCodexWireFrame(
+      {
+        method: 'item/completed',
+        params: {
+          item: {
+            type: 'mcpToolCall',
+            id: 'mcp-2',
+            server: 'cyberslots-agents',
+            tool: 'agent_spawn',
+            status: 'completed',
+            result: { content: [], structuredContent: { ok: true, taskId: 'xa_9' } },
+          },
+        },
+      },
+      { turnId: 2 },
+    );
+    expect(structured[0]).toMatchObject({
+      kind: 'tool.upsert',
+      content: { text: '{"ok":true,"taskId":"xa_9"}' },
+    });
+
+    const failed = decodeCodexWireFrame(
+      {
+        method: 'item/completed',
+        params: {
+          item: {
+            type: 'mcpToolCall',
+            id: 'mcp-3',
+            server: 'cyberslots-agents',
+            tool: 'agent_send',
+            status: 'failed',
+            error: { message: 'task not found' },
+          },
+        },
+      },
+      { turnId: 2 },
+    );
+    expect(failed[0]).toMatchObject({
+      kind: 'tool.upsert',
+      status: 'failed',
+      content: { text: 'task not found' },
+    });
+  });
+
   it('decodes every recorded wire.jsonl scenario into valid CanonicalFrames', () => {
     if (!existsSync(CODEX_SNAPSHOT_ROOT)) return;
     const scenarios = readdirSync(CODEX_SNAPSHOT_ROOT, { withFileTypes: true })

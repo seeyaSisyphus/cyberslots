@@ -13,6 +13,7 @@
  * 工具改名（`todo_write` 等）**不猜**，仍走常规分类。
  */
 
+import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type { ToolCallContent } from '@shared/types';
 
 import { TODO_TOOL } from './opencodeProtocol';
@@ -73,6 +74,7 @@ export function toolInputContent(tool: string, input: Json): ToolCallContent | u
  * 在子转录里伪装成编辑卡（主会话卡片在适配器侧直接抑制，见 §2.6）。
  */
 export function mapToolKind(tool: string): string {
+  if (isBuiltinMcpTool(tool)) return 'other';
   const t = tool.toLowerCase();
   if (t === SUBAGENT_TOOL || t === 'task') return 'task';
   if (t === TODO_TOOL || t === 'todoread') return 'other';

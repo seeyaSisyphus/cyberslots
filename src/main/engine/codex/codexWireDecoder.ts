@@ -56,6 +56,38 @@ export function mapCodexItemStatus(s: string): ToolCallStatus {
   }
 }
 
+function codexMcpResultText(item: CodexDecoderJson): string | undefined {
+  const errObj = asRecord(item.error);
+  const errMsg = str(errObj?.message) || str(item.error);
+  if (errMsg) return errMsg;
+  const result = asRecord(item.result);
+  if (!result) return undefined;
+  const blocks = Array.isArray(result.content) ? result.content : [];
+  const texts: string[] = [];
+  for (const b of blocks) {
+    const rec = asRecord(b);
+    if (!rec) continue;
+    if (rec.type === 'text' && typeof rec.text === 'string' && rec.text) {
+      texts.push(rec.text);
+    } else if (rec.type === 'resource') {
+      const res = asRecord(rec.resource);
+      const t = typeof res?.text === 'string' ? res.text : typeof res?.uri === 'string' ? res.uri : '';
+      if (t) texts.push(t);
+    }
+  }
+  if (texts.length > 0) return texts.join('\n');
+  if (result.structuredContent !== undefined && result.structuredContent !== null) {
+    try {
+      return typeof result.structuredContent === 'string'
+        ? result.structuredContent
+        : JSON.stringify(result.structuredContent);
+    } catch {
+      return String(result.structuredContent);
+    }
+  }
+  return undefined;
+}
+
 export function buildCodexPlanEntries(raw: unknown): PlanEntry[] {
   const list = Array.isArray(raw) ? raw : [];
   const entries: PlanEntry[] = [];
@@ -147,6 +179,12 @@ export function decodeCodexItemToToolFrame(
     case 'mcpToolCall': {
       const status = mapCodexItemStatus(String(item.status ?? 'inProgress'));
       const qualifiedName = `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`;
+      const text = codexMcpResultText(item);
+      const elapsedMs = typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) ? item.durationMs : undefined;
+      const content = buildToolContent({
+        ...(text !== undefined ? { text } : {}),
+        ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+      });
       return decodeCodexToolUpsertFrame({
         turnId,
         toolCallId: id,
@@ -154,6 +192,7 @@ export function decodeCodexItemToToolFrame(
         toolName: qualifiedName,
         toolKind: 'other',
         status,
+        ...(content !== undefined ? { content } : {}),
       });
     }
     case 'webSearch':

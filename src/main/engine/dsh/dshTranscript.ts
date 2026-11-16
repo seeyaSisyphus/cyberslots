@@ -17,6 +17,7 @@
  * 与工具组被强制收起）。同一事件可能产两条条目（思考 + 正文），故用 `seq*2` /
  * `seq*2+1` 分槽，既唯一又保持单调。
  */
+import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type { SubagentTranscriptEntry } from '@shared/types';
 
 import type { DshNormalizedEvent } from './protocol';
@@ -128,6 +129,7 @@ const DSH_TOOL_KINDS: Record<string, string> = {
 
 /** 工具名 → 统一 toolKind（与主对话工具卡分派同口径，供渲染层折叠分组）。 */
 export function mapDshToolKind(name: string): string {
+  if (isBuiltinMcpTool(name)) return 'other';
   const n = name.toLowerCase();
   const exact = DSH_TOOL_KINDS[n];
   if (exact !== undefined) return exact;
