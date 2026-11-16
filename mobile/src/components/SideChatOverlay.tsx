@@ -22,6 +22,7 @@ import { GitFork, CircleAlert, Image as ImageIcon, Mic, Paperclip, Square, Trash
 import type { RemoteMessage, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
+import { getRuntimePushGen } from '../store/remoteRuntimePush';
 import { DocumentDraftRow, HiddenAttachmentInput, ImageDraftRow } from './AttachmentDraftRow';
 import { Lightbox } from './Lightbox';
 import { ApprovalCard } from './ApprovalCard';
@@ -30,7 +31,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
-import { Ic, useTurnTexts } from './TurnParts';
+import { Ic, renderToolStandalone, useTurnTexts } from './TurnParts';
 import { RenderItemNode, buildRenderItems, renderItemKey, type StreamRenderContext } from './StreamItems';
 import { OverlayScrollThumb } from './OverlayScrollThumb';
 import { RowIconSlot } from './RowIconSlot';
@@ -314,9 +315,10 @@ export default function SideChatOverlay({
         setTailLoaded(true);
       })
       .catch(() => undefined);
+    const expectedPushGen = getRuntimePushGen(sessionId);
     void loadRuntime(sessionId)
       .then((v) => {
-        if (alive) setRuntime(sessionId, v);
+        if (alive) setRuntime(sessionId, v, { expectedPushGen });
       })
       .catch(() => undefined);
     return () => {
@@ -941,6 +943,7 @@ export default function SideChatOverlay({
       awaiting,
       bgActive,
       userPreviews,
+      renderToolCall: renderToolStandalone,
     }),
     [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, awaiting, bgActive, userPreviews],
   );
