@@ -38,13 +38,11 @@
  */
 
 import { app } from 'electron';
-import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { promisify } from 'node:util';
 
 import type {
   WorktreeDeletePrecheck,
@@ -66,13 +64,38 @@ import { findNestedRepos } from '../fs/fsService';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
 import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../workspace/workspacePaths';
+import {
+  chunkList,
+  diffOpsParse,
+  DIRTY_LIST_CAP,
+  dirtyFilesFor as dirtyFilesForCheckout,
+  existsOnDisk,
+  filterDepLinks,
+  git,
+  gitEnv,
+  gitErrTail,
+  gitExact,
+  gitOk,
+  gitRaw,
+  gitRead,
+  gitReadExact,
+  hasStaged,
+  listCheckouts,
+  LIT,
+  porcelainStatus,
+  WorktreeError,
+} from './gitRunner';
 import { readOwnership, writeOwnership, type WorktreeOwnerRecord } from './ownership';
 import { linkSharedDeps, listSharedDepLinks, sourceTopOf } from './sharedDeps';
+import {
+  manageDeleteBranch as runManageDeleteBranch,
+  manageRemoveCheckout as runManageRemoveCheckout,
+  manageScanBranches as runManageScanBranches,
+  manageScanCheckouts as runManageScanCheckouts,
+  type WorktreeManageHost,
+} from './worktreeManage';
 
-const execFileAsync = promisify(execFile);
-
-/** 删除预检脏文件清单截断（ porcelain 可能上千行，确认框只需样本）。 */
-const DIRTY_LIST_CAP = 50;
+export { gitEnv, WorktreeError };
 
 /** 自动 stash 通道的重叠文件数上限：病态规模走人工阻断更安全（路径级
  *  stash push 单命令承载有限，且超大重叠本身就是该人工看一眼的信号）。 */
@@ -81,206 +104,6 @@ const AUTO_STASH_MAX_FILES = 100;
 /** 自动 stash 条目标记前缀：正常路径 apply 干净后即 drop，故启动期扫到仍带此
  *  标记的条目 = 崩溃残留（见 stashResidues）。 */
 const AUTO_STASH_MARKER = 'cyberslots-merge ';
-
-/** 类型化错误：IPC 序列化只留 message，渲染层/日志靠前缀识别类别。 */
-export class WorktreeError extends Error {
-  constructor(
-    readonly code: 'NOT_GIT' | 'CREATE_FAILED' | 'SOURCE_MISSING' | 'BRANCH_MISSING' | 'CONFIRM_REQUIRED' | 'MERGE_NOT_READY' | 'MERGE_FAILED' | 'MIGRATE_FAILED',
-    msg: string,
-  ) {
-    super(`WORKTREE_${code}: ${msg}`);
-    this.name = 'WorktreeError';
-  }
-}
-
-/** git 子进程环境净化（按 env scrub，契约 366）：隔离区服务于
- *  任意用户仓库，父进程若残留 GIT_DIR / GIT_INDEX_FILE 等仓库/索引选择器（嵌套 git
- *  调用、IDE 钩子环境）会把命令定向到错误仓库/索引；GIT_CONFIG_* 覆盖系列同理
- *（会静默改写配置解析来源）。GIT_TERMINAL_PROMPT=0 防凭据提示把子进程挂死。
- *  保留 GIT_AUTHOR_* / GIT_COMMITTER_*（用户显式署名配置）。 */
-const GIT_ENV_BLOCK = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_COMMON_DIR',
-  'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_CONFIG',
-  'GIT_CONFIG_COUNT',
-  'GIT_CONFIG_GLOBAL',
-  'GIT_CONFIG_SYSTEM',
-  'GIT_CONFIG_NOSYSTEM',
-  'GIT_PREFIX',
-  'GIT_QUARANTINE_PATH',
-  'GIT_CEILING_DIRECTORIES',
-  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
-];
-
-/** 净化后的 git 子进程环境：复制 process.env → 删块名单与 GIT_CONFIG_KEY_* /
- *  GIT_CONFIG_VALUE_* 计数对 → 注入 GIT_TERMINAL_PROMPT=0 → 叠 extra。 */
-export function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const k of GIT_ENV_BLOCK) delete env[k];
-  for (const k of Object.keys(env)) {
-    if (k.startsWith('GIT_CONFIG_KEY_') || k.startsWith('GIT_CONFIG_VALUE_')) delete env[k];
-  }
-  env.GIT_TERMINAL_PROMPT = '0';
-  return { ...env, ...extra };
-}
-
-async function git(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true, env: gitEnv() });
-  return stdout.trim();
-}
-
-/** git 原样输出：diff patch 不能用 trim，末尾空上下文行是 hunk 的一部分。 */
-async function gitExact(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024, env: gitEnv() });
-  return stdout;
-}
-
-/** 只读 git：GIT_OPTIONAL_LOCKS=0 —— 不与 AI 自己并发的 commit 抢
- *  .git/index.lock（status/diff 默认会刷新 index 可选锁）。 */
-async function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
-    timeout: timeoutMs,
-    windowsHide: true,
-    env: gitEnv({ GIT_OPTIONAL_LOCKS: '0' }),
-  });
-  return stdout.trim();
-}
-
-/** 只读 git 且保留原样输出：-z 记录可能以前导空格开头（porcelain 的 ` M`）或以
- *  空白结尾（带尾部空格的路径），trim 会破坏解析 —— 不能走 gitRead。 */
-async function gitReadExact(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
-    timeout: timeoutMs,
-    windowsHide: true,
-    maxBuffer: 256 * 1024 * 1024,
-    env: gitEnv({ GIT_OPTIONAL_LOCKS: '0', ...extraEnv }),
-  });
-  return stdout;
-}
-
-/** 路径一律按字面量处理（GIT_LITERAL_PATHSPECS=1）：隔离区服务于任意用户仓库，
- *  Next.js `[id]`/`[...slug]` 等含 glob 元字符（`[`/`*`/`?`）的路径极常见 —— 不加
- *  这层，`git stash push/checkout/rm -- <path>` 会过度匹配（实测 `a[1].txt` 连
- *  `a1.txt` 一起收走/删除），是真实数据丢失口子。 */
-const LIT: Record<string, string> = { GIT_LITERAL_PATHSPECS: '1' };
-
-/** 非零退码也返回（merge --write-tree 预演 / merge 冲突 = 正常分支而非异常）。
- *  extraEnv 用于按字面量传 pathspec（见 LIT）。env 恒传净化副本 —— 「无 extraEnv
- *  就不传 env」的分叉会让默认继承的父进程 GIT_* 残留旁路净化（契约 366）。 */
-async function gitRaw(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
-  try {
-    const { stdout, stderr } = await execFileAsync('git', ['-C', cwd, ...args], {
-      timeout: timeoutMs,
-      windowsHide: true,
-      env: gitEnv(extraEnv),
-    });
-    return { code: 0, stdout, stderr };
-  } catch (err) {
-    const e = err as { code?: number; stdout?: string; stderr?: string };
-    return { code: typeof e.code === 'number' ? e.code : -1, stdout: e.stdout ?? '', stderr: e.stderr ?? (err instanceof Error ? err.message : String(err)) };
-  }
-}
-
-async function gitOk(cwd: string, args: string[]): Promise<boolean> {
-  try {
-    await git(cwd, args);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** porcelain v1 行解析：剥掉 XY 状态码 + 空格前缀（整段 trim 会让首行丢前导空格，
- *  用 1~2 状态字符 + 空格的容错正则），再去引号、rename 取目标侧。 */
-function porcelainFiles(out: string): string[] {
-  return out
-    .split('\n')
-    .map((l) => l.replace(/^[A-Z?! ]{1,2} /, '').trim())
-    .filter(Boolean)
-    .map((p) => p.replace(/^"|"$/g, '').split(' -> ').pop() ?? p);
-}
-
-/** 从 porcelain 原始输出剔除共享依赖软链条目（只剔 `??` 未跟踪形 —— 已跟踪
- *  路径的改动照常算脏）。软链是 git 视角的非目录条目，仓库 `node_modules/`
- *  目录型 ignore 覆盖不到；兼容 Windows junction 被 git 报成目录形（尾部斜杠）。 */
-function filterDepLinks(raw: string, links: string[]): string[] {
-  if (!raw || links.length === 0) return porcelainFiles(raw);
-  const linkSet = new Set(links);
-  const kept = raw
-    .split('\n')
-    .filter((line) => {
-      if (!line.startsWith('??')) return true;
-      const p = line.slice(3).replace(/^"|"$/g, '');
-      return !linkSet.has(p.endsWith('/') ? p.slice(0, -1) : p);
-    })
-    .join('\n');
-  return porcelainFiles(kept);
-}
-
-/** `status --porcelain -z --no-renames` 解析：path → XY 状态码（-z 无引号转义，
- *  --no-renames 下每条记录恰好 `XY path`，rename 展开为独立 A/D 条）。 */
-function porcelainStatus(out: string): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const rec of out.split('\0')) {
-    if (rec.length < 4) continue;
-    map.set(rec.slice(3), rec.slice(0, 2));
-  }
-  return map;
-}
-
-/** XY 状态码是否含已暂存改动（X ≠ ' ' 且非 `??`）。已暂存项不能进自动 stash 通道：
- *  `stash push` 默认不保存 index，`stash apply`（无 `--index`）只恢复工作树 ——
- *  用户「已 git add」的暂存态会被静默降级；而 `--index` 在 ff 已推进基线的场景
- *  下会因 index 基线不符而失败（实测 `conflicts in index. Try without --index`）。
- *  故一律归 hard 手动阻断，绝不冒篡改暂存态的风险。 */
-function hasStaged(xy: string): boolean {
-  if (xy === '??' || xy.length < 1) return false;
-  return xy[0] !== ' ' && xy[0] !== '?';
-}
-
-/** `diff --name-status -z --no-renames` 解析：path → 操作码（M/A/D/T…；
- *  --no-renames 保证无 `R100\0old\0new` 三段记录，rename 呈现为 D+A 对）。 */
-function diffOpsParse(out: string): Map<string, string> {
-  const map = new Map<string, string>();
-  const parts = out.split('\0');
-  for (let i = 0; i + 1 < parts.length; i += 2) {
-    const op = parts[i]!;
-    const path = parts[i + 1]!;
-    if (op && path) map.set(path, op);
-  }
-  return map;
-}
-
-/** 磁盘存在性探测（含被 ignore 的文件、空目录、断链 symlink、junction）：lstat 视角。
- *  替代旧的全树 `ls-files --others --ignored` 扫描 —— 该扫描在含病态自嵌套 ignored
- *  目录（如 .dev 下的 node_modules 无限嵌套）的仓库里 >120s，把预检拖到移动端 RPC
- *  超时；逐候选 lstat 是 O(合流触及文件数) 次 syscall，微秒级。
- *  语义：ENOENT = 不存在（放行）；ENOTDIR = 上级路径组件是文件（dir/file 冲突，ff
- *  同样会失败）→ 按「存在」阻断；其余错误（EACCES 等）一律 fail-closed 按「存在」处理，
- *  绝不漏检重新打开静默覆盖洞。 */
-function existsOnDisk(root: string, rel: string): boolean {
-  try {
-    lstatSync(join(root, rel));
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== 'ENOENT';
-  }
-}
-
-/** git 失败输出的摘要尾巴（尾部两行、300 字截断）——错误公告统一口径。 */
-function gitErrTail(r: { stdout: string; stderr: string }): string {
-  return (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ').slice(0, 300);
-}
-
-function chunkList<T>(arr: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-  return out;
-}
 
 /** 会话任务分支名：cs/MMDD-xxxx（4 位随机小写字母数字，撞名再后缀 -2/-3）。 */
 export function baseBranchName(now = new Date(), rand = randomBytes(4)): string {
@@ -344,35 +167,19 @@ export function sharesWorktree(a: SessionWorktree | undefined, b: SessionWorktre
   return a.entries.some((ea) => b.entries.some((eb) => isSameWorkspacePath(ea.path, eb.path)));
 }
 
-/** worktree list --porcelain 解析：检出路径 → 分支名（detached 为 ''）。 */
-async function listCheckouts(cwd: string): Promise<{ path: string; branch: string }[]> {
-  const out = await gitRead(cwd, ['worktree', 'list', '--porcelain']);
-  const out2: { path: string; branch: string }[] = [];
-  let cur: { path: string; branch: string } | null = null;
-  for (const line of out.split('\n')) {
-    if (line.startsWith('worktree ')) {
-      cur = { path: line.slice('worktree '.length).trim(), branch: '' };
-      out2.push(cur);
-    } else if (cur && line.startsWith('branch ')) {
-      cur.branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
-    }
-  }
-  return out2;
-}
-
 class WorktreeService {
   /** 同仓库创建/合流互斥锁（G5）：git worktree add / update-ref 并发会抢锁。 */
   private repoLocks = new Map<string, Promise<unknown>>();
   /** merge-tree --write-tree 能力（git ≥ 2.38）一次性探测缓存（机器级）。 */
   private mergeTreeCapable: boolean | null = null;
+  private readonly manageHost: WorktreeManageHost = {
+    repoMutex: (key, fn) => this.repoMutex(key, fn),
+    removeCheckout: (repoRoot, path) => this.removeCheckout(repoRoot, path),
+  };
 
-  /** 检出脏文件清单（共享依赖软链豁免，全 dirty 判定唯一口径）：linkSharedDeps
-   *  挂进检出的 node_modules 是 symlink/junction —— git 视角的非目录条目，仓库
-   *  `node_modules/` 目录型 ignore（尾斜杠只匹配目录）覆盖不到它，裸 porcelain
-   *  会把自家软链误报成未提交产出，进而堵死合流/删除预检/管理界面删除闸、
-   *  甚至被 quickCommit 的 add -A 收进任务分支（软链随合流写进基线的灾难口子）。 */
-  private async dirtyFilesFor(checkoutPath: string): Promise<string[]> {
-    return filterDepLinks(await gitRead(checkoutPath, ['status', '--porcelain'], 30000), await listSharedDepLinks(checkoutPath));
+  /** 检出脏文件清单（共享依赖软链豁免，全 dirty 判定唯一口径）。 */
+  private dirtyFilesFor(checkoutPath: string): Promise<string[]> {
+    return dirtyFilesForCheckout(checkoutPath);
   }
 
   private repoMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -1445,258 +1252,24 @@ class WorktreeService {
 
   // ------------------------------------------------------------ 管理界面（契约 370）
 
-  /**
-   * 管理界面全量检出扫描（契约 370）：userData/worktrees/<repoHash>/<branchDir>
-   * 两级目录中凡含 `.git` **文件**者（判据同契约 367，但**不滤会话引用** ——
-   * 管理视图要的就是全量总览；归属四态由 SessionManager 反查台账后组装）。
-   * 单条探测失败 = 该条目字段降级（''/0/null）+ log.warn，绝不整体抛
-   * （对齐 precheckDelete 的「git 失败按干净计」与契约 367 的留痕纪律）。
-   */
-  async manageScanCheckouts(): Promise<Array<Omit<WorktreeManageCheckout, 'session'>>> {
-    const out: Array<Omit<WorktreeManageCheckout, 'session'>> = [];
-    const root = join(app.getPath('userData'), 'worktrees');
-    for (const hashDir of await readdir(root).catch(() => [] as string[])) {
-      const hashPath = join(root, hashDir);
-      if (!(await stat(hashPath).catch(() => null))?.isDirectory()) continue;
-      for (const branchDir of await readdir(hashPath).catch(() => [] as string[])) {
-        const candidate = join(hashPath, branchDir);
-        try {
-          if (!(await stat(candidate).catch(() => null))?.isDirectory()) continue;
-          const gitMarker = await lstat(join(candidate, '.git')).catch(() => null);
-          if (!gitMarker?.isFile()) continue;
-          out.push(await this.probeManageCheckout(candidate));
-        } catch (err) {
-          log.warn('worktree', 'manage checkout probe failed', { path: candidate }, err instanceof Error ? err : undefined);
-        }
-      }
-    }
-    return out;
+  /** 托管检出全量扫描（契约 370，委托 worktreeManage.ts）。 */
+  manageScanCheckouts(): Promise<Array<Omit<WorktreeManageCheckout, 'session'>>> {
+    return runManageScanCheckouts();
   }
 
-  /** 单检出探测：每个字段独立容错（任何一步失败只降级该字段，不拖垮条目）。 */
-  private async probeManageCheckout(path: string): Promise<Omit<WorktreeManageCheckout, 'session'>> {
-    const owner = await readOwnership(path);
-    // 分支名从检出本身读（symbolic-ref；detached/读失败 = ''），严禁从目录名
-    // 反推 —— 落盘目录名做过 `/`→`-` 替换，不可逆。
-    const branch = await gitRead(path, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '');
-    // repoRoot 与台账口径同源：`worktree list --porcelain` 首行（主工作区根）。
-    // 源目录已删不碍事 —— linked 检出的 gitdir 指针在检出侧 .git 文件里。
-    const repoRoot = await (async () => {
-      try {
-        const list = await git(path, ['worktree', 'list', '--porcelain']);
-        const first = list.split('\n').find((l) => l.startsWith('worktree '));
-        return first ? first.slice('worktree '.length).trim() : '';
-      } catch {
-        return '';
-      }
-    })();
-    let createdAt: number | null = owner?.createdAt ?? null;
-    if (createdAt === null) {
-      const st = await stat(path).catch(() => null);
-      createdAt = st ? Math.round(st.birthtimeMs) : null;
-    }
-    const repoAlive = repoRoot !== '' && existsSync(repoRoot) && (await gitOk(repoRoot, ['rev-parse', '--git-dir']));
-    const branchExists = repoAlive && branch !== '' && (await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]));
-    let dirtyCount = 0;
-    let dirtySample: string[] = [];
-    try {
-      const files = await this.dirtyFilesFor(path);
-      dirtyCount = files.length;
-      dirtySample = files.slice(0, DIRTY_LIST_CAP);
-    } catch (err) {
-      log.warn('worktree', 'manage dirty probe failed, treated as clean', { path }, err instanceof Error ? err : undefined);
-    }
-    let commitsAhead = 0;
-    let merged = false;
-    if (branchExists) {
-      try {
-        // 管理口径的基分支只认 config 双写二级真相（不走 resolveBaseBranch 的
-        // 回落链：检出可能在 fork/外部操作后漂到别的分支上，回落会报错账）。
-        const base = await git(repoRoot, ['config', `branch.${branch}.base`]).catch(() => '');
-        if (base) {
-          commitsAhead = await this.countAheadOfBase(repoRoot, branch, base);
-          // merged = 分支已全并入基线（ancestor 判据），不设 ahead 前置 —— 本口径的
-          // ahead 是当前 base..branch 计数（非台账分叉点快照），并入后恒归 0；
-          // 「ahead>0 且 ancestor」在两点口径下矛盾恒假（台账口径见 precheckDelete）。
-          merged = await this.branchMergedInto(repoRoot, branch, base);
-        }
-      } catch (err) {
-        log.warn('worktree', 'manage ahead probe failed, treated as 0', { path, branch }, err instanceof Error ? err : undefined);
-      }
-    }
-    return { path, repoRoot, branch, createdAt, owner, branchExists, dirtyCount, dirtySample, commitsAhead, merged };
+  /** 遗留任务分支扫描（契约 370，委托 worktreeManage.ts）。 */
+  manageScanBranches(repoRoots: string[]): Promise<WorktreeManageBranch[]> {
+    return runManageScanBranches(repoRoots);
   }
 
-  /** 从源仓库侧按基分支数领先提交（base..branch 两点 = 「branch 有而 base 没有」，
-   *  与 countBranchCommits 的台账口径同族；管理扫描没有台账 baseCommit，基分支
-   *  由 config 二级真相给出）。 */
-  private async countAheadOfBase(repoRoot: string, branch: string, base: string): Promise<number> {
-    const out = await git(repoRoot, ['rev-list', '--count', `${base}..${branch}`]);
-    const n = Number(out);
-    return Number.isFinite(n) ? n : 0;
+  /** 管理界面删除检出（契约 370，委托 worktreeManage.ts）。 */
+  manageRemoveCheckout(path: string, opts: { force?: boolean; keepBranch: boolean }): Promise<WorktreeManageRemoveCheckoutResult> {
+    return runManageRemoveCheckout(this.manageHost, path, opts);
   }
 
-  /** 分支内容是否已全并入指定基分支（基分支已删 = false —— 内容必未并入）。 */
-  private async branchMergedInto(repoRoot: string, branch: string, base: string): Promise<boolean> {
-    if (!(await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${base}`]))) return false;
-    return gitOk(repoRoot, ['merge-base', '--is-ancestor', branch, base]);
-  }
-
-  /**
-   * 遗留任务分支扫描（契约 370）：托管分支的精确判据 = 仓内存在
-   * `git config branch.<name>.base`（创建时双写的二级真相），**严禁** cs/* 命名
-   * 模式匹配（用户自建分支与历史异名分支不得混入治理面）。挂在检出上的分支
-   * 标 checkoutPath 保留在列表中（治理面完整可见；删除由 manageDeleteBranch
-   * 拒绝，视图层据 checkoutPath 禁用）。死仓（目录失踪/非 git）整仓跳过 +
-   * log.warn；单条分支探测失败降级字段。config 残留但分支已删的条目跳过
-   * （没有治理对象；清扫残留 config 是删除路径的职责，扫描只读不写）。
-   */
-  async manageScanBranches(repoRoots: string[]): Promise<WorktreeManageBranch[]> {
-    const out: WorktreeManageBranch[] = [];
-    for (const repoRoot of [...new Set(repoRoots)]) {
-      if (!existsSync(repoRoot) || !(await gitOk(repoRoot, ['rev-parse', '--git-dir']))) {
-        log.warn('worktree', 'manage branch scan skipped: repo gone', { repoRoot });
-        continue;
-      }
-      try {
-        const raw = await git(repoRoot, ['config', '--get-regexp', '^branch\\..*\\.base$']).catch(() => '');
-        if (!raw) continue;
-        const checkedOut = new Map<string, string>();
-        for (const c of await listCheckouts(repoRoot).catch(() => [] as { path: string; branch: string }[])) {
-          if (c.branch) checkedOut.set(c.branch, c.path);
-        }
-        for (const line of raw.split('\n')) {
-          const m = line.match(/^branch\.(.+)\.base(?:\s+(.*))?$/);
-          if (!m) continue;
-          const branch = m[1]!;
-          const base = (m[2] ?? '').trim() || null;
-          try {
-            if (!(await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]))) continue;
-            let commitsAhead = 0;
-            let merged = false;
-            if (base) {
-              commitsAhead = await this.countAheadOfBase(repoRoot, branch, base).catch(() => 0);
-              merged = await this.branchMergedInto(repoRoot, branch, base); // 口径见 probeManageCheckout
-            }
-            out.push({ repoRoot, branch, base, commitsAhead, merged, checkoutPath: checkedOut.get(branch) ?? null });
-          } catch (err) {
-            log.warn('worktree', 'manage branch probe failed', { repoRoot, branch }, err instanceof Error ? err : undefined);
-          }
-        }
-      } catch (err) {
-        log.warn('worktree', 'manage branch scan failed', { repoRoot }, err instanceof Error ? err : undefined);
-      }
-    }
-    return out;
-  }
-
-  /**
-   * 管理界面删除检出（契约 370 三段式闸的服务端部分）：
-   *  - 脏（未提交改动，或有未合流提交）且未 force → CONFIRM_REQUIRED（前端凭
-   *    manage-list 的 precheck 数据弹确认框后带 force 重试；本闸是防绕过双保险）；
-   *  - keepBranch = 检出仍被会话台账引用（含归档）→ **绝不删分支**（会话走
-   *    ensureAlive 自愈，契约语义）；无引用（孤儿）按 cleanup 语义：有未合入
-   *    提交保分支，已并入/无产出连同分支删（branch -D + unset config 双写）；
-   *  - 删除复用 removeCheckout（先 stripLinks 摘链 —— junction 穿透事故红线），
-   *    源仓库失踪退化为直接删目录（同 cleanup 口径）；同 repoMutex 互斥。
-   */
-  async manageRemoveCheckout(path: string, opts: { force?: boolean; keepBranch: boolean }): Promise<WorktreeManageRemoveCheckoutResult> {
-    const branch = await gitRead(path, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '');
-    const repoRoot = await (async () => {
-      try {
-        const list = await git(path, ['worktree', 'list', '--porcelain']);
-        const first = list.split('\n').find((l) => l.startsWith('worktree '));
-        return first ? first.slice('worktree '.length).trim() : '';
-      } catch {
-        return '';
-      }
-    })();
-    const repoAlive = repoRoot !== '' && existsSync(repoRoot) && (await gitOk(repoRoot, ['rev-parse', '--git-dir']));
-    let dirtyFiles: string[] = [];
-    let ahead = 0;
-    let merged = false;
-    if (existsSync(path)) {
-      try {
-        dirtyFiles = await this.dirtyFilesFor(path);
-      } catch (err) {
-        log.warn('worktree', 'manage remove precheck failed, treated as clean', { path }, err instanceof Error ? err : undefined);
-      }
-    }
-    if (repoAlive && branch) {
-      const base = await git(repoRoot, ['config', `branch.${branch}.base`]).catch(() => '');
-      if (base) {
-        ahead = await this.countAheadOfBase(repoRoot, branch, base).catch(() => 0);
-        merged = await this.branchMergedInto(repoRoot, branch, base); // 口径见 probeManageCheckout
-      }
-    }
-    if (!opts.force && (dirtyFiles.length > 0 || (ahead > 0 && !merged))) {
-      throw new WorktreeError(
-        'CONFIRM_REQUIRED',
-        L(
-          `检出含 ${dirtyFiles.length} 个未提交改动、${ahead > 0 && !merged ? `${ahead} 个未合流提交` : '无未合流提交'}，确认后才能删除`,
-          `Checkout has ${dirtyFiles.length} uncommitted change(s) and ${ahead > 0 && !merged ? `${ahead} unmerged commit(s)` : 'no unmerged commits'} — confirmation required`,
-        ),
-      );
-    }
-    const mutexKey = repoAlive ? repoRoot : path;
-    return this.repoMutex(mutexKey, async () => {
-      if (repoAlive) await this.removeCheckout(repoRoot, path);
-      else await rm(path, { recursive: true, force: true }).catch(() => undefined);
-      let branchKept = true;
-      if (!opts.keepBranch && repoAlive && branch && (await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]))) {
-        // 孤儿检出的分支处置（cleanup 语义）：已并入基线或无产出 → 连分支删；
-        // 有未合入提交 → 保分支（内容处置权在用户，遗留分支区可再治理）。
-        if (ahead === 0 || merged) {
-          await git(repoRoot, ['branch', '-D', branch]).catch(() => undefined);
-          await git(repoRoot, ['config', '--unset', `branch.${branch}.base`]).catch(() => undefined);
-          branchKept = false;
-        }
-      }
-      log.info('worktree', 'manage checkout removed', { path, branch, branchKept, keepBranch: opts.keepBranch, force: !!opts.force });
-      return { branch, branchKept };
-    });
-  }
-
-  /**
-   * 管理界面删除遗留任务分支（契约 370）：挂在任何检出上拒绝（git 本身也拒，
-   *  提前给出可读文案）；已并入基线或无新增提交直接删；有未合入提交且未 force
-   *  → CONFIRM_REQUIRED（前端确认「删除后这些提交将难以找回」后带 force 重试）；
-   *  base 缺失（config 双写丢失）= 有无未合入提交不可知，fail-closed 按需确认
-   *  处理。删除连同 unset config 双写，不留僵尸配置；分支已不存在时幂等清
-   *  config 后返回（删除语义已达成）。
-   */
-  async manageDeleteBranch(repoRoot: string, branch: string, force?: boolean): Promise<void> {
-    if (!existsSync(repoRoot) || !(await gitOk(repoRoot, ['rev-parse', '--git-dir']))) {
-      throw new Error(L(`源仓库已不存在：${repoRoot}`, `Source repo is gone: ${repoRoot}`));
-    }
-    await this.repoMutex(repoRoot, async () => {
-      if (!(await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]))) {
-        await git(repoRoot, ['config', '--unset', `branch.${branch}.base`]).catch(() => undefined);
-        return;
-      }
-      const holder = (await listCheckouts(repoRoot).catch(() => [] as { path: string; branch: string }[])).find((c) => c.branch === branch);
-      if (holder) {
-        throw new Error(L(`分支正挂在检出 ${holder.path} 上，请先删除该检出`, `Branch is checked out at ${holder.path} — remove that checkout first`));
-      }
-      const base = (await git(repoRoot, ['config', `branch.${branch}.base`]).catch(() => '')) || null;
-      let ahead = 0;
-      let merged = false;
-      if (base) {
-        ahead = await this.countAheadOfBase(repoRoot, branch, base).catch(() => 0);
-        merged = await this.branchMergedInto(repoRoot, branch, base); // 口径见 probeManageCheckout
-      }
-      if (!force && (base === null || (ahead > 0 && !merged))) {
-        throw new WorktreeError(
-          'CONFIRM_REQUIRED',
-          base === null
-            ? L('无法确认该分支是否有未合入提交（基线记录缺失），确认后才能删除', 'Cannot tell whether the branch has unmerged commits (base record missing) — confirmation required')
-            : L(`分支有 ${ahead} 个未合入提交，删除后将难以找回`, `Branch has ${ahead} unmerged commit(s) that will be hard to recover`),
-        );
-      }
-      await git(repoRoot, ['branch', '-D', branch]);
-      await git(repoRoot, ['config', '--unset', `branch.${branch}.base`]).catch(() => undefined);
-      log.info('worktree', 'manage branch deleted', { repoRoot, branch, base, ahead, merged, forced: !!force });
-    });
+  /** 管理界面删除遗留任务分支（契约 370，委托 worktreeManage.ts）。 */
+  manageDeleteBranch(repoRoot: string, branch: string, force?: boolean): Promise<void> {
+    return runManageDeleteBranch(this.manageHost, repoRoot, branch, force);
   }
 
   /** 合流后清理单条目（先删检出再删分支——分支挂在检出上时 git 拒删）：

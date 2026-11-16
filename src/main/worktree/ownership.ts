@@ -20,7 +20,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 import { writeJsonAtomic } from '../util/atomicFile';
-import { gitEnv } from './WorktreeService';
+import { gitEnv } from './gitRunner';
 
 const execFileAsync = promisify(execFile);
 
