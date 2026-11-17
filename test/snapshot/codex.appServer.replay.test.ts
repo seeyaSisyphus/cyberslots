@@ -1142,16 +1142,14 @@ function summarizeWire(data: ScenarioData, requests: readonly Json[]): Json {
 }
 
 /** 把 `system.notice` 事件统一提前（与 expected 比对前的稳定化；位置不是语义不变量）。 */
-function canonicalizeNoticeOrder(value: Json): Json {
-  const events = Array.isArray((value as { events?: unknown }).events)
-    ? ((value as { events: Json[] }).events)
-    : undefined;
-  if (events === undefined) return value;
-  const isNotice = (event: Json): boolean =>
+function canonicalizeNoticeOrder(value: unknown): Json {
+  if (typeof value !== 'object' || value === null) return value as Json;
+  const record = value as Json;
+  const events = Array.isArray(record.events) ? (record.events as Json[]) : undefined;
+  if (events === undefined) return record;
+  const isNotice = (event: unknown): boolean =>
     typeof event === 'object' && event !== null && (event as { type?: unknown }).type === 'system.notice';
-  const notices = events.filter(isNotice);
-  const rest = events.filter((event) => !isNotice(event));
-  return { ...(value as Json), events: [...notices, ...rest] } as Json;
+  return { ...record, events: [...events.filter(isNotice), ...events.filter((event) => !isNotice(event))] };
 }
 
 function summarizeRun(

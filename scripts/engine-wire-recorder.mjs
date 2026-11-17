@@ -292,6 +292,11 @@ export function retryBackoffMs(attempt) {
  * 退避不是装饰：上游限流（429）与流断开（503）都是**窗口级**故障，连续零延迟重试只会
  * 在同一个限流窗里再撞一次（实测 4 连败全 429）；按阶梯拉开间隔才有实际成功率。
  * `sleep` 可注入，供自检在零等待下断言退避序列。
+ *
+ * @template T
+ * @param {(attempt: number) => Promise<T>} fn
+ * @param {{ retry?: number, onRetry?: (info: { attempt: number, maxAttempts: number, error: unknown, backoffMs: number }) => void, sleep?: (ms: number) => Promise<void> }} [options]
+ * @returns {Promise<T>}
  */
 export async function runWithRetry(fn, { retry = 0, onRetry, sleep } = {}) {
   const maxAttempts = Math.max(1, (Number.isInteger(retry) && retry >= 0 ? retry : 0) + 1);
