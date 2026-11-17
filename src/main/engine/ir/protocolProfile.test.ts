@@ -22,6 +22,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
       expect(resolved?.kernels.turnSettlement).toBe('authoritative');
       expect(resolved?.kernels.usage).toBe('authoritative');
       expect(resolved?.kernels.compaction).toBe('authoritative');
+      expect(resolved?.kernels.retry).toBe('authoritative');
       expect(resolved?.turnSettlement.quietWindowMs).toBeGreaterThan(0);
     }
 

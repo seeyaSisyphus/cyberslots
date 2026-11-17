@@ -238,11 +238,7 @@ export class OpencodeAdapter
   private hostExitUnsub: (() => void) | undefined;
   private readonly turnWatchdog: TurnWatchdog;
   private readonly turnSettlement: TurnSettlementController;
-  private readonly engineRetry = new EngineRetryTracker({
-    turnId: () => this.turnId,
-    ingest: (frame) => this.kernel.ingest(frame),
-    now: () => Date.now(),
-  });
+  private readonly engineRetry: EngineRetryTracker;
   /** MiniMax-M3 等模型把 `<think>` 内联在 text 里（opencode 不拆），二次分流。 */
   private readonly splitter = new ThinkSplitter();
   /** 用量账本、上下文水位回填与压缩卡片状态机。 */
@@ -375,6 +371,12 @@ export class OpencodeAdapter
       },
       this.kernel,
     );
+    this.engineRetry = new EngineRetryTracker({
+      turnId: () => this.turnId,
+      ingest: (frame) => this.kernel.ingest(frame),
+      now: () => Date.now(),
+      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
+    });
     this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';

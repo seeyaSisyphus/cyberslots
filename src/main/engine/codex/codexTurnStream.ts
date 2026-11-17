@@ -4,12 +4,15 @@
  */
 
 import type { GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
+import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import {
   CompactionKernelController,
   DialectCensusTracker,
+  RetryKernelController,
   type CompactionKernelProfile,
+  type RetryKernelProfile,
   type TurnLifecycleKernel,
   type TurnSettlementController,
   type UsageKernelProfile,
@@ -24,6 +27,16 @@ const DEFAULT_CODEX_COMPACTION_PROFILE: CompactionKernelProfile = {
   settleCardMode: 'patch',
   requestPendingWindowMs: 120_000,
   enrichTitleOnTokenDrop: true,
+};
+
+const DEFAULT_CODEX_RETRY_PROFILE: RetryKernelProfile = {
+  ownership: 'hybrid',
+  maxEngineAttempts: 3,
+  supportsCancelRetry: false,
+  retryableStopReasons: ['error'],
+  emitsRetryFrames: false,
+  noticeMode: 'first-per-chain',
+  settleOpenOnTurnEnd: false,
 };
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
@@ -53,6 +66,7 @@ export interface CodexTurnStreamHost {
   readonly turnSettlement: TurnSettlementController;
   readonly usageProfile?: UsageKernelProfile;
   readonly compactionProfile?: CompactionKernelProfile;
+  readonly retryProfile?: RetryKernelProfile;
   emitPlanUpdate(turnId: number, entries: PlanEntry[]): void;
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
@@ -85,6 +99,7 @@ export class CodexTurnStream {
   readonly pendingSteerIds = new Set<string>();
   readonly census = new DialectCensusTracker('codex');
   readonly compaction: CompactionKernelController;
+  readonly retry: RetryKernelController;
 
   private turnBusyMs = 0;
   private busySince = 0;
@@ -107,6 +122,10 @@ export class CodexTurnStream {
       host.compactionProfile ?? DEFAULT_CODEX_COMPACTION_PROFILE,
       host.kernel,
       { cardPrefix: 'compact' },
+    );
+    this.retry = new RetryKernelController(
+      host.retryProfile ?? DEFAULT_CODEX_RETRY_PROFILE,
+      host.kernel,
     );
   }
 
@@ -419,7 +438,20 @@ export class CodexTurnStream {
 
   private onErrorNotification(n: Extract<CodexDecodedNotification, { kind: 'error' }>): void {
     if (n.willRetry) {
-      this.interactions.surfaceEngineWarning({ method: 'retrying', summary: n.message });
+      const summary = n.message.trim();
+      const noticeText = `${L('Codex 自动重试中：', 'Codex is retrying: ')}${summary}`;
+      log.info('engine.codex', 'engine warning surfaced', { method: 'retrying', chars: summary.length });
+      this.retry.submit({
+        kind: 'retry.signal',
+        phase: 'scheduled',
+        turnId: n.turnId,
+        retryId: `codex-retrying:${n.turnId}:${summary}`,
+        noticeKey: `retrying:${summary}`,
+        noticeTurnId: -1,
+        noticeText,
+        message: summary,
+        source: 'provider',
+      });
       return;
     }
     this.host.kernel.ingest({

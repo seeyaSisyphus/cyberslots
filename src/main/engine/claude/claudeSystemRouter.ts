@@ -13,11 +13,14 @@ import { log } from '../../log/logger';
 import { parseContextOverflowError } from '../contextOverflowError';
 import {
   CompactionKernelController,
+  RetryKernelController,
   type CanonicalFrameSink,
   type CompactionKernelProfile,
+  type RetryKernelProfile,
 } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
+import { API_ERROR_NOTICE_THRESHOLD } from './claudeWire';
 
 const DEFAULT_CLAUDE_COMPACTION_PROFILE: CompactionKernelProfile = {
   mode: 'prompt-command',
@@ -28,12 +31,22 @@ const DEFAULT_CLAUDE_COMPACTION_PROFILE: CompactionKernelProfile = {
   settleCardMode: 'patch',
   reuseCardWithinTurn: true,
 };
+
+const DEFAULT_CLAUDE_RETRY_PROFILE: RetryKernelProfile = {
+  ownership: 'hybrid',
+  maxEngineAttempts: 3,
+  supportsCancelRetry: false,
+  retryableStopReasons: ['error'],
+  emitsRetryFrames: false,
+  noticeMode: 'threshold',
+  noticeThreshold: API_ERROR_NOTICE_THRESHOLD,
+  settleOpenOnTurnEnd: false,
+};
 import type { ClaudeAgentInit } from './claudeAgentInit';
 import type { ClaudeControlPlane } from './claudeControlPlane';
 import type { ClaudeGoalRuntime } from './claudeGoalRuntime';
 import type { ClaudeMessageRouter } from './claudeMessageRouter';
 import type { ClaudeSubagents } from './claudeSubagents';
-import { API_ERROR_NOTICE_THRESHOLD } from './claudeWire';
 import type { ClaudeDecodedSystemEvent } from './claudeWireDecoder';
 import type { ClaudeWorkflows } from './claudeWorkflows';
 const TUI_ONLY_COMMANDS = new Set(['color', 'theme', 'config', 'heapdump', 'team-onboarding']);
@@ -42,6 +55,7 @@ export interface ClaudeSystemRouterHost {
   readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   readonly compactionProfile?: CompactionKernelProfile;
+  readonly retryProfile?: RetryKernelProfile;
   readonly agentInit: ClaudeAgentInit;
   readonly controlPlane: ClaudeControlPlane;
   readonly goalRuntime: ClaudeGoalRuntime;
@@ -62,11 +76,10 @@ export interface ClaudeSystemRouterHost {
 
 export class ClaudeSystemRouter {
   requestInFlight = false;
-  consecutiveApiErrors = 0;
-  apiRetryNoticeSent = false;
   preemptedTurn = false;
   compactTurnActive = false;
   readonly compaction: CompactionKernelController;
+  readonly retry: RetryKernelController;
 
   constructor(private readonly host: ClaudeSystemRouterHost) {
     this.compaction = new CompactionKernelController(
@@ -74,6 +87,18 @@ export class ClaudeSystemRouter {
       host.ingest,
       { cardPrefix: 'compact', autoCardPrefix: 'auto-compact' },
     );
+    this.retry = new RetryKernelController(
+      host.retryProfile ?? DEFAULT_CLAUDE_RETRY_PROFILE,
+      host.ingest,
+    );
+  }
+
+  get consecutiveApiErrors(): number {
+    return this.retry.currentState.consecutiveFailures;
+  }
+
+  get apiRetryNoticeSent(): boolean {
+    return this.retry.currentState.thresholdNoticed;
   }
 
   get compactPromptActive(): boolean {
@@ -134,21 +159,19 @@ export class ClaudeSystemRouter {
   }
 
   resetOnTurnStart(): void {
-    this.apiRetryNoticeSent = false;
-    this.consecutiveApiErrors = 0;
+    this.retry.submit({ kind: 'retry.control', op: 'turn-started' });
     this.preemptedTurn = false;
     this.requestInFlight = false;
   }
 
   resetOnInjectedTurnStart(): void {
-    this.apiRetryNoticeSent = false;
-    this.consecutiveApiErrors = 0;
+    this.retry.submit({ kind: 'retry.control', op: 'turn-started' });
     this.preemptedTurn = false;
   }
 
   resetOnProgressFrame(): void {
     this.requestInFlight = false;
-    this.consecutiveApiErrors = 0;
+    this.retry.submit({ kind: 'retry.control', op: 'progress' });
   }
 
   resetOnConversationReset(): void {
@@ -158,9 +181,8 @@ export class ClaudeSystemRouter {
       turnId: this.host.getTurnId(),
       clearFailedAutoTurns: true,
     });
+    this.retry.submit({ kind: 'retry.control', op: 'reset' });
     this.requestInFlight = false;
-    this.consecutiveApiErrors = 0;
-    this.apiRetryNoticeSent = false;
     this.preemptedTurn = false;
   }
 
@@ -243,27 +265,25 @@ export class ClaudeSystemRouter {
     ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'api_retry' | 'api_error' }>,
   ): void {
     const attempt = ev.attempt;
-    this.consecutiveApiErrors =
-      attempt !== undefined && attempt > 0
-        ? Math.max(this.consecutiveApiErrors + 1, attempt)
-        : this.consecutiveApiErrors + 1;
+    const res = this.retry.submit({
+      kind: 'retry.signal',
+      phase: 'scheduled',
+      turnId: this.host.getTurnId(),
+      ...(attempt !== undefined ? { attempt } : {}),
+      ...(ev.maxRetries !== undefined ? { maxAttempts: ev.maxRetries } : {}),
+      ...(ev.retryDelayMs !== undefined ? { delayMs: ev.retryDelayMs } : {}),
+      message: ev.errorText,
+      source: 'provider',
+    });
     log.warn('engine.claude', 'api retry frame', {
       subtype: ev.subtype,
-      count: this.consecutiveApiErrors,
+      count: res.state.consecutiveFailures,
       attempt,
       maxRetries: ev.maxRetries,
       retryDelayMs: ev.retryDelayMs,
       errorStatus: ev.errorStatus,
       error: ev.errorText.slice(0, 200),
     });
-    if (!this.apiRetryNoticeSent && this.consecutiveApiErrors >= API_ERROR_NOTICE_THRESHOLD) {
-      this.apiRetryNoticeSent = true;
-      this.host.ingest({
-        kind: 'system.notice',
-        turnId: this.host.getTurnId(),
-        text: L('引擎连续请求失败，正在自动重试…', 'The engine is retrying after repeated request failures…'),
-      });
-    }
   }
 
   private handleInitFrame(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'init' }>): void {

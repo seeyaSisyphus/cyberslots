@@ -17,12 +17,12 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
   capability: ENGINE_CAPABILITIES.claude,
   certification: ENGINE_CERTIFIED_VERSIONS.claude,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative' },
     background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'monitor', 'local_bash'] },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'held', supportsNoOpReplayGuard: true, settleOpenQuestionsOnTurnEnd: true },
     usage: { accountingSource: 'cumulative', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true, supportsNegativeResetDetection: true },
     compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', reuseCardWithinTurn: true },
-    retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'] },
+    retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'threshold', noticeThreshold: 3, settleOpenOnTurnEnd: false },
     subagentCard: { cardMode: 'patch', closeDebounceMs: 500, splitCardsSupported: false },
     versionGates: { goalCommand: true, forwardSubagentText: true, subagentModelOverridesAll: true },
     versionOverrides: [

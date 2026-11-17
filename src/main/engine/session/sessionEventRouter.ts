@@ -43,6 +43,7 @@ import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
 import { trackToolUpsertAttribution } from '../fileMutationRisk';
+import { DEFAULT_RETRY_KERNEL_PROFILE, isStopReasonRetryable } from '../ir';
 import { RetryChain, type RetryCancelReason, type RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
 import { createDomainEventPort, type SessionDomainEventPort } from './domainEventPort';
@@ -517,8 +518,9 @@ export class SessionEventRouter {
       return;
     }
     const pending = this.turnRetryOf(sessionId);
-    if (event.stopReason !== 'error') this.host.turnError.delete(sessionId);
-    if (event.stopReason === 'error') {
+    const retryableStop = isStopReasonRetryable(event.stopReason, DEFAULT_RETRY_KERNEL_PROFILE);
+    if (!retryableStop) this.host.turnError.delete(sessionId);
+    if (retryableStop) {
       const err = this.takeTurnError(sessionId) ?? {
         turnId: event.turnId,
         source: 'provider' as const,

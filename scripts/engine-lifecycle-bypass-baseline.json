@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-17",
-  "reason": "tighten K4 CompactionKernel migration across dsh/kimi/omp",
+  "reason": "P2 K5 RetryKernel migration removes legacy per-adapter direct retry ingests",
   "files": {
     "src/main/engine/antigravity/AntigravityAdapter.ts": {
       "raw": 0,
@@ -123,8 +123,8 @@
     "src/main/engine/claude/claudeSystemRouter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 3,
-      "fingerprint": "16883a9f92b64b04"
+      "directIngest": 2,
+      "fingerprint": "05d5b28bf366ab10"
     },
     "src/main/engine/claude/claudeWire.ts": {
       "raw": 0,
@@ -201,8 +201,8 @@
     "src/main/engine/dsh/DshAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 65,
-      "fingerprint": "39c6862b5563d6ca"
+      "directIngest": 64,
+      "fingerprint": "66518934c1317659"
     },
     "src/main/engine/dsh/DshServerHost.ts": {
       "raw": 0,
@@ -386,9 +386,9 @@
     "src/main/engine/omp/ompTurnLifecycle.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 9,
+      "directIngest": 3,
       "rawWireRead": 9,
-      "fingerprint": "8c5072c7b5d6d9f3"
+      "fingerprint": "501bec6dd3c2d167"
     },
     "src/main/engine/omp/ompWire.ts": {
       "raw": 0,
@@ -433,12 +433,6 @@
       "rawWireRead": 3,
       "fingerprint": "ce3af33ddd26ca67"
     },
-    "src/main/engine/opencode/engineRetry.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 5,
-      "fingerprint": "892b0f757adccf79"
-    },
     "src/main/engine/opencode/opencodeFormFlow.ts": {
       "raw": 0,
       "terminal": 0,
@@ -472,9 +466,9 @@
     "src/main/engine/pi/PiAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 51,
+      "directIngest": 47,
       "rawWireRead": 2,
-      "fingerprint": "324074d18eb8e8e9"
+      "fingerprint": "4c488207ef583147"
     },
     "src/main/engine/pi/piProtocol.ts": {
       "raw": 0,

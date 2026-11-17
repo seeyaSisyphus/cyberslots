@@ -53,6 +53,7 @@ import { readCommandBody, skillReadInstruction, substituteArgs } from '../../sla
 import {
   CompactionKernelController,
   DialectCensusTracker,
+  RetryKernelController,
   TurnLifecycleKernel,
   TurnSettlementController,
   type DialectCensusSnapshot,
@@ -93,9 +94,6 @@ import {
   decodePiModelsFrame,
   decodePiNoticeFrame,
   decodePiPermissionResolvedFrame,
-  decodePiRetryExhaustedFrame,
-  decodePiRetryRecoveredFrame,
-  decodePiRetryScheduledFrame,
   decodePiSessionMetaFrame,
   decodePiSessionStatusFrame,
   decodePiStreamDeltaFrame,
@@ -207,6 +205,7 @@ export class PiAdapter
   private sessionCostUsd = 0;
   private readonly turnUsage: TurnUsageAccumulator;
   private readonly compaction: CompactionKernelController;
+  private readonly retryKernel: RetryKernelController;
   private readonly turnSettlement: TurnSettlementController;
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
   private get turnId(): number {
@@ -243,8 +242,6 @@ export class PiAdapter
    *  只靠它恢复会让真正的重试 attempt 全程无超时保护 —— 故按 `auto_retry_start.delayMs`
    *  定时恢复（见 handleEvent）。 */
   private retryResumeTimer: ReturnType<typeof setTimeout> | undefined;
-  /** 摘要/压缩重试的已提示指纹（同一 attempt+原因只提示一次，防刷屏）。 */
-  private readonly summarizationRetrySeen = new Set<string>();
   /** 看门狗暂停的**原因集合**（UI / retry / compaction）。任一原因存在就不得 resume，
    *  最后一个原因结束才恢复 —— 三个来源互相独立，不能互相覆盖（R2 审查：compaction_end
    *  或 auto_retry_end 会在用户仍在作答时提前恢复超时强杀）。 */
@@ -295,6 +292,21 @@ export class PiAdapter
         noopMeansCancel: true,
         requiresProjectionRefreshAfter: false,
         emitsCard: false,
+      },
+      this.kernel,
+    );
+    this.retryKernel = new RetryKernelController(
+      opts.protocolProfile?.retry ?? {
+        ownership: 'engine-frames',
+        maxEngineAttempts: 3,
+        supportsCancelRetry: true,
+        retryableStopReasons: ['error'],
+        emitsRetryFrames: true,
+        noticeMode: 'none',
+        settleOpenOnTurnEnd: false,
+        defaultMaxAttempts: 3,
+        requireActiveOnEnd: false,
+        emitsCancelOnAbort: false,
       },
       this.kernel,
     );
@@ -544,6 +556,7 @@ export class PiAdapter
 
   /** 引擎内自动重试的取消（Pi `abort_retry`）。 */
   async cancelEngineRetry(): Promise<void> {
+    this.retryKernel.submit({ kind: 'retry.control', op: 'cancel', turnId: this.turnId });
     try {
       await this.requireChannel().request({ type: 'abort_retry' }, { timeoutMs: 15_000 });
     } catch (err) {
@@ -1094,7 +1107,7 @@ export class PiAdapter
     this.streamUsage = undefined;
     this.turnUsage.reset();
     this.streamRepairNoticed = false;
-    this.summarizationRetrySeen.clear();
+    this.retryKernel.submit({ kind: 'retry.control', op: 'turn-started', clearActive: true });
     this.toolCards.clear();
     this.settlePendingUi('cancel');
     this.clearPauseReasons();
@@ -1474,16 +1487,17 @@ export class PiAdapter
         return;
       }
       case 'auto_retry_start': {
-        this.kernel.ingest(
-          decodePiRetryScheduledFrame({
-            turnId: this.turnId,
-            attempt: e.attempt,
-            maxAttempts: e.maxAttempts,
-            delayMs: e.delayMs,
-            nextAt: Date.now() + e.delayMs,
-            message: e.message,
-          }),
-        );
+        this.retryKernel.submit({
+          kind: 'retry.signal',
+          phase: 'scheduled',
+          turnId: this.turnId,
+          retryId: `pi-retry-${this.turnId}`,
+          attempt: e.attempt,
+          maxAttempts: e.maxAttempts,
+          delayMs: e.delayMs,
+          message: e.message,
+          source: 'engine',
+        });
         this.clearRetryTimer();
         this.pauseWatchdog('retry');
         this.retryResumeTimer = setTimeout(() => {
@@ -1499,27 +1513,40 @@ export class PiAdapter
         this.clearRetryTimer();
         if (e.success) {
           this.turnError = undefined;
-          this.kernel.ingest(decodePiRetryRecoveredFrame(this.turnId, e.attempt));
+          this.retryKernel.submit({
+            kind: 'retry.signal',
+            phase: 'recovered',
+            turnId: this.turnId,
+            retryId: `pi-retry-${this.turnId}`,
+            attempt: e.attempt,
+            source: 'engine',
+          });
         } else {
-          this.kernel.ingest(decodePiRetryExhaustedFrame(this.turnId, e.attempt, e.finalError));
+          this.retryKernel.submit({
+            kind: 'retry.signal',
+            phase: 'exhausted',
+            turnId: this.turnId,
+            retryId: `pi-retry-${this.turnId}`,
+            attempt: e.attempt,
+            ...(e.finalError !== undefined ? { message: e.finalError } : {}),
+            source: 'engine',
+          });
         }
         this.resumeWatchdog('retry');
         this.turnWatchdog.feed();
         return;
       case 'summarization_retry_scheduled': {
-        const key = `${e.attempt}|${e.message}`;
-        if (!this.summarizationRetrySeen.has(key)) {
-          this.summarizationRetrySeen.add(key);
-          this.kernel.ingest(
-            decodePiNoticeFrame(
-              this.turnId,
-              L(
-                `Pi 摘要重试 ${e.attempt}/${e.maxAttempts}：${e.message}（${Math.round(e.delayMs / 1000)}s 后）`,
-                `Pi summarization retry ${e.attempt}/${e.maxAttempts}: ${e.message} (in ${Math.round(e.delayMs / 1000)}s)`,
-              ),
-            ),
-          );
-        }
+        this.retryKernel.submit({
+          kind: 'retry.signal',
+          phase: 'scheduled',
+          turnId: this.turnId,
+          noticeOnly: true,
+          noticeKey: `summarization:${e.attempt}|${e.message}`,
+          noticeText: L(
+            `Pi 摘要重试 ${e.attempt}/${e.maxAttempts}：${e.message}（${Math.round(e.delayMs / 1000)}s 后）`,
+            `Pi summarization retry ${e.attempt}/${e.maxAttempts}: ${e.message} (in ${Math.round(e.delayMs / 1000)}s)`,
+          ),
+        });
         this.turnWatchdog.feed();
         return;
       }

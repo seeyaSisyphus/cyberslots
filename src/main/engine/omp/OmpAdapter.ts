@@ -304,6 +304,7 @@ export class OmpAdapter
       refreshContextUsage: (origin) => this.refreshContextUsage(origin),
       notifySteerBoundary: () => this.steerBoundaryListener?.(),
       turnSettlement: opts.protocolProfile?.turnSettlement,
+      retry: opts.protocolProfile?.retry,
     });
   }
 

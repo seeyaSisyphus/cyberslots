@@ -107,6 +107,20 @@ export interface RetryKernelProfile {
   readonly maxEngineAttempts: number;
   readonly supportsCancelRetry: boolean;
   readonly retryableStopReasons: readonly string[];
+  /** 是否向外发射结构化 `turn.retry.*` 帧（缺省由 `ownership === 'engine-frames'` 推断）。 */
+  readonly emitsRetryFrames?: boolean;
+  /** 用户可见 `system.notice` 公告策略（缺省 `'none'`）。 */
+  readonly noticeMode?: 'none' | 'first-per-chain' | 'threshold';
+  /** `noticeMode === 'threshold'` 时的连续失败触发阈值（缺省 3）。 */
+  readonly noticeThreshold?: number;
+  /** 回合终态时是否自动结清尚未收口的在途重试链（omp / opencode / kimi）。 */
+  readonly settleOpenOnTurnEnd?: boolean;
+  /** 帧未带 maxAttempts 时的默认值（缺省回落 `maxEngineAttempts`）。 */
+  readonly defaultMaxAttempts?: number;
+  /** `recovered` / `exhausted` 到来时是否要求当前已登记活跃链（缺省 true）。 */
+  readonly requireActiveOnEnd?: boolean;
+  /** 主动调用 `cancel` 时是否同步发射 `turn.retry.cancelled`（缺省 true）。 */
+  readonly emitsCancelOnAbort?: boolean;
 }
 
 export interface QuestionKernelProfile {

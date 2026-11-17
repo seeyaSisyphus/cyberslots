@@ -4,12 +4,11 @@
  * 全部状态仍由 KapTranscriptIngressBase 单份持有，本类只做方法分组。
  */
 import type { EngineEvent } from '@shared/types';
-import { canonicalFrameToEngineEvent } from '../ir';
+import { canonicalFrameToEngineEvent, type CanonicalFrame } from '../ir';
 
 import { syntheticCardId } from '../toolCard';
-import type { StepRetryRecord } from '../lifecycle/retryChain';
 
-import { asRecord, KAP_ERROR_META, mapKapNotice } from './kapCommon';
+import { KAP_ERROR_META, mapKapNotice } from './kapCommon';
 import type { ConversationTurnHeader } from './kapTranscriptTypes';
 import { decodeKapInternalFrame } from './kimiWireDecoder';
 import {
@@ -624,7 +623,13 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     const message = this.retryMessage(input.retry);
     const maxAttempts = numOf(input.retry.maxAttempts);
     const delayMs = numOf(input.retry.delayMs);
-    const chain = proj.retries.schedule({
+    if (proj.retryKernel.getByRetryId(retryId) !== undefined) return;
+    const localTurn = this.ensureTurnLocal(agentId, input.wireTurnId);
+    const needNotice = failedAttempt === undefined || maxAttempts === undefined;
+    proj.retryKernel.submit({
+      kind: 'retry.signal',
+      phase: 'scheduled',
+      turnId: localTurn,
       retryId,
       stepId: input.stepId,
       wireTurnId: input.wireTurnId,
@@ -633,98 +638,147 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       ...(delayMs === undefined ? {} : { delayMs }),
       ...(message === undefined ? {} : { message }),
       source: 'provider',
+      atMs: input.since ?? this.now(),
+      ...(needNotice
+        ? {
+            noticeKey: `${input.stepId}:${attempt}`,
+            noticeText: this.l(
+              `第 ${attempt}/${maxAttempts ?? attempt} 次重试`,
+              `Retry ${attempt}/${maxAttempts ?? attempt}`,
+            ),
+          }
+        : { skipNotice: true }),
     });
-    if (!chain) return;
-    const localTurn = this.ensureTurnLocal(agentId, input.wireTurnId);
-    this.emit('turn.retry', {
-      turnId: localTurn,
-      retryId,
-      phase: 'scheduled',
-      attempt,
-      ...(chain.maxAttempts === undefined ? {} : { maxAttempts: chain.maxAttempts }),
-      ...(chain.delayMs === undefined ? {} : { delayMs: chain.delayMs }),
-      ...(chain.delayMs === undefined
-        ? {}
-        : { nextAt: (input.since ?? this.now()) + chain.delayMs }),
-      ...(message === undefined ? {} : { message }),
-      source: 'provider',
-    });
-    if (failedAttempt === undefined || chain.maxAttempts === undefined) {
-      const noticeKey = `${input.stepId}:${attempt}`;
-      if (!proj.retryNotices.has(noticeKey)) {
-        proj.retryNotices.add(noticeKey);
-        this.deps.notice(
-          this.l(
-            `第 ${attempt}/${chain.maxAttempts ?? attempt} 次重试`,
-            `Retry ${attempt}/${chain.maxAttempts ?? attempt}`,
-          ),
-        );
-      }
-    }
   }
 
   protected override startRetry(agentId: string, proj: AgentProjection, stepId: string): void {
-    const chain = proj.retries.start(stepId);
-    if (!chain) return;
-    this.emit('turn.retry', {
+    const chain = proj.retryKernel.getByStep(stepId);
+    if (!chain || !chain.wireTurnId) return;
+    proj.retryKernel.submit({
+      kind: 'retry.signal',
+      phase: 'attempt-started',
+      stepId,
       turnId: this.ensureTurnLocal(agentId, chain.wireTurnId),
-      retryId: chain.retryId,
-      phase: 'started',
-      attempt: chain.attempt,
-      ...(chain.maxAttempts === undefined ? {} : { maxAttempts: chain.maxAttempts }),
-      ...(chain.message === undefined ? {} : { message: chain.message }),
       source: 'provider',
     });
   }
 
   protected override recoverRetry(agentId: string, proj: AgentProjection, stepId: string): void {
-    const chain = proj.retries.recoverStep(stepId);
-    if (!chain) return;
-    this.emitRetryRecovered(agentId, chain);
+    const chain = proj.retryKernel.getByStep(stepId);
+    if (!chain || !chain.wireTurnId) return;
+    proj.retryKernel.submit({
+      kind: 'retry.signal',
+      phase: 'recovered',
+      stepId,
+      turnId: this.ensureTurnLocal(agentId, chain.wireTurnId),
+      source: 'provider',
+    });
   }
 
   protected override recoverRetries(agentId: string, wireTurnId: string): void {
     const proj = this.projection(agentId);
-    // **同一波只上报一条**：渲染层每会话只持一条重试条目，逐链补发会让它重复派发队列
-    //（出队到真正发送有 500ms 窗口）。被同 step 新链取代的陈旧链静默置态即可。
-    const { notified } = proj.retries.recoverTurn(wireTurnId);
-    if (notified) this.emitRetryRecovered(agentId, notified);
+    const hasTurnChain = Object.values(proj.retryKernel.currentState.chainsById).some(
+      (c) => c.wireTurnId === wireTurnId && (c.phase === 'scheduled' || c.phase === 'started'),
+    );
+    if (!hasTurnChain) return;
+    // **同一波只上报一条**：`RetryKernelController` 在 step/wireTurnId 模式下于波次收口时仅发一条 `recovered`。
+    proj.retryKernel.submit({
+      kind: 'retry.control',
+      op: 'turn-ended',
+      turnStatus: 'completed',
+      wireTurnId,
+      turnId: this.ensureTurnLocal(agentId, wireTurnId),
+    });
   }
 
   /** 回合被中止 / 回合消失 / 投影重建：未终结的重试链统一撤销并向渲染层上报一次。 */
   protected override cancelRetries(agentId: string, wireTurnId?: string): void {
     if (agentId !== MAIN_AGENT_ID) return;
     const proj = this.projection(agentId);
-    const notified = proj.retries.cancel(wireTurnId);
-    if (!notified) return;
-    this.emit('turn.retry', {
-      turnId: this.ensureTurnLocal(agentId, notified.wireTurnId),
-      retryId: notified.retryId,
-      phase: 'cancelled',
-    });
-  }
-
-  private emitRetryRecovered(agentId: string, chain: StepRetryRecord): void {
-    this.emit('turn.retry', {
-      turnId: this.ensureTurnLocal(agentId, chain.wireTurnId),
-      retryId: chain.retryId,
-      phase: 'recovered',
-      attempt: chain.attempt,
-      source: 'provider',
+    const matching = Object.values(proj.retryKernel.currentState.chainsById).find(
+      (c) =>
+        (c.phase === 'scheduled' || c.phase === 'started') &&
+        (wireTurnId === undefined || c.wireTurnId === wireTurnId),
+    );
+    if (!matching?.wireTurnId) return;
+    proj.retryKernel.submit({
+      kind: 'retry.control',
+      op: 'cancel',
+      ...(wireTurnId === undefined ? {} : { wireTurnId }),
+      turnId: this.ensureTurnLocal(agentId, matching.wireTurnId),
     });
   }
 
   protected override exhaustRetries(agentId: string, wireTurnId: string): void {
     const proj = this.projection(agentId);
-    for (const chain of proj.retries.exhaustTurn(wireTurnId)) {
-      this.emit('turn.retry', {
-        turnId: this.ensureTurnLocal(agentId, wireTurnId),
-        retryId: chain.retryId,
-        phase: 'exhausted',
-        attempt: chain.maxAttempts ?? chain.attempt,
-        ...(chain.message === undefined ? {} : { message: chain.message }),
-        source: 'provider',
-      });
+    const hasOpen = Object.values(proj.retryKernel.currentState.chainsById).some(
+      (c) => c.wireTurnId === wireTurnId && c.phase !== 'recovered' && c.phase !== 'exhausted',
+    );
+    if (!hasOpen) return;
+    proj.retryKernel.submit({
+      kind: 'retry.control',
+      op: 'turn-ended',
+      turnStatus: 'failed',
+      wireTurnId,
+      turnId: this.ensureTurnLocal(agentId, wireTurnId),
+    });
+  }
+
+  protected override handleRetryKernelFrame(frame: CanonicalFrame): void {
+    switch (frame.kind) {
+      case 'system.notice':
+        this.deps.notice(frame.text);
+        return;
+      case 'turn.retry.scheduled':
+        this.emit('turn.retry', {
+          turnId: frame.turnId,
+          retryId: frame.retryId,
+          phase: 'scheduled',
+          attempt: frame.attempt,
+          maxAttempts: frame.maxAttempts,
+          delayMs: frame.delayMs,
+          nextAt: frame.nextAt,
+          ...(frame.message ? { message: frame.message } : {}),
+          source: 'provider',
+        });
+        return;
+      case 'turn.retry.started':
+        this.emit('turn.retry', {
+          turnId: frame.turnId,
+          retryId: frame.retryId,
+          phase: 'started',
+          attempt: frame.attempt,
+          maxAttempts: frame.maxAttempts,
+          message: frame.message,
+          source: frame.source,
+        });
+        return;
+      case 'turn.retry.recovered':
+        this.emit('turn.retry', {
+          turnId: frame.turnId,
+          retryId: frame.retryId,
+          phase: 'recovered',
+          attempt: frame.attempts,
+          source: frame.source,
+        });
+        return;
+      case 'turn.retry.exhausted':
+        this.emit('turn.retry', {
+          turnId: frame.turnId,
+          retryId: frame.retryId,
+          phase: 'exhausted',
+          attempt: frame.attempts,
+          ...(frame.message ? { message: frame.message } : {}),
+          source: frame.source,
+        });
+        return;
+      case 'turn.retry.cancelled':
+        this.emit('turn.retry', {
+          turnId: frame.turnId,
+          retryId: frame.retryId,
+          phase: 'cancelled',
+        });
+        return;
     }
   }
 

@@ -359,6 +359,7 @@ export class ClaudeAdapter
       ingest: (frame) => this.kernel.ingest(frame),
       toolCards: this.toolCards,
       ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
+      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
       agentInit: this.agentInit,
       controlPlane: this.controlPlane,
       goalRuntime: this.goalRuntime,
@@ -1265,9 +1266,7 @@ export class ClaudeAdapter
   private get preemptedTurn(): boolean { return this.systemRouter.preemptedTurn; }
   private set preemptedTurn(v: boolean) { this.systemRouter.preemptedTurn = v; }
   private get apiRetryNoticeSent(): boolean { return this.systemRouter.apiRetryNoticeSent; }
-  private set apiRetryNoticeSent(v: boolean) { this.systemRouter.apiRetryNoticeSent = v; }
   private get consecutiveApiErrors(): number { return this.systemRouter.consecutiveApiErrors; }
-  private set consecutiveApiErrors(v: number) { this.systemRouter.consecutiveApiErrors = v; }
   private get requestInFlight(): boolean { return this.systemRouter.requestInFlight; }
   private set requestInFlight(v: boolean) { this.systemRouter.requestInFlight = v; }
 }

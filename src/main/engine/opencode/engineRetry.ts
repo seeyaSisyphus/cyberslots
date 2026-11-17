@@ -1,12 +1,26 @@
-import type { CanonicalFrameSink } from '../ir';
+import { RetryKernelController, type CanonicalFrameSink, type RetryKernelProfile } from '../ir';
 import { L } from '../../i18n';
 
 const OPENCODE_RETRY_MAX_ATTEMPTS = 11;
+
+const DEFAULT_OPENCODE_RETRY_PROFILE: RetryKernelProfile = {
+  ownership: 'engine-frames',
+  maxEngineAttempts: 5,
+  supportsCancelRetry: false,
+  retryableStopReasons: ['error'],
+  emitsRetryFrames: true,
+  noticeMode: 'first-per-chain',
+  settleOpenOnTurnEnd: true,
+  defaultMaxAttempts: OPENCODE_RETRY_MAX_ATTEMPTS,
+  requireActiveOnEnd: true,
+  emitsCancelOnAbort: true,
+};
 
 export interface EngineRetryHost {
   turnId: () => number;
   ingest: CanonicalFrameSink;
   now: () => number;
+  retryProfile?: RetryKernelProfile;
 }
 
 export interface EngineRetryFrame {
@@ -15,111 +29,82 @@ export interface EngineRetryFrame {
   message: string;
   assistantMessageId?: string;
 }
-interface ActiveRetry {
-  retryId: string;
-  turnId: number;
-  attempt: number;
-  message: string;
-  assistantMessageId?: string;
-}
 
+/**
+ * opencode 引擎自动重试适配器桥（契约 425）：
+ * 状态机与首次链公告去重统一委托给 `RetryKernelController`。
+ */
 export class EngineRetryTracker {
-  private active: ActiveRetry | undefined;
-  /** 已公告过的重试链（`retryId`）：同一条链只播报一次，避免逐次刷消息流。 */
-  private readonly announced = new Set<string>();
+  private readonly profile: RetryKernelProfile;
+  private readonly retry: RetryKernelController;
 
-  constructor(private readonly host: EngineRetryHost) {}
+  constructor(private readonly host: EngineRetryHost) {
+    this.profile = host.retryProfile ?? DEFAULT_OPENCODE_RETRY_PROFILE;
+    this.retry = new RetryKernelController(this.profile, host.ingest, {
+      clock: { now: () => host.now() },
+    });
+  }
 
   scheduled(frame: EngineRetryFrame): void {
     const turnId = this.host.turnId();
     const attempt = Math.max(1, Math.trunc(frame.attempt));
-    const nextAt = frame.nextAt !== undefined && frame.nextAt > 0 ? frame.nextAt : this.host.now();
-    const assistantMessageId = frame.assistantMessageId || undefined;
-    const continuing = this.active?.turnId === turnId;
-    const active = continuing
-      ? this.active!
-      : { retryId: `opencode-retry-${turnId}`, turnId, attempt, message: '', assistantMessageId };
-    if (!continuing) this.announced.clear();
-    active.attempt = attempt;
-    active.message = frame.message;
-    if (assistantMessageId) active.assistantMessageId = assistantMessageId;
-    this.active = active;
-    const maxAttempts = Math.max(attempt, OPENCODE_RETRY_MAX_ATTEMPTS);
-    this.host.ingest({
-      kind: 'turn.retry.scheduled',
+    const now = this.host.now();
+    const nextAt = frame.nextAt !== undefined && frame.nextAt > 0 ? frame.nextAt : now;
+    const delayMs = Math.max(0, nextAt - now);
+    const maxAttempts = Math.max(attempt, this.profile.defaultMaxAttempts ?? OPENCODE_RETRY_MAX_ATTEMPTS);
+
+    const active = this.retry.activeChain;
+    if (active && active.turnId !== turnId) {
+      this.retry.submit({ kind: 'retry.control', op: 'turn-started', clearActive: true, atMs: now });
+    }
+
+    const reason = frame.message.replace(/\s+/g, ' ').trim().slice(0, 160);
+    const budget = `${attempt}/${maxAttempts}`;
+    const noticeText = reason
+      ? L(
+          `上游请求失败（${reason}），正在自动重试（第 ${budget} 次）…`,
+          `Upstream request failed (${reason}); retrying automatically (${budget})…`,
+        )
+      : L(
+          `上游请求失败，正在自动重试（第 ${budget} 次）…`,
+          `Upstream request failed; retrying automatically (${budget})…`,
+        );
+
+    this.retry.submit({
+      kind: 'retry.signal',
+      phase: 'scheduled',
       turnId,
-      retryId: active.retryId,
+      retryId: `opencode-retry-${turnId}`,
       attempt,
       maxAttempts,
-      delayMs: Math.max(0, nextAt - this.host.now()),
+      delayMs,
       nextAt,
-      message: active.message,
-    });
-    this.announce(active, maxAttempts);
-  }
-
-  /**
-   * 用户可见信号（契约 425）：opencode 的引擎自动重试在等待期**没有任何其它 surface
-   * 帧**，界面与真卡死同形（真机曾出现 300s 退避链上 20 分钟无提示）。回合内公告
-   * 一次「失败原因 + 第 n/m 次」，按重试链去重；后续尝试只是同一故障的继续，逐次
-   * 刷 system 消息只会淹掉消息流且不新增可行动信息。
-   */
-  private announce(active: ActiveRetry, maxAttempts: number): void {
-    if (this.announced.has(active.retryId)) return;
-    this.announced.add(active.retryId);
-    const reason = active.message.replace(/\s+/g, ' ').trim().slice(0, 160);
-    const budget = `${active.attempt}/${maxAttempts}`;
-    this.host.ingest({
-      kind: 'system.notice',
-      turnId: active.turnId,
-      text: reason
-        ? L(
-            `上游请求失败（${reason}），正在自动重试（第 ${budget} 次）…`,
-            `Upstream request failed (${reason}); retrying automatically (${budget})…`,
-          )
-        : L(
-            `上游请求失败，正在自动重试（第 ${budget} 次）…`,
-            `Upstream request failed; retrying automatically (${budget})…`,
-          ),
+      message: frame.message,
+      ...(frame.assistantMessageId ? { correlationId: frame.assistantMessageId } : {}),
+      preserveSameTurnChain: true,
+      noticeText,
+      source: 'engine',
+      atMs: now,
     });
   }
 
   stepStarted(assistantMessageId?: string): void {
-    const active = this.active;
+    const active = this.retry.activeChain;
     if (!active || active.turnId !== this.host.turnId()) return;
-    if (active.assistantMessageId && assistantMessageId && active.assistantMessageId !== assistantMessageId) return;
+    if (active.correlationId && assistantMessageId && active.correlationId !== assistantMessageId) return;
     this.settle('recovered');
   }
+
   settle(kind: 'recovered' | 'exhausted' | 'cancelled'): void {
-    const active = this.active;
-    if (!active) return;
-    this.active = undefined;
-    if (kind === 'recovered') {
-      this.host.ingest({
-        kind: 'turn.retry.recovered',
-        turnId: active.turnId,
-        retryId: active.retryId,
-        attempts: active.attempt,
-        source: 'engine',
-      });
-      return;
-    }
-    if (kind === 'cancelled') {
-      this.host.ingest({ kind: 'turn.retry.cancelled', turnId: active.turnId, retryId: active.retryId });
-      return;
-    }
-    this.host.ingest({
-      kind: 'turn.retry.exhausted',
-      turnId: active.turnId,
-      retryId: active.retryId,
-      attempts: active.attempt,
-      ...(active.message ? { message: active.message } : {}),
+    if (!this.retry.activeChain) return;
+    this.retry.submit({
+      kind: 'retry.signal',
+      phase: kind,
       source: 'engine',
     });
   }
 
   clear(): void {
-    this.active = undefined;
-    this.announced.clear();
+    this.retry.submit({ kind: 'retry.control', op: 'reset' });
   }
 }

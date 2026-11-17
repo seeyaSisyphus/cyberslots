@@ -445,6 +445,7 @@ export class KimiKapAdapter
       onChildAgentDiscovered: (agentId) => this.subscriptions.subscribeAgent(agentId),
       isForegroundTurn: (localTurn) => this.active?.localTurn === localTurn,
       l: L,
+      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
     });
     this.transcriptCatchup = new KapTranscriptCatchup({
       sessionId: () => this.sessionId,

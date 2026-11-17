@@ -23,11 +23,26 @@ import { OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import {
+  RetryKernelController,
   TurnSettlementController,
   type PromptTurnHandle,
+  type RetryKernelProfile,
   type TurnLifecycleKernel,
   type TurnSettlementKernelProfile,
 } from '../ir';
+
+const DEFAULT_OMP_RETRY_PROFILE: RetryKernelProfile = {
+  ownership: 'engine-frames',
+  maxEngineAttempts: 3,
+  supportsCancelRetry: true,
+  retryableStopReasons: ['error'],
+  emitsRetryFrames: true,
+  noticeMode: 'none',
+  settleOpenOnTurnEnd: true,
+  defaultMaxAttempts: 10,
+  requireActiveOnEnd: true,
+  emitsCancelOnAbort: true,
+};
 
 const DEFAULT_OMP_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
   quietWindowMs: 2_000,
@@ -101,6 +116,7 @@ export interface OmpTurnLifecycleHost {
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
   notifySteerBoundary?: () => void;
   turnSettlement?: TurnSettlementKernelProfile;
+  retry?: RetryKernelProfile;
 }
 
 export class OmpTurnLifecycle {
@@ -109,6 +125,7 @@ export class OmpTurnLifecycle {
   pendingPrompt: OmpPendingPrompt | undefined;
   readonly toolTitles = new Map<string, string>();
   readonly turnSettlement: TurnSettlementController;
+  readonly retryKernel: RetryKernelController;
 
   private activeBackgroundPending = false;
   private currentMessageId: string | undefined;
@@ -118,8 +135,6 @@ export class OmpTurnLifecycle {
   private readonly turnToolCallIds = new Set<string>();
   private turnFailure: TurnFailure | undefined;
   private turnDurationObservedMs: number | undefined;
-  private engineRetryId: string | undefined;
-  private engineRetryAttempts = 0;
   private readonly toolPlaceholders: OmpToolPlaceholderFilter;
 
   get turnId(): number {
@@ -149,6 +164,10 @@ export class OmpTurnLifecycle {
   constructor(private readonly host: OmpTurnLifecycleHost) {
     this.turnSettlement = new TurnSettlementController(
       host.turnSettlement ?? DEFAULT_OMP_TURN_SETTLEMENT_PROFILE,
+      host.kernel,
+    );
+    this.retryKernel = new RetryKernelController(
+      host.retry ?? DEFAULT_OMP_RETRY_PROFILE,
       host.kernel,
     );
     this.toolPlaceholders = new OmpToolPlaceholderFilter({
@@ -442,10 +461,9 @@ export class OmpTurnLifecycle {
     const message = str(frame.errorMessage) ?? '';
     const errorId = num(frame.errorId);
     const retryId = errorId !== undefined ? `omp-retry-${errorId}` : 'omp-retry';
-    this.engineRetryId = retryId;
-    this.engineRetryAttempts = attempt;
-    this.host.kernel.ingest({
-      kind: 'turn.retry.scheduled',
+    this.retryKernel.submit({
+      kind: 'retry.signal',
+      phase: 'scheduled',
       turnId,
       retryId,
       attempt,
@@ -453,32 +471,44 @@ export class OmpTurnLifecycle {
       delayMs,
       nextAt: Date.now() + delayMs,
       message,
+      source: 'engine',
     });
   }
 
   onAutoRetryEnd(frame: OmpFrame): void {
-    if (!this.engineRetryId) return;
-    const retryId = this.engineRetryId;
-    this.engineRetryId = undefined;
-    this.engineRetryAttempts = 0;
-    const attempts = num(frame.attempt) ?? 1;
+    const active = this.retryKernel.activeChain;
+    if (!active) return;
+    const attempts = Math.max(1, num(frame.attempt) ?? 1);
+    const turnId = this.ensureTurn(false);
     if (frame.success === true) {
-      this.host.kernel.ingest({ kind: 'turn.retry.recovered', turnId: this.ensureTurn(false), retryId, attempts, source: 'engine' });
+      this.retryKernel.submit({
+        kind: 'retry.signal',
+        phase: 'recovered',
+        turnId,
+        retryId: active.retryId,
+        attempt: attempts,
+        source: 'engine',
+      });
       return;
     }
-    this.host.kernel.ingest({
-      kind: 'turn.retry.exhausted',
-      turnId: this.ensureTurn(false),
-      retryId,
-      attempts,
+    this.retryKernel.submit({
+      kind: 'retry.signal',
+      phase: 'exhausted',
+      turnId,
+      retryId: active.retryId,
+      attempt: attempts,
       message: str(frame.finalError) ?? L('引擎自动重试失败', 'Engine auto-retry failed'),
       source: 'engine',
     });
   }
 
   async cancelEngineRetry(): Promise<void> {
-    if (!this.engineRetryId) return;
-    this.settleEngineRetry('cancelled');
+    if (!this.retryKernel.activeChain) return;
+    this.retryKernel.submit({
+      kind: 'retry.control',
+      op: 'cancel',
+      turnId: this.activeTurn?.id ?? this.turnId,
+    });
     await this.host.requireTransport()
       .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
       .catch((err: unknown) => {
@@ -696,26 +726,16 @@ export class OmpTurnLifecycle {
   }
 
   private settleEngineRetry(stopReason: string): void {
-    const retryId = this.engineRetryId;
-    if (!retryId) return;
+    if (!this.retryKernel.activeChain) return;
     const turnId = this.activeTurn?.id ?? this.turnId;
-    const attempts = Math.max(1, this.engineRetryAttempts);
-    if (stopReason === 'cancelled') {
-      this.host.kernel.ingest({ kind: 'turn.retry.cancelled', turnId, retryId });
-    } else if (stopReason === 'error') {
-      this.host.kernel.ingest({
-        kind: 'turn.retry.exhausted',
-        turnId,
-        retryId,
-        attempts,
-        message: L('引擎自动重试未能完成', 'Engine auto-retry did not complete'),
-        source: 'engine',
-      });
-    } else {
-      this.host.kernel.ingest({ kind: 'turn.retry.recovered', turnId, retryId, attempts, source: 'engine' });
-    }
-    this.engineRetryId = undefined;
-    this.engineRetryAttempts = 0;
+    const turnStatus = stopReason === 'cancelled' ? 'cancelled' : stopReason === 'error' ? 'failed' : 'completed';
+    this.retryKernel.submit({
+      kind: 'retry.control',
+      op: 'turn-ended',
+      turnId,
+      turnStatus,
+      exhaustedMessage: L('引擎自动重试未能完成', 'Engine auto-retry did not complete'),
+    });
   }
 
   private detectTurnTextFailure(stopReason: string): TurnFailure | undefined {

@@ -55,7 +55,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { syntheticCardId } from '../toolCard';
-import { DialectCensusTracker, TurnLifecycleKernel, TurnSettlementController, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
+import { DialectCensusTracker, RetryKernelController, TurnLifecycleKernel, TurnSettlementController, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
@@ -100,7 +100,6 @@ import {
   decodeDshGoalUpdateFrame,
   decodeDshModelsFrame,
   decodeDshModesFrame,
-  decodeDshNoticeFrame,
   decodeDshPermissionRequestFrame,
   decodeDshPermissionResolvedFrame,
   decodeDshPlanUpdateFrame,
@@ -257,8 +256,8 @@ export class DshAdapter
    *  计数**不是同一口径**：恢复既有会话时引擎轮次可以远大于适配器计数，故只能用
    *  它来判「这条事件属于当前回合」。 */
   private engineTurn: number | undefined;
-  /** 已公告过的重试链 id（`llm/retry.retryId`）：同一链只播报一次；回合边界清空。 */
-  private readonly retryAnnounced = new Set<string>();
+  /** 经 `RetryKernelController` 按 `retryId` 去重、回合边界清零的引擎重试公告状态机。 */
+  private readonly retryKernel: RetryKernelController;
   private disposed = false;
   private modelId: string;
   /** 用户显式选过模型（构造入参或 setModel）—— follow 快照的 modelSelection
@@ -493,6 +492,18 @@ export class DshAdapter
       runSlashCommand: (line, label, cmdOpts) => this.runSlashCommand(line, label, cmdOpts),
       controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
     });
+    this.retryKernel = new RetryKernelController(
+      opts.protocolProfile?.retry ?? {
+        ownership: 'engine-frames',
+        maxEngineAttempts: 3,
+        supportsCancelRetry: false,
+        retryableStopReasons: ['error'],
+        emitsRetryFrames: false,
+        noticeMode: 'first-per-chain',
+        settleOpenOnTurnEnd: false,
+      },
+      this.kernel,
+    );
     this.commandsPlugins = new DshCommandsPlugins({
       conn: () => this.host.conn(),
       isDisposed: () => this.disposed,
@@ -1813,7 +1824,7 @@ export class DshAdapter
   private async runTurn(content: Array<Record<string, unknown>>): Promise<void> {
     if (this.turnSettlement.isSpontaneous()) this.finishTurn('background', 'task');
     this.engineTurn = undefined;
-    this.retryAnnounced.clear();
+    this.retryKernel.submit({ kind: 'retry.control', op: 'turn-started', clearActive: true });
     this.terminalToolCalls.clear();
     this.toolCards.clear();
     this.turnUsage.reset();
@@ -1938,19 +1949,24 @@ export class DshAdapter
     if (this.engineTurn !== undefined && evt.turn !== this.engineTurn) return;
     // 同一重试链只报一次（按 retryId，不按 retry===1：重连可能错过链首帧，
     // 迟到看到的第 2 次尝试同样是用户第一次可见的失败信号）。
-    if (this.retryAnnounced.has(evt.retryId)) return;
-    this.retryAnnounced.add(evt.retryId);
-    this.kernel.ingest(
-      decodeDshNoticeFrame(
-        this.turnId,
-        decodeDshRetryNoticeText({
-          retry: evt.retry,
-          maxRetries: evt.maxRetries,
-          failureMessage: evt.failureMessage,
-          localize: L,
-        }),
-      ),
-    );
+    this.retryKernel.submit({
+      kind: 'retry.signal',
+      phase: 'scheduled',
+      turnId: this.turnId,
+      retryId: evt.retryId,
+      attempt: evt.retry,
+      ...(evt.maxRetries !== undefined ? { maxAttempts: evt.maxRetries } : {}),
+      ...(evt.delayMs !== undefined ? { delayMs: evt.delayMs } : {}),
+      message: evt.failureMessage ?? '',
+      noticeKey: evt.retryId,
+      noticeText: decodeDshRetryNoticeText({
+        retry: evt.retry,
+        maxRetries: evt.maxRetries,
+        failureMessage: evt.failureMessage,
+        localize: L,
+      }),
+      source: 'provider',
+    });
   }
 
   /** 引擎自发回合（无 prompt 在途的 turn/start）：合成回合包络。 */
@@ -1963,7 +1979,7 @@ export class DshAdapter
     this.liveAttempt = undefined;
     this.liveUsageSeen = false;
     this.engineTurn = undefined;
-    this.retryAnnounced.clear();
+    this.retryKernel.submit({ kind: 'retry.control', op: 'turn-started', clearActive: true });
     this.turnSettlement.submit({
       kind: 'turn.settlement',
       op: 'spontaneous-started',
@@ -2016,7 +2032,12 @@ export class DshAdapter
     this.turnWatchdog.disarm();
     this.questions.settleOpen('turn-end');
     this.engineTurn = undefined;
-    this.retryAnnounced.clear();
+    this.retryKernel.submit({
+      kind: 'retry.control',
+      op: 'turn-ended',
+      turnId: this.turnId,
+      turnStatus: stopReason === 'cancelled' ? 'cancelled' : stopReason === 'error' ? 'failed' : 'completed',
+    });
     if (stopReason === 'cancelled') this.cancelPendingSteers();
     this.syncUsageContext();
     const usage = this.turnUsage.finish();

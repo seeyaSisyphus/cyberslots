@@ -182,3 +182,17 @@ export {
   type CompactionSignal,
   type PendingMetricEnrich,
 } from './compactionKernel';
+export {
+  createInitialRetryState,
+  DEFAULT_RETRY_KERNEL_PROFILE,
+  isStopReasonRetryable,
+  reduceRetryKernel,
+  RetryKernelController,
+  type ActiveRetryRecord,
+  type RetryControlSignal,
+  type RetryKernelControllerOptions,
+  type RetryKernelSignal,
+  type RetryKernelState,
+  type RetryKernelStepResult,
+  type RetrySignal,
+} from './retryKernel';

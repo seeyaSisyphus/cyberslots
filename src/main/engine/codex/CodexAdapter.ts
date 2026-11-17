@@ -290,6 +290,7 @@ export class CodexAdapter
         turnSettlement: this.turnSettlement,
         usageProfile: opts.protocolProfile?.usage,
         compactionProfile: opts.protocolProfile?.compaction,
+        retryProfile: opts.protocolProfile?.retry,
         emitPlanUpdate: (turnId, entries: PlanEntry[]) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
         emitPlanDocument: (turnId, text) => this.kernel.ingest({ kind: 'plan.document', turnId, text }),
         emitUsageUpdate: (used, size) => this.kernel.ingest({ kind: 'usage.update', used, size }),
