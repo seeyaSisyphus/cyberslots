@@ -90,9 +90,9 @@ import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDrive
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
 import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import type {
-  TranscriptOp,
-  TranscriptStep,
-  TranscriptTurn,
+  ConversationCompactionItem,
+  ConversationTurnHeader,
+  ConversationUserMessageItem,
 } from '../../src/main/engine/kimi/kapTranscriptTypes';
 
 const roots: string[] = [];
@@ -185,12 +185,15 @@ function makeOmp(options: { holdCompact?: boolean } = {}): OmpTestHarness {
 function kimiStatusHttp(contextTokens: number, maxContextTokens = 200_000): FakeKapRecordedHttp {
   return {
     method: 'GET',
-    path: `/api/v1/sessions/${FAKE_KAP_SESSION_ID}/status`,
+    path: `/api/v1/sessions/${FAKE_KAP_SESSION_ID}`,
     status: 200,
     body: {
       code: 0,
       msg: 'ok',
-      data: { context_tokens: contextTokens, max_context_tokens: maxContextTokens },
+      data: {
+        id: FAKE_KAP_SESSION_ID,
+        usage: { context_tokens: contextTokens, context_limit: maxContextTokens },
+      },
       request_id: 'fake-status',
     },
   };
@@ -216,40 +219,53 @@ async function makeKimi(recordedHttp: readonly FakeKapRecordedHttp[] = []): Prom
   return rig;
 }
 
-/** 一个活跃主回合（turn.started 由 prompt() 本地发出；这里只补 transcript 事实）。 */
-function kimiTurn(state: 'running' | 'completed', promptId: string): TranscriptTurn {
+/** 一个活跃主回合（turn.started 由 prompt() 本地发出；这里补 Conversation v1 起始与终态）。 */
+function kimiTurnHeader(
+  status: 'running' | 'ended',
+  options?: { turnId?: string; ordinal?: number; kind?: 'agent' | 'system'; startedAt?: string },
+): ConversationTurnHeader {
+  const startedAt = options?.startedAt ?? new Date().toISOString();
   return {
-    kind: 'turn',
-    turnId: 'it1',
-    triggerPromptId: promptId,
-    ordinal: 1,
-    state,
-    origin: { kind: 'user' },
+    turn_id: options?.turnId ?? 'it1',
+    ordinal: options?.ordinal ?? 1,
+    kind: options?.kind ?? 'agent',
+    status,
+    ...(status === 'ended' ? { outcome: 'completed' as const } : {}),
+    started_at: startedAt,
+    ...(status === 'ended' ? { ended_at: new Date().toISOString() } : {}),
     steps: [],
-    startedAt: new Date().toISOString(),
-    ...(state === 'completed' ? { endedAt: new Date().toISOString() } : {}),
   };
 }
 
-function kimiStep(state: 'running' | 'completed'): TranscriptStep {
+function kimiOpenerItem(promptId: string, itemId = 'it1-um'): ConversationUserMessageItem {
   return {
-    kind: 'step',
-    stepId: 'it1.0',
-    turnId: 'it1',
-    ordinal: 0,
-    state,
-    frames: [],
+    type: 'user_message',
+    item_id: itemId,
+    status: 'ended',
+    created_at: new Date().toISOString(),
+    prompt_ids: [promptId],
+    placement: 'opener',
+    origin: { kind: 'user' },
+    text: '在同一回合里压缩两次',
   };
 }
 
-/** 2.5 transcript 的 compaction marker（ingress 按 marker 的 phase 合成压缩回合）。 */
-function compactionMarker(
-  markerId: string,
-  payload: { phase: string; result?: { tokensBefore: number; tokensAfter: number } },
-): TranscriptOp {
+/** Conversation v1 system/compaction 条目。 */
+function compactionItem(
+  itemId: string,
+  status: 'running' | 'ended',
+  options?: { trigger?: 'manual' | 'auto'; tokensBefore?: number; tokensAfter?: number },
+): ConversationCompactionItem {
   return {
-    op: 'marker.upsert',
-    item: { kind: 'marker', markerId, marker: 'compaction', payload },
+    type: 'system',
+    kind: 'compaction',
+    item_id: itemId,
+    status,
+    ...(status === 'ended' ? { outcome: 'completed' as const } : {}),
+    trigger: options?.trigger ?? 'manual',
+    created_at: new Date().toISOString(),
+    ...(options?.tokensBefore === undefined ? {} : { tokens_before: options.tokensBefore }),
+    ...(options?.tokensAfter === undefined ? {} : { tokens_after: options.tokensAfter }),
   };
 }
 
@@ -511,19 +527,17 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
       (request) => request.method === 'POST' && request.path.endsWith(':compact'),
       'POST /sessions/:id:compact',
     );
-    rig.server.sendReset();
-    rig.server.sendOps([compactionMarker('kc-1', { phase: 'started' })]);
+    rig.server.sendTurnStarted(kimiTurnHeader('running', { turnId: 'sys-c1', ordinal: 1, kind: 'system' }));
+    rig.server.sendItemStarted('sys-c1', compactionItem('kc-1', 'running'));
     await waitUntil(
       () =>
         eventsOf(rig.driver.events, 'tool.upsert').filter((event) => event.toolKind === 'compact').length > 0,
       'kimi compact card (in_progress)',
     );
-    rig.server.sendOps([
-      compactionMarker('kc-2', {
-        phase: 'completed',
-        result: { tokensBefore: 180_000, tokensAfter: 12_345 },
-      }),
-    ]);
+    rig.server.sendItemEnded(
+      'sys-c1',
+      compactionItem('kc-1', 'ended', { tokensBefore: 180_000, tokensAfter: 12_345 }),
+    );
     await waitUntil(
       () => eventsOf(rig.driver.events, 'turn.ended').length === 1,
       'kimi compact turn.ended',
@@ -562,15 +576,15 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
 
   it('压缩被引擎取消（无完成帧）：同一张卡收「未执行」终态，不留 in_progress 且回合结清', async () => {
     const rig = await makeKimi();
-    rig.server.sendReset();
     await rig.driver.compact();
-    rig.server.sendOps([compactionMarker('kx-1', { phase: 'started' })]);
+    rig.server.sendTurnStarted(kimiTurnHeader('running', { turnId: 'sys-x1', ordinal: 1, kind: 'system' }));
+    rig.server.sendItemStarted('sys-x1', compactionItem('kx-1', 'running'));
     await waitUntil(
       () => eventsOf(rig.driver.events, 'tool.upsert').some((event) => event.toolKind === 'compact'),
       'kimi compact card (in_progress)',
     );
-    // 引擎侧中止：只有 cancelled，没有 completed（无完成帧）。
-    rig.server.sendOps([compactionMarker('kx-2', { phase: 'cancelled' })]);
+    // 引擎侧中止：notice(compaction.cancelled)，没有 completed 完成帧。
+    rig.server.sendNotice({ level: 'warning', code: 'compaction.cancelled', title: 'Compaction cancelled' });
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.ended').length === 1, 'kimi cancelled turn.ended');
     await rig.driver.settleChanges();
 
@@ -605,21 +619,18 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
 
   it('连续两次压缩：各得新卡（toolCallId 不同）且各自 background/compact 收尾', async () => {
     const rig = await makeKimi();
-    rig.server.sendReset();
     await rig.driver.compact();
-    rig.server.sendOps([compactionMarker('kc-1', { phase: 'started' })]);
+    rig.server.sendTurnStarted(kimiTurnHeader('running', { turnId: 'sys-c1', ordinal: 1, kind: 'system' }));
+    rig.server.sendItemStarted('sys-c1', compactionItem('kc-1', 'running'));
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.started').length === 1, 'first compact turn');
-    rig.server.sendOps([
-      compactionMarker('kc-2', { phase: 'completed', result: { tokensBefore: 100, tokensAfter: 50 } }),
-    ]);
+    rig.server.sendItemEnded('sys-c1', compactionItem('kc-1', 'ended', { tokensBefore: 100, tokensAfter: 50 }));
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.ended').length === 1, 'first compact end');
 
     await rig.driver.compact();
-    rig.server.sendOps([compactionMarker('kc-3', { phase: 'started' })]);
+    rig.server.sendTurnStarted(kimiTurnHeader('running', { turnId: 'sys-c2', ordinal: 2, kind: 'system' }));
+    rig.server.sendItemStarted('sys-c2', compactionItem('kc-2', 'running'));
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.started').length === 2, 'second compact turn');
-    rig.server.sendOps([
-      compactionMarker('kc-4', { phase: 'completed', result: { tokensBefore: 50, tokensAfter: 20 } }),
-    ]);
+    rig.server.sendItemEnded('sys-c2', compactionItem('kc-2', 'ended', { tokensBefore: 50, tokensAfter: 20 }));
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.ended').length === 2, 'second compact end');
 
     const cards = eventsOf(rig.driver.events, 'tool.upsert').filter(
@@ -645,16 +656,14 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
 
     // 适配器重建（新 rig / 新进程代）：卡号不得复用旧代 id。
     const rebuilt = await makeKimi();
-    rebuilt.server.sendReset();
     await rebuilt.driver.compact();
-    rebuilt.server.sendOps([compactionMarker('kr-1', { phase: 'started' })]);
+    rebuilt.server.sendTurnStarted(kimiTurnHeader('running', { turnId: 'sys-r1', ordinal: 1, kind: 'system' }));
+    rebuilt.server.sendItemStarted('sys-r1', compactionItem('kr-1', 'running'));
     await waitUntil(
       () => eventsOf(rebuilt.driver.events, 'tool.upsert').some((event) => event.toolKind === 'compact'),
       'rebuilt kimi compact card',
     );
-    rebuilt.server.sendOps([
-      compactionMarker('kr-2', { phase: 'completed', result: { tokensBefore: 20, tokensAfter: 10 } }),
-    ]);
+    rebuilt.server.sendItemEnded('sys-r1', compactionItem('kr-1', 'ended', { tokensBefore: 20, tokensAfter: 10 }));
     await waitUntil(() => eventsOf(rebuilt.driver.events, 'turn.ended').length === 1, 'rebuilt compact end');
     const rebuiltId = eventsOf(rebuilt.driver.events, 'tool.upsert').find(
       (event) => event.toolKind === 'compact',
@@ -671,34 +680,32 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
 describe('compact 公开管线 · kimi（回合内压缩）', () => {
   it('同一回合两次压缩：各得不同 toolCallId，不另起回合、不打断主回合', async () => {
     const rig = await makeKimi([kimiStatusHttp(120)]);
-    rig.server.sendReset();
     const prompt = rig.driver.prompt('在同一回合里压缩两次');
     await rig.server.waitForPrompt();
     const promptId = rig.server.promptId;
-    rig.server.sendOps([
-      { op: 'turn.upsert', turn: kimiTurn('running', promptId) },
-      { op: 'step.upsert', turnId: 'it1', step: kimiStep('running') },
-    ]);
+    const startedAt = new Date().toISOString();
+    rig.server.sendTurnStarted(kimiTurnHeader('running', { startedAt }));
+    rig.server.sendItemStarted('it1', kimiOpenerItem(promptId));
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.started').length === 1, 'kimi main turn');
-    // 真实主回合必有 step usage（KAP turn.step.completed）；先喂一笔，回合账才
+    // 真实主回合必有 step usage（Conversation v1 turn.updated.step）；先喂一笔，回合账才
     // 有 token 进账（否则 finish() 会按「零账」省略整个 usage 键）。
-    rig.server.sendOps([
-      {
-        op: 'step.upsert',
-        turnId: 'it1',
-        step: {
-          ...kimiStep('completed'),
-          stepId: 'it1.usage',
-          usage: { inputOther: 50, inputCacheRead: 0, inputCacheCreation: 0, output: 10 },
-        },
+    rig.server.sendTurnUpdated('it1', {
+      step: {
+        index: 0,
+        outcome: 'completed',
+        started_at: startedAt,
+        ended_at: new Date().toISOString(),
+        usage: { input_other: 50, input_cache_read: 0, input_cache_creation: 0, output: 10 },
       },
-    ]);
+    });
 
     // 第一次压缩（引擎在活跃回合内自动压缩）：无合成压缩回合，只出完成卡。
-    rig.server.sendOps([compactionMarker('ic-1', { phase: 'started' })]);
-    rig.server.sendOps([
-      compactionMarker('ic-2', { phase: 'completed', result: { tokensBefore: 900, tokensAfter: 400 } }),
-    ]);
+    rig.server.sendTurnStarted(kimiTurnHeader('running', { turnId: 'sys-ic-1', ordinal: 2, kind: 'system' }));
+    rig.server.sendItemStarted('sys-ic-1', compactionItem('ic-1', 'running', { trigger: 'auto' }));
+    rig.server.sendItemEnded(
+      'sys-ic-1',
+      compactionItem('ic-1', 'ended', { trigger: 'auto', tokensBefore: 900, tokensAfter: 400 }),
+    );
     await waitUntil(
       () =>
         eventsOf(rig.driver.events, 'tool.upsert').filter((event) => event.toolKind === 'compact')
@@ -706,10 +713,12 @@ describe('compact 公开管线 · kimi（回合内压缩）', () => {
       'kimi in-turn compact card #1',
     );
     // 同一回合第二次压缩。
-    rig.server.sendOps([compactionMarker('ic-3', { phase: 'started' })]);
-    rig.server.sendOps([
-      compactionMarker('ic-4', { phase: 'completed', result: { tokensBefore: 400, tokensAfter: 120 } }),
-    ]);
+    rig.server.sendTurnStarted(kimiTurnHeader('running', { turnId: 'sys-ic-2', ordinal: 3, kind: 'system' }));
+    rig.server.sendItemStarted('sys-ic-2', compactionItem('ic-2', 'running', { trigger: 'auto' }));
+    rig.server.sendItemEnded(
+      'sys-ic-2',
+      compactionItem('ic-2', 'ended', { trigger: 'auto', tokensBefore: 400, tokensAfter: 120 }),
+    );
     await waitUntil(
       () =>
         eventsOf(rig.driver.events, 'tool.upsert').filter((event) => event.toolKind === 'compact')
@@ -728,10 +737,7 @@ describe('compact 公开管线 · kimi（回合内压缩）', () => {
     expect(eventsOf(rig.driver.events, 'turn.started')).toHaveLength(1);
     expect(eventsOf(rig.driver.events, 'turn.ended')).toHaveLength(0);
 
-    rig.server.sendOps([
-      { op: 'step.upsert', turnId: 'it1', step: kimiStep('completed') },
-      { op: 'turn.upsert', turn: kimiTurn('completed', promptId) },
-    ]);
+    rig.server.sendTurnEnded(kimiTurnHeader('ended', { startedAt }));
     await prompt;
 
     const ends = eventsOf(rig.driver.events, 'turn.ended');

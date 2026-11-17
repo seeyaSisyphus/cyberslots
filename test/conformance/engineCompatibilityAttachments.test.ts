@@ -83,12 +83,6 @@ import {
 } from '../helpers/engineCompatibility/ompDriver';
 import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDriver';
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
-import type {
-  TranscriptOp,
-  TranscriptStep,
-  TranscriptTurn,
-  TranscriptTurnState,
-} from '../../src/main/engine/kimi/kapTranscriptTypes';
 
 const roots: string[] = [];
 /** 每个用例登记的清理动作（driver dispose / kimi rig teardown）。 */
@@ -356,52 +350,7 @@ describe('omp 附件公开管线', () => {
   });
 });
 
-const KIMI_WIRE = { turnId: 't1', stepId: 't1.0', frameId: 't1.0.f1' } as const;
-
-function makeKimiTurn(state: TranscriptTurnState): TranscriptTurn {
-  return {
-    kind: 'turn',
-    turnId: KIMI_WIRE.turnId,
-    triggerPromptId: 'fake-kap-prompt',
-    ordinal: 1,
-    state,
-    origin: { kind: 'user' },
-    steps: [],
-    startedAt: new Date().toISOString(),
-    ...(state === 'running' ? {} : { endedAt: new Date().toISOString() }),
-  };
-}
-
-function makeKimiStep(state: 'running' | 'completed'): TranscriptStep {
-  return {
-    kind: 'step',
-    stepId: KIMI_WIRE.stepId,
-    turnId: KIMI_WIRE.turnId,
-    ordinal: 0,
-    state,
-    frames: [],
-  };
-}
-
-/** 一回合的 transcript ops：running（正文帧）→ completed。 */
-function kimiTurnOps(): { running: TranscriptOp[]; completed: TranscriptOp[] } {
-  return {
-    running: [
-      { op: 'turn.upsert', turn: makeKimiTurn('running') },
-      { op: 'step.upsert', turnId: KIMI_WIRE.turnId, step: makeKimiStep('running') },
-      {
-        op: 'frame.upsert',
-        turnId: KIMI_WIRE.turnId,
-        stepId: KIMI_WIRE.stepId,
-        frame: { kind: 'text', frameId: KIMI_WIRE.frameId, text: 'kimi 附件回合', role: 'assistant' },
-      },
-    ],
-    completed: [
-      { op: 'step.upsert', turnId: KIMI_WIRE.turnId, step: makeKimiStep('completed') },
-      { op: 'turn.upsert', turn: makeKimiTurn('completed') },
-    ],
-  };
-}
+const KIMI_WIRE = { turnId: 't1', frameId: 't1.0.f1' } as const;
 
 async function makeKimiRig(
   recordedHttp?: readonly FakeKapRecordedHttp[],
@@ -419,7 +368,7 @@ function kimiContent(request: { body: unknown }): unknown[] {
   return request.body.content;
 }
 
-/** prompt 出站 → 断言 → 用真实 transcript ops 收尾（prompt 只在回合结束时 resolve）。 */
+/** prompt 出站 → 断言 → 用 Conversation v1 帧收尾（prompt 只在回合结束时 resolve）。 */
 async function finishKimiTurn(
   rig: KimiPublicPipeline,
   prompt: Promise<void>,
@@ -427,9 +376,42 @@ async function finishKimiTurn(
 ): Promise<void> {
   const request = await rig.server.waitForPrompt();
   assertContent(kimiContent(request));
-  const ops = kimiTurnOps();
-  rig.server.sendOps(ops.running);
-  rig.server.sendOps(ops.completed);
+  const now = new Date().toISOString();
+  rig.server.sendTurnStarted({
+    turn_id: KIMI_WIRE.turnId,
+    ordinal: 1,
+    kind: 'agent',
+    status: 'running',
+    started_at: now,
+    steps: [],
+  });
+  rig.server.sendItemStarted(KIMI_WIRE.turnId, {
+    type: 'user_message',
+    item_id: `${KIMI_WIRE.turnId}.um`,
+    status: 'ended',
+    created_at: now,
+    prompt_ids: [rig.server.promptId],
+    placement: 'opener',
+    origin: { kind: 'user' },
+    text: 'attachment turn',
+  });
+  rig.server.sendItemStarted(KIMI_WIRE.turnId, {
+    type: 'assistant_message',
+    item_id: KIMI_WIRE.frameId,
+    status: 'running',
+    created_at: now,
+    text: 'kimi 附件回合',
+  });
+  rig.server.sendTurnEnded({
+    turn_id: KIMI_WIRE.turnId,
+    ordinal: 1,
+    kind: 'agent',
+    status: 'ended',
+    outcome: 'completed',
+    started_at: now,
+    ended_at: new Date().toISOString(),
+    steps: [],
+  });
   await prompt;
   await rig.driver.settleChanges();
 }
@@ -937,7 +919,6 @@ describe('kimi 附件公开管线', () => {
     const rig = await makeKimiRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const png = writePng();
     const prompt = rig.driver.prompt('描述这张图', [png]);
@@ -970,7 +951,6 @@ describe('kimi 附件公开管线', () => {
     ]);
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const note = join(cwd, 'notes.md');
     writeFileSync(note, '# 纪要\n', 'utf8');
@@ -989,7 +969,6 @@ describe('kimi 附件公开管线', () => {
     const rig = await makeKimiRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const unsupported = writePng('diagram.bmp');
     const prompt = rig.driver.prompt('看附件', [unsupported]);
@@ -1008,7 +987,6 @@ describe('kimi 附件公开管线', () => {
     const rig = await makeKimiRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const png = writePng();
     const prompt = rig.driver.prompt('', [png]);

@@ -15,8 +15,26 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
+const screenMockState = vi.hoisted(() => ({
+  enabled: false,
+  getSources: vi.fn(async () => [] as Array<{ display_id: string; thumbnail: { isEmpty: () => boolean; toJPEG: (q: number) => Buffer; getSize: () => { width: number; height: number } } }>),
+  createFromBuffer: vi.fn((): { isEmpty: () => boolean; toJPEG: () => Buffer; getSize: () => { width: number; height: number } } => ({
+    isEmpty: () => true,
+    toJPEG: () => Buffer.alloc(0),
+    getSize: () => ({ width: 0, height: 0 }),
+  })),
+}));
+
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-computer-test-')) },
+  desktopCapturer: { getSources: screenMockState.getSources },
+  nativeImage: { createFromBuffer: screenMockState.createFromBuffer },
+  screen: {
+    getPrimaryDisplay: () => {
+      if (!screenMockState.enabled) throw new Error('screen mock disabled');
+      return { id: 1, size: { width: 1920, height: 1080 }, bounds: { x: 0, y: 0, width: 1920, height: 1080 } };
+    },
+  },
 }));
 
 vi.mock('./ComputerHost', () => ({
@@ -1128,5 +1146,66 @@ describe('截图字节去重（同会话同目标逐字节相同省图，连省 
     expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(false);
     await svc.releaseSession('s1');
     expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+  });
+});
+
+describe('主屏截图 sidecar capture_screen 兜底（附-1）', () => {
+  it('desktopCapturer 返回空源时经 running sidecar capture_screen 成功恢复图像；sidecar 亦失败则抛「未获取到屏幕截图源」', async () => {
+    vi.useFakeTimers();
+    screenMockState.enabled = true;
+    try {
+      const { svc } = harness();
+      (svc as unknown as { run: unknown }).run = (
+        ComputerService.prototype as unknown as { run: unknown }
+      ).run;
+      screenMockState.getSources.mockResolvedValue([]);
+      const goodThumb = {
+        isEmpty: () => false,
+        toJPEG: () => Buffer.from('sidecar-jpeg'),
+        getSize: () => ({ width: 1280, height: 720 }),
+      };
+      screenMockState.createFromBuffer.mockReturnValue(goodThumb);
+      const hostCall = vi.fn(async (method: string) => {
+        if (method === 'capture_screen') return { image: Buffer.from('sidecar-jpeg').toString('base64'), w: 1920, h: 1080, imgW: 1280, imgH: 720 };
+        return 'ok';
+      });
+      (svc as unknown as { host: { running: boolean; call: unknown } }).host = { running: true, call: hostCall };
+
+      const p = svc.execute('s1', 'screenshot', {});
+      await vi.advanceTimersByTimeAsync(300);
+      const okRes = await p;
+      expect(okRes.isError).toBeUndefined();
+      expect(okRes.content[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' });
+      expect(hostCall).toHaveBeenCalledWith('capture_screen', { maxDim: 1568, x: 0, y: 0, w: 1920, h: 1080 }, 10_000);
+
+      // blank:true（全黑/纯色驱动空帧）必须拒收并继续回退报错
+      const blankHostCall = vi.fn(async () => ({ image: Buffer.from('black').toString('base64'), blank: true }));
+      (svc as unknown as { host: { running: boolean; call: unknown } }).host = { running: true, call: blankHostCall };
+      const pb = svc.execute('s1', 'screenshot', {});
+      await vi.advanceTimersByTimeAsync(300);
+      const blankRes = await pb;
+      expect(blankRes.isError).toBe(true);
+      expect((blankRes.content[0] as { text: string }).text).toContain('未获取到屏幕截图源');
+
+      // 侧车也报错时仍回退「未获取到屏幕截图源」
+      const failHostCall = vi.fn(async () => {
+        throw new Error('copyFromScreen blocked');
+      });
+      (svc as unknown as { host: { running: boolean; call: unknown } }).host = { running: true, call: failHostCall };
+      const p2 = svc.execute('s1', 'screenshot', {});
+      await vi.advanceTimersByTimeAsync(300);
+      const errRes = await p2;
+      expect(errRes.isError).toBe(true);
+      expect((errRes.content[0] as { text: string }).text).toContain('未获取到屏幕截图源');
+    } finally {
+      screenMockState.enabled = false;
+      screenMockState.getSources.mockReset().mockResolvedValue([]);
+      screenMockState.createFromBuffer.mockReset().mockImplementation(() => ({
+        isEmpty: () => true,
+        toJPEG: () => Buffer.alloc(0),
+        getSize: () => ({ width: 0, height: 0 }),
+      }));
+      vi.useRealTimers();
+    }
   });
 });

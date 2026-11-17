@@ -18,9 +18,16 @@ const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 import { sidechatIsolation } from '@shared/sidechat';
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineDefaults, PartialEngineMap, SessionMeta } from '@shared/types';
 import type { FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -35,34 +42,9 @@ beforeEach(() => {
  * 构造被测对象：本路径只用到 settings 与 messageStore；其余构造依赖空桩即可。
  * `workspaces` 必须存在 —— 构造函数会跑 sweepWorktreeWorkspaceEntities。
  */
-function makeSM(engineDefaults: Record<string, { effort?: string }> = {}): SessionManager {
-  return new SessionManager(
-    {
-      get: () => ({
-        cnyRate: 7.2,
-        workspaceAutoTrust: true,
-        workspaces: [],
-        engineDefaults,
-        browserUse: { enabled: false },
-        computerUse: undefined,
-        mcpManager: false,
-        mcpServers: [],
-        errorRetry: { enabled: false },
-        notifications: { taskComplete: false, error: false },
-      }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-}
-
-interface Internals {
-  sessions: Map<string, { meta: SessionMeta; adapter?: Partial<FacetedEngineAdapter> }>;
-  messageStore: { append: (s: string, m: UnifiedMessage) => void; get: (s: string) => UnifiedMessage[] };
+function makeSM(engineDefaults: PartialEngineMap<EngineDefaults> = {}): SessionManager {
+  const { sm } = createTestSessionManager(state.dir, { engineDefaults });
+  return sm;
 }
 
 /** 注入父会话：已就绪的适配器（桩）—— fork 采集只走它的 forkSource。 */
@@ -70,28 +52,20 @@ function injectParent(
   sm: SessionManager,
   adapter: Partial<FacetedEngineAdapter>,
   overrides: Partial<SessionMeta> = {},
-): Internals {
-  const internals = sm as unknown as Internals;
-  const meta = {
-    id: 'p1',
-    engine: 'codex',
+) {
+  const seam = sessionManagerSeam(sm);
+  const meta = makeTestSessionMeta('p1', 'codex', {
     title: '父',
     cwd: '',
     chatMode: 'work',
     modelId: 'gpt-x',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
     engineSessionId: 'thread-parent',
     ...overrides,
-  } as SessionMeta;
-  internals.sessions.set('p1', { meta, adapter });
-  internals.messageStore.append('p1', { kind: 'user', id: 'u1', turnId: 1, text: '问', createdAt: 1 });
-  internals.messageStore.append('p1', { kind: 'text', id: 'a1', turnId: 1, text: '答', streaming: false, createdAt: 1 });
-  return internals;
+  });
+  seam.sessions.set('p1', createTestLiveSession(meta, { adapter: makeFakeEngineAdapter(adapter) }));
+  seam.messageStore.append('p1', { kind: 'user', id: 'u1', turnId: 1, text: '问', createdAt: 1 });
+  seam.messageStore.append('p1', { kind: 'text', id: 'a1', turnId: 1, text: '答', streaming: false, createdAt: 1 });
+  return seam;
 }
 
 /** codex 的真实形态只有 forkSource（fork 已删）—— 桩必须同形，避免走到 native 分支。 */

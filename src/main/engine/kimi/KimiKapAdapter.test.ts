@@ -20,7 +20,7 @@ import {
 } from '@shared/types';
 import { compatAudit } from '../compatAudit';
 import { KapApiError, KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
-import type { KapServerHost } from './KapServerHost';
+import { KapServerHost, type KapServerMeta } from './KapServerHost';
 import { KapTranscriptStore } from './kapTranscriptStore';
 import { KapSubagentHistory } from './kapSubagentHistory';
 import { KapTranscriptCatchup } from './kapCommon';

@@ -10,10 +10,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
 import type { MessageStartupFacts } from './messageStore';
 import { estimateSeedTokens } from './historySeed';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  installMethodSpy,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -29,39 +37,18 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir).sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId, metaPatch?: Partial<SessionMeta>): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: {
-      id,
-      engine,
-      title: id,
-      cwd: '',
-      chatMode: 'chat',
-      modelId: 'deepseek-chat',
-      permissionMode: 'default',
-      planMode: false,
-      status: 'idle',
-      createdAt: 1,
-      updatedAt: 1,
-      pinned: false,
-      ...metaPatch,
-    } as SessionMeta,
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
+  const meta = makeTestSessionMeta(id, engine, {
+    chatMode: 'chat',
+    modelId: 'deepseek-chat',
+    createdAt: 1,
+    updatedAt: 1,
+    ...metaPatch,
   });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta, { adapterLastUsedAt: Date.now() }));
 }
 
 function turnEnd(contextUsed: number, turnId: number): UnifiedMessage {
@@ -86,87 +73,71 @@ function pendingFacts(): {
   return { reading, release };
 }
 
-/** 私有成员结构视图（与 SessionManager 的 private 字段名逐个对应；
- *  不做交叉类型 —— private 字段会把交叉缩减成 never）。 */
-type SMInternals = {
-  seedUsageOnStart(s: { meta: SessionMeta }): Promise<void>;
-  messageStore: {
-    evict(id: string): Promise<void>;
-    readStartupFactsAsync(id: string, accept: (message: UnifiedMessage) => boolean): Promise<MessageStartupFacts>;
-  };
-  saveMessages(id: string, msgs: UnifiedMessage[]): Promise<void>;
-  forward(id: string, event: unknown): void;
-  onEngineEvent(id: string, event: EngineEvent): void;
-  lastUsageSnapshot: Map<string, { used: number; size: number }>;
-  sessions: Map<string, { meta: SessionMeta; adapter?: unknown; runtimeGen?: number }>;
-  persistMetasTimer: ReturnType<typeof setTimeout> | null;
-};
-
 describe('SessionManager 恢复会话用量种子', () => {
   it('冷消息库经异步尾查从最后一条 turn_end 合成 resume-seed 帧并转发', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
-    await smx.saveMessages('s1', [turnEnd(12000, 1), turnEnd(45000, 2)]);
-    await smx.messageStore.evict('s1');
-    const findLast = vi.spyOn(smx.messageStore, 'readStartupFactsAsync');
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    await smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    await sm.saveMessages('s1', [turnEnd(12000, 1), turnEnd(45000, 2)]);
+    await seam.messageStore.evict('s1');
+    const findLast = vi.spyOn(seam.messageStore, 'readStartupFactsAsync');
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    await seam.seedUsageOnStart(seam.sessions.get('s1')!);
     expect(findLast).toHaveBeenCalledWith('s1', expect.any(Function));
     expect(forward).toHaveBeenCalledWith('s1', { type: 'usage.update', used: 45000, size: 200000, origin: 'resume-seed' });
-    expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 45000, size: 200000 });
+    expect(seam.lastUsageSnapshot.get('s1')).toEqual({ used: 45000, size: 200000 });
   });
 
   it('已有在册快照（本进程跑过回合）时不播种、不覆盖', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
-    await smx.saveMessages('s1', [turnEnd(45000, 1)]);
-    smx.lastUsageSnapshot.set('s1', { used: 60000, size: 200000 });
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    await smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    await sm.saveMessages('s1', [turnEnd(45000, 1)]);
+    seam.lastUsageSnapshot.set('s1', { used: 60000, size: 200000 });
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    await seam.seedUsageOnStart(seam.sessions.get('s1')!);
     expect(forward).not.toHaveBeenCalled();
-    expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
+    expect(seam.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
   });
 
   it('慢盘读取期间到达真实用量时，迟到的旧种子不得覆盖', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
     const { reading, release } = pendingFacts();
-    vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    const pending = smx.seedUsageOnStart(smx.sessions.get('s1')!);
-    smx.lastUsageSnapshot.set('s1', { used: 60000, size: 200000 });
+    vi.spyOn(seam.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    const pending = seam.seedUsageOnStart(seam.sessions.get('s1')!);
+    seam.lastUsageSnapshot.set('s1', { used: 60000, size: 200000 });
     release(turnEnd(12000, 1));
     await pending;
     expect(forward).not.toHaveBeenCalled();
-    expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
+    expect(seam.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
   });
 
   it('慢读期间到达 size=0 的真实帧时，保留新 used 并只补已知窗口', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
     const { reading, release } = pendingFacts();
-    vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    const pending = smx.seedUsageOnStart(smx.sessions.get('s1')!);
-    smx.lastUsageSnapshot.set('s1', { used: 60000, size: 0 });
+    vi.spyOn(seam.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    const pending = seam.seedUsageOnStart(seam.sessions.get('s1')!);
+    seam.lastUsageSnapshot.set('s1', { used: 60000, size: 0 });
     release(turnEnd(12000, 1));
     await pending;
     expect(forward).toHaveBeenCalledWith('s1', { type: 'usage.update', used: 60000, size: 200000, origin: 'resume-seed' });
-    expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
+    expect(seam.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
   });
 
   it('branchSeedTokens 与 size=0 真实帧并存时同样保留真实 used', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
-    smx.lastUsageSnapshot.set('b1', { used: 60000, size: 0 });
-    const findLast = vi.spyOn(smx.messageStore, 'readStartupFactsAsync');
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    await smx.seedUsageOnStart(smx.sessions.get('b1')!);
+    seam.lastUsageSnapshot.set('b1', { used: 60000, size: 0 });
+    const findLast = vi.spyOn(seam.messageStore, 'readStartupFactsAsync');
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    await seam.seedUsageOnStart(seam.sessions.get('b1')!);
     expect(findLast).not.toHaveBeenCalled();
     expect(forward).toHaveBeenCalledWith('b1', { type: 'usage.update', used: 60000, size: 200000, origin: 'resume-seed' });
   });
@@ -174,58 +145,58 @@ describe('SessionManager 恢复会话用量种子', () => {
   it('慢读期间会话替换或运行世代变化时，迟到种子一律丢弃', async () => {
     for (const mode of ['replace', 'runtimeGen'] as const) {
       const sm = makeSM();
-      const smx = sm as unknown as SMInternals;
+      const seam = sessionManagerSeam(sm);
       injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
       const { reading, release } = pendingFacts();
-      vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
-      const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-      const live = smx.sessions.get('s1')!;
-      const pending = smx.seedUsageOnStart(live);
-      if (mode === 'replace') smx.sessions.delete('s1');
+      vi.spyOn(seam.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+      const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+      const live = seam.sessions.get('s1')!;
+      const pending = seam.seedUsageOnStart(live);
+      if (mode === 'replace') seam.sessions.delete('s1');
       else live.runtimeGen = (live.runtimeGen ?? 0) + 1;
       release(turnEnd(12000, 1));
       await pending;
       expect(forward, mode).not.toHaveBeenCalled();
-      expect(smx.lastUsageSnapshot.has('s1'), mode).toBe(false);
+      expect(seam.lastUsageSnapshot.has('s1'), mode).toBe(false);
     }
   });
 
   it('慢读期间窗口更新后使用最新值，合成种子不得回写旧窗口', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
     const { reading, release } = pendingFacts();
-    vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    const live = smx.sessions.get('s1')!;
-    const pending = smx.seedUsageOnStart(live);
+    vi.spyOn(seam.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    const live = seam.sessions.get('s1')!;
+    const pending = seam.seedUsageOnStart(live);
     live.meta.contextWindow = 500000;
     release(turnEnd(12000, 1));
     await pending;
     expect(forward).toHaveBeenCalledWith('s1', { type: 'usage.update', used: 12000, size: 500000, origin: 'resume-seed' });
-    smx.onEngineEvent('s1', { type: 'usage.update', used: 12000, size: 200000, origin: 'resume-seed' });
+    seam.onEngineEvent('s1', { type: 'usage.update', used: 12000, size: 200000, origin: 'resume-seed' });
     expect(live.meta.contextWindow).toBe(500000);
   });
 
   it('无历史（全新会话）不播种', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    await smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    await seam.seedUsageOnStart(seam.sessions.get('s1')!);
     expect(forward).not.toHaveBeenCalled();
-    expect(smx.lastUsageSnapshot.has('s1')).toBe(false);
+    expect(seam.lastUsageSnapshot.has('s1')).toBe(false);
   });
 
   it('usageSnapshotFor：在册快照优先，缺失回落消息库种子，无数据 undefined', async () => {
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
     injectSession(sm, 's2', 'codex', { contextWindow: 128000 });
     injectSession(sm, 's3', 'codex', { contextWindow: 100000 });
-    await smx.saveMessages('s1', [turnEnd(45000, 1)]);
-    await smx.saveMessages('s2', [turnEnd(30000, 1)]);
-    smx.lastUsageSnapshot.set('s1', { used: 88000, size: 200000 });
+    await sm.saveMessages('s1', [turnEnd(45000, 1)]);
+    await sm.saveMessages('s2', [turnEnd(30000, 1)]);
+    seam.lastUsageSnapshot.set('s1', { used: 88000, size: 200000 });
     expect(sm.usageSnapshotFor('s1')).toEqual({ used: 88000, size: 200000 }); // 在册优先
     expect(sm.usageSnapshotFor('s2')).toEqual({ used: 30000, size: 128000 }); // 种子回落
     expect(sm.usageSnapshotFor('s3')).toBeUndefined(); // 无历史
@@ -240,12 +211,12 @@ describe('SessionManager 恢复会话用量种子', () => {
     // 重读一遍 —— 实测 137 会话 / 458MB → 单次 2.7 秒、主线程同步冻结（最长 15.8s）。
     // 本用例用 spy 计数：没有记忆化时第二次调用仍会加载 → 必红。
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 'memo', 'codex', { contextWindow: 200000 });
-    await smx.saveMessages('memo', [turnEnd(45000, 1)]);
+    await sm.saveMessages('memo', [turnEnd(45000, 1)]);
     // 必须清掉在册快照：`usageSnapshotFor` 是「快照优先、缺失才回落种子」，
     // 不清就永远走不到种子分支 —— 本用例会退化成恒真的假绿（实测踩过）。
-    smx.lastUsageSnapshot.delete('memo');
+    seam.lastUsageSnapshot.delete('memo');
 
     // 数 `SessionManager.getMessages`（usageSnapshotFor 取数组的唯一入口）。
     // 注意别数 messageStore 的 `load`/`get`：前者只在**未驻留**时触发（saveMessages
@@ -267,13 +238,13 @@ describe('SessionManager 恢复会话用量种子', () => {
   it('usageSnapshotFor：会话内容变化后记忆化失效，种子随新历史更新', async () => {
     // 反向锚点：只加缓存不加失效，会让上下文环永远停在旧值（比慢更糟）。
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 'fresh', 'codex', { contextWindow: 200000 });
-    await smx.saveMessages('fresh', [turnEnd(45000, 1)]);
-    smx.lastUsageSnapshot.delete('fresh'); // 显式走种子分支（同「记忆化」用例的坑）
+    await sm.saveMessages('fresh', [turnEnd(45000, 1)]);
+    seam.lastUsageSnapshot.delete('fresh'); // 显式走种子分支（同「记忆化」用例的坑）
     expect(sm.usageSnapshotFor('fresh')).toEqual({ used: 45000, size: 200000 });
     // 追加一条更新的 turn_end（stamp 随内容变化）
-    await smx.saveMessages('fresh', [turnEnd(45000, 1), turnEnd(90000, 2)]);
+    await sm.saveMessages('fresh', [turnEnd(45000, 1), turnEnd(90000, 2)]);
     expect(sm.usageSnapshotFor('fresh')).toEqual({ used: 90000, size: 200000 });
   });
 
@@ -284,13 +255,13 @@ describe('SessionManager 恢复会话用量种子', () => {
     // 若把 size 连同 used 一起缓存，这些会话会把旧窗口（常见是 0）冻结住，
     // 消费端把 size<=0 折成 undefined → 上下文环亮不起来。
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 'win', 'codex', { contextWindow: 200000 });
-    await smx.saveMessages('win', [turnEnd(45000, 1)]);
-    smx.lastUsageSnapshot.delete('win');
+    await sm.saveMessages('win', [turnEnd(45000, 1)]);
+    seam.lastUsageSnapshot.delete('win');
     expect(sm.usageSnapshotFor('win')).toEqual({ used: 45000, size: 200000 });
     // 只改窗口（不动消息、不动 stamp）
-    const rec = smx.sessions.get('win')!;
+    const rec = seam.sessions.get('win')!;
     rec.meta.contextWindow = 500000;
     expect(sm.usageSnapshotFor('win')).toEqual({ used: 45000, size: 500000 });
     // 窗口清成 0（消费端会折成 undefined）也必须如实反映
@@ -302,41 +273,41 @@ describe('SessionManager 恢复会话用量种子', () => {
     // 2026-10-02 报障配套：分支消息库 = 父历史，尾扫会取父的 contextUsed（旧引擎旧窗口
     // 读数）。branchSeedTokens 存在时必须短路 —— 删掉它（改回纯尾扫）此用例即红。
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
     // 父历史里是「旧引擎的大读数」（900k），绝不能当分支占用
-    await smx.saveMessages('b1', [turnEnd(900000, 1)]);
-    const findLast = vi.spyOn(smx.messageStore, 'readStartupFactsAsync');
-    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    await smx.seedUsageOnStart(smx.sessions.get('b1')!);
+    await sm.saveMessages('b1', [turnEnd(900000, 1)]);
+    const findLast = vi.spyOn(seam.messageStore, 'readStartupFactsAsync');
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    await seam.seedUsageOnStart(seam.sessions.get('b1')!);
     expect(findLast).not.toHaveBeenCalled();
     expect(forward).toHaveBeenCalledWith('b1', { type: 'usage.update', used: 80000, size: 200000, origin: 'resume-seed' });
     // ★ M1 回归锚（2026-10-03 评审）：合成种子帧（origin:'resume-seed'，used 正是
     // branchSeedTokens）流经 usage.update 处理器时**不得**退役它自己 —— 否则
     // 「首开分支看一眼 → 重启」后保护失效、假超窗复活。删掉退役判据里的
     // `&& event.origin !== 'resume-seed'` 此断言即红。
-    expect(smx.sessions.get('b1')!.meta.branchSeedTokens).toBe(80000);
+    expect(seam.sessions.get('b1')!.meta.branchSeedTokens).toBe(80000);
   });
 
   it('branchSeedTokens：首个回合引擎实报真实占用后清除（此后尾扫取真实读数）', async () => {
     // 生命周期锚点：不清会让交接量估算**永远**盖住分支自己的真实读数。
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
-    await smx.saveMessages('b1', [turnEnd(900000, 1)]);
+    await sm.saveMessages('b1', [turnEnd(900000, 1)]);
     // 先填一次 usageSeedCache（旧种子 80k）：退役时必须一并清缓存，否则下面
     // 仍会命中旧种子（branchSeedTokens 已 undefined，但缓存键只含消息戳）。
     expect(sm.usageSnapshotFor('b1')!.used).toBe(80000);
     // 引擎首个回合实报真实占用（size 有值）→ 退役 branchSeedTokens
-    smx.onEngineEvent('b1', { type: 'usage.update', used: 51000, size: 200000 });
-    expect(smx.sessions.get('b1')!.meta.branchSeedTokens).toBeUndefined();
+    seam.onEngineEvent('b1', { type: 'usage.update', used: 51000, size: 200000 });
+    expect(seam.sessions.get('b1')!.meta.branchSeedTokens).toBeUndefined();
     // 退役后种子走尾扫（不再短路）
-    smx.lastUsageSnapshot.delete('b1');
+    seam.lastUsageSnapshot.delete('b1');
     expect(sm.usageSnapshotFor('b1')).toEqual({ used: 900000, size: 200000 });
     // 停掉 onEngineEvent 落盘的 200ms 防抖尾巴（否则会在后续用例里写到别人的 tmp 目录）。
-    if (smx.persistMetasTimer) {
-      clearTimeout(smx.persistMetasTimer);
-      smx.persistMetasTimer = null;
+    if (seam.persistMetasTimer) {
+      clearTimeout(seam.persistMetasTimer);
+      seam.persistMetasTimer = null;
     }
   });
 
@@ -344,11 +315,11 @@ describe('SessionManager 恢复会话用量种子', () => {
     // 报障第二半：fork 的显式字段白名单同样漏了 contextWindow → 同引擎分支也无环。
     // fork 不换引擎不换模型，父值即最佳已知（无需目录解析）。删掉 meta 里那行即红。
     const sm = makeSM();
-    const smx = sm as unknown as SMInternals;
+    const seam = sessionManagerSeam(sm);
     injectSession(sm, 'src', 'codex', { contextWindow: 200000 });
     // 源会话挂假 adapter：fork 的 ensureRuntime 不真去 spawn（adapter 在即直接返回）。
-    smx.sessions.get('src')!.adapter = { dispose: async () => undefined } as unknown;
-    await smx.saveMessages('src', [turnEnd(45000, 1)]);
+    seam.sessions.get('src')!.adapter = makeFakeEngineAdapter();
+    await sm.saveMessages('src', [turnEnd(45000, 1)]);
 
     const branch = await sm.fork('src');
     expect(branch.id).not.toBe('src');

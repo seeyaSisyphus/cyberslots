@@ -9,40 +9,20 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
 import { SessionManager } from './SessionManager';
-
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-interface SmPriv {
-  sessions: Map<string, Live>;
-  flushBatchNow(): void;
-  persistMetasTimer: NodeJS.Timeout | null;
-  persistUsageCacheTimer: NodeJS.Timeout | null;
-  warmupUsageRowCacheTimer: NodeJS.Timeout | null;
-  metaWriteChain: Promise<void>;
-  persistUsageCacheChain: Promise<void>;
-}
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
 
-function privOf(sm: SessionManager): SmPriv {
-  return sm as unknown as SmPriv;
-}
-
 async function quiesce(sm: SessionManager): Promise<void> {
-  const priv = privOf(sm);
-  for (const key of ['persistMetasTimer', 'persistUsageCacheTimer', 'warmupUsageRowCacheTimer'] as const) {
-    if (priv[key]) clearTimeout(priv[key]!);
-    priv[key] = null;
-  }
-  await priv.metaWriteChain.catch(() => undefined);
-  await priv.persistUsageCacheChain.catch(() => undefined);
+  const seam = sessionManagerSeam(sm);
+  seam.clearPersistTimers();
+  await seam.metaWriteChain.catch(() => undefined);
+  await seam.persistUsageCacheChain.catch(() => undefined);
 }
 
 beforeEach(() => {
@@ -57,25 +37,7 @@ afterEach(async () => {
 });
 
 function makeManager(): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [],
-    engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
@@ -95,7 +57,7 @@ function inject(sm: SessionManager): SessionMeta {
     updatedAt: 1,
     pinned: false,
   };
-  privOf(sm).sessions.set(meta.id, { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 });
+  sessionManagerSeam(sm).sessions.set(meta.id, createTestLiveSession(meta, { adapterLastUsedAt: 0 }));
   return meta;
 }
 
@@ -116,7 +78,7 @@ describe('SessionManager.rename 跨端同步', () => {
 
     sm.rename('s1', '第二次改名');
     expect(meta.titleUpdatedAt).toBe(101);
-    privOf(sm).flushBatchNow();
+    sessionManagerSeam(sm).flushBatchNow();
     const patches = events.flatMap((env) => env.event.type === 'session.meta' ? [env.event.patch] : []);
     expect(patches).toEqual([
       { title: '第一次改名', titleUpdatedAt: 100 },

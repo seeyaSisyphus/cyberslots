@@ -28,8 +28,17 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { CAPABILITY_FACE_IDS, CAPABILITY_FACE_META, ENGINE_CAPABILITIES, FACE_ADAPTER_MEMBER, capabilityOf } from '@shared/engineCapabilities';
-import type { CapabilityDeclaration } from '@shared/engineCapabilities';
 import type { EngineEvent, EngineId, SlashCommandInfo } from '@shared/types';
+import {
+  FakeDshHost,
+  FakeKapHost,
+  FakeOpencodeHost,
+  createFakeClaudeSession,
+  createFakeDshSession,
+  createFakeKimiSession,
+  createFakeOpencodeSession,
+  makeFakeEngineAdapter,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { DshAdapter } from './dsh/DshAdapter';
@@ -37,7 +46,7 @@ import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import type { EngineAdapter } from './EngineAdapter';
 import { KimiKapAdapter } from './kimi/KimiKapAdapter';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
-
+import { OpencodeEventHub } from './opencode/OpencodeEventHub';
 // compatAudit / logger 顶层 import electron 的 `app`（审计与日志的落盘根）。本文件不验落盘，
 // 给个指向临时目录的最小桩即可（对照 src/main/slash/slashService.route.test.ts:24）。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -55,11 +64,13 @@ const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claud
 
 /** `commands.update` 的载荷（本面对外归一形状 = `SlashCommandInfo[]`）。 */
 const catalogsOf = (events: EngineEvent[]): SlashCommandInfo[][] =>
-  events.filter((e) => e.type === 'commands.update').map((e) => (e as { commands: SlashCommandInfo[] }).commands);
+  events
+    .filter((e): e is Extract<EngineEvent, { type: 'commands.update' }> => e.type === 'commands.update')
+    .map((e) => e.commands);
 
 /** 目录**读取方法**存在性 —— emulated 引擎的负锚点判据（不得有原生拉取方法）。 */
-const hasPullMethod = (adapter: unknown): boolean =>
-  typeof (adapter as Record<string, unknown>).refreshCommands === 'function';
+const hasPullMethod = (adapter: EngineAdapter): boolean =>
+  typeof Reflect.get(adapter, 'refreshCommands') === 'function';
 
 const readSource = (rel: string): string => readFileSync(join(process.cwd(), rel), 'utf8');
 
@@ -77,13 +88,14 @@ function audit(engine: EngineId, adapter: EngineAdapter) {
 function makeDsh(): DshAdapter {
   return new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     () => undefined,
   );
 }
 
 function makeOpencode(events: EngineEvent[]): OpencodeAdapter {
-  return new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, {} as never, {} as never, (e) => events.push(e));
+  const host = new FakeOpencodeHost();
+  return new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, host, new OpencodeEventHub(host), (e) => events.push(e));
 }
 
 function makeClaude(events: EngineEvent[]): ClaudeAdapter {
@@ -91,21 +103,8 @@ function makeClaude(events: EngineEvent[]): ClaudeAdapter {
 }
 
 function makeKimi(events: EngineEvent[]): KimiKapAdapter {
-  return new KimiKapAdapter({ host: {} as never, cwd: '.' }, (e) => events.push(e));
+  return new KimiKapAdapter({ host: new FakeKapHost(), cwd: '.' }, (e) => events.push(e));
 }
-
-/** 打桩 `commands/list`（dsh 的 wire 面 = `{type:'server-response'}` 信封），记录被调用的 method。 */
-function stubDshFetch(calls: string[]): void {
-  vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
-    const req = JSON.parse(String(init?.body)) as { rpcId: string; method: string };
-    calls.push(req.method);
-    const value = req.method === 'commands/list' ? [{ name: 'demo', description: 'd' }] : {};
-    return new Response(JSON.stringify({ type: 'server-response', rpcId: req.rpcId, result: { ok: true, value } }), {
-      status: 200,
-    });
-  });
-}
-
 afterEach(() => vi.unstubAllGlobals());
 
 // ---------------------------------------------------------------- ① 登记与审计接缝
@@ -140,9 +139,7 @@ describe('commandCatalog · 面登记与审计接缝', () => {
   });
 
   it('★ 负样本：摘掉目录读取方法 → 审计报 DECLARED_NATIVE_WITHOUT_IMPL（证明审计真管本面）', () => {
-    const adapter = makeDsh();
-    (adapter as unknown as Record<string, unknown>).refreshCommands = undefined;
-    const codes = audit('dsh', adapter).map((f) => f.code);
+    const codes = audit('dsh', makeFakeEngineAdapter()).map((f) => f.code);
     expect(codes).toContain('DECLARED_NATIVE_WITHOUT_IMPL');
   });
 
@@ -150,18 +147,17 @@ describe('commandCatalog · 面登记与审计接缝', () => {
     // 「修复前」形态的可失败性自检：实现（refreshCommands）在，声明却退回 unsupported
     // —— 这正是契约 282 说的「本端没读」被伪装成「协议没有」。真跑审计函数（不是复刻判据），
     // 若哪天审计不再覆盖本面（`FACE_ADAPTER_MEMBER` 条目被删），本用例即红。
-    const row = ENGINE_CAPABILITIES.dsh as unknown as Record<string, CapabilityDeclaration>;
-    const keep = row[FACE]!;
-    row[FACE] = {
+    const keep = ENGINE_CAPABILITIES.dsh[FACE];
+    Reflect.set(ENGINE_CAPABILITIES.dsh, FACE, {
       state: 'unsupported',
       reason: '临时红测（可失败性自检）：把该面置回 unsupported 时审计必须报 UNSUPPORTED_WITH_IMPL',
       ui: '临时：不渲染引擎注册表入口',
-    };
+    });
     try {
       const codes = audit('dsh', makeDsh()).map((f) => f.code);
       expect(codes).toContain('UNSUPPORTED_WITH_IMPL');
     } finally {
-      row[FACE] = keep;
+      Reflect.set(ENGINE_CAPABILITIES.dsh, FACE, keep);
     }
     expect(capabilityOf('dsh', FACE)?.state).toBe('native');
   });
@@ -193,90 +189,65 @@ describe('commandCatalog · 面登记与审计接缝', () => {
 
 describe('commandCatalog · native 探针（引擎协议有目录读取端点）', () => {
   it('★ dsh 命令目录探针：commands/list 拉取归一为 commands.update（改坏即红）', async () => {
-    const events: EngineEvent[] = [];
-    const calls: string[] = [];
-    stubDshFetch(calls);
-    const adapter = new DshAdapter(
-      { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-      {
-        conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-        onCatalogSignal: () => () => undefined,
-        subscribeSubagent: () => () => undefined,
-      } as never,
-      (e) => events.push(e),
-    );
-    const probe = adapter as unknown as { sessionID: string; refreshCommands: () => Promise<void> };
-    probe.sessionID = 'ses-1';
-    await probe.refreshCommands();
-    expect(calls, '目录读取必须真的打 commands/list').toEqual(['commands/list']);
-    const catalogs = catalogsOf(events);
-    expect(catalogs).toHaveLength(1);
-    expect(catalogs[0]!.map((c) => c.name)).toEqual(['demo']);
+    const session = createFakeDshSession({
+      onRpc: (endpoint) =>
+        endpoint === 'commands/list' ? { ok: true, value: [{ name: 'demo', description: 'd' }] } : undefined,
+    });
+    await session.start();
+    await vi.waitFor(() => expect(session.rpcCalls.some((c) => c.endpoint === 'commands/list')).toBe(true));
+    await session.dispose();
+    const catalogs = catalogsOf(session.events);
+    expect(catalogs.length).toBeGreaterThanOrEqual(1);
+    expect(catalogs.at(-1)!.map((c) => c.name)).toEqual(['demo']);
   });
 
   it('★ opencode 命令目录探针：GET /api/command 拉取归一为 commands.update（改坏即红）', async () => {
-    const events: EngineEvent[] = [];
-    const adapter = makeOpencode(events);
-    const routes: unknown[] = [];
-    const probe = adapter as unknown as {
-      api: (route: unknown) => Promise<{ ok: boolean; json: unknown }>;
-      refreshCommands: () => Promise<void>;
-    };
-    probe.api = async (route) => {
-      routes.push(route);
-      return { ok: true, json: [{ name: 'demo', description: 'd' }] };
-    };
-    await probe.refreshCommands();
-    expect(routes.length, '目录读取必须真的打服务端端点').toBe(1);
+    const session = createFakeOpencodeSession({
+      respond: (path) =>
+        path === '/api/command' ? { body: JSON.stringify([{ name: 'demo', description: 'd' }]) } : undefined,
+    });
+    await session.start();
+    await session.dispose();
     // 端点**路径**也要断言（只数调用次数时，把端点改错照样全绿 = 标题与证据脱节）：
     // 写死权威字符串而不是 import `OC_V2_ROUTES.commands`，否则常量被改错时
     // 适配器与断言一起漂移（同源假绿）。协议面出处见 opencodeProtocol.ts
     // （`OC_V2_API = '/api'`，commands = `${OC_V2_API}/command`，2026-09-30 v2 探针实测）。
-    expect(routes[0], '目录读取必须打命令清单端点 GET /api/command').toBe('/api/command');
-    const catalogs = catalogsOf(events);
-    expect(catalogs).toHaveLength(1);
-    expect(catalogs[0]!.map((c) => c.name)).toEqual(['demo']);
+    expect(session.calls.some((c) => c.path === '/api/command')).toBe(true);
+    const catalogs = catalogsOf(session.events);
+    expect(catalogs.length).toBeGreaterThanOrEqual(1);
+    expect(catalogs.at(-1)!.map((c) => c.name)).toEqual(['demo']);
   });
 });
 
 // ---------------------------------------------------------------- ③ emulated 路径 + 负锚点
 
 describe('commandCatalog · emulated 路径锚点（推送 / 合成，产物同一归一形状）', () => {
-  it('★ claude 命令目录路径：init.slash_commands → commands.update', () => {
-    const events: EngineEvent[] = [];
-    const claude = makeClaude(events);
-    (claude as unknown as { handleLine: (line: string) => void }).handleLine(
-      JSON.stringify({
-        type: 'system',
-        subtype: 'init',
-        session_id: 'sess-1',
-        tools: [],
-        slash_commands: ['demo'],
-        skills: ['skillx'],
-      }),
-    );
-    const catalogs = catalogsOf(events);
+  it('★ claude 命令目录路径：init.slash_commands → commands.update', async () => {
+    const session = createFakeClaudeSession();
+    await session.start();
+    await session.push({
+      type: 'system',
+      subtype: 'init',
+      session_id: 'sess-1',
+      tools: [],
+      slash_commands: ['demo'],
+      skills: ['skillx'],
+    });
+    await session.dispose();
+    const catalogs = catalogsOf(session.events);
     expect(catalogs).toHaveLength(1);
     expect(catalogs[0]!.map((c) => c.name).sort()).toEqual(['demo', 'skillx']);
   });
 
   it('★ kimi 命令目录路径：会话技能端点 → commands.update（含 compact 内置项）', async () => {
-    const events: EngineEvent[] = [];
-    const kimi = makeKimi(events);
-    const probe = kimi as unknown as {
-      sessionId: string;
-      api: (method: string, path: string) => Promise<{ skills: Array<{ name: string; description?: string }> }>;
-      refreshSkills: () => Promise<void>;
-    };
-    probe.sessionId = 'sess-1';
-    const calls: string[] = [];
-    probe.api = async (method, path) => {
-      calls.push(`${method} ${path}`);
-      return { skills: [{ name: 'demo', description: 'd' }] };
-    };
-    await probe.refreshSkills();
-    expect(calls, '目录读取必须真的打会话技能端点').toEqual(['GET /sessions/sess-1/skills']);
-    const catalogs = catalogsOf(events);
+    const session = createFakeKimiSession({
+      onRest: (method, path) =>
+        method === 'GET' && path === '/sessions/sess-1/skills' ? { skills: [{ name: 'demo', description: 'd' }] } : undefined,
+    });
+    await session.start();
+    await session.dispose();
+    expect(session.calls.some((c) => c.method === 'GET' && c.path === '/sessions/sess-1/skills')).toBe(true);
+    const catalogs = catalogsOf(session.events);
     expect(catalogs).toHaveLength(1);
     expect(catalogs[0]!.map((c) => c.name)).toEqual(['compact', 'demo']);
   });

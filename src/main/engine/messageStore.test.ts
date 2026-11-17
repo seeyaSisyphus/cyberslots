@@ -53,11 +53,39 @@ const snapFile = (dir: string, id: string) => join(dir, `${id}.json`);
 const jrnlFile = (dir: string, id: string) => join(dir, `${id}.journal.jsonl`);
 const undoBak = (dir: string, id: string) => join(dir, `${id}.undo-bak.json`);
 
-/** 等写链沉淀（append/snapshot 都在异步链尾）。 */
 async function settle(store: MessageStore): Promise<void> {
   await store.flushAll();
 }
 
+type WriteSnapshotFn = (id: string, messages: UnifiedMessage[]) => Promise<void>;
+type AppendPendingFn = (id: string, st: unknown, from?: number) => Promise<void>;
+type FlushJournalFn = (id: string, st: unknown) => void;
+
+function hookWriteSnapshot(
+  store: MessageStore,
+  wrap: (real: WriteSnapshotFn) => WriteSnapshotFn,
+): void {
+  const orig = (Reflect.get(store, 'writeSnapshot') as WriteSnapshotFn).bind(store);
+  Reflect.set(store, 'writeSnapshot', wrap(orig));
+}
+
+function hookAppendPending(
+  store: MessageStore,
+  wrap: (real: AppendPendingFn) => AppendPendingFn,
+): void {
+  const orig = (Reflect.get(store, 'appendPendingInline') as AppendPendingFn).bind(store);
+  Reflect.set(store, 'appendPendingInline', wrap(orig));
+}
+
+function hookFlushJournal(
+  store: MessageStore,
+  wrap: (real: FlushJournalFn) => FlushJournalFn,
+): void {
+  const orig = (Reflect.get(store, 'flushJournalNow') as FlushJournalFn).bind(store);
+  Reflect.set(store, 'flushJournalNow', wrap(orig));
+}
+
+const textOfMessage = (m: UnifiedMessage): string => (m.kind === 'text' ? m.text : '');
 describe('messageStore', () => {
   it('fold 产出 ops 并落 journal；新实例重放后消息逐字一致', async () => {
     const { store, dir } = mkStore();
@@ -137,17 +165,15 @@ describe('messageStore', () => {
 
   it('readStartupFactsAsync：在飞淘汰未落快照前不返回', async () => {
     const { store } = mkStore();
-    const internal = store as unknown as { writeSnapshot(id: string, messages: UnifiedMessage[]): Promise<void> };
-    const writeSnapshot = internal.writeSnapshot.bind(store);
     let release!: () => void;
     let entered!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const writeEntered = new Promise<void>((resolve) => { entered = resolve; });
-    internal.writeSnapshot = async (id, messages) => {
+    hookWriteSnapshot(store, (real) => async (id, messages) => {
       entered();
       await gate;
-      return writeSnapshot(id, messages);
-    };
+      return real(id, messages);
+    });
     store.append('s1', textMsg('m1', '淘汰前内容'));
     const evicting = store.evict('s1');
     await writeEntered;
@@ -514,16 +540,10 @@ describe('messageStore', () => {
     // 一遍快照的 epoch 恰好匹配 → 照常清账），只有计数能区分两种实现。
     const { store, dir } = mkStore();
     let writeCalls = 0;
-    const realWrite = (store as unknown as {
-      writeSnapshot: (id: string, msgs: UnifiedMessage[]) => Promise<void>;
-    }).writeSnapshot.bind(store);
-    (store as unknown as { writeSnapshot: unknown }).writeSnapshot = async (
-      id: string,
-      msgs: UnifiedMessage[],
-    ): Promise<void> => {
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
       writeCalls++;
-      return realWrite(id, msgs);
-    };
+      return real(id, msgs);
+    });
     // ① 同步突发：1500 条 × 1KB ≈ 1.5MB 累积，途中越过 1MB 阈值（触发首个快照），
     //    且突发继续推进 rev → 该快照执行时 epoch 必不匹配。
     const kilo = 'y'.repeat(1024);
@@ -563,31 +583,18 @@ describe('messageStore', () => {
       msgs.map((m) => (m.kind === 'text' ? m.text : '')).join('');
     // 注入点：pass 开头那次 appendPendingInline 的**真 I/O 完成之后**（此时
     // pendingOps 已被清空、epoch 尚未读）—— 这才是 B1 的真实窗口。
-    const realAppend = (store as unknown as {
-      appendPendingInline: (id: string, st: unknown, from?: number) => Promise<void>;
-    }).appendPendingInline.bind(store);
-    const realWrite = (store as unknown as {
-      writeSnapshot: (id: string, msgs: UnifiedMessage[]) => Promise<void>;
-    }).writeSnapshot.bind(store);
     let afterFlush: (() => void) | undefined;
     let inWrite: (() => void) | undefined;
-    (store as unknown as { appendPendingInline: unknown }).appendPendingInline = async (
-      id: string,
-      st: unknown,
-      from?: number,
-    ): Promise<void> => {
-      await realAppend(id, st, from);
+    hookAppendPending(store, (real) => async (id, st, from) => {
+      await real(id, st, from);
       afterFlush?.();
       afterFlush = undefined;
-    };
-    (store as unknown as { writeSnapshot: unknown }).writeSnapshot = async (
-      id: string,
-      msgs: UnifiedMessage[],
-    ): Promise<void> => {
+    });
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
       inWrite?.();
       inWrite = undefined;
-      return realWrite(id, msgs);
-    };
+      return real(id, msgs);
+    });
     // ① 先让 pendingOps 非空（pass 开头才会真做一次 I/O）；
     // ② 冲刷完成后注入 CCC（进 pendingOps、不进 journal、但会进快照）；
     // ③ writeSnapshot 期间注入 DDD（使 rev 变化 → 走 rev!==epoch 分支）。
@@ -618,16 +625,10 @@ describe('messageStore', () => {
     //     排队执行的异步任务，同步断言两边都是 0（本用例初版就栽在这里）。
     const { store, dir } = mkStore();
     let writeCalls = 0;
-    const realWrite = (store as unknown as {
-      writeSnapshot: (id: string, msgs: UnifiedMessage[]) => Promise<void>;
-    }).writeSnapshot.bind(store);
-    (store as unknown as { writeSnapshot: unknown }).writeSnapshot = async (
-      id: string,
-      msgs: UnifiedMessage[],
-    ): Promise<void> => {
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
       writeCalls++;
-      return realWrite(id, msgs);
-    };
+      return real(id, msgs);
+    });
     // ① 造 MAX+8 个**脏**会话（append 后不 settle → pendingOps 未落盘、dirty=true）
     const MAX = 16;
     for (let i = 0; i < MAX + 8; i++) {
@@ -659,20 +660,14 @@ describe('messageStore', () => {
     const gate = new Promise<void>((r) => {
       release = r;
     });
-    const realWrite = (store as unknown as {
-      writeSnapshot: (id: string, msgs: UnifiedMessage[]) => Promise<void>;
-    }).writeSnapshot.bind(store);
     let gated = false;
-    (store as unknown as { writeSnapshot: unknown }).writeSnapshot = async (
-      id: string,
-      msgs: UnifiedMessage[],
-    ): Promise<void> => {
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
       if (!gated) {
         gated = true;
         await gate; // 卡住第一遍快照，制造「在飞」状态
       }
-      return realWrite(id, msgs);
-    };
+      return real(id, msgs);
+    });
     store.append('s1', textMsg('m1', 'a'));
     const first = store.snapshot('s1'); // 进入写窗口后被卡住
     await new Promise((r) => setTimeout(r, 10));
@@ -702,34 +697,22 @@ describe('messageStore', () => {
     const gate = new Promise<void>((r) => {
       release = r;
     });
-    const realWrite = (store as unknown as {
-      writeSnapshot: (id: string, msgs: UnifiedMessage[]) => Promise<void>;
-    }).writeSnapshot.bind(store);
     let gated = false;
     let failNext = false;
-    (store as unknown as { writeSnapshot: unknown }).writeSnapshot = async (
-      id: string,
-      msgs: UnifiedMessage[],
-    ): Promise<void> => {
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
       if (!gated) {
         gated = true;
         await gate;
       }
       if (failNext) throw new Error('simulated write failure');
-      return realWrite(id, msgs);
-    };
+      return real(id, msgs);
+    });
     // 数 flushJournalNow 的调用（补臂的唯一可观测痕迹）
     let flushCalls = 0;
-    const realFlush = (store as unknown as {
-      flushJournalNow: (id: string, st: unknown) => void;
-    }).flushJournalNow.bind(store);
-    (store as unknown as { flushJournalNow: unknown }).flushJournalNow = (
-      id: string,
-      st: unknown,
-    ): void => {
+    hookFlushJournal(store, (real) => (id, st) => {
       flushCalls++;
-      return realFlush(id, st);
-    };
+      return real(id, st);
+    });
     // 先让一个快照进入慢写窗口
     store.append('s1', textMsg('m1', 'a'));
     const snap = store.snapshot('s1');
@@ -775,14 +758,13 @@ describe('messageStore', () => {
     const { store, dir } = mkStore();
     // 注入点：pass 开头那次 appendPendingInline 返回之后、epoch 捕获之前
     let injected = false;
-    const realAppend = (store as unknown as { appendPendingInline: (id: string, st: unknown, from?: number) => Promise<void> }).appendPendingInline.bind(store);
-    (store as unknown as { appendPendingInline: unknown }).appendPendingInline = async (id: string, st: unknown, from?: number) => {
-      await realAppend(id, st, from);
+    hookAppendPending(store, (real) => async (id, st, from) => {
+      await real(id, st, from);
       if (!injected) {
         injected = true;
         store.fold('s1', { type: 'text.delta', turnId: 1, text: 'CCC' });  // appendText（非幂等）
       }
-    };
+    });
     store.fold('s1', { type: 'text.delta', turnId: 1, text: 'AAA' });
     await store.snapshot('s1');
     await store.whenIdle('s1');
@@ -801,16 +783,15 @@ describe('messageStore', () => {
     const store = new MessageStore(() => dir);
     try {
       let inj = false;
-      const real = (store as any).appendPendingInline.bind(store);
-      (store as any).appendPendingInline = async (id: string, st: any, from?: number) => {
+      hookAppendPending(store, (real) => async (id, st, from) => {
         await real(id, st, from);
         if (!inj) { inj = true; store.fold('s1', { type: 'text.delta', turnId: 1, text: 'CCC' }); }
-      };
+      });
       store.fold('s1', { type: 'text.delta', turnId: 1, text: 'AAA' });
       await store.snapshot('s1');
       await new Promise((r) => setTimeout(r, 400));
       await store.flushAll();
-      const t = new MessageStore(() => dir).get('s1').map((m: any) => m.text).join('');
+      const t = new MessageStore(() => dir).get('s1').map(textOfMessage).join('');
       expect(t).toBe('AAACCC');
     } finally { await store.flushAll().catch(() => undefined); rmSync(dir, { recursive: true, force: true }); }
   }, 30000);  // 审核阻断项 B1 的回归锚点（2026-09-30）。淘汰在飞期间 `state()` 复活原对象，
@@ -822,12 +803,11 @@ describe('messageStore', () => {
     try {
       let rel: (() => void) | undefined;
       const gate = new Promise<void>((r) => { rel = r; });
-      const real = (store as any).writeSnapshot.bind(store);
       let g = false;
-      (store as any).writeSnapshot = async (id: string, m: any[]) => {
+      hookWriteSnapshot(store, (real) => async (id, m) => {
         if (!g) { g = true; await gate; }
         return real(id, m);
-      };
+      });
       store.append('s1', textMsg('m1', 'AAA'));
       store.append('s1', textMsg('m2', 'BBB'));
       const ev = store.evict('s1');
@@ -835,7 +815,7 @@ describe('messageStore', () => {
       store.get('s1');
       rel?.();
       await ev;
-      const a = store.get('s1').map((m: any) => m.text);
+      const a = store.get('s1').map(textOfMessage);
       expect(a).toEqual(['AAA', 'BBB']);
     } finally { await store.flushAll().catch(() => undefined); rmSync(dir, { recursive: true, force: true }); }
   }, 30000);  // 审核阻断项 B3 的回归锚点（2026-09-30）。干净会话上已有排队未执行的快照 pass
@@ -852,7 +832,7 @@ describe('messageStore', () => {
       void store.evict('s1');
       await new Promise((r) => setTimeout(r, 250));
       await store.whenIdle('s1').catch(() => undefined);
-      const d = JSON.parse(readFileSync(join(dir, 's1.json'), 'utf8')).map((m: any) => m.text);
+      const d = (JSON.parse(readFileSync(join(dir, 's1.json'), 'utf8')) as UnifiedMessage[]).map(textOfMessage);
       expect(d).toEqual(['AAA']);
     } finally { await store.flushAll().catch(() => undefined); rmSync(dir, { recursive: true, force: true }); }
   }, 30000);

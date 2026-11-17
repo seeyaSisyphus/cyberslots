@@ -20,6 +20,13 @@ import type { EngineEvent, SessionMeta, ShadowRefusal } from '@shared/types';
 
 import { SessionManager } from './SessionManager';
 import { ShadowGit } from './shadowGit';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -39,79 +46,28 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    {
-      get: () =>
-        ({
-          cnyRate: 7.2,
-          workspaces: [],
-          engineDefaults: {},
-          browserUse: { enabled: false },
-          mcpManager: false,
-          mcpServers: [],
-          errorRetry: { enabled: false },
-          notifications: { taskComplete: false, error: false },
-        }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, cwd: string): SessionMeta {
-  return {
-    id,
-    engine: 'claude',
-    title: id,
-    cwd,
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
-}
-
-interface SmInternals {
-  sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
-  forward: (sessionId: string, event: EngineEvent) => void;
-  changes: {
-    onShadowRefused?: (root: string, refusal: ShadowRefusal) => void;
-    onShadowRecovered?: (root: string) => void;
-    sweepShadow: (liveRoots: ReadonlySet<string>, opts: { removeOrphans: boolean }) => Promise<ShadowCleanResult>;
-    gcShadow: (root: string, keepSessionIds: string[]) => Promise<{ beforeBytes: number; afterBytes: number } | null>;
-  };
-}
-
-function internals(sm: SessionManager): SmInternals {
-  return sm as unknown as SmInternals;
+  return makeTestSessionMeta(id, 'claude', { cwd, modelId: 'deepseek-chat' });
 }
 
 function injectSession(sm: SessionManager, id: string, cwd: string): void {
-  internals(sm).sessions.set(id, {
-    meta: metaOf(id, cwd),
-    adapter: { dispose: async () => undefined },
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  sessionManagerSeam(sm).sessions.set(
+    id,
+    createTestLiveSession(metaOf(id, cwd), { adapter: makeFakeEngineAdapter() }),
+  );
 }
 
 /** 捕获 forward 的下发事件（guard 的 host.forward 是晚绑定，替换即生效）。 */
 function captureForward(sm: SessionManager): Array<{ sessionId: string; event: EngineEvent }> {
   const forwarded: Array<{ sessionId: string; event: EngineEvent }> = [];
-  internals(sm).forward = (sessionId, event) => {
+  Reflect.set(sm, 'forward', (sessionId: string, event: EngineEvent) => {
     forwarded.push({ sessionId, event });
-  };
+  });
   return forwarded;
 }
 
@@ -122,7 +78,7 @@ describe('SessionManager ShadowGitGuard 接线', () => {
     injectSession(sm, 's2', '/root-x');
     injectSession(sm, 's3', '/other');
     const forwarded = captureForward(sm);
-    const changes = internals(sm).changes;
+    const changes = sessionManagerSeam(sm).changes;
 
     const refusal: ShadowRefusal = { reason: 'too-large', files: 100, bytes: 200 };
     changes.onShadowRefused!('/root-x', refusal);
@@ -157,11 +113,11 @@ describe('SessionManager ShadowGitGuard 接线', () => {
     injectSession(sm, 's1', '/root-x');
     injectSession(sm, 's2', '/other');
     injectSession(sm, 'empty', '');
-    const changes = internals(sm).changes;
+    const changes = sessionManagerSeam(sm).changes;
 
     const sweep = vi.fn(async (_roots: ReadonlySet<string>) => EMPTY_CLEAN);
     const gc = vi.fn(async () => ({ beforeBytes: 1, afterBytes: 1 }));
-    changes.sweepShadow = sweep;
+    Reflect.set(changes, 'sweepShadow', sweep);
     changes.gcShadow = gc;
 
     const res = await sm.shadowMaintenance('clean');
@@ -178,13 +134,13 @@ describe('SessionManager ShadowGitGuard 接线', () => {
     injectSession(sm, 's1', '/root-x');
     injectSession(sm, 's2', '/other');
     injectSession(sm, 'empty', '');
-    const changes = internals(sm).changes;
+    const changes = sessionManagerSeam(sm).changes;
 
     const sweep = vi.fn(async (_roots: ReadonlySet<string>) => EMPTY_CLEAN);
     const gc = vi.fn(async (root: string, _ids: string[]) =>
       root === '/other' ? null : { beforeBytes: 100, afterBytes: 40 },
     );
-    changes.sweepShadow = sweep;
+    Reflect.set(changes, 'sweepShadow', sweep);
     changes.gcShadow = gc;
 
     const res = await sm.shadowMaintenance('gc');
@@ -199,10 +155,10 @@ describe('SessionManager ShadowGitGuard 接线', () => {
   it('sessions.json 损坏时 readiness=false，显式清理也不触达 sweep/gc', async () => {
     writeFileSync(join(state.dir, 'sessions.json'), '{not json');
     const sm = makeSM();
-    const changes = internals(sm).changes;
+    const changes = sessionManagerSeam(sm).changes;
     const sweep = vi.fn(async (_roots: ReadonlySet<string>) => EMPTY_CLEAN);
     const gc = vi.fn(async () => ({ beforeBytes: 1, afterBytes: 1 }));
-    changes.sweepShadow = sweep;
+    Reflect.set(changes, 'sweepShadow', sweep);
     changes.gcShadow = gc;
 
     const res = await sm.shadowMaintenance('clean');
@@ -236,7 +192,7 @@ describe('SessionManager ShadowGitGuard 接线', () => {
   it('shadowMaintenance 单飞：并发两次同一 promise，settle 后可重入', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', '/root-x');
-    const changes = internals(sm).changes;
+    const changes = sessionManagerSeam(sm).changes;
 
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -246,8 +202,7 @@ describe('SessionManager ShadowGitGuard 接线', () => {
       await gate;
       return EMPTY_CLEAN;
     });
-    changes.sweepShadow = sweep;
-
+    Reflect.set(changes, 'sweepShadow', sweep);
     const p1 = sm.shadowMaintenance('clean');
     const p2 = sm.shadowMaintenance('clean');
     expect(p2).toBe(p1);

@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { DshAdapter } from './DshAdapter';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 interface RpcCall {
   method: string;
   sessionId?: string;
@@ -99,19 +99,13 @@ function makeAdapter(opts?: { agentPreset?: string }): {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: 'D:\\src', modelId: 'deepseek-chat', ...opts },
-    {
-      conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-      onCatalogSignal: () => () => {},
-      subscribeSubagent: () => () => undefined,
-    } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
-  const create = (id: string, preset: boolean) =>
-    (adapter as unknown as { createFreshSession: (id: string, preset: boolean) => Promise<string> }).createFreshSession(id, preset);
-  const exists = (id: string) =>
-    (adapter as unknown as { sessionExists: (id: string) => Promise<boolean> }).sessionExists(id);
-  const replace = (preset: boolean) =>
-    (adapter as unknown as { createReplacementSession: (preset: boolean) => Promise<string> }).createReplacementSession(preset);
+  const seam = dshAdapterSeam(adapter);
+  const create = (id: string, preset: boolean) => seam.createFreshSession(id, preset);
+  const exists = (id: string) => seam.sessionExists(id);
+  const replace = (preset: boolean) => seam.createReplacementSession(preset);
   return { adapter, events, create, exists, replace };
 }
 

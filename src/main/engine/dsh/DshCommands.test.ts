@@ -120,27 +120,12 @@ describe('normalizeEventsItem · commands/change 不再静默（U1 只放开这�
 
 /** 假 host：跳过 DshServerHost 构造（它会预热版本探测、起子进程），只装事件分派需要的账。 */
 function fakeHost(): DshServerHost {
-  const host = Object.create(DshServerHost.prototype) as DshServerHost;
-  const internals = host as unknown as {
-    catalogSignalListeners: Set<(event: string) => void>;
-    commandSignalListeners: Set<() => void>;
-    pluginSignalListeners: Set<(reason: string) => void>;
-    followListeners: Map<string, unknown>;
-    followStreams: Map<string, unknown>;
-    waterfallSessions: Map<string, unknown>;
-  };
-  internals.catalogSignalListeners = new Set();
-  internals.commandSignalListeners = new Set();
-  internals.pluginSignalListeners = new Set();
-  internals.followListeners = new Map();
-  // closeWs（最后一个订阅者退订时走）要清这两本账 —— 假 this 也得给上。
-  internals.followStreams = new Map();
-  internals.waterfallSessions = new Map();
-  return host;
+  return new DshServerHost({}, undefined, { warmProbe: false });
 }
 
 function dispatch(host: DshServerHost, frame: unknown): void {
-  (host as unknown as { handleEventsItem(value: unknown): void }).handleEventsItem(frame);
+  const handleEventsItem = Reflect.get(host, 'handleEventsItem') as (value: unknown) => void;
+  Reflect.apply(handleEventsItem, host, [frame]);
 }
 
 describe('DshServerHost · commands/change 广播（host 侧接线）', () => {

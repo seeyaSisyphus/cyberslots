@@ -9,8 +9,10 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-const fsMocks = vi.hoisted(() => ({ statSync: vi.fn(), readFileSync: vi.fn() }));
-
+const fsMocks = vi.hoisted(() => ({
+  statSync: vi.fn<() => { size: number }>(),
+  readFileSync: vi.fn<() => Buffer>(),
+}));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return { ...actual, statSync: fsMocks.statSync, readFileSync: fsMocks.readFileSync };
@@ -22,10 +24,9 @@ describe('dshImageRefToDataUrl · stat→read 之间的 TOCTOU 复判', () => {
   it('★ stat 报小、read 返回超限字节 → 判 too-large（只信真实读到的字节数）', () => {
     const sha = 'a'.repeat(64);
     // stat 说 16 字节（顺利过闸门）……
-    fsMocks.statSync.mockImplementation((() => ({ size: 16 })) as never);
+    fsMocks.statSync.mockImplementation(() => ({ size: 16 }));
     // ……read 实际返回超限实体（读取期被替换 / 增长的形态）。
-    fsMocks.readFileSync.mockImplementation((() => Buffer.alloc(DSH_CARD_IMAGE_MAX_BYTES + 1)) as never);
-
+    fsMocks.readFileSync.mockImplementation(() => Buffer.alloc(DSH_CARD_IMAGE_MAX_BYTES + 1));
     const out = dshImageRefToDataUrl('/tmp/home-irrelevant', { attachmentId: `sha256:${sha}`, mediaType: 'image/png' });
     expect(out).toEqual({ ok: false, reason: 'too-large' });
   });

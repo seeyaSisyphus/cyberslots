@@ -998,3 +998,10 @@ describe('dsh compaction 事件归一化', () => {
     }
   });
 });
+
+describe('dsh 0.2.2-rc.3 新增事件静默白名单', () => {
+  it('team/mode 会话事件与 web/providers-changed 广播静默（不记 compatAudit unknown）', () => {
+    expect(normalizeFollowItem('ses1', { type: 'event', event: { type: 'team/mode', seq: 1, time: 2, data: { enabled: true } } })).toBeNull();
+    expect(normalizeEventsItem({ type: 'emit', event: 'web/providers-changed', args: [] })).toBeNull();
+  });
+});

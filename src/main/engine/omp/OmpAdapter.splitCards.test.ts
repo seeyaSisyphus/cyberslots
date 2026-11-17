@@ -7,32 +7,34 @@
  * 两个成员聚合进一张卡（标题/进度/结果 last-writer-wins），本套件钉住拆卡后的
  * 「每卡独立任务书 / 进度 / 结果 / 模型 / 取消 id」。
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import {
+  createFakeOmpSession,
+  type FakeOmpSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
-import { OmpAdapter, parseOmpDurationMs } from './OmpAdapter';
+import { parseOmpDurationMs } from './OmpAdapter';
 
 type Json = Record<string, unknown>;
 
-interface ViewLike {
-  id: string;
-  startedAt?: number;
-  terminated: boolean;
-  resultText?: string;
-  resultLen: number;
-}
+const sessions: FakeOmpSession[] = [];
 
-interface Internals {
-  handleFrame(frame: Json): void;
-  subagents: Map<string, ViewLike>;
-  applySubagentJobResult(view: ViewLike, job: Json, receivedAt: number): void;
-}
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const s of sessions.splice(0)) await s.dispose();
+});
 
-function makeAdapter(): { adapter: OmpAdapter; as: Internals; events: EngineEvent[] } {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
-  return { adapter, as: adapter as unknown as Internals, events };
+async function makeAdapter() {
+  const session = createFakeOmpSession();
+  sessions.push(session);
+  await session.start();
+  return {
+    adapter: session.adapter,
+    as: { handleFrame: (frame: Json) => session.emitFrame(frame) },
+    events: session.events,
+  };
 }
 
 const upserts = (events: EngineEvent[]) =>
@@ -133,8 +135,8 @@ function waitWithJob(job: Json): Json {
 }
 
 describe('omp 批量 task 拆卡（N>1）', () => {
-  it('start 即发每成员 receipt 卡，父派发卡抑制；ack 升级为运行态', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('start 即发每成员 receipt 卡，父派发卡抑制；ack 升级为运行态', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     // 父 task 卡不存在（用户裁定：正文只显示子代理卡）。
     expect(cardsFor(events, SPLIT)).toHaveLength(0);
@@ -162,8 +164,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('成员进度与结果互不串台', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('成员进度与结果互不串台', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     as.handleFrame(progressFrame('A', 0, 'A-working'));
@@ -182,8 +184,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('wait 的 details.jobs[] 回填 preview 结果与 resolvedModel（只回填、不串卡）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('wait 的 details.jobs[] 回填 preview 结果与 resolvedModel（只回填、不串卡）', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     as.handleFrame(
@@ -206,27 +208,23 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('同名再派发：短旧 run + 延迟 wait 的旧 completed job 被拒；当前 run 同长结果正常落卡', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('同名再派发：短旧 run + 延迟 wait 的旧 completed job 被拒；当前 run 同长结果正常落卡', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const { as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
-    // 旧 A 跑 2s 后 completed（把 startedAt 拨回 2s，模拟真实已完成的旧 run）。
-    const oldView = as.subagents.get(CARD_A)!;
-    oldView.startedAt = Date.now() - 2_000;
+    // 旧 A 跑 2s 后 completed（真实推进假时钟，不手改私有 startedAt）。
+    vi.advanceTimersByTime(2_000);
     as.handleFrame(progressFrame('A', 0, 'old-A', { durationMs: 2_000 }));
     as.handleFrame(lifecycleFrame('A', 0, 'completed'));
 
-    // 同名第二次派发（新父调用、新卡号）。
+    // 同名第二次派发（新父调用、新卡号）：延迟 10s 才到 wait → 旧 completed job 必须被拒。
     as.handleFrame(startSplit('call_split2'));
     as.handleFrame(ackSplit('call_split2'));
-    const newView = as.subagents.get('subagent-card:call_split2:0')!;
-    const startedAt = newView.startedAt ?? Date.now();
-
-    // 延迟 10s 才到 wait：`receivedAt - duration` 会晚于新 run 起点（旧 fallback 会漏），
-    // 只有 recentRuns（旧 run 完成时刻 + 当前 elapsed 明显不符）能拒绝。
-    as.applySubagentJobResult(
-      newView,
-      {
+    vi.advanceTimersByTime(10_000);
+    as.handleFrame(
+      waitWithJob({
         id: 'A',
         type: 'task',
         status: 'completed',
@@ -235,16 +233,24 @@ describe('omp 批量 task 拆卡（N>1）', () => {
         resultText:
           '<task-result id="A" agent="scout" status="completed" duration="2s">' +
           '<output>OLD_RESULT</output></task-result>',
-      },
-      startedAt + 10_000,
+      }),
     );
     expect(lastCard(events, 'subagent-card:call_split2:0')!.content?.text).toBeUndefined();
     expect(lastCard(events, 'subagent-card:call_split2:0')!.content?.subagent?.model).toBeUndefined();
 
-    // 当前 run 自己的同长结果（elapsed≈duration）必须落卡，不得被同名守卫误杀。
-    as.applySubagentJobResult(
-      newView,
-      {
+    // 当前 run 在合理耗时期收到同长结果（elapsed≈duration=2s）→ 必须落卡，不得被同名守卫误杀。
+    const { as: as2, events: events2 } = await makeAdapter();
+    vi.setSystemTime(2_000_000);
+    as2.handleFrame(startSplit());
+    as2.handleFrame(ackSplit());
+    vi.advanceTimersByTime(2_000);
+    as2.handleFrame(progressFrame('A', 0, 'old-A', { durationMs: 2_000 }));
+    as2.handleFrame(lifecycleFrame('A', 0, 'completed'));
+    as2.handleFrame(startSplit('call_split2'));
+    as2.handleFrame(ackSplit('call_split2'));
+    vi.advanceTimersByTime(2_100);
+    as2.handleFrame(
+      waitWithJob({
         id: 'A',
         type: 'task',
         status: 'completed',
@@ -253,17 +259,15 @@ describe('omp 批量 task 拆卡（N>1）', () => {
         resultText:
           '<task-result id="A" agent="scout" status="completed" duration="2s">' +
           '<output>NEW_RESULT</output></task-result>',
-      },
-      startedAt + 2_100,
+      }),
     );
-    const newA = lastCard(events, 'subagent-card:call_split2:0')!;
+    const newA = lastCard(events2, 'subagent-card:call_split2:0')!;
     expect(newA.content?.text).toBe('NEW_RESULT');
     expect(newA.content?.subagent?.model).toBe('new/model');
-    void adapter.dispose();
   });
 
-  it('空正文终态信封仍收卡（不挂 in_progress）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('空正文终态信封仍收卡（不挂 in_progress）', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     as.handleFrame(asyncResult('A', '', 'cancelled'));
@@ -276,8 +280,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('同槽位重试（started→completed→started）：卡回 in_progress、runEpoch++、新进度不被旧终态锁死', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('同槽位重试（started→completed→started）：卡回 in_progress、runEpoch++、新进度不被旧终态锁死', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     as.handleFrame(progressFrame('A', 0, 'first-run'));
@@ -298,8 +302,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('★ 同槽位重试同 line/stats：_emitSig 必须重置，新 run 首帧不被旧签名吞掉', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('★ 同槽位重试同 line/stats：_emitSig 必须重置，新 run 首帧不被旧签名吞掉', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     as.handleFrame(progressFrame('A', 0, 'same-line'));
@@ -313,8 +317,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('结果回填后同槽位重试：清旧结果/resultSettled，新 run 可重新落结果', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('结果回填后同槽位重试：清旧结果/resultSettled，新 run 可重新落结果', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     as.handleFrame(asyncResult('A', 'FIRST_RESULT'));
@@ -334,8 +338,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('重建后 session_settled：in_progress 卡收 canceled，不留永久转圈', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('重建后 session_settled：in_progress 卡收 canceled，不留永久转圈', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     as.handleFrame(lifecycleFrame('A', 0, 'completed'));
@@ -346,8 +350,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('前台拆卡（detached:false）在 session_settled 也收 canceled（不留 in_progress）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('前台拆卡（detached:false）在 session_settled 也收 canceled（不留 in_progress）', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     // 前台批次：ack 不带 details.async。
     as.handleFrame({
@@ -372,12 +376,13 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('backfill 旧 run 的空终态信封不得收口新卡（stale 守卫先于空体分支）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('backfill 旧 run 的空终态信封不得收口新卡（stale 守卫先于空体分支）', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const { as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
-    const oldView = as.subagents.get(CARD_A)!;
-    oldView.startedAt = Date.now() - 2_000;
+    vi.advanceTimersByTime(2_000);
     as.handleFrame(progressFrame('A', 0, 'old-A', { durationMs: 2_000 }));
     as.handleFrame(lifecycleFrame('A', 0, 'completed'));
 
@@ -400,15 +405,15 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     const newA = lastCard(events, 'subagent-card:call_split2:0')!;
     expect(newA.status).toBe('in_progress');
     expect(newA.content?.text).toBeUndefined();
-    void adapter.dispose();
   });
 
-  it('拆卡无 timestamp + 短旧 run：迟到结果仍被拒（Date.now 反推起点）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('拆卡无 timestamp + 短旧 run：迟到结果仍被拒（Date.now 反推起点）', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const { as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
-    const oldView = as.subagents.get(CARD_A)!;
-    oldView.startedAt = Date.now() - 2_000;
+    vi.advanceTimersByTime(2_000);
     as.handleFrame(progressFrame('A', 0, 'old-A', { durationMs: 2_000 }));
     as.handleFrame(lifecycleFrame('A', 0, 'completed'));
 
@@ -428,11 +433,10 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     const newA = lastCard(events, 'subagent-card:call_split2:0')!;
     expect(newA.content?.text).toBeUndefined();
     expect(newA.status).toBe('in_progress');
-    void adapter.dispose();
   });
 
-  it('ack 失败且无 progress：receipt 卡收 failed，不留 in_progress', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('ack 失败且无 progress：receipt 卡收 failed，不留 in_progress', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame({
       type: 'tool_execution_end',
@@ -448,8 +452,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('N=1 仍走父卡路径（不拆卡）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('N=1 仍走父卡路径（不拆卡）', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_single',
@@ -463,8 +467,8 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
-  it('无 parent 的 subagent_event 仍落对应拆卡视图（不新建第二张卡）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('无 parent 的 subagent_event 仍落对应拆卡视图（不新建第二张卡）', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(startSplit());
     as.handleFrame(ackSplit());
     const before = new Set(upserts(events).map((e) => e.toolCallId));

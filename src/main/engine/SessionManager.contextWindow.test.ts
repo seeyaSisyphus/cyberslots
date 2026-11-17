@@ -21,10 +21,19 @@ vi.mock('./modelContextWindow', () => ({
   resolveModelContextWindow: async () => state.resolved,
 }));
 
-import type { EngineAdapter } from './EngineAdapter';
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 import type { MessageStartupFacts } from './messageStore';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  installMethodSpy,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 function writeMessages(id: string, messages: unknown[]): void {
   mkdirSync(join(state.dir, 'messages'), { recursive: true });
@@ -44,60 +53,33 @@ beforeEach(() => {
 });
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'sonnet',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 0,
-    updatedAt: 0,
-  } as unknown as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId: 'sonnet', createdAt: 0, updatedAt: 0 });
 }
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
 
 /** 桩适配器：只记录窗口下发（其余成员本路径零调用）。 */
-function stubAdapter(sink: number[]): EngineAdapter {
-  return {
-    setContextWindow: (size: number) => sink.push(size),
-    setModel: async () => undefined,
-    dispose: async () => undefined,
-  } as unknown as EngineAdapter;
+function stubAdapter(sink: number[]): FacetedEngineAdapter {
+  return makeFakeEngineAdapter({ setContextWindow: (size: number) => sink.push(size) });
 }
 
-function injectSession(sm: SessionManager, id: string, adapter: EngineAdapter): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, 'claude'),
-    adapter,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+function injectSession(sm: SessionManager, id: string, adapter: FacetedEngineAdapter): void {
+  sessionManagerSeam(sm).sessions.set(
+    id,
+    createTestLiveSession(metaOf(id, 'claude'), { adapter, adapterLastUsedAt: Date.now() }),
+  );
 }
 
 const seedUsage = (sm: SessionManager, id: string, used: number, size: number): void => {
-  (sm as unknown as { lastUsageSnapshot: Map<string, { used: number; size: number }> }).lastUsageSnapshot.set(id, { used, size });
+  sessionManagerSeam(sm).lastUsageSnapshot.set(id, { used, size });
 };
 
 const syncWindow = (sm: SessionManager, id: string, modelId: string): void => {
-  (sm as unknown as { syncContextWindowForModel: (s: string, m: string) => void }).syncContextWindowForModel(id, modelId);
+  sessionManagerSeam(sm).syncContextWindowForModel(id, modelId);
 };
 
 const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
@@ -140,7 +122,7 @@ describe('上下文窗口下发到适配器', () => {
 
   it('适配器未实现该可选成员时不炸（多数引擎自报窗口，无需兜底）', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', { dispose: async () => undefined } as unknown as EngineAdapter);
+    injectSession(sm, 's1', makeFakeEngineAdapter());
     seedUsage(sm, 's1', 1, 0);
     state.resolved = 500_000;
     expect(() => syncWindow(sm, 's1', 'sonnet')).not.toThrow();
@@ -149,11 +131,9 @@ describe('上下文窗口下发到适配器', () => {
 
   it('★ 无实时快照但有 branchSeedTokens：setModel 用种子量发 model-switch 桥接帧（手机行条随新窗口消失）', async () => {
     const sm = makeSM();
-    const forward = vi
-      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
-      .mockImplementation(() => undefined);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
     injectSession(sm, 's1', stubAdapter([]));
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = sessionManagerSeam(sm).sessions.get('s1')!;
     live.meta.branchSeedTokens = 287_000;
     live.meta.contextWindow = 200_000;
     state.resolved = 1_000_000;
@@ -169,7 +149,7 @@ describe('上下文窗口下发到适配器', () => {
       size: 1_000_000,
       origin: 'model-switch',
     });
-    expect((sm as unknown as { lastUsageSnapshot: Map<string, unknown> }).lastUsageSnapshot.get('s1')).toEqual({
+    expect(sessionManagerSeam(sm).lastUsageSnapshot.get('s1')).toEqual({
       used: 287_000,
       size: 1_000_000,
     });
@@ -177,16 +157,14 @@ describe('上下文窗口下发到适配器', () => {
 
   it('★ 目录未声明窗口：回退同 engine+model 的已学窗口并桥接（契约 285）', async () => {
     const sm = makeSM();
-    const forward = vi
-      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
-      .mockImplementation(() => undefined);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
     injectSession(sm, 's1', stubAdapter([]));
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = sessionManagerSeam(sm).sessions.get('s1')!;
     live.meta.branchSeedTokens = 287_000;
     live.meta.contextWindow = 200_000;
     // 已学窗口：另一条同 engine+model 的会话（updatedAt 更新 → 取它）
     injectSession(sm, 'peer', stubAdapter([]));
-    const peer = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('peer')!;
+    const peer = sessionManagerSeam(sm).sessions.get('peer')!;
     peer.meta.modelId = 'sonnet-1m';
     peer.meta.contextWindow = 1_000_000;
     peer.meta.updatedAt = 9;
@@ -210,11 +188,9 @@ describe('上下文窗口下发到适配器', () => {
 
   it('★ 目录 miss 且无其它已学会话：不把本会话旧窗口当新模型窗口（自匹配防线）', async () => {
     const sm = makeSM();
-    const forward = vi
-      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
-      .mockImplementation(() => undefined);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
     injectSession(sm, 's1', stubAdapter([]));
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = sessionManagerSeam(sm).sessions.get('s1')!;
     live.meta.branchSeedTokens = 287_000;
     live.meta.contextWindow = 200_000;
     live.meta.updatedAt = 10;
@@ -232,11 +208,9 @@ describe('上下文窗口下发到适配器', () => {
 
   it('★ 无快照无种子：不发 usage.update，但解析到的窗口仍落盘（下次冷启动用）', async () => {
     const sm = makeSM();
-    const forward = vi
-      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
-      .mockImplementation(() => undefined);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
     injectSession(sm, 's1', stubAdapter([]));
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = sessionManagerSeam(sm).sessions.get('s1')!;
     live.meta.contextWindow = 200_000;
     live.meta.modelId = 'sonnet-1m';
     state.resolved = 1_000_000;
@@ -252,12 +226,12 @@ describe('上下文窗口下发到适配器', () => {
   it('★ 桥接不读消息库（防退回 usageSnapshotFor 的整库懒加载）', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', stubAdapter([]));
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = sessionManagerSeam(sm).sessions.get('s1')!;
     live.meta.branchSeedTokens = 287_000;
     live.meta.contextWindow = 200_000;
     live.meta.modelId = 'sonnet-1m';
     state.resolved = 1_000_000;
-    const getMessages = vi.spyOn(sm as unknown as { getMessages: (id: string) => unknown }, 'getMessages');
+    const getMessages = vi.spyOn(sm, 'getMessages');
 
     syncWindow(sm, 's1', 'sonnet-1m');
     await tick();
@@ -268,11 +242,9 @@ describe('上下文窗口下发到适配器', () => {
 
   it('★ A→B→A 竞态：解析期间又切了模型 → 丢弃过期结果、不发帧', async () => {
     const sm = makeSM();
-    const forward = vi
-      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
-      .mockImplementation(() => undefined);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
     injectSession(sm, 's1', stubAdapter([]));
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = sessionManagerSeam(sm).sessions.get('s1')!;
     live.meta.branchSeedTokens = 287_000;
     live.meta.contextWindow = 200_000;
     live.meta.modelId = 'sonnet-1m';
@@ -305,30 +277,24 @@ describe('上下文窗口下发到适配器', () => {
  */
 describe('冷启动/唤醒后窗口下发（时序锚点）', () => {
   /** 直接驱动 startRuntime：走真实 startRuntimeInner（含 buildAdapter 接线）。 */
-  async function runStart(sm: SessionManager, live: unknown): Promise<void> {
-    await (sm as unknown as { startRuntime: (s: unknown) => Promise<void> }).startRuntime(live);
+  async function runStart(sm: SessionManager, live: LiveSession): Promise<void> {
+    await sessionManagerSeam(sm).startRuntime(live);
   }
 
   /** 假 buildAdapter：返回带 setContextWindow 探针的适配器。 */
   function stubBuildAdapter(sm: SessionManager, sink: number[]): void {
-    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
-      start: async () => ({ engineSessionId: 'eng-1' }),
-      dispose: async () => undefined,
-      setContextWindow: (size: number) => sink.push(size),
-    }));
+    sessionManagerSeam(sm).setBuildAdapter(async () =>
+      makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: 'eng-1' }),
+        setContextWindow: (size: number) => sink.push(size),
+      }),
+    );
   }
 
   /** 会话 + 历史（chatMode:'chat' + cwd:'' → 自管 scratch 目录，跳过信任门）。 */
-  function liveFor(sm: SessionManager, id: string, meta: Partial<SessionMeta>): unknown {
-    const live = {
-      meta: { ...metaOf(id, 'claude'), ...meta },
-      adapter: undefined,
-      adapterLastUsedAt: 0,
-      bgAlive: 0,
-      bgPending: 0,
-      starting: false,
-    };
-    (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, live);
+  function liveFor(sm: SessionManager, id: string, meta: Partial<SessionMeta>): LiveSession {
+    const live = createTestLiveSession({ ...metaOf(id, 'claude'), ...meta }, { adapterLastUsedAt: 0 });
+    sessionManagerSeam(sm).sessions.set(id, live);
     return live;
   }
 
@@ -348,7 +314,7 @@ describe('冷启动/唤醒后窗口下发（时序锚点）', () => {
     stubBuildAdapter(sm, seen);
     // 进程重启：lastUsageSnapshot 是内存 Map，重启即空；meta 是落盘真值。
     const live = liveFor(sm, 'c2', { contextWindow: 1_000_000 } as Partial<SessionMeta>);
-    expect((sm as unknown as { lastUsageSnapshot: Map<string, unknown> }).lastUsageSnapshot.get('c2')).toBeUndefined();
+    expect(sessionManagerSeam(sm).lastUsageSnapshot.get('c2')).toBeUndefined();
     await runStart(sm, live);
     expect(seen).toEqual([1_000_000]);
   });
@@ -368,14 +334,8 @@ describe('冷启动/唤醒后窗口下发（时序锚点）', () => {
     const live = liveFor(sm, 'slow', { contextWindow: 200_000 } as Partial<SessionMeta>);
     let release!: (facts: MessageStartupFacts) => void;
     const reading = new Promise<MessageStartupFacts>((resolve) => { release = resolve; });
-    const internals = sm as unknown as {
-      messageStore: {
-        readStartupFactsAsync(id: string, accept: (message: UnifiedMessage) => boolean): Promise<MessageStartupFacts>;
-      };
-      forward(id: string, event: unknown): void;
-    };
-    vi.spyOn(internals.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
-    const forward = vi.spyOn(internals, 'forward').mockImplementation(() => undefined);
+    vi.spyOn(sessionManagerSeam(sm).messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
     const getMessages = vi.spyOn(sm, 'getMessages');
     let ticked = false;
     const timer = setTimeout(() => { ticked = true; }, 0);
@@ -412,10 +372,9 @@ describe('冷启动/唤醒后窗口下发（时序锚点）', () => {
 
   it('适配器未实现该可选成员时不炸（多数引擎自报窗口，无需兜底）', async () => {
     const sm = makeSM();
-    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
-      start: async () => ({ engineSessionId: 'eng-1' }),
-      dispose: async () => undefined,
-    }));
+    sessionManagerSeam(sm).setBuildAdapter(async () =>
+      makeFakeEngineAdapter({ start: async () => ({ engineSessionId: 'eng-1' }) }),
+    );
     const live = liveFor(sm, 'c5', { contextWindow: 1_000_000 } as Partial<SessionMeta>);
     await expect(runStart(sm, live)).resolves.toBeUndefined();
   });
@@ -499,7 +458,7 @@ describe('历史遗留超窗公告的加载期剥离', () => {
       },
       { kind: 'text', id: 'a1', turnId: 1, text: '好的', createdAt: 3 },
     ];
-    writeMessages('s1', legacy as never);
+    writeMessages('s1', legacy);
     // 读取触发加载期收敛：公告行被剥掉，其余原样保留。
     const out = sm.getMessages('s1');
     expect(out.map((m) => m.id)).toEqual(['u1', 'a1']);
@@ -512,7 +471,7 @@ describe('历史遗留超窗公告的加载期剥离', () => {
       { kind: 'system', id: 'n1', turnId: -1, text: '⚠ Current context (300k) exceeds the new model window (200k) — compact before continuing.', createdAt: 1 },
       { kind: 'system', id: 'n2', turnId: -1, text: '后台任务已完成：跑测试', createdAt: 2 },
     ];
-    writeMessages('s1', mixed as never);
+    writeMessages('s1', mixed);
     const out = sm.getMessages('s1');
     expect(out.map((m) => m.id)).toEqual(['n2']);
   });

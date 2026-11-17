@@ -30,7 +30,7 @@ describe('piMcp · 配置投影', () => {
         command: 'node',
         args: ['server.js'],
         env: [{ name: 'CYBERSLOTS_MCP_TOKEN', value: 'secret-token' }],
-      } as never),
+      }),
     ).toEqual({
       command: 'node',
       args: ['server.js'],
@@ -41,9 +41,9 @@ describe('piMcp · 配置投影', () => {
 
   it('ACP http → Pi 配置（headers 转对象）；SSE 明确跳过（Pi 不支持旧 SSE）', () => {
     expect(
-      piMcpConfigFromAcp({ type: 'http', name: 'docs', url: 'https://x/mcp', headers: [{ name: 'Authorization', value: 'Bearer t' }] } as never),
+      piMcpConfigFromAcp({ type: 'http', name: 'docs', url: 'https://x/mcp', headers: [{ name: 'Authorization', value: 'Bearer t' }] }),
     ).toEqual({ url: 'https://x/mcp', headers: { Authorization: 'Bearer t' }, exposure: 'direct' });
-    expect(piMcpConfigFromAcp({ type: 'sse', name: 'old', url: 'https://x/sse', headers: [] } as never)).toBeUndefined();
+    expect(piMcpConfigFromAcp({ type: 'sse', name: 'old', url: 'https://x/sse', headers: [] })).toBeUndefined();
   });
 
   it('注册表只投影 engines.pi=true 的非 builtin 条目；SSE 跳过', () => {
@@ -100,7 +100,7 @@ describe('piMcp · 配置投影', () => {
 
 /** 清掉进程级复用键（同一 vitest 进程内多个用例共享 globalThis）。 */
 afterEach(() => {
-  delete (globalThis as unknown as Record<symbol, unknown>)[Symbol.for(PI_MCP_GLOBAL_KEY)];
+  Reflect.deleteProperty(globalThis, Symbol.for(PI_MCP_GLOBAL_KEY));
   delete process.env[PI_MCP_ENV];
 });
 

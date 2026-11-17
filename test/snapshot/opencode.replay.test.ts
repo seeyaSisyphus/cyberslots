@@ -24,6 +24,7 @@ import {
 import type { OpencodeSseEvent } from '../../src/main/engine/opencode/OpencodeEventHub';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
+  assertRecordAllowed,
   inferDriverType,
   listScenarios,
   normalizeTokens,
@@ -32,8 +33,8 @@ import {
   readWireFrames,
   snapshotMode,
   stableStringify,
+  writeExpected,
 } from './replay';
-
 const hoisted = vi.hoisted(() => {
   const nodePath = require('node:path') as typeof import('node:path');
   const nodeOs = require('node:os') as typeof import('node:os');
@@ -404,24 +405,15 @@ async function runOpencodeScenario(scenario: string, cwd: string): Promise<Repla
     }
   }
 
-  let todowriteEnd = captured.length;
-  if (parsed.turn1EndIndex < 0) {
-    // todowrite 仅录了 4 帧工具事件（无 execution.succeeded）；先截获 Turn1 体，再补发收尾帧让驱动干净收口
-    todowriteEnd = captured.length;
-    hubRef.dispatch({ type: 'session.execution.succeeded', data: { sessionID: parsed.sessionId } }, parsed.sessionId);
-  }
-
   await turn1Promise;
   await flushMicrotasks();
 
   // runTurn 的 finally 会在 turn1Promise 结束后发 session.status=idle（位于 Turn1 末尾）
   const turn1ExclusiveEnd =
-    parsed.turn1EndIndex < 0
-      ? todowriteEnd
-      : captured[captured.length - 1]?.type === 'session.status' &&
-          (captured[captured.length - 1] as Extract<EngineEvent, { type: 'session.status' }>).status === 'idle'
-        ? captured.length - 1
-        : captured.length;
+    captured[captured.length - 1]?.type === 'session.status' &&
+        (captured[captured.length - 1] as Extract<EngineEvent, { type: 'session.status' }>).status === 'idle'
+      ? captured.length - 1
+      : captured.length;
 
   const turn2Start = captured.length;
   for (let i = turn1EndIdx + 1; i < parsed.sseEvents.length; i += 1) {
@@ -481,9 +473,13 @@ describe('opencode snapshot replay (adapter + EngineTestDriver)', () => {
       expect(result.violations).toEqual([]);
       expect(result.allEvents.length).toBeGreaterThan(0);
 
-      if (scenario !== 'todowrite') {
-        expect(result.messageCount).toBeGreaterThan(0);
-        expect(result.remoteMessageCount).toBeGreaterThan(0);
+      expect(result.messageCount).toBeGreaterThan(0);
+      expect(result.remoteMessageCount).toBeGreaterThan(0);
+      if (scenario === 'todowrite') {
+        expect(
+          result.allEvents.some((e) => e.type === 'plan.update' && e.entries.length > 0),
+          'todowrite scenario must emit non-empty plan.update',
+        ).toBe(true);
       }
 
       if (scenario === 'approval') {
@@ -499,8 +495,14 @@ describe('opencode snapshot replay (adapter + EngineTestDriver)', () => {
       }
 
       const mode = snapshotMode();
-      if (mode !== 'refresh' && mode !== 'eval') {
-        const actual = stableStringify(normalizeTokens(result.projectedForExpected));
+      assertRecordAllowed(mode);
+      const projected = normalizeTokens(result.projectedForExpected);
+      if (mode === 'refresh') {
+        writeExpected({ engine: 'opencode', scenario }, projected);
+        return;
+      }
+      if (mode !== 'eval') {
+        const actual = stableStringify(projected);
         const expected = stableStringify(readExpected({ engine: 'opencode', scenario }));
         expect(actual).toBe(expected);
       }

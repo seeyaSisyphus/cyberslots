@@ -17,27 +17,26 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 1_000_000 }));
 
 import type { SessionMeta } from '@shared/types';
-import { SessionManager } from './SessionManager';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { FacetedEngineAdapter } from './EngineAdapter';
+import type { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
 
 async function quiesce(sm: SessionManager): Promise<void> {
-  const priv = sm as unknown as {
-    persistMetasTimer: ReturnType<typeof setTimeout> | null;
-    persistUsageCacheTimer: ReturnType<typeof setTimeout> | null;
-    warmupUsageRowCacheTimer: ReturnType<typeof setTimeout> | null;
-    metaWriteChain: Promise<void>;
-    persistUsageCacheChain: Promise<void>;
-  };
-  for (const key of ['persistMetasTimer', 'persistUsageCacheTimer', 'warmupUsageRowCacheTimer'] as const) {
-    if (priv[key]) {
-      clearTimeout(priv[key]!);
-      priv[key] = null;
-    }
-  }
-  await priv.metaWriteChain.catch(() => undefined);
-  await priv.persistUsageCacheChain.catch(() => undefined);
+  const seam = sessionManagerSeam(sm);
+  seam.clearPersistTimers();
+  await seam.metaWriteChain.catch(() => undefined);
+  await seam.persistUsageCacheChain.catch(() => undefined);
 }
 
 beforeEach(() => {
@@ -51,57 +50,29 @@ afterEach(async () => {
 });
 
 function makeSM(): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
+  const { sm } = createTestSessionManager(state.dir, {
     workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
     engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
     mcpServers: [],
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  });
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string): SessionMeta {
-  return {
-    id,
-    engine: 'omp',
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'wb/g:deepseek-flash',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, 'omp', { modelId: 'wb/g:deepseek-flash' });
 }
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-function injectSession(sm: SessionManager, meta: SessionMeta, adapter?: unknown): Live {
-  const live: Live = { meta, adapter, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
+function injectSession(
+  sm: SessionManager,
+  meta: SessionMeta,
+  adapter?: Partial<FacetedEngineAdapter>,
+): LiveSession {
+  const live = createTestLiveSession(meta, {
+    adapter: adapter && makeFakeEngineAdapter(adapter),
+    adapterLastUsedAt: 0,
+  });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 

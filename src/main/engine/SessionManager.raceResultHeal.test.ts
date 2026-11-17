@@ -12,9 +12,15 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
-import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineId, UnifiedMessage } from '@shared/types';
 
-import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -33,35 +39,18 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir, {
+    errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
+    notifications: { taskComplete: false, question: false, error: false },
+    workspaces: [],
+  });
   managers.push(sm);
   return sm;
 }
 
-function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id, engine, title: id, cwd: '', chatMode: 'chat',
-    modelId: 'deepseek-chat', permissionMode: 'default', planMode: false,
-    status: 'idle', createdAt: 1, updatedAt: 1, pinned: false,
-  } as SessionMeta;
-}
-
 function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine),
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  const meta = makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat' });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 /** 权威赛马（只给收敛用到的字段）。 */
@@ -129,8 +118,7 @@ const diskOf = () => JSON.parse(readFileSync(join(state.dir, 'messages', 's1.jso
 
 /** 触发全量快照落盘（flush 只写 journal；.json 由 snapshot 产出）。 */
 const snapshotOf = (sm: SessionManager, id: string): Promise<void> =>
-  (sm as unknown as { messageStore: { snapshot: (s: string, o?: { awaitFresh?: boolean }) => Promise<void> } })
-    .messageStore.snapshot(id, { awaitFresh: true });
+  sessionManagerSeam(sm).messageStore.snapshot(id, { awaitFresh: true });
 
 describe('healRaceResultCards（加载期收敛）', () => {
   it('★ 陈旧卡 + 权威 overridden ⇒ 交付字段与正文尾行双对齐', () => {

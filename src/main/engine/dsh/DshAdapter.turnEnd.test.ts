@@ -16,7 +16,7 @@ import type { PermissionMode } from '@shared/types';
 import { compatAudit } from '../compatAudit';
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem, type DshNormalizedEvent } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 const adapters: DshAdapter[] = [];
 
 /** 原始 SessionWireEvent 帧（`{type:'event', event:{type, seq, time, data}}`）。 */
@@ -27,7 +27,7 @@ function wire(type: string, seq: number, data: Record<string, unknown>): Record<
 function makeAdapter(): DshAdapter {
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     () => undefined,
   );
   adapters.push(adapter);
@@ -41,11 +41,8 @@ afterEach(() => {
 
 /** 直达私有判据（与同目录其余 DshAdapter 单测同一接缝写法）。 */
 function stopReason(adapter: DshAdapter, evt: DshNormalizedEvent): string {
-  return (
-    adapter as unknown as {
-      stopReasonOf: (e: Extract<DshNormalizedEvent, { kind: 'turnEnd' }>) => string;
-    }
-  ).stopReasonOf(evt as never);
+  if (evt.kind !== 'turnEnd') throw new Error(`expected turnEnd, got ${evt.kind}`);
+  return dshAdapterSeam(adapter).stopReasonOf(evt);
 }
 
 function turnEnd(seq: number, reason: unknown): DshNormalizedEvent | null {
@@ -77,7 +74,7 @@ describe('dsh turn/end 原因映射', () => {
     // 收口必须沿用失败语义；改成恒 end_turn 即让这条用例红。
     const errored = turnEnd(1, { kind: 'error', error: { message: 'provider exploded' } });
     expect(errored).toMatchObject({ kind: 'turnEnd', reason: 'error' });
-    (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent(errored!);
+    dshAdapterSeam(adapter).onEvent(errored!);
 
     const evt = turnEnd(2, { kind: 'forked' });
     expect(evt).toMatchObject({ kind: 'turnEnd', reason: 'forked' });

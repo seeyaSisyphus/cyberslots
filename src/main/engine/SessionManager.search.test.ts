@@ -9,7 +9,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
-import { SessionManager } from './SessionManager';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -24,43 +31,19 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
+  return createTestSessionManager(state.dir, { workspaces: [] }).sm;
 }
 
 function injectSession(sm: SessionManager, id: string, title: string, updatedAt: number): void {
-  // 测试直触私有 sessions 表（无公开注入通道）：具名断言，经编译器不可见的内部结构
-  const internals = sm as unknown as { sessions: Map<string, { meta: unknown }> };
-  internals.sessions.set(id, {
-    meta: {
-      id,
-      engine: 'kimi',
-      title,
-      cwd: '',
-      chatMode: 'chat',
-      modelId: 'default',
-      permissionMode: 'default',
-      planMode: false,
-      status: 'idle',
-      createdAt: updatedAt,
-      updatedAt,
-      pinned: false,
-    },
-  });
+  const meta = makeTestSessionMeta(id, 'kimi', { title, modelId: 'default', createdAt: updatedAt, updatedAt });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 function writeMessages(sessionId: string, text: string): void {
   const dir = join(state.dir, 'messages');
   mkdirSync(dir, { recursive: true });
-  const messages = [{ id: 'm-1', kind: 'user', text }] as unknown as UnifiedMessage[];
+  const messages: UnifiedMessage[] = [{ kind: 'user', id: 'm-1', turnId: 1, text, createdAt: 1 }];
   writeFileSync(join(dir, `${sessionId}.json`), JSON.stringify(messages), 'utf8');
 }
 
@@ -93,14 +76,14 @@ describe('SessionManager.search sessionIds scope', () => {
     injectSession(sm, 's-1', '标题', 100);
     const dir = join(state.dir, 'messages');
     mkdirSync(dir, { recursive: true });
-    const messages = [
+    const messages: UnifiedMessage[] = [
       { id: 'm-user', kind: 'user', turnId: 1, text: '请把结果导出到文件', createdAt: 1 },
       // 磁盘上残留的历史瞬态行（剥离只标脏不等写盘，文件里仍在）。
       { id: 'm-legacy-export', kind: 'system', turnId: -1, text: '已导出到：D:/tmp/chat.md', createdAt: 2 },
       { id: 'm-legacy-link', kind: 'system', turnId: -1, text: '在工作区内找不到文件: a.ts', createdAt: 3 },
       // 会话事实类公告必须照常可搜（保留面）。
       { id: 'm-fact', kind: 'system', turnId: -1, text: '赛马成果已人工放行交付（最终方案 v1）。', createdAt: 4 },
-    ] as unknown as UnifiedMessage[];
+    ];
     writeFileSync(join(dir, 's-1.json'), JSON.stringify(messages), 'utf8');
 
     // 未驻留（没走过 load）→ 搜索直读磁盘快照。

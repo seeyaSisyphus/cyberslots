@@ -55,18 +55,13 @@ import {
 import { promptResultOk } from '../../src/main/engine/omp/fixtures/rpcSamples';
 import {
   FAKE_KAP_PROMPT_ID,
+  FakeKapServer,
   startKimiPublicPipeline,
   waitUntil,
   withDeadline,
   type KimiPublicPipeline,
 } from '../helpers/engineCompatibility/kimiDriver';
-import type {
-  TranscriptOp,
-  TranscriptStep,
-  TranscriptStepState,
-  TranscriptTurn,
-  TranscriptTurnState,
-} from '../../src/main/engine/kimi/kapTranscriptTypes';
+import type { ConversationOutcome } from '../../src/main/engine/kimi/kapTranscriptTypes';
 
 const roots: string[] = [];
 const dshDrivers: DshTestDriver[] = [];
@@ -199,53 +194,48 @@ async function makeKimiRig(): Promise<KimiPublicPipeline> {
   kimiRigs.push(rig);
   await rig.driver.start();
   await rig.server.waitForSubscription();
-  rig.server.sendReset();
   return rig;
 }
 
-function turnHeader(state: TranscriptTurnState): TranscriptTurn {
-  return {
-    kind: 'turn',
-    turnId: TURN_ID,
-    triggerPromptId: FAKE_KAP_PROMPT_ID,
+function sendKimiRunning(server: FakeKapServer): void {
+  server.sendTurnStarted({
+    turn_id: TURN_ID,
     ordinal: 1,
-    state,
-    origin: { kind: 'user' },
+    kind: 'agent',
+    status: 'running',
+    started_at: STARTED_AT,
     steps: [],
-    startedAt: STARTED_AT,
-    ...(state === 'running' || state === 'queued' ? {} : { endedAt: ENDED_AT }),
-  };
+  });
+  server.sendItemStarted(TURN_ID, {
+    type: 'user_message',
+    item_id: `${TURN_ID}.um`,
+    status: 'ended',
+    created_at: STARTED_AT,
+    prompt_ids: [FAKE_KAP_PROMPT_ID],
+    placement: 'opener',
+    origin: { kind: 'user' },
+    text: 'prompt',
+  });
+  server.sendItemStarted(TURN_ID, {
+    type: 'assistant_message',
+    item_id: FRAME_ID,
+    status: 'running',
+    created_at: STARTED_AT,
+    text: REPLY,
+  });
 }
 
-function stepHeader(state: TranscriptStepState): TranscriptStep {
-  return {
-    kind: 'step',
-    stepId: STEP_ID,
-    turnId: TURN_ID,
-    ordinal: 0,
-    state,
-    frames: [],
-  };
-}
-
-function runningOps(): TranscriptOp[] {
-  return [
-    { op: 'turn.upsert', turn: turnHeader('running') },
-    { op: 'step.upsert', turnId: TURN_ID, step: stepHeader('running') },
-    {
-      op: 'frame.upsert',
-      turnId: TURN_ID,
-      stepId: STEP_ID,
-      frame: { kind: 'text', frameId: FRAME_ID, text: REPLY, role: 'assistant' },
-    },
-  ];
-}
-
-function cancelledOps(): TranscriptOp[] {
-  return [
-    { op: 'step.upsert', turnId: TURN_ID, step: stepHeader('interrupted') },
-    { op: 'turn.upsert', turn: turnHeader('cancelled') },
-  ];
+function sendKimiEnded(server: FakeKapServer, outcome: ConversationOutcome): void {
+  server.sendTurnEnded({
+    turn_id: TURN_ID,
+    ordinal: 1,
+    kind: 'agent',
+    status: 'ended',
+    outcome,
+    started_at: STARTED_AT,
+    ended_at: ENDED_AT,
+    steps: [],
+  });
 }
 
 describe('engine compatibility deterministic faults', () => {
@@ -262,9 +252,11 @@ describe('engine compatibility deterministic faults', () => {
 
     // 录制器自 2026-11-11 起按**传输信封**落 wire（{ channel, direction, payload }）；
     // 回放要喂给 host 的是 payload 本身（dsh 的 item 帧），不是信封。
-    const frames = readWireFrames(DSH_SNAPSHOT).map((frame) =>
-      isRecord(frame) && isRecord(frame.payload) ? frame.payload : frame,
-    );
+    const frames = readWireFrames(DSH_SNAPSHOT).flatMap((frame) => {
+      if (!isRecord(frame) || !('channel' in frame)) return [frame];
+      if (frame.channel !== 'ws' || frame.direction !== 'in' || !isRecord(frame.payload)) return [];
+      return ['value' in frame.payload ? frame.payload.value : frame.payload];
+    });
     const withoutTurnEnd = frames.filter((frame) => !isTurnEndFrame(frame));
     expect(frames.length - withoutTurnEnd.length).toBe(1);
     expect(withoutTurnEnd.length).toBeGreaterThan(0);
@@ -344,7 +336,7 @@ describe('engine compatibility deterministic faults', () => {
     const pending = rig.driver.prompt('kimi fault: missing turn.completed');
     pending.catch(() => undefined);
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps());
+    sendKimiRunning(rig.server);
     await waitUntil(
       () => rig.driver.events.some((event) => event.type === 'turn.started'),
       'kimi turn.started',
@@ -363,7 +355,7 @@ describe('engine compatibility deterministic faults', () => {
       'kimi prompt :abort',
     );
     await cancellation;
-    rig.server.sendOps(cancelledOps());
+    sendKimiEnded(rig.server, 'interrupted');
     await withDeadline(pending, 'kimi cancelled turn', 15_000);
     await rig.driver.settleChanges();
 
@@ -385,39 +377,28 @@ describe('engine compatibility deterministic faults', () => {
     const pending = rig.driver.prompt('kimi retry regression');
     pending.catch(() => undefined);
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps());
+    sendKimiRunning(rig.server);
     await waitUntil(
       () => rig.driver.events.some((event) => event.type === 'turn.started'),
       'kimi turn.started',
     );
 
-    const retryOp: TranscriptOp = {
-      op: 'meta.merge',
-      meta: {
-        agent: {
-          phase: {
-            kind: 'retrying',
-            turnId: 1,
-            step: 1,
-            stepId: 't1.1',
-            failedAttempt: 0,
-            nextAttempt: 1,
-            maxAttempts: 3,
-            delayMs: 500,
-            errorName: 'rate_limit',
-            since: 10_000,
-          },
-        },
+    rig.server.sendTurnUpdated(TURN_ID, {
+      retry: {
+        attempt: 0,
+        next_attempt: 1,
+        max_attempts: 3,
+        delay_ms: 500,
+        error: { name: 'rate_limit', message: 'rate limit' },
       },
-    };
-    rig.server.sendOps([retryOp]);
+    });
     await waitUntil(
       () => rig.driver.events.some((event) => event.type === 'turn.retry.scheduled'),
       'kimi retry scheduled',
     );
 
-    // 关键故障：只发 turn.completed，不发 step.completed。
-    rig.server.sendOps([{ op: 'turn.upsert', turn: turnHeader('completed') }]);
+    // 关键故障：只发 turn.ended，不发 step.completed。
+    sendKimiEnded(rig.server, 'completed');
     await withDeadline(pending, 'kimi completed turn', 15_000);
 
     const events = rig.driver.events;
@@ -473,16 +454,10 @@ describe('engine compatibility deterministic faults', () => {
     const kimi = await makeKimiRig();
     const kimiPrompt = kimi.driver.prompt('kimi duplicate terminal');
     await kimi.server.waitForPrompt();
-    kimi.server.sendOps(runningOps());
-    kimi.server.sendOps([
-      { op: 'step.upsert', turnId: TURN_ID, step: stepHeader('completed') },
-      { op: 'turn.upsert', turn: turnHeader('completed') },
-    ]);
+    sendKimiRunning(kimi.server);
+    sendKimiEnded(kimi.server, 'completed');
     await withDeadline(kimiPrompt, 'kimi completed turn', 15_000);
-    kimi.server.sendOps([
-      { op: 'step.upsert', turnId: TURN_ID, step: stepHeader('completed') },
-      { op: 'turn.upsert', turn: turnHeader('completed') },
-    ]);
+    sendKimiEnded(kimi.server, 'completed');
     await kimi.driver.settleChanges();
     expect(eventsOf(kimi.driver.events, 'turn.ended')).toHaveLength(1);
     expect(kimi.driver.finalize().violations).toEqual([]);
@@ -541,7 +516,7 @@ describe('engine compatibility deterministic faults', () => {
     const kimi = await makeKimiRig();
     const kimiPrompt = kimi.driver.prompt('kimi late frame after cancel');
     await kimi.server.waitForPrompt();
-    kimi.server.sendOps(runningOps());
+    sendKimiRunning(kimi.server);
     await waitUntil(
       () => kimi.driver.events.some((event) => event.type === 'turn.started'),
       'kimi turn.started',
@@ -555,19 +530,18 @@ describe('engine compatibility deterministic faults', () => {
       'kimi prompt :abort',
     );
     await cancellation;
-    kimi.server.sendOps(cancelledOps());
+    sendKimiEnded(kimi.server, 'interrupted');
     await withDeadline(kimiPrompt, 'kimi cancelled turn', 15_000);
     await kimi.driver.settleChanges();
     const kimiEvents = kimi.driver.events.length;
     const kimiMessages = JSON.stringify(kimi.driver.messages);
-    kimi.server.sendOps([
-      {
-        op: 'frame.upsert',
-        turnId: TURN_ID,
-        stepId: STEP_ID,
-        frame: { kind: 'text', frameId: 't1.0.late', text: '迟到正文', role: 'assistant' },
-      },
-    ]);
+    kimi.server.sendItemStarted(TURN_ID, {
+      type: 'assistant_message',
+      item_id: `${STEP_ID}.late`,
+      status: 'running',
+      created_at: ENDED_AT,
+      text: '迟到正文',
+    });
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(kimi.driver.events).toHaveLength(kimiEvents);
     expect(JSON.stringify(kimi.driver.messages)).toBe(kimiMessages);

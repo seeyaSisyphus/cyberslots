@@ -16,16 +16,16 @@ import type { EngineEvent } from '@shared/types';
 import { ClaudeAdapter } from './ClaudeAdapter';
 
 type Json = Record<string, unknown>;
-type AdapterInternals = { handleLine(line: string): void; dispose(): Promise<void> };
+type StreamHandle = { handleLine(line: string): void };
 type ToolUpsert = Extract<EngineEvent, { type: 'tool.upsert' }>;
 
 const adapters: ClaudeAdapter[] = [];
 
-function makeAdapter(): { as: AdapterInternals; events: EngineEvent[] } {
+function makeAdapter(): { as: StreamHandle; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
   const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
   adapters.push(adapter);
-  return { as: adapter as unknown as AdapterInternals, events };
+  return { as: { handleLine: (raw) => adapter.ingestStreamLine(raw) }, events };
 }
 
 const line = (ev: Json): string => JSON.stringify(ev);

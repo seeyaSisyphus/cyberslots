@@ -19,9 +19,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import type { DshServerHost } from './DshServerHost';
 import { normalizeFollowItem, type DshNormalizedEvent } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 /** 原始 SessionWireEvent 帧（`{type:'event', event:{type, seq, time, data}}`）。 */
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
   return { type: 'event', event: { type, seq, time: seq, data } };
@@ -81,28 +80,16 @@ function makeHarness(queueReply: QueueReply = 'ok'): Harness {
     }
   });
 
-  const host = {
-    conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-    // 适配器构造会建 DshCatalogService，其构造函数即订阅目录失效信号。
-    onCatalogSignal: () => () => undefined,
-  } as unknown as DshServerHost;
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    host,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
-  // TS 私有字段无法从外部表达；运行时同形（与其余 DshAdapter 单测同法）。
-  // 这里只模拟「回合在途」这一 steer 准入条件，不启动真实回合。
-  const internals = adapter as unknown as {
-    sessionID: string;
-    turnId: number;
-    turnDone?: () => void;
-    onEvent(evt: DshNormalizedEvent): void;
-  };
-  internals.sessionID = 'ses-1';
-  internals.turnId = 1;
-  internals.turnDone = () => undefined;
+  const seam = dshAdapterSeam(adapter);
+  seam.setSessionID('ses-1');
+  seam.setTurnId(1);
+  seam.setTurnDone(() => undefined);
 
   return {
     adapter,
@@ -110,7 +97,7 @@ function makeHarness(queueReply: QueueReply = 'ok'): Harness {
     calls,
     feed: (frame) => {
       const evt = normalizeFollowItem('ses-1', frame);
-      if (evt) internals.onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
     lastPromptRequestId: () => {
       const call = [...calls].reverse().find((c) => c.method === 'session/prompt');

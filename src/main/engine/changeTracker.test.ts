@@ -21,7 +21,12 @@ import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
 import { ChangeTracker } from './changeTracker';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import { SessionManager } from './SessionManager';
-
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 // 顶层清理：本文件有 17 个 describe，清理挂在第一个 describe 内会在后续
 // describe 继续写 userData 之前就删掉目录，进程结束时留下未跟踪残留。
 afterAll(() => {
@@ -701,17 +706,17 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     writeFileSync(real, 'new\n');
 
     // 模拟 git <2.14：带 flag 的 numstat 报 usage 错误，其余命令照常透传。
-    const inner = sg as unknown as {
-      git: (gitdir: string, wt: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
-    };
-    const orig = inner.git.bind(sg);
-    const spy = vi.spyOn(inner, 'git').mockImplementation(async (gitdir, wt, args) => {
+    type GitCall = (gitdir: string, wt: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
+    const rawGit = Reflect.get(sg, 'git') as GitCall;
+    const orig = rawGit.bind(sg);
+    const spyFn = vi.fn<GitCall>(async (gitdir, wt, args) => {
       if (args.includes('--ignore-cr-at-eol')) {
         return { code: 129, stdout: '', stderr: "error: unknown option `ignore-cr-at-eol'\nusage: git diff [<options>]" };
       }
       return orig(gitdir, wt, args);
     });
-
+    Reflect.set(sg, 'git', spyFn);
+    const spy = { mockRestore: () => Reflect.set(sg, 'git', rawGit) };
     try {
       const stat = await sg.diffStat(root, h!);
       // 降级 = 回到补丁前口径：纯行尾翻转重新可见（可接受的多报），真实变更绝不丢。
@@ -1895,60 +1900,28 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
 
   /** 与 SessionManager.turnRetry.test.ts 同款最小桩；本路径只碰 changes/消息折叠。 */
   function makeSM(): SessionManager {
-    return new SessionManager(
-      {
-        get: () => ({
-          notifications: {},
-          workspaces: [],
-          // 构造器把 settings.shadowGit 灌进 ShadowGit.limits（整体覆盖默认值）——
-          // 缺省会让 minFreeBytes=undefined → 所有快照都被「磁盘不足」跳过。
-          shadowGit: {
-            maxFiles: 200_000,
-            maxBytes: 4 * 1024 ** 3,
-            minFreeBytes: 0,
-            maxRepoBytes: 2 * 1024 ** 3,
-            allowDriveRoot: false,
-          },
-        }),
-      } as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    return createTestSessionManager(userData, {
+      shadowGit: {
+        maxFiles: 200_000,
+        maxBytes: 4 * 1024 ** 3,
+        minFreeBytes: 0,
+        maxRepoBytes: 2 * 1024 ** 3,
+        allowDriveRoot: false,
+      },
+    }).sm;
   }
 
   function injectSession(sm: SessionManager, id: string, engine: EngineId, cwd: string): void {
-    (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: {
-        id,
-        engine,
-        title: id,
-        cwd,
-        chatMode: 'chat',
-        modelId: 'glm',
-        permissionMode: 'default',
-        planMode: false,
-        status: 'idle',
-        createdAt: 1,
-        updatedAt: 1,
-        pinned: false,
-      } as SessionMeta,
-      adapter: null,
-      adapterLastUsedAt: Date.now(),
-      bgAlive: 0,
-      bgPending: 0,
-    });
+    sessionManagerSeam(sm).sessions.set(
+      id,
+      createTestLiveSession(makeTestSessionMeta(id, engine, { cwd, modelId: 'glm' })),
+    );
   }
 
   const emit = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
-    (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent(sessionId, event);
+    sessionManagerSeam(sm).onEngineEvent(sessionId, event);
 
-  const changesOf = (sm: SessionManager): ChangeTracker =>
-    (sm as unknown as { changes: ChangeTracker }).changes;
-
+  const changesOf = (sm: SessionManager): ChangeTracker => sessionManagerSeam(sm).changes;
   it('noteToolTerminal 按 toolCallId 撤销具名 shell 路径：失败命令点名的文件不进 list', async () => {
     const sid = 'terminal-unit-e3';
     const path = join(root, 'terminal-e3.txt');
@@ -1984,7 +1957,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
       toolKind: 'execute',
       status: 'in_progress',
       content: { command: "sed -i 's/x/y/' g.txt" },
-    } as unknown as EngineEvent);
+    });
     writeFileSync(path, 'y\n');
     // 通用收卡终态帧：只有 toolCallId/status/content.text。
     emit(sm, sid, {
@@ -1993,8 +1966,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
       toolCallId: 't1',
       status: 'failed',
       content: { text: 'exit 1' },
-    } as unknown as EngineEvent);
-
+    });
     await changes.scanTurnEnd(sid, root);
     expect(await changes.list(sid, root)).toEqual([]);
     const audit = await changes.auditList(sid, root);
@@ -2018,7 +1990,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
       title: 'Edit',
       status: 'in_progress',
       content: { diff: { path: 'e.ts' } },
-    } as unknown as EngineEvent);
+    });
     writeFileSync(path, 'ai write\n');
     emit(sm, sid, {
       type: 'tool.upsert',
@@ -2026,8 +1998,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
       toolCallId: 't2',
       status: 'failed',
       content: { text: 'permission denied' },
-    } as unknown as EngineEvent);
-
+    });
     await changes.scanTurnEnd(sid, root);
     expect(await changes.list(sid, root)).toEqual([]);
   }, 60000);
@@ -2061,7 +2032,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
           ],
         },
       },
-    } as unknown as EngineEvent);
+    });
     writeFileSync(childA, 'a1\n');
     writeFileSync(childB, 'b1\n');
     writeFileSync(mainFile, 'm1\n');
@@ -2075,12 +2046,11 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
           ],
         },
       },
-    } as unknown as EngineEvent);
+    });
     emit(sm, sid, {
       type: 'tool.upsert', turnId: 1, toolCallId: 'main-edit', toolKind: 'edit', status: 'completed',
       locations: [mainFile],
-    } as unknown as EngineEvent);
-
+    });
     await changes.scanTurnEnd(sid, root);
     const entries = await changes.list(sid, root);
     expect(new Set(entries.map((e) => e.path))).toEqual(new Set([childA, childB, mainFile]));
@@ -2113,7 +2083,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
           ],
         },
       },
-    } as unknown as EngineEvent);
+    });
     writeFileSync(good, 'good1\n');
     writeFileSync(bad, 'bad1\n');
     emit(sm, sid, {
@@ -2126,8 +2096,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
           ],
         },
       },
-    } as unknown as EngineEvent);
-
+    });
     await changes.scanTurnEnd(sid, root);
     expect((await changes.list(sid, root)).map((e) => e.path)).toEqual([good]);
   }, 60000);
@@ -2146,7 +2115,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     writeFileSync(good, 'good1\n');
     writeFileSync(bad, 'bad1\n');
     const history = vi.spyOn(sm, 'getMessages').mockReturnValue([{
-      kind: 'tool_call', turnId: 1, toolCallId: 'history-parent',
+      kind: 'tool_call', id: 'tc-h1', turnId: 1, toolCallId: 'history-parent', toolKind: 'task', title: 'task', status: 'completed', createdAt: 1,
       content: {
         progress: {
           transcript: [
@@ -2163,8 +2132,8 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
           ],
         },
       },
-    }] as never);
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get(sid)!;
+    }]);
+    const live = sessionManagerSeam(sm).sessions.get(sid)!;
     live.meta.status = 'running';
     expect(await sm.changesList(sid)).toEqual([]);
     expect(history).not.toHaveBeenCalled();
@@ -2188,7 +2157,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     changes.noteEdit(sid, path, root);
     await changes.accept(sid, root, path);
     vi.spyOn(sm, 'getMessages').mockReturnValue([{
-      kind: 'tool_call', turnId: 1, toolCallId: 'accepted-parent',
+      kind: 'tool_call', id: 'tc-h2', turnId: 1, toolCallId: 'accepted-parent', toolKind: 'task', title: 'task', status: 'completed', createdAt: 1,
       content: {
         progress: {
           transcript: [
@@ -2200,8 +2169,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
           ],
         },
       },
-    }] as never);
-
+    }]);
     const entries = await sm.changesList(sid);
     expect(entries).toHaveLength(1);
     expect(entries[0]?.status).toBe('accepted');
@@ -2221,7 +2189,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     await changes.scanTurnEnd(sid, root);
 
     expect(await sm.changesList(sid)).toEqual([]);
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get(sid)!;
+    const live = sessionManagerSeam(sm).sessions.get(sid)!;
     live.meta.worktree = {
       branch: 'cs/test',
       entries: [{ sourceRepo: root, repoRoot: root, branch: 'cs/test', path: root, managed: true, baseCommit: '' }],
@@ -2246,10 +2214,9 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     writeFileSync(modified, 'after\n');
     const command = `python3 - <<'PY'\np='history-shell-modified.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('before','after'))\nPY\nrm -f history-shell-deleted.ts`;
     vi.spyOn(sm, 'getMessages').mockReturnValue([{
-      kind: 'tool_call', turnId: 1, toolCallId: 'history-shell', toolKind: 'execute', status: 'completed',
+      kind: 'tool_call', id: 'tc-h3', turnId: 1, toolCallId: 'history-shell', toolKind: 'execute', title: 'shell', status: 'completed', createdAt: 1,
       content: { command: JSON.stringify({ command }) },
-    }] as never);
-
+    }]);
     const entries = await sm.changesList(sid);
     expect(new Set(entries.map((e) => e.path))).toEqual(new Set([deleted, modified]));
     expect(entries.find((e) => e.path === deleted)?.status).toBe('deleted');
@@ -2264,9 +2231,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     tracker.noteFileCapable(sid, undefined, 'in_progress', 'shell');
     tracker.noteFileCapable(sid, undefined, 'completed', 'shell');
 
-    const intents = (tracker as unknown as {
-      writeIntents: Map<string, { sessionId: string; end: number | null }>;
-    }).writeIntents;
+    const intents = Reflect.get(tracker, 'writeIntents') as Map<string, { sessionId: string; end: number | null }>;
     const mine = [...intents.values()].filter((i) => i.sessionId === sid);
     // 随机键会留下 2 条（其中 in_progress 那条 end=null 永不关闭）。
     expect(mine).toHaveLength(1);
@@ -2611,14 +2576,15 @@ describe('ChangeTracker 回合序号（turnSeq）', () => {
     mkdirSync(root, { recursive: true });
   });
 
-  const readLedger = (sid: string): {
-    marks?: { messageId: string; ts: number; turnSeq?: number }[];
-    turns?: { ts: number; turnSeq?: number; files: string[] }[];
+  interface TurnSeqLedgerView {
+    marks: { messageId: string; ts: number; turnSeq?: number }[];
+    turns: { ts: number; turnSeq?: number; files: string[] }[];
     nextTurnSeq?: number;
-    touched?: Record<string, number>;
-    lastWriteHash?: Record<string, string>;
-  } => JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as never;
-
+    touched: Record<string, number>;
+    lastWriteHash: Record<string, string>;
+  }
+  const readLedger = (sid: string): TurnSeqLedgerView =>
+    JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as TurnSeqLedgerView;
   it('onTurnStart / markPrompt / scanTurnEnd 同步分配并持久化单调序号', async () => {
     const path = join(root, 'seq.txt');
     writeFileSync(path, 'base\n');
@@ -2692,12 +2658,7 @@ describe('ChangeTracker 回合序号（turnSeq）', () => {
 
     // seq 口径：turn.turnSeq=2 >= mark.turnSeq=1（ts 关系故意反转）。
     const a = await mk('turn-seq-undo-a');
-    let ledger = readLedger('turn-seq-undo-a') as Record<string, unknown> & {
-      marks: { ts: number; turnSeq?: number }[];
-      turns: { ts: number; turnSeq?: number }[];
-      touched: Record<string, number>;
-      lastWriteHash: Record<string, string>;
-    };
+    let ledger = readLedger('turn-seq-undo-a');
     ledger.marks[0]!.ts = 1;
     ledger.marks[0]!.turnSeq = 1;
     ledger.turns[0]!.ts = 0;
@@ -2711,7 +2672,7 @@ describe('ChangeTracker 回合序号（turnSeq）', () => {
     // 无 seq：ts 回退（turn.ts=0 < mark.ts=1 → 回合不被选中）。用错误的
     // lastWriteHash 卡住整文件还原分支，证明「不还原」而不是「回了但被拒」。
     const b = await mk('turn-seq-undo-b');
-    ledger = readLedger('turn-seq-undo-b') as typeof ledger;
+    ledger = readLedger('turn-seq-undo-b');
     delete ledger.marks[0]!.turnSeq;
     delete ledger.turns[0]!.turnSeq;
     ledger.marks[0]!.ts = 1;
@@ -2770,7 +2731,7 @@ describe('ChangeTracker 回合序号（turnSeq）', () => {
     await tracker.scanTurnEnd(sid, root);
 
     const file = join(userData, 'changes', `${sid}.json`);
-    const ledger = readLedger(sid) as Record<string, unknown> & {
+    const ledger = JSON.parse(readFileSync(file, 'utf8')) as {
       marks: { messageId: string; hash: string; ts: number; turnSeq?: number }[];
     };
     const hash = ledger.marks[0]!.hash;

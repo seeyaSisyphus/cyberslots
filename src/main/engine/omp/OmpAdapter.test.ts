@@ -24,14 +24,34 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 /** omp 模型目录桩（`fetchOmpCatalogCached` 可变）：恢复路径的模型兜底用例按需改写。 */
 const catalogState = vi.hoisted(() => ({ models: [] as Array<Record<string, unknown>> }));
+const mockBridgeState = vi.hoisted(() => ({
+  bridge: undefined as
+    | {
+        definitions: Array<{ name: string; description?: string; parameters?: Record<string, unknown> }>;
+        has: (name: string) => boolean;
+        call: (
+          name: string,
+          args: Record<string, unknown>,
+          options: { onProgress?: (p: { content?: Array<{ type: string; text?: string }>; details?: unknown }) => void; signal?: AbortSignal },
+        ) => Promise<{ content?: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean }>;
+        close: () => Promise<void>;
+      }
+    | undefined,
+}));
+
 vi.mock('./identity', async (importOriginal) => {
   const orig = await importOriginal<typeof import('./identity')>();
   return { ...orig, fetchOmpCatalogCached: async () => ({ models: catalogState.models }) };
 });
+vi.mock('./hostToolsBridge', () => ({
+  OmpHostToolsBridge: {
+    connect: async () => mockBridgeState.bridge,
+  },
+}));
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { parseCompaction } from '@shared/compaction';
@@ -50,65 +70,71 @@ import {
   subagentProgress,
   writeApprovalSelect,
 } from './fixtures/rpcSamples';
-import { OmpAdapter, approvalBucket, buildOmpArgs } from './OmpAdapter';
+import { OmpAdapter, type OmpAdapterOptions, approvalBucket, buildOmpArgs } from './OmpAdapter';
+import type { OmpExit, OmpFrame, OmpTransportLike, OmpTransportOptions } from './rpcTransport';
 
 type Json = Record<string, unknown>;
 
-interface FakeTransport {
+interface FakeTransport extends OmpTransportLike {
   sent: Json[];
   requests: Json[];
+  spawns: Array<{ args: string[]; cwd: string }>;
+  initialArgs: string[];
   disposed: number;
-  readonly maxOutboundBytes: number;
-  send(frame: Json): void;
-  request(command: Json): Promise<Json>;
-  newId(): string;
+  onSpawn?: () => Promise<void> | void;
   dispose(reason?: Error): Promise<void>;
 }
 
-type AdapterInternals = {
-  handleFrame(frame: Json): void;
-  transport: FakeTransport | undefined;
-  engineSessionId: string;
-  activeTurn: { id: number; host: boolean; startedAt: number; backgroundPending: boolean } | undefined;
-  overrideResumePath: string | undefined;
-  approvalMode: {
-    beforePrompt(): Promise<void> | undefined;
-    noteSpawned(mode: PermissionMode): void;
-  };
-  spawnEngine: () => Promise<PermissionMode>;
-  hostTools: unknown;
-  modelEfforts: string[] | undefined;
-  ensureResumeModel(): Promise<void>;
-  spawnOptions(): { modelId?: string; resumeSessionId?: string; permissionMode: PermissionMode };
-  bgLedger: { alive: number; pending: number; hasPending(): boolean };
-  turnWatchdog: { resume(): void };
-  applyThinkingLevel(effort: string): Promise<void>;
-  refreshContextUsage(origin: undefined): Promise<number | undefined>;
-  onTurnWatchdogKill(): void;
-  sendHostToolResult(id: string, outcome: Json): void;
-};
+/** 让已被调起的异步链路（request → pendingPrompt 建立）跑完。 */
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-function makeAdapter(opts: Json = {}): {
+const adapters: OmpAdapter[] = [];
+
+afterEach(async () => {
+  vi.useRealTimers();
+  catalogState.models = [];
+  mockBridgeState.bridge = undefined;
+  for (const a of adapters.splice(0)) await a.dispose();
+});
+
+async function makeAdapter(
+  opts: Partial<OmpAdapterOptions> & { sessionFile?: string } = {},
+): Promise<{
   adapter: OmpAdapter;
-  as: AdapterInternals;
+  emitFrame: (frame: OmpFrame) => void;
+  emitExit: (exit: OmpExit) => void;
   events: EngineEvent[];
   transport: FakeTransport;
-} {
+}> {
+  const { sessionFile, ...adapterOpts } = opts;
   const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
   let seq = 0;
+  let onFrame: ((frame: OmpFrame) => void) | undefined;
+  let onExit: ((exit: OmpExit) => void) | undefined;
+  let startedOnce = false;
   const transport: FakeTransport = {
     sent: [],
     requests: [],
+    spawns: [],
+    initialArgs: [],
     disposed: 0,
+    pid: 424242,
+    stderrTail: '',
+    isExited: false,
     get maxOutboundBytes() {
       return 1024 * 1024;
+    },
+    async start() {
+      await transport.onSpawn?.();
     },
     send(frame) {
       this.sent.push(frame);
     },
     async request(command) {
       transport.requests.push(command);
+      if (command.type === 'get_state') {
+        return { success: true, data: sessionFile ? { sessionFile } : {} };
+      }
       return { success: true, data: {} };
     },
     newId() {
@@ -119,14 +145,38 @@ function makeAdapter(opts: Json = {}): {
       transport.disposed += 1;
     },
   };
-  const as = adapter as unknown as AdapterInternals;
-  as.transport = transport;
-  as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
-  return { adapter, as, events, transport };
+  const adapter = new OmpAdapter(
+    {
+      cwd: '.',
+      ...adapterOpts,
+      createTransport: (transportOpts: OmpTransportOptions) => {
+        onFrame = transportOpts.onFrame;
+        onExit = transportOpts.onExit;
+        if (!startedOnce) {
+          startedOnce = true;
+          transport.initialArgs = transportOpts.args;
+        } else {
+          transport.spawns.push({ args: transportOpts.args, cwd: transportOpts.cwd });
+        }
+        return transport;
+      },
+    },
+    (e) => events.push(e),
+  );
+  adapters.push(adapter);
+  await adapter.start();
+  await flush();
+  transport.requests.length = 0;
+  transport.sent.length = 0;
+  events.length = 0;
+  return {
+    adapter,
+    emitFrame: (frame: OmpFrame) => onFrame?.(frame),
+    emitExit: (exit: OmpExit) => onExit?.(exit),
+    events,
+    transport,
+  };
 }
-
-/** 让已被调起的异步链路（request → pendingPrompt 建立）跑完。 */
-const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 type TurnEnded = Extract<EngineEvent, { type: 'turn.ended' }>;
 type ModesUpdate = Extract<EngineEvent, { type: 'modes.update' }>;
@@ -149,55 +199,51 @@ const uiResponses = (transport: FakeTransport): Json[] =>
 
 describe('OmpAdapter prompt 收口', () => {
   it('ack 之后等 prompt_result 才收口（终局信号 = prompt_result，非 ack）', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const p = adapter.prompt('hello');
     await flush();
     const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
     expect(events.some((e) => e.type === 'turn.started')).toBe(true);
     expect(turnEnds(events)).toHaveLength(0); // ack 已到，但回合未收
 
-    as.handleFrame(promptResultOk(promptId));
+    emitFrame(promptResultOk(promptId));
     await p;
     expect(turnEnds(events)).toHaveLength(1);
     expect(turnEnds(events)[0]!.stopReason).toBe('end_turn');
-    void adapter.dispose();
   });
 
   it('无审批重启工作时 prompt 在首个 await 前同步投递', async () => {
-    const { adapter, as, transport } = makeAdapter();
+    const { adapter, emitFrame, transport } = await makeAdapter();
     const p = adapter.prompt('sync');
     const request = transport.requests.find((r) => r.type === 'prompt');
 
     expect(request).toBeDefined();
-    as.handleFrame(promptResultOk(String(request!.id)));
+    emitFrame(promptResultOk(String(request!.id)));
     await p;
-    void adapter.dispose();
   });
 
   it('prompt_result 只认当前 prompt 的 id（迟到/无主收据被过滤，不误收回合）', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const p = adapter.prompt('hi');
     await flush();
     const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
 
-    as.handleFrame(promptResultOk('p-other'));
+    emitFrame(promptResultOk('p-other'));
     expect(turnEnds(events)).toHaveLength(0);
-    as.handleFrame(promptResultOk(promptId));
+    emitFrame(promptResultOk(promptId));
     await p;
     expect(turnEnds(events)).toHaveLength(1);
-    void adapter.dispose();
   });
 
   it('空载荷前置拦截：无正文且无图片 → 拒发（不下发命令、不开回合）', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     await expect(adapter.prompt('   ')).rejects.toThrow();
     expect(transport.requests.some((r) => r.type === 'prompt')).toBe(false);
     expect(events.some((e) => e.type === 'turn.started')).toBe(false);
-    void adapter.dispose();
   });
 
   it('被拒 prompt：双 response（ack 即拒）+ prompt_result{error} → 按 error 收口并出 provider 错', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     // 首个 response（被 request 兑现的 ack）即被拒形态；第二个 response 是无主帧事件。
     transport.request = async (command) => {
       transport.requests.push(command);
@@ -208,14 +254,13 @@ describe('OmpAdapter prompt 收口', () => {
     const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
 
     // 无主 response（success:true 的第二帧）不得结束回合
-    as.handleFrame({ id: promptId, type: 'response', command: 'prompt', success: true });
+    emitFrame({ id: promptId, type: 'response', command: 'prompt', success: true });
     expect(turnEnds(events)).toHaveLength(0);
 
-    as.handleFrame(promptResultError(promptId));
+    emitFrame(promptResultError(promptId));
     await p;
     expect(turnEnds(events)[0]!.stopReason).toBe('error');
     expect(events.some((e) => e.type === 'error' && e.source === 'provider')).toBe(true);
-    void adapter.dispose();
   });
 });
 
@@ -223,16 +268,15 @@ describe('OmpAdapter prompt 收口', () => {
 
 describe('OmpAdapter cancel 与审批档', () => {
   it('cancel() 先撤挂起审批（显式回 cancelled）再发协议中断', async () => {
-    const { adapter, as, transport } = makeAdapter();
-    as.handleFrame(bashApprovalSelect('req-1', 'echo a'));
+    const { adapter, emitFrame, transport } = await makeAdapter();
+    emitFrame(bashApprovalSelect('req-1', 'echo a'));
     await adapter.cancel();
     expect(uiResponses(transport)[0]).toEqual({ type: 'extension_ui_response', id: 'req-1', cancelled: true });
     expect(transport.requests[0]).toMatchObject({ type: 'abort_and_restore_queue' });
-    void adapter.dispose();
   });
 
   it('setPlanMode 诚实 no-op：不下发引擎动作、不 respawn、planMode 恒 false', async () => {
-    const { adapter, events, transport } = makeAdapter({ permissionMode: 'yolo' });
+    const { adapter, events, transport } = await makeAdapter({ permissionMode: 'yolo' });
     await adapter.setPlanMode(true);
     await adapter.setPlanMode(false);
     expect(transport.requests).toHaveLength(0);
@@ -242,7 +286,6 @@ describe('OmpAdapter cancel 与审批档', () => {
     expect(modes.length).toBeGreaterThanOrEqual(2);
     expect(modes.every((m) => m.planMode === false)).toBe(true);
     expect(modes.every((m) => m.current === 'yolo')).toBe(true);
-    void adapter.dispose();
   });
 
   it('setMode 审批档映射单一真源：档位 → bucket → spawn flag', () => {
@@ -257,108 +300,99 @@ describe('OmpAdapter cancel 与审批档', () => {
   });
 
   it('无会话时不 respawn，仅广播 modes.update', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     await adapter.setMode('auto');
     expect(transport.disposed).toBe(0);
     expect(modesUpdates(events).at(-1)!.current).toBe('auto');
-    void adapter.dispose();
   });
 
   it('跨审批档且有会话 → 换参数重启进程并按会话文件路径精确恢复', async () => {
-    const { adapter, as, transport } = makeAdapter();
-    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
-    // 真实 spawnEngine 会挂接新传输；stub 必须同构（否则重启后的会话级握手无传输可用）。
-    const spawn = vi.fn(async () => {
-      as.transport = transport;
-      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
-      return as.spawnOptions().permissionMode;
-    });
-    as.spawnEngine = spawn;
-    await adapter.setMode('yolo');
-    expect(transport.disposed).toBe(1);
-    expect(spawn).toHaveBeenCalledTimes(1);
-    expect(as.overrideResumePath).toBe('/tmp/omp-fixture/session.jsonl');
-    const args = buildOmpArgs({ cwd: '.', ...as.spawnOptions() });
-    expect(args).toContain('--auto-approve');
-    expect(args).not.toContain('always-ask');
-    void adapter.dispose();
+    const dir = mkdtempSync(join(tmpdir(), 'omp-mode-resume-'));
+    const sessionFile = join(dir, 'session.jsonl');
+    writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', version: 3, id: 's' })}\n`);
+    try {
+      const { adapter, transport } = await makeAdapter({ sessionFile });
+      await adapter.setMode('yolo');
+      expect(transport.disposed).toBe(1);
+      expect(transport.spawns).toHaveLength(1);
+      const args = transport.spawns[0]!.args;
+      expect(args).toContain('--session');
+      expect(args).toContain(sessionFile);
+      expect(args).toContain('--auto-approve');
+      expect(args).not.toContain('always-ask');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('在途回合切 yolo：不取消、等待期审批放行，回合收尾后才按新档重启', async () => {
-    const { adapter, as, events, transport } = makeAdapter({ permissionMode: 'default' });
-    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
-    as.activeTurn = { id: 1, host: false, startedAt: Date.now(), backgroundPending: false };
-    const spawn = vi.fn(async () => {
-      as.transport = transport;
-      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
-      return as.spawnOptions().permissionMode;
+    const { adapter, emitFrame, events, transport } = await makeAdapter({
+      permissionMode: 'default',
+      sessionFile: '/tmp/omp-fixture/session.jsonl',
     });
-    as.spawnEngine = spawn;
+    emitFrame({ type: 'agent_start' });
 
-    as.handleFrame(bashApprovalSelect('req-before-switch', 'echo before'));
+    emitFrame(bashApprovalSelect('req-before-switch', 'echo before'));
     await adapter.setMode('yolo');
 
-    expect(spawn).not.toHaveBeenCalled();
+    expect(transport.spawns).toHaveLength(0);
     expect(transport.disposed).toBe(0);
     expect(transport.requests.some((r) => r.type === 'abort' || r.type === 'abort_and_restore_queue')).toBe(false);
     expect(turnEnds(events)).toHaveLength(0);
     expect(uiResponses(transport)).toContainEqual({ type: 'extension_ui_response', id: 'req-before-switch', value: 'Approve' });
 
-    as.handleFrame(bashApprovalSelect('req-after-switch', 'echo after'));
+    emitFrame(bashApprovalSelect('req-after-switch', 'echo after'));
     expect(uiResponses(transport)).toContainEqual({ type: 'extension_ui_response', id: 'req-after-switch', value: 'Approve' });
     expect(permRequests(events).some((r) => r.requestId === 'req-after-switch')).toBe(false);
 
-    as.handleFrame({ type: 'session_settled' });
-    await as.approvalMode.beforePrompt();
+    emitFrame({ type: 'session_settled' });
+    await vi.waitFor(() => {
+      expect(transport.spawns).toHaveLength(1);
+    });
 
     expect(turnEnds(events)).toHaveLength(1);
     expect(turnEnds(events)[0]!.stopReason).toBe('background');
     expect(transport.disposed).toBe(1);
-    expect(spawn).toHaveBeenCalledTimes(1);
-    const args = buildOmpArgs({ cwd: '.', ...as.spawnOptions() });
+    const args = transport.spawns[0]!.args;
     expect(args).toContain('--auto-approve');
     expect(args).not.toContain('always-ask');
-    void adapter.dispose();
   });
 
   it('回合收尾后的下一条 prompt 等审批档重启完成再投递', async () => {
-    const { adapter, as, transport } = makeAdapter({ permissionMode: 'default' });
-    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
-    as.activeTurn = { id: 1, host: false, startedAt: Date.now(), backgroundPending: false };
+    const { adapter, emitFrame, transport } = await makeAdapter({
+      permissionMode: 'default',
+      sessionFile: '/tmp/omp-fixture/session.jsonl',
+    });
+    emitFrame({ type: 'agent_start' });
     let releaseSpawn: (() => void) | undefined;
-    const spawn = vi.fn(
-      () =>
-        new Promise<PermissionMode>((resolve) => {
-          releaseSpawn = () => {
-            as.transport = transport;
-            as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
-            resolve(as.spawnOptions().permissionMode);
-          };
-        }),
-    );
-    as.spawnEngine = spawn;
+    transport.onSpawn = () =>
+      new Promise<void>((resolve) => {
+        releaseSpawn = resolve;
+      });
 
     await adapter.setMode('yolo');
-    as.handleFrame({ type: 'session_settled' });
+    emitFrame({ type: 'session_settled' });
     await flush();
     const continued = adapter.prompt('continue');
     await flush();
 
-    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(transport.spawns).toHaveLength(1);
     expect(transport.requests.some((r) => r.type === 'prompt')).toBe(false);
     releaseSpawn?.();
-    await as.approvalMode.beforePrompt();
-    await flush();
+    await vi.waitFor(() => {
+      expect(transport.requests.some((r) => r.type === 'prompt')).toBe(true);
+    });
     const promptRequest = transport.requests.find((r) => r.type === 'prompt');
     expect(promptRequest).toBeDefined();
-    as.handleFrame(promptResultOk(String(promptRequest!.id)));
+    emitFrame(promptResultOk(String(promptRequest!.id)));
     await continued;
-    void adapter.dispose();
   });
 
   it('effort 准备期间切档会等 prompt 收尾后再重启，不向旧进程投递', async () => {
-    const { adapter, as, transport } = makeAdapter({ permissionMode: 'default' });
-    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
+    const { adapter, emitFrame, transport } = await makeAdapter({
+      permissionMode: 'default',
+      sessionFile: '/tmp/omp-fixture/session.jsonl',
+    });
     let releaseThinking: (() => void) | undefined;
     transport.request = async (command) => {
       transport.requests.push(command);
@@ -367,37 +401,36 @@ describe('OmpAdapter cancel 与审批档', () => {
           releaseThinking = resolve;
         });
       }
+      if (command.type === 'get_state') {
+        return { success: true, data: { sessionFile: '/tmp/omp-fixture/session.jsonl' } };
+      }
       return { success: true, data: {} };
     };
-    const spawn = vi.fn(async () => {
-      as.transport = transport;
-      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
-      return as.spawnOptions().permissionMode;
-    });
-    as.spawnEngine = spawn;
 
     const running = adapter.prompt('effort race', undefined, 'max');
     await flush();
     await adapter.setMode('yolo');
-    expect(spawn).not.toHaveBeenCalled();
+    expect(transport.spawns).toHaveLength(0);
 
     releaseThinking?.();
-    await flush();
+    await vi.waitFor(() => {
+      expect(transport.requests.some((r) => r.type === 'prompt')).toBe(true);
+    });
     const request = transport.requests.find((r) => r.type === 'prompt');
     expect(request).toBeDefined();
-    as.handleFrame(promptResultOk(String(request!.id)));
+    emitFrame(promptResultOk(String(request!.id)));
     await running;
-    await as.approvalMode.beforePrompt();
+    await vi.waitFor(() => {
+      expect(transport.spawns).toHaveLength(1);
+    });
 
-    expect(spawn).toHaveBeenCalledTimes(1);
     expect(transport.disposed).toBe(1);
-    void adapter.dispose();
   });
 });
 
 describe('OmpAdapter 上下文水位代际', () => {
   it('fallback 在途时换代，不把正常销毁记成 context-usage-unavailable', async () => {
-    const { adapter, as, transport } = makeAdapter();
+    const { adapter, emitFrame, transport } = await makeAdapter();
     let rejectState: ((err: Error) => void) | undefined;
     transport.request = async (command) => {
       transport.requests.push(command);
@@ -412,19 +445,18 @@ describe('OmpAdapter 上下文水位代际', () => {
     const audit = vi.spyOn(compatAudit, 'record');
     audit.mockClear();
 
-    const reading = as.refreshContextUsage(undefined);
+    emitFrame(assistantMessageEnd({ input: 10, output: 5, cacheRead: 0, cacheWrite: 0 }));
     await flush();
-    as.transport = undefined;
+    await adapter.dispose();
     rejectState?.(new Error('disposed'));
+    await flush();
 
-    await expect(reading).resolves.toBeUndefined();
     expect(audit).not.toHaveBeenCalled();
     audit.mockRestore();
-    void adapter.dispose();
   });
 
   it('assistant message_end 后立即刷新，不等 prompt_result 收尾', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     transport.request = async (command) => {
       transport.requests.push(command);
       return command.type === 'get_session_stats'
@@ -435,18 +467,17 @@ describe('OmpAdapter 上下文水位代际', () => {
     await flush();
     const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
 
-    as.handleFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }));
+    emitFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }));
     await flush();
 
     expect(turnEnds(events)).toHaveLength(0);
     expect(events.filter((e) => e.type === 'usage.update').at(-1)).toMatchObject({ used: 64_300, size: 1_000_000 });
-    as.handleFrame(promptResultOk(promptId));
+    emitFrame(promptResultOk(promptId));
     await running;
-    void adapter.dispose();
   });
 
   it('回合内读取与收尾读取乱序返回时，旧水位不得覆盖新水位', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const pending: Array<(frame: Json) => void> = [];
     transport.request = async (command) => {
       transport.requests.push(command);
@@ -459,9 +490,9 @@ describe('OmpAdapter 上下文水位代际', () => {
     await flush();
     const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
 
-    as.handleFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }));
+    emitFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }));
     expect(pending).toHaveLength(1);
-    as.handleFrame(promptResultOk(promptId));
+    emitFrame(promptResultOk(promptId));
     expect(pending).toHaveLength(2);
 
     pending[1]!({ success: true, data: { contextUsage: { tokens: 80_000, contextWindow: 1_000_000 } } });
@@ -471,7 +502,6 @@ describe('OmpAdapter 上下文水位代际', () => {
 
     expect(events.filter((e) => e.type === 'usage.update').at(-1)).toMatchObject({ used: 80_000, size: 1_000_000 });
     await running;
-    void adapter.dispose();
   });
 });
 
@@ -479,16 +509,16 @@ describe('OmpAdapter 上下文水位代际', () => {
 
 describe('OmpAdapter 逐消息用量（增量口径）', () => {
   it('两帧相同 usage 必须累加（禁差分回归锚点）且按 provider/model 分账', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const p = adapter.prompt('hi');
     await flush();
     const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
 
     // 真机形态：cacheRead(7296) > input(185) → 出口归一 input += cache。
     const perCall = { input: 185, output: 196, cacheRead: 7296, cacheWrite: 0 };
-    as.handleFrame(assistantMessageEnd(perCall));
-    as.handleFrame(assistantMessageEnd(perCall));
-    as.handleFrame(promptResultOk(promptId));
+    emitFrame(assistantMessageEnd(perCall));
+    emitFrame(assistantMessageEnd(perCall));
+    emitFrame(promptResultOk(promptId));
     await p;
 
     const usage = turnEnds(events)[0]!.usage!;
@@ -497,17 +527,16 @@ describe('OmpAdapter 逐消息用量（增量口径）', () => {
     expect(usage.outputTokens).toBe(196 * 2);
     expect(usage.apiCalls).toBe(2);
     expect(usage.byModel?.[0]).toMatchObject({ model: 'wb/deepseek-v4.1-flash', inputTokens: (185 + 7296) * 2 });
-    void adapter.dispose();
   });
 });
 
 // ------------------------------------------------------------------- 子代理
 
 describe('OmpAdapter 子代理卡关键判据', () => {
-  it('lifecycle + progress → 卡：8 字段抽样 + <task-result> 键 = id', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame(subagentLifecycle());
-    as.handleFrame(subagentProgress());
+  it('lifecycle + progress → 卡：8 字段抽样 + <task-result> 键 = id', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame(subagentLifecycle());
+    emitFrame(subagentProgress());
 
     const cards = toolCards(events, 'call_1');
     const open = cards[0]!;
@@ -526,14 +555,13 @@ describe('OmpAdapter 子代理卡关键判据', () => {
     expect(withStats?.content?.subagent?.stats?.totalTokens).toBe(5384);
 
     // 结果落点：`<task-result>` 以 **id** 为匹配键（不是 agent 角色名）
-    as.handleFrame(asyncResultEnvelope('SubOk', 'SUB_OK'));
+    emitFrame(asyncResultEnvelope('SubOk', 'SUB_OK'));
     expect(toolCards(events, 'call_1').at(-1)!.content?.text).toBe('SUB_OK');
-    void adapter.dispose();
   });
 
-  it('task 工具卡工具名取自帧 toolName，不从 rawInput.name（实例名）反推', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({
+  it('task 工具卡工具名取自帧 toolName，不从 rawInput.name（实例名）反推', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_7',
       toolName: 'task',
@@ -542,20 +570,19 @@ describe('OmpAdapter 子代理卡关键判据', () => {
     const card = toolCards(events, 'call_7')[0]!;
     expect(card.toolName).toBe('task'); // 帧 toolName，而非 rawInput.name
     expect(card.content?.taskPrompt).toBe('Reply with SUB_OK'); // 任务书取自结构化 tasks[].task
-    void adapter.dispose();
   });
 
-  it('★ read 标题取 args.path（含行区间）：同文件全文 + 区间可区分', () => {
+  it('★ read 标题取 args.path（含行区间）：同文件全文 + 区间可区分', async () => {
     // 旧实现标题取结果首行 `[path#hash]`（不含区间）→ 两次读取显示成同一行。
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_r1',
       toolName: 'read',
       args: { path: 'src/a.ts:1-100' },
       intent: 'Read src/a.ts',
     });
-    as.handleFrame({
+    emitFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_r2',
       toolName: 'read',
@@ -569,22 +596,21 @@ describe('OmpAdapter 子代理卡关键判据', () => {
     // 后续 update/end 的结果首行是 `[path#hash]`（无区间）：标题必须保持冻结，
     // 否则卡头会在真实序列里被覆盖回旧形态。
     const envelope = { content: [{ type: 'text', text: '[src/a.ts#ABCD]\n1:const a = 1;' }] };
-    as.handleFrame({ type: 'tool_execution_update', toolCallId: 'call_r1', toolName: 'read', partialResult: envelope });
-    as.handleFrame({ type: 'tool_execution_end', toolCallId: 'call_r1', toolName: 'read', result: envelope });
+    emitFrame({ type: 'tool_execution_update', toolCallId: 'call_r1', toolName: 'read', partialResult: envelope });
+    emitFrame({ type: 'tool_execution_end', toolCallId: 'call_r1', toolName: 'read', result: envelope });
     const titles = toolCards(events, 'call_r1')
       .map((c) => c.title)
       .filter((t): t is string => t !== undefined);
     expect(titles.at(-1)).toBe('src/a.ts:1-100');
-    void adapter.dispose();
   });
 
-  it('★ 单发 task：标题取 intent 并冻结，轮转的 Running agent 进度行不得覆盖', () => {
+  it('★ 单发 task：标题取 intent 并冻结，轮转的 Running agent 进度行不得覆盖', async () => {
     // 2026-10-17 用户实测：一个 task 调用派发子代理时，引擎的 partial 文本可能轮转
     // （"Running agent A..." → "Running agent B..."）。旧实现每帧把首行写进卡标题
     // → 卡头在两个名字之间快速闪动。标题真源 = start 帧的 intent。
     // **N>1 批量派发已改为一成员一张卡（父卡抑制）**，本用例守 N<=1 的父卡路径。
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_8',
       toolName: 'task',
@@ -597,18 +623,17 @@ describe('OmpAdapter 子代理卡关键判据', () => {
       toolName: 'task',
       partialResult: { content: [{ type: 'text', text }] },
     });
-    as.handleFrame(partial('Running agent RootCauseSweep...'));
-    as.handleFrame(partial('Running agent PredicateAttack...'));
+    emitFrame(partial('Running agent RootCauseSweep...'));
+    emitFrame(partial('Running agent PredicateAttack...'));
     const titles = toolCards(events, 'call_8').map((c) => c.title);
     expect(titles[0]).toBe('Dispatching adversarial reviews');
     expect(titles.slice(1)).toEqual([undefined, undefined]); // 不覆盖 → 卡头不闪
-    void adapter.dispose();
   });
 
-  it('★ 批量派发：卡上聚合运行中的子代理 ids；一个终态后只剩其余的', () => {
+  it('★ 批量派发：卡上聚合运行中的子代理 ids；一个终态后只剩其余的', async () => {
     // 取消按钮按 `content.subagent.ids` 寻址（一张卡可能聚合批量派发的多个子代理）。
     // 终态的不列入 —— 否则按钮会对着一个已结束的 id 发取消。
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, emitFrame, events } = await makeAdapter();
     const progress = (id: string): Json => ({
       type: 'subagent_progress',
       payload: {
@@ -619,11 +644,11 @@ describe('OmpAdapter 子代理卡关键判据', () => {
         progress: { id, agent: 'reviewer', status: 'running', tokens: 1, durationMs: 1 },
       },
     });
-    as.handleFrame(progress('A'));
-    as.handleFrame(progress('B'));
+    emitFrame(progress('A'));
+    emitFrame(progress('B'));
     expect(toolCards(events, 'call_batch').at(-1)!.content?.subagent?.ids).toEqual(['A', 'B']);
 
-    as.handleFrame({
+    emitFrame({
       type: 'subagent_lifecycle',
       payload: { id: 'A', agent: 'reviewer', parentToolCallId: 'call_batch', detached: true, status: 'aborted' },
     });
@@ -634,18 +659,17 @@ describe('OmpAdapter 子代理卡关键判据', () => {
     expect(afterOne.status).toBe('in_progress');
     expect(afterOne.content?.background).toBe(true);
 
-    as.handleFrame({
+    emitFrame({
       type: 'subagent_lifecycle',
       payload: { id: 'B', agent: 'reviewer', parentToolCallId: 'call_batch', detached: true, status: 'completed' },
     });
     const afterAll = toolCards(events, 'call_batch').at(-1)!;
     expect(afterAll.status).toBe('completed'); // 最后一个运行成员终态才收卡
     expect(afterAll.content?.background).toBe(false);
-    void adapter.dispose();
   });
 
   it('★ cancelSubagent 走 cancel_subagent RPC：false = no-op 成功，拒绝则抛错；不打断主回合', async () => {
-    const { adapter, transport, events } = makeAdapter();
+    const { adapter, transport, events } = await makeAdapter();
     const sent: Json[] = [];
     let reply: Json = { success: true, data: { cancelled: true } };
     transport.request = async (cmd) => {
@@ -663,7 +687,6 @@ describe('OmpAdapter 子代理卡关键判据', () => {
     // 契约 440：单独停止某个成员**不得打断主回合** —— 适配器不得发 turn.ended / error，
     // 也不能把主回合的活性信号改掉（RPC 之外无事件）。
     expect(events.filter((e) => e.type === 'turn.ended' || e.type === 'error')).toEqual([]);
-    void adapter.dispose();
   });
 });
 
@@ -671,14 +694,16 @@ describe('OmpAdapter 子代理卡关键判据', () => {
 
 describe('OmpAdapter 宿主工具桥（回合制往返）', () => {
   it('host_tool_call → 桥 call → host_tool_result（帧级无 isError）', async () => {
-    const { adapter, as, transport } = makeAdapter();
-    as.hostTools = {
+    mockBridgeState.bridge = {
       definitions: [{ name: 'mcp__cs__ping', description: 'ping', parameters: {} }],
       has: (name: string) => name === 'mcp__cs__ping',
       call: async () => ({ content: [{ type: 'text', text: 'pong' }], details: { ok: true } }),
       close: async () => {},
     };
-    as.handleFrame({ type: 'host_tool_call', id: 'hc-1', toolCallId: 'call_9', toolName: 'mcp__cs__ping', arguments: { q: 1 } });
+    const { emitFrame, transport } = await makeAdapter({
+      hostMcpServers: [{ name: 'probe', command: 'echo', args: [] }],
+    });
+    emitFrame({ type: 'host_tool_call', id: 'hc-1', toolCallId: 'call_9', toolName: 'mcp__cs__ping', arguments: { q: 1 } });
     await flush();
     const result = transport.sent.find((f) => f.type === 'host_tool_result')!;
     expect(result).toMatchObject({
@@ -687,28 +712,26 @@ describe('OmpAdapter 宿主工具桥（回合制往返）', () => {
       result: { content: [{ type: 'text', text: 'pong' }], details: { ok: true } },
     });
     expect(result.isError).toBeUndefined();
-    void adapter.dispose();
   });
 
   it('宿主工具未注册 → 显式回 isError 结果（不静默悬挂）', async () => {
-    const { adapter, as, transport } = makeAdapter();
-    as.handleFrame({ type: 'host_tool_call', id: 'hc-2', toolName: 'mcp__cs__nope', arguments: {} });
+    const { emitFrame, transport } = await makeAdapter();
+    emitFrame({ type: 'host_tool_call', id: 'hc-2', toolName: 'mcp__cs__nope', arguments: {} });
     await flush();
     const result = transport.sent.find((f) => f.type === 'host_tool_result')!;
     expect(result.id).toBe('hc-2');
     expect(result.isError).toBe(true);
-    void adapter.dispose();
   });
 });
 
 // --------------------------------------------------------------------- 审批
 
 describe('OmpAdapter 审批 select → permission.request（选项族）', () => {
-  it('bash/edit/write 三类 title 各自出卡；旧两项帧仍 Approve/Deny（正文保真）', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame(bashApprovalSelect('a1', 'echo hi'));
-    as.handleFrame(editApprovalSelect('a2', ['a.ts', 'b.ts']));
-    as.handleFrame(writeApprovalSelect('a3', 'w.txt', 'hello'));
+  it('bash/edit/write 三类 title 各自出卡；旧两项帧仍 Approve/Deny（正文保真）', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame(bashApprovalSelect('a1', 'echo hi'));
+    emitFrame(editApprovalSelect('a2', ['a.ts', 'b.ts']));
+    emitFrame(writeApprovalSelect('a3', 'w.txt', 'hello'));
 
     const cards = permRequests(events);
     expect(cards).toHaveLength(3);
@@ -720,26 +743,24 @@ describe('OmpAdapter 审批 select → permission.request（选项族）', () =>
     expect(cards[0]!.body).toContain('echo hi');
     expect(cards[1]!.body).toContain('File: a.ts');
     expect(cards[2]!.body).toContain('Path: w.txt');
-    void adapter.dispose();
   });
 
-  it('应答回填：Approve 回 option 文本本身；取消回 cancelled（都显式发出）', () => {
-    const { adapter, as, transport } = makeAdapter();
-    as.handleFrame(bashApprovalSelect('a1', 'echo hi'));
-    as.handleFrame(bashApprovalSelect('a2', 'echo bye'));
+  it('应答回填：Approve 回 option 文本本身；取消回 cancelled（都显式发出）', async () => {
+    const { adapter, emitFrame, transport } = await makeAdapter();
+    emitFrame(bashApprovalSelect('a1', 'echo hi'));
+    emitFrame(bashApprovalSelect('a2', 'echo bye'));
     adapter.answerPermission('a1', 'Approve');
     adapter.answerPermission('a2', undefined);
     expect(uiResponses(transport)).toEqual([
       { type: 'extension_ui_response', id: 'a1', value: 'Approve' },
       { type: 'extension_ui_response', id: 'a2', cancelled: true },
     ]);
-    void adapter.dispose();
   });
 
-  it('18.14 真实三项审批：isQuestion=false、session 变体原样出卡并原样回传', () => {
-    const { adapter, as, events, transport } = makeAdapter();
+  it('18.14 真实三项审批：isQuestion=false、session 变体原样出卡并原样回传', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     // 真机 18.14.0 形态：审批选项族带 session 变体，绝不是提问卡。
-    as.handleFrame({
+    emitFrame({
       type: 'extension_ui_request',
       id: 'a-18-14',
       method: 'select',
@@ -772,13 +793,13 @@ describe('OmpAdapter 审批 select → permission.request（选项族）', () =>
       requestId: 'a-18-14',
       optionId: 'Approve Shell for this session',
     });
-    void adapter.dispose();
   });
 
-  it('YOLO / 无人值守自动批准仍回确切 Approve（不选 session 变体、也不出卡）', () => {
-    for (const opts of [{ permissionMode: 'yolo' }, { unattended: true }]) {
-      const { adapter, as, events, transport } = makeAdapter(opts);
-      as.handleFrame({
+  it('YOLO / 无人值守自动批准仍回确切 Approve（不选 session 变体、也不出卡）', async () => {
+    const variants: Array<Partial<OmpAdapterOptions>> = [{ permissionMode: 'yolo' }, { unattended: true }];
+    for (const opts of variants) {
+      const { adapter, emitFrame, events, transport } = await makeAdapter(opts);
+      emitFrame({
         type: 'extension_ui_request',
         id: 'auto-1',
         method: 'select',
@@ -789,13 +810,12 @@ describe('OmpAdapter 审批 select → permission.request（选项族）', () =>
       expect(uiResponses(transport)).toEqual([
         { type: 'extension_ui_response', id: 'auto-1', value: 'Approve' },
       ]);
-      void adapter.dispose();
-    }
+      }
   });
 
-  it('提问选项混入时 fail-closed：仍走提问卡（isQuestion=true），不当审批吞掉', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({
+  it('提问选项混入时 fail-closed：仍走提问卡（isQuestion=true），不当审批吞掉', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({
       type: 'extension_ui_request',
       id: 'q-1',
       method: 'select',
@@ -805,7 +825,6 @@ describe('OmpAdapter 审批 select → permission.request（选项族）', () =>
     const cards = permRequests(events);
     expect(cards).toHaveLength(1);
     expect(cards[0]!.isQuestion).toBe(true);
-    void adapter.dispose();
   });
 });
 
@@ -813,7 +832,7 @@ describe('OmpAdapter 审批 select → permission.request（选项族）', () =>
 
 describe('OmpAdapter P1 评审修复锚点', () => {
   it('[m1] cancel 读被扣留输入的**真实字段** steering/followUp（读 withdrawn 的留痕永不触发）', async () => {
-    const { adapter, transport } = makeAdapter();
+    const { adapter, transport } = await makeAdapter();
     const info = vi.spyOn(log, 'info').mockImplementation(() => undefined);
     transport.request = async (command) => {
       transport.requests.push(command);
@@ -832,63 +851,69 @@ describe('OmpAdapter P1 评审修复锚点', () => {
     expect(hit).toBeDefined();
     expect(hit?.[2]).toMatchObject({ count: 3, steering: 2, followUp: 1, truncated: true });
     info.mockRestore();
-    void adapter.dispose();
   });
 
   it('[m2] 换审批档重启后重放会话级握手（set_subagent_subscription + set_ask_dialog 不再漏）', async () => {
-    const { adapter, as, transport } = makeAdapter();
-    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
-    as.spawnEngine = vi.fn(async () => {
-      as.transport = transport;
-      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
-      return as.spawnOptions().permissionMode;
-    });
+    const { adapter, transport } = await makeAdapter({ sessionFile: '/tmp/omp-fixture/session.jsonl' });
     await adapter.setMode('yolo');
     const types = transport.requests.map((r) => r.type);
     expect(types).toContain('get_state');
     expect(transport.requests.some((r) => r.type === 'set_subagent_subscription' && r.level === 'events')).toBe(true);
     expect(transport.requests.some((r) => r.type === 'set_ask_dialog' && r.enabled === true)).toBe(true);
-    void adapter.dispose();
   });
 
-  it('[m3] 宿主工具结果超 1MiB 出站预算 → 收敛为显式 isError（绝不静默丢帧挂死回合）', () => {
-    const { adapter, as, transport } = makeAdapter();
+  it('[m3] 宿主工具结果超 1MiB 出站预算 → 收敛为显式 isError（绝不静默丢帧挂死回合）', async () => {
     const small = { content: [{ type: 'text', text: 'ok' }] };
-    as.sendHostToolResult('c1', small);
+    const huge = { content: [{ type: 'text', text: 'x'.repeat(2 * 1024 * 1024) }] };
+    mockBridgeState.bridge = {
+      definitions: [{ name: 'mcp__cs__small' }, { name: 'mcp__cs__huge' }],
+      has: (name: string) => name === 'mcp__cs__small' || name === 'mcp__cs__huge',
+      call: async (name: string) => (name === 'mcp__cs__small' ? small : huge),
+      close: async () => {},
+    };
+    const { emitFrame, transport } = await makeAdapter({
+      hostMcpServers: [{ name: 'probe', command: 'echo', args: [] }],
+    });
+    emitFrame({ type: 'host_tool_call', id: 'c1', toolCallId: 'call_s', toolName: 'mcp__cs__small', arguments: {} });
+    await flush();
     const passthrough = transport.sent.at(-1)!;
     expect(passthrough.type).toBe('host_tool_result');
     expect(passthrough.isError).toBeUndefined();
 
-    const huge = { content: [{ type: 'text', text: 'x'.repeat(2 * 1024 * 1024) }] };
-    as.sendHostToolResult('c2', huge);
+    emitFrame({ type: 'host_tool_call', id: 'c2', toolCallId: 'call_h', toolName: 'mcp__cs__huge', arguments: {} });
+    await flush();
     const truncated = transport.sent.at(-1)!;
     expect(truncated.type).toBe('host_tool_result');
     expect(truncated.isError).toBe(true);
     // 通告文本按语言本地化；断言与预算值绑定的锚点（不锁死中英文）。
     expect(String((truncated.result as { content: Array<{ text: string }> }).content[0]!.text)).toContain('1048576');
-    void adapter.dispose();
   });
 
-  it('[m4] 连续两轮 awaitingAsyncWork 都能登记（合成 key 带代级，tombstone 不再吞第二轮）', () => {
-    const { adapter, as } = makeAdapter();
-    as.handleFrame({ type: 'agent_start' });
-    as.handleFrame({ type: 'agent_end', awaitingAsyncWork: true, isTerminal: false });
-    expect(as.bgLedger.alive).toBe(1);
-    as.handleFrame({ type: 'session_settled' });
-    expect(as.bgLedger.alive).toBe(0);
+  it('[m4] 连续两轮 awaitingAsyncWork 都能登记（合成 key 带代级，tombstone 不再吞第二轮）', async () => {
+    const { emitFrame, events } = await makeAdapter();
+    const lastBgAlive = () =>
+      events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status').at(-1)?.alive;
+    emitFrame({ type: 'agent_start' });
+    emitFrame({ type: 'agent_end', awaitingAsyncWork: true, isTerminal: false });
+    expect(lastBgAlive()).toBe(1);
+    emitFrame({ type: 'session_settled' });
+    expect(lastBgAlive()).toBe(0);
     // 第二轮：若 key 固定，tombstone 会在这里把 register 拒掉 → alive 恒 0（旧 bug）。
-    as.handleFrame({ type: 'agent_start' });
-    as.handleFrame({ type: 'agent_end', awaitingAsyncWork: true, isTerminal: false });
-    expect(as.bgLedger.alive).toBe(1);
-    void adapter.dispose();
+    emitFrame({ type: 'agent_start' });
+    emitFrame({ type: 'agent_end', awaitingAsyncWork: true, isTerminal: false });
+    expect(lastBgAlive()).toBe(1);
   });
 
   it('[m5] 思考档值域校验 + get_state 回读实证（越域 / 回读不符都记 thinking-level-silent）', async () => {
-    const { adapter, as, transport } = makeAdapter();
+    const { adapter, emitFrame, transport } = await makeAdapter();
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
-    as.modelEfforts = ['low', 'medium', 'high'];
+    emitFrame({ type: 'config_update', model: { provider: 'p', id: 'm', thinking: { efforts: ['low', 'medium', 'high'] } } });
 
-    await as.applyThinkingLevel('ultra');
+    const p1 = adapter.prompt('hi', undefined, 'ultra');
+    await flush();
+    const req1 = transport.requests.find((r) => r.type === 'prompt')!;
+    emitFrame(promptResultOk(String(req1.id)));
+    await p1;
     expect(record).toHaveBeenCalledWith(
       'omp',
       'protocol-mismatch',
@@ -902,7 +927,11 @@ describe('OmpAdapter P1 评审修复锚点', () => {
       if (command.type === 'get_state') return { success: true, data: { thinkingLevel: 'low' } };
       return { success: true, data: {} };
     };
-    await as.applyThinkingLevel('high');
+    const p2 = adapter.prompt('hi', undefined, 'high');
+    await flush();
+    const req2 = transport.requests.filter((r) => r.type === 'prompt').at(-1)!;
+    emitFrame(promptResultOk(String(req2.id)));
+    await p2;
     expect(record).toHaveBeenCalledWith(
       'omp',
       'protocol-mismatch',
@@ -910,51 +939,60 @@ describe('OmpAdapter P1 评审修复锚点', () => {
       expect.anything(),
     );
     record.mockRestore();
-    void adapter.dispose();
   });
 
   it('[m6] 看门狗强杀必须收口：reject 在途 prompt + turn.ended（不再永久悬挂）', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter({ turnTimeoutMin: 1 });
+    vi.useFakeTimers();
     const p = adapter.prompt('hi');
-    await flush();
+    const rejected = expect(p).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(0);
     expect(turnEnds(events)).toHaveLength(0);
 
-    as.onTurnWatchdogKill();
-    await expect(p).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(76_000);
+    await rejected;
     expect(turnEnds(events)).toHaveLength(1);
     expect(turnEnds(events)[0]!.stopReason).toBe('error');
     expect(transport.disposed).toBe(1);
-    void adapter.dispose();
   });
 
-  it('[m7] 引擎自身撤销对话框（cancel{targetId}）必须成对 resume 看门狗', () => {
-    const { adapter, as } = makeAdapter();
-    const resume = vi.spyOn(as.turnWatchdog, 'resume');
-    as.handleFrame(bashApprovalSelect('req-1', 'echo a'));
-    resume.mockClear();
-    as.handleFrame({ type: 'extension_ui_request', id: 'x', method: 'cancel', targetId: 'req-1' });
-    expect(resume).toHaveBeenCalled();
-    // 未命中的 cancel 不无谓 resume（幂等但语义清晰）。
-    resume.mockClear();
-    as.handleFrame({ type: 'extension_ui_request', id: 'y', method: 'cancel', targetId: 'no-such' });
-    expect(resume).not.toHaveBeenCalled();
-    resume.mockRestore();
-    void adapter.dispose();
+  it('[m7] 引擎自身撤销对话框（cancel{targetId}）必须成对 resume 看门狗', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter({ turnTimeoutMin: 1 });
+    vi.useFakeTimers();
+    const p = adapter.prompt('hi');
+    p.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    emitFrame(bashApprovalSelect('req-1', 'echo a'));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-idle-timeout')).toBe(false);
+
+    // 未命中的 cancel 不无谓 resume（仍保持暂停态）。
+    emitFrame({ type: 'extension_ui_request', id: 'y', method: 'cancel', targetId: 'no-such' });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-idle-timeout')).toBe(false);
+
+    emitFrame({ type: 'extension_ui_request', id: 'x', method: 'cancel', targetId: 'req-1' });
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-idle-timeout')).toBe(true);
+
+    emitFrame(promptResultOk(promptId));
+    await p;
   });
 
-  it('[m10] host_uri_request 显式回 isError（不让引擎悬挂）；tool_stream_update 归 DEFERRED 不刷 unknown-event', () => {
-    const { adapter, as, transport } = makeAdapter();
+  it('[m10] host_uri_request 显式回 isError（不让引擎悬挂）；tool_stream_update 归 DEFERRED 不刷 unknown-event', async () => {
+    const { adapter, emitFrame, transport } = await makeAdapter();
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
-    as.handleFrame({ type: 'host_uri_request', id: 'u1', operation: 'read', url: 'file:///x' });
+    emitFrame({ type: 'host_uri_request', id: 'u1', operation: 'read', url: 'file:///x' });
     const sent = transport.sent.find((f) => f.type === 'host_uri_result');
     expect(sent).toMatchObject({ id: 'u1', isError: true, error: 'Cyberslots publishes no URI schemes' });
     expect(record).toHaveBeenCalledWith('omp', 'rejected-method', 'host-uri-scheme-unsupported', expect.anything());
 
     record.mockClear();
-    as.handleFrame({ type: 'tool_stream_update', toolCallId: 't', toolName: 'bash' });
+    emitFrame({ type: 'tool_stream_update', toolCallId: 't', toolName: 'bash' });
     expect(record.mock.calls.some((c) => String(c[2]).includes('frame:tool_stream_update'))).toBe(false);
     record.mockRestore();
-    void adapter.dispose();
   });
 });
 
@@ -962,10 +1000,10 @@ describe('OmpAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.updat
   const plans = (events: EngineEvent[]) =>
     events.filter((e): e is Extract<EngineEvent, { type: 'plan.update' }> => e.type === 'plan.update');
 
-  it('todo_reminder → plan.update（回合已开时按回合级投递，不全被吞成 DEFERRED）', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'agent_start' });
-    as.handleFrame({
+  it('todo_reminder → plan.update（回合已开时按回合级投递，不全被吞成 DEFERRED）', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'agent_start' });
+    emitFrame({
       type: 'todo_reminder',
       todos: [{ content: 'alpha', status: 'in_progress' }, { content: 'beta', status: 'pending' }],
       attempt: 1,
@@ -979,22 +1017,20 @@ describe('OmpAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.updat
     // 回合已开 → **不**带 sessionLevel（属于该回合的待办卡，进消息流）。
     expect(plan.sessionLevel).toBeUndefined();
     expect(plan.turnId).toBeGreaterThan(0);
-    void adapter.dispose();
   });
 
-  it('todo_reminder 无回合在飞 → 会话级回填卡（不凭空开回合喂假看门狗）', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'todo_reminder', todos: [{ content: 'only', status: 'pending' }], attempt: 1 });
+  it('todo_reminder 无回合在飞 → 会话级回填卡（不凭空开回合喂假看门狗）', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'todo_reminder', todos: [{ content: 'only', status: 'pending' }], attempt: 1 });
     const plan = plans(events).at(-1)!;
     expect(plan).toMatchObject({ turnId: 0, sessionLevel: true });
     // 未开回合：不得因为一条待办提醒就造出 turn.started（否则看门狗会在无收口回合上误报）。
     expect(events.some((e) => e.type === 'turn.started')).toBe(false);
-    void adapter.dispose();
   });
 
-  it('TodoStatus 5 值 → PlanEntry 3 值：blocked→pending、abandoned 如实丢弃、空清单=清空', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({
+  it('TodoStatus 5 值 → PlanEntry 3 值：blocked→pending、abandoned 如实丢弃、空清单=清空', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({
       type: 'todo_reminder',
       todos: [
         { content: 'blocked-one', status: 'blocked', blocker: '等上游' },
@@ -1010,18 +1046,16 @@ describe('OmpAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.updat
       { content: 'done-one', status: 'completed' },
     ]);
     // 空清单 = 清空（`entries: []` 让行条自行收起，与 kimi/dsh 同解）。
-    as.handleFrame({ type: 'todo_reminder', todos: [], attempt: 2 });
+    emitFrame({ type: 'todo_reminder', todos: [], attempt: 2 });
     expect(plans(events).at(-1)!.entries).toEqual([]);
-    void adapter.dispose();
   });
 
-  it('todo_auto_clear 无 emitter（结构不可达）→ 归 DEFERRED，不刷 unknown-event 审计', () => {
-    const { adapter, as } = makeAdapter();
+  it('todo_auto_clear 无 emitter（结构不可达）→ 归 DEFERRED，不刷 unknown-event 审计', async () => {
+    const { emitFrame } = await makeAdapter();
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
-    as.handleFrame({ type: 'todo_auto_clear' });
+    emitFrame({ type: 'todo_auto_clear' });
     expect(record.mock.calls.some((c) => String(c[2]).includes('frame:todo_auto_clear'))).toBe(false);
     record.mockRestore();
-    void adapter.dispose();
   });
 });
 
@@ -1041,31 +1075,78 @@ describe('OmpAdapter 恢复路径的模型兜底', () => {
   it('★ 无 modelId 且带恢复路径 → 取目录首项补上（否则 omp 拒绝恢复并退出）', async () => {
     const { dir, file } = makeResumeFile();
     catalogState.models = [{ slug: 'p/x', provider: 'p', modelID: 'x' }];
-    const { adapter, as } = makeAdapter({ resumeSessionId: file });
-    await as.ensureResumeModel();
-    expect(as.spawnOptions().modelId).toBe('p/x');
+    const { transport } = await makeAdapter({ resumeSessionId: file });
+    const args = transport.initialArgs;
+    expect(args).toContain('--model');
+    expect(args[args.indexOf('--model') + 1]).toBe('p/x');
     // 恢复路径本身不被破坏（历史仍走原生恢复）。
-    expect(as.spawnOptions().resumeSessionId).toBe(file);
-    void adapter.dispose();
+    expect(args).toContain('--session');
+    expect(args[args.indexOf('--session') + 1]).toBe(file);
     rmSync(dir, { recursive: true, force: true });
   });
 
   it('构造期已有 modelId → 目录兜底不覆盖（CS 权威值优先）', async () => {
     const { dir, file } = makeResumeFile();
-    catalogState.models = [{ slug: 'p/x', provider: 'p', modelID: 'x' }];
-    const { adapter, as } = makeAdapter({ resumeSessionId: file, modelId: 'google-antigravity/gemini-3.8-flash' });
-    await as.ensureResumeModel();
-    expect(as.spawnOptions().modelId).toBe('google-antigravity/gemini-3.8-flash');
-    void adapter.dispose();
+    catalogState.models = [
+      { slug: 'p/x', provider: 'p', modelID: 'x' },
+      { slug: 'google-antigravity/gemini-3.8-flash', provider: 'google-antigravity', modelID: 'gemini-3.8-flash' },
+    ];
+    const { transport } = await makeAdapter({ resumeSessionId: file, modelId: 'google-antigravity/gemini-3.8-flash' });
+    const args = transport.initialArgs;
+    expect(args[args.indexOf('--model') + 1]).toBe('google-antigravity/gemini-3.8-flash');
     rmSync(dir, { recursive: true, force: true });
   });
 
   it('无恢复路径（新会话）→ 不触发兜底（模型由 CS 下发/引擎默认决定）', async () => {
     catalogState.models = [{ slug: 'p/x', provider: 'p', modelID: 'x' }];
-    const { adapter, as } = makeAdapter({});
-    await as.ensureResumeModel();
-    expect(as.spawnOptions().modelId).toBeUndefined();
-    void adapter.dispose();
+    const { transport } = await makeAdapter({});
+    expect(transport.initialArgs).not.toContain('--model');
+  });
+
+  it('会话文件自带可用 model_change → 优先恢复会话原模型，不盲切目录首项', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omp-resume-saved-'));
+    const file = join(dir, 's.jsonl');
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({ type: 'session', version: 3, id: 's' }),
+        JSON.stringify({ type: 'model_change', model: 'google-vertex/gemini-3.1-pro-preview', role: 'default' }),
+      ].join('\n') + '\n',
+    );
+    catalogState.models = [
+      { slug: 'google-vertex/claude-fable-5-1@default', provider: 'google-vertex', modelID: 'claude-fable-5-1@default' },
+      { slug: 'google-vertex/gemini-3.1-pro-preview', provider: 'google-vertex', modelID: 'gemini-3.1-pro-preview' },
+    ];
+    try {
+      const { transport } = await makeAdapter({ resumeSessionId: file });
+      const args = transport.initialArgs;
+      expect(args[args.indexOf('--model') + 1]).toBe('google-vertex/gemini-3.1-pro-preview');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('会话文件模型为 unknown/unknown 或已下线 → 回退目录首项（防恢复崩溃）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omp-resume-unknown-'));
+    const file = join(dir, 's.jsonl');
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({ type: 'session', version: 3, id: 's' }),
+        JSON.stringify({ type: 'message', message: { role: 'assistant', provider: 'unknown', model: 'unknown' } }),
+      ].join('\n') + '\n',
+    );
+    catalogState.models = [
+      { slug: 'p/x', provider: 'p', modelID: 'x' },
+      { slug: 'p/y', provider: 'p', modelID: 'y' },
+    ];
+    try {
+      const { transport } = await makeAdapter({ resumeSessionId: file });
+      const args = transport.initialArgs;
+      expect(args[args.indexOf('--model') + 1]).toBe('p/x');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1073,17 +1154,17 @@ describe('OmpAdapter 工具调用前单点占位正文', () => {
   const bodyText = (events: EngineEvent[]): string[] =>
     events.flatMap((e) => (e.type === 'text.delta' || e.type === 'thinking.delta' ? [e.text] : []));
 
-  it('★ 真机形态：同一 messageId 的 thinking/text 单点 + toolCall → 不产正文，只产工具卡', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('★ 真机形态：同一 messageId 的 thinking/text 单点 + toolCall → 不产正文，只产工具卡', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
     for (const eventType of ['thinking_delta', 'text_delta']) {
-      as.handleFrame({
+      emitFrame({
         type: 'message_update',
         messageId: 'msg-9',
         assistantMessageEvent: { type: eventType, delta: '.' },
       });
     }
     expect(bodyText(events)).toEqual([]);
-    as.handleFrame({
+    emitFrame({
       type: 'message_end',
       message: {
         role: 'assistant',
@@ -1095,49 +1176,44 @@ describe('OmpAdapter 工具调用前单点占位正文', () => {
         stopReason: 'toolUse',
       },
     });
-    as.handleFrame({ type: 'tool_execution_start', toolCallId: 'read_47', toolName: 'read', args: { path: 'src/a.ts' } });
+    emitFrame({ type: 'tool_execution_start', toolCallId: 'read_47', toolName: 'read', args: { path: 'src/a.ts' } });
     expect(bodyText(events)).toEqual([]);
     expect(toolCards(events, 'read_47')).toHaveLength(1);
-    void adapter.dispose();
   });
 
-  it('message_end 缺 content 时以 stopReason:toolUse 为工具证据，仍不提前放行', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'message_update', messageId: 'msg-8', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
-    as.handleFrame(assistantMessageEnd({}));
+  it('message_end 缺 content 时以 stopReason:toolUse 为工具证据，仍不提前放行', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'message_update', messageId: 'msg-8', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    emitFrame(assistantMessageEnd({}));
     expect(bodyText(events)).toEqual([]);
-    void adapter.dispose();
   });
 
-  it('message_end 缺席：tool_execution_start 是独立丢弃证据', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'message_update', messageId: 'msg-7', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
-    as.handleFrame({ type: 'tool_execution_start', toolCallId: 'bash_46', toolName: 'bash', args: { command: 'git diff' } });
+  it('message_end 缺席：tool_execution_start 是独立丢弃证据', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'message_update', messageId: 'msg-7', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    emitFrame({ type: 'tool_execution_start', toolCallId: 'bash_46', toolName: 'bash', args: { command: 'git diff' } });
     expect(bodyText(events)).toEqual([]);
-    void adapter.dispose();
   });
 
-  it('普通句末独立点 delta 立即放行；无工具的单点回答在 message_end 补发', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '已完成' } });
-    as.handleFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+  it('普通句末独立点 delta 立即放行；无工具的单点回答在 message_end 补发', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '已完成' } });
+    emitFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
     expect(bodyText(events)).toEqual(['已完成', '.']);
 
-    as.handleFrame({ type: 'message_update', messageId: 'msg-dot', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    emitFrame({ type: 'message_update', messageId: 'msg-dot', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
     expect(bodyText(events)).toEqual(['已完成', '.']);
-    as.handleFrame({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '.' }], stopReason: 'stop' } });
+    emitFrame({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '.' }], stopReason: 'stop' } });
     expect(bodyText(events)).toEqual(['已完成', '.', '.']);
-    void adapter.dispose();
   });
 
-  it('message_end 与工具都缺席时，回合收尾冲刷正常单点，不丢尾段', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'message_update', messageId: 'msg-tail', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+  it('message_end 与工具都缺席时，回合收尾冲刷正常单点，不丢尾段', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'message_update', messageId: 'msg-tail', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
     expect(bodyText(events)).toEqual([]);
-    as.handleFrame({ type: 'session_settled' });
+    emitFrame({ type: 'session_settled' });
     expect(bodyText(events)).toEqual(['.']);
     expect(turnEnds(events)).toHaveLength(1);
-    void adapter.dispose();
   });
 });
 
@@ -1147,7 +1223,7 @@ describe('OmpAdapter 工具调用前单点占位正文', () => {
 
 describe('OmpAdapter conformance fixture 来源锚点', () => {
   it('compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     // 手动压缩**零事件审计**（32 报告 §06c）：起卡只能由「命令发起」表达，成败由响应归一；
     // 回执只带 `tokensBefore`（无 tokensAfter），标题按它成文。
     transport.request = async (cmd) => {
@@ -1163,22 +1239,20 @@ describe('OmpAdapter conformance fixture 来源锚点', () => {
     expect(cards.some((c) => c.status === 'completed')).toBe(true);
     // 压缩回合必须以 background 收尾 —— 否则渲染层拿旧 usage 反复触发自动压缩（死循环）。
     expect(turnEnds(events).at(-1)).toMatchObject({ stopReason: 'background' });
-    void adapter.dispose();
   });
 
-  it('thinking_level_changed → thinking.update（带档位值域；生效只认事件）', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('thinking_level_changed → thinking.update（带档位值域；生效只认事件）', async () => {
+    const { emitFrame, events } = await makeAdapter();
     // `set_thinking_level` **无 data 回执**（32 报告 §06i）→「生效」只能由事件观察；
     // 值域随模型变化，故事件必须带 available（渲染层据此渲染档位）。
-    as.modelEfforts = ['low', 'medium', 'high'];
-    as.handleFrame({ type: 'thinking_level_changed', thinkingLevel: 'high' });
+    emitFrame({ type: 'config_update', model: { provider: 'p', id: 'm', thinking: { efforts: ['low', 'medium', 'high'] } } });
+    emitFrame({ type: 'thinking_level_changed', thinkingLevel: 'high' });
     const t = events.filter((e): e is ThinkingUpdate => e.type === 'thinking.update');
     expect(t.length).toBeGreaterThan(0);
     expect(t[0]).toMatchObject({ current: 'high', available: ['low', 'medium', 'high'] });
     // 无 thinkingLevel 的帧不臆断：不产事件（宁缺勿猜）。
-    as.handleFrame({ type: 'thinking_level_changed' });
+    emitFrame({ type: 'thinking_level_changed' });
     expect(events.filter((e) => e.type === 'thinking.update').length).toBe(t.length);
-    void adapter.dispose();
   });
 });
 
@@ -1198,7 +1272,7 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
     events.filter((e): e is ToolUpsert => e.type === 'tool.upsert' && e.toolKind === 'compact');
 
   it('★ 手动压缩：回执 tokensBefore + 压缩后 contextUsage → before (pct) → after (pct) · 释放 X', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       if (cmd.type === 'compact') return { success: true, data: { tokensBefore: 310_210 } };
@@ -1228,11 +1302,10 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
       used: 41_893,
       size: 1_000_000,
     });
-    void adapter.dispose();
   });
 
   it('★ 压缩后水位补读失败：只报前值、绝不编造 after（不冒认「释放」）', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       if (cmd.type === 'compact') return { success: true, data: { tokensBefore: 310_210 } };
@@ -1247,11 +1320,10 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
     expect(parsed?.beforeTokens).toBeUndefined();
     expect(parsed?.afterTokens).toBeUndefined();
     expect(parsed?.savedTokens).toBeUndefined();
-    void adapter.dispose();
   });
 
   it('★ 自动压缩：auto_compaction_end 同样补读后值（标准自动压缩形态，收卡在补读之后）', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       if (cmd.type === 'get_session_stats') {
@@ -1259,18 +1331,17 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
       }
       return { success: true, data: {} };
     };
-    as.handleFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
-    as.handleFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 49_796 } });
+    emitFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
+    emitFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 49_796 } });
     // 收卡排在补读之后（异步）→ 让补读链路跑完再断言。
     await flush();
     const card = compactCards(events).at(-1);
     expect(card?.status).toBe('completed');
     expect(card?.title).toBe('已自动压缩上下文：49.8k (24.9%) → 6.7k (3.4%) · 释放 43.1k (21.5%)');
-    void adapter.dispose();
   });
 
   it('★ 失败回合的自动压缩（实拍 tokensBefore:0）：不拿 0 当前值编造「0 → N」', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       if (cmd.type === 'get_session_stats') {
@@ -1279,14 +1350,13 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
       return { success: true, data: {} };
     };
     // 28 号 §4 附注：失败回合 usage 全 0 → result.tokensBefore 恒为 0。
-    as.handleFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
-    as.handleFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 0 } });
+    emitFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
+    emitFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 0 } });
     await flush();
     const card = compactCards(events).at(-1);
     expect(card?.status).toBe('completed');
     // 0 是「未知」而非「压了 0」→ 退化为纯标记（卡面不铺自相矛盾的前后对比）。
     expect(card?.title).toBe('已自动压缩上下文');
-    void adapter.dispose();
   });
 });
 
@@ -1305,7 +1375,7 @@ describe('OmpAdapter 手动压缩三分类', () => {
     events.filter((e): e is ToolUpsert => e.type === 'tool.upsert' && e.toolKind === 'compact');
 
   it('★ noop：canceled「未发生压缩」+ 中性文案上抛（renderer 降级 info toast）', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       // 实验压缩路径的变体：证明前缀锚定而非整串枚举。
@@ -1317,11 +1387,10 @@ describe('OmpAdapter 手动压缩三分类', () => {
     expect(card?.title).toBe('未发生压缩');
     // noop 回合同样必须 background 收尾（渲染层不得拿旧水位重复触发自动压缩）。
     expect(turnEnds(events).at(-1)).toMatchObject({ stopReason: 'background' });
-    void adapter.dispose();
   });
 
   it('★ 中止：canceled「已中止压缩上下文」，不上抛（主动取消不是故障）', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       return { success: false, error: 'Compaction cancelled' };
@@ -1331,11 +1400,10 @@ describe('OmpAdapter 手动压缩三分类', () => {
     expect(card?.status).toBe('canceled');
     expect(card?.title).toBe('已中止压缩上下文');
     expect(turnEnds(events).at(-1)).toMatchObject({ stopReason: 'background' });
-    void adapter.dispose();
   });
 
   it('★ 真失败：failed 红卡 + 引擎原文（绝不冒认成功）', async () => {
-    const { adapter, events, transport } = makeAdapter();
+    const { adapter, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       return { success: false, error: 'summarizer unavailable' };
@@ -1345,7 +1413,6 @@ describe('OmpAdapter 手动压缩三分类', () => {
     expect(card?.status).toBe('failed');
     expect(card?.title).toBe('summarizer unavailable');
     expect(turnEnds(events).at(-1)).toMatchObject({ stopReason: 'background' });
-    void adapter.dispose();
   });
 });
 
@@ -1365,10 +1432,10 @@ const assistantEnd = (messageId: string, content: Json[]): Json => ({
 });
 
 describe('★ narration：引擎把「写给用户的正文」当思考块返回', () => {
-  it('message_end 里 narration:true 的思考块 → 下发 thinking.promote（带 messageId 供折叠层命中）', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'agent_start' });
-    as.handleFrame(
+  it('message_end 里 narration:true 的思考块 → 下发 thinking.promote（带 messageId 供折叠层命中）', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'agent_start' });
+    emitFrame(
       assistantEnd('msg-1', [
         { type: 'thinking', thinking: '先想想…' },
         { type: 'thinking', thinking: '这是答复', narration: true },
@@ -1378,21 +1445,19 @@ describe('★ narration：引擎把「写给用户的正文」当思考块返回
     expect(promotes(events)).toEqual([
       { type: 'thinking.promote', turnId: 1, text: '这是答复', messageId: 'msg-1' },
     ]);
-    void adapter.dispose();
   });
 
-  it('不带 narration 的思考块一律不动（推理保持折叠）', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'agent_start' });
-    as.handleFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '纯推理' }]));
+  it('不带 narration 的思考块一律不动（推理保持折叠）', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'agent_start' });
+    emitFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '纯推理' }]));
     expect(promotes(events)).toEqual([]);
-    void adapter.dispose();
   });
 
-  it('相邻两个 narration 块按**倒序**下发（折叠层靠后缀依次切开，最终正文顺序不变）', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'agent_start' });
-    as.handleFrame(
+  it('相邻两个 narration 块按**倒序**下发（折叠层靠后缀依次切开，最终正文顺序不变）', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'agent_start' });
+    emitFrame(
       assistantEnd('msg-1', [
         { type: 'thinking', thinking: '推理' },
         { type: 'thinking', thinking: '第一段', narration: true },
@@ -1400,25 +1465,23 @@ describe('★ narration：引擎把「写给用户的正文」当思考块返回
       ]),
     );
     expect(promotes(events).map((e) => e.text)).toEqual(['第二段', '第一段']);
-    void adapter.dispose();
   });
 
-  it('空文本的 narration 块不下发（不产生空正文段）', () => {
-    const { adapter, as, events } = makeAdapter();
-    as.handleFrame({ type: 'agent_start' });
-    as.handleFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '', narration: true }]));
+  it('空文本的 narration 块不下发（不产生空正文段）', async () => {
+    const { adapter, emitFrame, events } = await makeAdapter();
+    emitFrame({ type: 'agent_start' });
+    emitFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '', narration: true }]));
     expect(promotes(events)).toEqual([]);
-    void adapter.dispose();
   });
 });
 
 describe('★ prompt_result 结构化失败字段（retryable / code / httpStatus）', () => {
   const failPrompt = async (error: Json): Promise<EngineEvent[]> => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const p = adapter.prompt('x');
     await flush();
     const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
-    as.handleFrame({
+    emitFrame({
       type: 'prompt_result',
       id: promptId,
       agentInvoked: true,
@@ -1427,7 +1490,6 @@ describe('★ prompt_result 结构化失败字段（retryable / code / httpStatu
       error,
     });
     await p;
-    void adapter.dispose();
     return events;
   };
 
@@ -1472,12 +1534,12 @@ describe('★ 引擎自动重试与 dispose 的结清顺序', () => {
       .filter((type) => type === 'turn.retry.recovered' || type === 'turn.retry.exhausted' || type === 'turn.retry.cancelled');
 
   it('正常回合：recovered 在 turn.ended 之前，且 attempts 取 auto_retry_start', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const pending = adapter.prompt('retry-normal');
     await flush();
     const promptId = String(transport.requests.find((request) => request.type === 'prompt')!.id);
-    as.handleFrame({ type: 'auto_retry_start', attempt: 2, maxAttempts: 4, delayMs: 5, errorMessage: 'rate limited' });
-    as.handleFrame(promptResultOk(promptId));
+    emitFrame({ type: 'auto_retry_start', attempt: 2, maxAttempts: 4, delayMs: 5, errorMessage: 'rate limited' });
+    emitFrame(promptResultOk(promptId));
     await pending;
 
     const recoveredIndex = events.findIndex((event) => event.type === 'turn.retry.recovered');
@@ -1486,16 +1548,15 @@ describe('★ 引擎自动重试与 dispose 的结清顺序', () => {
     expect(recoveredIndex).toBeLessThan(endedIndex);
     expect(events[recoveredIndex]).toMatchObject({ attempts: 2, source: 'engine' });
     expect(turnEnds(events)[0]!.stopReason).toBe('end_turn');
-    void adapter.dispose();
   });
 
   it('error 回合：exhausted 在 turn.ended 之前，attempts ≥ 1', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const pending = adapter.prompt('retry-error');
     await flush();
     const promptId = String(transport.requests.find((request) => request.type === 'prompt')!.id);
-    as.handleFrame({ type: 'auto_retry_start', attempt: 3, maxAttempts: 3, delayMs: 5, errorMessage: 'upstream 529' });
-    as.handleFrame(promptResultError(promptId));
+    emitFrame({ type: 'auto_retry_start', attempt: 3, maxAttempts: 3, delayMs: 5, errorMessage: 'upstream 529' });
+    emitFrame(promptResultError(promptId));
     await pending;
 
     const exhaustedIndex = events.findIndex((event) => event.type === 'turn.retry.exhausted');
@@ -1504,15 +1565,14 @@ describe('★ 引擎自动重试与 dispose 的结清顺序', () => {
     expect(exhaustedIndex).toBeLessThan(endedIndex);
     expect(events[exhaustedIndex]).toMatchObject({ attempts: 3, source: 'engine' });
     expect(turnEnds(events)[0]!.stopReason).toBe('error');
-    void adapter.dispose();
   });
 
   it('cancelEngineRetry：先发 cancelled 再 abort_retry；清 id 后不重复结算', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
     const pending = adapter.prompt('retry-cancel');
     await flush();
     const promptId = String(transport.requests.find((request) => request.type === 'prompt')!.id);
-    as.handleFrame({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 5, errorMessage: 'rate limited' });
+    emitFrame({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 5, errorMessage: 'rate limited' });
     // 在 abort_retry 发出那一刻检查：cancelled 必须已经 emit（不能先清 id 再发事件）。
     const originalRequest = transport.request.bind(transport);
     let eventsAtAbort: EngineEvent[] | undefined;
@@ -1528,21 +1588,20 @@ describe('★ 引擎自动重试与 dispose 的结清顺序', () => {
     await adapter.cancelEngineRetry(); // 已清 id：no-op，不再发事件
     expect(retryEventTypes(events)).toEqual(['turn.retry.cancelled']);
 
-    as.handleFrame(promptResultOk(promptId));
+    emitFrame(promptResultOk(promptId));
     await pending;
     expect(retryEventTypes(events)).toEqual(['turn.retry.cancelled']);
-    void adapter.dispose();
   });
 
   it('dispose：在途 turn 以 cancelled 结清，重试 cancelled 在 turn.ended 前，prompt resolve', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, emitFrame, events } = await makeAdapter();
     const pending = adapter.prompt('dispose-retry');
     const outcome = pending.then(
       () => 'resolved' as const,
       () => 'rejected' as const,
     );
     await flush();
-    as.handleFrame({ type: 'auto_retry_start', attempt: 2, maxAttempts: 3, delayMs: 5, errorMessage: 'rate limited' });
+    emitFrame({ type: 'auto_retry_start', attempt: 2, maxAttempts: 3, delayMs: 5, errorMessage: 'rate limited' });
     await adapter.dispose();
 
     await expect(outcome).resolves.toBe('resolved');

@@ -65,13 +65,6 @@ import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixt
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { asyncResultEnvelope, promptResultOk } from '../../src/main/engine/omp/fixtures/rpcSamples';
 import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDriver';
-import type {
-  TranscriptFrame,
-  TranscriptOp,
-  TranscriptStep,
-  TranscriptTask,
-  TranscriptTurn,
-} from '../../src/main/engine/kimi/kapTranscriptTypes';
 
 const roots: string[] = [];
 const dshDrivers: DshTestDriver[] = [];
@@ -627,89 +620,61 @@ describe('opencode 后台任务生命周期（真实 v2 SSE → fold → ChangeT
 
 // ----------------------------------------------------------------------- kimi
 
-function kimiTurn(
-  state: 'running' | 'completed',
-  wire: { turnId: string; stepId: string },
+function sendKimiTurnRunning(
+  rig: KimiPublicPipeline,
+  wire: { turnId: string; ordinal: number; frameId: string },
   promptId?: string,
-  origin: TranscriptTurn['origin'] = { kind: 'user' },
-): TranscriptTurn {
-  return {
-    kind: 'turn',
-    turnId: wire.turnId,
-    ...(promptId === undefined ? {} : { triggerPromptId: promptId }),
-    ordinal: 1,
-    state,
-    origin,
+  origin: Record<string, unknown> = { kind: 'user' },
+): string {
+  const startedAt = new Date().toISOString();
+  rig.server.sendTurnStarted({
+    turn_id: wire.turnId,
+    ordinal: wire.ordinal,
+    kind: 'agent',
+    status: 'running',
+    started_at: startedAt,
     steps: [],
-    startedAt: new Date().toISOString(),
-    ...(state === 'completed' ? { endedAt: new Date().toISOString() } : {}),
-  };
+  });
+  rig.server.sendItemStarted(wire.turnId, {
+    type: 'user_message',
+    item_id: `${wire.turnId}.um`,
+    status: 'ended',
+    created_at: startedAt,
+    prompt_ids: promptId === undefined ? [] : [promptId],
+    placement: 'opener',
+    origin,
+    text: 'dispatch background subagent',
+  });
+  rig.server.sendItemStarted(wire.turnId, {
+    type: 'assistant_message',
+    item_id: wire.frameId,
+    status: 'running',
+    created_at: startedAt,
+    text: 'working',
+  });
+  return startedAt;
 }
 
-function kimiStep(state: 'running' | 'completed', wire: { turnId: string; stepId: string }): TranscriptStep {
-  return {
-    kind: 'step',
-    stepId: wire.stepId,
-    turnId: wire.turnId,
-    ordinal: 0,
-    state,
-    frames: [],
-  };
+function sendKimiTurnEnded(
+  rig: KimiPublicPipeline,
+  wire: { turnId: string; ordinal: number },
+  startedAt: string,
+): void {
+  rig.server.sendTurnEnded({
+    turn_id: wire.turnId,
+    ordinal: wire.ordinal,
+    kind: 'agent',
+    status: 'ended',
+    outcome: 'completed',
+    started_at: startedAt,
+    ended_at: new Date().toISOString(),
+    steps: [],
+  });
 }
 
-function kimiRunningOps(wire: { turnId: string; stepId: string; frameId: string }, promptId?: string): TranscriptOp[] {
-  return [
-    { op: 'turn.upsert', turn: kimiTurn('running', wire, promptId) },
-    { op: 'step.upsert', turnId: wire.turnId, step: kimiStep('running', wire) },
-    {
-      op: 'frame.upsert',
-      turnId: wire.turnId,
-      stepId: wire.stepId,
-      frame: {
-        kind: 'text',
-        frameId: wire.frameId,
-        text: 'working',
-        role: 'assistant',
-      },
-    },
-  ];
-}
-
-function kimiCompletedOps(wire: { turnId: string; stepId: string }, promptId?: string): TranscriptOp[] {
-  return [
-    { op: 'step.upsert', turnId: wire.turnId, step: kimiStep('completed', wire) },
-    { op: 'turn.upsert', turn: kimiTurn('completed', wire, promptId) },
-  ];
-}
-
-function kimiBackgroundFrames(): { tool: TranscriptFrame; task: TranscriptTask } {
-  return {
-    tool: {
-      kind: 'tool',
-      frameId: 't1.0.agent-bg',
-      toolCallId: 'call-agent-bg',
-      name: 'Agent',
-      state: 'running',
-      input: { description: 'background research', prompt: 'read the repo' },
-      display: { kind: 'agent_call', agent_name: 'explore' },
-      agentRefs: [{ agentId: 'sa-bg', role: 'child' }],
-    },
-    task: {
-      taskId: 'task-bg-1',
-      kind: 'subagent',
-      state: 'running',
-      detached: true,
-      description: 'background research',
-      agentId: 'sa-bg',
-      parentToolCallId: 'call-agent-bg',
-      outputTail: '',
-    },
-  };
-}
-
-const KIMI_WIRE_1 = { turnId: 't1', stepId: 't1.0', frameId: 't1.0.f1' };
-const KIMI_WIRE_2 = { turnId: 't2', stepId: 't2.0', frameId: 't2.0.f1' };
-const KIMI_WIRE_3 = { turnId: 't3', stepId: 't3.0', frameId: 't3.0.f1' };
+const KIMI_WIRE_1 = { turnId: 't1', ordinal: 1, frameId: 't1.0.f1' };
+const KIMI_WIRE_2 = { turnId: 't2', ordinal: 2, frameId: 't2.0.f1' };
+const KIMI_WIRE_3 = { turnId: 't3', ordinal: 3, frameId: 't3.0.f1' };
 
 describe('kimi 后台任务生命周期（真实 KAP transcript → fold → ChangeTracker → 远程投影）', () => {
   it('detached task → 卡/计数 → 跨回合 → task 终态 → 自发接续认领 pending，卡与结果保留', async () => {
@@ -717,25 +682,41 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     kimiRigs.push(rig);
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const firstPrompt = rig.driver.prompt('dispatch background subagent');
     const firstPromptRequest = await withDeadline(rig.server.waitForPrompt(), 'first prompt');
     expect(firstPromptRequest.body).toMatchObject({ content: [{ type: 'text', text: 'dispatch background subagent' }] });
     const firstPromptId = FAKE_KAP_PROMPT_ID;
-    rig.server.sendOps(kimiRunningOps(KIMI_WIRE_1, firstPromptId));
-    const bg = kimiBackgroundFrames();
-    rig.server.sendOps([
-      { op: 'frame.upsert', turnId: KIMI_WIRE_1.turnId, stepId: KIMI_WIRE_1.stepId, frame: bg.tool },
-    ]);
-    rig.server.sendOps([{ op: 'task.upsert', task: bg.task }]);
+    const t1Start = sendKimiTurnRunning(rig, KIMI_WIRE_1, firstPromptId);
+    const now = new Date().toISOString();
+    rig.server.sendItemStarted(KIMI_WIRE_1.turnId, {
+      type: 'tool_call',
+      item_id: 'call-agent-bg',
+      status: 'running',
+      created_at: now,
+      started_at: now,
+      name: 'Agent',
+      input: { description: 'background research', prompt: 'read the repo' },
+      display: { kind: 'agent_call', agent_name: 'explore' },
+      agent_refs: [{ agent_id: 'sa-bg', role: 'child' }],
+    });
+    const bgTaskBase = {
+      task_id: 'task-bg-1',
+      kind: 'subagent',
+      status: 'running',
+      detached: true,
+      description: 'background research',
+      child_agent_id: 'sa-bg',
+      parent_tool_call_id: 'call-agent-bg',
+    };
+    rig.server.sendTask(bgTaskBase);
 
     await vi.waitFor(() => {
       expect(backgroundStatus(rig.driver.events).map((event) => event.change)).toContain('started');
     }, { timeout: 15_000 });
     expect(backgroundStatus(rig.driver.events).at(-1)).toEqual({ change: 'started', alive: 1, pending: 0 });
 
-    // 后台任务卡：detached 子代理按 agentRefs 归并到父 Agent 调用卡，
+    // 后台任务卡：detached 子代理按 agent_refs 归并到父 Agent 调用卡，
     // background 徽标 + in_progress（跨回合存活）。
     const openCard = taskCard(rig.driver.messages, 'call-agent-bg');
     expect(openCard).toMatchObject({
@@ -745,7 +726,7 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     });
     expect(eventsOf(rig.driver.events, 'background.task.upsert')).toHaveLength(1);
 
-    rig.server.sendOps(kimiCompletedOps(KIMI_WIRE_1, firstPromptId));
+    sendKimiTurnEnded(rig, KIMI_WIRE_1, t1Start);
     await withDeadline(firstPrompt, 'first prompt settle');
     await rig.driver.settleChanges();
 
@@ -763,8 +744,8 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
       expect(id).not.toBe(firstPromptId);
       return id;
     }, { timeout: 15_000 });
-    rig.server.sendOps(kimiRunningOps(KIMI_WIRE_2, secondPromptId));
-    rig.server.sendOps(kimiCompletedOps(KIMI_WIRE_2, secondPromptId));
+    const t2Start = sendKimiTurnRunning(rig, KIMI_WIRE_2, secondPromptId);
+    sendKimiTurnEnded(rig, KIMI_WIRE_2, t2Start);
     await withDeadline(secondPrompt, 'second prompt settle');
     await rig.driver.settleChanges();
     const secondEnds = eventsOf(rig.driver.events, 'turn.ended');
@@ -775,12 +756,12 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     expect(backgroundStatus(rig.driver.events)).toHaveLength(1);
 
     // task 终态：alive 0 / pending 1（agent 结束会自起接续回合）。
-    rig.server.sendOps([
-      {
-        op: 'task.upsert',
-        task: { ...bg.task, state: 'completed', resultSummary: 'background research complete', outputTail: '' },
-      },
-    ]);
+    rig.server.sendTask({
+      ...bgTaskBase,
+      status: 'ended',
+      outcome: 'completed',
+      result_summary: 'background research complete',
+    });
     await vi.waitFor(() => {
       expect(backgroundStatus(rig.driver.events).at(-1)).toEqual({
         change: 'terminated',
@@ -795,17 +776,11 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     });
 
     // 引擎自起接续回合：认领 pending → reset 0；回合以 background/task 收尾。
-    rig.server.sendOps([
-      {
-        op: 'turn.upsert',
-        turn: kimiTurn('running', KIMI_WIRE_3, undefined, { kind: 'task', taskId: 'task-bg-1' }),
-      },
-      { op: 'step.upsert', turnId: KIMI_WIRE_3.turnId, step: kimiStep('running', KIMI_WIRE_3) },
-    ]);
+    const t3Start = sendKimiTurnRunning(rig, KIMI_WIRE_3, undefined, { kind: 'task', task_id: 'task-bg-1' });
     await vi.waitFor(() => {
       expect(backgroundStatus(rig.driver.events).at(-1)).toEqual({ change: 'reset', alive: 0, pending: 0 });
     }, { timeout: 15_000 });
-    rig.server.sendOps(kimiCompletedOps(KIMI_WIRE_3));
+    sendKimiTurnEnded(rig, KIMI_WIRE_3, t3Start);
     await vi.waitFor(() => {
       const ends = eventsOf(rig.driver.events, 'turn.ended');
       // 接续回合（第三回合）已有终态，且 pending 已由引擎自己的续跑认领。
@@ -817,13 +792,13 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     }, { timeout: 15_000 });
 
     // 重复终态不双计；迟到的 started 不复活。
-    rig.server.sendOps([
-      {
-        op: 'task.upsert',
-        task: { ...bg.task, state: 'completed', resultSummary: 'background research complete', outputTail: '' },
-      },
-    ]);
-    rig.server.sendOps([{ op: 'task.upsert', task: bg.task }]);
+    rig.server.sendTask({
+      ...bgTaskBase,
+      status: 'ended',
+      outcome: 'completed',
+      result_summary: 'background research complete',
+    });
+    rig.server.sendTask(bgTaskBase);
     expect(eventsOf(rig.driver.events, 'background.task.settled')).toHaveLength(1);
     expect(backgroundStatus(rig.driver.events).filter((event) => event.change === 'started')).toHaveLength(1);
 

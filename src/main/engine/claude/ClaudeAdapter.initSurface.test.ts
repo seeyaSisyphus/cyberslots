@@ -14,25 +14,37 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { ClaudeAdapter, type ClaudeAdapterOptions } from './ClaudeAdapter';
 import { compatAudit } from '../compatAudit';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 
-type AdapterInternals = {
-  handleLine(line: string): void;
-  turnId: number;
-};
-
-const adapters: ClaudeAdapter[] = [];
-
-function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): {
+interface Harness {
+  session: FakeClaudeSession;
   adapter: ClaudeAdapter;
-  as: AdapterInternals;
   events: EngineEvent[];
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
-  adapters.push(adapter);
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+  handleLine(line: string): void;
+  startTurn(): Promise<void>;
+}
+
+const sessions: FakeClaudeSession[] = [];
+
+function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): Harness {
+  const session = createFakeClaudeSession(opts);
+  sessions.push(session);
+  return {
+    session,
+    adapter: session.adapter,
+    events: session.events,
+    handleLine: (raw) => session.adapter.ingestStreamLine(raw),
+    startTurn: async () => {
+      void session.adapter.prompt('go');
+      await Promise.resolve();
+      await Promise.resolve();
+    },
+  };
 }
 
 const line = (ev: Json): string => JSON.stringify(ev);
@@ -42,18 +54,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  for (const adapter of adapters.splice(0)) {
-    const as = adapter as unknown as { child?: unknown };
-    as.child = undefined;
-    await adapter.dispose().catch(() => undefined);
+  for (const s of sessions.splice(0)) {
+    await s.dispose().catch(() => undefined);
   }
   vi.restoreAllMocks();
 });
 
 describe('ClaudeAdapter 2.1.311 init 运行时面', () => {
-  it('ToolSearch / DeferredToolPlaceholder 与 2.1.311 新能力位不再触发 surface 漂移', () => {
-    const { as } = makeAdapter();
-    as.turnId = 1;
+  it('ToolSearch / DeferredToolPlaceholder 与 2.1.311 新能力位不再触发 surface 漂移', async () => {
+    const as = makeAdapter();
+    await as.startTurn();
     as.handleLine(line({
       type: 'system',
       subtype: 'init',
@@ -73,9 +83,10 @@ describe('ClaudeAdapter 2.1.311 init 运行时面', () => {
     expect(details.filter((d) => d.startsWith('surface:'))).toEqual([]);
   });
 
-  it('tool_reference 结果块归一成可读工具名（ToolSearch 卡不再只剩前缀）', () => {
-    const { as, events } = makeAdapter();
-    as.turnId = 1;
+  it('tool_reference 结果块归一成可读工具名（ToolSearch 卡不再只剩前缀）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     as.handleLine(line({
       type: 'assistant',
       message: {
@@ -106,9 +117,9 @@ describe('ClaudeAdapter 2.1.311 init 运行时面', () => {
     expect(done!.content?.text).toContain('mcp__cyberslots-browser__click');
   });
 
-  it('反向对照：真正未知的工具仍会留下 surface 审计（证明上一用例不是假绿）', () => {
-    const { as } = makeAdapter();
-    as.turnId = 1;
+  it('反向对照：真正未知的工具仍会留下 surface 审计（证明上一用例不是假绿）', async () => {
+    const as = makeAdapter();
+    await as.startTurn();
     as.handleLine(line({
       type: 'system',
       subtype: 'init',

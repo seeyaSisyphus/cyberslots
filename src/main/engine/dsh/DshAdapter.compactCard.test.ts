@@ -34,7 +34,7 @@ import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
 import type { DshNormalizedEvent } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 type ToolUpsert = Extract<EngineEvent, { type: 'tool.upsert' }>;
 
 const cardsOf = (events: EngineEvent[]): ToolUpsert[] =>
@@ -95,15 +95,11 @@ function makeDsh(
   });
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    {
-      conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-      onCatalogSignal: () => () => {},
-      subscribeSubagent: () => () => undefined,
-    } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   // 压缩前水位：一次真实调用的计量（`lastCallTotal` 即 Ring 上的占用读数）。
-  const onEvent = (adapter as unknown as { onEvent(e: DshNormalizedEvent): void }).onEvent.bind(adapter);
+  const onEvent = dshAdapterSeam(adapter).onEvent;
   onEvent({
     kind: 'usage',
     sessionId: 'ses1',

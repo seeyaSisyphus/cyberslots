@@ -15,11 +15,11 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { IPC } from '@shared/ipc';
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
-import type { WebContents } from 'electron';
+import { createTestLiveSession, createTestSessionManager, makeTestSessionMeta, sessionManagerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
@@ -42,35 +42,13 @@ beforeEach(() => {
 
 /** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可（同 checkpoint 测试）。 */
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat' });
 }
 
 const userMsg = (id: string, turnId: number): UnifiedMessage => ({
@@ -91,20 +69,12 @@ const textMsg = (id: string, turnId: number): UnifiedMessage => ({
 });
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine),
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(metaOf(id, engine)));
 }
 
-/** 取活会话表项（本文件只用到 meta）：私有穿透收敛在**这一处**，
- *  与既有用例同一条 cast 文本 —— 多处重复会各算一个「私有旁路身份」，
- *  引擎兼容门禁（engine-compatibility-guard 的 engine-tests 面）会判新增。 */
+/** 取活会话表项（本文件只用到 meta）。 */
 function liveOf(sm: SessionManager, id: string): { meta: SessionMeta } {
-  return (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get(id)!;
+  return sessionManagerSeam(sm).sessions.get(id)!;
 }
 
 function writeMessages(id: string, messages: UnifiedMessage[]): void {
@@ -112,10 +82,10 @@ function writeMessages(id: string, messages: UnifiedMessage[]): void {
   writeFileSync(join(state.dir, 'messages', `${id}.json`), JSON.stringify(messages), 'utf8');
 }
 
-function stubTarget(): { wc: WebContents; send: ReturnType<typeof vi.fn> } {
+function attachTarget(sm: SessionManager, isDestroyed: () => boolean = () => false): Mock {
   const send = vi.fn();
-  const wc = { isDestroyed: () => false, send } as unknown as WebContents;
-  return { wc, send };
+  sessionManagerSeam(sm).attachFakeWebContents(send, isDestroyed);
+  return send;
 }
 
 describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
@@ -160,8 +130,7 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
     writeMessages('s1', [userMsg('u1', 1), textMsg('a1', 1), userMsg('u2', 2)]);
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     await sm.undoToMessage('s1', 'u2');
 
@@ -180,8 +149,7 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
     writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     // 制造在途合批：user.echo 折叠落库并进合批队列（16ms 窗口未到点）。
     sm.announceUser('s1', 'text of u2', undefined, 'u2');
@@ -197,16 +165,15 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     expect(lastEngineEvent).toBeGreaterThanOrEqual(0);
     expect(lastEngineEvent).toBeLessThan(idxTruncated);
     // 合批队列已排空：冲刷后窗口到点无事可发（旧实现此刻才把 user.echo 信封送出）。
-    expect((sm as unknown as { batchQueue: unknown[] }).batchQueue).toEqual([]);
-    expect((sm as unknown as { batchTimer: unknown }).batchTimer).toBeNull();
+    expect(sessionManagerSeam(sm).batchQueue).toEqual([]);
+    expect(sessionManagerSeam(sm).batchTimer).toBeNull();
   });
 
   it('渲染层目标已销毁时不广播也不影响回退本身', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
     writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
-    const send = vi.fn();
-    sm.attach({ isDestroyed: () => true, send } as unknown as WebContents);
+    const send = attachTarget(sm, () => true);
 
     await sm.undoToMessage('s1', 'u2');
 
@@ -256,10 +223,9 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'codex');
     writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
-    const goalStatus = (sm as unknown as { goalStatus: Map<string, string> }).goalStatus;
+    const goalStatus = sessionManagerSeam(sm).goalStatus;
     goalStatus.set('s1', 'active');
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     await sm.undoToMessage('s1', 'u2');
 
@@ -281,8 +247,7 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'codex');
     writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     await sm.undoToMessage('s1', 'u2');
 
@@ -327,9 +292,7 @@ describe('回退重播种子里的文档附件（2026-10-29 缺口）', () => {
     await sm.undoToMessage('s1', 'u2');
 
     // 提取是**后台升级**（不阻塞回退 ack），发送前由 seedInflight 等待。
-    const seed = (): string =>
-      (sm as unknown as { sessions: Map<string, { meta: { contextSeed?: string } }> })
-        .sessions.get('s1')!.meta.contextSeed!;
+    const seed = (): string => sessionManagerSeam(sm).sessions.get('s1')!.meta.contextSeed!;
     await vi.waitFor(() => expect(seed()).toContain('【附件 1（resume.pdf，自动提取失败）】'));
     expect(seed()).toContain(pdf);
   });

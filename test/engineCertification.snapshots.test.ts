@@ -477,30 +477,37 @@ describe('引擎版本认证清单与录制证据', () => {
   });
 
   it('legacy-unverified / synthetic / derived 不计入认证证据', () => {
-    // legacy 夹具即使带 engineVersion，也不得因「版本号看起来对」而被算成认证证据。
-    // codex / pi / opencode 都已有真机重录的 recorded 夹具（2026-11-11 ~ 11-12），
-    // 所以正例改为**只针对仍为 legacy 的格子**：opencode/todowrite。
-    const legacyCells = fixturesOf('opencode').filter((fixture) => fixture.scenario === 'todowrite');
-    expect(legacyCells.length, 'opencode/todowrite 夹具缺失').toBeGreaterThan(0);
-    expect(legacyCells.every((fixture) => fixture.source === 'legacy-unverified')).toBe(true);
-    const recordedNames = recordedVersions('opencode').map((entry) => String(entry));
-    expect(
-      recordedNames.every((name) => !name.includes('todowrite')),
-      'opencode/todowrite 不得进入认证证据',
-    ).toBe(true);
-
-    // 负例必须被真实触发，而不是「当前恰好没有 legacy-unverified 夹具」的空转。
-    const legacyFixtures = snapshotEngines().flatMap((engine) =>
-      fixturesOf(engine)
-        .filter(
-          (fixture) => fixture.source === 'legacy-unverified' && fixture.engineVersion !== undefined,
-        )
-        .map((fixture) => ({ engine, ...fixture })),
-    );
-    expect(legacyFixtures.length, '没有任何带 engineVersion 的 legacy-unverified 夹具').toBeGreaterThan(0);
-    for (const fixture of legacyFixtures) {
-      expect(isCertifiableSource(fixture.source)).toBe(false);
-      expect(recordedVersions(fixture.engine)).not.toContain(fixture.engineVersion);
+    // 真实基线当前全部为 recorded（legacy 夹具已全部重录或退役）；用独立 mkdtemp 根
+    // 证明即便文件带完整 engineVersion，非 recorded 来源也绝不会被 recordedVersions 计入认证。
+    const synthRoot = mkdtempSync(join(tmpdir(), 'engine-cert-nonrec-'));
+    try {
+      for (const [scenario, source, ver] of [
+        ['legacy-s', 'legacy-unverified', '9.0.1'],
+        ['synth-s', 'synthetic', '9.0.2'],
+        ['derived-s', 'derived', '9.0.3'],
+        ['live-s', 'recorded', '9.9.9'],
+      ] as const) {
+        const dir = join(synthRoot, 'opencode', scenario);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          join(dir, 'snapshot.json'),
+          JSON.stringify({
+            description: `test ${source}`,
+            engineVersion: ver,
+            protocolGen: 'opencode.sse.v2',
+            source,
+            normalizer: 'opencode.onSse',
+            driverType: 'adapter',
+          }),
+        );
+      }
+      expect(isCertifiableSource('legacy-unverified')).toBe(false);
+      expect(isCertifiableSource('synthetic')).toBe(false);
+      expect(isCertifiableSource('derived')).toBe(false);
+      expect(isCertifiableSource('recorded')).toBe(true);
+      expect(recordedVersions('opencode', synthRoot)).toEqual(['9.9.9']);
+    } finally {
+      rmSync(synthRoot, { recursive: true, force: true });
     }
 
     for (const engine of snapshotEngines()) {

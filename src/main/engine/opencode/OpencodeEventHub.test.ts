@@ -12,6 +12,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { FakeOpencodeHost } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 import { OpencodeAdapter } from './OpencodeAdapter';
 import {
@@ -33,20 +34,14 @@ type SseFrame = {
   durable?: { aggregateID: string; seq: number; version: number };
 };
 
-/** hub 私面（测试直读台账，证明真实退订而非桩计数）。 */
-type HubInternals = { channels: Map<string, { listeners: Map<string, Set<unknown>>; abort?: AbortController }> };
-
 const CWD = 'D:/proj/oc-hub-test';
 const DIR = CWD.replace(/\\/g, '/');
 
-const hostStub = (): OpencodeServerHost =>
-  ({
-    url: 'http://127.0.0.1:4096',
-    running: true,
-    gen: 1,
-    headers: () => ({}) as Record<string, string>,
-    onExit: () => () => {},
-  }) as unknown as OpencodeServerHost;
+const hostStub = (): OpencodeServerHost => {
+  const host = new FakeOpencodeHost();
+  void host.ensure();
+  return host;
+};
 
 /** SSE 响应：首帧一次性灌入，随后保持连接（abort 时关流，避免 hub 重连抖动）。 */
 function sseResponse(frames: SseFrame[], signal?: AbortSignal | null): Response {
@@ -195,11 +190,14 @@ describe('OpencodeEventHub v2 信封与分发契约', () => {
   });
 
   it('sessionIdOf 只认 data.sessionID（v1 的 properties 位置不再被读取）', () => {
-    expect(sessionIdOf({ type: 'x', data: { sessionID: 'ses_1' } } as OpencodeSseEvent)).toBe('ses_1');
-    expect(sessionIdOf({ type: 'x', data: {} } as OpencodeSseEvent)).toBeUndefined();
-    expect(
-      sessionIdOf({ type: 'x', properties: { sessionID: 'ses_old' }, data: {} } as unknown as OpencodeSseEvent),
-    ).toBeUndefined();
+    expect(sessionIdOf({ type: 'x', data: { sessionID: 'ses_1' } })).toBe('ses_1');
+    expect(sessionIdOf({ type: 'x', data: {} })).toBeUndefined();
+    const legacy: OpencodeSseEvent & { properties: { sessionID: string } } = {
+      type: 'x',
+      properties: { sessionID: 'ses_old' },
+      data: {},
+    };
+    expect(sessionIdOf(legacy)).toBeUndefined();
   });
 
   it('心跳注释帧（无 data 行）不解析、不审计', async () => {
@@ -604,92 +602,122 @@ describe('OpencodeEventHub dispatch 入口去重（P0-3）', () => {
 });
 
 describe('OpenCode 子代理转录：真实 hub 端到端采集（v2 回归）', () => {
+  function setupAdapterHarness(host: OpencodeServerHost) {
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const enc = new TextEncoder();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (rawUrl: string, init?: RequestInit) => {
+        const path = new URL(String(rawUrl), host.url).pathname;
+        if (path.includes('/event')) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(c) {
+              controller = c;
+              init?.signal?.addEventListener('abort', () => {
+                try {
+                  c.close();
+                } catch {
+                  /* already closed */
+                }
+              });
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        }
+        if (path === '/api/session' && (init?.method ?? 'GET') === 'POST') {
+          return new Response(JSON.stringify({ data: { id: 'parent-1' } }), { status: 200 });
+        }
+        if (path.endsWith('/prompt')) {
+          return new Response(JSON.stringify({ data: { id: 'msg-1' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }),
+    );
+    return {
+      push: async (frames: SseFrame[]) => {
+        await waitFor(() => !!controller);
+        const body = frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join('');
+        controller!.enqueue(enc.encode(body));
+      },
+    };
+  }
+
+  function transcriptOf(events: EngineEvent[]): Array<{ kind: string; text?: string }> | undefined {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i];
+      if (e?.type === 'tool.upsert' && e.toolCallId === 'call-1' && e.content?.progress?.transcript?.length) {
+        return e.content.progress.transcript;
+      }
+    }
+    return undefined;
+  }
+
   it('★ subagent progress → 订阅子会话 → 子会话增量还原成父卡转录条目', async () => {
     const events: EngineEvent[] = [];
-    stubFetch([
+    const host = hostStub();
+    const { push } = setupAdapterHarness(host);
+    const hub = new OpencodeEventHub(host);
+    const adapter = new OpencodeAdapter({ cwd: CWD, modelId: '' }, host, hub, (e) => events.push(e));
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    await waitFor(() => events.some((e) => e.type === 'turn.started'));
+
+    await push([
       ...parentSubagentFrames('child-1'),
       // 子会话自己的增量事件（v2 是真 delta）
       { type: 'session.text.delta', data: { sessionID: 'child-1', assistantMessageID: 'cm-1', ordinal: 0, delta: '审计完成：无阻塞问题' } },
     ]);
-    const hub = new OpencodeEventHub(hostStub());
-    const adapter = new OpencodeAdapter({ cwd: CWD }, hostStub(), hub, (e) => events.push(e));
-    const internals = adapter as unknown as {
-      sessionID: string;
-      turnDone?: () => void;
-      subscribe: () => void;
-      dispose: () => Promise<void>;
-    };
-    internals.sessionID = 'parent-1';
-    internals.turnDone = (): void => {}; // 回合在途
-    internals.subscribe();
+    await waitFor(() => !!transcriptOf(events));
 
-    const transcriptOf = (): Json[] | undefined => {
-      for (let i = events.length - 1; i >= 0; i--) {
-        const e = events[i] as unknown as {
-          type: string;
-          toolCallId?: string;
-          content?: { progress?: { transcript?: Json[] } };
-        };
-        if (e.type === 'tool.upsert' && e.toolCallId === 'call-1' && e.content?.progress?.transcript?.length) {
-          return e.content.progress.transcript;
-        }
-      }
-      return undefined;
-    };
-    await waitFor(() => !!transcriptOf());
-
-    const transcript = transcriptOf()!;
+    const transcript = transcriptOf(events)!;
     expect(transcript[0]!.kind).toBe('text');
     expect(transcript[0]!.text).toBe('审计完成：无阻塞问题');
     // 父卡先开（同一 callID），转录挂同一锚点。
     expect(events.some((e) => e.type === 'tool.upsert' && e.toolCallId === 'call-1' && e.title === '审计代码')).toBe(true);
-    await internals.dispose();
+    await push([{ type: 'session.execution.succeeded', data: { sessionID: 'parent-1' } }]);
+    await turn;
+    await adapter.dispose();
   });
 
   it('★ 子会话 execution.succeeded 在 hub 台账层面真实释放订阅（长会话不再累积监听）', async () => {
     const events: EngineEvent[] = [];
-    stubFetch([
+    const host = hostStub();
+    const { push } = setupAdapterHarness(host);
+    const hub = new OpencodeEventHub(host);
+    const unsubSpy = vi.fn();
+    const origSubscribe = hub.subscribe.bind(hub);
+    vi.spyOn(hub, 'subscribe').mockImplementation((dir, sid, fn) => {
+      const unsub = origSubscribe(dir, sid, fn);
+      if (sid === 'child-2') {
+        return () => {
+          unsubSpy();
+          unsub();
+        };
+      }
+      return unsub;
+    });
+    const adapter = new OpencodeAdapter({ cwd: CWD, modelId: '' }, host, hub, (e) => events.push(e));
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    await waitFor(() => events.some((e) => e.type === 'turn.started'));
+
+    await push([
       ...parentSubagentFrames('child-2'),
       { type: 'session.text.delta', data: { sessionID: 'child-2', assistantMessageID: 'cm-2', ordinal: 0, delta: '先到的正文' } },
       // v2 的子会话终态（v1 用的是 session.idle —— 在 v2 是死事件）
       { type: 'session.execution.succeeded', data: { sessionID: 'child-2' } },
+      // 终态后遗留的 child-2 帧不得再被吸收，同时 parent-1 订阅仍存活。
+      { type: 'session.text.delta', data: { sessionID: 'child-2', assistantMessageID: 'cm-2', ordinal: 1, delta: '退订后不应进入转录' } },
+      { type: 'session.text.delta', data: { sessionID: 'parent-1', assistantMessageID: 'pm-1', ordinal: 0, delta: '父流存活' } },
     ]);
-    const hub = new OpencodeEventHub(hostStub());
-    const adapter = new OpencodeAdapter({ cwd: CWD }, hostStub(), hub, (e) => events.push(e));
-    const internals = adapter as unknown as {
-      sessionID: string;
-      turnDone?: () => void;
-      subscribe: () => void;
-      dispose: () => Promise<void>;
-    };
-    internals.sessionID = 'parent-1';
-    internals.turnDone = (): void => {};
-    internals.subscribe();
 
-    const childListeners = (): Set<unknown> | undefined =>
-      (hub as unknown as HubInternals).channels.get(DIR)?.listeners.get('child-2');
+    await waitFor(() => events.some((e) => e.type === 'text.delta' && e.text === '父流存活'));
 
-    const transcriptOf = (): Json[] | undefined => {
-      for (let i = events.length - 1; i >= 0; i--) {
-        const e = events[i] as unknown as {
-          type: string;
-          toolCallId?: string;
-          content?: { progress?: { transcript?: Json[] } };
-        };
-        if (e.type === 'tool.upsert' && e.toolCallId === 'call-1' && e.content?.progress?.transcript?.length) {
-          return e.content.progress.transcript;
-        }
-      }
-      return undefined;
-    };
-    await waitFor(() => !!transcriptOf());
-    await waitFor(() => childListeners() === undefined);
-
-    // 尾段正文在释放前已冲刷（false 终态不是逐步信号，releaseChild 先 flush 再退订）。
-    expect(transcriptOf()!.at(-1)!.text).toBe('先到的正文');
-    expect(childListeners()).toBeUndefined();
-    // 父会话订阅不受影响（子会话收摊不碰父 listener）。
-    expect((hub as unknown as HubInternals).channels.get(DIR)?.listeners.get('parent-1')?.size).toBe(1);
-    await internals.dispose();
+    // 尾段正文在释放前已冲刷（releaseChild 先 flush 再退订），之后退订生效不再收后续帧。
+    expect(transcriptOf(events)!.at(-1)!.text).toBe('先到的正文');
+    expect(unsubSpy).toHaveBeenCalledTimes(1);
+    await push([{ type: 'session.execution.succeeded', data: { sessionID: 'parent-1' } }]);
+    await turn;
+    await adapter.dispose();
   });
 });

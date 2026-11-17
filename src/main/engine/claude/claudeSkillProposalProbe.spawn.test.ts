@@ -36,7 +36,7 @@ afterEach(() => {
   Object.assign(process.env, savedEnv);
 });
 
-function fakeChild(): EventEmitter & {
+type FakeChild = EventEmitter & {
   stdout: EventEmitter & { setEncoding: () => void };
   stderr: EventEmitter & { setEncoding: () => void };
   stdin: { write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn>; on: ReturnType<typeof vi.fn> };
@@ -44,20 +44,20 @@ function fakeChild(): EventEmitter & {
   exitCode: number | null;
   killed: boolean;
   kill: ReturnType<typeof vi.fn>;
-} {
-  const child = new EventEmitter() as never as ReturnType<typeof fakeChild>;
-  const stdout = new EventEmitter() as EventEmitter & { setEncoding: () => void };
-  stdout.setEncoding = () => {};
-  const stderr = new EventEmitter() as EventEmitter & { setEncoding: () => void };
-  stderr.setEncoding = () => {};
-  child.stdout = stdout;
-  child.stderr = stderr;
-  child.stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
-  child.pid = 1234;
-  child.exitCode = null;
-  child.killed = false;
-  child.kill = vi.fn();
-  return child;
+};
+
+function fakeChild(): FakeChild {
+  const stdout = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+  const stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+  return Object.assign(new EventEmitter(), {
+    stdout,
+    stderr,
+    stdin: { write: vi.fn(), end: vi.fn(), on: vi.fn() },
+    pid: 1234,
+    exitCode: null,
+    killed: false,
+    kill: vi.fn(),
+  });
 }
 
 describe('probeClaudeSkillProposals spawn', () => {

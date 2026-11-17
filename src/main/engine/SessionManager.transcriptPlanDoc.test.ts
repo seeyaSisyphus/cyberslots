@@ -18,6 +18,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 
 import { SessionManager } from './SessionManager';
+import {
+  createTestSessionManager,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -32,21 +36,13 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ notifications: {}, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
+  return sm;
 }
 
-/** 直灌引擎事件（trackTurnText 是私有方法，测试经 unknown 断言驱动真实路径）。 */
+/** 直灌引擎事件（trackTurnText 是私有方法，测试经 seam 驱动真实路径）。 */
 function feed(sm: SessionManager, id: string, ...events: EngineEvent[]): void {
-  const priv = sm as unknown as { trackTurnText: (sessionId: string, event: EngineEvent) => void };
-  for (const e of events) priv.trackTurnText(id, e);
+  for (const e of events) sessionManagerSeam(sm).trackTurnText(id, e);
 }
 
 const PLAN = '# 移动端定位修复方案\n\n## 结论（单一主张）\n引入「定位事务 / jump lock」。';

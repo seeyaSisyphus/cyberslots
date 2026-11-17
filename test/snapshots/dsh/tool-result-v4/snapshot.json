@@ -1,8 +1,18 @@
 {
-  "description": "dsh tool/call → tool/result 两代形态（v4 一等工具消息 / v3 ToolResultBlock 包装）与中断补偿 —— 防 callId 搬家导致调用卡与结果卡对不上号（调用卡永远停在 in_progress，且不报错）。",
-  "engineVersion": "0.1.7-rc.2",
+  "description": "dsh tool-result-v4: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "0.2.2-rc.3",
   "protocolGen": "dsh.follow.v1",
   "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-16T22:24:10.017Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "dsh.normalizeFollowItem",
-  "driverType": "normalize-only"
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  }
 }

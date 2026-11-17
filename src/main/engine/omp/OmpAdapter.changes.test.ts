@@ -18,18 +18,22 @@ import { foldMessages } from '@shared/messageFold';
 import { ChangeTracker } from '../changeTracker';
 import { editReceiptFor } from '../fileMutationRisk';
 import type { ToolUpsertEvent } from '../toolCard';
-import { OmpAdapter } from './OmpAdapter';
+import {
+  createFakeOmpSession,
+  type FakeOmpSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { OmpFrame } from './rpcTransport';
 
-const adapters: OmpAdapter[] = [];
+const sessions: FakeOmpSession[] = [];
 
-function makeAdapter(cwd: string) {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd }, (event) => events.push(event));
-  adapters.push(adapter);
+async function makeAdapter(cwd: string) {
+  const session = createFakeOmpSession({ cwd });
+  sessions.push(session);
+  await session.start();
   return {
-    events,
-    feed: (frame: Record<string, unknown>) => {
-      (adapter as unknown as { handleFrame: (value: unknown) => void }).handleFrame(frame);
+    events: session.events,
+    feed: (frame: OmpFrame) => {
+      session.emitFrame(frame);
     },
   };
 }
@@ -77,7 +81,7 @@ function mutationResult(path: string, text?: string): Record<string, unknown> {
 }
 
 afterEach(async () => {
-  for (const adapter of adapters.splice(0)) await adapter.dispose();
+  for (const session of sessions.splice(0)) await session.dispose();
 });
 
 afterAll(() => {
@@ -92,7 +96,7 @@ describe('OMP 文件变更归因', () => {
     write(path, "towerTeardown: '收尾…',\n");
     const tracker = new ChangeTracker();
     await tracker.onTurnStart(sessionId, root);
-    const h = makeAdapter(root);
+    const h = await makeAdapter(root);
     const callId = 'call_1645996';
 
     h.feed({
@@ -140,7 +144,7 @@ describe('OMP 文件变更归因', () => {
     write(path, `${oldText}\n`);
     const tracker = new ChangeTracker();
     await tracker.onTurnStart(sessionId, root);
-    const h = makeAdapter(root);
+    const h = await makeAdapter(root);
     const callId = 'call-rich-edit';
 
     h.feed({
@@ -177,9 +181,9 @@ describe('OMP 文件变更归因', () => {
     expect(entries[0]).toMatchObject({ path, confidence: 'confirmed', verified: true });
   }, 60_000);
 
-  it('write 支持 file_path；read 与虚拟协议路径不进归因 locations', () => {
+  it('write 支持 file_path；read 与虚拟协议路径不进归因 locations', async () => {
     const root = join(userData, 'location-guard-root');
-    const h = makeAdapter(root);
+    const h = await makeAdapter(root);
     const writePath = join(root, 'created.txt');
 
     h.feed({

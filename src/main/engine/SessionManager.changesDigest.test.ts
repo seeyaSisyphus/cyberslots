@@ -22,9 +22,15 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import type { EngineId, SessionMeta } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
-import { SessionManager } from './SessionManager';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
 beforeEach(() => {
@@ -37,41 +43,18 @@ afterEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { workspaces: [] }).sm;
 }
 
 /** 注入会话元数据（changesDigest 只读 id 与 cwd）。 */
 function injectMeta(sm: SessionManager, id: string, cwd: string): void {
-  const meta = {
-    engine: 'codex' as EngineId,
-    title: id,
-    cwd,
-    chatMode: 'work',
-    modelId: 'm',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-    id,
-  } as SessionMeta;
-  (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.set(id, { meta });
+  const meta = makeTestSessionMeta(id, 'codex', { cwd, chatMode: 'work', modelId: 'm' });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 /** 打桩 ChangeTracker.auditList（本测试只验 digest 的取数与格式，不重跑台账）。 */
 function stubAuditList(sm: SessionManager, entries: SessionChangeEntry[], widened: number): void {
-  (sm as unknown as { changes: { auditList: unknown } }).changes = {
-    auditList: async () => ({ entries, widened }),
-  };
+  vi.spyOn(sessionManagerSeam(sm).changes, 'auditList').mockResolvedValue({ entries, widened });
 }
 
 const entry = (path: string, adds: number, dels: number, status: SessionChangeEntry['status'] = 'modified'): SessionChangeEntry => ({

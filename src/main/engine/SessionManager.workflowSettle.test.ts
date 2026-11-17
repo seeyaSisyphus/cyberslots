@@ -16,9 +16,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
-import type { EngineAdapter } from './EngineAdapter';
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
-import { SessionManager } from './SessionManager';
+import type { UnifiedMessage } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -34,40 +41,13 @@ function writeMessages(id: string, messages: unknown[]): void {
   writeFileSync(join(state.dir, 'messages', `${id}.json`), JSON.stringify(messages), 'utf8');
 }
 
-function metaOf(id: string): SessionMeta {
-  return {
-    id,
-    engine: 'claude',
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'default',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 0,
-    updatedAt: 0,
-  } as unknown as SessionMeta;
-}
-
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { workspaces: [] }).sm;
 }
 
 function injectSession(sm: SessionManager, id: string): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id),
-    adapter: { dispose: async () => undefined } as unknown as EngineAdapter,
-    adapterLastUsedAt: Date.now(),
-  });
+  const meta = makeTestSessionMeta(id, 'claude', { modelId: 'default', createdAt: 0, updatedAt: 0 });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta, { adapter: makeFakeEngineAdapter() }));
 }
 
 /** 事故卡：消息与 run 都已 canceled，但 Audit 成员仍 running。 */

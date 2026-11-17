@@ -61,11 +61,11 @@ vi.mock('./codec', async (importOriginal) => {
   };
   return {
     ...real,
-    codecFor: (engine: string) => (engine === 'opencode' ? fake : real.codecFor(engine as never)),
+    codecFor: (engine: EngineId) => (engine === 'opencode' ? fake : real.codecFor(engine)),
   };
 });
 
-import type { EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { AppSettings, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import { worktreeService } from '../worktree/WorktreeService';
 import { NativeInjectFailure } from './codec';
@@ -73,6 +73,15 @@ import { log } from '../log/logger';
 import { estimateSeedTokens } from './historySeed';
 import { minimalPdf } from '../../../test/helpers/minimalPdf';
 import { SessionManager } from './SessionManager';
+import type { FacetedEngineAdapter } from './EngineAdapter';
+import type { LiveSession } from './session/sessionTypes';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 let forkSpy: { mockRestore: () => void } | undefined;
@@ -96,67 +105,37 @@ afterEach(() => {
 });
 
 function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: string }> = {}): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
+  const patch: Partial<AppSettings> = {
     engineDefaults,
-    browserUse: { enabled: false },
-    computerUse: undefined,
     // 文档附件策略：协议级注入会走 `documentPlan`（引擎能力 × 用户策略 × 模型模态），
     // 缺这组默认值时会在 `channelDefaultMode` 读到 undefined —— 与真实设置同形。
     documentAttachments: { kimiKap: 'auto', opencodePdf: 'auto', overrides: [] },
-    mcpManager: false,
-    mcpServers: [],
   };
-  return new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, patch).sm;
 }
 
 function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
+  return makeTestSessionMeta(id, engine, {
     cwd: 'D:/repo',
     chatMode: 'work',
     modelId: 'base-model',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
     createdAt: 1,
     updatedAt: 1,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
+  });
 }
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-function injectSession(sm: SessionManager, meta: SessionMeta): Live {
-  const live: Live = { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
+function injectSession(sm: SessionManager, meta: SessionMeta): LiveSession {
+  const live = createTestLiveSession(meta, { adapterLastUsedAt: 0 });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
-const liveSessions = (sm: SessionManager): Map<string, Live> => (sm as unknown as { sessions: Map<string, Live> }).sessions;
+const liveSessions = (sm: SessionManager): Map<string, LiveSession> => sessionManagerSeam(sm).sessions;
 
 /** 历史直接写进 messageStore（不落盘、不跑 reconcile）。 */
 function seedMessages(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
-  const store = (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore;
+  const store = sessionManagerSeam(sm).messageStore;
   for (const m of messages) store.append(id, m);
 }
 
@@ -189,19 +168,16 @@ function history(n: number, longToolOut = 0): UnifiedMessage[] {
 
 /** 新建会话（fork 产物）的系统消息（分割线/公告）。messageStore 是
  *  SessionManager 的内部实现，测试经这一个具名探针读它（不在各处内联断言）。 */
-const systemMsgs = (sm: SessionManager, id: string): Extract<UnifiedMessage, { kind: 'system' }>[] => {
-  const store = sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } };
-  return store.messageStore
-    .get(id)
+const systemMsgs = (sm: SessionManager, id: string): Extract<UnifiedMessage, { kind: 'system' }>[] =>
+  sessionManagerSeam(sm)
+    .messageStore.get(id)
     .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system');
-};
 
 const systemTexts = (sm: SessionManager, id: string): string[] => systemMsgs(sm, id).map((m) => m.text);
 
 /** 测试探针：立即冲刷 16ms 合批窗口（断言信封内容用，不等墙钟）。 */
 const flushBatch = (sm: SessionManager): void => {
-  const priv = sm as unknown as { flushBatchNow: () => void };
-  priv.flushBatchNow();
+  sessionManagerSeam(sm).flushBatchNow();
 };
 
 /** 系统消息的**明细字段**（`detail`）。2026-09-28 契约迁移：分割线的统计明细
@@ -234,16 +210,15 @@ function stubBuildAdapter(
   sm: SessionManager,
   nextId: string,
   transport?: unknown,
-  extras?: Record<string, unknown>,
-): { spy: ReturnType<typeof vi.fn> } {
-  const spy = vi.fn(async () => ({
-    start: vi.fn(async () => ({ engineSessionId: nextId })),
-    dispose: vi.fn(async () => undefined),
-    ...(transport === undefined ? {} : { nativeInjectTransport: () => transport }),
-    ...(extras ?? {}),
-  }));
-  (sm as unknown as { buildAdapter: unknown }).buildAdapter = spy;
-  return { spy };
+  extras: Partial<FacetedEngineAdapter> = {},
+): void {
+  sessionManagerSeam(sm).setBuildAdapter(async () =>
+    makeFakeEngineAdapter({
+      start: async () => ({ engineSessionId: nextId }),
+      ...(transport === undefined ? {} : { nativeInjectTransport: () => transport }),
+      ...extras,
+    }),
+  );
 }
 
 // ─────────────────────────── omp（文件级）接线 ───────────────────────────
@@ -424,10 +399,11 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
     // images:true 的引擎两个数字都要出现（N 张图片 [+ M 张未内联]），不能只报一个。
     const sm = makeSM({ 'omp': { modelId: 'm' } });
     injectSession(sm, metaOf('s1', 'claude'));
-    seedMessages(sm, 's1', [
+    const messages: UnifiedMessage[] = [
       { kind: 'user', id: 'u1', turnId: 1, text: '看这张图', attachments: ['D:/repo/shot.png'], createdAt: 1 },
       { kind: 'text', id: 'a1', turnId: 1, text: '看到了', streaming: false, createdAt: 2 },
-    ] as never);
+    ];
+    seedMessages(sm, 's1', messages);
 
     const created = await sm.forkToEngine('s1', 'omp');
     const divider = systemTexts(sm, created.id).find((t) => t.startsWith('⇄ '))!;
@@ -443,7 +419,7 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
   it('★ K=0 时不拼「未内联」子句（没丢东西就别吓人）', async () => {
     const sm = makeSM({ 'omp': { modelId: 'm' } });
     injectSession(sm, metaOf('s1', 'claude'));
-    seedMessages(sm, 's1', [userMsg(1), textMsg(1)] as never); // 无附件、无工具
+    seedMessages(sm, 's1', [userMsg(1), textMsg(1)]); // 无附件、无工具
     const created = await sm.forkToEngine('s1', 'omp');
     const divider = systemTexts(sm, created.id).find((t) => t.startsWith('⇄ '))!;
     expect(divider).toContain('原生交接');
@@ -507,7 +483,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
       nativeDocumentExtensions: new Set(['.pdf']),
     });
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(state.injectCalls).toHaveLength(1);
     expect((state.injectCalls[0]!.ctx.handoverDocuments as Map<unknown, unknown>).size).toBe(0);
@@ -550,7 +526,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
         modelDocumentExtensions: () => new Set(['.pdf']),
       });
 
-      await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+      await sessionManagerSeam(sm).startRuntime(live);
 
       // 真正注入时才解析一次。
       expect(digestPrepared()).toBe(1);
@@ -582,7 +558,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
       modelDocumentExtensions: () => new Set(['.pdf']),
     });
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(state.injectCalls).toHaveLength(1);
     const inline = state.injectCalls[0]!.ctx.handoverDocuments as Map<
@@ -636,7 +612,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     // 公告必须把这件事说出来，不能只报工具数（用户据此判断这次交接丢没丢东西）。
     state.injectImagesSkipped = 2;
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     // engineSessionId 由 adapter 提供（不是预置），且注入拿到了它 + transport
     expect(live.meta.engineSessionId).toBe('eng-42');
@@ -672,7 +648,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     const envelopes: EngineEventEnvelope[] = [];
     sm.setEngineEventTap((batch) => envelopes.push(...batch));
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
     flushBatch(sm); // 冲刷 16ms 合批窗口（不等墙钟）
 
     const divider = systemMsgs(sm, created.id).find((m) => m.text.startsWith('⇄ '))!;
@@ -696,7 +672,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
       stubBuildAdapter(sm, 'eng-7', { kind: 'fake-http' });
       state.injectThrows = true;
 
-      await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+      await sessionManagerSeam(sm).startRuntime(live);
 
       expect(live.meta.nativeHandoverPending).toBeUndefined(); // 失败也不留标记（不重试）
       expect(live.meta.contextSeed).toContain('【助手】回答 3 的内容'); // 有损种子兜底，信息不丢
@@ -723,14 +699,11 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     live.meta.contextSeed = 'PRE_EXISTING_NOTE';
     // 先填一次 usageSeedCache（旧种子）—— 失败后必须命中新值。
     expect(sm.usageSnapshotFor(created.id)!.used).toBe(nativeSeed);
-    const cacheDelete = vi.spyOn(
-      (sm as unknown as { usageSeedCache: Map<string, unknown> }).usageSeedCache,
-      'delete',
-    );
+    const cacheDelete = vi.spyOn(sessionManagerSeam(sm).usageSeedCache, 'delete');
     stubBuildAdapter(sm, 'eng-pre', {});
     state.injectPhase = 'pre-import';
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(live.meta.engineSessionId).toBe('eng-pre'); // 会话仍可用
     expect(live.meta.status).not.toBe('closed');
@@ -749,7 +722,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     stubBuildAdapter(sm, 'eng-iu', {});
     state.injectPhase = 'imported-unverified';
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(live.meta.engineSessionId).toBe('eng-iu');
     expect(live.meta.status).not.toBe('closed');
@@ -764,7 +737,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     stubBuildAdapter(sm, 'eng-sd', {});
     state.injectPhase = 'session-destroyed';
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(live.meta.engineSessionId).toBeUndefined();
     expect(live.meta.status).toBe('closed');
@@ -780,7 +753,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     await sm.saveMessages(created.id, []);
     stubBuildAdapter(sm, 'eng-empty', {});
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(live.meta.branchSeedTokens).toBeUndefined();
     expect(live.meta.forkSeedCount).toBeUndefined();
@@ -797,7 +770,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
       const live = liveSessions(sm).get(created.id)!;
       stubBuildAdapter(sm, 'eng-8'); // 不提供 transport
 
-      await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+      await sessionManagerSeam(sm).startRuntime(live);
 
       expect(state.injectCalls).toHaveLength(0);
       expect(live.meta.nativeHandoverPending).toBeUndefined();
@@ -820,7 +793,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
       stubBuildAdapter(sm, 'eng-gated', { kind: 'fake-http' }); // 通道齐全
       state.codecUnavailable = true; // 但闸门关着
 
-      await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+      await sessionManagerSeam(sm).startRuntime(live);
 
       expect(state.injectCalls).toHaveLength(0); // 闸门关就不注入（旧实现照注不误）
       expect(live.meta.contextSeed).toContain('提问 1'); // 有损种子兜底，信息不丢
@@ -838,7 +811,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
   it('★ 标记持久化：落 sessions.json，重启（新 SessionManager）后仍生效且会注入', async () => {
     const sm = makeSM({ opencode: { modelId: 'oc-1' } });
     const created = await forkToProtocol(sm);
-    await (sm as unknown as { persistMetasNow: () => Promise<void> }).persistMetasNow();
+    await sessionManagerSeam(sm).persistMetasNow();
 
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
     expect(onDisk.find((m) => m.id === created.id)?.nativeHandoverPending).toBe('opencode');
@@ -850,7 +823,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     const transport = { kind: 'fake-http' };
     stubBuildAdapter(sm2, 'eng-restart', transport);
 
-    await (sm2 as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(reloaded);
+    await sessionManagerSeam(sm2).startRuntime(reloaded);
 
     expect(reloaded.meta.engineSessionId).toBe('eng-restart');
     expect(state.injectCalls).toHaveLength(1);
@@ -870,7 +843,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
       seedMessages(sm, 's9', history(1));
       stubBuildAdapter(sm, 'kimi-eng', { kind: 'fake-http' });
 
-      await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+      await sessionManagerSeam(sm).startRuntime(live);
 
       expect(state.injectCalls).toHaveLength(0);
       expect(live.meta.nativeHandoverPending).toBeUndefined();

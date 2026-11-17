@@ -11,9 +11,14 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionMeta, ShadowRefusal } from '@shared/types';
+import type { ShadowRefusal } from '@shared/types';
 
-import { SessionManager } from './SessionManager';
+import {
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -31,27 +36,11 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    {
-      get: () =>
-        ({
-          cnyRate: 7.2,
-          workspaces: [],
-          engineDefaults: {},
-          browserUse: { enabled: false },
-          mcpManager: false,
-          mcpServers: [],
-          errorRetry: { enabled: false },
-          notifications: { taskComplete: false, error: false },
-        }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir, {
+    engineDefaults: {},
+    mcpServers: [],
+    notifications: { taskComplete: false, question: false, error: false },
+  });
   managers.push(sm);
   return sm;
 }
@@ -79,17 +68,18 @@ const PRIVATE_DELEGATES = [
 
 describe('Phase 1 门面 parity', () => {
   it('7 个公共入口存在且 fn.length 不变', () => {
-    const sm = makeSM() as unknown as Record<string, unknown>;
+    const sm = makeSM();
     for (const [name, arity] of PUBLIC_FACADES) {
-      expect(typeof sm[name], name).toBe('function');
-      expect((sm[name] as (...args: unknown[]) => unknown).length, name).toBe(arity);
+      const fn = Reflect.get(sm, name);
+      expect(typeof fn, name).toBe('function');
+      expect((fn as (...args: unknown[]) => unknown).length, name).toBe(arity);
     }
   });
 
   it('6 个私有委托存在', () => {
-    const sm = makeSM() as unknown as Record<string, unknown>;
+    const sm = makeSM();
     for (const name of PRIVATE_DELEGATES) {
-      expect(typeof sm[name], name).toBe('function');
+      expect(typeof Reflect.get(sm, name), name).toBe('function');
     }
   });
 
@@ -101,31 +91,13 @@ describe('Phase 1 门面 parity', () => {
 
   it('已知会话：shadowRefusalFor 按 sessionId → cwd 解析并返回判拒；空 cwd 返回 null', () => {
     const sm = makeSM();
-    const internals = sm as unknown as {
-      sessions: Map<
-        string,
-        { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }
-      >;
-      changes: { onShadowRefused?: (root: string, refusal: ShadowRefusal) => void };
-    };
+    const seam = sessionManagerSeam(sm);
     const inject = (id: string, cwd: string): void => {
-      const meta = {
-        id,
-        engine: 'claude',
-        title: id,
-        cwd,
-        chatMode: 'chat',
-        modelId: 'deepseek-chat',
-        permissionMode: 'default',
-        planMode: false,
-        status: 'idle',
-        createdAt: 1,
-        updatedAt: 1,
-        pinned: false,
-      } as SessionMeta;
-      internals.sessions.set(id, {
+      const meta = makeTestSessionMeta(id, 'claude', { cwd, modelId: 'deepseek-chat' });
+      seam.sessions.set(id, {
         meta,
-        adapter: { dispose: async () => undefined },
+        adapter: undefined,
+        adapterEpoch: 0,
         adapterLastUsedAt: Date.now(),
         bgAlive: 0,
         bgPending: 0,
@@ -134,7 +106,7 @@ describe('Phase 1 门面 parity', () => {
     inject('known', '/root-x');
     inject('empty', '');
     const refusal: ShadowRefusal = { reason: 'too-large', files: 1, bytes: 2 };
-    internals.changes.onShadowRefused!('/root-x', refusal);
+    seam.changes.onShadowRefused?.('/root-x', refusal);
 
     expect(sm.shadowRefusalFor('known')).toEqual(refusal);
     expect(sm.shadowRefusalFor('empty')).toBeNull();

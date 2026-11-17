@@ -2,8 +2,8 @@
  * kimi 公开驱动技术验证（P0）。
  *
  * 走真实 `KimiKapAdapter.start()/prompt()/cancel()/dispose()`：REST 走真实
- * `fetch`，事件走真实 `ws` 与 2.5 wire（server_hello → subscribe_v2 ack →
- * transcript.reset / transcript.ops）。对端是本机 Fake KAP（HTTP + WebSocket），
+ * `fetch`，事件走真实 `ws` 与 2.6 Conversation v1 wire（subscribe → response →
+ * turn.* / item.* / agent / task）。对端是本机 Fake KAP（HTTP + WebSocket），
  * 不 spawn 真 CLI；所有合成帧带 `synthetic: true`，**不是** recorded cassette。
  *
  * 下游断言仍由共享 `EngineTestDriver` 完成：真实 `foldMessages` →
@@ -30,13 +30,7 @@ import {
   withDeadline,
   type KimiPublicPipeline,
 } from '../helpers/engineCompatibility/kimiDriver';
-import type {
-  TranscriptOp,
-  TranscriptStep,
-  TranscriptStepState,
-  TranscriptTurn,
-  TranscriptTurnState,
-} from '../../src/main/engine/kimi/kapTranscriptTypes';
+import type { ConversationOutcome } from '../../src/main/engine/kimi/kapTranscriptTypes';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 const logState = vi.hoisted(() => ({
@@ -112,113 +106,111 @@ async function makeRig(): Promise<KimiPublicPipeline> {
   return rig;
 }
 
-function turnHeader(
-  state: TranscriptTurnState,
-  wire: WireIds = MAIN_WIRE,
-  promptId: string = FAKE_KAP_PROMPT_ID,
-): TranscriptTurn {
-  return {
-    kind: 'turn',
-    turnId: wire.turnId,
-    triggerPromptId: promptId,
-    ordinal: 1,
-    state,
-    origin: { kind: 'user' },
-    steps: [],
-    startedAt: new Date().toISOString(),
-    ...(state === 'running' || state === 'queued' ? {} : { endedAt: new Date().toISOString() }),
-  };
-}
-
-function stepHeader(state: TranscriptStepState, wire: WireIds = MAIN_WIRE): TranscriptStep {
-  return {
-    kind: 'step',
-    stepId: wire.stepId,
-    turnId: wire.turnId,
-    ordinal: 0,
-    state,
-    frames: [],
-  };
-}
-
-function runningOps(
+function sendRunningTurn(
+  rig: KimiPublicPipeline,
   text = REPLY,
   wire: WireIds = MAIN_WIRE,
   promptId: string = FAKE_KAP_PROMPT_ID,
-): TranscriptOp[] {
-  return [
-    { op: 'turn.upsert', turn: turnHeader('running', wire, promptId) },
-    { op: 'step.upsert', turnId: wire.turnId, step: stepHeader('running', wire) },
-    {
-      op: 'frame.upsert',
-      turnId: wire.turnId,
-      stepId: wire.stepId,
-      frame: { kind: 'text', frameId: wire.frameId, text, role: 'assistant' },
-    },
-  ];
+  startedAt = new Date().toISOString(),
+): string {
+  rig.server.sendTurnStarted({
+    turn_id: wire.turnId,
+    ordinal: wire.turnId === LATE_TURN_ID ? 2 : 1,
+    kind: 'agent',
+    status: 'running',
+    started_at: startedAt,
+    steps: [],
+  });
+  rig.server.sendItemStarted(wire.turnId, {
+    type: 'user_message',
+    item_id: `${wire.turnId}.um`,
+    status: 'ended',
+    created_at: startedAt,
+    prompt_ids: [promptId],
+    placement: 'opener',
+    origin: { kind: 'user' },
+    text: 'prompt',
+  });
+  if (text) {
+    rig.server.sendItemStarted(wire.turnId, {
+      type: 'assistant_message',
+      item_id: wire.frameId,
+      status: 'running',
+      created_at: startedAt,
+      text,
+    });
+  }
+  return startedAt;
 }
 
-function completedOps(
+function sendTurnTerminal(
+  rig: KimiPublicPipeline,
+  outcome: ConversationOutcome,
   wire: WireIds = MAIN_WIRE,
-  promptId: string = FAKE_KAP_PROMPT_ID,
-): TranscriptOp[] {
-  return [
-    { op: 'step.upsert', turnId: wire.turnId, step: stepHeader('completed', wire) },
-    { op: 'turn.upsert', turn: turnHeader('completed', wire, promptId) },
-  ];
+  options?: { error?: { code: string; message: string } },
+): number {
+  const now = new Date().toISOString();
+  return rig.server.sendTurnEnded({
+    turn_id: wire.turnId,
+    ordinal: wire.turnId === LATE_TURN_ID ? 2 : 1,
+    kind: 'agent',
+    status: 'ended',
+    outcome,
+    started_at: now,
+    ended_at: now,
+    steps: [],
+    ...(options?.error === undefined ? {} : { error: options.error }),
+  });
 }
 
-function cancelledOps(wire: WireIds = MAIN_WIRE): TranscriptOp[] {
-  return [
-    { op: 'step.upsert', turnId: wire.turnId, step: stepHeader('interrupted', wire) },
-    { op: 'turn.upsert', turn: turnHeader('cancelled', wire) },
-  ];
+function sendCompletedTurn(
+  rig: KimiPublicPipeline,
+  wire: WireIds = MAIN_WIRE,
+  _promptId: string = FAKE_KAP_PROMPT_ID,
+): number {
+  return sendTurnTerminal(rig, 'completed', wire);
+}
+
+function sendCancelledTurn(rig: KimiPublicPipeline, wire: WireIds = MAIN_WIRE): number {
+  return sendTurnTerminal(rig, 'interrupted', wire);
 }
 
 /** 开卡：KAP 既有样本形状（Edit 的 input + file_io display 双份 path/diff）。 */
-function editToolRunningOps(): TranscriptOp[] {
-  return [
-    {
-      op: 'frame.upsert',
-      turnId: TURN_ID,
-      stepId: STEP_ID,
-      frame: {
-        kind: 'tool',
-        frameId: TOOL_FRAME_ID,
-        toolCallId: TOOL_CALL_ID,
-        name: 'Edit',
-        state: 'running',
-        input: { path: EDIT_REL_PATH, old_string: EDIT_OLD_TEXT, new_string: EDIT_NEW_TEXT },
-        display: {
-          kind: 'file_io',
-          operation: 'edit',
-          path: EDIT_REL_PATH,
-          before: EDIT_OLD_TEXT,
-          after: EDIT_NEW_TEXT,
-        },
-      },
+function sendEditToolRunning(rig: KimiPublicPipeline): void {
+  const now = new Date().toISOString();
+  rig.server.sendItemStarted(TURN_ID, {
+    type: 'tool_call',
+    item_id: TOOL_CALL_ID,
+    status: 'running',
+    created_at: now,
+    started_at: now,
+    name: 'Edit',
+    input: { path: EDIT_REL_PATH, old_string: EDIT_OLD_TEXT, new_string: EDIT_NEW_TEXT },
+    display: {
+      kind: 'file_io',
+      operation: 'edit',
+      path: EDIT_REL_PATH,
+      before: EDIT_OLD_TEXT,
+      after: EDIT_NEW_TEXT,
     },
-  ];
+  });
 }
 
 /** 终态只回纯文本 output（无 display/input）：开卡结构化 diff 必须由适配器缓存保留。 */
-function editToolDoneOps(): TranscriptOp[] {
-  return [
-    {
-      op: 'frame.upsert',
-      turnId: TURN_ID,
-      stepId: STEP_ID,
-      frame: {
-        kind: 'tool',
-        frameId: TOOL_FRAME_ID,
-        toolCallId: TOOL_CALL_ID,
-        name: 'Edit',
-        state: 'done',
-        output: EDIT_OUTPUT,
-      },
-    },
-    ...completedOps(),
-  ];
+function sendEditToolDone(rig: KimiPublicPipeline): void {
+  const now = new Date().toISOString();
+  rig.server.sendItemEnded(TURN_ID, {
+    type: 'tool_call',
+    item_id: TOOL_CALL_ID,
+    status: 'ended',
+    outcome: 'completed',
+    created_at: now,
+    started_at: now,
+    ended_at: now,
+    name: 'Edit',
+    output: EDIT_OUTPUT,
+  });
+  sendCompletedTurn(rig);
 }
 
 function questionInteractionRequest(): Record<string, unknown> {
@@ -301,80 +293,61 @@ function approvalInteractionRequest(): Record<string, unknown> {
   };
 }
 
-/** 父工具帧：agent_call + agentRefs 是 KAP 子代理任务书/归属的唯一真实来源。 */
-function agentCallOps(): TranscriptOp[] {
-  return [
-    {
-      op: 'frame.upsert',
-      turnId: TURN_ID,
-      stepId: STEP_ID,
-      frame: {
-        kind: 'tool',
-        frameId: `${STEP_ID}.agent`,
-        toolCallId: SUBAGENT_PARENT_TOOL_CALL_ID,
-        name: 'Agent',
-        state: 'running',
-        input: {},
-        display: { kind: 'agent_call', agent_name: 'explore', prompt: SUBAGENT_PROMPT },
-        agentRefs: [{ agentId: SUBAGENT_ID, role: 'child' }],
-      },
-    },
-  ];
+/** 父工具帧：agent_call + agent_refs 是 KAP 子代理任务书/归属的唯一真实来源。 */
+function sendAgentCall(rig: KimiPublicPipeline): void {
+  const now = new Date().toISOString();
+  rig.server.sendItemStarted(TURN_ID, {
+    type: 'tool_call',
+    item_id: SUBAGENT_PARENT_TOOL_CALL_ID,
+    status: 'running',
+    created_at: now,
+    started_at: now,
+    name: 'Agent',
+    input: {},
+    display: { kind: 'agent_call', agent_name: 'explore', prompt: SUBAGENT_PROMPT },
+    agent_refs: [{ agent_id: SUBAGENT_ID, role: 'child' }],
+  });
 }
 
-function subagentTaskOps(state: 'running' | 'completed'): TranscriptOp[] {
-  return [
-    {
-      op: 'task.upsert',
-      task: {
-        taskId: SUBAGENT_TASK_ID,
-        kind: 'subagent',
-        state,
-        detached: false,
-        description: SUBAGENT_PROMPT,
-        agentId: SUBAGENT_ID,
-        outputTail: '',
-        model: 'k3-pro',
-        ...(state === 'completed' ? { resultSummary: SUBAGENT_RESULT } : {}),
-      },
-    },
-  ];
+function sendSubagentTask(rig: KimiPublicPipeline, state: 'running' | 'completed'): void {
+  rig.server.sendTask({
+    task_id: SUBAGENT_TASK_ID,
+    kind: 'subagent',
+    status: state === 'completed' ? 'ended' : 'running',
+    ...(state === 'completed' ? { outcome: 'completed', result_summary: SUBAGENT_RESULT } : {}),
+    detached: false,
+    description: SUBAGENT_PROMPT,
+    child_agent_id: SUBAGENT_ID,
+    parent_tool_call_id: SUBAGENT_PARENT_TOOL_CALL_ID,
+    model: 'k3-pro',
+  });
 }
 
 /** 子代理自己的 transcript（agent_id=SUBAGENT_ID）：正文增量进卡内过程流。 */
-function subagentStreamOps(): TranscriptOp[] {
-  return [
+function sendSubagentStream(rig: KimiPublicPipeline): void {
+  const now = new Date().toISOString();
+  rig.server.sendTurnStarted(
     {
-      op: 'turn.upsert',
-      turn: {
-        kind: 'turn',
-        turnId: SUBAGENT_WIRE.turnId,
-        ordinal: 1,
-        state: 'running',
-        origin: { kind: 'user' },
-        steps: [],
-        startedAt: new Date().toISOString(),
-      },
+      turn_id: SUBAGENT_WIRE.turnId,
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
     },
+    SUBAGENT_ID,
+  );
+  rig.server.sendItemStarted(
+    SUBAGENT_WIRE.turnId,
     {
-      op: 'step.upsert',
-      turnId: SUBAGENT_WIRE.turnId,
-      step: {
-        kind: 'step',
-        stepId: SUBAGENT_WIRE.stepId,
-        turnId: SUBAGENT_WIRE.turnId,
-        ordinal: 0,
-        state: 'running',
-        frames: [],
-      },
+      type: 'assistant_message',
+      item_id: SUBAGENT_WIRE.frameId,
+      status: 'running',
+      created_at: now,
+      text: SUBAGENT_REPLY,
     },
-    {
-      op: 'frame.upsert',
-      turnId: SUBAGENT_WIRE.turnId,
-      stepId: SUBAGENT_WIRE.stepId,
-      frame: { kind: 'text', frameId: SUBAGENT_WIRE.frameId, text: SUBAGENT_REPLY, role: 'assistant' },
-    },
-  ];
+    SUBAGENT_ID,
+  );
 }
 
 function isEventOf<T extends EngineEvent['type']>(
@@ -400,16 +373,15 @@ async function waitForEvent<T extends EngineEvent['type']>(
   return found;
 }
 
-/** 一回合的完整公开路径：prompt() → REST prompt_id → 两批 transcript ops。 */
+/** 一回合的完整公开路径：prompt() → REST prompt_id → Conversation v1 帧。 */
 async function runTurn(
   rig: KimiPublicPipeline,
   text: string,
 ): Promise<{ promptRequest: { body: unknown } }> {
-  rig.server.sendReset();
   const promptPromise = rig.driver.prompt(text);
   const promptRequest = await rig.server.waitForPrompt();
-  rig.server.sendOps(runningOps());
-  rig.server.sendOps(completedOps());
+  sendRunningTurn(rig);
+  sendCompletedTurn(rig);
   await promptPromise;
   return { promptRequest };
 }
@@ -427,7 +399,7 @@ function remoteTextBodies(rig: KimiPublicPipeline): string[] {
 }
 
 describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
-  it('start 走 2.5 meta / POST /sessions / WS 握手 / 订阅 ack，普通回合折叠到消息与远程投影', async () => {
+  it('start 走 2.6 meta / POST /sessions / WS Conversation v1 握手 / 订阅 response，普通回合折叠到消息与远程投影', async () => {
     const rig = await makeRig();
     const started = await rig.driver.start();
     await rig.server.waitForSubscription();
@@ -438,11 +410,11 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     expect(rig.host.calls.catalog).toBeGreaterThanOrEqual(1);
     expect(rig.server.connections).toHaveLength(1);
     expect(rig.server.connections[0]?.protocol).toContain(`kimi-code.bearer.${rig.server.token}`);
-    expect(rig.server.clientHelloCount).toBe(1);
     expect(rig.server.subscribeRequests).toHaveLength(1);
-    expect(rig.server.subscribeRequests[0]?.payload).toMatchObject({
+    expect(rig.server.subscribeRequests[0]).toMatchObject({
+      type: 'subscribe',
       session_id: rig.sessionId,
-      transcript: { '*': 'delta' },
+      agent_ids: ['main'],
     });
     expect(rig.server.subscribeAckCount).toBe(1);
 
@@ -450,7 +422,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     expect(startup).toEqual(
       expect.arrayContaining([
         'POST /api/v1/sessions',
-        `GET /api/v1/sessions/${rig.sessionId}/status`,
+        `GET /api/v1/sessions/${rig.sessionId}`,
         `GET /api/v1/sessions/${rig.sessionId}/skills`,
         `GET /api/v1/sessions/${rig.sessionId}/goal`,
       ]),
@@ -489,11 +461,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('cancel this turn');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('partial reply before cancel'));
+    sendRunningTurn(rig, 'partial reply before cancel');
 
     const cancellation = rig.driver.cancel();
     const abort = await rig.server.waitForRequest(
@@ -506,7 +477,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     await cancellation;
     expect(abort.path).toBe(`/api/v1/sessions/${rig.sessionId}/prompts/${FAKE_KAP_PROMPT_ID}:abort`);
 
-    rig.server.sendOps(cancelledOps());
+    sendCancelledTurn(rig);
     await promptPromise;
 
     const ends = rig.driver.events.filter((event) => event.type === 'turn.ended');
@@ -531,7 +502,6 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
 
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('edit src/edited.ts');
     await rig.server.waitForPrompt();
@@ -540,9 +510,9 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     await rig.driver.settleChanges();
     writeFileSync(absPath, EDIT_NEW_TEXT, 'utf8');
 
-    rig.server.sendOps(runningOps('editing the file'));
-    rig.server.sendOps(editToolRunningOps());
-    rig.server.sendOps(editToolDoneOps());
+    sendRunningTurn(rig, 'editing the file');
+    sendEditToolRunning(rig);
+    sendEditToolDone(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -602,11 +572,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('ask me one question');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('preparing the question'));
+    sendRunningTurn(rig, 'preparing the question');
     rig.server.sendInteraction({
       interactionId: QUESTION_INTERACTION_ID,
       kind: 'question',
@@ -656,7 +625,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
       optionId: QUESTION_OPTION_ID,
     });
 
-    rig.server.sendOps(completedOps());
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -687,11 +656,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('reject the command');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('preparing a command'));
+    sendRunningTurn(rig, 'preparing a command');
     rig.server.sendInteraction({
       interactionId: APPROVAL_INTERACTION_ID,
       kind: 'approval',
@@ -731,7 +699,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
       note: 'do not run this',
     });
 
-    rig.server.sendOps(completedOps());
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -755,11 +723,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('ask a question I will skip');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('preparing the question'));
+    sendRunningTurn(rig, 'preparing the question');
     rig.server.sendInteraction({
       interactionId: QUESTION_INTERACTION_ID,
       kind: 'question',
@@ -788,7 +755,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     );
     expect(resolved).toMatchObject({ requestId: QUESTION_REQUEST_ID, optionId: 'skip' });
 
-    rig.server.sendOps(completedOps());
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -808,11 +775,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('ask a question I will answer in free text');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('preparing the question'));
+    sendRunningTurn(rig, 'preparing the question');
     rig.server.sendInteraction({
       interactionId: QUESTION_INTERACTION_ID,
       kind: 'question',
@@ -842,7 +808,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     expect(resolved).toMatchObject({ requestId: QUESTION_REQUEST_ID, note: 'custom free text' });
     expect(resolved.optionId).toBeUndefined();
 
-    rig.server.sendOps(completedOps());
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -864,11 +830,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('ask a multi-select question');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('preparing the question'));
+    sendRunningTurn(rig, 'preparing the question');
     rig.server.sendInteraction({
       interactionId: QUESTION_INTERACTION_ID,
       kind: 'question',
@@ -905,7 +870,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
         event.optionId.length === 2,
     );
 
-    rig.server.sendOps(completedOps());
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -927,11 +892,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('ask two questions and go back');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('preparing the questions'));
+    sendRunningTurn(rig, 'preparing the questions');
     rig.server.sendInteraction({
       interactionId: QUESTION_INTERACTION_ID,
       kind: 'question',
@@ -979,7 +943,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
       },
     });
 
-    rig.server.sendOps(completedOps());
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -1007,11 +971,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('run a command after approval');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('preparing a command'));
+    sendRunningTurn(rig, 'preparing a command');
     rig.server.sendInteraction({
       interactionId: APPROVAL_INTERACTION_ID,
       kind: 'approval',
@@ -1052,7 +1015,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     );
     expect(resolved).toMatchObject({ type: 'permission.resolved', optionId: 'approve' });
 
-    rig.server.sendOps(completedOps());
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -1067,13 +1030,12 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('delegate to a subagent');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('spawning a subagent'));
-    rig.server.sendOps(agentCallOps());
-    rig.server.sendOps(subagentTaskOps('running'));
+    sendRunningTurn(rig, 'spawning a subagent');
+    sendAgentCall(rig);
+    sendSubagentTask(rig, 'running');
 
     // `subagent.spawned` 是 ingress 内部事件，适配器消费后只发工具卡；
     // 等「开卡 + 模型」这一帧落定再推子代理自身流。
@@ -1088,7 +1050,7 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
       'subagent card with model',
     );
 
-    rig.server.sendOps(subagentStreamOps(), { agentId: SUBAGENT_ID });
+    sendSubagentStream(rig);
     await waitUntil(
       () =>
         rig.driver.events.some(
@@ -1099,8 +1061,8 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
         ),
       'subagent transcript entry',
     );
-    rig.server.sendOps(subagentTaskOps('completed'));
-    rig.server.sendOps(completedOps());
+    sendSubagentTask(rig, 'completed');
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -1142,14 +1104,13 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
 
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('edit a file that cannot be written');
     await rig.server.waitForPrompt();
     await rig.driver.settleChanges();
 
-    rig.server.sendOps(runningOps('attempting the edit'));
-    rig.server.sendOps(editToolRunningOps());
+    sendRunningTurn(rig, 'attempting the edit');
+    sendEditToolRunning(rig);
     await waitUntil(
       () =>
         rig.driver.events.some(
@@ -1162,23 +1123,20 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     );
     // 工具可能成功写入后才失败：盘上已变，终态仍是 error。
     writeFileSync(absPath, EDIT_NEW_TEXT, 'utf8');
-    rig.server.sendOps([
-      {
-        op: 'frame.upsert',
-        turnId: TURN_ID,
-        stepId: STEP_ID,
-        frame: {
-          kind: 'tool',
-          frameId: TOOL_FRAME_ID,
-          toolCallId: TOOL_CALL_ID,
-          name: 'Edit',
-          state: 'error',
-          error: 'EACCES: permission denied',
-          output: 'EACCES: permission denied',
-        },
-      },
-    ]);
-    rig.server.sendOps(completedOps());
+    const errAt = new Date().toISOString();
+    rig.server.sendItemEnded(TURN_ID, {
+      type: 'tool_call',
+      item_id: TOOL_CALL_ID,
+      status: 'ended',
+      outcome: 'failed',
+      created_at: errAt,
+      started_at: errAt,
+      ended_at: errAt,
+      name: 'Edit',
+      error: 'EACCES: permission denied',
+      output: 'EACCES: permission denied',
+    });
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -1204,35 +1162,26 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     expect(rig.driver.errors).toEqual([]);
   });
 
-  // 真实重试形态：step.retry 先 scheduled，同一 step 转 running 出 started，completed 结 recovered。
+  // 真实重试形态：turn.updated(retry) 先 scheduled，无 retry 的 turn.updated 触发 started，step completed 结 recovered。
   it('重试链 scheduled → started → recovered：全部先于 turn.ended，正文不重复', async () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('retry then recover');
     await rig.server.waitForPrompt();
-    rig.server.sendOps([{ op: 'turn.upsert', turn: turnHeader('running') }]);
+    const startedAt = sendRunningTurn(rig, '');
 
-    rig.server.sendOps([
-      {
-        op: 'step.upsert',
-        turnId: TURN_ID,
-        step: {
-          ...stepHeader('running'),
-          retry: {
-            failedAttempt: 1,
-            nextAttempt: 2,
-            maxAttempts: 3,
-            delayMs: 120,
-            errorName: 'rate_limit',
-            errorMessage: 'rate limited',
-            statusCode: 429,
-          },
-        },
+    rig.server.sendTurnUpdated(TURN_ID, {
+      retry: {
+        attempt: 1,
+        next_attempt: 2,
+        max_attempts: 3,
+        delay_ms: 120,
+        error: { name: 'rate_limit', message: 'rate limited', status_code: 429 },
       },
-    ]);
+    });
+    rig.server.sendTurnUpdated(TURN_ID, {});
     await waitUntil(
       () =>
         rig.driver.events.some((event) => event.type === 'turn.retry.scheduled') &&
@@ -1240,16 +1189,18 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
       'kimi retry scheduled + started',
     );
 
-    rig.server.sendOps([
-      {
-        op: 'frame.upsert',
-        turnId: TURN_ID,
-        stepId: STEP_ID,
-        frame: { kind: 'text', frameId: FRAME_ID, text: 'reply after retry', role: 'assistant' },
-      },
-      { op: 'step.upsert', turnId: TURN_ID, step: stepHeader('completed') },
-      { op: 'turn.upsert', turn: turnHeader('completed') },
-    ]);
+    const now = new Date().toISOString();
+    rig.server.sendItemStarted(TURN_ID, {
+      type: 'assistant_message',
+      item_id: FRAME_ID,
+      status: 'running',
+      created_at: now,
+      text: 'reply after retry',
+    });
+    rig.server.sendTurnUpdated(TURN_ID, {
+      step: { index: 0, outcome: 'completed', started_at: startedAt, ended_at: now },
+    });
+    sendCompletedTurn(rig);
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -1283,29 +1234,20 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('retry until exhausted');
     await rig.server.waitForPrompt();
-    rig.server.sendOps([{ op: 'turn.upsert', turn: turnHeader('running') }]);
-    rig.server.sendOps([
-      {
-        op: 'step.upsert',
-        turnId: TURN_ID,
-        step: {
-          ...stepHeader('running'),
-          retry: {
-            failedAttempt: 1,
-            nextAttempt: 2,
-            maxAttempts: 2,
-            delayMs: 10,
-            errorName: 'rate_limit',
-            errorMessage: 'rate limited',
-            statusCode: 429,
-          },
-        },
+    sendRunningTurn(rig, '');
+    rig.server.sendTurnUpdated(TURN_ID, {
+      retry: {
+        attempt: 1,
+        next_attempt: 2,
+        max_attempts: 2,
+        delay_ms: 10,
+        error: { name: 'rate_limit', message: 'rate limited', status_code: 429 },
       },
-    ]);
+    });
+    rig.server.sendTurnUpdated(TURN_ID, {});
     await waitUntil(
       () =>
         rig.driver.events.some((event) => event.type === 'turn.retry.scheduled') &&
@@ -1313,12 +1255,9 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
       'kimi retry scheduled + started',
     );
 
-    rig.server.sendOps([
-      {
-        op: 'turn.upsert',
-        turn: { ...turnHeader('failed'), error: 'rate limit exhausted' },
-      },
-    ]);
+    sendTurnTerminal(rig, 'failed', MAIN_WIRE, {
+      error: { code: 'rate_limit', message: 'rate limit exhausted' },
+    });
     await promptPromise;
     await rig.driver.settleChanges();
 
@@ -1349,8 +1288,8 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const secondPromptId = rig.server.promptId;
     expect(secondPromptId).not.toBe(FAKE_KAP_PROMPT_ID);
     const wire2: WireIds = { turnId: 't2', stepId: 't2.0', frameId: 't2.0.f1' };
-    rig.server.sendOps(runningOps('reply after exhaustion', wire2, secondPromptId));
-    rig.server.sendOps(completedOps(wire2, secondPromptId));
+    sendRunningTurn(rig, 'reply after exhaustion', wire2, secondPromptId);
+    sendCompletedTurn(rig, wire2, secondPromptId);
     await secondPrompt;
     await rig.driver.settleChanges();
 
@@ -1370,11 +1309,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const rig = await makeRig();
     await rig.driver.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const promptPromise = rig.driver.prompt('dispose while running');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(runningOps('partial reply before dispose'));
+    sendRunningTurn(rig, 'partial reply before dispose');
 
     // kimi 的终态由 prompt finally 在 dispose 返回后补发：显式让出一轮宏任务再封口，
     // 否则会偶发被记成 after-seal（2026-11-10 加固）。
@@ -1408,10 +1346,10 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     await withDeadline(statusGate.entered, 'held status request');
 
     const disposing = rig.driver.dispose();
-    rig.server.sendOps(runningOps('late generation text', LATE_WIRE), { seq: 4 });
+    sendRunningTurn(rig, 'late generation text', LATE_WIRE);
     await disposing;
     await waitUntil(() => rig.server.openClientCount === 0, 'adapter websocket close');
-    expect(rig.server.sendOps(completedOps(LATE_WIRE), { seq: 5 })).toBe(0);
+    expect(sendCompletedTurn(rig, LATE_WIRE)).toBe(0);
 
     const eventCount = rig.driver.events.length;
     statusGate.release();

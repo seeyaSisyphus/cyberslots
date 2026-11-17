@@ -19,9 +19,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
-import type { EngineAdapter } from './EngineAdapter';
-import type { EngineId, SessionMeta } from '@shared/types';
+import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+  sessionUsageRowSegments,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { SessionManager } from './SessionManager';
+
+type TurnEndMessage = Extract<UnifiedMessage, { kind: 'turn_end' }>;
 
 function writeMessages(id: string, messages: unknown[]): void {
   mkdirSync(join(state.dir, 'messages'), { recursive: true });
@@ -38,42 +47,21 @@ beforeEach(() => {
 });
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'default',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 0,
-    updatedAt: 0,
-  } as unknown as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId: 'default', createdAt: 0, updatedAt: 0 });
 }
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir).sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine),
-    adapter: { dispose: async () => undefined } as unknown as EngineAdapter,
-    adapterLastUsedAt: Date.now(),
-  });
+  sessionManagerSeam(sm).sessions.set(
+    id,
+    createTestLiveSession(metaOf(id, engine), { adapter: makeFakeEngineAdapter() }),
+  );
 }
 
-function turnEnd(id: string, turnId: number, contextUsed: number, contextMax: number, engine?: EngineId): unknown {
+function turnEnd(id: string, turnId: number, contextUsed: number, contextMax: number, engine?: EngineId): TurnEndMessage {
   return {
     kind: 'turn_end',
     id,
@@ -86,8 +74,9 @@ function turnEnd(id: string, turnId: number, contextUsed: number, contextMax: nu
 }
 
 /** 取某条消息的 usage（判据断言用）。 */
-function usageOf(out: readonly { id: string }[], id: string): { contextUsed?: number; contextMax?: number } | undefined {
-  return (out.find((m) => m.id === id) as unknown as { usage?: { contextUsed?: number; contextMax?: number } })?.usage;
+function usageOf(out: readonly UnifiedMessage[], id: string): { contextUsed?: number; contextMax?: number } | undefined {
+  const msg = out.find((m) => m.id === id);
+  return msg?.kind === 'turn_end' ? msg.usage : undefined;
 }
 
 describe('opencode 坏上下文水位加载期收敛（reconcilePersistedMessages）', () => {
@@ -160,9 +149,7 @@ describe('坏上下文水位读侧过滤（rowSegments → 费率分档）', () 
     model: string;
     display?: string;
   }): Seg[] {
-    return (
-      SessionManager as unknown as { rowSegments: (r: unknown) => Seg[] }
-    ).rowSegments(row);
+    return sessionUsageRowSegments(row);
   }
 
   it('★ 坏值（45,154,230）读侧被清为 undefined → 分档回退基准档（不再按 45M 选档）', () => {

@@ -32,7 +32,7 @@ describe('引擎版本认证清单', () => {
 describe('certifiedState：当前安装版本的四态（设置页徽标唯一判据）', () => {
   it('命中清单 → certified，不含清单的版本 → uncertified', () => {
     // 三条现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
-    expect(certifiedState('dsh', '0.2.2-rc.1')).toBe('certified');
+    expect(certifiedState('dsh', '0.2.2-rc.3')).toBe('certified');
     expect(certifiedState('kimi', '2.5.2')).toBe('certified');
     expect(certifiedState('omp', '18.18.6')).toBe('certified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
@@ -55,10 +55,11 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
   });
 
   it('版本串同源规范化：仅容忍前导 v 与首尾空白；主版本与预发布尾巴必须严格匹配', () => {
-    // `--version` 兜底已保留 `-rc.1` 等预发布尾巴（不再截断），`0.2.2` 与已认证的 `0.2.2-rc.1` 属不同构建。
+    // `--version` 兜底已保留 `-rc.3` 等预发布尾巴（不再截断），`0.2.2` 与已认证的 `0.2.2-rc.3` 属不同构建。
     expect(certifiedState('dsh', '0.2.2')).toBe('uncertified');
-    expect(certifiedState('dsh', 'v0.2.2-rc.1')).toBe('certified');
+    expect(certifiedState('dsh', 'v0.2.2-rc.3')).toBe('certified');
     // 不同预发布是不同构建，不能被主版本号吞掉。
+    expect(certifiedState('dsh', '0.2.2-rc.1')).toBe('uncertified');
     expect(certifiedState('dsh', '0.2.2-rc.2')).toBe('uncertified');
     expect(certifiedState('dsh', '0.2.3')).toBe('uncertified');
     // 稳定版清单条目不被预发布串冒认。

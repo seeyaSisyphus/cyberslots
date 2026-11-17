@@ -117,29 +117,22 @@ function setRound(name: string): void {
   currentRound = name;
 }
 
-// 出站帧统一经 `OmpTransport.send`（`request` 内部也走它，见 rpcTransport.ts:275）
-// —— 在此插桩即覆盖全部出站（fire-and-forget 与 request 响应式两种）。
-const transportProto = OmpTransport.prototype as unknown as { send(frame: OmpFrame): void };
-const originalSend = transportProto.send;
-
-function installTransportRecorder(): void {
-  transportProto.send = function patchedSend(this: OmpTransport, frame: OmpFrame): void {
+class RecordingOmpTransport extends OmpTransport {
+  override send(frame: OmpFrame): void {
     record('out', frame);
-    return originalSend.call(this, frame);
-  };
-  recordEnabled = true;
+    super.send(frame);
+  }
 }
 
 afterAll(() => {
   if (!GATE) return;
-  transportProto.send = originalSend;
   recordEnabled = false;
 });
 
 beforeAll(() => {
   if (!GATE) return;
   if (!existsSync(RAW_DIR)) mkdirSync(RAW_DIR, { recursive: true });
-  installTransportRecorder();
+  recordEnabled = true;
   mark('smoke live start', { ompBin: OMP_BIN, model: MODEL });
 });
 
@@ -175,6 +168,14 @@ function makeHarness(permissionMode: 'default' | 'auto' = 'default', unattended 
       ...(unattended ? { unattended: true } : {}),
       cliPath: OMP_BIN,
       turnTimeoutMin: TURN_TIMEOUT_MIN,
+      createTransport: (opts) =>
+        new RecordingOmpTransport({
+          ...opts,
+          onFrame: (frame) => {
+            record('in', frame);
+            opts.onFrame(frame);
+          },
+        }),
     },
     (e) => {
       events.push(e);
@@ -187,15 +188,6 @@ function makeHarness(permissionMode: 'default' | 'auto' = 'default', unattended 
       }
     },
   );
-  // 入站帧记录：transport 用 `onFrame: (frame) => this.handleFrame(frame)` 回调适配器
-  // （OmpAdapter.ts spawnEngine 构造点），故覆盖实例 `handleFrame` 即在帧进入**映射前**
-  // 记录原始协议帧（walk 全帧 = 无论测试怎么走，证据都可复盘）。
-  const internals = adapter as unknown as { handleFrame(frame: OmpFrame): void };
-  const origHandle = internals.handleFrame.bind(adapter);
-  internals.handleFrame = (frame: OmpFrame): void => {
-    record('in', frame);
-    origHandle(frame);
-  };
 
   return {
     adapter,

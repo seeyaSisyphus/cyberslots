@@ -565,7 +565,6 @@ describe('kimi 模型/模式热切（公开管线，会话级 profile）', () =>
     try {
       await rig.start();
       await rig.server.waitForSubscription();
-      rig.server.sendReset();
 
       expect(MODEL_SWITCH_EFFECT.kimi).toBe('hot');
       await rig.driver.setModel('kimi-fake-2');
@@ -626,7 +625,6 @@ describe('kimi 模型/模式热切（公开管线，会话级 profile）', () =>
     try {
       await rig.start();
       await rig.server.waitForSubscription();
-      rig.server.sendReset();
 
       rig.server.sendInteraction({
         interactionId: 'kimi-approval-1',

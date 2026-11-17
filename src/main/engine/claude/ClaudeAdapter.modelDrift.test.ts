@@ -21,15 +21,17 @@ vi.mock('./resolveClaude', async (importActual) => ({
 
 import type { EngineEvent, ResolvedSubagentDef } from '@shared/types';
 import { ClaudeAdapter } from './ClaudeAdapter';
+import { createFakeClaudeSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
-type FakeChild = { stdin: { write(s: string): boolean } };
 type Priv = { handleLine(line: string): void };
 
 function make(defs: ResolvedSubagentDef[], takeovers?: string[]): { adapter: ClaudeAdapter; events: EngineEvent[]; priv: Priv } {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', subagentRoles: defs, builtinAgentTakeovers: takeovers }, (e) => events.push(e));
-  (adapter as unknown as { child: FakeChild }).child = { stdin: { write: () => true } };
-  return { adapter, events, priv: adapter as unknown as Priv };
+  const session = createFakeClaudeSession({ subagentRoles: defs, builtinAgentTakeovers: takeovers });
+  return {
+    adapter: session.adapter,
+    events: session.events,
+    priv: { handleLine: (raw) => session.adapter.ingestStreamLine(raw) },
+  };
 }
 
 const role = (model: string): ResolvedSubagentDef => ({ slug: 'explorer', description: '只读探索', prompt: 'p', model });

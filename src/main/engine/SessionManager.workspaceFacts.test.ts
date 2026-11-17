@@ -43,9 +43,18 @@ vi.mock('../log/logger', () => ({
   },
 }));
 
-import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import { estimateSeedTokens } from './historySeed';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 import { WORKSPACE_FACTS_MAX_CHARS, workspaceFactsText } from './workspaceFacts';
 
 const PROBE_SKILL_NAME = 'probe-skill';
@@ -68,8 +77,7 @@ beforeEach(() => {
 afterEach(async () => {
   for (const sm of managers.splice(0)) {
     // 200ms 防抖落盘定时器：目录删掉后迟到写盘会刷 ENOENT 噪音（与断言无关）。
-    const timer = (sm as unknown as { persistMetasTimer: ReturnType<typeof setTimeout> | null }).persistMetasTimer;
-    if (timer) clearTimeout(timer);
+    sessionManagerSeam(sm).clearPersistTimers();
     await sm.flushMessageWrites().catch(() => undefined);
   }
   for (const d of dirs.splice(0)) {
@@ -79,96 +87,31 @@ afterEach(async () => {
 
 // ------------------------------------------------------------------ harness
 
-interface SettingsShape {
-  get: () => Record<string, unknown>;
-  set: (patch: Record<string, unknown>) => Record<string, unknown>;
-}
-
 /** settings 用可变对象 + 同步 set（sessionWorkspaceUpdate 会创建/复用工作区实体）。 */
-function makeSM(extra: Record<string, unknown> = {}): SessionManager {
-  const values: Record<string, unknown> = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [],
-    engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-    errorRetry: { enabled: false },
-    notifications: { taskComplete: false, error: false },
-    defaultPermissionMode: 'default',
-    defaultPlanMode: false,
-    ...extra,
-  };
-  const settings: SettingsShape = {
-    get: () => values,
-    set: (patch) => {
-      Object.assign(values, patch);
-      return values;
-    },
-  };
-  const sm = new SessionManager(
-    settings as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+function makeSM(extra: Partial<AppSettings> = {}): SessionManager {
+  const { sm } = createTestSessionManager(state.dir, { mcpManager: false, ...extra });
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine: 'opencode',
-    title: id,
-    cwd: '',
+  return makeTestSessionMeta(id, 'opencode', {
     chatMode: 'work',
     modelId: 'test-model',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
+  });
 }
-
-interface LiveSessionLike {
-  meta: SessionMeta;
-  adapter?: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-  starting?: Promise<void>;
-}
-
-interface Internals {
-  sessions: Map<string, LiveSessionLike>;
-  messageStore: { append: (id: string, m: UnifiedMessage) => void };
-  handoverReceipts: Map<string, unknown>;
-  onEngineEvent: (id: string, e: EngineEvent) => void;
-  buildAdapter: unknown;
-  startRuntime: (s: LiveSessionLike) => Promise<void>;
-}
-
-const internals = (sm: SessionManager): Internals => sm as unknown as Internals;
 
 function injectSession(
   sm: SessionManager,
   meta: SessionMeta,
-  adapter?: unknown,
+  adapter?: FacetedEngineAdapter,
   messages: UnifiedMessage[] = [],
-): LiveSessionLike {
-  const live: LiveSessionLike = { meta, adapter, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 };
-  const it = internals(sm);
-  it.sessions.set(meta.id, live);
-  for (const m of messages) it.messageStore.append(meta.id, m);
+): LiveSession {
+  const live = createTestLiveSession(meta, { adapter });
+  const seam = sessionManagerSeam(sm);
+  seam.sessions.set(meta.id, live);
+  for (const m of messages) seam.messageStore.append(meta.id, m);
   return live;
 }
 
@@ -178,12 +121,14 @@ interface FakeAdapterCalls {
   promptSkill: unknown[][];
 }
 
-function fakeAdapter(startEngineSessionId = 'engine-session-1'): {
-  adapter: Record<string, unknown>;
+function fakeAdapter(
+  opts: { startEngineSessionId?: string; commandsReady?: Promise<void> } = {},
+): {
+  adapter: FacetedEngineAdapter;
   calls: FakeAdapterCalls;
 } {
   const calls: FakeAdapterCalls = { prompt: [], command: [], promptSkill: [] };
-  const adapter: Record<string, unknown> = {
+  const adapter = makeFakeEngineAdapter({
     prompt: async (text: string) => {
       calls.prompt.push(text);
     },
@@ -193,11 +138,10 @@ function fakeAdapter(startEngineSessionId = 'engine-session-1'): {
     promptSkill: async (...args: unknown[]) => {
       calls.promptSkill.push(args);
     },
-    start: async () => ({ engineSessionId: startEngineSessionId }),
-    dispose: async () => undefined,
-    cancel: async () => undefined,
+    start: async () => ({ engineSessionId: opts.startEngineSessionId ?? 'engine-session-1' }),
     snapshotInFlightUsage: () => null,
-  };
+    ...(opts.commandsReady ? { commandsReady: opts.commandsReady } : {}),
+  });
   return { adapter, calls };
 }
 
@@ -466,7 +410,7 @@ describe('S1w：暖目录（commands.update 先到）下注册表同名项不得
     const seed = 'SEED-warm-registry';
     const live = injectSession(sm, metaOf('s1w', { engine: 'opencode', cwd: a, workspaceRoots: [a, b], contextSeed: seed }), adapter);
     // 暖目录：注册表在发送前已到（冷启动/首条场景的补拉也可能更早完成）。
-    internals(sm).onEngineEvent('s1w', { type: 'commands.update', commands: registryEntry() });
+    sessionManagerSeam(sm).onEngineEvent('s1w', { type: 'commands.update', commands: registryEntry() });
 
     await expect(sm.prompt('s1w', `/${PROBE_SKILL_NAME} hi`)).resolves.toEqual({ delivered: true });
 
@@ -488,7 +432,7 @@ describe('S1w：暖目录（commands.update 先到）下注册表同名项不得
     writeProbeSkill(a);
     const { adapter, calls } = fakeAdapter();
     const live = injectSession(sm, metaOf('s1w-b', { engine: 'opencode', cwd: a, workspaceRoots: [a, b] }), adapter);
-    internals(sm).onEngineEvent('s1w-b', { type: 'commands.update', commands: registryEntry() });
+    sessionManagerSeam(sm).onEngineEvent('s1w-b', { type: 'commands.update', commands: registryEntry() });
 
     await expect(sm.prompt('s1w-b', `/${PROBE_SKILL_NAME} hi`)).resolves.toEqual({ delivered: true });
 
@@ -506,11 +450,12 @@ describe('S1w：暖目录（commands.update 先到）下注册表同名项不得
     const a = mkDir('s1w-c-a');
     const b = mkDir('s1w-c-b');
     writeProbeSkill(a);
-    const { adapter, calls } = fakeAdapter();
-    // 首轮 routeSlashPrompt 的实参在调用前同步取快照（此刻注册表为空）→ 复核窗口
-    // 才会读到这条 commands.update；commandsReady 在复核等待点兑现，时序确定。
-    adapter.commandsReady = Promise.resolve().then(() => {
-      internals(sm).onEngineEvent('s1w-c', { type: 'commands.update', commands: registryEntry() });
+    const { adapter, calls } = fakeAdapter({
+      // 首轮 routeSlashPrompt 的实参在调用前同步取快照（此刻注册表为空）→ 复核窗口
+      // 才会读到这条 commands.update；commandsReady 在复核等待点兑现，时序确定。
+      commandsReady: Promise.resolve().then(() => {
+        sessionManagerSeam(sm).onEngineEvent('s1w-c', { type: 'commands.update', commands: registryEntry() });
+      }),
     });
     injectSession(sm, metaOf('s1w-c', { engine: 'opencode', cwd: a, workspaceRoots: [a, b] }), adapter);
 
@@ -530,7 +475,7 @@ describe('S1w：暖目录（commands.update 先到）下注册表同名项不得
     writeProbeSkill(a);
     const { adapter, calls } = fakeAdapter();
     const live = injectSession(sm, metaOf('s1w-d', { engine: 'opencode', cwd: a, workspaceRoots: [a] }), adapter);
-    internals(sm).onEngineEvent('s1w-d', { type: 'commands.update', commands: registryEntry() });
+    sessionManagerSeam(sm).onEngineEvent('s1w-d', { type: 'commands.update', commands: registryEntry() });
 
     await expect(sm.prompt('s1w-d', `/${PROBE_SKILL_NAME} hi`)).resolves.toEqual({ delivered: true });
 
@@ -557,7 +502,7 @@ describe('S1w：暖目录（commands.update 先到）下注册表同名项不得
       metaOf('s1w-f', { engine: 'opencode', cwd: a, workspaceRoots: [a, b], contextSeed: seed }),
       adapter,
     );
-    internals(sm).onEngineEvent('s1w-f', { type: 'commands.update', commands: regularRegistryEntry() });
+    sessionManagerSeam(sm).onEngineEvent('s1w-f', { type: 'commands.update', commands: regularRegistryEntry() });
 
     await expect(sm.prompt('s1w-f', `/${PROBE_SKILL_NAME} hi`)).resolves.toEqual({ delivered: true });
 
@@ -579,7 +524,7 @@ describe('S1w：暖目录（commands.update 先到）下注册表同名项不得
     writeProbeSkill(a);
     const { adapter, calls } = fakeAdapter();
     const live = injectSession(sm, metaOf('s1w-g', { engine: 'opencode', cwd: a, workspaceRoots: [a, b] }), adapter);
-    internals(sm).onEngineEvent('s1w-g', {
+    sessionManagerSeam(sm).onEngineEvent('s1w-g', {
       type: 'commands.update',
       commands: [
         { name: 'review', description: 'review changes' },
@@ -609,7 +554,7 @@ describe('S1w：暖目录（commands.update 先到）下注册表同名项不得
     writeProbeSkill(a);
     const { adapter, calls } = fakeAdapter();
     injectSession(sm, metaOf('s1w-e', { engine: 'dsh', cwd: a, workspaceRoots: [a, b] }), adapter);
-    internals(sm).onEngineEvent('s1w-e', { type: 'commands.update', commands: regularRegistryEntry() });
+    sessionManagerSeam(sm).onEngineEvent('s1w-e', { type: 'commands.update', commands: regularRegistryEntry() });
 
     await expect(sm.prompt('s1w-e', `/${PROBE_SKILL_NAME} hi`)).resolves.toEqual({ delivered: true });
 
@@ -635,7 +580,14 @@ describe('S5-S8：原生斜杠保留 seed、POSIX 路径不误判、普通文本
       metaOf('s5', { engine: 'claude', cwd: a, workspaceRoots: [a, b], contextSeed: seed, branchSeedTokens: 123 }),
       adapter,
     );
-    internals(sm).handoverReceipts.set('s5', { engine: 'claude', mode: 'seed', rows: 1, seedChars: 10, nativeInjected: 0 });
+    sessionManagerSeam(sm).handoverReceipts.set('s5', {
+      mode: 'full',
+      turns: 1,
+      droppedTurns: 0,
+      truncated: false,
+      seedChars: 10,
+      native: false,
+    });
 
     await expect(sm.prompt('s5', '/compact')).resolves.toEqual({ delivered: true });
 
@@ -645,7 +597,7 @@ describe('S5-S8：原生斜杠保留 seed、POSIX 路径不误判、普通文本
     expect(sm.handoverReceipt('s5'), 'seed 未投递 → 回执不得清（UI 有历史/引擎空）').toBeDefined();
 
     // 引擎实报真实占用帧到达：本条未投递 seed → branchSeedTokens 不得退役。
-    internals(sm).onEngineEvent('s5', { type: 'usage.update', used: 500, size: 200_000 });
+    sessionManagerSeam(sm).onEngineEvent('s5', { type: 'usage.update', used: 500, size: 200_000 });
     expect(live.meta.branchSeedTokens).toBe(123);
   });
 
@@ -774,8 +726,15 @@ describe('S9-S11：注册表命令保留 seed；undo→0 / undo→N 重发仍带
     const { adapter, calls } = fakeAdapter();
     const seed = 'SEED-registry';
     const live = injectSession(sm, metaOf('s9', { engine: 'dsh', cwd: a, workspaceRoots: [a, b], contextSeed: seed }), adapter);
-    internals(sm).handoverReceipts.set('s9', { engine: 'dsh', mode: 'seed', rows: 1, seedChars: 10, nativeInjected: 0 });
-    internals(sm).onEngineEvent('s9', {
+    sessionManagerSeam(sm).handoverReceipts.set('s9', {
+      mode: 'full',
+      turns: 1,
+      droppedTurns: 0,
+      truncated: false,
+      seedChars: 10,
+      native: false,
+    });
+    sessionManagerSeam(sm).onEngineEvent('s9', {
       type: 'commands.update',
       commands: [{ name: 'feedback', description: 'Send feedback' }],
     });
@@ -860,8 +819,8 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
     const a = mkDir('s12-a');
     const b = mkDir('s12-b');
     // 预检降级：adapter 自降级成全新会话（新 id），主进程把本地历史序列化进 contextSeed。
-    const { adapter, calls } = fakeAdapter('new-engine-session');
-    internals(sm).buildAdapter = async () => adapter;
+    const { adapter, calls } = fakeAdapter({ startEngineSessionId: 'new-engine-session' });
+    sessionManagerSeam(sm).setBuildAdapter(async () => adapter);
     const live = injectSession(
       sm,
       metaOf('s12', {
@@ -908,12 +867,12 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
       [userMsg('u1', 1, '反应式降级前的提问'), textMsg('t1', 1, '反应式降级前的答复')],
     );
     // adapter 发现 resume 目标缺失、已换新会话 id → 主进程补种（与预检降级同一实现）。
-    internals(sm).onEngineEvent('s13', {
+    sessionManagerSeam(sm).onEngineEvent('s13', {
       type: 'session.meta',
       patch: { engineSessionId: 'new-engine-session', resumeDowngraded: true },
     });
     expect(
-      (sm as unknown as { seedInflight: Map<string, unknown> }).seedInflight.has('s13'),
+      sessionManagerSeam(sm).seedInflight.has('s13'),
       '补种在途已登记：用户立刻重发必须等它就位',
     ).toBe(true);
 
@@ -932,8 +891,8 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
     const sm = makeSM();
     const a = mkDir('s14-a');
     const b = mkDir('s14-b');
-    const { adapter, calls } = fakeAdapter('ses-old');
-    internals(sm).buildAdapter = async () => adapter;
+    const { adapter, calls } = fakeAdapter({ startEngineSessionId: 'ses-old' });
+    sessionManagerSeam(sm).setBuildAdapter(async () => adapter);
     const live = injectSession(
       sm,
       metaOf('s14', { cwd: a, workspaceRoots: [a, b], engineSessionId: 'ses-old', status: 'closed' }),
@@ -951,9 +910,9 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
     const sm = makeSM();
     const a = mkDir('s15-a');
     const b = mkDir('s15-b');
-    const { adapter, calls } = fakeAdapter('ses-15');
+    const { adapter, calls } = fakeAdapter({ startEngineSessionId: 'ses-15' });
     const build = vi.fn(async () => adapter);
-    internals(sm).buildAdapter = build;
+    sessionManagerSeam(sm).setBuildAdapter(build);
     const live = injectSession(sm, metaOf('s15', { cwd: a, workspaceRoots: [a, b], engineSessionId: 'ses-15' }), adapter);
 
     // 有运行中 adapter + active 变化 → 热重启（dispose 旧进程 + 原生续接）。
@@ -988,7 +947,7 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
     expect(child.workspaceRoots).toEqual([a, b]);
     expect(src.meta.contextSeed).toBeUndefined();
 
-    const childLive = internals(sm).sessions.get(child.id)!;
+    const childLive = sessionManagerSeam(sm).sessions.get(child.id)!;
     childLive.adapter = adapter;
     await expect(sm.prompt(child.id, '分支首条')).resolves.toEqual({ delivered: true });
 
@@ -1013,7 +972,7 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
     expect(child.engine).toBe('kimi');
     expect(child.workspaceRoots, '跨引擎 fork 必须映射 roots（否则目标首条失忆）').toEqual([a, b]);
 
-    const childLive = internals(sm).sessions.get(child.id)!;
+    const childLive = sessionManagerSeam(sm).sessions.get(child.id)!;
     childLive.adapter = adapter;
     await expect(sm.prompt(child.id, '本会话有哪些根？')).resolves.toEqual({ delivered: true });
 
@@ -1021,7 +980,7 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
     expect(sent.startsWith(FACTS_HEADER)).toBe(true);
     expect(countOf(sent, b)).toBe(1);
     // 源会话 meta 不被目标分支改写（roots 继承而非共享引用）。
-    expect(internals(sm).sessions.get('s17')!.meta.workspaceRoots).toEqual([a, b]);
+    expect(sessionManagerSeam(sm).sessions.get('s17')!.meta.workspaceRoots).toEqual([a, b]);
   });
 });
 
@@ -1179,9 +1138,9 @@ describe('S23-S25：旧 worktree 门控 / 旧 seed 去重 / 单根与 chat 逐�
       }),
     );
     // settings 里的工作区实体 = `effectiveWorkspaceRoots` 的旧数据回退源（源目录）。
-    const store = (sm as unknown as { settings: SettingsShape }).settings;
-    const values = store.get() as { workspaces: unknown[] };
-    values.workspaces.push({ id: 'ws-src', name: 'src', folders: [source, source2], createdAt: 1 });
+    sessionManagerSeam(sm)
+      .settings.get()
+      .workspaces.push({ id: 'ws-src', name: 'src', folders: [source, source2], createdAt: 1 });
     // **反假绿前提**：同一 fixture 摘掉 worktree 身份后事实块确实会生成（两根）。
     // 若这里是 undefined，说明「不注入」并非 worktree 门控的功劳 —— 断言将失去意义。
     expect(workspaceFactsText({ ...live.meta, worktree: undefined }, [source, source2])).toBeDefined();
@@ -1212,7 +1171,7 @@ describe('S23-S25：旧 worktree 门控 / 旧 seed 去重 / 单根与 chat 逐�
     writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([persisted]), 'utf8');
 
     const sm = makeSM({ workspaces: [{ id: 'ws-src', name: 'src', folders: [source, source2], createdAt: 1 }] });
-    const live = internals(sm).sessions.get('s23b')!;
+    const live = sessionManagerSeam(sm).sessions.get('s23b')!;
     expect(live, 'hydration 必须装载该会话').toBeDefined();
     // ① 加载期回填是**既有行为**（本方案不动适配器注入面 / 旧数据回填语义）：源目录进快照。
     expect(live.meta.workspaceRoots).toEqual([source, source2]);
@@ -1275,7 +1234,7 @@ describe('S23-S25：旧 worktree 门控 / 旧 seed 去重 / 单根与 chat 逐�
     writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([persisted]), 'utf8');
 
     const sm = makeSM({ workspaces: [{ id: 'ws-src', name: 'src', folders: [source, source2], createdAt: 1 }] });
-    const live = internals(sm).sessions.get('s23c')!;
+    const live = sessionManagerSeam(sm).sessions.get('s23c')!;
     expect(live.meta.workspaceRoots).toEqual([source, source2]);
     expect(sm.extraRootsOf('s23c')).toEqual([source2]);
   });
@@ -1407,17 +1366,14 @@ describe('S31-S32：日志语义与远程/队列同路径；I12 事实不落盘'
     const a = mkDir('i12-a');
     const b = mkDir('i12-b');
     const sent: unknown[] = [];
-    sm.attach({
-      isDestroyed: () => false,
-      send: (_channel: string, payload: unknown) => {
-        sent.push(payload);
-      },
-    } as never);
+    sessionManagerSeam(sm).attachFakeWebContents((_channel, payload) => {
+      sent.push(payload);
+    });
     const { adapter, calls } = fakeAdapter();
     const live = injectSession(sm, metaOf('i12', { cwd: a, workspaceRoots: [a, b] }), adapter);
 
     await expect(sm.prompt('i12', '普通消息', undefined, undefined, 'msg-i12')).resolves.toEqual({ delivered: true });
-    (sm as unknown as { flushBatchNow: () => void }).flushBatchNow();
+    sessionManagerSeam(sm).flushBatchNow();
 
     // 对照组：事实确实进了 engineText（否则下面「没泄露」是空断言）。
     expect(calls.prompt[0]!.startsWith(FACTS_HEADER)).toBe(true);

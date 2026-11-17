@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
+import type { NativeCodecContext } from './types';
 
 // 版本探测走真实 npm 全局扫描（随机器而变）→ 桩掉，让 cli_version 断言可复现；
 // 「真实扫描」这条链路由 resolveCodex 侧既有测试负责，不是本文件的目标。
@@ -47,8 +48,8 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-const opts = (over: Record<string, unknown> = {}): Parameters<typeof encodeCodexRollout>[1] =>
-  ({ sessionId: SID, cwd: CWD, model: 'gpt-5', now: NOW, ...over }) as never;
+const opts = (over: Partial<NativeCodecContext> = {}): NativeCodecContext =>
+  ({ sessionId: SID, cwd: CWD, model: 'gpt-5', now: NOW, ...over });
 
 /** JSONL → 行对象（顺带断言每一行都是合法 JSON —— 裸换行会当场露馅）。
  *  元素类型刻意是 `any`：JSON 天然无类型，断言自己把关值的形状。 */
@@ -60,24 +61,28 @@ function parseLines(jsonl: string): any[] {
     .map((l) => JSON.parse(l) as unknown);
 }
 
-const userMsg = (text: string, over: Record<string, unknown> = {}): UnifiedMessage =>
-  ({ kind: 'user', id: `u-${text.slice(0, 6)}`, turnId: 1, text, createdAt: 1, ...over }) as never;
+const userMsg = (
+  text: string,
+  over: Partial<Extract<UnifiedMessage, { kind: 'user' }>> = {},
+): Extract<UnifiedMessage, { kind: 'user' }> =>
+  ({ kind: 'user', id: `u-${text.slice(0, 6)}`, turnId: 1, text, createdAt: 1, ...over });
 
-const textMsg = (text: string): UnifiedMessage =>
-  ({ kind: 'text', id: `a-${text.slice(0, 6)}`, turnId: 1, text, streaming: false, createdAt: 1 }) as never;
+const textMsg = (text: string): Extract<UnifiedMessage, { kind: 'text' }> =>
+  ({ kind: 'text', id: `a-${text.slice(0, 6)}`, turnId: 1, text, streaming: false, createdAt: 1 });
 
-const toolMsg = (over: Record<string, unknown> = {}): UnifiedMessage =>
-  ({
-    kind: 'tool_call',
-    id: 't1',
-    turnId: 1,
-    toolCallId: 'toolu_1',
-    title: '读文件',
-    toolKind: 'read',
-    status: 'completed',
-    createdAt: 1,
-    ...over,
-  }) as never;
+const toolMsg = (
+  over: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> = {},
+): Extract<UnifiedMessage, { kind: 'tool_call' }> => ({
+  kind: 'tool_call',
+  id: 't1',
+  turnId: 1,
+  toolCallId: 'toolu_1',
+  title: '读文件',
+  toolKind: 'read',
+  status: 'completed',
+  createdAt: 1,
+  ...over,
+});
 
 /** 写一张「图片」（内容不需要是真图：codec 只按字节读，不做解码）。 */
 function writeImage(name: string, bytes: number): string {
@@ -317,9 +322,9 @@ describe('跳过计数与「我们的 chrome 不污染上下文」', () => {
     const { artifact, stats } = encodeCodexRollout(
       [
         userMsg('hi'),
-        { kind: 'thinking', id: 'k', turnId: 1, text: '想', streaming: false, createdAt: 1 } as never,
-        { kind: 'turn_end', id: 'e', turnId: 1, createdAt: 1 } as never,
-        { kind: 'system', id: 's', turnId: -1, text: '⇄ 分割线', createdAt: 1 } as never,
+        { kind: 'thinking', id: 'k', turnId: 1, text: '想', streaming: false, createdAt: 1 },
+        { kind: 'turn_end', id: 'e', turnId: 1, stopReason: 'end_turn', createdAt: 1 },
+        { kind: 'system', id: 's', turnId: -1, text: '⇄ 分割线', createdAt: 1 },
       ],
       opts(),
     );
@@ -332,10 +337,10 @@ describe('跳过计数与「我们的 chrome 不污染上下文」', () => {
   it('计划/权限/提问/错误 以【…】标记的用户行承载（与 claudeCodec 同文案）', () => {
     const { artifact } = encodeCodexRollout(
       [
-        { kind: 'plan', id: 'p1', turnId: 1, entries: [{ status: 'completed', content: '第一步' }], createdAt: 1 } as never,
-        { kind: 'permission', id: 'pm', turnId: 1, requestId: 'r', title: '跑命令', options: [{ optionId: 'yes', name: '允许' }], answeredOptionId: 'yes', createdAt: 1 } as never,
-        { kind: 'ask_user', id: 'q', turnId: 1, question: '选哪个', options: [], answeredNote: '选 A', createdAt: 1 } as never,
-        { kind: 'error', id: 'er', turnId: 1, message: '炸了', createdAt: 1 } as never,
+        { kind: 'plan', id: 'p1', turnId: 1, entries: [{ status: 'completed', content: '第一步' }], createdAt: 1 },
+        { kind: 'permission', id: 'pm', turnId: 1, requestId: 'r', title: '跑命令', options: [{ optionId: 'yes', name: '允许', kind: 'allow_once' }], answeredOptionId: 'yes', createdAt: 1 },
+        { kind: 'ask_user', id: 'q', turnId: 1, requestId: 'rq', question: '选哪个', options: [], answeredNote: '选 A', createdAt: 1 },
+        { kind: 'error', id: 'er', turnId: 1, message: '炸了', createdAt: 1 },
       ],
       opts(),
     );
@@ -350,8 +355,8 @@ describe('跳过计数与「我们的 chrome 不污染上下文」', () => {
   it('只保留最后一版计划快照（中间态被取代）', () => {
     const { artifact } = encodeCodexRollout(
       [
-        { kind: 'plan', id: 'p1', turnId: 1, entries: [{ status: 'pending', content: '旧' }], createdAt: 1 } as never,
-        { kind: 'plan', id: 'p2', turnId: 1, entries: [{ status: 'completed', content: '新' }], createdAt: 2 } as never,
+        { kind: 'plan', id: 'p1', turnId: 1, entries: [{ status: 'pending', content: '旧' }], createdAt: 1 },
+        { kind: 'plan', id: 'p2', turnId: 1, entries: [{ status: 'completed', content: '新' }], createdAt: 2 },
       ],
       opts(),
     );
@@ -363,7 +368,7 @@ describe('跳过计数与「我们的 chrome 不污染上下文」', () => {
 
   it('轮数只数真实用户回合（计划/权限等注记行不算）', () => {
     const { stats } = encodeCodexRollout(
-      [userMsg('一'), textMsg('答'), userMsg('二'), { kind: 'error', id: 'er', turnId: 1, message: 'x', createdAt: 1 } as never],
+      [userMsg('一'), textMsg('答'), userMsg('二'), { kind: 'error', id: 'er', turnId: 1, message: 'x', createdAt: 1 }],
       opts(),
     );
     expect(stats.turns).toBe(2);
@@ -473,7 +478,7 @@ describe('codexNativeCodec：接口实现与安全边界', () => {
   it('engine/available 与探针闸门口径一致；newSessionId 产出 UUIDv7 形状', () => {
     expect(codexNativeCodec.engine).toBe('codex');
     expect(codexNativeCodec.available?.()).toBe(true);
-    const id = codexNativeCodec.newSessionId!(opts() as never);
+    const id = codexNativeCodec.newSessionId!(opts());
     expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 

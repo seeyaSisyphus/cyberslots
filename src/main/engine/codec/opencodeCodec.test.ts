@@ -15,6 +15,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
+import type { NativeCodecContext } from './types';
 
 import {
   encodeOpencodeImport,
@@ -84,11 +85,12 @@ const turnEnd = (stopReason = 'end_turn'): TurnEndMsg => ({
 });
 
 /** 编码上下文（固定 now 让断言稳定）。 */
-const ctx = (over?: Record<string, unknown>) => ({
+const ctx = (over?: Record<string, unknown>): NativeCodecContext & { transport: unknown } => ({
   sessionId: 'ses_test_1',
   cwd: 'D:/proj',
   model: 'prov/m1',
   now: 1_700_000_000_000,
+  transport: undefined,
   ...over,
 });
 
@@ -425,9 +427,9 @@ describe('opencodeNativeCodec：注册面与形状闸门', () => {
   });
 
   it('★ 通道缺失/形状不符 → 抛可读错误（绝不静默降级）', async () => {
-    await expect(opencodeNativeCodec.inject!([user('hi')], ctx() as never)).rejects.toThrow(/注入通道缺失/);
+    await expect(opencodeNativeCodec.inject!([user('hi')], ctx())).rejects.toThrow(/注入通道缺失/);
     await expect(
-      opencodeNativeCodec.inject!([user('hi')], ctx({ transport: { importSession: () => undefined } }) as never),
+      opencodeNativeCodec.inject!([user('hi')], ctx({ transport: { importSession: () => undefined } })),
     ).rejects.toThrow(/缺少 deleteSession/);
   });
 
@@ -435,7 +437,7 @@ describe('opencodeNativeCodec：注册面与形状闸门', () => {
     const { transport } = fakeTransport();
     const stats = await opencodeNativeCodec.inject!(
       [user('hi'), assistantText('yo'), toolCall()],
-      ctx({ transport }) as never,
+      ctx({ transport }),
     );
     expect(stats.turns).toBe(1);
     expect(stats.toolCalls).toBe(1);

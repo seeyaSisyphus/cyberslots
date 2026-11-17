@@ -1,3 +1,4 @@
+import { createFakeFetch } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 /**
  * engineResumableDownload 单测 —— 可续传直连下载的回归锚点。
  *
@@ -164,7 +165,7 @@ describe('resolveReleaseAsset — 元数据与 digest 真源', () => {
     });
 
   it('从 GitHub 元数据解析 size/digest/version', async () => {
-    const fetchImpl = (async () => new Response(meta(), { status: 200 })) as unknown as typeof fetch;
+    const fetchImpl = createFakeFetch(async () => new Response(meta(), { status: 200 }));
     const asset = await resolveReleaseAsset({
       repo: 'can1357/oh-my-pi',
       tag: 'v18.12.6',
@@ -177,15 +178,15 @@ describe('resolveReleaseAsset — 元数据与 digest 真源', () => {
   });
 
   it('拒绝非 GitHub 域的下载 URL（防元数据被改成任意源）', async () => {
-    const fetchImpl = (async () =>
-      new Response(meta({ browser_download_url: 'https://evil.example/x.exe' }), { status: 200 })) as unknown as typeof fetch;
+    const fetchImpl = createFakeFetch(async () =>
+      new Response(meta({ browser_download_url: 'https://evil.example/x.exe' }), { status: 200 }));
     await expect(
       resolveReleaseAsset({ repo: 'r', tag: 'v1', assetName: 'omp-windows-x64.exe', fetchImpl }),
     ).rejects.toThrow(/trusted/i);
   });
 
   it('digest 缺失时回退 SHA256SUMS.txt', async () => {
-    const fetchImpl = (async (url: string | URL) => {
+    const fetchImpl = createFakeFetch(async (url: string | URL | Request) => {
       const u = String(url);
       if (u.endsWith('/releases/tags/v1')) {
         return new Response(
@@ -208,18 +209,18 @@ describe('resolveReleaseAsset — 元数据与 digest 真源', () => {
         );
       }
       return new Response(`${DIGEST}  omp-windows-x64.exe\n`, { status: 200 });
-    }) as unknown as typeof fetch;
+    });
     const asset = await resolveReleaseAsset({ repo: 'o/r', tag: 'v1', assetName: 'omp-windows-x64.exe', fetchImpl });
     expect(asset.digest).toBe(DIGEST);
   });
 
   it('api.github.com 不可用 → 退回确定性 URL + SHA256SUMS（仍校验 digest）', async () => {
-    const fetchImpl = (async (url: string | URL) => {
+    const fetchImpl = createFakeFetch(async (url: string | URL | Request) => {
       const u = String(url);
       if (u.startsWith('https://api.github.com')) throw new Error('blocked');
       if (u.endsWith('/SHA256SUMS.txt')) return new Response(`${DIGEST}  omp-windows-x64.exe\n`, { status: 200 });
       return new Response('x', { status: 206, headers: { 'content-range': 'bytes 0-0/224254976' } });
-    }) as unknown as typeof fetch;
+    });
     const asset = await resolveReleaseAsset({
       repo: 'can1357/oh-my-pi',
       tag: 'v18.12.6',
@@ -234,19 +235,19 @@ describe('resolveReleaseAsset — 元数据与 digest 真源', () => {
   });
 
   it('备用通道拿不到 SHA256SUMS 时仍拒绝下载', async () => {
-    const fetchImpl = (async (url: string | URL) => {
+    const fetchImpl = createFakeFetch(async (url: string | URL | Request) => {
       const u = String(url);
       if (u.startsWith('https://api.github.com')) throw new Error('blocked');
       if (u.endsWith('/SHA256SUMS.txt')) return new Response('nope', { status: 404 });
       return new Response('x', { status: 206, headers: { 'content-range': 'bytes 0-0/100' } });
-    }) as unknown as typeof fetch;
+    });
     await expect(
       resolveReleaseAsset({ repo: 'o/r', tag: 'v1', assetName: 'omp-windows-x64.exe', fetchImpl }),
     ).rejects.toThrow(/digest/i);
   });
 
   it('没有任何 digest 来源时拒绝下载', async () => {
-    const fetchImpl = (async () =>
+    const fetchImpl = createFakeFetch(async () =>
       new Response(
         JSON.stringify({
           tag_name: 'v1',
@@ -255,7 +256,7 @@ describe('resolveReleaseAsset — 元数据与 digest 真源', () => {
           ],
         }),
         { status: 200 },
-      )) as unknown as typeof fetch;
+      ));
     await expect(resolveReleaseAsset({ repo: 'o/r', tag: 'v1', assetName: 'omp-windows-x64.exe', fetchImpl })).rejects.toThrow(
       /digest/i,
     );

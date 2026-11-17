@@ -19,7 +19,7 @@ import type { EngineEvent, PermissionMode, UsageInfo, WorkflowRunView } from '@s
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
 import type { ToolUpsertEvent } from '../toolCard';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
   return { type: 'event', event: { type, seq, time: seq, data } };
 }
@@ -67,21 +67,18 @@ function makeAdapter(): {
   });
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    {
-      conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-      onCatalogSignal: () => () => {},
-      subscribeSubagent: () => () => undefined,
-    } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     urls,
     bodies,
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
   };
 }
@@ -584,10 +581,8 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     // 后台回执先到（isError=false）：callId 出账，此后没人再来读终态台账。
     h.feed(resultFrame(4, 'call-bg-err', 'started in the background as job workflow-1', false));
     h.feed(wire('tool-workflow/run-end', 5, { runId: 'RBE', stopReason: 'error' }));
-    const adapter = adapters[adapters.length - 1] as unknown as {
-      workflowTerminalErrors: Map<string, unknown>;
-    };
-    expect([...adapter.workflowTerminalErrors.keys()]).toEqual([]);
+    const seam = dshAdapterSeam(adapters[adapters.length - 1]!);
+    expect([...seam.workflowTerminalErrors.keys()]).toEqual([]);
   });
 });
 

@@ -25,7 +25,7 @@ import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
 import { normalizeEventsItem, questionCancelOutcome } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 /** 原始 `$events` waterfall 帧（user-questions/request）。 */
 function waterfall(eventId: string, questions: Array<Record<string, unknown>>): Record<string, unknown> {
   return { type: 'waterfall', event: 'user-questions/request', eventId, agentId: 'ses1', request: { questions } };
@@ -35,21 +35,26 @@ const QUESTION = [{ id: 'q1', header: '范围', question: '选哪个？', option
 
 const adapters: DshAdapter[] = [];
 
+const hosts = new WeakMap<DshAdapter, FakeDshHost>();
+
 function makeAdapter(): { events: EngineEvent[]; feed: (frame: Record<string, unknown>) => void } {
   const events: EngineEvent[] = [];
+  const host = new FakeDshHost();
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined, respondEvent: async () => ({ ok: true }) } as never,
+    host,
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  hosts.set(adapter, host);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     // **生产链路**：真帧 → normalizeEventsItem → adapter.onEvent（无打桩）。
     feed: (frame) => {
       const evt = normalizeEventsItem(frame);
-      if (evt && !('kind' in evt && evt.kind === 'ready')) {
-        (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt && evt.kind !== 'ready' && evt.kind !== 'catalogSignal' && evt.kind !== 'commandsChange' && evt.kind !== 'pluginsChange') {
+        seam.onEvent(evt);
       }
     },
   };
@@ -85,9 +90,8 @@ describe('dsh 提问 · requestId 唯一性（同回合多次 ask_user 不得撞
     // eventsReset 是 host 合成事件（不经 normalizeEventsItem），故直投。
     const { events, feed } = makeAdapter();
     const adapter = adapters.at(-1)!;
-    const as = adapter as unknown as { onEvent: (e: unknown) => void };
     feed(waterfall('evt-1', QUESTION));
-    as.onEvent({ kind: 'eventsReset', sessionId: 'ses1' });
+    dshAdapterSeam(adapter).onEvent({ kind: 'eventsReset' });
     feed(waterfall('evt-2', QUESTION)); // 重投：服务端换 eventId（同流不重投）
     const ids = asks(events).map((c) => c.requestId);
     expect(ids).toHaveLength(2);
@@ -121,12 +125,8 @@ describe('dsh 提问 · requestId 唯一性（同回合多次 ask_user 不得撞
     // 但手工构造 RPC 能到 —— 本用例钉住这条兜底。
     const { events, feed } = makeAdapter();
     const adapter = adapters.at(-1)!;
-    const responded: unknown[] = [];
-    (adapter as unknown as { host: { respondEvent: (id: string, o: unknown) => Promise<unknown> } }).host.respondEvent =
-      async (eventId, outcome) => {
-        responded.push({ eventId, outcome });
-        return { ok: true };
-      };
+    const host = hosts.get(adapter)!;
+    const responded = host.responded;
     feed(waterfall('evt-1', [QUESTION[0]!, { id: 'q2', header: '范围', question: '第二题？', options: [{ label: 'A' }, { label: 'B' }] }]));
     adapter.answerPermission(asks(events)[0]!.requestId, 'A'); // 步进到 idx 1
     const second = asks(events).at(-1)!;
@@ -151,12 +151,8 @@ describe('dsh 提问 · requestId 唯一性（同回合多次 ask_user 不得撞
     // 若被改成记账/前进，`questionCancelOutcome()` 不会提交、流不删除 —— 本用例钉住。
     const { events, feed } = makeAdapter();
     const adapter = adapters.at(-1)!;
-    const responded: Array<{ eventId: string; outcome: unknown }> = [];
-    (adapter as unknown as { host: { respondEvent: (id: string, o: unknown) => Promise<unknown> } }).host.respondEvent =
-      async (eventId, outcome) => {
-        responded.push({ eventId, outcome });
-        return { ok: true };
-      };
+    const host = hosts.get(adapter)!;
+    const responded = host.responded;
     feed(waterfall('evt-1', QUESTION));
     adapter.answerPermission(asks(events)[0]!.requestId, '__back__');
     // 提交的是**取消** outcome（不是把 `__back__` 当答案）。
@@ -225,12 +221,8 @@ describe('dsh 计划评审（plan-review intent）呈现', () => {
   it('★ 作答仍以引擎的 option label 提交（呈现改造不得动答案编码）', () => {
     const { events, feed } = makeAdapter();
     const adapter = adapters.at(-1)!;
-    const responded: Array<{ eventId: string; outcome: unknown }> = [];
-    (adapter as unknown as { host: { respondEvent: (id: string, o: unknown) => Promise<unknown> } }).host.respondEvent =
-      async (eventId, outcome) => {
-        responded.push({ eventId, outcome });
-        return { ok: true };
-      };
+    const host = hosts.get(adapter)!;
+    const responded = host.responded;
     feed(waterfall('evt-plan', PLAN_QUESTION));
     adapter.answerPermission(asks(events)[0]!.requestId, 'Approve');
     // 引擎按 `APPROVE_LABEL === 'Approve'` 匹配 `selected[0]`，故必须原样透传。

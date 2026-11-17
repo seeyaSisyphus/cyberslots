@@ -674,4 +674,28 @@ describe('OmpAdapter 子代理体验修复', () => {
       ),
     ).toBe(true);
   });
+
+  it('setSteerBoundaryListener：仅在活跃回合 turn_end 或 user/toolResult message_end 触发，assistant message_end 不早触发', async () => {
+    const { adapter, as } = makeAdapter();
+    let boundaries = 0;
+    adapter.setSteerBoundaryListener(() => {
+      boundaries += 1;
+    });
+    as.handleFrame({ type: 'agent_start' });
+
+    as.handleFrame({ type: 'message_end', message: { role: 'assistant' } });
+    expect(boundaries).toBe(0);
+
+    as.handleFrame({ type: 'message_end', message: { role: 'user' } });
+    expect(boundaries).toBe(1);
+
+    as.handleFrame({ type: 'message_end', message: { role: 'toolResult', toolCallId: 't1', content: [] } });
+    expect(boundaries).toBe(2);
+
+    as.handleFrame({ type: 'turn_end', message: { role: 'assistant', duration: 12 } });
+    expect(boundaries).toBe(3);
+
+    as.handleFrame({ type: 'agent_end', yielded: false, isTerminal: true });
+    await adapter.dispose();
+  });
 });

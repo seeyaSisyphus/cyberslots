@@ -1,3 +1,4 @@
+import { makeTestAppSettings } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { describe, expect, it } from 'vitest';
 
 import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
@@ -92,10 +93,10 @@ describe('filterSessionLogLines', () => {
 
 describe('redactSettingsSnapshot', () => {
   it('masks sensitive keys recursively', () => {
-    const settings = {
+    const settings = makeTestAppSettings({
       titleGen: { mode: 'ai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-secret', model: 'g' },
-      nested: { authToken: 't', keep: 1 },
-    } as unknown as AppSettings;
+    });
+    Reflect.set(settings, 'nested', { authToken: 't', keep: 1 });
     const out = redactSettingsSnapshot(settings) as Record<string, any>;
     expect(out.titleGen.apiKey).toBe('<redacted>');
     expect(out.titleGen.baseUrl).toBe('https://api.example.com/v1');
@@ -104,12 +105,12 @@ describe('redactSettingsSnapshot', () => {
   });
 
   it('reduces mcpServers/skills to id-level summaries without transport payloads', () => {
-    const settings = {
+    const settings = makeTestAppSettings({
       mcpServers: [
         { id: 'a', name: 'A', transport: { type: 'stdio', command: 'npx', args: ['--token', 'x'], env: { K: 'v' } }, engines: { codex: true } },
       ],
-      skills: [{ id: 's1', name: 'Skill', description: 'd' }],
-    } as unknown as AppSettings;
+      skills: [{ id: 's1', name: 'Skill', description: 'd', engines: { codex: true }, contentHash: 'h1', installedAt: 1, projections: [] }],
+    });
     const out = redactSettingsSnapshot(settings) as Record<string, any>;
     expect(out.mcpServers[0]).toEqual({ id: 'a', name: 'A', engines: { codex: true } });
     expect(out.skills[0]).toEqual({ id: 's1', name: 'Skill' });

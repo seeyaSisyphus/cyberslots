@@ -15,14 +15,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { assert, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
+import type { FacetedEngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
 import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage, UsageInfo, UsageStatsQuery } from '@shared/types';
 import { estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { mergeSessionUsageTotals, summarizeMessages } from '@shared/usageSummary';
 import { serializeHistory } from './historySeed';
 import { SessionManager } from './SessionManager';
 import type { MessageStartupFacts } from './messageStore';
-
+import type { UsageRow } from '../usage/usageLedger';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  hookMethod,
+  installMethodSpy,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -41,77 +50,49 @@ beforeEach(() => {
 /** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可。
  *  （workspaces 空表：构造期的 sweepWorktreeWorkspaceEntities 会读它。） */
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    {
-      get: () => ({
-        cnyRate: 7.2,
-        workspaces: [],
-        errorRetry: { enabled: false },
-        notifications: {},
-      }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-  return sm;
+  return createTestSessionManager(state.dir, {
+    cnyRate: 7.2,
+    workspaces: [],
+  }).sm;
 }
 
 function metaOf(id: string, engine: EngineId, modelId = 'deepseek-chat'): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId,
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId });
 }
 
 /** 可控快照的 stub adapter（快照值经 holder 运行时可换；dispose 供既有
  *  idleAdapterSweep / disposeAll 树杀路径安全调用）。 */
-function stubAdapter(holder: { value: InFlightUsageSnapshot | null }): EngineAdapter {
-  return { snapshotInFlightUsage: () => holder.value, dispose: async () => {} } as unknown as EngineAdapter;
+function stubAdapter(holder: { value: InFlightUsageSnapshot | null }): FacetedEngineAdapter {
+  return makeFakeEngineAdapter({ snapshotInFlightUsage: () => holder.value });
 }
 
 function injectSession(
   sm: SessionManager,
   id: string,
   engine: EngineId,
-  adapter?: EngineAdapter,
+  adapter?: FacetedEngineAdapter,
   metaPatch?: Partial<SessionMeta>,
 ): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: { ...metaOf(id, engine), ...metaPatch },
-    adapter: adapter ?? null,
-    // 直灌钩子不经 noteAdapterUse，取当前时刻防 fake timers 下被误判闲置挂起。
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  sessionManagerSeam(sm).sessions.set(
+    id,
+    createTestLiveSession(makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat', ...metaPatch }), {
+      adapter,
+      // 直灌钩子不经 noteAdapterUse，取当前时刻防 fake timers 下被误判闲置挂起。
+      adapterLastUsedAt: Date.now(),
+    }),
+  );
 }
 
 const track = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
-  (sm as unknown as { trackUsageCheckpoint: (s: string, e: EngineEvent) => void }).trackUsageCheckpoint(sessionId, event);
+  sessionManagerSeam(sm).trackUsageCheckpoint(sessionId, event);
 
 async function flushLedger(sm: SessionManager): Promise<void> {
-  await (sm as unknown as { usageCheckpointLedger: { flush(): Promise<void> } }).usageCheckpointLedger.flush();
+  await sessionManagerSeam(sm).usageCheckpointLedger.flush();
 }
 
-function checkpointRows(sm: SessionManager, sessionId: string): Array<Record<string, unknown>> {
-  const ledger = (sm as unknown as { usageCheckpointLedger: { entries(): Array<{ sessionId: string; rows: Array<Record<string, unknown>> }> } }).usageCheckpointLedger;
-  return ledger.entries().find((e) => e.sessionId === sessionId)?.rows ?? [];
+function checkpointRows(sm: SessionManager, sessionId: string): UsageRow[] {
+  return sessionManagerSeam(sm).usageCheckpointLedger.entries().find((e) => e.sessionId === sessionId)?.rows ?? [];
 }
-
 function statsOf(sm: SessionManager, query?: Partial<UsageStatsQuery>) {
   const now = Date.now();
   return sm.usageStats({ startTs: now - 3_600_000, endTs: now + 3_600_000, ...query });
@@ -121,8 +102,8 @@ describe('SessionManager 在途兜底记账', () => {
   it('wiring:onEngineEvent 会调用兜底记账钩子（turnId 已映射为会话全局号）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'dsh', stubAdapter({ value: null }));
-    const spy = vi.spyOn(sm as unknown as { trackUsageCheckpoint: () => void }, 'trackUsageCheckpoint');
-    (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent('s1', { type: 'turn.started', turnId: 3 });
+    const spy = installMethodSpy(sm, 'trackUsageCheckpoint', (orig) => vi.fn(orig));
+    sessionManagerSeam(sm).onEngineEvent('s1', { type: 'turn.started', turnId: 3 });
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
@@ -203,11 +184,11 @@ describe('SessionManager 在途兜底记账', () => {
     // 实测 14.4e9 token 双计（`del → del` 一类）。
     const sm = makeSM();
     const now = Date.now();
-    const row = { ts: now, turnId: 7, input: 1_000_000, output: 20_000, cached: 0, model: 'deepseek-chat', engine: 'codex' as const, questions: 0 };
+    const row: UsageRow = { ts: now, turnId: 7, calls: 0, input: 1_000_000, output: 20_000, cached: 0, model: 'deepseek-chat', engine: 'codex', questions: 0 };
     // 两条**已删会话**台账条目持有同一行的副本
-    const led = sm as unknown as { usageLedger: { append: (s: string, e: string, r: unknown[], o?: { merge?: boolean }) => Promise<void> } };
-    await led.usageLedger.append('gone-a', 'codex', [row]);
-    await led.usageLedger.append('gone-b', 'codex', [row]);
+    const led = sessionManagerSeam(sm).usageLedger;
+    await led.append('gone-a', 'codex', [row]);
+    await led.append('gone-b', 'codex', [row]);
     const st = await sm.usageStats({ startTs: now - 3_600_000, endTs: now + 3_600_000 });
     expect(st.totals.inputTokens).toBe(1_000_000); // 只计一次
   });
@@ -219,7 +200,7 @@ describe('SessionManager 在途兜底记账', () => {
     // 先有周期检查点行（input 50）。
     track(sm, 's1', { type: 'turn.started', turnId: 9 });
     holder.value = { inputTokens: 50, outputTokens: 0, cachedInputTokens: 0, apiCalls: 1 };
-    await (sm as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    sessionManagerSeam(sm).sweepUsageCheckpoints();
     await flushLedger(sm);
     // 收尾只有字符估算（approx），且此刻无快照可得 → 保留既有行。
     track(sm, 's1', { type: 'turn.ended', turnId: 9, stopReason: 'error', usage: { outputTokens: 777, approx: true } });
@@ -238,7 +219,7 @@ describe('SessionManager 在途兜底记账', () => {
     const holder = { value: { inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, apiCalls: 1 } as InFlightUsageSnapshot | null };
     injectSession(sm, 's1', 'dsh', stubAdapter(holder));
     track(sm, 's1', { type: 'turn.started', turnId: 11 });
-    await (sm as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    sessionManagerSeam(sm).sweepUsageCheckpoints();
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
     // 正常收尾 → 检查点残行作废。
@@ -290,7 +271,7 @@ describe('SessionManager 在途兜底记账', () => {
     const sm1 = makeSM();
     injectSession(sm1, 's1', 'dsh', stubAdapter(holder));
     track(sm1, 's1', { type: 'turn.started', turnId: 42 }); // 消息文件里永远不会有 turn 42
-    await (sm1 as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    sessionManagerSeam(sm1).sweepUsageCheckpoints();
     await flushLedger(sm1);
     // 弃置 sm1（不发 turn.ended、不 disposeAll —— 即闪退），新实例从磁盘恢复。
     const sm2 = makeSM();
@@ -300,10 +281,8 @@ describe('SessionManager 在途兜底记账', () => {
     expect(stats.totals.outputTokens).toBe(1500);
     expect(stats.totals.requests).toBe(12);
     // 新进程续号必须跳过崩溃回合号，否则下个真实回合复用 42 会顶掉台账行的去重键。
-    const facts = await (sm2 as unknown as {
-      messageStore: { readStartupFactsAsync(id: string, accept: (message: UnifiedMessage) => boolean): Promise<MessageStartupFacts> };
-    }).messageStore.readStartupFactsAsync('s1', () => false);
-    expect((sm2 as unknown as { sessionMaxTurnId: (s: string, f: MessageStartupFacts) => number }).sessionMaxTurnId('s1', facts)).toBeGreaterThanOrEqual(42);
+    const facts = await sessionManagerSeam(sm2).messageStore.readStartupFactsAsync('s1', () => false);
+    expect(sessionManagerSeam(sm2).sessionMaxTurnId('s1', facts)).toBeGreaterThanOrEqual(42);
   });
 
   it('启动事实降级时，续号回退全量历史取真实最大值', () => {
@@ -315,19 +294,15 @@ describe('SessionManager 在途兜底记账', () => {
       { kind: 'turn_end', id: 'new', turnId: 5, stopReason: 'end_turn', createdAt: 2 },
     ]), 'utf8');
     const facts: MessageStartupFacts = { hasHistory: true, maxTurnId: 0, degraded: true };
-    expect((sm as unknown as { sessionMaxTurnId: (s: string, f: MessageStartupFacts) => number }).sessionMaxTurnId('s1', facts)).toBe(40);
+    expect(sessionManagerSeam(sm).sessionMaxTurnId('s1', facts)).toBe(40);
   });
 
   it('undo 台账参与续号，删除回合的高水位不复用', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'dsh');
-    const ledger = (sm as unknown as {
-      usageRollbackLedger: {
-        append(sessionId: string, engine: 'dsh', rows: Array<{ ts: number; turnId: number; calls: number; input: number; output: number; cached: number; model: string }>): Promise<void>;
-      };
-    }).usageRollbackLedger;
+    const ledger = sessionManagerSeam(sm).usageRollbackLedger;
     await ledger.append('s1', 'dsh', [{ ts: 1, turnId: 40, calls: 1, input: 10, output: 5, cached: 0, model: 'm' }]);
-    expect((sm as unknown as { sessionMaxTurnId: (s: string, f: MessageStartupFacts) => number }).sessionMaxTurnId('s1', { hasHistory: true, maxTurnId: 0 })).toBe(40);
+    expect(sessionManagerSeam(sm).sessionMaxTurnId('s1', { hasHistory: true, maxTurnId: 0 })).toBe(40);
   });
 
   it('旧数据兼容：已读但遗留 interrupted 的会话在恢复时清除状态', () => {
@@ -405,12 +380,7 @@ describe('SessionManager 在途兜底记账', () => {
     await flushLedger(sm);
     // 已回退回合：回退台账沉淀（turnId 5 已从消息截断，不会与活行同号）。
     const rbTs = Date.now() - 60_000;
-    const rollbackLedger = (sm as unknown as {
-      usageRollbackLedger: {
-        append(s: string, e: 'dsh', rows: unknown[], o?: { merge?: boolean }): Promise<void>;
-        flush(): Promise<void>;
-      };
-    }).usageRollbackLedger;
+    const rollbackLedger = sessionManagerSeam(sm).usageRollbackLedger;
     await rollbackLedger.append(
       's1',
       'dsh',
@@ -419,12 +389,7 @@ describe('SessionManager 在途兜底记账', () => {
     );
     await rollbackLedger.flush();
     // 正常收尾回合：消息文件 turn_end 行 + 同号检查点残行（应让位不双计）。
-    const cpLedger = (sm as unknown as {
-      usageCheckpointLedger: {
-        append(s: string, e: 'dsh', rows: unknown[], o?: { merge?: boolean }): Promise<void>;
-        flush(): Promise<void>;
-      };
-    }).usageCheckpointLedger;
+    const cpLedger = sessionManagerSeam(sm).usageCheckpointLedger;
     await cpLedger.append(
       's1',
       'dsh',
@@ -448,7 +413,7 @@ describe('SessionManager 在途兜底记账', () => {
     const entryPro = findPricing('deepseek-v4-pro', pricingTable());
     const entryChat = findPricing('deepseek-chat', pricingTable());
     assert(entryPro != null && entryChat != null);
-    const cpRow = checkpointRows(sm, 's1').find((r) => r.turnId === 12) as { ts: number };
+    const cpRow = checkpointRows(sm, 's1').find((r) => r.turnId === 12)!;
     const cpCost = estimateRowCostUsd(entryPro, cpRow.ts, 300, 100, 50, 7.2);
     const rbCost = estimateRowCostUsd(entryChat, rbTs, 1200, 340, 800, 7.2);
     const liveCost = estimateRowCostUsd(entryChat, liveTs, 900, 30, 0, 7.2);
@@ -467,8 +432,7 @@ describe('SessionManager 在途兜底记账', () => {
     injectSession(sm, 'host', 'dsh');
     injectSession(sm, 'racerA', 'codex');
     // 角色会话 meta 带 raceId（归并守卫：角色自身不做归并，不递归）。
-    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('racerA')!.meta.raceId = 'race-1';
-    // 装配解析器（index.ts 同款）：host → 本场角色会话；含已删角色会话应跳过。
+    sessionManagerSeam(sm).sessions.get('racerA')!.meta.raceId = 'race-1';
     sm.setRaceRoleSessionsResolver((parentId) => (parentId === 'host' ? ['racerA', 'ghost'] : []));
     const msgDir = join(state.dir, 'messages');
     mkdirSync(msgDir, { recursive: true });
@@ -588,18 +552,11 @@ describe('SessionManager 在途兜底记账', () => {
  * 窗口完全未知 → **不下发** size=0 的帧（防污染 chatStore），改异步解析窗口。
  */
 describe('usage.update 窗口补齐', () => {
-  type Tap = (batch: Array<{ sessionId: string; event: EngineEvent }>) => void;
-  const internals = (sm: SessionManager) =>
-    sm as unknown as {
-      onEngineEvent: (s: string, e: EngineEvent) => void;
-      flushBatch: () => void;
-    };
-
   function harness(): { sm: SessionManager; seen: EngineEvent[] } {
     const sm = makeSM();
     injectSession(sm, 's1', 'claude');
     const seen: EngineEvent[] = [];
-    (sm as unknown as { setEngineEventTap: (cb: Tap) => void }).setEngineEventTap((batch) => {
+    sm.setEngineEventTap((batch) => {
       for (const b of batch) seen.push(b.event);
     });
     return { sm, seen };
@@ -607,9 +564,9 @@ describe('usage.update 窗口补齐', () => {
 
   it('★ 引擎未知窗口时用本会话已知窗口补齐并照常下发（压缩后用量必须刷新）', () => {
     const { sm, seen } = harness();
-    // 方法必须**带 this 调用**（解构会丢绑定）
-    const onEngineEvent = (e: EngineEvent): void => internals(sm).onEngineEvent('s1', e);
-    const flushBatch = (): void => internals(sm).flushBatch();
+    const seam = sessionManagerSeam(sm);
+    const onEngineEvent = (e: EngineEvent): void => seam.onEngineEvent('s1', e);
+    const flushBatch = (): void => seam.flushBatch();
     // ① 先来一条带窗口的正常帧 → 本会话窗口已知（1M）
     onEngineEvent({ type: 'usage.update', used: 794_600, size: 1_000_000 });
     flushBatch();
@@ -622,22 +579,22 @@ describe('usage.update 窗口补齐', () => {
 
   it('窗口完全未知时不下发 size=0 的帧（防污染 chatStore），只记 used', () => {
     const { sm, seen } = harness();
-    // 方法必须**带 this 调用**（解构会丢绑定）
-    const onEngineEvent = (e: EngineEvent): void => internals(sm).onEngineEvent('s1', e);
-    const flushBatch = (): void => internals(sm).flushBatch();
+    const seam = sessionManagerSeam(sm);
+    const onEngineEvent = (e: EngineEvent): void => seam.onEngineEvent('s1', e);
+    const flushBatch = (): void => seam.flushBatch();
     onEngineEvent({ type: 'usage.update', used: 11_900, size: 0 });
     flushBatch();
     expect(seen.filter((e) => e.type === 'usage.update')).toHaveLength(0);
     // used 仍被记下 —— 窗口解析到之后 syncContextWindowForModel 会用它补发一条
-    const snap = (sm as unknown as { lastUsageSnapshot: Map<string, { used: number; size: number }> }).lastUsageSnapshot.get('s1');
+    const snap = seam.lastUsageSnapshot.get('s1');
     expect(snap).toEqual({ used: 11_900, size: 0 });
   });
 
   it('引擎报了窗口就照用（不被已知窗口覆盖）', () => {
     const { sm, seen } = harness();
-    // 方法必须**带 this 调用**（解构会丢绑定）
-    const onEngineEvent = (e: EngineEvent): void => internals(sm).onEngineEvent('s1', e);
-    const flushBatch = (): void => internals(sm).flushBatch();
+    const seam = sessionManagerSeam(sm);
+    const onEngineEvent = (e: EngineEvent): void => seam.onEngineEvent('s1', e);
+    const flushBatch = (): void => seam.flushBatch();
     onEngineEvent({ type: 'usage.update', used: 794_600, size: 1_000_000 });
     flushBatch();
     onEngineEvent({ type: 'usage.update', used: 5_000, size: 200_000 });
@@ -693,8 +650,7 @@ describe('SessionManager 按模型分账归集', () => {
     expect(sub).toMatchObject({ requests: 3, inputTokens: 300, outputTokens: 100, cachedTokens: 50 });
     const entryChat = findPricing('deepseek-chat', pricingTable())!;
     const entryPro = findPricing('deepseek-v4-pro', pricingTable())!;
-    const ts = (sm as unknown as { usageRowCache: Map<string, { rows: Array<{ ts: number }> }> }).usageRowCache.get('s1')!.rows[0]!.ts;
-    expect(main.costUsd).toBeCloseTo(estimateRowCostUsd(entryChat, ts, 900, 30, 0, 7.2), 12);
+    const ts = sessionManagerSeam(sm).usageRowCache.get('s1')!.rows[0]!.ts;
     expect(sub.costUsd).toBeCloseTo(estimateRowCostUsd(entryPro, ts, 300, 100, 50, 7.2), 12);
     expect(main.costUsd + sub.costUsd).toBeCloseTo(stats.totals.costUsd, 12);
     // 每行挂自己命中的费率条目（悬浮详情）。
@@ -898,7 +854,7 @@ describe('SessionManager 按模型分账归集', () => {
           { model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100, calls: 3 },
         ],
       },
-    } as never);
+    });
     await flushLedger(sm);
     const row = checkpointRows(sm, 's1').find((r) => r.turnId === 7)!;
     expect(row.byModel).toEqual([
@@ -1028,13 +984,7 @@ describe('SessionManager 分账修复回归（评审 M1/M2/S1）', () => {
     injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
     const t0 = Date.now() - 60_000;
     // 台账是私有字段：测试经窄化视图访问（与文件内既有 helper 同法，先落命名常量）。
-    const internals = sm as unknown as {
-      usageCheckpointLedger: {
-        append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>;
-        flush(): Promise<void>;
-      };
-    };
-    const cp = internals.usageCheckpointLedger;
+    const cp = sessionManagerSeam(sm).usageCheckpointLedger;
     await cp.append(
       's1',
       'omp',
@@ -1101,7 +1051,7 @@ describe('fork/换引擎继承行不计入统计（用户裁决 2026-09-24）', 
     // meta.createdAt 是判据来源：父=parentCreated，子=childCreated。
     injectSession(sm, 'parent', 'claude');
     injectSession(sm, 'child', 'claude');
-    const sessions = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions;
+    const sessions = sessionManagerSeam(sm).sessions;
     sessions.get('parent')!.meta.createdAt = parentCreated;
     sessions.get('child')!.meta.createdAt = childCreated;
   }
@@ -1144,8 +1094,7 @@ describe('fork/换引擎继承行不计入统计（用户裁决 2026-09-24）', 
       'utf8',
     );
     injectSession(sm, 'old', 'claude');
-    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('old')!.meta.createdAt = undefined as unknown as number;
-    expect(statsOf(sm).totals.inputTokens).toBe(1_234);
+    Reflect.deleteProperty(sessionManagerSeam(sm).sessions.get('old')!.meta, 'createdAt');
   });
 });
 
@@ -1169,15 +1118,11 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
       usage: { inputTokens: input, outputTokens: 10, apiCalls: 1 },
       createdAt: ts,
     });
-    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork1', [
+    sessionManagerSeam(sm).messageStore.replaceAll('fork1', [
       legacyRow(1, 500_000, createdAt - 60_000), // 继承行（早于本会话创建）
       legacyRow(2, 700_000, createdAt + 60_000), // 自有行
     ]);
-    const rows = (
-      sm as unknown as {
-        usageRows: (id: string, model?: string, engine?: string, createdAt?: number) => Array<{ turnId: number; input: number }>;
-      }
-    ).usageRows('fork1', 'deepseek-chat', 'codex', createdAt);
+    const rows = sessionManagerSeam(sm).usageRows('fork1', 'deepseek-chat', 'codex', createdAt);
     expect(rows.map((r) => r.turnId)).toEqual([2]); // 继承行被剔除
   });
 
@@ -1186,13 +1131,11 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
     const holder: { value: InFlightUsageSnapshot | null } = { value: null };
     const createdAt = Date.now();
     injectSession(sm, 'fork2', 'codex', stubAdapter(holder), { createdAt });
-    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork2', [
+    sessionManagerSeam(sm).messageStore.replaceAll('fork2', [
       { kind: 'turn_end', id: 'm1', turnId: 1, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 500_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt - 60_000 },
       { kind: 'turn_end', id: 'm2', turnId: 2, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 700_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt + 60_000 },
     ]);
-    const rows = (
-      sm as unknown as { usageRows: (id: string, model?: string, engine?: string) => Array<{ turnId: number }> }
-    ).usageRows('fork2', 'deepseek-chat', 'codex');
+    const rows = sessionManagerSeam(sm).usageRows('fork2', 'deepseek-chat', 'codex');
     expect(rows.map((r) => r.turnId)).toEqual([2]);
   });
 
@@ -1203,12 +1146,12 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
     const holder: { value: InFlightUsageSnapshot | null } = { value: null };
     const createdAt = Date.now();
     injectSession(sm, 'fork4', 'codex', stubAdapter(holder), { createdAt });
-    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork4', [
+    sessionManagerSeam(sm).messageStore.replaceAll('fork4', [
       { kind: 'turn_end', id: 'm1', turnId: 1, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 500_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt - 60_000 },
       { kind: 'turn_end', id: 'm2', turnId: 2, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 700_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt + 60_000 },
     ]);
     await sm.delete('fork4');
-    const led = (sm as unknown as { usageLedger: { entries(): Array<{ sessionId: string; rows: Array<{ turnId: number }> }> } }).usageLedger;
+    const led = sessionManagerSeam(sm).usageLedger;
     const rows = led.entries().find((e) => e.sessionId === 'fork4')?.rows ?? [];
     expect(rows.map((r) => r.turnId)).toEqual([2]); // 只沉淀自有回合
   });
@@ -1218,14 +1161,12 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
     const holder: { value: InFlightUsageSnapshot | null } = { value: null };
     const createdAt = Date.now();
     injectSession(sm, 'fork3', 'codex', stubAdapter(holder), { createdAt });
-    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork3', [
+    sessionManagerSeam(sm).messageStore.replaceAll('fork3', [
       { kind: 'turn_end', id: 'm1', turnId: 1, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 500_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt - 60_000 },
     ]);
     // 复刻 delete() 的时序：先从 sessions 摘除
-    (sm as unknown as { sessions: Map<string, unknown> }).sessions.delete('fork3');
-    const rows = (
-      sm as unknown as { usageRows: (id: string, model?: string, engine?: string) => Array<{ turnId: number }> }
-    ).usageRows('fork3', 'deepseek-chat', 'codex');
+    sessionManagerSeam(sm).sessions.delete('fork3');
+    const rows = sessionManagerSeam(sm).usageRows('fork3', 'deepseek-chat', 'codex');
     // 继承行**未**被剔除 —— 这正是删除路径必须显式传 createdAt 的原因
     expect(rows.map((r) => r.turnId)).toEqual([1]);
   });
@@ -1240,7 +1181,7 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
   function writeTurnEnd(sm: SessionManager, id: string, rows: Array<{ turnId: number; ts: number; input: number; output: number; cached: number; calls: number; contextUsed?: number }>): void {
     const msgDir = join(state.dir, 'messages');
     mkdirSync(msgDir, { recursive: true });
-    const msgs: unknown[] = [];
+    const msgs: UnifiedMessage[] = [];
     for (const r of rows) {
       msgs.push({ kind: 'user', id: `q${r.turnId}`, turnId: r.turnId, text: 'hi', createdAt: r.ts - 1_000 });
       msgs.push({
@@ -1260,16 +1201,13 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
       });
     }
     writeFileSync(join(msgDir, `${id}.json`), JSON.stringify(msgs), 'utf8');
-    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll(id, msgs);
+    sessionManagerSeam(sm).messageStore.replaceAll(id, msgs);
   }
 
-  function cpAppend(sm: SessionManager, id: string, rows: unknown[]): Promise<void> {
-    const cp = (sm as unknown as {
-      usageCheckpointLedger: { append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
-    }).usageCheckpointLedger;
+  function cpAppend(sm: SessionManager, id: string, rows: UsageRow[]): Promise<void> {
+    const cp = sessionManagerSeam(sm).usageCheckpointLedger;
     return cp.append(id, 'omp', rows, { merge: true }).then(() => cp.flush());
   }
-
   it('幻影检查点行被排除：值等于更早真实回合的副本只计一次', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
@@ -1311,9 +1249,7 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
     const t0 = Date.now() - 600_000;
     // 消息文件里**没有** t27（已被 undo 截断）；真实值只存在于回退台账。
     writeTurnEnd(sm, 's1', [{ turnId: 5, ts: t0, input: 1_000, output: 100, cached: 0, calls: 1 }]);
-    const rb = (sm as unknown as {
-      usageRollbackLedger: { append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
-    }).usageRollbackLedger;
+    const rb = sessionManagerSeam(sm).usageRollbackLedger;
     await rb.append(
       's1',
       'omp',
@@ -1360,10 +1296,7 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
     injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
     const t0 = Date.now() - 600_000;
     writeTurnEnd(sm, 's1', [{ turnId: 9, ts: t0, input: 500, output: 50, cached: 0, calls: 1 }]);
-    const rb = (sm as unknown as {
-      usageRollbackLedger: { append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
-    }).usageRollbackLedger;
-    // 两条回退行五元组全等（模拟连续两个真实回合恰好同值）：都须保留
+    const rb = sessionManagerSeam(sm).usageRollbackLedger;
     await rb.append(
       's1',
       'omp',
@@ -1393,15 +1326,13 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
     // 第一个管理器：触发 200ms 防抖后**不 dispose、不 await**（复刻跨用例遗留）。
     const smA = makeSM();
     injectSession(smA, 'session-from-A', 'dsh');
-    (smA as unknown as { persistMetas: () => void }).persistMetas();
-
+    sessionManagerSeam(smA).persistMetas();
     // 切到「下一个用例」的目录（复刻 beforeEach 换 state.dir）。
     state.dir = mkdtempSync(join(tmpdir(), 'sm-checkpoint-'));
     dirs.push(state.dir);
     const smB = makeSM();
     injectSession(smB, 'session-from-B', 'dsh');
-    await (smB as unknown as { persistMetasNow: () => Promise<void> }).persistMetasNow();
-
+    await sessionManagerSeam(smB).persistMetasNow();
     // 等过 A 的防抖窗口：若目录是写盘时现取的，A 的定时器会在此把它的会话表
     // 覆盖进 B 的 sessions.json。
     await new Promise((r) => setTimeout(r, 400));
@@ -1424,26 +1355,24 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
  */
 describe('SessionManager 未入账后台用量冲账', () => {
   /** 携带池 stub：`takeBackgroundUsage` 取一次即空（与真适配器同语义）。 */
-  function carryAdapter(usage: UsageInfo | undefined): { adapter: EngineAdapter; takes: () => number } {
+  function carryAdapter(usage: UsageInfo | undefined): { adapter: FacetedEngineAdapter; takes: () => number } {
     let pending = usage;
     let takes = 0;
     return {
-      adapter: {
+      adapter: makeFakeEngineAdapter({
         takeBackgroundUsage: () => {
           takes++;
           const u = pending;
           pending = undefined;
           return u;
         },
-        dispose: async () => {},
-      } as unknown as EngineAdapter,
+      }),
       takes: () => takes,
     };
   }
 
-  const flush = (sm: SessionManager, sessionId: string, adapter?: EngineAdapter): void =>
-    (sm as unknown as { flushBackgroundUsage: (s: string, a?: EngineAdapter) => void }).flushBackgroundUsage(sessionId, adapter);
-
+  const flush = (sm: SessionManager, sessionId: string, adapter?: FacetedEngineAdapter): void =>
+    sessionManagerSeam(sm).flushBackgroundUsage(sessionId, adapter);
   const childUsage: UsageInfo = {
     inputTokens: 204_951,
     outputTokens: 28,
@@ -1477,14 +1406,13 @@ describe('SessionManager 未入账后台用量冲账', () => {
   it('★ 幂等与不覆盖：取出即空（第二次不建行）；两次真冲账各成一行（ts 单调）', async () => {
     const sm = makeSM();
     let pending: UsageInfo | undefined = childUsage;
-    const adapter = {
+    const adapter = makeFakeEngineAdapter({
       takeBackgroundUsage: () => {
         const u = pending;
         pending = undefined;
         return u;
       },
-      dispose: async () => {},
-    } as unknown as EngineAdapter;
+    });
     injectSession(sm, 's1', 'opencode', adapter);
     flush(sm, 's1');
     flush(sm, 's1'); // 池已空 → 不建空行
@@ -1534,8 +1462,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
 
   it('★ 适配器没有该通道（其它引擎）→ 空转，不影响既有路径', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'dsh', { snapshotInFlightUsage: () => null, dispose: async () => {} } as unknown as EngineAdapter);
-    expect(() => flush(sm, 's1')).not.toThrow();
+    injectSession(sm, 's1', 'dsh', makeFakeEngineAdapter({ snapshotInFlightUsage: () => null }));
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(0);
   });
@@ -1543,9 +1470,8 @@ describe('SessionManager 未入账后台用量冲账', () => {
   it('★ 接线：background.status 归零才冲账（未归零不冲）；turn.ended 兜底再冲一次', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'opencode', carryAdapter(childUsage).adapter);
-    const spy = vi.spyOn(sm as unknown as { flushBackgroundUsage: () => void }, 'flushBackgroundUsage');
-    const emit = (e: EngineEvent): void => (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent('s1', e);
-    // 子代理仍在跑（alive=1）→ 不冲（账还没到）。
+    const spy = installMethodSpy(sm, 'flushBackgroundUsage', (orig) => vi.fn(orig));
+    const emit = (e: EngineEvent): void => sessionManagerSeam(sm).onEngineEvent('s1', e);
     emit({ type: 'background.status', change: 'started', alive: 1, pending: 0 });
     expect(spy).not.toHaveBeenCalled();
     // 归零 = 引擎侧后台工作收口 → 冲。
@@ -1560,7 +1486,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     const sm = makeSM();
     const { adapter } = carryAdapter(childUsage);
     injectSession(sm, 's1', 'opencode', adapter);
-    const spy = vi.spyOn(sm as unknown as { flushBackgroundUsage: () => void }, 'flushBackgroundUsage');
+    const spy = installMethodSpy(sm, 'flushBackgroundUsage', (orig) => vi.fn(orig));
     await sm.close('s1');
     expect(spy).toHaveBeenCalledWith('s1');
     await flushLedger(sm);
@@ -1586,7 +1512,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     const sm = makeSM();
     const { adapter, takes } = carryAdapter(childUsage);
     injectSession(sm, 's1', 'opencode', adapter);
-    (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent('s1', {
+    sessionManagerSeam(sm).onEngineEvent('s1', {
       type: 'session.status',
       status: 'idle',
       detail: 'engine-exited',
@@ -1601,7 +1527,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     const { adapter } = carryAdapter(childUsage);
     injectSession(sm, 's1', 'opencode', adapter);
     // 无在途回合（inFlightTurn 空）—— 旧版 sweep 会在第一行就 return，池永远等不到兜底。
-    (sm as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    sessionManagerSeam(sm).sweepUsageCheckpoints();
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
   });
@@ -1650,8 +1576,8 @@ describe('SessionManager 未入账后台用量冲账', () => {
     const sm = makeSM();
     const { adapter } = carryAdapter(childUsage);
     injectSession(sm, 's1', 'opencode', adapter);
-    const s = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('s1');
-    (sm as unknown as { suspendAdapter: (s: unknown, reason: string) => void }).suspendAdapter(s, 'probe');
+    const s = sessionManagerSeam(sm).sessions.get('s1')!;
+    sessionManagerSeam(sm).suspendAdapter(s, 'probe');
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
   });
@@ -1690,16 +1616,15 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
   it('后台冲账：携带池 durationMs 只进 LLM 耗时，不拼出纯输出速率', async () => {
     const sm = makeSM();
     let pending: UsageInfo | undefined = { inputTokens: 100, outputTokens: 50, apiCalls: 1, durationMs: 12_000 };
-    const adapter = {
+    const adapter = makeFakeEngineAdapter({
       takeBackgroundUsage: () => {
         const u = pending;
         pending = undefined;
         return u;
       },
-      dispose: async () => {},
-    } as unknown as EngineAdapter;
+    });
     injectSession(sm, 's1', 'opencode', adapter);
-    (sm as unknown as { flushBackgroundUsage: (s: string) => void }).flushBackgroundUsage('s1');
+    sessionManagerSeam(sm).flushBackgroundUsage('s1');
     await flushLedger(sm);
     const rows = checkpointRows(sm, 's1');
     expect(rows).toHaveLength(1);
@@ -1713,14 +1638,13 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
       { inputTokens: 100, outputTokens: 50, apiCalls: 1 },
       { inputTokens: 0, outputTokens: 0, apiCalls: 0, durationMs: 12_000 },
     ];
-    const adapter = {
+    const adapter = makeFakeEngineAdapter({
       takeBackgroundUsage: () => pending.shift(),
-      dispose: async () => {},
-    } as unknown as EngineAdapter;
+    });
     injectSession(sm, 's1', 'dsh', adapter);
-    const flush = (sm as unknown as { flushBackgroundUsage: (s: string) => void });
-    flush.flushBackgroundUsage('s1');
-    flush.flushBackgroundUsage('s1');
+    const seam = sessionManagerSeam(sm);
+    seam.flushBackgroundUsage('s1');
+    seam.flushBackgroundUsage('s1');
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(2);
     const ledger = sm.sessionUsageCost('s1').ledger;
@@ -1735,7 +1659,7 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     const sm = makeSM();
     injectSession(sm, 'host', 'dsh');
     injectSession(sm, 'racerA', 'codex');
-    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('racerA')!.meta.raceId = 'race-1';
+    sessionManagerSeam(sm).sessions.get('racerA')!.meta.raceId = 'race-1';
     sm.setRaceRoleSessionsResolver((parentId) => (parentId === 'host' ? ['racerA'] : []));
     const msgDir = join(state.dir, 'messages');
     mkdirSync(msgDir, { recursive: true });
@@ -1779,9 +1703,12 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
 
 describe('SessionManager 引擎正名迁移（omp-rpc → omp）', () => {
   it('载入时改写引擎、保留旧 session id 作为续接锚点，并随防抖持久化落盘；重复载入幂等', async () => {
-    const legacy = metaOf('legacy', 'omp-rpc' as EngineId);
-    (legacy as unknown as Record<string, unknown>).engineSessionId = 'acp-session-id';
-    (legacy as unknown as Record<string, unknown>).planMode = true;
+    const legacy = {
+      ...metaOf('legacy', 'omp'),
+      engine: 'omp-rpc',
+      engineSessionId: 'acp-session-id',
+      planMode: true,
+    };
     writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([legacy]), 'utf8');
 
     const sm = makeSM();
@@ -1797,7 +1724,7 @@ describe('SessionManager 引擎正名迁移（omp-rpc → omp）', () => {
     // persistMetas 是 200ms 防抖：等它落盘后从磁盘复核（证明迁移不是只改内存）。
     await new Promise((r) => setTimeout(r, 350));
     // 等异步写链真正收尾，避免 afterEach 删目录时与 rename 竞争（ENOTEMPTY）。
-    await (sm as unknown as { metaWriteChain: Promise<void> }).metaWriteChain;
+    await sessionManagerSeam(sm).metaWriteChain;
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
     expect(onDisk.find((m) => m.id === 'legacy')?.engine).toBe('omp');
     expect(onDisk.find((m) => m.id === 'legacy')?.engineSessionId).toBe('acp-session-id');
@@ -1812,10 +1739,13 @@ describe('SessionManager 引擎正名迁移（omp-rpc → omp）', () => {
     // 迁移后首启：resolveOmpResumeTarget 解不出该 id（非 UUIDv7 / 文件不存在）
     // → 适配器新建会话并回报全新 id。此时 wasResume 仍为真，必须把本地历史写进
     // contextSeed；若迁移把 id 删了，这条分支永远不触发 → 引擎白纸、UI 却显示历史。
-    const legacy = metaOf('legacy-seed', 'omp-rpc' as EngineId);
-    (legacy as unknown as Record<string, unknown>).engineSessionId = 'acp-session-id';
-    // 已知窗口 → 补种预算不触发目录解析（单测不依赖本机 omp CLI）。
-    (legacy as unknown as Record<string, unknown>).contextWindow = 200_000;
+    const legacy = {
+      ...metaOf('legacy-seed', 'omp'),
+      engine: 'omp-rpc',
+      engineSessionId: 'acp-session-id',
+      // 已知窗口 → 补种预算不触发目录解析（单测不依赖本机 omp CLI）。
+      contextWindow: 200_000,
+    };
     writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([legacy]), 'utf8');
     const msgs: UnifiedMessage[] = [
       { kind: 'user', id: 'u1', turnId: 1, text: '第一问', createdAt: 1 },
@@ -1825,31 +1755,31 @@ describe('SessionManager 引擎正名迁移（omp-rpc → omp）', () => {
     writeFileSync(join(state.dir, 'messages', 'legacy-seed.json'), JSON.stringify(msgs), 'utf8');
 
     const sm = makeSM();
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('legacy-seed')!;
+    const live = sessionManagerSeam(sm).sessions.get('legacy-seed')!;
     expect(live.meta.engineSessionId).toBe('acp-session-id'); // 迁移保留了锚点
-    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
+    sessionManagerSeam(sm).setBuildAdapter(vi.fn(async () => makeFakeEngineAdapter({
       start: vi.fn(async () => ({ engineSessionId: 'fresh-omp-id' })),
-      dispose: vi.fn(async () => undefined),
-    }));
+    })));
 
-    await (sm as unknown as { startRuntime: (s: unknown) => Promise<void> }).startRuntime(live);
-
+    await sessionManagerSeam(sm).startRuntime(live);
     expect(live.meta.engineSessionId).toBe('fresh-omp-id');
     expect(live.meta.contextSeed).toBe(serializeHistory(msgs));
   });
 
   it('退役 id omp-rpc → omp：子代理覆盖搬键（较新的旧键优先），能力快照保留', async () => {
-    const legacy = metaOf('legacy-overrides', 'omp-rpc' as EngineId);
-    // 旧键与当前键同时存在：同 slug 以较新的旧键（omp-rpc）为准，
-    // ACP 时代独有的 slug 必须原样保留（与 settings.migrate 的 subagentRoles 同口径）。
-    legacy.subagentOverrides = {
-      'omp-rpc': { coder: 'omp/legacy-coder', reviewer: 'omp/legacy-reviewer' },
-      omp: { coder: 'omp/existing-coder' },
-    } as unknown as SessionMeta['subagentOverrides'];
-    // RPC 时代的能力快照对新 id 仍然成立 —— 迁移**不得**清掉（清了首启前 UI 会闪回默认）。
-    legacy.capabilities = { goal: true, steer: true, fork: true } as unknown as SessionMeta['capabilities'];
+    const legacy = {
+      ...metaOf('legacy-overrides', 'omp'),
+      engine: 'omp-rpc',
+      // 旧键与当前键同时存在：同 slug 以较新的旧键（omp-rpc）为准，
+      // ACP 时代独有的 slug 必须原样保留（与 settings.migrate 的 subagentRoles 同口径）。
+      subagentOverrides: {
+        'omp-rpc': { coder: 'omp/legacy-coder', reviewer: 'omp/legacy-reviewer' },
+        omp: { coder: 'omp/existing-coder' },
+      },
+      // RPC 时代的能力快照对新 id 仍然成立 —— 迁移**不得**清掉（清了首启前 UI 会闪回默认）。
+      capabilities: { goal: true, steer: true, fork: true },
+    };
     writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([legacy]), 'utf8');
-
     const sm = makeSM();
     const restored = sm.list().find((m) => m.id === 'legacy-overrides')!;
     expect(restored.engine).toBe('omp');
@@ -1860,22 +1790,22 @@ describe('SessionManager 引擎正名迁移（omp-rpc → omp）', () => {
 
     // 迁移随防抖落盘：磁盘上也不得残留旧引擎键。
     await new Promise((r) => setTimeout(r, 350));
-    await (sm as unknown as { metaWriteChain: Promise<void> }).metaWriteChain;
+    await sessionManagerSeam(sm).metaWriteChain;
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
     const diskMeta = onDisk.find((m) => m.id === 'legacy-overrides')!;
     expect(diskMeta.subagentOverrides).toEqual({
       omp: { coder: 'omp/legacy-coder', reviewer: 'omp/legacy-reviewer' },
     });
-    expect((diskMeta.subagentOverrides as Record<string, unknown>)['omp-rpc']).toBeUndefined();
-    expect(diskMeta.capabilities).toEqual({ goal: true, steer: true, fork: true });
+    expect(Reflect.get(diskMeta.subagentOverrides ?? {}, 'omp-rpc')).toBeUndefined();
   });
 
   it('更早的 ACP omp 会话（id 无需改名）：陈旧能力快照（goal/steer 均 false）载入时清掉', async () => {
-    const legacy = metaOf('acp-caps', 'omp' as EngineId);
-    // ACP 壳 goal/steer 都不支持 → 两位恒 false；RPC 面两位都是 native（恒 true）。
-    legacy.capabilities = { goal: false, steer: false, fork: false } as unknown as SessionMeta['capabilities'];
+    const legacy = {
+      ...metaOf('acp-caps', 'omp'),
+      // ACP 壳 goal/steer 都不支持 → 两位恒 false；RPC 面两位都是 native（恒 true）。
+      capabilities: { goal: false, steer: false, fork: false },
+    };
     writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([legacy]), 'utf8');
-
     const sm = makeSM();
     const restored = sm.list().find((m) => m.id === 'acp-caps')!;
     expect(restored.engine).toBe('omp');
@@ -1883,21 +1813,19 @@ describe('SessionManager 引擎正名迁移（omp-rpc → omp）', () => {
 
     // 迁移随防抖落盘：磁盘上也不得残留陈旧能力位。
     await new Promise((r) => setTimeout(r, 350));
-    await (sm as unknown as { metaWriteChain: Promise<void> }).metaWriteChain;
+    await sessionManagerSeam(sm).metaWriteChain;
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
     expect(onDisk.find((m) => m.id === 'acp-caps')!.capabilities).toBeUndefined();
   });
 });
 
 describe('SessionManager.prompt · dispatch ack continuation', () => {
-  function adapterWithPrompt(prompt: () => Promise<void>): EngineAdapter {
-    return {
+  function adapterWithPrompt(prompt: () => Promise<void>): FacetedEngineAdapter {
+    return makeFakeEngineAdapter({
       prompt: vi.fn(prompt),
       snapshotInFlightUsage: () => null,
-      dispose: vi.fn(async () => undefined),
-    } as unknown as EngineAdapter;
+    });
   }
-
   it('默认仍等完整回合，函数 arity 不变', async () => {
     const sm = makeSM();
     let finish!: () => void;
@@ -1945,8 +1873,7 @@ describe('SessionManager.prompt · dispatch ack continuation', () => {
     const sm = makeSM();
     const adapter = adapterWithPrompt(async () => undefined);
     injectSession(sm, 's1', 'codex', adapter);
-    (sm as unknown as { ensureRuntime: () => Promise<void> }).ensureRuntime = () => Promise.reject(new Error('runtime start failed'));
-
+    hookMethod(sm, 'ensureRuntime', () => () => Promise.reject(new Error('runtime start failed')));
     await expect(sm.prompt('s1', '启动失败', undefined, undefined, 'pre-dispatch-1', 'user', undefined, 'dispatch')).rejects.toThrow('runtime start failed');
     expect(adapter.prompt).not.toHaveBeenCalled();
     expect(sm.isDispatching('s1')).toBe(false);

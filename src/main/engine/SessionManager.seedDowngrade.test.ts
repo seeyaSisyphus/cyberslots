@@ -25,6 +25,12 @@ vi.mock('./modelContextWindow', () => ({
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -37,50 +43,26 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults: {}, browserUse: { enabled: false }, computerUse: undefined, mcpManager: false, mcpServers: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
+  return sm;
 }
 
 function metaOf(id: string, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine: 'omp',
-    title: id,
+  return makeTestSessionMeta(id, 'omp', {
     cwd: '',
     chatMode: 'chat',
     modelId: 'workbuddy/global:deepseek-v4.1-flash',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
     createdAt: 0,
     updatedAt: 0,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
+  });
 }
 
-interface Internals {
-  sessions: Map<string, { meta: SessionMeta }>;
-  messageStore: { append: (s: string, m: UnifiedMessage) => void; get: (s: string) => UnifiedMessage[] };
-  seedHistoryFor: (id: string) => Promise<{ wrote: boolean; stats?: { turns: number; keptToolOutputs: number; keptSubagentOutputs: number }; budget?: number }>;
-  replaySeedBudgetForSync: (id: string) => number;
-  onEngineEvent: (id: string, e: unknown) => void;
-  seedPreserve: Set<string>;
-  seedErroredTurns: Set<string>;
-}
-
-function inject(sm: SessionManager, meta: SessionMeta, msgs: UnifiedMessage[] = []): Internals {
-  const it = sm as unknown as Internals;
-  it.sessions.set(meta.id, { meta });
-  for (const m of msgs) it.messageStore.append(meta.id, m);
-  return it;
+function inject(sm: SessionManager, meta: SessionMeta, msgs: UnifiedMessage[] = []) {
+  const seam = sessionManagerSeam(sm);
+  seam.sessions.set(meta.id, createTestLiveSession(meta));
+  for (const m of msgs) seam.messageStore.append(meta.id, m);
+  return seam;
 }
 
 const userMsg = (n: number): UnifiedMessage => ({ kind: 'user', id: `u${n}`, turnId: n, text: `提问 ${n}`, createdAt: n });
@@ -187,9 +169,9 @@ describe('claude 毒 id：预检与反应式降级', () => {
       type: 'session.meta',
       patch: { engineSessionId: 'new-id', resumeDowngraded: true },
     });
-    const meta = it.sessions.get('s1')!.meta as SessionMeta & { resumeDowngraded?: unknown };
+    const meta = it.sessions.get('s1')!.meta;
     expect(meta.engineSessionId).toBe('new-id');
-    expect(meta.resumeDowngraded).toBeUndefined(); // 瞬态旗标不得落进 meta
+    expect(Reflect.get(meta, 'resumeDowngraded')).toBeUndefined(); // 瞬态旗标不得落进 meta
   });
 
   it('无本地历史的空会话 → 不补种（引擎侧本就白纸）', () => {

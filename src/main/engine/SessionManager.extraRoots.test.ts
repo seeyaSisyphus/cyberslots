@@ -25,6 +25,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 import { isSameWorkspacePath } from '../workspace/workspacePaths';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '', workspaces: [] as WorkspaceInfo[] }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -40,39 +46,18 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: state.workspaces }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir, () => ({ workspaces: state.workspaces }));
+  return sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId, metaPatch?: Partial<SessionMeta>): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: {
-      id,
-      engine,
-      title: id,
-      cwd: '',
-      chatMode: 'work',
-      modelId: 'deepseek-chat',
-      permissionMode: 'default',
-      planMode: false,
-      status: 'idle',
-      createdAt: 1,
-      updatedAt: 1,
-      pinned: false,
-      ...metaPatch,
-    } as SessionMeta,
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
+  const meta = makeTestSessionMeta(id, engine, {
+    cwd: '',
+    chatMode: 'work',
+    modelId: 'deepseek-chat',
+    ...metaPatch,
   });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 describe('SessionManager.extraRootsOf（多根工作区额外根）', () => {
@@ -107,7 +92,7 @@ describe('SessionManager.extraRootsOf（多根工作区额外根）', () => {
   it('快照缺省 → 回退 workspaceId 指向的工作区实体 folders', () => {
     const sm = makeSM();
     state.workspaces = [
-      { id: 'w1', name: 'w1', folders: ['D:\\work\\main', 'D:\\work\\linked'], createdAt: 1 } as WorkspaceInfo,
+      { id: 'w1', name: 'w1', folders: ['D:\\work\\main', 'D:\\work\\linked'], createdAt: 1 },
     ];
     injectSession(sm, 's1', 'claude', { cwd: 'D:\\work\\main', workspaceId: 'w1' });
     expect(sm.extraRootsOf('s1')).toEqual(['D:\\work\\linked']);
@@ -136,10 +121,10 @@ describe('SessionManager.extraRootsOf（多根工作区额外根）', () => {
     // 它们不同 → 把它当成额外根；而 spawn 侧用的 `isSameWorkspacePath`（resolve +
     // 正斜杠 + win32 小写）判定同路径 → 剔除。此处断言 extraRootsOf 与真实 spawn
     // 判据一致（而非与测试自写的副本一致）。
-    const meta = {
+    const meta: Partial<SessionMeta> = {
       cwd: 'D:\\Work\\Main',
       workspaceRoots: ['d:\\work\\main\\', 'D:\\work\\extra'],
-    } as Partial<SessionMeta>;
+    };
     injectSession(sm, 's1', 'claude', meta);
     const spawnSide = (meta.workspaceRoots ?? []).filter((f) => !isSameWorkspacePath(f, meta.cwd!));
     expect(sm.extraRootsOf('s1')).toEqual(spawnSide);

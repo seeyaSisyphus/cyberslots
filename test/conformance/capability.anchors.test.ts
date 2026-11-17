@@ -17,7 +17,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import type { DshNormalizedEvent } from '../../src/main/engine/dsh/protocol';
-import type { TranscriptOp } from '../../src/main/engine/kimi/kapTranscriptTypes';
 import type { OmpFrame } from '../../src/main/engine/omp/rpcTransport';
 import {
   assistantMessageEnd,
@@ -60,15 +59,12 @@ const of = <T extends EngineEvent['type']>(events: EngineEvent[], type: T): Extr
 async function kimi(opts?: {
   unattended?: boolean;
   onRest?: (method: string, path: string, body?: Json) => unknown;
-}): Promise<FakeKimiSession & { feedOps(ops: TranscriptOp[], agentId?: string): Promise<void> }> {
+}): Promise<FakeKimiSession> {
   const session = createFakeKimiSession(opts);
   await session.start();
   session.events.length = 0;
   session.calls.length = 0;
-  return {
-    ...session,
-    feedOps: (ops, agentId) => session.pushOps(ops, agentId),
-  };
+  return session;
 }
 
 describe('锚点 · kimi', () => {
@@ -79,12 +75,35 @@ describe('锚点 · kimi', () => {
     await vi.waitFor(() => {
       expect(calls.some((c) => c.path.includes('/prompts'))).toBe(true);
     });
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't-goal', ordinal: 1, state: 'running', triggerPromptId: 'prompt-1', origin: { kind: 'user' }, steps: [] } },
-    ]);
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't-goal', ordinal: 1, state: 'completed', triggerPromptId: 'prompt-1', origin: { kind: 'user' }, steps: [] } },
-    ]);
+    const now = new Date().toISOString();
+    await session.pushTurnStarted({
+      turn_id: 't-goal',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await session.pushItemStarted('t-goal', {
+      type: 'user_message',
+      item_id: 'um-goal',
+      status: 'ended',
+      created_at: now,
+      prompt_ids: ['prompt-1'],
+      placement: 'opener',
+      origin: { kind: 'user' },
+      text: '修好登录',
+    });
+    await session.pushTurnEnded({
+      turn_id: 't-goal',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: now,
+      ended_at: now,
+      steps: [],
+    });
     await goalTask;
     expect(calls.some((c) => c.body?.agent_config && 'goal_objective' in (c.body.agent_config as Json))).toBe(true);
     await session.dispose();
@@ -100,12 +119,35 @@ describe('锚点 · kimi', () => {
     const ok = await adapter.steer('补一句');
     expect(ok).toBe(true);
     expect(calls.filter((c) => c.path.includes('/prompts')).length).toBeGreaterThanOrEqual(2);
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't-steer', ordinal: 1, state: 'running', triggerPromptId: 'prompt-1', origin: { kind: 'user' }, steps: [] } },
-    ]);
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't-steer', ordinal: 1, state: 'completed', triggerPromptId: 'prompt-1', origin: { kind: 'user' }, steps: [] } },
-    ]);
+    const now = new Date().toISOString();
+    await session.pushTurnStarted({
+      turn_id: 't-steer',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await session.pushItemStarted('t-steer', {
+      type: 'user_message',
+      item_id: 'um-steer',
+      status: 'ended',
+      created_at: now,
+      prompt_ids: ['prompt-1'],
+      placement: 'opener',
+      origin: { kind: 'user' },
+      text: 'hi',
+    });
+    await session.pushTurnEnded({
+      turn_id: 't-steer',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: now,
+      ended_at: now,
+      steps: [],
+    });
     await turnTask;
     await session.dispose();
   });
@@ -156,7 +198,8 @@ describe('锚点 · kimi', () => {
 
   it('kimi.towerState：引擎自发退出塔经回声同步为 tower.update', async () => {
     const session = await kimi();
-    await session.feedOps([{ op: 'meta.merge', meta: { modes: { tower: { base: 'main' } } } }]);
+    await session.pushAgentFeed({ tower_mode: true });
+    await session.pushAgentFeed({ tower_mode: false });
     expect(of(session.events, 'tower.update').length).toBeGreaterThan(0);
     await session.dispose();
   });
@@ -169,10 +212,29 @@ describe('锚点 · kimi', () => {
 
   it('kimi.inFlightUsage：逐步 usage 累计进在途快照（三桶折叠）', async () => {
     const session = await kimi();
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't-u', ordinal: 1, state: 'running', origin: { kind: 'user' }, steps: [] } },
-      { op: 'step.upsert', turnId: 't-u', step: { kind: 'step', stepId: 's-u', turnId: 't-u', ordinal: 1, state: 'completed', usage: { inputOther: 100, inputCacheRead: 30, inputCacheCreation: 10, output: 20 }, frames: [] } },
-    ]);
+    const now = new Date().toISOString();
+    await session.pushTurnStarted({
+      turn_id: 't-u',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await session.pushConv({
+      type: 'turn.updated',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: now,
+      turn_id: 't-u',
+      step: {
+        index: 0,
+        outcome: 'completed',
+        started_at: now,
+        ended_at: now,
+        usage: { input_other: 100, input_cache_read: 30, input_cache_creation: 10, output: 20 },
+      },
+    });
     const snap = session.adapter.snapshotInFlightUsage();
     expect(snap?.inputTokens).toBe(140);
     await session.dispose();
@@ -191,76 +253,90 @@ describe('锚点 · kimi', () => {
 
   it('kimi.backgroundLedger：background.task.started 广播计数快照', async () => {
     const session = await kimi();
-    await session.feedOps([
-      { op: 'task.upsert', task: { taskId: 't-1', kind: 'shell', state: 'running', detached: true, description: '跑测试', outputTail: '' } },
-    ]);
+    await session.pushTask({ task_id: 't-1', kind: 'shell', status: 'running', detached: true, description: '跑测试' });
     expect(of(session.events, 'background.status').map((e) => [e.change, e.alive])).toEqual([['started', 1]]);
     await session.dispose();
   });
 
   it('kimi.usageMetering：agent.status.updated 的 contextTokens 归一为 usage.update', async () => {
     const session = await kimi();
-    await session.feedOps([
-      { op: 'meta.merge', meta: { agent: { contextTokens: 1000, maxContextTokens: 2000 } } },
-    ]);
+    await session.pushUsageFeed(1000, 2000);
     expect(of(session.events, 'usage.update').map((e) => [e.used, e.size])).toEqual([[1000, 2000]]);
     await session.dispose();
   });
 
   it('kimi.goalState：引擎 goal 快照归一为 goal.update', async () => {
     const session = await kimi();
-    await session.feedOps([
-      { op: 'meta.merge', meta: { goal: { objective: 'x', status: 'active' } } },
-    ]);
+    await session.pushGoalFeed({ objective: 'x', status: 'active', turns_used: 0, tokens_used: 0, wall_clock_ms: 0 });
     expect(of(session.events, 'goal.update').length).toBeGreaterThan(0);
     await session.dispose();
   });
 
   it('kimi.swarmState：引擎自发退出 swarm 经回声同步为 swarm.update', async () => {
     const session = await kimi();
-    await session.feedOps([{ op: 'meta.merge', meta: { modes: { swarm: {} } } }]);
+    await session.pushAgentFeed({ swarm_mode: true });
+    await session.pushAgentFeed({ swarm_mode: false });
     expect(of(session.events, 'swarm.update').length).toBeGreaterThan(0);
     await session.dispose();
   });
 
   it('kimi.subagentCards：子代理活动出任务卡（tool.upsert）', async () => {
     const session = await kimi();
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, state: 'running', origin: { kind: 'user' }, steps: [] } },
-      { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 's1', turnId: 't1', ordinal: 1, state: 'running', frames: [] } },
-      {
-        op: 'frame.upsert',
-        turnId: 't1',
-        stepId: 's1',
-        frame: {
-          kind: 'tool',
-          frameId: 'f1',
-          toolCallId: 'tc-1',
-          name: 'Agent',
-          state: 'running',
-          display: { kind: 'agent_call', agent_name: 'explore', prompt: '审计代码' },
-          agentRefs: [{ agentId: 'sa-1', role: 'child' }],
-        },
-      },
-      {
-        op: 'task.upsert',
-        task: { taskId: 'task-1', kind: 'subagent', state: 'running', detached: false, description: '审计代码', agentId: 'sa-1', outputTail: '' },
-      },
-    ]);
+    const now = new Date().toISOString();
+    await session.pushTurnStarted({
+      turn_id: 't1',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await session.pushItemStarted('t1', {
+      type: 'tool_call',
+      item_id: 'tc-1',
+      status: 'running',
+      created_at: now,
+      started_at: now,
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'explore', prompt: '审计代码' },
+      agent_refs: [{ agent_id: 'sa-1', role: 'child' }],
+    });
+    await session.pushTask({
+      task_id: 'task-1',
+      kind: 'subagent',
+      status: 'running',
+      detached: false,
+      description: '审计代码',
+      child_agent_id: 'sa-1',
+      parent_tool_call_id: 'tc-1',
+    });
     expect(of(session.events, 'tool.upsert').length).toBeGreaterThan(0);
     await session.dispose();
   });
 
   it('kimi.turnEnvelope：空闲 turn.started 自起 bgTurn，turn.ended 以 background/goal-idle 收尾', async () => {
     const session = await kimi();
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't11', ordinal: 11, state: 'running', origin: { kind: 'goal' }, steps: [] } },
-    ]);
+    const now = new Date().toISOString();
+    await session.pushTurnStarted({
+      turn_id: 't11',
+      ordinal: 11,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
     expect(of(session.events, 'turn.started')).toHaveLength(1);
     expect(of(session.events, 'session.status').map((e) => e.status)).toEqual(['running']);
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't11', ordinal: 11, state: 'completed', origin: { kind: 'goal' }, steps: [] } },
-    ]);
+    await session.pushTurnEnded({
+      turn_id: 't11',
+      ordinal: 11,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: now,
+      ended_at: now,
+      steps: [],
+    });
     expect(of(session.events, 'turn.ended')[0]).toMatchObject({
       stopReason: 'background',
       backgroundKind: 'goal-idle',
@@ -1214,12 +1290,35 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     });
     await session.adapter.steer('补一句');
     expect(of(session.events, 'steer.confirmed')).toHaveLength(0);
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't-neg', ordinal: 1, state: 'running', triggerPromptId: 'prompt-1', origin: { kind: 'user' }, steps: [] } },
-    ]);
-    await session.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't-neg', ordinal: 1, state: 'completed', triggerPromptId: 'prompt-1', origin: { kind: 'user' }, steps: [] } },
-    ]);
+    const now = new Date().toISOString();
+    await session.pushTurnStarted({
+      turn_id: 't-neg',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await session.pushItemStarted('t-neg', {
+      type: 'user_message',
+      item_id: 'um-neg',
+      status: 'ended',
+      created_at: now,
+      prompt_ids: ['prompt-1'],
+      placement: 'opener',
+      origin: { kind: 'user' },
+      text: 'hi',
+    });
+    await session.pushTurnEnded({
+      turn_id: 't-neg',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: now,
+      ended_at: now,
+      steps: [],
+    });
     await turnTask;
     await session.dispose();
   });

@@ -1,0 +1,1191 @@
+{
+  "eventTypes": [
+    "session.status",
+    "session.meta",
+    "background.status",
+    "models.update",
+    "modes.update",
+    "commands.update",
+    "turn.started",
+    "goal.update",
+    "thinking.delta",
+    "tool.upsert",
+    "text.delta",
+    "usage.update",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "patch": {
+        "agentPreset": "standard"
+      },
+      "type": "session.meta"
+    },
+    {
+      "alive": 0,
+      "change": "reset",
+      "pending": 0,
+      "type": "background.status"
+    },
+    {
+      "available": [
+        "deepseek-official/deepseek-flash",
+        "deepseek-official/deepseek-v4-pro",
+        "deepseek-official/wb/g:deepseek-flash",
+        "deepseek-official/wb/deepseek-flash",
+        "trae/deepseek-v4.1-flash",
+        "trae/glm-5.3",
+        "trae/kimi-k3.1-pro",
+        "minimax/MiniMax-M3.1-Flash"
+      ],
+      "current": "",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "deepseek-official/deepseek-flash",
+        "deepseek-official/deepseek-v4-pro",
+        "deepseek-official/wb/g:deepseek-flash",
+        "deepseek-official/wb/deepseek-flash",
+        "trae/deepseek-v4.1-flash",
+        "trae/glm-5.3",
+        "trae/kimi-k3.1-pro",
+        "minimax/MiniMax-M3.1-Flash"
+      ],
+      "current": "trae/deepseek-v4.1-flash",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "names": [],
+      "type": "commands.update"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "patch": {
+        "agentPreset": "<text:length=8>"
+      },
+      "type": "session.meta"
+    },
+    {
+      "goal": null,
+      "type": "goal.update"
+    },
+    {
+      "names": [],
+      "type": "commands.update"
+    },
+    {
+      "text": "<text:length=3>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=22>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=29>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=24>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=34>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=14>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=20>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=13>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=20>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=8>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=22>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=1>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=28>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=32>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=9>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=19>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=16>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=24>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=24>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=1>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "status": "in_progress",
+      "text": "<text:length=268>",
+      "title": "<text:length=8>",
+      "toolKind": "other",
+      "toolName": "<text:length=8>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=53>",
+      "title": "<text:length=8>",
+      "toolKind": "other",
+      "toolName": "<text:length=8>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=10>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=10>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "size": 1000000,
+      "type": "usage.update",
+      "used": 19245
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "contextMax": 1000000,
+        "contextUsed": 19245,
+        "inputTokens": 19239,
+        "outputTokens": 6,
+        "totalTokens": 19245
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "httpEndpoints": [
+    "session/create",
+    "session/modelCatalog",
+    "agentPresets/list",
+    "commands/execute",
+    "commands/list",
+    "pluginManager/listBundles",
+    "session/prompt",
+    "commands/list"
+  ],
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=3><text:length=22><text:length=29><text:length=24><text:length=34><text:length=14><text:length=20><text:length=13><text:length=20><text:length=8><text:length=22><text:length=1><text:length=28><text:length=32><text:length=9><text:length=19><text:length=16><text:length=24><text:length=24><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "text": "<text:length=53>",
+      "toolKind": "other",
+      "toolName": "<text:length=8>",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=10>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=10>",
+      "turnId": 1
+    },
+    {
+      "engine": "dsh",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "protocolNormalized": [
+    {
+      "frameType": "follow:ready",
+      "kind": "unknown",
+      "raw": {
+        "clientId": "<uuid>",
+        "host": {
+          "home": "<home>"
+        },
+        "type": "ready"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          {
+            "agentAvailable": false,
+            "blank": true,
+            "cwd": "<cwd>",
+            "formatStatus": "<text:length=7>",
+            "projections": {
+              "asOfSeq": -1,
+              "kind": "sequenced",
+              "values": {
+                "agentPreset": "<text:length=8>",
+                "goal": null,
+                "inbox": {
+                  "next-step": [],
+                  "next-turn": []
+                },
+                "modelSelection": {
+                  "lastUsed": null,
+                  "next": null
+                },
+                "permissions": {
+                  "currentValue": "<text:length=15>"
+                },
+                "plan": {
+                  "active": false,
+                  "pending": false
+                },
+                "sessionListMetadata": {
+                  "blank": true,
+                  "lastPromptAt": null
+                },
+                "subagent": null,
+                "subagentCatalog": [],
+                "subagentTiming": {
+                  "settledMs": 0
+                },
+                "title": null,
+                "tokenUsage": {
+                  "cacheReadTokens": 0,
+                  "cacheWriteTokens": 0,
+                  "outputTokens": 0,
+                  "uncachedInputTokens": 0
+                },
+                "userQuestions": {
+                  "active": [],
+                  "settled": []
+                },
+                "workingDirectory": "<cwd>"
+              }
+            },
+            "running": false,
+            "sessionId": "wire-mwccnvuc",
+            "updatedAt": "<ts>"
+          }
+        ],
+        "event": "api-session/added",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          {
+            "agentAvailable": true,
+            "blank": true,
+            "cwd": "<cwd>",
+            "formatStatus": "<text:length=7>",
+            "projections": {
+              "asOfSeq": 2,
+              "kind": "sequenced",
+              "values": {
+                "agentPreset": "<text:length=8>",
+                "goal": null,
+                "inbox": {
+                  "next-step": [],
+                  "next-turn": []
+                },
+                "modelSelection": {
+                  "lastUsed": null,
+                  "next": null
+                },
+                "permissions": {
+                  "currentValue": "<text:length=15>"
+                },
+                "plan": {
+                  "active": false,
+                  "pending": false
+                },
+                "sessionListMetadata": {
+                  "blank": true,
+                  "lastPromptAt": null
+                },
+                "subagent": null,
+                "subagentCatalog": [],
+                "subagentTiming": {
+                  "settledMs": 0
+                },
+                "title": null,
+                "tokenUsage": {
+                  "cacheReadTokens": 0,
+                  "cacheWriteTokens": 0,
+                  "outputTokens": 0,
+                  "uncachedInputTokens": 0
+                },
+                "userQuestions": {
+                  "active": [],
+                  "settled": []
+                },
+                "workingDirectory": "<cwd>"
+              }
+            },
+            "running": false,
+            "sessionId": "wire-mwccnvuc",
+            "updatedAt": "<ts>"
+          }
+        ],
+        "event": "api-session/added",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "agentPresetProjection": "<text:length=8>",
+      "contextPressure": null,
+      "cursor": 4,
+      "events": [
+        {
+          "kind": "assistantBaseline",
+          "sessionId": "<sessionId>",
+          "text": "",
+          "thinking": ""
+        }
+      ],
+      "goalProjection": null,
+      "kind": "followSnapshot",
+      "modelSelection": null,
+      "planProjection": {
+        "active": false
+      },
+      "sessionId": "<sessionId>",
+      "todosProjection": null
+    },
+    {
+      "inserted": [
+        {
+          "id": "<uuid>",
+          "rpcId": "<uuid>"
+        }
+      ],
+      "kind": "inboxSpliced",
+      "seq": 5,
+      "sessionId": "<sessionId>",
+      "target": "<text:length=9>",
+      "time": "<ts>"
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          "<text:length=13>",
+          true
+        ],
+        "event": "api-session/status",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "kind": "turnStart",
+      "seq": 6,
+      "sessionId": "<sessionId>",
+      "time": "<ts>",
+      "turn": 1
+    },
+    {
+      "inserted": [],
+      "kind": "inboxSpliced",
+      "removedCount": 1,
+      "seq": 7,
+      "sessionId": "<sessionId>",
+      "target": "<text:length=9>",
+      "time": "<ts>"
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          "<text:length=13>",
+          1794415515490
+        ],
+        "event": "api-session/activity",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "rpcId": "<uuid>",
+      "seq": 10,
+      "sessionId": "<sessionId>",
+      "sourceKind": "user",
+      "text": "<text:length=152>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 11,
+      "sessionId": "<sessionId>",
+      "sourceKind": "agent-instructions",
+      "text": "<text:length=8499>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 12,
+      "sessionId": "<sessionId>",
+      "sourceKind": "runtime-context",
+      "text": "<text:length=827>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 13,
+      "sessionId": "<sessionId>",
+      "sourceKind": "skill-catalog",
+      "text": "<text:length=3149>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 14,
+      "sessionId": "<sessionId>",
+      "sourceKind": "time-context",
+      "text": "<text:length=261>",
+      "time": "<ts>"
+    },
+    {
+      "contextWindow": 1000000,
+      "kind": "requestContext",
+      "model": "deepseek-v4.1-flash",
+      "provider": "trae",
+      "seq": 16,
+      "sessionId": "<sessionId>",
+      "time": "<ts>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=3>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=22>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=29>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=24>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=34>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=14>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=20>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=13>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=20>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=8>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=22>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=1>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=28>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=32>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=9>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=19>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=16>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=24>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=24>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=1>"
+    },
+    {
+      "kind": "usage",
+      "sessionId": "<sessionId>",
+      "usage": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0,
+        "reasoning": 0
+      }
+    },
+    {
+      "kind": "assistantSettled",
+      "seq": 20,
+      "sessionId": "<sessionId>",
+      "step": 1,
+      "text": "",
+      "thinking": "<text:length=363>",
+      "time": "<ts>",
+      "turn": 1,
+      "usage": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0,
+        "reasoning": 0
+      }
+    },
+    {
+      "argumentsText": "<text:length=268>",
+      "callId": "call_S0cuteEZDSPLy8tvnjItaWVC",
+      "kind": "toolCall",
+      "name": "<text:length=8>",
+      "seq": 21,
+      "sessionId": "<sessionId>",
+      "time": "<ts>"
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          {
+            "agentAvailable": false,
+            "blank": true,
+            "cwd": "<cwd>",
+            "formatStatus": "<text:length=7>",
+            "origin": "<text:length=8>",
+            "parentSessionId": "wire-mwccnvuc",
+            "projections": {
+              "asOfSeq": -1,
+              "kind": "sequenced",
+              "values": {
+                "agentPreset": "<text:length=8>",
+                "goal": null,
+                "inbox": {
+                  "next-step": [],
+                  "next-turn": []
+                },
+                "modelSelection": {
+                  "lastUsed": null,
+                  "next": null
+                },
+                "permissions": {
+                  "currentValue": "<text:length=15>"
+                },
+                "plan": {
+                  "active": false,
+                  "pending": false
+                },
+                "sessionListMetadata": {
+                  "blank": true,
+                  "lastPromptAt": null
+                },
+                "subagent": null,
+                "subagentCatalog": [],
+                "subagentTiming": {
+                  "settledMs": 0
+                },
+                "title": null,
+                "tokenUsage": {
+                  "cacheReadTokens": 0,
+                  "cacheWriteTokens": 0,
+                  "outputTokens": 0,
+                  "uncachedInputTokens": 0
+                },
+                "userQuestions": {
+                  "active": [],
+                  "settled": []
+                },
+                "workingDirectory": "<cwd>"
+              }
+            },
+            "running": false,
+            "sessionId": "<uuid>",
+            "updatedAt": "<ts>"
+          }
+        ],
+        "event": "api-session/added",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "childCreatedAt": 1794415518173,
+      "childId": "<uuid>",
+      "kind": "subagentCatalog",
+      "label": "<text:length=25>",
+      "mode": "continuable",
+      "seq": 22,
+      "sessionId": "<sessionId>",
+      "time": "<ts>"
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          {
+            "agentAvailable": true,
+            "blank": true,
+            "cwd": "<cwd>",
+            "formatStatus": "<text:length=7>",
+            "origin": "<text:length=8>",
+            "parentSessionId": "wire-mwccnvuc",
+            "projections": {
+              "asOfSeq": 2,
+              "kind": "sequenced",
+              "values": {
+                "agentPreset": "<text:length=8>",
+                "goal": null,
+                "inbox": {
+                  "next-step": [],
+                  "next-turn": []
+                },
+                "modelSelection": {
+                  "lastUsed": null,
+                  "next": null
+                },
+                "permissions": {
+                  "currentValue": "<text:length=6>"
+                },
+                "plan": {
+                  "active": false,
+                  "pending": false
+                },
+                "sessionListMetadata": {
+                  "blank": true,
+                  "lastPromptAt": null
+                },
+                "subagent": {
+                  "label": "<text:length=25>",
+                  "mode": "continuable",
+                  "seq": 0
+                },
+                "subagentCatalog": [],
+                "subagentTiming": {
+                  "settledMs": 0
+                },
+                "title": null,
+                "tokenUsage": {
+                  "cacheReadTokens": 0,
+                  "cacheWriteTokens": 0,
+                  "outputTokens": 0,
+                  "uncachedInputTokens": 0
+                },
+                "userQuestions": {
+                  "active": [],
+                  "settled": []
+                },
+                "workingDirectory": "<cwd>"
+              }
+            },
+            "running": false,
+            "sessionId": "<uuid>",
+            "updatedAt": "<ts>"
+          }
+        ],
+        "event": "api-session/added",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "callId": "call_S0cuteEZDSPLy8tvnjItaWVC",
+      "isError": false,
+      "kind": "toolResult",
+      "seq": 23,
+      "sessionId": "<sessionId>",
+      "text": "<text:length=53>",
+      "time": "<ts>"
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          "<text:length=36>",
+          true
+        ],
+        "event": "api-session/status",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "agentPresetProjection": "<text:length=8>",
+      "contextPressure": null,
+      "cursor": 5,
+      "events": [
+        {
+          "inserted": [
+            {
+              "id": "<uuid>"
+            }
+          ],
+          "kind": "inboxSpliced",
+          "seq": 3,
+          "sessionId": "<sessionId>",
+          "target": "<text:length=9>",
+          "time": "<ts>"
+        },
+        {
+          "kind": "turnStart",
+          "seq": 4,
+          "sessionId": "<sessionId>",
+          "time": "<ts>",
+          "turn": 1
+        },
+        {
+          "inserted": [],
+          "kind": "inboxSpliced",
+          "removedCount": 1,
+          "seq": 5,
+          "sessionId": "<sessionId>",
+          "target": "<text:length=9>",
+          "time": "<ts>"
+        },
+        {
+          "kind": "assistantBaseline",
+          "sessionId": "<sessionId>",
+          "text": "",
+          "thinking": ""
+        }
+      ],
+      "goalProjection": null,
+      "kind": "followSnapshot",
+      "modelSelection": null,
+      "planProjection": {
+        "active": false
+      },
+      "sessionId": "<sessionId>",
+      "todosProjection": null
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          "<text:length=36>",
+          1794415518269
+        ],
+        "event": "api-session/activity",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 8,
+      "sessionId": "<sessionId>",
+      "sourceKind": "user",
+      "text": "<text:length=211>\n<text:length=415>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 9,
+      "sessionId": "<sessionId>",
+      "sourceKind": "agent-instructions",
+      "text": "<text:length=8499>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 10,
+      "sessionId": "<sessionId>",
+      "sourceKind": "runtime-context",
+      "text": "<text:length=1471>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 11,
+      "sessionId": "<sessionId>",
+      "sourceKind": "skill-catalog",
+      "text": "<text:length=3149>",
+      "time": "<ts>"
+    },
+    {
+      "kind": "userMessage",
+      "messageId": "<uuid>",
+      "seq": 12,
+      "sessionId": "<sessionId>",
+      "sourceKind": "time-context",
+      "text": "<text:length=261>",
+      "time": "<ts>"
+    },
+    {
+      "contextWindow": 1000000,
+      "kind": "requestContext",
+      "model": "deepseek-v4.1-flash",
+      "provider": "trae",
+      "seq": 14,
+      "sessionId": "<sessionId>",
+      "time": "<ts>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:2",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=10>"
+    },
+    {
+      "attemptId": "wire-mwccnvuc:2",
+      "kind": "textDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=10>"
+    },
+    {
+      "kind": "usage",
+      "sessionId": "<sessionId>",
+      "usage": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 19239,
+        "output": 6,
+        "reasoning": 0
+      }
+    },
+    {
+      "kind": "assistantSettled",
+      "seq": 26,
+      "sessionId": "<sessionId>",
+      "step": 2,
+      "text": "<text:length=10>",
+      "thinking": "<text:length=10>",
+      "time": "<ts>",
+      "turn": 1,
+      "usage": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 19239,
+        "output": 6,
+        "reasoning": 0
+      }
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=6>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=16>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=1>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=3>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=2>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=9>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=8>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=4>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=14>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=17>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=10>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=22>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=12>"
+    },
+    {
+      "attemptId": "<uuid>:1",
+      "kind": "thinkingDelta",
+      "sessionId": "<sessionId>",
+      "text": "<text:length=4>"
+    },
+    {
+      "kind": "turnEnd",
+      "reason": "completed",
+      "seq": 28,
+      "sessionId": "<sessionId>",
+      "time": "<ts>",
+      "turn": 1
+    },
+    {
+      "frameType": "follow:emit",
+      "kind": "unknown",
+      "raw": {
+        "args": [
+          "<text:length=13>",
+          false
+        ],
+        "event": "api-session/status",
+        "type": "emit"
+      },
+      "sessionId": "<sessionId>"
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=3><text:length=22><text:length=29><text:length=24><text:length=34><text:length=14><text:length=20><text:length=13><text:length=20><text:length=8><text:length=22><text:length=1><text:length=28><text:length=32><text:length=9><text:length=19><text:length=16><text:length=24><text:length=24><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "detail": "<text:length=53>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "other",
+      "toolName": "<text:length=8>",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=10>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=10>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "respondCalls": []
+}

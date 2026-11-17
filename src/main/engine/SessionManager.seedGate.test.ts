@@ -27,12 +27,20 @@ vi.mock('./modelContextWindow', () => ({
   },
 }));
 
-import type { EngineAdapter } from './EngineAdapter';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { minimalPdf } from '../../../test/helpers/minimalPdf';
 import { worktreeService } from '../worktree/WorktreeService';
 import { planSwitchMeasurement } from './compactionHistory';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  installMethodSpy,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+  type SessionManagerTestSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -46,27 +54,14 @@ beforeEach(() => {
 });
 
 function makeSM(engineDefaults: Record<string, { modelId?: string }> = {}): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults, browserUse: { enabled: false }, computerUse: undefined, mcpManager: false, mcpServers: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
-    {} as never, {} as never, {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never, { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { engineDefaults }).sm;
 }
 
-type Internals = {
-  sessions: Map<string, { meta: SessionMeta; adapter?: unknown }>;
-  messageStore: { append: (s: string, m: UnifiedMessage) => void; get: (s: string) => UnifiedMessage[] };
-  seedInflight: Map<string, unknown>;
-  replaySeedBudgetFor: (id: string) => Promise<number>;
-  onEngineEvent: (id: string, e: unknown) => void;
-};
-
-function inject(sm: SessionManager, meta: SessionMeta, msgs: UnifiedMessage[]): Internals {
-  const it = sm as unknown as Internals;
-  it.sessions.set(meta.id, { meta });
-  for (const m of msgs) it.messageStore.append(meta.id, m);
-  return it;
+function inject(sm: SessionManager, meta: SessionMeta, msgs: UnifiedMessage[]): SessionManagerTestSeam {
+  const seam = sessionManagerSeam(sm);
+  seam.sessions.set(meta.id, createTestLiveSession(meta));
+  for (const m of msgs) seam.messageStore.append(meta.id, m);
+  return seam;
 }
 
 /** 20 轮 × 5k 助手正文 ≈ 100k 字符：超过 40k 地板、低于 200k 窗口。 */
@@ -79,23 +74,25 @@ function bigHistory(): UnifiedMessage[] {
   return out;
 }
 
-function attachFakeAdapter(it: Internals, id: string, texts: string[]): void {
-  it.sessions.get(id)!.adapter = {
+function attachFakeAdapter(it: SessionManagerTestSeam, id: string, texts: string[]): void {
+  it.sessions.get(id)!.adapter = makeFakeEngineAdapter({
     prompt: async (t: string) => {
       texts.push(t);
     },
-    cancel: async () => undefined,
-    dispose: async () => undefined,
     snapshotInFlightUsage: () => null,
-  } as unknown as EngineAdapter;
+  });
 }
 
 const baseMeta = (id: string, partial: Partial<SessionMeta> = {}): SessionMeta =>
-  ({
-    id, engine: 'codex', title: 't', cwd: 'D:/x', chatMode: 'work', modelId: 'gpt-x',
-    permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false,
+  makeTestSessionMeta(id, 'codex', {
+    title: 't',
+    cwd: 'D:/x',
+    chatMode: 'work',
+    modelId: 'gpt-x',
+    createdAt: 1,
+    updatedAt: 1,
     ...partial,
-  }) as SessionMeta;
+  });
 
 describe('B1 预投递闸门不得砍「切引擎交接」种子', () => {
   it('★ fork（全量档）后首发 prompt：种子原样送达，不被 40k 地板砍', async () => {
@@ -125,11 +122,11 @@ describe('B1 预投递闸门不得砍「切引擎交接」种子', () => {
 
     // 模拟重启：新 SessionManager，只把持久化的 meta 灌进去（不带任何内存回执）
     const sm2 = makeSM({ kimi: { modelId: 'kimi-k2' } });
-    const it2 = sm2 as unknown as Internals;
+    const it2 = sessionManagerSeam(sm2);
     const revived: SessionMeta = { ...created };
-    it2.sessions.set(created.id, { meta: revived });
+    it2.sessions.set(created.id, createTestLiveSession(revived));
     for (const m of it.messageStore.get('s1')) it2.messageStore.append(created.id, m);
-    expect((sm2 as unknown as { handoverReceipts: Map<string, unknown> }).handoverReceipts.has(created.id)).toBe(false);
+    expect(it2.handoverReceipts.has(created.id)).toBe(false);
 
     const texts: string[] = [];
     attachFakeAdapter(it2, created.id, texts);
@@ -149,15 +146,13 @@ describe('B1 预投递闸门不得砍「切引擎交接」种子', () => {
       bigHistory(),
     );
     let seen: { seed?: number; branch?: number } = {};
-    it.sessions.get('s1')!.adapter = {
+    it.sessions.get('s1')!.adapter = makeFakeEngineAdapter({
       prompt: async () => {
         const meta = it.sessions.get('s1')!.meta;
         seen = { seed: meta.contextSeed?.length, branch: meta.branchSeedTokens };
       },
-      cancel: async () => undefined,
-      dispose: async () => undefined,
       snapshotInFlightUsage: () => null,
-    } as unknown as EngineAdapter;
+    });
 
     await sm.prompt('s1', '接着干');
 
@@ -179,37 +174,25 @@ describe('B1 预投递闸门不得砍「切引擎交接」种子', () => {
       bigHistory(),
     );
     let seen: { seed?: number; branch?: number } = {};
-    const forward = vi
-      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
-      .mockImplementation(() => undefined);
-    const cacheDelete = vi.spyOn(
-      (sm as unknown as { usageSeedCache: Map<string, unknown> }).usageSeedCache,
-      'delete',
-    );
+    const forward = installMethodSpy(sm, 'forward', () => vi.fn());
+    const cacheDelete = vi.spyOn(sessionManagerSeam(sm).usageSeedCache, 'delete');
     // 模拟注入失败后 seedUsageOnStart 已写过「收窄前」的种子派生快照；随后切到
     // 100k 窗口（C6 只改 size、不改 used）→ 快照 = {used: 120k, size: 100k}。
-    (sm as unknown as { lastUsageSnapshot: Map<string, { used: number; size: number }> }).lastUsageSnapshot.set('s1', {
-      used: 120_000,
-      size: 100_000,
-    });
-    it.sessions.get('s1')!.adapter = {
+    sessionManagerSeam(sm).lastUsageSnapshot.set('s1', { used: 120_000, size: 100_000 });
+    it.sessions.get('s1')!.adapter = makeFakeEngineAdapter({
       prompt: async () => {
         const meta = it.sessions.get('s1')!.meta;
         seen = { seed: meta.contextSeed?.length, branch: meta.branchSeedTokens };
       },
-      cancel: async () => undefined,
-      dispose: async () => undefined,
       snapshotInFlightUsage: () => null,
-    } as unknown as EngineAdapter;
+    });
 
     await sm.prompt('s1', '接着干');
 
     expect(seen.seed).toBeLessThanOrEqual(50_000);
     expect(seen.branch).toBe(seen.seed! + 20_000); // E 保留，只改 S
     // 种子派生快照必须同批改成收窄后的 used（否则行条继续按旧 120k 报假超窗）。
-    expect(
-      (sm as unknown as { lastUsageSnapshot: Map<string, { used: number; size: number }> }).lastUsageSnapshot.get('s1'),
-    ).toEqual({ used: seen.branch, size: 100_000 });
+    expect(sessionManagerSeam(sm).lastUsageSnapshot.get('s1')).toEqual({ used: seen.branch, size: 100_000 });
     expect(forward).toHaveBeenCalledWith('s1', {
       type: 'usage.update',
       used: seen.branch,
@@ -474,7 +457,7 @@ describe('contextLost 种子的文档升级（后台 + 发送前等待）', () =
     ]);
 
     // 同步事件先落「只有路径」的种子（旧口径），并把升级登记进 seedInflight。
-    it.onEngineEvent('s1', { type: 'session.contextLost', reason: 'test' });
+    it.onEngineEvent('s1', { type: 'session.contextLost', reason: 'test', transcript: '' });
     expect(it.seedInflight.has('s1')).toBe(true);
 
     const texts: string[] = [];

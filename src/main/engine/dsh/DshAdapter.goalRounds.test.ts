@@ -20,12 +20,13 @@ import { describe, expect, it } from 'vitest';
 import type { DshNormalizedEvent } from './protocol';
 import type { EngineEvent, GoalInfo, PermissionMode } from '@shared/types';
 import { DshAdapter } from './DshAdapter';
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 function makeAdapter(): { adapter: DshAdapter; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   return { adapter, events };
@@ -33,7 +34,7 @@ function makeAdapter(): { adapter: DshAdapter; events: EngineEvent[] } {
 
 /** 直灌一条归一化事件（绕开 wire 层，测适配器自身的状态机）。 */
 function feed(adapter: DshAdapter, evt: DshNormalizedEvent): void {
-  (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent.call(adapter, evt);
+  dshAdapterSeam(adapter).onEvent(evt);
 }
 
 /** 收集 goal.update 序列（其余事件不关心）。 */
@@ -274,8 +275,8 @@ describe('DshAdapter goal 自发回合的 backgroundKind', () => {
       kind: 'goalChange', sessionId: 'ses1', operation: 'create',
       goal: { objective: OBJECTIVE, status: 'active', tokensUsed: 0, timeUsedSeconds: 0, roundsStarted: 0, maxGoalRounds: 256 },
     });
-    feed(adapter, { kind: 'turnStart', sessionId: 'ses1', turn: 1 } as never);
-    feed(adapter, { kind: 'turnEnd', sessionId: 'ses1', turn: 1, reason: 'completed' } as never);
+    feed(adapter, { kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    feed(adapter, { kind: 'turnEnd', sessionId: 'ses1', turn: 1, reason: 'completed' });
     const ended = events.filter((e) => e.type === 'turn.ended').at(-1) as
       | { stopReason?: string; backgroundKind?: string; showStats?: boolean }
       | undefined;

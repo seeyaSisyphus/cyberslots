@@ -8,6 +8,11 @@ vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 
 import { SessionManager } from './SessionManager';
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import {
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -17,10 +22,9 @@ afterEach(() => {
 function setup(engineDefaults: Record<string, { modelId?: string; systemPrompt?: string }> = {}) {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-race-context-'));
   dirs.push(state.dir);
-  const settings = { cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults, browserUse: { enabled: false }, mcpManager: false, mcpServers: [] };
-  const sm = new SessionManager({ get: () => settings } as never, {} as never, {} as never, {} as never, {} as never, {} as never, { entries: () => [], record: () => undefined } as never);
+  const { sm } = createTestSessionManager(state.dir, { engineDefaults, mcpManager: false });
   const calls: string[] = [];
-  (sm as unknown as { startRuntime: (live: { meta: { id: string } }) => Promise<void> }).startRuntime = vi.fn(async (live) => {
+  sessionManagerSeam(sm).setStartRuntime(async (live) => {
     calls.push(live.meta.id);
     expect(sm.getMessages(live.meta.id)).toHaveLength(2);
   });
@@ -59,8 +63,8 @@ describe('SessionManager.create · 赛马历史预置', () => {
     const { sm } = setup();
     const meta = await createWithHandover(sm, 'text', { engine: 'kimi', cwd: '', modelId: 'm', raceId: 'r' });
     expect(sm.metaOf(meta.id)?.raceHandoverReceipt?.pending).toBe(true);
-    const live = (sm as unknown as { sessions: Map<string, { adapter?: { prompt: () => Promise<void> }; meta: { status: string } }> }).sessions.get(meta.id)!;
-    live.adapter = { prompt: vi.fn(async () => undefined) };
+    const live = sessionManagerSeam(sm).sessions.get(meta.id)!;
+    live.adapter = makeFakeEngineAdapter({ prompt: vi.fn(async () => undefined) });
     live.meta.status = 'idle';
     await sm.prompt(meta.id, 'task');
     expect(sm.metaOf(meta.id)?.raceHandoverReceipt?.pending).toBeUndefined();
@@ -90,7 +94,7 @@ describe('SessionManager.create · 赛马历史预置', () => {
     const { sm } = setup({ kimi: { modelId: 'm', systemPrompt: 'SYSTEM_FIRST' } });
     const meta = await createWithHandover(sm, 'text', { engine: 'kimi', cwd: '', modelId: 'm', raceId: 'r' });
     const before = meta.contextSeed;
-    const result = await (sm as unknown as { seedHistoryFor: (id: string) => Promise<{ wrote: boolean }> }).seedHistoryFor(meta.id);
+    const result = await sessionManagerSeam(sm).seedHistoryFor(meta.id);
     expect(result.wrote).toBe(false);
     expect(sm.metaOf(meta.id)?.contextSeed).toBe(before);
   });
@@ -98,10 +102,10 @@ describe('SessionManager.create · 赛马历史预置', () => {
   it('无交接标记的赛马种子也会重建而不是叠加', async () => {
     const { sm } = setup();
     const meta = await createWithHandover(sm, 'text', { engine: 'kimi', cwd: '', modelId: 'm', raceId: 'r' });
-    const live = (sm as unknown as { sessions: Map<string, { meta: { contextSeed?: string; contextSeedIsHandover?: boolean } }> }).sessions.get(meta.id)!;
+    const live = sessionManagerSeam(sm).sessions.get(meta.id)!;
     live.meta.contextSeed = 'UNMARKED_HISTORY';
     live.meta.contextSeedIsHandover = undefined;
-    const invoke = (): Promise<{ wrote: boolean }> => (sm as unknown as { seedHistoryFor: (id: string) => Promise<{ wrote: boolean }> }).seedHistoryFor(meta.id);
+    const invoke = (): Promise<{ wrote: boolean }> => sessionManagerSeam(sm).seedHistoryFor(meta.id);
     await invoke();
     const once = live.meta.contextSeed;
     expect(once).not.toContain('UNMARKED_HISTORY');

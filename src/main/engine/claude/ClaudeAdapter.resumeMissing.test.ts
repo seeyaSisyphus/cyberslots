@@ -14,33 +14,17 @@
  * 驱动方式：直接调私有 exit 处理路径（不 spawn 真进程），与既有子代理套件同法。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import type { EngineEvent, SessionMeta } from '@shared/types';
-import { ClaudeAdapter } from './ClaudeAdapter';
+import type { EngineEvent } from '@shared/types';
+import { createFakeClaudeSession, type FakeClaudeSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { classifyTurnError } from '../turnRetry';
 
-type ExitInternals = {
-  stderrTail: string[];
-  child: unknown;
-  promptActive: boolean;
-  disposed: boolean;
-  spawnProcess(): void;
-  handleProcessExit(code: number | null, signal: string | null): void;
-  opts: Record<string, unknown>;
-};
+const sessions: FakeClaudeSession[] = [];
 
-/** 造一个 adapter 并把「已 spawn 的 child」换成哑对象，避免真起进程。 */
-function makeAdapter(opts: Record<string, unknown>): { events: EngineEvent[]; as: ExitInternals } {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', ...opts } as never, (e) => events.push(e));
-  const as = adapter as unknown as ExitInternals;
-  as.spawnProcess = () => {
-    /* 不真起进程：下面的 exit 路径只依赖 stderrTail / child 判等 */
-  };
-  as.child = {}; // 与 exit 回调里的 `this.child !== child` 判等一致
-  return { events, as };
-}
+afterEach(async () => {
+  for (const s of sessions.splice(0)) await s.dispose();
+});
 
 describe('claude resume 目标缺失：分类与降级', () => {
   it('★ 分类：该错误判不可重试（code 与 transient 两条都堵）', () => {
@@ -49,51 +33,61 @@ describe('claude resume 目标缺失：分类与降级', () => {
     const d = classifyTurnError('engine', 'No conversation found with session ID: x', {
       code: 'conversation not found',
       transient: false,
-    } as never);
+    });
     expect(d.retryable).toBe(false);
     // 对照：旧的 code 形态确实会被判可重试（这就是「必死重试链」的成因）。
-    const old = classifyTurnError('engine', 'claude 进程意外退出 (code=1)', { code: 'process exited unexpectedly' } as never);
+    const old = classifyTurnError('engine', 'claude 进程意外退出 (code=1)', { code: 'process exited unexpectedly' });
     expect(old.retryable).toBe(true);
   });
 
-  it('★ 非空会话也降级（旧门槛 quietResumeFallback 不再拦），并发 resumeDowngraded 旗标', () => {
-    const { events, as } = makeAdapter({ resumeSessionId: 'stale-id', quietResumeFallback: false });
-    as.promptActive = false;
-    as.stderrTail.push('No conversation found with session ID: stale-id');
-    let respawned = 0;
-    as.spawnProcess = () => {
-      respawned += 1;
-    };
-    as.handleProcessExit(1, null);
-    expect(respawned).toBe(1); // 换了新 id 重开
-    const metaPatch = events.find((e) => e.type === 'session.meta') as
-      | { patch: Partial<SessionMeta> & { resumeDowngraded?: boolean } }
-      | undefined;
+  it('★ 非空会话也降级（旧门槛 quietResumeFallback 不再拦），并发 resumeDowngraded 旗标', async () => {
+    const session = createFakeClaudeSession({ resumeSessionId: 'stale-id', quietResumeFallback: false });
+    sessions.push(session);
+    await session.start();
+    const proc = session.process()!;
+    proc.pushStderr('No conversation found with session ID: stale-id\n');
+    await Promise.resolve();
+    proc.emitExit(1, null);
+    expect(session.spawnCalls).toHaveLength(2); // 换了新 id 重开
+    expect(session.spawnCalls[1]?.args).toContain('--session-id');
+    expect(session.spawnCalls[1]?.args).not.toContain('stale-id');
+    const metaPatch = session.events.find(
+      (e): e is Extract<EngineEvent, { type: 'session.meta' }> => e.type === 'session.meta',
+    );
     expect(metaPatch?.patch.engineSessionId).toBeTruthy();
     expect(metaPatch?.patch.resumeDowngraded).toBe(true); // 主进程据此补种
     // 用户可见的错误条：说明发生了什么，而不是干巴巴的「进程意外退出」
-    const err = events.find((e) => e.type === 'error') as { code?: string; transient?: boolean } | undefined;
+    const err = session.events.find((e): e is Extract<EngineEvent, { type: 'error' }> => e.type === 'error');
     expect(err?.code).toBe('conversation not found');
     expect(err?.transient).toBe(false);
   });
 
-  it('空会话降级保持静默（无历史可丢，不打扰用户）', () => {
-    const { events, as } = makeAdapter({ resumeSessionId: 'stale-id', quietResumeFallback: true });
-    as.stderrTail.push('No conversation found with session ID: stale-id');
-    as.spawnProcess = () => undefined;
-    as.handleProcessExit(1, null);
-    expect(events.find((e) => e.type === 'error')).toBeUndefined();
-    const patch = (events.find((e) => e.type === 'session.meta') as { patch: Record<string, unknown> } | undefined)?.patch;
-    expect(patch?.resumeDowngraded).toBeUndefined(); // 空会话不置旗标（不必补种）
+  it('空会话降级保持静默（无历史可丢，不打扰用户）', async () => {
+    const session = createFakeClaudeSession({ resumeSessionId: 'stale-id', quietResumeFallback: true });
+    sessions.push(session);
+    await session.start();
+    const proc = session.process()!;
+    proc.pushStderr('No conversation found with session ID: stale-id\n');
+    await Promise.resolve();
+    proc.emitExit(1, null);
+    expect(session.events.find((e) => e.type === 'error')).toBeUndefined();
+    const metaPatch = session.events.find(
+      (e): e is Extract<EngineEvent, { type: 'session.meta' }> => e.type === 'session.meta',
+    );
+    expect(metaPatch?.patch.resumeDowngraded).toBeUndefined(); // 空会话不置旗标（不必补种）
   });
 
-  it('对照：非该错误的普通退出仍走原路径（不误判成降级）', () => {
-    const { events, as } = makeAdapter({ resumeSessionId: 'some-id', quietResumeFallback: false });
-    as.promptActive = true;
-    as.stderrTail.push('some unrelated crash');
-    as.spawnProcess = () => undefined;
-    as.handleProcessExit(1, null);
-    const err = events.find((e) => e.type === 'error') as { code?: string } | undefined;
+  it('对照：非该错误的普通退出仍走原路径（不误判成降级）', async () => {
+    const session = createFakeClaudeSession({ resumeSessionId: 'some-id', quietResumeFallback: false });
+    sessions.push(session);
+    const turn = session.adapter.prompt('hi');
+    await new Promise<void>((r) => setImmediate(r));
+    const proc = session.process()!;
+    proc.pushStderr('some unrelated crash\n');
+    await Promise.resolve();
+    proc.emitExit(1, null);
+    await turn;
+    const err = session.events.find((e): e is Extract<EngineEvent, { type: 'error' }> => e.type === 'error');
     expect(err?.code).toBe('process exited unexpectedly');
   });
 });

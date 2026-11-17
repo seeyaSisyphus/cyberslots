@@ -17,8 +17,7 @@ import type { EngineEvent } from '@shared/types';
 import { dshSessionDir } from '../codec/dshCodec';
 import { zstdCompressFrame } from '../codec/zstdFrames';
 import { DshAdapter } from './DshAdapter';
-import type { DshServerHost } from './DshServerHost';
-
+import { FakeDshHost } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 type JsonObject = Record<string, unknown>;
 
 const CWD = '/tmp/dsh-adapter-repair-work';
@@ -116,20 +115,6 @@ function stubFetch(projections: (call: number, req: WireRequest) => Response): {
 
 function makeAdapter(home: string): { adapter: DshAdapter; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
-  const host = {
-    ensure: async () => undefined,
-    get gen() {
-      return 1;
-    },
-    stop: () => undefined,
-    conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-    onExit: () => () => undefined,
-    onCatalogSignal: () => () => undefined,
-    onCommandsChanged: () => () => undefined,
-    onPluginsChanged: () => () => undefined,
-    subscribeSession: () => () => undefined,
-    subscribeSubagent: () => () => undefined,
-  } as unknown as DshServerHost;
   const adapter = new DshAdapter(
     {
       sessionId: 'app-ses1',
@@ -138,7 +123,7 @@ function makeAdapter(home: string): { adapter: DshAdapter; events: EngineEvent[]
       permissionMode: 'default',
       dshHome: home,
     },
-    host,
+    new FakeDshHost(),
     (event) => events.push(event),
   );
   return { adapter, events };

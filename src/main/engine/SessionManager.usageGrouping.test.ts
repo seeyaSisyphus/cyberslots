@@ -13,10 +13,17 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, SessionMeta } from '@shared/types';
+import type { SessionMeta } from '@shared/types';
 import type { UsageRow } from '../usage/usageLedger';
 import { setUserPricing } from '../usage/pricing';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -41,48 +48,27 @@ afterEach(() => {
 });
 
 function makeSM(enabled: () => boolean): SessionManager {
-  return new SessionManager(
-    {
-      get: () => ({ cnyRate: 7.2, workspaces: [], usageGrouping: { enabled: enabled() } }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, () => ({ usageGrouping: { enabled: enabled() } })).sm;
 }
 
 const meta = (id: string): SessionMeta =>
-  ({
-    id,
-    engine: 'dsh',
-    title: id,
-    cwd: '',
+  makeTestSessionMeta(id, 'dsh', {
     chatMode: 'chat',
     modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
     createdAt: 1,
     updatedAt: 1,
-    pinned: false,
-  }) as SessionMeta;
+  });
 
 /** 注入一个会话 + 把读路径换成固定行集（其余 SessionManager 实现保持真实）。 */
 function harness(rows: UsageRow[]): { sm: SessionManager; setEnabled: (v: boolean) => void } {
   let enabled = false;
   const sm = makeSM(() => enabled);
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set('s1', {
-    meta: meta('s1'),
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
-  (sm as unknown as { usageRows: () => UsageRow[] }).usageRows = () => rows;
-  (sm as unknown as { getMessages: () => never[] }).getMessages = () => [];
+  sessionManagerSeam(sm).sessions.set(
+    's1',
+    createTestLiveSession(meta('s1'), { adapterLastUsedAt: Date.now() }),
+  );
+  Reflect.set(sm, 'usageRows', () => rows);
+  Reflect.set(sm, 'getMessages', () => []);
   return { sm, setEnabled: (v) => { enabled = v; } };
 }
 
@@ -209,22 +195,17 @@ describe('SessionManager 用量自动合并', () => {
       cached: 10 + turnId,
     }));
     const official = row({ turnId: 5, ts: t0 + 5, model: 'deepseek-official/deepseek-flash', display: undefined, input: 50, output: 5, cached: 15 });
-    const internals = sm as unknown as {
-      usageRollbackLedger: { append(s: string, e: 'dsh', rows: UsageRow[]): Promise<void>; flush(): Promise<void> };
-      usageLedger: { append(s: string, e: 'dsh', rows: UsageRow[]): Promise<void>; flush(): Promise<void> };
-      usageCheckpointLedger: { append(s: string, e: 'dsh', rows: UsageRow[]): Promise<void>; flush(): Promise<void> };
-      directUsage: { entries: () => Array<{ sessionId: string; engine: 'titlegen'; rows: UsageRow[] }> };
-    };
+    const seam = sessionManagerSeam(sm);
     await Promise.all([
-      internals.usageRollbackLedger.append('s1', 'dsh', [wbRows[0]!]),
-      internals.usageLedger.append('gone', 'dsh', [wbRows[1]!]),
-      internals.usageCheckpointLedger.append('s1', 'dsh', [wbRows[3]!, official]),
+      seam.usageRollbackLedger.append('s1', 'dsh', [wbRows[0]!]),
+      seam.usageLedger.append('gone', 'dsh', [wbRows[1]!]),
+      seam.usageCheckpointLedger.append('s1', 'dsh', [wbRows[3]!, official]),
     ]);
-    internals.directUsage.entries = () => [{ sessionId: '__titlegen__', engine: 'titlegen', rows: [wbRows[2]!] }];
+    seam.directUsage.entries = () => [{ sessionId: '__titlegen__', engine: 'titlegen', rows: [wbRows[2]!] }];
     await Promise.all([
-      internals.usageRollbackLedger.flush(),
-      internals.usageLedger.flush(),
-      internals.usageCheckpointLedger.flush(),
+      seam.usageRollbackLedger.flush(),
+      seam.usageLedger.flush(),
+      seam.usageCheckpointLedger.flush(),
     ]);
     setEnabled(true);
     const stats = statsOf(sm);
@@ -266,39 +247,30 @@ describe('SessionManager 用量自动合并', () => {
 
   it('claude 别名在途与完成回合保持同桶同名，且总量不变', async () => {
     const { sm, setEnabled } = harness([]);
-    const internals = sm as unknown as {
-      sessions: Map<string, {
-        meta: SessionMeta;
-        adapter: { snapshotInFlightUsage: () => { inputTokens: number; outputTokens: number; cachedInputTokens: number; apiCalls: number } } | null;
-      }>;
-      trackUsageCheckpoint: (sessionId: string, event: EngineEvent) => void;
-      sweepUsageCheckpoints: () => void;
-      usageRows: () => UsageRow[];
-      usageCheckpointLedger: { flush(): Promise<void> };
-    };
-    const live = internals.sessions.get('s1')!;
+    const seam = sessionManagerSeam(sm);
+    const live = seam.sessions.get('s1')!;
     live.meta = { ...live.meta, engine: 'claude', modelId: 'sonnet' };
-    live.adapter = {
+    live.adapter = makeFakeEngineAdapter({
       snapshotInFlightUsage: () => ({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 20, apiCalls: 1 }),
-    };
-    internals.trackUsageCheckpoint('s1', { type: 'turn.started', turnId: 1 });
-    internals.sweepUsageCheckpoints();
-    await internals.usageCheckpointLedger.flush();
+    });
+    seam.trackUsageCheckpoint('s1', { type: 'turn.started', turnId: 1 });
+    seam.sweepUsageCheckpoints();
+    await seam.usageCheckpointLedger.flush();
     setEnabled(true);
     const before = statsOf(sm);
     expect(before.byModel).toHaveLength(1);
     expect(before.byModel[0]).toMatchObject({ model: 'wb/g:deepseek-flash', requests: 1, inputTokens: 100 });
 
-    internals.usageRows = () => [row({
+    Reflect.set(sm, 'usageRows', () => [row({
       turnId: 1,
       model: 'deepseek-flash',
       display: 'wb/g:deepseek-flash[1M]',
       input: 100,
       output: 10,
       cached: 20,
-    })];
-    internals.trackUsageCheckpoint('s1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
-    await internals.usageCheckpointLedger.flush();
+    })]);
+    seam.trackUsageCheckpoint('s1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await seam.usageCheckpointLedger.flush();
     const after = statsOf(sm);
     const { questions: beforeQuestions, ...beforeUsage } = before.totals;
     const { questions: afterQuestions, ...afterUsage } = after.totals;
@@ -421,8 +393,8 @@ describe('SessionManager 用量自动合并', () => {
       rateMs: 0,
       rateOutput: 0,
     };
-    (sm as unknown as { ownUsageCost: (id: string) => unknown }).ownUsageCost = (id: string) => (id === 's1' ? host : role);
-    (sm as unknown as { raceRoleSessionsOf: () => string[] }).raceRoleSessionsOf = () => ['role-1'];
+    Reflect.set(sm, 'ownUsageCost', (id: string) => (id === 's1' ? host : role));
+    Reflect.set(sm, 'raceRoleSessionsOf', () => ['role-1']);
     const out = sm.sessionUsageCost('s1');
     const merged = out.byModel.find((m) => m.model === 'shared-model');
     expect(merged?.unpriced).toBeUndefined();
@@ -452,8 +424,8 @@ describe('SessionManager 用量自动合并', () => {
       rateMs: 0,
       rateOutput: 0,
     };
-    (sm as unknown as { ownUsageCost: (id: string) => unknown }).ownUsageCost = (id: string) => (id === 's1' ? host : role);
-    (sm as unknown as { raceRoleSessionsOf: () => string[] }).raceRoleSessionsOf = () => ['role-1'];
+    Reflect.set(sm, 'ownUsageCost', (id: string) => (id === 's1' ? host : role));
+    Reflect.set(sm, 'raceRoleSessionsOf', () => ['role-1']);
     const out = sm.sessionUsageCost('s1');
     const merged = out.byModel.find((m) => m.model === 'shared-model');
     expect(merged?.unpriced).toBeUndefined();

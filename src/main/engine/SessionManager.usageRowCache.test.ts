@@ -20,8 +20,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineId, SessionMeta } from '@shared/types';
-import { SessionManager } from './SessionManager';
+import type { EngineId } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -41,39 +48,12 @@ const HOUR = 3_600_000;
 
 /** 构造被测对象：7 个构造依赖在本功能路径上零调用，空桩即可。 */
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { workspaces: [] }).sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId, modelId = 'deepseek-chat'): void {
-  const meta = {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId,
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta,
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  const meta = makeTestSessionMeta(id, engine, { modelId });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 /** 写会话消息文件（模拟引擎回合落盘）：usageRows 只认 turn_end 行。 */
@@ -95,18 +75,21 @@ function writeMessages(
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(messages), 'utf8');
 }
 
-const persistCache = (sm: SessionManager): Promise<void> =>
-  (sm as unknown as { persistUsageRowCacheNow(): Promise<void> }).persistUsageRowCacheNow();
+const persistCache = (sm: SessionManager): Promise<void> => sessionManagerSeam(sm).persistUsageRowCacheNow();
 
-function readCache(): {
+interface UsageCacheFile {
   version: number;
-  entries: Record<string, { mtimeMs: number; gen?: string; stamp?: string; diskStamp?: string; resident?: boolean; rows: unknown[] }>;
-} {
-  return JSON.parse(readFileSync(join(state.dir, 'usage-row-cache.json'), 'utf8')) as ReturnType<typeof readCache>;
+  entries: Record<
+    string,
+    { mtimeMs: number; gen?: string; stamp?: string; diskStamp?: string; resident?: boolean; rows: unknown[] }
+  >;
 }
 
-const isResident = (sm: SessionManager, id: string): boolean =>
-  (sm as unknown as { messageStore: { isResident(s: string): boolean } }).messageStore.isResident(id);
+function readCache(): UsageCacheFile {
+  return JSON.parse(readFileSync(join(state.dir, 'usage-row-cache.json'), 'utf8')) as UsageCacheFile;
+}
+
+const isResident = (sm: SessionManager, id: string): boolean => sessionManagerSeam(sm).messageStore.isResident(id);
 
 const dayStart = (ts: number): number => {
   const d = new Date(ts);

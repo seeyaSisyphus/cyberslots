@@ -21,7 +21,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineId, SessionMeta } from '@shared/types';
+import type { SessionMeta } from '@shared/types';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -38,56 +44,19 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [],
-    engineDefaults: {},
-    browserUse: { enabled: false },
-    mcpManager: false,
-    mcpServers: [],
-    notifications: {},
-  };
-  return new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { engineDefaults: {}, mcpManager: false }).sm;
 }
 
 function metaOf(id: string, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine: 'codex' as EngineId,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
+  return makeTestSessionMeta(id, 'codex', {
     modelId: 'm',
-    permissionMode: 'default',
-    planMode: false,
     status: 'closed',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
-}
-
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
+  });
 }
 
 function inject(sm: SessionManager, meta: SessionMeta): void {
-  const live: Live = { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
+  sessionManagerSeam(sm).sessions.set(meta.id, createTestLiveSession(meta));
 }
 
 /** 造一个 scratch 会话：cwd = userData/scratch/<id>，目录已建。 */
@@ -251,7 +220,7 @@ describe('setArchived — 主进程兜底守卫', () => {
     inject(sm, metaOf('ok1', { status: 'idle' }));
 
     expect(() => sm.setArchived('ok1', true)).not.toThrow();
-    expect((sm as unknown as { sessions: Map<string, Live> }).sessions.get('ok1')!.meta.archived).toBe(true);
+    expect(sessionManagerSeam(sm).sessions.get('ok1')!.meta.archived).toBe(true);
   });
 
   it('★ 还原归档不受任何守卫限制（awaiting 中的会话也能还原）', () => {
@@ -287,13 +256,11 @@ describe('setArchived — 主进程兜底守卫', () => {
  * 「先拒绝相对路径」这一 fail-closed 前置判据，并证明绝对路径不误伤。
  */
 describe('SessionManager — 变更面板路径闸口（相对路径 fail closed）', () => {
-  type ChangesPrivate = { changes: { diffMerged: (...args: unknown[]) => Promise<unknown> } };
-
   it('★ 相对路径不得按宿主 cwd 展开后放行；根内绝对路径照常放行', async () => {
     const cwd = process.cwd();
     const sm = makeSM();
     inject(sm, metaOf('rel1', { cwd }));
-    const changes = (sm as unknown as ChangesPrivate).changes;
+    const changes = sessionManagerSeam(sm).changes;
     const diff = vi.spyOn(changes, 'diffMerged').mockImplementation(async () => ({ path: 'x', before: null, after: null }));
 
     // 相对路径：即使按 cwd 展开恰好落在工作区根内，也必须拒绝（不触达 changeTracker）。

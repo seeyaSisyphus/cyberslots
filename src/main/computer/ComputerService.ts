@@ -22,8 +22,8 @@
  *    releaseOwnerForSession 回合结束回收 / stop 强制释放；
  * 4. 审批建模为 permission.request（origin:'computer'）复用 PermissionSheet
  *    通道，应答由 SessionManager 按 requestId 前缀 `computer:` 路由回本类；
- *    审批卡动作回放截图用 Electron desktopCapturer（主屏、toJPEG(75)、
- *    ≤1568px）现抓，不经侧车；
+ *    审批卡动作回放截图优先 Electron desktopCapturer（主屏、toJPEG(75)、
+ *    ≤1568px），无源时经运行中的侧车 capture_screen 兜底；
  * 5. 以 stdio MCP server（零依赖脚本物化到 userData）形式向引擎暴露能力，
  *    工具调用经 loopback HTTP（Bearer token）回本类执行；
  * 6. 审计：只记摘要（动作类型/坐标或元素 id/耗时/成功否）到 scope `computer`，
@@ -1206,7 +1206,7 @@ export class ComputerService {
     return this.broker.answer(requestId, optionId);
   }
 
-  /** 审批卡动作回放素材：审批时刻桌面截图（desktopCapturer，不经侧车）+ 外发知悉。 */
+  /** 审批卡动作回放素材：优先 desktopCapturer 抓取，无源时经侧车兜底 + 外发知悉。 */
   private async buildPreview(
     def: ComputerToolDef,
     args: Record<string, unknown>,
@@ -1237,8 +1237,8 @@ export class ComputerService {
     return preview;
   }
 
-  /** 主屏缩略图唯一出口（desktopCapturer、等比缩到 ≤maxDim，不经侧车）：
-   *  截图工具、写后自动验证与桌面推流共用同一条取帧路径。 */
+  /** 主屏缩略图唯一出口：优先 desktopCapturer 等比缩到 ≤maxDim，空源或异常时
+   *  经运行中的侧车 capture_screen（Windows GDI CopyFromScreen / X11 import）兜底。 */
   private async capturePrimaryThumbnail(maxDim: number = BUDGET.screenshotMaxDim): Promise<NativeImage> {
     const primary = screen.getPrimaryDisplay();
     const { width, height } = primary.size;
@@ -1247,12 +1247,51 @@ export class ComputerService {
       width: Math.max(1, Math.round(width * scale)),
       height: Math.max(1, Math.round(height * scale)),
     };
-    // 锁屏/桌面切换瞬间 desktopCapturer 会返回空帧 —— 稍候立即重试一次，仍空才抛错。
+    let lastSourceCount = 0;
+    let lastEmptyCount = 0;
+    let capturerError: unknown;
+    // 锁屏/桌面切换瞬间 desktopCapturer 会返回空帧 —— 稍候立即重试一次，仍空再走侧车兜底。
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) await cdpSleep(EMPTY_FRAME_RETRY_DELAY_MS);
-      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize });
-      const source = sources.find((s) => s.display_id === String(primary.id)) ?? sources[0];
-      if (source && !source.thumbnail.isEmpty()) return source.thumbnail;
+      try {
+        const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize });
+        lastSourceCount = sources.length;
+        lastEmptyCount = sources.filter((s) => s.thumbnail.isEmpty()).length;
+        const source = sources.find((s) => s.display_id === String(primary.id)) ?? sources[0];
+        if (source && !source.thumbnail.isEmpty()) return source.thumbnail;
+      } catch (err) {
+        capturerError = err;
+      }
+    }
+    log.warn('computer', 'desktopCapturer returned no valid screen source', {
+      primaryId: primary.id,
+      displaySize: `${width}x${height}`,
+      sourceCount: lastSourceCount,
+      emptyCount: lastEmptyCount,
+      sidecarRunning: this.host.running,
+    }, capturerError);
+    if (this.host.running) {
+      const b = primary.bounds;
+      try {
+        const res = (await this.host.call(
+          'capture_screen',
+          { maxDim, ...(b ? { x: b.x, y: b.y, w: b.width, h: b.height } : {}) },
+          WINDOW_CAPTURE_TIMEOUT_MS,
+        )) as
+          | { image?: string; blank?: boolean }
+          | undefined;
+        if (res?.blank) {
+          log.warn('computer', 'sidecar capture_screen returned nearly-solid blank frame', { maxDim });
+        } else if (res?.image) {
+          const img = nativeImage.createFromBuffer(Buffer.from(res.image, 'base64'));
+          if (!img.isEmpty()) {
+            log.info('computer', 'screen capture recovered via sidecar capture_screen fallback', { maxDim });
+            return img;
+          }
+        }
+      } catch (fallbackErr) {
+        log.warn('computer', 'sidecar capture_screen fallback failed', { maxDim }, fallbackErr);
+      }
     }
     throw new Error('未获取到屏幕截图源');
   }

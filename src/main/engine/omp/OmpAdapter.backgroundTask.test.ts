@@ -16,26 +16,35 @@
  *   · `details.async` 的 bash/eval 作业建独立 rail 任务（bash→shell、不可取消），
  *     `type:'task'` 由子代理帧负责、不另建。
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { BackgroundTaskView } from '@shared/backgroundTask';
 import type { EngineEvent } from '@shared/types';
-import { OmpAdapter } from './OmpAdapter';
+import {
+  createFakeOmpSession,
+  type FakeOmpSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 type UpsertEvent = Extract<EngineEvent, { type: 'background.task.upsert' }>;
 type SettledEvent = Extract<EngineEvent, { type: 'background.task.settled' }>;
 
-/** 私有面访问（仅测试）：帧入口。 */
-type AdapterInternals = {
-  handleFrame(frame: Json): void;
-  subagents: Map<string, unknown>;
-};
+const sessions: FakeOmpSession[] = [];
 
-function makeAdapter(): { adapter: OmpAdapter; as: AdapterInternals; events: EngineEvent[] } {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+afterEach(async () => {
+  for (const s of sessions.splice(0)) await s.dispose();
+});
+
+async function makeAdapter() {
+  const session = createFakeOmpSession();
+  sessions.push(session);
+  await session.start();
+  return {
+    adapter: session.adapter,
+    session,
+    as: { handleFrame: (frame: Json) => session.emitFrame(frame) },
+    events: session.events,
+  };
 }
 
 const upserts = (events: EngineEvent[]): UpsertEvent[] =>
@@ -121,7 +130,7 @@ function bashToolResult(asyncOver: Json = {}): Json {
 
 describe('OmpAdapter 后台任务 rail — 子代理', () => {
   it('detached:true 的 lifecycle started 建 rail 任务（subagent/running/可取消/父调用归属）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
 
     const tasks = taskUpserts(events, 'subagent:call_bg:BgSub');
@@ -147,7 +156,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('detached:false 的前台子代理：开卡但不上报 rail、不打 background', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started', { detached: false, description: '前台子代理' }));
     as.handleFrame(progressFrame({}, { detached: false }));
 
@@ -161,7 +170,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('progress 合并上报：字段变化才 emit（同帧去重）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame(progressFrame());
 
@@ -198,7 +207,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('★ 卡面签名不变但 recentOutput/cost 变化：后台 rail 仍更新（去重不得掐断 rail 输入）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame(progressFrame());
     const before = taskUpserts(events, SUB_TASK_ID).length;
@@ -218,7 +227,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
 
   it('lifecycle 终态：completed → settled completed；aborted → canceled', async () => {
     {
-      const { adapter, as, events } = makeAdapter();
+      const { adapter, as, events } = await makeAdapter();
       as.handleFrame(lifecycle('started'));
       as.handleFrame(lifecycle('completed'));
       expect(settled(events)).toEqual([
@@ -227,7 +236,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
       await adapter.dispose();
     }
     {
-      const { adapter, as, events } = makeAdapter();
+      const { adapter, as, events } = await makeAdapter();
       as.handleFrame(lifecycle('started'));
       as.handleFrame(lifecycle('aborted'));
       expect(settled(events)).toEqual([
@@ -238,7 +247,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('progress 先带 status:aborted 也能收口（不依赖 lifecycle 终态帧）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame(progressFrame({ status: 'aborted' }));
     expect(settled(events)).toEqual([
@@ -252,7 +261,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
       ['failed', 'failed'],
       ['aborted', 'canceled'],
     ] as const) {
-      const { adapter, as, events } = makeAdapter();
+      const { adapter, as, events } = await makeAdapter();
       as.handleFrame(lifecycle('started'));
       as.handleFrame({
         type: 'subagent_event',
@@ -269,7 +278,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('agent_end 已收口后，progress.status 终态仍能落地（不被 view.terminated 吞掉）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame({
       type: 'subagent_event',
@@ -283,7 +292,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('★ 同名子代理第二次派发：rail taskId 带父调用身份，不被终态粘滞吞掉', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame(lifecycle('completed'));
     // 模型自选 name 可重复：第二次派发复用 `BgSub`，父调用不同。
@@ -297,7 +306,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('★ 同名派发复用：上一轮的迟到投递信封不得结算新任务', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame(lifecycle('completed'));
     // 第二轮同名派发（新父调用）→ 新视图、新 rail 任务仍在跑。
@@ -319,9 +328,9 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('★ 引擎意外退出：rail 全部标 lost、子代理卡同口径收口、后台计数 reset', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, session, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
-    (adapter as unknown as { handleExit(exit: { code: number }): void }).handleExit({ code: 1 });
+    session.emitExit({ code: 1, signal: null, error: new Error('omp exited with code 1') });
 
     expect(settled(events)).toEqual([
       expect.objectContaining({ taskId: SUB_TASK_ID, status: 'lost' }),
@@ -334,7 +343,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('async-result 投递信封 = 权威终态（cancelled → canceled + abort-reason）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame({
       type: 'message_end',
@@ -360,7 +369,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
   });
 
   it('session_settled：仍活跃的 detached 子代理标 lost（绝不伪造 completed）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame(lifecycle('started'));
     as.handleFrame(progressFrame());
     as.handleFrame({ type: 'session_settled' });
@@ -379,7 +388,7 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
 
 describe('OmpAdapter 后台任务 rail — 异步作业', () => {
   it('bash 的 details.async running 建 shell 任务（不可取消 + toolCallId 归属），终态收口', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_bash',
@@ -394,10 +403,10 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
       result: bashToolResult(),
     });
 
-    const tasks = taskUpserts(events, 'async:0:bg_1');
+    const tasks = taskUpserts(events, 'async:1:bg_1');
     expect(tasks).toHaveLength(1);
     expect(tasks[0]!.task).toMatchObject({
-      id: 'async:0:bg_1',
+      id: 'async:1:bg_1',
       engine: 'omp',
       kind: 'shell',
       status: 'running',
@@ -415,7 +424,7 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
       toolName: 'bash',
       partialResult: bashToolResult(),
     });
-    expect(taskUpserts(events, 'async:0:bg_1')).toHaveLength(1);
+    expect(taskUpserts(events, 'async:1:bg_1')).toHaveLength(1);
 
     as.handleFrame({
       type: 'tool_execution_update',
@@ -424,13 +433,13 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
       partialResult: bashToolResult({ state: 'completed' }),
     });
     expect(settled(events)).toEqual([
-      expect.objectContaining({ taskId: 'async:0:bg_1', status: 'completed' }),
+      expect.objectContaining({ taskId: 'async:1:bg_1', status: 'completed' }),
     ]);
     await adapter.dispose();
   });
 
   it('★ agent_end{isTerminal} 不得清掉仍在 rail 上存活的异步作业（计数与 rail 同源）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_bash',
@@ -451,7 +460,7 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
     as.handleFrame({ type: 'agent_end', isTerminal: true });
     expect(statusEvents(events).at(-1)).toMatchObject({ alive: 1 });
     expect(settled(events)).toHaveLength(0);
-    expect(taskUpserts(events, 'async:0:bg_1')).toHaveLength(1);
+    expect(taskUpserts(events, 'async:1:bg_1')).toHaveLength(1);
 
     // 作业真终态才出账 + rail 收口。
     as.handleFrame({
@@ -462,25 +471,25 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
     });
     expect(statusEvents(events).at(-1)).toMatchObject({ alive: 0 });
     expect(settled(events)).toEqual([
-      expect.objectContaining({ taskId: 'async:0:bg_1', status: 'completed' }),
+      expect.objectContaining({ taskId: 'async:1:bg_1', status: 'completed' }),
     ]);
     await adapter.dispose();
   });
 
   it('async.type === task 不另建作业任务（子代理帧负责）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_end',
       toolCallId: 'call_task',
       toolName: 'task',
       result: { content: [], details: { async: { state: 'running', jobId: 'BgSub', type: 'task' } } },
     });
-    expect(taskUpserts(events, 'async:0:BgSub')).toHaveLength(0);
+    expect(taskUpserts(events, 'async:1:BgSub')).toHaveLength(0);
     await adapter.dispose();
   });
 
   it('★ wait/jobs 快照 details.jobs[] 是 bash 作业的带内终态通道（RPC JobSnapshot 用 id）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_end',
       toolCallId: 'call_bash',
@@ -497,13 +506,13 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
       },
     });
     expect(settled(events)).toEqual([
-      expect.objectContaining({ taskId: 'async:0:bg_1', status: 'completed' }),
+      expect.objectContaining({ taskId: 'async:1:bg_1', status: 'completed' }),
     ]);
     await adapter.dispose();
   });
 
   it('★ cancel 快照 details.cancelled[] 结算对应 rail 任务（canceled）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_end',
       toolCallId: 'call_bash',
@@ -517,13 +526,13 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
       result: { content: [], details: { cancelled: [{ id: 'bg_1', status: 'cancelled' }] } },
     });
     expect(settled(events)).toEqual([
-      expect.objectContaining({ taskId: 'async:0:bg_1', status: 'canceled' }),
+      expect.objectContaining({ taskId: 'async:1:bg_1', status: 'canceled' }),
     ]);
     await adapter.dispose();
   });
 
   it('★ async-result 的 details.jobs[] 无 status：不得伪造 completed（交给 session_settled 标 lost）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_end',
       toolCallId: 'call_bash',
@@ -544,13 +553,13 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
     expect(settled(events)).toEqual([]);
     as.handleFrame({ type: 'session_settled' });
     expect(settled(events)).toEqual([
-      expect.objectContaining({ taskId: 'async:0:bg_1', status: 'lost' }),
+      expect.objectContaining({ taskId: 'async:1:bg_1', status: 'lost' }),
     ]);
     await adapter.dispose();
   });
 
   it('session_settled：登记中的 bash 作业整批出清（bgKeys 不漏 job key）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_end',
       toolCallId: 'call_bash',
@@ -565,7 +574,7 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
   });
 
   it('session_settled：仍活跃的异步作业标 lost', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'tool_execution_end',
       toolCallId: 'call_bash',
@@ -574,7 +583,7 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
     });
     as.handleFrame({ type: 'session_settled' });
     expect(settled(events)).toEqual([
-      expect.objectContaining({ taskId: 'async:0:bg_1', status: 'lost' }),
+      expect.objectContaining({ taskId: 'async:1:bg_1', status: 'lost' }),
     ]);
     await adapter.dispose();
   });

@@ -26,7 +26,7 @@ let recordSpy: ReturnType<typeof vi.spyOn>;
 function makeAdapter(cwd: string): Internals {
   const adapter = new ClaudeAdapter({ cwd }, () => undefined);
   adapters.push(adapter);
-  return adapter as unknown as Internals;
+  return { handleLine: (line: string) => adapter.ingestStreamLine(line) };
 }
 
 const initLine = (cwd: string): string =>
@@ -43,7 +43,6 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const adapter of adapters.splice(0)) {
-    (adapter as unknown as { child: unknown }).child = undefined;
     await adapter.dispose().catch(() => undefined);
   }
   vi.restoreAllMocks();

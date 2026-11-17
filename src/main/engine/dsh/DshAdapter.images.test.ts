@@ -29,6 +29,7 @@ import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { compatAudit } from '../compatAudit';
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, DSH_CARD_IMAGE_MAX_BYTES, DSH_MAX_IMAGE_BYTES, dshAttachmentObjectPath } from '../codec/dshCodec';
 import type { ToolUpsertEvent } from '../toolCard';
@@ -146,15 +147,16 @@ function makeAdapter(homeOverride?: string): Harness {
       permissionMode: 'default' as PermissionMode,
       ...(homeOverride === undefined ? {} : { dshHome: homeOverride }),
     },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
   };
 }

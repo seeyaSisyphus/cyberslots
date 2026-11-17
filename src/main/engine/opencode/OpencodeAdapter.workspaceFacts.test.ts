@@ -20,17 +20,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import type { EngineEvent } from '@shared/types';
 import { buildSkillExpansionText } from '../../slash/slashService';
 import { OpencodeAdapter } from './OpencodeAdapter';
+import {
+  createFakeOpencodeSession,
+  type FakeOpencodeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 type OutboundCall = { path: string; method: string; body: Json };
-
-/** 私有面访问（仅测试）：会话 id / 代次 / 服务端命令清单 / 回合收尾。 */
-type AdapterInternals = {
-  sessionID: string;
-  boundGen: number;
-  serverCommands: Map<string, string>;
-  finishTurn: (stopReason: string) => void;
-};
 
 const S = 'ses_1';
 const PROMPT_PATH = `/api/session/${S}/prompt`;
@@ -42,16 +38,6 @@ const PROBE_SKILL_BODY_MARKER = 'PROBE_SKILL_BODY_MARKER';
 const PROBE_SKILL_BODY = `${PROBE_SKILL_BODY_MARKER}\n步骤一：先自证路径。`;
 /** 事实块 header —— 适配器不是事实通道（事实只由 SessionManager 在 prompt 前前置）。 */
 const FACTS_HEADER = '【会话工作区事实】';
-
-const hostStub = {
-  url: 'http://127.0.0.1:9',
-  headers: () => ({}),
-  gen: 1,
-  ensure: () => Promise.resolve(''),
-  getCatalog: () => Promise.resolve({ models: [], defaults: {} }),
-} as never;
-/** hub stub：订阅返回退订句柄（不真连 SSE）。 */
-const hubStub = { subscribe: () => () => undefined, subscribeDirectory: () => () => undefined } as never;
 
 let FX = '';
 let SKILL_PATH = '';
@@ -71,26 +57,40 @@ afterAll(() => {
   if (FX) rmSync(FX, { recursive: true, force: true });
 });
 
-/** 构造适配器 + 捕获出站请求（v2 的 `api()` 走 text 再判 HTML，故必须给 `text()`）。 */
-function makeAdapter(): { adapter: OpencodeAdapter; as: AdapterInternals; calls: OutboundCall[] } {
+/** 构造并启动适配器 + 捕获出站请求（v2 的 `api()` 走 text 再判 HTML）。 */
+async function makeAdapter(opts?: { serverCommands?: Array<{ name: string; description?: string; source?: string }> }): Promise<{
+  adapter: OpencodeAdapter;
+  session: FakeOpencodeSession;
+  calls: OutboundCall[];
+  events: EngineEvent[];
+}> {
   const calls: OutboundCall[] = [];
-  vi.stubGlobal('fetch', (url: string, init?: { method?: string; body?: string }) => {
-    const path = String(url).replace('http://127.0.0.1:9', '');
-    const body: Json = init?.body ? (JSON.parse(init.body) as Json) : {};
-    calls.push({ path, method: init?.method ?? 'GET', body });
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      text: () => Promise.resolve(''),
-      json: () => Promise.resolve(undefined),
-    });
+  const session = createFakeOpencodeSession({
+    sessionID: S,
+    cwd: '.',
+    modelId: '',
+    respond: (path) => {
+      if (path === '/api/command' && opts?.serverCommands) {
+        return { body: JSON.stringify({ data: opts.serverCommands }) };
+      }
+      return undefined;
+    },
   });
-  const adapter = new OpencodeAdapter({ cwd: '.' }, hostStub, hubStub, () => undefined);
-  const as = adapter as unknown as AdapterInternals;
-  as.sessionID = S;
-  // 代次一致 → ensureLive 走廉价对账分支（不重订阅、不新建会话）。
-  as.boundGen = 1;
-  return { adapter, as, calls };
+  await session.start();
+  session.events.length = 0;
+  session.calls.length = 0;
+  return {
+    adapter: session.adapter,
+    session,
+    get calls(): OutboundCall[] {
+      return session.calls.map((c) => ({
+        path: c.path,
+        method: c.method,
+        body: c.body ? (JSON.parse(c.body) as Json) : {},
+      }));
+    },
+    events: session.events,
+  };
 }
 
 /** body 文本（`toEqual` 不参与收窄，故集中一处取用）。 */
@@ -98,22 +98,22 @@ const textOf = (call: OutboundCall): string => String((call.body as { text?: unk
 
 /**
  * 起一次投递，等它的出站请求出现后收尾回合。
- * `runTurn` 先挂 `turnDone` 再发 fetch —— 拿到 POST 即可安全 `finishTurn`（否则 done 永挂）。
+ * `runTurn` 先挂 `turnDone` 再发 fetch —— 拿到 POST 即可安全推 `session.execution.succeeded`。
  */
 async function dispatch(
-  as: AdapterInternals,
-  calls: OutboundCall[],
+  session: FakeOpencodeSession,
+  callsAccessor: () => OutboundCall[],
   path: string,
   run: () => Promise<void>,
 ): Promise<OutboundCall> {
   const p = run();
-  await vi.waitFor(() => expect(calls.some((c) => c.path === path), `等待 ${path}`).toBe(true), {
+  await vi.waitFor(() => expect(callsAccessor().some((c) => c.path === path), `等待 ${path}`).toBe(true), {
     timeout: 5000,
     interval: 10,
   });
-  const call = calls.find((c) => c.path === path);
+  const call = callsAccessor().find((c) => c.path === path);
   if (!call) throw new Error(`no outbound call for ${path}`);
-  as.finishTurn('end_turn');
+  session.pushSse('session.execution.succeeded', {}, S);
   await p;
   return call;
 }
@@ -122,8 +122,8 @@ describe('O1 服务端清单缺项 · 技能全文展开逐字等于共享 build
   afterEach(() => vi.unstubAllGlobals());
 
   it('★ command(name, args, path, isSkill) → prompt body 逐字等于 buildSkillExpansionText（含 dirname 子句）', async () => {
-    const a = makeAdapter();
-    const call = await dispatch(a.as, a.calls, PROMPT_PATH, () =>
+    const a = await makeAdapter();
+    const call = await dispatch(a.session, () => a.calls, PROMPT_PATH, () =>
       a.adapter.command('probe-skill', 'hi', undefined, SKILL_PATH, true),
     );
     const expected = buildSkillExpansionText(SKILL_PATH, PROBE_SKILL_BODY, 'hi');
@@ -154,9 +154,8 @@ describe('O2 服务端清单命中 · 仍走原生 POST /command', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('★ 清单认识该命令（即使带 path/isSkill）→ 原生端点，body 不含展开文本', async () => {
-    const a = makeAdapter();
-    a.as.serverCommands.set('probe-skill', 'probe-skill');
-    const call = await dispatch(a.as, a.calls, COMMAND_PATH, () =>
+    const a = await makeAdapter({ serverCommands: [{ name: 'probe-skill' }] });
+    const call = await dispatch(a.session, () => a.calls, COMMAND_PATH, () =>
       a.adapter.command('probe-skill', 'hi', undefined, SKILL_PATH, true),
     );
     // 原生命令通道：名字回贴清单原始名、text = args（服务端自己展开模板）。
@@ -175,16 +174,16 @@ describe('O3 普通 prompt · 文本逐字不变（旧行为）', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('★ 普通文本 → body 逐字等于原文（无事实前缀 / 无 seed / 无展开）', async () => {
-    const a = makeAdapter();
+    const a = await makeAdapter();
     const text = '本会话有哪些工作区根目录？';
-    const call = await dispatch(a.as, a.calls, PROMPT_PATH, () => a.adapter.prompt(text));
+    const call = await dispatch(a.session, () => a.calls, PROMPT_PATH, () => a.adapter.prompt(text));
     expect(call.body).toEqual({ text });
     await a.adapter.dispose();
   });
 
   it('★ 非注册表斜杠文本 → 原文透传（客户端展开只在 command() 兜底，prompt 不改写）', async () => {
-    const a = makeAdapter();
-    const call = await dispatch(a.as, a.calls, PROMPT_PATH, () => a.adapter.prompt('/probe-skill hi'));
+    const a = await makeAdapter();
+    const call = await dispatch(a.session, () => a.calls, PROMPT_PATH, () => a.adapter.prompt('/probe-skill hi'));
     expect(call.body).toEqual({ text: '/probe-skill hi' });
     await a.adapter.dispose();
   });
@@ -194,38 +193,29 @@ describe('O4 服务端命令清单 · source 必须原样带到 commands.update�
   afterEach(() => vi.unstubAllGlobals());
 
   it('★ /api/command 行的 source 保留；缺省不推断为 skill', async () => {
-    const emitted: EngineEvent[] = [];
-    vi.stubGlobal('fetch', (url: string) => {
-      const path = String(url).replace('http://127.0.0.1:9', '');
-      const text =
-        path === '/api/command'
-          ? JSON.stringify({
-              data: [
-                // 聚合技能（wire 若带 source）→ 必须保留，发送侧据此让本地技能优先。
-                { name: 'probe-skill', description: 'aggregated skill', source: 'skill' },
-                // 常规命令（v2.1.3 真实形态：没有 source）→ 不得推断成 skill。
-                { name: 'commit', description: 'regular command' },
-                // 显式非 skill 来源 → 原样保留。
-                { name: 'review', description: 'regular with source', source: 'command' },
-              ],
-            })
-          : '';
-      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(text) });
+    const a = await makeAdapter({
+      serverCommands: [
+        // 聚合技能（wire 若带 source）→ 必须保留，发送侧据此让本地技能优先。
+        { name: 'probe-skill', description: 'aggregated skill', source: 'skill' },
+        // 常规命令（v2.1.3 真实形态：没有 source）→ 不得推断成 skill。
+        { name: 'commit', description: 'regular command' },
+        // 显式非 skill 来源 → 原样保留。
+        { name: 'review', description: 'regular with source', source: 'command' },
+      ],
     });
-    const adapter = new OpencodeAdapter({ cwd: '.' }, hostStub, hubStub, (e) => emitted.push(e));
-    const as = adapter as unknown as AdapterInternals;
-    as.sessionID = S;
-    as.boundGen = 1;
 
-    await (adapter as unknown as { refreshCommands: () => Promise<void> }).refreshCommands();
+    a.session.pushDirSse('command.updated');
+    await vi.waitFor(() => {
+      expect(a.events.some((e) => e.type === 'commands.update')).toBe(true);
+    });
 
-    const update = emitted.find((e) => e.type === 'commands.update');
+    const update = a.events.find((e) => e.type === 'commands.update');
     expect(update, 'refreshCommands 必须发出 commands.update').toBeDefined();
     expect(update && 'commands' in update ? update.commands : undefined).toEqual([
       { name: 'probe-skill', description: 'aggregated skill', source: 'skill' },
       { name: 'commit', description: 'regular command', source: undefined },
       { name: 'review', description: 'regular with source', source: 'command' },
     ]);
-    await adapter.dispose();
+    await a.adapter.dispose();
   });
 });

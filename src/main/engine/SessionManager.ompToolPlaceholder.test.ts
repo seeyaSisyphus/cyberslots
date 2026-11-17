@@ -7,9 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
-import type { EngineAdapter } from './EngineAdapter';
-import type { EngineId, SessionMeta } from '@shared/types';
-import { SessionManager } from './SessionManager';
+import type { EngineId } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
 beforeEach(() => {
@@ -21,36 +28,12 @@ afterEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir).sm;
 }
 
 function injectSession(sm: SessionManager, engine: EngineId): void {
-  const meta = {
-    id: 's1',
-    engine,
-    title: 's1',
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'default',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 0,
-    updatedAt: 0,
-  } as unknown as SessionMeta;
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set('s1', {
-    meta,
-    adapter: { dispose: async () => undefined } as unknown as EngineAdapter,
-    adapterLastUsedAt: Date.now(),
-  });
+  const meta = makeTestSessionMeta('s1', engine, { modelId: 'default', createdAt: 0, updatedAt: 0 });
+  sessionManagerSeam(sm).sessions.set('s1', createTestLiveSession(meta, { adapter: makeFakeEngineAdapter() }));
 }
 
 function writeMessages(messages: unknown[]): void {

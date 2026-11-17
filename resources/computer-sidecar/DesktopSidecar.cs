@@ -146,6 +146,7 @@ internal static class DesktopSidecar
     {
         switch (method)
         {
+            case "capture_screen": return CaptureScreen(p);
             case "capture_window": return CaptureWindow(p);
             case "get_tree":
             case "tree": return GetTree(p);
@@ -448,27 +449,8 @@ internal static class DesktopSidecar
             // 16x16 网格采样，通道极差 ≤4 判定为近纯色，打 blank 标记由主进程告警。
             bool blank = IsNearlySolid(bmp);
 
-            // 等比缩放 ≤1568px（与主进程 desktopCapturer 侧预算一致）。
-            double scale = Math.Min(1.0, 1568.0 / Math.Max(w, h));
-            int imgW = Math.Max(1, (int)Math.Round(w * scale));
-            int imgH = Math.Max(1, (int)Math.Round(h * scale));
-            byte[] bytes;
-            if (scale >= 1.0)
-            {
-                bytes = JpegBytes(bmp);
-            }
-            else
-            {
-                using (var small = new Bitmap(imgW, imgH))
-                {
-                    using (Graphics g2 = Graphics.FromImage(small))
-                    {
-                        g2.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                        g2.DrawImage(bmp, new Rectangle(0, 0, imgW, imgH));
-                    }
-                    bytes = JpegBytes(small);
-                }
-            }
+            int imgW, imgH;
+            byte[] bytes = EncodeScaledJpeg(bmp, w, h, 1568, out imgW, out imgH);
             return new Dictionary<string, object>
             {
                 { "image", Convert.ToBase64String(bytes) },
@@ -479,6 +461,60 @@ internal static class DesktopSidecar
                 { "imgH", imgH },
                 { "blank", blank },
             };
+        }
+    }
+
+    /// <summary>主屏 GDI CopyFromScreen 截图：desktopCapturer 在部分驱动/会话下返回空源时兜底。</summary>
+    private static object CaptureScreen(Dictionary<string, object> p)
+    {
+        int maxDim = Math.Max(64, Math.Min(4096, GetIntOpt(p, "maxDim") ?? 1568));
+        var primary = Screen.PrimaryScreen;
+        var bounds = primary != null
+            ? primary.Bounds
+            : new Rectangle(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        if (bounds.Width <= 0 || bounds.Height <= 0)
+            throw new Exception("primary screen size invalid");
+        using (var bmp = new Bitmap(bounds.Width, bounds.Height))
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(
+                    bounds.X,
+                    bounds.Y,
+                    0,
+                    0,
+                    new System.Drawing.Size(bounds.Width, bounds.Height),
+                    CopyPixelOperation.SourceCopy);
+            }
+            int imgW, imgH;
+            byte[] bytes = EncodeScaledJpeg(bmp, bounds.Width, bounds.Height, maxDim, out imgW, out imgH);
+            bool blank = IsNearlySolid(bmp);
+            return new Dictionary<string, object>
+            {
+                { "image", Convert.ToBase64String(bytes) },
+                { "w", bounds.Width },
+                { "h", bounds.Height },
+                { "imgW", imgW },
+                { "imgH", imgH },
+                { "blank", blank },
+            };
+        }
+    }
+
+    private static byte[] EncodeScaledJpeg(Bitmap bmp, int w, int h, int maxDim, out int imgW, out int imgH)
+    {
+        double scale = Math.Min(1.0, (double)maxDim / Math.Max(w, h));
+        imgW = Math.Max(1, (int)Math.Round(w * scale));
+        imgH = Math.Max(1, (int)Math.Round(h * scale));
+        if (scale >= 1.0) return JpegBytes(bmp);
+        using (var small = new Bitmap(imgW, imgH))
+        {
+            using (Graphics g2 = Graphics.FromImage(small))
+            {
+                g2.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g2.DrawImage(bmp, new Rectangle(0, 0, imgW, imgH));
+            }
+            return JpegBytes(small);
         }
     }
 

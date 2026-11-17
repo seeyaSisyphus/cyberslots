@@ -24,13 +24,12 @@ const LEGACY_TASK_PROMPT_MAX = 65536;
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：行解析入口。 */
-type AdapterInternals = { handleLine(line: string): void };
+type StreamHandle = { handleLine(line: string): void };
 
-function makeAdapter(): { adapter: ClaudeAdapter; as: AdapterInternals; events: EngineEvent[] } {
+function makeAdapter(): { adapter: ClaudeAdapter; as: StreamHandle; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
   const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+  return { adapter, as: { handleLine: (raw) => adapter.ingestStreamLine(raw) }, events };
 }
 
 type Upsert = Extract<EngineEvent, { type: 'tool.upsert' }>;
@@ -55,15 +54,15 @@ const mergedTranscript = (events: EngineEvent[]): string => {
 };
 
 /** 主线程 Task tool_use 开卡（后续 parent_tool_use_id 转发事件的聚卡锚点）。 */
-const openCard = (as: AdapterInternals) =>
+const openCard = (as: StreamHandle) =>
   as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计代码' } }] } }));
 
 /** 子代理流式正文 delta（stream_event 转发通道）。 */
-const textDelta = (as: AdapterInternals, text: string) =>
+const textDelta = (as: StreamHandle, text: string) =>
   as.handleLine(line({ type: 'stream_event', parent_tool_use_id: 'task-1', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } }));
 
 /** 子代理完整 assistant 正文块（--forward-subagent-text 转发通道）。 */
-const completeText = (as: AdapterInternals, text: string) =>
+const completeText = (as: StreamHandle, text: string) =>
   as.handleLine(line({ type: 'assistant', parent_tool_use_id: 'task-1', message: { role: 'assistant', content: [{ type: 'text', text }] } }));
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -191,7 +190,7 @@ describe('ClaudeAdapter 子代理转录：进度行随行 / 防双显 / 尾沿�
  */
 describe('ClaudeAdapter 子代理结果正文口径（不计大小全文保留）', () => {
   /** 同步子代理收卡：tool_result 正文即结果（走 scheduleSubagentClose 延迟兑现）。 */
-  const closeWith = async (as: AdapterInternals, body: string): Promise<void> => {
+  const closeWith = async (as: StreamHandle, body: string): Promise<void> => {
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: body }] } }));
     await sleep(560); // SUBAGENT_CLOSE_DELAY_MS
   };

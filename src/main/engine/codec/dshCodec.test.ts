@@ -77,24 +77,28 @@ afterEach(() => {
 const ctx = (over: Partial<DshCodecContext> = {}): DshCodecContext =>
   ({ sessionId: SID, cwd: CWD, model: 'deepseek-official/deepseek-flash', now: NOW, dshHome: home, ...over });
 
-const userMsg = (text: string, over: Record<string, unknown> = {}): UnifiedMessage =>
-  ({ kind: 'user', id: `u-${text.slice(0, 6)}`, turnId: 1, text, createdAt: 1, ...over }) as never;
-const textMsg = (text: string): UnifiedMessage =>
-  ({ kind: 'text', id: `a-${text.slice(0, 6)}`, turnId: 1, text, streaming: false, createdAt: 1 }) as never;
-const toolMsg = (over: Record<string, unknown> = {}): UnifiedMessage =>
-  ({
-    kind: 'tool_call',
-    id: 't1',
-    turnId: 1,
-    toolCallId: 'toolu_src_engine_id',
-    title: 'Read src/a.ts',
-    toolKind: 'read',
-    status: 'completed',
-    locations: ['src/a.ts'],
-    content: { text: 'TOOL-OUTPUT-Secret-42' },
-    createdAt: 1,
-    ...over,
-  }) as never;
+const userMsg = (
+  text: string,
+  over: Partial<Extract<UnifiedMessage, { kind: 'user' }>> = {},
+): Extract<UnifiedMessage, { kind: 'user' }> =>
+  ({ kind: 'user', id: `u-${text.slice(0, 6)}`, turnId: 1, text, createdAt: 1, ...over });
+const textMsg = (text: string): Extract<UnifiedMessage, { kind: 'text' }> =>
+  ({ kind: 'text', id: `a-${text.slice(0, 6)}`, turnId: 1, text, streaming: false, createdAt: 1 });
+const toolMsg = (
+  over: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> = {},
+): Extract<UnifiedMessage, { kind: 'tool_call' }> => ({
+  kind: 'tool_call',
+  id: 't1',
+  turnId: 1,
+  toolCallId: 'toolu_src_engine_id',
+  title: 'Read src/a.ts',
+  toolKind: 'read',
+  status: 'completed',
+  locations: ['src/a.ts'],
+  content: { text: 'TOOL-OUTPUT-Secret-42' },
+  createdAt: 1,
+  ...over,
+});
 
 /** 编码 + 切帧解码 → 帧列表（每帧一个 UTF-8 文本）。 */
 async function framesOf(messages: UnifiedMessage[], over: Partial<DshCodecContext> = {}) {
@@ -109,7 +113,7 @@ async function framesOf(messages: UnifiedMessage[], over: Partial<DshCodecContex
 /** 帧列表 → 事件对象（丢掉 header 帧）。 */
 async function eventsOf(messages: UnifiedMessage[], over: Partial<DshCodecContext> = {}) {
   const r = await framesOf(messages, over);
-  return { ...r, header: JSON.parse(r.lines[0]!) as Record<string, unknown>, events: r.lines.slice(1).map((l) => JSON.parse(l) as any) };
+  return { ...r, header: JSON.parse(r.lines[0]!) as Record<string, unknown>, events: r.lines.slice(1).map((l) => JSON.parse(l)) };
 }
 
 describe('dshProjectKey：cwd → 会话子目录名（与 dsh 源码 projectKey 逐字同款）', () => {
@@ -313,10 +317,10 @@ describe('M1：恰好一条空 system/message 头（注记仍搭 user/message）
       // 既是非法形态（无面 head），更是**投递不出去**的历史（见上面的机制说明）。
       [
         userMsg('q'),
-        { kind: 'plan', id: 'pl', turnId: 1, entries: [{ id: 'e', content: '做 A', status: 'in_progress' }], createdAt: 1 } as never,
-        { kind: 'permission', id: 'p1', turnId: 1, requestId: 'r1', title: 'Bash: rm -rf x', options: [], answeredOptionId: 'o1', createdAt: 1 } as never,
-        { kind: 'ask_user', id: 'q1', turnId: 1, requestId: 'r1', question: '选哪个？', options: [], answeredNote: 'A', createdAt: 1 } as never,
-        { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 } as never,
+        { kind: 'plan', id: 'pl', turnId: 1, entries: [{ content: '做 A', status: 'in_progress' }], createdAt: 1 },
+        { kind: 'permission', id: 'p1', turnId: 1, requestId: 'r1', title: 'Bash: rm -rf x', options: [], answeredOptionId: 'o1', createdAt: 1 },
+        { kind: 'ask_user', id: 'q1', turnId: 1, requestId: 'r1', question: '选哪个？', options: [], answeredNote: 'A', createdAt: 1 },
+        { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 },
         textMsg('a'),
       ],
       // 历史以助手内容 / 工具回合打头（无用户消息）
@@ -336,7 +340,7 @@ describe('M1：恰好一条空 system/message 头（注记仍搭 user/message）
   it('★ 注记的 user/message 形状与真实用户消息同款（role/content/source/非空 id）', async () => {
     const { events } = await eventsOf([
       userMsg('q'),
-      { kind: 'plan', id: 'pl', turnId: 1, entries: [{ id: 'e', content: '做 A', status: 'in_progress' }], createdAt: 1 } as never,
+      { kind: 'plan', id: 'pl', turnId: 1, entries: [{ content: '做 A', status: 'in_progress' }], createdAt: 1 },
       textMsg('a'),
     ]);
     const notes = events.filter((e) => e.type === 'user/message' && e.data.content[0].text.startsWith('【计划】'));
@@ -353,7 +357,7 @@ describe('M1：恰好一条空 system/message 头（注记仍搭 user/message）
   it('★ 注记落在已开的 step 内（user/message 也要有回合骨架可依）', async () => {
     const { events } = await eventsOf([
       userMsg('q'),
-      { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 } as never,
+      { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 },
       textMsg('a'),
     ]);
     // 事件次序：turn/start → step/start → system/message(头) → user/message → user/message(注记) → …
@@ -486,7 +490,7 @@ describe('工具回合（形状取自真实会话日志，非推断）', () => {
   });
 
   it('未完成的工具：结果正文带 UNFINISHED_MARK（与另三个 codec 同口径）', async () => {
-    const { events } = await eventsOf([userMsg('q'), toolMsg({ status: 'running', content: undefined })]);
+    const { events } = await eventsOf([userMsg('q'), toolMsg({ status: 'in_progress', content: undefined })]);
     const block = events.find((e) => e.type === 'tool/result').data.message.content[0];
     expect(block.content[0].text).toBe('（未完成/被中断）');
     expect(block.isError).toBe(false);
@@ -498,12 +502,12 @@ describe('工具回合（形状取自真实会话日志，非推断）', () => {
 
 describe('dshToolCommand：IR 工具类别 → minimal preset 的持久 shell 命令', () => {
   it('read/search/execute/fetch 映射到平台原生命令；edit 保留补丁正文全文', () => {
-    expect(dshToolCommand(toolMsg() as never, 'pwsh')).toContain('Get-Content -Raw "src/a.ts"');
-    expect(dshToolCommand(toolMsg() as never, 'bash')).toBe('cat "src/a.ts"');
-    expect(dshToolCommand(toolMsg({ toolKind: 'execute', content: { command: 'npm test' } }) as never, 'bash')).toBe('npm test');
-    expect(dshToolCommand(toolMsg({ toolKind: 'search', title: 'needle' }) as never, 'bash')).toBe('grep -rn "needle" .');
-    expect(dshToolCommand(toolMsg({ toolKind: 'fetch', locations: ['http://x/y'] }) as never, 'bash')).toBe('curl -sL "http://x/y"');
-    const edit = dshToolCommand(toolMsg({ toolKind: 'edit', content: { patch: '@@ -1 +1 @@\n-a\n+b' } }) as never, 'bash');
+    expect(dshToolCommand(toolMsg(), 'pwsh')).toContain('Get-Content -Raw "src/a.ts"');
+    expect(dshToolCommand(toolMsg(), 'bash')).toBe('cat "src/a.ts"');
+    expect(dshToolCommand(toolMsg({ toolKind: 'execute', content: { command: 'npm test' } }), 'bash')).toBe('npm test');
+    expect(dshToolCommand(toolMsg({ toolKind: 'search', title: 'needle' }), 'bash')).toBe('grep -rn "needle" .');
+    expect(dshToolCommand(toolMsg({ toolKind: 'fetch', locations: ['http://x/y'] }), 'bash')).toBe('curl -sL "http://x/y"');
+    const edit = dshToolCommand(toolMsg({ toolKind: 'edit', content: { patch: '@@ -1 +1 @@\n-a\n+b' } }), 'bash');
     expect(edit).toContain("cat > \"src/a.ts\" <<'DSH_PATCH'");
     expect(edit).toContain('-a\n+b');
   });
@@ -513,9 +517,9 @@ describe('跳过计数与如实披露', () => {
   it('thinking/turn_end/system 各计各的；没能内联的图片计 imagesSkipped', async () => {
     const { stats } = await framesOf([
       userMsg('q', { attachments: ['C:\\p\\a.png', 'C:\\p\\notes.md'] }),
-      { kind: 'thinking', id: 'th', turnId: 1, text: 'x', streaming: false, createdAt: 1 } as never,
-      { kind: 'turn_end', id: 'te', turnId: 1, stopReason: 'stop', createdAt: 1 } as never,
-      { kind: 'system', id: 'sy', turnId: -1, text: 'chrome', createdAt: 1 } as never,
+      { kind: 'thinking', id: 'th', turnId: 1, text: 'x', streaming: false, createdAt: 1 },
+      { kind: 'turn_end', id: 'te', turnId: 1, stopReason: 'stop', createdAt: 1 },
+      { kind: 'system', id: 'sy', turnId: -1, text: 'chrome', createdAt: 1 },
       textMsg('a'),
     ]);
     expect(stats.skipped).toEqual({ thinking: 1, turnEnd: 1, system: 1 });
@@ -530,8 +534,8 @@ describe('跳过计数与如实披露', () => {
   it('计划/权限/提问/错误 → user/message 注记（正文 【…】 标明来源），并计入 extra.notes', async () => {
     const { events, stats } = await eventsOf([
       userMsg('q'),
-      { kind: 'permission', id: 'p1', turnId: 1, requestId: 'r1', title: 'Bash: rm -rf x', options: [], answeredOptionId: 'o1', createdAt: 1 } as never,
-      { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 } as never,
+      { kind: 'permission', id: 'p1', turnId: 1, requestId: 'r1', title: 'Bash: rm -rf x', options: [], answeredOptionId: 'o1', createdAt: 1 },
+      { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 },
       textMsg('a'),
     ]);
     // 3 条 user/message = 1 条真用户回合 + 2 条注记（注记不用 system/message，
@@ -648,11 +652,11 @@ describe('图片附件（内容寻址实体 + user/message 引用块）', () => 
     expect(() => encodeDshSessionLog([userMsg('q')], split)).toThrow(/home mismatch/);
     const { frames } = encodeDshSessionLog([userMsg('q')], ctx());
     expect(() => writeDshSessionLog(frames, split)).toThrow(/home mismatch/);
-    expect(() => dshNativeCodec.newSessionId!(split as never)).toThrow(/home mismatch/);
+    expect(() => dshNativeCodec.newSessionId!(split)).toThrow(/home mismatch/);
     // 一致时三处都放行（本套件的 beforeEach 已把 env 指到同一处）
     expect(existsSync(other)).toBe(false); // 拒绝路径上一个字节都没写
     const ok = ctx({ dshHome: home });
-    const id = dshNativeCodec.newSessionId!(ok as never);
+    const id = dshNativeCodec.newSessionId!(ok);
     expect(writeDshSessionLog(encodeDshSessionLog([userMsg('q')], { ...ok, sessionId: id }).frames, { ...ok, sessionId: id })).toBe(
       join(home, 'sessions', dshProjectKey(CWD), id, 'session.v3.jsonl.zstd'),
     );
@@ -738,13 +742,13 @@ describe('freshDshSessionId / available 闸门', () => {
     try {
       const c: DshCodecContext = { sessionId: 'x', cwd: CWD, model: 'm', now: NOW, dshHome: home };
       // 分叉时**直接拒绝**（不是「挑一边用」）：写下去就是实体/会话分家 → 砖化。
-      expect(() => dshNativeCodec.newSessionId!(c as never)).toThrow(/home mismatch/);
+      expect(() => dshNativeCodec.newSessionId!(c)).toThrow(/home mismatch/);
       expect(existsSync(other)).toBe(false); // 环境 DSH_HOME 一个字节都没被碰
       expect(existsSync(home)).toBe(false); // 被拒绝的 home 也没被碰
       // 读取侧：把 ctx.dshHome 换成 `path.join` 拒收的值 —— 它真的被消费才会抛
       //（若 newSessionId 绕过 ctx 去读 dshHome()，这里会正常返回一个 id，不会抛）。
       process.env.DSH_HOME = home;
-      expect(() => dshNativeCodec.newSessionId!({ ...c, dshHome: {} } as never)).toThrow(/must be of type string/);
+      expect(() => dshNativeCodec.newSessionId!(JSON.parse(JSON.stringify({ ...c, dshHome: {} })))).toThrow(/must be of type string/);
     } finally {
       if (prev === undefined) delete process.env.DSH_HOME;
       else process.env.DSH_HOME = prev;

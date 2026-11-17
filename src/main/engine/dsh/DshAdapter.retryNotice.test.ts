@@ -14,8 +14,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import { normalizeFollowItem, type DshNormalizedEvent } from './protocol';
-
+import { normalizeFollowItem } from './protocol';
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 /** 原始 SessionWireEvent 帧（`{type:'event', event:{type, seq, time, data}}`）。 */
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
   return { type: 'event', event: { type, seq, time: seq, data } };
@@ -23,27 +23,21 @@ function wire(type: string, seq: number, data: Record<string, unknown>): Record<
 
 const adapters: DshAdapter[] = [];
 
-/** onEvent 是私有生产入口（单测直达）；结构断言只用于测试接缝。 */
-interface AdapterInternals {
-  onEvent(evt: DshNormalizedEvent): void;
-}
-
 function makeAdapter(): { events: EngineEvent[]; feed: (frame: Record<string, unknown>) => void } {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
-  // TS 私有字段无法从外部表达；运行时同形（与其余 DshAdapter 单测同法）。
-  const internals = adapter as unknown as AdapterInternals;
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     // **生产链路**：真帧 → normalizeFollowItem → adapter.onEvent（无打桩协议面）。
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) internals.onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
   };
 }

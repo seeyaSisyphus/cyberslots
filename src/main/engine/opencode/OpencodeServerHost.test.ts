@@ -14,7 +14,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
-  spawn: vi.fn(),
+  spawn: vi.fn<(...args: [string, string[], { env: Record<string, string> }]) => FakeChild>(),
   fetchWithTimeout: vi.fn(),
   /** CLI 版本（用例可变；默认 2.0.20 = 软门直接 decided，既有用例零干扰）。 */
   version: '2.0.20' as string | undefined,
@@ -81,7 +81,7 @@ function fakeChild(port: number): FakeChild {
 }
 
 function spawnEnvOf(call: number): Record<string, string> {
-  const args = state.spawn.mock.calls[call] as unknown as [string, string[], { env: Record<string, string> }];
+  const args = state.spawn.mock.calls[call]!;
   return args[2].env;
 }
 

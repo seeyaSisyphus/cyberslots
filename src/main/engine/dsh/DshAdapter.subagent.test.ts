@@ -19,8 +19,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import { normalizeFollowItem, subagentSettlementStatus } from './protocol';
+import { normalizeFollowItem, subagentSettlementStatus, type DshNormalizedEvent, type DshSubagentAddressMode } from './protocol';
+import type { DshMuxListener } from './DshServerHost';
 import type { ToolUpsertEvent } from '../toolCard';
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 /** 原始 SessionWireEvent 帧（{type, seq, time, data}）。 */
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
@@ -35,7 +37,7 @@ interface Harness {
 const adapters: DshAdapter[] = [];
 
 /** 子会话实时流桩：childId → 监听器（宿主 `subscribeSubagent` 的测试替身）。 */
-const childListeners = new Map<string, (evt: unknown) => void>();
+const childListeners = new Map<string, (evt: DshNormalizedEvent) => void>();
 
 /** 喂一帧子会话**原始 wire 帧** —— 走生产同路径 `normalizeFollowItem` 后投监听器。 */
 function feedChild(childId: string, frame: Record<string, unknown>): void {
@@ -45,25 +47,32 @@ function feedChild(childId: string, frame: Record<string, unknown>): void {
   if (evt) fn(evt);
 }
 
-/** 宿主桩公共件：`subscribeSubagent` 记入 childListeners（退订即摘）。 */
-const stubSubscribeSubagent = (_parent: string, childId: string, _mode: string, listener: (evt: unknown) => void) => {
-  childListeners.set(childId, listener);
-  return () => childListeners.delete(childId);
-};
+class SubagentTestHost extends FakeDshHost {
+  override subscribeSubagent(
+    _parentSessionId: string,
+    childId: string,
+    _mode: DshSubagentAddressMode,
+    listener: DshMuxListener,
+  ): () => void {
+    childListeners.set(childId, listener);
+    return () => childListeners.delete(childId);
+  }
+}
 
 function makeAdapter(): Harness {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: stubSubscribeSubagent } as never,
+    new SubagentTestHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
   };
 }
@@ -584,17 +593,18 @@ function makeHydratingAdapter(reply: unknown | 'fail'): {
   });
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }), onCatalogSignal: () => () => {}, subscribeSubagent: stubSubscribeSubagent } as never,
+    new SubagentTestHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     urls,
     bodies,
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
   };
 }
@@ -780,19 +790,16 @@ describe('dsh 子代理卡 · 结算后补明细（读子会话）', () => {
 
   it('★ workflow 成员即使被误认领，也只入账一次（普通/工作流两路共用累计表）', () => {
     const h = makeHydratingAdapter(CHILD_PROJ);
-    const adapter = adapters.at(-1)! as unknown as {
-      workflowChildIds: Set<string>;
-      bookChildUsage: (childId: string, detail: unknown, lane: string) => void;
-      takeBackgroundUsage: () => { inputTokens?: number; outputTokens?: number } | undefined;
-    };
-    adapter.workflowChildIds.add(CHILD_A);
+    const rawAdapter = adapters.at(-1)!;
+    const seam = dshAdapterSeam(rawAdapter);
+    seam.workflowChildIds.add(CHILD_A);
     const detail = { usage: { input: 500, cacheRead: 100, cacheWrite: 0, output: 23 } };
     // 误认领先走普通子代理通道（本用例无在途回合 → 携带池）—— 入账一次。
-    adapter.bookChildUsage(CHILD_A, detail, 'turn-or-background');
+    seam.bookChildUsage(CHILD_A, detail, 'turn-or-background');
     // workflow 通道再喂**同一份累计快照** → 增量为 0，绝不双计（契约 213 防双计优先）。
-    adapter.bookChildUsage(CHILD_A, detail, 'background');
-    expect(adapter.takeBackgroundUsage?.()).toMatchObject({ inputTokens: 600, outputTokens: 23 });
-    expect(adapter.takeBackgroundUsage?.()).toBeUndefined();
+    seam.bookChildUsage(CHILD_A, detail, 'background');
+    expect(rawAdapter.takeBackgroundUsage?.()).toMatchObject({ inputTokens: 600, outputTokens: 23 });
+    expect(rawAdapter.takeBackgroundUsage?.()).toBeUndefined();
     // 建一个 adapter 只为复用清理；不消费 h。
     expect(h.urls).toHaveLength(0);
   });

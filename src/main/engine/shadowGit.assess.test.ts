@@ -53,10 +53,11 @@ function stubGit(
   matchArgs: string[],
   result: { code: number; stdout: string; stderr: string; timedOut: boolean },
 ): void {
-  const internals = shadow as unknown as { git: GitCall };
-  const real = internals.git.bind(shadow);
-  internals.git = async (gitdir, root, args, opts) =>
+  const rawGit = Reflect.get(shadow, 'git') as GitCall;
+  const real = rawGit.bind(shadow);
+  const stub: GitCall = async (gitdir, root, args, opts) =>
     args[0] === matchArgs[0] ? result : real(gitdir, root, args, opts);
+  Reflect.set(shadow, 'git', stub);
 }
 
 describe('ShadowGit 规模闸门（git 可见集口径）', () => {

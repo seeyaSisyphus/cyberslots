@@ -38,14 +38,16 @@ describe('ShadowGit.gc failure reporting', () => {
     const hash = await git.snapshot(root);
     expect(hash).toBeTruthy();
 
-    const internals = git as unknown as {
-      git(gitdir: string, root: string, args: string[]): Promise<GitResult>;
-    };
-    const realGit = internals.git.bind(git);
-    internals.git = vi.fn(async (gitdir, gitRoot, args) => {
-      if (args[0] === 'gc') return { code: 1, stdout: '', stderr: 'simulated prune failure', timedOut: false };
-      return realGit(gitdir, gitRoot, args);
-    });
+    const rawGit = Reflect.get(git, 'git') as (gitdir: string, root: string, args: string[]) => Promise<GitResult>;
+    const realGit = rawGit.bind(git);
+    Reflect.set(
+      git,
+      'git',
+      vi.fn(async (gitdir: string, gitRoot: string, args: string[]) => {
+        if (args[0] === 'gc') return { code: 1, stdout: '', stderr: 'simulated prune failure', timedOut: false };
+        return realGit(gitdir, gitRoot, args);
+      }),
+    );
 
     const events: GcEvent[] = [];
     const onEvent = (event: ShadowGitAllEvent): void => {

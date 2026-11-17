@@ -32,10 +32,8 @@ afterAll(() => {
 import type { EngineEvent, PermissionMode, SlashCommandInfo } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import type { DshServerHost } from './DshServerHost';
-import type { DshNormalizedEvent } from './protocol';
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { compatAudit } from '../compatAudit';
-
 /** 一次被观测到的 RPC（method + commands/execute 的命令行/附件）。 */
 interface Call {
   method: string;
@@ -113,30 +111,8 @@ interface Harness {
 }
 
 function makeAdapter(): Harness {
-  const commandsChanged = new Set<() => void>();
   const events: EngineEvent[] = [];
-  let connThrows = false;
-  const host = {
-    ensure: async () => undefined,
-    gen: 1,
-    stop: () => undefined,
-    conn: () => {
-      if (connThrows) throw new Error('host swapping generations');
-      return { origin: 'http://dsh.test', cookie: 'c' };
-    },
-    onExit: () => () => undefined,
-    onCatalogSignal: () => () => undefined,
-    onCommandsChanged: (fn: () => void) => {
-      commandsChanged.add(fn);
-      return () => commandsChanged.delete(fn);
-    },
-    // U3 起 `startInner` 会订阅插件配置变更信号（同样是「先订阅后复读」）；本文件只考命令面，
-    // 桩按「无插件变更」给一个可退订的空订阅即可 —— 缺了它 `start()` 会 TypeError，
-    // 本文件全部场景（含 nativeSlashCommand / commandCatalog 的锚点）都跑不起来。
-    onPluginsChanged: () => () => undefined,
-    subscribeSession: () => () => undefined,
-    subscribeSubagent: () => () => undefined,
-  } as unknown as DshServerHost;
+  const host = new FakeDshHost();
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
     host,
@@ -146,11 +122,11 @@ function makeAdapter(): Harness {
     adapter,
     events,
     emitCommandsChange: () => {
-      for (const fn of [...commandsChanged]) fn();
+      host.emitCommandsChanged();
     },
-    changesSubscribed: () => commandsChanged.size > 0,
+    changesSubscribed: () => host.hasCommandListener(),
     breakConn: () => {
-      connThrows = true;
+      host.setConnError(new Error('host swapping generations'));
     },
   };
 }
@@ -216,7 +192,7 @@ describe('DshAdapter · 命令注册表（commands/list → commands.update）',
     expect(commandsOf(h.events)).toHaveLength(1);
 
     // 宿主 WS close → eventsReset（真实投递路径：host.deliver → adapter.onEvent）。
-    (h.adapter as unknown as { onEvent(evt: DshNormalizedEvent): void }).onEvent({ kind: 'eventsReset' });
+    dshAdapterSeam(h.adapter).onEvent({ kind: 'eventsReset' });
     await vi.waitFor(() => expect(commandsOf(h.events)).toHaveLength(2));
     expect(commandsOf(h.events).at(-1)!.map((c) => c.name)).toEqual(['offlineRegistered']);
   });
@@ -233,7 +209,7 @@ describe('DshAdapter · 命令注册表（commands/list → commands.update）',
     expect(commandsOf(h.events), 'start 那次失败不得推空').toHaveLength(0);
 
     // 首订快照（lastSeq 尚为 -1）：normalizeFollowItem 的真实形状只取必需字段。
-    (h.adapter as unknown as { onEvent(evt: DshNormalizedEvent): void }).onEvent({
+    dshAdapterSeam(h.adapter).onEvent({
       kind: 'followSnapshot',
       sessionId: 'app-ses1',
       cursor: 7,

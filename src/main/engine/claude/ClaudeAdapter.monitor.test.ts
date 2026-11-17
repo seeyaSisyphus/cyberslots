@@ -14,33 +14,40 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { ClaudeAdapter, type ClaudeAdapterOptions } from './ClaudeAdapter';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 
-type AdapterInternals = {
-  handleLine(line: string): void;
-  dispose(): Promise<void>;
-  child: unknown;
-  bg: { alive: number; pending: number };
-  monitorCards: Map<string, { title: string; monitor: unknown; taskId?: string; eventCount: number }>;
-  monitorTaskIdToToolUse: Map<string, string>;
-  asyncTaskIds: Set<string>;
-  hasBackgroundPending(): boolean;
+type SessionHandle = {
+  session: FakeClaudeSession;
+  as: { handleLine(line: string): void };
+  events: EngineEvent[];
 };
 
-const adapters: ClaudeAdapter[] = [];
+const sessions: FakeClaudeSession[] = [];
 
-function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): {
-  adapter: ClaudeAdapter;
-  as: AdapterInternals;
-  events: EngineEvent[];
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
-  adapters.push(adapter);
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+function makeAdapter(): SessionHandle {
+  const session = createFakeClaudeSession();
+  sessions.push(session);
+  return {
+    session,
+    as: { handleLine: (raw: string) => session.adapter.ingestStreamLine(raw) },
+    events: session.events,
+  };
 }
+
+async function startTurn(session: FakeClaudeSession, text = 'run'): Promise<{ promise: Promise<void> }> {
+  const promise = session.adapter.prompt(text);
+  await Promise.resolve();
+  await Promise.resolve();
+  return { promise };
+}
+
+const bgStatus = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
 
 const line = (ev: Json): string => JSON.stringify(ev);
 
@@ -89,9 +96,8 @@ const monitorCards = (
   );
 
 afterEach(async () => {
-  for (const adapter of adapters.splice(0)) {
-    (adapter as unknown as AdapterInternals).child = undefined;
-    await adapter.dispose().catch(() => undefined);
+  for (const session of sessions.splice(0)) {
+    await session.dispose().catch(() => undefined);
   }
   vi.restoreAllMocks();
 });
@@ -111,8 +117,7 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
         monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000 },
       },
     });
-    expect(as.bg.alive).toBe(1);
-    expect(as.monitorCards.size).toBe(1);
+    expect(bgStatus(events).at(-1)?.alive).toBe(1);
   });
 
   it('tool_result 是派发回执：卡保持 in_progress、账本不结清、回执不当事', () => {
@@ -122,25 +127,28 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
       structured: { taskId: 'task-1', timeoutMs: 300_000 },
     }));
 
-    expect(as.monitorCards.size).toBe(1);
-    expect(as.monitorCards.get('mon-1')?.taskId).toBe('task-1');
-    expect(as.monitorTaskIdToToolUse.get('task-1')).toBe('mon-1');
-    expect(as.bg.alive).toBe(1);
+    expect(bgStatus(events).at(-1)?.alive).toBe(1);
     expect(monitorCards(events, 'mon-1').some((c) => c.status === 'completed')).toBe(false);
     const card = monitorCards(events, 'mon-1').at(-1);
     expect(card?.content?.monitor?.eventCount).toBeUndefined();
     expect(card?.content?.monitor?.lastEvent).toBeUndefined();
+
+    // 回执已登记 taskId → mon-1 映射，即使跳过 task_started 也能正确路由后续 monitorEvent。
+    as.handleLine(monitorEvent('task-1', '<task-notification><event>probe</event></task-notification>'));
+    expect(monitorCards(events, 'mon-1').at(-1)?.content?.monitor?.lastEvent).toBe('probe');
   });
 
-  it('task_started：登记 task_id，但绝不把 Monitor 收进 asyncTaskIds（不挂起主回合）', () => {
-    const { as } = makeAdapter();
+  it('task_started：登记 task_id，但绝不把 Monitor 收进 asyncTaskIds（不挂起主回合）', async () => {
+    const { session, as, events } = makeAdapter();
+    const turn = await startTurn(session);
     as.handleLine(toolUse('mon-1', { description: '等待 dev server', command: 'npm run dev' }));
     as.handleLine(toolResult('mon-1', 'Monitor started (task task-1)', { structured: { taskId: 'task-1' } }));
     as.handleLine(taskStarted('task-1', 'mon-1'));
 
-    expect(as.asyncTaskIds.has('mon-1')).toBe(false);
-    expect(as.monitorTaskIdToToolUse.get('task-1')).toBe('mon-1');
-    expect(as.bg.alive).toBe(1);
+    expect(bgStatus(events).at(-1)?.alive).toBe(1);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
+    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
   });
 
   it('tool_progress：更新进行中卡片的 elapsedMs', () => {
@@ -172,7 +180,7 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
     });
     expect(card?.content?.monitor?.events).toEqual(['VITE ready', 'Local: http://localhost:5173']);
     expect(card?.content?.background).toBe(true);
-    expect(as.bg.alive).toBe(1);
+    expect(bgStatus(events).at(-1)?.alive).toBe(1);
   });
 
   it('value.body 的 <event> 标签：逐条提取原文（wrapper 不进事件）', () => {
@@ -278,11 +286,11 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
     expect(done).toBeTruthy();
     expect(done?.content?.monitor?.lastEvent).toBe('server ready');
     expect(done?.content?.background).toBe(false);
-    expect(as.bg.alive).toBe(0);
     // Monitor 终态不会自起接续回合 → 不进 pending（否则完成语义空等 30s）。
-    expect(as.bg.pending).toBe(0);
-    expect(as.monitorCards.size).toBe(0);
-    expect(as.monitorTaskIdToToolUse.size).toBe(0);
+    expect(bgStatus(events).at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    const countAfterDone = monitorCards(events).length;
+    as.handleLine(monitorEvent('task-1', '<task-notification><event>late</event></task-notification>'));
+    expect(monitorCards(events)).toHaveLength(countAfterDone);
   });
 
   it('WS 形态：target 取 ws.url', () => {
@@ -304,31 +312,43 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
 
     const failed = monitorCards(events, 'mon-1').find((c) => c.status === 'failed');
     expect(failed).toBeTruthy();
-    expect(as.bg.alive).toBe(0);
-    expect(as.monitorCards.size).toBe(0);
+    expect(bgStatus(events).at(-1)?.alive).toBe(0);
+    const before = monitorCards(events).length;
+    as.handleLine(line({
+      type: 'user',
+      mode: 'task-notification',
+      message: { role: 'user', content: [{ type: 'text', text: '<task-notification><event>late</event></task-notification>' }] },
+    }));
+    expect(monitorCards(events)).toHaveLength(before);
   });
 
   it('conversation_reset：在途 Monitor 收 canceled 卡并结清账本', () => {
     const { as, events } = makeAdapter();
     as.handleLine(toolUse('mon-1', { description: '等待 dev server', command: 'npm run dev' }));
-    expect(as.bg.alive).toBe(1);
+    as.handleLine(taskStarted('task-1', 'mon-1'));
+    expect(bgStatus(events).at(-1)?.alive).toBe(1);
 
     as.handleLine(line({ type: 'conversation_reset', new_conversation_id: 'conv-new', trigger: 'clear' }));
 
     const canceled = monitorCards(events, 'mon-1').find((c) => c.status === 'canceled');
     expect(canceled).toBeTruthy();
-    expect(as.bg.alive).toBe(0);
-    expect(as.monitorCards.size).toBe(0);
-    expect(as.monitorTaskIdToToolUse.size).toBe(0);
+    expect(bgStatus(events).at(-1)?.alive).toBe(0);
+    const before = monitorCards(events).length;
+    as.handleLine(monitorEvent('task-1', '<task-notification><event>late</event></task-notification>'));
+    expect(monitorCards(events)).toHaveLength(before);
   });
 
-  it('★ Monitor 只保引擎活性、不挂起回合完成（普通后台任务仍挂起）', () => {
-    const { as } = makeAdapter();
+  it('★ Monitor 只保引擎活性、不挂起回合完成（普通后台任务仍挂起）', async () => {
+    const { session, as, events } = makeAdapter();
+    const t1 = await startTurn(session, 'turn-1');
     as.handleLine(toolUse('mon-1', { description: '等待 dev server', command: 'npm run dev' }));
-    expect(as.bg.alive).toBe(1);
+    expect(bgStatus(events).at(-1)?.alive).toBe(1);
     // 监控可跑 30 分钟：若按普通后台任务挂起回合，完成通知/队列派发会被整段压住。
-    expect(as.hasBackgroundPending()).toBe(false);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
 
+    const t2 = await startTurn(session, 'turn-2');
     as.handleLine(line({
       type: 'assistant',
       message: {
@@ -336,7 +356,19 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
         content: [{ type: 'tool_use', id: 'bg-bash', name: 'Bash', input: { command: 'sleep 60', run_in_background: true } }],
       },
     }));
-    expect(as.hasBackgroundPending()).toBe(true);
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'task-bash',
+      tool_use_id: 'bg-bash',
+      task_type: 'local_bash',
+      is_backgrounded: true,
+    }));
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    // 普通后台 Bash 在跑 → turn-2 被挂起，不再产出第二条 turn.ended。
+    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
+    session.process()!.emitExit(0, null);
+    await t2.promise;
   });
 
   it('★ 终态早于派发回执：迟到回执不把 canceled 翻成 completed', () => {
@@ -368,8 +400,9 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
     expect(monitorCards(events, 'mon-2').some((c) => c.content?.monitor?.lastEvent === 'A late line')).toBe(false);
   });
 
-  it('★ task_started 的 monitor 命名族：即使没有卡也绝不进 asyncTaskIds', () => {
-    const { as } = makeAdapter();
+  it('★ task_started 的 monitor 命名族：即使没有卡也绝不进 asyncTaskIds', async () => {
+    const { session, as, events } = makeAdapter();
+    const turn = await startTurn(session);
     as.handleLine(line({
       type: 'system',
       subtype: 'task_started',
@@ -384,22 +417,21 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
       tool_use_id: 'ghost-shell',
       shell_kind: 'monitor',
     }));
-    expect(as.asyncTaskIds.has('ghost-mon')).toBe(false);
-    expect(as.asyncTaskIds.has('ghost-shell')).toBe(false);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
+    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
   });
 
   it('dispose：静默清理在途 Monitor 映射，不广播 canceled', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { session, as, events } = makeAdapter();
+    await session.start();
     as.handleLine(toolUse('mon-1', { description: '等待 dev server', command: 'npm run dev' }));
     as.handleLine(taskStarted('task-1', 'mon-1'));
-    expect(as.monitorCards.size).toBe(1);
-    expect(as.monitorTaskIdToToolUse.size).toBe(1);
+    expect(bgStatus(events).at(-1)?.alive).toBe(1);
 
     const before = events.length;
-    await adapter.dispose();
+    await session.dispose();
 
-    expect(as.monitorCards.size).toBe(0);
-    expect(as.monitorTaskIdToToolUse.size).toBe(0);
     expect(monitorCards(events.slice(before))).toHaveLength(0);
     expect(monitorCards(events).some((c) => c.status === 'canceled')).toBe(false);
   });

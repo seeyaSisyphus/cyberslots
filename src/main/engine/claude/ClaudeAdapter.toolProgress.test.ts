@@ -13,68 +13,65 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { ClaudeAdapter, type ClaudeAdapterOptions } from './ClaudeAdapter';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 
-type AdapterInternals = {
-  handleLine(line: string): void;
-  dispose(): Promise<void>;
-  child: unknown;
-  promptActive: boolean;
-  turnId: number;
-  turnDone: (() => void) | undefined;
-  toolCallSeen: Set<string>;
-};
-
-const adapters: ClaudeAdapter[] = [];
-
-function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): {
-  as: AdapterInternals;
+interface Harness {
+  session: FakeClaudeSession;
+  adapter: ClaudeAdapter;
   events: EngineEvent[];
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
-  adapters.push(adapter);
-  return { as: adapter as unknown as AdapterInternals, events };
+  handleLine(line: string): void;
+  startTurn(text?: string): Promise<void>;
+}
+
+const sessions: FakeClaudeSession[] = [];
+
+function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): Harness {
+  const session = createFakeClaudeSession(opts);
+  sessions.push(session);
+  return {
+    session,
+    adapter: session.adapter,
+    events: session.events,
+    handleLine: (raw) => session.adapter.ingestStreamLine(raw),
+    startTurn: async (text = 'go') => {
+      void session.adapter.prompt(text);
+      await Promise.resolve();
+      await Promise.resolve();
+    },
+  };
 }
 
 const line = (ev: Json): string => JSON.stringify(ev);
 
-/** 手动 arm 回合（不经 prompt() 的真实 spawn）。 */
-function armTurn(as: AdapterInternals): void {
-  as.promptActive = true;
-  if (as.turnId < 1) as.turnId = 1;
-  as.turnDone = () => {
-    as.turnDone = undefined;
-    as.promptActive = false;
-  };
-}
-
 /** 发一条主线程 tool_use（进入在途账 + 已发卡台账）。 */
-function toolUse(as: AdapterInternals, id: string, name = 'Bash', input: Json = { command: 'npm test' }): void {
-  as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } }));
+function toolUse(h: Harness, id: string, name = 'Bash', input: Json = { command: 'npm test' }): void {
+  h.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } }));
 }
 
-function toolResult(as: AdapterInternals, id: string): void {
-  as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } }));
+function toolResult(h: Harness, id: string): void {
+  h.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } }));
 }
 
 const upserts = (events: EngineEvent[]): Array<Extract<EngineEvent, { type: 'tool.upsert' }>> =>
   events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
 
 afterEach(async () => {
-  for (const adapter of adapters.splice(0)) {
-    const as = adapter as unknown as AdapterInternals;
-    as.child = undefined;
-    await adapter.dispose().catch(() => undefined);
+  for (const s of sessions.splice(0)) {
+    await s.dispose().catch(() => undefined);
   }
   vi.restoreAllMocks();
 });
 
 describe('ClaudeAdapter tool_progress', () => {
-  it('在途工具：elapsed_time_seconds → content.elapsedMs，且不改 status/title', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('在途工具：elapsed_time_seconds → content.elapsedMs，且不改 status/title', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'tool-1');
     events.length = 0;
 
@@ -87,9 +84,10 @@ describe('ClaudeAdapter tool_progress', () => {
     expect(frames[0]!.title).toBeUndefined();
   });
 
-  it('heartbeat / 同值重复帧不重绘（同秒只发一帧）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('heartbeat / 同值重复帧不重绘（同秒只发一帧）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'tool-1');
     events.length = 0;
 
@@ -104,9 +102,10 @@ describe('ClaudeAdapter tool_progress', () => {
     expect(upserts(events)).toHaveLength(2);
   });
 
-  it('未知 tool_use_id 一律丢弃（绝不凭空建 pending 卡）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('未知 tool_use_id 一律丢弃（绝不凭空建 pending 卡）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     events.length = 0;
 
     as.handleLine(line({ type: 'tool_progress', tool_use_id: 'never-seen', tool_name: 'Bash', parent_tool_use_id: null, elapsed_time_seconds: 9 }));
@@ -114,9 +113,10 @@ describe('ClaudeAdapter tool_progress', () => {
     expect(upserts(events)).toHaveLength(0);
   });
 
-  it('已结束的工具（tool_result 已到）迟到进度被丢弃', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('已结束的工具（tool_result 已到）迟到进度被丢弃', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'tool-1');
     toolResult(as, 'tool-1');
     events.length = 0;
@@ -126,12 +126,14 @@ describe('ClaudeAdapter tool_progress', () => {
     expect(upserts(events)).toHaveLength(0);
   });
 
-  it('后台任务跨回合仍更新耗时（prompt 起点清空 toolCallSeen 后靠 bgTaskToolUses 放行）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('后台任务跨回合仍更新耗时（prompt 起点清空 toolCallSeen 后靠 bgTaskToolUses 放行）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn('turn 1');
     toolUse(as, 'bg-1', 'Bash', { command: 'sleep 60', run_in_background: true });
-    // 模拟下一回合 prompt() 起点：在途前台账被清空，但后台任务仍在跑。
-    as.toolCallSeen.clear();
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    // 真实下一回合 prompt() 起点清空在途前台账（bg-1 仅靠 bgTaskToolUses 放行）。
+    await as.startTurn('turn 2');
     events.length = 0;
 
     as.handleLine(line({ type: 'tool_progress', tool_use_id: 'bg-1', tool_name: 'Bash', parent_tool_use_id: null, elapsed_time_seconds: 20 }));
@@ -141,9 +143,10 @@ describe('ClaudeAdapter tool_progress', () => {
     expect(frames[0]).toMatchObject({ toolCallId: 'bg-1', content: { elapsedMs: 20_000 } });
   });
 
-  it('子代理内部工具的重试按 parent_tool_use_id 投到父卡（id 本身未发过卡）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('子代理内部工具的重试按 parent_tool_use_id 投到父卡（id 本身未发过卡）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'task-1', 'Task', { description: '审计', prompt: '审一审' });
     events.length = 0;
 
@@ -166,15 +169,15 @@ describe('ClaudeAdapter tool_progress', () => {
     expect(frames[0]!.content?.elapsedMs).toBeUndefined();
   });
 
-  it('子代理内部工具：elapsed 不上父卡；subagent_retry 投到父卡（中性字段）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('子代理内部工具：elapsed 不上父卡；subagent_retry 投到父卡（中性字段）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'task-1', 'Task', { description: '审计', prompt: '审一审' });
+    // 让内部工具 id 也在在途账里：否则删掉 parentId 路由块后，未知 id 守卫也会丢弃该帧，测试变成假绿。
+    toolUse(as, 'inner-1', 'Bash', { command: 'pwd' });
     events.length = 0;
 
-    // 让内部工具 id 也在在途账里：否则删掉 parentId 路由块后，未知 id 守卫也会
-    // 丢弃该帧，测试变成假绿（本用例要钉的是「路由」而不是「未知 id 丢弃」）。
-    as.toolCallSeen.add('inner-1');
     // 内部工具进度（带 parent）→ 不产生顶层 elapsed 帧。
     as.handleLine(line({
       type: 'tool_progress',
@@ -203,9 +206,10 @@ describe('ClaudeAdapter tool_progress', () => {
     });
   });
 
-  it('★ 重试恢复：后续不带 subagent_retry 的帧显式清键（徽标不永久滞留）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('★ 重试恢复：后续不带 subagent_retry 的帧显式清键（徽标不永久滞留）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'task-1', 'Task', { description: '审计', prompt: '审一审' });
     events.length = 0;
 
@@ -245,9 +249,10 @@ describe('ClaudeAdapter tool_progress', () => {
 });
 
 describe('ClaudeAdapter tool_use_summary', () => {
-  it('挂到 preceding_tool_use_ids 命中的最后一条卡上（content.groupSummary）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('挂到 preceding_tool_use_ids 命中的最后一条卡上（content.groupSummary）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'tool-a', 'Read', { file_path: 'a.ts' });
     toolUse(as, 'tool-b', 'Read', { file_path: 'b.ts' });
     events.length = 0;
@@ -269,9 +274,10 @@ describe('ClaudeAdapter tool_use_summary', () => {
     expect(frames[0]!.status).toBeUndefined();
   });
 
-  it('全部 id 都未发过卡 → 丢弃（不造卡）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('全部 id 都未发过卡 → 丢弃（不造卡）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     events.length = 0;
 
     as.handleLine(line({ type: 'tool_use_summary', summary: 'x', preceding_tool_use_ids: ['ghost-1', 'ghost-2'] }));
@@ -279,9 +285,10 @@ describe('ClaudeAdapter tool_use_summary', () => {
     expect(upserts(events)).toHaveLength(0);
   });
 
-  it('同一摘要重发只消费一次', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('同一摘要重发只消费一次', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'tool-a');
     events.length = 0;
 
@@ -292,9 +299,10 @@ describe('ClaudeAdapter tool_use_summary', () => {
     expect(upserts(events)).toHaveLength(1);
   });
 
-  it('空摘要视为缺席（不发帧）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('空摘要视为缺席（不发帧）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     toolUse(as, 'tool-a');
     events.length = 0;
 

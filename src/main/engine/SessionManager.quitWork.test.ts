@@ -3,8 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
-import { SessionManager } from './SessionManager';
-import type { RetryChain } from './lifecycle/retryChain';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManagerTestSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 import { markInterruptedOnQuit } from './sessionInterruptedOnQuit';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -23,64 +32,21 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-interface LiveSessionFixture {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-  starting?: Promise<void>;
-}
-
-interface SessionManagerInternals {
-  sessions: Map<string, LiveSessionFixture>;
-  goalStatus: Map<string, string>;
-  retryChains: Map<string, RetryChain>;
-  ensureRetryChain: (sessionId: string) => RetryChain;
-  dispatchingBegin: (sessionId: string) => void;
-  dispatchingEnd: (sessionId: string) => void;
-}
-
-function makeManager(): { manager: SessionManager; internals: SessionManagerInternals } {
-  const manager = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+function makeManager(): { manager: SessionManager; internals: SessionManagerTestSeam } {
+  const { sm: manager } = createTestSessionManager(state.dir, {
+    errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
+    notifications: { taskComplete: false, question: false, error: false },
+  });
   managers.push(manager);
-  return { manager, internals: manager as unknown as SessionManagerInternals };
+  return { manager, internals: sessionManagerSeam(manager) };
 }
 
 function meta(id: string, status: SessionMeta['status'] = 'idle'): SessionMeta {
-  return {
-    id,
-    engine: 'dsh',
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status,
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  };
+  return makeTestSessionMeta(id, 'dsh', { modelId: 'deepseek-chat', status });
 }
 
-function inject(internals: SessionManagerInternals, id: string, patch: Partial<LiveSessionFixture> = {}): LiveSessionFixture {
-  const session: LiveSessionFixture = {
-    meta: meta(id),
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-    ...patch,
-  };
+function inject(internals: SessionManagerTestSeam, id: string, patch: Partial<LiveSession> = {}): LiveSession {
+  const session = createTestLiveSession(meta(id), patch);
   internals.sessions.set(id, session);
   return session;
 }
@@ -95,12 +61,12 @@ describe('SessionManager.hasPendingWork', () => {
 
   it('protects an idle resident adapter by default but excludes it for quit inspection', () => {
     const { manager, internals } = makeManager();
-    inject(internals, 'resident', { adapter: {} });
+    inject(internals, 'resident', { adapter: makeFakeEngineAdapter() });
     expect(manager.hasPendingWork('resident')).toBe(true);
     expect(manager.hasPendingWork('resident', true)).toBe(false);
   });
 
-  it.each<[string, Partial<LiveSessionFixture>]>([
+  it.each<[string, Partial<LiveSession>]>([
     ['running', { meta: meta('active', 'running') }],
     ['starting status', { meta: meta('active', 'starting') }],
     ['starting lifecycle', { starting: Promise.resolve() }],
@@ -144,7 +110,7 @@ describe('SessionManager.hasPendingWork', () => {
     expect(manager.hasPendingWork('retry', true)).toBe(false);
   });
 
-  it.each(['paused', 'blocked', 'usageLimited', 'budgetLimited'])(
+  it.each(['paused', 'blocked', 'usageLimited', 'budgetLimited'] as const)(
     'does not treat %s goals as interruptible work but still protects residency',
     (status) => {
       const { manager, internals } = makeManager();
@@ -207,7 +173,7 @@ describe('markInterruptedOnQuit', () => {
     // 模拟 disposeAll 期间适配器把回合收成 closed + completedAt（Pi/dsh/opencode 路径）。
     live.meta.status = 'closed';
     live.meta.completedAt = Date.now();
-    await (first.manager as unknown as { persistMetasNow(): Promise<void> }).persistMetasNow();
+    await sessionManagerSeam(first.manager).persistMetasNow();
 
     const second = makeManager();
     const restored = second.manager.list().find((m) => m.id === 'running');

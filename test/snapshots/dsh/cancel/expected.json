@@ -153,6 +153,11 @@
               "kind": "sequenced",
               "values": {
                 "agentPreset": "<text:length=8>",
+                "agentTeam": {
+                  "enabled": false,
+                  "tasks": []
+                },
+                "conversationContinuation": null,
                 "goal": null,
                 "inbox": {
                   "next-step": [],
@@ -193,7 +198,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mwayi0it",
+            "sessionId": "wire-mwjthtd1",
             "updatedAt": "<ts>"
           }
         ],
@@ -217,6 +222,11 @@
               "kind": "sequenced",
               "values": {
                 "agentPreset": "<text:length=8>",
+                "agentTeam": {
+                  "enabled": false,
+                  "tasks": []
+                },
+                "conversationContinuation": null,
                 "goal": null,
                 "inbox": {
                   "next-step": [],
@@ -257,7 +267,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mwayi0it",
+            "sessionId": "wire-mwjthtd1",
             "updatedAt": "<ts>"
           }
         ],
@@ -335,7 +345,7 @@
       "raw": {
         "args": [
           "<text:length=13>",
-          1794331261303
+          1794867047659
         ],
         "event": "api-session/activity",
         "type": "emit"
@@ -367,7 +377,7 @@
       "seq": 12,
       "sessionId": "<sessionId>",
       "sourceKind": "runtime-context",
-      "text": "<text:length=827>",
+      "text": "<text:length=1039>",
       "time": "<ts>"
     },
     {
@@ -376,7 +386,7 @@
       "seq": 13,
       "sessionId": "<sessionId>",
       "sourceKind": "skill-catalog",
-      "text": "<text:length=3149>",
+      "text": "<text:length=4269>",
       "time": "<ts>"
     },
     {
@@ -398,14 +408,14 @@
       "time": "<ts>"
     },
     {
-      "attemptId": "wire-mwayi0it:1",
+      "attemptId": "wire-mwjthtd1:1",
       "kind": "thinkingDelta",
       "sessionId": "<sessionId>",
       "text": "<text:length=3>"
     },
     {
       "kind": "assistantSettled",
-      "seq": 22,
+      "seq": 21,
       "sessionId": "<sessionId>",
       "step": 1,
       "text": "",
@@ -429,7 +439,7 @@
     {
       "kind": "turnEnd",
       "reason": "aborted",
-      "seq": 24,
+      "seq": 23,
       "sessionId": "<sessionId>",
       "time": "<ts>",
       "turn": 1

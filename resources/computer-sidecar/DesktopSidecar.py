@@ -794,6 +794,90 @@ def capture_window(params):
     return result
 
 
+def _primary_screen_geometry(params, remaining_budget):
+    rx, ry, rw, rh = params.get("x"), params.get("y"), params.get("w"), params.get("h")
+    if all(isinstance(v, (int, float)) for v in (rx, ry, rw, rh)) and rw > 0 and rh > 0:
+        return int(round(rx)), int(round(ry)), int(round(rw)), int(round(rh))
+    if tool_ok("xrandr"):
+        try:
+            proc = subprocess.run(
+                ["xrandr", "--query"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(2.0, max(0.3, remaining_budget())),
+            )
+            if proc.returncode == 0:
+                import re
+                text = proc.stdout.decode("utf-8", errors="replace")
+                m = re.search(r"\bconnected\s+primary\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", text)
+                if m:
+                    return int(m.group(3)), int(m.group(4)), int(m.group(1)), int(m.group(2))
+        except Exception:
+            pass
+    if tool_ok("xdotool"):
+        try:
+            proc = subprocess.run(
+                ["xdotool", "getdisplaygeometry"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(2.0, max(0.3, remaining_budget())),
+            )
+            parts = proc.stdout.decode("utf-8", errors="replace").split()
+            if proc.returncode == 0 and len(parts) >= 2:
+                return 0, 0, int(parts[0]), int(parts[1])
+        except Exception:
+            pass
+    return None
+
+
+def capture_screen(params):
+    check_session()
+    require_tool("import")
+    deadline = time.monotonic() + 9.0
+    rem = lambda: max(0.5, deadline - time.monotonic())
+    raw_max = params.get("maxDim")
+    max_dim = int(raw_max) if isinstance(raw_max, (int, float)) else SHOT_MAX_DIM
+    max_dim = max(64, min(4096, max_dim))
+    geom = _primary_screen_geometry(params, rem)
+    cmd = ["import", "-window", "root"]
+    if geom is not None:
+        gx, gy, gw, gh = geom
+        cmd += ["-crop", f"{gw}x{gh}+{gx}+{gy}", "+repage"]
+    cmd += ["-resize", f"{max_dim}x{max_dim}>", "-quality", str(SHOT_JPEG_QUALITY), "jpeg:-"]
+    proc = run_tool(cmd, timeout=rem())
+    if proc.returncode != 0 or not proc.stdout:
+        raise ToolError("主屏截图失败")
+    jpeg = proc.stdout
+    w, h = (geom[2], geom[3]) if geom is not None else (0, 0)
+    scale = min(1.0, max_dim / max(w, h)) if (w > 0 and h > 0) else 1.0
+    img_w = max(1, round(w * scale)) if w > 0 else 0
+    img_h = max(1, round(h * scale)) if h > 0 else 0
+    blank = False
+    if tool_ok("identify"):
+        try:
+            proc2 = subprocess.run(
+                ["identify", "-format", "%w %h %[fx:standard_deviation]", "jpeg:-"],
+                input=jpeg, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=rem(),
+            )
+            parts = proc2.stdout.decode("utf-8", errors="replace").split()
+            if proc2.returncode == 0 and len(parts) >= 3:
+                img_w, img_h = int(parts[0]), int(parts[1])
+                blank = float(parts[2]) < 0.01
+        except Exception:
+            pass
+    if w <= 0 or h <= 0:
+        w, h = img_w, img_h
+    if w <= 0 or h <= 0 or img_w <= 0 or img_h <= 0:
+        raise ToolError("无法确定主屏截图尺寸")
+    import base64
+    result = {
+        "image": base64.b64encode(jpeg).decode("ascii"),
+        "w": w,
+        "h": h,
+        "imgW": img_w,
+        "imgH": img_h,
+    }
+    if blank:
+        result["blank"] = True
+    return result
+
+
 def get_screen_size():
     check_session()
     proc = run_tool(["xdotool", "getdisplaygeometry"])
@@ -848,6 +932,8 @@ def launch(params):
 # ------------------------------------------------------------ 协议主循环
 
 def dispatch(method, params):
+    if method == "capture_screen":
+        return capture_screen(params)
     if method == "capture_window":
         return capture_window(params)
     if method in ("get_tree", "tree"):

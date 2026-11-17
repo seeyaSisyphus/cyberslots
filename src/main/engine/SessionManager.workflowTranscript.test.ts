@@ -18,28 +18,26 @@ const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 1_000_000 }));
 
-import type { SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
-import { SessionManager } from './SessionManager';
+import type { SessionMeta, ToolCallContent, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { FacetedEngineAdapter } from './EngineAdapter';
+import type { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
 
 async function quiesce(sm: SessionManager): Promise<void> {
-  const priv = sm as unknown as {
-    persistMetasTimer: ReturnType<typeof setTimeout> | null;
-    persistUsageCacheTimer: ReturnType<typeof setTimeout> | null;
-    warmupUsageRowCacheTimer: ReturnType<typeof setTimeout> | null;
-    metaWriteChain: Promise<void>;
-    persistUsageCacheChain: Promise<void>;
-  };
-  for (const key of ['persistMetasTimer', 'persistUsageCacheTimer', 'warmupUsageRowCacheTimer'] as const) {
-    if (priv[key]) {
-      clearTimeout(priv[key]!);
-      priv[key] = null;
-    }
-  }
-  await priv.metaWriteChain.catch(() => undefined);
-  await priv.persistUsageCacheChain.catch(() => undefined);
+  const seam = sessionManagerSeam(sm);
+  seam.clearPersistTimers();
+  await seam.metaWriteChain.catch(() => undefined);
+  await seam.persistUsageCacheChain.catch(() => undefined);
 }
 
 beforeEach(() => {
@@ -53,67 +51,37 @@ afterEach(async () => {
 });
 
 function makeSM(): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
+  const { sm } = createTestSessionManager(state.dir, {
     workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
     engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
     mcpServers: [],
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  });
   managers.push(sm);
   return sm;
 }
 
-/**
- * 给已构造的 SessionManager 换一个 dsh 宿主桩：`Object.defineProperty` 直接覆盖只读私有字段，
- * 不引入任何新类型断言（引擎旁路棘轮按**源码里的断言文本**计数，改写构造实参会被判新增）。
- */
+/** 换一个 dsh 宿主桩：Reflect.set 直接覆盖私有字段，不引入类型断言。 */
 function withDshHost(sm: SessionManager, host: unknown): void {
-  Object.defineProperty(sm, 'dshHost', { value: host, configurable: true });
+  Reflect.set(sm, 'dshHost', host);
 }
 
 function metaOf(id: string, parentSessionFile: string): SessionMeta {
-  return {
-    id,
-    engine: 'omp',
-    title: id,
+  return makeTestSessionMeta(id, 'omp', {
     cwd: state.dir,
-    chatMode: 'chat',
     modelId: 'wb/g:deepseek-flash',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
     engineSessionId: parentSessionFile,
-  } as SessionMeta;
+  });
 }
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-function injectSession(sm: SessionManager, meta: SessionMeta, adapter?: unknown): Live {
-  const live: Live = { meta, adapter, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
-  return live;
+function injectSession(
+  sm: SessionManager,
+  meta: SessionMeta,
+  adapter?: Partial<FacetedEngineAdapter>,
+): void {
+  sessionManagerSeam(sm).sessions.set(
+    meta.id,
+    createTestLiveSession(meta, { adapter: makeFakeEngineAdapter(adapter), adapterLastUsedAt: 0 }),
+  );
 }
 
 function sessionEntry(message: Record<string, unknown>, ts: number): Record<string, unknown> {
@@ -148,7 +116,12 @@ function writeSession(file: string, entries: readonly unknown[]): void {
   writeFileSync(file, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
 }
 
-function taskCard(sessionFile: string, extra: Record<string, unknown> = {}): UnifiedMessage {
+type TaskCardMessage = Extract<UnifiedMessage, { kind: 'tool_call' }>;
+
+function taskCard(
+  sessionFile: string,
+  extra: Partial<NonNullable<ToolCallContent['subagent']>> = {},
+): TaskCardMessage {
   return {
     kind: 'tool_call',
     id: 'm1',
@@ -162,14 +135,11 @@ function taskCard(sessionFile: string, extra: Record<string, unknown> = {}): Uni
       taskPrompt: 'CARD_PROMPT',
       subagent: { transcriptIds: ['SubA'], sessionFile, ...extra },
     },
-  } as UnifiedMessage;
+  };
 }
 
 function appendCard(sm: SessionManager, card: UnifiedMessage): void {
-  (sm as unknown as { messageStore: { append(sessionId: string, msg: UnifiedMessage): void } }).messageStore.append(
-    's1',
-    card,
-  );
+  sessionManagerSeam(sm).messageStore.append('s1', card);
 }
 
 describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
@@ -283,7 +253,7 @@ describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
     appendCard(sm, {
       ...taskCard(sub),
       content: { taskPrompt: 'CARD_PROMPT', subagent: {} },
-    } as UnifiedMessage);
+    });
 
     const r = await sm.workflowAgentTranscript('s1', 'm1', 'SubA');
     expect(r.source).toBe('file');
@@ -304,7 +274,11 @@ describe('SessionManager.workflowAgentTranscript（引擎分流 / 抬窗 / 截�
   ];
 
   const dshMeta = (engineSessionId = 'sess-1'): SessionMeta =>
-    ({ ...metaOf('s1', ''), engine: 'dsh', engineSessionId }) as SessionMeta;
+    makeTestSessionMeta('s1', 'dsh', {
+      cwd: state.dir,
+      modelId: 'wb/g:deepseek-flash',
+      engineSessionId,
+    });
 
   it('★ dsh 无 transcriptDir：走官方 session/follow 子代理地址，并显式抬窗到 500 条', async () => {
     const readSubagentSnapshot = vi.fn(
@@ -346,7 +320,7 @@ describe('SessionManager.workflowAgentTranscript（引擎分流 / 抬窗 / 截�
     const readSubagentSnapshot = vi.fn(async () => ({ cursor: 3, events: DSH_EVENTS, hasMore: false }));
     const sm = makeSM();
     withDshHost(sm, { readSubagentSnapshot });
-    injectSession(sm, { ...metaOf('s1', ''), engine: 'codex' } as SessionMeta);
+    injectSession(sm, makeTestSessionMeta('s1', 'codex', { cwd: state.dir, modelId: 'wb/g:deepseek-flash' }));
 
     const r = await sm.workflowAgentTranscript('s1', 'no-such-card', 'agent-1');
 

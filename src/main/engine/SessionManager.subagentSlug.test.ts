@@ -16,8 +16,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineId, SessionMeta } from '@shared/types';
-import { SessionManager } from './SessionManager';
+import type { EngineId, PartialEngineMap, SessionMeta, SubagentRole } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -32,60 +39,27 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function makeSM(roles: Record<string, unknown> = {}): { sm: SessionManager; settings: Record<string, unknown> } {
-  const settings: Record<string, unknown> = {
-    cnyRate: 7.2,
-    workspaces: [],
+function makeSM(roles: PartialEngineMap<SubagentRole[]> = {}): SessionManager {
+  return createTestSessionManager(state.dir, {
     engineDefaults: {},
     subagentRoles: roles,
-    kimiSubagentModel: undefined,
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    { setSubagentConfigProvider: vi.fn(), stop: vi.fn() } as never,
-    {} as never,
-    { setSecondaryModelProvider: vi.fn(), stop: vi.fn() } as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-  return { sm, settings };
+  }).sm;
 }
 
 function metaOf(id: string, engine: EngineId, over?: Partial<SessionMeta>): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'work',
-    modelId: '',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 0,
-    updatedAt: 0,
-    pinned: false,
-    ...over,
-  };
+  return makeTestSessionMeta(id, engine, { chatMode: 'work', createdAt: 0, updatedAt: 0, ...over });
 }
 
 function inject(sm: SessionManager, meta: SessionMeta): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(meta.id, {
-    meta,
-    adapter: undefined,
-    adapterLastUsedAt: 0,
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  sessionManagerSeam(sm).sessions.set(meta.id, createTestLiveSession(meta, { adapterLastUsedAt: 0 }));
 }
 
 const defsOf = (sm: SessionManager, meta: SessionMeta): Array<{ slug: string; model?: string }> =>
-  (sm as unknown as { resolveSubagentDefs: (m: SessionMeta) => Array<{ slug: string; model?: string }> }).resolveSubagentDefs(meta);
+  sessionManagerSeam(sm).resolveSubagentDefs(meta);
 
 describe('会话级子代理模型：内置角色准入', () => {
   it('未存过的内置角色可写（UI 列出的行必须都可点）', async () => {
-    const { sm } = makeSM({});
+    const sm = makeSM({});
     const meta = metaOf('a', 'omp');
     inject(sm, meta);
 
@@ -97,7 +71,7 @@ describe('会话级子代理模型：内置角色准入', () => {
   });
 
   it('真正不存在的 slug 仍须拒绝（不写脏 meta）', async () => {
-    const { sm } = makeSM({});
+    const sm = makeSM({});
     const meta = metaOf('a', 'omp');
     inject(sm, meta);
 
@@ -107,7 +81,7 @@ describe('会话级子代理模型：内置角色准入', () => {
   });
 
   it('已存自定义角色照常可写', async () => {
-    const { sm } = makeSM({ 'omp': [{ slug: 'mine', displayName: 'Mine', description: '', prompt: '', model: 'inherit' }] });
+    const sm = makeSM({ omp: [{ slug: 'mine', displayName: 'Mine', description: '', prompt: '', model: 'inherit' }] });
     const meta = metaOf('a', 'omp');
     inject(sm, meta);
 
@@ -116,7 +90,7 @@ describe('会话级子代理模型：内置角色准入', () => {
   });
 
   it('全局作用域引擎（opencode）仍拒绝会话级覆盖', async () => {
-    const { sm } = makeSM({});
+    const sm = makeSM({});
     const meta = metaOf('a', 'opencode');
     inject(sm, meta);
 
@@ -126,7 +100,7 @@ describe('会话级子代理模型：内置角色准入', () => {
   /** 桌面选择器排除 claude 的 default 槽位，移动端曾把它端上来：写进 meta 后会被
    *  原样塞进 initialize.agents 的 model（AgentDefinition 非法），可能整帧被拒。 */
   it('非法模型值（claude 的 default 槽位）拒绝且不写脏 meta；合法槽位放行', async () => {
-    const { sm } = makeSM({
+    const sm = makeSM({
       claude: [{ slug: 'explorer', displayName: 'E', description: 'd', prompt: 'p', model: 'inherit' }],
     });
     const meta = metaOf('a', 'claude');
@@ -144,15 +118,15 @@ describe('会话级子代理模型：内置角色准入', () => {
  *  合并态 + 会话覆盖，否则会话面板改的模型永远进不了进程。 */
 describe('codex spawn 参数：子代理覆盖投影', () => {
   const argsOf = (sm: SessionManager, meta: SessionMeta): string[] =>
-    (sm as unknown as { codexSubagentOverrideArgs: (m: SessionMeta) => string[] }).codexSubagentOverrideArgs(meta);
+    sessionManagerSeam(sm).codexSubagentOverrideArgs(meta);
 
   it('零配置不注入任何角色（零配置零行为变化）', () => {
-    const { sm } = makeSM({});
+    const sm = makeSM({});
     expect(argsOf(sm, metaOf('a', 'codex'))).toEqual([]);
   });
 
   it('会话级覆盖必须落进 spawn 参数', () => {
-    const { sm } = makeSM({});
+    const sm = makeSM({});
     const meta = metaOf('a', 'codex', { subagentOverrides: { codex: { explorer: 'gpt-5-codex' } } });
 
     const args = argsOf(sm, meta);
@@ -168,7 +142,7 @@ describe('codex spawn 参数：子代理覆盖投影', () => {
   });
 
   it('未改动的内置角色不注入（不得用空壳覆盖 codex 原生角色指令）', () => {
-    const { sm } = makeSM({});
+    const sm = makeSM({});
     const meta = metaOf('a', 'codex', { subagentOverrides: { codex: { explorer: 'gpt-5-codex' } } });
 
     const joined = argsOf(sm, meta).join(' ');

@@ -18,9 +18,16 @@ const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 import type { FacetedEngineAdapter } from './EngineAdapter';
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import type { UnifiedMessage } from '@shared/types';
 import { worktreeService } from '../worktree/WorktreeService';
 import { projectMetasForBroadcast, SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -32,45 +39,25 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    {
-      get: () => ({
-        cnyRate: 7.2,
-        workspaceAutoTrust: true,
-        workspaces: [],
-        engineDefaults: {},
-        browserUse: { enabled: false },
-        computerUse: undefined,
-        mcpManager: false,
-        mcpServers: [],
-        errorRetry: { enabled: false },
-        notifications: { taskComplete: false, error: false },
-      }),
-    } as never,
-    {} as never, {} as never, {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never, { entries: () => [], record: () => undefined } as never,
-  );
-}
-
-interface Internals {
-  sessions: Map<string, { meta: SessionMeta; adapter?: unknown }>;
-  messageStore: { append: (s: string, m: UnifiedMessage) => void; get: (s: string) => UnifiedMessage[] };
+  const { sm } = createTestSessionManager(state.dir);
+  return sm;
 }
 
 /** 注入父会话：已就绪的适配器（桩）—— fork 采集只走它的 forkSource。
  *  不传 adapter = 冷会话，用来证明忙时 fork 不会冷唤醒源引擎。 */
-function injectParent(sm: SessionManager, adapter?: Partial<FacetedEngineAdapter>): Internals {
-  const it = sm as unknown as Internals;
-  const meta = {
-    id: 'p1', engine: 'codex', title: '父', cwd: 'D:/x', chatMode: 'work', modelId: 'gpt-x',
-    permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false,
+function injectParent(sm: SessionManager, adapter?: Partial<FacetedEngineAdapter>) {
+  const seam = sessionManagerSeam(sm);
+  const meta = makeTestSessionMeta('p1', 'codex', {
+    title: '父',
+    cwd: 'D:/x',
+    chatMode: 'work',
+    modelId: 'gpt-x',
     engineSessionId: 'thread-parent',
-  } as SessionMeta;
-  it.sessions.set('p1', { meta, adapter });
-  it.messageStore.append('p1', { kind: 'user', id: 'u1', turnId: 1, text: '问', createdAt: 1 });
-  it.messageStore.append('p1', { kind: 'text', id: 'a1', turnId: 1, text: '答', streaming: false, createdAt: 1 });
-  return it;
+  });
+  seam.sessions.set('p1', createTestLiveSession(meta, { adapter: adapter && makeFakeEngineAdapter(adapter) }));
+  seam.messageStore.append('p1', { kind: 'user', id: 'u1', turnId: 1, text: '问', createdAt: 1 });
+  seam.messageStore.append('p1', { kind: 'text', id: 'a1', turnId: 1, text: '答', streaming: false, createdAt: 1 });
+  return seam;
 }
 
 const branchNotes = (sm: SessionManager, id: string): string[] =>
@@ -305,11 +292,15 @@ describe('SessionManager.fork · 派生前置判据', () => {
 
 describe('projectMetasForBroadcast · 惰性分叉标记不外泄', () => {
   it('★ forkPendingFromId / forkPendingLastTurnId 不进广播（落盘保留）', () => {
-    const meta = {
-      id: 'b1', engine: 'codex', title: '分支', cwd: 'D:/x', chatMode: 'work', modelId: 'gpt-x',
-      permissionMode: 'default', planMode: false, status: 'closed', createdAt: 1, updatedAt: 1, pinned: false,
-      forkPendingFromId: 'thread-parent', forkPendingLastTurnId: 'turn-done',
-    } as SessionMeta;
+    const meta = makeTestSessionMeta('b1', 'codex', {
+      title: '分支',
+      cwd: 'D:/x',
+      chatMode: 'work',
+      modelId: 'gpt-x',
+      status: 'closed',
+      forkPendingFromId: 'thread-parent',
+      forkPendingLastTurnId: 'turn-done',
+    });
     const projected = projectMetasForBroadcast([meta])[0]!;
     expect(projected.forkPendingFromId).toBeUndefined();
     expect(projected.forkPendingLastTurnId).toBeUndefined();

@@ -1,3 +1,4 @@
+import { FakeDshCatalogService, FakeDshHost, FakeOpencodeHost } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 /**
  * modelContextWindow 单测：目录 slug 与「用户实际选定的 model 值」不同形时的兜底。
  *
@@ -8,7 +9,7 @@
  * 也是窗口的函数）。用户看到的正是「对话框里目标窗口显示 ——，且没有第三档」。
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   catalogEntryBySlug,
@@ -78,29 +79,25 @@ describe('windowByCatalogSlug（精确优先 + 唯一后缀兜底）', () => {
 describe('resolveModelContextWindow：dsh / opencode 的唯一后缀兜底', () => {
   it('dsh：短名经唯一后缀命中目录条目（目录本身不声明窗口时仍返回 undefined）', async () => {
     // 测试缝：只用到 get() 的目录面；DshCatalogService 的其余成员与本用例无关。
-    const deps = {
-      dshCatalog: {
-        get: async () => ({
-          models: [{ slug: 'deepseek-official/deepseek-flash', contextWindow: 1_000_000 }],
-          presets: [],
-        }),
-      },
-    } as unknown as ModelContextWindowDeps;
+    const dshCatalog = new FakeDshCatalogService(new FakeDshHost());
+    vi.spyOn(dshCatalog, 'get').mockResolvedValue({
+      models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash', contextWindow: 1_000_000 }],
+      presets: [],
+    });
+    const deps: ModelContextWindowDeps = { dshCatalog };
     const window = await resolveModelContextWindow('dsh', 'deepseek-flash', deps);
     expect(window).toBe(1_000_000);
   });
 
   it('opencode：短名经唯一后缀命中目录条目', async () => {
     // 测试缝：只用到 getCatalog() 的宿主面；其余成员与本用例无关。
-    const deps = {
-      opencodeHost: {
-        getCatalog: async () => ({
-          models: [{ slug: 'opencode/exists', contextWindow: 200_000 }],
-          defaults: {},
-          settled: true,
-        }),
-      },
-    } as unknown as ModelContextWindowDeps;
+    const opencodeHost = new FakeOpencodeHost();
+    opencodeHost.setCatalog({
+      models: [{ slug: 'opencode/exists', providerID: 'opencode', providerName: 'OpenCode', modelID: 'exists', contextWindow: 200_000 }],
+      defaults: {},
+      settled: true,
+    });
+    const deps: ModelContextWindowDeps = { opencodeHost };
     const window = await resolveModelContextWindow('opencode', 'exists', deps);
     expect(window).toBe(200_000);
   });

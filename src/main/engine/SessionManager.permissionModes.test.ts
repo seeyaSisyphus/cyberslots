@@ -25,8 +25,17 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 // 目录解析不可用：本文件只考权限档，窗口恒 0（fork/切引擎走「诚实未知」分支）。
 vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 0 }));
 
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
@@ -39,103 +48,37 @@ beforeEach(() => {
 afterEach(async () => {
   // 200ms 防抖落盘：先停定时器、排空写链，再删目录（否则 rename 报 ENOENT 噪音）。
   for (const sm of managers.splice(0)) {
-    const priv = sm as unknown as {
-      persistMetasTimer: ReturnType<typeof setTimeout> | null;
-      metaWriteChain: Promise<void>;
-    };
-    if (priv.persistMetasTimer) {
-      clearTimeout(priv.persistMetasTimer);
-      priv.persistMetasTimer = null;
-    }
-    await priv.metaWriteChain.catch(() => undefined);
+    const seam = sessionManagerSeam(sm);
+    seam.clearPersistTimers();
+    await seam.metaWriteChain.catch(() => undefined);
   }
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
-interface LiveSessionLike {
-  meta: SessionMeta;
-  adapter?: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-  starting?: Promise<void>;
-}
-
-interface Internals {
-  sessions: Map<string, LiveSessionLike>;
-  startRuntime: (s: LiveSessionLike) => Promise<void>;
-}
-
-const internals = (sm: SessionManager): Internals => sm as unknown as Internals;
-
 /** 只考 meta 组装/迁移：create 的后台 spawn 一律 stub，绝不真起引擎。 */
 function stubNoSpawn(sm: SessionManager): void {
-  internals(sm).startRuntime = async () => undefined;
+  sessionManagerSeam(sm).setStartRuntime(async () => undefined);
 }
 
-function makeSM(overrides: Record<string, unknown> = {}): SessionManager {
-  const values: Record<string, unknown> = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [],
-    engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-    errorRetry: { enabled: false },
-    notifications: { taskComplete: false, error: false },
-    defaultPermissionMode: 'default',
-    defaultPlanMode: false,
-    ...overrides,
-  };
-  const settings = {
-    get: () => values,
-    set: (patch: Record<string, unknown>) => {
-      Object.assign(values, patch);
-      return values;
-    },
-  };
-  const sm = new SessionManager(
-    settings as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+function makeSM(overrides: Partial<AppSettings> = {}): SessionManager {
+  const { sm } = createTestSessionManager(state.dir, { mcpManager: false, ...overrides });
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, engine: SessionMeta['engine'], partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'base-model',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-    ...partial,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId: 'base-model', ...partial });
 }
 
-function injectSession(sm: SessionManager, meta: SessionMeta, adapter?: unknown): LiveSessionLike {
-  const live: LiveSessionLike = { meta, adapter, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 };
-  internals(sm).sessions.set(meta.id, live);
+function injectSession(sm: SessionManager, meta: SessionMeta, adapter?: FacetedEngineAdapter): LiveSession {
+  const live = createTestLiveSession(meta, { adapter });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
 /** 历史直接写进 messageStore（不落盘、不跑 reconcile）：带历史切引擎走新建分支路径。 */
 function seedMessages(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
-  const store = (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore;
+  const store = sessionManagerSeam(sm).messageStore;
   for (const m of messages) store.append(id, m);
 }
 
@@ -184,7 +127,7 @@ describe('写入口：未启动 adapter 也不得写入不支持的档', () => {
 
     await expect(sm.setMode(meta.id, 'auto')).rejects.toThrow(/不支持权限模式 auto/);
     await expect(sm.setMode(meta.id, 'yolo')).rejects.toThrow(/不支持权限模式 yolo/);
-    expect(internals(sm).sessions.get(meta.id)?.meta.permissionMode).toBe('default');
+    expect(sessionManagerSeam(sm).sessions.get(meta.id)?.meta.permissionMode).toBe('default');
 
     await expect(sm.setMode(meta.id, 'default')).resolves.toBe('default');
   });
@@ -195,7 +138,7 @@ describe('写入口：未启动 adapter 也不得写入不支持的档', () => {
     const meta = await sm.create({ engine: 'codex', cwd: '' });
 
     await expect(sm.setMode(meta.id, 'auto')).resolves.toBe('auto');
-    expect(internals(sm).sessions.get(meta.id)?.meta.permissionMode).toBe('auto');
+    expect(sessionManagerSeam(sm).sessions.get(meta.id)?.meta.permissionMode).toBe('auto');
   });
 });
 
@@ -219,7 +162,7 @@ describe('恢复：旧盘残留档在载入时收敛', () => {
 
     // 迁移必须随防抖落盘：否则下次启动又从旧盘读到 auto。
     await new Promise((r) => setTimeout(r, 350));
-    await (sm as unknown as { metaWriteChain: Promise<void> }).metaWriteChain;
+    await sessionManagerSeam(sm).metaWriteChain;
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
     expect(onDisk.find((m) => m.id === 'pi-auto')?.permissionMode).toBe('default');
     expect(onDisk.find((m) => m.id === 'pi-yolo')?.permissionMode).toBe('default');
@@ -230,9 +173,7 @@ describe('恢复：旧盘残留档在载入时收敛', () => {
 describe('fork / 切引擎：按目标引擎值域收敛', () => {
   it('旧盘 Pi 源会话（meta.auto）fork 后分支为 default', async () => {
     const sm = makeSM();
-    injectSession(sm, metaOf('s1', 'pi', { permissionMode: 'auto', modelId: 'pi/model' }), {
-      dispose: async () => undefined,
-    });
+    injectSession(sm, metaOf('s1', 'pi', { permissionMode: 'auto', modelId: 'pi/model' }), makeFakeEngineAdapter());
 
     const forked = await sm.fork('s1');
 
@@ -241,9 +182,7 @@ describe('fork / 切引擎：按目标引擎值域收敛', () => {
 
   it('对照：codex(auto) fork 后分支仍为 auto', async () => {
     const sm = makeSM();
-    injectSession(sm, metaOf('s1', 'codex', { permissionMode: 'auto', modelId: 'gpt-x' }), {
-      dispose: async () => undefined,
-    });
+    injectSession(sm, metaOf('s1', 'codex', { permissionMode: 'auto', modelId: 'gpt-x' }), makeFakeEngineAdapter());
 
     const forked = await sm.fork('s1');
 

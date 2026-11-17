@@ -39,10 +39,16 @@ vi.mock('./codec', async (importOriginal) => {
     },
     materialize: () => '',
   };
-  return { ...real, codecFor: (engine: string) => (engine === 'kimi' ? fake : real.codecFor(engine as never)) };
+  return { ...real, codecFor: (engine: string) => (engine === 'kimi' ? fake : real.codecFor(engine as EngineId)) };
 });
 
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -58,45 +64,19 @@ afterEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
+  const { sm } = createTestSessionManager(state.dir, {
     engineDefaults: { kimi: { modelId: 'kimi-k2' } },
-    browserUse: { enabled: false },
-    computerUse: undefined,
     mcpManager: false,
-    mcpServers: [],
-  };
-  return new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  });
+  return sm;
 }
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'sonnet',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId: 'sonnet' });
 }
 
 function seedMessages(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
-  const store = (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore;
+  const store = sessionManagerSeam(sm).messageStore;
   for (const m of messages) store.append(id, m);
 }
 
@@ -110,13 +90,7 @@ function historyWithImages(chars: number, images: number): UnifiedMessage[] {
 }
 
 function injectSource(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, 'claude'),
-    adapter: undefined,
-    adapterLastUsedAt: 0,
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(metaOf(id, 'claude')));
   seedMessages(sm, id, messages);
 }
 
@@ -141,10 +115,10 @@ describe('原生交接失败回落文本种子：实际种子可投递性（C4�
     // 8 图 × 1600 = 12.8k tokens > 10k 窗口（真 native over，放行）；
     // 文本下界只有 100 字符、图片只渲染路径 → 实际种子远小于 7,500。
     injectSource(sm, 's1', historyWithImages(100, 8));
-    const before = (sm as unknown as { sessions: Map<string, unknown> }).sessions.size;
+    const before = sessionManagerSeam(sm).sessions.size;
 
     const created = await sm.forkToEngine('s1', 'kimi');
-    expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(before + 1);
+    expect(sessionManagerSeam(sm).sessions.size).toBe(before + 1);
     expect(created.contextSeed!.length).toBeLessThanOrEqual(7_500);
     expect(created.contextSeed).toContain('/tmp/native-over-7.png');
   });
@@ -153,9 +127,9 @@ describe('原生交接失败回落文本种子：实际种子可投递性（C4�
     const sm = makeSM();
     // 文本 8,000 字符 > 7,500 可用窗口 → 早闸拒绝。
     injectSource(sm, 's1', historyWithImages(8_000, 8));
-    const before = (sm as unknown as { sessions: Map<string, unknown> }).sessions.size;
+    const before = sessionManagerSeam(sm).sessions.size;
 
     await expect(sm.forkToEngine('s1', 'kimi')).rejects.toThrow(/全量文本种子超过可投递上限/);
-    expect((sm as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(before);
+    expect(sessionManagerSeam(sm).sessions.size).toBe(before);
   });
 });

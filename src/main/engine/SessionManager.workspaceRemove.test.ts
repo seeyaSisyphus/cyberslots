@@ -16,10 +16,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionMeta, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, SessionMeta, WorkspaceInfo } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
-const state = vi.hoisted(() => ({ dir: '', settings: {} as Record<string, unknown> }));
+const state = vi.hoisted(() => ({ dir: '' }));
 
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
@@ -39,55 +46,27 @@ const WS: WorkspaceInfo = {
   createdAt: 1,
 };
 
-/** settings 桩：`set` 把补丁并进当前快照并回传新快照（与真实 SettingsStore 同形）。 */
-function makeSM(initial: Record<string, unknown>): { sm: SessionManager; current: () => Record<string, unknown> } {
-  state.settings = { ...initial };
-  const store = {
-    get: () => state.settings,
-    set: (patch: Record<string, unknown>) => {
-      state.settings = { ...state.settings, ...patch };
-      return state.settings;
-    },
-  };
-  const sm = new SessionManager(
-    store as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-  return { sm, current: () => state.settings };
+/** settings 桩：FakeSettingsStore 的 `set` 把补丁并进当前快照并回传新快照（与真实 SettingsStore 同形）。 */
+function makeSM(initial: Partial<AppSettings>) {
+  return createTestSessionManager(state.dir, initial);
 }
 
 function metaOf(id: string, extra: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine: 'kimi',
-    title: id,
+  return makeTestSessionMeta(id, 'kimi', {
     cwd: 'D:\\repo\\alpha',
     chatMode: 'work',
     modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
     ...extra,
-  } as SessionMeta;
+  });
 }
 
 function injectSession(sm: SessionManager, meta: SessionMeta): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(meta.id, {
-    meta,
-    adapter: { dispose: async () => undefined },
-  });
+  sessionManagerSeam(sm).sessions.set(meta.id, createTestLiveSession(meta, { adapter: makeFakeEngineAdapter() }));
 }
 
 describe('SessionManager.workspaceRemove 语义', () => {
   it('只摘掉命名分组实体；绑定会话的 workspaceId / workspaceRoots 快照原样保留', () => {
-    const { sm, current } = makeSM({ workspaces: [WS] });
+    const { sm, settings } = makeSM({ workspaces: [WS] });
     // 两个会话都绑定该工作区：一个 active 落在第一个目录，一个落在第二个。
     injectSession(sm, metaOf('s1', { workspaceId: WS.id, workspaceRoots: [...WS.folders] }));
     injectSession(sm, metaOf('s2', { workspaceId: WS.id, workspaceRoots: [...WS.folders], cwd: 'D:\\repo\\beta' }));
@@ -96,7 +75,7 @@ describe('SessionManager.workspaceRemove 语义', () => {
 
     // ① 实体消失（这是它唯一删掉的东西）。
     expect(next.workspaces).toEqual([]);
-    expect(current().workspaces).toEqual([]);
+    expect(settings.get().workspaces).toEqual([]);
     // ② 会话一个不少，且工作目录快照完全没被动过 —— 任务可以继续跑。
     const byId = new Map(sm.list().map((m) => [m.id, m]));
     const s1 = byId.get('s1');
@@ -112,11 +91,11 @@ describe('SessionManager.workspaceRemove 语义', () => {
 
   it('不存在的 id 是幂等空操作（不抛错、其它实体不受影响）', () => {
     const other: WorkspaceInfo = { id: 'ws-2', name: 'docs', folders: ['D:\\docs'], createdAt: 2 };
-    const { sm, current } = makeSM({ workspaces: [WS, other] });
+    const { sm, settings } = makeSM({ workspaces: [WS, other] });
 
     const next = sm.workspaceRemove('ws-gone');
 
     expect(next.workspaces).toEqual([WS, other]);
-    expect(current().workspaces).toEqual([WS, other]);
+    expect(settings.get().workspaces).toEqual([WS, other]);
   });
 });

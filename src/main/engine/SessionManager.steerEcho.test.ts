@@ -20,6 +20,13 @@ import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
 
 import { compatAudit } from './compatAudit';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -39,80 +46,31 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    {
-      get: () =>
-        ({
-          cnyRate: 7.2,
-          workspaces: [],
-          engineDefaults: {},
-          browserUse: { enabled: false },
-          mcpManager: false,
-          mcpServers: [],
-          errorRetry: { enabled: false },
-          notifications: { taskComplete: false, error: false },
-        }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
-}
-
-interface SmInternals {
-  sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
-  onEngineEvent: (sessionId: string, event: EngineEvent) => void;
-  forward: (sessionId: string, event: EngineEvent) => void;
-  steerEcho: { hasPending(sessionId: string): boolean };
-}
-
-function internals(sm: SessionManager): SmInternals {
-  return sm as unknown as SmInternals;
+  return makeTestSessionMeta(id, engine, { cwd: '', chatMode: 'chat', modelId: 'deepseek-chat' });
 }
 
 /** 注入 claude 会话：steerConfirmable + steer 成功（cwd='' 跳过 markPrompt）。 */
 function injectConfirmableSession(sm: SessionManager, id: string): void {
-  internals(sm).sessions.set(id, {
-    meta: metaOf(id, 'claude'),
-    adapter: {
-      steer: vi.fn(async () => true),
-      steerConfirmable: true,
-      dispose: async () => undefined,
-    },
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
+  const adapter = makeFakeEngineAdapter({
+    steer: vi.fn(async () => true),
+    steerConfirmable: true,
+    dispose: async () => undefined,
   });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(metaOf(id, 'claude'), { adapter }));
 }
 
 /** 捕获 forward 的下发事件（tracker 的 host.forward 是晚绑定，替换即生效）。 */
 function captureForward(sm: SessionManager): Array<{ sessionId: string; event: EngineEvent }> {
   const forwarded: Array<{ sessionId: string; event: EngineEvent }> = [];
-  internals(sm).forward = (sessionId, event) => {
+  Reflect.set(sm, 'forward', (sessionId: string, event: EngineEvent) => {
     forwarded.push({ sessionId, event });
-  };
+  });
   return forwarded;
 }
 
@@ -126,7 +84,7 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     await expect(sm.steer('s1', 'hi', undefined, 'm1')).resolves.toBe(true);
     expect(forwarded).toHaveLength(0); // 确认前不得提前回显
 
-    internals(sm).onEngineEvent('s1', { type: 'steer.confirmed', messageId: 'm1', turnId: 1 });
+    sessionManagerSeam(sm).onEngineEvent('s1', { type: 'steer.confirmed', messageId: 'm1', turnId: 1 });
 
     expect(forwarded).toHaveLength(1);
     expect(forwarded[0]).toEqual({
@@ -147,15 +105,15 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     expect(forwarded).toHaveLength(0);
     expect(record).toHaveBeenCalledTimes(1);
     expect(record).toHaveBeenCalledWith('claude', 'steer-unconfirmed', 'steer', expect.stringContaining('60s'));
-    expect(internals(sm).steerEcho.hasPending('s1')).toBe(true);
+    expect(sessionManagerSeam(sm).steerEcho.hasPending('s1')).toBe(true);
 
-    internals(sm).onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+    sessionManagerSeam(sm).onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
     expect(forwarded.map((x) => x.event)).toEqual([
       { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' },
       expect.objectContaining({ type: 'turn.ended', turnId: 1 }),
     ]);
     expect(forwarded.some((x) => x.event.type === 'user.echo')).toBe(false);
-    expect(internals(sm).steerEcho.hasPending('s1')).toBe(false);
+    expect(sessionManagerSeam(sm).steerEcho.hasPending('s1')).toBe(false);
   });
 
   it('steer.cancelled：清待回显登记，60s 后不再补 user.echo 或误报已送达', async () => {
@@ -165,7 +123,7 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
 
     await expect(sm.steer('s1', 'hi', undefined, 'm1')).resolves.toBe(true);
-    internals(sm).onEngineEvent('s1', { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' });
+    sessionManagerSeam(sm).onEngineEvent('s1', { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' });
 
     expect(forwarded).toEqual([
       { sessionId: 's1', event: { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' } },
@@ -173,18 +131,17 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     await vi.advanceTimersByTimeAsync(60_100);
     expect(forwarded).toHaveLength(1);
     expect(record).not.toHaveBeenCalled();
-    expect(internals(sm).steerEcho.hasPending('s1')).toBe(false);
+    expect(sessionManagerSeam(sm).steerEcho.hasPending('s1')).toBe(false);
   });
 
   it('pi 降级路径：受理后登记边界挂起，不立即回显也不伪造确认', async () => {
     const sm = makeSM();
-    internals(sm).sessions.set('s-pi', {
-      meta: metaOf('s-pi', 'pi'),
-      adapter: { steer: vi.fn(async () => true), dispose: async () => undefined },
-      adapterLastUsedAt: Date.now(),
-      bgAlive: 0,
-      bgPending: 0,
-    });
+    sessionManagerSeam(sm).sessions.set(
+      's-pi',
+      createTestLiveSession(metaOf('s-pi', 'pi'), {
+        adapter: makeFakeEngineAdapter({ steer: vi.fn(async () => true), dispose: async () => undefined }),
+      }),
+    );
     const forwarded = captureForward(sm);
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
 
@@ -216,11 +173,11 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
 
     await expect(sm.steer('s1', 'hi', undefined, 'm1')).resolves.toBe(true);
-    internals(sm).sessions.delete('s1');
+    sessionManagerSeam(sm).sessions.delete('s1');
     await vi.advanceTimersByTimeAsync(60_100);
 
     expect(forwarded).toHaveLength(0);
     expect(record).not.toHaveBeenCalled();
-    expect(internals(sm).steerEcho.hasPending('s1')).toBe(false);
+    expect(sessionManagerSeam(sm).steerEcho.hasPending('s1')).toBe(false);
   });
 });

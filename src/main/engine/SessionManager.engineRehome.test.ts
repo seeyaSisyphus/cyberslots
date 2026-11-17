@@ -14,13 +14,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineId, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
 import { serializeHistory } from './historySeed';
 import { existsSync, readFileSync } from 'node:fs';
 import { worktreeService } from '../worktree/WorktreeService';
 import { ompSessionStorage } from './ompShared/ompHome';
 import { resolveOmpResumeTarget } from './omp/resumeTarget';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -44,63 +52,28 @@ const SRC = (): string => {
 };
 const WT = () => `C:\\rehome-wt-${seq}`;
 
-function makeSM(settingsExtra: Record<string, unknown> = {}): SessionManager {
+function makeSM(): SessionManager {
   // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
-    engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-    set: (patch: Record<string, unknown>) => ({ ...settings, ...patch }),
-    ...settingsExtra,
-  };
-  return new SessionManager(
-    { get: () => settings, set: settings.set } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir).sm;
 }
 
 function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
+  return makeTestSessionMeta(id, engine, {
     chatMode: 'work',
     modelId: 'm',
-    permissionMode: 'default',
-    planMode: false,
     status: 'closed',
     createdAt: 1,
     updatedAt: 1,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
+  });
 }
 
 const userMsg = (id: string, turnId: number): UnifiedMessage => ({ kind: 'user', id, turnId, text: `text of ${id}`, createdAt: turnId * 100 });
 const textMsg = (id: string, turnId: number): UnifiedMessage => ({ kind: 'text', id, turnId, text: `text of ${id}`, streaming: false, createdAt: turnId * 100 + 1 });
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-function injectSession(sm: SessionManager, meta: SessionMeta): Live {
-  const live: Live = { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
+function injectSession(sm: SessionManager, meta: SessionMeta): LiveSession {
+  const live = createTestLiveSession(meta, { adapterLastUsedAt: 0 });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
@@ -109,22 +82,18 @@ function writeMessages(id: string, messages: UnifiedMessage[]): void {
   writeFileSync(join(state.dir, 'messages', `${id}.json`), JSON.stringify(messages), 'utf8');
 }
 
-/** mock buildAdapter：捕获入参并返回只实现 start/dispose 的假 adapter。 */
-function stubBuildAdapter(sm: SessionManager, nextId: string): { spy: ReturnType<typeof vi.fn> } {
-  const spy = vi.fn(async () => ({
-    start: vi.fn(async () => ({ engineSessionId: nextId })),
-    dispose: vi.fn(async () => undefined),
-  }));
-  (sm as unknown as { buildAdapter: unknown }).buildAdapter = spy;
-  return { spy };
+/** mock buildAdapter：返回只实现 start/dispose 的假 adapter。 */
+function stubBuildAdapter(sm: SessionManager, nextId: string): void {
+  sessionManagerSeam(sm).setBuildAdapter(async () =>
+    makeFakeEngineAdapter({ start: async () => ({ engineSessionId: nextId }) }),
+  );
 }
 
 describe('buildAdapter 接线：cwd 绑死引擎锚点失配抹掉 resumeSessionId', () => {
   async function buildResumePass(sm: SessionManager, meta: SessionMeta, resumeId: string): Promise<unknown> {
-    const adapter = await (sm as unknown as {
-      buildAdapter: (m: SessionMeta, r?: string) => Promise<{ opts?: { resumeSessionId?: string } }>;
-    }).buildAdapter(meta, resumeId);
-    return (adapter as unknown as { opts?: { resumeSessionId?: string } }).opts?.resumeSessionId;
+    const adapter = await sessionManagerSeam(sm).buildAdapter(meta, resumeId);
+    const opts = Reflect.get(adapter, 'opts') as { resumeSessionId?: string } | undefined;
+    return opts?.resumeSessionId;
   }
 
   it('dsh：锚点 ≠ cwd → resumeSessionId 被抹掉；锚点 = cwd → 原样下传', async () => {
@@ -168,7 +137,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     const live = injectSession(sm, meta);
     stubBuildAdapter(sm, 'fresh-dsh-id');
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     const seed = serializeHistory(msgs);
     expect(meta.engineSessionId).toBe('fresh-dsh-id');
@@ -192,7 +161,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     const live = injectSession(sm, meta);
     stubBuildAdapter(sm, 'fresh-omp-id');
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(meta.contextSeed).toBe(existing);
     expect(meta.engineSessionCwd).toBe(src);
@@ -215,7 +184,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     const live = injectSession(sm, meta);
     stubBuildAdapter(sm, 'fresh-claude-id');
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(meta.engineSessionId).toBe('fresh-claude-id');
     expect(meta.contextSeed).toBe(serializeHistory(msgs)); // 补种生效
@@ -235,7 +204,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     const live = injectSession(sm, meta);
     stubBuildAdapter(sm, 'fresh-claude-id2');
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(meta.contextSeed).toBe('分支自带的注记'); // 不被覆盖
   });
@@ -248,7 +217,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     const live = injectSession(sm, meta);
     stubBuildAdapter(sm, 'fresh-kimi-id');
 
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     expect(meta.contextSeed).toBe(serializeHistory(msgs));
     expect(meta.engineSessionCwd).toBeUndefined();
@@ -267,7 +236,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     writeMessages('s-rehome', msgs);
     const rehomeLive = injectSession(sm, rehomeMeta);
     stubBuildAdapter(sm, 'fresh-pi-id');
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(rehomeLive);
+    await sessionManagerSeam(sm).startRuntime(rehomeLive);
     const rehomeNotes = sm.getMessages('s-rehome').filter((m) => m.kind === 'system') as Array<Extract<UnifiedMessage, { kind: 'system' }>>;
     expect(rehomeNotes).toHaveLength(1);
     expect(rehomeNotes[0]!.text).toMatch(/^ℹ 工作目录已切换/);
@@ -283,7 +252,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     writeMessages('s-crash', msgs);
     const crashLive = injectSession(sm, crashMeta);
     stubBuildAdapter(sm, 'fresh-omp-id');
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(crashLive);
+    await sessionManagerSeam(sm).startRuntime(crashLive);
     const crashNotes = sm.getMessages('s-crash').filter((m) => m.kind === 'system') as Array<Extract<UnifiedMessage, { kind: 'system' }>>;
     expect(crashNotes).toHaveLength(1);
     expect(crashNotes[0]!.text).toContain('⚠ Oh My Pi 未能恢复自己的会话记录，已按新会话继续（1/1 轮历史已重播）');
@@ -303,7 +272,7 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
     if (ompSessionStorage().agentDir !== fakeAgentDir) {
       throw new Error('PI_CODING_AGENT_DIR 隔离失败，拒绝在真实 ~/.omp 上执行测试');
     }
-    vi.spyOn(worktreeService, 'ensureAlive').mockResolvedValue(undefined as never);
+    vi.spyOn(worktreeService, 'ensureAlive').mockResolvedValue(undefined);
     vi.spyOn(worktreeService, 'markOwnership').mockResolvedValue(undefined);
     vi.spyOn(worktreeService, 'mergeFinalizeEntry').mockResolvedValue({ tip: '39df1d38abcdef00' });
     vi.spyOn(worktreeService, 'mergeCleanupEntry').mockResolvedValue('removed');
@@ -332,16 +301,18 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
     const src = SRC();
     const wtPath = join(state.dir, `wt-omp-${++seq}`);
     mkdirSync(wtPath, { recursive: true });
-    const wt = {
+    const wt: SessionWorktree = {
       branch: 'cs/1102-redg',
-      entries: [{ repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-redg', baseBranch: 'main' }],
+      entries: [
+        { repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-redg', baseBranch: 'main', managed: true, baseCommit: '' },
+      ],
     };
     const meta = metaOf('s-omp-merge', 'omp', {
       cwd: wtPath,
       engineSessionId: join(fakeAgentDir, 'old-wt.jsonl'),
       engineSessionCwd: wtPath,
       modelId: 'google-antigravity/gemini-3.8-flash',
-      worktree: wt as never,
+      worktree: wt,
     });
     const msgs = [
       userMsg('u1', 1),
@@ -353,20 +324,19 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
     writeMessages('s-omp-merge', msgs);
     const oldDispose = vi.fn(async () => undefined);
     const live = injectSession(sm, meta);
-    live.adapter = { dispose: oldDispose };
+    live.adapter = makeFakeEngineAdapter({ dispose: oldDispose });
 
     // 热重启时适配器收到新合成的 UUIDv7，按真实 OmpAdapter 行为回报解析出的会话文件绝对路径
     let capturedResumePath: string | undefined;
-    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async (m: SessionMeta, resumeId?: string) => {
+    sessionManagerSeam(sm).setBuildAdapter(async (m, resumeId) => {
       capturedResumePath = resolveOmpResumeTarget(m.cwd, resumeId);
-      return {
-        start: vi.fn(async () => ({ engineSessionId: capturedResumePath ?? 'unexpected-fresh' })),
-        dispose: vi.fn(async () => undefined),
-      };
+      return makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: capturedResumePath ?? 'unexpected-fresh' }),
+      });
     });
 
     const res = await sm.worktreeMergeFinalize({ sessionId: 's-omp-merge', cleanup: true, returnToSource: true });
-    await (live as unknown as { starting?: Promise<void> }).starting;
+    await live.starting;
 
     expect(res.ok).toBe(true);
     expect(res.returned).toBe(true);
@@ -395,9 +365,11 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
     const src = SRC();
     const wtPath = join(state.dir, `wt-pi-${++seq}`);
     mkdirSync(wtPath, { recursive: true });
-    const wt = {
+    const wt: SessionWorktree = {
       branch: 'cs/1102-pi',
-      entries: [{ repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-pi', baseBranch: 'main' }],
+      entries: [
+        { repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-pi', baseBranch: 'main', managed: true, baseCommit: '' },
+      ],
     };
     vi.spyOn(worktreeService, 'mergePrecheck').mockResolvedValue({
       entries: [],
@@ -410,7 +382,7 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
       cwd: wtPath,
       engineSessionId: '/tmp/pi-old.jsonl',
       engineSessionCwd: wtPath,
-      worktree: wt as never,
+      worktree: wt,
     });
     const bigMsgs = [
       userMsg('u1', 1),
@@ -430,7 +402,7 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
 
     await sm.worktreeMergeFinalize({ sessionId: 's-pi-merge', cleanup: true, returnToSource: true });
     // 即使随后懒唤醒，也不会再追发第二条系统消息
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
 
     const sysNotes = sm.getMessages('s-pi-merge').filter((m) => m.kind === 'system') as Array<Extract<UnifiedMessage, { kind: 'system' }>>;
     expect(sysNotes).toHaveLength(1);
@@ -443,15 +415,17 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
     const src = SRC();
     const wtPath = join(state.dir, `wt-oc-${++seq}`);
     mkdirSync(wtPath, { recursive: true });
-    const wt = {
+    const wt: SessionWorktree = {
       branch: 'cs/1102-oc',
-      entries: [{ repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-oc', baseBranch: 'main' }],
+      entries: [
+        { repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-oc', baseBranch: 'main', managed: true, baseCommit: '' },
+      ],
     };
     const meta = metaOf('s-oc-merge', 'opencode', {
       cwd: wtPath,
       engineSessionId: 'oc-old-id',
       engineSessionCwd: wtPath,
-      worktree: wt as never,
+      worktree: wt,
     });
     const msgs = [userMsg('u1', 1), textMsg('a1', 1)];
     writeMessages('s-oc-merge', msgs);
@@ -466,7 +440,7 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
 
     // 2. 唤醒时若适配器无 transport 触发回落：原位更新同一条公告为「上下文已完整同步」，不追加第 2 条错误长文
     stubBuildAdapter(sm, 'oc-fresh-id');
-    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
     const afterWake = sm.getMessages('s-oc-merge').filter((m) => m.kind === 'system') as Array<Extract<UnifiedMessage, { kind: 'system' }>>;
     expect(afterWake).toHaveLength(1);
     expect(afterWake[0]!.text).toContain('· 上下文已完整同步。');
@@ -478,24 +452,26 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
     const src = SRC();
     const wtPath = join(state.dir, `wt-oc-restart-${++seq}`);
     mkdirSync(wtPath, { recursive: true });
-    const wt = {
+    const wt: SessionWorktree = {
       branch: 'cs/1102-oc-restart',
-      entries: [{ repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-oc-restart', baseBranch: 'main' }],
+      entries: [
+        { repoRoot: src, sourceRepo: src, path: wtPath, branch: 'cs/1102-oc-restart', baseBranch: 'main', managed: true, baseCommit: '' },
+      ],
     };
     const meta = metaOf('s-oc-restart', 'opencode', {
       cwd: wtPath,
       engineSessionId: 'oc-old-restart',
       engineSessionCwd: wtPath,
-      worktree: wt as never,
+      worktree: wt,
     });
     writeMessages('s-oc-restart', [userMsg('u1', 1), textMsg('a1', 1)]);
     injectSession(sm, meta);
     await sm.worktreeMergeFinalize({ sessionId: 's-oc-restart', cleanup: true, returnToSource: true });
-    await (sm as unknown as { persistMetasNow: () => Promise<void> }).persistMetasNow();
+    await sessionManagerSeam(sm).persistMetasNow();
 
     // 新 SessionManager 只从 sessions.json/messages 恢复，LiveSession 内存锚点不存在。
     const sm2 = makeSM();
-    const reloaded = (sm2 as unknown as { sessions: Map<string, Live> }).sessions.get('s-oc-restart')!;
+    const reloaded = sessionManagerSeam(sm2).sessions.get('s-oc-restart')!;
     expect(reloaded.meta.nativeHandoverPending).toBe('opencode');
     expect(reloaded.meta.nativeRehomePending?.noteId).toBeTruthy();
     const importedIds: string[] = [];
@@ -507,12 +483,13 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
       }),
       readMessageIds: vi.fn(async () => importedIds),
     };
-    (sm2 as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
-      start: vi.fn(async () => ({ engineSessionId: 'oc-restarted' })),
-      dispose: vi.fn(async () => undefined),
-      nativeInjectTransport: () => transport,
-    }));
-    await (sm2 as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(reloaded);
+    sessionManagerSeam(sm2).setBuildAdapter(async () =>
+      makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: 'oc-restarted' }),
+        nativeInjectTransport: () => transport,
+      }),
+    );
+    await sessionManagerSeam(sm2).startRuntime(reloaded);
 
     const notes = sm2.getMessages('s-oc-restart').filter((m) => m.kind === 'system') as Array<Extract<UnifiedMessage, { kind: 'system' }>>;
     expect(notes).toHaveLength(1);
@@ -544,7 +521,7 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
     writeMessages('s-oc-standalone', [divider, userMsg('u1', 1), textMsg('a1', 1)]);
     const oldDispose = vi.fn(async () => undefined);
     const live = injectSession(sm, meta);
-    live.adapter = { dispose: oldDispose };
+    live.adapter = makeFakeEngineAdapter({ dispose: oldDispose });
     await sm.sessionWorkspaceUpdate({ sessionId: 's-oc-standalone', members: [src, other], activeCwd: other });
     expect(meta.nativeRehomePending).toEqual({});
 
@@ -557,12 +534,13 @@ describe('worktreeMergeFinalize 跨目录原生接续与单条合并公告（契
       }),
       readMessageIds: vi.fn(async () => importedIds),
     };
-    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
-      start: vi.fn(async () => ({ engineSessionId: 'oc-standalone-new' })),
-      dispose: vi.fn(async () => undefined),
-      nativeInjectTransport: () => transport,
-    }));
-    await (live as unknown as { starting?: Promise<void> }).starting;
+    sessionManagerSeam(sm).setBuildAdapter(async () =>
+      makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: 'oc-standalone-new' }),
+        nativeInjectTransport: () => transport,
+      }),
+    );
+    await live.starting;
     const notes = sm.getMessages('s-oc-standalone').filter((m) => m.kind === 'system') as Array<Extract<UnifiedMessage, { kind: 'system' }>>;
     expect(notes).toHaveLength(1);
     expect(notes[0]!.id).toBe('old-switch');

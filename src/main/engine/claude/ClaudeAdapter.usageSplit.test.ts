@@ -18,31 +18,33 @@
  * ②逐模型调用次数来自帧去重（`message.id`：一次调用产多条帧但同 id）；
  * ③`usage.update` 的 `used`（ContextRing 上下文占用）**不**被 Σ 污染。
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { EngineEvent, UsageInfo } from '@shared/types';
-import type { InFlightUsageSnapshot } from '../EngineAdapter';
-import { ClaudeAdapter } from './ClaudeAdapter';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 
-type AdapterInternals = {
-  handleLine(line: string): void;
-  promptActive: boolean;
-  turnDone: (() => void) | undefined;
-  turnId: number;
-  injectedTurnActive: boolean;
-  lastContextSize: number;
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null;
-  lastUsage: UsageInfo | undefined;
-  internalCommandDone: ((resultText?: string) => void) | undefined;
-  finishTurn(stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number): void;
-};
+type StreamDriver = { handleLine(line: string): void };
 
-function makeAdapter(): { adapter: ClaudeAdapter; as: AdapterInternals; events: EngineEvent[] } {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+const sessions: FakeClaudeSession[] = [];
+
+afterEach(async () => {
+  for (const s of sessions.splice(0)) await s.dispose();
+});
+
+function makeAdapter() {
+  const session = createFakeClaudeSession();
+  sessions.push(session);
+  return {
+    session,
+    adapter: session.adapter,
+    as: { handleLine: (raw: string) => session.adapter.ingestStreamLine(raw) },
+    events: session.events,
+  };
 }
 
 const line = (ev: Json) => JSON.stringify(ev);
@@ -51,14 +53,12 @@ const turnEnded = (events: EngineEvent[]) =>
 const usageUpdates = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'usage.update' }> => e.type === 'usage.update');
 
-/** 起回合（promptActive + turnId>0 + turnDone 兑现）。 */
-function armTurn(as: AdapterInternals): void {
-  as.promptActive = true;
-  if (as.turnId < 1) as.turnId = 1;
-  as.turnDone = () => {
-    as.turnDone = undefined;
-    as.promptActive = false;
-  };
+/** 用公开 `prompt` 起真实回合。 */
+async function startTurn(session: FakeClaudeSession, text = 'hi'): Promise<{ promise: Promise<void> }> {
+  const promise = session.adapter.prompt(text);
+  await Promise.resolve();
+  await Promise.resolve();
+  return { promise };
 }
 
 /**
@@ -73,7 +73,7 @@ const frame = (model: string, msgId: string, parent: string | null, usage: Json)
 });
 
 /** 实测帧：主线程 2 次调用（3 条帧）+ 子代理 3 次调用（5 条帧，2 对 + 1 条）。 */
-function driveProbeFrames(as: AdapterInternals): void {
+function driveProbeFrames(as: StreamDriver): void {
   as.handleLine(line(frame('k3-256k', 'msg_main_1', null, { input_tokens: 19437, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 })));
   as.handleLine(line(frame('k3-256k', 'msg_main_1', null, { input_tokens: 19437, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 })));
   as.handleLine(line(frame('k3-256k', 'msg_sub_1', 'tool_4yfw', { input_tokens: 12595, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 })));
@@ -101,10 +101,11 @@ const PROBE_RESULT: Json = {
 
 describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () => {
   it('★ 实测帧：回合账 = Σ modelUsage 各条目（子代理那 3 次调用不再丢失）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     driveProbeFrames(as);
     as.handleLine(line(PROBE_RESULT));
+    await t.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     const u = ended[0]!.usage!;
@@ -119,12 +120,11 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
     expect(sum).toBe(u.inputTokens); // Σ段 ≡ 总量
     // 请求数：num_turns=2 与「帧去重 = 5」取大者 —— 子代理的 3 次调用同样计费
     expect(u.apiCalls).toBe(5);
-    await adapter.dispose();
   });
 
   it('★ 主/子模型不同（用户真实场景）：子代理模型在分账里独立成段，并带上自己的调用次数', async () => {
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     // 主线程 2 次调用（deepseek-flash[1M]），子代理 3 次调用（k3-256k[1M]）
     as.handleLine(line(frame('deepseek-flash[1M]', 'm1', null, { input_tokens: 100, output_tokens: 10 })));
     as.handleLine(line(frame('deepseek-flash[1M]', 'm2', null, { input_tokens: 100, output_tokens: 10 })));
@@ -139,13 +139,13 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
         'k3-256k[1M]': { inputTokens: 600, outputTokens: 60, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 256_000 },
       },
     }));
+    await t.promise;
     const u = turnEnded(events)[0]!.usage!;
     expect(u.inputTokens).toBe(800);
     expect(u.byModel).toEqual([
       { model: 'deepseek-flash[1M]', inputTokens: 200, outputTokens: 20, calls: 2 },
       { model: 'k3-256k[1M]', inputTokens: 600, outputTokens: 60, calls: 3 },
     ]);
-    await adapter.dispose();
   });
 
   it('★ 网关混排前缀（2026-09-28 实测）：帧自报裸名、modelUsage 键带 wb/g: 分段仍认领到调用次数', async () => {
@@ -154,8 +154,8 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
     // 斜杠前缀 → 键算成 'g:deepseek-flash' ≠ 'deepseek-flash'，次数认领落空 →
     // 统计侧残差把次数全补给裸名、token 留在 wb/g: 行，按模型表撕成两行
     // （一行 0 次有费用、一行有次数 0 token）。
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     as.handleLine(line(frame('deepseek-flash', 'g1', null, { input_tokens: 100, output_tokens: 10 })));
     as.handleLine(line(frame('deepseek-flash', 'g2', null, { input_tokens: 100, output_tokens: 10 })));
     as.handleLine(line({
@@ -165,39 +165,39 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
         'wb/g:deepseek-flash[1M]': { inputTokens: 200, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
       },
     }));
+    await t.promise;
     const u = turnEnded(events)[0]!.usage!;
     expect(u.byModel).toEqual([
       { model: 'wb/g:deepseek-flash[1M]', inputTokens: 200, outputTokens: 20, calls: 2 },
     ]);
-    await adapter.dispose();
   });
 
   it('modelUsage 缺失（反向代理剥字段）→ 退回 result.usage（仅主线程，修复前口径）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     as.handleLine(line(frame('m', 'msg-1', null, { input_tokens: 100, output_tokens: 10 })));
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 100, cache_read_input_tokens: 20, cache_creation_input_tokens: 0, output_tokens: 10 } }));
+    await t.promise;
     const u = turnEnded(events)[0]!.usage!;
     expect(u.inputTokens).toBe(120);
     expect(u.outputTokens).toBe(10);
     expect('byModel' in u).toBe(false);
     expect(u.apiCalls).toBe(1);
-    await adapter.dispose();
   });
 
   it('modelUsage 只有全零条目 → 同样退回 result.usage（不吃零条目造出空分账）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 100, output_tokens: 10 }, modelUsage: { m: { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } } }));
+    await t.promise;
     const u = turnEnded(events)[0]!.usage!;
     expect(u.inputTokens).toBe(100);
     expect('byModel' in u).toBe(false);
-    await adapter.dispose();
   });
 
   it('无逐调用帧（CLI 不转发 / 帧无 message.id）→ 调用次数回退 num_turns，分账仍在', async () => {
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     as.handleLine(line({
       type: 'result', subtype: 'success', is_error: false, num_turns: 4, usage: { input_tokens: 100, output_tokens: 10 },
       modelUsage: {
@@ -205,33 +205,32 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
         sub: { inputTokens: 900, outputTokens: 90, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
       },
     }));
+    await t.promise;
     const u = turnEnded(events)[0]!.usage!;
     expect(u.apiCalls).toBe(4);
     expect(u.byModel).toEqual([
       { model: 'main', inputTokens: 100, outputTokens: 10, calls: 4 },
       { model: 'sub', inputTokens: 900, outputTokens: 90 },
     ]);
-    await adapter.dispose();
   });
 
   it('★ usage.update 的 used 仍是**主线程最后一次调用**的上下文占用（不被 Σ 分账污染）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = as as unknown as { lastContextSize: number };
-    t.lastContextSize = 1_000_000;
-    armTurn(as);
+    const { session, adapter, as, events } = makeAdapter();
+    adapter.setContextWindow(1_000_000);
+    const t = await startTurn(session);
     driveProbeFrames(as);
     as.handleLine(line(PROBE_RESULT));
+    await t.promise;
     const ups = usageUpdates(events);
     expect(ups).toHaveLength(1);
     // 主线程最后一次调用的单次上行 = 682 + 19200 = 19882（不是 Σ=77967）
     expect(ups[0]!.used).toBe(19882);
     expect(ups[0]!.size).toBe(1_000_000);
-    await adapter.dispose();
   });
 
   it('挂起期（后台子代理）的分账同样并入最终总账 —— 分账入池不丢模型归属', async () => {
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索' } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-1', content: 'Async agent launched successfully.' }] } }));
@@ -257,6 +256,7 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
         'sub-model': { inputTokens: 5003, outputTokens: 501, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
       },
     }));
+    await t.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     const u = ended[0]!.usage as UsageInfo;
@@ -269,7 +269,6 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
       { model: 'main', inputTokens: 107, outputTokens: 11, calls: 2 },
       { model: 'sub-model', inputTokens: 5003, outputTokens: 501 },
     ]);
-    await adapter.dispose();
   });
 });
 
@@ -284,8 +283,8 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
  */
 describe('ClaudeAdapter 挂起期多 result 的调用计数', () => {
   it('★ 两条 result 各报增量：最终 apiCalls = 全程去重调用数（不是累计值之和）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
     // 后台 Agent 派发 → 回合挂起
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索' } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
@@ -314,6 +313,7 @@ describe('ClaudeAdapter 挂起期多 result 的调用计数', () => {
         'sub-model': { inputTokens: 30, outputTokens: 3, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
       },
     }));
+    await t.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     const u = ended[0]!.usage!;
@@ -327,7 +327,6 @@ describe('ClaudeAdapter 挂起期多 result 的调用计数', () => {
     // 总量照常是两笔之和
     expect(u.inputTokens).toBe(200);
     expect(u.outputTokens).toBe(20);
-    await adapter.dispose();
   });
 });
 
@@ -341,10 +340,9 @@ describe('ClaudeAdapter 挂起期多 result 的调用计数', () => {
  */
 describe('ClaudeAdapter 窗口归属（分账改造后）', () => {
   it('★ 主模型条目优先：子代理窗口更小也不覆盖 ContextRing', async () => {
-    const { adapter, as, events } = makeAdapter();
-    (as as unknown as { resolvedModel: string }).resolvedModel = 'deepseek-flash[1M]';
-    as.lastContextSize = 0;
-    armTurn(as);
+    const { session, as, events } = makeAdapter();
+    const t = await startTurn(session);
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1', model: 'deepseek-flash[1M]' }));
     as.handleLine(line({
       type: 'result',
       subtype: 'success',
@@ -359,11 +357,10 @@ describe('ClaudeAdapter 窗口归属（分账改造后）', () => {
         'k3-256k[1M]': { inputTokens: 500, outputTokens: 50, contextWindow: 256_000 },
       },
     }));
-    expect(as.lastContextSize).toBe(1_000_000);
+    await t.promise;
     const ups = usageUpdates(events);
     expect(ups).toHaveLength(1);
     expect(ups[0]!.size).toBe(1_000_000);
-    await adapter.dispose();
   });
 });
 
@@ -372,11 +369,11 @@ describe('ClaudeAdapter 在途用量（回合中途被杀的账源）', () => {
     // 靶心（2026-09-26 实证）：claude 的 `result` 只在回合正常收尾时到达，
     // 而检查点扫描每 30s 取一次快照。修复前 `turnUsage` 只由 result 喂 →
     // 中途快照恒 null → 进程被杀时该回合消耗整笔丢失（实测三回合 1.35 亿上行无账）。
-    const { as } = makeAdapter();
-    armTurn(as);
+    const { session, adapter, as } = makeAdapter();
+    await startTurn(session);
     driveProbeFrames(as);
     // 注意：**没有** result 帧 —— 模拟回合中途。
-    const snap = as.snapshotInFlightUsage();
+    const snap = adapter.snapshotInFlightUsage();
     expect(snap).not.toBeNull();
     // 去重后 = 5 次调用（主线程 2 个 id + 子代理 3 个 id；每对重复帧只算一次）
     expect(snap!.apiCalls).toBe(5);
@@ -385,13 +382,13 @@ describe('ClaudeAdapter 在途用量（回合中途被杀的账源）', () => {
   });
 
   it('★ 帧去重：同一 message.id 的多条帧只计一次（否则翻数倍）', async () => {
-    const { as } = makeAdapter();
-    armTurn(as);
+    const { session, adapter, as } = makeAdapter();
+    await startTurn(session);
     // 同一次调用产出 5 条帧（thinking/text/tool_use 多块共用同一份 usage）
     for (let i = 0; i < 5; i++) {
       as.handleLine(line(frame('k3-256k', 'msg_dup', null, { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 10 })));
     }
-    const snap = as.snapshotInFlightUsage();
+    const snap = adapter.snapshotInFlightUsage();
     expect(snap!.apiCalls).toBe(1);
     expect(snap!.inputTokens).toBe(1000);
     expect(snap!.outputTokens).toBe(10);
@@ -401,35 +398,35 @@ describe('ClaudeAdapter 在途用量（回合中途被杀的账源）', () => {
     // 用 held 路径让回合在 result 之后**仍然存活**（`finishTurn` 未跑、`reset()` 未跑），
     // 这样快照仍可读 —— 才能观察到「清槽」本身。删掉 `clearInFlight` 时本用例必红：
     // 快照会变成 acc(汇报值) + inFlight(帧流) 的叠加。
-    const { as } = makeAdapter();
-    armTurn(as);
+    const { session, adapter, as } = makeAdapter();
+    await startTurn(session);
     // 登记后台子代理 → 后续 result 走 turnHeld（回合不收尾）。
     // `is_backgrounded: true` 是 2026-09-26 真机收窄后的**必需**判据（CLI 对任何
     // 跑得久的工具都发 task_started，含前台 —— 缺该字段不会被收进 asyncTaskIds）。
     as.handleLine(line({ type: 'system', subtype: 'task_started', tool_use_id: 'agent-1', task_id: 'task-1', is_backgrounded: true }));
     as.handleLine(line(frame('k3-256k', 'msg_h', null, { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 100 })));
-    expect(as.snapshotInFlightUsage()!.inputTokens).toBe(1000); // 帧流在途
+    expect(adapter.snapshotInFlightUsage()!.inputTokens).toBe(1000); // 帧流在途
     // 累计帧汇报同一批调用 → 清在途槽
     as.handleLine(line({
       type: 'result', subtype: 'success', is_error: false, num_turns: 1,
       usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 100 },
       modelUsage: { 'k3-256k': { inputTokens: 1000, outputTokens: 100, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } },
     }));
-    const after = as.snapshotInFlightUsage()!;
+    const after = adapter.snapshotInFlightUsage()!;
     // 恰为 1000（不是 2000 = 帧流 + 汇报值）
     expect(after.inputTokens).toBe(1000);
     expect(after.outputTokens).toBe(100);
     // 挂起期新帧照常进在途槽（清槽不是关闸）
     as.handleLine(line(frame('k3-256k', 'msg_h2', null, { input_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 })));
-    expect(as.snapshotInFlightUsage()!.inputTokens).toBe(1500);
+    expect(adapter.snapshotInFlightUsage()!.inputTokens).toBe(1500);
   });
 
   it('在途快照按模型分账：子代理模型独立成段', async () => {
-    const { as } = makeAdapter();
-    armTurn(as);
+    const { session, adapter, as } = makeAdapter();
+    await startTurn(session);
     as.handleLine(line(frame('k3-256k', 'm1', null, { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 10 })));
     as.handleLine(line(frame('stealth/union-alpha', 'm2', 'tool_x', { input_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 20 })));
-    const snap = as.snapshotInFlightUsage()!;
+    const snap = adapter.snapshotInFlightUsage()!;
     const models = (snap.byModel ?? []).map((s) => s.model).sort();
     expect(models).toEqual(['k3-256k', 'stealth/union-alpha']);
     const segSum = (snap.byModel ?? []).reduce((a, s) => a + s.inputTokens, 0);
@@ -443,14 +440,18 @@ describe('ClaudeAdapter 非 result 收尾的终态用量（kill 路径）', () =
     // `usage` 参数，修复前回落到 `lastUsage` —— 那是**上一个已汇报回合**的值，
     // 会把上一回合的用量写到本回合的 turn.ended 上；而 SessionManager 按
     // `turn:<id>` 去重，这条错值还会顶掉 30s 扫描刚记下的正确检查点行。
-    const { as, events } = makeAdapter();
-    armTurn(as);
-    // 上一回合已汇报（lastUsage = 100/10）
-    as.lastUsage = { inputTokens: 100, outputTokens: 10, apiCalls: 1 };
-    // 本回合帧流已见（真消耗 5000/500），但 result 未到
+    const { session, as, events } = makeAdapter();
+    // 第 1 回合正常结束，建立 lastUsage = 100/10
+    const t1 = await startTurn(session, 'turn-1');
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 100, output_tokens: 10 } }));
+    await t1.promise;
+
+    // 第 2 回合帧流已见（真消耗 5000/500），但 result 未到即被杀
+    const t2 = await startTurn(session, 'turn-2');
     as.handleLine(line(frame('k3-256k', 'msg_kill', null, { input_tokens: 5000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 500 })));
-    // 回合中途被杀
-    as.finishTurn('error');
+    session.process()!.emitExit(1, null);
+    await t2.promise;
+
     const ended = turnEnded(events).at(-1)!;
     expect(ended.usage).toBeDefined();
     // 必须是本回合的 5000/500，而不是上一回合的 100/10
@@ -459,10 +460,15 @@ describe('ClaudeAdapter 非 result 收尾的终态用量（kill 路径）', () =
   });
 
   it('★ 无帧流可依时仍回落 lastUsage（不因新优先级而丢兜底）', async () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
-    as.lastUsage = { inputTokens: 100, outputTokens: 10, apiCalls: 1 };
-    as.finishTurn('error');
+    const { session, as, events } = makeAdapter();
+    const t1 = await startTurn(session, 'turn-1');
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 100, output_tokens: 10 } }));
+    await t1.promise;
+
+    const t2 = await startTurn(session, 'turn-2');
+    session.process()!.emitExit(1, null);
+    await t2.promise;
+
     const ended = turnEnded(events).at(-1)!;
     expect(ended.usage!.inputTokens).toBe(100);
     expect(ended.usage!.outputTokens).toBe(10);
@@ -474,21 +480,24 @@ describe('ClaudeAdapter 内部静默命令与在途槽的隔离', () => {
     // 契约（2026-09-26 两位审阅者共同点名的唯一残余面）：`handleMessage` 的
     // `internalCommandDone` 早返回在**在途喂入之前**，所以内部静默命令
     // （/effort、/goal clear 等）的帧不会进在途槽。
-    //
-    // 可达性：`setEffort` 在回合在途时**硬抛**（"回合进行中，无法发送"），
-    // `setGoal`/`controlGoal` 走 `waitEngineQuiesce()` —— 内部命令只能在**空闲期**
-    // 发出，故「与真回合帧交错」在生产不可达；本用例把该隔离钉成显式契约。
-    const { as } = makeAdapter();
-    armTurn(as);
-    // 置位内部命令通道（模拟 /effort 在途）
-    as.internalCommandDone = () => undefined;
+    const { session, adapter, as } = makeAdapter();
+    await session.start();
+    // 走真实 /goal clear 内部命令通道：置位 internalCommandDone。
+    as.handleLine(line({ type: 'active_goal', session_id: 's-1', value: { condition: '目标A', iterations: 1 } }));
+    const clr = adapter.controlGoal!('clear');
+    await Promise.resolve();
+    await Promise.resolve();
+
     as.handleLine(line(frame('k3-256k', 'msg_internal', null, { input_tokens: 9999, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 999 })));
     // 帧被抑制：在途槽必须为空
-    expect(as.snapshotInFlightUsage()).toBeNull();
-    // 清位后再来一帧 → 正常进槽（隔离是通道级，不是永久关闭）
-    as.internalCommandDone = undefined;
+    expect(adapter.snapshotInFlightUsage()).toBeNull();
+
+    // 内部命令结束（result 到）后另起真实回合 → 正常进槽（隔离是通道级，不是永久关闭）
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await clr;
+    await startTurn(session);
     as.handleLine(line(frame('k3-256k', 'msg_real', null, { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 10 })));
-    expect(as.snapshotInFlightUsage()!.inputTokens).toBe(100);
+    expect(adapter.snapshotInFlightUsage()!.inputTokens).toBe(100);
   });
 });
 
@@ -498,12 +507,17 @@ describe('ClaudeAdapter 无 usage 的终态 result 不清在途槽', () => {
     // usage 缺失的终态 result **什么都没汇报** —— 此时清槽会毁掉帧流这份唯一记录，
     // 随后 finishTurn 回落到 lastUsage（上一回合的值）并顶掉检查点行。
     // 可观察面：turn.ended.usage 必须是本回合的 5000/500，不是上一回合的 100/10。
-    const { as, events } = makeAdapter();
-    armTurn(as);
-    as.lastUsage = { inputTokens: 100, outputTokens: 10, apiCalls: 1 }; // 上一回合残留
+    const { session, as, events } = makeAdapter();
+    // 第 1 回合正常结束，建立上一回合残留 lastUsage = 100/10
+    const t1 = await startTurn(session, 'turn-1');
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 100, output_tokens: 10 } }));
+    await t1.promise;
+
+    const t2 = await startTurn(session, 'turn-2');
     as.handleLine(line(frame('k3-256k', 'msg_x', null, { input_tokens: 5000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 500 })));
     // 无 usage 的终态 result（error 类）—— 它自己把回合收尾
     as.handleLine(line({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: undefined }));
+    await t2.promise;
     const ended = turnEnded(events).at(-1);
     expect(ended).toBeDefined();
     expect(ended!.usage).toBeDefined();
@@ -512,12 +526,13 @@ describe('ClaudeAdapter 无 usage 的终态 result 不清在途槽', () => {
   });
 
   it('★ 带 usage 的 result 照常清槽（守卫不放宽正常路径）', async () => {
-    const { as } = makeAdapter();
-    armTurn(as);
+    const { session, adapter, as } = makeAdapter();
+    const t = await startTurn(session);
     as.handleLine(line(frame('k3-256k', 'msg_y', null, { input_tokens: 700, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 70 })));
-    expect(as.snapshotInFlightUsage()!.inputTokens).toBe(700);
+    expect(adapter.snapshotInFlightUsage()!.inputTokens).toBe(700);
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 700, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 70 }, modelUsage: { 'k3-256k': { inputTokens: 700, outputTokens: 70, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } } }));
+    await t.promise;
     // 回合正常收尾 → 槽已清（快照为 null，回合已结束）
-    expect(as.snapshotInFlightUsage()).toBeNull();
+    expect(adapter.snapshotInFlightUsage()).toBeNull();
   });
 });

@@ -2,8 +2,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionMeta } from '@shared/types';
 import type { BuiltinMcpProvider } from './builtinMcp';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({
   dir: '',
@@ -43,28 +48,13 @@ describe('SessionManager S1 builtin MCP seam', () => {
   });
 
   function makeSM(opts: { browser?: boolean; computer?: boolean } = {}): SessionManager {
-    return new SessionManager(
-      {
-        get: () => ({
-          cnyRate: 7.2,
-          workspaceAutoTrust: true,
-          workspaces: [],
-          engineDefaults: {},
-          browserUse: { enabled: opts.browser ?? false },
-          computerUse: opts.computer ?? false,
-          mcpManager: false,
-          mcpServers: [],
-          errorRetry: { enabled: false },
-          notifications: { taskComplete: false, error: false },
-        }),
-      } as never,
-      {} as never,
-      {} as never,
-      { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-      { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:2', gen: 1 })) } as never,
-      {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    const { sm, settings } = createTestSessionManager(state.dir, {
+      engineDefaults: {},
+      mcpManager: false,
+      computerUse: opts.computer ?? false,
+    });
+    settings.set({ browserUse: { ...settings.get().browserUse, enabled: opts.browser ?? false } });
+    return sm;
   }
 
   it('merges legacy browser/computer + custom registered providers in claude buildAdapter and invokes lifecycle hooks', async () => {
@@ -103,23 +93,10 @@ describe('SessionManager S1 builtin MCP seam', () => {
     };
     const disposeAgents = sm.registerBuiltinMcpProvider(agentsProvider);
 
-    const claudeMeta = {
-      id: 's-claude',
-      engine: 'claude',
-      title: 't',
-      cwd: state.dir,
-      chatMode: 'work',
-      modelId: '',
-      permissionMode: 'default',
-      planMode: false,
-      status: 'idle',
-      createdAt: 1,
-      updatedAt: 1,
-      pinned: false,
-    } as SessionMeta;
-    const kimiMeta = { ...claudeMeta, id: 's-kimi', engine: 'kimi' } as SessionMeta;
+    const claudeMeta = makeTestSessionMeta('s-claude', 'claude', { cwd: state.dir, chatMode: 'work' });
+    const kimiMeta = makeTestSessionMeta('s-kimi', 'kimi', { cwd: state.dir, chatMode: 'work' });
 
-    await (sm as unknown as { buildAdapter: (m: SessionMeta) => Promise<unknown> }).buildAdapter(claudeMeta);
+    await sessionManagerSeam(sm).buildAdapter(claudeMeta);
     expect(state.claudeArgs).toHaveLength(1);
     expect(state.claudeArgs[0]?.mcpServerNames).toEqual(['cyberslots-browser', 'cyberslots-agents']);
     expect(String(state.claudeArgs[0]?.systemPrompt)).toContain('cyberslots-agents');
@@ -127,14 +104,13 @@ describe('SessionManager S1 builtin MCP seam', () => {
     expect(Object.keys(mergedCfg.mcpServers)).toEqual(['cyberslots-browser', 'cyberslots-agents']);
 
     // Non-MCP engine (kimi KAP) invokes logDegraded on enabled providers
-    await (sm as unknown as { buildAdapter: (m: SessionMeta) => Promise<unknown> }).buildAdapter(kimiMeta);
+    await sessionManagerSeam(sm).buildAdapter(kimiMeta);
     expect(agentsLogDegraded).toHaveBeenCalledWith('kimi');
 
     // Register session in internal map & verify turn.ended / cancel / close lifecycle propagation
-    const sessionsMap = (sm as unknown as { sessions: Map<string, { meta: SessionMeta; adapter?: unknown }> }).sessions;
-    sessionsMap.set('s-claude', { meta: claudeMeta });
+    sessionManagerSeam(sm).sessions.set('s-claude', createTestLiveSession(claudeMeta));
 
-    (sm as unknown as { onEngineEvent: (sid: string, ev: unknown) => void }).onEngineEvent('s-claude', {
+    sessionManagerSeam(sm).onEngineEvent('s-claude', {
       type: 'turn.ended',
       turnId: 1,
       stopReason: 'end_turn',
@@ -152,7 +128,7 @@ describe('SessionManager S1 builtin MCP seam', () => {
 
     // Dispose unregisters custom provider
     disposeAgents();
-    await (sm as unknown as { buildAdapter: (m: SessionMeta) => Promise<unknown> }).buildAdapter(kimiMeta);
+    await sessionManagerSeam(sm).buildAdapter(kimiMeta);
     expect(agentsLogDegraded).toHaveBeenCalledTimes(1);
   });
 });

@@ -18,8 +18,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineId, SessionMeta } from '@shared/types';
+import type { EngineId } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -34,39 +41,17 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-}
-
-function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-  } as SessionMeta;
+  const { sm } = createTestSessionManager(state.dir);
+  return sm;
 }
 
 /** 注入一个**已带 adapter** 的会话（绕过 ensureRuntime，聚焦守卫本身）。 */
 function inject(sm: SessionManager, id: string, engine: EngineId, compactImpl: () => Promise<void>): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine),
-    adapter: { compact: compactImpl, dispose: async () => undefined },
-  });
+  const adapter = makeFakeEngineAdapter({ compact: compactImpl, dispose: async () => undefined });
+  sessionManagerSeam(sm).sessions.set(
+    id,
+    createTestLiveSession(makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat' }), { adapter }),
+  );
 }
 
 describe('SessionManager.compact 在途互斥（主进程权威）', () => {

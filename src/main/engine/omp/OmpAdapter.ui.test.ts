@@ -15,55 +15,71 @@
  *   · `cancel()` 先撤挂起输入再发协议中断；引擎 `cancel{targetId}` 收口对应卡；
  *   · 宿主工具调用在无桥 / 桥未注册时**必须显式回 isError 结果**（不得静默）。
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import {
+  createFakeOmpSession,
+  type FakeOmpSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
-import { OmpAdapter } from './OmpAdapter';
+import type { HostToolCallOutcome } from './hostToolsBridge';
+import type { OmpAdapter, OmpAdapterOptions } from './OmpAdapter';
+import type { OmpFrame } from './rpcTransport';
 
 type Json = Record<string, unknown>;
 
-interface FakeTransport {
-  sent: Json[];
-  requests: Json[];
-  send(frame: Json): void;
-  request(command: Json): Promise<Json>;
-}
+const mockBridgeState = vi.hoisted(() => ({
+  bridge: undefined as
+    | {
+        definitions: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
+        has: (name: string) => boolean;
+        call: (
+          name: string,
+          args: Record<string, unknown>,
+          options: { onProgress?: (p: { content?: Array<{ type: string; text?: string }>; details?: unknown }) => void; signal?: AbortSignal },
+        ) => Promise<HostToolCallOutcome>;
+        close: () => Promise<void>;
+      }
+    | undefined,
+}));
 
-type AdapterInternals = {
-  handleFrame(frame: Json): void;
-  transport: FakeTransport | undefined;
-};
+vi.mock('./hostToolsBridge', () => ({
+  OmpHostToolsBridge: {
+    connect: async () => mockBridgeState.bridge,
+  },
+}));
 
-function makeAdapter(opts: Json = {}): {
+const sessions: FakeOmpSession[] = [];
+
+afterEach(async () => {
+  mockBridgeState.bridge = undefined;
+  for (const s of sessions.splice(0)) await s.dispose();
+});
+
+async function makeAdapter(opts: Partial<OmpAdapterOptions> = {}): Promise<{
   adapter: OmpAdapter;
-  as: AdapterInternals;
+  as: { handleFrame(frame: OmpFrame): void };
   events: EngineEvent[];
-  transport: FakeTransport;
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
-  const transport: FakeTransport = {
-    sent: [],
-    requests: [],
-    send(frame) {
-      this.sent.push(frame);
-    },
-    request: async (command) => {
-      transport.requests.push(command);
-      return { success: true, data: {} };
-    },
+  transport: { sent: Json[]; requests: Json[] };
+}> {
+  const session = createFakeOmpSession(opts);
+  sessions.push(session);
+  await session.start();
+  session.requests.length = 0;
+  return {
+    adapter: session.adapter,
+    as: { handleFrame: (frame: OmpFrame) => session.emitFrame(frame) },
+    events: session.events,
+    transport: { sent: session.sent, requests: session.requests },
   };
-  const internals = adapter as unknown as AdapterInternals;
-  internals.transport = transport;
-  return { adapter, as: internals, events, transport };
 }
 
 const uiRequests = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
 const resolved = (events: EngineEvent[]) =>
   events.filter((e) => e.type === 'permission.resolved') as Array<{ requestId: string; optionId?: unknown }>;
-const uiResponses = (transport: FakeTransport) =>
+const uiResponses = (transport: { sent: Json[] }) =>
   transport.sent.filter((frame) => frame.type === 'extension_ui_response');
 
 // ---------------------------------------------------------------- 审批
@@ -77,8 +93,8 @@ describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
     options: ['Approve', 'Deny'],
   });
 
-  it('select 恰 ["Approve","Deny"] → 审批卡（body 保真命令原文）', () => {
-    const { as, events } = makeAdapter();
+  it('select 恰 ["Approve","Deny"] → 审批卡（body 保真命令原文）', async () => {
+    const { as, events } = await makeAdapter();
     as.handleFrame(approvalFrame('req-1', 'echo title-probe'));
     const cards = uiRequests(events);
     expect(cards).toHaveLength(1);
@@ -88,8 +104,8 @@ describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
     expect(cards[0]!.options.map((o) => o.kind)).toEqual(['allow_once', 'reject_once']);
   });
 
-  it('并发两审批**按帧 id 路由**（先答第二个也正确）', () => {
-    const { adapter, as, events, transport } = makeAdapter();
+  it('并发两审批**按帧 id 路由**（先答第二个也正确）', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
     as.handleFrame(approvalFrame('req-1', 'echo first'));
     as.handleFrame(approvalFrame('req-2', 'echo second'));
     expect(uiRequests(events).map((c) => c.requestId)).toEqual(['req-1', 'req-2']);
@@ -107,8 +123,8 @@ describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
     ]);
   });
 
-  it('Deny 回 value、UI 取消回 cancelled —— 两者都**显式发出**，不沉默', () => {
-    const { adapter, as, transport } = makeAdapter();
+  it('Deny 回 value、UI 取消回 cancelled —— 两者都**显式发出**，不沉默', async () => {
+    const { adapter, as, transport } = await makeAdapter();
     as.handleFrame(approvalFrame('req-deny', 'echo a'));
     as.handleFrame(approvalFrame('req-cancel', 'echo b'));
     adapter.answerPermission('req-deny', 'Deny');
@@ -119,22 +135,22 @@ describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
     ]);
   });
 
-  it('非法选项值 → 回 cancelled 且记账（协议漂移不静默）', () => {
-    const { adapter, as, transport } = makeAdapter();
+  it('非法选项值 → 回 cancelled 且记账（协议漂移不静默）', async () => {
+    const { adapter, as, transport } = await makeAdapter();
     as.handleFrame(approvalFrame('req-bad', 'echo a'));
     adapter.answerPermission('req-bad', 'maybe');
     expect(uiResponses(transport)).toEqual([{ type: 'extension_ui_response', id: 'req-bad', cancelled: true }]);
   });
 
-  it('引擎 cancel{targetId} 收口对应审批卡', () => {
-    const { as, events } = makeAdapter();
+  it('引擎 cancel{targetId} 收口对应审批卡', async () => {
+    const { as, events } = await makeAdapter();
     as.handleFrame(approvalFrame('req-1', 'echo a'));
     as.handleFrame({ type: 'extension_ui_request', id: 'cancel-1', method: 'cancel', targetId: 'req-1' });
     expect(resolved(events).map((r) => r.requestId)).toEqual(['req-1']);
   });
 
   it('cancel() 先撤挂起审批再发协议中断（abort_and_restore_queue）', async () => {
-    const { adapter, as, events, transport } = makeAdapter();
+    const { adapter, as, events, transport } = await makeAdapter();
     as.handleFrame(approvalFrame('req-1', 'echo a'));
     await adapter.cancel();
     expect(uiResponses(transport)[0]).toEqual({ type: 'extension_ui_response', id: 'req-1', cancelled: true });
@@ -142,8 +158,8 @@ describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
     expect(resolved(events).map((r) => r.requestId)).toEqual(['req-1']);
   });
 
-  it('title 漂移（无 `Allow tool: ` 前缀）仍出卡：原始 title 原样进正文（不吞审批）', () => {
-    const { as, events } = makeAdapter();
+  it('title 漂移（无 `Allow tool: ` 前缀）仍出卡：原始 title 原样进正文（不吞审批）', async () => {
+    const { as, events } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'req-drift',
@@ -156,8 +172,8 @@ describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
     expect(cards[0]!.body).toBe('do you allow this?');
   });
 
-  it('无人值守：自动批准（不出卡）', () => {
-    const { as, events, transport } = makeAdapter({ unattended: true });
+  it('无人值守：自动批准（不出卡）', async () => {
+    const { as, events, transport } = await makeAdapter({ unattended: true });
     as.handleFrame(approvalFrame('req-1', 'rm -rf /tmp/x'));
     expect(uiRequests(events)).toHaveLength(0);
     expect(uiResponses(transport)).toEqual([
@@ -169,8 +185,8 @@ describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
 // ---------------------------------------------------------------- 提问
 
 describe('OmpAdapter 提问', () => {
-  it('提问 select（非审批选项）→ 提问卡，选项原样（含 Other）', () => {
-    const { as, events } = makeAdapter();
+  it('提问 select（非审批选项）→ 提问卡，选项原样（含 Other）', async () => {
+    const { as, events } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'sel-1',
@@ -184,8 +200,8 @@ describe('OmpAdapter 提问', () => {
     expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['Red', 'Green', 'Blue', 'Other (type your own)']);
   });
 
-  it('提问 select 选 Other → 回 value；随后的 editor 出输入卡并按 note 回填', () => {
-    const { adapter, as, transport, events } = makeAdapter();
+  it('提问 select 选 Other → 回 value；随后的 editor 出输入卡并按 note 回填', async () => {
+    const { adapter, as, transport, events } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'sel-1',
@@ -210,8 +226,8 @@ describe('OmpAdapter 提问', () => {
     });
   });
 
-  it('confirm → Yes/No 卡；回 confirmed 布尔', () => {
-    const { adapter, as, transport, events } = makeAdapter();
+  it('confirm → Yes/No 卡；回 confirmed 布尔', async () => {
+    const { adapter, as, transport, events } = await makeAdapter();
     as.handleFrame({ type: 'extension_ui_request', id: 'cf-1', method: 'confirm', title: 'Apply?', message: 'detail' });
     const card = uiRequests(events)[0]!;
     expect(card.options.map((o) => o.optionId)).toEqual(['yes', 'no']);
@@ -220,8 +236,8 @@ describe('OmpAdapter 提问', () => {
     expect(uiResponses(transport)[0]).toEqual({ type: 'extension_ui_response', id: 'cf-1', confirmed: true });
   });
 
-  it('ask 富帧两问：逐问出卡（(n/N) + canBack），收齐后**一次整单** answers[]', () => {
-    const { adapter, as, events, transport } = makeAdapter();
+  it('ask 富帧两问：逐问出卡（(n/N) + canBack），收齐后**一次整单** answers[]', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'ask-1',
@@ -264,8 +280,8 @@ describe('OmpAdapter 提问', () => {
     ]);
   });
 
-  it('ask 跳过 → 空 selectedOptions（回合继续，不 abort）；自由文本 → customInput', () => {
-    const { adapter, as, transport } = makeAdapter();
+  it('ask 跳过 → 空 selectedOptions（回合继续，不 abort）；自由文本 → customInput', async () => {
+    const { adapter, as, transport } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'ask-2',
@@ -289,8 +305,8 @@ describe('OmpAdapter 提问', () => {
     ]);
   });
 
-  it('ask 取消（UI 传 undefined）→ 整单 cancelled（= 引擎 abort 该回合）', () => {
-    const { adapter, as, transport, events } = makeAdapter();
+  it('ask 取消（UI 传 undefined）→ 整单 cancelled（= 引擎 abort 该回合）', async () => {
+    const { adapter, as, transport, events } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'ask-3',
@@ -302,8 +318,8 @@ describe('OmpAdapter 提问', () => {
     expect(resolved(events).map((r) => r.requestId)).toEqual(['ask-3#0']);
   });
 
-  it('ask 回上一题：__back__ → 同 id 重出前一题卡', () => {
-    const { adapter, as, events } = makeAdapter();
+  it('ask 回上一题：__back__ → 同 id 重出前一题卡', async () => {
+    const { adapter, as, events } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'ask-4',
@@ -320,8 +336,8 @@ describe('OmpAdapter 提问', () => {
     expect(cards[2]!.canBack).toBeUndefined();
   });
 
-  it('ask 回上一题后改答再完成 → 以改答后的选项整单回包', () => {
-    const { adapter, as, transport } = makeAdapter();
+  it('ask 回上一题后改答再完成 → 以改答后的选项整单回包', async () => {
+    const { adapter, as, transport } = await makeAdapter();
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'ask-back-finish',
@@ -347,8 +363,8 @@ describe('OmpAdapter 提问', () => {
     ]);
   });
 
-  it('无人值守：ask 立即按 recommended 整单作答（不出卡）', () => {
-    const { as, events, transport } = makeAdapter({ unattended: true });
+  it('无人值守：ask 立即按 recommended 整单作答（不出卡）', async () => {
+    const { as, events, transport } = await makeAdapter({ unattended: true });
     as.handleFrame({
       type: 'extension_ui_request',
       id: 'ask-u',
@@ -371,14 +387,14 @@ describe('OmpAdapter 提问', () => {
     ]);
   });
 
-  it('ask 无有效提问 → 显式取消（不静默悬挂）', () => {
-    const { as, transport } = makeAdapter();
+  it('ask 无有效提问 → 显式取消（不静默悬挂）', async () => {
+    const { as, transport } = await makeAdapter();
     as.handleFrame({ type: 'extension_ui_request', id: 'ask-bad', method: 'ask', questions: [] });
     expect(uiResponses(transport)).toEqual([{ type: 'extension_ui_response', id: 'ask-bad', cancelled: true }]);
   });
 
-  it('旁路帧（notify / setWidget）不占卡面：notify 折进系统公告，setWidget 静默忽略', () => {
-    const { as, events } = makeAdapter();
+  it('旁路帧（notify / setWidget）不占卡面：notify 折进系统公告，setWidget 静默忽略', async () => {
+    const { as, events } = await makeAdapter();
     as.handleFrame({ type: 'extension_ui_request', id: 'n1', method: 'notify', message: 'hello', notifyType: 'info' });
     as.handleFrame({ type: 'extension_ui_request', id: 'w1', method: 'setWidget', widgetKey: 'x', widgetLines: [] });
     expect(uiRequests(events)).toHaveLength(0);
@@ -390,7 +406,7 @@ describe('OmpAdapter 提问', () => {
 
 describe('OmpAdapter 宿主工具桥', () => {
   it('无桥时的 host_tool_call → 显式回 isError 结果（不静默悬挂）', async () => {
-    const { as, transport } = makeAdapter();
+    const { as, transport } = await makeAdapter();
     as.handleFrame({
       type: 'host_tool_call',
       id: 'hcall-1',
@@ -406,27 +422,25 @@ describe('OmpAdapter 宿主工具桥', () => {
     expect((results[0]!.result as { content: Array<{ text: string }> }).content[0]!.text).toContain('not registered');
   });
 
-  it('host_tool_cancel 对未知 target 静默无害（引擎陈旧 id）', () => {
-    const { as, transport } = makeAdapter();
+  it('host_tool_cancel 对未知 target 静默无害（引擎陈旧 id）', async () => {
+    const { as, transport } = await makeAdapter();
     as.handleFrame({ type: 'host_tool_cancel', id: 'c1', targetId: 'nope' });
     expect(transport.sent).toHaveLength(0);
   });
 
   it('已注册的工具：进度 → host_tool_update，结果 → host_tool_result（帧级 isError）', async () => {
-    const { as, transport } = makeAdapter();
-    // 注入假桥（不真起 MCP server）：只验证适配器侧的帧契约。
-    (as as unknown as { hostTools: unknown }).hostTools = {
+    mockBridgeState.bridge = {
       definitions: [],
       has: () => true,
-      call: async (
-        _name: string,
-        _args: unknown,
-        options: { onProgress?: (p: unknown) => void },
-      ) => {
+      call: async (_name, _args, options) => {
         options.onProgress?.({ content: [{ type: 'text', text: '50/100' }], details: { progress: 50, total: 100 } });
         return { content: [{ type: 'text', text: 'done' }], isError: true };
       },
+      close: async () => undefined,
     };
+    const { as, transport } = await makeAdapter({
+      hostMcpServers: [{ name: 'probe', command: 'echo', args: [] }],
+    });
     as.handleFrame({
       type: 'host_tool_call',
       id: 'hcall-2',
@@ -455,24 +469,23 @@ describe('OmpAdapter 宿主工具桥', () => {
   });
 
   it('引擎 cancel 后不再回包（cancel 与结果互斥）', async () => {
-    const { as, transport } = makeAdapter();
     let release: (() => void) | undefined;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    (as as unknown as { hostTools: unknown }).hostTools = {
+    mockBridgeState.bridge = {
       definitions: [],
       has: () => true,
-      call: async (
-        _name: string,
-        _args: unknown,
-        options: { onProgress?: (p: unknown) => void; signal?: AbortSignal },
-      ) => {
+      call: async (_name, _args, options) => {
         options.onProgress?.({ content: [{ type: 'text', text: 'early' }] });
         await gate;
         return { content: [{ type: 'text', text: 'late' }] };
       },
+      close: async () => undefined,
     };
+    const { as, transport } = await makeAdapter({
+      hostMcpServers: [{ name: 'probe', command: 'echo', args: [] }],
+    });
     as.handleFrame({ type: 'host_tool_call', id: 'hcall-3', toolCallId: 'c', toolName: 'x.y', arguments: {} });
     await new Promise((resolve) => setTimeout(resolve, 0));
     as.handleFrame({ type: 'host_tool_cancel', id: 'cancel-2', targetId: 'hcall-3' });

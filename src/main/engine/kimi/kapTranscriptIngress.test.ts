@@ -738,10 +738,23 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
     });
     expect(updates[1]?.payload).toEqual({ agentId: 'main', planMode: false });
 
-    // 非 user 前台回合（turn_number=undefined / background）转 idle 后 2s 宽限结清
+    // 非 user 前台回合（origin=cron / background）转 idle 后 2s 宽限结清
     h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_bg', 2, { turn_number: 2 })));
-    const proj = (h.ingress as unknown as { projection(a: string): { startedTurns: Map<string, { originKind: string }> } }).projection('main');
-    proj.startedTurns.get('t_bg')!.originKind = 'cron';
+    h.ingress.onConversationFrame(
+      itemFrame('item.ended', 't_bg', {
+        type: 'user_message',
+        item_id: 'u_bg',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: NOW,
+        prompt_ids: ['p_bg'],
+        placement: 'opener',
+        origin: { kind: 'cron', job_id: 'j1', schedule: '* * * * *', recurring: true, coalesced_count: 0, stale: false },
+        text: 'tick',
+        attachments: [],
+        skills: [],
+      }),
+    );
     h.ingress.onAgentFeedFrame(agentFeed({ status: 'idle', model: 'kimi-k2', permission_mode: 'yolo' }));
     h.setNow(12_100);
     h.ingress.onTick(12_100);

@@ -30,9 +30,8 @@ afterAll(() => {
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import type { DshServerHost } from './DshServerHost';
 import { normalizeFollowItem } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
   return { type: 'event', event: { type, seq, time: seq, data } };
 }
@@ -109,21 +108,9 @@ const adapters: DshAdapter[] = [];
 async function makeAdapter(continuable: boolean): Promise<Harness> {
   const { calls, markStarted } = stubFetch(continuable);
   const events: EngineEvent[] = [];
-  const host = {
-    ensure: async () => undefined,
-    gen: 1,
-    stop: () => undefined,
-    conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-    onExit: () => () => undefined,
-    onCatalogSignal: () => () => undefined,
-    onCommandsChanged: () => () => undefined,
-    onPluginsChanged: () => () => undefined,
-    subscribeSession: () => () => undefined,
-    subscribeSubagent: () => () => undefined,
-  } as unknown as DshServerHost;
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    host,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
@@ -137,7 +124,7 @@ async function makeAdapter(continuable: boolean): Promise<Harness> {
 /** 收尾当前回合（`runTurn` 的 done 由 `turn/end` 解析）。 */
 function endTurn(adapter: DshAdapter): void {
   const evt = normalizeFollowItem('app-ses1', wire('turn/end', 9, { turn: 1, reason: 'completed' }));
-  if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+  if (evt) dshAdapterSeam(adapter).onEvent(evt);
 }
 
 afterEach(async () => {

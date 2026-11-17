@@ -18,7 +18,6 @@ import {
   type KapServerInfo,
   type KapServerMeta,
 } from '../../../src/main/engine/kimi/KapServerHost';
-import type { TranscriptSnapshot } from '../../../src/main/engine/kimi/kapTranscriptTypes';
 
 import {
   createEngineEventSource,
@@ -27,8 +26,8 @@ import {
 } from './driver';
 import { FakeKapServer } from './kimiDriver';
 
-/** 与 Fake KAP 的 `meta.server_version` 保持一致；低于 2.5.0 会被判 unsupported。 */
-export const RESILIENCE_KAP_VERSION = '2.5.0';
+/** 与 Fake KAP 的 `meta.server_version` 保持一致；低于 2.6.0 会被判 unsupported。 */
+export const RESILIENCE_KAP_VERSION = '2.6.2';
 
 /**
  * 可在重连时换到新 fake server 的宿主。
@@ -66,7 +65,7 @@ export class SwitchableKimiKapHost extends KapServerHost {
       serverVersion: RESILIENCE_KAP_VERSION,
       serverId: 'resilience-kap-server',
       startedAt: '2026-01-01T00:00:00.000Z',
-      capabilities: { subscribe_v2: true, transcript: true },
+      capabilities: { websocket: true, file_upload: true, fs_query: true, mcp: true, tasks: true },
       fetchedAt: Date.now(),
     };
   }
@@ -166,27 +165,4 @@ export async function startKimiResilienceRig(
     },
   };
   return rig;
-}
-
-/** kimi 的 reset 快照里 items 恒为空（store 只播种 meta/task 等实体）。 */
-export function kimiSnapshot(meta: TranscriptSnapshot['meta']): TranscriptSnapshot {
-  return {
-    items: [],
-    tasks: [],
-    interactions: [],
-    attachments: [],
-    todos: [],
-    prompts: [],
-    meta,
-  };
-}
-
-/** 活跃回合的 reset 快照 meta：`armColdSkeleton` 只认 activity/phase。 */
-export function kimiRunningMeta(turnId: number): TranscriptSnapshot['meta'] {
-  return {
-    activity: 'turn',
-    agent: {
-      phase: { kind: 'running', turnId, step: 0, stepId: `t${turnId}.0`, since: 0 },
-    },
-  };
 }

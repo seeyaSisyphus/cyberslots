@@ -463,7 +463,7 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
         title: '后台任务',
         toolKind: 'bash',
         status: 'completed',
-        content: { receipt: true } as never,
+        content: { receipt: true },
         createdAt: 1,
       },
       tool(1),

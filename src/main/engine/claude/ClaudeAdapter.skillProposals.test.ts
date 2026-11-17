@@ -13,19 +13,21 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { createFakeClaudeSession, type FakeClaudeSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { ClaudeAdapter } from './ClaudeAdapter';
 
 type Json = Record<string, unknown>;
-type AdapterInternals = { handleLine(line: string): void; dispose(): Promise<void> };
+type AdapterInternals = { handleLine(line: string): void };
 type ToolUpsert = Extract<EngineEvent, { type: 'tool.upsert' }>;
 
 const adapters: ClaudeAdapter[] = [];
+const sessions: FakeClaudeSession[] = [];
 
 function makeAdapter(): { as: AdapterInternals; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
   const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
   adapters.push(adapter);
-  return { as: adapter as unknown as AdapterInternals, events };
+  return { as: { handleLine: (raw: string) => adapter.ingestStreamLine(raw) }, events };
 }
 
 const line = (ev: Json): string => JSON.stringify(ev);
@@ -58,6 +60,7 @@ function proposal(overrides: Json = {}): Json {
 
 afterEach(async () => {
   for (const adapter of adapters.splice(0)) await adapter.dispose();
+  for (const session of sessions.splice(0)) await session.dispose();
 });
 
 describe('ClaudeAdapter ProposeSkills', () => {
@@ -136,32 +139,23 @@ describe('ClaudeAdapter ProposeSkills', () => {
     });
   });
 
-  it('can_use_tool 防御性 allow：不 park 成审批卡，且真的回 control_response（防回合挂起）', () => {
-    const { as, events } = makeAdapter();
-    const writes: string[] = [];
-    // 注入可观察 stdin：respondPermission 内部经 this.send → child.stdin.write。
-    // 没有 child 时 send 静默返回 false，删掉回包逻辑的回归仍会绿（这条用例的缺口）。
-    const internals = as as unknown as { child: unknown };
-    internals.child = { stdin: { write: (s: string) => writes.push(s) } };
-    try {
-      as.handleLine(
-        line({
-          type: 'control_request',
-          request_id: 'req-1',
-          request: { subtype: 'can_use_tool', tool_name: 'ProposeSkills', input: { proposals: [proposal()] } },
-        }),
-      );
-    } finally {
-      internals.child = undefined;
-    }
+  it('can_use_tool 防御性 allow：不 park 成审批卡，且真的回 control_response（防回合挂起）', async () => {
+    const session = createFakeClaudeSession();
+    sessions.push(session);
+    await session.start();
+    await session.push({
+      type: 'control_request',
+      request_id: 'req-1',
+      request: { subtype: 'can_use_tool', tool_name: 'ProposeSkills', input: { proposals: [proposal()] } },
+    });
 
-    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
-    const responses = writes
-      .map((w) => JSON.parse(w) as { type?: string; response?: { request_id?: string; response?: { behavior?: string } } })
-      .filter((w) => w.type === 'control_response');
+    expect(session.events.some((e) => e.type === 'permission.request')).toBe(false);
+    const responses = session.requests().filter((w) => w.type === 'control_response');
     expect(responses).toHaveLength(1);
-    expect(responses[0]?.response?.request_id).toBe('req-1');
-    expect(responses[0]?.response?.response?.behavior).toBe('allow');
+    expect(responses[0]?.response).toMatchObject({
+      request_id: 'req-1',
+      response: { behavior: 'allow' },
+    });
   });
 
   it('improvement 的展示名可与 target 不同（name 不是保存身份）', () => {

@@ -11,11 +11,19 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Mock } from 'vitest';
 
 import { IPC } from '@shared/ipc';
-import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
-import type { WebContents } from 'electron';
-import { SessionManager } from './SessionManager';
+import type { EngineId, UnifiedMessage } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -33,60 +41,21 @@ beforeEach(() => {
 
 /** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可（同 checkpoint 测试）。 */
 function makeSM(): SessionManager {
-  return new SessionManager(
-    // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
+  return createTestSessionManager(state.dir, { workspaces: [] }).sm;
 }
-
-function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
-}
-
-type LiveSession = {
-  meta: SessionMeta;
-  adapter: null;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-};
 
 /** 注入一条会话并**返回它**：需要就地改 `meta` 的用例直接拿返回值，别再二次强转私有 `sessions`。 */
 function injectSession(sm: SessionManager, id: string, engine: EngineId): LiveSession {
-  const live: LiveSession = {
-    meta: metaOf(id, engine),
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  };
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, live);
+  const live = createTestLiveSession(makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat' }));
+  sessionManagerSeam(sm).sessions.set(id, live);
   return live;
 }
 
-function stubTarget(destroyed = false): { wc: WebContents; send: ReturnType<typeof vi.fn> } {
+function attachTarget(sm: SessionManager, destroyed = false): Mock {
   const send = vi.fn();
-  const wc = { isDestroyed: () => destroyed, send } as unknown as WebContents;
-  return { wc, send };
+  sessionManagerSeam(sm).attachFakeWebContents(send, () => destroyed);
+  return send;
 }
 
 /** 等 16ms 合批窗口 flush（真实定时器，短等待）。 */
@@ -97,12 +66,11 @@ describe('SessionManager 远程队列与主进程权威 Outbox', () => {
     const sm = makeSM();
     const live = injectSession(sm, 's1', 'kimi');
     live.meta.status = 'running';
-    const { wc, send } = stubTarget();
     const snapshots: Array<[string, Array<{ id: string; text: string }>]> = [];
     sm.onQueueSnapshot = (sid, items) => {
       snapshots.push([sid, items.map((m) => ({ id: m.id, text: m.text }))]);
     };
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     await expect(sm.enqueueRemote('s1', 'hello', undefined, 'cid-1')).resolves.toBe(true);
     await expect(sm.enqueueRemote('s1', 'hello', undefined, 'cid-1')).resolves.toBe(true);
@@ -123,8 +91,7 @@ describe('SessionManager 远程队列与主进程权威 Outbox', () => {
     const sm = makeSM();
     const live = injectSession(sm, 's1', 'kimi');
     live.meta.status = 'running';
-    const { wc, send } = stubTarget(true);
-    sm.attach(wc);
+    const send = attachTarget(sm, true);
 
     await expect(sm.enqueueRemote('s1', 'headless-msg', undefined, 'cid-h1')).resolves.toBe(true);
     expect(sm.outboxSnapshot()['s1']).toEqual([
@@ -185,8 +152,7 @@ describe('SessionManager.markPlanImplemented（远程标记已实施）', () => 
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
     writeMessages('s1', [planMsg('m1')]);
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     const changed = await sm.markPlanImplemented('s1', 'm1');
 
@@ -202,8 +168,7 @@ describe('SessionManager.markPlanImplemented（远程标记已实施）', () => 
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
     writeMessages('s1', [{ ...planMsg('m1'), planImplemented: true }]);
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     expect(await sm.markPlanImplemented('s1', 'm1')).toBe(false);
     expect(await sm.markPlanImplemented('s1', 'no-such')).toBe(false);
@@ -217,8 +182,7 @@ describe('SessionManager.markRead（已读同时清除被打断标记）', () =>
     const live = injectSession(sm, 's1', 'kimi');
     live.meta.unread = true;
     live.meta.interrupted = { at: 123 };
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     sm.markRead('s1');
     await flushNow();
@@ -241,11 +205,10 @@ describe('SessionManager.markRead（已读同时清除被打断标记）', () =>
   it('keepInterrupted: true 时仅清 unread，保留 interrupted 标记与投递包字段豁免', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
-    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const live = sessionManagerSeam(sm).sessions.get('s1')!;
     live.meta.unread = true;
     live.meta.interrupted = { at: 456 };
-    const { wc, send } = stubTarget();
-    sm.attach(wc);
+    const send = attachTarget(sm);
 
     sm.markRead('s1', { keepInterrupted: true });
     await flushNow();

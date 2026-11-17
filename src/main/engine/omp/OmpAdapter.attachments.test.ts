@@ -19,139 +19,92 @@
  * `pendingPrompt`，而假 transport 的 `request` 同步记录出站帧 —— 出站帧与收口
  * 句柄在调用返回时都已在位，无需 flush。
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import type { EngineEvent } from '@shared/types';
-
+import {
+  createFakeOmpSession,
+  type FakeOmpSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { promptResultOk } from './fixtures/rpcSamples';
-import { OmpAdapter } from './OmpAdapter';
 
-type Json = Record<string, unknown>;
+const sessions: FakeOmpSession[] = [];
 
-interface FakeTransport {
-  sent: Json[];
-  requests: Json[];
-  disposed: number;
-  readonly maxOutboundBytes: number;
-  send(frame: Json): void;
-  request(command: Json): Promise<Json>;
-  newId(): string;
-  dispose(reason?: Error): Promise<void>;
-}
+afterEach(async () => {
+  for (const s of sessions.splice(0)) await s.dispose();
+});
 
-/** 测试需要替换的私有面（与 `OmpAdapter.test.ts` 同一手法）。 */
-interface AdapterInternals {
-  transport: FakeTransport | undefined;
-  handleFrame(frame: Json): void;
-}
-
-function makeAdapter(): {
-  adapter: OmpAdapter;
-  internals: AdapterInternals;
-  transport: FakeTransport;
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
-  let seq = 0;
-  const transport: FakeTransport = {
-    sent: [],
-    requests: [],
-    disposed: 0,
-    get maxOutboundBytes() {
-      return 1024 * 1024;
-    },
-    send(frame) {
-      this.sent.push(frame);
-    },
-    async request(command) {
-      transport.requests.push(command);
-      return { success: true, data: {} };
-    },
-    newId() {
-      seq += 1;
-      return `p${seq}`;
-    },
-    async dispose() {
-      transport.disposed += 1;
-    },
-  };
-  const internals = adapter as unknown as AdapterInternals;
-  internals.transport = transport;
-  return { adapter, internals, transport };
+async function makeAdapter() {
+  const session = createFakeOmpSession();
+  sessions.push(session);
+  await session.start();
+  return session;
 }
 
 describe('OmpAdapter 非图片附件 → 路径注记', () => {
   it('纯文档（无正文）：不再被判空，逐条注记 `[附件] path` 下发', async () => {
-    const { adapter, internals, transport } = makeAdapter();
-    const p = adapter.prompt('', ['/tmp/需求规格.pdf', '/tmp/notes.md']);
+    const s = await makeAdapter();
+    const p = s.adapter.prompt('', ['/tmp/需求规格.pdf', '/tmp/notes.md']);
 
-    const frame = transport.requests.find((r) => r.type === 'prompt')!;
+    const frame = s.requests.find((r) => r.type === 'prompt')!;
     expect(frame.message).toBe('[附件] /tmp/需求规格.pdf\n[附件] /tmp/notes.md');
     expect(frame.images).toBeUndefined();
 
-    internals.handleFrame(promptResultOk(String(frame.id)));
+    s.emitFrame(promptResultOk(String(frame.id)));
     await p;
-    void adapter.dispose();
   });
 
   it('正文 + 文档：注记追加在正文之后（先诉求后路径）', async () => {
-    const { adapter, internals, transport } = makeAdapter();
-    const p = adapter.prompt('看下这份表', ['/tmp/报价.xlsx']);
+    const s = await makeAdapter();
+    const p = s.adapter.prompt('看下这份表', ['/tmp/报价.xlsx']);
 
-    const frame = transport.requests.find((r) => r.type === 'prompt')!;
+    const frame = s.requests.find((r) => r.type === 'prompt')!;
     expect(frame.message).toBe('看下这份表\n[附件] /tmp/报价.xlsx');
 
-    internals.handleFrame(promptResultOk(String(frame.id)));
+    s.emitFrame(promptResultOk(String(frame.id)));
     await p;
-    void adapter.dispose();
   });
 
   it('声明为图片但读不出内联数据（文件缺失）：降级为注记，而不是静默消失', async () => {
-    const { adapter, internals, transport } = makeAdapter();
-    const p = adapter.prompt('', ['/tmp/not-there.png']);
+    const s = await makeAdapter();
+    const p = s.adapter.prompt('', ['/tmp/not-there.png']);
 
-    const frame = transport.requests.find((r) => r.type === 'prompt')!;
+    const frame = s.requests.find((r) => r.type === 'prompt')!;
     expect(frame.message).toBe('[附件] /tmp/not-there.png');
     expect(frame.images).toBeUndefined();
 
-    internals.handleFrame(promptResultOk(String(frame.id)));
+    s.emitFrame(promptResultOk(String(frame.id)));
     await p;
-    void adapter.dispose();
   });
 
   it('无正文且无附件：仍被前置拦截（红线 8 不放松）', async () => {
-    const { adapter, transport } = makeAdapter();
-    await expect(adapter.prompt('   ')).rejects.toThrow();
-    expect(transport.requests.some((r) => r.type === 'prompt')).toBe(false);
-    void adapter.dispose();
+    const s = await makeAdapter();
+    await expect(s.adapter.prompt('   ')).rejects.toThrow();
+    expect(s.requests.some((r) => r.type === 'prompt')).toBe(false);
   });
 });
 
 describe('OmpAdapter steer 非图片附件 → 路径注记', () => {
   it('纯文档 steer：不再返回 false，注记随 message 下发', async () => {
-    const { adapter, transport } = makeAdapter();
-    const ok = await adapter.steer('', ['/tmp/spec.txt']);
+    const s = await makeAdapter();
+    const ok = await s.adapter.steer('', ['/tmp/spec.txt']);
 
     expect(ok).toBe(true);
-    const frame = transport.requests.find((r) => r.type === 'steer')!;
+    const frame = s.requests.find((r) => r.type === 'steer')!;
     expect(frame.message).toBe('[附件] /tmp/spec.txt');
-    void adapter.dispose();
   });
 
   it('正文 + 文档 steer：正文在前、注记在后', async () => {
-    const { adapter, transport } = makeAdapter();
-    const ok = await adapter.steer('换个方向', ['/tmp/a.json']);
+    const s = await makeAdapter();
+    const ok = await s.adapter.steer('换个方向', ['/tmp/a.json']);
 
     expect(ok).toBe(true);
-    const frame = transport.requests.find((r) => r.type === 'steer')!;
+    const frame = s.requests.find((r) => r.type === 'steer')!;
     expect(frame.message).toBe('换个方向\n[附件] /tmp/a.json');
-    void adapter.dispose();
   });
 
   it('无正文且无附件：仍返回 false（不下发命令）', async () => {
-    const { adapter, transport } = makeAdapter();
-    expect(await adapter.steer('   ')).toBe(false);
-    expect(transport.requests.some((r) => r.type === 'steer')).toBe(false);
-    void adapter.dispose();
+    const s = await makeAdapter();
+    expect(await s.adapter.steer('   ')).toBe(false);
+    expect(s.requests.some((r) => r.type === 'steer')).toBe(false);
   });
 });

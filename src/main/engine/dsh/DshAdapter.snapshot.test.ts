@@ -10,13 +10,13 @@ import { describe, expect, it } from 'vitest';
 import type { DshNormalizedEvent } from './protocol';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { DshAdapter } from './DshAdapter';
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 function makeAdapter(): { adapter: DshAdapter; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    // 默认 DshCatalogService 构造会订阅 host.onCatalogSignal —— 给最小实现。
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   return { adapter, events };
@@ -36,11 +36,11 @@ describe('DshAdapter.snapshotInFlightUsage', () => {
 
   it('多条 usage chunk 累计：三桶折叠进 inputTokens，contextUsed 取最后一次调用全量', () => {
     const { adapter } = makeAdapter();
-    const onEvent = (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent;
+    const onEvent = dshAdapterSeam(adapter).onEvent;
     // 第一条：billed input = input+cacheRead+cacheWrite = 100+30+10 = 140
-    onEvent.call(adapter, usage({ input: 100, output: 20, cacheRead: 30, cacheWrite: 10, reasoning: 15 }));
+    onEvent(usage({ input: 100, output: 20, cacheRead: 30, cacheWrite: 10, reasoning: 15 }));
     // 第二条：50 + 0 + 0 = 50
-    onEvent.call(adapter, usage({ input: 50, output: 10 }));
+    onEvent(usage({ input: 50, output: 10 }));
     const snap = adapter.snapshotInFlightUsage()!;
     expect(snap).not.toBeNull();
     expect(snap.apiCalls).toBe(2);
@@ -56,8 +56,7 @@ describe('DshAdapter 快照 contextPressure 投影 → usage.update', () => {
    *  follow 快照的 contextPressure 投影是 ContextRing 即时读数的唯一通道。 */
   it('带 contextPressure 的快照：立即 emit usage.update（used/size 原样透传）', () => {
     const { adapter, events } = makeAdapter();
-    const onEvent = (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent;
-    onEvent.call(adapter, {
+    dshAdapterSeam(adapter).onEvent({
       kind: 'followSnapshot', sessionId: 'ses1', cursor: 12, events: [],
       contextPressure: { used: 45_000, size: 128_000 },
     });
@@ -68,7 +67,7 @@ describe('DshAdapter 快照 contextPressure 投影 → usage.update', () => {
 
   it('全新会话无计量（used 缺省/0、size 缺省）或投影缺席：不发 usage.update', () => {
     const { adapter, events } = makeAdapter();
-    const onEvent = (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent;
+    const onEvent = dshAdapterSeam(adapter).onEvent;
     const cases: Array<{ used?: number; size?: number } | null | undefined> = [
       undefined,                        // 快照无 contextPressure 键
       null,                             // 有键但无计量
@@ -77,7 +76,7 @@ describe('DshAdapter 快照 contextPressure 投影 → usage.update', () => {
       { used: 45_000 },                 // 窗口未知（不发 size=0 的假帧）
     ];
     for (const contextPressure of cases) {
-      onEvent.call(adapter, { kind: 'followSnapshot', sessionId: 'ses1', cursor: 12, events: [], contextPressure });
+      onEvent({ kind: 'followSnapshot', sessionId: 'ses1', cursor: 12, events: [], contextPressure });
     }
     expect(events.filter((e) => e.type === 'usage.update')).toHaveLength(0);
   });

@@ -36,7 +36,7 @@ import type { EngineId } from './types';
  * `test/engineCertification.snapshots.test.ts`。
  */
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
-  dsh: ['0.2.2-rc.1'],
+  dsh: ['0.2.2-rc.3'],
   kimi: ['2.5.2'],
   omp: ['18.18.6'],
   claude: ['2.1.322'],

@@ -45,21 +45,21 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
-import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
-import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
-import { normalizeFollowItem } from '../../src/main/engine/dsh/protocol';
 import { createAntigravityHarness, waitFor } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
-import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
-import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import {
   asyncResultEnvelope,
   subagentLifecycle,
   subagentProgress,
 } from '../../src/main/engine/omp/fixtures/rpcSamples';
-import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
-import { QoderAdapter } from '../../src/main/engine/qoder/QoderAdapter';
-import { FakeQoderChannel } from '../../src/main/engine/qoder/fixtures/fakeChannel';
+import {
+  createFakeClaudeSession,
+  createFakeCodexSession,
+  createFakeDshSession,
+  createFakeKimiSession,
+  createFakeOmpSession,
+  createFakeOpencodeSession,
+  type FakeKimiSession,
+} from '../helpers/engineCompatibility/adapterTestSeams';
 import {
   SUBAGENT_CARD_FIELD_IDS,
   SUBAGENT_CARD_FIELDS,
@@ -79,24 +79,11 @@ type CapabilityEngine = EngineId;
  */
 const ENGINES = Object.keys(SUBAGENT_CARD_FIELDS) as CapabilityEngine[];
 
-/** 子会话**实时流**桩：childId → 监听器（宿主 `subscribeSubagent` 的测试替身）。 */
-const childStreamListeners = new Map<string, (evt: unknown) => void>();
-const stubSubscribeSubagent = (_parent: string, childId: string, _mode: string, listener: (evt: unknown) => void) => {
-  childStreamListeners.set(childId, listener);
-  return () => childStreamListeners.delete(childId);
-};
-/** 喂一帧子会话**原始 wire 帧**（走生产同路径 `normalizeFollowItem`）。 */
-function feedChildStream(childId: string, frame: Json): void {
-  const fn = childStreamListeners.get(childId);
-  if (!fn) throw new Error(`child ${childId} 无监听器 —— 子流未开`);
-  const evt = normalizeFollowItem(childId, frame);
-  if (evt) fn(evt);
-}
+const ORIGINAL_FETCH = globalThis.fetch;
 
-// `driveHydratingDsh` 会替换全局 fetch（子会话读取桩）：每个用例后必须还原。
 afterEach(() => {
   vi.unstubAllGlobals();
-  childStreamListeners.clear();
+  globalThis.fetch = ORIGINAL_FETCH;
 });
 
 /**
@@ -175,114 +162,76 @@ function cardContent(events: EngineEvent[]): Record<string, unknown> | undefined
 
 interface Probe {
   events: EngineEvent[];
-  feed(frame: Json): void;
+  feed(frame: Json): void | Promise<void>;
   dispose(): Promise<void>;
 }
 
-/** kimi：onEvent 私有入口（子代理生命周期 + 子代理流）。 */
-function makeKimi(): Probe {
-  const events: EngineEvent[] = [];
-  const adapter = new KimiKapAdapter({ host: {} as never, cwd: '.' }, (e) => events.push(e));
-  const as = adapter as unknown as { sessionId: string; api: unknown; onEvent: (t: string, p: Json) => void };
-  as.sessionId = 'sess-1';
-  as.api = async () => ({});
+/** kimi：经 KAP Conversation v1 WebSocket 注入（子代理生命周期 + 子代理流）。 */
+async function makeKimi(): Promise<Probe & FakeKimiSession> {
+  const session = createFakeKimiSession();
+  await session.start();
   return {
-    events,
-    feed: (frame) => as.onEvent(String(frame.__type), (frame.__payload ?? {}) as Json),
-    dispose: () => adapter.dispose(),
+    ...session,
+    feed: () => undefined,
   };
 }
 
-/** codex：onNotification 私有入口（`modelId` 决定父模型，供 inherited 推断）。 */
-function makeCodex(modelId = 'deepseek-flash'): Probe {
-  const events: EngineEvent[] = [];
-  const adapter = new CodexAdapter({ cwd: '.', modelId }, (e) => events.push(e));
-  const as = adapter as unknown as { threadId: string; turnId: number; onNotification: (m: string, p: Json) => void };
-  as.threadId = 'thread-1';
-  as.turnId = 1;
+/** codex：经 app-server stdout JSON-RPC 通知流注入（`modelId` 决定父模型，供 inherited 推断）。 */
+async function makeCodex(modelId = 'deepseek-flash'): Promise<Probe> {
+  const session = createFakeCodexSession({ modelId });
+  await session.start();
   return {
-    events,
-    feed: (frame) => as.onNotification(String(frame.__method), (frame.__params ?? {}) as Json),
-    dispose: () => adapter.dispose(),
+    events: session.events,
+    feed: (frame) => session.pushNotification(String(frame.__method), (frame.__params ?? {}) as Json),
+    dispose: () => session.dispose(),
   };
 }
 
-/** opencode：onSse 私有入口 + **子会话 hub 桩**（transcript 只在子会话订阅路径上产出）。 */
-function makeOpencode(): Probe & { childSse(evt: Json): void } {
-  const events: EngineEvent[] = [];
-  const listeners = new Map<string, (evt: unknown) => void>();
-  const hub = {
-    subscribe: (_dir: string, sessionID: string, fn: (evt: unknown) => void) => {
-      listeners.set(sessionID, fn);
-      return () => listeners.delete(sessionID);
-    },
-  } as never;
-  const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, {} as never, hub, (e) => events.push(e));
-  (adapter as unknown as { sessionID: string }).sessionID = 's1';
+/** opencode：经 session + directory SSE hub 注入（transcript 只在子会话订阅路径上产出）。 */
+async function makeOpencode(): Promise<Probe & { childSse(evt: { type: string; data?: Json }): void }> {
+  const session = createFakeOpencodeSession({ modelId: 'zen/gpt-5' });
+  await session.start();
   return {
-    events,
-    feed: (frame) => (adapter as unknown as { onSse: (e: unknown) => void }).onSse(frame),
-    // 子会话事件必须经 hub 的 listener 分发（与真实 `childSse` 同路径）。
-    childSse: (evt) => {
-      const fn = listeners.get('child-1');
-      if (!fn) throw new Error('child-1 listener missing —— 子会话未订阅');
-      fn(evt);
-    },
-    dispose: () => adapter.dispose(),
+    events: session.events,
+    feed: (frame) => session.pushSse(String(frame.type), (frame.data ?? {}) as Json),
+    childSse: (evt) => session.pushSse(evt.type, evt.data ?? {}, 'child-1'),
+    dispose: () => session.dispose(),
   };
 }
 
-/** dsh：原始 wire 帧经 `normalizeFollowItem` 归一化后直灌（与 `DshAdapter.subagent.test.ts` 同路径）。 */
+/** dsh：原始 wire 帧经 `normalizeFollowItem` + `FakeDshHost` 多路订阅注入。 */
 function dshWire(type: string, seq: number, data: Json): Json {
   return { type: 'event', event: { type, seq, time: seq, data } };
 }
 
-function makeDsh(): Probe {
-  const events: EngineEvent[] = [];
-  const adapter = new DshAdapter(
-    { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' } as never,
-    { onCatalogSignal: () => () => undefined, subscribeSubagent: stubSubscribeSubagent } as never,
-    (e) => events.push(e),
-  );
+async function makeDsh(): Promise<Probe & { feedChild(childId: string, frame: Json): void }> {
+  const session = createFakeDshSession();
+  await session.start();
   return {
-    events,
-    feed: (frame) => {
-      const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
-    },
-    dispose: () => adapter.dispose(),
+    events: session.events,
+    feed: (frame) => session.pushFollowWire(frame),
+    feedChild: (childId, frame) => session.pushSubagentWire(childId, frame),
+    dispose: () => session.dispose(),
   };
 }
 
 /**
  * dsh（**带子会话读取桩**）：结算通知会触发 `hydrateSubagent` —— 适配器发一次
  * `session/projections(childId)`，桩按 `DshAdapter.subagent.test.ts` 的同路径回一份
- * 子会话投影（模型 / 逐回合过程 / 四桶用量）。帧序 = 真机抓取序：
- * `turn/start` → `tool/call`（派发）→ `subagent/catalog`（创建事实）→
- * `tool/result`（派发回执）→ `user/message`（结算通知，驱动收卡 + 补明细）。
- *
- * `preSettle()` = **收卡前**卡态快照（回执帧后）：收卡会显式翻回背景/回执两标，
- * 背景格必须在派发阶段断言（收卡后 false 是设计语义，不是瑕疵）。
- *
- * 与 `makeDsh()` 的分工：后者只喂父流（负锚点用），本件才走得到「父流之外」的三格。
+ * 子会话投影（模型 / 逐回合过程 / 四桶用量）。
  */
 async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle: () => Json | undefined }> {
-  const events: EngineEvent[] = [];
   const urls: string[] = [];
-  vi.stubGlobal('fetch', async (url: unknown) => {
-    urls.push(String(url));
-    return new Response(
-      JSON.stringify({
-        type: 'server-response',
-        rpcId: 'x',
-        result: {
+  const session = createFakeDshSession({
+    onRpc: (endpoint) => {
+      urls.push(endpoint);
+      if (endpoint.includes('session/projections')) {
+        return {
           ok: true,
           value: {
             asOfSeq: 9,
             values: {
               modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' } },
-              // **两回合**（continuable 子代理被续跑）：渲染层对相邻同类条目按 delta 语义
-              // 直接拼接，逐回合产出必须保住回合边界（空行分段）——单回合夹具测不出。
               turnOutline: [
                 { turn: 1, seq: 4, prompt: '调研方案', response: '调研结论：三条' },
                 { turn: 2, seq: 7, prompt: '再核对', response: '复核：无遗漏' },
@@ -290,22 +239,14 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
               tokenUsage: { uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23 },
             },
           },
-        },
-      }),
-      { status: 200 },
-    );
+        };
+      }
+      return undefined;
+    },
   });
-  const adapter = new DshAdapter(
-    { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' } as never,
-    { conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }), onCatalogSignal: () => () => undefined, subscribeSubagent: stubSubscribeSubagent } as never,
-    (e) => events.push(e),
-  );
-  const feed = (frame: Json): void => {
-    const evt = normalizeFollowItem('ses1', frame);
-    if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
-  };
-  feed(dshWire('turn/start', 1, { turn: 1 }));
-  feed(
+  await session.start();
+  session.pushFollowWire(dshWire('turn/start', 1, { turn: 1 }));
+  session.pushFollowWire(
     dshWire('tool/call', 2, {
       turn: 1,
       step: 31,
@@ -314,8 +255,17 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
       arguments: JSON.stringify({ description: '调研', prompt: '调研方案' }),
     }),
   );
-  feed(dshWire('subagent/catalog', 3, { version: 3, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研', name: 'reviewer' }));
-  feed(
+  session.pushFollowWire(
+    dshWire('subagent/catalog', 3, {
+      version: 3,
+      childId: 'child-1',
+      childCreatedAt: 1,
+      mode: 'continuable',
+      label: '调研',
+      name: 'reviewer',
+    }),
+  );
+  session.pushFollowWire(
     dshWire('tool/result', 4, {
       turn: 1,
       step: 31,
@@ -329,8 +279,8 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
     }),
   );
   // 收卡前快照（回执帧之后、结算帧之前的状态）。
-  const beforeSettle = [...events];
-  feed(
+  const beforeSettle = [...session.events];
+  session.pushFollowWire(
     dshWire('user/message', 5, {
       id: 'msg-5',
       role: 'user',
@@ -342,41 +292,39 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
       source: { kind: 'subagent-settled', form: 'notice', summary: 'subagent finished', senderSessionId: 'child-1' },
     }),
   );
-  // 补明细是异步的（一次 RPC 后落卡）：轮询等它到位，同 `DshAdapter.subagent.test.ts`。
   const deadline = Date.now() + 1000;
-  while (Date.now() < deadline && (cardContent(events)?.subagent as Json | undefined)?.model === undefined) {
+  while (Date.now() < deadline && (cardContent(session.events)?.subagent as Json | undefined)?.model === undefined) {
     await new Promise((r) => setTimeout(r, 10));
   }
   return {
-    events,
-    feed,
-    dispose: () => adapter.dispose(),
+    events: session.events,
+    feed: (frame) => session.pushFollowWire(frame),
+    dispose: () => session.dispose(),
     urls,
     preSettle: () => cardContent(beforeSettle),
   };
 }
 
-/** omp（RPC 壳）：handleFrame 私有入口（帧流 + 记录出站帧的假 transport）。 */
-function makeOmp(): Probe {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
-  const as = adapter as unknown as { handleFrame: (f: Json) => void; transport: unknown };
-  as.transport = {
-    maxOutboundBytes: 1024 * 1024,
-    send: () => undefined,
-    request: async () => ({ success: true, data: {} }),
-    newId: () => 'p1',
-    dispose: async () => undefined,
+/** omp（RPC 壳）：经真实 transport onFrame 回调注入。 */
+async function makeOmp(): Promise<Probe> {
+  const session = createFakeOmpSession();
+  await session.start();
+  return {
+    events: session.events,
+    feed: (frame) => session.emitFrame(frame),
+    dispose: () => session.dispose(),
   };
-  return { events, feed: (frame) => as.handleFrame(frame), dispose: () => adapter.dispose() };
 }
 
-/** claude：handleLine 私有入口。 */
-function makeClaude(): Probe {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  const as = adapter as unknown as { handleLine: (l: string) => void };
-  return { events, feed: (frame) => as.handleLine(JSON.stringify(frame)), dispose: () => adapter.dispose() };
+/** claude：经子进程 stdout JSON 行注入。 */
+async function makeClaude(): Promise<Probe> {
+  const session = createFakeClaudeSession();
+  await session.start();
+  return {
+    events: session.events,
+    feed: (frame) => session.push(frame),
+    dispose: () => session.dispose(),
+  };
 }
 
 // ================================================================ 逐引擎驱动
@@ -385,27 +333,72 @@ function makeClaude(): Probe {
 async function drive(engine: CapabilityEngine): Promise<Probe> {
   switch (engine) {
     case 'kimi': {
-      const p = makeKimi();
-      // 前台 Agent：tool.call.started（任务书 + agentType）→ spawned（模型 + 归并）
-      // → assistant.delta（transcript）→ tool.result（结果落点）。
-      p.feed({ __type: 'tool.call.started', __payload: { toolCallId: 'tc-1', name: 'Agent', display: { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' } } });
-      p.feed({ __type: 'subagent.spawned', __payload: { subagentId: 'sa-1', subagentName: 'explore', description: '调查', parentToolCallId: 'tc-1', runInBackground: false, model: 'k2' } });
-      p.feed({ __type: 'assistant.delta', __payload: { agentId: 'sa-1', delta: '正在读源码…' } });
-      p.feed({ __type: 'tool.result', __payload: { toolCallId: 'tc-1', output: '完整报告' } });
+      const p = await makeKimi();
+      const now = new Date().toISOString();
+      // 前台 Agent：agent_refs(agent_call) + task → subagent transcript → tool done.
+      await p.pushTurnStarted({
+        turn_id: 't1',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: now,
+        steps: [],
+      });
+      await p.pushItemStarted('t1', {
+        type: 'tool_call',
+        item_id: 'tc-1',
+        status: 'running',
+        created_at: now,
+        started_at: now,
+        name: 'Agent',
+        display: { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' },
+        agent_refs: [{ agent_id: 'sa-1', role: 'child' }],
+      });
+      await p.pushTask({
+        task_id: 'task-1',
+        kind: 'subagent',
+        status: 'running',
+        detached: false,
+        description: '调查',
+        child_agent_id: 'sa-1',
+        model: 'k2',
+        parent_tool_call_id: 'tc-1',
+      });
+      await p.pushTurnStarted(
+        { turn_id: 'ct1', ordinal: 1, kind: 'agent', status: 'running', started_at: now, steps: [] },
+        'sa-1',
+      );
+      await p.pushItemStarted(
+        'ct1',
+        { type: 'assistant_message', item_id: 'cf1', status: 'running', created_at: now, text: '正在读源码…' },
+        'sa-1',
+      );
+      await p.pushItemEnded('t1', {
+        type: 'tool_call',
+        item_id: 'tc-1',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: now,
+        started_at: now,
+        ended_at: now,
+        name: 'Agent',
+        display: { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' },
+        output: '完整报告',
+      });
       return p;
     }
     case 'codex': {
-      const p = makeCodex();
+      const p = await makeCodex();
       // spawn_agent（collab item，**不带 model** → 按父模型继承推断）→
       // thread/started（agentRole 补类别徽标）→ 子线程正文 delta（transcript）。
-      p.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点出口' } } });
-      p.feed({ __method: 'thread/started', __params: { threadId: 'sub-1', thread: { agentRole: 'explorer', agentNickname: 'Bacon' } } });
+      await p.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点出口' } } });
+      await p.feed({ __method: 'thread/started', __params: { threadId: 'sub-1', thread: { agentRole: 'explorer', agentNickname: 'Bacon' } } });
       // 子代理线程正文 delta（帧形状取自 `CodexAdapter.subagentTranscript.test.ts:55`）。
-      p.feed({ __method: 'item/agentMessage/delta', __params: { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: '正在审计模块' } });
+      await p.feed({ __method: 'item/agentMessage/delta', __params: { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: '正在审计模块' } });
       return p;
     }
     case 'opencode': {
-      const p = makeOpencode();
+      const p = await makeOpencode();
       // v2 派发序列：input.started（工具名）→ called（任务书 + agentType + background）
       // → progress（**子会话 id 锚点**，v1 是工具 metadata.sessionId）→ 子会话增量。
       p.feed({ type: 'session.tool.input.started', data: { sessionID: 's1', assistantMessageID: 'm1', id: 'c1', name: 'subagent' } });
@@ -434,14 +427,14 @@ async function drive(engine: CapabilityEngine): Promise<Probe> {
       return driveHydratingDsh();
     }
     case 'claude': {
-      const p = makeClaude();
+      const p = await makeClaude();
       // Task tool_use 开卡（任务书 + subagent_type）；子代理转发帧出 transcript。
-      p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计代码', prompt: '审一审', subagent_type: 'coder' } }] } });
-      p.feed({ type: 'assistant', parent_tool_use_id: 'task-1', message: { role: 'assistant', content: [{ type: 'text', text: '正在审计模块' }] } });
+      await p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计代码', prompt: '审一审', subagent_type: 'coder' } }] } });
+      await p.feed({ type: 'assistant', parent_tool_use_id: 'task-1', message: { role: 'assistant', content: [{ type: 'text', text: '正在审计模块' }] } });
       return p;
     }
     case 'omp': {
-      const p = makeOmp();
+      const p = await makeOmp();
       // RPC 三档子代理帧（订阅 events 后才发，默认 off —— 适配器 `start()` 里显式开）：
       // lifecycle(started) 归并到父 task 卡 → progress 补任务书/模型/统计/进度行。
       p.feed(subagentLifecycle({ status: 'started' }));
@@ -499,14 +492,14 @@ describe('conformance · 子代理卡字段（taskPrompt）', () => {
     // 批量派发形态（32 报告 §23：父会话 5 次派发**全部**走 `args.tasks[]`）：
     // 任务书取自 `tasks[0].task`（RPC 的 `tool_execution_start.args` 是结构化超集，
     // **不必**再从 `rawInput.name` 反推工具名 —— 那是 omp ACP 的坑）。
-    const batch = makeOmp();
+    const batch = await makeOmp();
     batch.feed({ type: 'tool_execution_start', toolCallId: 'call_b', toolName: 'task', args: { tasks: [{ task: '去调查' }] } });
     expect(cardContent(batch.events)?.taskPrompt).toBe('去调查');
     await batch.dispose();
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity', 'qoder'];
+    const covered: CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity'];
     const missing = nativesOf('taskPrompt').filter((e) => !covered.includes(e));
     expect(missing, `taskPrompt 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -584,7 +577,7 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
   });
 
   it('dsh：子会话实时流 —— **收卡前**模型/过程已可见（运行中，官方 openChild 同款通道）', async () => {
-    const p = makeDsh();
+    const p = await makeDsh();
     p.feed(dshWire('turn/start', 1, { turn: 1 }));
     p.feed(
       dshWire('tool/call', 2, {
@@ -597,15 +590,15 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
     );
     p.feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研' }));
     // 认领即开子流：打开快照（投影携生效路由）→ 正文增量 ×2 → 工具调用（结构事件冲刷尾条）。
-    feedChildStream('child-1', {
+    p.feedChild('child-1', {
       type: 'snapshot',
       cursor: 3,
       records: [],
       projections: { values: { modelSelection: { next: { provider: 'workbuddy', model: 'global:deepseek-v4.1-flash' }, lastUsed: null } } },
     });
-    feedChildStream('child-1', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 0, time: 1, chunk: { type: 'text-delta', text: '正在读源码' } } });
-    feedChildStream('child-1', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 1, time: 1, chunk: { type: 'text-delta', text: '…并核对' } } });
-    feedChildStream('child-1', dshWire('tool/call', 31, { turn: 1, step: 1, callId: 'ct-1', name: 'read', arguments: '{"path":"a.ts"}' }));
+    p.feedChild('child-1', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 0, time: 1, chunk: { type: 'text-delta', text: '正在读源码' } } });
+    p.feedChild('child-1', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 1, time: 1, chunk: { type: 'text-delta', text: '…并核对' } } });
+    p.feedChild('child-1', dshWire('tool/call', 31, { turn: 1, step: 1, callId: 'ct-1', name: 'read', arguments: '{"path":"a.ts"}' }));
 
     // **未喂任何结算帧**：这正是「会话结束才有」的反面 —— 运行中即可见。
     const c = cardContent(p.events)!;
@@ -622,7 +615,7 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
   });
 
   it('omp.subagentCardFields：卡字段映射逐格钉死', async () => {
-    const p = makeOmp();
+    const p = await makeOmp();
     p.feed(subagentLifecycle({ status: 'started' }));
     // 过程流走共享件 `SubagentStream`（续写游标 / 环形窗口 / 尾沿现场读值全在共享件里）；
     // 条目内容是**当前完整正文**（非 delta），故丢帧不损坏文本、重发幂等。
@@ -735,11 +728,11 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
   });
 
   it('codex：子线程 turn/completed 收卡 → 正文落 content.text', async () => {
-    const cx = makeCodex();
-    cx.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点' } } });
-    cx.feed({ __method: 'item/agentMessage/delta', __params: { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: 'codex 结论' } });
+    const cx = await makeCodex();
+    await cx.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点' } } });
+    await cx.feed({ __method: 'item/agentMessage/delta', __params: { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: 'codex 结论' } });
     // 子线程 turn/completed 收卡（帧形状取自 `CodexAdapter.subagentTranscript.test.ts:93`）。
-    cx.feed({ __method: 'turn/completed', __params: { threadId: 'sub-1', turn: { id: 't1', status: 'completed' } } });
+    await cx.feed({ __method: 'turn/completed', __params: { threadId: 'sub-1', turn: { id: 't1', status: 'completed' } } });
     expect(cardContent(cx.events)?.text).toBe('codex 结论');
     cover('codex.resultText');
     await cx.dispose();
@@ -753,12 +746,12 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
   });
 
   it('claude：终态 tool_result 正文落 content.text', async () => {
-    const cl = makeClaude();
+    const cl = await makeClaude();
     // 开卡 → 子代理正文 → 主线程 tool_result（结果落点；帧形状取自
     // `ClaudeAdapter.subagents.test.ts` 的 `tool_use_result` 终态帧）。
-    cl.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'coder' } }] } });
-    cl.feed({ type: 'assistant', parent_tool_use_id: 'task-1', message: { role: 'assistant', content: [{ type: 'text', text: '正在审计' }] } });
-    cl.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '审计报告全文' }] } });
+    await cl.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'coder' } }] } });
+    await cl.feed({ type: 'assistant', parent_tool_use_id: 'task-1', message: { role: 'assistant', content: [{ type: 'text', text: '正在审计' }] } });
+    await cl.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '审计报告全文' }] } });
     await new Promise((r) => setTimeout(r, 700)); // 收尾走尾沿节流（同源用例 600ms）
     expect(cardContent(cl.events)?.text).toBe('审计报告全文');
     cover('claude.resultText');
@@ -766,7 +759,7 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
   });
 
   it('omp.subagentCardFields：卡字段映射逐格钉死', async () => {
-    const p = makeOmp();
+    const p = await makeOmp();
     p.feed(subagentLifecycle({ status: 'started' }));
     // 结果落点 = 异步投递信封的 `<output>` 内文；信封的**匹配键是 id**（omp 已知坑：
     // `<task-result>` 的 id 即子代理实例标识，按角色名认会撞槽位、丢一半结果）。
@@ -778,7 +771,7 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // resultText 的 native 引擎 = 六家产卡者（本包已覆盖 kimi/claude/codex/opencode/omp/dsh）。
-    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity', 'qoder']);
+    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity']);
   });
 
   it('★ 变异自检：结果为空串却当作有结果必须判红', () => {
@@ -788,14 +781,12 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
 
 describe('conformance · 子代理卡字段（用量 stats）', () => {
   it('claude：结构化报告的三键进 subagent.stats（唯一产 stats 的引擎）', async () => {
-    const events: EngineEvent[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-    const as = adapter as unknown as { handleLine: (l: string) => void };
+    const p = await makeClaude();
     // 开卡：Task tool_use。
-    as.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'explorer' } }] } }));
+    await p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'explorer' } }] } });
     // 终态报告：结构化 AgentOutput 在 `tool_use_result` **顶层**（三键与 resolvedModel
     // 同处），帧形状取自 `ClaudeAdapter.subagents.test.ts:96-112`。
-    as.handleLine(JSON.stringify({
+    await p.feed({
       type: 'user',
       tool_use_result: {
         status: 'completed',
@@ -808,14 +799,14 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
         totalToolUseCount: 7,
       },
       message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '报告' }] },
-    }));
+    });
     await new Promise((r) => setTimeout(r, 600)); // 收尾路径有尾沿节流（同源用例 600ms）
-    const stats = (cardContent(events)?.subagent as Json | undefined)?.stats as Json | undefined;
+    const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats as Json | undefined;
     expect(stats?.totalTokens).toBe(13436);
     expect(stats?.totalDurationMs).toBe(1200);
     expect(stats?.totalToolUseCount).toBe(7);
     cover('claude.stats');
-    await adapter.dispose();
+    await p.dispose();
   });
 
   it('opencode：子代理自身消耗进 subagent.stats.totalTokens（客户端累计，非引擎自报）', async () => {
@@ -884,9 +875,35 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
 
 describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
   it('kimi：后台派发打 background（有终态通道，可跟踪）', async () => {
-    const p = makeKimi();
-    p.feed({ __type: 'tool.call.started', __payload: { toolCallId: 'tc-bg', name: 'Agent', display: { kind: 'agent_call', agent_name: 'explore', prompt: '后台盘点' } } });
-    p.feed({ __type: 'subagent.spawned', __payload: { subagentId: 'sa-bg', subagentName: 'explore', description: '后台', parentToolCallId: 'tc-bg', runInBackground: true } });
+    const p = await makeKimi();
+    const now = new Date().toISOString();
+    await p.pushTurnStarted({
+      turn_id: 't1',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await p.pushItemStarted('t1', {
+      type: 'tool_call',
+      item_id: 'tc-bg',
+      status: 'running',
+      created_at: now,
+      started_at: now,
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'explore', prompt: '后台盘点' },
+      agent_refs: [{ agent_id: 'sa-bg', role: 'child' }],
+    });
+    await p.pushTask({
+      task_id: 'task-bg',
+      kind: 'subagent',
+      status: 'running',
+      detached: true,
+      description: '后台',
+      child_agent_id: 'sa-bg',
+      parent_tool_call_id: 'tc-bg',
+    });
     expect(cardContent(p.events)?.background).toBe(true);
     cover('kimi.background');
     await p.dispose();
@@ -901,8 +918,8 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
 
   it('codex / claude：后台派发打 background', async () => {
     // codex：spawn_agent 开卡帧即带 background（`CodexAdapter.ts:1395`）。
-    const cx = makeCodex();
-    cx.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点' } } });
+    const cx = await makeCodex();
+    await cx.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点' } } });
     expect(cardContent(cx.events)?.background).toBe(true);
     cover('codex.background');
     await cx.dispose();
@@ -910,10 +927,10 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     // claude：**异步派发**的卡才带 background —— 开卡 → `task_started` 登记 →
     // 派发回执（`Async agent launched successfully`）触发 background 标记 upsert。
     // 帧形状取自 `ClaudeAdapter.test.ts:475-480`。
-    const cl = makeClaude();
-    cl.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg', name: 'Agent', input: { description: '后台盘点', prompt: '看', subagent_type: 'explorer' } }] } });
-    cl.feed({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-bg' });
-    cl.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-bg', content: 'Async agent launched successfully. Task ID: t-1' }] } });
+    const cl = await makeClaude();
+    await cl.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg', name: 'Agent', input: { description: '后台盘点', prompt: '看', subagent_type: 'explorer' } }] } });
+    await cl.feed({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-bg' });
+    await cl.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-bg', content: 'Async agent launched successfully. Task ID: t-1' }] } });
     expect(cardContent(cl.events)?.background).toBe(true);
     cover('claude.background');
     await cl.dispose();
@@ -928,7 +945,7 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     cover('omp.background');
     await p.dispose();
     // 终态帧把两标显式翻回（浅合并语义：只发 text 会让徽标永远挂着）。
-    const done = makeOmp();
+    const done = await makeOmp();
     done.feed(subagentLifecycle({ status: 'started' }));
     done.feed(subagentLifecycle({ status: 'completed' }));
     expect(cardContent(done.events)?.background).toBe(false);
@@ -979,34 +996,29 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     // 不发公开 item；子线程 thread/started 也不发给父连接。故卡面模型/角色改由
     // `thread/list { parentThreadId }` 取证（实验面，initialize 已开 experimentalApi）。
     // 这里只钉「回填语义」：生效模型必须标 modelSource='engine'（不得与继承推断同形）。
-    const events: EngineEvent[] = [];
-    const adapter = new CodexAdapter({ cwd: '.', modelId: 'parent-model' }, (e) => events.push(e));
-    const as = adapter as unknown as {
-      threadId: string;
-      turnId: number;
-      rpc: unknown;
-      onNotification(m: string, p: Json): void;
-    };
-    as.threadId = 'thread-1';
-    as.turnId = 1;
-    as.rpc = {
-      request: () => Promise.resolve({ data: [{ id: 'sub-1', parentThreadId: 'thread-1', agentRole: 'explorer', model: 'engine-model' }] }),
-      close: () => undefined,
-      notify: () => undefined,
-    };
-    as.onNotification('item/completed', {
+    const session = createFakeCodexSession({
+      modelId: 'parent-model',
+      onRpcRequest: (method) => {
+        if (method === 'thread/list') {
+          return { data: [{ id: 'sub-1', parentThreadId: 'thread-1', agentRole: 'explorer', model: 'engine-model' }] };
+        }
+        return undefined;
+      },
+    });
+    await session.start();
+    await session.pushNotification('item/completed', {
       threadId: 'thread-1',
       turnId: 't1',
       item: { type: 'subAgentActivity', id: 'sa-1', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/x' },
     });
     await vi.waitFor(() => {
-      const sub = cardContent(events)?.subagent as Json | undefined;
+      const sub = cardContent(session.events)?.subagent as Json | undefined;
       expect(sub?.model).toBe('engine-model');
     });
-    const sub = cardContent(events)?.subagent as Json | undefined;
+    const sub = cardContent(session.events)?.subagent as Json | undefined;
     expect(sub?.modelSource).toBe('engine');
     expect(sub?.agentType).toBe('explorer');
-    await adapter.dispose();
+    await session.dispose();
   });
 
   it('opencode：agentType = input.subagent_type', async () => {
@@ -1024,9 +1036,9 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
   });
 
   it('claude：model = 终态报告的 resolvedModel（权威值，无 modelSource）', async () => {
-    const p = makeClaude();
-    p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'coder' } }] } });
-    p.feed({ type: 'user', tool_use_result: { status: 'completed', agentId: 'a1', agentType: 'coder', content: [{ type: 'text', text: '报告' }], resolvedModel: 'claude-haiku-4-5' }, message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '报告' }] } });
+    const p = await makeClaude();
+    await p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'coder' } }] } });
+    await p.feed({ type: 'user', tool_use_result: { status: 'completed', agentId: 'a1', agentType: 'coder', content: [{ type: 'text', text: '报告' }], resolvedModel: 'claude-haiku-4-5' }, message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '报告' }] } });
     await new Promise((r) => setTimeout(r, 700));
     const sub = cardContent(p.events)?.subagent as Json | undefined;
     expect(sub?.model).toBe('claude-haiku-4-5');
@@ -1083,7 +1095,7 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // dsh 只有 model 一列 native：agentType 全链无此概念（子会话的 `subagent` 投影
     // 也只承载 mode/label），故不进 agentType 的名单。
-    expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'antigravity', 'qoder']);
+    expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'antigravity']);
     expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
   });
 
@@ -1232,78 +1244,6 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     }
   });
 
-  it('qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）', async () => {
-    const events: EngineEvent[] = [];
-    const ref: { channel?: FakeQoderChannel } = {};
-    let finishPrompt!: (value: unknown) => void;
-    const adapter = new QoderAdapter(
-      {
-        cwd: '.',
-        permissionMode: 'default',
-        turnTimeoutMin: 30,
-        probeVersion: () => '1.1.82',
-        resolveSpawn: () => ({ command: 'qodercli', args: ['--acp'], label: 'qodercli', installType: 'native' }),
-        createChannel: (transport) => {
-          const channel = new FakeQoderChannel({
-            ...transport,
-            respond: (method) => {
-              if (method === 'initialize') return { protocolVersion: 1 };
-              if (method === 'session/new') return { sessionId: 'q1' };
-              if (method === 'session/prompt') return new Promise((resolve) => { finishPrompt = resolve; });
-              return {};
-            },
-          });
-          ref.channel = channel;
-          return channel;
-        },
-      },
-      (e) => events.push(e),
-    );
-    await adapter.start();
-    const turn = adapter.prompt('hi');
-    await Promise.resolve();
-    ref.channel!.push({
-      jsonrpc: '2.0',
-      method: 'session/update',
-      params: {
-        sessionId: 'q1',
-        update: {
-          sessionUpdate: 'tool_call',
-          toolCallId: 'q-task',
-          title: 'Explore',
-          status: 'in_progress',
-          rawInput: { subagent_type: 'Explore', description: '找入口', prompt: '找出登录入口' },
-        },
-      },
-    });
-    ref.channel!.push({
-      jsonrpc: '2.0',
-      method: 'session/update',
-      params: {
-        sessionId: 'q1',
-        update: {
-          sessionUpdate: 'tool_call_update',
-          toolCallId: 'q-task',
-          status: 'completed',
-          content: [{ type: 'content', content: { type: 'text', text: '入口在 login.ts' } }],
-        },
-      },
-    });
-    finishPrompt({ stopReason: 'end_turn' });
-    await turn;
-    const c = cardContent(events)!;
-    expect(c.taskPrompt).toBe('找出登录入口');
-    expect(c.text).toBe('入口在 login.ts');
-    expect((c.subagent as Json).agentType).toBe('Explore');
-    // ACP 没有过程流 / 逐子代理用量 / 后台终态 / 模型元数据 —— 逐格如实不产。
-    expect(c.progress).toBeUndefined();
-    expect((c.subagent as Json).stats).toBeUndefined();
-    expect(c.background).toBeUndefined();
-    expect(c.bgTracking).toBeUndefined();
-    expect((c.subagent as Json).model).toBeUndefined();
-    cover('qoder.taskPrompt', 'qoder.resultText', 'qoder.agentType');
-    await adapter.dispose();
-  });
 });
 
 // ================================================================ 负锚点 / 穷举
@@ -1339,7 +1279,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     cover('dsh.stats');
     // 分派判据 `toolKind:'task'` 由本节末的源码级正锚点钉死（content 上没有该键）。
     // `mode:'unknown'` 的子代理无已知终态通道 → 必须如实标「已派发 · 不再跟踪」。
-    const legacy = makeDsh();
+    const legacy = await makeDsh();
     legacy.feed(dshWire('turn/start', 1, { turn: 1 }));
     legacy.feed(
       dshWire('tool/call', 2, {
@@ -1394,7 +1334,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     const withFields = ENGINES.filter((e) =>
       SUBAGENT_CARD_FIELD_IDS.some((f) => SUBAGENT_CARD_FIELDS[e][f].state === 'native'),
     );
-    expect(withFields.sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'qoder']);
+    expect(withFields.sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode']);
   });
 
   it('★ 字段级 native 的每格都必须在本包有对应断言（防「声明了没测」）', () => {

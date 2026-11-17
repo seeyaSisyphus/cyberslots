@@ -15,7 +15,7 @@ import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 /** 原始 SessionWireEvent 帧（`{type:'event', event:{type, seq, time, data}}`）。 */
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
   return { type: 'event', event: { type, seq, time: seq, data } };
@@ -32,18 +32,19 @@ function makeAdapter(): { events: EngineEvent[]; feed: (frame: Record<string, un
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     // **生产链路**：真帧 → normalizeFollowItem → adapter.onEvent（无打桩）。
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
-    lastSeq: () => (adapter as unknown as { lastSeq: number }).lastSeq,
+    lastSeq: () => seam.lastSeq,
   };
 }
 

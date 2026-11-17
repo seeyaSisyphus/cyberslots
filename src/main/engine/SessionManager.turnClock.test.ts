@@ -20,6 +20,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
 
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -41,57 +47,17 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, engine: EngineId = 'dsh'): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
-}
-
-/** 私有面单点取用（测试接缝：成员名与实现同步由本文件的断言覆盖）。 */
-interface SmInternals {
-  sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
-  onEngineEvent: (sessionId: string, event: EngineEvent) => void;
-  /** 真路径在 prompt 派发链；测试直驱以覆盖「投递在途」窗口。 */
-  dispatchingBegin: (sessionId: string) => void;
-  dispatchingEnd: (sessionId: string) => void;
-}
-
-function internals(sm: SessionManager): SmInternals {
-  return sm as unknown as SmInternals;
+  return makeTestSessionMeta(id, engine, { cwd: '', chatMode: 'chat', modelId: 'deepseek-chat' });
 }
 
 function injectSession(sm: SessionManager, id: string, metaPatch?: Partial<SessionMeta>): void {
-  internals(sm).sessions.set(id, {
-    meta: { ...metaOf(id), ...metaPatch },
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession({ ...metaOf(id), ...metaPatch }));
 }
 
 const statusEvent = (status: SessionMeta['status']): EngineEvent => ({ type: 'session.status', status });
@@ -109,7 +75,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     injectSession(sm, 's1');
     vi.useFakeTimers();
     try {
-      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
       expect(sm.turnElapsedFor('s1')?.ms).toBe(0);
       vi.advanceTimersByTime(3_500);
       expect(sm.turnElapsedFor('s1')?.ms).toBe(3_500);
@@ -123,7 +89,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     injectSession(sm, 's1');
     vi.useFakeTimers();
     try {
-      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
       vi.advanceTimersByTime(9_000);
       const first = sm.turnElapsedFor('s1');
       expect(first?.ms).toBe(9_000);
@@ -139,12 +105,12 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
   it('★ 回合身份：开表即取号，换回合换号（消费侧据此允许回表）', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
     const a = sm.turnElapsedFor('s1')!;
     expect(typeof a.id).toBe('string');
     expect(a.id.length).toBeGreaterThan(0);
-    internals(sm).onEngineEvent('s1', statusEvent('idle'));
-    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('idle'));
+    sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
     const b = sm.turnElapsedFor('s1')!;
     expect(b.id).not.toBe(a.id);
     // 新回合从 ~0 起（不是继承上一回合的累计）。留 50ms 容差：真实墙钟在两次
@@ -158,11 +124,11 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     injectSession(sm, 's1');
     vi.useFakeTimers();
     try {
-      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
       vi.advanceTimersByTime(5_000);
       // 工具续跑等场景引擎会重发 running / turn.started —— 起点必须原地不动。
-      internals(sm).onEngineEvent('s1', statusEvent('running'));
-      internals(sm).onEngineEvent('s1', { type: 'turn.started', turnId: 2 });
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
+      sessionManagerSeam(sm).onEngineEvent('s1', { type: 'turn.started', turnId: 2 });
       expect(sm.turnElapsedFor('s1')?.ms).toBe(5_000);
     } finally {
       vi.useRealTimers();
@@ -174,9 +140,9 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     injectSession(sm, 's1');
     vi.useFakeTimers();
     try {
-      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
       vi.advanceTimersByTime(2_000);
-      internals(sm).onEngineEvent('s1', statusEvent('awaiting'));
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('awaiting'));
       expect(sm.turnElapsedFor('s1')?.ms).toBe(2_000);
       vi.advanceTimersByTime(1_000);
       expect(sm.turnElapsedFor('s1')?.ms).toBe(3_000);
@@ -189,9 +155,9 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     for (const status of ['idle', 'error', 'closed'] as const) {
       const sm = makeSM();
       injectSession(sm, 's1');
-      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
       expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
-      internals(sm).onEngineEvent('s1', statusEvent(status));
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent(status));
       expect(sm.turnElapsedFor('s1'), `status=${status} 应收表`).toBeUndefined();
     }
   });
@@ -199,8 +165,8 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
   it('★ turn.ended 收表：background 挂起收尾不落 idle，只有它能把胶囊停住', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    internals(sm).onEngineEvent('s1', statusEvent('running'));
-    internals(sm).onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'background', backgroundPending: true });
+    sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
+    sessionManagerSeam(sm).onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'background', backgroundPending: true });
     expect(sm.turnElapsedFor('s1')).toBeUndefined();
     // 挂起期间会话状态仍是 running（引擎侧后台任务在跑）—— 起点已清，不得复活。
     expect(sm.turnElapsedFor('s1')).toBeUndefined();
@@ -209,30 +175,30 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
   it('★ 投递在途开表 / 收口而引擎未回运行态时收表（启动失败窗口不留下永久时长）', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    internals(sm).dispatchingBegin('s1');
+    sessionManagerSeam(sm).dispatchingBegin('s1');
     // 墙钟断言取宽阈值（契约 238/203）：满载下起点到断言之间会走 0→1ms，
     // 那是调度延迟不是行为差异；语义是「投递期已开表」而非毫秒数为 0。
     const elapsed = sm.turnElapsedFor('s1');
     expect(elapsed).not.toBeUndefined();
     expect(elapsed!.ms).toBeGreaterThanOrEqual(0);
     expect(elapsed!.ms).toBeLessThan(1_000);
-    internals(sm).dispatchingEnd('s1');
+    sessionManagerSeam(sm).dispatchingEnd('s1');
     expect(sm.turnElapsedFor('s1')).toBeUndefined();
   });
 
   it('投递收口但回合仍在跑（running）：起点保留，不被 dispatchingEnd 误清', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    internals(sm).dispatchingBegin('s1');
-    internals(sm).onEngineEvent('s1', statusEvent('running'));
-    internals(sm).dispatchingEnd('s1');
+    sessionManagerSeam(sm).dispatchingBegin('s1');
+    sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
+    sessionManagerSeam(sm).dispatchingEnd('s1');
     expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
   });
 
   it('会话删除清表（防 id 复用时把陈旧起点算给新会话）', async () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
     expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
     await sm.delete('s1');
     expect(sm.turnElapsedFor('s1')).toBeUndefined();

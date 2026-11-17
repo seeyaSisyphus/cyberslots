@@ -1,8 +1,8 @@
 import type { ChildProcess } from 'node:child_process';
-import { EventEmitter } from 'node:events';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { MemoryChildProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { DshServerHost, formatDshStderrTail, type DshServerInfo } from './DshServerHost';
 
 describe('DSH stderr 首尾保留', () => {
@@ -48,17 +48,14 @@ describe('DSH 宿主换代', () => {
   }
 
   it('旧进程实际退出前 ensure 不得启动新宿主', async () => {
-    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; signalCode: NodeJS.Signals | null };
-    child.exitCode = null;
-    child.signalCode = null;
-    const { host, starts } = hostWithRetiring(child as unknown as ChildProcess);
+    const child = new MemoryChildProcess('dsh');
+    const { host, starts } = hostWithRetiring(child);
 
     const pending = host.ensure();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(starts()).toBe(0);
 
-    child.exitCode = 0;
-    child.emit('exit');
+    child.emitExit(0, null);
     await expect(pending).resolves.toEqual({ origin: 'http://127.0.0.1:1', gen: 2 });
     expect(starts()).toBe(1);
   });
@@ -66,10 +63,8 @@ describe('DSH 宿主换代', () => {
   it('旧进程超时未退出则拒绝换代，绝不双宿主并行', async () => {
     vi.useFakeTimers();
     try {
-      const child = new EventEmitter() as EventEmitter & { exitCode: number | null; signalCode: NodeJS.Signals | null };
-      child.exitCode = null;
-      child.signalCode = null;
-      const { host, starts } = hostWithRetiring(child as unknown as ChildProcess);
+      const child = new MemoryChildProcess('dsh');
+      const { host, starts } = hostWithRetiring(child);
 
       const outcome = host.ensure().then(
         () => ({ kind: 'resolved' as const }),

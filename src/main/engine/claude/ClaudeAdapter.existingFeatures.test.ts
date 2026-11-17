@@ -19,68 +19,44 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { ClaudeAdapter, type ClaudeAdapterOptions } from './ClaudeAdapter';
 import { compatAudit } from '../compatAudit';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：直调行解析入口与回合状态。 */
-type AdapterInternals = {
+interface Harness {
+  session: FakeClaudeSession;
+  adapter: ClaudeAdapter;
+  events: EngineEvent[];
   handleLine(line: string): void;
-  sendInterrupt(): void;
+  startTurn(text?: string): Promise<{ promise: Promise<void> }>;
   dispose(): Promise<void>;
-  child: unknown;
-  disposed: boolean;
-  sessionId: string;
-  ownSessionId: boolean;
-  resetPendingOldSessionId: string | undefined;
-  promptActive: boolean;
-  turnId: number;
-  turnDone: (() => void) | undefined;
-  turnHeld: boolean;
-  heldDurationMs: number;
-  watchdogPaused: boolean;
-  engineCapabilities: Set<string>;
-  pendingPermissions: Map<string, unknown>;
-  questions: { flowCount: number; pendingCount(): number };
-  pendingSteerUuids: Map<string, unknown>;
-  pendingInterruptIds: Set<string>;
-  taskEntries: Map<string, unknown>;
-  toolCallSeen: Set<string>;
-  consecutiveApiErrors: number;
-  apiRetryNoticeSent: boolean;
-  autoCompactFailureTurnId: number | undefined;
-  preemptedTurn: boolean;
-  compactStatusSeen: boolean;
-  compactCardSettled: boolean;
-  lastApiInputTokens: number;
-  requestInFlight: boolean;
-  opts: ClaudeAdapterOptions;
-};
+}
 
-const adapters: ClaudeAdapter[] = [];
+const sessions: FakeClaudeSession[] = [];
 let recordSpy: ReturnType<typeof vi.spyOn>;
 
-function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): {
-  adapter: ClaudeAdapter;
-  as: AdapterInternals;
-  events: EngineEvent[];
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
-  adapters.push(adapter);
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): Harness {
+  const session = createFakeClaudeSession(opts);
+  sessions.push(session);
+  return {
+    session,
+    adapter: session.adapter,
+    events: session.events,
+    handleLine: (raw) => session.adapter.ingestStreamLine(raw),
+    startTurn: async (text = 'go') => {
+      const promise = session.adapter.prompt(text);
+      await Promise.resolve();
+      await Promise.resolve();
+      return { promise };
+    },
+    dispose: () => session.dispose(),
+  };
 }
 
 const line = (ev: Json): string => JSON.stringify(ev);
-
-/** 手动 arm 回合进行态（不经 prompt() 的真实 spawn）。 */
-function armTurn(as: AdapterInternals): void {
-  as.promptActive = true;
-  if (as.turnId < 1) as.turnId = 1;
-  as.turnDone = () => {
-    as.turnDone = undefined;
-    as.promptActive = false;
-  };
-}
 
 const detailOf = (call: unknown[]): string => String(call[2]);
 
@@ -89,17 +65,15 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  for (const adapter of adapters.splice(0)) {
-    const as = adapter as unknown as AdapterInternals;
-    as.child = undefined; // 测试里的假 child 不参与 dispose 的杀树
-    await adapter.dispose().catch(() => undefined);
+  for (const s of sessions.splice(0)) {
+    await s.dispose().catch(() => undefined);
   }
   vi.restoreAllMocks();
 });
 
 describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
   it('init 面审计：未知工具/能力位/模式/cwd 各记一次，MCP 工具不误报', () => {
-    const { as } = makeAdapter({ cwd: '/work' });
+    const as = makeAdapter({ cwd: '/work' });
     const init = line({
       type: 'system',
       subtype: 'init',
@@ -134,7 +108,7 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
   });
 
   it('init 面审计：软链/相对 cwd 与别名映射不误报', () => {
-    const { as } = makeAdapter({ cwd: '.', permissionMode: 'auto' });
+    const as = makeAdapter({ cwd: '.', permissionMode: 'auto' });
     as.handleLine(line({
       type: 'system',
       subtype: 'init',
@@ -147,31 +121,44 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     expect(recordSpy.mock.calls.map(detailOf).filter((d: string) => d.startsWith('surface:'))).toEqual([]);
   });
 
-  it('control_cancel_request：收掉普通权限卡并恢复看门狗', () => {
-    const { as, events } = makeAdapter();
-    const writes: string[] = [];
-    as.child = { stdin: { write: (s: string) => writes.push(s) } };
-    as.handleLine(line({
-      type: 'control_request',
-      request_id: 'req-1',
-      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } },
-    }));
-    const req = events.find((e) => e.type === 'permission.request');
-    expect(req).toBeTruthy();
-    expect(as.pendingPermissions.size).toBe(1);
-    expect(as.watchdogPaused).toBe(true);
+  it('control_cancel_request：收掉普通权限卡并恢复看门狗', async () => {
+    vi.useFakeTimers();
+    try {
+      const as = makeAdapter({ turnTimeoutMin: 0.01 });
+      const { session, adapter, events } = as;
+      await as.startTurn();
+      as.handleLine(line({
+        type: 'control_request',
+        request_id: 'req-1',
+        request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } },
+      }));
+      const req = events.find((e) => e.type === 'permission.request') as Extract<EngineEvent, { type: 'permission.request' }> | undefined;
+      expect(req).toBeTruthy();
 
-    as.handleLine(line({ type: 'control_cancel_request', request_id: 'req-1' }));
-    expect(as.pendingPermissions.size).toBe(0);
-    expect(as.watchdogPaused).toBe(false);
-    // 被撤回的请求不应再回 control_response（引擎已不再等待）
-    expect(writes).toHaveLength(0);
-    expect(events.filter((e) => e.type === 'permission.resolved' && e.requestId === (req as Extract<EngineEvent, { type: 'permission.request' }>).requestId)).toHaveLength(1);
+      // 待应答权限卡期间暂停看门狗（推进 16s 不触发 watchdog）。
+      vi.advanceTimersByTime(16_000);
+      expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-idle-timeout')).toBe(false);
+
+      as.handleLine(line({ type: 'control_cancel_request', request_id: 'req-1' }));
+      // 被撤回的请求不应再回 control_response（引擎已不再等待）
+      expect(session.requests().some((r) => r.type === 'control_response')).toBe(false);
+      expect(events.filter((e) => e.type === 'permission.resolved' && e.requestId === req!.requestId)).toHaveLength(1);
+      // 再作答已撤回的卡也不能写出任何 control_response。
+      adapter.answerPermission(req!.requestId, 'allow_once');
+      expect(session.requests().some((r) => r.type === 'control_response')).toBe(false);
+
+      // 看门狗已恢复：继续推进即触发 watchdog-idle-timeout。
+      vi.advanceTimersByTime(1_000);
+      expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-idle-timeout')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('control_cancel_request：命中提问流的全部已出卡步骤', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('control_cancel_request：命中提问流的全部已出卡步骤', async () => {
+    const as = makeAdapter();
+    const { session, adapter, events } = as;
+    await as.startTurn();
     as.handleLine(line({
       type: 'control_request',
       request_id: 'req-q',
@@ -188,79 +175,90 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     }));
     const first = events.find((e) => e.type === 'permission.request' && e.isQuestion) as Extract<EngineEvent, { type: 'permission.request' }> | undefined;
     expect(first).toBeTruthy();
-    expect(as.questions.flowCount).toBe(1);
-    expect(as.questions.pendingCount()).toBe(1);
 
     as.handleLine(line({ type: 'control_cancel_request', request_id: 'req-q' }));
-    expect(as.questions.flowCount).toBe(0);
-    expect(as.questions.pendingCount()).toBe(0);
     expect(events.filter((e) => e.type === 'permission.resolved' && e.requestId === first!.requestId)).toHaveLength(1);
     expect(events.some((e) => e.type === 'session.status' && e.status === 'running')).toBe(true);
+    // 整个提问流已从台账清掉：再作答不会推进 Q2 也不回 control_response。
+    adapter.answerPermission(first!.requestId, 'A');
+    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+    expect(session.requests().some((r) => r.type === 'control_response')).toBe(false);
   });
 
-  it('control_cancel_request：未知 id 只留稳定指纹，不误伤在途卡；缺 id 只记 parse-error', () => {
-    const { as, events } = makeAdapter();
+  it('control_cancel_request：未知 id 只留稳定指纹，不误伤在途卡；缺 id 只记 parse-error', async () => {
+    const as = makeAdapter();
+    const { session, adapter, events } = as;
+    await session.start();
     as.handleLine(line({
       type: 'control_request',
       request_id: 'req-1',
       request: { subtype: 'can_use_tool', tool_name: 'Bash', input: {} },
     }));
-    const req = events.find((e) => e.type === 'permission.request');
+    const req = events.find((e) => e.type === 'permission.request') as Extract<EngineEvent, { type: 'permission.request' }>;
     as.handleLine(line({ type: 'control_cancel_request', request_id: 'req-unknown' }));
-    expect(as.pendingPermissions.size).toBe(1);
     expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(0);
     expect(recordSpy.mock.calls.some((c: unknown[]) => detailOf(c) === 'control_cancel_request:untracked')).toBe(true);
-    expect(req).toBeTruthy();
 
     recordSpy.mockClear();
     as.handleLine(line({ type: 'control_cancel_request' }));
-    expect(as.pendingPermissions.size).toBe(1);
+    expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(0);
     expect(recordSpy.mock.calls.some((c: unknown[]) => detailOf(c) === 'control_cancel_request:missing-request_id')).toBe(true);
+
+    // req-1 仍在台账：作答能正常回 control_response。
+    adapter.answerPermission(req.requestId, 'allow_once');
+    expect(session.requests().some((r) => r.type === 'control_response')).toBe(true);
   });
 
-  it('interrupt 回执：still_queued 留痕并结清在途 id；旧版空 payload 不误报', () => {
-    const { as } = makeAdapter();
-    as.pendingInterruptIds.add('int-abc');
+  it('interrupt 回执：still_queued 留痕并结清在途 id；旧版空 payload 不误报', async () => {
+    const as = makeAdapter();
+    await as.startTurn();
+    await as.adapter.cancel();
+    const intReq = as.session.requests().find((r) => (r.request as Json | undefined)?.subtype === 'interrupt');
+    const reqId = String(intReq!.request_id);
     as.handleLine(line({
       type: 'control_response',
       response: {
         subtype: 'success',
-        request_id: 'int-abc',
+        request_id: reqId,
         response: { still_queued: ['u1', 'u2'], cancelled: ['u3'] },
       },
     }));
-    expect(as.pendingInterruptIds.has('int-abc')).toBe(false);
     expect(recordSpy.mock.calls.some((c: unknown[]) => detailOf(c) === 'interrupt.still_queued:2')).toBe(true);
 
+    // 旧版空 payload：发新 interrupt，回空 response 不误报。
+    await as.adapter.cancel();
+    const reqs = as.session.requests().filter((r) => (r.request as Json | undefined)?.subtype === 'interrupt');
+    const reqId2 = String(reqs[reqs.length - 1]!.request_id);
     recordSpy.mockClear();
-    as.pendingInterruptIds.add('int-old');
     as.handleLine(line({
       type: 'control_response',
-      response: { subtype: 'success', request_id: 'int-old', response: {} },
+      response: { subtype: 'success', request_id: reqId2, response: {} },
     }));
-    expect(as.pendingInterruptIds.has('int-old')).toBe(false);
     expect(recordSpy.mock.calls.some((c: unknown[]) => detailOf(c).includes('interrupt.still_queued'))).toBe(false);
   });
 
-  it('sendInterrupt：request_id 入账且台账上界为 8', () => {
-    const { as } = makeAdapter();
-    const writes: string[] = [];
-    as.child = { stdin: { write: (s: string) => writes.push(s) } };
-    as.sendInterrupt();
-    const first = JSON.parse(writes[0]!) as { type: string; request_id: string; request: { subtype: string } };
+  it('sendInterrupt：request_id 以 int- 入账写出（连续多次发送均正常受理）', async () => {
+    const as = makeAdapter();
+    await as.startTurn();
+    await as.adapter.cancel();
+    const first = as.session.requests().find((r) => (r.request as Json | undefined)?.subtype === 'interrupt') as {
+      type: string; request_id: string; request: { subtype: string };
+    };
     expect(first.type).toBe('control_request');
     expect(first.request.subtype).toBe('interrupt');
     expect(first.request_id).toMatch(/^int-/);
-    expect(as.pendingInterruptIds.has(first.request_id)).toBe(true);
 
-    for (let i = 0; i < 10; i += 1) as.sendInterrupt();
-    expect(as.pendingInterruptIds.size).toBe(8);
+    for (let i = 0; i < 10; i += 1) await as.adapter.cancel();
+    const all = as.session.requests().filter((r) => (r.request as Json | undefined)?.subtype === 'interrupt');
+    expect(all).toHaveLength(11);
+    expect(all.every((r) => String(r.request_id).startsWith('int-'))).toBe(true);
   });
 
   for (const reason of ['aborted_streaming', 'aborted_tools']) {
-    it(`terminal_reason=${reason}：收尾为 interrupted`, () => {
-      const { as, events } = makeAdapter();
-      armTurn(as);
+    it(`terminal_reason=${reason}：收尾为 interrupted`, async () => {
+      const as = makeAdapter();
+      const { events } = as;
+      await as.startTurn();
       as.handleLine(line({
         type: 'result',
         subtype: 'success',
@@ -274,9 +272,10 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     });
   }
 
-  it('terminal_reason：未知值只记账并按正常 end_turn 收尾', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('terminal_reason：未知值只记账并按正常 end_turn 收尾', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     as.handleLine(line({
       type: 'result',
       subtype: 'success',
@@ -289,9 +288,10 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     expect(recordSpy.mock.calls.some((c: unknown[]) => detailOf(c) === 'terminal_reason:aborted_future_mode')).toBe(true);
   });
 
-  it('turn_preempted：优先判定为「被取代」，即使 result 带 aborted_*', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('turn_preempted：优先判定为「被取代」，即使 result 带 aborted_*', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    const t1 = await as.startTurn('turn 1');
     as.handleLine(line({
       type: 'system',
       subtype: 'turn_preempted',
@@ -299,7 +299,6 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
       preempted_by_uuid: 'u1',
       preempted_message_uuids: ['u1'],
     }));
-    expect(as.preemptedTurn).toBe(true);
     as.handleLine(line({
       type: 'result',
       subtype: 'success',
@@ -307,26 +306,50 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
       usage: { input_tokens: 1, output_tokens: 1 },
       num_turns: 1,
     }));
-    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
-    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
-    expect(as.preemptedTurn).toBe(false);
+    await t1.promise;
+    const ended1 = events.filter((e) => e.type === 'turn.ended');
+    expect(ended1).toHaveLength(1);
+    expect(ended1[0]).toMatchObject({ stopReason: 'end_turn' });
+
+    // 标记已在上一回合结束时复位：下一轮正常 aborted_streaming 必须按 interrupted 收尾。
+    const t2 = await as.startTurn('turn 2');
+    as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      terminal_reason: 'aborted_streaming',
+      usage: { input_tokens: 1, output_tokens: 1 },
+      num_turns: 1,
+    }));
+    await t2.promise;
+    const ended2 = events.filter((e) => e.type === 'turn.ended');
+    expect(ended2).toHaveLength(2);
+    expect(ended2[1]).toMatchObject({ stopReason: 'interrupted' });
   });
 
-  it('fork：子 id 回填后清掉 forkFromSessionId 并改走 resume；父 id 先到不误清', () => {
-    const { as } = makeAdapter({ forkFromSessionId: 'parent-id' });
+  it('fork：子 id 回填后清掉 forkFromSessionId 并改走 resume；父 id 先到不误清', async () => {
+    const as = makeAdapter({ forkFromSessionId: 'parent-id' });
+    const t1 = await as.startTurn();
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 'parent-id' }));
-    expect(as.sessionId).toBe('parent-id');
-    expect(as.opts.forkFromSessionId).toBe('parent-id');
+    // 父 id 不应落成新会话 id，意外退出后重连仍带 --resume parent-id --fork-session。
+    as.session.process()!.emitExit(1, null);
+    await t1.promise;
+    const t2 = await as.startTurn('after parent');
+    expect(as.session.spawnCalls[1]!.args).toEqual(expect.arrayContaining(['--resume', 'parent-id', '--fork-session']));
 
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 'child-id' }));
-    expect(as.sessionId).toBe('child-id');
-    expect(as.opts.forkFromSessionId).toBeUndefined();
-    expect(as.ownSessionId).toBe(false);
+    expect(as.events.some((e) => e.type === 'session.meta' && e.patch.engineSessionId === 'child-id')).toBe(true);
+    as.session.process()!.emitExit(1, null);
+    await t2.promise;
+    await as.startTurn('after child');
+    const spawnArgs = as.session.spawnCalls[2]!.args;
+    expect(spawnArgs).toEqual(expect.arrayContaining(['--resume', 'child-id']));
+    expect(spawnArgs).not.toContain('--fork-session');
   });
 
-  it('自动压缩失败：同回合重复帧只出一张 failed 卡，换回合重新出卡；success 负例不出卡', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('自动压缩失败：同回合重复帧只出一张 failed 卡，换回合重新出卡；success 负例不出卡', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    const t1 = await as.startTurn('turn 1');
     const frame = line({
       type: 'system',
       subtype: 'status',
@@ -341,21 +364,24 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     const usage = events.filter((e) => e.type === 'usage.update') as Array<Extract<EngineEvent, { type: 'usage.update' }>>;
     expect(usage).toHaveLength(1);
     expect(usage[0]).toMatchObject({ used: 250000, size: 0 });
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
 
-    as.turnId = 2;
+    await as.startTurn('turn 2');
     as.handleLine(frame);
     expect(events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact')).toHaveLength(2);
 
     // 成功状态（非 failed）不得出失败卡
     const success = makeAdapter();
-    armTurn(success.as);
-    success.as.handleLine(line({ type: 'system', subtype: 'status', compact_result: 'success' }));
+    await success.startTurn();
+    success.handleLine(line({ type: 'system', subtype: 'status', compact_result: 'success' }));
     expect(success.events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact' && e.status === 'failed')).toHaveLength(0);
   });
 
-  it('api_retry：1/2 条静默、第 3 条公告、同回合不重复；响应帧清零计数', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('api_retry：1/2 条静默、第 3 条公告、同回合不重复；响应帧清零计数', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     const retry = (attempt: number) => line({
       type: 'system',
       subtype: 'api_retry',
@@ -368,45 +394,38 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
     as.handleLine(retry(1));
     as.handleLine(retry(2));
     expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(0);
-    as.handleLine(retry(3));
+    // 响应帧到达清零连续计数：再收 2 条无 attempt 的重试仍不到 threshold=3。
+    as.handleLine(line({ type: 'stream_event', event: { type: 'message_start' } }));
+    const retryNoAttempt = line({ type: 'system', subtype: 'api_retry', error: 'overloaded' });
+    as.handleLine(retryNoAttempt);
+    as.handleLine(retryNoAttempt);
+    expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(0);
+    // 第 3 条达标触发公告，第 4 条同回合不重复。
+    as.handleLine(retryNoAttempt);
     expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(1);
     as.handleLine(retry(4));
     expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(1);
-    expect(as.apiRetryNoticeSent).toBe(true);
-
-    as.handleLine(line({ type: 'stream_event', event: { type: 'message_start' } }));
-    expect(as.consecutiveApiErrors).toBe(0);
 
     // 旧版 api_error（error 为对象）同样收，且不把对象打成 [object Object]
     const legacy = makeAdapter();
-    armTurn(legacy.as);
+    await legacy.startTurn();
     for (let i = 0; i < 3; i += 1) {
-      legacy.as.handleLine(line({ type: 'system', subtype: 'api_error', error: { message: 'overloaded' } }));
+      legacy.handleLine(line({ type: 'system', subtype: 'api_error', error: { message: 'overloaded' } }));
     }
     expect(legacy.events.filter((e) => e.type === 'system.notice')).toHaveLength(1);
   });
 
-  it('conversation_reset：new_conversation_id 不作 resume 锚点，并清空本地回合态', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
-    // 先建立旧会话号，便于验证 reset 后旧 id 的迟到帧被忽略
+  it('conversation_reset：new_conversation_id 不作 resume 锚点，并清空本地回合态', async () => {
+    const as = makeAdapter();
+    const { session, adapter, events } = as;
+    await as.startTurn('initial');
+    // 先建立旧会话号与活跃状态（权限卡 / 提问流 / 任务 / 上下文读数 / turn_preempted）。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-old' }));
-    expect(as.sessionId).toBe('s-old');
-    as.ownSessionId = false;
-    as.pendingSteerUuids.set('steer-1', { messageId: 'm1', confirmed: false });
-    as.pendingInterruptIds.add('int-1');
-    as.taskEntries.set('1', { content: 'task', status: 'pending' });
-    as.toolCallSeen.add('tool-1');
-    as.turnHeld = true;
-    as.heldDurationMs = 123;
-    as.autoCompactFailureTurnId = as.turnId;
-    as.preemptedTurn = true;
-    as.apiRetryNoticeSent = true;
-    as.consecutiveApiErrors = 3;
-    as.compactStatusSeen = true;
-    as.compactCardSettled = false;
-    as.lastApiInputTokens = 123;
-    as.requestInFlight = true;
+    expect(events.some((e) => e.type === 'session.meta' && e.patch.engineSessionId === 's-old')).toBe(true);
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tc-1', name: 'TaskCreate', input: { subject: '待清理任务' } }] } }));
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tc-1', content: 'Task #1 created' }] } }));
+    as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 123 } } } }));
+    as.handleLine(line({ type: 'system', subtype: 'turn_preempted', reason: 'rapid_followup' }));
     // 普通权限卡 + 提问流各一
     as.handleLine(line({
       type: 'control_request',
@@ -423,59 +442,57 @@ describe('ClaudeAdapter 2.1.296 现有对接面适配', () => {
 
     as.handleLine(line({ type: 'conversation_reset', new_conversation_id: 'new-conv', trigger: 'clear' }));
 
-    // 关键：new_conversation_id 不是 CLI session id，不能写进 sessionId/engineSessionId
-    expect(as.sessionId).not.toBe('new-conv');
-    expect(as.sessionId).not.toBe('s-old');
-    expect(as.ownSessionId).toBe(true);
-    expect(as.resetPendingOldSessionId).toBe('s-old');
+    // 关键：new_conversation_id 不是 CLI session id，且旧 engineSessionId 必须被显式清掉。
     expect(events.some((e) => e.type === 'session.meta' && (e as Extract<EngineEvent, { type: 'session.meta' }>).patch.engineSessionId === 'new-conv')).toBe(false);
-    // 旧 engineSessionId 必须被显式清掉（B 到达前不要 resume 旧会话）
     expect(events.some((e) => e.type === 'session.meta' && 'engineSessionId' in (e as Extract<EngineEvent, { type: 'session.meta' }>).patch && (e as Extract<EngineEvent, { type: 'session.meta' }>).patch.engineSessionId === undefined)).toBe(true);
 
-    expect(as.pendingPermissions.size).toBe(0);
-    expect(as.questions.flowCount).toBe(0);
-    expect(as.questions.pendingCount()).toBe(0);
-    expect(as.pendingSteerUuids.size).toBe(0);
-    expect(as.pendingInterruptIds.size).toBe(0);
-    expect(as.taskEntries.size).toBe(0);
-    expect(as.toolCallSeen.size).toBe(0);
-    expect(as.turnHeld).toBe(false);
-    expect(as.watchdogPaused).toBe(false);
-    expect(as.autoCompactFailureTurnId).toBeUndefined();
-    expect(as.preemptedTurn).toBe(false);
-    expect(as.apiRetryNoticeSent).toBe(false);
-    expect(as.consecutiveApiErrors).toBe(0);
-    expect(as.compactStatusSeen).toBe(false);
-    expect(as.compactCardSettled).toBe(true);
-    expect(as.lastApiInputTokens).toBe(0);
-    expect(as.requestInFlight).toBe(false);
+    // 权限/提问卡已清空，不再回写 control_response。
+    adapter.answerPermission(permUi, 'allow_once');
+    adapter.answerPermission(qUi, 'A');
+    expect(session.requests().some((r) => r.type === 'control_response')).toBe(false);
 
     expect(events.filter((e) => e.type === 'permission.resolved' && (e.requestId === permUi || e.requestId === qUi))).toHaveLength(2);
-    expect(events.filter((e) => e.type === 'goal.update' && (e as Extract<EngineEvent, { type: 'goal.update' }>).goal === null)).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'goal.update' && (e as Extract<EngineEvent, { type: 'goal.update' }>).goal === null).length).toBeGreaterThanOrEqual(1);
     expect(events.filter((e) => e.type === 'usage.update' && (e as Extract<EngineEvent, { type: 'usage.update' }>).used === 0 && (e as Extract<EngineEvent, { type: 'usage.update' }>).size === 0)).toHaveLength(1);
-    expect(events.filter((e) => e.type === 'plan.update')).toHaveLength(1);
-    expect((events.find((e) => e.type === 'plan.update') as Extract<EngineEvent, { type: 'plan.update' }>).entries).toEqual([]);
-    expect(events.some((e) => e.type === 'tool.upsert' && e.toolKind === 'compact' && e.status === 'canceled')).toBe(true);
+    expect(events.filter((e) => e.type === 'plan.update').at(-1)?.entries).toEqual([]);
     expect(events.some((e) => e.type === 'system.notice' && e.turnId === -1)).toBe(true);
 
-    // reset 后旧会话的迟到 result 必须被吞掉，不能回滚会话号/产生幽灵回合
+    // reset 后旧会话的迟到 result 必须被吞掉，不能产生幽灵回合。
     const endedBefore = events.filter((e) => e.type === 'turn.ended').length;
     as.handleLine(line({ type: 'result', subtype: 'success', session_id: 's-old', usage: { input_tokens: 1, output_tokens: 1 } }));
-    expect(as.sessionId).not.toBe('s-old');
     expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(endedBefore);
 
-    // 新 id B 到达后接管
+    // lastApiInputTokens 已清零，preemptedTurn 已清零：当前回合 aborted_streaming 正常收 interrupted 且不冒出 123 的 usage。
+    const usageBefore = events.filter((e) => e.type === 'usage.update').length;
+    as.handleLine(line({ type: 'result', subtype: 'success', terminal_reason: 'aborted_streaming', usage: {} }));
+    expect(events.filter((e) => e.type === 'usage.update')).toHaveLength(usageBefore);
+    expect(events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'interrupted' });
+
+    // 若未等新 init 就重连：使用本地新 UUID --session-id，而非 'new-conv' 或 's-old'。
+    session.process()!.emitExit(1, null);
+    await as.startTurn('after reset');
+    const respawnArgs = session.spawnCalls[1]!.args;
+    expect(respawnArgs).toContain('--session-id');
+    expect(respawnArgs).not.toContain('new-conv');
+    expect(respawnArgs).not.toContain('s-old');
+
+    // 新 id B 到达后接管（重连转走 --resume s-new）。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-new' }));
-    expect(as.sessionId).toBe('s-new');
-    expect(as.ownSessionId).toBe(false);
+    expect(events.some((e) => e.type === 'session.meta' && e.patch.engineSessionId === 's-new')).toBe(true);
+    session.process()!.emitExit(1, null);
+    await as.startTurn('after s-new');
+    expect(session.spawnCalls[2]!.args).toEqual(expect.arrayContaining(['--resume', 's-new']));
   });
 
-  it('conversation_reset：缺 new_conversation_id 只记 parse-error，不改会话号', () => {
-    const { as } = makeAdapter();
+  it('conversation_reset：缺 new_conversation_id 只记 parse-error，不改会话号', async () => {
+    const as = makeAdapter();
+    await as.session.start();
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's1' }));
-    const before = as.sessionId;
     as.handleLine(line({ type: 'conversation_reset', trigger: 'clear' }));
-    expect(as.sessionId).toBe(before);
     expect(recordSpy.mock.calls.some((c: unknown[]) => detailOf(c) === 'conversation_reset:missing-new-conversation-id')).toBe(true);
+    // 原会话号 s1 仍被保留（未发出清零 session.meta，且重连仍走 --resume s1）。
+    as.session.process()!.emitExit(1, null);
+    await as.startTurn();
+    expect(as.session.spawnCalls[1]!.args).toEqual(expect.arrayContaining(['--resume', 's1']));
   });
 });

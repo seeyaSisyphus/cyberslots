@@ -52,11 +52,7 @@ vi.mock('../../src/main/engine/dsh/resolveDsh', async (importOriginal) => {
 
 import { dshRpc, type DshRpcCall } from '../../src/main/engine/dsh/protocol';
 import { promptResultOk } from '../../src/main/engine/omp/fixtures/rpcSamples';
-import type {
-  TranscriptOp,
-  TranscriptStepState,
-  TranscriptTurnState,
-} from '../../src/main/engine/kimi/kapTranscriptTypes';
+import type { ConversationOutcome } from '../../src/main/engine/kimi/kapTranscriptTypes';
 import type { EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import { DshTestDriver } from '../helpers/engineCompatibility/dshDriver';
 import type { EngineInvariantReport } from '../helpers/engineCompatibility/invariantMonitor';
@@ -66,12 +62,11 @@ import {
 } from '../helpers/engineCompatibility/ompDriver';
 import {
   FAKE_KAP_PROMPT_ID,
+  FakeKapServer,
   waitUntil,
   withDeadline,
 } from '../helpers/engineCompatibility/kimiDriver';
 import {
-  kimiRunningMeta,
-  kimiSnapshot,
   startKimiResilienceRig,
   type KimiResilienceRig,
 } from '../helpers/engineCompatibility/resilience';
@@ -213,64 +208,80 @@ function assertClean(driver: EngineTestDriver, report: EngineInvariantReport): v
 
 // --------------------------------------------------------------- kimi 构造器
 
-function kimiTurn(state: TranscriptTurnState): TranscriptOp {
-  return {
-    op: 'turn.upsert',
-    turn: {
-      kind: 'turn',
-      turnId: TURN_ID,
-      triggerPromptId: FAKE_KAP_PROMPT_ID,
-      ordinal: 1,
-      state,
-      origin: { kind: 'user' },
-      steps: [],
-      startedAt: STARTED_AT,
-      ...(state === 'running' || state === 'queued' ? {} : { endedAt: ENDED_AT }),
-    },
-  };
+function sendKimiTurnStart(server: FakeKapServer, promptText = 'kimi prompt'): void {
+  server.sendTurnStarted({
+    turn_id: TURN_ID,
+    ordinal: 1,
+    kind: 'agent',
+    status: 'running',
+    started_at: STARTED_AT,
+    steps: [],
+  });
+  server.sendItemStarted(TURN_ID, {
+    type: 'user_message',
+    item_id: `${TURN_ID}.um`,
+    status: 'ended',
+    created_at: STARTED_AT,
+    prompt_ids: [FAKE_KAP_PROMPT_ID],
+    placement: 'opener',
+    origin: { kind: 'user' },
+    text: promptText,
+  });
 }
 
-function kimiStep(state: TranscriptStepState): TranscriptOp {
-  return {
-    op: 'step.upsert',
-    turnId: TURN_ID,
-    step: { kind: 'step', stepId: STEP_ID, turnId: TURN_ID, ordinal: 0, state, frames: [] },
-  };
+function sendKimiText(server: FakeKapServer, text: string, itemId = TEXT_FRAME_ID): void {
+  server.sendItemStarted(TURN_ID, {
+    type: 'assistant_message',
+    item_id: itemId,
+    status: 'running',
+    created_at: STARTED_AT,
+    text,
+  });
 }
 
-function kimiTextOp(text: string, frameId = TEXT_FRAME_ID): TranscriptOp {
-  return {
-    op: 'frame.upsert',
-    turnId: TURN_ID,
-    stepId: STEP_ID,
-    frame: { kind: 'text', frameId, text, role: 'assistant' },
-  };
-}
-
-function kimiToolOp(state: 'running' | 'done', output?: string, frameId = TOOL_FRAME_ID): TranscriptOp {
-  return {
-    op: 'frame.upsert',
-    turnId: TURN_ID,
-    stepId: STEP_ID,
-    frame: {
-      kind: 'tool',
-      frameId,
-      toolCallId: TOOL_CALL_ID,
+function sendKimiTool(
+  server: FakeKapServer,
+  state: 'running' | 'done',
+  output?: string,
+  itemId = TOOL_CALL_ID,
+): void {
+  if (state === 'running') {
+    server.sendItemStarted(TURN_ID, {
+      type: 'tool_call',
+      item_id: itemId,
+      status: 'running',
+      created_at: STARTED_AT,
+      started_at: STARTED_AT,
       name: 'read',
-      state,
-      ...(state === 'running'
-        ? { input: { path: 'src/a.ts' }, display: { kind: 'read', title: 'src/a.ts' } }
-        : { output }),
-    },
-  };
+      input: { path: 'src/a.ts' },
+      display: { kind: 'read', title: 'src/a.ts' },
+    });
+    return;
+  }
+  server.sendItemEnded(TURN_ID, {
+    type: 'tool_call',
+    item_id: itemId,
+    status: 'ended',
+    outcome: 'completed',
+    created_at: STARTED_AT,
+    started_at: STARTED_AT,
+    ended_at: ENDED_AT,
+    name: 'read',
+    ...(output === undefined ? {} : { output }),
+  });
 }
 
-function kimiRunningOps(text: string): TranscriptOp[] {
-  return [kimiTurn('running'), kimiStep('running'), kimiTextOp(text)];
-}
-
-function kimiCompletedOps(): TranscriptOp[] {
-  return [kimiStep('completed'), kimiTurn('completed')];
+function sendKimiTurnEnded(server: FakeKapServer, outcome: ConversationOutcome = 'completed'): void {
+  server.sendTurnEnded({
+    turn_id: TURN_ID,
+    ordinal: 1,
+    kind: 'agent',
+    status: 'ended',
+    outcome,
+    started_at: STARTED_AT,
+    ended_at: ENDED_AT,
+    steps: [],
+  });
 }
 
 async function startKimiRig(): Promise<KimiResilienceRig> {
@@ -280,7 +291,6 @@ async function startKimiRig(): Promise<KimiResilienceRig> {
   kimiRigs.push(rig);
   await rig.start();
   await rig.server.waitForSubscription();
-  rig.server.sendReset({ seq: 1 });
   return rig;
 }
 
@@ -431,37 +441,71 @@ async function settleQuietly(driver: { settleChanges(): Promise<void> }): Promis
 }
 
 describe('engine resilience — kimi', () => {
-  it('断线重连：subscribe_v2 携游标，reset + ops 续订不得二次开卡/二次正文，恰好一条 turn.ended', async () => {
+  it('断线重连：Conversation v1 subscribe 重订 + turns 全页续接不得二次开卡/二次正文，恰好一条 turn.ended', async () => {
     const rig = await startKimiRig();
     const pending = rig.driver.prompt('kimi reconnect');
     pending.catch(() => undefined);
     await rig.server.waitForPrompt();
-    rig.server.sendOps([...kimiRunningOps('hello'), kimiToolOp('running')], { seq: 2 });
+    sendKimiTurnStart(rig.server, 'kimi reconnect');
+    sendKimiText(rig.server, 'hello');
+    sendKimiTool(rig.server, 'running');
     await waitUntil(() => textOf(rig.driver.messages) === 'hello', 'kimi live text');
     expect(textOf(rig.driver.messages)).toBe('hello');
     const firstServer = rig.server;
 
     const next = await rig.reconnect();
     await next.waitForSubscription();
-    // 游标语义：重连订阅必须从当前 watermark（seq=2）续订，而不是从头重放。
-    expect(next.subscribeRequests.at(-1)?.payload).toMatchObject({
-      transcript_since: { main: 2 },
+    // 重连重订：重新发送 subscribe（main agent）。
+    expect(next.subscribeRequests.at(-1)).toMatchObject({
+      type: 'subscribe',
+      session_id: rig.sessionId,
+      agent_ids: ['main'],
     });
     expect(firstServer.openClientCount).toBe(0);
 
-    // 同代重连：服务端以 reset（当前活跃回合仍在跑）+ 游标后的 ops 重建投影。
-    next.sendReset({ seq: 3, snapshot: kimiSnapshot(kimiRunningMeta(1)) });
-    next.sendOps(
-      [
-        kimiTurn('running'),
-        kimiStep('running'),
-        kimiTextOp('hello world'),
-        kimiToolOp('running'),
-      ],
-      { seq: 4 },
-    );
-    next.sendOps([kimiToolOp('done', 'tool output')], { seq: 5 });
-    next.sendOps(kimiCompletedOps(), { seq: 6 });
+    // 同代重连：服务端下发当前运行中 turns 快照 + 后续增量，不得重复开卡/重复文本。
+    next.sendTurns([
+      {
+        turn_id: TURN_ID,
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: STARTED_AT,
+        steps: [],
+        items: [
+          {
+            type: 'user_message',
+            item_id: `${TURN_ID}.um`,
+            status: 'ended',
+            created_at: STARTED_AT,
+            prompt_ids: [FAKE_KAP_PROMPT_ID],
+            placement: 'opener',
+            origin: { kind: 'user' },
+            text: 'kimi reconnect',
+          },
+          {
+            type: 'assistant_message',
+            item_id: TEXT_FRAME_ID,
+            status: 'running',
+            created_at: STARTED_AT,
+            text: 'hello',
+          },
+          {
+            type: 'tool_call',
+            item_id: TOOL_CALL_ID,
+            status: 'running',
+            created_at: STARTED_AT,
+            started_at: STARTED_AT,
+            name: 'read',
+            input: { path: 'src/a.ts' },
+            display: { kind: 'read', title: 'src/a.ts' },
+          },
+        ],
+      },
+    ]);
+    next.sendItemDelta(TURN_ID, TEXT_FRAME_ID, ' world');
+    sendKimiTool(next, 'done', 'tool output');
+    sendKimiTurnEnded(next);
     await withDeadline(pending, 'kimi reconnected turn', 20_000);
     await rig.driver.settleChanges();
 
@@ -478,29 +522,31 @@ describe('engine resilience — kimi', () => {
     expect(rig.driver.errors).toEqual([]);
   });
 
-  it('重复 transcript op seq 连发两次 + 同内容新 seq：不重复正文/工具卡/终态', async () => {
+  it('重复帧与重复终态连发两次：不重复正文/工具卡/终态', async () => {
     const rig = await startKimiRig();
     const pending = rig.driver.prompt('kimi duplicate ops');
     pending.catch(() => undefined);
     await rig.server.waitForPrompt();
 
-    rig.server.sendOps([...kimiRunningOps('dup'), kimiToolOp('running')], { seq: 2 });
+    sendKimiTurnStart(rig.server, 'kimi duplicate ops');
+    sendKimiText(rig.server, 'dup');
+    sendKimiTool(rig.server, 'running');
     await waitUntil(() => textOf(rig.driver.messages) === 'dup', 'kimi live text');
     const beforeDuplicate = rig.driver.events.length;
     const beforeMessages = JSON.stringify(rig.driver.messages);
 
-    // 同一 seq 整批重放：store 按 watermark 整批丢弃。
-    rig.server.sendOps([...kimiRunningOps('dup'), kimiToolOp('running')], { seq: 2 });
+    // 同一帧与同内容重复到达：逐项水位（frameEmitted / toolOpened / toolClosed）必须幂等。
+    sendKimiTurnStart(rig.server, 'kimi duplicate ops');
+    sendKimiText(rig.server, 'dup');
+    sendKimiTool(rig.server, 'running');
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(rig.driver.events).toHaveLength(beforeDuplicate);
     expect(JSON.stringify(rig.driver.messages)).toBe(beforeMessages);
 
-    // 同内容、新 seq：逐帧水位（frameEmitted / toolOpened / toolClosed）必须幂等。
-    rig.server.sendOps([kimiTextOp('dup'), kimiToolOp('running')], { seq: 3 });
-    rig.server.sendOps([kimiToolOp('done', 'tool output')], { seq: 4 });
-    rig.server.sendOps([kimiToolOp('done', 'tool output')], { seq: 5 });
-    rig.server.sendOps(kimiCompletedOps(), { seq: 6 });
-    rig.server.sendOps(kimiCompletedOps(), { seq: 7 });
+    sendKimiTool(rig.server, 'done', 'tool output');
+    sendKimiTool(rig.server, 'done', 'tool output');
+    sendKimiTurnEnded(rig.server);
+    sendKimiTurnEnded(rig.server);
     await withDeadline(pending, 'kimi duplicate turn', 15_000);
     await rig.driver.settleChanges();
 
@@ -519,9 +565,9 @@ describe('engine resilience — kimi', () => {
     pending.catch(() => undefined);
     await rig.server.waitForPrompt();
 
-    rig.server.sendOps([kimiTurn('running'), kimiStep('running')], { seq: 2 });
+    sendKimiTurnStart(rig.server, 'kimi out of order');
     // 终态先到：工具已关闭。
-    rig.server.sendOps([kimiToolOp('done', 'tool output')], { seq: 3 });
+    sendKimiTool(rig.server, 'done', 'tool output');
     await waitUntil(
       () =>
         rig.driver.events.some(
@@ -529,11 +575,11 @@ describe('engine resilience — kimi', () => {
         ),
       'kimi tool terminal',
     );
-    // 中期帧迟到（同一 toolCallId、不同 frameId）：不得重新打开已结算的卡。
-    rig.server.sendOps([kimiToolOp('running', undefined, 't1.0.f2.late')], { seq: 4 });
-    rig.server.sendOps(kimiCompletedOps(), { seq: 5 });
+    // 中期 running 帧迟到：不得重新打开已结算的卡。
+    sendKimiTool(rig.server, 'running');
+    sendKimiTurnEnded(rig.server);
     // 回合终态之后的迟到正文：不得复活回合或污染下一条消息。
-    rig.server.sendOps([kimiTextOp('late text', 't1.0.late')], { seq: 6 });
+    sendKimiText(rig.server, 'late text', 't1.0.late');
     await withDeadline(pending, 'kimi out-of-order turn', 15_000);
     await rig.driver.settleChanges();
 
@@ -550,31 +596,31 @@ describe('engine resilience — kimi', () => {
     expect(rig.driver.errors).toEqual([]);
   });
 
-  it('旧代迟到帧：reset 后旧 seq 帧整批丢弃，不二次开卡/二次正文', async () => {
+  it('非递增改写与终态后迟到帧：不覆写已发射正文、不二次开卡', async () => {
     const rig = await startKimiRig();
     const pending = rig.driver.prompt('kimi old generation');
     pending.catch(() => undefined);
     await rig.server.waitForPrompt();
-    rig.server.sendOps([...kimiRunningOps('live text'), kimiToolOp('running')], { seq: 2 });
+    sendKimiTurnStart(rig.server, 'kimi old generation');
+    sendKimiText(rig.server, 'live text');
+    sendKimiTool(rig.server, 'running');
     await waitUntil(() => textOf(rig.driver.messages) === 'live text', 'kimi live text');
 
-    // reset 把 watermark 推到 3；旧代 seq=2 的帧（含不同正文）必须整批丢弃。
-    // 注意 seq 必须连续：跳号会触发 catchup/resync 的合法 notice，污染事件基线。
-    rig.server.sendReset({ seq: 3, snapshot: kimiSnapshot(kimiRunningMeta(1)) });
-    // 用一条**新 seq 的新帧**确认 reset 已经处理完（WS 消息按序；这是确定性同步点，
-    // 不靠固定 sleep），再捕获基线。
-    rig.server.sendOps([kimiTextOp('sync', 't1.0.sync')], { seq: 4 });
-    await waitUntil(() => textOf(rig.driver.messages) === 'live textsync', 'kimi reset settled');
+    rig.server.sendItemDelta(TURN_ID, TEXT_FRAME_ID, 'sync');
+    await waitUntil(() => textOf(rig.driver.messages) === 'live textsync', 'kimi sync settled');
     const beforeOld = rig.driver.events.length;
     const beforeOldMessages = JSON.stringify(rig.driver.messages);
-    rig.server.sendOps([kimiTextOp('POISON'), kimiToolOp('running')], { seq: 2 });
+    // 同 item 非前缀改写（POISON）+ 重复 running tool 必须被拦截，不得污染界面或重开卡。
+    sendKimiText(rig.server, 'POISON');
+    sendKimiTool(rig.server, 'running');
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(rig.driver.events).toHaveLength(beforeOld);
     expect(JSON.stringify(rig.driver.messages)).toBe(beforeOldMessages);
 
-    rig.server.sendOps([kimiToolOp('done', 'tool output')], { seq: 5 });
-    rig.server.sendOps([kimiTurn('running'), kimiStep('running')], { seq: 6 });
-    rig.server.sendOps(kimiCompletedOps(), { seq: 7 });
+    sendKimiTool(rig.server, 'done', 'tool output');
+    sendKimiTurnEnded(rig.server);
+    // 已终态回合上的迟到文本也不得进入消息。
+    sendKimiText(rig.server, 'POISON', 't1.0.poison');
     await withDeadline(pending, 'kimi old-generation turn', 15_000);
     await rig.driver.settleChanges();
 
@@ -590,9 +636,10 @@ describe('engine resilience — kimi', () => {
     const rig = await startKimiRig();
     const pending = rig.driver.prompt('kimi after seal');
     await rig.server.waitForPrompt();
-    rig.server.sendOps(kimiRunningOps('sealed'), { seq: 2 });
+    sendKimiTurnStart(rig.server, 'kimi after seal');
+    sendKimiText(rig.server, 'sealed');
     await waitUntil(() => textOf(rig.driver.messages) === 'sealed', 'kimi live text');
-    rig.server.sendOps(kimiCompletedOps(), { seq: 3 });
+    sendKimiTurnEnded(rig.server);
     await withDeadline(pending, 'kimi sealed turn', 15_000);
     await rig.driver.settleChanges();
     await rig.driver.dispose();

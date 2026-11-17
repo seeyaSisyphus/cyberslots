@@ -21,10 +21,17 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
-import type { ChatSelection, CodeSelection } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, UnifiedMessage } from '@shared/types';
+import type { CodeSelection } from '@shared/types';
 import { serializeSelections } from '@shared/selectionChips';
 
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -42,77 +49,33 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    {
-      get: () =>
-        ({
-          cnyRate: 7.2,
-          workspaceAutoTrust: true,
-          workspaces: [],
-          engineDefaults: {},
-          browserUse: { enabled: false },
-          mcpManager: false,
-          mcpServers: [],
-          errorRetry: { enabled: false },
-          notifications: { taskComplete: false, error: false },
-        }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir, { engineDefaults: {}, mcpManager: false });
   managers.push(sm);
   return sm;
 }
 
-type Internals = {
-  sessions: Map<string, { meta: SessionMeta; adapter?: unknown }>;
-  messageStore: { append: (s: string, m: UnifiedMessage) => void; get: (s: string) => UnifiedMessage[] };
-  onEngineEvent: (id: string, e: EngineEvent) => void;
-  attach: (t: unknown) => void;
-};
-
 function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
-  (sm as unknown as Internals).sessions.set(id, {
-    meta: {
-      id,
-      engine,
-      title: id,
-      cwd: 'D:/repo',
-      chatMode: 'work',
-      modelId: 'deepseek-chat',
-      permissionMode: 'default',
-      planMode: false,
-      status: 'idle',
-      createdAt: 1,
-      updatedAt: 1,
-      pinned: false,
-    } as SessionMeta,
-    adapter: null,
+  const meta = makeTestSessionMeta(id, engine, {
+    cwd: 'D:/repo',
+    chatMode: 'work',
+    modelId: 'deepseek-chat',
   });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 /** 捕获引擎实际收到的下发文本（信封必须原样送达 AI）。 */
 function attachFakeAdapter(sm: SessionManager, id: string, texts: string[]): void {
-  (sm as unknown as Internals).sessions.get(id)!.adapter = {
+  sessionManagerSeam(sm).sessions.get(id)!.adapter = makeFakeEngineAdapter({
     prompt: async (t: string) => {
       texts.push(t);
     },
-    cancel: async () => undefined,
-    dispose: async () => undefined,
     snapshotInFlightUsage: () => null,
-  };
+  });
 }
 
 function attachTarget(sm: SessionManager): EngineEventEnvelope[][] {
   const batches: EngineEventEnvelope[][] = [];
-  (sm as unknown as Internals).attach({
-    isDestroyed: () => false,
-    send: (_ch: string, batch: EngineEventEnvelope[]) => batches.push(batch),
-  });
+  sessionManagerSeam(sm).attachFakeWebContents((_ch, batch) => batches.push(batch as EngineEventEnvelope[]));
   return batches;
 }
 

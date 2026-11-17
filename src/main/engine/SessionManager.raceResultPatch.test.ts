@@ -14,7 +14,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 
-import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -31,56 +37,34 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir, {
+    errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
+    notifications: { taskComplete: false, question: false, error: false },
+  });
   managers.push(sm);
   return sm;
 }
 
-function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id, engine, title: id, cwd: '', chatMode: 'chat',
-    modelId: 'deepseek-chat', permissionMode: 'default', planMode: false,
-    status: 'idle', createdAt: 1, updatedAt: 1, pinned: false,
-  } as SessionMeta;
-}
-
 function injectSession(sm: SessionManager, id: string, engine: EngineId, status: SessionMeta['status'] = 'idle'): void {
-  const meta = { ...metaOf(id, engine), status };
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta,
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  const meta = makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat', status });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 const snapFile = (id: string) => join(state.dir, 'messages', `${id}.json`);
 
 /** 渲染层 target 桩：分别收「引擎事件批」与「赛马卡翻案推送」。 */
-function attachTarget(sm: SessionManager): { batches: unknown[][]; patched: unknown[] } {
-  const sink = { batches: [] as unknown[][], patched: [] as unknown[] };
-  (sm as unknown as { attach: (t: unknown) => void }).attach({
-    isDestroyed: () => false,
-    send: (ch: string, payload: unknown) => {
-      if (ch === 'session:race-result-patched') sink.patched.push(payload);
-      else sink.batches.push(payload as unknown[]);
-    },
+function attachTarget(sm: SessionManager): { batches: unknown[]; patched: unknown[] } {
+  const sink = { batches: [] as unknown[], patched: [] as unknown[] };
+  sessionManagerSeam(sm).attachFakeWebContents((ch, payload) => {
+    if (ch === 'session:race-result-patched') sink.patched.push(payload);
+    else sink.batches.push(payload);
   });
   return sink;
 }
 
 /** 直写一条消息进权威库（模拟历史落库）。 */
 function seed(sm: SessionManager, sessionId: string, msg: UnifiedMessage): void {
-  (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore.append(sessionId, msg);
+  sessionManagerSeam(sm).messageStore.append(sessionId, msg);
 }
 
 function card(over: Partial<Extract<UnifiedMessage, { kind: 'user' }>['raceResult']> = {}, id = 'card-1'): UnifiedMessage {

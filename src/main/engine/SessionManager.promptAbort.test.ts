@@ -28,8 +28,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IPC } from '@shared/ipc';
 import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta } from '@shared/types';
-import type { WebContents } from 'electron';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  installMethodSpy,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -52,77 +60,43 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    {
-      get: () => ({
-        cnyRate: 7.2,
-        workspaces: [],
-        errorRetry: { enabled: false },
-        notifications: {},
-      }),
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat' });
 }
 
 /** 注入一个「永不 resolve 的引擎启动」——投递会停在这一步，直到被 abort。
  *  这正是事故形态：`await runtime` 未完成时用户点了停止。 */
-function injectSlowSession(sm: SessionManager, id: string, engine: EngineId): { release: () => void } {
-  let release = (): void => undefined;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine),
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-    // ensureRuntime 先看 adapter（有则直接返回），再看 starting（汇合）。
-    // 用 starting 挂住投递，等价于「引擎正在冷启」。
-    starting: gate,
-  });
-  return { release };
+function injectSlowSession(
+  sm: SessionManager,
+  id: string,
+  engine: EngineId,
+): { live: LiveSession; release: () => void } {
+  const gate = Promise.withResolvers<void>();
+  // ensureRuntime 先看 adapter（有则直接返回），再看 starting（汇合）。
+  // 用 starting 挂住投递，等价于「引擎正在冷启」。
+  const live = createTestLiveSession(metaOf(id, engine), { starting: gate.promise });
+  sessionManagerSeam(sm).sessions.set(id, live);
+  return { live, release: () => gate.resolve() };
 }
 
-function attachTarget(sm: SessionManager): { batches: EngineEventEnvelope[][]; send: ReturnType<typeof vi.fn> } {
+function attachTarget(sm: SessionManager): EngineEventEnvelope[][] {
   const batches: EngineEventEnvelope[][] = [];
-  const send = vi.fn((channel: string, payload: unknown) => {
+  sessionManagerSeam(sm).attachFakeWebContents((channel, payload) => {
     if (channel === IPC.engineEvent && Array.isArray(payload)) {
       batches.push(payload as EngineEventEnvelope[]);
     }
   });
-  sm.attach({ isDestroyed: () => false, send } as unknown as WebContents);
-  return { batches, send };
+  return batches;
 }
 
 /** 立即冲刷合批（不等 16ms 窗口），返回已下发的全部事件。 */
 function drainEvents(sm: SessionManager, batches: EngineEventEnvelope[][]): EngineEvent[] {
-  (sm as unknown as { flushBatchNow: () => void }).flushBatchNow();
+  sessionManagerSeam(sm).flushBatchNow();
   return batches.flat().map((e) => e.event);
 }
 
@@ -130,7 +104,7 @@ describe('SessionManager.prompt 投递期中止（幽灵提问根治）', () => 
   it('中止在落库前：如实回报 delivered:false，库中无该条，且广播 dispatchAborted', async () => {
     const sm = makeSM();
     const { release } = injectSlowSession(sm, 's1', 'kimi');
-    const { batches } = attachTarget(sm);
+    const batches = attachTarget(sm);
 
     const messageId = 'ghost-1';
     const pending = sm.prompt('s1', '一片黄啊', undefined, undefined, messageId, 'user');
@@ -165,22 +139,29 @@ describe('SessionManager.prompt 投递期中止（幽灵提问根治）', () => 
     // 第二种形态：runtime 已完成（落库点已越过），但投递在「marking 等待段」被中止。
     // 用一个可控的 markPromptBestEffort 把该等待段挂住（`await abortable(signal,
     // marking)` 正是落库之后的第一处可中止点）。
-    const entry0 = injectSlowSession(sm, 's1', 'kimi');
-    entry0.release();
-    const entry = (sm as unknown as { sessions: Map<string, { adapter: unknown; starting: unknown; meta: SessionMeta }> }).sessions.get('s1')!;
+    const { live: entry, release } = injectSlowSession(sm, 's1', 'kimi');
+    release();
     entry.starting = undefined;
-    entry.adapter = { prompt: vi.fn(async () => undefined) };
+    entry.adapter = makeFakeEngineAdapter({ prompt: vi.fn(async () => undefined) });
     // cwd 非空才会启动 mark（否则 marking === undefined，等待段消失）。
     entry.meta.cwd = state.dir;
-    const { batches } = attachTarget(sm);
+    const batches = attachTarget(sm);
 
     const messageId = 'appended-1';
-    let releaseMark = (): void => undefined;
-    const markGate = new Promise<void>((resolve) => {
-      releaseMark = resolve;
-    });
-    const smInternals = sm as unknown as { markPromptBestEffort: (...a: unknown[]) => Promise<void> };
-    smInternals.markPromptBestEffort = (): Promise<void> => markGate;
+    const markGate = Promise.withResolvers<void>();
+    installMethodSpy(
+      sm,
+      'markPromptBestEffort',
+      (
+        _orig: (
+          sessionId: string,
+          root: string,
+          messageId: string,
+          signal: AbortSignal,
+          shareRunningTurn?: boolean,
+        ) => Promise<void>,
+      ) => (): Promise<void> => markGate.promise,
+    );
 
     const pending = sm.prompt('s1', '第二条', undefined, undefined, messageId, 'user');
     // 等落库真正发生（appendUser 在 mark 等待段之前）。
@@ -188,7 +169,7 @@ describe('SessionManager.prompt 投递期中止（幽灵提问根治）', () => 
 
     await sm.cancel('s1');
     const result = await pending;
-    releaseMark();
+    markGate.resolve();
 
     // 引擎没收到 ⟹ 那条提问必须回滚，否则用户在界面上看到一条永远不跑的提问。
     expect(result.delivered).toBe(false);
@@ -200,14 +181,11 @@ describe('SessionManager.prompt 投递期中止（幽灵提问根治）', () => 
 
   it('正常投递不受影响：delivered:true 且不广播 dispatchAborted', async () => {
     const sm = makeSM();
-    injectSlowSession(sm, 's1', 'kimi');
-    const { batches } = attachTarget(sm);
     // 让 ensureRuntime 立即返回（adapter 已在位 ⟹ 直接可用）。
-    const entry = (sm as unknown as { sessions: Map<string, { adapter: unknown; starting: unknown }> }).sessions.get('s1')!;
+    const { live: entry } = injectSlowSession(sm, 's1', 'kimi');
+    const batches = attachTarget(sm);
     entry.starting = undefined;
-    entry.adapter = {
-      prompt: vi.fn(async () => undefined),
-    };
+    entry.adapter = makeFakeEngineAdapter({ prompt: vi.fn(async () => undefined) });
 
     const result = await sm.prompt('s1', '正常一条', undefined, undefined, 'ok-1', 'user');
 

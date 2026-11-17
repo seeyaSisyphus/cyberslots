@@ -1555,4 +1555,29 @@ describe('PiAdapter Phase 1B 协议健壮性与核收尾对齐', () => {
     expect(of(events, 'turn.ended').at(-1)?.stopReason).toBe('end_turn');
     await adapter.dispose();
   });
+
+  it('★ setSteerBoundaryListener：只在回合内 turn_end / message_start(user) 通知，assistant message_end 不早触发', async () => {
+    const { adapter, channel } = makeAdapter();
+    let boundaries = 0;
+    adapter.setSteerBoundaryListener(() => {
+      boundaries += 1;
+    });
+    await adapter.start();
+    const promptPromise = adapter.prompt('test');
+    await waitFor(() => channel.sent.some((c) => c.type === 'prompt'));
+
+    channel.emit({ type: 'message_start', message: { role: 'assistant' } });
+    channel.emit({ type: 'message_end', message: { role: 'assistant' } });
+    expect(boundaries).toBe(0);
+
+    channel.emit({ type: 'turn_end', toolResults: [] });
+    expect(boundaries).toBe(1);
+
+    channel.emit({ type: 'message_start', message: { role: 'user' } });
+    expect(boundaries).toBe(2);
+
+    channel.emit({ type: 'agent_settled' });
+    await promptPromise;
+    await adapter.dispose();
+  });
 });

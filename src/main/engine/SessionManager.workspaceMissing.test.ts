@@ -14,10 +14,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, SessionMeta } from '@shared/types';
 import { IPC } from '@shared/ipc';
 import type { Mock } from 'vitest';
-import { SessionManager, WorkspaceMissingError } from './SessionManager';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import { WorkspaceMissingError } from './SessionManager';
+import type { SessionManager } from './SessionManager';
+import type { FacetedEngineAdapter } from './EngineAdapter';
+import type { LiveSession } from './session/sessionTypes';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -34,90 +45,41 @@ beforeEach(() => {
 
 let seq = 0;
 
-function makeSM(settingsExtra: Record<string, unknown> = {}): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
+function makeSM(settingsExtra: Partial<AppSettings> = {}): SessionManager {
+  return createTestSessionManager(state.dir, {
     workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
     engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
     mcpServers: [],
-    notifications: {},
     ...settingsExtra,
-  };
-  return new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  }).sm;
 }
 
 function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'work',
-    modelId: 'm',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'closed',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-    ...partial,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, engine, { chatMode: 'work', modelId: 'm', status: 'closed', ...partial });
 }
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-interface Internals {
-  sessions: Map<string, Live>;
-  startRuntime: (s: Live) => Promise<void>;
-  buildAdapter: (...args: unknown[]) => unknown;
-}
-
-function internals(sm: SessionManager): Internals {
-  return sm as unknown as Internals;
-}
-
-function injectSession(sm: SessionManager, meta: SessionMeta): Live {
-  const live: Live = { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  internals(sm).sessions.set(meta.id, live);
+function injectSession(sm: SessionManager, meta: SessionMeta): LiveSession {
+  const live = createTestLiveSession(meta, { adapterLastUsedAt: 0 });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
 /** mock buildAdapter：捕获调用并返回只实现 start/dispose 的假 adapter。 */
-function stubBuildAdapter(sm: SessionManager, nextId: string): Mock {
-  const spy = vi.fn(async () => ({
-    start: vi.fn(async () => ({ engineSessionId: nextId })),
-    dispose: vi.fn(async () => undefined),
-  }));
-  internals(sm).buildAdapter = spy;
+function stubBuildAdapter(sm: SessionManager, nextId: string): Mock<() => Promise<FacetedEngineAdapter>> {
+  const spy = vi.fn(async () =>
+    makeFakeEngineAdapter({ start: async () => ({ engineSessionId: nextId }) }),
+  );
+  sessionManagerSeam(sm).setBuildAdapter(spy);
   return spy;
 }
 
 /** 挂载渲染层目标并收集本会话事件（flushBatch 由 fake timers 驱动）。 */
 function attachCollector(sm: SessionManager, sessionId: string): EngineEvent[] {
   const events: EngineEvent[] = [];
-  const send = vi.fn((channel: string, batch: EngineEventEnvelope[]) => {
+  sessionManagerSeam(sm).attachFakeWebContents((channel, batch) => {
     if (channel !== IPC.engineEvent) return;
-    for (const env of batch) if (env.sessionId === sessionId) events.push(env.event);
+    for (const env of batch as EngineEventEnvelope[]) if (env.sessionId === sessionId) events.push(env.event);
   });
-  sm.attach({ isDestroyed: () => false, send } as never);
   return events;
 }
 
@@ -138,7 +100,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const cwd = missingDir();
     const live = injectSession(sm, metaOf('a', 'omp', { cwd }));
 
-    await expect(internals(sm).startRuntime(live)).rejects.toBeInstanceOf(WorkspaceMissingError);
+    await expect(sessionManagerSeam(sm).startRuntime(live)).rejects.toBeInstanceOf(WorkspaceMissingError);
     vi.advanceTimersByTime(20); // 只放行 16ms 合批窗口（runAllTimers 会空转扫描定时器）
 
     // 不 spawn：buildAdapter（= 各适配器 spawn 的唯一入口）零调用。
@@ -171,7 +133,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const live = injectSession(sm, metaOf('b', 'codex', { cwd }));
     const build = stubBuildAdapter(sm, 'never');
 
-    const err = await internals(sm)
+    const err = await sessionManagerSeam(sm)
       .startRuntime(live)
       .then(
         () => undefined,
@@ -190,7 +152,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const live = injectSession(sm, metaOf('c', 'omp', { cwd }));
     const build = stubBuildAdapter(sm, 'eng-1');
 
-    await internals(sm).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
     expect(build).toHaveBeenCalledTimes(1);
     expect(live.meta.status).toBe('idle');
   });
@@ -201,7 +163,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const live = injectSession(sm, metaOf('chat-1', 'omp', { cwd: scratch, chatMode: 'chat' }));
     const build = stubBuildAdapter(sm, 'eng-2');
 
-    await internals(sm).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
     expect(build).toHaveBeenCalledTimes(1);
     expect(live.meta.status).toBe('idle');
     expect(live.meta.cwd).toBe(scratch);
@@ -214,7 +176,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const live = injectSession(sm, metaOf('chat-2', 'omp', { cwd: scratch, chatMode: 'chat' }));
     const build = stubBuildAdapter(sm, 'eng-3');
 
-    await internals(sm).startRuntime(live);
+    await sessionManagerSeam(sm).startRuntime(live);
     expect(build).toHaveBeenCalledTimes(1);
     expect(live.meta.status).toBe('idle');
   });
@@ -226,7 +188,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const live = injectSession(sm, metaOf('w5', 'omp', { cwd }));
     const build = stubBuildAdapter(sm, 'never');
 
-    await expect(internals(sm).startRuntime(live)).rejects.toThrow(/UNTRUSTED_WORKSPACE/);
+    await expect(sessionManagerSeam(sm).startRuntime(live)).rejects.toThrow(/UNTRUSTED_WORKSPACE/);
     expect(build).not.toHaveBeenCalled();
   });
 
@@ -236,9 +198,9 @@ describe('工作目录缺失：spawn 前置预检', () => {
     stubBuildAdapter(sm, 'never');
     const cwd = missingDir();
     const live = injectSession(sm, metaOf('u1', 'omp', { cwd }));
-    (sm as unknown as { undoingSessions: Set<string> }).undoingSessions.add('u1');
+    sessionManagerSeam(sm).undoingSessions.add('u1');
 
-    await expect(internals(sm).startRuntime(live)).rejects.toBeInstanceOf(WorkspaceMissingError);
+    await expect(sessionManagerSeam(sm).startRuntime(live)).rejects.toBeInstanceOf(WorkspaceMissingError);
     vi.advanceTimersByTime(20);
 
     expect(events).toHaveLength(0); // 无 error 卡、无 status 事件
@@ -252,7 +214,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     writeFileSync(scratch, 'x');
     const live = injectSession(sm, metaOf('chat-3', 'omp', { cwd: scratch, chatMode: 'chat' }));
 
-    const err = await internals(sm)
+    const err = await sessionManagerSeam(sm)
       .startRuntime(live)
       .then(
         () => undefined,

@@ -9,7 +9,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createServer, type Server } from 'node:http';
-import { Agent } from 'undici';
+import { Agent, fetch as undiciFetch } from 'undici';
 
 import { OPENCODE_AGENT, opencodeFetch, opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
 
@@ -51,10 +51,10 @@ describe('opencodeHttp 共享 Agent 超时策略', () => {
     expect(OPENCODE_AGENT).not.toBeNull();
     // undici 的 fast-timer 批量定时有 ~1s 粒度，把头超时压到 100ms、服务端延迟
     // 拉到 1.5s —— 无论计时粒度多粗，小超时必在响应头之前触发，0 则永不触发。
-    const tight = new Agent({ headersTimeout: 100, bodyTimeout: 0 } as never);
+    const tight = new Agent({ headersTimeout: 100, bodyTimeout: 0 });
     let failed = false;
     try {
-      await fetch(`${url}/slow`, { dispatcher: tight as never });
+      await undiciFetch(`${url}/slow`, { dispatcher: tight });
     } catch (err) {
       failed = true;
       // undici 把真因藏进 cause（TypeError: fetch failed ← HeadersTimeoutError）

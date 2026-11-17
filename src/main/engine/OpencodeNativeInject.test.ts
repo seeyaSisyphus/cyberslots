@@ -32,7 +32,14 @@ import { worktreeService } from '../worktree/WorktreeService';
 import type { OpencodeImportPayload, OpencodeV2InjectTransport } from './codec/opencodeCodec';
 import { estimateSeedTokens } from './historySeed';
 import { SessionManager } from './SessionManager';
-
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { LiveSession } from './session/sessionTypes';
 const dirs: string[] = [];
 let forkSpy: { mockRestore: () => void } | undefined;
 beforeEach(() => {
@@ -50,80 +57,39 @@ afterEach(() => {
 });
 
 function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: string }> = {}): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
-    engineDefaults,
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-  };
-  return new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { engineDefaults }).sm;
 }
 
 function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: 'D:/repo',
-    chatMode: 'work',
-    modelId: 'base-model',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-    ...partial,
-  } as SessionMeta;
+  return makeTestSessionMeta(id, engine, { cwd: 'D:/repo', chatMode: 'work', modelId: 'base-model', ...partial });
 }
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
+const liveSessions = (sm: SessionManager): Map<string, LiveSession> => sessionManagerSeam(sm).sessions;
 
-const liveSessions = (sm: SessionManager): Map<string, Live> => (sm as unknown as { sessions: Map<string, Live> }).sessions;
-
-function injectSession(sm: SessionManager, meta: SessionMeta): Live {
-  const live: Live = { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
+function injectSession(sm: SessionManager, meta: SessionMeta): LiveSession {
+  const live = createTestLiveSession(meta, { adapterLastUsedAt: 0 });
   liveSessions(sm).set(meta.id, live);
   return live;
 }
 
 function seedMessages(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
-  const store = (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore;
+  const store = sessionManagerSeam(sm).messageStore;
   for (const m of messages) store.append(id, m);
 }
 
 const systemTexts = (sm: SessionManager, id: string): string[] =>
-  (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore
-    .get(id)
-    .filter((m) => m.kind === 'system')
-    .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).text);
+  sm
+    .getMessages(id)
+    .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system')
+    .map((m) => m.text);
 
 /** 系统消息的**明细字段**（`detail`）。2026-09-28 契约迁移：分割线统计明细从
  *  `text` 迁到 `detail`（双端 ⓘ 弹层），断言明细必须读这里。 */
 const systemDetails = (sm: SessionManager, id: string): string[] =>
-  (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore
-    .get(id)
-    .filter((m) => m.kind === 'system')
-    .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).detail ?? '');
-
+  sm
+    .getMessages(id)
+    .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system')
+    .map((m) => m.detail ?? '');
 const userMsg = (n: number): UnifiedMessage => ({ kind: 'user', id: `u${n}`, turnId: n, text: `提问 ${n}`, createdAt: n });
 const textMsg = (n: number, text = `回答 ${n} 的内容`): UnifiedMessage => ({
   kind: 'text',
@@ -211,13 +177,15 @@ function fakeServer(opts: { failImport?: boolean; failDelete?: boolean; failRead
 }
 
 /** mock buildAdapter：只实现 start/dispose + 注入通道（不真的起 opencode）。 */
-function stubBuildAdapter(sm: SessionManager, nextId: string, transport?: unknown): void {
+function stubBuildAdapter(sm: SessionManager, nextId: string, transport?: OpencodeV2InjectTransport): void {
   const spy = vi.fn(async () => ({
-    start: vi.fn(async () => ({ engineSessionId: nextId })),
-    dispose: vi.fn(async () => undefined),
+    ...makeFakeEngineAdapter({
+      start: vi.fn(async () => ({ engineSessionId: nextId })),
+      dispose: vi.fn(async () => undefined),
+    }),
     ...(transport === undefined ? {} : { nativeInjectTransport: () => transport }),
   }));
-  (sm as unknown as { buildAdapter: unknown }).buildAdapter = spy;
+  sessionManagerSeam(sm).setBuildAdapter(spy);
 }
 
 /** 真实存在的临时工作区（startRuntime 前置会校验 cwd 存在）。 */
@@ -234,10 +202,9 @@ async function forkToOpencode(sm: SessionManager, n = 2): Promise<SessionMeta> {
   return sm.forkToEngine('s1', 'opencode');
 }
 
-async function startRuntime(sm: SessionManager, live: Live): Promise<void> {
-  await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+async function startRuntime(sm: SessionManager, live: LiveSession): Promise<void> {
+  await sessionManagerSeam(sm).startRuntime(live);
 }
-
 describe('协议级交接（真 opencode v2 codec + 假传输层）', () => {
   it('★ fork：不预置 engineSessionId、不写种子，写**区间正确**的预置回执 + 持久化待注入标记', async () => {
     const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });

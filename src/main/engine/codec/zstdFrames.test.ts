@@ -24,21 +24,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UnifiedMessage } from '@shared/types';
 
 /** `node:zlib` 的 zstd 面（@types/node 是 20.x，尚无这两个方法 —— 与实现同一套就地声明）。 */
-const nativeZlib = realZlib as unknown as {
-  zstdCompressSync?: (d: Uint8Array) => Uint8Array;
-  zstdDecompressSync?: (d: Uint8Array) => Uint8Array;
-};
+const zstdCompressSyncFn = Reflect.get(realZlib, 'zstdCompressSync') as ((d: Uint8Array) => Uint8Array) | undefined;
+const zstdDecompressSyncFn = Reflect.get(realZlib, 'zstdDecompressSync') as ((d: Uint8Array) => Uint8Array) | undefined;
 
 /** 直接用原生 zlib 压（互操作对照用；缺内置 zstd 时抛 —— 正是前置条件用例要说的那句话）。 */
 function nativeCompress(d: Uint8Array): Buffer {
-  const fn = nativeZlib.zstdCompressSync;
-  if (typeof fn !== 'function') throw new Error(`本测试需要内置 zstd（Node ≥ 22.15），当前 ${process.version}`);
-  return Buffer.from(fn(d));
+  if (typeof zstdCompressSyncFn !== 'function') throw new Error(`本测试需要内置 zstd（Node ≥ 22.15），当前 ${process.version}`);
+  return Buffer.from(zstdCompressSyncFn(d));
 }
 function nativeDecompress(d: Uint8Array): Buffer {
-  const fn = nativeZlib.zstdDecompressSync;
-  if (typeof fn !== 'function') throw new Error(`本测试需要内置 zstd（Node ≥ 22.15），当前 ${process.version}`);
-  return Buffer.from(fn(d));
+  if (typeof zstdDecompressSyncFn !== 'function') throw new Error(`本测试需要内置 zstd（Node ≥ 22.15），当前 ${process.version}`);
+  return Buffer.from(zstdDecompressSyncFn(d));
 }
 
 /** 强制后端的环境变量（与实现同源读取；这里写死字符串，防止实现改名后测试跟着改） */
@@ -65,16 +61,27 @@ vi.mock('node:module', async (importOriginal) => {
     createRequire: (path: string) => {
       spy.createRequireCalls += 1;
       const real = actual.createRequire(path);
-      const wrapped = ((id: string) => {
-        spy.requireCalls.push(id);
-        if (spy.failRequire) throw new Error(`MODULE_NOT_FOUND (test stub): ${id}`);
-        return real(id);
-      }) as unknown as NodeRequire;
-      wrapped.resolve = ((id: string) => {
-        spy.requireCalls.push(`resolve:${id}`);
-        if (spy.failResolve) throw new Error(`MODULE_NOT_FOUND (test stub): ${id}`);
-        return real.resolve(id);
-      }) as NodeRequire['resolve'];
+      const resolve: NodeRequire['resolve'] = Object.assign(
+        (id: string, opts?: { paths?: string[] }) => {
+          spy.requireCalls.push(`resolve:${id}`);
+          if (spy.failResolve) throw new Error(`MODULE_NOT_FOUND (test stub): ${id}`);
+          return real.resolve(id, opts);
+        },
+        { paths: (request: string) => real.resolve.paths(request) },
+      );
+      const wrapped: NodeRequire = Object.assign(
+        (id: string) => {
+          spy.requireCalls.push(id);
+          if (spy.failRequire) throw new Error(`MODULE_NOT_FOUND (test stub): ${id}`);
+          return real(id);
+        },
+        {
+          resolve,
+          cache: real.cache,
+          extensions: real.extensions,
+          main: real.main,
+        },
+      );
       return wrapped;
     },
   };
@@ -238,10 +245,10 @@ describe('zstdBackend：探测（原生优先、依赖兜底）与**惰性加载
 describe('互操作：同一份字节 A 后端压、B 后端解', () => {
   it('★ 前置条件：本测试进程的 node 必须带内置 zstd（否则原生档用例是假绿）', () => {
     expect(
-      typeof nativeZlib.zstdCompressSync,
+      typeof zstdCompressSyncFn,
       `原生档用例要求内置 zstd（Node ≥ 22.15），当前 ${process.version} —— 换 node 重跑，别把跳过当通过`,
     ).toBe('function');
-    expect(typeof nativeZlib.zstdDecompressSync).toBe('function');
+    expect(typeof zstdDecompressSyncFn).toBe('function');
   });
 
   it('★ 原生压 → 第三方 Streaming 解（两个方向各走一遍真实现）', async () => {
@@ -321,10 +328,10 @@ describe('互操作：同一份字节 A 后端压、B 后端解', () => {
     const home = mkdtempSync(join(tmpdir(), 'zstd-frames-'));
     tmpDirs.push(home);
     const cwd = 'D:\\ai-agent\\cyberslots';
-    const messages = [
+    const messages: UnifiedMessage[] = [
       { kind: 'user', id: 'u1', turnId: 1, text: '记住暗号 芒果-42', createdAt: 1 },
       { kind: 'text', id: 'a1', turnId: 1, text: '收到', streaming: false, createdAt: 2 },
-    ] as unknown as UnifiedMessage[];
+    ];
     // 注入 dshHome **必须同时**把进程 env `DSH_HOME` 指到同一处：codec 的
     // `assertDshHomeConsistent` 以 env 为「引擎那一边会读哪」的真值，不一致会拒绝
     // 走原生档（实体与会话分家 = 砖化，见 dshCodec 的闸门注释）。

@@ -13,8 +13,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
-import { SessionManager } from './SessionManager';
+import type { SessionMeta, SessionWorktree } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -29,79 +36,42 @@ afterEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  return createTestSessionManager(state.dir, { workspaces: [] }).sm;
 }
 
 function injectSession(sm: SessionManager, id: string, patch: Partial<SessionMeta>): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: {
-      id,
-      engine: 'opencode',
-      title: id,
-      cwd: '/tmp/old',
-      chatMode: 'work',
-      modelId: 'm',
-      permissionMode: 'default',
-      planMode: false,
-      status: 'idle',
-      createdAt: 1,
-      updatedAt: 1,
-      pinned: false,
-      ...patch,
-    } as SessionMeta,
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  const meta = makeTestSessionMeta(id, 'opencode', { cwd: '/tmp/old', chatMode: 'work', modelId: 'm', ...patch });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
-
-interface Internals {
-  onEngineEvent: (id: string, e: EngineEvent) => void;
-  changes: { rebindRoot: (id: string, root: string, running: boolean) => Promise<void> };
-  getMessages: (id: string) => UnifiedMessage[];
-  sessions: Map<string, { meta: SessionMeta }>;
-  pinEngineSessionCwd: (s: { meta: SessionMeta }) => void;
-}
-
-const internals = (sm: SessionManager): Internals => sm as unknown as Internals;
 
 describe('SessionManager opencode 会话目录漂移', () => {
   it('★ session.meta.cwd 变化 → meta/engineSessionCwd 同步、变更台账 rebind、系统公告', () => {
     const sm = makeSM();
     injectSession(sm, 's1', { cwd: '/tmp/old', engineSessionCwd: '/tmp/old' });
-    const i = internals(sm);
-    const rebind = vi.spyOn(i.changes, 'rebindRoot').mockResolvedValue(undefined);
+    const seam = sessionManagerSeam(sm);
+    const rebind = vi.spyOn(seam.changes, 'rebindRoot').mockResolvedValue(undefined);
 
-    i.onEngineEvent('s1', {
+    seam.onEngineEvent('s1', {
       type: 'session.meta',
       patch: { cwd: '/tmp/new', engineSessionCwd: '/tmp/new' },
     });
 
-    const meta = i.sessions.get('s1')!.meta;
+    const meta = seam.sessions.get('s1')!.meta;
     expect(meta.cwd).toBe('/tmp/new');
     expect(meta.engineSessionCwd).toBe('/tmp/new');
     // 回合已结束（idle）：只清账，不重建 pending。
     expect(rebind).toHaveBeenCalledWith('s1', '/tmp/new', false);
-    const notes = i.getMessages('s1').filter((m) => m.kind === 'system');
+    const notes = sm.getMessages('s1').filter((m) => m.kind === 'system');
     expect(notes.some((m) => String((m as { text?: string }).text ?? '').includes('/tmp/new'))).toBe(true);
   });
 
   it('★ 回合中移动 → rebindRoot(running=true)（移动后编辑仍可归属）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', { cwd: '/tmp/old', engineSessionCwd: '/tmp/old', status: 'running' });
-    const i = internals(sm);
-    const rebind = vi.spyOn(i.changes, 'rebindRoot').mockResolvedValue(undefined);
+    const seam = sessionManagerSeam(sm);
+    const rebind = vi.spyOn(seam.changes, 'rebindRoot').mockResolvedValue(undefined);
 
-    i.onEngineEvent('s1', {
+    seam.onEngineEvent('s1', {
       type: 'session.meta',
       patch: { cwd: '/tmp/new', engineSessionCwd: '/tmp/new' },
     });
@@ -112,24 +82,24 @@ describe('SessionManager opencode 会话目录漂移', () => {
   it('★ 同目录（尾斜杠/./ 差异）不触发 rebind 与公告', () => {
     const sm = makeSM();
     injectSession(sm, 's1', { cwd: '/tmp/repo', engineSessionCwd: '/tmp/repo' });
-    const i = internals(sm);
-    const rebind = vi.spyOn(i.changes, 'rebindRoot').mockResolvedValue(undefined);
+    const seam = sessionManagerSeam(sm);
+    const rebind = vi.spyOn(seam.changes, 'rebindRoot').mockResolvedValue(undefined);
 
-    i.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/./repo/' } });
+    seam.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/./repo/' } });
 
     expect(rebind).not.toHaveBeenCalled();
-    expect(i.getMessages('s1').filter((m) => m.kind === 'system')).toHaveLength(0);
+    expect(sm.getMessages('s1').filter((m) => m.kind === 'system')).toHaveLength(0);
   });
 
   it('★ engineSessionCwd 缺省时由 handler 补写为新 cwd（防 resume 失配误判）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', { cwd: '/tmp/old' });
-    const i = internals(sm);
-    vi.spyOn(i.changes, 'rebindRoot').mockResolvedValue(undefined);
+    const seam = sessionManagerSeam(sm);
+    vi.spyOn(seam.changes, 'rebindRoot').mockResolvedValue(undefined);
 
-    i.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/new' } });
+    seam.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/new' } });
 
-    expect(i.sessions.get('s1')!.meta.engineSessionCwd).toBe('/tmp/new');
+    expect(seam.sessions.get('s1')!.meta.engineSessionCwd).toBe('/tmp/new');
   });
 
   it('★ 新 cwd 仍在旧 worktree 内 → 保留 worktree 归属', () => {
@@ -144,12 +114,12 @@ describe('SessionManager opencode 会话目录漂移', () => {
         ],
       } as SessionWorktree,
     });
-    const i = internals(sm);
-    vi.spyOn(i.changes, 'rebindRoot').mockResolvedValue(undefined);
+    const seam = sessionManagerSeam(sm);
+    vi.spyOn(seam.changes, 'rebindRoot').mockResolvedValue(undefined);
 
-    i.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/wt/sub' } });
+    seam.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/wt/sub' } });
 
-    expect(i.sessions.get('s1')!.meta.worktree).toBeDefined();
+    expect(seam.sessions.get('s1')!.meta.worktree).toBeDefined();
   });
 
   it('★ 新 cwd 不在旧 worktree 内 → 摘掉 worktree 归属', () => {
@@ -164,21 +134,21 @@ describe('SessionManager opencode 会话目录漂移', () => {
         ],
       } as SessionWorktree,
     });
-    const i = internals(sm);
-    vi.spyOn(i.changes, 'rebindRoot').mockResolvedValue(undefined);
+    const seam = sessionManagerSeam(sm);
+    vi.spyOn(seam.changes, 'rebindRoot').mockResolvedValue(undefined);
 
-    i.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/other' } });
+    seam.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/tmp/other' } });
 
-    expect(i.sessions.get('s1')!.meta.worktree).toBeUndefined();
+    expect(seam.sessions.get('s1')!.meta.worktree).toBeUndefined();
   });
 
   it('★ pinEngineSessionCwd：cwd 绑死引擎缺省锚点时钉住旧 cwd（防用户换目录被对账倒回）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', { engine: 'opencode', cwd: '/tmp/old' });
-    const i = internals(sm);
-    const live = i.sessions.get('s1')!;
+    const seam = sessionManagerSeam(sm);
+    const live = seam.sessions.get('s1')!;
 
-    i.pinEngineSessionCwd(live);
+    seam.pinEngineSessionCwd(live);
 
     expect(live.meta.engineSessionCwd).toBe('/tmp/old');
   });

@@ -61,22 +61,26 @@ function parseLines(jsonl: string): any[] {
     .map((l) => JSON.parse(l) as unknown);
 }
 
-const userMsg = (text: string, over: Record<string, unknown> = {}): UnifiedMessage =>
-  ({ kind: 'user', id: `u-${text.slice(0, 6)}`, turnId: 1, text, createdAt: 1, ...over }) as never;
-const textMsg = (text: string): UnifiedMessage =>
-  ({ kind: 'text', id: `a-${text.slice(0, 6)}`, turnId: 1, text, streaming: false, createdAt: 1 }) as never;
-const toolMsg = (over: Record<string, unknown> = {}): UnifiedMessage =>
-  ({
-    kind: 'tool_call',
-    id: 't1',
-    turnId: 1,
-    toolCallId: 'toolu_1',
-    title: '读文件',
-    toolKind: 'read',
-    status: 'completed',
-    createdAt: 1,
-    ...over,
-  }) as never;
+const userMsg = (
+  text: string,
+  over: Partial<Extract<UnifiedMessage, { kind: 'user' }>> = {},
+): Extract<UnifiedMessage, { kind: 'user' }> =>
+  ({ kind: 'user', id: `u-${text.slice(0, 6)}`, turnId: 1, text, createdAt: 1, ...over });
+const textMsg = (text: string): Extract<UnifiedMessage, { kind: 'text' }> =>
+  ({ kind: 'text', id: `a-${text.slice(0, 6)}`, turnId: 1, text, streaming: false, createdAt: 1 });
+const toolMsg = (
+  over: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> = {},
+): Extract<UnifiedMessage, { kind: 'tool_call' }> => ({
+  kind: 'tool_call',
+  id: 't1',
+  turnId: 1,
+  toolCallId: 'toolu_1',
+  title: '读文件',
+  toolKind: 'read',
+  status: 'completed',
+  createdAt: 1,
+  ...over,
+});
 
 const msgLines = (lines: any[]): any[] => lines.filter((l) => l.type === 'message');
 
@@ -256,30 +260,30 @@ describe('encodeOmpTranscript：工具回合配对与工具名映射', () => {
   });
 
   it('工具名映射按 IR toolKind（依据：omp 内置名清单 + 真实 store 入参普查）', () => {
-    expect(ompToolCall(toolMsg({ toolKind: 'read' }) as never, CWD)).toEqual({ name: 'read', args: { path: '读文件' } });
-    expect(ompToolCall(toolMsg({ toolKind: 'execute', title: '跑命令', content: { command: 'ls' } }) as never, CWD)).toEqual({
+    expect(ompToolCall(toolMsg({ toolKind: 'read' }), CWD)).toEqual({ name: 'read', args: { path: '读文件' } });
+    expect(ompToolCall(toolMsg({ toolKind: 'execute', title: '跑命令', content: { command: 'ls' } }), CWD)).toEqual({
       name: 'bash',
       args: { command: 'ls', cwd: CWD },
     });
-    expect(ompToolCall(toolMsg({ toolKind: 'search', title: 'needle' }) as never, CWD)).toEqual({
+    expect(ompToolCall(toolMsg({ toolKind: 'search', title: 'needle' }), CWD)).toEqual({
       name: 'grep',
       args: { pattern: 'needle' },
     });
     // edit 的入参是自由文本补丁位（input），有 patch 用 patch
-    expect(ompToolCall(toolMsg({ toolKind: 'edit', content: { patch: '--- a\n+++ b' } }) as never, CWD)).toEqual({
+    expect(ompToolCall(toolMsg({ toolKind: 'edit', content: { patch: '--- a\n+++ b' } }), CWD)).toEqual({
       name: 'edit',
       args: { input: '--- a\n+++ b' },
     });
     // omp **没有** fetch 这个内置工具 → 走 bash（不写清单外的工具名）
-    expect(ompToolCall(toolMsg({ toolKind: 'fetch', locations: ['https://x/y'] }) as never, CWD)).toMatchObject({
+    expect(ompToolCall(toolMsg({ toolKind: 'fetch', locations: ['https://x/y'] }), CWD)).toMatchObject({
       name: 'bash',
     });
     // think 整条跳过
-    expect(ompToolCall(toolMsg({ toolKind: 'think' }) as never, CWD)).toBeUndefined();
+    expect(ompToolCall(toolMsg({ toolKind: 'think' }), CWD)).toBeUndefined();
     // 映射出的名字必须在实测清单里
     for (const k of ['read', 'edit', 'search', 'execute', 'fetch'] as const) {
-      const t = ompToolCall(toolMsg({ toolKind: k }) as never, CWD);
-      if (t) expect(OMP_TOOL_NAMES).toContain(t.name as never);
+      const t = ompToolCall(toolMsg({ toolKind: k }), CWD);
+      if (t) expect<readonly string[]>(OMP_TOOL_NAMES).toContain(t.name);
     }
   });
 
@@ -347,9 +351,9 @@ describe('encodeOmpTranscript：图片（blob 实体 + 三键块）', () => {
     // 超出的那张**不静默蒸发**：路径文本随行（信息不丢）
     expect(content[0].text).toContain(paths[5]!);
     // 调用方给的 maxImages 只能**更小**（provider 硬预算不许被放大）
-    const capped = encodeOmpTranscript([userMsg('看', { attachments: paths })], ctx({ maxImages: 8 } as never));
+    const capped = encodeOmpTranscript([userMsg('看', { attachments: paths })], ctx({ maxImages: 8 }));
     expect(capped.stats.images).toBe(5);
-    const smaller = encodeOmpTranscript([userMsg('看', { attachments: paths })], ctx({ maxImages: 2 } as never));
+    const smaller = encodeOmpTranscript([userMsg('看', { attachments: paths })], ctx({ maxImages: 2 }));
     expect(smaller.stats.images).toBe(2);
     expect(smaller.stats.imagesSkipped).toBe(4);
   });
@@ -394,19 +398,19 @@ describe('encodeOmpTranscript：图片（blob 实体 + 三键块）', () => {
 describe('encodeOmpTranscript：能力边界（chrome 跳过与计数）', () => {
 
   it('thinking / turn_end / system 跳过并计数；计划只留最后一版；权限/提问/错误进注记行', () => {
-    const plan1 = { kind: 'plan', id: 'p1', turnId: 1, entries: [{ status: 'pending', content: '旧计划' }], createdAt: 1 };
-    const plan2 = { kind: 'plan', id: 'p2', turnId: 1, entries: [{ status: 'completed', content: '新计划' }], createdAt: 2 };
+    const plan1: UnifiedMessage = { kind: 'plan', id: 'p1', turnId: 1, entries: [{ status: 'pending', content: '旧计划' }], createdAt: 1 };
+    const plan2: UnifiedMessage = { kind: 'plan', id: 'p2', turnId: 1, entries: [{ status: 'completed', content: '新计划' }], createdAt: 2 };
     const { artifact, stats } = encodeOmpTranscript(
       [
         { kind: 'thinking', id: 'th1', turnId: 1, text: '内部推理', streaming: false, createdAt: 1 },
-        plan1 as never,
-        plan2 as never,
-        { kind: 'permission', id: 'pm1', turnId: 1, title: '写文件', options: [{ optionId: 'a', name: '允许' }], answeredOptionId: 'a', createdAt: 1 },
-        { kind: 'ask_user', id: 'q1', turnId: 1, question: '选哪个？', options: [], answeredNote: '选 A', createdAt: 1 },
+        plan1,
+        plan2,
+        { kind: 'permission', id: 'pm1', turnId: 1, requestId: 'req-1', title: '写文件', options: [{ optionId: 'a', name: '允许', kind: 'allow_once' }], answeredOptionId: 'a', createdAt: 1 },
+        { kind: 'ask_user', id: 'q1', turnId: 1, requestId: 'req-q1', question: '选哪个？', options: [], answeredNote: '选 A', createdAt: 1 },
         { kind: 'error', id: 'e1', turnId: 1, message: '炸了', createdAt: 1 },
-        { kind: 'turn_end', id: 'te1', turnId: 1, createdAt: 1 },
+        { kind: 'turn_end', id: 'te1', turnId: 1, stopReason: 'end_turn', createdAt: 1 },
         { kind: 'system', id: 's1', turnId: 1, text: '公告', createdAt: 1 },
-      ] as never,
+      ],
       ctx(),
     );
     expect(stats.skipped).toEqual({ thinking: 1, turnEnd: 1, system: 1 });
@@ -472,7 +476,7 @@ describe('ompNativeCodec：接口契约', () => {
   });
 
   it('newSessionId 产出的 id 前 48bit = ctx.now（文件名时间戳同源）', () => {
-    const id = ompNativeCodec.newSessionId!(ctx() as never);
+    const id = ompNativeCodec.newSessionId!(ctx());
     expect(uuidv7Timestamp(id)).toBe(NOW);
   });
 

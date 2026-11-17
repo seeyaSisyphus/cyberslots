@@ -21,7 +21,7 @@ import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
   return { type: 'event', event: { type, seq, time: seq, data } };
 }
@@ -40,23 +40,19 @@ interface Harness {
 function makeAdapter(): Harness {
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    {
-      conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-      onCatalogSignal: () => () => {},
-      subscribeSubagent: () => () => undefined,
-    } as never,
+    new FakeDshHost(),
     (_e: EngineEvent) => undefined,
   );
   adapters.push(adapter);
-  const wd = (adapter as unknown as { turnWatchdog: { inFlightCount(): number } }).turnWatchdog;
+  const seam = dshAdapterSeam(adapter);
   return {
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
-      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+      if (evt) seam.onEvent(evt);
     },
-    inFlight: () => wd.inFlightCount(),
+    inFlight: () => seam.turnWatchdog.inFlightCount(),
     setCancelled: () => {
-      (adapter as unknown as { cancelRequested: boolean }).cancelRequested = true;
+      seam.setCancelRequested(true);
     },
   };
 }

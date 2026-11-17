@@ -25,7 +25,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import type { DshServerHost } from './DshServerHost';
+import { FakeDshHost } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { compatAudit } from '../compatAudit';
 
 /** pluginManager/listBundles 的下一份应答（队列式：start 与每次信号各取一份）。 */
@@ -121,26 +121,16 @@ interface Harness {
 }
 
 function makeAdapter(): Harness {
-  const pluginsChanged = new Set<(reason: string) => void>();
   const events: EngineEvent[] = [];
-  const serverGen = { value: 1 };
-  const host = {
-    ensure: async () => undefined,
-    get gen() {
-      return serverGen.value;
+  const host = new FakeDshHost();
+  const serverGen = {
+    get value() {
+      return host.gen;
     },
-    stop: () => undefined,
-    conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-    onExit: () => () => undefined,
-    onCatalogSignal: () => () => undefined,
-    onCommandsChanged: () => () => undefined,
-    onPluginsChanged: (fn: (reason: string) => void) => {
-      pluginsChanged.add(fn);
-      return () => pluginsChanged.delete(fn);
+    set value(v: number) {
+      host.setGen(v);
     },
-    subscribeSession: () => () => undefined,
-    subscribeSubagent: () => () => undefined,
-  } as unknown as DshServerHost;
+  };
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
     host,
@@ -150,9 +140,9 @@ function makeAdapter(): Harness {
     adapter,
     events,
     emitPluginsChanged: () => {
-      for (const fn of [...pluginsChanged]) fn('bundle');
+      host.emitPluginsChanged('bundle');
     },
-    pluginsSubscribed: () => pluginsChanged.size > 0,
+    pluginsSubscribed: () => host.hasPluginListener(),
     serverGen,
   };
 }

@@ -13,8 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { DshAdapter } from './DshAdapter';
-import type { DshServerHost } from './DshServerHost';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 interface WireCall {
   method: string;
   sessionId?: string;
@@ -91,21 +90,15 @@ function makeAdapter(opts: { sessionId?: string; resumeSessionId?: string } = {}
   serverGen: { value: number };
 } {
   const events: EngineEvent[] = [];
-  const serverGen = { value: 1 };
-  const host = {
-    ensure: async () => undefined,
-    get gen() {
-      return serverGen.value;
+  const host = new FakeDshHost();
+  const serverGen = {
+    get value() {
+      return host.gen;
     },
-    stop: () => undefined,
-    conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
-    onExit: () => () => undefined,
-    onCatalogSignal: () => () => undefined,
-    onCommandsChanged: () => () => undefined,
-    onPluginsChanged: () => () => undefined,
-    subscribeSession: () => () => undefined,
-    subscribeSubagent: () => () => undefined,
-  } as unknown as DshServerHost;
+    set value(v: number) {
+      host.setGen(v);
+    },
+  };
   const adapter = new DshAdapter(
     {
       sessionId: opts.sessionId ?? 'app-ses1',
@@ -140,7 +133,7 @@ describe('DshAdapter · 恢复已有 DSH 会话', () => {
     expect(creates()).toHaveLength(0);
 
     serverGen.value = 2;
-    await (adapter as unknown as { ensureLive: () => Promise<void> }).ensureLive();
+    await dshAdapterSeam(adapter).ensureLive();
     expect(creates()).toHaveLength(0);
   });
 
@@ -154,7 +147,7 @@ describe('DshAdapter · 恢复已有 DSH 会话', () => {
     // 模拟宿主数据目录被替换/清理后 server 重启：同一 id 已不存在。
     existingIds.delete('engine-old');
     serverGen.value = 2;
-    await (adapter as unknown as { ensureLive: () => Promise<void> }).ensureLive();
+    await dshAdapterSeam(adapter).ensureLive();
 
     expect(creates()).toHaveLength(1);
     const replacement = creates()[0]!.sessionId!;
@@ -191,10 +184,7 @@ describe('DshAdapter · 恢复已有 DSH 会话', () => {
     const { adapter, events } = makeAdapter({ resumeSessionId: 'engine-old' });
     await adapter.start();
 
-    const internals = adapter as unknown as {
-      modelId: string;
-      routed?: { provider: string; model: string };
-    };
+    const internals = dshAdapterSeam(adapter);
     const before = internals.modelId;
     const target = 'deepseek-official/deepseek-pro';
 

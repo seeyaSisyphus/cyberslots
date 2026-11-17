@@ -36,28 +36,27 @@ vi.mock('./ompShared/resolveOmp', () => ({
 }));
 
 import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  installMethodSpy,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
 
 async function quiesce(sm: SessionManager): Promise<void> {
-  const priv = sm as unknown as {
-    persistMetasTimer: ReturnType<typeof setTimeout> | null;
-    persistUsageCacheTimer: ReturnType<typeof setTimeout> | null;
-    warmupUsageRowCacheTimer: ReturnType<typeof setTimeout> | null;
-    metaWriteChain: Promise<void>;
-    persistUsageCacheChain: Promise<void>;
-  };
-  for (const key of ['persistMetasTimer', 'persistUsageCacheTimer', 'warmupUsageRowCacheTimer'] as const) {
-    if (priv[key]) {
-      clearTimeout(priv[key]!);
-      priv[key] = null;
-    }
-  }
-  await priv.metaWriteChain.catch(() => undefined);
-  await priv.persistUsageCacheChain.catch(() => undefined);
+  const seam = sessionManagerSeam(sm);
+  seam.clearPersistTimers();
+  await seam.metaWriteChain.catch(() => undefined);
+  await seam.persistUsageCacheChain.catch(() => undefined);
 }
 
 beforeEach(() => {
@@ -75,92 +74,48 @@ afterEach(async () => {
 });
 
 function makeSM(engineDefaults: Record<string, { modelId?: string }> = {}): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
-    engineDefaults,
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir, { engineDefaults, mcpManager: false });
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
+  return makeTestSessionMeta(id, engine, {
     // scratch 纯聊天目录：跳过信任门与工作区存在性预检（本文件不测那两条）。
     cwd: join(state.dir, 'scratch', id),
-    chatMode: 'chat',
     modelId: 'base-model',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
+  });
 }
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterEpoch: number;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-function injectSession(sm: SessionManager, meta: SessionMeta): Live {
-  const live: Live = { meta, adapter: undefined, adapterEpoch: 0, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
+function injectSession(sm: SessionManager, meta: SessionMeta): LiveSession {
+  const live = createTestLiveSession(meta);
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
 /** 最小适配器：启动链只要求 start/dispose（能力投影按成员存在性判，缺省即可）。 */
-function fakeAdapter(engineSessionId: string): unknown {
-  return {
+function fakeAdapter(engineSessionId: string): FacetedEngineAdapter {
+  return makeFakeEngineAdapter({
     start: async () => ({ engineSessionId }),
-    dispose: async () => undefined,
     setContextWindow: () => undefined,
-  };
+  });
 }
 
 const NOT_FOUND = (slug: string): Error =>
   new Error(`ACP connection closed\nModel "${slug}" not found. Run "omp models" to see available models.`);
 
-const start = (sm: SessionManager, live: Live): Promise<void> =>
-  (sm as unknown as { startRuntime(s: Live): Promise<void> }).startRuntime(live);
+const start = (sm: SessionManager, live: LiveSession): Promise<void> => sessionManagerSeam(sm).startRuntime(live);
 
 const setBuildAdapter = (
   sm: SessionManager,
-  impl: (epoch?: number) => Promise<unknown>,
+  impl: (epoch?: number) => Promise<FacetedEngineAdapter>,
 ): { calls: number } => {
   const counter = { calls: 0 };
-  (sm as unknown as { buildAdapter: () => Promise<unknown> }).buildAdapter = async (
-    _meta?: unknown,
-    _resume?: unknown,
-    _facts?: unknown,
-    epoch?: number,
-  ) => {
+  sessionManagerSeam(sm).setBuildAdapter(async (_meta, _resume, _facts, epoch) => {
     counter.calls += 1;
     return impl(epoch);
-  };
+  });
   return counter;
 };
 
@@ -168,12 +123,10 @@ const setBuildAdapter = (
  *  `onEngineEvent` 的 emitLocal），故用 forward 探针而不是 `subscribe`。 */
 const eventsOf = (sm: SessionManager): EngineEvent[] => {
   const out: EngineEvent[] = [];
-  const priv = sm as unknown as { forward: (id: string, e: EngineEvent) => void };
-  const orig = priv.forward.bind(sm);
-  priv.forward = (id: string, e: EngineEvent) => {
+  installMethodSpy(sm, 'forward', (orig: (id: string, e: EngineEvent) => void) => (id, e) => {
     out.push(e);
     orig(id, e);
-  };
+  });
   return out;
 };
 
@@ -213,20 +166,17 @@ describe('启动链的模型失效自愈', () => {
     const built = setBuildAdapter(sm, async (epoch) => {
       if (built.calls === 1) {
         firstEpoch = epoch;
-        return {
+        return makeFakeEngineAdapter({
           start: async () => {
             // 真实 omp：进程/握手层在 start() 里同步发 closed/engine-exited。
-            (sm as unknown as {
-              onEngineEvent: (id: string, event: EngineEvent, epoch?: number) => void;
-            }).onEngineEvent(
+            sessionManagerSeam(sm).onEngineEvent(
               's1',
               { type: 'session.status', status: 'closed', detail: 'engine-exited' },
               epoch,
             );
             throw NOT_FOUND('wb/old');
           },
-          dispose: async () => undefined,
-        };
+        });
       }
       retryEpoch = epoch;
       return fakeAdapter('engine-1');
@@ -249,19 +199,18 @@ describe('启动链的模型失效自愈', () => {
     const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
     const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
     const events = eventsOf(sm);
-    const built = setBuildAdapter(sm, async (epoch) => ({
-      start: async () => {
-        (sm as unknown as {
-          onEngineEvent: (id: string, event: EngineEvent, epoch?: number) => void;
-        }).onEngineEvent(
-          's1',
-          { type: 'session.status', status: 'closed', detail: 'engine-exited' },
-          epoch,
-        );
-        throw NOT_FOUND('wb/whatever');
-      },
-      dispose: async () => undefined,
-    }));
+    const built = setBuildAdapter(sm, async (epoch) =>
+      makeFakeEngineAdapter({
+        start: async () => {
+          sessionManagerSeam(sm).onEngineEvent(
+            's1',
+            { type: 'session.status', status: 'closed', detail: 'engine-exited' },
+            epoch,
+          );
+          throw NOT_FOUND('wb/whatever');
+        },
+      }),
+    );
 
     await expect(start(sm, live)).rejects.toThrow('not found');
 
@@ -341,7 +290,7 @@ describe('启动链的模型失效自愈', () => {
 
 /** 往 messageStore 写历史（不落盘）：误判降级时「本地有历史」是补种的前置条件。 */
 function seedMessages(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
-  const store = (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore;
+  const store = sessionManagerSeam(sm).messageStore;
   for (const m of messages) store.append(id, m);
 }
 const userMsg = (n: number): UnifiedMessage => ({ kind: 'user', id: `u${n}`, turnId: n, text: `提问 ${n}`, createdAt: n });

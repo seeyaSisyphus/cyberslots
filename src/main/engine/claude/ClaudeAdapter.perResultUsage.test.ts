@@ -13,44 +13,44 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, UsageInfo } from '@shared/types';
 import { ClaudeAdapter, type ClaudeAdapterOptions } from './ClaudeAdapter';
 import { compatAudit } from '../compatAudit';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 
-type AdapterInternals = {
+interface Harness {
+  session: FakeClaudeSession;
+  adapter: ClaudeAdapter;
+  events: EngineEvent[];
   handleLine(line: string): void;
-  promptActive: boolean;
-  turnDone: (() => void) | undefined;
-  turnId: number;
-  asyncTaskIds: Set<string>;
-  turnUsage: { peekInFlight(): unknown };
-  internalCommandDone: ((text?: string) => void) | undefined;
+  startTurn(text?: string): Promise<void>;
   takeBackgroundUsage(): UsageInfo | undefined;
   snapshotInFlightUsage(): { inputTokens: number } | null;
-};
+}
 
-const adapters: ClaudeAdapter[] = [];
+const sessions: FakeClaudeSession[] = [];
 
-function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): {
-  adapter: ClaudeAdapter;
-  as: AdapterInternals;
-  events: EngineEvent[];
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
-  adapters.push(adapter);
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): Harness {
+  const session = createFakeClaudeSession(opts);
+  sessions.push(session);
+  return {
+    session,
+    adapter: session.adapter,
+    events: session.events,
+    handleLine: (raw) => session.adapter.ingestStreamLine(raw),
+    startTurn: async (text = 'go') => {
+      void session.adapter.prompt(text);
+      await Promise.resolve();
+      await Promise.resolve();
+    },
+    takeBackgroundUsage: () => session.adapter.takeBackgroundUsage(),
+    snapshotInFlightUsage: () => session.adapter.snapshotInFlightUsage(),
+  };
 }
 
 const line = (ev: Json): string => JSON.stringify(ev);
-
-function armTurn(as: AdapterInternals): void {
-  as.promptActive = true;
-  as.turnId += 1;
-  as.turnDone = () => {
-    as.turnDone = undefined;
-    as.promptActive = false;
-  };
-}
 
 const turnEnded = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
@@ -75,18 +75,17 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  for (const adapter of adapters.splice(0)) {
-    const as = adapter as unknown as { child?: unknown };
-    as.child = undefined; // 测试无真实子进程，避免 dispose 的杀树
-    await adapter.dispose().catch(() => undefined);
+  for (const s of sessions.splice(0)) {
+    await s.dispose().catch(() => undefined);
   }
   vi.restoreAllMocks();
 });
 
 describe('ClaudeAdapter 逐 result 增量用量', () => {
-  it('★ 累计 modelUsage 停更/被剥时，增量仍是唯一真源（子代理条目不得丢失）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('★ 累计 modelUsage 停更/被剥时，增量仍是唯一真源（子代理条目不得丢失）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn('turn 1');
     as.handleLine(line(resultFrame({
       // 第 1 轮：累计与增量相同（基线建立）
       modelUsage: {
@@ -100,7 +99,7 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect(endedUsage(events, 0).inputTokens).toBe(100);
     expect(endedUsage(events, 0).outputTokens).toBe(10);
 
-    armTurn(as);
+    await as.startTurn('turn 2');
     as.handleLine(line(resultFrame({
       // 第 2 轮：累计**停更**（仍是 100/10），增量带主线程 + 子代理两条
       modelUsage: {
@@ -121,9 +120,10 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect((u.byModel ?? []).reduce((a, s) => a + s.inputTokens, 0)).toBe(u.inputTokens);
   });
 
-  it('★ resume 首帧：增量只含本进程新调用，历史累计不得记成本回合', () => {
-    const { as, events } = makeAdapter({ resumeSessionId: 'sess-resume-1' });
-    armTurn(as);
+  it('★ resume 首帧：增量只含本进程新调用，历史累计不得记成本回合', async () => {
+    const as = makeAdapter({ resumeSessionId: 'sess-resume-1' });
+    const { events } = as;
+    await as.startTurn();
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 1_000_000, outputTokens: 50_000, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
@@ -143,16 +143,17 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect(u.byModel?.map((s) => s.model).sort()).toEqual(['main', 'sub']);
   });
 
-  it('字段缺席：累计差分路径保持不变（旧版 CLI 回归）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('字段缺席：累计差分路径保持不变（旧版 CLI 回归）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn('turn 1');
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
       },
       usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 10 },
     })));
-    armTurn(as);
+    await as.startTurn('turn 2');
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 160, outputTokens: 14, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
@@ -164,16 +165,17 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect(u.outputTokens).toBe(4);
   });
 
-  it('`{}` + result.usage：回退主线程用量并留审计，绝不回落累计差分', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('`{}` + result.usage：回退主线程用量并留审计，绝不回落累计差分', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn('turn 1');
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
       },
       usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 10 },
     })));
-    armTurn(as);
+    await as.startTurn('turn 2');
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 1160, outputTokens: 114, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
@@ -189,17 +191,19 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect(details).toContain('usage:delta-empty-with-result-usage');
   });
 
-  it('挂起（后台子代理）多 result：增量逐笔累加，且在途帧不残留双计', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
-    as.asyncTaskIds = new Set(['bg-1']);
+  it('挂起（后台子代理）多 result：增量逐笔累加，且在途帧不残留双计', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bg-1', name: 'Agent', input: { description: '后台探索', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'tk-bg-1', tool_use_id: 'bg-1' }));
     // 逐调用帧先进在途槽；下一帧 result.usage 为零、但增量非空 —— 必须视为
-    // 「本帧已汇报」清槽，否则挂起态快照会把它与增量各记一遍。
+    // 「本帧已汇报」清槽，否则挂起态快照会把它（5）与增量（10）各记一遍。
     as.handleLine(line({
       type: 'assistant',
       message: { id: 'm-inflight', model: 'main', usage: { input_tokens: 5, output_tokens: 1 }, content: [{ type: 'text', text: '…' }] },
     }));
-    expect(as.turnUsage.peekInFlight()).toBeDefined();
+    expect(as.snapshotInFlightUsage()?.inputTokens).toBe(5);
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 10, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
@@ -210,9 +214,10 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
       usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 },
     })));
     expect(turnEnded(events)).toHaveLength(0); // 后台子代理未消停 → 挂起
-    expect(as.turnUsage.peekInFlight()).toBeUndefined(); // 增量非空 = 已汇报
+    // held 为 10，在途 5 已被清槽（若未清会读到 15）。
+    expect(as.snapshotInFlightUsage()?.inputTokens).toBe(10);
 
-    as.asyncTaskIds.clear();
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 'tk-bg-1', tool_use_id: 'bg-1', status: 'completed', summary: 'ok' }));
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 30, outputTokens: 3, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
@@ -228,9 +233,10 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect(u.outputTokens).toBe(3);
   });
 
-  it('resume 首帧不带增量：仍按「基线未立」结算，不把历史累计记成本回合', () => {
-    const { as, events } = makeAdapter({ resumeSessionId: 'sess-resume-2' });
-    armTurn(as);
+  it('resume 首帧不带增量：仍按「基线未立」结算，不把历史累计记成本回合', async () => {
+    const as = makeAdapter({ resumeSessionId: 'sess-resume-2' });
+    const { events } = as;
+    await as.startTurn();
     as.handleLine(line(resultFrame({
       modelUsage: {
         main: { inputTokens: 1_000_000, outputTokens: 50_000, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
@@ -242,10 +248,12 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect(u.outputTokens).toBe(8);
   });
 
-  it('挂起 + 增量 `{}` + 逐调用帧：帧兜底后同点清槽，快照不双计', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
-    as.asyncTaskIds = new Set(['bg-empty-delta']);
+  it('挂起 + 增量 `{}` + 逐调用帧：帧兜底后同点清槽，快照不双计', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bg-empty-delta', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'tk-empty', tool_use_id: 'bg-empty-delta' }));
     as.handleLine(line({
       type: 'assistant',
       message: { id: 'm-empty-delta', model: 'main', usage: { input_tokens: 10, output_tokens: 1 }, content: [{ type: 'text', text: '…' }] },
@@ -258,14 +266,16 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
       usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 },
     })));
     expect(turnEnded(events)).toHaveLength(0);
-    expect(as.turnUsage.peekInFlight()).toBeUndefined();
-    // held 已有帧流那份；在途若未清，这里会读到 20/2。
+    // held 已有帧流那份；在途若未清，这里会读到 20。
     expect(as.snapshotInFlightUsage()?.inputTokens).toBe(10);
   });
 
-  it('内部命令/迟到回执的增量转入后台携带池（吞帧不丢账）', () => {
-    const { as, events } = makeAdapter();
-    as.internalCommandDone = () => undefined;
+  it('内部命令/迟到回执的增量转入后台携带池（吞帧不丢账）', async () => {
+    const as = makeAdapter({ effort: 'high' });
+    await as.session.start();
+    const { events } = as;
+    void as.adapter.prompt('hi', undefined, 'max');
+    await Promise.resolve();
     as.handleLine(line(resultFrame({
       num_turns: 0,
       result: 'Set effort level to max',
@@ -283,9 +293,10 @@ describe('ClaudeAdapter 逐 result 增量用量', () => {
     expect(bg?.outputTokens).toBe(1);
   });
 
-  it('累计 modelUsage 被代理剥掉时，增量仍提供 contextWindow（ContextRing 不塌）', () => {
-    const { as, events } = makeAdapter();
-    armTurn(as);
+  it('累计 modelUsage 被代理剥掉时，增量仍提供 contextWindow（ContextRing 不塌）', async () => {
+    const as = makeAdapter();
+    const { events } = as;
+    await as.startTurn();
     as.handleLine(line(resultFrame({
       modelUsage: {},
       model_usage_since_last_result: {

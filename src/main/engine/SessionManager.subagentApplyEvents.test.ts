@@ -15,6 +15,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, EngineId, SessionMeta, SubagentApplyStatus } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+  type FakeKapHost,
+  type FakeSettingsStore,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -29,80 +39,32 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-interface FakeAdapter {
-  dispose: () => Promise<void>;
-}
-interface Live {
-  meta: SessionMeta;
-  adapter: FakeAdapter | undefined;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-  starting?: Promise<void>;
-}
-interface HostStub {
-  setSubagentConfigProvider?: () => void;
-  setSecondaryModelProvider?: () => void;
-  stop: () => void;
-  adoptedExternal?: boolean;
-}
-
 function makeSM(opts?: { kimiExternal?: boolean }): {
   sm: SessionManager;
-  opencodeHost: HostStub & { stop: ReturnType<typeof vi.fn> };
-  kapHost: HostStub & { stop: ReturnType<typeof vi.fn> };
-  settings: { kimiSubagentModel?: { model: string; force: boolean } };
+  kapHost: FakeKapHost;
+  settings: FakeSettingsStore;
   /** 触发 host 的「归属变化」观察者（外部实例接管 / 自有进程接管）。 */
   fireOwnership: () => void;
 } {
-  const settings = {
-    cnyRate: 7.2,
-    workspaces: [] as unknown[],
-    engineDefaults: {},
-    subagentRoles: {},
-    kimiSubagentModel: undefined as { model: string; force: boolean } | undefined,
-  };
-  const ownershipListeners: Array<() => void> = [];
-  const opencodeHost = { setSubagentConfigProvider: vi.fn(), stop: vi.fn() };
-  const kapHost = {
-    setSecondaryModelProvider: vi.fn(),
-    stop: vi.fn(),
-    adoptedExternal: opts?.kimiExternal === true,
-    onServerOwnershipChange: (fn: () => void) => {
-      ownershipListeners.push(fn);
-      return () => undefined;
-    },
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    opencodeHost as never,
-    {} as never,
-    kapHost as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm, kapHost, settings } = createTestSessionManager(state.dir);
+  if (opts?.kimiExternal === true) kapHost.fakeAdoptedExternal = true;
   sm.attachHostConfigProviders();
-  return { sm, opencodeHost, kapHost, settings, fireOwnership: () => { for (const fn of ownershipListeners) fn(); } };
+  vi.spyOn(kapHost, 'stop');
+  const fireOwnership = (): void => {
+    const notify = Reflect.get(kapHost, 'notifyOwnershipChange') as (() => void) | undefined;
+    notify?.call(kapHost);
+  };
+  return { sm, kapHost, settings, fireOwnership };
 }
 
-
 function metaOf(id: string, engine: EngineId, status: SessionMeta['status'], over?: Partial<SessionMeta>): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
+  return makeTestSessionMeta(id, engine, {
     chatMode: 'work',
-    modelId: '',
-    permissionMode: 'default',
-    planMode: false,
     status,
     createdAt: 0,
     updatedAt: 0,
-    pinned: false,
     ...over,
-  };
+  });
 }
 
 function injectAlive(
@@ -110,27 +72,26 @@ function injectAlive(
   meta: SessionMeta,
   disposed: string[],
   disposeImpl?: () => Promise<void>,
-): Live {
-  const live: Live = {
-    meta,
-    adapter: { dispose: disposeImpl ?? (async () => { disposed.push(meta.id); }) },
+): LiveSession {
+  const live = createTestLiveSession(meta, {
+    adapter: makeFakeEngineAdapter({
+      dispose: disposeImpl ?? (async () => { disposed.push(meta.id); }),
+    }),
     adapterLastUsedAt: 0,
-    bgAlive: 0,
-    bgPending: 0,
-  };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
+  });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
 function injectPending(sm: SessionManager, engine: EngineId, ids: string[]): void {
-  const map = (sm as unknown as { subagentApplyPending: Map<EngineId, Set<string>> }).subagentApplyPending;
-  map.set(engine, new Set(ids));
+  sessionManagerSeam(sm).subagentApplyPending.set(engine, new Set(ids));
 }
+
 const pendingOf = (sm: SessionManager, engine: EngineId): Set<string> | undefined =>
-  (sm as unknown as { subagentApplyPending: Map<EngineId, Set<string>> }).subagentApplyPending.get(engine);
+  sessionManagerSeam(sm).subagentApplyPending.get(engine);
 
 const emit = (sm: SessionManager, id: string, event: EngineEvent): void =>
-  (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent(id, event);
+  sessionManagerSeam(sm).onEngineEvent(id, event);
 
 const flush = async (): Promise<void> => {
   await Promise.resolve();
@@ -170,14 +131,11 @@ describe('子代理配置生效的事件接线', () => {
 
   it('已 closed 的会话不挡共享 server 换代', () => {
     const { sm, kapHost } = makeSM();
-    const live: Live = {
-      meta: metaOf('k', 'kimi', 'closed'),
-      adapter: { dispose: async () => undefined },
+    const live = createTestLiveSession(metaOf('k', 'kimi', 'closed'), {
+      adapter: makeFakeEngineAdapter(),
       adapterLastUsedAt: 0,
-      bgAlive: 0,
-      bgPending: 0,
-    };
-    (sm as unknown as { sessions: Map<string, Live> }).sessions.set('k', live);
+    });
+    sessionManagerSeam(sm).sessions.set('k', live);
 
     sm.requestSubagentApply('kimi');
 
@@ -207,7 +165,7 @@ describe('子代理配置生效的事件接线', () => {
     const disposed: string[] = [];
     injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed);
 
-    (sm as unknown as { markSubagentApplyPending: (e: EngineId) => void }).markSubagentApplyPending('omp');
+    sessionManagerSeam(sm).markSubagentApplyPending('omp');
     await flush();
 
     expect(disposed).toEqual(['a']);
@@ -220,12 +178,11 @@ describe('子代理配置生效的事件接线', () => {
     injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed);
     injectAlive(sm, metaOf('b', 'omp', 'idle'), disposed);
 
-    (sm as unknown as { markSubagentApplyPending: (e: EngineId, s?: string) => void })
-      .markSubagentApplyPending('omp', 'a');
+    sessionManagerSeam(sm).markSubagentApplyPending('omp', 'a');
     await flush();
 
     expect(disposed).toEqual(['a']);
-    const sessions = (sm as unknown as { sessions: Map<string, Live> }).sessions;
+    const sessions = sessionManagerSeam(sm).sessions;
     expect(sessions.get('b')?.adapter).toBeDefined();
   });
 
@@ -236,7 +193,7 @@ describe('子代理配置生效的事件接线', () => {
     injectAlive(sm, metaOf('side', 'omp', 'idle', { sidechat: true }), disposed);
     injectAlive(sm, metaOf('normal', 'omp', 'idle'), disposed);
 
-    (sm as unknown as { markSubagentApplyPending: (e: EngineId) => void }).markSubagentApplyPending('omp');
+    sessionManagerSeam(sm).markSubagentApplyPending('omp');
     await flush();
 
     expect(disposed).toEqual(['normal']); // 只有普通会话被挂起
@@ -245,15 +202,11 @@ describe('子代理配置生效的事件接线', () => {
 
   it('共享 server：启动窗口（starting、尚无 adapter）挡着换代，且 pending 如实报数', () => {
     const { sm, kapHost } = makeSM();
-    const live: Live = {
-      meta: metaOf('k', 'kimi', 'starting'),
-      adapter: undefined,
+    const live = createTestLiveSession(metaOf('k', 'kimi', 'starting'), {
       adapterLastUsedAt: 0,
-      bgAlive: 0,
-      bgPending: 0,
       starting: Promise.resolve(),
-    };
-    (sm as unknown as { sessions: Map<string, Live> }).sessions.set('k', live);
+    });
+    sessionManagerSeam(sm).sessions.set('k', live);
     const seen: SubagentApplyStatus[] = [];
     sm.onSubagentApplyStatus = (s) => seen.push(s);
 
@@ -268,7 +221,7 @@ describe('子代理配置生效的事件接线', () => {
     const seen: SubagentApplyStatus[] = [];
     sm.onSubagentApplyStatus = (s) => seen.push(s);
     // 必须真配了模型才算降级：inherit（没有要写的东西）不是「未应用」。
-    settings.kimiSubagentModel = { model: 'probe-model', force: false };
+    settings.get().kimiSubagentModel = { model: 'probe-model', force: false };
 
     sm.requestSubagentApply('kimi');
 
@@ -283,11 +236,11 @@ describe('子代理配置生效的事件接线', () => {
     injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed, () => new Promise<void>((r) => { release = r; }));
     injectPending(sm, 'omp', ['a']);
 
-    (sm as unknown as { flushSubagentApplyPending: (e: EngineId) => void }).flushSubagentApplyPending('omp');
+    sessionManagerSeam(sm).flushSubagentApplyPending('omp');
     await flush();
 
     let waited = false;
-    const wait = (sm as unknown as { awaitAdapterDisposal: (id: string) => Promise<void> })
+    const wait = sessionManagerSeam(sm)
       .awaitAdapterDisposal('a')
       .then(() => { waited = true; });
     await Promise.resolve();
@@ -315,7 +268,7 @@ describe('子代理配置生效的事件接线', () => {
     const { sm, kapHost, settings, fireOwnership } = makeSM();
     const seen: SubagentApplyStatus[] = [];
     sm.onSubagentApplyStatus = (s) => seen.push(s);
-    settings.kimiSubagentModel = { model: 'probe-model', force: false };
+    settings.get().kimiSubagentModel = { model: 'probe-model', force: false };
 
     // 改设置那一刻 host 还没 adopt（此刻还没有 kimi 会话）→ 判为已生效
     sm.requestSubagentApply('kimi');
@@ -323,7 +276,7 @@ describe('子代理配置生效的事件接线', () => {
 
     // 之后首个 kimi 会话启动，adopt 了用户自跑的 web 实例：配置写不进去，
     // 必须立刻改口（原先只在 flush 那一刻判一次 → 这条时序静默丢提示）。
-    kapHost.adoptedExternal = true;
+    kapHost.fakeAdoptedExternal = true;
     fireOwnership();
     // 成因也一并下发：两端据此给「停自启实例」而不是「手改 config.toml」的指引。
     expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' });
@@ -333,14 +286,14 @@ describe('子代理配置生效的事件接线', () => {
     const { sm, kapHost, settings, fireOwnership } = makeSM({ kimiExternal: true });
     const seen: SubagentApplyStatus[] = [];
     sm.onSubagentApplyStatus = (s) => seen.push(s);
-    settings.kimiSubagentModel = { model: 'probe-model', force: false };
+    settings.get().kimiSubagentModel = { model: 'probe-model', force: false };
 
     sm.requestSubagentApply('kimi');
     expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' });
 
     // 用户停掉自跑实例 → 自有 server 起来并按新配置 PATCH → 标记必须消失，
     // 否则设置页会一直挂着「写不进去」的假警告。
-    kapHost.adoptedExternal = false;
+    kapHost.fakeAdoptedExternal = false;
     fireOwnership();
     expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: false });
   });

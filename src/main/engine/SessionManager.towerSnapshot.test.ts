@@ -21,9 +21,16 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, SessionMeta } from '@shared/types';
+import type { EngineEvent } from '@shared/types';
 
-import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  hookMethod,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -75,60 +82,32 @@ function mission(id: string, status: string): unknown {
   return { id, title: id, kind: 'build', status, branch: `b-${id}`, worktree: `wt-${id}`, deps: [], tasks: [] };
 }
 
-interface SmInternals {
-  sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
-  forward: (sessionId: string, event: EngineEvent) => void;
-}
-
-function internals(sm: SessionManager): SmInternals {
-  return sm as unknown as SmInternals;
-}
-
 /** 造一个「已驻留、cwd 指向塔仓库」的会话 + 捕获 forward 帧。 */
 function setup(cwd: string): { sm: SessionManager; frames: EngineEvent[]; forwardEvent: (event: EngineEvent) => void } {
-  const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-  managers.push(sm);
-  const meta = {
-    id: 'app-session',
-    engine: 'kimi',
-    engineSessionId: ENGINE_SESSION_ID,
-    title: 'app-session',
-    cwd,
-    chatMode: 'chat',
-    modelId: 'kimi-k2',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-  } as unknown as SessionMeta;
-  internals(sm).sessions.set(meta.id, {
-    meta,
-    adapter: undefined,
-    adapterLastUsedAt: 0,
-    bgAlive: 0,
-    bgPending: 0,
+  const { sm } = createTestSessionManager(state.dir, {
+    errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
+    notifications: { taskComplete: false, question: false, error: false },
   });
+  managers.push(sm);
+  const meta = makeTestSessionMeta('app-session', 'kimi', {
+    engineSessionId: ENGINE_SESSION_ID,
+    cwd,
+    modelId: 'kimi-k2',
+  });
+  sessionManagerSeam(sm).sessions.set(meta.id, createTestLiveSession(meta, { adapterLastUsedAt: 0 }));
   const frames: EngineEvent[] = [];
-  const forward = internals(sm).forward;
-  internals(sm).forward = (_id, event) => {
+  const original = Reflect.get(sm, 'forward') as (sessionId: string, event: EngineEvent) => void;
+  hookMethod<[string, EngineEvent], void>(sm, 'forward', () => (_id, event) => {
     frames.push(event);
-  };
-  return { sm, frames, forwardEvent: (event) => forward.call(sm, 'app-session', event) };
+  });
+  return { sm, frames, forwardEvent: (event) => original.call(sm, 'app-session', event) };
 }
 
+type TowerSnapshotEvent = Extract<EngineEvent, { type: 'tower.snapshot' }>;
+
 /** 只数 `tower.snapshot` 帧（其它事件与本用例无关）。 */
-function snapFrames(frames: EngineEvent[]): Array<{ type: string; snapshot?: { readAt: number } }> {
-  return frames.filter((f) => f.type === 'tower.snapshot') as never;
+function snapFrames(frames: EngineEvent[]): TowerSnapshotEvent[] {
+  return frames.filter((f): f is TowerSnapshotEvent => f.type === 'tower.snapshot');
 }
 
 describe('SessionManager · 塔快照重读的推送去重', () => {

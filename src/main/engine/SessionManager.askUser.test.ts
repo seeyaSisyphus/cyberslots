@@ -3,8 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineId, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -19,46 +26,22 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-}
-
-function metaOf(id: string, engine: EngineId): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-  } as SessionMeta;
+  const { sm } = createTestSessionManager(state.dir);
+  return sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId = 'kimi'): { answerCalls: unknown[] } {
   const answerCalls: unknown[] = [];
-  const fakeAdapter = {
-    answerPermission: (requestId: string, optionId?: string | string[], note?: string) => {
+  const adapter = makeFakeEngineAdapter({
+    answerPermission: (requestId, optionId, note) => {
       answerCalls.push({ requestId, optionId, note });
     },
     dispose: async () => undefined,
-  };
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine),
-    adapter: fakeAdapter,
   });
+  sessionManagerSeam(sm).sessions.set(
+    id,
+    createTestLiveSession(makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat' }), { adapter }),
+  );
   return { answerCalls };
 }
 

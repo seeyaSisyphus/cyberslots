@@ -35,8 +35,15 @@ import { isContextOverflow } from '@shared/contextWindowNotice';
 import { claudeProjectSlug } from './codec/claudeCodec';
 import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
 import { worktreeService } from '../worktree/WorktreeService';
-import type { EngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
+import type { LiveSession } from './session/sessionTypes';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 /** worktree fork 的探针：本套件所有用例都在「不该 fork」的路径上（拒绝/纯测量），
@@ -55,22 +62,11 @@ const managers: SessionManager[] = [];
  *  ② 定时器在 afterEach 的 rmSync 之后触发 → rename 报 ENOENT 噪音。
  *  两者都是「用例之间经真实 FS 串味」，与被测逻辑无关。 */
 async function quiesce(sm: SessionManager): Promise<void> {
-  const priv = sm as unknown as {
-    persistMetasTimer: ReturnType<typeof setTimeout> | null;
-    persistUsageCacheTimer: ReturnType<typeof setTimeout> | null;
-    warmupUsageRowCacheTimer: ReturnType<typeof setTimeout> | null;
-    metaWriteChain: Promise<void>;
-    persistUsageCacheChain: Promise<void>;
-  };
-  for (const key of ['persistMetasTimer', 'persistUsageCacheTimer', 'warmupUsageRowCacheTimer'] as const) {
-    if (priv[key]) {
-      clearTimeout(priv[key]!);
-      priv[key] = null;
-    }
-  }
+  const seam = sessionManagerSeam(sm);
+  seam.clearPersistTimers();
   // 已过防抖窗口、写链在途的也要排空：否则写盘落在 rmSync 之后（ENOENT 噪音）。
-  await priv.metaWriteChain.catch(() => undefined);
-  await priv.persistUsageCacheChain.catch(() => undefined);
+  await seam.metaWriteChain.catch(() => undefined);
+  await seam.persistUsageCacheChain.catch(() => undefined);
 }
 
 afterEach(async () => {
@@ -95,64 +91,31 @@ beforeEach(() => {
 function makeSM(
   engineDefaults: Record<string, { modelId?: string; effort?: string }> = {},
 ): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [] as unknown[],
-    engineDefaults,
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const sm = createTestSessionManager(state.dir, { engineDefaults }).sm;
   managers.push(sm); // afterEach 负责停掉它的防抖写（见 quiesce）
   return sm;
 }
 
 function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
+  return makeTestSessionMeta(id, engine, {
     cwd: 'D:/repo',
     chatMode: 'work',
     modelId: 'base-model',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
     createdAt: 1,
     updatedAt: 1,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
+  });
 }
 
-interface Live {
-  meta: SessionMeta;
-  adapter: unknown;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-function injectSession(sm: SessionManager, meta: SessionMeta): Live {
-  const live: Live = { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
-  (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
+function injectSession(sm: SessionManager, meta: SessionMeta): LiveSession {
+  const live = createTestLiveSession(meta, { adapterLastUsedAt: 0 });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
 /** 历史直接写进 messageStore（不落盘、不跑 reconcile）。 */
 function seedMessages(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
-  const store = (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore;
+  const store = sessionManagerSeam(sm).messageStore;
   for (const m of messages) store.append(id, m);
 }
 
@@ -166,7 +129,7 @@ function history(n: number, longChars = 0): UnifiedMessage[] {
   return out;
 }
 
-const liveSessions = (sm: SessionManager): Map<string, Live> => (sm as unknown as { sessions: Map<string, Live> }).sessions;
+const liveSessions = (sm: SessionManager): Map<string, LiveSession> => sessionManagerSeam(sm).sessions;
 
 /** 新建会话（fork 产物）的消息流：供分割线/公告断言。 */
 const seedOf = (sm: SessionManager, id: string): string => {
@@ -175,10 +138,10 @@ const seedOf = (sm: SessionManager, id: string): string => {
 };
 
 const dividerOf = (sm: SessionManager, id: string): string[] =>
-  (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore
-    .get(id)
-    .filter((m) => m.kind === 'system')
-    .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).text);
+  sessionManagerSeam(sm)
+    .messageStore.get(id)
+    .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system')
+    .map((m) => m.text);
 
 /** 分割线消息的**明细正文**（`detail` 字段）。
  *
@@ -187,10 +150,10 @@ const dividerOf = (sm: SessionManager, id: string): string[] =>
  *  渲染成 ⓘ 弹层（窄屏不再被长统计文本撑破）。故断言「明细里有 N 轮」必须读
  *  `detail`，读 `text` 只能看到模式短标 —— 见 `@shared/engineSwitch` 头注释。 */
 const detailOf = (sm: SessionManager, id: string): string[] =>
-  (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore
-    .get(id)
-    .filter((m) => m.kind === 'system')
-    .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).detail ?? '');
+  sessionManagerSeam(sm)
+    .messageStore.get(id)
+    .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system')
+    .map((m) => m.detail ?? '');
 
 describe('planEngineSwitch：纯测量 + 四档判定', () => {
   it('全量装得下 → ok；同时给出轮数/tokens/窗口/目标模型', async () => {
@@ -269,7 +232,7 @@ describe('planEngineSwitch：纯测量 + 四档判定', () => {
   it('★ 纯测量：不建会话、不建 worktree、不改 meta', async () => {
     // 探针见 beforeEach（真被调用即抛错）
     const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
-    const meta = metaOf('s1', 'codex', { worktree: { branch: 'cs/x', entries: [] } as never, engineSessionId: 'e1' });
+    const meta = metaOf('s1', 'codex', { worktree: { branch: 'cs/x', entries: [] }, engineSessionId: 'e1' });
     injectSession(sm, meta);
     seedMessages(sm, 's1', history(2, 4_000));
     state.window = 1_000;
@@ -287,7 +250,7 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
   it('★ full + over → 抛错（含轮数/tokens/窗口/模型），且未创建任何会话 / 未 fork worktree', async () => {
     // 探针见 beforeEach（真被调用即抛错）
     const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
-    const meta = metaOf('s1', 'codex', { worktree: { branch: 'cs/x', entries: [] } as never });
+    const meta = metaOf('s1', 'codex', { worktree: { branch: 'cs/x', entries: [] } });
     injectSession(sm, meta);
     seedMessages(sm, 's1', history(2, 4_000));
     state.window = 1_000;
@@ -297,9 +260,7 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     // 拒绝发生在任何副作用之前：会话数不变、worktree 未 fork、消息流未动。
     expect(liveSessions(sm).size).toBe(1);
     expect(forkSpy).not.toHaveBeenCalled();
-    expect(
-      (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore.get('s1').length,
-    ).toBe(4);
+    expect(sessionManagerSeam(sm).messageStore.get('s1').length).toBe(4);
   });
 
   it('★ keep-prose 档可越过闸门：切成功且正文一条不丢（唯一有损档）', async () => {
@@ -443,15 +404,16 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
   });
 
   it('目录已就绪但明确没有目标模型 → targetModelIssue=not-in-catalog', async () => {
-    const sm = makeSM();
-    // 测试缝：替换只读的 opencodeHost，注入「目录已就绪」的同一 getCatalog 面
-    //（生产由构造器注入真实 host）。命名后赋值，避免内联 cast 成员访问。
-    const seam = sm as unknown as {
-      opencodeHost: { getCatalog: () => Promise<{ models: { slug: string; contextWindow?: number }[]; settled: boolean }> };
-    };
-    seam.opencodeHost = {
-      getCatalog: async () => ({ models: [{ slug: 'opencode/exists', contextWindow: 200_000 }], settled: true }),
-    };
+    const { sm, opencodeHost } = createTestSessionManager(state.dir);
+    managers.push(sm); // 与 makeSM 同口径：afterEach 停掉防抖写
+    // 测试缝：假 host 注入「目录已就绪」的目录快照（生产由构造器注入真实 host）。
+    opencodeHost.setCatalog({
+      models: [
+        { slug: 'opencode/exists', providerID: 'opencode', providerName: 'Opencode', modelID: 'exists', contextWindow: 200_000 },
+      ],
+      defaults: {},
+      settled: true,
+    });
     injectSession(sm, metaOf('s1', 'kimi', { modelId: 'kimi-k2' }));
     seedMessages(sm, 's1', history(2));
     state.window = 0;
@@ -497,15 +459,13 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
  *  「种子/回执在首条 prompt 成功投递后清」这个出口。 */
 function attachAdapter(sm: SessionManager, id: string, promptImpl: () => Promise<void>): { texts: string[] } {
   const texts: string[] = [];
-  liveSessions(sm).get(id)!.adapter = {
+  liveSessions(sm).get(id)!.adapter = makeFakeEngineAdapter({
     prompt: async (text: string) => {
       texts.push(text);
       await promptImpl();
     },
-    cancel: async () => undefined,
-    dispose: async () => undefined,
     snapshotInFlightUsage: () => null,
-  } as unknown as EngineAdapter;
+  });
   return { texts };
 }
 
@@ -529,7 +489,7 @@ describe('会话 meta 广播投影：只剥广播，不剥落盘', () => {
 
     // 落盘口径：sessions.json 仍含 contextSeed —— 剥了它重启后首条 prompt 的
     // 上下文重播就丢了（种子是「投递成功才清」的一次性前缀）。
-    await (sm as unknown as { persistMetasNow: () => Promise<void> }).persistMetasNow();
+    await sessionManagerSeam(sm).persistMetasNow();
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
     expect(onDisk.find((m) => m.id === created.id)?.contextSeed).toBe(created.contextSeed);
   });
@@ -1049,7 +1009,7 @@ describe('keep-prose 档：正文全留、工具输出按预算从新往旧回�
     expect(plan.tier).toBe('over');
     const fit = plan.keepProseFit!;
     // 把「历史图片转写介入预算」的披露字段加回 → 红（视觉子系统已移除）。
-    expect((fit as unknown as Record<string, unknown>).historyImagesBridged).toBeUndefined();
+    expect(Reflect.get(fit, 'historyImagesBridged')).toBeUndefined();
   });
 
   it('切成功且正文一条不丢：最早轮次的提问与回答在场、早期工具输出只剩标题行', async () => {
@@ -1485,11 +1445,7 @@ describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗�
       metaOf('omp-p', 'omp', { cwd, engineSessionId: parentFile, modelId: 'wb/g:deepseek-flash', contextWindow: 1_000_000 }),
     );
     // 挂空壳 adapter 跳过真实 spawn
-    live.adapter = {
-      cancel: async () => undefined,
-      dispose: async () => undefined,
-      snapshotInFlightUsage: () => null,
-    } as unknown as EngineAdapter;
+    live.adapter = makeFakeEngineAdapter({ snapshotInFlightUsage: () => null });
     seedMessages(sm, 'omp-p', [
       userMsg(1),
       {

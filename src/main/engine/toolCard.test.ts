@@ -130,7 +130,7 @@ describe('toolCard · buildToolCard', () => {
 
   it('空 toolCallId → undefined（不得用空 id 建卡）', () => {
     expect(buildToolCard({ ...base, toolCallId: '' })).toBeUndefined();
-    expect(buildToolCard({ ...base, toolCallId: undefined as unknown as string })).toBeUndefined();
+    expect(buildToolCard(JSON.parse('{"turnId":3}'))).toBeUndefined();
   });
 
   it('事件形状：只带有值的键', () => {

@@ -381,78 +381,83 @@ function kimiPipeline(): Promise<KimiWatchdogPipeline> {
   });
 }
 
-function kimiRunningOps(): Parameters<KimiWatchdogPipeline['sendOps']>[0] {
-  return [
-    {
-      op: 'turn.upsert',
-      turn: {
-        kind: 'turn',
-        turnId: 'w1',
-        triggerPromptId: 'fake-kap-prompt',
-        ordinal: 1,
-        state: 'running',
-        origin: { kind: 'user' },
-        steps: [],
-        startedAt: new Date().toISOString(),
-      },
-    },
-    {
-      op: 'step.upsert',
-      turnId: 'w1',
-      step: { kind: 'step', stepId: 'w1.0', turnId: 'w1', ordinal: 0, state: 'running', frames: [] },
-    },
-  ];
+function sendKimiRunningTurn(
+  pipeline: KimiWatchdogPipeline,
+  turnId = 'w1',
+  promptId = 'fake-kap-prompt',
+  ordinal = 1,
+): void {
+  const now = new Date().toISOString();
+  pipeline.server.sendTurnStarted({
+    turn_id: turnId,
+    ordinal,
+    kind: 'agent',
+    status: 'running',
+    started_at: now,
+    steps: [],
+  });
+  pipeline.server.sendItemStarted(turnId, {
+    type: 'user_message',
+    item_id: `${turnId}-um`,
+    status: 'ended',
+    created_at: now,
+    prompt_ids: [promptId],
+    placement: 'opener',
+    origin: { kind: 'user' },
+    text: 'prompt',
+  });
 }
 
-// Kimi 的 tool 帧（frame.upsert, kind:'tool'）从 started 到 result 之间同样零 WS 帧；
+// Kimi 的 tool_call 项（item.started / item.ended）从 started 到 ended 之间同样零 WS 帧；
 // 看门狗在 onEvent('tool.call.started'/'tool.result') 上记在途账（契约 247）。
 describe('kimi 看门狗接线（假时钟）', () => {
-  function kimiToolOps(state: 'running' | 'done'): Parameters<KimiWatchdogPipeline['sendOps']>[0] {
-    return [
-      {
-        op: 'frame.upsert',
-        turnId: 'w1',
-        stepId: 'w1.0',
-        frame: {
-          kind: 'tool',
-          frameId: 'w1.0.f1',
-          toolCallId: 'tool-kimi-hold',
-          name: 'Bash',
-          state,
-          input: { command: 'sleep 600' },
-          ...(state === 'done' ? { output: 'done' } : {}),
-        },
-      },
-    ];
+  function sendKimiTool(pipeline: KimiWatchdogPipeline, state: 'running' | 'done'): void {
+    const now = new Date().toISOString();
+    if (state === 'running') {
+      pipeline.server.sendItemStarted('w1', {
+        type: 'tool_call',
+        item_id: 'tool-kimi-hold',
+        status: 'running',
+        created_at: now,
+        started_at: now,
+        name: 'Bash',
+        input: { command: 'sleep 600' },
+      });
+      return;
+    }
+    pipeline.server.sendItemEnded('w1', {
+      type: 'tool_call',
+      item_id: 'tool-kimi-hold',
+      status: 'ended',
+      outcome: 'completed',
+      created_at: now,
+      started_at: now,
+      ended_at: now,
+      name: 'Bash',
+      input: { command: 'sleep 600' },
+      output: 'done',
+    });
   }
 
   async function kimiCancelOps(pipeline: KimiWatchdogPipeline): Promise<void> {
-    pipeline.sendOps([
-      {
-        op: 'step.upsert',
-        turnId: 'w1',
-        step: { kind: 'step', stepId: 'w1.0', turnId: 'w1', ordinal: 0, state: 'interrupted', frames: [] },
-      },
-      {
-        op: 'turn.upsert',
-        turn: {
-          kind: 'turn',
-          turnId: 'w1',
-          ordinal: 1,
-          state: 'cancelled',
-          origin: { kind: 'user' },
-          steps: [],
-          endedAt: new Date().toISOString(),
-        },
-      },
-    ]);
+    const now = new Date().toISOString();
+    pipeline.server.sendTurnEnded({
+      turn_id: 'w1',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'interrupted',
+      started_at: now,
+      ended_at: now,
+      steps: [],
+    });
   }
 
   it('fire：静默超时 → 一次错误 + 一次 :abort；引擎取消终态后恰好一次 turn.ended', async () => {
     const pipeline = await kimiPipeline();
     const prompt = pipeline.prompt('hang this turn');
     await advance(0);
-    pipeline.sendOps(kimiRunningOps());
+    sendKimiRunningTurn(pipeline);
     await pumpUntil(() => eventsOf(pipeline.driver.events, 'turn.started').length === 1, 'kimi turn.started');
 
     await advance(FIRE_WINDOW_MS + 1_000);
@@ -481,46 +486,18 @@ describe('kimi 看门狗接线（假时钟）', () => {
     const nextPrompt = pipeline.prompt('after watchdog fire');
     await pumpUntil(() => pipeline.server.promptId !== 'fake-kap-prompt', 'kimi second prompt id');
     const nextPromptId = pipeline.server.promptId;
-    pipeline.sendOps([
-      {
-        op: 'turn.upsert',
-        turn: {
-          kind: 'turn',
-          turnId: 'w2',
-          triggerPromptId: nextPromptId,
-          ordinal: 2,
-          state: 'running',
-          origin: { kind: 'user' },
-          steps: [],
-          startedAt: new Date().toISOString(),
-        },
-      },
-      {
-        op: 'step.upsert',
-        turnId: 'w2',
-        step: { kind: 'step', stepId: 'w2.0', turnId: 'w2', ordinal: 0, state: 'running', frames: [] },
-      },
-    ]);
-    pipeline.sendOps([
-      {
-        op: 'step.upsert',
-        turnId: 'w2',
-        step: { kind: 'step', stepId: 'w2.0', turnId: 'w2', ordinal: 0, state: 'completed', frames: [] },
-      },
-      {
-        op: 'turn.upsert',
-        turn: {
-          kind: 'turn',
-          turnId: 'w2',
-          triggerPromptId: nextPromptId,
-          ordinal: 2,
-          state: 'completed',
-          origin: { kind: 'user' },
-          steps: [],
-          endedAt: new Date().toISOString(),
-        },
-      },
-    ]);
+    sendKimiRunningTurn(pipeline, 'w2', nextPromptId, 2);
+    const now = new Date().toISOString();
+    pipeline.server.sendTurnEnded({
+      turn_id: 'w2',
+      ordinal: 2,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: now,
+      ended_at: now,
+      steps: [{ index: 0, outcome: 'completed', started_at: now, ended_at: now }],
+    });
     await nextPrompt;
     await pipeline.driver.settleChanges();
     expect(eventsOf(pipeline.driver.events, 'turn.started')).toHaveLength(2);
@@ -531,9 +508,9 @@ describe('kimi 看门狗接线（假时钟）', () => {
     const pipeline = await kimiPipeline();
     const prompt = pipeline.prompt('long foreground tool');
     await advance(0);
-    pipeline.sendOps(kimiRunningOps());
+    sendKimiRunningTurn(pipeline);
     await pumpUntil(() => eventsOf(pipeline.driver.events, 'turn.started').length === 1, 'kimi turn.started');
-    pipeline.sendOps(kimiToolOps('running'));
+    sendKimiTool(pipeline, 'running');
     await pumpUntil(
       () =>
         eventsOf(pipeline.driver.events, 'tool.upsert').some(
@@ -545,7 +522,7 @@ describe('kimi 看门狗接线（假时钟）', () => {
     await advance(FIRE_WINDOW_MS + 1_000);
     expect(watchdogErrorsOf(pipeline.driver.events, 'watchdog-idle-timeout')).toEqual([]);
 
-    pipeline.sendOps(kimiToolOps('done'));
+    sendKimiTool(pipeline, 'done');
     await pumpUntil(
       () =>
         eventsOf(pipeline.driver.events, 'tool.upsert').some(
@@ -569,7 +546,7 @@ describe('kimi 看门狗接线（假时钟）', () => {
     const pipeline = await kimiPipeline();
     const prompt = pipeline.prompt('wait for approval');
     await advance(0);
-    pipeline.sendOps(kimiRunningOps());
+    sendKimiRunningTurn(pipeline);
     pipeline.server.sendInteraction({
       interactionId: 'interaction-watchdog-1',
       kind: 'approval',
@@ -603,7 +580,7 @@ describe('kimi 看门狗接线（假时钟）', () => {
     const pipeline = await kimiPipeline();
     const prompt = pipeline.prompt('engine is wedged');
     await advance(0);
-    pipeline.sendOps(kimiRunningOps());
+    sendKimiRunningTurn(pipeline);
     await pumpUntil(() => eventsOf(pipeline.driver.events, 'turn.started').length === 1, 'kimi turn.started');
     await advance(FIRE_WINDOW_MS + 1_000);
     expect(watchdogErrorsOf(pipeline.driver.events, 'watchdog-idle-timeout')).toHaveLength(1);
@@ -621,7 +598,7 @@ describe('kimi 看门狗接线（假时钟）', () => {
     const pipeline = await kimiPipeline();
     const prompt = pipeline.prompt('dispose while running');
     await advance(0);
-    pipeline.sendOps(kimiRunningOps());
+    sendKimiRunningTurn(pipeline);
     await pumpUntil(() => eventsOf(pipeline.driver.events, 'turn.started').length === 1, 'kimi turn.started');
     await pipeline.dispose();
     await prompt;

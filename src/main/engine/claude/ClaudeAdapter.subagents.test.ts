@@ -8,7 +8,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, ResolvedSubagentDef } from '@shared/types';
-import { ClaudeAdapter } from './ClaudeAdapter';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { ClaudeAdapter } from './ClaudeAdapter';
 
 // CLAUDE_CODE_SUBAGENT_MODEL 语义版本门（2.1.251 起 override→default，见
 // resolveClaude.claudeSubagentModelOverridesAll）做成可控桩：真值依赖本机
@@ -21,74 +25,61 @@ vi.mock('./resolveClaude', async (importActual) => ({
 
 type Json = Record<string, unknown>;
 
-/** 回合进行态（手动 arm，见 armRealTurn —— 不经真实 spawn 即可让 result 真正收尾）。 */
-type TurnState = {
-  promptActive: boolean;
-  turnDone: (() => void) | undefined;
-  turnId: number;
-  injectedTurnActive: boolean;
-};
+const sessions: FakeClaudeSession[] = [];
 
-interface FakeChild {
-  stdin: { write(s: string): boolean };
-  pid?: number;
-  kill?(): void;
-}
+afterEach(async () => {
+  for (const s of sessions.splice(0)) await s.dispose();
+});
 
 function make(defs: ResolvedSubagentDef[]) {
-  const events: EngineEvent[] = [];
-  const written: Json[] = [];
-  const child: FakeChild = { stdin: { write: (s) => { written.push(JSON.parse(s) as Json); return true; } } };
-  const adapter = new ClaudeAdapter({ cwd: '.', subagentRoles: defs }, (e) => events.push(e));
-  (adapter as unknown as { child: FakeChild }).child = child;
-  const priv = adapter as unknown as {
-    syncAgentsInit(): void;
-    handleLine(line: string): void;
-    setSubagentModels(d: ResolvedSubagentDef[]): void;
+  const s = createFakeClaudeSession({ subagentRoles: defs, autoAckControl: false });
+  sessions.push(s);
+  return {
+    s,
+    adapter: s.adapter as ClaudeAdapter,
+    events: s.events,
+    priv: {
+      handleLine: (line: string) => s.adapter.ingestStreamLine(line),
+    },
   };
-  return { adapter, events, written, priv };
 }
 
 const explorer: ResolvedSubagentDef = { slug: 'explorer', description: '只读探索', prompt: 'prompt', tools: ['Read', 'Grep'], model: 'haiku' };
 
 describe('ClaudeAdapter subagent roles', () => {
-  it('spawn 后同步下发 initialize.agents（model/tools 进帧，inherit 省略）', () => {
-    const { events, written, priv, adapter } = make([explorer]);
-    priv.syncAgentsInit();
-    const frame = written.find((w) => w.type === 'control_request' && String(w.request_id).startsWith('agents-init-'));
+  it('spawn 后同步下发 initialize.agents（model/tools 进帧，inherit 省略）', async () => {
+    const { s, events } = make([explorer]);
+    await s.start();
+    const frame = s.requests().find((w) => w.type === 'control_request' && String(w.request_id).startsWith('agents-init-'));
     expect(frame).toBeTruthy();
     expect(frame?.request).toMatchObject({ subtype: 'initialize', agents: { explorer: { description: '只读探索', prompt: 'prompt', tools: ['Read', 'Grep'], model: 'haiku' } } });
     expect(events.some((e) => e.type === 'subagents.update' && e.applied)).toBe(false);
-    void adapter.dispose();
   });
 
-  it('空 defs = 零配置零帧', () => {
-    const { written, priv, adapter } = make([]);
-    priv.syncAgentsInit();
-    expect(written).toHaveLength(0);
-    void adapter.dispose();
+  it('空 defs = 零配置零帧', async () => {
+    const { s } = make([]);
+    await s.start();
+    expect(s.requests()).toHaveLength(0);
   });
 
-  it('setSubagentModels 广播 pending；success 回执清 pending', () => {
-    const { events, written, priv, adapter } = make([explorer]);
-    priv.syncAgentsInit();
-    const requestId = (written.find((w) => w.type === 'control_request') as Json).request_id as string;
-    priv.setSubagentModels([{ ...explorer, model: 'opus' }]);
+  it('setSubagentModels 广播 pending；success 回执清 pending', async () => {
+    const { s, events, adapter, priv } = make([explorer]);
+    await s.start();
+    const requestId = (s.requests().find((w) => w.type === 'control_request') as Json).request_id as string;
+    adapter.setSubagentModels([{ ...explorer, model: 'opus' }]);
     expect(events.some((e) => e.type === 'subagents.update' && e.applied === false)).toBe(true);
     priv.handleLine(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: requestId } }));
     expect(events.some((e) => e.type === 'subagents.update' && e.applied === true)).toBe(true);
-    void adapter.dispose();
-    });
+  });
 
-    it('error 回执 degraded 清 pending 并给系统公告', () => {
-      const { events, written, priv, adapter } = make([explorer]);
-      priv.syncAgentsInit();
-      const requestId = (written.find((w) => w.type === 'control_request') as Json).request_id as string;
-      priv.handleLine(JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'unsupported' } }));
-      expect(events.some((e) => e.type === 'subagents.update' && e.applied === true && e.degraded === true)).toBe(true);
-      expect(events.some((e) => e.type === 'system.notice')).toBe(true);
-      void adapter.dispose();
-    });
+  it('error 回执 degraded 清 pending 并给系统公告', async () => {
+    const { s, events, priv } = make([explorer]);
+    await s.start();
+    const requestId = (s.requests().find((w) => w.type === 'control_request') as Json).request_id as string;
+    priv.handleLine(JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'unsupported' } }));
+    expect(events.some((e) => e.type === 'subagents.update' && e.applied === true && e.degraded === true)).toBe(true);
+    expect(events.some((e) => e.type === 'system.notice')).toBe(true);
+  });
 
       it('顶层 tool_use_result 结构化报告写入卡片 model/stats', async () => {
       const { events, priv, adapter } = make([explorer]);
@@ -222,17 +213,12 @@ describe('ClaudeAdapter subagent roles', () => {
         tool_use_result: { status: 'completed', content: [{ type: 'text', text: 'OK' }], resolvedModel: model },
         message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'OK' }] },
       });
-    /** 手动 arm 一个**真实在途回合**（同 ClaudeAdapter.test.ts 的 armTurn：直调
-     *  handleLine，不经真实 spawn）—— 空闲态收到的 result 会被 finishTurn 提前返回，
-     *  那样测不出「跨回合边界」。 */
-    const armRealTurn = (t: TurnState): void => {
-      t.promptActive = true;
-      if (t.turnId < 1) t.turnId = 1;
-      t.turnDone = () => {
-        t.turnDone = undefined;
-        t.promptActive = false;
-      };
-    };
+    async function startRealTurn(s: FakeClaudeSession, text = 'hi'): Promise<{ promise: Promise<void> }> {
+      const promise = s.adapter.prompt(text);
+      await Promise.resolve();
+      await Promise.resolve();
+      return { promise };
+    }
     const modelFrames = (events: EngineEvent[]) =>
       events
         .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
@@ -240,35 +226,33 @@ describe('ClaudeAdapter subagent roles', () => {
         .filter(([, m]) => m != null);
 
     it('迟到报告台账上限 64 逐出最旧：第 65 张卡后首张的迟到报告不再补挂', async () => {
-      const { events, priv, adapter } = make([]);
+      const { events, priv } = make([]);
       for (let i = 1; i <= 65; i++) closeAgentCard(priv, i);
       priv.handleLine(lateReport('agent-1', 'model-old'));
       priv.handleLine(lateReport('agent-65', 'model-new'));
       const frames = modelFrames(events);
       expect(frames.some(([id, m]) => id === 'agent-1' && m === 'model-old')).toBe(false);
       expect(frames.some(([id, m]) => id === 'agent-65' && m === 'model-new')).toBe(true);
-      await adapter.dispose();
     });
 
     it('迟到报告跨真实回合边界仍补挂：通知收卡 → 接续回合收尾 → 迟到报告落到新回合', async () => {
-      const { events, priv, adapter } = make([]);
-      const t = adapter as unknown as TurnState;
-      armRealTurn(t);
+      const { s, events, priv } = make([]);
+      const t1 = await startRealTurn(s, 'turn-1');
       priv.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-x', name: 'Agent', input: { description: '复核', prompt: '看', run_in_background: true } }] } }));
       priv.handleLine(JSON.stringify({ type: 'system', subtype: 'task_started', task_id: 't-x', tool_use_id: 'agent-x', is_backgrounded: true }));
       priv.handleLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-x', content: 'Async agent launched successfully. Task ID: t-x' }] } }));
       priv.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
       expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(0); // 后台在跑 → 挂起不判终
-      // 通知收卡（登记迟到报告台账）+ CLI 自起的接续回合。
+      // 通知收卡（登记迟到报告台账）+ 接续收尾。
       priv.handleLine(JSON.stringify({ type: 'system', subtype: 'task_notification', task_id: 't-x', tool_use_id: 'agent-x', status: 'completed', summary: '报告' }));
       priv.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-1' }));
-      armRealTurn(t); // 接续回合在途
       priv.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
-      expect(events.filter((e) => e.type === 'turn.ended').length).toBeGreaterThanOrEqual(1); // 真收尾
+      await t1.promise;
+      const firstEnded = events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+      expect(firstEnded).toBeTruthy(); // 真收尾
       // 下一回合里的迟到报告：仍绑原 toolCallId，落到新回合，且不带 status。
-      const nextTurn = t.turnId + 1;
-      t.turnId = nextTurn;
-      armRealTurn(t);
+      const t2 = await startRealTurn(s, 'turn-2');
+      const nextTurn = (firstEnded?.turnId ?? 1) + 1;
       priv.handleLine(lateReport('agent-x', 'model-cross'));
       const frames = modelFrames(events).filter(([, m]) => m === 'model-cross');
       expect(frames).toHaveLength(1);
@@ -276,16 +260,17 @@ describe('ClaudeAdapter subagent roles', () => {
       const meta = events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolCallId === 'agent-x' && e.content?.subagent?.model === 'model-cross')[0];
       expect(meta?.status).toBeUndefined();
       expect(meta?.turnId).toBe(nextTurn);
-      await adapter.dispose();
+      priv.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
+      await t2.promise;
     });
 
     it('会话销毁清空迟到报告台账', async () => {
-      const { priv, adapter } = make([]);
+      const { priv, s, events } = make([]);
       closeAgentCard(priv, 9);
-      const internals = adapter as unknown as { closedSubagentToolUses: Map<string, unknown> };
-      expect(internals.closedSubagentToolUses.size).toBe(1);
-      await adapter.dispose();
-      expect(internals.closedSubagentToolUses.size).toBe(0);
+      await s.dispose();
+      const before = events.length;
+      priv.handleLine(lateReport('agent-9', 'model-after-dispose'));
+      expect(modelFrames(events.slice(before))).toHaveLength(0);
     });
 
   it('全局 env 覆盖检测（<2.1.251 旧语义）：有具体模型时 emit conflict', () => {

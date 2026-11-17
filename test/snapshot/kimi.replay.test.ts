@@ -1,17 +1,16 @@
 /**
- * kimi 真实录制回放（basic-turn / edit / question / cancel）——
- * 用真实 `KimiKapAdapter` 公开 start/prompt/dispose 回放录制 wire，而不是只跑纯归一化。
+ * kimi 真实录制回放 ——
+ * 用真实 `KimiKapAdapter` 公开 start/prompt/dispose 回放 Conversation v1（2.6.2）录制 wire，而不是只跑纯归一化。
  *
  * 回放方式：
  *   · Fake KAP 从录制 HTTP 响应恢复 `sessionId` / `promptId`，并按 method+path
  *     原样返回录制 status/body；公开 driver 仍是真实 fetch/ws + `EngineTestDriver`。
- *   · 真实 WS 客户端完成自己的 client_hello / server_hello / subscribe_v2 ack，
- *     录制里的握手帧被跳过，避免重复握手。
- *   · 其余 `channel:ws,direction:in` 帧按录制顺序广播。脱敏把文本替换成
- *     `<text:length=N>` 占位后，append 分片的 original substring/offset 已不可
- *     还原（占位串无法通过 overlap 校验），故只丢弃 append 分片与
- *     `<text:length=0>` 空帧，保留同一 frame 的完整 `frame.upsert`。不恢复、
- *     不猜测原文；recorded vs replayed 的 wire 形状都写入 expected 供审计。
+ *   · 真实 WS 客户端完成自己的 `subscribe` → `response` 握手，
+ *     录制里的握手/控制应答/心跳帧（response/ping/server_hello/ack）被跳过，避免干扰真实握手。
+ *   · 其余 `channel:ws,direction:in` 帧按录制顺序广播。脱敏把文本替换成 `<text:length=N>` 占位后，
+ *     `item.delta` 片段不再与 `item.ended` 完整串满足前缀重合，故经 `sanitizeRecordedKimiConvFrame`
+ *     丢弃 `item.delta` 并清空 `item.started` 的局部文本前缀，由 `item.ended` 投递完整占位正文。
+ *     不恢复、不猜测原文；recorded vs replayed 的 wire 形状都写入 expected 供审计。
  *   · edit 把录制里的 `<cwd>` 占位映射到临时 cwd（路径结构断言用）。
  *   · question 在 pending interaction 处暂停广播，公开 `answerPermission` 自动
  *     作答（选项从录制 ended response 的答案 label 反推），再继续广播。
@@ -21,6 +20,7 @@
  * expected.json 只保留人工检查过的结构化事件/消息摘要与 wire 形状；时间、随机 id、
  * 模型自然语言一律剔除。夹具文本本身是脱敏 `<text:length=N>` 占位，按占位断言。
  */
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +31,7 @@ import type { EngineEvent, ToolCallContent, UnifiedMessage } from '@shared/types
 
 import {
   FakeKapServer,
+  sanitizeRecordedKimiConvFrame,
   startKimiPublicPipeline,
   waitUntil,
   withDeadline,
@@ -165,7 +166,7 @@ function isReplayWsIn(envelope: Json): boolean {
   const payload = asRecord(envelope.payload);
   if (envelope.channel !== 'ws' || envelope.direction !== 'in' || !payload) return false;
   const type = String(payload.type ?? '');
-  return type !== 'server_hello' && type !== 'ack';
+  return type !== 'response' && type !== 'ping' && type !== 'server_hello' && type !== 'ack';
 }
 
 function wsInFrames(frames: readonly unknown[]): Json[] {
@@ -176,46 +177,35 @@ function wsInFrames(frames: readonly unknown[]): Json[] {
     .filter((payload): payload is Json => payload !== undefined);
 }
 
-function transcriptOpsOf(frame: Json): Json[] {
-  const payload = asRecord(frame.payload);
-  if (!Array.isArray(payload?.ops)) return [];
-  return payload.ops
-    .map((op) => asRecord(op))
-    .filter((op): op is Json => op !== undefined);
-}
-
-function opKinds(frame: Json): string[] {
-  return transcriptOpsOf(frame).map((op) => String(op.op ?? ''));
-}
-
-/**
- * 脱敏适配（不是协议归一化）：
- *   · `<text:length=N>` 是脱敏器替换后的占位，append 的 offset 仍指向**原文**子串；
- *     占位串无法通过 ingress 的 overlap 校验（会触发 append-gap 补拉），而原文
- *     已不可恢复 —— 故丢弃 append 分片；
- *   · `<text:length=0>` 代表空串（长度信息完整，不是猜原文），丢弃对应的空 text/
- *     thinking 帧，避免把占位字面量当成正文。
- * 同一 frame 的完整 `frame.upsert` 保留，正文按完整占位（如 `<text:length=7>`）断言。
- * 丢弃 append 后仍保留空 ops 帧，以推进录制里的逐 agent seq，避免假 seq-gap。
- */
-function sanitizeReplayFrame(frame: Json): Json {
-  if (frame.type !== 'transcript.ops') return frame;
-  const payload = asRecord(frame.payload);
-  if (!payload) return frame;
-  const ops = transcriptOpsOf(frame).filter((op) => {
-    if (op.op === 'append') return false;
-    if (op.op !== 'frame.upsert') return true;
-    const inner = asRecord(op.frame);
-    if (!inner || (inner.kind !== 'text' && inner.kind !== 'thinking')) return true;
-    return inner.text !== '<text:length=0>';
-  });
-  return { ...frame, payload: { ...payload, ops } };
+function itemTypesOfFrame(frame: Json): string[] {
+  if (frame.type === 'item.started' || frame.type === 'item.ended') {
+    const item = asRecord(frame.item);
+    return typeof item?.type === 'string' ? [item.type] : [];
+  }
+  if (frame.type === 'turns' && Array.isArray(frame.turns)) {
+    const out: string[] = [];
+    for (const rawTurn of frame.turns) {
+      const turn = asRecord(rawTurn);
+      if (!Array.isArray(turn?.items)) continue;
+      for (const rawItem of turn.items) {
+        const item = asRecord(rawItem);
+        if (typeof item?.type === 'string') out.push(item.type);
+      }
+    }
+    return out;
+  }
+  return [];
 }
 
 function prepareReplayFrames(frames: readonly unknown[], cwd: string): Json[] {
   return wsInFrames(frames)
     .map((frame) => asRecord(replaceCwdValue(frame, cwd)) ?? frame)
-    .map(sanitizeReplayFrame);
+    .map(sanitizeRecordedKimiConvFrame)
+    .filter((frame): frame is Json => frame !== undefined);
+}
+
+function answerKeyPseudonym(key: string): string {
+  return `<q:${createHash('sha256').update(key).digest('hex').slice(0, 12)}>`;
 }
 
 interface QuestionAnswer {
@@ -266,7 +256,11 @@ function recoverQuestion(frames: readonly unknown[]): QuestionAnswer | undefined
     if (!url || !url.endsWith(`/interactions/${interactionId}`)) continue;
     const body = asRecord(payload.body);
     const answerMap = asRecord(body?.answers);
-    const answer = asRecord(answerMap?.[questionId]);
+    const answer = asRecord(
+      answerMap?.[questionId] ??
+        answerMap?.[answerKeyPseudonym(questionId)] ??
+        Object.values(answerMap ?? {})[0],
+    );
     recordedOptionId = asString(answer?.option_id);
   }
 
@@ -318,7 +312,10 @@ function recoverQuestions(frames: readonly unknown[]): MultiQuestionAnswer | und
       ? item!.options.map(asRecord).filter((option): option is Json => option !== undefined)
       : [];
     const optionIds = options.map((option) => asString(option.id)).filter((id): id is string => !!id);
-    const recordedLabel = id === undefined ? undefined : answers?.[id];
+    const recordedLabel =
+      id === undefined
+        ? undefined
+        : (answers?.[id] ?? answers?.[answerKeyPseudonym(id)] ?? Object.values(answers ?? {})[idx]);
     const matched = options.find((option) => option.label === recordedLabel);
     const optionId = asString(matched?.id) ?? optionIds[0];
     if (optionId === undefined) return undefined;
@@ -384,7 +381,7 @@ function placeholderLength(value: string | undefined): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
-/** 从 wire 恢复子代理身份与过程流证据（只读结构，不猜正文）。 */
+/** 从 Conversation v1 wire 恢复子代理身份与过程流证据（只读结构，不猜正文）。 */
 function recoverSubagent(frames: readonly unknown[]): SubagentRecording | undefined {
   let agentId: string | undefined;
   let model: string | undefined;
@@ -392,11 +389,10 @@ function recoverSubagent(frames: readonly unknown[]): SubagentRecording | undefi
     const envelope = asRecord(raw);
     const payload = asRecord(envelope?.payload);
     if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
-    if (payload.type === 'agent' && payload.agent_id !== 'main') {
+    if (payload.type === 'agent' && typeof payload.agent_id === 'string' && payload.agent_id !== 'main') {
       agentId ??= asString(payload.agent_id);
       model ??= asString(payload.model);
     }
-    // 2.5 的子代理模型 / 关联 id 在扁平 task 帧上（transcript 线没有 task.upsert）。
     if (payload.type === 'task' && payload.kind === 'subagent') {
       agentId ??= asString(payload.child_agent_id);
       model ??= asString(payload.model);
@@ -406,36 +402,60 @@ function recoverSubagent(frames: readonly unknown[]): SubagentRecording | undefi
   let toolCallId: string | undefined;
   let taskPrompt: string | undefined;
   let agentType: string | undefined;
+
+  const inspectMainItem = (item: Json, fallbackId?: string): void => {
+    const display = asRecord(item.display);
+    if (display?.kind === 'agent_call') {
+      toolCallId ??= asString(item.item_id) ?? fallbackId;
+      taskPrompt ??= asString(display.prompt);
+      agentType ??= asString(display.agent_name);
+    }
+    const refs = Array.isArray(item.agent_refs) ? item.agent_refs : [];
+    const ref = refs.map(asRecord).find((entry) => entry?.role === 'child') ?? asRecord(refs[0]);
+    if (ref) {
+      toolCallId ??= asString(item.item_id) ?? fallbackId;
+      agentId ??= asString(ref.agent_id);
+    }
+  };
+
   for (const raw of frames) {
     const envelope = asRecord(raw);
     const payload = asRecord(envelope?.payload);
     if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
-    if (payload.type !== 'transcript.ops') continue;
-    const inner = asRecord(payload.payload);
-    if (!inner) continue;
-    const ops = Array.isArray(inner.ops) ? inner.ops : [];
-    if (inner.agent_id !== 'main' && agentId !== undefined && inner.agent_id === agentId) {
-      for (const op of ops) {
-        const record = asRecord(op);
-        const frame = asRecord(record?.frame);
-        if (record?.op === 'frame.upsert' && typeof frame?.kind === 'string') {
-          transcriptKinds.push(frame.kind);
+    const frameAgentId = asString(payload.agent_id);
+
+    if (frameAgentId && frameAgentId !== 'main' && agentId !== undefined && frameAgentId === agentId) {
+      if (payload.type === 'item.started' || payload.type === 'item.ended') {
+        const item = asRecord(payload.item);
+        if (typeof item?.type === 'string') transcriptKinds.push(item.type);
+      } else if (payload.type === 'turns' && Array.isArray(payload.turns)) {
+        for (const rawTurn of payload.turns) {
+          const turn = asRecord(rawTurn);
+          if (!Array.isArray(turn?.items)) continue;
+          for (const rawItem of turn.items) {
+            const item = asRecord(rawItem);
+            if (typeof item?.type === 'string') transcriptKinds.push(item.type);
+          }
         }
       }
       continue;
     }
-    for (const op of ops) {
-      const record = asRecord(op);
-      const frame = asRecord(record?.frame);
-      if (record?.op !== 'frame.upsert' || frame?.kind !== 'tool') continue;
-      const display = asRecord(frame.display);
-      if (display?.kind !== 'agent_call') continue;
-      const refs = Array.isArray(frame.agentRefs) ? frame.agentRefs : [];
-      const ref = refs.map(asRecord).find((entry) => entry?.role === 'child');
-      toolCallId ??= asString(frame.toolCallId);
-      agentId ??= asString(ref?.agentId);
-      taskPrompt ??= asString(display.prompt);
-      agentType ??= asString(display.agent_name);
+
+    if (payload.type === 'item.started' || payload.type === 'item.ended') {
+      const item = asRecord(payload.item);
+      if (item?.type === 'tool_call') inspectMainItem(item);
+    } else if (payload.type === 'item.updated') {
+      const set = asRecord(payload.set);
+      if (set) inspectMainItem(set, asString(payload.item_id));
+    } else if (payload.type === 'turns' && Array.isArray(payload.turns)) {
+      for (const rawTurn of payload.turns) {
+        const turn = asRecord(rawTurn);
+        if (!Array.isArray(turn?.items)) continue;
+        for (const rawItem of turn.items) {
+          const item = asRecord(rawItem);
+          if (item?.type === 'tool_call') inspectMainItem(item);
+        }
+      }
     }
   }
   if (!agentId) return undefined;
@@ -654,13 +674,18 @@ async function sendFrames(server: FakeKapServer, frames: readonly Json[]): Promi
   }
 }
 
-async function waitForSecondStatus(server: FakeKapServer): Promise<void> {
+async function waitForSecondStatus(
+  server: FakeKapServer,
+  sessionId: string,
+  scenario: ScenarioName,
+): Promise<void> {
+  const minCount = scenario === 'resume' ? 3 : 2;
   await waitUntil(
     () =>
       server.requests.filter(
-        (request) => request.method === 'GET' && request.path.endsWith('/status'),
-      ).length >= 2,
-    'recording\'s second status refresh',
+        (request) => request.method === 'GET' && request.path === `/api/v1/sessions/${sessionId}`,
+      ).length >= minCount,
+    'recording\'s session status refresh',
   );
 }
 
@@ -700,10 +725,16 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   }
   await server.waitForSubscription();
   expect(server.connections).toHaveLength(1);
-  expect(server.clientHelloCount).toBe(1);
+  expect(server.subscribeAckCount).toBe(1);
   expect(server.subscribeRequests.length).toBeGreaterThanOrEqual(1);
   expect(
-    data.recordedFrames.some((frame) => frame.type === 'server_hello' || frame.type === 'ack'),
+    data.recordedFrames.some(
+      (frame) =>
+        frame.type === 'server_hello' ||
+        frame.type === 'ack' ||
+        frame.type === 'response' ||
+        frame.type === 'ping',
+    ),
   ).toBe(false);
 
   const promptPromise = rig.driver.prompt(data.promptText);
@@ -814,7 +845,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   // compact：第一段普通回合跑完后，调公开 compact()（KAP 的压缩接口）。
   if (scenario === 'compact') await withDeadline(rig.driver.compact(), 'compact');
   await rig.driver.settleChanges();
-  await waitForSecondStatus(server);
+  await waitForSecondStatus(server, data.sessionId, scenario);
   await rig.driver.dispose();
   const report = rig.driver.finalize();
 
@@ -1063,12 +1094,8 @@ function countBy(values: readonly string[]): Record<string, number> {
 
 function summarizeWire(server: FakeKapServer, data: ScenarioData): Json {
   const replayed = server.outboundFrames;
-  const recordedOps = data.recordedFrames
-    .filter((frame) => frame.type === 'transcript.ops')
-    .flatMap(opKinds);
-  const replayedOps = replayed
-    .filter((frame) => frame.type === 'transcript.ops')
-    .flatMap(opKinds);
+  const recordedItems = data.recordedFrames.flatMap(itemTypesOfFrame);
+  const replayedItems = replayed.flatMap(itemTypesOfFrame);
   return {
     http: countBy(
       server.requests.map(
@@ -1077,11 +1104,11 @@ function summarizeWire(server: FakeKapServer, data: ScenarioData): Json {
     ),
     recorded: {
       wsIn: countBy(data.recordedFrames.map((frame) => String(frame.type ?? ''))),
-      ops: countBy(recordedOps),
+      items: countBy(recordedItems),
     },
     replayed: {
       wsIn: countBy(replayed.map((frame) => String(frame.type ?? ''))),
-      ops: countBy(replayedOps),
+      items: countBy(replayedItems),
     },
   };
 }
@@ -1126,7 +1153,7 @@ for (const scenario of SCENARIOS) {
       const meta = readMeta(REF_OF(scenario));
       expect(meta.normalizer).toBe('kimi.kap.wire');
       expect(meta.source).toBe('recorded');
-      expect(meta.protocolGen).toBe('kimi.kap.wire.v2');
+      expect(meta.protocolGen).toBe('kimi.kap.conv.v1');
       expect(meta.engineVersion).toBeTruthy();
       expect(readWireFrames(REF_OF(scenario)).length).toBeGreaterThan(0);
     });

@@ -13,10 +13,14 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
+import type { EngineId, SessionMeta } from '@shared/types';
 
 import { SessionManager } from './SessionManager';
-import { TurnClock } from './session/turnClock';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -33,15 +37,7 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
@@ -60,43 +56,21 @@ function metaOf(id: string, engine: EngineId = 'dsh'): SessionMeta {
     createdAt: 1,
     updatedAt: 1,
     pinned: false,
-  } as SessionMeta;
-}
-
-/** 私有面单点取用（成员名与实现同步由本文件的断言覆盖）。 */
-interface SmInternals {
-  sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
-  onEngineEvent: (sessionId: string, event: EngineEvent) => void;
-  dispatchingBegin: (sessionId: string) => void;
-  dispatchingEnd: (sessionId: string) => void;
-}
-
-function internals(sm: SessionManager): SmInternals {
-  return sm as unknown as SmInternals;
+  };
 }
 
 function injectSession(sm: SessionManager, id: string, metaPatch?: Partial<SessionMeta>): void {
-  internals(sm).sessions.set(id, {
-    meta: { ...metaOf(id), ...metaPatch },
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
-}
-
-function clockOf(sm: SessionManager): TurnClock {
-  return (sm as unknown as { turnClock: TurnClock }).turnClock;
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession({ ...metaOf(id), ...metaPatch }));
 }
 
 describe('SessionManager TurnClock 清理接线', () => {
   it('disposeAll 调用 clearAll 并让 turnElapsedFor 立即回落 undefined', async () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    internals(sm).dispatchingBegin('s1');
+    sessionManagerSeam(sm).dispatchingBegin('s1');
     expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
 
-    const clearAll = vi.spyOn(clockOf(sm), 'clearAll');
+    const clearAll = vi.spyOn(sessionManagerSeam(sm).turnClock, 'clearAll');
     await sm.disposeAll();
 
     expect(clearAll).toHaveBeenCalledTimes(1);
@@ -106,11 +80,11 @@ describe('SessionManager TurnClock 清理接线', () => {
   it('delete 调用 forgetSession 且不调用 clearAll', async () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    internals(sm).dispatchingBegin('s1');
+    sessionManagerSeam(sm).dispatchingBegin('s1');
     expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
 
-    const forgetSession = vi.spyOn(clockOf(sm), 'forgetSession');
-    const clearAll = vi.spyOn(clockOf(sm), 'clearAll');
+    const forgetSession = vi.spyOn(sessionManagerSeam(sm).turnClock, 'forgetSession');
+    const clearAll = vi.spyOn(sessionManagerSeam(sm).turnClock, 'clearAll');
     await sm.delete('s1');
 
     expect(forgetSession).toHaveBeenCalledWith('s1');

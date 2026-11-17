@@ -875,7 +875,6 @@ describe('kimi steer 生命周期（公开管线）', () => {
     kimiRigs.push(rig);
     await rig.start();
     await rig.server.waitForSubscription();
-    rig.server.sendReset();
 
     const prompt = rig.driver.prompt('开始');
     await rig.server.waitForPrompt();
@@ -884,34 +883,32 @@ describe('kimi steer 生命周期（公开管线）', () => {
     const promptId = rig.server.promptId;
 
     const turnId = 'kimi-steer-turn-1';
-    const stepId = 'kimi-steer-turn-1.0';
     const startedAt = new Date().toISOString();
-    rig.server.sendOps([
-      {
-        op: 'turn.upsert',
-        turn: {
-          kind: 'turn',
-          turnId,
-          triggerPromptId: promptId,
-          ordinal: 1,
-          state: 'running',
-          origin: { kind: 'user' },
-          steps: [],
-          startedAt,
-        },
-      },
-      {
-        op: 'step.upsert',
-        turnId,
-        step: { kind: 'step', stepId, turnId, ordinal: 0, state: 'running', frames: [] },
-      },
-      {
-        op: 'frame.upsert',
-        turnId,
-        stepId,
-        frame: { kind: 'text', frameId: `${stepId}.f1`, text: '回复中', role: 'assistant' },
-      },
-    ]);
+    rig.server.sendTurnStarted({
+      turn_id: turnId,
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: startedAt,
+      steps: [],
+    });
+    rig.server.sendItemStarted(turnId, {
+      type: 'user_message',
+      item_id: `${turnId}.um`,
+      status: 'ended',
+      created_at: startedAt,
+      prompt_ids: [promptId],
+      placement: 'opener',
+      origin: { kind: 'user' },
+      text: '开始',
+    });
+    rig.server.sendItemStarted(turnId, {
+      type: 'assistant_message',
+      item_id: `${turnId}.f1`,
+      status: 'running',
+      created_at: startedAt,
+      text: '回复中',
+    });
 
     expect(await rig.driver.steer('插一句话', undefined, 'kimi-steer-1')).toBe(true);
     const steerPost = await rig.server.waitForRequest(
@@ -930,34 +927,16 @@ describe('kimi steer 生命周期（公开管线）', () => {
     expect(await rig.driver.cancelSteer('kimi-steer-1')).toBe('unsupported');
     expect(eventsOf(rig.driver.events, 'steer.cancelled')).toEqual([]);
 
-    rig.server.sendOps([
-      {
-        op: 'step.upsert',
-        turnId,
-        step: {
-          kind: 'step',
-          stepId,
-          turnId,
-          ordinal: 0,
-          state: 'completed',
-          frames: [],
-        },
-      },
-      {
-        op: 'turn.upsert',
-        turn: {
-          kind: 'turn',
-          turnId,
-          triggerPromptId: promptId,
-          ordinal: 1,
-          state: 'completed',
-          origin: { kind: 'user' },
-          steps: [],
-          startedAt,
-          endedAt: new Date().toISOString(),
-        },
-      },
-    ]);
+    rig.server.sendTurnEnded({
+      turn_id: turnId,
+      ordinal: 1,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: startedAt,
+      ended_at: new Date().toISOString(),
+      steps: [],
+    });
     await prompt;
     await rig.driver.settleChanges();
 

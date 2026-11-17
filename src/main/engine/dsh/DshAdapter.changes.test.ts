@@ -19,7 +19,7 @@ import { editReceiptFor } from '../fileMutationRisk';
 import type { ToolUpsertEvent } from '../toolCard';
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 const adapters: DshAdapter[] = [];
 
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
@@ -45,15 +45,16 @@ function makeAdapter(cwd: string, sessionId: string) {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId, cwd, modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (event) => events.push(event),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     events,
     feed: (frame: Record<string, unknown>) => {
       const event = normalizeFollowItem(sessionId, frame);
-      if (event) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(event);
+      if (event) seam.onEvent(event);
     },
   };
 }

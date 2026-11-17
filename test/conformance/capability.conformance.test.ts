@@ -35,7 +35,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import type { DshNormalizedEvent } from '../../src/main/engine/dsh/protocol';
-import type { TranscriptOp } from '../../src/main/engine/kimi/kapTranscriptTypes';
 import type { OmpFrame } from '../../src/main/engine/omp/rpcTransport';
 import type { PiAdapter } from '../../src/main/engine/pi/PiAdapter';
 import type { PiFrame } from '../../src/main/engine/pi/piProtocol';
@@ -179,16 +178,11 @@ async function makeCodex(): Promise<
   };
 }
 
-async function makeKimi(options?: { unattended?: boolean }): Promise<
-  FakeKimiSession & { feedOps(ops: TranscriptOp[], agentId?: string): Promise<void> }
-> {
+async function makeKimi(options?: { unattended?: boolean }): Promise<FakeKimiSession> {
   const session = createFakeKimiSession(options);
   await session.start();
   session.events.length = 0;
-  return {
-    ...session,
-    feedOps: (ops, agentId) => session.pushOps(ops, agentId),
-  };
+  return session;
 }
 
 async function makeDsh(): Promise<FakeDshSession & { feed(evt: DshNormalizedEvent): void }> {
@@ -398,12 +392,7 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
 
   it('kimi：agent.status.updated 的 contextTokens/maxContextTokens → usage.update', async () => {
     const p = await makeKimi();
-    await p.feedOps([
-      {
-        op: 'meta.merge',
-        meta: { agent: { contextTokens: 32_768, maxContextTokens: 262_144 } },
-      },
-    ]);
+    await p.pushUsageFeed(32_768, 262_144);
     const updates = of(p.events, 'usage.update');
     expect(updates.some((u) => u.used === 32_768 && u.size === 262_144)).toBe(true);
     await p.dispose();
@@ -500,15 +489,9 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
 describe('conformance · 后台任务账本（background.status 计数语义）', () => {
   it('kimi：started/terminated 计数快照随每次变化发射，terminated 带 title', async () => {
     const p = await makeKimi();
-    await p.feedOps([
-      { op: 'task.upsert', task: { taskId: 't-1', kind: 'shell', state: 'running', detached: true, description: '跑测试', outputTail: '' } },
-    ]);
-    await p.feedOps([
-      { op: 'task.upsert', task: { taskId: 't-2', kind: 'shell', state: 'running', detached: true, description: '跑测试', outputTail: '' } },
-    ]);
-    await p.feedOps([
-      { op: 'task.upsert', task: { taskId: 't-1', kind: 'shell', state: 'completed', detached: true, description: '跑测试', outputTail: '' } },
-    ]);
+    await p.pushTask({ task_id: 't-1', kind: 'shell', status: 'running', detached: true, description: '跑测试' });
+    await p.pushTask({ task_id: 't-2', kind: 'shell', status: 'running', detached: true, description: '跑测试' });
+    await p.pushTask({ task_id: 't-1', kind: 'shell', status: 'ended', outcome: 'completed', detached: true, description: '跑测试' });
     expect(of(p.events, 'background.status').map((e) => [e.change, e.alive, e.pending])).toEqual([
       ['started', 1, 0],
       ['started', 2, 0],
@@ -519,9 +502,7 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('kimi：无对应 started 的 terminated 不下溢（alive 不为负）', async () => {
     const p = await makeKimi();
-    await p.feedOps([
-      { op: 'task.upsert', task: { taskId: 'ghost', kind: 'shell', state: 'completed', detached: true, description: '幽灵', outputTail: '' } },
-    ]);
+    await p.pushTask({ task_id: 'ghost', kind: 'shell', status: 'ended', outcome: 'completed', detached: true, description: '幽灵' });
     expect(of(p.events, 'background.status').every((e) => e.alive >= 0)).toBe(true);
     await p.dispose();
   });
@@ -1218,12 +1199,25 @@ describe('conformance · 回合包络（引擎自起回合的 running 与背景�
 
   it('kimi：空闲 turn.started 自起 bgTurn，收尾 background/goal-idle 且不挂起', async () => {
     const p = await makeKimi();
-    await p.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't41', ordinal: 41, state: 'running', origin: { kind: 'goal' }, steps: [] } },
-    ]);
-    await p.feedOps([
-      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't41', ordinal: 41, state: 'completed', origin: { kind: 'goal' }, steps: [] } },
-    ]);
+    const now = new Date().toISOString();
+    await p.pushTurnStarted({
+      turn_id: 't41',
+      ordinal: 41,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await p.pushTurnEnded({
+      turn_id: 't41',
+      ordinal: 41,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: now,
+      ended_at: now,
+      steps: [],
+    });
     expectEnvelope(p.events, 'goal-idle');
     await p.dispose();
   });

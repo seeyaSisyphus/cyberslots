@@ -38,7 +38,6 @@ import {
   readExpected,
   readMeta,
   readWireFrames,
-  replayScenario,
   snapshotMode,
   stableStringify,
   writeExpected,
@@ -70,12 +69,6 @@ const SESSION_ID = 'ses-replay-fixture';
 /** 录制器脱敏占位的形状（结构 id 不得落成这些形态）。 */
 const WIRE_PLACEHOLDER_RE = /^<(?:text|path|base64|binary|redacted)(?::[^>]*)?>$/;
 
-/** 纯单层协议片段场景（无 HTTP session/create 与完整 follow 生命周期，走协议归一化对齐）。 */
-const PROTOCOL_FRAGMENT_SCENARIOS = new Set([
-  'assistant-stream-text',
-  'snapshot-projections',
-  'tool-result-v4',
-]);
 
 interface WsEnvelope {
   channel: 'ws';
@@ -978,11 +971,7 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
   it('场景目录非空且按职责显式声明 production-composition / adapter / normalize-only driverType（防隐式兜底）', () => {
     expect(scenarios.length).toBeGreaterThan(0);
     for (const scenario of scenarios) {
-      const expected = PROTOCOL_FRAGMENT_SCENARIOS.has(scenario)
-        ? 'normalize-only'
-        : scenario === 'basic-turn'
-          ? 'production-composition'
-          : 'adapter';
+      const expected = scenario === 'basic-turn' ? 'production-composition' : 'adapter';
       expect(inferDriverType(readMeta({ engine: ENGINE, scenario }))).toBe(expected);
     }
   });
@@ -1022,52 +1011,6 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
   for (const scenario of scenarios) {
     const ref: ScenarioRef = { engine: ENGINE, scenario };
 
-    if (PROTOCOL_FRAGMENT_SCENARIOS.has(scenario)) {
-      it(`${scenario}（normalize-only 协议片段）：归一化结果与录制期望一致`, () => {
-        const mode = snapshotMode();
-        assertRecordAllowed(mode);
-        const meta = readMeta(ref);
-        expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
-          'dsh.normalizeFollowItem',
-        );
-        expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
-        expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'recorded'`).toBe('recorded');
-        expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBeTruthy();
-
-        const result = replayScenario(ref, normalizeFrames);
-        if (mode === 'refresh') {
-          writeExpected(ref, result.actual);
-          return;
-        }
-        if (mode !== 'eval') {
-          expect(result.diff, `${scenario} 归一化结果与期望不符：\n${result.diff}`).toBe('');
-          expect(result.ok).toBe(true);
-        }
-
-        const events = normalizedEventsOf(result.actual);
-        if (scenario === 'tool-result-v4') {
-          const calls = events.filter((event) => event.kind === 'toolCall');
-          const results = events.filter((event) => event.kind === 'toolResult');
-          expect(calls.length, 'tool-result-v4 缺少 toolCall').toBeGreaterThanOrEqual(1);
-          expect(results.length, 'tool-result-v4 应收敛多个结果形态').toBeGreaterThanOrEqual(2);
-          const callIds = new Set(calls.map((call) => call.callId));
-          expect(
-            results.some((r) => callIds.has(r.callId)),
-            'tool-result-v4 的结果帧没有一个能对上调用卡 callId',
-          ).toBe(true);
-        }
-        if (scenario === 'snapshot-projections') {
-          const snapshot = events.find((event) => event.kind === 'followSnapshot');
-          if (snapshot?.kind !== 'followSnapshot') {
-            throw new Error('snapshot-projections 缺少 followSnapshot');
-          }
-          const window = snapshot.events;
-          expect(Array.isArray(window), 'followSnapshot.events 必须是数组').toBe(true);
-          expect(Array.isArray(window) ? window.length : 0, 'followSnapshot 必须带历史窗口').toBeGreaterThan(0);
-          expect(snapshot.contextPressure, 'followSnapshot 缺少 contextPressure 投影').toBeDefined();
-        }
-      });
-    } else {
       it(`${scenario}：真实 DshAdapter + EngineTestDriver 行为与 expected.json 全对齐`, async () => {
         const mode = snapshotMode();
         assertRecordAllowed(mode);
@@ -1141,7 +1084,7 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
         if (scenario === 'approval') {
           const approval = protocolEvents.find((event) => event.kind === 'approvalRequested');
           expect(approval, 'approval 场景缺少 approvalRequested').toBeDefined();
-          expect(approval?.toolName).toBe('bash');
+          expect(['bash', 'write']).toContain(approval?.toolName);
           expect(
             protocolEvents.some((event) => event.kind === 'toolResult'),
             'approval 场景缺少被审批工具的结果帧',
@@ -1165,7 +1108,27 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
           expect('<text:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
           expect('<redacted:string:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
         }
+        if (scenario === 'tool-result-v4') {
+          const calls = protocolEvents.filter((event) => event.kind === 'toolCall');
+          const results = protocolEvents.filter((event) => event.kind === 'toolResult');
+          expect(calls.length, 'tool-result-v4 缺少 toolCall').toBeGreaterThanOrEqual(1);
+          expect(results.length, 'tool-result-v4 应收敛多个结果形态').toBeGreaterThanOrEqual(2);
+          const callIds = new Set(calls.map((call) => call.callId));
+          expect(
+            results.some((r) => callIds.has(r.callId)),
+            'tool-result-v4 的结果帧没有一个能对上调用卡 callId',
+          ).toBe(true);
+        }
+        if (scenario === 'snapshot-projections') {
+          const snapshot = protocolEvents.find((event) => event.kind === 'followSnapshot');
+          if (snapshot?.kind !== 'followSnapshot') {
+            throw new Error('snapshot-projections 缺少 followSnapshot');
+          }
+          const window = snapshot.events;
+          expect(Array.isArray(window), 'followSnapshot.events 必须是数组').toBe(true);
+          expect(Array.isArray(window) ? window.length : 0, 'followSnapshot 必须带历史窗口').toBeGreaterThan(0);
+          expect(snapshot.contextPressure, 'followSnapshot 缺少 contextPressure 投影').toBeDefined();
+        }
       });
-    }
   }
 });

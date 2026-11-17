@@ -55,50 +55,51 @@ vi.mock('../../log/logger', () => ({
 
 import { promptResultOk } from './fixtures/rpcSamples';
 import { OmpAdapter } from './OmpAdapter';
+import type { OmpFrame, OmpTransportLike, OmpTransportOptions } from './rpcTransport';
 
 type Json = Record<string, unknown>;
 
-interface FakeTransport {
+interface TestTransport extends OmpTransportLike {
   sent: Json[];
   requests: Json[];
   disposed: number;
-  readonly maxOutboundBytes: number;
-  send(frame: Json): void;
-  request(command: Json): Promise<Json>;
-  newId(): string;
-  dispose(reason?: Error): Promise<void>;
-}
-
-interface AdapterInternals {
-  transport: FakeTransport | undefined;
-  handleFrame(frame: Json): void;
 }
 
 function frameBytes(frame: Json): number {
   return Buffer.byteLength(`${JSON.stringify(frame)}\n`, 'utf8');
 }
 
-function makeAdapter(maxOutboundBytes = 1024 * 1024): {
+const adapters: OmpAdapter[] = [];
+
+async function makeAdapter(maxOutboundBytes = 1024 * 1024): Promise<{
   adapter: OmpAdapter;
-  internals: AdapterInternals;
-  transport: FakeTransport;
+  handleFrame: (frame: OmpFrame) => void;
+  transport: TestTransport;
   events: EngineEvent[];
-} {
+}> {
   const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.' }, (event) => events.push(event));
   let seq = 0;
-  const transport: FakeTransport = {
+  let transportOpts: OmpTransportOptions | undefined;
+  const transport: TestTransport = {
     sent: [],
     requests: [],
     disposed: 0,
-    get maxOutboundBytes() {
-      return maxOutboundBytes;
-    },
+    maxOutboundBytes,
+    pid: 424242,
+    stderrTail: '',
+    isExited: false,
+    async start() {},
     send(frame) {
-      this.sent.push(frame);
+      this.sent.push(frame as Json);
     },
     async request(command) {
-      transport.requests.push(command);
+      const cmd = command as Json;
+      transport.requests.push(cmd);
+      if (cmd.type === 'get_state') {
+        return { success: true, data: { sessionId: 'omp-ses-1', sessionFile: '/tmp/omp-ses-1.jsonl' } };
+      }
+      if (cmd.type === 'get_available_models') return { success: true, data: { models: [] } };
+      if (cmd.type === 'get_commands') return { success: true, data: { commands: [] } };
       return { success: true, data: {} };
     },
     newId() {
@@ -109,9 +110,25 @@ function makeAdapter(maxOutboundBytes = 1024 * 1024): {
       transport.disposed += 1;
     },
   };
-  const internals = adapter as unknown as AdapterInternals;
-  internals.transport = transport;
-  return { adapter, internals, transport, events };
+  const adapter = new OmpAdapter(
+    {
+      cwd: '.',
+      turnTimeoutMin: 0,
+      createTransport: (opts) => {
+        transportOpts = opts;
+        return transport;
+      },
+    },
+    (event) => events.push(event),
+  );
+  adapters.push(adapter);
+  await adapter.start();
+  return {
+    adapter,
+    handleFrame: (frame) => transportOpts!.onFrame(frame),
+    transport,
+    events,
+  };
 }
 
 let dir = '';
@@ -122,7 +139,8 @@ beforeEach(() => {
   capState.tooBig.clear();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const a of adapters.splice(0)) await a.dispose();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -134,7 +152,7 @@ function writeImage(name: string, bytes: number): string {
 
 describe('OmpAdapter 出站帧预算', () => {
   it('prompt 大图按预算压缩，整帧不超过 1MiB', async () => {
-    const { adapter, internals, transport } = makeAdapter();
+    const { adapter, handleFrame, transport } = await makeAdapter();
     const image = writeImage('photo.jpg', 1_000_000);
 
     const promise = adapter.prompt('看这张图', [image]);
@@ -144,13 +162,12 @@ describe('OmpAdapter 出站帧预算', () => {
     expect(frameBytes(frame)).toBeLessThanOrEqual(transport.maxOutboundBytes);
     expect(capState.calls.some((call) => call.path === image && (call.maxBase64Chars ?? 0) > 0)).toBe(true);
 
-    internals.handleFrame(promptResultOk(String(frame.id)));
+    handleFrame(promptResultOk(String(frame.id)));
     await promise;
-    void adapter.dispose();
   });
 
   it('steer 大图同样按预算收敛，整帧不超过 1MiB', async () => {
-    const { adapter, transport } = makeAdapter();
+    const { adapter, transport } = await makeAdapter();
     const image = writeImage('photo.jpg', 1_000_000);
 
     const ok = await adapter.steer('看这张图', [image]);
@@ -159,11 +176,10 @@ describe('OmpAdapter 出站帧预算', () => {
     const frame = transport.requests.find((request) => request.type === 'steer')!;
     expect(frame.images).toBeDefined();
     expect(frameBytes(frame)).toBeLessThanOrEqual(transport.maxOutboundBytes);
-    void adapter.dispose();
   });
 
   it('图片压不进预算：降级为 [附件] path，prompt 仍可发送', async () => {
-    const { adapter, internals, transport } = makeAdapter();
+    const { adapter, handleFrame, transport } = await makeAdapter();
     const image = writeImage('huge.jpg', 1_000_000);
     capState.tooBig.add(image);
 
@@ -174,13 +190,12 @@ describe('OmpAdapter 出站帧预算', () => {
     expect(frame.message).toBe(`看这张图\n[附件] ${image}`);
     expect(frameBytes(frame)).toBeLessThanOrEqual(transport.maxOutboundBytes);
 
-    internals.handleFrame(promptResultOk(String(frame.id)));
+    handleFrame(promptResultOk(String(frame.id)));
     await promise;
-    void adapter.dispose();
   });
 
   it('预算未知（Infinity）：保持旧口径，不压缩、原样下发', async () => {
-    const { adapter, internals, transport } = makeAdapter(Number.POSITIVE_INFINITY);
+    const { adapter, handleFrame, transport } = await makeAdapter(Number.POSITIVE_INFINITY);
     const image = writeImage('photo.jpg', 1000);
 
     const promise = adapter.prompt('看这张图', [image]);
@@ -189,13 +204,12 @@ describe('OmpAdapter 出站帧预算', () => {
     const images = frame.images as Array<{ data: string }>;
     expect(images[0]!.data.length).toBe(2 * 1024 * 1024);
 
-    internals.handleFrame(promptResultOk(String(frame.id)));
+    handleFrame(promptResultOk(String(frame.id)));
     await promise;
-    void adapter.dispose();
   });
 
   it('正文自身超过帧上限：明确报错、不下发，并发出 omp-prompt-send-failed', async () => {
-    const { adapter, transport, events } = makeAdapter();
+    const { adapter, transport, events } = await makeAdapter();
     const hugeText = 'x'.repeat(1024 * 1024 + 1024);
 
     await expect(adapter.prompt(hugeText)).rejects.toThrow(/单帧上限/);
@@ -206,15 +220,13 @@ describe('OmpAdapter 出站帧预算', () => {
         (event) => event.type === 'error' && event.code === 'omp-prompt-send-failed' && /单帧上限/.test(event.message),
       ),
     ).toBe(true);
-    void adapter.dispose();
   });
 
   it('steer 正文超过帧上限：返回 false、不下发', async () => {
-    const { adapter, transport } = makeAdapter();
+    const { adapter, transport } = await makeAdapter();
     const hugeText = 'x'.repeat(1024 * 1024 + 1024);
 
     expect(await adapter.steer(hugeText)).toBe(false);
     expect(transport.requests.some((request) => request.type === 'steer')).toBe(false);
-    void adapter.dispose();
   });
 });

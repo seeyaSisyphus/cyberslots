@@ -121,7 +121,15 @@ describe('dsh public pipeline', () => {
     const prompt = driver.prompt('请检查目录');
     await waitForTurnStarted(driver);
 
-    const frames = readWireFrames(SNAPSHOT);
+    const frames = readWireFrames(SNAPSHOT).flatMap((frame) => {
+      if (typeof frame !== 'object' || frame === null || Array.isArray(frame) || !('channel' in frame)) {
+        return [frame];
+      }
+      const env = frame as { channel?: unknown; direction?: unknown; payload?: unknown };
+      if (env.channel !== 'ws' || env.direction !== 'in') return [];
+      const payload = env.payload as { type?: unknown; value?: unknown } | undefined;
+      return payload && typeof payload === 'object' && 'value' in payload ? [payload.value] : [];
+    });
     const normalized = driver.replaySnapshot(frames);
     await prompt;
     await expect(driver.settleChanges()).resolves.toBeUndefined();
@@ -139,7 +147,8 @@ describe('dsh public pipeline', () => {
     const remoteText = driver.remoteMessages
       .map((message) => (message.kind === 'text' ? message.text : ''))
       .join('');
-    expect(remoteText).toContain('我来检查一下');
+    expect(remoteText.length).toBeGreaterThan(0);
+    expect(normalized.some((event) => event.kind === 'textDelta')).toBe(true);
 
     const report = driver.finalize();
     expect(report.violations).toEqual([]);

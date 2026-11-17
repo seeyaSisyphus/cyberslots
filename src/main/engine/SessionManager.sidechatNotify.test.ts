@@ -10,8 +10,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
-import { SessionManager } from './SessionManager';
+import type { EngineEvent, EngineId } from '@shared/types';
+
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import type { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -34,47 +41,20 @@ beforeEach(() => {
 /** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可
  *（settings.workspaces 必须存在 —— 构造函数会跑 sweepWorktreeWorkspaceEntities）。 */
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ notifications: { taskComplete: true, question: true, error: true }, errorRetry: { enabled: false }, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
-}
-
-function metaOf(id: string, engine: EngineId, sidechat: boolean): SessionMeta {
-  return {
-    id,
-    engine,
-    title: id,
-    cwd: '',
-    chatMode: 'chat',
-    modelId: 'deepseek-chat',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
-    sidechat: sidechat || undefined,
-  } as SessionMeta;
+  return createTestSessionManager(state.dir, {
+    notifications: { taskComplete: true, question: true, error: true },
+    errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
+    workspaces: [],
+  }).sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId, sidechat: boolean): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine, sidechat),
-    adapter: null,
-    adapterLastUsedAt: Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  });
+  const meta = makeTestSessionMeta(id, engine, { modelId: 'deepseek-chat', sidechat: sidechat || undefined });
+  sessionManagerSeam(sm).sessions.set(id, createTestLiveSession(meta));
 }
 
 const emit = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
-  (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent(sessionId, event);
+  sessionManagerSeam(sm).onEngineEvent(sessionId, event);
 
 /** 四路通知事件全量（字段按 EngineEvent 类型必填项补齐）。
  *
@@ -110,8 +90,7 @@ describe('SessionManager sidechat 通知抑制', () => {
     injectSession(sm, 'branch-2', 'kimi', true);
     // goalStatus 先置 active 再收 complete 快照 —— notifyGoalComplete 只对
     // 「曾活跃」的 goal 报完成（resume 快照重放不通知）。
-    const goals = (sm as unknown as { goalStatus: Map<string, string> }).goalStatus;
-    goals.set('branch-2', 'active');
+    sessionManagerSeam(sm).goalStatus.set('branch-2', 'active');
     emit(sm, 'branch-2', { type: 'goal.update', goal: { status: 'complete', objective: 'done', tokensUsed: 0, timeUsedSeconds: 0 } });
     expect(notify.calls).toHaveLength(0);
   });

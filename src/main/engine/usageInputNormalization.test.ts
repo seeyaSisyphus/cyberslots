@@ -6,45 +6,48 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import type { UnifiedMessage } from '@shared/types';
+import type { EngineId, UnifiedMessage, UsageInfo } from '@shared/types';
 import { needsUsageInputRepair, repairUsageInputNormalization } from './usageInputNormalization';
 
-function turnEnd(usage: Record<string, unknown>, engine?: string): UnifiedMessage {
-  return { kind: 'turn_end', id: 't1', turnId: 1, stopReason: 'end_turn', usage, engine, createdAt: 1 } as UnifiedMessage;
+function turnEnd(
+  usage: UsageInfo,
+  engine?: EngineId,
+): Extract<UnifiedMessage, { kind: 'turn_end' }> {
+  return { kind: 'turn_end', id: 't1', turnId: 1, stopReason: 'end_turn', usage, engine, createdAt: 1 };
 }
 
 describe('needsUsageInputRepair 判据', () => {
   it('A 类（omp 未归一透传）：total = input + cached + output 且 cached <= input → 命中', () => {
     // 实测样本（1a89acde turn32）
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 73562, outputTokens: 608, cachedInputTokens: 18352, totalTokens: 92522 }, 'omp') as never)).toBe(true);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 73562, outputTokens: 608, cachedInputTokens: 18352, totalTokens: 92522 }, 'omp'))).toBe(true);
   });
 
   it('B 类（claude 修复行 total 陈旧）：cached > input 且 total = input + output → 命中', () => {
     // 实测样本（6a59f208 turn37）
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 364755, outputTokens: 0, cachedInputTokens: 511104, totalTokens: 364755 }, 'claude') as never)).toBe(true);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 364755, outputTokens: 0, cachedInputTokens: 511104, totalTokens: 364755 }, 'claude'))).toBe(true);
   });
 
   it('今日 omp 行（已归一：total = input + output）→ 不命中', () => {
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 34428183, outputTokens: 72616, cachedInputTokens: 31735040, totalTokens: 34500799 }, 'omp') as never)).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 34428183, outputTokens: 72616, cachedInputTokens: 31735040, totalTokens: 34500799 }, 'omp'))).toBe(false);
   });
 
   it('引擎限定：同样的形态换引擎不命中（防越界改写）', () => {
     // A 类形态 + claude
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 73562, outputTokens: 608, cachedInputTokens: 18352, totalTokens: 92522 }, 'claude') as never)).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 73562, outputTokens: 608, cachedInputTokens: 18352, totalTokens: 92522 }, 'claude'))).toBe(false);
     // B 类形态 + omp
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 364755, outputTokens: 0, cachedInputTokens: 511104, totalTokens: 364755 }, 'omp') as never)).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 364755, outputTokens: 0, cachedInputTokens: 511104, totalTokens: 364755 }, 'omp'))).toBe(false);
   });
 
   it('无缓存 / total 缺失 / input 缺失 → 一律不命中（那是「未上报」不是「口径错」）', () => {
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 100, outputTokens: 5, totalTokens: 105 }, 'omp') as never)).toBe(false);
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 100, outputTokens: 5, cachedInputTokens: 30 }, 'omp') as never)).toBe(false);
-    expect(needsUsageInputRepair(turnEnd({ outputTokens: 5, totalTokens: 5 }, 'omp') as never)).toBe(false);
-    expect(needsUsageInputRepair(turnEnd({}, 'omp') as never)).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 100, outputTokens: 5, totalTokens: 105 }, 'omp'))).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 100, outputTokens: 5, cachedInputTokens: 30 }, 'omp'))).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({ outputTokens: 5, totalTokens: 5 }, 'omp'))).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({}, 'omp'))).toBe(false);
   });
 
   it('A 类判据取严格恒等式：total 再高一份（隐含 cacheWrite）不命中', () => {
     // 已知边界（全库实测 0 行）：宁可少改，不可改错
-    expect(needsUsageInputRepair(turnEnd({ inputTokens: 100, outputTokens: 5, cachedInputTokens: 30, totalTokens: 140 }, 'omp') as never)).toBe(false);
+    expect(needsUsageInputRepair(turnEnd({ inputTokens: 100, outputTokens: 5, cachedInputTokens: 30, totalTokens: 140 }, 'omp'))).toBe(false);
   });
 });
 

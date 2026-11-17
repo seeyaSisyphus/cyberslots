@@ -116,8 +116,6 @@ export function createDshWatchdogPipeline(options: {
 export interface KimiWatchdogPipeline extends WatchdogPipeline {
   readonly server: FakeKapServer;
   prompt(text: string): Promise<void>;
-  /** 发送当前主回合的 transcript ops（wire turn/step 由调用方给）。 */
-  sendOps(ops: Parameters<FakeKapServer['sendOps']>[0]): void;
   sendSessionEvent(type: string, payload?: Record<string, unknown>): void;
 }
 
@@ -139,12 +137,11 @@ export async function createKimiWatchdogPipeline(options: { cwd: string }): Prom
   });
   await driver.start();
   await server.waitForSubscription();
-  server.sendReset();
+  server.sendTurns([]);
   return {
     driver,
     server,
     prompt: (text) => driver.prompt(text),
-    sendOps: (ops) => server.sendOps(ops),
     sendSessionEvent: (type, payload = {}) => server.sendSessionEvent(type, payload),
     async dispose() {
       try {

@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { DshNormalizedEvent } from './protocol';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { DshAdapter } from './DshAdapter';
-
+import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 interface Harness {
   adapter: DshAdapter;
   events: EngineEvent[];
@@ -26,14 +26,15 @@ function makeAdapter(): Harness {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    new FakeDshHost(),
     (e) => events.push(e),
   );
   adapters.push(adapter);
+  const seam = dshAdapterSeam(adapter);
   return {
     adapter,
     events,
-    feed: (evt) => (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent(evt),
+    feed: (evt) => seam.onEvent(evt),
   };
 }
 

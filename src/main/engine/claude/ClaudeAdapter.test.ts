@@ -24,18 +24,71 @@ import {
   effectiveClaudeMode,
   parseEffortOptions,
 } from './ClaudeAdapter';
+import {
+  createFakeClaudeSession,
+  type FakeClaudeSession,
+  type FakeClaudeSessionOptions,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：行解析入口。 */
-type AdapterInternals = {
+/** 公开流输入句柄（仅调用公开 `ingestStreamLine`）。 */
+type StreamHandle = {
   handleLine(line: string): void;
 };
 
-function makeAdapter(): { adapter: ClaudeAdapter; as: AdapterInternals; events: EngineEvent[] } {
+function makeAdapter(): { adapter: ClaudeAdapter; as: StreamHandle; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  return { adapter, as: adapter as unknown as AdapterInternals, events };
+  const adapter = new ClaudeAdapter({ cwd: '.', turnTimeoutMin: 0 }, (e) => events.push(e));
+  return { adapter, as: { handleLine: (raw) => adapter.ingestStreamLine(raw) }, events };
+}
+
+interface FakeTurnHarness {
+  session: FakeClaudeSession;
+  adapter: ClaudeAdapter;
+  as: StreamHandle;
+  events: EngineEvent[];
+  written: Json[];
+  rawWrites: string[];
+  startTurn: (text?: string, effort?: string) => Promise<{ promise: Promise<void>; isActive: () => boolean }>;
+  isTurnActive: () => boolean;
+}
+
+function makeTurnHarness(options: FakeClaudeSessionOptions = {}): FakeTurnHarness {
+  const written: Json[] = [];
+  const rawWrites: string[] = [];
+  const userOnStdin = options.onStdinMessage;
+  const session = createFakeClaudeSession({
+    autoAckControl: false,
+    ...options,
+    onStdinMessage: (msg, proc) => {
+      written.push(msg);
+      rawWrites.push(JSON.stringify(msg));
+      userOnStdin?.(msg, proc);
+    },
+  });
+  let turnCount = 0;
+  const startTurn = async (text = 'go', effort?: string) => {
+    turnCount++;
+    let done = false;
+    const promise = session.adapter.prompt(text, undefined, effort).finally(() => {
+      done = true;
+      turnCount = Math.max(0, turnCount - 1);
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    return { promise, isActive: () => !done };
+  };
+  return {
+    session,
+    adapter: session.adapter,
+    as: { handleLine: (raw) => session.adapter.ingestStreamLine(raw) },
+    events: session.events,
+    written,
+    rawWrites,
+    startTurn,
+    isTurnActive: () => turnCount > 0,
+  };
 }
 
 const upserts = (events: EngineEvent[]) => events.filter((e) => e.type === 'tool.upsert');
@@ -45,7 +98,7 @@ const flushClose = () => new Promise((r) => setTimeout(r, 560));
 
 /** 驱动一轮完整的 Task 子代理生命周期（真实协议：--forward-subagent-text 以
  *  完整 assistant 消息转发子代理正文/思考，非 stream_event delta）。 */
-function driveSubagentLifecycle(as: AdapterInternals): void {
+function driveSubagentLifecycle(as: StreamHandle): void {
   // 主线程：Task tool_use 开卡
   as.handleLine(line({
     type: 'assistant',
@@ -173,36 +226,8 @@ describe('ClaudeAdapter 子代理（Task）聚卡', () => {
  * （「没执行完就出统计行/会话置闲」事故锚点）；④ task_notification 收卡；
  * ⑤ 挂起期多个 result 的 usage 合并成一行总账；⑥ 注入回合未跟随的静默兜底
  * （有待应答权限/提问卡时让位重排，不强制收回合掐死提问卡）。
- * 直调 handleLine 驱动；手动 arm 回合进行态（不经 prompt() 的真实 spawn）。
+ * 经 `createFakeClaudeSession` 走真实 `prompt()` / `cancel()` / `ingestStreamLine` / child `exit`。
  */
-type TurnInternals = AdapterInternals & {
-  promptActive: boolean;
-  turnDone: (() => void) | undefined;
-  turnId: number;
-  injectedTurnActive: boolean;
-};
-
-function armTurn(as: TurnInternals): void {
-  as.promptActive = true;
-  if (as.turnId < 1) as.turnId = 1; // 注入回合检测要求已有过真实回合（turnId>0）
-  as.turnDone = () => {
-    as.turnDone = undefined;
-    as.promptActive = false;
-  };
-}
-
-/** 挂起态用户停止（stopKill 宽限）用例的私有面。 */
-type StopInternals = TurnInternals & {
-  child: unknown;
-  turnHeld: boolean;
-  stopKilling: boolean;
-  stopKillTimer?: unknown;
-  agentSettleTimer?: ReturnType<typeof setTimeout>;
-  asyncTaskIds: Set<string>;
-  watchdogKilling: boolean;
-  handleLine(line: string): void;
-  handleProcessExit(clock: number | null, signal: string | null): void;
-};
 
 const turnEnded = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
@@ -222,9 +247,9 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   });
 
   it('全生命周期：派发回执不收卡 → result 挂起不判终 → 通知收卡 → 末次 result 才收尾（usage 总账）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索' } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
     // 立即派发回执（引擎内部元数据）—— 不收卡，只投「后台运行中」进度行。
@@ -235,7 +260,8 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     //（subagent 没执行完不算一轮结束：统计行/侧栏「执行中」都等真正终点）。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 100, output_tokens: 50 }, duration_ms: 1000 }));
     expect(turnEnded(events)).toHaveLength(0);
-    expect(t.promptActive).toBe(true);
+    await Promise.resolve();
+    expect(turn.isActive()).toBe(true);
     expect(upserts(events).some((e) => e.toolCallId === 'agent-1' && e.status === 'completed')).toBe(false);
     // agent 完成：task_notification 带 summary —— 收卡，但回合仍挂起（等注入播报）。
     as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-1', status: 'completed', summary: '探索报告全文' }));
@@ -244,13 +270,14 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     expect(turnEnded(events)).toHaveLength(0);
     // 注入回合播报：init 在挂起回合内到达（promptActive）→ 不另起回合。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
-    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(1);
     // 末次 result 才真正收尾，统计行是全程总账（主派发 100/50 + 注入播报 10/5）。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 }, duration_ms: 500 }));
+    await turn.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     expect(ended[0]!.stopReason).toBe('end_turn');
-    expect(t.promptActive).toBe(false);
+    expect(turn.isActive()).toBe(false);
     expect(ended[0]!.usage?.inputTokens).toBe(110);
     expect(ended[0]!.usage?.outputTokens).toBe(55);
     expect(ended[0]!.durationMs).toBe(1500);
@@ -260,26 +287,26 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   it('兜底：最后一个 Agent 收卡后注入回合未跟随（静默满窗）→ 强制收尾', async () => {
     vi.useFakeTimers();
     try {
-      const events: EngineEvent[] = [];
-      const adapter = new ClaudeAdapter({ cwd: '.', turnTimeoutMin: 0 }, (e) => events.push(e));
-      const as = adapter as unknown as AdapterInternals;
-      const t = adapter as unknown as TurnInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-9', name: 'Agent', input: { description: '探索' } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-9', tool_use_id: 'agent-9' }));
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-9', content: 'Async agent launched successfully.' }] } }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 100, output_tokens: 50 } }));
       expect(turnEnded(events)).toHaveLength(0);
-      expect(t.promptActive).toBe(true);
+      await Promise.resolve();
+      expect(turn.isActive()).toBe(true);
       // 最后一个 Agent 收卡 → arm 兜底；注入回合始终不来（静默 15s）→ 强制收尾。
       as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-9', tool_use_id: 'agent-9', status: 'completed', summary: '报告' }));
       expect(turnEnded(events)).toHaveLength(0);
       vi.advanceTimersByTime(16_000);
+      await turn.promise;
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);
       expect(ended[0]!.stopReason).toBe('end_turn');
       expect(ended[0]!.usage?.inputTokens).toBe(100);
-      expect(t.promptActive).toBe(false);
+      expect(turn.isActive()).toBe(false);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -289,9 +316,9 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   it('兜底收回合让位于待应答提问卡：清账后恢复兜底判定正常收尾', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-8', name: 'Agent', input: { description: '探索' } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-8', tool_use_id: 'agent-8' }));
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-8', content: 'Async agent launched successfully.' }] } }));
@@ -303,13 +330,15 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       // 静默满窗也不强制收尾 —— 收回合会把挂起中的提问卡标 __cancelled__。
       vi.advanceTimersByTime(16_000);
       expect(turnEnded(events)).toHaveLength(0);
-      expect(t.promptActive).toBe(true);
+      await Promise.resolve();
+      expect(turn.isActive()).toBe(true);
       // 重排轮询仍在走（防「return 不重排」回归）：再满一窗依旧让位。
       vi.advanceTimersByTime(16_000);
       expect(turnEnded(events)).toHaveLength(0);
       // 应答清账后：下一轮兜底恢复正常判定并收尾。
       adapter.answerPermission(permRequests(events)[0]!.requestId, 'skip');
       vi.advanceTimersByTime(16_000);
+      await turn.promise;
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);
       expect(ended[0]!.stopReason).toBe('end_turn');
@@ -326,9 +355,9 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   it('★ 前台工具在途：兜底不火灾（工具返回前引擎仍在跑，不得判消停）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-9', name: 'Agent', input: { description: '探索' } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-9', tool_use_id: 'agent-9' }));
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-9', content: 'Async agent launched successfully.' }] } }));
@@ -339,10 +368,12 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'node -e "扫全库"' } }] } }));
       vi.advanceTimersByTime(60_000);
       expect(turnEnded(events)).toHaveLength(0);
-      expect(t.promptActive).toBe(true);
+      await Promise.resolve();
+      expect(turn.isActive()).toBe(true);
       // 工具返回 → 出账；再满一窗（相位 15s + 静默窗 15s 上界）才收尾。
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: 'done' }] } }));
       vi.advanceTimersByTime(31_000);
+      await turn.promise;
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);
       expect(ended[0]!.stopReason).toBe('end_turn');
@@ -355,9 +386,9 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   it('★ LLM 请求在途（TTFT 静默）：兜底不火灾；响应帧到达后才恢复正常收尾', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-7', name: 'Agent', input: { description: '探索' } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-7', tool_use_id: 'agent-7' }));
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-7', content: 'Async agent launched successfully.' }] } }));
@@ -367,10 +398,12 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       as.handleLine(line({ type: 'system', subtype: 'status', status: 'requesting' }));
       vi.advanceTimersByTime(60_000);
       expect(turnEnded(events)).toHaveLength(0);
-      expect(t.promptActive).toBe(true);
+      await Promise.resolve();
+      expect(turn.isActive()).toBe(true);
       // 响应帧到达 → 清零；再满一窗才收尾。
       as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 5 } } } }));
       vi.advanceTimersByTime(31_000);
+      await turn.promise;
       expect(turnEnded(events)).toHaveLength(1);
       await adapter.dispose();
     } finally {
@@ -381,9 +414,9 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   it('★ api_error 重试退避不清在途标（否则退避静默 >15s 照旧误收尾）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-6', name: 'Agent', input: { description: '探索' } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-6', tool_use_id: 'agent-6' }));
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-6', content: 'Async agent launched successfully.' }] } }));
@@ -403,10 +436,12 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       // 退避停止后的长静默：靠在途标让位，绝不火灾。
       vi.advanceTimersByTime(60_000);
       expect(turnEnded(events)).toHaveLength(0);
-      expect(t.promptActive).toBe(true);
+      await Promise.resolve();
+      expect(turn.isActive()).toBe(true);
       // 请求最终失败：`result(error_during_execution)` 走 interrupted 收尾 ——
       // 同步 finishTurn（handleResult 内联，不经定时器），故此处无需再推进时钟。
       as.handleLine(line({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: {} }));
+      await turn.promise;
       expect(turnEnded(events)).toHaveLength(1);
       await adapter.dispose();
     } finally {
@@ -417,18 +452,19 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   it('子代理转发的内部工具不入在途账（只主线程工具参与兜底判据）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-5', name: 'Agent', input: { description: '探索' } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-5', tool_use_id: 'agent-5' }));
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-5', content: 'Async agent launched successfully.' }] } }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
       as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-5', tool_use_id: 'agent-5', status: 'completed', summary: '报告' }));
-      // 子代理转发的内部工具（带 parent_tool_use_id）：不返 tool_result 也不该挡收尾。
+      // 子代理转发的内部工具（带 parent_tool_use_id）：不返 tool_result 也不造主卡、也不挡收尾。
       as.handleLine(line({ type: 'assistant', parent_tool_use_id: 'agent-5', message: { content: [{ type: 'tool_use', id: 'inner-1', name: 'Bash', input: { command: 'ls' } }] } }));
-      expect((adapter as unknown as { toolCallSeen: Set<string> }).toolCallSeen.size).toBe(0);
+      expect(upserts(events).some((e) => e.toolCallId === 'inner-1')).toBe(false);
       vi.advanceTimersByTime(16_000);
+      await turn.promise;
       expect(turnEnded(events)).toHaveLength(1);
       await adapter.dispose();
     } finally {
@@ -437,9 +473,9 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   });
 
   it('多个 Agent 陆续完成：每个注入回合 result 都继续挂起，全部收卡后才收尾', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     for (const [i, id] of ['agent-a', 'agent-b'].entries()) {
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Agent', input: { description: `任务${i}` } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: `t-${i}`, tool_use_id: id }));
@@ -451,34 +487,38 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-0', tool_use_id: 'agent-a', status: 'completed', summary: 'A 报告' }));
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
     expect(turnEnded(events)).toHaveLength(0);
-    expect(t.promptActive).toBe(true);
+    await Promise.resolve();
+    expect(turn.isActive()).toBe(true);
     // agent-b 完成 → 注入回合 result：全部收卡 → 真正收尾。
     as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-b', status: 'completed', summary: 'B 报告' }));
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    await turn.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     expect(ended[0]!.usage?.inputTokens).toBe(30);
-    expect(t.promptActive).toBe(false);
+    expect(turn.isActive()).toBe(false);
     await adapter.dispose();
   });
 
   it('无 task_started 时凭回执文本前缀识别异步派发；failed 终态收卡', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-2', name: 'Agent', input: { description: '探索' } }] } }));
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-2', content: 'Async agent launched successfully. Task ID: x' }] } }));
     expect(upserts(events).some((e) => e.toolCallId === 'agent-2' && e.status === 'completed')).toBe(false);
     as.handleLine(line({ type: 'system', subtype: 'task_notification', tool_use_id: 'agent-2', status: 'failed', summary: '炸了' }));
     const close = upserts(events).find((e) => e.toolCallId === 'agent-2' && e.status === 'failed');
     expect(close?.content?.text).toContain('炸了');
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
     await adapter.dispose();
   });
 
   it('异步派发分支投 background 标记 upsert（task_started 登记与回执文本前缀两路径）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     // 路径一：task_started 已登记（asyncTaskIds 命中）。
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索' } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
@@ -495,21 +535,22 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       // background 标记本身不收卡。
       expect(upserts(events).some((e) => e.toolCallId === id && e.status === 'completed')).toBe(false);
     }
+    void turn;
     await adapter.dispose();
   });
 
   it('注入回合：空闲 init 起独立回合，其 result 以 background/task/showStats 收尾', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     // 正常回合收尾。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    await turn.promise;
     expect(turnEnded(events)).toHaveLength(1);
     // 空闲期 init = 注入回合开始（task_notification 驱动的引擎自发迷你回合）。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1', model: 'm' }));
     expect(events.some((e) => e.type === 'turn.started' && e.turnId === 2)).toBe(true);
-    expect(t.injectedTurnActive).toBe(true);
-    // 注入回合的 result → background + task + showStats（不弹完成通知、出统计行）。
+    // 注入回合期间发 prompt 会等待注入回合结束；下面也直接测 result 收尾。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
     const ended = turnEnded(events);
     expect(ended).toHaveLength(2);
@@ -517,32 +558,26 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     expect(ended[1]!.stopReason).toBe('background');
     expect(ended[1]!.backgroundKind).toBe('task');
     expect(ended[1]!.showStats).toBe(true);
-    expect(t.injectedTurnActive).toBe(false);
     await adapter.dispose();
   });
 
   it('prompt() 在注入回合期间串行等待，注入回合收尾后才发出', async () => {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    const as = adapter as unknown as AdapterInternals;
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events, written } = h;
+    const t1 = await h.startTurn();
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
     // 注入回合开始。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
-    expect(t.injectedTurnActive).toBe(true);
+    expect(events.some((e) => e.type === 'turn.started' && e.turnId === 2)).toBe(true);
     // 注入回合期间 prompt：串行等待，不立即写 stdin（防交错污染）。
     const p = adapter.prompt('继续');
     await new Promise((r) => setTimeout(r, 20));
-    expect(written.some((w) => w.type === 'user')).toBe(false);
+    expect(written.filter((w) => w.type === 'user')).toHaveLength(1); // 仅首轮 'go'
     // 注入回合收尾 → 放行：user 消息写出、新回合开始。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     await new Promise((r) => setTimeout(r, 20));
-    expect(written.some((w) => w.type === 'user')).toBe(true);
+    expect(written.filter((w) => w.type === 'user')).toHaveLength(2);
     expect(events.some((e) => e.type === 'turn.started' && e.turnId === 3)).toBe(true);
     // prompt 回合收尾 → promise 兑现。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
@@ -551,10 +586,12 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   });
 
   it('进程退出时仍开着的 Agent 卡标 canceled（后台代理随进程陪葬）', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const h = makeTurnHarness();
+    const { adapter, as, events, session } = h;
+    await session.start();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-3', name: 'Agent', input: { description: '探索' } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-3', tool_use_id: 'agent-3' }));
-    (adapter as unknown as { cancelOpenSubagentCards(): void }).cancelOpenSubagentCards();
+    session.process()!.emitExit(1, null);
     expect(upserts(events).some((e) => e.toolCallId === 'agent-3' && e.status === 'canceled')).toBe(true);
     await adapter.dispose();
   });
@@ -569,12 +606,13 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
   });
 
   it('stop_reason=tool_deferred 也正常收尾（无子代理在跑时）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'tool_deferred', usage: { input_tokens: 100, output_tokens: 50 } }));
+    await turn.promise;
     expect(turnEnded(events)).toHaveLength(1);
-    expect(t.promptActive).toBe(false);
+    expect(turn.isActive()).toBe(false);
     await adapter.dispose();
   });
 });
@@ -608,79 +646,59 @@ describe('ClaudeAdapter ExitPlanMode 计划审批门', () => {
   });
 
   it('yolo 交互会话仍弹计划审批卡，且带计划全文 body', async () => {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', permissionMode: 'yolo' }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    const as = adapter as unknown as AdapterInternals;
-    as.handleLine(line(exitPlanControl('r-yolo-plan')));
-    const req = events.find((e) => e.type === 'permission.request');
+    const h = makeTurnHarness({ permissionMode: 'yolo' });
+    await h.session.start();
+    h.as.handleLine(line(exitPlanControl('r-yolo-plan')));
+    const req = h.events.find((e) => e.type === 'permission.request');
     expect(req).toMatchObject({
       type: 'permission.request',
       title: '批准计划并开始执行？',
       body: '# 完整计划\n\n步骤正文',
       planReview: true,
     });
-    expect(written.some((w) => w.type === 'control_response')).toBe(false); // 等用户拍板
+    expect(h.written.some((w) => w.type === 'control_response')).toBe(false); // 等用户拍板
     if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
-    adapter.answerPermission(req.requestId, 'allow_once');
-    expect(written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
-    await adapter.dispose();
+    h.adapter.answerPermission(req.requestId, 'allow_once');
+    expect(h.written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
+    await h.adapter.dispose();
   });
 
   it('yolo 普通工具仍自动放行（不因计划审批门退化）', async () => {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', permissionMode: 'yolo' }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    const as = adapter as unknown as AdapterInternals;
-    as.handleLine(line({
+    const h = makeTurnHarness({ permissionMode: 'yolo' });
+    await h.session.start();
+    h.as.handleLine(line({
       type: 'control_request',
       request_id: 'r-yolo-bash',
       request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } },
     }));
-    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
-    expect(written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
-    await adapter.dispose();
+    expect(h.events.some((e) => e.type === 'permission.request')).toBe(false);
+    expect(h.written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
+    await h.adapter.dispose();
   });
 
   it('无人值守（赛马）ExitPlanMode 自动批准，不挂审批卡', async () => {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', unattended: true }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    const as = adapter as unknown as AdapterInternals;
-    as.handleLine(line(exitPlanControl('r-unattended-plan')));
-    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
-    expect(written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
-    await adapter.dispose();
+    const h = makeTurnHarness({ unattended: true });
+    await h.session.start();
+    h.as.handleLine(line(exitPlanControl('r-unattended-plan')));
+    expect(h.events.some((e) => e.type === 'permission.request')).toBe(false);
+    expect(h.written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
+    await h.adapter.dispose();
   });
 
   it('拒绝附 note（计划批注）→ deny message 用批注原文喂回模型', async () => {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', permissionMode: 'default' }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    const as = adapter as unknown as AdapterInternals;
-    as.handleLine(line(exitPlanControl('r-plan-note')));
-    const req = events.find((e) => e.type === 'permission.request');
+    const h = makeTurnHarness({ permissionMode: 'default' });
+    await h.session.start();
+    h.as.handleLine(line(exitPlanControl('r-plan-note')));
+    const req = h.events.find((e) => e.type === 'permission.request');
     if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
-    adapter.answerPermission(req.requestId, 'reject_once', '请根据以下批注修改上述方案：1. 「X」— 改成 Y');
-    const resp = written.find((w) => w.type === 'control_response') as { response?: { response?: Json } } | undefined;
+    h.adapter.answerPermission(req.requestId, 'reject_once', '请根据以下批注修改上述方案：1. 「X」— 改成 Y');
+    const resp = h.written.find((w) => w.type === 'control_response') as { response?: { response?: Json } } | undefined;
     expect(resp?.response?.response).toMatchObject({
       behavior: 'deny',
       message: '请根据以下批注修改上述方案：1. 「X」— 改成 Y',
     });
-    expect(events.some((e) => e.type === 'permission.resolved' && e.optionId === 'reject_once')).toBe(true);
-    await adapter.dispose();
+    expect(h.events.some((e) => e.type === 'permission.resolved' && e.optionId === 'reject_once')).toBe(true);
+    await h.adapter.dispose();
   });
 });
 
@@ -742,17 +760,13 @@ describe('ClaudeAdapter 计划文本不进待办槽', () => {
 
 /**
  * AskUserQuestion 提问流单测：can_use_tool 控制请求 → 逐问出提问卡 →
- * 收齐后 allow + updatedInput.answers 注入。挂假 child 捕获 stdin 写出的
+ * 收齐后 allow + updatedInput.answers 注入。经 `createFakeClaudeSession` 捕获 stdin 写出的
  * control_response（不经真实子进程）。
  */
-function makeAdapterWithStdin(): { adapter: ClaudeAdapter; as: AdapterInternals; events: EngineEvent[]; written: Json[] } {
-  const events: EngineEvent[] = [];
-  const written: Json[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  (adapter as unknown as { child: unknown }).child = {
-    stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-  };
-  return { adapter, as: adapter as unknown as AdapterInternals, events, written };
+async function makeAdapterWithStdin(options: FakeClaudeSessionOptions = {}): Promise<FakeTurnHarness> {
+  const h = makeTurnHarness(options);
+  await h.session.start();
+  return h;
 }
 
 const ASK_INPUT = {
@@ -774,7 +788,7 @@ const ASK_INPUT = {
   ],
 };
 
-function driveAskUser(as: AdapterInternals, input: unknown = ASK_INPUT): void {
+function driveAskUser(as: StreamHandle, input: unknown = ASK_INPUT): void {
   as.handleLine(line({
     type: 'control_request',
     request_id: 'cli-req-1',
@@ -792,7 +806,7 @@ const lastControlResponse = (written: Json[]) => {
 
 describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   it('逐问出卡：第一问带 (1/2) 前缀，选项 = label + 跳过，header/说明进 body', async () => {
-    const { adapter, as, events } = makeAdapterWithStdin();
+    const { adapter, as, events } = await makeAdapterWithStdin();
     driveAskUser(as);
     const reqs = permRequests(events);
     expect(reqs).toHaveLength(1);
@@ -806,7 +820,7 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   });
 
   it('选项作答推进下一问；note 原文作答收齐后 allow + answers 注入', async () => {
-    const { adapter, as, events, written } = makeAdapterWithStdin();
+    const { adapter, as, events, written } = await makeAdapterWithStdin();
     driveAskUser(as);
     const first = permRequests(events)[0]!;
     adapter.answerPermission(first.requestId, '暂不做');
@@ -826,7 +840,7 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   });
 
   it('跳过 = 整单拒绝：回 deny，未出卡的子问题一并清账', async () => {
-    const { adapter, as, events, written } = makeAdapterWithStdin();
+    const { adapter, as, events, written } = await makeAdapterWithStdin();
     driveAskUser(as);
     const first = permRequests(events)[0]!;
     adapter.answerPermission(first.requestId, 'skip');
@@ -837,7 +851,7 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   });
 
   it('结构不符（无可解析子问题）退回普通权限卡兜底', async () => {
-    const { adapter, as, events } = makeAdapterWithStdin();
+    const { adapter, as, events } = await makeAdapterWithStdin();
     driveAskUser(as, { questions: [] });
     const reqs = permRequests(events);
     expect(reqs).toHaveLength(1);
@@ -846,7 +860,7 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   });
 
   it('多选题：卡片带 multiSelect 标记，数组作答 join 注入', async () => {
-    const { adapter, as, events, written } = makeAdapterWithStdin();
+    const { adapter, as, events, written } = await makeAdapterWithStdin();
     driveAskUser(as, {
       questions: [
         {
@@ -870,7 +884,7 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   });
 
   it('回上一题：Q2 回切 → Q2 收卡、Q1 同 requestId 重出，改答后 answers 是新值', async () => {
-    const { adapter, as, events, written } = makeAdapterWithStdin();
+    const { adapter, as, events, written } = await makeAdapterWithStdin();
     driveAskUser(as);
     const first = permRequests(events)[0]!;
     expect(first.canBack).toBe(false);
@@ -905,13 +919,8 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   });
 
   it('yolo 也出卡：提问不是权限门（bypassPermissions 空答事故回归）', async () => {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', permissionMode: 'yolo' }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    (adapter as unknown as AdapterInternals).handleLine(line({
+    const { adapter, as, events, written } = await makeAdapterWithStdin({ permissionMode: 'yolo' });
+    as.handleLine(line({
       type: 'control_request',
       request_id: 'cli-req-9',
       request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: ASK_INPUT },
@@ -931,13 +940,8 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
   });
 
   it('无人值守：不出卡，空答放行（防赛马死锁）', async () => {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', unattended: true }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    (adapter as unknown as AdapterInternals).handleLine(line({
+    const { adapter, as, events, written } = await makeAdapterWithStdin({ unattended: true });
+    as.handleLine(line({
       type: 'control_request',
       request_id: 'cli-req-10',
       request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: ASK_INPUT },
@@ -952,11 +956,9 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
 
 describe('ClaudeAdapter system prompt 注入（--append-system-prompt）', () => {
   it('systemPrompt 注入为 spawn flag（追加语义）', async () => {
-    const events: EngineEvent[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', systemPrompt: '【工具提示】hint' }, (e) => events.push(e));
-    // 私有 spawn 参数构造（测试私有面，同 AdapterInternals 模式）。
-    const withSpawn = adapter as unknown as { buildSpawnArgs(): string[] };
-    const args = withSpawn.buildSpawnArgs();
+    const { session, adapter } = makeTurnHarness({ systemPrompt: '【工具提示】hint' });
+    await session.start();
+    const args = session.spawnCalls[0]!.args;
     const idx = args.indexOf('--append-system-prompt');
     expect(idx).toBeGreaterThan(-1);
     expect(args[idx + 1]).toBe('【工具提示】hint');
@@ -964,11 +966,9 @@ describe('ClaudeAdapter system prompt 注入（--append-system-prompt）', () =>
   });
 
   it('无 systemPrompt 不注入 flag', async () => {
-    const events: EngineEvent[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-    // 私有 spawn 参数构造（测试私有面，同 AdapterInternals 模式）。
-    const withSpawn = adapter as unknown as { buildSpawnArgs(): string[] };
-    const args = withSpawn.buildSpawnArgs();
+    const { session, adapter } = makeTurnHarness();
+    await session.start();
+    const args = session.spawnCalls[0]!.args;
     expect(args).not.toContain('--append-system-prompt');
     await adapter.dispose();
   });
@@ -983,35 +983,28 @@ describe('ClaudeAdapter system prompt 注入（--append-system-prompt）', () =>
  * 覆盖三条路径：manual /compact（text.delta 文案 + usage.update）、
  * auto-compact（tool.upsert 卡 + usage.update）、post 缺失（used=0 兜底清假红）。
  */
-type CompactInternals = AdapterInternals & {
-  compactPromptActive: boolean;
-  compactStatusSeen: boolean;
-  lastContextSize: number;
-  lastApiInputTokens: number;
-  turnId: number;
-};
-
-function makeCompactAdapter(): { adapter: ClaudeAdapter; as: CompactInternals; events: EngineEvent[] } {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  return { adapter, as: adapter as unknown as CompactInternals, events };
+async function startCompactTurn(h: FakeTurnHarness): Promise<{ promise: Promise<void> }> {
+  const promise = h.adapter.compact();
+  await Promise.resolve();
+  await Promise.resolve();
+  return { promise };
 }
 
 const usageUpdates = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'usage.update' }> => e.type === 'usage.update');
 
 describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
-  it.each(['compact_boundary', 'compact_result'])('manual %s：真实 SDK snake_case 数值展示、分段与水位回填', (subtype) => {
-    const { as, events } = makeCompactAdapter();
-    as.compactPromptActive = true;
-    as.lastContextSize = 1_000_000;
-    as.lastApiInputTokens = 249896;
-    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
-    as.handleLine(line({
+  it.each(['compact_boundary', 'compact_result'])('manual %s：真实 SDK snake_case 数值展示、分段与水位回填', async (subtype) => {
+    const h = makeTurnHarness();
+    const p = await startCompactTurn(h);
+    h.adapter.setContextWindow(1_000_000);
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 249896 } } } }));
+    h.as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    h.as.handleLine(line({
       type: 'system', subtype,
       compact_metadata: { trigger: 'manual', pre_tokens: 249896, post_tokens: 14554 },
     }));
-    const ups = upserts(events);
+    const ups = upserts(h.events);
     expect(ups).toContainEqual(expect.objectContaining({
       toolKind: 'compact',
       status: 'in_progress',
@@ -1022,14 +1015,18 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
       status: 'completed',
       title: '已压缩上下文：250k (25.0%) → 14.6k (1.5%) · 释放 235k (23.5%)',
     }));
-    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
-     expect(usageUpdates(events)).toMatchObject([{ used: 14554, size: 1_000_000 }]);
-     expect(as.lastApiInputTokens).toBe(14554);
-   });
+    expect(h.events.some((e) => e.type === 'text.delta')).toBe(false);
+    expect(usageUpdates(h.events)).toMatchObject([{ used: 14554, size: 1_000_000 }]);
+    // 随后 empty result 沿用的是回填后的 14554（而不是压缩前的 249896）。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p.promise;
+    expect(usageUpdates(h.events).at(-1)).toMatchObject({ used: 14554, size: 1_000_000 });
+    await h.adapter.dispose();
+  });
 
-  it.each(['compact_boundary', 'compact_result'])('auto %s：SDK snake_case 更新工具标题与水位，不污染正文', (subtype) => {
-    const { as, events } = makeCompactAdapter();
-    as.lastContextSize = 1_000_000;
+  it.each(['compact_boundary', 'compact_result'])('auto %s：SDK snake_case 更新工具标题与水位，不污染正文', async (subtype) => {
+    const { adapter, as, events } = makeAdapter();
+    adapter.setContextWindow(1_000_000);
     as.handleLine(line({
       type: 'system', subtype,
       compact_metadata: { trigger: 'auto', pre_tokens: 167746, post_tokens: 12797 },
@@ -1039,80 +1036,87 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
     }]);
     expect(events.some((e) => e.type === 'text.delta')).toBe(false);
     expect(usageUpdates(events)).toMatchObject([{ used: 12797 }]);
+    await adapter.dispose();
   });
 
-  it('SDK post_tokens 为 0 是有效值，不回退陈旧 camelCase 数据', () => {
-    const { as, events } = makeCompactAdapter();
-    as.compactPromptActive = true;
-    as.handleLine(line({
+  it('SDK post_tokens 为 0 是有效值，不回退陈旧 camelCase 数据', async () => {
+    const h = makeTurnHarness();
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({
       type: 'system', subtype: 'compact_boundary',
       compact_metadata: { pre_tokens: 1000, post_tokens: 0 },
       compactMetadata: { preTokens: 2000, postTokens: 500 },
     }));
-    expect(upserts(events)).toContainEqual(expect.objectContaining({
+    expect(upserts(h.events)).toContainEqual(expect.objectContaining({
       toolKind: 'compact',
       status: 'completed',
       title: '已压缩上下文：1.0k → 0 tokens · 释放 1.0k',
     }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p.promise;
+    await h.adapter.dispose();
   });
-  it.each([undefined, -1, 'invalid'])('SDK 缺失/无效 post_tokens=%s 不捏造压缩后数值', (post) => {
-    const { as, events } = makeCompactAdapter();
-    as.compactPromptActive = true;
-    as.handleLine(line({
+  it.each([undefined, -1, 'invalid'])('SDK 缺失/无效 post_tokens=%s 不捏造压缩后数值', async (post) => {
+    const h = makeTurnHarness();
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({
       type: 'system', subtype: 'compact_boundary',
       compact_metadata: { pre_tokens: 249896, post_tokens: post },
     }));
-    expect(upserts(events)).toContainEqual(expect.objectContaining({
+    expect(upserts(h.events)).toContainEqual(expect.objectContaining({
       toolKind: 'compact',
       status: 'completed',
       title: '已压缩上下文',
     }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p.promise;
+    await h.adapter.dispose();
   });
-  it('manual /compact：compact_boundary 后立即发 usage.update(used=postTokens)', () => {
-    const { adapter, as, events } = makeCompactAdapter();
-    // 模拟压缩前满窗状态：lastContextSize 已知、lastApiInputTokens 接近上限。
-    as.lastContextSize = 1_000_000;
-    as.lastApiInputTokens = 1_261_000;
-    as.compactPromptActive = true;
-    as.handleLine(line({
+  it('manual /compact：compact_boundary 后立即发 usage.update(used=postTokens)', async () => {
+    const h = makeTurnHarness();
+    h.adapter.setContextWindow(1_000_000);
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 1_261_000 } } } }));
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'compact_boundary',
       compactMetadata: { preTokens: 1_261_000, postTokens: 4_500 },
     }));
-    const ups = usageUpdates(events);
+    const ups = usageUpdates(h.events);
     expect(ups).toHaveLength(1);
     expect(ups[0]!.used).toBe(4_500);
     expect(ups[0]!.size).toBe(1_000_000);
-    // lastApiInputTokens 被回灌成压缩后读数 —— 下一回合 result handler 不再沿用陈旧高位。
-    expect(as.lastApiInputTokens).toBe(4_500);
-    void adapter;
+    // 下一回合 empty result 沿用的是回灌后读数 4_500，不再沿用陈旧高位。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p.promise;
+    expect(usageUpdates(h.events).at(-1)?.used).toBe(4_500);
+    await h.adapter.dispose();
   });
 
-  it('auto-compact：compact_boundary 同样回灌 usage.update', () => {
-    const { adapter, as, events } = makeCompactAdapter();
-    as.lastContextSize = 1_000_000;
-    as.lastApiInputTokens = 920_000;
-    as.compactPromptActive = false; // 普通回合内引擎自发压缩
-    as.handleLine(line({
+  it('auto-compact：compact_boundary 同样回灌 usage.update', async () => {
+    const h = makeTurnHarness();
+    h.adapter.setContextWindow(1_000_000);
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 920_000 } } } }));
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'compact_boundary',
       compactMetadata: { preTokens: 920_000, postTokens: 180_000 },
     }));
-    const ups = usageUpdates(events);
+    const ups = usageUpdates(h.events);
     expect(ups).toHaveLength(1);
     expect(ups[0]!.used).toBe(180_000);
     expect(ups[0]!.size).toBe(1_000_000);
-    expect(as.lastApiInputTokens).toBe(180_000);
     // 工具卡仍照常出（解释 ContextRing 骤降）。
-    expect(upserts(events)).toHaveLength(1);
-    void adapter;
+    expect(upserts(h.events)).toHaveLength(1);
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(usageUpdates(h.events).at(-1)?.used).toBe(180_000);
+    await h.adapter.dispose();
   });
 
-  it('compact_result 子类型同样回灌（auto-compact 兼容变体）', () => {
-    const { adapter, as, events } = makeCompactAdapter();
-    as.lastContextSize = 1_000_000;
-    as.lastApiInputTokens = 950_000;
-    as.compactPromptActive = false;
+  it('compact_result 子类型同样回灌（auto-compact 兼容变体）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    adapter.setContextWindow(1_000_000);
+    as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 950_000 } } } }));
     as.handleLine(line({
       type: 'system',
       subtype: 'compact_result',
@@ -1121,91 +1125,93 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
     const ups = usageUpdates(events);
     expect(ups).toHaveLength(1);
     expect(ups[0]!.used).toBe(200_000);
-    expect(as.lastApiInputTokens).toBe(200_000);
-    void adapter;
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(usageUpdates(events).at(-1)?.used).toBe(200_000);
+    await adapter.dispose();
   });
 
-  it('postTokens 缺失：清零内部读数并发 usage.update(used=0)，ContextRing 不残留假红', () => {
-    const { adapter, as, events } = makeCompactAdapter();
-    as.lastContextSize = 1_000_000;
-    as.lastApiInputTokens = 1_261_000; // 陈旧高位 —— 必须被清掉
-    as.compactPromptActive = true;
-    as.handleLine(line({
+  it('postTokens 缺失：清零内部读数并发 usage.update(used=0)，ContextRing 不残留假红', async () => {
+    const h = makeTurnHarness();
+    h.adapter.setContextWindow(1_000_000);
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 1_261_000 } } } }));
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'compact_boundary',
       // 旧版 CLI / 反向代理剥掉 compactMetadata
     }));
-    // 代理剥 metadata 场景（2026-08-13 实测）：旧实现不发 usage.update，
-    // ContextRing 残留压缩前高位假红，直到下一条 assistant message.usage
-    // 才刷新 —— 现立即发 used=0 清环（真实占用未知，宁可短暂显 0）。
-    const ups = usageUpdates(events);
+    // 代理剥 metadata 场景（2026-08-13 实测）：立即发 used=0 清环。
+    const ups = usageUpdates(h.events);
     expect(ups).toHaveLength(1);
     expect(ups[0]!.used).toBe(0);
     expect(ups[0]!.size).toBe(1_000_000);
-    // 关键断言：陈旧高位被清零，下一条 assistant message.usage 自然覆盖。
-    expect(as.lastApiInputTokens).toBe(0);
-    void adapter;
+    // 关键断言：陈旧高位已清零，随后 empty result 不会再吐出 1_261_000。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p.promise;
+    expect(usageUpdates(h.events)).toHaveLength(1);
+    await h.adapter.dispose();
   });
 
-  it('postTokens 缺失且 lastContextSize 未知（=0）：只清零内部读数，usage.update 带 used=0', () => {
-    const { adapter, as, events } = makeCompactAdapter();
-    as.lastContextSize = 0; // 尚未收到 result.modelUsage.contextWindow
-    as.lastApiInputTokens = 1_261_000;
-    as.compactPromptActive = true;
-    as.handleLine(line({
+  it('postTokens 缺失且 lastContextSize 未知（=0）：只清零内部读数，usage.update 带 used=0', async () => {
+    const h = makeTurnHarness();
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 1_261_000 } } } }));
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'compact_boundary',
       // 反向代理剥掉 compactMetadata，且无 postTokens 可回灌
     }));
-    // 适配器**无条件发**（size 交 0，由 SessionManager 用本会话已知窗口补齐）；
-    // 「清零内部读数」这条不变 —— 下一条 assistant message.usage 自然覆盖。
-    expect(usageUpdates(events)).toMatchObject([{ used: 0, size: 0 }]);
-    expect(as.lastApiInputTokens).toBe(0);
-    void adapter;
+    expect(usageUpdates(h.events)).toMatchObject([{ used: 0, size: 0 }]);
+    // 确认陈旧读数已清零：empty result 不会补发旧值。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p.promise;
+    expect(usageUpdates(h.events)).toHaveLength(1);
+    await h.adapter.dispose();
   });
 
-  it('lastContextSize 未知（=0）：仍发 usage.update（size 交 SessionManager 补）', () => {
-    // 原断言是「不发」——理由是 size=0 会污染 chatStore（chatStore 原样存 size）。
-    // 2026-09-20 手机端实测证明那条 guard 的代价更大：反向代理剥掉 modelUsage 时
-    // lastContextSize 恒 0 → 压缩回灌被整条吞掉 → 压缩卡片已显示释放、占用指示却停在
-    // **压缩前的高位**（正是 applyCompactTokens 注释里说要避免的那种假红）。
-    // 现改为「适配器无条件发、SessionManager 负责补窗口」（见其 usage.update 分支：
-    // 已知窗口就改写事件补齐，完全未知则整条不发 + 异步解析一次窗口再补发）。
-    const { adapter, as, events } = makeCompactAdapter();
-    as.lastContextSize = 0; // 尚未收到 result.modelUsage.contextWindow
-    as.lastApiInputTokens = 1_261_000;
-    as.compactPromptActive = true;
-    as.handleLine(line({
+  it('lastContextSize 未知（=0）：仍发 usage.update（size 交 SessionManager 补）', async () => {
+    const h = makeTurnHarness();
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 1_261_000 } } } }));
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'compact_boundary',
       compactMetadata: { preTokens: 1_261_000, postTokens: 4_500 },
     }));
-    expect(usageUpdates(events)).toMatchObject([{ used: 4_500, size: 0 }]);
-    // lastApiInputTokens 仍被回灌 —— 下一回合 result handler 拿到 contextWindow 后会带这个 used 出去。
-    expect(as.lastApiInputTokens).toBe(4_500);
-    void adapter;
+    expect(usageUpdates(h.events)).toMatchObject([{ used: 4_500, size: 0 }]);
+    // 随后带上 modelUsage 窗口时，沿用的是回灌的 4_500。
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      usage: {},
+      modelUsage: { m: { contextWindow: 1_000_000 } },
+    }));
+    await p.promise;
+    expect(usageUpdates(h.events).at(-1)).toMatchObject({ used: 4_500, size: 1_000_000 });
+    await h.adapter.dispose();
   });
 
-  it('★ 主进程下发窗口后：usage.update 带 size、压缩卡片恢复百分比（代理剥 modelUsage 的兜底）', () => {
-    const { adapter, as, events } = makeCompactAdapter();
-    // 协议里学不到窗口（反向代理剥掉 result.modelUsage）→ 恒 0
-    as.lastContextSize = 0;
-    as.compactPromptActive = true;
-    as.lastApiInputTokens = 1_261_000;
+  it('★ 主进程下发窗口后：usage.update 带 size、压缩卡片恢复百分比（代理剥 modelUsage 的兜底）', async () => {
+    const h = makeTurnHarness();
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 1_261_000 } } } }));
     // 主进程从模型目录/习得表解析到窗口后下发（见 EngineAdapter.setContextWindow）
-    adapter.setContextWindow(1_000_000);
-    as.handleLine(line({
+    h.adapter.setContextWindow(1_000_000);
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'compact_boundary',
       compactMetadata: { preTokens: 1_261_000, postTokens: 4_500 },
     }));
     // ① 更新带上了真实窗口（下游 ContextRing / 手机端 runtime 不再是 size=0）
-    expect(usageUpdates(events)).toMatchObject([{ used: 4_500, size: 1_000_000 }]);
+    expect(usageUpdates(h.events)).toMatchObject([{ used: 4_500, size: 1_000_000 }]);
     // ② 卡片恢复百分比形态（无窗口时只有干数字「798k → 11.9k tokens · 释放 …」）
-    const title = upserts(events).at(-1)!.title!;
+    const title = upserts(h.events).at(-1)!.title!;
     expect(title).toMatch(/\d+(\.\d+)?%/);
     expect(title).not.toContain('tokens ·');
-    void adapter;
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p.promise;
+    await h.adapter.dispose();
   });
 });
 
@@ -1220,27 +1226,24 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
  * 顶成「压缩失败」。
  */
 describe('ClaudeAdapter compact 卡兜底收尾', () => {
-  type CompactCloseInternals = CompactInternals & { promptActive: boolean };
   const compactCards = (events: EngineEvent[]) => upserts(events).filter((e) => e.toolKind === 'compact');
 
-  const openCompactCard = (as: CompactCloseInternals): void => {
-    as.promptActive = true;
-    as.compactPromptActive = true;
-    as.turnId = 9;
-    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+  const openCompactCard = async (h: FakeTurnHarness): Promise<{ promise: Promise<void> }> => {
+    const p = await startCompactTurn(h);
+    h.as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    return p;
   };
 
-  it('★ 压缩回合 error 收尾（上游 400 超窗实测形态）：卡收 failed，不停在进行中', () => {
-    const { as, events } = makeCompactAdapter();
-    const internals = as as unknown as CompactCloseInternals;
-    openCompactCard(internals);
-    const open = compactCards(events);
+  it('★ 压缩回合 error 收尾（上游 400 超窗实测形态）：卡收 failed，不停在进行中', async () => {
+    const h = makeTurnHarness();
+    const p = await openCompactCard(h);
+    const open = compactCards(h.events);
     expect(open).toMatchObject([{ status: 'in_progress' }]);
     // 合成 id 必须跨适配器代唯一（随机取号）：只钉「同轮四帧同 id」契约，不钉字面量。
     const cardId = open[0]!.toolCallId;
     expect(cardId).toMatch(/^compact-[0-9a-f-]{36}$/);
 
-    as.handleLine(line({
+    h.as.handleLine(line({
       type: 'result',
       subtype: 'success',
       is_error: true,
@@ -1248,22 +1251,23 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
       usage: {},
       result: "API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1153198 tokens (1121198 in the messages, 32000 in the completion).",
     }));
+    await p.promise;
 
-    const cards = compactCards(events);
+    const cards = compactCards(h.events);
     expect(cards.at(-1)).toMatchObject({ toolCallId: cardId, status: 'failed', title: '上下文压缩失败' });
     // 进行中帧只此一帧，之后必被终态覆盖（渲染层 upsert 同 id）
     expect(cards.filter((c) => c.status === 'in_progress')).toHaveLength(1);
+    await h.adapter.dispose();
   });
 
-  it('★ status{compact_result:failed} 直接收 failed 卡并回灌真值（CLI 2.1.274 实测：失败后照发 result success，此前只能靠兜底收成 canceled）', () => {
-    const { as, events } = makeCompactAdapter();
-    const internals = as as unknown as CompactCloseInternals;
-    openCompactCard(internals);
-    const cardId = compactCards(events)[0]!.toolCallId;
+  it('★ status{compact_result:failed} 直接收 failed 卡并回灌真值（CLI 2.1.274 实测：失败后照发 result success，此前只能靠兜底收成 canceled）', async () => {
+    const h = makeTurnHarness();
     // 环上是另一条路由的陈旧读数（2026-09-30 实测同会话两条路由差 1.86×）。
-    as.lastContextSize = 1_048_576;
-    as.lastApiInputTokens = 602_400;
-    as.handleLine(line({
+    h.adapter.setContextWindow(1_048_576);
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 602_400 } } } }));
+    const p = await openCompactCard(h);
+    const cardId = compactCards(h.events)[0]!.toolCallId;
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'status',
       status: null,
@@ -1272,141 +1276,134 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
         "Error during compaction: API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1158168 tokens (1126168 in the messages, 32000 in the completion). Please reduce the length of the messages or completion.",
     }));
     // CLI 失败后照发 result{subtype:'success'} → 回合正常闭合。
-    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: {} }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: {} }));
+    await p.promise;
 
-    const cards = compactCards(events);
+    const cards = compactCards(h.events);
     expect(cards.map((c) => c.status)).toEqual(['in_progress', 'failed']);
     expect(cards.at(-1)).toMatchObject({ toolCallId: cardId, status: 'failed', title: '上下文压缩失败' });
     // 拒收文案里的 token 数是这份路由下唯一可信的上下文真值 → 回灌占用环
-    //（size 交 0，窗口由 SessionManager 补齐，与 provider error 收口同口径）。
-    const ups = usageUpdates(events);
+    const ups = usageUpdates(h.events);
     expect(ups[0]).toMatchObject({ used: 1_126_168, size: 0 });
     // result 帧的 usage 兜底不得把压缩前的陈旧读数顶回来。
     expect(ups.at(-1)).toMatchObject({ used: 1_126_168 });
-    expect(as.lastApiInputTokens).toBe(1_126_168);
     // 不发 error 事件：回合本身没报错，turnError 悬挂会误派失败通知 + 污染下一回合。
-    expect(events.some((e) => e.type === 'error')).toBe(false);
-    expect(turnEnded(events).at(-1)?.stopReason).toBe('background');
+    expect(h.events.some((e) => e.type === 'error')).toBe(false);
+    expect(turnEnded(h.events).at(-1)?.stopReason).toBe('background');
+    await h.adapter.dispose();
   });
 
-  it('压缩回合正常结束却没压缩结果（消息不足类）：收 canceled「未发生压缩」', () => {
-    const { as, events } = makeCompactAdapter();
-    const internals = as as unknown as CompactCloseInternals;
-    openCompactCard(internals);
-    const open = compactCards(events);
-    const cardId = open[0]!.toolCallId;
-    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+  it('压缩回合正常结束却没压缩结果（消息不足类）：收 canceled「未发生压缩」', async () => {
+    const h = makeTurnHarness();
+    const p = await openCompactCard(h);
+    const cardId = compactCards(h.events)[0]!.toolCallId;
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+    await p.promise;
 
-    expect(compactCards(events).at(-1)).toMatchObject({ toolCallId: cardId, status: 'canceled', title: '未发生压缩' });
+    expect(compactCards(h.events).at(-1)).toMatchObject({ toolCallId: cardId, status: 'canceled', title: '未发生压缩' });
+    await h.adapter.dispose();
   });
 
-  it('★ 两次压缩（模拟适配器代重建后局部 turnId 重计）绝不共用同一卡 id —— 2026-10-02 事故回归', () => {
-    // 事故形态：适配器代重建后局部 turnId 从 1 重计，`compact-<turnId>` 撞上几天前
-    // 的旧卡；messageFold 只按 toolCallId 认卡 → 新压缩被并进旧卡、正文看不到新卡。
-    // 这里用两个独立适配器实例（各自局部 turnId 都从 1 起）模拟两代。
-    const first = makeCompactAdapter();
-    const fi = first.as as unknown as CompactCloseInternals;
-    fi.promptActive = true;
-    fi.compactPromptActive = true;
-    fi.turnId = 1;
-    fi.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
-    fi.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+  it('★ 两次压缩（模拟适配器代重建后局部 turnId 重计）绝不共用同一卡 id —— 2026-10-02 事故回归', async () => {
+    const first = makeTurnHarness();
+    const p1 = await openCompactCard(first);
+    first.as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    first.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p1.promise;
     const idA = compactCards(first.events)[0]!.toolCallId;
 
-    const second = makeCompactAdapter();
-    const si = second.as as unknown as CompactCloseInternals;
-    si.promptActive = true;
-    si.compactPromptActive = true;
-    si.turnId = 1; // 同局部号 —— 旧实现必然撞号
-    si.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
-    si.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
+    const second = makeTurnHarness();
+    const p2 = await openCompactCard(second);
+    second.as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
+    second.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p2.promise;
     const idB = compactCards(second.events)[0]!.toolCallId;
 
     expect(idA).not.toBe(idB);
     // 两代的同轮四帧仍各自同 id 配对（in_progress → completed 就地刷新）。
     expect(compactCards(first.events).map((c) => c.toolCallId)).toEqual([idA, idA]);
     expect(compactCards(second.events).map((c) => c.toolCallId)).toEqual([idB, idB]);
-    void first.adapter; void second.adapter;
+    await first.adapter.dispose();
+    await second.adapter.dispose();
   });
-  it('★ auto-compact：换回合（turnId 递增）必须换号（防跨回合并卡）', () => {
-    const { as, events } = makeCompactAdapter();
-    as.lastContextSize = 1_000_000;
-    as.compactPromptActive = false;
-    as.turnId = 7;
-    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
-    as.turnId = 8;
-    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 500_000, post_tokens: 5_000 } }));
-    const ids = compactCards(events).map((c) => c.toolCallId);
+  it('★ auto-compact：换回合（turnId 递增）必须换号（防跨回合并卡）', async () => {
+    const h = makeTurnHarness();
+    h.adapter.setContextWindow(1_000_000);
+    const t1 = await h.startTurn('turn 1');
+    h.as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    const t2 = await h.startTurn('turn 2');
+    h.as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 500_000, post_tokens: 5_000 } }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t2.promise;
+
+    const ids = compactCards(h.events).map((c) => c.toolCallId);
     expect(ids).toHaveLength(2);
     expect(ids[0]).not.toBe(ids[1]);
     expect(ids.every((id) => /^auto-compact-[0-9a-f-]{36}$/.test(id))).toBe(true);
+    await h.adapter.dispose();
   });
-  it('★ auto-compact：同回合 boundary + result 双至必须并成一张卡（同 id），且与手动卡不共用 id', () => {
-    // 契约（见 ClaudeAdapter.autoCompactCardIdFor 注释）：自动压缩走普通回合，无配对
-    // 回合边界，但 CLI 变体可能同回合双发 compact_boundary 与 compact_result ——
-    // 若每帧新取号就会刷出两张卡（旧实现的 `auto-compact-<turnId>` 同回合天然同号）。
-    const { as, events } = makeCompactAdapter();
-    as.lastContextSize = 1_000_000;
-    as.compactPromptActive = false; // 普通回合内引擎自发压缩
-    as.turnId = 4;
-    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
-    as.handleLine(line({ type: 'system', subtype: 'compact_result', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
-    const autoIds = compactCards(events).map((c) => c.toolCallId);
+  it('★ auto-compact：同回合 boundary + result 双至必须并成一张卡（同 id），且与手动卡不共用 id', async () => {
+    const h = makeTurnHarness();
+    h.adapter.setContextWindow(1_000_000);
+    const t1 = await h.startTurn('normal turn');
+    h.as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    h.as.handleLine(line({ type: 'system', subtype: 'compact_result', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+    const autoIds = compactCards(h.events).map((c) => c.toolCallId);
     expect(autoIds).toHaveLength(2);
     expect(autoIds[0]).toBe(autoIds[1]); // 同回合双帧并一张卡
     expect(autoIds[0]).toMatch(/^auto-compact-[0-9a-f-]{36}$/);
 
     // 手动卡命名空间必须独立：把同一实例切到手动压缩回合，取号不得与 auto 相同。
-    as.compactPromptActive = true;
-    as.compactStatusSeen = false;
-    as.turnId = 5;
-    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
-    const manualIds = compactCards(events).map((c) => c.toolCallId);
+    const p2 = await openCompactCard(h);
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p2.promise;
+    const manualIds = compactCards(h.events).map((c) => c.toolCallId);
     const lastManual = manualIds[manualIds.length - 1]!;
     expect(lastManual).toMatch(/^compact-[0-9a-f-]{36}$/);
     expect(lastManual).not.toBe(autoIds[0]);
+    await h.adapter.dispose();
   });
-  it('★ 同一适配器实例内连续两次压缩（turnId 递增）也必须换新卡 id —— 键控回归锚点', () => {
-    // 为什么单列：上一条用例用两个**独立实例**，即使实现退化成「字段只取号一次、
-    // 从不换号」（memo 不按 turnId 键控），两实例各持自己的字段仍会取到不同 id ——
-    // 假绿。只有**同一实例 + turnId 递增**这条路径能钉死「换回合必须换号」。
-    const { as, events } = makeCompactAdapter();
-    const internals = as as unknown as CompactCloseInternals;
-    internals.promptActive = true;
-    internals.compactPromptActive = true;
+  it('★ 同一适配器实例内连续两次压缩（turnId 递增）也必须换新卡 id —— 键控回归锚点', async () => {
+    const h = makeTurnHarness();
+    const p1 = await openCompactCard(h);
+    h.as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p1.promise;
+    const firstIds = compactCards(h.events).map((c) => c.toolCallId);
 
-    internals.turnId = 1;
-    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
-    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
-    const firstIds = compactCards(events).map((c) => c.toolCallId);
-
-    internals.turnId = 2; // 下一回合（真实路径由 prompt() 的 ++turnId 推进）
-    internals.compactStatusSeen = false; // prompt() 每回合复位该闩（直驱 handleLine 需手工镜像）
-    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
-    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
-    const all = compactCards(events);
+    const p2 = await openCompactCard(h);
+    h.as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p2.promise;
+    const all = compactCards(h.events);
     const secondIds = all.slice(firstIds.length).map((c) => c.toolCallId);
 
     expect(firstIds).toEqual([firstIds[0], firstIds[0]]); // 同回合两帧同 id
     expect(secondIds).toEqual([secondIds[0], secondIds[0]]);
     expect(secondIds[0]).not.toBe(firstIds[0]); // 换回合必须换号（撞号即本缺陷）
-    void internals;
+    await h.adapter.dispose();
   });
-  it('正常压缩路径不被兜底覆盖：compact_boundary 的完成帧是最后一帧', () => {
-    const { as, events } = makeCompactAdapter();
-    const internals = as as unknown as CompactCloseInternals;
-    openCompactCard(internals);
-    as.lastContextSize = 1_000_000;
-    as.handleLine(line({
+  it('正常压缩路径不被兜底覆盖：compact_boundary 的完成帧是最后一帧', async () => {
+    const h = makeTurnHarness();
+    h.adapter.setContextWindow(1_000_000);
+    const p = await openCompactCard(h);
+    h.as.handleLine(line({
       type: 'system',
       subtype: 'compact_boundary',
       compact_metadata: { trigger: 'manual', pre_tokens: 249896, post_tokens: 14554 },
     }));
-    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+    await p.promise;
 
-    const cards = compactCards(events);
+    const cards = compactCards(h.events);
     expect(cards.map((c) => c.status)).toEqual(['in_progress', 'completed']);
     expect(cards.at(-1)!.title).toContain('已压缩上下文');
+    await h.adapter.dispose();
   });
 });
 
@@ -1419,37 +1416,37 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
  * 成回合累计值（多工具循环回合轻易 >1M），ContextRing 假红撑满。
  */
 describe('ClaudeAdapter stream_event 单次 usage 提取', () => {
-  type UsageInternals = AdapterInternals & { lastApiInputTokens: number };
-  const internals = (a: ClaudeAdapter): UsageInternals => a as unknown as UsageInternals;
-
   it('message_delta 带真实 usage（MiniMax 形态）：更新单次占用，全零 message_start 不生效', async () => {
-    const { adapter, as } = makeAdapter();
-    const priv = internals(adapter);
-    // MiniMax 形态：message_start 全零 —— 不得更新
+    const { adapter, as, events } = makeAdapter();
+    adapter.setContextWindow(1_000_000);
+    // MiniMax 形态：message_start 全零 —— 不得更新（随后空 result 不产 usage.update）
     as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 0, output_tokens: 0 } } } }));
-    expect(priv.lastApiInputTokens).toBe(0);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(usageUpdates(events)).toHaveLength(0);
     // 流末 message_delta 携带全量 usage（实测 in=21583 cacheRead=128）
     as.handleLine(line({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { input_tokens: 21_583, output_tokens: 104, cache_read_input_tokens: 128 } } }));
-    expect(priv.lastApiInputTokens).toBe(21_583 + 128);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(usageUpdates(events).at(-1)?.used).toBe(21_583 + 128);
     await adapter.dispose();
   });
 
   it('message_start 带真实 usage（官方 API 形态）：更新且不被只含 output 的 message_delta 冲掉', async () => {
-    const { adapter, as } = makeAdapter();
-    const priv = internals(adapter);
+    const { adapter, as, events } = makeAdapter();
+    adapter.setContextWindow(1_000_000);
     as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 31_241, cache_read_input_tokens: 1_200, cache_creation_input_tokens: 50 } } } }));
-    expect(priv.lastApiInputTokens).toBe(31_241 + 1_200 + 50);
     // 官方 message_delta 只有 output_tokens —— 输入侧为 0 不得回退读数
     as.handleLine(line({ type: 'stream_event', event: { type: 'message_delta', delta: {}, usage: { output_tokens: 87 } } }));
-    expect(priv.lastApiInputTokens).toBe(31_241 + 1_200 + 50);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(usageUpdates(events).at(-1)?.used).toBe(31_241 + 1_200 + 50);
     await adapter.dispose();
   });
 
   it('子代理 stream_event 的 usage 不混入主线程占用', async () => {
-    const { adapter, as } = makeAdapter();
-    const priv = internals(adapter);
+    const { adapter, as, events } = makeAdapter();
+    adapter.setContextWindow(1_000_000);
     as.handleLine(line({ type: 'stream_event', parent_tool_use_id: 'task-9', event: { type: 'message_delta', delta: {}, usage: { input_tokens: 5_000, cache_read_input_tokens: 100 } } }));
-    expect(priv.lastApiInputTokens).toBe(0);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(usageUpdates(events)).toHaveLength(0);
     await adapter.dispose();
   });
 });
@@ -1586,9 +1583,10 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
   });
 
   it('全生命周期：task_started + workflow_agent 聚合、主回合不被挂起、task_notification 收卡', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
+    events.length = 0;
     as.handleLine(line({
       type: 'assistant',
       message: {
@@ -1668,8 +1666,9 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
       is_error: false,
       usage: { input_tokens: 10, output_tokens: 5 },
     }));
+    await turn.promise;
     expect(turnEnded(events)).toHaveLength(1);
-    expect(t.promptActive).toBe(false);
+    expect(turn.isActive()).toBe(false);
     // 回合照常结束，但 turn.ended 必须背 backgroundPending=true（workflow 仍在跑，
     // 活性守卫靠它认出「主对话空闲 ≠ 可以杀进程」）。
     expect(turnEnded(events)[0]!.backgroundPending).toBe(true);
@@ -1695,9 +1694,9 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     // 反例锚点（2026-10-09 用户报障）：claude workflow 数百成员的 API 调用数从未入账
     // （面板 870 次全是主线程 num_turns）—— 成员 token 已含在 result.modelUsage 差分里，
     // 携带池**只补 calls**；若连 token 一起喂，本断言的零 token 段即转红（双计现形）。
-    const { adapter, as } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as } = h;
+    await h.startTurn();
     as.handleLine(line({
       type: 'assistant',
       message: {
@@ -1821,10 +1820,10 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
   });
 
   it('workflow 在跑时进程退出：卡收 canceled + 账本归零广播（活性残留不自愈则下一代被误杀）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    const int = adapter as unknown as StopInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events, session } = h;
+    const turn = await h.startTurn();
+    events.length = 0;
     as.handleLine(line({
       type: 'assistant',
       message: {
@@ -1852,7 +1851,8 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
       state: 'start', model: 'k3-256k',
     }));
     expect(bgStatus(events).map((e) => e.change)).toEqual(['started']);
-    int.handleProcessExit(1, null);
+    session.process()!.emitExit(1, null);
+    await turn.promise;
     // 在途 workflow 卡统一收 canceled（永无终态事件）。
     const canceled = upserts(events).filter((e) => e.toolCallId === 'wf-exit' && e.status === 'canceled');
     expect(canceled).toHaveLength(1);
@@ -1902,9 +1902,9 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
    * fixture —— 若适配层只认顶层帧，phases 会恒空、本用例转红。
    */
   it('2.1.287 内嵌形状：task_progress.workflow_progress[] 的 phase/agent 被聚合（顶层帧不出现）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    await h.startTurn();
     as.handleLine(line({
       type: 'assistant',
       message: {
@@ -2139,7 +2139,10 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     // task_started 被转发到父流 → 旧实现建了一张只有 call ID 的 {background:true}
     // pending 卡；终态 task_notification 只投递给子代理，父会话永远等不到 →
     // 移动端 BackgroundRail 从消息流派生，永久显示「后台任务 (2)」。
-    const { adapter, as, events } = makeAdapter();
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
+    events.length = 0;
     // 子代理转发的 tool_use：只进子代理转录，不进主时间线；其 id 会被 subagentToolUseIds 登记。
     const forwarded = (id: string) => line({
       type: 'assistant',
@@ -2156,12 +2159,10 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     expect(upserts(events).some((e) => e.toolCallId === 'sub-bash-1' || e.toolCallId === 'sub-bash-2')).toBe(false);
     // 不得动共享后台账本（没有 started 快照）。
     expect(bgStatus(events)).toHaveLength(0);
-    // 不得进回合挂起/后台登记集合。
-    const t = adapter as unknown as { asyncTaskIds: Set<string>; bgTaskToolUses: Set<string> };
-    expect(t.asyncTaskIds.has('sub-bash-1')).toBe(false);
-    expect(t.asyncTaskIds.has('sub-bash-2')).toBe(false);
-    expect(t.bgTaskToolUses.has('sub-bash-1')).toBe(false);
-    expect(t.bgTaskToolUses.has('sub-bash-2')).toBe(false);
+    // 不进回合挂起（result 到达后立即收尾，而非被 sub-bash 挂住）。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
+    expect(turnEnded(events)).toHaveLength(1);
     // 迟到终态同样不得凭空造卡/报喜。
     as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 'sub-task-1', tool_use_id: 'sub-bash-1', status: 'completed', summary: 'done' }));
     expect(upserts(events).some((e) => e.toolCallId === 'sub-bash-1')).toBe(false);
@@ -2185,14 +2186,18 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
 
   it('对照：主线程自动后台化的 local_bash 仍建背景卡并入账', async () => {
     // 防过度收窄：主线程工具（不会进 subagentToolUseIds）的 task_started 必须照旧。
-    const { adapter, as, events } = makeAdapter();
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    await h.startTurn();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'main-bash-1', name: 'Bash', input: { command: 'npm run dev' } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'main-task-1', tool_use_id: 'main-bash-1', task_type: 'local_bash', is_backgrounded: true }));
     const frames = upserts(events).filter((e) => e.toolCallId === 'main-bash-1');
     expect(frames.some((e) => e.content?.background === true)).toBe(true);
-    const t = adapter as unknown as { asyncTaskIds: Set<string>; bgTaskToolUses: Set<string> };
-    expect(t.asyncTaskIds.has('main-bash-1')).toBe(true);
-    expect(t.bgTaskToolUses.has('main-bash-1')).toBe(true);
+    // 已进 asyncTaskIds 与 bgTaskToolUses：result 会挂起回合，且 task_notification 触发 terminated 账本增量。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(turnEnded(events)).toHaveLength(0);
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 'main-task-1', tool_use_id: 'main-bash-1', status: 'completed', summary: 'stopped' }));
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
     await adapter.dispose();
   });
 
@@ -2258,9 +2263,9 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   });
 
   it('挂起链路：收卡记 terminated(pending+1)，挂起回合内 init 消费，末次 result 收尾不背挂起', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-1', content: 'Async agent launched successfully. Task ID: t-1' }] } }));
@@ -2272,11 +2277,12 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1, title: '探索' });
     // 挂起回合内的 init = 注入接续回合开始（合并播报）：消费 pending，不另起回合。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
-    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(1);
     // 末个 pending 被认领 = 账本清零：必须补发归零快照（否则渲染层「后台运行中」滞留）。
     expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     // 末次 result 收尾：backgroundPending=false —— 完成语义不再延迟。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    await turn.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     expect(ended[0]!.backgroundPending).toBe(false);
@@ -2284,13 +2290,14 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   });
 
   it('error 提前收尾带挂起快照；迟到注入回合消费 pending 后以 background/task 收尾', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
     // 回合 error 收尾（不挂起）：bgAlive=1 → turn.ended 背 backgroundPending。
     as.handleLine(line({ type: 'result', subtype: 'error', is_error: true, usage: {} }));
+    await turn.promise;
     const e1 = turnEnded(events);
     expect(e1).toHaveLength(1);
     expect(e1[0]!.stopReason).toBe('error');
@@ -2300,23 +2307,24 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
     // 空闲 init = 注入回合开始：消费 pending（护 0）+ 补发归零快照。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
-    expect(t.injectedTurnActive).toBe(true);
     expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     const e2 = turnEnded(events);
     expect(e2).toHaveLength(2);
+    expect(e2[1]!.stopReason).toBe('background');
     expect(e2[1]!.backgroundKind).toBe('task');
     expect(e2[1]!.backgroundPending).toBe(false);
     await adapter.dispose();
   });
 
   it('注入回合无 pending 可领时清零 bgAlive 收账（漏计/残账自愈）', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     // 嗅探到后台 Bash 启动，但 task_started/通知丢失（假设）：bgAlive 残 1。
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm run dev', run_in_background: true } }] } }));
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
     expect(turnEnded(events)[0]!.backgroundPending).toBe(true);
     // 空闲 init = 注入回合：无 pending → 清零收账 + 广播 terminated(0,0)。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
@@ -2329,11 +2337,9 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   it('pending 30s 无人认领：超时清零并广播 timeout 快照（与 15s 兜底收回合并存）', async () => {
     vi.useFakeTimers();
     try {
-      const events: EngineEvent[] = [];
-      const adapter = new ClaudeAdapter({ cwd: '.', turnTimeoutMin: 0 }, (e) => events.push(e));
-      const as = adapter as unknown as AdapterInternals;
-      const t = adapter as unknown as TurnInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
       // 派发回执（真协议里异步 Agent 的 tool_result 恒为立即返回的这句）：本用例
@@ -2346,6 +2352,7 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
       expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
       // 注入回合始终不来：15s 兜底强制收尾，turn.ended 仍背 backgroundPending。
       vi.advanceTimersByTime(16_000);
+      await turn.promise;
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);
       expect(ended[0]!.backgroundPending).toBe(true);
@@ -2359,9 +2366,10 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   });
 
   it('嗅探后被拒/派发失败（is_error tool_result）：回滚 started，bgAlive 不泄漏', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
+    events.length = 0;
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
     expect(bgStatus(events)).toHaveLength(1);
     // 用户拒绝 → is_error 即时回执（后台任务从未起跑）：回滚启动计数。
@@ -2370,15 +2378,19 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: 'User rejected', is_error: true }] } }));
     expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
     expect(turnEnded(events)[0]!.backgroundPending).toBe(false);
     await adapter.dispose();
   });
 
-  it('（重）spawn 归零：resetBackgroundLedger 清账并广播 reset', async () => {
-    const { adapter, as, events } = makeAdapter();
+  it('（重）spawn 归零：进程退出/重起时清账并广播 reset', async () => {
+    const h = makeTurnHarness();
+    const { adapter, as, events, session } = h;
+    await session.start();
+    events.length = 0;
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
     expect(bgStatus(events)).toHaveLength(1);
-    (adapter as unknown as { resetBackgroundLedger(): void }).resetBackgroundLedger();
+    session.process()!.emitExit(1, null);
     const bg = bgStatus(events);
     expect(bg).toHaveLength(2);
     expect(bg[1]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
@@ -2386,9 +2398,9 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   });
 
   it('用户中止收尾：interrupted 账本就地归零，turn.ended 不背挂起', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-7', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-7', tool_use_id: 'agent-7' }));
     // Agent 在跑 → result 挂起不判终。
@@ -2398,6 +2410,7 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     // 后台任务陪葬（永无 task_notification）→ 账本就地归零，reset 快照先于
     // turn.ended，徽章与主进程镜像同步熄灭。
     as.handleLine(line({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: {} }));
+    await turn.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     expect(ended[0]!.stopReason).toBe('interrupted');
@@ -2409,28 +2422,23 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   it('stopKillTimer 撤掉后台 drain fallback，防旧 exit 错收下一回合', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      const int = adapter as unknown as StopInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events, session } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg', name: 'Agent', input: { description: 'background', run_in_background: true } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'agent-bg', task_type: 'local_agent' }));
       as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-bg', content: 'Async agent launched successfully.' }] } }));
       // 主 result 到达，后台 Agent 尚存 → held；通知到达后会安排 15s drain fallback。
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
       as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'agent-bg', status: 'completed', summary: 'done' }));
-      expect(int.agentSettleTimer).toBeDefined();
-      const oldChild = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
-      int.child = oldChild;
       await adapter.cancel();
       vi.advanceTimersByTime(5_100);
-      expect(int.stopKilling).toBe(true);
-      // 5 秒升级时撤掉了 15 秒 fallback；接下来应维持原回合直到旧 child exit。
+      // 5 秒升级时撤掉了 15 秒 drain fallback；接下来应维持原回合直到旧 child exit。
       vi.advanceTimersByTime(20_000);
       expect(turnEnded(events)).toHaveLength(0);
-      expect(t.promptActive).toBe(true);
-      expect(int.stopKilling).toBe(true);
-      int.handleProcessExit(1, null);
+      expect(turn.isActive()).toBe(true);
+      session.process()!.emitExit(1, null);
+      await turn.promise;
       expect(turnEnded(events)).toHaveLength(1);
       expect(turnEnded(events)[0]!.stopReason).toBe('interrupted');
       await adapter.dispose();
@@ -2439,21 +2447,29 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     }
   });
   it('watchdog 已派杀后忽略迟到 result，直到 child exit 才收尾', async () => {
-    const { adapter, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals;
-    const int = adapter as unknown as StopInternals;
-    armTurn(t);
-    int.child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
-    int.watchdogKilling = true; // onTurnWatchdogFire 的 kill grace 已到点
-    int.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
-    expect(turnEnded(events)).toHaveLength(0);
-    expect(t.promptActive).toBe(true);
-    // 看门狗 kill 的 exit 分支才以 error 兑现回合收尾。
-    int.handleProcessExit(1, null);
-    expect(turnEnded(events)).toHaveLength(1);
-    expect(turnEnded(events)[0]!.stopReason).toBe('error');
-    expect(t.promptActive).toBe(false);
-    await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      const h = makeTurnHarness({ turnTimeoutMin: 0.01 });
+      const { adapter, as, events, session } = h;
+      const turn = await h.startTurn();
+      // 推进越过 0.01min + 15s kill grace → onTurnWatchdogFire 升级 watchdogKilling 并派杀。
+      vi.advanceTimersByTime(16_000);
+      expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-kill-escalated')).toBe(true);
+      // watchdog 已派杀后：迟到 result 必须被忽略。
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      expect(turnEnded(events)).toHaveLength(0);
+      await Promise.resolve();
+      expect(turn.isActive()).toBe(true);
+      // 看门狗 kill 的 exit 分支才以 error 兑现回合收尾。
+      session.process()!.emitExit(1, null);
+      await turn.promise;
+      expect(turnEnded(events)).toHaveLength(1);
+      expect(turnEnded(events)[0]!.stopReason).toBe('error');
+      expect(turn.isActive()).toBe(false);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it('stopKilling 与 watchdogKilling 交叠：用户停止优先收尾，双标记不跨代残留', async () => {
     // 审核补锚点：停止宽限与看门狗火灾可能抢跑（两者都杀同一进程树）。exit 到达时
@@ -2461,31 +2477,28 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     // 到下一代会让真实意外退出被静默改判（吞掉崩溃错误）。
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      const int = adapter as unknown as StopInternals;
-      armTurn(t);
+      const h = makeTurnHarness({ turnTimeoutMin: 0.01 });
+      const { adapter, as, events, session } = h;
+      const t1 = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
-      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
-      int.child = child;
+      // 看门狗率先升级：watchdogKilling = true。
+      vi.advanceTimersByTime(16_000);
+      expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-kill-escalated')).toBe(true);
+      // 用户紧接着点停止并在宽限后升级：stopKilling = true 与 watchdogKilling 交叠在场。
       await adapter.cancel();
       vi.advanceTimersByTime(5_100);
-      expect(int.stopKilling).toBe(true);
-      // 看门狗火灾抢跑：两标记同时在场时 exit 到达。
-      int.watchdogKilling = true;
-      int.handleProcessExit(1, null);
+      session.process()!.emitExit(1, null);
+      await t1.promise;
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);
       expect(ended[0]!.stopReason).toBe('interrupted');
-      expect(int.stopKilling).toBe(false);
-      expect(int.watchdogKilling).toBe(false);
       // 下一代真实意外退出必须回到通用错误路径（防残留标记静默改判）：
-      // 重新武装一个活跃回合 → 进程崩溃 → 必须出「意外退出」错误，而非静默 interrupted。
-      armTurn(t);
-      int.child = { pid: 1, exitCode: null, killed: false, stdin: { write: () => true } };
-      int.handleProcessExit(9, null);
+      // 重开一回合 → 进程崩溃 → 必须出「意外退出」错误，而非静默 interrupted。
+      const t2 = await h.startTurn('next');
+      session.process()!.emitExit(9, null);
+      await t2.promise;
       const errMsgs = events
         .filter((e): e is Extract<EngineEvent, { type: 'error' }> => e.type === 'error')
         .map((e) => String(e.message ?? ''));
@@ -2502,43 +2515,37 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     // 本锚点锁死修复：宽限内没有收尾就杀进程树，exit 按 interrupted 收尾（不报错误）。
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      const int = adapter as unknown as StopInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events, written, session } = h;
+      const turn = await h.startTurn();
       // 挂起链路：后台 bash 在跑 + 主 result 已到 → turnHeld（迟迟不出 turn.ended）。
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
-      expect(int.turnHeld).toBe(true);
-      // 挂起态必有活进程：注入 fake child（exitCode 非 null → killEngineTree 幂等 no-op；
-      // exit 收尾由下面手动走 handleProcessExit，与真机 child exit 事件同入口）。
-      const written: string[] = [];
-      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: (s: string) => (written.push(s), true) } };
-      int.child = child;
+      expect(turnEnded(events)).toHaveLength(0);
+      const child = session.process()!;
       vi.mocked(killEngineTree).mockClear();
       await adapter.cancel();
-      expect(written.some((s) => s.includes('"subtype":"interrupt"'))).toBe(true);
+      expect(written.some((w) => (w.request as Json | undefined)?.subtype === 'interrupt')).toBe(true);
       // 宽限内引擎零响应：不收尾、不杀。
       vi.advanceTimersByTime(4_000);
       expect(turnEnded(events)).toHaveLength(0);
-      expect(int.stopKilling).toBe(false);
       expect(vi.mocked(killEngineTree)).not.toHaveBeenCalled();
       // 宽限到点：真正派单杀掉这棵进程树（后台任务一并陪葬）—— 本断言防止
       // 「只置标记不杀」的假修复：删掉实现里的 killEngineTree 调用必须转红。
       vi.advanceTimersByTime(1_100);
-      expect(int.stopKilling).toBe(true);
       expect(vi.mocked(killEngineTree)).toHaveBeenCalledTimes(1);
       expect(vi.mocked(killEngineTree)).toHaveBeenCalledWith(child);
       // 进程退出（真机由 exit 事件驱动）→ interrupted 收尾 + 账本归零 + 不弹错误。
-      int.handleProcessExit(1, null);
+      child.emitExit(1, null);
+      await turn.promise;
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);
       expect(ended[0]!.stopReason).toBe('interrupted');
       expect(ended[0]!.backgroundPending).toBe(false);
       expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
       expect(events.some((e) => e.type === 'error')).toBe(false);
-      expect(t.promptActive).toBe(false);
+      expect(turn.isActive()).toBe(false);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -2548,28 +2555,23 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   it('杀树派单到 exit 间忽略旧代协议帧，避免 drain 提前放行新 prompt', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      const int = adapter as unknown as StopInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events, session } = h;
+      const turn = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
-      expect(int.turnHeld).toBe(true);
-      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
-      int.child = child;
       await adapter.cancel();
       vi.advanceTimersByTime(5_100);
-      expect(int.stopKilling).toBe(true);
       // taskkill 是异步派单：exit 前模拟旧进程排队输出的后台终态 / 注入帧。
-      int.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'completed' }));
-      int.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-old' }));
-      int.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'completed' }));
+      as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-old' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
       expect(turnEnded(events)).toHaveLength(0);
-      expect(int.turnHeld).toBe(true);
-      expect(int.asyncTaskIds.size).toBe(1);
+      expect(turn.isActive()).toBe(true);
       // child exit 才是唯一权威收尾点。
-      int.handleProcessExit(1, null);
+      session.process()!.emitExit(1, null);
+      await turn.promise;
       expect(turnEnded(events)).toHaveLength(1);
       expect(turnEnded(events)[0]!.stopReason).toBe('interrupted');
       await adapter.dispose();
@@ -2580,29 +2582,29 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   it('挂起态用户停止：宽限内引擎正常收尾 → 撤杀，不杀进程树', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      const int = adapter as unknown as StopInternals;
-      armTurn(t);
+      const h = makeTurnHarness();
+      const { adapter, as, events, session } = h;
+      const t1 = await h.startTurn();
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
-      expect(int.turnHeld).toBe(true);
-      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
-      int.child = child;
+      const child = session.process()!;
       await adapter.cancel();
       // 宽限内后台任务恰好完成：通知 → 挂起回合内 init（合并播报）→ result 收尾。
       as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'completed' }));
       as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
+      await t1.promise;
       expect(turnEnded(events)).toHaveLength(1);
-      // finishTurn 已撤掉杀树计时：越过宽限窗也不杀、不误伤活进程。
-      expect(int.stopKillTimer).toBeUndefined();
+      // finishTurn 已撤掉杀树计时：越过宽限窗也不杀、不误伤活进程，后续 prompt 复用同一子进程。
       vi.mocked(killEngineTree).mockClear();
       vi.advanceTimersByTime(10_000);
-      expect(int.stopKilling).toBe(false);
-      expect(int.child).toBe(child);
       expect(vi.mocked(killEngineTree)).not.toHaveBeenCalled();
+      const t2 = await h.startTurn('follow up');
+      expect(session.process()).toBe(child);
+      expect(session.spawnCalls).toHaveLength(1);
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await t2.promise;
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -2612,20 +2614,16 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   it('非挂起态用户停止：不 arm 杀树宽限（普通 interrupt 路径零变化）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter } = makeAdapter();
-      const t = adapter as unknown as TurnInternals;
-      const int = adapter as unknown as StopInternals;
-      armTurn(t); // promptActive 但无后台任务挂起
-      const written: string[] = [];
-      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: (s: string) => (written.push(s), true) } };
-      int.child = child;
+      const h = makeTurnHarness();
+      const { adapter, as, written } = h;
+      const turn = await h.startTurn();
       vi.mocked(killEngineTree).mockClear();
       await adapter.cancel();
-      expect(written.some((s) => s.includes('"subtype":"interrupt"'))).toBe(true);
+      expect(written.some((w) => (w.request as Json | undefined)?.subtype === 'interrupt')).toBe(true);
       vi.advanceTimersByTime(60_000);
-      expect(int.stopKilling).toBe(false);
-      expect(int.stopKillTimer).toBeUndefined();
       expect(vi.mocked(killEngineTree)).not.toHaveBeenCalled();
+      as.handleLine(line({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: {} }));
+      await turn.promise;
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -2635,49 +2633,33 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ClaudeAdapter — goal 生命周期单测
-// mock stream 路径：不经真实 spawn，直调 handleLine 驱动事件流。
+// 经 `createFakeClaudeSession` 捕获 stdin 写出并注入 stdout 事件流（零私有旁路）。
 // ─────────────────────────────────────────────────────────────────────────────
 
-type GoalInternals = AdapterInternals & TurnInternals & {
-  goal: Record<string, unknown> | null;
-  goalPauseRequested: boolean;
-  goalInterruptCount: number;
-  goalTokensAccum: number;
-  goalCompletionTimer: unknown;
-  goalHookBroken: boolean;
-  goalEscalationClear: boolean;
-  /** 后台挂起账本（共享件）：`pending` 由 register→settle 的真实路径造就，
-   *  账本刻意不提供裸赋值（每次计数变化必发快照，见 `backgroundLedger` 模块头）。 */
-  bg: { pending: number; register(key?: string): boolean; settle(o: { onUnderflow: 'compensate' | 'ignore' }): boolean };
-  setGoal: ((obj: string) => Promise<void>) | undefined;
-  controlGoal: ((action: string) => Promise<void>) | undefined;
-  sendInternalCommand: (cmd: string) => Promise<void>;
-  sendInterrupt: () => void;
-  handleGoalContinuationInit: () => void;
-};
-
-/** 让 setGoal/controlGoal 的内部命令立即兑现（mock stdin 写出后触发 internalCommandDone）。 */
-function makeGoalAdapter(): { adapter: ClaudeAdapter; g: GoalInternals; events: EngineEvent[]; written: string[] } {
-  const events: EngineEvent[] = [];
-  const written: string[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  const g = adapter as unknown as GoalInternals;
-  // mock child.stdin.write — 收集写出并立即兑现 internalCommandDone（静默命令不等真实 result）
-  (adapter as unknown as { child: unknown }).child = {
-    stdin: { write: (s: string) => { written.push(s); return true; } },
-  };
-  return { adapter, g, events, written };
+async function makeGoalAdapter(): Promise<FakeTurnHarness> {
+  const h = makeTurnHarness({
+    onStdinMessage: (msg, proc) => {
+      const content = (msg.message as { content?: Array<{ text?: string }> } | undefined)?.content;
+      const text = content?.[0]?.text ?? '';
+      if (text === '/goal clear') {
+        proc.pushStdoutJson({ type: 'result', subtype: 'success', is_error: false, usage: {} });
+      }
+    },
+  });
+  await h.session.start();
+  return h;
 }
+
 /** 完整驱动 setGoal 流程：让 setGoal 过 waitEngineQuiesce（microtick yield）、
  *  发 init 认领首回合、发 result 收尾注入回合 → setGoal resolve。 */
-async function driveGoalSetup(g: GoalInternals, objective: string): Promise<void> {
-  const p = g.setGoal!(objective);
+async function driveGoalSetup(h: FakeTurnHarness, objective: string): Promise<void> {
+  const p = h.adapter.setGoal!(objective);
   // yield：setGoal 内 await waitEngineQuiesce() 需要一个 microtick 才过去设 goalCommandPending
   await Promise.resolve();
-  g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+  h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
   await p;
   // 收尾 init 开的注入回合，否则后续 controlGoal clear 的 waitEngineQuiesce 会因 injectedTurnActive 挂起
-  g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+  h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
 }
 
 const goalUpdates = (events: EngineEvent[]) =>
@@ -2687,96 +2669,108 @@ const notices = (events: EngineEvent[]) =>
 
 describe('ClaudeAdapter goal 生命周期', () => {
   it('setGoal → goal.update active，controlGoal clear → goal.update null', async () => {
-    const { adapter, g, events } = makeGoalAdapter();
-    g.sendInternalCommand = async () => {};
-    await driveGoalSetup(g, '完成所有测试');
-    const upds = goalUpdates(events);
+    const h = await makeGoalAdapter();
+    await driveGoalSetup(h, '完成所有测试');
+    const upds = goalUpdates(h.events);
     expect(upds.length).toBeGreaterThanOrEqual(1);
     expect(upds.at(-1)!.goal?.status).toBe('active');
     expect(upds.at(-1)!.goal?.objective).toBe('完成所有测试');
-    await g.controlGoal!('clear');
-    expect(goalUpdates(events).at(-1)!.goal).toBeNull();
-    await adapter.dispose();
+    await h.adapter.controlGoal!('clear');
+    expect(goalUpdates(h.events).at(-1)!.goal).toBeNull();
+    await h.adapter.dispose();
   });
 
   it('controlGoal pause → status=paused，resume → status=active', async () => {
-    const { adapter, g, events } = makeGoalAdapter();
-    g.sendInternalCommand = async () => {};
-    await driveGoalSetup(g, '重构模块');
-    await g.controlGoal!('pause');
-    expect(goalUpdates(events).at(-1)!.goal?.status).toBe('paused');
-    await g.controlGoal!('resume');
-    expect(goalUpdates(events).at(-1)!.goal?.status).toBe('active');
-    await adapter.dispose();
+    const h = await makeGoalAdapter();
+    await driveGoalSetup(h, '重构模块');
+    await h.adapter.controlGoal!('pause');
+    expect(goalUpdates(h.events).at(-1)!.goal?.status).toBe('paused');
+    await h.adapter.controlGoal!('resume');
+    expect(goalUpdates(h.events).at(-1)!.goal?.status).toBe('active');
+    await h.adapter.dispose();
   });
 
-  it('pause 标记 + 续跑 init → interrupt 发出，goalInterruptCount 递增', async () => {
-    const { adapter, g } = makeGoalAdapter();
-    g.sendInternalCommand = async () => {};
-    await driveGoalSetup(g, '目标X');
-    await g.controlGoal!('pause');
-    // 恢复为 active 状态以触发续跑判断（controlGoal pause 将其置 paused）
-    g.goal = { objective: '目标X', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-    g.goalPauseRequested = true;
-    let interruptCalled = false;
-    g.sendInterrupt = () => { interruptCalled = true; };
-    g.handleGoalContinuationInit();
-    expect(interruptCalled).toBe(true);
-    expect(g.goalInterruptCount).toBe(1);
-    await adapter.dispose();
+  it('pause 标记 + 续跑 init → interrupt 发出，多次续跑计数推进直到第 3 次升级 clear', async () => {
+    const h = await makeGoalAdapter();
+    await driveGoalSetup(h, '目标X');
+    await h.adapter.controlGoal!('pause');
+    const interruptCount = () =>
+      h.written.filter((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'interrupt').length;
+    // 第 1 次续跑 init → 发第 1 个 interrupt（暂不升级 clear）。
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    expect(interruptCount()).toBe(1);
+    expect(goalUpdates(h.events).at(-1)!.goal?.status).toBe('paused');
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    // 第 2 次续跑 init → 发第 2 个 interrupt（仍不升级）。
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    expect(interruptCount()).toBe(2);
+    expect(goalUpdates(h.events).at(-1)!.goal?.status).toBe('paused');
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await h.adapter.dispose();
   });
 
-  it('连续 3 次 interrupt 升级 clear + 系统公告 + 延迟落笔标记', async () => {
-    const { adapter, g, events } = makeGoalAdapter();
-    g.sendInternalCommand = async () => {};
-    await driveGoalSetup(g, '目标Y');
-    g.goal = { objective: '目标Y', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-    g.goalPauseRequested = true;
-    g.goalInterruptCount = 2; // 再触发一次即为第 3 次
-    let interruptCalled = false;
-    g.sendInterrupt = () => { interruptCalled = true; };
-    g.handleGoalContinuationInit();
-    // 升级路径：先 interrupt 掐断续跑回合，再标延迟落笔由 finishTurn 补发 /goal clear
-    expect(interruptCalled).toBe(true);
-    expect(g.goal).toBeNull();
-    expect(g.goalEscalationClear).toBe(true);
-    expect(notices(events).some((n) => /暂停无法生效/.test(n.text) || /Pause could not take effect/.test(n.text))).toBe(true);
-    await adapter.dispose();
+  it('连续 3 次 interrupt 升级 clear + 系统公告 + 延迟落笔 /goal clear', async () => {
+    const h = await makeGoalAdapter();
+    await driveGoalSetup(h, '目标Y');
+    await h.adapter.controlGoal!('pause');
+    for (let i = 0; i < 2; i++) {
+      h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    }
+    const clearBefore = h.rawWrites.filter((s) => s.includes('/goal clear')).length;
+    // 第 3 次续跑 init → 先发 interrupt，并置 null + 系统公告 + 延迟落笔标记。
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    expect(h.written.filter((w) => (w.request as Json | undefined)?.subtype === 'interrupt')).toHaveLength(3);
+    expect(goalUpdates(h.events).at(-1)!.goal).toBeNull();
+    expect(notices(h.events).some((n) => /暂停无法生效/.test(n.text) || /Pause could not take effect/.test(n.text))).toBe(true);
+    // 本轮注入回合 finishTurn 兑现延迟落笔 → 向 CLI 写出 /goal clear。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(h.rawWrites.filter((s) => s.includes('/goal clear')).length).toBe(clearBefore + 1);
+    await h.adapter.dispose();
   });
 
-  it('goal token 累计：handleResult 里 goal active 时叠加 inputTokens+outputTokens', () => {
-    const { g } = makeGoalAdapter();
-    g.goal = { objective: '目标Z', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-    g.goalTokensAccum = 0;
-    armTurn(g);
-    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false,
-      usage: { input_tokens: 100, output_tokens: 50 } }));
-    expect(g.goalTokensAccum).toBe(150);
+  it('goal token 累计：handleResult 里 goal active 时叠加 inputTokens+outputTokens', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = await makeGoalAdapter();
+      await driveGoalSetup(h, '目标Z');
+      const turn = await h.startTurn();
+      h.as.handleLine(line({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        usage: { input_tokens: 100, output_tokens: 50 },
+      }));
+      await turn.promise;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(goalUpdates(h.events).at(-1)?.goal?.tokensUsed).toBe(150);
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('干净回合收尾后 goal active → 武装完成推断定时器；续跑 init 清除；30s 静默 → 推断 complete', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, g, events } = makeGoalAdapter();
-      g.goal = { objective: '目标W', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-      armTurn(g);
+      const h = await makeGoalAdapter();
+      await driveGoalSetup(h, '目标W');
+      const turn = await h.startTurn();
       // 正常回合干净收尾（goal active）→ 同样武装完成推断定时器
-      //（Stop hook 在每个模型回合尾评估；30s 无续跑即推断完成，不再仅限注入回合）
-      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-      expect(g.goalCompletionTimer).toBeDefined();
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await turn.promise;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(goalUpdates(h.events).at(-1)?.goal?.status).toBe('active');
       // 续跑 init 到达 → 定时器清除（引擎还在跑，尚未完成），注入回合开始
-      g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
-      expect(g.goalCompletionTimer).toBeUndefined();
-      expect(g.injectedTurnActive).toBe(true);
-      // 注入回合 result 收尾
-      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-      expect(g.injectedTurnActive).toBe(false);
-      // goal active → 定时器武装
-      expect(g.goalCompletionTimer).toBeDefined();
-      // 推进 30s → 完成推断触发
+      h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      // 再过 20s（累计已 35s，距 init 仅 20s）→ 若旧定时器未被 init 清除，此刻已被误判 complete。
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(goalUpdates(h.events).at(-1)?.goal?.status).toBe('active');
+      // 注入回合 result 收尾 → 定时器重新武装 → 推进 30s → 完成推断触发
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(goalUpdates(events).at(-1)?.goal?.status).toBe('complete');
-      await adapter.dispose();
+      expect(goalUpdates(h.events).at(-1)?.goal?.status).toBe('complete');
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
@@ -2785,20 +2779,19 @@ describe('ClaudeAdapter goal 生命周期', () => {
   it('stop-hook-error 后 30s 无续跑 → 推断 blocked（不误判 complete）+ 中途公告', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, g, events } = makeGoalAdapter();
-      g.goal = { objective: '目标K', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-      armTurn(g);
+      const h = await makeGoalAdapter();
+      await driveGoalSetup(h, '目标K');
+      const turn = await h.startTurn();
       // hook 报错（goal active）→ 机制性故障记账 + 节流公告
-      g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
-      expect(g.goalHookBroken).toBe(true);
+      h.as.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
       // 干净回合收尾 → 看门狗照常武装（续跑仍可能来）
-      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-      expect(g.goalCompletionTimer).toBeDefined();
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await turn.promise;
       // 30s 静默：无续跑是评估挂了而非判完成 → blocked，绝不 complete
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(goalUpdates(events).at(-1)?.goal?.status).toBe('blocked');
-      expect(notices(events).some((n) => /停在中途|stalled mid-way/.test(n.text))).toBe(true);
-      await adapter.dispose();
+      expect(goalUpdates(h.events).at(-1)?.goal?.status).toBe('blocked');
+      expect(notices(h.events).some((n) => /停在中途|stalled mid-way/.test(n.text))).toBe(true);
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
@@ -2807,182 +2800,184 @@ describe('ClaudeAdapter goal 生命周期', () => {
   it('hook 报错后续跑 init 仍到达 → 复位故障记账，之后 30s 静默正常推断 complete', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, g, events } = makeGoalAdapter();
-      g.goal = { objective: '目标R', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-      armTurn(g);
-      g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error' }));
-      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      const h = await makeGoalAdapter();
+      await driveGoalSetup(h, '目标R');
+      const turn = await h.startTurn();
+      h.as.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error' }));
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await turn.promise;
       // 续跑真的发生 = 机制仍在工作 → 故障记账复位、看门狗清除
-      g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
-      expect(g.goalHookBroken).toBe(false);
-      expect(g.goalCompletionTimer).toBeUndefined();
+      h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
       // 后续回合干净收尾后再静默 → 正常 complete（不被旧故障记账污染）
-      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(goalUpdates(events).at(-1)?.goal?.status).toBe('complete');
-      await adapter.dispose();
+      expect(goalUpdates(h.events).at(-1)?.goal?.status).toBe('complete');
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('setGoal 首回合可见化：stdin 发 /goal 文本，init 认领 → turn.started + running', async () => {
-    const { adapter, g, events, written } = makeGoalAdapter();
-    g.sendInternalCommand = async () => {};
-    const p = g.setGoal!('问候用户');
+    const h = await makeGoalAdapter();
+    const p = h.adapter.setGoal!('问候用户');
     await Promise.resolve(); // yield 让 setGoal 过 waitEngineQuiesce 设好 goalCommandPending
-    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
     await p;
-    expect(written.some((w) => w.includes('/goal 问候用户'))).toBe(true);
-    expect(events.some((e) => e.type === 'turn.started')).toBe(true);
-    expect(events.some((e) => e.type === 'session.status' && e.status === 'running')).toBe(true);
-    await adapter.dispose();
+    expect(h.rawWrites.some((w) => w.includes('/goal 问候用户'))).toBe(true);
+    expect(h.events.some((e) => e.type === 'turn.started')).toBe(true);
+    expect(h.events.some((e) => e.type === 'session.status' && e.status === 'running')).toBe(true);
+    await h.adapter.dispose();
   });
 
   it('setGoal 8s 无 init 认领 → goal 降级 blocked + 失败公告', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, g, events } = makeGoalAdapter();
-      g.sendInternalCommand = async () => {};
-      const p = g.setGoal!('目标T');
+      const h = await makeGoalAdapter();
+      const p = h.adapter.setGoal!('目标T');
       await vi.advanceTimersByTimeAsync(8_000);
       await p;
-      expect(goalUpdates(events).at(-1)!.goal?.status).toBe('blocked');
-      expect(notices(events).some((n) => /设置目标失败|Failed to set goal/.test(n.text))).toBe(true);
-      await adapter.dispose();
+      expect(goalUpdates(h.events).at(-1)!.goal?.status).toBe('blocked');
+      expect(notices(h.events).some((n) => /设置目标失败|Failed to set goal/.test(n.text))).toBe(true);
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('controlGoal clear 向 CLI 发 /goal clear（实锤语法，非无参查询）', async () => {
-    const { adapter, g } = makeGoalAdapter();
-    const cmds: string[] = [];
-    g.sendInternalCommand = async (c: string) => { cmds.push(c); };
-    await driveGoalSetup(g, '目标C');
-    await g.controlGoal!('clear');
-    expect(cmds).toContain('/goal clear');
-    await adapter.dispose();
+    const h = await makeGoalAdapter();
+    await driveGoalSetup(h, '目标C');
+    await h.adapter.controlGoal!('clear');
+    expect(h.rawWrites.some((w) => w.includes('/goal clear'))).toBe(true);
+    await h.adapter.dispose();
   });
 
   it('goal 活跃期 stop-hook-error → 系统公告一次（节流，第二次不再公告）', async () => {
-    const { adapter, g, events } = makeGoalAdapter();
-    g.sendInternalCommand = async () => {};
-    await driveGoalSetup(g, '目标H');
-    const before = notices(events).length;
-    g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
-    g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
-    expect(notices(events).length).toBe(before + 1);
-    expect(notices(events).at(-1)!.text).toMatch(/Stop hook/);
-    await adapter.dispose();
+    const h = await makeGoalAdapter();
+    await driveGoalSetup(h, '目标H');
+    const before = notices(h.events).length;
+    h.as.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
+    h.as.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
+    expect(notices(h.events).length).toBe(before + 1);
+    expect(notices(h.events).at(-1)!.text).toMatch(/Stop hook/);
+    await h.adapter.dispose();
   });
 
   it('并发 setGoal 串行：第二个在首回合收尾前不得写 stdin，并先 clear 旧 goal', async () => {
-    const { adapter, g, written } = makeGoalAdapter();
-    const internal: string[] = [];
-    g.sendInternalCommand = async (c: string) => { internal.push(c); };
-    const p1 = g.setGoal!('并发A');
-    const p2 = g.setGoal!('并发B');
+    const h = await makeGoalAdapter();
+    const p1 = h.adapter.setGoal!('并发A');
+    const p2 = h.adapter.setGoal!('并发B');
     // 两个调用都越过 waitEngineQuiesce 的首次检查：互斥位必须保证只有 A 动笔。
     await Promise.resolve();
     await Promise.resolve();
-    const goalWrites = () => written.filter((w) => w.includes('/goal ')).map((w) => JSON.parse(w).message.content[0].text as string);
+    const goalWrites = () => h.rawWrites.filter((w) => w.includes('/goal ')).map((w) => JSON.parse(w).message.content[0].text as string);
     expect(goalWrites()).toEqual(['/goal 并发A']);
     // A 的 init 认领后，B 因 injectedTurnActive 仍不能写。
-    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
     await p1;
     await Promise.resolve();
     expect(goalWrites()).toEqual(['/goal 并发A']);
     // A 的首回合收尾后，B 获得 stdin 权：先 /goal clear 旧目标，再写 B。
-    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
-    expect(internal).toContain('/goal clear');
-    expect(goalWrites()).toEqual(['/goal 并发A', '/goal 并发B']);
+    expect(goalWrites()).toEqual(['/goal 并发A', '/goal clear', '/goal 并发B']);
     // 认领 B 首回合，让 p2 正常兑现。
-    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
     await p2;
-    await adapter.dispose();
+    await h.adapter.dispose();
   });
 
   it('prompt 等待 goal 首回合：init 认领后仍不写 stdin，回合收尾才动笔', async () => {
-    const { adapter, g, written } = makeGoalAdapter();
-    g.sendInternalCommand = async () => {};
-    const p = g.setGoal!('目标P');
+    const h = await makeGoalAdapter();
+    const p = h.adapter.setGoal!('目标P');
     await Promise.resolve();
-    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
     await p;
-    const texts = () => written.map((w) => JSON.parse(w).message.content[0].text as string);
-    const pp = adapter.prompt('普通追问');
+    const texts = () => h.rawWrites.map((w) => JSON.parse(w).message.content[0].text as string);
+    const pp = h.adapter.prompt('普通追问');
     await Promise.resolve();
     await Promise.resolve();
     expect(texts()).toEqual(['/goal 目标P']);
-    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     await Promise.resolve();
     await Promise.resolve();
     expect(texts()).toEqual(['/goal 目标P', '普通追问']);
-    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     await pp;
-    await adapter.dispose();
+    await h.adapter.dispose();
   });
 
   it('replace goal 会清除旧完成看门狗：残留 timer 不得把新 goal 误判终态', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, g, events } = makeGoalAdapter();
-      g.sendInternalCommand = async () => {};
-      g.goal = { objective: '目标A', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-      armTurn(g);
-      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-      expect(g.goalCompletionTimer).toBeDefined();
+      const h = await makeGoalAdapter();
+      await driveGoalSetup(h, '目标A');
       await vi.advanceTimersByTimeAsync(10_000);
-      const p = g.setGoal!('目标B');
+      const p = h.adapter.setGoal!('目标B');
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
-      // setGoal 越过 waitEngineQuiesce 后第一时间作废旧 timer。
-      expect(g.goalCompletionTimer).toBeUndefined();
-      g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
       await p;
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
       await vi.advanceTimersByTimeAsync(20_000);
-      const last = goalUpdates(events).at(-1)?.goal;
+      const last = goalUpdates(h.events).at(-1)?.goal;
       expect(last?.objective).toBe('目标B');
       expect(last?.status).toBe('active');
-      await adapter.dispose();
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('pendingCont>0 的 init 是后台汇报回合：不复位 goalHookBroken，也不误触发 pause', async () => {
-    const { adapter, g, written } = makeGoalAdapter();
-    g.goal = { objective: '目标G', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
-    g.goalPauseRequested = true;
-    g.goalHookBroken = true;
-    // 造出「后台任务已有终态、结果接续回合尚未起」的状态 —— 走账本的公开路径
-    // （登记 → 终态），不再裸写内部计数。
-    g.bg.register('seed');
-    g.bg.settle({ onUnderflow: 'compensate' });
-    g.turnId = 1;
-    const before = written.length;
-    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
-    expect(g.goalHookBroken).toBe(true);
-    expect(g.bg.pending).toBe(0); // beginInjectedTurn 认领了后台 pending
-    expect(written.length).toBe(before); // 未对汇报回合发 interrupt
-    expect(g.injectedTurnActive).toBe(true);
-    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-    await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      // 子场景一：pause 状态下遇到后台汇报 init，不得发出 interrupt。
+      const h1 = await makeGoalAdapter();
+      await driveGoalSetup(h1, '目标G1');
+      const t1 = await h1.startTurn();
+      h1.as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bg-a1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
+      h1.as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'tk-1', tool_use_id: 'bg-a1' }));
+      h1.as.handleLine(line({ type: 'result', subtype: 'error', is_error: true, usage: {} }));
+      await t1.promise;
+      h1.as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 'tk-1', tool_use_id: 'bg-a1', status: 'completed', summary: '报告' }));
+      await h1.adapter.controlGoal!('pause');
+      const interruptsBefore = h1.written.filter((w) => (w.request as Json | undefined)?.subtype === 'interrupt').length;
+      h1.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      expect(h1.written.filter((w) => (w.request as Json | undefined)?.subtype === 'interrupt').length).toBe(interruptsBefore);
+      expect(bgStatus(h1.events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+      h1.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await h1.adapter.dispose();
+
+      // 子场景二：active 状态且已发生 stop-hook-error，遇到后台汇报 init 不复位 goalHookBroken（30s 后仍判 blocked）。
+      const h2 = await makeGoalAdapter();
+      await driveGoalSetup(h2, '目标G2');
+      const t2 = await h2.startTurn();
+      h2.as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bg-a2', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
+      h2.as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'tk-2', tool_use_id: 'bg-a2' }));
+      h2.as.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
+      h2.as.handleLine(line({ type: 'result', subtype: 'error', is_error: true, usage: {} }));
+      await t2.promise;
+      h2.as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 'tk-2', tool_use_id: 'bg-a2', status: 'completed', summary: '报告' }));
+      h2.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      h2.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(goalUpdates(h2.events).at(-1)?.goal?.status).toBe('blocked');
+      await h2.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('start() 时 emit goal.update null 冲残留 GoalBar', async () => {
-    const events: EngineEvent[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-    const internals = adapter as unknown as { spawnProcess: () => void };
-    internals.spawnProcess = () => {};
-    await adapter.start();
-    expect(events.some((e) => e.type === 'goal.update' && e.goal === null)).toBe(true);
-    await adapter.dispose();
+    const h = makeTurnHarness();
+    await h.session.start();
+    expect(h.events.some((e) => e.type === 'goal.update' && e.goal === null)).toBe(true);
+    await h.adapter.dispose();
   });
 });
 
@@ -3014,23 +3009,41 @@ describe('ClaudeAdapter init MCP 健康回显', () => {
 });
 
 describe('ClaudeAdapter effort 记账（2.1.251 per-model 持久化防御）', () => {
-  it('配过 effort 的会话 setModel 后 appliedEffort 失效（下回合经 prompt() 重发 /effort 对齐）', async () => {
-    const events: EngineEvent[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', effort: 'high' }, (e) => events.push(e));
-    const internals = adapter as unknown as { appliedEffort?: string };
-    expect(internals.appliedEffort).toBe('high'); // spawn 旗标初值视为已生效
-    await adapter.setModel('opus');
-    expect(internals.appliedEffort).toBeUndefined();
-    expect(events.some((e) => e.type === 'models.update' && e.current === 'opus')).toBe(true);
-    await adapter.dispose();
+  it('配过 effort 的会话 setModel 后下回合经 prompt() 重发 /effort 对齐', async () => {
+    const h = makeTurnHarness({
+      effort: 'high',
+      onStdinMessage: (msg, proc) => {
+        const text = ((msg.message as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text) ?? '';
+        if (text.startsWith('/effort ')) {
+          proc.pushStdoutJson({ type: 'result', subtype: 'success', is_error: false, usage: {} });
+        }
+      },
+    });
+    await h.session.start();
+    // 首轮 spawn 旗标已带 --effort high → 第一轮 prompt 不重复发 /effort。
+    const t1 = await h.startTurn('turn 1');
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+    expect(h.rawWrites.some((w) => w.includes('/effort '))).toBe(false);
+    // 切换模型 → appliedEffort 失效；下一回合经 prompt() 主动重发 /effort high。
+    await h.adapter.setModel('opus');
+    expect(h.events.some((e) => e.type === 'models.update' && e.current === 'opus')).toBe(true);
+    const t2 = await h.startTurn('turn 2', 'high');
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t2.promise;
+    expect(h.rawWrites.some((w) => w.includes('/effort high'))).toBe(true);
+    await h.adapter.dispose();
   });
 
   it('未配 effort 的会话 setModel 不动记账（无 /effort 可重发）', async () => {
-    const { adapter } = makeAdapter();
-    const internals = adapter as unknown as { appliedEffort?: string };
-    await adapter.setModel('opus');
-    expect(internals.appliedEffort).toBeUndefined();
-    await adapter.dispose();
+    const h = makeTurnHarness();
+    await h.session.start();
+    await h.adapter.setModel('opus');
+    const t1 = await h.startTurn('turn 1');
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+    expect(h.rawWrites.some((w) => w.includes('/effort '))).toBe(false);
+    await h.adapter.dispose();
   });
 });
 
@@ -3046,33 +3059,24 @@ describe('ClaudeAdapter effort 记账（2.1.251 per-model 持久化防御）', (
  *     回滚档位并公告，杜绝"点了 yolo 其实还在 default"。
  */
 describe('ClaudeAdapter 思考档 xhigh 兼容与权限热切回执', () => {
-  type ModeInternals = {
-    mode: string;
-    plan: boolean;
-    effort?: string;
-    appliedMode: { mode: string; plan: boolean };
-    pendingModePushes: Map<string, { mode: string; plan: boolean }>;
-    buildSpawnArgs(): string[];
-    handleControlResponse(ev: Record<string, unknown>): void;
-  };
-
-  it('--effort 启动旗标把 xhigh 钳到 high（旧版 CLI 未知档会拒启）', () => {
+  it('--effort 启动旗标把 xhigh 钳到 high（旧版 CLI 未知档会拒启）', async () => {
     expect(claudeSpawnEffortLevel('xhigh')).toBe('high');
     expect(claudeSpawnEffortLevel('max')).toBe('max');
     expect(claudeSpawnEffortLevel(undefined)).toBeUndefined();
 
-    const { adapter } = makeAdapter();
-    const internals = adapter as unknown as ModeInternals;
-    internals.effort = 'xhigh';
-    const args = internals.buildSpawnArgs();
+    const { session, adapter } = makeTurnHarness({ effort: 'xhigh' });
+    await session.start();
+    const args = session.spawnCalls[0]!.args;
     expect(args.join(' ')).toContain('--effort high');
     expect(args.join(' ')).not.toContain('xhigh');
+    await adapter.dispose();
   });
 
-  it('启动旗标恒带 --allow-dangerously-skip-permissions（运行期切 yolo 的前提）', () => {
-    const { adapter } = makeAdapter();
-    const internals = adapter as unknown as ModeInternals;
-    expect(internals.buildSpawnArgs()).toContain('--allow-dangerously-skip-permissions');
+  it('启动旗标恒带 --allow-dangerously-skip-permissions（运行期切 yolo 的前提）', async () => {
+    const { session, adapter } = makeTurnHarness();
+    await session.start();
+    expect(session.spawnCalls[0]!.args).toContain('--allow-dangerously-skip-permissions');
+    await adapter.dispose();
   });
 
   it('解析 /effort 回执里的引擎自报值域（不接受时返回空）', () => {
@@ -3093,31 +3097,39 @@ describe('ClaudeAdapter 思考档 xhigh 兼容与权限热切回执', () => {
     expect(clampEffortToListed('low', ['medium', 'high'])).toBe('medium');
   });
 
-  it('set_permission_mode 被拒 → 档位回滚到上次已接受值 + 公告', () => {
-    const { adapter, events } = makeAdapter();
-    const internals = adapter as unknown as ModeInternals;
-    internals.pendingModePushes.set('mode-abc', { mode: 'yolo', plan: false });
-    internals.mode = 'yolo'; // 乐观切档后引擎回绝
-    internals.handleControlResponse({
+  it('set_permission_mode 被拒 → 档位回滚到上次已接受值 + 公告', async () => {
+    const h = await makeAdapterWithStdin();
+    await h.adapter.setMode('yolo');
+    const req = h.written.find((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'set_permission_mode');
+    expect(req).toBeTruthy();
+    h.as.handleLine(line({
+      type: 'control_response',
       response: {
         subtype: 'error',
-        request_id: 'mode-abc',
+        request_id: String(req!.request_id),
         error: 'Cannot set permission mode to bypassPermissions because it is disabled by settings or configuration',
       },
-    });
-    expect(internals.mode).toBe('default');
-    const modes = events.filter((e) => e.type === 'modes.update');
+    }));
+    const modes = h.events.filter((e) => e.type === 'modes.update');
     expect(modes[modes.length - 1]).toMatchObject({ current: 'default' });
-    expect(events.some((e) => e.type === 'system.notice' && e.text.includes('回退'))).toBe(true);
+    expect(h.events.some((e) => e.type === 'system.notice' && e.text.includes('回退'))).toBe(true);
+    await h.adapter.dispose();
   });
 
-  it('set_permission_mode 成功回执 → 记账推进，不公告不回滚', () => {
-    const { adapter, events } = makeAdapter();
-    const internals = adapter as unknown as ModeInternals;
-    internals.pendingModePushes.set('mode-ok', { mode: 'auto', plan: false });
-    internals.handleControlResponse({ response: { subtype: 'success', request_id: 'mode-ok' } });
-    expect(internals.appliedMode).toEqual({ mode: 'auto', plan: false });
-    expect(events.some((e) => e.type === 'system.notice')).toBe(false);
+  it('set_permission_mode 成功回执 → 记账推进（后续被拒回退到新值），不公告不回滚', async () => {
+    const h = await makeAdapterWithStdin();
+    await h.adapter.setMode('auto');
+    const autoReq = h.written.find((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'set_permission_mode');
+    h.as.handleLine(line({ type: 'control_response', response: { subtype: 'success', request_id: String(autoReq!.request_id) } }));
+    expect(h.events.some((e) => e.type === 'system.notice')).toBe(false);
+    // 再切 yolo 并被拒 → 证明上次已接受值确实推进到了 auto 而非停留 default。
+    await h.adapter.setMode('yolo');
+    const yoloReqs = h.written.filter((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'set_permission_mode');
+    const yoloReq = yoloReqs[yoloReqs.length - 1]!;
+    h.as.handleLine(line({ type: 'control_response', response: { subtype: 'error', request_id: String(yoloReq.request_id), error: 'disabled' } }));
+    const modes = h.events.filter((e) => e.type === 'modes.update');
+    expect(modes[modes.length - 1]).toMatchObject({ current: 'auto' });
+    await h.adapter.dispose();
   });
 });
 
@@ -3136,12 +3148,6 @@ vi.mock('./resolveClaude', async (importOriginal) => {
   };
 });
 
-type ModelUsageInternals = AdapterInternals & {
-  modelId: string;
-  resolvedModel?: string;
-  lastContextSize: number;
-};
-
 describe('ClaudeAdapter result.modelUsage 主模型窗口优先', () => {
   const resultWithModelUsage = (modelUsage: Json) =>
     line({
@@ -3152,47 +3158,48 @@ describe('ClaudeAdapter result.modelUsage 主模型窗口优先', () => {
       modelUsage,
     });
 
-  it('多模型条目时取主模型窗口，不被后置子代理条目覆盖', () => {
-    const { as, events } = makeAdapter() as unknown as { as: ModelUsageInternals; events: EngineEvent[] };
-    as.modelId = 'sonnet';
+  it('多模型条目时取主模型窗口，不被后置子代理条目覆盖', async () => {
+    const { adapter, as, events } = makeAdapter();
+    await adapter.setModel('sonnet');
     // 主模型条目在前、子代理条目在后（旧逻辑必取后者 200k）。
     as.handleLine(resultWithModelUsage({
       'deepseek-flash[1M]': { contextWindow: 1_000_000 },
       'union-alpha[262k]': { contextWindow: 200_000 },
     }));
-    expect(as.lastContextSize).toBe(1_000_000);
-    expect(usageUpdates(events)).toMatchObject([{ used: 141_000, size: 1_000_000 }]);
+    expect(usageUpdates(events).at(-1)).toMatchObject({ used: 141_000, size: 1_000_000 });
+    await adapter.dispose();
   });
 
-  it('别名映射不带变体后缀时按基础 id 匹配（键带 [1M] 也命中）', () => {
-    const { as } = makeAdapter() as unknown as { as: ModelUsageInternals };
-    as.modelId = 'haiku'; // mock 下解析为 'haiku'（无后缀）
+  it('别名映射不带变体后缀时按基础 id 匹配（键带 [1M] 也命中）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    await adapter.setModel('haiku'); // mock 下解析为 'haiku'（无后缀）
     as.handleLine(resultWithModelUsage({ 'haiku[256k]': { contextWindow: 256_000 } }));
-    expect(as.lastContextSize).toBe(256_000);
+    expect(usageUpdates(events).at(-1)?.size).toBe(256_000);
+    await adapter.dispose();
   });
 
-  it('匹配不到主模型条目时回退末位值（未知布局兼容）', () => {
-    const { as } = makeAdapter() as unknown as { as: ModelUsageInternals };
-    as.modelId = 'opus';
+  it('匹配不到主模型条目时回退末位值（未知布局兼容）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    await adapter.setModel('opus');
     as.handleLine(resultWithModelUsage({ 'union-alpha[262k]': { contextWindow: 200_000 } }));
-    expect(as.lastContextSize).toBe(200_000);
+    expect(usageUpdates(events).at(-1)?.size).toBe(200_000);
+    await adapter.dispose();
   });
 
-  it('default 槽位无映射时按 init 实报的后端模型名兜底匹配', () => {
-    const { as } = makeAdapter() as unknown as { as: ModelUsageInternals };
-    as.modelId = 'default'; // mock 下解析为 'default'，直接匹配必不中
-    as.resolvedModel = 'deepseek-flash[1M]'; // init 实报
+  it('default 槽位无映射时按 init 实报的后端模型名兜底匹配', async () => {
+    const { adapter, as, events } = makeAdapter();
+    await adapter.setModel('default'); // mock 下解析为 'default'，直接匹配必不中
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1', model: 'deepseek-flash[1M]' }));
     as.handleLine(resultWithModelUsage({
       'deepseek-flash[1M]': { contextWindow: 1_000_000 },
       'union-alpha[262k]': { contextWindow: 200_000 },
     }));
-    expect(as.lastContextSize).toBe(1_000_000);
+    expect(usageUpdates(events).at(-1)?.size).toBe(1_000_000);
+    await adapter.dispose();
   });
 });
 
 describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
-  type TitledInternals = AdapterInternals & { bgTaskTitles: Map<string, string> };
-
   const bashUse = (id: string, input: Json) =>
     line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input }] } });
   /** 派发回执（真实模板：2.1.220 实测 "Command running in background with ID: …"）。 */
@@ -3257,15 +3264,12 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
   // 旧实现无条件把 tool_use_id 收进 asyncTaskIds，于是前台 Agent 也命中异步派发支路：
   // 打 `background:true`、卡不收敛、播「已在后台运行…」，并**误挂起主回合**。以下三例锁死。
   it('前台 Agent（is_backgrounded:false）：不进 asyncTaskIds、不挂后台标、不挂起回合', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const t = adapter as unknown as TurnInternals & { asyncTaskIds: Set<string> };
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
     // 前台 Agent：入参无 run_in_background，引擎自陈 is_backgrounded:false。
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-fg', name: 'Agent', input: { description: '复核', prompt: '看', subagent_type: 'reviewer' } }] } }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-fg', tool_use_id: 'agent-fg', task_type: 'local_agent', is_backgrounded: false }));
-    // 前台也发 task_started，但**不得**进挂起集合（该集合同时是「后台」微标与回合挂起的判据）。
-    expect(t.asyncTaskIds.has('agent-fg')).toBe(false);
-    expect(t.asyncTaskIds.size).toBe(0);
     // 同步结果先于通知到达（生产实证的误标触发序）：结构化明示非 async → 走同步收卡。
     as.handleLine(line({
       type: 'user',
@@ -3286,17 +3290,22 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
     expect(bgStatus(events).some((e) => e.change === 'terminated')).toBe(false);
     // 主回合 result 不被误挂起：正常收尾。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    await turn.promise;
     expect(turnEnded(events)).toHaveLength(1);
     await adapter.dispose();
   });
 
   it('前台 Bash（is_backgrounded:false）同样不进 asyncTaskIds（判据与 bgTaskToolUses 同一）', async () => {
-    const { adapter, as } = makeAdapter();
-    const t = adapter as unknown as TurnInternals & { asyncTaskIds: Set<string> };
-    armTurn(t);
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    const turn = await h.startTurn();
+    events.length = 0;
     as.handleLine(bashUse('bash-fg', { command: 'node -e "setTimeout(()=>{},6000)"' }));
     as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-fg2', tool_use_id: 'bash-fg', task_type: 'local_bash', is_backgrounded: false }));
-    expect(t.asyncTaskIds.has('bash-fg')).toBe(false);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
+    expect(turnEnded(events)).toHaveLength(1);
+    expect(bgStatus(events)).toHaveLength(0);
     await adapter.dispose();
   });
 
@@ -3382,12 +3391,14 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
   });
 
   it('引擎进程陪葬（exit/restart）：后台命令卡收 canceled 且标记翻回，不永久转圈', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const h = makeTurnHarness();
+    const { adapter, as, events, session } = h;
+    await session.start();
     as.handleLine(bashUse('bg-exit', { command: 'npx vitest run', run_in_background: true }));
     as.handleLine(receipt('bg-exit'));
     expect(upserts(events).filter((e) => e.toolCallId === 'bg-exit').at(-1)!.status).toBeUndefined();
-    // 进程退出路径（child exit / restartForPendingAgents 共用入口）。
-    (adapter as unknown as { cancelOpenSubagentCards(): void }).cancelOpenSubagentCards();
+    // 进程退出路径（child exit）。
+    session.process()!.emitExit(1, null);
     const last = upserts(events).filter((e) => e.toolCallId === 'bg-exit').at(-1)!;
     expect(last.status).toBe('canceled');
     expect(last.content?.background).toBe(false);
@@ -3396,7 +3407,9 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
   });
 
   it('嗅探登记的后台 Agent：通知收卡后迟到 AgentOutput 不改写卡面，exit 扫卡不再碰它', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const h = makeTurnHarness();
+    const { adapter, as, events, session } = h;
+    await session.start();
     // Agent 带 run_in_background → 同时进 bgSniffedToolUses 与 subagentCards。
     as.handleLine(
       line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bg-agent', name: 'Agent', input: { description: '探索', prompt: '看', run_in_background: true } }] } }),
@@ -3413,7 +3426,7 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
     expect(after.content?.text).toBe('真报告');
     expect(after.content?.background).not.toBe(true);
     // exit 扫卡：该 id 已从嗅探集合清掉，不得把 completed 翻成 canceled。
-    (adapter as unknown as { cancelOpenSubagentCards(): void }).cancelOpenSubagentCards();
+    session.process()!.emitExit(1, null);
     expect(upserts(events).filter((e) => e.toolCallId === 'bg-agent').every((f) => f.status !== 'canceled')).toBe(true);
     await adapter.dispose();
   });
@@ -3453,15 +3466,14 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
     await adapter.dispose();
   });
 
-  it('标题映射不累积：前台 Bash 不登记；前台 Agent 在通知后即释放', async () => {
-    const { adapter, as } = makeAdapter();
-    const titles = (adapter as unknown as TitledInternals).bgTaskTitles;
+  it('前台 Bash / Agent 收尾不污染后台账本，Agent 通知后即收卡', async () => {
+    const { adapter, as, events } = makeAdapter();
     as.handleLine(bashUse('fg-1', { command: 'ls' }));
-    expect(titles.size).toBe(0);
+    expect(bgStatus(events)).toHaveLength(0);
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'fg-agent', name: 'Agent', input: { description: '探索', prompt: '看' } }] } }));
-    expect(titles.size).toBe(1);
     as.handleLine(notification('fg-agent', 'completed', '报告'));
-    expect(titles.size).toBe(0);
+    expect(upserts(events).filter((e) => e.toolCallId === 'fg-agent').at(-1)?.status).toBe('completed');
+    expect(bgStatus(events)).toHaveLength(0);
     await adapter.dispose();
   });
 });
@@ -3479,29 +3491,12 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
  * 驱动 control_response。
  */
 describe('ClaudeAdapter resume 补拉上下文用量（get_context_usage）', () => {
-  type ResumeUsageInternals = AdapterInternals & {
-    pullContextUsageOnResume(): void;
-  };
-  /** 挂假 child 并触发 resume 补拉；返回写出的控制请求帧。 */
-  function makeResumeAdapter(opts: { resumeSessionId?: string }): {
-    adapter: ClaudeAdapter;
-    as: ResumeUsageInternals;
-    events: EngineEvent[];
-    written: Json[];
-  } {
-    const events: EngineEvent[] = [];
-    const written: Json[] = [];
-    const adapter = new ClaudeAdapter({ cwd: '.', resumeSessionId: opts.resumeSessionId }, (e) => events.push(e));
-    (adapter as unknown as { child: unknown }).child = {
-      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
-    };
-    return { adapter, as: adapter as unknown as ResumeUsageInternals, events, written };
+  async function makeResumeAdapter(opts: { resumeSessionId?: string }): Promise<FakeTurnHarness> {
+    return makeAdapterWithStdin({ resumeSessionId: opts.resumeSessionId });
   }
-  const usageUpdates = (events: EngineEvent[]) => events.filter((e) => e.type === 'usage.update');
 
   it('resume 会话：发 get_context_usage，success 回执 → usage.update（无 origin）', async () => {
-    const { adapter, as, events, written } = makeResumeAdapter({ resumeSessionId: 'eng-1' });
-    as.pullContextUsageOnResume();
+    const { adapter, as, events, written } = await makeResumeAdapter({ resumeSessionId: 'eng-1' });
     const req = written.find((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'get_context_usage');
     expect(req).toBeTruthy();
     const requestId = String(req!.request_id);
@@ -3521,14 +3516,12 @@ describe('ClaudeAdapter resume 补拉上下文用量（get_context_usage）', ()
 
   it('全新会话不补拉；error 回执静默降级（不发 usage.update、不抛错）', async () => {
     // 全新会话（无 resumeSessionId）：任何路径都不得发 get_context_usage。
-    const fresh = makeResumeAdapter({});
-    fresh.as.pullContextUsageOnResume();
-    expect(fresh.written.some((w) => w.type === 'control_request')).toBe(false);
+    const fresh = await makeResumeAdapter({});
+    expect(fresh.written.some((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'get_context_usage')).toBe(false);
     await fresh.adapter.dispose();
 
     // resume 会话的 error 回执：静默降级，resume 主流程不受影响。
-    const { adapter, as, events, written } = makeResumeAdapter({ resumeSessionId: 'eng-2' });
-    as.pullContextUsageOnResume();
+    const { adapter, as, events, written } = await makeResumeAdapter({ resumeSessionId: 'eng-2' });
     const req = written.find((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'get_context_usage');
     expect(req).toBeTruthy();
     expect(() =>
@@ -3564,56 +3557,32 @@ describe('ClaudeAdapter resume 补拉上下文用量（get_context_usage）', ()
  * `modelUsage` 是历史累计口径、不作判据，只种差分基线）。只向「少计」方向
  * 容错 —— 真回合必然至少一次模型调用。
  */
-type InternalCmdInternals = AdapterInternals & {
-  child: unknown;
-  promptActive: boolean;
-  turnDone: (() => void) | undefined;
-  turnId: number;
-  internalCommandDone: ((resultText?: string) => void) | undefined;
-  staleInternalResults: number[];
-  turnOutputChars: number;
-  toolCallSeen: Set<string>;
-  apiCallIdsByModel: Map<string, Set<string>>;
-  expireInternalCommand(): void;
-  sendInternalCommand(cmd: string): Promise<void>;
-};
 
-type ResumeFirstFrameInternals = AdapterInternals & {
-  promptActive: boolean;
-  turnDone: (() => void) | undefined;
-  turnId: number;
-};
-
-/** resume 首帧测试适配器：不 spawn 真进程，直接把手动回合置为 running。 */
-function makeResumeFirstFrameAdapter(): {
-  adapter: ClaudeAdapter; c: ResumeFirstFrameInternals; events: EngineEvent[];
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.', resumeSessionId: 'resume-old-session' }, (e) => events.push(e));
-  const c = adapter as unknown as ResumeFirstFrameInternals;
-  c.promptActive = true;
-  c.turnId = 1;
-  c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-  return { adapter, c, events };
-}
-
-/** mock stdin 的适配器：内部命令写出可断言，且**不**自动兑现（要模拟超时/迟到）。 */
-function makeInternalCmdAdapter(): {
-  adapter: ClaudeAdapter; c: InternalCmdInternals; events: EngineEvent[]; written: string[];
-} {
-  const events: EngineEvent[] = [];
-  const written: string[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
-  const c = adapter as unknown as InternalCmdInternals;
-  c.child = { stdin: { write: (s: string) => { written.push(s); return true; } } };
-  return { adapter, c, events, written };
+/** 在假时钟下触发 `/effort max` 8s 兜底超时并起跑真回合（挂账自动入账、无需手动置私域）。 */
+async function startTurnAfterEffortTimeout(options: FakeClaudeSessionOptions = {}): Promise<{
+  h: FakeTurnHarness;
+  turnPromise: Promise<void>;
+  isSettled: () => boolean;
+}> {
+  const h = makeTurnHarness({ effort: 'high', ...options });
+  await h.session.start();
+  let settled = false;
+  const turnPromise = h.adapter.prompt('hi', undefined, 'max').finally(() => {
+    settled = true;
+  });
+  await Promise.resolve();
+  // `/effort max` 8s 兜底超时 → 登记挂账并放行真回合起跑。
+  await vi.advanceTimersByTimeAsync(8_100);
+  return { h, turnPromise, isSettled: () => settled };
 }
 
 describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', () => {
   it('★ resume 首帧 modelUsage 是历史累计：只记逐调用帧的本回合量，不把历史当回合账', async () => {
-    const { adapter, c, events } = makeResumeFirstFrameAdapter();
+    const h = makeTurnHarness({ resumeSessionId: 'resume-old-session' });
+    const { adapter, as, events } = h;
+    const t1 = await h.startTurn('turn 1');
     // 本回合唯一一次真实 API 调用：逐调用帧带 1,000 上行 / 50 下行。
-    c.handleLine(line({
+    as.handleLine(line({
       type: 'assistant',
       message: {
         id: 'msg-resume-1',
@@ -3625,7 +3594,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
     }));
     // 子代理/次级模型的逐调用帧也必须计入 resume 首回合；它们不在 result.usage
     // 里，只能从在途帧取得。若 peek 发生在 clearInFlight 之后，这条会整笔丢失。
-    c.handleLine(line({
+    as.handleLine(line({
       type: 'assistant',
       parent_tool_use_id: 'task-1',
       message: {
@@ -3637,7 +3606,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
       },
     }));
     // resume 真机形状：result.modelUsage 是会话历史累计（899M cached + 1M 新量）。
-    c.handleLine(line({
+    as.handleLine(line({
       type: 'result',
       subtype: 'success',
       is_error: false,
@@ -3659,6 +3628,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
         },
       },
     }));
+    await t1.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     // 修复前：整份 900M 历史被当作本回合，用户看到 9 亿+ token。
@@ -3670,10 +3640,8 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
 
     // 下一回合：CLI 继续报「上一代累计 + 本回合增量」，此时基线已在首帧种好，
     // 必须只记 2,000 / 80，而不是再次把 900M 历史算进来（也不应把首帧算两遍）。
-    c.promptActive = true;
-    c.turnId = 2;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    c.handleLine(line({
+    const t2 = await h.startTurn('turn 2');
+    as.handleLine(line({
       type: 'assistant',
       message: {
         id: 'msg-resume-2',
@@ -3683,7 +3651,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
         usage: { input_tokens: 2_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 80 },
       },
     }));
-    c.handleLine(line({
+    as.handleLine(line({
       type: 'result',
       subtype: 'success',
       is_error: false,
@@ -3699,6 +3667,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
         },
       },
     }));
+    await t2.promise;
     const ended2 = turnEnded(events);
     expect(ended2).toHaveLength(2);
     expect(ended2[1]!.usage?.inputTokens).toBe(2_000);
@@ -3708,8 +3677,10 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
   });
 
   it('★ resume 首帧即使 result.modelUsage 被剥掉，也必须用帧流覆盖子代理用量', async () => {
-    const { adapter, c, events } = makeResumeFirstFrameAdapter();
-    c.handleLine(line({
+    const h = makeTurnHarness({ resumeSessionId: 'resume-old-session' });
+    const { adapter, as, events } = h;
+    const t1 = await h.startTurn();
+    as.handleLine(line({
       type: 'assistant',
       message: {
         id: 'msg-no-mu-main',
@@ -3719,7 +3690,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
         usage: { input_tokens: 1_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 },
       },
     }));
-    c.handleLine(line({
+    as.handleLine(line({
       type: 'assistant',
       parent_tool_use_id: 'task-no-mu',
       message: {
@@ -3731,7 +3702,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
       },
     }));
     // 反向代理剥掉 modelUsage，只留 result.usage（仅主线程）。
-    c.handleLine(line({
+    as.handleLine(line({
       type: 'result',
       subtype: 'success',
       is_error: false,
@@ -3739,6 +3710,7 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
       duration_ms: 1_000,
       usage: { input_tokens: 1_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 },
     }));
+    await t1.promise;
     const ended = turnEnded(events);
     expect(ended).toHaveLength(1);
     expect(ended[0]!.usage?.inputTokens).toBe(3_000);
@@ -3750,241 +3722,273 @@ describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', (
 
 describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点）', () => {
   it('★ 兜底超时后迟到的本地命令 result 被吞掉：不产生无 usage 的假 turn_end', async () => {
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    // 真回合已起跑（超时放行后的现场）。
-    c.promptActive = true;
-    c.turnId = 3;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    // 兜底超时：登记挂账（旧实现在这里只清单槽，于是迟到帧变成幽灵回合）。
-    c.expireInternalCommand();
-    expect(c.staleInternalResults).toHaveLength(1);
-
-    // 迟到的 /effort result —— 真机形状：无 usage 字段、num_turns 缺席/0。
-    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, duration_ms: 120, result: 'Set effort level to max' }));
-
-    // 判别点：删掉 handleResult 里的吞帧分支，这里会变成 1 条 turn.ended（幽灵统计行）。
-    expect(turnEnded(events)).toHaveLength(0);
-    expect(c.promptActive).toBe(true);       // 真回合**不受影响**，继续跑
-    expect(c.turnDone).toBeDefined();
-    expect(c.staleInternalResults).toHaveLength(0); // 挂账按序消费
-    await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      const { h, turnPromise, isSettled } = await startTurnAfterEffortTimeout();
+      // 迟到的 /effort result —— 真机形状：无 usage 字段、num_turns 缺席/0。
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, duration_ms: 120, result: 'Set effort level to max' }));
+      expect(turnEnded(h.events)).toHaveLength(0);
+      expect(isSettled()).toBe(false); // 真回合**不受影响**，继续跑
+      // 挂账按序消费：若再发一帧相同零用量 result（真回合本身零用量完成），不再被吞。
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await turnPromise;
+      expect(turnEnded(h.events)).toHaveLength(1);
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('★ 迟到回执带历史累计 modelUsage（resume 真实形状）同样被吞，且只种基线不产回合账', async () => {
-    // 2026-10-11 生产事故（会话 4b65b7f5 turn_end idx148）：resume 代际的 /effort
-    // 回执 19s 才到（超 8s 兜底），`modelUsage` 携带**整段历史累计**（非空）——
-    // 旧签名要求 modelUsage 为空，把它当成「真回合证据」放行，产出复制上一轮
-    // 用量的 51ms 幽灵统计行（↑7.65M / calls 1），真回合以注入回合续跑。
-    // 真机探针定死帧形状（2.1.296，--resume + /effort max，零模型调用）：
-    //   num_turns:0 · usage 四桶全零 · modelUsage 非空（历史累计）。
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    c.promptActive = true;
-    c.turnId = 2;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    c.expireInternalCommand();
-    const history = { inputTokens: 7_653_674, outputTokens: 84_808, cacheReadInputTokens: 7_067_008, cacheCreationInputTokens: 0 };
-    c.handleLine(line({
-      type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 54,
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-      modelUsage: { 'wb/g:deepseek-flash[1M]': history },
-      result: 'Set effort level to max',
-    }));
-    expect(turnEnded(events)).toHaveLength(0); // 修复前：这里冒出幽灵 turn_end
-    expect(c.promptActive).toBe(true);
-    expect(c.staleInternalResults).toHaveLength(0);
-    // 基线已种：随后真回合的 result（历史累计 + 本回合增量）只记增量。
-    c.handleLine(line({
-      type: 'result', subtype: 'success', is_error: false, num_turns: 2, duration_ms: 5_000,
-      usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-      modelUsage: { 'wb/g:deepseek-flash[1M]': { ...history, inputTokens: history.inputTokens + 1_000, outputTokens: history.outputTokens + 50 } },
-    }));
-    const ended = turnEnded(events);
-    expect(ended).toHaveLength(1);
-    expect(ended[0]!.usage?.totalTokens ?? 0).toBeLessThan(10_000); // 未种基线 ≈ 7.7M
-    await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      const { h, turnPromise, isSettled } = await startTurnAfterEffortTimeout({ resumeSessionId: 'resume-old' });
+      const history = { inputTokens: 7_653_674, outputTokens: 84_808, cacheReadInputTokens: 7_067_008, cacheCreationInputTokens: 0 };
+      h.as.handleLine(line({
+        type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 54,
+        usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        modelUsage: { 'wb/g:deepseek-flash[1M]': history },
+        result: 'Set effort level to max',
+      }));
+      expect(turnEnded(h.events)).toHaveLength(0);
+      expect(isSettled()).toBe(false);
+      // 基线已种：随后真回合的 result（历史累计 + 本回合增量）只记增量。
+      h.as.handleLine(line({
+        type: 'result', subtype: 'success', is_error: false, num_turns: 2, duration_ms: 5_000,
+        usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        modelUsage: { 'wb/g:deepseek-flash[1M]': { ...history, inputTokens: history.inputTokens + 1_000, outputTokens: history.outputTokens + 50 } },
+      }));
+      await turnPromise;
+      const ended = turnEnded(h.events);
+      expect(ended).toHaveLength(1);
+      expect(ended[0]!.usage?.totalTokens ?? 0).toBeLessThan(10_000); // 未种基线 ≈ 7.7M
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('★ 迟到回执随行的 <synthetic> 回显帧不算本回合活动：吞帧守卫不被自家回显毒化', async () => {
-    // 2026-10-15 生产事故（会话 287ddc51 turn 3，82ms / ↑12.51M / apiCalls 1 幽灵行）：
-    // /effort 超 8s 兜底后，CLI 的迟到回执**不是一帧而是一串** —— assistant 回显帧
-    // （model "<synthetic>" + local_command_source 标记 + 零 usage，本地合成非计费调用）
-    // 总比 result 早一拍到。旧实现把回显按 id+model 登记进 apiCallIdsByModel ⇒
-    // 「本回合零活动」判据被随行回显击穿 ⇒ result 漏吞 ⇒ 全会话历史差分当本回合账。
-    // 探针实捕帧序（2.1.296，慢 MCP 把 stdin 队列压过 8s 兜底）：
-    //   assistant{model:"<synthetic>", id, usage 全零} → result{num_turns:0, usage 全零,
-    //   modelUsage 历史累计} → （随后才是 system/status requesting 与真回合首帧）。
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    c.promptActive = true;
-    c.turnId = 3;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    c.expireInternalCommand();
-    // 随行回显帧（T-1ms）：本地合成，绝非 API 调用。
-    c.handleLine(line({
-      type: 'assistant',
-      message: {
-        id: '6b45af2b-7144-442c-a754-bd9b6715eba5', model: '<synthetic>', role: 'assistant',
-        content: [{ type: 'text', text: 'Set effort level to max (this session only)' }],
+    vi.useFakeTimers();
+    try {
+      const { h, turnPromise, isSettled } = await startTurnAfterEffortTimeout();
+      // 随行回显帧（T-1ms）：本地合成，绝非 API 调用。
+      h.as.handleLine(line({
+        type: 'assistant',
+        message: {
+          id: '6b45af2b-7144-442c-a754-bd9b6715eba5', model: '<synthetic>', role: 'assistant',
+          content: [{ type: 'text', text: 'Set effort level to max (this session only)' }],
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+        local_command_source: '<local-command-stdout>Set effort level to max (this session only)</local-command-stdout>',
+      }));
+      h.as.handleLine(line({
+        type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 82,
         usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-      },
-      local_command_source: '<local-command-stdout>Set effort level to max (this session only)</local-command-stdout>',
-    }));
-    // 判别点：合成帧不进逐调用台账（修复前 =1，正是它毒化了零活动判据）。
-    expect(c.apiCallIdsByModel.size).toBe(0);
-    c.handleLine(line({
-      type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 82,
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-      modelUsage: { 'wb/g:deepseek-flash[1M]': { inputTokens: 12_510_527, outputTokens: 119_516, cacheReadInputTokens: 11_463_936, cacheCreationInputTokens: 0 } },
-      result: 'Set effort level to max (this session only)',
-    }));
-    expect(turnEnded(events)).toHaveLength(0); // 修复前：这里冒出 0.1s 幽灵 turn_end
-    expect(c.promptActive).toBe(true);         // 真回合不受影响，继续跑
-    expect(c.staleInternalResults).toHaveLength(0);
-    await adapter.dispose();
+        modelUsage: { 'wb/g:deepseek-flash[1M]': { inputTokens: 12_510_527, outputTokens: 119_516, cacheReadInputTokens: 11_463_936, cacheCreationInputTokens: 0 } },
+        result: 'Set effort level to max (this session only)',
+      }));
+      expect(turnEnded(h.events)).toHaveLength(0); // 修复前：这里冒出 0.1s 幽灵 turn_end
+      expect(isSettled()).toBe(false);
+      // 真回合正常收尾。
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await turnPromise;
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('★ 准时兼现的内部命令回执同样只种基线：resume 首回合不再整段重记历史用量', async () => {
-    // 同族另一半：回执在 8s 内到达（快路径 internalCommandDone），旧实现直接
-    // return，`lastModelUsage` 仍是 spawn 时清空的空表 —— resume 代际首个真回合
-    // 把整段历史累计差分成本回合（实测 e7194b17 tid=6 一记 64.4M 上行 / 53 次调用）。
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    let acked = false;
-    c.internalCommandDone = () => { acked = true; c.internalCommandDone = undefined; };
+    const h = makeTurnHarness({ effort: 'high', resumeSessionId: 'resume-old' });
+    await h.session.start();
+    const p = h.adapter.prompt('hi', undefined, 'max');
+    await Promise.resolve();
     const history = { inputTokens: 886_173, outputTokens: 32_654, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 };
-    c.handleLine(line({
+    // /effort 在 8s 超时前准时回执 → 兑现 internalCommandDone 且种下 modelUsage 基线。
+    h.as.handleLine(line({
       type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 34,
       usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
       modelUsage: { 'wb/g:deepseek-flash[1M]': history },
       result: 'Set effort level to max',
     }));
-    expect(acked).toBe(true);
-    expect(turnEnded(events)).toHaveLength(0);
-    // 真回合起跑：result 携带历史 + 本回合增量 → 只记增量。
-    c.promptActive = true;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    c.handleLine(line({
+    await Promise.resolve();
+    await Promise.resolve();
+    // 首轮 prompt 已写出到 stdin，且内部命令没发出 turn.ended。
+    expect(h.rawWrites.some((w) => w.includes('"text":"hi"'))).toBe(true);
+    expect(turnEnded(h.events)).toHaveLength(0);
+    // 真回合收尾：result 携带历史 + 本回合增量 → 只记增量。
+    h.as.handleLine(line({
       type: 'result', subtype: 'success', is_error: false, num_turns: 3, duration_ms: 20_000,
       usage: { input_tokens: 200, output_tokens: 80, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
       modelUsage: { 'wb/g:deepseek-flash[1M]': { ...history, inputTokens: history.inputTokens + 2_000, outputTokens: history.outputTokens + 80 } },
     }));
-    const ended = turnEnded(events);
+    await p;
+    const ended = turnEnded(h.events);
     expect(ended).toHaveLength(1);
     expect(ended[0]!.usage?.totalTokens ?? 0).toBeLessThan(10_000); // 未种基线 ≈ 918k
-    await adapter.dispose();
+    await h.adapter.dispose();
   });
 
   it('★ 真回合 result 照常收尾（零用量但带 num_turns 的帧不被误吞）', async () => {
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    c.promptActive = true;
-    c.turnId = 4;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    c.expireInternalCommand(); // 挂账在场，也不得吞真回合
-    // 真回合：num_turns>0（引擎自报至少一轮 agentic 调用）。
-    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: {}, modelUsage: {} }));
-    expect(turnEnded(events)).toHaveLength(1);
-    expect(c.promptActive).toBe(false);
-    await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      const { h, turnPromise, isSettled } = await startTurnAfterEffortTimeout();
+      // 真回合：num_turns>0（引擎自报至少一轮 agentic 调用）。
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: {}, modelUsage: {} }));
+      await turnPromise;
+      expect(turnEnded(h.events)).toHaveLength(1);
+      expect(isSettled()).toBe(true);
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('★ 无挂账时零用量 result 不被吞（绝不无条件吞帧）', async () => {
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    c.promptActive = true;
-    c.turnId = 2;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    // 刻意不登记挂账：零用量终态帧照常收尾（保守，只吞确证的迟到回执）。
-    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-    expect(turnEnded(events)).toHaveLength(1);
-    await adapter.dispose();
+    const h = makeTurnHarness();
+    const turn = await h.startTurn();
+    // 刻意不触发挂账：零用量终态帧照常收尾。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await turn.promise;
+    expect(turnEnded(h.events)).toHaveLength(1);
+    await h.adapter.dispose();
   });
 
   it('★ 本回合已有真实活动时不吞（宁可漏吞，绝不误吞挂死回合）', async () => {
-    // 吞掉真回合的 result 会让 turnDone 永不兑现、回合挂到看门狗（默认 30 分钟），
-    // 比多一条假统计行严重得多。故凡本回合留下过活动痕迹（输出字符 / 工具调用 /
-    // 逐调用帧 / requesting）一律放行 —— 即便挂账在场、帧又是零用量。
-    for (const seed of ['output', 'tool', 'apiFrame'] as const) {
-      const { adapter, c, events } = makeInternalCmdAdapter();
-      c.promptActive = true;
-      c.turnId = 9;
-      c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-      c.expireInternalCommand(); // 挂账在场
-      if (seed === 'output') c.turnOutputChars = 42;
-      if (seed === 'tool') c.toolCallSeen.add('toolu_1');
-      if (seed === 'apiFrame') c.apiCallIdsByModel.set('deepseek-flash', new Set(['msg_1']));
-      c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-      expect(turnEnded(events), `seed=${seed} 不得被吞`).toHaveLength(1);
-      expect(c.staleInternalResults, `seed=${seed} 挂账不应被消费`).toHaveLength(1);
-      await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      for (const seed of ['output', 'tool', 'apiFrame'] as const) {
+        const { h, turnPromise } = await startTurnAfterEffortTimeout();
+        if (seed === 'output') {
+          h.as.handleLine(line({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'real output' } } }));
+        }
+        if (seed === 'tool') {
+          h.as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: 'a.ts' } }] } }));
+        }
+        if (seed === 'apiFrame') {
+          h.as.handleLine(line({
+            type: 'assistant',
+            message: { id: 'msg_1', model: 'deepseek-flash', role: 'assistant', content: [{ type: 'thinking', thinking: 'hmm' }], usage: { input_tokens: 0, output_tokens: 0 } },
+          }));
+        }
+        h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+        await turnPromise;
+        expect(turnEnded(h.events), `seed=${seed} 不得被吞`).toHaveLength(1);
+        // 挂账仍未被消费：下一轮无活动零用量 result 仍会被吞。
+        const t2 = await h.startTurn('turn 2');
+        h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+        expect(turnEnded(h.events), `seed=${seed} 挂账应保留`).toHaveLength(1);
+        expect(t2.isActive()).toBe(true);
+        h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+        await t2.promise;
+        await h.adapter.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 
   it('★ 冷启动慢回执（兜底超时后 90s 才到）仍在宽限内被吞：不落「0s」幽灵行', async () => {
-    // 2026-10-20 会话 66fc3856 turn 6（omp-rpc → claude 原生交接后的首回合）：CLI 冷启动
-    // 消化 3.3MB 合成交接 transcript，约 70s 不读 stdin，`/effort` 回执在 8s 兜底超时后
-    // 62.1s 才到 —— 旧 60s 窗口刚过、挂账已 prune ⇒ 漏吞落出 durationMs:29 的幽灵统计行
-    // （界面「0s」/ API 调用次数 ≈1）。窗口放宽到 10min 后这一帧必须仍被吞。
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    c.promptActive = true;
-    c.turnId = 6;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    // 挂账已 90s：超旧 60s 窗口，仍在新 10min 上限内。
-    c.staleInternalResults.push(Date.now() - 90_000);
-    c.handleLine(line({
-      type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 29,
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-      modelUsage: { 'wb/g:deepseek-flash[1M]': { inputTokens: 9_100_000, outputTokens: 120_000, cacheReadInputTokens: 8_900_000, cacheCreationInputTokens: 0 } },
-      result: 'Set effort level to max',
-    }));
-    expect(turnEnded(events)).toHaveLength(0); // 回退到 60s 窗口：这里冒出幽灵 turn_end
-    expect(c.promptActive).toBe(true);         // 真回合不受影响，继续跑
-    expect(c.staleInternalResults).toHaveLength(0); // 挂账按序消费
-    await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      const { h, turnPromise, isSettled } = await startTurnAfterEffortTimeout();
+      // 推进 90s：超旧 60s 窗口，仍在新 10min 上限内。
+      await vi.advanceTimersByTimeAsync(90_000);
+      h.as.handleLine(line({
+        type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 29,
+        usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        modelUsage: { 'wb/g:deepseek-flash[1M]': { inputTokens: 9_100_000, outputTokens: 120_000, cacheReadInputTokens: 8_900_000, cacheCreationInputTokens: 0 } },
+        result: 'Set effort level to max',
+      }));
+      expect(turnEnded(h.events)).toHaveLength(0); // 回退到 60s 窗口：这里冒出幽灵 turn_end
+      expect(isSettled()).toBe(false);
+      // 挂账已被按序消费 → 随后零用量 result 正常结束回合。
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await turnPromise;
+      expect(turnEnded(h.events)).toHaveLength(1);
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('★ 挂账超宽限窗口即作废：绝不无限期吞帧（10min 窗口外）', async () => {
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    c.promptActive = true;
-    c.turnId = 5;
-    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    // 伪造一条早已超窗的挂账（宽限 10min，2026-10-20 由 60s 放宽）。
-    c.staleInternalResults.push(Date.now() - 600_001);
-    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
-    expect(turnEnded(events)).toHaveLength(1); // 超窗 ⇒ 不吞
-    expect(c.staleInternalResults).toHaveLength(0); // 且已淘汰
-    await adapter.dispose();
+    vi.useFakeTimers();
+    try {
+      const { h, turnPromise } = await startTurnAfterEffortTimeout();
+      await vi.advanceTimersByTimeAsync(600_001);
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await turnPromise;
+      expect(turnEnded(h.events)).toHaveLength(1); // 超窗 ⇒ 不吞
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('★ 未超时的内部命令仍走单槽快路径（正常兼现，不登记挂账）', async () => {
-    const { adapter, c, events } = makeInternalCmdAdapter();
-    let got = '';
-    c.internalCommandDone = (t) => { got = t ?? ''; c.internalCommandDone = undefined; };
-    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {}, result: 'ok' }));
-    expect(got).toBe('ok');
-    expect(turnEnded(events)).toHaveLength(0);
-    expect(c.staleInternalResults).toHaveLength(0);
-    await adapter.dispose();
+    const h = makeTurnHarness({ effort: 'high' });
+    await h.session.start();
+    const p = h.adapter.prompt('hi', undefined, 'max');
+    await Promise.resolve();
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {}, result: 'ok' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(turnEnded(h.events)).toHaveLength(0);
+    // 没登记过挂账 → 后续零用量 result 立即收尾，不被误吞。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await p;
+    expect(turnEnded(h.events)).toHaveLength(1);
+    await h.adapter.dispose();
   });
 
   it('★ sendInternalCommand 兜底超时同样登记挂账（/goal clear 同族隐患）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, c, written } = makeInternalCmdAdapter();
-      const p = c.sendInternalCommand('/goal clear');
-      expect(written.some((w) => w.includes('/goal clear'))).toBe(true);
-      // 8s 兜底到点：放行 + 登记挂账（旧实现只 resolve，迟到 result 变幽灵回合）。
-      vi.advanceTimersByTime(8_100);
-      await p;
-      expect(c.staleInternalResults).toHaveLength(1);
-      await adapter.dispose();
+      const h = makeTurnHarness();
+      await h.session.start();
+      const setP = h.adapter.setGoal!('目标');
+      await Promise.resolve();
+      h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      await setP;
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      // clear 不自动回执 → 8s 兜底到点放行并登记挂账。
+      const clearP = h.adapter.controlGoal!('clear');
+      await Promise.resolve();
+      expect(h.rawWrites.some((w) => w.includes('/goal clear'))).toBe(true);
+      await vi.advanceTimersByTimeAsync(8_100);
+      await clearP;
+      // 挂账已生效：下一轮迟到的 /goal clear 回执被吞。
+      const t = await h.startTurn('after clear');
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      expect(turnEnded(h.events)).toHaveLength(1); // 仅首轮 goal 注入回合，新回合仍未收尾
+      expect(t.isActive()).toBe(true);
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await t.promise;
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
   });
 
   it('★ 换代 spawn / dispose 清空挂账（跨代不认账）', async () => {
-    const { adapter, c } = makeInternalCmdAdapter();
-    c.expireInternalCommand();
-    expect(c.staleInternalResults).toHaveLength(1);
-    await adapter.dispose();
-    expect(c.staleInternalResults).toHaveLength(0);
+    vi.useFakeTimers();
+    try {
+      const { h, turnPromise } = await startTurnAfterEffortTimeout();
+      // 模拟旧进程退出后再启新代（spawnProcess 清空 staleInternalResults）。
+      h.session.process()!.emitExit(1, null);
+      await turnPromise;
+      const t2 = await h.startTurn('next gen', 'max'); // 已 appliedEffort=max 不重发 /effort，只 trigger spawn
+      expect(h.session.spawnCalls).toHaveLength(2);
+      h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await t2.promise;
+      // 两轮各自收尾（第二轮不被上一代残留挂账误吞）。
+      expect(turnEnded(h.events)).toHaveLength(2);
+      await h.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -3996,37 +4000,25 @@ describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点�
  * `subagents.update`，把刚拿到的 ack 证据档覆盖成 assumed。
  * 实测：19:08:27.817 acknowledged → 19:08:31.448 ack timeout (treated as delivered)。
  */
-type AgentsInitInternals = AdapterInternals & {
-  child: unknown;
-  agentInitAckTimer: ReturnType<typeof setTimeout> | undefined;
-  agentInitAckFor: string | undefined;
-  syncAgentsInit(): void;
-};
-
 describe('ClaudeAdapter agents initialize 证据档（ack 不被超时假降级）', () => {
   it('★ 成功回执后撤掉 5s 兜底定时器：不再补发 degraded 帧', async () => {
     vi.useFakeTimers();
     try {
-      const events: EngineEvent[] = [];
-      const written: string[] = [];
-      const adapter = new ClaudeAdapter({ cwd: '.', subagentRoles: [{ slug: 'coder', description: '写代码' }] }, (e) => events.push(e));
-      const a = adapter as unknown as AgentsInitInternals;
-      a.child = { stdin: { write: (s: string) => { written.push(s); return true; } } };
-      a.syncAgentsInit();
-      expect(a.agentInitAckTimer).toBeDefined();
-      expect(a.agentInitAckFor).toBeDefined();
-      const requestId = a.agentInitAckFor!;
+      const h = makeTurnHarness({ subagentRoles: [{ slug: 'coder', description: '写代码' }] });
+      await h.session.start();
+      const initReq = h.written.find((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'initialize');
+      expect(initReq).toBeTruthy();
+      const requestId = String(initReq!.request_id);
 
       // 引擎回执 success（真机 3.3s 后到达）。
-      a.handleLine(line({ type: 'control_response', response: { subtype: 'success', request_id: requestId } }));
-      expect(a.agentInitAckTimer).toBeUndefined(); // 判别点：旧实现此处仍挂着定时器
+      h.as.handleLine(line({ type: 'control_response', response: { subtype: 'success', request_id: requestId } }));
 
       // 越过原 5s 兜底点：不得再冒出 degraded 帧。
       vi.advanceTimersByTime(6_000);
-      const subs = events.filter((e) => e.type === 'subagents.update') as Array<{ degraded?: boolean }>;
+      const subs = h.events.filter((e) => e.type === 'subagents.update') as Array<{ degraded?: boolean }>;
       expect(subs).toHaveLength(1);
       expect(subs[0]!.degraded).toBe(false);
-      await adapter.dispose();
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
@@ -4035,17 +4027,13 @@ describe('ClaudeAdapter agents initialize 证据档（ack 不被超时假降级�
   it('★ 无回执时兜底照常兑现（degraded=true，功能不回退）', async () => {
     vi.useFakeTimers();
     try {
-      const events: EngineEvent[] = [];
-      const adapter = new ClaudeAdapter({ cwd: '.', subagentRoles: [{ slug: 'coder', description: '写代码' }] }, (e) => events.push(e));
-      const a = adapter as unknown as AgentsInitInternals;
-      a.child = { stdin: { write: () => true } };
-      a.syncAgentsInit();
+      const h = makeTurnHarness({ subagentRoles: [{ slug: 'coder', description: '写代码' }] });
+      await h.session.start();
       vi.advanceTimersByTime(6_000);
-      const subs = events.filter((e) => e.type === 'subagents.update') as Array<{ degraded?: boolean }>;
+      const subs = h.events.filter((e) => e.type === 'subagents.update') as Array<{ degraded?: boolean }>;
       expect(subs).toHaveLength(1);
       expect(subs[0]!.degraded).toBe(true);
-      expect(a.agentInitAckTimer).toBeUndefined();
-      await adapter.dispose();
+      await h.adapter.dispose();
     } finally {
       vi.useRealTimers();
     }

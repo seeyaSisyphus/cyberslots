@@ -43,7 +43,7 @@ import { SessionManager } from '../../src/main/engine/SessionManager';
 import { initNotificationCenter } from '../../src/main/notify/NotificationCenter';
 import { DirectUsageRecorder } from '../../src/main/usage/directUsage';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
-import { FakeKapServer } from '../helpers/engineCompatibility/kimiDriver';
+import { FakeKapServer, sanitizeRecordedKimiConvFrame } from '../helpers/engineCompatibility/kimiDriver';
 import { PI_TEST_SESSION_ID } from '../helpers/engineCompatibility/piDriver';
 import {
   assertAdapterEquivalent,
@@ -104,20 +104,8 @@ function loadBasicTurnEnvelopes(engine: EngineId, cwd: string): RecordedEnvelope
   return out;
 }
 
-function sanitizeKimiRecordedFrame(frame: Record<string, unknown>): Record<string, unknown> {
-  if (frame.type !== 'transcript.ops') return frame;
-  const payload = asJsonObj(frame.payload);
-  if (!payload || !Array.isArray(payload.ops)) return frame;
-  const ops = payload.ops.filter((rawOp) => {
-    const op = asJsonObj(rawOp);
-    if (!op) return false;
-    if (op.op === 'append') return false;
-    if (op.op !== 'frame.upsert') return true;
-    const inner = asJsonObj(op.frame);
-    if (!inner || (inner.kind !== 'text' && inner.kind !== 'thinking')) return true;
-    return inner.text !== '<text:length=0>';
-  });
-  return { ...frame, payload: { ...payload, ops } };
+function sanitizeKimiRecordedFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
+  return sanitizeRecordedKimiConvFrame(frame);
 }
 
 interface SpawnBehavior {
@@ -1092,15 +1080,46 @@ async function wireHttpEngineBoundary(
     const fixtureEnvelopes =
       mode === 'fixture-basic-turn' ? loadBasicTurnEnvelopes('kimi', harness.cwd) : [];
     const recordedSub = fixtureEnvelopes.find(
-      (env) => env.channel === 'ws' && env.payload.type === 'subscribe_v2',
+      (env) =>
+        env.channel === 'ws' &&
+        (env.payload.type === 'subscribe' || env.payload.type === 'subscribe_v2'),
     );
-    const recordedSessionId = asJsonObj(recordedSub?.payload.payload)?.session_id;
-    const recordedReset = fixtureEnvelopes.find(
-      (env) => env.channel === 'ws' && env.direction === 'in' && env.payload.type === 'transcript.reset',
-    );
-    const recordedResetPrompts = asJsonObj(asJsonObj(recordedReset?.payload.payload)?.snapshot)?.prompts;
-    const recordedPromptId =
-      Array.isArray(recordedResetPrompts) && asJsonObj(recordedResetPrompts[0])?.promptId;
+    const recordedSessionId =
+      recordedSub?.payload.session_id ?? asJsonObj(recordedSub?.payload.payload)?.session_id;
+    let recordedPromptId: unknown;
+    for (const env of fixtureEnvelopes) {
+      if (env.channel !== 'ws' || env.direction !== 'in') continue;
+      if (env.payload.type === 'transcript.reset') {
+        const prompts = asJsonObj(asJsonObj(env.payload.payload)?.snapshot)?.prompts;
+        if (Array.isArray(prompts) && asJsonObj(prompts[0])?.promptId) {
+          recordedPromptId = asJsonObj(prompts[0])?.promptId;
+          break;
+        }
+      }
+      if (env.payload.type === 'item.started') {
+        const item = asJsonObj(env.payload.item);
+        const promptIds = item?.prompt_ids;
+        if (item?.type === 'user_message' && Array.isArray(promptIds) && typeof promptIds[0] === 'string') {
+          recordedPromptId = promptIds[0];
+          break;
+        }
+      }
+      if (env.payload.type === 'turns' && Array.isArray(env.payload.turns)) {
+        for (const t of env.payload.turns) {
+          const items = asJsonObj(t)?.items;
+          if (!Array.isArray(items)) continue;
+          for (const it of items) {
+            const promptIds = asJsonObj(it)?.prompt_ids;
+            if (asJsonObj(it)?.type === 'user_message' && Array.isArray(promptIds) && typeof promptIds[0] === 'string') {
+              recordedPromptId = promptIds[0];
+              break;
+            }
+          }
+          if (recordedPromptId) break;
+        }
+        if (recordedPromptId) break;
+      }
+    }
 
     const kapServer = await FakeKapServer.start({
       ...(typeof recordedSessionId === 'string' && recordedSessionId ? { sessionId: recordedSessionId } : {}),
@@ -1123,16 +1142,16 @@ async function wireHttpEngineBoundary(
     cleanups.push(() => kapServer.close());
     vi.spyOn(deps.kapHost, 'ensure').mockResolvedValue(kapServer.info);
     vi.spyOn(deps.kapHost, 'fetchServerMeta').mockResolvedValue({
-      serverVersion: '2.5.0',
+      serverVersion: '2.6.2',
       serverId: 'fake-kap-server',
       startedAt: '2026-01-01T00:00:00.000Z',
-      capabilities: { subscribe_v2: true, transcript: true },
+      capabilities: { websocket: true, file_upload: true, fs_query: true, mcp: true, tasks: true },
       fetchedAt: Date.now(),
     });
     vi.spyOn(deps.kapHost, 'fetchModelCatalog').mockResolvedValue(kapServer.catalog);
     vi.spyOn(deps.kapHost, 'stop').mockImplementation(() => undefined);
 
-    // 监听 prompt 发出後推进真实 KAP WS transcript 帧。
+    // 监听 prompt 发出後推进真实 KAP WS Conversation v1 帧。
     const poll = setInterval(() => {
       const promptReq = kapServer.requests.find(
         (r) => r.method === 'POST' && r.path === `/api/v1/sessions/${kapServer.sessionId}/prompts`,
@@ -1151,34 +1170,33 @@ async function wireHttpEngineBoundary(
           for (const env of fixtureEnvelopes.slice(Math.max(0, promptOutIdx + 1))) {
             if (env.channel !== 'ws' || env.direction !== 'in') continue;
             const frameType = String(env.payload.type ?? '');
-            if (frameType === 'server_hello' || frameType === 'ack') continue;
-            kapServer.sendRecordedFrame(sanitizeKimiRecordedFrame(env.payload));
+            if (frameType === 'server_hello' || frameType === 'ack' || frameType === 'response' || frameType === 'ping') continue;
+            const sanitized = sanitizeKimiRecordedFrame(env.payload);
+            if (sanitized) kapServer.sendRecordedFrame(sanitized);
           }
           return;
         }
-        kapServer.sendReset();
         const promptId = kapServer.promptId;
         const turnId = 't0';
-        const stepId = 't0.1';
-        kapServer.sendOps([
-          {
-            op: 'turn.upsert',
-            turn: {
-              kind: 'turn',
-              turnId,
-              ordinal: 0,
-              state: 'running',
-              origin: { kind: 'user', payload: { kind: 'user' } },
-              triggerPromptId: promptId,
-              startedAt: new Date().toISOString(),
-            },
-          },
-          {
-            op: 'step.upsert',
-            turnId,
-            step: { kind: 'step', stepId, turnId, ordinal: 1, state: 'running' },
-          },
-        ]);
+        const startedAt = new Date().toISOString();
+        kapServer.sendTurnStarted({
+          turn_id: turnId,
+          ordinal: 0,
+          kind: 'agent',
+          status: 'running',
+          started_at: startedAt,
+          steps: [],
+        });
+        kapServer.sendItemStarted(turnId, {
+          type: 'user_message',
+          item_id: `${turnId}.um`,
+          status: 'ended',
+          created_at: startedAt,
+          prompt_ids: [promptId],
+          placement: 'opener',
+          origin: { kind: 'user' },
+          text: 'smoke prompt',
+        });
         if (mode === 'interactive') {
           kapServer.sendInteraction({
             interactionId: 'kimi-ap-1',
@@ -1206,44 +1224,33 @@ async function wireHttpEngineBoundary(
             },
           });
         }
-        kapServer.sendOps([
-          {
-            op: 'frame.upsert',
-            turnId,
-            stepId,
-            frame: {
-              kind: 'text',
-              frameId: `${stepId}.f1`,
-              role: 'assistant',
-              text: `kimi ${mode} ok`,
-            },
+        kapServer.sendItemStarted(turnId, {
+          type: 'assistant_message',
+          item_id: `${turnId}.1.f1`,
+          status: 'running',
+          created_at: startedAt,
+          text: `kimi ${mode} ok`,
+        });
+        const endedAt = new Date().toISOString();
+        kapServer.sendTurnUpdated(turnId, {
+          step: {
+            index: 1,
+            outcome: 'completed',
+            started_at: startedAt,
+            ended_at: endedAt,
+            usage: { input_other: 10, output: 5, input_cache_read: 0, input_cache_creation: 0 },
           },
-          {
-            op: 'step.upsert',
-            turnId,
-            step: {
-              kind: 'step',
-              stepId,
-              turnId,
-              ordinal: 1,
-              state: 'completed',
-              usage: { inputOther: 10, output: 5, inputCacheRead: 0, inputCacheCreation: 0 },
-            },
-          },
-          {
-            op: 'turn.upsert',
-            turn: {
-              kind: 'turn',
-              turnId,
-              ordinal: 0,
-              state: 'completed',
-              origin: { kind: 'user', payload: { kind: 'user' } },
-              triggerPromptId: promptId,
-              endedAt: new Date().toISOString(),
-              usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 5 },
-            },
-          },
-        ]);
+        });
+        kapServer.sendTurnEnded({
+          turn_id: turnId,
+          ordinal: 0,
+          kind: 'agent',
+          status: 'ended',
+          outcome: 'completed',
+          started_at: startedAt,
+          ended_at: endedAt,
+          steps: [],
+        });
       })();
     }, 10);
     cleanups.push(async () => clearInterval(poll));

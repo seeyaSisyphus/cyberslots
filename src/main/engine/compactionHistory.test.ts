@@ -595,7 +595,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       targetModelIssue: undefined,
     });
     // 同步函数：不是 Promise，且 effectiveHistory 里没有文档提取正文。
-    expect(typeof (measured as unknown as { then?: unknown }).then).toBe('undefined');
+    expect('then' in measured).toBe(false);
     expect(serializeHistoryWithStats(measured.effectiveHistory, { budget: 'full' }).text).not.toContain(
       'SYNC MEASURE PDF',
     );

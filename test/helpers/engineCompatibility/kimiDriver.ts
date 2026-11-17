@@ -5,11 +5,12 @@
  *  · 只经 `KimiKapAdapter` 的公开构造器与 `start/prompt/cancel/dispose` 驱动；
  *    不读私有字段、不做 `as unknown as` / `as any` / `@ts-ignore`；
  *  · 适配器内部走**真实** `fetch` 与 `ws` 客户端：本驱动的本地 HTTP + WebSocket
- *    服务就是 KAP 对端，握手 `server_hello`、`subscribe_v2` ack、`transcript.reset`、
- *    `transcript.ops` 都按 wire 形状真实收发；
+ *    服务就是 KAP 对端，Conversation v1 `subscribe`/`response`、REST `/sessions`、
+ *    `turns`/`turn.*`/`item.*`/`agent`/`usage`/`goal`/`todo`/`interaction` 都按
+ *    2.6.2 wire 形状真实收发；
  *  · `KapServerHost` 用结构子类替换公开方法（`ensure` / `fetchServerMeta` /
  *    `fetchModelCatalog`），不绕过类型、不 spawn 真 CLI；
- *  · 本驱动发出的所有帧都带 `synthetic: true` —— 它们是**合成**的 2.5 wire 帧，
+ *  · 本驱动发出的所有帧都带 `synthetic: true` —— 它们是**合成**的 2.6 wire 帧，
  *    不是真机录制，不得当作 recorded cassette 使用。
  *
  * 事件仍交给共享 `EngineTestDriver`：真实 `foldMessages` → `ChangeTracker` →
@@ -29,8 +30,11 @@ import {
   type KapServerMeta,
 } from '../../../src/main/engine/kimi/KapServerHost';
 import type {
-  TranscriptOp,
-  TranscriptSnapshot,
+  ConversationItem,
+  ConversationRetryState,
+  ConversationStepSummary,
+  ConversationTurn,
+  ConversationTurnHeader,
 } from '../../../src/main/engine/kimi/kapTranscriptTypes';
 
 import {
@@ -45,7 +49,7 @@ type Json = Record<string, unknown>;
 export const FAKE_KAP_SESSION_ID = 'fake-kap-session';
 export const FAKE_KAP_PROMPT_ID = 'fake-kap-prompt';
 const FAKE_KAP_TOKEN = 'fake-kap-token';
-const FAKE_KAP_ORIGIN_VERSION = '2.5.0';
+const FAKE_KAP_ORIGIN_VERSION = '2.6.2';
 
 export interface FakeKapRequest {
   method: string;
@@ -125,18 +129,6 @@ export async function waitUntil(
   }
 }
 
-export function emptyTranscriptSnapshot(): TranscriptSnapshot {
-  return {
-    items: [],
-    tasks: [],
-    interactions: [],
-    attachments: [],
-    todos: [],
-    prompts: [],
-    meta: { activity: 'idle' },
-  };
-}
-
 export interface FakeKapRecordedHttp {
   method: string;
   path: string;
@@ -157,14 +149,14 @@ export interface FakeKapServerOptions {
  *
  * REST 默认覆盖适配器启动与回合所需端点，信封形状与 KAP 一致
  *（`{code,msg,data,request_id}`，code 0 = 成功）；录制回放模式可注入
- * `recordedHttp`，按 method+path 原样返回录制响应。WebSocket 按真实握手顺序
- * 回应 `server_hello` 与 `subscribe_v2` ack，之后由测试显式推进 transcript。
+ * `recordedHttp`，按 method+path 原样返回录制响应。WebSocket 按 Conversation v1 握手
+ * 回应 `subscribe` `response`（code: 0），之后由测试显式推进 turns / items / feed。
  */
 export class FakeKapServer {
   readonly sessionId: string;
   readonly token = FAKE_KAP_TOKEN;
   readonly requests: FakeKapRequest[] = [];
-  /** 适配器向本服务发来的 WS 帧（client_hello / subscribe_v2 / pong…）。 */
+  /** 适配器向本服务发来的 WS 帧（subscribe / unsubscribe / pong…）。 */
   readonly inboundFrames: Json[] = [];
   /** 本服务发往适配器的 WS 帧（合成场景带 synthetic；录制回放保持原样）。 */
   readonly outboundFrames: Json[] = [];
@@ -180,7 +172,6 @@ export class FakeKapServer {
   private readonly wss = new WebSocketServer({ noServer: true });
   private readonly clients = new Set<WsSocket>();
   private port = 0;
-  private seq = 0;
   private subscribeAcks = 0;
   private statusGate: { entered: Deferred<void>; release: Deferred<void> } | undefined;
   private closed = false;
@@ -231,23 +222,19 @@ export class FakeKapServer {
     return this.issuedPromptIds.at(-1) ?? this.basePromptId;
   }
 
-  get clientHelloCount(): number {
-    return this.inboundFrames.filter((frame) => frame.type === 'client_hello').length;
-  }
-
   get subscribeRequests(): Json[] {
-    return this.inboundFrames.filter((frame) => frame.type === 'subscribe_v2');
+    return this.inboundFrames.filter((frame) => frame.type === 'subscribe');
   }
 
   get subscribeAckCount(): number {
     return this.subscribeAcks;
   }
 
-  /** 等待适配器的 WS 握手与 subscribe_v2 ack 全部完成。 */
+  /** 等待适配器的 WS Conversation v1 `subscribe` → `response` 完成。 */
   async waitForSubscription(): Promise<void> {
     await waitUntil(
-      () => this.clientHelloCount > 0 && this.subscribeRequests.length > 0 && this.subscribeAcks > 0,
-      'KAP client_hello + subscribe_v2 ack',
+      () => this.subscribeRequests.length > 0 && this.subscribeAcks > 0,
+      'KAP v1 subscribe response',
     );
   }
 
@@ -284,37 +271,156 @@ export class FakeKapServer {
     };
   }
 
-  sendReset(options: { agentId?: string; seq?: number; snapshot?: TranscriptSnapshot } = {}): number {
-    const seq = options.seq ?? this.nextSeq();
+  /** 广播 Conversation v1 任意帧（自动补 session_id / agent_id / event_created_at / synthetic）。 */
+  sendConvFrame(frame: Json, agentId = 'main'): number {
     return this.broadcast({
-      type: 'transcript.reset',
       session_id: this.sessionId,
+      agent_id: agentId,
+      event_created_at: new Date().toISOString(),
       synthetic: true,
-      payload: {
-        type: 'transcript.reset',
-        agent_id: options.agentId ?? 'main',
-        snapshot: options.snapshot ?? emptyTranscriptSnapshot(),
-        seq,
-      },
+      ...frame,
     });
   }
 
-  sendOps(ops: TranscriptOp[], options: { agentId?: string; seq?: number } = {}): number {
-    const seq = options.seq ?? this.nextSeq();
-    return this.broadcast({
-      type: 'transcript.ops',
-      session_id: this.sessionId,
-      synthetic: true,
-      payload: {
-        type: 'transcript.ops',
-        agent_id: options.agentId ?? 'main',
-        ops,
-        seq,
+  sendTurns(
+    turns: ConversationTurn[] = [],
+    options: { agentId?: string; hasMore?: boolean } = {},
+  ): number {
+    return this.sendConvFrame(
+      {
+        type: 'turns',
+        turns,
+        has_more: options.hasMore ?? false,
       },
+      options.agentId ?? 'main',
+    );
+  }
+
+  sendTurnStarted(turn: ConversationTurnHeader, agentId = 'main'): number {
+    return this.sendConvFrame({ type: 'turn.started', turn }, agentId);
+  }
+
+  sendTurnEnded(turn: ConversationTurnHeader, agentId = 'main'): number {
+    return this.sendConvFrame({ type: 'turn.ended', turn }, agentId);
+  }
+
+  sendTurnUpdated(
+    turnId: string,
+    options: { step?: ConversationStepSummary; retry?: ConversationRetryState; agentId?: string } = {},
+  ): number {
+    return this.sendConvFrame(
+      {
+        type: 'turn.updated',
+        turn_id: turnId,
+        ...(options.step === undefined ? {} : { step: options.step }),
+        ...(options.retry === undefined ? {} : { retry: options.retry }),
+      },
+      options.agentId ?? 'main',
+    );
+  }
+
+  sendItemStarted(turnId: string, item: ConversationItem, agentId = 'main'): number {
+    return this.sendConvFrame({ type: 'item.started', turn_id: turnId, item }, agentId);
+  }
+
+  sendItemEnded(turnId: string, item: ConversationItem, agentId = 'main'): number {
+    return this.sendConvFrame({ type: 'item.ended', turn_id: turnId, item }, agentId);
+  }
+
+  sendItemUpdated(turnId: string, itemId: string, set: Json, agentId = 'main'): number {
+    return this.sendConvFrame({ type: 'item.updated', turn_id: turnId, item_id: itemId, set }, agentId);
+  }
+
+  sendItemDelta(
+    turnId: string,
+    itemId: string,
+    delta: string,
+    field: 'text' | 'input_text' | 'output' = 'text',
+    agentId = 'main',
+  ): number {
+    return this.sendConvFrame(
+      { type: 'item.delta', turn_id: turnId, item_id: itemId, field, delta },
+      agentId,
+    );
+  }
+
+  sendNotice(input: {
+    level: 'info' | 'warning' | 'error';
+    title: string;
+    detail?: string;
+    code?: string;
+    agentId?: string;
+  }): number {
+    return this.sendConvFrame(
+      {
+        type: 'notice',
+        level: input.level,
+        title: input.title,
+        ...(input.detail === undefined ? {} : { detail: input.detail }),
+        ...(input.code === undefined ? {} : { code: input.code }),
+      },
+      input.agentId ?? 'main',
+    );
+  }
+
+  sendAgentFeed(over: Json = {}, agentId = 'main'): number {
+    return this.sendConvFrame(
+      {
+        type: 'agent',
+        status: 'idle',
+        compacting: false,
+        plan_mode: false,
+        swarm_mode: false,
+        tower_mode: false,
+        ...over,
+      },
+      agentId,
+    );
+  }
+
+  sendUsageFeed(contextTokens: number, maxContextTokens = 200_000, agentId = 'main'): number {
+    return this.sendConvFrame(
+      { type: 'usage', context_tokens: contextTokens, max_context_tokens: maxContextTokens },
+      agentId,
+    );
+  }
+
+  sendGoalFeed(goal?: Json, agentId = 'main'): number {
+    return this.sendConvFrame(
+      { type: 'goal', ...(goal === undefined ? {} : { goal }) },
+      agentId,
+    );
+  }
+
+  sendTodoFeed(
+    items: Array<{ title: string; status: 'pending' | 'in_progress' | 'done' }>,
+    agentId = 'main',
+  ): number {
+    return this.sendConvFrame({ type: 'todo', items }, agentId);
+  }
+
+  sendTask(frame: Json, agentId = 'main'): number {
+    return this.broadcast({
+      type: 'task',
+      session_id: this.sessionId,
+      agent_id: agentId,
+      status: 'running',
+      synthetic: true,
+      ...frame,
     });
   }
 
-  /** v2 会话控制帧（如 `session.meta.updated`），无 transcript 信封。 */
+  sendTaskList(tasks: Json[], agentId = 'main'): number {
+    return this.broadcast({
+      type: 'task.list',
+      session_id: this.sessionId,
+      agent_id: agentId,
+      tasks,
+      synthetic: true,
+    });
+  }
+
+  /** 会话控制帧（如 `session.meta.updated`）。 */
   sendSessionEvent(type: string, payload: Json = {}): number {
     return this.broadcast({
       type,
@@ -382,11 +488,6 @@ export class FakeKapServer {
     this.port = (this.http.address() as AddressInfo).port;
   }
 
-  private nextSeq(): number {
-    this.seq += 1;
-    return this.seq;
-  }
-
   private issuePromptId(): string {
     const index = this.issuedPromptIds.length;
     const id = index === 0 ? this.basePromptId : `${this.basePromptId}-${index + 1}`;
@@ -416,25 +517,15 @@ export class FakeKapServer {
     if (!isRecord(parsed)) return;
     const frame = parsed;
     this.inboundFrames.push(frame);
-    if (frame.type === 'client_hello') {
-      ws.send(
-        JSON.stringify({
-          type: 'server_hello',
-          synthetic: true,
-          payload: { protocol_version: 2 },
-        }),
-      );
-      return;
-    }
-    if (frame.type === 'subscribe_v2') {
+    if (frame.type === 'subscribe') {
       this.subscribeAcks += 1;
       ws.send(
         JSON.stringify({
-          type: 'ack',
-          id: String(frame.id ?? ''),
+          type: 'response',
+          request_id: String(frame.request_id ?? ''),
           code: 0,
+          msg: 'ok',
           synthetic: true,
-          payload: { accepted: [this.sessionId] },
         }),
       );
     }
@@ -481,7 +572,7 @@ export class FakeKapServer {
         server_version: FAKE_KAP_ORIGIN_VERSION,
         server_id: 'fake-kap-server',
         started_at: '2026-01-01T00:00:00.000Z',
-        capabilities: { subscribe_v2: true, transcript: true },
+        capabilities: { websocket: true, file_upload: true, fs_query: true, mcp: true, tasks: true },
       });
       return;
     }
@@ -494,21 +585,31 @@ export class FakeKapServer {
       return;
     }
     if (method === 'GET' && path === `/api/v1/sessions/${this.sessionId}`) {
-      this.sendEnvelope(res, 200, 0, 'ok', { id: this.sessionId, archived: false, main_turn_active: false });
-      return;
-    }
-    if (method === 'GET' && path === `/api/v1/sessions/${this.sessionId}/status`) {
       await this.awaitStatusGate();
       this.sendEnvelope(res, 200, 0, 'ok', {
-        model: 'kimi-fake-1',
-        permission: 'manual',
-        plan_mode: false,
-        swarm_mode: false,
-        tower_mode: false,
-        context_tokens: 128,
-        max_context_tokens: 200_000,
+        id: this.sessionId,
+        archived: false,
         main_turn_active: false,
+        agent_config: {
+          model: 'kimi-fake-1',
+          permission_mode: 'manual',
+          plan_mode: false,
+          swarm_mode: false,
+          tower_mode: false,
+        },
+        usage: {
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          context_tokens: 0,
+          context_limit: 0,
+        },
       });
+      return;
+    }
+    if (method === 'GET' && path.startsWith(`/api/v1/sessions/${this.sessionId}/agents/`) && path.endsWith('/turns')) {
+      this.sendEnvelope(res, 200, 0, 'ok', { turns: [], has_more: false });
       return;
     }
     if (method === 'GET' && path === `/api/v1/sessions/${this.sessionId}/skills`) {
@@ -525,6 +626,18 @@ export class FakeKapServer {
     }
     if (method === 'POST' && path === `/api/v1/sessions/${this.sessionId}/prompts`) {
       this.sendEnvelope(res, 200, 0, 'ok', { prompt_id: this.issuePromptId() });
+      return;
+    }
+    if (method === 'POST' && path === `/api/v1/sessions/${this.sessionId}/prompts:steer`) {
+      const ids =
+        isRecord(request.body) && Array.isArray(request.body.prompt_ids)
+          ? request.body.prompt_ids
+          : [];
+      this.sendEnvelope(res, 200, 0, 'ok', { steered: true, prompt_ids: ids });
+      return;
+    }
+    if (method === 'POST' && path === `/api/v1/sessions/${this.sessionId}:compact`) {
+      this.sendEnvelope(res, 200, 0, 'ok', {});
       return;
     }
     if (method === 'POST' && path.startsWith(`/api/v1/sessions/${this.sessionId}/interactions/`)) {
@@ -599,7 +712,7 @@ export class FakeKimiKapHost extends KapServerHost {
       serverVersion: FAKE_KAP_ORIGIN_VERSION,
       serverId: 'fake-kap-server',
       startedAt: '2026-01-01T00:00:00.000Z',
-      capabilities: { subscribe_v2: true, transcript: true },
+      capabilities: { websocket: true, file_upload: true, fs_query: true, mcp: true, tasks: true },
       fetchedAt: Date.now(),
     };
   }
@@ -679,4 +792,41 @@ export async function startKimiPublicPipeline(options: {
       }
     },
   };
+}
+
+/**
+ * 适配录制脱敏（不是协议归一化）：
+ *   · `item.delta` 的片段经脱敏变成 `<text:length=N>`，拼接结果与 `item.ended` 的完整
+ *     `<text:length=M>` 不满足前缀重合（会触发 `transcript-frame-rewrite` 告警并截断正文）；
+ *     故丢弃 `item.delta`，并清空 `item.started` 上 `assistant_message`/`reasoning` 的局部前缀，
+ *     由 `item.ended` 一次性投递完整占位文本。
+ *   · `<text:length=0>` 代表原本为空串的正文/思考条目，还原为 `''`，避免把占位字面量当正文投出。
+ */
+export function sanitizeRecordedKimiConvFrame(frame: Json): Json | undefined {
+  if (frame.type === 'item.delta') return undefined;
+  if (frame.type === 'item.started' || frame.type === 'item.ended') {
+    const item = isRecord(frame.item) ? frame.item : undefined;
+    if (!item || (item.type !== 'assistant_message' && item.type !== 'reasoning')) return frame;
+    if (frame.type === 'item.started') {
+      return { ...frame, item: { ...item, text: '' } };
+    }
+    return item.text === '<text:length=0>' ? { ...frame, item: { ...item, text: '' } } : frame;
+  }
+  if (frame.type === 'turns' && Array.isArray(frame.turns)) {
+    return {
+      ...frame,
+      turns: frame.turns.map((rawTurn) => {
+        if (!isRecord(rawTurn) || !Array.isArray(rawTurn.items)) return rawTurn;
+        return {
+          ...rawTurn,
+          items: rawTurn.items.map((rawItem) => {
+            if (!isRecord(rawItem)) return rawItem;
+            if (rawItem.type !== 'assistant_message' && rawItem.type !== 'reasoning') return rawItem;
+            return rawItem.text === '<text:length=0>' ? { ...rawItem, text: '' } : rawItem;
+          }),
+        };
+      }),
+    };
+  }
+  return frame;
 }

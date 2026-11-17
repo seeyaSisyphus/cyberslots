@@ -13,6 +13,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionManager } from './SessionManager';
+import {
+  createTestSessionManager,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -27,25 +31,15 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return new SessionManager(
-    { get: () => ({ notifications: {}, workspaces: [] }) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
+  return sm;
 }
 
 /** 直灌回合正文暂存（transcript 的两个数据源）。 */
 function setTurnText(sm: SessionManager, id: string, final: string, fallback = ''): void {
-  const priv = sm as unknown as {
-    turnText: Map<string, string>;
-    turnFallback: Map<string, string>;
-  };
-  priv.turnText.set(id, final);
-  if (fallback) priv.turnFallback.set(id, fallback);
+  const seam = sessionManagerSeam(sm);
+  seam.turnText.set(id, final);
+  if (fallback) seam.turnFallback.set(id, fallback);
 }
 
 const ENVELOPE =
