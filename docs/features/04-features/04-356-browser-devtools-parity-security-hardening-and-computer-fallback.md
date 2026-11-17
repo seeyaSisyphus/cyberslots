@@ -1,6 +1,6 @@
-# 4.356 browser use DevTools / Playwright 对齐三批次、P0–P2 可靠性与安全加固及 computer use 主屏侧车兜底
+# 4.356 browser use DevTools / Playwright 对齐、长链路可视化证据加固及 computer use 主屏侧车兜底
 
-> 2026-11-17 落地：面向内置浏览器与受管/日常浏览器（browser use）补齐 Chrome DevTools MCP / Playwright 常用诊断与操控原语（工具全集扩展至 **48 个原语**，按 `read` / `navigate` / `inspect` / `write` 严格分级）、修复多会话与零视口可靠性问题、完成对抗审核 Track A/B 安全与生命周期加固；同时为电脑控制（computer use）补齐 Windows GDI / Linux X11 主屏截图侧车兜底。判据：能力对齐属**新功能建设**，inspect 跨源 TOCTOU / 导出路径沙箱 / 主屏空源兜底属**功能设计遗漏补齐**，`URLSearchParams` 破坏截断 JSON 脱敏与残尾漏遮蔽属**纯代码 bug**（已登记 [BP-BROWSER-006](../../bug-patterns/index.md)）。
+> 2026-11-17 落地：面向内置浏览器与受管/日常浏览器（browser use）补齐 Chrome DevTools MCP / Playwright 常用诊断与操控原语（工具全集扩展至 **49 个原语**，按 `read` / `navigate` / `inspect` / `write` 严格分级）、修复多会话与零视口可靠性问题、完成对抗审核 Track A/B 安全与生命周期加固；续修长链路可视化测试的截图 provenance、文档代次、视觉基线、DOM 探针、挂起 Mock 与录像样本；同时为电脑控制（computer use）补齐 Windows GDI / Linux X11 主屏截图侧车兜底。判据：能力对齐属**新功能建设**，inspect 跨源 TOCTOU / 导出路径沙箱 / 截图 provenance / 后台视口前置 / 本地基线审批属**功能设计遗漏补齐**，`URLSearchParams` 破坏截断 JSON 脱敏、文档代次误判、`clip` 被宿主忽略、`hold+times` 回退真网等属**纯代码 bug**（已登记 [BP-BROWSER-006 / BP-BROWSER-007](../../bug-patterns/index.md)）。
 
 - **关联文档**：[04-330-browser-control-reliability-refactor.md](04-330-browser-control-reliability-refactor.md)（可靠性与生命周期底座）、[04-32-computer-use.md](04-32-computer-use.md)（电脑控制与契约 411 侧车）、[04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md)（内置浏览器面板）、[04-260-builtin-browser-network-capture-parity.md](04-260-builtin-browser-network-capture-parity.md)（网络采集对齐）、[00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目。
 - **核心文件**：
@@ -12,7 +12,7 @@
 
 ---
 
-## 一、browser use DevTools / Playwright 对齐三批次（48 原语）
+## 一、browser use DevTools / Playwright 对齐三批次（49 原语）
 
 | 批次 | 新增/增强原语 | 权限分级 | 核心能力 |
 |---|---|---|---|
@@ -86,3 +86,43 @@
    - **DevTools 能力**：受管页及内置浏览器后台页分别实测 `get_css_styles(uid)`、`emulate({ colorScheme: 'dark', networkConditions: 'Fast 3G' })`、`take_screenshot({ format: 'png', fullPage: true })`、`drag` + `handle_dialog`、`screencast_start`→操作→`screencast_stop` 回放 HTML/MP4、`performance_start_trace(reload=true, autoStop=true)` CWV 报告、`audit_page`、`get_issues`、`memory_snapshot`、`code_coverage`。
    - **P0–P2 & 安全性**：builtin 面板折叠时对未展开页调用 `wait_for({ selector })` 应见 `zero-viewport` 结构化指引；`new_page({ isolatedContext: 'test' })` 应隔离 Cookie；`get_network` 含第三方请求时审批卡应提示 `browserDataAccessCrossOrigin`；审批后切页重放 `get_console`/`get_storage` 应被 `approvalPageChangedText` 拦截；超 `uploadRoots`/`payloadDir` 或 symlink `filePath` 应被拒绝。
    - **computer use 兜底**：在 `desktopCapturer` 失效/空源环境下开启侧车调 `screenshot`，日志应见 `screen capture recovered via sidecar capture_screen fallback` 并返回清晰主屏图像（黑屏则仅告警不伪成功）。
+
+---
+
+## 六、长链路可视化测试证据加固与视觉比较（2026-11-17 续）
+
+> 背景：用户用外部 Vue3 + Element Plus 项目完成 12 个页面、30+ 场景的可视化走查后反馈：截图可能静默返回宿主桌面/其他窗口，后台 tab 的 `0×0` 视口把点击、可见性、布局问题拆成多种假象，console/network 跨文档污染或丢失跳转前证据；同时缺少像素基线、内层容器滚动、可挂起 Mock 与录像单帧取证。判据：截图 provenance、后台视口前置、DOM 探针预算与本地基线审批属**功能设计遗漏补齐**；文档代次误判、迟到错误归属、`clip` 被宿主忽略、`hold+times` 回退真实网络、样本帧路径剥扩展名属**纯实现缺陷**（登记 `BP-BROWSER-007`）；`visual_compare`、DOM 探针、挂起/批量 Mock 属**新功能建设**。
+
+### 6.1 页面证据与文档代次
+
+- **双阶段文档代次（`src/main/webbrowser/webSessionPartition.ts`、`netCapture.ts`、`src/main/browser/pwDebugCollector.ts`）**：主帧导航开始时只登记“待提交代次”，仅在 `did-navigate` / 跨文档提交时切换当前文档；same-document（`pushState` / `replaceState` / hash / 同页 history）与失败、取消、被后续导航替换的尝试不推进当前文档，也不清空旧证据。
+- **请求时归属**：builtin 的 `netRequestDocuments` 与 Playwright 的主文档请求记录请求发起时的代次；迟到的 4xx/失败不得改挂到完成时的当前文档，无法证明归属时记 `0`（未知）而不是冒充当前文档。
+- **统一当前文档投影（新增 `src/main/util/documentEvidence.ts`）**：`get_console*` / `get_network*` / `audit_page` / `errorReport` / 错误角标 / 批注证据共用 `currentDocumentErrorTexts` 与 `isPreviousDocument`；网络历史按代次保留，`includePreviousDocument=false` 只过滤展示，不物理删除。
+- **过滤告警**：上一文档隐藏数与跨源过滤主机在结果首部 `evidenceWarnings` 中给出；`get_console_errors` / `get_network_errors` 的 `includePreviousDocument` 补齐布尔校验。
+
+### 6.2 截图 provenance 与视口诊断
+
+- **目标页截图（`src/main/browser/screenshot.ts`、`src/main/webbrowser/webAgentBridgeHost.ts`、`builtinCdpBridge.ts`）**：静态截图与录制裁图不再回退 `webContents.capturePage`，统一走目标页 CDP；显式 `fromSurface` 原样透传，回执标明实际 `page` / `offscreen`，默认 `page.screenshot` 无法确认来源时标 `unknown`。
+- **文档一致性**：截图开始/结束 URL 变化立即抛 `SCREENSHOT_DOCUMENT_CHANGED`，不落盘、不写截图缓存；回执带脱敏 URL、`capturedAt`、`envProbeTiming=after` 与有界 `env`。
+- **`clip` 兜底**：真实 Electron 实测 offscreen CDP 会忽略 `clip` 返回整帧；宿主按请求 `clip × scale` 计算期望尺寸，PNG/JPEG 尺寸不符时用 `nativeImage.crop` 本地裁剪，越界或 WebP 无法回退时明确报 `INVALID_CLIP`，绝不把整帧冒充裁剪证据。
+- **虚拟视口（`pageEnvironment.ts` / `browserToolRunner.ts` / `webAgentBridgeHost.ts`）**：agent tab 在首个交互与截图前补 1280×800 虚拟视口；普通用户 tab 不被静默仿真；可见 agent tab 不再被每次工具分发的默认视口重置 `set_viewport` preset。工具失败统一附 `pageVisible / innerWidth / innerHeight / zeroViewport / readyState`；`wait_for(visible)` 在 0×0 下返回 `ok:false + degraded:zero-viewport`，不再伪报成功。
+
+### 6.3 视觉基线、DOM 探针与内层滚动
+
+- **第 49 个原语 `visual_compare`（`src/main/browser/visualCompareTool.ts`）**：读取授权基线并截图当前目标页，输出 `match` / `different` / `dimension-mismatch`、`diffPixels` / `diffRatio` 与红色 diff 图；尺寸不同不拉伸。默认/计划模式读取本地基线需审批，auto/yolo 按权限档直通；解码前检查 4,194,304 像素上限，拒绝 `filePath === baselinePath`，容差内 match 不生成 diff，`uid` 等不适用参数直接拒绝。
+- **DOM 探针（`src/main/browser/domProbe.ts`）**：`evaluate_script({ mode:"dom-probe" })` 在页面侧按 3000 字符总预算收缩，始终返回合法 JSON；输出 `visibleErrors`、视口、唯一选择器、元素 rect/client/scroll/overflow 矩阵与关键计算样式；`truncated` / `omittedElements` / `omittedErrors` / `outputChars` 如实标记。URL、标题、错误与元素文本统一经 `redactUrlForTool` + 行内敏感掩码；主帧口径、`script`/`args` 与 mode 互斥由 schema 校验。
+- **内层滚动（`browserToolRunner.ts`）**：`scroll_page({ selector })` 使用 `behavior:"instant"` 并等待下一帧读回位置，返回 `before/after/moved/atEdge` 与实际容器尺寸；非法 direction/amount 在参数层拒绝。
+
+### 6.4 挂起 Mock、批量规则与录像样本
+
+- **挂起语义（`src/main/browser/mockTools.ts`、`mockRouteSpec.ts`）**：`hold:true` 不再因 `times` 预算耗尽自动禁用而回退真实网络；只有显式禁用、清理、页面关闭或 30 秒超时才取消。正常命中不释放其他 hold；每规则 pending 上限 32，超出以 `failed` 中止而非无界堆积。
+- **正文预算与 batch**：`body` 按 UTF-8 字节限 1MiB，二进制同口径；会话级正文总量 8MiB。`batch` 拒绝与顶层规则字段混用，回执给出 `failedIndex` / `registeredRuleIds` / `unattempted`；审批摘要逐条列出 method、pattern、`fetchReal`、Set-Cookie 与 hold。
+- **录像样本（`src/main/browser/screencastTool.ts`）**：首末帧路径用 `dirname + basename` 计算，带点父目录不再越目录；已存在样本使用唯一后缀，不静默覆盖；主产物已写成功后的样本帧失败返回 `partialSuccess` 与主文件路径。审批摘要提示 `+首末帧` 伴随产物。
+
+### 6.5 验证与待实测
+
+- **定向回归**：`npx vitest run src/main/browser src/main/webbrowser` → **83 文件 / 1385 例全部通过**；`npm run typecheck`（node/web/mobile/tests + 全链门禁）、`oxlint --type-aware`（187 文件 0 error）、`check-deps` / `arch-budget` / `hooks-guard` / `check-reuse` / `verify:artifacts` 全部通过。按契约 417 **未跑全量**。
+- **变异自检**：临时恢复 `hold+times` 回退真网、same-document 推进代次、允许基线覆盖三处旧行为，对应用例均先变红；恢复实现后转绿。
+- **真实 Chrome**：DOM 探针输出 2728 字符合法 JSON、省略 27 个元素并保留 5 条可见错误；smooth scroll 实际到 `top=600`；`hold+times=1` 返回 Mock；sequence 第二请求不提前释放 loading；真实 PNG 检出 949 个差异像素；3000×3000 图在分配位图前被拒绝。
+- **真实 Electron 内置后台页**：完整经过 `BuiltinCdpBridge → Playwright → BrowserScreenshot(clip)`；`fromSurface:true` 明确 `NO_SURFACE`，默认路径回退 `offscreen`，最终 200×150 图像中心 BGRA 为 `[0,0,255,255]`，确认来自纯红目标页而非宿主桌面；页面虚拟视口 1280×800。
+- **待用户实测**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景需重新走查，重点覆盖原始错误截图、SPA 路由切换、跨导航旧报错、视觉基线、挂起 loading 与内层滚动。

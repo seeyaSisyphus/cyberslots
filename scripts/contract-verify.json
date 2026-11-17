@@ -2111,6 +2111,35 @@
         "src/renderer/src/components/race/RaceView.tsx",
         "src/renderer/src/components/race/RaceLane.tsx"
       ]
+    },
+    "595": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/navigationEvidence.test.ts",
+        "src/main/browser/screenshot.test.ts",
+        "src/main/browser/visualCompareTool.test.ts",
+        "src/main/browser/domProbe.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webSessionPartition.ts",
+        "src/main/webbrowser/webAgentBridgeHost.ts",
+        "src/main/browser/screenshot.ts",
+        "src/main/browser/visualCompareTool.ts",
+        "src/main/browser/domProbe.ts",
+        "src/main/util/documentEvidence.ts"
+      ]
+    },
+    "596": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/mockTools.test.ts",
+        "src/main/browser/mockRouteSpec.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/mockTools.ts",
+        "src/main/browser/mockRouteSpec.ts",
+        "src/main/browser/policy.ts"
+      ]
     }
   }
 }
