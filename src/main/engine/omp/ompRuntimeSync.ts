@@ -278,8 +278,10 @@ export class OmpRuntimeSync {
     };
     const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
       const detail = err instanceof Error ? err.message : String(err);
-      this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', detail);
-      closeTurn();
+      if (!this.host.isDisposed()) {
+        this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', detail);
+        closeTurn();
+      }
       throw err instanceof Error ? err : new Error(detail);
     });
     if (res.success !== true) {

@@ -19,7 +19,7 @@ import { redactTextUrls, redactUrlForTool } from '../util/urlRedact';
 import { classifyWebUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import type { PopupDisplay } from './popupPlacement';
-import { clearNetBuffers } from './netCapture';
+import { currentDocumentErrorTexts, eventNavigationId } from '../util/documentEvidence';
 import { noteRecordSignal } from './recordEvidence';
 import { schemeOfExternalUrl } from './protocolName';
 import { noteUrl as poolNoteUrl } from './urlPool';
@@ -80,13 +80,14 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
       webContentsId: number | undefined,
       entry: string,
       meta?: { method?: string; url?: string; status?: number | string },
+      requestId?: string,
     ): void => {
       if (!webContentsId) return;
       for (const g of env.groups.values()) {
         const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId);
         if (!tab) continue;
         const tsList = (tab.netErrorEntries ??= []);
-        tsList.push({ text: entry, ts: Date.now(), ...meta });
+        tsList.push({ text: entry, ts: Date.now(), ...meta, navigationId: requestId ? tab.netRequestDocuments?.get(requestId) ?? 0 : eventNavigationId(tab) });
         if (tsList.length > 100) tsList.shift();
         if (tab.netErrors[tab.netErrors.length - 1] !== entry) {
           tab.netErrors.push(entry);
@@ -105,12 +106,12 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
     ses.webRequest.onErrorOccurred((d) => {
       if (d.error === 'net::ERR_ABORTED') return;
       const formatted = fmt(d.method, d.url, d.error);
-      if (formatted) record(d.webContentsId, formatted.text, { method: d.method, url: formatted.cleanUrl, status: d.error });
+      if (formatted) record(d.webContentsId, formatted.text, { method: d.method, url: formatted.cleanUrl, status: d.error }, String(d.id));
     });
     ses.webRequest.onCompleted((d) => {
       if (d.statusCode < 400) return;
       const formatted = fmt(d.method, d.url, String(d.statusCode));
-      if (formatted) record(d.webContentsId, formatted.text, { method: d.method, url: formatted.cleanUrl, status: d.statusCode });
+      if (formatted) record(d.webContentsId, formatted.text, { method: d.method, url: formatted.cleanUrl, status: d.statusCode }, String(d.id));
     });
   }
   return ses;
@@ -388,23 +389,63 @@ export function syncTabNavigation(
   }
 }
 
+function reclassifyPendingDocument(tab: WebTab): void {
+  const pending = tab.debugPendingDocumentSeq;
+  if (pending === undefined) return;
+  const unknown = (entry: { navigationId?: number }): void => {
+    if (entry.navigationId === pending) entry.navigationId = 0;
+  };
+  for (const entry of tab.consoleLog) unknown(entry);
+  for (const entry of tab.consoleErrorEntries ?? []) unknown(entry);
+  for (const entry of tab.netLog) unknown(entry);
+  for (const entry of tab.netErrorEntries ?? []) unknown(entry);
+  for (const entry of tab.debugPending?.console ?? []) unknown(entry);
+  for (const entry of tab.debugPending?.network ?? []) unknown(entry);
+  for (const [id, navigationId] of tab.netRequestDocuments ?? []) {
+    if (navigationId === pending) tab.netRequestDocuments!.set(id, 0);
+  }
+}
+
 export function handleDidStartNavigation(
+  _id: string,
+  tab: WebTab,
+  isMainFrame: boolean,
+  _send: (channel: string, payload: unknown) => void,
+  isSameDocument = false,
+): void {
+  if (!isMainFrame || isSameDocument) return;
+  reclassifyPendingDocument(tab);
+  tab.debugPendingDocumentSeq = (tab.debugDocumentSeq ?? 0) + 1;
+  tab.netNavPending = true;
+}
+
+export function handleDidNavigate(
   id: string,
   tab: WebTab,
   isMainFrame: boolean,
   send: (channel: string, payload: unknown) => void,
 ): void {
-  if (!isMainFrame) return;
-  if (tab.debugPreserve) {
-    tab.netNavPending = true;
-    return;
-  }
-  tab.consoleLog = [];
-  clearNetBuffers(tab);
-  tab.debugPending = { console: [], network: [] };
-  if (tab.debugWatch) {
-    send(IPC.webDebugEvent, { sessionId: id, console: [], network: [], reset: true });
-  }
+  if (!isMainFrame || tab.debugPendingDocumentSeq === undefined) return;
+  const current = tab.debugPendingDocumentSeq;
+  tab.debugDocumentSeq = current;
+  tab.debugPendingDocumentSeq = undefined;
+  if (tab.debugPreserve || tab.owner === 'agent') return;
+  tab.consoleLog = tab.consoleLog.filter((entry) => entry.navigationId === current);
+  tab.consoleErrorEntries = (tab.consoleErrorEntries ?? []).filter((entry) => entry.navigationId === current);
+  tab.consoleErrors = currentDocumentErrorTexts(tab.consoleErrorEntries, [], current).slice(-20);
+  tab.netErrors = currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, current).slice(-20);
+  tab.debugPending = {
+    console: tab.debugPending.console.filter((entry) => entry.navigationId === current),
+    network: tab.debugPending.network.filter((entry) => entry.navigationId === current),
+  };
+  if (tab.debugWatch) send(IPC.webDebugEvent, { sessionId: id, console: [], network: [], reset: true });
+}
+
+export function handleDidFailNavigation(tab: WebTab, isMainFrame: boolean): void {
+  if (!isMainFrame || tab.debugPendingDocumentSeq === undefined) return;
+  reclassifyPendingDocument(tab);
+  tab.debugPendingDocumentSeq = undefined;
+  tab.netNavPending = false;
 }
 
 export function handleCertificateError(params: {
@@ -446,12 +487,13 @@ export function handleConsoleMessage(params: {
   const rawMsg = String(params.message);
   // 先脱敏后截断：避免超长日志截掉闭合引号导致敏感值正则失效（B2）。
   const maskedMsg = maskSensitiveInlineText(redactTextUrls(rawMsg, 'full'));
-  const entry: WebConsoleEntry = {
+  const entry: WebConsoleEntry & { navigationId?: number } = {
     id: ++params.tab.consoleSeq,
     level,
     text: cutText(maskedMsg, 1024),
     source: params.sourceId ? `${params.sourceId}:${params.lineNumber}` : undefined,
     ts: Date.now(),
+    navigationId: eventNavigationId(params.tab),
   };
   params.tab.consoleLog.push(entry);
   if (params.tab.consoleLog.length > 300) params.tab.consoleLog.shift();
@@ -462,7 +504,7 @@ export function handleConsoleMessage(params: {
   params.tab.consoleErrors.push(errText);
   if (params.tab.consoleErrors.length > 20) params.tab.consoleErrors.shift();
   const tsList = (params.tab.consoleErrorEntries ??= []);
-  tsList.push({ text: errText, ts: entry.ts });
+  tsList.push({ text: errText, ts: entry.ts, navigationId: entry.navigationId });
   if (tsList.length > 100) tsList.shift();
   params.pushState(params.g);
 }

@@ -8,6 +8,7 @@ import {
   filterNetworkEntries,
   formatErrorEntriesResult,
   formatNetworkResult,
+  type NetworkFilter,
 } from "./dataTools";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
@@ -82,13 +83,14 @@ export async function runNetworkTool(
   const resourceTypes = Array.isArray(args.resourceTypes)
     ? (args.resourceTypes as unknown[]).filter((t): t is string => typeof t === "string" && !!t.trim()).map((t) => t.trim())
     : undefined;
-  const filter =
-    since !== undefined || method !== undefined || urlPattern !== undefined || resourceTypes?.length
+  const filter: NetworkFilter | undefined =
+    since !== undefined || method !== undefined || urlPattern !== undefined || resourceTypes?.length || args.includePreviousDocument === false
       ? {
           since,
           method,
           urlPattern,
           ...(resourceTypes?.length ? { resourceTypes } : {}),
+          includePreviousDocument: args.includePreviousDocument !== false,
         }
       : undefined;
   const readStartedAt = Date.now();
@@ -98,10 +100,12 @@ export async function runNetworkTool(
   const snapErr = ctxErr();
   if (snapErr) return textResult(snapErr, true);
   if (!snap) return textResult("目标标签页采集缓冲不可用", true);
+  if (filter) filter.currentNavigationId = snap.navigationId;
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
     return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
   }
-  const maxSnapTs = snap.network.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
+  let maxSnapTs = 0;
+  for (const entry of snap.network) if (entry.ts > maxSnapTs) maxSnapTs = entry.ts;
   let scopedNetwork = snap.network;
   let crossOriginFilteredCount = 0;
   let crossOriginFilteredHosts: string[] = [];
@@ -184,8 +188,8 @@ export async function runNetworkErrorsTool(
     ? (args.methodExclude as unknown[]).filter((m): m is string => typeof m === "string" && !!m.trim())
     : undefined;
   const urlPattern = typeof args.urlPattern === "string" && args.urlPattern.trim() ? args.urlPattern.trim() : undefined;
-  const filter = since !== undefined || methodExclude?.length || urlPattern !== undefined
-    ? { since, methodExclude, urlPattern }
+  const filter = since !== undefined || methodExclude?.length || urlPattern !== undefined || args.includePreviousDocument !== true
+    ? { since, methodExclude, urlPattern, includePreviousDocument: args.includePreviousDocument === true }
     : undefined;
   const source = snap.netErrorEntries?.length ? snap.netErrorEntries : snap.netErrors;
   const out = formatErrorEntriesResult(snap, source, filter);

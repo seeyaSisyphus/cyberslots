@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTrailers, resolveGitCommonDir } from './lib/gitTrailers.mjs';
-import { bypassLogPath } from './git-hooks/reference-transaction.mjs';
+import { bypassLogPath } from './lib/gitBypass.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 

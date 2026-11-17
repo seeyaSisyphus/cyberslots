@@ -43,6 +43,7 @@ import {
   summarizeTakeScreenshotArgs,
   validateTakeScreenshotArgs,
 } from "./screenshotTool";
+import { validateVisualCompareArgs } from "./visualCompareTool";
 import {
   SCREENCAST_START_TOOL_DEF,
   SCREENCAST_STOP_TOOL_DEF,
@@ -78,12 +79,12 @@ import {
 } from "./coverageTool";
 import { parseStorageType, storageLabel, summarizeStorageArgs, validateStorageArgs } from "./storageArgs";
 import {
-  formatMockPattern,
   MOCK_ABORT_REASONS,
   MOCK_METHODS,
   MOCK_ROUTE_LIMITS,
   mockRouteRequiresApprovalAnyTier,
-  mockRouteSetsCookieHeader,
+  mockRouteGateReason,
+  summarizeMockRouteArgs,
   validateMockClearArgs,
   validateMockEnabledArgs,
   validateMockListArgs,
@@ -118,6 +119,12 @@ const INCLUDE_SNAPSHOT_PROP = {
     "Append a fresh accessibility snapshot of the page to the result (default false).",
 } as const;
 
+const INCLUDE_PREVIOUS_DOCUMENT_PROP = {
+  type: "boolean",
+  description:
+    "Include entries from earlier main-frame documents. Console/errors default false; network defaults true for navigation evidence. Entries carry navigationId/fromPreviousDocument.",
+} as const;
+
 /** uid 可选参数（click/fill/fill_form 共用：snapshot 分配的元素编号，优先于 selector）。 */
 const UID_PROP = {
   type: "number",
@@ -140,12 +147,11 @@ const MOCK_RESPONSE_STEP_PROPERTIES = {
   },
   body: {
     type: "string",
-    maxLength: MOCK_ROUTE_LIMITS.bodyMaxChars,
-    description: "Text response body; set content-type explicitly when needed.",
+    description: "Text response body (UTF-8 byte limit is enforced by validateArgs); set content-type explicitly when needed.",
   },
   bodyBase64: {
     type: "string",
-    maxLength: MOCK_ROUTE_LIMITS.bodyMaxChars * 2,
+    maxLength: MOCK_ROUTE_LIMITS.bodyMaxBytes * 2,
     description: "Base64-encoded binary response body; mutually exclusive with body.",
   },
   delayMs: {
@@ -153,6 +159,10 @@ const MOCK_RESPONSE_STEP_PROPERTIES = {
     minimum: 0,
     maximum: MOCK_ROUTE_LIMITS.delayMaxMs,
     description: "Response delay in milliseconds (default 0).",
+  },
+  hold: {
+    type: "boolean",
+    description: "Hold this response until set_mock_enabled({ruleId, releasePending:true}); route handlers do not hold the tool session lock.",
   },
   fail: {
     type: "string",
@@ -343,7 +353,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "scroll_page",
     tier: "write",
-    description: "Scroll the page in a direction by a pixel amount.",
+    description: "Scroll the document, or an inner scroll container with selector. Selector mode returns before/after scroll offsets and moved=false at an edge instead of pretending success.",
     inputSchema: {
       type: "object",
       properties: {
@@ -351,6 +361,10 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         amount: {
           type: "number",
           description: "Pixels to scroll (default 600).",
+        },
+        selector: {
+          type: "string",
+          description: "Optional CSS selector of the inner scroll container (e.g. .it-page); document wheel is used when omitted.",
         },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -667,7 +681,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "take_screenshot",
     tier: "read",
     description:
-      "Capture a screenshot (png/jpeg/webp) of the current page, full scrollable page, element by uid, or clip region; optionally save directly to an authorized filePath.",
+      "Capture target-page visual evidence (png/jpeg/webp) of the current page, full scrollable page, element by uid, or clip region; optionally save to an authorized filePath. Returns surface=page/offscreen plus env visibility and viewport diagnostics; builtin never falls back to host-desktop capturePage.",
     inputSchema: {
       type: "object",
       properties: {
@@ -714,16 +728,71 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     },
   },
   {
-    name: "evaluate_script",
-    tier: "write",
+    name: "visual_compare",
+    tier: "read",
     description:
-      "Evaluate a JavaScript expression or function in the page and return its (truncated) result. Optionally pass args (including { uid } objects to bind DOM Elements from the latest snapshot).",
+      "Compare current target-page pixels with an authorized baseline image. Returns match/different/dimension-mismatch, diffPixels/diffRatio and an optional red-pixel diff image. Use take_screenshot(filePath) to create a baseline; dimensions are never silently resized.",
     inputSchema: {
       type: "object",
       properties: {
+        baselinePath: {
+          type: "string",
+          description: "Existing baseline image inside session workspace, downloads, or browser-payloads directory.",
+        },
+        filePath: {
+          type: "string",
+          description: "Optional authorized path for the generated PNG diff image.",
+        },
+        threshold: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Per-channel tolerance from 0 to 1 (default 0.1).",
+        },
+        maxDiffRatio: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Maximum accepted differing-pixel ratio (default 0).",
+        },
+        fullPage: { type: "boolean", description: "Compare a full-page capture (default false)." },
+        clip: {
+          type: "object",
+          description: "Optional current-page clip region in CSS pixels; baseline must have the same dimensions.",
+          properties: {
+            x: { type: "number" },
+            y: { type: "number" },
+            width: { type: "number" },
+            height: { type: "number" },
+            scale: { type: "number" },
+          },
+          required: ["x", "y", "width", "height"],
+        },
+        captureBeyondViewport: { type: "boolean" },
+        fromSurface: { type: "boolean", description: "Set false for target-page offscreen capture when needed." },
+      },
+      required: ["baselinePath"],
+    },
+  },
+  {
+    name: "evaluate_script",
+    tier: "write",
+    description:
+      "Evaluate JavaScript, or use mode:'dom-probe' for a bounded, valid-JSON read-only diagnostic of the main frame: visibleErrors, viewport, unique element selectors, rect/overflow matrix and key computed styles. dom-probe is mutually exclusive with custom script/args; custom scripts may pass args including { uid } DOM bindings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["dom-probe"],
+          description: "Use the built-in structured DOM diagnostic instead of a custom script (script then becomes optional).",
+        },
+        selector: { type: "string", description: "dom-probe: optional CSS selector for the element geometry matrix." },
+        maxElements: { type: "integer", minimum: 1, maximum: 200, description: "dom-probe: maximum measured elements before output-budget pruning (default 20)." },
+        maxTextChars: { type: "integer", minimum: 40, maximum: 2000, description: "dom-probe: maximum text chars per element (default 160)." },
         script: {
           type: "string",
-          description: "JavaScript expression or function to evaluate.",
+          description: "JavaScript expression or function to evaluate (optional when mode='dom-probe').",
         },
         args: {
           type: "array",
@@ -747,15 +816,15 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         ...DIALOG_ACTION_PROPS,
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
-      required: ["script"],
+      anyOf: [{ required: ["script"] }, { required: ["mode"] }],
     },
   },
   {
     name: "get_console_errors",
     tier: "read",
     description:
-      "Read recent console error entries from the builtin browser tab (with timestamps). URLs are stripped of query/hash and stack text is truncated. " +
-      "Safe summary export; does not require approval.",
+      "Read recent console error entries from the current main-frame document by default (with navigationId/fromPreviousDocument markers). " +
+      "Set includePreviousDocument=true for history; omitted-history counts are stated in evidenceWarnings. URLs are stripped of query/hash and stack text is truncated. Safe summary export; does not require approval.",
     inputSchema: {
       type: "object",
       properties: {
@@ -763,6 +832,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           type: "number",
           description: "Only include entries with timestamp >= since (epoch ms).",
         },
+        includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
         clear: {
           type: "boolean",
           description: "Clear console error/log buffers after reading (default false).",
@@ -792,6 +862,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           type: "string",
           description: "Optional URL substring or *-wildcard filter.",
         },
+        includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
         clear: {
           type: "boolean",
           description: "Clear network error/log buffers after reading (default false).",
@@ -819,7 +890,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "get_console",
     tier: "inspect",
     description:
-      "Read the builtin browser tab console ring buffer (up to 300 entries). Inspect-tier: default asks approval; auto/yolo approve. " +
+      "Read the current document console by default; includePreviousDocument=true opts into history marked by navigationId/fromPreviousDocument. Inspect-tier: default asks approval; auto/yolo approve. " +
       "Sensitive URL query params and auth headers are masked before returning. " +
       "Oversized results are written to a local file and returned as a head excerpt plus the file path.",
     inputSchema: {
@@ -838,6 +909,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           enum: ["log", "info", "warn", "error", "debug"],
           description: "Optional console level filter.",
         },
+        includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
         clear: {
           type: "boolean",
           description: "Clear console buffer after reading (default false).",
@@ -853,7 +925,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "get_network",
     tier: "inspect",
     description:
-      "Read the builtin browser tab network ring buffer (up to 1000 entries captured; default returns latest 100). Inspect-tier: default asks approval; auto/yolo approve. " +
+      "Read network evidence across navigation by default (up to 1000 entries; latest 100 returned), with navigationId/fromPreviousDocument markers and prominent cross-origin filtering warnings. Set includePreviousDocument=false for current document only. Inspect-tier: default asks approval; auto/yolo approve. " +
       "Set includeBody=true to fetch response bodies still available in the buffer via CDP Network.getResponseBody. " +
       "Sites in the user's devtools whitelist (settings) skip approval, including includeBody. " +
       "Sensitive URL query params and Authorization/Cookie/Set-Cookie headers are masked. " +
@@ -883,6 +955,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           description:
             "Optional resource types filter (e.g. ['xhr', 'fetch', 'document', 'script']).",
         },
+        includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
         includeBody: {
           type: "boolean",
           description:
@@ -969,7 +1042,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "mock_route",
     tier: "write",
     description:
-      "Intercept matching HTTP requests and return static, sequenced, binary, or real-response-patched data. " +
+      "Intercept matching HTTP requests with up to 1MiB static bodies, sequenced/delayed/held responses, binary, or real-response-patched data. Use batch:[...] for one-approval multi-rule setup and hold:true plus set_mock_enabled(releasePending:true) for deterministic loading-state tests. " +
       "Matches URL/path/wildcard plus optional method, request headers/body and resource type. " +
       "Returns a ruleId for list_mocks, set_mock_enabled and clear_mocks; rules survive in-page navigation and are removed on active-tab change, page close, or session release. " +
       "Static responses apply without approval in auto/yolo; rules using fetchReal (credential-bearing replay) or a Set-Cookie response header always require per-call approval. " +
@@ -1039,6 +1112,13 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           description: "Ordered responses; the last step repeats when exhausted. Cannot be combined with single-step response fields.",
           items: { type: "object", additionalProperties: false, properties: MOCK_RESPONSE_STEP_PROPERTIES },
         },
+        batch: {
+          type: "array",
+          minItems: 1,
+          maxItems: MOCK_ROUTE_LIMITS.batchMaxLength,
+          description: "Register multiple rules in one call/approval. Each item accepts the same fields as a single mock_route call (without batch/waitForHit).",
+          items: { type: "object" },
+        },
         scope: {
           type: "string",
           enum: ["page", "session"],
@@ -1056,7 +1136,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           description: "Timeout in ms when waitForHit=true (default 10000).",
         },
       },
-      required: ["urlPattern"],
+      anyOf: [{ required: ["urlPattern"] }, { required: ["batch"] }],
     },
   },
   {
@@ -1069,15 +1149,16 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "set_mock_enabled",
     tier: "write",
-    description: "Pause or resume one mock rule by ruleId without deleting its configuration or hit history.",
+    description: "Pause/resume one mock rule, or release hold:true responses with releasePending=true without changing enabled state.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         ruleId: { type: "string", description: "Rule id returned by mock_route/list_mocks." },
         enabled: { type: "boolean", description: "true to resume, false to pause and pass requests through." },
+        releasePending: { type: "boolean", description: "Release all responses currently held by hold:true (default false)." },
       },
-      required: ["ruleId", "enabled"],
+      required: ["ruleId"],
     },
   },
   {
@@ -1114,6 +1195,7 @@ const DELEGATED_VALIDATORS: Readonly<
   get_css_styles: validateCssStylesArgs,
   emulate: validateEmulateArgs,
   take_screenshot: validateTakeScreenshotArgs,
+  visual_compare: validateVisualCompareArgs,
   drag: validateDragArgs,
   handle_dialog: validateHandleDialogArgs,
   upload_file: validateUploadFileArgs,
@@ -1149,6 +1231,11 @@ const DELEGATED_SUMMARIZERS: Readonly<
   take_screenshot: (a) => {
     const extra = summarizeTakeScreenshotArgs(a);
     return extra ? `截图（${extra}）` : "截图（jpeg 压缩）";
+  },
+  visual_compare: (a) => {
+    const baseline = typeof a.baselinePath === "string" ? pathBaseName(a.baselinePath) : "(无基线)";
+    const diff = typeof a.filePath === "string" && a.filePath.trim() ? `，diff=${pathBaseName(a.filePath)}` : "";
+    return `视觉基线比较（${baseline}${diff}）`;
   },
 };
 
@@ -1351,6 +1438,13 @@ export function validateArgs(
         return "hover 需要 uid、selector 或 x/y 之一";
       return undefined;
     }
+    case "get_console_errors":
+    case "get_network_errors": {
+      if (args.includePreviousDocument !== undefined && typeof args.includePreviousDocument !== "boolean") {
+        return `${def.name} 的 includePreviousDocument 需要布尔值`;
+      }
+      return undefined;
+    }
     case "get_console":
     case "get_network": {
       if (
@@ -1375,6 +1469,9 @@ export function validateArgs(
       ) {
         return "get_network 的 includeBody 需要布尔值";
       }
+      if (args.includePreviousDocument !== undefined && typeof args.includePreviousDocument !== "boolean") {
+        return `${def.name} 的 includePreviousDocument 需要布尔值`;
+      }
       if (def.name === "get_network" && args.resourceTypes !== undefined) {
         if (
           !Array.isArray(args.resourceTypes) ||
@@ -1387,6 +1484,10 @@ export function validateArgs(
       return undefined;
     }
     case "evaluate_script": {
+      if (args.mode !== undefined && args.mode !== "dom-probe") return "evaluate_script 的 mode 仅支持 dom-probe";
+      if (args.mode === undefined && (typeof args.script !== "string" || !args.script.trim())) return "evaluate_script 需要 script，或 mode='dom-probe'";
+      if (args.mode === "dom-probe" && typeof args.script === "string" && args.script.trim()) return "mode='dom-probe' 不能与自定义 script 同时提供";
+      if (args.mode === "dom-probe" && args.args !== undefined) return "mode='dom-probe' 不支持 args 参数";
       if (args.args !== undefined) {
         if (!Array.isArray(args.args)) {
           return "evaluate_script 的 args 需要数组";
@@ -1420,6 +1521,18 @@ export function validateArgs(
       return validateMockEnabledArgs(args);
     case "clear_mocks":
       return validateMockClearArgs(args);
+    case "scroll_page": {
+      if (args.direction !== undefined && !["up", "down", "left", "right"].includes(String(args.direction))) {
+        return "scroll_page 的 direction 仅支持 up/down/left/right";
+      }
+      if (args.amount !== undefined && (typeof args.amount !== "number" || !Number.isFinite(args.amount) || args.amount <= 0 || args.amount > 100_000)) {
+        return "scroll_page 的 amount 需为 0-100000 之间的正数";
+      }
+      if (args.selector !== undefined && (typeof args.selector !== "string" || !args.selector.trim())) {
+        return "scroll_page 的 selector 需为非空字符串";
+      }
+      return undefined;
+    }
     case "press_key":
     case "scroll_to_text": {
       const key = def.name === "press_key" ? "keys" : "text";
@@ -1496,19 +1609,6 @@ export function requiresPerCallApproval(
   return false;
 }
 
-/** `mock_route` 审批理由：真实请求重放与 Set-Cookie 注入都必须让用户在审批面知情。 */
-function mockGateReason(args: Record<string, unknown>): string {
-  if (args.fetchReal === true) {
-    const method = typeof args.method === "string" ? args.method.toUpperCase() : "(页面的任意方法)";
-    const times = typeof args.times === "number" ? `${args.times} 次` : "不限次数";
-    return `拦截并改写网络响应必须经用户逐次审批；fetchReal 将携带浏览器 Cookie 向真实服务器重发 ${method} 请求（${times}）并回传真实正文`;
-  }
-  if (mockRouteSetsCookieHeader(args)) {
-    return "拦截并改写网络响应必须经用户逐次审批；响应头会写入 Set-Cookie（可覆盖真实站点的 Cookie，含 HttpOnly）";
-  }
-  return "拦截并改写网络响应必须经用户逐次审批";
-}
-
 /**
  * 动作出口闸口（纯判定，执行在 BrowserService）：
  * - read → 放行（只读动作在各 PermissionMode 下均无副作用）；
@@ -1529,10 +1629,17 @@ export function decideGate(
   mode?: PermissionMode,
   planMode?: boolean,
 ): GateDecision {
-  if (def.tier === "read" && !(def.name === "take_screenshot" && typeof args.filePath === "string")) {
+  const autoMode = isAutoApproveMode(mode, planMode);
+  if (def.name === "visual_compare") {
+    if (autoMode) return { decision: "allow" };
+    return {
+      decision: "approve",
+      reason: "读取工作区/下载目录中的本地基线图片并进行像素比较需要用户审批（auto/yolo 按权限档直通）",
+    };
+  }
+  if (def.tier === "read" && !((def.name === "take_screenshot" || def.name === "visual_compare") && typeof args.filePath === "string")) {
     return { decision: "allow" };
   }
-  const autoMode = isAutoApproveMode(mode, planMode);
 
   if (def.tier === "inspect") {
     // values=true / heap / includeBody 恒不吃 auto/yolo 直通；
@@ -1589,7 +1696,7 @@ export function decideGate(
     return {
       decision: "approve",
       // 理由按工具取：今后若有别的写工具进入该谓词，不得复用 Mock 的措辞。
-      reason: def.name === "mock_route" ? mockGateReason(args) : "写动作必须经用户审批",
+      reason: def.name === "mock_route" ? mockRouteGateReason(args) : "写动作必须经用户审批",
     };
   }
   if (autoMode) return { decision: "allow" };
@@ -1870,7 +1977,9 @@ export function summarizeArgs(
       return `批量填写 ${fields.length} 个字段（${targets}${more}）`;
     }
     case "scroll_page":
-      return `滚动 ${String(args.direction ?? "down")} ${typeof args.amount === "number" ? args.amount : 600}px`;
+      return typeof args.selector === "string" && args.selector.trim()
+        ? `滚动内层容器 ${truncate(args.selector, 80)} ${String(args.direction ?? "down")} ${typeof args.amount === "number" ? args.amount : 600}px`
+        : `滚动 ${String(args.direction ?? "down")} ${typeof args.amount === "number" ? args.amount : 600}px`;
     case "go_back":
       return "后退";
     case "go_forward":
@@ -1938,49 +2047,14 @@ export function summarizeArgs(
           : BUDGET.devtoolsDefaultLimit;
       return `读取 network 缓冲（最近 ${limit} 条${args.includeBody === true ? "，含 body" : ""}）`;
     }
-    case "mock_route": {
-      const raw = typeof args.urlPattern === "string" ? args.urlPattern : "(无效规则)";
-      const pattern = formatMockPattern(raw);
-      const method = typeof args.method === "string" ? `${args.method.toUpperCase()} ` : "";
-      const real = args.fetchReal === true ? "，真实响应改写（每次命中重发一次真实请求）" : "";
-      if (Array.isArray(args.sequence)) {
-        const fails = args.sequence.filter(
-          (step) => !!step && typeof step === "object" && "fail" in step,
-        ).length;
-        const failText = fails > 0 ? `，其中 ${fails} 步为失败` : "";
-        return `拦截 ${method}${pattern} → ${args.sequence.length} 步响应${failText}${real}`;
-      }
-      if (typeof args.fail === "string") return `拦截 ${method}${pattern} → 失败 ${args.fail}`;
-      const headerEntries = args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)
-        ? Object.entries(args.headers as Record<string, unknown>)
-        : [];
-      const rawType = headerEntries.find(([key]) => key.toLowerCase() === "content-type")?.[1];
-      const contentType = typeof rawType === "string" ? rawType.toLowerCase() : "";
-      // fetchReal 未指定状态码时真实状态在审批时尚未知，不能假装是 200。
-      const status = typeof args.statusCode === "number"
-        ? String(args.statusCode)
-        : args.fetchReal === true
-          ? "真实状态"
-          : "200";
-      const bodyChars = typeof args.body === "string"
-        ? `${args.body.length} 字符`
-        : typeof args.bodyBase64 === "string"
-          ? `base64 ${args.bodyBase64.length} 字符`
-          : args.fetchReal === true
-            ? "真实正文"
-            : "0 字符";
-      const scriptable = /html|javascript|ecmascript/.test(contentType) ? "，正文可被页面当脚本执行" : "";
-      const headerNames = headerEntries.map(([key]) => key);
-      const headers = headerNames.length > 0
-        ? `，headers: ${headerNames.slice(0, 5).join(",")}${headerNames.length > 5 ? "…" : ""}`
-        : "";
-      const delay = typeof args.delayMs === "number" && args.delayMs > 0 ? `，延迟 ${args.delayMs}ms` : "";
-      return `拦截 ${method}${pattern} → ${status}（body ${bodyChars}${scriptable}${headers}${delay}${real}）`;
-    }
+    case "mock_route":
+      return summarizeMockRouteArgs(args);
     case "list_mocks":
       return "列出 Mock 路由";
     case "set_mock_enabled":
-      return `${args.enabled === true ? "启用" : "暂停"} Mock 规则 ${String(args.ruleId ?? "(无效)")}`;
+      return args.releasePending === true && args.enabled === undefined
+        ? `放行挂起的 Mock 响应 ${String(args.ruleId ?? "(无效)")}`
+        : `${args.enabled === true ? "启用" : "暂停"} Mock 规则 ${String(args.ruleId ?? "(无效)")}`;
     case "clear_mocks":
       return args.ruleId ? `删除 Mock 规则 ${String(args.ruleId)}` : "清除全部 Mock 路由";
     case "list_pages":

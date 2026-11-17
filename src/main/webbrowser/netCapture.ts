@@ -25,6 +25,7 @@ import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { cutTail } from '../../shared/text';
 import type { WebNetworkEntry } from '../../shared/webBrowser';
 import { withDeadline } from '../util/async';
+import { eventNavigationId, type DocumentScoped } from '../util/documentEvidence';
 import { redactTextUrls } from '../util/urlRedact';
 import {
   NET_LOG_CAP, appendBodyLine, applyPostData, applyResponseBody, clearResponseBody, redactAndCapPostData, trimNetBuffer,
@@ -110,7 +111,7 @@ export interface NetTimingInfo {
 
 /** net 采集所需的最小 tab 面（`WebTab` 结构满足它；测试可直造字面量）。 */
 export interface NetCaptureTab {
-  netLog: WebNetworkEntry[];
+  netLog: Array<DocumentScoped<WebNetworkEntry>>;
   netMime: Map<string, string>;
   netExtra: Map<string, NetExtraRecord>;
   netSessions: Map<string, string>;
@@ -126,6 +127,9 @@ export interface NetCaptureTab {
   /** 已清空/淘汰的 requestId 墓碑（防迟到 responseReceived/ExtraInfo 复活已清条目，定界 4096）。 */
   netTombstones?: Set<string>;
   netNavPending: boolean;
+  debugDocumentSeq?: number;
+  debugPendingDocumentSeq?: number;
+  netRequestDocuments?: Map<string, number>;
   captureReady: boolean;
   dbg: Electron.Debugger | null;
 }
@@ -239,6 +243,7 @@ export function purgeNetEntryMeta(tab: NetCaptureTab, id: string): void {
   tab.netExtra.delete(id);
   clearFinishedOf(tab, id);
   tab.netHop.delete(id);
+  tab.netRequestDocuments?.delete(id);
   tab.netTimings?.delete(id);
   const st = tab.netAgentStreams?.get(id);
   if (st) {
@@ -287,6 +292,7 @@ export function clearNetBuffers(tab: NetCaptureTab): void {
   tab.netExtra.clear();
   tab.netFinished.clear();
   tab.netHop.clear();
+  tab.netRequestDocuments?.clear();
   tab.netTimings?.clear();
   tab.netAgentStreams?.clear();
   tab.netAgentStreamBytes = 0;
@@ -376,6 +382,8 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
       existing.url = p.request.url;
       if (p.type) existing.type = p.type;
       replayPendingReq(tab, existing, sameHop);
+      existing.navigationId = eventNavigationId(tab);
+      (tab.netRequestDocuments ??= new Map()).set(p.requestId, existing.navigationId);
       delete existing.partial; // 真方法/真头已到，stub 的「未采集」标记不再成立
       push({ ...existing });
       return;
@@ -416,7 +424,8 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
     return;
   }
   if (tab.netTombstones?.has(p.requestId)) return;
-  const entry: WebNetworkEntry = {
+  const navigationId = eventNavigationId(tab);
+  const entry: DocumentScoped<WebNetworkEntry> = {
     id: p.requestId,
     method: p.request.method ?? 'GET',
     url: p.request.url,
@@ -424,11 +433,13 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
     reqHeaders: p.request.headers ?? {},
     postData: redactAndCapPostData(p.request.postData),
     ts: Date.now(),
+    navigationId,
     navStart: takeNavMark(tab),
     ...entryScope(tab.netSessions, p.requestId),
   };
   // ExtraInfo 可能早于本次事件到达：建条目时把暂存的请求头并进来（Cookie/Sec-Fetch-* 在那边）。
   replayPendingReq(tab, entry, hopOf(tab, p.requestId));
+  (tab.netRequestDocuments ??= new Map()).set(p.requestId, navigationId);
   tab.netLog.push(entry);
   trimNetLog(tab);
   push({ ...entry });
@@ -552,9 +563,10 @@ export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown
       reqHeaders: {},
       partial: true,
       ts: Date.now(),
+      navigationId: 0,
       navStart: takeNavMark(tab),
       ...entryScope(tab.netSessions, id),
-    };
+    } as DocumentScoped<WebNetworkEntry>;
     // 请求事件漏采时，早到的请求侧 ExtraInfo 仍要显示（Cookie/Sec-Fetch-* 只在那边）。
     replayPendingReq(tab, e, hop);
     tab.netLog.push(e);
@@ -690,16 +702,19 @@ function pushNetEntry(tab: NetCaptureTab, entry: WebNetworkEntry, push: NetEntry
 export function onNetWebSocketCreated(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
   const p = params as { requestId?: string; url?: string };
   if (!p.requestId || !p.url) return;
-  const entry: WebNetworkEntry = {
+  const navigationId = eventNavigationId(tab);
+  const entry: DocumentScoped<WebNetworkEntry> = {
     id: p.requestId,
     method: 'WS',
     url: p.url,
     type: 'WebSocket',
     reqHeaders: {},
     ts: Date.now(),
+    navigationId,
     navStart: takeNavMark(tab),
     ...entryScope(tab.netSessions, p.requestId),
   };
+  (tab.netRequestDocuments ??= new Map()).set(p.requestId, navigationId);
   pushNetEntry(tab, entry, push);
 }
 

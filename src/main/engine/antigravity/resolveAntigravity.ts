@@ -2,6 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
+import { L } from '../../i18n';
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
@@ -12,6 +13,8 @@ export const ANTIGRAVITY_ACP_VERIFIED_VERSION = '1.5.3';
 export interface AntigravitySpawnSpec extends SpawnSpec {
   entry?: string;
   installType: CliInstallType;
+  /** 定位不到 agy（PATH/托管目录/显式路径全落空）：`command` 只是占位，调用方不得 spawn。 */
+  missing?: boolean;
 }
 
 export interface AntigravityCliSnapshot {
@@ -48,6 +51,21 @@ function pathCandidates(): string[] {
   return out;
 }
 
+/** 「agy 未安装」的可读文案；显式配置了无效路径时指路到设置项。 */
+export function antigravityCliMissingMessage(explicitPath?: string): string {
+  const explicit = explicitPath?.trim();
+  if (explicit) {
+    return L(
+      `未找到 agy 可执行文件：请确认设置中的路径「${explicit}」有效，或清空该设置改用 PATH`,
+      `agy executable not found: check the path "${explicit}" in Settings, or clear it to use PATH`,
+    );
+  }
+  return L(
+    '未找到 agy（可能未安装或不在 PATH）：请安装 Antigravity CLI，或在设置中填写 agy 可执行文件路径',
+    'agy not found (not installed, or not on PATH): install the Antigravity CLI, or set the agy executable path in Settings',
+  );
+}
+
 export function findAntigravityBinary(explicitPath?: string): string | undefined {
   const explicit = explicitPath?.trim();
   if (explicit) {
@@ -74,10 +92,11 @@ export function resolveAntigravityCli(extraArgs: string[], explicitPath?: string
   const entry = findAntigravityBinary(explicitPath);
   if (!entry) {
     return {
-      command: process.platform === 'win32' ? 'agy.cmd' : 'agy',
+      command: 'agy',
       args: extraArgs,
-      label: 'agy',
+      label: explicitPath?.trim() || 'agy',
       installType: 'path',
+      missing: true,
     };
   }
   const script = /\.(?:c|m)?js$/i.test(entry)

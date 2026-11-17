@@ -570,7 +570,7 @@ export function SessionRow({
         setCtxConfirmArchive(false);
         setCtxOpen(true);
       }}
-      cardClassName={`group relative flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 rounded-md py-1.5 px-2 text-ui text-ink transition-colors ${
+      cardClassName={`group relative flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 rounded-md py-1.5 pl-2 pr-1 text-ui text-ink transition-colors ${
         active
           ? 'bg-bg-active font-medium shadow-sm'
           : ctxOpen

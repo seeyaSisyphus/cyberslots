@@ -663,3 +663,59 @@ describe('时间戳游标 / 过滤与清空基线（P1-5 / P2-6）', () => {
     expect(netParsed.nextSince).toBe(250);
   });
 });
+
+
+describe("导航证据与跨源过滤可信度", () => {
+  it("console 默认当前文档时可隐藏旧错误并明示遗漏；历史模式保留 fromPreviousDocument", () => {
+    const oldEntry = { ...consoleEntry({ id: 1, text: "old" }), navigationId: 1 } as WebConsoleEntry;
+    const current = { ...consoleEntry({ id: 2, text: "current" }), navigationId: 2 } as WebConsoleEntry;
+    const snap = { url: "https://a.example/", title: "t", navigationId: 2, console: [oldEntry, current] };
+    const scoped = JSON.parse(formatConsoleResult(snap, 20, { includePreviousDocument: false }).text) as {
+      entries: Array<{ id: number }>;
+      previousDocumentOmittedCount: number;
+      evidenceWarnings: string[];
+    };
+    expect(scoped.entries.map((entry) => entry.id)).toEqual([2]);
+    expect(scoped.previousDocumentOmittedCount).toBe(1);
+    expect(scoped.evidenceWarnings[0]).toContain("includePreviousDocument=true");
+    const all = JSON.parse(formatConsoleResult(snap, 20, { includePreviousDocument: true }).text) as {
+      entries: Array<{ id: number; fromPreviousDocument?: boolean; navigationId?: number }>;
+    };
+    expect(all.entries[0]).toMatchObject({ id: 1, navigationId: 1, fromPreviousDocument: true });
+    expect(all.entries[1]!.fromPreviousDocument).toBeUndefined();
+  });
+
+  it("console errors 同样按文档过滤，旧 ReferenceError 不污染当前结论", () => {
+    const out = JSON.parse(formatErrorEntriesResult(
+      { url: "https://a.example/", title: "t", navigationId: 4 },
+      [
+        { text: "ReferenceError: old", ts: 1, navigationId: 3 },
+        { text: "TypeError: current", ts: 2, navigationId: 4 },
+      ],
+      { includePreviousDocument: false },
+    ).text) as { entries: string[]; previousDocumentOmittedCount: number };
+    expect(out.entries).toEqual(["TypeError: current"]);
+    expect(out.previousDocumentOmittedCount).toBe(1);
+  });
+
+  it("跨源过滤警告位于摘要首部，网络历史条目保留导航标记", () => {
+    const old = { ...netEntry({ id: "old", navigationId: 1 } as Partial<WebNetworkEntry>), navigationId: 1 } as WebNetworkEntry;
+    const current = { ...netEntry({ id: "current", navigationId: 2 } as Partial<WebNetworkEntry>), navigationId: 2 } as WebNetworkEntry;
+    const out = formatNetworkResult(
+      { url: "https://a.example/", title: "t", navigationId: 2, network: [old, current] },
+      20,
+      false,
+      undefined,
+      undefined,
+      { includePreviousDocument: true, currentNavigationId: 2 },
+      { crossOriginFilteredCount: 3, crossOriginFilteredHosts: ["b.example"] },
+    );
+    const parsed = JSON.parse(out.text) as {
+      evidenceWarnings: string[];
+      entries: Array<{ id: string; fromPreviousDocument?: boolean }>;
+    };
+    expect(parsed.evidenceWarnings[0]).toContain("不能据此断言");
+    expect(parsed.entries[0]).toMatchObject({ id: "old", fromPreviousDocument: true });
+    expect(out.text.indexOf("evidenceWarnings")).toBeLessThan(out.text.indexOf('"count"'));
+  });
+});

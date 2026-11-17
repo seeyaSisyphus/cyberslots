@@ -372,4 +372,68 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     expect(container.textContent).toContain('审计结论：未通过');
     expect(container.textContent).not.toContain('正文加载失败');
   });
+
+  it('onQuote 传回正文、当前 Tab 标题与 effectiveKind（含切换 Tab 后）', async () => {
+    const onQuote = vi.fn();
+    const onClose = vi.fn();
+    useRemoteStore.setState({
+      raceArtifacts: {
+        'race-1:finalPlan': '# 最终方案',
+        'race-1:audit': '# 审计正文',
+      },
+      loadRaceArtifact: vi.fn().mockResolvedValue(true),
+    });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          race={{
+            id: 'race-1',
+            prompt: 'p',
+            stage: 'done',
+            hasFinalPlan: true,
+            finalPlanVersion: 2,
+            audit: { passed: false, issues: ['缺测试'], hasBody: true },
+            roles: {
+              racerA: { engine: 'codex', modelId: 'gpt-5' },
+              racerB: { engine: 'kimi', modelId: 'k3' },
+              judge: { engine: 'codex', modelId: 'gpt-5' },
+            },
+            artifacts: {},
+            sessions: {},
+            repairRound: 0,
+            awaitingDecision: false,
+            awaitingFinalize: false,
+            interrupted: false,
+            createdAt: 1,
+            updatedAt: 1,
+          } as never}
+          raceId="race-1"
+          kind="finalPlan"
+          title="最终方案"
+          onQuote={onQuote}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    const auditTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('独立审计'),
+    );
+    expect(auditTab).toBeTruthy();
+    await act(async () => {
+      auditTab!.click();
+    });
+
+    const quoteBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('引用到对话'),
+    );
+    expect(quoteBtn).toBeTruthy();
+    await act(async () => {
+      quoteBtn!.click();
+    });
+
+    expect(onQuote).toHaveBeenCalledWith('# 审计正文', '独立审计', 'audit');
+    expect(onClose).toHaveBeenCalled();
+  });
 });

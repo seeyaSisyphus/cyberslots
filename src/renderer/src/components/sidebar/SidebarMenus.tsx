@@ -430,7 +430,7 @@ export function GearMenu(): JSX.Element {
         <button
           ref={btnRef}
           onClick={() => setOpen(!open)}
-          className="relative rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          className="relative rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           <Settings size={15} />
           {hasCompatIssues && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-warn" />}

@@ -2339,8 +2339,15 @@ export class SessionManager {
   }
 
   /** Steer the running turn; false = not supported / not steerable (re-queue). */
-  async steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean> {
-    return this.promptCoordinator.steer(sessionId, text, attachments, messageId, displayText);
+  async steer(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    displayText?: string,
+    selections?: ChatSelection[],
+  ): Promise<boolean> {
+    return this.promptCoordinator.steer(sessionId, text, attachments, messageId, displayText, selections);
   }
 
   /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。 */
@@ -2381,8 +2388,9 @@ export class SessionManager {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
+    extras?: { selections?: ChatSelection[]; displayText?: string },
   ): Promise<void> {
-    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId, onAccepted);
+    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId, onAccepted, extras);
   }
 
   async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {
@@ -2738,8 +2746,22 @@ export class SessionManager {
    *  undo-to-prompt 链路完整（cron/race 老调用方不传，行为不变）。
    *  sentAsGoal：远程 goal 提交（session.goalSet）的目标内容回显 —— 引擎 goal
    *  通道不产出用户消息，不落 echo 的话目标文本在两端消息流里都不可见。 */
-  announceUser(sessionId: string, text: string, attachments?: string[], messageId?: string, opts?: { sentAsGoal?: boolean }): void {
-    this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments, ...(messageId ? { messageId } : {}), ...(opts?.sentAsGoal ? { sentAsGoal: true } : {}) });
+  announceUser(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    opts?: { sentAsGoal?: boolean; selections?: ChatSelection[] },
+  ): void {
+    this.forward(sessionId, {
+      type: 'user.echo',
+      turnId: 0,
+      text,
+      attachments,
+      ...(opts?.selections?.length ? { selections: opts.selections } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(opts?.sentAsGoal ? { sentAsGoal: true } : {}),
+    });
   }
 
   /** 渲染层来源提问的用户消息落库（主进程权威消息库的职责）——仅当携带 */
@@ -2769,8 +2791,15 @@ export class SessionManager {
   private readonly queueCoordinator: SessionQueueCoordinator;
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO */
-  enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string, goal?: boolean): Promise<boolean> {
-    return this.lifecycleOpsCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal);
+  enqueueRemote(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    clientId?: string,
+    goal?: boolean,
+    extras: { selections?: ChatSelection[] } = {},
+  ): Promise<boolean> {
+    return this.lifecycleOpsCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal, extras);
   }
 
   /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC）：转发渲染层 */

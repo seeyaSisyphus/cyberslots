@@ -8,6 +8,7 @@ import { buildStream, foldFinishedTurns } from '@shared/turnFold';
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
 import { createInvariantLedger, type TurnInvariantViolation } from '../turnInvariantLedger';
+import { antigravityAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { FAKE_AGENT_SESSION_ID, createAntigravityHarness, fakeAgentSource, waitFor } from './fixtures/fakeAgent';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -1181,17 +1182,13 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     await h.adapter.start();
     // 使 turn 1 带着后台命令挂账 + transcript cursor 待同步标志结束（贴合 247ed6cb 现场）
     await h.adapter.prompt('first');
-    (h.adapter as unknown as { needsTranscriptCursorSync: boolean }).needsTranscriptCursorSync = true;
-    const bg = (h.adapter as unknown as {
-      background: {
-        register: (key?: string) => boolean;
-        settle: (opts: { key?: string; onUnderflow: 'compensate' | 'ignore' }) => boolean;
-      };
-    }).background;
+    const seam = antigravityAdapterSeam(h.adapter);
+    seam.setNeedsTranscriptCursorSync(true);
+    const bg = seam.background;
     bg.register('bg-1');
     bg.settle({ key: 'bg-1', onUnderflow: 'compensate' });
 
-    await (h.adapter as unknown as { preparePrompt: (effort?: string) => Promise<void> }).preparePrompt();
+    await h.adapter.preparePrompt();
     // 超过 replay settle 50ms 窗口、进入 prompt() 前的空窗仍必须被 promptPreparing 拦截
     await new Promise((r) => setTimeout(r, 100));
     await h.adapter.prompt('second');
@@ -1244,18 +1241,13 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     });
     cleanups.push(h.cleanup);
     await h.adapter.start();
-    const prepAdapter = h.adapter as unknown as {
-      needsTranscriptCursorSync: boolean;
-      preparePrompt: (effort?: string, token?: string) => Promise<void>;
-      cancelPreparedPrompt: (token?: string) => void;
-    };
-    prepAdapter.needsTranscriptCursorSync = true;
-    await prepAdapter.preparePrompt(undefined, 'tok-a');
-    await prepAdapter.preparePrompt(undefined, 'tok-b');
+    antigravityAdapterSeam(h.adapter).setNeedsTranscriptCursorSync(true);
+    await h.adapter.preparePrompt(undefined, 'tok-a');
+    await h.adapter.preparePrompt(undefined, 'tok-b');
     // 取消旧 token，新 token 'tok-b' 必须仍持有抑制窗口
-    prepAdapter.cancelPreparedPrompt('tok-a');
+    h.adapter.cancelPreparedPrompt('tok-a');
     // 若再重复取消 'tok-a' 应为幂等 no-op
-    prepAdapter.cancelPreparedPrompt('tok-a');
+    h.adapter.cancelPreparedPrompt('tok-a');
     await new Promise((r) => setTimeout(r, 60));
     await h.adapter.prompt('run-b');
 
@@ -1302,7 +1294,7 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     await h.adapter.prompt('第一轮问题');
 
     // 模拟此前曾走过转录同步标记；紧接着发起第二轮真实用户问题。
-    (h.adapter as unknown as { needsTranscriptCursorSync: boolean }).needsTranscriptCursorSync = true;
+    antigravityAdapterSeam(h.adapter).setNeedsTranscriptCursorSync(true);
     await h.adapter.prompt('现在能对标chrome devtools了吗');
 
     const deltas = of(h.events, 'text.delta').map((e) => e.text).join('');

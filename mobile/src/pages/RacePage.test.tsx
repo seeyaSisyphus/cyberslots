@@ -1415,4 +1415,60 @@ describe('RacePage · 顶栏中止二段确认', () => {
     expect(resumeRace).toHaveBeenCalledWith('race-test-2');
     expect(stopRace).not.toHaveBeenCalled();
   });
+
+  it('从 RacePage 引用产物写入 draftSelections 魔法贴并跳回宿主对话，不写入裸 markdown 原文', async () => {
+    const race = makeRace({
+      id: 'race-quote-1',
+      parentSessionId: 'host-sess-1',
+      stage: 'done',
+      hasFinalPlan: true,
+      finalPlanVersion: 2,
+      artifacts: { rebuttalB: true },
+    } as never);
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      sessions: [{ id: 'host-sess-1', engine: 'codex', title: '宿主对话', status: 'idle', updatedAt: 1 }] as never,
+      sessionsLoaded: true,
+      drafts: {},
+      draftSelections: {},
+      raceArtifacts: {
+        'race-quote-1:rebuttalB': '## 选手 B 反驳\n\n细节论证。',
+      },
+    });
+    location.hash = '#race/race-quote-1';
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-quote-1" />);
+    });
+
+    const rebuttalBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('B 的反驳'),
+    );
+    expect(rebuttalBtn).toBeTruthy();
+    await act(async () => {
+      rebuttalBtn!.click();
+    });
+
+    const quoteBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('引用到对话'),
+    );
+    expect(quoteBtn).toBeTruthy();
+    await act(async () => {
+      quoteBtn!.click();
+    });
+
+    expect(useRemoteStore.getState().drafts['host-sess-1'] ?? '').toBe('');
+    expect(useRemoteStore.getState().draftSelections['host-sess-1']).toEqual([
+      expect.objectContaining({
+        kind: 'race_artifact',
+        raceId: 'race-quote-1',
+        artifactKind: 'rebuttalB',
+        title: 'B 的反驳',
+        roleLabel: '选手 B',
+        text: '## 选手 B 反驳\n\n细节论证。',
+      }),
+    ]);
+    expect(location.hash).toBe('#session/host-sess-1');
+  });
 });

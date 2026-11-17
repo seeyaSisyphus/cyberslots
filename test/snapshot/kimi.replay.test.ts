@@ -38,6 +38,7 @@ import {
   type FakeKapRecordedHttp,
   type KimiPublicPipeline,
 } from '../helpers/engineCompatibility/kimiDriver';
+import { assertScenarioOutcome } from '../../scripts/engine-recorders/observer.mjs';
 import {
   assertRecordAllowed,
   assertBuildStreamProjection,
@@ -375,11 +376,6 @@ interface SubagentRecording {
   agentType?: string;
   /** 子代理自身 transcript 的 frame kind 序列（过程流证据）。 */
   transcriptKinds: string[];
-}
-
-function placeholderLength(value: string | undefined): number | undefined {
-  const match = /^<text:length=(\d+)>$/.exec(value ?? '');
-  return match ? Number(match[1]) : undefined;
 }
 
 /** 从 Conversation v1 wire 恢复子代理身份与过程流证据（只读结构，不猜正文）。 */
@@ -1189,6 +1185,14 @@ for (const scenario of SCENARIOS) {
           upserts.length > 0 || alive.length > 0,
           'background 场景没有点亮后台账本（无 task.upsert 也无 status{alive>0}）',
         ).toBe(true);
+        assertScenarioOutcome('background', {
+          scenario: 'background',
+          errors: 0,
+          answerErrors: [],
+          backgroundTasks: upserts.length + alive.length,
+          backgroundActive: upserts.length + alive.length > 0 ? 1 : 0,
+          lifecycleEvents: run.rig.driver.events,
+        }, run.data.cwd, 'kimi');
       }
 
       if (scenario === 'question' && run.data.question) {
@@ -1240,8 +1244,8 @@ for (const scenario of SCENARIOS) {
         ]);
         expect(run.answerPost?.body).toEqual({ kind: 'approval', decision: 'approved' });
         expect(run.resolved?.optionId).toBe('approve');
-        // 录制里引擎回执的 decision 占位长度必须与 'approved' 一致（未被改动）。
-        expect(placeholderLength(run.data.approval.recordedDecision)).toBe('approved'.length);
+        // 录制里引擎回执的 decision（已由 kimi.preserveKeys 保真）必须为 'approved'。
+        expect(run.data.approval.recordedDecision).toBe('approved');
         const permissionCard = run.rig.driver.messages.find(
           (message) => message.kind === 'permission',
         );

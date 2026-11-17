@@ -33,7 +33,7 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-  it('四十八个原语齐备且每个都带 tier', () => {
+  it('四十九个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
       'audit_page',
@@ -83,6 +83,7 @@ describe('工具清单与分级元数据', () => {
       'snapshot',
       'take_screenshot',
       'upload_file',
+      'visual_compare',
       'wait_for',
     ]);
       for (const t of BROWSER_TOOLS) expect(['read', 'navigate', 'inspect', 'write']).toContain(t.tier);
@@ -92,6 +93,7 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('snapshot')!.tier).toBe('read');
     expect(toolDef('find')!.tier).toBe('read');
     expect(toolDef('take_screenshot')!.tier).toBe('read');
+    expect(toolDef('visual_compare')!.tier).toBe('read');
     expect(toolDef('get_css_styles')!.tier).toBe('read');
     expect(toolDef('list_pages')!.tier).toBe('read');
     expect(toolDef('list_mocks')!.tier).toBe('read');
@@ -865,7 +867,7 @@ describe('新增能力策略校验与摘要（P0/P1/P2）', () => {
     expect(validateArgs(toolDef('screencast_stop')!, { format: 'mjpeg', filePath: 'out/rec.mjpeg' })).toBeUndefined();
     expect(validateArgs(toolDef('screencast_stop')!, { filePath: '' })).toMatch(/filePath/);
     expect(summarizeArgs('screencast_stop', { format: 'html', filePath: '/secret/dir/clip.html' })).toBe(
-      '停止录制并导出视频（html file=clip.html）',
+      '停止录制并导出视频（html file=clip.html +首末帧）',
     );
 
     expect(validateArgs(toolDef('performance_start_trace')!, { reload: true, autoStop: true, ignoreCache: true })).toBeUndefined();
@@ -903,5 +905,52 @@ describe('新增能力策略校验与摘要（P0/P1/P2）', () => {
     expect(validateArgs(toolDef('code_coverage')!, { action: 'snapshot', js: true, css: true })).toBeUndefined();
     expect(validateArgs(toolDef('code_coverage')!, { js: false, css: false })).toMatch(/false/);
     expect(summarizeArgs('code_coverage', { action: 'start', reload: true })).toContain('覆盖率');
+  });
+});
+
+
+describe("可视化测试新原语与参数", () => {
+  it("visual_compare 校验基线/diff/阈值，本地基线读取按档位审批", () => {
+    expect(validateArgs(toolDef("visual_compare")!, {})).toContain("baselinePath");
+    expect(validateArgs(toolDef("visual_compare")!, { baselinePath: "base.png", threshold: 0.1, maxDiffRatio: 0.01 })).toBeUndefined();
+    expect(decideGate(toolDef("visual_compare")!, { baselinePath: "base.png" }, [], "default").decision).toBe("approve");
+    expect(decideGate(toolDef("visual_compare")!, { baselinePath: "base.png" }, [], "auto").decision).toBe("allow");
+    expect(decideGate(toolDef("visual_compare")!, { baselinePath: "base.png" }, [], "yolo").decision).toBe("allow");
+    expect(decideGate(toolDef("visual_compare")!, { baselinePath: "base.png", filePath: "diff.png" }, [], "default").decision).toBe("approve");
+    expect(summarizeArgs("visual_compare", { baselinePath: "/tmp/base.png", filePath: "/tmp/diff.png" })).toContain("base.png");
+  });
+
+  it("dom-probe 不强制自定义 script，scroll_page 暴露内层 selector", () => {
+    expect(validateArgs(toolDef("evaluate_script")!, { mode: "dom-probe", selector: ".it-page", maxElements: 20 })).toBeUndefined();
+    expect(validateArgs(toolDef("evaluate_script")!, { mode: "other" })).toContain("dom-probe");
+    expect(validateArgs(toolDef("evaluate_script")!, {})).toContain("script");
+    expect(validateArgs(toolDef("evaluate_script")!, { mode: "dom-probe", script: "1" })).toContain("同时提供");
+    expect(validateArgs(toolDef("evaluate_script")!, { mode: "dom-probe", args: [1] })).toContain("不支持 args");
+    expect(validateArgs(toolDef("scroll_page")!, { direction: "diagonal" })).toContain("direction");
+    expect(validateArgs(toolDef("scroll_page")!, { direction: "down", amount: -1 })).toContain("amount");
+    const props = (toolDef("scroll_page")!.inputSchema as { properties: Record<string, unknown> }).properties;
+    expect(props.selector).toBeDefined();
+  });
+
+  it("Mock batch/hold/release 与导航历史参数同源校验", () => {
+    expect(validateArgs(toolDef("mock_route")!, { batch: [{ ruleId: "a", urlPattern: "/a", hold: true, body: "ok" }] })).toBeUndefined();
+    expect(validateArgs(toolDef("mock_route")!, { batch: [{ urlPattern: "/a", waitForHit: true }] })).toContain("waitForHit");
+    expect(validateArgs(toolDef("set_mock_enabled")!, { ruleId: "a", releasePending: true })).toBeUndefined();
+    expect(validateArgs(toolDef("set_mock_enabled")!, { ruleId: "a" })).toContain("enabled");
+    expect(validateArgs(toolDef("get_console")!, { includePreviousDocument: "yes" })).toContain("布尔值");
+    expect(validateArgs(toolDef("get_network")!, { includePreviousDocument: false })).toBeUndefined();
+    expect(validateArgs(toolDef("get_console_errors")!, { includePreviousDocument: "yes" })).toContain("布尔值");
+    expect(validateArgs(toolDef("get_network_errors")!, { includePreviousDocument: true })).toBeUndefined();
+
+    const batchArgs = { batch: [{ urlPattern: "/api/secret", method: "post", fetchReal: true, times: 2 }] };
+    const gate = decideGate(toolDef("mock_route")!, batchArgs, [], "default");
+    expect(gate.decision).toBe("approve");
+    if (gate.decision !== "approve") throw new Error("expected approve");
+    expect(gate.reason).toContain("第 1 条");
+    expect(gate.reason).toContain("POST");
+    expect(gate.reason).toContain("2 次");
+    const summary = summarizeArgs("mock_route", batchArgs);
+    expect(summary).toContain("/api/secret");
+    expect(summary).toContain("fetchReal");
   });
 });

@@ -2652,6 +2652,28 @@ input[type='number']::-webkit-inner-spin-button {
   max-height: 8rem;
 }
 
+/* ============ 子代理卡片窄栏适配（@container，零 JS 分支） ============
+   三选手赛马泳道等较窄容器内，长模型名徽标不再凭 shrink-0 抢占任务名宽度：
+   ≤500px 限宽省略，≤380px 收起次要模型徽标，优先保证子代理角色/任务标题可读。 */
+.subagent-card-shell {
+  container-type: inline-size;
+}
+
+@container (max-width: 500px) {
+  .subagent-card-shell .subagent-model-badge {
+    max-width: 6.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@container (max-width: 380px) {
+  .subagent-card-shell .subagent-model-badge {
+    display: none;
+  }
+}
+
 /* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============
    Tailwind 的 `.truncate` = overflow: hidden + text-overflow: ellipsis + nowrap。
    其中 `overflow: hidden` 会在行盒底边建立贴底裁剪矩形，把西文降部（g/j/p/q/y 的尾巴）

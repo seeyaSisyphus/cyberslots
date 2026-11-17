@@ -12,6 +12,8 @@ import type { CDPSession, Page } from "playwright-core";
 import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
 import { withTimeout } from "../util/async";
 import { isPathWithin } from "../util/pathFlavor";
+import { redactUrlForTool } from "../util/urlRedact";
+import { pageEnvironmentNote, probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { CapturedImageResult, ScreenshotCaptureOptions, ScreenshotFormat } from "./screenshot";
 import { classifyScreenshotError } from "./screenshot";
@@ -438,6 +440,11 @@ export async function runTakeScreenshotTool(
     );
   }
 
+  const surface = captured.surface ?? ref.lastScreenshotSurface ?? "unknown";
+  const env = await probePageEnvironment(page);
+  const capturedUrl = captured.pageUrl ?? (typeof page.url === "function" ? page.url() : "");
+  const evidence = `surface=${surface} url=${redactUrlForTool(capturedUrl)} capturedAt=${captured.capturedAt ?? Date.now()} envProbeTiming=after${env ? ` ${pageEnvironmentNote(env)}` : ""}`;
+
   if (approvedSavePath) {
     writeAtomicBinary(approvedSavePath, captured.buffer);
     if (
@@ -458,7 +465,7 @@ export async function runTakeScreenshotTool(
         : sc
           ? `[screenshot] 已保存截图 [${captured.format}, ${captured.buffer.byteLength} bytes] 至 ${approvedSavePath}（像素 ${sc.shotW}x${sc.shotH}，CSS 视口 ${sc.cssW}x${sc.cssH}）。`
           : `[screenshot] 已保存截图 [${captured.format}, ${captured.buffer.byteLength} bytes] 至 ${approvedSavePath}`;
-    return textResult(note);
+    return textResult(`${note}\n${evidence}`);
   }
 
   if (captured.base64.length > h.maxInlineChars) {
@@ -495,7 +502,7 @@ export async function runTakeScreenshotTool(
   return {
     content: [
       { type: "image", data: captured.base64, mimeType: captured.mimeType },
-      { type: "text", text: note },
+      { type: "text", text: `${note}\n${evidence}` },
     ],
   };
 }

@@ -17,6 +17,18 @@ function asRecord(value: unknown): Json | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Json) : undefined;
 }
 
+function parseOptionalEngineTurnId(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+function parseFiniteLocalTurn(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 export interface KapDecodedUsageBuckets {
   readonly inputOther: number;
   readonly inputCacheRead: number;
@@ -33,6 +45,7 @@ export type KapDecodedEvent =
       readonly kind: 'turn.started';
       readonly agentId?: string;
       readonly engineTurnId: number;
+      readonly optionalEngineTurnId?: number;
       readonly enginePromptId?: string;
       readonly localTurn?: number;
       readonly rawEngineTurnId?: number;
@@ -41,6 +54,7 @@ export type KapDecodedEvent =
       readonly kind: 'turn.ended';
       readonly agentId?: string;
       readonly engineTurnId: number;
+      readonly localTurn?: number;
       readonly reason: string;
       readonly durationMs?: number;
     }
@@ -151,8 +165,9 @@ export function decodeKapInboundEvent(
           kind: 'turn.started',
           agentId,
           engineTurnId: Number(p.turnId ?? -1),
+          optionalEngineTurnId: parseOptionalEngineTurnId(p.turnId),
           enginePromptId: p.promptId == null ? undefined : String(p.promptId),
-          localTurn: p.localTurn == null ? undefined : Number(p.localTurn),
+          localTurn: parseFiniteLocalTurn(p.localTurn),
           rawEngineTurnId,
         };
         break;
@@ -161,6 +176,7 @@ export function decodeKapInboundEvent(
           kind: 'turn.ended',
           agentId,
           engineTurnId: Number(p.turnId ?? -2),
+          localTurn: parseFiniteLocalTurn(p.localTurn),
           reason: String(p.reason ?? 'completed'),
           durationMs: p.durationMs == null ? undefined : Number(p.durationMs),
         };

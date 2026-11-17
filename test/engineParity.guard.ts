@@ -752,7 +752,7 @@ export const DENY_RULES: readonly DenyRule[] = [
   {
     id: 'deny.chars-per-token-estimate',
     roots: ['src/main/engine', 'src/renderer/src', 'mobile/src'],
-    allowedFiles: ['src/main/engine/turnUsage.ts'],
+    allowedFiles: ['src/main/engine/ir/usageKernel.ts'],
     // 粗粒度 token 估算的算式本身（`Math.round(chars / 1.7)`）。曾有三份拷贝，
     // 其中 omp 的 usage_update 兜底分支漏标 `approx` → 估算值被当真实数据入账。
     // 取整族全收（round/floor/ceil）—— 对抗评审实测只拦 round 会漏掉变体写法。
@@ -762,7 +762,7 @@ export const DENY_RULES: readonly DenyRule[] = [
   {
     id: 'deny.cached-over-input-sniff',
     roots: ['src/main/engine', 'src/renderer/src', 'mobile/src', 'src/shared'],
-    allowedFiles: ['src/main/engine/turnUsage.ts', 'src/shared/usageSummary.ts'],
+    allowedFiles: ['src/main/engine/ir/usageKernel.ts', 'src/shared/usageSummary.ts'],
     // `cached > input → input += cached` 的端点语义嗅探。只有 codex 写过，其余
     // 五家直接透传 → 同一回合在消息行与检查点行口径不一致。现由 `turnUsage`
     // 无条件幂等归一，出口消费方不再各写一遍。
@@ -774,7 +774,7 @@ export const DENY_RULES: readonly DenyRule[] = [
   {
     id: 'deny.local-usage-arithmetic',
     roots: ['src/main/engine'],
-    allowedFiles: ['src/main/engine/turnUsage.ts'],
+    allowedFiles: ['src/main/engine/ir/usageKernel.ts'],
     // 共享算术的**同名字面重写**：拷一份 `diffBreakdown` / `normalizeBreakdown` /
     // `usageFromBreakdown` 进适配器是最常见的退化方式（codex 就曾自持一份）。
     // 三种**定义**形态都收：`function X(` / `const X =` / 类方法简写 `\n  X(a) {`。

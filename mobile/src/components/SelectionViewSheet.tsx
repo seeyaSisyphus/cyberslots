@@ -16,15 +16,19 @@ import { client } from '../store/remoteStore';
 import { rpcErrorMessage } from '../rpc/errors';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
+import { MdShell } from './MdBody';
+import { RaceHorse } from './RaceHorse';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
-import { isAnnotationSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '@shared/selectionChips';
+import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '@shared/selectionChips';
 
 export interface SelectionViewTarget {
   messageId: string;
   ref: RemoteSelectionRef;
+  /** 草稿胶囊本地预览直通（尚未发送的消息直接渲染本地快照，不走 session.selectionSnapshot）。 */
+  localSelection?: RemoteChatSelection;
 }
 
 export function SelectionViewSheet({
@@ -51,6 +55,12 @@ export function SelectionViewSheet({
 
   useEffect(() => {
     if (!open || !target) return;
+    if (target.localSelection) {
+      setSel(target.localSelection);
+      setError('');
+      setLoading(false);
+      return;
+    }
     let alive = true;
     setSel(null);
     setError('');
@@ -77,6 +87,8 @@ export function SelectionViewSheet({
 
   const isTerm = sel ? isTerminalSelection(sel) : false;
   const isAnn = sel ? isAnnotationSelection(sel) : false;
+  const isRace = sel ? isRaceArtifactSelection(sel) : target?.ref.kind === 'race_artifact';
+  const raceSel = sel && isRaceArtifactSelection(sel) ? sel : null;
   const selText = sel && 'text' in sel && typeof sel.text === 'string' ? sel.text : '';
 
   const lines = useMemo(() => {
@@ -96,19 +108,37 @@ export function SelectionViewSheet({
     void copyToClipboard(copyText);
   };
 
-  const headName = isAnn ? (sel as { instruction?: string })?.instruction || target?.ref.name || '' : sel && 'fileName' in sel ? sel.fileName : target?.ref.name || '';
+  const headName = isAnn
+    ? (sel as { instruction?: string })?.instruction || target?.ref.name || ''
+    : raceSel
+      ? raceSel.title
+      : sel && 'fileName' in sel
+        ? sel.fileName
+        : target?.ref.name || '';
   const rangeLabel = isTerm
     ? t('selLineCount', { n: lines.length || 1 })
-    : sel && !isAnn && 'startLine' in sel
-      ? selectionRangeLabel(sel)
-      : target?.ref.rangeLabel?.trim() ?? '';
+    : raceSel
+      ? raceSel.roleLabel
+        ? `(${raceSel.roleLabel})`
+        : ''
+      : sel && !isAnn && 'startLine' in sel
+        ? selectionRangeLabel(sel)
+        : target?.ref.rangeLabel?.trim() ?? '';
 
   return (
     <Sheet open={open} onClose={onClose} dock dismissable={false} cardClassName="h-[82vh]">
       {/* 头部：类型图标 + 名 + 行号副标签；右侧 换行/复制/关闭 */}
       <div className="flex shrink-0 items-center gap-2 px-4 pb-2 pt-3">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center" style={{ color: 'var(--ink-soft)' }}>
-          {isTerm ? <Terminal size={14} /> : isAnn ? <span className="text-[13px] leading-none">🔖</span> : <FileCode2 size={14} />}
+          {isRace ? (
+            <RaceHorse size={14} className="text-accent" />
+          ) : isTerm ? (
+            <Terminal size={14} />
+          ) : isAnn ? (
+            <span className="text-[13px] leading-none">🔖</span>
+          ) : (
+            <FileCode2 size={14} />
+          )}
         </span>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
           {headName}
@@ -118,7 +148,7 @@ export function SelectionViewSheet({
             </span>
           )}
         </span>
-        {!isAnn && !!selText && (
+        {!isAnn && !isRace && !!selText && (
           <button
             type="button"
             onClick={() => {
@@ -175,6 +205,10 @@ export function SelectionViewSheet({
           <pre className="whitespace-pre-wrap break-words rounded-xl bg-bg-panel p-3 font-mono text-[11.5px] leading-[18px]" style={{ color: 'var(--ink-soft)' }}>
             {copyText}
           </pre>
+        ) : isRace ? (
+          <div className="px-2 pt-1 pb-4">
+            <MdShell text={selText} className="md-body text-[12.5px] leading-relaxed" />
+          </div>
         ) : (
           <div className={wrap ? '' : 'overflow-x-auto no-scrollbar'}>
             <div className="flex font-mono text-[11.5px] leading-[18px]">

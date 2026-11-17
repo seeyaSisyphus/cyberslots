@@ -56,6 +56,7 @@ import type { NetBodyFetchOptions } from './netBodyFetch';
 import { CAPTURE_INIT_TOTAL_MS, CAPTURE_STAGE_TIMEOUT_MS, captureFlagsOf, clearedCaptureState, createCaptureInitDriver, ensureCaptureInit, initCaptureForTab, isCaptureReady, isCurrentCaptureWarmup, type CaptureFlags } from './captureDebugger';
 import { stripWrapperTokens } from './userAgent';
 import { sleep } from '../util/async';
+import { currentDocumentErrorTexts } from '../util/documentEvidence';
 import {
   buildWebContextMenuEntries,
   executeWebContextMenuAction,
@@ -68,7 +69,7 @@ import { WebAnnotationRecorder } from './webAnnotationRecorder';
 import {
   applyLocalFileScrollbar, clearAllPartitionsData, clearPartitionData, confirmFallbackPermission,
   dispatchWindowOpen, displaySnapshot, ensurePartitionSession, executeWindowOpen, existingPopupRects,
-  handleBeforeInputEvent, handleCertificateError, handleConsoleMessage, handleDidStartNavigation,
+  handleBeforeInputEvent, handleCertificateError, handleConsoleMessage, handleDidFailNavigation, handleDidNavigate, handleDidStartNavigation,
   partitionFor, projectPartition, syncTabNavigation, trackGuestPopup,
 } from './webSessionPartition';
 
@@ -311,8 +312,8 @@ export class WebBrowserService {
       certError: tab.certError,
       annotating: tab.annotating,
       recording: { active: tab.recording, paused: tab.recordPaused, stepCount: tab.recordSteps.length },
-      consoleErrorCount: tab.consoleErrors.length,
-      netErrorCount: tab.netErrors.length,
+      consoleErrorCount: currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq).length,
+      netErrorCount: currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq).length,
       downloadActive: dc.active,
       downloadUnread: dc.unread,
       downloadFailed: dc.failed,
@@ -598,7 +599,7 @@ export class WebBrowserService {
       agentInputUntil: 0,
       consoleErrors: [], consoleErrorEntries: [], netErrors: [], netErrorEntries: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(), netExtra: new Map(), netSessions: new Map(), netDisabledSessions: new Set(), netFinished: new Set(), netHop: new Map(), netBodyBytes: 0, netNavPending: false, blankNavIndexes: [],
-      debugWatch: false, debugPreserve: false,
+      debugWatch: false, debugPreserve: false, debugDocumentSeq: 1,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
       captureReady: false, frameReady: false, layerReady: false, initPromise: null, captureEpoch: 0, captureWarmup: null, navSeq: 0,
       domPickPending: null, domPickTimer: null,
@@ -889,10 +890,11 @@ export class WebBrowserService {
       if (tab.annotating) void this.annotator.rearmAnnotation(g, tab);
       if (tab.recording && tab.id === g.activeTabId) void this.annotator.applyRecordState(g, tab, {});
     });
-    wc.on('did-start-navigation', (_e, _url, _isInPlace, isMainFrame) => {
-      handleDidStartNavigation(id, tab, isMainFrame, (ch, payload) => this.send(ch, payload));
+    wc.on('did-start-navigation', (details, _url, isInPlace, isMainFrame) => {
+      handleDidStartNavigation(id, tab, isMainFrame, (ch, payload) => this.send(ch, payload), details.isSameDocument || isInPlace);
     });
     wc.on('did-navigate', () => {
+      handleDidNavigate(id, tab, true, (ch, payload) => this.send(ch, payload));
       syncNav();
       this.bridge.reapplyTabAgentViewport(g, tab);
     });
@@ -902,6 +904,7 @@ export class WebBrowserService {
       this.pushState(g);
     });
     wc.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+      handleDidFailNavigation(tab, isMainFrame);
       if (!isMainFrame || code === -3) return;
       log.warn('web.nav', 'did-fail-load', { sessionId: id, code, desc });
       tab.status = 'error';
@@ -1761,8 +1764,8 @@ export class WebBrowserService {
       title: tab.title,
       ownership: tab.ownership,
       viewport: { width: b.width, height: b.height },
-      consoleErrors: [...tab.consoleErrors],
-      netErrors: [...tab.netErrors],
+      consoleErrors: currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq),
+      netErrors: currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq),
     };
   }
 

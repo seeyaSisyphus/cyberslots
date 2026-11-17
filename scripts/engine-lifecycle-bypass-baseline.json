@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-17",
-  "reason": "P2 K5 RetryKernel migration removes legacy per-adapter direct retry ingests",
+  "reason": "tighten kapSubagentEvents directIngest (11->10) by routing model/progress via SubagentCardKernelController",
   "files": {
     "src/main/engine/antigravity/AntigravityAdapter.ts": {
       "raw": 0,
@@ -298,8 +298,8 @@
     "src/main/engine/kimi/kapSubagentEvents.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 11,
-      "fingerprint": "ee24fb822b7fc11d"
+      "directIngest": 10,
+      "fingerprint": "cb4dee3637665616"
     },
     "src/main/engine/kimi/kapSubagentHistory.ts": {
       "raw": 0,

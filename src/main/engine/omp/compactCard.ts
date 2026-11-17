@@ -96,6 +96,13 @@ export class OmpCompactCards {
     });
   }
 
+  /** adapter 销毁时若手动 compact 仍在途，必须在 kernel 关门前先把卡标为失败。 */
+  settleOpenOnDispose(title: string): void {
+    const active = this.compaction.activeCard;
+    if (!active || active.isAuto) return;
+    this.settleManualFailure(active.turnId, active.cardId, 'failed', title);
+  }
+
   onAutoStart(frame: OmpFrame): void {
     const turnId = this.hooks.turnId();
     const existing = this.cardByTurn?.turnId === turnId ? this.cardByTurn.id : undefined;

@@ -7,6 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, SessionMeta } from '@shared/types';
 
 import { antigravityAccountPool, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
+import {
+  antigravityPoolViews,
+  createTestLiveSession,
+  hookMethod,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import type { AntigravityAdapterOptions } from './antigravity/AntigravityAdapter';
 import type { EngineAdapter, FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
@@ -321,7 +327,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
       }
     });
     const emitToSession = (ev: EngineEvent) => {
-      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+      sessionManagerSeam(manager!).onEngineEvent(id, ev);
     };
     const first: FacetedEngineAdapter = {
       commandsReady: Promise.resolve(),
@@ -441,9 +447,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
       { kind: 'user', id: 'u-1', turnId: 1, text: '先前的架构讨论', createdAt: 1 },
       { kind: 'text', id: 'a-1', turnId: 1, text: '上一轮结论', createdAt: 2 },
     ]));
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: liveMeta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(liveMeta));
 
     // 1) 运行时移除槽 5：自动迁移并清除失效的 engineSessionId、种入历史种子，且不重建 slot-5
     await pool.removeSlot(5);
@@ -516,11 +520,11 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     };
     const promptsReceived: Array<{ slot?: number; text: string }> = [];
     const emitToSession = (ev: EngineEvent) => {
-      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+      sessionManagerSeam(manager!).onEngineEvent(id, ev);
     };
 
-    vi.spyOn(manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }, 'buildAdapter').mockImplementation(
-      async (m: SessionMeta) => ({
+    sessionManagerSeam(manager).setBuildAdapter(
+      async (m: SessionMeta): Promise<FacetedEngineAdapter> => ({
         commandsReady: Promise.resolve(),
         async start() {
           if (m.antigravityAccountSlot === 2) {
@@ -542,10 +546,8 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       }),
     );
 
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: sessionMeta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
-    (manager as unknown as { messageStore: { append: (sid: string, msg: unknown) => void } }).messageStore.append(id, {
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(sessionMeta));
+    sessionManagerSeam(manager).messageStore.append(id, {
       kind: 'user', id: 'prev-u', turnId: 1, text: '先前的上下文任务', createdAt: 1,
     });
 
@@ -585,21 +587,20 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       status: 'idle',
     };
     const fakeDispose = vi.fn(async () => undefined);
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: sessionMeta,
-      adapter: { dispose: fakeDispose, cancel: vi.fn(async () => undefined) },
-      adapterLastUsedAt: Date.now(),
-      bgAlive: 0,
-      bgPending: 0,
-    });
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(otherId, {
-      meta: otherMeta,
-      adapter: undefined,
-      adapterLastUsedAt: Date.now(),
-      bgAlive: 0,
-      bgPending: 0,
-    });
-    (manager as unknown as { messageStore: { append: (sid: string, msg: unknown) => void } }).messageStore.append(id, {
+    const idleAdapter: FacetedEngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: '' }; },
+      async prompt() {},
+      cancel: vi.fn(async () => undefined),
+      async setModel() {},
+      async setMode() {},
+      async setPlanMode() {},
+      answerPermission() {},
+      dispose: fakeDispose,
+    };
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(sessionMeta, { adapter: idleAdapter }));
+    sessionManagerSeam(manager).sessions.set(otherId, createTestLiveSession(otherMeta));
+    sessionManagerSeam(manager).messageStore.append(id, {
       kind: 'user',
       id: 'u-manual-1',
       turnId: 1,
@@ -630,7 +631,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     // 3. 受限账号 / 缺 Pro 账号拒绝（当前模型 gemini-4-hydrogen）
     pool.markRestricted(2);
     await expect(manager.switchAntigravityAccount(id, 2)).rejects.toThrow(/不可用|unavailable/);
-    (pool as unknown as { views: Map<number, unknown> }).views.set(4, {
+    antigravityPoolViews(pool).set(4, {
       slot: 4,
       isolated: true,
       status: 'ready',
@@ -646,7 +647,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     expect(fakeDispose).toHaveBeenCalledTimes(1);
     expect(pool.activeSlot).toBe(1);
     expect(manager.metaOf(otherId)?.antigravityAccountSlot).toBe(2);
-    (manager as unknown as { flushBatch: () => void }).flushBatch();
+    sessionManagerSeam(manager).flushBatch();
     expect(localEvents.some((e) => e.type === 'session.status' && e.status === 'closed')).toBe(false);
     expect(forwardedEvents.some((e) => e.type === 'session.meta' && e.patch.antigravityAccountSlot === 3)).toBe(true);
     expect(manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('3'))).toBe(true);
@@ -692,7 +693,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       },
     };
     const emitToSession = (ev: EngineEvent) => {
-      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+      sessionManagerSeam(manager!).onEngineEvent(id, ev);
     };
     const promptsOnNewSlot: string[] = [];
     const second: FacetedEngineAdapter = {
@@ -713,10 +714,8 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       answerPermission() {},
       async dispose() {},
     };
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: baseMeta, adapter: first, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
-    vi.spyOn(manager as unknown as { buildAdapter: () => Promise<EngineAdapter> }, 'buildAdapter').mockResolvedValue(second);
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(baseMeta, { adapter: first }));
+    sessionManagerSeam(manager).setBuildAdapter(async () => second);
     vi.spyOn(manager, 'appendSystemText').mockRejectedValueOnce(new Error('disk full'));
 
     const switchPromise = manager.switchAntigravityAccount(id, 3);
@@ -772,29 +771,28 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       answerPermission() {},
       async dispose() {},
     };
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: baseMeta, adapter: first, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
-    const seedHost = manager as unknown as {
-      seedHistoryFor: (sid: string, opts?: { replayOriginal?: boolean }) => Promise<{ wrote: boolean }>;
-    };
-    const origSeed = seedHost.seedHistoryFor.bind(manager);
-    vi.spyOn(seedHost, 'seedHistoryFor').mockImplementationOnce(async (sid, opts) => {
-      markSeedEntered();
-      await seedGate;
-      return await origSeed(sid, opts);
-    });
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(baseMeta, { adapter: first }));
+    let seedIntercepted = false;
+    const seedHook = hookMethod<[string, { replayOriginal?: boolean }?], Promise<{ wrote: boolean }>>(
+      manager,
+      'seedHistoryFor',
+      (orig) => async (sid, opts) => {
+        if (!seedIntercepted) {
+          seedIntercepted = true;
+          seedHook.mockRestore();
+          markSeedEntered();
+          await seedGate;
+        }
+        return await orig(sid, opts);
+      },
+    );
 
     const manualPromise = manager.switchAntigravityAccount(id, 3);
     await seedEntered;
 
     // 手动切号已拿到独占锁但尚未提交新槽位（仍为 4）时，并发移除旧槽 4：
     // 自动迁移必须 await pending 等待在途切号完成，并在恢复后重新判定跳过，不得改写槽 3 或全局 activeSlot
-    const runtimeLifecycle = (
-      manager as unknown as {
-        runtimeLifecycle: { reconcileInvalidatedAntigravitySlot: (slot: number, reason: 'removed' | 'logged-out') => Promise<void> };
-      }
-    ).runtimeLifecycle;
+    const runtimeLifecycle = sessionManagerSeam(manager).runtimeLifecycle;
     const origReconcile = runtimeLifecycle.reconcileInvalidatedAntigravitySlot.bind(runtimeLifecycle);
     let reconcilePromise: Promise<void> | undefined;
     let reconcileDone = false;

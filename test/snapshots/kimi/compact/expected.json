@@ -1,11 +1,17 @@
 {
   "eventTypes": [
     "session.status",
-    "commands.update",
     "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
     "turn.started",
+    "plan.update",
     "usage.update",
     "text.delta",
+    "tool.upsert",
     "turn.ended"
   ],
   "events": [
@@ -31,6 +37,12 @@
       "type": "text.delta"
     },
     {
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
       "backgroundPending": false,
       "stopReason": "end_turn",
       "turnId": 1,
@@ -39,10 +51,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 1408,
         "contextMax": 1048576,
-        "contextUsed": 20934,
-        "inputTokens": 20928,
+        "contextUsed": 22877,
+        "inputTokens": 21016,
         "outputTokens": 6,
-        "totalTokens": 20934
+        "totalTokens": 21022
       }
     },
     {
@@ -55,6 +67,12 @@
       "kind": "text",
       "streaming": false,
       "text": "<text:length=14>",
+      "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
       "turnId": 1
     },
     {
@@ -72,6 +90,12 @@
       "turnId": 1
     },
     {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 1
+    },
+    {
       "kind": "turn_end",
       "stopReason": "end_turn",
       "turnId": 1
@@ -79,52 +103,59 @@
   ],
   "wire": {
     "http": {
+      "GET /api/v1/sessions/<sessionId>": 3,
+      "GET /api/v1/sessions/<sessionId>/goal": 3,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
-      "GET /api/v1/sessions/<sessionId>/status": 2,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
       "POST /api/v1/sessions/<sessionId>/prompts": 1,
       "POST /api/v1/sessions/<sessionId>:compact": 1
     },
     "recorded": {
-      "ops": {
-        "append": 6,
-        "frame.upsert": 5,
-        "marker.upsert": 3,
-        "prompt.upsert": 3,
-        "step.upsert": 2,
-        "turn.upsert": 3
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 1,
+        "system": 1,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
-        "event.session.work_changed": 3,
+        "agent": 5,
+        "event.session.work_changed": 4,
         "goal": 1,
+        "item.delta": 4,
+        "item.ended": 4,
+        "item.started": 1,
         "session.meta.updated": 1,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 17,
-        "transcript.reset": 1,
-        "usage": 3
+        "turn.ended": 2,
+        "turn.started": 2,
+        "turn.updated": 1,
+        "turns": 1,
+        "usage": 4
       }
     },
     "replayed": {
-      "ops": {
-        "frame.upsert": 2,
-        "marker.upsert": 3,
-        "prompt.upsert": 3,
-        "step.upsert": 2,
-        "turn.upsert": 3
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 1,
+        "system": 1,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
-        "event.session.work_changed": 3,
+        "agent": 5,
+        "event.session.work_changed": 4,
         "goal": 1,
+        "item.ended": 4,
+        "item.started": 1,
         "session.meta.updated": 1,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 17,
-        "transcript.reset": 1,
-        "usage": 3
+        "turn.ended": 2,
+        "turn.started": 2,
+        "turn.updated": 1,
+        "turns": 1,
+        "usage": 4
       }
     }
   }

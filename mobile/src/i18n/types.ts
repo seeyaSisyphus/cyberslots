@@ -309,6 +309,7 @@ export interface MobileTranslations {
   documentsQueuedOnDesktop: string;
   addedToDraft: string;
   removeFileRef: string;
+  removeSelectionRef: string;
   fileRefLimit: string;
   selWrap: string;
   selSnapshotTruncated: string;

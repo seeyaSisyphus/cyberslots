@@ -1,4 +1,4 @@
-# 4.226 移动端文件引用与选区批注魔法贴全链路流转与快照查看（@shared 纯逻辑唯一真源 · 输入框胶囊行 · 气泡文件点击预览 · 选区按需拉取 SelectionViewSheet · 回退与队列编辑原位重建 · 契约 164）
+# 4.226 移动端文件引用与选区批注魔法贴全链路流转与快照查看（@shared 纯逻辑唯一真源 · 输入框胶囊行 · 气泡文件点击预览 · 选区按需拉取 SelectionViewSheet · 回退与队列编辑原位重建 · 赛马产物魔法贴跨端流转 · 契约 164 / 302 / 597）
 
 ## 1. 概述与设计背景
 
@@ -137,6 +137,55 @@
 - 测试用例此前在 `document` 全局查找最后一个 `textContent === '后来的提问'` 的节点，导致长按事件落到了只读的浮动胶囊上，破坏了端到端回退测试；
 - **收口修复**：将测试用例中的查找范围严格限定在 `[data-msg-id]` 消息流容器内部，从测试体系上彻底解耦只读浮动层与真实消息气泡；全套端到端提问回退单测 100% 绿灯。
 
+### 3.8 赛马环节产物魔法贴跨端流转（2026-11-17 收口，契约 302 / 597）
+
+#### 3.8.1 根因与判据
+
+契约 302 早已要求「赛马各环节产物（最终方案 / 选手方案 / 反驳 / 初审 / 审计）必须以 `race_artifact` 魔法贴选区注入宿主草稿」，桌面端也已完整实现（`RaceStatusPill` / `ArtifactZoom` → `chatStore.addSelection` → 输入框胶囊）。但手机端只完成了「能从抽屉点引用」这半截：引用入口直接把 `formatRaceArtifactSnippet(title, text)` 返回的 Markdown 原文写进 `remoteStore.drafts[sessionId]`，而远程协议侧 `session.send` / `goalSet` / `enqueue` / `steerQueued` 与队列投影（`RemoteQueuedItem` / `RemoteQueueConsumedItem`）都没有 `selections` 字段，`RemoteChatSelection` 也不含 `RaceArtifactSelection`。结果是手机端只能「原文展示」：输入框贴出一大段方案正文、发送后是普通长文本气泡，既没有魔法贴，模型侧也没有结构化引用语义。
+
+判据：**功能设计遗漏**（只规划了桌面魔法贴通道，漏了「同一交互的手机端入口 + 远程协议承载 + 回退 / 队列重建」三件套），按功能点补齐进文档，而非纯代码 bug。
+
+#### 3.8.2 共享纯逻辑唯一真源（`src/shared/selectionChips.ts`）
+
+新增纯函数（桌面 / 主进程 / 手机端共用，禁止端侧各写一份）：
+
+- `selectionChipLabeler(lang)`：选区文案格式化单一真源（`{n} 行` / `页面批注：{text}` 的双语表原先只藏在 `settingsProjection` 内，现下沉共享）；
+- `toRemoteSelectionRefs(selections, lang)`：`ChatSelection[]` → 轻量 `RemoteSelectionRef[]`（marker 预计算、不含快照正文）；
+- `toSelectionArtifactKind` / `fromSelectionArtifactKind`：本地 `preJudge` ⇄ RPC `preJudgeDetail` 的唯一映射；
+- `parseRaceArtifactRefPath(path)`：从 `race:<raceId>:<artifactKind>` 反解赛马产物出处；
+- `isSameRaceArtifactSelection(a, b)`：按 `raceId + artifactKind + text` 三元组去重（与桌面 `chatStore.addSelection` 判据同源）；
+- `raceArtifactChipLabel(title, roleLabel)`：纯文本胶囊标签（不带 `(race:…)` 机器出处）；
+- `composeWithSelections(text, selections, t)`：发送前把胶囊 marker 以空格前置到正文；
+- `extractSelections(text, selections, t)`：回填 / 队列编辑时按已知选区摘除 marker，返回干净正文与命中选区；
+- `formatSelectionQueuePreview(text, refs)`：队列行与吸顶提问胶囊的预览文本，把机器出处替换为可读 `name+rangeLabel`。
+
+`src/shared/remote.ts` 的 `RemoteQueuedItem` / `RemoteQueueConsumedItem` 同步增加可选 `selections?: RemoteSelectionRef[]`。
+
+#### 3.8.3 主进程信任边界与双轨正文（`rpcShared.ts` / `rpcHandler.ts` / `rpcSessionControlHandlers.ts`）
+
+- `ingestSelections(deps, raw)`：只放行 `kind === 'race_artifact'`，单条消息 ≤ `MAX_FILE_ATTACHMENTS`（20）、`id` / `raceId` / `artifactKind` / `title` / `roleLabel` 逐字段长度校验、正文 ≤ `MAX_SEND_TEXT_CHARS`；非法形状一律 `RemoteError(-32602, 'invalid_params: selections…')`，与文件引用同等的信任边界。
+- 正文兜底：`selections[].text` 缺失时由 `readRaceArtifactBody(group, kind)` 从当前赛马权威群组回补（与 `race.artifact` RPC 同一实现，`audit` 空正文归一为空串、`preJudge` 归一 `preJudgeDetail`），供「synced 队列项编辑回填不携带完整快照」时仍能还原引用。
+- 四条会话路径：`session.send` / `session.goalSet` / `session.enqueue` / `session.steerQueued` 均接收 `selections`，并放行「纯选区空正文」（`!text.trim() && selections.length > 0`）。
+- **双轨正文**：引擎侧拿 `serializeSelections(selections) + text`（赛马产物渲染为 `<race-artifact>` 信封），消息库 / 气泡 / 队列只保留短标记 `displayText` + `selections`；`autoTitleRemote` 先剥离文件与选区标记，纯引用消息回退产物标题 —— 标题不再出现 `最终方案 v1 (裁判)(race:race-1:finalPlan)`。
+- `settingsProjection.ts` 改用 `toRemoteSelectionRefs`（用户消息投影）并新增 `pickQueueSelectionFields`（队列项轻量字段闸）；`remoteService.ts` 的队列快照与消费通知、`src/main/index.ts` 的 `onQueueSnapshot` / `onQueueConsumed`、`src/renderer/src/store/outboxBridge.ts` 的 `flushQueueSync` 四处同批投影 `selections`（marker 按界面语言预计算）。
+
+#### 3.8.4 引擎链路透传（`SessionManager` / session coordinators / `messageFold`）
+
+- `SessionManager.steer(..., selections?)`、`setGoal(..., extras?)`、`announceUser(..., { selections })`、`enqueueRemote(..., { selections })` 增加可选透传；`sessionPromptCoordinator` / `sessionQueueCoordinator` / `sessionLifecycleOpsCoordinator` 在 steer、goal、队列派发时把选区信封拼在引擎正文前，并把 `selections` / `displayText` 落库；
+- `steerEchoTracker` / `turnOrdering` 的待回显登记与回合边界 steer 携带 `selections`，`user.echo` 回显后胶囊不丢；
+- `src/shared/engineEventOwnership.ts` 的 `user.echo` 增加可选 `selections`，`messageFold` 折叠时保留（已有值不被缺字段覆盖），重发 / 重排不丢引用。
+
+#### 3.8.5 手机端草稿、发送与展示同构（`mobile/src`）
+
+- **引用入口**：`RaceStatusPill.handleQuote` / `handleQuoteKind`、`RacePage.handleQuoteArtifact` 改为 `buildMobileRaceArtifactSelection` + `remoteStore.addDraftSelection`（不再 `setDraft` 拼原文）；`RaceArtifactSheet.onQuote` 追加 `kind` 参数，切 Tab 后引用不再错标产物类别；`artifactRoleOf` 上移到 `RaceStatusPill` 供两处共用；去重走 `isSameRaceArtifactSelection`。
+- **草稿行**：`remoteStore.draftSelections` + `addDraftSelection` / `setDraftSelections` / `removeDraftSelection`；`AttachmentDraftRow.SelectionChipDraftRow` 渲染「🐎 标题 (角色)」胶囊（横向滚动、`×` 移除），`SessionComposerFooter` 插在图片 / 文件行之后；`SessionPage` 以 `localSelection` 直通 `SelectionViewSheet` 做本地 Markdown 预览（不发 `session.selectionSnapshot`），`hasAttachmentRows` 纳入选区 —— 纯引用空文本也可发送。
+- **发送 / 排队 / Steer**：`useSessionSendAndQueue` 发送前 `composeWithSelections` 前置标记、RPC 携带结构化 `selections`；本机队列项同时写 `selections`（远程 marker）与内存态 `localSelections`（完整快照，`remotePersist` 持久化时剥离）；失败回填、队列编辑、本机派发、`session.undo` 均通过 `extractSelections` 剥离标记并回填 `draftSelections`，正文不残留重复标记。
+- **展示**：`MessageBubble.SelRefChip` 补 `race_artifact` 马标图标分支；`SelectionViewSheet` 补赛马产物 Markdown 分支（禁折行切换，保留角色副标签）；`SessionQueueRows` / `QuestionPin` 用 `formatSelectionQueuePreview` 隐藏 `(race:<id>:<kind>)`，队列行额外显示马标计数徽标。
+
+#### 3.8.6 验证
+
+定向 `npx vitest run` **18 文件 / 352 例全绿**：新增 `src/main/remote/rpcHandler.raceArtifactSelections.test.ts`（5 例：引擎信封与双轨落库、纯引用空正文放行与标题回退、缺正文从赛马权威群组回补 + `preJudgeDetail` 归一、非法形状 / 超限 / 非法 kind 拦截、四条会话路径透传）；`SessionPage.fileChips.test.tsx` 新增「赛马产物魔法贴全链路」4 例（草稿胶囊 + 本地预览 + 纯引用发送、移除与失败回填、忙碌排队与队列编辑回填、undo 回退回填）；`RacePage` / `RaceStatusPill.render` / `RaceArtifactSheet` / `SelectionViewSheet` / `MessageBubble.fileChip` / `settingsProjection` / `messageFold` / `remoteStore.persist` 同步补例。`npm run typecheck` 四段 + 全链静态门禁通过；`check-reuse --parity` / `--selftest`、`rpc-wire-parity-guard`、`scope:check`（本任务 50 文件全在允许面内）通过。按契约 417 未跑全量；真机 PWA 引用 → 发送 → 跨端气泡与队列展示**待用户实测**。
+
 ---
 
 ## 4. 改动文件清单
@@ -144,17 +193,22 @@
 ### 共享纯逻辑层
 - `src/shared/fileChips.ts`：新增文件魔法贴纯函数基建（名称提取、标记生成、前向分词切分、回退逆解提取）；
 - `src/shared/fileChips.test.ts`：文件魔法贴标记与分词全套单元测试；
-- `src/shared/selectionChips.ts`：新增选区与批注纯函数基建（类型判别、标签生成、批注序列化）；
+- `src/shared/selectionChips.ts`：新增选区与批注纯函数基建（类型判别、标签生成、批注序列化）；2026-11-17 追加赛马产物魔法贴纯逻辑（`selectionChipLabeler` / `toRemoteSelectionRefs` / artifact kind 双向映射 / `parseRaceArtifactRefPath` / `isSameRaceArtifactSelection` / `raceArtifactChipLabel` / `composeWithSelections` / `extractSelections` / `formatSelectionQueuePreview`）；
 - `src/shared/selectionChips.test.ts`：选区纯逻辑单元测试；
-- `src/shared/remote.ts`：协议模型扩展 `fileAttachments` 与 `selections` 字段。
+- `src/shared/remote.ts`：协议模型扩展 `fileAttachments` 与 `selections` 字段；2026-11-17 追加队列项 / 队列消费项 `selections`；
+- `src/shared/engineEventOwnership.ts`、`src/shared/messageFold.ts`：`user.echo` 与消息折叠保留 `selections`。
 
 ### 桌面端适配与投影层
 - `src/renderer/src/chipMarkers.ts`：委托复用 `@shared/fileChips` 纯实现；
 - `src/renderer/src/selections.ts`：委托复用 `@shared/selectionChips` 纯实现；
 - `src/renderer/src/store/chatStore.ts`：队列同步与消费推送区分图片与文件附件；
-- `src/main/remote/rpcHandler.ts`：`ingestFileAttachments` 路径工作区边界校验与 `session.selectionSnapshot` RPC 实现；
-- `src/main/remote/settingsProjection.ts`：`toRemoteMessages` 投影剥除非图片附件与注入选区轻量锚点；
-- `src/main/remote/settingsProjection.test.ts`：混合附件与选区投影单测扩展。
+- `src/renderer/src/i18n/domains/misc.ts`：2026-11-17 新增 `removeSelectionRef` 词条（双端胶囊移除文案对齐）；
+- `src/main/remote/rpcHandler.ts`：`ingestFileAttachments` 路径工作区边界校验与 `session.selectionSnapshot` RPC 实现；2026-11-17 追加 `ingestSelections` 接入、`session.send` / `goalSet` 双轨正文与纯选区放行；
+- `src/main/remote/settingsProjection.ts`：`toRemoteMessages` 投影剥除非图片附件与注入选区轻量锚点；2026-11-17 复用 `toRemoteSelectionRefs` 并新增 `pickQueueSelectionFields`；
+- `src/main/remote/settingsProjection.test.ts`：混合附件与选区投影单测扩展；2026-11-17 追加队列 selections 字段闸用例；
+- `src/main/remote/rpcShared.ts` / `rpcSessionControlHandlers.ts` / `rpcRaceHandlers.ts` / `remoteService.ts` / `src/main/index.ts` / `src/renderer/src/store/outboxBridge.ts`：2026-11-17 选区信任边界、队列投影与 `race.artifact` 正文读取单一实现（`readRaceArtifactBody`）；
+- `src/main/engine/SessionManager.ts` 与 `src/main/engine/session/`（`sessionPromptCoordinator` / `sessionQueueCoordinator` / `sessionLifecycleOpsCoordinator` / `steerEchoTracker` / `turnOrdering`）：2026-11-17 `selections` / `displayText` 透传；
+- `src/main/remote/rpcHandler.raceArtifactSelections.test.ts`：2026-11-17 新增赛马产物魔法贴远程链路 5 例契约测试。
 
 ### 移动端 PWA 远程交互层
 - `mobile/src/rpc/protocol.ts`：移动端 RPC 协议镜像同步扩展；
@@ -171,6 +225,11 @@
 - `mobile/src/pages/SessionPage.tsx`：输入框胶囊行渲染、发送拼装、队列编辑/回退逆解重建；
 - `mobile/src/pages/SessionPage.fileChips.test.tsx`：输入框胶囊添加、发送清空与回退逆解专项测试；
 - `mobile/src/pages/SessionPage.undo.test.tsx`：吸顶提问胶囊解耦与全流程端到端回退测试；
+- `mobile/src/store/remoteStore.ts` / `mobile/src/store/remotePersist.ts` / `mobile/src/hooks/useDocumentDrafts.ts`：2026-11-17 `draftSelections` 草稿态与队列项 `selections` / `localSelections`（持久化剥离）；
+- `mobile/src/components/AttachmentDraftRow.tsx` / `mobile/src/pages/session/SessionComposerFooter.tsx` / `mobile/src/components/RaceStatusPill.tsx` / `mobile/src/pages/RacePage.tsx` / `mobile/src/components/RaceArtifactSheet.tsx`：2026-11-17 赛马产物魔法贴草稿行、引用入口与产物类别透传；
+- `mobile/src/pages/session/useSessionSendAndQueue.ts` / `useSessionActions.ts` / `useQueueTransitions.ts` / `SessionQueueRows.tsx` / `mobile/src/components/SelectionViewSheet.tsx` / `mobile/src/components/MessageBubble.tsx` / `mobile/src/components/QuestionPin.tsx`：2026-11-17 发送 / 排队 / Steer / 回退 / 展示全链路同构；
+- `mobile/src/rpc/protocol.ts` / `mobile/src/i18n/`：2026-11-17 远程协议补 `RaceArtifactSelection` 与 `RemoteUndoResult`，新增 `removeSelectionRef` 双语文案；
+- `mobile/src/pages/SessionPage.fileChips.test.tsx`：2026-11-17 追加「SessionPage 赛马产物魔法贴全链路」4 例；
 - `mobile/src/styles/index.css`：`.file-chip` 样式与 1px 光学基线校准；
 - `mobile/src/i18n/`（`types.ts` / `zh.ts` / `en.ts`）：中英双语补齐胶囊移除 aria、数量上限提示与选区查看器词条。
 
@@ -190,6 +249,10 @@
    - 点击气泡内的文件胶囊：自动唤起 `WorkspaceFilesSheet` 抽屉并直接载入该文件代码预览；
    - 点击气泡内的选区胶囊：弹出 `SelectionViewSheet` 贴底抽屉，按需拉取快照，行号对齐、折行切换、一键复制正常运作；
    - 提问长按「回退到此处」：正文文本与文件胶囊 100% 原位恢复，无标记残留与胶囊丢失。
+4. **赛马产物魔法贴（2026-11-17 追加）**：
+   - 定向 `npx vitest run` **18 文件 / 352 例全绿**（新增 `rpcHandler.raceArtifactSelections.test.ts` 5 例 + `SessionPage.fileChips.test.tsx` 4 例等）；
+   - `npm run typecheck` 四段 + 全链静态门禁通过；`check-reuse --parity` / `--selftest`、`rpc-wire-parity-guard`、`scope:check` 通过；按契约 417 未跑全量；
+   - 真机 PWA 验收路径：赛马横条 / 赛马页 / 产物抽屉点击「引用到对话」→ 输入框出现「🐎 标题 (角色)」胶囊（非 Markdown 原文）→ 点胶囊本地 Markdown 预览、`×` 只删引用 → 发送 / 排队 / Steer / 回退后气泡与队列行仍是胶囊且不露 `(race:…)`（**待用户实测**）。
 
 ---
 

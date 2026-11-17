@@ -1,0 +1,123 @@
+{
+  "eventTypes": [
+    "session.status",
+    "commands.update",
+    "models.update",
+    "turn.started",
+    "usage.update",
+    "thinking.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "text": "<text:length=3>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "cancelled",
+      "turnId": 1,
+      "type": "turn.ended"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "cancelled",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=3>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "cancelled",
+      "turnId": 1
+    }
+  ],
+  "rest": [
+    {
+      "body": {},
+      "method": "POST",
+      "path": "/api/v1/sessions/<sessionId>/prompts/<promptId>:abort"
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "GET /api/v1/sessions/<sessionId>/status": 2,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts/<promptId>:abort": 1
+    },
+    "recorded": {
+      "ops": {
+        "append": 2,
+        "frame.upsert": 2,
+        "marker.upsert": 2,
+        "prompt.upsert": 1,
+        "step.upsert": 1,
+        "turn.upsert": 2
+      },
+      "wsIn": {
+        "agent": 4,
+        "event.session.work_changed": 2,
+        "goal": 1,
+        "session.meta.updated": 1,
+        "task.list": 1,
+        "todo": 1,
+        "transcript.ops": 7,
+        "transcript.reset": 1,
+        "usage": 3
+      }
+    },
+    "replayed": {
+      "ops": {
+        "frame.upsert": 1,
+        "marker.upsert": 2,
+        "prompt.upsert": 1,
+        "step.upsert": 1,
+        "turn.upsert": 2
+      },
+      "wsIn": {
+        "agent": 4,
+        "event.session.work_changed": 2,
+        "goal": 1,
+        "session.meta.updated": 1,
+        "task.list": 1,
+        "todo": 1,
+        "transcript.ops": 7,
+        "transcript.reset": 1,
+        "usage": 3
+      }
+    }
+  }
+}

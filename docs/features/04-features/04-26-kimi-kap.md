@@ -302,6 +302,21 @@
 
 **行为口诀**：**「缺键不算空集，per-agent 才算账；detached 才是后台，回执先补挂」**。
 
+## 2026-11-17 收口（kimi-code 2.6.2 认证晋级 + 后台续跑/重叠回合机制）
+
+> 用户先要求派 Antigravity XAgent 只读审核「Kimi 后台任务结束后自起接续回合」的机制与门禁，审核返回 2 P0 / 4 P1 / 1 P2；随后要求「全部修复」。判据：**重叠回合共享单槽账本/状态**（续跑被旧 `active` 吞、正文与用量串账、子代理迟到用量记到新回合）与**缺少并发 idle 运行时规则**属**纯 bug**（登记 [BP-ENG-020](../../bug-patterns/index.md)）；**「残缺 background 夹具只在 eval 模式校验」「生命周期判据只看第一个续跑」**属**门禁设计遗漏**。
+
+- **① 回合法账按 `localTurn` 分槽（`kapEventStream.ts`）** —— `TurnUsageAccumulator` 由单实例改为 `Map<localTurn, TurnUsageAccumulator>`：新增 `resetTurnUsage(turnId)` / `finishTurnUsage(turnId)`，`addStepUsage(usage, opts, turnId)` 与 `snapshotInFlightUsage()` 均带回合身份（快照取最新活跃回合）。`turnUsage` getter 保留以兼容既有调用点，但始终返回「当前回合」的账。重叠时序下，续跑开账不再 `reset` 旧 prompt 的累计，旧 prompt 收尾也不再把续跑用量结算进自己名下。
+- **② 回合身份路由与多续跑分槽（`kapEventStream.ts` / `kapTurnBinding.ts` / `kapSubagentEvents.ts`）** —— 宿主面 `getBgTurn/setBgTurn` 改为 `getBgTurns/setBgTurn/clearBgTurn`，允许多个后台续跑与 compact 并存；`currentTurn(p)` 按「引擎回合号 → `knownEngineTurns` 绑定 → 显式 `localTurn` → 最新活跃回合」解析，不再依赖「当前 active」猜。`turn.started` 仅当 `localTurn` / `promptId` / `engineTurnId` 与本回合全等时才归入旧 `active`，`ActivePrompt.settled === true` 的槽不再认领新回合；`turn.ended` 只关闭与自身 `engineTurnId`/`localTurn` 匹配的槽。compact 仅在无打开的 active/bg 时才另起合成回合，旧 prompt 尚未退出时压缩卡内联原回合（避免把原回合并进压缩回合）。缺回合号时宁可留待对账，不再用 `-1/-2` 哨兵收尾。
+- **③ 子代理归属创建回合** —— `SubagentView.turnId` 在 `subagent.spawned` 时固定，进度帧 / todo / 模型更新 / 终态 / 迟到 `turn.step.completed` 用量一律使用该回合；`addStepUsage` 增加可选 `turnId` 入参，避免旧子代理的迟到帧污染后续续跑的账。
+- **④ 运行时不变量 `session.status.activity-after-idle`（`src/main/engine/turnInvariantLedger.ts`，共享）** —— 新增 `runtime` 级规则：`idle` 之后出现的正文/思考/新开进行态工具卡（或仍处于 `openTurns` 的回合活动）即报违例并按 code 去重；**豁免**既有工具卡的原地更新（`activeTools`）与无 `startedHighWater` 的冷启动首卡（`tool.upsert` 不报警）。并发回合被旧回合提前 `idle` 覆盖的漏报面由此被堵住。
+- **⑤ notification 起源续跑可结清（`kapTranscriptIngressTasks.ts`）** —— 引擎后台续跑常以 `notification`（`task.completed` 等）item 开头，`origin` 上没有 `kind`，旧判据只看 `originKind` 会把它当 user 回合永久挂在 `startedTurns`。新增 `notificationOriginKind` 与共享的 `hasNonUserLiveTurn`：`idle` 宽限启动与 `settleIdleTurns` 使用同一来源判定，收尾原因仍区分 compaction / background。
+- **⑥ 录制与回放的生命周期门禁（`scripts/engine-recorders/observer.mjs` / `selftest.mjs` / `test/snapshot/kimi.replay.test.ts`）** —— 新增 `backgroundContinuationProblems(events)`：初始回合唯一且正常收尾；存在后台待接续证据（`backgroundPending` 或 `pending>0`）与任务终态；任务明细与计数两条账都归零；每个回合恰好一次 `turn.started`/`turn.ended`；每个续跑落在自己的边界内、进入 `running`、有正文/思考/工具活动，且收尾前不得出现 `idle`；全部收尾后必须回落 `idle`。录制等待改为 `waitForBackgroundContinuation`（真实事件续期 + 总预算），超时直接抛 `E_RECORD_FAILED` 而不写残缺夹具；`replay` 与 `eval` 共用该门禁（旧实现只在 `eval` 分支检查，日常回放任残缺血缘）。
+- **⑦ 2.6.2 认证晋级** —— 14 场景 probe 证据经 `engine-doctor --promote --write` 晋级；结构差异仅「新增 `task.completed` notification（含 `source`/`output`）与任务 `ended_at/outcome`，`item.output` 扩为对象或字符串」，人工审阅后以 `--accept-structural-change` 写入台账 `anomalies`。`test/snapshots/kimi/**` 换为 2.6.2 三件套，`test/snapshots/_archive/kimi/2.5.2/` 归档 14 场景，台账 `kimi@2.6.2` live 条目覆盖全 14 场景（`evidenceSha256=6dfe0a82…`），`ENGINE_CERTIFIED_VERSIONS.kimi` 与覆盖总表同步。
+- **验证** —— 定向联合 `npx vitest run src/main/engine/kimi/ test/conformance/publicPipeline.kimi.test.ts test/conformance/engineCompatibilityBackground.test.ts test/snapshot/kimi.replay.test.ts scripts/engine-wire-recorder.test.ts src/main/engine/turnInvariantMonitor.test.ts test/engineCertification.snapshots.test.ts test/engineScenarioCoverage.test.ts` → **28 文件 / 571 例全绿**（新增重叠用量、多续跑/compact 分槽、notification 开头的 `onWsMessage` 全链、子代理迟到用量等回归，均已验证可失败性）；recorder `--selftest` **26/26**；`npm run typecheck` 四段 + 全链静态守卫通过；夹具隐私 / fixture / contract-binding / 场景覆盖 / `verify:artifacts` / `git diff --check` 通过。按契约 417 **未跑全量**。
+- **待用户实测** —— 重载应用后触发一次真实后台任务：续跑期间桌面输入框与会话列表应显示运行中、续跑正文归入新回合、token 用量不与首轮串账；续跑结束后两处应自动回落空闲。
+- **行为口诀** —— **「一笔账跟一个回合走，一个回合只收自己的尾；续跑缺一段就判录制失败」**。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。

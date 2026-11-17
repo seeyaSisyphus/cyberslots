@@ -13,7 +13,7 @@
  *  - `WeakMap<Page, PageDebugBucket>` + `close` 自动摘除监听，并在 `detachAll` 时清全量引用。
  */
 
-import type { ConsoleMessage, Page, Request, Response, WebSocket } from "playwright-core";
+import type { ConsoleMessage, Frame, Page, Request, Response, WebSocket } from "playwright-core";
 import { fmtBytes, fmtSeconds } from "@shared/format";
 import { maskSensitiveInlineText } from "@shared/sensitiveText";
 import { cutTail } from "@shared/text";
@@ -21,6 +21,7 @@ import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
 
 import type { NetBodyFailure } from "../webbrowser/netBodyFetch";
 import { withDeadline } from "../util/async";
+import type { DocumentScoped } from "../util/documentEvidence";
 import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
 import type {
   ConsoleBufferSnapshot,
@@ -107,16 +108,19 @@ interface PwWsStream {
 }
 
 interface PageDebugBucket {
-  consoleLog: WebConsoleEntry[];
+  documentSeq: number;
+  pendingDocumentSeq?: number;
+  pendingDocumentRequest?: Request;
+  consoleLog: Array<DocumentScoped<WebConsoleEntry>>;
   consoleSeq: number;
   consoleErrors: string[];
   consoleErrorEntries: ErrorEntryInput[];
-  netLog: WebNetworkEntry[];
+  netLog: Array<DocumentScoped<WebNetworkEntry>>;
   liveNet: Set<WebNetworkEntry>;
   netSeq: number;
   netErrors: string[];
   netErrorEntries: ErrorEntryInput[];
-  reqEntries: WeakMap<Request, WebNetworkEntry>;
+  reqEntries: WeakMap<Request, DocumentScoped<WebNetworkEntry>>;
   responses: Map<string, Response>;
   finishedNet: Set<string>;
   netTimings: Map<string, NetworkRequestTiming>;
@@ -126,6 +130,22 @@ interface PageDebugBucket {
   wsOffs: Array<() => void>;
   detached: boolean;
   off: () => void;
+}
+
+function eventDocumentSeq(bucket: PageDebugBucket): number {
+  return bucket.pendingDocumentSeq ?? bucket.documentSeq;
+}
+
+function reclassifyPendingDocument(bucket: PageDebugBucket): void {
+  const pending = bucket.pendingDocumentSeq;
+  if (pending === undefined) return;
+  const unknown = (entry: { navigationId?: number }): void => {
+    if (entry.navigationId === pending) entry.navigationId = 0;
+  };
+  for (const entry of bucket.consoleLog) unknown(entry);
+  for (const entry of bucket.consoleErrorEntries) unknown(entry);
+  for (const entry of bucket.netLog) unknown(entry);
+  for (const entry of bucket.netErrorEntries) unknown(entry);
 }
 
 function round1Ms(n: number): number {
@@ -317,6 +337,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     if (this.buckets.has(page)) return;
 
     const bucket: PageDebugBucket = {
+      documentSeq: 1,
       consoleLog: [],
       consoleSeq: 0,
       consoleErrors: [],
@@ -336,6 +357,13 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       wsOffs: [],
       detached: false,
       off: () => undefined,
+    };
+
+    const onFrameNavigated = (frame: Frame): void => {
+      if (bucket.detached || frame !== page.mainFrame() || !bucket.pendingDocumentRequest) return;
+      bucket.pendingDocumentRequest = undefined;
+      bucket.documentSeq = bucket.pendingDocumentSeq ?? bucket.documentSeq + 1;
+      bucket.pendingDocumentSeq = undefined;
     };
 
     const onConsole = (msg: ConsoleMessage): void => {
@@ -361,13 +389,14 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             text,
             ...(sourceLoc ? { source: sourceLoc } : {}),
             ts,
-          },
+            navigationId: eventDocumentSeq(bucket),
+          } as WebConsoleEntry & { navigationId?: number },
           CONSOLE_LOG_CAP,
         );
         if (level === "error") {
           const errText = cutText(text, ERROR_TEXT_MAX_CHARS);
           pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
-          pushBounded(bucket.consoleErrorEntries, { text: errText, ts }, CONSOLE_ERROR_ENTRY_CAP);
+          pushBounded(bucket.consoleErrorEntries, { text: errText, ts, navigationId: eventDocumentSeq(bucket) }, CONSOLE_ERROR_ENTRY_CAP);
         }
       } catch {
         /* 回调异常绝不阻断页面事件流 */
@@ -383,11 +412,11 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         const ts = Date.now();
         pushBounded(
           bucket.consoleLog,
-          { id: ++bucket.consoleSeq, level: "error", text, source: "pageerror", ts },
+          { id: ++bucket.consoleSeq, level: "error", text, source: "pageerror", ts, navigationId: eventDocumentSeq(bucket) } as WebConsoleEntry & { navigationId?: number },
           CONSOLE_LOG_CAP,
         );
         pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
-        pushBounded(bucket.consoleErrorEntries, { text: errText, ts }, CONSOLE_ERROR_ENTRY_CAP);
+        pushBounded(bucket.consoleErrorEntries, { text: errText, ts, navigationId: eventDocumentSeq(bucket) }, CONSOLE_ERROR_ENTRY_CAP);
       } catch {
         /* noop */
       }
@@ -396,9 +425,14 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     const onRequest = (req: Request): void => {
       if (bucket.detached) return;
       try {
+        if (req.resourceType() === "document" && req.frame() === page.mainFrame()) {
+          reclassifyPendingDocument(bucket);
+          bucket.pendingDocumentRequest = req;
+          bucket.pendingDocumentSeq = bucket.documentSeq + 1;
+        }
         const id = `pw-net-${++bucket.netSeq}`;
         const postData = safePostData(req);
-        const entry: WebNetworkEntry = {
+        const entry: DocumentScoped<WebNetworkEntry> = {
           id,
           method: req.method() || "GET",
           url: req.url(),
@@ -406,6 +440,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           reqHeaders: safeSyncHeaders(() => req.headers()),
           ...(postData !== undefined ? { postData } : {}),
           ts: Date.now(),
+          navigationId: eventDocumentSeq(bucket),
         };
         bucket.reqEntries.set(req, entry);
         this.pushNetEntry(bucket, entry);
@@ -434,7 +469,8 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             resHeaders,
             partial: true,
             ts: now,
-          };
+            navigationId: 0,
+          } as DocumentScoped<WebNetworkEntry>;
           bucket.reqEntries.set(req, entry);
           this.pushNetEntry(bucket, entry);
         } else {
@@ -449,7 +485,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           pushBounded(bucket.netErrors, text, NET_ERROR_SUMMARY_CAP);
           pushBounded(
             bucket.netErrorEntries,
-            { text, ts: now, method: entry.method, url: cleanUrl, status },
+            { text, ts: now, method: entry.method, url: cleanUrl, status, navigationId: entry.navigationId ?? 0 },
             NET_ERROR_ENTRY_CAP,
           );
         }
@@ -461,6 +497,11 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     const onRequestFailed = (req: Request): void => {
       if (bucket.detached) return;
       try {
+        if (bucket.pendingDocumentRequest === req) {
+          reclassifyPendingDocument(bucket);
+          bucket.pendingDocumentRequest = undefined;
+          bucket.pendingDocumentSeq = undefined;
+        }
         const reason = req.failure()?.errorText || "request failed";
         const now = Date.now();
         let entry = bucket.reqEntries.get(req);
@@ -474,7 +515,8 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             error: reason,
             reqHeaders: safeSyncHeaders(() => req.headers()),
             ts: now,
-          };
+            navigationId: 0,
+          } as DocumentScoped<WebNetworkEntry>;
           bucket.reqEntries.set(req, entry);
           this.pushNetEntry(bucket, entry);
         } else {
@@ -485,7 +527,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         pushBounded(bucket.netErrors, text, NET_ERROR_SUMMARY_CAP);
         pushBounded(
           bucket.netErrorEntries,
-          { text, ts: now, method: entry.method, url: cleanUrl, status: "FAILED" },
+          { text, ts: now, method: entry.method, url: cleanUrl, status: "FAILED", navigationId: entry.navigationId ?? 0 },
           NET_ERROR_ENTRY_CAP,
         );
       } catch {
@@ -560,6 +602,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     };
 
     if (typeof page.on === "function") {
+      page.on("framenavigated", onFrameNavigated);
       page.on("console", onConsole);
       page.on("pageerror", onPageError);
       page.on("request", onRequest);
@@ -571,6 +614,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
 
     bucket.off = () => {
       if (typeof page.off === "function") {
+        page.off("framenavigated", onFrameNavigated);
         page.off("console", onConsole);
         page.off("pageerror", onPageError);
         page.off("request", onRequest);
@@ -638,6 +682,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     return {
       url: page.url(),
       title,
+      navigationId: b.documentSeq,
       console: [...b.consoleLog],
       consoleErrors: [...b.consoleErrors],
       consoleErrorEntries: [...b.consoleErrorEntries],
@@ -658,6 +703,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
     return {
       url: page.url(),
       title,
+      navigationId: b.documentSeq,
       network: b.netLog.map((e) => ({ ...e })),
       netErrors: [...b.netErrors],
       netErrorEntries: [...b.netErrorEntries],

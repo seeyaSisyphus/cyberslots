@@ -18,6 +18,7 @@ import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { fileChipMarker, fileChipName, splitTextByMarkers } from '@shared/fileChips';
 import FileIcon from './workspace/fileIcons';
 import AttachmentChip from './AttachmentChip';
+import { RaceHorse } from './RaceHorse';
 import type { RemoteSelectionRef } from '../rpc/protocol';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
@@ -699,6 +700,8 @@ function SelRefChip({ selRef, onOpen }: { selRef: RemoteSelectionRef; onOpen?: (
       <Terminal size={11} className="shrink-0" />
     ) : selRef.kind === 'annotation' ? (
       <span className="shrink-0 text-[10px] leading-none">🔖</span>
+    ) : selRef.kind === 'race_artifact' ? (
+      <RaceHorse size={12} className="shrink-0 text-accent" />
     ) : (
       <FileIcon name={selRef.name} size={12} className="shrink-0" />
     );

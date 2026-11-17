@@ -41,7 +41,8 @@ export default function RaceArtifactSheet({
   /** 产物正文里的本地文件链接出口（宿主会话文件预览）；未传则链接不外跳、不动作。 */
   onOpenFile?: OpenLocalFile;
   race?: RemoteRaceGroup | null;
-  onQuote?: (text: string, title: string) => void;
+  /** 「引用到对话」回调（可选；传入时底部显示引用条，携带正文、标题与产物类别）。 */
+  onQuote?: (text: string, title: string, kind?: RemoteRaceArtifactKind) => void;
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
@@ -231,7 +232,7 @@ export default function RaceArtifactSheet({
           <button
             type="button"
             onClick={() => {
-              onQuote(text, lastTitleRef.current);
+              onQuote(text, lastTitleRef.current, effectiveKind ?? undefined);
               onClose();
             }}
             className="flex items-center gap-1.5 rounded-xl bg-accent px-3 py-1.5 text-[12px] font-semibold text-white transition active:scale-95 shadow-sm"

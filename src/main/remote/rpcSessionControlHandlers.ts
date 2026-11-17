@@ -9,8 +9,9 @@ import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
 import { RemoteError } from './deviceRegistry';
 import { sessionAttachmentLimits } from './attachmentStore';
+import { serializeSelections } from '@shared/selectionChips';
 import { toSafeMeta, toSessionSummary } from './settingsProjection';
-import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments } from './rpcShared';
+import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments, ingestSelections } from './rpcShared';
 
 export interface RpcSessionControlHost {
   readonly deps: RpcDeps;
@@ -51,7 +52,8 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
   const meta = requireRemoteSession(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-  if (!text.trim() && !hasAttachments) throw new RemoteError(-32602, 'invalid_params: text');
+  const selections = ingestSelections(host.deps, params.selections);
+  if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
   if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
   const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
   // 投递在途（dispatching）同样是忙碌态：桌面 Composer 在 dispatching 期间也会把
@@ -70,7 +72,14 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
   // 落盘/回合结束派发）。渲染帧不可用/回执超时/应用失败 → 抛错让手机端走本机
   // 兜底队列（带 fallbackForClientId 防双发），绝不返回「假成功」。
   try {
-    await sessions.enqueueRemote(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, clientId, goal);
+    await sessions.enqueueRemote(
+      meta.id,
+      text,
+      attachmentPaths.length ? attachmentPaths : undefined,
+      clientId,
+      goal,
+      ...(selections.length ? [{ selections }] : []),
+    );
   } catch (err) {
     log.warn(SCOPE, 'session enqueue renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
     throw new RemoteError(-32000, 'desktop_queue_unavailable');
@@ -90,9 +99,10 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
   const meta = requireRemoteSession(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
+  const selections = params.synced === true ? [] : ingestSelections(host.deps, params.selections);
   // synced 项本身已在桌面队列中携带附件，手机端 guide 时不需重传附件；
   // 因此图片-only 的排队项也允许以空文本引导。
-  if (!text.trim() && !hasAttachments && params.synced !== true) throw new RemoteError(-32602, 'invalid_params: text');
+  if (!text.trim() && !hasAttachments && !selections.length && params.synced !== true) throw new RemoteError(-32602, 'invalid_params: text');
   if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
   const id = params.id === undefined ? undefined : str(params.id, 'id', 64);
   if (params.synced === true) {
@@ -115,7 +125,10 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
   ];
-  const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, id);
+  const engineText = (selections.length ? serializeSelections(selections) : '') + text;
+  const steered = selections.length
+    ? await sessions.steer(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, id, text, selections)
+    : await sessions.steer(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, id);
   if (steered) host.deps.xagent?.onParentUserTurn(meta.id);
   log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered });
   return { ok: true, steered };

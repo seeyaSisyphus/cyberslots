@@ -708,6 +708,38 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
     expect(h.discovered).toEqual(['child-99']);
   });
 
+  it('AskUserQuestion 在 pending 期间 stage=executing 不得提前 resolveInteraction，ended 才收卡', () => {
+    const h = makeHarness();
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_1', 1)));
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.started',
+        't_1',
+        toolItem('tc-ask', {
+          name: 'AskUserQuestion',
+          interaction_id: 'question_123',
+          stage: 'executing',
+          fields: { task: { kind: 'question', description: '选一项', questionCount: 1 } },
+        }),
+      ),
+    );
+    expect(h.resolved).toEqual([]);
+
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.ended',
+        't_1',
+        toolItem('tc-ask', {
+          name: 'AskUserQuestion',
+          status: 'ended',
+          outcome: 'completed',
+          interaction_id: 'question_123',
+        }),
+      ),
+    );
+    expect(h.resolved).toEqual(['question_123']);
+  });
+
   it('agent feed 差分发射 agent.status.updated，并在非 user 活跃回合转 idle 2s 后自动收尾', () => {
     const h = makeHarness();
     h.ingress.onAgentFeedFrame(
@@ -759,6 +791,32 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
     h.setNow(12_100);
     h.ingress.onTick(12_100);
     expect(h.events.some((e) => e.type === 'turn.ended' && e.payload.turnId === 2)).toBe(true);
+  });
+
+  it('notification 开头的后台续跑也按非 user 回合在 idle 宽限后收尾', () => {
+    const h = makeHarness();
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_notify', 2, { turn_number: 2 })));
+    h.ingress.onConversationFrame(itemFrame('item.ended', 't_notify', {
+      type: 'notification',
+      item_id: 'task:bg-1:completed',
+      notification_id: 'task:bg-1:completed',
+      status: 'ended',
+      outcome: 'completed',
+      created_at: NOW,
+      title: 'done',
+      body: 'background task done',
+      severity: 'info',
+      notification_type: 'task.completed',
+      source: { kind: 'background_task', id: 'bg-1' },
+      task_id: 'bg-1',
+    }));
+    h.ingress.onConversationFrame(itemFrame('item.started', 't_notify', assistantItem('a-notify', 'continued')));
+    h.ingress.onAgentFeedFrame(agentFeed({ status: 'idle' }));
+    h.setNow(12_100);
+    h.ingress.onTick(12_100);
+    const started = h.events.find((e) => e.type === 'turn.started');
+    expect(started).toBeDefined();
+    expect(h.events.some((e) => e.type === 'turn.ended' && e.payload.localTurn === started?.payload.localTurn)).toBe(true);
   });
 
   it('task 帧合成子代理生命周期并按 agentId 路由缓冲过程流；history ready 后回放缓冲', () => {

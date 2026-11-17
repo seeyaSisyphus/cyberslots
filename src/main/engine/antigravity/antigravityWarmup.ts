@@ -121,12 +121,14 @@ export class AntigravityWarmupService {
   private queueBySlot = new Map<AntigravityAccountSlotId, Promise<void>>();
   private pendingAutoSlots = new Set<AntigravityAccountSlotId>();
   private queryingSlots = new Set<AntigravityAccountSlotId>();
-  private activeAborts = new Set<AbortController>();
+  /** 在途预热的 AbortController → 所属槽位（槽位被移除/退出登录时要按槽中止）。 */
+  private activeAborts = new Map<AbortController, AntigravityAccountSlotId>();
   private lastSettingsSig: string | undefined;
   private listeners = new Set<(status: AntigravityWarmupStatus) => void>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private nextCheckAt: number | undefined;
   private unsubQuota: (() => void) | undefined;
+  private unsubSlotInvalidated: (() => void) | undefined;
   private started = false;
   private disposed = false;
 
@@ -225,7 +227,11 @@ export class AntigravityWarmupService {
       if (isAntigravityAccountSlot(parsed)) slotSet.add(parsed);
     }
     for (const slot of this.runningSlots) slotSet.add(slot);
+    // 只报告账号池仍管理的槽位：已删除的槽位即便台账里还有残迹，也不能出现在
+    // 预热历史里（否则双端弹窗会回落成「账号 N」这种指向不存在账号的行）。
+    const managed = this.managedSlots();
     for (const slot of [...slotSet].sort((a, b) => a - b)) {
+      if (!managed.has(slot)) continue;
       const entry = this.ledger.accounts[slot];
       const running = this.runningSlots.has(slot);
       if (!entry && !running) continue;
@@ -257,6 +263,10 @@ export class AntigravityWarmupService {
     if (this.disposed || this.started) return;
     this.started = true;
     const pool = this.deps.getPool();
+    this.pruneOrphanAccounts();
+    this.unsubSlotInvalidated = pool.onSlotInvalidated((slot, reason) => {
+      this.handleSlotInvalidated(slot, reason);
+    });
     this.unsubQuota = pool.onQuotaUpdated((slot, view) => {
       if (this.disposed || this.queryingSlots.has(slot)) return;
       const settings = sanitizeAntigravityWarmup(this.deps.getSettings());
@@ -325,6 +335,50 @@ export class AntigravityWarmupService {
     } finally {
       this.reschedule();
     }
+  }
+
+  private managedSlots(): Set<AntigravityAccountSlotId> {
+    return new Set(this.deps.getPool().getSlots());
+  }
+
+  /**
+   * 槽位被移除 / 退出登录：立刻清掉该槽的预热台账与在途执行。
+   *
+   * 台账按槽位号而非账号身份记账，槽位号会被回收复用（`addSlot` 取编号空间隙），
+   * 留着旧账号的 `lastWarmedResetsAt` 会让新入住的账号继承上一任的同周期去重状态
+   * （既显示不存在的历史，又可能被误判「本周期已预热」而跳过）。退出登录同样换了
+   * 账号身份（额度缓存与模型可用性都会清空），一并以清理为准。
+   */
+  private handleSlotInvalidated(slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out'): void {
+    if (this.disposed) return;
+    this.pendingAutoSlots.delete(slot);
+    for (const [ctrl, owner] of this.activeAborts) {
+      if (owner === slot) ctrl.abort();
+    }
+    const hadLedger = slot in this.ledger.accounts;
+    if (hadLedger) {
+      delete this.ledger.accounts[slot];
+      this.persistLedger();
+    }
+    log.info('engine.antigravity', 'warmup ledger cleared for invalidated account slot', {
+      slot,
+      reason,
+      hadLedger,
+    });
+    this.notifyStatus();
+  }
+
+  /** 清理已不在账号池里的槽位台账（旧版本删除账号后留下的残迹，启动时自愈一次）。 */
+  private pruneOrphanAccounts(): void {
+    const managed = this.managedSlots();
+    let changed = false;
+    for (const key of Object.keys(this.ledger.accounts)) {
+      const slot = Number(key);
+      if (!isAntigravityAccountSlot(slot) || managed.has(slot)) continue;
+      delete this.ledger.accounts[slot];
+      changed = true;
+    }
+    if (changed) this.persistLedger();
   }
 
   private targetSlots(settings: AntigravityWarmupSettings, snap: AntigravityAccountPoolSnapshot): AntigravityAccountSlotId[] {
@@ -416,6 +470,8 @@ export class AntigravityWarmupService {
       }
     }
     if (this.disposed || view.status !== 'ready' || !view.quota) return;
+    // 额度查询是异步的：期间槽位可能已被移除/退出登录，回来时不能再用旧账号继续预热
+    if (!this.managedSlots().has(slot)) return;
     await this.processSlot(slot, view, settings, manual);
   }
 
@@ -438,6 +494,8 @@ export class AntigravityWarmupService {
     manual: boolean,
   ): Promise<void> {
     if (this.disposed || !view.quota) return;
+    // 槽位已失效时绝不能 ensureAccountLedger：那会把刚清掉的台账重新写回（残迹复活）。
+    if (!this.managedSlots().has(slot)) return;
     const pool = this.deps.getPool();
     const accountEnv = pool.account(slot);
     if (!accountEnv.credentialIsolated) return;
@@ -534,7 +592,7 @@ export class AntigravityWarmupService {
       }
 
       for (const ch of toRun) {
-        if (this.disposed) break;
+        if (this.disposed || !this.managedSlots().has(slot)) break;
         const selection = resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch);
         const chCfg = settings.channels[ch];
         const compatibleModel =
@@ -546,7 +604,7 @@ export class AntigravityWarmupService {
         this.ledger.lastRunAt = execAt;
 
         const abortCtrl = new AbortController();
-        this.activeAborts.add(abortCtrl);
+        this.activeAborts.set(abortCtrl, slot);
         let outcome: AntigravityWarmupExecuteResult;
         try {
           outcome = await execute({
@@ -687,7 +745,9 @@ export class AntigravityWarmupService {
     this.clearTimer();
     this.unsubQuota?.();
     this.unsubQuota = undefined;
-    for (const ctrl of this.activeAborts) ctrl.abort();
+    this.unsubSlotInvalidated?.();
+    this.unsubSlotInvalidated = undefined;
+    for (const ctrl of this.activeAborts.keys()) ctrl.abort();
     this.activeAborts.clear();
     this.pendingAutoSlots.clear();
     this.queryingSlots.clear();

@@ -22,6 +22,7 @@ import {
   renderHtmlReplay,
   runScreencastStart,
   runScreencastStop,
+  summarizeScreencastArgs,
   type AgentRecordingFrame,
   type ScreencastToolHost,
 } from "./screencastTool";
@@ -146,6 +147,10 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     expect(meta.ok).toBe(true);
     expect(meta.format).toBe("html");
     expect(meta.frameCount).toBe(1);
+    expect(meta.firstFramePath).toBe(join(dir, "clip.first.jpg"));
+    expect(meta.lastFramePath).toBe(join(dir, "clip.last.jpg"));
+    expect(meta.sampleFramePath).toBe(meta.lastFramePath);
+    expect(readFileSync(meta.sampleFramePath)).toEqual(ONE_BY_ONE_JPEG);
     expect(existsSync(htmlPath)).toBe(true);
     expect(readFileSync(htmlPath, "utf8")).toContain("<!doctype html>");
     expect(ref.recording).toBeUndefined();
@@ -359,5 +364,30 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("带点父目录的无扩展名输出仍把首末帧放在目标目录，且不覆盖已有样本", async () => {
+    const cdp = new FakeCdp();
+    const page = makePage(cdp);
+    const ref = makeRef();
+    const host = makeHost();
+    const dir = mkdtempSync(join(tmpdir(), "cs-rec-dots-"));
+    tempDirs.push(dir);
+    const nested = join(dir, "visual.tests");
+    mkdirSync(nested, { recursive: true });
+    const output = join(nested, "run1");
+    writeFileSync(join(nested, "run1.first.jpg"), "original");
+
+    await runScreencastStart(host, "s1", ref, page, { format: "html" }, output);
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+    const stopped = await runScreencastStop("s1", ref, { format: "html" }, output);
+    expect(stopped.isError).toBeUndefined();
+    const meta = JSON.parse((stopped.content[0] as { text: string }).text);
+    expect(meta.firstFramePath).toBe(join(nested, "run1.first-1.jpg"));
+    expect(meta.lastFramePath).toBe(join(nested, "run1.last.jpg"));
+    expect(meta.sampleFramePath).toBe(meta.lastFramePath);
+    expect(readFileSync(join(nested, "run1.first.jpg"), "utf8")).toBe("original");
+    expect(existsSync(output)).toBe(true);
+    expect(summarizeScreencastArgs("screencast_stop", { filePath: output, format: "html" })).toContain("+首末帧");
   });
 });

@@ -27,12 +27,32 @@ import { buildToolContent } from '../toolCard';
 import { KAP_WS_ENVELOPE_CATALOG } from './dialect';
 import { asRecord, mapGoalInfo, mapKapNotice, stringifyOutputFull } from './kapCommon';
 import { mapTodoEntries } from './kapToolView';
+import type { ConversationToolCallItem } from './kapTranscriptTypes';
 import { TOWER_WORKER_PROFILE } from './towerBackground';
 
 type Json = Record<string, unknown>;
 
 function strOf(v: unknown): string | undefined {
   return typeof v === 'string' && v.length > 0 ? v : undefined;
+}
+
+/**
+ * 判断 tool_call 上附带的 `interaction_id` 是否已可视为解决：
+ *   · `status === 'ended'` 时无论审批还是提问均已结束；
+ *   · 仅审批在 pending 期间置 `stage = 'awaiting_approval'`，获批后转为 `'executing'`；
+ *   · KAP `AskUserQuestion` 在等待提问应答期间 `stage` 本身就是 `'executing'`（见上游 `refreshToolCall`），
+ *     不能凭 `'executing'` 提前 tombstone 提问交互。
+ */
+export function isKapToolInteractionResolved(item: ConversationToolCallItem): boolean {
+  if (!item.interaction_id) return false;
+  if (item.status === 'ended') return true;
+  if (item.stage !== 'executing') return false;
+  const taskKind = strOf(asRecord(asRecord(item.fields)?.task)?.kind);
+  return (
+    !item.interaction_id.startsWith('question_') &&
+    item.name !== 'AskUserQuestion' &&
+    taskKind !== 'question'
+  );
 }
 
 function nonEmptyId(v: unknown): string | undefined {

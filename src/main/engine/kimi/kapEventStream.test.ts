@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
-import { KapEventStream, type ActivePrompt, type KapEventStreamHost } from './kapEventStream';
+import { KapEventStream, type ActivePrompt, type KapBackgroundTurn, type KapEventStreamHost } from './kapEventStream';
 import { KapSubagentEvents, type KapSubagentEventsHost } from './kapSubagentEvents';
 
 function createEventStreamHarness() {
@@ -11,7 +11,7 @@ function createEventStreamHarness() {
   let curTower = false;
   let turnId = 0;
   let active: ActivePrompt | undefined;
-  let bgTurn: { engineTurnId: number; localTurn: number } | undefined;
+  let bgTurns: KapBackgroundTurn[] = [];
   let compactTurn: number | undefined;
   let lastMainEngineTurnId: number | undefined;
   let lastGoalStatus: string | undefined;
@@ -41,7 +41,7 @@ function createEventStreamHarness() {
     markSubagentHistoryReady: () => undefined,
     applyTaskFrame: () => undefined,
     applyTaskList: () => undefined,
-    addStepUsage: (u, opts) => stream.addStepUsage(u, opts),
+    addStepUsage: (u, opts, turnId) => stream.addStepUsage(u, opts, turnId),
   };
   const subagentEvents = new KapSubagentEvents(subHost);
 
@@ -73,9 +73,12 @@ function createEventStreamHarness() {
       if (n > turnId) turnId = n;
     },
     getActive: () => active,
-    getBgTurn: () => bgTurn,
-    setBgTurn: (t) => {
-      bgTurn = t;
+    getBgTurns: () => bgTurns,
+    setBgTurn: (turn) => {
+      bgTurns = [...bgTurns.filter((item) => item.localTurn !== turn.localTurn), turn];
+    },
+    clearBgTurn: (localTurn) => {
+      bgTurns = bgTurns.filter((turn) => turn.localTurn !== localTurn);
     },
     getCompactTurn: () => compactTurn,
     setCompactTurn: (t) => {

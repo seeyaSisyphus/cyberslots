@@ -1142,7 +1142,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   const hasBottomContent = !!progressLine || !!activity || (open && hasDetail);
   const showSweep = active && hasBottomContent;
   return (
-    <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
+    <div className={`subagent-card-shell overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
         onClick={() => hasDetail && setOpen(!open)}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
@@ -1174,16 +1174,18 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         {!legacyBatch && modelBadge &&
           (modelDrift ? (
             <Tip content={t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })}>
-              <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">
+              <span className="subagent-model-badge shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">
                 {sub?.configured} → {modelBadge}
               </span>
             </Tip>
           ) : modelInferred ? (
             <Tip content={t(inferredSource === 'configured' ? 'subagentModelConfiguredTip' : 'subagentModelInheritedTip')}>
-              <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-faint">≈ {modelBadge}</span>
+              <span className="subagent-model-badge shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-faint">≈ {modelBadge}</span>
             </Tip>
           ) : (
-            <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{modelBadge}</span>
+            <Tip content={modelBadge} onlyOverflow>
+              <span className="subagent-model-badge shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{modelBadge}</span>
+            </Tip>
           ))}
         {/* 执行态微标：运行中金色「后台」；无终态通道的卡灰色「已派发 · 不再跟踪」。
             词面刻意不写「运行中」—— 本标只在运行期出现，运行态已由卡头星轨公转 +

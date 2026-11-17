@@ -20,6 +20,21 @@ describe('kapTurnBinding：active 只认本回合的 wire turn', () => {
     expect(d.activePatch).toEqual({ engineTurnId: 4, enginePromptId: 'engine-p' });
   });
 
+  it('active 已结算但 finally 未清槽时，未绑定的新续跑不得复用旧 localTurn', () => {
+    const d = decideTranscriptTurnBinding({
+      active: { localTurn: 7, promptId: 'client-old', turnFloor: 3, settled: true },
+      isMainAgent: true,
+      bindings: new Map(),
+      nextTurnId: 7,
+      agentId: 'main',
+      wireTurnId: 't4',
+      engineTurnOrdinal: ordinal,
+    });
+    expect(d.localTurn).toBe(8);
+    expect(d.activePatch).toBeUndefined();
+    expect(d.binding?.key).toBe('main:t4');
+  });
+
   it('迟到的上一回合（ordinal <= 地板）不得复用 active，另分配并登记', () => {
     const d = decideTranscriptTurnBinding({
       active: { localTurn: 7, promptId: 'client-p', turnFloor: 5 },

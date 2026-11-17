@@ -110,7 +110,7 @@ export function useQueueTransitions({
         setPending((p) =>
           p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === q.text))
             ? p
-            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount, documentCount: q.documentCount, fileAttachments: q.fileAttachments }],
+            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount, documentCount: q.documentCount, fileAttachments: q.fileAttachments, ...(q.selections?.length ? { selections: q.selections } : {}) }],
         );
       }
       const removedIds = removed.map((q) => q.id);
@@ -170,7 +170,7 @@ export function useQueueTransitions({
       setPending((p) =>
         p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === item.text))
           ? p
-          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, documentCount: item.documentCount, fileAttachments: item.fileAttachments, sentAsGoal: item.goal || undefined }],
+          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, documentCount: item.documentCount, fileAttachments: item.fileAttachments, ...(item.selections?.length ? { selections: item.selections } : {}), sentAsGoal: item.goal || undefined }],
       );
     }
     dismissConsumedQueued(sessionId, dismissIds);

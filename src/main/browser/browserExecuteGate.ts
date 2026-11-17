@@ -38,6 +38,7 @@ import {
   type InspectContextSnapshot,
 } from "./probePage";
 import { originKeyOfUrl } from "./snapshotWire";
+import { appendEnvironmentToErrorResult } from "./pageEnvironment";
 import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { textResult, type PageToolResult } from "./toolResult";
 import { inferRecordingFormat } from "./screencastTool";
@@ -118,6 +119,7 @@ export interface BrowserExecuteHost {
 
 const SAVE_PATH_TOOLS: ReadonlySet<string> = new Set([
   "take_screenshot",
+  "visual_compare",
   "screencast_start",
   "screencast_stop",
   "performance_stop_trace",
@@ -507,7 +509,11 @@ export async function executeBrowserToolImpl(
     });
     error = receipt.error;
     if (receipt.ok) ok = true;
-    return textResult(receipt.text, receipt.isError);
+    const failedScope = err && typeof err === "object" ? h.failedScopes.get(err as object) : undefined;
+    return appendEnvironmentToErrorResult(
+      textResult(receipt.text, receipt.isError),
+      failedScope?.activePage ?? h.pages.get(sessionId)?.page,
+    );
   } finally {
     h.sessionGate.finishPhase(execution);
     h.sessionGate.untrackAbort(sessionId, abortCtl);

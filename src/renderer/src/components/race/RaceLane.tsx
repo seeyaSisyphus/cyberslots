@@ -20,6 +20,7 @@ import EliminateButton from './EliminateButton';
 import { IconButton } from '../IconButton';
 import MessageList from '../MessageList';
 import { PastedImageTray } from '../PastedImageTray';
+import { UserBubbleCompactContext } from '../stream/leaves/userBubbleCompactContext';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
 import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
@@ -260,23 +261,17 @@ export default function RaceLane({
   return (
     <div className={`flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''}`}>
       {!hideHeader && (
-        <div className="flex shrink-0 items-center gap-2 px-1 py-2">
-          <span
-            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
-          >
-            {badge ?? title.slice(-1)}
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold text-ink">{title}</div>
-            {/* 引擎/模型/effort 副标题在三人泳道窄道下截断深（右侧状态簇挤压），
-                悬浮给全文兜底 */}
-            <Tip content={subtitle}>
-              <div className="truncate font-mono text-[10.5px] text-ink-faint">{subtitle}</div>
-            </Tip>
-          </div>
-          {/* 右侧状态区 shrink-0 + nowrap：长型号名时由左侧副标题截断让步，
-              状态/中止/剔除按钮永不被挤压换行（CJK 可按字断行，不设防会被压成竖排） */}
-          <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
+        <div className="flex shrink-0 flex-col gap-0.5 px-1 py-2">
+          <div className="flex items-center gap-2">
+            <span
+              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
+            >
+              {badge ?? title.slice(-1)}
+            </span>
+            <div className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{title}</div>
+            {/* 右侧状态区 shrink-0 + nowrap：长型号名下移至第二行占满整道宽度，
+                首行只留简短角色名与状态/控制按钮，永不互相挤压换行 */}
+            <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
             {done ? (
               t('raceLaneFinished')
             ) : showBusy ? (
@@ -351,6 +346,12 @@ export default function RaceLane({
               </Tip>
             )}
           </div>
+          </div>
+          {subtitle && (
+            <Tip content={subtitle} side="bottom" align="start" onlyOverflow>
+              <div className="w-fit max-w-full truncate pl-8 font-mono text-[10.5px] text-ink-faint">{subtitle}</div>
+            </Tip>
+          )}
         </div>
       )}
       {pending && sessionId && (
@@ -475,7 +476,9 @@ export default function RaceLane({
         ) : (
           <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
             {handover && <HandoverHint handover={handover} />}
-            <MessageList sessionId={sessionId} messages={visible} />
+            <UserBubbleCompactContext.Provider value={true}>
+              <MessageList sessionId={sessionId} messages={visible} />
+            </UserBubbleCompactContext.Provider>
           </div>
         )}
       </div>

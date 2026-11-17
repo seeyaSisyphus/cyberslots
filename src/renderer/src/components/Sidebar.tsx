@@ -195,7 +195,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             8(px-2) + 1(border) + 7(pl) = 16；加号左右等距 = 1+7 = 8 = gap-2。
             pt-[5px] 使按钮中线落 y=64（40 标题条 + 5 + 38/2），与 h-12 头部（总控台/会话）中线对齐。
             契约 314：本行纵向高度与节奏严禁调整（全屏水平贯通线）。 */}
-        <div className="flex items-center gap-[5px] pl-2 pr-[5px] pb-1 pt-[5px]">
+        <div className="flex items-center gap-[5px] pl-2 pr-[7px] pb-1 pt-[5px]">
           <Tip content={`${t('newSession')} (Ctrl+N)`}>
             <button
               onClick={() => {
@@ -226,7 +226,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         </div>
         {/* SESSIONS 标题行 + 搜索/筛选 — pr-2 与上方新会话行同右边距，
             gap-1 使搜索按钮右缘与新会话按钮右缘纵向对齐（8+22+4=34px = 总控台偏移量）。 */}
-        <div className="flex items-center justify-between pl-4 pr-2 pb-1 pt-2.5">
+        <div className="flex items-center justify-between pl-4 pr-[9px] pb-1 pt-2.5">
           <span className="flex min-w-0 items-center gap-1.5">
             <span className="text-[11.5px] font-semibold uppercase tracking-wider text-ink-soft">{t('sessionsTitle')}</span>
             {tempFilterActive && (
@@ -339,7 +339,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           </button>
           <button
             onClick={() => useChatStore.setState({ archivedOpen: true })}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            className="flex w-full items-center gap-2.5 rounded-lg py-2 pl-2 pr-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
             <Archive size={15} />
             <span className="min-w-0 flex-1 truncate text-left">{t('archivedEntry')}</span>
@@ -347,7 +347,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
               <span className="shrink-0 rounded-md bg-bg-active px-1.5 text-[10.5px] tabular-nums text-ink-faint">{archivedCount}</span>
             )}
           </button>
-          <div className="mt-1 flex items-center justify-between px-2 pt-1">
+          <div className="mt-1 flex items-center justify-between pl-2 pr-0 pt-1">
             <span className="flex items-center gap-2 text-[11px] text-ink-faint">
               {/* ≥20px 完整形态 + accent 金色 —— 否则退化成认不出的灰色小方框。
                   -ml 光学校正：24px 下墨迹偏右 4.8px，左移 4px 与上方 lucide 图标墨迹同线 */}

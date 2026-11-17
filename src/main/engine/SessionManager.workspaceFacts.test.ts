@@ -814,7 +814,7 @@ describe('S9-S11：注册表命令保留 seed；undo→0 / undo→N 重发仍带
 // ------------------------------------------------------------------ S12-S17 降级 / 懒唤醒 / 热重启 / fork
 
 describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同引擎与跨引擎 fork 都重算事实', () => {
-  it('S12 resume 预检静默降级 + 下一发：历史种子 + 事实同发（引擎白纸不再失忆）', async () => {
+  it('S12 resume 预检静默降级：ensureRuntime 后重算 plan，历史种子 + 事实首条即同发', async () => {
     const sm = makeSM();
     const a = mkDir('s12-a');
     const b = mkDir('s12-b');
@@ -838,16 +838,20 @@ describe('S12-S17：预检降级 / 反应式降级 / 懒唤醒 / 热重启 / 同
     await expect(sm.prompt('s12', '触发降级')).resolves.toEqual({ delivered: true });
 
     expect(live.meta.engineSessionId, 'resume 目标缺失 → 换新会话').toBe('new-engine-session');
-    // 补种发生在 `ensureRuntime` 期间（本条的 plan 已算完）→ 种子留给**下一发**消费。
-    expect(live.meta.contextSeed, '预检降级补种的历史必须在场').toContain('降级前的提问');
+    // 补种发生在 `ensureRuntime` 期间 → 本条重算 plan 后首条即携带种子 + 事实并消费掉。
+    const sentFirst = calls.prompt[0]!;
+    expect(sentFirst.startsWith(FACTS_HEADER)).toBe(true);
+    expect(sentFirst, '降级补种的历史随首条即重播').toContain('降级前的提问');
+    expect(sentFirst).toContain('触发降级');
+    expect(countOf(sentFirst, b)).toBe(1);
+    expect(live.meta.contextSeed).toBeUndefined();
 
     await expect(sm.prompt('s12', '继续')).resolves.toEqual({ delivered: true });
 
-    const sent = calls.prompt[1]!;
-    expect(sent.startsWith(FACTS_HEADER)).toBe(true);
-    expect(sent, '降级补种的历史随下一发重播').toContain('降级前的提问');
-    expect(countOf(sent, b)).toBe(1);
-    expect(live.meta.contextSeed).toBeUndefined();
+    const sentSecond = calls.prompt[1]!;
+    expect(sentSecond.startsWith(FACTS_HEADER)).toBe(true);
+    expect(sentSecond).not.toContain('降级前的提问');
+    expect(countOf(sentSecond, b)).toBe(1);
   });
 
   it('S13 反应式 resumeDowngraded + 下一发：seedInflight 等待后事实仍在前置', async () => {

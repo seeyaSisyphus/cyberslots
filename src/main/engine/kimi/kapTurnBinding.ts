@@ -14,6 +14,7 @@ export interface KapTurnBindingActive {
   enginePromptId?: string;
   /** 占槽瞬间已知的引擎回合地板：迟到旧回合的 ordinal 不得复用 active。 */
   turnFloor?: number;
+  settled?: boolean;
 }
 
 export interface KapTurnBindingInput {
@@ -45,6 +46,7 @@ export function decideTranscriptTurnBinding(input: KapTurnBindingInput): KapTurn
     const turnMatches = active.engineTurnId !== undefined && active.engineTurnId === ordinal;
     // 首回合：active 尚未绑定引擎 id，且 ordinal 高于占槽地板（防上一回合迟到帧）。
     const unboundCurrent =
+      active.settled !== true &&
       active.engineTurnId === undefined &&
       (active.turnFloor === undefined || ordinal > active.turnFloor);
     if (promptMatches || turnMatches || unboundCurrent) {

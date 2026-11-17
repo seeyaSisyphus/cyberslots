@@ -119,6 +119,9 @@ import {
 } from '../services/remoteRpc';
 import { PERSIST_KEY, partializePersistedState, type PersistedState } from './remotePersist';
 import type { DraftFileChip } from '@shared/fileChips';
+import { isSameRaceArtifactSelection } from '@shared/selectionChips';
+import type { RaceArtifactSelection } from '@shared/types';
+import type { RemoteSelectionRef } from '../rpc/protocol';
 import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
 import { normalizeDispatchAborted, type DispatchAbortedNotice } from './dispatchAborted';
@@ -189,6 +192,10 @@ export interface QueuedMessage {
   /** 文件引用魔法贴路径（非图片附件）：session.send/enqueue/steer 透传桌面登记，
    *  编辑回填时按标记从正文摘除并重建输入框胶囊。体积小可随队列持久化。 */
   fileAttachments?: string[];
+  /** 选区/赛马产物魔法贴投影（气泡/队列行预览与编辑重建用）。 */
+  selections?: RemoteSelectionRef[];
+  /** 仅内存：手机本机创建的赛马产物完整选区快照（重发/引导/编辑用，持久化时剥离）。 */
+  localSelections?: RaceArtifactSelection[];
   /** 已委托桌面队列：回合结束由桌面派发；手机端 steer/编辑/删除/排序均实时转发桌面，并以快照对账为准。 */
   synced?: boolean;
   /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
@@ -320,6 +327,8 @@ interface RemoteStore extends PersistedState {
   draftDocs: Record<string, DraftDocument[]>;
   /** 输入框文件引用魔法贴草稿（按会话记忆；纯路径与文件名，随 drafts 持久化）。 */
   draftFiles: Record<string, DraftFileRef[]>;
+  /** 输入框赛马产物魔法贴草稿（按会话内存记忆，引用完整快照但不进 localStorage）。 */
+  draftSelections: Record<string, RaceArtifactSelection[]>;
   /** 子代理配置「生效进度」（engine → 状态；无待生效的引擎不建条目）。
    *  真源是主进程：subagent.applyStatus 事件增量 + subagent.getApplyStatus 快照
    *  整表替换。手机端绝不用会话数 / appliesOnSuspend / 发送队列来推测。 */
@@ -474,6 +483,12 @@ interface RemoteStore extends PersistedState {
     sessionId: string,
     files: DraftFileRef[] | ((prev: DraftFileRef[]) => DraftFileRef[]),
   ) => void;
+  addDraftSelection: (sessionId: string, sel: RaceArtifactSelection) => void;
+  setDraftSelections: (
+    sessionId: string,
+    selections: RaceArtifactSelection[] | ((prev: RaceArtifactSelection[]) => RaceArtifactSelection[]),
+  ) => void;
+  removeDraftSelection: (sessionId: string, id: string) => void;
   /** 记本机已读：打开/离开会话页及查看中 updatedAt 跳变时调用。 */
   markLocallyRead: (sessionId: string, updatedAt: number) => void;
   /** 会话 → 被手动关闭的待办签名（内容+状态快照）；待办出现任何变化后自动恢复显示。localStorage 持久。 */
@@ -800,6 +815,7 @@ export const useRemoteStore = create<RemoteStore>()(
       draftImages: {},
       draftDocs: {},
       draftFiles: {},
+      draftSelections: {},
       locallyRead: {},
       subagentApply: {},
       subagentApplyEvidence: {},
@@ -891,7 +907,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.disconnect();
         resetMobileRuntimeCursors();
         bumpRaceWindowEpoch();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
 
       refreshAll: async (reason?: string) => {
@@ -1849,7 +1865,7 @@ export const useRemoteStore = create<RemoteStore>()(
         if (existingIndex >= 0) {
           const merged = [...list];
           const old = merged[existingIndex]!;
-          merged[existingIndex] = { ...old, ...item, imageDatas: item.imageDatas ?? old.imageDatas };
+          merged[existingIndex] = { ...old, ...item, imageDatas: item.imageDatas ?? old.imageDatas, localSelections: item.localSelections ?? old.localSelections };
           set({ queues: { ...get().queues, [sessionId]: merged } });
           return true;
         }
@@ -1917,6 +1933,8 @@ export const useRemoteStore = create<RemoteStore>()(
             // 文件魔法贴：桌面快照优先，旧桌面（无此字段）回退本机暂存，编辑回填不丢胶囊。
             // 两侧都先清洗 remote-upload 文档：上传文档不是工作区文件引用。
             fileAttachments: workspaceFileRefs(it.fileAttachments) ?? workspaceFileRefs(old?.fileAttachments),
+            ...(it.selections?.length ? { selections: it.selections } : old?.selections?.length ? { selections: old.selections } : {}),
+            ...(old?.localSelections?.length ? { localSelections: old.localSelections } : {}),
             steering: it.steering,
             steerAcked: it.steerAcked === false ? false : undefined,
             goal: it.goal || undefined,
@@ -1974,6 +1992,30 @@ export const useRemoteStore = create<RemoteStore>()(
         delete draftFiles[sessionId];
         draftFiles[sessionId] = next;
         set({ draftFiles });
+      },
+
+      addDraftSelection: (sessionId, sel) => {
+        const cur = get().draftSelections[sessionId] ?? [];
+        if (cur.some((x) => isSameRaceArtifactSelection(x, sel))) return;
+        set({ draftSelections: { ...get().draftSelections, [sessionId]: [...cur, sel] } });
+      },
+
+      setDraftSelections: (sessionId, selections) => {
+        const cur = get().draftSelections[sessionId] ?? [];
+        const next = typeof selections === 'function' ? selections(cur) : selections;
+        const draftSelections = { ...get().draftSelections };
+        if (next.length > 0) draftSelections[sessionId] = next;
+        else delete draftSelections[sessionId];
+        set({ draftSelections });
+      },
+
+      removeDraftSelection: (sessionId, id) => {
+        const cur = get().draftSelections[sessionId] ?? [];
+        const next = cur.filter((x) => x.id !== id);
+        const draftSelections = { ...get().draftSelections };
+        if (next.length > 0) draftSelections[sessionId] = next;
+        else delete draftSelections[sessionId];
+        set({ draftSelections });
       },
 
       markLocallyRead: (sessionId, updatedAt) => {

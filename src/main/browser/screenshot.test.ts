@@ -54,6 +54,7 @@ describe("BrowserScreenshot", () => {
     const shot = new BrowserScreenshot(host);
     const data = await shot.captureJpeg(ref, page);
     expect(data).toBe(Buffer.from("jpeg").toString("base64"));
+    expect(ref.lastScreenshotSurface).toBe("unknown");
     expect(ref.shotScale).toEqual({ shotW: 100, shotH: 80, cssW: 50, cssH: 40 });
   });
 
@@ -63,6 +64,32 @@ describe("BrowserScreenshot", () => {
     const data = await shot.captureJpeg(ref, page);
     expect(data).toBeDefined();
     expect(ref.shotScale).toBeUndefined();
+  });
+
+  it("显式 fromSurface 回执真实 page/offscreen，截图期间 URL 变化则丢弃证据", async () => {
+    const page = new FakePage("surface", { url: "https://a.example/" }) as unknown as Page;
+    const cdpSend = vi.fn(async () => ({ data: Buffer.from("cdp-shot").toString("base64") }));
+    const bucket = ref(page);
+    const host: ScreenshotHost = {
+      getPageCdp: vi.fn(async () => ({ send: cdpSend }) as never),
+      readImageSize: () => ({ width: 100, height: 80 }),
+      isCurrent: () => true,
+    };
+    const shot = new BrowserScreenshot(host);
+    await expect(shot.captureImage(bucket, page, { fromSurface: true })).resolves.toMatchObject({ surface: "page" });
+    await expect(shot.captureImage(bucket, page, { fromSurface: false })).resolves.toMatchObject({ surface: "offscreen" });
+
+    const navigating = new FakePage("nav", { url: "https://a.example/old" }) as unknown as Page;
+    (navigating as unknown as { screenshot: unknown }).screenshot = async () => {
+      (navigating as unknown as FakePage).emitNavigate("https://a.example/new");
+      return Buffer.from("jpeg");
+    };
+    const navigatingHost: ScreenshotHost = {
+      getPageCdp: vi.fn(async () => { throw new Error("CDP unavailable"); }),
+      readImageSize: () => ({ width: 100, height: 80 }),
+      isCurrent: () => true,
+    };
+    await expect(new BrowserScreenshot(navigatingHost).captureImage(ref(navigating), navigating)).rejects.toThrow("SCREENSHOT_DOCUMENT_CHANGED");
   });
 
   it("clip / captureBeyondViewport 走 CDP 参数且不覆盖全屏坐标映射（P0-2）", async () => {
@@ -155,6 +182,7 @@ describe("BrowserScreenshot", () => {
       fromSurface: false,
     });
     expect(offImg.format).toBe("png");
+    expect(offImg.surface).toBe("offscreen");
     expect(cdpSend).toHaveBeenCalledWith("Page.captureScreenshot", {
       format: "png",
       fromSurface: false,

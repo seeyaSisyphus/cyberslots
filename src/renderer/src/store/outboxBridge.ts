@@ -7,6 +7,7 @@
  */
 
 import type { ChatSelection, EngineEvent, EngineId, QueuedMessage, SessionMeta, SteerCancelResult } from '@shared/types';
+import { toRemoteSelectionRefs } from '@shared/selectionChips';
 import { projectQueuedAttachments } from './queueAttachments';
 import { useTrustStore } from './trustStore';
 import { rlog } from '../log/logger';
@@ -14,6 +15,7 @@ import { rlog } from '../log/logger';
 export interface OutboxBridgeState {
   sessions: SessionMeta[];
   queues: Record<string, QueuedMessage[]>;
+  settings?: { language?: string } | null;
 }
 
 type BridgeSet<S extends OutboxBridgeState> = (fn: (s: S) => Partial<S>) => void;
@@ -87,16 +89,21 @@ export function flushQueueSync<S extends OutboxBridgeState>(get: () => S): void 
     clearTimeout(queueSyncTimer);
     queueSyncTimer = undefined;
   }
+  const lang: 'zh' | 'en' = get().settings?.language === 'en' ? 'en' : 'zh';
   const entries = Object.entries(get().queues).map(([sessionId, items]) => ({
     sessionId,
-    items: items.map((q) => ({
-      id: q.id,
-      text: q.text,
-      ...projectQueuedAttachments(q.attachments),
-      steering: q.steering || undefined,
-      steerAcked: q.steerAcked === false ? false : undefined,
-      goal: q.goal || undefined,
-    })),
+    items: items.map((q) => {
+      const selections = toRemoteSelectionRefs(q.selections, lang);
+      return {
+        id: q.id,
+        text: q.text,
+        ...projectQueuedAttachments(q.attachments),
+        ...(selections ? { selections } : {}),
+        steering: q.steering || undefined,
+        steerAcked: q.steerAcked === false ? false : undefined,
+        goal: q.goal || undefined,
+      };
+    }),
   }));
   try {
     window.cyberslots.remoteQueueSync(entries);

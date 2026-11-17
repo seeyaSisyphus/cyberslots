@@ -291,6 +291,7 @@ export const en: MobileTranslations = {
   documentsQueuedOnDesktop: 'Some attachments stay in the desktop queue; only the text was restored',
   addedToDraft: 'Added to draft',
   removeFileRef: 'Remove file reference',
+  removeSelectionRef: 'Remove reference',
   fileRefLimit: 'Up to 20 file references',
   selWrap: 'Wrap text',
   selSnapshotTruncated: 'Snapshot exceeded the injection limit and was truncated to the first 2000 chars when sent',

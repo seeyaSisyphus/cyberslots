@@ -456,6 +456,7 @@ export class OmpAdapter
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.compactCards.settleOpenOnDispose('omp transport disposed');
     if (this.activeTurn) this.turnLifecycle.settleTurn('cancelled', { backgroundPending: false });
     this.background.settleLostBackgroundTasks(
       L('引擎已结束，任务结果未知', 'Engine disposed before the task reported a result'),

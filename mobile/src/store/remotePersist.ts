@@ -13,7 +13,7 @@
  */
 
 import type { DraftFileChip } from '@shared/fileChips';
-import type { RemoteUserAttachment } from '@shared/remote';
+import type { RemoteSelectionRef, RemoteUserAttachment } from '@shared/remote';
 
 /** persist 键名（逐字保持，改名会让存量凭据/队列/草稿全部静默丢失）。 */
 export const PERSIST_KEY = 'cyberlots-remote';
@@ -38,6 +38,9 @@ interface ProjectableQueuedMessage {
   /** 仅内存：同 imageDatas，投影时剥离。 */
   documentDatas?: RemoteUserAttachment[];
   fileAttachments?: string[];
+  selections?: RemoteSelectionRef[];
+  /** 仅内存：手机本地赛马产物选区快照（体积可能较大，持久化时剥离）。 */
+  localSelections?: unknown;
   synced?: boolean;
   retryNonce?: string;
   retryAt?: number;
@@ -52,6 +55,7 @@ interface PersistedQueuedMessage {
   imageCount?: number;
   documentCount?: number;
   fileAttachments?: string[];
+  selections?: RemoteSelectionRef[];
   synced?: boolean;
   retryNonce?: string;
   retryAt?: number;
@@ -103,6 +107,7 @@ export function partializePersistedState(s: PersistedState): PersistedState {
             imageCount: q.imageDatas?.length || q.imageCount,
             documentCount: q.documentDatas?.length || q.documentCount,
             fileAttachments: q.fileAttachments,
+            ...(q.selections?.length ? { selections: q.selections } : {}),
             synced: q.synced,
             retryNonce: q.retryNonce,
             ...(q.retryAt !== undefined ? { retryAt: q.retryAt } : {}),

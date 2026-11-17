@@ -72,6 +72,7 @@ export type TurnInvariantCode =
   | 'background.task.settled-duplicate'
   | 'background.status.active-at-finalize'
   | 'background.task.open-at-finalize'
+  | 'session.status.activity-after-idle'
   | 'event.after-close'
   | 'event.after-seal';
 
@@ -100,6 +101,7 @@ export const INVARIANT_CODE_DISPOSITION: Readonly<
   'background.task.settled-duplicate': 'ci-only',
   'background.status.active-at-finalize': 'ci-only',
   'background.task.open-at-finalize': 'ci-only',
+  'session.status.activity-after-idle': 'runtime',
   'event.after-close': 'ci-only',
   'event.after-seal': 'ci-only',
 };
@@ -240,6 +242,7 @@ interface SessionState {
   openTaskIds: Set<string>;
   backgroundAlive: number;
   backgroundPending: number;
+  idle: boolean;
   reported: Map<TurnInvariantCode, number>;
   sealed?: { reason: string; at: number };
 }
@@ -313,6 +316,7 @@ function emptySessionState(): SessionState {
     openTaskIds: new Set(),
     backgroundAlive: 0,
     backgroundPending: 0,
+    idle: false,
     reported: new Map(),
   };
 }
@@ -422,8 +426,35 @@ export class TurnInvariantLedger {
       return;
     }
 
+    if (state.idle) {
+      const inPlaceToolUpdate =
+        event.type === 'tool.upsert' && state.activeTools.has(event.toolCallId);
+      const newWork =
+        (event.type === 'text.delta' || event.type === 'thinking.delta' ||
+          (event.type === 'tool.upsert' && event.status === 'in_progress')) &&
+        event.turnId >= 0 &&
+        (state.openTurns.has(event.turnId) ||
+          (!inPlaceToolUpdate &&
+            (state.startedHighWater === null
+              ? event.type !== 'tool.upsert'
+              : event.turnId > state.startedHighWater)));
+      if (newWork) {
+        this.record(sessionId, engine, 'session.status.activity-after-idle', eventIndex, event.type, {
+          turnId: event.turnId,
+          startedHighWater: state.startedHighWater,
+        });
+        state.idle = false;
+        return;
+      }
+    }
+
     switch (event.type) {
+      case 'session.status':
+        state.idle = event.status === 'idle';
+        return;
+
       case 'turn.started': {
+        state.idle = false;
         if (state.openTurns.has(event.turnId) || state.recentStarted.has(event.turnId)) {
           this.record(sessionId, engine, 'turn.started.duplicate', eventIndex, event.type, {
             turnId: event.turnId,

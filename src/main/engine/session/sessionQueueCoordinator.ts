@@ -61,7 +61,14 @@ export interface QueueCoordinatorHost {
     commandId?: string,
     onAccepted?: () => void,
   ): Promise<PromptDeliveryResult>;
-  steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean>;
+  steer(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    displayText?: string,
+    selections?: ChatSelection[],
+  ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   setGoal(
     sessionId: string,
@@ -70,6 +77,7 @@ export interface QueueCoordinatorHost {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
+    extras?: { selections?: ChatSelection[]; displayText?: string },
   ): Promise<void>;
   onQueueConsumed?(sessionId: string, item: QueuedMessage): void;
   newId(): string;
@@ -153,6 +161,7 @@ export class SessionQueueCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
+    extras: { selections?: ChatSelection[] } = {},
   ): Promise<boolean> {
     this.enqueue({
       sessionId,
@@ -160,6 +169,7 @@ export class SessionQueueCoordinator {
       clientId,
       text,
       attachments,
+      selections: extras.selections?.length ? extras.selections : undefined,
       goal: goal || undefined,
     });
     return true;
@@ -248,7 +258,9 @@ export class SessionQueueCoordinator {
       this.userStopLatch.delete(sessionId);
       try {
         if (item.goal) {
-          await this.host.setGoal(sessionId, item.text, item.attachments, item.id, item.commandId);
+          const engineGoal = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+          const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
+          await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, undefined, goalExtras);
         } else {
           const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
           const delivery = await this.host.prompt(
@@ -308,7 +320,7 @@ export class SessionQueueCoordinator {
     let ok = false;
     try {
       const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
-      ok = await this.host.steer(sessionId, engineText, item.attachments, item.id, item.text);
+      ok = await this.host.steer(sessionId, engineText, item.attachments, item.id, item.text, item.selections);
     } catch (err) {
       log.warn('session', 'queued steer rpc failed', { sessionId, itemId }, err);
     }
@@ -607,7 +619,9 @@ export class SessionQueueCoordinator {
     this.inFlightPreAccept.set(sessionId, { itemId: item.id, commandId: item.commandId });
     try {
       if (item.goal) {
-        await this.host.setGoal(sessionId, item.text, item.attachments, item.id, item.commandId, confirmAccepted);
+        const engineGoal = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+        const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
+        await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, confirmAccepted, goalExtras);
         confirmAccepted();
         return;
       }

@@ -15,7 +15,7 @@ import { toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { assertRaceMessageVisible, readRaceMessages } from './raceMessageReads';
 import { parseRaceContextRecipe } from '@shared/raceContext';
-import { SCOPE, RACE_ARTIFACT_KINDS, requireRemoteSession, str, MAX_SEND_TEXT_CHARS, RACE_PROMPT_MAX_CHARS, type RpcDeps, msgLang, messageBodyOf, autoTitleRemote, ingestAttachments } from './rpcShared';
+import { SCOPE, RACE_ARTIFACT_KINDS, requireRemoteSession, str, MAX_SEND_TEXT_CHARS, RACE_PROMPT_MAX_CHARS, type RpcDeps, msgLang, messageBodyOf, autoTitleRemote, ingestAttachments, readRaceArtifactBody } from './rpcShared';
 
 export interface RpcRaceHost {
   readonly deps: RpcDeps;
@@ -270,21 +270,7 @@ export function raceArtifact(host: RpcRaceHost, params: Record<string, unknown>)
     throw new RemoteError(-32602, 'invalid_params: kind');
   }
   const kind = raw as RemoteRaceArtifactKind;
-  let text = '';
-  if (kind === 'finalPlan') {
-    text = group.finalPlan ?? '';
-  } else if (kind === 'audit') {
-    // 只回审计正文本身：passed/issues 已随投影下发，降级摘要由客户端按自身语言生成
-    // （手机端 locale 由设备决定，主进程合成用户可见文案必然语言错配，且与客户端重复一份）。
-    // 纯空白正文按「无正文」归一，交由客户端走空态/摘要分支。
-    const body = group.audit?.body ?? '';
-    text = body.trim() ? body : '';
-  } else if (kind === 'preJudgeDetail') {
-    text = group.preJudgeRecommendation?.detail ?? '';
-  } else {
-    text = group.artifacts?.[kind] ?? '';
-  }
-  return { kind, text };
+  return { kind, text: readRaceArtifactBody(group, kind) };
 }
 
 /** race.overrideAudit — 审计未通过时人工放行交付（编排器叫停审计/修复回合后按已交付收官）。

@@ -745,6 +745,40 @@ describe('toRemoteMessages 用户消息附件投影', () => {
     if (!en || en.kind !== 'user') throw new Error('kind mismatch');
     expect(en.selections?.[1]?.marker).toBe('p 3 lines(D:/p)');
   });
+
+  it('race_artifact 选区投影出 marker/name/rangeLabel/path 且不泄露文本正文', () => {
+    const msg: Extract<UnifiedMessage, { kind: 'user' }> = {
+      kind: 'user',
+      id: 'u-race-1',
+      turnId: 2,
+      text: '最终方案 v1 (裁判)(race:r1:finalPlan) 请评估',
+      createdAt: 2,
+      selections: [
+        {
+          id: 'rs-1',
+          kind: 'race_artifact',
+          raceId: 'r1',
+          artifactKind: 'finalPlan',
+          title: '最终方案 v1',
+          roleLabel: '裁判',
+          text: 'SECRET_RACE_BODY_SHOULD_NOT_LEAK',
+        },
+      ],
+    };
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'user') throw new Error('kind mismatch');
+    expect(out.selections).toEqual([
+      {
+        id: 'rs-1',
+        kind: 'race_artifact',
+        marker: '最终方案 v1 (裁判)(race:r1:finalPlan)',
+        name: '最终方案 v1',
+        rangeLabel: ' (裁判)',
+        path: 'race:r1:finalPlan',
+      },
+    ]);
+    expect(JSON.stringify(out)).not.toContain('SECRET_RACE_BODY_SHOULD_NOT_LEAK');
+  });
 });
 
 /**

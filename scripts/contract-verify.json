@@ -2072,6 +2072,101 @@
         "src/main/engine/antigravity/antigravityTranscriptWatch.ts",
         "src/main/engine/antigravity/AntigravityAdapter.ts"
       ]
+    },
+    "588": {
+      "kind": "process",
+      "verify": [
+        "scripts/scope-guard.mjs"
+      ],
+      "owner": [
+        "scripts/scope-guard.mjs"
+      ]
+    },
+    "589": {
+      "kind": "process",
+      "verify": [
+        "scripts/install-hooks.mjs"
+      ],
+      "owner": [
+        "scripts/install-hooks.mjs",
+        "scripts/land.mjs",
+        "scripts/lib/gitBypass.mjs"
+      ]
+    },
+    "590": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/ChatView.compatBanner.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ChatView.tsx"
+      ]
+    },
+    "591": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/race/LaneZoom.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceView.tsx",
+        "src/renderer/src/components/race/RaceLane.tsx"
+      ]
+    },
+    "595": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/navigationEvidence.test.ts",
+        "src/main/browser/screenshot.test.ts",
+        "src/main/browser/visualCompareTool.test.ts",
+        "src/main/browser/domProbe.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webSessionPartition.ts",
+        "src/main/webbrowser/webAgentBridgeHost.ts",
+        "src/main/browser/screenshot.ts",
+        "src/main/browser/visualCompareTool.ts",
+        "src/main/browser/domProbe.ts",
+        "src/main/util/documentEvidence.ts"
+      ]
+    },
+    "596": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/mockTools.test.ts",
+        "src/main/browser/mockRouteSpec.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/mockTools.ts",
+        "src/main/browser/mockRouteSpec.ts",
+        "src/main/browser/policy.ts"
+      ]
+    },
+    "597": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/rpcHandler.raceArtifactSelections.test.ts",
+        "src/main/remote/settingsProjection.test.ts",
+        "mobile/src/pages/SessionPage.fileChips.test.tsx"
+      ],
+      "owner": [
+        "src/main/remote/rpcShared.ts",
+        "src/main/remote/rpcHandler.ts",
+        "src/main/remote/rpcSessionControlHandlers.ts",
+        "src/main/remote/settingsProjection.ts",
+        "mobile/src/pages/session/useSessionSendAndQueue.ts",
+        "mobile/src/store/remoteStore.ts"
+      ]
+    },
+    "598": {
+      "kind": "process",
+      "verify": [
+        "test/snapshot/codex.appServer.replay.test.ts",
+        "scripts/engine-wire-recorder.test.ts"
+      ],
+      "owner": [
+        "test/snapshot/codex.appServer.replay.test.ts",
+        "scripts/engine-wire-recorder.mjs"
+      ]
     }
   }
 }

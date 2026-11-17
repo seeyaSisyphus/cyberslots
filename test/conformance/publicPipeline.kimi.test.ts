@@ -68,7 +68,6 @@ const MAIN_WIRE: WireIds = { turnId: TURN_ID, stepId: STEP_ID, frameId: FRAME_ID
 const LATE_WIRE: WireIds = { turnId: LATE_TURN_ID, stepId: LATE_STEP_ID, frameId: LATE_FRAME_ID };
 
 const TOOL_CALL_ID = 'tc-edit-1';
-const TOOL_FRAME_ID = `${STEP_ID}.edit`;
 const EDIT_REL_PATH = 'src/edited.ts';
 const EDIT_OLD_TEXT = 'export const value = 1;\n';
 const EDIT_NEW_TEXT = 'export const value = 2;\nexport const extra = true;\n';

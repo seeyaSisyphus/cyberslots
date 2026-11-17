@@ -16,6 +16,7 @@ import {
 import type { BrowserScreencast } from "./browserScreencast";
 import type { ClickUidOptions } from "./browserDomTools";
 import { runGetCssStylesTool } from "./cssStylesTool";
+import { buildDomProbeScript, redactDomProbeResult } from "./domProbe";
 import { settleDomQuiet } from "./domQuiet";
 import { runEmulateTool } from "./emulateTool";
 import {
@@ -39,6 +40,7 @@ import {
 import { runMockTool } from "./mockTools";
 import { gotoResolvingLostLifecycle } from "./navProbe";
 import type { PageLedger } from "./pageIdentity";
+import { appendEnvironmentToErrorResult } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { PageExecutionGuard } from "./pageTools";
 import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
@@ -54,6 +56,7 @@ import {
   runPerformanceStopTrace,
 } from "./performanceTool";
 import { runScreencastStart, runScreencastStop, type SavePathAdmitter } from "./screencastTool";
+import { runVisualCompareTool, type VisualCompareHost } from "./visualCompareTool";
 import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { searchSnapshot } from "./snapshot";
 import { clampChars, clampWaitMs, originKeyOfUrl } from "./snapshotWire";
@@ -249,6 +252,7 @@ export interface BrowserToolRunHost {
     allowDirectory?: boolean,
     requireDirectory?: boolean,
   ) => ReturnType<SavePathAdmitter>;
+  visualCodec?: Pick<VisualCompareHost, "decodeImage" | "encodePng">;
 }
 
 function sessionSpill(
@@ -294,7 +298,7 @@ async function hideRecordingAndRemoteOverlays(
 }
 
 /** 在会话串行锁内分发并执行单个 browser 工具动作，保证代次/桶/敏感复核不旁路。 */
-export async function runBrowserToolBody(
+async function runBrowserToolBodyDispatch(
   h: BrowserToolRunHost,
   sessionId: string,
   def: BrowserToolDef,
@@ -452,6 +456,7 @@ export async function runBrowserToolBody(
   if (def.tier === "inspect" && execution.expectedInspectOrigin === undefined) {
     execution.expectedInspectOrigin = originKeyOfUrl(page.url());
   }
+  h.applyBuiltinBackgroundViewport(sessionId, ref, page);
 
   if (ref.pendingDialog && ref.pendingDialog.page === page && isDialogBlockedTool(def.name)) {
     return textResult(
@@ -683,6 +688,32 @@ export async function runBrowserToolBody(
       const dx = args.direction === "left" ? -amount : args.direction === "right" ? amount : 0;
       const dy = args.direction === "up" ? -amount : args.direction === "down" || !args.direction ? amount : 0;
       const scope = h.beginActionScope(sessionId, ref, page, "scroll", args.includeSnapshot === true);
+      const selector = typeof args.selector === "string" && args.selector.trim() ? args.selector.trim() : undefined;
+      if (selector) {
+        const probe = await h.scoped(sessionId, ref, scope, execution, () => page.evaluate(`(async () => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return { ok: false, reason: "selector-not-found" };
+          const before = { left: el.scrollLeft, top: el.scrollTop };
+          el.scrollTo({ left: before.left + ${dx}, top: before.top + ${dy}, behavior: "instant" });
+          await new Promise((resolve) => { requestAnimationFrame(() => resolve(undefined)); });
+          const after = { left: el.scrollLeft, top: el.scrollTop };
+          return {
+            ok: true,
+            selector: ${JSON.stringify(selector)},
+            before,
+            after,
+            moved: before.left !== after.left || before.top !== after.top,
+            atEdge: before.left === after.left && before.top === after.top,
+            clientWidth: el.clientWidth,
+            clientHeight: el.clientHeight,
+            scrollWidth: el.scrollWidth,
+            scrollHeight: el.scrollHeight,
+          };
+        })()`)) as { ok: boolean; reason?: string; selector?: string; before?: { left: number; top: number }; after?: { left: number; top: number }; moved?: boolean; atEdge?: boolean; clientWidth?: number; clientHeight?: number; scrollWidth?: number; scrollHeight?: number };
+        if (!probe?.ok) return textResult(`未找到内层滚动容器：${selector}${outcomeSuffix(scope)}`, true);
+        const base = JSON.stringify({ target: "inner-container", ...probe }) + outcomeSuffix(scope);
+        return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
+      }
       await h.scoped(sessionId, ref, scope, execution, () => page.mouse.wheel(dx, dy));
       const base = `已滚动 ${String(args.direction ?? "down")} ${amount}px` + outcomeSuffix(scope);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
@@ -765,6 +796,8 @@ export async function runBrowserToolBody(
       );
     }
     case "set_viewport": {
+      const builtinMeta = isBuiltinHost(h.host) ? ref.builtinPageMeta.get(page) : undefined;
+      const appliedTo = builtinMeta ? (builtinMeta.owner === "agent" ? "agent" : "pinned") : isBuiltinHost(h.host) ? "none" : "browser";
       const width = Math.max(1, Math.min(4096, Math.round(Number(args.width))));
       const height = Math.max(1, Math.min(4096, Math.round(Number(args.height))));
       const deviceScaleFactor =
@@ -783,6 +816,7 @@ export async function runBrowserToolBody(
         return textResult(
           JSON.stringify({
             errorCode: "ZERO_VIEWPORT",
+            appliedTo: "none",
             error: err instanceof Error ? err.message : String(err),
           }),
           true,
@@ -791,14 +825,15 @@ export async function runBrowserToolBody(
       await settleDomQuiet(page);
       const probed = (await page
         .evaluate(
-          "(() => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight, devicePixelRatio: window.devicePixelRatio }))()",
+          "(() => ({ pageVisible: document.visibilityState !== 'hidden', readyState: document.readyState, innerWidth: window.innerWidth, innerHeight: window.innerHeight, devicePixelRatio: window.devicePixelRatio }))()",
         )
-        .catch(() => null)) as { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number } | null;
+        .catch(() => null)) as { pageVisible?: boolean; readyState?: string; innerWidth?: number; innerHeight?: number; devicePixelRatio?: number } | null;
       const hasProbe = Boolean(probed && typeof probed === "object" && typeof probed.innerWidth === "number");
       if (hasProbe && probed!.innerWidth === 0) {
         return textResult(
           JSON.stringify({
             errorCode: "ZERO_VIEWPORT",
+            appliedTo: "none",
             width,
             height,
             innerWidth: probed!.innerWidth,
@@ -812,6 +847,19 @@ export async function runBrowserToolBody(
         JSON.stringify({
           width,
           height,
+          appliedTo,
+          ...(builtinMeta ? { visible: builtinMeta.active } : {}),
+          ...(probed
+            ? {
+                env: {
+                  pageVisible: probed.pageVisible,
+                  readyState: probed.readyState,
+                  innerWidth: probed.innerWidth,
+                  innerHeight: probed.innerHeight,
+                  devicePixelRatio: probed.devicePixelRatio,
+                },
+              }
+            : {}),
           ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
           ...(mobile !== undefined ? { mobile } : {}),
           ...(hasProbe
@@ -846,6 +894,22 @@ export async function runBrowserToolBody(
           );
           if (!waited.ok) {
             if ("zeroViewport" in waited) {
+              if (state === "visible" && waited.attached) {
+                return textResult(
+                  JSON.stringify({
+                    ok: false,
+                    state: "attached",
+                    degraded: "zero-viewport",
+                    attached: true,
+                    visible: false,
+                    innerWidth: 0,
+                    innerHeight: waited.innerHeight,
+                    selector: truncate(args.selector, BUDGET.confirmMaxChars),
+                    warning: "元素已附着，但页面视口为 0，不能据此断言可见；已按 attached 降级等待。请检查虚拟视口或 show_page 后再做视觉结论。",
+                  }),
+                  true,
+                );
+              }
               return textResult(
                 JSON.stringify({
                   ok: false,
@@ -1003,6 +1067,24 @@ export async function runBrowserToolBody(
       const base = `已滚动到文本（${text.length} 字符）` + outcomeSuffix(scope);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
+    case "visual_compare": {
+      if (!h.visualCodec || !h.admitSavePath) return textResult("visual_compare 图像编解码或路径准入不可用", true);
+      await hideRecordingAndRemoteOverlays(h, sessionId, ref);
+      return runVisualCompareTool(
+        {
+          captureImage: (r, p, opts) => h.captureImage(r, p, opts),
+          decodeImage: h.visualCodec.decodeImage,
+          encodePng: h.visualCodec.encodePng,
+          admitReadPath: (sid, candidate) => h.admitSavePath!(sid, candidate),
+          maxInlineChars: BUDGET.screenshotDataUrlMaxChars,
+        },
+        sessionId,
+        ref,
+        page,
+        args,
+        uploadRealPath,
+      );
+    }
     case "take_screenshot": {
       await hideRecordingAndRemoteOverlays(h, sessionId, ref);
       return runTakeScreenshotTool(
@@ -1020,7 +1102,7 @@ export async function runBrowserToolBody(
       );
     }
     case "evaluate_script": {
-      const script = String(args.script ?? "");
+      const script = args.mode === "dom-probe" ? buildDomProbeScript(args) : String(args.script ?? "");
       const timeoutText = `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`;
       const scope = h.beginActionScope(
         sessionId,
@@ -1097,7 +1179,8 @@ export async function runBrowserToolBody(
       if (scope.outcome.dialogOpen && value === undefined && !navTriggered && !destroyedErr) {
         return textResult("已执行脚本" + outcomeSuffix(scope));
       }
-      const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
+      const normalized = args.mode === "dom-probe" ? redactDomProbeResult(value) : value;
+      const text = typeof normalized === "string" ? normalized : JSON.stringify(normalized ?? null);
       return textResult(
         await h.maybeAppendSnapshot(
           ref,
@@ -1197,4 +1280,33 @@ export async function runBrowserToolBody(
     default:
       return textResult(`未实现的工具：${def.name}`, true);
   }
+}
+
+
+export async function runBrowserToolBody(
+  h: BrowserToolRunHost,
+  sessionId: string,
+  def: BrowserToolDef,
+  args: Record<string, unknown>,
+  uploadRealPath?: string,
+  sensitiveApproved = false,
+  sessionEpoch?: number,
+  signal?: AbortSignal,
+  execution: ExecutionContext = { write: true },
+  expectedPage?: Page,
+): Promise<PageToolResult> {
+  const actionPage = h.pages.get(sessionId)?.page ?? expectedPage;
+  const result = await runBrowserToolBodyDispatch(
+    h,
+    sessionId,
+    def,
+    args,
+    uploadRealPath,
+    sensitiveApproved,
+    sessionEpoch,
+    signal,
+    execution,
+    expectedPage,
+  );
+  return appendEnvironmentToErrorResult(result, actionPage);
 }
