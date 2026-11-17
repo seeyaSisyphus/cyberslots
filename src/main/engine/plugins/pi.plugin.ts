@@ -4,6 +4,7 @@ import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { defineProtocolProfile } from '../ir';
 import { piEffortsForModel } from '../pi/piCatalog';
 import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli } from '../pi/resolvePi';
 import { mergeSystemPrompt } from '../systemPromptSeed';
@@ -15,6 +16,15 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   tier: ENGINE_TIER.pi,
   capability: ENGINE_CAPABILITIES.pi,
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
+  protocolProfile: defineProtocolProfile({
+    background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [] },
+    turnSettlement: { supportsSpontaneousTurns: false, spontaneousStopReason: 'end_turn', continuationFlagMode: 'none', supportsNoOpReplayGuard: false },
+    usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
+    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false },
+    retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'] },
+    question: { flow: 'single-request', settleOpenOnTurnEnd: false },
+    subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false },
+  }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,

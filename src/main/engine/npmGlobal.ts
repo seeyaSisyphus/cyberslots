@@ -26,6 +26,7 @@ import { join, posix, win32 } from 'node:path';
 
 import { pathEntriesFor } from '../platform/processEnv';
 import { pathKeyOf, pathNameKey } from '../util/pathFlavor';
+import { compareSemver } from './semver';
 
 export interface NpmPackageHit {
   /** Absolute path to the installed package root (…/node_modules/<package>). */
@@ -98,39 +99,10 @@ export function npmNodeModulesRoots(options: NpmGlobalRootsOptions = {}): string
   return out;
 }
 
-interface ParsedVersion {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease: string | null;
-}
-
-function parseVersion(v: string): ParsedVersion | undefined {
-  const m = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(v.trim());
-  if (!m) return undefined;
-  return {
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
-    prerelease: m[4] ?? null,
-  };
-}
-
 /** Compare two semver-like versions. Stable releases sort above prereleases;
  *  unparseable versions fall back to localeCompare. */
 export function compareVersions(a: string, b: string): number {
-  const pa = parseVersion(a);
-  const pb = parseVersion(b);
-  if (pa && pb) {
-    if (pa.major !== pb.major) return pa.major - pb.major;
-    if (pa.minor !== pb.minor) return pa.minor - pb.minor;
-    if (pa.patch !== pb.patch) return pa.patch - pb.patch;
-    if (pa.prerelease === pb.prerelease) return 0;
-    if (pa.prerelease === null) return 1;
-    if (pb.prerelease === null) return -1;
-    return pa.prerelease.localeCompare(pb.prerelease);
-  }
-  return a.localeCompare(b);
+  return compareSemver(a, b);
 }
 
 function readPackageVersion(packageJson: string): string | undefined {

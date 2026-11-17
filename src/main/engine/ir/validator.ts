@@ -47,6 +47,9 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
       break;
     case 'turn.started':
       if (!isFiniteNum(f.turnId)) errors.push('turn.started 缺少有限数值 turnId');
+      if (f.origin !== undefined && !isNonEmptyStr(f.origin)) {
+        errors.push('turn.started.origin 必须是非空字符串');
+      }
       break;
     case 'turn.ended':
       if (!isFiniteNum(f.turnId)) errors.push('turn.ended 缺少有限数值 turnId');

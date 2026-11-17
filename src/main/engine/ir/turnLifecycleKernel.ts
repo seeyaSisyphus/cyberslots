@@ -1,5 +1,4 @@
-import type { EngineEvent, EngineId, SessionStatus } from '@shared/types';
-import { log } from '../../log/logger';
+import type { EngineId, SessionStatus, TurnOrigin } from '@shared/types';
 import type { ToolCardController, ToolCardControllerCallOpts, ToolCardControllerOptions } from '../lifecycle/toolCardController';
 import type { SweepReason, ToolCardState } from '../lifecycle/toolCardRegistry';
 import type { NormalizedIntent, WireDecodeResult } from './decoderContract';
@@ -9,8 +8,8 @@ import {
   type EmittedEventSink,
 } from './lifecycleKernel';
 import { reportProtocolIssues } from './protocolIssue';
+import { ShadowDualRunComparator } from './shadowComparator';
 import type { CanonicalFrame } from './types';
-
 /** 宿主托管 TurnLifecycleKernel 的 6 个显式会话状态（与 `SessionStatus` 对齐）。 */
 export type TurnLifecycleState = 'starting' | 'idle' | 'running' | 'awaiting' | 'error' | 'closed';
 
@@ -45,108 +44,7 @@ export interface PromptTurnHandle {
   settle(stopReason: string, extra?: Omit<Extract<CanonicalFrame, { kind: 'turn.ended' }>, 'kind' | 'turnId' | 'stopReason'>): void;
 }
 
-export interface ShadowMismatch {
-  readonly index: number;
-  readonly sessionId: string;
-  readonly reason: string;
-  readonly legacy?: EngineEvent;
-  readonly kernel?: EngineEvent;
-}
-
-export interface ShadowDualRunOptions {
-  readonly sessionId: string;
-  readonly engine?: EngineId;
-  readonly onMismatch?: (mismatch: ShadowMismatch) => void;
-}
-
-/**
- * 开发/测试期影子双跑比对器：在不改动对外输出的前提下，并行对照 legacy 事件流与
- * Kernel 归一化输出；出现序列/类型/关键字段分歧时只记录诊断与回调，绝不双发。
- */
-export class ShadowDualRunComparator {
-  private readonly legacyEvents: EngineEvent[] = [];
-  private readonly kernelEvents: EngineEvent[] = [];
-  private readonly mismatches: ShadowMismatch[] = [];
-  private comparedCount = 0;
-
-  constructor(private readonly opts: ShadowDualRunOptions) {}
-
-  recordLegacy(event: EngineEvent): void {
-    this.legacyEvents.push(event);
-    this.compareAvailable();
-  }
-
-  recordKernel(event: EngineEvent): void {
-    this.kernelEvents.push(event);
-    this.compareAvailable();
-  }
-
-  summary(): {
-    matched: number;
-    mismatched: number;
-    pendingLegacy: number;
-    pendingKernel: number;
-    mismatches: readonly ShadowMismatch[];
-  } {
-    const matched = Math.max(0, this.comparedCount - this.mismatches.length);
-    return {
-      matched,
-      mismatched: this.mismatches.length,
-      pendingLegacy: Math.max(0, this.legacyEvents.length - this.comparedCount),
-      pendingKernel: Math.max(0, this.kernelEvents.length - this.comparedCount),
-      mismatches: [...this.mismatches],
-    };
-  }
-
-  private compareAvailable(): void {
-    while (this.comparedCount < this.legacyEvents.length && this.comparedCount < this.kernelEvents.length) {
-      const idx = this.comparedCount;
-      const legacy = this.legacyEvents[idx]!;
-      const kernel = this.kernelEvents[idx]!;
-      this.comparedCount += 1;
-
-      const mismatchReason = diffEngineEvents(legacy, kernel);
-      if (mismatchReason) {
-        const entry: ShadowMismatch = {
-          index: idx,
-          sessionId: this.opts.sessionId,
-          reason: mismatchReason,
-          legacy,
-          kernel,
-        };
-        this.mismatches.push(entry);
-        log.warn('compat', 'shadow dual-run mismatch', {
-          sessionId: this.opts.sessionId,
-          engine: this.opts.engine,
-          index: idx,
-          reason: mismatchReason,
-          legacyType: legacy.type,
-          kernelType: kernel.type,
-        });
-        this.opts.onMismatch?.(entry);
-      }
-    }
-  }
-}
-
-function diffEngineEvents(legacy: EngineEvent, kernel: EngineEvent): string | null {
-  if (legacy.type !== kernel.type) {
-    return `type:${legacy.type}!=${kernel.type}`;
-  }
-  if ('turnId' in legacy && 'turnId' in kernel && legacy.turnId !== kernel.turnId) {
-    return `turnId:${String(legacy.turnId)}!=${String(kernel.turnId)}`;
-  }
-  if (legacy.type === 'session.status' && kernel.type === 'session.status' && legacy.status !== kernel.status) {
-    return `status:${legacy.status}!=${kernel.status}`;
-  }
-  if (legacy.type === 'turn.ended' && kernel.type === 'turn.ended' && legacy.stopReason !== kernel.stopReason) {
-    return `stopReason:${legacy.stopReason}!=${kernel.stopReason}`;
-  }
-  if (legacy.type === 'tool.upsert' && kernel.type === 'tool.upsert' && legacy.toolCallId !== kernel.toolCallId) {
-    return `toolCallId:${legacy.toolCallId}!=${kernel.toolCallId}`;
-  }
-  return null;
-}
+export { ShadowDualRunComparator, type ShadowDualRunOptions, type ShadowMismatch } from './shadowComparator';
 
 export interface TurnLifecycleKernelOptions {
   readonly sessionId: string;
@@ -438,8 +336,8 @@ export class TurnLifecycleKernel {
     });
   }
 
-  emitTurnStarted(turnId: number): void {
-    this.ingest({ kind: 'turn.started', turnId });
+  emitTurnStarted(turnId: number, origin?: TurnOrigin): void {
+    this.ingest({ kind: 'turn.started', turnId, ...(origin !== undefined ? { origin } : {}) });
   }
 
   emitTurnEnded(payload: Omit<Extract<CanonicalFrame, { kind: 'turn.ended' }>, 'kind'>): void {

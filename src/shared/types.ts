@@ -2199,6 +2199,7 @@ export interface EngineSwitchPlan {
 // Adapters emit these; the renderer store folds them into UnifiedMessages.
 
 export {
+  type TurnOrigin,
   type EngineStreamEvent,
   type HostSessionEvent,
   type ProductFeatureEvent,

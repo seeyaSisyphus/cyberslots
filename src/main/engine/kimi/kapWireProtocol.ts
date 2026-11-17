@@ -9,13 +9,13 @@
  * - 逐 agent 订阅：`subscribe.agent_ids` 缺省仅订阅 `['main']`，子代理需显式增量订阅。
  */
 
+import { compareSemver, parseSemver } from '../semver';
 import type {
   ConversationWsFrame,
   KapControlResponseFrame,
   KapFeedFrame,
 } from './kapTranscriptTypes';
 import type { KapInteractionFrame } from './kapInteractionWire';
-
 /** 2.6.0 起 KAP 切入 Conversation v1；2.5.x 及更早版本明确不支持。 */
 export const KAP_MIN_VERSION = '2.6.0';
 
@@ -57,15 +57,9 @@ export interface ParsedKapVersion {
 
 /** `2.6.0` / `2.6.0-canary.20261113...` → 主次修订号；非法返回 undefined。 */
 export function parseVersionParts(raw: string | undefined): ParsedKapVersion | undefined {
-  if (!raw) return undefined;
-  const match = /^\s*v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(raw);
-  if (!match) return undefined;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3] ?? 0),
-    raw: raw.trim(),
-  };
+  const parsed = parseSemver(raw);
+  if (!parsed) return undefined;
+  return { major: parsed.major, minor: parsed.minor, patch: parsed.patch, raw: parsed.raw };
 }
 
 export function parseMajorMinor(raw: string | undefined): { major: number; minor: number } | undefined {
@@ -75,11 +69,10 @@ export function parseMajorMinor(raw: string | undefined): { major: number; minor
 
 /** 2.6.0 为最低基准：major > 2 或 (major === 2 && minor >= 6) 均走 Conversation v1。 */
 export function isSupportedVersion(raw: string | undefined): boolean {
-  const parts = parseMajorMinor(raw);
+  const parts = parseVersionParts(raw);
   if (!parts) return false;
-  return parts.major > 2 || (parts.major === 2 && parts.minor >= 6);
+  return compareSemver(`${parts.major}.${parts.minor}.${parts.patch}`, KAP_MIN_VERSION) >= 0;
 }
-
 /**
  * 纯函数 wire 选路（2.6.0+ Conversation v1）：
  * - 收到旧版 `server_hello`（≤ 2.5）→ unsupported；

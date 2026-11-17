@@ -11,8 +11,8 @@ import { KIMI_PLUGIN } from './kimi.plugin';
 import { OMP_PLUGIN } from './omp.plugin';
 import { OPENCODE_PLUGIN } from './opencode.plugin';
 import { PI_PLUGIN } from './pi.plugin';
+import { resolveProtocolProfile, type ResolvedProtocolProfile } from '../ir';
 import type { MainEnginePlugin } from './types';
-
 export type {
   CliSelfUpdater,
   EffortProviderHosts,
@@ -47,4 +47,12 @@ export const ENGINE_PLUGINS: Readonly<Record<EngineId, MainEnginePlugin>> = {
 export function enginePlugin(engine: EngineId | string | undefined): MainEnginePlugin | undefined {
   if (!engine || !Object.hasOwn(ENGINE_PLUGINS, engine)) return undefined;
   return ENGINE_PLUGINS[engine as EngineId];
+}
+
+export function resolvePluginProtocolProfile(
+  engine: EngineId | string | undefined,
+  engineVersion?: string,
+): ResolvedProtocolProfile | undefined {
+  const plugin = enginePlugin(engine);
+  return plugin ? resolveProtocolProfile(plugin.protocolProfile, engineVersion) : undefined;
 }

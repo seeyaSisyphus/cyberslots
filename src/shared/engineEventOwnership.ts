@@ -32,6 +32,16 @@ import type {
   UsageInfo,
 } from './types';
 
+/** 回合启动来源（EngineEvent.turn.started 可选语义归因）。 */
+export type TurnOrigin =
+  | 'user'
+  | 'continuation'
+  | 'background'
+  | 'compaction'
+  | 'goal'
+  | 'resume-replay'
+  | 'subagent';
+
 /** 引擎流事件（30 种）：由引擎适配器根据上游协议帧产出的规范化事件。 */
 export type EngineStreamEvent =
   | { type: 'session.status'; status: SessionStatus; detail?: string }
@@ -41,7 +51,7 @@ export type EngineStreamEvent =
    *  `engineSessionId` 变更来推断：fork 回填、opencode 重建 id 等也会改该字段，那些
    *  情形**不该**补种（分支已带种子），混用会双份灌历史。 */
   | { type: 'session.meta'; patch: Partial<SessionMeta> & { resumeDowngraded?: boolean } }
-  | { type: 'turn.started'; turnId: number }
+  | { type: 'turn.started'; turnId: number; origin?: TurnOrigin }
   /** Echo of a user prompt injected outside the renderer (remote direct send /
    *  cron runs / steer). messageId 与主进程 changeTracker 的 undo 快照共用
    *  （steer / 远程直发才有）。 */

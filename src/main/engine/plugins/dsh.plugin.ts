@@ -6,6 +6,7 @@ import { dshNativeCodec } from '../codec/dshCodec';
 import { readDshCompaction } from '../compactionReaders';
 import { buildDshTranscript } from '../dsh/dshTranscript';
 import { resolveDshCliForUpdate } from '../dsh/resolveDsh';
+import { defineProtocolProfile } from '../ir';
 import { catalogEntryBySlug } from '../modelContextWindow';
 import { DSH_TRANSCRIPT_MAX_MESSAGES, DSH_TRANSCRIPT_TAIL_ENTRIES } from '../session/sessionTypes';
 import { defaultCwdResumeBlocked } from './subagentHelpers';
@@ -16,6 +17,19 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   tier: ENGINE_TIER.dsh,
   capability: ENGINE_CAPABILITIES.dsh,
   certification: ENGINE_CERTIFIED_VERSIONS.dsh,
+  protocolProfile: defineProtocolProfile({
+    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'workflow'] },
+    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
+    usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true },
+    compaction: { mode: 'slash-execute', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true },
+    retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'] },
+    subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false },
+    versionGates: { protocolCompatible: true, nativeHandoverAvailable: true },
+    versionOverrides: [
+      { range: '<0.1.3-alpha.1', patch: { versionGates: { protocolCompatible: false, nativeHandoverAvailable: false } } },
+      { range: '>=0.1.3-alpha.1 <0.1.5-alpha.1', patch: { versionGates: { protocolCompatible: true, nativeHandoverAvailable: false } } },
+    ],
+  }),
   supportsAgentPreset: true,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
