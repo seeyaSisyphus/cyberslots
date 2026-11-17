@@ -11,6 +11,7 @@
  */
 
 import type { GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
+import type { DialectCensusSnapshot } from './ir/dialectCatalog';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
  *  · `cancelled`   —— 引擎已撤销，该输入不会再进入当前回合；
@@ -335,15 +336,15 @@ export interface PromptPreparable {
   preparePrompt(effort?: string, token?: string): Promise<void>;
   cancelPreparedPrompt?(token?: string): void;
 }
-
-/**
- * 非逐条确认引擎的干净切段边界通知 facet（契约 486）：step / turn / 非助手 message 边界就绪时通知宿主放行排队的 steer 气泡，避免在流式句子中间切段。
- */
+/** 非逐条确认引擎的干净切段边界通知 facet（契约 486）：step / turn / 非助手 message 边界就绪时通知宿主放行排队的 steer 气泡，避免在流式句子中间切段。 */
 export interface SteerBoundaryNotifying {
   setSteerBoundaryListener(listener?: () => void): void;
 }
 
-/** 全部独立 facet 的可选并集。 */
+/** 方言入站帧普查导出 facet（供 FlightRecorder / 回归测试只读读取帧分类与字段快照）。 */
+export interface DialectCensusAware {
+  getDialectCensus(): DialectCensusSnapshot;
+}
 export type EngineAdapterFacets = Partial<
   CancelableEngineRetry &
     SubagentConfigurable &
@@ -365,9 +366,9 @@ export type EngineAdapterFacets = Partial<
     NativeInjectable &
     Continuable &
     PromptPreparable &
-    SteerBoundaryNotifying
+    SteerBoundaryNotifying &
+    DialectCensusAware
 >;
-
 /** 宿主持有的适配器完整句柄（核心必选面 + 可选能力 facets）。 */
 export type FacetedEngineAdapter = EngineAdapter & EngineAdapterFacets;
 
@@ -478,3 +479,6 @@ export function asSteerBoundaryNotifying(adapter: FacetedEngineAdapter | undefin
   return hasMethod(adapter, 'setSteerBoundaryListener') ? adapter : undefined;
 }
 
+export function asDialectCensusAware(adapter: FacetedEngineAdapter | undefined): DialectCensusAware | undefined {
+  return hasMethod(adapter, 'getDialectCensus') ? adapter : undefined;
+}

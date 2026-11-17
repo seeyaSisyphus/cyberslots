@@ -44,12 +44,14 @@ describe('ClaudeSubagents', () => {
     subagents.accumulateHeldResult({ inputTokens: 100, outputTokens: 20, apiCalls: 1 }, 500);
 
     subagents.handleTaskNotification({
-      task_id: 'task-1',
+      subtype: 'task_notification',
+      taskId: 'task-1',
       status: 'completed',
       summary: 'Found 2 issues',
-      usage: { total_tokens: 120, tool_uses: 3, duration_ms: 450 },
+      totalTokens: 120,
+      toolUses: 3,
+      durationMs: 450,
     });
-
     const settled = events.find((e) => e.type === 'tool.upsert' && e.toolCallId === 'tu-1' && e.status === 'completed');
     expect(settled).toBeDefined();
     expect(subagents.closedSubagentToolUses.get('tu-1')?.stats).toEqual({

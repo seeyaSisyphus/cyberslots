@@ -321,6 +321,7 @@ export function registerIpc(
   handle(IPC.sessionExportLogs, async (e, sessionId: string) => {
     const meta = sessions.list().find((m) => m.id === sessionId);
     if (!meta) throw new Error('Session not found');
+    sessions.reportSessionIncident(sessionId, 'user-export-logs');
     return exportSessionLogBundle(
       BrowserWindow.fromWebContents(e.sender) ?? undefined,
       meta,

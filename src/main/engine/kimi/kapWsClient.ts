@@ -7,7 +7,6 @@ import WebSocket from 'ws';
 
 import type { KimiCatalogModel } from '@shared/types';
 import {
-  classifyInboundFrame,
   DialectCensusTracker,
   reportProtocolIssues,
   type CanonicalFrameSink,
@@ -23,7 +22,7 @@ import {
   KapRefreshDebouncer,
   type KapAuditSummary,
 } from './kapCommon';
-import { KAP_GLOBAL_EVENT_CATALOG } from './dialect';
+import { classifyKapWsFrame } from './kimiWireDecoder';
 import type { KapInteractionFrame } from './kapInteractionWire';
 import type { KapTranscriptIngress } from './kapTranscriptIngress';
 import type {
@@ -104,13 +103,15 @@ export class KapWsClient {
   private inboundWatchdog: ReturnType<typeof setTimeout> | undefined;
   private transcriptTick: NodeJS.Timeout | undefined;
   private readonly globalRefresh: KapRefreshDebouncer;
-  readonly globalDialectCensus = new DialectCensusTracker('kimi');
+  readonly globalDialectCensus: DialectCensusTracker;
 
   constructor(
     private readonly host: KapWsClientHost,
     private readonly openWebSocket: KimiWireSocketFactory,
     private readonly transcriptIngress: Pick<KapTranscriptIngress, 'onTick'>,
+    dialectCensus = new DialectCensusTracker('kimi'),
   ) {
+    this.globalDialectCensus = dialectCensus;
     this.globalRefresh = new KapRefreshDebouncer({
       debounceMs: GLOBAL_REFRESH_DEBOUNCE_MS,
       merge: mergeGlobalPayload,
@@ -436,7 +437,12 @@ export class KapWsClient {
     if (this.host.isDisposed() || this.terminatedByEngine) return;
     const type = String(msg.type ?? '');
     const payload = (asRecord(msg.payload) ?? {}) as Json;
-
+    if (type) {
+      const wsIssues = classifyKapWsFrame(type, msg, 'ws', this.globalDialectCensus);
+      if (wsIssues.issues.length > 0 && msg.session_id !== KAP_GLOBAL_SESSION_ID && msg.session_id !== '*') {
+        reportProtocolIssues(wsIssues.issues);
+      }
+    }
     if (type === 'server_hello') {
       this.wire = selectKapWire({ meta: this.lastMeta, legacyHello: true, gen: this.wireGen });
       this.host.audit('transport-unsupported', { kind: 'server_hello' });
@@ -512,6 +518,7 @@ export class KapWsClient {
 
   private onGlobalEvent(type: string, p: Json): void {
     if (this.host.isDisposed() || this.terminatedByEngine) return;
+    reportProtocolIssues(classifyKapWsFrame(type, p, 'global', this.globalDialectCensus).issues);
     switch (type) {
       case 'event.model_catalog.changed': {
         this.globalRefresh.schedule(type, p, async (payload) => {
@@ -575,18 +582,8 @@ export class KapWsClient {
         this.host.onSessionTerminated(type === 'event.session.archived');
         return;
       }
-      default: {
-        const cls = classifyInboundFrame(
-          KAP_GLOBAL_EVENT_CATALOG,
-          type,
-          { kind: type } satisfies KapAuditSummary,
-          {
-            census: this.globalDialectCensus,
-            issueDetail: `kap-global:${type}`,
-          },
-        );
-        if (cls.result.issues.length > 0) reportProtocolIssues(cls.result.issues);
-      }
+      default:
+        return;
     }
   }
 }

@@ -41,22 +41,19 @@ import {
 } from './subagentMeta';
 import {
   agentDisplayName,
-  codexUserMessageText,
   DEFAULT_AGENT_ROLE,
-  mapItemStatus,
   readRolloutText,
   SUBAGENT_META_MAX_PAGES,
   SUBAGENT_META_PAGE_SIZE,
   SUBAGENT_META_TIMEOUT_MS,
   SUBAGENT_PROGRESS_LINE_TAIL,
-  toBreakdown,
   V1_ONLY_COLLAB_TOOLS,
   V2_ONLY_COLLAB_TOOLS,
   lastLine,
   type CodexJson,
   type SubagentCard,
 } from './codexWire';
-
+import type { CodexDecodedItem, CodexDecodedSubagentEvent } from './dialect';
 export type CodexBgEmitPayload = Parameters<ConstructorParameters<typeof BackgroundLedger>[0]['emit']>[0];
 
 export interface CodexSubagentsHost {
@@ -157,106 +154,85 @@ export class CodexSubagents {
     this.subagentMetaPending.clear();
   }
 
-  subagentTagFor(params: CodexJson): string {
-    const reqThread = String(params.threadId ?? '');
+  subagentTagForThread(reqThread: string): string {
     const parentThread = this.host.getThreadId();
     return reqThread && parentThread && reqThread !== parentThread
       ? `[${agentDisplayName(this.subagentCards.get(reqThread)?.path ?? '')}] `
       : '';
   }
 
-  onSubagentNotification(thread: string, method: string, params: CodexJson): void {
-    switch (method) {
-      case 'thread/started': {
-        const info = params.thread as CodexJson | undefined;
-        const sourceJson = info?.source as CodexJson | undefined;
-        const subAgentSource = sourceJson?.subAgent as CodexJson | undefined;
-        if (String(subAgentSource?.other ?? '') === 'guardian') {
+  onSubagentEvent(thread: string, event: CodexDecodedSubagentEvent): void {
+    switch (event.kind) {
+      case 'thread.started': {
+        if (event.isGuardian) {
           this.guardianThreads.add(thread);
           return;
         }
-        const role = info?.agentRole;
-        this.setSubagentRole(thread, role == null || role === '' ? undefined : String(role));
-        if (typeof info?.preview === 'string' && info.preview.trim()) {
-          this.attachSubagentTaskPrompt(thread, info.preview.trim(), { truncated: true });
+        this.setSubagentRole(thread, event.agentRole);
+        if (event.preview) {
+          this.attachSubagentTaskPrompt(thread, event.preview, { truncated: true });
         }
         return;
       }
-      case 'turn/started': {
+      case 'turn.started': {
         const subCard = this.subagentCard(thread);
-        const subStartedTurn = params.turn as CodexJson | undefined;
-        if (subStartedTurn?.id) subCard.codexTurnId = String(subStartedTurn.id);
+        if (event.codexTurnId) subCard.codexTurnId = event.codexTurnId;
         return;
       }
-      case 'thread/tokenUsage/updated': {
-        const subUsage = params.tokenUsage as CodexJson | undefined;
-        const subTotalNow = toBreakdown(subUsage?.total as CodexJson | undefined);
-        if (subTotalNow) {
+      case 'tokenUsage.updated': {
+        if (event.totalBreakdown) {
           const subCard = this.subagentCard(thread);
-          if (subUsage?.last) subCard.apiCalls += 1;
+          if (event.hasLast) subCard.apiCalls += 1;
           if (!subCard.usageBaseline) {
-            const lastBd = toBreakdown(subUsage?.last as CodexJson | undefined);
-            subCard.usageBaseline = lastBd ? diffBreakdown(subTotalNow, lastBd) : subTotalNow;
+            subCard.usageBaseline = event.lastBreakdown
+              ? diffBreakdown(event.totalBreakdown, event.lastBreakdown)
+              : event.totalBreakdown;
           }
-          subCard.usageAccum = diffBreakdown(subTotalNow, subCard.usageBaseline);
+          subCard.usageAccum = diffBreakdown(event.totalBreakdown, subCard.usageBaseline);
         }
         return;
       }
-      case 'item/agentMessage/delta': {
+      case 'text.delta': {
         this.freezeSubagentTaskPrompt(thread);
         const card = this.subagentCard(thread);
-        const delta = String(params.delta ?? '');
-        card.textBuf += delta;
+        card.textBuf += event.delta;
         const line = lastLine(card.textBuf.slice(-SUBAGENT_PROGRESS_LINE_TAIL));
         if (line) card.stream.setLine(line);
-        card.stream.pushText(delta, { line: false });
+        card.stream.pushText(event.delta, { line: false });
         return;
       }
-      case 'item/reasoning/summaryTextDelta':
-      case 'item/reasoning/textDelta': {
+      case 'thinking.delta': {
         this.freezeSubagentTaskPrompt(thread);
         const card = this.subagentCard(thread);
-        const delta = String(params.delta ?? '');
-        card.thinkBuf = (card.thinkBuf + delta).slice(-1000);
+        card.thinkBuf = (card.thinkBuf + event.delta).slice(-1000);
         const line = lastLine(card.thinkBuf);
         if (line) card.stream.setLine(line);
-        card.stream.pushThink(delta, { line: false });
+        card.stream.pushThink(event.delta, { line: false });
         return;
       }
-      case 'item/started': {
-        const item = params.item as CodexJson | undefined;
-        if (item?.type === 'userMessage') {
-          const text = codexUserMessageText(item);
-          if (text) this.attachSubagentTaskPrompt(thread, text);
-          return;
-        }
+      case 'item.started.userMessage': {
+        if (event.text) this.attachSubagentTaskPrompt(thread, event.text);
+        return;
+      }
+      case 'item.started.commandExecution': {
         this.freezeSubagentTaskPrompt(thread);
-        if (item?.type === 'commandExecution') {
-          const cmd =
-            shellCommandLabel(String(item.command ?? ''), { cwd: this.host.getCwd() }).split(/\r?\n/, 1)[0]?.trim() ??
-            '';
-          const card = this.subagentCard(thread);
-          if (cmd) card.stream.setLine(`⚙ ${cmd}`, { force: true });
-          card.stream.pushToolCall({
-            text: cmd || String(item.command ?? 'command'),
-            input: String(item.command ?? ''),
-            toolCallId: String(item.id ?? '') || undefined,
-            toolKind: 'execute',
-          });
-        }
+        const cmd = shellCommandLabel(event.command, { cwd: this.host.getCwd() }).split(/\r?\n/, 1)[0]?.trim() ?? '';
+        const card = this.subagentCard(thread);
+        if (cmd) card.stream.setLine(`⚙ ${cmd}`, { force: true });
+        card.stream.pushToolCall({
+          text: cmd || event.command || 'command',
+          input: event.command,
+          toolCallId: event.id || undefined,
+          toolKind: 'execute',
+        });
         return;
       }
-      case 'item/completed': {
-        const item = params.item as CodexJson | undefined;
-        const itemId = String(item?.id ?? '');
-        if (item?.type === 'commandExecution' && itemId) {
-          const out = String(item.aggregatedOutput ?? '');
-          this.subagentCard(thread).stream.patchTool(itemId, { output: out, ok: true });
-        }
+      case 'item.completed.commandExecution': {
+        this.subagentCard(thread).stream.patchTool(event.id, { output: event.aggregatedOutput, ok: true });
         return;
       }
-      case 'turn/completed': {
-        const status = String((params.turn as CodexJson | undefined)?.status ?? 'completed');
+      case 'turn.completed': {
+        const status = event.status;
         this.closeSubagentCard(
           thread,
           status === 'completed'
@@ -268,25 +244,22 @@ export class CodexSubagents {
         this.releaseBackgroundAgent(thread);
         return;
       }
-      default:
+      case 'ignored':
         return;
     }
   }
 
-  handleCollabToolCall(item: CodexJson, id: string, turnId: number): void {
-    const tool = String(item.tool ?? '');
+  handleCollabToolCall(item: Extract<CodexDecodedItem, { kind: 'collabToolCall' }>): void {
+    const { id, turnId, tool, status, receiverThreadIds, prompt, model: engineModel } = item;
     this.noteCollabTool(tool);
     if (tool === 'spawn_agent') {
-      const receivers = Array.isArray(item.receiverThreadIds) ? (item.receiverThreadIds as unknown[]) : [];
-      const taskPrompt = this.host.captureTaskPrompt(item.prompt);
-      const engineModel = item.model == null ? undefined : String(item.model);
+      const taskPrompt = this.host.captureTaskPrompt(prompt);
       const modelId = this.host.getModelId();
       const fallbackModel = engineModel ?? (modelId || undefined);
       const subagentMeta: { model: string; modelSource: 'engine' | 'inherited' } | undefined = fallbackModel
         ? { model: fallbackModel, modelSource: engineModel ? 'engine' : 'inherited' }
         : undefined;
-      for (const r of receivers) {
-        const thread = String(r);
+      for (const thread of receiverThreadIds) {
         this.subagentCard(thread, subagentMeta, taskPrompt);
         this.countBackgroundAgent(thread);
         this.ensureSubagentMeta(thread);
@@ -300,19 +273,19 @@ export class CodexSubagents {
         mode: 'patch',
         title: `Agent ${tool}`,
         toolKind: 'other',
-        status: mapItemStatus(String(item.status ?? 'inProgress')),
+        status,
       },
       { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
     );
   }
 
-  handleSubAgentActivity(item: CodexJson, turnId: number): void {
-    const agentThread = String(item.agentThreadId ?? '');
+  handleSubAgentActivity(item: Extract<CodexDecodedItem, { kind: 'subAgentActivity' }>, turnId: number): void {
+    const agentThread = item.agentThreadId;
     if (!agentThread) return;
-    const kind = String(item.kind ?? '');
+    const kind = item.activityKind;
     if (kind === 'started') {
       const card = this.subagentCard(agentThread);
-      const path = String(item.agentPath ?? '');
+      const path = item.agentPath;
       this.countBackgroundAgent(agentThread, path ? agentDisplayName(path) : undefined);
       if (path && card.path !== path) {
         card.path = path;
@@ -330,7 +303,6 @@ export class CodexSubagents {
       this.releaseBackgroundAgent(agentThread);
     }
   }
-
   ensureSubagentMeta(thread: string): void {
     if (!thread || this.host.isDisposed()) return;
     if (this.subagentMetaDone.has(thread)) return;

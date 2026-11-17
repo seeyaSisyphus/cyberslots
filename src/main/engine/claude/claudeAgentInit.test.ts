@@ -54,7 +54,7 @@ describe('ClaudeAgentInit', () => {
       const reqId = String(sent[0]!.request_id);
       expect(reqId.startsWith('agents-init-')).toBe(true);
 
-      expect(init.handleAgentsInitResponse(reqId, { subtype: 'success' })).toBe(true);
+      expect(init.handleAgentsInitResponse(reqId, 'success')).toBe(true);
       expect(events).toContainEqual({ type: 'subagents.update', applied: true, key: init.appliedAgentsKey!, degraded: false });
 
       // Timeout must not emit degraded=true after ACK arrived.
@@ -71,8 +71,8 @@ describe('ClaudeAgentInit', () => {
 
   it('reports failed/invalid MCP servers once per generation', () => {
     const { init, events } = setup();
-    init.reportMcpStatus([{ name: 'bad', status: 'failed' }], [{ name: 'broken' }]);
-    init.reportMcpStatus([{ name: 'bad', status: 'failed' }], []);
+    init.reportMcpStatus(['bad'], ['broken']);
+    init.reportMcpStatus(['bad'], []);
     const errs = events.filter((e) => e.type === 'error');
     expect(errs).toHaveLength(1);
     expect((errs[0] as { message: string }).message).toContain('bad');

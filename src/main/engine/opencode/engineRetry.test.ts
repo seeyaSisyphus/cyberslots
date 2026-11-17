@@ -27,11 +27,11 @@ function harness() {
   };
 }
 
-const retry = (assistantMessageID = 'm1') => ({
-  assistantMessageID,
+const retry = (assistantMessageId = 'm1') => ({
+  assistantMessageId,
   attempt: 2,
-  at: 31_000,
-  error: { message: 'queued' },
+  nextAt: 31_000,
+  message: 'queued',
 });
 
 describe('EngineRetryTracker', () => {
@@ -63,11 +63,11 @@ describe('EngineRetryTracker', () => {
     expect((notices()[0] as { text: string }).text).toContain('queued');
     expect((notices()[0] as { text: string }).text).toContain('2/11');
     // 同一链的第 3 次尝试：只更新重试态，不再公告
-    h.tracker.scheduled({ ...retry('m9'), attempt: 3, error: { message: 'queued again' } });
+    h.tracker.scheduled({ ...retry('m9'), attempt: 3, message: 'queued again' });
     expect(notices()).toHaveLength(1);
     // 结算后同回合再起一条新链：重新公告（新故障必须有新信号）
-    h.tracker.stepStarted({ assistantMessageID: 'm9' });
-    h.tracker.scheduled({ ...retry('m10'), attempt: 1, error: { message: 'boom' } });
+    h.tracker.stepStarted('m9');
+    h.tracker.scheduled({ ...retry('m10'), attempt: 1, message: 'boom' });
     expect(notices()).toHaveLength(2);
     expect((notices()[1] as { text: string }).text).toContain('1/11');
   });
@@ -75,7 +75,7 @@ describe('EngineRetryTracker', () => {
   it('契约 425：无失败原因时公告仍给出重试进度（不吞掉信号）', () => {
     const h = harness();
     h.setTurnId(11);
-    h.tracker.scheduled({ attempt: 4 });
+    h.tracker.scheduled({ attempt: 4, message: '' });
     const notices = h.events.filter((e) => e.type === 'system.notice') as Array<{ text: string }>;
     expect(notices).toHaveLength(1);
     expect(notices[0]!.text).toContain('4/11');
@@ -85,10 +85,10 @@ describe('EngineRetryTracker', () => {
     const h = harness();
     h.setTurnId(3);
     h.tracker.scheduled(retry('current'));
-    h.tracker.stepStarted({ assistantMessageID: 'late-old-message' });
+    h.tracker.stepStarted('late-old-message');
     expect(h.events.filter((e) => e.type === 'turn.retry.recovered')).toHaveLength(0);
-    h.tracker.stepStarted({ assistantMessageID: 'current' });
-    h.tracker.stepStarted({ assistantMessageID: 'current' });
+    h.tracker.stepStarted('current');
+    h.tracker.stepStarted('current');
     const recovered = h.events.filter((e) => e.type === 'turn.retry.recovered');
     expect(recovered).toHaveLength(1);
     expect(recovered[0]).toMatchObject({ turnId: 3, retryId: 'opencode-retry-3', attempts: 2 });
@@ -99,11 +99,11 @@ describe('EngineRetryTracker', () => {
     h.setTurnId(4);
     h.tracker.scheduled(retry('old'));
     h.tracker.scheduled({ ...retry('new'), attempt: 3 });
-    h.tracker.stepStarted({ assistantMessageID: 'old' });
+    h.tracker.stepStarted('old');
     expect(h.events.some((e) => e.type === 'turn.retry.recovered')).toBe(false);
-    h.tracker.stepStarted({ assistantMessageID: 'new' });
+    h.tracker.stepStarted('new');
     h.tracker.scheduled(retry('without-step-id'));
-    h.tracker.stepStarted({});
+    h.tracker.stepStarted();
     expect(h.events.filter((e) => e.type === 'turn.retry.recovered')).toHaveLength(2);
   });
 
@@ -118,8 +118,7 @@ describe('EngineRetryTracker', () => {
     expect(h.events.at(-1)).toMatchObject({ type: 'turn.retry.cancelled', retryId: 'opencode-retry-5' });
     h.tracker.scheduled(retry());
     h.tracker.clear();
-    h.tracker.stepStarted({ assistantMessageID: 'm1' });
-    h.tracker.settle('recovered');
+    h.tracker.stepStarted('m1');
     expect(h.events.filter((e) => e.type === 'turn.retry.recovered')).toHaveLength(0);
   });
 });

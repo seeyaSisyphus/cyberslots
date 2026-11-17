@@ -534,3 +534,10 @@ export const decodePiWireResult: PureWireDecoder<unknown, PiWireDecodeContext> =
   const { frames, issues } = decodePiWireRecordWithIssues(raw, context);
   return { intents: frames, issues };
 };
+
+export {
+  decodePiEventInbound,
+  decodePiUiInbound,
+  type PiDecodedEventInbound,
+  type PiDecodedUiInbound,
+} from './dialectInbound';

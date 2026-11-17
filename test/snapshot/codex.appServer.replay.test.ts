@@ -68,6 +68,7 @@ import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   listScenarios,
   normalizeTokens,
   readExpected,
@@ -1359,6 +1360,7 @@ for (const scenario of SCENARIOS) {
       expect(run.report.violations).toEqual([]);
       expect(run.report.openTurns).toEqual([]);
       expect(run.driver.errors).toEqual([]);
+      assertBuildStreamProjection(run.driver.messages, run.driver.remoteMessages, `codex/${scenario}`);
 
       // ---- 结构层（expected.json） --------------------------------------------
       if (mode === 'refresh') {

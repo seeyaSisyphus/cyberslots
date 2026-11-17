@@ -35,7 +35,7 @@ import { pathToFileURL } from 'node:url';
 const ROOT = process.cwd();
 const SNAPSHOTS = join(ROOT, 'test', 'snapshots');
 /** 只扫夹具的三种产物；不扫临时目录、不扫 .dev（那里是候选区，另行清理）。 */
-const FIXTURE_FILES = new Set(['wire.jsonl', 'snapshot.json', 'expected.json']);
+const FIXTURE_FILES = new Set(['wire.jsonl', 'snapshot.json', 'expected.json', 'incident.json']);
 
 /** 规则表：name → 正则。顺序只在报告里影响可读性，不影响判定（全部规则都跑）。 */
 export const RULES = Object.freeze({

@@ -204,10 +204,9 @@ function maxBreakdown(a: UsageBreakdown, b: UsageBreakdown): UsageBreakdown {
  * **下一条 result** 上）。result.usage/num_turns 看不见它们，但增量看得见 ——
  * 吞帧可以，账不能丢：转进后台携带池，由编排层 `takeBackgroundUsage` 冲账。
  */
-export function absorbResultDelta(ev: Record<string, unknown>, target: TurnUsageAccumulator): void {
-  const raw = ev.model_usage_since_last_result;
-  if (!raw || typeof raw !== 'object') return;
-  for (const [model, mu] of Object.entries(raw as ModelUsageMap)) {
+export function absorbResultDelta(usageDelta: ModelUsageMap | undefined, target: TurnUsageAccumulator): void {
+  if (!usageDelta || typeof usageDelta !== 'object') return;
+  for (const [model, mu] of Object.entries(usageDelta)) {
     const breakdown = readModelBreakdown(mu);
     if (!isZeroBreakdown(breakdown)) target.add(breakdown, { model });
   }

@@ -43,10 +43,12 @@ import {
 import {
   assertScenarioOutcome,
   bindScenarioAnswerer,
+  clipJourneyStages,
   createScenarioObserver,
   errorDigest,
   registerScenarioDefinitions,
   runCompactPhase,
+  runJourneyPhases,
   runResumePhases,
   runScenario,
 } from './engine-recorders/observer.mjs';
@@ -84,6 +86,7 @@ export {
   assertOutputWritable,
   assertRequiredChannels,
   assertScenarioOutcome,
+  clipJourneyStages,
   atomicWriteFile,
   base64LengthOf,
   bindScenarioAnswerer,
@@ -102,6 +105,7 @@ export {
   runCompactPhase,
   runPreflightProbe,
   runResumePhases,
+  runJourneyPhases,
   runScenario,
   runSelftest,
   sanitizeBody,
@@ -259,6 +263,11 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'Use your native todowrite tool right now to record a two-item todo list ' +
       '(one in_progress item and one pending item), then reply with exactly WIRE_TODO_OK and finish. ' +
       'Do not use any other tools.',
+  }),
+  journey: Object.freeze({
+    prompt:
+      'Execute this multi-stage workflow cleanly: first write WIRE_EDIT.txt with WIRE_EDIT_OK, ' +
+      'then run any requested background/subagent/question steps, and reply WIRE_JOURNEY_OK.',
   }),
 });
 

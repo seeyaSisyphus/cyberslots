@@ -20,29 +20,19 @@ import { isWorkflowToolName } from '../workflowView';
 import type { ClaudeAgentInit } from './claudeAgentInit';
 import type { ClaudeSubagents } from './claudeSubagents';
 import {
-  backgroundTaskTitle,
   boundedSetAdd,
-  extractAgentOutputMeta,
-  isSubagentTool,
-  mapToolKind,
   MAX_EMITTED_TOOL_IDS,
   MAX_SUBAGENT_TOOL_IDS,
   MAX_TOOL_SUMMARIES,
   normalizeTodoStatus,
-  num,
-  str,
-  toolInputContent,
-  toolSubject,
   toSubagentMeta,
 } from './claudeWire';
+import type {
+  ClaudeDecodedEvent,
+  ClaudeDecodedMessageBlock,
+} from './claudeWireDecoder';
 import type { ClaudeWorkflows } from './claudeWorkflows';
-import { extractResultText } from './resultText';
 import { callMatchKey } from './resultUsage';
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-}
-
 export interface ClaudeMessageRouterHost {
   readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
@@ -132,17 +122,10 @@ export class ClaudeMessageRouter {
 
   // ------------------------------------------------ tool_progress & summary
 
-  handleToolProgress(ev: Record<string, unknown>): void {
-    const toolUseId = str(ev.tool_use_id);
-    const parentId = str(ev.parent_tool_use_id);
-    const retryRaw = asRecord(ev.subagent_retry);
-    const retry = retryRaw
-      ? {
-          attempt: num(retryRaw.attempt) ?? 0,
-          maxRetries: num(retryRaw.max_retries) ?? 0,
-          ...(num(retryRaw.retry_delay_ms) !== undefined ? { delayMs: num(retryRaw.retry_delay_ms) } : {}),
-        }
-      : undefined;
+  handleToolProgress(ev: Extract<ClaudeDecodedEvent, { kind: 'tool_progress' }>): void {
+    const toolUseId = ev.toolUseId;
+    const parentId = ev.parentId;
+    const retry = ev.retry;
 
     if (parentId) {
       if (retry) {
@@ -162,11 +145,7 @@ export class ClaudeMessageRouter {
       return;
     }
 
-    const seconds = num(ev.elapsed_time_seconds);
-    const elapsedSec =
-      seconds != null && Number.isFinite(seconds) && seconds >= 0 && seconds <= 86_400
-        ? Math.floor(seconds)
-        : undefined;
+    const elapsedSec = ev.elapsedSec;
     const prev = this.toolProgressSeen.get(toolUseId);
     const elapsedChanged = elapsedSec !== undefined && elapsedSec !== prev;
     if (elapsedChanged) this.toolProgressSeen.set(toolUseId, elapsedSec);
@@ -213,11 +192,10 @@ export class ClaudeMessageRouter {
     });
   }
 
-  handleToolUseSummary(ev: Record<string, unknown>): void {
-    const summary = str(ev.summary)?.trim();
+  handleToolUseSummary(ev: Extract<ClaudeDecodedEvent, { kind: 'tool_use_summary' }>): void {
+    const summary = ev.summary?.trim();
     if (!summary) return;
-    const rawIds = ev.preceding_tool_use_ids;
-    const ids = Array.isArray(rawIds) ? rawIds.map((v) => String(v)) : [];
+    const ids = ev.precedingIds;
     let target: string | undefined;
     for (let i = ids.length - 1; i >= 0; i -= 1) {
       if (this.emittedToolIds.has(ids[i]!)) {
@@ -239,84 +217,58 @@ export class ClaudeMessageRouter {
 
   // ------------------------------------------------ stream_event & message
 
-  handleStreamEvent(event: Record<string, unknown> | undefined, subagentId?: string): void {
-    if (!event) return;
+  handleStreamEvent(ev: Extract<ClaudeDecodedEvent, { kind: 'stream_event' }>): void {
     if (this.host.isInternalCommandDone()) return;
     const turnId = this.host.getTurnId();
-    const etype = String(event.type ?? '');
-    if (!subagentId && (etype === 'message_start' || etype === 'message_delta')) {
-      const msg = etype === 'message_start' ? asRecord(event.message) : undefined;
-      const su = asRecord(msg ? msg.usage : event.usage);
-      const input = num(su?.input_tokens) ?? 0;
-      const cacheRead = num(su?.cache_read_input_tokens) ?? 0;
-      const cacheCreate = num(su?.cache_creation_input_tokens) ?? 0;
-      if (input + cacheRead + cacheCreate > 0) {
-        this.host.updateLastApiInputTokens(input + cacheRead + cacheCreate);
-      }
+    const subagentId = ev.subagentId;
+    if (!subagentId && ev.apiInputTokens !== undefined) {
+      this.host.updateLastApiInputTokens(ev.apiInputTokens);
     }
-    if (etype !== 'content_block_delta') return;
-    const delta = asRecord(event.delta);
-    if (!delta) return;
-    const dtype = String(delta.type ?? '');
-    if (dtype === 'text_delta') {
-      const text = String(delta.text ?? '');
-      if (text) {
-        this.turnOutputChars += text.length;
-        if (subagentId) {
-          this.host.subagents.markSubagentDelta(subagentId, 'text');
-          this.host.subagents.pushSubagentLine(subagentId, text, false, 'text', {
-            kind: 'text',
-            title: text.slice(0, 200),
-            ts: Date.now(),
-          });
-          this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
-        } else {
-          this.host.ingest({ kind: 'text.delta', turnId, text });
-        }
+    const text = ev.deltaText ?? '';
+    if (!text) return;
+    if (ev.deltaKind === 'text') {
+      this.turnOutputChars += text.length;
+      if (subagentId) {
+        this.host.subagents.markSubagentDelta(subagentId, 'text');
+        this.host.subagents.pushSubagentLine(subagentId, text, false, 'text', {
+          kind: 'text',
+          title: text.slice(0, 200),
+          ts: Date.now(),
+        });
+        this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
+      } else {
+        this.host.ingest({ kind: 'text.delta', turnId, text });
       }
-    } else if (dtype === 'thinking_delta') {
-      const text = String(delta.thinking ?? '');
-      if (text) {
-        if (subagentId) {
-          this.host.subagents.markSubagentDelta(subagentId, 'think');
-          this.host.subagents.pushSubagentLine(subagentId, text, false, 'think', {
-            kind: 'think',
-            title: text.slice(0, 200),
-            ts: Date.now(),
-          });
-          this.host.subagents.subagentStream(subagentId)?.pushThink(text, { line: false });
-        } else {
-          this.host.ingest({ kind: 'thinking.delta', turnId, text });
-        }
+    } else if (ev.deltaKind === 'thinking') {
+      if (subagentId) {
+        this.host.subagents.markSubagentDelta(subagentId, 'think');
+        this.host.subagents.pushSubagentLine(subagentId, text, false, 'think', {
+          kind: 'think',
+          title: text.slice(0, 200),
+          ts: Date.now(),
+        });
+        this.host.subagents.subagentStream(subagentId)?.pushThink(text, { line: false });
+      } else {
+        this.host.ingest({ kind: 'thinking.delta', turnId, text });
       }
     }
   }
 
-  handleMessage(
-    role: string,
-    message: Record<string, unknown> | undefined,
-    subagentId?: string,
-    structuredToolUseResult?: unknown,
-  ): void {
-    if (!message) return;
+  handleMessage(ev: Extract<ClaudeDecodedEvent, { kind: 'assistant' | 'user' }>): void {
     if (this.host.isInternalCommandDone()) return;
-    if (role === 'assistant') {
-      this.recordAssistantUsage(message, subagentId);
+    const subagentId = ev.subagentId;
+    if (ev.kind === 'assistant') {
+      this.recordAssistantUsage(ev, subagentId);
     }
     const turnId = this.host.getTurnId();
-    const content = message.content;
-    if (!Array.isArray(content)) return;
-    for (const rawBlock of content) {
-      const block = asRecord(rawBlock);
-      if (!block) continue;
-      const btype = String(block.type ?? '');
-      if (btype === 'tool_use') {
+    for (const block of ev.blocks) {
+      if (block.kind === 'tool_use') {
         this.emitToolUse(block, turnId, subagentId);
-      } else if (btype === 'tool_result') {
-        this.emitToolResult(block, turnId, subagentId, structuredToolUseResult);
-      } else if (btype === 'text' && role === 'assistant') {
+      } else if (block.kind === 'tool_result') {
+        this.emitToolResult(block, turnId, subagentId);
+      } else if (block.kind === 'text' && ev.kind === 'assistant') {
         if (subagentId && !this.host.subagents.subagentCards.get(subagentId)?.sawTextDelta) {
-          const text = String(block.text ?? '');
+          const text = block.text;
           this.host.subagents.pushSubagentLine(subagentId, text, false, 'text', {
             kind: 'text',
             title: text.slice(0, 200),
@@ -325,9 +277,9 @@ export class ClaudeMessageRouter {
           this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
         }
         return;
-      } else if (btype === 'thinking') {
+      } else if (block.kind === 'thinking') {
         if (subagentId && !this.host.subagents.subagentCards.get(subagentId)?.sawThinkDelta) {
-          const thinking = String(block.thinking ?? '');
+          const thinking = block.thinking;
           if (thinking) {
             this.host.subagents.pushSubagentLine(subagentId, thinking, false, 'think', {
               kind: 'think',
@@ -342,9 +294,12 @@ export class ClaudeMessageRouter {
     }
   }
 
-  private recordAssistantUsage(message: Record<string, unknown>, subagentId?: string): void {
-    const msgId = str(message.id);
-    const frameModel = str(message.model);
+  private recordAssistantUsage(
+    ev: Extract<ClaudeDecodedEvent, { kind: 'assistant' | 'user' }>,
+    subagentId?: string,
+  ): void {
+    const msgId = ev.messageId;
+    const frameModel = ev.frameModel;
     if (msgId && frameModel && frameModel !== '<synthetic>') {
       const base = callMatchKey(frameModel);
       let ids = this.apiCallIdsByModel.get(base);
@@ -354,11 +309,8 @@ export class ClaudeMessageRouter {
       }
       ids.add(msgId);
     }
-    const mu = asRecord(message.usage) ?? {};
-    const input = num(mu.input_tokens) ?? 0;
-    const cacheRead = num(mu.cache_read_input_tokens) ?? 0;
-    const cacheCreate = num(mu.cache_creation_input_tokens) ?? 0;
-    const output = num(mu.output_tokens) ?? 0;
+    const mu = ev.apiUsage ?? { input: 0, cacheRead: 0, cacheCreate: 0, output: 0 };
+    const { input, cacheRead, cacheCreate, output } = mu;
     if (!subagentId && input + cacheRead + cacheCreate + output > 0) {
       this.host.updateLastApiInputTokens(input + cacheRead + cacheCreate);
     }
@@ -388,44 +340,34 @@ export class ClaudeMessageRouter {
     }
   }
 
-  private emitToolUse(block: Record<string, unknown>, turnId: number, subagentId?: string): void {
-    const id = String(block.id ?? '');
+  private emitToolUse(
+    block: Extract<ClaudeDecodedMessageBlock, { kind: 'tool_use' }>,
+    turnId: number,
+    subagentId?: string,
+  ): void {
+    const { id, name, toolKind: kind, subject } = block;
     if (subagentId && id) boundedSetAdd(this.subagentToolUseIds, id, MAX_SUBAGENT_TOOL_IDS);
-    const name = String(block.name ?? '');
-    const input = asRecord(block.input) ?? {};
-    const kind = mapToolKind(name);
-    const subject = toolSubject(name, input);
     if (!subagentId) {
-      if (name === 'ExitPlanMode' || name === 'exit_plan_mode') {
-        const planText = String(input.plan ?? input.planText ?? '');
-        if (planText) this.host.ingest({ kind: 'plan.document', turnId, text: planText });
+      if (block.exitPlanText) {
+        this.host.ingest({ kind: 'plan.document', turnId, text: block.exitPlanText });
       }
-      if ((name === 'TodoWrite' || name === 'todo_write') && Array.isArray(input.todos)) {
-        const entries: PlanEntry[] = [];
-        for (const rawTodo of input.todos) {
-          const td = asRecord(rawTodo);
-          if (!td) continue;
-          entries.push({
-            content: String(td.content ?? td.activeForm ?? ''),
-            status: normalizeTodoStatus(String(td.status ?? 'pending')),
-          });
-        }
-        if (entries.length) this.host.emitPlanUpdate(turnId, entries);
+      if (block.todoEntries?.length) {
+        this.host.emitPlanUpdate(turnId, [...block.todoEntries]);
       }
     }
-    if (name === 'TaskCreate' || name === 'TaskUpdate' || name === 'TaskGet' || name === 'TaskList') {
-      this.handleTaskToolUse(id, name, input, turnId);
+    if (block.taskToolAction) {
+      this.handleTaskToolUse(id, block.taskToolAction, turnId);
       return;
     }
-    if (!subagentId && isWorkflowToolName(name)) {
-      this.host.workflows.ensureWorkflowView(id, str(input.name) || 'Workflow', str(input.description));
+    if (!subagentId && isWorkflowToolName(name) && block.workflowInput) {
+      this.host.workflows.ensureWorkflowView(id, block.workflowInput.name, block.workflowInput.description);
       this.host.workflows.emitWorkflow(id);
       return;
     }
     const baseTitle =
       kind === 'execute' && subject ? shellCommandTitle(subject, { cwd: this.host.getCwd() }) || subject : (subject ?? name);
     if (subagentId) {
-      const detail = JSON.stringify(input).slice(0, 300);
+      const detail = block.subagentSerializedInput.slice(0, 300);
       this.host.subagents.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool', {
         kind: 'tool_call',
         title: baseTitle,
@@ -435,22 +377,25 @@ export class ClaudeMessageRouter {
       this.host.subagents.subagentStream(subagentId)?.pushToolCall({
         toolCallId: id,
         toolName: name,
-        input: JSON.stringify(input),
+        input: block.subagentSerializedInput,
         toolKind: kind,
       });
       return;
     }
 
-    const isMonitor = name.toLowerCase() === 'monitor';
-    const bgTitle =
-      isSubagentTool(name) || input.run_in_background === true || isMonitor
-        ? (backgroundTaskTitle(name, input, this.host.getCwd()) ?? baseTitle)
-        : undefined;
+    const bgTitle = block.bgTitle;
     if (bgTitle) this.host.subagents.bgTaskTitles.set(id, bgTitle);
-    this.host.subagents.sniffBackgroundToolUse(id, name, input, bgTitle ?? baseTitle);
+    if (block.isMonitor || (block.isRunInBackground && (/^bash$/i.test(name) || block.isSubagent))) {
+      const settledTitle = bgTitle ?? baseTitle;
+      if (this.host.subagents.bg.register(id, { title: settledTitle })) {
+        this.host.subagents.bgSniffedToolUses.add(id);
+        this.host.subagents.bgTaskToolUses.add(id);
+        this.host.subagents.bgTaskTitles.set(id, settledTitle);
+      }
+    }
     this.toolCallSeen.add(id);
-    const cardContent = toolInputContent(name, input, this.host.captureTaskPrompt);
-    if (isMonitor && cardContent?.monitor) {
+    const cardContent = block.cardContent;
+    if (block.isMonitor && cardContent?.monitor) {
       this.host.workflows.monitorCards.set(id, {
         title: bgTitle ?? baseTitle,
         monitor: cardContent.monitor,
@@ -458,18 +403,16 @@ export class ClaudeMessageRouter {
       });
     }
     boundedSetAdd(this.emittedToolIds, id, MAX_EMITTED_TOOL_IDS);
-    const subagent = isSubagentTool(name);
-    if (subagent) {
+    if (block.isSubagent) {
       const subCard = this.host.subagents.subagentCard(id);
-      const type = str(input.subagent_type);
-      if (type && !subCard.agentType) subCard.agentType = type;
+      if (block.subagentType && !subCard.agentType) subCard.agentType = block.subagentType;
     }
     this.host.toolCards.emitOpen({
       turnId,
       toolCallId: id,
       mode: 'snapshot',
       title: subject ?? name,
-      toolKind: subagent ? 'task' : kind,
+      toolKind: block.isSubagent ? 'task' : kind,
       toolName: name,
       status: 'in_progress',
       content: cardContent,
@@ -477,24 +420,28 @@ export class ClaudeMessageRouter {
     });
   }
 
-  private handleTaskToolUse(id: string, name: string, input: Record<string, unknown>, turnId: number): void {
+  private handleTaskToolUse(
+    id: string,
+    action: NonNullable<Extract<ClaudeDecodedMessageBlock, { kind: 'tool_use' }>['taskToolAction']>,
+    turnId: number,
+  ): void {
     this.taskToolCalls.add(id);
-    if (name === 'TaskCreate') {
-      this.pendingTaskCreates.set(id, { subject: String(input.subject ?? ''), description: str(input.description) });
+    if (action.op === 'TaskCreate') {
+      this.pendingTaskCreates.set(id, { subject: action.subject, description: action.description });
       return;
     }
-    if (name === 'TaskUpdate') {
-      const taskId = str(input.taskId);
+    if (action.op === 'TaskUpdate') {
+      const taskId = action.taskId;
       if (!taskId) return;
-      const status = str(input.status);
-      const subject = str(input.subject);
+      const status = action.status;
+      const subject = action.subject;
       if (status === 'deleted') {
         this.taskEntries.delete(taskId);
       } else {
         const prev = this.taskEntries.get(taskId);
         this.taskEntries.set(taskId, {
           content: subject ?? prev?.content ?? `#${taskId}`,
-          status: status ? normalizeTodoStatus(status) : (prev?.status ?? 'pending'),
+          status: status ? (status === 'in_progress' || status === 'completed' ? status : 'pending') : (prev?.status ?? 'pending'),
         });
       }
       this.emitTasksPlan(turnId);
@@ -530,24 +477,23 @@ export class ClaudeMessageRouter {
   }
 
   private emitToolResult(
-    block: Record<string, unknown>,
+    block: Extract<ClaudeDecodedMessageBlock, { kind: 'tool_result' }>,
     turnId: number,
     subagentId?: string,
-    structuredToolUseResult?: unknown,
   ): void {
-    const id = String(block.tool_use_id ?? '');
+    const id = block.toolUseId;
     this.toolCallSeen.delete(id);
     this.toolProgressSeen.delete(id);
     this.retryToolUses.delete(id);
     if (!id) return;
-    const isError = block.is_error === true;
-    const content = extractResultText(block.content);
+    const isError = block.isError;
+    const content = block.text;
     if (this.taskToolCalls.delete(id)) {
       if (!isError && content) this.applyTaskResult(id, content, turnId);
       else this.pendingTaskCreates.delete(id);
       return;
     }
-    if (this.host.workflows.handleWorkflowToolResult(id, isError, content, structuredToolUseResult)) return;
+    if (this.host.workflows.handleWorkflowToolResult(id, isError, content, block.transcriptDir)) return;
     if (subagentId) {
       if (content) {
         this.host.subagents.pushSubagentLine(subagentId, `↳ ${content.slice(0, 120)}`, true, 'tool', {
@@ -564,7 +510,7 @@ export class ClaudeMessageRouter {
       }
       return;
     }
-    if (this.host.workflows.handleMonitorToolResult(id, turnId, isError, content, structuredToolUseResult)) return;
+    if (this.host.workflows.handleMonitorToolResult(id, turnId, isError, content, block.monitorResult)) return;
     if (isError && this.host.subagents.bgSniffedToolUses.delete(id)) {
       this.host.subagents.bgTaskTitles.delete(id);
       this.host.subagents.bgTaskToolUses.delete(id);
@@ -576,13 +522,13 @@ export class ClaudeMessageRouter {
     }
     const subCard = this.host.subagents.subagentCards.get(id);
     if (subCard) {
-      this.settleSubagentToolResult(id, subCard, block, isError, content, turnId, structuredToolUseResult);
+      this.settleSubagentToolResult(id, subCard, block, isError, content, turnId);
       return;
     }
     if (this.host.subagents.closedSubagentToolUses.has(id)) {
       const prior = this.host.subagents.closedSubagentToolUses.get(id);
       this.host.subagents.closedSubagentToolUses.delete(id);
-      const late = extractAgentOutputMeta(block, structuredToolUseResult);
+      const late = block.agentMeta;
       const pick = <T>(next: T | undefined, prev: T | undefined): T | undefined => (next !== undefined ? next : prev);
       const sub = toSubagentMeta({
         model: pick(late?.model, prior?.model),
@@ -633,13 +579,12 @@ export class ClaudeMessageRouter {
   private settleSubagentToolResult(
     id: string,
     subCard: NonNullable<ReturnType<ClaudeSubagents['subagentCards']['get']>>,
-    block: Record<string, unknown>,
+    block: Extract<ClaudeDecodedMessageBlock, { kind: 'tool_result' }>,
     isError: boolean,
     content: string | undefined,
     turnId: number,
-    structuredToolUseResult: unknown,
   ): void {
-    const meta = extractAgentOutputMeta(block, structuredToolUseResult);
+    const meta = block.agentMeta;
     if (meta) {
       if (meta.model) subCard.model = meta.model;
       if (meta.modelsUsed?.length) subCard.modelsUsed = meta.modelsUsed;
@@ -653,16 +598,8 @@ export class ClaudeMessageRouter {
       }
     }
     this.host.agentInit.auditSubagentModelDrift(id, subCard);
-    const structured = asRecord(structuredToolUseResult) ?? {};
-    const structuredStatus = typeof structured.status === 'string' ? structured.status : '';
-    const structuredSyncResult =
-      structured.isAsync !== true &&
-      structuredStatus !== 'async_launched' &&
-      (structuredStatus === 'completed' ||
-        structuredStatus === 'failed' ||
-        Object.prototype.hasOwnProperty.call(structured, 'agentId'));
-    const explicitAsyncReceipt = !structuredSyncResult && (content ?? '').startsWith('Async agent launched successfully');
-    if (this.host.subagents.asyncTaskIds.has(id) || explicitAsyncReceipt) {
+    const explicitAsyncReceipt = !block.structuredSyncResult && (content ?? '').startsWith('Async agent launched successfully');
+    if (this.host.subagents.asyncTaskIds.has(id) || block.structuredAsyncLaunched || explicitAsyncReceipt) {
       this.host.subagents.asyncTaskIds.add(id);
       if (explicitAsyncReceipt) this.host.subagents.bgTaskToolUses.add(id);
       if (meta?.outputFile && meta.canReadOutputFile !== false) this.host.subagents.startOutputPolling(id, meta.outputFile);

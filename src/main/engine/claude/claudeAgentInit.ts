@@ -21,7 +21,6 @@ import {
   effectiveClaudeMode,
   KNOWN_CLAUDE_CAPABILITIES,
   KNOWN_CLAUDE_TOOLS,
-  str,
   toSubagentMeta,
 } from './claudeWire';
 import {
@@ -254,7 +253,7 @@ export class ClaudeAgentInit {
   }
 
   /** initialize 的 control_response 处理（返回 true 表示已消费 agents-init-*）。 */
-  handleAgentsInitResponse(requestId: string, response: Record<string, unknown> | undefined): boolean {
+  handleAgentsInitResponse(requestId: string, subtype: string | undefined): boolean {
     if (!requestId.startsWith('agents-init-')) return false;
     if (!this.agentInitRequests.delete(requestId)) return true;
     if (this.agentInitAckFor === requestId) {
@@ -263,14 +262,13 @@ export class ClaudeAgentInit {
       this.agentInitAckTimer = undefined;
       this.agentInitAckFor = undefined;
     }
-    const ok = response?.subtype === 'success';
-    const key = this.appliedAgentsKey ?? this.agentsKey(this.subagentDefs);
+    const ok = subtype === 'success';
     log[ok ? 'info' : 'warn'](
       'engine.claude',
       ok ? 'subagent initialize acknowledged' : 'subagent initialize rejected',
-      { requestId, subtype: String(response?.subtype ?? '') },
+      { requestId, subtype: subtype ?? '' },
     );
-    this.host.emitSubagentsUpdate({ applied: true, key, degraded: !ok });
+    this.host.emitSubagentsUpdate({ applied: true, key: this.appliedAgentsKey ?? this.agentsKey(this.subagentDefs), degraded: !ok });
     if (!ok) {
       this.host.ingest({
         kind: 'system.notice',
@@ -295,22 +293,25 @@ export class ClaudeAgentInit {
   }
 
   /** `system/init` 运行时面审计（契约 282：上游新增能力必须可见）。 */
-  auditInitSurface(ev: Record<string, unknown>): void {
-    for (const raw of Array.isArray(ev.tools) ? ev.tools : []) {
-      const name = typeof raw === 'string' ? raw : raw && typeof raw === 'object' && 'name' in raw ? str(raw.name) : undefined;
+  auditInitSurface(init: {
+    readonly tools: readonly string[];
+    readonly capabilities: readonly string[];
+    readonly permissionMode?: string;
+    readonly cwd?: string;
+  }): void {
+    for (const name of init.tools) {
       if (!name || name.startsWith('mcp__')) continue;
       if (!KNOWN_CLAUDE_TOOLS.has(name)) this.recordSurfaceDrift(`init.tools:+${name}`);
     }
-    for (const raw of Array.isArray(ev.capabilities) ? ev.capabilities : []) {
-      const cap = String(raw ?? '');
+    for (const cap of init.capabilities) {
       if (cap && !KNOWN_CLAUDE_CAPABILITIES.has(cap)) this.recordSurfaceDrift(`init.capabilities:+${cap}`);
     }
-    const reportedMode = str(ev.permissionMode);
+    const reportedMode = init.permissionMode;
     const expectedMode = effectiveClaudeMode(this.host.getMode(), this.host.getPlan());
     if (reportedMode && this.host.getPendingModePushCount() === 0 && reportedMode !== expectedMode) {
       this.recordSurfaceDrift(`init.permissionMode:${reportedMode}!=${expectedMode}`);
     }
-    const reportedCwd = str(ev.cwd);
+    const reportedCwd = init.cwd;
     const cwd = this.host.getCwd();
     if (reportedCwd && cwd && canonicalPathKey(reportedCwd) !== canonicalPathKey(cwd)) {
       this.recordSurfaceDrift(`init.cwd:${reportedCwd}`);
@@ -325,14 +326,8 @@ export class ClaudeAgentInit {
   }
 
   /** MCP 连接失败 / 无效配置提示（每代 spawn 只发一次，init 每回合重发防刷屏）。 */
-  reportMcpStatus(rawServers: unknown, rawErrors: unknown): void {
+  reportMcpStatus(failed: readonly string[], invalid: readonly string[]): void {
     if (this.mcpFailureReported) return;
-    const failed = (Array.isArray(rawServers) ? rawServers : [])
-      .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object' && 'status' in s && String(s.status ?? '') === 'failed')
-      .map((s) => String(s.name ?? '?'));
-    const invalid = (Array.isArray(rawErrors) ? rawErrors : [])
-      .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object')
-      .map((e) => String(e.name ?? '?'));
     if (!failed.length && !invalid.length) return;
     this.mcpFailureReported = true;
     const parts: string[] = [];

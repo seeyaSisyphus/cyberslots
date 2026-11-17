@@ -11,6 +11,13 @@ import { ClaudeResultRouter } from './claudeResultRouter';
 import { ClaudeSubagents } from './claudeSubagents';
 import { ClaudeSystemRouter } from './claudeSystemRouter';
 import { ClaudeWorkflows } from './claudeWorkflows';
+import { decodeClaudeInboundObject, type ClaudeDecodedResult } from './claudeWireDecoder';
+
+function decodeResult(raw: Record<string, unknown>): ClaudeDecodedResult {
+  const out = decodeClaudeInboundObject(raw).event;
+  if (out.kind !== 'result') throw new Error(`expected result event, got ${out.kind}`);
+  return out;
+}
 
 function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasResumeId?: boolean }) {
   const events: EngineEvent[] = [];
@@ -186,27 +193,31 @@ describe('ClaudeResultRouter', () => {
       internalText = t;
       goalRuntime.internalCommandDone = undefined;
     };
-    resultRouter.handleResult({
-      type: 'result',
-      subtype: 'success',
-      result: 'effort set',
-      modelUsage: { 'claude-sonnet-4-6': { inputTokens: 1000, outputTokens: 50, contextWindow: 200000 } },
-    });
+    resultRouter.handleResult(
+      decodeResult({
+        type: 'result',
+        subtype: 'success',
+        result: 'effort set',
+        modelUsage: { 'claude-sonnet-4-6': { inputTokens: 1000, outputTokens: 50, contextWindow: 200000 } },
+      }),
+    );
     expect(internalText).toBe('effort set');
     expect(resultRouter.lastModelUsage.has('claude-sonnet-4-6')).toBe(true);
     expect(getTurnDoneCount()).toBe(0);
 
-    resultRouter.handleResult({
-      type: 'result',
-      subtype: 'success',
-      num_turns: 2,
-      duration_ms: 850,
-      total_cost_usd: 0.02,
-      usage: { input_tokens: 400, output_tokens: 100 },
-      model_usage_since_last_result: {
-        'claude-sonnet-4-6': { inputTokens: 400, outputTokens: 100, contextWindow: 200000 },
-      },
-    });
+    resultRouter.handleResult(
+      decodeResult({
+        type: 'result',
+        subtype: 'success',
+        num_turns: 2,
+        duration_ms: 850,
+        total_cost_usd: 0.02,
+        usage: { input_tokens: 400, output_tokens: 100 },
+        model_usage_since_last_result: {
+          'claude-sonnet-4-6': { inputTokens: 400, outputTokens: 100, contextWindow: 200000 },
+        },
+      }),
+    );
     expect(events.some((e) => e.type === 'usage.update' && e.used === 400 && e.size === 200000 && e.costUsd === 0.02)).toBe(true);
     expect(events.at(-1)).toMatchObject({ type: 'turn.ended', stopReason: 'end_turn', durationMs: 850 });
     expect(getTurnDoneCount()).toBe(1);
@@ -215,12 +226,14 @@ describe('ClaudeResultRouter', () => {
   it('holds turn when async subagents remain active', () => {
     const { resultRouter, subagents, getTurnDoneCount } = setup();
     subagents.asyncTaskIds.add('agent-tool-1');
-    resultRouter.handleResult({
-      type: 'result',
-      subtype: 'success',
-      usage: { input_tokens: 100, output_tokens: 25 },
-      duration_ms: 300,
-    });
+    resultRouter.handleResult(
+      decodeResult({
+        type: 'result',
+        subtype: 'success',
+        usage: { input_tokens: 100, output_tokens: 25 },
+        duration_ms: 300,
+      }),
+    );
     expect(subagents.turnHeld).toBe(true);
     expect(getTurnDoneCount()).toBe(0);
   });

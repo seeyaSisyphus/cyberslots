@@ -14,17 +14,19 @@ import {
   CODEX_MODEL_NOT_FOUND_ERROR_INFO,
   codexErrorCodeFromError,
   decodeCodexGoalPayload,
+  decodeCodexInboundNotification,
   decodeCodexItemToToolFrame,
   decodeCodexToolUpsertFrame,
   decodeCodexWireNotificationResult,
   decodeCodexWireNotificationToFrames,
   mapCodexItemStatus,
+  type CodexDecodedItem,
+  type CodexDecodedNotification,
   type CodexRawRecord,
   type CodexWireDecodeContext,
 } from './dialect';
-
 export type CodexDecoderJson = CodexRawRecord;
-export type { CodexWireDecodeContext };
+export type { CodexDecodedItem, CodexDecodedNotification, CodexWireDecodeContext };
 
 export {
   buildCodexPlanEntries,
@@ -32,6 +34,7 @@ export {
   CODEX_MODEL_NOT_FOUND_ERROR_INFO,
   codexErrorCodeFromError,
   decodeCodexGoalPayload,
+  decodeCodexInboundNotification,
   decodeCodexItemToToolFrame,
   decodeCodexToolUpsertFrame,
   mapCodexItemStatus,

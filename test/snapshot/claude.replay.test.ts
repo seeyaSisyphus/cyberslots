@@ -66,6 +66,7 @@ import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   listScenarios,
   normalizeTokens,
   readExpected,
@@ -1404,6 +1405,7 @@ for (const scenario of SCENARIOS) {
       expect(run.report.violations).toEqual([]);
       expect(run.report.openTurns).toEqual([]);
       expect(run.driver.errors).toEqual([]);
+      assertBuildStreamProjection(run.driver.messages, run.driver.remoteMessages, `claude/${scenario}`);
 
       // ---- 结构层（expected.json） --------------------------------------------
       if (mode === 'refresh') {

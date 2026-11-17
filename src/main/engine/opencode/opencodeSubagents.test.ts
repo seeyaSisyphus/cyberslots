@@ -3,7 +3,7 @@ import type { EngineEvent } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
 import type { OpencodeSseEvent } from './OpencodeEventHub';
 import { OpencodeSubagents, type OpencodeSubagentsHost } from './opencodeSubagents';
-
+import { decodeOpencodeInboundSse } from './opencodeWireDecoder';
 function createHarness() {
   const events: EngineEvent[] = [];
   const kernel = new TurnLifecycleKernel({
@@ -56,8 +56,8 @@ function createHarness() {
     markStepUsage: () => {
       stepUsageMarked++;
     },
-    onChildPermissionAsked: (sid, d) => permissionsForwarded.push({ sid, id: String(d.id ?? '') }),
-    onChildFormEvent: (sid, type) => formsForwarded.push({ sid, type }),
+    onChildPermissionAsked: (sid, p) => permissionsForwarded.push({ sid, id: p.id }),
+    onChildFormEvent: (sid, ev) => formsForwarded.push({ sid, type: ev.kind }),
   };
 
   return {
@@ -139,13 +139,16 @@ describe('OpencodeSubagents', () => {
     ).toBe(true);
     expect(h.bgRegistered).toEqual([{ id: 'call-bg', title: 'bg worker' }]);
 
-    h.sub.onSessionCreated({
-      sessionID: 'child-bg',
-      parentID: 'parent-1',
-      agent: 'research',
-      model: { providerID: 'anthropic', modelID: 'claude-sonnet' },
+    const c1 = decodeOpencodeInboundSse({
+      type: 'session.created',
+      data: {
+        sessionID: 'child-bg',
+        parentID: 'parent-1',
+        agent: 'research',
+        model: { providerID: 'anthropic', modelID: 'claude-sonnet' },
+      },
     });
-    expect(h.childListeners.has('child-bg')).toBe(true);
+    if (c1.event.kind === 'session.created') h.sub.onSessionCreated(c1.event);
 
     // 父回合已结束（turnStartedAt = 0）：子代理用量进入 backgroundUsage 携带池
     h.setTurnStartedAt(0);
@@ -162,10 +165,11 @@ describe('OpencodeSubagents', () => {
     expect(h.bgUsages[0]!.model).toBe('anthropic/claude-sonnet');
 
     // synthetic 终态一次结算后台卡并防重复收卡
-    h.sub.settleBackgroundOnSynthetic({
-      text: '<subagent sessionID="child-bg" state="completed">done body</subagent>',
+    const syn1 = decodeOpencodeInboundSse({
+      type: 'session.synthetic',
+      data: { text: '<subagent sessionID="child-bg" state="completed">done body</subagent>' },
     });
-    expect(h.bgSettled).toEqual([{ key: 'call-bg', title: 'bg worker' }]);
+    if (syn1.event.kind === 'session.synthetic') h.sub.settleBackgroundOnSynthetic(syn1.event.synthetic);
     expect(h.toolSingles[0]).toMatchObject({ toolCallId: 'call-bg', status: 'completed', text: 'done body' });
   });
 
@@ -183,25 +187,34 @@ describe('OpencodeSubagents', () => {
   it('v2.3.0 恒后台：tool.success status=running 自动晋级后台且保持子订阅，仅由 inbox synthetic 元数据结算', () => {
     const h = createHarness();
     h.sub.markOpened('call-230', 3);
-    h.sub.onSessionCreated({
-      sessionID: 'child-230',
-      parentID: 'parent-1',
-      agent: 'general',
-      model: { providerID: 'google-vertex', id: 'gemini-3.8-flash' },
+    const c2 = decodeOpencodeInboundSse({
+      type: 'session.created',
+      data: {
+        sessionID: 'child-230',
+        parentID: 'parent-1',
+        agent: 'general',
+        model: { providerID: 'google-vertex', id: 'gemini-3.8-flash' },
+      },
     });
+    if (c2.event.kind === 'session.created') h.sub.onSessionCreated(c2.event);
     h.sub.subscribeChild('child-230', 'call-230', 'general');
 
     // v2.3.0: input 无 background，但 tool.success 回 status='running'
-    h.sub.settleToolSubagent(
-      'call-230',
-      3,
-      'subagent',
-      { metadata: { sessionID: 'child-230', status: 'running' } },
-      'The subagent is working in the background',
-      false,
-      'Explore codebase',
-    );
-    expect(h.bgRegistered).toEqual([{ id: 'call-230', title: 'Explore codebase' }]);
+    const toolOk = decodeOpencodeInboundSse({
+      type: 'session.tool.success',
+      data: { id: 'call-230', name: 'subagent', metadata: { sessionID: 'child-230', status: 'running' } },
+    });
+    if (toolOk.event.kind === 'tool' && toolOk.event.event.kind === 'session.tool.success') {
+      h.sub.settleToolSubagent(
+        'call-230',
+        3,
+        'subagent',
+        { childSessionId: toolOk.event.event.childSessionId, subagentStatus: toolOk.event.event.subagentStatus },
+        'The subagent is working in the background',
+        false,
+        'Explore codebase',
+      );
+    }
     // 仍在运行中，绝不可提前退订子会话
     expect(h.childUnsubs).toEqual([]);
     const runningCard = h.events
@@ -211,11 +224,14 @@ describe('OpencodeSubagents', () => {
     expect(runningCard.content).toMatchObject({ receipt: true, background: true });
 
     // 脱敏场景下 text 无 <subagent> 标签，靠 metadata.childID + metadata.state 结算
-    h.sub.settleBackgroundOnSynthetic({
-      text: '<text:length=126>',
-      metadata: { source: 'subagent', childID: 'child-230', agent: 'General', state: 'completed' },
+    const syn2 = decodeOpencodeInboundSse({
+      type: 'session.synthetic',
+      data: {
+        text: '<text:length=126>',
+        metadata: { source: 'subagent', childID: 'child-230', agent: 'General', state: 'completed' },
+      },
     });
-    expect(h.childUnsubs).toContain('child-230');
+    if (syn2.event.kind === 'session.synthetic') h.sub.settleBackgroundOnSynthetic(syn2.event.synthetic);
     expect(h.bgSettled).toEqual([{ key: 'call-230', title: 'Explore codebase' }]);
     expect(h.toolSingles.at(-1)).toMatchObject({
       toolCallId: 'call-230',

@@ -367,6 +367,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     engineTurnTimeoutMin: timeoutMin(s.engineTurnTimeoutMin) ?? timeoutMin(s.claudeTurnTimeoutMin) ?? DEFAULTS.engineTurnTimeoutMin,
     engineWireRuntime:
       typeof s.engineWireRuntime === 'boolean' ? s.engineWireRuntime : DEFAULTS.engineWireRuntime,
+    ...(typeof s.flightRecorder === 'boolean' ? { flightRecorder: s.flightRecorder } : {}),
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
     browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }, DEFAULTS.browserUse),
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
@@ -676,6 +677,9 @@ export class SettingsStore {
       // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。
       clean.engineWireRuntime =
         typeof patch.engineWireRuntime === 'boolean' ? patch.engineWireRuntime : false;
+    }
+    if (patch.flightRecorder !== undefined) {
+      clean.flightRecorder = typeof patch.flightRecorder === 'boolean' ? patch.flightRecorder : undefined;
     }
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills, DEFAULTS.skills);
       if (patch.subagentRoles !== undefined) {

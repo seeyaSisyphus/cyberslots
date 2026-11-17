@@ -1,4 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false },
+}));
+
 import type { EngineEvent } from '@shared/types';
 import {
   CanonicalLifecycleKernel,

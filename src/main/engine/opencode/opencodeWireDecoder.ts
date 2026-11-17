@@ -397,3 +397,17 @@ export const decodeOpencodeWireResult: PureWireDecoder<unknown, OpencodeWireDeco
   }
   return decodeSingleOpencodeRecordResult(raw, ctx);
 };
+
+export {
+  decodeOpencodeInboundSse,
+  parseOpencodeFormFields,
+  type OpencodeDecodedFormEvent,
+  type OpencodeDecodedFormField,
+  type OpencodeDecodedPermissionAsked,
+  type OpencodeDecodedSseEvent,
+  type OpencodeDecodedSyntheticPayload,
+  type OpencodeDecodedToolEvent,
+  type OpencodeInboundDecodeContext,
+  type OpencodeInboundDecodeOutcome,
+  type OpencodeTokenBucket,
+} from './dialectInbound';

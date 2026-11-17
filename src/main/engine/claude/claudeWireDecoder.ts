@@ -334,3 +334,21 @@ export function decodeClaudeWireResult(
   }
   return decodeSingleClaudeRecordResult(record, ctx);
 }
+
+export {
+  decodeClaudeInboundObject,
+  type ClaudeDecodedActiveGoal,
+  type ClaudeDecodedCommandLifecycle,
+  type ClaudeDecodedControlRequest,
+  type ClaudeDecodedEvent,
+  type ClaudeDecodedMessageBlock,
+  type ClaudeDecodedMonitorNotification,
+  type ClaudeDecodedMonitorUserEvent,
+  type ClaudeDecodedQuestionItem,
+  type ClaudeDecodedResult,
+  type ClaudeDecodedSystemEvent,
+  type ClaudeDecodedWorkflowAgentEntry,
+  type ClaudeDecodedWorkflowProgressItem,
+  type ClaudeInboundDecodeContext,
+  type ClaudeInboundDecodeOutcome,
+} from './dialectInbound';

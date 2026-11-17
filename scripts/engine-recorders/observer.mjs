@@ -54,6 +54,10 @@ export function createScenarioObserver(scenario) {
     /** 后台任务账本：事件次数 / 出现过的 active 任务数（background 场景用）。 */
     backgroundTasks: 0,
     backgroundActive: 0,
+    backgroundOpenCount: 0,
+    usageSamples: [],
+    usageViolationCount: 0,
+    journeyStages: undefined,
     activity: false,
     answerErrors: [],
   };
@@ -177,7 +181,26 @@ export function createScenarioObserver(scenario) {
         if (event.stopReason === 'end_turn') report.endTurn += 1;
         if (event.stopReason === 'cancelled') report.cancelled += 1;
         if (event.stopReason === 'interrupted') report.interrupted += 1;
+        report.backgroundOpenCount = activeBgTaskIds.size;
+        if (event.usage && typeof event.usage === 'object') {
+          const inp = Number(event.usage.inputTokens ?? 0);
+          const out = Number(event.usage.outputTokens ?? 0);
+          const cached = Number(event.usage.cachedInputTokens ?? 0);
+          const tot = Number(event.usage.totalTokens ?? inp + out);
+          report.usageSamples.push({ inputTokens: inp, outputTokens: out, cachedInputTokens: cached, totalTokens: tot });
+          if (inp < 0 || out < 0 || cached < 0 || tot < 0 || tot < inp + out) {
+            report.usageViolationCount += 1;
+          }
+        }
         break;
+      case 'usage.update': {
+        const used = Number(event.used ?? 0);
+        const size = Number(event.size ?? 0);
+        if (!Number.isFinite(used) || !Number.isFinite(size) || used < 0 || size < 0) {
+          report.usageViolationCount += 1;
+        }
+        break;
+      }
       case 'error':
         report.errors += 1;
         report.errorDigests.push(errorDigest(event));
@@ -194,9 +217,10 @@ export function createScenarioObserver(scenario) {
       answerer = fn;
     },
     beginPrompt() {
+      report.activity = false;
+      if (scenario === 'journey') return;
       // 场景断言只看本次 prompt 回合：清掉 start/自发回合的终态、提问与工具卡证据；
       // 保留 errors/answerErrors（启动期故障同样应阻止写盘）与 answered 去重。
-      report.activity = false;
       report.started = 0;
       report.ended = 0;
       report.endTurn = 0;
@@ -209,6 +233,9 @@ export function createScenarioObserver(scenario) {
       report.planOutput = false;
       report.toolCards.length = 0;
       activeBgTaskIds.clear();
+    },
+    getActiveBackgroundCount() {
+      return activeBgTaskIds.size;
     },
     hasOpenTurn() {
       return report.started > report.ended;
@@ -352,6 +379,102 @@ export async function runCompactPhase(adapter, observer, recorder) {
   return observer.report;
 }
 
+export const JOURNEY_CANONICAL_STAGES = Object.freeze([
+  'edit',
+  'background',
+  'subagent',
+  'question',
+  'steer',
+  'compact',
+  'resume',
+]);
+
+/** 按引擎能力面裁剪复合 journey 阶段（edit / resume 普适；其余按 native 裁剪）。 */
+export function clipJourneyStages(_engine, nativeFaces) {
+  const has = (face) => nativeFaces?.has?.(face) ?? Boolean(nativeFaces?.[face] === 'native');
+  const stages = ['edit'];
+  if (has('backgroundLedger')) stages.push('background');
+  if (has('subagentCards') || has('subagentRoles')) stages.push('subagent');
+  if (has('askUserForm')) stages.push('question');
+  if (has('steer')) stages.push('steer');
+  if (has('compact')) stages.push('compact');
+  stages.push('resume');
+  return stages;
+}
+
+/** 多阶段 journey 执行器：在同一会话串起能力裁剪后的各阶段，最后跨进程 resume 收尾。 */
+export async function runJourneyPhases({
+  engine,
+  args,
+  observer,
+  recorder,
+  makeAdapter,
+  resumeOptionFor,
+  stagePrompts = {},
+}) {
+  const defs = getScenarioDefinitions();
+  const journeyDef = defs.journey ?? {};
+  const stages = Array.isArray(args.journeyStages) && args.journeyStages.length > 0
+    ? [...args.journeyStages]
+    : ['edit', 'resume'];
+  observer.report.journeyStages = stages;
+  const first = makeAdapter();
+  bindScenarioAnswerer(observer, first);
+  let firstStarted;
+  try {
+    firstStarted = await first.start();
+    for (const stage of stages) {
+      if (stage === 'resume') continue;
+      if (stage === 'compact') {
+        await runCompactPhase(first, observer, recorder);
+        continue;
+      }
+      const promptText =
+        stagePrompts[stage] ??
+        defs[stage]?.promptByEngine?.[engine] ??
+        defs[stage]?.prompt ??
+        journeyDef.stagePrompts?.[stage] ??
+        `Execute stage: ${stage}`;
+      await runScenario(first, { ...args, scenario: stage, prompt: promptText }, observer);
+    }
+    if (typeof observer.waitForBackgroundSettled === 'function') {
+      await observer.waitForBackgroundSettled(Math.min(args.activityTimeoutMs ?? 30_000, 30_000));
+    }
+  } finally {
+    await first.dispose().catch(() => undefined);
+  }
+  const resumeSessionId =
+    (typeof firstStarted?.engineSessionId === 'string' && firstStarted.engineSessionId) ||
+    observer.report.engineSessionId;
+  if (stages.includes('resume')) {
+    if (!resumeSessionId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'journey: 缺少续接用 engineSessionId',
+      );
+    }
+    const phase1Frames = recorder?.lines?.length ?? 0;
+    const optionFor = resumeOptionFor ?? ((id) => (engine === 'codex' ? { resumeThreadId: id } : { resumeSessionId: id }));
+    const second = makeAdapter(optionFor(resumeSessionId));
+    bindScenarioAnswerer(observer, second);
+    try {
+      await second.start();
+      const resumePrompt = stagePrompts.resume ?? defs.resume?.resumePrompt ?? 'Continue journey and finish.';
+      await runScenario(second, { ...args, scenario: 'resume', prompt: resumePrompt }, observer);
+    } finally {
+      await second.dispose().catch(() => undefined);
+    }
+    const totalLines = recorder?.lines?.length ?? phase1Frames;
+    observer.report.phases = [
+      { phase: 1, frames: phase1Frames },
+      { phase: 2, frames: Math.max(0, totalLines - phase1Frames) },
+    ];
+    observer.report.resumeSessionId = resumeSessionId;
+  }
+  observer.report.backgroundOpenAtEnd = observer.getActiveBackgroundCount();
+  return observer.report;
+}
+
 /**
  * 共用场景机（三引擎只在 host/adapter 构造处分叉）：
  *   · 所有场景自动答 permission.request，防 edit 审批 / question 提问挂死；
@@ -480,6 +603,44 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     //（或适配器没把账本转发出来），两种情况都不该当「后台场景已覆盖」。
     if (report.backgroundTasks < 1) failed('background: 未观察到 background.tasks 事件');
     if (report.backgroundActive < 1) failed('background: 未观察到任何 active 的后台任务');
+  }
+  if (scenario === 'journey') {
+    const stages = Array.isArray(report.journeyStages) ? report.journeyStages : [];
+    if (stages.length === 0) failed('journey: 缺少 journeyStages 清单');
+    if ((report.usageViolationCount ?? 0) > 0) {
+      failed(`journey: 用量守恒违例 ${report.usageViolationCount} 次`);
+    }
+    if ((report.backgroundOpenAtEnd ?? 0) > 0) {
+      failed(`journey: 结束时后台台账未归零（open=${report.backgroundOpenAtEnd}）`);
+    }
+    if (stages.includes('edit')) {
+      const target = join(workspace, 'WIRE_EDIT.txt');
+      if (!existsSync(target)) failed(`journey(edit): 未生成 ${target}`);
+    }
+    if (stages.includes('background') && report.backgroundTasks < 1) {
+      failed('journey(background): 未观察到 background.tasks 事件');
+    }
+    if (stages.includes('subagent')) {
+      const hasSub = report.toolCards.some((c) => c.hasSubagent === true || c.toolName === 'subagent');
+      if (!hasSub) failed('journey(subagent): 未观察到子代理卡');
+    }
+    if (stages.includes('question') && report.questions < 1) {
+      failed('journey(question): 未观察到提问卡');
+    }
+    if (stages.includes('steer') && report.steerAccepted !== true) {
+      failed('journey(steer): steer 未被受理');
+    }
+    if (stages.includes('compact') && !(report.compactionEvidence > 0)) {
+      failed('journey(compact): 未观察到压缩证据');
+    }
+    if (stages.includes('resume')) {
+      const phases = Array.isArray(report.phases) ? report.phases : [];
+      if (phases.length !== 2 || !report.resumeSessionId) {
+        failed('journey(resume): 缺少两段续接证据');
+      }
+    }
+    if (report.endTurn < 1) failed('journey: 至少需要一次正常 end_turn 收尾');
+    return;
   }
   if (scenario === 'compact') {
     const phases = Array.isArray(report.phases) ? report.phases : [];

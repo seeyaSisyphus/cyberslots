@@ -115,6 +115,8 @@ import { type DerivedUsageSnapshot } from '../usage/derivedCostRollup';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { RuntimeWireRecorder, isRuntimeWireRecorderEnabled } from './runtimeWire/recorder';
 import { routeWireFrameBySession } from './runtimeWire/sessionRoute';
+import { FlightRecorder, shouldEnableFlightRecorder, type IncidentBundleResult } from './runtimeWire/flightRecorder';
+import { addProtocolIssueListener } from './ir/protocolIssue';
 import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
 import { createAntigravityRecoveryPoolPort, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
 import {
@@ -249,6 +251,15 @@ export class SessionManager {
   private readonly changes = new ChangeTracker();
   /** 运行时回合不变量观测（生产侧；测试期监视器的同源规则，只留痕不拦截）。 */
   private readonly turnInvariants = new TurnInvariantMonitor();
+  private readonly flightRecorder = new FlightRecorder({
+    userDataDir: () => this.userDataDir,
+    getRecorder: (sessionId) => this.runtimeWireRecorders.get(sessionId),
+    getSessionInfo: (sessionId) => {
+      const s = this.sessions.get(sessionId);
+      return s ? { engine: s.meta.engine, cwd: s.meta.cwd } : undefined;
+    },
+  });
+  private readonly offProtocolIssue: () => void;
   private readonly turnOrdering = new TurnOrdering({
     turnOpen: (sessionId) => this.turnOpen.has(sessionId),
     activeTurnId: (sessionId) => this.activeTurnIdForCancel(sessionId),
@@ -686,6 +697,35 @@ export class SessionManager {
         onInbound: (frame) => this.routeRuntimeWireFrame('in', frame),
       });
     }
+    this.turnInvariants.setViolationHandlers({
+      onRuntimeViolation: (sessionId, _engine, violation) => {
+        this.flightRecorder.captureIncident({
+          sessionId,
+          trigger: 'invariant-violation',
+          detail: violation.code,
+          codes: [violation.code],
+        });
+      },
+      onSilentInvariant: (sessionId, _engine, violation) => {
+        this.flightRecorder.captureIncident({
+          sessionId,
+          trigger: 'finalize-invariant',
+          detail: violation.code,
+          codes: [violation.code],
+        });
+      },
+    });
+    this.offProtocolIssue = addProtocolIssueListener((issue, severity) => {
+      if (severity !== 'warn' && severity !== 'error') return;
+      const sid = issue.sessionId ?? this.singleActiveSessionForEngine(issue.engine);
+      if (!sid) return;
+      this.flightRecorder.captureIncident({
+        sessionId: sid,
+        trigger: 'protocol-issue',
+        detail: issue.detail,
+        issues: [issue],
+      });
+    });
     // 本轮计时的活跃态判定必须晚绑定：sessions 表与 dispatching 状态都在构造后填充。
     this.turnClock = new TurnClock({
       isActiveTurn: (sessionId) => {
@@ -871,6 +911,9 @@ export class SessionManager {
       stampTurnClock: (sessionId) => this.stampTurnClock(sessionId),
       clearTurnClock: (sessionId) => this.clearTurnClock(sessionId),
       flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
+      onIncidentTrigger: (sessionId, trigger, detail) => {
+        this.flightRecorder.captureIncident({ sessionId, trigger, detail, codes: [detail] });
+      },
       markRetiredEpoch: (s, epoch) => this.markRetiredEpoch(s, epoch),
       bumpAdapterEpoch: (s) => this.bumpAdapterEpoch(s),
       persistMetas: () => this.persistMetas(),
@@ -1275,6 +1318,7 @@ export class SessionManager {
     this.scheduleWarmupUsageRowCache();
     this.idleAdapterSweep = setInterval(() => {
       this.sweepIdleAdapters();
+      this.evaluateLongSilenceInvariants();
       // 常驻预算兜底（放在 sweepIdleAdapters 之外：它内部有 idle.length===0 早退，
       // 而绝大多数无 adapter 的会话恰恰不在 idle 里 —— 放里面等于永不执行）。
       // 用**收敛式**闸：读路径只淘汰干净会话后，脏会话全靠这里回收，而旧版
@@ -2592,9 +2636,27 @@ export class SessionManager {
    * 只做两件事：按开关决定是否创建、按会话复用同一实例。路径令牌优先用 home 与
    * 会话 cwd —— 这两处是诊断帧里最常见的泄漏源。
    */
+  private singleActiveSessionForEngine(engine: EngineId): string | undefined {
+    const matches = [...this.sessions.values()].filter((s) => s.adapter && s.meta.engine === engine);
+    return matches.length === 1 ? matches[0]!.meta.id : undefined;
+  }
+
+  private evaluateLongSilenceInvariants(): void {
+    const now = Date.now();
+    for (const s of this.sessions.values()) {
+      if (!s.adapter || s.meta.status !== 'idle') continue;
+      if (now - s.adapterLastUsedAt < 10 * 60_000) continue;
+      this.turnInvariants.evaluateSilentFinalize(s.meta.id, s.meta.engine);
+    }
+  }
+
   private runtimeWireRecorderFor(meta: SessionMeta): RuntimeWireRecorder | undefined {
-    // 两条开启通道：设置页开关（持久、默认关）+ 环境变量（排障/CI 用，不落盘）。
-    if (!isRuntimeWireRecorderEnabled() && this.settings.get().engineWireRuntime !== true) {
+    const s = this.settings.get();
+    if (
+      !isRuntimeWireRecorderEnabled() &&
+      s.engineWireRuntime !== true &&
+      !shouldEnableFlightRecorder({ engine: meta.engine, settings: s })
+    ) {
       return undefined;
     }
     const existing = this.runtimeWireRecorders.get(meta.id);
@@ -2631,6 +2693,14 @@ export class SessionManager {
     return recorder.exportFixture({ scenario });
   }
 
+  /** 用户点「报告问题」或手动触发取证：将内存环形缓冲原子落盘到 userData/engine-wire。 */
+  reportSessionIncident(sessionId: string, note?: string): IncidentBundleResult | undefined {
+    return this.flightRecorder.captureIncident({
+      sessionId,
+      trigger: 'user-report',
+      detail: note?.trim() || 'user-reported',
+    });
+  }
   /** 全局角色表 ⊕ 会话覆盖 ⊖ 最终下发 defs（model='inherit' 折叠为 undefined）。
    *  角色清单取 mergedSubagentRoles（内置 ⊕ 已存）——与 UI 同源：内置角色即便从没
    *  在设置页存过也会出现在列表里，其会话级覆盖必须能一路走到引擎（否则面板可点、
@@ -3213,6 +3283,7 @@ export class SessionManager {
 
   /** Kill every child process — called on app quit (anti-orphan). */
   async disposeAll(): Promise<void> {
+    this.offProtocolIssue();
     await this.runtimeLifecycle.disposeAll();
     this.persistenceCoordinator.clearAll();
     this.usageLedgerCoordinator.clearAll();
@@ -3644,6 +3715,7 @@ export class SessionManager {
   }
 
   private forgetSessionRuntimeStateOnClose(sessionId: string): void {
+    this.turnInvariants.evaluateSilentFinalize(sessionId, this.sessions.get(sessionId)?.meta.engine);
     this.turnInvariants.reset(sessionId);
     this.inFlightTurn.delete(sessionId);
     this.turnOpen.delete(sessionId);
@@ -3660,6 +3732,8 @@ export class SessionManager {
   }
 
   private onSessionDeletedState(sessionId: string, deletedMeta: SessionMeta): void {
+    this.turnInvariants.evaluateSilentFinalize(sessionId, deletedMeta.engine);
+    this.flightRecorder.forgetSession(sessionId);
     this.runtimeWireRecorders.delete(sessionId);
     this.turnClock.forgetSession(sessionId);
     this.turnInvariants.forget(sessionId);

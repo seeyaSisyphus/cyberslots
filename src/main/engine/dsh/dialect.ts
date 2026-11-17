@@ -143,3 +143,21 @@ export const DSH_TURN_END_REASON_CATALOG = defineDialectCatalog({
   detailPrefix: 'turn/end:',
   handled: ['completed', 'aborted', 'error', 'max-tokens', 'blocked', 'interrupted', 'forked'],
 });
+
+/**
+ * DSH 流信封 / 瀑布权限卡目录（$events ready/snapshot/waterfall 与 assistant-stream start/end）。
+ */
+export const DSH_ENVELOPE_CATALOG = defineDialectCatalog({
+  engine: 'dsh',
+  detailPrefix: 'envelope:',
+  handled: {
+    ready: 'binds DSH mux clientId handshake',
+    snapshot: 'delivers initial session state and projections',
+    cancel: 'cancels active waterfall approval/question card',
+    'approval/request': 'opens tool approval prompt from $events waterfall',
+    'user-questions/request': 'opens interactive ask_user flow from $events waterfall',
+    start: 'assistant-stream attempt start envelope',
+    end: 'assistant-stream attempt end envelope',
+    error: 'assistant-stream attempt error envelope',
+  },
+});

@@ -10,6 +10,13 @@ import { ClaudeMessageRouter } from './claudeMessageRouter';
 import { ClaudeSubagents } from './claudeSubagents';
 import { ClaudeSystemRouter } from './claudeSystemRouter';
 import { ClaudeWorkflows } from './claudeWorkflows';
+import { decodeClaudeInboundObject } from './claudeWireDecoder';
+
+function decodeSystem(raw: Record<string, unknown>) {
+  const out = decodeClaudeInboundObject(raw).event;
+  if (out.kind !== 'system') throw new Error(`expected system event, got ${out.kind}`);
+  return { system: out.system, sessionId: out.sessionId };
+}
 
 function setup() {
   const events: EngineEvent[] = [];
@@ -163,7 +170,7 @@ function setup() {
 describe('ClaudeSystemRouter', () => {
   it('filters TUI commands on init, captures capabilities, and emits compact boundary usage', () => {
     const { systemRouter, events, getCaps, getResolvedModel } = setup();
-    systemRouter.handleSystem({
+    const init = decodeSystem({
       type: 'system',
       subtype: 'init',
       model: 'claude-sonnet-4-6',
@@ -171,17 +178,19 @@ describe('ClaudeSystemRouter', () => {
       slash_commands: ['clear', 'color', '__internal', 'effort'],
       skills: ['review'],
     });
+    systemRouter.handleSystem(init.system, init.sessionId);
     expect(getResolvedModel()).toBe('claude-sonnet-4-6');
     expect(getCaps().has('msg_lifecycle_v1')).toBe(true);
     const cmds = events.find((e) => e.type === 'commands.update');
     expect(cmds && 'commands' in cmds ? cmds.commands.map((c) => c.name) : []).toEqual(['clear', 'effort', 'review']);
 
     systemRouter.compactPromptActive = true;
-    systemRouter.handleSystem({
+    const cb = decodeSystem({
       type: 'system',
       subtype: 'compact_boundary',
       compact_metadata: { pre_tokens: 80000, post_tokens: 12000 },
     });
+    systemRouter.handleSystem(cb.system, cb.sessionId);
     expect(systemRouter.compactCardSettled).toBe(true);
     expect(events.at(-1)).toEqual({ type: 'usage.update', used: 12000, size: 0 });
   });
@@ -189,21 +198,25 @@ describe('ClaudeSystemRouter', () => {
   it('guards task_started against child subagent tool_use_ids and emits retry threshold notice once', () => {
     const { systemRouter, events, subagents, messageRouter, getOverflowTokens } = setup();
     messageRouter.subagentToolUseIds.add('sub-child-1');
-    systemRouter.handleSystem({ type: 'system', subtype: 'task_started', tool_use_id: 'sub-child-1', is_backgrounded: true });
+    const ts = decodeSystem({ type: 'system', subtype: 'task_started', tool_use_id: 'sub-child-1', is_backgrounded: true });
+    systemRouter.handleSystem(ts.system, ts.sessionId);
     expect(subagents.asyncTaskIds.has('sub-child-1')).toBe(false);
 
     for (let i = 1; i <= 4; i++) {
-      systemRouter.handleSystem({ type: 'system', subtype: 'api_retry', attempt: i, error: 'rate limit' });
+      const retry = decodeSystem({ type: 'system', subtype: 'api_retry', attempt: i, error: 'rate limit' });
+      systemRouter.handleSystem(retry.system, retry.sessionId);
     }
     expect(events.filter((e) => e.type === 'system.notice').length).toBe(1);
 
     systemRouter.compactPromptActive = false;
-    systemRouter.handleSystem({
+    const compactFail = decodeSystem({
       type: 'system',
       subtype: 'status',
       compact_result: 'failed',
       compact_error: 'prompt is too long: 205000 tokens > 200000 maximum',
     });
+    systemRouter.handleSystem(compactFail.system, compactFail.sessionId);
     expect(getOverflowTokens()).toBe(205000);
+    expect(events.some((e) => e.type === 'tool.upsert' && e.toolKind === 'compact' && e.status === 'failed')).toBe(true);
   });
 });

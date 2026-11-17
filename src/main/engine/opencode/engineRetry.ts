@@ -10,27 +10,17 @@ export interface EngineRetryHost {
 }
 
 export interface EngineRetryFrame {
-  attempt?: unknown;
-  at?: unknown;
-  error?: unknown;
-  assistantMessageID?: unknown;
+  attempt: number;
+  nextAt?: number;
+  message: string;
+  assistantMessageId?: string;
 }
-
 interface ActiveRetry {
   retryId: string;
   turnId: number;
   attempt: number;
   message: string;
   assistantMessageId?: string;
-}
-
-function numberValue(value: unknown): number | undefined {
-  const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function identityValue(value: unknown): string | undefined {
-  return typeof value === 'string' && value ? value : undefined;
 }
 
 export class EngineRetryTracker {
@@ -42,18 +32,16 @@ export class EngineRetryTracker {
 
   scheduled(frame: EngineRetryFrame): void {
     const turnId = this.host.turnId();
-    const attempt = Math.max(1, Math.trunc(numberValue(frame.attempt) ?? 1));
-    const at = numberValue(frame.at);
-    const nextAt = at !== undefined && at > 0 ? at : this.host.now();
-    const error = frame.error && typeof frame.error === 'object' ? (frame.error as Record<string, unknown>) : undefined;
-    const assistantMessageId = identityValue(frame.assistantMessageID);
+    const attempt = Math.max(1, Math.trunc(frame.attempt));
+    const nextAt = frame.nextAt !== undefined && frame.nextAt > 0 ? frame.nextAt : this.host.now();
+    const assistantMessageId = frame.assistantMessageId || undefined;
     const continuing = this.active?.turnId === turnId;
     const active = continuing
       ? this.active!
       : { retryId: `opencode-retry-${turnId}`, turnId, attempt, message: '', assistantMessageId };
     if (!continuing) this.announced.clear();
     active.attempt = attempt;
-    active.message = String(error?.message ?? '');
+    active.message = frame.message;
     if (assistantMessageId) active.assistantMessageId = assistantMessageId;
     this.active = active;
     const maxAttempts = Math.max(attempt, OPENCODE_RETRY_MAX_ATTEMPTS);
@@ -96,14 +84,12 @@ export class EngineRetryTracker {
     });
   }
 
-  stepStarted(frame: EngineRetryFrame): void {
+  stepStarted(assistantMessageId?: string): void {
     const active = this.active;
     if (!active || active.turnId !== this.host.turnId()) return;
-    const assistantMessageId = identityValue(frame.assistantMessageID);
     if (active.assistantMessageId && assistantMessageId && active.assistantMessageId !== assistantMessageId) return;
     this.settle('recovered');
   }
-
   settle(kind: 'recovered' | 'exhausted' | 'cancelled'): void {
     const active = this.active;
     if (!active) return;

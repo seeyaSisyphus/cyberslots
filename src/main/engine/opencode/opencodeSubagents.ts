@@ -7,7 +7,7 @@
  */
 
 import type { ToolCallContent, ToolCallStatus } from '@shared/types';
-import type { CanonicalFrameSink } from '../ir';
+import type { CanonicalFrameSink, DialectCensusTracker, WireDecodeResult } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { ThinkSplitter } from '../thinkSplitter';
@@ -16,17 +16,15 @@ import { addBreakdown, bucketsToBreakdown, type UsageBreakdown } from '../turnUs
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
+import { SUBAGENT_TOOL, mapToolKind, stripSubagentEnvelope } from './opencodeFrames';
 import {
-  SUBAGENT_TOOL,
-  firstString,
-  mapToolKind,
-  stripSubagentEnvelope,
-  tokensOf,
-  toolResultText,
-} from './opencodeFrames';
-
-type Json = Record<string, unknown>;
-
+  decodeOpencodeInboundSse,
+  type OpencodeDecodedFormEvent,
+  type OpencodeDecodedPermissionAsked,
+  type OpencodeDecodedSseEvent,
+  type OpencodeDecodedSyntheticPayload,
+  type OpencodeTokenBucket,
+} from './opencodeWireDecoder';
 export interface ChildSubagentView {
   toolCallId: string;
   splitter: ThinkSplitter;
@@ -52,8 +50,10 @@ export interface OpencodeSubagentsHost {
   getTurnStartedAt: () => number;
   isDisposed: () => boolean;
   subscribeHub: OpencodeEventHub['subscribe'];
-  toolCards: ToolCardController;
+  readonly toolCards: ToolCardController;
   readonly ingest: CanonicalFrameSink;
+  readonly applyDecodeResult?: (result: WireDecodeResult) => void;
+  readonly census?: DialectCensusTracker;
   emitToolSingle: (frame: {
     turnId: number;
     toolCallId: string;
@@ -69,10 +69,9 @@ export interface OpencodeSubagentsHost {
   addBackgroundUsage: (raw: { input: number; cacheRead: number; cacheWrite: number; output: number }, opts: { calls: number; model?: string }) => void;
   addBackgroundDurationMs: (ms: number) => void;
   markStepUsage: () => void;
-  onChildPermissionAsked: (childSessionId: string, d: Json) => void;
-  onChildFormEvent: (childSessionId: string, type: 'form.created' | 'form.replied' | 'form.cancelled', d: Json) => void;
+  onChildPermissionAsked: (childSessionId: string, permission: OpencodeDecodedPermissionAsked) => void;
+  onChildFormEvent: (childSessionId: string, event: OpencodeDecodedFormEvent) => void;
 }
-
 export class OpencodeSubagents {
   readonly childSessions = new Map<string, ChildSubagentView>();
   readonly childUnsubs = new Map<string, () => void>();
@@ -158,66 +157,62 @@ export class OpencodeSubagents {
   /** 子会话 SSE 事件 → 父卡过程流 / 子代理用量 / 权限与表单转发。 */
   onChildSse(childSessionId: string, view: ChildSubagentView, evt: OpencodeSseEvent): void {
     if (this.childSessions.get(childSessionId) !== view) return;
-    const d = (evt.data ?? {}) as Json;
-    switch (evt.type) {
+    const outcome = decodeOpencodeInboundSse(evt, {
+      census: this.host.census,
+      isChild: true,
+    });
+    this.host.applyDecodeResult?.(outcome.result);
+    const e = outcome.event;
+    switch (e.kind) {
       case 'session.text.delta': {
-        const delta = String(d.delta ?? '');
-        if (!delta) return;
-        for (const seg of view.splitter.push(delta)) {
+        if (!e.delta) return;
+        for (const seg of view.splitter.push(e.delta)) {
           this.pushChildSeg(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
         }
         return;
       }
       case 'session.reasoning.delta': {
-        const delta = String(d.delta ?? '');
-        if (delta) this.pushChildSeg(view, 'think', delta);
+        if (e.delta) this.pushChildSeg(view, 'think', e.delta);
         return;
       }
-      case 'session.tool.input.started': {
-        const callId = String(d.id ?? '');
+      case 'tool': {
+        const te = e.event;
+        const callId = te.callId;
         if (!callId) return;
-        const name = String(d.name ?? 'tool');
-        view.stream.pushToolCall({ toolCallId: callId, text: name, toolKind: mapToolKind(name) });
-        return;
-      }
-      case 'session.tool.called': {
-        const callId = String(d.id ?? '');
-        if (!callId) return;
-        const input = (d.input ?? {}) as Json;
-        if (!view.stream.patchTool(callId, {})) {
-          view.stream.pushToolCall({ toolCallId: callId, text: firstString(d.name) ?? 'tool', input: JSON.stringify(input) });
+        if (te.kind === 'session.tool.input.started') {
+          const name = te.rawName ?? 'tool';
+          view.stream.pushToolCall({ toolCallId: callId, text: name, toolKind: mapToolKind(name) });
+          return;
         }
-        return;
-      }
-      case 'session.tool.success':
-      case 'session.tool.failed': {
-        const callId = String(d.id ?? '');
-        if (!callId) return;
-        const ok = evt.type === 'session.tool.success';
-        const out = toolResultText(d);
-        if (!view.stream.patchTool(callId, { output: out, ok })) {
-          view.stream.pushToolCall({ toolCallId: callId, text: firstString(d.name) ?? 'tool' });
-          view.stream.patchTool(callId, { output: out, ok });
+        if (te.kind === 'session.tool.called') {
+          if (!view.stream.patchTool(callId, {})) {
+            view.stream.pushToolCall({ toolCallId: callId, text: te.rawName ?? 'tool', input: te.serializedInput });
+          }
+          return;
+        }
+        if (te.kind === 'session.tool.success' || te.kind === 'session.tool.failed') {
+          const ok = !te.failed;
+          if (!view.stream.patchTool(callId, { output: te.output, ok })) {
+            view.stream.pushToolCall({ toolCallId: callId, text: te.rawName ?? 'tool' });
+            view.stream.patchTool(callId, { output: te.output, ok });
+          }
         }
         return;
       }
       case 'session.model.selected': {
-        const m = d.model as Json | undefined;
-        const pid = firstString(m?.providerID);
-        const mid = firstString(m?.modelID, m?.id);
-        if (pid && mid) {
-          view.model = `${pid}/${mid}`;
+        if (e.model) {
+          view.model = e.model;
           this.childModels.set(childSessionId, view.model);
           this.rememberChildModel(view.toolCallId, view.model);
         }
         return;
       }
       case 'session.step.ended': {
-        this.addChildStepUsage(view, d);
+        this.addChildStepUsage(view, e.tokens);
         return;
       }
       case 'session.usage.updated': {
-        this.addChildCumulativeUsage(view, d, childSessionId);
+        this.addChildCumulativeUsage(view, e.tokens, childSessionId);
         return;
       }
       case 'session.execution.succeeded':
@@ -228,18 +223,15 @@ export class OpencodeSubagents {
         return;
       }
       case 'session.created': {
-        const agent = firstString(d.agent);
-        if (agent) view.agentType = agent;
+        if (e.agent) view.agentType = e.agent;
         return;
       }
       case 'permission.asked': {
-        this.host.onChildPermissionAsked(childSessionId, d);
+        this.host.onChildPermissionAsked(childSessionId, e.permission);
         return;
       }
-      case 'form.created':
-      case 'form.replied':
-      case 'form.cancelled': {
-        this.host.onChildFormEvent(childSessionId, evt.type, d);
+      case 'form': {
+        this.host.onChildFormEvent(childSessionId, e.event);
         return;
       }
       default:
@@ -248,27 +240,23 @@ export class OpencodeSubagents {
   }
 
   /** 父流 `session.created`：登记子会话模型并绑定首个未绑定后台任务卡（已开订阅补发模型徽标）。 */
-  onSessionCreated(d: Json): void {
-    const childId = String(d.sessionID ?? '');
-    const parentId = String(d.parentID ?? '');
-    const cm = d.model as Json | undefined;
-    const cpid = firstString(cm?.providerID);
-    const cmid = firstString(cm?.modelID, cm?.id);
-    if (cpid && cmid) this.childModels.set(childId, `${cpid}/${cmid}`);
+  onSessionCreated(ev: Extract<OpencodeDecodedSseEvent, { kind: 'session.created' }>): void {
+    const childId = ev.sessionId;
+    const parentId = ev.parentId;
+    if (ev.model) this.childModels.set(childId, ev.model);
     if (childId && parentId && parentId === this.host.getSessionId()) {
-      this.pendingChildIds.set(childId, firstString(d.agent) ?? '');
+      this.pendingChildIds.set(childId, ev.agent ?? '');
       const existingView = this.childSessions.get(childId);
       for (const [callId, meta] of this.bgTaskCards) {
         if (!meta.childId) {
           meta.childId = childId;
-          this.subscribeChild(childId, callId, firstString(d.agent));
+          this.subscribeChild(childId, callId, ev.agent);
           break;
         }
       }
       if (existingView) this.emitChildMeta(existingView.toolCallId, childId);
     }
   }
-
   private registerBackgroundCard(
     callId: string,
     turnId: number,
@@ -289,12 +277,12 @@ export class OpencodeSubagents {
     callId: string,
     turnId: number,
     name: string,
-    input: Json,
+    input: { description?: string; background: boolean },
     content: ToolCallContent | undefined,
   ): boolean {
-    if (input.background !== true) return false;
+    if (!input.background) return false;
     if (this.bgTaskCards.get(callId)?.settled) return true;
-    const desc = firstString(input.description);
+    const desc = input.description;
     const childId = this.childIdFor(callId);
     this.registerBackgroundCard(callId, turnId, desc, childId);
     this.host.toolCards.emitOpen({
@@ -322,24 +310,15 @@ export class OpencodeSubagents {
     callId: string,
     turnId: number,
     name: string,
-    d: Json,
+    settled: { childSessionId?: string; subagentStatus: ToolCallStatus },
     output: string,
-    failed: boolean,
+    _failed: boolean,
     fallbackTitle?: string,
   ): void {
-    const meta = (d.metadata ?? {}) as Json;
     const bgMeta = this.bgTaskCards.get(callId);
     if (bgMeta?.settled) return;
-    const childId = firstString(meta.sessionID, meta.sessionId) ?? bgMeta?.childId;
-    const status = String(meta.status ?? (failed ? 'failed' : 'completed'));
-    const st: ToolCallStatus =
-      status === 'running' || status === 'in_progress'
-        ? 'in_progress'
-        : status === 'failed' || status === 'error'
-          ? 'failed'
-          : status === 'canceled' || status === 'cancelled'
-            ? 'canceled'
-            : 'completed';
+    const childId = settled.childSessionId ?? bgMeta?.childId;
+    const st = settled.subagentStatus;
     // v2.3.0 起 subagent 恒在后台运行（无 input.background 字段），tool.success 立即返回 status='running'；
     // 在此按后台回执晋级并登记后台账本，保持子会话订阅直到 synthetic/子会话终态到来。
     const promotedToBg = !bgMeta && st === 'in_progress';
@@ -388,16 +367,8 @@ export class OpencodeSubagents {
   }
 
   /** 子代理终态的合成消息收账（`<subagent sessionID="…" state="…">` 或 v2.3.0 `inbox.enqueued` 元数据）。 */
-  settleBackgroundOnSynthetic(d: Json): void {
-    const text = String(d.text ?? '');
-    const payloadMeta =
-      d.metadata && typeof d.metadata === 'object' && !Array.isArray(d.metadata)
-        ? (d.metadata as Json)
-        : undefined;
-    const fromSubagentMeta = payloadMeta?.source === 'subagent';
-    const m = /<subagent sessionID="([^"]+)"[^>]*state="([^"]+)"/.exec(text);
-    const childId = (fromSubagentMeta ? firstString(payloadMeta.childID, payloadMeta.childId) : undefined) ?? m?.[1];
-    const state = (fromSubagentMeta ? firstString(payloadMeta.state) : undefined) ?? m?.[2];
+  settleBackgroundOnSynthetic(ev: OpencodeDecodedSyntheticPayload): void {
+    const { text, childId, state } = ev;
     if (!childId || !state) return;
     for (const [callId, meta] of this.bgTaskCards) {
       if (meta.settled || meta.childId !== childId) continue;
@@ -480,8 +451,7 @@ export class OpencodeSubagents {
     this.pendingChildIds.clear();
   }
 
-  private addChildStepUsage(view: ChildSubagentView, d: Json): void {
-    const t = tokensOf((d.tokens ?? {}) as Json);
+  private addChildStepUsage(view: ChildSubagentView, t: OpencodeTokenBucket): void {
     const raw = { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning };
     if (raw.input || raw.cacheRead || raw.cacheWrite || raw.output) {
       view.sawStepUsage = true;
@@ -499,13 +469,10 @@ export class OpencodeSubagents {
       }
       view.stepStartMs = now;
       this.bookChildUsage(view, raw, stepDuration);
-      void d.cost;
       return;
     }
     this.bookChildUsage(view, raw);
-    void d.cost;
   }
-
   private bookChildUsage(
     view: ChildSubagentView,
     raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
@@ -542,8 +509,7 @@ export class OpencodeSubagents {
     this.childUsage.set(toolCallId, { ...cur, model });
   }
 
-  private addChildCumulativeUsage(view: ChildSubagentView, d: Json, _childSessionId: string): void {
-    const t = tokensOf((d.tokens ?? {}) as Json);
+  private addChildCumulativeUsage(view: ChildSubagentView, t: OpencodeTokenBucket, _childSessionId: string): void {
     const prev = view.lastUsage;
     view.lastUsage = { input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite };
     if (!prev || view.sawStepUsage) return;

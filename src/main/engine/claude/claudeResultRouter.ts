@@ -8,7 +8,7 @@ import type { UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import { classifyInboundFrame, reportProtocolIssues, type TurnLifecycleKernel } from '../ir';
+import { type TurnLifecycleKernel } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { approxUsage, isZeroBreakdown, type UsageBreakdown } from '../turnUsage';
 import type { ClaudeControlPlane } from './claudeControlPlane';
@@ -16,8 +16,8 @@ import type { ClaudeGoalRuntime } from './claudeGoalRuntime';
 import type { ClaudeMessageRouter } from './claudeMessageRouter';
 import type { ClaudeSubagents } from './claudeSubagents';
 import type { ClaudeSystemRouter } from './claudeSystemRouter';
-import { classifyResultError, num, str } from './claudeWire';
-import { CLAUDE_TERMINAL_REASON_CATALOG } from './dialect';
+import { classifyResultError } from './claudeWire';
+import type { ClaudeDecodedResult } from './claudeWireDecoder';
 import type { ClaudeWorkflows } from './claudeWorkflows';
 import { claudeModelWindows } from './modelWindows';
 import { resolveClaudeActualModelId, resolveClaudeCustomModelId } from './resolveClaude';
@@ -30,15 +30,6 @@ import {
   type ModelUsageMap,
   readModelBreakdown,
 } from './resultUsage';
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-}
-
-function asModelUsageMap(value: unknown): ModelUsageMap {
-  return value && typeof value === 'object' ? (value as ModelUsageMap) : {};
-}
-
 export interface ClaudeResultRouterHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnEnded'>;
   readonly toolCards: ToolCardController;
@@ -75,8 +66,7 @@ export class ClaudeResultRouter {
   }
 
   /** 内部命令回执的 `modelUsage` 只种差分基线、不产生任何回合账。 */
-  seedModelUsageBaseline(ev: Record<string, unknown>): void {
-    const modelUsage = asModelUsageMap(ev.modelUsage);
+  seedModelUsageBaseline(modelUsage: ModelUsageMap): void {
     let seeded = false;
     for (const [id, mu] of Object.entries(modelUsage)) {
       this.lastModelUsage.set(id, readModelBreakdown(mu));
@@ -93,62 +83,52 @@ export class ClaudeResultRouter {
     this.apiCallsReportedByModel.clear();
   }
 
-  handleResult(ev: Record<string, unknown>): void {
-    this.host.captureSession(ev.session_id);
-    const resultSessionId = str(ev.session_id);
+  handleResult(ev: ClaudeDecodedResult): void {
+    this.host.captureSession(ev.sessionId);
+    const resultSessionId = ev.sessionId;
     const resetOld = this.host.getResetPendingOldSessionId();
     if (resultSessionId && resetOld && resultSessionId === resetOld) {
-      absorbResultDelta(ev, this.host.subagents.backgroundUsage);
-      this.seedModelUsageBaseline(ev);
+      absorbResultDelta(ev.hasUsageDelta ? ev.usageDelta : undefined, this.host.subagents.backgroundUsage);
+      this.seedModelUsageBaseline(ev.modelUsage);
       log.info('engine.claude', 'ignoring late result from reset conversation', { sessionId: resultSessionId });
       return;
     }
     if (this.host.goalRuntime.internalCommandDone) {
-      absorbResultDelta(ev, this.host.subagents.backgroundUsage);
-      this.seedModelUsageBaseline(ev);
-      this.host.goalRuntime.internalCommandDone(String(ev.result ?? ''));
+      absorbResultDelta(ev.hasUsageDelta ? ev.usageDelta : undefined, this.host.subagents.backgroundUsage);
+      this.seedModelUsageBaseline(ev.modelUsage);
+      this.host.goalRuntime.internalCommandDone(ev.resultText ?? '');
       return;
     }
     if (this.host.goalRuntime.isStaleInternalCommandResult(ev)) {
       this.host.goalRuntime.consumeStaleInternalResult(Date.now());
-      absorbResultDelta(ev, this.host.subagents.backgroundUsage);
-      this.seedModelUsageBaseline(ev);
+      absorbResultDelta(ev.hasUsageDelta ? ev.usageDelta : undefined, this.host.subagents.backgroundUsage);
+      this.seedModelUsageBaseline(ev.modelUsage);
       log.info('engine.claude', 'swallowed late internal-command result (not a real turn end)', {
         turnId: this.host.getTurnId(),
-        result: String(ev.result ?? '').slice(0, 120),
+        result: (ev.resultText ?? '').slice(0, 120),
       });
       return;
     }
     if (this.host.goalRuntime.goalCommandPending) this.host.goalRuntime.settleGoalCommand(true);
     const turnId = this.host.getTurnId();
-    const isError = ev.is_error === true;
-    const subtype = String(ev.subtype ?? '');
+    const isError = ev.isError;
+    const subtype = ev.subtype;
     const preempted = this.host.systemRouter.preemptedTurn;
     this.host.systemRouter.preemptedTurn = false;
-    const terminalReason = str(ev.terminal_reason);
-    if (terminalReason) {
-      const reasonClass = classifyInboundFrame(CLAUDE_TERMINAL_REASON_CATALOG, terminalReason, ev);
-      if (reasonClass.result.issues.length > 0) reportProtocolIssues(reasonClass.result.issues);
-    }
+    const terminalReason = ev.terminalReason;
     if (isError) {
-      const msg = String(ev.result ?? ev.error ?? subtype ?? L('运行失败', 'Run failed'));
+      const msg = ev.resultText ?? ev.errorText ?? (subtype || L('运行失败', 'Run failed'));
       if (subtype !== 'error_during_execution') {
         this.host.kernel.ingest({ kind: 'error', turnId, source: classifyResultError(msg), message: msg });
       }
     }
-    const u = asRecord(ev.usage) ?? {};
-    const resultHasUsage =
-      (num(u.input_tokens) ?? 0) +
-        (num(u.cache_read_input_tokens) ?? 0) +
-        (num(u.cache_creation_input_tokens) ?? 0) +
-        (num(u.output_tokens) ?? 0) >
-      0;
-    const cacheRead = num(u.cache_read_input_tokens) ?? 0;
-    const totalInput = (num(u.input_tokens) ?? 0) + cacheRead + (num(u.cache_creation_input_tokens) ?? 0);
-    const output = num(u.output_tokens) ?? 0;
-    const modelUsage = asModelUsageMap(ev.modelUsage);
-    const hasUsageDelta = 'model_usage_since_last_result' in ev;
-    const usageDelta = asModelUsageMap(hasUsageDelta ? ev.model_usage_since_last_result : undefined);
+    const resultHasUsage = ev.hasUsage;
+    const cacheRead = ev.cacheReadTokens;
+    const totalInput = ev.totalInputTokens;
+    const output = ev.outputTokens;
+    const modelUsage = ev.modelUsage;
+    const hasUsageDelta = ev.hasUsageDelta;
+    const usageDelta = ev.usageDelta;
     const hasCumulativeModelUsage = Object.keys(modelUsage).length > 0;
     claudeModelWindows().record(modelUsage);
     if (hasUsageDelta) claudeModelWindows().record(usageDelta);
@@ -163,7 +143,7 @@ export class ClaudeResultRouter {
         .filter((v): v is string => !!v)
         .map(callMatchKey),
     );
-    const numTurns = num(ev.num_turns) || 0;
+    const numTurns = ev.numTurns;
     const resumeBaselinePending = !hasUsageDelta && !this.resumeBaselineConsumed;
     const resumeInFlight = resumeBaselinePending ? this.host.subagents.turnUsage.peekInFlight() : undefined;
     const deltaInFlight = hasUsageDelta ? this.host.subagents.turnUsage.peekInFlight() : undefined;
@@ -244,18 +224,18 @@ export class ClaudeResultRouter {
     if (reportedCw > 0) this.host.goalRuntime.lastContextSize = reportedCw;
 
     const hasMainContext = totalInput + output > 0 || this.host.goalRuntime.lastApiInputTokens > 0;
-    if (hasMainContext && (typeof ev.total_cost_usd === 'number' || this.host.goalRuntime.lastContextSize > 0)) {
+    if (hasMainContext && (ev.totalCostUsd !== undefined || this.host.goalRuntime.lastContextSize > 0)) {
       this.host.emitUsageUpdate(
         this.host.goalRuntime.lastApiInputTokens > 0 ? this.host.goalRuntime.lastApiInputTokens : totalInput,
         this.host.goalRuntime.lastContextSize,
-        typeof ev.total_cost_usd === 'number' ? ev.total_cost_usd : undefined,
+        ev.totalCostUsd,
       );
     }
     this.host.subagents.lastUsage = usage;
     if (this.host.goalRuntime.goal?.status === 'active' && (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) > 0) {
       this.host.goalRuntime.accumulateGoalTokens((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0));
     }
-    const durationMs = num(ev.duration_ms);
+    const durationMs = ev.durationMs;
     if (!isError && this.host.isPromptActive() && this.host.subagents.asyncTaskIds.size > 0) {
       this.host.subagents.turnHeld = true;
       this.host.subagents.accumulateHeldResult(usage, durationMs);

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { DialectCensusTracker } from '../../ir';
-import { KNOWN_IGNORED_ITEMS, KNOWN_IGNORED_NOTIFICATIONS } from '../codexWire';
 import { decodeCodexWireResult } from '../codexWireDecoder';
 import {
   CODEX_ITEM_CATALOG,
@@ -8,16 +7,22 @@ import {
   CODEX_SERVER_REQUEST_CATALOG,
   CODEX_SUBAGENT_EXTRA_HANDLED,
   decodeCodexInboundNotification,
+  decodeCodexServerRequest,
 } from './index';
-
 describe('codex dialect catalog and unified inbound decoder', () => {
-  it('derives legacy KNOWN_IGNORED sets from catalog truth tables without dual maintenance', () => {
-    expect(KNOWN_IGNORED_NOTIFICATIONS).toEqual(new Set(CODEX_NOTIFICATION_CATALOG.listKnownTypes().ignored));
-    expect(KNOWN_IGNORED_ITEMS).toEqual(new Set(CODEX_ITEM_CATALOG.listKnownTypes().ignored));
+  it('owns ignored/handled catalogs and decodes server requests cleanly', () => {
+    expect(CODEX_NOTIFICATION_CATALOG.isIgnored('thread/status/changed')).toBe(true);
+    expect(CODEX_ITEM_CATALOG.isIgnored('reasoning')).toBe(true);
     expect(CODEX_SERVER_REQUEST_CATALOG.isHandled('item/tool/requestUserInput')).toBe(true);
     expect(CODEX_SUBAGENT_EXTRA_HANDLED.has('thread/started')).toBe(true);
+    const census = new DialectCensusTracker('codex');
+    const reqOut = decodeCodexServerRequest('item/commandExecution/requestApproval', { itemId: 'c1', command: 'ls' }, census);
+    expect(reqOut.result.issues).toEqual([]);
+    expect(reqOut.request).toMatchObject({ kind: 'approval', approvalKind: 'commandExecution', command: 'ls' });
+    const badReq = decodeCodexServerRequest('unknown/serverMethod', {}, census);
+    expect(badReq.request).toEqual({ kind: 'unsupported', method: 'unknown/serverMethod' });
+    expect(badReq.result.issues).toMatchObject([{ kind: 'unknown', engine: 'codex', detail: 'serverRequest:unknown/serverMethod' }]);
   });
-
   it('tracks census frames, safe-ignores telemetry/Delta suffixes, and surfaces unknown drift', () => {
     const census = new DialectCensusTracker('codex');
 

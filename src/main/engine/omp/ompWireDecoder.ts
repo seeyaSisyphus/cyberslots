@@ -568,3 +568,10 @@ export const decodeOmpWireResult: PureWireDecoder<unknown, OmpWireDecodeContext>
   }
   return decodeSingleOmpRecordResult(raw, context);
 };
+
+export {
+  decodeOmpInboundFrame,
+  type OmpDecodedInboundFrame,
+  type OmpDecodedNarrationBlock,
+  type OmpInboundDecodeOutcome,
+} from './dialectInbound';

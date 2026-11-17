@@ -71,6 +71,7 @@ import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../src/main/providers/a
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   listScenarios,
   normalizeTokens,
   readExpected,
@@ -1444,6 +1445,7 @@ for (const scenario of SCENARIOS) {
       expect(run.report.violations).toEqual([]);
       expect(run.report.openTurns).toEqual([]);
       expect(run.driver.errors).toEqual([]);
+      assertBuildStreamProjection(run.driver.messages, run.driver.remoteMessages, `antigravity/${scenario}`);
 
       // ---- 结构层（expected.json） --------------------------------------------
       if (mode === 'refresh') {

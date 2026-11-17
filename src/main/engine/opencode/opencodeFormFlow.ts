@@ -19,9 +19,9 @@ import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { OC_V2_ROUTES, ocV2SessionRoute } from './opencodeProtocol';
 import { errMsg, firstString, formErrorText, rawOf } from './opencodeFrames';
+import { parseOpencodeFormFields, type OpencodeDecodedFormEvent, type OpencodeDecodedFormField } from './opencodeWireDecoder';
 
 type Json = Record<string, unknown>;
-
 /** 表单跳过项的保留 optionId（与 Codex/Omp 同值 `'skip'`；`reject_once` 为渲染层分流判据）。 */
 export const FORM_SKIP_OPTION_ID = 'skip';
 
@@ -90,17 +90,12 @@ export class OpencodeFormFlow {
   constructor(private readonly host: OpencodeFormFlowHost) {}
 
   /** 提问表单 SSE 事件（父/子会话共用；子会话需显式传归属 `sessionId`）。 */
-  handleSse(
-    sessionId: string,
-    type: 'form.created' | 'form.replied' | 'form.cancelled',
-    d: Json,
-  ): void {
+  handleDecodedSse(sessionId: string, event: OpencodeDecodedFormEvent): void {
     const parentSid = this.host.getSessionId();
     const explicitSid = sessionId === parentSid ? undefined : sessionId;
-    switch (type) {
+    switch (event.kind) {
       case 'form.created': {
-        const form = (d.form ?? d) as Json;
-        const id = String(form.id ?? '');
+        const id = event.formId;
         if (!id) return;
         if (this.host.isUnattended()) {
           void this.deleteForm(
@@ -111,14 +106,14 @@ export class OpencodeFormFlow {
           );
           return;
         }
-        const flow = this.adoptForm(id, form, explicitSid);
+        const flow = this.adoptDecodedForm(id, event.questions, explicitSid, event.rawForAudit);
         if (!flow) return;
         this.host.questions.beginFlow(id, flow);
         this.surfaceFormStep(flow, 0);
         return;
       }
       case 'form.replied': {
-        const id = String(d.id ?? '');
+        const id = event.formId;
         const flow = id ? this.host.questions.getFlow(id) : undefined;
         if (!flow) {
           if (id) this.settleStepsOfForm(id);
@@ -126,11 +121,11 @@ export class OpencodeFormFlow {
         }
         flow.engineSettled = true;
         if (flow.submitting) return;
-        this.settleFlowFromEngine(flow, (d.answer ?? {}) as Json);
+        this.settleFlowFromEngine(flow, event.answer);
         return;
       }
       case 'form.cancelled': {
-        const id = String(d.id ?? '');
+        const id = event.formId;
         if (!id) return;
         const flow = this.host.questions.getFlow(id);
         if (!flow) {
@@ -145,40 +140,15 @@ export class OpencodeFormFlow {
     }
   }
 
-  /** 由服务端 `Form.Info` 解析出提问流（不登记、不出卡）。 */
-  adoptForm(
+  /** 由已解码的字段构造提问流（不登记、不出卡）。 */
+  adoptDecodedForm(
     formId: string,
-    form: Json,
+    questions: OpencodeDecodedFormField[],
     sessionId: string = this.host.getSessionId(),
+    rawForAudit?: unknown,
   ): PendingFormFlow | undefined {
-    const raw = Array.isArray(form.fields) ? form.fields : [];
-    const questions: FormFieldView[] = [];
-    const asObj = (v: unknown): Json | undefined =>
-      typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Json) : undefined;
-    for (const entry of raw) {
-      const f = asObj(entry);
-      if (!f) continue;
-      const key = firstString(f.key);
-      if (!key) continue;
-      const opts = Array.isArray(f.options) ? f.options : [];
-      questions.push({
-        key,
-        title: firstString(f.title),
-        description: firstString(f.description),
-        multiSelect: f.type === 'multiselect',
-        options: opts
-          .map(asObj)
-          .filter((o): o is Json => o !== undefined)
-          .map((o) => {
-            const value = firstString(o.value);
-            return value ? { value, label: firstString(o.label) ?? value, description: firstString(o.description) } : undefined;
-          })
-          .filter((o): o is { value: string; label: string; description: string | undefined } => !!o),
-        required: f.required === true,
-      });
-    }
     if (!questions.length) {
-      compatAudit.record('opencode', 'parse-error', 'form:fields-missing', form);
+      compatAudit.record('opencode', 'parse-error', 'form:fields-missing', rawForAudit);
       log.warn('engine.opencode', 'form.created without usable fields — ignored', {
         sessionId: this.host.getSessionId(),
         formId,
@@ -187,7 +157,14 @@ export class OpencodeFormFlow {
     }
     return { formId, sessionId, questions, submitting: false, engineSettled: false };
   }
-
+  /** 由服务端 `Form.Info` 解析出提问流（`/api/form/:id` HTTP 回查兜底用）。 */
+  adoptForm(
+    formId: string,
+    form: Json,
+    sessionId: string = this.host.getSessionId(),
+  ): PendingFormFlow | undefined {
+    return this.adoptDecodedForm(formId, parseOpencodeFormFields(form.fields), sessionId, form);
+  }
   /** 逐问出卡：登记进 `QuestionFlowController` 并发出 ask_user 卡，暂停看门狗。 */
   surfaceFormStep(flow: PendingFormFlow, idx: number): void {
     const q = flow.questions[idx];

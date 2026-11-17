@@ -41,10 +41,11 @@ import { compatAudit } from '../compatAudit';
 import type {
   CommandCatalogAware,
   ContextWindowAware,
+  DialectCensusAware,
   EngineAdapter,
   PromptPreparable,
 } from '../EngineAdapter';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
@@ -59,14 +60,17 @@ import {
 import {
   acpConfigValues as configValues,
   acpPermissionOptions,
-  acpText,
   acpToolStatus,
-  sessionUpdateOf,
 } from '../acp/acpWire';
 import { planAcpPermission } from '../acp/acpPermission';
-import { acpSessionUpdateKind, dispatchAcpSessionUpdate } from '../acp/acpSession';
 import { resolveAntigravityModelId, resumeOrLoadAntigravitySession } from './antigravityAcp';
-import { emitAntigravityUnknownSessionUpdate, emitAntigravityUnknownStopReason } from './dialect';
+import {
+  classifyAntigravityAcpMethod,
+  classifyAntigravityStopReason,
+  decodeAntigravityInboundUpdate,
+  dispatchAntigravityDecodedUpdate,
+  emitAntigravityUnknownStopReason,
+} from './dialect';
 import { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
 import {
   parseAntigravityTaskCompletion,
@@ -218,9 +222,11 @@ export interface AntigravityAdapterOptions {
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
 }
 
-export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, ContextWindowAware, PromptPreparable {
+export class AntigravityAdapter
+  implements EngineAdapter, CommandCatalogAware, ContextWindowAware, PromptPreparable, DialectCensusAware
+{
   readonly commandsReady: Promise<void>;
-
+  readonly dialectCensus = new DialectCensusTracker('antigravity');
   private process: AntigravityAcpProcess | undefined;
   private sessionId: string;
   private started = false;
@@ -979,6 +985,11 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
           quotaNotice: this.quota.quotaNotice(this.turnTextTail) ?? undefined,
           terminalFailure: antigravityTerminalFailure(this.turnTextTail),
         });
+        if (decision.kind !== 'unknown') {
+          this.kernel.applyDecodeResult(
+            classifyAntigravityStopReason(response.stopReason, response, this.dialectCensus),
+          );
+        }
         if (decision.kind === 'end') {
           if (decision.unrecognizedQuota) {
             compatAudit.record('antigravity', 'protocol-mismatch', 'unrecognized quota notice suffix', this.turnTextTail.length);
@@ -1019,9 +1030,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
           return;
         }
         if (decision.kind === 'unknown') {
-          emitAntigravityUnknownStopReason(decision.stopReason, this.kernel);
-          // 字面量保持紧贴 `code:`：`turnRetry.engineCodes` 靠 `code: '<id>'` 扫描冻结表，
-          // 写成三元会让该码从表里消失（进而触发「表里残留」假红）。
+          emitAntigravityUnknownStopReason(decision.stopReason, this.kernel, this.dialectCensus);
           this.turnError = {
             message: L(
               `Antigravity 返回未知停止原因：${decision.stopReason}`,
@@ -1349,28 +1358,27 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     }
   }
 
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.dialectCensus.snapshot();
+  }
+
   private onSessionUpdate(params: SessionNotification): void {
     if (this.disposed || (params.sessionId && params.sessionId !== this.sessionId)) return;
-    const update = sessionUpdateOf(params);
-    if (!update) {
-      compatAudit.record('antigravity', 'parse-error', 'session/update without update');
-      return;
-    }
+    const inbound = decodeAntigravityInboundUpdate(params, this.dialectCensus);
+    this.kernel.applyDecodeResult(inbound.result);
+    if (inbound.decoded.kind === 'invalid') return;
     this.turnWatchdog.feed();
-    const kind = acpSessionUpdateKind(update);
+    const kind = inbound.updateKind;
     const isMetaUpdate =
       kind === 'config_option_update' ||
       kind === 'available_commands_update' ||
       kind === 'current_mode_update' ||
       kind === 'usage_update' ||
       kind === 'session_info_update';
-    const completionText = kind === 'user_message_chunk' || kind === 'agent_message_chunk'
-      ? acpText(update.content)
-      : undefined;
-    const completion = readAntigravityCompletionForSuppression(completionText);
+    const completion = readAntigravityCompletionForSuppression(inbound.textPreview);
     const existingToolUpdate = hasExistingAntigravityCardFrame({
       kind,
-      toolCallId: str(update.toolCallId),
+      toolCallId: inbound.toolCallId,
       seenToolCallIds: this.seenToolCallIds,
       completion,
       backgroundCommandsByTask: this.bgCommands.byTask,
@@ -1395,22 +1403,16 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     }
     if (!this.turnActive && kind && SELF_RESUME_UPDATE_KINDS.has(kind)) this.adoptSelfResumedTurn(kind);
     if (this.selfResumed && !this.turnResponse) this.armSelfResumedQuiet();
-    dispatchAcpSessionUpdate(update, {
-      planWithPriority: true,
+
+    dispatchAntigravityDecodedUpdate(inbound.decoded, {
       onAgentText: (text) => {
         this.turnTextTail = (this.turnTextTail + text).slice(-2048);
         this.kernel.ingest({ kind: 'text.delta', turnId: this.turnId, text });
       },
       onAgentThought: (text) => this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text }),
       onUserText: (text) => this.onUserMessage(text),
-      onToolCall: (frame, isUpdate) => this.upsertTool(frame, isUpdate),
-      onPlan: (entries) => {
-        if (entries.length) this.kernel.ingest({ kind: 'plan.update', turnId: this.turnId, entries });
-      },
-      onPlanUpdate: (entries) => {
-        if (entries.length) this.kernel.ingest({ kind: 'plan.update', turnId: this.turnId, entries });
-      },
-      onPlanRemoved: () => this.kernel.ingest({ kind: 'plan.update', turnId: this.turnId, entries: [] }),
+      onToolCall: (update, isUpdate) => this.upsertTool(update, isUpdate),
+      onPlanEntries: (entries) => this.kernel.ingest({ kind: 'plan.update', turnId: this.turnId, entries }),
       onCommands: (commands) => {
         this.kernel.ingest({ kind: 'commands.update', commands });
         this.markCommandsReady?.();
@@ -1441,17 +1443,11 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
         this.announceModes();
       },
       onUsage: (usage) => {
-        // 会话初始化可能补发 used=0 的空水位；非空 prompt 的上下文必大于 0，
-        // 空帧不能阻断旧协议用 PromptResponse.inputTokens 回退。
         if (this.turnActive && usage.used > 0) this.turnUsageUpdateSeen = true;
         this.core.applyUsageUpdate(usage);
         this.emitUsageUpdate();
       },
-      onSessionInfo: (title) => {
-        if (title) this.kernel.ingest({ kind: 'session.meta', patch: { title } });
-      },
-      onUnknown: (unknownKind, raw) =>
-        emitAntigravityUnknownSessionUpdate(unknownKind, raw, this.kernel),
+      onSessionInfo: (title) => this.kernel.ingest({ kind: 'session.meta', patch: { title } }),
     });
   }
 
@@ -1770,6 +1766,9 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   }
 
   private async onPermissionRequest(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    this.kernel.applyDecodeResult(
+      classifyAntigravityAcpMethod('session/request_permission', params, this.dialectCensus),
+    );
     const options = acpPermissionOptions(params.options);
     const requestId = str(params.toolCall.toolCallId) ?? `permission-${randomUUID()}`;
     const rawInput = isRecord(params.toolCall.rawInput) ? params.toolCall.rawInput : undefined;
@@ -1828,6 +1827,9 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   }
 
   private async onElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
+    this.kernel.applyDecodeResult(
+      classifyAntigravityAcpMethod('elicitation/create', params, this.dialectCensus),
+    );
     const form = parseElicitationForm(params);
     if (!form) {
       compatAudit.record('antigravity', 'protocol-mismatch', 'unsupported elicitation payload', params);

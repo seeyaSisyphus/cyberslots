@@ -30,6 +30,7 @@ import type {
 } from '@shared/types';
 import type {
   Compactable,
+  DialectCensusAware,
   DocumentCapable,
   EngineAdapter,
   Forkable,
@@ -45,7 +46,7 @@ import type {
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import { TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
 import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
@@ -190,7 +191,8 @@ export class KimiKapAdapter
     Goalable,
     Swarmable,
     Towerable,
-    TelemetryReadable
+    TelemetryReadable,
+    DialectCensusAware
 {
   /** KAP 协议层：非图片附件统一走 POST /files 上传 + {type:'file'} 原生
    *  附件块，PDF/Word/Excel 由服务端/模型决定如何消费，客户端不再重复抽文本。 */
@@ -541,6 +543,7 @@ export class KimiKapAdapter
       },
       openWebSocket,
       this.transcriptIngress,
+      this.eventStream.dialectCensus,
     );
     // 周期 tick：750ms 延迟配对 / 2s lost task / reset 2s 差分收尾都靠它（B-1/B7）。
     this.startTranscriptTick();
@@ -755,6 +758,10 @@ export class KimiKapAdapter
    *  UsageInfo **同源构造**（同一份 `TurnUsageAccumulator`）。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
     return this.eventStream.snapshotInFlightUsage();
+  }
+
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.eventStream.dialectCensus.snapshot();
   }
 
   private syncUsageContext(input?: KapContextUpdateInput): void {

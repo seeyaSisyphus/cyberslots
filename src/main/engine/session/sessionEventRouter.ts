@@ -148,6 +148,7 @@ export interface EventRouterHost {
   notifySubagentApply?: (engine: EngineId) => void;
   refreshTowerSnapshot: (sessionId: string) => Promise<TowerSnapshot>;
   dropTowerSnapshot: (sessionId: string) => void;
+  onIncidentTrigger?: (sessionId: string, trigger: 'watchdog-kill' | 'adapter-exit', detail: string) => void;
   emitLiveSnippet: (sessionId: string, snippet: string) => void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   forward: (sessionId: string, event: EngineEvent) => void;
@@ -793,6 +794,9 @@ export class SessionEventRouter {
       });
       s.bgTasks?.markLost(L('引擎已退出，任务结果未知', 'Engine exited before the task reported a result'));
     }
+    if (event.status === 'error' && (event.detail === 'engine-exited' || event.detail === 'spawn-failed')) {
+      this.host.onIncidentTrigger?.(sessionId, 'adapter-exit', event.detail);
+    }
     if (event.status === 'running') s.meta.updatedAt = Date.now();
     this.host.persistMetas();
     if (event.status === 'idle') {
@@ -1194,6 +1198,11 @@ export class SessionEventRouter {
       quotaExhausted: event.quotaExhausted,
       message: event.message,
     });
+    if (event.code === 'watchdog-kill-escalated' || event.code === 'watchdog-idle-timeout') {
+      this.host.onIncidentTrigger?.(sessionId, 'watchdog-kill', event.code);
+    } else if (event.code === 'process exited unexpectedly') {
+      this.host.onIncidentTrigger?.(sessionId, 'adapter-exit', event.code);
+    }
   }
 
   // ---------------------------------------------------------- notifications

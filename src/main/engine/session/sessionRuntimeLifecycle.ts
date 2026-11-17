@@ -45,7 +45,8 @@ export interface RuntimeLifecycleHost {
   readonly settings: { get: () => Pick<AppSettings, 'workspaceAutoTrust' | 'engineDefaults'> };
   readonly userDataDir: string;
   readonly messageStore: Pick<MessageStore, 'readStartupFactsAsync' | 'isResident' | 'evict' | 'flushAll' | 'flush'>;
-  readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'>;
+  readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'> &
+    Partial<Pick<TurnInvariantMonitor, 'evaluateSilentFinalize'>>;
   readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'dispose'> &
     Partial<
       Pick<
@@ -722,6 +723,7 @@ export class SessionRuntimeLifecycle {
 
   suspendAdapter(s: LiveSession, reason: string): void {
     const adapter = s.adapter;
+    this.host.turnInvariants.evaluateSilentFinalize?.(s.meta.id, s.meta.engine);
     if (!adapter) return;
     this.markRetiredEpoch(s);
     this.bumpAdapterEpoch(s);
@@ -824,6 +826,7 @@ export class SessionRuntimeLifecycle {
     for (const [sessionId, s] of this.host.sessions) {
       s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
       s.adapter = undefined;
+      this.host.turnInvariants.evaluateSilentFinalize?.(sessionId, s.meta.engine);
       this.host.turnInvariants.forget(sessionId);
     }
     this.host.runtimeWireRecorders.clear();

@@ -15,7 +15,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import type { EngineEvent, OpencodeCatalog } from '@shared/types';
+import type { RemoteMessage } from '@shared/remote';
+import type { EngineEvent, OpencodeCatalog, UnifiedMessage } from '@shared/types';
 import {
   OpencodeAdapter,
   type OpencodeEventHubLike,
@@ -25,6 +26,7 @@ import type { OpencodeSseEvent } from '../../src/main/engine/opencode/OpencodeEv
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   inferDriverType,
   listScenarios,
   normalizeTokens,
@@ -293,6 +295,8 @@ interface ReplayResult {
   violations: ReturnType<EngineTestDriver['finalize']>['violations'];
   messageCount: number;
   remoteMessageCount: number;
+  messages: UnifiedMessage[];
+  remoteMessages: RemoteMessage[];
 }
 
 async function runOpencodeScenario(scenario: string, cwd: string): Promise<ReplayResult> {
@@ -441,6 +445,8 @@ async function runOpencodeScenario(scenario: string, cwd: string): Promise<Repla
     violations: report.violations,
     messageCount: driver.messages.length,
     remoteMessageCount: driver.remoteMessages.length,
+    messages: [...driver.messages],
+    remoteMessages: [...driver.remoteMessages],
   };
 }
 
@@ -475,6 +481,9 @@ describe('opencode snapshot replay (adapter + EngineTestDriver)', () => {
 
       expect(result.messageCount).toBeGreaterThan(0);
       expect(result.remoteMessageCount).toBeGreaterThan(0);
+      expect(result.messages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
+      expect(result.remoteMessages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
+      assertBuildStreamProjection(result.messages, result.remoteMessages, `opencode/${scenario}`);
       if (scenario === 'todowrite') {
         expect(
           result.allEvents.some((e) => e.type === 'plan.update' && e.entries.length > 0),

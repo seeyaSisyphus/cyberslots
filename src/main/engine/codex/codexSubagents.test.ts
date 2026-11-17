@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
+import { decodeCodexInboundNotification } from './dialect';
 import { CodexSubagents, type CodexBgEmitPayload, type CodexSubagentsHost } from './codexSubagents';
-
 function createHost(): {
   host: CodexSubagentsHost;
   events: EngineEvent[];
@@ -50,37 +50,46 @@ describe('CodexSubagents', () => {
     const { host, events } = createHost();
     const subagents = new CodexSubagents(host, { reviewer: 'gpt-5-mini' });
 
-    subagents.handleCollabToolCall(
+    const collabOut = decodeCodexInboundNotification(
+      'item/completed',
       {
-        id: 'collab-1',
-        tool: 'spawn_agent',
-        status: 'inProgress',
-        prompt: 'Inspect parser edge cases',
-        receiverThreadIds: ['sub-1'],
-        model: 'gpt-5-mini',
+        item: {
+          id: 'collab-1',
+          type: 'collabToolCall',
+          tool: 'spawn_agent',
+          status: 'inProgress',
+          prompt: 'Inspect parser edge cases',
+          receiverThreadIds: ['sub-1'],
+          model: 'gpt-5-mini',
+        },
       },
-      'collab-1',
-      2,
+      { turnId: 2 },
     );
+    if (collabOut.notification.kind === 'item' && collabOut.notification.item?.kind === 'collabToolCall') {
+      subagents.handleCollabToolCall(collabOut.notification.item);
+    }
 
     expect(events.some((e) => e.type === 'tool.upsert' && e.toolCallId === 'subagent:sub-1')).toBe(true);
 
-    subagents.onSubagentNotification('sub-1', 'thread/tokenUsage/updated', {
-      threadId: 'sub-1',
-      tokenUsage: {
-        last: { inputTokens: 80, cachedInputTokens: 10, outputTokens: 20 },
-        total: { inputTokens: 80, cachedInputTokens: 10, outputTokens: 20 },
-      },
-    });
-    subagents.onSubagentNotification('sub-1', 'item/completed', {
-      threadId: 'sub-1',
-      item: { type: 'agentMessage', text: 'All good.' },
-    });
-    subagents.onSubagentNotification('sub-1', 'turn/completed', {
-      threadId: 'sub-1',
-      turn: { status: 'completed' },
-    });
-
+    for (const [method, params] of [
+      [
+        'thread/tokenUsage/updated',
+        {
+          threadId: 'sub-1',
+          tokenUsage: {
+            last: { inputTokens: 80, cachedInputTokens: 10, outputTokens: 20 },
+            total: { inputTokens: 80, cachedInputTokens: 10, outputTokens: 20 },
+          },
+        },
+      ],
+      ['item/completed', { threadId: 'sub-1', item: { type: 'agentMessage', text: 'All good.' } }],
+      ['turn/completed', { threadId: 'sub-1', turn: { status: 'completed' } }],
+    ] as const) {
+      const decoded = decodeCodexInboundNotification(method, params, { turnId: 2, parentThreadId: 'main-thread' });
+      if (decoded.notification.kind === 'subagent') {
+        subagents.onSubagentEvent(decoded.notification.threadId, decoded.notification.event);
+      }
+    }
     const merged = subagents.mergeSubagentUsage({
       inputTokens: 100,
       cachedInputTokens: 0,
@@ -100,17 +109,25 @@ describe('CodexSubagents', () => {
     const { host, events } = createHost();
     const subagents = new CodexSubagents(host);
 
-    subagents.onSubagentNotification('guard-1', 'thread/started', {
-      thread: { source: { subAgent: { other: 'guardian' } } },
-    });
+    const guardOut = decodeCodexInboundNotification(
+      'thread/started',
+      { threadId: 'guard-1', thread: { source: { subAgent: { other: 'guardian' } } } },
+      { turnId: 2, parentThreadId: 'main-thread' },
+    );
+    if (guardOut.notification.kind === 'subagent') {
+      subagents.onSubagentEvent(guardOut.notification.threadId, guardOut.notification.event);
+    }
     expect(subagents.hasGuardianThread('guard-1')).toBe(true);
     expect(subagents.hasGuardianThread('other')).toBe(false);
 
-    subagents.handleSubAgentActivity(
-      { agentThreadId: 'sub-2', kind: 'started', agentPath: '/root/worker_2' },
-      2,
+    const actOut = decodeCodexInboundNotification(
+      'item/started',
+      { item: { id: 'act-1', type: 'subAgentActivity', agentThreadId: 'sub-2', kind: 'started', agentPath: '/root/worker_2' } },
+      { turnId: 2 },
     );
+    if (actOut.notification.kind === 'item' && actOut.notification.item?.kind === 'subAgentActivity') {
+      subagents.handleSubAgentActivity(actOut.notification.item, 2);
+    }
     expect(events.some((e) => e.type === 'tool.upsert' && e.toolCallId === 'subagent:sub-2')).toBe(true);
-    subagents.dispose();
   });
 });

@@ -18,7 +18,7 @@ import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { ocV2SessionRoute } from './opencodeProtocol';
-import { errMsg, num, tokensOf } from './opencodeFrames';
+import { errMsg, tokensOf } from './opencodeFrames';
 
 type Json = Record<string, unknown>;
 
@@ -69,14 +69,13 @@ export class OpencodeCompactionUsage {
   }
 
   /** `session.step.ended`：逐步用量入回合账，刷新上下文水位与 `stepSeq` 代次。 */
-  onStepEnded(d: Json): void {
-    const t = tokensOf((d.tokens ?? {}) as Json);
+  onStepEnded(t: OpencodeTokenBucket, cost = 0): void {
     this.turnUsage.addRaw(
       { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning },
       { calls: 1 },
     );
     this.hasStepUsage = true;
-    this.turnCost += num(d.cost);
+    this.turnCost += cost;
     this.stepSeq++;
     this.lastStepTokens = t;
     const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
@@ -86,12 +85,10 @@ export class OpencodeCompactionUsage {
   }
 
   /** `session.usage.updated`：记录会话累计值，仅作兜底差分与基准来源。 */
-  onUsageUpdated(d: Json): void {
-    const t = tokensOf((d.tokens ?? {}) as Json);
+  onUsageUpdated(t: OpencodeTokenBucket): void {
     this.lastCumulative = t;
     this.turnTokens = t;
   }
-
   addChildTurnUsage(
     raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
     opts: { calls: number; model?: string },
@@ -266,12 +263,12 @@ export class OpencodeCompactionUsage {
   }
 
   /** `session.compaction.ended|failed`：清过时水位并落成对终态压缩卡。 */
-  finishCompaction(ok: boolean, d: Json): void {
+  finishCompaction(ok: boolean, errorMessage?: string): void {
     this.lastStepTokens = undefined;
-    this.emitCompactionCard(ok, d);
+    this.emitCompactionCard(ok, errorMessage);
   }
 
-  private emitCompactionCard(ok: boolean, d: Json): void {
+  private emitCompactionCard(ok: boolean, errorMessage?: string): void {
     const after = this.contextUsed();
     const before = this.compactionBefore;
     const window = this.host.getContextWindow(this.host.getModelId()) ?? 0;
@@ -284,8 +281,8 @@ export class OpencodeCompactionUsage {
           `Context compacted: ${before ?? '?'}${pct(before)} → ${after ?? '?'}${pct(after)}${saved !== undefined ? ` · freed ${saved}${pct(saved)}` : ''}`,
         )
       : L(
-          `压缩失败：${String(((d.error ?? {}) as Json).message ?? '')}`,
-          `Compaction failed: ${String(((d.error ?? {}) as Json).message ?? '')}`,
+          `压缩失败：${errorMessage ?? ''}`,
+          `Compaction failed: ${errorMessage ?? ''}`,
         );
     this.host.toolCards.emitSettle({
       turnId: this.host.getTurnId(),

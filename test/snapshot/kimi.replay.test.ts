@@ -40,6 +40,7 @@ import {
 } from '../helpers/engineCompatibility/kimiDriver';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   listScenarios,
   normalizeTokens,
   readExpected,
@@ -1175,6 +1176,7 @@ for (const scenario of SCENARIOS) {
       expect(run.report.violations).toEqual([]);
       expect(run.report.openTurns).toEqual([]);
       expect(run.rig.driver.errors).toEqual([]);
+      assertBuildStreamProjection(run.rig.driver.messages, run.rig.driver.remoteMessages, `kimi/${scenario}`);
 
       if (scenario === 'background') {
         // 后台派发必须点亮账本：KAP 的 task 帧经适配器转成 background.task.upsert

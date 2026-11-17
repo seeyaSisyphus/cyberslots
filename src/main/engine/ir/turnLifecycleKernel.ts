@@ -203,6 +203,7 @@ export class TurnLifecycleKernel {
         options.emit(event);
       },
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
+      sessionId: options.sessionId,
       ...(options.initialEpoch !== undefined ? { initialEpoch: options.initialEpoch } : {}),
       ...(options.toolCards !== undefined ? { toolCards: options.toolCards } : {}),
       ...(options.toolCardOptions !== undefined ? { toolCardOptions: options.toolCardOptions } : {}),
@@ -420,7 +421,9 @@ export class TurnLifecycleKernel {
 
   applyDecodeResult(result: WireDecodeResult, toolOpts?: Omit<ToolCardControllerCallOpts, 'emit'>): void {
     if (result.issues.length > 0) {
-      reportProtocolIssues(result.issues);
+      reportProtocolIssues(
+        result.issues.map((issue) => (issue.sessionId ? issue : { ...issue, sessionId: this.sessionId })),
+      );
     }
     for (const intent of result.intents) {
       this.ingest(intent, toolOpts);

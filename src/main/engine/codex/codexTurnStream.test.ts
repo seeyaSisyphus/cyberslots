@@ -45,7 +45,7 @@ function createFixture() {
     feedWatchdog: vi.fn(),
     pauseWatchdog: vi.fn(),
     resumeWatchdog: vi.fn(),
-    subagentTagFor: () => '',
+    subagentTagForThread: () => '',
     busyAdd: (k) => stream.busyAdd(k),
     busyRemove: (k) => stream.busyRemove(k),
   });

@@ -8,7 +8,12 @@ import {
   type PendingFormFlow,
   type QuestionRequestPayload,
 } from './opencodeFormFlow';
+import { decodeOpencodeInboundSse } from './opencodeWireDecoder';
 
+function feedForm(forms: OpencodeFormFlow, sid: string, type: 'form.created' | 'form.replied' | 'form.cancelled', data: Record<string, unknown>): void {
+  const decoded = decodeOpencodeInboundSse({ type, data });
+  if (decoded.event.kind === 'form') forms.handleDecodedSse(sid, decoded.event.event);
+}
 interface HarnessOpts {
   unattended?: boolean;
   turnRunning?: boolean;
@@ -72,7 +77,7 @@ describe('OpencodeFormFlow', () => {
   it('routes child-session multi-step form with __back__, custom free text, and single aggregated reply', async () => {
     const h = makeHarness();
 
-    h.forms.handleSse('sess_child', 'form.created', {
+    feedForm(h.forms, 'sess_child', 'form.created', {
       form: {
         id: 'frm_1',
         fields: [
@@ -96,7 +101,6 @@ describe('OpencodeFormFlow', () => {
         ],
       },
     });
-
     expect(h.questionRequests).toHaveLength(1);
     expect(h.questionRequests[0]).toMatchObject({
       requestId: 'frm_1#0',
@@ -138,7 +142,7 @@ describe('OpencodeFormFlow', () => {
   it('degrades required-field full skip to DELETE with message and resolves all steps', async () => {
     const h = makeHarness();
 
-    h.forms.handleSse('sess_parent', 'form.created', {
+    feedForm(h.forms, 'sess_parent', 'form.created', {
       form: {
         id: 'frm_req',
         fields: [
@@ -152,7 +156,6 @@ describe('OpencodeFormFlow', () => {
         ],
       },
     });
-
     h.forms.answerStep(h.questions.getStep('frm_req#0')!, FORM_SKIP_OPTION_ID);
     await Promise.resolve();
     await Promise.resolve();
@@ -203,23 +206,23 @@ describe('OpencodeFormFlow', () => {
   it('resumes watchdog only after all pending form flows settle from SSE', () => {
     const h = makeHarness();
 
-    h.forms.handleSse('sess_parent', 'form.created', {
+    feedForm(h.forms, 'sess_parent', 'form.created', {
       form: {
         id: 'frm_a',
         fields: [{ key: 'q0', title: 'A', type: 'select', options: [{ value: 'ok', label: 'OK' }] }],
       },
     });
-    h.forms.handleSse('sess_parent', 'form.created', {
+    feedForm(h.forms, 'sess_parent', 'form.created', {
       form: {
         id: 'frm_b',
         fields: [{ key: 'q0', title: 'B', type: 'select', options: [{ value: 'ok', label: 'OK' }] }],
       },
     });
 
-    h.forms.handleSse('sess_parent', 'form.replied', { id: 'frm_a', answer: { q0: 'ok' } });
+    feedForm(h.forms, 'sess_parent', 'form.replied', { id: 'frm_a', answer: { q0: 'ok' } });
     expect(h.getResumed()).toBe(0);
 
-    h.forms.handleSse('sess_parent', 'form.cancelled', { id: 'frm_b' });
+    feedForm(h.forms, 'sess_parent', 'form.cancelled', { id: 'frm_b' });
     expect(h.getResumed()).toBe(1);
   });
 });

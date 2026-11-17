@@ -28,7 +28,7 @@ export interface CanonicalLifecycleKernelOptions {
   emit: EmittedEventSink;
   /** 可选引擎标识：配置后将在异常状态/校验降级时经 `reportProtocolIssue` 上报。 */
   engine?: EngineId;
-  /** 初始进程代次（断连重起进程时经 `advanceEpoch()` 递增）。缺省 1。 */
+  sessionId?: string;
   initialEpoch?: number;
   /** 可复用现有 ToolCardController（如 AcpSessionCore.toolCards）；缺省则内部自建。 */
   toolCards?: ToolCardController;
@@ -74,6 +74,7 @@ export class CanonicalLifecycleKernel {
   readonly toolCards: ToolCardController;
   private readonly emitSink: EmittedEventSink;
   private readonly engine: EngineId | undefined;
+  private readonly sessionId: string | undefined;
   private readonly shouldValidate: boolean;
   private readonly onInvalid: 'throw' | 'warn';
   private readonly onValidationError: ((frame: unknown, errors: readonly string[]) => void) | undefined;
@@ -88,6 +89,7 @@ export class CanonicalLifecycleKernel {
   constructor(options: CanonicalLifecycleKernelOptions) {
     this.emitSink = options.emit;
     this.engine = options.engine;
+    this.sessionId = options.sessionId;
     this.epoch = options.initialEpoch ?? 1;
     this.shouldValidate = options.validate !== false;
     this.onInvalid = options.onInvalid ?? defaultOnInvalidMode();
@@ -138,6 +140,7 @@ export class CanonicalLifecycleKernel {
             engine: this.engine,
             kind: 'parse-fail',
             detail,
+            ...(this.sessionId ? { sessionId: this.sessionId } : {}),
             raw: frame,
           });
         } else {
@@ -163,7 +166,13 @@ export class CanonicalLifecycleKernel {
         const detail = `duplicate-turn-ended:${frame.turnId}`;
         this.onLifecycleAnomaly?.(detail, frame);
         if (this.engine) {
-          reportProtocolIssue({ engine: this.engine, kind: 'schema-drift', detail, raw: frame });
+          reportProtocolIssue({
+            engine: this.engine,
+            kind: 'schema-drift',
+            detail,
+            ...(this.sessionId ? { sessionId: this.sessionId } : {}),
+            raw: frame,
+          });
         }
         return;
       }

@@ -38,7 +38,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { LEDGER_PATH, evidenceSha256, readLedger } from '../scripts/engine-evidence.mjs';
 import { engineDefaults } from '../scripts/engine-wire-recorder.mjs';
-import { ENGINE_CERTIFIED_VERSIONS } from '../src/shared/engineCertification';
+import {
+  ENGINE_CERTIFIED_VERSIONS,
+  ENGINE_PROBATION_VERSIONS,
+  certificationStatusFor,
+  isVersionCertified,
+  setProbationEnabledForTest,
+} from '../src/shared/engineCertification';
 import {
   BASELINE_SNAPSHOTS_ROOT,
   isCertifiableSource,
@@ -60,9 +66,12 @@ interface FixtureEvidence {
   source: ScenarioSource;
 }
 
-/** 认证清单是引擎列表的唯一真源；值可能为空数组。 */
+/** 认证清单（含观察期版本）是引擎证据校验的唯一真源。 */
 const CERTIFIED_BY_ENGINE = new Map<string, readonly string[]>(
-  Object.entries(ENGINE_CERTIFIED_VERSIONS).map(([engine, versions]) => [engine, versions ?? []]),
+  Object.entries(ENGINE_CERTIFIED_VERSIONS).map(([engine, versions]) => {
+    const prob = ENGINE_PROBATION_VERSIONS[engine as keyof typeof ENGINE_PROBATION_VERSIONS] ?? [];
+    return [engine, [...new Set([...(versions ?? []), ...prob])]];
+  }),
 );
 
 function certifiedFor(engine: string): readonly string[] {
@@ -82,7 +91,7 @@ function scenarioNames(engine: string, root: string = CERTIFICATION_ROOT): strin
   const engineRoot = join(root, engine);
   if (!existsSync(engineRoot)) return [];
   return readdirSync(engineRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('_'))
     .map((entry) => entry.name)
     .sort();
 }
@@ -415,12 +424,23 @@ describe('引擎版本认证清单与录制证据', () => {
       'legacy-unverified': false,
       // 运行期采集：可回放、可导出，但**不是**认证证据（现场帧没有 probe 版本背书）。
       'runtime-capture': false,
+      // 事故回放夹具：仅作非认证回归验证。
+      incident: false,
     };
     for (const source of Object.keys(expected) as ScenarioSource[]) {
       expect(isCertifiableSource(source), `source=${source}`).toBe(expected[source]);
     }
-    // 直接钉死关键负例：legacy-unverified 是合法夹具来源，但**永远不得**作认证证据。
+    // 直接钉死关键负例：legacy-unverified / incident 是合法夹具来源，但**永远不得**作认证证据。
     expect(isCertifiableSource('legacy-unverified')).toBe(false);
+    expect(isCertifiableSource('incident')).toBe(false);
+    expect(certificationStatusFor('pi', '1.5.2')).toBe('certified');
+    expect(isVersionCertified('pi', '1.5.2')).toBe(true);
+    setProbationEnabledForTest(false);
+    try {
+      expect(certificationStatusFor('pi', '1.5.2', { probationEnabled: false })).toBe('certified');
+    } finally {
+      setProbationEnabledForTest(undefined);
+    }
   });
 
   it('validateScenarioMeta：缺 source / 空 protocolGen / 非法 source 必须抛错', () => {

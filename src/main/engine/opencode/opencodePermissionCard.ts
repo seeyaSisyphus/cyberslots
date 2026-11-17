@@ -36,3 +36,18 @@ export function buildPermissionAskedFrame(
     options: opencodePermissionOptions(),
   };
 }
+
+export function buildPermissionAskedFrameFromDecoded(
+  permission: { id: string; title: string; body?: string },
+  turnId: number,
+): Extract<CanonicalFrame, { kind: 'permission.request' }> {
+  return {
+    kind: 'permission.request',
+    turnId,
+    requestId: permission.id,
+    isQuestion: false,
+    title: permission.title,
+    ...(permission.body !== undefined ? { body: permission.body } : {}),
+    options: opencodePermissionOptions(),
+  };
+}

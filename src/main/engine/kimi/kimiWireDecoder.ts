@@ -844,3 +844,11 @@ export const decodeKimiWireResult: PureWireDecoder<unknown, KimiWireDecodeContex
   }
   return decodeSingleKimiEnvelopeResult(raw, ctx);
 };
+
+export {
+  classifyKapWsFrame,
+  decodeKapInboundEvent,
+  type KapDecodedEvent,
+  type KapDecodedUsageBuckets,
+  type KapInboundDecodeOutcome,
+} from './dialectInbound';

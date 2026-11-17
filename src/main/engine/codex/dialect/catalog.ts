@@ -38,6 +38,7 @@ export const CODEX_NOTIFICATION_CATALOG = defineDialectCatalog({
     'thread/readState/changed': 'read-state sync telemetry has no card surface',
     'thread/closed': 'thread closure ack covered by process exit and turn completion',
     'thread/queue/changed': 'internal queue depth telemetry has no card surface',
+    'turn/diff/updated': 'turn-level diff summary telemetry covered by ChangeTracker',
   },
 });
 

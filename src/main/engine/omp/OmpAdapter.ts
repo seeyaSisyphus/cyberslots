@@ -33,6 +33,7 @@ import type {
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
+  DialectCensusAware,
   EngineAdapter,
   Goalable,
   InFlightUsageSnapshot,
@@ -41,9 +42,9 @@ import type {
   SubagentInspectable,
   TelemetryReadable,
 } from '../EngineAdapter';
-import { classifyInboundFrame, DialectCensusTracker, TurnLifecycleKernel, type EmittedEventSink } from '../ir';
-import { BackgroundLedger } from '../backgroundLedger';
+import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
+import { BackgroundLedger } from '../backgroundLedger';
 import type { SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -51,9 +52,8 @@ import { SettledTools } from '../toolCard';
 import { OmpApprovalMode } from './approvalMode';
 import { TOOL_APPROVAL_APPROVE } from './approvalTitle';
 import { OmpCompactCards } from './compactCard';
-import { OMP_FRAME_CATALOG } from './dialect';
-import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
+import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
 import { createOmpTransport, type OmpExit, type OmpFrame, type OmpTransportLike } from './rpcTransport';
 import { OmpBackgroundJobs } from './ompBackgroundJobs';
@@ -65,6 +65,7 @@ import { OmpTurnLifecycle } from './ompTurnLifecycle';
 import {
   decodeOmpErrorFrame,
   decodeOmpGoalUpdateFrame,
+  decodeOmpInboundFrame,
   decodeOmpModesFrame,
   decodeOmpModelsFrame,
   decodeOmpPlanUpdateFrame,
@@ -108,7 +109,8 @@ export class OmpAdapter
     Goalable,
     TelemetryReadable,
     ContextWindowAware,
-    SubagentInspectable
+    SubagentInspectable,
+    DialectCensusAware
 {
   private transport: OmpTransportLike | undefined;
   private engineSessionId = '';
@@ -231,6 +233,7 @@ export class OmpAdapter
     });
     this.controlPlane = new OmpControlPlane({
       kernel: this.kernel,
+      census: this.dialectCensus,
       turnWatchdog: this.turnWatchdog,
       approvalMode: this.approvalMode,
       getCwd: () => this.opts.cwd,
@@ -624,25 +627,27 @@ export class OmpAdapter
   private ensureTurn(host: boolean): number {
     return this.turnLifecycle.ensureTurn(host);
   }
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.dialectCensus.snapshot();
+  }
 
   private handleFrame(frame: OmpFrame): void {
     if (this.disposed) return;
-    const type = str(frame.type);
+    const decoded = decodeOmpInboundFrame(frame, { census: this.dialectCensus });
+    const type = decoded.type;
     if (!type) return;
     this.turnWatchdog.feed();
-    const frameClass = classifyInboundFrame(OMP_FRAME_CATALOG, type, frame, {
-      census: this.dialectCensus,
-      issueDetail: `frame:${type}`,
-    });
-    this.kernel.applyDecodeResult(frameClass.result);
+    const e = decoded.event;
+    if (e.kind !== 'extension_ui_request') {
+      this.kernel.applyDecodeResult(decoded.result);
+    }
 
-    switch (type) {
+    switch (e.kind) {
       case 'agent_start':
         this.ensureTurn(false);
         return;
       case 'turn_start':
         return;
-      case 'message_start':
       case 'message_update':
         if (this.turnLifecycle.dropLateAfterSettle(type)) return;
         this.turnLifecycle.onMessageFrame(frame);
@@ -700,12 +705,12 @@ export class OmpAdapter
         return;
       case 'host_uri_cancel':
         log.debug('engine.omp', 'ignoring inbound host_uri_cancel (no URI schemes published)', {
-          id: str(frame.id) ?? '',
-          targetId: str(frame.targetId) ?? '',
+          id: e.id,
+          targetId: e.targetId,
         });
         return;
       case 'host_tool_update':
-        log.debug('engine.omp', 'ignoring inbound host_tool_update', { id: str(frame.id) ?? '' });
+        log.debug('engine.omp', 'ignoring inbound host_tool_update', { id: e.id });
         return;
       case 'thinking_level_changed':
         this.runtimeSync.onThinkingLevelChanged(frame);
@@ -719,7 +724,7 @@ export class OmpAdapter
       case 'subagent_lifecycle':
       case 'subagent_progress':
       case 'subagent_event':
-        this.subagentCoord.onSubagentFrame(type, frame);
+        this.subagentCoord.onSubagentFrame(e.type, e.frame);
         return;
       case 'queue_update':
         this.runtimeSync.onQueueUpdate(frame);
@@ -731,7 +736,10 @@ export class OmpAdapter
         this.runtimeSync.onTodoReminder(frame);
         return;
       case 'available_commands_update':
-        if (Array.isArray(frame.commands)) this.runtimeSync.emitCommands(frame.commands);
+        if (e.commands) {
+          this.kernel.ingest({ kind: 'commands.update', commands: e.commands });
+          this.runtimeSync.settleCommandsReady();
+        }
         return;
       case 'command_output':
         this.runtimeSync.onCommandOutput(frame);
@@ -747,8 +755,8 @@ export class OmpAdapter
         return;
       case 'response':
         log.debug('engine.omp', 'unmatched response frame', {
-          command: str(frame.command),
-          success: frame.success,
+          command: e.command,
+          success: e.success,
         });
         return;
       case 'ready':

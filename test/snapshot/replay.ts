@@ -32,6 +32,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildRenderItems } from '../../src/shared/streamItems';
+import { buildStream, type StreamMsg } from '../../src/shared/turnFold';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** `test/` 根（本文件位于 test/snapshot/）。 */
@@ -246,8 +248,8 @@ export type ScenarioSource =
   | 'derived'
   | 'synthetic'
   | 'legacy-unverified'
-  | 'runtime-capture';
-
+  | 'runtime-capture'
+  | 'incident';
 /**
  * 回放驱动形态分类：
  *   · `adapter`                —— 经真实 `*Adapter` 公开方法 + `EngineTestDriver` 驱动回放；
@@ -326,6 +328,8 @@ const SCENARIO_SOURCES: ReadonlySet<string> = new Set([
   // 加它是因为 `writeRuntimeWireFixture` 明确承诺「产物可被读取器解析」，
   // 而旧枚举会让 `readMeta()` 直接抛错 —— 承诺与实现不符（2026-11-12 修）。
   'runtime-capture',
+  // 事故回放夹具（`test/snapshots/<engine>/_incidents/`）：非认证证据，仅作回归验证。
+  'incident',
 ]);
 
 /** 可作为「引擎版本认证」证据的来源：只有原始真机录制。 */
@@ -589,7 +593,53 @@ export function listScenarios(engine: string, root?: string): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && fs.existsSync(path.join(dir, e.name, 'wire.jsonl')))
+    .filter((e) => e.isDirectory() && !e.name.startsWith('_') && fs.existsSync(path.join(dir, e.name, 'wire.jsonl')))
     .map((e) => e.name)
     .sort();
+}
+
+/** 跨端流渲染项断言（P1.5）：验证 messages / remoteMessages 均能稳定走通 buildStream + buildRenderItems。 */
+export function assertBuildStreamProjection(
+  messages: readonly StreamMsg[],
+  remoteMessages?: readonly StreamMsg[],
+  label = 'replay',
+): void {
+  const mutable = [...messages];
+  const stream = buildStream(mutable);
+  const rendered = buildRenderItems(mutable);
+  for (const item of stream) {
+    if (item.type === 'tools') {
+      if (!item.id || item.entries.length === 0) {
+        throw new Error(`${label}: buildStream produced invalid empty tools group`);
+      }
+    } else if (!item.msg?.id || !item.msg?.kind) {
+      throw new Error(`${label}: buildStream produced invalid msg item`);
+    }
+  }
+  if (mutable.length > 0 && rendered.length === 0 && stream.length > 0) {
+    throw new Error(`${label}: buildRenderItems collapsed non-empty stream to 0 items`);
+  }
+  for (const item of rendered) {
+    if (item.type === 'worked' && item.items.length === 0) {
+      throw new Error(`${label}: buildRenderItems produced empty worked group`);
+    }
+  }
+  if (remoteMessages !== undefined) {
+    const mutableRemote = [...remoteMessages];
+    if (mutable.length > 0 && mutableRemote.length === 0) {
+      throw new Error(`${label}: remoteMessages must not be empty when messages exist`);
+    }
+    const remoteStream = buildStream(mutableRemote);
+    const remoteRendered = buildRenderItems(mutableRemote);
+    if (remoteStream.length !== stream.length) {
+      throw new Error(
+        `${label}: buildStream length mismatch between desktop (${stream.length}) and remote (${remoteStream.length})`,
+      );
+    }
+    if (remoteRendered.length !== rendered.length) {
+      throw new Error(
+        `${label}: buildRenderItems length mismatch between desktop (${rendered.length}) and remote (${remoteRendered.length})`,
+      );
+    }
+  }
 }

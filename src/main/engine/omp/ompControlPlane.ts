@@ -15,7 +15,6 @@ import {
   classifyInboundFrame,
   DialectCensusTracker,
   reportProtocolIssue,
-  reportProtocolIssues,
   type TurnLifecycleKernel,
 } from '../ir';
 import {
@@ -61,7 +60,8 @@ import {
 } from './ompWire';
 
 export interface OmpControlPlaneHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'applyDecodeResult'>;
+  readonly census?: DialectCensusTracker;
   readonly turnWatchdog: TurnWatchdog;
   readonly approvalMode: OmpApprovalMode;
   getCwd: () => string;
@@ -125,6 +125,16 @@ export class OmpControlPlane {
     const id = str(frame.id);
     const method = str(frame.method);
     if (!id || !method) return;
+    const uiClass = classifyInboundFrame(OMP_UI_REQUEST_CATALOG, method, frame, {
+      census: this.host.census ?? this.uiDialectCensus,
+      issueDetail: `extension_ui_request:${method}`,
+    });
+    this.host.kernel.applyDecodeResult(uiClass.result);
+    if (uiClass.status === 'ignored') return;
+    if (uiClass.status === 'unknown') {
+      this.respondUi(id, { cancelled: true });
+      return;
+    }
     if (method === 'select') {
       const rawOptions = frame.options;
       if (!Array.isArray(rawOptions) || rawOptions.length === 0) {
@@ -165,17 +175,6 @@ export class OmpControlPlane {
         else this.host.kernel.ingest({ kind: 'system.notice', turnId: -1, text: message });
       }
       return;
-    }
-    const uiClass = classifyInboundFrame(OMP_UI_REQUEST_CATALOG, method, frame, {
-      census: this.uiDialectCensus,
-      issueDetail: `extension_ui_request:${method}`,
-    });
-    if (uiClass.result.issues.length > 0) {
-      reportProtocolIssues(uiClass.result.issues);
-    }
-    if (uiClass.status === 'ignored') return;
-    if (uiClass.status === 'unknown') {
-      this.respondUi(id, { cancelled: true });
     }
   }
 

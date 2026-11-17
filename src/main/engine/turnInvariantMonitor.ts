@@ -30,39 +30,93 @@ import {
 export type { TurnInvariantCode } from './turnInvariantLedger';
 export type TurnInvariantViolation = LedgerViolation;
 
+export type TurnInvariantViolationHandler = (
+  sessionId: string,
+  engine: EngineId | undefined,
+  violation: TurnInvariantViolation,
+) => void;
+
 export interface TurnInvariantMonitorOptions {
   /** dev 构建的控制台高亮；缺省按 NODE_ENV==='development'（测试/生产默认关）。 */
   consoleHighlight?: boolean;
+  onRuntimeViolation?: TurnInvariantViolationHandler;
+  onSilentInvariant?: TurnInvariantViolationHandler;
 }
 
 export class TurnInvariantMonitor {
   private readonly ledger: TurnInvariantLedger;
   private readonly consoleHighlight: boolean;
+  private onRuntimeViolation: TurnInvariantViolationHandler | undefined;
+  private onSilentInvariant: TurnInvariantViolationHandler | undefined;
+  private readonly silentFinalizeReported = new Set<string>();
 
   constructor(options: TurnInvariantMonitorOptions = {}) {
     this.consoleHighlight = options.consoleHighlight ?? process.env.NODE_ENV === 'development';
+    this.onRuntimeViolation = options.onRuntimeViolation;
+    this.onSilentInvariant = options.onSilentInvariant;
     this.ledger = createInvariantLedger({
       retainViolations: false,
       dedupeByCode: true,
       checkUnknownEngineStructure: false,
       onViolation: (violation, context) => {
-        this.surface(context.sessionId, context.engine, violation);
+        if (isRuntimeInvariantCode(violation.code)) {
+          this.surface(context.sessionId, context.engine, violation);
+          this.onRuntimeViolation?.(context.sessionId, context.engine, violation);
+        } else {
+          this.onSilentInvariant?.(context.sessionId, context.engine, violation);
+        }
       },
     });
+  }
+
+  setViolationHandlers(handlers: {
+    onRuntimeViolation?: TurnInvariantViolationHandler;
+    onSilentInvariant?: TurnInvariantViolationHandler;
+  }): void {
+    this.onRuntimeViolation = handlers.onRuntimeViolation;
+    this.onSilentInvariant = handlers.onSilentInvariant;
   }
 
   observe(sessionId: string, engine: EngineId | undefined, event: EngineEvent): void {
     this.ledger.observe(sessionId, event, engine);
   }
 
+  /**
+   * 9 条终局/闭环不变量在会话关闭或长静默时静默评估：只取证（onSilentInvariant），
+   * 不进 compatAudit、不弹窗、不打扰用户。
+   */
+  evaluateSilentFinalize(sessionId: string, engine?: EngineId): readonly TurnInvariantViolation[] {
+    const report = this.ledger.finalize(sessionId);
+    for (const violation of report.violations) {
+      const key = `${sessionId}\u0000${violation.code}`;
+      if (this.silentFinalizeReported.has(key)) continue;
+      this.silentFinalizeReported.add(key);
+      while (this.silentFinalizeReported.size > 256) {
+        const oldest = this.silentFinalizeReported.values().next().value;
+        if (oldest === undefined) break;
+        this.silentFinalizeReported.delete(oldest);
+      }
+      this.onSilentInvariant?.(sessionId, engine, violation);
+    }
+    return report.violations;
+  }
+
   /** 会话关闭/换引擎：清状态与违例，不留 tombstone；新代 pre-turn 帧可正常建 state。 */
   reset(sessionId: string): void {
+    this.clearSilentFinalizeDedupe(sessionId);
     this.ledger.reset(sessionId);
   }
 
   /** 拆除会话（delete/dispose）：留短 TTL tombstone，期间迟到帧记 `event.after-close`。 */
   forget(sessionId: string): void {
+    this.clearSilentFinalizeDedupe(sessionId);
     this.ledger.forget(sessionId);
+  }
+
+  private clearSilentFinalizeDedupe(sessionId: string): void {
+    for (const key of [...this.silentFinalizeReported]) {
+      if (key.startsWith(`${sessionId}\u0000`)) this.silentFinalizeReported.delete(key);
+    }
   }
 
   private surface(

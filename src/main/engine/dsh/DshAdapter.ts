@@ -55,7 +55,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { syntheticCardId } from '../toolCard';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
@@ -68,6 +68,7 @@ import type {
   Compactable,
   ContextWindowAware,
   Continuable,
+  DialectCensusAware,
   EngineAdapter,
   Forkable,
   Goalable,
@@ -83,9 +84,9 @@ import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
-import { classifyInboundFrame, decodeResult } from '../ir';
-import { DSH_TURN_END_REASON_CATALOG } from './dialect';
+import { classifyInboundFrame } from '../ir';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
+import { DSH_SESSION_EVENT_CATALOG } from './dialect';
 import { BackgroundLedger } from '../backgroundLedger';
 import { DshSubagentBackground } from './DshSubagentBackground';
 import { DshRailTasks } from './dshRailTasks';
@@ -246,9 +247,9 @@ export class DshAdapter
     Goalable,
     TelemetryReadable,
     ContextWindowAware,
-    Continuable
+    Continuable,
+    DialectCensusAware
 {
-  /** steer 可确认：user/message 事件的 source.rpcId 回显 prompt 的 requestId。 */
   readonly steerConfirmable = true;
 
   private sessionID = '';
@@ -280,6 +281,7 @@ export class DshAdapter
   private turnDone: (() => void) | undefined;
   /** 统一生命周期内核 + 工具卡控制器（开卡与终态均传显式 mode）。 */
   private readonly kernel: TurnLifecycleKernel;
+  readonly dialectCensus = new DialectCensusTracker('dsh');
   private readonly toolCards: ToolCardController;
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
@@ -1030,10 +1032,16 @@ export class DshAdapter
     this.kernel.ingest(decodeDshGoalUpdateFrame(goal));
   }
 
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.dialectCensus.snapshot();
+  }
+
   private onEvent(evt: DshNormalizedEvent): void {
     if (this.disposed) return;
     this.turnWatchdog.feed();
-    // 日志 seq 记账：断线重连的快照补档与实时帧共用此闸口去重。
+    if (evt.kind !== 'unknown') {
+      this.dialectCensus.record(DSH_WIRE_TYPE_BY_KIND[evt.kind] ?? evt.kind, 'handled', evt);
+    }
     const seq = 'seq' in evt ? evt.seq : undefined;
     if (seq !== undefined) {
       if (seq <= this.lastSeq) return;
@@ -1421,12 +1429,22 @@ export class DshAdapter
         // 无回合位置的活体失败（api-session/error）：公告但不终结当前回合。
         this.kernel.ingest(decodeDshErrorFrame({ source: 'engine', message: evt.message }));
         return;
-      case 'unknown':
-        // 快照 records 里的未知事件（实时路径的未知帧已由 host 侧记账）。
-        this.kernel.applyDecodeResult(
-          decodeResult([], [{ kind: 'unknown', engine: 'dsh', detail: evt.frameType, raw: evt.raw }]),
-        );
+      case 'unknown': {
+        const rawType = evt.frameType.replace(/^(?:event|follow|record|events|waterfall):/u, '') || evt.frameType;
+        const cls = classifyInboundFrame(DSH_SESSION_EVENT_CATALOG, rawType, evt.raw, {
+          census: this.dialectCensus,
+          issueDetail: evt.frameType,
+        });
+        if (cls.result.issues.length > 0) {
+          this.kernel.applyDecodeResult(cls.result);
+        } else {
+          this.kernel.applyDecodeResult({
+            intents: [],
+            issues: [{ kind: 'unknown', engine: 'dsh', detail: evt.frameType, raw: evt.raw }],
+          });
+        }
         return;
+      }
     }
   }
 
@@ -1453,10 +1471,11 @@ export class DshAdapter
         return this.turnHadError ? 'error' : 'end_turn';
       default: {
         // 未知终止原因（协议漂移）：按正常收尾，证据经 IR 协议问题通道入账。
-        const cls = classifyInboundFrame(DSH_TURN_END_REASON_CATALOG, evt.reason, evt, {
-          issueDetail: 'turn/end:unknown-reason',
+        this.dialectCensus.record(`turn/end:${evt.reason}`, 'unknown', evt);
+        this.kernel.applyDecodeResult({
+          intents: [],
+          issues: [{ kind: 'unknown', engine: 'dsh', detail: 'turn/end:unknown-reason', raw: evt }],
         });
-        this.kernel.applyDecodeResult(cls.result);
         return this.turnHadError ? 'error' : 'end_turn';
       }
     }
@@ -2359,3 +2378,26 @@ function isSubagentToolName(name: string): boolean {
 function strOf(v: unknown): string | undefined {
   return typeof v === 'string' && v ? v : undefined;
 }
+
+const DSH_WIRE_TYPE_BY_KIND: Partial<Record<DshNormalizedEvent['kind'], string>> = {
+  turnStart: 'turn/start',
+  turnEnd: 'turn/end',
+  assistantSettled: 'assistant/message',
+  userMessage: 'user/message',
+  inboxSpliced: 'agent/inbox/spliced',
+  subagentCatalog: 'subagent/catalog',
+  subagentSettled: 'user/message:subagent-settled',
+  toolCall: 'tool/call',
+  toolResult: 'tool/result',
+  requestContext: 'request/context',
+  goalChange: 'goal/change',
+  retryScheduled: 'llm/retry',
+  todoWrite: 'todo/write',
+  planMode: 'plan/mode',
+  compactionStart: 'compaction/start',
+  compactionEnd: 'compaction/end',
+  workflowRunStart: 'tool-workflow/run-start',
+  workflowAgentStart: 'tool-workflow/agent-start',
+  workflowAgentEnd: 'tool-workflow/agent-end',
+  workflowRunEnd: 'tool-workflow/run-end',
+};

@@ -16,9 +16,7 @@ import { log } from '../../log/logger';
 import {
   buildCodexPlanEntries,
   CODEX_INCOMPLETE_RESPONSE_RE,
-  CODEX_ITEM_CATALOG,
   CODEX_MODEL_NOT_FOUND_ERROR_INFO,
-  CODEX_NOTIFICATION_CATALOG,
   codexBreakdownFromRaw,
   codexErrorCodeFromError,
   extractCodexUserMessageText,
@@ -32,13 +30,6 @@ export const INIT_TIMEOUT_MS = 30_000;
 
 /** 进度行计算窗口（从正文缓冲末尾取最近 8KB 扫描最后一行，避免 O(n²) 扫描全文）。 */
 export const SUBAGENT_PROGRESS_LINE_TAIL = 8 * 1024;
-
-/** 已知且刻意不渲染的通知（由 `CODEX_NOTIFICATION_CATALOG` 单一真值表派生）— 不进兼容审计。 */
-export const KNOWN_IGNORED_NOTIFICATIONS = new Set(CODEX_NOTIFICATION_CATALOG.listKnownTypes().ignored);
-
-/** 已知且刻意不渲染的 item 类型（由 `CODEX_ITEM_CATALOG` 单一真值表派生）。 */
-export const KNOWN_IGNORED_ITEMS = new Set(CODEX_ITEM_CATALOG.listKnownTypes().ignored);
-
 /** 本程序打开 `-c features.default_mode_request_user_input=true` 时 codex 的例行提示。 */
 export const UNDER_DEV_FEATURES_RE = /under-development features enabled/i;
 

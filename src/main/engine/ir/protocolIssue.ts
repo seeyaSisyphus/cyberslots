@@ -16,6 +16,7 @@ export interface ProtocolIssue {
   kind: ProtocolIssueKind;
   engine: EngineId;
   detail: string;
+  sessionId?: string;
   raw?: unknown;
   severity?: ProtocolIssueSeverity;
 }
@@ -36,6 +37,7 @@ const DEFAULT_SEVERITY_BY_KIND: Record<ProtocolIssueKind, ProtocolIssueSeverity>
 };
 
 let issueObserver: ((issue: ProtocolIssue, severity: ProtocolIssueSeverity) => void) | undefined;
+const issueListeners = new Set<(issue: ProtocolIssue, severity: ProtocolIssueSeverity) => void>();
 
 /** 注册诊断旁路观察者（主要供单测/影子比对验证告警分级；传 undefined 清除）。 */
 export function setProtocolIssueObserver(
@@ -44,6 +46,15 @@ export function setProtocolIssueObserver(
   issueObserver = observer;
 }
 
+/** 订阅协议问题事件流（供 FlightRecorder 等常驻观测面使用；返回退订函数）。 */
+export function addProtocolIssueListener(
+  listener: (issue: ProtocolIssue, severity: ProtocolIssueSeverity) => void,
+): () => void {
+  issueListeners.add(listener);
+  return () => {
+    issueListeners.delete(listener);
+  };
+}
 /** 计算协议问题的有效严重度，显式指定优先。 */
 export function issueSeverityOf(issue: ProtocolIssue): ProtocolIssueSeverity {
   return issue.severity ?? DEFAULT_SEVERITY_BY_KIND[issue.kind];
@@ -58,6 +69,13 @@ export function issueSeverityOf(issue: ProtocolIssue): ProtocolIssueSeverity {
 export function reportProtocolIssue(issue: ProtocolIssue): void {
   const severity = issueSeverityOf(issue);
   issueObserver?.(issue, severity);
+  for (const listener of issueListeners) {
+    try {
+      listener(issue, severity);
+    } catch {
+      /* 旁路监听器失败不得弄崩主链路 */
+    }
+  }
   if (issue.kind === 'safe-ignore' || severity === 'info') {
     log.debug('compat', 'protocol issue ignored', {
       engine: issue.engine,

@@ -37,6 +37,7 @@ import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
 import { FakePiChannel } from '../src/main/engine/pi/fixtures/fakeChannel';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   listScenarios,
   readExpected,
   readMeta,
@@ -155,6 +156,9 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       expect(report.violations, `${scenario} 违反回合不变量`).toEqual([]);
       expect(driver.messages.length, `${scenario} 折叠消息为空`).toBeGreaterThan(0);
       expect(driver.remoteMessages.length, `${scenario} 远程投影消息为空`).toBeGreaterThan(0);
+      expect(driver.messages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
+      expect(driver.remoteMessages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
+      assertBuildStreamProjection(driver.messages, driver.remoteMessages, `pi/${scenario}`);
 
       if (mode === 'refresh') {
         // 只有显式 `CS_SNAPSHOT=refresh CS_SNAPSHOT_ALLOW_WRITE=1` 才会走到这里

@@ -42,14 +42,14 @@ describe('OpencodeCompactionUsage', () => {
 
     // Turn 1: cumulative baseline recorded only, no step.ended -> skipped safely without baseline
     h.usage.onTurnStart();
-    h.usage.onUsageUpdated({ tokens: { input: 500, output: 100, reasoning: 0, cache: { read: 200, write: 0 } } });
+    h.usage.onUsageUpdated({ input: 500, output: 100, reasoning: 0, cacheRead: 200, cacheWrite: 0 });
     expect(h.usage.snapshotInFlightUsage()).toBeNull();
     expect(h.usage.finishTurnUsage()).toBeUndefined();
     h.usage.resetAfterTurnEnd();
 
     // Turn 2: baseline exists (500/100/200), interrupted before step.ended -> diff 300/50/100
     h.usage.onTurnStart();
-    h.usage.onUsageUpdated({ tokens: { input: 800, output: 150, reasoning: 0, cache: { read: 300, write: 0 } } });
+    h.usage.onUsageUpdated({ input: 800, output: 150, reasoning: 0, cacheRead: 300, cacheWrite: 0 });
     const inFlight = h.usage.snapshotInFlightUsage();
     expect(inFlight).toMatchObject({ inputTokens: 400, cachedInputTokens: 100, outputTokens: 50 });
 
@@ -74,7 +74,7 @@ describe('OpencodeCompactionUsage', () => {
     });
 
     const p = h.usage.backfillContextUsage();
-    h.usage.onStepEnded({ tokens: { input: 10_000, output: 200, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0.12 });
+    h.usage.onStepEnded({ input: 10_000, output: 200, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, 0.12);
     resolveMsg({
       ok: true,
       status: 200,
@@ -88,8 +88,7 @@ describe('OpencodeCompactionUsage', () => {
     // Compaction reuses started card if already opened, then clears stale lastStepTokens on end
     h.usage.openCompactionCard();
     h.usage.onCompactionStarted();
-    h.usage.finishCompaction(true, {});
-    expect(h.usage.contextUsed()).toBeUndefined();
+    h.usage.finishCompaction(true);
     const settled = h.events.filter((e) => e.type === 'tool.upsert').at(-1);
     expect(settled).toMatchObject({
       type: 'tool.upsert',

@@ -28,3 +28,9 @@ export {
   type CodexRawRecord,
   type CodexWireDecodeContext,
 } from './inbound';
+export {
+  decodeCodexServerRequest,
+  type CodexDecodedQuestionItem,
+  type CodexDecodedServerRequest,
+  type CodexDecodedServerRequestOutcome,
+} from './serverRequest';

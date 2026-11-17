@@ -17,6 +17,7 @@ import type {
 } from '@shared/types';
 import type {
   Compactable,
+  DialectCensusAware,
   DocumentCapable,
   EngineAdapter,
   ForkSourceable,
@@ -27,6 +28,7 @@ import type {
   SubagentConfigurable,
   TelemetryReadable,
 } from '../EngineAdapter';
+import type { DialectCensusSnapshot } from '../ir/dialectCatalog';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
@@ -55,6 +57,7 @@ import {
 } from './codexWire';
 import { CodexSubagents } from './codexSubagents';
 import { CodexInteractions } from './codexInteractions';
+import { decodeCodexServerRequest } from './dialect';
 import { CodexTurnStream } from './codexTurnStream';
 
 export type { CodexAdapterOptions, CodexInboundFrame } from './codexWire';
@@ -118,7 +121,8 @@ export class CodexAdapter
     Steerable,
     DocumentCapable,
     Goalable,
-    TelemetryReadable
+    TelemetryReadable,
+    DialectCensusAware
 {
   /** steer 被 RPC 接受后，引擎会在真正消费该输入（drain pending input 并产出
    *  userMessage item）时异步确认 —— SessionManager 据此延迟 user.echo。 */
@@ -275,7 +279,7 @@ export class CodexAdapter
       feedWatchdog: () => this.turnWatchdog.feed(),
       pauseWatchdog: () => this.turnWatchdog.pause(),
       resumeWatchdog: () => this.turnWatchdog.resume(),
-      subagentTagFor: (params) => this.subagents.subagentTagFor(params),
+      subagentTagForThread: (threadId) => this.subagents.subagentTagForThread(threadId),
       busyAdd: (key) => this.turnStream.busyAdd(key),
       busyRemove: (key) => this.turnStream.busyRemove(key),
     });
@@ -867,14 +871,19 @@ export class CodexAdapter
 
   // ----------------------------------------- delegated entry points (test bridges)
 
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.turnStream.census.snapshot();
+  }
+
   private onNotification(method: string, params: Json): void {
     this.turnStream.onNotification(method, params);
   }
 
   private onServerRequest(method: string, params: Json, rpcRequestId?: number | string): Promise<unknown> {
-    return this.interactions.onServerRequest(method, params, rpcRequestId);
+    const outcome = decodeCodexServerRequest(method, params, this.turnStream.census);
+    this.kernel.applyDecodeResult(outcome.result);
+    return this.interactions.handleDecodedServerRequest(outcome.request, rpcRequestId);
   }
-
   private ensureSubagentMeta(thread: string): void {
     this.subagents.ensureSubagentMeta(thread);
   }

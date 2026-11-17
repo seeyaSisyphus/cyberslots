@@ -22,10 +22,10 @@
  *   6. **棘轮（P1.2）**：引擎子目录内裸构其余任意 `IR_FRAME_KINDS` 的 `EngineEvent` 字面量
  *      （`{ type: '<irKind>', ... }`；`'error'` 需带 `source` 属性以排除 wire 错误帧），只减不增。
  *   7. **棘轮（P1.2）**：引擎子目录内直调 `compatAudit.record(..., 'unknown-event', ...)` /
- *      `ompAudit('unknown-event', ...)`（未走 `DialectFrameCatalog` + `reportProtocolIssue` /
  *      `TurnLifecycleKernel.applyDecodeResult`）只减不增（当前零存量）。
+ *   8. **棘轮（P1.2）**：引擎子目录内直调 `*.ingest(...)`（`direct-kernel-ingest`），只减不增（P2 迁移上收时逐引擎清退）。
+ *   9. **棘轮（P1.2）**：方言目录外读取 raw wire（`asRecord(...)` / `isRecord(...)` / `JSON.parse(...)`；排除 `dialect/`、`dialect*.ts`、`*WireDecoder.ts`、`dsh/{dshNormalize,protocol}.ts`），只减不增。
  *      基线由**提交树**生成（HEAD），避免并发会话的脏工作区把存量算错。
- *
  * 明示局限（避免「结构上做不到」的过度宣称）：变量/简写/spread 传入终态、别名
  * import 包装不在静态判据内；它们由 G6 的后续棘轮或 code review 兜底。
  *
@@ -112,6 +112,12 @@ function loadExtraIrFrameKinds(root) {
 
 function toPosix(path) {
   return path.split(sep).join('/');
+}
+
+function isDialectFile(filePath) {
+  return /(?:^|\/)(?:dialect(?:\/|Inbound\.ts$|\.ts$)|[a-z]+WireDecoder\.ts$|dsh\/(?:dshNormalize|protocol)\.ts$)/u.test(
+    toPosix(filePath),
+  );
 }
 
 function listEngineDirs(root) {
@@ -215,6 +221,7 @@ function normalizeSource(text) {
 /** 扫描单个文件，返回旁路清单（不抛错，便于 selftest 直接喂源码）。 */
 export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME_KINDS) {
   const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+  const inDialect = isDialectFile(filePath);
   const violations = [];
   const visit = (node) => {
     // 规则 1 / 4 / 5 / 6：裸生命周期事件字面量（tool.upsert 零容忍；turn.ended / session.status / 其余 IR_FRAME_KINDS 棘轮收敛）。
@@ -281,6 +288,26 @@ export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME
           line: lineOf(source, node.getStart(source)),
           text: normalizeSource(node.getText(source)),
         });
+      } else if (fnName === 'ingest') {
+        violations.push({
+          kind: 'direct-kernel-ingest',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      } else if (
+        !inDialect &&
+        (fnName === 'asRecord' ||
+          fnName === 'isRecord' ||
+          (ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === 'JSON' &&
+            fnName === 'parse'))
+      ) {
+        violations.push({
+          kind: 'raw-wire-outside-dialect',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
       }
     }
     ts.forEachChild(node, visit);
@@ -324,6 +351,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
       const rawSessionStatus = findings.filter((item) => item.kind === 'raw-session-status').length;
       const rawIrEvent = findings.filter((item) => item.kind === 'raw-ir-event').length;
       const rawUnknownEventAudit = findings.filter((item) => item.kind === 'raw-unknown-event-audit').length;
+      const directIngest = findings.filter((item) => item.kind === 'direct-kernel-ingest').length;
+      const rawWireRead = findings.filter((item) => item.kind === 'raw-wire-outside-dialect').length;
       const fingerprint = findings.length
         ? createHash('sha256')
             .update(findings.map((item) => item.text).sort().join('\n'))
@@ -331,7 +360,15 @@ export function evaluate(root, baseline = readBaseline(root)) {
             .slice(0, 16)
         : '';
       const currentTotal =
-        raw + terminal + rawBuild + rawTurnEnded + rawSessionStatus + rawIrEvent + rawUnknownEventAudit;
+        raw +
+        terminal +
+        rawBuild +
+        rawTurnEnded +
+        rawSessionStatus +
+        rawIrEvent +
+        rawUnknownEventAudit +
+        directIngest +
+        rawWireRead;
       if (currentTotal > 0) {
         counts.set(rel, {
           raw,
@@ -341,6 +378,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
           rawSessionStatus,
           rawIrEvent,
           rawUnknownEventAudit,
+          directIngest,
+          rawWireRead,
           fingerprint,
         });
       }
@@ -357,6 +396,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
         rawSessionStatus: 0,
         rawIrEvent: 0,
         rawUnknownEventAudit: 0,
+        directIngest: 0,
+        rawWireRead: 0,
       };
       if (terminal > (allowed.terminal ?? 0)) {
         for (const finding of findings.filter((item) => item.kind === 'terminal-build')) {
@@ -388,6 +429,16 @@ export function evaluate(root, baseline = readBaseline(root)) {
           violations.push({ file: rel, ...finding, rule: 'raw-unknown-event-audit' });
         }
       }
+      if (directIngest > (allowed.directIngest ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'direct-kernel-ingest')) {
+          violations.push({ file: rel, ...finding, rule: 'direct-kernel-ingest' });
+        }
+      }
+      if (rawWireRead > (allowed.rawWireRead ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'raw-wire-outside-dialect')) {
+          violations.push({ file: rel, ...finding, rule: 'raw-wire-outside-dialect' });
+        }
+      }
       // 等量替换：计数相同但构造点指纹不同，说明用一处新旁路抵掉了一处旧旁路。
       const allowedTotal =
         (allowed.raw ?? 0) +
@@ -396,7 +447,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
         (allowed.rawTurnEnded ?? 0) +
         (allowed.rawSessionStatus ?? 0) +
         (allowed.rawIrEvent ?? 0) +
-        (allowed.rawUnknownEventAudit ?? 0);
+        (allowed.rawUnknownEventAudit ?? 0) +
+        (allowed.directIngest ?? 0) +
+        (allowed.rawWireRead ?? 0);
       if (
         allowedTotal === currentTotal &&
         allowed.fingerprint !== undefined &&
@@ -417,6 +470,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
       rawSessionStatus: 0,
       rawIrEvent: 0,
       rawUnknownEventAudit: 0,
+      directIngest: 0,
+      rawWireRead: 0,
     };
     if (
       (count.raw ?? 0) > current.raw ||
@@ -425,7 +480,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
       (count.rawTurnEnded ?? 0) > current.rawTurnEnded ||
       (count.rawSessionStatus ?? 0) > current.rawSessionStatus ||
       (count.rawIrEvent ?? 0) > current.rawIrEvent ||
-      (count.rawUnknownEventAudit ?? 0) > current.rawUnknownEventAudit
+      (count.rawUnknownEventAudit ?? 0) > current.rawUnknownEventAudit ||
+      (count.directIngest ?? 0) > current.directIngest ||
+      (count.rawWireRead ?? 0) > current.rawWireRead
     ) {
       tighten.push({ file, baseline: count, current });
     }
@@ -465,6 +522,8 @@ export function writeBaseline(root, result, reason, options = {}) {
       ...(count.rawSessionStatus ? { rawSessionStatus: count.rawSessionStatus } : {}),
       ...(count.rawIrEvent ? { rawIrEvent: count.rawIrEvent } : {}),
       ...(count.rawUnknownEventAudit ? { rawUnknownEventAudit: count.rawUnknownEventAudit } : {}),
+      ...(count.directIngest ? { directIngest: count.directIngest } : {}),
+      ...(count.rawWireRead ? { rawWireRead: count.rawWireRead } : {}),
       fingerprint: count.fingerprint,
     };
   }
@@ -480,6 +539,8 @@ export function writeBaseline(root, result, reason, options = {}) {
         rawSessionStatus: 0,
         rawIrEvent: 0,
         rawUnknownEventAudit: 0,
+        directIngest: 0,
+        rawWireRead: 0,
       };
       const grew =
         next.raw > (before.raw ?? 0) ||
@@ -488,7 +549,9 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawTurnEnded ?? 0) > (before.rawTurnEnded ?? 0) ||
         (next.rawSessionStatus ?? 0) > (before.rawSessionStatus ?? 0) ||
         (next.rawIrEvent ?? 0) > (before.rawIrEvent ?? 0) ||
-        (next.rawUnknownEventAudit ?? 0) > (before.rawUnknownEventAudit ?? 0);
+        (next.rawUnknownEventAudit ?? 0) > (before.rawUnknownEventAudit ?? 0) ||
+        (next.directIngest ?? 0) > (before.directIngest ?? 0) ||
+        (next.rawWireRead ?? 0) > (before.rawWireRead ?? 0);
       const nextTotal =
         next.raw +
         next.terminal +
@@ -496,7 +559,9 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawTurnEnded ?? 0) +
         (next.rawSessionStatus ?? 0) +
         (next.rawIrEvent ?? 0) +
-        (next.rawUnknownEventAudit ?? 0);
+        (next.rawUnknownEventAudit ?? 0) +
+        (next.directIngest ?? 0) +
+        (next.rawWireRead ?? 0);
       const replaced =
         !grew &&
         nextTotal > 0 &&
@@ -507,13 +572,13 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawSessionStatus ?? 0) === (before.rawSessionStatus ?? 0) &&
         (next.rawIrEvent ?? 0) === (before.rawIrEvent ?? 0) &&
         (next.rawUnknownEventAudit ?? 0) === (before.rawUnknownEventAudit ?? 0) &&
+        (next.directIngest ?? 0) === (before.directIngest ?? 0) &&
+        (next.rawWireRead ?? 0) === (before.rawWireRead ?? 0) &&
         before.fingerprint !== undefined &&
         before.fingerprint !== next.fingerprint;
       if (grew || replaced) {
         throw new Error(
-          `基线只许收紧：${file} 由 raw=${before.raw ?? 0}/terminal=${before.terminal ?? 0}/rawBuild=${before.rawBuild ?? 0}/turnEnded=${before.rawTurnEnded ?? 0}/status=${before.rawSessionStatus ?? 0}/irEvent=${before.rawIrEvent ?? 0}/unknownAudit=${before.rawUnknownEventAudit ?? 0} ` +
-            `变为 raw=${next.raw}/terminal=${next.terminal}/rawBuild=${next.rawBuild ?? 0}/turnEnded=${next.rawTurnEnded ?? 0}/status=${next.rawSessionStatus ?? 0}/irEvent=${next.rawIrEvent ?? 0}/unknownAudit=${next.rawUnknownEventAudit ?? 0}（${replaced ? '等量替换构造点' : '计数上涨'}）；` +
-            '新增旁路请先修代码，不许放宽基线',
+          `基线只许收紧：${file}（${replaced ? '等量替换构造点' : '计数上涨'}）；新增旁路请先修代码，不许放宽基线`,
         );
       }
     }
@@ -647,8 +712,8 @@ export function runSelftest() {
     assert(evaluateNow().violations.some((v) => v.rule === 'raw-ir-event'), '裸 text.delta 必须红');
     write(adapter, "emit({ type: 'error', turnId: 1, source: 'provider', message: 'boom' });\n");
     assert(evaluateNow().violations.some((v) => v.rule === 'raw-ir-event'), '裸 IR error 必须红');
-    write(adapter, "const wire = { type: 'error', streamId: 's1', code: 'x' };\nkernel.ingest({ kind: 'text.delta', turnId: 1, text: 'ok' });\n");
-    assert(evaluateNow().violations.length === 0, 'wire 错误帧与 kernel.ingest 必须绿');
+    write(adapter, "const wire = { type: 'error', streamId: 's1', code: 'x' };\nkernel.applyDecodeResult(res);\n");
+    assert(evaluateNow().violations.length === 0, 'wire 错误帧与 applyDecodeResult 必须绿');
 
     // ⑫ 直接 compatAudit.record(..., 'unknown-event', ...) / ompAudit('unknown-event', ...) → 红；reportProtocolIssue → 绿。
     write(adapter, "compatAudit.record('fake', 'unknown-event', 'evt:x', {});\n");
@@ -658,13 +723,22 @@ export function runSelftest() {
     write(adapter, "reportProtocolIssue({ kind: 'unknown', engine: 'fake', detail: 'evt:x' });\n");
     assert(evaluateNow().violations.length === 0, 'reportProtocolIssue 必须绿');
 
-    // ⑬ 空扫描面拒绝空转。
+    // ⑬ P1.2：direct-kernel-ingest 与 raw-wire-outside-dialect 棘轮。
+    write(adapter, "kernel.ingest({ kind: 'text.delta', turnId: 1, text: 'ok' });\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'direct-kernel-ingest'), '直调 kernel.ingest 超基线必须红');
+    write(adapter, "const r = asRecord(raw);\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-wire-outside-dialect'), '方言目录外 asRecord 必须红');
+    write(adapter, 'export const a = 1;\n');
+    write('src/main/engine/fake/dialectInbound.ts', "const r = asRecord(JSON.parse('{}'));\n");
+    assert(evaluateNow().violations.length === 0, '方言文件内读 raw 必须绿');
+
+    // ⑭ 空扫描面拒绝空转。
     write(adapter, 'export const a = 1;\n');
     rmSync(join(dir, 'src', 'main', 'engine', 'fake'), { recursive: true, force: true });
     out = evaluateNow();
     assert(out.scanned === 0, '扫描面为空时 scanned=0');
 
-    console.log('engine-lifecycle-bypass-guard selftest：13 组正/反例全部通过（裸事件 / 全 IR 事件字面量 / 直调 unknown-event 审计 / 直调 buildToolCard / 直接终态 / 三元 / as const / && / 属性访问 / ToolCardController 绿 / 测试与共享件忽略 / 基线棘轮与等量替换 / 减少收紧 / 空扫描拒绝）');
+    console.log('engine-lifecycle-bypass-guard selftest：14 组正/反例全部通过');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

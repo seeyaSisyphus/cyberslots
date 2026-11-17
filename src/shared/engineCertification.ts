@@ -49,6 +49,57 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   opencode: ['2.3.0'],
 };
 
+/** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */
+export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {};
+
+let probationEnabledOverride: boolean | undefined;
+
+export function setProbationEnabledForTest(enabled: boolean | undefined): void {
+  probationEnabledOverride = enabled;
+}
+
+export function isProbationEnabled(): boolean {
+  if (probationEnabledOverride !== undefined) return probationEnabledOverride;
+  if (typeof process !== 'undefined' && process.env?.CS_PROBATION === '0') return false;
+  return true;
+}
+
+export function probationVersions(engine: EngineId): readonly string[] {
+  if (!isProbationEnabled()) return [];
+  return ENGINE_PROBATION_VERSIONS[engine] ?? [];
+}
+
+export function hasEngineProbation(engine: EngineId): boolean {
+  return probationVersions(engine).length > 0;
+}
+
+export function isVersionInProbation(engine: EngineId, version: string | undefined): boolean {
+  const list = ENGINE_PROBATION_VERSIONS[engine];
+  if (!isProbationEnabled() || !list || list.length === 0) return false;
+  if (!version) return true;
+  return list.includes(version.trim());
+}
+
+/** 认证三态（含 probation；关闭 probation 时观察期版本视同 certified）。 */
+export type CertificationTierState = 'certified' | 'probation' | 'uncertified' | 'no-system';
+
+export function certificationStatusFor(
+  engine: EngineId,
+  version: string | undefined,
+  opts?: { probationEnabled?: boolean },
+): CertificationTierState {
+  const certified = ENGINE_CERTIFIED_VERSIONS[engine];
+  const probation = ENGINE_PROBATION_VERSIONS[engine] ?? [];
+  if (certified === undefined && probation.length === 0) return 'no-system';
+  if (!version) return 'uncertified';
+  const trimmed = version.trim();
+  if (certified?.includes(trimmed)) return 'certified';
+  if (probation.includes(trimmed)) {
+    const enabled = opts?.probationEnabled ?? isProbationEnabled();
+    return enabled ? 'probation' : 'certified';
+  }
+  return 'uncertified';
+}
 /**
  * 该引擎的认证清单；**未建立认证体系**返回 undefined，已建立但暂无认证版本返回 []。
  * 认证闸必须用本函数而不是 `certifiedVersions().length > 0`：后者把「有体系、零证据」
@@ -80,9 +131,13 @@ export function certifiedVersions(engine: EngineId): readonly string[] {
  */
 export function isVersionCertified(engine: EngineId, version: string | undefined): boolean | undefined {
   const list = ENGINE_CERTIFIED_VERSIONS[engine];
-  if (list === undefined) return undefined;
+  const prob = ENGINE_PROBATION_VERSIONS[engine];
+  if (list === undefined && prob === undefined) return undefined;
   if (version === undefined) return false;
-  return list.includes(version.trim());
+  const trimmed = version.trim();
+  if (list?.includes(trimmed)) return true;
+  if (!isProbationEnabled() && prob?.includes(trimmed)) return true;
+  return false;
 }
 
 /** 「当前安装版本」的认证四态（只服务展示，不作升级闸）。 */

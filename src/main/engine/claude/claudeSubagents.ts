@@ -21,8 +21,6 @@ import {
   type ClaudeSubagentCard,
   isSubagentTool,
   lastLine,
-  num,
-  str,
   SUBAGENT_CLOSE_DELAY_MS,
   SUBAGENT_EVENTS_EMIT,
   SUBAGENT_EVENTS_MAX,
@@ -31,6 +29,7 @@ import {
   SUBAGENT_TAIL_MAX,
   toSubagentMeta,
 } from './claudeWire';
+import type { ClaudeDecodedMonitorNotification, ClaudeDecodedSystemEvent } from './claudeWireDecoder';
 
 export interface ClaudeSubagentsHost {
   readonly toolCards: ToolCardController;
@@ -42,7 +41,7 @@ export interface ClaudeSubagentsHost {
   hasInFlightForegroundWork: () => boolean;
   getLastActivityAt: () => number;
   getLastUsage: () => UsageInfo | undefined;
-  tryHandleMonitorNotification: (ev: Record<string, unknown>) => boolean;
+  tryHandleMonitorNotification: (ev: ClaudeDecodedMonitorNotification) => boolean;
   cancelOpenMonitorCards: (onCleanIds: (id: string) => void) => void;
   countAliveMonitors: () => number;
   emitBackgroundStatus: (status: BackgroundStatusSnapshot) => void;
@@ -163,10 +162,10 @@ export class ClaudeSubagents {
   }
 
   /** system/task_notification → 更新/收掉异步子代理或后台 bash / Monitor 卡。 */
-  handleTaskNotification(ev: Record<string, unknown>): void {
+  handleTaskNotification(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'task_notification' }>): void {
     if (this.host.tryHandleMonitorNotification(ev)) return;
-    const taskId = str(ev.task_id);
-    const toolUseId = str(ev.tool_use_id) ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
+    const taskId = ev.taskId;
+    const toolUseId = ev.toolUseId ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
     if (!toolUseId) return;
     this.asyncTaskIds.delete(toolUseId);
     if (taskId) this.taskIdToToolUse.delete(taskId);
@@ -181,26 +180,20 @@ export class ClaudeSubagents {
         clearTimeout(pc.timer);
         this.pendingClose.delete(toolUseId);
       }
-      const usage = ev.usage && typeof ev.usage === 'object' ? (ev.usage as Record<string, unknown>) : undefined;
-      if (usage) {
-        const totalTokens = num(usage.total_tokens);
-        const toolUses = num(usage.tool_uses);
-        const durationMs = num(usage.duration_ms);
-        if (totalTokens != null || toolUses != null || durationMs != null) {
-          card.stats = {
-            totalTokens: totalTokens ?? card.stats?.totalTokens,
-            totalToolUseCount: toolUses ?? card.stats?.totalToolUseCount,
-            totalDurationMs: durationMs ?? card.stats?.totalDurationMs,
-          };
-        }
+      if (ev.totalTokens != null || ev.toolUses != null || ev.durationMs != null) {
+        card.stats = {
+          totalTokens: ev.totalTokens ?? card.stats?.totalTokens,
+          totalToolUseCount: ev.toolUses ?? card.stats?.totalToolUseCount,
+          totalDurationMs: ev.durationMs ?? card.stats?.totalDurationMs,
+        };
       }
       const meta = toSubagentMeta(card);
       card.stream.close();
       boundedMapSet(this.closedSubagentToolUses, toolUseId, meta, 64);
       this.subagentCards.delete(toolUseId);
       if (this.bgSniffedToolUses.delete(toolUseId)) boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
-      const status = str(ev.status);
-      const engineSummary = str(ev.summary);
+      const status = ev.status;
+      const engineSummary = ev.summary;
       const fallback = card.textBuf.trim();
       const summary = engineSummary ? engineSummary : fallback ? fallback : undefined;
       this.host.toolCards.emitSingle({
@@ -217,8 +210,8 @@ export class ClaudeSubagents {
       });
     } else if (this.bgSniffedToolUses.delete(toolUseId)) {
       boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
-      const status = str(ev.status);
-      const summary = str(ev.summary);
+      const status = ev.status;
+      const summary = ev.summary;
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: toolUseId,

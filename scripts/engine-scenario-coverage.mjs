@@ -34,6 +34,9 @@ const DEFAULT_PATHS = Object.freeze({
   extraFile: join(ROOT, 'scripts', 'engine-scenario-extras.json'),
   gapsFile: join(ROOT, 'scripts', 'engine-scenario-gaps.json'),
   tiersFile: join(ROOT, 'src', 'shared', 'engineTiers.ts'),
+  capabilitiesFile: join(ROOT, 'src', 'shared', 'engineCapabilities.ts'),
+  observerFile: join(ROOT, 'scripts', 'engine-recorders', 'observer.mjs'),
+  capabilityBaselineFile: join(ROOT, 'scripts', 'engine-capability-scenario-baseline.json'),
   output: join(ROOT, 'scripts', 'engine-scenario-coverage.json'),
 });
 let PATHS = DEFAULT_PATHS;
@@ -83,7 +86,7 @@ function fixtureSources() {
   for (const engine of readdirSync(PATHS.snapshots, { withFileTypes: true })) {
     if (!engine.isDirectory() || engine.name.startsWith('_')) continue;
     for (const scenario of readdirSync(join(PATHS.snapshots, engine.name), { withFileTypes: true })) {
-      if (!scenario.isDirectory()) continue;
+      if (!scenario.isDirectory() || scenario.name.startsWith('_')) continue;
       const snapshot = join(PATHS.snapshots, engine.name, scenario.name, 'snapshot.json');
       if (!existsSync(snapshot)) continue;
       try {
@@ -311,6 +314,150 @@ export function buildCoverage() {
   };
 }
 
+/** 能力面 -> `observer.mjs#assertScenarioOutcome` 已带结局断言的场景映射。 */
+export const CAPABILITY_FACE_SCENARIO_MAP = Object.freeze({
+  steer: 'steer',
+  compact: 'compact',
+  subagentRoles: 'subagent',
+  askUserForm: 'question',
+  planStream: 'plan',
+  backgroundLedger: 'background',
+  turnEnvelope: 'basic-turn',
+  usageMetering: 'basic-turn',
+  subagentCards: 'subagent',
+  subagentCardFields: 'subagent',
+});
+
+/** 从 `observer.mjs` 的 `assertScenarioOutcome` 提取真正有结局断言的场景集（不造第二份清单）。 */
+export function parseAssertedOutcomeScenarios(observerSource) {
+  const fnMatch = /export function assertScenarioOutcome\b[\s\S]*?\n\}/.exec(observerSource);
+  const body = fnMatch ? fnMatch[0] : observerSource;
+  const out = new Set(['basic-turn']);
+  for (const m of body.matchAll(/scenario\s*===\s*'([a-z0-9-]+)'/g)) {
+    out.add(m[1]);
+  }
+  return out;
+}
+
+/** 从 `src/shared/engineCapabilities.ts` 解析全部 33 面与各引擎声明为 `native` 的面。 */
+export function parseNativeCapabilityFaces(capSource) {
+  const faceIdBlock = /export type CapabilityFaceId\s*=([\s\S]*?);/.exec(capSource);
+  const allFaces = faceIdBlock
+    ? [...faceIdBlock[1].matchAll(/\|\s*'([a-zA-Z0-9_]+)'/g)].map((m) => m[1])
+    : [];
+  const capIdx = capSource.indexOf('export const ENGINE_CAPABILITIES');
+  const body = capIdx >= 0 ? capSource.slice(capIdx) : capSource;
+  const endMatch = /\n\}\s*(?:satisfies\b[\s\S]*?;|;)/.exec(body);
+  const table = endMatch ? body.slice(0, endMatch.index) : body;
+  const nativeByEngine = {};
+  const engines = [];
+  const engineHeaderRe = /^ {2}'?([a-z][a-z0-9-]*)'?:\s*\{/gm;
+  const headers = [...table.matchAll(engineHeaderRe)];
+  for (let i = 0; i < headers.length; i += 1) {
+    const eng = headers[i][1];
+    const start = headers[i].index;
+    const end = i + 1 < headers.length ? headers[i + 1].index : table.length;
+    const chunk = table.slice(start, end);
+    const natives = new Set();
+    for (const fm of chunk.matchAll(/^\s{4}([a-zA-Z0-9_]+):\s*(N\(|\{\s*state:\s*'native')/gm)) {
+      natives.add(fm[1]);
+    }
+    engines.push(eng);
+    nativeByEngine[eng] = natives;
+  }
+  return { allFaces, engines, nativeByEngine };
+}
+
+/** 统计 native 能力面与 `assertScenarioOutcome` 录制场景之间的覆盖缺口（单调只降不升）。 */
+export function buildNativeCapabilityGaps({ snapshotsRoot } = {}) {
+  const capSource = readFileSync(PATHS.capabilitiesFile, 'utf8');
+  const obsSource = readFileSync(PATHS.observerFile, 'utf8');
+  const asserted = parseAssertedOutcomeScenarios(obsSource);
+  const { allFaces, engines, nativeByEngine } = parseNativeCapabilityFaces(capSource);
+  const snapRoot = snapshotsRoot ?? PATHS.snapshots;
+  const recordedSet = new Set();
+  if (existsSync(snapRoot)) {
+    for (const engEntry of readdirSync(snapRoot, { withFileTypes: true })) {
+      if (!engEntry.isDirectory() || engEntry.name.startsWith('_')) continue;
+      const engDir = join(snapRoot, engEntry.name);
+      for (const scEntry of readdirSync(engDir, { withFileTypes: true })) {
+        if (!scEntry.isDirectory() || scEntry.name.startsWith('_')) continue;
+        const metaPath = join(engDir, scEntry.name, 'snapshot.json');
+        if (!existsSync(metaPath)) continue;
+        try {
+          const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+          if (meta?.source === 'recorded') recordedSet.add(`${engEntry.name}/${scEntry.name}`);
+        } catch {
+          /* ignore broken json */
+        }
+      }
+    }
+  }
+
+  const gaps = [];
+  const byEngine = {};
+  let totalNative = 0;
+  let coveredNative = 0;
+  for (const engine of engines) {
+    const natives = nativeByEngine[engine] ?? new Set();
+    let engGaps = 0;
+    let engCovered = 0;
+    for (const face of [...natives].sort()) {
+      totalNative += 1;
+      const scenario = CAPABILITY_FACE_SCENARIO_MAP[face];
+      const hasAssert = scenario !== undefined && asserted.has(scenario);
+      const hasRecorded = hasAssert && recordedSet.has(`${engine}/${scenario}`);
+      if (hasAssert && hasRecorded) {
+        coveredNative += 1;
+        engCovered += 1;
+      } else {
+        engGaps += 1;
+        gaps.push({
+          engine,
+          face,
+          mappedScenario: scenario ?? null,
+          reason: !scenario
+            ? 'no-asserted-scenario-mapping'
+            : !hasAssert
+              ? 'observer-missing-outcome-assertion'
+              : 'missing-recorded-fixture',
+        });
+      }
+    }
+    byEngine[engine] = {
+      nativeCount: natives.size,
+      coveredCount: engCovered,
+      gapCount: engGaps,
+    };
+  }
+  return {
+    faceCount: allFaces.length,
+    totalNative,
+    coveredNative,
+    totalGaps: gaps.length,
+    byEngine,
+    gaps,
+  };
+}
+
+export function checkCapabilityGapRatchet(current, baseline) {
+  const errors = [];
+  if (!baseline || typeof baseline !== 'object') {
+    return ['缺少 scripts/engine-capability-scenario-baseline.json 能力面缺口基线'];
+  }
+  if (current.totalGaps > baseline.totalGaps) {
+    errors.push(`native 能力面缺口总数回升：当前 ${current.totalGaps} > 基线 ${baseline.totalGaps}`);
+  }
+  const baseEngines = baseline.byEngine ?? {};
+  for (const [eng, counts] of Object.entries(current.byEngine ?? {})) {
+    const maxAllowed = typeof baseEngines[eng] === 'number' ? baseEngines[eng] : counts.nativeCount;
+    if (counts.gapCount > maxAllowed) {
+      errors.push(`${eng} native 能力面缺口回升：当前 ${counts.gapCount} > 基线 ${maxAllowed}`);
+    }
+  }
+  return errors;
+}
+
 function stable(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
@@ -328,6 +475,9 @@ function selftest() {
       extraFile: join(root, 'scripts', 'engine-scenario-extras.json'),
       gapsFile: join(root, 'scripts', 'engine-scenario-gaps.json'),
       tiersFile: join(root, 'src', 'shared', 'engineTiers.ts'),
+      capabilitiesFile: join(root, 'src', 'shared', 'engineCapabilities.ts'),
+      observerFile: join(root, 'scripts', 'engine-recorders', 'observer.mjs'),
+      capabilityBaselineFile: join(root, 'scripts', 'engine-capability-scenario-baseline.json'),
       output: join(root, 'scripts', 'engine-scenario-coverage.json'),
     };
     mkdirSync(join(dirs.snapshots, 'engone', 'a'), { recursive: true });
@@ -335,6 +485,7 @@ function selftest() {
     mkdirSync(join(root, 'scripts'), { recursive: true });
     mkdirSync(join(root, 'test'), { recursive: true });
     mkdirSync(join(root, 'src', 'shared'), { recursive: true });
+    mkdirSync(join(root, 'scripts', 'engine-recorders'), { recursive: true });
     writeFileSync(
       join(dirs.snapshots, 'engone', 'a', 'snapshot.json'),
       JSON.stringify({ source: 'recorded', engineVersion: '1.0.0', normalizer: 'engone.adapter', driverType: 'adapter' }),
@@ -393,6 +544,20 @@ function selftest() {
       writeFileSync(PATHS.output, `${JSON.stringify({ rows: [] }, null, 2)}\n`);
       const stale = readFileSync(PATHS.output, 'utf8') !== stable(buildCoverage());
       if (!stale) throw new Error('selftest: 表与现况不一致却未被检出');
+      // native 能力面缺口棘轮正/反例
+      writeFileSync(
+        dirs.observerFile,
+        "export function assertScenarioOutcome(s){ if (s === 'a') return; }\n",
+      );
+      writeFileSync(
+        dirs.capabilitiesFile,
+        "export type CapabilityFaceId = | 'turnEnvelope' | 'fork';\nexport const ENGINE_CAPABILITIES = {\n  engone: {\n    turnEnvelope: N('f', 't'),\n    fork: N('f', 't2'),\n  },\n};\n",
+      );
+      // map basic-turn? engone only has fixture 'a', while turnEnvelope maps to 'basic-turn' -> 2 gaps
+      const capGaps = buildNativeCapabilityGaps();
+      assertEq(capGaps.totalGaps, 2, '未覆盖 native 面应计入缺口');
+      const ratchetErr = checkCapabilityGapRatchet(capGaps, { totalGaps: 1, byEngine: { engone: 1 } });
+      assertEq(ratchetErr.length > 0, true, '缺口回升时棘轮必须报警');
     } finally {
       PATHS = previous;
     }
@@ -445,6 +610,34 @@ if (invokedDirectly && argv.includes('--selftest')) {
     console.error(`[engine-scenario-coverage] 严格档未通过：${strictFailures.join(' / ')}`);
     process.exit(1);
   }
+  if (existsSync(PATHS.capabilityBaselineFile)) {
+    const baseline = JSON.parse(readFileSync(PATHS.capabilityBaselineFile, 'utf8'));
+    const capGaps = buildNativeCapabilityGaps();
+    const ratchetErrors = checkCapabilityGapRatchet(capGaps, baseline);
+    if (ratchetErrors.length > 0) {
+      console.error(`[engine-scenario-coverage] native 能力面缺口棘轮未通过：\n  ${ratchetErrors.join('\n  ')}`);
+      process.exit(1);
+    }
+  }
+} else if (argv.includes('--write-capability-baseline')) {
+  const current = buildNativeCapabilityGaps();
+  if (existsSync(PATHS.capabilityBaselineFile)) {
+    const prev = JSON.parse(readFileSync(PATHS.capabilityBaselineFile, 'utf8'));
+    if (current.totalGaps > prev.totalGaps) {
+      console.error(`[engine-scenario-coverage] 拒绝回退基线：当前缺口 ${current.totalGaps} > 既有 ${prev.totalGaps}`);
+      process.exit(1);
+    }
+  }
+  const nextBaseline = {
+    note: 'Native capability face -> recorded scenario gap ratchet (monotone non-increasing).',
+    faceCount: current.faceCount,
+    totalNative: current.totalNative,
+    coveredNative: current.coveredNative,
+    totalGaps: current.totalGaps,
+    byEngine: Object.fromEntries(Object.entries(current.byEngine).map(([k, v]) => [k, v.gapCount])),
+  };
+  writeFileSync(PATHS.capabilityBaselineFile, stable(nextBaseline));
+  console.log(`[engine-scenario-coverage] 已写入能力面缺口基线：${PATHS.capabilityBaselineFile} (totalGaps=${current.totalGaps})`);
 } else if (argv.includes('--json')) {
   process.stdout.write(stable(buildCoverage()));
 } else {
