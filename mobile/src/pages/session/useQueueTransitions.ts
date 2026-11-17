@@ -99,7 +99,13 @@ export function useQueueTransitions({
     if (removed.length > 0) {
       for (const q of removed) {
         if (!q.steering || steerBridgeSkipRef.current.has(q.id)) continue;
-        if (refs.windowRef.current.items.some((m) => m.kind === 'user' && m.text === q.text && m.createdAt >= q.createdAt - 60_000)) continue;
+        if (
+          refs.windowRef.current.items.some(
+            (m) => m.id === q.id || (m.kind === 'user' && m.text === q.text && m.createdAt >= q.createdAt - 60_000),
+          )
+        ) {
+          continue;
+        }
         const bridgeId = `steer-${q.id}`;
         setPending((p) =>
           p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === q.text))
@@ -159,6 +165,7 @@ export function useQueueTransitions({
     for (const item of consumedQueuedList) {
       dismissIds.push(item.id);
       dispatchedIdsRef.current.add(item.id);
+      if (refs.windowRef.current.items.some((m) => m.id === item.id)) continue;
       const bridgeId = `disp-${item.id}`;
       setPending((p) =>
         p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === item.text))
@@ -167,7 +174,7 @@ export function useQueueTransitions({
       );
     }
     dismissConsumedQueued(sessionId, dismissIds);
-  }, [consumedQueuedList, sessionId, dismissConsumedQueued, setPending]);
+  }, [consumedQueuedList, sessionId, dismissConsumedQueued, refs, setPending]);
 
   const displayQueue = useMemo(() => {
     const hasLeaving = leavingIds.size > 0;

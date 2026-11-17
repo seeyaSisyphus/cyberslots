@@ -1713,6 +1713,18 @@ export interface MobileTranslations {
   antigravityWarmupResultsButton: string;
   antigravityWarmupResultsTitle: string;
   antigravityWarmupResultsEmpty: string;
+  antigravitySessionSwitchMenu: string;
+  antigravitySessionSwitchTitle: string;
+  antigravitySessionSwitchHint: string;
+  antigravitySessionSwitchBusy: string;
+  antigravitySessionSwitchBack: string;
+  antigravitySessionSwitchSwitched: string;
+  antigravitySessionSwitchFailed: string;
+  antigravitySessionSwitchProMissing: string;
+  antigravitySessionSwitchChannelMissing: string;
+  antigravitySessionSwitchTierPro: string;
+  antigravitySessionSwitchTierFree: string;
+  antigravitySessionSwitchNoAccounts: string;
   xagentAskReturnReady: string;
   xagentAskReturnBtn: string;
   xagentAskReturnFailed: string;

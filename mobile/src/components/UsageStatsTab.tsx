@@ -21,7 +21,7 @@ import { QUOTA_TONE_CSS, QuotaLevelGlyph } from './QuotaLevelGlyph';
 import {
   antigravityAccountPoolToOmpQuota,
   antigravityQuotaTone,
-  antigravityVisibleAccounts,
+  antigravityUsageAccountErrors,
   groupOmpQuotaWindows,
   isOmpWeeklyWindow,
   ompAccountStatusTone,
@@ -394,10 +394,8 @@ export default function UsageStatsTab(): JSX.Element {
         : undefined,
     [antigravityPool, t],
   );
-  // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，而不是静默消失。
-  const antigravityAccountErrors = antigravityVisibleAccounts(antigravityPool).filter(
-    (account) => account.error && (account.status === 'error' || account.quota !== undefined),
-  );
+  // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，但跳过未登录/已退出槽位。
+  const antigravityAccountErrors = antigravityUsageAccountErrors(antigravityPool);
   const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
   const chipCls = (on: boolean): React.CSSProperties => ({
     border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,

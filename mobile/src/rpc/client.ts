@@ -98,6 +98,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.cancelSubagents': 65_000,
   'session.setMode': 60_000,
   'session.setPlanMode': 60_000,
+  'session.switchAntigravityAccount': 60_000,
   // 开关塔：开塔前主进程要跑两道 git 前置校验（各 8s 上限）+ 引擎 agent_config
   // 下发，默认 20s 在慢链路/大仓库下会被误判超时 —— 与 setPlanMode 同档。
   'session.setTower': 60_000,

@@ -334,4 +334,153 @@ describe('SessionPage · 引导中可撤回 steer', () => {
     expect(commits, '正文上屏与滴漏对齐外，不得再叠加 atBottom 往返提交').toBe(2);
     expect(findButton('回到底部'), '滚动事件已判离底后，钉底 effect 不得再无条件写回 true').toBeTruthy();
   });
+
+  it('中断后旧回合 ended 流式正文尚未清掉时再发新消息，旧流式正文不得排在新提问气泡下面', async () => {
+    seed({ steering: false, steerAcked: false });
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: SID,
+          engine: 'antigravity',
+          title: '中断重发时序测试',
+          status: 'idle',
+          updatedAt: Date.now(),
+        } as unknown as SessionSummary,
+      ],
+      queues: { [SID]: [] },
+      streamBySession: { [SID]: { turnId: 1, text: '被打断前流式正文', ended: true } },
+    });
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return {
+          total: 1,
+          items: [{ kind: 'user', id: 'u-old', turnId: 1, text: '旧问题', createdAt: 1000 }],
+        };
+      }
+      if (method === 'session.getRuntime') return BASE_RUNTIME;
+      if (method === 'session.getQueued') return { sessionId: SID, items: [] };
+      if (method === 'session.send') {
+        return { accepted: true, messageId: 'm-new' };
+      }
+      return {};
+    });
+    await renderPage();
+
+    const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
+    expect(textarea).toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, '中断后的新问题');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      findButton('发送')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const fullText = host.textContent ?? '';
+    const staleIdx = fullText.indexOf('被打断前流式正文');
+    const newIdx = fullText.indexOf('中断后的新问题');
+    expect(staleIdx).toBeGreaterThan(-1);
+    expect(newIdx).toBeGreaterThan(-1);
+    expect(staleIdx, '旧流式正文必须位于新提问之前，绝不能插到新提问下方').toBeLessThan(newIdx);
+  });
+
+  it('中断后 stream.ended=false 但 base 已有旧回合提问时再发新消息，旧流式仍排在新提问之前', async () => {
+    seed({ steering: false, steerAcked: false });
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: SID,
+          engine: 'antigravity',
+          title: '未闭合旧流式重发测试',
+          status: 'idle',
+          updatedAt: Date.now(),
+        } as unknown as SessionSummary,
+      ],
+      queues: { [SID]: [] },
+      streamBySession: { [SID]: { turnId: 1, text: '旧回合未标ended的流式', ended: false } },
+    });
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return {
+          total: 1,
+          items: [{ kind: 'user', id: 'u-1', turnId: 1, text: '旧提问', createdAt: 1000 }],
+        };
+      }
+      if (method === 'session.getRuntime') return BASE_RUNTIME;
+      if (method === 'session.getQueued') return { sessionId: SID, items: [] };
+      if (method === 'session.send') return { accepted: true, messageId: 'm-next' };
+      return {};
+    });
+    await renderPage();
+
+    const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, '紧接发送的新问题');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      findButton('发送')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const fullText = host.textContent ?? '';
+    expect(fullText.indexOf('旧回合未标ended的流式')).toBeLessThan(fullText.indexOf('紧接发送的新问题'));
+  });
+
+  it('正常回合极速结束而 base 尚无新回合消息时，提问仍排在流式回答上方', async () => {
+    seed({ steering: false, steerAcked: false });
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: SID,
+          engine: 'kimi',
+          title: '快回排布测试',
+          status: 'idle',
+          updatedAt: Date.now(),
+        } as unknown as SessionSummary,
+      ],
+      queues: { [SID]: [] },
+      streamBySession: {},
+    });
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return {
+          total: 2,
+          items: [
+            { kind: 'user', id: 'u-1', turnId: 1, text: '第一问', createdAt: 1000 },
+            { kind: 'turn_end', id: 'te-1', turnId: 1, createdAt: 1100 },
+          ],
+        };
+      }
+      if (method === 'session.getRuntime') return BASE_RUNTIME;
+      if (method === 'session.getQueued') return { sessionId: SID, items: [] };
+      if (method === 'session.send') {
+        useRemoteStore.setState({ streamBySession: { [SID]: { turnId: 2, text: '极速回答2', ended: true } } });
+        return { accepted: true, messageId: 'm-fast-2' };
+      }
+      return {};
+    });
+    await renderPage();
+
+    const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, '第二问快速发送');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      findButton('发送')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const fullText = host.textContent ?? '';
+    const qIdx = fullText.indexOf('第二问快速发送');
+    const aIdx = fullText.indexOf('极速回答2');
+    expect(qIdx).toBeGreaterThan(-1);
+    expect(aIdx).toBeGreaterThan(-1);
+    expect(qIdx, '新回合乐观提问必须仍在快回流式回答之前').toBeLessThan(aIdx);
+  });
 });

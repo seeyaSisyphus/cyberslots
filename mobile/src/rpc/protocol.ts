@@ -924,11 +924,12 @@ export interface BrowserActionPreview {
   previewImage?: string;
   outbound?: { captures: string; endpoint: string };
   dataAccess?: {
-    category: 'console' | 'network' | 'localStorage';
+    category: 'console' | 'network' | 'localStorage' | 'sessionStorage' | 'cookies' | 'indexeddb';
     title: string;
     url: string;
     count?: number;
     keys?: string[];
+    crossOriginHosts?: string[];
     values?: boolean;
     includeBody?: boolean;
   };

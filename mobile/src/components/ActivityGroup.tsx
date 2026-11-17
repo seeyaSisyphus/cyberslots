@@ -253,17 +253,18 @@ function ActivityWindow({
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
-  const start = group.entries[0]?.createdAt ?? Date.now();
+  const [fallbackStart] = useState(() => Date.now());
+  const start = group.entries[0]?.createdAt || fallbackStart;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!header.showElapsed) return;
+    if (!header.tickElapsed) return;
     setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [header.showElapsed]);
+  }, [header.tickElapsed]);
   // 步数按**工具条目**计（不是折叠行数）：`Listed ×N` 仍代表 N 次调用。
   const steps = rows.reduce((n, row) => n + row.entries.filter((e) => e.kind === 'tool_call').length, 0);
-  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start), header.showElapsed);
+  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start));
 
   return (
     <div className="text-[13px]">

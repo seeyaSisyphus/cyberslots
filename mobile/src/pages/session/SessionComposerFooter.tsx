@@ -38,6 +38,7 @@ import { ConnIndicator } from '../../components/ConnIndicator';
 import { DeviceOverloadIndicator } from '../../components/DeviceOverloadIndicator';
 import { EngineIcon } from '../../components/EngineIcon';
 import { Lightbox } from '../../components/Lightbox';
+import { MobileAntigravitySessionSwitch } from '../../components/MobileAntigravitySessionSwitch';
 import { switchPermissionMode } from '../../components/permissionSwitch';
 import { RaceHorse } from '../../components/RaceHorse';
 import { MobileSelect } from '../../components/SelectSheet';
@@ -565,6 +566,16 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                             <TowerSwitch capable={towerCapable} active={towerActive} onSetTower={onSetTowerMode} />
                           </>
                         )}
+
+                        <MobileAntigravitySessionSwitch
+                          sessionId={sessionId}
+                          session={session}
+                          currentModelId={runtime?.models?.current}
+                          busy={busy}
+                          menuOpen={moreMenu.mounted}
+                          closeMenu={() => setShowMore(false)}
+                          onToast={showToast}
+                        />
                       </div>
                     </div>
                   </>

@@ -128,12 +128,11 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     await mountWith([user(1), readTool(1)]);
     // 独立的流尾指示行不得挂载，避免双份进行态。
     expect(scrollEl()?.querySelector('[data-tail-activity-exit]')).toBeNull();
-    // 活动窗仍在（Working… 原位顶栏 + 已完成工具行，静线停表），没有退回单行摘要。
+    // 活动窗仍在（Working… 原位顶栏 + 已完成工具行，静线停表但保留时间），没有退回单行摘要。
     const header = scrollEl()?.querySelector('[data-activity-mode]');
     expect(header?.getAttribute('data-activity-mode')).toBe('working');
     expect(scrollEl()?.textContent ?? '').toContain('Working…');
-    expect(scrollEl()?.textContent ?? '').toContain('1 step');
-    expect(scrollEl()?.textContent ?? '').not.toContain('step ·');
+    expect(scrollEl()?.textContent ?? '').toContain('1 step ·');
     expect(scrollEl()?.textContent ?? '').not.toContain('Exploring');
     expect(scrollEl()?.querySelectorAll('.activity-text[data-text="Working…"]')).toHaveLength(1);
   });

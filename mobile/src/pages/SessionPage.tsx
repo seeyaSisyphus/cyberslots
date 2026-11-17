@@ -933,10 +933,24 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   );
   const baseMessages = echo.base;
   const liveText = echo.live;
-  const shown = useMemo(
-    () => [...baseMessages, ...pending.filter((p) => !baseMessages.some((m) => m.id === p.id)), ...(liveText ? [liveText] : [])],
-    [baseMessages, pending, liveText],
-  );
+  const shown = useMemo(() => {
+    const rawId = (id: string): string =>
+      id.startsWith('steer-') ? id.slice(6) : id.startsWith('disp-') ? id.slice(5) : id;
+    const baseIds = new Set(baseMessages.map((m) => m.id));
+    const visiblePending = pending.filter((p) => !baseIds.has(p.id) && !baseIds.has(rawId(p.id)));
+    const steerPending = visiblePending.filter((p) => p.id.startsWith('steer-'));
+    const promptPending = visiblePending.filter((p) => !p.id.startsWith('steer-'));
+    const liveTurnClosedInBase =
+      liveText !== null &&
+      (baseMessages.some((m) => (m.kind === 'turn_end' || m.kind === 'user') && m.turnId === liveText.turnId) ||
+        baseMessages.some((m) => m.turnId > liveText.turnId) ||
+        (stream?.ended === true &&
+          (baseMessages.some((m) => m.turnId === liveText.turnId) ||
+            promptPending.some((p) => p.createdAt > liveText.createdAt))));
+    if (!liveText) return [...baseMessages, ...steerPending, ...promptPending];
+    if (liveTurnClosedInBase) return [...baseMessages, ...steerPending, liveText, ...promptPending];
+    return [...baseMessages, ...steerPending, ...promptPending, liveText];
+  }, [baseMessages, pending, liveText, stream?.ended]);
 
   useLayoutEffect(() => {
     const el = listRef.current;
