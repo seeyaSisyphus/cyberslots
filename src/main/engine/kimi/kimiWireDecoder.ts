@@ -430,11 +430,74 @@ export function decodeKimiWireEnvelope(
 
   const turnId = ctx.turnId ?? 1;
   const type = String(msg.type ?? '');
+  const targetAgent = ctx.agentId;
+  if (targetAgent && typeof msg.agent_id === 'string' && msg.agent_id !== targetAgent) {
+    return [];
+  }
+
+  if (type === 'turns') {
+    const turns = Array.isArray(msg.turns) ? msg.turns : [];
+    const frames: CanonicalFrame[] = [];
+    for (const rawTurn of turns) {
+      const turn = asRecord(rawTurn);
+      if (turn) decodeConversationTurn(turn, turnId, frames);
+    }
+    return frames;
+  }
+
+  if (type === 'turn.started' || type === 'turn.ended') {
+    const turn = asRecord(msg.turn);
+    if (!turn || turn.kind === 'system') return [];
+    const tid = convTurnNumber(turn, turnId);
+    if (type === 'turn.started') {
+      return turn.status === 'running' ? [{ kind: 'turn.started', turnId: tid }] : [];
+    }
+    const frames: CanonicalFrame[] = [];
+    pushConvTurnEnded(turn, tid, frames);
+    return frames;
+  }
+
+  if (type === 'item.started' || type === 'item.ended') {
+    const item = asRecord(msg.item);
+    if (!item) return [];
+    const frames: CanonicalFrame[] = [];
+    decodeConversationItem(item, turnId, frames);
+    return frames;
+  }
+
+  if (type === 'item.updated') {
+    const toolCallId = nonEmptyId(msg.item_id);
+    const set = asRecord(msg.set);
+    if (!toolCallId || !set) return [];
+    const frames: CanonicalFrame[] = [];
+    decodeConversationToolUpdate(toolCallId, set, turnId, frames);
+    return frames;
+  }
+
+  if (type === 'item.delta') {
+    const delta = strOf(msg.delta);
+    const itemId = nonEmptyId(msg.item_id);
+    if (!delta || !itemId) return [];
+    if (msg.field === 'text') return [{ kind: 'text.delta', turnId, text: delta }];
+    if (msg.field === 'output') {
+      const content = buildToolContent({ text: delta });
+      return [{ kind: 'tool.upsert', mode: 'patch', turnId, toolCallId: itemId, ...(content ? { content } : {}) }];
+    }
+    return [];
+  }
+
+  if (type === 'notice') {
+    const level = String(msg.level ?? 'info');
+    const text = strOf(msg.detail) ?? strOf(msg.title) ?? '';
+    if (level === 'error') {
+      return [decodeKapErrorFrame({ code: msg.code, message: text || 'Unknown error' }, turnId, 'Unknown error')];
+    }
+    return text ? [{ kind: 'system.notice', turnId, text }] : [];
+  }
 
   if (type === 'transcript.ops') {
     const inner = asRecord(msg.payload) ?? msg;
     const ops = Array.isArray(inner.ops) ? inner.ops : [];
-    const targetAgent = ctx.agentId;
     if (targetAgent && typeof inner.agent_id === 'string' && inner.agent_id !== targetAgent) {
       return [];
     }
@@ -453,8 +516,8 @@ export function decodeKimiWireEnvelope(
 
   if (type === 'usage') {
     const p = asRecord(msg.payload) ?? msg;
-    const used = numOf(p.contextTokens ?? p.used);
-    const size = numOf(p.maxContextTokens ?? p.size);
+    const used = numOf(p.context_tokens ?? p.contextTokens ?? p.used);
+    const size = numOf(p.max_context_tokens ?? p.maxContextTokens ?? p.size);
     if (used !== undefined && size !== undefined && used >= 0 && size >= 0) {
       return [{ kind: 'usage.update', used, size }];
     }
@@ -463,7 +526,7 @@ export function decodeKimiWireEnvelope(
 
   if (type === 'goal' || type === 'goal.updated') {
     const p = asRecord(msg.payload) ?? msg;
-    const snap = asRecord(p.snapshot);
+    const snap = asRecord(p.goal ?? p.snapshot);
     return [{ kind: 'goal.update', goal: snap ? mapGoalInfo(snap) : null }];
   }
 
@@ -479,6 +542,137 @@ export function decodeKimiWireEnvelope(
   }
 
   return [];
+}
+
+function convTurnNumber(turn: Json, fallback: number): number {
+  const ord = numOf(turn.ordinal);
+  return ord !== undefined && ord >= 0 ? ord : fallback;
+}
+
+function mapConvOutcomeStopReason(outcome: unknown): string {
+  if (outcome === 'interrupted') return 'cancelled';
+  if (outcome === 'failed') return 'error';
+  return 'completed';
+}
+
+function pushConvTurnEnded(turn: Json, turnId: number, out: CanonicalFrame[]): void {
+  const stopReason = mapConvOutcomeStopReason(turn.outcome);
+  const dur = numOf(turn.duration_ms);
+  const err = asRecord(turn.error);
+  if (err) {
+    out.push(decodeKapErrorFrame(err, turnId, 'Unknown error'));
+  }
+  out.push({
+    kind: 'turn.ended',
+    turnId,
+    stopReason,
+    ...(dur !== undefined && dur >= 0 ? { durationMs: dur } : {}),
+  });
+}
+
+function decodeConversationTurn(turn: Json, fallbackTurnId: number, out: CanonicalFrame[]): void {
+  const tid = convTurnNumber(turn, fallbackTurnId);
+  const isSystem = turn.kind === 'system';
+  if (!isSystem && turn.status === 'running') {
+    out.push({ kind: 'turn.started', turnId: tid });
+  }
+  const items = Array.isArray(turn.items) ? turn.items : [];
+  for (const rawItem of items) {
+    const item = asRecord(rawItem);
+    if (item) decodeConversationItem(item, tid, out);
+  }
+  if (!isSystem && turn.status === 'ended') {
+    pushConvTurnEnded(turn, tid, out);
+  }
+}
+
+function mapConvToolStatus(raw: Json): ToolCallStatus {
+  if (raw.status === 'ended') {
+    if (strOf(raw.error) || raw.outcome === 'failed') return 'failed';
+    if (raw.outcome === 'interrupted') return 'canceled';
+    return 'completed';
+  }
+  return 'in_progress';
+}
+
+function decodeConversationItem(item: Json, turnId: number, out: CanonicalFrame[]): void {
+  const kind = String(item.type ?? '');
+  if (kind === 'assistant_message') {
+    const text = strOf(item.text);
+    if (text) out.push({ kind: 'text.delta', turnId, text });
+    return;
+  }
+  if (kind === 'reasoning') {
+    const text = strOf(item.text);
+    if (text) out.push({ kind: 'thinking.delta', turnId, text });
+    return;
+  }
+  if (kind === 'tool_call') {
+    const toolCallId = nonEmptyId(item.item_id);
+    if (!toolCallId) return;
+    const status = mapConvToolStatus(item);
+    const mode = status === 'in_progress' ? 'patch' : 'snapshot';
+    const output = stringifyOutputFull(item.error ?? item.output);
+    const content = buildToolContent({ text: output });
+    const display = asRecord(item.display);
+    const title = strOf(display?.title) ?? strOf(item.name);
+    out.push({
+      kind: 'tool.upsert',
+      mode,
+      turnId,
+      toolCallId,
+      ...(strOf(item.name) ? { toolName: strOf(item.name) } : {}),
+      ...(title ? { title } : {}),
+      status,
+      ...(content === undefined ? {} : { content }),
+    });
+    return;
+  }
+  if (kind === 'system' && item.kind === 'compaction') {
+    const toolCallId = nonEmptyId(item.item_id);
+    if (!toolCallId) return;
+    const ended = item.status === 'ended';
+    const frame = decodeKapCompactFrame({
+      turnId,
+      toolCallId,
+      title: ended ? 'Compacted context' : 'Compacting context…',
+      status: ended ? 'completed' : 'in_progress',
+    });
+    if (frame) out.push(frame);
+  }
+}
+
+function decodeConversationToolUpdate(
+  toolCallId: string,
+  set: Json,
+  turnId: number,
+  out: CanonicalFrame[],
+): void {
+  const ended = set.status === 'ended';
+  const hasPayload =
+    ended ||
+    set.output !== undefined ||
+    set.error !== undefined ||
+    set.display !== undefined ||
+    set.stage !== undefined;
+  if (!hasPayload) return;
+  const status: ToolCallStatus | undefined = ended
+    ? strOf(set.error) || set.outcome === 'failed'
+      ? 'failed'
+      : set.outcome === 'interrupted'
+        ? 'canceled'
+        : 'completed'
+    : 'in_progress';
+  const output = stringifyOutputFull(set.error ?? set.output);
+  const content = buildToolContent({ text: output });
+  out.push({
+    kind: 'tool.upsert',
+    mode: ended ? 'snapshot' : 'patch',
+    turnId,
+    toolCallId,
+    status,
+    ...(content === undefined ? {} : { content }),
+  });
 }
 
 function decodeTranscriptOp(op: Json, turnId: number, out: CanonicalFrame[]): void {

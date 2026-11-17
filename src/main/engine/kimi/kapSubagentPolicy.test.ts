@@ -129,6 +129,7 @@ describe('kapSubagentPolicy task 终态映射', () => {
     expect(mapTaskTerminal('lost')).toBe('subagent.failed');
     expect(mapTaskTerminal('killed')).toBe('subagent.cancelled');
     expect(mapTaskTerminal('running')).toBeUndefined();
-    expect(mapTaskTerminal('something-new' as never)).toBeUndefined();
+    const unknownState: Parameters<typeof mapTaskTerminal>[0] = JSON.parse('"something-new"');
+    expect(mapTaskTerminal(unknownState)).toBeUndefined();
   });
 });

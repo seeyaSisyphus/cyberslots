@@ -206,15 +206,19 @@ export class KapInteractionLifecycle {
   /** 30min 对账：只按服务端终态收本地卡，绝不据此造新卡。 */
   reconcile(): void {
     for (const agentId of this.host.agentIds()) {
-      const query = `agent_id=${encodeURIComponent(agentId)}&page_size=1`;
+      const safeAgent = encodeURIComponent(agentId);
       void this.host
-        .api('GET', `/sessions/${this.host.sessionId()}/transcript?${query}`)
+        .api('GET', `/sessions/${this.host.sessionId()}/agents/${safeAgent}/turns?page_size=5`)
         .then((data) => {
-          const items = Array.isArray(data.interactions) ? (data.interactions as Json[]) : [];
-          items.forEach((item) => {
-            const id = String(item.interactionId ?? item.interaction_id ?? '');
-            if (id && String(item.state ?? item.status) !== 'pending') this.resolve(id);
-          });
+          const turns = Array.isArray(data.turns) ? (data.turns as Json[]) : [];
+          for (const turn of turns) {
+            const items = Array.isArray(turn.items) ? (turn.items as Json[]) : [];
+            for (const item of items) {
+              if (item.type !== 'tool_call') continue;
+              const id = String(item.interaction_id ?? '');
+              if (id && String(item.status) === 'ended') this.resolve(id);
+            }
+          }
         })
         .catch(() => undefined);
     }

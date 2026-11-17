@@ -37,6 +37,7 @@ import type {
   InFlightUsageSnapshot,
   SessionLifecycleFacet,
   Steerable,
+  SteerBoundaryNotifying,
   Swarmable,
   TelemetryReadable,
   Towerable,
@@ -85,7 +86,7 @@ import {
   KapTranscriptIngress,
 } from './kapTranscriptIngress';
 import { KapTranscriptStore } from './kapTranscriptStore';
-import type { KapHello, KapServerMeta, KapWireProfile } from './kapWireProtocol';
+import type { KapServerMeta, KapWireProfile } from './kapWireProtocol';
 import {
   KapInteractionLifecycle,
   KapInteractionResponder,
@@ -150,8 +151,13 @@ function kapQuestionHost(questions: QuestionFlowController<QuestionFlow>): {
   };
 }
 
+export type KapServerHostLike = Pick<
+  KapServerHost,
+  'ensure' | 'fetchServerMeta' | 'fetchModelCatalog' | 'stop'
+>;
+
 export interface KimiKapAdapterOptions {
-  host: KapServerHost;
+  host: KapServerHostLike;
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
@@ -179,6 +185,7 @@ export class KimiKapAdapter
     SessionLifecycleFacet,
     Compactable,
     Steerable,
+    SteerBoundaryNotifying,
     DocumentCapable,
     Goalable,
     Swarmable,
@@ -197,6 +204,7 @@ export class KimiKapAdapter
   private readonly subagentEvents: KapSubagentEvents;
   private readonly eventStream: KapEventStream;
   private readonly wsClient: KapWsClient;
+  private steerBoundaryListener: (() => void) | undefined;
   private sessionId = '';
   private turnId = 0;
   private disposed = false;
@@ -282,8 +290,6 @@ export class KimiKapAdapter
   private set wireGen(v: number) { this.wsClient.wireGen = v; }
   private get lastMeta(): KapServerMeta | undefined { return this.wsClient.lastMeta; }
   private set lastMeta(v: KapServerMeta | undefined) { this.wsClient.lastMeta = v; }
-  private get serverHello(): KapHello | undefined { return this.wsClient.serverHello; }
-  private set serverHello(v: KapHello | undefined) { this.wsClient.serverHello = v; }
   private get attachedAt(): number { return this.wsClient.attachedAt; }
   private set attachedAt(v: number) { this.wsClient.attachedAt = v; }
   private get subscribeRetries(): number { return this.wsClient.subscribeRetries; }
@@ -386,55 +392,38 @@ export class KimiKapAdapter
       sessionId: () => this.sessionId,
       resolveInteraction: (id) => this.resolveInteraction(id),
       log: leafLog,
-      bindTranscriptTurn: (agentId, wireTurnId, promptId) =>
-        this.bindTranscriptTurn(agentId, wireTurnId, promptId),
+      bindTranscriptTurn: (agentId, wireTurnId, promptId, turnOrdinal) =>
+        this.bindTranscriptTurn(agentId, wireTurnId, promptId, turnOrdinal),
       attachedAt: () => this.attachedAt,
       requestResync: (agentId, reason) => {
         void this.transcriptCatchup.run(agentId, reason);
       },
       store: new KapTranscriptStore(),
       policy: { mapTaskTerminal },
-      syncLocalInteractions: (agentId, present) =>
-        this.interactionLifecycle.reconcileSnapshotIds(agentId, present),
+      onChildAgentDiscovered: (agentId) => this.subscriptions.subscribeAgent(agentId),
       isForegroundTurn: (localTurn) => this.active?.localTurn === localTurn,
       l: L,
     });
     this.transcriptCatchup = new KapTranscriptCatchup({
       sessionId: () => this.sessionId,
       api: (method, path) => this.api<Json>(method, path),
-      watermarkFor: (agentId) => this.transcriptIngress.watermarkFor(agentId),
-      applyOps: (agentId, ops, seq) =>
-        this.transcriptIngress.onOps({
-          type: 'transcript.ops',
-          session_id: this.sessionId,
-          payload: { type: 'transcript.ops', agent_id: agentId, ops, ...(seq === undefined ? {} : { seq }) },
-        }),
-      applySnapshot: (agentId, snapshot) =>
-        this.transcriptIngress.onReset({
-          type: 'transcript.reset',
-          session_id: this.sessionId,
-          payload: { type: 'transcript.reset', agent_id: agentId, snapshot },
-        }),
+      applyTurnsPage: (agentId, turns, hasMore) =>
+        this.transcriptIngress.applyTurnsPage(agentId, turns, hasMore),
       audit,
       notice,
     });
     this.subscriptions = new KapSubscriptionCoordinator({
       wire: () => this.wire,
       sessionId: () => this.sessionId,
-      watermarks: () => this.transcriptIngress.watermarks(),
       accepted: () => {
         this.subscribeRetries = 0;
         this.transcriptIngress.onSubscribed();
         this.interactionIngress.onSubscribed();
       },
       recoverCold: () => void this.recoverColdSubscription(),
-      resync: () => {
-        const agents = this.transcriptIngress.knownAgents();
-        if (agents.length === 0) this.transcriptIngress.resetAll();
-        for (const agentId of agents) void this.transcriptCatchup.run(agentId, 'catchup-incomplete');
-      },
       engineError: (message) => this.kernel.ingest({ kind: 'error', source: 'engine', message }),
       audit: (kind, summary) => this.audit(kind, summary),
+      hasObservedTurns: () => this.transcriptIngress.knownAgents().length > 0,
     });
     this.subagentEvents = new KapSubagentEvents({
       ingest: (frame) => this.kernel.ingest(frame),
@@ -504,6 +493,7 @@ export class KimiKapAdapter
         holdTool: (id) => this.turnWatchdog.holdTool(id),
         releaseTool: (id) => this.turnWatchdog.releaseTool(id),
         refreshStatus: () => void this.refreshStatus().catch(() => undefined),
+        notifySteerBoundary: () => this.steerBoundaryListener?.(),
       },
       this.subagentEvents,
       this.kernel,
@@ -517,12 +507,12 @@ export class KimiKapAdapter
         isDisposed: () => this.disposed,
         api: (method, path, body) => this.api<Json>(method, path, body),
         feedWatchdog: () => this.turnWatchdog.feed(),
-        onAck: (payload, id, code) => this.subscriptions.onAck(payload, id, code),
+        onControlResponse: (msg) => this.subscriptions.onResponse(msg),
         resetSubscriptions: () => this.subscriptions.reset(),
         sendSubscriptions: (ws) => this.subscriptions.send(ws),
         onInteractionFrame: (msg) => this.interactionIngress.onFrame(msg),
-        onTranscriptReset: (msg) => this.transcriptIngress.onReset(msg),
-        onTranscriptOps: (msg) => this.transcriptIngress.onOps(msg),
+        onConversationFrame: (msg) => this.transcriptIngress.onConversationFrame(msg),
+        onAgentFeedFrame: (msg) => this.transcriptIngress.onAgentFeedFrame(msg),
         onTaskFrame: (msg) => this.subagentEvents.onTaskFrame(msg),
         onTaskListFrame: (msg) => this.subagentEvents.onTaskListFrame(msg),
         onWorkChanged: (p) => this.onEvent('event.session.work_changed', p),
@@ -722,16 +712,18 @@ export class KimiKapAdapter
     this.wsClient.clearGlobalRefresh();
     this.stopGoalPoll();
     this.subagentEvents.disposeCleanup();
-    // 契约 202「禁止半迁移」：清空本实例的工具卡状态机（KAP 协议 diff/command 结构数据）。
-    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false });
+    // 契约 202「禁止半迁移」：先结算活跃 prompt 回合再 dispose kernel（否则 dispose
+    // 会先置 disposed=true，导致 prompt continuation 的 turn.ended 被吞）。
     if (this.active) {
+      const { localTurn, promptId: rawPromptId, enginePromptId, startedAt, resolve } = this.active;
+      this.active = undefined;
+      this.emitActivePromptEnded(localTurn, 'cancelled', startedAt);
+      resolve('cancelled');
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
       // ⚠ skill 槽的记账键是 'skill:<name>' 合成键，拼进 URL 只会吃 40402
       //（prompt not found）—— 有引擎真值（turn.started 带回）时用它，没有则退
       // 会话级 abort（幂等，40903 已结束静默）。
-      const promptId = this.active.promptId.startsWith('skill:')
-        ? this.active.enginePromptId
-        : this.active.promptId;
+      const promptId = rawPromptId.startsWith('skill:') ? enginePromptId : rawPromptId;
       void this.api(
         'POST',
         promptId
@@ -739,11 +731,22 @@ export class KimiKapAdapter
           : `/sessions/${this.sessionId}:abort`,
         {},
       ).catch(() => undefined);
-      this.active.resolve('cancelled');
-      this.active = undefined;
     }
+    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false });
     this.turnWatchdog.disarm();
     this.wsClient.closeSocket();
+  }
+
+  private emitActivePromptEnded(localTurn: number, reason: string, startedAt?: number): void {
+    if (this.kernel.isDisposed()) return;
+    this.syncUsageContext();
+    this.kernel.emitTurnEnded({
+      turnId: localTurn,
+      stopReason: mapStopReason(reason),
+      usage: this.turnUsage.finish(),
+      ...(startedAt === undefined ? {} : { durationMs: Date.now() - startedAt }),
+      backgroundPending: this.hasBackgroundPending(),
+    });
   }
 
   // ------------------------------------------------------------- actions
@@ -798,7 +801,7 @@ export class KimiKapAdapter
     // 先占 active 槽再提交 — WS 的 turn.started 可能跑赢 HTTP 响应，
     // 不先占位会被误认为引擎自发回合（bgTurn）导致双回合错乱。
     const done = new Promise<string>((resolve) => {
-      this.active = { promptId: '', localTurn, resolve, turnFloor: this.lastMainEngineTurnId };
+      this.active = { promptId: '', localTurn, resolve, turnFloor: this.lastMainEngineTurnId, startedAt: started };
       this.turnWatchdog.arm();
     });
     // Watchdog: if WS events are lost entirely (a cold-subscription window
@@ -819,18 +822,12 @@ export class KimiKapAdapter
       this.flushPendingCancel();
 
       const reason = await done;
-
-      this.syncUsageContext();
-      this.kernel.emitTurnEnded({
-        turnId: localTurn,
-        stopReason: mapStopReason(reason),
-        usage: this.turnUsage.finish(),
-        durationMs: Date.now() - started,
-        backgroundPending: this.hasBackgroundPending(),
-      });
+      this.emitActivePromptEnded(localTurn, reason, started);
     } catch (err) {
       this.emitApiError(err, localTurn);
-      this.kernel.emitTurnEnded({ turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
+      if (!this.kernel.isDisposed()) {
+        this.kernel.emitTurnEnded({ turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
+      }
     } finally {
       clearInterval(watchdog);
       this.turnWatchdog.disarm();
@@ -1064,6 +1061,10 @@ export class KimiKapAdapter
     return true;
   }
 
+  setSteerBoundaryListener(listener?: () => void): void {
+    this.steerBoundaryListener = listener;
+  }
+
   /** Native fork：POST /sessions/{id}:fork → 新会话 id（引擎侧真分支）。 */
   async fork(): Promise<{ engineSessionId: string } | null> {
     try {
@@ -1141,7 +1142,7 @@ export class KimiKapAdapter
     const started = Date.now();
     // 先占槽后提交（同 prompt）：turn.started 可能跑赢 :activate 响应。
     const done = new Promise<string>((resolve) => {
-      this.active = { promptId: `skill:${name}`, localTurn, resolve, turnFloor: this.lastMainEngineTurnId };
+      this.active = { promptId: `skill:${name}`, localTurn, resolve, turnFloor: this.lastMainEngineTurnId, startedAt: started };
     });
     // 同 prompt()：WS 事件整段丢失（冷订阅窗口等）时回合仍会结束，周期性对账
     // 保证 skill 回合不会把 UI 永久钉在「执行中」（引擎侧无对应 prompt 即解挂）。
@@ -1158,19 +1159,14 @@ export class KimiKapAdapter
       // 会话状态查询才有判据意义（见 ActivePrompt.submitDone）。
       if (this.active?.localTurn === localTurn) this.active.submitDone = true;
       const reason = await done;
-      this.syncUsageContext();
-      this.kernel.emitTurnEnded({
-        turnId: localTurn,
-        stopReason: mapStopReason(reason),
-        usage: this.turnUsage.finish(),
-        durationMs: Date.now() - started,
-        backgroundPending: this.hasBackgroundPending(),
-      });
+      this.emitActivePromptEnded(localTurn, reason, started);
     } catch (err) {
       // 刻意不重试 :activate：recordActivation 在 loop.submit 前已派发/持久化
       // SkillActivated，重试会留下重复激活标记与遥测。占用错误只做显性化。
       this.emitApiError(err, localTurn);
-      this.kernel.emitTurnEnded({ turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
+      if (!this.kernel.isDisposed()) {
+        this.kernel.emitTurnEnded({ turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
+      }
     } finally {
       clearInterval(watchdog);
       this.active = undefined;
@@ -1480,10 +1476,6 @@ export class KimiKapAdapter
     return this.wsClient.refreshWireProfile(server, reason);
   }
 
-  private onServerHello(msg: Json): void {
-    this.wsClient.onServerHello(msg);
-  }
-
   private respondApproval(
     requestId: string,
     input: { optionId?: string | string[]; note?: string; selectedLabel?: string },
@@ -1527,7 +1519,12 @@ export class KimiKapAdapter
     this.subagentEvents.drainLedgerForGeneration();
   }
 
-  private bindTranscriptTurn(agentId: string, wireTurnId: string, triggerPromptId?: string): number {
+  private bindTranscriptTurn(
+    agentId: string,
+    wireTurnId: string,
+    triggerPromptId?: string,
+    turnOrdinal?: number,
+  ): number {
     const decision = decideTranscriptTurnBinding({
       active: this.active,
       isMainAgent: agentId === KAP_MAIN_AGENT_ID,
@@ -1536,7 +1533,8 @@ export class KimiKapAdapter
       agentId,
       wireTurnId,
       triggerPromptId,
-      engineTurnOrdinal,
+      engineTurnOrdinal: (id) =>
+        turnOrdinal !== undefined && Number.isFinite(turnOrdinal) ? turnOrdinal : engineTurnOrdinal(id),
     });
     if (decision.activePatch && this.active) Object.assign(this.active, decision.activePatch);
     if (decision.binding) {
@@ -1734,26 +1732,35 @@ export class KimiKapAdapter
   }
 
   private async refreshStatus(): Promise<void> {
-    const rawStatus = await this.api<unknown>('GET', `/sessions/${this.sessionId}/status`);
+    const rawSession = await this.api<unknown>('GET', `/sessions/${this.sessionId}`);
     // 销毁后迟到响应：不得再 emit models/modes/swarm/tower/usage。
     if (this.disposed) return;
-    const s = asRecord(rawStatus);
+    const s = asRecord(rawSession);
     if (!s) return;
-    this.curModel = s.model == null ? this.curModel : String(s.model);
+    const cfg = asRecord(s.agent_config);
+    const usage = asRecord(s.usage);
+    const model = cfg?.model ?? s.model;
+    if (model != null && String(model) !== '') {
+      this.curModel = String(model);
+    }
     this.emitModels(this.curModel);
+    const rawPerm = cfg?.permission_mode ?? s.permission;
+    const rawPlan = cfg?.plan_mode ?? s.plan_mode;
     const reported = {
-      perm: s.permission != null ? mapKapPerm(String(s.permission)) : undefined,
-      plan: s.plan_mode != null ? s.plan_mode === true : undefined,
+      perm: rawPerm != null ? mapKapPerm(String(rawPerm)) : undefined,
+      plan: rawPlan != null ? rawPlan === true : undefined,
     };
     // 初次水合无条件广播一次锚定 UI（值 = 防降级后的权威档）。
     if (!this.syncModeFromEngine(reported)) {
       this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     }
-    this.curSwarm = s.swarm_mode === true;
+    const rawSwarm = cfg?.swarm_mode ?? s.swarm_mode;
+    this.curSwarm = rawSwarm === true;
     this.kernel.ingest({ kind: 'swarm.update', active: this.curSwarm });
     // 塔水合：重连/懒唤醒/冷启动后行条复位（状态类推送必须有一条补拉通道，
     // 否则切会话/重连即丢行条 —— 与影子 git 判拒同教训）。
-    this.curTower = s.tower_mode === true;
+    const rawTower = cfg?.tower_mode ?? s.tower_mode;
+    this.curTower = rawTower === true;
     this.kernel.ingest({ kind: 'tower.update', active: this.curTower });
     // 塔成员计数同属「状态类推送」——**必须有补拉**（F4）：`tower.members` 只在计数
     // **变化**时发，而塔成员的存活期可能横跨整个重连窗口；不在这里补一发，桌面端
@@ -1761,7 +1768,9 @@ export class KimiKapAdapter
     // 强制广播（跳过去重）：水合语义是「把权威值重新告诉 UI」，
     // 渲染层可能刚重启、内存里并没有这个值。
     this.towerBackground.refreshMembers();
-    this.syncUsageContext({ source: 'status', rawUsed: s.context_tokens, rawSize: s.max_context_tokens });
+    const rawUsed = usage?.context_tokens ?? s.context_tokens;
+    const rawSize = usage?.context_limit ?? s.max_context_tokens;
+    this.syncUsageContext({ source: 'status', rawUsed, rawSize });
     // 活跃 goal（重连/懒唤醒后 GoalBar 复位）。
     const goal = await this.api<Json | null>('GET', `/sessions/${this.sessionId}/goal`).catch(() => null);
     // 销毁后迟到 goal 响应：不得再 emit goal.updated。

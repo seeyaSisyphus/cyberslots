@@ -141,10 +141,12 @@ describe('KapInteractionIngress approval pending/ended', () => {
     const { ingress, calls } = setup();
     expect(ingress.onFrame(interaction({ session_id: 'other' }))).toEqual({});
     expect(ingress.onFrame(interaction({ interaction_id: '' }))).toEqual({});
-    expect(
-      ingress.onFrame(interaction({ status: 'mystery' as never })),
-    ).toEqual({});
-    expect(ingress.onFrame(interaction({ kind: 'mystery' as never }))).toEqual({});
+    const badStatus = interaction();
+    Reflect.set(badStatus, 'status', 'mystery');
+    expect(ingress.onFrame(badStatus)).toEqual({});
+    const badKind = interaction();
+    Reflect.set(badKind, 'kind', 'mystery');
+    expect(ingress.onFrame(badKind)).toEqual({});
     expect(calls.surface).toHaveLength(0);
     expect(calls.audits.map((a) => a.kind)).toEqual(
       expect.arrayContaining([

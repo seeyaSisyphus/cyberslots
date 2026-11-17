@@ -16,7 +16,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ spawn: vi.fn() }));
+const state = vi.hoisted(() => ({
+  spawn: vi.fn<(cmd: string, args: string[], opts: { env: Record<string, string> }) => unknown>(),
+}));
 const logState = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock('electron', () => ({ app: { getPath: () => process.env.TEMP ?? '/tmp' } }));
 vi.mock('node:child_process', () => ({ spawn: state.spawn }));
@@ -59,10 +61,7 @@ function fakeChild(port: number, token: string): FakeChild {
   return child;
 }
 
-const envOf = (call: number): Record<string, string> => {
-  const args = state.spawn.mock.calls[call] as unknown as [string, string[], { env: Record<string, string> }];
-  return args[2].env;
-};
+const envOf = (call: number): Record<string, string> => state.spawn.mock.calls[call]![2].env;
 
 const homeDirs: string[] = [];
 const origHome = process.env.KIMI_CODE_HOME;

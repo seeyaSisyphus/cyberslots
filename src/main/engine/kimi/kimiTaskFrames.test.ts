@@ -19,8 +19,7 @@ import type { EngineEvent } from '@shared/types';
 
 import { compatAudit } from '../compatAudit';
 import { KimiKapAdapter } from './KimiKapAdapter';
-import type { KapServerHost } from './KapServerHost';
-
+import { FakeKapHost } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 type Json = Record<string, unknown>;
 
 /** 私有面访问（仅测试；与 KimiKapAdapter.test.ts 同风格，不用 any）。 */
@@ -50,10 +49,37 @@ function makeHarness(cwd = '/repo'): {
   events: EngineEvent[];
 } {
   const events: EngineEvent[] = [];
-  const adapter = new KimiKapAdapter({ host: {} as KapServerHost, cwd }, (e) => events.push(e));
-  const as = adapter as unknown as Internals;
-  as.sessionId = 'sess-1';
-  as.api = async () => ({});
+  const adapter = new KimiKapAdapter({ host: new FakeKapHost(), cwd }, (e) => events.push(e));
+  Reflect.set(adapter, 'sessionId', 'sess-1');
+  Reflect.set(adapter, 'api', async () => ({}));
+  const as: Internals = {
+    get sessionId() {
+      return Reflect.get(adapter, 'sessionId') as string;
+    },
+    set sessionId(v: string) {
+      Reflect.set(adapter, 'sessionId', v);
+    },
+    api: (method, path, body) => (Reflect.get(adapter, 'api') as Internals['api']).call(adapter, method, path, body),
+    onWsMessage: (msg) => (Reflect.get(adapter, 'onWsMessage') as Internals['onWsMessage']).call(adapter, msg),
+    onEvent: (type, p) => (Reflect.get(adapter, 'onEvent') as Internals['onEvent']).call(adapter, type, p),
+    get transcriptIngress() {
+      return Reflect.get(adapter, 'transcriptIngress') as Internals['transcriptIngress'];
+    },
+    get pendingTaskFrames() {
+      return Reflect.get(adapter, 'pendingTaskFrames') as Internals['pendingTaskFrames'];
+    },
+    get bg() {
+      return Reflect.get(adapter, 'bg') as Internals['bg'];
+    },
+    get turnWatchdog() {
+      return Reflect.get(adapter, 'turnWatchdog') as Internals['turnWatchdog'];
+    },
+    get bgReceiptToolCalls() {
+      return Reflect.get(adapter, 'bgReceiptToolCalls') as Internals['bgReceiptToolCalls'];
+    },
+    drainLedgerForGeneration: () =>
+      (Reflect.get(adapter, 'drainLedgerForGeneration') as Internals['drainLedgerForGeneration']).call(adapter),
+  };
   return { adapter, as, events };
 }
 
@@ -74,11 +100,14 @@ const taskListFrame = (over: Json = {}): Json => ({
   ...over,
 });
 
-/** 2.5 实测 reset 快照恒为 5 键（无 tasks）；旧形状由调用点显式补 tasks 数组。 */
-const resetFrame = (snapshot: Json): Json => ({
-  type: 'transcript.reset',
+/** 2.6 Conversation v1 `turns` 快照帧（只承载对话回合与 items，无 tasks 键）。 */
+const turnsFrame = (turns: Json[] = []): Json => ({
+  type: 'turns',
   session_id: 'sess-1',
-  payload: { type: 'transcript.reset', agent_id: 'main', seq: 1, snapshot },
+  agent_id: 'main',
+  event_created_at: '2026-11-16T00:00:00.000Z',
+  turns,
+  has_more: false,
 });
 
 const bgStatuses = (events: EngineEvent[]) =>
@@ -355,27 +384,17 @@ describe('G2：task.list 对账（冷启动补种 / 缺席 lost / per-agent 隔�
     await adapter.dispose();
   });
 
-  it('T2-e 2.5 真形状 reset（5 键、无 tasks）不清扫在跑任务', async () => {
+  it('T2-e 2.6 真形状 turns 快照（无 tasks）不清扫在跑任务', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeHarness();
       as.onWsMessage(taskFrame({ task_id: 'bash-reset', kind: 'shell', description: '重连时仍在跑' }));
       expect(bgStatuses(events).at(-1)).toMatchObject({ change: 'started', alive: 1 });
       events.length = 0;
-      // F1：2.5 的 reset 快照是 5 键 items/interactions/attachments/prompts/hasMoreOlder，
-      // 既没有 tasks 也没有 meta（不要给夹具补 meta，否则不再是「真形状」）。
-      as.onWsMessage(
-        resetFrame({
-          items: [],
-          interactions: [],
-          attachments: [],
-          prompts: [],
-          hasMoreOlder: false,
-        }),
-      );
+      // 2.6 Conversation v1：turns 只推送对话历史，task 生命周期完全由扁平 task/task.list 承载，
+      // turns 快照绝不得误清仍在跑的 detached 任务。
+      as.onWsMessage(turnsFrame([]));
       await vi.advanceTimersByTimeAsync(3_000);
-      // 改坏点：删掉 seedTasks 的 `if (!authoritative) return;`（缺键当权威空集）
-      // → 2s 宽限到点把在跑任务收成 lost，本条红。
       expect(bgStatuses(events).some((e) => e.change === 'terminated')).toBe(false);
       expect(detailSettles(events)).toHaveLength(0);
       expect(as.bg.alive).toBe(1);
@@ -385,25 +404,14 @@ describe('G2：task.list 对账（冷启动补种 / 缺席 lost / per-agent 隔�
     }
   });
 
-  it('T2-f 旧形状 reset（tasks: []）仍清扫缺席的 running detached 任务', async () => {
+  it('T2-f 实时 task 入账后，权威空集 task.list 仍清扫缺席的 running detached 任务', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeHarness();
-      as.onWsMessage(taskFrame({ task_id: 'bash-old', kind: 'shell', description: '旧形状清扫' }));
+      as.onWsMessage(taskFrame({ task_id: 'bash-old', kind: 'shell', description: '实时入账后缺席清扫' }));
       events.length = 0;
-      as.onWsMessage(
-        resetFrame({
-          items: [],
-          tasks: [],
-          interactions: [],
-          attachments: [],
-          todos: [],
-          prompts: [],
-          meta: { activity: 'idle' },
-        }),
-      );
+      as.onWsMessage(taskListFrame({ tasks: [] }));
       await vi.advanceTimersByTimeAsync(2_100);
-      // 改坏点：干脆删掉反向清扫（而不是只门控）→ 旧形状也收不掉，本条红。
       expect(bgStatuses(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0 });
       expect(detailSettles(events).map((e) => [e.taskId, e.status])).toEqual([['kimi:bash-old', 'lost']]);
       await adapter.dispose();
@@ -493,7 +501,7 @@ describe('G2：task.list 对账（冷启动补种 / 缺席 lost / per-agent 隔�
     }
   });
 
-  it('T2-j 旧形状 reset 缺席清扫只排已登记任务：未登记前台子代理不排 lost', async () => {
+  it('T2-j task.list 缺席清扫只排已登记任务：未登记前台子代理不排 lost', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeHarness();
@@ -515,20 +523,8 @@ describe('G2：task.list 对账（冷启动补种 / 缺席 lost / per-agent 隔�
       expect(as.transcriptIngress.projection('main').tasks.get('agent-fg-reset')?.registered).toBe(
         false,
       );
-      as.onWsMessage(
-        resetFrame({
-          items: [],
-          tasks: [],
-          interactions: [],
-          attachments: [],
-          todos: [],
-          prompts: [],
-          meta: { activity: 'idle' },
-        }),
-      );
+      as.onWsMessage(taskListFrame({ tasks: [] }));
       await vi.advanceTimersByTimeAsync(2_100);
-      // 改坏点：删掉 seedTasks 反向清扫的 `prev?.registered !== true` 过滤
-      // → 2s 后把重放可自愈的前台子代理卡翻成 failed，红。
       expect(upserts(events).some((e) => e.status === 'failed')).toBe(false);
       expect(bgStatuses(events).some((e) => e.change === 'terminated')).toBe(false);
       await adapter.dispose();

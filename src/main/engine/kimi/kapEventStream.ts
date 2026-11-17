@@ -41,6 +41,7 @@ export interface ActivePrompt {
   enginePromptId?: string;
   turnFloor?: number;
   submitDone?: boolean;
+  startedAt?: number;
   resolve: (reason: string) => void;
 }
 
@@ -66,7 +67,6 @@ export const SUBAGENT_LIFECYCLE_TYPES = new Set([
 
 const KNOWN_IGNORED_EVENTS = new Set([
   'prompt.submitted',
-  'prompt.steered',
   'turn.step.started',
   'turn.step.retrying',
   'turn.step.interrupted',
@@ -92,7 +92,6 @@ const KNOWN_IGNORED_EVENTS = new Set([
   'context.spliced',
   'prompt.started',
   'prompt.queued',
-  'turn.steer',
   'task.notified',
   'agent.created',
   'agent.disposed',
@@ -134,6 +133,7 @@ export interface KapEventStreamHost {
   holdTool(id: string): void;
   releaseTool(id: string): void;
   refreshStatus(): void;
+  notifySteerBoundary?: () => void;
 }
 
 export class KapEventStream {
@@ -273,6 +273,11 @@ export class KapEventStream {
         if (!fromMain) return;
         this.addStepUsage(p.usage as Json | undefined, { calls: Number(p.calls ?? 1) });
         this.syncUsageContext({ source: 'step', stepUsage: p.usage as Json | undefined, calls: p.calls });
+        this.host.notifySteerBoundary?.();
+        return;
+      case 'prompt.steered':
+      case 'turn.steer':
+        if (fromMain) this.host.notifySteerBoundary?.();
         return;
       case 'agent.status.updated':
         this.onAgentStatus(p, fromMain);

@@ -9,19 +9,15 @@ import { truncateOneLine } from '@shared/text';
 
 import { L } from '../../i18n';
 import {
-  buildSubscribeV2,
-  decideV2Ack,
+  buildSubscribe,
+  decideSubscribeResponse,
+  KAP_MIN_VERSION,
   type KapWireProfile,
 } from './kapWireProtocol';
 import type {
-  TranscriptAttachment,
-  TranscriptInteraction,
-  TranscriptMeta,
-  TranscriptOp,
-  TranscriptPrompt,
-  TranscriptSnapshot,
+  ConversationTurn,
+  KapControlResponseFrame,
   TranscriptTask,
-  TranscriptTodo,
 } from './kapTranscriptTypes';
 
 /** compat-audit 的结构化摘要白名单 — 只允许标量计数/标识，禁止原始帧。 */
@@ -463,28 +459,33 @@ export interface KapSubscriptionSocket {
 export interface KapSubscriptionHost {
   wire(): KapWireProfile | undefined;
   sessionId(): string;
-  watermarks(): Record<string, number>;
   accepted(): void;
   recoverCold(): void;
-  resync(): void;
   engineError(message: string): void;
   audit(kind: string, summary: KapAuditSummary): void;
+  hasObservedTurns?(): boolean;
 }
 
 const SUBSCRIBE_ACK_TIMEOUT_MS = 2_000;
 
 /**
- * subscribe_v2 的 2s ack 看护（kimi-code 2.5.0 基准）。
- * - 2.5+：ack 超时/拒绝 → 重试一次 subscribe_v2，仍失败 → 显式 error；
- * - 旧 server 不再走 legacy：版本低于 2.5.0 由 wire 选路直接判 unsupported。
+ * Conversation v1 WS `subscribe` 协调与 2s `response` 看护（kimi-code 2.6.0 基准）。
+ * - 默认订阅 `['main']`，后续发现子代理 `agent_id` 时调用 `subscribeAgent(id)` 增量加订；
+ * - response 超时/失败 → 重试一次 subscribe，仍失败 → 显式 error；
+ * - 40401（会话不存在）在无 turns 证据时转交 `recoverCold()` 终止会话；
+ * - 旧 server（< 2.6.0 或发来 `server_hello` / 40930）直接拒绝。
  */
 export class KapSubscriptionCoordinator {
   private ackTimer: NodeJS.Timeout | undefined;
   private ackRetries = 0;
-  private lastResyncAt = 0;
   private socket: KapSubscriptionSocket | undefined;
-  /** 当前 subscribe_v2 请求 id：只认该 id 的 ack，client_hello ack 不得误当订阅回执。 */
-  private subscribeRequestId: string | undefined;
+  /** 本连接待回执的 subscribe request_id → 订阅 agentIds。 */
+  private readonly pendingRequests = new Map<string, string[]>();
+  /** 主/子 agentId 订阅集合（重连时整批恢复）。 */
+  private readonly subscribedAgents = new Set<string>(['main']);
+  /** 当前连接代次内已发出订阅的 agentId（避免重复 subscribe）。 */
+  private readonly sentOnSocket = new Set<string>();
+  private primaryRequestId: string | undefined;
 
   constructor(private readonly host: KapSubscriptionHost) {}
 
@@ -495,85 +496,111 @@ export class KapSubscriptionCoordinator {
       this.host.audit('transport-unsupported', { id: this.host.sessionId() });
       this.host.engineError(
         L(
-          'Kimi Code 版本过低：本程序以 2.5.0 为最低版本，请升级 kimi-code 后重试',
-          'Kimi Code is too old: this app requires 2.5.0 or newer — upgrade kimi-code and retry',
+          `Kimi Code 版本过低：本程序以 ${KAP_MIN_VERSION} 为最低版本，请升级 kimi-code 后重试`,
+          `Kimi Code is too old: this app requires ${KAP_MIN_VERSION} or newer — upgrade kimi-code and retry`,
         ),
       );
       return;
     }
-    if (wire?.transport !== 'v2') {
-      this.host.audit('transport-unknown', { id: this.host.sessionId() });
-      this.host.engineError(
-        L(
-          'Kimi Code 版本未知，未能建立事件订阅；请确认已安装 2.5.0 或更高版本',
-          'Kimi Code version is unknown — event subscription not established; make sure 2.5.0 or newer is installed',
-        ),
-      );
-      return;
-    }
-    this.sendV2();
+    this.sentOnSocket.clear();
+    this.sendInitialSubscribe();
   }
 
-  onAck(payload: Record<string, unknown>, id: string, code?: number): void {
-    if (this.subscribeRequestId !== undefined && id !== this.subscribeRequestId) {
-      this.host.audit('ack-ignored', { id });
-      return;
-    }
-    this.clearAck();
-    const now = Date.now();
-    const decision = decideV2Ack({
-      payload,
-      sessionId: this.host.sessionId(),
-      subscribeRetries: this.ackRetries,
-      now,
-      lastResyncAt: this.lastResyncAt,
+  /** 动态增量订阅子代理；若当前无可用连接，仅登记待连接时一并订阅。 */
+  subscribeAgent(agentId: string): void {
+    if (!agentId) return;
+    this.subscribedAgents.add(agentId);
+    if (this.sentOnSocket.has(agentId)) return;
+    const socket = this.socket;
+    if (!socket || socket.readyState !== 1) return;
+    const requestId = randomUUID();
+    this.sentOnSocket.add(agentId);
+    this.pendingRequests.set(requestId, [agentId]);
+    socket.send(JSON.stringify(buildSubscribe(this.host.sessionId(), requestId, [agentId])));
+  }
+
+  onResponse(frame: KapControlResponseFrame | Record<string, unknown>): void {
+    const requestId = typeof frame.request_id === 'string' ? frame.request_id : '';
+    const code = typeof frame.code === 'number' ? frame.code : undefined;
+    const msg = typeof frame.msg === 'string' ? frame.msg : undefined;
+    if (!requestId || !this.pendingRequests.has(requestId)) return;
+    this.pendingRequests.delete(requestId);
+    const isPrimary = requestId === this.primaryRequestId;
+    if (isPrimary) this.clearAck();
+
+    const decision = decideSubscribeResponse({
       code,
+      msg,
+      subscribeRetries: isPrimary ? this.ackRetries : 1,
+      sessionFoundInTurns: this.host.hasObservedTurns?.() ?? false,
     });
     switch (decision.action) {
       case 'accepted':
-        this.ackRetries = 0;
-        this.host.accepted();
+        if (isPrimary) {
+          this.ackRetries = 0;
+          this.host.accepted();
+        }
         break;
       case 'retry-subscribe':
-        this.ackRetries += 1;
-        this.sendV2();
+        if (isPrimary) {
+          this.ackRetries += 1;
+          this.sendInitialSubscribe();
+        }
         break;
-      case 'reject':
-        this.host.audit('v2-ack-rejected', { id });
+      case 'session-not-found':
+        this.host.audit('v1-session-not-found', { id: requestId });
+        this.host.recoverCold();
+        break;
+      case 'unsupported':
+        this.host.audit('transport-unsupported', { id: requestId, code: String(code ?? '') });
         this.host.engineError(
-          L('Kimi transcript 订阅被拒绝，未能接收事件', 'Kimi transcript subscription was rejected — no events received'),
+          L(
+            `Kimi Code 版本过低：本程序以 ${KAP_MIN_VERSION} 为最低版本，请升级 kimi-code 后重试`,
+            `Kimi Code is too old: this app requires ${KAP_MIN_VERSION} or newer — upgrade kimi-code and retry`,
+          ),
         );
         break;
-      default:
+      case 'reject':
+        if (isPrimary) {
+          this.host.audit('v1-subscribe-rejected', { id: requestId, code: String(code ?? '') });
+          this.host.engineError(
+            L(
+              `Kimi 会话订阅被拒绝（${decision.reason}），未能接收事件`,
+              `Kimi session subscription rejected (${decision.reason}) — no events received`,
+            ),
+          );
+        } else {
+          this.host.audit('subagent-subscribe-rejected', { id: requestId, code: String(code ?? '') });
+        }
         break;
-    }
-    if (decision.recoverCold) this.host.recoverCold();
-    if (decision.resync) {
-      this.lastResyncAt = now;
-      this.host.audit('v2-resync-required', { id });
-      this.host.resync();
     }
   }
 
-  /** 新连接/关闭：清计时器（重连后重新判定）。 */
+  /** 新连接/关闭：清计时器与挂起请求（保留 subscribedAgents 以便重连自动恢复）。 */
   reset(): void {
     this.clearAck();
     this.ackRetries = 0;
-    this.subscribeRequestId = undefined;
+    this.primaryRequestId = undefined;
+    this.pendingRequests.clear();
+    this.sentOnSocket.clear();
   }
 
   dispose(): void {
     this.reset();
+    this.subscribedAgents.clear();
+    this.subscribedAgents.add('main');
     this.socket = undefined;
   }
 
-  private sendV2(): void {
+  private sendInitialSubscribe(): void {
     const socket = this.socket;
     if (!socket) return;
-    const frame = buildSubscribeV2(this.host.sessionId(), this.host.watermarks(), randomUUID());
-    this.subscribeRequestId = frame.id;
-    socket.send(JSON.stringify(frame));
-    // 同一连接的重复重发（pending 回放）不得刷新首包的 2s 期限，否则 ack 永远等不到。
+    const agents = [...this.subscribedAgents];
+    const requestId = randomUUID();
+    this.primaryRequestId = requestId;
+    this.pendingRequests.set(requestId, agents);
+    for (const id of agents) this.sentOnSocket.add(id);
+    socket.send(JSON.stringify(buildSubscribe(this.host.sessionId(), requestId, agents)));
     if (this.ackTimer === undefined) this.armAck();
   }
 
@@ -589,14 +616,14 @@ export class KapSubscriptionCoordinator {
   private onAckTimeout(): void {
     if (this.ackRetries < 1) {
       this.ackRetries += 1;
-      this.sendV2();
+      this.sendInitialSubscribe();
       return;
     }
-    this.host.audit('v2-ack-rejected', { id: this.host.sessionId() });
+    this.host.audit('v1-subscribe-timeout', { id: this.host.sessionId() });
     this.host.engineError(
       L(
-        'Kimi transcript 订阅无响应，未能接收事件；请确认 kimi-code 2.5.0+ 正常运行',
-        'Kimi transcript subscription got no acknowledgement — make sure kimi-code 2.5.0+ is running',
+        `Kimi 事件订阅无响应，未能接收事件；请确认 kimi-code ${KAP_MIN_VERSION}+ 正常运行`,
+        `Kimi event subscription timed out — make sure kimi-code ${KAP_MIN_VERSION}+ is running`,
       ),
     );
   }
@@ -609,81 +636,37 @@ export class KapSubscriptionCoordinator {
   }
 }
 
-// --------------------------------------------------- per-agent transcript catch-up（B4）
+// --------------------------------------------------- per-agent turns catch-up（Conversation v1）
 
 export interface KapTranscriptCatchupHost {
   sessionId(): string;
   api(method: string, path: string): Promise<Record<string, unknown>>;
-  watermarkFor(agentId: string): number | undefined;
-  applyOps(agentId: string, ops: TranscriptOp[], seq: number | undefined): void;
-  applySnapshot(agentId: string, snapshot: TranscriptSnapshot): void;
+  applyTurnsPage(agentId: string, turns: ConversationTurn[], hasMore: boolean): void;
   audit(kind: string, summary: KapAuditSummary): void;
   notice(text: string): void;
 }
 
-
-/**
- * seq gap 的按 agent 恢复：先 `/transcript/ops?since_seq` 精确回放（complete:true），
- * 失败/不完整才对该 agent 用 `/transcript` 快照重建；绝不 resetAll 其它 agent。
- */
+/** `turns.failed` / 按 agent 回补：拉取 `/sessions/{id}/agents/{agentId}/turns`。 */
 export class KapTranscriptCatchup {
   constructor(private readonly host: KapTranscriptCatchupHost) {}
 
-  async run(agentId: string, reason: 'seq-gap' | 'catchup-incomplete'): Promise<void> {
-    const sinceSeq = this.host.watermarkFor(agentId) ?? 0;
-    const query = `agent_id=${encodeURIComponent(agentId)}`;
+  async run(agentId: string, reason: 'turns-failed' | 'resync'): Promise<void> {
+    const safeAgent = encodeURIComponent(agentId);
     try {
       const data = await this.host.api(
         'GET',
-        `/sessions/${this.host.sessionId()}/transcript/ops?${query}&since_seq=${sinceSeq}`,
+        `/sessions/${this.host.sessionId()}/agents/${safeAgent}/turns?page_size=50`,
       );
-      const batches = Array.isArray(data.batches) ? (data.batches as Record<string, unknown>[]) : [];
-      const latest = typeof data.latest_seq === 'number' ? data.latest_seq : undefined;
-      if (data.complete === true) {
-        let applied = 0;
-        for (const batch of batches) {
-          const ops = Array.isArray(batch.ops) ? (batch.ops as TranscriptOp[]) : [];
-          const seq = typeof batch.seq === 'number' ? batch.seq : latest;
-          this.host.applyOps(agentId, ops, seq);
-          applied += ops.length;
-        }
-        this.host.audit('transcript-catchup', { agentId, kind: reason, count: applied });
-        return;
-      }
-      this.host.audit('transcript-catchup-incomplete', { agentId, kind: reason });
+      const turns = Array.isArray(data.turns) ? (data.turns as ConversationTurn[]) : [];
+      const hasMore = data.has_more === true;
+      this.host.applyTurnsPage(agentId, turns, hasMore);
+      this.host.audit('turns-rebuilt', { agentId, kind: reason, count: turns.length });
     } catch (err) {
-      this.host.audit('transcript-catchup-failed', { agentId, kind: reason, code: errorMessage(err) });
-    }
-    try {
-      const data = await this.host.api(
-        'GET',
-        `/sessions/${this.host.sessionId()}/transcript?${query}&page_size=100`,
-      );
-      const snapshot = {
-        items: Array.isArray(data.items) ? data.items : [],
-        // 服务端没给 tasks 就不带该键：让下游「缺键 = 无权威」的判据成立
-        //（REST 兜底与 WS 同口径）。伪造 `tasks: []` 会把「服务端没给」变成
-        //「权威空集」，在一次重连里把在跑任务判 lost（tombstone 后不可复活）。
-        ...(Array.isArray(data.tasks) ? { tasks: data.tasks as TranscriptTask[] } : {}),
-        interactions: Array.isArray(data.interactions)
-          ? (data.interactions as TranscriptInteraction[])
-          : [],
-        attachments: Array.isArray(data.attachments)
-          ? (data.attachments as TranscriptAttachment[])
-          : [],
-        todos: Array.isArray(data.todos) ? (data.todos as TranscriptTodo[]) : [],
-        prompts: Array.isArray(data.prompts) ? (data.prompts as TranscriptPrompt[]) : [],
-        meta: (asRecord(data.meta) ?? {}) as TranscriptMeta,
-        // TranscriptSnapshot.tasks 在类型上必填，故整体断言；运行期缺键正是本判据的信号。
-      } as TranscriptSnapshot;
-      this.host.applySnapshot(agentId, snapshot);
-      this.host.audit('transcript-rebuilt', { agentId, kind: reason });
-    } catch (err) {
-      this.host.audit('transcript-rebuild-failed', { agentId, kind: reason, code: errorMessage(err) });
+      this.host.audit('turns-rebuild-failed', { agentId, kind: reason, code: errorMessage(err) });
       this.host.notice(
         L(
-          '转录同步失败，已停止自动恢复（重连后重试）',
-          'Transcript catch-up failed; automatic recovery stopped until reconnect',
+          '对话同步失败，已停止自动恢复（重连后重试）',
+          'Conversation sync failed; automatic recovery stopped until reconnect',
         ),
       );
     }

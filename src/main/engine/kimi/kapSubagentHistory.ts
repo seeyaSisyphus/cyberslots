@@ -77,47 +77,53 @@ export class KapSubagentHistory {
       this.host.markHistoryReady(agentId);
       return;
     }
+    const safeAgent = encodeURIComponent(agentId);
     let pages = 0;
-    let turns = 0;
+    let turnsCount = 0;
     let bytes = 0;
-    let beforeTurn: string | undefined;
+    let beforeOrdinal: number | undefined;
     let hasMore = false;
     let capped = false;
+    const collectedPages: Json[][] = [];
     try {
       for (; pages < MAX_HISTORY_PAGES; pages += 1) {
         const query =
-          `agent_id=${encodeURIComponent(agentId)}&page_size=100` +
-          (beforeTurn === undefined ? '' : `&before_turn=${encodeURIComponent(beforeTurn)}`);
+          `page_size=100` +
+          (beforeOrdinal === undefined ? '' : `&before_ordinal=${encodeURIComponent(String(beforeOrdinal))}`);
         const data = await withTimeout(
-          this.host.api('GET', `/sessions/${this.host.sessionId()}/transcript?${query}`),
+          this.host.api('GET', `/sessions/${this.host.sessionId()}/agents/${safeAgent}/turns?${query}`),
           this.host.pageTimeoutMs ?? HISTORY_PAGE_TIMEOUT_MS,
         );
-        const items = Array.isArray(data.items) ? (data.items as Json[]) : [];
-        for (const turn of items) {
-          turns += 1;
+        const turnsList = Array.isArray(data.turns) ? (data.turns as Json[]) : [];
+        const acceptedTurns: Json[] = [];
+        for (const turn of turnsList) {
+          turnsCount += 1;
           bytes += Buffer.byteLength(safeJsonKey(turn), 'utf8');
-          const steps = Array.isArray(turn.steps) ? (turn.steps as Json[]) : [];
-          for (const step of steps) {
-            const frames = Array.isArray(step.frames) ? (step.frames as Json[]) : [];
-            for (const frame of frames) pushSeedFrame(view, frame);
-          }
-          if (turns >= MAX_HISTORY_TURNS || bytes >= MAX_HISTORY_BYTES) {
+          acceptedTurns.push(turn);
+          if (turnsCount >= MAX_HISTORY_TURNS || bytes >= MAX_HISTORY_BYTES) {
             capped = true;
             break;
           }
         }
+        collectedPages.push(acceptedTurns);
         hasMore = data.has_more === true;
         if (capped || !hasMore || pages + 1 >= MAX_HISTORY_PAGES) {
           if (hasMore && pages + 1 >= MAX_HISTORY_PAGES) capped = true;
           break;
         }
-        const last = items[items.length - 1];
-        const ordinal = last === undefined ? undefined : last.ordinal;
-        if (typeof ordinal !== 'number') {
+        const earliest = turnsList[0];
+        const ordinal = earliest === undefined ? undefined : earliest.ordinal;
+        if (typeof ordinal !== 'number' || !Number.isFinite(ordinal)) {
           if (hasMore) capped = true;
           break;
         }
-        beforeTurn = String(ordinal);
+        beforeOrdinal = ordinal;
+      }
+      for (const pageTurns of collectedPages.reverse()) {
+        for (const turn of pageTurns) {
+          const items = Array.isArray(turn.items) ? (turn.items as Json[]) : [];
+          for (const item of items) pushSeedItem(view, item);
+        }
       }
       if (hasMore && capped) {
         this.host.pushNotice(
@@ -125,7 +131,7 @@ export class KapSubagentHistory {
           L('更早的子代理历史未载入（引擎分页上限）', 'Earlier subagent history not loaded (page cap)'),
           'info',
         );
-        this.host.audit('subagent-history-capped', { agentId, count: turns, bytes });
+        this.host.audit('subagent-history-capped', { agentId, count: turnsCount, bytes });
       }
     } catch (err) {
       this.host.pushNotice(
@@ -140,43 +146,55 @@ export class KapSubagentHistory {
   }
 }
 
-/** 单帧历史 → 卡内流条目（text/thinking/tool/notice；role=user 正文不补种）。 */
-export function pushSeedFrame(view: KapSubagentHistoryView, frame: Json): void {
-  const kind = String(frame.kind ?? '');
-  const text = String(frame.text ?? '');
-  if (kind === 'text' && frame.role !== 'user') view.stream.pushText(text, { kind: 'text' });
-  else if (kind === 'thinking') view.stream.pushText(text, { kind: 'think' });
-  else if (kind === 'notice') {
-    const level = frame.level === 'error' ? 'error' : frame.level === 'warning' ? 'warning' : 'info';
-    view.stream.pushNotice(String(frame.message ?? ''), level);
-  } else if (kind === 'tool') {
-    const toolCallId = String(frame.toolCallId ?? frame.frameId ?? '');
-    const toolName = String(frame.name ?? 'tool');
-    const display = asRecord(frame.display);
+/** Conversation v1 单条 item 历史 → 卡内流条目（user_message 不补种）。 */
+export function pushSeedItem(view: KapSubagentHistoryView, item: Json): void {
+  const type = String(item.type ?? '');
+  if (type === 'assistant_message') {
+    const text = String(item.text ?? '');
+    if (text) view.stream.pushText(text, { kind: 'text' });
+    return;
+  }
+  if (type === 'reasoning') {
+    const text = String(item.text ?? '');
+    if (text) view.stream.pushText(text, { kind: 'think' });
+    return;
+  }
+  if (type === 'tool_call') {
+    const toolCallId = String(item.item_id ?? '');
+    const toolName = String(item.name ?? 'tool');
+    if (toolName === 'TodoList') return;
+    const display = asRecord(item.display);
     const target =
-      display === undefined
-        ? toolName
-        : displaySummary(frame.display) || toolName;
-    const state = String(frame.state ?? '');
+      display === undefined ? toolName : displaySummary(item.display) || toolName;
     view.stream.pushToolCall({
       toolCallId,
       toolName,
       text: target,
-      ...(frame.inputText !== undefined
-        ? { input: String(frame.inputText) }
-        : frame.input === undefined
+      ...(item.input_text !== undefined
+        ? { input: String(item.input_text) }
+        : item.input === undefined
           ? {}
-          : { input: stringifyOutputFull(frame.input) }),
+          : { input: stringifyOutputFull(item.input) }),
       toolKind: String(display?.kind ?? ''),
     });
-    if (state === 'done' || state === 'error') {
+    if (String(item.status ?? '') === 'ended') {
+      const outcome = String(item.outcome ?? '');
+      const isError = outcome === 'failed' || outcome === 'interrupted';
+      const rawOut = isError ? item.error ?? item.output : item.output;
       view.stream.pushToolResult({
         toolCallId,
         toolName,
-        output: stringifyOutputFull(frame.output),
-        ok: state !== 'error',
+        output: stringifyOutputFull(rawOut),
+        ok: !isError,
       });
     }
+  }
+}
+
+/** @deprecated 保留导出名：按 item_id 转发 Conversation v1 条目，兼容旧入口调用。 */
+export function pushSeedFrame(view: KapSubagentHistoryView, frame: Json): void {
+  if (typeof frame.item_id === 'string') {
+    pushSeedItem(view, frame);
   }
 }
 

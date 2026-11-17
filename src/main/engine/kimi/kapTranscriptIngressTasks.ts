@@ -1,6 +1,6 @@
 
 /**
- * kapTranscriptIngressTasks —— task/subagent/background/marker/seed 投影。
+ * kapTranscriptIngressTasks —— task/subagent/background/todo/retry/notice 投影。
  * 全部状态仍由 KapTranscriptIngressBase 单份持有，本类只做方法分组。
  */
 import type { EngineEvent } from '@shared/types';
@@ -10,6 +10,7 @@ import { syntheticCardId } from '../toolCard';
 import type { StepRetryRecord } from '../lifecycle/retryChain';
 
 import { asRecord, KAP_ERROR_META, mapKapNotice } from './kapCommon';
+import type { ConversationTurnHeader } from './kapTranscriptTypes';
 import { decodeKapInternalFrame } from './kimiWireDecoder';
 import {
   BUFFER_MAX_BYTES,
@@ -18,10 +19,8 @@ import {
   IDLE_SETTLE_GRACE_MS,
   idOf,
   KapTranscriptIngressBase,
-  KNOWN_MARKERS,
   lastLine,
   MAIN_AGENT_ID,
-  mergeGoal,
   normalizeStepUsage,
   numOf,
   safeJsonKey,
@@ -30,20 +29,14 @@ import {
   TERMINAL_TASK_STATES,
   type AgentProjection,
   type Json,
-  type KapAgentState,
+  type KapConvAgentState,
+  type KapStoredTurn,
   type KapSubagentTerminalExtra,
   type ParentRef,
   type RetryScheduleInput,
   type SubagentViewState,
-  type TranscriptInteraction,
-  type TranscriptMarker,
-  type TranscriptMeta,
-  type TranscriptPrompt,
   type TranscriptRetry,
-  type TranscriptSnapshot,
   type TranscriptTask,
-  type TranscriptTodo,
-  type TranscriptTurn,
 } from './kapTranscriptIngressBase';
 
 /** 内部 `turn.retry` → 既有 `turn.retry.*` EngineEvent（委托 kimiWireDecoder + canonicalFrameToEngineEvent）。 */
@@ -73,120 +66,6 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     if (view.spawned) this.flushBuffer(agentId);
   }
 
-  protected override seed(agentId: string, snapshot: TranscriptSnapshot): void {
-    const state = this.deps.store.stateOf(agentId);
-    if (!state) return;
-    const proj = this.projection(agentId);
-    const meta = snapshot.meta ?? state.meta;
-    this.projectMeta(agentId, state);
-    this.seedTodos(agentId, state, snapshot.todos ?? []);
-    this.seedInteractions(agentId, snapshot.interactions ?? []);
-    // 2.5 的 reset 快照**没有 tasks 键**（wire 实测 5 键）。缺键 = 「无任务权威」，
-    // 不是「权威空集」；把空 Map 当权威会把在跑任务 2s 后判 lost，且 tombstone +
-    // 终态粘滞让它永久失联（BP-ENG-008「字段缺失保留原值不伪造」同型）。
-    this.seedTasks(agentId, state, Array.isArray(snapshot.tasks));
-    this.seedPrompts(agentId, state, meta);
-    this.armColdSkeleton(agentId, state, meta);
-    const activity = state.activity ?? meta.activity;
-    const hasNonUserLive = [...proj.startedTurns.values()].some((turn) => turn.originKind !== 'user');
-    if (activity === 'idle' && (hasNonUserLive || proj.skeleton || proj.resetSettles.size > 0 || proj.resetCompactionDue !== undefined)) {
-      proj.idleGraceAt = this.now() + IDLE_SETTLE_GRACE_MS;
-    }
-  }
-
-  protected override processMarker(agentId: string, marker: TranscriptMarker): void {
-    const proj = this.projection(agentId);
-    if (proj.markerSeen.has(marker.markerId)) return;
-    proj.markerSeen.add(marker.markerId);
-    const payload = asRecord(marker.payload) ?? {};
-    switch (marker.marker) {
-      case 'compaction':
-        this.processCompaction(agentId, payload);
-        return;
-      case 'notice': {
-        const event = asRecord(payload.event);
-        const level = strOf(payload.level) ?? 'info';
-        const message = strOf(payload.message) ?? strOf(event?.message) ?? '';
-        this.handleNotice(
-          agentId,
-          level === 'error' || level === 'warning' || level === 'info' ? level : 'info',
-          message,
-          event,
-        );
-        return;
-      }
-      case 'goal':
-        this.processGoalMarker(agentId, payload);
-        return;
-      case 'plan.revision':
-        return;
-      default:
-        if (!KNOWN_MARKERS.has(marker.marker) && !this.unknownMarkerKinds.has(marker.marker)) {
-          if (this.unknownMarkerKinds.size < 64) this.unknownMarkerKinds.add(marker.marker);
-          this.audit('unknown-marker', { kind: marker.marker });
-        }
-    }
-  }
-
-  protected processCompaction(agentId: string, payload: Json): void {
-    if (agentId !== MAIN_AGENT_ID) return;
-    const phase = strOf(payload.phase);
-    const proj = this.projection(agentId);
-    if (phase === 'started') {
-      if (!this.hasLiveTurn(agentId)) {
-        proj.compactionActive = true;
-        this.emit('compaction.started', {});
-      }
-      return;
-    }
-    proj.compactionActive = false;
-    if (phase === 'completed') {
-      const result = asRecord(payload.result);
-      this.emit('compaction.completed', {
-        result: {
-          tokensBefore: numOf(result?.tokensBefore) ?? 0,
-          tokensAfter: numOf(result?.tokensAfter) ?? 0,
-        },
-      });
-      return;
-    }
-    if (phase === 'blocked') this.emit('compaction.blocked', {});
-    else if (phase === 'cancelled') this.emit('compaction.cancelled', {});
-  }
-
-  protected processGoalMarker(agentId: string, payload: Json): void {
-    if (agentId !== MAIN_AGENT_ID) return;
-    const proj = this.projection(agentId);
-    const snapshot = asRecord(payload.snapshot) ?? payload;
-    if (payload.snapshot === null) {
-      proj.goal = null;
-      this.emitGoalIfChanged(agentId, proj, null);
-      return;
-    }
-    const budget = asRecord(snapshot.budget);
-    const merged = mergeGoal(proj.goal ?? null, {
-      objective: strOf(snapshot.objective),
-      status: strOf(snapshot.status),
-      budgetUsed: numOf(snapshot.tokensUsed),
-      budgetLimit: numOf(budget?.tokenBudget),
-    });
-    if (merged) {
-      const wallClockMs = numOf(snapshot.wallClockMs);
-      if (wallClockMs !== undefined) merged.timeUsedSeconds = Math.max(0, Math.round(wallClockMs / 1000));
-    }
-    proj.goal = merged;
-    this.emitGoalIfChanged(agentId, proj, merged);
-  }
-
-  protected override processPrompt(agentId: string, prompt: TranscriptPrompt): void {
-    if (agentId !== MAIN_AGENT_ID) return;
-    const status = strOf(prompt.status);
-    if (status !== 'completed' && status !== 'failed' && status !== 'aborted' && status !== 'cancelled') {
-      return;
-    }
-    this.emitPromptTerminal(agentId, prompt.promptId, status, 'prompt');
-  }
-
   protected override emitPromptTerminal(
     agentId: string,
     promptId: string,
@@ -209,18 +88,10 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
 
   protected override processTodo(
     agentId: string,
-    state: Readonly<KapAgentState>,
-    todo: TranscriptTodo,
+    state: Readonly<KapConvAgentState> | undefined,
+    rawItems: ReadonlyArray<{ title?: string; content?: string; status?: string }>,
   ): void {
-    const todoRaw = asRecord(todo) ?? {};
-    const raw = Array.isArray(todo.items)
-      ? todo.items
-      : Array.isArray(todoRaw.todos)
-        ? (todoRaw.todos as Array<Record<string, unknown>>)
-        : (todoRaw.entries as Array<Record<string, unknown>> | undefined);
-    const items = Array.isArray(raw) ? raw : [];
-    const entries = items.map((item) => {
-      const record = asRecord(item) ?? {};
+    const entries = rawItems.map((record) => {
       const status = strOf(record.status) ?? 'pending';
       return {
         content: strOf(record.title) ?? strOf(record.content) ?? '',
@@ -252,17 +123,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     });
   }
 
-  protected override processInteraction(agentId: string, interaction: TranscriptInteraction): void {
-    const id = idOf(interaction.interactionId) ?? idOf(asRecord(interaction)?.id);
-    if (!id) return;
-    const proj = this.projection(agentId);
-    const state = strOf(interaction.state) ?? strOf(interaction.status) ?? 'pending';
-    proj.interactions.set(id, state);
-    if (state === 'pending') return;
-    this.resolveInteractionOnce(agentId, id);
-  }
-
-  protected resolveInteractionOnce(agentId: string, interactionId: string): void {
+  protected override resolveInteractionOnce(agentId: string, interactionId: string): void {
     const proj = this.projection(agentId);
     if (proj.resolvedInteractions.has(interactionId)) return;
     proj.resolvedInteractions.add(interactionId);
@@ -318,12 +179,10 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
           proj.parentRefs.set(agentId, ref);
         }
       }
-      // 先记模型再开卡（与 transcript 路径的 processTask 次序一致）：spawned 帧已带
-      // model，若视图此刻没记下，随后的 noteSubagentModel 会误判「模型是新到的」并
-      // 补发一条多余的 subagent.model.updated。
       this.noteSubagentModel(agentId, task.model);
+      if (!TERMINAL_TASK_STATES.has(task.state)) this.deps.onChildAgentDiscovered?.(agentId);
       // 扁平帧不经过 store 的 `tasks` 投影，`processTask` 的无 ref 宽限分支
-      // （`flushPendingSpawns` 读 store）对它不可达；且首帧可能就是终态。
+      // （`flushPendingSpawns`）需要通过 PendingSpawn.task 读取实体；且首帧可能就是终态。
       // 故未开卡时在此直接走同一 spawn 路径，随后仍交给 `processTask` 做
       // 终态 / 后台账 / 去重（spawnSubagent 自身幂等）。
       if (!this.subagentView(agentId).spawned) this.spawnSubagent(owner, task, ref);
@@ -400,17 +259,15 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     }
   }
 
-  protected override processTask(
+  protected processTask(
     agentId: string,
-    state: Readonly<KapAgentState> | undefined,
+    state: Readonly<KapConvAgentState> | undefined,
     task: TranscriptTask,
   ): void {
     const taskId = idOf(task.taskId);
     if (!taskId) return;
     const proj = this.projection(agentId);
     const prev = proj.tasks.get(taskId);
-    // 任何到达的任务帧都比任何已排程的 lost 新（单 socket 保序；陈旧缓冲帧已在
-    // task.list 处理时按 agent 作废）：撤掉待结算，防 2s 宽限到点把活任务收掉。
     proj.lostTasks.delete(taskId);
     const terminal = TERMINAL_TASK_STATES.has(task.state);
     if (prev && TERMINAL_TASK_STATES.has(prev.state) && !terminal) return;
@@ -420,14 +277,6 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     }
     const detached =
       task.detached === undefined ? task.kind !== 'shell' : task.detached === true;
-    // 前台（detached:false）的 shell / other 不产生任何事件，也不进 proj.tasks ——
-    // 否则长会话里每个前台 Bash 都留一条永不删除的条目（终态分支只置 registered=false，
-    // 不删条目）→ 无界增长。闸门放这里而不是适配器：detached 可在生命周期内
-    // false→true（Ctrl+B / 超时转后台会补发新帧），适配器侧掐掉会关死这条出口。
-    // ⚠ 已登记的（真进过账本的后台任务）**必须以终态结算**，否则账本永久卡死
-    // （alive 永远 >0、输入框常亮「后台任务运行中」、canSuspendAdapter 恒假）：
-    // 2.5 真帧里 ended 缺 detached / 报 false 都可能发生，故 detached 只作首次登记的
-    // 准入闸，不再作终态结算的准入闸。
     if (!detached && task.kind !== 'subagent' && prev?.registered !== true) return;
     const ref = proj.parentRefs.get(taskAgentId);
     const title = strOf(task.description) ?? taskId;
@@ -440,14 +289,18 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
           reason: task.stateReason,
         });
       }
-      if (task.kind === 'subagent' && !this.subagentView(taskAgentId).spawned && !prev?.spawned) {
-        if (ref) this.spawnSubagent(agentId, task, ref);
-        else if (!proj.pendingSpawns.has(taskId)) {
-          proj.pendingSpawns.set(taskId, {
-            taskId,
-            agentId: taskAgentId,
-            dueAt: this.now() + SUBAGENT_SPAWN_GRACE_MS,
-          });
+      if (task.kind === 'subagent') {
+        this.deps.onChildAgentDiscovered?.(taskAgentId);
+        if (!this.subagentView(taskAgentId).spawned && !prev?.spawned) {
+          if (ref) this.spawnSubagent(agentId, task, ref);
+          else if (!proj.pendingSpawns.has(taskId)) {
+            proj.pendingSpawns.set(taskId, {
+              taskId,
+              agentId: taskAgentId,
+              dueAt: this.now() + SUBAGENT_SPAWN_GRACE_MS,
+              task,
+            });
+          }
         }
       }
       const wasRegistered = proj.tasks.get(taskId)?.registered === true;
@@ -500,30 +353,28 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
 
   protected projectTaskOutputTail(
     agentId: string,
-    state: Readonly<KapAgentState>,
+    state: Readonly<KapConvAgentState>,
     task: TranscriptTask,
   ): void {
     const tail = task.outputTail;
     if (!tail) return;
-    for (const frameState of state.frames.values()) {
-      const frame = frameState.frame;
-      if (frame.kind !== 'tool' || frame.taskId !== task.taskId) continue;
-      const toolCallId = idOf(frame.toolCallId);
-      if (!toolCallId) continue;
-      const line = lastLine(tail);
-      const proj = this.projection(agentId);
-      if (!line || proj.toolProgress.get(toolCallId) === line) continue;
-      proj.toolProgress.set(toolCallId, line);
-      const stepId = this.resolveStepId(state, frame.frameId);
-      const wireTurnId = stepId ? this.resolveTurnId(state, stepId) : undefined;
-      if (wireTurnId && this.isReplayTurn(agentId, state, wireTurnId)) return;
-      this.route(agentId, 'tool.progress', {
-        agentId,
-        turnId: wireTurnId ? this.ordinal(agentId, wireTurnId) : 0,
-        toolCallId,
-        update: { text: line },
-      });
-      return;
+    for (const turn of state.turns.values()) {
+      for (const item of turn.items.values()) {
+        if (item.type !== 'tool_call' || item.task_id !== task.taskId) continue;
+        const line = lastLine(tail);
+        const proj = this.projection(agentId);
+        if (!line || proj.toolProgress.get(item.item_id) === line) continue;
+        proj.toolProgress.set(item.item_id, line);
+        const wireTurnId = turn.header.turn_id;
+        if (this.isReplayTurn(agentId, state, wireTurnId)) return;
+        this.route(agentId, 'tool.progress', {
+          agentId,
+          turnId: this.ordinal(agentId, wireTurnId),
+          toolCallId: item.item_id,
+          update: { text: line },
+        });
+        return;
+      }
     }
   }
 
@@ -661,210 +512,12 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     this.projection(agentId).pendingSpawns.delete(taskId);
   }
 
-  /** `authoritative` 由**原始快照**是否带 `tasks` 数组决定（不是 store 里的空 Map）。
-   *  缺键只跳过反向清扫，前向补种本来就是空转；保留 `tasks: []`（旧形态/夹具）时的
-   *  清扫能力 —— 删掉的是「假权威」，不是清扫机制。 */
-  protected seedTasks(
-    agentId: string,
-    state: Readonly<KapAgentState>,
-    authoritative: boolean,
-  ): void {
-    const proj = this.projection(agentId);
-    const snapshot = new Map<string, TranscriptTask>();
-    for (const task of state.tasks.values()) {
-      const taskId = idOf(task.taskId);
-      if (taskId) snapshot.set(taskId, task);
-    }
-    for (const [taskId, task] of snapshot) {
-      if (!TERMINAL_TASK_STATES.has(task.state)) {
-        const taskAgentId = idOf(task.agentId) ?? taskId;
-        const ref = proj.parentRefs.get(taskAgentId);
-        if (task.kind === 'subagent' && !this.subagentView(taskAgentId).spawned) {
-          if (ref) this.spawnSubagent(agentId, task, ref);
-          else
-            proj.pendingSpawns.set(taskId, {
-              taskId,
-              agentId: taskAgentId,
-              dueAt: this.now() + SUBAGENT_SPAWN_GRACE_MS,
-            });
-        }
-        const detached = task.detached === undefined ? task.kind !== 'shell' : task.detached === true;
-        if (detached && !proj.tasks.get(taskId)?.registered) {
-          this.emitBackgroundStarted(agentId, task, taskAgentId, detached, ref);
-        }
-        proj.tasks.set(taskId, {
-          state: task.state,
-          stateReason: task.stateReason,
-          spawned: this.subagentView(taskAgentId).spawned,
-          spawnedWithoutRef: this.subagentView(taskAgentId).spawned && !ref,
-          registered: detached || proj.tasks.get(taskId)?.registered === true,
-          title: strOf(task.description) ?? taskId,
-          detached,
-          kind: task.kind,
-          agentId: taskAgentId,
-        });
-        continue;
-      }
-      const prev = proj.tasks.get(taskId);
-      const taskAgentId = idOf(task.agentId) ?? taskId;
-      if (
-        task.kind === 'subagent' &&
-        this.subagentView(taskAgentId).spawned &&
-        !this.subagentView(taskAgentId).terminal
-      ) {
-        this.emitSubagentTerminal(agentId, taskId, taskAgentId, task.state, {
-          title: strOf(task.description) ?? taskId,
-          detached: task.detached === true,
-          kind: task.kind,
-          resultSummary: task.resultSummary,
-          error: task.error,
-          usage: task.usage,
-          model: task.model,
-        });
-      }
-      const detached = task.detached === undefined ? task.kind !== 'shell' : task.detached === true;
-      // 与 processTask 同口径：已登记任务必须以终态结算，detached 缺失/报 false 的
-      // 快照帧不得把账本留在 alive>0（detached 只作首次登记的准入闸）。
-      if (prev?.registered) {
-        this.emitBackgroundTerminated(
-          agentId,
-          task,
-          taskAgentId,
-          detached,
-          proj.parentRefs.get(taskAgentId),
-          strOf(task.description) ?? taskId,
-        );
-      }
-      proj.tasks.set(taskId, {
-        state: task.state,
-        stateReason: task.stateReason,
-        spawned: this.subagentView(taskAgentId).spawned,
-        spawnedWithoutRef: false,
-        registered: false,
-        title: strOf(task.description) ?? taskId,
-        detached,
-        kind: task.kind,
-        agentId: taskAgentId,
-      });
-    }
-    // 2.5 恒走此早退：reset 快照缺 tasks 键时不清扫（见 seed 调用点注释）。
-    // 一次形态漂移就会把在跑任务全判 lost —— 这条早退是 G2 的前置拆雷。
-    if (!authoritative) return;
-    for (const [taskId, prev] of proj.tasks) {
-      if (snapshot.has(taskId) || TERMINAL_TASK_STATES.has(prev.state)) continue;
-      // 与 applyTaskList 同口径：未登记（前台/未进账本的子代理卡）不在这里收 ——
-      // 它们没有账本项要清，卡面由随后的 transcript 重放自愈；对它们排 lost 会把
-      // 重放出来的 completed 卡翻成 failed。只清扫**已登记**的缺席任务。
-      if (prev.registered !== true) continue;
-      // 快照里已消失的 running task：无论有没有子代理视图，都必须在 2s 后收尾。
-      proj.lostTasks.set(taskId, {
-        agentId: prev.agentId,
-        title: prev.title,
-        detached: prev.detached,
-        kind: prev.kind,
-        dueAt: this.now() + IDLE_SETTLE_GRACE_MS,
-      });
-    }
-  }
-
-  protected seedTodos(
-    agentId: string,
-    state: Readonly<KapAgentState>,
-    snapshotTodos: TranscriptTodo[],
-  ): void {
-    const proj = this.projection(agentId);
-    if (snapshotTodos.length === 0) {
-      // reset 快照的 todos 是权威集合：空集合要清空既有计划（最多一次）。
-      if (proj.todoKey !== undefined && proj.todoKey !== '[]') {
-        this.processTodo(agentId, state, { todoId: `snapshot-${agentId}`, items: [] });
-      }
-      return;
-    }
-    for (const todo of snapshotTodos) {
-      const todoId = idOf(todo.todoId) ?? `snapshot-${agentId}`;
-      this.processTodo(agentId, state, { ...todo, todoId });
-    }
-  }
-
-  protected seedInteractions(agentId: string, snapshot: TranscriptInteraction[]): void {
-    const proj = this.projection(agentId);
-    const present = new Map<string, string>();
-    const knownPending = [...proj.interactions.entries()].filter(([, state]) => state === 'pending');
-    proj.interactions.clear();
-    for (const interaction of snapshot) {
-      const id = idOf(interaction.interactionId) ?? idOf(asRecord(interaction)?.id);
-      if (!id) continue;
-      const state = strOf(interaction.state) ?? strOf(interaction.status) ?? 'pending';
-      present.set(id, state);
-      proj.interactions.set(id, state);
-      if (state !== 'pending') this.resolveInteractionOnce(agentId, id);
-    }
-    for (const [id] of knownPending) {
-      if (!present.has(id)) this.resolveInteractionOnce(agentId, id);
-    }
-    // 宿主本地的 pending 卡（扁平 interaction 帧建立，不在 proj.interactions）也要做差集。
-    this.deps.syncLocalInteractions?.(agentId, [...present.keys()]);
-  }
-
-  protected seedPrompts(
-    agentId: string,
-    state: Readonly<KapAgentState>,
-    meta: TranscriptMeta,
-  ): void {
-    if (agentId !== MAIN_AGENT_ID) return;
-    const phase = asRecord(asRecord(meta.agent)?.phase) ?? asRecord(state.phase);
-    const phaseTurn = idOf(phase?.turnId);
-    const activeTurnIds = new Set<string>();
-    for (const entry of state.turns.values()) {
-      if (entry.header.state === 'running' || entry.header.state === 'queued') {
-        activeTurnIds.add(entry.header.turnId);
-      }
-    }
-    if (phaseTurn) activeTurnIds.add(phaseTurn.startsWith('t') ? phaseTurn : `t${phaseTurn}`);
-    for (const prompt of state.prompts.values()) {
-      const status = strOf(prompt.status);
-      if (!status || !['completed', 'failed', 'aborted', 'cancelled'].includes(status)) continue;
-      const turnId = idOf(asRecord(prompt)?.turnId);
-      const matches = turnId !== undefined && activeTurnIds.has(turnId.startsWith('t') ? turnId : `t${turnId}`);
-      if (!matches) continue;
-      this.emitPromptTerminal(agentId, prompt.promptId, status, 'prompt');
-    }
-  }
-
-  protected armColdSkeleton(
-    agentId: string,
-    state: Readonly<KapAgentState>,
-    meta: TranscriptMeta,
-  ): void {
-    if (agentId !== MAIN_AGENT_ID) return;
-    const proj = this.projection(agentId);
-    const phase = asRecord(asRecord(meta.agent)?.phase) ?? asRecord(state.phase);
-    const kind = strOf(phase?.kind);
-    const activity = state.activity ?? meta.activity;
-    const running =
-      activity === 'turn' ||
-      kind === 'running' ||
-      kind === 'tool_call' ||
-      kind === 'retrying' ||
-      kind === 'awaiting_approval';
-    const turnId = idOf(phase?.turnId);
-    if (!running || !turnId) return;
-    const wireTurnId = turnId.startsWith('t') ? turnId : `t${turnId}`;
-    if (proj.startedTurns.has(wireTurnId)) return;
-    proj.skeleton = {
-      wireTurnId,
-      localTurn: this.deps.bindTranscriptTurn(agentId, wireTurnId),
-      originKind: 'user',
-    };
-  }
-
   protected override settleIdleTurns(agentId: string): void {
     const proj = this.projection(agentId);
     for (const [wireTurnId, turn] of [...proj.startedTurns]) {
       if (turn.originKind === 'user') continue;
       proj.startedTurns.delete(wireTurnId);
       proj.endedTurns.add(wireTurnId);
-      // 空闲差分收尾同属「回合消失」：不结清重试链，条目会停在 waiting 扣住队列。
       if (agentId === MAIN_AGENT_ID) this.cancelRetries(agentId, wireTurnId);
       this.emit('turn.ended', {
         agentId,
@@ -876,32 +529,21 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     }
   }
 
-  protected override handleRemoved(
-    agentId: string,
-    state: Readonly<KapAgentState>,
-    beforeTurns: Set<string>,
-  ): void {
+  protected override handleRemovedTurns(agentId: string, removedTurns: KapStoredTurn[]): void {
     const proj = this.projection(agentId);
-    const afterTurns = new Set(this.turnIds(state));
-    for (const wireTurnId of beforeTurns) {
-      if (afterTurns.has(wireTurnId)) continue;
+    for (const turn of removedTurns) {
+      const wireTurnId = turn.header.turn_id;
       const started = proj.startedTurns.get(wireTurnId);
       if (!started) continue;
       proj.startedTurns.delete(wireTurnId);
       proj.endedTurns.add(wireTurnId);
-      // 引擎侧回合被移除（归档/清理）也是「回合消失」，重试链一并撤销。
       if (agentId === MAIN_AGENT_ID) this.cancelRetries(agentId, wireTurnId);
       this.emit('turn.ended', {
         agentId,
-        turnId: this.ordinal(agentId, wireTurnId),
+        turnId: turn.header.ordinal ?? this.ordinal(agentId, wireTurnId),
         localTurn: started.localTurn,
         reason: 'cancelled',
       });
-    }
-    for (const [id, interactionState] of proj.interactions) {
-      if (interactionState === 'pending' && !state.interactions.has(id)) {
-        this.resolveInteractionOnce(agentId, id);
-      }
     }
   }
 
@@ -957,8 +599,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     for (const [agentId, proj] of this.agents) {
       for (const [taskId, pending] of [...proj.pendingSpawns]) {
         if (!forceDue && pending.dueAt > now) continue;
-        const state = this.deps.store.stateOf(agentId);
-        const task = state?.tasks.get(taskId);
+        const task = pending.task;
         if (!task || TERMINAL_TASK_STATES.has(task.state)) {
           proj.pendingSpawns.delete(taskId);
           continue;
@@ -970,40 +611,6 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
   }
 
   // ------------------------------------------------------------- retry 状态
-
-  protected override observePhaseRetry(
-    agentId: string,
-    proj: AgentProjection,
-    phase: Json | undefined,
-  ): void {
-    if (!phase) return;
-    const kind = strOf(phase.kind);
-    const stepId = idOf(phase.stepId);
-    if (kind === 'retrying' && stepId) {
-      this.scheduleRetry(agentId, proj, {
-        stepId,
-        wireTurnId: this.wireTurnOfPhase(phase),
-        retry: {
-          failedAttempt: numOf(phase.failedAttempt),
-          nextAttempt: numOf(phase.nextAttempt),
-          maxAttempts: numOf(phase.maxAttempts),
-          delayMs: numOf(phase.delayMs),
-          errorName: strOf(phase.errorName),
-          statusCode: numOf(phase.statusCode),
-        },
-        since: numOf(phase.since),
-      });
-    } else if (proj.lastPhaseKind === 'retrying' && (kind === 'running' || kind === 'tool_call') && stepId) {
-      this.startRetry(agentId, proj, stepId);
-    }
-    proj.lastPhaseKind = kind;
-  }
-
-  protected wireTurnOfPhase(phase: Json): string {
-    const turnId = idOf(phase.turnId);
-    if (!turnId) return 't0';
-    return turnId.startsWith('t') ? turnId : `t${turnId}`;
-  }
 
   protected override scheduleRetry(
     agentId: string,
@@ -1121,10 +728,6 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     }
   }
 
-  protected override phaseRetryOwnsStep(proj: AgentProjection, stepId: string): boolean {
-    return proj.lastPhaseKind === 'retrying' && proj.retries.hasStep(stepId);
-  }
-
   protected retryMessage(retry: TranscriptRetry): string | undefined {
     if (retry.errorMessage) return retry.errorMessage;
     if (retry.errorName && retry.statusCode !== undefined) {
@@ -1181,15 +784,21 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     });
   }
 
-  protected override emitTurnError(agentId: string, wireTurnId: string, turn: TranscriptTurn): void {
+  protected override emitTurnError(
+    agentId: string,
+    wireTurnId: string,
+    turn: ConversationTurnHeader,
+  ): void {
     if (agentId !== MAIN_AGENT_ID) return;
     const proj = this.projection(agentId);
-    const code = turn.wedged === true ? 'turn-wedged' : '';
+    const code = turn.error?.code ?? (turn.end_reason === 'filtered' || turn.end_reason === 'blocked' ? `turn.${turn.end_reason}` : '');
     const message =
-      strOf(turn.error) ??
-      (turn.wedged === true
-        ? this.l('上一回合异常中断（引擎标记 wedged）', 'Previous turn was interrupted abnormally (engine marked wedged)')
-        : '');
+      strOf(turn.error?.message) ??
+      (turn.end_reason === 'filtered'
+        ? this.l('输出被内容安全过滤截断', 'Output filtered by safety policy')
+        : turn.end_reason === 'blocked'
+          ? this.l('回合被策略阻断', 'Turn blocked by policy')
+          : '');
     if (!message && !code) return;
     const key = `${wireTurnId}:${code}:${message}`;
     if (proj.turnErrors.has(key)) return;
@@ -1201,10 +810,16 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       if (oldest !== undefined) proj.recentErrors.delete(oldest);
     }
     proj.recentErrors.add(recent);
+    const meta = mapKapNotice({
+      ...(code ? { code } : {}),
+      ...(turn.error?.retryable === undefined ? {} : { retryable: turn.error.retryable }),
+    });
     this.emit('error', {
       ...(code ? { code } : {}),
       message: message || code,
-      source: 'engine',
+      source: meta.source,
+      ...(turn.error?.retryable !== undefined ? { retryable: turn.error.retryable } : {}),
+      ...(meta.quotaExhausted ? { quotaExhausted: true } : {}),
     });
   }
 }

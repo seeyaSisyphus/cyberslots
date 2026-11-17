@@ -1,25 +1,27 @@
 /**
- * Kap wire 选路单测 —— kimi-code 2.5.0 基准（契约 505）。
+ * Kap wire 选路单测 —— kimi-code 2.6.0 Conversation v1 基准（契约 505）。
  *
- * 2.5.0 起只保留 v2：`/meta.server_version` 低于 2.5.0 → unsupported；
- * 版本缺失/失败时 `unknown` 是显式未决态，不得猜测旧版本或退回 legacy。
- * 2.5 的 `server_hello` 不再带 `max_event_buffer_size`；带 buffer 只说明对端旧。
+ * 2.6.0 起只保留 Conversation v1：`/meta.server_version` 低于 2.6.0 → unsupported；
+ * 收到旧服务端 `server_hello` / `code: 40930` → unsupported；版本缺失时 `unknown` 是
+ * 显式未决态，首条 Conversation / feed 帧到达后升级到 `v1`。
  */
 import { describe, expect, it } from 'vitest';
 
 import {
-  applyInboundEvidence,
-  buildSubscribeV2,
-  clampTranscriptSince,
-  decideV2Ack,
+  buildPong,
+  buildSubscribe,
+  buildUnsubscribe,
+  decideSubscribeResponse,
+  isAgentFeedFrame,
+  isControlResponseFrame,
+  isConversationFrame,
   isInteractionFrame,
-  isTranscriptFrame,
+  KAP_MIN_VERSION,
   nextWireGen,
   parseMajorMinor,
-  parseServerHello,
   parseVersionParts,
   selectKapWire,
-  type KapHello,
+  upgradeWireOnConvFrame,
   type KapServerMeta,
   type KapWireProfile,
 } from './kapWireProtocol';
@@ -28,14 +30,10 @@ function meta(serverVersion?: string, extra: Partial<KapServerMeta> = {}): KapSe
   return { serverVersion, capabilities: {}, fetchedAt: 1_700_000_000_000, ...extra };
 }
 
-const hello25: KapHello = { protocolVersion: 2 };
-const hello24: KapHello = { protocolVersion: 2, maxEventBufferSize: 1000 };
-
 describe('版本解析（只比 major.minor）', () => {
-  it('2.5.0 / 2.5.0-canary / 2.6 / 3.0 均解析成功', () => {
-    expect(parseMajorMinor('2.5.0')).toEqual({ major: 2, minor: 5 });
-    expect(parseMajorMinor('2.5.0-canary.20261030040529')).toEqual({ major: 2, minor: 5 });
-    expect(parseMajorMinor('2.6.1')).toEqual({ major: 2, minor: 6 });
+  it('2.6.0 / 2.6.2-canary / 3.0 均解析成功', () => {
+    expect(parseMajorMinor('2.6.0')).toEqual({ major: 2, minor: 6 });
+    expect(parseMajorMinor('2.6.2-canary.20261110040529')).toEqual({ major: 2, minor: 6 });
     expect(parseMajorMinor('3.0.0')).toEqual({ major: 3, minor: 0 });
   });
 
@@ -43,174 +41,169 @@ describe('版本解析（只比 major.minor）', () => {
     expect(parseVersionParts(undefined)).toBeUndefined();
     expect(parseVersionParts('')).toBeUndefined();
     expect(parseVersionParts('not-a-version')).toBeUndefined();
-    expect(parseVersionParts('2.5')).toMatchObject({ major: 2, minor: 5, patch: 0 });
+    expect(parseVersionParts('2.6')).toMatchObject({ major: 2, minor: 6, patch: 0 });
   });
 });
 
-describe('selectKapWire：2.5.0 基准', () => {
-  it('meta 2.5 + hello → v2/transcript/interaction', () => {
-    const wire = selectKapWire({ meta: meta('2.5.0'), hello: hello25, gen: 3 });
+describe(`selectKapWire：${KAP_MIN_VERSION} Conversation v1 基准`, () => {
+  it('meta 2.6.x → v1 / conversation / interaction', () => {
+    const wire = selectKapWire({ meta: meta('2.6.2'), gen: 3 });
     expect(wire).toMatchObject({
-      transport: 'v2',
-      events: 'transcript',
+      transport: 'v1',
+      events: 'conversation',
       interaction: 'interaction',
       source: 'meta',
       gen: 3,
-      serverVersion: '2.5.0',
+      serverVersion: '2.6.2',
+      majorMinor: { major: 2, minor: 6 },
     });
   });
 
-  it('meta 2.5 但 hello 未到 → unknown（等 hello，不提前订阅）', () => {
-    const wire = selectKapWire({ meta: meta('2.5.0'), gen: 3 });
-    expect(wire.transport).toBe('unknown');
-    expect(wire.events).toBeUndefined();
-    expect(wire.interaction).toBeUndefined();
+  it('meta 2.5.x / 2.4.x → unsupported', () => {
+    for (const ver of ['2.5.2', '2.4.1', '1.9.0']) {
+      const wire = selectKapWire({ meta: meta(ver), gen: 3 });
+      expect(wire.transport).toBe('unsupported');
+      expect(wire.serverVersion).toBe(ver);
+      expect(wire.events).toBeUndefined();
+    }
   });
 
-  it('meta 2.4.x → unsupported（即使 hello 仍带 legacy buffer）', () => {
-    const wire = selectKapWire({ meta: meta('2.4.1'), hello: hello24, gen: 3 });
+  it('legacyHello=true（收到 server_hello 或 40930）即使无 meta 也判 unsupported', () => {
+    const wire = selectKapWire({
+      meta: meta(undefined, { failure: 'timeout' }),
+      legacyHello: true,
+      gen: 3,
+    });
     expect(wire.transport).toBe('unsupported');
-    expect(wire.serverVersion).toBe('2.4.1');
-    expect(wire.events).toBeUndefined();
+    expect(wire.source).toBe('frame');
   });
 
-  it('meta 2.5 + 旧式 hello buffer 仍按 v2（buffer 只作旧 server 诊断）', () => {
-    const wire = selectKapWire({ meta: meta('2.5.0'), hello: hello24, gen: 3 });
-    expect(wire.transport).toBe('v2');
-  });
-
-  it('meta 失败 + hello 无 buffer → v2（2.5 握手形态）', () => {
-    const wire = selectKapWire({ meta: meta(undefined, { failure: 'timeout' }), hello: hello25, gen: 3 });
-    expect(wire).toMatchObject({ transport: 'v2', events: 'transcript', interaction: 'interaction', source: 'hello' });
-  });
-
-  it('meta 失败 + hello 带 buffer → unsupported（2.4 专有信号）', () => {
-    const wire = selectKapWire({ meta: meta(undefined, { failure: 'timeout' }), hello: hello24, gen: 3 });
-    expect(wire.transport).toBe('unsupported');
-    expect(wire.events).toBeUndefined();
-  });
-
-  it('meta/hello 都没有 → unknown', () => {
+  it('meta 缺失 / 超时 → unknown（允许发 subscribe，靠首帧或 response 判代）', () => {
     const wire = selectKapWire({ gen: 1 });
     expect(wire.transport).toBe('unknown');
+    expect(wire.events).toBe('conversation');
+    expect(wire.interaction).toBe('interaction');
     expect(wire.source).toBe('meta');
   });
 });
 
-describe('applyInboundEvidence：只升不降', () => {
-  const unknown: KapWireProfile = { transport: 'unknown', source: 'meta', gen: 1 };
+describe('upgradeWireOnConvFrame：unknown 只升不降', () => {
+  const unknown: KapWireProfile = {
+    transport: 'unknown',
+    events: 'conversation',
+    interaction: 'interaction',
+    source: 'meta',
+    gen: 1,
+  };
 
-  it('interaction 帧把 unknown 升到 interaction', () => {
-    const next = applyInboundEvidence(unknown, { type: 'interaction', kind: 'approval' });
-    expect(next.interaction).toBe('interaction');
-    expect(next.source).toBe('frame');
+  it('Conversation / feed 帧把 unknown 升到 v1', () => {
+    const next = upgradeWireOnConvFrame(unknown);
+    expect(next).toMatchObject({
+      transport: 'v1',
+      events: 'conversation',
+      interaction: 'interaction',
+      source: 'frame',
+      gen: 1,
+    });
   });
 
-  it('transcript.reset 把 unknown 升到 v2/transcript/interaction', () => {
-    const next = applyInboundEvidence(unknown, { type: 'transcript.reset' });
-    expect(next).toMatchObject({ transport: 'v2', events: 'transcript', interaction: 'interaction' });
-  });
-
-  it('legacy 事件不构成降级证据', () => {
-    expect(applyInboundEvidence(unknown, { type: 'turn.started' })).toBe(unknown);
-    expect(applyInboundEvidence(unknown, { type: 'event.approval.requested' })).toBe(unknown);
-  });
-
-  it('已是 v2 时重复帧不改变对象', () => {
-    const v2: KapWireProfile = { transport: 'v2', events: 'transcript', interaction: 'interaction', source: 'meta', gen: 2 };
-    expect(applyInboundEvidence(v2, { type: 'transcript.ops' })).toBe(v2);
-    expect(applyInboundEvidence(v2, { type: 'interaction', kind: 'question' })).toBe(v2);
+  it('已是 v1 或 unsupported 时不改变对象', () => {
+    const v1: KapWireProfile = {
+      transport: 'v1',
+      events: 'conversation',
+      interaction: 'interaction',
+      source: 'meta',
+      gen: 2,
+    };
+    const unsupported: KapWireProfile = { transport: 'unsupported', source: 'frame', gen: 2 };
+    expect(upgradeWireOnConvFrame(v1)).toBe(v1);
+    expect(upgradeWireOnConvFrame(unsupported)).toBe(unsupported);
   });
 });
 
-describe('buildSubscribeV2 / watermark clamp', () => {
-  it('出站 transcript 固定通配 delta，transcript_since 只带具体 agentId', () => {
-    const frame = buildSubscribeV2('sess-1', { main: 12, 'sub-1': 4 }, 'req-1');
-    expect(frame).toEqual({
-      type: 'subscribe_v2',
-      id: 'req-1',
-      payload: {
-        session_id: 'sess-1',
-        transcript: { '*': 'delta' },
-        transcript_since: { main: 12, 'sub-1': 4 },
-      },
+describe('buildSubscribe / buildUnsubscribe / buildPong', () => {
+  it('buildSubscribe：缺省省略 agent_ids，有有效 agentIds 时过滤空串原样带上', () => {
+    expect(buildSubscribe('sess-1', 'req-1')).toEqual({
+      type: 'subscribe',
+      request_id: 'req-1',
+      session_id: 'sess-1',
+    });
+    expect(buildSubscribe('sess-1', 'req-2', ['main', '', 'sub-1'])).toEqual({
+      type: 'subscribe',
+      request_id: 'req-2',
+      session_id: 'sess-1',
+      agent_ids: ['main', 'sub-1'],
     });
   });
 
-  it('过滤通配符/0/负数/非有限值；lastSeen 取 min 并向下取整', () => {
-    expect(
-      clampTranscriptSince({ '*': 9, main: 12, child: 0, bad: -1, nan: Number.NaN }, { main: 8 }),
-    ).toEqual({ main: 8 });
-    expect(clampTranscriptSince({ main: 12.9 }, { main: 100 })).toEqual({ main: 12 });
-  });
-
-  it('空 watermark 不建 transcript_since 键', () => {
-    expect(buildSubscribeV2('s', {}, 'r').payload).toEqual({
-      session_id: 's',
-      transcript: { '*': 'delta' },
+  it('buildUnsubscribe 与 buildPong 形状对齐 2.6 协议', () => {
+    expect(buildUnsubscribe('sess-1', 'req-3', ['sub-1'])).toEqual({
+      type: 'unsubscribe',
+      request_id: 'req-3',
+      session_id: 'sess-1',
+      agent_ids: ['sub-1'],
     });
+    expect(buildPong()).toEqual({ type: 'pong' });
   });
 });
 
-describe('decideV2Ack', () => {
-  const base = { sessionId: 'sess-1', subscribeRetries: 0, now: 40_000, lastResyncAt: 0 };
-
-  it('accepted → accepted', () => {
-    expect(decideV2Ack({ ...base, payload: { accepted: ['sess-1'] } })).toMatchObject({
-      action: 'accepted',
-      recoverCold: false,
-    });
-  });
-
-  it('not_found → none + recoverCold', () => {
-    expect(decideV2Ack({ ...base, payload: { not_found: ['sess-1'] } })).toMatchObject({
-      action: 'none',
-      recoverCold: true,
-    });
-  });
-
-  it('无 accepted/not_found：首次重试，第二次 reject', () => {
-    expect(decideV2Ack({ ...base, payload: {} }).action).toBe('retry-subscribe');
-    expect(decideV2Ack({ ...base, subscribeRetries: 1, payload: {} }).action).toBe('reject');
-  });
-
-  it('resync_required 30s 内只认一次', () => {
-    expect(decideV2Ack({ ...base, payload: { accepted: ['sess-1'], resync_required: ['sess-1'] } }).resync).toBe(true);
+describe('decideSubscribeResponse', () => {
+  it('code=0 → accepted', () => {
     expect(
-      decideV2Ack({
-        ...base,
-        now: 20_000,
-        lastResyncAt: 10_000,
-        payload: { accepted: ['sess-1'], resync_required: ['sess-1'] },
-      }).resync,
-    ).toBe(false);
+      decideSubscribeResponse({ code: 0, subscribeRetries: 0, sessionFoundInTurns: false }),
+    ).toEqual({ action: 'accepted' });
+  });
+
+  it('code=40401：首次或已有 turns 证据重试；二次且无证据 → session-not-found', () => {
+    expect(
+      decideSubscribeResponse({ code: 40401, subscribeRetries: 0, sessionFoundInTurns: false }),
+    ).toEqual({ action: 'retry-subscribe' });
+    expect(
+      decideSubscribeResponse({ code: 40401, subscribeRetries: 1, sessionFoundInTurns: true }),
+    ).toEqual({ action: 'retry-subscribe' });
+    expect(
+      decideSubscribeResponse({ code: 40401, subscribeRetries: 1, sessionFoundInTurns: false }),
+    ).toEqual({ action: 'session-not-found' });
+  });
+
+  it('code=40930 → unsupported', () => {
+    const decision = decideSubscribeResponse({
+      code: 40930,
+      msg: 'unsupported',
+      subscribeRetries: 0,
+      sessionFoundInTurns: false,
+    });
+    expect(decision).toEqual({ action: 'unsupported', reason: 'unsupported' });
+  });
+
+  it('其它非 0 码：首次 retry-subscribe，二次 reject', () => {
+    expect(
+      decideSubscribeResponse({ code: 50000, msg: 'boom', subscribeRetries: 0, sessionFoundInTurns: false }),
+    ).toEqual({ action: 'retry-subscribe' });
+    expect(
+      decideSubscribeResponse({ code: 50000, msg: 'boom', subscribeRetries: 1, sessionFoundInTurns: false }),
+    ).toEqual({ action: 'reject', reason: 'boom' });
   });
 });
 
 describe('帧守卫', () => {
-  it('transcript.reset/ops 需要 payload.type/agent_id/对应载荷', () => {
-    expect(
-      isTranscriptFrame({
-        type: 'transcript.reset',
-        payload: { type: 'transcript.reset', agent_id: 'main', snapshot: {} },
-      }),
-    ).toBe(true);
-    expect(
-      isTranscriptFrame({
-        type: 'transcript.ops',
-        payload: { type: 'transcript.ops', agent_id: 'main', ops: [] },
-      }),
-    ).toBe(true);
-    expect(
-      isTranscriptFrame({
-        type: 'transcript.ops',
-        payload: { type: 'transcript.ops', agent_id: 'main' },
-      }),
-    ).toBe(false);
-    expect(isTranscriptFrame({ type: 'transcript.ops', payload: {} })).toBe(false);
+  it('识别 Conversation v1 帧与 feed 帧及控制 response 帧', () => {
+    expect(isConversationFrame({ type: 'turns', turns: [] })).toBe(true);
+    expect(isConversationFrame({ type: 'item.delta', delta: 'hi' })).toBe(true);
+    expect(isConversationFrame({ type: 'transcript.ops' })).toBe(false);
+
+    expect(isAgentFeedFrame({ type: 'agent' })).toBe(true);
+    expect(isAgentFeedFrame({ type: 'usage' })).toBe(true);
+    expect(isAgentFeedFrame({ type: 'goal' })).toBe(true);
+    expect(isAgentFeedFrame({ type: 'todo' })).toBe(true);
+    expect(isAgentFeedFrame({ type: 'turns' })).toBe(false);
+
+    expect(isControlResponseFrame({ type: 'response', request_id: 'r1', code: 0 })).toBe(true);
+    expect(isControlResponseFrame({ type: 'response', request_id: 'r1' })).toBe(false);
+    expect(isControlResponseFrame({ type: 'ack', id: 'r1', code: 0 })).toBe(false);
   });
 
-  it('interaction 是扁平帧，pending 必须有 request', () => {
+  it('interaction 是扁平帧，须具备有效 interaction_id / status / kind', () => {
     expect(
       isInteractionFrame({
         type: 'interaction',
@@ -223,7 +216,7 @@ describe('帧守卫', () => {
     expect(
       isInteractionFrame({
         type: 'interaction',
-        interaction_id: 'int-1',
+        interaction_id: '',
         status: 'pending',
         kind: 'approval',
       }),
@@ -240,15 +233,7 @@ describe('帧守卫', () => {
   });
 });
 
-describe('握手/代次纯判定', () => {
-  it('parseServerHello 记录 protocol_version 与旧 server 的 buffer 诊断', () => {
-    expect(parseServerHello({ payload: { protocol_version: 2 } })).toEqual({ protocolVersion: 2 });
-    expect(parseServerHello({ payload: { protocol_version: 2, max_event_buffer_size: 1000 } })).toEqual({
-      protocolVersion: 2,
-      maxEventBufferSize: 1000,
-    });
-  });
-
+describe('代次纯判定', () => {
   it('nextWireGen：首连取 server.gen，端口换代/同端口换进程 +1', () => {
     expect(nextWireGen({ wireGen: -1, serverGen: 4 })).toBe(4);
     expect(nextWireGen({ wireGen: 4, serverGen: 4 })).toBe(4);

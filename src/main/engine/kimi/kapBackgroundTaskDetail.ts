@@ -43,10 +43,10 @@ export function kapBackgroundTaskDetailId(taskId: string): string {
   return `${DETAIL_ID_PREFIX}${taskId}`;
 }
 
-/** KAP `task.kind`（`process` / `agent` / …）→ 统一 rail kind。 */
+/** KAP `task.kind`（`process`/`shell` / `agent`/`subagent` / …）→ 统一 rail kind。 */
 export function kapBackgroundTaskKind(kind: unknown): BackgroundTaskKind {
   const raw = str(kind);
-  if (raw === 'agent') return 'subagent';
+  if (raw === 'agent' || raw === 'subagent') return 'subagent';
   if (raw === 'process' || raw === 'shell') return 'shell';
   return 'job';
 }

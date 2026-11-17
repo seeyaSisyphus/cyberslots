@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent, KimiCatalogModel } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
+import type { ConversationWsFrame, KapControlResponseFrame, KapFeedFrame } from './kapTranscriptTypes';
 import { KAP_GLOBAL_SESSION_ID, KapWsClient, type KapWsClientHost } from './kapWsClient';
 import type { KimiWireSocket } from './wireSocket';
 
@@ -46,7 +47,9 @@ function createWsHarness(opts?: {
   const audits: string[] = [];
   const taskFrames: Json[] = [];
   const taskListFrames: Json[] = [];
-  const acks: Array<{ id: string; code: number | undefined }> = [];
+  const convFrames: ConversationWsFrame[] = [];
+  const feedFrames: KapFeedFrame[] = [];
+  const responses: Array<{ id: string; code: number }> = [];
   const terminated: boolean[] = [];
   let genChanges = 0;
   let sendSubCalls = 0;
@@ -62,7 +65,7 @@ function createWsHarness(opts?: {
         gen: 1,
       }),
       fetchServerMeta: async () => ({
-        serverVersion: opts?.serverVersion ?? '2.5.0',
+        serverVersion: opts?.serverVersion ?? '2.6.2',
         serverId: opts?.serverId ?? 'srv-1',
         startedAt: '2026-10-01T00:00:00Z',
         capabilities: {},
@@ -73,14 +76,15 @@ function createWsHarness(opts?: {
     isDisposed: () => false,
     api: opts?.api ?? (async () => ({})),
     feedWatchdog: () => undefined,
-    onAck: (_payload, id, code) => acks.push({ id, code }),
+    onControlResponse: (msg: KapControlResponseFrame) =>
+      responses.push({ id: msg.request_id, code: msg.code }),
     resetSubscriptions: () => undefined,
     sendSubscriptions: () => {
       sendSubCalls += 1;
     },
     onInteractionFrame: () => undefined,
-    onTranscriptReset: () => undefined,
-    onTranscriptOps: () => undefined,
+    onConversationFrame: (msg) => convFrames.push(msg),
+    onAgentFeedFrame: (msg) => feedFrames.push(msg),
     onTaskFrame: (m) => taskFrames.push(m),
     onTaskListFrame: (m) => taskListFrames.push(m),
     onWorkChanged: () => undefined,
@@ -117,7 +121,9 @@ function createWsHarness(opts?: {
     audits,
     taskFrames,
     taskListFrames,
-    acks,
+    convFrames,
+    feedFrames,
+    responses,
     terminated,
     getGenChanges: () => genChanges,
     getSendSubCalls: () => sendSubCalls,
@@ -125,38 +131,57 @@ function createWsHarness(opts?: {
   };
 }
 
-describe('KapWsClient', () => {
-  it('refreshWireProfile 识别合法 2.5.0 server 并拒绝旧版本', async () => {
-    const okHarness = createWsHarness({ serverVersion: '2.5.1' });
+describe('KapWsClient (Conversation v1)', () => {
+  it('refreshWireProfile 识别 2.6.x server 并拒绝 < 2.6.0 旧版本', async () => {
+    const okHarness = createWsHarness({ serverVersion: '2.6.2' });
     await expect(
       okHarness.client.refreshWireProfile({ origin: 'http://127.0.0.1:9', token: 't', gen: 1 }, 'start'),
     ).resolves.toBe(false);
-    // server_hello 未到前 transport 为 unknown，收到 server_hello 后切到 v2
-    expect(okHarness.client.wire?.transport).toBe('unknown');
-    expect(okHarness.client.wire?.majorMinor).toEqual({ major: 2, minor: 5 });
-    okHarness.client.onWsMessage({ type: 'server_hello', payload: { protocol_version: 2 } });
-    expect(okHarness.client.wire?.transport).toBe('v2');
+    expect(okHarness.client.wire?.transport).toBe('v1');
+    expect(okHarness.client.wire?.majorMinor).toEqual({ major: 2, minor: 6 });
 
-    const oldHarness = createWsHarness({ serverVersion: '2.4.0' });
+    const oldHarness = createWsHarness({ serverVersion: '2.5.2' });
     await expect(
       oldHarness.client.refreshWireProfile({ origin: 'http://127.0.0.1:9', token: 't', gen: 1 }, 'start'),
-    ).rejects.toThrow(/2\.5\.0/);
+    ).rejects.toThrow(/2\.6\.0/);
   });
 
-  it('onWsMessage 分发 task / task.list / ack / ping 及匹配会话的全局归档终态', () => {
+  it('onWsMessage 分发 conversation / feed / task / task.list / response / 裸 pong 及匹配会话的全局归档终态', () => {
     const h = createWsHarness();
     const sock = new FakeWsSocket();
     h.client.ws = sock;
 
-    h.client.onWsMessage({ type: 'ping', payload: { ts: 123 } });
-    expect(sock.sent).toEqual([{ type: 'pong', payload: { ts: 123 } }]);
+    h.client.onWsMessage({ type: 'ping' });
+    expect(sock.sent).toEqual([{ type: 'pong' }]);
 
     h.client.onWsMessage({ type: 'task', task_id: 't1' });
     h.client.onWsMessage({ type: 'task.list', tasks: [] });
-    h.client.onWsMessage({ type: 'ack', id: 'sub-1', code: 0, payload: {} });
+    h.client.onWsMessage({ type: 'response', request_id: 'sub-1', code: 0 });
+    h.client.onWsMessage({
+      type: 'turns',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-16T00:00:00Z',
+      turns: [],
+      has_more: false,
+    });
+    h.client.onWsMessage({
+      type: 'agent',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-16T00:00:00Z',
+      status: 'idle',
+      compacting: false,
+      plan_mode: false,
+      swarm_mode: false,
+      tower_mode: false,
+    });
+
     expect(h.taskFrames).toHaveLength(1);
     expect(h.taskListFrames).toHaveLength(1);
-    expect(h.acks).toEqual([{ id: 'sub-1', code: 0 }]);
+    expect(h.responses).toEqual([{ id: 'sub-1', code: 0 }]);
+    expect(h.convFrames).toHaveLength(1);
+    expect(h.feedFrames).toHaveLength(1);
 
     // 不匹配的全局归档不触发终止；匹配的触发
     h.client.onWsMessage({
@@ -173,7 +198,7 @@ describe('KapWsClient', () => {
     expect(h.terminated).toEqual([true]);
   });
 
-  it('connectWs 完成 client_hello/server_hello 握手且 recoverColdSubscription 超过 2 次后终止会话', async () => {
+  it('connectWs open 直接发送订阅并于 response 收敛；遇到 40930 或 server_hello 拒连；recoverColdSubscription 超 2 次终止', async () => {
     const h = createWsHarness();
     await h.client.refreshWireProfile({ origin: 'http://127.0.0.1:9', token: 't', gen: 1 }, 'start');
     h.client.server = { origin: 'http://127.0.0.1:9', token: 't', gen: 1 };
@@ -181,16 +206,24 @@ describe('KapWsClient', () => {
     const connecting = h.client.connectWs();
     const sock = h.getSocket()!;
     sock.emitFrame('open');
-    expect(sock.sent[0]?.type).toBe('client_hello');
-    sock.emitFrame('message', JSON.stringify({ type: 'server_hello', payload: { protocol_version: 2 } }));
-    await connecting;
     expect(h.getSendSubCalls()).toBe(1);
+    sock.emitFrame('message', JSON.stringify({ type: 'response', request_id: 'sub-1', code: 0 }));
+    await connecting;
 
     await h.client.recoverColdSubscription();
     await h.client.recoverColdSubscription();
     await h.client.recoverColdSubscription();
-    expect(h.audits).toContain('v2-session-not-found');
+    expect(h.audits).toContain('v1-session-not-found');
     expect(h.events.some((e) => e.type === 'error')).toBe(true);
     expect(h.terminated).toEqual([false]);
+
+    // 40930 → 拒绝旧服务端
+    const legacyHarness = createWsHarness();
+    legacyHarness.client.server = { origin: 'http://127.0.0.1:9', token: 't', gen: 1 };
+    const legConnecting = legacyHarness.client.connectWs();
+    const legSock = legacyHarness.getSocket()!;
+    legSock.emitFrame('open');
+    legSock.emitFrame('message', JSON.stringify({ type: 'response', request_id: 'r1', code: 40930 }));
+    await expect(legConnecting).rejects.toThrow(/2\.6\.0/);
   });
 });
