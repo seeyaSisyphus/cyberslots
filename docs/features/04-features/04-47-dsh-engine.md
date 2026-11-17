@@ -181,6 +181,8 @@
 ## ⏳ dsh 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，但受上游字段缺失所限留有降级；**每次 dsh 升级时必须逐条复核**，上游补齐即可摘除并改走真值。
+>
+> **0.2.2-rc.3 复核结论（2026-11-17，逐条读安装包 `lib/types`）**：① goal 快照仍只有 `createdAt` / `updatedAt`（无活跃时长）；② `SubagentCatalogEntry` 仍只有 `{id, createdAt, mode, label, name}`（`name` 已在 `0.2.2-alpha.3` 接好，`agentType` 仍无源），新增的 `SubagentTimingProjection{settledMs, …}` 只解决计时、不解决角色名；③ `ModelCatalogModel` 仍无 `contextWindow`（只多了 `badge`）；④ 仍无会话删除 / 废弃端点（`session/*` 全量列举无 delete/remove 命令），`job/kill` / `job/list` 仍只在 host 侧（`typert.host.js`）、**client remote 零方法**，即客户端可达的 job 取消面仍未开；⑤ `dsh-session` 仍只有 `assertSystemHeadRewrite`、**无** `assertSystemHeadAdmission`。即第 1–5 条**全部保持挂账**，另新增第 6 条（bash 后台 job 未进后台账本）。
 
 - **[ ] 1. goal 累计活跃时长（`activeMs` / `activeSeconds` 之类）是否出现** —— 影响「goal 耗时」的暂停排除精度。
   - **现状**：dsh 的 goal 快照只有 `createdAt`（创建时刻）与 `updatedAt`（**最近一次 mutation** 时刻），**没有累计活跃时长**。本程序据此用 `@shared/goalDuration` 的 `advanceGoalClock` 在**进程内**做暂停感知累计（只算活跃、暂停/中断不计入），三处共用同一份：桌面 `GoalBar`、手机 `GoalStatusPill`、主进程完成公告（`SessionManager.goalClocks`，见契约 263）。
@@ -217,6 +219,11 @@
   - **现状**：本机安装的 dsh 0.2.0-rc.2 **没有**写侧 guard（只有 `assertSystemHeadRewrite`），恢复无头会话时会把系统提示写坏，下一次冷读由 `dshRepair` 自愈；源码树 0.2.1-rc.2 已加 `assertSystemHeadAdmission`。带 guard 的引擎上，「surface 非空 + 无头 + 尚无 `system/message`」的日志会在写入时被拒（日志保持合法、不 corrupt），而自愈只在冷读失败且**已出现** `system/message` 时触发 → 这类会话会持续报错但**不触发修复**。
   - **升级后怎么做**：确认安装版本是否含 `assertSystemHeadAdmission`；若含，评估把自愈触发面扩到「surface 非空 + 无头」（补空头本身是合法操作，但仍必须只在冷读/写入失败后动手、保留备份、失败回滚），或在会话启动失败文案里给出可操作提示；摘除本条时同步更新本节与「存量砖化日志的一次性自愈」的边界描述。
 
+- **[ ] 6. `bash run_in_background` 的后台任务是否接进跨引擎后台账本**（2026-11-17 挂账，升级录制时发现） —— 影响后台 rail 的完整性与后台用完量兜底。
+  - **现状**：`DshAdapter` 的 `BackgroundLedger` 只认 `subagent` 与 `workflow` 两类后台运行（靠 `subagent/catalog` 与 `tool-workflow/*` 认领）；`bash` 工具的 `run_in_background` 走引擎侧 job 注册表（`job/registered` / `job/settled` 持久事件 + 结算后以 `user/message`（sourceKind `tool-jobs`）投回会话），适配器对这两条事件**零订阅** → 这类后台任务**不点亮后台 rail、不参与 dispose 前的用量兜底**（`compatAudit` 只把它们当已静默事件）。`0.2.2-rc.3` 录制 background 场景时实测：prompt 让模型跑 bash 后台任务时 agent 会一直等到任务结束（回合收不了尾、录制超时），故录制侧改走 `workflow` 取证 —— 这只是**取证通道**的变化，不是账本已接。
+  - **为何未本批接**：job 生命周期与 `tool-workflow/*` 不同源（job 有自己的 `jobId` / `owner` / 状态机），需先把 `background.task.upsert` / `background.task.settled` 与 rail 行文案的映射定下来，并补一条只跑「bash 后台任务」的定向用例；否则会把「后台任务已结束」与「回合已结束」两件事混成一行。
+  - **升级后怎么做**：若某代 dsh 把 job 生命周期并入 `tool-workflow/*` 或提供 `job/follow` 的 client Remote（rc.3 仍无），则① `protocol.ts` 归一 `job/registered` / `job/settled` 的稳定字段；② `BackgroundLedger` 增一类 key 并在 `dispose()` 前结算；③ 补定向用例（job 开→关、job 被取消两条）；④ 录制器 background 场景可回归 bash 取证。
+
 ## 宿主父死清理与换代互斥（2026-11-06，功能设计遗漏补齐）
 
 - **背景与根因**：用户手机端发送 dsh 消息持续报 `session "…" is already owned by an active write handle`。本机主日志显示 2026-11-05 21:23 启动的 dsh web 没有随主进程退出，21:42 新主进程又启动第二个宿主；旧宿主继续持有会话写句柄，新宿主恢复同一会话时被 dsh 的单写者锁拒绝（`session/writer-held`）。属**功能设计遗漏**：生命周期只规划了「正常退出时树杀」，漏了主进程崩溃 / 热重启后的子进程自清理，以及换代时「旧宿主必须死透」的互斥。
@@ -237,5 +244,25 @@
 - **④ 回归锚点** —— `dshHostRegistry.test.ts` 9 例（活实例不杀、owner 消失即回收、owner PID 被复用仍按身份识别、身份不可读保守跳过、server PID 被复用只清陈旧台账、回收失败不删台账、损坏台账只报失败，**外加真实 Linux 进程：主进程与看门狗同死后仍按台账回收 server**）；`dshParentWatchdog.test.ts` 增「父进程被 SIGKILL 后按 PID 探活回收」；`DshAdapter.writerRecovery.test.ts` 7 例（含**真实 `DshAdapter.runTurn` 端到端两条**：回收后同一回合继续、活实例占用给提示并收尾）；`DshServerHost.error.test.ts` 增「严格模式阻止新宿主接管」「reset 不提前注销台账」；`quitFlow.test.ts` 增「restart 免确认但仍执行清理」。
 - **⑤ 验证** —— 定向 `npx vitest run src/main/engine/dsh src/main/quitFlow.test.ts src/main/ipc.application.test.ts src/main/platform/autostart.ipc.test.ts test/crossEndApplication.contract.test.ts` **39 文件 / 479 例通过、1 跳过**；`npm run typecheck`（node / web / mobile / tests 及治理门禁）、`npm run lint`、`npm run build` 全通过；`arch-budget-guard` 通过（`DshAdapter.ts` branches 690 < 基线 691、bytes 226885 < 基线 227009，未上调任何基线）。按契约 417 **未跑全量**。现场处置：已确认持锁的两个旧 `dsh web` 进程组经授权结束，并实测该会话 `session.lock` 可再次获取。**待用户实测**：用本次代码重新打包并启动后，原 DSH 会话连续发送、托盘重启后再发送，均不再出现 `active write handle`；人为强杀应用与看门狗后重启，下一代应自动回收旧 server 并续用同一会话。
 - **行为口诀**：**「台账记宿主，身份认本人；只杀真孤儿，回收等退净；重启先清理，写锁只重试一次；活锁不抢，删锁等于毁」**。
+
+## 0.2.2-rc.3 升级对接与认证晋级（2026-11-17，Class A 协议增量 + 功能设计遗漏补齐）
+
+- **范围与判据**：`0.2.2-rc.1` → `0.2.2-rc.3`（npm `next` 通道；`latest` 反而停在更旧的 `rc.1`，故一键升级只走 `next` 并钉本次查到的版本）。判据结论：**Class A 全增量 + 两处功能设计遗漏补齐**（录制裁具只覆盖旧工具通道、后台账本覆盖而不全），适配器主解码路径不需要改。
+- **① 协议侦察（rc.1 vs rc.3，逐包 `lib/types` 与 `typert.remote-client.d.ts` 对照）**：
+  - 新增投影：`agentTeam`（`{enabled, tasks}`）、`conversationContinuation`、`subagentTiming`（`settledMs` + 当前 open turn 上界）；`request/header` 增 `adapterDefaults.reasoningEffort`。
+  - 工具 schema：`send_message` 的 `agent_id` + `scope`（含 enum）合并为 `agent` —— 适配器不读工具入参 schema，零改动。
+  - 新增事件：会话事件 `team/mode`、宿主广播 `web/providers-changed`。
+  - 仅值字段：`usage` 增 `cacheReadTokens` / `cacheWriteTokens`；`replayState.blocks[].signature` 取代 `thinkingSignature`；`replayState.response` 精简为 `{provider, model}` 并新增 `sessionId` / `sessionFormatVersion` / `throughSeq`。
+  - 结论：宽容解析（未知字段跳过、缺字段默认）两代通吃，**只补两条白名单**。
+- **② 解码静默白名单（`src/main/engine/dsh/dshNormalize.ts` / `protocol.wire.test.ts`）** —— `team/mode` 进 `KNOWN_IGNORED_SESSION_EVENTS`、`web/providers-changed` 进 `KNOWN_IGNORED_EMITS`；否则每次团队开关变更 / 宿主广播都落 `unknown` 并刷 compatAudit（本次 17 场景录制的全量事件清单实测出现这两类）。新增 1 例单测钉住「返回 `null`、不进审计」。
+- **③ approval 录制改 `write` 越界提权（`scripts/engine-wire-recorder.mjs`）** —— 旧提示让模型用 `bash` 做越界写并带 `sandbox_permissions` 重试，实测两重阻断：本机 `zh_CN` locale 下沙箱回「权限不够」，不命中 `dsh-sandbox-local` 的英文 `permission denied` 特征（不进入提权态）；默认代理模型会把 `bash` 的 `sandbox_permissions` 参数裁掉。新提示改走原生 `write` 越界写 → `FS_SANDBOX_DENIED` → 同一次 `write` 带 `danger-full-access` 重试 → 真实 `approval/asked`（`toolName: "write"`）。`test/snapshot/dsh.replay.test.ts` 的 `approval.toolName` 断言由 `'bash'` 放宽为 `['bash','write']`（两代录制都成立，不降断言强度）。
+- **④ background 录制改 `workflow`** —— 旧提示（bash `run_in_background`）在 rc.3 下会让 agent 等任务结束、回合迟迟不收尾（录制超时），且后台账本不认 bash job（见挂账第 6 条）。新提示改用原生 `workflow` + `run_in_background: true`，实测 `background.status{alive:1}` → `tool-workflow/run-start` → `agent-start` → `run-end` → `turn/end` 全链路可录，双次方差 `0`。
+- **⑤ `basic-turn` 夹具按职责标 `driverType`（同上）** —— 录制恒标 `'production-composition'`（`productionComposition.smoke` 正按该夹具回放生产装配），不再靠 `engine-recorders/engines` 的默认值隐式兜底。
+- **⑥ 晋级工具链小修（`scripts/engine-doctor.mjs`）** —— `--scenarios` 校验集合并入 `SCENARIO_NAMES`（台账已登记的 `assistant-stream-text` / `snapshot-projections` / `tool-result-v4` 等不再被判非法；此前不显式带 `--scenarios` 只会跑 14 个，而台账里 rc.1 登记的是 17 个）；`--accept-structural-change` 理由随评估参数透传，`--evaluate` 单独跑仍阻断。
+- **⑦ 17 场景原子晋级** —— 显式 17 场景双录（结构差异逐条审阅：`agent` schema 迁移、新增投影 / `adapterDefaults` / usage 字段、`replayState` 精简）后 staging 重算 `expected.json` 落盘；rc.1 全 17 场景归档至 `test/snapshots/_archive/dsh/0.2.2-rc.1/`、`rollbackCompatible: true`；台账 rc.1 → `superseded`、rc.3 `live`（带逐场景结构计数），清单改 `dsh: ['0.2.2-rc.3']`，覆盖总表 17 格版本号同步（112 格零漂移）。
+- **⑧ 认证正例同步** —— `src/shared/engineCertification.test.ts` 与 `EngineCliVersionSection.test.tsx` 的 dsh 正例改 `0.2.2-rc.3`；`0.2.2` / `0.2.2-rc.1` / `0.2.2-rc.2` 仍为 `uncertified`（预发布尾巴不同即不同构建）。
+- **⑨ 本机全局 CLI 受控升级与真机实测** —— 先确认 `dsh web --port <port>` 无在途回合再优雅停止，按引擎 spec 的包名与 `--allow-scripts` 清单执行 `npm i -g --prefix <npm 全局根> @deepseek-ai/dsh@0.2.2-rc.3`（`dsh --version` 与包 `version` 均实测 `0.2.2-rc.3`）；随后**不带候选目录**跑真机：`engine-wire-recorder --engine dsh --preflight` 通过；`basic-turn`（59 帧）/ `edit`（251 帧）经真实 `DshServerHost` 拉起 `dsh web` 完成模型与文件编辑回合，`CS_SNAPSHOT=eval` 回放 2/2 通过；`resolveDsh` 运行时探针返回 `probedVersion=0.2.2-rc.3` / `handoverAvailable=true` / `certifiedState=certified`。未触碰 `dist/`（桌面安装包内置清单需重新打包才跟上）。
+- **⑩ 验证** —— 17 场景双录方差全部 `0`（`inconclusive: false`）；`npx vitest run --dir src/main/engine/dsh` **43 文件 / 492 例**、`engineCertification.snapshots` / `engineScenarioCoverage` / `dsh.replay` / `publicPipeline.dsh` **4 文件 / 62 例**、`productionComposition.smoke -t dsh` **3 例**、`engineCliUpdate` **126 例**、`EngineCliVersionSection` **49 例**全绿；`engine-scenario-coverage --check` 通过；`typecheck:node|web|mobile`、`verify:artifacts`、`engine:lifecycle:guard` 与四脚本 `--selftest` 通过；`run-gates engine-upgrade --engine dsh` **16/17**（唯一红项 `engine-compatibility-guard` 来自并行会话的 antigravity / kimi 测试旁路，dsh 侧 0 条）。按契约 417 **未跑全量**。**待用户实测**：重开桌面端进「设置 → 引擎版本与更新」，dsh 行应显示当前 `0.2.2-rc.3` 且无「当前版本未认证」徽标；新建 dsh 会话跑普通对话 + 一次工具审批 + 一次后台 `workflow`，rail 与回合收尾应正常。
+- **行为口诀**：**「Class A 只补白名单，录制按真实通道取证；17 场景双录零方差才晋级，旧版归档留退路」**。
 
 > [← 返回总览](../index.md)
