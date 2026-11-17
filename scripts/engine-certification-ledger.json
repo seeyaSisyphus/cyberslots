@@ -154,7 +154,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "opencode",
@@ -273,6 +273,39 @@
       "evidenceStatus": "live"
     },
     {
+      "engine": "omp",
+      "version": "18.20.3",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "69abb7c6db87c98e66349589ae33a59277f2bd6ac49eedf87d571792dce8538d",
+      "recordedAt": "2026-11-17T00:28:39.954Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: S3审阅确认 omp 18.18.6->18.20.3 结构差异均为A类上游演进（model.compat重构、thinkingSignature/responseId->textSignature/thoughtSignature、SelectUiRequest可选UI字段、dumpTools、bash trace、shell单步、subagent内置sonic、background async:true及retry恢复字段），13场景eval回放drive=ok无适配器失明 (basic-turn:318, edit:333, question:365, question-multi:333, cancel:314, approval:387, shell:441, shell-error:362, subagent:432, background:585, compact:309, resume:301, steer:300)"
+      ],
+      "revision": {
+        "gitHead": "d0a0bfcd4094365a6bd1da1e54964997935dcf67",
+        "dirty": true,
+        "filesSha256": "8a2255b8ecf072bdce46c10b419dacaa2f6d932bc966b769f96a67784bb216de"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "superseded"
+    },
+    {
       "engine": "codex",
       "version": "0.169.0",
       "scenarios": [
@@ -301,6 +334,39 @@
         "gitHead": "d0a0bfcd4094365a6bd1da1e54964997935dcf67",
         "dirty": true,
         "filesSha256": "603a83571fba118de46b8450e0caef1dae6c70695d599eb3f0d60114a779c420"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "omp",
+      "version": "18.22.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "670586de5d8b3a6bf221067b9c044782534c058db1591f9d7a9f4528406fe2c2",
+      "recordedAt": "2026-11-17T01:35:32.406Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: S3审阅确认 omp 18.20.3->18.22.0 RPC wire仅BashResult新增可选fork字段(ShellForkOutcome)，其余差异均为模型输出可选元字段(thinking/summary/textSignature/intent/retryState)方差，全部13场景eval回放drive=ok无适配器失明 (question-multi:16, approval:24, shell-error:8, subagent:77, background:8, compact:17)"
+      ],
+      "revision": {
+        "gitHead": "fe98d1b7ac9c77dde78f55d5dbdf14965eb327bd",
+        "dirty": true,
+        "filesSha256": "4ab100f5d4d3932e3345423df59bdf2a47e0f77722fcb66f5a460b08d649d29e"
       },
       "rollbackCompatible": true,
       "evidenceStatus": "live"

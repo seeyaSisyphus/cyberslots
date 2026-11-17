@@ -34,7 +34,7 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     // 三条现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
     expect(certifiedState('dsh', '0.2.2-rc.3')).toBe('certified');
     expect(certifiedState('kimi', '2.5.2')).toBe('certified');
-    expect(certifiedState('omp', '18.18.6')).toBe('certified');
+    expect(certifiedState('omp', '18.22.0')).toBe('certified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
     expect(certifiedState('kimi', '9.9.9')).toBe('uncertified');
   });
