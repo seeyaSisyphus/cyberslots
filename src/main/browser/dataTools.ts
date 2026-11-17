@@ -15,6 +15,7 @@
  */
 
 import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
+import { isPreviousDocument } from "../util/documentEvidence";
 import type { MockRequestHit } from "./mockRouteSpec";
 
 import {
@@ -43,6 +44,7 @@ export const NETWORK_BODY_UNAVAILABLE_TEXT =
 export interface ConsoleBufferSnapshot {
   url: string;
   title: string;
+  navigationId?: number;
   console: readonly WebConsoleEntry[];
 }
 
@@ -63,6 +65,7 @@ export interface NetworkRequestTiming {
 export interface NetworkBufferSnapshot {
   url: string;
   title: string;
+  navigationId?: number;
   network: readonly WebNetworkEntry[];
   timings?: Record<string, NetworkRequestTiming>;
 }
@@ -116,17 +119,20 @@ export interface ErrorEntryInput {
   method?: string;
   url?: string;
   status?: number | string;
+  navigationId?: number;
 }
 
 export interface ErrorEntriesFilter {
   since?: number;
   methodExclude?: readonly string[];
   urlPattern?: string;
+  includePreviousDocument?: boolean;
 }
 
 export interface ConsoleFilter {
   since?: number;
   level?: string;
+  includePreviousDocument?: boolean;
 }
 
 export interface NetworkFilter {
@@ -134,6 +140,15 @@ export interface NetworkFilter {
   method?: string;
   urlPattern?: string;
   resourceTypes?: readonly string[];
+  includePreviousDocument?: boolean;
+  currentNavigationId?: number;
+}
+
+function navigationFields(entry: { navigationId?: number }, currentNavigationId: number | undefined): Record<string, unknown> {
+  return {
+    ...(entry.navigationId !== undefined ? { navigationId: entry.navigationId } : {}),
+    ...(isPreviousDocument(entry, currentNavigationId) ? { fromPreviousDocument: true } : {}),
+  };
 }
 
 function matchGlob(hay: string, normPattern: string): boolean {
@@ -172,7 +187,7 @@ function matchSimplePattern(text: string, pattern: string): boolean {
 
 /** console/network 错误摘要共用出口：过滤后最近 20 条，逐条行内掩码 + URL 脱敏 + 限长。 */
 export function formatErrorEntriesResult(
-  snap: { url: string; title: string },
+  snap: { url: string; title: string; navigationId?: number },
   entries: ReadonlyArray<string | ErrorEntryInput>,
   filter?: ErrorEntriesFilter,
 ): DataToolOutput {
@@ -183,6 +198,7 @@ export function formatErrorEntriesResult(
     ? new Set(filter.methodExclude.map((m) => m.trim().toUpperCase()).filter(Boolean))
     : undefined;
   let legacyOmitted = 0;
+  let previousDocumentOmittedCount = 0;
   const filtered = normalized.filter((item) => {
     if (typeof filter?.since === "number" && Number.isFinite(filter.since)) {
       if (typeof item.ts !== "number") {
@@ -199,6 +215,10 @@ export function formatErrorEntriesResult(
       const target = item.url ?? item.text;
       if (!matchSimplePattern(target, filter.urlPattern)) return false;
     }
+    if (filter?.includePreviousDocument === false && isPreviousDocument(item, snap.navigationId)) {
+      previousDocumentOmittedCount++;
+      return false;
+    }
     return true;
   });
   const sliced = filtered.slice(-20);
@@ -207,6 +227,7 @@ export function formatErrorEntriesResult(
   const items = sliced.map((e, i) => ({
     text: redacted[i]!,
     ...(typeof e.ts === "number" ? { ts: e.ts } : {}),
+    ...navigationFields(e, snap.navigationId),
   }));
   const maxTs = sliced.reduce((acc, e) => (typeof e.ts === "number" && e.ts > acc ? e.ts : acc), 0);
   return {
@@ -215,6 +236,13 @@ export function formatErrorEntriesResult(
       {
         url: stripUrlSensitive(snap.url),
         title: snap.title,
+        ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
+        ...(previousDocumentOmittedCount > 0
+          ? {
+              evidenceWarnings: [`已隐藏 ${previousDocumentOmittedCount} 条上一文档错误；includePreviousDocument=true 可回看历史证据。`],
+              previousDocumentOmittedCount,
+            }
+          : {}),
         count: redacted.length,
         entries: redacted,
         ...(hasAnyTs ? { items, nextSince: maxTs > 0 ? maxTs : Date.now() } : {}),
@@ -247,15 +275,22 @@ export function formatConsoleResult(
   filter?: ConsoleFilter,
 ): DataToolOutput {
   const levelFilter = typeof filter?.level === "string" && filter.level.trim() ? filter.level.trim().toLowerCase() : undefined;
+  let previousDocumentOmittedCount = 0;
   const filtered = snap.console.filter((e) => {
+    const navEntry = e as typeof e & { navigationId?: number };
     if (typeof filter?.since === "number" && Number.isFinite(filter.since) && e.ts < filter.since) return false;
     if (levelFilter && e.level.toLowerCase() !== levelFilter) return false;
+    if (filter?.includePreviousDocument === false && isPreviousDocument(navEntry, snap.navigationId)) {
+      previousDocumentOmittedCount++;
+      return false;
+    }
     return true;
   });
   const entries = filtered.slice(-limit).map((e) => {
-    const ext = e as typeof e & { mappedSource?: string; mappedStack?: string[] };
+    const ext = e as typeof e & { mappedSource?: string; mappedStack?: string[]; navigationId?: number };
     return {
       id: e.id,
+      ...navigationFields(ext, snap.navigationId),
       level: e.level,
       text: maskSensitiveInlineText(redactTextUrls(e.text, "full")),
       source:
@@ -276,6 +311,13 @@ export function formatConsoleResult(
       {
         url: redactUrlForTool(snap.url),
         title: snap.title,
+        ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
+        ...(previousDocumentOmittedCount > 0
+          ? {
+              evidenceWarnings: [`已隐藏 ${previousDocumentOmittedCount} 条上一文档日志；includePreviousDocument=true 可回看历史证据。`],
+              previousDocumentOmittedCount,
+            }
+          : {}),
         count: entries.length,
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         entries,
@@ -322,6 +364,8 @@ export function filterNetworkEntries(
     ? new Set(filter.resourceTypes.map((t) => t.trim().toLowerCase()).filter(Boolean))
     : undefined;
   return network.filter((e) => {
+    const navEntry = e as typeof e & { navigationId?: number };
+    if (filter?.includePreviousDocument === false && isPreviousDocument(navEntry, filter.currentNavigationId)) return false;
     if (typeof filter?.since === "number" && Number.isFinite(filter.since) && e.ts < filter.since) return false;
     if (methodFilter && e.method.toUpperCase() !== methodFilter) return false;
     if (filter?.urlPattern && !matchSimplePattern(e.url, filter.urlPattern)) return false;
@@ -346,12 +390,24 @@ export function formatNetworkResult(
 ): DataToolOutput {
   const entries: Array<Record<string, unknown>> = [];
   const consumedHits = new Set<MockRequestHit>();
-  const filtered = filter ? filterNetworkEntries(snap.network, filter) : snap.network;
+  const effectiveFilter = filter
+    ? { ...filter, currentNavigationId: filter.currentNavigationId ?? snap.navigationId }
+    : undefined;
+  const candidates = effectiveFilter
+    ? filterNetworkEntries(snap.network, { ...effectiveFilter, includePreviousDocument: true })
+    : snap.network;
+  const previousDocumentOmittedCount = effectiveFilter?.includePreviousDocument === false
+    ? candidates.filter((e) => isPreviousDocument(e as typeof e & { navigationId?: number }, snap.navigationId)).length
+    : 0;
+  const filtered = effectiveFilter?.includePreviousDocument === false
+    ? candidates.filter((e) => !isPreviousDocument(e as typeof e & { navigationId?: number }, snap.navigationId))
+    : candidates;
   const sliced = filtered.slice(-limit);
   for (const e of sliced) {
     const timing = snap.timings?.[e.id];
     const entry: Record<string, unknown> = {
       id: e.id,
+      ...navigationFields(e as typeof e & { navigationId?: number }, snap.navigationId),
       method: e.method,
       url: redactUrlForTool(e.url),
       type: e.type,
@@ -410,12 +466,24 @@ export function formatNetworkResult(
     entries.push(entry);
   }
   const maxTs = sliced.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
+  const evidenceWarnings: string[] = [];
+  if (previousDocumentOmittedCount > 0) {
+    evidenceWarnings.push(`已隐藏 ${previousDocumentOmittedCount} 条上一文档请求；includePreviousDocument=true 可回看跳转前证据。`);
+  }
+  if (meta?.crossOriginFilteredCount) {
+    evidenceWarnings.push(
+      `有 ${meta.crossOriginFilteredCount} 条请求确实发生，但被当前源站授权范围过滤${meta.crossOriginFilteredHosts?.length ? `（hosts: ${meta.crossOriginFilteredHosts.join(", ")}）` : ""}；不能据此断言“未发请求”。`,
+    );
+  }
   return {
     count: entries.length,
     text: JSON.stringify(
       {
         url: redactUrlForTool(snap.url),
         title: snap.title,
+        ...(evidenceWarnings.length > 0 ? { evidenceWarnings } : {}),
+        ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
+        ...(previousDocumentOmittedCount > 0 ? { previousDocumentOmittedCount } : {}),
         count: entries.length,
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         ...(meta?.crossOriginFilteredCount
