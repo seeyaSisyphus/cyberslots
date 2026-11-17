@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（桌面端 Antigravity 设置信息架构重整与登录交互收口 —— 三模块平级 · 去多层套框与「模型目录」· 登录 URL 单行与按钮右置 · 退出确认右对齐 · Linux 登录屏蔽系统浏览器错误窗，功能优化 + 设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-23-antigravity-accounts.md](04-features/04-23-antigravity-accounts.md)、[04-features/04-351-antigravity-weekly-quota-warmup.md](04-features/04-351-antigravity-weekly-quota-warmup.md)）**：用户连续两轮反馈桌面端「设置 → 引擎 → Antigravity」层级过深、操作位置不顺：登录地址多行且复制按钮在下、授权码行按钮散排、Linux 登录弹系统浏览器错误窗、退出确认按钮在左；预热与基础配置 / 账号池套在同一外框里，且「模型目录」无信息价值。设置页改为三个平级模块：
+> - **① 三模块平级**：基础配置卡只留状态 / 说明 / `CLI 路径` 与细线分隔的「额度耗尽自动切号」行；账号池与周限额预热各自独立 `data-settings-section`，内容最多一层 `SettingGroup`。
+> - **② 移除「模型目录」**：不再渲染「N 个模型（来自 ACP 只读探针）」与刷新按钮，目录仍在后台按需加载供预热桶与默认模型使用。
+> - **③ 登录 / 确认交互**：授权 URL 改只读单行 `input`，复制按钮同排右侧；授权码输入右侧依次「取消」「提交登录」；退出 / 移除槽位的原地确认容器统一 `justify-end`。
+> - **④ 预热扁平化**：账号复选行去内层边框改 `divide-y` 细线，三条限额桶收敛为「桶名 + 模型 / 思考深度 + 开关」单行，状态与「查看预热结果」收进底栏。
+> - **⑤ 附带修复**：Linux `agy acp --login` 忽略 `$BROWSER` 直接调 `xdg-open` 导致系统错误窗；登录子进程 `PATH` 首项临时注入空操作 `xdg-open`，结束后清理临时目录。
+> - **验证**：定向 3 文件 / 23 例全绿；`tsc` node / web / tests 三配置与 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 通过；本轮 7 个改动文件 `npx oxlint` 0 警告 0 错误。按契约 417 **未跑全量**，桌面端真机交互**待用户实测**。
+> - **行为口诀**：**「设置按模块分块，一块只留一层框；登录地址单行放，动作按钮统一右置；系统浏览器副作用在子进程入口拦掉」**。
+>
+> 最后更新：2026-11-17（**桌面端 Antigravity 设置信息架构重整** —— 三模块平级 · 去多层套框与模型目录 · 登录 / 退出按钮右置 · Linux 登录屏蔽系统浏览器错误窗 · 定向 23 例全绿，待用户实测）
+
 > 🆕 **2026-11-17 追加（codex 引擎 `0.167.0` → `0.169.0` 认证晋级 —— Class A 零适配 · 录制裁具按引擎点名真实通道 · 重试真退避 + doctor `--retry` · 回放断言去三类非不变量 · 13 场景原子晋级，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md)）**：codex 跃迁到 npm `latest` `0.169.0`。
 > - **① 协议侦察**：`engine:protocol:diff` 判 **Class A** —— 方法/`required`/属性删除均 0、无类型变化；仅新增 `configWarning` 通知与 `moderation` / `contentTokenCount` / `attachedToThreadId` 等可空字段，适配器零改动。
 > - **② 宿主前提**：codex `workspace-write` 依赖 bubblewrap + 非特权 user namespace，宿主 AppArmor 限制下任何版本都写不了文件（`edit` 必红）；放行 userns（`kernel.apparmor_restrict_unprivileged_userns=0` + `/etc/sysctl.d/` 持久化，回滚即删）后恢复，并顺带修好本机默认权限档的 codex 文件写入。

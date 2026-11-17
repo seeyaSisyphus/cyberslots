@@ -147,12 +147,29 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
         : account),
     };
     const api = mockApi({ antigravityAccountAuthSubmit: vi.fn(async () => readyPool) });
-    const container = await mount();    expect(container.querySelector('textarea')?.value).toBe(url);
+    const container = await mount();
+    expect(container.querySelector('textarea')).toBeNull();
+    const urlInput = container.querySelector<HTMLInputElement>('input[readonly]');
+    expect(urlInput?.value).toBe(url);
+    const copyBtn = [...container.querySelectorAll('button')].find((button) => button.textContent === '复制登录 URL');
+    expect(copyBtn).toBeTruthy();
+    expect(urlInput?.parentElement).toBe(copyBtn?.parentElement);
+
+    const codeInput = container.querySelector<HTMLInputElement>('input[placeholder*="localhost"]');
+    const cancelBtn = [...container.querySelectorAll('button')].find((button) => button.textContent === '取消');
+    const submitBtn = [...container.querySelectorAll('button')].find((button) => button.textContent === '提交登录');
+    expect(codeInput?.parentElement).toBe(cancelBtn?.parentElement);
+    expect(codeInput?.parentElement).toBe(submitBtn?.parentElement);
+    const codeRowChildren = [...(codeInput?.parentElement?.children ?? [])];
+    expect(codeRowChildren.indexOf(codeInput!)).toBeLessThan(codeRowChildren.indexOf(cancelBtn!));
+    expect(codeRowChildren.indexOf(cancelBtn!)).toBeLessThan(codeRowChildren.indexOf(submitBtn!));
+
     await pasteCallback(container, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
     await click(container, '提交登录');
     await flush();
 
     expect(container.querySelector('textarea')).toBeNull();
+    expect(container.querySelector('input[readonly]')).toBeNull();
     expect(container.querySelector('input[placeholder*="localhost"]')).toBeNull();
     expect(container.textContent).not.toContain('复制登录 URL');
     expect(container.textContent).not.toContain('提交登录');
@@ -166,6 +183,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
     expect(container.querySelector('textarea')).toBeNull();
+    expect(container.querySelector('input[readonly]')).toBeNull();
     expect(container.querySelector('input[placeholder*="localhost"]')).toBeNull();
     expect(container.textContent).not.toContain('粘贴完整 localhost 回调地址或授权码');
   });
@@ -279,6 +297,8 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     });
     await click(document.body, '退出登录');
     expect(container.textContent).toContain('使用该账号的现有会话将无法继续');
+    const confirmLogoutBtn = [...container.querySelectorAll('button')].find((button) => button.textContent === '确认退出');
+    expect(confirmLogoutBtn?.parentElement?.className).toContain('justify-end');
     await click(container, '确认退出');
     expect(api.antigravityAccountLogout).toHaveBeenCalledWith(2);
     await act(async () => {
@@ -484,14 +504,21 @@ describe('AntigravityConfigCard · 自动切号开关按平台能力显隐', () 
     expect(container.textContent).toContain('当前账号');
     expect(container.textContent).not.toContain('未验证的独立账号');
 
-    // 切到多账号平台快照并刷新后，自动切号开关与账号池一并出现。
+    // 切到多账号平台快照并刷新后，自动切号开关与账号池一并出现；移除无用「模型目录」区块，基础卡、账号池与预热各自独立成块。
     api.antigravityAccountsGet.mockResolvedValue({ ...pool, multiAccountSupported: true });
     await clickRefresh(container);
+    expect(container.textContent).not.toContain('模型目录');
+    expect(container.textContent).not.toContain('来自 ACP 只读探针');
     expect(container.textContent).toContain('额度耗尽自动切号');
     expect(container.textContent).toContain('账号池管理');
+    expect(container.textContent).toContain('周限额预热');
+    const sections = [...container.querySelectorAll('[data-settings-section]')];
+    expect(sections).toHaveLength(2);
     const autoSwitchRow = [...container.querySelectorAll('[data-settings-row]')].find((row) =>
       row.textContent?.includes('额度耗尽自动切号'),
     );
+    expect(autoSwitchRow?.parentElement?.contains(sections[0]!)).toBe(false);
+    expect(autoSwitchRow?.parentElement?.contains(sections[1]!)).toBe(false);
     const autoSwitchToggle = [...(autoSwitchRow?.querySelectorAll('button') ?? [])].at(-1);
     expect(autoSwitchToggle).toBeTruthy();
     await act(async () => {

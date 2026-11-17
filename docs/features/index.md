@@ -1,5 +1,17 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-17 追加（桌面端 Antigravity 设置信息架构重整与登录交互收口 —— 基础配置 / 账号池 / 周限额预热三模块平级 · 去多层套框与无用「模型目录」区 · 登录 URL 单行 + 按钮右置 · 退出确认右对齐 · Linux 登录不再弹系统浏览器错误窗，功能优化 + 设计遗漏补齐，详见 [04-features/04-23-antigravity-accounts.md](04-features/04-23-antigravity-accounts.md)、[04-features/04-351-antigravity-weekly-quota-warmup.md](04-features/04-351-antigravity-weekly-quota-warmup.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户连续两轮报障/提要求：① 添加账号的登录地址是多行框，复制按钮位置不顺手；② 授权码输入的「取消 / 提交登录」按钮散排；③ Linux 登录每次都弹「无法执行默认网络浏览器」系统错误窗；④ 退出登录的确认按钮跑到左边；⑤ 预热与基础配置、账号池套在同一外框里「边框套边框太多层级」，「模型目录」没有信息价值，「额度耗尽自动切号」也不该再套一层框。判据：设置页原先按「先有控件、后加区块」堆叠，未把基础配置 / 账号池 / 预热建模为平级模块，属**信息架构优化**；登录面板只规划了字段逐行堆叠，漏了「单行 URL + 右侧复制」「输入框 + 右侧动作」的交互，属**交互设计遗漏**；Linux 系统浏览器错误窗属**实现缺陷**（登录环境只设 `BROWSER=/bin/true`，而 `agy acp --login` 忽略 `$BROWSER` 直接调 `xdg-open`）。落地：
+> - **① 三模块平级（`SettingsAntigravity.tsx` / `AntigravityAccountsCard.tsx` / `AntigravityWarmupSection.tsx`）** —— 基础配置卡只保留引擎状态、说明、`CLI 路径` 与细线分隔的「额度耗尽自动切号（风险自担）」行；账号池与周限额预热各自成为独立 `data-settings-section`，标题与操作在框外，内容最多一层 `SettingGroup`，模块间距 `space-y-5`。
+> - **② 移除「模型目录」区** —— 设置页不再渲染「N 个模型（来自 ACP 只读探针）」与刷新按钮；目录仍在挂载时后台按需加载，仅供预热桶模型选择与默认模型使用。
+> - **③ 登录面板单行化与按钮右置** —— 登录 URL 改只读单行 `<input>`，复制按钮同排右侧；授权码输入框占满剩余宽度，右侧依次「取消」「提交登录」；`finishing` 时保留右对齐「取消」。
+> - **④ 确认区右对齐** —— 退出登录 / 移除槽位的原地确认按钮统一 `justify-end`，与操作入口同侧。
+> - **⑤ 预热卡片去嵌套（`AntigravityWarmupSection.tsx`）** —— 参与预热账号行去内层边框改 `divide-y` 细线；三条限额桶收敛为「桶名 + 模型 / 思考深度（带规范边框）+ 开关」单行；最近状态与「查看预热结果」收进卡片底栏。
+> - **⑥ Linux 登录副作用拦截（`accountLogin.ts`）** —— `--login` 子进程 `PATH` 首项临时注入空操作 `xdg-open`（`exit 0`），只拦截桌面浏览器拉起，授权 URL 仍正常解析给 UI；进程结束 / spawn 失败即清理临时目录。
+> - **验证** —— 定向 `npx vitest run AntigravityAccountsCard.test.tsx AntigravityWarmupSection.test.tsx accountLogin.test.ts` **3 文件 / 23 例全绿**；`tsc --noEmit -p tsconfig.node.json`、`-p tsconfig.web.json`、`npm run typecheck:tests` 通过；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 通过；本轮 7 个改动文件 `npx oxlint` 0 警告 0 错误。按契约 417 **未跑全量**；桌面端真机交互 **待用户实测**。
+> - **行为口诀**：**「设置按模块分块，一块只留一层框；登录地址单行放，动作按钮统一右置；系统浏览器副作用在子进程入口拦掉」**。
+>
+> 最后更新：2026-11-17（**桌面端 Antigravity 设置信息架构重整** —— 三模块平级 · 去多层套框与模型目录 · 登录 / 退出按钮右置 · Linux 登录屏蔽系统浏览器错误窗 · 定向 23 例全绿，待用户实测）
+
 > 🆕 **2026-11-17 追加（codex 引擎 `0.167.0` → `0.169.0` 认证晋级 —— Class A 纯加性协议零适配 · `edit` / `approval` 录制提示词点名真实通道 · 重试真退避与 doctor `--retry` · 回放断言去三类非不变量 · 13 场景原子晋级 + `0.167.0` 归档回滚校验，详见 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户执行 `/engine-upgrade` 把已接入的 codex 引擎从 `0.167.0` 跃迁到 npm `latest` `0.169.0`，并顺带修好「升级体检一遇上游抖动就整轮白跑」「快照重录即假红」两类工具链顽疾。
 > - **① 协议侦察（Class A，适配器零改动）** —— `engine:protocol:diff rust-v0.167.0 → rust-v0.169.0`：方法删除 0 / `required` 删除 0 / 属性删除 0 / 类型变化 0；仅新增 `configWarning` 通知（`codexTurnStream` 已有 warning 通道）、`item.moderation`、`turn.items[].moderation`、`params.contentTokenCount`、`thread.attachedToThreadId`（全可空），既有回放与能力面无退化。
 > - **② 宿主沙箱前提（本机）** —— codex 的 `workspace-write` 文件写入依赖 bubblewrap + 非特权 user namespace；宿主 AppArmor 限制下 `bwrap: setting up uid map` 被拒，**任何 codex 版本**都写不了文件（`shell` / 审批场景靠命令升级到沙箱外才能跑，`edit` 必红）。放行 unprivileged userns（`kernel.apparmor_restrict_unprivileged_userns=0`，写入 `/etc/sysctl.d/` 持久化；回滚＝删该文件并置回 1）后恢复 —— 这也顺带修好本机 codex **默认权限档**的文件写入。

@@ -67,3 +67,16 @@
 ## 5. 行为口诀
 
 **「按桶配一次按号取交，缺桶跳过不报错；周期只触发一次，台账原子落盘；结果收进弹窗，账号与桶各占一行」**。
+
+## 2026-11-17：桌面端预热模块独立与卡片扁平化
+
+**判据**：属**功能优化**（视觉层级收口，不改变预热调度、分桶与台账逻辑）。用户反馈周限额预热与基础配置、账号池全部套在同一张外框卡片里，「边框套边框太多层级」，且账号复选行、限额桶行各自再套内层边框，页面显得厚重。
+
+**实现（`src/renderer/src/components/AntigravityWarmupSection.tsx`）**：
+
+- 预热区块从 `AntigravityConfigCard` 内部移出，成为独立 `<section data-settings-section>`：标题、说明与「立即预热」按钮在框外，内容只保留一层 `<SettingGroup>`。
+- 「参与预热的账号」去掉内层 `border` 方框，改为 `-mx-2 divide-y divide-line/40` 的细线分隔行；复选按钮沿用契约 149 中性行。
+- 三条限额桶合并进同一张预热卡片，每桶收敛为单行：`桶名（w-28）` + 模型 `Select` + 思考深度 `Select`（均带 `border-line bg-bg-input` 规范边框）+ 右侧 `Toggle`；窄屏 `flex-wrap` 换行，不拉宽整卡。
+- 最近预热状态与「查看预热结果」收进卡片底栏（`bg-bg-panel/50`），结果弹窗关闭按钮对齐契约 234 的 1:1 正圆。
+- **测试与验证** —— `AntigravityWarmupSection.test.tsx` 3 例全绿，新增断言：整块只有 1 个 `divide-y.rounded-xl.border` 容器、账号复选行的父级不含 `border`、桶模型触发器带 `border` 与 `bg-bg-input`。与账号卡 / 登录用例合计 3 文件 23 例全绿；类型与静态守卫结果见 [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) 同日小节。按契约 417 **未跑全量**。
+- **待用户实测**：设置 → 引擎 → Antigravity → 周限额预热：整块只有一层圆角外框，账号行无内层边框，三条限额桶的模型 / 思考深度下拉与开关在同一行齐平，底部状态栏与「查看预热结果」正常。
