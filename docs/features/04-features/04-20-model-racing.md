@@ -698,4 +698,27 @@
 
 **行为口诀**：**「角色这一棒跑多久，阶段这一关跑多久，双端一处真源；只发毫秒不发明戳，乱序迟帧永不倒退；首回合先亮行，再补数不填零」**。
 
+## 赛马泳道观感重构（画布加宽 · 去分道线 · 头部双行 · 长指令默认折叠 · 窄栏子代理卡）与放大弹层冲线态同源（2026-11-17 追加，契约 591）
+
+**用户诉求**：用户附三选手赛马截图报「**每个泳道是不是离得太近了，有些拥挤。而且每个泳道太窄了。三选手和两选手的界面该怎么设计**」；改完之后又报「**已冲线的选手展开看怎么状态是「已停止」**」。
+
+**判据**：
+
+- **布局拥挤 ⇒ 呈现层设计收敛（非 bug）** —— 三栏被 `max-w-7xl`（1280px）硬锁在中间，宽屏两侧白空、栏内有效阅读宽度只剩 ~355–380px（接近手机竖屏），连带型号名被右侧状态簇挤成 `kimi/k3.1...`、子代理名被压成 `ScoutA...`；栏间还叠了「卡片圆角边框 + `w-px` 细竖线」两道边界，观感拥挤。三选手与两选手共用一套写死宽度，未按「两选手要阅读舒适、三选手要空间最大化」分开定档。
+- **展开弹层显示「已停止」⇒ 功能设计遗漏收口** —— `RaceLane` 的冲线判据是 `done = finished ?? !running`；原设计只让**原位泳道**传 `finished`（`finishedOf(r)` / `builderFinished`），**漏了 `LaneZoom` 放大弹层这条同状态入口**。于是「A 已交卷（会话回 `idle`）、B/C 仍在跑」时，外层泳道显示「已冲线 🏁」，而同一个角色的放大弹层因 `running=true` 且无 `finished` 算出 `done=false`，被判成「已停止」（同一角色、同一时刻、两种状态）。
+
+**落地**：
+
+- **① 画布与间距（`src/renderer/src/components/race/RaceView.tsx` 的 `DualLanes` / `src/renderer/src/components/race/ArtifactsPreview.tsx`）** —— 三选手上限 `max-w-7xl`（1280px）→ `max-w-[1720px]`、栏距 `gap-4` → `gap-5`（20px）；两选手上限 `max-w-5xl`（1024px）→ `max-w-[1320px]`、栏距 → `gap-6`（24px）；两处一并删除栏间 `w-px bg-line` 竖线（圆角卡片自身边框 + 留白已足够界定边界）。竞速期泳道与裁判阶段方案对比区（`ArtifactsPreview`）同口径，避免“规划阶段宽了、进裁判又缩回”的跳变。
+- **② 泳道头双行让位（`RaceLane.tsx` / `ArtifactsPreview.tsx`）** —— 头部容器改 `flex-col gap-0.5`：首行只放徽标 + 角色名与右侧 `shrink-0` 的状态/控制簇（中止 / 剔除 / 💬 / ⚙ / ⤢）；引擎·模型·思考档副标题**独占第二行**（`w-fit max-w-full truncate pl-8 font-mono`）并挂 `<Tip side="bottom" align="start" onlyOverflow>` 兜底全文。型号名不再与状态文字争宽，长型号只在自身内截断且可悬停看全。
+- **③ 长赛道指令默认折叠（新增 `src/renderer/src/components/stream/leaves/userBubbleCompactContext.ts` + `UserBubble.tsx` + `RaceLane.tsx`）** —— `RaceLane` 内容区包 `<UserBubbleCompactContext.Provider value={true}>`；`UserBubble` 在 `compactPrompt` 为真、且**无附件 / 无选区 / 无 `webDebugCard`** 时，对「含换行或超过 120 字」的纯文本指令默认渲染单行摘要条（`data-testid="race-prompt-collapsed"`，首行文字 + 「展开」），点击展开完整气泡；展开态操作行常驻「收起」钮（`shouldCompact` 时操作行常显，不再 hover-only）。首条【只读约束】不再在每条泳道首屏重复占 8–10 行。主对话 Context 缺省 `false`，普通会话表现零变化。Context 单独成叶子模块导出（不写在组件文件里）—— 写在组件文件内会被 Fast Refresh 重新求值，与 `RaceLane` 持有引用失配，表现为开发期指令不折叠（已实测）。
+- **④ 窄栏子代理卡自适应（`src/renderer/src/components/MessageItem.tsx` + `src/renderer/src/styles/index.css`）** —— 子代理卡壳挂 `.subagent-card-shell` 并设 `container-type: inline-size`（零 JS 分支、只跟随所在容器宽度，非视口），模型徽标加 `.subagent-model-badge`：容器 `≤500px` 时限宽 `6.5rem` 并省略号截断，`≤380px` 时直接隐藏次要模型徽标（悬停经 `Tip onlyOverflow` 仍可看全名），优先保住子代理角色 / 任务标题的可读宽度。
+- **⑤ 放大弹层冲线态同源（`RaceView.tsx`）** —— `LaneZoom` 新增 `finished?: boolean` 并透传给内部 `<RaceLane … finished={finished}>`；`DualLanes`（`finishedOf(r)`）、`BuilderSection`（`builderFinished`）、`RepairRoundView`（恒 `true`）三处调用点按外层同口径传入。`done = finished ?? !running` 的判据不动 —— 只保证每个渲染入口都拿到同一个冲线事实。
+- **⑥ 关键文件**：`src/renderer/src/components/race/RaceView.tsx`、`src/renderer/src/components/race/RaceLane.tsx`、`src/renderer/src/components/race/ArtifactsPreview.tsx`、`src/renderer/src/components/stream/leaves/UserBubble.tsx`、`src/renderer/src/components/stream/leaves/userBubbleCompactContext.ts`、`src/renderer/src/components/MessageItem.tsx`、`src/renderer/src/styles/index.css`、`docs/agents/race.md`（契约 591）。
+- **⑦ 验证** —— 定向 `npx vitest run src/renderer/src/components/race/ test/streamKernel.imports.test.ts` **18 文件 / 188 例全绿**（新增 `RaceLane.test.tsx` 2 例：副标题独占第二行且不被右侧状态挤压 / 长指令默认折叠 → 展开 → 再收起；新增 `LaneZoom.test.tsx` 1 例：`running && finished` 时弹层显示「已冲线」且 `not.toContain('已停止')`）；`npx vitest run test/truncateAxisDecoupling.test.ts src/renderer/src/components/MessageItem.*.test.*` **24 文件 / 190 例全绿**；`npm run typecheck:web`（含 hooks-guard / airspace-guard / check-reuse / ui-guard / arch-budget 全链门禁）与 `npm run typecheck:tests` 通过；改动文件 `npx oxlint` 0 error / 0 warning（唯一既有 warning 在 `ArtifactsPreview` 的 `tone` 参数）；`scope:check` 本会话改动全部在允许面内（越界条为并行会话在途文件，未回退未改写）。`npm run typecheck` 全链在 `typecheck:node` 阶段受并行会话在途的 `src/main/remote/rpcHandler.modelLabels.test.ts` 阻塞，非本对话改动。按契约 417 **未跑全量**。
+
+**待用户实测**：① 三选手赛马（建议 1920px 或常规桌面宽度）「三规划 / 交叉反驳」与「裁判」两阶段泳道应铺开不再被 1280px 锁死、栏间只有 20px 留白且无中间细竖线；选手 B/C 头部第二行型号名（如 `kimi/...` / `provider-b/...`）完整或悬停可见全文。② 首条【只读约束】默认收成一行，点击展开后内容完整、可再收起。③ 派出子代理时角色名（如 `Scout…`）不再被模型徽标压成一两个字母。④ 对已冲线角色点 `⤢` 放大，弹层右上角应显示「已冲线 🏁」而非「已停止」。⑤ 两选手赛马保持居中舒适宽度（1320px 上限 / 24px 间距）。
+
+**行为口诀**：**「宽屏吃满、分道靠留白；型号独占第二行，长指令先收一行；冲线标记从外层带进弹层，同一角色不给第二种状态」**。
+
 > [← 返回总览](../index.md)

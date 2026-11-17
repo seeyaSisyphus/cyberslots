@@ -11,9 +11,10 @@
  * `test/streamKernel.imports.test.ts` 的宿主叶子窄判据守门：叶子可依赖宿主，
  * 但禁止 import 壳模块）。
  */
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { UserBubbleCompactContext } from './userBubbleCompactContext';
 
-import { Braces, Check, ChevronDown, ChevronUp, Copy, Database, Globe, RotateCcw, Target, TerminalSquare } from 'lucide-react';
+import { Braces, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Database, Globe, RotateCcw, Target, TerminalSquare } from 'lucide-react';
 
 import type { UndoPreview } from '@shared/ipc';
 import { escapeHtml } from '@shared/text';
@@ -317,6 +318,8 @@ export function resolveUndoEnabled(gate: UndoGate, persistedInStore: boolean | u
  *  还原文件、截断消息，并把提问回填输入框。另附 hover 复制提问按钮。 */
 export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedMessage, { kind: 'user' }>; sessionId: string; readOnly?: boolean }): JSX.Element {
   const t = useT();
+  const compactPrompt = useContext(UserBubbleCompactContext);
+  const [compactExpanded, setCompactExpanded] = useState(false);
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   const archived = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.archived);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
@@ -343,7 +346,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
     // 实测仍在 layout 期完成（paint 前）：长文首帧即终态；短文切到 fit 只是解除一个
     // 本来就未生效的 maxHeight，零高度变化。
     if (el) setTextFit(el.scrollHeight > USER_TEXT_CLAMP_PX + 2 ? 'overflow' : 'fit');
-  }, [msg.text]);
+  }, [msg.text, compactExpanded]);
   const overflowing = textFit === 'overflow';
   const clamped = textFit !== 'fit';
   // 限高总高恒定：已实测溢出时正文让出按钮那一行（正文 229 + 按钮 26 = 未实测时的 255），
@@ -438,6 +441,32 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   });
   const hasFollowingContent = !!msg.webDebugCard || (!msg.webDebugCard && !!msg.text.trim());
   const bubblePaddingClass = layout.bubblePaddingClass;
+  const shouldCompact =
+    compactPrompt &&
+    !readOnly &&
+    !msg.attachments?.length &&
+    !msg.selections?.length &&
+    !msg.webDebugCard &&
+    (msg.text.includes('\n') || msg.text.trim().length > 120);
+
+  if (shouldCompact && !compactExpanded) {
+    const firstLine = msg.text.split('\n').map((s) => s.trim()).find(Boolean) ?? msg.text.trim();
+    return (
+      <div className="flex flex-col items-end">
+        <button
+          type="button"
+          onClick={() => setCompactExpanded(true)}
+          aria-expanded={false}
+          data-testid="race-prompt-collapsed"
+          className="flex max-w-full items-center gap-1.5 rounded-xl border border-line/70 bg-bg-hover/70 px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          <ChevronRight size={12} className="shrink-0 text-ink-faint" />
+          <span className="min-w-0 flex-1 truncate">{firstLine}</span>
+          <span className="shrink-0 text-[11px] text-ink-faint">{t('expand')}</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="group/user flex flex-col items-end">
@@ -497,8 +526,18 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
         )}
       </div>
       {/* 操作行常驻占位在气泡下方（hover 才显现，避免悬浮时布局跳动）：
-          纯图标 + title 悬浮提示 — 复制提问 / 回退到此处。 */}
-      <div className="mt-0.5 flex items-center gap-0.5 opacity-0 transition group-hover/user:opacity-100">
+          纯图标 + title 悬浮提示 — 复制提问 / 回退到此处；窄泳道展开态附带收起钮。 */}
+      <div className={`mt-0.5 flex items-center gap-1 transition ${shouldCompact ? 'opacity-100' : 'opacity-0 group-hover/user:opacity-100'}`}>
+        {shouldCompact && (
+          <button
+            type="button"
+            onClick={() => setCompactExpanded(false)}
+            className="flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <ChevronUp size={11} />
+            {t('collapse')}
+          </button>
+        )}
         <Tip content={isCopied() ? t('copied') : t('copyQuestion')}>
         <button
           onClick={onCopyClick}

@@ -16,6 +16,7 @@ import ArtifactZoom from './ArtifactZoom';
 import EliminateButton from './EliminateButton';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
+import { Tip } from '../Tip';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { IconButton } from '../IconButton';
 
@@ -34,12 +35,11 @@ export default function ArtifactsPreview({ race, fill = false }: { race: RaceGro
   const canEliminate = !race.adopt && racers.length > 2;
   return (
     <div
-      className={`mx-auto flex w-full gap-4 ${racers.length > 2 ? 'max-w-7xl' : 'max-w-5xl'} ${fill ? 'h-full min-h-0' : 'mb-4'
+      className={`mx-auto flex w-full ${racers.length > 2 ? 'max-w-[1720px] gap-5' : 'max-w-[1320px] gap-6'} ${fill ? 'h-full min-h-0' : 'mb-4'
         }`}
     >
-      {racers.map((r, i) => (
+      {racers.map((r) => (
         <div key={r.role} className={`flex min-w-0 flex-1 ${fill ? 'min-h-0' : ''}`}>
-          {i > 0 && <div className="mr-4 w-px shrink-0 bg-line" />}
           <RacerArtifact
             letter={r.letter}
             tone={r.tone}
@@ -91,16 +91,22 @@ function RacerArtifact({
 
   return (
     <div className={`flex min-w-0 flex-1 flex-col gap-2 ${fill ? 'min-h-0' : ''}`}>
-      {/* 头部：选手标识 + 引擎/模型 */}
-      <div className="flex shrink-0 items-baseline gap-2 px-1">
-        <span
-          className={`flex h-6 w-6 shrink-0 items-center justify-center self-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
-        >
-          {letter}
-        </span>
-        <span className="text-[13px] font-semibold text-ink">{t('raceRacerLetter', { letter })}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint">{engineLabel}</span>
-        {onEliminate && <EliminateButton label={eliminateLabel ?? t('raceRacerLetter', { letter })} onConfirm={onEliminate} />}
+      {/* 头部：选手标识 + 引擎/模型（双行同构于 RaceLane：模型名独占第二行完整宽度） */}
+      <div className="flex shrink-0 flex-col gap-0.5 px-1">
+        <div className="flex items-center gap-2">
+          <span
+            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
+          >
+            {letter}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{t('raceRacerLetter', { letter })}</span>
+          {onEliminate && <EliminateButton label={eliminateLabel ?? t('raceRacerLetter', { letter })} onConfirm={onEliminate} />}
+        </div>
+        {engineLabel && (
+          <Tip content={engineLabel} side="bottom" align="start" onlyOverflow>
+            <div className="w-fit max-w-full truncate pl-8 font-mono text-[10.5px] text-ink-faint">{engineLabel}</div>
+          </Tip>
+        )}
       </div>
 
       {/* 📋 Plan 文档（markdown 预览，可下载）：fill 下占满弹性高度；

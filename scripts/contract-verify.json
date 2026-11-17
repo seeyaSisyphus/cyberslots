@@ -2101,6 +2101,16 @@
       "owner": [
         "src/renderer/src/components/ChatView.tsx"
       ]
+    },
+    "591": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/race/LaneZoom.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceView.tsx",
+        "src/renderer/src/components/race/RaceLane.tsx"
+      ]
     }
   }
 }

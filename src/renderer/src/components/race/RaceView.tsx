@@ -437,18 +437,17 @@ function DualLanes({
   const toneOf = (r: RacerRole): 'a' | 'b' | 'c' => (r === 'racerA' ? 'a' : r === 'racerB' ? 'b' : 'c');
   return (
     <div
-      className={`mx-auto flex w-full flex-col ${racers.length > 2 ? 'max-w-7xl' : 'max-w-5xl'} ${
+      className={`mx-auto flex w-full flex-col ${racers.length > 2 ? 'max-w-[1720px]' : 'max-w-[1320px]'} ${
         fill ? 'min-h-0 flex-1' : ''
       }`}
     >
       {/* 竞速期改选手走顶栏「整场总控」或各泳道自己的 ⚙：分组级再来一条
           第三个入口属重复（2026-10-28 用户裁决）。 */}
-      <div className={`flex min-w-0 gap-4 ${fill ? 'min-h-0 flex-1' : ''}`}>
-        {racers.map((r, i) => {
+      <div className={`flex min-w-0 ${racers.length > 2 ? 'gap-5' : 'gap-6'} ${fill ? 'min-h-0 flex-1' : ''}`}>
+        {racers.map((r) => {
         const id = race.sessions[r];
         return (
           <div key={r} className={`flex min-w-0 flex-1 ${fill ? 'min-h-0' : ''}`}>
-            {i > 0 && <div className="mr-4 w-px shrink-0 bg-line" />}
             <RaceLane
               title={t(raceRoleKey(r))}
               badge={t(raceRoleShortKey(r))}
@@ -472,6 +471,7 @@ function DualLanes({
                 sessionId={id}
                 tone={toneOf(r)}
                 running={running}
+                finished={finishedOf(r)}
                 onClose={() => onZoomRole(null)}
               />
             )}
@@ -603,6 +603,7 @@ export function RepairRoundView({
           subtitle={subtitle}
           sessionId={race.sessions.builder}
           running={false}
+          finished
           onClose={() => setZoomed(false)}
         />
       )}
@@ -613,7 +614,7 @@ export function RepairRoundView({
 /** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
  *  「直播」复用 RaceLane 实时流，「轨迹」复用 RaceTrajectory 事件时间线。
  *  只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。 */
-export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, onClose }: {
+export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, onClose }: {
   title: string;
   subtitle: string;
   /** 角色徽标短名（缺省时 RaceLane 会退回取标题末字 —— 中文名会得到「者」这类残片，
@@ -622,6 +623,8 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
   sessionId?: string;
   tone?: 'a' | 'b' | 'c' | 'neutral';
   running: boolean;
+  /** 与外层泳道同口径的冲线标记：本角色已交卷但其余选手仍在跑时为 true，避免展开后误报「已停止」。 */
+  finished?: boolean;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
@@ -672,7 +675,7 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
         </div>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
           {tab === 'live' ? (
-            <RaceLane title={title} badge={badge} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} fill />
+            <RaceLane title={title} badge={badge} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} finished={finished} fill />
           ) : (
             <RaceTrajectory sessionId={sessionId} />
           )}
@@ -1064,6 +1067,7 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       subtitle={roleSubtitle(t, race, 'builder', modelLabel)}
       sessionId={race.sessions.builder}
       running={building}
+      finished={builderFinished}
       onClose={() => setZoomed(false)}
     />
   );
