@@ -287,10 +287,10 @@ export class BackgroundLedger {
     const delayMs = Math.max(0, deadlineMs - nowMs);
     this.deadlineTimer = this.clock.setTimeout(() => {
       this.deadlineTimer = undefined;
-      const hadPending = this.state.pendingCount > 0;
+      const prevPending = this.state.pendingCount;
       const res = this.dispatch({ kind: 'bg.evidence', action: 'ttl-sweep' });
-      if (hadPending && this.state.pendingCount === 0 && res.events.length > 0) {
-        this.host.log?.('background continuation never started — pending count reset', {});
+      if (prevPending > 0 && this.state.pendingCount === 0 && res.events.length > 0) {
+        this.host.log?.('background continuation never started — pending count reset', { pending: prevPending });
       }
     }, delayMs);
   }
