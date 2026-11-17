@@ -79,9 +79,7 @@ let root = '';
 
 const DSH_SESSION_ID = 'dsh-resilience-session';
 const TURN_ID = 't1';
-const STEP_ID = 't1.0';
 const TEXT_FRAME_ID = 't1.0.f1';
-const TOOL_FRAME_ID = 't1.0.f2';
 const TOOL_CALL_ID = 'tool-1';
 const STARTED_AT = '2099-01-01T00:00:00.000Z';
 const ENDED_AT = '2099-01-01T00:00:01.000Z';
