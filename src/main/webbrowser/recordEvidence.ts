@@ -8,7 +8,7 @@
  * **关联是 best-effort，不是因果证明**：落到窗口内的请求可能来自 debounce、轮询、
  * 或上一步的异步回调。产物文案用 `then:`（期间发生了什么）而不是 `because of this`。
  *
- * 局限（刻意不掩盖）：`consoleLog` / `netLog` 在 `did-start-navigation` 会清空，
+ * 局限（刻意不掩盖）：普通用户 tab 非 preserve 的 `consoleLog` / `netLog` 在 `did-start-navigation` 会清空（agent tab 按文档代次保留），
  * 跨页流程只剩最后一页的条目；URL 一律剥 query/hash 后才进产物。
  */
 

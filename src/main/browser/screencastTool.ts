@@ -14,9 +14,9 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 
 import type { Page } from "playwright-core";
 
@@ -85,7 +85,7 @@ export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
         type: "string",
         enum: ["html", "mjpeg", "mp4", "webm", "frames"],
         description:
-          "Export format when stopped: 'html' (self-contained offline player, default), 'mjpeg', 'mp4' / 'webm' (uses system ffmpeg if available, else falls back to html), or 'frames'.",
+          "Export format: 'frames' is recommended for agent visual assertions (individual JPEGs + manifest); 'html' is an offline player (default); 'mjpeg', 'mp4'/'webm' are also available. Every stop returns firstFramePath/lastFramePath/sampleFramePath.",
       },
       filePath: {
         type: "string",
@@ -104,7 +104,7 @@ export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
   name: "screencast_stop",
   tier: "write",
   description:
-    "Stop the active page recording and export the video/replay artifact to filePath (or the session browser-payloads directory).",
+    "Stop recording and export video/replay/frames. Returns firstFramePath, lastFramePath and sampleFramePath (last frame) for immediate agent inspection—no MJPEG multipart parsing needed.",
   inputSchema: {
     type: "object",
     properties: {
@@ -182,11 +182,22 @@ export function validateScreencastStopArgs(args: Record<string, unknown>): strin
 export function summarizeScreencastArgs(toolName: string, args: Record<string, unknown>): string {
   const fmt = typeof args.format === "string" ? args.format : undefined;
   const path = typeof args.filePath === "string" && args.filePath.trim() ? args.filePath.trim() : undefined;
-  const extra = [fmt, path ? `file=${pathBaseName(path)}` : undefined].filter(Boolean).join(" ");
+  const extra = [fmt, path ? `file=${pathBaseName(path)}` : undefined, fmt === "frames" ? undefined : "+首末帧"].filter(Boolean).join(" ");
   if (toolName === "screencast_start") {
     return extra ? `开始录制页面视频（${extra}）` : "开始录制页面视频";
   }
   return extra ? `停止录制并导出视频（${extra}）` : "停止录制并导出视频";
+}
+
+function uniqueSampleFramePath(candidate: string): string {
+  if (!existsSync(candidate)) return candidate;
+  const extension = extname(candidate);
+  const stem = candidate.slice(0, -extension.length);
+  for (let index = 1; index < 100; index++) {
+    const next = `${stem}-${index}${extension}`;
+    if (!existsSync(next)) return next;
+  }
+  throw new Error(`样本帧路径均已占用：${basename(candidate)}`);
 }
 
 function decimateFrames(frames: AgentRecordingFrame[]): { kept: AgentRecordingFrame[]; bytes: number; dropped: number } {
@@ -701,7 +712,35 @@ export async function runScreencastStop(
       );
     }
 
+    const first = session.frames[0]!;
     const last = session.frames[session.frames.length - 1]!;
+    let firstFramePath: string;
+    let lastFramePath: string;
+    if (format === "frames") {
+      firstFramePath = join(outPath, "frame-0001.jpg");
+      lastFramePath = join(outPath, `frame-${String(session.frames.length).padStart(4, "0")}.jpg`);
+    } else {
+      const base = join(dirname(outPath), basename(outPath).replace(/\.[^.]+$/, ""));
+      firstFramePath = `${base}.first.jpg`;
+      lastFramePath = `${base}.last.jpg`;
+      const sidecarFailure = (message: string): PageToolResult =>
+        textResult(JSON.stringify({ error: message, filePath: outPath, partialSuccess: true }), true);
+      for (const [index, candidate, frame] of [[0, firstFramePath, first], [1, lastFramePath, last]] as const) {
+        try {
+          let target = uniqueSampleFramePath(candidate);
+          if (chosenPath) {
+            const checked = admitOrFallback(target, false, true);
+            if (!checked.ok) return sidecarFailure(`保存样本帧被拒绝（${checked.reason}）`);
+            target = checked.path;
+          }
+          writeAtomicBinary(target, frame.data);
+          if (index === 0) firstFramePath = target;
+          else lastFramePath = target;
+        } catch (err) {
+          return sidecarFailure(`保存样本帧失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
     return textResult(
       JSON.stringify({
         ok: true,
@@ -712,6 +751,9 @@ export async function runScreencastStop(
         durationMs,
         width: last.width,
         height: last.height,
+        firstFramePath,
+        lastFramePath,
+        sampleFramePath: lastFramePath,
         ...(fallbackReason ? { fallbackReason } : {}),
       }),
     );
