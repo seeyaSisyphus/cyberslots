@@ -12,7 +12,7 @@ import {
   parseAntigravityInitialize,
   type AntigravityInitializeInfo,
 } from './antigravityProtocol';
-import { resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
+import { antigravityCliMissingMessage, resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
 
 export type AntigravityAcpProbeResult =
   | { status: 'initialized'; initialize: AntigravityInitializeInfo; sessionUpdates: SessionNotification[] }
@@ -39,6 +39,9 @@ export interface AntigravityAcpProbeOptions {
 export async function probeAntigravityAcp(options: AntigravityAcpProbeOptions = {}): Promise<AntigravityAcpProbeResult> {
   const cwd = options.cwd ?? process.cwd();
   const spec = (options.resolveSpawn ?? resolveAntigravityCli)(['acp'], options.cliPath);
+  // 诊断探针同样遵守 `missing` 约定：定位不到 agy 时不得 spawn 占位命令，
+  // 直接以可读文案 reject（本函数的返回值没有 error 变体，调用方是诊断脚本/单测）。
+  if (spec.missing) throw new Error(antigravityCliMissingMessage(options.cliPath));
   const sessionUpdates: SessionNotification[] = [];
   const acpProcess = (options.createProcess ?? createAntigravityAcpProcess)({
     command: spec.command,

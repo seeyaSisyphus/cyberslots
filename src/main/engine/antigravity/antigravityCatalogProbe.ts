@@ -20,7 +20,7 @@ import {
   setAntigravityCatalogAuthority,
 } from './antigravityCatalog';
 import { isAntigravityAuthRequired, isRecord, str } from './antigravityProtocol';
-import { antigravityCliIdentity, resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
+import { antigravityCliIdentity, antigravityCliMissingMessage, resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
 
 export const ANTIGRAVITY_CATALOG_PROBE_TIMEOUT_MS = 20_000;
 const FAIL_TTL_MS = 60_000;
@@ -120,6 +120,13 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
     log.warn('engine.antigravity', 'catalog resolve cli failed', { slot: options.account?.slot, error: message });
     return Promise.resolve({ ok: false, models: 0, error: message });
   }
+  if (spec.missing) {
+    // 未安装：不 spawn（否则 Windows 上是一条无意义的 `spawn EINVAL`）、也不登记目录身份
+    // ——那会把「猜的命令」当成一个可探测的目录键缓存下来。
+    const message = antigravityCliMissingMessage(options.cliPath);
+    log.debug('engine.antigravity', 'catalog probe skipped: agy not found', { slot: options.account?.slot });
+    return Promise.resolve({ ok: false, models: 0, error: message });
+  }
   const cliIdentity = options.account?.catalogKey ?? spec.entry ?? antigravityCliIdentity(options.cliPath) ?? spec.command;
   const env = options.account?.env ?? options.env;
   // 备用槽探针不得改写全局 authority（默认槽才是「当前账号」的权威目录）。
@@ -138,18 +145,22 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
   generations.set(cliIdentity, currentGeneration);
   const timeoutMs = options.timeoutMs ?? ANTIGRAVITY_CATALOG_PROBE_TIMEOUT_MS;
   const promise = (async (): Promise<AntigravityCatalogProbeResult> => {
-    const acpProcess = (options.createProcess ?? createAntigravityAcpProcess)({
-      command: spec.command,
-      args: spec.args,
-      cwd: options.cwd ?? process.cwd(),
-      env,
-      ...(spec.shell ? { shell: true } : {}),
-      handlers: {
-        sessionUpdate: async () => undefined,
-        requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-      },
-    });
+    // spawn 必须落在 try 内：CLI 不可执行时 `spawn()` 可能**同步**抛（Windows 上 .cmd 是 EINVAL），
+    // 落到 try 之外就会让本函数返回 rejected promise（旧实现正是如此：`pending` 里无人 catch，
+    // 每次 buildCatalog 都往 app.error 甩一条 unhandled rejection），而不是 `{ok:false, error}`。
+    let acpProcess: AntigravityAcpProcess | undefined;
     try {
+      acpProcess = (options.createProcess ?? createAntigravityAcpProcess)({
+        command: spec.command,
+        args: spec.args,
+        cwd: options.cwd ?? process.cwd(),
+        env,
+        ...(spec.shell ? { shell: true } : {}),
+        handlers: {
+          sessionUpdate: async () => undefined,
+          requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+        },
+      });
       const deadline = <T>(promise: Promise<T>, phase: string): Promise<T> => withDeadline(promise, timeoutMs, () => new Error(`Antigravity catalog ${phase} timed out`));
       await deadline(acpProcess.connection.initialize({
         protocolVersion: 1,
@@ -233,11 +244,16 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
       log.warn('engine.antigravity', 'catalog probe failed', { cliIdentity, error: message });
       return { ok: false, models: 0, error: message, cliIdentity };
     } finally {
-      await acpProcess.dispose();
+      // dispose 也不能把「本函数只 resolve」这条承诺打破：它一抛，finally 会把
+      // 返回 promise 重新变成 rejected（调用方只处理 `{ok:false}`）。
+      await acpProcess?.dispose().catch(() => undefined);
     }
   })();
   inflight.set(key, promise);
-  void promise.finally(() => {
+  void promise.catch(() => undefined).finally(() => {
+    // `catch` 不是装饰：本函数保证返回 `{ok:false}` 而不 reject，但 dispose/测试注入
+    // 仍可能把在建的 promise 弄成 rejected —— `.finally()` 派生链上的 rejection 没人接住
+    // 就是一条 unhandled rejection（旧事故形态），所以先吞再清登记。
     if (inflight.get(key) === promise) inflight.delete(key);
   });
   return promise;

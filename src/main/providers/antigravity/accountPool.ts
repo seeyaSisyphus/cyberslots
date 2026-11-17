@@ -38,6 +38,7 @@ import {
   parseAntigravityUsage,
 } from './antigravityQuota';
 import { antigravityDiagnostic as diagnostic, isRecord, num, str } from '../../engine/antigravity/antigravityProtocol';
+import { antigravityCliMissing, antigravityCliMissingMessage, invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
 import type {
   AntigravityCredentialProvider,
   AntigravityCredentialSpec,
@@ -131,7 +132,8 @@ function readFdTail(fd: number, size: number): string {
   return text;
 }
 
-/** 恢复落盘额度：只接受结构完整的窗口（比例 0–1、已知通道/窗口）。 */
+/** 恢复落盘额度：只接受结构完整的窗口（比例 0–1、已知通道/窗口）。
+ *  新鲜度（`queriedAt` 年龄）由 `loadQuotaCache` 按 TTL 另判 —— 结构合法不等于「还是当前额度」。 */
 function restoreQuota(value: unknown): AntigravityAccountQuotaView | undefined {
   if (!isRecord(value) || !Array.isArray(value.windows)) return undefined;
   const queriedAt = num(value.queriedAt);
@@ -149,6 +151,28 @@ function restoreQuota(value: unknown): AntigravityAccountQuotaView | undefined {
     windows.push({ channel, window, remainingFraction, ...(resetsAt !== undefined ? { resetsAt } : {}) });
   }
   return windows.length ? { queriedAt, windows } : undefined;
+}
+
+/**
+ * 落盘/沿用的旧额度还能不能当「当前额度」用（投影百分比与倒计时、参与冷却对账）。
+ *
+ * 只按 `queriedAt` 年龄判定，不逐窗看 `resetsAt`：逐窗丢弃会让「通道缺窗口」被
+ * `antigravityQuotaLacksChannel` 误读成账号根本没有该通道。
+ * TTL = 10 分钟 ≈ 自动刷新地板（`AUTO_REFRESH_FLOOR_MS` = 60s）与预热周期（5min）
+ * 的两轮：偶发失败不至于闪空，而「几天前的额度」绝不会被当成当前额度渲染
+ * （2026-11-12 事故：未装 agy 的机器把 5 天前的 5h 窗 100% 当成实时额度）。
+ */
+export const ANTIGRAVITY_QUOTA_CACHE_TTL_MS = 10 * 60_000;
+
+/** `queriedAt` 允许领先本机时钟的容差（超过即视为不可信、不投影）。 */
+const QUOTA_CLOCK_SKEW_MS = 5 * 60_000;
+
+function quotaIsCurrent(quota: AntigravityAccountQuotaView | undefined, now: number): boolean {
+  if (!quota) return false;
+  // 上界挡住「未来时间戳」：`now - queriedAt` 为负会永远判新鲜（NTP 回拨 / 拷贝了
+  // 时钟超前的数据目录）。5 分钟足以容纳正常抖动。
+  const age = now - quota.queriedAt;
+  return age <= ANTIGRAVITY_QUOTA_CACHE_TTL_MS && age >= -QUOTA_CLOCK_SKEW_MS;
 }
 
 interface DisagreedCooldownPin {
@@ -286,17 +310,24 @@ export class AntigravityAccountPool {
       ...this.quotaCache.keys(),
       ...this.views.keys(),
     ]);
+    let pruned = false;
     for (const slot of candidates) {
       if (this.hasStoredCredentials(slot)) continue;
-      this.quotaCache.delete(slot);
-      this.clearSlotCooldownPins(slot);
+      const hadQuota = this.quotaCache.delete(slot);
+      const hadPins = this.clearSlotCooldownPins(slot);
       this.views.delete(slot);
       this.emailLogCache.delete(slot);
+      if (hadQuota || hadPins) pruned = true;
     }
+    // 磁盘也要对齐：否则每次启动都把无凭据槽的旧额度重新读进来、再当场丢掉（残留永远清不掉）。
+    if (pruned) this.flushQuotaCache();
     this.queriedAt = Math.max(0, ...[...this.quotaCache.values()].map((quota) => quota.queriedAt));
   }
 
   configure(options: { rootDir: string; cliPath?: string; isolatedCredentialsSupported?: boolean }): void {
+    // 只有 cliPath 真变了才重算「本机有没有 agy」：本 accessor 每次 IPC/RPC 都会调用，
+    // 无条件作废会把 15s 定位缓存打废（每次快照重扫 PATH × 候选名）。
+    if (this.options.cliPath !== options.cliPath) invalidateAntigravityCliPresence();
     if (this.options.rootDir === options.rootDir) {
       this.options.cliPath = options.cliPath;
       if (options.isolatedCredentialsSupported !== undefined) this.options.isolatedCredentialsSupported = options.isolatedCredentialsSupported;
@@ -380,6 +411,12 @@ export class AntigravityAccountPool {
         if (!isAntigravityAccountSlot(slot)) continue;
         const quota = restoreQuota(value);
         if (!quota) continue;
+        if (!quotaIsCurrent(quota, this.now())) {
+          // 陈旧读数：既不投影额度（百分比/倒计时），也不参与冷却对账 ——
+          // 几天前的 5h 窗早就滚过了，重放它等于把「很久以前的读数」冻结成当前额度。
+          log.info('engine.antigravity', 'stale quota cache ignored', { slot, ageMs: this.now() - quota.queriedAt });
+          continue;
+        }
         this.quotaCache.set(slot, quota);
         this.views.set(slot, { slot, isolated: slot !== 1, status: 'unknown', quota });
         this.queriedAt = Math.max(this.queriedAt, quota.queriedAt);
@@ -585,6 +622,11 @@ export class AntigravityAccountPool {
   }
 
   private hasStoredCredentials(slot: AntigravityAccountSlotId): boolean {
+    // 槽 1 走系统共享凭据，恒为「已配置」：这里判的是**账号可用性**
+    //（`isSlotUsable` / `setActiveSlot` / 会话启动前的槽位迁移 / 预热目标），
+    // 不能把「本机装没装 CLI」混进来 —— 否则未安装 agy 的机器会先把槽 1 判成
+    // 「不可用或已被移除」并自动迁移账号，用户看不到「agy 未安装」这句话。
+    // 陈旧额度由 `quotaIsCurrent` 的新鲜度门槛兜住，不依赖这里。
     if (slot === 1) return true;
     return this.credentialIsolated(slot) && existsSync(join(this.options.rootDir, 'accounts', `slot-${slot}`, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
   }
@@ -598,7 +640,11 @@ export class AntigravityAccountPool {
   }
 
   private shouldQuery(slot: AntigravityAccountSlotId): boolean {
-    return !this.loggedOut.has(slot) && (this.hasStoredCredentials(slot) || this.slotInitialized(slot));
+    if (this.loggedOut.has(slot)) return false;
+    // CLI 不在（且没有显式配置）：不为它 spawn 无意义的 `/usage` 探测 ——
+    // 每轮刷新只会换来一条 ENOENT/EINVAL，白白污染日志与账号错误视图。
+    if (antigravityCliMissing(this.options.cliPath)) return false;
+    return this.hasStoredCredentials(slot) || this.slotInitialized(slot);
   }
 
   /** 槽位自己的 GEMINI_HOME：槽 2-4 的隔离 HOME 由登录/查询时注入，
@@ -717,13 +763,13 @@ export class AntigravityAccountPool {
   /** 由预热等后台执行器上报登录失效：复用粘性暂停并刷新缓存视图，避免后续自动探测继续弹登录页。 */
   noteAuthRequired(slot: AntigravityAccountSlotId): void {
     this.markAuthRequired(slot);
-    const prev = this.views.get(slot);
+    const prevQuota = this.views.get(slot)?.quota;
     this.views.set(slot, {
       slot,
       isolated: slot !== 1,
       status: 'auth-required',
       error: 'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
-      ...(prev?.quota ? { quota: prev.quota } : {}),
+      ...(prevQuota && quotaIsCurrent(prevQuota, this.now()) ? { quota: prevQuota } : {}),
     });
   }
 
@@ -797,8 +843,8 @@ export class AntigravityAccountPool {
   isSlotModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean {
     if (this.isModelKnownUnavailable(slot, modelId)) return true;
     if (!modelId) return false;
-    const quota = this.views.get(slot)?.quota ?? this.quotaCache.get(slot);
-    return antigravityQuotaLacksModelAccess(quota, modelId);
+    const cached = this.views.get(slot)?.quota ?? this.quotaCache.get(slot);
+    return antigravityQuotaLacksModelAccess(cached && quotaIsCurrent(cached, this.now()) ? cached : undefined, modelId);
   }
 
   slotEmail(slot: AntigravityAccountSlotId): string | undefined {
@@ -824,7 +870,11 @@ export class AntigravityAccountPool {
       slotCooldownFor: (slot, channel) => this.slotCooldownFor(slot, channel),
       setCooldown: (slot, channel, until, pin) => this.setCooldown(slot, channel, until, pin),
       knownView: (slot) => this.views.get(slot),
-      knownQuota: (slot) => this.views.get(slot)?.quota ?? this.quotaCache.get(slot),
+      knownQuota: (slot) => {
+        const cached = this.views.get(slot)?.quota ?? this.quotaCache.get(slot);
+        // 过期读数不参与选号/Pro 降级判定：降级为「未知」比拿旧额度当真更安全。
+        return cached && quotaIsCurrent(cached, this.now()) ? cached : undefined;
+      },
       candidateCacheFreshAvailable: (slot, channel) => this.candidateCacheFreshAvailable(slot, channel),
       channelWindowMetrics: (quota, channel) => this.channelWindowMetrics(quota, channel),
       queryAccount: (slot, force) => this.queryAccount(slot, force),
@@ -840,7 +890,28 @@ export class AntigravityAccountPool {
     return pickUsableAntigravitySlot(this.failoverHost(), options);
   }
 
+  /** 账号行状态口径（`snapshot()` 专用）：CLI 缺失且无可投影读数时落 `error`，
+   *  让用量页/设置卡显示可读的未安装原因，而不是「查询中」或静默空白。 */
+  private accountStatus(
+    slot: AntigravityAccountSlotId,
+    configured: boolean,
+    view: AntigravityAccountView | undefined,
+    missingCliError: string | undefined,
+  ): AntigravityAccountView['status'] {
+    if (!this.credentialIsolated(slot)) return 'unverified';
+    if (this.loggedOut.has(slot)) return 'auth-required';
+    if (this.restricted(slot)) return 'restricted';
+    if (missingCliError) return 'error';
+    if (view?.status === 'restricted') return 'unknown';
+    return view?.status ?? (configured ? 'unknown' : 'auth-required');
+  }
+
   snapshot(): AntigravityAccountPoolSnapshot {
+    const now = this.now();
+    // CLI 不在（且没有显式路径）：已配置但还没查过额度的槽不得画成「查询中」——
+    // `shouldQuery` 已不再为它发查询，那样会永久 loading。给可读的未安装原因。
+    const cliMissing = antigravityCliMissing(this.options.cliPath);
+    const cliMissingError = cliMissing ? antigravityCliMissingMessage(this.options.cliPath) : undefined;
     return {
       activeSlot: this.state.activeSlot,
       multiAccountSupported: this.credentialIsolated(2),
@@ -849,14 +920,25 @@ export class AntigravityAccountPool {
         const configured = this.hasStoredCredentials(slot);
         const view = this.views.get(slot);
         const email = configured ? this.accountEmail(slot) : undefined;
+        // 只投影仍在新鲜度内的读数：过期额度降级为「未知」，绝不画成当前额度。
+        const storedQuota = view?.quota;
+        const quota = storedQuota && quotaIsCurrent(storedQuota, now) ? storedQuota : undefined;
+        // 有账号但没有可投影的读数、且 CLI 不在：给可读的「未找到 agy」，而不是永久 pending 卡
+        // （`shouldQuery` 已不再为它发查询，靠 view.status 永远等不到 ready）。
+        // 未配置的隔离槽不受影响（保持 `auth-required`，登录入口才不会被这条错误顶掉）。
+        const missingCliError = configured && quota === undefined ? cliMissingError : undefined;
         return {
           slot,
           isolated: slot !== 1,
           configured,
           ...(email ? { email } : {}),
-          status: !this.credentialIsolated(slot) ? 'unverified' : this.loggedOut.has(slot) ? 'auth-required' : this.restricted(slot) ? 'restricted' : view?.status === 'restricted' ? 'unknown' : view?.status ?? (configured ? 'unknown' : 'auth-required'),
-          ...(view?.quota ? { quota: { ...view.quota, windows: view.quota.windows.map((window) => ({ ...window })) } } : {}),
-          ...(view?.error && !(slot > 1 && !configured && this.loggedOut.has(slot)) ? { error: view.error } : {}),
+          status: this.accountStatus(slot, configured, view, missingCliError),
+          ...(quota ? { quota: { ...quota, windows: quota.windows.map((window) => ({ ...window })) } } : {}),
+          ...(view?.error && !(slot > 1 && !configured && this.loggedOut.has(slot))
+            ? { error: view.error }
+            : missingCliError
+              ? { error: missingCliError }
+              : {}),
           ...(persisted?.cooldownUntil ? { cooldownUntil: persisted.cooldownUntil } : {}),
           ...(persisted?.cooldowns ? { cooldowns: { ...persisted.cooldowns } } : {}),
           ...((this.logins.get(slot)?.state ?? view?.login) ? { login: { ...(this.logins.get(slot)?.state ?? view?.login)! } } : {}),
@@ -960,12 +1042,13 @@ export class AntigravityAccountPool {
         this.views.set(slot, blocked);
         return blocked;
       } else {
+        const cachedQuota = cached?.quota;
         const blocked: AntigravityAccountView = {
           slot,
           isolated: slot !== 1,
           status: 'auth-required',
           error: 'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
-          ...(cached?.quota ? { quota: cached.quota } : {}),
+          ...(cachedQuota && quotaIsCurrent(cachedQuota, this.now()) ? { quota: cachedQuota } : {}),
         };
         this.views.set(slot, blocked);
         return blocked;
@@ -1076,12 +1159,16 @@ export class AntigravityAccountPool {
         }
       }
       const previous = this.views.get(slot);
+      // 刷新失败沿用旧额度只为「不闪空」：读数已过 TTL 就降级为「额度未知」，
+      // 否则一次失败就等于把这份旧额度冻结成永久的「当前额度」。
+      const previousQuota = previous?.quota;
+      const retainedQuota = previousQuota && quotaIsCurrent(previousQuota, this.now()) ? previousQuota : undefined;
       const view: AntigravityAccountView = {
         slot,
         isolated: slot !== 1,
         status: kind === 'restricted' ? 'restricted' : kind === 'auth-required' ? 'auth-required' : 'error',
         ...(!unconfiguredIsolatedAuth ? { error: diagnostic(error) } : {}),
-        ...(previous?.quota ? { quota: previous.quota } : {}),
+        ...(retainedQuota ? { quota: retainedQuota } : {}),
       };
       this.views.set(slot, view);
       if (kind === 'restricted') this.persist();
@@ -1275,36 +1362,51 @@ export class AntigravityAccountPool {
     const token = {};
     this.loginTokens.set(slot, token);
     const isCurrent = (): boolean => this.loginTokens.get(slot) === token;
-    const process = startAntigravityLogin({
-      account,
-      cliPath: this.options.cliPath,
-      onState: (state: AntigravityLoginView) => {
-        if (generation !== this.generation || !isCurrent()) return;
-        // 终态失败必须释放槽位：logins 条目残留会让 queryAccount 永久短路。
-        if (state.status === 'error') this.logins.delete(slot);
-        this.views.set(slot, { ...this.views.get(slot), slot, isolated: slot !== 1, status: this.views.get(slot)?.status ?? 'unknown', login: state });
-      },
-      onSuccess: async () => {
-        if (generation !== this.generation || !isCurrent()) return;
-        this.logins.delete(slot);
-        this.loggedOut.delete(slot);
-        this.clearAuthRequired(slot);
-        this.clearSlotModelAvailability(slot);
-        this.views.set(slot, { slot, isolated: slot !== 1, status: 'unknown' });
-        const prevState = this.state.accounts[slot];
-        if (prevState) {
-          const nextState = { ...prevState };
-          delete nextState.restrictedAt;
-          delete nextState.cooldownUntil;
-          delete nextState.cooldowns;
-          delete nextState.loggedOutAt;
-          this.assignAccountState(slot, nextState);
-        }
-        this.persist();
-        this.bumpCredVersion(slot);
-        await this.queryAccount(slot, true);
-      },
-    });
+    let process: AntigravityLoginProcess;
+    try {
+      process = startAntigravityLogin({
+        account,
+        cliPath: this.options.cliPath,
+        onState: (state: AntigravityLoginView) => {
+          if (generation !== this.generation || !isCurrent()) return;
+          // 终态失败必须释放槽位：logins 条目残留会让 queryAccount 永久短路。
+          if (state.status === 'error') this.logins.delete(slot);
+          this.views.set(slot, { ...this.views.get(slot), slot, isolated: slot !== 1, status: this.views.get(slot)?.status ?? 'unknown', login: state });
+        },
+        onSuccess: async () => {
+          if (generation !== this.generation || !isCurrent()) return;
+          this.logins.delete(slot);
+          this.loggedOut.delete(slot);
+          this.clearAuthRequired(slot);
+          this.clearSlotModelAvailability(slot);
+          this.views.set(slot, { slot, isolated: slot !== 1, status: 'unknown' });
+          const prevState = this.state.accounts[slot];
+          if (prevState) {
+            const nextState = { ...prevState };
+            delete nextState.restrictedAt;
+            delete nextState.cooldownUntil;
+            delete nextState.cooldowns;
+            delete nextState.loggedOutAt;
+            this.assignAccountState(slot, nextState);
+          }
+          this.persist();
+          this.bumpCredVersion(slot);
+          await this.queryAccount(slot, true);
+        },
+      });
+    } catch (error) {
+      // 起不来登录进程（agy 不在、路径无效、.cmd 形态解析不出 JS 入口）：把刚置的
+      // 「starting」收口成可读错误 —— 否则设置卡会一直转圈，且 `logins` 里没有条目可取消。
+      this.loginTokens.delete(slot);
+      this.views.set(slot, {
+        slot,
+        isolated: slot !== 1,
+        status: 'unknown',
+        login: { status: 'error', error: diagnostic(error) },
+      });
+      log.warn('engine.antigravity', 'login process failed to start', { slot, error: diagnostic(error) });
+      throw error;
+    }
     this.logins.set(slot, process);
     await process.ready;
     return this.snapshot();

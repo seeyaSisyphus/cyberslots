@@ -147,6 +147,7 @@ import {
 } from './antigravitySubagentTranscript';
 import {
   ANTIGRAVITY_ACP_VERIFIED_VERSION,
+  antigravityCliMissingMessage,
   antigravityVersionAtLeast,
   probeAntigravityVersion,
   resolveAntigravityCli,
@@ -569,8 +570,12 @@ export class AntigravityAdapter
     const args = this.buildAcpArgs();
     this.activeAcpArgs = args;
     this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
-    const spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
+    let spec: AntigravitySpawnSpec | undefined;
     try {
+      // 解析与 spawn 同置 try 内：CLI 路径解析失败/未安装时必须是可读的启动错误，
+      // 不能漏成 `start()` 的裸 rejection（同 catalog 探测的 EINVAL 事故面）。
+      spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
+      if (spec.missing) throw new Error(antigravityCliMissingMessage(this.opts.cliPath));
       this.process = (this.opts.createProcess ?? createAntigravityAcpProcess)({
         command: spec.command,
         args: spec.args,
@@ -595,7 +600,7 @@ export class AntigravityAdapter
     }
 
     log.info('engine.antigravity', 'ACP process spawned', {
-      command: spec.label,
+      command: spec?.label,
       cwd: this.opts.cwd,
       pid: this.process.pid,
       resumed: Boolean(this.opts.resumeSessionId),
@@ -1729,6 +1734,9 @@ export class AntigravityAdapter
       this.activeAcpArgs = args;
       this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
       const spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
+      // 运行中卸载/挪走 CLI：权限重签不得 spawn 占位命令，给可读文案
+      //（调用方 prepareSessionBeforePrompt / setMode 的 try 会把它落成回合错误）。
+      if (spec.missing) throw new Error(antigravityCliMissingMessage(this.opts.cliPath));
       this.process = (this.opts.createProcess ?? createAntigravityAcpProcess)({
         command: spec.command,
         args: spec.args,

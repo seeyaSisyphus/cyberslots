@@ -11,7 +11,7 @@
  * 一次在途探测。
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createFakeAntigravityAcpProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
@@ -272,5 +272,39 @@ describe('warmAntigravityCatalog · 并发探测按 catalogKey 隔离', () => {
         defaultEffort: 'xhigh',
       }),
     ]);
+  });
+});
+
+describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
+  it('未安装（spec.missing）不 spawn、不登记目录，返回可读的「未找到 agy」错误', async () => {
+    const key = uniqueKey('missing');
+    const createProcess = vi.fn();
+    const result = await warmAntigravityCatalog({
+      account: account(1, key),
+      force: true,
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'path', missing: true }),
+      createProcess,
+    });
+    expect(result).toMatchObject({ ok: false, models: 0 });
+    expect(result.error).toMatch(/未找到 agy/);
+    expect(createProcess).not.toHaveBeenCalled();
+    expect(getAntigravityCatalog(key)).toBeUndefined();
+  });
+
+  it('createProcess 同步抛（Windows .cmd 的 spawn EINVAL）必须归一为 {ok:false}，不得 reject', async () => {
+    // 旧实现把 spawn 放在 try 之外：同步抛让返回的 promise 变成 rejected，而
+    // `void promise.finally(...)` 派生的那条链没人接住 → 每次 buildCatalog 都往
+    // app.error 甩一条 unhandled rejection（2026-11-12 线上日志即此形态）。
+    const key = uniqueKey('sync-throw');
+    const result = await warmAntigravityCatalog({
+      account: account(1, key),
+      force: true,
+      resolveSpawn: () => spawn,
+      createProcess: () => {
+        throw new Error('spawn EINVAL');
+      },
+    });
+    expect(result).toMatchObject({ ok: false, models: 0, error: 'spawn EINVAL' });
+    expect(getAntigravityCatalog(key)).toBeUndefined();
   });
 });
