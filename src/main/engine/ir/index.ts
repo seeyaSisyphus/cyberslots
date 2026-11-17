@@ -12,6 +12,22 @@ export {
   type CanonicalValidationResult,
 } from './validator';
 export {
+  classifyInboundFrame,
+  defineDialectCatalog,
+  DialectCensusTracker,
+  diffDialectCensus,
+  type ClassifyInboundOptions,
+  type DialectCensusDiff,
+  type DialectCensusSnapshot,
+  type DialectFrameCatalog,
+  type DialectFrameCatalogInit,
+  type DialectFrameCensusEntry,
+  type DialectHandledEntry,
+  type InboundFrameClassification,
+} from './dialectCatalog';
+export {
+  defaultOnInvalidMode,
+  isIrTestEnvironment,
   canonicalFrameToEngineEvent,
   CanonicalLifecycleKernel,
   type CanonicalLifecycleDisposeOptions,

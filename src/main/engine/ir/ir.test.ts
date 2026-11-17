@@ -145,6 +145,45 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
     expect(resEmptyId.ok).toBe(false);
   });
 
+  it('生产态/开发态默认 onInvalid="warn"（告警 + issue + 回调取证，不崩溃）', async () => {
+    const { compatAudit } = await import('../compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevVitest = process.env.VITEST;
+    const prevWorkerId = process.env.VITEST_WORKER_ID;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.VITEST;
+      delete process.env.VITEST_WORKER_ID;
+
+      const emitted: EngineEvent[] = [];
+      const captured: Array<{ frame: unknown; errors: readonly string[] }> = [];
+      const kernel = new CanonicalLifecycleKernel({
+        engine: 'codex',
+        emit: (e) => emitted.push(e),
+        onValidationError: (frame, errors) => captured.push({ frame, errors }),
+      });
+
+      const badFrame = JSON.parse(JSON.stringify({ kind: 'tool.upsert', turnId: 1, toolCallId: 'tc-bad' })) as Parameters<
+        CanonicalLifecycleKernel['ingest']
+      >[0];
+      expect(() => kernel.ingest(badFrame)).not.toThrow();
+      expect(emitted).toHaveLength(0);
+      expect(captured).toHaveLength(1);
+      expect(auditSpy).toHaveBeenCalledWith(
+        'codex',
+        'parse-error',
+        expect.stringContaining('invalid-ir:tool.upsert:'),
+        badFrame,
+      );
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevVitest !== undefined) process.env.VITEST = prevVitest;
+      if (prevWorkerId !== undefined) process.env.VITEST_WORKER_ID = prevWorkerId;
+      auditSpy.mockRestore();
+    }
+  });
+
   it('tool.upsert 按帧 mode="snapshot" 终态自动保留开卡结构', () => {
     const emitted: EngineEvent[] = [];
     const kernel = new CanonicalLifecycleKernel({ emit: (e) => emitted.push(e) });
