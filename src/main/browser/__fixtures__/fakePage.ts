@@ -222,6 +222,7 @@ export class FakeDialog {
   constructor(
     private readonly dialogType: string,
     private readonly dialogMessage: string,
+    private readonly ownerPage?: Page,
   ) {}
 
   type(): string {
@@ -232,6 +233,10 @@ export class FakeDialog {
   message(): string {
     this.messageCalls++;
     return this.dialogMessage;
+  }
+
+  page(): Page | null {
+    return this.ownerPage ?? null;
   }
 
   async accept(promptText?: string): Promise<void> {
@@ -258,6 +263,9 @@ export type FakeGotoMode =
 /** 鼠标面：产品代码按真实签名调用，替身不模拟坐标。 */
 export interface FakeMouse {
   click: (...args: unknown[]) => Promise<void>;
+  dblclick: (...args: unknown[]) => Promise<void>;
+  down: (...args: unknown[]) => Promise<void>;
+  up: (...args: unknown[]) => Promise<void>;
   move: (...args: unknown[]) => Promise<void>;
   wheel: (...args: unknown[]) => Promise<void>;
 }
@@ -297,7 +305,9 @@ export class FakePage {
   /** keyboard.press 调用记录。 */
   readonly pressCalls: string[] = [];
   /** click(selector, options) 调用记录（Builtin 的 force 断言用）。 */
-  readonly clickCalls: Array<{ selector?: string; options?: { force?: boolean; timeout?: number } }> = [];
+  readonly clickCalls: Array<{ selector?: string; options?: { force?: boolean; timeout?: number; clickCount?: number } }> = [];
+  /** dblclick(selector, options) 调用记录。 */
+  readonly dblclickCalls: Array<{ selector?: string; options?: { force?: boolean; timeout?: number } }> = [];
   /** setInputFiles 调用记录（S5 上传准入用例用）。 */
   readonly uploadCalls: Array<{ selector?: string; files?: unknown }> = [];
   /** scroll_to_text 正反例共享记录；未命中也记录尝试后 reject。 */
@@ -313,6 +323,9 @@ export class FakePage {
   // keyboard.press(key)），替身不关心坐标，省略形参既满足调用面也不产生未用变量。
   readonly mouse: FakeMouse = {
     click: async () => {},
+    dblclick: async () => {},
+    down: async () => {},
+    up: async () => {},
     move: async () => {},
     wheel: async () => {},
   };
@@ -364,8 +377,19 @@ export class FakePage {
     return this.ctx;
   }
 
+  private readonly extraFrames: Frame[] = [];
+
   mainFrame(): Frame {
     return this.mainFrameRef;
+  }
+
+  frames(): Frame[] {
+    return [this.mainFrameRef, ...this.extraFrames];
+  }
+
+  /** 测试辅助：挂载模拟子 iframe Frame（默认只含 mainFrame）。 */
+  addChildFrame(frame: Frame): void {
+    this.extraFrames.push(frame);
   }
 
   // ---------------------------------------------------------- 事件
@@ -406,6 +430,11 @@ export class FakePage {
     return this.handlers.get(event)?.size ?? 0;
   }
 
+  /** 测试辅助：派发自定义 Page 事件（console/pageerror/request/response/requestfailed）。 */
+  emitTestEvent(event: string, ...args: unknown[]): void {
+    this.emit(event, ...args);
+  }
+
   private emit(event: string, ...args: unknown[]): void {
     const set = this.handlers.get(event);
     if (!set) return;
@@ -438,10 +467,54 @@ export class FakePage {
 
   /** javascript dialog（alert/confirm/prompt/beforeunload）。 */
   emitDialog(type = 'alert', message = ''): FakeDialog {
-    const dialog = new FakeDialog(type, message);
+    const dialog = new FakeDialog(type, message, this as unknown as Page);
     this.emit('dialog', dialog);
     return dialog;
   }
+
+  /** filechooser 事件模拟（触发点击上传按钮后选择器回调）。 */
+  emitFileChooser(setFilesImpl: (files: unknown) => Promise<void>): void {
+    this.emit('filechooser', {
+      element: () => ({}) as unknown,
+      isMultiple: () => false,
+      page: () => this as unknown as Page,
+      setFiles: setFilesImpl,
+    });
+  }
+
+  waitForEvent: Page['waitForEvent'] = ((
+    event: string,
+    optionsOrPredicate?: { predicate?: (arg: any) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal } | ((arg: any) => boolean | Promise<boolean>),
+  ): Promise<any> => {
+    const opts = typeof optionsOrPredicate === 'function'
+      ? { predicate: optionsOrPredicate }
+      : (optionsOrPredicate ?? {});
+    const timeoutMs = typeof opts.timeout === 'number' ? opts.timeout : 30_000;
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        this.off(event, listener);
+      };
+      const listener = async (arg: any): Promise<void> => {
+        try {
+          if (opts.predicate && !(await opts.predicate(arg))) return;
+          cleanup();
+          resolve(arg);
+        } catch (err) {
+          cleanup();
+          reject(err);
+        }
+      };
+      this.on(event, listener);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          cleanup();
+          reject(new Error(`Timeout waiting for event "${event}"`));
+        }, timeoutMs);
+      }
+    });
+  }) as Page['waitForEvent'];
 
   // ---------------------------------------------------------- 动作
 
@@ -515,6 +588,12 @@ export class FakePage {
 
   async setViewportSize(): Promise<void> {}
 
+  bringToFrontCalls = 0;
+
+  async bringToFront(): Promise<void> {
+    this.bringToFrontCalls++;
+  }
+
   viewportSize(): { width: number; height: number } {
     return { width: 1280, height: 800 };
   }
@@ -528,8 +607,12 @@ export class FakePage {
     return await this.evaluateImpl(pageFunction, arg);
   }
 
-  async click(selector?: string, options?: { force?: boolean; timeout?: number }): Promise<void> {
+  async click(selector?: string, options?: { force?: boolean; timeout?: number; clickCount?: number }): Promise<void> {
     this.clickCalls.push({ selector, options });
+  }
+
+  async dblclick(selector?: string, options?: { force?: boolean; timeout?: number }): Promise<void> {
+    this.dblclickCalls.push({ selector, options });
   }
 
   async fill(): Promise<void> {}
@@ -590,16 +673,19 @@ export type PageParitySurface = Pick<
   | 'off'
   | 'once'
   | 'mainFrame'
+  | 'frames'
   | 'waitForLoadState'
   | 'isClosed'
   | 'evaluate'
   | 'url'
   | 'title'
   | 'close'
+  | 'dblclick'
   | 'setInputFiles'
   | 'getByText'
   | 'route'
   | 'unroute'
+  | 'waitForEvent'
 >;
 
 type AssertAssignable<T extends U, U> = T;

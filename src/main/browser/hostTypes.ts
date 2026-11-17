@@ -45,7 +45,11 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 当前桥暴露给该会话的目标：agent tabs + 当前用户活动 tab。 */
   agentListTabs(sessionId: string): BuiltinAgentTabTarget[];
   /** 新建后台 agent tab（不激活、不抢用户焦点）；返回 null = 建不了。 */
-  agentNewTab(sessionId: string, root: string): Promise<{ targetId: string; tabId: string } | null>;
+  agentNewTab(
+    sessionId: string,
+    root: string,
+    opts?: { isolatedContext?: boolean | string },
+  ): Promise<{ targetId: string; tabId: string } | null>;
   /** 关闭指定 agent tab（只允许 owner='agent'）。 */
   agentCloseTab(sessionId: string, tabId: string): Promise<boolean>;
   /** 关闭该会话全部 agent tab（releaseSession / 回合结束调用）。 */
@@ -53,7 +57,15 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 后台 tab 保活降级：把未挂载 WCV 挂到零 bounds 视口区。 */
   agentMountZeroBounds(sessionId: string, tabId: string): void;
   /** 给后台 agent tab 设虚拟布局视口（WCV 仍 0×0 不可见；页面需已有已提交文档）。 */
-  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void;
+  agentSetBackgroundViewport(
+    sessionId: string,
+    tabId: string,
+    width: number,
+    height: number,
+    opts?: { deviceScaleFactor?: number; mobile?: boolean; pinned?: boolean },
+  ): void;
+  /** 激活并切至指定 tab（builtin 前台切页）。 */
+  agentActivateTab?(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean };
   /** 该会话活动 tab 的 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
    *  截图不可用、页面级 CDP 不可靠：builtin 会话页解析据此选可见页或后台 agent 页。 */
   agentViewReady(sessionId: string): boolean;
@@ -78,9 +90,12 @@ export async function agentNewTabWithCleanup(
   root: string,
   timeoutMs: number,
   timeoutText: string,
+  opts?: { isolatedContext?: boolean | string },
 ): Promise<BuiltinNewTab | null> {
   let abandoned = false;
-  const pending = host.agentNewTab(sessionId, root);
+  const pending = opts?.isolatedContext !== undefined
+    ? host.agentNewTab(sessionId, root, opts)
+    : host.agentNewTab(sessionId, root);
   const raced = withTimeout(pending, timeoutMs, timeoutText).catch((err) => {
     abandoned = true;
     throw err;

@@ -36,7 +36,8 @@ const agentNewTab = vi.fn<(sessionId: string, root: string) => Promise<{ targetI
 const agentCloseTab = vi.fn<(sessionId: string, tabId: string) => Promise<boolean>>();
 const closeAgentTabs = vi.fn<(sessionId: string) => void>();
 const agentMountZeroBounds = vi.fn<(sessionId: string, tabId: string) => void>();
-const agentSetBackgroundViewport = vi.fn<(sessionId: string, tabId: string, width: number, height: number) => void>();
+const agentSetBackgroundViewport = vi.fn<(sessionId: string, tabId: string, width: number, height: number, opts?: Record<string, unknown>) => void>();
+const agentActivateTab = vi.fn<(sessionId: string, tabId: string) => { ok: boolean; visible: boolean; popped: boolean }>();
 const hostStop = vi.fn();
 vi.mock('./hostFactory', () => ({
   createBrowserHost: vi.fn(() => ({
@@ -54,6 +55,7 @@ vi.mock('./hostFactory', () => ({
     closeAgentTabs,
     agentMountZeroBounds,
     agentSetBackgroundViewport,
+    agentActivateTab,
   })),
 }));
 
@@ -153,6 +155,8 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
       closeAgentTabs.mockReset();
       agentMountZeroBounds.mockReset();
       agentSetBackgroundViewport.mockReset();
+      agentActivateTab.mockReset();
+      agentActivateTab.mockReturnValue({ ok: true, visible: true, popped: false });
     hostStop.mockReset();
   });
 
@@ -834,5 +838,102 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     expect(textOf(res)).toContain('动作结果未知');
     expect(textOf(res)).toContain('页面已关闭/崩溃');
     expect(textOf(res)).not.toContain('已重建');
+  });
+
+  it('new_page 支持自定义视口/foreground，导航后补设防丢失；show_page 激活标签并返回状态；set_viewport 下发 CDP Metrics Override（P0-1）', async () => {
+    const { svc, pages, ctx } = harness();
+    const p = new FakePage('builtin-agent-vp', {
+      url: 'about:blank',
+      goto: 'navigate',
+      evaluate: async (fn) =>
+        typeof fn === 'string' && fn.includes('innerWidth')
+          ? { innerWidth: 1024, innerHeight: 768, devicePixelRatio: 2 }
+          : true,
+    });
+    const cdpSession = fakeCdpSession(p);
+    const cdpSend = vi.spyOn(cdpSession, 'send');
+    p.ctx = { newCDPSession: async () => cdpSession };
+    const origNewCdp = ctx.newCDPSession;
+    ctx.newCDPSession = async (candidate: FakePage) => {
+      if (candidate === p) return cdpSession;
+      return origNewCdp(candidate);
+    };
+    pages.push(p);
+    agentNewTab.mockImplementation(async (sessionId: string) => {
+      agentListTabs.mockReturnValue([
+        {
+          targetId: p.targetId,
+          tabId: 'tab-vp',
+          epoch: 1,
+          sessionId,
+          webContentsId: 44,
+          url: 'https://vp.example/',
+          title: 'VP',
+          owner: 'agent',
+          active: false,
+        },
+      ]);
+      return { targetId: p.targetId, tabId: 'tab-vp' };
+    });
+
+    const newRes = await svc.execute('s1', 'new_page', {
+      url: 'https://vp.example/',
+      foreground: true,
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    expect(newRes.isError).toBeUndefined();
+    expect(textOf(newRes)).toContain('前台 agent 标签页');
+    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-vp');
+    expect(agentSetBackgroundViewport).toHaveBeenCalledTimes(2);
+    expect(agentSetBackgroundViewport).toHaveBeenLastCalledWith('s1', 'tab-vp', 390, 844, {
+      deviceScaleFactor: 2,
+      mobile: true,
+      pinned: true,
+    });
+
+    const pageIdMatch = /pageId=(\S+?)（/.exec(textOf(newRes));
+    const pageId = pageIdMatch?.[1] ?? '';
+    expect(pageId).toBeTruthy();
+
+    agentActivateTab.mockClear();
+    const showRes = await svc.execute('s1', 'show_page', { pageId });
+    expect(showRes.isError).toBeUndefined();
+    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-vp');
+    const showParsed = JSON.parse(textOf(showRes)) as { activated: boolean; tabId: string; url: string };
+    expect(showParsed).toMatchObject({ activated: true, tabId: 'tab-vp', url: 'https://vp.example/' });
+
+    const vpRes = await svc.execute('s1', 'set_viewport', {
+      width: 1024,
+      height: 768,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    expect(vpRes.isError).toBeUndefined();
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.setDeviceMetricsOverride', {
+      width: 1024,
+      height: 768,
+      deviceScaleFactor: 2,
+      mobile: true,
+      screenWidth: 1024,
+      screenHeight: 768,
+    });
+    const vpParsed = JSON.parse(textOf(vpRes)) as { width: number; height: number; innerWidth: number; innerHeight: number };
+    expect(vpParsed).toMatchObject({ width: 1024, height: 768, innerWidth: 1024, innerHeight: 768 });
+  });
+
+  it('new_page({ isolatedContext }) 在 builtin 多页模式下透传隔离分区参数给 agentNewTab', async () => {
+    const { svc, pages } = harness();
+    agentNewTab.mockResolvedValueOnce({ targetId: 'builtin-wc-iso', tabId: 'tab-iso' });
+    pages.push(builtinPage('builtin-wc-iso', 'about:blank'));
+
+    const res = await svc.execute('s1', 'new_page', {
+      url: 'https://iso.example/',
+      isolatedContext: 'alice',
+    });
+    expect(res.isError).toBeUndefined();
+    expect(agentNewTab).toHaveBeenCalledWith('s1', expect.any(String), { isolatedContext: 'alice' });
   });
 });

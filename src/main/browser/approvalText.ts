@@ -9,6 +9,8 @@
 export const APPROVAL_DISCONNECTED_TEXT =
   "浏览器连接已断开，审批未作答（可重试）";
 export const APPROVAL_DENIED_TEXT = "用户拒绝或审批超时";
+export const INSPECT_ORIGIN_CHANGED_TEXT =
+  "审批后页面或源站已变化，未读取数据；请重新核对后再试";
 
 export interface ApprovalDenial {
   error: string;

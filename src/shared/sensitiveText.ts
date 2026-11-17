@@ -57,6 +57,15 @@ export function maskSensitiveInlineText(text: string): string {
         new RegExp(`("(?:[A-Za-z0-9_.-]*?(?:${sensitiveName}))"\\s*:\\s*")([^"]*)(")`, 'gi'),
         (_m, p1: string, p2: string, p3: string) => `${p1}${maskValue(p2)}${p3}`,
       )
+      // ④b 上游截断导致缺少闭合引号的尾部 JSON/键值串（第二道防线，兜底防规则②④漏网）
+      .replace(
+        new RegExp(`("(?:[A-Za-z0-9_.-]*?(?:${sensitiveName}))"\\s*:\\s*")([^"]*)$`, 'gi'),
+        (_m, p1: string, p2: string) => `${p1}${maskValue(p2)}`,
+      )
+      .replace(
+        new RegExp(`(${keyBoundary}(?:${sensitiveName})\\s*[:=]\\s*)(["'])([^"']*)$`, 'gi'),
+        (_m, p1: string, q1: string, p2: string) => `${p1}${q1}${maskValue(p2)}`,
+      )
       // ⑤ 裸 JWT（无 `Bearer ` 前缀）：`eyJ…` 是 `{"` 的 base64 开头，三段点分。
       //    第三段放宽到任意非空白（真实签名段是 base64url，但错误体里常被截断成
       //    `….payload` 这类占位，严格 base64url 会漏）。凭据常被上游原样回显在

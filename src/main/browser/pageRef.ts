@@ -6,11 +6,17 @@
  * 边界：只 type import playwright-core / snapshot / snapshotWire / mockRouteSpec，零运行时依赖。
  */
 
-import type { Browser, CDPSession, Page } from "playwright-core";
+import type { Browser, BrowserContext, CDPSession, Page } from "playwright-core";
 
 import type { UidRegistry } from "./snapshot";
 import type { DomInfoEntry } from "./snapshotWire";
 import type { MockRouteBucket } from "./mockRouteSpec";
+import type { EmulationState } from "./emulateTool";
+import type { PendingDialogEntry } from "./inputTools";
+import type { AgentRecordingSession } from "./screencastTool";
+import type { ActivePerfTrace, PerfTraceReport } from "./performanceTool";
+import type { CdpIssueCollectorState } from "./diagnosticsTool";
+import type { CodeCoverageSession } from "./coverageTool";
 
 /** builtin 多页桶里的单页元数据（来自 WebBrowserService.agentListTargets）。 */
 export interface BuiltinPageMeta {
@@ -37,6 +43,8 @@ export interface PageRef extends MockRouteBucket {
   pageUrl: string | undefined;
   pageTitle: string | undefined;
   screenshot: string | undefined;
+  /** 最近一次截图对应页面 URL（防同页跨导航在复用窗内误用旧页审批预览图）。 */
+  screenshotUrl?: string;
   /** 最近一次截图写入时间（审批卡复用与面板新鲜度判定）。 */
   screenshotAt: number;
   /** 最近一次截图像素尺寸 → 页面 CSS 视口尺寸（click_at/hover 坐标反算）。 */
@@ -80,6 +88,26 @@ export interface PageRef extends MockRouteBucket {
   snapPage: Page | undefined;
   /** 最近一次 snapshot 文本（find 的搜索底稿，按会话存）。 */
   lastSnapshotText: string | undefined;
+  /** 当前挂起等待 handle_dialog 处理的 JS 对话框（非空时常规 DOM 动作先拦截提示）。 */
+  pendingDialog?: PendingDialogEntry;
+  /** 本桶增量仿真状态（emulate 工具跨调用合并 CSS 媒体特性/网络/视口用）。 */
+  emulation?: EmulationState;
+  /** 本会话创建的隔离 BrowserContext（key = 'name:<str>' 或 'ephemeral:<n>'）。 */
+  isolatedContexts?: Map<string, BrowserContext>;
+  /** 属于隔离 BrowserContext 的页面映射（close/切换时保留其余隔离上下文，关闭一次性空上下文）。 */
+  isolatedContextOfPage?: Map<Page, { key: string; context: BrowserContext; ephemeral: boolean }>;
+  /** 一次性隔离上下文递增序号。 */
+  isolatedSeq?: number;
+  /** agent 主动录制会话（screencast_start / screencast_stop，独立于远端手机投屏）。 */
+  recording?: AgentRecordingSession;
+  /** 正在进行中的性能 Trace（performance_start_trace / performance_stop_trace）。 */
+  perfTrace?: ActivePerfTrace;
+  /** 最近一次已完成的性能 Trace 报告（供 performance_analyze_insight 分片读取）。 */
+  lastPerfReport?: PerfTraceReport;
+  /** CDP Audits 域问题实时收集桶（get_issues）。 */
+  cdpIssues?: CdpIssueCollectorState;
+  /** CDP JS/CSS 代码覆盖率采集状态（code_coverage）。 */
+  coverage?: CodeCoverageSession;
 }
 
 /** CDP 接管的桌面应用连接（port 归一桶）。 */

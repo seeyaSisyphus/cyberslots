@@ -22,11 +22,12 @@
  */
 
 import { maskSensitiveInlineText } from '@shared/sensitiveText';
+import { cutTail } from '../../shared/text';
 import type { WebNetworkEntry } from '../../shared/webBrowser';
 import { withDeadline } from '../util/async';
 import { redactTextUrls } from '../util/urlRedact';
 import {
-  NET_LOG_CAP, POST_DATA_MAX, appendBodyLine, applyPostData, applyResponseBody, clearResponseBody, trimNetBuffer,
+  NET_LOG_CAP, appendBodyLine, applyPostData, applyResponseBody, clearResponseBody, redactAndCapPostData, trimNetBuffer,
 } from './netBuffer';
 import { cdpRefOf, entryScope } from './netEntryId';
 import {
@@ -71,8 +72,41 @@ export interface NetExtraRecord {
  *  `formatNetworkResult`；失败文案的单一真源是 `netBodyFetch.bodyFailureText`）。
  *  `code` 供工具日志摘要 `failures:{code:n}` 计数（`countNetworkBodyFailures` 只认它）。 */
 export type NetBodyOutcome =
-  | { body: string; base64Encoded: boolean }
+  | {
+      body: string;
+      base64Encoded: boolean;
+      wsFrameCount?: number;
+      wsCapturedFrameCount?: number;
+      wsTruncated?: boolean;
+    }
   | { unavailable: string; code?: NetBodyFailureCode };
+
+export interface NetAgentStreamState {
+  frames: Array<{ text: string; bytes: number; isDataFrame: boolean }>;
+  totalBytes: number;
+  capturedFrames: number;
+  retainedDataFrames: number;
+  dropped?: boolean;
+  truncated?: boolean;
+}
+
+const AGENT_STREAM_MAX_BYTES = 128 * 1024;
+const AGENT_STREAM_TAB_BUDGET = 2 * 1024 * 1024;
+const NET_TOMBSTONE_MAX = 4096;
+
+export interface NetTimingInfo {
+  dnsMs?: number;
+  tcpMs?: number;
+  tlsMs?: number;
+  waitTtfbMs?: number;
+  downloadMs?: number;
+  totalMs?: number;
+  protocol?: string;
+  priority?: string;
+  encodedDataLength?: number;
+  requestTime?: number;
+  receiveHeadersEndMs?: number;
+}
 
 /** net 采集所需的最小 tab 面（`WebTab` 结构满足它；测试可直造字面量）。 */
 export interface NetCaptureTab {
@@ -85,7 +119,12 @@ export interface NetCaptureTab {
   netFinished: Set<string>;
   /** requestId → 重定向 hop 代次：续跳时递增，异步回填必须核对代次（旧跳迟到结果不得覆盖新跳）。 */
   netHop: Map<string, number>;
+  netTimings?: Map<string, NetTimingInfo>;
   netBodyBytes: number;
+  netAgentStreams?: Map<string, NetAgentStreamState>;
+  netAgentStreamBytes?: number;
+  /** 已清空/淘汰的 requestId 墓碑（防迟到 responseReceived/ExtraInfo 复活已清条目，定界 4096）。 */
+  netTombstones?: Set<string>;
   netNavPending: boolean;
   captureReady: boolean;
   dbg: Electron.Debugger | null;
@@ -194,16 +233,40 @@ function dropStaleExtras(tab: NetCaptureTab, id: string, hop: number): void {
   delete rec.resStatus;
 }
 
+/** 清理单个网络条目的全部附属状态（淘汰、局部 clear、重定向均可共用）。 */
+export function purgeNetEntryMeta(tab: NetCaptureTab, id: string): void {
+  tab.netMime.delete(id);
+  tab.netExtra.delete(id);
+  clearFinishedOf(tab, id);
+  tab.netHop.delete(id);
+  tab.netTimings?.delete(id);
+  const st = tab.netAgentStreams?.get(id);
+  if (st) {
+    tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - st.totalBytes);
+    tab.netAgentStreams!.delete(id);
+  }
+}
+
+/** 登记已清空/淘汰的 requestId 墓碑，防止迟到响应/ExtraInfo 复活幽灵条目（B-M1）。 */
+export function markNetTombstone(tab: NetCaptureTab, id: string): void {
+  const set = (tab.netTombstones ??= new Set());
+  if (set.has(id)) {
+    set.delete(id);
+  } else if (set.size >= NET_TOMBSTONE_MAX) {
+    const oldest = set.values().next();
+    if (!oldest.done) set.delete(oldest.value);
+  }
+  set.add(id);
+}
+
 /** 网络缓冲淘汰（策略见 netBuffer 纯模块）：条目数超上限丢最旧 + 正文超预算只丢正文。
  *  被丢 id 的附属登记（mime / ExtraInfo 暂存 / 结束标记 / hop）一并摘除 —— 漏删会让 preserve
  *  长挂的会话里这些 Map/Set 单调增长。 */
 export function trimNetLog(tab: NetCaptureTab): void {
   const r = trimNetBuffer(tab.netLog, tab.netBodyBytes);
   for (const id of r.evicted) {
-    tab.netMime.delete(id);
-    tab.netExtra.delete(id);
-    clearFinishedOf(tab, id);
-    tab.netHop.delete(id);
+    purgeNetEntryMeta(tab, id);
+    markNetTombstone(tab, id);
   }
   tab.netBodyBytes = r.bodyBytes;
 }
@@ -214,12 +277,75 @@ export function trimNetLog(tab: NetCaptureTab): void {
  *  `netSessions` / `netDisabledSessions`（子 target 登记）**不在此列**：清的是条目缓冲，
  *  不是存活 target 的登记。 */
 export function clearNetBuffers(tab: NetCaptureTab): void {
+  for (const e of tab.netLog) markNetTombstone(tab, e.id);
+  for (const id of tab.netExtra.keys()) markNetTombstone(tab, id);
+  for (const id of tab.netHop.keys()) markNetTombstone(tab, id);
+  for (const id of tab.netMime.keys()) markNetTombstone(tab, id);
   tab.netLog = [];
   tab.netBodyBytes = 0;
   tab.netMime.clear();
   tab.netExtra.clear();
   tab.netFinished.clear();
   tab.netHop.clear();
+  tab.netTimings?.clear();
+  tab.netAgentStreams?.clear();
+  tab.netAgentStreamBytes = 0;
+}
+
+function r1Ms(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+function recordCdpTimingFromResponse(
+  tab: NetCaptureTab,
+  id: string,
+  response: { timing?: Record<string, number>; protocol?: string; priority?: string },
+): void {
+  const t = response.timing;
+  const info: NetTimingInfo = {};
+  if (typeof response.protocol === 'string' && response.protocol) info.protocol = response.protocol;
+  if (typeof response.priority === 'string' && response.priority) info.priority = response.priority;
+  if (t && typeof t === 'object') {
+    if (typeof t.dnsStart === 'number' && typeof t.dnsEnd === 'number' && t.dnsStart >= 0 && t.dnsEnd >= t.dnsStart) {
+      info.dnsMs = r1Ms(t.dnsEnd - t.dnsStart);
+    }
+    if (
+      typeof t.sslStart === 'number' &&
+      typeof t.sslEnd === 'number' &&
+      t.sslStart >= 0 &&
+      t.sslEnd >= t.sslStart
+    ) {
+      info.tlsMs = r1Ms(t.sslEnd - t.sslStart);
+    }
+    if (
+      typeof t.connectStart === 'number' &&
+      typeof t.connectEnd === 'number' &&
+      t.connectStart >= 0 &&
+      t.connectEnd >= t.connectStart
+    ) {
+      const tlsPart =
+        typeof t.sslStart === 'number' && t.sslStart >= t.connectStart && typeof t.sslEnd === 'number' && t.sslEnd >= t.sslStart
+          ? t.sslEnd - t.sslStart
+          : 0;
+      info.tcpMs = r1Ms(Math.max(0, t.connectEnd - t.connectStart - tlsPart));
+    }
+    if (typeof t.sendEnd === 'number' && t.sendEnd >= 0) {
+      const hdrStart =
+        typeof t.receiveHeadersStart === 'number' && t.receiveHeadersStart >= t.sendEnd
+          ? t.receiveHeadersStart
+          : typeof t.receiveHeadersEnd === 'number' && t.receiveHeadersEnd >= t.sendEnd
+            ? t.receiveHeadersEnd
+            : undefined;
+      if (hdrStart !== undefined) info.waitTtfbMs = r1Ms(hdrStart - t.sendEnd);
+    }
+    if (typeof t.requestTime === 'number' && t.requestTime > 0) info.requestTime = t.requestTime;
+    if (typeof t.receiveHeadersEnd === 'number' && t.receiveHeadersEnd >= 0) {
+      info.receiveHeadersEndMs = t.receiveHeadersEnd;
+    }
+  }
+  if (Object.keys(info).length > 0) {
+    (tab.netTimings ??= new Map()).set(id, { ...(tab.netTimings?.get(id) ?? {}), ...info });
+  }
 }
 
 export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
@@ -267,6 +393,12 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
     existing.postData = undefined;
     existing.error = undefined;
     tab.netMime.delete(p.requestId);
+    tab.netTimings?.delete(p.requestId);
+    const oldStream = tab.netAgentStreams?.get(p.requestId);
+    if (oldStream) {
+      tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - oldStream.totalBytes);
+      tab.netAgentStreams!.delete(p.requestId);
+    }
     existing.method = p.request.method ?? existing.method;
     existing.url = p.request.url;
     if (p.type) existing.type = p.type;
@@ -276,20 +408,21 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
     dropStaleExtras(tab, p.requestId, hop);
     replayPendingReq(tab, existing, hop);
     delete existing.partial; // 续跳带来了真方法/真头，stub 的「未采集」标记不再成立
-    if (typeof p.request.postData === 'string') existing.postData = p.request.postData.slice(0, POST_DATA_MAX);
+    if (typeof p.request.postData === 'string') existing.postData = redactAndCapPostData(p.request.postData);
     existing.status = redirect?.status;
     existing.resHeaders = redirect?.headers ? { ...redirect.headers } : undefined;
     existing.ts = Date.now();
     push({ ...existing });
     return;
   }
+  if (tab.netTombstones?.has(p.requestId)) return;
   const entry: WebNetworkEntry = {
     id: p.requestId,
     method: p.request.method ?? 'GET',
     url: p.request.url,
     type: p.type ?? '',
     reqHeaders: p.request.headers ?? {},
-    postData: typeof p.request.postData === 'string' ? p.request.postData.slice(0, POST_DATA_MAX) : undefined,
+    postData: redactAndCapPostData(p.request.postData),
     ts: Date.now(),
     navStart: takeNavMark(tab),
     ...entryScope(tab.netSessions, p.requestId),
@@ -325,6 +458,7 @@ export function onNetExtraInfo(
   const id = p.requestId;
   const hop = hopOf(tab, id);
   const e = tab.netLog.find((x) => x.id === id);
+  if (!e && tab.netTombstones?.has(id)) return;
   const rec = extraRecord(tab, id);
   if (side === 'req') {
     if (e && rec.appliedReqHop !== hop) {
@@ -404,6 +538,7 @@ export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown
   const id = p.requestId;
   const hop = hopOf(tab, id);
   let e = tab.netLog.find((x) => x.id === id);
+  if (!e && tab.netTombstones?.has(id)) return;
   if (!e && p.response.url) {
     // 兜底：极端时序下 responseReceived 先于 requestWillBeSent 被收到
     // （或 request 事件漏采）——用响应侧信息建一条 stub，避免状态码/响应头永久缺失。
@@ -437,6 +572,11 @@ export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown
   extraRecord(tab, id).resSeenHop = hop;
   if (p.type) e.type = p.type;
   if (typeof p.response.mimeType === 'string') tab.netMime.set(id, p.response.mimeType);
+  recordCdpTimingFromResponse(
+    tab,
+    id,
+    p.response as { timing?: Record<string, number>; protocol?: string; priority?: string },
+  );
   push({ ...e });
 }
 
@@ -445,10 +585,27 @@ export async function onNetFinished(
   params: Record<string, unknown>,
   push: NetEntryPush,
 ): Promise<void> {
-  const p = params as { requestId?: string };
+  const p = params as { requestId?: string; timestamp?: number; encodedDataLength?: number };
   const id = p.requestId;
   const e = id ? tab.netLog.find((x) => x.id === id) : undefined;
   if (!e || !id) return;
+  const existingTiming = tab.netTimings?.get(id);
+  if (existingTiming) {
+    if (typeof p.encodedDataLength === 'number' && p.encodedDataLength >= 0) {
+      existingTiming.encodedDataLength = p.encodedDataLength;
+    }
+    if (
+      typeof p.timestamp === 'number' &&
+      typeof existingTiming.requestTime === 'number' &&
+      p.timestamp >= existingTiming.requestTime
+    ) {
+      const totalMs = r1Ms((p.timestamp - existingTiming.requestTime) * 1000);
+      existingTiming.totalMs = totalMs;
+      if (typeof existingTiming.receiveHeadersEndMs === 'number') {
+        existingTiming.downloadMs = r1Ms(Math.max(0, totalMs - existingTiming.receiveHeadersEndMs));
+      }
+    }
+  }
   const hop = hopOf(tab, id);
   // 结束标记必须在任何 await 之前落：取体规划用它判 still-loading（晚落 = 并发工具调用误报）。
   // 键按 (id, hop) 记：await 期间续跳时，新 hop 绝不能继承上一跳的「已结束」。
@@ -571,10 +728,78 @@ export function onNetWebSocketHandshakeResponse(
   push({ ...e });
 }
 
+function trimUtf8TailSafe(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let lo = 0;
+  let hi = Math.min(text.length, maxBytes);
+  let best = '';
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = cutTail(text, mid);
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
 /** WS/SSE 完整正文追加：单帧/单事件不截断；单条缓冲 2MB 上限，超限丢最旧、保留最新
  *  （Chrome 同样保留完整帧，只是有总量上限）。**tab 必填**：漏传会让字节记账与真实正文脱钩。 */
-function appendStreamBody(tab: NetCaptureTab, e: WebNetworkEntry, line: string): void {
+function appendStreamBody(
+  tab: NetCaptureTab,
+  e: WebNetworkEntry,
+  line: string,
+  opts?: { isDataFrame?: boolean; skipMask?: boolean },
+): void {
   tab.netBodyBytes = appendBodyLine(e, line, tab.netBodyBytes, STREAM_BODY_MAX);
+  const maskedLine = opts?.skipMask ? line : maskSensitiveInlineText(redactTextUrls(line, 'full'));
+  const isDataFrame = opts?.isDataFrame === true;
+  const streams = (tab.netAgentStreams ??= new Map());
+  let st = streams.get(e.id);
+  if (!st) {
+    st = { frames: [], totalBytes: 0, capturedFrames: 0, retainedDataFrames: 0 };
+    streams.set(e.id, st);
+  }
+  if (isDataFrame) st.capturedFrames++;
+  st.dropped = false;
+  let frameText = maskedLine;
+  let bytes = Buffer.byteLength(frameText, 'utf8');
+  if (bytes + 1 > AGENT_STREAM_MAX_BYTES) {
+    frameText = trimUtf8TailSafe(frameText, Math.max(0, AGENT_STREAM_MAX_BYTES - 1));
+    bytes = Buffer.byteLength(frameText, 'utf8');
+    st.truncated = true;
+    e.bodyTruncated = true;
+  }
+  st.frames.push({ text: frameText, bytes, isDataFrame });
+  st.totalBytes += bytes;
+  if (isDataFrame) st.retainedDataFrames++;
+  tab.netAgentStreamBytes = (tab.netAgentStreamBytes ?? 0) + bytes;
+  while (st.totalBytes > AGENT_STREAM_MAX_BYTES && st.frames.length > 1) {
+    const gone = st.frames.shift()!;
+    st.totalBytes = Math.max(0, st.totalBytes - gone.bytes);
+    tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - gone.bytes);
+    if (gone.isDataFrame) st.retainedDataFrames = Math.max(0, st.retainedDataFrames - 1);
+    st.truncated = true;
+    e.bodyTruncated = true;
+  }
+  if ((tab.netAgentStreamBytes ?? 0) > AGENT_STREAM_TAB_BUDGET) {
+    for (const candidate of tab.netLog) {
+      if ((tab.netAgentStreamBytes ?? 0) <= AGENT_STREAM_TAB_BUDGET) break;
+      if (candidate.id === e.id) continue;
+      const other = streams.get(candidate.id);
+      if (!other || other.frames.length === 0) continue;
+      tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - other.totalBytes);
+      other.frames = [];
+      other.totalBytes = 0;
+      other.retainedDataFrames = 0;
+      other.dropped = true;
+      other.truncated = true;
+      candidate.bodyTruncated = true;
+    }
+  }
   trimNetLog(tab);
 }
 
@@ -589,7 +814,12 @@ export function onNetWebSocketFrame(
   const p = params as { requestId?: string; response?: { opcode?: number; payloadData?: string } };
   const e = tab.netLog.find((x) => x.id === p.requestId);
   if (!e || !p.requestId) return;
-  appendStreamBody(tab, e, wsFrameText(dir, p.response?.opcode, p.response?.payloadData ?? ''));
+  const op = p.response?.opcode;
+  const isBinary = op === 2 || op === 9 || op === 10;
+  appendStreamBody(tab, e, wsFrameText(dir, op, p.response?.payloadData ?? ''), {
+    isDataFrame: true,
+    skipMask: isBinary,
+  });
   push({ ...e });
 }
 
@@ -603,7 +833,7 @@ export function onNetWebSocketFrameError(
   const p = params as { requestId?: string; errorMessage?: string };
   const e = tab.netLog.find((x) => x.id === p.requestId);
   if (!e || !p.requestId) return;
-  appendStreamBody(tab, e, wsFrameErrorText(p.errorMessage));
+  appendStreamBody(tab, e, wsFrameErrorText(p.errorMessage), { isDataFrame: false });
   push({ ...e });
 }
 
@@ -614,7 +844,7 @@ export function onNetWebSocketClosed(tab: NetCaptureTab, params: Record<string, 
   const e = tab.netLog.find((x) => x.id === p.requestId);
   if (!e || !p.requestId) return;
   markFinished(tab, p.requestId, hopOf(tab, p.requestId));
-  appendStreamBody(tab, e, wsClosedText(Date.now() - e.ts));
+  appendStreamBody(tab, e, wsClosedText(Date.now() - e.ts), { isDataFrame: false, skipMask: true });
   push({ ...e });
 }
 
@@ -624,7 +854,7 @@ export function onNetEventSourceMessage(tab: NetCaptureTab, params: Record<strin
   const e = tab.netLog.find((x) => x.id === p.requestId);
   if (!e || !p.requestId) return;
   const name = p.eventName || 'message';
-  appendStreamBody(tab, e, `SSE ${name}\n${String(p.data ?? '')}`);
+  appendStreamBody(tab, e, `SSE ${name}\n${String(p.data ?? '')}`, { isDataFrame: true });
   push({ ...e });
 }
 
@@ -665,8 +895,41 @@ export async function collectNetworkBodies(
     if (seen.has(id)) continue;
     seen.add(id);
     const e = index.get(id);
-    if (e) present.push(e);
-    else out.set(id, evictedOutcome());
+    if (!e) {
+      out.set(id, evictedOutcome());
+      continue;
+    }
+    const agentStream = tab.netAgentStreams?.get(e.id);
+    if (agentStream && agentStream.frames.length > 0 && e.body !== undefined) {
+      out.set(id, {
+        body: `${agentStream.frames.map((f) => f.text).join('\n')}\n`,
+        base64Encoded: false,
+        wsFrameCount: agentStream.retainedDataFrames,
+        wsCapturedFrameCount: agentStream.capturedFrames,
+        ...(agentStream.truncated ? { wsTruncated: true } : {}),
+      });
+      continue;
+    }
+    const lowerType = (e.type ?? '').toLowerCase();
+    if (lowerType === 'websocket' || lowerType === 'eventsource') {
+      if (agentStream?.dropped || e.bodyTruncated || e.body !== undefined) {
+        out.set(id, { code: 'body-dropped', unavailable: bodyFailureText({ code: 'body-dropped' }) });
+      } else if (e.error) {
+        out.set(id, { code: 'request-failed', unavailable: bodyFailureText({ code: 'request-failed', detail: e.error }) });
+      } else if (!isFinished(tab, e.id, hopOf(tab, e.id))) {
+        out.set(id, {
+          code: 'still-loading',
+          unavailable: lowerType === 'websocket' ? 'WebSocket 连接尚未收发数据帧' : 'EventSource 流尚未收到消息',
+        });
+      } else {
+        out.set(id, {
+          code: 'body-dropped',
+          unavailable: lowerType === 'websocket' ? 'WebSocket 连接已关闭且未收发数据帧' : 'EventSource 连接已关闭且未收到消息',
+        });
+      }
+      continue;
+    }
+    present.push(e);
   }
   if (present.length > 0) {
     const plan = planNetBodyFetch(present, {

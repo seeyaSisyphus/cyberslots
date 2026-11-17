@@ -79,6 +79,7 @@ export interface MockRouteConfig {
 export interface MockRouteEntry {
   id: string;
   page: Page;
+  scope?: "page" | "session";
   urlPattern: string;
   /** URL 判定（唯一真源：Playwright 侧 dispatcher 只做「全匹配」谓词，判定都在这里）。 */
   matcher: (url: URL) => boolean;
@@ -89,6 +90,7 @@ export interface MockRouteEntry {
   lastHitAt?: number;
   sequenceIndex: number;
   remainingTimes?: number;
+  hitWaiters?: Set<(reason: "hit" | "disabled" | "closed" | "replaced") => void>;
 }
 
 export interface MockRequestHit {
@@ -117,6 +119,9 @@ export interface MockRouteBucket {
 
 export interface ParsedMockRoute {
   ruleId?: string;
+  scope: "page" | "session";
+  waitForHit: boolean;
+  timeoutMs?: number;
   urlPattern: string;
   matcher: (url: URL) => boolean;
   config: MockRouteConfig;
@@ -330,6 +335,7 @@ const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyB
 const MOCK_ROUTE_ARG_KEYS = new Set([
   "ruleId", "urlPattern", "method", "requestHeaders", "requestBody", "requestBodyContains", "resourceType",
   "statusCode", "headers", "body", "bodyBase64", "delayMs", "fail", "fetchReal", "times", "sequence",
+  "scope", "waitForHit", "timeoutMs",
 ]);
 
 function unknownKey(args: Record<string, unknown>, allowed: ReadonlySet<string>): string | undefined {
@@ -459,6 +465,22 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
   if (args.fetchReal !== undefined && typeof args.fetchReal !== "boolean") return { ok: false, error: "fetchReal 必须是布尔值" };
   const fetchReal = args.fetchReal === true;
   if (fetchReal && steps.some((step) => step.fail)) return { ok: false, error: "fetchReal 不能与 fail 同时提供" };
+  let scope: "page" | "session" = "page";
+  if (args.scope !== undefined) {
+    if (args.scope !== "page" && args.scope !== "session") {
+      return { ok: false, error: "scope 必须是 'page' 或 'session'" };
+    }
+    scope = args.scope;
+  }
+  if (args.waitForHit !== undefined && typeof args.waitForHit !== "boolean") {
+    return { ok: false, error: "waitForHit 必须是布尔值" };
+  }
+  if (
+    args.timeoutMs !== undefined &&
+    (typeof args.timeoutMs !== "number" || !Number.isFinite(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > 60_000)
+  ) {
+    return { ok: false, error: "timeoutMs 必须是 1-60000 之间的数字" };
+  }
   if (JSON.stringify(args).length > 48_000) return { ok: false, error: "Mock 配置总大小不得超过 48000 字符，请减少步骤或正文" };
 
   let compiled: CompiledPattern;
@@ -477,6 +499,9 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
     ok: true,
     value: {
       ...(parsedRuleId.value ? { ruleId: parsedRuleId.value } : {}),
+      scope,
+      waitForHit: args.waitForHit === true,
+      ...(typeof args.timeoutMs === "number" ? { timeoutMs: Math.round(args.timeoutMs) } : {}),
       urlPattern,
       matcher: patternMatcher(compiled),
       config: {

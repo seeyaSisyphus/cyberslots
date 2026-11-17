@@ -153,3 +153,37 @@ export function clampChars(v: unknown, max: number): number {
   const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : max;
   return Math.max(500, Math.min(n, max));
 }
+
+/** 源站比对键：常规 origin 归一小写，opaque origin 退化到去 fragment 的 URL。 */
+export function originKeyOfUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.origin === "null" ? rawUrl.split("#")[0] || "" : u.origin.toLowerCase();
+  } catch {
+    return rawUrl.split("#")[0] || "";
+  }
+}
+
+/** 安全读取 page.url()（兼容仅 mock 部分方法的极简替身）。 */
+export function safePageUrl(page: Page | undefined): string {
+  return page && typeof page.url === "function" ? page.url() : "";
+}
+
+/** 校验 inspect/read 异步快照期间页面或快照源站是否已发生非预期切换。 */
+export function inspectOriginChanged(
+  page: Page,
+  snapUrl: string,
+  pageOriginBefore: string,
+  expectedOrigin?: string,
+): boolean {
+  const hasUrl = typeof page?.url === "function";
+  const curPageOrigin = hasUrl ? originKeyOfUrl(page.url()) : "";
+  const snapOrigin = originKeyOfUrl(snapUrl);
+  if (expectedOrigin !== undefined) {
+    return (hasUrl && curPageOrigin !== expectedOrigin) || snapOrigin !== expectedOrigin;
+  }
+  return (
+    (hasUrl && curPageOrigin !== pageOriginBefore) ||
+    (!!pageOriginBefore && pageOriginBefore !== "about:blank" && snapOrigin !== pageOriginBefore)
+  );
+}

@@ -6,16 +6,18 @@
  */
 import type { BrowserWindow, WebContentsView } from 'electron';
 import { IPC } from '../../shared/ipc';
+import { cutText } from '../../shared/text';
 import type { WebConsoleEntry, WebNetworkEntry, WebTabOwner } from '../../shared/webBrowser';
 import { log } from '../log/logger';
+import { withTimeout } from '../util/async';
 import { captureFlagsOf, agentNetworkEntries, isTargetExposed, type CaptureFlags } from './captureDebugger';
 import { netEntryId } from './netEntryId';
 import type { NetBodyFetchOptions } from './netBodyFetch';
 import {
-  clearNetBuffers, collectNetworkBodies, onAttachedToTarget, onNetEventSourceMessage, onNetExtraInfo,
+  clearNetBuffers, collectNetworkBodies, markNetTombstone, onAttachedToTarget, onNetEventSourceMessage, onNetExtraInfo,
   onNetFailed, onNetFinished, onNetRequest, onNetResponse, onNetWebSocketClosed, onNetWebSocketCreated,
   onNetWebSocketFrame, onNetWebSocketFrameError, onNetWebSocketHandshakeRequest,
-  onNetWebSocketHandshakeResponse, type NetBodyOutcome, type NetEntryPush,
+  onNetWebSocketHandshakeResponse, purgeNetEntryMeta, type NetBodyOutcome, type NetEntryPush,
 } from './netCapture';
 import { noteRecordSignal } from './recordEvidence';
 import { OFF, type WebGroup, type WebTab } from './webBrowserTypes';
@@ -39,10 +41,29 @@ export interface WebAgentBridgeEnv {
   send: (channel: string, payload: unknown) => void;
 }
 
+export interface AgentCaptureOptions {
+  format?: 'png' | 'jpeg' | 'webp';
+  quality?: number;
+  clip?: { x: number; y: number; width: number; height: number; scale?: number };
+  captureBeyondViewport?: boolean;
+  fromSurface?: boolean;
+}
+
+export interface AgentViewportOptions {
+  deviceScaleFactor?: number;
+  mobile?: boolean;
+  pinned?: boolean;
+}
+
+const DEFAULT_AGENT_VIEWPORT = { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false };
+const CDP_CAPTURE_TIMEOUT_MS = 4_000;
+const CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS = 3_000;
+
 export class WebAgentBridgeHost {
   private agentTargetsNotify: (() => void) | null = null;
   private readonly agentCdpSubs = new Map<number, Set<(method: string, params: unknown) => void>>();
   private readonly agentViewReadySubs = new Map<string, Set<() => void>>();
+  private isoSeq = 0;
 
   constructor(private readonly env: WebAgentBridgeEnv) {}
 
@@ -258,27 +279,126 @@ export class WebAgentBridgeHost {
     };
   }
 
-  async agentCaptureJpeg(webContentsId: number, quality: number): Promise<string> {
+  async agentCaptureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> {
     const hit = this.findTabByWc(webContentsId);
     const view = hit?.tab.view;
-    if (!hit || !view) throw new Error('目标标签页不存在或已销毁');
+    if (!hit || !view || view.webContents.isDestroyed()) throw new Error('NO_SURFACE: 目标标签页不存在或已销毁');
+    const opts: AgentCaptureOptions = typeof qualityOrOpts === 'number' ? { quality: qualityOrOpts } : qualityOrOpts;
+    const format = opts.format === 'png' || opts.format === 'webp' ? opts.format : 'jpeg';
+    const q = Math.max(0, Math.min(100, Math.round(opts.quality ?? (format === 'webp' ? 80 : 50))));
+    const clip = opts.clip;
+    if (
+      clip &&
+      (!Number.isFinite(clip.x) ||
+        !Number.isFinite(clip.y) ||
+        !Number.isFinite(clip.width) ||
+        !Number.isFinite(clip.height) ||
+        clip.width <= 0 ||
+        clip.height <= 0 ||
+        (clip.scale !== undefined && (!Number.isFinite(clip.scale) || clip.scale <= 0)))
+    ) {
+      throw new Error('INVALID_CLIP: clip 坐标与缩放必须合法且宽高大于 0');
+    }
     const b = view.getBounds();
-    if (b.width <= 0 || b.height <= 0)
+    if (
+      b.width > 0 &&
+      b.height > 0 &&
+      format !== 'webp' &&
+      !opts.captureBeyondViewport &&
+      opts.fromSurface !== false
+    ) {
+      if (clip && (!clip.scale || Math.abs(clip.scale - 1) <= 0.01)) {
+        const rect = {
+          x: Math.max(0, Math.round(clip.x)),
+          y: Math.max(0, Math.round(clip.y)),
+          width: Math.max(1, Math.round(clip.width)),
+          height: Math.max(1, Math.round(clip.height)),
+        };
+        const img = await view.webContents.capturePage(rect);
+        if (img.isEmpty()) throw new Error('CAPTURE_EMPTY: 裁剪截图为空');
+        const size = img.getSize();
+        const dsf = size.width / rect.width;
+        const out = dsf > 1.01 ? img.resize({ width: rect.width, height: Math.round(size.height / dsf), quality: 'good' }) : img;
+        return (format === 'png' ? out.toPNG() : out.toJPEG(q)).toString('base64');
+      }
+      if (!clip) {
+        const img = await view.webContents.capturePage();
+        if (img.isEmpty()) throw new Error('CAPTURE_EMPTY: 截图为空');
+        const size = img.getSize();
+        const dsf = size.width / b.width;
+        const out = dsf > 1.01 ? img.resize({ width: b.width, height: Math.round(size.height / dsf), quality: 'good' }) : img;
+        return (format === 'png' ? out.toPNG() : out.toJPEG(q)).toString('base64');
+      }
+    }
+    // 后台 0×0 / clip+scale / captureBeyondViewport / webp：仅对 agent tab 或显式 pinned tab 补设虚拟视口，绝不静默改写普通 user tab。
+    const canVirtualize = hit.tab.owner === 'agent' || !!hit.tab.agentViewport;
+    if ((b.width <= 0 || b.height <= 0) && canVirtualize) {
+      if (!hit.tab.agentViewport) {
+        hit.tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
+      }
+      this.applyTabAgentViewport(hit.g, hit.tab);
+    }
+    const dbg = await this.env.ensureDebugger(hit.g, hit.tab).catch(() => null);
+    let lastCdpError: unknown;
+    if (dbg) {
+      if ((b.width <= 0 || b.height <= 0) && canVirtualize) {
+        const vp = hit.tab.agentViewport ?? DEFAULT_AGENT_VIEWPORT;
+        await dbg.sendCommand('Emulation.setDeviceMetricsOverride', {
+          width: vp.width, height: vp.height, deviceScaleFactor: vp.deviceScaleFactor,
+          mobile: vp.mobile, screenWidth: vp.width, screenHeight: vp.height,
+        }).catch(() => undefined);
+      }
+      const cdpParams: Record<string, unknown> = {
+        format,
+        ...(format !== 'png' ? { quality: q } : {}),
+        ...(clip ? { clip: { ...clip, scale: clip.scale ?? 1 } } : {}),
+        ...(opts.captureBeyondViewport ? { captureBeyondViewport: true } : {}),
+      };
+      const attempts: ReadonlyArray<readonly [boolean, number]> =
+        typeof opts.fromSurface === 'boolean'
+          ? [[opts.fromSurface, opts.fromSurface ? CDP_CAPTURE_TIMEOUT_MS : CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]]
+          : [[true, CDP_CAPTURE_TIMEOUT_MS], [false, CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]];
+      for (const [fromSurface, budget] of attempts) {
+        try {
+          const res = await withTimeout(
+            dbg.sendCommand('Page.captureScreenshot', { ...cdpParams, fromSurface }) as Promise<{ data?: string }>,
+            budget,
+            'CAPTURE_TIMEOUT',
+          );
+          if (res?.data) return res.data;
+        } catch (err) {
+          lastCdpError = err;
+        }
+      }
+    }
+    if (b.width <= 0 || b.height <= 0) {
+      const code = !hit.tab.agentViewport ? 'ZERO_VIEWPORT' : 'NO_SURFACE';
       throw new Error(
-        '内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可改用 snapshot/extract_content 等文本工具',
+        `${code}: 内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可调用 show_page 置前台，或改用 set_viewport/文本工具`,
       );
-    const img = await view.webContents.capturePage();
-    if (img.isEmpty()) throw new Error('截图为空');
-    const size = img.getSize();
-    const dsf = size.width / b.width;
-    const out = dsf > 1.01 ? img.resize({ width: b.width, height: Math.round(size.height / dsf), quality: 'good' }) : img;
-    return out.toJPEG(Math.max(0, Math.min(100, Math.round(quality)))).toString('base64');
+    }
+    if (lastCdpError instanceof Error && /CAPTURE_TIMEOUT|INVALID_CLIP|ZERO_VIEWPORT|NO_SURFACE/.test(lastCdpError.message)) {
+      throw lastCdpError;
+    }
+    throw new Error('CAPTURE_EMPTY: 截图失败或返回空帧');
   }
 
-  async agentNewTab(sessionId: string, root: string): Promise<{ targetId: string; tabId: string } | null> {
+  async agentNewTab(
+    sessionId: string,
+    root: string,
+    opts?: { isolatedContext?: boolean | string },
+  ): Promise<{ targetId: string; tabId: string } | null> {
     let g = this.env.groups.get(sessionId);
     if (!g) g = this.env.createGroup(sessionId, '', root);
-    const tab = this.createAgentTab(g);
+    let partitionOverride: string | undefined;
+    let ephemeralPartition = false;
+    if (typeof opts?.isolatedContext === 'string' && opts.isolatedContext.trim()) {
+      partitionOverride = `iso-agent-${sessionId}-${encodeURIComponent(opts.isolatedContext.trim())}`;
+    } else if (opts?.isolatedContext === true) {
+      partitionOverride = `iso-agent-${sessionId}-e-${++this.isoSeq}`;
+      ephemeralPartition = true;
+    }
+    const tab = this.createAgentTab(g, partitionOverride, ephemeralPartition);
     if (!tab) return null;
     try {
       const view = tab.view;
@@ -297,7 +417,11 @@ export class WebAgentBridgeHost {
     return { targetId: tab.mainFrameId!, tabId: tab.id };
   }
 
-  private createAgentTab(g: WebGroup): WebTab | null {
+  private createAgentTab(
+    g: WebGroup,
+    partitionOverride?: string,
+    ephemeralPartition = false,
+  ): WebTab | null {
     if (g.tabs.length >= this.env.tabLimit()) {
       log.warn('web.tab', 'tab limit reached (agent tab)', { sessionId: g.sessionId, limit: this.env.tabLimit() });
       return null;
@@ -309,7 +433,7 @@ export class WebAgentBridgeHost {
       recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0, recordSignals: [],
       recordCropDirs: new Set(),
       agentInputUntil: 0,
-      consoleErrors: [], netErrors: [],
+      consoleErrors: [], consoleErrorEntries: [], netErrors: [], netErrorEntries: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(), netExtra: new Map(), netSessions: new Map(), netDisabledSessions: new Set(), netFinished: new Set(), netHop: new Map(), netBodyBytes: 0, netNavPending: false, blankNavIndexes: [],
       debugWatch: false, debugPreserve: false,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
@@ -318,9 +442,13 @@ export class WebAgentBridgeHost {
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, debuggerDeferred: true, mainFrameId: null, isoContextId: null,
       layerContexts: new Map(),
+      agentViewport: { ...DEFAULT_AGENT_VIEWPORT },
+      ...(partitionOverride ? { partitionOverride } : {}),
+      ...(ephemeralPartition ? { ephemeralPartition: true } : {}),
     };
     g.tabs.push(tab);
     tab.view = this.env.buildView(g, tab, false);
+    this.agentMountZeroBounds(g.sessionId, tab.id);
     log.info('web.tab', 'agent tab created', { sessionId: g.sessionId, tabId: tab.id });
     this.env.pushState(g);
     return tab;
@@ -341,6 +469,7 @@ export class WebAgentBridgeHost {
     let closed = 0;
     for (const tab of agentTabs) {
       if (!g.tabs.includes(tab)) continue;
+      if (tab.partitionOverride) tab.ephemeralPartition = true;
       this.env.tabClose(sessionId, tab.id);
       closed++;
     }
@@ -365,33 +494,162 @@ export class WebAgentBridgeHost {
     }
   }
 
-  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void {
+  agentSetBackgroundViewport(
+    sessionId: string,
+    tabId: string,
+    width: number,
+    height: number,
+    opts?: AgentViewportOptions,
+  ): void {
     const g = this.env.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
     const wc = tab?.view?.webContents;
-    if (!g || !tab || tab.owner !== 'agent' || !wc || wc.isDestroyed()) return;
-    if (!wc.getURL()) return;
+    if (!g || !tab || !wc || wc.isDestroyed()) return;
+    if (tab.agentViewport?.pinned && !opts?.pinned) {
+      this.applyTabAgentViewport(g, tab);
+      return;
+    }
+    if (!opts?.pinned && tab.owner !== 'agent') return;
+    const w = Math.max(1, Math.min(4096, Math.round(width)));
+    const h = Math.max(1, Math.min(4096, Math.round(height)));
+    const dsf = typeof opts?.deviceScaleFactor === 'number' && Number.isFinite(opts.deviceScaleFactor)
+      ? Math.max(0.25, Math.min(4, opts.deviceScaleFactor))
+      : tab.agentViewport?.deviceScaleFactor ?? 1;
+    const mobile = typeof opts?.mobile === 'boolean' ? opts.mobile : tab.agentViewport?.mobile ?? false;
+    tab.agentViewport = {
+      width: w,
+      height: h,
+      deviceScaleFactor: dsf,
+      mobile,
+      ...(opts?.pinned || tab.agentViewport?.pinned ? { pinned: true } : {}),
+    };
+    this.applyTabAgentViewport(g, tab);
+  }
+
+  hasPinnedViewport(tab: WebTab | undefined): boolean {
+    return !!tab?.agentViewport?.pinned;
+  }
+
+  reapplyTabAgentViewport(g: WebGroup, tab: WebTab): void {
+    const vp = tab.agentViewport;
+    if (!vp) return;
+    if (tab.id === g.activeTabId && !vp.pinned) {
+      const b = tab.view?.getBounds();
+      if (b && b.width > 0 && b.height > 0) return;
+    }
+    this.applyTabAgentViewport(g, tab);
+  }
+
+  private applyTabAgentViewport(g: WebGroup, tab: WebTab): void {
+    const vp = tab.agentViewport;
+    const wc = tab.view?.webContents;
+    if (!vp || !wc || wc.isDestroyed() || !wc.getURL()) return;
     try {
       wc.enableDeviceEmulation({
-        screenPosition: 'desktop',
-        screenSize: { width, height },
-        viewSize: { width, height },
-        deviceScaleFactor: 1,
+        screenPosition: vp.mobile ? 'mobile' : 'desktop',
+        screenSize: { width: vp.width, height: vp.height },
+        viewSize: { width: vp.width, height: vp.height },
+        deviceScaleFactor: vp.deviceScaleFactor,
         viewPosition: { x: 0, y: 0 },
         scale: 1,
       });
     } catch (err) {
-      log.warn('web.view', 'agent background viewport failed', { sessionId, tabId }, err);
+      log.warn('web.view', 'agent background viewport failed', { sessionId: g.sessionId, tabId: tab.id }, err);
     }
+    if (tab.dbg?.isAttached()) {
+      void tab.dbg.sendCommand('Emulation.setDeviceMetricsOverride', {
+        width: vp.width,
+        height: vp.height,
+        deviceScaleFactor: vp.deviceScaleFactor,
+        mobile: vp.mobile,
+        screenWidth: vp.width,
+        screenHeight: vp.height,
+      }).catch(() => undefined);
+    }
+  }
+
+  agentActivateTab(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean } {
+    const g = this.env.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab) return { ok: false, visible: false, popped: false };
+    this.env.activateTab(sessionId, tabId);
+    if (g.popped && g.popup && !g.popup.isDestroyed()) {
+      try {
+        if (g.popup.isMinimized()) g.popup.restore();
+        g.popup.show();
+        g.popup.focus();
+      } catch {
+        /* best-effort focus */
+      }
+    }
+    return { ok: true, visible: this.agentViewReady(sessionId), popped: g.popped };
+  }
+
+  agentClearDebug(sessionId: string, tabId: string, target: 'console' | 'network' | 'all' = 'all', upToTs?: number): boolean {
+    const g = this.env.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab) return false;
+    const cutoff = typeof upToTs === 'number' && Number.isFinite(upToTs) ? upToTs : undefined;
+    if (target === 'console' || target === 'all') {
+      if (cutoff !== undefined) {
+        tab.consoleLog = tab.consoleLog.filter((e) => e.ts > cutoff);
+        tab.consoleErrorEntries = (tab.consoleErrorEntries ?? []).filter((e) => e.ts > cutoff);
+        tab.consoleErrors = tab.consoleErrorEntries.slice(-20).map((e) => e.text);
+      } else {
+        tab.consoleErrors = [];
+        tab.consoleErrorEntries = [];
+        tab.consoleLog = [];
+      }
+      tab.debugPending.console = [];
+    }
+    if (target === 'network' || target === 'all') {
+      if (cutoff !== undefined) {
+        tab.netErrorEntries = (tab.netErrorEntries ?? []).filter((e) => e.ts > cutoff);
+        tab.netErrors = tab.netErrorEntries.slice(-20).map((e) => e.text);
+        const kept = tab.netLog.filter((e) => e.ts > cutoff);
+        const keptIds = new Set(kept.map((e) => e.id));
+        for (const e of tab.netLog) {
+          if (!keptIds.has(e.id)) {
+            purgeNetEntryMeta(tab, e.id);
+            markNetTombstone(tab, e.id);
+          }
+        }
+        tab.netLog = kept;
+        tab.netBodyBytes = kept.reduce((sum, e) => sum + (e.body ? Buffer.byteLength(e.body, 'utf8') : 0), 0);
+      } else {
+        tab.netErrors = [];
+        tab.netErrorEntries = [];
+        clearNetBuffers(tab);
+      }
+      tab.debugPending.network = [];
+    }
+    if (tab.debugWatch && tab.id === g.activeTabId) {
+      this.env.send(IPC.webDebugEvent, { sessionId, console: [], network: [], reset: target === 'all' && cutoff === undefined });
+    }
+    this.env.pushState(g);
+    return true;
   }
 
   async agentDebugSnapshot(sessionId: string, tabId: string): Promise<{
     url: string;
     title: string;
     consoleErrors: string[];
+    consoleErrorEntries: Array<{ text: string; ts: number }>;
     netErrors: string[];
+    netErrorEntries: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string }>;
     console: WebConsoleEntry[];
     network: WebNetworkEntry[];
+    timings?: Record<string, {
+      dnsMs?: number;
+      tcpMs?: number;
+      tlsMs?: number;
+      waitTtfbMs?: number;
+      downloadMs?: number;
+      totalMs?: number;
+      protocol?: string;
+      priority?: string;
+      encodedDataLength?: number;
+    }>;
   } | null> {
     const g = this.env.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
@@ -401,13 +659,44 @@ export class WebAgentBridgeHost {
     } catch {
       /* 返回已捕获缓冲 */
     }
+    const timings: Record<string, {
+      dnsMs?: number;
+      tcpMs?: number;
+      tlsMs?: number;
+      waitTtfbMs?: number;
+      downloadMs?: number;
+      totalMs?: number;
+      protocol?: string;
+      priority?: string;
+      encodedDataLength?: number;
+    }> = {};
+    if (tab.netTimings && tab.netTimings.size > 0) {
+      for (const e of tab.netLog) {
+        const t = tab.netTimings.get(e.id);
+        if (!t) continue;
+        timings[e.id] = {
+          ...(t.dnsMs !== undefined ? { dnsMs: t.dnsMs } : {}),
+          ...(t.tcpMs !== undefined ? { tcpMs: t.tcpMs } : {}),
+          ...(t.tlsMs !== undefined ? { tlsMs: t.tlsMs } : {}),
+          ...(t.waitTtfbMs !== undefined ? { waitTtfbMs: t.waitTtfbMs } : {}),
+          ...(t.downloadMs !== undefined ? { downloadMs: t.downloadMs } : {}),
+          ...(t.totalMs !== undefined ? { totalMs: t.totalMs } : {}),
+          ...(t.protocol ? { protocol: t.protocol } : {}),
+          ...(t.priority ? { priority: t.priority } : {}),
+          ...(t.encodedDataLength !== undefined ? { encodedDataLength: t.encodedDataLength } : {}),
+        };
+      }
+    }
     return {
       url: tab.url,
       title: tab.title,
       consoleErrors: [...tab.consoleErrors],
+      consoleErrorEntries: [...(tab.consoleErrorEntries ?? [])],
       netErrors: [...tab.netErrors],
+      netErrorEntries: [...(tab.netErrorEntries ?? [])],
       console: [...tab.consoleLog],
       network: agentNetworkEntries(tab.netLog),
+      ...(Object.keys(timings).length > 0 ? { timings } : {}),
     };
   }
 
@@ -421,7 +710,14 @@ export class WebAgentBridgeHost {
     return collectNetworkBodies(tab, ids, opts);
   }
 
-  async agentStorageSnapshot(sessionId: string, tabId: string, values: boolean, keys?: string[]): Promise<{
+  async agentStorageSnapshot(
+    sessionId: string,
+    tabId: string,
+    values: boolean,
+    keys?: string[],
+    prefix?: string,
+    storageType: 'local' | 'session' | 'cookies' = 'local',
+  ): Promise<{
     origin: string;
     entries: Array<[key: string, value: string, chars: number]>;
   } | null> {
@@ -430,22 +726,47 @@ export class WebAgentBridgeHost {
     if (!g || !tab || tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
     try {
       const dbg = await this.env.ensureDebugger(g, tab);
-      await dbg.sendCommand('DOMStorage.enable');
       const origin = new URL(tab.url).origin;
-      const res = await dbg.sendCommand('DOMStorage.getDOMStorageItems', {
-        storageId: { securityOrigin: origin, isLocalStorage: true },
-      }) as { entries?: Array<[string, string]> } | undefined;
+      let rawEntries: Array<[string, string]> = [];
+      if (storageType === 'cookies') {
+        await dbg.sendCommand('Network.enable').catch(() => undefined);
+        const res = await dbg.sendCommand('Network.getCookies', { urls: [tab.url] }) as {
+          cookies?: Array<{ name?: string; value?: string }>;
+        } | undefined;
+        rawEntries = (res?.cookies ?? [])
+          .filter((c): c is { name: string; value?: string } => typeof c?.name === 'string' && c.name.length > 0)
+          .map((c) => [c.name, String(c.value ?? '')]);
+      } else {
+        await dbg.sendCommand('DOMStorage.enable');
+        const res = await dbg.sendCommand('DOMStorage.getDOMStorageItems', {
+          storageId: { securityOrigin: origin, isLocalStorage: storageType === 'local' },
+        }) as { entries?: Array<[string, string]> } | undefined;
+        rawEntries = res?.entries ?? [];
+      }
       const wanted = keys && keys.length > 0 ? new Set(keys) : undefined;
-      const entries = (res?.entries ?? [])
-        .filter(([key]) => !wanted || wanted.has(key))
-        .map(([key, value]) => [key, String(value).slice(0, 8192), String(value).length] as [string, string, number]);
-      log.info('web.debug', 'localStorage snapshot for agent tool', { sessionId, tabId, origin, count: entries.length, values, keys: keys?.length ?? 0 });
+      const keyPrefix = typeof prefix === 'string' && prefix ? prefix : undefined;
+      const entries = rawEntries
+        .filter(([key]) => (!wanted || wanted.has(key)) && (!keyPrefix || key.startsWith(keyPrefix)))
+        .map(([key, value]) => {
+          const s = String(value);
+          return [key, cutText(s, 8192), s.length] as [string, string, number];
+        });
+      log.info('web.debug', 'storage snapshot for agent tool', {
+        sessionId,
+        tabId,
+        origin,
+        storageType,
+        count: entries.length,
+        values,
+        keys: keys?.length ?? 0,
+        prefixChars: keyPrefix?.length ?? 0,
+      });
       return {
         origin,
         entries: values ? entries : entries.map(([key, , chars]) => [key, '', chars] as [string, string, number]),
       };
     } catch (err) {
-      log.warn('web.debug', 'agent DOMStorage snapshot failed', { sessionId, tabId }, err);
+      log.warn('web.debug', 'agent storage snapshot failed', { sessionId, tabId, storageType }, err);
       return null;
     }
   }

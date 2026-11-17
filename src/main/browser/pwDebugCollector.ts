@@ -1,0 +1,834 @@
+/**
+ * Playwright（managed / everyday / app）模式的调试数据采集器（Deliverable 5）。
+ *
+ * 与 builtin 模式的 WebBrowserService 调试缓冲（ConsoleBufferSnapshot / NetworkBufferSnapshot）
+ * 对齐同一输出结构与脱敏边界，复用 `dataTools.ts` + `policy.ts` 的脱敏、过滤、切片与
+ * payloadSpill 管线：
+ *  - `console` / `consoleErrors`（最多 300 条全量 / 100 条带时间戳错误 / 20 条摘要）
+ *  - `network` / `netErrors`（最多 1000 条网络请求 / 100 条带时间戳错误 / 20 条摘要）
+ *  - `includeBody` 时惰性通过 `Response.body()` 现取正文（受单条 2s 超时 + 二进制/类型守卫约束）
+ *
+ * 隐私与生命周期边界：
+ *  - 本模块不向日志写入任何响应正文、storage 值或未脱敏 URL；
+ *  - `WeakMap<Page, PageDebugBucket>` + `close` 自动摘除监听，并在 `detachAll` 时清全量引用。
+ */
+
+import type { ConsoleMessage, Page, Request, Response, WebSocket } from "playwright-core";
+import { fmtBytes, fmtSeconds } from "@shared/format";
+import { maskSensitiveInlineText } from "@shared/sensitiveText";
+import { cutTail } from "@shared/text";
+import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
+
+import type { NetBodyFailure } from "../webbrowser/netBodyFetch";
+import { withDeadline } from "../util/async";
+import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
+import type {
+  ConsoleBufferSnapshot,
+  ErrorEntryInput,
+  NetworkBodyOutcome,
+  NetworkBufferSnapshot,
+  NetworkRequestTiming,
+} from "./dataTools";
+import { BUDGET, cutText, redactPostDataLike } from "./policy";
+
+const NET_BODY_TIMEOUT_MS = 2_000;
+const PW_TEXT_MIME_RE = /(json|text|html|xml|javascript|ecmascript|css|csv|graphql|yaml|x-www-form-urlencoded)/i;
+
+function isTextMime(mime: string): boolean {
+  return PW_TEXT_MIME_RE.test(mime);
+}
+
+function bodyFailureText(failure: NetBodyFailure): string {
+  const clip = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 120);
+  switch (failure.code) {
+    case "entry-evicted":
+      return "条目已滑出采集缓冲或页面已导航；需要正文请重新触发该请求";
+    case "still-loading":
+      return "请求仍在加载（未收到 loadingFinished）；稍后重试";
+    case "type-unsupported":
+      return "该请求类型不提供正文";
+    case "binary":
+      return `二进制响应（mime ${failure.detail ?? "unknown"}），正文不回传`;
+    case "timeout":
+      return `取正文超时（${NET_BODY_TIMEOUT_MS / 1000}s），已跳过该条`;
+    case "cdp-error":
+      return `CDP 错误：${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`;
+    case "request-failed":
+      return `请求失败：${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`;
+    default:
+      return "正文不可用";
+  }
+}
+
+const CONSOLE_LOG_CAP = 300;
+const CONSOLE_ERROR_ENTRY_CAP = 100;
+const CONSOLE_ERROR_SUMMARY_CAP = 20;
+const CONSOLE_TEXT_MAX_CHARS = 1024;
+const ERROR_TEXT_MAX_CHARS = 512;
+const NET_LOG_CAP = 1000;
+const NET_ERROR_ENTRY_CAP = 100;
+const NET_ERROR_SUMMARY_CAP = 20;
+const POST_DATA_MAX_CHARS = 8192;
+const PW_WS_STREAM_MAX_BYTES = 512 * 1024;
+const PW_WS_TOTAL_BYTES_BUDGET = 8 * 1024 * 1024;
+const UNSUPPORTED_BODY_TYPES = new Set(["image", "font", "media", "preflight", "eventsource"]);
+
+export interface PwConsoleSnapshot extends ConsoleBufferSnapshot {
+  consoleErrors: string[];
+  consoleErrorEntries: ErrorEntryInput[];
+}
+
+export interface PwNetworkSnapshot extends NetworkBufferSnapshot {
+  netErrors: string[];
+  netErrorEntries: ErrorEntryInput[];
+}
+
+export interface PwDebugCollectorLike {
+  ensureAttached(page: Page): void;
+  detach(page: Page): void;
+  consoleSnapshot(page: Page): Promise<PwConsoleSnapshot | null>;
+  networkSnapshot(page: Page): Promise<PwNetworkSnapshot | null>;
+  networkBodies(page: Page, ids: readonly string[]): Promise<Map<string, NetworkBodyOutcome>>;
+  clear(page: Page, target: "console" | "network" | "all", upToTs?: number): boolean;
+}
+
+interface PwWsFrameRecord {
+  text: string;
+  bytes: number;
+  isDataFrame: boolean;
+}
+
+interface PwWsStream {
+  frames: PwWsFrameRecord[];
+  totalBytes: number;
+  capturedFrames: number;
+  retainedDataFrames: number;
+  truncated: boolean;
+}
+
+interface PageDebugBucket {
+  consoleLog: WebConsoleEntry[];
+  consoleSeq: number;
+  consoleErrors: string[];
+  consoleErrorEntries: ErrorEntryInput[];
+  netLog: WebNetworkEntry[];
+  liveNet: Set<WebNetworkEntry>;
+  netSeq: number;
+  netErrors: string[];
+  netErrorEntries: ErrorEntryInput[];
+  reqEntries: WeakMap<Request, WebNetworkEntry>;
+  responses: Map<string, Response>;
+  finishedNet: Set<string>;
+  netTimings: Map<string, NetworkRequestTiming>;
+  wsStreams: Map<string, PwWsStream>;
+  wsBodyBytes: number;
+  wsClosed: Set<string>;
+  wsOffs: Array<() => void>;
+  detached: boolean;
+  off: () => void;
+}
+
+function round1Ms(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+function recordPwTiming(bucket: PageDebugBucket, id: string, req: Request): void {
+  try {
+    if (typeof req.timing !== "function") return;
+    const t = req.timing();
+    if (!t || typeof t !== "object") return;
+    const out: NetworkRequestTiming = {};
+    if (t.domainLookupStart >= 0 && t.domainLookupEnd >= t.domainLookupStart) {
+      out.dnsMs = round1Ms(t.domainLookupEnd - t.domainLookupStart);
+    }
+    if (t.secureConnectionStart >= 0 && t.connectEnd >= t.secureConnectionStart) {
+      out.tlsMs = round1Ms(t.connectEnd - t.secureConnectionStart);
+    }
+    if (t.connectStart >= 0 && t.connectEnd >= t.connectStart) {
+      const tcpEnd = t.secureConnectionStart >= t.connectStart ? t.secureConnectionStart : t.connectEnd;
+      out.tcpMs = round1Ms(Math.max(0, tcpEnd - t.connectStart));
+    }
+    if (t.requestStart >= 0 && t.responseStart >= t.requestStart) {
+      out.waitTtfbMs = round1Ms(t.responseStart - t.requestStart);
+    }
+    if (t.responseStart >= 0 && t.responseEnd >= t.responseStart) {
+      out.downloadMs = round1Ms(t.responseEnd - t.responseStart);
+    }
+    if (t.responseEnd >= 0) out.totalMs = round1Ms(t.responseEnd);
+    if (Object.keys(out).length > 0) bucket.netTimings.set(id, out);
+  } catch {
+    /* ignore mock request without timing() */
+  }
+}
+
+function trimMaskedTailUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let lo = 0;
+  let hi = Math.min(text.length, maxBytes);
+  let best = "";
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = cutTail(text, mid);
+    if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function formatPwWsPayload(dir: "sent" | "received", payload: string | Buffer): string {
+  if (Buffer.isBuffer(payload)) {
+    const b64 = payload.toString("base64");
+    return `[${dir}] Binary ${fmtBytes(payload.byteLength)} (base64)\n${b64}`;
+  }
+  const str = String(payload ?? "");
+  const rawBytes = Buffer.byteLength(str, "utf8");
+  // 完整帧必须先脱敏再进滑窗切片，防止键名被切掉后泄漏完整凭据值
+  const masked = maskSensitiveInlineText(redactTextUrls(str, "full"));
+  return `[${dir}] Text ${fmtBytes(rawBytes)}\n${masked}`;
+}
+
+function deleteWsStream(bucket: PageDebugBucket, id: string): void {
+  const st = bucket.wsStreams.get(id);
+  if (!st) return;
+  bucket.wsBodyBytes = Math.max(0, bucket.wsBodyBytes - st.totalBytes);
+  bucket.wsStreams.delete(id);
+}
+
+function appendPwWsLine(
+  bucket: PageDebugBucket,
+  entry: WebNetworkEntry,
+  line: string,
+  isDataFrame: boolean,
+): void {
+  if (bucket.detached || !bucket.liveNet.has(entry)) return;
+  let st = bucket.wsStreams.get(entry.id);
+  if (!st) {
+    st = { frames: [], totalBytes: 0, capturedFrames: 0, retainedDataFrames: 0, truncated: false };
+    bucket.wsStreams.set(entry.id, st);
+  }
+  if (isDataFrame) st.capturedFrames++;
+
+  let frameText = line;
+  let bytes = Buffer.byteLength(frameText, "utf8");
+  if (bytes + 1 > PW_WS_STREAM_MAX_BYTES) {
+    frameText = trimMaskedTailUtf8(frameText, Math.max(0, PW_WS_STREAM_MAX_BYTES - 1));
+    bytes = Buffer.byteLength(frameText, "utf8");
+    st.truncated = true;
+    entry.bodyTruncated = true;
+  }
+
+  st.frames.push({ text: frameText, bytes, isDataFrame });
+  st.totalBytes += bytes;
+  if (isDataFrame) st.retainedDataFrames++;
+  bucket.wsBodyBytes += bytes;
+
+  while (st.totalBytes > PW_WS_STREAM_MAX_BYTES && st.frames.length > 1) {
+    const gone = st.frames.shift()!;
+    st.totalBytes = Math.max(0, st.totalBytes - gone.bytes);
+    bucket.wsBodyBytes = Math.max(0, bucket.wsBodyBytes - gone.bytes);
+    if (gone.isDataFrame) st.retainedDataFrames = Math.max(0, st.retainedDataFrames - 1);
+    st.truncated = true;
+    entry.bodyTruncated = true;
+  }
+
+  if (bucket.wsBodyBytes > PW_WS_TOTAL_BYTES_BUDGET) {
+    for (const candidate of bucket.netLog) {
+      if (bucket.wsBodyBytes <= PW_WS_TOTAL_BYTES_BUDGET) break;
+      if (candidate.id === entry.id) continue;
+      const other = bucket.wsStreams.get(candidate.id);
+      if (!other || other.frames.length === 0) continue;
+      bucket.wsBodyBytes = Math.max(0, bucket.wsBodyBytes - other.totalBytes);
+      other.frames = [];
+      other.totalBytes = 0;
+      other.retainedDataFrames = 0;
+      other.truncated = true;
+      candidate.bodyTruncated = true;
+    }
+    while (bucket.wsBodyBytes > PW_WS_TOTAL_BYTES_BUDGET && st.frames.length > 1) {
+      const gone = st.frames.shift()!;
+      st.totalBytes = Math.max(0, st.totalBytes - gone.bytes);
+      bucket.wsBodyBytes = Math.max(0, bucket.wsBodyBytes - gone.bytes);
+      if (gone.isDataFrame) st.retainedDataFrames = Math.max(0, st.retainedDataFrames - 1);
+      st.truncated = true;
+      entry.bodyTruncated = true;
+    }
+  }
+}
+
+function pushBounded<T>(arr: T[], item: T, cap: number): void {
+  arr.push(item);
+  if (arr.length > cap) arr.splice(0, arr.length - cap);
+}
+
+function mapConsoleLevel(rawType: string): WebConsoleEntry["level"] {
+  const t = rawType.toLowerCase();
+  if (t === "warning" || t === "warn") return "warn";
+  if (t === "error" || t === "assert") return "error";
+  if (t === "info") return "info";
+  if (t === "debug" || t === "trace" || t === "timeend") return "debug";
+  return "log";
+}
+
+function safeSyncHeaders(fn: () => Record<string, string>): Record<string, string> {
+  try {
+    const out = fn();
+    return out && typeof out === "object" ? { ...out } : {};
+  } catch {
+    return {};
+  }
+}
+
+function safePostData(req: Request): string | undefined {
+  try {
+    const raw = req.postData();
+    if (typeof raw !== "string" || raw.length === 0) return undefined;
+    // 先脱敏再截断，避免长载荷切掉闭合引号导致凭据逃逸（B2）
+    const masked = redactPostDataLike(raw) ?? raw;
+    return cutText(masked, POST_DATA_MAX_CHARS);
+  } catch {
+    return undefined;
+  }
+}
+
+function formatPageError(err: unknown): string {
+  if (err instanceof Error) return err.stack || err.message || err.name;
+  return String(err);
+}
+
+function safeHeaderLookup(headers: Record<string, string> | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
+}
+
+export class PwDebugCollector implements PwDebugCollectorLike {
+  private readonly buckets = new WeakMap<Page, PageDebugBucket>();
+  private readonly activePages = new Set<Page>();
+
+  ensureAttached(page: Page): void {
+    if (!page || (typeof page.isClosed === "function" && page.isClosed())) return;
+    if (this.buckets.has(page)) return;
+
+    const bucket: PageDebugBucket = {
+      consoleLog: [],
+      consoleSeq: 0,
+      consoleErrors: [],
+      consoleErrorEntries: [],
+      netLog: [],
+      liveNet: new Set(),
+      netSeq: 0,
+      netErrors: [],
+      netErrorEntries: [],
+      reqEntries: new WeakMap(),
+      responses: new Map(),
+      finishedNet: new Set(),
+      netTimings: new Map(),
+      wsStreams: new Map(),
+      wsBodyBytes: 0,
+      wsClosed: new Set(),
+      wsOffs: [],
+      detached: false,
+      off: () => undefined,
+    };
+
+    const onConsole = (msg: ConsoleMessage): void => {
+      if (bucket.detached) return;
+      try {
+        const level = mapConsoleLevel(msg.type());
+        // 先脱敏后截断：避免截去闭合引号后泄漏长秘密前缀（B2）
+        const masked = maskSensitiveInlineText(redactTextUrls(msg.text(), "full"));
+        const text = cutText(masked, CONSOLE_TEXT_MAX_CHARS);
+        const loc = msg.location();
+        const locUrl = loc?.url;
+        const sourceLoc = locUrl
+          ? typeof loc.lineNumber === "number"
+            ? `${redactUrlForTool(locUrl)}:${loc.lineNumber + 1}:${(typeof loc.columnNumber === "number" ? loc.columnNumber : 0) + 1}`
+            : redactUrlForTool(locUrl)
+          : undefined;
+        const ts = Date.now();
+        pushBounded(
+          bucket.consoleLog,
+          {
+            id: ++bucket.consoleSeq,
+            level,
+            text,
+            ...(sourceLoc ? { source: sourceLoc } : {}),
+            ts,
+          },
+          CONSOLE_LOG_CAP,
+        );
+        if (level === "error") {
+          const errText = cutText(text, ERROR_TEXT_MAX_CHARS);
+          pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
+          pushBounded(bucket.consoleErrorEntries, { text: errText, ts }, CONSOLE_ERROR_ENTRY_CAP);
+        }
+      } catch {
+        /* 回调异常绝不阻断页面事件流 */
+      }
+    };
+
+    const onPageError = (err: unknown): void => {
+      if (bucket.detached) return;
+      try {
+        const raw = formatPageError(err);
+        const text = cutText(maskSensitiveInlineText(redactTextUrls(raw, "full")), CONSOLE_TEXT_MAX_CHARS);
+        const errText = cutText(maskSensitiveInlineText(redactTextUrls(raw, "error")), ERROR_TEXT_MAX_CHARS);
+        const ts = Date.now();
+        pushBounded(
+          bucket.consoleLog,
+          { id: ++bucket.consoleSeq, level: "error", text, source: "pageerror", ts },
+          CONSOLE_LOG_CAP,
+        );
+        pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
+        pushBounded(bucket.consoleErrorEntries, { text: errText, ts }, CONSOLE_ERROR_ENTRY_CAP);
+      } catch {
+        /* noop */
+      }
+    };
+
+    const onRequest = (req: Request): void => {
+      if (bucket.detached) return;
+      try {
+        const id = `pw-net-${++bucket.netSeq}`;
+        const postData = safePostData(req);
+        const entry: WebNetworkEntry = {
+          id,
+          method: req.method() || "GET",
+          url: req.url(),
+          type: req.resourceType() || "other",
+          reqHeaders: safeSyncHeaders(() => req.headers()),
+          ...(postData !== undefined ? { postData } : {}),
+          ts: Date.now(),
+        };
+        bucket.reqEntries.set(req, entry);
+        this.pushNetEntry(bucket, entry);
+      } catch {
+        /* noop */
+      }
+    };
+
+    const onResponse = (res: Response): void => {
+      if (bucket.detached) return;
+      try {
+        const req = res.request();
+        let entry = bucket.reqEntries.get(req);
+        if (entry && !bucket.liveNet.has(entry)) return;
+        const status = res.status();
+        const resHeaders = safeSyncHeaders(() => res.headers());
+        const now = Date.now();
+        if (!entry) {
+          entry = {
+            id: `pw-net-${++bucket.netSeq}`,
+            method: req.method() || "GET",
+            url: res.url(),
+            type: req.resourceType() || "other",
+            status,
+            reqHeaders: safeSyncHeaders(() => req.headers()),
+            resHeaders,
+            partial: true,
+            ts: now,
+          };
+          bucket.reqEntries.set(req, entry);
+          this.pushNetEntry(bucket, entry);
+        } else {
+          entry.status = status;
+          entry.resHeaders = resHeaders;
+        }
+        bucket.responses.set(entry.id, res);
+        recordPwTiming(bucket, entry.id, req);
+        if (status >= 400) {
+          const cleanUrl = stripUrlSensitive(entry.url);
+          const text = cutText(`${entry.method} ${status} ${cleanUrl}`, ERROR_TEXT_MAX_CHARS);
+          pushBounded(bucket.netErrors, text, NET_ERROR_SUMMARY_CAP);
+          pushBounded(
+            bucket.netErrorEntries,
+            { text, ts: now, method: entry.method, url: cleanUrl, status },
+            NET_ERROR_ENTRY_CAP,
+          );
+        }
+      } catch {
+        /* noop */
+      }
+    };
+
+    const onRequestFailed = (req: Request): void => {
+      if (bucket.detached) return;
+      try {
+        const reason = req.failure()?.errorText || "request failed";
+        const now = Date.now();
+        let entry = bucket.reqEntries.get(req);
+        if (entry && !bucket.liveNet.has(entry)) return;
+        if (!entry) {
+          entry = {
+            id: `pw-net-${++bucket.netSeq}`,
+            method: req.method() || "GET",
+            url: req.url(),
+            type: req.resourceType() || "other",
+            error: reason,
+            reqHeaders: safeSyncHeaders(() => req.headers()),
+            ts: now,
+          };
+          bucket.reqEntries.set(req, entry);
+          this.pushNetEntry(bucket, entry);
+        } else {
+          entry.error = reason;
+        }
+        const cleanUrl = stripUrlSensitive(entry.url);
+        const text = cutText(`${entry.method} FAILED (${reason}) ${cleanUrl}`, ERROR_TEXT_MAX_CHARS);
+        pushBounded(bucket.netErrors, text, NET_ERROR_SUMMARY_CAP);
+        pushBounded(
+          bucket.netErrorEntries,
+          { text, ts: now, method: entry.method, url: cleanUrl, status: "FAILED" },
+          NET_ERROR_ENTRY_CAP,
+        );
+      } catch {
+        /* noop */
+      }
+    };
+
+    const onRequestFinished = (req: Request): void => {
+      if (bucket.detached) return;
+      try {
+        const entry = bucket.reqEntries.get(req);
+        if (entry && bucket.liveNet.has(entry)) {
+          bucket.finishedNet.add(entry.id);
+          recordPwTiming(bucket, entry.id, req);
+        }
+      } catch {
+        /* noop */
+      }
+    };
+
+    const onWebSocket = (ws: WebSocket): void => {
+      if (bucket.detached) return;
+      try {
+        const createdAt = Date.now();
+        const entry: WebNetworkEntry = {
+          id: `pw-net-${++bucket.netSeq}`,
+          method: "WS",
+          url: ws.url(),
+          type: "WebSocket",
+          reqHeaders: {},
+          ts: createdAt,
+        };
+        this.pushNetEntry(bucket, entry);
+        const onSent = (ev?: { payload?: string | Buffer }): void => {
+          if (bucket.detached || !bucket.liveNet.has(entry)) return;
+          if (entry.status === undefined) entry.status = 101;
+          appendPwWsLine(bucket, entry, formatPwWsPayload("sent", ev?.payload ?? ""), true);
+        };
+        const onReceived = (ev?: { payload?: string | Buffer }): void => {
+          if (bucket.detached || !bucket.liveNet.has(entry)) return;
+          if (entry.status === undefined) entry.status = 101;
+          appendPwWsLine(bucket, entry, formatPwWsPayload("received", ev?.payload ?? ""), true);
+        };
+        const onErr = (err?: string): void => {
+          if (bucket.detached || !bucket.liveNet.has(entry)) return;
+          const safeErr = maskSensitiveInlineText(redactTextUrls(String(err || "unknown"), "error"));
+          appendPwWsLine(bucket, entry, `[frame error] ${safeErr}`, false);
+        };
+        const offWs = (): void => {
+          ws.off?.("framesent", onSent);
+          ws.off?.("framereceived", onReceived);
+          ws.off?.("socketerror", onErr);
+          ws.off?.("close", onClose);
+        };
+        const onClose = (): void => {
+          offWs();
+          const idx = bucket.wsOffs.indexOf(offWs);
+          if (idx >= 0) bucket.wsOffs.splice(idx, 1);
+          if (bucket.detached || !bucket.liveNet.has(entry)) return;
+          bucket.wsClosed.add(entry.id);
+          const sec = fmtSeconds(Math.max(0, Date.now() - createdAt) / 1000);
+          appendPwWsLine(bucket, entry, `[closed] connection closed after ${sec}s`, false);
+        };
+        ws.on?.("framesent", onSent);
+        ws.on?.("framereceived", onReceived);
+        ws.on?.("socketerror", onErr);
+        ws.on?.("close", onClose);
+        bucket.wsOffs.push(offWs);
+      } catch {
+        /* noop */
+      }
+    };
+
+    if (typeof page.on === "function") {
+      page.on("console", onConsole);
+      page.on("pageerror", onPageError);
+      page.on("request", onRequest);
+      page.on("response", onResponse);
+      page.on("requestfinished", onRequestFinished);
+      page.on("requestfailed", onRequestFailed);
+      page.on("websocket", onWebSocket);
+    }
+
+    bucket.off = () => {
+      if (typeof page.off === "function") {
+        page.off("console", onConsole);
+        page.off("pageerror", onPageError);
+        page.off("request", onRequest);
+        page.off("response", onResponse);
+        page.off("requestfinished", onRequestFinished);
+        page.off("requestfailed", onRequestFailed);
+        page.off("websocket", onWebSocket);
+      }
+    };
+
+    this.buckets.set(page, bucket);
+    this.activePages.add(page);
+  }
+
+  private pushNetEntry(bucket: PageDebugBucket, entry: WebNetworkEntry): void {
+    bucket.netLog.push(entry);
+    bucket.liveNet.add(entry);
+    while (bucket.netLog.length > NET_LOG_CAP) {
+      const evicted = bucket.netLog.shift();
+      if (evicted) {
+        bucket.liveNet.delete(evicted);
+        bucket.responses.delete(evicted.id);
+        bucket.finishedNet.delete(evicted.id);
+        bucket.netTimings.delete(evicted.id);
+        deleteWsStream(bucket, evicted.id);
+        bucket.wsClosed.delete(evicted.id);
+      }
+    }
+  }
+
+  detach(page: Page): void {
+    const bucket = this.buckets.get(page);
+    this.activePages.delete(page);
+    if (!bucket) return;
+    bucket.detached = true;
+    bucket.off();
+    for (const offWs of bucket.wsOffs) offWs();
+    bucket.wsOffs.length = 0;
+    bucket.netLog = [];
+    bucket.liveNet.clear();
+    bucket.consoleLog = [];
+    bucket.consoleErrors = [];
+    bucket.consoleErrorEntries = [];
+    bucket.netErrors = [];
+    bucket.netErrorEntries = [];
+    bucket.responses.clear();
+    bucket.finishedNet.clear();
+    bucket.netTimings.clear();
+    bucket.wsStreams.clear();
+    bucket.wsBodyBytes = 0;
+    bucket.wsClosed.clear();
+    this.buckets.delete(page);
+  }
+
+  detachAll(): void {
+    for (const page of [...this.activePages]) this.detach(page);
+  }
+
+  async consoleSnapshot(page: Page): Promise<PwConsoleSnapshot | null> {
+    if (!page || (typeof page.isClosed === "function" && page.isClosed())) return null;
+    this.ensureAttached(page);
+    const b = this.buckets.get(page);
+    if (!b) return null;
+    const title = await page.title().catch(() => "");
+    return {
+      url: page.url(),
+      title,
+      console: [...b.consoleLog],
+      consoleErrors: [...b.consoleErrors],
+      consoleErrorEntries: [...b.consoleErrorEntries],
+    };
+  }
+
+  async networkSnapshot(page: Page): Promise<PwNetworkSnapshot | null> {
+    if (!page || (typeof page.isClosed === "function" && page.isClosed())) return null;
+    this.ensureAttached(page);
+    const b = this.buckets.get(page);
+    if (!b) return null;
+    const title = await page.title().catch(() => "");
+    const timings: Record<string, NetworkRequestTiming> = {};
+    for (const e of b.netLog) {
+      const t = b.netTimings.get(e.id);
+      if (t) timings[e.id] = t;
+    }
+    return {
+      url: page.url(),
+      title,
+      network: b.netLog.map((e) => ({ ...e })),
+      netErrors: [...b.netErrors],
+      netErrorEntries: [...b.netErrorEntries],
+      ...(Object.keys(timings).length > 0 ? { timings } : {}),
+    };
+  }
+
+  async networkBodies(page: Page, ids: readonly string[]): Promise<Map<string, NetworkBodyOutcome>> {
+    const out = new Map<string, NetworkBodyOutcome>();
+    const b = this.buckets.get(page);
+    if (!b || ids.length === 0) return out;
+    const byId = new Map<string, WebNetworkEntry>(b.netLog.map((e) => [e.id, e]));
+    const viaCdp: Array<{ id: string; entry: WebNetworkEntry; res: Response; mime: string }> = [];
+
+    for (const id of ids) {
+      const entry = byId.get(id);
+      if (!entry) {
+        out.set(id, { code: "entry-evicted", unavailable: bodyFailureText({ code: "entry-evicted" }) });
+        continue;
+      }
+      if (entry.error) {
+        out.set(id, {
+          code: "request-failed",
+          unavailable: bodyFailureText({ code: "request-failed", detail: entry.error }),
+        });
+        continue;
+      }
+      const wsStream = b.wsStreams.get(id);
+      if (wsStream && wsStream.frames.length > 0) {
+        out.set(id, {
+          body: `${wsStream.frames.map((f) => f.text).join("\n")}\n`,
+          base64Encoded: false,
+          wsFrameCount: wsStream.retainedDataFrames,
+          wsCapturedFrameCount: wsStream.capturedFrames,
+          ...(wsStream.truncated ? { wsTruncated: true } : {}),
+        });
+        continue;
+      }
+      if (entry.type.toLowerCase() === "websocket") {
+        out.set(
+          id,
+          entry.bodyTruncated
+            ? { code: "body-dropped", unavailable: "WebSocket 数据帧因正文预算已丢弃" }
+            : b.wsClosed.has(id)
+              ? { code: "body-dropped", unavailable: "WebSocket 连接已关闭且未收发数据帧" }
+              : { code: "still-loading", unavailable: "WebSocket 连接尚未收发数据帧" },
+        );
+        continue;
+      }
+      if (UNSUPPORTED_BODY_TYPES.has(entry.type.toLowerCase())) {
+        out.set(id, { code: "type-unsupported", unavailable: bodyFailureText({ code: "type-unsupported" }) });
+        continue;
+      }
+      const mime = (safeHeaderLookup(entry.resHeaders, "content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+      if (mime && !isTextMime(mime)) {
+        out.set(id, { code: "binary", unavailable: bodyFailureText({ code: "binary", detail: mime }) });
+        continue;
+      }
+      const res = b.responses.get(id);
+      if (!res) {
+        if (b.finishedNet.has(id)) {
+          out.set(id, { code: "body-dropped", unavailable: "请求已完成但未收到可用响应正文" });
+        } else {
+          out.set(id, { code: "still-loading", unavailable: bodyFailureText({ code: "still-loading" }) });
+        }
+        continue;
+      }
+      viaCdp.push({ id, entry, res, mime });
+    }
+
+    const totalBudgetMs = 6_000;
+    const deadlineAt = Date.now() + totalBudgetMs;
+    let circuitOpen = false;
+    let nextIdx = 0;
+
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const idx = nextIdx++;
+        if (idx >= viaCdp.length) return;
+        const { id, res, mime } = viaCdp[idx]!;
+        if (circuitOpen) {
+          out.set(id, { code: "circuit-open", unavailable: "本次取正文已熔断，降低 limit 后重试" });
+          continue;
+        }
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) {
+          out.set(id, { code: "budget", unavailable: "本次取正文总预算用尽，降低 limit 后重试" });
+          continue;
+        }
+        try {
+          const buf = await withDeadline(
+            res.body(),
+            Math.min(NET_BODY_TIMEOUT_MS, remaining),
+            () => new Error("pw response.body timed out"),
+          );
+          if (!buf) {
+            out.set(id, { code: "body-dropped", unavailable: "响应正文为空" });
+            continue;
+          }
+          const str = buf.toString("utf8");
+          if (!mime && /\x00/.test(str.slice(0, 512))) {
+            out.set(id, { code: "binary", unavailable: bodyFailureText({ code: "binary", detail: "application/octet-stream" }) });
+            continue;
+          }
+          // 先全量脱敏再截断，避免长响应切掉闭合引号后漏出秘密前缀（B2）
+          const masked = maskSensitiveInlineText(redactTextUrls(str, "full"));
+          out.set(id, { body: cutText(masked, BUDGET.networkBodyMaxChars * 4), base64Encoded: false });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const timedOut = msg.includes("timed out");
+          const code = timedOut ? ("timeout" as const) : ("cdp-error" as const);
+          if (timedOut) circuitOpen = true;
+          out.set(id, { code, unavailable: bodyFailureText({ code, detail: msg }) });
+        }
+      }
+    };
+
+    const workers = Math.min(4, viaCdp.length);
+    await Promise.all(Array.from({ length: workers }, () => worker()));
+    return out;
+  }
+
+  clear(page: Page, target: "console" | "network" | "all", upToTs?: number): boolean {
+    const b = this.buckets.get(page);
+    if (!b) {
+      if (typeof page.isClosed === "function" && page.isClosed()) return false;
+      this.ensureAttached(page);
+      return true;
+    }
+    const cutoff = typeof upToTs === "number" && Number.isFinite(upToTs) ? upToTs : undefined;
+    if (target === "console" || target === "all") {
+      if (cutoff !== undefined) {
+        b.consoleLog = b.consoleLog.filter((e) => e.ts > cutoff);
+        b.consoleErrorEntries = b.consoleErrorEntries.filter((e) => (e.ts ?? 0) > cutoff);
+        b.consoleErrors = b.consoleErrorEntries.slice(-CONSOLE_ERROR_SUMMARY_CAP).map((e) => e.text);
+      } else {
+        b.consoleLog = [];
+        b.consoleErrors = [];
+        b.consoleErrorEntries = [];
+      }
+    }
+    if (target === "network" || target === "all") {
+      if (cutoff !== undefined) {
+        const kept: WebNetworkEntry[] = [];
+        for (const e of b.netLog) {
+          if (e.ts > cutoff) kept.push(e);
+          else {
+            b.liveNet.delete(e);
+            b.responses.delete(e.id);
+            b.finishedNet.delete(e.id);
+            b.netTimings.delete(e.id);
+            deleteWsStream(b, e.id);
+            b.wsClosed.delete(e.id);
+          }
+        }
+        b.netLog = kept;
+        b.netErrorEntries = b.netErrorEntries.filter((e) => (e.ts ?? 0) > cutoff);
+        b.netErrors = b.netErrorEntries.slice(-NET_ERROR_SUMMARY_CAP).map((e) => e.text);
+      } else {
+        b.netLog = [];
+        b.liveNet.clear();
+        b.netErrors = [];
+        b.netErrorEntries = [];
+        b.responses.clear();
+        b.finishedNet.clear();
+        b.netTimings.clear();
+        b.wsStreams.clear();
+        b.wsBodyBytes = 0;
+        b.wsClosed.clear();
+      }
+    }
+    return true;
+  }
+}

@@ -1,0 +1,363 @@
+import { EventEmitter } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+
+import type { CDPSession, Page } from "playwright-core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("electron", () => ({
+  app: { getPath: () => join(tmpdir(), "cyberslots-screencast-test") },
+}));
+vi.mock("../log/logger", () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { admitSavePath } from "./screenshotTool";
+import type { PageRef } from "./pageRef";
+import {
+  buildMjpegBuffer,
+  disposeAgentRecording,
+  inferRecordingFormat,
+  renderHtmlReplay,
+  runScreencastStart,
+  runScreencastStop,
+  type AgentRecordingFrame,
+  type ScreencastToolHost,
+} from "./screencastTool";
+
+const ONE_BY_ONE_JPEG = Buffer.from(
+  "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",
+  "base64",
+);
+
+class FakeCdp extends EventEmitter {
+  send = vi.fn(async () => ({}));
+  detach = vi.fn(async () => {});
+}
+
+function makeRef(): PageRef {
+  return {
+    page: undefined,
+    creating: undefined,
+    pageUrl: "https://app.example/demo",
+    pageTitle: "Demo",
+    screenshot: undefined,
+    screenshotAt: 0,
+    sensitiveUids: new Set(),
+    origin: "browser",
+    ownsPage: true,
+    appLabel: undefined,
+    appConnId: undefined,
+    appPages: new Set(),
+    builtinPageMeta: new Map(),
+    uidRegistry: { clear: vi.fn(), getOrAssign: vi.fn(), get: vi.fn(), entries: vi.fn() } as unknown as PageRef["uidRegistry"],
+    snapPage: undefined,
+    lastSnapshotText: undefined,
+  };
+}
+
+function makeHost(): ScreencastToolHost {
+  return {
+    rectByUid: async () => undefined,
+    pointerCoords: () => ({ x: 10, y: 10 }),
+  };
+}
+
+function makePage(cdp: FakeCdp, opts?: { screenshot?: () => Promise<Buffer>; closed?: boolean }) {
+  const closed = opts?.closed ?? false;
+  return {
+    url: () => "https://app.example/demo?token=SECRET",
+    isClosed: () => closed,
+    once: vi.fn(),
+    off: vi.fn(),
+    on: vi.fn(),
+    screenshot: vi.fn(opts?.screenshot ?? (async () => ONE_BY_ONE_JPEG)),
+    context: () => ({
+      newCDPSession: async () => cdp as unknown as CDPSession,
+    }),
+  } as unknown as Page;
+}
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("screencastTool 工具纯函数与编码器", () => {
+  it("inferRecordingFormat 优先显式 format，否则由 filePath 扩展名推断，默认 html", () => {
+    expect(inferRecordingFormat("/tmp/out.mjpeg", undefined)).toBe("mjpeg");
+    expect(inferRecordingFormat("/tmp/out.webm", undefined)).toBe("webm");
+    expect(inferRecordingFormat("/tmp/out.mp4", undefined)).toBe("mp4");
+    expect(inferRecordingFormat("/tmp/frames-dir", undefined)).toBe("frames");
+    expect(inferRecordingFormat("/tmp/out.mp4", "html")).toBe("html");
+    expect(inferRecordingFormat(undefined, undefined)).toBe("html");
+  });
+
+  it("renderHtmlReplay 生成离线自包含回放器并包含脱敏帧元数据与 JPEG 数据", () => {
+    const frames: AgentRecordingFrame[] = [
+      { data: ONE_BY_ONE_JPEG, ts: 1000, width: 800, height: 600, url: "https://app.example/" },
+      { data: ONE_BY_ONE_JPEG, ts: 1250, width: 800, height: 600, url: "https://app.example/next" },
+    ];
+    const html = renderHtmlReplay(frames, 1000);
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain("data:image/jpeg;base64,");
+    expect(html).toContain("2 frames");
+    expect(html).toContain('"t":250');
+  });
+
+  it("buildMjpegBuffer 生成标准 multipart/x-mixed-replace MJPEG 边界流", () => {
+    const buf = buildMjpegBuffer([
+      { data: ONE_BY_ONE_JPEG, ts: 1000, width: 10, height: 10 },
+      { data: ONE_BY_ONE_JPEG, ts: 1100, width: 10, height: 10 },
+    ]);
+    const text = buf.toString("latin1");
+    expect(text.match(/--frame\r\nContent-Type: image\/jpeg/g)?.length).toBe(2);
+  });
+});
+
+describe("screencast_start / screencast_stop 生命周期与导出", () => {
+  it("未启动录制调用 stop 明确报错；重复 start 报错；快速结束时兜底截单帧导出 html", async () => {
+    const cdp = new FakeCdp();
+    const page = makePage(cdp);
+    const ref = makeRef();
+    const host = makeHost();
+
+    const noActive = await runScreencastStop("s1", ref, {});
+    expect(noActive.isError).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "cs-rec-"));
+    tempDirs.push(dir);
+    const htmlPath = join(dir, "clip.html");
+
+    const started = await runScreencastStart(host, "s1", ref, page, { format: "html", intervalMs: 50 }, htmlPath);
+    expect(started.isError).toBeUndefined();
+    expect(JSON.parse((started.content[0] as { text: string }).text).recording).toBe(true);
+
+    const dup = await runScreencastStart(host, "s1", ref, page, {});
+    expect(dup.isError).toBe(true);
+
+    const stopped = await runScreencastStop("s1", ref, {}, htmlPath);
+    expect(stopped.isError).toBeUndefined();
+    const meta = JSON.parse((stopped.content[0] as { text: string }).text);
+    expect(meta.ok).toBe(true);
+    expect(meta.format).toBe("html");
+    expect(meta.frameCount).toBe(1);
+    expect(existsSync(htmlPath)).toBe(true);
+    expect(readFileSync(htmlPath, "utf8")).toContain("<!doctype html>");
+    expect(ref.recording).toBeUndefined();
+  });
+
+  it("支持 frames 目录导出与 mjpeg 导出，并脱敏 url", async () => {
+    const cdp = new FakeCdp();
+    const page = makePage(cdp);
+    const ref = makeRef();
+    const host = makeHost();
+    const dir = mkdtempSync(join(tmpdir(), "cs-rec-"));
+    tempDirs.push(dir);
+
+    const framesDir = join(dir, "frames-out");
+    await runScreencastStart(host, "s1", ref, page, { format: "frames" });
+    ref.recording!.frames.push(
+      { data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 1280, height: 800, url: "https://app.example/a?token=***" },
+      { data: ONE_BY_ONE_JPEG, ts: Date.now() + 100, width: 1280, height: 800, url: "https://app.example/b" },
+    );
+    const stoppedFrames = await runScreencastStop("s1", ref, { format: "frames" }, framesDir);
+    const fMeta = JSON.parse((stoppedFrames.content[0] as { text: string }).text);
+    expect(fMeta.format).toBe("frames");
+    expect(fMeta.frameCount).toBe(2);
+    expect(existsSync(join(framesDir, "frame-0001.jpg"))).toBe(true);
+    expect(existsSync(join(framesDir, "frame-0002.jpg"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(framesDir, "manifest.json"), "utf8")).frames).toHaveLength(2);
+
+    const mjpegPath = join(dir, "out.mjpeg");
+    await runScreencastStart(host, "s1", ref, page, { format: "mjpeg" }, mjpegPath);
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+    const stoppedMjpeg = await runScreencastStop("s1", ref, { format: "mjpeg" }, mjpegPath);
+    const mMeta = JSON.parse((stoppedMjpeg.content[0] as { text: string }).text);
+    expect(mMeta.format).toBe("mjpeg");
+    expect(existsSync(mjpegPath)).toBe(true);
+  });
+
+  it("mp4 编码缺少 ffmpeg 时优雅降级为同源 .html 并返回 fallbackReason", async () => {
+    const prevPath = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      const cdp = new FakeCdp();
+      const page = makePage(cdp);
+      const ref = makeRef();
+      const host = makeHost();
+      const dir = mkdtempSync(join(tmpdir(), "cs-rec-"));
+      tempDirs.push(dir);
+      const mp4Path = join(dir, "demo.mp4");
+
+      await runScreencastStart(host, "s1", ref, page, { format: "mp4" }, mp4Path);
+      ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 640, height: 480 });
+      const stopped = await runScreencastStop("s1", ref, { format: "mp4" }, mp4Path);
+      expect(stopped.isError).toBeUndefined();
+      const meta = JSON.parse((stopped.content[0] as { text: string }).text);
+      expect(meta.format).toBe("html");
+      expect(meta.filePath).toBe(join(dir, "demo.html"));
+      expect(meta.fallbackReason).toContain("ffmpeg");
+      expect(existsSync(join(dir, "demo.html"))).toBe(true);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it("disposeAgentRecording 幂等清理活动录制", async () => {
+    const cdp = new FakeCdp();
+    const page = makePage(cdp);
+    const ref = makeRef();
+    await runScreencastStart(makeHost(), "s1", ref, page, {});
+    expect(ref.recording).toBeDefined();
+    await disposeAgentRecording(ref);
+    expect(ref.recording).toBeUndefined();
+    await disposeAgentRecording(ref);
+  });
+
+  it("显式 start format 不被无扩展名路径改写；frames 目录准入、admitFinalSave 复核与 ffmpeg EPIPE/pad 守卫", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cs-rec-adv-"));
+    tempDirs.push(dir);
+    const existingFramesDir = join(dir, "frames-existing");
+    mkdirSync(existingFramesDir, { recursive: true });
+    expect(admitSavePath(existingFramesDir, { roots: [dir], allowDirectory: false })).toEqual({
+      ok: false,
+      reason: "not-regular",
+    });
+    expect(admitSavePath(existingFramesDir, { roots: [dir], allowDirectory: true })).toEqual({
+      ok: true,
+      realPath: existingFramesDir,
+    });
+
+    const cdp = new FakeCdp();
+    const page = makePage(cdp);
+    const ref = makeRef();
+    const noExtPath = join(dir, "clip-without-ext");
+    await runScreencastStart(makeHost(), "s1", ref, page, { format: "mjpeg", filePath: noExtPath }, noExtPath);
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 101, height: 101 });
+    const mjpegStop = await runScreencastStop("s1", ref, {}, undefined, dir);
+    const mjpegMeta = JSON.parse((mjpegStop.content[0] as { text: string }).text);
+    expect(mjpegMeta.format).toBe("mjpeg");
+    expect(mjpegMeta.filePath).toBe(noExtPath);
+
+    // admitFinalSave 拦截降级后的 .html 路径
+    const mp4Blocked = join(dir, "blocked.mp4");
+    const prevPath = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      await runScreencastStart(makeHost(), "s1", ref, page, { format: "mp4" }, mp4Blocked);
+      ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 101, height: 101 });
+      const denied = await runScreencastStop("s1", ref, { format: "mp4" }, mp4Blocked, dir, (cand) =>
+        cand.endsWith(".html") ? { ok: false, reason: "guard-denied" } : { ok: true, realPath: cand },
+      );
+      expect(denied.isError).toBe(true);
+      expect(existsSync(join(dir, "blocked.html"))).toBe(false);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+
+    // 真实伪造 ffmpeg：记录参数含偶数补齐滤镜，并提前关闭 stdin 触发 EPIPE（绝不崩溃）
+    if (process.platform !== "win32") {
+      const binDir = join(dir, "bin");
+      mkdirSync(binDir, { recursive: true });
+      const argsLog = join(dir, "ffmpeg-args.txt");
+      const fakeFfmpeg = join(binDir, "ffmpeg");
+      writeFileSync(
+        fakeFfmpeg,
+        `#!/bin/sh\nprintf '%s\n' "$@" > "${argsLog}"\nexit 1\n`,
+        "utf8",
+      );
+      chmodSync(fakeFfmpeg, 0o755);
+      const mp4Epipe = join(dir, "odd.mp4");
+      process.env.PATH = `${binDir}${delimiter}${prevPath ?? ""}`;
+      try {
+        await runScreencastStart(makeHost(), "s1", ref, page, { format: "mp4" }, mp4Epipe);
+        for (let i = 0; i < 6; i++) {
+          ref.recording!.frames.push({ data: Buffer.alloc(16 * 1024, 0xff), ts: Date.now() + i, width: 101, height: 101 });
+        }
+        const res = await runScreencastStop("s1", ref, { format: "mp4" }, mp4Epipe, dir);
+        expect(res.isError).toBeUndefined();
+        const meta = JSON.parse((res.content[0] as { text: string }).text);
+        expect(meta.format).toBe("html");
+        expect(readFileSync(argsLog, "utf8")).toContain("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+      } finally {
+        process.env.PATH = prevPath;
+      }
+    }
+  });
+
+  it("B-m5/B-M6 frames 拒绝既有普通文件；stop 编码期间或 start 未落定被 dispose 立即中止不落盘", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cs-rec-b6-m5-"));
+    try {
+      const ref = makeRef();
+      const page = makePage(new FakeCdp());
+      const regularFile = join(dir, "existing.txt");
+      writeFileSync(regularFile, "occupied", "utf8");
+
+      await runScreencastStart(makeHost(), "s1", ref, page, { format: "frames" }, regularFile);
+      ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+      const framesBad = await runScreencastStop(
+        "s1",
+        ref,
+        { format: "frames" },
+        regularFile,
+        dir,
+        (candidate, allowDir, reqDir) =>
+          admitSavePath(candidate, { roots: [dir], allowDirectory: allowDir, requireDirectory: reqDir }),
+      );
+      expect(framesBad.isError).toBe(true);
+      expect((framesBad.content[0] as { text: string }).text).toContain("not-directory");
+      expect(readFileSync(regularFile, "utf8")).toBe("occupied");
+
+      // B-M6a: start -> dispose during stop ffmpeg encoding
+      const binDir = join(dir, "bin");
+      mkdirSync(binDir, { recursive: true });
+      const slowFfmpeg = join(binDir, "ffmpeg");
+      writeFileSync(slowFfmpeg, "#!/bin/sh\nsleep 30\nexit 0\n", "utf8");
+      chmodSync(slowFfmpeg, 0o755);
+      const mp4Out = join(dir, "aborted.mp4");
+      const prevPath = process.env.PATH;
+      process.env.PATH = `${binDir}${delimiter}${prevPath ?? ""}`;
+      try {
+        await runScreencastStart(makeHost(), "s1", ref, page, { format: "mp4" }, mp4Out);
+        ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+        const stopPromise = runScreencastStop("s1", ref, { format: "mp4" }, mp4Out, dir);
+        await vi.waitFor(() => expect(ref.recording?.activeChild).toBeDefined());
+        await disposeAgentRecording(ref);
+        const abortedRes = await stopPromise;
+        expect(abortedRes.isError).toBe(true);
+        expect(ref.recording).toBeUndefined();
+        expect(existsSync(mp4Out)).toBe(false);
+        expect(existsSync(join(dir, "aborted.html"))).toBe(false);
+      } finally {
+        process.env.PATH = prevPath;
+      }
+
+      // B-M6b: start 正在 awaiting cast.start (newCDPSession) 期间被 dispose
+      const slowCdp = new EventEmitter() as EventEmitter & { send: ReturnType<typeof vi.fn>; detach: ReturnType<typeof vi.fn> };
+      slowCdp.send = vi.fn(async () => ({}));
+      slowCdp.detach = vi.fn(async () => undefined);
+      const slowPage = {
+        url: () => "https://a.example/",
+        isClosed: () => false,
+        once: vi.fn(),
+        off: vi.fn(),
+        context: () => ({
+          newCDPSession: async () => {
+            await disposeAgentRecording(ref);
+            return slowCdp;
+          },
+        }),
+      } as unknown as Page;
+      const startRes = await runScreencastStart(makeHost(), "s1", ref, slowPage, {});
+      expect(startRes.isError).toBe(true);
+      expect(ref.recording).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

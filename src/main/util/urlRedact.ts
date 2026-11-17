@@ -7,6 +7,8 @@
  * 无 electron / playwright / 业务模块依赖。
  */
 
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
+
 /** URL query 中需要打码的参数名。 */
 const SENSITIVE_QUERY_RE =
   /token|auth|secret|session|key|password|passwd|pwd|credential|cookie|jwt|api[_-]?key/i;
@@ -28,32 +30,44 @@ function isSensitiveQueryKey(key: string): boolean {
   return SENSITIVE_QUERY_RE.test(key) || CREDENTIAL_QUERY_RE.test(key);
 }
 
-/** 需要脱敏的协议：WebSocket 的 query 同样会带令牌（`wss://h/ws?token=…`），
- *  只放 http(s) 会让 ws/wss 原样透出。 */
-function isRedactableProtocol(protocol: string): boolean {
-  return protocol === 'http:' || protocol === 'https:' || protocol === 'ws:' || protocol === 'wss:';
+function stripCtrlChars(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f]/g, '');
 }
 
-/** 错误级 URL 脱敏：剥 query/hash。 */
+/** 不透明/非层级脚本协议：不可当作可展示资源位置，直接返回占位符。 */
+function isScriptScheme(protocol: string): boolean {
+  return protocol === 'javascript:' || protocol === 'vbscript:';
+}
+
+/** 保持语义但不带敏感信息的非网络内联协议（如 data:/blob:/about:）。 */
+function isOpaqueDataScheme(protocol: string): boolean {
+  return protocol === 'data:' || protocol === 'blob:' || protocol === 'about:';
+}
+
+/** 错误级 URL 脱敏：剥 query/hash/userinfo 与控制字符。 */
 export function stripUrlSensitive(raw: string): string {
+  const clean = stripCtrlChars(raw);
   try {
-    const u = new URL(raw);
-    if (!isRedactableProtocol(u.protocol)) return raw;
+    const u = new URL(clean);
+    if (isScriptScheme(u.protocol)) return '<redacted-script-url>';
+    if (isOpaqueDataScheme(u.protocol)) return clean;
     u.username = '';
     u.password = '';
     u.search = '';
     u.hash = '';
     return u.toString();
   } catch {
-    return raw;
+    return maskSensitiveInlineText(clean);
   }
 }
 
-/** inspect 档 URL 脱敏：query 中敏感参数打码并剥 hash（防御令牌藏在 fragment）。 */
+/** inspect 档 URL 脱敏：query 中敏感参数打码、剥 hash/userinfo、清除控制字符。 */
 export function redactUrlForTool(raw: string): string {
+  const clean = stripCtrlChars(raw);
   try {
-    const u = new URL(raw);
-    if (!isRedactableProtocol(u.protocol)) return raw;
+    const u = new URL(clean);
+    if (isScriptScheme(u.protocol)) return '<redacted-script-url>';
+    if (isOpaqueDataScheme(u.protocol)) return clean;
     u.username = '';
     u.password = '';
     for (const key of [...u.searchParams.keys()]) {
@@ -62,7 +76,7 @@ export function redactUrlForTool(raw: string): string {
     u.hash = '';
     return u.toString();
   } catch {
-    return raw;
+    return maskSensitiveInlineText(clean);
   }
 }
 
@@ -72,4 +86,4 @@ export function redactTextUrls(text: string, mode: 'error' | 'full'): string {
   return text.replace(/https?:\/\/[^\s"'<>()[\]]+/gi, (u) => redact(u));
 }
 
-export { maskSensitiveInlineText } from '@shared/sensitiveText';
+export { maskSensitiveInlineText };

@@ -1,0 +1,589 @@
+/**
+ * emulateTool —— `emulate` 工具实现（多维浏览器仿真：媒体特性 / 网络节流 / CPU 降速 /
+ * 地理定位 / User-Agent / Extra HTTP Headers / 视口与触控方向）。
+ * 兼顾 Playwright 受管与接管模式，以及内置浏览器后台 0×0 标签页保护。
+ */
+
+import type { CDPSession, Page } from "playwright-core";
+import type { PageRef } from "./pageRef";
+import type { BrowserToolDef } from "./policy";
+import { textResult, type PageToolResult } from "./toolResult";
+
+export type ColorSchemeMode = "dark" | "light" | "auto";
+export type ForcedColorsMode = "active" | "none" | "auto";
+export type ContrastMode = "more" | "less" | "custom" | "no-preference" | "auto";
+export type ReducedMotionMode = "reduce" | "no-preference" | "auto";
+export type NetworkPresetName =
+  | "No emulation"
+  | "Offline"
+  | "Slow 3G"
+  | "Fast 3G"
+  | "Slow 4G"
+  | "Fast 4G";
+
+export interface EmulationState {
+  colorScheme?: "dark" | "light";
+  forcedColors?: "active" | "none";
+  prefersContrast?: "more" | "less" | "custom" | "no-preference";
+  prefersReducedMotion?: "reduce" | "no-preference";
+  networkConditions?: NetworkPresetName;
+  cpuThrottlingRate?: number;
+  hasTouch?: boolean;
+  isLandscape?: boolean;
+  geolocation?: { latitude: number; longitude: number; accuracy?: number };
+  userAgent?: string;
+  extraHttpHeaderNames?: string[];
+  viewport?: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
+}
+
+export interface NetworkPresetConfig {
+  offline: boolean;
+  latency: number;
+  downloadThroughput: number;
+  uploadThroughput: number;
+  connectionType?: "none" | "cellular3g" | "cellular4g";
+}
+
+export const NETWORK_PRESETS: Readonly<Record<NetworkPresetName, NetworkPresetConfig>> = {
+  "No emulation": {
+    offline: false,
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+  },
+  Offline: {
+    offline: true,
+    latency: 0,
+    downloadThroughput: 0,
+    uploadThroughput: 0,
+    connectionType: "none",
+  },
+  "Slow 3G": {
+    offline: false,
+    latency: 2000,
+    downloadThroughput: 50_000,
+    uploadThroughput: 50_000,
+    connectionType: "cellular3g",
+  },
+  "Fast 3G": {
+    offline: false,
+    latency: 563,
+    downloadThroughput: 180_000,
+    uploadThroughput: 84_375,
+    connectionType: "cellular3g",
+  },
+  "Slow 4G": {
+    offline: false,
+    latency: 150,
+    downloadThroughput: 400_000,
+    uploadThroughput: 150_000,
+    connectionType: "cellular4g",
+  },
+  "Fast 4G": {
+    offline: false,
+    latency: 40,
+    downloadThroughput: 1_125_000,
+    uploadThroughput: 375_000,
+    connectionType: "cellular4g",
+  },
+};
+
+const COLOR_SCHEMES = new Set(["dark", "light", "auto"]);
+const FORCED_COLORS = new Set(["active", "none", "auto"]);
+const CONTRAST_MODES = new Set(["more", "less", "custom", "no-preference", "auto"]);
+const REDUCED_MOTION_MODES = new Set(["reduce", "no-preference", "auto"]);
+
+export function normalizeNetworkPreset(value: unknown): NetworkPresetName | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value === "none") return "No emulation";
+  if (Object.prototype.hasOwnProperty.call(NETWORK_PRESETS, value)) {
+    return value as NetworkPresetName;
+  }
+  return undefined;
+}
+
+export const EMULATE_TOOL_DEF: BrowserToolDef = {
+  name: "emulate",
+  tier: "write",
+  description:
+    "Emulate device and environment conditions on the current page: CSS media features (colorScheme, forcedColors, prefersContrast, prefersReducedMotion), network throttling preset, CPU slowdown, geolocation, userAgent, extraHttpHeaders, viewport, touch, and screen orientation.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      colorScheme: {
+        type: "string",
+        enum: ["dark", "light", "auto"],
+        description: "Emulate prefers-color-scheme; 'auto' resets the override.",
+      },
+      forcedColors: {
+        type: "string",
+        enum: ["active", "none", "auto"],
+        description: "Emulate forced-colors media feature; 'auto' resets.",
+      },
+      prefersContrast: {
+        type: "string",
+        enum: ["more", "less", "custom", "no-preference", "auto"],
+        description: "Emulate prefers-contrast media feature; 'auto' resets.",
+      },
+      prefersReducedMotion: {
+        type: "string",
+        enum: ["reduce", "no-preference", "auto"],
+        description: "Emulate prefers-reduced-motion media feature; 'auto' resets.",
+      },
+      networkConditions: {
+        type: "string",
+        enum: ["No emulation", "Offline", "Slow 3G", "Fast 3G", "Slow 4G", "Fast 4G", "none"],
+        description: "Emulate network throttling preset or disable with 'No emulation'/'none'.",
+      },
+      cpuThrottlingRate: {
+        type: "number",
+        description: "CPU slowdown factor (1 disables throttling, max 20).",
+      },
+      geolocation: {
+        type: ["object", "null"],
+        description: "Override geolocation coordinates, or null to clear.",
+        properties: {
+          latitude: { type: "number" },
+          longitude: { type: "number" },
+          accuracy: { type: "number" },
+        },
+        required: ["latitude", "longitude"],
+        additionalProperties: false,
+      },
+      userAgent: {
+        type: ["string", "null"],
+        description: "Override navigator/HTTP User-Agent, or null/empty string to restore.",
+      },
+      extraHttpHeaders: {
+        type: ["object", "null"],
+        description: "Extra HTTP headers to send with every page request, or null to clear.",
+        additionalProperties: { type: "string" },
+      },
+      viewport: {
+        type: ["object", "null"],
+        description: "Resize/emulate viewport dimensions & device properties, or null to clear.",
+        properties: {
+          width: { type: "integer" },
+          height: { type: "integer" },
+          deviceScaleFactor: { type: "number" },
+          mobile: { type: "boolean" },
+          hasTouch: { type: "boolean" },
+          isLandscape: { type: "boolean" },
+        },
+        required: ["width", "height"],
+        additionalProperties: false,
+      },
+      hasTouch: {
+        type: "boolean",
+        description: "Enable or disable touch input emulation.",
+      },
+      isLandscape: {
+        type: "boolean",
+        description: "Emulate landscape screen orientation when true, portrait when false.",
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+const EMULATE_KEYS = [
+  "colorScheme",
+  "forcedColors",
+  "prefersContrast",
+  "prefersReducedMotion",
+  "networkConditions",
+  "cpuThrottlingRate",
+  "geolocation",
+  "userAgent",
+  "extraHttpHeaders",
+  "viewport",
+  "hasTouch",
+  "isLandscape",
+] as const;
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function validateViewportArg(vp: unknown): string | undefined {
+  if (vp === undefined || vp === null) return undefined;
+  if (!isPlainRecord(vp)) return "viewport 需为对象或 null";
+  if (
+    typeof vp.width !== "number" ||
+    !Number.isInteger(vp.width) ||
+    vp.width < 1 ||
+    vp.width > 4096 ||
+    typeof vp.height !== "number" ||
+    !Number.isInteger(vp.height) ||
+    vp.height < 1 ||
+    vp.height > 4096
+  ) {
+    return "viewport width/height 需为 1-4096 的整数";
+  }
+  if (
+    vp.deviceScaleFactor !== undefined &&
+    (typeof vp.deviceScaleFactor !== "number" ||
+      !Number.isFinite(vp.deviceScaleFactor) ||
+      vp.deviceScaleFactor < 0.25 ||
+      vp.deviceScaleFactor > 4)
+  ) {
+    return "deviceScaleFactor 需在 0.25-4 之间";
+  }
+  if (vp.mobile !== undefined && typeof vp.mobile !== "boolean") return "mobile 需为布尔值";
+  if (vp.hasTouch !== undefined && typeof vp.hasTouch !== "boolean") return "hasTouch 需为布尔值";
+  if (vp.isLandscape !== undefined && typeof vp.isLandscape !== "boolean") {
+    return "isLandscape 需为布尔值";
+  }
+  return undefined;
+}
+
+function validateGeoAndHeaders(args: Record<string, unknown>): string | undefined {
+  if (args.geolocation !== undefined && args.geolocation !== null) {
+    if (!isPlainRecord(args.geolocation)) return "geolocation 需为对象或 null";
+    const { latitude, longitude, accuracy } = args.geolocation;
+    if (
+      typeof latitude !== "number" ||
+      !Number.isFinite(latitude) ||
+      latitude < -90 ||
+      latitude > 90
+    ) {
+      return "geolocation.latitude 需在 -90 到 90 之间";
+    }
+    if (
+      typeof longitude !== "number" ||
+      !Number.isFinite(longitude) ||
+      longitude < -180 ||
+      longitude > 180
+    ) {
+      return "geolocation.longitude 需在 -180 到 180 之间";
+    }
+    if (
+      accuracy !== undefined &&
+      (typeof accuracy !== "number" || !Number.isFinite(accuracy) || accuracy < 0)
+    ) {
+      return "geolocation.accuracy 需为非负有限数字";
+    }
+  }
+  if (args.userAgent !== undefined && args.userAgent !== null) {
+    if (typeof args.userAgent !== "string") return "userAgent 需为字符串或 null";
+    if (/[\r\n]/.test(args.userAgent) || args.userAgent.length > 1024) {
+      return "userAgent 不允许换行或超过 1024 字符";
+    }
+  }
+  if (args.extraHttpHeaders !== undefined && args.extraHttpHeaders !== null) {
+    if (!isPlainRecord(args.extraHttpHeaders)) return "extraHttpHeaders 需为键值对象或 null";
+    for (const [k, v] of Object.entries(args.extraHttpHeaders)) {
+      if (!k || /[\r\n:]/.test(k) || typeof v !== "string" || /[\r\n]/.test(v)) {
+        return "extraHttpHeaders 键名与值必须为合法单行字符串";
+      }
+    }
+  }
+  return undefined;
+}
+
+export function validateEmulateArgs(args: Record<string, unknown>): string | undefined {
+  const hasAny = EMULATE_KEYS.some((k) => args[k] !== undefined);
+  if (!hasAny) return "emulate 至少需要提供一个仿真参数";
+
+  if (args.colorScheme !== undefined && !COLOR_SCHEMES.has(String(args.colorScheme))) {
+    return "colorScheme 需为 dark/light/auto";
+  }
+  if (args.forcedColors !== undefined && !FORCED_COLORS.has(String(args.forcedColors))) {
+    return "forcedColors 需为 active/none/auto";
+  }
+  if (args.prefersContrast !== undefined && !CONTRAST_MODES.has(String(args.prefersContrast))) {
+    return "prefersContrast 需为 more/less/custom/no-preference/auto";
+  }
+  if (
+    args.prefersReducedMotion !== undefined &&
+    !REDUCED_MOTION_MODES.has(String(args.prefersReducedMotion))
+  ) {
+    return "prefersReducedMotion 需为 reduce/no-preference/auto";
+  }
+  if (
+    args.networkConditions !== undefined &&
+    normalizeNetworkPreset(args.networkConditions) === undefined
+  ) {
+    return "networkConditions 不受支持（支持 No emulation/Offline/Slow 3G/Fast 3G/Slow 4G/Fast 4G/none）";
+  }
+  if (
+    args.cpuThrottlingRate !== undefined &&
+    (typeof args.cpuThrottlingRate !== "number" ||
+      !Number.isFinite(args.cpuThrottlingRate) ||
+      args.cpuThrottlingRate < 1 ||
+      args.cpuThrottlingRate > 20)
+  ) {
+    return "cpuThrottlingRate 需在 1-20 之间";
+  }
+  if (args.hasTouch !== undefined && typeof args.hasTouch !== "boolean") {
+    return "hasTouch 需为布尔值";
+  }
+  if (args.isLandscape !== undefined && typeof args.isLandscape !== "boolean") {
+    return "isLandscape 需为布尔值";
+  }
+  const vpErr = validateViewportArg(args.viewport);
+  if (vpErr) return vpErr;
+  if (isPlainRecord(args.viewport)) {
+    if (
+      args.hasTouch !== undefined &&
+      args.viewport.hasTouch !== undefined &&
+      args.hasTouch !== args.viewport.hasTouch
+    ) {
+      return "top-level hasTouch 与 viewport.hasTouch 冲突";
+    }
+    if (
+      args.isLandscape !== undefined &&
+      args.viewport.isLandscape !== undefined &&
+      args.isLandscape !== args.viewport.isLandscape
+    ) {
+      return "top-level isLandscape 与 viewport.isLandscape 冲突";
+    }
+  }
+  return validateGeoAndHeaders(args);
+}
+
+export function summarizeEmulateArgs(args: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (args.colorScheme !== undefined) parts.push(`color=${String(args.colorScheme)}`);
+  if (args.forcedColors !== undefined) parts.push(`forcedColors=${String(args.forcedColors)}`);
+  if (args.prefersContrast !== undefined) parts.push(`contrast=${String(args.prefersContrast)}`);
+  if (args.prefersReducedMotion !== undefined) {
+    parts.push(`motion=${String(args.prefersReducedMotion)}`);
+  }
+  if (args.networkConditions !== undefined) parts.push(`net=${String(args.networkConditions)}`);
+  if (args.cpuThrottlingRate !== undefined) parts.push(`cpu=${String(args.cpuThrottlingRate)}x`);
+  if (args.geolocation !== undefined) {
+    parts.push(args.geolocation === null ? "geo=clear" : "geo=set");
+  }
+  if (args.userAgent !== undefined) {
+    parts.push(args.userAgent ? "ua=override" : "ua=clear");
+  }
+  if (args.extraHttpHeaders !== undefined) {
+    const names = isPlainRecord(args.extraHttpHeaders)
+      ? Object.keys(args.extraHttpHeaders)
+      : [];
+    parts.push(names.length > 0 ? `headers=[${names.join(",")}]` : "headers=clear");
+  }
+  if (args.viewport !== undefined) {
+    parts.push(
+      isPlainRecord(args.viewport)
+        ? `vp=${String(args.viewport.width)}x${String(args.viewport.height)}`
+        : "vp=clear",
+    );
+  }
+  if (args.hasTouch !== undefined) parts.push(`touch=${String(args.hasTouch)}`);
+  if (args.isLandscape !== undefined) parts.push(`landscape=${String(args.isLandscape)}`);
+  return parts.join(" ");
+}
+
+export interface EmulateToolHost {
+  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  setPageViewport: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
+  ) => Promise<void>;
+  isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
+  applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRef, page: Page) => void;
+  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void;
+}
+
+function buildMediaFeatures(state: EmulationState): Array<{ name: string; value: string }> {
+  const features: Array<{ name: string; value: string }> = [];
+  if (state.colorScheme) features.push({ name: "prefers-color-scheme", value: state.colorScheme });
+  if (state.forcedColors) features.push({ name: "forced-colors", value: state.forcedColors });
+  if (state.prefersContrast) features.push({ name: "prefers-contrast", value: state.prefersContrast });
+  if (state.prefersReducedMotion) {
+    features.push({ name: "prefers-reduced-motion", value: state.prefersReducedMotion });
+  }
+  return features;
+}
+
+export async function runEmulateTool(
+  h: EmulateToolHost,
+  sessionId: string,
+  ref: PageRef,
+  page: Page,
+  args: Record<string, unknown>,
+): Promise<PageToolResult> {
+  const cdp = await h.cdpSession(ref, page);
+  const state: EmulationState = (ref.emulation ??= {});
+  const applied: string[] = [];
+
+  // 1) CSS Media Features（按属性增量合并，'auto' 清除对应项）
+  let mediaDirty = false;
+  if (args.colorScheme !== undefined) {
+    if (args.colorScheme === "auto") delete state.colorScheme;
+    else state.colorScheme = args.colorScheme as "dark" | "light";
+    mediaDirty = true;
+    applied.push(`colorScheme=${String(args.colorScheme)}`);
+  }
+  if (args.forcedColors !== undefined) {
+    if (args.forcedColors === "auto") delete state.forcedColors;
+    else state.forcedColors = args.forcedColors as "active" | "none";
+    mediaDirty = true;
+    applied.push(`forcedColors=${String(args.forcedColors)}`);
+  }
+  if (args.prefersContrast !== undefined) {
+    if (args.prefersContrast === "auto") delete state.prefersContrast;
+    else {
+      state.prefersContrast = args.prefersContrast as
+        | "more"
+        | "less"
+        | "custom"
+        | "no-preference";
+    }
+    mediaDirty = true;
+    applied.push(`prefersContrast=${String(args.prefersContrast)}`);
+  }
+  if (args.prefersReducedMotion !== undefined) {
+    if (args.prefersReducedMotion === "auto") delete state.prefersReducedMotion;
+    else state.prefersReducedMotion = args.prefersReducedMotion as "reduce" | "no-preference";
+    mediaDirty = true;
+    applied.push(`prefersReducedMotion=${String(args.prefersReducedMotion)}`);
+  }
+  if (mediaDirty) {
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: buildMediaFeatures(state),
+    });
+  }
+
+  // 2) Network Conditions
+  if (args.networkConditions !== undefined) {
+    const presetName = normalizeNetworkPreset(args.networkConditions)!;
+    const preset = NETWORK_PRESETS[presetName];
+    await cdp.send("Network.enable").catch(() => undefined);
+    await cdp.send("Network.emulateNetworkConditions", preset);
+    if (presetName === "No emulation") delete state.networkConditions;
+    else state.networkConditions = presetName;
+    applied.push(`networkConditions=${presetName}`);
+  }
+
+  // 3) CPU Throttling
+  if (typeof args.cpuThrottlingRate === "number") {
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate: args.cpuThrottlingRate });
+    if (args.cpuThrottlingRate === 1) delete state.cpuThrottlingRate;
+    else state.cpuThrottlingRate = args.cpuThrottlingRate;
+    applied.push(`cpuThrottlingRate=${args.cpuThrottlingRate}`);
+  }
+
+  // 4) Geolocation
+  if (args.geolocation !== undefined) {
+    if (args.geolocation === null) {
+      await cdp.send("Emulation.clearGeolocationOverride");
+      delete state.geolocation;
+      applied.push("geolocation=cleared");
+    } else {
+      const g = args.geolocation as { latitude: number; longitude: number; accuracy?: number };
+      const geo = {
+        latitude: g.latitude,
+        longitude: g.longitude,
+        accuracy: g.accuracy ?? 100,
+      };
+      await cdp.send("Emulation.setGeolocationOverride", geo);
+      state.geolocation = geo;
+      applied.push(`geolocation=(${geo.latitude}, ${geo.longitude})`);
+    }
+  }
+
+  // 5) User-Agent
+  if (args.userAgent !== undefined) {
+    const ua = typeof args.userAgent === "string" ? args.userAgent : "";
+    await cdp.send("Emulation.setUserAgentOverride", { userAgent: ua });
+    if (!ua) {
+      delete state.userAgent;
+      applied.push("userAgent=cleared");
+    } else {
+      state.userAgent = ua;
+      applied.push("userAgent=overridden");
+    }
+  }
+
+  // 6) Extra HTTP Headers（回执与日志仅记录 header 名，绝不回显/落盘 header 值）
+  if (args.extraHttpHeaders !== undefined) {
+    const headers = isPlainRecord(args.extraHttpHeaders)
+      ? (args.extraHttpHeaders as Record<string, string>)
+      : {};
+    await cdp.send("Network.enable").catch(() => undefined);
+    await cdp.send("Network.setExtraHTTPHeaders", { headers });
+    const names = Object.keys(headers);
+    if (names.length === 0) {
+      delete state.extraHttpHeaderNames;
+      applied.push("extraHttpHeaders=cleared");
+    } else {
+      state.extraHttpHeaderNames = names;
+      applied.push(`extraHttpHeaders=[${names.join(", ")}]`);
+    }
+  }
+
+  // 7) Viewport / Touch / Landscape Orientation
+  const vpRaw = args.viewport;
+  const effectiveTouch =
+    isPlainRecord(vpRaw) && typeof vpRaw.hasTouch === "boolean"
+      ? vpRaw.hasTouch
+      : typeof args.hasTouch === "boolean"
+        ? args.hasTouch
+        : undefined;
+  const effectiveLandscape =
+    isPlainRecord(vpRaw) && typeof vpRaw.isLandscape === "boolean"
+      ? vpRaw.isLandscape
+      : typeof args.isLandscape === "boolean"
+        ? args.isLandscape
+        : undefined;
+
+  if (vpRaw === null) {
+    delete state.viewport;
+    h.clearViewportOverride?.(sessionId, ref, page);
+    if (h.isBackgroundAgentPage(sessionId, ref, page)) {
+      // 内置后台 0×0 标签页清除手动视口后必须恢复后台虚拟视口，避免回退成 0×0 假黑屏。
+      h.applyBuiltinBackgroundViewport(sessionId, ref, page);
+    } else {
+      await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+    }
+    applied.push("viewport=cleared");
+  } else if (isPlainRecord(vpRaw)) {
+    const vpOpts = {
+      width: vpRaw.width as number,
+      height: vpRaw.height as number,
+      ...(typeof vpRaw.deviceScaleFactor === "number"
+        ? { deviceScaleFactor: vpRaw.deviceScaleFactor }
+        : {}),
+      ...(typeof vpRaw.mobile === "boolean" ? { mobile: vpRaw.mobile } : {}),
+    };
+    await h.setPageViewport(sessionId, ref, page, vpOpts);
+    state.viewport = vpOpts;
+    applied.push(`viewport=${vpOpts.width}x${vpOpts.height}`);
+  }
+
+  if (effectiveTouch !== undefined) {
+    await cdp.send("Emulation.setTouchEmulationEnabled", {
+      enabled: effectiveTouch,
+      maxTouchPoints: effectiveTouch ? 5 : 1,
+    });
+    state.hasTouch = effectiveTouch;
+    applied.push(`hasTouch=${effectiveTouch}`);
+  }
+
+  if (effectiveLandscape !== undefined) {
+    const orientation = effectiveLandscape
+      ? ({ type: "landscapePrimary", angle: 90 } as const)
+      : ({ type: "portraitPrimary", angle: 0 } as const);
+    const size = page.viewportSize?.() ?? state.viewport;
+    if (size && size.width > 0 && size.height > 0) {
+      await cdp
+        .send("Emulation.setDeviceMetricsOverride", {
+          width: size.width,
+          height: size.height,
+          deviceScaleFactor: state.viewport?.deviceScaleFactor ?? 1,
+          mobile: state.viewport?.mobile ?? false,
+          screenOrientation: orientation,
+        })
+        .catch(() => undefined);
+    }
+    state.isLandscape = effectiveLandscape;
+    applied.push(`isLandscape=${effectiveLandscape}`);
+  }
+
+  return textResult(`已应用仿真设置：${applied.join("、")}`);
+}

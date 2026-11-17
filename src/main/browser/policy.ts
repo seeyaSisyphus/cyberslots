@@ -21,6 +21,63 @@ import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
 import { cutText, truncate } from "@shared/text";
 import {
+  GET_CSS_STYLES_TOOL_DEF,
+  summarizeCssStylesArgs,
+  validateCssStylesArgs,
+} from "./cssStylesTool";
+import {
+  EMULATE_TOOL_DEF,
+  summarizeEmulateArgs,
+  validateEmulateArgs,
+} from "./emulateTool";
+import {
+  DRAG_TOOL_DEF,
+  HANDLE_DIALOG_TOOL_DEF,
+  summarizeDragArgs,
+  summarizeHandleDialogArgs,
+  validateDragArgs,
+  validateHandleDialogArgs,
+  validateUploadFileArgs,
+} from "./inputTools";
+import {
+  summarizeTakeScreenshotArgs,
+  validateTakeScreenshotArgs,
+} from "./screenshotTool";
+import {
+  SCREENCAST_START_TOOL_DEF,
+  SCREENCAST_STOP_TOOL_DEF,
+  summarizeScreencastArgs,
+  validateScreencastStartArgs,
+  validateScreencastStopArgs,
+} from "./screencastTool";
+import {
+  PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF,
+  PERFORMANCE_START_TRACE_TOOL_DEF,
+  PERFORMANCE_STOP_TRACE_TOOL_DEF,
+  summarizePerfArgs,
+  validatePerfAnalyzeArgs,
+  validatePerfStartArgs,
+  validatePerfStopArgs,
+} from "./performanceTool";
+import {
+  AUDIT_PAGE_TOOL_DEF,
+  summarizeAuditArgs,
+  validateAuditArgs,
+} from "./auditTool";
+import {
+  GET_ISSUES_TOOL_DEF,
+  MEMORY_SNAPSHOT_TOOL_DEF,
+  summarizeMemoryArgs,
+  validateGetIssuesArgs,
+  validateMemorySnapshotArgs,
+} from "./diagnosticsTool";
+import {
+  CODE_COVERAGE_TOOL_DEF,
+  summarizeCoverageArgs,
+  validateCoverageArgs,
+} from "./coverageTool";
+import { parseStorageType, storageLabel, summarizeStorageArgs, validateStorageArgs } from "./storageArgs";
+import {
   formatMockPattern,
   MOCK_ABORT_REASONS,
   MOCK_METHODS,
@@ -36,46 +93,11 @@ import {
 // 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
 // isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
 // 本文件保留同名 re-export，既有导入点（BrowserService 的 20 处调用）零改动。
-export { GrantMemory, GRANT_MEMORY_MAX, cutText, isAutoApproveMode, truncate };
+import { BUDGET } from "./budget";
+
+export { BUDGET, GrantMemory, GRANT_MEMORY_MAX, cutText, isAutoApproveMode, truncate };
 // URL 策略在 main/util/urlRedact；行内敏感值掩码在 @shared/sensitiveText。
 export { maskSensitiveInlineText, redactTextUrls, redactUrlForTool, stripUrlSensitive };
-
-// ---------------------------------------------------------- 上下文预算
-
-export const BUDGET = {
-  /** evaluate_script 返回值的字符上限（超出截断并标注）。 */
-  evalResultMaxChars: 4000,
-  /** 单条工具确认文本（navigate/click/fill/scroll 回执）的字符上限。 */
-  confirmMaxChars: 200,
-  /** 截图视口（受管页固定视口，兼作降分辨率手段）。 */
-  viewport: { width: 1280, height: 800 },
-  /** 截图 JPEG 质量（截图一律 jpeg，不进 png）。 */
-  screenshotQuality: 50,
-  /** 面板/卡片里的截图 data URL 字符上限（超出丢弃并记 warn）。 */
-  screenshotDataUrlMaxChars: 600_000,
-  /** snapshot 工具输出的字符硬上限（超限截断并附 page_info 提示）。 */
-  snapshotMaxChars: 40_000,
-  /** snapshot 单属性值字符上限（超出截断）。 */
-  snapshotValueMaxChars: 100,
-  /** find 工具返回的字符上限（匹配行 ±3 行上下文的总量）。 */
-  findResultMaxChars: 4_000,
-  /** extract_content（read 级正文抽取）返回的字符上限。 */
-  extractMaxChars: 20_000,
-  /** get_console/get_network 单工具默认条数。 */
-  devtoolsDefaultLimit: 100,
-  /** get_console/get_network 条数上限（对齐既有缓冲容量）。 */
-  devtoolsMaxLimit: 300,
-  /** get_network(includeBody=true) 单条 body 返回字符上限。 */
-  networkBodyMaxChars: 4_000,
-  /** get_console_errors/get_network_errors 单条错误摘要字符上限。 */
-  errorEntryMaxChars: 500,
-  /** 大载荷落盘阈值：extract_content/get_console/get_network 输出超过该字符数时
-   *  完整内容写文件、结果只回头部摘录+路径（明显高于各工具现有截断预算；
-   *  未超阈值的行为不变，写文件失败时回落既有截断兜底）。 */
-  payloadSpillMinChars: 60_000,
-  /** 落盘模式下结果内联的头部摘录字符上限。 */
-  payloadHeadMaxChars: 4_000,
-} as const;
 
 // ---------------------------------------------------------- 工具清单
 
@@ -139,6 +161,19 @@ const MOCK_RESPONSE_STEP_PROPERTIES = {
   },
 } as const;
 
+const DIALOG_ACTION_PROPS = {
+  dialogAction: {
+    type: "string",
+    enum: ["accept", "dismiss"],
+    description:
+      "Optional inline handling if this action triggers a JS/beforeunload dialog ('accept' or 'dismiss').",
+  },
+  dialogPromptText: {
+    type: "string",
+    description: "Optional text to enter when dialogAction is 'accept' on a prompt.",
+  },
+} as const;
+
 export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "navigate_page",
@@ -148,6 +183,16 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       type: "object",
       properties: {
         url: { type: "string", description: "Absolute URL to navigate to." },
+        ignoreCache: {
+          type: "boolean",
+          description: "Bypass browser cache for this navigation (default false).",
+        },
+        initScript: {
+          type: "string",
+          description:
+            "Optional JavaScript snippet evaluated before any page scripts run during this navigation (removed afterwards).",
+        },
+        ...DIALOG_ACTION_PROPS,
       },
       required: ["url"],
     },
@@ -225,7 +270,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "click",
     tier: "write",
     description:
-      "Click an element located by uid (from snapshot, preferred) or CSS selector.",
+      "Click an element located by uid (from snapshot, preferred) or CSS selector (real hit-test click by default).",
     inputSchema: {
       type: "object",
       properties: {
@@ -233,6 +278,14 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         selector: {
           type: "string",
           description: "CSS selector of the element to click.",
+        },
+        dblClick: {
+          type: "boolean",
+          description: "Double-click instead of single click (default false).",
+        },
+        force: {
+          type: "boolean",
+          description: "Bypass occlusion/visibility hit-test checks when true (default false).",
         },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -308,25 +361,34 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "go_back",
     tier: "write",
     description: "Navigate back in the current page history.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: { ...DIALOG_ACTION_PROPS } },
   },
   {
     name: "go_forward",
     tier: "write",
     description: "Navigate forward in the current page history.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: { type: "object", properties: { ...DIALOG_ACTION_PROPS } },
   },
   {
     name: "reload",
     tier: "write",
     description: "Reload the current page (waits for DOM content loaded).",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: {
+        ignoreCache: {
+          type: "boolean",
+          description: "Bypass browser cache during reload (default false).",
+        },
+        ...DIALOG_ACTION_PROPS,
+      },
+    },
   },
   {
     name: "new_page",
     tier: "write",
     description:
-      "Open a new page. Managed mode: new managed-browser tab. Builtin mode (agentTabs on): creates a background agent tab without stealing the user-visible tab. Optional url: load after creation.",
+      "Open a new page. Managed mode: new managed-browser tab (pass isolatedContext for an isolated session/incognito context). Builtin mode (agentTabs on): creates a background agent tab without stealing the user-visible tab (pass foreground=true to activate it; pass isolatedContext for an isolated partition). Optional url/viewport.",
     inputSchema: {
       type: "object",
       properties: {
@@ -334,7 +396,88 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           type: "string",
           description: "Optional absolute http(s) URL to load in the new tab.",
         },
+        foreground: {
+          type: "boolean",
+          description: "Activate/bring the newly created page to foreground (default false).",
+        },
+        isolatedContext: {
+          oneOf: [{ type: "boolean" }, { type: "string" }],
+          description:
+            "Run in an isolated browser context/session (true = anonymous one-off context, non-empty string = named isolated context shared within this session).",
+        },
+        width: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4096,
+          description: "Optional viewport width in CSS pixels.",
+        },
+        height: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4096,
+          description: "Optional viewport height in CSS pixels.",
+        },
+        deviceScaleFactor: {
+          type: "number",
+          minimum: 0.25,
+          maximum: 4,
+          description: "Optional device scale factor (default 1).",
+        },
+        mobile: {
+          type: "boolean",
+          description: "Optional mobile emulation flag (default false).",
+        },
       },
+    },
+  },
+  {
+    name: "show_page",
+    tier: "read",
+    description:
+      "Bring a page by pageId to foreground / activate its tab in the builtin browser panel or popup window.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: {
+          type: "string",
+          description: "Stable opaque page id from list_pages.",
+        },
+      },
+      required: ["pageId"],
+    },
+  },
+  {
+    name: "set_viewport",
+    tier: "read",
+    description:
+      "Set virtual layout viewport metrics (width, height, deviceScaleFactor, mobile) for the current page, including background 0x0 builtin tabs via Emulation.setDeviceMetricsOverride.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        width: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4096,
+          description: "Viewport width in CSS pixels.",
+        },
+        height: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4096,
+          description: "Viewport height in CSS pixels.",
+        },
+        deviceScaleFactor: {
+          type: "number",
+          minimum: 0.25,
+          maximum: 4,
+          description: "Device scale factor (default 1).",
+        },
+        mobile: {
+          type: "boolean",
+          description: "Whether to emulate a mobile viewport (default false).",
+        },
+      },
+      required: ["width", "height"],
     },
   },
   {
@@ -349,6 +492,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           type: "string",
           description: "Stable opaque page id from list_pages.",
         },
+        ...DIALOG_ACTION_PROPS,
       },
       required: ["pageId"],
     },
@@ -357,7 +501,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "wait_for",
     tier: "read",
     description:
-      "Wait until the given text or CSS selector is visible on the current page. Use after clicks/navigation instead of repeatedly taking snapshots. " +
+      "Wait until the given text or CSS selector reaches the target state on the current page. Use after clicks/navigation instead of repeatedly taking snapshots. " +
       "Either text or selector is required. Timeout defaults to 10000ms.",
     inputSchema: {
       type: "object",
@@ -368,7 +512,13 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         },
         selector: {
           type: "string",
-          description: "CSS selector to wait for (visible state).",
+          description: "CSS selector to wait for.",
+        },
+        state: {
+          type: "string",
+          enum: ["attached", "visible", "hidden", "detached", "stable"],
+          description:
+            "Target element state (default 'visible'; use 'attached' when checking DOM presence on 0-viewport pages).",
         },
         timeoutMs: {
           type: "number",
@@ -381,7 +531,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "click_at",
     tier: "write",
     description:
-      "Click at page coordinates (CSS pixels, the coordinate space of take_screenshot). " +
+      "Click at page coordinates (x/y) or relative to an element (selector + optional offsetX/offsetY). " +
       "PREFER uid from snapshot when available; use this for visual grounding or canvas/custom-drawn UI.",
     inputSchema: {
       type: "object",
@@ -396,22 +546,37 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           description:
             "Y coordinate. Default space: latest screenshot pixels (auto-scaled back to CSS viewport).",
         },
+        selector: {
+          type: "string",
+          description: "Optional element CSS selector to anchor the click (defaults to element center unless offsetX/offsetY are provided).",
+        },
+        offsetX: {
+          type: "number",
+          description: "CSS pixel X offset from element top-left (requires selector).",
+        },
+        offsetY: {
+          type: "number",
+          description: "CSS pixel Y offset from element top-left (requires selector).",
+        },
         space: {
           type: "string",
           enum: ["shot", "css"],
           description:
             "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'css' = page CSS/viewport pixels.",
         },
+        dblClick: {
+          type: "boolean",
+          description: "Double-click instead of single click (default false).",
+        },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
-      required: ["x", "y"],
     },
   },
   {
     name: "hover",
     tier: "read",
     description:
-      "Hover the mouse over an element (uid/selector) or page coordinates without clicking. " +
+      "Hover the mouse over an element (uid/selector + optional offsetX/offsetY) or page coordinates without clicking. " +
       "Use to reveal menus/tooltips before snapshot or click.",
     inputSchema: {
       type: "object",
@@ -420,6 +585,14 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         selector: {
           type: "string",
           description: "CSS selector of the element to hover.",
+        },
+        offsetX: {
+          type: "number",
+          description: "CSS pixel X offset from element top-left (requires selector).",
+        },
+        offsetY: {
+          type: "number",
+          description: "CSS pixel Y offset from element top-left (requires selector).",
         },
         x: {
           type: "number",
@@ -442,15 +615,16 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "upload_file",
     tier: "write",
     description:
-      "Upload a local file into a file input located by CSS selector. " +
+      "Upload a local file into a file input (or click-triggered filechooser) located by uid or CSS selector. " +
       "Only regular files (no directories, no symbolic links) inside the session workspace " +
       "or the app downloads directory are accepted; any other path is rejected.",
     inputSchema: {
       type: "object",
       properties: {
+        uid: UID_PROP,
         selector: {
           type: "string",
-          description: "CSS selector of the file input.",
+          description: "CSS selector of the file input or upload button.",
         },
         path: {
           type: "string",
@@ -459,7 +633,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
-      required: ["selector", "path"],
+      required: ["path"],
     },
   },
   {
@@ -493,21 +667,84 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "take_screenshot",
     tier: "read",
     description:
-      "Capture a compressed JPEG screenshot of the current page (viewport-sized).",
-    inputSchema: { type: "object", properties: {} },
+      "Capture a screenshot (png/jpeg/webp) of the current page, full scrollable page, element by uid, or clip region; optionally save directly to an authorized filePath.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: {
+          type: "string",
+          enum: ["png", "jpeg", "webp"],
+          description: "Image format (default jpeg unless inferred from filePath extension).",
+        },
+        quality: {
+          type: "number",
+          description: "Compression quality 0-100 for jpeg/webp (not applicable to png).",
+        },
+        fullPage: {
+          type: "boolean",
+          description: "Capture the full scrollable page instead of viewport only (default false).",
+        },
+        uid: UID_PROP,
+        filePath: {
+          type: "string",
+          description:
+            "Optional local path inside session workspace, downloads, or browser-payloads directory to save the screenshot directly to disk.",
+        },
+        clip: {
+          type: "object",
+          description: "Optional clip region in CSS pixels.",
+          properties: {
+            x: { type: "number" },
+            y: { type: "number" },
+            width: { type: "number" },
+            height: { type: "number" },
+            scale: { type: "number" },
+          },
+          required: ["x", "y", "width", "height"],
+        },
+        captureBeyondViewport: {
+          type: "boolean",
+          description: "Capture beyond the visible viewport via CDP (default false).",
+        },
+        fromSurface: {
+          type: "boolean",
+          description: "Set false for offscreen surface capture fallback when occluded.",
+        },
+      },
+    },
   },
   {
     name: "evaluate_script",
     tier: "write",
     description:
-      "Evaluate a JavaScript expression in the page and return its (truncated) result.",
+      "Evaluate a JavaScript expression or function in the page and return its (truncated) result. Optionally pass args (including { uid } objects to bind DOM Elements from the latest snapshot).",
     inputSchema: {
       type: "object",
       properties: {
         script: {
           type: "string",
-          description: "JavaScript expression to evaluate.",
+          description: "JavaScript expression or function to evaluate.",
         },
+        args: {
+          type: "array",
+          description:
+            "Optional arguments passed when script is a function; pass { uid: number } to inject live DOM elements resolved from the snapshot.",
+          items: {
+            oneOf: [
+              { type: "string" },
+              { type: "number" },
+              { type: "boolean" },
+              { type: "null" },
+              {
+                type: "object",
+                properties: { uid: { type: "number" } },
+                required: ["uid"],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        ...DIALOG_ACTION_PROPS,
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["script"],
@@ -517,17 +754,66 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "get_console_errors",
     tier: "read",
     description:
-      "Read recent console error entries from the builtin browser tab. URLs are stripped of query/hash and stack text is truncated. " +
+      "Read recent console error entries from the builtin browser tab (with timestamps). URLs are stripped of query/hash and stack text is truncated. " +
       "Safe summary export; does not require approval.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: {
+        since: {
+          type: "number",
+          description: "Only include entries with timestamp >= since (epoch ms).",
+        },
+        clear: {
+          type: "boolean",
+          description: "Clear console error/log buffers after reading (default false).",
+        },
+      },
+    },
   },
   {
     name: "get_network_errors",
     tier: "read",
     description:
-      "Read recent network error entries (4xx/5xx/connection failures) from the builtin browser tab. URLs are stripped of query/hash. " +
+      "Read recent network error entries (4xx/5xx/connection failures) from the builtin browser tab (with timestamps). URLs are stripped of query/hash. " +
       "Safe summary export; does not require approval.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: {
+        since: {
+          type: "number",
+          description: "Only include entries with timestamp >= since (epoch ms).",
+        },
+        methodExclude: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional HTTP methods to exclude (e.g. ['OPTIONS']).",
+        },
+        urlPattern: {
+          type: "string",
+          description: "Optional URL substring or *-wildcard filter.",
+        },
+        clear: {
+          type: "boolean",
+          description: "Clear network error/log buffers after reading (default false).",
+        },
+      },
+    },
+  },
+  {
+    name: "clear_console",
+    tier: "read",
+    description:
+      "Clear console and/or network capture buffers of the current builtin browser tab to establish a clean baseline before an interaction.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          enum: ["console", "network", "all"],
+          description: "Which buffer to clear (default 'all').",
+        },
+      },
+    },
   },
   {
     name: "get_console",
@@ -543,6 +829,23 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           type: "number",
           description: "Maximum entries to return (default 100, max 300).",
         },
+        since: {
+          type: "number",
+          description: "Only include entries with timestamp >= since (epoch ms).",
+        },
+        level: {
+          type: "string",
+          enum: ["log", "info", "warn", "error", "debug"],
+          description: "Optional console level filter.",
+        },
+        clear: {
+          type: "boolean",
+          description: "Clear console buffer after reading (default false).",
+        },
+        resolveSourceMaps: {
+          type: "boolean",
+          description: "Resolve minified JS stack frames/locations via same-origin or inline SourceMap v3 when available (default false).",
+        },
       },
     },
   },
@@ -550,7 +853,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "get_network",
     tier: "inspect",
     description:
-      "Read the builtin browser tab network ring buffer (up to 100 entries). Inspect-tier: default asks approval; auto/yolo approve. " +
+      "Read the builtin browser tab network ring buffer (up to 1000 entries captured; default returns latest 100). Inspect-tier: default asks approval; auto/yolo approve. " +
       "Set includeBody=true to fetch response bodies still available in the buffer via CDP Network.getResponseBody. " +
       "Sites in the user's devtools whitelist (settings) skip approval, including includeBody. " +
       "Sensitive URL query params and Authorization/Cookie/Set-Cookie headers are masked. " +
@@ -560,12 +863,34 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       properties: {
         limit: {
           type: "number",
-          description: "Maximum entries to return (default 100, max 100).",
+          description: "Maximum entries to return (default 100, max 1000).",
+        },
+        since: {
+          type: "number",
+          description: "Only include requests with timestamp >= since (epoch ms).",
+        },
+        method: {
+          type: "string",
+          description: "Optional HTTP method filter (e.g. GET, POST).",
+        },
+        urlPattern: {
+          type: "string",
+          description: "Optional URL substring or *-wildcard filter.",
+        },
+        resourceTypes: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional resource types filter (e.g. ['xhr', 'fetch', 'document', 'script']).",
         },
         includeBody: {
           type: "boolean",
           description:
             "Fetch response bodies for buffered requests (default false).",
+        },
+        clear: {
+          type: "boolean",
+          description: "Clear network buffer after reading (default false).",
         },
       },
     },
@@ -574,23 +899,42 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "get_storage",
     tier: "inspect",
     description:
-      "Read localStorage data of the current builtin browser tab via CDP DOMStorage. " +
-      "Default returns key names and sizes only. Pass keys[] to select explicit keys. " +
-      "values=true requires non-empty keys[] and is ALWAYS approved per call unless the site is in the user's devtools whitelist (settings). " +
+      "Read localStorage, sessionStorage, cookies (including HttpOnly), or IndexedDB (databases/stores/keys, or record values) of the current page via CDP. " +
+      "Default returns key names and sizes only. Pass keys[] or prefix to select keys. " +
+      "values=true requires non-empty keys[] or prefix (and dbName+storeName for indexeddb) and is ALWAYS approved per call unless the site is in the user's devtools whitelist (settings). " +
       "Whitelisted-site approved key values are returned unmasked.",
     inputSchema: {
       type: "object",
       properties: {
+        storageType: {
+          type: "string",
+          enum: ["local", "session", "cookies", "indexeddb"],
+          description:
+            "Storage backend: 'local' (localStorage, default), 'session' (sessionStorage), 'cookies' (includes HttpOnly cookies via CDP), or 'indexeddb' (CDP IndexedDB inspection).",
+        },
+        dbName: {
+          type: "string",
+          description: "IndexedDB database name (only for storageType='indexeddb'; omit to list databases & object stores).",
+        },
+        storeName: {
+          type: "string",
+          description: "IndexedDB object store name (only for storageType='indexeddb'; requires dbName).",
+        },
         keys: {
           type: "array",
           items: { type: "string" },
           description:
-            "Optional explicit localStorage key names to read. Required when values=true.",
+            "Optional explicit storage key names to read. Required (or prefix) when values=true.",
+        },
+        prefix: {
+          type: "string",
+          description:
+            "Optional key prefix filter (e.g. 'pmd.'). When values=true, all matching keys are presented together in one approval.",
         },
         values: {
           type: "boolean",
           description:
-            "Also return values (default false). values=true requires keys[]; per-call approval in every permission mode unless the site is in the user's devtools whitelist.",
+            "Also return values (default false). values=true requires keys[] or prefix; per-call approval in every permission mode unless the site is in the user's devtools whitelist.",
         },
       },
     },
@@ -695,6 +1039,22 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           description: "Ordered responses; the last step repeats when exhausted. Cannot be combined with single-step response fields.",
           items: { type: "object", additionalProperties: false, properties: MOCK_RESPONSE_STEP_PROPERTIES },
         },
+        scope: {
+          type: "string",
+          enum: ["page", "session"],
+          description: "Rule lifetime scope: 'page' (default, cleared on tab switch) or 'session' (survives across tabs/popups in this session).",
+        },
+        waitForHit: {
+          type: "boolean",
+          description:
+            "Wait for at least one matching request before returning (default false; holds session lock while waiting—only use for self-triggered/external traffic).",
+        },
+        timeoutMs: {
+          type: "integer",
+          minimum: 1,
+          maximum: 60000,
+          description: "Timeout in ms when waitForHit=true (default 10000).",
+        },
       },
       required: ["urlPattern"],
     },
@@ -733,7 +1093,64 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       },
     },
   },
+  GET_CSS_STYLES_TOOL_DEF,
+  EMULATE_TOOL_DEF,
+  DRAG_TOOL_DEF,
+  HANDLE_DIALOG_TOOL_DEF,
+  SCREENCAST_START_TOOL_DEF,
+  SCREENCAST_STOP_TOOL_DEF,
+  PERFORMANCE_START_TRACE_TOOL_DEF,
+  PERFORMANCE_STOP_TRACE_TOOL_DEF,
+  PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF,
+  AUDIT_PAGE_TOOL_DEF,
+  GET_ISSUES_TOOL_DEF,
+  MEMORY_SNAPSHOT_TOOL_DEF,
+  CODE_COVERAGE_TOOL_DEF,
 ];
+
+const DELEGATED_VALIDATORS: Readonly<
+  Record<string, (args: Record<string, unknown>) => string | undefined>
+> = {
+  get_css_styles: validateCssStylesArgs,
+  emulate: validateEmulateArgs,
+  take_screenshot: validateTakeScreenshotArgs,
+  drag: validateDragArgs,
+  handle_dialog: validateHandleDialogArgs,
+  upload_file: validateUploadFileArgs,
+  screencast_start: validateScreencastStartArgs,
+  screencast_stop: validateScreencastStopArgs,
+  performance_start_trace: validatePerfStartArgs,
+  performance_stop_trace: validatePerfStopArgs,
+  performance_analyze_insight: validatePerfAnalyzeArgs,
+  audit_page: validateAuditArgs,
+  get_issues: validateGetIssuesArgs,
+  memory_snapshot: validateMemorySnapshotArgs,
+  code_coverage: validateCoverageArgs,
+  get_storage: validateStorageArgs,
+};
+
+const DELEGATED_SUMMARIZERS: Readonly<
+  Record<string, (args: Record<string, unknown>) => string>
+> = {
+  get_css_styles: (a) => `获取样式 ${summarizeCssStylesArgs(a)}`,
+  emulate: (a) => `仿真设置 ${summarizeEmulateArgs(a)}`,
+  drag: (a) => `拖拽 ${summarizeDragArgs(a)}`,
+  handle_dialog: (a) => `处理对话框 ${summarizeHandleDialogArgs(a)}`,
+  screencast_start: (a) => summarizeScreencastArgs("screencast_start", a),
+  screencast_stop: (a) => summarizeScreencastArgs("screencast_stop", a),
+  performance_start_trace: (a) => summarizePerfArgs("performance_start_trace", a),
+  performance_stop_trace: (a) => summarizePerfArgs("performance_stop_trace", a),
+  performance_analyze_insight: (a) => summarizePerfArgs("performance_analyze_insight", a),
+  audit_page: (a) => summarizeAuditArgs(a),
+  get_issues: () => "读取 CDP Audits 问题",
+  memory_snapshot: (a) => summarizeMemoryArgs(a),
+  code_coverage: (a) => summarizeCoverageArgs(a),
+  get_storage: (a) => summarizeStorageArgs(a),
+  take_screenshot: (a) => {
+    const extra = summarizeTakeScreenshotArgs(a);
+    return extra ? `截图（${extra}）` : "截图（jpeg 压缩）";
+  },
+};
 
 export function toolDef(name: string): BrowserToolDef | undefined {
   return BROWSER_TOOLS.find((t) => t.name === name);
@@ -755,12 +1172,33 @@ export function validateArgs(
   def: BrowserToolDef,
   args: Record<string, unknown>,
 ): string | undefined {
+  if (
+    args.dialogAction !== undefined &&
+    args.dialogAction !== "accept" &&
+    args.dialogAction !== "dismiss"
+  ) {
+    return `${def.name} 的 dialogAction 需为 accept 或 dismiss`;
+  }
+  const delegated = DELEGATED_VALIDATORS[def.name];
+  if (delegated) return delegated(args);
   switch (def.name) {
     case "navigate_page": {
       const url = typeof args.url === "string" ? args.url : "";
       if (!url) return "navigate_page 需要 url 参数";
       if (!/^https?:\/\//i.test(url))
         return "仅允许 http(s) 导航（file:/javascript: 等被禁止）";
+      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
+        return "navigate_page 的 ignoreCache 需要布尔值";
+      }
+      if (args.initScript !== undefined && (typeof args.initScript !== "string" || !args.initScript.trim())) {
+        return "navigate_page 的 initScript 需要非空字符串";
+      }
+      return undefined;
+    }
+    case "reload": {
+      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
+        return "reload 的 ignoreCache 需要布尔值";
+      }
       return undefined;
     }
     case "find": {
@@ -790,6 +1228,7 @@ export function validateArgs(
       return undefined;
     }
     case "select_page":
+    case "show_page":
     case "close_page": {
       const pageId = args.pageId;
       if (typeof pageId !== "string" || !pageId.trim()) {
@@ -800,10 +1239,65 @@ export function validateArgs(
       }
       return undefined;
     }
+    case "set_viewport": {
+      if (
+        typeof args.width !== "number" || !Number.isFinite(args.width) || args.width < 1 || args.width > 4096 ||
+        typeof args.height !== "number" || !Number.isFinite(args.height) || args.height < 1 || args.height > 4096
+      ) {
+        return "set_viewport 需要有效 width/height（1-4096）";
+      }
+      if (
+        args.deviceScaleFactor !== undefined &&
+        (typeof args.deviceScaleFactor !== "number" || !Number.isFinite(args.deviceScaleFactor) || args.deviceScaleFactor < 0.25 || args.deviceScaleFactor > 4)
+      ) {
+        return "set_viewport 的 deviceScaleFactor 需在 0.25-4 之间";
+      }
+      if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
+        return "set_viewport 的 mobile 需要布尔值";
+      }
+      return undefined;
+    }
     case "new_page": {
       const url = typeof args.url === "string" ? args.url : "";
       if (url && !/^https?:\/\//i.test(url))
         return "new_page 的 url 仅允许 http(s)";
+      if (
+        (args.width !== undefined || args.height !== undefined) &&
+        (typeof args.width !== "number" ||
+          !Number.isFinite(args.width) ||
+          !Number.isInteger(args.width) ||
+          args.width < 1 ||
+          args.width > 4096 ||
+          typeof args.height !== "number" ||
+          !Number.isFinite(args.height) ||
+          !Number.isInteger(args.height) ||
+          args.height < 1 ||
+          args.height > 4096)
+      ) {
+        return "new_page 的 width/height 必须同时为 1-4096 整数";
+      }
+      if (
+        args.deviceScaleFactor !== undefined &&
+        (typeof args.deviceScaleFactor !== "number" ||
+          !Number.isFinite(args.deviceScaleFactor) ||
+          args.deviceScaleFactor < 0.25 ||
+          args.deviceScaleFactor > 4)
+      ) {
+        return "new_page 的 deviceScaleFactor 需在 0.25-4 之间";
+      }
+      if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
+        return "new_page 的 mobile 需要布尔值";
+      }
+      if (args.foreground !== undefined && typeof args.foreground !== "boolean") {
+        return "new_page 的 foreground 需要布尔值";
+      }
+      if (
+        args.isolatedContext !== undefined &&
+        typeof args.isolatedContext !== "boolean" &&
+        (typeof args.isolatedContext !== "string" || !args.isolatedContext.trim())
+      ) {
+        return "new_page 的 isolatedContext 需要布尔值或非空上下文名称字符串";
+      }
       return undefined;
     }
     case "wait_for": {
@@ -812,16 +1306,36 @@ export function validateArgs(
         typeof args.selector === "string" && args.selector.length > 0;
       if (!hasText && !hasSelector)
         return "wait_for 需要 text 或 selector 参数";
+      if (
+        args.state !== undefined &&
+        !["attached", "visible", "hidden", "detached", "stable"].includes(String(args.state))
+      ) {
+        return "wait_for 的 state 仅支持 attached/visible/hidden/detached/stable";
+      }
       return undefined;
     }
     case "click_at": {
-      if (
-        typeof args.x !== "number" ||
-        !Number.isFinite(args.x) ||
-        typeof args.y !== "number" ||
-        !Number.isFinite(args.y)
-      ) {
-        return "click_at 需要有效的 x/y 坐标";
+      const hasSelector = typeof args.selector === "string" && args.selector.trim().length > 0;
+      const hasCoord =
+        typeof args.x === "number" && Number.isFinite(args.x) &&
+        typeof args.y === "number" && Number.isFinite(args.y);
+      if ((args.offsetX !== undefined || args.offsetY !== undefined) && !hasSelector) {
+        return "click_at 的 offsetX/offsetY 需要配合 selector 使用";
+      }
+      if (args.offsetX !== undefined && (typeof args.offsetX !== "number" || !Number.isFinite(args.offsetX))) {
+        return "click_at 的 offsetX 需要有限数值";
+      }
+      if (args.offsetY !== undefined && (typeof args.offsetY !== "number" || !Number.isFinite(args.offsetY))) {
+        return "click_at 的 offsetY 需要有限数值";
+      }
+      if (!hasSelector && !hasCoord) {
+        return "click_at 需要有效的 x/y 坐标或 selector 参数";
+      }
+      return undefined;
+    }
+    case "clear_console": {
+      if (args.target !== undefined && !["console", "network", "all"].includes(String(args.target))) {
+        return "clear_console 的 target 仅支持 console/network/all";
       }
       return undefined;
     }
@@ -829,7 +1343,10 @@ export function validateArgs(
       const hasUid = typeof args.uid === "number";
       const hasSelector =
         typeof args.selector === "string" && args.selector.length > 0;
-      const hasCoord = typeof args.x === "number" && typeof args.y === "number";
+      const hasCoord = typeof args.x === "number" && Number.isFinite(args.x) && typeof args.y === "number" && Number.isFinite(args.y);
+      if ((args.offsetX !== undefined || args.offsetY !== undefined) && !hasSelector) {
+        return "hover 的 offsetX/offsetY 需要配合 selector 使用";
+      }
       if (!hasUid && !hasSelector && !hasCoord)
         return "hover 需要 uid、selector 或 x/y 之一";
       return undefined;
@@ -845,11 +1362,53 @@ export function validateArgs(
         return def.name + " 的 limit 需要正整数";
       }
       if (
+        def.name === "get_console" &&
+        args.resolveSourceMaps !== undefined &&
+        typeof args.resolveSourceMaps !== "boolean"
+      ) {
+        return "get_console 的 resolveSourceMaps 需要布尔值";
+      }
+      if (
         def.name === "get_network" &&
         args.includeBody !== undefined &&
         typeof args.includeBody !== "boolean"
       ) {
         return "get_network 的 includeBody 需要布尔值";
+      }
+      if (def.name === "get_network" && args.resourceTypes !== undefined) {
+        if (
+          !Array.isArray(args.resourceTypes) ||
+          args.resourceTypes.length === 0 ||
+          args.resourceTypes.some((t) => typeof t !== "string" || !t.trim())
+        ) {
+          return "get_network 的 resourceTypes 需要非空字符串数组";
+        }
+      }
+      return undefined;
+    }
+    case "evaluate_script": {
+      if (args.args !== undefined) {
+        if (!Array.isArray(args.args)) {
+          return "evaluate_script 的 args 需要数组";
+        }
+        for (const item of args.args) {
+          const validPrimitive =
+            item === null ||
+            typeof item === "string" ||
+            typeof item === "boolean" ||
+            (typeof item === "number" && Number.isFinite(item));
+          const validUidObj =
+            typeof item === "object" &&
+            item !== null &&
+            !Array.isArray(item) &&
+            Object.keys(item).length === 1 &&
+            typeof (item as { uid?: unknown }).uid === "number" &&
+            Number.isInteger((item as { uid: number }).uid) &&
+            (item as { uid: number }).uid >= 1;
+          if (!validPrimitive && !validUidObj) {
+            return "evaluate_script 的 args 元素仅允许原始值（string/number/boolean/null）或 { uid: 正整数 }";
+          }
+        }
       }
       return undefined;
     }
@@ -861,36 +1420,8 @@ export function validateArgs(
       return validateMockEnabledArgs(args);
     case "clear_mocks":
       return validateMockClearArgs(args);
-    case "get_storage": {
-      if (args.values !== undefined && typeof args.values !== "boolean")
-        return "get_storage 的 values 需要布尔值";
-      if (args.keys !== undefined) {
-        if (
-          !Array.isArray(args.keys) ||
-          args.keys.length === 0 ||
-          args.keys.some((k) => typeof k !== "string" || !k.trim())
-        ) {
-          return "get_storage 的 keys 需要非空字符串数组";
-        }
-      }
-      if (
-        args.values === true &&
-        !(Array.isArray(args.keys) && args.keys.length > 0)
-      ) {
-        return "get_storage values=true 必须显式提供非空 keys（禁止无 keys 的全量 values 读取）";
-      }
-      return undefined;
-    }
     case "press_key":
-    case "scroll_to_text":
-    case "upload_file": {
-      if (def.name === "upload_file") {
-        if (typeof args.selector !== "string" || !args.selector)
-          return "upload_file 需要 selector 参数";
-        if (typeof args.path !== "string" || !args.path)
-          return "upload_file 需要 path 参数";
-        return undefined;
-      }
+    case "scroll_to_text": {
       const key = def.name === "press_key" ? "keys" : "text";
       if (typeof args[key] !== "string" || !String(args[key]).length)
         return def.name + " 需要 " + key + " 参数";
@@ -958,6 +1489,7 @@ export function requiresPerCallApproval(
   planMode?: boolean,
 ): boolean {
   if (def.name === "get_storage" && args.values === true) return true;
+  if (def.name === "memory_snapshot" && args.mode === "heap") return true;
   if (def.name === "mock_route") {
     return !isAutoApproveMode(mode, planMode) || mockRouteRequiresApprovalAnyTier(args);
   }
@@ -997,12 +1529,14 @@ export function decideGate(
   mode?: PermissionMode,
   planMode?: boolean,
 ): GateDecision {
-  if (def.tier === "read") return { decision: "allow" };
+  if (def.tier === "read" && !(def.name === "take_screenshot" && typeof args.filePath === "string")) {
+    return { decision: "allow" };
+  }
   const autoMode = isAutoApproveMode(mode, planMode);
 
   if (def.tier === "inspect") {
-    // localStorage values 逐次审批；network includeBody 恒审批不吃直通档，
-    // 但可经「本会话允许」记忆放行（用户主动授权的会话级许可）。
+    // values=true / heap / includeBody 恒不吃 auto/yolo 直通；
+    // get_storage(values=true) 与 memory_snapshot(mode=heap) 恒逐次审批，不写入会话记忆。
     if (
       requiresPerCallApproval(def, args) ||
       (def.name === "get_network" && args.includeBody === true)
@@ -1011,15 +1545,23 @@ export function decideGate(
         decision: "approve",
         reason:
           def.name === "get_storage"
-            ? "localStorage 值读取必须经用户逐次审批"
-            : "network 响应正文读取必须经用户逐次审批",
+            ? `${storageLabel(parseStorageType(args.storageType))} 值读取必须经用户逐次审批`
+            : def.name === "memory_snapshot"
+              ? "完整 V8 堆快照导出（.heapsnapshot，含页面内存全部对象）必须经用户逐次审批"
+              : "network 响应正文读取必须经用户逐次审批",
       };
     }
     if (autoMode) return { decision: "allow" };
     return {
       decision: "approve",
       reason:
-        "数据读取（console/network 摘要或 localStorage 键清单）需要用户审批",
+        def.name === "code_coverage"
+          ? `页面 JS/CSS 代码覆盖率采集${args.reload === true ? "（含 reload 页面）" : ""}需要用户审批`
+          : def.name === "memory_snapshot"
+            ? "页面内存指标/采样采集需要用户审批"
+            : def.name === "get_storage"
+              ? `读取 ${storageLabel(parseStorageType(args.storageType))} 键清单需要用户审批`
+              : "数据读取（console/network 摘要）需要用户审批",
     };
   }
 
@@ -1088,6 +1630,9 @@ export function grantKey(
     // 同 host 单独归键 —— 「本会话允许响应正文」只放行同域 network 正文读取，
     // 不连带摘要档与其他数据类别。
     if (def.name === "get_storage" && args.values === true) {
+      return undefined;
+    }
+    if (def.name === "memory_snapshot" && args.mode === "heap") {
       return undefined;
     }
     if (def.name === "get_network" && args.includeBody === true) {
@@ -1256,14 +1801,15 @@ function redactStructuredPostData(text: string): string | undefined {
   } catch {
     /* 非 JSON 走 urlencoded */
   }
-  // urlencoded 体里不可能出现**裸空白**（空格会被编码成 `+` / `%20`）：带空白的自由文本
-  // 若也丢进 URLSearchParams，会把 `Bearer abc` 这类行内凭据编码成 `Bearer+abc`
-  // （后续行内掩码的 `\s+` 规则再也匹配不到），属于「脱敏把凭据弄成难辨但可还原」的坑。
-  if (/\s/.test(text)) return undefined;
+  // urlencoded 体里不可能出现**裸空白**（空格会被编码成 `+` / `%20`），且不以 JSON 的 `{`/`[` 开头、
+  // 至少包含 `=`；否则把截断的 JSON（如 `{"token":"SECRET...`）丢进 URLSearchParams 会被当成
+  // 单个键名整段百分号编码（`%7B%22token%22...`），让后续行内掩码正则全部失效。
+  if (/\s/.test(text) || /^\s*[\[{]/.test(text) || !text.includes("=")) return undefined;
   try {
     const params = new URLSearchParams(text);
     let changed = false;
     for (const key of [...params.keys()]) {
+      if (/["'{}:]/.test(key)) return undefined;
       const v = params.get(key) ?? "";
       if (isSensitiveStorageKey(key)) {
         params.set(key, mask(key, v));
@@ -1286,6 +1832,8 @@ export function summarizeArgs(
   tool: string,
   args: Record<string, unknown>,
 ): string {
+  const delegated = DELEGATED_SUMMARIZERS[tool];
+  if (delegated) return delegated(args);
   const target = formatTarget(args);
   switch (tool) {
     case "navigate_page":
@@ -1331,8 +1879,12 @@ export function summarizeArgs(
       return "刷新页面";
     case "new_page":
       return typeof args.url === "string" && args.url
-        ? `新建标签页并导航 ${args.url}`
-        : "新建标签页";
+        ? `新建${args.foreground === true ? "前台" : ""}标签页并导航 ${args.url}`
+        : `新建${args.foreground === true ? "前台" : ""}标签页`;
+    case "show_page":
+      return `置前台标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
+    case "set_viewport":
+      return `设置视口 ${typeof args.width === "number" ? args.width : "?"}x${typeof args.height === "number" ? args.height : "?"}${args.mobile === true ? " (mobile)" : ""}`;
     case "close_page":
       return `关闭标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
     case "wait_for": {
@@ -1342,10 +1894,13 @@ export function summarizeArgs(
           : typeof args.text === "string"
             ? `文本（${args.text.length} 字符）`
             : "(无目标)";
-      return `等待 ${target} 可见`;
+      const st = typeof args.state === "string" ? args.state : "visible";
+      return `等待 ${target} (${st})`;
     }
     case "click_at":
-      return `坐标点击 (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`;
+      return typeof args.selector === "string" && args.selector
+        ? `元素坐标点击 ${args.selector}`
+        : `坐标点击 (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`;
     case "hover":
       return `悬停 ${target}`;
     case "press_key":
@@ -1359,8 +1914,6 @@ export function summarizeArgs(
       const len = typeof args.text === "string" ? args.text.length : 0;
       return `滚动到文本（${len} 字符）`;
     }
-    case "take_screenshot":
-      return "截图（jpeg 压缩）";
     case "evaluate_script": {
       const len = typeof args.script === "string" ? args.script.length : 0;
       return `执行脚本（${len} 字符）`;
@@ -1369,6 +1922,8 @@ export function summarizeArgs(
       return "读取 console 错误摘要";
     case "get_network_errors":
       return "读取网络错误摘要";
+    case "clear_console":
+      return `清空调试缓冲（${typeof args.target === "string" ? args.target : "all"}）`;
     case "get_console": {
       const limit =
         typeof args.limit === "number"
@@ -1382,12 +1937,6 @@ export function summarizeArgs(
           ? args.limit
           : BUDGET.devtoolsDefaultLimit;
       return `读取 network 缓冲（最近 ${limit} 条${args.includeBody === true ? "，含 body" : ""}）`;
-    }
-    case "get_storage": {
-      const n = Array.isArray(args.keys) ? args.keys.length : 0;
-      return args.values === true
-        ? `读取 localStorage 指定 ${n} 个键值`
-        : "读取 localStorage 键清单";
     }
     case "mock_route": {
       const raw = typeof args.urlPattern === "string" ? args.urlPattern : "(无效规则)";

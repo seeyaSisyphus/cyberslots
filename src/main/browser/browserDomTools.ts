@@ -3,12 +3,13 @@
  * （snapshot、降级探针、AX 归并、uid/selector 点击与填值、截图像素坐标归一化）。
  */
 
-import type { CDPSession, Page } from "playwright-core";
+import type { CDPSession, Frame, Page } from "playwright-core";
 
+import { truncate } from "@shared/text";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
+import { BUDGET } from "./budget";
 import type { PageRef } from "./pageRef";
-import { BUDGET, truncate } from "./policy";
 import {
   ATTR_WHITELIST,
   isPasswordField,
@@ -45,6 +46,12 @@ interface FillDomElement {
   checked?: boolean;
   isContentEditable?: boolean;
   textContent: string | null;
+  options?: ArrayLike<{
+    value: string;
+    label?: string;
+    textContent: string | null;
+    disabled?: boolean;
+  }>;
   dispatchEvent: (event: Event) => boolean;
 }
 
@@ -275,7 +282,84 @@ export function pointerCoordsImpl(
   return { x: (x * sc.cssW) / sc.shotW, y: (y * sc.cssH) / sc.shotH };
 }
 
-/** 通过 uid 获取元素视口中心矩形（hover 用）。 */
+/** 通过 selector 滚动到视口并计算点击/悬停坐标（拒收 display:none / 0×0 / 越界偏移）。 */
+export async function resolveSelectorPoint(
+  page: Page,
+  selector: string,
+  offsetX?: number,
+  offsetY?: number,
+): Promise<{ x: number; y: number; width: number; height: number } | { error: string } | undefined> {
+  const res = (await page.evaluate(
+    `(([sel, ox, oy]) => {
+      const el = document.querySelector(sel);
+      if (!el) return { error: '未找到选择器元素' };
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') {
+        return { error: '目标元素不可见（display:none / visibility:hidden）' };
+      }
+      try {
+        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      } catch {
+        el.scrollIntoView(false);
+      }
+      const r = el.getBoundingClientRect();
+      if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+        return { error: '目标元素几何尺寸为 0（未渲染或已被折叠）' };
+      }
+      if (typeof ox === 'number' && (!Number.isFinite(ox) || ox < 0 || ox > r.width)) {
+        return { error: 'offsetX 超出元素宽度范围' };
+      }
+      if (typeof oy === 'number' && (!Number.isFinite(oy) || oy < 0 || oy > r.height)) {
+        return { error: 'offsetY 超出元素高度范围' };
+      }
+      const x = typeof ox === 'number' ? r.left + ox : r.left + r.width / 2;
+      const y = typeof oy === 'number' ? r.top + oy : r.top + r.height / 2;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { error: '目标坐标非有限数值' };
+      }
+      if (window.innerWidth > 0 && window.innerHeight > 0 && (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight)) {
+        return { error: '目标点击坐标超出当前视口边界' };
+      }
+      return { x, y, width: r.width, height: r.height };
+    })`,
+    [selector, offsetX ?? null, offsetY ?? null],
+  )) as { x?: number; y?: number; width?: number; height?: number; error?: string } | null;
+  if (!res) return undefined;
+  if (typeof res.error === "string") return { error: res.error };
+  if (typeof res.x !== "number" || typeof res.y !== "number") return undefined;
+  return { x: res.x, y: res.y, width: res.width ?? 0, height: res.height ?? 0 };
+}
+
+/** 同源 iframe 祖先视口累加：先把各层 frameElement 滚入视口再求和 border+padding+rect 偏移。 */
+const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
+  let ox = 0, oy = 0;
+  try {
+    const ancestors = [];
+    let win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    while (win && win !== win.parent) {
+      const fe = win.frameElement;
+      if (!fe) break;
+      ancestors.push({ fe, pwin: win.parent });
+      win = win.parent;
+    }
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      try { ancestors[i].fe.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch {}
+    }
+    try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch {
+      if (typeof el.scrollIntoView === 'function') el.scrollIntoView();
+    }
+    for (let i = 0; i < ancestors.length; i++) {
+      const { fe, pwin } = ancestors[i];
+      const fr = fe.getBoundingClientRect();
+      const fs = pwin.getComputedStyle ? pwin.getComputedStyle(fe) : null;
+      ox += fr.left + (fs ? (parseFloat(fs.borderLeftWidth) || 0) + (parseFloat(fs.paddingLeft) || 0) : 0);
+      oy += fr.top + (fs ? (parseFloat(fs.borderTopWidth) || 0) + (parseFloat(fs.paddingTop) || 0) : 0);
+    }
+  } catch {}
+  return { ox, oy };
+}`;
+
+/** 通过 uid 获取元素视口中心矩形（hover 用；支持同源 iframe 视口偏移累加）。 */
 export async function rectBrowserByUid(
   host: Pick<BrowserDomHost, "getPageCdp">,
   ref: PageRef,
@@ -290,9 +374,10 @@ export async function rectBrowserByUid(
       objectId,
       returnByValue: true,
       functionDeclaration: `function(){
-          this.scrollIntoView({block:'center',inline:'center'});
+          ${SAME_ORIGIN_FRAME_OFFSET_FN}
+          const { ox, oy } = scrollAndFrameOffset(this);
           const r = this.getBoundingClientRect();
-          return { x: r.x, y: r.y, width: r.width, height: r.height };
+          return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height };
         }`,
     })) as {
       result?: {
@@ -314,23 +399,112 @@ export async function rectBrowserByUid(
   }
 }
 
-/** 通过 uid 点击元素（scrollIntoView + click）；失效时返回引导文案。 */
+export interface ClickUidOptions {
+  dblClick?: boolean;
+  force?: boolean;
+}
+
+/** 通过 uid 点击元素（命中测试 + 真实鼠标事件 / force 回退 / <option> 选中）；失效或被遮挡时返回引导文案。 */
 export async function clickBrowserUid(
   host: Pick<BrowserDomHost, "getPageCdp">,
   ref: PageRef,
   page: Page,
   uid: number,
+  opts?: ClickUidOptions,
 ): Promise<string | undefined> {
+  const force = opts?.force === true;
+  const dblClick = opts?.dblClick === true;
   const cdp = await host.getPageCdp(ref, page);
   let objectId: string | undefined;
+  let probe:
+    | {
+        ok?: boolean;
+        reason?: string;
+        blocker?: string;
+        mode?: "mouse" | "option" | "dom-click";
+        x?: number;
+        y?: number;
+      }
+    | undefined;
   try {
     objectId = await resolveUidObjectId(ref, cdp, uid);
-    await cdp.send("Runtime.callFunctionOn", {
+    const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
-      functionDeclaration:
-        'function(){this.scrollIntoView({block:"center",inline:"center"});this.click();}',
-    });
-    return undefined;
+      arguments: [{ value: force }],
+      functionDeclaration: `function(forceClick){
+        const el = this;
+        if (!el || !el.isConnected) return { ok: false, reason: 'detached' };
+        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+        if (tag === 'option') {
+          const sel = el.closest ? el.closest('select') : null;
+          el.selected = true;
+          if (sel) {
+            sel.dispatchEvent(new Event('input', { bubbles: true }));
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return { ok: true, mode: 'option' };
+        }
+        ${SAME_ORIGIN_FRAME_OFFSET_FN}
+        const { ox, oy } = scrollAndFrameOffset(el);
+        const doc = el.ownerDocument || document;
+        const win = doc.defaultView || window;
+        const st = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
+        if (!forceClick && st && (st.display === 'none' || st.visibility === 'hidden')) {
+          return { ok: false, reason: 'hidden' };
+        }
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+          if (forceClick && typeof el.click === 'function') {
+            el.click();
+            return { ok: true, mode: 'dom-click' };
+          }
+          return { ok: false, reason: 'zero-size' };
+        }
+        const vw = win.innerWidth || 0;
+        const vh = win.innerHeight || 0;
+        if (!forceClick && (vw <= 0 || vh <= 0)) {
+          return { ok: false, reason: 'zero-viewport' };
+        }
+        const hitAt = (px, py) => {
+          let hit = doc.elementFromPoint(px, py);
+          while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+            const inner = hit.shadowRoot.elementFromPoint(px, py);
+            if (!inner || inner === hit) break;
+            hit = inner;
+          }
+          if (!hit) return { ok: false, hit: null };
+          const root = el.getRootNode ? el.getRootNode() : doc;
+          const ok = hit === el || (typeof el.contains === 'function' && el.contains(hit))
+            || (root && typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && root.host && (root.host === hit || (typeof hit.contains === 'function' && hit.contains(root.host))));
+          return { ok, hit };
+        };
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        if (forceClick) {
+          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy };
+        }
+        const primary = hitAt(cx, cy);
+        if (primary.ok) {
+          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy };
+        }
+        const rects = typeof el.getClientRects === 'function' ? el.getClientRects() : [];
+        for (let i = 0; i < rects.length; i++) {
+          const cr = rects[i];
+          if (cr && cr.width > 0 && cr.height > 0) {
+            const rx = cr.left + cr.width / 2;
+            const ry = cr.top + cr.height / 2;
+            if (hitAt(rx, ry).ok) {
+              return { ok: true, mode: 'mouse', x: rx + ox, y: ry + oy };
+            }
+          }
+        }
+        const b = primary.hit;
+        const blocker = b && b.tagName ? b.tagName.toLowerCase() + (b.id ? '#' + b.id : '') : 'unknown';
+        return { ok: false, reason: primary.hit ? 'occluded' : 'outside-viewport', blocker };
+      }`,
+      returnByValue: true,
+    })) as { result?: { value?: typeof probe } };
+    probe = res?.result?.value;
   } catch {
     return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
   } finally {
@@ -339,6 +513,28 @@ export async function clickBrowserUid(
         .send("Runtime.releaseObject", { objectId })
         .catch(() => undefined);
   }
+
+  if (!probe) return undefined;
+  if (probe.ok === false) {
+    if (probe.reason === "occluded") {
+      return `uid=${uid} 被其他元素遮挡（命中 <${probe.blocker ?? "unknown"}>），无法直接点击；如确认需强行点击可传 force: true`;
+    }
+    if (probe.reason === "hidden" || probe.reason === "zero-size") {
+      return `uid=${uid} 当前不可见或尺寸为 0（${probe.reason}），无法点击；如确认需强制触发可传 force: true`;
+    }
+    if (probe.reason === "zero-viewport") {
+      return `uid=${uid} 所在页面视口宽高为 0，无法执行命中点击；请先 show_page / set_viewport，或传 force: true`;
+    }
+    if (probe.reason === "outside-viewport") {
+      return `uid=${uid} 滚动后仍未落入可点击视口区域（${probe.reason}），无法点击；如确认需强制点击可传 force: true`;
+    }
+    return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
+  }
+  if (probe.mode === "mouse" && typeof probe.x === "number" && typeof probe.y === "number") {
+    if (dblClick) await page.mouse.dblclick(probe.x, probe.y);
+    else await page.mouse.click(probe.x, probe.y);
+  }
+  return undefined;
 }
 
 /** 通过 uid 向控件填值（原生 setter + input/change 事件）；失效或控件不支持时返回引导文案。 */
@@ -377,10 +573,21 @@ export async function fillBrowserUid(
             el.dispatchEvent(new Event('change', {bubbles: true}));
           };
           if (tag === 'select') {
-            const before = el.value;
-            el.value = v;
+            const opts = Array.from(el.options || []);
+            if (opts.length > 0) {
+              const matched = opts.find((o) => !o.disabled && o.value === v)
+                || opts.find((o) => !o.disabled && ((o.label || o.textContent || '') === v || (o.label || o.textContent || '').trim() === v))
+                || opts.find((o) => !o.disabled && (o.label || o.textContent || '').trim() === String(v).trim());
+              if (!matched) {
+                return { ok: false, reason: 'no matching option value or text' };
+              }
+              el.value = matched.value;
+            } else {
+              el.value = v;
+            }
+            el.dispatchEvent(new Event('input', {bubbles: true}));
             el.dispatchEvent(new Event('change', {bubbles: true}));
-            return { ok: true, before, after: el.value };
+            return { ok: true, after: el.value };
           }
           if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
             const checked = v === true || v === 'true' || v === 'checked' || v === '1' || v === 1;
@@ -410,9 +617,9 @@ export async function fillBrowserUid(
   }
 }
 
-/** 通过 CSS selector 向表单控件填值/勾选/选择。 */
+/** 通过 CSS selector 向表单控件填值/勾选/选择（同时支持 Page 与 iframe Frame）。 */
 export async function fillBrowserSelector(
-  page: Page,
+  page: Page | Frame,
   selector: string,
   value: string,
 ): Promise<string | undefined> {
@@ -439,9 +646,31 @@ export async function fillBrowserSelector(
           el.dispatchEvent(new Event("change", { bubbles: true }));
         };
         if (tag === "select") {
-          el.value = v;
+          const opts = el.options ? Array.from(el.options) : [];
+          if (opts.length > 0) {
+            const matched =
+              opts.find((o) => !o.disabled && o.value === v) ??
+              opts.find(
+                (o) =>
+                  !o.disabled &&
+                  ((o.label || o.textContent || "") === v ||
+                    (o.label || o.textContent || "").trim() === v),
+              ) ??
+              opts.find(
+                (o) =>
+                  !o.disabled &&
+                  (o.label || o.textContent || "").trim() === v.trim(),
+              );
+            if (!matched) {
+              return { ok: false, reason: "no matching option value or text" };
+            }
+            el.value = matched.value;
+          } else {
+            el.value = v;
+          }
+          el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
-          return { ok: true, applied: el.value === v };
+          return { ok: true, after: el.value };
         }
         if (tag === "input" && (type === "checkbox" || type === "radio")) {
           const checked = v === "true" || v === "checked" || v === "1";
@@ -478,6 +707,9 @@ export async function maybeAppendBrowserSnapshot(
   args: Record<string, unknown>,
 ): Promise<string> {
   if (args.includeSnapshot !== true) return base;
+  if (ref.pendingDialog?.page === page) {
+    return `${base}\n\n（页面正等待对话框处理，跳过快照）`;
+  }
   try {
     return `${base}\n\n${await buildSnap(ref, page, {})}`;
   } catch {

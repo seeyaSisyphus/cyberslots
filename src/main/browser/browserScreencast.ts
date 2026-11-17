@@ -17,7 +17,7 @@ import type { CDPSession, Page } from "playwright-core";
 
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
-import { stripUrlSensitive } from "./policy";
+import { stripUrlSensitive } from "../util/urlRedact";
 import {
   ActionOverlay,
   type ActionOverlayDeps,

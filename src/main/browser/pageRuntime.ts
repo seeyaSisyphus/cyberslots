@@ -50,15 +50,59 @@ function staleError(): Error {
   return new Error("页面已切换、关闭或会话已回收，CDP 结果已丢弃");
 }
 
-/** detach 并失效缓存会话（幂等；detach 失败不阻断后续新建）。 */
-export async function dropPageCdp(ref: PageRef): Promise<void> {
-  const cdp = ref.cdp;
+/** 清理页面级快照 / UID / DOM / 截图缓存（主文档导航、reload 或换页时共用）。 */
+export function invalidatePageCaches(ref: PageRef): void {
+  ref.screenshot = undefined;
+  ref.screenshotUrl = undefined;
+  ref.screenshotAt = 0;
+  ref.shotScale = undefined;
+  ref.uidRegistry.clear();
+  ref.snapPage = undefined;
+  ref.lastSnapshotText = undefined;
+  ref.domInfo = undefined;
+  ref.domInfoLoaders = undefined;
+  ref.sensitiveUids.clear();
+}
+
+/** 页面级 CDP 清理串行登记（按桶隔离，记捕获的旧页以防跨页清理误伤新页 CDP 或阻断新页建连）。 */
+const cdpDropping = new WeakMap<
+  PageRef,
+  { page: Page | undefined; promise: Promise<void> }
+>();
+
+/** detach 并失效缓存会话（幂等；捕获同步时刻旧 CDP 引用，确保跨 await 后绝不误 detach 新页 CDP）。 */
+export function dropPageCdp(
+  ref: PageRef,
+  startDispose?: () => Array<Promise<unknown>>,
+): Promise<void> {
+  const oldCdp = ref.cdp;
+  const oldPage = ref.cdpForPage;
   ref.cdp = undefined;
   ref.cdpForPage = undefined;
-  if (cdp)
-    await withTimeout(cdp.detach(), 3_000, "CDP detach timed out").catch(
-      () => undefined,
-    );
+  const disposePromises = startDispose ? startDispose() : [];
+  const prevEntry = cdpDropping.get(ref);
+  const next =
+    !prevEntry && disposePromises.length === 0
+      ? oldCdp
+        ? withTimeout(oldCdp.detach(), 3_000, "CDP detach timed out").catch(
+            () => undefined,
+          )
+        : Promise.resolve()
+      : (prevEntry?.promise ?? Promise.resolve())
+          .catch(() => undefined)
+          .then(async () => {
+            if (disposePromises.length > 0) await Promise.all(disposePromises);
+            if (oldCdp) {
+              await withTimeout(oldCdp.detach(), 3_000, "CDP detach timed out").catch(
+                () => undefined,
+              );
+            }
+          });
+  const tracked = next.finally(() => {
+    if (cdpDropping.get(ref)?.promise === tracked) cdpDropping.delete(ref);
+  });
+  cdpDropping.set(ref, { page: oldPage, promise: tracked });
+  return tracked;
 }
 
 /** 同 Page 创建单飞：调用方可并发截图/快照，但只允许一个 newCDPSession 在途。 */
@@ -90,7 +134,15 @@ export async function getPageCdp(
     return shared;
   }
   const creating = (async (): Promise<CDPSession> => {
-    await dropPageCdp(ref);
+    const dropping = cdpDropping.get(ref);
+    if (dropping && (!dropping.page || dropping.page === page)) {
+      await dropping.promise;
+      if (!current(host, ref, page, session, expectedId)) throw staleError();
+    }
+    if (ref.cdp && ref.cdpForPage !== page) {
+      await dropPageCdp(ref);
+      if (!current(host, ref, page, session, expectedId)) throw staleError();
+    }
     const cdp = await page.context().newCDPSession(page);
     if (!current(host, ref, page, session, expectedId)) {
       await cdp.detach().catch(() => undefined);

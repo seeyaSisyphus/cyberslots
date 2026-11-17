@@ -14,6 +14,7 @@ import {
   type Browser,
   type BrowserContext,
   type CDPSession,
+  type Dialog,
   type Page,
 } from "playwright-core";
 import type { McpServerStdio } from "@agentclientprotocol/sdk";
@@ -53,12 +54,14 @@ import {
   rectBrowserByUid,
   snapshotResilientImpl,
   type BrowserDomHost,
+  type ClickUidOptions,
 } from "./browserDomTools";
 import { executeBrowserToolImpl, type BrowserExecuteHost, type SessionInfoResolver } from "./browserExecuteGate";
 import {
   TOOL_TIMEOUT_MS,
   runBrowserToolBody,
   type BrowserToolRunHost,
+  type InlineDialogOptions,
 } from "./browserToolRunner";
 import {
   actionOutcomeSuffix,
@@ -80,7 +83,8 @@ import {
   type ActionPreviewHost,
 } from "./actionPreview";
 import { runRemoteInput, type RemoteInputHost } from "./remoteInput";
-import { BrowserScreenshot } from "./screenshot";
+import { BrowserScreenshot, type CapturedImageResult, type ScreenshotCaptureOptions } from "./screenshot";
+import { dismissPendingDialog } from "./inputTools";
 import { approvalDenial } from "./approvalText";
 import { createBrowserHost } from "./hostFactory";
 import { agentNewTabWithCleanup, isBuiltinHost, selectBuiltinActionTarget, type BrowserHostLike } from "./hostTypes";
@@ -101,9 +105,11 @@ import {
 import {
   probeActionSensitive,
   probeContextHost,
+  probeInspectContext,
   probeSensitiveSelector,
   resolveProbePage,
   type ActionSensitiveHost,
+  type InspectContextSnapshot,
   type ProbePageHost,
 } from "./probePage";
 import { UidRegistry } from "./snapshot";
@@ -113,15 +119,33 @@ import {
   runListPages,
   runNewPage,
   runSelectPage,
+  runShowPage,
   type PageExecutionGuard,
   type PageToolHost,
 } from "./pageTools";
 import { textResult, type PageToolResult } from "./toolResult";
-import { clearMockRoutes, resetMockState } from "./mockTools";
+import {
+  clearMockRoutes,
+  rebindMockStateOnPageChange,
+  resetMockState,
+  syncSessionMockRoutesToPage,
+} from "./mockTools";
 import { runNetworkErrorsTool, runNetworkTool, type NetworkToolHost } from "./networkTool";
-import { runConsoleErrorsTool, runConsoleTool, type ConsoleToolHost } from "./consoleTool";
+import { PwDebugCollector } from "./pwDebugCollector";
+import {
+  runClearConsoleTool,
+  runConsoleErrorsTool,
+  runConsoleTool,
+  type ConsoleToolHost,
+} from "./consoleTool";
 import { runStorageTool, type StorageToolHost } from "./storageTool";
-import { createPayloadSpiller, writePayloadFile } from "./payloadSpill";
+import { runAuditPageTool, type AuditToolHost } from "./auditTool";
+import { disposeIssuesCollector } from "./diagnosticsTool";
+import { disposeCodeCoverage } from "./coverageTool";
+import { disposePerfTrace } from "./performanceTool";
+import { disposeAgentRecording } from "./screencastTool";
+import { admitSavePath } from "./screenshotTool";
+import { createPayloadSpiller, payloadDirOf, writePayloadFile } from "./payloadSpill";
 import {
   BUDGET,
   BROWSER_TOOLS,
@@ -154,6 +178,7 @@ const ACT_DIALOG_CAP_MS = 2_000;
 const ACT_GRACE_KINDS: ReadonlySet<ActionKind> = new Set<ActionKind>([
   "click",
   "clickAt",
+  "drag",
   "fill",
   "fillForm",
   "pressKey",
@@ -199,6 +224,8 @@ export class BrowserService {
   /** 上传执行段（setInputFiles）抛出的错误：只有这些错误走路径无关脱敏文案，
    *  ensure/审批/snapshot 等前置失败不得被误报成「文件不可读」。 */
   private readonly uploadExecErrors = new WeakSet<object>();
+  /** 已被当前 ActionScope 接收处理的 Dialog 实例（防持久监听与作用域双收）。 */
+  private readonly handledDialogs = new WeakSet<Dialog>();
   /** sessionId → 标签页桶（页面/uid/快照全按会话隔离）。 */
   private readonly pages = new Map<string, PageRef>();
   /** 页面身份账本（P0-2）：pageId/owner/builtin 键唯一真源；PageRef 不新增身份字段。 */
@@ -235,6 +262,8 @@ export class BrowserService {
     // browser 工具参数远小于 64KB：沿用 64KB 的 /call 上限。
     maxBodyBytes: MCP_CALL_BODY_MAX,
   });
+  /** 后台（managed / everyday / app）模式 Playwright 调试事件采集器。 */
+  private readonly pwDebug = new PwDebugCollector();
   /** 「本会话允许」授权记忆（内存态，stop 清空；键见 policy.grantKey）。 */
   private readonly grants = new GrantMemory();
   /** 审批挂起通道（发送/挂起/超时/应答/回收收尾的唯一持有者）。 */
@@ -353,6 +382,8 @@ export class BrowserService {
     source: ActionAbortSource = "turnEnded",
   ): void {
     if (!sessionId) return;
+    const ref = this.pages.get(sessionId);
+    if (ref) void dismissPendingDialog(ref);
     this.sessionGate.abort(sessionId); // 代次 +1 + 中止全部在途 execute（含锁等待者）
     this.actionScopes.abort(sessionId, source); // 本会话在途动作立即收口（不等自身超时）
     this.acting.reset(sessionId);
@@ -610,7 +641,12 @@ export class BrowserService {
     const mockCleanup = Promise.all(
       [...this.pages.values()]
         .filter((ref) => ref.origin !== "app")
-        .map((ref) => clearMockRoutes(ref)),
+        .flatMap((ref) => [
+          clearMockRoutes(ref),
+          disposeAgentRecording(ref),
+          disposePerfTrace(ref),
+          disposeCodeCoverage(ref),
+        ]),
     );
     for (const [sid, ref] of [...this.pages]) {
       if (ref.origin === "app") continue;
@@ -646,8 +682,19 @@ export class BrowserService {
     const browser = this.pwBrowser;
     this.pwBrowser = undefined;
     this.connectedPort = 0;
-    await Promise.all([...this.pages.values()].map((ref) => clearMockRoutes(ref)))
-      .then(() => this.closeQuietly(browser, "stop"));
+    await Promise.all([
+      ...[...this.pages.values()].map((ref) => dismissPendingDialog(ref)),
+      ...[...this.pages.values()].map((ref) => clearMockRoutes(ref)),
+      ...[...this.pages.values()].map((ref) => disposeAgentRecording(ref)),
+      ...[...this.pages.values()].map((ref) => disposePerfTrace(ref)),
+      ...[...this.pages.values()].map((ref) => disposeCodeCoverage(ref)),
+      ...[...this.pages.values()].map((ref) => this.closeIsolatedContexts(ref)),
+    ]).then(() => this.closeQuietly(browser, "stop"));
+    for (const ref of this.pages.values()) {
+      disposeIssuesCollector(ref);
+      ref.lastPerfReport = undefined;
+    }
+    this.pwDebug.detachAll();
     // CDP 接管的 app 连接一并断开（connectOverCDP 的 close 只拆 WebSocket
     // 连接，不杀目标应用进程 —— 见 attachCdpApp 注释）；context 'page' 监听随摘。
     for (const [port, appRef] of this.cdpApps) {
@@ -699,7 +746,13 @@ export class BrowserService {
       // origin='browser'/ownsPage=true —— 在 await 前取值会把该页漏成无人认领页。
       const refOwns = ref.origin === "browser" && ref.ownsPage;
       ref.offPage?.();
+      await dismissPendingDialog(ref);
       await clearMockRoutes(ref);
+      await disposeAgentRecording(ref);
+      await disposePerfTrace(ref);
+      await disposeCodeCoverage(ref);
+      await this.dropPageCdp(ref);
+      await this.closeIsolatedContexts(ref);
       this.resetRef(ref);
       if (refOwns && page && !page.isClosed())
         await page.close().catch(() => undefined);
@@ -777,12 +830,48 @@ export class BrowserService {
     this.clearManagedBuckets("浏览器连接已换代"); // 旧标签页全灭，app 桶不受影响
   }
 
+  private closeIsolatedContexts(ref: PageRef): Promise<void> {
+    const ctxs = [...(ref.isolatedContexts?.values() ?? [])];
+    ref.isolatedContexts?.clear();
+    ref.isolatedContextOfPage?.clear();
+    if (!ctxs.length) return Promise.resolve();
+    return Promise.all(ctxs.map((c) => c.close().catch(() => undefined))).then(() => undefined);
+  }
+
+  private async createIsolatedContext(
+    sessionId: string,
+    ref: PageRef,
+    isolatedSpec: boolean | string,
+  ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean }> {
+    const browser = this.pwBrowser;
+    if (!browser || typeof browser.newContext !== "function") {
+      throw new Error("当前宿主不支持 isolatedContext（Browser.newContext 不可用）");
+    }
+    const ephemeral = isolatedSpec === true;
+    const key = ephemeral
+      ? `ephemeral:${(ref.isolatedSeq = (ref.isolatedSeq ?? 0) + 1)}`
+      : `name:${String(isolatedSpec)}`;
+    if (!ephemeral) {
+      const existing = ref.isolatedContexts?.get(key);
+      if (existing) return { context: existing, key, ephemeral };
+    }
+    const ctx = await browser.newContext();
+    if (this.pages.get(sessionId) !== ref) {
+      await ctx.close().catch(() => undefined);
+      throw this.staleSessionError();
+    }
+    (ref.isolatedContexts ??= new Map()).set(key, ctx);
+    return { context: ctx, key, ephemeral };
+  }
+
   /** 摘账本活记录：ref 当前持有的页（活动页 + app/builtin 多页）全部标 stale。 */
   private releaseRefPages(ref: PageRef, reason: string): void {
     const pages = new Set<Page>();
     if (ref.page) pages.add(ref.page);
     for (const p of ref.appPages) pages.add(p);
+    for (const p of ref.isolatedContextOfPage?.keys() ?? []) pages.add(p);
     for (const p of pages) {
+      this.pwDebug.detach(p);
       const rec = this.ledger.recordOf(p);
       if (!rec) continue;
       this.ledger.markStale(rec.id, reason);
@@ -797,7 +886,10 @@ export class BrowserService {
     reason = "页面已关闭或连接已换代",
   ): void {
     resetMockState(ref);
+    void dismissPendingDialog(ref);
+    ref.emulation = undefined;
     this.releaseRefPages(ref, reason);
+    void this.closeIsolatedContexts(ref);
     ref.offPage?.();
     void this.dropPageCdp(ref);
     ref.page = undefined;
@@ -805,6 +897,7 @@ export class BrowserService {
     ref.pageUrl = undefined;
     ref.pageTitle = undefined;
     ref.screenshot = undefined;
+    ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
     ref.origin = undefined;
@@ -828,8 +921,14 @@ export class BrowserService {
     return getRuntimePageCdp(this as unknown as PageRuntimeHost, ref, page);
   }
 
-  private async dropPageCdp(ref: PageRef): Promise<void> {
-    return dropRuntimePageCdp(ref);
+  private dropPageCdp(ref: PageRef): Promise<void> {
+    disposeIssuesCollector(ref);
+    ref.lastPerfReport = undefined;
+    return dropRuntimePageCdp(ref, () => [
+      ...(ref.recording ? [disposeAgentRecording(ref)] : []),
+      ...(ref.perfTrace ? [disposePerfTrace(ref)] : []),
+      ...(ref.coverage ? [disposeCodeCoverage(ref)] : []),
+    ]);
   }
 
   /** 取/建会话桶（只建数据结构不开页；page 由 sessionPage 惰性创建）。 */
@@ -862,12 +961,19 @@ export class BrowserService {
   /** 挂当前活动页 close/crash 监听（替换旧监听；app/builtin 多页各自挂）。 */
   private watchPage(sessionId: string, ref: PageRef, page: Page): void {
     ref.offPage?.();
+    this.pwDebug.ensureAttached(page);
     const onGone = () => this.onPageGone(sessionId, ref, page);
+    const onDialog = (dialog: Dialog) => {
+      if (this.handledDialogs.has(dialog)) return;
+      this.capturePendingDialog(ref, page, dialog);
+    };
     page.on("close", onGone);
     page.on("crash", onGone);
+    page.on("dialog", onDialog);
     ref.offPage = () => {
       page.off?.("close", onGone);
       page.off?.("crash", onGone);
+      page.off?.("dialog", onDialog);
     };
   }
 
@@ -1149,17 +1255,87 @@ export class BrowserService {
     sessionId: string,
     ref: PageRef,
     page: Page,
+    opts?: {
+      width?: number;
+      height?: number;
+      deviceScaleFactor?: number;
+      mobile?: boolean;
+      pinned?: boolean;
+    },
   ): void {
     const host = this.host;
     if (!isBuiltinHost(host)) return;
     const meta = ref.builtinPageMeta.get(page);
     if (!meta) return;
-    host.agentSetBackgroundViewport(
-      sessionId,
-      meta.tabId,
-      BUDGET.viewport.width,
-      BUDGET.viewport.height,
-    );
+    const width = opts?.width ?? BUDGET.viewport.width;
+    const height = opts?.height ?? BUDGET.viewport.height;
+    const hasExtra =
+      opts?.deviceScaleFactor !== undefined ||
+      opts?.mobile !== undefined ||
+      opts?.pinned !== undefined;
+    if (hasExtra) {
+      host.agentSetBackgroundViewport(sessionId, meta.tabId, width, height, {
+        ...(opts?.deviceScaleFactor !== undefined ? { deviceScaleFactor: opts.deviceScaleFactor } : {}),
+        ...(opts?.mobile !== undefined ? { mobile: opts.mobile } : {}),
+        ...(opts?.pinned !== undefined ? { pinned: opts.pinned } : {}),
+      });
+    } else {
+      host.agentSetBackgroundViewport(sessionId, meta.tabId, width, height);
+    }
+  }
+
+  /** 显式设置当前页逻辑视口（builtin 走 enableDeviceEmulation + CDP；browser 走 setViewportSize + CDP）。 */
+  private async setPageViewport(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
+  ): Promise<void> {
+    const width = Math.max(1, Math.min(4096, Math.round(opts.width)));
+    const height = Math.max(1, Math.min(4096, Math.round(opts.height)));
+    const dsf = opts.deviceScaleFactor ?? 1;
+    const mobile = opts.mobile ?? false;
+    // 视口/DPR 改变使既有截图像素→CSS 缩放基准失效；清空以防后续 space:"shot" 错算。
+    ref.shotScale = undefined;
+    ref.screenshot = undefined;
+    ref.screenshotUrl = undefined;
+    ref.screenshotAt = 0;
+    let applied = false;
+    if (isBuiltinHost(this.host) && ref.builtinPageMeta.get(page)) {
+      this.applyBuiltinBackgroundViewport(sessionId, ref, page, {
+        width,
+        height,
+        deviceScaleFactor: dsf,
+        mobile,
+        pinned: true,
+      });
+      applied = true;
+    } else {
+      try {
+        await page.setViewportSize({ width, height });
+        applied = true;
+      } catch {
+        /* 继续尝试 CDP 覆盖 */
+      }
+    }
+    const cdp = await this.getPageCdp(ref, page).catch(() => undefined);
+    if (cdp) {
+      const cdpOk = await cdp
+        .send("Emulation.setDeviceMetricsOverride", {
+          width,
+          height,
+          deviceScaleFactor: dsf,
+          mobile,
+          screenWidth: width,
+          screenHeight: height,
+        })
+        .then(() => true)
+        .catch(() => false);
+      if (cdpOk) applied = true;
+    }
+    if (!applied) {
+      throw new Error("设置视口失败（页面可能正处于导航或 CDP 未就绪）");
+    }
   }
 
   /** 面板中途收起的后台交接：仅当后台页仍是空白页时把原 URL 带过去续跑；
@@ -1274,11 +1450,13 @@ export class BrowserService {
     if (rec.owner === undefined) this.ledger.claim(rec.id, sessionId);
     if (ref.appPages.has(page)) {
       ref.builtinPageMeta.set(page, { ...meta });
+      void syncSessionMockRoutesToPage(ref, page);
       return;
     }
     ref.appPages.add(page);
     ref.builtinPageMeta.set(page, { ...meta });
     if (!ref.origin || ref.origin !== "builtin") ref.origin = "builtin";
+    void syncSessionMockRoutesToPage(ref, page);
     page.on("close", () => this.onPageGone(sessionId, ref, page));
     page.on("crash", () => this.onPageGone(sessionId, ref, page));
   }
@@ -1312,6 +1490,7 @@ export class BrowserService {
     ref.origin = "builtin";
     ref.ownsPage = false;
     ref.screenshot = undefined;
+    ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
     ref.uidRegistry.clear();
@@ -1331,7 +1510,7 @@ export class BrowserService {
     page: Page,
   ): void {
     if (ref.page !== page) {
-      resetMockState(ref);
+      void rebindMockStateOnPageChange(ref, page);
     }
     this.clearBuiltinActionBinding(ref);
     ref.page = page;
@@ -1408,6 +1587,15 @@ export class BrowserService {
    *  该页清出桶，活动页被关时落位剩余页，桶空才整桶重置（语义同单页：下次
    *  调用回落受管标签页）。焦点桶变动时推送面板。 */
   private onPageGone(sessionId: string, ref: PageRef, page: Page): void {
+    this.pwDebug.detach(page);
+    const isoMeta = ref.isolatedContextOfPage?.get(page);
+    if (isoMeta) {
+      ref.isolatedContextOfPage?.delete(page);
+      if (isoMeta.ephemeral && isoMeta.context.pages().filter((p) => !p.isClosed()).length === 0) {
+        ref.isolatedContexts?.delete(isoMeta.key);
+        void isoMeta.context.close().catch(() => undefined);
+      }
+    }
     const rec = this.ledger.recordOf(page);
     if (rec) {
       if (rec.origin === "builtin") {
@@ -1439,6 +1627,17 @@ export class BrowserService {
       // 桶空：落入下面整桶重置
     } else if (ref.page !== page) {
       return; // 桶已换页/已回收（releaseSession），旧事件不处理
+    }
+    if (ref.origin === "browser" && ref.isolatedContexts?.size) {
+      const nextRec = this.ledger
+        .liveRecords()
+        .find((r) => r.owner === sessionId && r.origin === "browser" && r.page !== page && !(r.page as Page).isClosed());
+      if (nextRec) {
+        this.bindRefPage(sessionId, ref, nextRec.page as Page, nextRec.ownsPage);
+        if (this.pages.get(sessionId) === ref && this.focusSessionId === sessionId)
+          this.pushState();
+        return;
+      }
     }
     this.resetRef(ref);
     log.info("browser", "session tab closed/crashed, bucket reset", {
@@ -1481,6 +1680,7 @@ export class BrowserService {
       refreshPageInfo: (ref, page) => this.refreshPageInfo(ref, page),
       pushState: () => this.pushState(),
       onPageGone: (sessionId, ref, page) => this.onPageGone(sessionId, ref, page),
+      onAdoptPage: (page) => this.pwDebug.ensureAttached(page),
       closeQuietly: (browser, what) => this.closeQuietly(browser, what),
     };
   }
@@ -1553,21 +1753,12 @@ export class BrowserService {
     );
   }
 
-  /** 数据采集工具只在 builtin 模式注册；off 时 inspect 档工具从 MCP manifest 消失。 */
+  /** 全宿主开放调试数据采集工具；devtoolsReadPolicy='off' 时仅隐藏 inspect 档与 clear_console。 */
   private visibleTools(): BrowserToolDef[] {
     const bu = this.settings.get().browserUse;
-    const dataTools = new Set([
-      "get_console_errors",
-      "get_network_errors",
-      "get_console",
-      "get_network",
-      "get_storage",
-    ]);
     let tools = BROWSER_TOOLS;
-    if (bu.mode !== "builtin")
-      tools = tools.filter((t) => !dataTools.has(t.name));
     if (bu.devtoolsReadPolicy === "off")
-      tools = tools.filter((t) => t.tier !== "inspect");
+      tools = tools.filter((t) => t.tier !== "inspect" && t.name !== "clear_console");
     return tools;
   }
 
@@ -1626,11 +1817,14 @@ export class BrowserService {
         this.focusSessionId = sessionId;
       },
       uploadRoots: (sessionId) => this.uploadRoots(sessionId),
+      payloadDir: (sessionId) => payloadDirOf(sessionId),
       onChromeGone: () => this.onChromeGone(),
       ensure: () => this.ensure(),
       beginActing: (sessionId) => this.beginActing(sessionId),
       endActing: (sessionId, generation) => this.endActing(sessionId, generation),
       inspectContextHost: (sessionId) => this.inspectContextHost(sessionId),
+      inspectContextSnapshot: (sessionId, toolName, args) =>
+        this.inspectContextSnapshot(sessionId, toolName, args),
       probeActionSensitive: (sessionId, def, args) =>
         this.probeActionSensitive(sessionId, def, args),
       resolveProbePage: (sessionId) => this.resolveProbePage(sessionId),
@@ -1698,6 +1892,8 @@ export class BrowserService {
       runListPages: (sessionId) => this.runListPages(sessionId),
       runSelectPage: (sessionId, args, guard) =>
         this.runSelectPage(sessionId, args, guard),
+      runShowPage: (sessionId, args, guard) =>
+        this.runShowPage(sessionId, args, guard),
       runClosePage: (sessionId, args, guard) =>
         this.runClosePage(sessionId, args, guard),
       runNewPageScoped: (sessionId, args, execution, guard) =>
@@ -1713,6 +1909,7 @@ export class BrowserService {
         includeSnapshot,
         allowPopups,
         pageLifecycle,
+        dialogOpts,
       ) =>
         this.beginActionScope(
           sessionId,
@@ -1722,48 +1919,85 @@ export class BrowserService {
           includeSnapshot,
           allowPopups,
           pageLifecycle,
+          dialogOpts,
         ),
       scoped: (sessionId, ref, scope, execution, action, opts) =>
         this.scoped(sessionId, ref, scope, execution, action, opts),
-      clickByUid: (ref, page, uid) => this.clickByUid(ref, page, uid),
+      clickByUid: (ref, page, uid, opts) => this.clickByUid(ref, page, uid, opts),
       fillByUid: (ref, page, uid, value) =>
         this.fillByUid(ref, page, uid, value),
       fillBySelector: (page, selector, value) =>
         this.fillBySelector(page, selector, value),
       isBackgroundAgentPage: (sessionId, ref, page) =>
         this.isBackgroundAgentPage(sessionId, ref, page),
+      applyBuiltinBackgroundViewport: (sessionId, ref, page) =>
+        this.applyBuiltinBackgroundViewport(sessionId, ref, page),
+      setPageViewport: (sessionId, ref, page, opts) =>
+        this.setPageViewport(sessionId, ref, page, opts),
       maybeAppendSnapshot: (ref, page, base, args) =>
         this.maybeAppendSnapshot(ref, page, base, args),
       refreshPageInfo: (ref, page) => this.refreshPageInfo(ref, page),
       pointerCoords: (ref, args) => this.pointerCoords(ref, args),
       rectByUid: (ref, page, uid) => this.rectByUid(ref, page, uid),
-      captureJpeg: (ref, page) => this.captureJpeg(ref, page),
-      runConsoleErrors: (sessionId, ref, page) =>
+      captureJpeg: (ref, page, opts) => this.captureJpeg(ref, page, opts),
+      captureImage: (ref, page, opts): Promise<CapturedImageResult> =>
+        this.screenshot.captureImage(ref, page, opts),
+      cdpSession: (ref, page) => this.getPageCdp(ref, page),
+      isCurrentPage: (ref, page) =>
+        [...this.pages.values()].includes(ref) && ref.page === page,
+      awaitDialogSettle: (sessionId) => this.sessionGate.awaitSessionSettled(sessionId),
+      runConsoleErrors: (sessionId, ref, page, args) =>
         runConsoleErrorsTool(
           this as unknown as ConsoleToolHost,
           sessionId,
           ref,
           page,
+          args,
         ),
-      runNetworkErrors: (sessionId, ref, page) =>
+      runNetworkErrors: (sessionId, ref, page, args) =>
         runNetworkErrorsTool(
           this as unknown as NetworkToolHost,
           sessionId,
           ref,
           page,
+          args,
         ),
-      runGetConsole: (sessionId, ref, page, args) =>
-        this.runGetConsole(sessionId, ref, page, args),
-      runGetNetwork: (sessionId, ref, page, args) =>
-        this.runGetNetwork(sessionId, ref, page, args),
-      runGetStorage: (sessionId, ref, page, args) =>
+      runClearConsole: (sessionId, ref, page, args) =>
+        runClearConsoleTool(
+          this as unknown as ConsoleToolHost,
+          sessionId,
+          ref,
+          page,
+          args,
+        ),
+      runGetConsole: (sessionId, ref, page, args, opts) =>
+        this.runGetConsole(sessionId, ref, page, args, opts),
+      runGetNetwork: (sessionId, ref, page, args, opts) =>
+        this.runGetNetwork(sessionId, ref, page, args, opts),
+      runGetStorage: (sessionId, ref, page, args, opts) =>
         runStorageTool(
           this as unknown as StorageToolHost,
           sessionId,
           ref,
           page,
           args,
+          opts,
         ),
+      runAuditPage: (sessionId, ref, page, args) =>
+        runAuditPageTool(
+          this as unknown as AuditToolHost,
+          sessionId,
+          ref,
+          page,
+          args,
+        ),
+      admitSavePath: (sessionId, candidatePath, allowDirectory, requireDirectory) =>
+        admitSavePath(candidatePath, {
+          roots: [...this.uploadRoots(sessionId), payloadDirOf(sessionId)],
+          guardRules: this.settings.get().fsGuard,
+          allowDirectory,
+          requireDirectory,
+        }),
     };
   }
 
@@ -1816,6 +2050,23 @@ export class BrowserService {
       args,
       guard,
     );
+  }
+
+  private runShowPage(
+    sessionId: string,
+    args: Record<string, unknown>,
+    guard?: PageExecutionGuard,
+  ): Promise<ToolResult> {
+    return runShowPage(
+      this as unknown as PageToolHost,
+      sessionId,
+      args,
+      guard,
+    );
+  }
+
+  private syncSessionMocksToPage(ref: PageRef, page: Page): Promise<void> {
+    return syncSessionMockRoutesToPage(ref, page);
   }
 
   /** new_page 只观察旧页 dialog；旧页由动作主动关闭，close/crash 不得 abort 自己。 */
@@ -1977,13 +2228,27 @@ export class BrowserService {
     return probeContextHost(this as unknown as ProbePageHost, sessionId);
   }
 
+  private async inspectContextSnapshot(
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ): Promise<InspectContextSnapshot> {
+    return probeInspectContext(
+      this as unknown as ProbePageHost,
+      sessionId,
+      toolName,
+      args,
+    );
+  }
+
   private async runGetConsole(
     sessionId: string,
     ref: PageRef,
     page: Page,
     args: Record<string, unknown>,
+    opts?: Parameters<typeof runConsoleTool>[5],
   ): Promise<ToolResult> {
-    return runConsoleTool(this as unknown as ConsoleToolHost, sessionId, ref, page, args);
+    return runConsoleTool(this as unknown as ConsoleToolHost, sessionId, ref, page, args, opts);
   }
 
   private async runGetNetwork(
@@ -1991,8 +2256,9 @@ export class BrowserService {
     ref: PageRef,
     page: Page,
     args: Record<string, unknown>,
+    opts?: Parameters<typeof runNetworkTool>[5],
   ): Promise<ToolResult> {
-    return runNetworkTool(this as unknown as NetworkToolHost, sessionId, ref, page, args);
+    return runNetworkTool(this as unknown as NetworkToolHost, sessionId, ref, page, args, opts);
   }
 
   // ------------------------------------------------------------ 大载荷落盘
@@ -2037,13 +2303,14 @@ export class BrowserService {
       throw new Error("页面已被其他会话认领，拒绝绑定");
     this.watchPage(sessionId, ref, page);
     if (ref.page !== page) {
-      resetMockState(ref);
+      void rebindMockStateOnPageChange(ref, page);
     }
     void this.dropPageCdp(ref);
     ref.page = page;
     ref.origin = "browser";
     ref.ownsPage = ownsPage;
     ref.screenshot = undefined;
+    ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
     ref.uidRegistry.clear();
@@ -2075,6 +2342,42 @@ export class BrowserService {
 
   // ------------------------------------------------------------ 动作作用域
 
+  private capturePendingDialog(
+    ref: PageRef,
+    page: Page,
+    dialog: Dialog,
+  ): "held" {
+    if (ref.pendingDialog && ref.pendingDialog.dialog !== dialog) {
+      void ref.pendingDialog.dialog.dismiss().catch(() => undefined);
+    }
+    ref.pendingDialog = {
+      page,
+      dialog,
+      type: dialog.type(),
+      openedAt: Date.now(),
+    };
+    return "held";
+  }
+
+  private handleActionDialog(
+    ref: PageRef,
+    targetPage: Page,
+    dialog: Dialog,
+    dialogOpts?: InlineDialogOptions,
+  ): "handled" | "held" {
+    this.handledDialogs.add(dialog);
+    if (dialogOpts) {
+      if (ref.pendingDialog?.dialog === dialog) ref.pendingDialog = undefined;
+      if (dialogOpts.action === "accept") {
+        void dialog.accept(dialogOpts.promptText).catch(() => undefined);
+      } else {
+        void dialog.dismiss().catch(() => undefined);
+      }
+      return "handled";
+    }
+    return this.capturePendingDialog(ref, targetPage, dialog);
+  }
+
   /** 创建动作作用域（spec §5.1）：监听先于动作装好，动作后由 afterAction 有界收敛。
    *  快照作用页随 popup 认领切换（scope.activePage），不回落入参页。 */
   private beginActionScope(
@@ -2085,6 +2388,7 @@ export class BrowserService {
     includeSnapshot: boolean,
     allowPopups = true,
     pageLifecycle = true,
+    dialogOpts?: InlineDialogOptions,
   ): ActionScope {
     const startedAt = Date.now();
     const timings = {
@@ -2099,6 +2403,8 @@ export class BrowserService {
         this.waitActionNavigated(p, startedAt, timings.navLoadCapMs, signal),
       settle: (p, capMs, signal) => settleDomQuiet(p, capMs, signal),
       claimPopup: (popup, activate) => this.claimActionPopup(sessionId, ref, popup, activate),
+      onDialog: (dialog, targetPage) =>
+        this.handleActionDialog(ref, targetPage, dialog, dialogOpts),
       // builtin 桥无 openerId（静态不可能有 Playwright popup）；app 页由 context 纳管；
       // 导航/新建页档按 spec §5.2 不装 popup（只负责 dialog）。
       popups: shouldWatchPopups(allowPopups, ref.origin, isBuiltinHost(this.host)),
@@ -2178,6 +2484,7 @@ export class BrowserService {
       popup.once("crash", onGone);
     }
     this.sessionGate.trackPage(sessionId, popup);
+    void syncSessionMockRoutesToPage(ref, popup);
     void this.refreshPageInfo(ref, popup);
     log.info("browser", "popup claimed during action", {
       sessionId,
@@ -2266,13 +2573,14 @@ export class BrowserService {
     );
   }
 
-  /** uid 点击（scrollIntoView + el.click()）；失效返回引导文案，成功返回 undefined。 */
+  /** uid 点击（命中测试 + 真实鼠标点击 / force / 双击）；失效返回引导文案，成功返回 undefined。 */
   private async clickByUid(
     ref: PageRef,
     page: Page,
     uid: number,
+    opts?: ClickUidOptions,
   ): Promise<string | undefined> {
-    return clickBrowserUid(this.domHost(), ref, page, uid);
+    return clickBrowserUid(this.domHost(), ref, page, uid, opts);
   }
 
   /** uid 填值（原生 setter + input/change 事件，兼容受控组件）；语义同 clickByUid。 */
@@ -2465,8 +2773,9 @@ export class BrowserService {
   private async captureJpeg(
     ref: PageRef,
     page: Page,
+    opts?: ScreenshotCaptureOptions,
   ): Promise<string | undefined> {
-    return this.screenshot.captureJpeg(ref, page);
+    return this.screenshot.captureJpeg(ref, page, opts);
   }
 
   /** 页面信息刷新：实现在 pageRuntime.ts 叶子，迟到结果不写回。 */

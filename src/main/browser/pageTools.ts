@@ -7,7 +7,7 @@
  * 只 import policy 常量、pageIdentity 账本、pageRef 页面桶类型与 hostTypes 接口。
  */
 
-import type { Page } from "playwright-core";
+import type { BrowserContext, Page } from "playwright-core";
 
 import { BUDGET, truncate } from "./policy";
 import {
@@ -17,6 +17,7 @@ import {
   type PageRecord,
 } from "./pageIdentity";
 import { agentNewTabWithCleanup, isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import { dismissPendingDialog } from "./inputTools";
 import type { PageRef } from "./pageRef";
 import { textResult, type PageToolResult } from "./toolResult";
 
@@ -80,12 +81,67 @@ export interface PageToolHost {
     sessionId: string,
     ref: PageRef,
     page: Page,
+    opts?: {
+      width?: number;
+      height?: number;
+      deviceScaleFactor?: number;
+      mobile?: boolean;
+      pinned?: boolean;
+    },
   ): void;
+  syncSessionMocksToPage?(ref: PageRef, page: Page): Promise<void> | void;
+  setPageViewport?(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
+  ): Promise<void>;
+  createIsolatedContext?(
+    sessionId: string,
+    ref: PageRef,
+    isolatedSpec: boolean | string,
+  ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean }>;
   gotoResolvingLostLifecycle(
     page: Page,
     url: string,
     timeout: number,
   ): Promise<void>;
+}
+
+function parseIsolatedContextArg(raw: unknown): boolean | string | undefined {
+  if (raw === true) return true;
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
+  return undefined;
+}
+
+function allBrowserCandidatePages(host: PageToolHost, ref: PageRef | undefined): Page[] {
+  const seen = new Set<Page>();
+  const out: Page[] = [];
+  for (const p of host.context().pages()) {
+    if (seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  if (ref?.isolatedContexts) {
+    for (const isoCtx of ref.isolatedContexts.values()) {
+      for (const p of isoCtx.pages()) {
+        if (seen.has(p)) continue;
+        seen.add(p);
+        out.push(p);
+      }
+    }
+  }
+  return out;
+}
+
+async function cleanupIsolatedPage(ref: PageRef, page: Page): Promise<void> {
+  const meta = ref.isolatedContextOfPage?.get(page);
+  if (!meta) return;
+  ref.isolatedContextOfPage?.delete(page);
+  if (meta.ephemeral && meta.context.pages().filter((p) => !p.isClosed()).length === 0) {
+    ref.isolatedContexts?.delete(meta.key);
+    await meta.context.close().catch(() => undefined);
+  }
 }
 
 /** 页面不可用统一文案（不存在 / 他人页同一出口，不泄漏对方 sessionId，I7）。 */
@@ -164,7 +220,7 @@ async function listBrowserPages(
   host.ledger.sweepClosed((p) => (p as Page).isClosed());
   const self: PageRecord[] = [];
   const unclaimed: PageRecord[] = [];
-  for (const p of host.context().pages()) {
+  for (const p of allBrowserCandidatePages(host, ref)) {
     if (p.isClosed() || host.pageActionPending(p, sessionId)) continue;
     const rec =
       host.ledger.recordOf(p) ??
@@ -180,6 +236,7 @@ async function listBrowserPages(
   const list = await Promise.all(
     [...self, ...unclaimed].map(async (rec) => {
       const p = rec.page as Page;
+      const isoMeta = ref?.isolatedContextOfPage?.get(p);
       return {
         pageId: rec.id,
         url: p.url(),
@@ -188,6 +245,11 @@ async function listBrowserPages(
         owned: rec.ownsPage,
         origin: "browser",
         owner: rec.owner === sessionId ? "self" : "unclaimed",
+        ...(isoMeta
+          ? {
+              isolatedContext: isoMeta.ephemeral ? true : isoMeta.key.slice(5),
+            }
+          : {}),
       };
     }),
   );
@@ -323,9 +385,13 @@ export async function runSelectPage(
     const oldPage = ref.page;
     const oldOwns = ref.ownsPage;
     // 先绑定新页（归属冲突会抛错，旧页保持原样），成功后再关本会话旧自建页；
-    // 用户原有标签一律不碰。顺序反了会在 bind 失败时白关旧页。
+    // 用户原有标签与隔离上下文页均不因切换而被误关。
+    const keepOldForIso =
+      oldPage !== undefined &&
+      (Boolean(ref.isolatedContextOfPage?.has(oldPage)) ||
+        Boolean(ref.isolatedContextOfPage?.has(page)));
     host.bindRefPage(sessionId, ref, page, rec.ownsPage);
-    if (oldPage && !oldPage.isClosed() && oldOwns) {
+    if (oldPage && !oldPage.isClosed() && oldOwns && !keepOldForIso) {
       if (!guard.alive(ref)) return staleResult();
       await oldPage.close().catch(() => undefined);
     }
@@ -392,34 +458,77 @@ export async function runNewPage(
   if (ref.creating) await ref.creating.catch(() => undefined);
   // 等建页期间会话可能已被回收：副作用（关旧页/建新页/导航）前一律复核。
   if (!guard.alive(ref)) return staleResult();
-  if (ref.page && !ref.page.isClosed() && ref.ownsPage)
+  const isolatedSpec = parseIsolatedContextArg(args.isolatedContext);
+  if (isolatedSpec === undefined && ref.page && !ref.page.isClosed() && ref.ownsPage && !ref.isolatedContextOfPage?.has(ref.page))
     await ref.page.close().catch(() => undefined);
   if (!guard.alive(ref)) return staleResult();
-  const np = await host.context().newPage();
+  let isoInfo: { context: BrowserContext; key: string; ephemeral: boolean } | undefined;
+  let np: Page;
+  if (isolatedSpec !== undefined) {
+    if (!host.createIsolatedContext) {
+      return textResult("当前宿主不支持 isolatedContext（Browser.newContext 不可用）", true);
+    }
+    isoInfo = await host.createIsolatedContext(sessionId, ref, isolatedSpec);
+    if (!guard.alive(ref)) return staleResult();
+    np = await isoInfo.context.newPage();
+  } else {
+    np = await host.context().newPage();
+  }
   // newPage 返回后立即同步认领，再等 viewport：等待期间其他会话不能把同一页
   // 认领走（TOCTOU）。viewport 失败不影响归属，仍由本会话持有/回收。
   // release/stop 在 await 窗口内发生时，迟到页必须安全丢弃（已归他人绝不关），
   // 绝不把已释放会话的页面留在 context 里。
   if (!guard.alive(ref)) {
     await guard.discard(np);
+    if (isoInfo?.ephemeral && isoInfo.context.pages().filter((p) => !p.isClosed()).length === 0) {
+      ref.isolatedContexts?.delete(isoInfo.key);
+      await isoInfo.context.close().catch(() => undefined);
+    }
     return staleResult();
   }
   let rec: PageRecord;
   try {
     rec = host.bindRefPage(sessionId, ref, np, true);
     guard.track?.(np);
+    if (isoInfo) {
+      (ref.isolatedContextOfPage ??= new Map()).set(np, isoInfo);
+    }
   } catch (err) {
     // 归属冲突（他人页）绝不关闭；桶已回收的迟到页安全丢弃。
     const owner = host.ledger.ownerOf(np);
     if (owner === undefined || owner === sessionId) await guard.discard(np);
+    if (isoInfo?.ephemeral && isoInfo.context.pages().filter((p) => !p.isClosed()).length === 0) {
+      ref.isolatedContexts?.delete(isoInfo.key);
+      await isoInfo.context.close().catch(() => undefined);
+    }
     throw err;
   }
-  if (host.host.mode !== "everyday")
-    await np.setViewportSize(viewport).catch(() => undefined);
+  if (host.host.mode !== "everyday") {
+    const hasCustomVp =
+      typeof args.width === "number" && Number.isFinite(args.width) &&
+      typeof args.height === "number" && Number.isFinite(args.height);
+    const customVp = hasCustomVp
+      ? {
+          width: Math.min(4096, Math.max(1, Math.round(args.width as number))),
+          height: Math.min(4096, Math.max(1, Math.round(args.height as number))),
+        }
+      : viewport;
+    const dsf = typeof args.deviceScaleFactor === "number" && Number.isFinite(args.deviceScaleFactor) ? args.deviceScaleFactor : undefined;
+    const mobile = typeof args.mobile === "boolean" ? args.mobile : undefined;
+    if ((dsf !== undefined || mobile !== undefined) && host.setPageViewport) {
+      await host.setPageViewport(sessionId, ref, np, { ...customVp, ...(dsf !== undefined ? { deviceScaleFactor: dsf } : {}), ...(mobile !== undefined ? { mobile } : {}) }).catch(() => undefined);
+    } else {
+      await np.setViewportSize(customVp).catch(() => undefined);
+    }
+  }
   if (!guard.alive(ref)) {
     await guard.discard(np);
     return staleResult();
   }
+  if (args.foreground === true) {
+    await np.bringToFront().catch(() => undefined);
+  }
+  await host.syncSessionMocksToPage?.(ref, np);
   if (url) {
     // 导航是副作用：先复核，已回收则绝不导航。
     if (!guard.alive(ref)) {
@@ -455,12 +564,14 @@ async function runBuiltinNewPage(
   if (!isBuiltinHost(host.host))
     return textResult("宿主非内置浏览器模式", true);
   const root = host.sessionInfo?.(sessionId)?.root ?? "";
+  const isolatedSpec = parseIsolatedContextArg(args.isolatedContext);
   const created = await agentNewTabWithCleanup(
     host.host,
     sessionId,
     root,
     tabEnsureTimeoutMs,
     "内置浏览器 agent tab 创建超时",
+    isolatedSpec !== undefined ? { isolatedContext: isolatedSpec } : undefined,
   );
   if (!created)
     return textResult(
@@ -485,7 +596,22 @@ async function runBuiltinNewPage(
     return textResult("内置浏览器 agent tab 已创建但 CDP 桥未暴露目标", true);
   }
   host.setBuiltinActionPage(sessionId, ref, page);
-  host.applyBuiltinBackgroundViewport(sessionId, ref, page);
+  await host.syncSessionMocksToPage?.(ref, page);
+  const vpOpts =
+    typeof args.width === "number" && typeof args.height === "number"
+      ? {
+          width: Math.min(4096, Math.max(1, Math.round(args.width))),
+          height: Math.min(4096, Math.max(1, Math.round(args.height))),
+          ...(typeof args.deviceScaleFactor === "number" ? { deviceScaleFactor: args.deviceScaleFactor } : {}),
+          ...(typeof args.mobile === "boolean" ? { mobile: args.mobile } : {}),
+          pinned: true,
+        }
+      : undefined;
+  host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
+  let fgActivated = false;
+  if (args.foreground === true) {
+    fgActivated = host.host.agentActivateTab?.(sessionId, created.tabId)?.ok === true;
+  }
   if (url) {
     // 导航是副作用：先复核再 goto。
     if (!guard.alive(ref)) {
@@ -500,6 +626,8 @@ async function runBuiltinNewPage(
       await closeCreated();
       return staleResult();
     }
+    // 导航后再次补设视口（防止跨域/跨进程导航重建 RenderFrameHost 后视口丢失）
+    host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
   }
   await host.refreshPageInfo(ref, page);
   if (!guard.alive(ref)) {
@@ -509,9 +637,68 @@ async function runBuiltinNewPage(
   const pageId = host.ledger.idOf(page) ?? "";
   return textResult(
     truncate(
-      `已新建后台 agent 标签页 pageId=${pageId}（${page.url()}）`,
+      `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${page.url()}）`,
       BUDGET.confirmMaxChars,
     ),
+  );
+}
+
+/** show_page：将指定 pageId 切为当前动作页并置前台/激活页签。 */
+export async function runShowPage(
+  host: PageToolHost,
+  sessionId: string,
+  args: Record<string, unknown>,
+  guard: PageExecutionGuard = NO_GUARD,
+): Promise<PageToolResult> {
+  if (isBuiltinHost(host.host) && !host.settings.get().browserUse.agentTabs)
+    return textResult(
+      "内置浏览器单页模式不支持 show_page：工具固定操作本会话活动页",
+      true,
+    );
+  const pageId = String(args.pageId ?? "");
+  const ref = host.refFor(sessionId);
+  if (!guard.alive(ref)) return staleResult();
+  const resolved = await resolvePage(host, sessionId, ref, pageId, "select");
+  if (!guard.alive(ref)) return staleResult();
+  if ("error" in resolved) return textResult(resolved.error, true);
+  const { rec, page } = resolved;
+  if (rec.origin === "builtin" && rec.builtin) {
+    host.setBuiltinActionPage(sessionId, ref, page);
+    const activated = isBuiltinHost(host.host)
+      ? host.host.agentActivateTab?.(sessionId, rec.builtin.tabId)
+      : undefined;
+    await host.settleDomQuiet(page);
+    if (!guard.alive(ref)) return staleResult();
+    const title = (await page.title().catch(() => "")) || page.url();
+    const payload = {
+      pageId: rec.id,
+      tabId: rec.builtin.tabId,
+      activated: activated?.ok ?? false,
+      visible: activated?.visible ?? false,
+      popped: activated?.popped ?? false,
+      title,
+      url: page.url(),
+    };
+    return textResult(JSON.stringify(payload), !payload.activated);
+  }
+  const selected = await runSelectPage(host, sessionId, args, guard);
+  if (selected.isError) return selected;
+  let brought = true;
+  try {
+    await page.bringToFront();
+  } catch {
+    brought = false;
+  }
+  const title = (await page.title().catch(() => "")) || page.url();
+  return textResult(
+    JSON.stringify({
+      pageId: rec.id,
+      activated: brought,
+      visible: brought,
+      title,
+      url: page.url(),
+    }),
+    !brought,
   );
 }
 
@@ -558,7 +745,27 @@ export async function runClosePage(
   }
   if (!guard.alive(ref)) return staleResult();
   try {
-    await page.close();
+    await dismissPendingDialog(ref, page);
+    if (args.dialogAction === "accept" || args.dialogAction === "dismiss") {
+      const dialogAction = args.dialogAction;
+      const promptText =
+        typeof args.dialogPromptText === "string" ? args.dialogPromptText : undefined;
+      let handled = false;
+      const onUnload = (d: import("playwright-core").Dialog): void => {
+        if (handled) return;
+        handled = true;
+        if (dialogAction === "accept") void d.accept(promptText).catch(() => undefined);
+        else void d.dismiss().catch(() => undefined);
+      };
+      page.once("dialog", onUnload);
+      try {
+        await page.close({ runBeforeUnload: true } as Parameters<Page["close"]>[0]);
+      } finally {
+        page.off?.("dialog", onUnload);
+      }
+    } else {
+      await page.close();
+    }
   } catch (err) {
     return textResult(
       `关闭标签页失败：${err instanceof Error ? err.message : String(err)}`,
@@ -567,8 +774,20 @@ export async function runClosePage(
   }
   host.ledger.markStale(rec.id, "页面已关闭");
   host.ledger.release(page);
-  if (ref.page === page) host.resetRef(ref);
-  else if (ref.page && !ref.page.isClosed()) await host.settleDomQuiet(ref.page);
+  await cleanupIsolatedPage(ref, page);
+  if (ref.page === page) {
+    const nextPages = sessionBrowserPages(host, sessionId);
+    if (ref.isolatedContexts?.size && nextPages.length > 0) {
+      const next = nextPages[0]!;
+      const nextRec = host.ledger.recordOf(next);
+      host.bindRefPage(sessionId, ref, next, nextRec?.ownsPage ?? true);
+      await host.settleDomQuiet(next);
+    } else {
+      host.resetRef(ref);
+    }
+  } else if (ref.page && !ref.page.isClosed()) {
+    await host.settleDomQuiet(ref.page);
+  }
   return textResult(
     truncate(
       `已关闭标签页 pageId=${rec.id}（${title}）`,
@@ -607,6 +826,7 @@ async function closeBuiltinPage(
     );
   }
   if (!guard.alive(ref)) return staleResult();
+  await dismissPendingDialog(ref, page);
   const ok = await host.host.agentCloseTab(sessionId, target.tabId);
   if (!ok) return textResult(`关闭 agent 标签页失败：${target.tabId}`, true);
   ref.appPages.delete(page);
@@ -628,19 +848,16 @@ async function closeBuiltinPage(
   );
 }
 
-/** 本会话 live 的受管页（close 的「最后一页」判据；不是全局 context 页数）。 */
+/** 本会话 live 的受管页（close 的「最后一页」判据；覆盖默认与隔离上下文）。 */
 function sessionBrowserPages(
   host: PageToolHost,
   sessionId: string,
 ): Page[] {
-  return host
-    .context()
-    .pages()
-    .filter((p) => {
-      if (p.isClosed()) return false;
-      const rec = host.ledger.recordOf(p);
-      return rec?.origin === "browser" && rec.owner === sessionId;
-    });
+  return allBrowserCandidatePages(host, host.pages.get(sessionId)).filter((p) => {
+    if (p.isClosed()) return false;
+    const rec = host.ledger.recordOf(p);
+    return rec?.origin === "browser" && rec.owner === sessionId;
+  });
 }
 
 /** await 后复核：pageId/Page/owner/stale 任一漂移即拒绝副作用（TOCTOU 防线）。 */

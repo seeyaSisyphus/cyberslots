@@ -1,0 +1,220 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CDPSession, Page } from "playwright-core";
+import type { FsGuardRule } from "@shared/types";
+
+import type { PageRef } from "./pageRef";
+import {
+  admitSavePath,
+  resolveScreenshotFormat,
+  runTakeScreenshotTool,
+  summarizeTakeScreenshotArgs,
+  validateTakeScreenshotArgs,
+  type TakeScreenshotHost,
+} from "./screenshotTool";
+import { UidRegistry } from "./snapshot";
+
+function makeRef(): PageRef {
+  return {
+    page: undefined,
+    creating: undefined,
+    pageUrl: undefined,
+    pageTitle: undefined,
+    screenshot: undefined,
+    screenshotAt: 0,
+    origin: "browser",
+    ownsPage: true,
+    appLabel: undefined,
+    appConnId: undefined,
+    appPages: new Set(),
+    builtinPageMeta: new Map(),
+    uidRegistry: new UidRegistry(),
+    snapPage: undefined,
+    lastSnapshotText: undefined,
+    sensitiveUids: new Set(),
+  };
+}
+
+const dirs: string[] = [];
+function makeTmp(): string {
+  const d = mkdtempSync(join(tmpdir(), "cs-shot-tool-"));
+  dirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+describe("screenshotTool — 参数校验与 filePath 安全准入", () => {
+  it("拒绝 png+quality、uid+fullPage、uid+clip、fullPage+clip 与非法 format", () => {
+    expect(validateTakeScreenshotArgs({ format: "bmp" })).toContain("format");
+    expect(validateTakeScreenshotArgs({ format: "png", quality: 80 })).toContain("png");
+    expect(validateTakeScreenshotArgs({ filePath: "out.png", quality: 80 })).toContain("png");
+    expect(validateTakeScreenshotArgs({ uid: 1, fullPage: true })).toContain("同时使用");
+    expect(validateTakeScreenshotArgs({ uid: 1, clip: { x: 0, y: 0, width: 10, height: 10 } })).toContain("同时使用");
+    expect(validateTakeScreenshotArgs({ fullPage: true, clip: { x: 0, y: 0, width: 10, height: 10 } })).toContain("同时使用");
+
+    expect(validateTakeScreenshotArgs({ format: "webp", quality: 85, fullPage: true })).toBeUndefined();
+    expect(resolveScreenshotFormat({ filePath: "/tmp/a.WEBP" })).toBe("webp");
+    expect(resolveScreenshotFormat({ filePath: "/tmp/a.png" })).toBe("png");
+    expect(summarizeTakeScreenshotArgs({ uid: 5, format: "webp", filePath: "/a/b/shot.webp" })).toBe("uid=5 webp file=shot.webp");
+  });
+
+  it("admitSavePath：限定根目录、解析相对路径到工作区、拦 symlink 与 fsGuard", () => {
+    const ws = makeTmp();
+    const outside = makeTmp();
+    const dl = makeTmp();
+    mkdirSync(join(ws, "shots"), { recursive: true });
+    const linkDir = join(ws, "escape");
+    symlinkSync(outside, linkDir);
+    const rules: FsGuardRule[] = [
+      { id: "r1", ops: ["edit"], pattern: join(ws, ".env.local"), effect: "deny" },
+    ];
+
+    expect(admitSavePath("shots/a.png", { roots: [ws, dl], guardRules: rules })).toEqual({
+      ok: true,
+      realPath: join(ws, "shots", "a.png"),
+    });
+    expect(admitSavePath("a.png", { roots: ["", dl] })).toEqual({ ok: false, reason: "no-roots" });
+    expect(admitSavePath(join(outside, "evil.png"), { roots: [ws, dl] })).toEqual({
+      ok: false,
+      reason: "outside-roots",
+    });
+    expect(admitSavePath(join(ws, "escape", "x.png"), { roots: [ws, dl] })).toEqual({
+      ok: false,
+      reason: "outside-roots",
+    });
+    const leafLink = join(ws, "leaf.png");
+    writeFileSync(join(outside, "t.png"), "x");
+    symlinkSync(join(outside, "t.png"), leafLink);
+    expect(admitSavePath(leafLink, { roots: [ws] })).toEqual({ ok: false, reason: "symlink" });
+    expect(admitSavePath(join(ws, ".env.local"), { roots: [ws], guardRules: rules })).toEqual({
+      ok: false,
+      reason: "guard-denied",
+    });
+  });
+});
+
+describe("screenshotTool — execution", () => {
+  it("默认 inline JPEG 走 legacy captureJpeg 保持兼容；filePath / webp / fullPage 走 captureImage 且原子写盘", async () => {
+    const ref = makeRef();
+    const ws = makeTmp();
+    const captureJpeg = vi.fn(async () => "jpeg-b64");
+    const captureImage = vi.fn(async () => ({
+      buffer: Buffer.from("webp-binary"),
+      base64: Buffer.from("webp-binary").toString("base64"),
+      format: "webp" as const,
+      mimeType: "image/webp",
+    }));
+    const host: TakeScreenshotHost = {
+      cdpSession: async () => ({ send: vi.fn() }) as unknown as CDPSession,
+      captureJpeg,
+      captureImage,
+      isCurrent: () => true,
+      maxInlineChars: 100,
+    };
+
+    const r1 = await runTakeScreenshotTool(host, ref, {} as Page, {});
+    expect(captureJpeg).toHaveBeenCalledTimes(1);
+    expect(captureImage).not.toHaveBeenCalled();
+    expect(r1.content[0]).toEqual({ type: "image", data: "jpeg-b64", mimeType: "image/jpeg" });
+    expect(ref.screenshot).toBe("data:image/jpeg;base64,jpeg-b64");
+
+    const outPath = join(ws, "sub", "full.webp");
+    const r2 = await runTakeScreenshotTool(
+      host,
+      ref,
+      {} as Page,
+      { fullPage: true, format: "webp", filePath: "sub/full.webp" },
+      outPath,
+    );
+    expect(r2.isError).toBeUndefined();
+    expect(captureImage).toHaveBeenCalledWith(ref, expect.anything(), {
+      format: "webp",
+      fullPage: true,
+    });
+    expect(existsSync(outPath)).toBe(true);
+    expect(readFileSync(outPath).toString("utf8")).toBe("webp-binary");
+  });
+
+  it("uid 元素截图：超视口元素自动切 beyondViewport 文档裁剪坐标，元素卸载报 INVALID_CLIP", async () => {
+    const ref = makeRef();
+    const uid = ref.uidRegistry.getOrAssign("f1_77");
+    const cdp = {
+      send: vi.fn(async (method: string) => {
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-77" } };
+        if (method === "Runtime.callFunctionOn") {
+          return {
+            result: {
+              value: {
+                ok: true,
+                beyondViewport: true,
+                clip: { x: 10, y: 1200, width: 300, height: 150 },
+              },
+            },
+          };
+        }
+        return {};
+      }),
+    } as unknown as CDPSession;
+    const captureImage = vi.fn(async () => ({
+      buffer: Buffer.from("png"),
+      base64: "cG5n",
+      format: "png" as const,
+      mimeType: "image/png",
+    }));
+    const host: TakeScreenshotHost = {
+      cdpSession: async () => cdp,
+      captureJpeg: vi.fn(async () => "jpeg"),
+      captureImage,
+      isCurrent: () => true,
+      maxInlineChars: 1000,
+    };
+
+    const r = await runTakeScreenshotTool(host, ref, {} as Page, { uid, format: "png" });
+    expect(r.isError).toBeUndefined();
+    expect(captureImage).toHaveBeenCalledWith(ref, expect.anything(), {
+      format: "png",
+      clip: { x: 10, y: 1200, width: 300, height: 150 },
+      captureBeyondViewport: true,
+    });
+    expect(r.content[0]).toEqual({ type: "image", data: "cG5n", mimeType: "image/png" });
+
+    const missing = await runTakeScreenshotTool(host, ref, {} as Page, { uid: 999, format: "png" });
+    expect(missing.isError).toBe(true);
+    expect(JSON.parse(missing.content[0]?.type === "text" ? missing.content[0].text : "{}").errorCode).toBe(
+      "INVALID_CLIP",
+    );
+  });
+
+  it("B-m5/A-m6 requireDirectory=true 拒绝已有普通文件，视口截图写入 ref.screenshotUrl", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cs-ss-m5-"));
+    try {
+      const existingFile = join(dir, "occupied.txt");
+      writeFileSync(existingFile, "data", "utf8");
+      const { admitSavePath } = await import("./screenshotTool");
+      expect(
+        admitSavePath(existingFile, { roots: [dir], allowDirectory: true, requireDirectory: true }),
+      ).toEqual({ ok: false, reason: "not-directory" });
+
+      const ref = makeRef();
+      const page = { url: () => "https://ss.example/view" } as unknown as Page;
+      const host: TakeScreenshotHost = {
+        cdpSession: async () => ({} as CDPSession),
+        captureJpeg: vi.fn(async () => "b64"),
+        captureImage: vi.fn(async () => ({ buffer: Buffer.from("j"), base64: "b64", format: "jpeg" as const, mimeType: "image/jpeg" })),
+        isCurrent: () => true,
+        maxInlineChars: 1000,
+      };
+      const r = await runTakeScreenshotTool(host, ref, page, {});
+      expect(r.isError).toBeUndefined();
+      expect(ref.screenshotUrl).toBe("https://ss.example/view");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

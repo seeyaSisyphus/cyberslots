@@ -271,8 +271,7 @@ describe('BrowserService 动作作用域接线', () => {
     }
   });
 
-  it('click 期间 confirm()：回执含 dialog:confirm，dismiss 恰一次', async () => {
-    // 变异点：删 dialog 监听 → 回执无 dialog 附注、dismissCalls=0（页面自行 dismiss）。
+  it('click 期间 confirm()：不再自动 dismiss，挂起交由 handle_dialog(accept) 后放行，releaseSession 清理残留弹窗', async () => {
     vi.useFakeTimers();
     try {
       const { svc, anySvc } = harness();
@@ -287,12 +286,28 @@ describe('BrowserService 动作作用域接线', () => {
       );
 
       const pending = svc.execute('s1', 'click', { selector: '#confirm' });
-      await vi.advanceTimersByTimeAsync(500); // click 档 500ms grace
+      await vi.advanceTimersByTimeAsync(50);
       const r = await pending;
 
       expect(r.isError).toBeUndefined();
       expect(resultText(r)).toContain('dialog:confirm');
-      expect(dialog?.dismissCalls).toBe(1);
+      expect(resultText(r)).toContain('handle_dialog');
+      expect(dialog?.dismissCalls).toBe(0);
+      expect(dialog?.acceptCalls).toBe(0);
+
+      // 对话框挂起期间常规 DOM 动作被阻断，避免在暂停页面死等
+      const blocked = await svc.execute('s1', 'click', { selector: '#other' });
+      expect(blocked.isError).toBe(true);
+      expect(resultText(blocked)).toContain('handle_dialog');
+
+      const handled = await svc.execute('s1', 'handle_dialog', {
+        action: 'accept',
+        promptText: 'ok',
+      });
+      expect(handled.isError).toBeUndefined();
+      expect(resultText(handled)).toContain('已确认');
+      expect(dialog?.acceptCalls).toBe(1);
+      expect(dialog?.acceptedTexts).toEqual(['ok']);
     } finally {
       vi.useRealTimers();
     }
@@ -326,9 +341,7 @@ describe('BrowserService 动作作用域接线', () => {
     expect(text).toContain('pageId=');
   });
 
-  it('navigate_page 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
-    // 变异点：导航档不建 ActionScope（旧实现只由 Playwright 默认 auto-dismiss）→
-    // 回执无 dialog 附注、dismissCalls=0；监听未摘则 listenerCount>0。
+  it('navigate_page 动作期 dialog：未传 dialogAction 时挂起交由 handle_dialog，传 dialogAction 时就地处理且监听已摘', async () => {
     const { svc, anySvc } = harness();
     const page = new FakePage('a', { url: 'https://a.example/' });
     let dialog: ReturnType<FakePage['emitDialog']> | undefined;
@@ -347,7 +360,18 @@ describe('BrowserService 动作作用域接线', () => {
     const text = resultText(r);
     expect(text).toContain('已导航到 https://b.example/');
     expect(text).toContain('dialog:beforeunload');
+    expect(dialog?.dismissCalls).toBe(0);
+    expect(page.listenerCount('dialog')).toBe(0);
+
+    await svc.execute('s1', 'handle_dialog', { action: 'dismiss' });
     expect(dialog?.dismissCalls).toBe(1);
+
+    const rInline = await svc.execute('s1', 'navigate_page', {
+      url: 'https://c.example/',
+      dialogAction: 'accept',
+    });
+    expect(rInline.isError).toBeUndefined();
+    expect(dialog?.acceptCalls).toBe(1);
     expect(page.listenerCount('dialog')).toBe(0);
   });
 
@@ -388,8 +412,7 @@ describe('BrowserService 动作作用域接线', () => {
     }
   });
 
-  it('go_back 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
-    // 变异点：go_back 不建 ActionScope（旧实现）→ 无 dialog 监听、dismiss 0 次、回执无附注。
+  it('go_back 动作期 dialog：默认挂起交 handle_dialog、dialogAction 可就地处理、监听已摘', async () => {
     const { svc, anySvc } = harness();
     const page = new FakePage('a', { url: 'https://a.example/' });
     let dialog: ReturnType<FakePage['emitDialog']> | undefined;
@@ -406,12 +429,18 @@ describe('BrowserService 动作作用域接线', () => {
     const text = resultText(r);
     expect(text).toContain('已后退到 https://back.example/');
     expect(text).toContain('dialog:beforeunload');
+    expect(dialog?.dismissCalls).toBe(0);
+    expect(page.listenerCount('dialog')).toBe(0);
+
+    await svc.execute('s1', 'handle_dialog', { action: 'dismiss' });
+    expect(dialog?.dismissCalls).toBe(1);
+
+    await svc.execute('s1', 'go_back', { dialogAction: 'dismiss' });
     expect(dialog?.dismissCalls).toBe(1);
     expect(page.listenerCount('dialog')).toBe(0);
   });
 
-  it('go_forward 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
-    // 变异点：go_forward 不建 ActionScope → 无 dialog 监听、dismiss 0 次、回执无附注。
+  it('go_forward 动作期 dialog：回执含 dialog:type、挂起后 handle_dialog 可解、监听已摘', async () => {
     const { svc, anySvc } = harness();
     const page = new FakePage('a', { url: 'https://a.example/' });
     let dialog: ReturnType<FakePage['emitDialog']> | undefined;
@@ -428,12 +457,13 @@ describe('BrowserService 动作作用域接线', () => {
     const text = resultText(r);
     expect(text).toContain('已前进到 https://forward.example/');
     expect(text).toContain('dialog:confirm');
-    expect(dialog?.dismissCalls).toBe(1);
+    expect(dialog?.dismissCalls).toBe(0);
     expect(page.listenerCount('dialog')).toBe(0);
+    await svc.execute('s1', 'handle_dialog', { action: 'accept' });
+    expect(dialog?.acceptCalls).toBe(1);
   });
 
-  it('reload 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
-    // 变异点：reload 不建 ActionScope → 无 dialog 监听、dismiss 0 次、回执无附注。
+  it('reload 动作期 dialog：回执含 dialog:type、releaseSession 会兜底 dismiss、监听已摘', async () => {
     const { svc, anySvc } = harness();
     const page = new FakePage('a', { url: 'https://a.example/' });
     let dialog: ReturnType<FakePage['emitDialog']> | undefined;
@@ -450,13 +480,13 @@ describe('BrowserService 动作作用域接线', () => {
     const text = resultText(r);
     expect(text).toContain('已刷新 https://reload.example/');
     expect(text).toContain('dialog:alert');
-    expect(dialog?.dismissCalls).toBe(1);
+    expect(dialog?.dismissCalls).toBe(0);
     expect(page.listenerCount('dialog')).toBe(0);
+    await svc.releaseSession('s1');
+    expect(dialog?.dismissCalls).toBe(1);
   });
 
-  it('new_page 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
-    // 变异点：runNewPageScoped 不建 ActionScope / 不拼 actionOutcomeSuffix →
-    // 无 dialog 监听、dismiss 0 次、回执无 dialog 附注。
+  it('new_page 动作期 dialog：回执含 dialog:type、挂起交 handle_dialog、监听已摘', async () => {
     const { svc, anySvc } = harness();
     const page = new FakePage('a', { url: 'https://a.example/' });
     let dialog: ReturnType<FakePage['emitDialog']> | undefined;
@@ -475,8 +505,10 @@ describe('BrowserService 动作作用域接线', () => {
     const text = resultText(r);
     expect(text).toContain('已新建标签页 pageId=p1');
     expect(text).toContain('dialog:confirm');
-    expect(dialog?.dismissCalls).toBe(1);
+    expect(dialog?.dismissCalls).toBe(0);
     expect(page.listenerCount('dialog')).toBe(0);
+    await svc.execute('s1', 'handle_dialog', { action: 'dismiss' });
+    expect(dialog?.dismissCalls).toBe(1);
   });
 
   it('外部 abort（turnEnded）期间 uid 失效：仍按错误回执，不误判成「导航带走元素」（interrupted 含 abortSource 即红）', async () => {
@@ -647,5 +679,72 @@ describe('BrowserService 动作作用域接线', () => {
       { text: 'scroll', exact: false },
       { text: 'absent', exact: false },
     ]);
+  });
+
+  it('Batch 1 端到端接线：get_css_styles / emulate / drag / click(dblClick) / click_at(dblClick) / take_screenshot(filePath 拦截)', async () => {
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    const cdpSends: Array<{ method: string; params: unknown }> = [];
+    const cdp = {
+      on: vi.fn(),
+      off: vi.fn(),
+      send: vi.fn(async (method: string, params?: unknown) => {
+        cdpSends.push({ method, params });
+        if (method === 'DOM.pushNodesByBackendIdsToFrontend') return { nodeIds: [55] };
+        if (method === 'CSS.getMatchedStylesForNode') {
+          return { inlineStyle: { cssProperties: [{ name: 'color', value: 'navy' }] } };
+        }
+        if (method === 'CSS.getComputedStyleForNode') {
+          return { computedStyle: [{ name: 'display', value: 'block' }] };
+        }
+        return {};
+      }),
+    };
+    const ref = (anySvc.refFor as (sid: string) => {
+      uidRegistry: { getOrAssign: (k: string) => number };
+    }).call(svc, 's1');
+    const uid = ref.uidRegistry.getOrAssign('f1_12');
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.getPageCdp = vi.fn(async () => cdp);
+    anySvc.rectByUid = vi.fn(async (_r: unknown, _p: unknown, id: number) =>
+      id === 1 ? { x: 0, y: 0, width: 10, height: 10 } : { x: 100, y: 100, width: 20, height: 20 },
+    );
+
+    const css = await svc.execute('s1', 'get_css_styles', { uid });
+    expect(css.isError).toBeUndefined();
+    expect(resultText(css)).toContain('color: navy;');
+
+    const emu = await svc.execute('s1', 'emulate', {
+      colorScheme: 'dark',
+      networkConditions: 'Offline',
+    });
+    expect(emu.isError).toBeUndefined();
+    expect(cdpSends).toContainEqual({
+      method: 'Emulation.setEmulatedMedia',
+      params: { features: [{ name: 'prefers-color-scheme', value: 'dark' }] },
+    });
+
+    const dblCalls: Array<{ x: number; y: number }> = [];
+    page.mouse.dblclick = (async (x: number, y: number) => {
+      dblCalls.push({ x, y });
+    }) as typeof page.mouse.dblclick;
+    const cat = await svc.execute('s1', 'click_at', { x: 12, y: 34, space: 'css', dblClick: true });
+    expect(cat.isError).toBeUndefined();
+    expect(resultText(cat)).toContain('已双击');
+    expect(dblCalls).toEqual([{ x: 12, y: 34 }]);
+
+    const clk = await svc.execute('s1', 'click', { selector: '#btn', dblClick: true, force: true });
+    expect(clk.isError).toBeUndefined();
+    expect(page.dblclickCalls).toEqual([{ selector: '#btn', options: { timeout: 10_000, force: true } }]);
+
+    const drg = await svc.execute('s1', 'drag', { from_uid: 1, to_uid: 2, steps: 4 });
+    expect(drg.isError).toBeUndefined();
+    expect(resultText(drg)).toContain('已拖拽');
+
+    const deniedShot = await svc.execute('s1', 'take_screenshot', {
+      filePath: '/etc/outside-shot.png',
+    });
+    expect(deniedShot.isError).toBe(true);
+    expect(resultText(deniedShot)).toContain('拒绝保存截图');
   });
 });

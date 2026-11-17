@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { WebNetworkEntry } from '../../shared/webBrowser';
-import { POST_DATA_MAX } from './netBuffer';
+import { NET_LOG_CAP, POST_DATA_MAX } from './netBuffer';
 import {
   SUBTARGET_ENABLE_TIMEOUT_MS,
   clearNetBuffers,
@@ -21,6 +21,8 @@ import {
   onNetRequest,
   onNetResponse,
   onNetWebSocketClosed,
+  onNetWebSocketFrame,
+  purgeNetEntryMeta,
   trimNetLog,
   type NetCaptureTab,
 } from './netCapture';
@@ -750,5 +752,176 @@ describe('collectNetworkBodies · 缓冲优先与失败分类', () => {
     expect(e.body).toBeUndefined();
     // 变异点：fetchOne 的 hop 复核返回 undefined → runNetBodyFetch 折叠成 cdp-error → code 断言红；
     // 不复核 hop → 旧正文回传 → 第三处断言红。
+  });
+
+  it('CDP timing / protocol 记录在 tab.netTimings 并随重定向与清空/淘汰回收', async () => {
+    const t = tab();
+    onNetRequest(t, { requestId: 't1', type: 'Fetch', request: { method: 'GET', url: 'https://a.example/data' } }, () => undefined);
+    onNetResponse(t, {
+      requestId: 't1',
+      type: 'Fetch',
+      response: {
+        url: 'https://a.example/data',
+        status: 200,
+        protocol: 'h2',
+        timing: {
+          requestTime: 100,
+          dnsStart: 1,
+          dnsEnd: 5,
+          connectStart: 5,
+          sslStart: 15,
+          sslEnd: 35,
+          connectEnd: 35,
+          sendEnd: 36,
+          receiveHeadersStart: 80,
+          receiveHeadersEnd: 82,
+        },
+      },
+    }, () => undefined);
+    await onNetFinished(t, { requestId: 't1', timestamp: 100.12, encodedDataLength: 2048 }, () => undefined);
+    expect(t.netTimings?.get('t1')).toMatchObject({
+      protocol: 'h2',
+      dnsMs: 4,
+      tcpMs: 10,
+      tlsMs: 20,
+      waitTtfbMs: 44,
+      downloadMs: 38,
+      totalMs: 120,
+      encodedDataLength: 2048,
+    });
+    clearNetBuffers(t);
+    expect(t.netTimings?.size).toBe(0);
+  });
+
+  it('B1/M9/m1: Builtin WS 帧先全量脱敏再进滑窗、区分截留与累计帧数，并随 purgeNetEntryMeta 彻底回收', async () => {
+    const t = tab();
+    onNetRequest(t, { requestId: 'ws1', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/s' } }, () => undefined);
+    // 首条超大文本帧在头部的 secret 先被脱敏，再被裁尾
+    onNetWebSocketFrame(
+      t,
+      { requestId: 'ws1', response: { opcode: 1, payloadData: `{"token":"BUILTIN_SECRET_XYZ","p":"${'B'.repeat(135 * 1024)}"}` } },
+      'sent',
+      () => undefined,
+    );
+    onNetWebSocketFrame(t, { requestId: 'ws1', response: { opcode: 1, payloadData: 'frame-2' } }, 'received', () => undefined);
+
+    const outcomes = await collectNetworkBodies(t, ['ws1']);
+    const wsOut = outcomes.get('ws1');
+    expect(wsOut && 'body' in wsOut ? wsOut.body : '').not.toContain('BUILTIN_SECRET_XYZ');
+    expect(wsOut && 'body' in wsOut ? wsOut.body : '').toContain('frame-2');
+    expect(wsOut && 'wsCapturedFrameCount' in wsOut ? wsOut.wsCapturedFrameCount : 0).toBe(2);
+    expect(wsOut && 'wsFrameCount' in wsOut ? wsOut.wsFrameCount : 0).toBe(1);
+
+    // 无数据帧 WS 区分仍在连接 vs 已关闭
+    onNetRequest(t, { requestId: 'ws-empty', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/empty' } }, () => undefined);
+    const openOut = await collectNetworkBodies(t, ['ws-empty']);
+    expect(openOut.get('ws-empty')).toMatchObject({ code: 'still-loading' });
+    onNetWebSocketClosed(t, { requestId: 'ws-empty' }, () => undefined);
+    // clear ws-empty body preview if open? no, empty has closed line now; verify clear via purgeNetEntryMeta
+    expect((t.netAgentStreamBytes ?? 0) > 0).toBe(true);
+    t.netTimings = new Map([['ws1', { totalMs: 12 }]]);
+    purgeNetEntryMeta(t, 'ws1');
+    purgeNetEntryMeta(t, 'ws-empty');
+    expect(t.netAgentStreams?.size ?? 0).toBe(0);
+    expect(t.netAgentStreamBytes ?? 0).toBe(0);
+    expect(t.netTimings.size).toBe(0);
+    expect(t.netFinished.size).toBe(0);
+  });
+
+  it('B1/B-m3 流预算淘汰后 SSE 与 WS 均明确返回 body-dropped 且保留累计 capturedFrames', async () => {
+    const { onNetEventSourceMessage } = await import('./netCapture');
+    const t = tab();
+    onNetRequest(t, { requestId: 'sse1', type: 'EventSource', request: { method: 'GET', url: 'https://a.example/sse' } }, () => undefined);
+    onNetRequest(t, { requestId: 'wsCum', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/ws' } }, () => undefined);
+
+    onNetEventSourceMessage(t, { requestId: 'sse1', eventName: 'msg', data: 's'.repeat(600_000) }, () => undefined);
+    for (let i = 0; i < 3; i++) {
+      onNetWebSocketFrame(t, { requestId: 'wsCum', response: { opcode: 1, payloadData: `c${i}-${'y'.repeat(180_000)}` } }, 'received', () => undefined);
+    }
+    // 插入多个 WS 流触发总流预算淘汰（18 * 128KB > 2MB，淘汰最早的 sse1 与 wsCum 的帧）
+    for (let i = 0; i < 18; i++) {
+      const id = `wsBig-${i}`;
+      onNetRequest(t, { requestId: id, type: 'WebSocket', request: { method: 'GET', url: `wss://a.example/big/${i}` } }, () => undefined);
+      onNetWebSocketFrame(t, { requestId: id, response: { opcode: 1, payloadData: `b${i}-${'z'.repeat(130_000)}` } }, 'received', () => undefined);
+    }
+    await onNetFinished(t, { requestId: 'sse1' }, () => undefined);
+
+    const droppedOutcomes = await collectNetworkBodies(t, ['sse1', 'wsCum']);
+    expect(droppedOutcomes.get('sse1')).toMatchObject({ code: 'body-dropped' });
+    expect(droppedOutcomes.get('wsCum')).toMatchObject({ code: 'body-dropped' });
+
+    // 被淘汰后又收到 1 帧 → wsCapturedFrameCount 必须是累计 4，而非从 0 重计 1
+    onNetWebSocketFrame(t, { requestId: 'wsCum', response: { opcode: 1, payloadData: 'after-evict' } }, 'received', () => undefined);
+    const afterOutcomes = await collectNetworkBodies(t, ['wsCum']);
+    const wsCumOut = afterOutcomes.get('wsCum');
+    expect(wsCumOut && 'wsCapturedFrameCount' in wsCumOut ? wsCumOut.wsCapturedFrameCount : 0).toBe(4);
+    expect(wsCumOut && 'wsTruncated' in wsCumOut ? wsCumOut.wsTruncated : false).toBe(true);
+  });
+
+  it('B2 超长 postData 与 responseBody 先脱敏再裁剪，截断残尾不泄密', async () => {
+    const { applyResponseBody, applyPostData } = await import('./netBuffer');
+    const t = tab();
+    const hugeTail = 'x'.repeat(20_000);
+    onNetRequest(
+      t,
+      {
+        requestId: 'r-secret',
+        type: 'XHR',
+        request: {
+          method: 'POST',
+          url: 'https://a.example/login',
+          postData: `${hugeTail}{"password":"SECRET_BEFORE_SLICE","k":"cut`,
+        },
+      },
+      () => undefined,
+    );
+    expect(t.netLog[0]?.postData).not.toContain('SECRET_BEFORE_SLICE');
+
+    const resTarget = entry();
+    applyResponseBody(resTarget, `{"token":"VERY_LONG_SECRET_AT_CUT_EDGE${'9'.repeat(10_000)}`, 0, 200, true);
+    expect(resTarget.body).not.toContain('VERY_LONG_SECRET_AT_CUT_EDGE');
+
+    const postTarget = entry();
+    applyPostData(postTarget, '{"authorization":"Bearer my_unclosed_secret_token_near_end', true);
+    expect(postTarget.postData).not.toContain('my_unclosed_secret_token_near_end');
+  });
+
+  it('B-M1 淘汰或按 cutoff 清理后晚到 response/extraInfo 不会复活幽灵条目', async () => {
+    const { WebAgentBridgeHost } = await import('./webAgentBridgeHost');
+    const t = tab();
+    // 1) 环形淘汰 tombstone 拦截晚到响应与 body
+    for (let i = 0; i < NET_LOG_CAP + 5; i++) {
+      onNetRequest(t, { requestId: `r-${i}`, type: 'XHR', request: { method: 'GET', url: `https://a.example/${i}` } }, () => undefined);
+    }
+    onNetResponse(t, { requestId: 'r-0', response: { status: 200, headers: {} } }, () => undefined);
+    onNetExtraInfo(t, { requestId: 'r-0', headers: { Cookie: 'c=1' } }, 'req', () => undefined);
+    expect(t.netLog.some((e) => e.id === 'r-0')).toBe(false);
+
+    // 2) cutoff 局部清理后晚到事件不复活
+    const fullTab = Object.assign(t, {
+      id: 'tab-1',
+      url: 'https://a.example/',
+      title: 'T',
+      consoleErrors: [] as string[],
+      consoleErrorEntries: [] as Array<{ text: string; ts: number }>,
+      consoleLog: [],
+      netErrors: [] as string[],
+      netErrorEntries: [] as Array<{ text: string; ts: number }>,
+      debugPending: { console: [], network: [] },
+      debugWatch: false,
+    });
+    const host = new WebAgentBridgeHost({
+      groups: new Map([['s1', { activeTabId: 'tab-1', tabs: [fullTab] }]]),
+      send: () => undefined,
+      pushState: () => undefined,
+    } as never);
+    onNetRequest(t, { requestId: 'cutoff-id', type: 'XHR', request: { method: 'GET', url: 'https://a.example/old' } }, () => undefined);
+    t.netLog[t.netLog.length - 1]!.ts = 100;
+    onNetRequest(t, { requestId: 'keep-id', type: 'XHR', request: { method: 'GET', url: 'https://a.example/new' } }, () => undefined);
+    t.netLog[t.netLog.length - 1]!.ts = 300;
+    host.agentClearDebug('s1', 'tab-1', 'network', 200);
+    onNetResponse(t, { requestId: 'cutoff-id', response: { status: 200, headers: {} } }, () => undefined);
+    expect(t.netLog.some((e) => e.id === 'cutoff-id')).toBe(false);
+    expect(t.netLog.some((e) => e.id === 'keep-id')).toBe(true);
   });
 });

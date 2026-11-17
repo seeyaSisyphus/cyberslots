@@ -775,7 +775,14 @@ function ApprovalCard({
                     )}
                   </div>
                 )}
-                  {msg.browserAction.dataAccess.category === 'localStorage' && msg.browserAction.dataAccess.values === true && (
+                  {msg.browserAction.dataAccess.crossOriginHosts && msg.browserAction.dataAccess.crossOriginHosts.length > 0 && (
+                  <div className="rounded-md bg-warn/10 px-2 py-1 text-[11px] leading-4 text-warn">
+                    {t('browserDataAccessCrossOrigin', { hosts: msg.browserAction.dataAccess.crossOriginHosts.join(', ') })}
+                  </div>
+                )}
+                  {msg.browserAction.dataAccess.category !== 'console' &&
+                  msg.browserAction.dataAccess.category !== 'network' &&
+                  msg.browserAction.dataAccess.values === true && (
                   <div className="rounded-md bg-warn/10 px-2 py-1 text-[11px] leading-4 text-warn">{t('browserDataAccessStorageWarning')}</div>
                 )}
               </div>

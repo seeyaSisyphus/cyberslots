@@ -82,4 +82,18 @@ describe('maskSensitiveInlineText', () => {
     // 负对照：业务词不能被误伤
     expect(maskSensitiveInlineText('countryCode=CN')).toContain('CN');
   });
+
+  it('B2 截断残尾无闭合引号时仍脱敏敏感键对应值', () => {
+    const jsonCut = '{"access_token":"my_secret_prefix_cut_midway';
+    const maskedJson = maskSensitiveInlineText(jsonCut);
+    expect(maskedJson).not.toContain('my_secret_prefix_cut_midway');
+    expect(maskedJson).toBe('{"access_token":"my_s***********************');
+
+    const attrCut = "password='very_secret_password_tail";
+    const maskedAttr = maskSensitiveInlineText(attrCut);
+    expect(maskedAttr).not.toContain('very_secret_password_tail');
+
+    const safeCut = '{"message":"normal diagnostic message truncated';
+    expect(maskSensitiveInlineText(safeCut)).toBe(safeCut);
+  });
 });

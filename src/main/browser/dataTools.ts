@@ -19,7 +19,6 @@ import type { MockRequestHit } from "./mockRouteSpec";
 
 import {
   BUDGET,
-  cutText,
   maskSensitiveInlineText,
   redactErrorEntry,
   redactHeaders,
@@ -47,23 +46,54 @@ export interface ConsoleBufferSnapshot {
   console: readonly WebConsoleEntry[];
 }
 
+/** 单条网络请求的分阶段耗时与协议/优先级摘要（与 shared WebNetworkEntry 解耦）。 */
+export interface NetworkRequestTiming {
+  dnsMs?: number;
+  tcpMs?: number;
+  tlsMs?: number;
+  waitTtfbMs?: number;
+  downloadMs?: number;
+  totalMs?: number;
+  protocol?: string;
+  priority?: string;
+  encodedDataLength?: number;
+}
+
 /** `agentDebugSnapshot` 中 network 部分的最小结构（多余字段忽略）。 */
 export interface NetworkBufferSnapshot {
   url: string;
   title: string;
   network: readonly WebNetworkEntry[];
+  timings?: Record<string, NetworkRequestTiming>;
 }
 
 /** `agentStorageSnapshot` 的最小结构（entries = [key, value, chars]）。 */
 export interface StorageBufferSnapshot {
   origin: string;
   entries: ReadonlyArray<readonly [key: string, value: string, chars: number]>;
+  databases?: ReadonlyArray<{
+    name: string;
+    version: number;
+    stores: ReadonlyArray<{ name: string; keyPath: string | null; autoIncrement: boolean; indexes: string[] }>;
+  }>;
+  storageType?: string;
+  scanned?: number;
+  returned?: number;
+  hasMore?: boolean;
+  truncated?: boolean;
+  errors?: string[];
 }
 
 /** includeBody 时单条正文的取体结果：取到正文，或取不到的明确原因。
  *  `code` = `netBodyFetch` 失败码（日志摘要 `failures:{code:n}` 的唯一来源）。 */
 export type NetworkBodyOutcome =
-  | { body: string; base64Encoded: boolean }
+  | {
+      body: string;
+      base64Encoded: boolean;
+      wsFrameCount?: number;
+      wsCapturedFrameCount?: number;
+      wsTruncated?: boolean;
+    }
   | { unavailable: string; code?: string };
 
 /** 失败码计数（日志摘要用；未取体 → undefined，日志里不写空对象）。 */
@@ -79,12 +109,106 @@ export function countNetworkBodyFailures(
   return Object.keys(failures).length > 0 ? failures : undefined;
 }
 
-/** console/network 错误摘要共用出口：最近 20 条，逐条行内掩码 + URL 脱敏 + 限长。 */
+/** console/network 错误条目（带可选时间戳与元数据）。 */
+export interface ErrorEntryInput {
+  text: string;
+  ts?: number;
+  method?: string;
+  url?: string;
+  status?: number | string;
+}
+
+export interface ErrorEntriesFilter {
+  since?: number;
+  methodExclude?: readonly string[];
+  urlPattern?: string;
+}
+
+export interface ConsoleFilter {
+  since?: number;
+  level?: string;
+}
+
+export interface NetworkFilter {
+  since?: number;
+  method?: string;
+  urlPattern?: string;
+  resourceTypes?: readonly string[];
+}
+
+function matchGlob(hay: string, normPattern: string): boolean {
+  const segs = normPattern.split("*");
+  if (segs.length === 1) return hay.includes(normPattern);
+  const first = segs[0]!;
+  if (first && !hay.startsWith(first)) return false;
+  let pos = first.length;
+  const lastIdx = segs.length - 1;
+  for (let i = 1; i < lastIdx; i++) {
+    const seg = segs[i]!;
+    if (!seg) continue;
+    const idx = hay.indexOf(seg, pos);
+    if (idx < 0) return false;
+    pos = idx + seg.length;
+  }
+  const last = segs[lastIdx]!;
+  return !last || (hay.endsWith(last) && hay.length - last.length >= pos);
+}
+
+function matchSimplePattern(text: string, pattern: string): boolean {
+  const p = pattern.trim().toLowerCase().replace(/\*+/g, "*");
+  if (!p) return true;
+  const hay = text.toLowerCase();
+  if (matchGlob(hay, p)) return true;
+  if (p.startsWith("/")) {
+    try {
+      const u = new URL(text);
+      if (matchGlob((u.pathname + u.search).toLowerCase(), p)) return true;
+    } catch {
+      /* 非完整 URL，跳过 path 提取 */
+    }
+  }
+  return false;
+}
+
+/** console/network 错误摘要共用出口：过滤后最近 20 条，逐条行内掩码 + URL 脱敏 + 限长。 */
 export function formatErrorEntriesResult(
   snap: { url: string; title: string },
-  entries: readonly string[],
+  entries: ReadonlyArray<string | ErrorEntryInput>,
+  filter?: ErrorEntriesFilter,
 ): DataToolOutput {
-  const redacted = entries.slice(-20).map((entry) => redactErrorEntry(entry));
+  const normalized: ErrorEntryInput[] = entries.map((e) =>
+    typeof e === "string" ? { text: e } : e,
+  );
+  const excludeSet = filter?.methodExclude?.length
+    ? new Set(filter.methodExclude.map((m) => m.trim().toUpperCase()).filter(Boolean))
+    : undefined;
+  let legacyOmitted = 0;
+  const filtered = normalized.filter((item) => {
+    if (typeof filter?.since === "number" && Number.isFinite(filter.since)) {
+      if (typeof item.ts !== "number") {
+        legacyOmitted++;
+        return false;
+      }
+      if (item.ts < filter.since) return false;
+    }
+    if (excludeSet) {
+      const m = (item.method ?? item.text.split(/\s+/, 1)[0] ?? "").toUpperCase();
+      if (m && excludeSet.has(m)) return false;
+    }
+    if (filter?.urlPattern) {
+      const target = item.url ?? item.text;
+      if (!matchSimplePattern(target, filter.urlPattern)) return false;
+    }
+    return true;
+  });
+  const sliced = filtered.slice(-20);
+  const redacted = sliced.map((entry) => redactErrorEntry(entry.text));
+  const hasAnyTs = sliced.some((e) => typeof e.ts === "number");
+  const items = sliced.map((e, i) => ({
+    text: redacted[i]!,
+    ...(typeof e.ts === "number" ? { ts: e.ts } : {}),
+  }));
+  const maxTs = sliced.reduce((acc, e) => (typeof e.ts === "number" && e.ts > acc ? e.ts : acc), 0);
   return {
     count: redacted.length,
     text: JSON.stringify(
@@ -93,6 +217,8 @@ export function formatErrorEntriesResult(
         title: snap.title,
         count: redacted.length,
         entries: redacted,
+        ...(hasAnyTs ? { items, nextSince: maxTs > 0 ? maxTs : Date.now() } : {}),
+        ...(legacyOmitted > 0 ? { legacyOmitted } : {}),
       },
       null,
       2,
@@ -100,20 +226,50 @@ export function formatErrorEntriesResult(
   };
 }
 
-/** console 缓冲 → agent JSON：取最近 limit 条；正文 URL 脱敏（full 档）+ 行内密钥掩码、
+function redactConsoleSource(raw: string): string {
+  const m = /^(https?:\/\/[^/]+\/.*):(\d+(?::\d+)?)$/.exec(raw);
+  if (m) {
+    const base = m[1]!;
+    const suffix = m[2]!;
+    // 仅当末尾确实为 :line:col，或 base 本身不含 ?query / #hash（路径级 :line）时拆出位置后缀，防止 ?token=abc:123 绕过脱敏
+    if (suffix.includes(":") || (!base.includes("?") && !base.includes("#"))) {
+      return `${redactUrlForTool(base)}:${suffix}`;
+    }
+  }
+  return redactUrlForTool(raw);
+}
+
+/** console 缓冲 → agent JSON：按 since/level 过滤后取最近 limit 条；正文 URL 脱敏（full 档）+ 行内密钥掩码、
  *  source 脱敏。 */
 export function formatConsoleResult(
   snap: ConsoleBufferSnapshot,
   limit: number,
+  filter?: ConsoleFilter,
 ): DataToolOutput {
-  const entries = snap.console.slice(-limit).map((e) => ({
-    id: e.id,
-    level: e.level,
-    text: redactTextUrls(maskSensitiveInlineText(e.text), "full"),
-    source:
-      typeof e.source === "string" ? redactUrlForTool(e.source) : undefined,
-    ts: e.ts,
-  }));
+  const levelFilter = typeof filter?.level === "string" && filter.level.trim() ? filter.level.trim().toLowerCase() : undefined;
+  const filtered = snap.console.filter((e) => {
+    if (typeof filter?.since === "number" && Number.isFinite(filter.since) && e.ts < filter.since) return false;
+    if (levelFilter && e.level.toLowerCase() !== levelFilter) return false;
+    return true;
+  });
+  const entries = filtered.slice(-limit).map((e) => {
+    const ext = e as typeof e & { mappedSource?: string; mappedStack?: string[] };
+    return {
+      id: e.id,
+      level: e.level,
+      text: maskSensitiveInlineText(redactTextUrls(e.text, "full")),
+      source:
+        typeof e.source === "string" ? redactConsoleSource(e.source) : undefined,
+      ...(ext.mappedSource
+        ? { mappedSource: maskSensitiveInlineText(redactTextUrls(ext.mappedSource, "full")) }
+        : {}),
+      ...(ext.mappedStack?.length
+        ? { mappedStack: ext.mappedStack.map((s) => maskSensitiveInlineText(redactTextUrls(s, "full"))) }
+        : {}),
+      ts: e.ts,
+    };
+  });
+  const maxTs = entries.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
   return {
     count: entries.length,
     text: JSON.stringify(
@@ -121,6 +277,7 @@ export function formatConsoleResult(
         url: redactUrlForTool(snap.url),
         title: snap.title,
         count: entries.length,
+        ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         entries,
       },
       null,
@@ -154,16 +311,45 @@ export function mockHitForNetworkEntry(
 /** network 缓冲 → agent JSON：取最近 limit 条；URL/头/postData 脱敏。
  *  `includeBody` 时逐条挂 `body`（base64 就地解码 + 行内密钥掩码 + URL 脱敏 + 按 BUDGET 截断）
  *  或 `bodyUnavailable`（取体失败/未提供的原因文案，统一走 redactErrorEntry 出口）。 */
+export function filterNetworkEntries(
+  network: readonly WebNetworkEntry[],
+  filter?: NetworkFilter,
+): WebNetworkEntry[] {
+  const methodFilter = typeof filter?.method === "string" && filter.method.trim()
+    ? filter.method.trim().toUpperCase()
+    : undefined;
+  const typeFilter = filter?.resourceTypes?.length
+    ? new Set(filter.resourceTypes.map((t) => t.trim().toLowerCase()).filter(Boolean))
+    : undefined;
+  return network.filter((e) => {
+    if (typeof filter?.since === "number" && Number.isFinite(filter.since) && e.ts < filter.since) return false;
+    if (methodFilter && e.method.toUpperCase() !== methodFilter) return false;
+    if (filter?.urlPattern && !matchSimplePattern(e.url, filter.urlPattern)) return false;
+    if (typeFilter && !typeFilter.has((e.type || "other").toLowerCase())) return false;
+    return true;
+  });
+}
+
+export interface NetworkResultMeta {
+  crossOriginFilteredCount?: number;
+  crossOriginFilteredHosts?: string[];
+}
+
 export function formatNetworkResult(
   snap: NetworkBufferSnapshot,
   limit: number,
   includeBody: boolean,
   bodies?: ReadonlyMap<string, NetworkBodyOutcome> | null,
   mockHits?: readonly MockRequestHit[],
+  filter?: NetworkFilter,
+  meta?: NetworkResultMeta,
 ): DataToolOutput {
   const entries: Array<Record<string, unknown>> = [];
   const consumedHits = new Set<MockRequestHit>();
-  for (const e of snap.network.slice(-limit)) {
+  const filtered = filter ? filterNetworkEntries(snap.network, filter) : snap.network;
+  const sliced = filtered.slice(-limit);
+  for (const e of sliced) {
+    const timing = snap.timings?.[e.id];
     const entry: Record<string, unknown> = {
       id: e.id,
       method: e.method,
@@ -175,6 +361,7 @@ export function formatNetworkResult(
       resHeaders: redactHeaders(e.resHeaders),
       postData: redactPostDataLike(e.postData),
       bodyTruncated: e.bodyTruncated,
+      ...(timing ? { timings: timing } : {}),
       ts: e.ts,
     };
     const mockHit = mockHitForNetworkEntry(e, mockHits, consumedHits);
@@ -192,12 +379,28 @@ export function formatNetworkResult(
           : outcome.body;
         // 脱敏必须**先于**截断：否则密钥/URL query 可能落在截断点之后被原样漏出；
         // bodyTruncated 仍按原文真实长度（脱敏会缩短正文，不能用脱敏后的长度判）。
-        const redacted = redactTextUrls(
-          maskSensitiveInlineText(cutText(text, BUDGET.networkBodyMaxChars * 4)),
-          "full",
-        );
+        const redacted = redactTextUrls(maskSensitiveInlineText(text), "full");
         entry.body = truncate(redacted, BUDGET.networkBodyMaxChars);
-        entry.bodyTruncated = text.length > BUDGET.networkBodyMaxChars;
+        entry.bodyTruncated =
+          text.length > BUDGET.networkBodyMaxChars ||
+          e.bodyTruncated === true ||
+          outcome.wsTruncated === true;
+        if (e.type.toLowerCase() === "websocket") {
+          if (typeof outcome.wsFrameCount === "number") {
+            entry.wsFrameCount = outcome.wsFrameCount;
+            if (
+              typeof outcome.wsCapturedFrameCount === "number" &&
+              outcome.wsCapturedFrameCount !== outcome.wsFrameCount
+            ) {
+              entry.wsCapturedFrameCount = outcome.wsCapturedFrameCount;
+            }
+          } else {
+            const frameMatches = text.match(
+              /^\[(sent|received)\]\s(?:Text|Binary|Ping|Pong|Close|Continuation|opcode=\d+|frame)(?:\s|$)/gm,
+            );
+            entry.wsFrameCount = frameMatches ? frameMatches.length : 0;
+          }
+        }
       } else {
         entry.bodyUnavailable = redactErrorEntry(
           (outcome && "unavailable" in outcome && outcome.unavailable) || NETWORK_BODY_UNAVAILABLE_TEXT,
@@ -206,6 +409,7 @@ export function formatNetworkResult(
     }
     entries.push(entry);
   }
+  const maxTs = sliced.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
   return {
     count: entries.length,
     text: JSON.stringify(
@@ -213,6 +417,15 @@ export function formatNetworkResult(
         url: redactUrlForTool(snap.url),
         title: snap.title,
         count: entries.length,
+        ...(maxTs > 0 ? { nextSince: maxTs } : {}),
+        ...(meta?.crossOriginFilteredCount
+          ? {
+              crossOriginFilteredCount: meta.crossOriginFilteredCount,
+              ...(meta.crossOriginFilteredHosts?.length
+                ? { crossOriginFilteredHosts: meta.crossOriginFilteredHosts }
+                : {}),
+            }
+          : {}),
         entries,
       },
       null,
@@ -221,7 +434,7 @@ export function formatNetworkResult(
   };
 }
 
-/** localStorage 缓冲 → agent JSON：`values=false` 时不回传 value（只给 key/chars）。 */
+/** localStorage/sessionStorage/Cookies/IndexedDB 缓冲 → agent JSON：`values=false` 时不回传 value（只给 key/chars）。 */
 export function formatStorageResult(
   snap: StorageBufferSnapshot,
   values: boolean,
@@ -229,12 +442,24 @@ export function formatStorageResult(
   const entries = snap.entries.map(([key, value, chars]) => ({
     key,
     chars,
-    ...(values ? { value } : {}),
+    ...(values ? { value, ...(chars > value.length ? { valueTruncated: true } : {}) } : {}),
   }));
   return {
     count: entries.length,
     text: JSON.stringify(
-      { origin: snap.origin, count: entries.length, values, entries },
+      {
+        origin: snap.origin,
+        ...(snap.storageType ? { storageType: snap.storageType } : {}),
+        ...(snap.databases ? { databases: snap.databases } : {}),
+        count: entries.length,
+        ...(snap.scanned !== undefined ? { scanned: snap.scanned } : {}),
+        ...(snap.returned !== undefined ? { returned: snap.returned } : {}),
+        ...(snap.hasMore ? { hasMore: true } : {}),
+        ...(snap.truncated ? { truncated: true } : {}),
+        ...(snap.errors?.length ? { errors: snap.errors } : {}),
+        values,
+        entries,
+      },
       null,
       2,
     ),

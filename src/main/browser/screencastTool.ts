@@ -1,0 +1,735 @@
+/**
+ * screencastTool —— `screencast_start` / `screencast_stop` 交互录像导出（Deliverable 8）。
+ *
+ * 复用 `BrowserScreencast` 的 CDP 推流与离屏轮询兜底链路，独立维护在 `ref.recording`，
+ * 与手机端远程观测流 `this.screencasts` 互不抢占。
+ *
+ * 导出格式：
+ *  - `html`（默认）：零外部依赖的自包含交互式视频回放器（含时间轴拖动/倍速/逐帧步进）
+ *  - `mjpeg`：标准 multipart Motion-JPEG 流
+ *  - `frames`：目录形式（`frame-0001.jpg ...` + `manifest.json`）
+ *  - `mp4` / `webm`：探测系统 `ffmpeg` 编码；若本机未安装 `ffmpeg`，自动降级生成同源 `.html`
+ *    回放器并明确标注 `fallbackReason`。
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, extname, join } from "node:path";
+
+import type { Page } from "playwright-core";
+
+import { pathBaseName } from "@shared/remote";
+import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastProfile } from "./browserScreencast";
+import type { BrowserToolDef } from "./policy";
+import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
+import type { PageRef } from "./pageRef";
+
+export type RecordingFormat = "html" | "mjpeg" | "mp4" | "webm" | "frames";
+
+const MAX_RECORDING_FRAMES = 600;
+const MAX_RECORDING_BYTES = 64 * 1024 * 1024;
+const FFMPEG_TIMEOUT_MS = 25_000;
+
+export interface AgentRecordingFrame {
+  data: Buffer;
+  ts: number;
+  width: number;
+  height: number;
+  url?: string;
+}
+
+export interface AgentRecordingSession {
+  cast: BrowserScreencast;
+  page: Page;
+  startedAt: number;
+  profile: ScreencastProfile;
+  frames: AgentRecordingFrame[];
+  totalBytes: number;
+  droppedFrames: number;
+  defaultFilePath?: string;
+  defaultFormat: RecordingFormat;
+  explicitStartFormat?: boolean;
+  activeChild?: ChildProcess;
+  disposed?: boolean;
+  stopping?: boolean;
+  abortEncode?: () => void;
+  stop: () => Promise<void>;
+}
+
+export type SavePathAdmitter = (
+  candidatePath: string,
+  allowDirectory?: boolean,
+  requireDirectory?: boolean,
+) => { ok: true; realPath: string } | { ok: false; reason: string };
+
+export interface ScreencastToolHost {
+  rectByUid: (
+    ref: PageRef,
+    page: Page,
+    uid: number,
+  ) => Promise<{ x: number; y: number; width: number; height: number } | undefined>;
+  pointerCoords: (ref: PageRef, args: Record<string, unknown>) => { x: number; y: number };
+}
+
+export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
+  name: "screencast_start",
+  tier: "write",
+  description:
+    "Start recording the current browser page into buffered frames (using CDP screencast with offscreen fallback). Call screencast_stop to export the video or interactive replay.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      format: {
+        type: "string",
+        enum: ["html", "mjpeg", "mp4", "webm", "frames"],
+        description:
+          "Export format when stopped: 'html' (self-contained offline player, default), 'mjpeg', 'mp4' / 'webm' (uses system ffmpeg if available, else falls back to html), or 'frames'.",
+      },
+      filePath: {
+        type: "string",
+        description: "Optional output path inside workspace, downloads, or browser payload dir.",
+      },
+      maxWidth: { type: "integer", minimum: 160, maximum: 3840, description: "Max frame width (default 1280)." },
+      maxHeight: { type: "integer", minimum: 120, maximum: 2160, description: "Max frame height (default 800)." },
+      quality: { type: "integer", minimum: 10, maximum: 100, description: "JPEG frame quality 10-100 (default 70)." },
+      intervalMs: { type: "integer", minimum: 50, maximum: 5000, description: "Minimum ms between frames (default 200)." },
+      showOverlay: { type: "boolean", description: "Render visual action highlights during recording (default true)." },
+    },
+  },
+};
+
+export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
+  name: "screencast_stop",
+  tier: "write",
+  description:
+    "Stop the active page recording and export the video/replay artifact to filePath (or the session browser-payloads directory).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      filePath: {
+        type: "string",
+        description: "Optional output file/directory path inside workspace, downloads, or browser payload dir.",
+      },
+      format: {
+        type: "string",
+        enum: ["html", "mjpeg", "mp4", "webm", "frames"],
+        description: "Override export format (defaults to format inferred from filePath or screencast_start).",
+      },
+    },
+  },
+};
+
+function isRecordingFormat(raw: unknown): raw is RecordingFormat {
+  return raw === "html" || raw === "mjpeg" || raw === "mp4" || raw === "webm" || raw === "frames";
+}
+
+export function inferRecordingFormat(filePath: string | undefined, explicitFormat: unknown): RecordingFormat {
+  if (isRecordingFormat(explicitFormat)) return explicitFormat;
+  if (filePath) {
+    const ext = extname(filePath).toLowerCase();
+    if (ext === ".mp4") return "mp4";
+    if (ext === ".webm") return "webm";
+    if (ext === ".mjpeg" || ext === ".mjpg") return "mjpeg";
+    if (ext === ".html" || ext === ".htm") return "html";
+    if (!ext) return "frames";
+  }
+  return "html";
+}
+
+export function validateScreencastStartArgs(args: Record<string, unknown>): string | undefined {
+  if (args.format !== undefined && !isRecordingFormat(args.format)) {
+    return "screencast_start 的 format 需为 html/mjpeg/mp4/webm/frames";
+  }
+  if (
+    args.filePath !== undefined &&
+    (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
+  ) {
+    return "screencast_start 的 filePath 需为非空合法路径";
+  }
+  const intRange = (val: unknown, name: string, min: number, max: number): string | undefined => {
+    if (val === undefined) return undefined;
+    if (typeof val !== "number" || !Number.isInteger(val) || val < min || val > max) {
+      return `screencast_start 的 ${name} 需为 ${min}-${max} 的整数`;
+    }
+    return undefined;
+  };
+  return (
+    intRange(args.maxWidth, "maxWidth", 160, 3840) ??
+    intRange(args.maxHeight, "maxHeight", 120, 2160) ??
+    intRange(args.quality, "quality", 10, 100) ??
+    intRange(args.intervalMs, "intervalMs", 50, 5000) ??
+    (args.showOverlay !== undefined && typeof args.showOverlay !== "boolean"
+      ? "screencast_start 的 showOverlay 需要布尔值"
+      : undefined)
+  );
+}
+
+export function validateScreencastStopArgs(args: Record<string, unknown>): string | undefined {
+  if (args.format !== undefined && !isRecordingFormat(args.format)) {
+    return "screencast_stop 的 format 需为 html/mjpeg/mp4/webm/frames";
+  }
+  if (
+    args.filePath !== undefined &&
+    (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
+  ) {
+    return "screencast_stop 的 filePath 需为非空合法路径";
+  }
+  return undefined;
+}
+
+export function summarizeScreencastArgs(toolName: string, args: Record<string, unknown>): string {
+  const fmt = typeof args.format === "string" ? args.format : undefined;
+  const path = typeof args.filePath === "string" && args.filePath.trim() ? args.filePath.trim() : undefined;
+  const extra = [fmt, path ? `file=${pathBaseName(path)}` : undefined].filter(Boolean).join(" ");
+  if (toolName === "screencast_start") {
+    return extra ? `开始录制页面视频（${extra}）` : "开始录制页面视频";
+  }
+  return extra ? `停止录制并导出视频（${extra}）` : "停止录制并导出视频";
+}
+
+function decimateFrames(frames: AgentRecordingFrame[]): { kept: AgentRecordingFrame[]; bytes: number; dropped: number } {
+  // 隔帧抽样保留首帧与最新帧，避免超长录制丢光开头上下文
+  const kept: AgentRecordingFrame[] = [];
+  let bytes = 0;
+  let dropped = 0;
+  for (let i = 0; i < frames.length; i++) {
+    if (i === 0 || i === frames.length - 1 || i % 2 === 0) {
+      const f = frames[i]!;
+      kept.push(f);
+      bytes += f.data.byteLength;
+    } else {
+      dropped++;
+    }
+  }
+  return { kept, bytes, dropped };
+}
+
+function appendFrameBounded(rec: AgentRecordingSession, frame: AgentRecordingFrame): void {
+  rec.frames.push(frame);
+  rec.totalBytes += frame.data.byteLength;
+  while (rec.frames.length > MAX_RECORDING_FRAMES || rec.totalBytes > MAX_RECORDING_BYTES) {
+    if (rec.frames.length <= 2) {
+      while (rec.frames.length > 1 && rec.totalBytes > MAX_RECORDING_BYTES) {
+        const removed = rec.frames.shift();
+        if (removed) {
+          rec.totalBytes -= removed.data.byteLength;
+          rec.droppedFrames++;
+        }
+      }
+      break;
+    }
+    const { kept, bytes, dropped } = decimateFrames(rec.frames);
+    rec.frames = kept;
+    rec.totalBytes = bytes;
+    rec.droppedFrames += dropped;
+  }
+}
+
+export function renderHtmlReplay(frames: readonly AgentRecordingFrame[], startedAt: number): string {
+  const metaFrames = frames.map((f) => ({
+    t: Math.max(0, f.ts - startedAt),
+    w: f.width,
+    h: f.height,
+    u: f.url ?? "",
+    d: f.data.toString("base64"),
+  }));
+  const payload = JSON.stringify(metaFrames)
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CyberSlots Screencast Replay (${frames.length} frames)</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #111318; color: #e5e7eb; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 16px; box-sizing: border-box; }
+  .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; width: min(1280px, 100%); flex-wrap: wrap; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-weight: 600; }
+  input[type=range] { flex: 1; min-width: 180px; }
+  .stage { width: min(1280px, 100%); background: #000; border-radius: 8px; overflow: hidden; box-shadow: 0 12px 32px rgba(0,0,0,.5); display: flex; justify-content: center; }
+  img { max-width: 100%; height: auto; display: block; }
+  .meta { font-size: 12px; color: #9ca3af; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="toggle">Pause</button>
+  <button id="prev">-1</button>
+  <button id="next">+1</button>
+  <input id="scrub" type="range" min="0" max="${Math.max(0, frames.length - 1)}" value="0" />
+  <span class="meta" id="info"></span>
+</div>
+<div class="stage"><img id="view" alt="screencast frame" /></div>
+<script>
+const FRAMES = ${payload};
+let idx = 0, playing = true, timer = null;
+const view = document.getElementById('view');
+const scrub = document.getElementById('scrub');
+const info = document.getElementById('info');
+const toggle = document.getElementById('toggle');
+function show(i) {
+  if (!FRAMES.length) return;
+  idx = ((i % FRAMES.length) + FRAMES.length) % FRAMES.length;
+  const f = FRAMES[idx];
+  view.src = 'data:image/jpeg;base64,' + f.d;
+  scrub.value = String(idx);
+  info.textContent = (idx + 1) + '/' + FRAMES.length + ' · ' + (f.t / 1000).toFixed(2) + 's · ' + f.w + 'x' + f.h + (f.u ? ' · ' + f.u : '');
+}
+function tick() {
+  if (!playing || FRAMES.length <= 1) return;
+  const cur = FRAMES[idx], nxt = FRAMES[(idx + 1) % FRAMES.length];
+  const delay = idx + 1 < FRAMES.length ? Math.max(40, Math.min(1000, nxt.t - cur.t)) : 800;
+  timer = setTimeout(() => { show(idx + 1); tick(); }, delay);
+}
+toggle.onclick = () => { playing = !playing; toggle.textContent = playing ? 'Pause' : 'Play'; if (timer) clearTimeout(timer); if (playing) tick(); };
+document.getElementById('prev').onclick = () => { playing = false; toggle.textContent = 'Play'; if (timer) clearTimeout(timer); show(idx - 1); };
+document.getElementById('next').onclick = () => { playing = false; toggle.textContent = 'Play'; if (timer) clearTimeout(timer); show(idx + 1); };
+scrub.oninput = () => { playing = false; toggle.textContent = 'Play'; if (timer) clearTimeout(timer); show(Number(scrub.value)); };
+show(0);
+if (playing) tick();
+</script>
+</body>
+</html>`;
+}
+
+export function buildMjpegBuffer(frames: readonly AgentRecordingFrame[]): Buffer {
+  const parts: Buffer[] = [];
+  for (const f of frames) {
+    const header = Buffer.from(
+      `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${f.data.byteLength}\r\n\r\n`,
+      "ascii",
+    );
+    parts.push(header, f.data, Buffer.from("\r\n", "ascii"));
+  }
+  return Buffer.concat(parts);
+}
+
+async function writeFfmpegFrames(
+  stdin: NodeJS.WritableStream | null,
+  frames: readonly AgentRecordingFrame[],
+  isSettled: () => boolean,
+): Promise<void> {
+  if (!stdin) return;
+  for (const f of frames) {
+    if (isSettled()) return;
+    if (!stdin.write(f.data)) {
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          stdin.off("drain", done);
+          stdin.off("error", done);
+          stdin.off("close", done);
+          resolve();
+        };
+        stdin.once("drain", done);
+        stdin.once("error", done);
+        stdin.once("close", done);
+      });
+    }
+  }
+  if (!isSettled()) stdin.end();
+}
+
+function encodeWithFfmpeg(
+  session: AgentRecordingSession,
+  frames: readonly AgentRecordingFrame[],
+  format: "mp4" | "webm",
+  targetPath: string,
+  fps: number,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tmpOut = join(
+      dirname(targetPath),
+      `.cs-rec-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.${format}`,
+    );
+    const cleanupTmp = (): void => {
+      try {
+        rmSync(tmpOut, { force: true });
+      } catch {
+        /* ignore */
+      }
+    };
+    const codecArgs =
+      format === "mp4"
+        ? ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+        : ["-c:v", "libvpx-vp9", "-b:v", "1M"];
+    const args = [
+      "-y",
+      "-f",
+      "image2pipe",
+      "-vcodec",
+      "mjpeg",
+      "-framerate",
+      String(fps),
+      "-i",
+      "-",
+      ...codecArgs,
+      tmpOut,
+    ];
+    let settled = false;
+    const child = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+    session.activeChild = child;
+    child.stdin?.on("error", () => undefined);
+    let stderr = "";
+    const finishAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      session.activeChild = undefined;
+      session.abortEncode = undefined;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      cleanupTmp();
+      reject(new Error("录制已中止"));
+    };
+    session.abortEncode = finishAbort;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      session.activeChild = undefined;
+      session.abortEncode = undefined;
+      child.kill("SIGKILL");
+      cleanupTmp();
+      reject(new Error("ffmpeg encoding timed out"));
+    }, FFMPEG_TIMEOUT_MS);
+
+    if (session.disposed) {
+      finishAbort();
+      return;
+    }
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 1024) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      session.activeChild = undefined;
+      session.abortEncode = undefined;
+      cleanupTmp();
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      session.activeChild = undefined;
+      session.abortEncode = undefined;
+      if (session.disposed) {
+        cleanupTmp();
+        reject(new Error("录制已中止"));
+        return;
+      }
+      if (code === 0) {
+        try {
+          const lst = lstatSync(targetPath);
+          if (lst.isSymbolicLink() || !lst.isFile()) {
+            cleanupTmp();
+            reject(new Error("目标路径不是普通文件"));
+            return;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            cleanupTmp();
+            reject(err);
+            return;
+          }
+        }
+        try {
+          renameSync(tmpOut, targetPath);
+          resolve();
+        } catch (err) {
+          cleanupTmp();
+          reject(err);
+        }
+      } else {
+        cleanupTmp();
+        reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`));
+      }
+    });
+    void writeFfmpegFrames(child.stdin, frames, () => settled);
+  });
+}
+
+function defaultOutputPath(sessionId: string, format: RecordingFormat, defaultSaveDir?: string): string {
+  const safeSid = sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon";
+  const dir = defaultSaveDir ?? join(tmpdir(), "cyberslots-browser-recordings", safeSid);
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const rand = randomBytes(2).toString("hex");
+  const ext = format === "frames" ? "frames" : format;
+  return join(dir, `screencast-${stamp}-${rand}.${ext}`);
+}
+
+export async function runScreencastStart(
+  host: ScreencastToolHost,
+  sessionId: string,
+  ref: PageRef,
+  page: Page,
+  args: Record<string, unknown>,
+  approvedSavePath?: string,
+): Promise<PageToolResult> {
+  if (ref.recording) {
+    return textResult("当前会话已有录制进行中，请先调用 screencast_stop 导出或结束当前录制", true);
+  }
+  const profile: ScreencastProfile = {
+    maxWidth: typeof args.maxWidth === "number" ? args.maxWidth : 1280,
+    maxHeight: typeof args.maxHeight === "number" ? args.maxHeight : 800,
+    quality: typeof args.quality === "number" ? args.quality : 70,
+    intervalMs: typeof args.intervalMs === "number" ? args.intervalMs : 200,
+  };
+  const explicitStartFormat = isRecordingFormat(args.format);
+  const format = inferRecordingFormat(approvedSavePath, args.format);
+  const startedAt = Date.now();
+  const session: AgentRecordingSession = {
+    cast: undefined as unknown as BrowserScreencast,
+    page,
+    startedAt,
+    profile,
+    frames: [],
+    totalBytes: 0,
+    droppedFrames: 0,
+    defaultFilePath: approvedSavePath,
+    defaultFormat: format,
+    explicitStartFormat,
+    stop: async () => undefined,
+  };
+
+  const cast = new BrowserScreencast(
+    {
+      resolvePage: async () => page,
+      getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(page.url()) }),
+      ...(args.showOverlay === false
+        ? {}
+        : {
+            overlay: {
+              origin: ref.origin,
+              uidBox: (p, uid) => host.rectByUid(ref, p, uid),
+              point: (a) => host.pointerCoords(ref, a),
+            },
+          }),
+    },
+    profile,
+    (frame) => {
+      if (ref.recording !== session || session.stopping || session.disposed) return;
+      appendFrameBounded(session, {
+        data: Buffer.from(frame.data, "base64"),
+        ts: Date.now(),
+        width: frame.width,
+        height: frame.height,
+        url: frame.url,
+      });
+    },
+    () => undefined,
+  );
+  session.cast = cast;
+  session.stop = () => cast.stop();
+  ref.recording = session;
+  try {
+    await cast.start();
+  } catch (err) {
+    if (ref.recording === session) ref.recording = undefined;
+    await cast.stop().catch(() => undefined);
+    return textResult(`启动录制失败：${err instanceof Error ? err.message : String(err)}`, true);
+  }
+  if (session.disposed || ref.recording !== session) {
+    if (ref.recording === session) ref.recording = undefined;
+    await cast.stop().catch(() => undefined);
+    return textResult("录制启动期间会话已关闭或切换，动作已中止", true);
+  }
+
+  return textResult(
+    JSON.stringify({
+      recording: true,
+      startedAt,
+      format,
+      profile,
+    }),
+  );
+}
+
+export async function runScreencastStop(
+  sessionId: string,
+  ref: PageRef,
+  args: Record<string, unknown>,
+  approvedSavePath?: string,
+  defaultSaveDir?: string,
+  admitFinalSave?: SavePathAdmitter,
+): Promise<PageToolResult> {
+  const session = ref.recording;
+  if (!session) {
+    return textResult("当前没有进行中的录制，请先调用 screencast_start", true);
+  }
+  if (session.stopping) {
+    return textResult("当前录制正在停止与导出，请稍后再试", true);
+  }
+  session.stopping = true;
+  try {
+    await session.cast.stop().catch(() => undefined);
+    if (session.disposed) {
+      return textResult("录制导出已因会话回收或页签关闭而中止", true);
+    }
+
+    if (session.frames.length === 0 && !session.page.isClosed()) {
+      try {
+        const buf = await (
+          session.page as unknown as {
+            screenshot?: (opts: { type: "jpeg"; quality: number }) => Promise<Buffer>;
+          }
+        ).screenshot?.({ type: "jpeg", quality: session.profile.quality });
+        if (session.disposed) {
+          return textResult("录制导出已因会话回收或页签关闭而中止", true);
+        }
+        if (buf && buf.byteLength > 0) {
+          const size = jpegSize(buf);
+          session.frames.push({
+            data: buf,
+            ts: Date.now(),
+            width: size?.width ?? session.profile.maxWidth,
+            height: size?.height ?? session.profile.maxHeight,
+            url: redactUrlForMeta(session.page.url()),
+          });
+        }
+      } catch {
+        /* 兜底单帧失败则继续判空 */
+      }
+    }
+    if (session.disposed) {
+      return textResult("录制导出已因会话回收或页签关闭而中止", true);
+    }
+    if (session.frames.length === 0) {
+      return textResult("录制结束，但未捕获到任何画面帧", true);
+    }
+
+    const chosenPath = approvedSavePath ?? session.defaultFilePath;
+    let format: RecordingFormat = isRecordingFormat(args.format)
+      ? args.format
+      : approvedSavePath
+        ? inferRecordingFormat(approvedSavePath, undefined)
+        : session.explicitStartFormat
+          ? session.defaultFormat
+          : chosenPath
+            ? inferRecordingFormat(chosenPath, undefined)
+            : session.defaultFormat;
+
+    const admitOrFallback = (
+      candidate: string,
+      allowDir: boolean,
+      hasUserPath: boolean,
+      requireDir = false,
+    ): { ok: true; path: string } | { ok: false; reason: string } => {
+      if (!hasUserPath || !admitFinalSave) return { ok: true, path: candidate };
+      const v = admitFinalSave(candidate, allowDir, requireDir);
+      return v.ok ? { ok: true, path: v.realPath } : { ok: false, reason: v.reason };
+    };
+
+    let outPath = chosenPath ?? defaultOutputPath(sessionId, format, defaultSaveDir);
+    if (chosenPath) {
+      const check = admitOrFallback(outPath, format === "frames", true, format === "frames");
+      if (!check.ok) return textResult(`保存录制文件被拒绝（${check.reason}）`, true);
+      outPath = check.path;
+    }
+    let fallbackReason: string | undefined;
+
+    const durationMs = Math.max(0, (session.frames[session.frames.length - 1]?.ts ?? Date.now()) - session.startedAt);
+    const fps = Math.max(1, Math.min(30, Math.round(1000 / Math.max(33, session.profile.intervalMs))));
+
+    if (format === "mp4" || format === "webm") {
+      mkdirSync(dirname(outPath), { recursive: true });
+      try {
+        await encodeWithFfmpeg(session, session.frames, format, outPath, fps);
+      } catch (err) {
+        if (session.disposed) {
+          return textResult("录制导出已因会话回收或页签关闭而中止", true);
+        }
+        fallbackReason = `ffmpeg 编码不可用（${err instanceof Error ? err.message : String(err)}），已自动降级为独立 HTML 回放器`;
+        format = "html";
+        const htmlCandidate = /\.(mp4|webm)$/i.test(outPath) ? outPath.replace(/\.(mp4|webm)$/i, ".html") : `${outPath}.html`;
+        if (chosenPath) {
+          const htmlCheck = admitOrFallback(htmlCandidate, false, true);
+          if (!htmlCheck.ok) {
+            return textResult(`ffmpeg 编码失败且降级 HTML 保存被拒绝（${htmlCheck.reason}）`, true);
+          }
+          outPath = htmlCheck.path;
+        } else {
+          outPath = htmlCandidate;
+        }
+      }
+    }
+
+    if (session.disposed) {
+      return textResult("录制导出已因会话回收或页签关闭而中止", true);
+    }
+
+    if (format === "html") {
+      writeAtomicBinary(outPath, Buffer.from(renderHtmlReplay(session.frames, session.startedAt), "utf8"));
+    } else if (format === "mjpeg") {
+      writeAtomicBinary(outPath, buildMjpegBuffer(session.frames));
+    } else if (format === "frames") {
+      mkdirSync(outPath, { recursive: true });
+      const manifest: Array<{ file: string; ts: number; width: number; height: number; url?: string }> = [];
+      for (let i = 0; i < session.frames.length; i++) {
+        const f = session.frames[i]!;
+        const name = `frame-${String(i + 1).padStart(4, "0")}.jpg`;
+        let framePath = join(outPath, name);
+        if (chosenPath) {
+          const v = admitOrFallback(framePath, false, true);
+          if (!v.ok) return textResult(`保存帧文件被拒绝（${v.reason}）`, true);
+          framePath = v.path;
+        }
+        writeAtomicBinary(framePath, f.data);
+        manifest.push({ file: name, ts: f.ts, width: f.width, height: f.height, ...(f.url ? { url: f.url } : {}) });
+      }
+      let manifestPath = join(outPath, "manifest.json");
+      if (chosenPath) {
+        const mv = admitOrFallback(manifestPath, false, true);
+        if (!mv.ok) return textResult(`保存录制清单被拒绝（${mv.reason}）`, true);
+        manifestPath = mv.path;
+      }
+      writeAtomicBinary(
+        manifestPath,
+        Buffer.from(
+          JSON.stringify({ startedAt: session.startedAt, durationMs, frameCount: session.frames.length, frames: manifest }, null, 2),
+          "utf8",
+        ),
+      );
+    }
+
+    const last = session.frames[session.frames.length - 1]!;
+    return textResult(
+      JSON.stringify({
+        ok: true,
+        filePath: outPath,
+        format,
+        frameCount: session.frames.length,
+        droppedFrames: session.droppedFrames,
+        durationMs,
+        width: last.width,
+        height: last.height,
+        ...(fallbackReason ? { fallbackReason } : {}),
+      }),
+    );
+  } finally {
+    if (ref.recording === session) ref.recording = undefined;
+  }
+}
+
+export async function disposeAgentRecording(ref: PageRef): Promise<void> {
+  const rec = ref.recording;
+  if (!rec) return;
+  rec.disposed = true;
+  ref.recording = undefined;
+  rec.abortEncode?.();
+  try {
+    rec.activeChild?.kill("SIGKILL");
+  } catch {
+    /* ignore */
+  }
+  await rec.stop().catch(() => undefined);
+}

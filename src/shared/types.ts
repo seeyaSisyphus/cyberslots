@@ -1453,13 +1453,15 @@ export interface BrowserActionPreview {
   outbound?: { captures: string; endpoint: string };
   /** inspect 档数据访问卡：目标 tab + 数据类别 + 预算/键名预览（只名不值）。 */
   dataAccess?: {
-    category: 'console' | 'network' | 'localStorage';
+    category: 'console' | 'network' | 'localStorage' | 'sessionStorage' | 'cookies' | 'indexeddb';
     title: string;
     url: string;
-    /** 预计读取条数（console/network 的 limit；localStorage 为键数）。 */
+    /** 预计读取条数（console/network 的 limit；storage 为键数）。 */
     count?: number;
-    /** localStorage 键名 chips（只名不值）。 */
+    /** storage 键名 chips（只名不值）。 */
     keys?: string[];
+    /** 缓冲中包含的第三方跨域请求 host 清单（审批放行知悉）。 */
+    crossOriginHosts?: string[];
     /** true = get_storage(values=true)，恒审批且不提供「本会话允许」。 */
     values?: boolean;
     /** true = get_network(includeBody=true)：恒审批不吃直通档，但提供

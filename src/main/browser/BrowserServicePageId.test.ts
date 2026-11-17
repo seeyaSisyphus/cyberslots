@@ -540,3 +540,93 @@ describe("页面归属 TOCTOU（I6）", () => {
     expect(ref.page).toBeUndefined();
   });
 });
+
+describe("new_page isolatedContext（Deliverable 7）", () => {
+  it("managed：命名/匿名 isolatedContext 互不关旧页、命名复用上下文、close 一次性回收、releaseSession 全量 close", async () => {
+    const initial = new FakePage("default", { goto: "navigate" });
+    const { svc } = harness([initial]);
+    const anySvc = svc as unknown as {
+      pwBrowser: {
+        newContext?: () => Promise<unknown>;
+      };
+    };
+
+    interface IsoCtxStub {
+      pages: () => FakePage[];
+      newPage: () => Promise<FakePage>;
+      close: ReturnType<typeof vi.fn>;
+      _pages: FakePage[];
+    }
+    const createdCtxs: IsoCtxStub[] = [];
+    const newContextMock = vi.fn(async () => {
+      const ctxPages: FakePage[] = [];
+      const isoCtx: IsoCtxStub = {
+        _pages: ctxPages,
+        pages: () => ctxPages.filter((p) => !p.closed),
+        newPage: vi.fn(async () => {
+          const p = new FakePage(`iso-${createdCtxs.length}-${ctxPages.length + 1}`, { goto: "navigate" });
+          ctxPages.push(p);
+          return p;
+        }),
+        close: vi.fn(async () => {
+          for (const p of ctxPages) {
+            if (!p.closed) p.emitClose();
+          }
+        }),
+      };
+      createdCtxs.push(isoCtx);
+      return isoCtx;
+    });
+    anySvc.pwBrowser.newContext = newContextMock;
+
+    await svc.execute("s1", "navigate_page", { url: "https://default.example/" });
+
+    // 1. 命名隔离上下文 'alice'：不关闭 default 页
+    const a1 = await svc.execute("s1", "new_page", {
+      url: "https://alice.example/1",
+      isolatedContext: "alice",
+    });
+    expect(a1.isError).toBeUndefined();
+    expect(initial.closed).toBe(false);
+    expect(newContextMock).toHaveBeenCalledTimes(1);
+
+    // 2. 同名 'alice' 再建一页：复用第一个 isolated BrowserContext
+    const a2 = await svc.execute("s1", "new_page", {
+      url: "https://alice.example/2",
+      isolatedContext: "alice",
+    });
+    expect(a2.isError).toBeUndefined();
+    expect(newContextMock).toHaveBeenCalledTimes(1);
+    expect(createdCtxs[0]!._pages).toHaveLength(2);
+    expect(createdCtxs[0]!._pages[0]!.closed).toBe(false);
+
+    // 3. 匿名 isolatedContext: true：新建第二个独立 context，前两个上下文页全活
+    const anon = await svc.execute("s1", "new_page", {
+      url: "https://anon.example/",
+      isolatedContext: true,
+    });
+    expect(anon.isError).toBeUndefined();
+    expect(newContextMock).toHaveBeenCalledTimes(2);
+
+    const listed = await list(svc, "s1");
+    expect(listed.length).toBe(4);
+    const anonEntry = listed.find((e) => e.url.includes("anon.example"))!;
+    const alice1Entry = listed.find((e) => e.url.includes("alice.example/1"))!;
+    expect(anonEntry).toBeTruthy();
+
+    // 4. select_page 在隔离页间切换不互相关闭
+    const selRes = await svc.execute("s1", "select_page", { pageId: alice1Entry.pageId });
+    expect(selRes.isError).toBeUndefined();
+    expect(createdCtxs[1]!._pages[0]!.closed).toBe(false);
+
+    // 5. close_page 关闭一次性匿名页后，空匿名 BrowserContext 立即 close
+    const closeAnon = await svc.execute("s1", "close_page", { pageId: anonEntry.pageId });
+    expect(closeAnon.isError).toBeUndefined();
+    expect(createdCtxs[1]!.close).toHaveBeenCalledTimes(1);
+    expect(createdCtxs[0]!.close).toHaveBeenCalledTimes(0);
+
+    // 6. releaseSession 时关闭剩余命名隔离上下文
+    await svc.releaseSession("s1");
+    expect(createdCtxs[0]!.close).toHaveBeenCalledTimes(1);
+  });
+});

@@ -9,12 +9,11 @@ import type { BrowserActionPreview, EngineId } from "@shared/types";
 
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import type { PageRef } from "./pageRef";
-import {
-  BUDGET,
-  redactUrlForTool,
-  type BrowserToolDef,
-} from "./policy";
-import { clampInt } from "./snapshotWire";
+import { BUDGET } from "./budget";
+import { redactUrlForTool } from "../util/urlRedact";
+import type { BrowserToolDef } from "./policy";
+import { clampInt, originKeyOfUrl } from "./snapshotWire";
+import { parseStorageType } from "./storageArgs";
 
 /** 连续写动作复用最近截图的窗口。 */
 export const PREVIEW_SCREENSHOT_REUSE_MS = 2_500;
@@ -70,12 +69,18 @@ export async function buildActionPreview(
   const ref = page ? host.pages.get(sessionId) : undefined;
   if (ref && page) {
     // 探测窗口内可能有并行 annotate；hide 必须紧贴截图/复用，不能把标注拍进审批卡。
-    await host.screencasts.get(sessionId)?.hideOverlay();
+    await Promise.all([
+      host.screencasts.get(sessionId)?.hideOverlay(),
+      ref.recording?.cast.hideOverlay(),
+    ]);
     try {
       const cacheCurrent = ref.page === page;
+      const currentUrl = page.url();
       if (
         cacheCurrent &&
         ref.screenshot &&
+        ref.screenshotUrl !== undefined &&
+        ref.screenshotUrl === currentUrl &&
         ref.screenshotAt > 0 &&
         Date.now() - ref.screenshotAt < PREVIEW_SCREENSHOT_REUSE_MS
       ) {
@@ -86,63 +91,115 @@ export async function buildActionPreview(
           const image = `data:image/jpeg;base64,${data}`;
           if (cacheCurrent) {
             ref.screenshot = image;
+            ref.screenshotUrl = currentUrl;
             ref.screenshotAt = Date.now();
           }
           // 绑定页与动作页不同：只展示本次正确截图，不写共享缓存。
           preview.previewImage = image;
         }
       }
-      if (def.tier === "inspect") {
+      const isDataAccessTool =
+        def.name === "get_console" ||
+        def.name === "get_console_errors" ||
+        def.name === "get_network" ||
+        def.name === "get_network_errors" ||
+        def.name === "get_storage";
+      if (def.tier === "inspect" && isDataAccessTool) {
         const wb = host.builtinWebBrowser();
         const tabId = wb
           ? await host.builtinTabIdForPage(sessionId, ref, page)
           : undefined;
-        if (wb && tabId) {
-          const snap = await wb
-            .agentDebugSnapshot(sessionId, tabId)
-            .catch(() => null);
-          const category =
-            def.name === "get_console" || def.name === "get_console_errors"
-              ? "console"
-              : def.name === "get_network" || def.name === "get_network_errors"
-                ? "network"
-                : "localStorage";
-          const count =
-            def.name === "get_console" || def.name === "get_network"
-              ? clampInt(
-                  args.limit,
-                  BUDGET.devtoolsMaxLimit,
-                  BUDGET.devtoolsDefaultLimit,
-                )
+        const snap = wb && tabId
+          ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
+          : null;
+        const storageKindType =
+          def.name === "get_storage" ? parseStorageType(args.storageType) : undefined;
+        const category: NonNullable<BrowserActionPreview["dataAccess"]>["category"] =
+          def.name === "get_console" || def.name === "get_console_errors"
+            ? "console"
+            : def.name === "get_network" || def.name === "get_network_errors"
+              ? "network"
+              : storageKindType === "session"
+                ? "sessionStorage"
+                : storageKindType === "cookies"
+                  ? "cookies"
+                  : storageKindType === "indexeddb"
+                    ? "indexeddb"
+                    : "localStorage";
+        const count =
+          def.name === "get_console"
+            ? clampInt(args.limit, BUDGET.devtoolsMaxLimit, BUDGET.devtoolsDefaultLimit)
+            : def.name === "get_network"
+              ? clampInt(args.limit, 1000, BUDGET.devtoolsDefaultLimit)
               : undefined;
-          preview.dataAccess = {
-            category,
-            title:
-              snap?.title ??
-              ((await page.title().catch(() => "")) || page.url()),
-            url: redactUrlForTool(snap?.url ?? page.url()),
-            count,
-            values: def.name === "get_storage" && args.values === true,
-            includeBody:
-              def.name === "get_network" && args.includeBody === true,
-          };
-          if (category === "localStorage") {
-            const storage = await wb
-              .agentStorageSnapshot(sessionId, tabId, false)
-              .catch(() => null);
-            const requestedKeys = Array.isArray(args.keys)
-              ? (args.keys as unknown[])
-                  .filter(
-                    (k): k is string => typeof k === "string" && !!k.trim(),
-                  )
-                  .map((k) => k.trim())
-              : undefined;
-            const allKeys = storage?.entries.map(([key]) => key) ?? [];
-            preview.dataAccess.count = requestedKeys
-              ? requestedKeys.length
-              : allKeys.length;
-            preview.dataAccess.keys = (requestedKeys ?? allKeys).slice(0, 12);
+        let crossOriginHosts: string[] | undefined;
+        if (category === "network" && snap) {
+          const pageOrigin = originKeyOfUrl(snap.url || currentUrl);
+          const urls =
+            def.name === "get_network_errors"
+              ? (snap.netErrorEntries?.map((e) => e.url) ?? [])
+              : (snap.network?.map((e) => e.url) ?? []);
+          const hosts = new Set<string>();
+          for (const rawUrl of urls) {
+            if (!rawUrl || !/^https?:/i.test(rawUrl)) continue;
+            const entryOrigin = originKeyOfUrl(rawUrl);
+            if (entryOrigin && pageOrigin && entryOrigin !== pageOrigin) {
+              try {
+                const h = new URL(rawUrl).hostname.toLowerCase();
+                if (h) hosts.add(h);
+              } catch {
+                /* ignore invalid url */
+              }
+            }
           }
+          if (hosts.size > 0) {
+            crossOriginHosts = [...hosts].sort().slice(0, 12);
+          }
+        }
+        preview.dataAccess = {
+          category,
+          title:
+            snap?.title ??
+            ((await page.title().catch(() => "")) || redactUrlForTool(page.url())),
+          url: redactUrlForTool(snap?.url ?? page.url()),
+          count,
+          ...(crossOriginHosts ? { crossOriginHosts } : {}),
+          values: def.name === "get_storage" && args.values === true,
+          includeBody:
+            def.name === "get_network" && args.includeBody === true,
+        };
+        if (def.name === "get_storage" && wb && tabId && storageKindType && storageKindType !== "indexeddb") {
+          const st = storageKindType;
+          const storage =
+            st !== "local"
+              ? await wb
+                  .agentStorageSnapshot(sessionId, tabId, false, undefined, undefined, st)
+                  .catch(() => null)
+              : await wb
+                  .agentStorageSnapshot(sessionId, tabId, false)
+                  .catch(() => null);
+          const requestedKeys = Array.isArray(args.keys)
+            ? (args.keys as unknown[])
+                .filter(
+                  (k): k is string => typeof k === "string" && !!k.trim(),
+                )
+                .map((k) => k.trim())
+            : undefined;
+          const prefix =
+            typeof args.prefix === "string" && args.prefix.trim().length > 0
+              ? args.prefix
+              : undefined;
+          const allKeys = storage?.entries.map(([key]) => key) ?? [];
+          const filteredKeys = prefix
+            ? allKeys.filter((k) => k.startsWith(prefix))
+            : allKeys;
+          const targetKeys = requestedKeys
+            ? prefix
+              ? requestedKeys.filter((k) => k.startsWith(prefix))
+              : requestedKeys
+            : filteredKeys;
+          preview.dataAccess.count = targetKeys.length;
+          preview.dataAccess.keys = targetKeys.slice(0, 12);
         }
       }
     } catch {
@@ -151,12 +208,33 @@ export async function buildActionPreview(
   }
 
   const engine = host.sessionInfo?.(sessionId)?.engine;
+  const hostLabel = host.builtinWebBrowser() ? "内置浏览器目标页" : "目标页";
+  const storageKind =
+    args.storageType === "session"
+      ? "sessionStorage"
+      : args.storageType === "cookies"
+        ? "Cookies"
+        : args.storageType === "indexeddb"
+          ? "IndexedDB"
+          : "localStorage";
   preview.outbound = {
     captures:
       def.tier === "inspect"
-        ? preview.dataAccess?.category === "localStorage"
-          ? "内置浏览器目标页 localStorage 键清单/键值（经脱敏兜底）"
-          : `内置浏览器目标页 ${preview.dataAccess?.category ?? "console/network"} 缓冲摘要`
+        ? def.name === "memory_snapshot"
+          ? args.mode === "heap"
+            ? "目标页完整 V8 堆快照文件（.heapsnapshot，仅写盘路径回执，不回传原始堆数据；恒逐次审批）"
+            : "目标页内存指标 / GC 差值 / V8 分配采样摘要"
+          : def.name === "code_coverage"
+            ? `目标页 JS/CSS 代码覆盖率统计与脱敏资源 URL 清单${args.reload === true ? "（将 reload 页面）" : ""}`
+            : def.name === "get_storage"
+              ? args.values === true
+                ? `${hostLabel} ${storageKind} 键值（逐次审批放行后按有界摘要/原文返回，不自动打码）`
+                : `${hostLabel} ${storageKind} 键清单与长度（不回传键值）`
+              : def.name === "get_network" || def.name === "get_network_errors"
+                ? args.includeBody === true
+                  ? `${hostLabel} network 请求与响应正文摘要（URL/头/正文经脱敏）`
+                  : `${hostLabel} network 请求元数据摘要（不回传响应正文）`
+                : `${hostLabel} console 日志缓冲摘要（URL 与行内敏感信息经脱敏）`
         : "当前页面截图与动作结果（回执文本/截图）",
     endpoint: engine ? `${engine} 引擎的模型端点` : "当前会话引擎的模型端点",
   };

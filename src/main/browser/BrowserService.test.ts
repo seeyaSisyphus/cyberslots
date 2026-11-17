@@ -68,8 +68,8 @@ function harness(settings?: Record<string, unknown>): { svc: BrowserService; sen
 }
 
 /** 审批路径只读现有页（spec C6）：把活动页放进会话桶，不再 stub sessionPage。 */
-function seedPage(svc: BrowserService, page: FakePage): FakePage {
-  (svc as unknown as { refFor: (id: string) => { page: unknown } }).refFor('s1').page = page;
+function seedPage(svc: BrowserService, page: FakePage, sessionId = 's1'): FakePage {
+  (svc as unknown as { refFor: (id: string) => { page: unknown } }).refFor(sessionId).page = page;
   return page;
 }
 
@@ -2030,5 +2030,920 @@ describe('Agent 网络 Mock 生产路径', () => {
     ) as { count: number; entries: string[] };
     expect(networkOut.count).toBe(1);
     expect(networkOut.entries).toEqual(['net boom']);
+  });
+});
+
+describe('自动化诊断与可视化能力增强（P0/P1/P2）', () => {
+  it('wait_for 在 innerWidth=0 时 immediate 返回 zero-viewport 诊断；state=attached 照常通过（P1-3）', async () => {
+    const { svc } = harness({ browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['a.example'], agentTabs: true, devtoolsReadPolicy: 'ask' } });
+    useRealRun(svc);
+    const page = new FakePage('vp', {
+      url: 'https://a.example/',
+      evaluate: async () => ({ innerWidth: 0, innerHeight: 0, attached: true }),
+    });
+    const waitSpy = vi.fn(async () => null);
+    (page as unknown as { waitForSelector: unknown }).waitForSelector = waitSpy;
+    seedPage(svc, page);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+
+    const degraded = await svc.execute('s1', 'wait_for', { selector: '.dm-page__title' });
+    expect(degraded.isError).toBe(true);
+    const parsed = JSON.parse(toolText(degraded)) as { degraded: string; attached: boolean };
+    expect(parsed.degraded).toBe('zero-viewport');
+    expect(parsed.attached).toBe(true);
+    expect(waitSpy).not.toHaveBeenCalled();
+
+    const attached = await svc.execute('s1', 'wait_for', { selector: '.dm-page__title', state: 'attached' });
+    expect(attached.isError).toBeUndefined();
+    expect(waitSpy).toHaveBeenCalledWith('.dm-page__title', expect.objectContaining({ state: 'attached' }));
+  });
+
+  it('click_at 支持 selector + offsetX/offsetY 元素锚点点击（P1-4）', async () => {
+    const { svc } = harness();
+    useRealRun(svc);
+    const clickSpy = vi.fn(async () => {});
+    const page = new FakePage('anchor', {
+      url: 'https://a.example/',
+      evaluate: async () => ({ x: 110, y: 220, width: 300, height: 200 }),
+    });
+    page.mouse.click = clickSpy;
+    seedPage(svc, page);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+
+    const res = await svc.execute('s1', 'click_at', { selector: 'canvas.chart', offsetX: 10, offsetY: 20 });
+    expect(res.isError).toBeUndefined();
+    expect(clickSpy).toHaveBeenCalledWith(110, 220);
+  });
+
+  it('evaluate_script 因导航销毁上下文时返回 navigated:true；无导航销毁则不伪报成功（P2-9）', async () => {
+    const { svc } = harness();
+    useRealRun(svc);
+    let emitNav = true;
+    const page = new FakePage('nav', {
+      url: 'https://a.example/before',
+      evaluate: async () => {
+        if (emitNav) page.emitNavigate('https://a.example/after');
+        throw new Error('page.evaluate: Execution context was destroyed, most likely because of a navigation.');
+      },
+    });
+    seedPage(svc, page);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+
+    const res = await svc.execute('s1', 'evaluate_script', { script: 'location.reload()' });
+    expect(res.isError).toBeUndefined();
+    const parsed = JSON.parse(toolText(res)) as { navigated: boolean; url: string };
+    expect(parsed.navigated).toBe(true);
+    expect(parsed.url).toBe('https://a.example/after');
+
+    // 无真实导航/URL 未变时的 context destroyed：必须报错，绝不误报 navigated:true
+    emitNav = false;
+    const errRes = await svc.execute('s1', 'evaluate_script', { script: 'brokenSubframe()' });
+    expect(errRes.isError).toBe(true);
+  });
+
+  it('click_at 元素隐藏/0×0 错误透传；take_screenshot 无效 clip 拒绝；set_viewport 清旧 shotScale', async () => {
+    const { svc } = harness();
+    useRealRun(svc);
+    const page = new FakePage('guard', {
+      url: 'https://a.example/',
+      evaluate: async () => ({ error: '目标元素不可见（display:none / visibility:hidden）' }),
+    });
+    const ref = (svc as unknown as { refFor: (id: string) => { page: unknown; shotScale?: unknown; screenshot?: string } }).refFor('s1');
+    ref.page = page;
+    ref.shotScale = { shotW: 100, shotH: 100, cssW: 50, cssH: 50 };
+    ref.screenshot = 'data:image/jpeg;base64,abc';
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+
+    const hiddenClick = await svc.execute('s1', 'click_at', { selector: '#hidden-btn' });
+    expect(hiddenClick.isError).toBe(true);
+    expect(toolText(hiddenClick)).toContain('不可见');
+
+    const badClip = await svc.execute('s1', 'take_screenshot', { clip: { x: 0, y: 0, width: 100, height: 100, scale: 0 } });
+    expect(badClip.isError).toBe(true);
+    expect(toolText(badClip)).toContain('width/height');
+
+    await svc.execute('s1', 'set_viewport', { width: 800, height: 600 });
+    expect(ref.shotScale).toBeUndefined();
+    expect(ref.screenshot).toBeUndefined();
+  });
+
+  it('take_screenshot 失败透传 NO_SURFACE 结构化错误码（P0-2）', async () => {
+    const { svc } = harness();
+    useRealRun(svc);
+    const page = new FakePage('nosurf', { url: 'https://a.example/' });
+    page.screenshot = async () => {
+      throw new Error('page.screenshot: Protocol error (Page.captureScreenshot): Command failed');
+    };
+    page.ctx = {
+      newCDPSession: () => ({
+        send: vi.fn(async () => {
+          throw new Error('NO_SURFACE: renderer surface 0x0 unavailable');
+        }),
+        detach: vi.fn(async () => {}),
+      }),
+    };
+    seedPage(svc, page);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+
+    const res = await svc.execute('s1', 'take_screenshot', {});
+    expect(res.isError).toBe(true);
+    const parsed = JSON.parse(toolText(res)) as { errorCode: string; hint?: string };
+    expect(parsed.errorCode).toBe('NO_SURFACE');
+    expect(parsed.hint).toContain('set_viewport');
+  });
+});
+
+describe('Batch 2 — managed 数据工具暴露 / 导航增强 / evaluate_script args', () => {
+  it('managed 与 everyday 模式 visibleTools 包含全部 6 个数据工具；devtoolsReadPolicy=off 仍隐藏 inspect', () => {
+    for (const mode of ['managed', 'everyday'] as const) {
+      const store = {
+        get: () => ({
+          browserUse: { enabled: true, mode, warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' },
+          claudeMcpConfig: '',
+        }),
+      };
+      const svc = new BrowserService(store as never);
+      const names = (JSON.parse((svc as unknown as { manifestJson: () => string }).manifestJson()) as Array<{ name: string }>).map(
+        (t) => t.name,
+      );
+      expect(names).toContain('get_console_errors');
+      expect(names).toContain('get_network_errors');
+      expect(names).toContain('clear_console');
+      expect(names).toContain('get_console');
+      expect(names).toContain('get_network');
+      expect(names).toContain('get_storage');
+
+      const offStore = {
+        get: () => ({
+          browserUse: { enabled: true, mode, warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'off' },
+          claudeMcpConfig: '',
+        }),
+      };
+      const offSvc = new BrowserService(offStore as never);
+      const offNames = (JSON.parse((offSvc as unknown as { manifestJson: () => string }).manifestJson()) as Array<{ name: string }>).map(
+        (t) => t.name,
+      );
+      expect(offNames).not.toContain('get_console');
+      expect(offNames).not.toContain('get_network');
+      expect(offNames).not.toContain('get_storage');
+      expect(offNames).not.toContain('clear_console');
+      expect(offNames).toContain('get_console_errors');
+      expect(offNames).toContain('get_network_errors');
+    }
+  });
+
+  it('managed 端到端：get_network(resourceTypes)、get_console、clear_console、get_storage(cookies)、navigate_page(ignoreCache+initScript)、reload(ignoreCache)、evaluate_script(args:[{uid}])', async () => {
+    const { svc } = harness({
+      browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['a.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
+    });
+    useRealRun(svc);
+    const sentCdp: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const page = new FakePage('m2', { url: 'https://a.example/home' });
+    page.ctx = {
+      newCDPSession: () => ({
+        send: vi.fn(async (method: string, params?: unknown) => {
+          sentCdp.push({ method, params: params as Record<string, unknown> | undefined });
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'init-1' };
+          if (method === 'DOM.resolveNode') return { object: { objectId: 'el-1' } };
+          if (method === 'Runtime.callFunctionOn') return { result: { value: 'uid-tag:tail' } };
+          if (method === 'Network.getCookies') return { cookies: [{ name: 'sid', value: 'v1' }] };
+          return {};
+        }),
+        detach: vi.fn(async () => {}),
+      }),
+    };
+    seedPage(svc, page);
+    const ref = (svc as unknown as {
+      refFor: (id: string) => { uidRegistry: { getOrAssign: (key: string) => number } };
+      watchPage: (sid: string, r: unknown, p: FakePage) => void;
+    }).refFor('s1');
+    ref.uidRegistry.getOrAssign('L1_101');
+    (svc as unknown as { watchPage: (sid: string, r: unknown, p: FakePage) => void }).watchPage('s1', ref, page);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+
+    // 数据采集（managed）
+    page.emitTestEvent('console', { type: () => 'error', text: () => 'managed console err', location: () => ({}) });
+    const reqFetch = {
+      url: () => 'https://a.example/api/items',
+      method: () => 'GET',
+      resourceType: () => 'fetch',
+      headers: () => ({}),
+      postData: () => null,
+      failure: () => null,
+    };
+    const reqImg = {
+      url: () => 'https://a.example/a.png',
+      method: () => 'GET',
+      resourceType: () => 'image',
+      headers: () => ({}),
+      postData: () => null,
+      failure: () => null,
+    };
+    page.emitTestEvent('request', reqFetch);
+    page.emitTestEvent('request', reqImg);
+
+    const net = await svc.execute('s1', 'get_network', { resourceTypes: ['fetch'] });
+    expect(net.isError).toBeUndefined();
+    expect(JSON.parse(toolText(net)).count).toBe(1);
+
+    const con = await svc.execute('s1', 'get_console', {});
+    expect(JSON.parse(toolText(con)).count).toBe(1);
+
+    const storage = await svc.execute('s1', 'get_storage', { storageType: 'cookies' });
+    expect(storage.isError).toBeUndefined();
+    expect(JSON.parse(toolText(storage)).entries).toEqual([{ key: 'sid', chars: 2 }]);
+
+    // navigate_page(ignoreCache + initScript)
+    const nav = await svc.execute('s1', 'navigate_page', {
+      url: 'https://a.example/next',
+      ignoreCache: true,
+      initScript: 'window.__x=1',
+    });
+    expect(nav.isError).toBeUndefined();
+    expect(sentCdp.some((c) => c.method === 'Network.setCacheDisabled' && c.params?.cacheDisabled === true)).toBe(true);
+    expect(sentCdp.some((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument')).toBe(true);
+    expect(sentCdp.some((c) => c.method === 'Page.removeScriptToEvaluateOnNewDocument' && c.params?.identifier === 'init-1')).toBe(true);
+    expect(sentCdp.some((c) => c.method === 'Network.setCacheDisabled' && c.params?.cacheDisabled === false)).toBe(true);
+
+    // reload(ignoreCache)
+    sentCdp.length = 0;
+    const rel = await svc.execute('s1', 'reload', { ignoreCache: true });
+    expect(rel.isError).toBeUndefined();
+    expect(sentCdp.some((c) => c.method === 'Network.setCacheDisabled' && c.params?.cacheDisabled === true)).toBe(true);
+    expect(sentCdp.some((c) => c.method === 'Network.setCacheDisabled' && c.params?.cacheDisabled === false)).toBe(true);
+
+    // evaluate_script(args: [{ uid }])
+    const ev = await svc.execute('s1', 'evaluate_script', {
+      script: '(el, suffix) => `${el.tagName}:${suffix}`',
+      args: [{ uid: 1 }, 'tail'],
+    });
+    expect(ev.isError).toBeUndefined();
+    expect(toolText(ev)).toContain('uid-tag:tail');
+    expect(sentCdp.some((c) => c.method === 'Runtime.releaseObject' && c.params?.objectId === 'el-1')).toBe(true);
+
+    const clr = await svc.execute('s1', 'clear_console', { target: 'all' });
+    expect(JSON.parse(toolText(clr)).cleared).toBe(true);
+  });
+});
+
+describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到端与安全闸门', () => {
+  function makeEmitterCdp(sendImpl: (method: string, params?: unknown, emit?: (ev: string, data: unknown) => void) => Promise<unknown>) {
+    const listeners = new Map<string, Set<(data: unknown) => void>>();
+    const emit = (ev: string, data: unknown) => {
+      for (const fn of [...(listeners.get(ev) ?? [])]) fn(data);
+    };
+    const onceWrappers = new WeakMap<Function, (data: unknown) => void>();
+    return {
+      send: vi.fn((method: string, params?: unknown) => sendImpl(method, params, emit)),
+      on: (ev: string, fn: (data: unknown) => void) => {
+        if (!listeners.has(ev)) listeners.set(ev, new Set());
+        listeners.get(ev)!.add(fn);
+      },
+      once: (ev: string, fn: (data: unknown) => void) => {
+        const w = (data: unknown) => {
+          listeners.get(ev)?.delete(w);
+          fn(data);
+        };
+        onceWrappers.set(fn, w);
+        if (!listeners.has(ev)) listeners.set(ev, new Set());
+        listeners.get(ev)!.add(w);
+      },
+      off: (ev: string, fn: (data: unknown) => void) => {
+        listeners.get(ev)?.delete(fn);
+        const w = onceWrappers.get(fn);
+        if (w) listeners.get(ev)?.delete(w);
+      },
+      detach: vi.fn(async () => {}),
+    };
+  }
+
+  it('devtoolsReadPolicy=off 隐藏并拒绝 memory_snapshot；read 档审计工具仍可用', async () => {
+    const { svc } = harness({
+      browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'off' },
+    });
+    const names = (JSON.parse((svc as unknown as { manifestJson: () => string }).manifestJson()) as Array<{ name: string }>).map(
+      (t) => t.name,
+    );
+    expect(names).not.toContain('memory_snapshot');
+    expect(names).toContain('audit_page');
+    expect(names).toContain('get_issues');
+    expect(names).toContain('performance_analyze_insight');
+
+    const denied = await svc.execute('s1', 'memory_snapshot', { mode: 'metrics' });
+    expect(denied.isError).toBe(true);
+    expect(toolText(denied)).toContain('未知工具');
+  });
+
+  it('memory_snapshot(mode=heap) 在 yolo 档下依然每次强制审批且不写入会话记忆；savePath 越界在锁前被拦截', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-ws-')));
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-out-')));
+    const { svc, send } = harness({
+      browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' },
+    });
+    useRealRun(svc);
+    const page = new FakePage('h1', { url: 'https://b3.example/' });
+    page.ctx = {
+      newCDPSession: () =>
+        makeEmitterCdp(async (method, _params, emit) => {
+          if (method === 'HeapProfiler.takeHeapSnapshot') {
+            emit?.('HeapProfiler.addHeapSnapshotChunk', { chunk: '{"ok":true}' });
+          }
+          return {};
+        }),
+    };
+    seedPage(svc, page);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
+
+    // 越界路径必须在发起审批/开 Chrome 前被 admitSavePath 拦截
+    for (const [tool, extra] of [
+      ['screencast_start', { filePath: join(outside, 'evil.html') }],
+      ['screencast_stop', { filePath: join(outside, 'evil.html') }],
+      ['performance_stop_trace', { filePath: join(outside, 'evil.json') }],
+      ['memory_snapshot', { mode: 'heap', filePath: join(outside, 'evil.heapsnapshot') }],
+    ] as const) {
+      const blocked = await svc.execute('s1', tool, { ...extra });
+      expect(blocked.isError).toBe(true);
+      expect(requests(send)).toHaveLength(0);
+    }
+
+    const dumpPath = join(ws, 'snap.heapsnapshot');
+    const p1 = svc.execute('s1', 'memory_snapshot', { mode: 'heap', filePath: dumpPath });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    const r1 = await p1;
+    expect(r1.isError).toBeUndefined();
+    expect(readFileSync(dumpPath, 'utf8')).toBe('{"ok":true}');
+
+    // 第二次调用 heap 仍必须再次审批（绝不吃 yolo 或 grantKey）
+    const p2 = svc.execute('s1', 'memory_snapshot', { mode: 'heap', filePath: dumpPath });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'reject');
+    const r2 = await p2;
+    expect(r2.isError).toBe(true);
+  });
+
+  it('Batch 3 全链路执行：screencast、performance、audit_page、get_issues、memory_snapshot 与 SourceMap', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-e2e-')));
+    const { svc } = harness({
+      browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['b3.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
+    });
+    useRealRun(svc);
+    const jpeg = Buffer.from(
+      '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
+      'base64',
+    );
+    const traceJson = JSON.stringify([
+      { ph: 'I', name: 'TracingStartedInPage', ts: 1000 },
+      { ph: 'I', name: 'firstContentfulPaint', ts: 500_000 },
+      { ph: 'X', name: 'RunTask', ts: 200_000, dur: 90_000 },
+    ]);
+    let ioPos = 0;
+
+    const page = new FakePage('e2e', { url: 'https://b3.example/app?token=SECRET' });
+    (page as unknown as { screenshot: () => Promise<Buffer> }).screenshot = async () => jpeg;
+    (page as unknown as { evaluate: (fn: unknown) => Promise<unknown> }).evaluate = async (fn) => {
+      const s = String(fn);
+      if (s.includes('contrastSamples')) {
+        return {
+          url: 'https://b3.example/app?token=SECRET',
+          protocol: 'https:',
+          hostname: 'b3.example',
+          title: 'Demo',
+          lang: 'en',
+          imgsWithoutAlt: [],
+          inputsWithoutLabel: [],
+          emptyInteractive: [],
+          headingIssues: [],
+          duplicateIds: [],
+          positiveTabindex: [],
+          clickableDivsWithoutRole: [],
+          viewportZoomBlocked: false,
+          contrastSamples: [{ selector: 'p', text: 'Hi', color: 'rgb(0,0,0)', backgrounds: ['rgb(255,255,255)'], fontSizePx: 16, fontWeight: 400 }],
+          deprecatedTags: [],
+          mixedContentUrls: [],
+          unsafeBlankLinks: [],
+          oversizedImages: [],
+          metaDescription: 'A valid demo description for SEO audit rules.',
+          hasViewportMeta: true,
+          canonicalHref: 'https://b3.example/app',
+          h1Count: 1,
+          robotsNoindex: false,
+          domNodes: 50,
+          domMaxDepth: 4,
+          ttfbMs: 80,
+          fcpMs: 500,
+        };
+      }
+      if (s.includes('__csVitals')) return { ttfbMs: 80, fcpMs: 499 };
+      if (s.includes('sourceMappingURL')) {
+        return {
+          'https://b3.example/main.js': {
+            version: 3,
+            sources: ['https://b3.example/src/index.ts'],
+            names: ['onClick'],
+            mappings: 'AAAAA',
+          },
+        };
+      }
+      return {};
+    };
+    page.ctx = {
+      newCDPSession: () =>
+        makeEmitterCdp(async (method, _params, emit) => {
+          if (method === 'Tracing.end') {
+            queueMicrotask(() => emit?.('Tracing.tracingComplete', { stream: 'st-1' }));
+          }
+          if (method === 'IO.read') {
+            if (ioPos === 0) {
+              ioPos = 1;
+              return { data: traceJson, eof: true };
+            }
+            return { data: '', eof: true };
+          }
+          if (method === 'Audits.enable') {
+            emit?.('Audits.issueAdded', {
+              issue: { code: 'CookieIssue', details: { cookieIssueDetails: { cookieUrl: 'https://b3.example/?token=TOK' } } },
+            });
+          }
+          if (method === 'Performance.getMetrics') {
+            return { metrics: [{ name: 'JSHeapUsedSize', value: 4096 }] };
+          }
+          return {};
+        }),
+    };
+
+    seedPage(svc, page);
+    const ref = (svc as unknown as {
+      refFor: (id: string) => unknown;
+      watchPage: (sid: string, r: unknown, p: FakePage) => void;
+    }).refFor('s1');
+    (svc as unknown as { watchPage: (sid: string, r: unknown, p: FakePage) => void }).watchPage('s1', ref, page);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
+
+    // 1) screencast_start / stop
+    const recPath = join(ws, 'replay.html');
+    expect((await svc.execute('s1', 'screencast_start', { format: 'html', filePath: recPath })).isError).toBeUndefined();
+    const recStop = await svc.execute('s1', 'screencast_stop', { filePath: recPath });
+    expect(recStop.isError).toBeUndefined();
+    expect(existsSync(recPath)).toBe(true);
+
+    // 2) performance_start_trace / stop_trace / analyze_insight
+    expect((await svc.execute('s1', 'performance_start_trace', {})).isError).toBeUndefined();
+    const pStop = await svc.execute('s1', 'performance_stop_trace', {});
+    expect(pStop.isError).toBeUndefined();
+    expect(JSON.parse(toolText(pStop)).cwv.tbtMs).toBe(40);
+    const pInsight = await svc.execute('s1', 'performance_analyze_insight', { section: 'cwv' });
+    expect(JSON.parse(toolText(pInsight)).cwv.fcpMs).toBe(499);
+
+    // 3) audit_page (融合 pwDebug 错误)
+    page.emitTestEvent('console', {
+      type: () => 'error',
+      text: () => 'boom https://b3.example/main.js:1:1',
+      location: () => ({ url: 'https://b3.example/main.js', lineNumber: 0, columnNumber: 0 }),
+    });
+    const auditRes = await svc.execute('s1', 'audit_page', { categories: ['best-practices', 'accessibility'] });
+    expect(auditRes.isError).toBeUndefined();
+    const auditOut = JSON.parse(toolText(auditRes));
+    expect(auditOut.url).toContain('token=***');
+    expect(auditOut.categories['best-practices'].violations.some((v: { ruleId: string }) => v.ruleId === 'errors-in-console')).toBe(true);
+
+    // 4) get_issues & memory_snapshot(metrics)
+    const issues = JSON.parse(toolText(await svc.execute('s1', 'get_issues', {})));
+    expect(issues.count).toBe(1);
+    expect(issues.issues[0].url).toContain('token=***');
+
+    const mem = JSON.parse(toolText(await svc.execute('s1', 'memory_snapshot', { mode: 'metrics' })));
+    expect(mem.metrics.JSHeapUsedSize).toBe(4096);
+
+    // 5) get_console(resolveSourceMaps=true)
+    const con = JSON.parse(toolText(await svc.execute('s1', 'get_console', { resolveSourceMaps: true })));
+    expect(con.entries[0]?.mappedSource).toBe('https://b3.example/src/index.ts:1:1 (onClick)');
+  });
+
+  it('stop/insight 不触发 sessionPage、pendingDialog 不阻塞 performance_analyze_insight，且换页清 recording/perfTrace/cdpIssues/lastPerfReport', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-switch-')));
+    const { svc } = harness({
+      browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['b3.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
+    });
+    useRealRun(svc);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
+
+    // 1) 无活动页时调用 stop / insight 不触发 sessionPage
+    const sessionPageSpy = vi.spyOn(
+      svc as unknown as { sessionPage: () => Promise<unknown> },
+      'sessionPage',
+    );
+    expect((await svc.execute('s-empty', 'performance_analyze_insight', {})).isError).toBe(true);
+    expect((await svc.execute('s-empty', 'screencast_stop', {})).isError).toBe(true);
+    expect((await svc.execute('s-empty', 'performance_stop_trace', {})).isError).toBe(true);
+    expect(sessionPageSpy).not.toHaveBeenCalled();
+
+    // 2) 建立活动页并挂载 recording + perfTrace + cdpIssues + lastPerfReport
+    const cdpCalls: string[] = [];
+    const page1 = new FakePage('p1', { url: 'https://b3.example/1' });
+    const page2 = new FakePage('p2', { url: 'https://b3.example/2' });
+    page1.ctx = {
+      newCDPSession: () =>
+        makeEmitterCdp(async (method) => {
+          cdpCalls.push(method);
+          return {};
+        }),
+    };
+    seedPage(svc, page1);
+    const ref = (svc as unknown as {
+      refFor: (id: string) => {
+        page: unknown;
+        recording?: unknown;
+        perfTrace?: unknown;
+        cdpIssues?: unknown;
+        lastPerfReport?: unknown;
+        pendingDialog?: unknown;
+      };
+      bindRefPage: (sid: string, r: unknown, p: FakePage, owns: boolean) => void;
+    }).refFor('s1');
+
+    expect((await svc.execute('s1', 'screencast_start', { format: 'html' })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'performance_start_trace', {})).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'get_issues', {})).isError).toBeUndefined();
+    ref.lastPerfReport = {
+      traceId: 't-1',
+      url: 'https://b3.example/1',
+      capturedAt: Date.now(),
+      durationMs: 100,
+      eventCount: 1,
+      cwv: { cls: 0, tbtMs: 0 },
+      longTasks: [],
+      layoutShifts: [],
+      mainThreadBreakdown: { scriptingMs: 0, layoutMs: 0, paintingMs: 0, parsingMs: 0, gcMs: 0, otherMs: 0, totalMainThreadMs: 0 },
+      networkSummary: { totalRequests: 0, totalTransferBytes: 0, slowestRequests: [] },
+      insights: [],
+    };
+    expect(ref.recording).toBeDefined();
+    expect(ref.perfTrace).toBeDefined();
+    expect(ref.cdpIssues).toBeDefined();
+
+    // 3) 打开 pendingDialog 时，performance_analyze_insight 仍可正常执行
+    ref.pendingDialog = { page: page1, dialog: {}, type: 'alert', openedAt: Date.now() };
+    const insightWhileDialog = await svc.execute('s1', 'performance_analyze_insight', { section: 'cwv' });
+    expect(insightWhileDialog.isError).toBeUndefined();
+
+    // 4) 切换到 page2 后，dropPageCdp 自动停止并清空 recording / perfTrace / cdpIssues / lastPerfReport
+    (svc as unknown as { bindRefPage: (sid: string, r: unknown, p: FakePage, owns: boolean) => void }).bindRefPage(
+      's1',
+      ref,
+      page2,
+      true,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ref.recording).toBeUndefined();
+    expect(ref.perfTrace).toBeUndefined();
+    expect(ref.cdpIssues).toBeUndefined();
+    expect(ref.lastPerfReport).toBeUndefined();
+    expect(cdpCalls).toContain('Tracing.end');
+  });
+
+  it('code_coverage 与 get_storage(indexeddb) 端到端：devtoolsReadPolicy=off 隐藏、values=true 逐次审批、换页清理 coverage', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-cov-')));
+    const { svc, send } = harness({
+      browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['b3.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
+    });
+    useRealRun(svc);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
+
+    // devtoolsReadPolicy=off 隐藏 code_coverage
+    const offSvc = harness({
+      browserUse: { enabled: true, mode: 'managed', warmStart: false, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'off' },
+    }).svc;
+    expect(
+      (JSON.parse((offSvc as unknown as { manifestJson: () => string }).manifestJson()) as Array<{ name: string }>).map(
+        (t) => t.name,
+      ),
+    ).not.toContain('code_coverage');
+
+    const page1 = new FakePage('p1', { url: 'https://b3.example/cov' });
+    const page2 = new FakePage('p2', { url: 'https://b3.example/next' });
+    const methods: string[] = [];
+    page1.ctx = {
+      newCDPSession: () =>
+        makeEmitterCdp(async (method) => {
+          methods.push(method);
+          if (method === 'IndexedDB.requestDatabaseNames') return { databaseNames: ['db1'] };
+          if (method === 'IndexedDB.requestDatabase') {
+            return { databaseWithObjectStores: { name: 'db1', version: 1, objectStores: [{ name: 'kv', autoIncrement: false, indexes: [] }] } };
+          }
+          if (method === 'IndexedDB.requestData') {
+            return { objectStoreDataEntries: [{ primaryKey: { value: 'k1' }, value: { value: 'secret-idb' } }], hasMore: false };
+          }
+          if (method === 'Profiler.takePreciseCoverage') return { result: [] };
+          if (method === 'CSS.stopRuleUsageTracking') return { ruleUsage: [] };
+          return {};
+        }),
+    };
+    seedPage(svc, page1);
+    const ref = (svc as unknown as {
+      refFor: (id: string) => { coverage?: unknown };
+      bindRefPage: (sid: string, r: unknown, p: FakePage, owns: boolean) => void;
+    }).refFor('s1');
+
+    // IndexedDB 结构探测 yolo 直通，values=true 即使 yolo 也必须逐次审批
+    const idbMeta = await svc.execute('s1', 'get_storage', { storageType: 'indexeddb' });
+    expect(idbMeta.isError).toBeUndefined();
+    expect(JSON.parse(toolText(idbMeta)).databases[0].name).toBe('db1');
+
+    const pIdbVal = svc.execute('s1', 'get_storage', {
+      storageType: 'indexeddb',
+      dbName: 'db1',
+      storeName: 'kv',
+      values: true,
+      keys: ['k1'],
+    });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    const idbVal = await pIdbVal;
+    expect(idbVal.isError).toBeUndefined();
+    expect(JSON.parse(toolText(idbVal)).entries[0].value).toBe('secret-idb');
+
+    // code_coverage start -> 换页自动停域清理
+    const covStart = await svc.execute('s1', 'code_coverage', { action: 'start' });
+    expect(covStart.isError).toBeUndefined();
+    expect(ref.coverage).toBeDefined();
+
+    (svc as unknown as { bindRefPage: (sid: string, r: unknown, p: FakePage, owns: boolean) => void }).bindRefPage(
+      's1',
+      ref,
+      page2,
+      true,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ref.coverage).toBeUndefined();
+    expect(methods).toContain('Profiler.stopPreciseCoverage');
+    expect(methods).toContain('CSS.stopRuleUsageTracking');
+  });
+
+  it('C-B1/C-M1: get_storage 审批与白名单排队期间跨源导航被拦截；releaseSession 先停域释放 coverage 再关页', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-toctou-')));
+    const { svc, send } = harness({
+      browserUse: {
+        enabled: true,
+        mode: 'managed',
+        warmStart: true,
+        navWhitelist: ['b3.example', 'evil.example'],
+        devtoolsWhitelist: ['b3.example'],
+        agentTabs: true,
+        devtoolsReadPolicy: 'ask',
+      },
+    });
+    useRealRun(svc);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'ask', root: ws })) as never);
+
+    const page1 = new FakePage('p-toctou', { url: 'https://safe.example/app' });
+    let stopGateResolve: (() => void) | undefined;
+    const stopGate = new Promise<void>((r) => {
+      stopGateResolve = r;
+    });
+    const storageReads: string[] = [];
+    page1.ctx = {
+      newCDPSession: () =>
+        makeEmitterCdp(async (method) => {
+          if (method === 'DOMStorage.getDOMStorageItems') {
+            storageReads.push(page1.url());
+            return { entries: [['k', 'v']] };
+          }
+          if (method === 'Profiler.stopPreciseCoverage') {
+            await stopGate;
+            return {};
+          }
+          if (method === 'CSS.stopRuleUsageTracking') return { ruleUsage: [] };
+          return {};
+        }),
+    };
+    seedPage(svc, page1);
+
+    // 1) 非白名单页 values=true 等审批期间，页面同 tab 跨源导航到 evil.example → 审批通过后也必须拦截
+    const pendingVal = svc.execute('s1', 'get_storage', {
+      storageType: 'local',
+      values: true,
+      keys: ['secret'],
+    });
+    await waitRequests(send, 1);
+    page1.currentUrl = 'https://evil.example/bank';
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    const valRes = await pendingVal;
+    expect(valRes.isError).toBe(true);
+    expect(toolText(valRes)).toContain('源站已变化');
+    expect(storageReads).toEqual([]);
+
+    // 2) 白名单免批路径（values=false）：预检通过后等锁期间跨源导航 → 锁内复核拦截
+    page1.currentUrl = 'https://b3.example/app';
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((r) => {
+      releaseLock = r;
+    });
+    const gate = (svc as unknown as {
+      sessionGate: { withLock: (id: string, fn: () => Promise<void>) => Promise<void> };
+    }).sessionGate;
+    const holder = gate.withLock('s1', () => lockHeld);
+    const pendingWhitelist = svc.execute('s1', 'get_storage', { storageType: 'local' });
+    await new Promise((r) => setTimeout(r, 15));
+    page1.currentUrl = 'https://evil.example/steal';
+    releaseLock();
+    await holder;
+    const wlRes = await pendingWhitelist;
+    expect(wlRes.isError).toBe(true);
+    expect(toolText(wlRes)).toContain('源站已变化');
+    expect(storageReads).toEqual([]);
+
+    // 3) code_coverage(start) → releaseSession 必须先等 disposeCodeCoverage 完成再 close 页面
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
+    page1.currentUrl = 'https://b3.example/app';
+    const ref = (svc as unknown as {
+      refFor: (id: string) => { origin: string; ownsPage: boolean; coverage?: unknown };
+    }).refFor('s1');
+    ref.origin = 'browser';
+    ref.ownsPage = true;
+    const covStart = await svc.execute('s1', 'code_coverage', { action: 'start' });
+    expect(covStart.isError).toBeUndefined();
+    expect(ref.coverage).toBeDefined();
+
+    const releasePromise = (svc as unknown as {
+      releaseSession: (id: string) => Promise<void>;
+    }).releaseSession('s1');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(page1.closeCalls).toBe(0);
+    stopGateResolve?.();
+    await releasePromise;
+    expect(page1.closeCalls).toBe(1);
+    expect(ref.coverage).toBeUndefined();
+  });
+
+  it('A-M1/A-M2/A-M3 无初始页跳源拦截、非 yolo 放行按同源+白名单滤除、yolo 免审全量通过与 dropPageCdp 并发隔离', async () => {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-am123-')));
+    const mixedNet = [
+      { id: 'n-same', method: 'GET', url: 'https://b3.example/api', type: 'XHR', status: 200, reqHeaders: {}, resHeaders: {}, ts: 10 },
+      { id: 'n-wl', method: 'GET', url: 'https://cdn.b3.example/a.js', type: 'Script', status: 200, reqHeaders: {}, resHeaders: {}, ts: 20 },
+      { id: 'n-evil', method: 'POST', url: 'https://thirdparty.evil/track', type: 'Fetch', status: 200, reqHeaders: {}, resHeaders: {}, ts: 30 },
+    ];
+    let tabUrl = 'https://b3.example/app';
+    const wbMock = {
+      agentDebugSnapshot: vi.fn(async () => ({
+        url: tabUrl,
+        title: 'B3',
+        network: mixedNet,
+        netErrors: [],
+        console: [],
+        consoleErrors: [],
+      })),
+      agentNetworkBodies: vi.fn(async (_s: string, _t: string, ids: string[]) =>
+        new Map(ids.map((id) => [id, { body: `body-${id}`, truncated: false }])),
+      ),
+    };
+
+    // 1) A-M2: default 模式白名单直通仅回同源+白名单；yolo 模式零审批且不过滤跨域
+    const { svc, send } = harness({
+      browserUse: {
+        enabled: true,
+        mode: 'builtin',
+        warmStart: true,
+        navWhitelist: ['b3.example'],
+        devtoolsWhitelist: ['b3.example', 'cdn.b3.example'],
+        agentTabs: true,
+        devtoolsReadPolicy: 'ask',
+      },
+    });
+    useRealRun(svc);
+    (svc as unknown as { attachBuiltinHost?: unknown; wbHost?: unknown });
+    const page1 = new FakePage('p-net', { url: 'https://b3.example/app' });
+    (svc as unknown as {
+      builtinTabIdForPage: (s: string, r: unknown, p: FakePage) => Promise<string>;
+      builtinWebBrowser: () => unknown;
+    }).builtinTabIdForPage = async () => 'tab-1';
+    (svc as unknown as { builtinWebBrowser: () => unknown }).builtinWebBrowser = () => wbMock;
+    seedPage(svc, page1);
+
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default', root: ws })) as never);
+    const wlRes = await svc.execute('s1', 'get_network', {});
+    expect(wlRes.isError).toBeUndefined();
+    expect(requests(send)).toHaveLength(0);
+    const wlJson = JSON.parse(toolText(wlRes)) as {
+      entries: Array<{ id: string }>;
+      crossOriginFilteredCount?: number;
+      crossOriginFilteredHosts?: string[];
+    };
+    expect(wlJson.entries.map((e) => e.id)).toEqual(['n-same', 'n-wl']);
+    expect(wlJson.crossOriginFilteredCount).toBe(1);
+    expect(wlJson.crossOriginFilteredHosts).toEqual(['thirdparty.evil']);
+
+    // allow_session 记住 get_network_body 后二次调用免批仍受同源过滤（选白名单外站点触发审批流）
+    const nonWlPage = new FakePage('p-nonwl', { url: 'https://other.example/app' });
+    const nonWlNet = [
+      { id: 'n-other', method: 'GET', url: 'https://other.example/api', type: 'XHR', status: 200, reqHeaders: {}, resHeaders: {}, ts: 10 },
+      ...mixedNet,
+    ];
+    seedPage(svc, nonWlPage, 's-mem');
+    wbMock.agentDebugSnapshot.mockImplementation(async () => ({
+      url: 'https://other.example/app',
+      title: 'Other',
+      network: nonWlNet,
+      netErrors: [],
+      console: [],
+      consoleErrors: [],
+    }));
+    const pBodyAsk = svc.execute('s-mem', 'get_network', { includeBody: true });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    const firstBodyRes = await pBodyAsk;
+    expect(firstBodyRes.isError).toBeUndefined();
+    const secondBodyRes = await svc.execute('s-mem', 'get_network', { includeBody: true });
+    expect(requests(send)).toHaveLength(1);
+    expect(JSON.parse(toolText(secondBodyRes)).entries.map((e: { id: string }) => e.id)).toEqual(['n-other']);
+    wbMock.agentDebugSnapshot.mockImplementation(async () => ({
+      url: tabUrl,
+      title: 'B3',
+      network: mixedNet,
+      netErrors: [],
+      console: [],
+      consoleErrors: [],
+    }));
+
+    // yolo 模式（非 plan）：get_network 与 get_network(includeBody=true) 零审批且全量返回
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
+    const yoloRes = await svc.execute('s1', 'get_network', { includeBody: true });
+    expect(yoloRes.isError).toBeUndefined();
+    expect(requests(send)).toHaveLength(1);
+    expect(JSON.parse(toolText(yoloRes)).entries.map((e: { id: string }) => e.id)).toEqual([
+      'n-same',
+      'n-wl',
+      'n-evil',
+    ]);
+
+    // 2) A-M1: 无初始页时从 about:blank 执行 inspect 期间跨源跳转到 evil.example 被拦截
+    const refBlank = (svc as unknown as {
+      refFor: (id: string) => { page?: unknown; cdp?: unknown; cdpForPage?: unknown; perfTrace?: unknown };
+    }).refFor('s2');
+    let blankUrl = 'about:blank';
+    const blankPage = new FakePage('p-blank', { url: blankUrl });
+    Object.defineProperty(blankPage, 'url', { value: () => blankUrl, configurable: true });
+    (svc as unknown as { sessionPage: (id: string) => Promise<FakePage> }).sessionPage = async (id: string) => {
+      if (id === 's2') {
+        refBlank.page = blankPage;
+        return blankPage;
+      }
+      return page1;
+    };
+    wbMock.agentDebugSnapshot.mockImplementationOnce(async () => {
+      blankUrl = 'https://evil.example/hijack';
+      return { url: 'about:blank', title: '', network: mixedNet, netErrors: [], console: [], consoleErrors: [] };
+    });
+    const blankRes = await svc.execute('s2', 'get_network', {});
+    expect(blankRes.isError).toBe(true);
+
+    // 3) A-M3: dropPageCdp 挂起旧 Tracing.end 时不阻塞新 page2，也不误 detach 新 cdp2
+    let endResolve!: () => void;
+    const endGate = new Promise<void>((r) => {
+      endResolve = r;
+    });
+    const detach1 = vi.fn(async () => undefined);
+    const cdp1 = {
+      send: vi.fn(async (m: string) => {
+        if (m === 'Tracing.end') await endGate;
+        return {};
+      }),
+      off: vi.fn(),
+      detach: detach1,
+    };
+    const detach2 = vi.fn(async () => undefined);
+    const cdp2 = { send: vi.fn(async () => ({})), off: vi.fn(), detach: detach2 };
+    const pA = new FakePage('pA', { url: 'https://a.example/' });
+    pA.ctx = { newCDPSession: async () => cdp1 };
+    const pB = new FakePage('pB', { url: 'https://b.example/' });
+    pB.ctx = { newCDPSession: async () => cdp2 };
+    const refCdp = (svc as unknown as {
+      refFor: (id: string) => { page?: unknown; cdp?: unknown; cdpForPage?: unknown; perfTrace?: unknown };
+    }).refFor('s-cdp');
+    refCdp.page = pA;
+    refCdp.cdp = cdp1;
+    refCdp.cdpForPage = pA;
+    refCdp.perfTrace = {
+      cdp: cdp1,
+      page: pA,
+      startedAt: 1,
+      categories: [],
+      events: [],
+      offCollected: vi.fn(),
+    };
+    const dropPending = (svc as unknown as { dropPageCdp: (r: unknown) => Promise<void> }).dropPageCdp(refCdp);
+    // pB 立刻绑定并拿新 CDP：不阻塞、不被旧 drop 抹掉
+    refCdp.page = pB;
+    const got2 = await (svc as unknown as {
+      getPageCdp: (r: unknown, p: FakePage) => Promise<unknown>;
+    }).getPageCdp(refCdp, pB);
+    expect(got2).toBe(cdp2);
+    expect(refCdp.cdp).toBe(cdp2);
+
+    endResolve();
+    await dropPending;
+    expect(detach1).toHaveBeenCalledTimes(1);
+    expect(detach2).not.toHaveBeenCalled();
+    expect(refCdp.cdp).toBe(cdp2);
   });
 });

@@ -16,7 +16,8 @@ import { isBuiltinHost, selectBuiltinActionTarget, type BrowserHostLike } from "
 import type { PageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
 import { isSensitiveTarget, type BrowserToolDef } from "./policy";
-import { isBlankPage } from "./snapshotWire";
+import { isBlankPage, originKeyOfUrl } from "./snapshotWire";
+export { originKeyOfUrl };
 
 /** `BrowserService` 的结构注入面（只列本模块用到的成员）。 */
 export interface ProbePageHost {
@@ -77,27 +78,87 @@ export async function resolveProbePage(
   return undefined;
 }
 
+export interface InspectContextSnapshot {
+  page?: Page;
+  host: string;
+  origin: string;
+  hadPage: boolean;
+  builtinTargetId?: string;
+}
+
+/** 只读快照 inspect 动作将作用的目标页与规范化 origin（不建桶、不建页、不绑定新 tab）。 */
+export async function probeInspectContext(
+  host: ProbePageHost,
+  sessionId: string,
+  toolName?: string,
+  args?: Record<string, unknown>,
+): Promise<InspectContextSnapshot> {
+  try {
+    const ref = host.pages.get(sessionId);
+    if (toolName === "code_coverage" && args?.action === "stop") {
+      const covPage = livePageOf(ref?.coverage?.page ?? ref?.page);
+      if (!covPage) return { host: "", origin: "", hadPage: false };
+      const url = covPage.url();
+      let h = "";
+      try {
+        h = new URL(url).hostname.toLowerCase();
+      } catch {
+        /* non-url */
+      }
+      return { page: covPage, host: h, origin: originKeyOfUrl(url), hadPage: true };
+    }
+    const page = livePageOf(ref?.page);
+    if (page && !hiddenBuiltinUserPage(host, sessionId, page)) {
+      const url = page.url();
+      let h = "";
+      try {
+        h = new URL(url).hostname.toLowerCase();
+      } catch {
+        /* non-url */
+      }
+      return { page, host: h, origin: originKeyOfUrl(url), hadPage: true };
+    }
+    if (isBuiltinHost(host.host)) {
+      const target = selectBuiltinActionTarget(host.host, sessionId);
+      if (!target) return { host: "", origin: "", hadPage: false };
+      let h = "";
+      try {
+        h = new URL(target.url).hostname.toLowerCase();
+      } catch {
+        /* non-url */
+      }
+      return {
+        host: h,
+        origin: originKeyOfUrl(target.url),
+        hadPage: true,
+        builtinTargetId: target.targetId,
+      };
+    }
+    if (!host.pages.has(sessionId)) {
+      const probe = await resolveProbePage(host, sessionId);
+      if (probe) {
+        const url = probe.url();
+        let h = "";
+        try {
+          h = new URL(url).hostname.toLowerCase();
+        } catch {
+          /* non-url */
+        }
+        return { page: probe, host: h, origin: originKeyOfUrl(url), hadPage: true };
+      }
+    }
+    return { host: "", origin: "", hadPage: false };
+  } catch {
+    return { host: "", origin: "", hadPage: false };
+  }
+}
+
 /** 审批前 host 归域：只读现有活动页或既有目标元数据；不建桶、不建页、不绑定新 tab。 */
 export async function probeContextHost(
   host: ProbePageHost,
   sessionId: string,
 ): Promise<string> {
-  try {
-    const page = livePageOf(host.pages.get(sessionId)?.page);
-    if (page && !hiddenBuiltinUserPage(host, sessionId, page))
-      return new URL(page.url()).hostname.toLowerCase();
-    if (isBuiltinHost(host.host)) {
-      const target = selectBuiltinActionTarget(host.host, sessionId);
-      return target ? new URL(target.url).hostname.toLowerCase() : "";
-    }
-    if (!host.pages.has(sessionId)) {
-      const probe = await resolveProbePage(host, sessionId);
-      if (probe) return new URL(probe.url()).hostname.toLowerCase();
-    }
-    return "";
-  } catch {
-    return "";
-  }
+  return (await probeInspectContext(host, sessionId)).host;
 }
 
 /** 敏感字段探测（对指定页）：取元素属性快照走 isSensitiveTarget，失败不强求。 */

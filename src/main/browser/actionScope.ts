@@ -20,6 +20,7 @@ import { cutText, truncate } from "@shared/text";
 export type ActionKind =
   | "click"
   | "clickAt"
+  | "drag"
   | "fill"
   | "fillForm"
   | "scroll"
@@ -64,6 +65,12 @@ export interface ActionScopeDeps {
   popups?: boolean;
   /** 是否监听作用页的 close/crash。new_page 会主动关闭旧页，不能因此 abort 自己。 */
   pageLifecycle?: boolean;
+  /** 可选对话框策略钩子：返回 'held' 表示由宿主暂存交由 handle_dialog（不自动 dismiss）；
+   *  返回 'handled' 表示已按工具参数就地 accept/dismiss；未实现则回落默认 dismiss。 */
+  onDialog?: (
+    dialog: Dialog,
+    page: Page,
+  ) => "handled" | "held" | void | Promise<"handled" | "held" | void>;
 }
 
 export interface ActionScopeOutcome {
@@ -71,6 +78,8 @@ export interface ActionScopeOutcome {
   navUrl?: string;
   popups: Page[];
   dialogTypes: string[];
+  /** 对话框被暂存等待 handle_dialog 处理（页面仍暂停，未自动 dismiss）。 */
+  dialogOpen?: boolean;
   /** 动作期间页面被关闭/崩溃；只表示结果未知，不代表已重建。 */
   pageClosed: boolean;
   /** 动作体是否已真正开始执行（false = 元素解析/前置校验阶段就失败，页面事件
@@ -163,6 +172,8 @@ export function createActionScope(
   /** 观察到的导航轮次：settle 期间再导航 → 回「等导航」（总预算内最多 2 轮）。 */
   let navRound = 0;
   const navWaiters = new Set<() => void>();
+  const dialogHoldWaiters = new Set<() => void>();
+  let dialogHeldTimer: ReturnType<typeof setTimeout> | undefined;
   const dialogTasks: Array<Promise<void>> = [];
   const popupListeners = new Map<
     Page,
@@ -171,6 +182,10 @@ export function createActionScope(
   const mainFrame = page.mainFrame();
   const popups = deps.popups !== false;
   const pageLifecycle = deps.pageLifecycle !== false;
+
+  const wakeDialogHeld = (): void => {
+    for (const wake of [...dialogHoldWaiters]) wake();
+  };
 
   const onNav = (frame: Frame): void => {
     if (frame !== mainFrame) return; // 只认主 frame（子 frame 导航不算动作导航）
@@ -181,6 +196,34 @@ export function createActionScope(
   };
   const onDialog = (dialog: Dialog): void => {
     outcome.dialogTypes.push(dialog.type()); // 只记 type，message 绝不读取/落盘
+    if (deps.onDialog) {
+      const targetPage = dialog.page?.() ?? active;
+      try {
+        const ret = deps.onDialog(dialog, targetPage);
+        if (ret && typeof (ret as Promise<unknown>).then === "function") {
+          dialogTasks.push(
+            withCap(
+              (ret as Promise<"handled" | "held" | void>).then((v) => {
+                if (v === "held") {
+                  outcome.dialogOpen = true;
+                  wakeDialogHeld();
+                }
+              }),
+              timings.dialogCapMs,
+            ),
+          );
+          return;
+        }
+        if (ret === "held") {
+          outcome.dialogOpen = true;
+          dialogHeldTimer = setTimeout(wakeDialogHeld, 15);
+          return;
+        }
+        if (ret === "handled") return;
+      } catch {
+        /* fallback dismiss below */
+      }
+    }
     dialogTasks.push(
       withCap(dialog.dismiss().catch(() => undefined), timings.dialogCapMs),
     );
@@ -241,7 +284,9 @@ export function createActionScope(
   }): Promise<ActionScopeOutcome> => {
     if (after) return after;
     after = (async () => {
-      if (opts?.skipWait || outcome.pageClosed || signal.aborted) return outcome;
+      if (opts?.skipWait || outcome.pageClosed || outcome.dialogOpen || signal.aborted) {
+        return outcome;
+      }
       // 总预算只在动作之后计时（动作本身有自己的超时，不吃这份预算）。
       totalTimer = setTimeout(() => {
         outcome.timedOut = true;
@@ -308,8 +353,19 @@ export function createActionScope(
       const aborted = new Promise<never>((_, reject) => {
         rejectOnAbort = reject;
       });
+      let resolveOnHeld!: (val: unknown) => void;
+      const held = new Promise<unknown>((resolve) => {
+        resolveOnHeld = resolve;
+      });
+      const onDialogHeld = (): void => {
+        if (!actionFinished) resolveOnHeld(undefined);
+      };
       const finishAction = (): void => {
         actionFinished = true;
+        if (dialogHeldTimer !== undefined) {
+          clearTimeout(dialogHeldTimer);
+          dialogHeldTimer = undefined;
+        }
         resolveActionSettled();
       };
       const onAbort = (): void => {
@@ -317,6 +373,7 @@ export function createActionScope(
         if (!actionFinished) rejectOnAbort(abortError());
       };
       signal.addEventListener("abort", onAbort, { once: true });
+      dialogHoldWaiters.add(onDialogHeld);
       try {
         if (signal.aborted) {
           resolveActionSettled();
@@ -330,9 +387,10 @@ export function createActionScope(
           actionPromise = Promise.reject(err);
         }
         void actionPromise.then(finishAction, finishAction);
-        return await Promise.race([actionPromise, aborted]);
+        return (await Promise.race([actionPromise, aborted, held])) as Awaited<ReturnType<typeof action>>;
       } finally {
         signal.removeEventListener("abort", onAbort);
+        dialogHoldWaiters.delete(onDialogHeld);
       }
     },
     abort: (source) => {
@@ -359,7 +417,12 @@ export function createActionScope(
         }
         popupListeners.clear();
         if (totalTimer !== undefined) clearTimeout(totalTimer);
+        if (dialogHeldTimer !== undefined) {
+          clearTimeout(dialogHeldTimer);
+          dialogHeldTimer = undefined;
+        }
         for (const wake of [...navWaiters]) wake();
+        wakeDialogHeld();
         ctl.abort();
         await Promise.all(dialogTasks);
       })();
@@ -439,7 +502,9 @@ export function actionOutcomeSuffix(
   }
   if (outcome.dialogTypes.length > 0) {
     const types = [...new Set(outcome.dialogTypes)].map((t) => `dialog:${t}`);
-    out += `；已关闭对话框 ${types.join(",")}`;
+    out += outcome.dialogOpen
+      ? `；弹出对话框 ${types.join(",")}（页面已暂停等待处理，请调用 handle_dialog）`
+      : `；已关闭对话框 ${types.join(",")}`;
   }
   if (outcome.pageClosed)
     out += builtinHost

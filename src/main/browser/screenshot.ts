@@ -8,11 +8,70 @@ import type { CDPSession, Page } from "playwright-core";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
 import type { PageRef } from "./pageRef";
-import { BUDGET } from "./policy";
+import { BUDGET } from "./budget";
 
 interface ImageSize {
   width: number;
   height: number;
+}
+
+export type ScreenshotFormat = "png" | "jpeg" | "webp";
+
+export interface ScreenshotCaptureOptions {
+  format?: ScreenshotFormat;
+  quality?: number;
+  fullPage?: boolean;
+  clip?: { x: number; y: number; width: number; height: number; scale?: number };
+  captureBeyondViewport?: boolean;
+  fromSurface?: boolean;
+}
+
+export interface CapturedImageResult {
+  buffer: Buffer;
+  base64: string;
+  format: ScreenshotFormat;
+  mimeType: string;
+}
+
+export function mimeTypeForFormat(format: ScreenshotFormat): string {
+  if (format === "png") return "image/png";
+  if (format === "webp") return "image/webp";
+  return "image/jpeg";
+}
+
+export type ScreenshotErrorCode =
+  | "NO_SURFACE"
+  | "ZERO_VIEWPORT"
+  | "CAPTURE_TIMEOUT"
+  | "CAPTURE_EMPTY"
+  | "INVALID_CLIP"
+  | "SCREENSHOT_TOO_LARGE"
+  | "SCREENSHOT_FAILED";
+
+const KNOWN_SHOT_CODES: readonly ScreenshotErrorCode[] = [
+  "INVALID_CLIP",
+  "NO_SURFACE",
+  "ZERO_VIEWPORT",
+  "CAPTURE_TIMEOUT",
+  "CAPTURE_EMPTY",
+];
+
+export function classifyScreenshotError(err: unknown): { code: ScreenshotErrorCode; message: string } {
+  const message = err instanceof Error ? err.message : String(err ?? "unknown error");
+  for (const code of KNOWN_SHOT_CODES) {
+    if (message.includes(code)) return { code, message };
+  }
+  if (/timeout|timed out/i.test(message)) return { code: "CAPTURE_TIMEOUT", message };
+  if (/zero.?viewport|0x0|renderer surface|no surface/i.test(message)) return { code: "NO_SURFACE", message };
+  return { code: "SCREENSHOT_FAILED", message };
+}
+
+function preferShotError(a: unknown, b: unknown): unknown {
+  if (!a) return b;
+  if (!b) return a;
+  return classifyScreenshotError(b).code !== "SCREENSHOT_FAILED" && classifyScreenshotError(a).code === "SCREENSHOT_FAILED"
+    ? b
+    : a;
 }
 
 /** BrowserService 的截图宿主面。 */
@@ -33,39 +92,101 @@ export class BrowserScreenshot {
     private readonly viewportProbeTimeoutMs = 1_000,
   ) {}
 
-  async captureJpeg(ref: PageRef, page: Page): Promise<string | undefined> {
+  async captureJpeg(
+    ref: PageRef,
+    page: Page,
+    opts?: ScreenshotCaptureOptions,
+  ): Promise<string | undefined> {
+    const res = await this.captureImage(ref, page, opts);
+    if (res.base64.length > BUDGET.screenshotDataUrlMaxChars) {
+      log.warn("browser", "screenshot exceeds budget, dropped", {
+        chars: res.base64.length,
+      });
+      return undefined;
+    }
+    return res.base64;
+  }
+
+  async captureImage(
+    ref: PageRef,
+    page: Page,
+    opts?: ScreenshotCaptureOptions,
+  ): Promise<CapturedImageResult> {
+    const format: ScreenshotFormat = opts?.format ?? "jpeg";
+    const quality = opts?.quality ?? (format === "webp" ? 80 : BUDGET.screenshotQuality);
     let buf: Buffer | undefined;
-    if (this.preferOffscreen)
-      buf = await this.captureJpegOffscreen(ref, page).catch(() => undefined);
-    if (!buf) {
+    let bestErr: unknown;
+    const forceCdp =
+      opts?.captureBeyondViewport === true ||
+      opts?.clip?.scale !== undefined ||
+      opts?.fromSurface !== undefined;
+    if (this.preferOffscreen || forceCdp) {
+      try {
+        buf = await this.captureOffscreen(ref, page, opts, format, quality, opts?.fromSurface ?? forceCdp);
+      } catch (err) {
+        bestErr = preferShotError(bestErr, err);
+      }
+    }
+    if (!buf && forceCdp && opts?.fromSurface === undefined) {
+      try {
+        buf = await this.captureOffscreen(ref, page, opts, format, quality, false);
+      } catch (err) {
+        bestErr = preferShotError(bestErr, err);
+      }
+    }
+    if (!buf && !opts?.captureBeyondViewport && opts?.fromSurface !== false) {
       try {
         buf = await page.screenshot({
-          type: "jpeg",
-          quality: BUDGET.screenshotQuality,
+          type: format,
+          ...(format !== "png" ? { quality } : {}),
+          ...(opts?.fullPage ? { fullPage: true } : {}),
           timeout: 8_000,
           animations: "disabled",
+          ...(opts?.clip ? { clip: opts.clip } : {}),
         });
         this.preferOffscreen = false;
       } catch (primaryErr) {
-        const fallback = await this.captureJpegOffscreen(ref, page).catch(
-          () => undefined,
-        );
-        if (!fallback) throw primaryErr;
+        bestErr = preferShotError(bestErr, primaryErr);
+        let fallback: Buffer | undefined;
+        try {
+          fallback = await this.captureOffscreen(
+            ref,
+            page,
+            opts,
+            format,
+            quality,
+            opts?.fromSurface ?? false,
+          );
+        } catch (fallbackErr) {
+          bestErr = preferShotError(bestErr, fallbackErr);
+        }
+        if (!fallback) throw bestErr;
         if (!this.preferOffscreen)
           log.info("browser", "screenshot recovered via offscreen CDP fallback");
         this.preferOffscreen = true;
         buf = fallback;
       }
     }
-    const b64 = buf.toString("base64");
-    if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
-      log.warn("browser", "screenshot exceeds budget, dropped", {
-        chars: b64.length,
-      });
-      return undefined;
+    if (!buf) throw bestErr ?? new Error("CAPTURE_EMPTY: 截图失败或返回空帧");
+    const base64 = buf.toString("base64");
+    if (this.host.isCurrent(ref, page)) {
+      // 裁剪/超视口/整页截图不适用整页像素→CSS缩放：显式清掉旧坐标映射防后续 space:"shot" 错算。
+      if (opts?.clip || opts?.captureBeyondViewport || opts?.fullPage) {
+        ref.shotScale = undefined;
+      } else {
+        await this.refreshShotScale(ref, page, buf);
+      }
     }
-    // 记录截图像素 → CSS 视口映射：高 DPI 下 click_at/hover 需要反算；旧页不得写新桶。
-    if (!this.host.isCurrent(ref, page)) return b64;
+    return {
+      buffer: buf,
+      base64,
+      format,
+      mimeType: mimeTypeForFormat(format),
+    };
+  }
+
+  private async refreshShotScale(ref: PageRef, page: Page, buf: Buffer): Promise<void> {
+    let nextScale: PageRef["shotScale"];
     try {
       const shot = this.host.readImageSize(buf);
       if (shot.width > 0 && shot.height > 0) {
@@ -81,7 +202,7 @@ export class BrowserScreenshot {
             vp = { width: parts[0]!, height: parts[1]! };
         }
         if (vp?.width && vp.height) {
-          ref.shotScale = {
+          nextScale = {
             shotW: shot.width,
             shotH: shot.height,
             cssW: vp.width,
@@ -92,22 +213,48 @@ export class BrowserScreenshot {
     } catch {
       /* 映射失败只影响坐标反算，不阻塞截图 */
     }
-    return b64;
+    ref.shotScale = nextScale;
   }
 
   /** CDP send 本身无超时参数：离屏截图 6s 自超时。 */
-  private async captureJpegOffscreen(
+  private async captureOffscreen(
     ref: PageRef,
     page: Page,
+    opts: ScreenshotCaptureOptions | undefined,
+    format: ScreenshotFormat,
+    quality: number,
+    fromSurface = false,
   ): Promise<Buffer | undefined> {
     const session = await this.host.getPageCdp(ref, page);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      let clip = opts?.clip ? { ...opts.clip, scale: opts.clip.scale ?? 1 } : undefined;
+      let beyond = opts?.captureBeyondViewport === true;
+      if (opts?.fullPage && !clip) {
+        const metrics = (await session
+          .send("Page.getLayoutMetrics")
+          .catch(() => undefined)) as
+          | { cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } }
+          | undefined;
+        const content = metrics?.cssContentSize ?? metrics?.contentSize;
+        if (content && content.width > 0 && content.height > 0) {
+          clip = {
+            x: 0,
+            y: 0,
+            width: Math.ceil(content.width),
+            height: Math.ceil(content.height),
+            scale: 1,
+          };
+        }
+        beyond = true;
+      }
       const res = await Promise.race([
         session.send("Page.captureScreenshot", {
-          format: "jpeg",
-          quality: BUDGET.screenshotQuality,
-          fromSurface: false,
+          format,
+          ...(format !== "png" ? { quality } : {}),
+          fromSurface,
+          ...(clip ? { clip } : {}),
+          ...(beyond ? { captureBeyondViewport: true } : {}),
         }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
@@ -116,6 +263,7 @@ export class BrowserScreenshot {
           );
         }),
       ]);
+      if (!res?.data) return undefined;
       return Buffer.from(res.data, "base64");
     } finally {
       if (timer !== undefined) clearTimeout(timer);

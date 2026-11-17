@@ -70,8 +70,11 @@ export interface BuiltinBridgeBackend {
   sendCdp(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown>;
   /** 订阅目标 tab 的 CDP 事件流；返回摘订阅函数。 */
   onCdpEvent(webContentsId: number, cb: (method: string, params: unknown) => void): () => void;
-  /** 整视口 JPEG 截图（base64；视图隐藏/已销毁时抛错）。 */
-  captureJpeg(webContentsId: number, quality: number): Promise<string>;
+  /** 整视口 / 裁剪 JPEG 截图（base64；视图隐藏/已销毁时抛错）。 */
+  captureJpeg(
+    webContentsId: number,
+    qualityOrOpts: number | { format?: 'png' | 'jpeg' | 'webp'; quality?: number; clip?: { x: number; y: number; width: number; height: number; scale?: number }; captureBeyondViewport?: boolean; fromSurface?: boolean },
+  ): Promise<string>;
   /** 浏览器对外 UA（= 页面实际收到的身份）。唯一策略源在内置浏览器侧
    *  （webbrowser/userAgent.ts）；桥只转发，不自己拼 —— Browser.getVersion 应答
    *  必须与页面实收 UA 逐字一致，否则 playwright 按一个身份做特性分档、
@@ -409,17 +412,27 @@ class BridgeConn {
       return;
     }
     if (method === 'Page.captureScreenshot') {
-      // 桥层拦截①：CDP captureScreenshot 在 WCV 上挂起不回包（P12 实测复现），
-      // 改走 webContents.capturePage（批注层已验证链路）。clip/fromSurface 忽略
-      // （BrowserService 只整视口截图）；视图隐藏时 backend 抛错 → 快速失败，
-      // 不会出现受管模式「最小化挂起 8s」的等待。
+      // 桥层拦截①：可见时走 webContents.capturePage，裁剪/离屏/后台透传 options 并保留固定结构化错误码。
       try {
-        const quality = typeof params.quality === 'number' ? params.quality : 50;
-        const data = await this.bridge.capture(target.webContentsId, quality);
+        const format = params.format === 'png' || params.format === 'webp' ? params.format : undefined;
+        const quality = typeof params.quality === 'number' ? params.quality : (format === 'webp' ? 80 : 50);
+        const clip = params.clip !== undefined ? parseCaptureClip(params.clip) : undefined;
+        const captureBeyondViewport = params.captureBeyondViewport === true;
+        const fromSurface = params.fromSurface === false ? false : undefined;
+        const data = format || clip || captureBeyondViewport || fromSurface !== undefined
+          ? await this.bridge.capture(target.webContentsId, {
+              ...(format !== 'png' ? { quality } : {}),
+              ...(format ? { format } : {}),
+              ...(clip ? { clip } : {}),
+              ...(captureBeyondViewport ? { captureBeyondViewport: true } : {}),
+              ...(fromSurface !== undefined ? { fromSurface } : {}),
+            })
+          : await this.bridge.capture(target.webContentsId, quality);
         this.respond(id, { data }, undefined, ses.id);
-      } catch {
+      } catch (err) {
         log.warn('browser.host', 'cdp command failed', { method: 'Page.captureScreenshot' });
-        this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
+        const code = captureErrorCode(err);
+        this.respond(id, undefined, { code: -32000, message: code ?? ERR_COMMAND_FAILED }, ses.id);
       }
       return;
     }
@@ -564,8 +577,11 @@ export class BuiltinCdpBridge {
     return this.backend.onCdpEvent(webContentsId, cb);
   }
 
-  capture(webContentsId: number, quality: number): Promise<string> {
-    return this.backend.captureJpeg(webContentsId, quality);
+  capture(
+    webContentsId: number,
+    qualityOrOpts: number | { format?: 'png' | 'jpeg' | 'webp'; quality?: number; clip?: { x: number; y: number; width: number; height: number; scale?: number }; captureBeyondViewport?: boolean; fromSurface?: boolean },
+  ): Promise<string> {
+    return this.backend.captureJpeg(webContentsId, qualityOrOpts);
   }
 
   /** 启动 HTTP(/json/version) + WS(/cdp) 端点（127.0.0.1 随机端口；幂等）。 */
@@ -787,5 +803,42 @@ function versionPayload(userAgent: string): Record<string, unknown> {
     revision: '',
     userAgent,
     jsVersion: process.versions.v8 ?? '',
+  };
+}
+
+const SAFE_CAPTURE_ERROR_CODES = new Set([
+  'NO_SURFACE',
+  'ZERO_VIEWPORT',
+  'CAPTURE_TIMEOUT',
+  'CAPTURE_EMPTY',
+  'INVALID_CLIP',
+]);
+
+function captureErrorCode(err: unknown): string | undefined {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code = msg.split(':', 1)[0]?.trim() ?? '';
+  return SAFE_CAPTURE_ERROR_CODES.has(code) ? code : undefined;
+}
+
+function parseCaptureClip(raw: unknown): { x: number; y: number; width: number; height: number; scale?: number } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('INVALID_CLIP: clip 必须为对象');
+  }
+  const r = raw as Record<string, unknown>;
+  if (typeof r.x !== 'number' || typeof r.y !== 'number' || typeof r.width !== 'number' || typeof r.height !== 'number') {
+    throw new Error('INVALID_CLIP: clip 缺少数值坐标或宽高');
+  }
+  if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+    throw new Error('INVALID_CLIP: clip 坐标须有限且宽高大于 0');
+  }
+  if (r.scale !== undefined && (typeof r.scale !== 'number' || !Number.isFinite(r.scale) || r.scale <= 0)) {
+    throw new Error('INVALID_CLIP: clip.scale 必须为正数');
+  }
+  return {
+    x: r.x,
+    y: r.y,
+    width: r.width,
+    height: r.height,
+    ...(typeof r.scale === 'number' ? { scale: r.scale } : {}),
   };
 }

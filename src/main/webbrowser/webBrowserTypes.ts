@@ -67,8 +67,12 @@ export interface WebTab {
   agentInputUntil: number;
   /** 内存态 console error 环形缓冲（最多 20 条） */
   consoleErrors: string[];
+  /** 带时间戳的 console error 缓冲（最多 100 条，供 agent since 过滤） */
+  consoleErrorEntries?: Array<{ text: string; ts: number }>;
   /** 内存态网络错误环形缓冲（最多 20 条；4xx/5xx/连接失败，URL 已剥 query/hash） */
   netErrors: string[];
+  /** 带时间戳/方法/URL 的网络错误缓冲（最多 100 条，供 agent 过滤） */
+  netErrorEntries?: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string }>;
   /** 全级别 console 环形缓冲（最多 300 条，text 截 1KB；调试抽屉数据源） */
   consoleLog: WebConsoleEntry[];
   /** console 条目 id 自增器 */
@@ -90,8 +94,30 @@ export interface WebTab {
   netFinished: Set<string>;
   /** requestId → 重定向 hop 代次（旧跳迟到正文/请求体隔离）。 */
   netHop: Map<string, number>;
+  /** requestId → 分阶段耗时与协议/优先级摘要（与 shared WebNetworkEntry 隔离，不触 C-1）。 */
+  netTimings?: Map<string, {
+    dnsMs?: number;
+    tcpMs?: number;
+    tlsMs?: number;
+    waitTtfbMs?: number;
+    downloadMs?: number;
+    totalMs?: number;
+    protocol?: string;
+    priority?: string;
+    encodedDataLength?: number;
+  }>;
   /** 正文总量（字节）：与 NET_BODY_BUDGET 对账，超预算丢最旧条目的正文。 */
   netBodyBytes: number;
+  /** Agent 专用预脱敏流式帧缓冲（WS/SSE，先按整帧脱敏再进滑窗，防滑窗切掉键名泄漏凭据）。 */
+  netAgentStreams?: Map<string, {
+    frames: Array<{ text: string; bytes: number; isDataFrame: boolean }>;
+    totalBytes: number;
+    capturedFrames: number;
+    retainedDataFrames: number;
+    dropped?: boolean;
+  }>;
+  netAgentStreamBytes?: number;
+  netTombstones?: Set<string>;
   /** 下一次建条目时打「导航开始」分隔标记（preserve 开时不再无痕断档，见 did-start-navigation）。 */
   netNavPending: boolean;
   /** 预热那一步 about:blank 的历史项下标**列表**（只认自己造的；按 URL 找「第一个 about:blank」
@@ -139,6 +165,19 @@ export interface WebTab {
   layerContexts: Map<string, number>;
   /** 本地文件页注入的应用滚动条样式 key（重新导航/重建 view 前先摘掉，防重复叠加） */
   scrollbarCssKey?: string;
+  /** agent 虚拟视口覆写（后台 0×0 tab 维持布局视口，或 set_viewport 显式指定）。
+   *  pinned=true 表示由 set_viewport 显式钉住，可见活动页也优先按此视口布局。 */
+  agentViewport?: {
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    mobile: boolean;
+    pinned?: boolean;
+  };
+  /** agent 隔离上下文独立 Electron partition 名（无 `persist:` 前缀 = 内存态无痕分区）。 */
+  partitionOverride?: string;
+  /** 一次性或关闭即清空的隔离分区标记。 */
+  ephemeralPartition?: boolean;
 }
 
 /** 会话级视图组：一组 tab + 挂载/弹出/布局状态。一个时刻只挂载活动 tab 的 view。 */

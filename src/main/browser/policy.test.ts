@@ -24,6 +24,7 @@ import {
   redactHeaders,
   redactPostDataLike,
   redactUrlForTool,
+  requiresPerCallApproval,
   stripUrlSensitive,
   summarizeArgs,
   toolDef,
@@ -32,13 +33,18 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-    it('三十二个原语齐备且每个都带 tier', () => {
+  it('四十八个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
+      'audit_page',
+      'clear_console',
       'clear_mocks',
       'click',
       'click_at',
       'close_page',
+      'code_coverage',
+      'drag',
+      'emulate',
       'evaluate_script',
       'extract_content',
       'fill',
@@ -46,23 +52,34 @@ describe('工具清单与分级元数据', () => {
       'find',
       'get_console',
       'get_console_errors',
+      'get_css_styles',
+      'get_issues',
       'get_network',
       'get_network_errors',
       'get_storage',
       'go_back',
       'go_forward',
+      'handle_dialog',
       'hover',
       'list_mocks',
       'list_pages',
+      'memory_snapshot',
       'mock_route',
       'navigate_page',
       'new_page',
+      'performance_analyze_insight',
+      'performance_start_trace',
+      'performance_stop_trace',
       'press_key',
       'reload',
+      'screencast_start',
+      'screencast_stop',
       'scroll_page',
       'scroll_to_text',
       'select_page',
       'set_mock_enabled',
+      'set_viewport',
+      'show_page',
       'snapshot',
       'take_screenshot',
       'upload_file',
@@ -75,17 +92,24 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('snapshot')!.tier).toBe('read');
     expect(toolDef('find')!.tier).toBe('read');
     expect(toolDef('take_screenshot')!.tier).toBe('read');
+    expect(toolDef('get_css_styles')!.tier).toBe('read');
     expect(toolDef('list_pages')!.tier).toBe('read');
     expect(toolDef('list_mocks')!.tier).toBe('read');
     expect(toolDef('select_page')!.tier).toBe('read');
+    expect(toolDef('show_page')!.tier).toBe('read');
+    expect(toolDef('set_viewport')!.tier).toBe('read');
+    expect(toolDef('clear_console')!.tier).toBe('read');
+    expect(toolDef('audit_page')!.tier).toBe('read');
+    expect(toolDef('get_issues')!.tier).toBe('read');
+    expect(toolDef('performance_analyze_insight')!.tier).toBe('read');
     expect(toolDef('navigate_page')!.tier).toBe('navigate');
     expect(toolDef('hover')!.tier).toBe('read');
     expect(toolDef('wait_for')!.tier).toBe('read');
     expect(toolDef('extract_content')!.tier).toBe('read');
       expect(toolDef('get_console_errors')!.tier).toBe('read');
       expect(toolDef('get_network_errors')!.tier).toBe('read');
-      for (const n of ['get_console', 'get_network', 'get_storage']) expect(toolDef(n)!.tier).toBe('inspect');
-    for (const n of ['click', 'click_at', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key', 'upload_file', 'mock_route', 'clear_mocks', 'set_mock_enabled']) {
+      for (const n of ['get_console', 'get_network', 'get_storage', 'memory_snapshot', 'code_coverage']) expect(toolDef(n)!.tier).toBe('inspect');
+    for (const n of ['click', 'click_at', 'drag', 'emulate', 'handle_dialog', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key', 'upload_file', 'mock_route', 'clear_mocks', 'set_mock_enabled', 'screencast_start', 'screencast_stop', 'performance_start_trace', 'performance_stop_trace']) {
       expect(toolDef(n)!.tier).toBe('write');
     }
   });
@@ -768,5 +792,116 @@ describe('授权记忆 GrantMemory（内存 Map，cap 500 FIFO）', () => {
     expect(m.has('s10|tool:click')).toBe(true);
     expect(m.deletePrefix('s1|')).toBe(0);
     expect(m.size).toBe(2);
+  });
+});
+
+describe('新增能力策略校验与摘要（P0/P1/P2）', () => {
+  it('get_storage 支持 prefix 且与 keys 等价满足 values=true 约束', () => {
+    expect(validateArgs(toolDef('get_storage')!, { values: true, prefix: 'pmd.' })).toBeUndefined();
+    expect(validateArgs(toolDef('get_storage')!, { values: true, prefix: '   ' })).toContain('prefix');
+    expect(summarizeArgs('get_storage', { values: true, prefix: 'pmd.' })).toBe('读取 localStorage 前缀 pmd. 的键值');
+    expect(summarizeArgs('get_storage', { prefix: 'pmd.' })).toBe('读取 localStorage 键清单（前缀 pmd.）');
+  });
+
+  it('click_at 支持 selector+offset 锚点，拒绝缺坐标且缺 selector 的调用', () => {
+    expect(validateArgs(toolDef('click_at')!, { selector: '#canvas' })).toBeUndefined();
+    expect(validateArgs(toolDef('click_at')!, { selector: '#canvas', offsetX: 12, offsetY: 24 })).toBeUndefined();
+    expect(validateArgs(toolDef('click_at')!, { offsetX: 10 })).toContain('selector');
+    expect(validateArgs(toolDef('click_at')!, {})).toBeDefined();
+    expect(summarizeArgs('click_at', { selector: '#canvas', offsetX: 10, offsetY: 20 })).toBe('元素坐标点击 #canvas');
+  });
+
+  it('set_viewport / show_page / clear_console / mock_route 新增参数校验与摘要', () => {
+    expect(validateArgs(toolDef('set_viewport')!, { width: 1280, height: 800, deviceScaleFactor: 2, mobile: true })).toBeUndefined();
+    expect(validateArgs(toolDef('set_viewport')!, { width: 0, height: 800 })).toBeDefined();
+    expect(validateArgs(toolDef('set_viewport')!, { width: 1280, height: 800, deviceScaleFactor: 9 })).toBeDefined();
+    expect(validateArgs(toolDef('new_page')!, { width: 8192, height: 800 })).toBeDefined();
+    expect(validateArgs(toolDef('new_page')!, { deviceScaleFactor: 0 })).toBeDefined();
+    expect(validateArgs(toolDef('take_screenshot')!, { clip: { x: 0, y: 0, width: 10, height: 10, scale: 0 } })).toBeDefined();
+    expect(validateArgs(toolDef('hover')!, { offsetX: 5 })).toContain('selector');
+    expect(summarizeArgs('set_viewport', { width: 390, height: 844, mobile: true })).toBe('设置视口 390x844 (mobile)');
+    expect(summarizeArgs('show_page', { pageId: 'p1' })).toBe('置前台标签页 pageId=p1');
+    expect(summarizeArgs('clear_console', { target: 'network' })).toBe('清空调试缓冲（network）');
+    expect(validateArgs(toolDef('mock_route')!, { urlPattern: '/api/*', scope: 'session', waitForHit: true, timeoutMs: 2000 })).toBeUndefined();
+  });
+
+  it('Batch 2 新增参数（ignoreCache / initScript / evaluate args / resourceTypes / storageType / isolatedContext）校验、摘要与审批分级', () => {
+    expect(validateArgs(toolDef('navigate_page')!, { url: 'https://a.example/', ignoreCache: true, initScript: 'window.x=1;' })).toBeUndefined();
+    expect(validateArgs(toolDef('navigate_page')!, { url: 'https://a.example/', ignoreCache: 'yes' })).toMatch(/ignoreCache/);
+    expect(validateArgs(toolDef('navigate_page')!, { url: 'https://a.example/', initScript: '' })).toMatch(/initScript/);
+
+    expect(validateArgs(toolDef('reload')!, { ignoreCache: true })).toBeUndefined();
+    expect(validateArgs(toolDef('reload')!, { ignoreCache: 1 })).toMatch(/ignoreCache/);
+
+    expect(validateArgs(toolDef('evaluate_script')!, { script: '(a, b) => a', args: [{ uid: 1 }, 'x', 2, true, null] })).toBeUndefined();
+    expect(validateArgs(toolDef('evaluate_script')!, { script: '1', args: [{ uid: 0 }] })).toMatch(/args/);
+    expect(validateArgs(toolDef('evaluate_script')!, { script: '1', args: [{ uid: 1, extra: 2 }] })).toMatch(/args/);
+
+    expect(validateArgs(toolDef('get_network')!, { resourceTypes: ['xhr', 'fetch'] })).toBeUndefined();
+    expect(validateArgs(toolDef('get_network')!, { resourceTypes: [] })).toMatch(/resourceTypes/);
+
+    expect(validateArgs(toolDef('get_storage')!, { storageType: 'cookies' })).toBeUndefined();
+    expect(validateArgs(toolDef('get_storage')!, { storageType: 'indexeddb' })).toBeUndefined();
+    expect(validateArgs(toolDef('get_storage')!, { storageType: 'cache' })).toMatch(/storageType/);
+    expect(validateArgs(toolDef('get_storage')!, { storageType: 'indexeddb', values: true, keys: ['k1'] })).toMatch(/dbName/);
+    expect(validateArgs(toolDef('get_storage')!, { storageType: 'indexeddb', values: true, dbName: 'app', storeName: 'kv', keys: ['k1'] })).toBeUndefined();
+    expect(requiresPerCallApproval(toolDef('get_storage')!, { storageType: 'indexeddb', values: true, dbName: 'app', storeName: 'kv', keys: ['k1'] }, 'yolo')).toBe(true);
+    expect(requiresPerCallApproval(toolDef('get_storage')!, { storageType: 'cookies', values: true, keys: ['sid'] }, 'yolo')).toBe(true);
+    expect(summarizeArgs('get_storage', { storageType: 'cookies', values: true, keys: ['sid'] })).toBe('读取 Cookies 指定 1 个键值');
+    expect(summarizeArgs('get_storage', { storageType: 'session' })).toBe('读取 sessionStorage 键清单');
+    expect(summarizeArgs('get_storage', { storageType: 'indexeddb', dbName: 'app', storeName: 'kv' })).toContain('IndexedDB');
+
+    expect(validateArgs(toolDef('new_page')!, { isolatedContext: true })).toBeUndefined();
+    expect(validateArgs(toolDef('new_page')!, { isolatedContext: 'userA' })).toBeUndefined();
+    expect(validateArgs(toolDef('new_page')!, { isolatedContext: '' })).toMatch(/isolatedContext/);
+
+    // Batch 3：录像 / 性能 Trace / 页面审计 / 高级诊断（契约 203 变异锚点）
+    expect(validateArgs(toolDef('get_console')!, { resolveSourceMaps: true })).toBeUndefined();
+    expect(validateArgs(toolDef('get_console')!, { resolveSourceMaps: 'yes' })).toMatch(/resolveSourceMaps/);
+
+    expect(validateArgs(toolDef('screencast_start')!, { format: 'html', maxWidth: 1280, quality: 70 })).toBeUndefined();
+    expect(validateArgs(toolDef('screencast_start')!, { format: 'avi' })).toMatch(/format/);
+    expect(validateArgs(toolDef('screencast_start')!, { maxWidth: 100 })).toMatch(/maxWidth/);
+    expect(validateArgs(toolDef('screencast_stop')!, { format: 'mjpeg', filePath: 'out/rec.mjpeg' })).toBeUndefined();
+    expect(validateArgs(toolDef('screencast_stop')!, { filePath: '' })).toMatch(/filePath/);
+    expect(summarizeArgs('screencast_stop', { format: 'html', filePath: '/secret/dir/clip.html' })).toBe(
+      '停止录制并导出视频（html file=clip.html）',
+    );
+
+    expect(validateArgs(toolDef('performance_start_trace')!, { reload: true, autoStop: true, ignoreCache: true })).toBeUndefined();
+    expect(validateArgs(toolDef('performance_start_trace')!, { waitMs: -1 })).toMatch(/waitMs/);
+    expect(validateArgs(toolDef('performance_stop_trace')!, { saveRawTrace: true, filePath: 'traces/run.json' })).toBeUndefined();
+    expect(validateArgs(toolDef('performance_stop_trace')!, { saveRawTrace: 1 })).toMatch(/saveRawTrace/);
+    expect(summarizeArgs('performance_stop_trace', { filePath: '/abs/path/trace.json' })).toBe(
+      '停止性能 Trace 并保存（file=trace.json）',
+    );
+    expect(validateArgs(toolDef('performance_analyze_insight')!, { section: 'cwv', limit: 10 })).toBeUndefined();
+    expect(validateArgs(toolDef('performance_analyze_insight')!, { section: 'unknown' })).toMatch(/section/);
+
+    expect(validateArgs(toolDef('audit_page')!, { categories: ['accessibility', 'contrast'], maxNodes: 5 })).toBeUndefined();
+    expect(validateArgs(toolDef('audit_page')!, { categories: [] })).toMatch(/categories/);
+    expect(validateArgs(toolDef('audit_page')!, { categories: ['bogus'] })).toMatch(/categories/);
+
+    expect(validateArgs(toolDef('get_issues')!, { limit: 20, code: 'Cookie', clear: true })).toBeUndefined();
+    expect(validateArgs(toolDef('get_issues')!, { limit: 0 })).toMatch(/limit/);
+    expect(validateArgs(toolDef('memory_snapshot')!, { mode: 'heap', filePath: 'dumps/h.heapsnapshot' })).toBeUndefined();
+    expect(validateArgs(toolDef('memory_snapshot')!, { mode: 'metrics', filePath: 'dumps/h.heapsnapshot' })).toMatch(/heap/);
+    expect(validateArgs(toolDef('memory_snapshot')!, { mode: 'sampling', durationMs: 500 })).toBeUndefined();
+    expect(validateArgs(toolDef('memory_snapshot')!, { mode: 'bogus' })).toMatch(/mode/);
+
+    // memory_snapshot(mode='heap') 与 get_storage(values=true) 同口径：任何档位都恒逐次审批，永不进会话记忆
+    expect(requiresPerCallApproval(toolDef('memory_snapshot')!, { mode: 'heap' }, 'yolo')).toBe(true);
+    expect(requiresPerCallApproval(toolDef('memory_snapshot')!, { mode: 'metrics' }, 'yolo')).toBe(false);
+    expect(decideGate(toolDef('memory_snapshot')!, { mode: 'heap' }, [], 'yolo').decision).toBe('approve');
+    expect(grantKey('s1', toolDef('memory_snapshot')!, { mode: 'heap' }, 'example.com')).toBeUndefined();
+    expect(grantKey('s1', toolDef('memory_snapshot')!, { mode: 'metrics' }, 'example.com')).toBe(
+      's1|inspect:memory_snapshot:example.com',
+    );
+    expect(summarizeArgs('memory_snapshot', { mode: 'heap', filePath: '/abs/secret/h.heapsnapshot' })).toBe(
+      '导出 V8 堆快照（file=h.heapsnapshot）',
+    );
+    expect(validateArgs(toolDef('code_coverage')!, { action: 'snapshot', js: true, css: true })).toBeUndefined();
+    expect(validateArgs(toolDef('code_coverage')!, { js: false, css: false })).toMatch(/false/);
+    expect(summarizeArgs('code_coverage', { action: 'start', reload: true })).toContain('覆盖率');
   });
 });

@@ -2,17 +2,54 @@ import type { Page } from "playwright-core";
 
 import { log } from "../log/logger";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
-import { countNetworkBodyFailures, formatErrorEntriesResult, formatNetworkResult } from "./dataTools";
+import { INSPECT_ORIGIN_CHANGED_TEXT } from "./approvalText";
+import {
+  countNetworkBodyFailures,
+  filterNetworkEntries,
+  formatErrorEntriesResult,
+  formatNetworkResult,
+} from "./dataTools";
 import type { PageRef } from "./pageRef";
+import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
-import { BUDGET } from "./policy";
-import { clampInt, hostOf } from "./snapshotWire";
+import { BUDGET, hostMatchesWhitelist } from "./policy";
+import { clampInt, hostOf, inspectOriginChanged, originKeyOfUrl, safePageUrl } from "./snapshotWire";
 
 export interface NetworkToolHost {
   readonly payloadSpill: PayloadSpiller;
+  readonly pwDebug?: PwDebugCollectorLike;
   builtinWebBrowser(): WebBrowserService | undefined;
   builtinTabIdForPage(sessionId: string, ref: PageRef, page: Page): Promise<string | undefined>;
+}
+
+export interface NetworkOriginFilter {
+  expectedOrigin: string;
+  whitelist?: readonly string[];
+}
+
+export interface NetworkToolOptions {
+  assertContext?: () => string | undefined;
+  expectedOrigin?: string;
+  originFilter?: NetworkOriginFilter;
+  signal?: AbortSignal;
+}
+
+function isNetworkEntryAllowedByOrigin(rawUrl: string, filter: NetworkOriginFilter): boolean {
+  const entryOrigin = originKeyOfUrl(rawUrl);
+  if (filter.expectedOrigin && entryOrigin === filter.expectedOrigin) return true;
+  if (filter.whitelist?.length) {
+    try {
+      const u = new URL(rawUrl);
+      const host = u.hostname.toLowerCase();
+      if (!host || !hostMatchesWhitelist(host, [...filter.whitelist])) return false;
+      if (filter.expectedOrigin.startsWith("https://") && u.protocol !== "https:") return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export async function runNetworkTool(
@@ -21,23 +58,104 @@ export async function runNetworkTool(
   ref: PageRef,
   page: Page,
   args: Record<string, unknown>,
+  opts?: NetworkToolOptions,
 ): Promise<PageToolResult> {
+  const ctxErr = (): string | undefined => {
+    if (opts?.signal?.aborted) return "会话已回收或回合已结束，动作未执行";
+    return opts?.assertContext?.();
+  };
+  const preErr = ctxErr();
+  if (preErr) return textResult(preErr, true);
+  const pageOriginBefore = safePageUrl(page) ? originKeyOfUrl(safePageUrl(page)) : "";
+
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
-  if (!wb || !tabId) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
-  const limit = clampInt(args.limit, 100, BUDGET.devtoolsDefaultLimit);
+  const tabErr = ctxErr();
+  if (tabErr) return textResult(tabErr, true);
+  const pwDebug = !wb ? host.pwDebug : undefined;
+  if ((!wb || !tabId) && !pwDebug) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+  const limit = clampInt(args.limit, 1000, BUDGET.devtoolsDefaultLimit);
   const includeBody = args.includeBody === true;
-  const snap = await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null);
-  if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-  const bodies = includeBody
-    ? await wb.agentNetworkBodies(sessionId, tabId, snap.network.slice(-limit).map((entry) => entry.id))
+  const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
+  const method = typeof args.method === "string" && args.method.trim() ? args.method.trim() : undefined;
+  const urlPattern = typeof args.urlPattern === "string" && args.urlPattern.trim() ? args.urlPattern.trim() : undefined;
+  const resourceTypes = Array.isArray(args.resourceTypes)
+    ? (args.resourceTypes as unknown[]).filter((t): t is string => typeof t === "string" && !!t.trim()).map((t) => t.trim())
     : undefined;
-  const out = formatNetworkResult(snap, limit, includeBody, bodies, ref.mockHits);
+  const filter =
+    since !== undefined || method !== undefined || urlPattern !== undefined || resourceTypes?.length
+      ? {
+          since,
+          method,
+          urlPattern,
+          ...(resourceTypes?.length ? { resourceTypes } : {}),
+        }
+      : undefined;
+  const readStartedAt = Date.now();
+  const snap = wb && tabId
+    ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
+    : await pwDebug!.networkSnapshot(page).catch(() => null);
+  const snapErr = ctxErr();
+  if (snapErr) return textResult(snapErr, true);
+  if (!snap) return textResult("目标标签页采集缓冲不可用", true);
+  if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
+    return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
+  }
+  const maxSnapTs = snap.network.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
+  let scopedNetwork = snap.network;
+  let crossOriginFilteredCount = 0;
+  let crossOriginFilteredHosts: string[] = [];
+  if (opts?.originFilter) {
+    const kept: Array<(typeof snap.network)[number]> = [];
+    const filteredHosts = new Set<string>();
+    for (const entry of snap.network) {
+      if (isNetworkEntryAllowedByOrigin(entry.url, opts.originFilter)) {
+        kept.push(entry);
+      } else {
+        crossOriginFilteredCount++;
+        const h = hostOf(entry.url);
+        if (h) filteredHosts.add(h);
+      }
+    }
+    scopedNetwork = kept;
+    crossOriginFilteredHosts = [...filteredHosts].slice(0, 10);
+  }
+  const scopedSnap = crossOriginFilteredCount > 0 ? { ...snap, network: scopedNetwork } : snap;
+  const targetEntries = (filter ? filterNetworkEntries(scopedNetwork, filter) : scopedNetwork).slice(-limit);
+  const targetIds = targetEntries.map((entry) => entry.id);
+  const bodies = includeBody
+    ? (wb && tabId
+        ? await wb.agentNetworkBodies(sessionId, tabId, targetIds)
+        : await pwDebug!.networkBodies(page, targetIds))
+    : undefined;
+  const postErr = ctxErr();
+  if (postErr) return textResult(postErr, true);
+  if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
+    return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
+  }
+  const out = formatNetworkResult(
+    scopedSnap,
+    limit,
+    includeBody,
+    bodies,
+    ref.mockHits,
+    filter,
+    crossOriginFilteredCount > 0
+      ? { crossOriginFilteredCount, crossOriginFilteredHosts }
+      : undefined,
+  );
+  if (args.clear === true) {
+    const upToTs = includeBody ? (maxSnapTs > 0 ? maxSnapTs : readStartedAt) : undefined;
+    if (wb && tabId) wb.agentClearDebug?.(sessionId, tabId, "network", upToTs);
+    else pwDebug?.clear(page, "network", upToTs);
+    ref.mockHits = undefined;
+  }
   log.info("browser", "network buffer exported", {
     sessionId,
     origin: hostOf(snap.url),
     count: out.count,
     includeBody,
+    ...(crossOriginFilteredCount > 0 ? { crossOriginFilteredCount } : {}),
     failures: countNetworkBodyFailures(bodies),
   });
   return textResult(
@@ -51,11 +169,30 @@ export async function runNetworkErrorsTool(
   sessionId: string,
   ref: PageRef,
   page: Page,
+  args: Record<string, unknown> = {},
 ): Promise<PageToolResult> {
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
-  if (!wb || !tabId) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
-  const snap = await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null);
+  const pwDebug = !wb ? host.pwDebug : undefined;
+  if ((!wb || !tabId) && !pwDebug) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+  const snap = wb && tabId
+    ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
+    : await pwDebug!.networkSnapshot(page).catch(() => null);
   if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-  return textResult(formatErrorEntriesResult(snap, snap.netErrors).text);
+  const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
+  const methodExclude = Array.isArray(args.methodExclude)
+    ? (args.methodExclude as unknown[]).filter((m): m is string => typeof m === "string" && !!m.trim())
+    : undefined;
+  const urlPattern = typeof args.urlPattern === "string" && args.urlPattern.trim() ? args.urlPattern.trim() : undefined;
+  const filter = since !== undefined || methodExclude?.length || urlPattern !== undefined
+    ? { since, methodExclude, urlPattern }
+    : undefined;
+  const source = snap.netErrorEntries?.length ? snap.netErrorEntries : snap.netErrors;
+  const out = formatErrorEntriesResult(snap, source, filter);
+  if (args.clear === true) {
+    if (wb && tabId) wb.agentClearDebug?.(sessionId, tabId, "network");
+    else pwDebug?.clear(page, "network");
+    ref.mockHits = undefined;
+  }
+  return textResult(out.text);
 }

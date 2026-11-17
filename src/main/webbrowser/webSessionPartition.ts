@@ -11,9 +11,11 @@ import type {
   WebBrowserSettings, WebConsoleEntry, WebOwnershipRule, WebPermission, WebShortcutEvent,
 } from '../../shared/webBrowser';
 import { SCROLLBAR_INK_PROBE, appScrollbarCss, isLocalFileUrl, sanitizeScrollbarInk } from '@shared/appScrollbar';
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
+import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { L } from '../i18n';
-import { redactUrlForTool } from '../util/urlRedact';
+import { redactTextUrls, redactUrlForTool } from '../util/urlRedact';
 import { classifyWebUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import type { PopupDisplay } from './popupPlacement';
@@ -74,32 +76,41 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
   }
   if (!anyS.__csNetBound) {
     anyS.__csNetBound = true;
-    const record = (webContentsId: number | undefined, entry: string): void => {
+    const record = (
+      webContentsId: number | undefined,
+      entry: string,
+      meta?: { method?: string; url?: string; status?: number | string },
+    ): void => {
       if (!webContentsId) return;
       for (const g of env.groups.values()) {
         const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId);
         if (!tab) continue;
-        if (tab.netErrors[tab.netErrors.length - 1] === entry) return;
-        tab.netErrors.push(entry);
-        if (tab.netErrors.length > 20) tab.netErrors.shift();
+        const tsList = (tab.netErrorEntries ??= []);
+        tsList.push({ text: entry, ts: Date.now(), ...meta });
+        if (tsList.length > 100) tsList.shift();
+        if (tab.netErrors[tab.netErrors.length - 1] !== entry) {
+          tab.netErrors.push(entry);
+          if (tab.netErrors.length > 20) tab.netErrors.shift();
+        }
         env.pushState(g);
         return;
       }
     };
-    const fmt = (method: string, url: string, why: string): string | null => {
+    const fmt = (method: string, url: string, why: string): { text: string; cleanUrl: string } | null => {
       const m = url.match(/^(https?:\/\/[^/?#]+)([^?#]*)/);
       if (!m) return null;
-      return `${method} ${m[1]}${m[2] || '/'} — ${why}`.slice(0, 500);
+      const cleanUrl = `${m[1]}${m[2] || '/'}`;
+      return { text: `${method} ${cleanUrl} — ${why}`.slice(0, 500), cleanUrl };
     };
     ses.webRequest.onErrorOccurred((d) => {
       if (d.error === 'net::ERR_ABORTED') return;
-      const entry = fmt(d.method, d.url, d.error);
-      if (entry) record(d.webContentsId, entry);
+      const formatted = fmt(d.method, d.url, d.error);
+      if (formatted) record(d.webContentsId, formatted.text, { method: d.method, url: formatted.cleanUrl, status: d.error });
     });
     ses.webRequest.onCompleted((d) => {
       if (d.statusCode < 400) return;
-      const entry = fmt(d.method, d.url, String(d.statusCode));
-      if (entry) record(d.webContentsId, entry);
+      const formatted = fmt(d.method, d.url, String(d.statusCode));
+      if (formatted) record(d.webContentsId, formatted.text, { method: d.method, url: formatted.cleanUrl, status: d.statusCode });
     });
   }
   return ses;
@@ -432,10 +443,13 @@ export function handleConsoleMessage(params: {
   pushState: (g: WebGroup) => void;
 }): void {
   const level = params.level === 'warning' ? 'warn' : params.level;
+  const rawMsg = String(params.message);
+  // 先脱敏后截断：避免超长日志截掉闭合引号导致敏感值正则失效（B2）。
+  const maskedMsg = maskSensitiveInlineText(redactTextUrls(rawMsg, 'full'));
   const entry: WebConsoleEntry = {
     id: ++params.tab.consoleSeq,
     level,
-    text: String(params.message).slice(0, 1024),
+    text: cutText(maskedMsg, 1024),
     source: params.sourceId ? `${params.sourceId}:${params.lineNumber}` : undefined,
     ts: Date.now(),
   };
@@ -443,8 +457,13 @@ export function handleConsoleMessage(params: {
   if (params.tab.consoleLog.length > 300) params.tab.consoleLog.shift();
   params.debugPush(params.g, params.tab, 'console', entry);
   if (level !== 'error') return;
-  params.tab.consoleErrors.push(`${params.message} (${params.sourceId}:${params.lineNumber})`.slice(0, 500));
+  const maskedErr = maskSensitiveInlineText(redactTextUrls(`${rawMsg} (${params.sourceId}:${params.lineNumber})`, 'error'));
+  const errText = cutText(maskedErr, 500);
+  params.tab.consoleErrors.push(errText);
   if (params.tab.consoleErrors.length > 20) params.tab.consoleErrors.shift();
+  const tsList = (params.tab.consoleErrorEntries ??= []);
+  tsList.push({ text: errText, ts: entry.ts });
+  if (tsList.length > 100) tsList.shift();
   params.pushState(params.g);
 }
 

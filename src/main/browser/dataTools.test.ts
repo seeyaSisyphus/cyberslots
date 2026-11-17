@@ -586,3 +586,80 @@ describe('formatNetworkResult：Mock 命中对账', () => {
     expect(parsed.entries.filter((entry) => entry.mocked)).toHaveLength(1);
   });
 });
+
+describe('时间戳游标 / 过滤与清空基线（P1-5 / P2-6）', () => {
+  it('formatErrorEntriesResult 支持 timestamped 结构按 since/methodExclude/urlPattern 过滤并输出 nextSince', () => {
+    const out = formatErrorEntriesResult(
+      { url: 'https://a.example/', title: 't' },
+      [
+        { text: 'GET https://a.example/old.js — 404', ts: 100, method: 'GET', url: 'https://a.example/old.js', status: 404 },
+        { text: 'OPTIONS https://a.example/api/ping — 404', ts: 200, method: 'OPTIONS', url: 'https://a.example/api/ping', status: 404 },
+        { text: 'POST https://a.example/api/save — 500', ts: 300, method: 'POST', url: 'https://a.example/api/save', status: 500 },
+      ],
+      { since: 150, methodExclude: ['OPTIONS'], urlPattern: '*/api/*' },
+    );
+    const parsed = JSON.parse(out.text) as {
+      count: number;
+      nextSince?: number;
+      entries: string[];
+      items?: Array<{ text: string; ts: number }>;
+    };
+    expect(out.count).toBe(1);
+    expect(parsed.entries).toEqual(['POST https://a.example/api/save — 500']);
+    expect(parsed.items).toEqual([{ text: 'POST https://a.example/api/save — 500', ts: 300 }]);
+    expect(parsed.nextSince).toBe(300);
+  });
+
+  it('formatErrorEntriesResult 传 since 时过滤无 ts 的旧格式条目并标注 legacyOmitted', () => {
+    const out = formatErrorEntriesResult(
+      { url: 'https://a.example/', title: 't' },
+      ['legacy without ts', { text: 'fresh', ts: 500 }],
+      { since: 400 },
+    );
+    const parsed = JSON.parse(out.text) as { entries: string[]; legacyOmitted?: number; nextSince?: number };
+    expect(parsed.entries).toEqual(['fresh']);
+    expect(parsed.legacyOmitted).toBe(1);
+    expect(parsed.nextSince).toBe(500);
+  });
+
+  it('formatConsoleResult 与 formatNetworkResult 支持 since/level/method/urlPattern 过滤与 nextSince', () => {
+    const conOut = formatConsoleResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        console: [
+          consoleEntry({ id: 1, level: 'info', text: 'old', ts: 100 }),
+          consoleEntry({ id: 2, level: 'warn', text: 'hit', ts: 250 }),
+          consoleEntry({ id: 3, level: 'info', text: 'skip', ts: 300 }),
+        ],
+      },
+      10,
+      { since: 200, level: 'warn' },
+    );
+    const conParsed = JSON.parse(conOut.text) as { count: number; nextSince?: number; entries: Array<{ text: string }> };
+    expect(conParsed.count).toBe(1);
+    expect(conParsed.entries.map((e) => e.text)).toEqual(['hit']);
+    expect(conParsed.nextSince).toBe(250);
+
+    const netOut = formatNetworkResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        network: [
+          netEntry({ id: 'n1', method: 'GET', url: 'https://a.example/api/orders', ts: 100 }),
+          netEntry({ id: 'n2', method: 'POST', url: 'https://a.example/api/orders', ts: 250 }),
+          netEntry({ id: 'n3', method: 'POST', url: 'https://a.example/other', ts: 300 }),
+        ],
+      },
+      10,
+      false,
+      undefined,
+      undefined,
+      { since: 150, method: 'POST', urlPattern: '/api/*' },
+    );
+    const netParsed = JSON.parse(netOut.text) as { count: number; nextSince?: number; entries: Array<{ id: string }> };
+    expect(netParsed.count).toBe(1);
+    expect(netParsed.entries[0]!.id).toBe('n2');
+    expect(netParsed.nextSince).toBe(250);
+  });
+});

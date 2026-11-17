@@ -3,9 +3,10 @@
  * DOM 交互 / 截图 / 脚本求值 / 采集与 Mock 路由）。
  */
 
-import type { Page } from "playwright-core";
+import type { CDPSession, Page } from "playwright-core";
 
 import { withTimeout } from "../util/async";
+import { INSPECT_ORIGIN_CHANGED_TEXT } from "./approvalText";
 import {
   actionConfirmationText,
   actionOutcomeSuffix,
@@ -13,28 +14,65 @@ import {
   type ActionScope,
 } from "./actionScope";
 import type { BrowserScreencast } from "./browserScreencast";
+import type { ClickUidOptions } from "./browserDomTools";
+import { runGetCssStylesTool } from "./cssStylesTool";
 import { settleDomQuiet } from "./domQuiet";
+import { runEmulateTool } from "./emulateTool";
+import {
+  clickInFrames,
+  evaluateWithArgs,
+  extractContentInFrames,
+  fillInFrames,
+  hoverInFrames,
+  resolveSelectorPointInFrames,
+  waitForSelectorInFrames,
+  withNavEnhancements,
+} from "./frameTools";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import {
+  isDialogBlockedTool,
+  runDragTool,
+  runHandleDialogTool,
+  runUploadFileTool,
+  type InputToolsHost,
+} from "./inputTools";
 import { runMockTool } from "./mockTools";
 import { gotoResolvingLostLifecycle } from "./navProbe";
 import type { PageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
 import type { PageExecutionGuard } from "./pageTools";
-import type { createPayloadSpiller } from "./payloadSpill";
-import { BUDGET, truncate, type BrowserToolDef } from "./policy";
+import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
+import { BUDGET, toolDef, truncate, type BrowserToolDef } from "./policy";
 import { SensitiveWriteApprovalRequired, sensitiveWriteBlocked } from "./probePage";
+import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
+import { runTakeScreenshotTool } from "./screenshotTool";
+import { runGetIssuesTool, runMemorySnapshotTool } from "./diagnosticsTool";
+import { runCodeCoverageTool } from "./coverageTool";
+import {
+  runPerformanceAnalyzeInsight,
+  runPerformanceStartTrace,
+  runPerformanceStopTrace,
+} from "./performanceTool";
+import { runScreencastStart, runScreencastStop, type SavePathAdmitter } from "./screencastTool";
 import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { searchSnapshot } from "./snapshot";
-import { clampChars, clampWaitMs } from "./snapshotWire";
+import { clampChars, clampWaitMs, originKeyOfUrl } from "./snapshotWire";
 import { textResult, type PageToolResult } from "./toolResult";
 
 export const TOOL_TIMEOUT_MS = 30_000;
 
 /** 审批后页面身份失配的统一文案。 */
 export function approvalPageChangedText(tool: string): string {
-  return tool === "mock_route"
-    ? "审批后页面已变化，未注册 Mock 规则；请重新核对后再试"
-    : "敏感审批后页面已变化，未执行写入；请重新核对后再试";
+  if (tool === "mock_route") return "审批后页面已变化，未注册 Mock 规则；请重新核对后再试";
+  if (toolDef(tool)?.tier === "inspect") {
+    return INSPECT_ORIGIN_CHANGED_TEXT;
+  }
+  return "敏感审批后页面已变化，未执行写入；请重新核对后再试";
+}
+
+export interface InlineDialogOptions {
+  action: "accept" | "dismiss";
+  promptText?: string;
 }
 
 export interface BrowserToolRunHost {
@@ -54,6 +92,11 @@ export interface BrowserToolRunHost {
   ) => PageExecutionGuard;
   runListPages: (sessionId: string) => Promise<PageToolResult>;
   runSelectPage: (
+    sessionId: string,
+    args: Record<string, unknown>,
+    guard?: PageExecutionGuard,
+  ) => Promise<PageToolResult>;
+  runShowPage: (
     sessionId: string,
     args: Record<string, unknown>,
     guard?: PageExecutionGuard,
@@ -84,6 +127,7 @@ export interface BrowserToolRunHost {
     includeSnapshot: boolean,
     allowPopups?: boolean,
     pageLifecycle?: boolean,
+    dialogOpts?: InlineDialogOptions,
   ) => ActionScope;
   scoped: <T>(
     sessionId: string,
@@ -93,7 +137,12 @@ export interface BrowserToolRunHost {
     action: () => Promise<T>,
     opts?: { skipWait?: () => boolean },
   ) => Promise<T>;
-  clickByUid: (ref: PageRef, page: Page, uid: number) => Promise<string | undefined>;
+  clickByUid: (
+    ref: PageRef,
+    page: Page,
+    uid: number,
+    opts?: ClickUidOptions,
+  ) => Promise<string | undefined>;
   fillByUid: (
     ref: PageRef,
     page: Page,
@@ -106,6 +155,14 @@ export interface BrowserToolRunHost {
     value: string,
   ) => Promise<string | undefined>;
   isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
+  applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRef, page: Page) => void;
+  setPageViewport: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
+  ) => Promise<void>;
+  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void;
   maybeAppendSnapshot: (
     ref: PageRef,
     page: Page,
@@ -119,27 +176,121 @@ export interface BrowserToolRunHost {
     page: Page,
     uid: number,
   ) => Promise<{ x: number; y: number; width: number; height: number } | undefined>;
-  captureJpeg: (ref: PageRef, page: Page) => Promise<string | undefined>;
-  runConsoleErrors: (sessionId: string, ref: PageRef, page: Page) => Promise<PageToolResult>;
-  runNetworkErrors: (sessionId: string, ref: PageRef, page: Page) => Promise<PageToolResult>;
+  captureJpeg: (
+    ref: PageRef,
+    page: Page,
+    opts?: ScreenshotCaptureOptions,
+  ) => Promise<string | undefined>;
+  captureImage: (
+    ref: PageRef,
+    page: Page,
+    opts?: ScreenshotCaptureOptions,
+  ) => Promise<CapturedImageResult>;
+  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  isCurrentPage: (ref: PageRef, page: Page) => boolean;
+  awaitDialogSettle?: (sessionId: string) => Promise<void>;
+  runConsoleErrors: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    args: Record<string, unknown>,
+  ) => Promise<PageToolResult>;
+  runNetworkErrors: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    args: Record<string, unknown>,
+  ) => Promise<PageToolResult>;
+  runClearConsole: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    args: Record<string, unknown>,
+  ) => Promise<PageToolResult>;
   runGetConsole: (
     sessionId: string,
     ref: PageRef,
     page: Page,
     args: Record<string, unknown>,
+    opts?: {
+      assertContext?: () => string | undefined;
+      expectedOrigin?: string;
+      signal?: AbortSignal;
+    },
   ) => Promise<PageToolResult>;
   runGetNetwork: (
     sessionId: string,
     ref: PageRef,
     page: Page,
     args: Record<string, unknown>,
+    opts?: {
+      assertContext?: () => string | undefined;
+      expectedOrigin?: string;
+      originFilter?: { expectedOrigin: string; whitelist?: readonly string[] };
+      signal?: AbortSignal;
+    },
   ) => Promise<PageToolResult>;
   runGetStorage: (
     sessionId: string,
     ref: PageRef,
     page: Page,
     args: Record<string, unknown>,
+    opts?: { expectedOrigin?: string; signal?: AbortSignal },
   ) => Promise<PageToolResult>;
+  runAuditPage: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    args: Record<string, unknown>,
+  ) => Promise<PageToolResult>;
+  admitSavePath?: (
+    sessionId: string,
+    candidatePath: string,
+    allowDirectory?: boolean,
+    requireDirectory?: boolean,
+  ) => ReturnType<SavePathAdmitter>;
+}
+
+function sessionSpill(
+  h: BrowserToolRunHost,
+  sessionId: string,
+): (tool: string, text: string) => string {
+  return (tool, text) =>
+    h.payloadSpill.spillPayloadResult(
+      sessionId,
+      tool,
+      text,
+      BUDGET.payloadHeadMaxChars,
+    ) ?? text;
+}
+
+async function annotateRecordingAndRemote(
+  h: BrowserToolRunHost,
+  sessionId: string,
+  ref: PageRef,
+  page: Page,
+  toolName: string,
+  args: Record<string, unknown>,
+  phase?: "committed",
+): Promise<void> {
+  const sc = h.screencasts.get(sessionId);
+  const rc = ref.recording?.cast;
+  await Promise.all(
+    phase !== undefined
+      ? [sc?.annotate(page, toolName, args, phase), rc?.annotate(page, toolName, args, phase)]
+      : [sc?.annotate(page, toolName, args), rc?.annotate(page, toolName, args)],
+  );
+}
+
+async function hideRecordingAndRemoteOverlays(
+  h: BrowserToolRunHost,
+  sessionId: string,
+  ref: PageRef,
+): Promise<void> {
+  await Promise.all([
+    h.screencasts.get(sessionId)?.hideOverlay(),
+    ref.recording?.cast.hideOverlay(),
+  ]);
 }
 
 /** 在会话串行锁内分发并执行单个 browser 工具动作，保证代次/桶/敏感复核不旁路。 */
@@ -168,15 +319,118 @@ export async function runBrowserToolBody(
   if (def.name === "list_pages") return h.runListPages(sessionId);
   if (def.name === "select_page")
     return h.runSelectPage(sessionId, args, guard);
+  if (def.name === "show_page")
+    return h.runShowPage(sessionId, args, guard);
   if (def.name === "close_page")
     return h.runClosePage(sessionId, args, guard);
   if (def.name === "new_page")
     return h.runNewPageScoped(sessionId, args, execution, guard);
 
   const ref = h.refFor(sessionId);
+  const inspectGuardError = (targetPage: Page | undefined): string | undefined => {
+    if (stale() || h.pages.get(sessionId) !== ref) {
+      return "会话已回收或回合已结束，动作未执行";
+    }
+    if (!targetPage || targetPage.isClosed()) {
+      return approvalPageChangedText(def.name);
+    }
+    if (
+      expectedPage &&
+      (targetPage !== expectedPage || h.pages.get(sessionId)?.page !== expectedPage)
+    ) {
+      return approvalPageChangedText(def.name);
+    }
+    if (
+      def.tier === "inspect" &&
+      execution.expectedInspectOrigin !== undefined &&
+      originKeyOfUrl(targetPage.url()) !== execution.expectedInspectOrigin
+    ) {
+      return approvalPageChangedText(def.name);
+    }
+    return undefined;
+  };
+  const outcomeSuffix = (scope: ActionScope, opts?: { skipNav?: boolean }): string =>
+    actionOutcomeSuffix(scope.outcome, isBuiltinHost(h.host), (p) => h.ledger.idOf(p), opts);
+  const inputHost: InputToolsHost = {
+    beginActionScope: (sid, r, p, k, snap) => h.beginActionScope(sid, r, p, k, snap),
+    scoped: (sid, r, s, ex, act, opts) => h.scoped(sid, r, s, ex, act, opts),
+    outcomeSuffix: (s) => outcomeSuffix(s),
+    maybeAppendSnapshot: (r, p, base, a) => h.maybeAppendSnapshot(r, p, base, a),
+    rectByUid: (r, p, uid) => h.rectByUid(r, p, uid),
+    pointerCoords: (r, a) => h.pointerCoords(r, a),
+    clickByUid: (r, p, uid, opts) => h.clickByUid(r, p, uid, opts),
+    cdpSession: (r, p) => h.cdpSession(r, p),
+    uploadExecErrors: h.uploadExecErrors,
+    awaitDialogSettle: (sid) => h.awaitDialogSettle?.(sid) ?? Promise.resolve(),
+    refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
+  };
+
+  if (def.name === "handle_dialog") {
+    return runHandleDialogTool(inputHost, sessionId, ref, args);
+  }
   if (def.name === "set_mock_enabled" || def.name === "clear_mocks") {
     return runMockTool(sessionId, ref, ref.page, def.name, args, () =>
       !stale() && h.pages.get(sessionId) === ref,
+    );
+  }
+  if (def.name === "performance_analyze_insight") {
+    return runPerformanceAnalyzeInsight(ref, args, sessionSpill(h, sessionId));
+  }
+  if (def.name === "screencast_stop") {
+    const admitFinalSave: SavePathAdmitter | undefined = h.admitSavePath
+      ? (candidate, allowDir, requireDir) => h.admitSavePath!(sessionId, candidate, allowDir, requireDir)
+      : undefined;
+    return runScreencastStop(
+      sessionId,
+      ref,
+      args,
+      uploadRealPath,
+      payloadDirOf(sessionId),
+      admitFinalSave,
+    );
+  }
+  if (def.name === "performance_stop_trace") {
+    return runPerformanceStopTrace(
+      sessionId,
+      ref,
+      args,
+      uploadRealPath,
+      payloadDirOf(sessionId),
+      sessionSpill(h, sessionId),
+    );
+  }
+  if (def.name === "code_coverage" && args.action === "stop") {
+    const covPage = (ref.coverage?.page ?? ref.page) as Page | undefined;
+    if (
+      (expectedPage &&
+        (!covPage ||
+          covPage !== expectedPage ||
+          covPage.isClosed() ||
+          h.pages.get(sessionId)?.page !== expectedPage)) ||
+      (execution.expectedInspectOrigin !== undefined &&
+        covPage &&
+        originKeyOfUrl(covPage.url()) !== execution.expectedInspectOrigin)
+    ) {
+      return textResult(approvalPageChangedText(def.name), true);
+    }
+    if (covPage && execution.expectedInspectOrigin === undefined) {
+      execution.expectedInspectOrigin = originKeyOfUrl(covPage.url());
+    }
+    return runCodeCoverageTool(
+      {
+        cdpSession: (r, p) => h.cdpSession(r, p),
+        refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
+        spill: sessionSpill(h, sessionId),
+      },
+      ref,
+      covPage as Page,
+      args,
+      TOOL_TIMEOUT_MS,
+      signal,
+      {
+        expectedOrigin: execution.expectedInspectOrigin,
+        assertContext: () => inspectGuardError(covPage),
+      },
     );
   }
   const page = await h.sessionPage(sessionId, ref);
@@ -188,11 +442,35 @@ export async function runBrowserToolBody(
       h.pages.get(sessionId)?.page !== expectedPage)
   )
     return textResult(approvalPageChangedText(def.name), true);
+  if (
+    def.tier === "inspect" &&
+    execution.expectedInspectOrigin !== undefined &&
+    originKeyOfUrl(page.url()) !== execution.expectedInspectOrigin
+  ) {
+    return textResult(approvalPageChangedText(def.name), true);
+  }
+  if (def.tier === "inspect" && execution.expectedInspectOrigin === undefined) {
+    execution.expectedInspectOrigin = originKeyOfUrl(page.url());
+  }
 
-  await h.screencasts.get(sessionId)?.annotate(page, def.name, args);
+  if (ref.pendingDialog && ref.pendingDialog.page === page && isDialogBlockedTool(def.name)) {
+    return textResult(
+      `当前页面有未处理的 JavaScript 对话框（dialog:${ref.pendingDialog.type}），页面已暂停；请先调用 handle_dialog({ action: "accept" | "dismiss" }) 处理`,
+      true,
+    );
+  }
+
+  await annotateRecordingAndRemote(h, sessionId, ref, page, def.name, args);
   const timeout = TOOL_TIMEOUT_MS;
-  const outcomeSuffix = (scope: ActionScope, opts?: { skipNav?: boolean }): string =>
-    actionOutcomeSuffix(scope.outcome, isBuiltinHost(h.host), (p) => h.ledger.idOf(p), opts);
+  const dialogOpts: InlineDialogOptions | undefined =
+    args.dialogAction === "accept" || args.dialogAction === "dismiss"
+      ? {
+          action: args.dialogAction,
+          ...(typeof args.dialogPromptText === "string"
+            ? { promptText: args.dialogPromptText }
+            : {}),
+        }
+      : undefined;
 
   switch (def.name) {
     case "navigate_page": {
@@ -202,16 +480,38 @@ export async function runBrowserToolBody(
           "仅允许 http(s) 导航（file:/javascript: 等被禁止）",
           true,
         );
-      const scope = h.beginActionScope(sessionId, ref, page, "navigate", false, false);
+      const scope = h.beginActionScope(
+        sessionId,
+        ref,
+        page,
+        "navigate",
+        false,
+        false,
+        true,
+        dialogOpts,
+      );
+      const ignoreCache = args.ignoreCache === true;
+      const initScript =
+        typeof args.initScript === "string" && args.initScript.trim()
+          ? args.initScript
+          : undefined;
       await h.scoped(
         sessionId,
         ref,
         scope,
         execution,
-        () => gotoResolvingLostLifecycle(page, url, timeout),
+        () =>
+          withNavEnhancements(
+            (r, p) => h.cdpSession(r, p),
+            ref,
+            page,
+            { ignoreCache, initScript },
+            () => gotoResolvingLostLifecycle(page, url, timeout),
+          ),
         { skipWait: () => true },
       );
       await settleDomQuiet(page);
+      h.applyBuiltinBackgroundViewport(sessionId, ref, page);
       await h.refreshPageInfo(ref, page);
       return textResult(
         actionConfirmationText(
@@ -231,16 +531,7 @@ export async function runBrowserToolBody(
           : "";
       const maxChars = clampChars(args.maxChars, BUDGET.extractMaxChars);
       try {
-        const text = await page.evaluate(
-          `([selector]) => {
-            const root = selector ? document.querySelector(selector) : document.body;
-            if (!root) return null;
-            const clone = root.cloneNode(true);
-            for (const el of clone.querySelectorAll('script,style,noscript,svg,path')) el.remove();
-            return (clone.innerText || clone.textContent || '').replace(/\\r/g, '').replace(/\\n{3,}/g, '\\n\\n').trim();
-          }`,
-          [selector],
-        );
+        const text = await extractContentInFrames(page, selector);
         if (typeof text !== "string")
           return textResult("extract_content：未找到目标内容", true);
         if (!text) return textResult("extract_content：目标区域没有可见文本");
@@ -283,23 +574,26 @@ export async function runBrowserToolBody(
     case "click": {
       const uid = typeof args.uid === "number" ? args.uid : undefined;
       const selector = String(args.selector ?? "");
+      const dblClick = args.dblClick === true;
+      const force = args.force === true;
       if (uid === undefined && !selector)
         return textResult("click 需要 uid 或 selector 参数", true);
       const scope = h.beginActionScope(sessionId, ref, page, "click", args.includeSnapshot === true);
       const uidErr =
         uid !== undefined
-          ? await h.scoped(sessionId, ref, scope, execution, () => h.clickByUid(ref, page, uid))
+          ? await h.scoped(sessionId, ref, scope, execution, () =>
+              h.clickByUid(ref, page, uid, { dblClick, force }),
+            )
           : undefined;
       if (uid === undefined) {
+        const clickForce = force || h.isBackgroundAgentPage(sessionId, ref, page);
         await h.scoped(sessionId, ref, scope, execution, () =>
-          page.click(selector, {
-            timeout: 10_000,
-            force: h.isBackgroundAgentPage(sessionId, ref, page),
-          }),
+          clickInFrames(page, selector, { dblClick, timeout: 10_000, force: clickForce }),
         );
       }
-      if (uidErr) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
-      const base = (uid !== undefined ? `已点击 uid=${uid}` : `已点击 ${selector}`) + outcomeSuffix(scope);
+      if (uidErr && !scope.outcome.dialogOpen) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
+      const verb = dblClick ? "已双击" : "已点击";
+      const base = (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) + outcomeSuffix(scope);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "fill": {
@@ -311,12 +605,14 @@ export async function runBrowserToolBody(
       const sensitiveBlocked = await sensitiveWriteBlocked(page, def.name, args, sensitiveApproved);
       if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
       if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
-      await h.screencasts.get(sessionId)?.annotate(page, "fill", args, "committed");
+      await annotateRecordingAndRemote(h, sessionId, ref, page, "fill", args, "committed");
       const scope = h.beginActionScope(sessionId, ref, page, "fill", args.includeSnapshot === true);
       const uidErr =
         uid !== undefined
           ? await h.scoped(sessionId, ref, scope, execution, () => h.fillByUid(ref, page, uid, value))
-          : await h.scoped(sessionId, ref, scope, execution, () => h.fillBySelector(page, selector, value));
+          : await h.scoped(sessionId, ref, scope, execution, () =>
+              fillInFrames(page, selector, value, (p, s, v) => h.fillBySelector(p, s, v)),
+            );
       if (uidErr) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
       const base = `已输入 ${uid !== undefined ? `uid=${uid}` : selector}（${value.length} 字符）`;
       return textResult(
@@ -348,7 +644,7 @@ export async function runBrowserToolBody(
             }
           } else if (selector) {
             try {
-              const err = await h.fillBySelector(page, selector, value);
+              const err = await fillInFrames(page, selector, value, (p, s, v) => h.fillBySelector(p, s, v));
               if (err) {
                 failed.push(err);
                 continue;
@@ -395,7 +691,16 @@ export async function runBrowserToolBody(
     case "go_forward": {
       const isBack = def.name === "go_back";
       const label = isBack ? "后退" : "前进";
-      const scope = h.beginActionScope(sessionId, ref, page, "history", false, false);
+      const scope = h.beginActionScope(
+        sessionId,
+        ref,
+        page,
+        "history",
+        false,
+        false,
+        true,
+        dialogOpts,
+      );
       try {
         await h.scoped(
           sessionId,
@@ -411,6 +716,7 @@ export async function runBrowserToolBody(
           true,
         );
       }
+      h.applyBuiltinBackgroundViewport(sessionId, ref, page);
       await h.refreshPageInfo(ref, page);
       return textResult(
         actionConfirmationText(
@@ -421,16 +727,34 @@ export async function runBrowserToolBody(
       );
     }
     case "reload": {
-      const scope = h.beginActionScope(sessionId, ref, page, "reload", false, false);
+      const scope = h.beginActionScope(
+        sessionId,
+        ref,
+        page,
+        "reload",
+        false,
+        false,
+        true,
+        dialogOpts,
+      );
+      const ignoreCache = args.ignoreCache === true;
       await h.scoped(
         sessionId,
         ref,
         scope,
         execution,
-        () => page.reload({ waitUntil: "domcontentloaded", timeout }),
+        () =>
+          withNavEnhancements(
+            (r, p) => h.cdpSession(r, p),
+            ref,
+            page,
+            { ignoreCache },
+            () => page.reload({ waitUntil: "domcontentloaded", timeout }),
+          ),
         { skipWait: () => true },
       );
       await settleDomQuiet(page);
+      h.applyBuiltinBackgroundViewport(sessionId, ref, page);
       await h.refreshPageInfo(ref, page);
       return textResult(
         actionConfirmationText(
@@ -440,20 +764,129 @@ export async function runBrowserToolBody(
         ),
       );
     }
+    case "set_viewport": {
+      const width = Math.max(1, Math.min(4096, Math.round(Number(args.width))));
+      const height = Math.max(1, Math.min(4096, Math.round(Number(args.height))));
+      const deviceScaleFactor =
+        typeof args.deviceScaleFactor === "number" && Number.isFinite(args.deviceScaleFactor)
+          ? Math.max(0.25, Math.min(4, args.deviceScaleFactor))
+          : undefined;
+      const mobile = typeof args.mobile === "boolean" ? args.mobile : undefined;
+      try {
+        await h.setPageViewport(sessionId, ref, page, {
+          width,
+          height,
+          ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
+          ...(mobile !== undefined ? { mobile } : {}),
+        });
+      } catch (err) {
+        return textResult(
+          JSON.stringify({
+            errorCode: "ZERO_VIEWPORT",
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          true,
+        );
+      }
+      await settleDomQuiet(page);
+      const probed = (await page
+        .evaluate(
+          "(() => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight, devicePixelRatio: window.devicePixelRatio }))()",
+        )
+        .catch(() => null)) as { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number } | null;
+      const hasProbe = Boolean(probed && typeof probed === "object" && typeof probed.innerWidth === "number");
+      if (hasProbe && probed!.innerWidth === 0) {
+        return textResult(
+          JSON.stringify({
+            errorCode: "ZERO_VIEWPORT",
+            width,
+            height,
+            innerWidth: probed!.innerWidth,
+            innerHeight: probed!.innerHeight ?? 0,
+            error: "set_viewport 下发后页面 innerWidth 仍为 0（可能正在跨进程导航或宿主未挂载）",
+          }),
+          true,
+        );
+      }
+      return textResult(
+        JSON.stringify({
+          width,
+          height,
+          ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
+          ...(mobile !== undefined ? { mobile } : {}),
+          ...(hasProbe
+            ? {
+                innerWidth: probed!.innerWidth,
+                innerHeight: probed!.innerHeight,
+                devicePixelRatio: probed!.devicePixelRatio,
+              }
+            : {}),
+        }),
+      );
+    }
     case "wait_for": {
       const timeoutMs = clampWaitMs(args.timeoutMs, TOOL_TIMEOUT_MS);
+      const rawState = typeof args.state === "string" ? args.state : "visible";
+      const state: "attached" | "visible" | "hidden" | "detached" | "stable" =
+        rawState === "attached" ||
+        rawState === "visible" ||
+        rawState === "hidden" ||
+        rawState === "detached" ||
+        rawState === "stable"
+          ? rawState
+          : "visible";
       try {
         if (typeof args.selector === "string" && args.selector) {
-          await page.waitForSelector(args.selector, { state: "visible", timeout: timeoutMs });
-          return textResult(`已等到选择器可见：${truncate(args.selector, BUDGET.confirmMaxChars)}`);
+          const waited = await waitForSelectorInFrames(
+            page,
+            args.selector,
+            state,
+            timeoutMs,
+            () => h.applyBuiltinBackgroundViewport(sessionId, ref, page),
+          );
+          if (!waited.ok) {
+            if ("zeroViewport" in waited) {
+              return textResult(
+                JSON.stringify({
+                  ok: false,
+                  degraded: "zero-viewport",
+                  attached: waited.attached,
+                  innerWidth: 0,
+                  innerHeight: waited.innerHeight,
+                  selector: truncate(args.selector, BUDGET.confirmMaxChars),
+                  hint: "当前页面视口宽度为 0（innerWidth=0），元素可见性受影响；请先调用 set_viewport/show_page 或传入 wait_for({ state: 'attached' })",
+                }),
+                true,
+              );
+            }
+            return textResult(waited.reason, waited.isErrorText);
+          }
+          const label =
+            state === "attached"
+              ? "已附着 DOM"
+              : state === "hidden"
+                ? "已隐藏"
+                : state === "detached"
+                  ? "已移出 DOM"
+                  : state === "stable"
+                    ? "已稳定可见"
+                    : "可见";
+          return textResult(`已等到选择器${label}：${truncate(args.selector, BUDGET.confirmMaxChars)}`);
         }
         const text = String(args.text ?? "");
+        const expectAbsent = state === "hidden" || state === "detached";
         await page.waitForFunction(
-          "(t) => document.body && document.body.innerText.includes(t)",
+          expectAbsent
+            ? "(t) => !document.body || !document.body.innerText.includes(t)"
+            : "(t) => document.body && document.body.innerText.includes(t)",
           text,
           { timeout: timeoutMs },
         );
-        return textResult(`已等到页面出现文本（${text.length} 字符）`);
+        return textResult(
+          expectAbsent
+            ? `已等到页面文本消失（${text.length} 字符）`
+            : `已等到页面出现文本（${text.length} 字符）`,
+        );
       } catch (err) {
         return textResult(
           `等待超时/失败：${err instanceof Error ? err.message : String(err)}`,
@@ -462,23 +895,48 @@ export async function runBrowserToolBody(
       }
     }
     case "click_at": {
-      const point = h.pointerCoords(ref, args);
+      const selector = typeof args.selector === "string" && args.selector ? args.selector : undefined;
+      const dblClick = args.dblClick === true;
       const scope = h.beginActionScope(sessionId, ref, page, "clickAt", args.includeSnapshot === true);
-      await h.scoped(sessionId, ref, scope, execution, () => page.mouse.click(point.x, point.y));
-      const base = `已点击坐标 (${args.x},${args.y})` + outcomeSuffix(scope);
+      const clickPoint = (x: number, y: number): Promise<void> =>
+        dblClick ? page.mouse.dblclick(x, y) : page.mouse.click(x, y);
+      if (selector) {
+        const offsetX = typeof args.offsetX === "number" ? args.offsetX : undefined;
+        const offsetY = typeof args.offsetY === "number" ? args.offsetY : undefined;
+        const err = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
+          const pt = await resolveSelectorPointInFrames(page, selector, offsetX, offsetY);
+          if (!pt) return `未找到选择器元素或元素无坐标：${selector}`;
+          if ("error" in pt) return `${selector}：${pt.error}`;
+          await clickPoint(pt.x, pt.y);
+          return undefined;
+        });
+        if (err && !scope.outcome.dialogOpen) return textResult(err + outcomeSuffix(scope), true);
+        const base = `${dblClick ? "已双击" : "已点击"}元素 ${truncate(selector, 80)} 锚点` + outcomeSuffix(scope);
+        return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
+      }
+      const point = h.pointerCoords(ref, args);
+      await h.scoped(sessionId, ref, scope, execution, () => clickPoint(point.x, point.y));
+      const base = `${dblClick ? "已双击" : "已点击"}坐标 (${args.x},${args.y})` + outcomeSuffix(scope);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "hover": {
       const uid = typeof args.uid === "number" ? args.uid : undefined;
       const selector = typeof args.selector === "string" && args.selector ? args.selector : undefined;
+      const offsetX = typeof args.offsetX === "number" ? args.offsetX : undefined;
+      const offsetY = typeof args.offsetY === "number" ? args.offsetY : undefined;
       const scope = h.beginActionScope(sessionId, ref, page, "hover", false);
       const err = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
         if (uid !== undefined) {
           const rect = await h.rectByUid(ref, page, uid);
           if (!rect) return `uid=${uid} 元素已失效，请重新调用 snapshot`;
           await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        } else if (selector && (offsetX !== undefined || offsetY !== undefined)) {
+          const pt = await resolveSelectorPointInFrames(page, selector, offsetX, offsetY);
+          if (!pt) return `未找到选择器元素或元素无坐标：${selector}`;
+          if ("error" in pt) return `${selector}：${pt.error}`;
+          await page.mouse.move(pt.x, pt.y);
         } else if (selector) {
-          await page.hover(selector, {
+          await hoverInFrames(page, selector, {
             timeout: 10_000,
             force: h.isBackgroundAgentPage(sessionId, ref, page),
           });
@@ -491,22 +949,40 @@ export async function runBrowserToolBody(
       if (err) return textResult(err, true);
       return textResult("已悬停" + outcomeSuffix(scope));
     }
-    case "upload_file": {
-      const selector = String(args.selector);
-      if (!uploadRealPath) return textResult("上传执行缺少准入路径（内部错误）", true);
-      const file = uploadRealPath;
-      const scope = h.beginActionScope(sessionId, ref, page, "upload", args.includeSnapshot === true);
-      await h.scoped(sessionId, ref, scope, execution, async () => {
-        try {
-          await page.setInputFiles(selector, file, { timeout: 10_000 });
-        } catch (err) {
-          if (err !== null && typeof err === "object") h.uploadExecErrors.add(err);
-          throw err;
-        }
-      });
-      const base = `已上传文件（${file.length} 字符路径）到 ${selector}` + outcomeSuffix(scope);
-      return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
-    }
+    case "upload_file":
+      return runUploadFileTool(inputHost, sessionId, ref, page, args, uploadRealPath, execution);
+    case "drag":
+      return runDragTool(inputHost, sessionId, ref, page, args, execution);
+    case "get_css_styles":
+      return runGetCssStylesTool(
+        {
+          cdpSession: (r, p) => h.cdpSession(r, p),
+          spillText: (text) =>
+            h.payloadSpill.spillPayloadResult(
+              sessionId,
+              "get_css_styles",
+              text,
+              BUDGET.payloadHeadMaxChars,
+            ) ?? text,
+        },
+        ref,
+        page,
+        args,
+      );
+    case "emulate":
+      return runEmulateTool(
+        {
+          cdpSession: (r, p) => h.cdpSession(r, p),
+          setPageViewport: (sid, r, p, opts) => h.setPageViewport(sid, r, p, opts),
+          isBackgroundAgentPage: (sid, r, p) => h.isBackgroundAgentPage(sid, r, p),
+          applyBuiltinBackgroundViewport: (sid, r, p) => h.applyBuiltinBackgroundViewport(sid, r, p),
+          clearViewportOverride: (sid, r, p) => h.clearViewportOverride?.(sid, r, p),
+        },
+        sessionId,
+        ref,
+        page,
+        args,
+      );
     case "press_key": {
       const keys = String(args.keys ?? "");
       if (!keys) return textResult("press_key 需要 keys 参数", true);
@@ -528,39 +1004,99 @@ export async function runBrowserToolBody(
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "take_screenshot": {
-      await h.screencasts.get(sessionId)?.hideOverlay();
-      const data = await h.captureJpeg(ref, page);
-      if (!data) return textResult("截图超出预算上限，已丢弃", true);
-      ref.screenshot = `data:image/jpeg;base64,${data}`;
-      ref.screenshotAt = Date.now();
-      const sc = ref.shotScale;
-      const note = sc
-        ? `[screenshot] 截图像素 ${sc.shotW}x${sc.shotH}，页面 CSS 视口 ${sc.cssW}x${sc.cssH}。click_at/hover 的 x/y 默认按本图坐标（自动换算为 CSS 坐标）；若使用 CSS 视口坐标请传 space:"css"。`
-        : "[screenshot] 已捕获当前页面视口";
-      return {
-        content: [
-          { type: "image", data, mimeType: "image/jpeg" },
-          { type: "text", text: note },
-        ],
-      };
+      await hideRecordingAndRemoteOverlays(h, sessionId, ref);
+      return runTakeScreenshotTool(
+        {
+          cdpSession: (r, p) => h.cdpSession(r, p),
+          captureJpeg: (r, p, opts) => h.captureJpeg(r, p, opts),
+          captureImage: (r, p, opts) => h.captureImage(r, p, opts),
+          isCurrent: (r, p) => h.isCurrentPage(r, p),
+          maxInlineChars: BUDGET.screenshotDataUrlMaxChars,
+        },
+        ref,
+        page,
+        args,
+        uploadRealPath,
+      );
     }
     case "evaluate_script": {
       const script = String(args.script ?? "");
       const timeoutText = `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`;
-      const scope = h.beginActionScope(sessionId, ref, page, "evaluate", args.includeSnapshot === true);
+      const scope = h.beginActionScope(
+        sessionId,
+        ref,
+        page,
+        "evaluate",
+        args.includeSnapshot === true,
+        true,
+        true,
+        dialogOpts,
+      );
+      const beforeUrl = page.url();
       let actionTimedOut = false;
+      let destroyedErr: unknown;
+      const evalArgs = Array.isArray(args.args) ? (args.args as unknown[]) : undefined;
+      const runEval = (): Promise<unknown> =>
+        evalArgs && evalArgs.length > 0
+          ? evaluateWithArgs(
+              (r, p) => h.cdpSession(r, p),
+              ref,
+              page,
+              script,
+              evalArgs,
+              TOOL_TIMEOUT_MS,
+              timeoutText,
+            )
+          : withTimeout(page.evaluate(script), TOOL_TIMEOUT_MS, timeoutText);
       const value = await h.scoped(
         sessionId,
         ref,
         scope,
         execution,
         () =>
-          withTimeout(page.evaluate(script), TOOL_TIMEOUT_MS, timeoutText).catch((err: unknown) => {
-            actionTimedOut = (err instanceof Error ? err.message : String(err)) === timeoutText;
+          runEval().catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            actionTimedOut = msg === timeoutText;
+            if (
+              !page.isClosed() &&
+              !scope.outcome.pageClosed &&
+              /Execution context was destroyed|Cannot find context with specified id/i.test(msg)
+            ) {
+              destroyedErr = err;
+              return undefined;
+            }
             throw err;
           }),
         { skipWait: () => actionTimedOut },
       );
+      const navTriggered =
+        scope.outcome.navigated || scope.activePage.url() !== beforeUrl;
+      if (destroyedErr !== undefined && !navTriggered) {
+        throw destroyedErr;
+      }
+      if (navTriggered && (destroyedErr !== undefined || value === undefined)) {
+        if (scope.outcome.pageClosed || scope.activePage.isClosed()) {
+          return textResult("动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试", true);
+        }
+        await h.refreshPageInfo(ref, scope.activePage);
+        const title = await scope.activePage.title().catch(() => "");
+        return textResult(
+          await h.maybeAppendSnapshot(
+            ref,
+            scope.activePage,
+            JSON.stringify({
+              navigated: true,
+              url: scope.activePage.url(),
+              title,
+              message: `脚本触发页面导航到 ${scope.activePage.url()}`,
+            }),
+            args,
+          ),
+        );
+      }
+      if (scope.outcome.dialogOpen && value === undefined && !navTriggered && !destroyedErr) {
+        return textResult("已执行脚本" + outcomeSuffix(scope));
+      }
       const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
       return textResult(
         await h.maybeAppendSnapshot(
@@ -572,21 +1108,91 @@ export async function runBrowserToolBody(
       );
     }
     case "get_console_errors":
-      return h.runConsoleErrors(sessionId, ref, page);
+      return h.runConsoleErrors(sessionId, ref, page, args);
     case "get_network_errors":
-      return h.runNetworkErrors(sessionId, ref, page);
+      return h.runNetworkErrors(sessionId, ref, page, args);
+    case "clear_console":
+      return h.runClearConsole(sessionId, ref, page, args);
     case "get_console":
-      return h.runGetConsole(sessionId, ref, page, args);
+      return h.runGetConsole(sessionId, ref, page, args, {
+        assertContext: () => inspectGuardError(page),
+        expectedOrigin: execution.expectedInspectOrigin,
+        signal,
+      });
     case "get_network":
-      return h.runGetNetwork(sessionId, ref, page, args);
+      return h.runGetNetwork(sessionId, ref, page, args, {
+        assertContext: () => inspectGuardError(page),
+        expectedOrigin: execution.expectedInspectOrigin,
+        originFilter: execution.networkOriginFilter,
+        signal,
+      });
     case "get_storage":
-      return h.runGetStorage(sessionId, ref, page, args);
+      return h.runGetStorage(sessionId, ref, page, args, {
+        expectedOrigin: execution.expectedInspectOrigin,
+        signal,
+      });
     case "mock_route":
     case "list_mocks":
     case "clear_mocks":
     case "set_mock_enabled":
       return runMockTool(sessionId, ref, page, def.name, args, () =>
         !stale() && h.pages.get(sessionId) === ref,
+      );
+    case "screencast_start":
+      return runScreencastStart(h, sessionId, ref, page, args, uploadRealPath);
+    case "performance_start_trace":
+      return runPerformanceStartTrace(
+        {
+          cdpSession: (r, p) => h.cdpSession(r, p),
+          refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
+          spill: sessionSpill(h, sessionId),
+        },
+        sessionId,
+        ref,
+        page,
+        args,
+        TOOL_TIMEOUT_MS,
+      );
+    case "audit_page":
+      return h.runAuditPage(sessionId, ref, page, args);
+    case "get_issues":
+      return runGetIssuesTool(
+        (r, p) => h.cdpSession(r, p),
+        ref,
+        page,
+        args,
+        sessionSpill(h, sessionId),
+      );
+    case "memory_snapshot":
+      return runMemorySnapshotTool(
+        (r, p) => h.cdpSession(r, p),
+        sessionId,
+        ref,
+        page,
+        args,
+        uploadRealPath,
+        payloadDirOf(sessionId),
+        {
+          assertContext: () => inspectGuardError(page),
+          signal,
+        },
+      );
+    case "code_coverage":
+      return runCodeCoverageTool(
+        {
+          cdpSession: (r, p) => h.cdpSession(r, p),
+          refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
+          spill: sessionSpill(h, sessionId),
+        },
+        ref,
+        page,
+        args,
+        TOOL_TIMEOUT_MS,
+        signal,
+        {
+          expectedOrigin: execution.expectedInspectOrigin,
+          assertContext: () => inspectGuardError(page),
+        },
       );
     default:
       return textResult(`未实现的工具：${def.name}`, true);

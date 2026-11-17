@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { FakePage } from "./__fixtures__/fakePage";
 import type { PageRef } from "./pageRef";
-import { BrowserScreenshot, type ScreenshotHost } from "./screenshot";
+import { BrowserScreenshot, classifyScreenshotError, type ScreenshotHost } from "./screenshot";
 import { UidRegistry } from "./snapshot";
 
 function ref(page: Page): PageRef {
@@ -63,5 +63,103 @@ describe("BrowserScreenshot", () => {
     const data = await shot.captureJpeg(ref, page);
     expect(data).toBeDefined();
     expect(ref.shotScale).toBeUndefined();
+  });
+
+  it("clip / captureBeyondViewport 走 CDP 参数且不覆盖全屏坐标映射（P0-2）", async () => {
+    const page = new FakePage("b", { url: "https://b.example/" }) as unknown as Page;
+    const cdpSend = vi.fn(async () => ({ data: Buffer.from("cdp-shot").toString("base64") }));
+    const bucket = ref(page);
+    const host: ScreenshotHost = {
+      getPageCdp: vi.fn(async () => ({ send: cdpSend }) as never),
+      readImageSize: () => ({ width: 200, height: 100 }),
+      isCurrent: () => true,
+    };
+    const shot = new BrowserScreenshot(host);
+    const data = await shot.captureJpeg(bucket, page, {
+      clip: { x: 10, y: 20, width: 200, height: 100 },
+      captureBeyondViewport: true,
+    });
+    expect(data).toBe(Buffer.from("cdp-shot").toString("base64"));
+    expect(cdpSend).toHaveBeenCalledWith("Page.captureScreenshot", {
+      format: "jpeg",
+      quality: 50,
+      fromSurface: true,
+      clip: { x: 10, y: 20, width: 200, height: 100, scale: 1 },
+      captureBeyondViewport: true,
+    });
+    expect(bucket.shotScale).toBeUndefined();
+  });
+
+  it("全屏后执行 clip 截图清除旧 shotScale，防止后续 space='shot' 错算；第一次结构化错误不被吞（P0-2）", async () => {
+    const { host, page, ref: bucket } = setup(() => true);
+    const shot = new BrowserScreenshot(host);
+    await shot.captureJpeg(bucket, page);
+    expect(bucket.shotScale).toEqual({ shotW: 100, shotH: 80, cssW: 50, cssH: 40 });
+
+    const cdpSend = vi.fn(async () => ({ data: Buffer.from("clip-shot").toString("base64") }));
+    host.getPageCdp = vi.fn(async () => ({ send: cdpSend }) as never);
+    await shot.captureJpeg(bucket, page, {
+      clip: { x: 0, y: 0, width: 20, height: 20, scale: 1 },
+    });
+    expect(bucket.shotScale).toBeUndefined();
+
+    // forceCdp 首试 NO_SURFACE + 次试泛型 Command failed：必须保留首条结构化 NO_SURFACE
+    const errSend = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("NO_SURFACE: renderer 0x0"))
+      .mockRejectedValueOnce(new Error("Command failed"));
+    host.getPageCdp = vi.fn(async () => ({ send: errSend }) as never);
+    await expect(shot.captureJpeg(bucket, page, { captureBeyondViewport: true })).rejects.toThrow("NO_SURFACE");
+  });
+
+  it("classifyScreenshotError 提取结构化错误码（含防误归类）（P0-2）", () => {
+    expect(classifyScreenshotError(new Error("INVALID_CLIP: bad rect")).code).toBe("INVALID_CLIP");
+    expect(classifyScreenshotError(new Error("NO_SURFACE: renderer surface missing")).code).toBe("NO_SURFACE");
+    expect(classifyScreenshotError(new Error("ZERO_VIEWPORT: 0x0")).code).toBe("ZERO_VIEWPORT");
+    expect(classifyScreenshotError(new Error("page.screenshot: Timeout 8000ms exceeded.")).code).toBe("CAPTURE_TIMEOUT");
+    expect(classifyScreenshotError(new Error("empty state from user code")).code).toBe("SCREENSHOT_FAILED");
+    expect(classifyScreenshotError(new Error("generic failure")).code).toBe("SCREENSHOT_FAILED");
+  });
+
+  it("captureImage 支持 webp/fullPage（主路径透传 + 离屏 CDP 回落查 getLayoutMetrics 且清 shotScale）", async () => {
+    const { host, page, ref: bucket } = setup(() => true);
+    const shotCalls: Array<Record<string, unknown>> = [];
+    (page as unknown as { screenshot: (o?: Record<string, unknown>) => Promise<Buffer> }).screenshot = async (
+      o = {},
+    ) => {
+      shotCalls.push(o);
+      return Buffer.from("webp-bytes");
+    };
+    const shot = new BrowserScreenshot(host);
+    const img = await shot.captureImage(bucket, page, {
+      format: "webp",
+      quality: 75,
+      fullPage: true,
+    });
+    expect(img.format).toBe("webp");
+    expect(img.mimeType).toBe("image/webp");
+    expect(shotCalls[0]).toMatchObject({ type: "webp", quality: 75, fullPage: true });
+    expect(bucket.shotScale).toBeUndefined();
+
+    // 离屏 CDP fullPage：通过 Page.getLayoutMetrics 取整页尺寸并附带 captureBeyondViewport
+    const cdpSend = vi.fn(async (method: string) => {
+      if (method === "Page.getLayoutMetrics") {
+        return { cssContentSize: { width: 1200, height: 2400 } };
+      }
+      return { data: Buffer.from("offscreen-png").toString("base64") };
+    });
+    host.getPageCdp = vi.fn(async () => ({ send: cdpSend }) as never);
+    const offImg = await shot.captureImage(bucket, page, {
+      format: "png",
+      fullPage: true,
+      fromSurface: false,
+    });
+    expect(offImg.format).toBe("png");
+    expect(cdpSend).toHaveBeenCalledWith("Page.captureScreenshot", {
+      format: "png",
+      fromSurface: false,
+      clip: { x: 0, y: 0, width: 1200, height: 2400, scale: 1 },
+      captureBeyondViewport: true,
+    });
   });
 });

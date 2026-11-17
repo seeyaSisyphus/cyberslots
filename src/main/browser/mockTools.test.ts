@@ -23,6 +23,7 @@ import {
   clearMockRoutes,
   earlyMockToolResult,
   listMockRoutes,
+  rebindMockStateOnPageChange,
   resetMockState,
   runMockTool,
 } from "./mockTools";
@@ -848,5 +849,68 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
     const second = await dispatch(fake, { url: "https://h/f" });
     expect(second.calls.fetch).toBe(0);
     expect(second.calls.fallback).toBe(1);
+  });
+
+  it("mock_route 返回命中回执并支持 waitForHit / scope='session' 跨页存活（P2-7）", async () => {
+    vi.useFakeTimers();
+    const { fake, page, ref } = harness();
+    // 1. waitForHit 超时：明确返回 matched:false, timedOut:true
+    const timedOutPending = runMockTool(
+      "s1",
+      ref,
+      page,
+      "mock_route",
+      { urlPattern: "/api/miss", body: "{}", waitForHit: true, timeoutMs: 50 },
+      () => true,
+    );
+    await vi.advanceTimersByTimeAsync(51);
+    const timedOutParsed = JSON.parse(textOf(await timedOutPending)) as { matched: boolean; timedOut?: boolean };
+    expect(timedOutParsed.matched).toBe(false);
+    expect(timedOutParsed.timedOut).toBe(true);
+
+    // 2. waitForHit 命中 + scope:'session' 跨页存活
+    const pendingHit = runMockTool(
+      "s1",
+      ref,
+      page,
+      "mock_route",
+      { ruleId: "sess-1", urlPattern: "/api/orders", body: "ok", scope: "session", waitForHit: true, timeoutMs: 200 },
+      () => true,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await dispatch(fake, { url: "https://example.com/api/orders" });
+    const hitParsed = JSON.parse(textOf(await pendingHit)) as { ruleId: string; scope: string; matched: boolean; hitCount: number; timedOut?: boolean };
+    expect(hitParsed).toMatchObject({
+      ruleId: "sess-1",
+      scope: "session",
+      matched: true,
+      hitCount: 1,
+      timedOut: false,
+    });
+
+    // 切到新页后 session 级规则自动挂到 page2，page 级规则被清除
+    await register(page, ref, { ruleId: "page-only", urlPattern: "/only", body: "x" });
+    const fake2 = new FakePage("mock-2");
+    const page2 = fake2 as unknown as Page;
+    (ref as { page: Page }).page = page2;
+    await rebindMockStateOnPageChange(ref, page2);
+    expect(ref.mockRoutes?.map((e) => e.id)).toEqual(["sess-1"]);
+    const hitOnPage2 = await dispatch(fake2, { url: "https://example.com/api/orders" });
+    expect(String(hitOnPage2.calls.fulfill[0]!.body)).toBe("ok");
+
+    // 禁用规则立即唤醒 waitForHit 并返回 cancelledReason="disabled"，不等满超时
+    const pendingDisabled = runMockTool(
+      "s1",
+      ref,
+      page2,
+      "mock_route",
+      { ruleId: "to-disable", urlPattern: "/api/wait", body: "ok", waitForHit: true, timeoutMs: 60_000 },
+      () => true,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await runMockTool("s1", ref, page2, "set_mock_enabled", { ruleId: "to-disable", enabled: false }, () => true);
+    const disabledParsed = JSON.parse(textOf(await pendingDisabled)) as { matched: boolean; cancelledReason?: string };
+    expect(disabledParsed.matched).toBe(false);
+    expect(disabledParsed.cancelledReason).toBe("disabled");
   });
 });

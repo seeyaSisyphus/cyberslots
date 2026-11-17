@@ -339,6 +339,13 @@ describe('BuiltinCdpBridge 协议面', () => {
       expect(r.data).toBe('anBlZ2J5dGVz');
       expect(fb.state.captures).toEqual([{ wc: 42, quality: 50 }]);
       expect(fb.state.sent.find((c) => c.method === 'Page.captureScreenshot')).toBeUndefined();
+
+      await client.send('Page.captureScreenshot', { format: 'png' }, ses);
+      await client.send('Page.captureScreenshot', { format: 'webp', quality: 72 }, ses);
+      expect(fb.state.captures.slice(1)).toEqual([
+        { wc: 42, quality: { format: 'png' } },
+        { wc: 42, quality: { format: 'webp', quality: 72 } },
+      ]);
     });
   });
 

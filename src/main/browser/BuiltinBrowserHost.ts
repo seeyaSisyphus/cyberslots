@@ -20,6 +20,7 @@
 import type { BrowserUseMode } from '@shared/types';
 
 import { log } from '../log/logger';
+import type { AgentCaptureOptions, AgentViewportOptions } from '../webbrowser/webAgentBridgeHost';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
 import { BuiltinCdpBridge, type BuiltinBridgeBackend } from './builtinCdpBridge';
 import type { BuiltinAgentTabTarget, BuiltinBrowserHostLike } from './hostTypes';
@@ -102,9 +103,15 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   }
 
   /** 新建后台 agent tab（WebBrowserService 创建 WCV + about:blank + debugger，不激活）。 */
-  async agentNewTab(sessionId: string, root: string): Promise<{ targetId: string; tabId: string } | null> {
+  async agentNewTab(
+    sessionId: string,
+    root: string,
+    opts?: { isolatedContext?: boolean | string },
+  ): Promise<{ targetId: string; tabId: string } | null> {
     if (!this.webBrowser) return null;
-    const tab = await this.webBrowser.agentNewTab(sessionId, root);
+    const tab = opts?.isolatedContext !== undefined
+      ? await this.webBrowser.agentNewTab(sessionId, root, opts)
+      : await this.webBrowser.agentNewTab(sessionId, root);
     if (!tab) return null;
     this.bridge?.notifyTargetsChanged();
     return tab;
@@ -126,8 +133,19 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   }
 
   /** 后台 agent tab 虚拟布局视口（保持 0×0 不可见，页面按正常桌面视口布局）。 */
-  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void {
-    this.webBrowser?.agentSetBackgroundViewport(sessionId, tabId, width, height);
+  agentSetBackgroundViewport(
+    sessionId: string,
+    tabId: string,
+    width: number,
+    height: number,
+    opts?: AgentViewportOptions,
+  ): void {
+    this.webBrowser?.agentSetBackgroundViewport(sessionId, tabId, width, height, opts);
+  }
+
+  /** 激活内置浏览器中的指定标签页。 */
+  agentActivateTab(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean } {
+    return this.webBrowser?.agentActivateTab(sessionId, tabId) ?? { ok: false, visible: false, popped: false };
   }
   /** 活动 tab view bounds 非零判定（面板未展开 = renderer 惰性 = CDP 挂死，见
    *  WebBrowserService.agentViewReady）。 */
@@ -157,8 +175,8 @@ class WebBridgeBackend implements BuiltinBridgeBackend {
     return this.webBrowser.agentCdpOn(webContentsId, cb);
   }
 
-  captureJpeg(webContentsId: number, quality: number): Promise<string> {
-    return this.webBrowser.agentCaptureJpeg(webContentsId, quality);
+  captureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> {
+    return this.webBrowser.agentCaptureJpeg(webContentsId, qualityOrOpts);
   }
 
   userAgent(): string {

@@ -22,15 +22,28 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 import { app } from "electron";
 
 import { cutText } from "@shared/text";
 
 import { log } from "../log/logger";
-import { BUDGET } from "./policy";
+import { isPathWithin } from "../util/pathFlavor";
+import { BUDGET } from "./budget";
 
 /** 每会话落盘目录保留份数（超量按 mtime 淘汰最旧，防无限堆积）。 */
 export const PAYLOAD_KEEP_PER_SESSION = 20;
@@ -52,6 +65,43 @@ export function payloadDirOf(sessionId: string): string {
   );
 }
 
+function ensureSafePayloadDir(dir: string): string {
+  const parent = dirname(dir);
+  const userDataDir = dirname(parent);
+  try {
+    lstatSync(userDataDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    mkdirSync(userDataDir, { recursive: true });
+  }
+  for (const d of [parent, dir]) {
+    try {
+      const st = lstatSync(d);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error("payload 目录存在符号链接或非目录，拒绝写入");
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      mkdirSync(d, { mode: 0o700 });
+      const created = lstatSync(d);
+      if (created.isSymbolicLink() || !created.isDirectory()) {
+        throw new Error("payload 目录存在符号链接或非目录，拒绝写入");
+      }
+    }
+    try {
+      chmodSync(d, 0o700);
+    } catch {
+      /* Windows 等不支持 POSIX mode 的平台静默跳过 */
+    }
+  }
+  const realParent = realpathSync(parent);
+  const realDir = realpathSync(dir);
+  if (!isPathWithin(realDir, realParent)) {
+    throw new Error("payload 目录越界，拒绝写入");
+  }
+  return realDir;
+}
+
 /** 完整载荷写盘实现；成功返回绝对路径，失败返回 undefined。
  *  只记路径/字符数摘要，payload 正文绝不入日志。 */
 export function writePayloadFile(
@@ -61,14 +111,55 @@ export function writePayloadFile(
 ): string | undefined {
   try {
     const dir = payloadDirOf(sessionId);
-    mkdirSync(dir, { recursive: true });
+    const safeDir = ensureSafePayloadDir(dir);
+    const safeTool = String(tool).replace(/[^A-Za-z0-9_-]/g, "_") || "tool";
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = join(
-      dir,
-      `${tool}-${stamp}-${randomBytes(2).toString("hex")}.txt`,
-    );
-    writeFileSync(file, text, "utf8");
-    prunePayloadDir(dir);
+    let file = "";
+    const flags =
+      constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_WRONLY |
+      (constants.O_NOFOLLOW ?? 0);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const candidate = resolve(
+        safeDir,
+        `${safeTool}-${stamp}-${randomBytes(16).toString("hex")}.txt`,
+      );
+      if (!isPathWithin(candidate, safeDir)) {
+        throw new Error("payload 文件路径越界，拒绝写入");
+      }
+      try {
+        const cur = lstatSync(candidate);
+        if (cur.isSymbolicLink()) continue;
+      } catch {
+        /* ENOENT expected */
+      }
+      let fd: number | undefined;
+      try {
+        fd = openSync(candidate, flags, 0o600);
+        try {
+          fchmodSync(fd, 0o600);
+        } catch {
+          /* best-effort POSIX 0600 */
+        }
+        writeFileSync(fd, text, { encoding: "utf8" });
+        file = candidate;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EEXIST" && attempt < 2) continue;
+        throw err;
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    if (!file) return undefined;
+    prunePayloadDir(safeDir);
     log.info("browser", "payload spilled to file", {
       sessionId,
       tool,
@@ -88,13 +179,21 @@ export function writePayloadFile(
 }
 
 /** 落盘目录只保留最近 PAYLOAD_KEEP_PER_SESSION 份（mtime 淘汰最旧，防无限堆积；
- *  best-effort，失败不影响主流程）。 */
+ *  best-effort，失败不影响主流程；跳过符号链接）。 */
 export function prunePayloadDir(dir: string): void {
   try {
-    const files = readdirSync(dir)
-      .filter((f) => f.endsWith(".txt"))
-      .map((f) => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
+    const files: Array<{ f: string; mtime: number }> = [];
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".txt")) continue;
+      try {
+        const st = lstatSync(join(dir, f));
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        files.push({ f, mtime: st.mtimeMs });
+      } catch {
+        /* ignore vanished file */
+      }
+    }
+    files.sort((a, b) => b.mtime - a.mtime);
     for (const old of files.slice(PAYLOAD_KEEP_PER_SESSION))
       rmSync(join(dir, old.f), { force: true });
   } catch {

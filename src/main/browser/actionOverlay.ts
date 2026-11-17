@@ -147,6 +147,7 @@ export const NO_OVERLAY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "evaluate_script",
   "get_console_errors",
   "get_network_errors",
+  "clear_console",
   "get_console",
   "get_network",
   "get_storage",
@@ -156,6 +157,21 @@ export const NO_OVERLAY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "set_mock_enabled",
   "list_pages",
   "select_page",
+  "show_page",
+  "set_viewport",
+  "get_css_styles",
+  "emulate",
+  "drag",
+  "handle_dialog",
+  "screencast_start",
+  "screencast_stop",
+  "performance_start_trace",
+  "performance_stop_trace",
+  "performance_analyze_insight",
+  "audit_page",
+  "get_issues",
+  "memory_snapshot",
+  "code_coverage",
 ]);
 
 function jsonLiteral(value: unknown): string {
@@ -462,6 +478,7 @@ export function planOverlay(
     case "click_at":
       return point();
     case "upload_file":
+      if (uid !== undefined) return { kind: "uid", uid, scroll: false };
       if (selector !== undefined) return { kind: "selector", selector, scroll: false };
       return undefined;
     default:

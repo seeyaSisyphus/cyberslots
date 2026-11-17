@@ -190,4 +190,185 @@ describe("runNetworkErrorsTool 四态出口", () => {
     expect(payload.entries).toEqual(["net boom"]);
     expect(spillSpy).not.toHaveBeenCalled();
   });
+
+  it("runNetworkTool 支持 limit>100 / since / method / urlPattern / clear（P2-6）", async () => {
+    const { page, ref } = pageAndRef();
+    const entries = Array.from({ length: 250 }, (_, i) => ({
+      id: `n-${i}`,
+      method: i === 240 ? "POST" : "GET",
+      url: i === 240 ? "https://a.example/api/save" : `https://a.example/item/${i}`,
+      type: "XHR",
+      status: 200,
+      reqHeaders: {},
+      resHeaders: {},
+      ts: 1_000 + i,
+    }));
+    const clearSpy = vi.fn(() => true);
+    const snapshotSpy = vi.fn(async () => ({
+      url: "https://a.example/",
+      title: "t",
+      network: entries,
+      netErrors: [],
+    }));
+    const wb = {
+      agentDebugSnapshot: snapshotSpy,
+      agentClearDebug: clearSpy,
+    } as unknown as WebBrowserService;
+    const host: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const res = await runNetworkTool(host, "s1", ref, page, {
+      limit: 500,
+      since: 1_200,
+      method: "POST",
+      urlPattern: "/api/*",
+      clear: true,
+    });
+    expect(res.isError).toBeUndefined();
+    const parsed = JSON.parse((res.content[0] as { text: string }).text) as {
+      count: number;
+      nextSince: number;
+      entries: Array<{ id: string }>;
+    };
+    expect(parsed.count).toBe(1);
+    expect(parsed.entries[0]!.id).toBe("n-240");
+    expect(parsed.nextSince).toBe(1240);
+    expect(clearSpy).toHaveBeenCalledWith("s1", "tab-1", "network", undefined);
+  });
+
+  it("runNetworkTool(includeBody=true, clear=true) 清理传入 maxSnapTs 保护窗口内新请求", async () => {
+    const { page, ref } = pageAndRef();
+    const clearSpy = vi.fn(() => true);
+    const wb = {
+      agentDebugSnapshot: vi.fn(async () => ({
+        url: "https://a.example/",
+        title: "t",
+        network: [{ id: "n1", method: "GET", url: "https://a.example/1", type: "XHR", status: 200, reqHeaders: {}, resHeaders: {}, ts: 777 }],
+        netErrors: [],
+      })),
+      agentNetworkBodies: vi.fn(async () => new Map()),
+      agentClearDebug: clearSpy,
+    } as unknown as WebBrowserService;
+    const host: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const res = await runNetworkTool(host, "s1", ref, page, { includeBody: true, clear: true });
+    expect(res.isError).toBeUndefined();
+    expect(clearSpy).toHaveBeenCalledWith("s1", "tab-1", "network", 777);
+  });
+
+  it("runNetworkErrorsTool 支持 timestamped 过滤与 clear（P1-5）", async () => {
+    const { page, ref } = pageAndRef();
+    const clearSpy = vi.fn(() => true);
+    const wb = {
+      agentDebugSnapshot: async () => ({
+        url: "https://a.example/",
+        title: "t",
+        netErrors: ["GET https://a.example/old — 404", "POST https://a.example/save — 500"],
+        netErrorEntries: [
+          { text: "GET https://a.example/old — 404", ts: 100, method: "GET", url: "https://a.example/old", status: 404 },
+          { text: "OPTIONS https://a.example/save — 404", ts: 200, method: "OPTIONS", url: "https://a.example/save", status: 404 },
+          { text: "POST https://a.example/save — 500", ts: 300, method: "POST", url: "https://a.example/save", status: 500 },
+        ],
+        network: [],
+      }),
+      agentClearDebug: clearSpy,
+    } as unknown as WebBrowserService;
+    const host: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const res = await runNetworkErrorsTool(host, "s1", ref, page, {
+      since: 150,
+      methodExclude: ["OPTIONS"],
+      urlPattern: "*save*",
+      clear: true,
+    });
+    const parsed = JSON.parse((res.content[0] as { text: string }).text) as {
+      count: number;
+      nextSince: number;
+      entries: string[];
+    };
+    expect(parsed.count).toBe(1);
+    expect(parsed.entries).toEqual(["POST https://a.example/save — 500"]);
+    expect(parsed.nextSince).toBe(300);
+    expect(clearSpy).toHaveBeenCalledWith("s1", "tab-1", "network");
+  });
+
+  it("A-M1/A-M2 snapshot 期间跨源导航中止不读体也不清理；originFilter 按白名单过滤并披露被滤除的跨域 host", async () => {
+    const { page, ref } = pageAndRef();
+    let curUrl = "https://a.example/";
+    (page as unknown as { url: () => string }).url = () => curUrl;
+
+    // 1) A-M1: await agentDebugSnapshot 期间页面跳转到 evil.example → 直接拒绝
+    const bodiesSpy = vi.fn(async () => new Map());
+    const clearSpy = vi.fn(() => true);
+    const navWb = {
+      agentDebugSnapshot: vi.fn(async () => {
+        curUrl = "https://evil.example/steal";
+        return { url: "https://a.example/", title: "t", network: [{ id: "n1", method: "GET", url: "https://a.example/1", type: "XHR", status: 200, reqHeaders: {}, resHeaders: {}, ts: 1 }], netErrors: [] };
+      }),
+      agentNetworkBodies: bodiesSpy,
+      agentClearDebug: clearSpy,
+    } as unknown as WebBrowserService;
+    const navHost: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => navWb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const crossRes = await runNetworkTool(navHost, "s1", ref, page, { includeBody: true, clear: true }, { expectedOrigin: "https://a.example" });
+    expect(crossRes.isError).toBe(true);
+    expect(bodiesSpy).not.toHaveBeenCalled();
+    expect(clearSpy).not.toHaveBeenCalled();
+
+    // 2) A-M2: originFilter 仅放行同源与 whitelist 域名，过滤第三方域并将 targetIds 同步限制
+    curUrl = "https://a.example/";
+    const requestedIds: string[] = [];
+    const mixedWb = {
+      agentDebugSnapshot: vi.fn(async () => ({
+        url: "https://a.example/",
+        title: "t",
+        network: [
+          { id: "id-same", method: "GET", url: "https://a.example/api?secret=1", type: "XHR", status: 200, reqHeaders: {}, resHeaders: {}, ts: 10 },
+          { id: "id-wl", method: "GET", url: "https://cdn.a.example/lib.js", type: "Script", status: 200, reqHeaders: {}, resHeaders: {}, ts: 20 },
+          { id: "id-3p", method: "POST", url: "https://thirdparty.evil/collect", type: "Fetch", status: 200, reqHeaders: {}, resHeaders: {}, ts: 30 },
+        ],
+        netErrors: [],
+      })),
+      agentNetworkBodies: vi.fn(async (_s: string, _t: string, ids: string[]) => {
+        requestedIds.push(...ids);
+        return new Map(ids.map((id) => [id, { body: `body-${id}`, truncated: false }]));
+      }),
+    } as unknown as WebBrowserService;
+    const mixedHost: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => mixedWb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const filteredRes = await runNetworkTool(
+      mixedHost,
+      "s1",
+      ref,
+      page,
+      { includeBody: true },
+      { originFilter: { expectedOrigin: "https://a.example", whitelist: ["cdn.a.example"] } },
+    );
+    expect(filteredRes.isError).toBeUndefined();
+    expect(requestedIds).toEqual(["id-same", "id-wl"]);
+    const out = JSON.parse((filteredRes.content[0] as { text: string }).text) as {
+      count: number;
+      crossOriginFilteredCount?: number;
+      crossOriginFilteredHosts?: string[];
+      entries: Array<{ id: string }>;
+    };
+    expect(out.count).toBe(2);
+    expect(out.entries.map((e) => e.id)).toEqual(["id-same", "id-wl"]);
+    expect(out.crossOriginFilteredCount).toBe(1);
+    expect(out.crossOriginFilteredHosts).toEqual(["thirdparty.evil"]);
+  });
 });

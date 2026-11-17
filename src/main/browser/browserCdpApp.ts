@@ -42,6 +42,7 @@ export interface BrowserCdpAppHost {
   refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
   pushState: () => void;
   onPageGone: (sessionId: string, ref: PageRef, page: Page) => void;
+  onAdoptPage?: (page: Page) => void;
   closeQuietly: (browser: Browser | undefined, what: string) => Promise<void>;
 }
 
@@ -224,7 +225,7 @@ async function doAttachCdpAppImpl(
 
 /** 认领应用页面入会话多页桶并绑定 close/crash 清理。 */
 export function adoptAppPageImpl(
-  h: Pick<BrowserCdpAppHost, "pages" | "ledger" | "onPageGone">,
+  h: Pick<BrowserCdpAppHost, "pages" | "ledger" | "onPageGone" | "onAdoptPage">,
   sessionId: string,
   ref: PageRef,
   page: Page,
@@ -241,6 +242,7 @@ export function adoptAppPageImpl(
   if (rec.owner !== undefined && rec.owner !== sessionId) return false;
   if (rec.owner === undefined) h.ledger.claim(rec.id, sessionId);
   ref.appPages.add(page);
+  h.onAdoptPage?.(page);
   const off = (): void => {
     page.off("close", gone);
     page.off("crash", gone);
@@ -280,6 +282,7 @@ export function repointAppPageImpl(
   void h.dropPageCdp(ref);
   ref.page = next;
   ref.screenshot = undefined;
+  ref.screenshotUrl = undefined;
   ref.screenshotAt = 0;
   ref.shotScale = undefined;
   ref.uidRegistry.clear();

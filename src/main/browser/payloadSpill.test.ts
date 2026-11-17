@@ -11,16 +11,19 @@
  */
 
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -133,8 +136,12 @@ describe('writePayloadFile：真实写盘', () => {
     expect(file!.startsWith(join(state.userDataDir, 'browser-payloads', 's1') + sep)).toBe(
       true,
     );
-    expect(basename(file!)).toMatch(/^get_console-.+-[0-9a-f]{4}\.txt$/);
+    expect(basename(file!)).toMatch(/^get_console-.+-[0-9a-f]{32}\.txt$/);
     expect(readFileSync(file!, 'utf8')).toBe(text);
+    if (process.platform !== 'win32') {
+      expect(statSync(file!).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(file!)).mode & 0o777).toBe(0o700);
+    }
   });
 
   it('日志只记路径/字符数摘要，payload 正文绝不入日志（scope browser 红线）', () => {
@@ -155,6 +162,26 @@ describe('writePayloadFile：真实写盘', () => {
     writeFileSync(join(state.userDataDir, 'browser-payloads'), 'occupied');
     expect(writePayloadFile('s1', 'get_console', 'x')).toBeUndefined();
     expect(vi.mocked(log.warn)).toHaveBeenCalledTimes(1);
+  });
+
+  it('符号链接目录拒绝写入；剪枝跳过符号链接条目', () => {
+    const linkTarget = mkdtempSync(join(tmpdir(), 'cyberslots-spill-target-'));
+    try {
+      const payloadsRoot = join(state.userDataDir, 'browser-payloads');
+      symlinkSync(linkTarget, payloadsRoot);
+      expect(writePayloadFile('s1', 'get_console', 'secret')).toBeUndefined();
+      expect(vi.mocked(log.warn)).toHaveBeenCalled();
+
+      const realDir = join(state.userDataDir, 'prune-symlink');
+      mkdirSync(realDir, { recursive: true });
+      const victim = join(linkTarget, 'outside.txt');
+      writeFileSync(victim, 'keep-me');
+      symlinkSync(victim, join(realDir, 'link.txt'));
+      prunePayloadDir(realDir);
+      expect(readFileSync(victim, 'utf8')).toBe('keep-me');
+    } finally {
+      rmSync(linkTarget, { recursive: true, force: true });
+    }
   });
 });
 
@@ -187,5 +214,31 @@ describe('prunePayloadDir：按 mtime 只留最近 N 份', () => {
   it('目录不存在 → 静默跳过（best-effort，不影响主流程）', () => {
     // 变异点：去掉 prune 的 try/catch → ENOENT 抛出 → 预期红。
     expect(() => prunePayloadDir(join(state.userDataDir, 'nope'))).not.toThrow();
+  });
+
+  it('A-m4/A-m5 tool 路径穿越消毒且 browser-payloads 为 symlink 时不在目标侧建子目录', () => {
+    const out = writePayloadFile('sid-safe', '../../etc/passwd', 'hello payload');
+    expect(out).toBeDefined();
+    expect(dirname(out!)).toBe(payloadDirOf('sid-safe'));
+    expect(basename(out!)).not.toContain('..');
+
+    const outside = mkdtempSync(join(tmpdir(), 'cs-spill-sym-'));
+    try {
+      const symUserData = join(outside, 'ud');
+      const targetBase = join(outside, 'target');
+      mkdirSync(symUserData, { recursive: true });
+      mkdirSync(targetBase, { recursive: true });
+      symlinkSync(targetBase, join(symUserData, 'browser-payloads'));
+      const prev = state.userDataDir;
+      state.userDataDir = symUserData;
+      try {
+        expect(writePayloadFile('sid-victim', 'get_network', 'secret')).toBeUndefined();
+        expect(existsSync(join(targetBase, 'sid-victim'))).toBe(false);
+      } finally {
+        state.userDataDir = prev;
+      }
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

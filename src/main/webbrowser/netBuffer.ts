@@ -12,6 +12,10 @@
  * 预算实际装进 24~32MB 正文。
  */
 
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
+import { cutText, cutTail } from '../../shared/text';
+import { redactTextUrls } from '../util/urlRedact';
+
 /** 网络条目上限（原 100 条）。 */
 export const NET_LOG_CAP = 1000;
 /** 网络正文（响应体 / WS 帧 / SSE 事件）总预算。 */
@@ -53,9 +57,9 @@ export function appendBodyLine(
 ): number {
   const prev = bodyBytesOf(e.body);
   const full = `${e.body ?? ''}${line}\n`;
-  const start = Math.max(0, full.length - maxLen);
-  e.body = full.slice(start);
-  e.bodyTruncated = e.bodyTruncated || start > 0;
+  const truncated = full.length > maxLen;
+  e.body = truncated ? cutTail(full, maxLen) : full;
+  e.bodyTruncated = e.bodyTruncated || truncated;
   return Math.max(0, prevTotal - prev + bodyBytesOf(e.body));
 }
 
@@ -69,6 +73,21 @@ export function appendBodyLine(
  * 淘汰场景双向漂移，且陈旧字节没有条目可扣 → 永久虚高 → 累计越过预算后该 tab
  * 所有后续正文都被误判超预算丢掉。把判断做成参数，调用方就没有"忘记检查"的机会。
  */
+/** 先脱敏后截断：避免超长载荷截断闭合引号导致掩码正则被绕过（B2）。 */
+export function redactAndCapText(text: string, maxLen: number): { text: string; truncated: boolean } {
+  const masked = maskSensitiveInlineText(redactTextUrls(text, 'full'));
+  const truncated = masked.length > maxLen || text.length > maxLen;
+  return {
+    text: masked.length > maxLen ? cutText(masked, maxLen) : masked,
+    truncated,
+  };
+}
+
+export function redactAndCapPostData(postData: string | undefined): string | undefined {
+  if (typeof postData !== 'string') return undefined;
+  return redactAndCapText(postData, POST_DATA_MAX).text;
+}
+
 export function applyResponseBody(
   e: NetBudgetEntry,
   text: string,
@@ -78,8 +97,9 @@ export function applyResponseBody(
 ): number {
   if (!stillBuffered) return prevTotal;
   const prev = bodyBytesOf(e.body);
-  e.body = text.slice(0, maxLen);
-  e.bodyTruncated = text.length > maxLen;
+  const capped = redactAndCapText(text, maxLen);
+  e.body = capped.text;
+  e.bodyTruncated = capped.truncated;
   return Math.max(0, prevTotal - prev + bodyBytesOf(e.body));
 }
 
@@ -110,7 +130,7 @@ export function applyPostData(
   stillBuffered: boolean,
 ): boolean {
   if (!stillBuffered || typeof postData !== 'string') return false;
-  e.postData = postData.slice(0, POST_DATA_MAX);
+  e.postData = redactAndCapPostData(postData);
   return true;
 }
 

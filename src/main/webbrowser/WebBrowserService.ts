@@ -63,7 +63,7 @@ import {
 } from './webContextMenu';
 import { CAPTURE_WARMUP_MAX_MS, DEBUGGER_BOUND, OFF, POPUP_CHROME_TOTAL_H, type WebGroup, type WebTab } from './webBrowserTypes';
 import { WebDownloadHost } from './webDownloadHost';
-import { WebAgentBridgeHost } from './webAgentBridgeHost';
+import { WebAgentBridgeHost, type AgentCaptureOptions, type AgentViewportOptions } from './webAgentBridgeHost';
 import { WebAnnotationRecorder } from './webAnnotationRecorder';
 import {
   applyLocalFileScrollbar, clearAllPartitionsData, clearPartitionData, confirmFallbackPermission,
@@ -412,7 +412,7 @@ export class WebBrowserService {
   private buildView(g: WebGroup, tab: WebTab, initDebugger = true): WebContentsView {
     const view = new WebContentsView({
       webPreferences: {
-        session: this.sessionFor(g.partition),
+        session: this.sessionFor(tab.partitionOverride ?? g.partition),
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -596,7 +596,7 @@ export class WebBrowserService {
       recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0, recordSignals: [],
       recordCropDirs: new Set(),
       agentInputUntil: 0,
-      consoleErrors: [], netErrors: [],
+      consoleErrors: [], consoleErrorEntries: [], netErrors: [], netErrorEntries: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(), netExtra: new Map(), netSessions: new Map(), netDisabledSessions: new Set(), netFinished: new Set(), netHop: new Map(), netBodyBytes: 0, netNavPending: false, blankNavIndexes: [],
       debugWatch: false, debugPreserve: false,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
@@ -691,6 +691,13 @@ export class WebBrowserService {
     this.sweepRecordCrops(tab);
     this.destroyView(g, tab);
     g.tabs = g.tabs.filter((t) => t.id !== tabId);
+    if (
+      tab.ephemeralPartition &&
+      tab.partitionOverride &&
+      !g.tabs.some((t) => t.partitionOverride === tab.partitionOverride)
+    ) {
+      void clearPartitionData(this.sessionFor(tab.partitionOverride), false).catch(() => undefined);
+    }
     this.pushState(g);
     log.info('web.tab', 'tab closed', { sessionId, tabId });
   }
@@ -878,13 +885,17 @@ export class WebBrowserService {
       if (tab.status === 'loading') tab.status = 'ready';
       syncNav();
       if (tab.id === g.activeTabId) this.applyViewport(g);
+      this.bridge.reapplyTabAgentViewport(g, tab);
       if (tab.annotating) void this.annotator.rearmAnnotation(g, tab);
       if (tab.recording && tab.id === g.activeTabId) void this.annotator.applyRecordState(g, tab, {});
     });
     wc.on('did-start-navigation', (_e, _url, _isInPlace, isMainFrame) => {
       handleDidStartNavigation(id, tab, isMainFrame, (ch, payload) => this.send(ch, payload));
     });
-    wc.on('did-navigate', syncNav);
+    wc.on('did-navigate', () => {
+      syncNav();
+      this.bridge.reapplyTabAgentViewport(g, tab);
+    });
     wc.on('did-navigate-in-page', syncNav);
     wc.on('page-title-updated', (_e, title) => {
       tab.title = title;
@@ -1102,8 +1113,17 @@ export class WebBrowserService {
     // window.open 客窗随组销毁（outlivesOpener 解了 opener 连坐，此处统一兜底防孤儿）
     for (const p of g.popupGuests) { try { if (!p.isDestroyed()) p.destroy(); } catch { /* noop */ } }
     g.popupGuests.clear();
-    for (const tab of g.tabs) this.destroyView(g, tab);
+    const isoPartitions = new Set<string>();
+    for (const tab of g.tabs) {
+      if (tab.partitionOverride && !tab.partitionOverride.startsWith('persist:')) {
+        isoPartitions.add(tab.partitionOverride);
+      }
+      this.destroyView(g, tab);
+    }
     g.tabs = [];
+    for (const part of isoPartitions) {
+      void clearPartitionData(this.sessionFor(part), false).catch(() => undefined);
+    }
     this.bridge.clearViewReadySubs(g.sessionId);
     this.downloadHost.clearCountsCache(g.sessionId);
     this.groups.delete(g.sessionId);
@@ -1177,6 +1197,7 @@ export class WebBrowserService {
       tab.view?.setBounds(OFF);
       if (g.visible) log.debug('web.bounds', 'view hidden', { sessionId });
       g.visible = false;
+      this.bridge.reapplyTabAgentViewport(g, tab);
       return;
     }
     // 渲染层给的是 CSS px（getBoundingClientRect），setBounds 要 DIP：在此单点换算
@@ -1476,11 +1497,16 @@ export class WebBrowserService {
   }
 
   private applyViewport(g: WebGroup): void {
-    const view = this.activeTab(g)?.view;
+    const tab = this.activeTab(g);
+    const view = tab?.view;
     if (!view) return;
     // 原生崩溃红线（P13 实证，Electron 33 / Windows）：页面从未提交过文档时
     // enable/disableDeviceEmulation 直接崩主进程。首载前跳过，did-stop-loading 补应用。
     if (!view.webContents.getURL()) return;
+    if (this.bridge.hasPinnedViewport(tab)) {
+      this.bridge.reapplyTabAgentViewport(g, tab);
+      return;
+    }
     const spec = WEB_VIEWPORT_PRESETS.find((p) => p.id === g.viewportPreset);
     if (!spec) { view.webContents.disableDeviceEmulation(); return; }
     const b = view.getBounds();
@@ -1827,15 +1853,36 @@ export class WebBrowserService {
   agentEnsureActiveTab(sessionId: string, root: string): ReturnType<WebAgentBridgeHost['agentEnsureActiveTab']> { return this.bridge.agentEnsureActiveTab(sessionId, root); }
   agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> { return this.bridge.agentCdpSend(webContentsId, method, params); }
   agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void { return this.bridge.agentCdpOn(webContentsId, cb); }
-  agentCaptureJpeg(webContentsId: number, quality: number): Promise<string> { return this.bridge.agentCaptureJpeg(webContentsId, quality); }
-  agentNewTab(sessionId: string, root: string): ReturnType<WebAgentBridgeHost['agentNewTab']> { return this.bridge.agentNewTab(sessionId, root); }
+  agentCaptureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> { return this.bridge.agentCaptureJpeg(webContentsId, qualityOrOpts); }
+  agentNewTab(
+    sessionId: string,
+    root: string,
+    opts?: { isolatedContext?: boolean | string },
+  ): ReturnType<WebAgentBridgeHost['agentNewTab']> {
+    return opts?.isolatedContext !== undefined
+      ? this.bridge.agentNewTab(sessionId, root, opts)
+      : this.bridge.agentNewTab(sessionId, root);
+  }
   agentCloseTab(sessionId: string, tabId: string): Promise<boolean> { return this.bridge.agentCloseTab(sessionId, tabId); }
   closeAgentTabs(sessionId: string): void { this.bridge.closeAgentTabs(sessionId); }
   agentMountZeroBounds(sessionId: string, tabId: string): void { this.bridge.agentMountZeroBounds(sessionId, tabId); }
-  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void { this.bridge.agentSetBackgroundViewport(sessionId, tabId, width, height); }
+  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number, opts?: AgentViewportOptions): void { this.bridge.agentSetBackgroundViewport(sessionId, tabId, width, height, opts); }
+  agentActivateTab(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentActivateTab']> { return this.bridge.agentActivateTab(sessionId, tabId); }
+  agentClearDebug(sessionId: string, tabId: string, target?: 'console' | 'network' | 'all', upToTs?: number): boolean { return this.bridge.agentClearDebug(sessionId, tabId, target, upToTs); }
   agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }
   agentNetworkBodies(sessionId: string, tabId: string, ids: string[], opts?: NetBodyFetchOptions): ReturnType<WebAgentBridgeHost['agentNetworkBodies']> { return this.bridge.agentNetworkBodies(sessionId, tabId, ids, opts); }
-  agentStorageSnapshot(sessionId: string, tabId: string, values: boolean, keys?: string[]): ReturnType<WebAgentBridgeHost['agentStorageSnapshot']> { return this.bridge.agentStorageSnapshot(sessionId, tabId, values, keys); }
+  agentStorageSnapshot(
+    sessionId: string,
+    tabId: string,
+    values: boolean,
+    keys?: string[],
+    prefix?: string,
+    storageType?: 'local' | 'session' | 'cookies',
+  ): ReturnType<WebAgentBridgeHost['agentStorageSnapshot']> {
+    return storageType && storageType !== 'local'
+      ? this.bridge.agentStorageSnapshot(sessionId, tabId, values, keys, prefix, storageType)
+      : this.bridge.agentStorageSnapshot(sessionId, tabId, values, keys, prefix);
+  }
   ownsWebContents(webContentsId: number): boolean { return this.bridge.ownsWebContents(webContentsId); }
   debugClear(sessionId: string): void { this.bridge.debugClear(sessionId); }
   debugDrawerToggle(sessionId: string): void { this.bridge.debugDrawerToggle(sessionId); }

@@ -33,9 +33,15 @@ import {
   validateArgs,
   type BrowserToolDef,
 } from "./policy";
-import { SensitiveWriteApprovalRequired } from "./probePage";
+import {
+  SensitiveWriteApprovalRequired,
+  type InspectContextSnapshot,
+} from "./probePage";
+import { originKeyOfUrl } from "./snapshotWire";
 import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { textResult, type PageToolResult } from "./toolResult";
+import { inferRecordingFormat } from "./screencastTool";
+import { admitSavePath, saveDeniedText } from "./screenshotTool";
 import { admitUploadPath, uploadDeniedText } from "./uploadPath";
 
 export type SessionInfoResolver = (
@@ -64,11 +70,17 @@ export interface BrowserExecuteHost {
   getSessionInfo: (sessionId: string) => ReturnType<SessionInfoResolver>;
   setFocusSessionId: (sessionId: string) => void;
   uploadRoots: (sessionId: string) => string[];
+  payloadDir: (sessionId: string) => string;
   onChromeGone: () => void;
   ensure: () => Promise<BrowserPanelState>;
   beginActing: (sessionId: string) => number;
   endActing: (sessionId: string, generation: number) => void;
   inspectContextHost: (sessionId: string) => Promise<string>;
+  inspectContextSnapshot?: (
+    sessionId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<InspectContextSnapshot>;
   probeActionSensitive: (
     sessionId: string,
     def: BrowserToolDef,
@@ -103,6 +115,14 @@ export interface BrowserExecuteHost {
     expectedPage?: Page,
   ) => Promise<PageToolResult>;
 }
+
+const SAVE_PATH_TOOLS: ReadonlySet<string> = new Set([
+  "take_screenshot",
+  "screencast_start",
+  "screencast_stop",
+  "performance_stop_trace",
+  "memory_snapshot",
+]);
 
 /** browser use 统一执行入口（校验 → 上传准入 → 审批 → 串行锁执行 → 失败收口审计）。 */
 export async function executeBrowserToolImpl(
@@ -139,6 +159,28 @@ export async function executeBrowserToolImpl(
     }
     uploadRealPath = verdict.realPath;
   }
+  if (SAVE_PATH_TOOLS.has(def.name) && typeof args.filePath === "string") {
+    const isFramesDir =
+      (def.name === "screencast_start" || def.name === "screencast_stop") &&
+      inferRecordingFormat(args.filePath, args.format) === "frames";
+    const verdict = admitSavePath(args.filePath, {
+      roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+      guardRules: h.settings.get().fsGuard,
+      allowDirectory: isFramesDir,
+      requireDirectory: isFramesDir,
+    });
+    if (!verdict.ok) {
+      log.warn("browser", "save path denied", {
+        tool: def.name,
+        sessionId,
+        reason: verdict.reason,
+        pathChars: args.filePath.length,
+      });
+      h.recordAction(def, `保存文件被拒绝（${verdict.reason}）`, 0, false, undefined, sessionId);
+      return textResult(saveDeniedText(verdict.reason), true);
+    }
+    uploadRealPath = verdict.realPath;
+  }
 
   const startedAt = Date.now();
   const summary = summarizeArgs(name, args);
@@ -149,7 +191,9 @@ export async function executeBrowserToolImpl(
     sessionId,
     def.tier === "write" ||
       def.tier === "navigate" ||
-      def.name === "select_page",
+      def.name === "select_page" ||
+      def.name === "show_page" ||
+      (def.name === "code_coverage" && args.reload === true),
   );
   let ok = false;
   let error: string | undefined;
@@ -181,7 +225,10 @@ export async function executeBrowserToolImpl(
 
     const sessInfo = h.getSessionInfo(sessionId);
     const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
+    const isYoloMode = sessInfo?.permissionMode === "yolo" && !sessInfo?.planMode;
     let retryTarget: { page: Page; url: string } | undefined;
+    let inspectSnap: InspectContextSnapshot | undefined;
+    let usedDevtoolsBypass = false;
     const gate = decideGate(
       def,
       args,
@@ -190,8 +237,13 @@ export async function executeBrowserToolImpl(
       sessInfo?.planMode,
     );
     if (gate.decision === "approve") {
-      const contextHost =
-        def.tier === "inspect" ? await h.inspectContextHost(sessionId) : undefined;
+      if (def.tier === "inspect") {
+        inspectSnap = h.inspectContextSnapshot
+          ? await h.inspectContextSnapshot(sessionId, def.name, args)
+          : { host: await h.inspectContextHost(sessionId), origin: "", hadPage: false };
+        if (inspectSnap.hadPage) execution.expectedInspectOrigin = inspectSnap.origin;
+      }
+      const contextHost = inspectSnap?.host;
       const devtoolsBypass = isDevtoolsWhitelisted(
         def,
         contextHost ?? "",
@@ -212,6 +264,15 @@ export async function executeBrowserToolImpl(
           (!forcedApproval && ((autoMode && !networkBody) || remembered))) &&
         !sensitive
       ) {
+        usedDevtoolsBypass = devtoolsBypass;
+        const usedHostScopedBypass =
+          devtoolsBypass || ((!autoMode || networkBody) && remembered);
+        if (def.name === "get_network" && usedHostScopedBypass && !isYoloMode) {
+          execution.networkOriginFilter = {
+            expectedOrigin: inspectSnap?.origin ?? "",
+            ...(devtoolsBypass ? { whitelist: browserUse.devtoolsWhitelist ?? [] } : {}),
+          };
+        }
         if (autoMode || devtoolsBypass) {
           log.info("browser", "免审批直通：跳过审批直接执行", {
             tool: def.name,
@@ -295,6 +356,65 @@ export async function executeBrowserToolImpl(
               return textResult("会话已回收或回合已结束，动作未执行", true);
             if (retryTarget && !retryPageCurrent(retryTarget.page))
               return textResult(approvalPageChangedText(def.name), true);
+            if (def.tier === "inspect" && inspectSnap) {
+              const liveSnap = h.inspectContextSnapshot
+                ? await h.inspectContextSnapshot(sessionId, def.name, args)
+                : undefined;
+              if (inspectSnap.page) {
+                const bound =
+                  def.name === "code_coverage" && args.action === "stop"
+                    ? (h.pages.get(sessionId)?.coverage?.page ?? h.pages.get(sessionId)?.page)
+                    : h.pages.get(sessionId)?.page;
+                if (
+                  inspectSnap.page.isClosed() ||
+                  (bound !== undefined && bound !== inspectSnap.page) ||
+                  originKeyOfUrl(inspectSnap.page.url()) !== inspectSnap.origin
+                ) {
+                  return textResult(approvalPageChangedText(def.name), true);
+                }
+              } else if (inspectSnap.hadPage && liveSnap) {
+                if (
+                  !liveSnap.hadPage ||
+                  liveSnap.origin !== inspectSnap.origin ||
+                  (inspectSnap.builtinTargetId &&
+                    liveSnap.builtinTargetId &&
+                    liveSnap.builtinTargetId !== inspectSnap.builtinTargetId)
+                ) {
+                  return textResult(approvalPageChangedText(def.name), true);
+                }
+              } else if (!inspectSnap.hadPage && liveSnap?.hadPage) {
+                if (/^https?:/.test(liveSnap.origin)) {
+                  return textResult(approvalPageChangedText(def.name), true);
+                }
+                execution.expectedInspectOrigin = liveSnap.origin;
+              }
+              if (usedDevtoolsBypass) {
+                let currentHost = liveSnap?.host ?? "";
+                if (!currentHost && inspectSnap.page) {
+                  try {
+                    currentHost = new URL(inspectSnap.page.url()).hostname.toLowerCase();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+                const currentWhitelist = h.settings.get().browserUse.devtoolsWhitelist ?? [];
+                if (
+                  !isDevtoolsWhitelisted(
+                    def,
+                    currentHost,
+                    currentWhitelist,
+                  )
+                ) {
+                  return textResult(approvalPageChangedText(def.name), true);
+                }
+                if (execution.networkOriginFilter) {
+                  execution.networkOriginFilter = {
+                    ...execution.networkOriginFilter,
+                    whitelist: currentWhitelist,
+                  };
+                }
+              }
+            }
             h.sessionGate.assertWriteAllowed(sessionId);
             if (sessionId) h.setFocusSessionId(sessionId);
             return h.run(
@@ -306,7 +426,7 @@ export async function executeBrowserToolImpl(
               sessionEpoch,
               abortCtl.signal,
               execution,
-              retryTarget?.page,
+              retryTarget?.page ?? inspectSnap?.page,
             );
           },
           abortCtl.signal,

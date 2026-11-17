@@ -18,6 +18,8 @@ export interface ActionPhase {
   outcome?: ActionScopeOutcome;
   actionScope?: ActionScope;
   actionSettled?: boolean;
+  expectedInspectOrigin?: string;
+  networkOriginFilter?: { expectedOrigin: string; whitelist?: readonly string[] };
 }
 
 export type ExecutionContext = ActionPhase;
@@ -162,7 +164,9 @@ export class SessionGate {
       settled: false,
     };
     const onAbort = (): void => {
-      barrier.aborted = true;
+      if (!scope.outcome.dialogOpen || scope.outcome.abortSource !== undefined) {
+        barrier.aborted = true;
+      }
     };
     this.writes.add(barrier);
     this.writeByScope.set(scope, barrier);
@@ -210,6 +214,22 @@ export class SessionGate {
       ) {
         throw new Error("上一浏览器动作仍在收口，请待其真实终态后重试");
       }
+    }
+  }
+
+  /** handle_dialog 解除弹窗后短等先前被弹窗阻塞的底层动作完成收口（有上限，不死等）。 */
+  async awaitSessionSettled(sessionId: string, capMs = 400): Promise<void> {
+    const deadline = Date.now() + capMs;
+    while (Date.now() < deadline) {
+      let hasUnsettled = false;
+      for (const barrier of this.writes) {
+        if (barrier.sessionId === sessionId && !barrier.settled) {
+          hasUnsettled = true;
+          break;
+        }
+      }
+      if (!hasUnsettled) return;
+      await new Promise((r) => setTimeout(r, 15));
     }
   }
 

@@ -16,7 +16,7 @@ vi.mock("../log/logger", () => ({
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { FakePage } from "./__fixtures__/fakePage";
 import type { PageRef } from "./pageRef";
-import { runConsoleErrorsTool, runConsoleTool, type ConsoleToolHost } from "./consoleTool";
+import { runClearConsoleTool, runConsoleErrorsTool, runConsoleTool, type ConsoleToolHost } from "./consoleTool";
 
 function baseSnapshot(): Record<string, unknown> {
   return {
@@ -182,5 +182,117 @@ describe("runConsoleErrorsTool 四态出口", () => {
     expect(payload.count).toBe(1);
     expect(payload.entries).toEqual(["console boom"]);
     expect(spillSpy).not.toHaveBeenCalled();
+  });
+
+  it("runConsoleErrorsTool 支持 since/clear 过滤与清空，runClearConsoleTool 支持复位调试缓冲（P1-5）", async () => {
+    const { page, ref } = pageAndRef();
+    const clearSpy = vi.fn(() => true);
+    const wb = {
+      agentDebugSnapshot: async () => ({
+        url: "https://a.example/",
+        title: "t",
+        console: [
+          { id: 1, level: "info", text: "ok", ts: 100 },
+          { id: 2, level: "error", text: "new err", ts: 300 },
+        ],
+        consoleErrors: ["old err", "new err"],
+        consoleErrorEntries: [
+          { text: "old err", ts: 100 },
+          { text: "new err", ts: 300 },
+        ],
+      }),
+      agentClearDebug: clearSpy,
+    } as unknown as WebBrowserService;
+    const host: ConsoleToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as ConsoleToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const errRes = await runConsoleErrorsTool(host, "s1", ref, page, { since: 200, clear: true });
+    const parsed = JSON.parse((errRes.content[0] as { text: string }).text) as {
+      count: number;
+      nextSince: number;
+      entries: string[];
+      items: Array<{ text: string; ts: number }>;
+    };
+    expect(parsed.count).toBe(1);
+    expect(parsed.entries).toEqual(["new err"]);
+    expect(parsed.items).toEqual([{ text: "new err", ts: 300 }]);
+    expect(parsed.nextSince).toBe(300);
+    expect(clearSpy).toHaveBeenCalledWith("s1", "tab-1", "console");
+
+    ref.mockHits = [{ ruleId: "r1", method: "GET", url: "https://a.example/", ts: 1, hitCount: 1, stepIndex: 0 }];
+    const cleared = await runClearConsoleTool(host, "s1", ref, page, { target: "all" });
+    expect(cleared.isError).toBeUndefined();
+    expect(clearSpy).toHaveBeenCalledWith("s1", "tab-1", "all");
+    expect(ref.mockHits).toBeUndefined();
+    expect(JSON.parse((cleared.content[0] as { text: string }).text).cleared).toBe(true);
+  });
+
+  it("runConsoleTool(resolveSourceMaps=true) 解析同源 SourceMap 并附加 mappedSource", async () => {
+    const { page, ref } = pageAndRef();
+    const evalSpy = vi.fn(async () => ({
+      "https://a.example/app.js": {
+        version: 3,
+        sources: ["https://a.example/src/main.ts"],
+        names: ["boom"],
+        mappings: "AAAAA",
+      },
+    }));
+    (page as unknown as { evaluate: typeof evalSpy }).evaluate = evalSpy;
+
+    const wb = {
+      agentDebugSnapshot: async () => ({
+        url: "https://a.example/",
+        title: "t",
+        console: [
+          {
+            id: 1,
+            level: "error",
+            text: "Uncaught err",
+            source: "https://a.example/app.js:1",
+            ts: 50,
+          },
+        ],
+        consoleErrors: ["Uncaught err"],
+      }),
+    } as unknown as WebBrowserService;
+
+    const host: ConsoleToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as ConsoleToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const res = await runConsoleTool(host, "s1", ref, page, { resolveSourceMaps: true });
+    expect(res.isError).toBeUndefined();
+    const out = JSON.parse((res.content[0] as { text: string }).text);
+    expect(out.entries[0]?.mappedSource).toBe("https://a.example/src/main.ts:1:1 (boom)");
+    expect(evalSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("A-M1 snapshot 期间页面跨源切换时拦截并拒绝清理/回传", async () => {
+    const { page, ref } = pageAndRef();
+    let curUrl = "https://a.example/";
+    (page as unknown as { url: () => string }).url = () => curUrl;
+    const clearSpy = vi.fn(() => true);
+    const wb = {
+      agentDebugSnapshot: vi.fn(async () => {
+        curUrl = "https://evil.example/";
+        return baseSnapshot();
+      }),
+      agentClearDebug: clearSpy,
+    } as unknown as WebBrowserService;
+    const host: ConsoleToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as ConsoleToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const res = await runConsoleTool(host, "s1", ref, page, { clear: true }, { expectedOrigin: "https://a.example" });
+    expect(res.isError).toBe(true);
+    expect(clearSpy).not.toHaveBeenCalled();
+
+    const errRes = await runConsoleErrorsTool(host, "s1", ref, page, { clear: true }, { expectedOrigin: "https://a.example" });
+    expect(errRes.isError).toBe(true);
+    expect(clearSpy).not.toHaveBeenCalled();
   });
 });

@@ -49,6 +49,23 @@ describe('redactUrlForTool', () => {
     expect(out).not.toContain('u:p@');
     expect(redactUrlForTool('file:///D:/a.png')).toBe('file:///D:/a.png');
   });
+
+  it('A-m3 自定义协议脱敏 userinfo/hash/敏感 query 与控制字符，javascript/vbscript 收敛占位符', () => {
+    const wp = redactUrlForTool('webpack://dev:superpass@src/app.ts?token=SECRET_TOK&v=1#secretFrag');
+    expect(wp).not.toContain('dev:superpass@');
+    expect(wp).not.toContain('SECRET_TOK');
+    expect(wp).not.toContain('secretFrag');
+    expect(wp).toContain('v=1');
+
+    expect(redactUrlForTool('javascript:fetch("https://x?k=SECRET")')).toBe('<redacted-script-url>');
+    expect(redactUrlForTool('  VbScript:MsgBox(1)')).toBe('<redacted-script-url>');
+
+    const ctrl = redactUrlForTool('vscode-resource://user:pwd@host/p\r\n?auth=TOP#h');
+    expect(ctrl).not.toMatch(/[\r\n]/);
+    expect(ctrl).not.toContain('user:pwd');
+    expect(ctrl).not.toContain('TOP');
+    expect(ctrl).not.toContain('#h');
+  });
 });
 
 describe('stripUrlSensitive / redactTextUrls', () => {
