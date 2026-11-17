@@ -19,9 +19,10 @@ import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type Public
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
-import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines, loadEngineConfigsSnap, settleSegment } from '../engine/engineCatalogFacade';
+import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines, loadEngineConfigsSnap, settleSegment } from '../engine/engineCatalogFacade';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
+import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../engine/pi/piCatalogProbe';
 import { WorktreeError } from '../worktree/WorktreeService';
 import { handleSessionMarkRead, handleSessionResumeInterrupted } from './rpcSessionInterrupted';
 import { isRaceActive } from '@shared/race';
@@ -68,7 +69,7 @@ export {
   type RpcDeps,
 } from './rpcShared';
 export { sanitizeRemotePublicPatch } from './rpcSettingsPatch';
-export { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, invalidateEngineSettingsCatalog };
+export { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, invalidateEngineSettingsCatalog };
 
 interface SendInFlightEntry {
   promise: Promise<{ accepted: true; messageId: string }>;
@@ -767,8 +768,20 @@ export class RpcHandler {
         'claude-aliases': async () => ({ efforts: CLAUDE_EFFORTS, defaultEffort: 'max' }),
         'omp-catalog': async () => hydrateFromRuntimeCatalog(() => fetchOmpCatalogCached()),
         'pi-probe': async () => {
+          const settled = snap.pi?.installed
+            ? await settleSegment(
+                warmPiCatalog({ explicitPath: this.deps.settings.get().piCliPath, force: false }).then(piCatalogSnapshotFromProbe),
+                PI_CATALOG_BUDGET_MS,
+                'pi',
+              )
+            : null;
+          if (settled?.error && settled.models.length === 0) {
+            const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
+            return { efforts: info?.efforts, defaultEffort: info?.defaultEffort };
+          }
+          const identity = settled?.cliIdentity || undefined;
           const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
-          const piCatalog = getPiCatalog();
+          const piCatalog = getPiCatalog(identity);
           return {
             efforts: info?.efforts,
             defaultEffort: info?.defaultEffort,

@@ -27,6 +27,22 @@ vi.mock('electron', () => ({
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+let piInstalled = false;
+let warmPiImpl: (opts?: { explicitPath?: string; force?: boolean }) => Promise<{
+  ok: boolean;
+  models: number;
+  cliIdentity?: string;
+  error?: string;
+}> = async () => ({ ok: false, models: 0, error: 'not probed' });
+let piSnapshotModels: Array<{
+  slug: string;
+  provider: string;
+  modelID: string;
+  displayName?: string;
+  efforts: string[];
+  defaultEffort?: string;
+}> = [];
+
 vi.mock('../config/engineConfigs', () => ({
   readEngineConfigs: async () => ({
     kimi: { providers: [{ models: [{ alias: 'kimi-alias' }] }] },
@@ -36,6 +52,7 @@ vi.mock('../config/engineConfigs', () => ({
     'omp': {},
     claude: { installed: true, modelLabels: { opus: 'k3-256k' } },
     dsh: {},
+    pi: { installed: piInstalled },
   }),
 }));
 // omp 段：内部已有 15s 硬超时，方案刻意不再包一层预算；这里桩成「秒回目录」。
@@ -43,13 +60,20 @@ vi.mock('../config/engineConfigs', () => ({
 // 工厂只捕获绑定、读发生在 async 调用时，故模块级 `let` 声明在其后也安全。
 let ompModels: Array<{ slug: string; provider: string; providerName?: string; modelID: string; displayName?: string }> = [];
 vi.mock('../engine/ompShared/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
+vi.mock('../engine/pi/piCatalogProbe', () => ({
+  warmPiCatalog: (opts?: { explicitPath?: string; force?: boolean }) => warmPiImpl(opts),
+  piCatalogSnapshotFromProbe: (res: { ok?: boolean; cliIdentity?: string; error?: string }) =>
+    res.ok
+      ? { models: piSnapshotModels, cliIdentity: res.cliIdentity ?? '/opt/pi', revision: 1 }
+      : { models: [], ...(res.error ? { error: res.error } : {}) },
+}));
 vi.mock('./antigravityAccounts', async (importOriginal) => ({
   ...await importOriginal<typeof import('./antigravityAccounts')>(),
   warmAntigravityAccountCatalog: () => ({ raw: Promise.resolve({ models: [] }), settled: Promise.resolve({ models: [] }) }),
 }));
 
 import type { AppSettings } from '@shared/types';
-import { DSH_CATALOG_BUDGET_MS } from './rpcHandler';
+import { DSH_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS } from './rpcHandler';
 
 type Ctx = { connId: string; deviceId: string; diag?: Record<string, unknown> };
 
@@ -467,5 +491,84 @@ describe('engine.settingsCatalog — omp 黑名单变更的缓存作废（端到
     const after = (await rpc.handle('engine.settingsCatalog', {}, afterCtx)) as typeof warm;
     expect(afterCtx.diag?.cache, '写第三栏黑名单后必须作废缓存（否则 60s 内一直看到旧目录）').toBe('miss');
     expect(after['omp']?.models.map((m) => m.value)).toEqual(['p/b']);
+  });
+});
+
+/**
+ * Pi 目录探针（无活会话时手机端自动任务 / 赛马首次拉取）：
+ * 此前 engineCatalogFacade 只被动读 getPiCatalog()，冷启动无活会话必缺 pi 段。
+ */
+describe('engine.settingsCatalog — pi 冷启动探针 / 预算 / 重试与自愈', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    piInstalled = true;
+    piSnapshotModels = [
+      {
+        slug: 'anthropic/claude-sonnet-4',
+        provider: 'anthropic',
+        modelID: 'claude-sonnet-4',
+        displayName: 'Claude Sonnet 4',
+        efforts: ['off', 'low', 'high', 'max'],
+        defaultEffort: 'max',
+      },
+    ];
+    warmPiImpl = async () => ({ ok: true, models: 1, cliIdentity: '/opt/pi' });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    piInstalled = false;
+    piSnapshotModels = [];
+  });
+
+  it('★ 冷启动已装 Pi → 主动走探针并返回 pi 模型与思考档列表', async () => {
+    const rpc = await makeRpc();
+    const catalog = (await rpc.handle('engine.settingsCatalog', {}, ctx)) as Record<
+      string,
+      { models: Array<{ value: string; label: string; efforts: string[]; provider?: string }> }
+    >;
+
+    expect(catalog.pi?.models).toEqual([
+      {
+        value: 'anthropic/claude-sonnet-4',
+        label: 'anthropic / Claude Sonnet 4',
+        efforts: ['off', 'low', 'high', 'max'],
+        provider: 'anthropic',
+      },
+    ]);
+  });
+
+  it('pi 探针超预算 → 整包准时返回且缺 pi；后台落地可用后自愈；refresh=true 绕过冷却重试', async () => {
+    let resolvePi!: (v: { ok: boolean; models: number; cliIdentity?: string }) => void;
+    const seenForce: boolean[] = [];
+    warmPiImpl = (opts) => {
+      seenForce.push(!!opts?.force);
+      return new Promise((resolve) => {
+        resolvePi = resolve;
+      });
+    };
+    const rpc = await makeRpc();
+
+    // 1) 超预算：不拖死整包，pi 段先缺席。
+    const first = rpc.handle('engine.settingsCatalog', {}, ctx);
+    await vi.advanceTimersByTimeAsync(PI_CATALOG_BUDGET_MS);
+    const c1 = (await first) as Record<string, unknown>;
+    expect('pi' in c1).toBe(false);
+    expect(seenForce).toEqual([false]);
+
+    // 2) 后台落地可用目录 → 自愈作废缓存，下次调用补出 pi 段。
+    resolvePi({ ok: true, models: 1, cliIdentity: '/opt/pi' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    warmPiImpl = async (opts) => {
+      seenForce.push(!!opts?.force);
+      return { ok: true, models: 1, cliIdentity: '/opt/pi' };
+    };
+    const c2 = (await rpc.handle('engine.settingsCatalog', {}, ctx)) as Record<string, { models: unknown[] }>;
+    expect(c2.pi?.models).toHaveLength(1);
+
+    // 3) refresh=true → 必须向 Pi 探针透传 force=true（绕过失败冷却）。
+    await rpc.handle('engine.settingsCatalog', { refresh: true }, ctx);
+    expect(seenForce[seenForce.length - 1]).toBe(true);
   });
 });

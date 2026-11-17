@@ -60,6 +60,27 @@ omp / dsh 两段都写了 `.catch(() => null)`，**唯独 opencode 段没有**�
 
 ---
 
+## 2026-11-17 补齐：Pi 段冷启动主动预热（功能设计遗漏）
+
+### 症状与根因
+
+用户附手机截图报「自动任务和赛马里，pi 为何加载不到模型列表」：`CronSheet` 的模型下拉只剩「跟随默认」、赛马角色面（`RaceFireSheet` / `RaceTuneSheet`）显示「暂无可选模型」、思考深度停在「加载中…」或退化为「不支持」，而目录 RPC 返回后 `catalog.pi` 依旧缺失。
+
+聚合目录门面 `src/main/engine/engineCatalogFacade.ts` 的 `buildCatalog()` 为 opencode（`getCatalog`）、omp（`fetchOmpCatalogCached`）、dsh（`DshCatalogService.get`）、antigravity（注入的 `warmAntigravity`）四段都规划了**自源预热**，唯独 `pi` 段只在 `SEGMENT_BUILDERS` 里读一次进程内缓存 `getPiCatalog()`。而写入该缓存的只有两条路径：桌面开过 Pi 活会话（`PiAdapter.refreshModels` 里的 `rememberPiCatalog`）与桌面渲染层 IPC `pi:catalog-get`（`warmPiCatalog`）。手机端不持有本地目录、模型与档位全靠聚合 RPC，于是「宿主重启后没在桌面开过 Pi」= 手机端恒拿不到 `catalog.pi`。判据：**功能设计遗漏**（只按「缓存已有」规划 Pi 段，漏了「无活会话时主动探测」），非纯代码 bug。
+
+### 改法
+
+1. **门面主动预热（`src/main/engine/engineCatalogFacade.ts`）**：新增 `PI_CATALOG_BUDGET_MS = 15_000`；`buildCatalog()` 在 `snap.pi?.installed` 为真时并发 `warmPiCatalog({ explicitPath: settings.piCliPath, force: probeForce })`（`probeForce = force || refresh`，目录已缓存时探针零 spawn 直返），经 `piCatalogSnapshotFromProbe` 投影后与其它段共用 `settleSegment`：超预算先省略 `pi` 键；被放弃的原 promise 仍会落地缓存，`pending` 自愈链在落地值可用（非 error 且非空）时作废 60s 聚合缓存。`refresh=true` 透传 force 穿透失败冷却；未安装 Pi 不 spawn；探针失败（`{models: [], error}`）不下发该段。`BuildContext` 增 `piCatalog`，段构建器改按 `m.efforts` 取值。
+2. **会话冷启动水合（`src/main/remote/rpcHandler.ts`）**：`hydrateEngineCatalog` 的 `'pi-probe'` 分支在已安装时同样先 `warmPiCatalog(...).then(piCatalogSnapshotFromProbe)` 并经 `settleSegment(PI_CATALOG_BUDGET_MS)` 结算，再按解析出的 `cliIdentity` 读 `getPiCatalog(identity)`；探针失败且无目录时不回落旧 authority，只投引擎自身的 efforts 兜底。
+3. **桌面「设置 → 赛马」补齐懒加载（`src/renderer/src/components/SettingsRace.tsx`）**：任一角色（含 AI 初审 `preJudge`）引擎为 `pi` 且 store 无 `piModels` 时 `void loadPiCatalog()`（与 `RaceSetup` / `ScheduledView` / `RoleTuneDialog` 同构）。此前该入口只经 `useEngineCatalogs` 读聚合快照，从不触发 Pi 目录 IPC。
+
+### 验证
+
+- `src/main/engine/engineCatalogFacade.test.ts` 新增 1 例覆盖四态：已装 → 调 `warmPiCatalog({ explicitPath, force: false })` 并在超预算后省略 `pi` 段且其它段照常；迟到落地可用 → 自愈作废后下一次即带 Pi 模型与 `efforts`；失败（`error` + 空 models）→ 省略且 `refresh=true` 传 `force: true`；未安装 → 不调探针。
+- `src/main/remote/rpcHandler.engineCatalogBudget.test.ts` 补 `engine.settingsCatalog` 端到端 Pi 段用例；`src/main/remote/rpcHandler.modelLabels.test.ts` 补 `session.warmUp` 冷启动探针水合（展示名 + 模型兜底列表）。
+- `src/renderer/src/components/SettingsRace.piCatalog.test.tsx` 新增按需拉取用例（无 Pi 角色不拉取 / 有 Pi 角色且 store 为空时拉取）。
+- 定向 `npx vitest run` **13 文件 / 84 例全绿**；`npm run typecheck` 四段 + 全链静态门禁通过。按契约 417 **未跑全量**；真机 PWA + 真实 Pi CLI 冷启动联调**待用户实测**。
+
 ## 验证与测试
 
 - **新增主进程回归测试** `src/main/remote/rpcHandler.engineCatalogBudget.test.ts`（7 例）：预算内返回 + 载荷契约（断言 `'dsh' in catalog === false`）、预算边界（预算内落地保留 / 超预算落地缺席）、自愈作废、**错误值不作废**（反向钉死振荡回路）、dsh 带 error 但含 presets 仍下发、opencode 段 reject 不拖垮整包、`refresh` 语义且 **force 未被传播**。每用例 `vi.resetModules()` + 动态 import 规避模块级缓存共享导致的假绿。

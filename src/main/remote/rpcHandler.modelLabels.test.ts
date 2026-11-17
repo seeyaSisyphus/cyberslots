@@ -21,6 +21,11 @@ vi.mock('electron', () => ({
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+let piInstalled = false;
+const mockWarmPiCatalog = vi.fn<
+  (...args: unknown[]) => Promise<{ ok: boolean; models: number; cliIdentity?: string; error?: string }>
+>(async () => ({ ok: false, models: 0, error: 'not configured' }));
+
 vi.mock('../config/engineConfigs', () => ({
   readEngineConfigs: async () => ({
     kimi: { providers: [] },
@@ -30,6 +35,7 @@ vi.mock('../config/engineConfigs', () => ({
     'omp': {},
     claude: { installed: true },
     dsh: {},
+    pi: { installed: piInstalled },
   }),
 }));
 
@@ -49,6 +55,14 @@ vi.mock('../providers/antigravity/accountPool', () => ({
 vi.mock('../engine/antigravity/antigravityCatalogProbe', () => ({
   warmAntigravityCatalog: async () => ({ ok: true, models: 1 }),
   antigravityCatalogSnapshotFromProbe: () => ({ models: [{ slug: 'gemini-3.8-flash-low', displayName: 'Gemini 3.8 Flash', efforts: ['low', 'medium'], defaultEffort: 'low' }] }),
+}));
+vi.mock('../engine/pi/piCatalogProbe', () => ({
+  warmPiCatalog: (...args: unknown[]) => mockWarmPiCatalog(...args),
+  piCatalogSnapshotFromProbe: (res: { ok?: boolean; cliIdentity?: string; error?: string }) => ({
+    models: [],
+    ...(res.cliIdentity ? { cliIdentity: res.cliIdentity } : {}),
+    ...(res.ok ? {} : { error: res.error }),
+  }),
 }));
 vi.mock('./antigravityAccounts', async (importOriginal) => ({
   ...await importOriginal<typeof import('./antigravityAccounts')>(),
@@ -227,5 +241,72 @@ describe('session.warmUp — Antigravity 目录身份与档位水合', () => {
     expect(h.thinkingCalls).toEqual([['antigravity', meta.modelId, ['low', 'medium'], 'low']]);
     expect(h.labelCalls).toEqual([{ engine: 'antigravity', labels: { 'gemini-3.8-flash-low': 'Gemini 3.8 Flash' } }]);
     expect(h.fallbackCalls).toEqual([{ engine: 'antigravity', models: ['gemini-3.8-flash-low'] }]);
+  });
+});
+
+describe('session.warmUp — Pi 冷启动探针水合', () => {
+  it('已装 Pi 但尚无活会话目录时，warmUp 先跑探针再投展示名与模型兜底列表', async () => {
+    // enginesCache 是 engineCatalogFacade 模块级状态：重置模块避免沿用前序用例 piInstalled=false 的快照。
+    vi.resetModules();
+    const [{ RpcHandler: FreshRpcHandler }, piCatalogMod] = await Promise.all([
+      import('./rpcHandler'),
+      import('../engine/pi/piCatalog'),
+    ]);
+    piInstalled = true;
+    mockWarmPiCatalog.mockImplementationOnce(async () => {
+      piCatalogMod.rememberPiCatalog(
+        [{ id: 'claude-sonnet-4', name: 'Claude Sonnet 4', provider: 'anthropic', reasoning: true, thinkingLevelMap: { max: 'max' } }],
+        '/opt/pi',
+      );
+      return { ok: true, models: 1, cliIdentity: '/opt/pi' };
+    });
+    const meta = {
+      id: 'pi-warm-1',
+      engine: 'pi',
+      modelId: 'anthropic/claude-sonnet-4',
+      permissionMode: 'default',
+      planMode: false,
+      archived: false,
+      sidechat: false,
+    } as unknown as SessionMeta;
+    const labelCalls: Array<{ engine: string; labels: Record<string, string> }> = [];
+    const fallbackCalls: Array<{ engine: string; models: string[] }> = [];
+    const rpc = new FreshRpcHandler({
+      settings: {
+        get: () => ({ language: 'zh', remote: { enabled: false } }) as unknown as AppSettings,
+        set: (p: Partial<AppSettings>) => p as AppSettings,
+      } as never,
+      sessions: {
+        list: () => [meta],
+        warmUp: async () => undefined,
+        engineEffortsFor: async () => ({ efforts: ['max'], defaultEffort: 'max' }),
+        kimiCatalog: async () => [],
+        isUndoing: () => false,
+      } as never,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: {
+        push: vi.fn(),
+        buildRuntimeView: () => ({ models: { current: meta.modelId, available: [meta.modelId] }, modes: { current: 'default', available: ['default'], planMode: false } }),
+        pushRuntimeFor: vi.fn(),
+        setThinkingFallback: vi.fn(),
+        setModelLabels: (engine: string, labels: Record<string, string>) => { labelCalls.push({ engine, labels }); },
+        setModelFallback: (engine: string, models: string[]) => { fallbackCalls.push({ engine, models }); },
+        setModelProviders: vi.fn(),
+      } as never,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    } as never);
+    try {
+      await rpc.handle('session.warmUp', { sessionId: meta.id }, ctx);
+      expect(mockWarmPiCatalog).toHaveBeenCalledTimes(1);
+      expect(labelCalls).toEqual([{ engine: 'pi', labels: { 'anthropic/claude-sonnet-4': 'Claude Sonnet 4' } }]);
+      expect(fallbackCalls).toEqual([{ engine: 'pi', models: ['anthropic/claude-sonnet-4'] }]);
+    } finally {
+      piInstalled = false;
+      piCatalogMod.clearPiCatalog();
+    }
   });
 });

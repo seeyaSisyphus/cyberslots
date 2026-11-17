@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（Pi 冷启动目录主动预热 —— 聚合目录补 Pi 探针段 · 手机端自动任务 / 赛马 / 双端设置赛马不再「暂无可选模型」，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-315-aggregate-catalog-per-segment-degradation-and-mobile-catalog-states.md](04-features/04-315-aggregate-catalog-per-segment-degradation-and-mobile-catalog-states.md)）**：
+> - **① 用户诉求**：附手机截图报「自动任务和赛马里，pi 为何加载不到模型列表」——「新建自动任务」模型下拉无 Pi 模型、赛马选手面显示「暂无可选模型 / —」。
+> - **② 判据**：属**功能设计遗漏**。聚合目录门面 `buildCatalog()`（`src/main/engine/engineCatalogFacade.ts`）为 opencode / omp / dsh / antigravity 四段都规划了自源预热，**唯独 Pi 段只读进程内缓存** `getPiCatalog()`，从不调探针 `warmPiCatalog()`；而写这份缓存的只有「桌面开过 Pi 活会话」与「桌面渲染层 IPC `pi:catalog-get`」两条路径。手机端不持有本地目录（模型与档位全靠聚合 RPC），所以「宿主重启后没在桌面开过 Pi」= 永远拿不到 `catalog.pi`，成永久缺席段。
+> - **③ 落地**：① 门面主动预热 —— 新增 `PI_CATALOG_BUDGET_MS = 15_000`，`snap.pi?.installed` 时并发 `warmPiCatalog({ explicitPath: settings.piCliPath, force: probeForce })`（已缓存时零 spawn 直返）并与其它段共用 `settleSegment`：超预算省略 `pi` 键、后台落地可用目录后作废 60s 聚合缓存自愈；`refresh` 透传 force 穿透失败冷却；未安装不 spawn；`{models: [], error}` 不下发。② `hydrateEngineCatalog` 的 `pi-probe` 分支（`src/main/remote/rpcHandler.ts`）同源先探后按 `cliIdentity` 投影，失败且无目录时不回落旧 authority。③ `SettingsRace.tsx` 在任一角色（含 AI 初审）选 Pi 且 store 无 `piModels` 时 `void loadPiCatalog()`，与 `RaceSetup` / `ScheduledView` / `RoleTuneDialog` 同构。
+> - **④ 验证**：定向 `npx vitest run` **13 文件 / 84 例全绿**（`engineCatalogFacade.test.ts` Pi 段四态 / `rpcHandler.engineCatalogBudget.test.ts` RPC 端到端 / `rpcHandler.modelLabels.test.ts` warmUp 冷启动水合 / `SettingsRace.piCatalog.test.tsx` 按需拉取）；`npm run typecheck` 四段 + 全链静态门禁通过。按契约 417 **未跑全量**，真机 PWA 与真实 Pi CLI 联调**待用户实测**。
+> - **行为口诀**：「**目录型引擎一律自源预热：未装不 spawn，超预算先缺段，落地可用再自愈**」。
+>
+> 最后更新：2026-11-17（**Pi 冷启动目录主动预热** —— 聚合目录补 Pi 探针段 · `PI_CATALOG_BUDGET_MS = 15s` · 未装跳过 / 失败缺段 / 落地自愈 · 会话 warmUp 同源水合 · 桌面设置赛马补懒加载 · 定向 84 例全绿，待用户实测）
 > 🆕 **2026-11-17 追加（agy 周限额预热台账生命周期收口 —— 账号槽被移除 / 退出登录即清该槽台账 · 状态投影只报池内槽位 · 启动自愈旧孤残迹 · 在途预热按槽中止，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-351-antigravity-weekly-quota-warmup.md](04-features/04-351-antigravity-weekly-quota-warmup.md) §2.5）**：
 > - **① 用户诉求**：「agy 引擎设置，账号都删除了，在预热历史里还显示『账号 7』」。
 > - **② 判据**：预热台账按**槽位号**记账，04-351 的设计只规划了同周期去重 + 原子落盘，**漏了账号槽被移除 / 退出登录时台账的生命周期收口** —— `AntigravityAccountPool.removeSlot()` / `logout()` 已发出 `onSlotInvalidated`，预热服务从未订阅；`status()` 把台账槽位原样投影，双端弹窗查不到账号时回落成「账号 N」；槽号可被回收复用，残留的 `lastWarmedResetsAt` 会被后来入住的账号继承（假历史 + 误判「本周期已预热」而跳过）⇒ **功能设计遗漏**（非纯代码 bug）。
