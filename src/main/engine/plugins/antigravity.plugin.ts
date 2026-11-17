@@ -18,11 +18,11 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   capability: ENGINE_CAPABILITIES.antigravity,
   certification: ENGINE_CERTIFIED_VERSIONS.antigravity,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative' },
     background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'] },
     turnSettlement: { quietWindowMs: 2_000, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
     usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
-    compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false },
+    compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, emitsCard: false },
     retry: { ownership: 'client-chain', maxEngineAttempts: 0, supportsCancelRetry: false, retryableStopReasons: ['error'] },
     subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false },
   }),

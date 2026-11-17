@@ -16,11 +16,11 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
   capability: ENGINE_CAPABILITIES.codex,
   certification: ENGINE_CERTIFIED_VERSIONS.codex,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative' },
     background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 0, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'] },
     turnSettlement: { quietWindowMs: 8_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'delta', rawInputIncludesCache: true, foldSubagentIntoParent: true, allowApproxFallback: false, supportsNegativeResetDetection: true },
-    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false },
+    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', requestPendingWindowMs: 120_000, enrichTitleOnTokenDrop: true },
     retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'] },
     subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false },
   }),

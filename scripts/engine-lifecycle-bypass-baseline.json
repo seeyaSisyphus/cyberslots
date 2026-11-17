@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-17",
-  "reason": "P2 K2: tighten bypass baseline after migrating DshAdapter and PiAdapter onto TurnSettlementController",
+  "reason": "tighten K4 CompactionKernel migration across dsh/kimi/omp",
   "files": {
     "src/main/engine/antigravity/AntigravityAdapter.ts": {
       "raw": 0,
@@ -201,8 +201,8 @@
     "src/main/engine/dsh/DshAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 66,
-      "fingerprint": "bb1b97c447981304"
+      "directIngest": 65,
+      "fingerprint": "39c6862b5563d6ca"
     },
     "src/main/engine/dsh/DshServerHost.ts": {
       "raw": 0,
@@ -274,8 +274,8 @@
     "src/main/engine/kimi/kapEventStream.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 19,
-      "fingerprint": "6675fe52c442a478"
+      "directIngest": 18,
+      "fingerprint": "feeb0e2f198386bc"
     },
     "src/main/engine/kimi/kapInteractionIngress.ts": {
       "raw": 0,
@@ -341,9 +341,8 @@
     "src/main/engine/omp/compactCard.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 1,
       "rawWireRead": 1,
-      "fingerprint": "9913a28d04657c26"
+      "fingerprint": "d29abc3698abc743"
     },
     "src/main/engine/omp/hostToolsBridge.ts": {
       "raw": 0,

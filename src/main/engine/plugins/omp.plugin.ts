@@ -19,11 +19,11 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
   capability: ENGINE_CAPABILITIES.omp,
   certification: ENGINE_CERTIFIED_VERSIONS.omp,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative' },
     background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', exemptTaskKinds: ['task'], perJobCeilingMs: 30 * 60_000, survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'] },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false },
     usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true },
-    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true },
+    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true, openCardMode: 'patch', settleCardMode: 'snapshot' },
     retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'] },
     question: { flow: 'single-request', settleOpenOnTurnEnd: false },
     subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: true },

@@ -272,14 +272,13 @@ export class OmpRuntimeSync {
     const transport = this.host.requireTransport();
     const existing = this.host.getActiveTurn();
     const turnId = existing ? existing.id : this.host.openTurn(false);
-    const cardId = this.host.compactCards.idFor(turnId);
+    const cardId = this.host.compactCards.startManual(turnId);
     const closeTurn = (): void => {
       if (!existing) this.host.settleTurn('background', { backgroundKind: 'compact', backgroundPending: false });
     };
-    this.host.compactCards.emit(turnId, cardId, 'in_progress', L('正在压缩上下文…', 'Compacting context…'));
     const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
       const detail = err instanceof Error ? err.message : String(err);
-      this.host.compactCards.emit(turnId, cardId, 'failed', detail);
+      this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', detail);
       closeTurn();
       throw err instanceof Error ? err : new Error(detail);
     });
@@ -287,19 +286,24 @@ export class OmpRuntimeSync {
       const detail = str(res.error) ?? L('压缩失败', 'Compaction failed');
       const rejection = classifyOmpCompactRejection(detail);
       if (rejection.kind !== 'failed') {
-        this.host.compactCards.emit(turnId, cardId, 'canceled', L(...rejection.card));
+        this.host.compactCards.settleManualFailure(
+          turnId,
+          cardId,
+          rejection.kind === 'noop' ? 'noop' : 'canceled',
+          L(...rejection.card),
+        );
         closeTurn();
         if (rejection.kind === 'noop') throw new Error(L(...rejection.neutral));
         return;
       }
       ompAudit('protocol-mismatch', 'compact-rejected', rejection.detail);
-      this.host.compactCards.emit(turnId, cardId, 'failed', rejection.detail);
+      this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', rejection.detail);
       closeTurn();
       return;
     }
     const before = num(isRecord(res.data) ? res.data.tokensBefore : undefined);
     const after = await this.host.compactCards.readAfter();
-    this.host.compactCards.emit(turnId, cardId, 'completed', this.host.compactCards.titleFor(before, after, false));
+    this.host.compactCards.completeManual(turnId, cardId, before, after);
     closeTurn();
   }
 

@@ -4,16 +4,27 @@
  */
 
 import type { GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
-import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { formatCompactionTitle } from '../compactionFormat';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import {
+  CompactionKernelController,
   DialectCensusTracker,
+  type CompactionKernelProfile,
   type TurnLifecycleKernel,
   type TurnSettlementController,
   type UsageKernelProfile,
 } from '../ir';
+
+const DEFAULT_CODEX_COMPACTION_PROFILE: CompactionKernelProfile = {
+  mode: 'control-rpc',
+  autoTriggersSpontaneousTurn: false,
+  noopMeansCancel: false,
+  requiresProjectionRefreshAfter: false,
+  openCardMode: 'snapshot',
+  settleCardMode: 'patch',
+  requestPendingWindowMs: 120_000,
+  enrichTitleOnTokenDrop: true,
+};
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
@@ -41,6 +52,7 @@ export interface CodexTurnStreamHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'applyDecodeResult' | 'setStatus'>;
   readonly turnSettlement: TurnSettlementController;
   readonly usageProfile?: UsageKernelProfile;
+  readonly compactionProfile?: CompactionKernelProfile;
   emitPlanUpdate(turnId: number, entries: PlanEntry[]): void;
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
@@ -69,11 +81,10 @@ export class CodexTurnStream {
   turnStartedAt = 0;
   lastGoal: GoalInfo | null = null;
   replacingGoal = false;
-  compactPending = false;
-  compactPendingAt = 0;
   watchdogFiredTurnId: number | undefined;
   readonly pendingSteerIds = new Set<string>();
   readonly census = new DialectCensusTracker('codex');
+  readonly compaction: CompactionKernelController;
 
   private turnBusyMs = 0;
   private busySince = 0;
@@ -85,17 +96,28 @@ export class CodexTurnStream {
   private bgApiCalls = 0;
   private lastContextUsed = 0;
   private compactBeforeUsed: number | undefined;
-  private compactReportId: string | undefined;
-  private compactCardId: string | undefined;
-  private compactLocalTurnId: number | undefined;
-  private compactCardSettled = false;
 
   constructor(
     private readonly host: CodexTurnStreamHost,
     private readonly toolCards: ToolCardController,
     private readonly subagents: CodexSubagents,
     private readonly interactions: CodexInteractions,
-  ) {}
+  ) {
+    this.compaction = new CompactionKernelController(
+      host.compactionProfile ?? DEFAULT_CODEX_COMPACTION_PROFILE,
+      host.kernel,
+      { cardPrefix: 'compact' },
+    );
+  }
+
+  markCompactRequested(): void {
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'requested',
+      silentOpen: true,
+      tokensBefore: this.lastContextUsed || undefined,
+    });
+  }
 
   resetTurnCounters(): void {
     this.lastTurnUsage = undefined;
@@ -105,10 +127,7 @@ export class CodexTurnStream {
     this.busyKeys.clear();
     this.turnStartedAt = Date.now();
     this.compactBeforeUsed = undefined;
-    this.compactReportId = undefined;
-    this.compactCardId = undefined;
-    this.compactLocalTurnId = undefined;
-    this.compactCardSettled = false;
+    this.compaction.submit({ kind: 'compaction.control', op: 'reset', preservePendingRequest: true });
   }
 
   emitGoal(raw: CodexJson | null): void {
@@ -232,8 +251,12 @@ export class CodexTurnStream {
     this.host.flushPendingCancel();
     if (!this.host.turnSettlement.isTurnActive()) {
       this.backgroundCodexTurnId = codexTurnId ?? '';
-      this.backgroundIsCompact = this.compactPending && Date.now() - this.compactPendingAt < 120_000;
-      this.compactPending = false;
+      const claim = this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'claim-pending-request',
+        tokensBefore: this.lastContextUsed || undefined,
+      });
+      this.backgroundIsCompact = claim.claimedPendingRequest;
       this.host.turnSettlement.submit({
         kind: 'turn.settlement',
         op: 'spontaneous-started',
@@ -243,10 +266,6 @@ export class CodexTurnStream {
       this.backgroundLocalTurnId = this.host.getTurnId();
       if (this.backgroundIsCompact) {
         this.compactBeforeUsed = this.lastContextUsed || undefined;
-        this.compactCardSettled = false;
-        this.compactReportId = undefined;
-        this.compactCardId = undefined;
-        this.compactLocalTurnId = undefined;
       }
       this.bgUsageBaseline = this.latestTotalUsage;
       this.bgApiCalls = 0;
@@ -273,27 +292,16 @@ export class CodexTurnStream {
     }
     this.lastContextUsed = used;
     this.host.emitUsageUpdate(used, size);
-    if (
-      this.compactReportId &&
-      this.compactBeforeUsed != null &&
-      used < this.compactBeforeUsed &&
-      !this.backgroundIsCompact
-    ) {
-      const t = formatCompactionTitle(this.compactBeforeUsed, used, size, false);
-      this.toolCards.emitSettle(
-        {
-          turnId: this.compactLocalTurnId ?? this.host.getTurnId(),
-          toolCallId: this.compactReportId,
-          title: L(t.zh, t.en),
-          toolKind: 'compact',
-          status: 'completed',
-        },
-        { mode: 'patch' },
-      );
-      this.compactReportId = undefined;
-      this.compactBeforeUsed = undefined;
-      this.compactCardId = undefined;
-      this.compactLocalTurnId = undefined;
+    if (!this.backgroundIsCompact) {
+      const enriched = this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'enrich-metrics',
+        tokensAfter: used,
+        contextMax: size,
+      });
+      if (enriched.contextResetUsed !== undefined) {
+        this.compactBeforeUsed = undefined;
+      }
     }
   }
 
@@ -486,77 +494,61 @@ export class CodexTurnStream {
   private onContextCompactionItem(id: string, completed: boolean, turnId: number): void {
     if (this.host.turnSettlement.isSpontaneous() && !this.backgroundIsCompact) {
       this.backgroundIsCompact = true;
-      this.compactCardSettled = false;
     }
     const compactTurnId =
       this.host.turnSettlement.isSpontaneous() && this.backgroundLocalTurnId ? this.backgroundLocalTurnId : turnId;
     if (!completed) {
-      if (this.compactBeforeUsed == null || this.compactCardId != null) {
+      if (!this.backgroundIsCompact || this.compactBeforeUsed == null || this.compaction.activeCard != null) {
         this.compactBeforeUsed = this.lastContextUsed || undefined;
       }
-      this.compactReportId = undefined;
-      this.compactCardId = id;
-      this.compactLocalTurnId = compactTurnId;
-      this.compactCardSettled = false;
-      this.toolCards.emitOpen(
-        {
-          turnId: compactTurnId,
-          toolCallId: id,
-          title: L('正在压缩上下文…', 'Compacting context…'),
-          toolKind: 'compact',
-          status: 'in_progress',
-        },
-        { mode: 'snapshot' },
-      );
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'started',
+        cardId: id,
+        compactionId: id,
+        turnId: compactTurnId,
+        isAuto: false,
+        ...(this.compactBeforeUsed !== undefined ? { tokensBefore: this.compactBeforeUsed } : {}),
+      });
       return;
     }
-    this.toolCards.emitSettle(
-      {
-        turnId: compactTurnId,
-        toolCallId: id,
-        title: L('已压缩上下文', 'Context compacted'),
-        toolKind: 'compact',
-        status: 'completed',
-      },
-      { mode: 'patch' },
-    );
-    this.compactReportId = id;
-    this.compactCardId = id;
-    this.compactLocalTurnId = compactTurnId;
-    this.compactCardSettled = true;
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'completed',
+      cardId: id,
+      compactionId: id,
+      turnId: compactTurnId,
+      isAuto: false,
+      ...(this.compactBeforeUsed !== undefined ? { tokensBefore: this.compactBeforeUsed } : {}),
+    });
   }
 
-
-
   private settleCompactCardFallback(status: string, turnId: number): void {
-    if (this.compactCardSettled) return;
-    const cardId = this.compactReportId || this.compactCardId || undefined;
-    if (!cardId) {
-      this.compactBeforeUsed = undefined;
+    const activeCard = this.compaction.activeCard;
+    if (!activeCard) {
+      if (!this.compaction.currentState.pendingMetricEnrich) {
+        this.compactBeforeUsed = undefined;
+      }
       return;
     }
-    if (this.compactLocalTurnId != null && this.compactLocalTurnId !== turnId) return;
-    const ok = status === 'completed';
-    const failed = status === 'failed';
-    if (ok) {
-      log.warn('engine.codex', 'compaction card settled without completion frame', { turnId, cardId });
+    if (activeCard.turnId !== turnId) return;
+    const turnStatus: 'completed' | 'failed' | 'interrupted' =
+      status === 'failed' ? 'failed' : status === 'completed' ? 'completed' : 'interrupted';
+    if (turnStatus === 'completed') {
+      log.warn('engine.codex', 'compaction card settled without completion frame', {
+        turnId,
+        cardId: activeCard.cardId,
+      });
     }
-    this.toolCards.emitSettle(
-      {
-        turnId: this.compactLocalTurnId ?? turnId,
-        toolCallId: cardId,
-        title: ok
-          ? L('已压缩上下文', 'Context compacted')
-          : failed
-            ? L('上下文压缩失败', 'Context compaction failed')
-            : L('未发生压缩', 'No compaction happened'),
-        toolKind: 'compact',
-        status: ok ? 'completed' : failed ? 'failed' : 'canceled',
-      },
-      { mode: 'patch' },
-    );
-    this.compactCardSettled = true;
-    if (ok && this.compactReportId == null) this.compactReportId = cardId;
+    this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'turn-ended',
+      turnId,
+      turnStatus,
+    });
+    if (turnStatus !== 'completed') {
+      this.compactBeforeUsed = undefined;
+    }
   }
 
   private turnDurationMs(engineMs?: number): number | undefined {

@@ -387,6 +387,8 @@ export class OpencodeAdapter
       isDisposed: () => this.disposed,
       getContextWindow: (modelId) => this.entryOf(modelId)?.contextWindow,
       usageProfile: opts.protocolProfile?.usage,
+      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
+      kernelSink: this.kernel,
       toolCards: this.toolCards,
       emitUsageUpdate: (u) => {
         this.kernel.ingest({ kind: 'usage.update', ...u });

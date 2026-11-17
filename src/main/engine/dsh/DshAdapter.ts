@@ -488,7 +488,8 @@ export class DshAdapter
         this.lastCallTotal = used;
         this.kernel.ingest(decodeDshUsageFrame(used, size));
       },
-      emitToolUpsert: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame)),
+      kernelSink: this.kernel,
+      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
       runSlashCommand: (line, label, cmdOpts) => this.runSlashCommand(line, label, cmdOpts),
       controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
     });

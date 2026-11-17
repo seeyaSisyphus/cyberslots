@@ -51,6 +51,7 @@ import type {
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
 import {
+  CompactionKernelController,
   DialectCensusTracker,
   TurnLifecycleKernel,
   TurnSettlementController,
@@ -205,6 +206,7 @@ export class PiAdapter
   private contextUsed = 0;
   private sessionCostUsd = 0;
   private readonly turnUsage: TurnUsageAccumulator;
+  private readonly compaction: CompactionKernelController;
   private readonly turnSettlement: TurnSettlementController;
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
   private get turnId(): number {
@@ -283,6 +285,16 @@ export class PiAdapter
         spontaneousShowStats: false,
         keepDurationKey: true,
         keepUsageKey: true,
+      },
+      this.kernel,
+    );
+    this.compaction = new CompactionKernelController(
+      opts.protocolProfile?.compaction ?? {
+        mode: 'control-rpc',
+        autoTriggersSpontaneousTurn: false,
+        noopMeansCancel: true,
+        requiresProjectionRefreshAfter: false,
+        emitsCard: false,
       },
       this.kernel,
     );
@@ -763,6 +775,7 @@ export class PiAdapter
       throw new Error(L('Pi 引擎正忙（回合进行中）', 'Pi engine is busy (a turn is already running)'));
     }
     this.startTurn(true);
+    this.compaction.submit({ kind: 'compaction.signal', phase: 'started', isAuto: false, turnId: this.turnId });
     try {
       const res = await channel.request({ type: 'compact' }, { timeoutMs: PI_NO_TIMEOUT });
       if (!res.success) throw new Error(res.error ?? 'compact failed');
@@ -780,8 +793,17 @@ export class PiAdapter
       // `get_session_stats.contextUsage.tokens` 为 null（refresh 不能自愈），故这里
       // 必须用回执里的权威值；旧版缺该字段时**不伪造**，保留原水位（显式未知）。
       const estimated = data?.estimatedTokensAfter;
-      if (typeof estimated === 'number' && Number.isFinite(estimated) && estimated >= 0) {
-        this.contextUsed = estimated;
+      const validAfter = typeof estimated === 'number' && Number.isFinite(estimated) && estimated >= 0 ? estimated : undefined;
+      const settled = this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'completed',
+        isAuto: false,
+        turnId: this.turnId,
+        ...(data?.tokensBefore !== undefined ? { tokensBefore: data.tokensBefore } : {}),
+        ...(validAfter !== undefined ? { tokensAfter: validAfter } : {}),
+      });
+      if (settled.contextResetUsed !== undefined) {
+        this.contextUsed = settled.contextResetUsed;
       }
       await this.refreshSessionStats().catch(() => undefined);
       this.settleCurrentTurn('background', 'compact');
@@ -791,10 +813,14 @@ export class PiAdapter
       // 压缩成功。回合按正常 background/compact 收尾（无压缩成功卡/指标），调用方
       // 收到中性文案并降级为 info toast（renderer `isCompactTooSmallMessage`）。
       if (isPiCompactTooSmallError(message)) {
-        this.settleCurrentTurn('background', 'compact');
-        await this.waitTurnDone();
-        throw new Error(L(COMPACT_TOO_SMALL_ZH, COMPACT_TOO_SMALL_EN));
+        const noop = this.compaction.submit({ kind: 'compaction.signal', phase: 'noop', isAuto: false, turnId: this.turnId });
+        if (noop.noopCanceled) {
+          this.settleCurrentTurn('background', 'compact');
+          await this.waitTurnDone();
+          throw new Error(L(COMPACT_TOO_SMALL_ZH, COMPACT_TOO_SMALL_EN));
+        }
       }
+      this.compaction.submit({ kind: 'compaction.signal', phase: 'failed', isAuto: false, turnId: this.turnId, reason: message });
       this.failTurn(err instanceof Error ? err : new Error(String(err)));
       this.kernel.ingest(
         decodePiErrorFrame({
@@ -1383,6 +1409,12 @@ export class PiAdapter
         return;
       case 'compaction_start':
         if (this.turnActive) {
+          this.compaction.submit({
+            kind: 'compaction.signal',
+            phase: 'started',
+            isAuto: e.reason !== 'manual',
+            turnId: this.turnId,
+          });
           this.kernel.ingest(
             decodePiNoticeFrame(this.turnId, L(`Pi 正在压缩上下文（${e.reason}）`, `Pi is compacting context (${e.reason})`)),
           );
@@ -1390,7 +1422,9 @@ export class PiAdapter
         }
         return;
       case 'compaction_end': {
+        const isAuto = e.reason !== 'manual';
         if (e.errorMessage) {
+          this.compaction.submit({ kind: 'compaction.signal', phase: 'failed', isAuto, turnId: this.turnId, reason: e.errorMessage });
           if (e.willRetry) {
             this.kernel.ingest(
               decodePiNoticeFrame(
@@ -1408,17 +1442,30 @@ export class PiAdapter
             );
           }
         } else if (e.aborted) {
+          this.compaction.submit({ kind: 'compaction.signal', phase: 'canceled', isAuto, turnId: this.turnId });
           this.kernel.ingest(
             decodePiNoticeFrame(this.turnId, L('Pi 上下文压缩已中止', 'Pi compaction was aborted')),
           );
+        } else {
+          const validAfter =
+            e.usageTotals && typeof e.estimatedTokensAfter === 'number' && Number.isFinite(e.estimatedTokensAfter) && e.estimatedTokensAfter >= 0
+              ? e.estimatedTokensAfter
+              : undefined;
+          const settled = this.compaction.submit({
+            kind: 'compaction.signal',
+            phase: 'completed',
+            isAuto,
+            turnId: this.turnId,
+            ...(validAfter !== undefined ? { tokensAfter: validAfter } : {}),
+          });
+          if (this.turnActive && isAuto && e.usageBuckets && settled.contextResetUsed !== undefined) {
+            this.contextUsed = settled.contextResetUsed;
+          }
         }
         this.resumeWatchdog('compaction');
         if (this.turnActive) {
           if (e.reason !== 'manual' && e.usageBuckets) {
             this.turnUsage.add(bucketsToBreakdown(e.usageBuckets), { calls: 1, model: this.modelSlug || undefined });
-            if (e.usageTotals && e.estimatedTokensAfter !== undefined) {
-              this.contextUsed = e.estimatedTokensAfter;
-            }
             if (e.usageCost !== undefined) this.sessionCostUsd += e.usageCost;
           }
           this.turnWatchdog.feed();

@@ -286,17 +286,8 @@ export class ClaudeResultRouter {
     const compacting = this.host.systemRouter.compactPromptActive;
     this.host.goalRuntime.injectedTurnActive = false;
 
-    if (compacting && this.host.systemRouter.compactStatusSeen && !this.host.systemRouter.compactCardSettled) {
-      this.host.systemRouter.compactCardSettled = true;
-      const failed = stopReason === 'error';
-      this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
-        toolCallId: this.host.goalRuntime.compactCardIdFor(),
-        mode: 'patch',
-        title: failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened'),
-        toolKind: 'compact',
-        status: failed ? 'failed' : 'canceled',
-      });
+    if (compacting) {
+      this.host.systemRouter.finishManualCompactTurn(stopReason, this.host.getTurnId());
     }
     const usageHasData = (x: UsageInfo | undefined): x is UsageInfo =>
       x != null && (x.inputTokens ?? 0) + (x.outputTokens ?? 0) + (x.cachedInputTokens ?? 0) > 0;
@@ -346,7 +337,6 @@ export class ClaudeResultRouter {
       });
       if (injected && !this.host.isDisposed()) this.host.kernel.setStatus('idle');
     }
-    this.host.systemRouter.compactPromptActive = false;
     this.host.completeTurnDone();
     this.host.goalRuntime.onTurnFinished(compacting, stopReason);
   }

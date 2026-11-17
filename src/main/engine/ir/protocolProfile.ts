@@ -80,6 +80,26 @@ export interface CompactionKernelProfile {
   readonly autoTriggersSpontaneousTurn: boolean;
   readonly noopMeansCancel: boolean;
   readonly requiresProjectionRefreshAfter: boolean;
+  /** 是否产出 `tool.upsert(toolKind:'compact')` 对话卡（缺省 true；pi / unsupported 关闭）。 */
+  readonly emitsCard?: boolean;
+  /** 开卡帧模式（缺省 `'patch'`；codex 使用 `'snapshot'`）。 */
+  readonly openCardMode?: 'patch' | 'snapshot';
+  /** 终态结卡帧模式（缺省 `'snapshot'`；codex / claude / dsh 使用 `'patch'`）。 */
+  readonly settleCardMode?: 'patch' | 'snapshot';
+  /** 自动压缩已完成 id 的有界去重容量（0 = 禁用；缺省 16）。 */
+  readonly autoCardDedupMax?: number;
+  /** 手动请求后等待自发回合认领的时间窗（ms；缺省 120_000）。 */
+  readonly requestPendingWindowMs?: number;
+  /** 压缩完成卡不含数值时，是否在随后的 token 水位下降帧上二次补全标题（codex）。 */
+  readonly enrichTitleOnTokenDrop?: boolean;
+  /** 终态卡是否同步写入 `content.text` 摘要/错误细节（opencode）。 */
+  readonly includeSummaryContent?: boolean;
+  /** 空闲且无在途/重置续接卡时是否允许孤立 `completed` 直接落卡（缺省 true；kimi 为 false）。 */
+  readonly allowStandaloneCompleted?: boolean;
+  /** 主/后台非压缩回合在途时，是否忽略 `compaction.started` 开卡（缺省 false；kimi 为 true，由完成帧独立落卡）。 */
+  readonly ignoreStartedDuringActiveTurn?: boolean;
+  /** 同一回合内多帧（如 boundary + result）是否按手动/自动车道复用同回合合成卡 id（claude）。 */
+  readonly reuseCardWithinTurn?: boolean;
 }
 
 export interface RetryKernelProfile {

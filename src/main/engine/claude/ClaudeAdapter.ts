@@ -358,6 +358,7 @@ export class ClaudeAdapter
     this.systemRouter = new ClaudeSystemRouter({
       ingest: (frame) => this.kernel.ingest(frame),
       toolCards: this.toolCards,
+      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
       agentInit: this.agentInit,
       controlPlane: this.controlPlane,
       goalRuntime: this.goalRuntime,
@@ -703,10 +704,10 @@ export class ClaudeAdapter
       if (this.goalRuntime.needsEffortSync(effort)) {
         await this.goalRuntime.applyEffort(effort!);
       }
-      this.systemRouter.compactPromptActive =
-        this.systemRouter.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
-      this.systemRouter.compactStatusSeen = false;
       const turnId = this.turnSettlement.turnId + 1;
+      const isManualCompact =
+        this.systemRouter.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
+      this.systemRouter.startManualCompactPrompt(isManualCompact, turnId);
       const pendingCancel = this.cancelRequested;
       this.promptActive = true;
       this.systemRouter.resetOnTurnStart();
@@ -718,7 +719,7 @@ export class ClaudeAdapter
         op: 'prompt-dispatched',
         turnId,
         exactTurnId: true,
-        origin: this.systemRouter.compactPromptActive ? 'compaction' : 'user',
+        origin: isManualCompact ? 'compaction' : 'user',
       });
       const content = this.buildUserContent(text, attachments);
       this.send({ type: 'user', message: { role: 'user', content } });
@@ -1034,7 +1035,6 @@ export class ClaudeAdapter
     this.pendingInterruptIds.clear();
     this.cancelRequested = false;
     this.systemRouter.resetOnConversationReset();
-    this.systemRouter.autoCompactFailureTurnId = undefined;
     this.subagents.cancelOpenSubagentCards();
     this.workflows.cancelOpenWorkflowCards();
     this.subagents.stopAllOutputPollers();
@@ -1262,12 +1262,6 @@ export class ClaudeAdapter
   private set goalPauseRequested(v: boolean) { this.goalRuntime.goalPauseRequested = v; }
   private get compactPromptActive(): boolean { return this.systemRouter.compactPromptActive; }
   private set compactPromptActive(v: boolean) { this.systemRouter.compactPromptActive = v; }
-  private get compactStatusSeen(): boolean { return this.systemRouter.compactStatusSeen; }
-  private set compactStatusSeen(v: boolean) { this.systemRouter.compactStatusSeen = v; }
-  private get compactCardSettled(): boolean { return this.systemRouter.compactCardSettled; }
-  private set compactCardSettled(v: boolean) { this.systemRouter.compactCardSettled = v; }
-  private get autoCompactFailureTurnId(): number | undefined { return this.systemRouter.autoCompactFailureTurnId; }
-  private set autoCompactFailureTurnId(v: number | undefined) { this.systemRouter.autoCompactFailureTurnId = v; }
   private get preemptedTurn(): boolean { return this.systemRouter.preemptedTurn; }
   private set preemptedTurn(v: boolean) { this.systemRouter.preemptedTurn = v; }
   private get apiRetryNoticeSent(): boolean { return this.systemRouter.apiRetryNoticeSent; }

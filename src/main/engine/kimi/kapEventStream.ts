@@ -5,10 +5,11 @@
 import type { GoalInfo, KimiCatalogModel, PermissionMode } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
-import { formatCompactionTitle } from '../compactionFormat';
 import {
+  CompactionKernelController,
   DialectCensusTracker,
   TurnSettlementController,
+  type CompactionKernelProfile,
   type TurnLifecycleKernel,
   type TurnSettlementKernelProfile,
   type UsageKernelProfile,
@@ -25,17 +26,27 @@ const DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
   watchdogKillStopReason: 'cancelled',
   settleOpenQuestionsOnTurnEnd: true,
 };
+
+const DEFAULT_KIMI_COMPACTION_PROFILE: CompactionKernelProfile = {
+  mode: 'rest-async',
+  autoTriggersSpontaneousTurn: true,
+  noopMeansCancel: true,
+  requiresProjectionRefreshAfter: false,
+  openCardMode: 'patch',
+  settleCardMode: 'snapshot',
+  allowStandaloneCompleted: false,
+  ignoreStartedDuringActiveTurn: true,
+};
 import { syntheticCardId } from '../toolCard';
-import { TurnUsageAccumulator } from '../turnUsage';
 import {
   mapGoalInfo,
   resolveKapContextUpdate,
   type KapContextUpdateInput,
 } from './kapCommon';
+import { TurnUsageAccumulator } from '../turnUsage';
 import { BG_WAIT_TITLE_RE, KAP_MAIN_AGENT_ID, type KapSubagentEvents } from './kapSubagentEvents';
 import { type KapToolView } from './kapToolView';
 import {
-  decodeKapCompactFrame,
   decodeKapErrorFrame,
   decodeKapInboundEvent,
   decodeKapInternalFrame,
@@ -112,9 +123,8 @@ export class KapEventStream {
 
   private readonly planToolCalls = new Set<string>();
   private readonly notifyToolCalls = new Set<string>();
-  private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
-  private compactCardId: { turnId: number; id: string } | undefined;
   private readonly turnSettlement: TurnSettlementController;
+  private readonly compaction: CompactionKernelController;
 
   constructor(
     private readonly host: KapEventStreamHost,
@@ -123,15 +133,22 @@ export class KapEventStream {
     dialectCensus = new DialectCensusTracker('kimi'),
     turnSettlement?: TurnSettlementController,
     usageProfile?: UsageKernelProfile,
+    compactionProfile?: CompactionKernelProfile,
   ) {
     this.dialectCensus = dialectCensus;
     this.turnUsage = new TurnUsageAccumulator({ profile: usageProfile });
     this.turnSettlement =
       turnSettlement ?? new TurnSettlementController(DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE, kernel);
+    this.compaction = new CompactionKernelController(
+      compactionProfile ?? DEFAULT_KIMI_COMPACTION_PROFILE,
+      kernel,
+      { cardPrefix: 'kap-compact' },
+    );
   }
   clearOnTerminate(): void {
     this.planToolCalls.clear();
     this.notifyToolCalls.clear();
+    this.compaction.submit({ kind: 'compaction.control', op: 'reset' });
   }
 
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
@@ -188,11 +205,11 @@ export class KapEventStream {
   }
 
   compactCardIdFor(): string {
-    const turnId = this.host.getCompactTurn() ?? this.host.getTurnId();
-    if (this.compactCardId?.turnId !== turnId) {
-      this.compactCardId = { turnId, id: syntheticCardId('kap-compact') };
-    }
-    return this.compactCardId.id;
+    return (
+      this.compaction.activeCard?.cardId ??
+      this.compaction.currentState.resetCompletionTarget?.cardId ??
+      syntheticCardId('kap-compact')
+    );
   }
 
   onEvent(type: string, p: Json): void {
@@ -310,7 +327,7 @@ export class KapEventStream {
     fromMain: boolean,
   ): void {
     if (!fromMain) return;
-    this.resetCompactCompletion = undefined;
+    this.compaction.submit({ kind: 'compaction.control', op: 'clear-reset-target' });
     const active = this.host.getActive();
     if (active) {
       if (agentId === KAP_MAIN_AGENT_ID || agentId === undefined) {
@@ -506,7 +523,6 @@ export class KapEventStream {
     if (resultFrame) this.kernel.ingest(resultFrame);
   }
   private handleCompactionStarted(): void {
-    this.resetCompactCompletion = undefined;
     if (this.host.getCompactTurn() === undefined && !this.host.getActive() && !this.host.getBgTurn()) {
       this.subagentEvents.bg.claimPending();
       this.turnSettlement.submit({
@@ -518,50 +534,62 @@ export class KapEventStream {
       const compactTurn = this.turnSettlement.turnId;
       this.host.setTurnIdIfGreater(compactTurn);
       this.host.setCompactTurn(compactTurn);
-      this.emitCompactCard({
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'started',
+        isAuto: false,
         turnId: compactTurn,
-        toolCallId: this.compactCardIdFor(),
-        title: L('正在压缩上下文…', 'Compacting context…'),
-        toolKind: 'compact',
-        status: 'in_progress',
+        hasActivePrompt: false,
       });
+      return;
     }
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'started',
+      hasActivePrompt: true,
+    });
   }
 
   private handleCompactionCompleted(before: number, after: number): void {
     const size = this.lastCtx?.size;
     this.syncUsageContext({ source: 'compaction', rawUsed: after, rawSize: size });
-    const resetCompletion = this.resetCompactCompletion;
-    this.resetCompactCompletion = undefined;
     const compactTurn = this.host.getCompactTurn();
+    const hasActivePrompt = Boolean(this.host.getActive());
+    const hasBgTurn = Boolean(this.host.getBgTurn());
     if (compactTurn !== undefined) {
-      const t = formatCompactionTitle(before, after, size, false);
-      this.emitCompactCard({
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'completed',
+        isAuto: false,
         turnId: compactTurn,
-        toolCallId: this.compactCardIdFor(),
-        title: L(t.zh, t.en),
-        toolKind: 'compact',
-        status: 'completed',
+        tokensBefore: before,
+        tokensAfter: after,
+        ...(size !== undefined ? { contextMax: size } : {}),
       });
       this.finishCompactTurn(compactTurn);
-    } else if (resetCompletion && !this.host.getActive() && !this.host.getBgTurn()) {
-      const t = formatCompactionTitle(before, after, size, false);
-      this.emitCompactCard({
-        turnId: resetCompletion.turnId,
-        toolCallId: resetCompletion.cardId,
-        title: L(t.zh, t.en),
-        toolKind: 'compact',
-        status: 'completed',
+    } else if (this.compaction.hasResetCompletionTarget && !hasActivePrompt && !hasBgTurn) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'completed',
+        isAuto: false,
+        tokensBefore: before,
+        tokensAfter: after,
+        ...(size !== undefined ? { contextMax: size } : {}),
+        hasActivePrompt: false,
       });
-    } else if (this.host.getActive()) {
-      const t = formatCompactionTitle(before, after, size, true);
-      this.emitCompactCard({
+    } else if (hasActivePrompt) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'completed',
+        isAuto: true,
         turnId: this.host.getTurnId(),
-        toolCallId: syntheticCardId('kap-compact'),
-        title: L(t.zh, t.en),
-        toolKind: 'compact',
-        status: 'completed',
+        tokensBefore: before,
+        tokensAfter: after,
+        ...(size !== undefined ? { contextMax: size } : {}),
+        hasActivePrompt: true,
       });
+    } else {
+      this.compaction.submit({ kind: 'compaction.control', op: 'clear-reset-target' });
     }
     this.host.refreshStatus();
   }
@@ -569,16 +597,15 @@ export class KapEventStream {
   private handleCompactionAborted(type: string, fromReset: boolean): void {
     const compactTurn = this.host.getCompactTurn();
     if (compactTurn !== undefined) {
-      const cardId = this.compactCardIdFor();
-      if (fromReset) this.resetCompactCompletion = { turnId: compactTurn, cardId };
-      this.emitCompactCard({
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'canceled',
+        isAuto: false,
         turnId: compactTurn,
-        toolCallId: cardId,
+        fromReset,
         title: fromReset
           ? L('上下文压缩结果未知（会话投影已重置）', 'Context compaction outcome unknown (session projection reset)')
           : L('上下文压缩未执行（引擎端取消）', 'Context compaction was not performed (cancelled engine-side)'),
-        toolKind: 'compact',
-        status: 'canceled',
       });
       this.finishCompactTurn(compactTurn);
     } else if (type === 'compaction.blocked') {
@@ -626,17 +653,6 @@ export class KapEventStream {
     if (pid === active?.promptId) return true;
     return active?.enginePromptId !== undefined && pid === active.enginePromptId;
   }
-  private emitCompactCard(input: {
-    turnId: number;
-    toolCallId: string;
-    title: string;
-    toolKind: 'compact' | 'other';
-    status: 'in_progress' | 'completed' | 'canceled';
-  }): void {
-    const frame = decodeKapCompactFrame(input);
-    if (frame) this.kernel.ingest(frame);
-  }
-
   private finishCompactTurn(turnId: number): void {
     this.host.setCompactTurn(undefined);
     this.subagentEvents.cancelSubagentCoalescers();

@@ -547,6 +547,7 @@ export class KimiKapAdapter
       undefined,
       this.turnSettlement,
       opts.protocolProfile?.usage,
+      opts.protocolProfile?.compaction,
     );
     this.wsClient = new KapWsClient(
       {

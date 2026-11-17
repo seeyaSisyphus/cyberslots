@@ -10,11 +10,24 @@ import { truncateOneLine } from '@shared/text';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { formatCompactionTitle } from '../compactionFormat';
 import { parseContextOverflowError } from '../contextOverflowError';
-import type { CanonicalFrameSink } from '../ir';
+import {
+  CompactionKernelController,
+  type CanonicalFrameSink,
+  type CompactionKernelProfile,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
+
+const DEFAULT_CLAUDE_COMPACTION_PROFILE: CompactionKernelProfile = {
+  mode: 'prompt-command',
+  autoTriggersSpontaneousTurn: false,
+  noopMeansCancel: true,
+  requiresProjectionRefreshAfter: false,
+  openCardMode: 'snapshot',
+  settleCardMode: 'patch',
+  reuseCardWithinTurn: true,
+};
 import type { ClaudeAgentInit } from './claudeAgentInit';
 import type { ClaudeControlPlane } from './claudeControlPlane';
 import type { ClaudeGoalRuntime } from './claudeGoalRuntime';
@@ -28,6 +41,7 @@ const TUI_ONLY_COMMANDS = new Set(['color', 'theme', 'config', 'heapdump', 'team
 export interface ClaudeSystemRouterHost {
   readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
+  readonly compactionProfile?: CompactionKernelProfile;
   readonly agentInit: ClaudeAgentInit;
   readonly controlPlane: ClaudeControlPlane;
   readonly goalRuntime: ClaudeGoalRuntime;
@@ -49,15 +63,75 @@ export interface ClaudeSystemRouterHost {
 export class ClaudeSystemRouter {
   requestInFlight = false;
   consecutiveApiErrors = 0;
-  autoCompactFailureTurnId: number | undefined;
   apiRetryNoticeSent = false;
   preemptedTurn = false;
   compactTurnActive = false;
-  compactPromptActive = false;
-  compactStatusSeen = false;
-  compactCardSettled = true;
+  readonly compaction: CompactionKernelController;
 
-  constructor(private readonly host: ClaudeSystemRouterHost) {}
+  constructor(private readonly host: ClaudeSystemRouterHost) {
+    this.compaction = new CompactionKernelController(
+      host.compactionProfile ?? DEFAULT_CLAUDE_COMPACTION_PROFILE,
+      host.ingest,
+      { cardPrefix: 'compact', autoCardPrefix: 'auto-compact' },
+    );
+  }
+
+  get compactPromptActive(): boolean {
+    return this.compaction.isManualPromptActive;
+  }
+
+  set compactPromptActive(active: boolean) {
+    if (active) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'requested',
+        turnId: this.host.getTurnId(),
+      });
+    } else {
+      this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'turn-ended',
+        turnId: this.host.getTurnId(),
+        turnStatus: 'canceled',
+      });
+    }
+  }
+
+  get compactStatusSeen(): boolean {
+    return this.compaction.currentState.manualStatusSeen;
+  }
+
+  get compactCardSettled(): boolean {
+    return !this.compaction.activeCard;
+  }
+
+  startManualCompactPrompt(active: boolean, turnId: number): void {
+    if (active) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'requested',
+        turnId,
+      });
+    } else {
+      this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'turn-ended',
+        turnId,
+        turnStatus: 'canceled',
+      });
+    }
+  }
+
+  finishManualCompactTurn(stopReason: string, turnId: number): void {
+    const turnStatus: 'failed' | 'interrupted' | 'completed' =
+      stopReason === 'error' ? 'failed' : stopReason === 'interrupted' ? 'interrupted' : 'completed';
+    this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'turn-ended',
+      turnId,
+      turnStatus,
+    });
+  }
 
   resetOnTurnStart(): void {
     this.apiRetryNoticeSent = false;
@@ -78,23 +152,16 @@ export class ClaudeSystemRouter {
   }
 
   resetOnConversationReset(): void {
-    if (this.compactStatusSeen && !this.compactCardSettled) {
-      this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
-        toolCallId: this.host.goalRuntime.compactCardIdFor(),
-        mode: 'patch',
-        title: L('压缩已中止', 'Compaction cancelled'),
-        toolKind: 'compact',
-        status: 'canceled',
-      });
-    }
+    this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'conversation-reset',
+      turnId: this.host.getTurnId(),
+      clearFailedAutoTurns: true,
+    });
     this.requestInFlight = false;
     this.consecutiveApiErrors = 0;
     this.apiRetryNoticeSent = false;
     this.preemptedTurn = false;
-    this.compactPromptActive = false;
-    this.compactStatusSeen = false;
-    this.compactCardSettled = true;
   }
 
   dispose(): void {
@@ -138,12 +205,7 @@ export class ClaudeSystemRouter {
         return;
       case 'compact_boundary':
       case 'compact_result':
-        if (this.compactPromptActive) {
-          this.handleCompactBoundary(ev.preTokens, ev.postTokens, false);
-          this.compactCardSettled = true;
-        } else {
-          this.handleCompactBoundary(ev.preTokens, ev.postTokens, true);
-        }
+        this.handleCompactBoundary(ev.preTokens, ev.postTokens, !this.compactPromptActive);
         return;
       case 'task_started':
         this.handleTaskStarted(ev);
@@ -238,16 +300,15 @@ export class ClaudeSystemRouter {
 
   private handleAutoCompactFailed(errText: string): void {
     const turnId = this.host.getTurnId();
-    if (this.autoCompactFailureTurnId === turnId) return;
-    this.autoCompactFailureTurnId = turnId;
-    this.host.toolCards.emitSingle({
+    const res = this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'failed',
+      isAuto: true,
       turnId,
-      toolCallId: this.host.goalRuntime.autoCompactCardIdFor(),
-      mode: 'patch',
       title: L('自动压缩失败', 'Auto-compaction failed'),
-      toolKind: 'compact',
-      status: 'failed',
+      reason: errText,
     });
+    if (res.dedupSkipped) return;
     const overflow = parseContextOverflowError(errText);
     if (overflow?.used !== undefined) this.host.recordCompactOverflowTokens(overflow.used);
     log.warn('engine.claude', 'auto compact failed — card settled as failed', {
@@ -260,26 +321,21 @@ export class ClaudeSystemRouter {
 
   private handleManualCompactStatus(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'status' }>): void {
     const turnId = this.host.getTurnId();
-    if (ev.status === 'compacting' && !this.compactStatusSeen) {
-      this.compactStatusSeen = true;
-      this.compactCardSettled = false;
-      this.host.toolCards.emitOpen({
+    if (ev.status === 'compacting' && !this.compaction.currentState.manualStatusSeen) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'started',
+        isAuto: false,
         turnId,
-        toolCallId: this.host.goalRuntime.compactCardIdFor(),
-        mode: 'snapshot',
-        title: L('正在压缩上下文…', 'Compacting context…'),
-        toolKind: 'compact',
-        status: 'in_progress',
       });
     } else if (ev.compactResult === 'failed') {
-      this.compactCardSettled = true;
-      this.host.toolCards.emitSingle({
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'failed',
+        isAuto: false,
         turnId,
-        toolCallId: this.host.goalRuntime.compactCardIdFor(),
-        mode: 'patch',
         title: L('上下文压缩失败', 'Context compaction failed'),
-        toolKind: 'compact',
-        status: 'failed',
+        reason: ev.compactError,
       });
       const errText = ev.compactError ?? '';
       const overflow = parseContextOverflowError(errText);
@@ -294,20 +350,15 @@ export class ClaudeSystemRouter {
   }
 
   private handleCompactBoundary(pre: number | undefined, post: number | undefined, auto: boolean): void {
-    let title = auto
-      ? L('已自动压缩上下文', 'Context auto-compacted')
-      : L('已压缩上下文', 'Context compacted');
-    if (pre != null && post != null) {
-      const t = formatCompactionTitle(pre, post, this.host.goalRuntime.lastContextSize || undefined, auto);
-      title = L(t.zh, t.en);
-    }
-    this.host.toolCards.emitSingle({
+    const contextMax = this.host.goalRuntime.lastContextSize || undefined;
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'completed',
+      isAuto: auto,
       turnId: this.host.getTurnId(),
-      toolCallId: auto ? this.host.goalRuntime.autoCompactCardIdFor() : this.host.goalRuntime.compactCardIdFor(),
-      mode: 'patch',
-      title,
-      toolKind: 'compact',
-      status: 'completed',
+      ...(pre !== undefined ? { tokensBefore: pre } : {}),
+      ...(post !== undefined ? { tokensAfter: post } : {}),
+      ...(contextMax !== undefined ? { contextMax } : {}),
     });
     this.host.goalRuntime.applyCompactTokens(post);
   }

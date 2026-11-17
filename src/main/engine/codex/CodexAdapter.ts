@@ -187,18 +187,6 @@ export class CodexAdapter
   private set turnUsageBaseline(v: UsageBreakdown | undefined) {
     this.turnStream.turnUsageBaseline = v;
   }
-  private get compactPending(): boolean {
-    return this.turnStream.compactPending;
-  }
-  private set compactPending(v: boolean) {
-    this.turnStream.compactPending = v;
-  }
-  private get compactPendingAt(): number {
-    return this.turnStream.compactPendingAt;
-  }
-  private set compactPendingAt(v: number) {
-    this.turnStream.compactPendingAt = v;
-  }
   private get watchdogFiredTurnId(): number | undefined {
     return this.turnStream.watchdogFiredTurnId;
   }
@@ -301,6 +289,7 @@ export class CodexAdapter
         kernel: this.kernel,
         turnSettlement: this.turnSettlement,
         usageProfile: opts.protocolProfile?.usage,
+        compactionProfile: opts.protocolProfile?.compaction,
         emitPlanUpdate: (turnId, entries: PlanEntry[]) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
         emitPlanDocument: (turnId, text) => this.kernel.ingest({ kind: 'plan.document', turnId, text }),
         emitUsageUpdate: (used, size) => this.kernel.ingest({ kind: 'usage.update', used, size }),
@@ -809,8 +798,7 @@ export class CodexAdapter
   async compact(): Promise<void> {
     try {
       await this.requireRpc().request('thread/compact/start', { threadId: this.threadId });
-      this.compactPending = true;
-      this.compactPendingAt = Date.now();
+      this.turnStream.markCompactRequested();
     } catch (err) {
       this.kernel.ingest({ kind: 'error', source: classifyError(err), message: `${L('压缩失败：', 'Compaction failed: ')}${errorMessage(err)}` });
       throw err;

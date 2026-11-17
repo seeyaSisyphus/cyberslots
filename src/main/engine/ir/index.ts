@@ -164,3 +164,21 @@ export {
   type UsageKernelState,
   type UsageKernelStepResult,
 } from './usageKernel';
+export {
+  CompactionKernelController,
+  createInitialCompactionState,
+  DEFAULT_COMPACTION_KERNEL_PROFILE,
+  formatCompactionCompletedTitle,
+  formatCompactionSummaryText,
+  reduceCompactionKernel,
+  type ActiveCompactionCard,
+  type CompactionCardAllocatorOptions,
+  type CompactionControlSignal,
+  type CompactionKernelControllerOptions,
+  type CompactionKernelSignal,
+  type CompactionKernelState,
+  type CompactionKernelStepResult,
+  type CompactionResetTarget,
+  type CompactionSignal,
+  type PendingMetricEnrich,
+} from './compactionKernel';

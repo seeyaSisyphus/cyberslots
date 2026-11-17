@@ -203,6 +203,7 @@ export class OmpAdapter
         fallback: this.runtimeSync.fallbackContextWindow,
       }),
       refreshUsage: (timeoutMs) => this.refreshContextUsage(undefined, timeoutMs),
+      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
     });
     this.subagentBatch = new OmpSubagentBatch({
       settledTools: this.settledTools,
