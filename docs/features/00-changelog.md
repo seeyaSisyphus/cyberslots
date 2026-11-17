@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（证据-内核架构 P1/P2 收口与合入 `main` —— 8 引擎方言字典 · `ProtocolProfile` · K1–K7 纯语义内核与模型化测试 · `FlightRecorder` · `journey` 与三端折叠对齐 · 保留 `kimi@2.6.2` 全部机制收敛，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md)）**：将 `refactor/evidence-kernel` 与 `main`（含 `6eae9f52`）完成合并收敛并合入 `main`（`1d474430`）。
+> - **① 方言与协议策略**：8 引擎接入 `DialectFrameCatalog` / `DialectCensusTracker` / `ProtocolProfile`（支持 `semver` 区间覆盖）与 `ENGINE_PROBATION_VERSIONS` 观察期分级；`engine-lifecycle-bypass-guard` 扩展至 IR 字面量与裸审计。
+> - **② 运行期取证**：`FlightRecorder` 在观察期与 dev 构建默认开有界脱敏内存缓冲（正常回合零写盘），命中 6 类异常触发器原子落盘并由 `incidentRegression.test.ts` 复现。
+> - **③ K1–K7 内核与回归**：`BackgroundLedger` v2、`TurnSettlementKernel`、`UsageKernel`、`CompactionKernel`、`RetryKernel`、`QuestionKernel`、`SubagentCardKernel` 配 `fast-check` 模型化测试与 `ShadowDualRunComparator` 落位 8 引擎；新增 8 引擎复合 `journey.test.ts` 与三端同源 `projectionParity.test.ts`。
+> - **④ 合入收敛**：保留 `kimi@2.6.2` 14 场景、`localTurn` 独立用量、多 `bgTurns`、`compact` 分槽、`notification` 收尾、子代理 `view.turnId` 迟到归属、`turnInvariant` `activity-after-idle` 与豁免及 recorder/replay 门禁；修 K7 `modelSource` 缺省与 OMP `compactCards.settleOpenOnDispose`（保留 `OMP_NO_TIMEOUT` 无回执已知缺口说明），消除 22+ 处测试私有旁路并将 `engine-compatibility-guard` 基线收紧为 132（`BP-ENG-014` 记次 5→6）。
+> - **⑤ 验证**：`1d474430` 全量 `test:full` **1591 通过 | 2 跳过（1593 文件）、17849 通过 | 25 跳过（17874 用例）**，0 失败；`main` 工作区 `npm run typecheck` 通过；定向 IR/P1（22 文件 92 例）、Kimi/不变量/OMP compact（7 文件 335 例）、认证与 parity（2 文件 54 例）、`kapSubagentEvents`/journey（4 文件 41 例）及前导 Antigravity/conformance（10 文件 460 例）全绿；recorder `--selftest`（26/26）及各脚本门禁通过。真实 Electron GUI 与 Kimi 2.6.2 真实 CLI **待用户实测**。
+> - **行为口诀**：**「差异全写进 Profile，状态全走 K1–K7 内核；异常靠 FlightRecorder 零写盘自证，合入主线先验全量」**。
+>
+> 最后更新：2026-11-18（**证据-内核架构 P1/P2 收口与合入 `main`** —— 8 引擎方言字典 · `ProtocolProfile` · K1–K7 内核与模型化测试 · `FlightRecorder` · `journey` 与三端投影 · 全量 17849 例通过并保留 `kimi@2.6.2` 机制收敛，待用户实测）
+
 > 🆕 **2026-11-17 追加（kimi 2.6.2 认证晋级 + 后台续跑/重叠回合机制收口 —— 回合态与用量按回合身份分槽 · 多续跑与 compact 分槽 · notification 起源续跑可结清 · 运行时不变量新增 `activity-after-idle` · 录制/回放续跑生命周期硬门禁，门禁设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md)、[04-features/04-343-engine-upgrade-conformance-and-certification-gate.md](04-features/04-343-engine-upgrade-conformance-and-certification-gate.md)）**：用户先要求派 Antigravity XAgent 只读审核 Kimi 后台续跑机制（返回 2 P0 / 4 P1 / 1 P2），随后要求「全部修复」。
 > - **① 回合法账分槽**：`TurnUsageAccumulator` 改为按 `localTurn` 索引（`turnUsages` Map + `resetTurnUsage` / `finishTurnUsage`），`addStepUsage` 与在途快照都带回合身份 —— 续跑不再清旧 prompt 的账，旧 prompt 收尾也不再吞续跑用量。
 > - **② 回合身份与多续跑**：`KapEventStreamHost` 的 `bgTurn` 单槽改为 `getBgTurns/setBgTurn/clearBgTurn`；`currentTurn(p)` 按「引擎回合号 → 已记绑定 → 显式 `localTurn` → 最新活跃回合」解析；`settled` 的 `active` 不再认领新回合；compact 仅在无打开 active/bg 时另起合成回合（旧 prompt 未退出则内联）；缺回合号不再用 `-1/-2` 哨兵。子代理视图固定记录创建时的 `turnId`，迟到过程流 / 终态 / usage 归创建回合。

@@ -1,5 +1,24 @@
 # 4.12 引擎层
 
+## 证据-内核架构 P1/P2 收口：方言字典 · `ProtocolProfile` · K1–K7 语义内核 · `FlightRecorder` 与全链回归（2026-11-18，架构升级与 `main` 合入收敛）
+
+**背景与目标**：将 8 引擎（claude / codex / opencode / kimi / omp / dsh / pi / antigravity）从适配器各自手写状态机、裸发 `EngineEvent` 升级为「方言解析层 → 数据化 `ProtocolProfile` → K1–K7 纯语义内核 → `TurnLifecycleKernel` → 三端同源折叠」的可证伪流水线，并将成果合入 `main`（`1d474430`）与 `kimi@2.6.2`（`6eae9f52`）收敛。
+
+**落地**：
+
+- **① 方言字典与漂移普查（`src/main/engine/ir/dialectCatalog.ts`）**：8 引擎各自建设方言目录（如 `src/main/engine/codex/dialect/` 与各引擎 `dialect.ts`）及 `DialectCensusTracker` / `diffDialectCensus`；非测试环境遇无效帧走 `defaultOnInvalidMode` 优雅降级记审计，测试环境 fail-closed 报错；`scripts/engine-lifecycle-bypass-guard.mjs` 扩至 IR 字面量与裸审计棘轮守卫。
+- **② 数据化策略 `ProtocolProfile` 与观察期分级（`src/main/engine/ir/protocolProfile.ts` / `src/main/engine/plugins/*.plugin.ts` / `src/main/engine/semver.ts` / `src/shared/engineCertification.ts`）**：7 大内核差异（`background` / `turnSettlement` / `usage` / `compaction` / `retry` / `question` / `subagentCard`）全部数据化为声明式 Profile，支持按 `semver` 区间求值 `versionOverrides`，内核内零引擎字面量分支；`engineCertification.ts` 补 `ENGINE_PROBATION_VERSIONS` / `certificationStatusFor` 观察期三态。
+- **③ 运行期飞行记录仪 `FlightRecorder`（`src/main/engine/runtimeWire/flightRecorder.ts` / `test/snapshot/incidentRegression.test.ts`）**：观察期与开发构建默认启用有界脱敏内存环形缓冲（正常回合零写盘），命中 6 类异常触发器（`invariant-violation` / `finalize-invariant` / `protocol-issue` / `watchdog-kill` / `adapter-exit` / `user-report`）时原子落盘 `<userData>/engine-wire/<session>-<stamp>/`，可由 `incidentRegression.test.ts` 经真实适配器原样复现。
+- **④ K1–K7 七大纯语义内核落位 8 引擎（`src/main/engine/ir/*Kernel.ts` + `*Kernel.model.test.ts` + `*ShadowParity.test.ts`）**：覆盖 K1 `BackgroundLedger` v2（`backgroundKernel.ts`）、K2 `TurnSettlementKernel`（`turnSettlementKernel.ts`）、K3 `UsageKernel`（`usageKernel.ts`，`turnUsage.ts` 收口为唯一数学真源）、K4 `CompactionKernel`（`compactionKernel.ts`）、K5 `RetryKernel`（`retryKernel.ts`）、K6 `QuestionKernel`（`questionKernel.ts`）与 K7 `SubagentCardKernel`（`subagentCardKernel.ts`）；配 `ShadowDualRunComparator` 与 `fast-check` 属性化模型测试。
+- **⑤ 复合 Journey 与三端折叠校验（`test/snapshot/journey.test.ts` / `test/snapshot/projectionParity.test.ts` / `test/snapshot/replay.ts`）**：`runJourneyPhases` 按能力面裁剪 `edit→background→subagent→question→steer→compact→resume` 串起 8 引擎全阶段回归；`assertBuildStreamProjection` 守住主进程 `messages` 与远程 `remoteMessages` 经 `buildStream` / `buildRenderItems` 的三端同构。
+- **⑥ `main` 合入与契约收敛（`1d474430`）**：完整保留 `main`（`6eae9f52`）Kimi 2.6.2 Conversation v1 14 场景、按 `localTurn` 独立用量、多 `bgTurns` 与 `compact` 分槽、`notification` idle 收尾、`view.turnId` 迟到归属、`turnInvariant` `session.status.activity-after-idle` 与豁免及 recorder/replay 统一门禁；修复 K7 `modelSource` 未定义不回填 `'engine'`、OMP `compactCards.settleOpenOnDispose('omp transport disposed')`（`engineCompatibilityCompact.test.ts` 29/29 通过，仍如实记录 `OMP_NO_TIMEOUT` 无回执已知缺口）、`test/engineParity.guard.ts` 迁至 `usageKernel.ts`、消除 22+ 处测试私有旁路并将 `engine-compatibility-guard` 基线收紧为 132（同类拆搬语义缺口计入 `BP-ENG-014`）。
+
+**关键文件**：`src/main/engine/ir/`、`src/main/engine/plugins/`、`src/main/engine/runtimeWire/flightRecorder.ts`、`src/main/engine/semver.ts`、`src/shared/engineCertification.ts`、`src/main/engine/{claude,codex,opencode,kimi,omp,dsh,pi,antigravity}/`、`test/snapshot/{journey,incidentRegression,projectionParity}.test.ts`。
+
+**验证**：合入提交 `1d474430` 在合并工作树跑 `npm run test:full` **1591 通过 | 2 跳过（1593 文件）、17849 通过 | 25 跳过（17874 用例）**，0 失败；合入 `main` 后主仓 `npm run typecheck` 四段 + 14 项静态守卫通过；定向复跑 IR/P1（22 文件 92 例）、Kimi/不变量/OMP compact（7 文件 335 例）、认证与 parity（2 文件 54 例）、`kapSubagentEvents` 与回归套（4 文件 41 例）及 Antigravity/conformance 前导套（10 文件 460 例）全绿；`engine-lifecycle-bypass-guard`、`engine-scenario-coverage --check`、`engine-evidence`/`engine-candidate-eval`/`engine-wire-recorder` `--selftest`（26/26）全绿。真实 Electron GUI 与 Kimi 2.6.2 真实 CLI **待用户实测**。
+
+**行为口诀**：**「差异全写进 Profile，状态全走 K1–K7 内核；异常靠 FlightRecorder 零写盘自证，合入主线先验全量」**。
+
 ## 引擎 CLI 升级排队永不收口：回合收尾收敛补齐 + 忙闸判据解耦 + 排队留痕（2026-11-11，功能设计遗漏收口，契约 336）
 
 **背景与根因**：用户截图反馈引擎设置页 kimi 一直「排队中（2.5.0 → 2.5.2）」并提示「该引擎有对话正在执行 — 已排队，回合结束后自动升级」，但当时没有任何 kimi 对话在跑；取消后重排仍是 `blockers: 1`。主进程实测（对忙闸下断点读 `LiveSession` 与消息库）定位到挡路者是一条**已归档、`status=idle`** 的 kimi 会话：`adapter` 活着，`starting` / `turnOpen` / `dispatching` / `steer` / `undo` / `goal` / `bgAlive` / `bgPending` 全绿，唯一为真的是「消息库里存在未终态工具卡」——该卡是 17:22:55 的 `TowerPlan`（`toolCallId` 全库只出现 1 次：引擎只发 `tool.call.started`、从未发 result 帧），所属回合 17:31:22 正常 `end_turn`，其后又跑完 69 个回合。
