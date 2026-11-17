@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（赛马泳道观感重构 + 放大弹层冲线态同源 —— 画布加宽 · 去分道竖线 · 泳道头双行 · 长指令默认折叠 · 窄栏子代理卡自适应 · `LaneZoom` 透传 `finished`，呈现层设计收敛 + 功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：
+> - **① 用户诉求**：三选手赛马截图反馈「每个泳道离得太近、有些拥挤，而且泳道太窄」，并追问「三选手和两选手的界面该怎么设计」；随后又报「已冲线的选手展开看怎么状态是『已停止』」。
+> - **② 判据**：布局拥挤属**呈现层设计收敛**（画布上限 / 栏距 / 分道线 / 头部排版 / 首屏长指令占位五处一起收敛）；展开弹层冲线态属**功能设计遗漏收口** —— `RaceLane` 的冲线判据是 `finished ?? !running`，原设计只让原位泳道带 `finished`，漏了 `LaneZoom` 这条同状态入口。
+> - **③ 落地**：① `RaceView.tsx` 的 `DualLanes` 与 `ArtifactsPreview.tsx` 三选手上限 `max-w-7xl` → `max-w-[1720px]`、栏距 `gap-4` → `gap-5`，两选手上限 `max-w-5xl` → `max-w-[1320px]`、栏距 → `gap-6`，并删除栏间 `w-px bg-line` 竖线；② `RaceLane.tsx` / `ArtifactsPreview.tsx` 泳道头改双行 —— 首行徽标 + 角色名 + 状态/控制簇，引擎·模型·思考档副标题独占第二行（`pl-8` + `truncate` + `Tip onlyOverflow`）；③ 新增 `stream/leaves/userBubbleCompactContext.ts`，`RaceLane` 以 Provider 注入窄道语义，`UserBubble.tsx` 对多行或 >120 字且无附件/选区的纯文本指令默认收成单行摘要条（`data-testid="race-prompt-collapsed"`，可展开/再收起），主对话零影响；④ `MessageItem.tsx` + `styles/index.css` 子代理卡壳加 `.subagent-card-shell`（`container-type: inline-size`）与 `.subagent-model-badge`，`≤500px` 限宽省略、`≤380px` 隐藏次要模型徽标；⑤ `LaneZoom` 新增 `finished?: boolean` 并透传给内部 `RaceLane`，`DualLanes` / `BuilderSection` / `RepairRoundView` 三个调用点同口径传入。
+> - **④ 回归锚点**：`RaceLane.test.tsx` 新增 2 例（副标题独占第二行 / 长指令折叠 + 展开 + 收起）；`LaneZoom.test.tsx` 新增 1 例（`running && finished` → 弹层显「已冲线」且无「已停止」，契约 591）。
+> - **⑤ 验证**：定向 `npx vitest run src/renderer/src/components/race/ test/streamKernel.imports.test.ts` **18 文件 / 188 例全绿**；`typecheck:web`（含全链静态守卫）与 `typecheck:tests` 通过；改动文件 `oxlint` 0 error / 0 warning；`scope:check` 本会话改动均在允许面内。按契约 417 **未跑全量**，呈现层观感**待用户实测**。
+> - **行为口诀**：**「宽屏吃满、分道靠留白；型号独占第二行，长指令先收一行；冲线标记从外层带进弹层」**。
+>
+> 最后更新：2026-11-17（**赛马泳道观感重构 + 放大弹层冲线态同源** —— 1720/1320 画布 · 去分道竖线 · 头部双行 · 长指令折叠 · `@container` 子代理卡 · `LaneZoom` 透传 `finished` · 契约 591 · 定向 188 例全绿，待用户实测）
+
 > 🆕 **2026-11-17 追加（桌面萌宠面屏星芒节奏舒缓 + 取消悬停放大本体 —— 三星 `2.4s` 缓慢交替 · 落差收敛 · 悬停本体只做一次性位移旋转并归零（消除 CSS `transform` 所有权竞争导致的还原跳帧），视觉体验收口 + 纯实现缺陷修复，详见 [index.md](index.md) 与 [04-features/04-28-desktop-pet.md](04-features/04-28-desktop-pet.md) §4.28.9）**：承接 2026-11-16 的悬停拉霸互动，用户实测后连提两条：「**现在机器人运行态屏幕里星芒闪烁太快了，频率和主程序一样**」、「**鼠标悬浮后欢迎效果就不需要放大机器人了吧，因为最终放大还原时会卡**」：
 > - **① 星芒放缓 + 振幅收敛（`resources/slotbot/pet.html`）**：`.run-star` 周期 `1.2s → 2.4s`、错峰 delay `-0.8s / -0.4s → -1.6s / -0.8s`；`star-pulse` 谷值 `opacity .16 / scale(.58) → .28 / scale(.76)`、峰值 `opacity 1 / scale(1.12) → .98 / scale(1)`。理由：主窗 `BrandSpinner` 是 12~16px 小图标，萌宠是 `100×96` 小窗里的黑玻璃大面积星芒 ——「品牌三星」语义保留，节奏按载体尺寸分档（属体验收口，周期仍满足契约 258 的 `≥0.8s` 地板）；气泡任务行的 `BrandSpinner` 稳定 `1.2s` 不变。
 > - **② 取消悬停放大、本体动作归零（同上）**：删除 `#stage.hover … transform: translateY(-2px) scale(1.03)` 静态规则，`pet-hover-slot` 去掉全部 `scale()` 与末尾停留位移，改为一次性俯仰微震（`1.8px`/歪 `1.6°` → `-3px`/歪 `-1°` → `0.5px`/歪 `0.3°` → 归零）。根因是静态 hover `transform` 与心境帧动画（`pet-run-bob` / `pet-await-bob` / `pet-analyze-sway`）抢同一属性，动画播完 / 移出 hover 时属性来源切换必然放大还原跳帧 —— 纯实现缺陷，拉杆下压回弹、面屏提亮与投币口金星全部保留。
