@@ -457,6 +457,7 @@ export class DshAdapter
       addTurnUsage: (raw, accOpts) => this.turnUsage.addRaw(raw, accOpts),
       addBackgroundUsage: (raw, accOpts) => this.backgroundUsage.addRaw(raw, accOpts),
       hydrateSubagent: (childId, callId, hOpts) => this.hydrateSubagent(childId, callId, hOpts),
+      subagentCardProfile: opts.protocolProfile?.subagentCard,
     });
     this.workflow = new DshWorkflowCoordinator({
       conn: () => this.host.conn(),

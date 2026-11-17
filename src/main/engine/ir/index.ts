@@ -214,3 +214,18 @@ export {
   type QuestionRecord,
   type QuestionSettleReason,
 } from './questionKernel';
+export {
+  DEFAULT_SUBAGENT_CARD_KERNEL_PROFILE,
+  SubagentCardKernelController,
+  buildSubagentMetaFromRecord,
+  createInitialSubagentCardState,
+  reduceSubagentCardKernel,
+  type SubagentCardControlSignal,
+  type SubagentCardKernelControllerOptions,
+  type SubagentCardKernelSignal,
+  type SubagentCardKernelState,
+  type SubagentCardKernelStepResult,
+  type SubagentCardModelSource,
+  type SubagentCardRecord,
+  type SubagentCardSignal,
+} from './subagentCardKernel';

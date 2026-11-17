@@ -19,6 +19,7 @@ import type { SubagentTranscriptEntry, ToolCallStatus } from '@shared/types';
 import { log } from '../../log/logger';
 import { acpToolStatus } from '../acp/acpWire';
 import type { BackgroundLedger } from '../backgroundLedger';
+import { SubagentCardKernelController, type SubagentCardKernelProfile } from '../ir';
 import type { ToolCardContentInput } from '../toolCard';
 import {
   acpSubagentConversationIds,
@@ -78,6 +79,7 @@ export interface AntigravitySubagentControllerHost {
   env?: () => NodeJS.ProcessEnv | undefined;
   pollMs: number;
   bindTimeoutMs: number;
+  subagentCardProfile?: SubagentCardKernelProfile;
 }
 
 interface CallProgressMeta {
@@ -105,11 +107,24 @@ export class AntigravitySubagentController {
     onProgress: (callId, progress) => this.emitCardProgress(callId, progress),
   }));
   private flushScheduled = false;
+  private _cardKernel: SubagentCardKernelController | undefined;
 
   constructor(private readonly hostRef: () => AntigravitySubagentControllerHost) {}
 
   private get host(): AntigravitySubagentControllerHost {
     return this.hostRef();
+  }
+
+  get cardKernel(): SubagentCardKernelController {
+    this._cardKernel ??= new SubagentCardKernelController(
+      this.host.subagentCardProfile ?? {
+        cardMode: 'snapshot',
+        closeDebounceMs: 0,
+        splitCardsSupported: false,
+        emitCancelOnInterrupt: true,
+      },
+    );
+    return this._cardKernel;
   }
 
   get hasBindingPending(): boolean {
@@ -166,6 +181,13 @@ export class AntigravitySubagentController {
           host.background.revoke(childId);
         }
       }
+      this.cardKernel.submit({
+        kind: 'subagent.signal',
+        phase: 'settled',
+        toolCallId: callId,
+        status,
+        emitFrame: false,
+      });
       this.clearIfNoPending();
       return;
     }
@@ -186,10 +208,27 @@ export class AntigravitySubagentController {
       for (const childId of added) host.background.register(childId, { title });
       this.recordCallChildren(callId, title, rawInput ?? {}, added);
       this.tailer.track(callId, added);
+      this.cardKernel.submit({
+        kind: 'subagent.signal',
+        phase: 'opened',
+        toolCallId: callId,
+        title,
+        isBackground: true,
+        transcriptIds: [...added],
+        emitFrame: false,
+      });
     } else if (frameChildIds.length === 0 && this.lifecycle.isBindingPending(callId)) {
       // 空回执没有 child 可登记：先占一条 `call:<id>`，让 backgroundPending 有
       // 可撤销/可结算的账，而不是一个永远无法 drain 的布尔值。
       this.ensurePlaceholder(callId, title);
+      this.cardKernel.submit({
+        kind: 'subagent.signal',
+        phase: 'opened',
+        toolCallId: callId,
+        title,
+        isBackground: true,
+        emitFrame: false,
+      });
     }
     this.clearIfNoPending();
     if (added.length > 0) this.scheduleFlush();
@@ -254,6 +293,18 @@ export class AntigravitySubagentController {
     for (const call of this.lifecycle.detachUnbound()) {
       // 用 terminated 快照收口占位，deferred completion 不会只看到 reset。
       this.settlePlaceholder(call.callId, call.title);
+      this.cardKernel.submit({
+        kind: 'subagent.signal',
+        phase: 'settled',
+        toolCallId: call.callId,
+        title: call.title,
+        status: 'completed',
+        isBackground: false,
+        receipt: true,
+        bgTracking: 'detached',
+        immediate: true,
+        emitFrame: false,
+      });
       host.upsertTool({
         toolCallId: call.callId,
         title: call.title,
@@ -324,6 +375,7 @@ export class AntigravitySubagentController {
           : {}),
       }, 'canceled');
     }
+    this.cardKernel.submit({ kind: 'subagent.control', op: 'cancel-all', forceEmit: false });
     log.warn('engine.antigravity', 'subagent dispatch interrupted', {
       active: active.length,
       unbound: unbound.length,
@@ -342,6 +394,7 @@ export class AntigravitySubagentController {
     this.buffered.clear();
     this.handled.clear();
     this.placeholders.clear();
+    this._cardKernel?.submit({ kind: 'subagent.control', op: 'reset' });
     this.flushScheduled = false;
   }
 
@@ -371,6 +424,21 @@ export class AntigravitySubagentController {
     const subagent = subagentViewOf(result.rawInput, {}, result.done ? 'completed' : 'in_progress');
     const primaryId = result.transcriptIds[0];
     const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: result.done ? 'settled' : 'progress',
+      toolCallId: result.callId,
+      title: result.title,
+      ...(result.done ? { status: 'completed', immediate: true, summary: result.text } : {}),
+      isBackground: !result.done,
+      receipt: false,
+      bgTracking: 'live',
+      transcriptIds: [...result.transcriptIds],
+      ...(sessionFile ? { sessionFile } : {}),
+      ...(progress?.line !== undefined ? { line: progress.line } : {}),
+      ...(progress?.transcript ? { transcript: progress.transcript } : {}),
+      emitFrame: false,
+    });
     this.host.upsertTool({
       toolCallId: result.callId,
       title: result.title,
@@ -420,6 +488,19 @@ export class AntigravitySubagentController {
     const primaryId = meta.transcriptIds[0];
     const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
     const subagent = subagentViewOf(meta.rawInput, {}, 'in_progress');
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'progress',
+      toolCallId: callId,
+      title: meta.title,
+      isBackground: true,
+      bgTracking: 'live',
+      transcriptIds: [...meta.transcriptIds],
+      ...(sessionFile ? { sessionFile } : {}),
+      ...(progress.line !== undefined ? { line: progress.line } : {}),
+      ...(progress.transcript ? { transcript: progress.transcript } : {}),
+      emitFrame: false,
+    });
     this.host.upsertTool({
       toolCallId: callId,
       title: meta.title,

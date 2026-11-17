@@ -54,6 +54,7 @@ import {
   CompactionKernelController,
   DialectCensusTracker,
   RetryKernelController,
+  SubagentCardKernelController,
   TurnLifecycleKernel,
   TurnSettlementController,
   type DialectCensusSnapshot,
@@ -235,6 +236,8 @@ export class PiAdapter
   /** 提问卡控制器（内核件 `lifecycle/questionFlowController`）：开卡 / 作答 / 收卡唯一真源。
    *  pi 的扩展 UI 是单对话框，应答同步回写引擎，控制器保证终态出口不擦答案。 */
   private readonly questions: QuestionFlowController<never>;
+  /** Pi 无原生子代理卡片（`supportsCards: false`），由共享内核统一显式宣告能力缺失。 */
+  private readonly subagentCards: SubagentCardKernelController;
   private readonly turnWatchdog: TurnWatchdog;
   /** 本回合是否已提示过「正文对不上」（一次/回合，防刷屏）。 */
   private streamRepairNoticed = false;
@@ -313,6 +316,15 @@ export class PiAdapter
     this.questions = new QuestionFlowController<never>({
       profile: opts.protocolProfile?.question,
     });
+    this.subagentCards = new SubagentCardKernelController(
+      opts.protocolProfile?.subagentCard ?? {
+        cardMode: 'snapshot',
+        closeDebounceMs: 0,
+        splitCardsSupported: false,
+        supportsCards: false,
+      },
+      this.kernel,
+    );
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin,
       (min) => this.onWatchdogFire(min),

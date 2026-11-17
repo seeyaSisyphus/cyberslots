@@ -17,7 +17,12 @@ import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
 import { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
-import type { BackgroundKernelProfile, CanonicalFrameSink } from '../ir';
+import {
+  SubagentCardKernelController,
+  type BackgroundKernelProfile,
+  type CanonicalFrameSink,
+  type SubagentCardKernelProfile,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
@@ -69,6 +74,7 @@ export interface CodexSubagentsHost {
   isDisposed(): boolean;
   requireRpc(): NdjsonRpc;
   backgroundProfile?: BackgroundKernelProfile;
+  subagentCardProfile?: SubagentCardKernelProfile;
 }
 
 export class CodexSubagents {
@@ -77,6 +83,8 @@ export class CodexSubagents {
   private readonly roleModels: Record<string, string> = {};
   private readonly pendingSubagentByModel = new Map<string, { b: UsageBreakdown; calls: number }>();
   private readonly bg: BackgroundLedger;
+  readonly cardKernel: SubagentCardKernelController;
+  private readonly pendingMissingTaskPromptIds = new Set<string>();
   private curMultiAgentVersion: CodexMultiAgentVersion | undefined;
   private subagentMetaFetch: Promise<void> | undefined;
   private readonly subagentMetaDone = new Set<string>();
@@ -95,6 +103,33 @@ export class CodexSubagents {
       },
       // retiredMax: 0 = 关闭 tombstone：codex 终态按线程 id 锚定（见 BackgroundLedger 注释）。
       host.backgroundProfile ?? { retiredMax: 0 },
+    );
+    this.cardKernel = new SubagentCardKernelController(
+      host.subagentCardProfile ?? {
+        cardMode: 'patch',
+        closeDebounceMs: 0,
+        splitCardsSupported: false,
+        defaultBackground: true,
+      },
+      (frame) => {
+        if (frame.kind !== 'tool.upsert') return;
+        if (frame.status === 'in_progress') return;
+        const missingTaskPrompt = this.pendingMissingTaskPromptIds.delete(frame.toolCallId);
+        const content = buildToolContent({
+          ...(frame.content?.text !== undefined ? { text: frame.content.text } : {}),
+          ...(missingTaskPrompt ? { taskPromptMissing: true } : {}),
+        });
+        this.host.toolCards.emitSettle(
+          {
+            turnId: frame.turnId,
+            toolCallId: frame.toolCallId,
+            mode: frame.mode ?? 'patch',
+            status: frame.status,
+            ...(content !== undefined ? { content } : {}),
+          },
+          { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
+        );
+      },
     );
   }
 
@@ -150,6 +185,8 @@ export class CodexSubagents {
       card.stream.cancel();
     }
     this.subagentCards.clear();
+    this.pendingMissingTaskPromptIds.clear();
+    this.cardKernel.submit({ kind: 'subagent.control', op: 'reset' });
     this.guardianThreads.clear();
     this.subagentMetaDone.clear();
     this.subagentMetaPending.clear();
@@ -382,6 +419,19 @@ export class CodexSubagents {
     };
     this.subagentCards.set(thread, card);
     log.debug('engine.codex', 'subagent card opened', { threadId: thread });
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'opened',
+      toolCallId: card.toolCallId,
+      turnId,
+      subagentId: thread,
+      title: L('子代理', 'Subagent'),
+      toolName: 'subagent',
+      isBackground: true,
+      ...(taskPrompt ? { taskPrompt: taskPrompt.taskPrompt, taskPromptTruncated: taskPrompt.taskPromptTruncated } : {}),
+      ...(meta?.model ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
+      emitFrame: false,
+    });
     this.host.emitTaskCardOpen({
       turnId,
       toolCallId: card.toolCallId,
@@ -473,6 +523,14 @@ export class CodexSubagents {
   private emitSubagentMeta(card: SubagentCard): void {
     if (this.host.isDisposed()) return;
     const showRole = card.role && card.role !== DEFAULT_AGENT_ROLE ? card.role : undefined;
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'meta',
+      toolCallId: card.toolCallId,
+      ...(card.model ? { model: card.model, modelSource: card.modelSource ?? 'engine' } : {}),
+      ...(showRole ? { agentType: showRole } : {}),
+      emitFrame: false,
+    });
     this.host.toolCards.emitOpen(
       {
         turnId: card.localTurnId,
@@ -494,6 +552,15 @@ export class CodexSubagents {
   private emitSubagentProgress(thread: string, frame: SubagentProgressFrame): void {
     const card = this.subagentCards.get(thread);
     if (!card) return;
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'progress',
+      toolCallId: card.toolCallId,
+      turnId: this.host.getTurnId(),
+      ...(frame.line !== undefined ? { line: frame.line } : {}),
+      ...(frame.transcript ? { transcript: frame.transcript } : {}),
+      emitFrame: false,
+    });
     this.host.toolCards.emitOpen(
       {
         turnId: this.host.getTurnId(),
@@ -617,19 +684,18 @@ export class CodexSubagents {
     this.subagentCards.delete(thread);
     log.debug('engine.codex', 'subagent card closed', { threadId: thread, status });
     const summary = card.textBuf.trim();
-    this.host.toolCards.emitSettle(
-      {
-        turnId: this.host.getTurnId(),
-        toolCallId: card.toolCallId,
-        mode: 'patch',
-        status,
-        content: buildToolContent({
-          text: summary ? summary : undefined,
-          ...(card.taskPromptSent ? {} : { taskPromptMissing: true }),
-        }),
-      },
-      { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
-    );
+    if (!card.taskPromptSent) {
+      this.pendingMissingTaskPromptIds.add(card.toolCallId);
+    }
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
+      toolCallId: card.toolCallId,
+      turnId: this.host.getTurnId(),
+      status: status === 'completed' || status === 'failed' || status === 'canceled' ? status : 'completed',
+      summary: summary ? summary : undefined,
+      immediate: true,
+    });
   }
 
   private countBackgroundAgent(agentThread: string, title?: string): void {

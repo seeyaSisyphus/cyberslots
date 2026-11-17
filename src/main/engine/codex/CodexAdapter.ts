@@ -268,6 +268,7 @@ export class CodexAdapter
         isDisposed: () => this.disposed,
         requireRpc: () => this.requireRpc(),
         backgroundProfile: opts.protocolProfile?.background,
+        subagentCardProfile: opts.protocolProfile?.subagentCard,
       },
       opts.subagentRoleModels,
     );

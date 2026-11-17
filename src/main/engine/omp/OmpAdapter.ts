@@ -242,6 +242,7 @@ export class OmpAdapter
       emitTaskToolCard: (input) => {
         this.kernel.ingest(decodeOmpTaskToolCardFrame(input));
       },
+      subagentCardProfile: opts.protocolProfile?.subagentCard,
     });
     this.controlPlane = new OmpControlPlane({
       kernel: this.kernel,

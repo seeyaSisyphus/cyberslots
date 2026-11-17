@@ -273,6 +273,7 @@ export class ClaudeAdapter
       emitBackgroundStatus: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
       backgroundProfile: opts.protocolProfile?.background,
       usageProfile: opts.protocolProfile?.usage,
+      subagentCardProfile: opts.protocolProfile?.subagentCard,
       finishTurn: (stopReason, startedAt, usage, durationMs) => this.finishTurn(stopReason, startedAt, usage, durationMs),
     });
 

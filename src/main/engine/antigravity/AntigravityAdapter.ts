@@ -454,6 +454,7 @@ export class AntigravityAdapter
       env: () => this.opts.env,
       pollMs: this.opts.transcriptPollMs ?? DEFAULT_TRANSCRIPT_POLL_MS,
       bindTimeoutMs: this.opts.subagentDispatchBindTimeoutMs ?? DEFAULT_SUBAGENT_BIND_TIMEOUT_MS,
+      subagentCardProfile: this.opts.protocolProfile?.subagentCard,
     }));
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin || DEFAULT_TURN_WATCHDOG_MIN,

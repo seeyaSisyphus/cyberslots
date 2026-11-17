@@ -18,6 +18,7 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { ompToolKind, ompToolTarget } from '@shared/ompTool';
 
 import { L } from '../../i18n';
+import { SubagentCardKernelController, type SubagentCardKernelProfile } from '../ir';
 import { SubagentStream, SUBAGENT_LINE_MAX, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent, type SettledTools } from '../toolCard';
 import { ompAudit } from './identity';
@@ -52,10 +53,21 @@ export interface OmpSubagentCoordinatorHost {
     status?: ToolCallStatus;
     content?: ToolCallContent;
   }) => void;
+  subagentCardProfile?: SubagentCardKernelProfile;
 }
 
 export class OmpSubagentCoordinator {
-  constructor(private readonly host: OmpSubagentCoordinatorHost) {}
+  readonly cardKernel: SubagentCardKernelController;
+
+  constructor(private readonly host: OmpSubagentCoordinatorHost) {
+    this.cardKernel = new SubagentCardKernelController(
+      host.subagentCardProfile ?? {
+        cardMode: 'patch',
+        closeDebounceMs: 0,
+        splitCardsSupported: true,
+      },
+    );
+  }
 
   async cancelSubagent(subagentId: string): Promise<boolean> {
     const transport = this.host.requireTransport();
@@ -580,6 +592,47 @@ export class OmpSubagentCoordinator {
       ...(text !== undefined ? { text } : {}),
       ...(extra.background !== undefined ? { background: extra.background } : {}),
       ...(extra.receipt !== undefined ? { receipt: extra.receipt } : {}),
+    });
+    const existingCard = this.cardKernel.getCard(view.cardId);
+    const isTerminalExtra =
+      extra.status === 'completed' || extra.status === 'failed' || extra.status === 'canceled';
+    const isReopenEpoch =
+      view.splitCard &&
+      existingCard !== undefined &&
+      existingCard.status !== 'in_progress' &&
+      view.runEpoch !== undefined &&
+      view.runEpoch > (existingCard.runEpoch ?? 0);
+    const phase: 'opened' | 'progress' | 'settled' = isTerminalExtra
+      ? 'settled'
+      : !existingCard || isReopenEpoch
+        ? 'opened'
+        : 'progress';
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase,
+      toolCallId: view.cardId,
+      turnId: view.turnId,
+      subagentId: view.id,
+      ...(isTerminalExtra ? { status: extra.status as 'completed' | 'failed' | 'canceled' } : {}),
+      ...(splitTitle !== undefined ? { title: splitTitle } : {}),
+      ...(subagent.agentType !== undefined ? { agentType: subagent.agentType } : {}),
+      ...(subagent.model !== undefined
+        ? { model: subagent.model, modelSource: subagent.modelSource ?? 'engine' }
+        : {}),
+      ...(subagent.ids ? { ids: subagent.ids } : {}),
+      ...(subagent.transcriptIds ? { transcriptIds: subagent.transcriptIds } : {}),
+      ...(subagent.sessionFile !== undefined ? { sessionFile: subagent.sessionFile } : {}),
+      ...(subagent.stats ? { stats: subagent.stats } : {}),
+      ...(subagent.runEpoch !== undefined ? { runEpoch: subagent.runEpoch } : {}),
+      ...(subagent.resultSource !== undefined ? { resultSource: subagent.resultSource } : {}),
+      ...(view.taskPrompt !== undefined ? { taskPrompt: view.taskPrompt } : {}),
+      ...(view.taskPromptTruncated !== undefined ? { taskPromptTruncated: view.taskPromptTruncated } : {}),
+      ...(view.line ? { line: view.line } : {}),
+      ...(extra.transcript && extra.transcript.length > 0 ? { transcript: extra.transcript } : {}),
+      ...(text !== undefined ? { summary: text } : {}),
+      ...(extra.background !== undefined ? { isBackground: extra.background } : {}),
+      ...(extra.receipt !== undefined ? { receipt: extra.receipt } : {}),
+      emitFrame: false,
     });
     this.host.emitTaskToolCard({
       turnId: view.turnId,

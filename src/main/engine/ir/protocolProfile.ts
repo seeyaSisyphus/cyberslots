@@ -140,6 +140,14 @@ export interface SubagentCardKernelProfile {
   readonly cardMode: 'patch' | 'snapshot';
   readonly closeDebounceMs: number;
   readonly splitCardsSupported: boolean;
+  /** 是否发射子代理任务卡（pi 无子代理机制设为 false，缺省 true）。 */
+  readonly supportsCards?: boolean;
+  /** 开卡时是否默认带 `background: true` 标记（缺省 false）。 */
+  readonly defaultBackground?: boolean;
+  /** 已结清子代理元数据/回执墓碑的有界保留上限（缺省 64）。 */
+  readonly boundedClosedMax?: number;
+  /** 中断 / 断开时是否对在途卡统一补发 `canceled` 终态帧（缺省 false）。 */
+  readonly emitCancelOnInterrupt?: boolean;
 }
 
 export interface ProtocolProfileBase {

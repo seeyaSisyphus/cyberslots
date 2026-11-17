@@ -1,0 +1,181 @@
+import { describe, expect, it } from 'vitest';
+import * as fc from 'fast-check';
+import {
+  SubagentCardKernelController,
+  createInitialSubagentCardState,
+  reduceSubagentCardKernel,
+  type SubagentCardKernelProfile,
+  type SubagentCardKernelSignal,
+} from './index';
+
+const PROFILE_VARIANTS: SubagentCardKernelProfile[] = [
+  { cardMode: 'patch', closeDebounceMs: 500, splitCardsSupported: false, supportsCards: true, boundedClosedMax: 64 },
+  { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: true, supportsCards: true, boundedClosedMax: 64 },
+  { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: true, defaultBackground: true },
+  { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: false },
+];
+
+const arbSignal: fc.Arbitrary<SubagentCardKernelSignal> = fc.oneof(
+  fc.record({
+    kind: fc.constant('subagent.signal' as const),
+    phase: fc.constant('opened' as const),
+    toolCallId: fc.constantFrom('sub-1', 'sub-2', 'split:0'),
+    turnId: fc.constantFrom(1, 2),
+    title: fc.constantFrom('Explore repo', 'Run suite'),
+    model: fc.option(fc.constantFrom('model-a', 'model-b'), { nil: undefined }),
+    modelSource: fc.constantFrom('engine' as const, 'configured' as const, 'inherited' as const),
+    isBackground: fc.boolean(),
+  }),
+  fc.record({
+    kind: fc.constant('subagent.signal' as const),
+    phase: fc.constant('meta' as const),
+    toolCallId: fc.constantFrom('sub-1', 'sub-2', 'split:0'),
+    model: fc.constantFrom('model-c', 'model-d'),
+    modelSource: fc.constantFrom('engine' as const, 'configured' as const, 'inherited' as const),
+  }),
+  fc.record({
+    kind: fc.constant('subagent.signal' as const),
+    phase: fc.constant('progress' as const),
+    toolCallId: fc.constantFrom('sub-1', 'sub-2', 'split:0'),
+    line: fc.constantFrom('', 'step 1', 'step 2'),
+  }),
+  fc.record({
+    kind: fc.constant('subagent.signal' as const),
+    phase: fc.constant('settled' as const),
+    toolCallId: fc.constantFrom('sub-1', 'sub-2', 'split:0'),
+    status: fc.constantFrom('completed' as const, 'failed' as const, 'canceled' as const),
+    summary: fc.constantFrom('done', 'err'),
+    immediate: fc.boolean(),
+  }),
+  fc.record({
+    kind: fc.constant('subagent.control' as const),
+    op: fc.constant('flush-due' as const),
+  }),
+  fc.record({
+    kind: fc.constant('subagent.control' as const),
+    op: fc.constant('cancel-all' as const),
+  }),
+);
+
+describe('SubagentCardKernel (K7) model property tests', () => {
+  it('enforces monotonic terminal transitions, supportsCards suppression, and empty line preservation', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...PROFILE_VARIANTS),
+        fc.array(arbSignal, { minLength: 1, maxLength: 35 }),
+        (profile, signals) => {
+          let state = createInitialSubagentCardState();
+          let clock = 1_000;
+          const terminalSeen = new Set<string>();
+          const nonEmptyLines = new Map<string, string>();
+
+          for (const sig of signals) {
+            clock += 200;
+            const res = reduceSubagentCardKernel(state, sig, profile, clock);
+            state = res.state;
+
+            if (profile.supportsCards === false) {
+              expect(res.frames).toEqual([]);
+              continue;
+            }
+
+            expect(state.settledOrder.length).toBeLessThanOrEqual(profile.boundedClosedMax ?? 64);
+
+            for (const frame of res.frames) {
+              if (frame.kind !== 'tool.upsert') continue;
+              expect(frame.mode).toBe(profile.cardMode);
+              expect(frame.toolKind).toBe('task');
+              expect(terminalSeen.has(frame.toolCallId)).toBe(false);
+              if (frame.status === 'completed' || frame.status === 'failed' || frame.status === 'canceled') {
+                terminalSeen.add(frame.toolCallId);
+              }
+            }
+
+            if (sig.kind === 'subagent.signal' && sig.phase === 'progress' && !terminalSeen.has(sig.toolCallId)) {
+              const rec = state.cards[sig.toolCallId];
+              if (rec) {
+                const prev = nonEmptyLines.get(sig.toolCallId);
+                if (prev !== undefined) {
+                  expect((rec.line ?? '').length).toBeGreaterThan(0);
+                }
+                if (rec.line && rec.line.length > 0) {
+                  nonEmptyLines.set(sig.toolCallId, rec.line);
+                }
+              }
+            }
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it('enforces debounced close timing via injected clockMs and modelSource precedence', () => {
+    let clock = 10_000;
+    const frames: Array<{ toolCallId: string; status?: string }> = [];
+    const ctrl = new SubagentCardKernelController(
+      { cardMode: 'patch', closeDebounceMs: 500, splitCardsSupported: false },
+      (f) => {
+        if (f.kind === 'tool.upsert') frames.push({ toolCallId: f.toolCallId, status: f.status });
+      },
+      { clock: { now: () => clock } },
+    );
+
+    ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'opened',
+      toolCallId: 'sub-db',
+      turnId: 1,
+      model: 'engine-model',
+      modelSource: 'engine',
+    });
+    ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'meta',
+      toolCallId: 'sub-db',
+      model: 'fallback-inherited',
+      modelSource: 'inherited',
+    });
+    expect(ctrl.getCard('sub-db')?.model).toBe('engine-model');
+
+    ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
+      toolCallId: 'sub-db',
+      status: 'completed',
+      summary: 'ok',
+    });
+    expect(frames.some((f) => f.status === 'completed')).toBe(false);
+
+    clock += 300;
+    ctrl.submit({ kind: 'subagent.control', op: 'flush-due' });
+    expect(frames.some((f) => f.status === 'completed')).toBe(false);
+
+    clock += 200;
+    ctrl.submit({ kind: 'subagent.control', op: 'flush-due' });
+    expect(frames.filter((f) => f.status === 'completed')).toHaveLength(1);
+  });
+
+  it('bounds closedMeta and settledOrder at boundedClosedMax and allows split-card runEpoch advance', () => {
+    const ctrl = new SubagentCardKernelController({
+      cardMode: 'patch',
+      closeDebounceMs: 0,
+      splitCardsSupported: true,
+      boundedClosedMax: 8,
+    });
+    for (let i = 0; i < 20; i++) {
+      const id = `card-${i}`;
+      ctrl.submit({ kind: 'subagent.signal', phase: 'opened', toolCallId: id, turnId: 1, model: `m-${i}` });
+      ctrl.submit({ kind: 'subagent.signal', phase: 'settled', toolCallId: id, status: 'completed' });
+    }
+    expect(ctrl.currentState.settledOrder).toHaveLength(8);
+    expect(Object.keys(ctrl.currentState.closedMeta)).toHaveLength(8);
+
+    // Split slot with higher runEpoch re-opens cleanly
+    ctrl.submit({ kind: 'subagent.signal', phase: 'opened', toolCallId: 'split-1', turnId: 1, runEpoch: 1 });
+    ctrl.submit({ kind: 'subagent.signal', phase: 'settled', toolCallId: 'split-1', status: 'completed', runEpoch: 1 });
+    const reopened = ctrl.submit({ kind: 'subagent.signal', phase: 'opened', toolCallId: 'split-1', turnId: 2, runEpoch: 2 });
+    expect(reopened.duplicateIgnored).toBe(false);
+    expect(reopened.frames).toHaveLength(1);
+  });
+});

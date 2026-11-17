@@ -488,6 +488,7 @@ export class KimiKapAdapter
         this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected),
       addStepUsage: (u, opts) => this.eventStream.addStepUsage(u, opts),
       backgroundProfile: opts.protocolProfile?.background,
+      subagentCardProfile: opts.protocolProfile?.subagentCard,
     });
     this.eventStream = new KapEventStream(
       {

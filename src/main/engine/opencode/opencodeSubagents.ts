@@ -7,7 +7,13 @@
  */
 
 import type { ToolCallContent, ToolCallStatus } from '@shared/types';
-import type { CanonicalFrameSink, DialectCensusTracker, WireDecodeResult } from '../ir';
+import {
+  SubagentCardKernelController,
+  type CanonicalFrameSink,
+  type DialectCensusTracker,
+  type SubagentCardKernelProfile,
+  type WireDecodeResult,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { ThinkSplitter } from '../thinkSplitter';
@@ -71,6 +77,7 @@ export interface OpencodeSubagentsHost {
   markStepUsage: () => void;
   onChildPermissionAsked: (childSessionId: string, permission: OpencodeDecodedPermissionAsked) => void;
   onChildFormEvent: (childSessionId: string, event: OpencodeDecodedFormEvent) => void;
+  subagentCardProfile?: SubagentCardKernelProfile;
 }
 export class OpencodeSubagents {
   readonly childSessions = new Map<string, ChildSubagentView>();
@@ -83,14 +90,57 @@ export class OpencodeSubagents {
   readonly childUsage = new Map<string, { b: UsageBreakdown; calls: number; model?: string }>();
   /** 子会话 parentID 待用锚点（`session.created` announce）。 */
   readonly pendingChildIds = new Map<string, string>();
+  readonly cardKernel: SubagentCardKernelController;
 
-  constructor(private readonly host: OpencodeSubagentsHost) {}
+  constructor(private readonly host: OpencodeSubagentsHost) {
+    this.cardKernel = new SubagentCardKernelController(
+      host.subagentCardProfile ?? {
+        cardMode: 'patch',
+        closeDebounceMs: 0,
+        splitCardsSupported: false,
+        emitCancelOnInterrupt: true,
+      },
+      (frame) => {
+        if (frame.kind !== 'tool.upsert') return;
+        if (frame.status === 'in_progress') {
+          this.host.toolCards.emitOpen({
+            turnId: frame.turnId,
+            toolCallId: frame.toolCallId,
+            mode: frame.mode ?? 'patch',
+            ...(frame.title !== undefined ? { title: frame.title } : {}),
+            ...(frame.toolName !== undefined ? { toolName: frame.toolName } : {}),
+            ...(frame.toolKind !== undefined ? { toolKind: frame.toolKind } : {}),
+            status: 'in_progress',
+            ...(frame.content !== undefined ? { content: frame.content } : {}),
+          });
+          return;
+        }
+        this.host.emitToolSingle({
+          turnId: frame.turnId,
+          toolCallId: frame.toolCallId,
+          ...(frame.title !== undefined ? { title: frame.title } : {}),
+          ...(frame.toolName !== undefined ? { toolName: frame.toolName } : {}),
+          ...(frame.toolKind !== undefined ? { toolKind: frame.toolKind } : {}),
+          status: frame.status ?? 'completed',
+          ...(frame.content !== undefined ? { content: frame.content } : {}),
+        });
+      },
+    );
+  }
 
   /** 登记一张刚开出的父任务卡（幂等；返回是否本次首开）。 */
   markOpened(callId: string, turnId: number): boolean {
     if (this.openedChildCards.has(callId)) return false;
     this.openedChildCards.add(callId);
     this.childCardTurn.set(callId, turnId);
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'opened',
+      toolCallId: callId,
+      turnId,
+      toolName: SUBAGENT_TOOL,
+      emitFrame: false,
+    });
     return true;
   }
 
@@ -136,19 +186,20 @@ export class OpencodeSubagents {
         meta.settled = true;
         this.host.settleBg({ key: view.toolCallId, title: meta.desc, onUnderflow: 'ignore' });
         const subagentMeta = this.subagentMetaFor(view.toolCallId, childId);
-        this.host.emitToolSingle({
-          turnId: meta.turnId,
+        this.cardKernel.submit({
+          kind: 'subagent.signal',
+          phase: 'settled',
           toolCallId: view.toolCallId,
+          turnId: meta.turnId,
           title: meta.desc?.trim() || SUBAGENT_TOOL,
           toolName: SUBAGENT_TOOL,
-          toolKind: 'task',
           status: 'completed',
-          content: buildToolContent({
-            receipt: false,
-            background: false,
-            text: L('子代理已结束（结果随后自动汇报）', 'Subagent finished (result follows)'),
-            ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
-          }),
+          summary: L('子代理已结束（结果随后自动汇报）', 'Subagent finished (result follows)'),
+          receipt: false,
+          isBackground: false,
+          immediate: true,
+          ...(subagentMeta.model ? { model: subagentMeta.model, modelSource: subagentMeta.modelSource ?? 'engine' } : {}),
+          ...(subagentMeta.stats ? { stats: subagentMeta.stats } : {}),
         });
       }
     }
@@ -285,6 +336,18 @@ export class OpencodeSubagents {
     const desc = input.description;
     const childId = this.childIdFor(callId);
     this.registerBackgroundCard(callId, turnId, desc, childId);
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'opened',
+      toolCallId: callId,
+      turnId,
+      title: desc?.trim() || name,
+      toolName: name,
+      subagentId: childId,
+      isBackground: true,
+      receipt: true,
+      emitFrame: false,
+    });
     this.host.toolCards.emitOpen({
       turnId,
       toolCallId: callId,
@@ -335,6 +398,20 @@ export class OpencodeSubagents {
       ...(promotedToBg ? { receipt: true, background: true } : {}),
       ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
     };
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: st === 'in_progress' ? 'opened' : 'settled',
+      toolCallId: callId,
+      turnId: effectiveBg?.turnId ?? turnId,
+      title: effectiveBg?.desc?.trim() || fallbackTitle || name,
+      toolName: name,
+      ...(st === 'in_progress' ? {} : { status: st as 'completed' | 'failed' | 'canceled', immediate: true }),
+      ...(promotedToBg ? { isBackground: true, receipt: true } : {}),
+      ...(subagentMeta.model ? { model: subagentMeta.model, modelSource: subagentMeta.modelSource ?? 'engine' } : {}),
+      ...(subagentMeta.stats ? { stats: subagentMeta.stats } : {}),
+      summary: resultText || output,
+      emitFrame: false,
+    });
     this.host.toolCards.emitUpsert({
       turnId: effectiveBg?.turnId ?? turnId,
       toolCallId: callId,
@@ -376,19 +453,20 @@ export class OpencodeSubagents {
       this.releaseChild(childId);
       this.host.settleBg({ key: callId, title: meta.desc, onUnderflow: 'ignore' });
       const subagentMeta = this.subagentMetaFor(callId, childId);
-      this.host.emitToolSingle({
-        turnId: meta.turnId,
+      this.cardKernel.submit({
+        kind: 'subagent.signal',
+        phase: 'settled',
         toolCallId: callId,
+        turnId: meta.turnId,
         title: meta.desc?.trim() || SUBAGENT_TOOL,
-        toolKind: 'task',
         toolName: SUBAGENT_TOOL,
         status: state === 'completed' ? 'completed' : state === 'error' ? 'failed' : 'canceled',
-        content: buildToolContent({
-          receipt: false,
-          background: false,
-          text: stripSubagentEnvelope(text) || text,
-          ...(Object.keys(subagentMeta).length ? { subagent: subagentMeta } : {}),
-        }),
+        summary: stripSubagentEnvelope(text) || text,
+        receipt: false,
+        isBackground: false,
+        immediate: true,
+        ...(subagentMeta.model ? { model: subagentMeta.model, modelSource: subagentMeta.modelSource ?? 'engine' } : {}),
+        ...(subagentMeta.stats ? { stats: subagentMeta.stats } : {}),
       });
       return;
     }
@@ -400,6 +478,14 @@ export class OpencodeSubagents {
     if (!this.openedChildCards.has(toolCallId) && !this.bgTaskCards.has(toolCallId)) return;
     const meta = this.subagentMetaFor(toolCallId, childId);
     if (!Object.keys(meta).length) return;
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'meta',
+      toolCallId,
+      ...(meta.model ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
+      ...(meta.stats ? { stats: meta.stats } : {}),
+      emitFrame: false,
+    });
     this.host.toolCards.emitOpen({
       turnId: this.bgTaskCards.get(toolCallId)?.turnId ?? this.childCardTurn.get(toolCallId) ?? this.host.getTurnId(),
       toolCallId,
@@ -424,15 +510,14 @@ export class OpencodeSubagents {
     for (const [callId, meta] of [...this.bgTaskCards]) {
       this.bgTaskCards.delete(callId);
       if (meta.settled) continue;
-      this.host.emitToolSingle({
-        turnId: meta.turnId,
+      this.cardKernel.submit({
+        kind: 'subagent.signal',
+        phase: 'cancelled',
         toolCallId: callId,
-        status: 'canceled',
-        content: buildToolContent({
-          receipt: false,
-          background: false,
-          text: L('后台任务随引擎进程停止而中断', 'Background task interrupted: the engine process stopped'),
-        }),
+        turnId: meta.turnId,
+        receipt: false,
+        isBackground: false,
+        summary: L('后台任务随引擎进程停止而中断', 'Background task interrupted: the engine process stopped'),
       });
     }
   }
@@ -449,6 +534,7 @@ export class OpencodeSubagents {
     this.childModels.clear();
     this.childUsage.clear();
     this.pendingChildIds.clear();
+    this.cardKernel.submit({ kind: 'subagent.control', op: 'reset' });
   }
 
   private addChildStepUsage(view: ChildSubagentView, t: OpencodeTokenBucket): void {
@@ -529,6 +615,15 @@ export class OpencodeSubagents {
   }
 
   private emitChildProgress(toolCallId: string, frame: SubagentProgressFrame): void {
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'progress',
+      toolCallId,
+      turnId: this.host.getTurnId(),
+      ...(frame.line !== undefined ? { line: frame.line } : {}),
+      ...(frame.transcript ? { transcript: frame.transcript } : {}),
+      emitFrame: false,
+    });
     this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId,
