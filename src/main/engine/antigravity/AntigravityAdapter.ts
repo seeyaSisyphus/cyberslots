@@ -45,7 +45,14 @@ import type {
   EngineAdapter,
   PromptPreparable,
 } from '../EngineAdapter';
-import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
+import {
+  DialectCensusTracker,
+  TurnLifecycleKernel,
+  type DialectCensusSnapshot,
+  type EmittedEventSink,
+  type ResolvedProtocolProfile,
+  type TurnSettlementController,
+} from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
@@ -128,7 +135,6 @@ import {
   decodeAntigravityModesFrame,
   decodeAntigravityPermissionRequestFrame,
   decodeAntigravityToolFrame,
-  decodeAntigravityTurnEndFrames,
 } from './antigravityWireDecoder';
 import { AntigravityTranscriptWatcher, DEFAULT_TRANSCRIPT_POLL_MS } from './antigravityTranscriptWatch';
 import {
@@ -279,6 +285,10 @@ export class AntigravityAdapter
   /** 自起回合内尚未终态的工具；静默收口前必须清空，避免长命令执行中被误判结束。 */
   private readonly liveToolIds = new Set<string>();
   private readonly selfResumedQuiet: SelfResumedQuiet;
+
+  private get turnSettlement(): TurnSettlementController {
+    return this.turnDriver.turnSettlement;
+  }
 
   private get turnId(): number {
     return this.turnDriver.turnId;
@@ -495,6 +505,7 @@ export class AntigravityAdapter
       core: this.core,
       kernel: this.kernel,
       watchdog: this.turnWatchdog,
+      turnSettlement: opts.protocolProfile?.turnSettlement,
       plugins: [transcriptSyncPlugin, backgroundCommandPlugin],
       onAdoptSelfResumed: (reason, nextTurnId) => {
         log.info('engine.antigravity', 'self-resumed turn adopted', { reason, nextTurnId });
@@ -502,22 +513,18 @@ export class AntigravityAdapter
       onCancelPermissions: (reason) => {
         if (reason === 'turn-end') this.cancelPendingRequests('turn-end');
       },
-      emitTurnEnd: (endCtx) => {
+      prepareTurnEnd: (endCtx) => {
         const error = this.turnError;
         this.turnError = undefined;
         this.emitUsageUpdate();
-        this.kernel.ingestAll(
-          decodeAntigravityTurnEndFrames({
-            turnId: endCtx.turnId,
-            stopReason: endCtx.stopReason,
-            selfResumed: endCtx.selfResumed,
-            backgroundPending: this.background.hasPending() || this.subagents.hasBindingPending,
-            ...(error === undefined ? {} : { error }),
-            ...(endCtx.usage === undefined ? {} : { usage: endCtx.usage }),
-            ...(endCtx.startedAt ? { durationMs: endCtx.durationMs } : {}),
-            resolvedModel: this.model || undefined,
-          }),
-        );
+        const pending = this.background.hasPending() || this.subagents.hasBindingPending;
+        const backgroundPending =
+          endCtx.selfResumed && endCtx.stopReason === 'background' ? pending : pending ? true : undefined;
+        return {
+          ...(error === undefined ? {} : { error }),
+          ...(backgroundPending === undefined ? {} : { backgroundPending }),
+          resolvedModel: this.model || undefined,
+        };
       },
     });
     this.commandsReady = new Promise<void>((resolve) => {

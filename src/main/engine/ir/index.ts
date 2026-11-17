@@ -115,3 +115,19 @@ export {
   type BackgroundStatusConclusion,
   type ExtendedBackgroundEvidence,
 } from './backgroundKernel';
+export {
+  TurnSettlementController,
+  computeSettleQuietDelayMs,
+  createInitialSettleWindowState,
+  createInitialTurnSettlementState,
+  isNoOpTurnEndSignal,
+  reduceTurnSettlement,
+  type ActiveTurnRecord,
+  type SettleWindowPhase,
+  type SettleWindowState,
+  type TurnBackgroundKind,
+  type TurnSettlementClock,
+  type TurnSettlementEvidence,
+  type TurnSettlementState,
+  type TurnSettlementStepResult,
+} from './turnSettlementKernel';

@@ -76,8 +76,11 @@ export class TurnOrdering {
   private readonly retiredTurnDrops = new Map<string, number>();
   private readonly retiredTurnInPlaceUpdates = new Map<string, number>();
 
-  constructor(private readonly host: TurnOrderingHost, private cancelQuiescenceTimeoutMs = 4_000) {}
-
+  constructor(
+    private readonly host: TurnOrderingHost,
+    private cancelQuiescenceTimeoutMs = 4_000,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
   setCancelQuiescenceTimeoutMs(timeoutMs: number): void {
     this.cancelQuiescenceTimeoutMs = timeoutMs;
   }
@@ -104,8 +107,24 @@ export class TurnOrdering {
     const owner = this.dispatchOwnerFor(sessionId, this.host.adapterEpoch(sessionId));
     const claimed = !!owner && !!ops?.some((op) => op.op === 'put' && op.id === owner.messageId && op.msg.turnId === event.turnId);
     if (claimed) this.dispatchOwners.delete(sessionId);
+    let source: TurnStartOwnership['source'];
+    if (owner) {
+      source = 'dispatch-owner';
+    } else if (event.origin === 'resume-replay') {
+      source = 'replay-unclaimed';
+    } else if (
+      event.origin === 'continuation' ||
+      event.origin === 'background' ||
+      event.origin === 'compaction' ||
+      event.origin === 'goal' ||
+      event.origin === 'subagent'
+    ) {
+      source = 'self-resumed';
+    } else {
+      source = starting ? 'replay-unclaimed' : 'self-resumed';
+    }
     return {
-      source: owner ? 'dispatch-owner' : starting ? 'replay-unclaimed' : 'self-resumed',
+      source,
       ...(claimed && owner ? { matchedMessageId: owner.messageId } : {}),
       ...(owner?.commandId ? { commandId: owner.commandId } : {}),
     };
@@ -114,7 +133,7 @@ export class TurnOrdering {
   armCancelQuiescence(sessionId: string, turnId: number): void {
     if (turnId <= 0 || this.cancelQuiescence.has(sessionId) || !this.host.turnOpen(sessionId)) return;
     const epoch = this.host.adapterEpoch(sessionId);
-    const startedAt = Date.now();
+    const startedAt = this.now();
     let resolveBarrier!: () => void;
     const promise = new Promise<void>((resolve) => {
       resolveBarrier = resolve;
@@ -132,7 +151,7 @@ export class TurnOrdering {
           sessionId,
           turnId,
           reason,
-          waitMs: Date.now() - startedAt,
+          waitMs: this.now() - startedAt,
         });
         resolveBarrier();
       },

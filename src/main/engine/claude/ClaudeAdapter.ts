@@ -46,9 +46,23 @@ import {
   DialectCensusTracker,
   reportProtocolIssue,
   TurnLifecycleKernel,
+  TurnSettlementController,
   type DialectCensusSnapshot,
   type EmittedEventSink,
+  type TurnSettlementKernelProfile,
 } from '../ir';
+
+const DEFAULT_CLAUDE_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
+  quietWindowMs: 2_000,
+  selfResumedQuietMs: 0,
+  noOpVerifyMs: 45_000,
+  supportsSpontaneousTurns: true,
+  spontaneousStopReason: 'background',
+  continuationFlagMode: 'held',
+  supportsNoOpReplayGuard: true,
+  watchdogKillStopReason: 'error',
+  settleOpenQuestionsOnTurnEnd: true,
+};
 import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { createStdioLineReader } from '../stdioLines';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -126,12 +140,25 @@ export class ClaudeAdapter
 {
   private child: ChildProcessWithoutNullStreams | undefined;
   private sessionId = '';
-  private turnId = 0;
   private disposed = false;
   private promptActive = false;
   private modelId: string;
   private resolvedModel: string | undefined;
-  private cancelRequested = false;
+
+  private get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+
+  private get cancelRequested(): boolean {
+    return this.turnSettlement.isCancelRequested();
+  }
+
+  private set cancelRequested(v: boolean) {
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: v ? 'cancel-requested' : 'cancel-cleared',
+    });
+  }
   private engineCapabilities = new Set<string>();
   private announcedMeta = false;
   private ownSessionId = false;
@@ -158,6 +185,7 @@ export class ClaudeAdapter
   });
 
   private readonly kernel: TurnLifecycleKernel;
+  private readonly turnSettlement: TurnSettlementController;
   readonly dialectCensus = new DialectCensusTracker('claude');
   private hasSpawnedOnce = false;
   private readonly toolCards: ToolCardController;
@@ -202,6 +230,10 @@ export class ClaudeAdapter
       },
     });
     this.toolCards = this.kernel.toolCards;
+    this.turnSettlement = new TurnSettlementController(
+      opts.protocolProfile?.turnSettlement ?? DEFAULT_CLAUDE_TURN_SETTLEMENT_PROFILE,
+      this.kernel,
+    );
 
     this.agentInit = new ClaudeAgentInit(
       {
@@ -357,6 +389,7 @@ export class ClaudeAdapter
     this.resultRouter = new ClaudeResultRouter(
       {
         kernel: this.kernel,
+        turnSettlement: this.turnSettlement,
         toolCards: this.toolCards,
         subagents: this.subagents,
         workflows: this.workflows,
@@ -650,6 +683,7 @@ export class ClaudeAdapter
     this.systemRouter.dispose();
     this.resultRouter.dispose();
     this.goalRuntime.dispose();
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     this.kernel.dispose({ settleOpenTurn: false });
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
@@ -670,16 +704,23 @@ export class ClaudeAdapter
       this.systemRouter.compactPromptActive =
         this.systemRouter.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
       this.systemRouter.compactStatusSeen = false;
-      const turnId = ++this.turnId;
+      const turnId = this.turnSettlement.turnId + 1;
+      const pendingCancel = this.cancelRequested;
       this.promptActive = true;
       this.systemRouter.resetOnTurnStart();
       this.goalRuntime.clearGoalCompletionTimer();
       this.messageRouter.resetOnTurnStart();
-      this.kernel.beginPrompt({ turnId });
+      this.kernel.beginPrompt({ turnId, emitFrames: false });
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'prompt-dispatched',
+        turnId,
+        exactTurnId: true,
+        origin: this.systemRouter.compactPromptActive ? 'compaction' : 'user',
+      });
       const content = this.buildUserContent(text, attachments);
       this.send({ type: 'user', message: { role: 'user', content } });
-      if (this.cancelRequested) {
-        this.cancelRequested = false;
+      if (pendingCancel) {
         this.sendInterrupt();
       }
     } finally {
@@ -689,7 +730,6 @@ export class ClaudeAdapter
       this.turnDone = () => {
         this.turnDone = undefined;
         this.promptActive = false;
-        if (!this.disposed) this.kernel.setStatus('idle');
         resolve();
       };
       this.watchdogPaused = false;
@@ -1023,11 +1063,13 @@ export class ClaudeAdapter
     this.goalRuntime.injectedTurnActive = true;
     this.systemRouter.resetOnInjectedTurnStart();
     this.subagents.settleBackgroundOnContinuation();
-    const turnId = ++this.turnId;
-    this.kernel.emitTurnStarted(turnId);
-    this.kernel.setStatus('running');
-    if (this.cancelRequested) {
-      this.cancelRequested = false;
+    const pendingCancel = this.cancelRequested;
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'spontaneous-started',
+      origin: 'continuation',
+    });
+    if (pendingCancel) {
       this.sendInterrupt();
     }
   }

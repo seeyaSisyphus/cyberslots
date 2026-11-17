@@ -285,6 +285,10 @@ function stripTurn1DurationMs(event: EngineEvent, turnId: number): EngineEvent {
     const { durationMs: _dropped, ...rest } = event;
     return rest;
   }
+  if (event.type === 'turn.started' && 'origin' in event) {
+    const { origin: _origin, ...rest } = event;
+    return rest;
+  }
   return event;
 }
 
@@ -431,7 +435,7 @@ async function runOpencodeScenario(scenario: string, cwd: string): Promise<Repla
     projectedForExpected.push(stripTurn1DurationMs(captured[i], 1));
   }
   for (let i = turn2Start; i < captured.length; i += 1) {
-    projectedForExpected.push(captured[i]);
+    projectedForExpected.push(stripTurn1DurationMs(captured[i], 1));
   }
 
   await driver.dispose({ waitForSettle: true });

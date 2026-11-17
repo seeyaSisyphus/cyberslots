@@ -18,9 +18,9 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   capability: ENGINE_CAPABILITIES.antigravity,
   certification: ENGINE_CERTIFIED_VERSIONS.antigravity,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative' },
     background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'] },
-    turnSettlement: { quietWindowMs: 2_000, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
+    turnSettlement: { quietWindowMs: 2_000, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
     usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
     compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false },
     retry: { ownership: 'client-chain', maxEngineAttempts: 0, supportsCancelRetry: false, retryableStopReasons: ['error'] },

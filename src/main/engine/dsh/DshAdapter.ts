@@ -55,7 +55,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { syntheticCardId } from '../toolCard';
-import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
+import { DialectCensusTracker, TurnLifecycleKernel, TurnSettlementController, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
@@ -84,7 +84,7 @@ import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
-import { classifyInboundFrame, type ResolvedProtocolProfile } from '../ir';
+import { classifyInboundFrame } from '../ir';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { DSH_SESSION_EVENT_CATALOG } from './dialect';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -115,7 +115,6 @@ import {
   decodeDshToolCallFrame,
   decodeDshToolCardFrame,
   decodeDshToolResultFrame,
-  decodeDshTurnEndedFrame,
   decodeDshUsageFrame,
 } from './dshWireDecoder';
 import { requestDshContinuation } from './dshContinuation';
@@ -254,7 +253,6 @@ export class DshAdapter
   readonly steerConfirmable = true;
 
   private sessionID = '';
-  private turnId = 0;
   /** 当前回合的**引擎**轮次号（`turn/start.turn` 回填）。与本地 `turnId` 自增
    *  计数**不是同一口径**：恢复既有会话时引擎轮次可以远大于适配器计数，故只能用
    *  它来判「这条事件属于当前回合」。 */
@@ -279,19 +277,27 @@ export class DshAdapter
   private catalogUnsub: (() => void) | undefined;
   /** **首次**命令目录拉取的落地信号（U1T-1 收口，契约 203；委托 `DshCommandsPlugins` 维护）。 */
   readonly commandsReady: Promise<void>;
-  private turnDone: (() => void) | undefined;
   /** 统一生命周期内核 + 工具卡控制器（开卡与终态均传显式 mode）。 */
   private readonly kernel: TurnLifecycleKernel;
   readonly dialectCensus = new DialectCensusTracker('dsh');
   private readonly toolCards: ToolCardController;
   private readonly turnWatchdog: TurnWatchdog;
-  private turnHadError = false;
-  /** 用户主动点停止 → cancel() 置 true，turnEnd aborted 据此报 cancelled。 */
-  private cancelRequested = false;
-  private turnStartedAt = 0;
-  /** 引擎自发回合包络标记（无 prompt 在途时出现的 turn/start）。 */
-  private spontaneous = false;
-  /** follow 流已见的最大日志 seq（-1 = 首次快照前；断线重连按 seq 去重补档）。 */
+  private readonly turnSettlement: TurnSettlementController;
+  private get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+  private get turnHadError(): boolean {
+    return this.turnSettlement.isErrorFlagged();
+  }
+  private get cancelRequested(): boolean {
+    return this.turnSettlement.isCancelRequested();
+  }
+  private get turnStartedAt(): number {
+    return this.turnSettlement.startedAtMs;
+  }
+  private get turnActive(): boolean {
+    return this.turnSettlement.isTurnActive();
+  }
   private lastSeq = -1;
   /** 已处理的 assistant-stream chunk 去重键（四元组见 protocol 的 assistantChunkKey）。
    *  实时帧没有 seq，同一 follow item 被传输层重放时只能靠该键识别。 */
@@ -408,6 +414,20 @@ export class DshAdapter
       { emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }) },
       opts.protocolProfile?.background ?? { pendingChannel: false },
     );
+    this.turnSettlement = new TurnSettlementController(
+      opts.protocolProfile?.turnSettlement ?? {
+        quietWindowMs: 2_000,
+        selfResumedQuietMs: 0,
+        noOpVerifyMs: 45_000,
+        supportsSpontaneousTurns: true,
+        spontaneousStopReason: 'background',
+        continuationFlagMode: 'spontaneous',
+        supportsNoOpReplayGuard: true,
+        watchdogKillStopReason: 'error',
+        settleOpenQuestionsOnTurnEnd: false,
+      },
+      this.kernel,
+    );
     this.railTasks = new DshRailTasks((frame) => this.kernel.ingest(frame));
     this.subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
     this.modelId = opts.modelId ?? '';
@@ -426,7 +446,7 @@ export class DshAdapter
       isDisposed: () => this.disposed,
       getSessionId: () => this.sessionID,
       getTurnId: () => this.turnId,
-      isTurnRunning: () => this.turnDone !== undefined,
+      isTurnRunning: () => this.turnActive,
       emitToolOpen: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame, 'patch')),
       emitToolSettle: (frame) => this.kernel.ingest(decodeDshToolCardFrame(frame, 'snapshot')),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
@@ -514,12 +534,7 @@ export class DshAdapter
       // server 进程退出 = 全部在途 workflow run 陪葬（永无 run-end）：账本归零广播，
       // 对齐 claude handleProcessExit 的收敛纪律（alive 残留会把活性守卫永久卡住）。
       this.subagentBackground.rollback();
-      if (this.turnDone) {
-        // `transient: true` + `code`：**回合中途 server 死亡是瞬时故障**（下次发送
-        // 自动重启续接，如本条文案所承诺）。不声明就会被文案里的「中断/interrupted」
-        // 命中原生终态黑名单 → 永不自动重试；更关键的是**它必须带标记**，否则会
-        // 覆盖掉看门狗强杀那条已标 transient 的 error（`turnError` 是单槽：
-        // 看门狗 kill → host.stop() → 本处理器再发一条 = 后发者胜）。
+      if (this.turnActive) {
         this.kernel.ingest(
           decodeDshErrorFrame({
             source: 'engine',
@@ -622,8 +637,8 @@ export class DshAdapter
     // turn.ended(cancelled) 并结算 prompt（旧实现在末尾直接 turnDone() 只解挂
     // Promise、不产终态，monitor 会永久看到 open turn）。cancelRequested 同时置位，
     // 让 finishTurn 的 cancelPendingSteers 结清 steer 台账。
-    if (this.turnDone) {
-      this.cancelRequested = true;
+    if (this.turnActive) {
+      this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
       this.finishTurn('cancelled');
     }
     this.disposed = true;
@@ -699,7 +714,7 @@ export class DshAdapter
     return requestDshContinuation({
       conn: () => this.host.conn(),
       sessionId: this.sessionID,
-      turnRunning: () => this.turnDone !== undefined,
+      turnRunning: () => this.turnActive,
       runTurn: (content) => this.runTurn(content),
       timeoutMs: DSH_CONTROL_TIMEOUT_MS,
       onError: (err) => log.warn('dsh', 'continueTurn failed', { sessionId: this.sessionID, err: errMsg(err) }),
@@ -708,7 +723,7 @@ export class DshAdapter
 
   /** steer 注入在途回合；无在途回合返回 false（SessionManager 改走排队）。 */
   async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
-    if (!this.turnDone || !this.sessionID) return false;
+    if (!this.turnActive || !this.sessionID) return false;
     const conn = this.host.conn();
     if (!conn) return false;
     const content = this.buildContent(text, attachments);
@@ -873,7 +888,7 @@ export class DshAdapter
 
   async cancel(): Promise<void> {
     if (!this.sessionID) return;
-    this.cancelRequested = true;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
     // 挂起审批/提问先拒掉：取消后引擎不再等待应答（opencode 先例）。
     for (const eventId of [...this.pendingApprovals]) this.answerPermission(eventId);
     for (const requestId of this.questions.pendingIds()) this.answerPermission(requestId);
@@ -982,7 +997,7 @@ export class DshAdapter
       // 厂商断连/进程更替时应答静默丢失，引擎永久停在等授权。
       .catch((err) => compatAudit.record('dsh', 'rejected-method', 'respond(approval)', err instanceof Error ? err.message : String(err)));
     this.kernel.ingest(decodeDshPermissionResolvedFrame(requestId, optionId, note?.trim()));
-    if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
+    if (this.turnActive) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
   }
 
   // -------------------------------------------------------------- events
@@ -1087,17 +1102,15 @@ export class DshAdapter
       case 'turnStart':
         // 无 prompt 在途的回合 = 引擎自发（队列里的 followup 起跑 / 他端驱动）
         // —— 合成回合包络，UI 不装死（opencode/kimi 同族处理）。
-        if (!this.turnDone) this.openSpontaneousTurn();
-        // 引擎轮次号是「事件属于哪个回合」的唯一权威口径（见字段注释）。
-        // 必须在 openSpontaneousTurn 之后落定（该函数会清上一回合的公告台账）。
+        if (!this.turnActive) this.openSpontaneousTurn();
         this.engineTurn = evt.turn;
         return;
       case 'turnEnd': {
         if (evt.errorMessage) {
-          this.turnHadError = true;
+          this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
           this.kernel.ingest(decodeDshErrorFrame({ turnId: this.turnId, source: 'provider', message: evt.errorMessage }));
         }
-        if (this.spontaneous) {
+        if (this.turnSettlement.isSpontaneous()) {
           this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'background', 'task');
           if (!this.disposed) this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
           return;
@@ -1109,12 +1122,12 @@ export class DshAdapter
         this.announceRetry(evt);
         return;
       case 'textDelta':
-        if (!this.turnDone || this.cancelRequested) return;
+        if (!this.turnActive || this.cancelRequested) return;
         this.noteLiveDelta('text', evt.attemptId, evt.text);
         this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'text', evt.text));
         return;
       case 'thinkingDelta':
-        if (!this.turnDone || this.cancelRequested) return;
+        if (!this.turnActive || this.cancelRequested) return;
         this.noteLiveDelta('thinking', evt.attemptId, evt.text);
         this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'thinking', evt.text));
         return;
@@ -1136,7 +1149,7 @@ export class DshAdapter
         // step 级 settlement（assistant/message）：实时帧丢档时的正文/usage 兜底。
         if (evt.usage && !this.liveUsageSeen) this.applyUsage(evt.usage);
         this.liveUsageSeen = false;
-        if (!this.turnDone || this.cancelRequested) return;
+        if (!this.turnActive || this.cancelRequested) return;
         if (!this.liveAttempt) {
           // 全程没收到实时帧（订阅晚于模型调用 / 丢档）：直接补发该 step 全文。
           if (evt.text) this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'text', evt.text));
@@ -1195,7 +1208,7 @@ export class DshAdapter
         // dsh 实证：workflow 工具父回合阻塞等 run.result，扇出子代理 30 分钟零父流事件
         // → 看门狗误判僵死 → session/cancel → run.cancel() → 整场 run 作废。
         if (evt.callId) this.turnWatchdog.holdTool(evt.callId);
-        if (!this.turnDone || this.cancelRequested) return;
+        if (!this.turnActive || this.cancelRequested) return;
         // 兜底 id 用 syntheticCardId（**跨适配器代唯一**）：`call-<turnId>-<name>` /
         // `result-<turnId>` 会在适配器代重建（局部 turnId 重计）后与历史卡逐字撞号，
         // 而消息折叠只按 toolCallId 认卡 → 新卡被并进旧卡（2026-10-02 压缩卡事故同族）。
@@ -1248,7 +1261,7 @@ export class DshAdapter
         // （`evt.images` 不在此列：早退时整张卡都被抑制，图片与结果正文同命运，不是图片
         //  独有的蒸发现象。）
         this.accountDroppedImages(evt.droppedImages, evt.callId);
-        if (!this.turnDone || this.cancelRequested) return;
+        if (!this.turnActive || this.cancelRequested) return;
         // 动态工作流的工具结算**不得**走通用收卡：
         //   · 已认领（run-start 到过）→ 运行树的终态由 `run-end` 权威写入，而 dsh 的
         //     `run-end` 在 finally 里先于工具结算落盘，且非 completed 一律 throw 成
@@ -1368,7 +1381,7 @@ export class DshAdapter
           if (this.pendingApprovals.size === 0 && this.questions.pendingCount() === 0) {
             this.turnWatchdog.resume();
           }
-          if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
+          if (this.turnActive) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
           return;
         }
         let finishedAny = false;
@@ -1416,10 +1429,10 @@ export class DshAdapter
         // `end_turn`、重试链不启动（假正常改判的第二处缺口，对齐 opencode 的
         // `session.error` 分支）。刻意**不**标 transient：本帧同时覆盖
         // session-not-found 这类需要用户改配置的终态。
-        if (this.turnDone) this.turnHadError = true;
+        if (this.turnActive) this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
         this.kernel.ingest(
           decodeDshErrorFrame({
-            turnId: this.turnDone ? this.turnId : undefined,
+            turnId: this.turnActive ? this.turnId : undefined,
             source: 'engine',
             code: 'event-stream-error',
             message: `dsh event stream error: ${evt.message}`,
@@ -1752,7 +1765,7 @@ export class DshAdapter
       this.questions.finishFlow(flow.uiId, { settleOutcome: 'cancelled', emitResolved: false });
       void this.host.respondEvent(flow.eventId, questionCancelOutcome()).catch(() => undefined);
       this.kernel.ingest(decodeDshPermissionResolvedFrame(requestId, optionId));
-      if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
+      if (this.turnActive) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
       return;
     }
     this.questions.recordAnswer(
@@ -1787,7 +1800,7 @@ export class DshAdapter
       // 传输层抛错此前**完全不可见**（协议拒绝已留痕、链路失败没有）——
       // 厂商断连/进程更替时应答静默丢失，引擎永久停在等授权。
       .catch((err) => compatAudit.record('dsh', 'rejected-method', 'respond(question)', err instanceof Error ? err.message : String(err)));
-    if (this.turnDone) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
+    if (this.turnActive) this.kernel.ingest(decodeDshSessionStatusFrame('running'));
   }
 
   // --------------------------------------------------------- turn plumbing
@@ -1795,33 +1808,25 @@ export class DshAdapter
   /** 共享回合生命周期：RPC 响应只作准入/错误通道 — resolve 以 follow 流的
    *  turn/end 为准（防时序卡死队列，opencode 同构）。 */
   private async runTurn(content: Array<Record<string, unknown>>): Promise<void> {
-    if (this.spontaneous) this.finishTurn('background', 'task');
-    const turnId = ++this.turnId;
-    // 新回合的引擎轮次号要等 turn/start 回填；旧值必须清掉，否则迟到重试帧可能
-    // 撞上上一回合的号而被误认成「本回合」。
+    if (this.turnSettlement.isSpontaneous()) this.finishTurn('background', 'task');
     this.engineTurn = undefined;
     this.retryAnnounced.clear();
-    this.turnHadError = false;
-    this.cancelRequested = false;
     this.terminalToolCalls.clear();
     this.toolCards.clear();
     this.turnUsage.reset();
     this.lastCallTotal = 0;
-    this.turnStartedAt = Date.now();
-    // 回合起点清实时台账：attemptId 由服务端按会话计数（重启后重号），
-    // 跨回合沿用旧账只会在前缀比对上误判。
     this.liveAttempt = undefined;
     this.liveUsageSeen = false;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+    const turnId = this.turnId;
     this.kernel.beginPrompt({ turnId });
 
     try {
-      const done = new Promise<void>((resolve) => {
-        this.turnDone = resolve;
-      });
+      const done = this.turnSettlement.createPromptWaiter();
       this.turnWatchdog.arm();
       const conn = this.host.conn();
       if (!conn) {
-        this.turnHadError = true;
+        this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
         this.kernel.ingest(
           decodeDshErrorFrame({
             turnId,
@@ -1836,8 +1841,7 @@ export class DshAdapter
       void queueDshPromptWithWriterRecovery(conn, this.sessionID, content, () => this.host.reclaimOrphanedServers(), DSH_CONTROL_TIMEOUT_MS)
         .then((call) => {
           if (call.ok) return;
-          // 准入失败即报错收尾，不等看门狗。
-          this.turnHadError = true;
+          this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
           this.kernel.ingest(
             decodeDshErrorFrame({
               turnId,
@@ -1848,7 +1852,7 @@ export class DshAdapter
           this.finishTurn('error');
         })
         .catch((err) => {
-          this.turnHadError = true;
+          this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
           this.kernel.ingest(
             decodeDshErrorFrame({
               turnId,
@@ -1861,9 +1865,7 @@ export class DshAdapter
       await done;
     } finally {
       this.turnWatchdog.disarm();
-      this.turnDone = undefined;
-      // 回合收尾 = 在途 steer 的确认/撤回窗口结束：唤醒等待者并清账。
-      // 取消收尾已在 finishTurn 发 steer.cancelled；其余收尾不猜消费结果。
+      this.turnSettlement.resolvePromptWaiter();
       for (const pending of this.pendingSteer.values()) {
         pending.wakeReason = 'unknown';
         pending.wake?.();
@@ -1876,8 +1878,7 @@ export class DshAdapter
   /** 看门狗火灾 = 连续 min 分钟无本会话 follow 事件。尽力 session/cancel 唤回
    * （不设 cancelRequested —— 看门狗中止 ≠ 用户停止，赛马可自动重试）。 */
   private onTurnWatchdogFire(min: number): void {
-    if (!this.turnDone) return;
-    log.warn('dsh', 'turn watchdog fired — no follow activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
+    if (!this.turnActive) return;
     this.kernel.ingest(
       decodeDshErrorFrame({
         turnId: this.turnId,
@@ -1895,8 +1896,7 @@ export class DshAdapter
 
   /** 宽限期满仍不收尾 → 重启共享 server（onExit 广播自动收尾本回合）。 */
   private onTurnWatchdogKill(): void {
-    if (!this.turnDone) return;
-    log.warn('dsh', 'cancel failed to recover the turn — restarting shared dsh server', { sessionId: this.sessionID });
+    if (!this.turnActive) return;
     this.kernel.ingest(
       decodeDshErrorFrame({
         turnId: this.turnId,
@@ -1929,7 +1929,7 @@ export class DshAdapter
       delayMs: evt.delayMs,
       failureCode: evt.failureCode,
     });
-    if (!this.turnDone) return;
+    if (!this.turnActive) return;
     // 用**引擎**轮次号判归属（本地 turnId 与引擎轮次在恢复会话后不同步）；号未回填
     // 时只按「回合在跑」放行 —— 宁可多报一条，也不让重试再次静默。
     if (this.engineTurn !== undefined && evt.turn !== this.engineTurn) return;
@@ -1952,27 +1952,23 @@ export class DshAdapter
 
   /** 引擎自发回合（无 prompt 在途的 turn/start）：合成回合包络。 */
   private openSpontaneousTurn(): void {
-    if (this.turnDone || this.disposed) return;
-    this.turnHadError = false;
-    this.cancelRequested = false;
+    if (this.turnActive || this.disposed) return;
     this.terminalToolCalls.clear();
     this.toolCards.clear();
     this.turnUsage.reset();
     this.lastCallTotal = 0;
-    this.turnStartedAt = Date.now();
     this.liveAttempt = undefined;
     this.liveUsageSeen = false;
-    this.spontaneous = true;
-    const turnId = ++this.turnId;
     this.engineTurn = undefined;
     this.retryAnnounced.clear();
-    this.kernel.emitTurnStarted(turnId);
-    this.kernel.setStatus('running');
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'spontaneous-started',
+      origin: 'background',
+      backgroundKind: 'task',
+    });
     this.turnWatchdog.arm();
-    // finishTurn 的收尾回调 = runTurn finally 的等价物（回收看门狗）。
-    this.turnDone = () => this.turnWatchdog.disarm();
   }
-
   /** 主进程解析到的窗口下发（见 `EngineAdapter.setContextWindow`）：兜底
    *  `request/context` 帧未到（或该帧的 contextWindow 被剥掉）的空窗期 ——
    *  引擎自报（`requestContext` 分支）优先级更高，到达即覆盖本值。 */
@@ -2013,57 +2009,26 @@ export class DshAdapter
   }
 
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
-    const done = this.turnDone;
-    if (!done) return;
-    // 回合收尾：未答提问显式结清（未答 → skipped，已答按答案结算），清索引 ——
-    // 不允许 pending 悬空（契约 521）。卡面由 turn.ended 折叠统一收口，不额外发事件。
+    if (!this.turnSettlement.isTurnActive()) return;
+    this.turnWatchdog.disarm();
     this.questions.settleOpen('turn-end');
-    this.turnDone = undefined;
-    this.spontaneous = false;
     this.engineTurn = undefined;
     this.retryAnnounced.clear();
     if (stopReason === 'cancelled') this.cancelPendingSteers();
-    // goal 活跃时的引擎自发回合不是链终点：即使调用方统一传了 task，也必须
-    // 标成 undefined（与 claude/kimi/codex 同口径），否则外层折叠会在每个
-    // goal 轮次之间提前收口。goal 完成/无 goal 才落 task/goal-idle。
-    const effectiveBackgroundKind =
-      backgroundKind === 'task'
-        ? this.goalSnapshot
-          ? this.goalSnapshot.status === 'active'
-            ? undefined
-            : 'goal-idle'
-          : 'task'
-        : backgroundKind;
-    // DSH TokenUsage：input 三桶互斥（billed input = 三者之和），reasoning 已
-    // 折进 output（deepseek completion_tokens ⊇ reasoning_tokens；pi-ai 同样
-    // folded —— dsh 自身 token-meter 投影也只加四桶）——归一成 codex 语义：
-    // inputTokens = 总输入（含缓存），cachedInputTokens 为其子集，outputTokens
-    // 原样透传（含 reasoning，与费用层按 output 价计费的口径一致）。
-    // 本回合一次 usage 都没进账（零调用 = 零累计，见 applyUsage）时 `finish()`
-    // 返回 undefined —— 与原先的 `hadUsage = turnApiCalls > 0` 逐字节等价。
     this.syncUsageContext();
     const usage = this.turnUsage.finish();
-    this.kernel.ingest(
-      decodeDshTurnEndedFrame({
-        turnId: this.turnId,
-        stopReason,
-        backgroundKind: effectiveBackgroundKind,
-        // 自发 task/goal-idle 回合是用户可见的阶段回答；必须产 turn_end，
-        // 否则消息层没有阶段边界，多阶段任务链无法收进外层 Worked for。
-        // error 回合仍走「不产统计行」的全局口径（错误卡本身已可见）。
-        ...(stopReason === 'background' && (backgroundKind === 'task' || backgroundKind === 'goal-idle')
-          ? { showStats: true as const }
-          : {}),
-        usage,
-        durationMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined,
-        // 与其它引擎同口径：后台账本仍有存活/待接续时不得判链终点。
-        backgroundPending: this.bg.hasPending(),
-        resolvedModel: this.routed ? `${this.routed.provider}/${this.routed.model}` : undefined,
-      }),
-    );
-    done();
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
+      stopReason,
+      ...(backgroundKind !== undefined ? { backgroundKind } : {}),
+      ...(this.goalSnapshot ? { activeGoal: this.goalSnapshot.status === 'active' } : {}),
+      usage,
+      backgroundPending: this.bg.hasPending(),
+      resolvedModel: this.routed ? `${this.routed.provider}/${this.routed.model}` : undefined,
+      emitIdle: false,
+    });
   }
-
   /**
    * DSH 会话存在性探针。**只有服务端明确返回 null 才算不存在**。
    *
@@ -2327,7 +2292,7 @@ export class DshAdapter
     const thinkingTail = suffixOf(thinking, live.thinking);
     live.text = text;
     live.thinking = thinking;
-    if (!this.turnDone || this.cancelRequested) return;
+    if (!this.turnActive || this.cancelRequested) return;
     if (textTail) this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'text', textTail));
     if (thinkingTail) this.kernel.ingest(decodeDshStreamDeltaFrame(this.turnId, 'thinking', thinkingTail));
   }

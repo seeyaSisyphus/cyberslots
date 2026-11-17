@@ -31,7 +31,7 @@ import type {
 import type { DialectCensusSnapshot } from '../ir/dialectCatalog';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import { TurnLifecycleKernel, TurnSettlementController, type EmittedEventSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import type { UsageBreakdown } from '../turnUsage';
 import { L } from '../../i18n';
@@ -146,23 +146,21 @@ export class CodexAdapter
   private spawnError: Error | undefined;
   private threadId = '';
   private activeCodexTurnId = '';
-  private turnId = 0;
   private disposed = false;
   private modelId: string;
   private mode: PermissionMode;
   private plan: boolean;
-  private turnDone: (() => void) | undefined;
   /** 活性看门狗：回合内连续 N 分钟零协议事件判僵死（interrupt 唤回→杀树）。 */
   private readonly turnWatchdog: TurnWatchdog;
   /** 本进程死于看门狗强杀：exit 走静默收尾（火灾时已报错，不重复）。 */
   private watchdogKilling = false;
-  /** 引擎自发回合（goal continuation / compact / review）进行中标记 —
-   *  这类回合不经 prompt() 发起，此前完全隐身：状态不推进、结束事件被吞，
-   *  UI 会卡在「执行中/等待授权」且中止看似无效。 */
-  private backgroundTurnActive = false;
-  /** 中止点在 turn id 未就绪的空窗期（turn/start 响应未回）— 记账，
-   *  id 一到立即补发 turn/interrupt，否则那一下停止等于白点。 */
-  private cancelRequested = false;
+  private readonly turnSettlement: TurnSettlementController;
+  private get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+  private get cancelRequested(): boolean {
+    return this.turnSettlement.isCancelRequested();
+  }
   private readonly stderrTail: string[] = [];
   /** 看门狗中止标记（契约 349）在 turnStream 中维护；此处保留薄转发属性供单测桩读/写。 */
   private get turnApiCalls(): number {
@@ -232,6 +230,20 @@ export class CodexAdapter
       },
     });
     this.toolCards = this.kernel.toolCards;
+    this.turnSettlement = new TurnSettlementController(
+      opts.protocolProfile?.turnSettlement ?? {
+        quietWindowMs: 8_000,
+        selfResumedQuietMs: 0,
+        noOpVerifyMs: 45_000,
+        supportsSpontaneousTurns: true,
+        spontaneousStopReason: 'background',
+        continuationFlagMode: 'spontaneous',
+        supportsNoOpReplayGuard: true,
+        watchdogKillStopReason: 'error',
+        settleOpenQuestionsOnTurnEnd: false,
+      },
+      this.kernel,
+    );
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
     this.plan = opts.planMode === true;
@@ -274,7 +286,7 @@ export class CodexAdapter
     this.interactions = new CodexInteractions({
       kernel: this.kernel,
       getTurnId: () => this.turnId,
-      isTurnRunning: () => Boolean(this.turnDone) || this.backgroundTurnActive,
+      isTurnRunning: () => this.turnSettlement.isTurnActive(),
       isDisposed: () => this.disposed,
       isUnattended: () => Boolean(this.opts.unattended),
       feedWatchdog: () => this.turnWatchdog.feed(),
@@ -287,6 +299,7 @@ export class CodexAdapter
     this.turnStream = new CodexTurnStream(
       {
         kernel: this.kernel,
+        turnSettlement: this.turnSettlement,
         emitPlanUpdate: (turnId, entries: PlanEntry[]) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
         emitPlanDocument: (turnId, text) => this.kernel.ingest({ kind: 'plan.document', turnId, text }),
         emitUsageUpdate: (used, size) => this.kernel.ingest({ kind: 'usage.update', used, size }),
@@ -296,7 +309,6 @@ export class CodexAdapter
         getCwd: () => this.opts.cwd,
         getThreadId: () => this.threadId,
         getTurnId: () => this.turnId,
-        incrementTurnId: () => ++this.turnId,
         getModelId: () => this.modelId,
         setModelId: (model) => {
           this.modelId = model;
@@ -305,19 +317,7 @@ export class CodexAdapter
         setActiveCodexTurnId: (id) => {
           this.activeCodexTurnId = id;
         },
-        hasTurnDone: () => Boolean(this.turnDone),
-        completeTurn: () => this.turnDone?.(),
-        isBackgroundTurnActive: () => this.backgroundTurnActive,
-        onBackgroundTurnStart: () => {
-          this.backgroundTurnActive = true;
-        },
-        onBackgroundTurnEnd: () => {
-          this.backgroundTurnActive = false;
-        },
         isDisposed: () => this.disposed,
-        setCancelRequested: (v) => {
-          this.cancelRequested = v;
-        },
         flushPendingCancel: () => this.flushPendingCancel(),
         feedWatchdog: () => this.turnWatchdog.feed(),
         holdTool: (id) => this.turnWatchdog.holdTool(id),
@@ -380,13 +380,14 @@ export class CodexAdapter
         this.watchdogKilling = false;
         this.child = undefined;
         log.warn('engine.codex', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
-        if (this.turnDone) {
-          this.kernel.emitTurnEnded({
-            turnId: this.turnId,
+        if (this.turnSettlement.isTurnActive()) {
+          this.turnSettlement.submit({
+            kind: 'turn.settlement',
+            op: 'turn-finished',
             stopReason: 'error',
             backgroundPending: this.subagents.hasPendingBackground(),
+            emitIdle: false,
           });
-          this.turnDone();
         }
         this.kernel.setStatus('error', 'engine-exited');
         return;
@@ -403,13 +404,14 @@ export class CodexAdapter
         code: 'process exited unexpectedly',
         message: `${L('codex 进程意外退出', 'codex process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${this.stderrTail.slice(-8).join('\n')}`,
       });
-      if (this.turnDone) {
-        this.kernel.emitTurnEnded({
-          turnId: this.turnId,
+      if (this.turnSettlement.isTurnActive()) {
+        this.turnSettlement.submit({
+          kind: 'turn.settlement',
+          op: 'turn-finished',
           stopReason: 'error',
           backgroundPending: this.subagents.hasPendingBackground(),
+          emitIdle: false,
         });
-        this.turnDone();
       }
       this.kernel.setStatus('error', 'engine-exited');
     });
@@ -572,8 +574,7 @@ export class CodexAdapter
     this.interactions.dispose();
     this.kernel.dispose({ settleOpenTurn: false });
     this.rpc?.close('disposed');
-    this.turnDone?.();
-    this.turnDone = undefined;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     const child = this.child;
     if (child) {
       killEngineTree(child);
@@ -614,13 +615,17 @@ export class CodexAdapter
 
   private async runTurn(input: Json[], effort?: string): Promise<void> {
     const rpc = this.requireRpc();
-    const turnId = ++this.turnId;
     this.toolCards.clear();
     this.turnStream.resetTurnCounters();
-    const promptHandle = this.kernel.beginPrompt({ turnId, emitFrames: false });
-    this.kernel.emitTurnStarted(turnId);
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'prompt-dispatched',
+      origin: 'user',
+      preemptSpontaneous: false,
+    });
+    const turnId = this.turnId;
+    this.kernel.beginPrompt({ turnId, emitFrames: false });
     this.subagents.settleBackgroundLedgerOnTurnStart();
-    this.kernel.setStatus('running');
 
     const policies = resolvePolicies(this.mode, this.plan);
     const params: Json = {
@@ -634,9 +639,7 @@ export class CodexAdapter
     if (collaborationMode) params.collaborationMode = collaborationMode;
 
     try {
-      const done = new Promise<void>((resolve) => {
-        this.turnDone = resolve;
-      });
+      const done = this.turnSettlement.createPromptWaiter();
       this.turnWatchdog.arm();
       const res = await rpc.request<Json>('turn/start', params);
       const turn = res.turn as Json | undefined;
@@ -645,18 +648,24 @@ export class CodexAdapter
       await done;
     } catch (err) {
       this.kernel.ingest({ kind: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
-      promptHandle.settle('error', { backgroundPending: this.subagents.hasPendingBackground() });
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        turnId,
+        stopReason: 'error',
+        backgroundPending: this.subagents.hasPendingBackground(),
+        emitIdle: false,
+      });
     } finally {
       this.turnWatchdog.disarm();
-      this.turnDone = undefined;
+      this.turnSettlement.resolvePromptWaiter();
       this.activeCodexTurnId = '';
-      this.cancelRequested = false;
       if (!this.disposed) this.kernel.setStatus('idle');
     }
   }
 
   private onTurnWatchdogFire(min: number): void {
-    if (!this.turnDone) return;
+    if (!this.turnSettlement.isTurnActive()) return;
     log.warn('engine.codex', 'turn watchdog fired — no protocol activity', { idleMin: min, turnId: this.turnId, pid: this.child?.pid });
     this.kernel.ingest({
       kind: 'error',
@@ -671,7 +680,7 @@ export class CodexAdapter
   }
 
   private onTurnWatchdogKill(): void {
-    if (!this.turnDone || !this.child) return;
+    if (!this.turnSettlement.isTurnActive() || !this.child) return;
     log.warn('engine.codex', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
     this.kernel.ingest({
       kind: 'error',
@@ -689,10 +698,11 @@ export class CodexAdapter
     for (const requestId of this.interactions.pendingCancelIds()) this.answerPermission(requestId);
     this.subagents.interruptSubagents();
     if (!this.activeCodexTurnId) {
-      if (this.turnDone || this.backgroundTurnActive) this.cancelRequested = true;
+      if (this.turnSettlement.isTurnActive()) {
+        this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
+      }
       return;
     }
-    this.cancelRequested = false;
     await this.requireRpc().request('turn/interrupt', {
       threadId: this.threadId,
       turnId: this.activeCodexTurnId,
@@ -701,6 +711,7 @@ export class CodexAdapter
 
   private flushPendingCancel(): void {
     if (!this.cancelRequested || !this.activeCodexTurnId) return;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-cleared' });
     void this.cancel().catch((err) => {
       this.kernel.ingest({ kind: 'error', source: 'engine', message: `${L('中止失败：', 'Cancel failed: ')}${errorMessage(err)}` });
     });

@@ -17,9 +17,9 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   capability: ENGINE_CAPABILITIES.pi,
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative' },
     background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [] },
-    turnSettlement: { supportsSpontaneousTurns: false, spontaneousStopReason: 'end_turn', continuationFlagMode: 'none', supportsNoOpReplayGuard: false },
+    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false, spontaneousShowStats: false, keepDurationKey: true, keepUsageKey: true },
     usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
     compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false },
     retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'] },

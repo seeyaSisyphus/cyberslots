@@ -53,6 +53,7 @@ import { readCommandBody, skillReadInstruction, substituteArgs } from '../../sla
 import {
   DialectCensusTracker,
   TurnLifecycleKernel,
+  TurnSettlementController,
   type DialectCensusSnapshot,
   type EmittedEventSink,
   type ResolvedProtocolProfile,
@@ -101,7 +102,6 @@ import {
   decodePiToolEndFrame,
   decodePiToolStartFrame,
   decodePiToolUpdateFrame,
-  decodePiTurnEndFrame,
   decodePiUiCardToCanonical,
   decodePiUiInbound,
   decodePiUsageFrame,
@@ -205,13 +205,23 @@ export class PiAdapter
   private contextUsed = 0;
   private sessionCostUsd = 0;
   private readonly turnUsage = new TurnUsageAccumulator();
-  private turnId = 0;
-  private turnActive = false;
-  private turnDone: (() => void) | undefined;
-  private turnStartAt = 0;
-  private turnCancelRequested = false;
+  private readonly turnSettlement: TurnSettlementController;
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
-  private spontaneous = false;
+  private get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+  private get turnActive(): boolean {
+    return this.turnSettlement.isTurnActive();
+  }
+  private get turnStartAt(): number {
+    return this.turnSettlement.startedAtMs;
+  }
+  private get turnCancelRequested(): boolean {
+    return this.turnSettlement.isCancelRequested();
+  }
+  private get spontaneous(): boolean {
+    return this.turnSettlement.isSpontaneous();
+  }
   private readonly toolArgs = new Map<string, Record<string, unknown>>();
   /** 主工具卡控制器（经 TurnLifecycleKernel 驱动，开卡与终态均传显式 mode）。 */
   private readonly toolCards: ToolCardController;
@@ -258,6 +268,23 @@ export class PiAdapter
       },
     });
     this.toolCards = this.kernel.toolCards;
+    this.turnSettlement = new TurnSettlementController(
+      opts.protocolProfile?.turnSettlement ?? {
+        quietWindowMs: 2_000,
+        selfResumedQuietMs: 0,
+        noOpVerifyMs: 45_000,
+        supportsSpontaneousTurns: true,
+        spontaneousStopReason: 'background',
+        continuationFlagMode: 'spontaneous',
+        supportsNoOpReplayGuard: false,
+        watchdogKillStopReason: 'error',
+        settleOpenQuestionsOnTurnEnd: false,
+        spontaneousShowStats: false,
+        keepDurationKey: true,
+        keepUsageKey: true,
+      },
+      this.kernel,
+    );
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin,
       (min) => this.onWatchdogFire(min),
@@ -447,7 +474,7 @@ export class PiAdapter
       // 引擎同口径），用户重试时历史不丢。
       const error = err instanceof Error ? err : new Error(String(err));
       this.turnError = { message: error.message, code: 'pi-prompt-transport-failed', transient: true };
-      this.finishTurn('error');
+      this.settleCurrentTurn('error');
       await this.waitTurnDone();
       throw error;
     }
@@ -456,7 +483,7 @@ export class PiAdapter
       // 回合以 error 收尾（`finishTurn` 统一发 error 事件，`code` 供自动重试分类）；
       // 随后抛出让上层按「未送达」处理（保留 contextSeed 供重试）。
       this.turnError = { message: detail, code: 'pi-prompt-rejected' };
-      this.finishTurn('error');
+      this.settleCurrentTurn('error');
       await this.waitTurnDone();
       throw new Error(detail);
     }
@@ -464,7 +491,7 @@ export class PiAdapter
     if (disposition === 'handled') {
       // 扩展命令/输入处理器消费了这条 prompt：**没有 run 会启动**，不得等 settled
       //（否则幽灵回合挂到看门狗）。立即以正常回合收尾。
-      this.finishTurn('end_turn');
+      this.settleCurrentTurn('end_turn');
     }
     await this.waitTurnDone();
   }
@@ -472,7 +499,7 @@ export class PiAdapter
   async cancel(): Promise<void> {
     const channel = this.channel;
     if (!channel || this.disposed) return;
-    this.turnCancelRequested = true;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
     try {
       // `abort` 的响应在会话真正 idle 后才回（官方语义）；`agent_settled{aborted}`
       // 与之同批到达，故这里不额外等。
@@ -489,7 +516,7 @@ export class PiAdapter
             code: 'pi-abort-rejected',
           }),
         );
-        this.finishTurn('cancelled');
+        this.settleCurrentTurn('cancelled');
         await this.terminate();
       }
     } catch (err) {
@@ -756,14 +783,14 @@ export class PiAdapter
         this.contextUsed = estimated;
       }
       await this.refreshSessionStats().catch(() => undefined);
-      this.finishTurn('background', 'compact');
+      this.settleCurrentTurn('background', 'compact');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // 小会话无可压缩内容：官方精确错误 → **中性 noop**，不落红色错误卡、不冒认
       // 压缩成功。回合按正常 background/compact 收尾（无压缩成功卡/指标），调用方
       // 收到中性文案并降级为 info toast（renderer `isCompactTooSmallMessage`）。
       if (isPiCompactTooSmallError(message)) {
-        this.finishTurn('background', 'compact');
+        this.settleCurrentTurn('background', 'compact');
         await this.waitTurnDone();
         throw new Error(L(COMPACT_TOO_SMALL_ZH, COMPACT_TOO_SMALL_EN));
       }
@@ -1034,13 +1061,7 @@ export class PiAdapter
   // ---------------------------------------------------------------- 回合状态机
 
   private startTurn(spontaneous: boolean): void {
-    this.turnId += 1;
-    this.turnActive = true;
-    this.turnDone = undefined;
-    this.turnStartAt = Date.now();
-    this.turnCancelRequested = false;
     this.turnError = undefined;
-    this.spontaneous = spontaneous;
     this.streamText = '';
     this.streamThinking = '';
     this.streamUsage = undefined;
@@ -1048,16 +1069,23 @@ export class PiAdapter
     this.streamRepairNoticed = false;
     this.summarizationRetrySeen.clear();
     this.toolCards.clear();
-    // 新回合起点自愈：上一代/上一回合若留下挂起 UI 或暂停原因，先结算清空
-    //（上一代属于被放弃的回合 → cancel，不是本轮 turn-end）。
     this.settlePendingUi('cancel');
     this.clearPauseReasons();
     this.toolArgs.clear();
     this.toolProgressAt.clear();
     if (spontaneous) {
-      this.kernel.emitTurnStarted(this.turnId);
-      this.kernel.setStatus('running');
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'spontaneous-started',
+        origin: 'background',
+      });
     } else {
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'prompt-dispatched',
+        emitFrames: false,
+        keepDurationKey: true,
+      });
       this.kernel.beginPrompt({ turnId: this.turnId });
     }
     this.turnWatchdog.arm();
@@ -1066,66 +1094,45 @@ export class PiAdapter
   /** 等待回合收尾（prompt/compact 的 resolve 语义）。 */
   private waitTurnDone(): Promise<void> {
     if (!this.turnActive) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      this.turnDone = resolve;
-    });
+    return this.turnSettlement.createPromptWaiter();
   }
 
   /** 回合以错误收尾（幂等：重复调用只生效一次）。 */
   private failTurn(error: Error): void {
     if (!this.turnActive) return;
     this.turnError = { message: error.message };
-    this.finishTurn('error');
+    this.settleCurrentTurn('error');
   }
 
-  private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
+  private settleCurrentTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
     if (!this.turnActive) return;
-    const done = this.turnDone;
-    this.turnDone = undefined;
-    this.turnActive = false;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
-    // 回合收尾（含 abort）：官方不发取消帧 → 本地逐条结算 UI 卡并清暂停原因，
-    // 否则幽灵 pending 会让后续每个回合的看门狗永久暂停。
     this.settlePendingUi();
     this.clearPauseReasons();
-    const turnId = this.turnId;
-    // 上下文水位只存不参与算术；出口前同步一次（与 dsh 同口径），否则 turn.ended
-    // 的 usage 缺 contextUsed/contextMax（压缩卡片算不出百分比）。
     this.turnUsage.setContext({ used: this.contextUsed || undefined, max: this.contextMax || undefined });
     const usage = this.turnUsage.finish();
     const error = this.turnError;
     this.turnError = undefined;
-    if (error) {
-      this.kernel.ingest(
-        decodePiErrorFrame({
-          turnId,
-          // 引擎原文放 `code`（语言无关，供自动重试分类）；`message` 按界面语言本地化。
-          message: L(`Pi 引擎错误：${error.message}`, `Pi engine error: ${error.message}`),
-          code: error.code ?? error.message,
-          transient: error.transient,
-        }),
-      );
-    }
-    // 载荷规则（backgroundKind 有才带 / durationMs 键恒在）落在 piTurnEnd.ts，
-    // 顺带清掉了这里原有的一个空展开（两个分支都是 `{}`，纯死代码）。
-    this.kernel.ingest(
-      decodePiTurnEndFrame({
-        turnId,
-        stopReason,
-        usage,
-        turnStartAt: this.turnStartAt,
-        ...(backgroundKind === undefined ? {} : { backgroundKind }),
-        now: Date.now(),
-      }),
-    );
-    this.kernel.ingest(decodePiSessionStatusFrame('idle'));
-    this.spontaneous = false;
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
+      stopReason,
+      ...(backgroundKind === undefined ? {} : { backgroundKind }),
+      showStats: false,
+      usage,
+      ...(error
+        ? {
+            errorMessage: L(`Pi 引擎错误：${error.message}`, `Pi engine error: ${error.message}`),
+            errorCode: error.code ?? error.message,
+            errorTransient: error.transient,
+          }
+        : {}),
+      emitIdle: true,
+    });
     this.streamText = '';
     this.streamThinking = '';
     this.streamUsage = undefined;
-    done?.();
-    // 回合结束后同步一次上下文水位（压缩/溢出恢复会改 contextUsage）。
     void this.refreshSessionStats().catch(() => undefined);
   }
 
@@ -1142,7 +1149,7 @@ export class PiAdapter
     this.kernel.ingest(decodePiSessionStatusFrame('closed', 'engine-exited'));
     if (this.turnActive) {
       this.turnError = { message: error.message, code: 'pi-process-exited', transient: true };
-      this.finishTurn('error');
+      this.settleCurrentTurn('error');
     }
   }
 
@@ -1167,7 +1174,7 @@ export class PiAdapter
     // ① 立即停收新帧（disposed）；② kill 整棵进程树；③ 发 closed/engine-exited，
     // 让 SessionManager 丢弃死适配器、下次 prompt 走 resume 重建。
     this.turnError = { message: 'pi turn watchdog timeout', code: 'pi-watchdog', transient: true };
-    this.finishTurn('error');
+    this.settleCurrentTurn('error');
     void this.terminate();
   }
 
@@ -1323,7 +1330,7 @@ export class PiAdapter
       case 'agent_settled':
         this.clearRetryTimer();
         if (!this.turnActive) return;
-        this.finishTurn(
+        this.settleCurrentTurn(
           this.turnCancelRequested || e.aborted ? 'cancelled' : this.turnError ? 'error' : this.spontaneous ? 'background' : 'end_turn',
           this.spontaneous && !(this.turnCancelRequested || e.aborted || this.turnError) ? 'task' : undefined,
         );
@@ -1592,7 +1599,7 @@ export class PiAdapter
       this.turnError = { message: e.errorMessage ?? 'provider error', code: e.rawStopReason };
     } else {
       this.turnError = undefined;
-      if (e.stopReason === 'aborted') this.turnCancelRequested = true;
+      if (e.stopReason === 'aborted') this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
     }
   }
 

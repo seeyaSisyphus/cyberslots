@@ -1,15 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel } from '../ir';
+import { TurnLifecycleKernel, TurnSettlementController } from '../ir';
 import { CodexInteractions } from './codexInteractions';
 import { CodexSubagents } from './codexSubagents';
 import { CodexTurnStream, type CodexTurnStreamHost } from './codexTurnStream';
 
 function createFixture() {
   const events: EngineEvent[] = [];
-  let turnId = 1;
   let activeCodexTurnId = 'codex-t1';
-  let turnDone = true;
   let modelId = 'gpt-5';
   const holdTool = vi.fn();
   const releaseTool = vi.fn();
@@ -20,6 +18,21 @@ function createFixture() {
     emit: (ev) => events.push(ev),
     toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'execute-only' },
   });
+  const turnSettlement = new TurnSettlementController(
+    {
+      quietWindowMs: 8_000,
+      selfResumedQuietMs: 0,
+      noOpVerifyMs: 45_000,
+      supportsSpontaneousTurns: true,
+      spontaneousStopReason: 'background',
+      continuationFlagMode: 'spontaneous',
+      supportsNoOpReplayGuard: true,
+      watchdogKillStopReason: 'error',
+      settleOpenQuestionsOnTurnEnd: false,
+    },
+    (frame) => kernel.ingest(frame),
+  );
+  turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
   const toolCards = kernel.toolCards;
   const subagents = new CodexSubagents({
     ingest: (frame) => kernel.ingest(frame),
@@ -29,7 +42,7 @@ function createFixture() {
     captureTaskPrompt: () => undefined,
     getCwd: () => '/repo',
     getThreadId: () => 'main-thread',
-    getTurnId: () => turnId,
+    getTurnId: () => turnSettlement.turnId,
     getModelId: () => modelId,
     isDisposed: () => false,
     requireRpc: () => {
@@ -38,8 +51,8 @@ function createFixture() {
   });
   const interactions = new CodexInteractions({
     kernel,
-    getTurnId: () => turnId,
-    isTurnRunning: () => turnDone,
+    getTurnId: () => turnSettlement.turnId,
+    isTurnRunning: () => turnSettlement.isTurnActive(),
     isDisposed: () => false,
     isUnattended: () => false,
     feedWatchdog: vi.fn(),
@@ -51,6 +64,7 @@ function createFixture() {
   });
   const host: CodexTurnStreamHost = {
     kernel,
+    turnSettlement,
     emitPlanUpdate: (id, entries) => kernel.ingest({ kind: 'plan.update', turnId: id, entries }),
     emitPlanDocument: (id, text) => kernel.ingest({ kind: 'plan.document', turnId: id, text }),
     emitUsageUpdate: (used, size) => kernel.ingest({ kind: 'usage.update', used, size }),
@@ -59,8 +73,7 @@ function createFixture() {
     emitModels: vi.fn(),
     getCwd: () => '/repo',
     getThreadId: () => 'main-thread',
-    getTurnId: () => turnId,
-    incrementTurnId: () => ++turnId,
+    getTurnId: () => turnSettlement.turnId,
     getModelId: () => modelId,
     setModelId: (m) => {
       modelId = m;
@@ -69,15 +82,7 @@ function createFixture() {
     setActiveCodexTurnId: (id) => {
       activeCodexTurnId = id;
     },
-    hasTurnDone: () => turnDone,
-    completeTurn: () => {
-      turnDone = false;
-    },
-    isBackgroundTurnActive: () => false,
-    onBackgroundTurnStart: vi.fn(),
-    onBackgroundTurnEnd: vi.fn(),
     isDisposed: () => false,
-    setCancelRequested: vi.fn(),
     flushPendingCancel: vi.fn(),
     feedWatchdog: vi.fn(),
     holdTool,

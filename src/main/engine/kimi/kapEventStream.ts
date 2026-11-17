@@ -6,7 +6,24 @@ import type { GoalInfo, KimiCatalogModel, PermissionMode } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { formatCompactionTitle } from '../compactionFormat';
-import { DialectCensusTracker, type TurnLifecycleKernel } from '../ir';
+import {
+  DialectCensusTracker,
+  TurnSettlementController,
+  type TurnLifecycleKernel,
+  type TurnSettlementKernelProfile,
+} from '../ir';
+
+const DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
+  quietWindowMs: 2_000,
+  selfResumedQuietMs: 0,
+  noOpVerifyMs: 45_000,
+  supportsSpontaneousTurns: true,
+  spontaneousStopReason: 'background',
+  continuationFlagMode: 'spontaneous',
+  supportsNoOpReplayGuard: true,
+  watchdogKillStopReason: 'cancelled',
+  settleOpenQuestionsOnTurnEnd: true,
+};
 import { syntheticCardId } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import {
@@ -96,14 +113,18 @@ export class KapEventStream {
   private readonly notifyToolCalls = new Set<string>();
   private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
   private compactCardId: { turnId: number; id: string } | undefined;
+  private readonly turnSettlement: TurnSettlementController;
 
   constructor(
     private readonly host: KapEventStreamHost,
     private readonly subagentEvents: KapSubagentEvents,
     private readonly kernel: TurnLifecycleKernel,
     dialectCensus = new DialectCensusTracker('kimi'),
+    turnSettlement?: TurnSettlementController,
   ) {
     this.dialectCensus = dialectCensus;
+    this.turnSettlement =
+      turnSettlement ?? new TurnSettlementController(DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE, kernel);
   }
   clearOnTerminate(): void {
     this.planToolCalls.clear();
@@ -299,13 +320,17 @@ export class KapEventStream {
     }
     if (this.host.getBgTurn() || this.host.getCompactTurn() !== undefined) return;
     this.subagentEvents.bg.claimPending();
-    const localTurn = e.localTurn === undefined ? this.host.incrementTurnId() : e.localTurn;
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'spontaneous-started',
+      origin: 'continuation',
+      ...(e.localTurn !== undefined ? { turnId: e.localTurn } : {}),
+    });
+    const localTurn = this.turnSettlement.turnId;
     if (Number.isFinite(localTurn)) this.host.setTurnIdIfGreater(localTurn);
     const bgTurn = { engineTurnId: e.engineTurnId, localTurn };
     this.host.setBgTurn(bgTurn);
     this.turnUsage.reset();
-    this.kernel.emitTurnStarted(bgTurn.localTurn);
-    this.kernel.setStatus('running');
   }
 
   private handleTurnEnded(e: Extract<KapDecodedEvent, { kind: 'turn.ended' }>, fromMain: boolean): void {
@@ -333,18 +358,18 @@ export class KapEventStream {
       this.host.setBgTurn(undefined);
       this.subagentEvents.cancelSubagentCoalescers();
       this.syncUsageContext();
-      this.kernel.emitTurnEnded({
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
         turnId: local,
         stopReason: 'background',
-        ...(this.host.getLastGoalStatus() === 'active' ? {} : { backgroundKind: 'goal-idle' }),
+        activeGoal: this.host.getLastGoalStatus() === 'active',
         showStats: true,
         usage: this.turnUsage.finish(),
-        durationMs: e.durationMs,
+        ...(e.durationMs !== undefined ? { durationMs: e.durationMs } : {}),
         backgroundPending: this.subagentEvents.hasPendingBackground(),
+        emitIdle: !this.host.getActive() && !this.host.isTerminated(),
       });
-      if (!this.host.getActive() && !this.host.isTerminated()) {
-        this.kernel.setStatus('idle');
-      }
     }
   }
 
@@ -481,10 +506,15 @@ export class KapEventStream {
     this.resetCompactCompletion = undefined;
     if (this.host.getCompactTurn() === undefined && !this.host.getActive() && !this.host.getBgTurn()) {
       this.subagentEvents.bg.claimPending();
-      const compactTurn = this.host.incrementTurnId();
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'spontaneous-started',
+        origin: 'compaction',
+        backgroundKind: 'compact',
+      });
+      const compactTurn = this.turnSettlement.turnId;
+      this.host.setTurnIdIfGreater(compactTurn);
       this.host.setCompactTurn(compactTurn);
-      this.kernel.emitTurnStarted(compactTurn);
-      this.kernel.setStatus('running');
       this.emitCompactCard({
         turnId: compactTurn,
         toolCallId: this.compactCardIdFor(),
@@ -605,16 +635,17 @@ export class KapEventStream {
   }
 
   private finishCompactTurn(turnId: number): void {
-    this.kernel.emitTurnEnded({
+    this.host.setCompactTurn(undefined);
+    this.subagentEvents.cancelSubagentCoalescers();
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
       turnId,
       stopReason: 'background',
       backgroundKind: 'compact',
+      showStats: false,
       backgroundPending: this.subagentEvents.hasPendingBackground(),
+      emitIdle: !this.host.getActive() && !this.host.getBgTurn() && !this.host.isTerminated(),
     });
-    this.host.setCompactTurn(undefined);
-    this.subagentEvents.cancelSubagentCoalescers();
-    if (!this.host.getActive() && !this.host.getBgTurn() && !this.host.isTerminated()) {
-      this.kernel.setStatus('idle');
-    }
   }
 }

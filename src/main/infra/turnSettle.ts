@@ -14,26 +14,32 @@
  */
 
 import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
+import type { TurnSettlementKernelProfile } from '../engine/ir/protocolProfile';
+import {
+  computeSettleQuietDelayMs,
+  isNoOpTurnEndSignal,
+} from '../engine/ir/turnSettlementKernel';
 import { log } from '../log/logger';
-
 export const BG_DRAIN_MAX_WAIT_MS = 15 * 60_000;
 export const SETTLE_VERIFY_MS = 45_000;
 export const SETTLE_BUSY_MAX_WAIT_MS = 15 * 60_000;
 export const DEFAULT_SETTLE_QUIET_MS = 2_000;
 
+const DEFAULT_SETTLE_PROFILE: Pick<
+  TurnSettlementKernelProfile,
+  'quietWindowMs' | 'noOpVerifyMs' | 'supportsNoOpReplayGuard'
+> = {
+  quietWindowMs: DEFAULT_SETTLE_QUIET_MS,
+  noOpVerifyMs: SETTLE_VERIFY_MS,
+  supportsNoOpReplayGuard: true,
+};
+
 /**
- * 「空转终态」判据：引擎报出的回合终态没有任何产出（例如 `--resume` 重放帧）。
- * 必须三条同时成立：
- *   1. usage 全零；
- *   2. `durationMs` 存在（缺席如 omp 后台回合不算空转）；
- *   3. `durationMs < 1_000`。
+ * 「空转终态」判据：委托共享 `isNoOpTurnEndSignal`（缺省启用 no-op replay guard）。
  */
 export function isNoOpTurnEnd(usage: UsageInfo | undefined, durationMs: number | undefined): boolean {
-  if (durationMs === undefined) return false;
-  const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) + (usage?.cachedInputTokens ?? 0);
-  return tokens === 0 && durationMs < 1_000;
+  return isNoOpTurnEndSignal(usage, durationMs, DEFAULT_SETTLE_PROFILE);
 }
-
 export interface TurnSettleResult {
   stopReason: string;
   usage: UsageInfo;
@@ -64,6 +70,10 @@ export interface TurnSettleOptions {
   expectedCommandId?: string;
   /** Resolves commandId owning a given engine turnId (SessionManager.commandIdForTurn). */
   commandIdForTurn?: (turnId: number) => string | undefined;
+  /** Optional K2 TurnSettlement profile supplying quietWindowMs / noOpVerifyMs / supportsNoOpReplayGuard. */
+  profile?: Pick<TurnSettlementKernelProfile, 'quietWindowMs' | 'noOpVerifyMs' | 'supportsNoOpReplayGuard'>;
+  /** Optional clock injection for deterministic testing. */
+  now?: () => number;
   onSettled: (result: TurnSettleResult) => void;
 }
 
@@ -72,12 +82,13 @@ export interface TurnSettleOptions {
  */
 export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   const { sessionId } = opts;
-  const settleMs = opts.settleMs ?? DEFAULT_SETTLE_QUIET_MS;
-  const verifyMs = opts.verifyMs ?? SETTLE_VERIFY_MS;
+  const settleProfile = opts.profile ?? DEFAULT_SETTLE_PROFILE;
+  const settleMs = opts.settleMs ?? settleProfile.quietWindowMs;
+  const verifyMs = opts.verifyMs ?? settleProfile.noOpVerifyMs;
+  const now = opts.now ?? (() => Date.now());
   const busyMaxWaitMs = opts.busyMaxWaitMs ?? SETTLE_BUSY_MAX_WAIT_MS;
   const bgDrainMaxWaitMs = opts.bgDrainMaxWaitMs ?? BG_DRAIN_MAX_WAIT_MS;
   const scope = opts.logScope ?? 'session';
-
   let settle: NodeJS.Timeout | undefined;
   let internalBgTimer: NodeJS.Timeout | undefined;
   let internalBgActive = false;
@@ -251,8 +262,8 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
           finish('end_turn');
           return;
         }
-        if (busySince === 0) busySince = Date.now();
-        const waited = Date.now() - busySince;
+        if (busySince === 0) busySince = now();
+        const waited = now() - busySince;
         if (waited >= busyMaxWaitMs) {
           log.warn(scope, 'session stayed busy past the cap; settling with current transcript', {
             sessionId,
@@ -324,15 +335,18 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     if (unmarkBgDrain()) {
       log.info(scope, 'background drained; settling withheld role turn', { sessionId, stopReason: reason });
     }
-    const noOp = isNoOpTurnEnd(event.usage, event.durationMs);
-    if (noOp) {
+    const delay = computeSettleQuietDelayMs(event.usage, event.durationMs, settleProfile, {
+      settleMs,
+      verifyMs,
+    });
+    if (isNoOpTurnEndSignal(event.usage, event.durationMs, settleProfile)) {
       log.info(scope, 'no-op turn end (likely stale resume replay); extending settle window', {
         sessionId,
         stopReason: reason,
         durationMs: event.durationMs,
       });
     }
-    settleAfter(noOp ? verifyMs : settleMs);
+    settleAfter(delay);
   });
 
   return () => {

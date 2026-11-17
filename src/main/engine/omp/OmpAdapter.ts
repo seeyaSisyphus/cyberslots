@@ -301,10 +301,15 @@ export class OmpAdapter
         this.emitError(source, message, code, status, transient, retry),
       refreshContextUsage: (origin) => this.refreshContextUsage(origin),
       notifySteerBoundary: () => this.steerBoundaryListener?.(),
+      turnSettlement: opts.protocolProfile?.turnSettlement,
     });
   }
 
   // ---- 测试可见的薄转发访问器（保持既有单测私有探测不改）
+
+  private get turnSettlement() {
+    return this.turnLifecycle.turnSettlement;
+  }
 
   private get activeTurn(): ActiveTurn | undefined {
     return this.turnLifecycle.activeTurn;

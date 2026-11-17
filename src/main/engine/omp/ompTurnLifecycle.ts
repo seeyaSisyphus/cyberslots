@@ -22,7 +22,24 @@ import { OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { PromptTurnHandle, TurnLifecycleKernel } from '../ir';
+import {
+  TurnSettlementController,
+  type PromptTurnHandle,
+  type TurnLifecycleKernel,
+  type TurnSettlementKernelProfile,
+} from '../ir';
+
+const DEFAULT_OMP_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
+  quietWindowMs: 2_000,
+  selfResumedQuietMs: 0,
+  noOpVerifyMs: 45_000,
+  supportsSpontaneousTurns: true,
+  spontaneousStopReason: 'background',
+  continuationFlagMode: 'spontaneous',
+  supportsNoOpReplayGuard: false,
+  watchdogKillStopReason: 'error',
+  settleOpenQuestionsOnTurnEnd: false,
+};
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { QuestionSettleReason } from '../lifecycle/questionFlowController';
 import { buildToolContent } from '../toolCard';
@@ -83,16 +100,17 @@ export interface OmpTurnLifecycleHost {
   ) => void;
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
   notifySteerBoundary?: () => void;
+  turnSettlement?: TurnSettlementKernelProfile;
 }
 
 export class OmpTurnLifecycle {
   sessionSettled = false;
   promptSettled = false;
-  turnId = 0;
-  activeTurn: ActiveTurn | undefined;
   pendingPrompt: OmpPendingPrompt | undefined;
   readonly toolTitles = new Map<string, string>();
+  readonly turnSettlement: TurnSettlementController;
 
+  private activeBackgroundPending = false;
   private currentMessageId: string | undefined;
   private turnTextBuffer = '';
   private turnTextTail = '';
@@ -104,7 +122,35 @@ export class OmpTurnLifecycle {
   private engineRetryAttempts = 0;
   private readonly toolPlaceholders: OmpToolPlaceholderFilter;
 
+  get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+
+  get activeTurn(): ActiveTurn | undefined {
+    const rec = this.turnSettlement.activeTurn;
+    if (!rec) return undefined;
+    return {
+      id: rec.turnId,
+      host: rec.origin === 'user',
+      startedAt: rec.startedAtMs,
+      backgroundPending: this.activeBackgroundPending,
+    };
+  }
+
+  set activeTurn(value: ActiveTurn | undefined) {
+    if (value === undefined) {
+      this.activeBackgroundPending = false;
+      this.turnSettlement.submit({ kind: 'turn.settlement', op: 'turn-abandoned' });
+      return;
+    }
+    this.activeBackgroundPending = value.backgroundPending;
+  }
+
   constructor(private readonly host: OmpTurnLifecycleHost) {
+    this.turnSettlement = new TurnSettlementController(
+      host.turnSettlement ?? DEFAULT_OMP_TURN_SETTLEMENT_PROFILE,
+      host.kernel,
+    );
     this.toolPlaceholders = new OmpToolPlaceholderFilter({
       emit: (event) =>
         this.host.kernel.ingest({
@@ -157,8 +203,6 @@ export class OmpTurnLifecycle {
   }
 
   openTurn(host: boolean, promptId?: string): number {
-    this.turnId += 1;
-    const id = this.turnId;
     this.host.turnUsage.reset();
     this.turnTextBuffer = '';
     this.turnTextTail = '';
@@ -166,15 +210,28 @@ export class OmpTurnLifecycle {
     this.turnToolCallIds.clear();
     this.turnFailure = undefined;
     this.turnDurationObservedMs = undefined;
-    this.activeTurn = { id, host, startedAt: Date.now(), backgroundPending: false };
-    this.host.turnWatchdog.arm();
+    this.activeBackgroundPending = false;
+    let id: number;
     if (host) {
-      const handle = this.host.kernel.beginPrompt({ turnId: id });
+      id = this.turnSettlement.turnId + 1;
+      const handle = this.host.kernel.beginPrompt({ turnId: id, emitFrames: false });
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'prompt-dispatched',
+        turnId: id,
+        exactTurnId: true,
+        origin: 'user',
+      });
       this.pendingPrompt = { id: promptId ?? `turn-${id}`, turnId: id, handle };
     } else {
-      this.host.kernel.emitTurnStarted(id);
-      this.host.kernel.setStatus('running');
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'spontaneous-started',
+        origin: 'continuation',
+      });
+      id = this.turnSettlement.turnId;
     }
+    this.host.turnWatchdog.arm();
     return id;
   }
 
@@ -334,7 +391,7 @@ export class OmpTurnLifecycle {
 
   onAgentEnd(frame: OmpFrame): void {
     const awaiting = frame.awaitingAsyncWork === true;
-    if (this.activeTurn) this.activeTurn.backgroundPending = awaiting;
+    if (this.turnSettlement.isTurnActive()) this.activeBackgroundPending = awaiting;
     if (awaiting) this.host.background.registerAsyncWork();
     else if (frame.isTerminal === true) this.host.background.settleBackgroundJobs({ keepLiveAsyncJobs: true });
   }
@@ -449,7 +506,6 @@ export class OmpTurnLifecycle {
         finalStop = 'error';
       }
     }
-    this.activeTurn = undefined;
     this.host.turnWatchdog.disarm();
     const settleReason: QuestionSettleReason =
       finalStop === 'cancelled' ? 'cancel' : finalStop === 'error' ? 'error' : 'turn-end';
@@ -458,17 +514,20 @@ export class OmpTurnLifecycle {
     this.currentMessageId = undefined;
     const usage = this.finishUsage();
     const durationMs = Date.now() - turn.startedAt;
-    this.host.kernel.emitTurnEnded({
+    const bgPending = extra.backgroundPending || this.host.bgLedger.hasPending();
+    this.activeBackgroundPending = false;
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
       turnId: turn.id,
       stopReason: finalStop,
       ...(usage ? { usage } : {}),
       durationMs,
       ...(this.turnDurationObservedMs !== undefined ? { apiDurationMs: this.turnDurationObservedMs } : {}),
-      ...(extra.backgroundPending || this.host.bgLedger.hasPending() ? { backgroundPending: true } : {}),
-      ...(extra.backgroundKind ? { backgroundKind: extra.backgroundKind } : {}),
-      ...(extra.showStats ? { showStats: true } : {}),
+      ...(bgPending ? { backgroundPending: true } : {}),
+      ...(extra.backgroundKind !== undefined ? { backgroundKind: extra.backgroundKind } : {}),
+      showStats: extra.showStats === true,
     });
-    this.host.kernel.setStatus('idle');
     const pending = this.pendingPrompt;
     if (pending && pending.turnId === turn.id) {
       this.pendingPrompt = undefined;
@@ -488,7 +547,8 @@ export class OmpTurnLifecycle {
   dispose(): void {
     this.toolTitles.clear();
     this.pendingPrompt = undefined;
-    this.activeTurn = undefined;
+    this.activeBackgroundPending = false;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
   }
 
   private accumulateTurnText(text: string): void {

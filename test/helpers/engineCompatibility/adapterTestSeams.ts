@@ -60,6 +60,7 @@ import type { FacetedEngineAdapter } from '../../../src/main/engine/EngineAdapte
 import { SessionManager } from '../../../src/main/engine/SessionManager';
 import type { BackgroundTaskRegistry } from '../../../src/main/engine/backgroundTaskRegistry';
 import type { ChangeTracker } from '../../../src/main/engine/changeTracker';
+import type { TurnSettlementController } from '../../../src/main/engine/ir';
 import type { RetryCancelReason, RetryChain } from '../../../src/main/engine/lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../../../src/main/engine/messageStore';
 import type { SeedStats } from '../../../src/main/engine/historySeed';
@@ -1897,13 +1898,33 @@ export function dshAdapterSeam(adapter: DshAdapter): DshAdapterTestSeam {
       Reflect.set(adapter, 'sessionID', id);
     },
     setTurnId: (turnId) => {
-      Reflect.set(adapter, 'turnId', turnId);
+      const ctrl = Reflect.get(adapter, 'turnSettlement') as TurnSettlementController | undefined;
+      if (ctrl) ctrl.syncNextTurnId(turnId);
+      else Reflect.set(adapter, 'turnId', turnId);
     },
     setTurnDone: (fn) => {
-      Reflect.set(adapter, 'turnDone', fn);
+      const ctrl = Reflect.get(adapter, 'turnSettlement') as TurnSettlementController | undefined;
+      if (ctrl) {
+        if (fn && !ctrl.isTurnActive()) {
+          ctrl.submit({
+            kind: 'turn.settlement',
+            op: 'prompt-dispatched',
+            turnId: Math.max(1, ctrl.turnId),
+            exactTurnId: true,
+            emitFrames: false,
+          });
+        }
+      } else {
+        Reflect.set(adapter, 'turnDone', fn);
+      }
     },
     setCancelRequested: (v) => {
-      Reflect.set(adapter, 'cancelRequested', v);
+      const ctrl = Reflect.get(adapter, 'turnSettlement') as TurnSettlementController | undefined;
+      if (ctrl) {
+        ctrl.submit({ kind: 'turn.settlement', op: v ? 'cancel-requested' : 'cancel-cleared' });
+      } else {
+        Reflect.set(adapter, 'cancelRequested', v);
+      }
     },
     get turnWatchdog() {
       return Reflect.get(adapter, 'turnWatchdog') as { inFlightCount(): number };

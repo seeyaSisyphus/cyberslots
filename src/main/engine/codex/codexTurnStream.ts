@@ -8,7 +8,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
-import { DialectCensusTracker, type TurnLifecycleKernel } from '../ir';
+import { DialectCensusTracker, type TurnLifecycleKernel, type TurnSettlementController } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
@@ -33,10 +33,8 @@ import {
   type CodexDecodedNotification,
 } from './codexWireDecoder';
 export interface CodexTurnStreamHost {
-  readonly kernel: Pick<
-    TurnLifecycleKernel,
-    'ingest' | 'applyDecodeResult' | 'setStatus' | 'emitTurnStarted' | 'emitTurnEnded'
-  >;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'applyDecodeResult' | 'setStatus'>;
+  readonly turnSettlement: TurnSettlementController;
   emitPlanUpdate(turnId: number, entries: PlanEntry[]): void;
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
@@ -46,18 +44,11 @@ export interface CodexTurnStreamHost {
   getCwd(): string;
   getThreadId(): string;
   getTurnId(): number;
-  incrementTurnId(): number;
   getModelId(): string;
   setModelId(model: string): void;
   getActiveCodexTurnId(): string;
   setActiveCodexTurnId(id: string): void;
-  hasTurnDone(): boolean;
-  completeTurn(): void;
-  isBackgroundTurnActive(): boolean;
-  onBackgroundTurnStart(): void;
-  onBackgroundTurnEnd(): void;
   isDisposed(): boolean;
-  setCancelRequested(v: boolean): void;
   flushPendingCancel(): void;
   feedWatchdog(): void;
   holdTool(id: string): void;
@@ -204,7 +195,7 @@ export class CodexTurnStream {
   }
 
   busyAdd(key: string): void {
-    if (!this.host.hasTurnDone()) return;
+    if (!this.host.turnSettlement.isTurnActive()) return;
     if (this.busyKeys.size === 0) this.busySince = Date.now();
     this.busyKeys.add(key);
   }
@@ -221,7 +212,7 @@ export class CodexTurnStream {
   }
 
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    const bgActive = this.host.isBackgroundTurnActive();
+    const bgActive = this.host.turnSettlement.isSpontaneous();
     const baseline = bgActive ? this.bgUsageBaseline : this.turnUsageBaseline;
     if (!this.latestTotalUsage || !baseline) return null;
     const pool = this.subagents.pendingSubagentTotal();
@@ -233,12 +224,17 @@ export class CodexTurnStream {
   private onTurnStarted(codexTurnId?: string): void {
     if (codexTurnId) this.host.setActiveCodexTurnId(codexTurnId);
     this.host.flushPendingCancel();
-    if (!this.host.hasTurnDone() && !this.host.isBackgroundTurnActive()) {
-      this.host.onBackgroundTurnStart();
+    if (!this.host.turnSettlement.isTurnActive()) {
       this.backgroundCodexTurnId = codexTurnId ?? '';
-      this.backgroundLocalTurnId = this.host.incrementTurnId();
       this.backgroundIsCompact = this.compactPending && Date.now() - this.compactPendingAt < 120_000;
       this.compactPending = false;
+      this.host.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'spontaneous-started',
+        origin: this.backgroundIsCompact ? 'compaction' : 'continuation',
+        backgroundKind: this.backgroundIsCompact ? 'compact' : 'task',
+      });
+      this.backgroundLocalTurnId = this.host.getTurnId();
       if (this.backgroundIsCompact) {
         this.compactBeforeUsed = this.lastContextUsed || undefined;
         this.compactCardSettled = false;
@@ -248,9 +244,7 @@ export class CodexTurnStream {
       }
       this.bgUsageBaseline = this.latestTotalUsage;
       this.bgApiCalls = 0;
-      this.host.kernel.emitTurnStarted(this.backgroundLocalTurnId);
       this.subagents.settleBackgroundLedgerOnTurnStart();
-      this.host.kernel.setStatus('running');
     }
   }
 
@@ -259,14 +253,14 @@ export class CodexTurnStream {
   ): void {
     const { used, size, frameTurnId, last, lastBreakdown, totalBreakdown } = n;
     const currentTurnFrame = frameTurnId === undefined || frameTurnId === this.host.getActiveCodexTurnId();
-    const hasTurnDone = this.host.hasTurnDone();
+    const isPromptTurn = this.host.turnSettlement.isTurnActive() && !this.host.turnSettlement.isSpontaneous();
     if (last) {
-      if (hasTurnDone && currentTurnFrame) this.turnApiCalls += 1;
-      else if (this.host.isBackgroundTurnActive()) this.bgApiCalls += 1;
+      if (isPromptTurn && currentTurnFrame) this.turnApiCalls += 1;
+      else if (this.host.turnSettlement.isSpontaneous()) this.bgApiCalls += 1;
       this.lastTurnUsage = last;
     }
     if (totalBreakdown) {
-      if (hasTurnDone && this.turnUsageBaseline === undefined && currentTurnFrame) {
+      if (isPromptTurn && this.turnUsageBaseline === undefined && currentTurnFrame) {
         this.turnUsageBaseline = lastBreakdown ? diffBreakdown(totalBreakdown, lastBreakdown) : totalBreakdown;
       }
       this.latestTotalUsage = totalBreakdown;
@@ -305,15 +299,64 @@ export class CodexTurnStream {
       }
     }
     this.pendingSteerIds.clear();
-    if (!this.host.hasTurnDone()) {
-      if (this.host.isBackgroundTurnActive()) this.endBackgroundTurn(n);
-      else this.interactions.settleOpenQuestions('turn-end');
+    const promptPending = this.host.turnSettlement.isPromptPending();
+    const spontaneous = this.host.turnSettlement.isSpontaneous();
+    if (!promptPending && !spontaneous) {
+      this.interactions.settleOpenQuestions('turn-end');
       return;
     }
-    if (this.host.isBackgroundTurnActive() && this.backgroundCodexTurnId && (codexTurnId ?? '') === this.backgroundCodexTurnId) {
-      this.endBackgroundTurn(n);
+    if (
+      spontaneous &&
+      (!promptPending ||
+        (this.backgroundCodexTurnId && (codexTurnId ?? '') === this.backgroundCodexTurnId))
+    ) {
+      const bgCodexId = this.backgroundCodexTurnId;
+      this.backgroundCodexTurnId = '';
+      if (this.host.getActiveCodexTurnId() && this.host.getActiveCodexTurnId() === bgCodexId) {
+        this.host.setActiveCodexTurnId('');
+      }
+      const localTurn = this.backgroundLocalTurnId || this.host.getTurnId();
+      this.backgroundLocalTurnId = 0;
+      this.interactions.settleOpenQuestions('turn-end', { turnId: localTurn });
+      if (status === 'failed' && error) {
+        this.host.kernel.ingest({
+          kind: 'error',
+          turnId: localTurn,
+          source: 'provider',
+          message: error.message,
+          ...(error.code ? { code: error.code } : {}),
+          ...(INCOMPLETE_RESPONSE_RE.test(error.message) ? { transient: false } : {}),
+        });
+      }
+      const isCompact = this.backgroundIsCompact;
+      this.backgroundIsCompact = false;
+      const usage = settleUsageFromSnapshots(
+        this.latestTotalUsage,
+        this.lastTurnUsage,
+        this.bgUsageBaseline,
+        this.bgApiCalls,
+      );
+      const settledUsage: UsageInfo | undefined = isCompact ? applyCompactContextGuard(usage, this.compactBeforeUsed) : usage;
+      if (isCompact) {
+        const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
+        this.settleCompactCardFallback(compactStatus, localTurn);
+      }
+      this.bgUsageBaseline = undefined;
+      this.host.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        turnId: localTurn,
+        stopReason: 'background',
+        backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
+        showStats: !isCompact,
+        usage: this.subagents.mergeSubagentUsage(settledUsage),
+        durationMs: this.turnDurationMs(durationMs),
+        backgroundPending: this.subagents.hasPendingBackground(),
+        emitIdle: !promptPending && !this.host.isDisposed(),
+      });
       return;
     }
+    const promptTurnId = this.host.turnSettlement.activeTurn?.turnId ?? turnId;
     if (status === 'failed' && error) {
       this.host.kernel.ingest({
         kind: 'error',
@@ -326,8 +369,8 @@ export class CodexTurnStream {
           : {}),
       });
     }
-    const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === turnId ? 'failed' : status;
-    this.settleCompactCardFallback(compactStatus, turnId);
+    const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === promptTurnId ? 'failed' : status;
+    this.settleCompactCardFallback(compactStatus, promptTurnId);
     this.watchdogFiredTurnId = undefined;
     const usage = applyCompactContextGuard(
       settleUsageFromSnapshots(this.latestTotalUsage, this.lastTurnUsage, this.turnUsageBaseline, this.turnApiCalls),
@@ -336,16 +379,18 @@ export class CodexTurnStream {
     this.busyFlush();
     const wallMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
     const apiDurationMs = wallMs > 0 ? Math.max(0, wallMs - this.turnBusyMs) : undefined;
-    this.interactions.settleOpenQuestions('turn-end', { turnId });
-    this.host.kernel.emitTurnEnded({
-      turnId,
+    this.interactions.settleOpenQuestions('turn-end', { turnId: promptTurnId });
+    this.host.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
+      turnId: promptTurnId,
       stopReason: status === 'completed' ? 'end_turn' : status,
       usage: this.subagents.mergeSubagentUsage(usage),
       durationMs: this.turnDurationMs(durationMs),
       apiDurationMs,
       backgroundPending: this.subagents.hasPendingBackground(),
+      emitIdle: false,
     });
-    this.host.completeTurn();
   }
 
   private onErrorNotification(n: Extract<CodexDecodedNotification, { kind: 'error' }>): void {
@@ -423,12 +468,12 @@ export class CodexTurnStream {
   }
 
   private onContextCompactionItem(id: string, completed: boolean, turnId: number): void {
-    if (this.host.isBackgroundTurnActive() && !this.backgroundIsCompact) {
+    if (this.host.turnSettlement.isSpontaneous() && !this.backgroundIsCompact) {
       this.backgroundIsCompact = true;
       this.compactCardSettled = false;
     }
     const compactTurnId =
-      this.host.isBackgroundTurnActive() && this.backgroundLocalTurnId ? this.backgroundLocalTurnId : turnId;
+      this.host.turnSettlement.isSpontaneous() && this.backgroundLocalTurnId ? this.backgroundLocalTurnId : turnId;
     if (!completed) {
       if (this.compactBeforeUsed == null || this.compactCardId != null) {
         this.compactBeforeUsed = this.lastContextUsed || undefined;
@@ -465,55 +510,7 @@ export class CodexTurnStream {
     this.compactCardSettled = true;
   }
 
-  private endBackgroundTurn(n: Extract<CodexDecodedNotification, { kind: 'turn.completed' }>): void {
-    this.host.onBackgroundTurnEnd();
-    const bgCodexId = this.backgroundCodexTurnId;
-    this.backgroundCodexTurnId = '';
-    if (this.host.getActiveCodexTurnId() && this.host.getActiveCodexTurnId() === bgCodexId) {
-      this.host.setActiveCodexTurnId('');
-    }
-    this.host.setCancelRequested(false);
-    const localTurn = this.backgroundLocalTurnId || this.host.getTurnId();
-    this.backgroundLocalTurnId = 0;
-    this.interactions.settleOpenQuestions('turn-end', { turnId: localTurn });
-    const { status, error, durationMs } = n;
-    if (status === 'failed' && error) {
-      this.host.kernel.ingest({
-        kind: 'error',
-        turnId: localTurn,
-        source: 'provider',
-        message: error.message,
-        ...(error.code ? { code: error.code } : {}),
-        ...(INCOMPLETE_RESPONSE_RE.test(error.message) ? { transient: false } : {}),
-      });
-    }
-    const isCompact = this.backgroundIsCompact;
-    this.backgroundIsCompact = false;
-    const usage = settleUsageFromSnapshots(
-      this.latestTotalUsage,
-      this.lastTurnUsage,
-      this.bgUsageBaseline,
-      this.bgApiCalls,
-    );
-    const settledUsage: UsageInfo | undefined = isCompact ? applyCompactContextGuard(usage, this.compactBeforeUsed) : usage;
-    if (isCompact) {
-      const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
-      this.settleCompactCardFallback(compactStatus, localTurn);
-    }
-    this.bgUsageBaseline = undefined;
-    this.host.kernel.emitTurnEnded({
-      turnId: localTurn,
-      stopReason: 'background',
-      backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
-      showStats: isCompact ? undefined : true,
-      usage: this.subagents.mergeSubagentUsage(settledUsage),
-      durationMs: this.turnDurationMs(durationMs),
-      backgroundPending: this.subagents.hasPendingBackground(),
-    });
-    if (!this.host.hasTurnDone() && !this.host.isDisposed()) {
-      this.host.kernel.setStatus('idle');
-    }
-  }
+
 
   private settleCompactCardFallback(status: string, turnId: number): void {
     if (this.compactCardSettled) return;

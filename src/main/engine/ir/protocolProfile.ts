@@ -56,8 +56,15 @@ export interface TurnSettlementKernelProfile {
   readonly watchdogKillStopReason: 'cancelled' | 'interrupted' | 'error';
   /** 回合终态时是否主动结清尚未作答的提问流。 */
   readonly settleOpenQuestionsOnTurnEnd: boolean;
+  /** 自起回合收尾时是否附带 showStats（缺省 true；pi/antigravity 关闭）。 */
+  readonly spontaneousShowStats?: boolean;
+  /** `turn.ended` 是否恒定保留 `durationMs` 键（even when undefined，pi 口径）。 */
+  readonly keepDurationKey?: boolean;
+  /** `turn.ended` 是否恒定保留 `usage` 键（even when undefined，pi 口径）。 */
+  readonly keepUsageKey?: boolean;
+  /** error 帧缺省 `code` 时是否自动回退到 `errorMessage`（antigravity 口径）。 */
+  readonly errorCodeFallbackToMessage?: boolean;
 }
-
 export interface UsageKernelProfile {
   readonly accountingSource: 'cumulative' | 'delta' | 'step-snapshot' | 'result-only';
   /** 原始输入字段是否已包含缓存命中量。 */

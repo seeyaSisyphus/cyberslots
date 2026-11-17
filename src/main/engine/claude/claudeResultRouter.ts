@@ -8,7 +8,7 @@ import type { UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import { type TurnLifecycleKernel } from '../ir';
+import { type TurnLifecycleKernel, type TurnSettlementController } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { approxUsage, isZeroBreakdown, type UsageBreakdown } from '../turnUsage';
 import type { ClaudeControlPlane } from './claudeControlPlane';
@@ -32,6 +32,7 @@ import {
 } from './resultUsage';
 export interface ClaudeResultRouterHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnEnded'>;
+  readonly turnSettlement?: TurnSettlementController;
   readonly toolCards: ToolCardController;
   readonly subagents: ClaudeSubagents;
   readonly workflows: ClaudeWorkflows;
@@ -304,26 +305,45 @@ export class ClaudeResultRouter {
       (usageHasData(this.host.subagents.lastUsage) ? this.host.subagents.lastUsage : undefined) ??
       (this.host.messageRouter.turnOutputChars ? approxUsage(this.host.messageRouter.turnOutputChars) : undefined);
     const goal = this.host.goalRuntime.goal;
-    this.host.kernel.emitTurnEnded({
-      turnId: this.host.getTurnId(),
-      stopReason,
-      backgroundKind: compacting
-        ? 'compact'
-        : injected
-          ? goal?.status === 'active'
-            ? undefined
-            : goal != null
-              ? 'goal-idle'
-              : 'task'
-          : undefined,
-      showStats: injected ? true : undefined,
-      backgroundPending: this.host.subagents.hasBackgroundPending(),
-      usage: finalUsage,
-      durationMs: durationMs ?? (startedAt ? Date.now() - startedAt : undefined),
-      resolvedModel: this.host.getResolvedModel(),
-    });
+    const backgroundKind = compacting
+      ? ('compact' as const)
+      : injected
+        ? goal?.status === 'active'
+          ? undefined
+          : goal != null
+            ? ('goal-idle' as const)
+            : ('task' as const)
+        : undefined;
+    const resolvedDuration = durationMs ?? (startedAt ? Date.now() - startedAt : undefined);
+    if (this.host.turnSettlement?.isTurnActive()) {
+      this.host.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        turnId: this.host.getTurnId(),
+        stopReason,
+        ...(backgroundKind !== undefined ? { backgroundKind } : {}),
+        ...(injected && !compacting && goal?.status === 'active' ? { activeGoal: true } : {}),
+        showStats: injected ? true : false,
+        backgroundPending: this.host.subagents.hasBackgroundPending(),
+        ...(finalUsage !== undefined ? { usage: finalUsage } : {}),
+        ...(resolvedDuration !== undefined ? { durationMs: resolvedDuration } : {}),
+        resolvedModel: this.host.getResolvedModel(),
+        emitIdle: !this.host.isDisposed(),
+      });
+    } else {
+      this.host.kernel.emitTurnEnded({
+        turnId: this.host.getTurnId(),
+        stopReason,
+        backgroundKind,
+        showStats: injected ? true : undefined,
+        backgroundPending: this.host.subagents.hasBackgroundPending(),
+        usage: finalUsage,
+        durationMs: resolvedDuration,
+        resolvedModel: this.host.getResolvedModel(),
+      });
+      if (injected && !this.host.isDisposed()) this.host.kernel.setStatus('idle');
+    }
     this.host.systemRouter.compactPromptActive = false;
-    if (injected && !this.host.isDisposed()) this.host.kernel.setStatus('idle');
     this.host.completeTurnDone();
     this.host.goalRuntime.onTurnFinished(compacting, stopReason);
   }

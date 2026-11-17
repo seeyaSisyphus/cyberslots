@@ -18,10 +18,12 @@ import type {
 import {
   classifyInboundFrame,
   mergeDecodeResults,
+  reduceTurnSettlement,
   type CanonicalFrame,
   type CanonicalToolUpsertFrame,
   type ProtocolIssue,
   type PureWireDecoder,
+  type TurnBackgroundKind,
   type WireDecodeResult,
 } from '../ir';
 import { piToolStartContent } from './piAdapterInputs';
@@ -38,7 +40,6 @@ import {
   type PiExtensionUIRequest,
   type PiFrame,
 } from './piProtocol';
-import { buildPiTurnEnd, type PiBackgroundKind } from './piTurnEnd';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -195,6 +196,8 @@ export function decodePiErrorFrame(input: {
   };
 }
 
+export type PiBackgroundKind = TurnBackgroundKind;
+
 export function decodePiTurnEndFrame(input: {
   turnId: number;
   stopReason: string;
@@ -203,7 +206,52 @@ export function decodePiTurnEndFrame(input: {
   backgroundKind?: PiBackgroundKind;
   now: number;
 }): CanonicalFrame {
-  return buildPiTurnEnd(input);
+  const piTurnProfile = {
+    quietWindowMs: 2_000,
+    selfResumedQuietMs: 0,
+    noOpVerifyMs: 45_000,
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background' as const,
+    continuationFlagMode: 'spontaneous' as const,
+    supportsNoOpReplayGuard: false,
+    watchdogKillStopReason: 'error' as const,
+    settleOpenQuestionsOnTurnEnd: false,
+    spontaneousShowStats: false,
+    keepDurationKey: true,
+    keepUsageKey: true,
+  };
+  const active = reduceTurnSettlement(
+    {
+      nextTurnId: Math.max(0, input.turnId - 1),
+      activeTurn: {
+        turnId: input.turnId,
+        origin: input.backgroundKind ? 'background' : 'user',
+        startedAtMs: input.turnStartAt ?? 0,
+        keepDurationKey: true,
+        ...(input.backgroundKind !== undefined ? { backgroundKind: input.backgroundKind } : {}),
+      },
+      settledTurnIds: [],
+      cancelRequested: false,
+      turnHadError: false,
+      pendingBackgroundKind: undefined,
+      disposed: false,
+    },
+    {
+      kind: 'turn.settlement',
+      op: 'turn-finished',
+      turnId: input.turnId,
+      stopReason: input.stopReason,
+      usage: input.usage,
+      showStats: false,
+      ...(input.backgroundKind !== undefined ? { backgroundKind: input.backgroundKind } : {}),
+      durationMs: input.turnStartAt ? input.now - input.turnStartAt : undefined,
+      emitIdle: false,
+    },
+    piTurnProfile,
+    input.now,
+  );
+  const turnEnd = active.frames.find((f): f is Extract<CanonicalFrame, { kind: 'turn.ended' }> => f.kind === 'turn.ended');
+  return turnEnd!;
 }
 
 export function decodePiStreamDeltaFrame(

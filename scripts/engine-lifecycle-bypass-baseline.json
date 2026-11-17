@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-17",
-  "reason": "P1: merge onPlanRemoved into onPlanEntries([]) in Antigravity dialect dispatch",
+  "reason": "P2 K2: tighten bypass baseline after migrating DshAdapter and PiAdapter onto TurnSettlementController",
   "files": {
     "src/main/engine/antigravity/AntigravityAdapter.ts": {
       "raw": 0,
@@ -201,8 +201,8 @@
     "src/main/engine/dsh/DshAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 67,
-      "fingerprint": "390f6b61b6a684d9"
+      "directIngest": 66,
+      "fingerprint": "bb1b97c447981304"
     },
     "src/main/engine/dsh/DshServerHost.ts": {
       "raw": 0,
@@ -473,9 +473,9 @@
     "src/main/engine/pi/PiAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 54,
+      "directIngest": 51,
       "rawWireRead": 2,
-      "fingerprint": "fc1e761cea962a10"
+      "fingerprint": "324074d18eb8e8e9"
     },
     "src/main/engine/pi/piProtocol.ts": {
       "raw": 0,
