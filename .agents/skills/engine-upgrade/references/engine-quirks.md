@@ -41,4 +41,5 @@
 - **`claude` / `codex`**：
   - `claude` 的 `steer` 会另起一回合（`waitForEndTurns(2)`），`result.modelUsage` 为会话累计，多回合/压缩场景按差分核算。
   - `codex` 在 `thread/resume` 后可能补发上一回合累计 `thread/tokenUsage/updated`，须按 `turnId` 过滤归属；`subagent` 先开 `toolName:'subagent'` 壳，任务书来自异步 `thread/list`。
+  - `codex`（Linux 沙箱硬依赖）：`workspace-write` 档的文件写入（含模型把 `apply_patch` 写进 shell、被引擎拦成 `item/fileChange` 的那条路径）**一律经 bubblewrap + 非特权 user namespace 执行**。宿主禁 userns 时（如 Ubuntu 默认 `kernel.apparmor_restrict_unprivileged_userns=1`，症状 `bwrap: setting up uid map: Permission denied`）`edit` 场景必然录不出来，且**与 codex 版本无关**（同机换任何版本都失败，`--keep-wire` 可观到「Failed to write file」）；先跑 `unshare -Ur true` 判定「宿主限制 vs 适配器问题」，修复属宿主/运维动作（放行 userns，或给 bwrap 的 AppArmor profile 加 `userns,`），**严禁**改 yolo/无沙箱档或换 prompt 造弱证据来伪造 `edit` 覆盖（会让基线永久丢掉文件变更审批帧）。同机 `shell` / 审批类场景仍可录（命令走审批升级在沙箱外执行），故「其余场景全绿、只有 `edit` 红」是宿主沙箱故障的典型指纹。
 - **`antigravity`**：配额按模型隔离，默认模型无额度时 `agy acp` 可能将配额提示当文本返回；`PromptResponse.usage` 按单回合整份取用不做累计差分。
