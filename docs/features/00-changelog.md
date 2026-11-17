@@ -18,6 +18,26 @@
 >
 > 最后更新：2026-11-17（**agy 预热台账生命周期收口** —— 槽位失效即清台账 · 状态只报池内槽 · 启动自愈旧残迹 · 在途按槽中止 · 定向 91 例全绿，待用户实测）
 
+> 🆕 **2026-11-17 追加（桌面侧栏右侧轴线双轨统一 —— 图标一条垂直中轴（距侧栏右缘 ≈20px）· 相对时间与「已归档」计数胶囊一条右缘（距右 12px），呈现层对齐规范收口，详见 [index.md](index.md) 与 [04-features/04-01-session-sidebar.md](04-features/04-01-session-sidebar.md)）**：
+> - **① 用户诉求**：用户附侧栏截图提问「左侧菜单的轴线，图标和顶部的总控台、筛选图标是中轴对应的，和 `46m`、`2h` 数字却是右侧边缘对齐的，怎么统一设计呢？统一都是中轴对齐？」——右列看不出统一的基准。
+> - **② 判据**：属**呈现层对齐规范收口**（非纯 bug）。右列此前由各段各自的内边距拼近似：总控台图标中轴距右 `18px`、筛选 `19px`、行尾状态槽 `24.5px`、设置齿轮 `29.5px`，四段互不相干；行尾时间直接贴行尾右缘（`16px`）与底部「已归档」胶囊恰好同线，但右列始终没有唯一基准。用户选定**方案 A（双轨统一）**：图标共享垂直中轴，文字 / 数字 / 胶囊共享右缘。
+> - **③ 落地**：① `Sidebar.tsx` 新会话行 `pr-[5px] → pr-[7px]`（`7 + p-1 4 + 18/2 = 20`）、SESSIONS 行 `pr-2 → pr-[9px]`（`9 + 4 + 14/2 = 20`）；`SessionRow.tsx` 行卡片 `px-2 → pl-2 pr-1`（nav `px-2` 8 + 4 + 行尾 `w-[17px]` 居中槽半宽 8.5 = `20.5`）；`Sidebar.tsx` 底栏 `px-2 → pl-2 pr-0` + `SidebarMenus.tsx` 的 `GearMenu` 触发钮 `p-1.5 → p-1`（`8 + 0 + 4 + 15/2 = 19.5`）。② 相对时间与「已归档 N」计数胶囊右缘同落距右 `12px`（nav `px-2` 8 + 卡片 `pr-1` 4；底栏外层 `px-2` 8 + 按钮 `pl-2 pr-1` 4），时间**不**进定宽居中槽（`2h` / `46m` 宽度差会让右缘出现锯齿，槽位加宽还会挤压标题）。
+> - **④ 验证**：`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）通过；定向 `npx vitest run src/renderer/src/components/Sidebar.*.test.tsx` **13 文件 / 109 例全绿**；`scope:check` 3 个改动文件全在允许面内。按契约 417 **未跑全量**，呈现层观感**待用户实测**。
+> - **行为口诀**：**「图标一条中轴，数字一条右缘；图标按中心对齐，文字按右边界收齐」**。
+>
+> 最后更新：2026-11-17（**桌面侧栏右侧轴线双轨统一** —— 图标中轴 ≈`20px`（总控台 / 筛选 / 行尾状态槽 / 设置齿轮）· 时间与「已归档」胶囊右缘 `12px` · 定向 109 例全绿，待用户实测）
+
+> 🆕 **2026-11-17 追加（内置浏览器长链路可视化证据可信度加固 · 视觉基线比较（49 原语）· DOM 探针 · 挂起 Mock 与录像样本收口 —— 文档代次 / 截图 provenance / 0×0 诊断 / 本地基线安全，功能设计补齐 + 纯实现缺陷修复，详见 [index.md](index.md) 与 [04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md](04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md) §六）**：
+> - **① 用户诉求与判据**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景可视化测试暴露“截图假证据、0×0 视口假象、跨文档旧错误、缺视觉基线/内层滚动/可挂起 Mock/单帧取证”。截图 provenance、后台视口前置、DOM 探针预算与本地基线审批属**功能设计遗漏补齐**；文档代次、迟到错误归属、`clip` 被忽略、`hold+times` 回退真网、样本帧路径剥扩展名属**纯实现缺陷**（[BP-BROWSER-007](../bug-patterns/index.md)）；`visual_compare`、DOM 探针、挂起/批量 Mock 属**新功能建设**。
+> - **② 页面证据**：`webSessionPartition.ts` / `netCapture.ts` / `pwDebugCollector.ts` 改为“待提交/已提交”双阶段文档代次，same-document、失败或被替换导航不切换当前文档；网络错误按请求发起代次归属，用户 tab 网络历史保留；console/network/审计/批注/UI 统一当前文档投影（新增 `util/documentEvidence.ts`）。
+> - **③ 截图与视口**：`screenshot.ts` / `webAgentBridgeHost.ts` / `builtinCdpBridge.ts` 删除静态与录制裁图的 `webContents.capturePage` 回退，统一目标页 CDP；真实 `fromSurface` surface 回执、URL 变化丢弃、host 忽略 `clip` 时本地裁剪或明确失败。agent tab 首次交互/截图前补虚拟视口，前台 preset 不被重置；失败附 `env`，0×0 的 `wait_for(visible)` 明确失败。
+> - **④ 新工具与本地数据**：第 49 原语 `visual_compare` 支持基线像素比较、差异图、尺寸不匹配；default/plan 读基线需审批，解码前限 4,194,304 像素，禁止覆盖基线，match 不生成 diff。`evaluate_script({ mode:"dom-probe" })` 输出预算内合法 JSON、唯一选择器与尺寸/溢出矩阵并统一脱敏。
+> - **⑤ Mock、滚动与录像**：`hold` 不因 `times` 耗尽回退真网，仅显式取消/清理/关页/30s 超时放行；pending 上限 32、正常命中不释放其他 hold；正文 UTF-8 1MiB/会话 8MiB，batch 审批逐条披露且失败位置准确。内层滚动 instant + 下一帧回报；录像样本帧按 `dirname/basename` 唯一命名，主产物成功后的样本失败标 `partialSuccess`。
+> - **⑥ 验证**：定向 `npx vitest run src/main/browser src/main/webbrowser` **83 文件 / 1385 例全绿**；`npm run typecheck` 全链门禁通过；三处变异检查先红后恢复。真实 Chrome 验证 DOM 探针 2728 字符合法 JSON、滚动 600、hold+times Mock、PNG 949 差异像素；真实 Electron 完整桥接+clip 验证 1280×800 虚拟视口、offscreen 回退与 200×150 纯红目标页。按契约 417 **未跑全量**，公司项目 12 页/30+ 场景**待用户复测**。
+> - **行为口诀**：**「文档只在提交时换页，截图必须证明目标页；本地基线先审批，挂起 Mock 不放真网」**。
+>
+> 最后更新：2026-11-17（**内置浏览器可视化证据可信度加固** —— 双阶段文档代次 · 目标页 CDP 截图与 clip 裁剪 · `visual_compare` 49 原语 · DOM 探针 · 挂起 Mock/批量/字节预算 · 录像样本唯一路径 · 定向 1385 例与真实 Chrome/Electron 探针通过，待用户复测）
+
 > 🆕 **2026-11-17 追加（赛马泳道观感重构 + 放大弹层冲线态同源 —— 画布加宽 · 去分道竖线 · 泳道头双行 · 长指令默认折叠 · 窄栏子代理卡自适应 · `LaneZoom` 透传 `finished`，呈现层设计收敛 + 功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：
 > - **① 用户诉求**：三选手赛马截图反馈「每个泳道离得太近、有些拥挤，而且泳道太窄」，并追问「三选手和两选手的界面该怎么设计」；随后又报「已冲线的选手展开看怎么状态是『已停止』」。
 > - **② 判据**：布局拥挤属**呈现层设计收敛**（画布上限 / 栏距 / 分道线 / 头部排版 / 首屏长指令占位五处一起收敛）；展开弹层冲线态属**功能设计遗漏收口** —— `RaceLane` 的冲线判据是 `finished ?? !running`，原设计只让原位泳道带 `finished`，漏了 `LaneZoom` 这条同状态入口。
