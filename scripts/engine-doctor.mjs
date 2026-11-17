@@ -187,6 +187,8 @@ export function scenariosFor(engine) {
 
 /** 重复录制上限：再多也只是烧 token，方差地板 n<=5 足够暴露时序/文案抖动。 */
 export const MAX_REPEAT = 5;
+/** 单场景瞬态失败（上游 5xx/流断开）的自动重试上限；与 --repeat（方差测量）语义不同。 */
+export const MAX_RETRY = 5;
 
 export function parseArgs(argv) {
   const args = {
@@ -194,6 +196,7 @@ export function parseArgs(argv) {
     candidate: undefined,
     modelId: undefined,
     keepWire: false,
+    retry: 0,
     /** 是否包含慢场景（resume/compact：两段式录制，单次可到 5–10 分钟）。 */
     includeSlow: false,
     /** 显式排除慢场景（T1 默认清单里含 resume/compact，升级体检想快速跑一轮时用）。 */
@@ -237,6 +240,13 @@ export function parseArgs(argv) {
     // 但体检恰恰需要知道「为什么录不到」—— 透传给 recorder 的 `--keep-wire`，
     // 失败时留下 wire.failed.jsonl 供诊断（成功路径不受影响）。
     else if (flag === '--keep-wire') args.keepWire = true;
+    else if (flag === '--retry') {
+      const value = Number(argv[++i]);
+      if (!Number.isInteger(value) || value < 0 || value > MAX_RETRY) {
+        throw new Error(`--retry 必须是 0-${MAX_RETRY} 的整数（收到 ${String(argv[i])}）`);
+      }
+      args.retry = value;
+    }
     else if (flag === '--include-slow') args.includeSlow = true;
     else if (flag === '--exclude-slow') args.excludeSlow = true;
     else if (flag === '--timeout') {
@@ -411,6 +421,8 @@ function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
         : ['--model-id', args.modelId ?? baselineModelId(baseline)]),
       ...(configProfile === undefined ? [] : ['--config-profile', configProfile]),
       ...(args.keepWire === true ? ['--keep-wire'] : []),
+      // 瞬态失败重试：上游 503/流断开按 E_RECORD_FAILED 抛，recorder 侧可重跑整场景（成功只写一份）。
+      ...((args.retry ?? 0) > 0 ? ['--retry', String(args.retry)] : []),
     ],
     {
       cwd: ROOT,
@@ -2192,6 +2204,41 @@ function selftest() {
       seenModelArgs[0] === 'baseline/recorded-model',
       `未显式指定模型时必须沿用基线夹具的 modelId（实际 ${String(seenModelArgs[0])}）`,
     );
+    // --retry：上游瞬态失败（503 / 流断开）按 E_RECORD_FAILED 抛，必须能透传给 recorder 自动重跑；
+    // 不传时不得凭空加参数（否则会把本来没失败的场景也重录一遍，白烧 token 且掩盖真实失败率）。
+    {
+      const seenRetry = [];
+      const retryProbeSpawn = (command, argv) => {
+        seenRetry.push(argv.includes('--retry') ? argv[argv.indexOf('--retry') + 1] : undefined);
+        return probeSpawn(command, argv);
+      };
+      runDoctor(
+        {
+          engine: 'demo',
+          scenarios: ['turn'],
+          out: join(featureDir, 'retry-on'),
+          timeoutSec: 1,
+          retry: 2,
+        },
+        { spawnSync: retryProbeSpawn, snapshotsRoot: modelBaseline, log: () => {} },
+      );
+      assert(seenRetry[0] === '2', `--retry 未透传给 recorder（实际 ${String(seenRetry[0])}）`);
+      runDoctor(
+        { engine: 'demo', scenarios: ['turn'], out: join(featureDir, 'retry-off'), timeoutSec: 1 },
+        { spawnSync: retryProbeSpawn, snapshotsRoot: modelBaseline, log: () => {} },
+      );
+      assert(
+        seenRetry[1] === undefined,
+        `未指定 --retry 时不得凭空加参数（实际 ${String(seenRetry[1])}）`,
+      );
+      let badRetry = false;
+      try {
+        parseArgs(['--engine', 'demo', '--retry', '9']);
+      } catch (err) {
+        badRetry = /--retry/.test(err instanceof Error ? err.message : String(err));
+      }
+      assert(badRetry, '--retry 越界必须拒绝');
+    }
     seenModelArgs.length = 0;
     runDoctor(
       {
@@ -2896,11 +2943,12 @@ function main() {
     console.log(
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
-        `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--evaluate] [--promote [--write]] ` +
+        `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--retry 0-${MAX_RETRY}] [--evaluate] [--promote [--write]] ` +
         `[--accept-structural-change <理由>] [--accept-review <理由>] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
         `  --repeat <n>  每个场景重复录制 n 次（1-${MAX_REPEAT}），用 run1 vs runN 算方差地板\n` +
+        `  --retry <n>   单场景瞬态失败（上游 5xx / 流断开按 E_RECORD_FAILED）自动重跑 n 次（0-${MAX_RETRY}，默认 0）\n` +
         `  --evaluate    录制后跑候选语义评估（eval 驱动，不覆盖基线、不重算 expected）\n` +
         `  --promote     打印晋级迁移计划（归档哪个版本/写哪些场景/清单建议行），不落盘\n` +
         `  --write       仅与 --promote 同用；真正调用 engine-evidence 的 promote()\n` +
