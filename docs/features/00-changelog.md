@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（工程门禁两项退场：改动面 worktree 硬边界与 `main` 合入回执闸 —— 声明处处可开 · `main` 提交去掉回执拦截 · `land.mjs` 降级为手动合入，工程护栏收口（非产品新功能），详见 [index.md](index.md) 与 [04-features/04-324-engineering-gates-ratchet-and-ai-iteration-discipline.md](04-features/04-324-engineering-gates-ratchet-and-ai-iteration-discipline.md) §十五）**：
+> - **① 改动面声明去门槛（`scripts/scope-guard.mjs`）**：删除 `isMainWorktreeDir` 判定与主工作树拒绝分支（原「P0 硬边界：代码型会话必须在独立 git worktree 中开展」），连带删除只服务于该逃生门的 `--doc-only` 模式（声明模板不再写 `mode`、check 不再做非文档降级）；`--selftest` 改为钉「主工作树内 `--init` 成功 / 重复 `--init` 不覆盖 / init 后 check 通过」。
+> - **② `main` 合入回执闸下线（删除 `scripts/git-hooks/reference-transaction.mjs`）**：`install-hooks.mjs` 不再安装该钩子，并在 install/remove 时清理旧版残留安装与 `.git/cs-hooks` 镜像副本（只动带归属标记的）；`land.mjs` 保留为手动合入工具（`ci-static` + `vitest related` 后 ff，仍拒主工作树），回执 `<git-common-dir>/cs-land-receipts/<sha>.json` 降级为证据留痕；旁路账本助手抽到 `scripts/lib/gitBypass.mjs`（`commit-msg` 与 `health-report` 共用）。
+> - **③ 连带收口**：`run-gates.mjs` 删 `reftx:selftest` 声明与它在 `ci-static` lane 的位置（67 条门禁）；`AGENTS.md`「隔离与回退优先」改为「回退优先」（隔离 worktree 不强制）；沉淀契约 588 / 589 并登记强绑定。
+> - **验证**：`install-hooks` / `commit-msg` / `health-report` / `land` / `precommit-guard` / `run-gates --selftest` 全绿；临时仓库真链路 —— 装新钩子后 `main` 上 `git commit` 成功，裸 `fix` 提交仍被 `commit-msg` 拒；`npm run typecheck` 0 错误、`oxlint` 干净、`scope:check` 全部改动在允许面内。按契约 417 **未跑全量**。
+> - **行为口诀**：**「worktree 由用户自选，合入回执退成证据；本地只剩秒级两道钩子」**。
+>
+> 最后更新：2026-11-17（**工程门禁两项退场** —— 改动面 worktree 硬边界删除 · `main` 合入回执闸下线 · `land.mjs` 降级为手动 · 契约 588/589 · 六脚本 selftest 与 typecheck 全绿）
+
 > 🆕 **2026-11-17 追加（DSH 引擎 `0.2.2-rc.1` → `0.2.2-rc.3` 升级对接与认证晋级 —— 17 场景双录零方差原子晋级 · `team/mode` / `web/providers-changed` 白名单 · approval / background 录制裁具换代 · 全局 CLI 受控升级与真机实测，Class A 协议增量适配 + 功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-47-dsh-engine.md](04-features/04-47-dsh-engine.md)）**：
 > - **① 协议侦察结论（Class A 全增量）**：follow 快照 / `SessionProjectionMap` 新增 `agentTeam` / `conversationContinuation` / `subagentTiming`，`request/header` 增 `adapterDefaults.reasoningEffort`；`send_message` 工具入参 `agent_id` + `scope` → `agent`（唯一 schema 迁移）；新增会话事件 `team/mode` 与宿主广播 `web/providers-changed`；`usage` 增 `cacheReadTokens` / `cacheWriteTokens`、`replayState.blocks[].signature` 取代 `thinkingSignature`、`replayState.response` 精简并增 `sessionId` / `sessionFormatVersion` / `throughSeq`。**适配器解码分支零改动**。
 > - **② 解码白名单**：`dshNormalize.ts` 将 `team/mode` 收入 `KNOWN_IGNORED_SESSION_EVENTS`、`web/providers-changed` 收入 `KNOWN_IGNORED_EMITS`，`protocol.wire.test.ts` 新增 1 例钉住「静默且不进 compatAudit」。

@@ -11,7 +11,7 @@
  *   6. 命中 `scripts/seam-packs.json` 时追加对应回放 / conformance / parity 包；
  *   7. 负载敏感清单（`scripts/load-sensitive-tests.json`）按触发规则单独跑并出报告（不阻断合入）；
  *   8. 全部通过后按当前 HEAD SHA 写入合入回执到 `<git-common-dir>/cs-land-receipts/<sha>.json`；
- *   9. 传入 `--apply` 时安全 fast-forward `refs/heads/main`（由 `reference-transaction` 钩子核验回执）。
+ *   9. 传入 `--apply` 时 fast-forward `refs/heads/main`（回执只作证据留痕：main 提交不再被钩子按回执拦截）。
  *
  * 用法：
  *   node scripts/land.mjs [--apply] [--base main] [--skip-merge] [--json]
@@ -28,7 +28,15 @@ import {
   resolveGitCommonDir,
   validateCommitPolicy,
 } from './lib/gitTrailers.mjs';
-import { receiptsDir, receiptPath, evaluateTransaction } from './git-hooks/reference-transaction.mjs';
+
+/** 合入回执落点：证据留痕目录（不再有任何钩子按它放行/拦截）。 */
+function receiptsDir(gitCommonDir) {
+  return path.join(gitCommonDir, 'cs-land-receipts');
+}
+
+function receiptPath(gitCommonDir, sha) {
+  return path.join(receiptsDir(gitCommonDir), `${sha}.json`);
+}
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const VITEST_BIN = 'node_modules/vitest/vitest.mjs';
@@ -520,24 +528,6 @@ function selftest() {
     }
     assert(failedMissingVitest, '缺失 vitest 二进制时必须 fail-closed 拒绝');
     writeFileSync(path.join(wtDir, 'node_modules', 'vitest', 'vitest.mjs'), 'process.exit(0);\n');
-
-    // 7. reference-transaction 验证：无回执拒 / 有回执放
-    const mainHead = git(mainDir, ['rev-parse', 'main']).stdout.trim();
-    const commonDir = resolveGitCommonDir(wtDir);
-    const badTx = evaluateTransaction({
-      state: 'prepared',
-      stdinText: `${mainHead} 1111111111111111111111111111111111111111 refs/heads/main\n`,
-      gitCommonDir: commonDir,
-      env: {},
-    });
-    assert(!badTx.ok, 'reference-transaction 必须拒绝未写入回执的 SHA');
-    const goodTx = evaluateTransaction({
-      state: 'prepared',
-      stdinText: `${mainHead} ${okRes.receipt.sha} refs/heads/main\n`,
-      gitCommonDir: commonDir,
-      env: {},
-    });
-    assert(goodTx.ok, `reference-transaction 必须放行合法回执：${goodTx.errors?.join('; ')}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -545,7 +535,7 @@ function selftest() {
     for (const f of fails) console.error(`[land selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[land selftest] OK（主树拒 / 接缝包红 / 无 trailer 拒 / 拆分提交通过 / browser 负载报告 / 缺 vitest 拒 / ref-tx 校验）');
+  console.log('[land selftest] OK（主树拒 / 接缝包红 / 无 trailer 拒 / 拆分提交通过 / browser 负载报告 / 缺 vitest 拒）');
   return 0;
 }
 

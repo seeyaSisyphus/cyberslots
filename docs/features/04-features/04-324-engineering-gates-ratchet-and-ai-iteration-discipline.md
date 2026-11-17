@@ -156,7 +156,7 @@ DAG 模型（移植 dsh 的 run-gates）：
 
 ## 七、本地 pre-commit 钩子：`scripts/install-hooks.mjs`
 
-`.git/hooks/` **不进版本库**，克隆下来是空的。若只把钩子脚本提交进 `scripts/`，新克隆的机器上它永远不会执行 —— 门禁就成了摆设。故钩子内容写成**可提交的脚本**（`install-hooks.mjs`），由它负责落到 `.git/hooks/pre-commit`。
+`.git/hooks/` **不进版本库**，克隆下来是空的。若只把钩子脚本提交进 `scripts/`，新克隆的机器上它永远不会执行 —— 门禁就成了摆设。故钩子内容写成**可提交的脚本**（`install-hooks.mjs`），由它负责落到 `.git/hooks/`。当前两步：`pre-commit`（下文）与 `commit-msg`（fix 提交的 `Defect-Class` / `Found-By`、快照期望修改的 `Behavior-Change`）。2026-11-17 之前还装过 `reference-transaction`（`main` 合入回执闸），现已下线并会在 install/remove 时清理旧残留，见 §十五。
 
 钩子职责只做**秒级**检查：对**暂存文件**跑 oxlint 最小规则集（`lint-guard.mjs --staged`）。**为什么不跑全量门禁**：pre-commit 是「写代码当下」的反馈通道，一旦超过几秒，开发者就会用 `--no-verify` 永久绕过它 —— 那时连秒级检查也一起失效。全量检查（typecheck / test / coverage / 卫生门禁）留给 CI。
 
@@ -276,3 +276,18 @@ DAG 模型（移植 dsh 的 run-gates）：
 **验证**：`node scripts/run-gates.mjs ci-static --no-fail-fast` **33/33 通过、失败 0、跳过 0**；`npm run test:full` **14396 例 / 0 失败 / 25 跳过**（连跑两轮一致）；`coverage:guard` 六分区全部不低于基线；`typecheck` 四配置 0 错误；`scope:check` 通过。
 
 **边界（如实声明）**：本轮只修红灯与可信度，**未改门禁编排** —— `check:ci:static` 仍默认 failFast、`typecheck:web` 仍是长 `&&` 链（报告失真与互相遮蔽的结构性风险仍在，建议后续把 `contract-verify` / `agents-md` 从链里拆成独立门禁并让 `ci-static` 默认 `--no-fail-fast`）；`typecheck:tests` 仍是 6 文件抽样，未改为全量。共享工作树里其他会话的在途改动（`chatStore` / `remoteStore` / `SessionPage` 的 Workflow 行条关闭记忆、未提交的契约 505 正文等）不属于本对话改动面，其增长需由对应会话自行 accept。
+
+## 十五、工程门禁两项退场：改动面 worktree 硬边界与 `main` 合入回执闸（2026-11-17 追加，非产品新功能）
+
+**背景**：P0 止血闸时代加过两道「代理纪律」型硬约束，上线后都没有换来一次真实收益，按用户决策退场 —— ① `scripts/scope-guard.mjs --init` 拒绝在主工作树做代码型声明（只放行 `--doc-only`）；② `reference-transaction` 钩子把 `refs/heads/main` 绑到 `scripts/land.mjs` 合入回执。
+
+**判据**：两道闸都是**本机纪律装置**，不是产品能力。① 本仓自带 worktree 功能，是否隔离属用户按需决定（原话：「需要时我自己在 worktree 里启动对话即可」），工具链不该替用户选；② 回执闸只在本机生效（CI 不装钩子、`.git/hooks` 不入库），上线后唯一一次推进 `main` 走的是 `CS_LAND_BYPASS_REASON` 旁路 —— 正是引入它的那次提交本身（`f66346c3`），正常提交零次，旁路一多便退化成流水账。
+
+**落地**：
+- **① 改动面声明去门槛（`scripts/scope-guard.mjs`）** —— 删除 `isMainWorktreeDir` 判定与拒绝分支（原「P0 硬边界：代码型会话必须在独立 git worktree 中开展」），连带删除只服务于该逃生门的 `--doc-only` 模式（模板不再写 `mode` 字段、check 不再做非文档降级）；`--selftest` 改为钉「主工作树内 `--init` 成功 / 重复 `--init` 不覆盖 / init 后 check 通过」。契约 588。
+- **② `main` 合入回执闸下线（删除 `scripts/git-hooks/reference-transaction.mjs`）** —— `install-hooks.mjs` 不再安装该钩子，并在 install/remove 时清理旧版残留安装与 `.git/cs-hooks` 镜像副本（只动带归属标记的）；`land.mjs` 保留为**手动**合入工具（`ci-static` + `vitest related` 后 ff，仍拒绝在主工作树运行），回执 `<git-common-dir>/cs-land-receipts/<sha>.json` 降级为证据留痕、不再有钩子读它；旁路账本两助手抽到 `scripts/lib/gitBypass.mjs`（`commit-msg` 与 `health-report` 共用）。契约 589。
+- **③ 连带收口** —— `run-gates.mjs` 删掉 `reftx:selftest` 声明与它在 `ci-static` lane 的位置（67 条门禁）；`AGENTS.md`「隔离与回退优先」改为「回退优先」（隔离 worktree 不强制）。
+
+**验证**：`install-hooks` / `commit-msg` / `health-report` / `land` / `precommit-guard` / `run-gates --selftest` 全绿；临时仓库真链路 —— 装新钩子后 `main` 上 `git commit` 成功，裸 `fix` 提交仍被 `commit-msg` 拒（另一道闸未被误伤）；`npm run typecheck` 0 错误、`oxlint` 干净、`scope:check` 全部改动在允许面内。
+
+**行为口诀**：**「worktree 由用户自选，合入回执退成证据；本地只剩秒级两道钩子」**。

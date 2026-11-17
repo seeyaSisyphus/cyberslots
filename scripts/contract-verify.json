@@ -2072,6 +2072,26 @@
         "src/main/engine/antigravity/antigravityTranscriptWatch.ts",
         "src/main/engine/antigravity/AntigravityAdapter.ts"
       ]
+    },
+    "588": {
+      "kind": "process",
+      "verify": [
+        "scripts/scope-guard.mjs"
+      ],
+      "owner": [
+        "scripts/scope-guard.mjs"
+      ]
+    },
+    "589": {
+      "kind": "process",
+      "verify": [
+        "scripts/install-hooks.mjs"
+      ],
+      "owner": [
+        "scripts/install-hooks.mjs",
+        "scripts/land.mjs",
+        "scripts/lib/gitBypass.mjs"
+      ]
     }
   }
 }
