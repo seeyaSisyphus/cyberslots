@@ -71,3 +71,5 @@
 588. **改动面声明不设工作树门槛，隔离 worktree 由用户按需自选（强制）**：`scripts/scope-guard.mjs --init` 必须在任意检出（含主工作树）可用，**严禁**以「代码型会话必须在独立 git worktree 中开展」为由拒绝（原 P0 硬边界与其 `--doc-only` 逃生门已按用户决策整体移除，声明模板不再写 `mode` 字段）。隔离工作区是产品自身能力：需要时由用户自行在隔离 worktree 中启动对话，工具链不得替用户选。`--selftest` 必须覆盖「主工作树内 `--init` 成功 / 重复 `--init` 不覆盖 / init 后 check 通过」三组断言。
 
 589. **本地 `main` 提交不受合入回执闸拦截，`land.mjs` 降级为手动合入工具（强制）**：**严禁**再安装 `reference-transaction` 钩子把 `refs/heads/main` 绑到合入回执（该闸只在本机生效、上线后正常提交零次走过，纯摩擦）；`land.mjs` 保留手动可用（`ci-static` + `vitest related` 后 ff，仍拒绝在主工作树运行），回执 `<git-common-dir>/cs-land-receipts/<sha>.json` 仅作证据留痕、不得有钩子读它。旁路账本助手唯一真源 `scripts/lib/gitBypass.mjs`；旧版残留安装与 `.git/cs-hooks` 镜像副本由 `install-hooks` 在 install/remove 时清理（只动带归属标记的），`--selftest` 覆盖「旧安装被清 / 无回执推进 `main` 放行」。
+
+598. **引擎录制/回放夹具的断言只钉语义不变量（强制）**：回放测试的期望值必须来自**录制本身或认证清单**（用量取 `tokenUsage.total.totalTokens`、夹具版本一致性由 `engineCertification.snapshots` 门禁负责），**严禁**把某次录制的字面值（token 数、版本号）或由 I/O 时序决定的**事件相对位置**钉进断言 —— 上游模型输出略有差异就会「重录即红」并把升级永久堵死（2026-11-17 codex `0.169.0` 晋级实测：同版本三次录制 resume 用量 13177 / 13261 / 13350）。时序确实不作不变量时，在**比对前**对两侧做同一归一（如 `system.notice` 统一提前），保留条数与内容、只放弃位置；严禁改 expected 格式绕过。

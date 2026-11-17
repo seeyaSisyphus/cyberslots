@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（codex 引擎 `0.167.0` → `0.169.0` 认证晋级 —— Class A 零适配 · 录制裁具按引擎点名真实通道 · 重试真退避 + doctor `--retry` · 回放断言去三类非不变量 · 13 场景原子晋级，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md)）**：codex 跃迁到 npm `latest` `0.169.0`。
+> - **① 协议侦察**：`engine:protocol:diff` 判 **Class A** —— 方法/`required`/属性删除均 0、无类型变化；仅新增 `configWarning` 通知与 `moderation` / `contentTokenCount` / `attachedToThreadId` 等可空字段，适配器零改动。
+> - **② 宿主前提**：codex `workspace-write` 依赖 bubblewrap + 非特权 user namespace，宿主 AppArmor 限制下任何版本都写不了文件（`edit` 必红）；放行 userns（`kernel.apparmor_restrict_unprivileged_userns=0` + `/etc/sysctl.d/` 持久化，回滚即删）后恢复，并顺带修好本机默认权限档的 codex 文件写入。
+> - **③ 录取条件对齐**：`edit` 改点名 `apply_patch`（原通用提示词诱发 4000+ 推理分片 → 上游流断成 503/429）；`approval` 改「写 workspace 外绝对路径 + `require_escalated`」，由真实 writable-roots 策略触发审批；两条均带 selftest 反例锚点。
+> - **④ 工具链收口**：`runWithRetry` 补**真退避**（5/10/20/40s，上限 60s，`sleep` 可注入）；`engine-doctor` 新增 `--retry 0-5` 透传；回放断言去掉三类非不变量（resume 用量从录制取值、夹具版本交还认证门禁、`system.notice` 位置比对前归一，实测 1/8 假红 → 0/8）。
+> - **⑤ 晋级与验证**：13 场景原子晋级（`0.167.0` 全量归档、`rollbackCompatible: true`；台账 `0.169.0 live`、清单 `codex: ['0.169.0']`、覆盖总表 13 格同步）；`typecheck` exit 0，codex 回放 26 例 / 认证 22 例 / capability parity 11 例 / `productionComposition -t codex` 3 例 / 四脚本 selftest 全绿，`verify:artifacts` 与生命周期、夹具隐私守卫通过。按契约 417 **未跑全量**；`run-gates engine-upgrade` 两条红为并行会话在途（antigravity 测试旁路、kimi 生产装配在上一提交即红）。**待用户实测**：设置 → 引擎版本与更新 → codex 显示 `0.169.0` → 升级 → 会话 / 编辑 / 审批 / 子代理正常。
+> - **行为口诀**：**「Class A 不碰适配器；录制点名真实通道；断言只钉语义不变量；13 场景零方差才晋级」**。
+>
+> 最后更新：2026-11-17（**codex 0.169.0 认证晋级** —— Class A 零适配 · 录制裁具对齐 · 真退避 + `--retry` · 回放断言去非不变量 · 13 场景晋级与归档，定向全绿，待用户实测）
+
 > 🆕 **2026-11-17 追加（手机端赛马产物魔法贴全链路 —— 引用入口注入结构化 `race_artifact` 胶囊 · 草稿 / 发送 / 排队 / Steer / 回退 / 预览六面同构 · 远程 RPC `selections` 与队列投影打通，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md](04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md) §3.8、[04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：
 > - **① 用户诉求与判据**：手机端引用赛马产物（最终方案 / 选手方案 / 反驳 / 初审 / 审计）后，输入框里出现的是整段 Markdown 原文，没有桌面端那种「🐎 产物标题」魔法贴。契约 302 早已要求「以 `race_artifact` 魔法贴注入宿主草稿」，桌面临链路完整；手机端入口却仍 `formatRaceArtifactSnippet` 直拼正文，且远程 `session.send` / `goalSet` / `enqueue` / `steerQueued` 与队列投影均无 `selections` 字段、`RemoteChatSelection` 不含赛马产物 —— 判据：**功能设计遗漏**（只规划了桌面通道，漏了手机端入口 + 远程协议承载 + 回退/队列重建）。
 > - **② 共享纯逻辑（`src/shared/selectionChips.ts`）**：新增 `selectionChipLabeler` / `toRemoteSelectionRefs` / `toSelectionArtifactKind` / `fromSelectionArtifactKind` / `parseRaceArtifactRefPath` / `isSameRaceArtifactSelection` / `raceArtifactChipLabel` / `composeWithSelections` / `extractSelections` / `formatSelectionQueuePreview`，选区文案表从主进程投影下沉为双端唯一真源。
