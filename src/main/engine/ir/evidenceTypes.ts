@@ -1,5 +1,5 @@
 import type { PermissionOptionView, SubagentTranscriptEntry, TurnOrigin, UsageInfo } from '@shared/types';
-import type { RawTokenBuckets, UsageBreakdown } from '../turnUsage';
+import type { RawTokenBuckets, UsageBreakdown } from './usageKernel';
 
 /**
  * Evidence IR — 适配器向共享语义内核提交的「引擎观察到的事实」。

@@ -327,13 +327,13 @@ export class DshAdapter
    *  见 `../turnUsage`）。usage chunk 每条 = 一次真实 API 调用；reasoning 不单列
    *  —— dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数（见
    *  applyUsage）。 */
-  private readonly turnUsage = new TurnUsageAccumulator();
+  private readonly turnUsage: TurnUsageAccumulator;
   /** 携带池：不属于任何在途回合的子代理自耗用量 ——
    *   · workflow 成员：引擎不上父流，`agent-end` / `run-end` 补读后喂这里；
    *   · 普通子代理：结算补明细时父回合已收尾，`bookChildUsage` 喂这里；
    *  由 `takeBackgroundUsage()` 交 SessionManager 冲进兜底台账（与 opencode
    *  后台子代理同一条通道）。 */
-  private readonly backgroundUsage = new TurnUsageAccumulator();
+  private readonly backgroundUsage: TurnUsageAccumulator;
   /** 携带池同行的 **run 墙钟时长**（ms）：workflow 成员 token 补读落池时，其 run 的
    *  墙钟（run-end.time − run-start.time）同批累计，`takeBackgroundUsage()` 一并
    *  带出（台账行 `genMs`；契约 412 的 dsh 时长真源）。 */
@@ -392,6 +392,8 @@ export class DshAdapter
     emit: EmittedEventSink,
     catalog?: DshCatalogService,
   ) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: opts.protocolProfile?.usage });
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: opts.protocolProfile?.usage });
     this.kernel = new TurnLifecycleKernel({
       sessionId: opts.sessionId ?? opts.resumeSessionId ?? `dsh:${opts.cwd}#${++DshAdapter.nextKernelSeq}`,
       engine: 'dsh',

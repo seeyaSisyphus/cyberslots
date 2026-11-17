@@ -300,6 +300,7 @@ export class CodexAdapter
       {
         kernel: this.kernel,
         turnSettlement: this.turnSettlement,
+        usageProfile: opts.protocolProfile?.usage,
         emitPlanUpdate: (turnId, entries: PlanEntry[]) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
         emitPlanDocument: (turnId, text) => this.kernel.ingest({ kind: 'plan.document', turnId, text }),
         emitUsageUpdate: (used, size) => this.kernel.ingest({ kind: 'usage.update', used, size }),

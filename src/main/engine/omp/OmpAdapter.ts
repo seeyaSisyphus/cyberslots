@@ -121,7 +121,7 @@ export class OmpAdapter
 
   private readonly approvalMode: OmpApprovalMode;
   private readonly turnWatchdog: TurnWatchdog;
-  private readonly turnUsage = new TurnUsageAccumulator();
+  private readonly turnUsage: TurnUsageAccumulator;
   private readonly settledTools = new SettledTools();
   private readonly kernel: TurnLifecycleKernel;
   readonly dialectCensus = new DialectCensusTracker('omp');
@@ -145,6 +145,7 @@ export class OmpAdapter
     private readonly opts: OmpAdapterOptions,
     emit: EmittedEventSink,
   ) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: opts.protocolProfile?.usage });
     const kernelSessionId = opts.resumeSessionId ?? `omp:${opts.cwd}#${++OmpAdapter.nextKernelSeq}`;
     this.kernel = new TurnLifecycleKernel({
       sessionId: kernelSessionId,

@@ -8,7 +8,12 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
-import { DialectCensusTracker, type TurnLifecycleKernel, type TurnSettlementController } from '../ir';
+import {
+  DialectCensusTracker,
+  type TurnLifecycleKernel,
+  type TurnSettlementController,
+  type UsageKernelProfile,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
@@ -35,6 +40,7 @@ import {
 export interface CodexTurnStreamHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'applyDecodeResult' | 'setStatus'>;
   readonly turnSettlement: TurnSettlementController;
+  readonly usageProfile?: UsageKernelProfile;
   emitPlanUpdate(turnId: number, entries: PlanEntry[]): void;
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
@@ -335,8 +341,11 @@ export class CodexTurnStream {
         this.lastTurnUsage,
         this.bgUsageBaseline,
         this.bgApiCalls,
+        this.host.usageProfile,
       );
-      const settledUsage: UsageInfo | undefined = isCompact ? applyCompactContextGuard(usage, this.compactBeforeUsed) : usage;
+      const settledUsage: UsageInfo | undefined = isCompact
+        ? applyCompactContextGuard(usage, this.compactBeforeUsed, this.host.usageProfile)
+        : usage;
       if (isCompact) {
         const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
         this.settleCompactCardFallback(compactStatus, localTurn);
@@ -373,8 +382,15 @@ export class CodexTurnStream {
     this.settleCompactCardFallback(compactStatus, promptTurnId);
     this.watchdogFiredTurnId = undefined;
     const usage = applyCompactContextGuard(
-      settleUsageFromSnapshots(this.latestTotalUsage, this.lastTurnUsage, this.turnUsageBaseline, this.turnApiCalls),
+      settleUsageFromSnapshots(
+        this.latestTotalUsage,
+        this.lastTurnUsage,
+        this.turnUsageBaseline,
+        this.turnApiCalls,
+        this.host.usageProfile,
+      ),
       this.compactBeforeUsed,
+      this.host.usageProfile,
     );
     this.busyFlush();
     const wallMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;

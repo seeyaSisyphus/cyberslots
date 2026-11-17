@@ -350,6 +350,7 @@ export class AntigravityAdapter
       toolCards: this.kernel.toolCards,
       getCwd: () => this.opts.cwd,
       initialContextSize: opts.contextWindow ?? 0,
+      usageProfile: opts.protocolProfile?.usage,
       onToolNonTerminal: (id) => {
         if (this.selfResumed) this.liveToolIds.add(id);
       },

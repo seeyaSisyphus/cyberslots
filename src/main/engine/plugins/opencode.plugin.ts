@@ -15,7 +15,7 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
   capability: ENGINE_CAPABILITIES.opencode,
   certification: ENGINE_CERTIFIED_VERSIONS.opencode,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative' },
     background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'] },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true, supportsNegativeResetDetection: true },

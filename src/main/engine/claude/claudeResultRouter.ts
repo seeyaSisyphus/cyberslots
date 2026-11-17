@@ -8,7 +8,7 @@ import type { UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import { type TurnLifecycleKernel, type TurnSettlementController } from '../ir';
+import { type TurnLifecycleKernel, type TurnSettlementController, type UsageKernelProfile } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { approxUsage, isZeroBreakdown, type UsageBreakdown } from '../turnUsage';
 import type { ClaudeControlPlane } from './claudeControlPlane';
@@ -33,6 +33,7 @@ import {
 export interface ClaudeResultRouterHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnEnded'>;
   readonly turnSettlement?: TurnSettlementController;
+  readonly usageProfile?: UsageKernelProfile;
   readonly toolCards: ToolCardController;
   readonly subagents: ClaudeSubagents;
   readonly workflows: ClaudeWorkflows;
@@ -155,6 +156,7 @@ export class ClaudeResultRouter {
       baseline: this.lastModelUsage,
       resumeBaselinePending,
       resultHasUsage,
+      supportsNegativeResetDetection: this.host.usageProfile?.supportsNegativeResetDetection,
     });
     const deltaFramesFallback = hasUsageDelta && entries.length === 0 && !!deltaInFlight && !isZeroBreakdown(deltaInFlight.total);
     if (resultHasUsage || entries.length > 0 || deltaFramesFallback) {
@@ -299,11 +301,12 @@ export class ClaudeResultRouter {
     const usageHasData = (x: UsageInfo | undefined): x is UsageInfo =>
       x != null && (x.inputTokens ?? 0) + (x.outputTokens ?? 0) + (x.cachedInputTokens ?? 0) > 0;
     if (stopReason === 'interrupted') this.host.controlPlane.cancelUnconsumedSteers();
+    const allowApprox = this.host.usageProfile?.allowApproxFallback !== false;
     const finalUsage =
       (usageHasData(usage) ? usage : undefined) ??
       inFlightAtFinish ??
       (usageHasData(this.host.subagents.lastUsage) ? this.host.subagents.lastUsage : undefined) ??
-      (this.host.messageRouter.turnOutputChars ? approxUsage(this.host.messageRouter.turnOutputChars) : undefined);
+      (allowApprox && this.host.messageRouter.turnOutputChars ? approxUsage(this.host.messageRouter.turnOutputChars) : undefined);
     const goal = this.host.goalRuntime.goal;
     const backgroundKind = compacting
       ? ('compact' as const)

@@ -9,9 +9,13 @@ import { StringDecoder } from 'node:string_decoder';
 
 import type { PermissionMode, UsageInfo } from '@shared/types';
 import { ensureZstdReady, zstdBackend, zstdDecompressFrame } from '../codec/zstdFrames';
-import type { ResolvedProtocolProfile } from '../ir';
+import {
+  applyCompactContextGuardWithProfile,
+  settleUsageFromSnapshotsWithProfile,
+  type ResolvedProtocolProfile,
+  type UsageBreakdown,
+} from '../ir';
 import type { SubagentStream } from '../subagentStream';
-import { breakdownOf, diffBreakdown, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import {
@@ -312,33 +316,36 @@ export function classifyError(err: unknown): 'client' | 'engine' | 'provider' {
 
 export const buildPlanEntries = buildCodexPlanEntries;
 
-/** 由 `total` 差值与引擎单次快照（`last`）构造结算行。 */
+/** 由 `total` 差值与引擎单次快照（`last`）构造结算行（委托 K3 UsageKernel）。 */
 export function settleUsageFromSnapshots(
   latestTotalUsage: UsageBreakdown | undefined,
   lastTurnUsage: UsageInfo | undefined,
   baseline: UsageBreakdown | undefined,
   apiCalls: number,
+  profile?: { supportsNegativeResetDetection?: boolean },
 ): UsageInfo | undefined {
-  const extras = {
-    apiCalls: apiCalls || undefined,
-    contextUsed: lastTurnUsage?.contextUsed,
-    contextMax: lastTurnUsage?.contextMax,
-  };
-  if (latestTotalUsage && baseline) {
-    return usageFromBreakdown(diffBreakdown(latestTotalUsage, baseline), extras);
-  }
-  if (!lastTurnUsage) return undefined;
-  return usageFromBreakdown(
-    breakdownOf(lastTurnUsage.inputTokens ?? 0, lastTurnUsage.cachedInputTokens ?? 0, lastTurnUsage.outputTokens ?? 0),
-    extras,
+  return settleUsageFromSnapshotsWithProfile(
+    latestTotalUsage,
+    lastTurnUsage,
+    baseline,
+    apiCalls,
+    profile?.supportsNegativeResetDetection !== undefined
+      ? { supportsNegativeResetDetection: profile.supportsNegativeResetDetection }
+      : undefined,
   );
 }
 
-/** 压缩中的回合账守卫（BP-ENG-008）：压缩后真值未到则保留压缩前水位。 */
+/** 压缩中的回合账守卫（BP-ENG-008，委托 K3 UsageKernel）。 */
 export function applyCompactContextGuard(
   usage: UsageInfo | undefined,
   compactBeforeUsed: number | undefined,
+  profile?: { contextResetOnCompaction?: boolean },
 ): UsageInfo | undefined {
-  if (compactBeforeUsed == null) return usage;
-  return { ...(usage ?? {}), contextUsed: compactBeforeUsed };
+  return applyCompactContextGuardWithProfile(
+    usage,
+    compactBeforeUsed,
+    profile?.contextResetOnCompaction !== undefined
+      ? { contextResetOnCompaction: profile.contextResetOnCompaction }
+      : undefined,
+  );
 }

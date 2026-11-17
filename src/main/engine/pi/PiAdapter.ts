@@ -204,7 +204,7 @@ export class PiAdapter
   private contextMax = 0;
   private contextUsed = 0;
   private sessionCostUsd = 0;
-  private readonly turnUsage = new TurnUsageAccumulator();
+  private readonly turnUsage: TurnUsageAccumulator;
   private readonly turnSettlement: TurnSettlementController;
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
   private get turnId(): number {
@@ -258,6 +258,7 @@ export class PiAdapter
 
   constructor(opts: PiAdapterOptions, emit: EmittedEventSink) {
     this.opts = opts;
+    this.turnUsage = new TurnUsageAccumulator({ profile: opts.protocolProfile?.usage });
     this.kernel = new TurnLifecycleKernel({
       sessionId: opts.resumeSessionId ?? `pi:${opts.cwd}#${++PiAdapter.nextKernelSeq}`,
       engine: 'pi',

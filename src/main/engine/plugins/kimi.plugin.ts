@@ -13,7 +13,7 @@ export const KIMI_PLUGIN: MainEnginePlugin<'kimi'> = {
   capability: ENGINE_CAPABILITIES.kimi,
   certification: ENGINE_CERTIFIED_VERSIONS.kimi,
   protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative' },
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative' },
     background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'shell', 'other'] },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, watchdogKillStopReason: 'cancelled', settleOpenQuestionsOnTurnEnd: true },
     usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true },

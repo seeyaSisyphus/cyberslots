@@ -11,9 +11,17 @@
 
 import type { UsageInfo } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
+import type { UsageKernelProfile } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent, syntheticCardId } from '../toolCard';
-import { addBreakdown, breakdownOf, bucketsToBreakdown, snapshotFromBreakdown, TurnUsageAccumulator } from '../turnUsage';
+import {
+  addBreakdown,
+  breakdownOf,
+  bucketsToBreakdown,
+  diffCumulative,
+  snapshotFromBreakdown,
+  TurnUsageAccumulator,
+} from '../turnUsage';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
@@ -37,6 +45,7 @@ export interface OpencodeCompactionUsageHost {
   isTurnActive: () => boolean;
   isDisposed: () => boolean;
   getContextWindow: (modelId: string) => number | undefined;
+  usageProfile?: UsageKernelProfile;
   toolCards: ToolCardController;
   emitUsageUpdate: (frame: { used: number; size: number; costUsd?: number }) => void;
   api: (path: string, init?: { method?: string; body?: string }) => Promise<{ ok: boolean; status: number; json: unknown }>;
@@ -48,15 +57,18 @@ export class OpencodeCompactionUsage {
   private lastCumulative: OpencodeTokenBucket | undefined;
   private turnBaseCumulative: OpencodeTokenBucket | undefined;
   private stepSeq = 0;
-  private readonly turnUsage = new TurnUsageAccumulator();
+  private readonly turnUsage: TurnUsageAccumulator;
   private hasStepUsage = false;
   private turnCost = 0;
-  private readonly backgroundUsage = new TurnUsageAccumulator();
+  private readonly backgroundUsage: TurnUsageAccumulator;
   private backgroundDurationMs = 0;
   private compactionCardId = '';
   private compactionBefore: number | undefined;
 
-  constructor(private readonly host: OpencodeCompactionUsageHost) {}
+  constructor(private readonly host: OpencodeCompactionUsageHost) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
+  }
 
   /** 新回合起跑（prompt 回合 & 自发接续回合共用）：捕获差分基准并重置回合账。 */
   onTurnStart(): void {
@@ -302,12 +314,21 @@ export class OpencodeCompactionUsage {
     if (this.hasStepUsage || !t) return;
     const base = this.turnBaseCumulative;
     if (!base) return;
-    const input = Math.max(0, t.input - base.input);
-    const cacheRead = Math.max(0, t.cacheRead - base.cacheRead);
-    const cacheWrite = Math.max(0, t.cacheWrite - base.cacheWrite);
-    const output = Math.max(0, t.output + t.reasoning - (base.output + base.reasoning));
-    if (input || output || cacheRead || cacheWrite) {
-      this.turnUsage.addRaw({ input, cacheRead, cacheWrite, output });
+    const baseB = bucketsToBreakdown({
+      input: base.input,
+      cacheRead: base.cacheRead,
+      cacheWrite: base.cacheWrite,
+      output: base.output + base.reasoning,
+    });
+    const curB = bucketsToBreakdown({
+      input: t.input,
+      cacheRead: t.cacheRead,
+      cacheWrite: t.cacheWrite,
+      output: t.output + t.reasoning,
+    });
+    const delta = diffCumulative(baseB, curB, this.host.usageProfile?.supportsNegativeResetDetection ?? true);
+    if (delta.inputTokens || delta.outputTokens || delta.cachedInputTokens) {
+      this.turnUsage.add(delta);
     }
     this.hasStepUsage = true;
   }

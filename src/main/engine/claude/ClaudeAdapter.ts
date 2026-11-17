@@ -272,6 +272,7 @@ export class ClaudeAdapter
       countAliveMonitors: () => this.workflows.countAliveMonitors(),
       emitBackgroundStatus: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
       backgroundProfile: opts.protocolProfile?.background,
+      usageProfile: opts.protocolProfile?.usage,
       finishTurn: (stopReason, startedAt, usage, durationMs) => this.finishTurn(stopReason, startedAt, usage, durationMs),
     });
 
@@ -390,6 +391,7 @@ export class ClaudeAdapter
       {
         kernel: this.kernel,
         turnSettlement: this.turnSettlement,
+        usageProfile: opts.protocolProfile?.usage,
         toolCards: this.toolCards,
         subagents: this.subagents,
         workflows: this.workflows,

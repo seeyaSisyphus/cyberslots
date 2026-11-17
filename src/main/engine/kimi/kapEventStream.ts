@@ -11,6 +11,7 @@ import {
   TurnSettlementController,
   type TurnLifecycleKernel,
   type TurnSettlementKernelProfile,
+  type UsageKernelProfile,
 } from '../ir';
 
 const DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
@@ -104,7 +105,7 @@ export interface KapEventStreamHost {
 }
 
 export class KapEventStream {
-  readonly turnUsage = new TurnUsageAccumulator();
+  readonly turnUsage: TurnUsageAccumulator;
   readonly dialectCensus: DialectCensusTracker;
   mainAgentId: string | undefined;
   lastCtx: { used: number; size: number } | undefined;
@@ -121,8 +122,10 @@ export class KapEventStream {
     private readonly kernel: TurnLifecycleKernel,
     dialectCensus = new DialectCensusTracker('kimi'),
     turnSettlement?: TurnSettlementController,
+    usageProfile?: UsageKernelProfile,
   ) {
     this.dialectCensus = dialectCensus;
+    this.turnUsage = new TurnUsageAccumulator({ profile: usageProfile });
     this.turnSettlement =
       turnSettlement ?? new TurnSettlementController(DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE, kernel);
   }

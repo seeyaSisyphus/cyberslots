@@ -30,7 +30,7 @@ import {
   toSubagentMeta,
 } from './claudeWire';
 import type { ClaudeDecodedMonitorNotification, ClaudeDecodedSystemEvent } from './claudeWireDecoder';
-import type { BackgroundKernelProfile } from '../ir';
+import type { BackgroundKernelProfile, UsageKernelProfile } from '../ir';
 
 export interface ClaudeSubagentsHost {
   readonly toolCards: ToolCardController;
@@ -47,12 +47,13 @@ export interface ClaudeSubagentsHost {
   countAliveMonitors: () => number;
   emitBackgroundStatus: (status: BackgroundStatusSnapshot) => void;
   backgroundProfile?: BackgroundKernelProfile;
+  usageProfile?: UsageKernelProfile;
   finishTurn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void;
 }
 
 export class ClaudeSubagents {
-  readonly turnUsage = new TurnUsageAccumulator();
-  readonly backgroundUsage = new TurnUsageAccumulator();
+  readonly turnUsage: TurnUsageAccumulator;
+  readonly backgroundUsage: TurnUsageAccumulator;
   backgroundDurationMs = 0;
   heldDurationMs = 0;
   turnHeld = false;
@@ -76,6 +77,8 @@ export class ClaudeSubagents {
   readonly bg: BackgroundLedger;
 
   constructor(private readonly host: ClaudeSubagentsHost) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
     this.bg = new BackgroundLedger(
       {
         emit: (s) => this.host.emitBackgroundStatus(s),

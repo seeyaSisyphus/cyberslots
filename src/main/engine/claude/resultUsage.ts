@@ -63,6 +63,7 @@ export function collectUsageEntries(opts: {
   baseline: Map<string, UsageBreakdown>;
   resumeBaselinePending: boolean;
   resultHasUsage: boolean;
+  supportsNegativeResetDetection?: boolean;
 }): { entries: UsageEntry[]; emptyDeltaWithUsage: boolean } {
   const entries: UsageEntry[] = [];
   if (opts.hasDelta) {
@@ -80,9 +81,10 @@ export function collectUsageEntries(opts: {
     }
     return { entries, emptyDeltaWithUsage: entries.length === 0 && opts.resultHasUsage };
   }
+  const allowReset = opts.supportsNegativeResetDetection ?? true;
   for (const [id, mu] of Object.entries(opts.modelUsage)) {
     const cur = readModelBreakdown(mu);
-    const breakdown = opts.resumeBaselinePending ? ZERO_BREAKDOWN : diffCumulative(opts.baseline.get(id), cur);
+    const breakdown = opts.resumeBaselinePending ? ZERO_BREAKDOWN : diffCumulative(opts.baseline.get(id), cur, allowReset);
     opts.baseline.set(id, cur);
     if (!isZeroBreakdown(breakdown)) entries.push({ model: id, breakdown });
   }

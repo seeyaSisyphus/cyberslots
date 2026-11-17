@@ -386,6 +386,7 @@ export class OpencodeAdapter
       isTurnActive: () => this.turnActive,
       isDisposed: () => this.disposed,
       getContextWindow: (modelId) => this.entryOf(modelId)?.contextWindow,
+      usageProfile: opts.protocolProfile?.usage,
       toolCards: this.toolCards,
       emitUsageUpdate: (u) => {
         this.kernel.ingest({ kind: 'usage.update', ...u });
