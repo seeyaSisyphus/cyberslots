@@ -31,7 +31,8 @@ import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageA
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { raceMemberStatus, type RaceMemberStatus } from '@shared/raceMemberStatus';
 import { deriveRacePill, type RacePillFacts, type RacePillKind } from '@shared/raceView';
-import { formatRaceArtifactSnippet } from '@shared/selectionChips';
+import { toSelectionArtifactKind } from '@shared/selectionChips';
+import type { RaceArtifactSelection } from '@shared/types';
 import { rpcErrorMessage } from '../rpc/errors';
 export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
 
@@ -123,6 +124,47 @@ export function getMobileRaceArtifactEntries(
     });
   }
   return entries;
+}
+
+/** 产物类别 → 对应赛马角色映射（RaceStatusPill 与 RacePage 抽屉共用）。 */
+export function artifactRoleOf(kind: RemoteRaceArtifactKind): RemoteRaceRole {
+  switch (kind) {
+    case 'planA':
+    case 'rebuttalA':
+      return 'racerA';
+    case 'planB':
+    case 'rebuttalB':
+      return 'racerB';
+    case 'planC':
+    case 'rebuttalC':
+      return 'racerC';
+    case 'finalPlan':
+      return 'judge';
+    case 'audit':
+      return 'auditor';
+    case 'preJudgeDetail':
+      return 'preJudge';
+  }
+}
+
+/** 构造赛马产物引用选区（RaceStatusPill 与 RacePage 共用同一标签口径）。 */
+export function buildMobileRaceArtifactSelection(
+  race: RemoteRaceGroup,
+  kind: RemoteRaceArtifactKind,
+  text: string,
+  t: (key: MobileMsgKey, params?: Record<string, string | number>) => string,
+  fallbackTitle?: string,
+): RaceArtifactSelection {
+  const entry = getMobileRaceArtifactEntries(race, t).find((a) => a.kind === kind);
+  return {
+    id: `race-sel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'race_artifact',
+    raceId: race.id,
+    artifactKind: toSelectionArtifactKind(kind),
+    title: fallbackTitle || entry?.title || kind,
+    ...(entry?.roleLabel ? { roleLabel: entry.roleLabel } : {}),
+    text,
+  };
 }
 
 /**
@@ -507,11 +549,10 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
 
   if (!race) return null;
 
-  const handleQuote = (text: string, title: string) => {
-    const snippet = formatRaceArtifactSnippet(title, text);
-    const cur = useRemoteStore.getState().drafts[sessionId] ?? '';
-    const next = cur ? `${cur}\n\n${snippet}\n` : `${snippet}\n`;
-    useRemoteStore.getState().setDraft(sessionId, next);
+  const handleQuote = (text: string, title: string, quotedKind?: RemoteRaceArtifactKind) => {
+    const k = quotedKind ?? viewArtifactKind ?? 'finalPlan';
+    const sel = buildMobileRaceArtifactSelection(race, k, text, t, title);
+    useRemoteStore.getState().addDraftSelection(sessionId, sel);
     showToast(t('raceQuotedToChat'));
   };
 
@@ -553,7 +594,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
     const key = `${race.id}:${kind}`;
     const cached = useRemoteStore.getState().raceArtifacts[key];
     if (cached) {
-      handleQuote(cached, itemTitle);
+      handleQuote(cached, itemTitle, kind);
       return;
     }
     // 顺序铁律：缓存 → **先拉全文** → 失败才降级本地摘要。反序（先摘要）会让
@@ -562,7 +603,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
     void useRemoteStore.getState().loadRaceArtifact(race.id, kind).then((ok) => {
       const loaded = useRemoteStore.getState().raceArtifacts[key];
       if (ok && loaded) {
-        handleQuote(loaded, itemTitle);
+        handleQuote(loaded, itemTitle, kind);
         return;
       }
       // 拉取失败：退到本地已有摘要（audit → 与抽屉同源的摘要文档；preJudge →
@@ -570,12 +611,12 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
       if (kind === 'audit') {
         const summary = auditSummaryFallback(race.audit, t);
         if (summary) {
-          handleQuote(summary, itemTitle);
+          handleQuote(summary, itemTitle, kind);
           return;
         }
       }
       if (kind === 'preJudgeDetail' && race.preJudgeRecommendation?.summary) {
-        handleQuote(race.preJudgeRecommendation.summary, itemTitle);
+        handleQuote(race.preJudgeRecommendation.summary, itemTitle, kind);
         return;
       }
       showToast(t('raceArtifactLoadFailed'));
@@ -824,7 +865,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                 ? race.preJudgeRecommendation?.summary
                 : undefined
           }
-          roleConfig={race.roles.judge}
+          roleConfig={viewArtifactKind ? race.roles[artifactRoleOf(viewArtifactKind)] : undefined}
           onQuote={handleQuote}
           onClose={() => setViewArtifactKind(null)}
           onOpenFile={onOpenFile}

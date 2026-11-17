@@ -551,9 +551,10 @@ export class SessionLifecycleOpsCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
+    extras: { selections?: ChatSelection[] } = {},
   ): Promise<boolean> {
     if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
-    return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal);
+    return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal, extras);
   }
 
   steerRemoteQueued(sessionId: string, id: string, text: string): Promise<boolean> {

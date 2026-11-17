@@ -11,6 +11,7 @@
  */
 
 import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from './types';
+import type { RemoteRaceArtifactKind, RemoteSelectionRef } from './remote';
 import type { WebRecordingEvidence, WebRecordingStep } from './webBrowser';
 import { cutText } from './text';
 import {
@@ -493,6 +494,118 @@ export function serializeSelections(sels?: ChatSelection[]): string {
           ? ENVELOPE_INTRO_ANNOTATION
           : ENVELOPE_INTRO_CODE;
   return `${intro}${blocks.join('\n\n')}\n\n`;
+}
+
+const SEL_LABEL_TEXTS: Record<'zh' | 'en', { selLineCount: string; annChipLabel: string }> = {
+  zh: { selLineCount: '{n} 行', annChipLabel: '页面批注：{text}' },
+  en: { selLineCount: '{n} lines', annChipLabel: 'Page annotation: {text}' },
+};
+
+/** 桌面/主进程/手机共用的选区文案格式化函数（按双端同源文案展开）。 */
+export function selectionChipLabeler(lang: 'zh' | 'en' = 'zh'): SelectionChipLabelT {
+  return (key, params) => {
+    let s = SEL_LABEL_TEXTS[lang][key];
+    for (const [k, v] of Object.entries(params)) s = s.replaceAll(`{${k}}`, String(v));
+    return s;
+  };
+}
+
+/** 选区集合 → 远程精简引用投影（marker 预计算、不含快照正文）。 */
+export function toRemoteSelectionRefs(
+  selections: readonly ChatSelection[] | undefined,
+  lang: 'zh' | 'en' = 'zh',
+): RemoteSelectionRef[] | undefined {
+  if (!selections?.length) return undefined;
+  const labelT = selectionChipLabeler(lang);
+  return selections.map((s) => selectionChipMarker(s, labelT));
+}
+
+/** 赛马产物引用标记值域 ↔ RPC RemoteRaceArtifactKind 映射（preJudgeDetail ⇄ preJudge）。 */
+const SELECTION_ARTIFACT_KINDS: ReadonlySet<RaceArtifactSelection['artifactKind']> = new Set([
+  'finalPlan',
+  'planA',
+  'planB',
+  'planC',
+  'rebuttalA',
+  'rebuttalB',
+  'rebuttalC',
+  'preJudge',
+  'audit',
+]);
+
+export function toSelectionArtifactKind(kind: RemoteRaceArtifactKind): RaceArtifactSelection['artifactKind'] {
+  return kind === 'preJudgeDetail' ? 'preJudge' : kind;
+}
+
+export function fromSelectionArtifactKind(kind: RaceArtifactSelection['artifactKind']): RemoteRaceArtifactKind {
+  return kind === 'preJudge' ? 'preJudgeDetail' : kind;
+}
+
+/** 解析 `race:<raceId>:<artifactKind>` 引用出处，失败回 null。 */
+export function parseRaceArtifactRefPath(path: string): { raceId: string; artifactKind: RaceArtifactSelection['artifactKind'] } | null {
+  if (!path.startsWith('race:')) return null;
+  const lastColon = path.lastIndexOf(':');
+  if (lastColon <= 5) return null;
+  const raceId = path.slice(5, lastColon);
+  const kind = path.slice(lastColon + 1) as RaceArtifactSelection['artifactKind'];
+  if (!raceId || !SELECTION_ARTIFACT_KINDS.has(kind)) return null;
+  return { raceId, artifactKind: kind };
+}
+
+/** 赛马产物引用去重判据（契约 302：同 raceId + artifactKind + 文本快照视为同一张卡片）。 */
+export function isSameRaceArtifactSelection(a: RaceArtifactSelection, b: RaceArtifactSelection): boolean {
+  return a.raceId === b.raceId && a.artifactKind === b.artifactKind && a.text === b.text;
+}
+
+/** 赛马产物标题 + 可选角色后缀（纯文本展示，不带 `(race:...)` 机器出处）。 */
+export function raceArtifactChipLabel(title: string, roleLabel?: string): string {
+  return roleLabel ? `${title} (${roleLabel})` : title;
+}
+
+/** 发送拼装：把选区/赛马产物魔法贴标记以空格隔开前置到正文前（空正文时纯标记）。 */
+export function composeWithSelections(
+  text: string,
+  selections: readonly ChatSelection[],
+  t: SelectionChipLabelT,
+): string {
+  if (!selections.length) return text;
+  const markers = selections.map((s) => selectionChipMarker(s, t).marker).join(' ');
+  const trimmed = text.trim();
+  return trimmed ? `${markers} ${trimmed}` : markers;
+}
+
+/**
+ * 回填还原：按已知选区对象从正文摘除其魔法贴标记（每个选区只摘首个匹配项），
+ * 返回去标记后的用户输入正文与命中的选区清单。
+ */
+export function extractSelections<T extends ChatSelection>(
+  text: string,
+  selections: readonly T[],
+  t: SelectionChipLabelT,
+): { text: string; selections: T[] } {
+  if (!selections.length) return { text, selections: [] };
+  const extracted: T[] = [];
+  let out = text;
+  for (const sel of selections) {
+    const marker = selectionChipMarker(sel, t).marker;
+    const idx = out.indexOf(marker);
+    if (idx < 0) continue;
+    out = out.slice(0, idx) + out.slice(idx + marker.length);
+    extracted.push(sel);
+  }
+  return { text: out.replace(/\n{3,}/g, '\n\n').replace(/ {2,}/g, ' ').trim(), selections: extracted };
+}
+
+/** 队列行展示预览：把机器出处标记替换为可读胶囊标签（去掉 `(race:id:kind)` 尾巴）。 */
+export function formatSelectionQueuePreview(text: string, refs?: readonly RemoteSelectionRef[]): string {
+  if (!refs?.length || !text) return text;
+  let out = text;
+  for (const r of refs) {
+    if (!r.marker) continue;
+    const label = `${r.name}${r.rangeLabel ?? ''}`;
+    out = out.split(r.marker).join(label);
+  }
+  return out.replace(/ {2,}/g, ' ').trim();
 }
 
 /**

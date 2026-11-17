@@ -1,4 +1,4 @@
-import type { EngineEvent, EngineId } from '@shared/types';
+import type { ChatSelection, EngineEvent, EngineId } from '@shared/types';
 
 import { log } from '../../log/logger';
 
@@ -21,6 +21,7 @@ export interface SteerEchoHost {
 interface PendingSteerEcho {
   text: string;
   attachments?: string[];
+  selections?: ChatSelection[];
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -38,7 +39,7 @@ export class SteerEchoTracker {
   }
 
   /** 登记待确认的 steer 回显；真实确认或回合末取消时结算。 */
-  track(sessionId: string, messageId: string, text: string, attachments?: string[]): void {
+  track(sessionId: string, messageId: string, text: string, attachments?: string[], selections?: ChatSelection[]): void {
     this.cancel(sessionId, messageId);
     const timer = setTimeout(() => this.unconfirmed(sessionId, messageId), this.timeoutMs);
     let byMessage = this.pending.get(sessionId);
@@ -46,7 +47,7 @@ export class SteerEchoTracker {
       byMessage = new Map();
       this.pending.set(sessionId, byMessage);
     }
-    byMessage.set(messageId, { text, attachments, timer });
+    byMessage.set(messageId, { text, attachments, ...(selections?.length ? { selections } : {}), timer });
   }
 
   private unconfirmed(sessionId: string, messageId: string): void {
@@ -89,6 +90,7 @@ export class SteerEchoTracker {
       turnId,
       text: entry.text,
       attachments: entry.attachments,
+      ...(entry.selections?.length ? { selections: entry.selections } : {}),
       messageId,
     });
   }

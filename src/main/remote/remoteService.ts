@@ -85,7 +85,7 @@ import { PairingManager } from './pairingManager';
 import { RelayLeg, type RelayLegCallbacks } from './relayLeg';
 import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
-import { toSessionSummary, pickQueueAttachmentFields } from './settingsProjection';
+import { toSessionSummary, pickQueueAttachmentFields, pickQueueSelectionFields } from './settingsProjection';
 import { RpcHandler, MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -1612,6 +1612,7 @@ export class RemoteService {
           id: it.id,
           text: it.text,
           ...pickQueueAttachmentFields(it),
+          ...pickQueueSelectionFields(it),
           steering: it.steering === true ? true : undefined,
           steerAcked: it.steerAcked === false ? false : undefined,
           goal: it.goal === true ? true : undefined,
@@ -1643,6 +1644,7 @@ export class RemoteService {
         // （旧口径 200_000 会把已收下的长消息截成半截回显）。
         text: it.text.slice(0, MAX_SEND_TEXT_CHARS),
         ...pickQueueAttachmentFields(it),
+        ...pickQueueSelectionFields(it),
         goal: it.goal === true ? true : undefined,
       },
     });

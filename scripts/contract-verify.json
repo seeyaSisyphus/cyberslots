@@ -2140,6 +2140,22 @@
         "src/main/browser/mockRouteSpec.ts",
         "src/main/browser/policy.ts"
       ]
+    },
+    "597": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/rpcHandler.raceArtifactSelections.test.ts",
+        "src/main/remote/settingsProjection.test.ts",
+        "mobile/src/pages/SessionPage.fileChips.test.tsx"
+      ],
+      "owner": [
+        "src/main/remote/rpcShared.ts",
+        "src/main/remote/rpcHandler.ts",
+        "src/main/remote/rpcSessionControlHandlers.ts",
+        "src/main/remote/settingsProjection.ts",
+        "mobile/src/pages/session/useSessionSendAndQueue.ts",
+        "mobile/src/store/remoteStore.ts"
+      ]
     }
   }
 }

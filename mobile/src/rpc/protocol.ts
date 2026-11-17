@@ -26,13 +26,12 @@ import type {
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   RemoteWorkspaceEntry,
-  RemoteUserAttachment,
   RemoteCronAttachment,
   RemoteEngineModelOption,
   RemoteVisibilityRow,
   HiddenModelsDelta,
 } from '@shared/remote';
-import type { PermissionMode, SessionCapabilities, ToolCallStatus, PlanEntry, SubagentRole, SkillTargetId, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
+import type { PermissionMode, SessionCapabilities, ToolCallStatus, PlanEntry, SubagentRole, SkillTargetId, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal, RaceArtifactSelection } from '@shared/types';
 import type { STTProviderType, PublicSTTSettings } from '@shared/stt';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { ReviewFindings } from '@shared/types';
@@ -108,6 +107,7 @@ export type {
   RemoteSkillProposalsView,
   RemoteMessageBody,
   RemoteSelectionRef,
+  RemoteUndoResult,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   SessionDigest,
@@ -169,6 +169,8 @@ export type {
   OmpQuota,
   ModelUsageRow,
   ShadowRefusal as RemoteShadowRefusal,
+  ChatSelection,
+  RaceArtifactSelection,
 } from '@shared/types';
 export type {
   STTProviderType,
@@ -537,7 +539,7 @@ export interface RemoteAnnotationSelection {
   box?: { x: number; y: number; width: number; height: number };
   attachmentPath?: string;
 }
-export type RemoteChatSelection = RemoteCodeSelection | RemoteTerminalSelection | RemoteAnnotationSelection;
+export type RemoteChatSelection = RemoteCodeSelection | RemoteTerminalSelection | RemoteAnnotationSelection | RaceArtifactSelection;
 
 export type RemoteMessage =
   | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
@@ -863,22 +865,6 @@ export interface RemoteFsExistsResult {
 }
 
 /** 「回退到某提问」预览投影（session.undoPreview）。 */
-
-/** session.undo 返回（被移除的提问文本与附件，供输入框回填）。 */
-export interface RemoteUndoResult {
-  text: string;
-  attachments?: string[];
-  /** 附件中图片的 data URL（attachments 是桌面磁盘路径手机不可读，用此字段回填）。 */
-  images?: string[];
-  /** 附件中手机上传的非图片文档（remote-upload 路径，单条合计 base64 ≤ 10MiB），
-   *  供输入框回填文件草稿；工作区文件引用不在此列。 */
-  documents?: RemoteUserAttachment[];
-  /** 被移除提问携带的选区引用快照（桌面端回填重建魔法贴用；手机端纯文本通道无选区胶囊概念，忽略）。
-   *  桌面侧类型为 ChatSelection[]，移动端不消费故以 unknown[] 占位保持字段对齐。 */
-  selections?: unknown[];
-  /** 被移除的提问是作为 Goal 发送的：回填后重发必须恢复目标模式（goal 编辑语义）。 */
-  sentAsGoal?: boolean;
-}
 
 /** session.workspaceUpdate 返回 — 与桌面投影同构；ambiguous 命中多个同名
  *  工作区实体时让用户选择后带 workspaceId 重试；untrusted 需先 trust.confirm。 */

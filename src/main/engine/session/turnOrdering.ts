@@ -23,6 +23,7 @@ export interface PendingSteerBoundary {
   messageId?: string;
   text: string;
   attachments?: string[];
+  selections?: import('@shared/types').ChatSelection[];
   activeTurnId?: number;
   boundaryReady?: boolean;
 }
@@ -294,6 +295,7 @@ export class TurnOrdering {
         turnId: item.activeTurnId ?? turnId ?? 0,
         text: item.text,
         attachments: item.attachments,
+        ...(item.selections?.length ? { selections: item.selections } : {}),
         messageId: item.messageId,
       });
     }

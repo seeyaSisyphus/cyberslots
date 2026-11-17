@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（Oh My Pi 认证晋级至 18.22.0 —— 18.18.6 → 18.20.3 → 18.22.0 两段原子晋级 · 13 场景 probe 证据 · 双版本归档回滚可回放，引擎升级收口，详见 [index.md](index.md) 与 [04-features/04-17-omp.md](04-features/04-17-omp.md)）**：用户执行 `/engine-upgrade` 完成 `omp` 升级，本机 CLI 随后从 `18.20.3` 再升到 `18.22.0`；上一轮因晋级门禁闭锁停在 `18.18.6`，主线 `ed419d88` 收口「已审阅结构变化」放行语义后连续完成两次原子晋级。
+> - **① 协议审阅（零适配改动）**：18.20.3 的 `SelectUiRequest` 可选 UI 字段、`TodoStatus` 去 `blocked`/`blocker`、`thinkingSignature`/`responseId` → `textSignature`/`thoughtSignature`、`task` 入参 `tasks[].agent`、`bash` 入参收窄 + `details.timeoutSeconds`/`trace`、`model.compatConfig` → `model.compat.*`、新增 `auto_retry_*` 与 `manual_compaction_*` 帧，均为上游 A 类演进；18.22.0 的 `rpc-wire` 仅新增 `BashResult.fork?: ShellForkOutcome { carried, jobs }` 与 `hasPendingAsyncWork` 描述扩展，`agent_pause` 经 `toWireEvent()` 投影后 RPC 流仍每轮 `agent_end`，录制 wire 无 `agent_pause` 帧。
+> - **② 原子晋级与证据**：`engine-doctor --promote --write` 两次均 13 场景 `recorded`（`engineVersionSource=probe`）、`candidate-eval` 13/13 `drive=ok`，`--accept-structural-change` 记录审阅依据；`evidenceSha256` 分别为 `69abb7c6…`（18.20.3）与 `670586de…`（18.22.0）。`test/snapshots/omp/**` 换为 18.22.0 三件套，`test/snapshots/_archive/omp/{18.18.6,18.20.3}` 各 13 场景归档，台账 14 条（18.20.3 `superseded`、18.22.0 `live`），`ENGINE_CERTIFIED_VERSIONS.omp` 与覆盖总表同步为 `18.22.0`。
+> - **③ 验证**：`engine:doctor --status --engine omp` → `T1 | 18.22.0 | probe | PROMOTED`；归档回滚兼容 `true`；`engine-scenario-coverage --check` 零漂移；`npm run typecheck` 四段 + 全链静态守卫全绿；定向 Vitest 7 文件 163 例通过（4 例红为并行 kimi 2.6.2 断言未同步）；`engine-upgrade --engine omp` 门禁 15/17（2 红均为并行会话在途：antigravity 测试旁路与 `kimi.planStream` 陈旧豁免）。按契约 417 **未跑全量**；桌面真机验收**待用户实测**。
+> - **行为口诀**：**「结构差异逐条审、probe 证据才晋级；旧版必须能回放，清单/台账/夹具三件同批落」**。
+>
+> 最后更新：2026-11-17（**Oh My Pi 认证晋级 18.22.0** —— 18.18.6 → 18.20.3 → 18.22.0 两段原子晋级 · 13 场景 probe 证据 · 双版本归档回滚可回放 · 清单/台账/覆盖总表同批 · 定向 163 例通过，待用户实测）
+
 > 🆕 **2026-11-17 追加（内置浏览器长链路可视化证据可信度加固 · 视觉基线比较（49 原语）· DOM 探针 · 挂起 Mock 与录像样本收口 —— 文档代次 / 截图 provenance / 0×0 诊断 / 本地基线安全，功能设计补齐 + 纯实现缺陷修复，详见 [index.md](index.md) 与 [04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md](04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md) §六）**：
 > - **① 用户诉求与判据**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景可视化测试暴露“截图假证据、0×0 视口假象、跨文档旧错误、缺视觉基线/内层滚动/可挂起 Mock/单帧取证”。截图 provenance、后台视口前置、DOM 探针预算与本地基线审批属**功能设计遗漏补齐**；文档代次、迟到错误归属、`clip` 被忽略、`hold+times` 回退真网、样本帧路径剥扩展名属**纯实现缺陷**（[BP-BROWSER-007](../bug-patterns/index.md)）；`visual_compare`、DOM 探针、挂起/批量 Mock 属**新功能建设**。
 > - **② 页面证据**：`webSessionPartition.ts` / `netCapture.ts` / `pwDebugCollector.ts` 改为“待提交/已提交”双阶段文档代次，same-document、失败或被替换导航不切换当前文档；网络错误按请求发起代次归属，用户 tab 网络历史保留；console/network/审计/批注/UI 统一当前文档投影（新增 `util/documentEvidence.ts`）。

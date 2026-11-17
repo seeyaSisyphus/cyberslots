@@ -19,6 +19,7 @@ import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type Public
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
+import { serializeSelections } from '@shared/selectionChips';
 import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines, loadEngineConfigsSnap, settleSegment } from '../engine/engineCatalogFacade';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
@@ -43,6 +44,7 @@ import {
   autoTitleRemote,
   ingestAttachments,
   ingestFileAttachments,
+  ingestSelections,
   modelLabelsFrom,
   msgLang,
   requireArchivedRemoteSession,
@@ -570,7 +572,8 @@ export class RpcHandler {
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
     const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-    if (!text.trim() && !hasAttachments) throw new RemoteError(-32602, 'invalid_params: text');
+    const selections = ingestSelections(this.deps, params.selections);
+    if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
 
@@ -601,18 +604,22 @@ export class RpcHandler {
     // （实测长回合 871s），await 会把 RPC 拖过手机端超时 → 手机误判失败、
     // 撤气泡回显输入框。与桌面渲染层同构：announce 后台投递、状态走事件推送。
     const messageId = randomUUID();
-    autoTitleRemote(this.deps, meta.id, text, fileRefPaths);
+    autoTitleRemote(this.deps, meta.id, text, fileRefPaths, selections);
     // 思考深度所见即所得：与桌面 sendPromptTo 同解析口径。会话显式选档优先；
     // 未显选时 codex/kimi/claude/omp 下发 buildRuntimeView 解析出的默认档，
     // opencode/dsh 无默认声明则不下发、跟随引擎当前档。
     const effort = this.deps.service.promptEffort(meta);
-    // sidechat 只读护栏（kimi/opencode）：投引擎文本前置只读指令，气泡仍显示原文
-    // （对齐桌面 sendPromptTo 的 enginePrefix 语义；codex 分支由 plan 模式硬隔离）。
-    const engineText = meta.sidechat && sidechatNeedsGuard(meta.engine) ? `${SIDECHAT_GUARD}\n\n${text}` : text;
+    // sidechat 只读护栏（kimi/opencode）与选区信封仅随引擎正文下发；气泡保留 displayText（含胶囊标记）。
+    const selPrefix = selections.length ? serializeSelections(selections) : '';
+    const sidechatPrefix = meta.sidechat && sidechatNeedsGuard(meta.engine) ? `${SIDECHAT_GUARD}\n\n` : '';
+    const engineText = `${sidechatPrefix}${selPrefix}${text}`;
     // displayText 保持引擎下发文本与气泡文本双轨；投递中止由 session.dispatchAborted 收敛 pending。
     this.deps.xagent?.onParentUserTurn(meta.id);
     void sessions
-      .prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user', { displayText: text })
+      .prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user', {
+        displayText: text,
+        ...(selections.length ? { selections } : {}),
+      })
       .then((delivery) => {
         if (!delivery.delivered) {
           log.warn(SCOPE, 'remote send dispatch aborted before reaching engine', {
@@ -651,7 +658,8 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     const objective = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
-    if (!objective.trim()) throw new RemoteError(-32602, 'invalid_params: text');
+    const goalSelections = ingestSelections(this.deps, params.selections);
+    if (!objective.trim() && !goalSelections.length) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
     // 中途替换能力（goalLiveEdit，codex 线程级元数据与回合正交）：busy 也放行
@@ -670,16 +678,31 @@ export class RpcHandler {
       ...(await ingestAttachments(this.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
       ...goalFileRefPaths,
     ];
+    const engineObjective = (goalSelections.length ? serializeSelections(goalSelections) : '') + objective;
     const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
       const messageId = randomUUID();
-      autoTitleRemote(this.deps, meta.id, objective, goalFileRefPaths);
-      sessions.announceUser(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId, { sentAsGoal: true });
+      autoTitleRemote(this.deps, meta.id, objective, goalFileRefPaths, goalSelections);
+      sessions.announceUser(
+        meta.id,
+        objective,
+        attachmentPaths.length ? attachmentPaths : undefined,
+        messageId,
+        { sentAsGoal: true, ...(goalSelections.length ? { selections: goalSelections } : {}) },
+      );
       try {
         // userMessageId 必须传：setGoalInner 落库后若投递失败会按该 id 回滚这条
         // 「Sent as goal」气泡。旧实现漏传 → 守卫不成立 → 手机端报失败并撤气泡、
         // 而**桌面库里那条气泡仍在**，用户按提示重发即产生第二条同文本消息
         //（2026-10-01 审核发现的「已落库却报失败」错位）。
-        await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId);
+        await sessions.setGoal(
+          meta.id,
+          engineObjective,
+          attachmentPaths.length ? attachmentPaths : undefined,
+          messageId,
+          undefined,
+          undefined,
+          goalSelections.length ? { selections: goalSelections, displayText: objective } : undefined,
+        );
         this.deps.xagent?.onParentUserTurn(meta.id);
       } catch (err) {
         // 业务错误透传 message（同 sessionUndo 的 4000 模式）：kimi「已有进行中的

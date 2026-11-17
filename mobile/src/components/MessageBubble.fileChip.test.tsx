@@ -320,6 +320,43 @@ describe('MessageBubble 选区/批注魔法贴', () => {
 
     await cleanup();
   });
+
+  it('赛马产物魔法贴：用 RaceHorse 图标 + 标题 + 角色副标签渲染胶囊，隐藏 (race:id:kind) 机器出处', async () => {
+    const onOpenSelection = vi.fn();
+    const raceRef: RemoteSelectionRef = {
+      id: 'rs-1',
+      kind: 'race_artifact',
+      marker: '最终方案 v1 (裁判)(race:race-1:finalPlan)',
+      name: '最终方案 v1',
+      rangeLabel: ' (裁判)',
+      path: 'race:race-1:finalPlan',
+    };
+    const { host, cleanup } = await renderBubble(
+      {
+        kind: 'user',
+        id: 'msg-race-sel-1',
+        turnId: 1,
+        text: '最终方案 v1 (裁判)(race:race-1:finalPlan) 你看看方案处理好',
+        createdAt: Date.now(),
+        selections: [raceRef],
+      },
+      { onOpenSelection },
+    );
+
+    const chip = host.querySelector('button.file-chip') as HTMLButtonElement | null;
+    expect(chip).not.toBeNull();
+    expect(chip?.textContent).toContain('最终方案 v1');
+    expect(chip?.textContent).toContain('(裁判)');
+    expect(host.textContent).not.toContain('(race:race-1:finalPlan)');
+    // 使用 RaceHorse SVG（非文件类 icon），点击打开详情
+    expect(chip?.querySelector('svg')).not.toBeNull();
+    await act(async () => {
+      chip?.click();
+    });
+    expect(onOpenSelection).toHaveBeenCalledWith('msg-race-sel-1', raceRef);
+
+    await cleanup();
+  });
 });
 
 describe('MessageBubble 文档附件胶囊（documentNames / documentCount）', () => {

@@ -27,6 +27,15 @@ import {
   stripSelectionEnvelope,
   isRaceArtifactSelection,
   formatRaceArtifactSnippet,
+  toSelectionArtifactKind,
+  fromSelectionArtifactKind,
+  parseRaceArtifactRefPath,
+  isSameRaceArtifactSelection,
+  raceArtifactChipLabel,
+  composeWithSelections,
+  extractSelections,
+  formatSelectionQueuePreview,
+  toRemoteSelectionRefs,
   type SelectionChipLabelT,
 } from './selectionChips';
 
@@ -548,5 +557,39 @@ describe('RaceArtifactSelection 赛马产物魔法贴', () => {
     const snippet = formatRaceArtifactSnippet('选手 A 方案', '# 方案正文');
     expect(snippet).toContain('> 🏇 **选手 A 方案**');
     expect(snippet).toContain('```markdown\n# 方案正文\n```');
+  });
+
+  it('artifactKind 映射与 provenance 解析', () => {
+    expect(toSelectionArtifactKind('preJudgeDetail')).toBe('preJudge');
+    expect(toSelectionArtifactKind('finalPlan')).toBe('finalPlan');
+    expect(fromSelectionArtifactKind('preJudge')).toBe('preJudgeDetail');
+    expect(parseRaceArtifactRefPath('race:r-1:finalPlan')).toEqual({ raceId: 'r-1', artifactKind: 'finalPlan' });
+    expect(parseRaceArtifactRefPath('race:r:with:colon:audit')).toEqual({ raceId: 'r:with:colon', artifactKind: 'audit' });
+    expect(parseRaceArtifactRefPath('D:/p/main.ts')).toBeNull();
+    expect(parseRaceArtifactRefPath('race:r-1:unknownKind')).toBeNull();
+  });
+
+  it('去重判据与 composeWithSelections / extractSelections 往返可逆', () => {
+    const same = { ...raceSel, id: 'race-sel-2' };
+    const revised = { ...raceSel, id: 'race-sel-3', text: '# 新版本正文' };
+    expect(isSameRaceArtifactSelection(raceSel, same)).toBe(true);
+    expect(isSameRaceArtifactSelection(raceSel, revised)).toBe(false);
+    expect(raceArtifactChipLabel('最终方案 v1', '裁判')).toBe('最终方案 v1 (裁判)');
+    expect(raceArtifactChipLabel('最终方案 v1')).toBe('最终方案 v1');
+
+    const composed = composeWithSelections('你看看方案处理好', [raceSel], zhT);
+    expect(composed).toBe('选手 A 规划方案 (DeepSeek V3)(race:race-100:planA) 你看看方案处理好');
+    expect(extractSelections(composed, [raceSel], zhT)).toEqual({
+      text: '你看看方案处理好',
+      selections: [raceSel],
+    });
+    expect(extractSelections('选手 A 规划方案 (DeepSeek V3)(race:race-100:planA)', [raceSel], zhT)).toEqual({
+      text: '',
+      selections: [raceSel],
+    });
+
+    const refs = toRemoteSelectionRefs([raceSel], 'zh');
+    expect(refs).toHaveLength(1);
+    expect(formatSelectionQueuePreview(composed, refs)).toBe('选手 A 规划方案 (DeepSeek V3) 你看看方案处理好');
   });
 });

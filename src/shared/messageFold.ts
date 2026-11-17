@@ -363,6 +363,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             turnId: event.turnId,
             text: event.text,
             attachments: event.attachments,
+            ...(event.selections?.length ? { selections: event.selections } : {}),
             sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
           }
         : {
@@ -371,6 +372,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             turnId: event.turnId,
             text: event.text,
             attachments: event.attachments,
+            ...(event.selections?.length ? { selections: event.selections } : {}),
             sentAsGoal: event.sentAsGoal || undefined,
             createdAt: now,
           };
@@ -378,7 +380,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         prev?.kind === 'user' &&
         prev.turnId === echo.turnId &&
         prev.text === echo.text &&
-        prev.sentAsGoal === echo.sentAsGoal
+        prev.sentAsGoal === echo.sentAsGoal &&
+        prev.selections === echo.selections
       ) {
         return messages;
       }

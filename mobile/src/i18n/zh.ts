@@ -291,6 +291,7 @@ export const zh: MobileTranslations = {
   documentsQueuedOnDesktop: '部分附件保留在桌面队列中，仅回填了正文',
   addedToDraft: '已添加到输入框',
   removeFileRef: '移除文件引用',
+  removeSelectionRef: '移除引用',
   fileRefLimit: '最多引用 20 个文件',
   selWrap: '自动换行',
   selSnapshotTruncated: '快照超出注入上限，发送时已按前 2000 字符截断',

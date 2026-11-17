@@ -345,6 +345,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     useRemoteStore.setState({
       races: [],
       drafts: {},
+      draftSelections: {},
       raceArtifacts: {
         'race-done-1:finalPlan': '# 最终实施方案\n\n已交付代码',
       },
@@ -420,7 +421,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     expect(location.hash).toBe('#race/race-done-1');
   });
 
-  it('点击行的「引用到对话」直接将产物引用追加到输入框草稿并 Toast 提示', async () => {
+  it('点击行的「引用到对话」注入 race_artifact 魔法贴进草稿而非裸填 markdown 原文，且同产物去重', async () => {
     const race = makeRace({
       id: 'race-done-1',
       stage: 'done',
@@ -439,7 +440,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       container.querySelector<HTMLButtonElement>('button[aria-expanded]')?.click();
     });
 
-    // 找到「引用到对话」按钮并点击
+    // 找到「引用到对话」按钮并点击两次
     const quoteBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.includes('引用到对话'),
     );
@@ -448,11 +449,22 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     await act(async () => {
       quoteBtn!.click();
     });
+    await act(async () => {
+      quoteBtn!.click();
+    });
 
-    // 草稿已被写入
-    const draft = useRemoteStore.getState().drafts['sess-host'];
-    expect(draft).toContain('最终方案 v1');
-    expect(draft).toContain('已交付代码');
+    // 裸文本 drafts 不再被塞进 markdown 原文；draftSelections 去重存成魔法贴
+    expect(useRemoteStore.getState().drafts['sess-host'] ?? '').toBe('');
+    const sels = useRemoteStore.getState().draftSelections['sess-host'];
+    expect(sels).toHaveLength(1);
+    expect(sels?.[0]).toMatchObject({
+      kind: 'race_artifact',
+      raceId: 'race-done-1',
+      artifactKind: 'finalPlan',
+      title: '最终方案 v1',
+      roleLabel: '裁判',
+      text: '# 最终实施方案\n\n已交付代码',
+    });
     expect(toastMock).toHaveBeenCalledWith('已引用产物到输入框草稿');
   });
 });

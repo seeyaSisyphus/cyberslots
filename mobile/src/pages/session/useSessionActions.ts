@@ -12,7 +12,8 @@ import {
 } from 'react';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
-import { engineDisplayLabel } from '@shared/types';
+import { extractSelections, isRaceArtifactSelection, selectionChipLabeler } from '@shared/selectionChips';
+import { engineDisplayLabel, type RaceArtifactSelection } from '@shared/types';
 import { describeTowerFailure } from '../../components/SessionToolbar';
 import type { SelectionViewTarget } from '../../components/SelectionViewSheet';
 import { focusInputAtEnd, makeUndoTimeoutMs, stopLossOnUndoTimeout } from '../../hooks/useDocumentDrafts';
@@ -774,12 +775,21 @@ export function useSessionActions({
 
       const undoFilePaths = (res.attachments ?? []).filter((p) => !FILE_CHIP_IMAGE_RE.test(p));
       const restored = extractFileChips(res.text ?? '', undoFilePaths);
+      const undoRaceSels = (res.selections ?? []).filter((s): s is RaceArtifactSelection =>
+        !!s && typeof s === 'object' && isRaceArtifactSelection(s),
+      );
+      const restoredSels = extractSelections(
+        restored.text,
+        undoRaceSels,
+        selectionChipLabeler(isZh ? 'zh' : 'en'),
+      );
 
       // 切走后再回来时先使目标会话缓存失效，仅回填目标会话的草稿槽，避免污染当前会话窗口/输入态。
       if (activeSessionIdRef.current !== reqSessionId) {
         store.invalidateMessages(reqSessionId);
-        if (res.text) store.setDraft(reqSessionId, restored.text);
+        if (restoredSels.text) store.setDraft(reqSessionId, restoredSels.text);
         if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
+        if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);
         if (res.images?.length) {
           store.setDraftImages(
             reqSessionId,
@@ -807,11 +817,12 @@ export function useSessionActions({
         commitWindow(newWin);
       }
 
-      if (res.text) {
-        setInput(restored.text);
-        focusInputAtEnd(inputRef, restored.text.length);
+      if (restoredSels.text) {
+        setInput(restoredSels.text);
+        focusInputAtEnd(inputRef, restoredSels.text.length);
       }
       if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
+      if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);
       if (res.sentAsGoal && goalCapable) setGoalMode(true);
       if (res.images?.length) {
         setImages(
