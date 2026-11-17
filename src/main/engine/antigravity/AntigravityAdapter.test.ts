@@ -452,6 +452,22 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(h.requests()).toHaveLength(0);
   });
 
+  it('未安装 agy（spec.missing）时不 spawn，启动给可读的「未找到 agy」文案', async () => {
+    const createProcess = vi.fn();
+    const h = harness({
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+      adapter: {
+        resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'path', missing: true }),
+        createProcess,
+      },
+    });
+    await expect(h.adapter.start()).rejects.toThrow(/未找到 agy/);
+    // 未安装时不 spawn（旧实现会 spawn `agy.cmd`，Windows 上同步 EINVAL）。
+    expect(createProcess).not.toHaveBeenCalled();
+    expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-spawn-failed' });
+    expect(of(h.events, 'error').at(-1)?.message).not.toMatch(/EINVAL/);
+  });
+
   it('缺 mode 配置时启动可降级，但用户显式切档必须报错', async () => {
     const h = harness({ omitMode: true, promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
     await expect(h.adapter.start()).resolves.toEqual({ engineSessionId: 'session-new' });

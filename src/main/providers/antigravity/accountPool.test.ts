@@ -9,9 +9,17 @@ import type {
   AntigravityQuotaChannel,
   AntigravityQuotaWindowId,
 } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors } from '@shared/antigravity';
 
-import { AntigravityAccountPool, disposeAntigravityAccountPool, resolveAntigravitySessionAccount, type AntigravityAccountPoolOptions } from './accountPool';
+import {
+  ANTIGRAVITY_QUOTA_CACHE_TTL_MS,
+  AntigravityAccountPool,
+  disposeAntigravityAccountPool,
+  resolveAntigravitySessionAccount,
+  type AntigravityAccountPoolOptions,
+} from './accountPool';
 import { AntigravityUsageError } from './antigravityQuota';
+import { invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
 import { createFakeLoginCli, type FakeLoginCli } from './fixtures/fakeLoginCli';
 
 type QueryUsage = NonNullable<AntigravityAccountPoolOptions['queryUsage']>;
@@ -1823,5 +1831,149 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
       () => 1000,
     );
     await expect(incompletePool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'candidates-unconfirmed' });
+  });
+});
+
+describe('accountPool · 额度新鲜度与未安装 CLI', () => {
+  const TTL = ANTIGRAVITY_QUOTA_CACHE_TTL_MS;
+
+  it('冷启动只恢复新鲜 quota-cache：几天前的读数既不投影也不占 queriedAt', () => {
+    const root = makeRoot();
+    const day = 24 * 60 * 60 * 1000;
+    writeFileSync(
+      join(root, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          // 2026-11-12 事故复现：5 天前的读数里有「5h 窗 100%」这种早已滚过的窗。
+          1: quota([
+            ['thirdParty', 'weekly', 0.47, 1000 + 5 * day],
+            ['thirdParty', '5h', 1, 1000 + 3_600_000],
+          ], 1000),
+        },
+      }),
+    );
+
+    const stale = makePool(root, async () => quota(GEMINI_READY, 1000), () => 1000 + 5 * day);
+    expect(stale.snapshot().accounts[0]?.quota).toBeUndefined();
+    expect(stale.snapshot().queriedAt).toBe(0);
+
+    // 同一份文件、只差年龄：TTL 内仍先画旧值（刷新失败不闪空）。
+    const fresh = makePool(root, async () => quota(GEMINI_READY, 1000), () => 1000 + TTL - 1);
+    expect(fresh.snapshot().accounts[0]?.quota?.queriedAt).toBe(1000);
+  });
+
+  it('刷新失败只在读数仍新鲜时沿用旧额度，过期即降级为「额度未知」', async () => {
+    const root = makeRoot();
+    const clock = { now: 1000 };
+    let fail = false;
+    const pool = makePool(root, async () => {
+      if (fail) throw new Error('temporary upstream timeout');
+      return quota(GEMINI_READY, clock.now);
+    }, () => clock.now);
+
+    await pool.queryAccount(1);
+    expect(pool.snapshot().accounts[0]?.quota).toBeDefined();
+
+    // TTL 内：失败仍沿用旧额度，并带账号级错误（不闪空是设计意图）。
+    fail = true;
+    clock.now += Math.floor(TTL / 2);
+    const retained = await pool.queryAccount(1, true);
+    expect(retained.status).toBe('error');
+    expect(retained.quota?.windows).toHaveLength(2);
+
+    // 超过 TTL：旧读数不得被失败冻结成永久的「当前额度」。
+    clock.now += TTL;
+    const expired = await pool.queryAccount(1, true);
+    expect(expired.status).toBe('error');
+    expect(expired.error).toContain('temporary upstream timeout');
+    expect(expired.quota).toBeUndefined();
+    expect(pool.snapshot().accounts[0]?.quota).toBeUndefined();
+  });
+
+  it('未安装 agy：陈旧额度不投影、不 spawn /usage，用量页落可读的「未找到 agy」而不是旧额度/永久查询中', async () => {
+    const root = makeRoot();
+    const envKeys = ['PATH', 'HOME', 'USERPROFILE', 'APPDATA'] as const;
+    const saved = new Map(envKeys.map((key) => [key, process.env[key]]));
+    const sandbox = mkdtempSync(join(tmpdir(), 'agy-pool-no-cli-'));
+    try {
+      // 本机「没有 agy」：把定位面（PATH / HOME / APPDATA）收进空目录。
+      for (const key of envKeys) process.env[key] = sandbox;
+      invalidateAntigravityCliPresence();
+      const day = 24 * 60 * 60 * 1000;
+      writeFileSync(
+        join(root, 'quota-cache.json'),
+        // 事故现场：5 天前的读数（含早已滚过的 5h 窗）。
+        JSON.stringify({ version: 1, accounts: { 1: quota(GEMINI_READY, Date.now() - 5 * day) } }),
+      );
+
+      const queried: number[] = [];
+      const queryUsage: QueryUsage = async (account) => {
+        queried.push(account.slot);
+        return quota(GEMINI_READY, Date.now());
+      };
+      const missing = new AntigravityAccountPool({
+        rootDir: root,
+        now: () => Date.now(),
+        queryUsage,
+        isolatedCredentialsSupported: true,
+      });
+      pools.push(missing);
+      const missingSnap = missing.snapshot();
+      // 槽 1 的「已配置」= 账号可用性（系统共享凭据），**不得**因为本机没装 CLI 就翻成 false ——
+      // 那会让会话启动前的槽位核对把它判成「不可用/已移除」并静默迁移账号。
+      expect(missingSnap.accounts[0]).toMatchObject({ slot: 1, configured: true, status: 'error' });
+      expect(missing.isSlotUsable(1)).toBe(true);
+      // 但陈旧读数既不上屏也不占 queriedAt。
+      expect(missingSnap.accounts[0]?.quota).toBeUndefined();
+      expect(missingSnap.queriedAt).toBe(0);
+      expect(missingSnap.accounts[0]?.error).toMatch(/未找到 agy/);
+      // 用量页投影：没有额度卡（事故里那张卡），只有一条可读的错误行。
+      expect(antigravityAccountPoolToOmpQuota(missingSnap).accounts).toEqual([]);
+      expect(antigravityUsageAccountErrors(missingSnap).map((acc) => acc.slot)).toEqual([1]);
+      await missing.queryAll(true);
+      expect(queried).toEqual([]);
+      // 设置页「切回默认账号」等入口不受 CLI 缺失影响（真因由启动链给可读文案）。
+      expect(() => missing.setActiveSlot(1)).not.toThrow();
+
+      // 系统凭据文件仍在（卸载 CLI 但 token 没清）→ 仍算已配置。
+      const tokenDir = join(sandbox, '.gemini', 'antigravity-cli');
+      mkdirSync(tokenDir, { recursive: true });
+      writeFileSync(join(tokenDir, 'antigravity-oauth-token'), JSON.stringify({ access_token: 'FAKE_ACCESS_TOKEN_NOT_REAL' }));
+      invalidateAntigravityCliPresence();
+      const withToken = new AntigravityAccountPool({
+        // 全新数据目录（无残留额度缓存），只剩系统凭据文件。
+        rootDir: makeRoot(),
+        now: () => Date.now(),
+        queryUsage,
+        isolatedCredentialsSupported: true,
+      });
+      pools.push(withToken);
+      // 有凭据但 CLI 不在、也没有旧读数：不得画成永久「查询中」，要落成可读的错误。
+      const tokenSnap = withToken.snapshot();
+      expect(tokenSnap.accounts[0]).toMatchObject({ configured: true, status: 'error' });
+      expect(tokenSnap.accounts[0]?.error).toMatch(/未找到 agy/);
+      expect(antigravityAccountPoolToOmpQuota(tokenSnap).accounts).toEqual([]);
+
+      // 显式配置了 CLI 路径 → 不判「未找到」（真假交给 spawn 报真因），恢复常规 pending 口径。
+      invalidateAntigravityCliPresence();
+      const explicit = new AntigravityAccountPool({
+        rootDir: makeRoot(),
+        cliPath: join(root, 'fake-agy.cjs'),
+        now: () => Date.now(),
+        queryUsage,
+        isolatedCredentialsSupported: true,
+      });
+      pools.push(explicit);
+      expect(explicit.snapshot().accounts[0]).toMatchObject({ configured: true, status: 'unknown' });
+      expect(explicit.snapshot().accounts[0]?.error).toBeUndefined();
+    } finally {
+      for (const key of envKeys) {
+        const prev = saved.get(key);
+        if (prev === undefined) delete process.env[key];
+        else process.env[key] = prev;
+      }
+      invalidateAntigravityCliPresence();
+    }
   });
 });

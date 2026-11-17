@@ -2,6 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
+import { L } from '../../i18n';
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
@@ -12,6 +13,9 @@ export const ANTIGRAVITY_ACP_VERIFIED_VERSION = '1.5.3';
 export interface AntigravitySpawnSpec extends SpawnSpec {
   entry?: string;
   installType: CliInstallType;
+  /** 定位不到 agy（PATH/托管目录/显式路径全落空）：`command` 只是占位，**调用方不得 spawn**，
+   *  必须改用 {@link antigravityCliMissingMessage} 给可读的「未安装」文案。 */
+  missing?: boolean;
 }
 
 export interface AntigravityCliSnapshot {
@@ -48,6 +52,47 @@ function pathCandidates(): string[] {
   return out;
 }
 
+/**
+ * 「agy 未安装」的可读文案。显式配置了路径时的说法不同：那时用户在找一个自己填的
+ * 文件，指路到 `antigravityCliPath` 比让他去装 CLI 更准。
+ */
+export function antigravityCliMissingMessage(explicitPath?: string): string {
+  const explicit = explicitPath?.trim();
+  if (explicit) {
+    return L(
+      `未找到 agy 可执行文件：请确认设置中的路径「${explicit}」有效，或清空该设置改用 PATH`,
+      `agy executable not found: check the path "${explicit}" in Settings, or clear it to use PATH`,
+    );
+  }
+  // 措辞留余地：判定来自 PATH / 托管目录的有限扫描（GUI 进程可能没继承用户 shell 的 PATH），
+  // 所以是「未找到」而不是断言「未安装」（契约 336：探测失败不得伪装成确定结论）。
+  return L(
+    '未找到 agy（可能未安装或不在 PATH）：请安装 Antigravity CLI，或在设置中填写 agy 可执行文件路径',
+    'agy not found (not installed, or not on PATH): install the Antigravity CLI, or set the agy executable path in Settings',
+  );
+}
+
+/** 定位结果的短 TTL 缓存：`hasStoredCredentials` / `snapshot()` 每帧都会问「本机有没有 agy」，
+ *  而一次定位要扫 PATH × 候选名（Windows 上可达上百次 stat）。15s 足以让刚装好的 CLI 生效。 */
+const CLI_PRESENCE_TTL_MS = 15_000;
+let presenceCache: { at: number; missing: boolean } | undefined;
+
+/** 本机是否**确定**找不到 agy（纯文件定位，不 spawn）。
+ *  显式配置了路径/命令名时一律返回 false —— 那是用户的意思，能不能跑交给 spawn 报真因。 */
+export function antigravityCliMissing(explicitPath?: string): boolean {
+  if (explicitPath?.trim()) return false;
+  const now = Date.now();
+  if (presenceCache && now - presenceCache.at < CLI_PRESENCE_TTL_MS) return presenceCache.missing;
+  const missing = findAntigravityBinary() === undefined;
+  presenceCache = { at: now, missing };
+  return missing;
+}
+
+/** 作废定位缓存（设置/路径变更、诊断与单测用）。 */
+export function invalidateAntigravityCliPresence(): void {
+  presenceCache = undefined;
+}
+
 export function findAntigravityBinary(explicitPath?: string): string | undefined {
   const explicit = explicitPath?.trim();
   if (explicit) {
@@ -73,11 +118,16 @@ function windowsNodeScript(entry: string): string {
 export function resolveAntigravityCli(extraArgs: string[], explicitPath?: string): AntigravitySpawnSpec {
   const entry = findAntigravityBinary(explicitPath);
   if (!entry) {
+    // 定位不到 agy：**绝不**回落成 `agy.cmd` 直接 spawn —— Node ≥20 在 Windows 上
+    // 拒绝直接起 `.cmd`/`.bat`（同步抛 `spawn EINVAL`），会把「未安装」伪装成
+    // 「非法参数」（契约 408：脚本形态必须走 `node <脚本>`，不得退回 shell 拼接）。
+    // 这里只标记 `missing`：调用方据此给「未安装」文案且不 spawn。
     return {
-      command: process.platform === 'win32' ? 'agy.cmd' : 'agy',
+      command: 'agy',
       args: extraArgs,
-      label: 'agy',
+      label: explicitPath?.trim() || 'agy',
       installType: 'path',
+      missing: true,
     };
   }
   const script = /\.(?:c|m)?js$/i.test(entry)

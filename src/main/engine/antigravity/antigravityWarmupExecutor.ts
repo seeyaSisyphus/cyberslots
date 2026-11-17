@@ -29,7 +29,7 @@ import {
   isRecord,
   str,
 } from './antigravityProtocol';
-import { resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
+import { resolveAntigravityCli, antigravityCliMissingMessage, type AntigravitySpawnSpec } from './resolveAntigravity';
 
 export const DEFAULT_WARMUP_EXECUTION_TIMEOUT_MS = 45_000;
 
@@ -155,6 +155,8 @@ export async function runAntigravityWarmupPrompt(
 
   try {
     const spec = (options.resolveSpawn ?? resolveAntigravityCli)(options.account.acpArgs, options.cliPath);
+    // 未安装：不得 spawn（Windows 上 .cmd 是同步 EINVAL），直接落成带可读文案的失败结论。
+    if (spec.missing) throw new Error(antigravityCliMissingMessage(options.cliPath));
     acpProcess = (options.createProcess ?? createAntigravityAcpProcess)({
       command: spec.command,
       args: spec.args,

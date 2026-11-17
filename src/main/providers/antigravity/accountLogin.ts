@@ -6,7 +6,7 @@ import { cutText } from '@shared/text';
 import { awaitEngineTreeExit, killEngineTree } from '../../engine/killTree';
 import type { AntigravityAccountEnvironment } from './accountEnvironment';
 import { antigravityDiagnostic } from '../../engine/antigravity/antigravityProtocol';
-import { resolveAntigravityCli } from '../../engine/antigravity/resolveAntigravity';
+import { resolveAntigravityCli, antigravityCliMissingMessage } from '../../engine/antigravity/resolveAntigravity';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 
@@ -53,6 +53,9 @@ export function startAntigravityLogin(options: {
   onSuccess: () => Promise<void>;
 }): AntigravityLoginProcess {
   const spec = resolveAntigravityCli([...options.account.acpArgs, '--login'], options.cliPath);
+  // 未安装时不得 spawn（Windows 上 .cmd 是同步 EINVAL）：直接给可读的「未安装」错误，
+  // 而不是把 spawn 的底层错误码扁给用户（账号池 `startLogin` 在 async 链上，会落成 RPC 错误）。
+  if (spec.missing) throw new Error(antigravityCliMissingMessage(options.cliPath));
   const child: ChildProcessWithoutNullStreams = spawn(spec.command, spec.args, {
     cwd: process.cwd(),
     env: options.account.env ?? process.env,

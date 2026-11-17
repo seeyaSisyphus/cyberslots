@@ -7,7 +7,7 @@ import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import { createStdioLineReader } from '../stdioLines';
 import { bucketsToBreakdown, usageFromBreakdown } from '../turnUsage';
 import { isRecord, num, str } from './antigravityProtocol';
-import { resolveAntigravityCli } from './resolveAntigravity';
+import { antigravityCliMissingMessage, resolveAntigravityCli } from './resolveAntigravity';
 
 export interface AntigravityHeadlessStep {
   conversationId?: string;
@@ -77,6 +77,9 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
   }
   if (options.dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
   const spec = resolveAntigravityCli(args, options.cliPath);
+  // 未安装时不得 spawn（Windows 上 .cmd 是同步 EINVAL）；同步抛出可读文案 ——
+  // 唯一的调用方 `AntigravityAccountPool.fetchUsage` 在 try 内 await，落成账号级错误。
+  if (spec.missing) throw new Error(antigravityCliMissingMessage(options.cliPath));
   const child = spawn(spec.command, spec.args, {
     cwd: options.cwd,
     env: options.env ?? process.env,
