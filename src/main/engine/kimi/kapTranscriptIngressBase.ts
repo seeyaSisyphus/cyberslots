@@ -216,6 +216,25 @@ export function engineTurnOrdinal(
   return positive;
 }
 
+/**
+ * 判断 tool_call 上附带的 `interaction_id` 是否已可视为解决：
+ *   · `status === 'ended'` 时无论审批还是提问均已结束；
+ *   · 仅审批在 pending 期间置 `stage = 'awaiting_approval'`，获批后转为 `'executing'`；
+ *   · KAP `AskUserQuestion` 在等待提问应答期间 `stage` 本身就是 `'executing'`（见上游 `refreshToolCall`），
+ *     不能凭 `'executing'` 提前 tombstone 提问交互。
+ */
+function toolInteractionResolved(item: ConversationToolCallItem): boolean {
+  if (!item.interaction_id) return false;
+  if (item.status === 'ended') return true;
+  if (item.stage !== 'executing') return false;
+  const taskKind = strOf(asRecord(asRecord(item.fields)?.task)?.kind);
+  return (
+    !item.interaction_id.startsWith('question_') &&
+    item.name !== 'AskUserQuestion' &&
+    taskKind !== 'question'
+  );
+}
+
 export interface MergeGoalInput {
   objective?: string;
   status?: string;
@@ -511,6 +530,7 @@ export abstract class KapTranscriptIngressBase {
     extra: KapSubagentTerminalExtra,
   ): void;
   protected abstract settleIdleTurns(agentId: string): void;
+  protected abstract hasNonUserLiveTurn(agentId: string): boolean;
   protected abstract flushPendingSpawns(now: number, forceDue: boolean): void;
 
   // ---------------------------------------------------------------- Conversation v1 入口
@@ -954,7 +974,7 @@ export abstract class KapTranscriptIngressBase {
       if (Array.isArray(item.agent_refs) && item.agent_refs.length > 0) {
         this.recordToolAgentRefs(agentId, item.item_id, item.agent_refs, asRecord(item.display), discoverChild);
       }
-      if (item.interaction_id && (item.status === 'ended' || item.stage === 'executing')) {
+      if (item.interaction_id && toolInteractionResolved(item)) {
         this.resolveInteractionOnce(agentId, item.interaction_id);
       }
     }
@@ -1152,7 +1172,7 @@ export abstract class KapTranscriptIngressBase {
     if (proj.retries.hasStep(rStepId)) this.startRetry(agentId, proj, rStepId);
 
     if (item.type === 'assistant_message' || item.type === 'reasoning') {
-      this.projectTextItem(agentId, proj, item);
+      this.projectTextItem(agentId, turnId, proj, item);
       return;
     }
     if (item.type === 'tool_call') {
@@ -1209,6 +1229,7 @@ export abstract class KapTranscriptIngressBase {
 
   private projectTextItem(
     agentId: string,
+    turnId: string,
     proj: AgentProjection,
     item: Extract<ConversationItem, { type: 'assistant_message' | 'reasoning' }>,
   ): void {
@@ -1223,6 +1244,7 @@ export abstract class KapTranscriptIngressBase {
         proj.frameLastText.set(item.item_id, committed);
         this.route(agentId, item.type === 'reasoning' ? 'thinking.delta' : 'assistant.delta', {
           agentId,
+          turnId: this.ordinal(agentId, turnId),
           delta,
         });
       }
@@ -1251,7 +1273,7 @@ export abstract class KapTranscriptIngressBase {
     const displayKind = strOf(display?.kind);
     if (item.name === 'TodoList' || displayKind === 'todo_list') return;
 
-    if (item.interaction_id && (item.status === 'ended' || item.stage === 'executing')) {
+    if (item.interaction_id && toolInteractionResolved(item)) {
       this.resolveInteractionOnce(agentId, item.interaction_id);
     }
     const hadRefs = Array.isArray(item.agent_refs) && item.agent_refs.length > 0;
@@ -1379,8 +1401,7 @@ export abstract class KapTranscriptIngressBase {
     if (next.status === 'running') {
       proj.idleGraceAt = undefined;
     } else if (next.status === 'idle') {
-      const hasNonUserLive = [...proj.startedTurns.values()].some((t) => t.originKind !== 'user');
-      if (hasNonUserLive) proj.idleGraceAt = this.now() + IDLE_SETTLE_GRACE_MS;
+      if (this.hasNonUserLiveTurn(agentId)) proj.idleGraceAt = this.now() + IDLE_SETTLE_GRACE_MS;
     }
   }
 

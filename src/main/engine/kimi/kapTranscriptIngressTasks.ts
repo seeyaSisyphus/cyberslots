@@ -9,7 +9,7 @@ import { canonicalFrameToEngineEvent } from '../ir';
 import { syntheticCardId } from '../toolCard';
 import type { StepRetryRecord } from '../lifecycle/retryChain';
 
-import { asRecord, KAP_ERROR_META, mapKapNotice } from './kapCommon';
+import { KAP_ERROR_META, mapKapNotice } from './kapCommon';
 import type { ConversationTurnHeader } from './kapTranscriptTypes';
 import { decodeKapInternalFrame } from './kimiWireDecoder';
 import {
@@ -512,10 +512,27 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     this.projection(agentId).pendingSpawns.delete(taskId);
   }
 
+  private notificationOriginKind(agentId: string, wireTurnId: string): string | undefined {
+    const stored = this.deps.store.stateOf(agentId)?.turns.get(wireTurnId);
+    for (const item of stored?.items.values() ?? []) {
+      if (item.type === 'notification') return item.source.kind;
+    }
+    return undefined;
+  }
+
+  protected override hasNonUserLiveTurn(agentId: string): boolean {
+    const proj = this.projection(agentId);
+    for (const [wireTurnId, turn] of proj.startedTurns) {
+      if (turn.originKind !== 'user' || this.notificationOriginKind(agentId, wireTurnId) !== undefined) return true;
+    }
+    return false;
+  }
+
   protected override settleIdleTurns(agentId: string): void {
     const proj = this.projection(agentId);
     for (const [wireTurnId, turn] of [...proj.startedTurns]) {
-      if (turn.originKind === 'user') continue;
+      const originKind = this.notificationOriginKind(agentId, wireTurnId) ?? turn.originKind;
+      if (originKind === 'user') continue;
       proj.startedTurns.delete(wireTurnId);
       proj.endedTurns.add(wireTurnId);
       if (agentId === MAIN_AGENT_ID) this.cancelRetries(agentId, wireTurnId);
@@ -523,8 +540,8 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
         agentId,
         turnId: this.ordinal(agentId, wireTurnId),
         localTurn: turn.localTurn,
-        reason: turn.originKind === 'compaction' ? 'cancelled' : 'background',
-        ...(turn.originKind === 'compaction' ? { backgroundKind: 'compact' } : {}),
+        reason: originKind === 'compaction' ? 'cancelled' : 'background',
+        ...(originKind === 'compaction' ? { backgroundKind: 'compact' } : {}),
       });
     }
   }

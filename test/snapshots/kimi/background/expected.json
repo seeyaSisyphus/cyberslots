@@ -1,18 +1,23 @@
 {
   "eventTypes": [
     "session.status",
-    "commands.update",
     "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
     "turn.started",
+    "plan.update",
     "usage.update",
     "tool.upsert",
+    "thinking.delta",
     "permission.request",
     "permission.resolved",
     "background.status",
     "background.task.upsert",
-    "thinking.delta",
-    "background.task.settled",
     "text.delta",
+    "background.task.settled",
     "turn.ended"
   ],
   "events": [
@@ -34,9 +39,14 @@
     },
     {
       "status": "in_progress",
-      "toolName": "<text:length=4>",
+      "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=131>",
+      "turnId": 1,
+      "type": "thinking.delta"
     },
     {
       "isQuestion": false,
@@ -53,6 +63,13 @@
       "type": "session.status"
     },
     {
+      "status": "in_progress",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
       "type": "permission.resolved"
     },
     {
@@ -60,24 +77,12 @@
       "type": "session.status"
     },
     {
-      "status": "in_progress",
-      "toolKind": "execute",
-      "toolName": "<text:length=4>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
       "status": "completed",
-      "text": "<text:length=377>",
+      "text": "<text:length=390>",
       "toolKind": "execute",
-      "toolName": "<text:length=4>",
+      "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=374>",
-      "turnId": 1,
-      "type": "thinking.delta"
     },
     {
       "text": "<text:length=10>",
@@ -85,55 +90,50 @@
       "type": "text.delta"
     },
     {
-      "status": "in_progress",
-      "toolName": "<text:length=4>",
-      "turnId": 1,
-      "type": "tool.upsert"
+      "turnId": 2,
+      "type": "turn.started"
     },
     {
-      "locations": [
-        "<home>/.kimi-code/sessions/wd_workspace_4799977cfafd/session_701fb0b4-6fb6-4ef1-8d8a-6e01a987dffb/agents/main/tasks/bash-z8brhnsy/output.log"
-      ],
-      "status": "in_progress",
-      "toolKind": "edit",
-      "toolName": "<text:length=4>",
-      "turnId": 1,
-      "type": "tool.upsert"
+      "status": "running",
+      "type": "session.status"
     },
     {
-      "locations": [
-        "<home>/.kimi-code/sessions/wd_workspace_4799977cfafd/session_701fb0b4-6fb6-4ef1-8d8a-6e01a987dffb/agents/main/tasks/bash-z8brhnsy/output.log"
-      ],
-      "status": "completed",
-      "text": "<text:length=3>",
-      "toolKind": "edit",
-      "toolName": "<text:length=4>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=194>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "text": "<text:length=81>",
-      "turnId": 1,
+      "text": "<text:length=97>",
+      "turnId": 2,
       "type": "text.delta"
     },
     {
-      "backgroundPending": true,
+      "backgroundPending": false,
+      "stopReason": "background",
+      "turnId": 2,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 21248,
+        "contextMax": 1048576,
+        "contextUsed": 21573,
+        "inputTokens": 21541,
+        "outputTokens": 32,
+        "totalTokens": 21573
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "backgroundPending": false,
       "stopReason": "end_turn",
       "turnId": 1,
       "type": "turn.ended",
       "usage": {
-        "apiCalls": 4,
-        "cachedInputTokens": 65152,
+        "apiCalls": 2,
+        "cachedInputTokens": 22528,
         "contextMax": 1048576,
-        "contextUsed": 21676,
-        "inputTokens": 85335,
-        "outputTokens": 354,
-        "totalTokens": 85689
+        "contextUsed": 21573,
+        "inputTokens": 42377,
+        "outputTokens": 124,
+        "totalTokens": 42501
       }
     },
     {
@@ -145,9 +145,9 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=377>",
+      "text": "<text:length=390>",
       "toolKind": "execute",
-      "toolName": "<text:length=4>",
+      "toolName": "Bash",
       "turnId": 1
     },
     {
@@ -168,21 +168,16 @@
       "turnId": 1
     },
     {
-      "kind": "tool_call",
-      "locations": [
-        "<home>/.kimi-code/sessions/wd_workspace_4799977cfafd/session_701fb0b4-6fb6-4ef1-8d8a-6e01a987dffb/agents/main/tasks/bash-z8brhnsy/output.log"
-      ],
-      "status": "completed",
-      "text": "<text:length=3>",
-      "toolKind": "edit",
-      "toolName": "<text:length=4>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=81>",
-      "turnId": 1
+      "text": "<text:length=97>",
+      "turnId": 2
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "background",
+      "turnId": 2
     },
     {
       "engine": "kimi",
@@ -193,17 +188,17 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=377>",
+      "detail": "<text:length=390>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "execute",
-      "toolName": "<text:length=4>",
+      "toolName": "Bash",
       "turnId": 1
     },
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=374>",
+      "text": "<text:length=131>",
       "turnId": 1
     },
     {
@@ -213,27 +208,15 @@
       "turnId": 1
     },
     {
-      "detail": "<text:length=3>",
-      "kind": "tool_call",
-      "locations": [
-        "<home>/.kimi-code/sessions/wd_workspace_4799977cfafd/session_701fb0b4-6fb6-4ef1-8d8a-6e01a987dffb/agents/main/tasks/bash-z8brhnsy/output.log"
-      ],
-      "status": "completed",
-      "toolKind": "edit",
-      "toolName": "<text:length=4>",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=194>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=81>",
-      "turnId": 1
+      "text": "<text:length=97>",
+      "turnId": 2
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "background",
+      "turnId": 2
     },
     {
       "kind": "turn_end",
@@ -243,56 +226,65 @@
   ],
   "wire": {
     "http": {
+      "GET /api/v1/sessions/<sessionId>": 2,
+      "GET /api/v1/sessions/<sessionId>/goal": 2,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
-      "GET /api/v1/sessions/<sessionId>/status": 2,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
       "POST /api/v1/sessions/<sessionId>/prompts": 1
     },
     "recorded": {
-      "ops": {
-        "append": 170,
-        "frame.upsert": 126,
-        "interaction.upsert": 2,
-        "marker.upsert": 3,
-        "prompt.upsert": 3,
-        "step.upsert": 8,
-        "turn.upsert": 3
+      "items": {
+        "assistant_message": 4,
+        "notification": 1,
+        "reasoning": 4,
+        "tool_call": 2,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
-        "event.session.work_changed": 4,
+        "agent": 5,
+        "event.session.work_changed": 7,
         "goal": 1,
         "interaction": 3,
+        "item.delta": 99,
+        "item.ended": 8,
+        "item.started": 4,
+        "item.updated": 5,
         "session.meta.updated": 1,
-        "task": 2,
+        "task": 4,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 299,
-        "transcript.reset": 1,
+        "turn.ended": 2,
+        "turn.started": 2,
+        "turn.updated": 3,
+        "turns": 1,
         "usage": 6
       }
     },
     "replayed": {
-      "ops": {
-        "frame.upsert": 118,
-        "interaction.upsert": 2,
-        "marker.upsert": 3,
-        "prompt.upsert": 3,
-        "step.upsert": 8,
-        "turn.upsert": 3
+      "items": {
+        "assistant_message": 4,
+        "notification": 1,
+        "reasoning": 4,
+        "tool_call": 2,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
-        "event.session.work_changed": 4,
+        "agent": 5,
+        "event.session.work_changed": 7,
         "goal": 1,
         "interaction": 3,
+        "item.ended": 8,
+        "item.started": 4,
+        "item.updated": 5,
         "session.meta.updated": 1,
-        "task": 2,
+        "task": 4,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 299,
-        "transcript.reset": 1,
+        "turn.ended": 2,
+        "turn.started": 2,
+        "turn.updated": 3,
+        "turns": 1,
         "usage": 6
       }
     }

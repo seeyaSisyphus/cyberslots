@@ -52,6 +52,7 @@ const BG_WAIT_TITLE_RE = /[Ww]aiting up to [\d.]+\s*s for task (\S+)/;
 export interface SubagentView {
   toolCallId: string;
   title: string;
+  turnId?: number;
   model?: string;
   agentType?: string;
   cancelled?: boolean;
@@ -76,7 +77,7 @@ export interface KapSubagentEventsHost {
   markSubagentHistoryReady(agentId: string): void;
   applyTaskFrame(task: TranscriptTask, meta: Parameters<KapTranscriptIngress['applyTaskFrame']>[1]): void;
   applyTaskList(ownerAgentId: string, entries: TranscriptTask[], rejected: string[]): void;
-  addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }): void;
+  addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId?: number): void;
 }
 
 export class KapSubagentEvents {
@@ -271,6 +272,7 @@ export class KapSubagentEvents {
       const view: SubagentView = {
         toolCallId,
         title: policy.title,
+        turnId,
         ...(p.model == null ? {} : { model: String(p.model) }),
         ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
         stream: new SubagentStream({
@@ -307,7 +309,7 @@ export class KapSubagentEvents {
       if (!model || view.model === model) return;
       view.model = model;
       const modelFrame = decodeKapSubagentModelFrame({
-        turnId,
+        turnId: view.turnId ?? turnId,
         toolCallId: view.toolCallId,
         model,
         agentType: view.agentType,
@@ -326,7 +328,7 @@ export class KapSubagentEvents {
       type === 'subagent.completed' ? 'completed' : type === 'subagent.failed' ? 'failed' : 'canceled';
     const usage = p.usage as Json | undefined;
     if (!(view.usageSteps ?? 0) && !view.usageTakenByTask) {
-      this.host.addStepUsage(usage, { model: view.model });
+      this.host.addStepUsage(usage, { model: view.model }, view.turnId ?? turnId);
       if (usage) view.usageTakenByTask = true;
     }
     const summaryText =
@@ -336,7 +338,7 @@ export class KapSubagentEvents {
           ? String(p.error ?? '')
           : '';
     const terminalFrame = decodeKapSubagentTerminalFrame({
-      turnId,
+      turnId: view.turnId ?? turnId,
       toolCallId: view.toolCallId,
       status: terminal,
       summaryText,
@@ -363,7 +365,7 @@ export class KapSubagentEvents {
         if (Array.isArray(todos)) {
           this.host.ingest({
             kind: 'plan.update',
-            turnId: this.host.getCurrentTurn(),
+            turnId: view.turnId ?? this.host.getCurrentTurn(),
             entries: mapTodoEntries(todos) ?? [],
           });
         }
@@ -391,14 +393,15 @@ export class KapSubagentEvents {
     }
     if (type === 'turn.step.completed') {
       pushSubagentUsage(view, p, (usage, calls) =>
-        this.host.addStepUsage(usage, { calls, model: view.model }),
+        this.host.addStepUsage(usage, { calls, model: view.model }, view.turnId),
       );
     }
   }
 
   private emitSubagentProgress(toolCallId: string, frame: SubagentProgressFrame): void {
+    const owner = [...this.subagents.values()].find((view) => view.toolCallId === toolCallId);
     const progressFrame = decodeKapSubagentProgressFrame({
-      turnId: this.host.getCurrentTurn(),
+      turnId: owner?.turnId ?? this.host.getCurrentTurn(),
       toolCallId,
       progress: frame,
     });
@@ -411,7 +414,7 @@ export class KapSubagentEvents {
       view.cancelled = true;
       view.stream.close();
       const cancelFrame = decodeKapSubagentCancelFrame({
-        turnId: this.host.getTurnId(),
+        turnId: view.turnId ?? this.host.getTurnId(),
         toolCallId: view.toolCallId,
         cancelText: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
       });

@@ -63,6 +63,16 @@
 | `engine-onboard-inventory` | 接新引擎注册面盘点棘轮（`Record<EngineId>` 文件只减不增） |
 | `engine-doctor` / `engine-wire-diff` / `engine-wire-recorder` | 各自 `--selftest` 进入同一调度器 |
 
+### ⑨ 后台场景的续跑生命周期硬门禁（2026-11-17）
+
+旧门禁只问「后台账本是否被点亮」，不回答「续跑是否完整到齐」：`background` 夹具的完备性只在 `eval` 模式检查，日常 `replay` 放行只有首回合的残缺录制；录制等待又在「回合已全部 started/ended」时提前收尾，真实引擎的后台任务往往 1～2 秒后才触发续跑，于是正确适配器也会被截成半截证据。
+
+- **判据单一真源（`scripts/engine-recorders/observer.mjs` 的 `backgroundContinuationProblems`）** —— 初始回合唯一且成功收尾；存在后台待接续证据与任务终态；任务明细与 `background.status` 两条账均归零（`alive/pending`）；每个回合恰好一次 `turn.started`/`turn.ended`；每个续跑（排除 compact）落在自身边界内、进入 `session.status=running`、有正文/思考/工具活动，且收尾前不得出现 `idle`；全部收尾后必须回落 `idle`。
+- **录制等待随真实活动续期** —— 新增 `waitForBackgroundContinuation`：每个真实适配器事件都续 quiet 窗口，另有独立总预算；超时直接抛 `E_RECORD_FAILED` 并点名缺哪一段，不再静默截断（旧 `min(activityTimeoutMs, 60_000)` 会把长后台任务与长续跑截掉）。
+- **replay 与 eval 同一门禁（`test/snapshot/kimi.replay.test.ts`）** —— 去掉 `mode === 'eval'` 特例，日常回放与候选晋级都执行完整生命周期校验，残缺夹具不再能「只进 live 不报警」。
+- **自检反例（`scripts/engine-recorders/selftest.mjs`）** —— 多任务未全部结清、中间 `idle`、重复/错误终态、pending 未归零、缺续跑活动均必红，且「旧 prompt 在续跑之后才收尾」的真时序不误判（26/26）。
+- **认证证据同批落地** —— `kimi@2.6.2` 14 场景经 `--promote --write` 晋级（`evidenceSha256=6dfe0a82…`），旧 `2.5.2` 全量归档、台账 live 条目覆盖全场景、清单与覆盖总表同步。详见 [04-26-kimi-kap.md](04-26-kimi-kap.md) 同日小节。
+
 ## 关键文件
 
 - `test/helpers/engineCompatibility/driver.ts`、各引擎 driver（dsh/kimi/omp/opencode/pi/qoder）、`invariantMonitor.ts`

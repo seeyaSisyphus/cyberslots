@@ -41,6 +41,7 @@ export interface ActivePrompt {
   enginePromptId?: string;
   turnFloor?: number;
   submitDone?: boolean;
+  settled?: boolean;
   startedAt?: number;
   resolve: (reason: string) => void;
 }
@@ -102,6 +103,11 @@ const KNOWN_IGNORED_EVENTS = new Set([
   'plan.revision',
 ]);
 
+export interface KapBackgroundTurn {
+  engineTurnId?: number;
+  localTurn: number;
+}
+
 export interface KapEventStreamHost {
   emitModels(current: string): void;
   syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean;
@@ -119,8 +125,9 @@ export interface KapEventStreamHost {
   incrementTurnId(): number;
   setTurnIdIfGreater(n: number): void;
   getActive(): ActivePrompt | undefined;
-  getBgTurn(): { engineTurnId: number; localTurn: number } | undefined;
-  setBgTurn(turn: { engineTurnId: number; localTurn: number } | undefined): void;
+  getBgTurns(): readonly KapBackgroundTurn[];
+  setBgTurn(turn: KapBackgroundTurn): void;
+  clearBgTurn(localTurn: number): void;
   getCompactTurn(): number | undefined;
   setCompactTurn(turn: number | undefined): void;
   getLastMainEngineTurnId(): number | undefined;
@@ -137,10 +144,11 @@ export interface KapEventStreamHost {
 }
 
 export class KapEventStream {
-  readonly turnUsage = new TurnUsageAccumulator();
   mainAgentId: string | undefined;
   lastCtx: { used: number; size: number } | undefined;
 
+  private readonly turnUsages = new Map<number, TurnUsageAccumulator>();
+  private readonly knownEngineTurns = new Map<number, number>();
   private readonly planToolCalls = new Set<string>();
   private readonly notifyToolCalls = new Set<string>();
   private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
@@ -155,14 +163,34 @@ export class KapEventStream {
   clearOnTerminate(): void {
     this.planToolCalls.clear();
     this.notifyToolCalls.clear();
+    this.turnUsages.clear();
+    this.knownEngineTurns.clear();
+  }
+
+  get turnUsage(): TurnUsageAccumulator {
+    return this.usageForTurn(this.currentTurn());
+  }
+
+  resetTurnUsage(turnId: number): void {
+    const usage = new TurnUsageAccumulator();
+    this.turnUsages.set(turnId, usage);
+    this.setUsageContext(usage);
+  }
+
+  finishTurnUsage(turnId: number) {
+    this.syncUsageContext(undefined, turnId);
+    const usage = this.usageForTurn(turnId).finish();
+    this.turnUsages.delete(turnId);
+    return usage;
   }
 
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    this.syncUsageContext();
-    return this.turnUsage.snapshot();
+    const turnId = this.latestOpenTurn() ?? this.host.getTurnId();
+    this.syncUsageContext(undefined, turnId);
+    return this.usageForTurn(turnId).snapshot();
   }
 
-  syncUsageContext(input?: KapContextUpdateInput): void {
+  syncUsageContext(input?: KapContextUpdateInput, turnId = this.currentTurn()): void {
     const d = resolveKapContextUpdate(
       input,
       this.mainAgentId,
@@ -172,12 +200,12 @@ export class KapEventStream {
     );
     if (d.nextCtx) this.lastCtx = d.nextCtx;
     if (d.emit) this.kernel.ingest({ kind: 'usage.update', used: d.emit.used, size: d.emit.size });
-    this.turnUsage.setContext({ used: this.lastCtx?.used ? this.lastCtx.used : undefined, max: this.lastCtx?.size });
+    this.setUsageContext(this.usageForTurn(turnId));
   }
 
-  addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }): void {
+  addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId = this.currentTurn()): void {
     if (!u) return;
-    this.turnUsage.addRaw(
+    this.usageForTurn(turnId).addRaw(
       {
         input: Number(u.inputOther ?? 0),
         cacheRead: Number(u.inputCacheRead ?? 0),
@@ -201,13 +229,64 @@ export class KapEventStream {
     this.kernel.ingest({ kind: 'goal.update', goal });
   }
 
-  currentTurn(): number {
-    return (
-      this.host.getActive()?.localTurn ??
-      this.host.getBgTurn()?.localTurn ??
-      this.host.getCompactTurn() ??
-      this.host.getTurnId()
-    );
+  private usageForTurn(turnId: number): TurnUsageAccumulator {
+    let usage = this.turnUsages.get(turnId);
+    if (!usage) {
+      usage = new TurnUsageAccumulator();
+      this.turnUsages.set(turnId, usage);
+      this.setUsageContext(usage);
+    }
+    return usage;
+  }
+
+  private setUsageContext(usage: TurnUsageAccumulator): void {
+    usage.setContext({ used: this.lastCtx?.used ? this.lastCtx.used : undefined, max: this.lastCtx?.size });
+  }
+
+  private engineTurnId(p?: Json): number | undefined {
+    const raw = p?.turnId;
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : undefined;
+  }
+
+  private hasOpenActive(): boolean {
+    const active = this.host.getActive();
+    return active !== undefined && active.settled !== true;
+  }
+
+  private latestOpenTurn(): number | undefined {
+    const turns = this.host.getBgTurns().map((turn) => turn.localTurn);
+    const active = this.host.getActive();
+    if (active && active.settled !== true) turns.push(active.localTurn);
+    const compact = this.host.getCompactTurn();
+    if (compact !== undefined) turns.push(compact);
+    return turns.length === 0 ? undefined : Math.max(...turns);
+  }
+
+  private rememberEngineTurn(engineTurnId: number | undefined, localTurn: number): void {
+    if (engineTurnId === undefined) return;
+    this.knownEngineTurns.delete(engineTurnId);
+    this.knownEngineTurns.set(engineTurnId, localTurn);
+    if (this.knownEngineTurns.size > 128) {
+      const oldest = this.knownEngineTurns.keys().next().value;
+      if (oldest !== undefined) this.knownEngineTurns.delete(oldest);
+    }
+  }
+
+  currentTurn(p?: Json): number {
+    const engineTurnId = this.engineTurnId(p);
+    const active = this.host.getActive();
+    if (active && active.settled !== true && active.engineTurnId === engineTurnId && engineTurnId !== undefined) {
+      return active.localTurn;
+    }
+    const bg = this.host.getBgTurns().find((turn) => turn.engineTurnId === engineTurnId && engineTurnId !== undefined);
+    if (bg) return bg.localTurn;
+    const known = engineTurnId === undefined ? undefined : this.knownEngineTurns.get(engineTurnId);
+    if (known !== undefined) return known;
+    const localTurn = Number(p?.localTurn);
+    if (p?.localTurn !== undefined && p.localTurn !== null && Number.isFinite(localTurn)) return localTurn;
+    return this.latestOpenTurn() ?? this.host.getTurnId();
   }
 
   compactCardIdFor(): string {
@@ -241,7 +320,7 @@ export class KapEventStream {
       return;
     }
     const fromMain = !this.mainAgentId || !agentId || agentId === this.mainAgentId;
-    const turnId = this.currentTurn();
+    const turnId = this.currentTurn(p);
     if (agentId === KAP_MAIN_AGENT_ID && TURN_ACTIVITY_TYPES.has(type) && p.turnId != null) {
       this.host.setLastMainEngineTurnId(Number(p.turnId));
     }
@@ -271,7 +350,7 @@ export class KapEventStream {
         return;
       case 'turn.step.completed':
         if (!fromMain) return;
-        this.addStepUsage(p.usage as Json | undefined, { calls: Number(p.calls ?? 1) });
+        this.addStepUsage(p.usage as Json | undefined, { calls: Number(p.calls ?? 1) }, turnId);
         this.syncUsageContext({ source: 'step', stepUsage: p.usage as Json | undefined, calls: p.calls });
         this.host.notifySteerBoundary?.();
         return;
@@ -321,24 +400,39 @@ export class KapEventStream {
   private handleTurnStarted(p: Json, agentId: string | undefined, fromMain: boolean): void {
     if (!fromMain) return;
     this.resetCompactCompletion = undefined;
+    const engineTurnId = this.engineTurnId(p);
+    const rawLocalTurn = Number(p.localTurn);
+    const localTurn = p.localTurn != null && Number.isFinite(rawLocalTurn) ? rawLocalTurn : undefined;
     const active = this.host.getActive();
-    if (active) {
-      if (agentId === KAP_MAIN_AGENT_ID || agentId === undefined) {
-        if (active.engineTurnId === undefined) active.engineTurnId = Number(p.turnId ?? -1);
-        if (active.enginePromptId === undefined && p.promptId != null) {
-          active.enginePromptId = String(p.promptId);
+    if (active && active.settled !== true) {
+      const promptId = p.promptId == null ? '' : String(p.promptId);
+      const promptMatches = promptId !== '' && (promptId === active.promptId || promptId === active.enginePromptId);
+      const turnMatches = engineTurnId !== undefined && active.engineTurnId === engineTurnId;
+      const unboundCurrent =
+        localTurn === undefined &&
+        active.engineTurnId === undefined &&
+        (active.turnFloor === undefined || engineTurnId === undefined || engineTurnId > active.turnFloor);
+      if (localTurn === active.localTurn || promptMatches || turnMatches || unboundCurrent) {
+        if (agentId === KAP_MAIN_AGENT_ID || agentId === undefined) {
+          if (active.engineTurnId === undefined) active.engineTurnId = engineTurnId;
+          if (active.enginePromptId === undefined && promptId) active.enginePromptId = promptId;
+          this.rememberEngineTurn(engineTurnId, active.localTurn);
         }
+        return;
       }
-      return;
     }
-    if (this.host.getBgTurn() || this.host.getCompactTurn() !== undefined) return;
+    if (this.host.getBgTurns().some((turn) =>
+      (engineTurnId !== undefined && turn.engineTurnId === engineTurnId) ||
+      (localTurn !== undefined && turn.localTurn === localTurn))) return;
     this.subagentEvents.bg.claimPending();
-    const localTurn = p.localTurn == null ? this.host.incrementTurnId() : Number(p.localTurn);
-    if (Number.isFinite(localTurn)) this.host.setTurnIdIfGreater(localTurn);
-    const bgTurn = { engineTurnId: Number(p.turnId ?? -1), localTurn };
+    const nextLocalTurn = localTurn ?? this.host.incrementTurnId();
+    if (Number.isFinite(nextLocalTurn)) this.host.setTurnIdIfGreater(nextLocalTurn);
+    const bgTurn: KapBackgroundTurn = { localTurn: nextLocalTurn };
+    if (engineTurnId !== undefined) bgTurn.engineTurnId = engineTurnId;
     this.host.setBgTurn(bgTurn);
-    this.turnUsage.reset();
-    this.kernel.emitTurnStarted(bgTurn.localTurn);
+    this.rememberEngineTurn(engineTurnId, nextLocalTurn);
+    this.resetTurnUsage(nextLocalTurn);
+    this.kernel.emitTurnStarted(nextLocalTurn);
     this.kernel.setStatus('running');
   }
 
@@ -354,29 +448,35 @@ export class KapEventStream {
         lastMainEngineTurnId !== undefined &&
         lastMainEngineTurnId === engineTid &&
         lastMainEngineTurnId !== active.turnFloor &&
-        !this.host.getBgTurn() &&
+        this.host.getBgTurns().length === 0 &&
         this.host.getCompactTurn() === undefined;
       if (matched || orphaned) {
         active.resolve(String(p.reason ?? 'completed'));
         return;
       }
     }
-    const bgTurn = this.host.getBgTurn();
-    if (bgTurn && engineTid === bgTurn.engineTurnId) {
+    const bgTurns = this.host.getBgTurns();
+    const rawLocalTurn = Number(p.localTurn);
+    const localTurn = p.localTurn != null && Number.isFinite(rawLocalTurn) ? rawLocalTurn : undefined;
+    const bgTurn = bgTurns.find((turn) => turn.engineTurnId === engineTid) ??
+      (localTurn === undefined ? undefined : bgTurns.find((turn) => turn.localTurn === localTurn)) ??
+      (engineTid < 0 && localTurn === undefined && bgTurns.length === 1 ? bgTurns[0] : undefined);
+    if (bgTurn) {
       const local = bgTurn.localTurn;
-      this.host.setBgTurn(undefined);
+      this.host.clearBgTurn(local);
       this.subagentEvents.cancelSubagentCoalescers();
-      this.syncUsageContext();
       this.kernel.emitTurnEnded({
         turnId: local,
         stopReason: 'background',
         ...(this.host.getLastGoalStatus() === 'active' ? {} : { backgroundKind: 'goal-idle' }),
         showStats: true,
-        usage: this.turnUsage.finish(),
+        usage: this.finishTurnUsage(local),
         durationMs: p.durationMs == null ? undefined : Number(p.durationMs),
         backgroundPending: this.subagentEvents.hasPendingBackground(),
       });
-      if (!this.host.getActive() && !this.host.isTerminated()) {
+      const active = this.host.getActive();
+      if ((!active || active.settled === true) && this.host.getBgTurns().length === 0 &&
+        this.host.getCompactTurn() === undefined && !this.host.isTerminated()) {
         this.kernel.setStatus('idle');
       }
     }
@@ -508,7 +608,7 @@ export class KapEventStream {
 
   private handleCompactionStarted(): void {
     this.resetCompactCompletion = undefined;
-    if (this.host.getCompactTurn() === undefined && !this.host.getActive() && !this.host.getBgTurn()) {
+    if (this.host.getCompactTurn() === undefined && !this.host.getActive() && this.host.getBgTurns().length === 0) {
       this.subagentEvents.bg.claimPending();
       const compactTurn = this.host.incrementTurnId();
       this.host.setCompactTurn(compactTurn);
@@ -543,7 +643,7 @@ export class KapEventStream {
         status: 'completed',
       });
       this.finishCompactTurn(compactTurn);
-    } else if (resetCompletion && !this.host.getActive() && !this.host.getBgTurn()) {
+    } else if (resetCompletion && !this.host.getActive() && this.host.getBgTurns().length === 0) {
       const t = formatCompactionTitle(before, after, size, false);
       this.emitCompactCard({
         turnId: resetCompletion.turnId,
@@ -555,7 +655,7 @@ export class KapEventStream {
     } else if (this.host.getActive()) {
       const t = formatCompactionTitle(before, after, size, true);
       this.emitCompactCard({
-        turnId: this.host.getTurnId(),
+        turnId: this.host.getActive()?.localTurn ?? this.currentTurn(),
         toolCallId: syntheticCardId('kap-compact'),
         title: L(t.zh, t.en),
         toolKind: 'compact',
@@ -653,7 +753,7 @@ export class KapEventStream {
     });
     this.host.setCompactTurn(undefined);
     this.subagentEvents.cancelSubagentCoalescers();
-    if (!this.host.getActive() && !this.host.getBgTurn() && !this.host.isTerminated()) {
+    if (!this.hasOpenActive() && this.host.getBgTurns().length === 0 && !this.host.isTerminated()) {
       this.kernel.setStatus('idle');
     }
   }

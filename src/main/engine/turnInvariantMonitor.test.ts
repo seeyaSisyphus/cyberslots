@@ -272,6 +272,7 @@ describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {
         'permission.answer.unresolved-at-finalize',
         'permission.option-not-offered',
         'permission.resolved.answer-mismatch',
+        'session.status.activity-after-idle',
         'tool.in-progress-at-turn-end',
         'tool.structure-lost',
         'turn.ended.before-start',
@@ -289,6 +290,58 @@ describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {
         RUNTIME_CODES.has(code) ? 'runtime' : 'ci-only',
       );
     }
+  });
+
+  it('runtime：idle 后更高 turnId 的新工作报警，旧回合迟到补丁与正常续跑不误报', () => {
+    const violations: string[] = [];
+    const ledger = createInvariantLedger({
+      onViolation: (violation) => violations.push(violation.code),
+    });
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 45 });
+    ledger.observe(SESSION, ended(45));
+    ledger.observe(SESSION, { type: 'session.status', status: 'idle' });
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 45, text: 'late old text' });
+    ledger.observe(SESSION, { type: 'tool.upsert', turnId: 45, toolCallId: 'old-tool', status: 'completed' });
+    expect(violations).toEqual([]);
+
+    ledger.observe(SESSION, { type: 'thinking.delta', turnId: 46, text: 'unclaimed new work' });
+    expect(violations).toEqual(['session.status.activity-after-idle']);
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 46, text: 'same mismatch is latched' });
+    expect(violations).toHaveLength(1);
+
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 46 });
+    ledger.observe(SESSION, { type: 'session.status', status: 'running' });
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 46, text: 'legitimate continuation' });
+    expect(violations).toHaveLength(1);
+  });
+
+  it('runtime：并发回合被提前 idle 覆盖后，已开回合的后续活动仍必须报警', () => {
+    const violations: string[] = [];
+    const ledger = createInvariantLedger({
+      onViolation: (violation) => violations.push(violation.code),
+    });
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 2 });
+    ledger.observe(SESSION, { type: 'session.status', status: 'idle' });
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 2, text: 'continuation still running' });
+    expect(violations).toEqual(['session.status.activity-after-idle']);
+  });
+
+  it('runtime：冷启动开卡与既有卡原地更新不误报，未认领的新工作仍报警', () => {
+    const violations: string[] = [];
+    const ledger = createInvariantLedger({
+      onViolation: (violation) => violations.push(violation.code),
+    });
+    ledger.observe(SESSION, { type: 'session.status', status: 'idle' });
+    ledger.observe(SESSION, {
+      type: 'tool.upsert', turnId: 0, toolCallId: 'cold-task', toolName: 'task', status: 'in_progress',
+    });
+    ledger.observe(SESSION, {
+      type: 'tool.upsert', turnId: 7, toolCallId: 'cold-task', toolName: 'task', status: 'in_progress',
+    });
+    expect(violations).toEqual([]);
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 8, text: 'work without a turn.started' });
+    expect(violations).toEqual(['session.status.activity-after-idle']);
   });
 
   it('CI_ONLY 的 finalize / background-close 规则不进 compatAudit', () => {
