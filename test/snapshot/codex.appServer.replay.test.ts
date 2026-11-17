@@ -1141,6 +1141,19 @@ function summarizeWire(data: ScenarioData, requests: readonly Json[]): Json {
   };
 }
 
+/** 把 `system.notice` 事件统一提前（与 expected 比对前的稳定化；位置不是语义不变量）。 */
+function canonicalizeNoticeOrder(value: Json): Json {
+  const events = Array.isArray((value as { events?: unknown }).events)
+    ? ((value as { events: Json[] }).events)
+    : undefined;
+  if (events === undefined) return value;
+  const isNotice = (event: Json): boolean =>
+    typeof event === 'object' && event !== null && (event as { type?: unknown }).type === 'system.notice';
+  const notices = events.filter(isNotice);
+  const rest = events.filter((event) => !isNotice(event));
+  return { ...(value as Json), events: [...notices, ...rest] } as Json;
+}
+
 function summarizeRun(
   run: ScenarioRun,
   requests: readonly Json[],
@@ -1354,7 +1367,13 @@ for (const scenario of SCENARIOS) {
         writeExpected(REF_OF(scenario), summary);
       } else if (mode !== 'eval') {
         const expected = readExpected(REF_OF(scenario));
-        expect(stableStringify(summary)).toBe(stableStringify(expected));
+        // 引擎告警 / 上下文压缩提示等 `system.notice` 的**相对位置**由 I/O chunk 边界决定
+        // （响应帧 resolve 的 microtask 与紧随其后的通知谁先跑），同一条 wire 重放两次位置会漂
+        // （compact 实测：期望里在前、重放里落到 text.delta 之前）。位置不是语义不变量 →
+        // 比对前把两侧的 notice 统一提前（各自保持内部相对顺序），条数/内容与其余事件顺序照旧严格比对。
+        expect(stableStringify(canonicalizeNoticeOrder(summary))).toBe(
+          stableStringify(canonicalizeNoticeOrder(expected)),
+        );
       }
     });
   });
