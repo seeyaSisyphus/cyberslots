@@ -1266,16 +1266,16 @@ describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
     expect(text).not.toContain(BADGE);
   });
 
-  it('dsh v0.2.2-rc.1（前导 v 规范化，认证清单为 0.2.2-rc.1）→ 不显示未认证徽标', async () => {
+  it('dsh v0.2.2-rc.3（前导 v 规范化，认证清单为 0.2.2-rc.3）→ 不显示未认证徽标', async () => {
     installApi({
-      versions: [base({ engine: 'dsh', state: 'current', current: 'v0.2.2-rc.1', latest: '0.2.2-rc.1' })],
+      versions: [base({ engine: 'dsh', state: 'current', current: 'v0.2.2-rc.3', latest: '0.2.2-rc.3' })],
       updating: [],
       queued: [],
     });
     expect(await renderSection()).not.toContain(BADGE);
   });
 
-  it('dsh 0.2.2 缺预发布尾巴（与 0.2.2-rc.1 属不同构建）→ 显示未认证徽标', async () => {
+  it('dsh 0.2.2 缺预发布尾巴（与 0.2.2-rc.3 属不同构建）→ 显示未认证徽标', async () => {
     installApi({
       versions: [base({ engine: 'dsh', state: 'current', current: '0.2.2', latest: '0.2.2' })],
       updating: [],

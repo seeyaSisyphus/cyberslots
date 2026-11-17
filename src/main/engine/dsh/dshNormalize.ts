@@ -335,7 +335,7 @@ const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'image/offload', 'job/registered', 'job/settled', 'schedule/change',
   'session-log-deepseek/delivery-accepted',
   'subagent/descriptor', 'subagent/model-selection-policy',
-  'team/member', 'team/message/delivered', 'team/message/queued', 'team/task',
+  'team/member', 'team/message/delivered', 'team/message/queued', 'team/mode', 'team/task',
   'web/deepseek-search-llm-request', 'working-directory/change', 'workspace/changes',
 ]);
 /** 已知且刻意静默的 chunk 类型（block 边界 / 工具参数增量：卡片由 tool/call 事件驱动）。 */
@@ -375,6 +375,7 @@ const KNOWN_IGNORED_EMITS = new Set([
   'credentials/record-updated', 'goal/activation-changed',
   'plugin-manager/update-state', 'plugin-market/changed', 'schedule/changed',
   'deepseek-account/session-expired', 'deepseek-account/model-sign-in-required',
+  'web/providers-changed',
 ]);
 
 // ------------------------------------------------------- $events 帧归一化

@@ -509,7 +509,7 @@ describe('activityLeadKind：图标与进行态动词', () => {
   });
 });
 
-describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/扫描门控', () => {
+describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（时间保留冻结）', () => {
   it('进行中动词只看当前活跃条目：前一条 bash 已结束，此刻只有 read 在跑 → Exploring（不粘死 Running）', () => {
     // 若改回用全组 counts.commands 判断 → 此处误返回 Running，断言红。
     const hdr = resolveActivityWindowHeader([
@@ -522,11 +522,11 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
       spinning: true,
       shimmer: true,
       scanning: true,
-      showElapsed: true,
+      tickElapsed: true,
     });
   });
 
-  it('当前活跃条目含命令 → Running + 扫描线 + 显示耗时', () => {
+  it('当前活跃条目含命令 → Running + 扫描线 + 走表', () => {
     const hdr = resolveActivityWindowHeader([
       entry('tool_call', { toolKind: 'read', toolName: 'read', status: 'completed' }),
       entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'in_progress' }),
@@ -537,12 +537,12 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
       spinning: true,
       shimmer: true,
       scanning: true,
-      showElapsed: true,
+      tickElapsed: true,
     });
   });
 
-  it('阻塞等待态：① 全部在途都是 wait 类工具 / ② holdOpen 间隙且有后台任务 → Waiting…（停扫描、隐耗时）', () => {
-    // 删掉 isWaitToolEntry 分支 → wait_agent 误判 Exploring + showElapsed: true，断言红。
+  it('阻塞等待态：① 全部在途都是 wait 类工具 / ② holdOpen 间隙且有后台任务 → Waiting…（停扫描、停表）', () => {
+    // 删掉 isWaitToolEntry 分支 → wait_agent 误判 Exploring + tickElapsed: true，断言红。
     const waitToolHdr = resolveActivityWindowHeader([
       entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' }),
       entry('tool_call', { toolKind: 'other', toolName: 'wait_agent', status: 'in_progress' }),
@@ -553,7 +553,7 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
       spinning: true,
       shimmer: true,
       scanning: false,
-      showElapsed: false,
+      tickElapsed: false,
     });
 
     // 混合态：wait 与常规 read 并发 → 以真实在途 read 为准（Exploring），wait 单留后才切 Waiting…。
@@ -572,7 +572,7 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
     expect(bgGapHdr).toEqual(waitToolHdr);
   });
 
-  it('纯模型间隙（无在途、无后台、非审批）→ Working…（停扫描、隐耗时）', () => {
+  it('纯模型间隙（无在途、无后台、非审批）→ Working…（停扫描、停表）', () => {
     // 删掉 active=0 回落 → 误显示 Running / Exploring，断言红。
     const hdr = resolveActivityWindowHeader([
       entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' }),
@@ -583,11 +583,11 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
       spinning: true,
       shimmer: true,
       scanning: false,
-      showElapsed: false,
+      tickElapsed: false,
     });
   });
 
-  it('等待审批（awaiting）优先于一切运行/等待指示 → 静态琥珀点 + 无流光 + 停扫描 + 隐耗时', () => {
+  it('等待审批（awaiting）优先于一切运行/等待指示 → 静态琥珀点 + 无流光 + 停扫描 + 停表', () => {
     const hdr = resolveActivityWindowHeader(
       [entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'pending' })],
       { awaiting: true, bgActive: true },
@@ -598,7 +598,7 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
       spinning: false,
       shimmer: false,
       scanning: false,
-      showElapsed: false,
+      tickElapsed: false,
     });
   });
 
@@ -645,13 +645,13 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/
     expect(hasActiveBackgroundWork(null, [{ status: 'waiting' }])).toBe(true);
   });
 
-  it('formatActivityWindowMeta：进行中显示 steps · Xs，等待/间隙（showElapsed=false）只保留 steps', () => {
-    expect(formatActivityWindowMeta(3, '12s', true)).toBe('3 steps · 12s');
-    expect(formatActivityWindowMeta(1, '5s', true)).toBe('1 step · 5s');
-    expect(formatActivityWindowMeta(0, '5s', true)).toBe('5s');
-    expect(formatActivityWindowMeta(3, '12s', false)).toBe('3 steps');
-    expect(formatActivityWindowMeta(1, '5s', false)).toBe('1 step');
-    expect(formatActivityWindowMeta(0, '5s', false)).toBe('');
+  it('formatActivityWindowMeta：始终显示 steps · Xs（0 步仅 Xs，时间文本为空时只留 steps）', () => {
+    expect(formatActivityWindowMeta(3, '12s')).toBe('3 steps · 12s');
+    expect(formatActivityWindowMeta(1, '5s')).toBe('1 step · 5s');
+    expect(formatActivityWindowMeta(0, '5s')).toBe('5s');
+    expect(formatActivityWindowMeta(3, '')).toBe('3 steps');
+    expect(formatActivityWindowMeta(1, '')).toBe('1 step');
+    expect(formatActivityWindowMeta(0, '')).toBe('');
   });
 });
 

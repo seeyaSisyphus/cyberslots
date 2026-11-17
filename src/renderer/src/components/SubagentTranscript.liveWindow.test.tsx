@@ -69,7 +69,7 @@ describe('桌面子代理转录运行中活动窗', () => {
     expect(host.textContent).toContain('1 step ·');
   });
 
-  it('工具全完的运行中尾组显示 Working… 停表静线 + 3 行视窗；展开思考后仍只保留 3 行', async () => {
+  it('工具全完的运行中尾组显示 Working… 停表保留时间且静线 + 3 行视窗；展开思考后仍只保留 3 行', async () => {
     const entries = [
       ...Array.from({ length: 6 }, (_, i) => pair(i * 2, `f${i}.ts`)).flat(),
       { seq: 100, kind: 'think', text: '**排查思路**\n正文细节', ts: 100 } as SubagentTranscriptEntry,
@@ -79,8 +79,7 @@ describe('桌面子代理转录运行中活动窗', () => {
     // 运行中尾组（工具全部完成等待下一步模型决策）= Working… 活动窗（不是摘要行）。
     expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
     expect(host.textContent).toContain('Working…');
-    expect(host.textContent).toContain('6 steps');
-    expect(host.textContent).not.toContain('steps ·');
+    expect(host.textContent).toContain('6 steps ·');
     expect(host.querySelector('.tool-scan')).toBeNull();
     expect(host.querySelector('[data-tool-divider]')).toBeTruthy();
     expect(host.textContent).not.toContain('Exploring');

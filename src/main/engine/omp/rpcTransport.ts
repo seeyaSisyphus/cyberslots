@@ -127,9 +127,14 @@ function waitForExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): 
   });
 }
 
-export type OmpTransportFactory = (options: OmpTransportOptions) => OmpTransport;
+export type OmpTransportLike = Pick<
+  OmpTransport,
+  'start' | 'request' | 'send' | 'dispose' | 'newId' | 'maxOutboundBytes' | 'pid' | 'stderrTail' | 'isExited'
+>;
 
-export function createOmpTransport(options: OmpTransportOptions, factory?: OmpTransportFactory): OmpTransport {
+export type OmpTransportFactory = (options: OmpTransportOptions) => OmpTransportLike;
+
+export function createOmpTransport(options: OmpTransportOptions, factory?: OmpTransportFactory): OmpTransportLike {
   return factory ? factory(options) : new OmpTransport(options);
 }
 

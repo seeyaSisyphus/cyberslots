@@ -37,6 +37,7 @@ import type {
   Goalable,
   InFlightUsageSnapshot,
   Steerable,
+  SteerBoundaryNotifying,
   SubagentInspectable,
   TelemetryReadable,
 } from '../EngineAdapter';
@@ -53,7 +54,7 @@ import { OmpCompactCards } from './compactCard';
 import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
-import { createOmpTransport, OmpTransport, type OmpExit, type OmpFrame } from './rpcTransport';
+import { createOmpTransport, type OmpExit, type OmpFrame, type OmpTransportLike } from './rpcTransport';
 import { OmpBackgroundJobs } from './ompBackgroundJobs';
 import { OmpControlPlane } from './ompControlPlane';
 import { OmpRuntimeSync, validateModelBeforeSpawn } from './ompRuntimeSync';
@@ -103,12 +104,13 @@ export class OmpAdapter
     Compactable,
     CommandCatalogAware,
     Steerable,
+    SteerBoundaryNotifying,
     Goalable,
     TelemetryReadable,
     ContextWindowAware,
     SubagentInspectable
 {
-  private transport: OmpTransport | undefined;
+  private transport: OmpTransportLike | undefined;
   private engineSessionId = '';
   private disposed = false;
   private suppressExitEmit = false;
@@ -129,6 +131,7 @@ export class OmpAdapter
   private readonly controlPlane: OmpControlPlane;
   private readonly runtimeSync: OmpRuntimeSync;
   private readonly turnLifecycle: OmpTurnLifecycle;
+  private steerBoundaryListener: (() => void) | undefined;
 
   readonly commandsReady: Promise<void>;
 
@@ -283,6 +286,7 @@ export class OmpAdapter
       emitError: (source, message, code, status, transient, retry) =>
         this.emitError(source, message, code, status, transient, retry),
       refreshContextUsage: (origin) => this.refreshContextUsage(origin),
+      notifySteerBoundary: () => this.steerBoundaryListener?.(),
     });
   }
 
@@ -598,6 +602,10 @@ export class OmpAdapter
     return true;
   }
 
+  setSteerBoundaryListener(listener?: () => void): void {
+    this.steerBoundaryListener = listener;
+  }
+
   setGoal(objective: string): Promise<void> {
     return this.runtimeSync.setGoal(objective);
   }
@@ -846,7 +854,7 @@ export class OmpAdapter
     this.overrideResumePath = this.engineSessionId;
     this.approvalMode.noteSpawned(await this.spawnEngine());
     if (this.disposed) {
-      await (this.transport as OmpTransport | undefined)?.dispose(new Error('omp: adapter disposed'));
+      await (this.transport as OmpTransportLike | undefined)?.dispose(new Error('omp: adapter disposed'));
       throw new Error('omp: adapter disposed');
     }
     this.suppressExitEmit = false;
@@ -897,7 +905,7 @@ export class OmpAdapter
     }
   }
 
-  private requireTransport(): OmpTransport {
+  private requireTransport(): OmpTransportLike {
     if (!this.transport || this.disposed) throw new Error('omp: 引擎未启动或已销毁');
     return this.transport;
   }

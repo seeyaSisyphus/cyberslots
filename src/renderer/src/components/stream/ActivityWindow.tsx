@@ -276,18 +276,19 @@ export function ActivityWindow<T extends StreamMsg>({
     awaiting,
     bgActive,
   });
-  // 转录侧消息 createdAt 可能为 0（无墙钟锚点）：回落到当前时刻，避免出现 2990 万分钟。
-  const start = entries[0]?.createdAt || Date.now();
+  // 转录侧消息 createdAt 可能为 0（无墙钟锚点）：回落到首次挂载时刻，避免出现 2990 万分钟或每帧漂移。
+  const [fallbackStart] = useState(() => Date.now());
+  const start = entries[0]?.createdAt || fallbackStart;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!header.showElapsed) return;
+    if (!header.tickElapsed) return;
     setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [header.showElapsed]);
+  }, [header.tickElapsed]);
   // steps 按工具条目总数计（不是行数）——折叠后的 ×N 仍是 N 次调用。
   const steps = counts.total;
-  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start), header.showElapsed);
+  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start));
   return (
     <div className="text-ui">
       <div className="flex items-baseline gap-2" style={{ height: 22 }} data-activity-mode={header.mode}>

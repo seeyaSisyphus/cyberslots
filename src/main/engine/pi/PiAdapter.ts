@@ -44,6 +44,7 @@ import type {
   InFlightUsageSnapshot,
   SkillPromptable,
   Steerable,
+  SteerBoundaryNotifying,
   TelemetryReadable,
 } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
@@ -175,6 +176,7 @@ export class PiAdapter
     CommandCatalogAware,
     SkillPromptable,
     Steerable,
+    SteerBoundaryNotifying,
     TelemetryReadable,
     ContextWindowAware
 {
@@ -230,6 +232,7 @@ export class PiAdapter
   /** 首次命令目录拉取的落地信号（契约 203；失败也 resolve，消费方自带上限）。 */
   readonly commandsReady: Promise<void>;
   private markCommandsReady: (() => void) | undefined;
+  private steerBoundaryListener: (() => void) | undefined;
   /** 无原生撤回通道（`clear_queue` 是整队清空，不能按 id 撤单条）。 */
   private readonly modelSlugOf = (model: PiModel | undefined): string => piModelSlug(model);
 
@@ -255,6 +258,10 @@ export class PiAdapter
     this.commandsReady = new Promise<void>((resolve) => {
       this.markCommandsReady = resolve;
     });
+  }
+
+  setSteerBoundaryListener(listener?: () => void): void {
+    this.steerBoundaryListener = listener;
   }
 
   // ---------------------------------------------------------------- 生命周期
@@ -1343,6 +1350,7 @@ export class PiAdapter
           for (const r of results) this.settleToolFromResult(r);
         }
         this.turnWatchdog.feed();
+        this.steerBoundaryListener?.();
         return;
       }
       case 'message_start': {
@@ -1354,6 +1362,8 @@ export class PiAdapter
           this.streamText = '';
           this.streamThinking = '';
           this.streamUsage = undefined;
+        } else if (this.turnActive && isRecord(message) && message.role === 'user') {
+          this.steerBoundaryListener?.();
         }
         return;
       }

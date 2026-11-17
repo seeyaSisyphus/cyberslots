@@ -82,6 +82,7 @@ export interface OmpTurnLifecycleHost {
     retry?: { text?: string; displayText?: string; maxAttempts?: number },
   ) => void;
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
+  notifySteerBoundary?: () => void;
 }
 
 export class OmpTurnLifecycle {
@@ -196,7 +197,12 @@ export class OmpTurnLifecycle {
       this.onCustomMessage(message);
       return;
     }
-    if (message.role !== 'assistant') return;
+    if (message.role !== 'assistant') {
+      if (this.activeTurn && (message.role === 'user' || message.role === 'toolResult')) {
+        this.host.notifySteerBoundary?.();
+      }
+      return;
+    }
     this.toolPlaceholders.end(this.turnId, message);
     this.promoteNarration(this.turnId, str(frame.messageId), message);
     this.accountUsage(message);
@@ -323,6 +329,7 @@ export class OmpTurnLifecycle {
     if (!message || message.role !== 'assistant') return;
     const duration = num(message.duration);
     if (duration !== undefined) this.turnDurationObservedMs = duration;
+    if (this.activeTurn) this.host.notifySteerBoundary?.();
   }
 
   onAgentEnd(frame: OmpFrame): void {

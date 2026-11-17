@@ -46,6 +46,8 @@ const TERMINAL_ERROR_CODES = new Set([
   'antigravity-account-unverified',
   // 地区限制是用户网络出口配置问题，重试同一出口只会重复失败（语言无关）。
   'antigravity-location-unsupported',
+  // 模型不可用（例如 Pro 会员掉落导致 hydrogen 模型下线）需切 Pro 账号或换模型，在原账号盲目重试无效。
+  'antigravity-model-unavailable',
 ]);
 
 export interface TurnErrorHints {

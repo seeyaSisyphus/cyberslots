@@ -450,8 +450,8 @@ export interface ActivityWindowHeaderState {
   shimmer: boolean;
   /** 1px 分隔线是否带 `.tool-scan` 流动光斑（仅真实进行中扫描，等待/间隙/审批退为静态线）。 */
   scanning: boolean;
-  /** 右侧是否展示并按秒递增活动窗计时（仅真实运行期计时，等待/间隙/审批只保留步数）。 */
-  showElapsed: boolean;
+  /** 右侧计时器是否按秒递增（仅真实运行期走表；等待/间隙/审批停止计时，保留当前已计时间不动）。 */
+  tickElapsed: boolean;
 }
 
 export interface ActivityWindowHeaderOptions {
@@ -478,7 +478,7 @@ export function resolveActivityWindowHeader(
       spinning: false,
       shimmer: false,
       scanning: false,
-      showElapsed: false,
+      tickElapsed: false,
     };
   }
   const activeEntries = entries.filter(isActivityEntryActive);
@@ -492,7 +492,7 @@ export function resolveActivityWindowHeader(
         spinning: true,
         shimmer: true,
         scanning: false,
-        showElapsed: false,
+        tickElapsed: false,
       };
     }
     // 动词只看**当前仍在跑的工具**：前一条 bash 已结束、此刻只剩 read 在跑时
@@ -504,7 +504,7 @@ export function resolveActivityWindowHeader(
       spinning: true,
       shimmer: true,
       scanning: true,
-      showElapsed: true,
+      tickElapsed: true,
     };
   }
   if (options.bgActive) {
@@ -514,7 +514,7 @@ export function resolveActivityWindowHeader(
       spinning: true,
       shimmer: true,
       scanning: false,
-      showElapsed: false,
+      tickElapsed: false,
     };
   }
   return {
@@ -523,14 +523,14 @@ export function resolveActivityWindowHeader(
     spinning: true,
     shimmer: true,
     scanning: false,
-    showElapsed: false,
+    tickElapsed: false,
   };
 }
 
-/** 活动窗右侧计数/计时文案：真实进行中 `N steps · Xs`（0 步仅 `Xs`），等待/间隙只保留步数。 */
-export function formatActivityWindowMeta(steps: number, elapsedText: string, showElapsed: boolean): string {
+/** 活动窗右侧计数/计时文案：`N steps · Xs`（0 步仅 `Xs`）；等待/间隙/审批不再隐藏时间，保持冻结值展示。 */
+export function formatActivityWindowMeta(steps: number, elapsedText: string): string {
   const stepText = steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
-  if (!showElapsed) return stepText;
+  if (!elapsedText) return stepText;
   return stepText ? `${stepText} · ${elapsedText}` : elapsedText;
 }
 
