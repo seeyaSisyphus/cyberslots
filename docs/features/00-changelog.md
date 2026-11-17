@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（内置浏览器长链路可视化证据可信度加固 · 视觉基线比较（49 原语）· DOM 探针 · 挂起 Mock 与录像样本收口 —— 文档代次 / 截图 provenance / 0×0 诊断 / 本地基线安全，功能设计补齐 + 纯实现缺陷修复，详见 [index.md](index.md) 与 [04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md](04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md) §六）**：
+> - **① 用户诉求与判据**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景可视化测试暴露“截图假证据、0×0 视口假象、跨文档旧错误、缺视觉基线/内层滚动/可挂起 Mock/单帧取证”。截图 provenance、后台视口前置、DOM 探针预算与本地基线审批属**功能设计遗漏补齐**；文档代次、迟到错误归属、`clip` 被忽略、`hold+times` 回退真网、样本帧路径剥扩展名属**纯实现缺陷**（[BP-BROWSER-007](../bug-patterns/index.md)）；`visual_compare`、DOM 探针、挂起/批量 Mock 属**新功能建设**。
+> - **② 页面证据**：`webSessionPartition.ts` / `netCapture.ts` / `pwDebugCollector.ts` 改为“待提交/已提交”双阶段文档代次，same-document、失败或被替换导航不切换当前文档；网络错误按请求发起代次归属，用户 tab 网络历史保留；console/network/审计/批注/UI 统一当前文档投影（新增 `util/documentEvidence.ts`）。
+> - **③ 截图与视口**：`screenshot.ts` / `webAgentBridgeHost.ts` / `builtinCdpBridge.ts` 删除静态与录制裁图的 `webContents.capturePage` 回退，统一目标页 CDP；真实 `fromSurface` surface 回执、URL 变化丢弃、host 忽略 `clip` 时本地裁剪或明确失败。agent tab 首次交互/截图前补虚拟视口，前台 preset 不被重置；失败附 `env`，0×0 的 `wait_for(visible)` 明确失败。
+> - **④ 新工具与本地数据**：第 49 原语 `visual_compare` 支持基线像素比较、差异图、尺寸不匹配；default/plan 读基线需审批，解码前限 4,194,304 像素，禁止覆盖基线，match 不生成 diff。`evaluate_script({ mode:"dom-probe" })` 输出预算内合法 JSON、唯一选择器与尺寸/溢出矩阵并统一脱敏。
+> - **⑤ Mock、滚动与录像**：`hold` 不因 `times` 耗尽回退真网，仅显式取消/清理/关页/30s 超时放行；pending 上限 32、正常命中不释放其他 hold；正文 UTF-8 1MiB/会话 8MiB，batch 审批逐条披露且失败位置准确。内层滚动 instant + 下一帧回报；录像样本帧按 `dirname/basename` 唯一命名，主产物成功后的样本失败标 `partialSuccess`。
+> - **⑥ 验证**：定向 `npx vitest run src/main/browser src/main/webbrowser` **83 文件 / 1385 例全绿**；`npm run typecheck` 全链门禁通过；三处变异检查先红后恢复。真实 Chrome 验证 DOM 探针 2728 字符合法 JSON、滚动 600、hold+times Mock、PNG 949 差异像素；真实 Electron 完整桥接+clip 验证 1280×800 虚拟视口、offscreen 回退与 200×150 纯红目标页。按契约 417 **未跑全量**，公司项目 12 页/30+ 场景**待用户复测**。
+> - **行为口诀**：**「文档只在提交时换页，截图必须证明目标页；本地基线先审批，挂起 Mock 不放真网」**。
+>
+> 最后更新：2026-11-17（**内置浏览器可视化证据可信度加固** —— 双阶段文档代次 · 目标页 CDP 截图与 clip 裁剪 · `visual_compare` 49 原语 · DOM 探针 · 挂起 Mock/批量/字节预算 · 录像样本唯一路径 · 定向 1385 例与真实 Chrome/Electron 探针通过，待用户复测）
+
 > 🆕 **2026-11-17 追加（Pi 冷启动目录主动预热 —— 聚合目录补 Pi 探针段 · 手机端自动任务 / 赛马 / 双端设置赛马不再「暂无可选模型」，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-315-aggregate-catalog-per-segment-degradation-and-mobile-catalog-states.md](04-features/04-315-aggregate-catalog-per-segment-degradation-and-mobile-catalog-states.md)）**：
 > - **① 用户诉求**：附手机截图报「自动任务和赛马里，pi 为何加载不到模型列表」——「新建自动任务」模型下拉无 Pi 模型、赛马选手面显示「暂无可选模型 / —」。
 > - **② 判据**：属**功能设计遗漏**。聚合目录门面 `buildCatalog()`（`src/main/engine/engineCatalogFacade.ts`）为 opencode / omp / dsh / antigravity 四段都规划了自源预热，**唯独 Pi 段只读进程内缓存** `getPiCatalog()`，从不调探针 `warmPiCatalog()`；而写这份缓存的只有「桌面开过 Pi 活会话」与「桌面渲染层 IPC `pi:catalog-get`」两条路径。手机端不持有本地目录（模型与档位全靠聚合 RPC），所以「宿主重启后没在桌面开过 Pi」= 永远拿不到 `catalog.pi`，成永久缺席段。
@@ -26,17 +37,6 @@
 > - **行为口诀**：**「图标一条中轴，数字一条右缘；图标按中心对齐，文字按右边界收齐」**。
 >
 > 最后更新：2026-11-17（**桌面侧栏右侧轴线双轨统一** —— 图标中轴 ≈`20px`（总控台 / 筛选 / 行尾状态槽 / 设置齿轮）· 时间与「已归档」胶囊右缘 `12px` · 定向 109 例全绿，待用户实测）
-
-> 🆕 **2026-11-17 追加（内置浏览器长链路可视化证据可信度加固 · 视觉基线比较（49 原语）· DOM 探针 · 挂起 Mock 与录像样本收口 —— 文档代次 / 截图 provenance / 0×0 诊断 / 本地基线安全，功能设计补齐 + 纯实现缺陷修复，详见 [index.md](index.md) 与 [04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md](04-features/04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md) §六）**：
-> - **① 用户诉求与判据**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景可视化测试暴露“截图假证据、0×0 视口假象、跨文档旧错误、缺视觉基线/内层滚动/可挂起 Mock/单帧取证”。截图 provenance、后台视口前置、DOM 探针预算与本地基线审批属**功能设计遗漏补齐**；文档代次、迟到错误归属、`clip` 被忽略、`hold+times` 回退真网、样本帧路径剥扩展名属**纯实现缺陷**（[BP-BROWSER-007](../bug-patterns/index.md)）；`visual_compare`、DOM 探针、挂起/批量 Mock 属**新功能建设**。
-> - **② 页面证据**：`webSessionPartition.ts` / `netCapture.ts` / `pwDebugCollector.ts` 改为“待提交/已提交”双阶段文档代次，same-document、失败或被替换导航不切换当前文档；网络错误按请求发起代次归属，用户 tab 网络历史保留；console/network/审计/批注/UI 统一当前文档投影（新增 `util/documentEvidence.ts`）。
-> - **③ 截图与视口**：`screenshot.ts` / `webAgentBridgeHost.ts` / `builtinCdpBridge.ts` 删除静态与录制裁图的 `webContents.capturePage` 回退，统一目标页 CDP；真实 `fromSurface` surface 回执、URL 变化丢弃、host 忽略 `clip` 时本地裁剪或明确失败。agent tab 首次交互/截图前补虚拟视口，前台 preset 不被重置；失败附 `env`，0×0 的 `wait_for(visible)` 明确失败。
-> - **④ 新工具与本地数据**：第 49 原语 `visual_compare` 支持基线像素比较、差异图、尺寸不匹配；default/plan 读基线需审批，解码前限 4,194,304 像素，禁止覆盖基线，match 不生成 diff。`evaluate_script({ mode:"dom-probe" })` 输出预算内合法 JSON、唯一选择器与尺寸/溢出矩阵并统一脱敏。
-> - **⑤ Mock、滚动与录像**：`hold` 不因 `times` 耗尽回退真网，仅显式取消/清理/关页/30s 超时放行；pending 上限 32、正常命中不释放其他 hold；正文 UTF-8 1MiB/会话 8MiB，batch 审批逐条披露且失败位置准确。内层滚动 instant + 下一帧回报；录像样本帧按 `dirname/basename` 唯一命名，主产物成功后的样本失败标 `partialSuccess`。
-> - **⑥ 验证**：定向 `npx vitest run src/main/browser src/main/webbrowser` **83 文件 / 1385 例全绿**；`npm run typecheck` 全链门禁通过；三处变异检查先红后恢复。真实 Chrome 验证 DOM 探针 2728 字符合法 JSON、滚动 600、hold+times Mock、PNG 949 差异像素；真实 Electron 完整桥接+clip 验证 1280×800 虚拟视口、offscreen 回退与 200×150 纯红目标页。按契约 417 **未跑全量**，公司项目 12 页/30+ 场景**待用户复测**。
-> - **行为口诀**：**「文档只在提交时换页，截图必须证明目标页；本地基线先审批，挂起 Mock 不放真网」**。
->
-> 最后更新：2026-11-17（**内置浏览器可视化证据可信度加固** —— 双阶段文档代次 · 目标页 CDP 截图与 clip 裁剪 · `visual_compare` 49 原语 · DOM 探针 · 挂起 Mock/批量/字节预算 · 录像样本唯一路径 · 定向 1385 例与真实 Chrome/Electron 探针通过，待用户复测）
 
 > 🆕 **2026-11-17 追加（赛马泳道观感重构 + 放大弹层冲线态同源 —— 画布加宽 · 去分道竖线 · 泳道头双行 · 长指令默认折叠 · 窄栏子代理卡自适应 · `LaneZoom` 透传 `finished`，呈现层设计收敛 + 功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：
 > - **① 用户诉求**：三选手赛马截图反馈「每个泳道离得太近、有些拥挤，而且泳道太窄」，并追问「三选手和两选手的界面该怎么设计」；随后又报「已冲线的选手展开看怎么状态是『已停止』」。
@@ -739,7 +739,6 @@
 >
 > 最后更新：2026-11-11（**TopRails 五槽同轴网格与行壳插槽原语** —— 左类别图标/右折叠箭头 · 指标列单一垂线 · 隐藏槽恒留 · 双端 chip 去死灰底 · 六道源码判据防呆 · 定向 1742 + 2094 例绿，待用户实测）
 
-
 > 🆕 **2026-11-11 追加（引擎升级闭环 v2：可信判据 · 可核证据 · 钉版本执行 —— 上游协议产物归因 · 方差地板实测 · `promote` 唯一写口与 probe 台账 · 候选评估根注入与只读守卫 · 目标钉版本与装后闸 · `engine-upgrade` skill，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-346-engine-upgrade-loop-evidence-and-certification.md](04-features/04-346-engine-upgrade-loop-evidence-and-certification.md) 同日条目）**：上一轮已有录制/回放与认证闸，真机对接时暴露四类**功能设计遗漏**：判据把运行方差当协议漂移（同版本重录 `question` 差 2/2、`cancel` 差 6/9，`basic-turn` 两遍一致）；认证与证据脱节且已认证版本不可达（只升 registry `latest`）；脱敏按内容嗅探把审批选项令牌化，回放据此把审批卡判成提问卡、`expected.json` 把伪影固化成「正确」；执行链有 `latest` TOCTOU、argv 写 `@latest`、装后只判「版本没变」、外层异常不回滚四个洞。
 > - **① 三层真值** —— 版本因果走上游自生成协议产物（新 `scripts/engine-protocol-diff.mjs`，结构差 + `structural` + `notSufficient` + `--selftest`）；运行时能力走真实适配器 replay 断言；用户可见走 `expected.json` 人审。因果层必要不充分（omp `AskUiRequest` 仍在 schema，运行期 `ask→select`）。
 > - **② 差异与证据分离** —— `engine-wire-diff` 把 `method` 并入 label、区分 `structural`/`value-only`、`classify()` + `--fail-on-verdict`；新 `scripts/engine-evidence.mjs` 用 `wire+expected+snapshot` 三件套 sha 定义证据身份，`promote()` 唯一写口（verdict/sha/probe 校验 → 归档旧 live → 写新 live → 台账），录制器写 `engineVersionSource`，认证只认 `probe`。
@@ -813,7 +812,6 @@
 > - **行为口诀**：**「显式检查才全表，自动重拉只一行；升一个引擎不动别人」**。
 >
 > 最后更新：2026-11-10（**引擎升级检查态按入口收敛作用域** —— 升一个引擎只让该行检查 · 全表检查态只留显式「检查更新」 · 其余行保留读数 · 定向 39 例全绿，待用户实测）
-
 
 > 🆕 **2026-11-10 追加（总控台打开对话侧栏定位居中与折叠组滚动隔离 —— 只滚列表自身 · 目标居中留上下文 · 等布局稳定 + 短窗校正 · 折叠容器 `overflow: clip` · 分页 +4 行上下文，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 同日条目）**：用户附两张截图反馈「从总控台点击对话，左侧列表跳转定位逻辑有问题：图一对话定位到了底部边缘，图二上面的对话都没出现在视窗里（程序非全屏）」。核对确认属**侧栏定位落点的功能设计遗漏**：原实现只规划了「让目标行可见」，用 `el.scrollIntoView({ block: 'nearest' })` 做最小滚动——目标在视口下方只把底边对齐列表底边（图一），在上方则顶边贴顶（图二上面的对话被滚出视窗）；更关键的是折叠组内层 `.group-collapse-inner` 用 `overflow: hidden`，它同时是**可编程滚动容器**，`scrollIntoView` 会去滚这个 0 高度内层（scrollTop 不可见），侧栏列表本身纹丝不动，分组展开后目标仍在视口外；「展开更多」又只放大到 `idx + 1`，目标成为切片最后一行，居中会被 `maxScroll` 夹到底部。落地：
 > - **① 只滚侧栏列表自身（`src/renderer/src/components/sidebar/revealScroll.ts` 新增）** —— 废弃 `scrollIntoView`，直接测目标行在列表内容坐标系中的位置并写 `nav.scrollTop`：目标居中、夹紧可滚动范围；连续两次采样「行内容坐标 + `scrollHeight`」都稳定才滚（折叠展开 / 分页 / 排序期间不抢跑）；滚后 900ms 校正窗口，布局漂移补滚最多 2 次；用户滚轮 / 点按 / 键盘介入立即放弃校正，绝不和用户抢滚动位置。
@@ -2243,7 +2241,6 @@
 > - **④ 验证** —— 真实 Chromium 对抗探针将预览透明层设为 `z-index: 999999`：无隔离对照组命中预览，隔离组命中贴底按钮且只触发回底；`BackToBottom.test.tsx` 与 `MdHtmlPreview.test.tsx` 2 文件 **22 例全绿**；node / web TSC / mobile / tests 四套 TypeScript 编译通过；按契约 417 **未跑全量**。完整 `npm run typecheck` 被其他并发会话的 `CodexAdapter.ts` 架构棘轮增长阻断，`scope:check` 越界项均为其他会话在途改动，本任务仅改 `ChatView.tsx` 与 `BackToBottom.test.tsx`。**待用户实测**：在原会话让 HTML 预览与贴底按钮重叠，点击 ↓ 应只回到底部，不再打开放大窗。
 >
 
-
 > 🆕 **2026-10-28 追加（Codex 0.165 配置警告收口与原生分叉 rollout 路径自愈 —— 根除 ID 索引失效导致的 Sidechat 分叉降级与误报，功能设计遗漏收口，契约 372，详见 [index.md](index.md)、[04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户报「新设备安装最新版本 Codex 后主对话有 warn，sidechat 分叉时报 error」。排查确认：① 新版 Codex 0.165 废弃了 `disable_response_storage` 配置并重命名 `sandbox` 为 `sandbox_mode`，原配置触发警告；② Codex 0.165 的 app-server 在分叉子进程首启 `thread/fork` 时，若未能通过 `threadId` 直接命中源会话（报 `no rollout found for thread id ...` 或历史行谱错误），原实现直接判定分叉失败并弹报警、降级为全新空会话（`resumeDowngraded: true`）且由主进程重播全部文本历史。判定为**功能设计遗漏收口**：Codex 协议原生支持传 `path` 物理路径分叉，此前惰性分叉（契约 372）只规划了根据 `threadId` 分叉，漏掉了当 ID 索引失效但源 rollout 文件仍存在时的官方路径恢复与重试通道。
 > - **① 配置警告指引收口（本地配置规范）** —— 明确 Codex 0.165 规范：删除 `config.toml` 中的 `disable_response_storage`（新版已彻底移除，非迁移位置），并将 `sandbox` 改为 `sandbox_mode`，根除新会话配置告警。
 > - **② 惰性分叉官方 rollout 路径自愈（`src/main/engine/codex/rpc.ts`）** —— 提取 `forkThreadWithRecovery` 与 `findForkRolloutPath`：首次仍走快速通道以 `threadId` 分叉；若返回 `no rollout found` 等源索引错误，由分支子进程自动调用 `thread/list`（游标翻页最多 4 页）查询匹配源线程的物理 rollout `path`；匹配成功后追加 `path` 参数原地重试 `thread/fork`。分叉成功则正常继续，日志打点 `lazy fork recovered via rollout path`，不产生 error 事件、不降级空会话、不弹误报警。
@@ -2765,7 +2762,6 @@
 > - **③ 防回归（`ColumnDialogWidth.test.ts`）** —— 静态扫描在册清单：共享令牌必须含 `w-[780px]` / `max-w-full`、九个内容型弹窗宽度均 ≥ 780px（令牌或字面量）、且不得回退到历史窄宽度；`GlobalSearchDialog.test.tsx` 宽度断言 768→780。
 > - **④ 验证** —— 定向 10 文件 / 118 例全绿（宽度契约 17、全局搜索 17、其余 8 文件 84）；`tsc -p tsconfig.web.json` 与 hooks / airspace / ui / check-reuse 守卫通过；按契约 417 **未跑全量**。`SubagentTranscript.layout.test.tsx` 2 例为并行会话在途的 `pl-[22px]` 旧账（改动前后同样失败），与本改动无关。**待用户实测**：打开技能提案详情、收件箱、全局搜索、长文编辑、回退确认、工作区、合流确认等弹窗，确认宽度覆盖正文列、两侧不再漏出正文文字。
 
-
 > 🆕 **2026-10-22 追加（工作区搜索替换 —— 搜索面板补齐 VS Code 风格替换行 · 全部替换 / 单文件替换 / 保留大小写 / 正则分组与转义 · 逐文件守卫写盘与失败隔离，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-07-dock-panels.md](04-features/04-07-dock-panels.md) 同日条目）**：用户反馈「文件内容搜索里没有替换功能，可以按代码做」。此前搜索面板只规划了「查」、没有「改」，属**功能设计遗漏补齐**。
 > - **① 渲染层（`src/renderer/src/components/workspace/SearchPanel.tsx`）** —— 搜索框左侧 chevron 展开替换行（展开态跨面板记忆）；AB 保留命中大小写；右侧「全部替换」对当前结果文件批量替换；文件组 hover「在此文件中全部替换」；多文件替换先走应用内确认；替换成功按同一查询自动重搜，结果/统计/无匹配空态跟手刷新；失败文件常驻清单；输入、Aa/`.*` 或范围改动后未回车重搜时替换按钮锁死并提示「查询已修改，请先回车重新搜索」。
 > - **② 主进程（`src/main/fs/replacePattern.ts` / `fsReplace.ts`）** —— 替换串编译对齐 VS Code `ReplacePattern`：仅正则模式解析 `$1` / `$&` / `$$` / `$<name>` 与 `\n` / `\t`、`\u` / `\l` / `\U` / `\L`；保留大小写（含连字符/下划线分段）；逐行应用（`^`/`$` 行级语义、CRLF 保真）；不存在的数字分组按 JS 语义回退（两位回退一位、仍不存在保留字面量）；单文件 5 万匹配上限，超限整文件跳过、绝不写半截。`fs:replace` 只接受调用方点名的结果文件，边界 + `fsGuard` + 二进制/1MB 校验，6 路并发、逐文件失败隔离。
@@ -2839,7 +2835,6 @@
 > - **⑥ 引擎兜底（OMP）** —— `omp/attachmentNotes.ts` 把非图片附件降级为 `[附件] <path>` 正文注记（与 goal 通道、codex / opencode 同格式），纯文档消息不再被「空消息」红线误杀；空正文且无附件仍拒发。
 > - **验证** —— 定向回归（排除 `.tower` 副本）**124 文件 / 783 例全绿**；OMP 附件注记 7 例 + 同套 88 例全绿；契约 203 能红自检（删注记分支 → 5 例转红；回退超时改回固定值 → 线性放大用例转红）；`typecheck:node` / `:mobile` / web tsc 通过；`lint-guard` 本模块 0 违规；按契约 417 **未跑全量**。**待用户实测**：真机六入口上传 PDF / Word / Excel、队列文档徽标与补发、回退带多份文档的草稿回填。
 > 最后更新：2026-10-22（**工作流子代理行去背景色（移动端触屏 tap 去 hover/active 粘滞高亮 · 双端同构纯净透明 · 契约 357/375）**；**手机端 Workflow 卡就地展开贴底同帧补偿（六处入口 · 按距底量回钉、收缩幂等 · 契约 467）** —— 贴底态展开说明 / 阶段 / 子代理 / 失败原因时下方 `job_output` 零位移、不再「下坠 → 回弹」；离底零写入不抢视线；`TurnParts.workflowCard` 32 例全绿、`typecheck:mobile` 通过，待真机；**工作流桌面端子代理展开过程图标同构（对齐 TaskCard 与移动端 Maximize2 展开放大双向箭头，契约 466）**；**技能提案保存状态跨导航丢失收口** —— 主进程只读状态查询 + 回执 ledger + expectedHash 并发复核 / 双端状态机（saved 禁用、drifted 两击重覆盖、conflict/unknown fail-closed）/ 主树 8 文件 103 例全绿；**手机端非图片附件上传六入口统一（功能设计遗漏补齐，契约 463/464）** —— `@shared/mobileAttachmentPolicy` 单一真源 / 主进程先校验后落盘 / 双端 `documentCount`·`documentNames` 投影与队列三字段透传 / 回退超时按文档张数放大（120s + 90s/份，上限 600s）/ OMP `[附件] path` 注记兜底；定向 124 文件 783 例 + OMP 88 例全绿，`typecheck` node/mobile/web 通过，待真机）
-
 
 > 🆕 **2026-10-22 追加（omp 批量 task 派发按成员拆卡 —— 一次派发 N 个子代理 = N 张独立子代理卡 · 父派发卡不呈现 · 逐成员任务书/模型/进度/转录/结果/停止 · rail 与正文 1:1，功能设计遗漏补齐，新增契约 463，详见 [index.md](index.md) 与 [04-features/04-218-subagent-execution-process-transcript-and-zoom.md](04-features/04-218-subagent-execution-process-transcript-and-zoom.md) 同日条目）**：用户报障「这个对话正文只显示一个 subagent，为何后台任务显示两个」，随后裁决「批量派发应显示成多个子代理卡，派发行本身没意义」。根因是 omp 实时适配器按 `parentToolCallId` 把同一次 `task` 的多个成员聚合成一张卡，而 IR（`ompCodec` 明确「IR 里没有『同一次 fanout』这个事实」）与 rail 的单位都是单个子代理 —— 卡级 `title` / `progress.line` / `content.text` / `taskPrompt` / `stats` 全为 last-writer-wins。
 > - **① 拆卡与卡号（`src/main/engine/omp/OmpAdapter.ts`）** —— `args.tasks.length > 1` 进拆卡路径，卡号取稳定槽位键 `subagent-card:<parent>:<slot>`；start 只建视图并立即发每成员 receipt 卡，父派发卡整帧抑制；ack `details.progress[]` 按 index 认领并升级，占位 id 不写 `transcriptIds`；`N === 1` 保持原路径。
@@ -4637,7 +4632,6 @@
 > - **③ 门禁（`scripts/check-reuse.mjs` 新增 R5）** —— `bottom-3` + `left-1/2` + `-translate-x-1/2` 三元组在唯一实现之外出现即报红阻断（**用类名串而非组件名** —— 站点重抄时不会叫 BackToBottom，组件名判据对此完全失明）；配 `--selftest` 反例自检与主 OK 行覆盖面自陈。遮罩侧配 `test/fadeMasks.parity.test.ts` 全树扫描（1268 个非测试源文件）断言字面量仅存于真源 —— 将来新增第 7 个消费点被同一条判据自动管住。
 > - **④ 刻意保留（有证据的不收）** —— `hasScrolledTop` hook 逻辑仍有 4 份但只有 2 种变体（一份受 `open` 门控），且 `src/shared/**` 禁依赖 React（R2）→ 共享 hook 只能每端一份，收益 4→2 却新增 2 处无人看守副本，判负收益不动。
 > - **⑤ 验证** —— 可失败性自检五组全部实测报红后还原复绿（门禁写反 / 类名漂移 / 消费点抄回内联 / 新建第 7 个内联点 / R5 站点手写）；新增与受影响套件 **7 文件 17 例全绿**；`npm run typecheck` 三配置与 hooks-guard / check-reuse / ui-guard 全绿。**待用户实测**：三处回底钮显隐与思考/活动窗顶部渐隐（类名逐字节一致可保零漂移，不能替代真机目视）。
-
 
 > 🆕 **2026-09-30 追加（赛马结果卡「人工放行后仍显示未交付」根治 —— 交付态翻案从渲染层视图迁到主进程权威库 · 加载期收敛修历史陈旧卡与重复卡 · 汇报文本下沉共享真源，功能设计遗漏收口，详见 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 与 [index.md](index.md) 同日条目）**：用户报「人工放行后顶部赛马卡还显示『未交付』呢」（附截图：宿主对话里卡片标题行仍为「审计未通过 · 未交付 · 修复 3 轮」，紧跟着一条「赛马成果已人工放行交付」公告 —— 同屏自相矛盾）。
 > - **① 根因（功能设计遗漏 —— 上一条 ④ 的「结果卡合并」只按「视图内去重」规划，漏掉「落库权威态必须同步改写」）** —— `chatStore.sendRaceResult` 的合并分支只 `mutateUi`（改**渲染层视图**）后 early return，**从不改主进程消息库**：视图当场是对的、落库那张卡仍是 `delivered:false`，渲染层一重启就从磁盘水合回旧态。本机磁盘实证：赛马 `83151d31-…` 已 `outcome:"overridden"`，其宿主会话的卡仍 `delivered:false`，旁边躺着那条放行公告。**同缺陷第二形态**：视图冷（未水合/刚重启）时找不到同 `raceId` 的卡 ⇒ 走 append ⇒ **同 raceId 并列两张卡**，且会把整份方案重新注入宿主引擎（本机实证：宿主 `1dc760a8-…` 同一 raceId 两张卡，第二张 `turnId=5`）。判据放错层的标志 = **同一用户动作，落库结果取决于渲染层是否水合**。
