@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -721,6 +721,180 @@ describe('AntigravityWarmupService', () => {
     await svcRestarted.tickAuto(true);
     expect(execSlots).toEqual([10, 5]);
     expect(fakeAccount(5, root).env?.HOME).toBe(join(root, 'slot-5', 'home'));
+  });
+
+  it('槽位被移除/退出登录后清空该槽预热台账与历史，且后续 runNow 不会把残迹写回', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    for (const slot of [2, 3] as const) {
+      const credDir = join(root, 'accounts', `slot-${slot}`, 'home', '.gemini', 'antigravity-cli');
+      mkdirSync(credDir, { recursive: true });
+      writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: `slot-${slot}@example.com` }));
+    }
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => ({
+        queriedAt: now,
+        windows: [
+          { channel: 'gemini', window: '5h', remainingFraction: 1 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+        ],
+      }),
+    });
+    pools.push(pool);
+
+    const execSlots: AntigravityAccountSlotId[] = [];
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      // 自动预热保持关闭：本用例只走手动 runNow，避免 quota 回调另起一条自动预热链
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: false,
+          slots: [2, 3],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true, modelId: 'gemini-3-flash' }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async (opts) => {
+        execSlots.push(opts.account.slot);
+        return { outcome: 'ok', modelId: opts.requestedModelId ?? 'gemini-3-flash' };
+      },
+    });
+    services.push(svc);
+    svc.start();
+
+    const ledgerFile = join(root, 'warmup-state.json');
+    const ledgerAccounts = (): Record<string, unknown> =>
+      (JSON.parse(readFileSync(ledgerFile, 'utf8')) as { accounts: Record<string, unknown> }).accounts;
+
+    await svc.runNow([2, 3]);
+    expect(execSlots).toEqual([2, 3]);
+    expect(svc.status().accounts.map((a) => a.slot)).toEqual([2, 3]);
+    expect(Object.keys(ledgerAccounts())).toEqual(['2', '3']);
+
+    // 移除槽位（删除账号）与退出登录都必须清掉台账：预热历史只能对应账号池里真实存在的账号
+    await pool.removeSlot(2);
+    await pool.logout(3);
+    expect(svc.status().accounts).toEqual([]);
+    expect(ledgerAccounts()).toEqual({});
+
+    // 手动再触发也不得复活：已失效槽位在中途返回的旧额度视图不得重新 ensureAccountLedger
+    await svc.runNow([2, 3]);
+    expect(execSlots).toEqual([2, 3]);
+    expect(svc.status().accounts).toEqual([]);
+    expect(ledgerAccounts()).toEqual({});
+  });
+
+  it('启动自愈：status 不报告已删除账号，并把旧版本留下的孤儿台账从磁盘清掉', () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const warmEntry = {
+      lastAttemptAt: now,
+      lastSuccessAt: now,
+      channels: {
+        gemini: {
+          lastWarmedAt: now,
+          lastResult: { channel: 'gemini', outcome: 'ok', at: now },
+        },
+      },
+    };
+    writeFileSync(
+      join(root, 'warmup-state.json'),
+      JSON.stringify({ version: 1, lastRunAt: now, accounts: { 1: warmEntry, 7: warmEntry } }),
+    );
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => ({ queriedAt: now, windows: [] }),
+    });
+    pools.push(pool);
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () => defaultAntigravityWarmupSettings(),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async () => ({ outcome: 'ok', modelId: 'gemini-3-flash' }),
+    });
+    services.push(svc);
+
+    // 账号池只管理 1..4（槽 7 的账号早已被删除）：状态投影不得把孤儿槽位画成「账号 7」
+    expect(svc.status().accounts.map((a) => a.slot)).toEqual([1]);
+
+    svc.start();
+    const persisted = JSON.parse(readFileSync(join(root, 'warmup-state.json'), 'utf8')) as {
+      accounts: Record<string, unknown>;
+    };
+    expect(Object.keys(persisted.accounts)).toEqual(['1']);
+    expect(svc.status().accounts.map((a) => a.slot)).toEqual([1]);
+  });
+
+  it('预热执行期间槽位被移除：立即中止在途会话，且不把台账写回', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'slot-2@example.com' }));
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => ({
+        queriedAt: now,
+        windows: [
+          { channel: 'gemini', window: '5h', remainingFraction: 1 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+        ],
+      }),
+    });
+    pools.push(pool);
+
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let seenSignal: AbortSignal | undefined;
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: false,
+          slots: [2],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async (opts) => {
+        seenSignal = opts.signal;
+        markStarted();
+        await new Promise<void>((resolve) => {
+          opts.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { outcome: 'error', error: 'aborted' };
+      },
+    });
+    services.push(svc);
+    svc.start();
+
+    const run = svc.runNow([2]);
+    await started;
+    await pool.removeSlot(2);
+    expect(seenSignal?.aborted).toBe(true);
+    await run;
+
+    expect(svc.status().accounts).toEqual([]);
+    const persisted = JSON.parse(readFileSync(join(root, 'warmup-state.json'), 'utf8')) as {
+      accounts: Record<string, unknown>;
+    };
+    expect(persisted.accounts).toEqual({});
   });
 
 });

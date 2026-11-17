@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（agy 周限额预热台账生命周期收口 —— 账号槽被移除 / 退出登录即清该槽台账 · 状态投影只报池内槽位 · 启动自愈旧孤残迹 · 在途预热按槽中止，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-351-antigravity-weekly-quota-warmup.md](04-features/04-351-antigravity-weekly-quota-warmup.md) §2.5）**：
+> - **① 用户诉求**：「agy 引擎设置，账号都删除了，在预热历史里还显示『账号 7』」。
+> - **② 判据**：预热台账按**槽位号**记账，04-351 的设计只规划了同周期去重 + 原子落盘，**漏了账号槽被移除 / 退出登录时台账的生命周期收口** —— `AntigravityAccountPool.removeSlot()` / `logout()` 已发出 `onSlotInvalidated`，预热服务从未订阅；`status()` 把台账槽位原样投影，双端弹窗查不到账号时回落成「账号 N」；槽号可被回收复用，残留的 `lastWarmedResetsAt` 会被后来入住的账号继承（假历史 + 误判「本周期已预热」而跳过）⇒ **功能设计遗漏**（非纯代码 bug）。
+> - **③ 落地（`src/main/engine/antigravity/antigravityWarmup.ts`）**：① `status()` 先与 `pool.getSlots()` 求交，只投影池内槽位；② `start()` 订阅 `pool.onSlotInvalidated`，`removed` / `logged-out` 时删除该槽台账并落盘、清 `pendingAutoSlots`，`activeAborts` 改 `AbortController → slot` 映射并**按槽中止在途 ACP 会话**；③ 新增 `pruneOrphanAccounts()`，启动时剪掉池外槽位的旧台账残迹；④ `evaluateAndRunSlot()` / `processSlot()` / 执行循环三处按池内槽位早退，杜绝异步回程重新 `ensureAccountLedger` 把已清台账写回。
+> - **④ 回归锚点**：`src/main/engine/antigravity/antigravityWarmup.test.ts` 新增 3 例（移除 / 退出登录清台账且 `runNow` 不复活；`status` 不报孤儿槽 + `start()` 剪旧台账；执行中被移除即 `abort` 且不写回）。
+> - **⑤ 验证**：定向 4 文件 / **91 例全绿**（预热服务 12 例，新例已用旧实现反向验证为红）；真实数据**副本**回归：台账 `1..7` + 管理槽 `1,3,4,6` → 修复后状态与台账均收敛为 `1,3,4,6`（副本操作，用户真实文件未动）；`npm run typecheck` 四段 + 全链门禁 EXIT=0；`scope:check` 本会话 5 个改动文件均在允许面内（越界清单属并行会话在途文件，未回退、未改写）。按契约 417 **未跑全量**；本机运行旧打包产物，**待用户重建 / 重启实测**。
+> - **行为口诀**：**「台账只认池内的槽：槽没了台账就没，池外的槽一个都不报」**。
+>
+> 最后更新：2026-11-17（**agy 预热台账生命周期收口** —— 槽位失效即清台账 · 状态只报池内槽 · 启动自愈旧残迹 · 在途按槽中止 · 定向 91 例全绿，待用户实测）
+
 > 🆕 **2026-11-17 追加（赛马泳道观感重构 + 放大弹层冲线态同源 —— 画布加宽 · 去分道竖线 · 泳道头双行 · 长指令默认折叠 · 窄栏子代理卡自适应 · `LaneZoom` 透传 `finished`，呈现层设计收敛 + 功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：
 > - **① 用户诉求**：三选手赛马截图反馈「每个泳道离得太近、有些拥挤，而且泳道太窄」，并追问「三选手和两选手的界面该怎么设计」；随后又报「已冲线的选手展开看怎么状态是『已停止』」。
 > - **② 判据**：布局拥挤属**呈现层设计收敛**（画布上限 / 栏距 / 分道线 / 头部排版 / 首屏长指令占位五处一起收敛）；展开弹层冲线态属**功能设计遗漏收口** —— `RaceLane` 的冲线判据是 `finished ?? !running`，原设计只让原位泳道带 `finished`，漏了 `LaneZoom` 这条同状态入口。

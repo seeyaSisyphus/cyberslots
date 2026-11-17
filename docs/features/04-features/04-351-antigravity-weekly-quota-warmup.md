@@ -41,6 +41,13 @@
 - IPC：`antigravity:warmup-status` / `antigravity:warmup-run` / `antigravity:warmup-updated`；远程 RPC：`antigravity.warmupStatus` / `antigravity.warmupRun`；实时推送事件 `antigravity.warmup`（手机端 store 订阅，桌面端经 IPC 推送）。
 - 状态投影：`toPublicSettings` 下发 `antigravityWarmup`（经 `sanitizeAntigravityWarmup` 消毒），手机端 `PublicSettingsPatch` 走字段级合并。
 
+### 2.5 台账生命周期收口：槽位失效即清理（2026-11-17）
+
+- **用户报障与判据**：「agy 引擎设置，账号都删除了，在预热历史里还显示『账号 7』」。台账按**槽位号**记账，原设计只规划了「同周期去重 + 原子落盘」，**漏了「账号槽被移除 / 退出登录时台账的生命周期收口」**：`AntigravityAccountPool.removeSlot()` / `logout()` 早已发出 `onSlotInvalidated`，预热服务从未订阅；`status()` 把台账槽位原样投影，双端结果弹窗查不到账号时回落成「账号 N」。槽号还可被回收复用（`addSlot` 取编号空间隙），残留的 `lastWarmedResetsAt` 会被后来入住的账号继承（假历史 + 误判「本周期已预热」而跳过）⇒ **功能设计遗漏**（非纯代码 bug）。
+- **改法（`src/main/engine/antigravity/antigravityWarmup.ts`）**：① `status()` 只投影 `pool.getSlots()` 内的槽位；② `start()` 订阅 `pool.onSlotInvalidated`，`removed` / `logged-out` 时删除该槽台账并原子落盘、清 `pendingAutoSlots`，`activeAborts` 由 `Set<AbortController>` 改为 `AbortController → slot` 映射并**按槽中止在途 ACP 会话**；③ 新增 `pruneOrphanAccounts()` 在启动时剪掉池外槽位的旧残迹（旧版本升级后首个启动即自愈）；④ `evaluateAndRunSlot()` / `processSlot()` / 执行循环三处按池内槽位早退，**绝不 `ensureAccountLedger`** 把已清台账写回。
+- **测试**：`src/main/engine/antigravity/antigravityWarmup.test.ts` 新增 3 例（移除 / 退出登录清台账且 `runNow` 不复活；`status` 不报孤儿槽位 + `start()` 剪旧台账；执行中被移除即 `abort` 且台账不写回）。定向 4 文件 / 91 例全绿；真实数据**副本**回归（台账 `1..7` + 管理槽 `1,3,4,6` → 状态与台账均收敛为 `1,3,4,6`）。
+- **行为口诀**：**「台账只认池内的槽：槽没了台账就没，池外的槽一个都不报」**。
+
 ## 3. 涉及文件
 
 - **共享层**：`src/shared/antigravityWarmup.ts`（新建）、`src/shared/antigravityWarmup.test.ts`（新建）、`src/shared/antigravity.ts`（跨桶真源上提 + 账号实有桶判定 + 目录合并）、`src/shared/types.ts`（`AppSettings.antigravityWarmup`）、`src/shared/remote.ts`（公开投影类型）、`src/shared/ipc.ts`（IPC 通道与 API 面）。

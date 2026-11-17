@@ -1,5 +1,16 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-17 追加（agy 周限额预热台账生命周期收口 —— 账号槽被移除 / 退出登录即清该槽台账 · 状态投影只报池内槽位 · 启动自愈旧孤残迹 · 在途预热按槽中止，功能设计遗漏收口，详见 [04-features/04-351-antigravity-weekly-quota-warmup.md](04-features/04-351-antigravity-weekly-quota-warmup.md) §2.5 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报「agy 引擎设置里账号都删除了，预热历史里还显示『账号 7』」。判据：预热台账按**槽位号**记账，而 04-351 当时只规划了「同周期去重 + 原子落盘」，**漏了「账号槽被移除 / 退出登录时台账的生命周期收口」** —— `AntigravityAccountPool.removeSlot()` / `logout()` 早已发出 `onSlotInvalidated` 但预热服务从未订阅，`status()` 又把台账槽位原样投影，双端结果弹窗查不到账号时回落成「账号 N」；且槽号可被回收复用，残留的 `lastWarmedResetsAt` 会被后来入住的账号继承 ⇒ **功能设计遗漏**（非纯代码 bug）。落地：
+> - **① 状态投影只报池内槽位（`src/main/engine/antigravity/antigravityWarmup.ts` 的 `status()`）** —— 台账槽位先与 `pool.getSlots()` 求交，已删除账号即便台账还有残迹也不会出现在双端「查看预热结果」里。
+> - **② 槽位失效即清台账 + 中止在途预热（同文件 `handleSlotInvalidated()`）** —— `start()` 订阅 `pool.onSlotInvalidated`：`removed` / `logged-out` 时删除该槽台账并原子落盘、清 `pendingAutoSlots`；`activeAborts` 由 `Set<AbortController>` 改为 `AbortController → slot` 映射，按槽中止在跑的一次性 ACP 会话（凭据已删 / 已退出，继续跑只会换来鉴权错误）。
+> - **③ 启动自愈旧残迹（`pruneOrphanAccounts()`）** —— 启动时把不在账号池管理集内的槽位台账直接剪掉并落盘，旧版本升级后的首个启动即自愈。
+> - **④ 异步回程与执行循环双保险（`evaluateAndRunSlot()` / `processSlot()`）** —— 额度查询是异步的，回来时若槽位已失效一律早退，**绝不 `ensureAccountLedger`** 把刚清掉的台账写回；执行循环每桶也按池内槽位校验。
+> - **⑤ 回归锚点** —— `src/main/engine/antigravity/antigravityWarmup.test.ts` 新增 3 例：移除 / 退出登录后 `status` 与台账均清空且 `runNow` 不复活；`status` 不报孤儿槽位 + `start()` 把 `warmup-state.json` 剪成池内槽位；执行中被移除立即 `abort` 且台账不写回。
+> - **验证** —— 定向 `npx vitest run src/main/engine/antigravity/antigravityWarmup.test.ts src/main/providers/antigravity/accountPool.test.ts src/main/remote/rpcHandler.antigravitySwitch.test.ts mobile/src/components/settings/AntigravityWarmup.test.tsx` **4 文件 / 91 例全绿**（预热服务自身 12 例；3 个新例已用旧实现反向验证为红）；本机真实数据**副本**回归：台账 `1..7` + 管理槽 `1,3,4,6` → 修复后状态投影与台账均收敛为 `1,3,4,6`（副本操作，用户真实文件未动）；`npm run typecheck`（node / web / mobile / tests 四段 + 全链门禁）EXIT=0；`scope:check` 本会话 5 个改动文件全部在允许面内（越界清单属并行会话在途文件，未回退、未改写）。按契约 417 **未跑全量**；本机运行的是旧打包产物，**待用户重建 / 重启实测**。
+> - **行为口诀**：**「台账只认池内的槽：槽没了台账就没，池外的槽一个都不报」**。
+>
+> 最后更新：2026-11-17（**agy 预热台账生命周期收口** —— 槽位失效即清台账 · 状态只报池内槽 · 启动自愈旧残迹 · 在途预热按槽中止 · 定向 91 例全绿，待用户实测）
+
 > 🆕 **2026-11-17 追加（赛马泳道观感重构 + 放大弹层冲线态同源 —— 三/两选手画布加宽 · 去掉分道竖线 · 泳道头双行让位 · 长赛道指令默认折叠 · 窄栏子代理卡容器查询 · `LaneZoom` 透传 `finished`，呈现层设计收敛 + 功能设计遗漏收口，详见 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户先后报两件事 —— 附三选手赛马截图「**每个泳道是不是离得太近了，有些拥挤。而且每个泳道太窄了。三选手和两选手的界面该怎么设计**」，以及「**已冲线的选手展开看怎么状态是「已停止」**」。同批收口：
 > - **① 画布与间距放宽（`src/renderer/src/components/race/RaceView.tsx` 的 `DualLanes` / `ArtifactsPreview.tsx`）** —— 三选手上限 `max-w-7xl`（1280px）→ `max-w-[1720px]`、栏距 `gap-4` → `gap-5`；两选手上限 `max-w-5xl`（1024px）→ `max-w-[1320px]`、栏距 → `gap-6`；两处一并删除栏间 `w-px bg-line` 竖线（圆角卡片自身边框 + 留白已足够界定边界）。宽屏下原本被 `1280px` 锁死而白空的两侧宽度被吃回泳道。
 > - **② 泳道头双行让位（`src/renderer/src/components/race/RaceLane.tsx` / `ArtifactsPreview.tsx`）** —— 首行只放徽标 + 角色名与右侧状态/控制簇，引擎·模型·思考档副标题**独占第二行**（`w-fit max-w-full truncate pl-8`）并挂 `<Tip … onlyOverflow>` 兜底全文；窄道下型号名不再被 `shrink-0` 的状态簇挤成 `kimi/k3.1...` / `provider-b/c...`。
