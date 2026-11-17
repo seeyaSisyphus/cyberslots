@@ -75,7 +75,7 @@ describe('resolveAntigravity · 未安装（Windows spawn EINVAL 事故面）', 
   const envKeys = ['PATH', 'HOME', 'USERPROFILE', 'APPDATA'] as const;
   const savedEnv = new Map<string, string | undefined>();
 
-  /** 把定位面收敏到一个空目录：PATH/HOME/APPDATA 全指过去，确保本机真装的 agy 不干扰。 */
+  /** 把定位面收敛到一个空目录：PATH/HOME/APPDATA 全指过去，确保本机真装的 agy 不干扰。 */
   function isolateLocations(): void {
     const empty = mkdtempSync(join(tmpdir(), 'agy-resolve-empty-'));
     dirs.push(empty);
@@ -111,7 +111,7 @@ describe('resolveAntigravity · 未安装（Windows spawn EINVAL 事故面）', 
     }
   });
 
-  it('未安装文案可读，显式路径无效时指向设置项', () => {
+  it('「未找到」文案可读，显式路径无效时指向设置项', () => {
     isolateLocations();
     expect(antigravityCliMissingMessage()).toMatch(/未找到 agy/);
     expect(antigravityCliMissingMessage('D:\\tools\\agy.exe')).toMatch(/D:\\tools\\agy\.exe/);

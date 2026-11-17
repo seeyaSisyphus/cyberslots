@@ -310,13 +310,17 @@ export class AntigravityAccountPool {
       ...this.quotaCache.keys(),
       ...this.views.keys(),
     ]);
+    let pruned = false;
     for (const slot of candidates) {
       if (this.hasStoredCredentials(slot)) continue;
-      this.quotaCache.delete(slot);
-      this.clearSlotCooldownPins(slot);
+      const hadQuota = this.quotaCache.delete(slot);
+      const hadPins = this.clearSlotCooldownPins(slot);
       this.views.delete(slot);
       this.emailLogCache.delete(slot);
+      if (hadQuota || hadPins) pruned = true;
     }
+    // 磁盘也要对齐：否则每次启动都把无凭据槽的旧额度重新读进来、再当场丢掉（残留永远清不掉）。
+    if (pruned) this.flushQuotaCache();
     this.queriedAt = Math.max(0, ...[...this.quotaCache.values()].map((quota) => quota.queriedAt));
   }
 

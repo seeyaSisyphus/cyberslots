@@ -276,7 +276,7 @@ describe('warmAntigravityCatalog · 并发探测按 catalogKey 隔离', () => {
 });
 
 describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
-  it('未安装（spec.missing）不 spawn、不登记目录，返回可读的「未安装」错误', async () => {
+  it('未安装（spec.missing）不 spawn、不登记目录，返回可读的「未找到 agy」错误', async () => {
     const key = uniqueKey('missing');
     const createProcess = vi.fn();
     const result = await warmAntigravityCatalog({

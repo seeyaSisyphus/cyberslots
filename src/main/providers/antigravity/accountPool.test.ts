@@ -4,12 +4,13 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type {
-  AntigravityAccountQuotaView,
-  AntigravityQuotaChannel,
-  AntigravityQuotaWindowId,
+import {
+  antigravityAccountPoolToOmpQuota,
+  antigravityUsageAccountErrors,
+  type AntigravityAccountQuotaView,
+  type AntigravityQuotaChannel,
+  type AntigravityQuotaWindowId,
 } from '@shared/antigravity';
-import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors } from '@shared/antigravity';
 
 import {
   ANTIGRAVITY_QUOTA_CACHE_TTL_MS,
@@ -1889,6 +1890,18 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
     expect(expired.error).toContain('temporary upstream timeout');
     expect(expired.quota).toBeUndefined();
     expect(pool.snapshot().accounts[0]?.quota).toBeUndefined();
+  });
+
+  it('冷启动清理无凭据槽的残留额度时同时对齐磁盘（不再每次启动重复读入）', () => {
+    const root = makeRoot();
+    writeFileSync(
+      join(root, 'quota-cache.json'),
+      JSON.stringify({ version: 1, accounts: { 3: quota(GEMINI_READY, 1000) } }),
+    );
+    const pool = makePool(root, async () => quota(GEMINI_READY, 1000), () => 1000);
+    expect(pool.snapshot().accounts.find((account) => account.slot === 3)?.quota).toBeUndefined();
+    const raw = JSON.parse(readFileSync(join(root, 'quota-cache.json'), 'utf8')) as { accounts?: Record<string, unknown> };
+    expect(raw.accounts?.['3']).toBeUndefined();
   });
 
   it('未安装 agy：陈旧额度不投影、不 spawn /usage，用量页落可读的「未找到 agy」而不是旧额度/永久查询中', async () => {

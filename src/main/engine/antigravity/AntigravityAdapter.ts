@@ -1719,6 +1719,9 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       this.activeAcpArgs = args;
       this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
       const spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
+      // 运行中卸载/挪走 CLI：权限重签不得 spawn 占位命令，给可读文案
+      //（调用方 prepareSessionBeforePrompt / setMode 的 try 会把它落成回合错误）。
+      if (spec.missing) throw new Error(antigravityCliMissingMessage(this.opts.cliPath));
       this.process = (this.opts.createProcess ?? createAntigravityAcpProcess)({
         command: spec.command,
         args: spec.args,
