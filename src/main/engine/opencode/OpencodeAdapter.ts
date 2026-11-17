@@ -272,17 +272,7 @@ export class OpencodeAdapter
    * 多问表单（`form.id` → flow）逐问出卡，每个子问题卡按 `${formId}#${idx}`
    * 落账，整单 `Form.Answer` 从账推导（`buildFormAnswer`）。
    */
-  private readonly questions = new QuestionFlowController<PendingFormFlow>({
-    emit: (event) => {
-      if (event.type !== 'permission.resolved') return;
-      this.kernel.ingest({
-        kind: 'permission.resolved',
-        requestId: event.requestId,
-        ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
-        ...(event.note !== undefined ? { note: event.note } : {}),
-      });
-    },
-  });
+  private readonly questions: QuestionFlowController<PendingFormFlow>;
   /** 服务端命令名拦截表（小写 → 清单原始名）。 */
   private serverCommands = new Map<string, string>();
   /** 后台子代理挂起账本（共享件）。 */
@@ -371,6 +361,18 @@ export class OpencodeAdapter
       },
       this.kernel,
     );
+    this.questions = new QuestionFlowController<PendingFormFlow>({
+      profile: opts.protocolProfile?.question,
+      emit: (event) => {
+        if (event.type !== 'permission.resolved') return;
+        this.kernel.ingest({
+          kind: 'permission.resolved',
+          requestId: event.requestId,
+          ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
+          ...(event.note !== undefined ? { note: event.note } : {}),
+        });
+      },
+    });
     this.engineRetry = new EngineRetryTracker({
       turnId: () => this.turnId,
       ingest: (frame) => this.kernel.ingest(frame),

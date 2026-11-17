@@ -283,6 +283,7 @@ export class CodexAdapter
       subagentTagForThread: (threadId) => this.subagents.subagentTagForThread(threadId),
       busyAdd: (key) => this.turnStream.busyAdd(key),
       busyRemove: (key) => this.turnStream.busyRemove(key),
+      questionProfile: opts.protocolProfile?.question,
     });
     this.turnStream = new CodexTurnStream(
       {

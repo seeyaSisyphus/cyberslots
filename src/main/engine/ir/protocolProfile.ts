@@ -126,6 +126,14 @@ export interface RetryKernelProfile {
 export interface QuestionKernelProfile {
   readonly flow: 'multi-step-form' | 'single-request' | 'unsupported';
   readonly settleOpenOnTurnEnd: boolean;
+  /** 是否支持多步提问中的「返回上一题」（`__back__`；缺省 true）。 */
+  readonly supportsBackNavigation?: boolean;
+  /** 显式跳过选项 id（缺省 `'skip'`；`null` 表示不做空答案回填跳过）。 */
+  readonly defaultSkipOptionId?: string | null;
+  /** `turn-end` 自动结清开放提问时是否同时下发 `permission.resolved`（缺省 false）。 */
+  readonly emitResolvedOnSettleOpen?: boolean;
+  /** `settleOpen` 未显式指定时是否默认清理空提问流（缺省 true）。 */
+  readonly clearFlowsOnSettleOpen?: boolean;
 }
 
 export interface SubagentCardKernelProfile {

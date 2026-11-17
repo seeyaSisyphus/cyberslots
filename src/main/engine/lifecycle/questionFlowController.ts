@@ -8,6 +8,11 @@
 
 import { ASK_BACK_OPTION_ID, type EngineEvent } from '@shared/types';
 import {
+  DEFAULT_QUESTION_KERNEL_PROFILE,
+  QuestionKernelController,
+  type QuestionKernelProfile,
+} from '../ir';
+import {
   QuestionRegistry,
   type QuestionAnswerInput,
   type QuestionOpenInput,
@@ -55,6 +60,8 @@ export interface NormalizedQuestionInput {
 export interface QuestionFlowControllerOptions {
   emit?: (event: EngineEvent) => void;
   registry?: QuestionRegistry;
+  profile?: QuestionKernelProfile;
+  clock?: { now: () => number };
 }
 
 export interface HandleBackOptions {
@@ -185,12 +192,18 @@ export function questionAnswerInputFrom(
 
 export class QuestionFlowController<TFlow = unknown> {
   private readonly registry: QuestionRegistry;
+  readonly questionKernel: QuestionKernelController;
   private readonly flows = new Map<string, TFlow>();
   private readonly steps = new Map<string, QuestionFlowStep<TFlow>>();
   private readonly emitFn?: (event: EngineEvent) => void;
 
   constructor(options?: QuestionFlowControllerOptions) {
     this.registry = options?.registry ?? new QuestionRegistry();
+    this.questionKernel = new QuestionKernelController(
+      options?.profile ?? DEFAULT_QUESTION_KERNEL_PROFILE,
+      undefined,
+      { clock: options?.clock },
+    );
     this.emitFn = options?.emit;
   }
 
@@ -223,6 +236,7 @@ export class QuestionFlowController<TFlow = unknown> {
       throw new Error('QuestionFlowController.beginFlow: empty flowId');
     }
     this.flows.set(flowId, flow);
+    this.questionKernel.submit({ kind: 'question.control', op: 'begin-flow', flowId });
   }
 
   hasFlow(flowId: string): boolean {
@@ -234,6 +248,7 @@ export class QuestionFlowController<TFlow = unknown> {
   }
 
   deleteFlow(flowId: string): boolean {
+    this.questionKernel.submit({ kind: 'question.control', op: 'delete-flow', flowId });
     return this.flows.delete(flowId);
   }
 
@@ -250,7 +265,18 @@ export class QuestionFlowController<TFlow = unknown> {
   }
 
   openQuestion(requestId: string, input: QuestionOpenInput): QuestionState {
-    return this.registry.open(requestId, input);
+    const state = this.registry.open(requestId, input);
+    this.questionKernel.submit({
+      kind: 'question.signal',
+      phase: 'requested',
+      requestId,
+      ...(input.flowId === undefined ? {} : { flowId: input.flowId }),
+      ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
+      ...(input.header === undefined ? {} : { header: input.header }),
+      multi: input.multi === true,
+      options: input.options,
+    });
+    return state;
   }
 
   openStep(
@@ -298,6 +324,17 @@ export class QuestionFlowController<TFlow = unknown> {
 
     const state = this.registry.open(requestId, { ...openInput, flowId });
     this.steps.set(requestId, { flowId, flow, idx: stepIdx });
+    this.questionKernel.submit({
+      kind: 'question.signal',
+      phase: 'requested',
+      requestId,
+      flowId,
+      stepIdx,
+      ...(openInput.turnId === undefined ? {} : { turnId: openInput.turnId }),
+      ...(openInput.header === undefined ? {} : { header: openInput.header }),
+      multi: openInput.multi === true,
+      options: openInput.options,
+    });
     return state;
   }
 
@@ -312,6 +349,7 @@ export class QuestionFlowController<TFlow = unknown> {
   }
 
   dropStep(requestId: string): boolean {
+    this.questionKernel.submit({ kind: 'question.control', op: 'drop-step', requestId });
     return this.steps.delete(requestId);
   }
 
@@ -326,6 +364,7 @@ export class QuestionFlowController<TFlow = unknown> {
   }
 
   clearFlowSteps(flowId: string): number {
+    this.questionKernel.submit({ kind: 'question.control', op: 'clear-flow-steps', flowId });
     let removed = 0;
     for (const [requestId, step] of this.steps) {
       if (step.flowId === flowId) {
@@ -360,6 +399,12 @@ export class QuestionFlowController<TFlow = unknown> {
 
     this.clearFlowSteps(flowId);
     this.flows.delete(flowId);
+    this.questionKernel.submit({
+      kind: 'question.control',
+      op: 'finish-flow',
+      flowId,
+      ...(opts?.settleOutcome !== undefined ? { settleOutcome: opts.settleOutcome } : {}),
+    });
     return settledList;
   }
 
@@ -376,6 +421,7 @@ export class QuestionFlowController<TFlow = unknown> {
 
     const settled = this.registry.settle(requestId, 'cancelled');
     this.steps.delete(requestId);
+    this.questionKernel.submit({ kind: 'question.signal', phase: 'step-back', requestId, emitResolved: false });
     if (settled === undefined) return undefined;
 
     if (typeof opts?.emitResolved === 'function') {
@@ -393,7 +439,18 @@ export class QuestionFlowController<TFlow = unknown> {
   }
 
   answerPending(requestId: string, input: QuestionAnswerInput): boolean {
-    return this.registry.answer(requestId, input);
+    const hit = this.registry.answer(requestId, input);
+    if (hit) {
+      this.questionKernel.submit({
+        kind: 'question.signal',
+        phase: 'answered',
+        requestId,
+        selected: input.selected,
+        ...(input.custom === undefined ? {} : { custom: input.custom }),
+        recordOnly: true,
+      });
+    }
+    return hit;
   }
 
   settle(
@@ -406,6 +463,13 @@ export class QuestionFlowController<TFlow = unknown> {
     if (opts?.dropStep !== false) {
       this.steps.delete(requestId);
     }
+    this.questionKernel.submit({
+      kind: 'question.signal',
+      phase: outcome,
+      requestId,
+      dropStep: opts?.dropStep,
+      ...(opts?.skipOptionId !== undefined ? { skipOptionId: opts.skipOptionId } : {}),
+    });
     if (settled !== undefined && wasPending && opts?.emitResolved === true && this.emitFn !== undefined) {
       const skipOptionId = opts.skipOptionId !== undefined ? opts.skipOptionId : 'skip';
       const echo = questionEchoFromState(settled, skipOptionId);
@@ -422,6 +486,14 @@ export class QuestionFlowController<TFlow = unknown> {
   ): RecordAnswerResult {
     const recorded = this.registry.answer(requestId, input);
     this.steps.delete(requestId);
+    this.questionKernel.submit({
+      kind: 'question.signal',
+      phase: outcome,
+      requestId,
+      selected: input.selected,
+      ...(input.custom === undefined ? {} : { custom: input.custom }),
+      skipOptionId,
+    });
     if (!recorded) return {};
     const settled = this.registry.settle(requestId, outcome);
     if (settled === undefined) return {};
@@ -488,12 +560,20 @@ export class QuestionFlowController<TFlow = unknown> {
       }
     }
 
-    const skipOptionId = opts?.skipOptionId !== undefined ? opts.skipOptionId : 'skip';
+    const defaultSkip =
+      this.questionKernel.currentProfile.defaultSkipOptionId === undefined
+        ? 'skip'
+        : this.questionKernel.currentProfile.defaultSkipOptionId;
+    const skipOptionId = opts?.skipOptionId !== undefined ? opts.skipOptionId : defaultSkip;
+    const shouldEmit =
+      opts?.emitResolved !== undefined
+        ? opts.emitResolved
+        : this.questionKernel.currentProfile.emitResolvedOnSettleOpen === true;
     for (const state of settledList) {
       const echo = questionEchoFromState(state, skipOptionId);
-      if (typeof opts?.emitResolved === 'function') {
-        opts.emitResolved(state, echo);
-      } else if (opts?.emitResolved === true && this.emitFn !== undefined) {
+      if (typeof shouldEmit === 'function') {
+        shouldEmit(state, echo);
+      } else if (shouldEmit === true && this.emitFn !== undefined) {
         this.emitFn({
           type: 'permission.resolved',
           requestId: state.requestId,
@@ -502,7 +582,27 @@ export class QuestionFlowController<TFlow = unknown> {
       }
     }
 
-    if (opts?.clearFlows !== false) {
+    const clearFlows =
+      opts?.clearFlows !== undefined
+        ? opts.clearFlows
+        : this.questionKernel.currentProfile.clearFlowsOnSettleOpen !== false;
+    if (opts?.filter === undefined) {
+      this.questionKernel.submit({
+        kind: 'question.control',
+        op: 'turn-ended',
+        reason,
+        forceSettle: true,
+        clearFlows,
+        ...(opts?.skipOptionId !== undefined ? { skipOptionId: opts.skipOptionId } : {}),
+      });
+    } else {
+      const phase = reason === 'turn-end' || reason === 'error' ? 'skipped' : 'cancelled';
+      for (const state of settledList) {
+        this.questionKernel.submit({ kind: 'question.signal', phase, requestId: state.requestId });
+      }
+    }
+
+    if (clearFlows) {
       this.pruneFlowsWithoutPendingSteps(opts?.onFlowCleared);
     }
 
@@ -513,6 +613,7 @@ export class QuestionFlowController<TFlow = unknown> {
     this.flows.clear();
     this.steps.clear();
     this.registry.clear();
+    this.questionKernel.submit({ kind: 'question.control', op: 'reset' });
   }
 
   private collectPendingIdsForFlow(flowId: string): string[] {

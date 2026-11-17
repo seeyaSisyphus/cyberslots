@@ -271,17 +271,7 @@ export class AntigravityAdapter
   /** 组合式 ACP 回合驱动（回合序号、活跃状态、看门狗租约 + TranscriptSync / BackgroundCommand 插件）。 */
   private readonly turnDriver: AcpTurnDriver<PendingPermission, SessionConfigOption>;
   /** 提问卡生命周期控制器（内核件 `lifecycle/questionFlowController`）：Elicitation 多问流与作答真源。 */
-  private readonly questions = new QuestionFlowController<PendingElicitation>({
-    emit: (ev) => {
-      if (ev.type !== 'permission.resolved') return;
-      this.kernel.ingest({
-        kind: 'permission.resolved',
-        requestId: ev.requestId,
-        ...(ev.optionId !== undefined ? { optionId: ev.optionId } : {}),
-        ...(ev.note !== undefined ? { note: ev.note } : {}),
-      });
-    },
-  });
+  private readonly questions: QuestionFlowController<PendingElicitation>;
   /** 自起回合内尚未终态的工具；静默收口前必须清空，避免长命令执行中被误判结束。 */
   private readonly liveToolIds = new Set<string>();
   private readonly selfResumedQuiet: SelfResumedQuiet;
@@ -344,6 +334,18 @@ export class AntigravityAdapter
         getCwd: () => this.opts.cwd,
         cleanTitle: 'execute-only',
         settledGuard: true,
+      },
+    });
+    this.questions = new QuestionFlowController<PendingElicitation>({
+      profile: opts.protocolProfile?.question,
+      emit: (ev) => {
+        if (ev.type !== 'permission.resolved') return;
+        this.kernel.ingest({
+          kind: 'permission.resolved',
+          requestId: ev.requestId,
+          ...(ev.optionId !== undefined ? { optionId: ev.optionId } : {}),
+          ...(ev.note !== undefined ? { note: ev.note } : {}),
+        });
       },
     });
     this.core = new AcpSessionCore<PendingPermission, SessionConfigOption>({

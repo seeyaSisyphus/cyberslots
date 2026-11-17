@@ -196,3 +196,21 @@ export {
   type RetryKernelStepResult,
   type RetrySignal,
 } from './retryKernel';
+export {
+  DEFAULT_QUESTION_KERNEL_PROFILE,
+  QuestionKernelController,
+  createInitialQuestionState,
+  isQuestionBackOption,
+  questionKernelEcho,
+  reduceQuestionKernel,
+  type QuestionAnswerEcho,
+  type QuestionAnswerSnapshot,
+  type QuestionKernelControllerOptions,
+  type QuestionKernelOptionView,
+  type QuestionKernelSignal,
+  type QuestionKernelState,
+  type QuestionKernelStepResult,
+  type QuestionOutcome,
+  type QuestionRecord,
+  type QuestionSettleReason,
+} from './questionKernel';

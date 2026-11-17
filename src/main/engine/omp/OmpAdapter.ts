@@ -259,6 +259,7 @@ export class OmpAdapter
         this.emitError(source, message, code, status, transient),
       emitQuestionRequest: (req) =>
         this.kernel.ingest({ kind: 'permission.request', ...req, isQuestion: true }),
+      questionProfile: opts.protocolProfile?.question,
     });
     this.runtimeSync = new OmpRuntimeSync({
       ingest: (frame) => this.kernel.ingest(frame),

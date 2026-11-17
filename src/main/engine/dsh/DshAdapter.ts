@@ -401,6 +401,7 @@ export class DshAdapter
     });
     this.toolCards = this.kernel.toolCards;
     this.questions = new QuestionFlowController<DshQuestionFlow>({
+      profile: opts.protocolProfile?.question,
       emit: (ev) => {
         if (ev.type !== 'permission.resolved') return;
         this.kernel.ingest({

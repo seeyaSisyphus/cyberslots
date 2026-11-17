@@ -15,6 +15,7 @@ import {
   classifyInboundFrame,
   DialectCensusTracker,
   reportProtocolIssue,
+  type QuestionKernelProfile,
   type TurnLifecycleKernel,
 } from '../ir';
 import {
@@ -87,6 +88,7 @@ export interface OmpControlPlaneHost {
     multiSelect?: boolean;
     canBack?: boolean;
   }) => void;
+  readonly questionProfile?: QuestionKernelProfile;
 }
 
 export class OmpControlPlane {
@@ -98,6 +100,7 @@ export class OmpControlPlane {
 
   constructor(private readonly host: OmpControlPlaneHost) {
     this.questions = new QuestionFlowController<AskFlow>({
+      profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.ingest({

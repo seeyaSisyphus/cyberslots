@@ -310,6 +310,7 @@ export class ClaudeAdapter
       pauseTurnWatchdog: () => this.pauseTurnWatchdog(),
       resumeTurnWatchdog: () => this.resumeTurnWatchdog(),
       onGoalProposalApproved: () => this.goalRuntime.onGoalProposalApproved(),
+      ...(opts.protocolProfile?.question ? { questionProfile: opts.protocolProfile.question } : {}),
     });
 
     this.goalRuntime = new ClaudeGoalRuntime(

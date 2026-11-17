@@ -352,6 +352,7 @@ export class KimiKapAdapter
       this.kernel,
     );
     this.questions = new QuestionFlowController<QuestionFlow>({
+      profile: opts.protocolProfile?.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.kernel.ingest({

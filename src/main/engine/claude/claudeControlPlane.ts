@@ -14,7 +14,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { SteerCancelResult } from '../EngineAdapter';
-import { reportProtocolIssue, type TurnLifecycleKernel } from '../ir';
+import { reportProtocolIssue, type QuestionKernelProfile, type TurnLifecycleKernel } from '../ir';
 import { QuestionFlowController, type QuestionSettleReason } from '../lifecycle/questionFlowController';
 import type {
   ClaudeDecodedCommandLifecycle,
@@ -56,6 +56,7 @@ export interface ClaudeControlPlaneHost {
   pauseTurnWatchdog: () => void;
   resumeTurnWatchdog: () => void;
   onGoalProposalApproved: () => void;
+  questionProfile?: QuestionKernelProfile;
 }
 
 export class ClaudeControlPlane {
@@ -66,6 +67,7 @@ export class ClaudeControlPlane {
 
   constructor(private readonly host: ClaudeControlPlaneHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
+      profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.ingest({

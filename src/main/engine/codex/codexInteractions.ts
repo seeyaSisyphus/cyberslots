@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import type { PermissionOptionView } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { TurnLifecycleKernel } from '../ir';
+import type { QuestionKernelProfile, TurnLifecycleKernel } from '../ir';
 import {
   QuestionFlowController,
   questionAnswerInputFrom,
@@ -36,6 +36,7 @@ export interface CodexInteractionsHost {
   subagentTagForThread(threadId: string): string;
   busyAdd(key: string): void;
   busyRemove(key: string): void;
+  readonly questionProfile?: QuestionKernelProfile;
 }
 
 export class CodexInteractions {
@@ -46,6 +47,7 @@ export class CodexInteractions {
 
   constructor(private readonly host: CodexInteractionsHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
+      profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.ingest({
