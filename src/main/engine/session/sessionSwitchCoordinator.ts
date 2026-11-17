@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import type {
   AppSettings,
   EngineEvent,
@@ -26,6 +27,7 @@ import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceConte
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
+import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
 import {
   asDocumentCapable,
   asForkSourceable,
@@ -110,11 +112,29 @@ export interface SwitchHost {
   forward: (sessionId: string, event: EngineEvent) => void;
   forwardPatchedMessage: (sessionId: string, message: UnifiedMessage, afterId: string | null) => void;
   documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
+  readonly agyRecovery?: Partial<Pick<AntigravityRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot'>>;
 }
 
 /** 分叉、切引擎预检与原生/文本历史交接、种子生成/升级与 cwd rehome 协调器。 */
 export class SessionSwitchCoordinator {
   constructor(private readonly host: SwitchHost) {}
+
+  private resolveInheritedAntigravitySlot(
+    srcMeta: Pick<SessionMeta, 'engine' | 'antigravityAccountSlot' | 'modelId'>,
+    targetEngine: EngineId,
+    targetModel?: string,
+  ): { slot: SessionMeta['antigravityAccountSlot']; changed: boolean } {
+    if (!antigravityAccountPoolSupported(targetEngine)) return { slot: srcMeta.antigravityAccountSlot, changed: false };
+    const slot = srcMeta.antigravityAccountSlot;
+    if (slot === undefined) return { slot: undefined, changed: false };
+    const recovery = this.host.agyRecovery;
+    if (!recovery) return { slot, changed: false };
+    const removed = recovery.hasSlot ? !recovery.hasSlot(slot) : false;
+    const loggedOut = recovery.isLoggedOut ? recovery.isLoggedOut(slot) : false;
+    if (!removed && !loggedOut) return { slot, changed: false };
+    const fallback = recovery.pickUsableSlot?.({ excludeSlot: slot, modelId: targetModel ?? srcMeta.modelId });
+    return fallback !== undefined ? { slot: fallback, changed: fallback !== slot } : { slot: undefined, changed: true };
+  }
 
   handoverHistorySnapshot(
     sessionId: string,
@@ -189,8 +209,9 @@ export class SessionSwitchCoordinator {
       workspaceRoots = workspaceRoots?.map(translate);
     }
 
+    const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, src.meta.engine, src.meta.modelId);
     const sourceBusy = sourceBusyAtEntry || this.handoverSourceBusy(sessionId);
-    const seedOnly = sourceBusy || historyRecovered;
+    const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed;
     const fileFork = seedOnly ? undefined : prepareFileLevelFork(src.meta, cwd, this.host.usageSnapshotFor(sessionId));
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
@@ -222,7 +243,7 @@ export class SessionSwitchCoordinator {
     const meta: SessionMeta = {
       id,
       engine: src.meta.engine,
-      antigravityAccountSlot: src.meta.antigravityAccountSlot,
+      antigravityAccountSlot: inheritedSlot.slot,
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
@@ -657,6 +678,8 @@ export class SessionSwitchCoordinator {
     }
     await this.host.close(sessionId);
     src.meta.engine = engine;
+    const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, engine, target.targetModel);
+    if (inheritedSlot.changed) src.meta.antigravityAccountSlot = inheritedSlot.slot;
     src.meta.engineSessionId = undefined;
     src.meta.engineSessionCwd = undefined;
     src.meta.towerRetainFromEngineSessionId = undefined;
@@ -811,10 +834,11 @@ export class SessionSwitchCoordinator {
     const handoverTokens = nativeish
       ? estimateNativeTranscriptTokens(handoverForEncoding, engine)
       : estimateSeedTokens(seedText.length);
+    const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, engine, targetModel);
     const meta: SessionMeta = {
       id,
       engine,
-      antigravityAccountSlot: src.meta.antigravityAccountSlot,
+      antigravityAccountSlot: inheritedSlot.slot,
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,

@@ -535,6 +535,7 @@ export function AddMenuItems({
   raceRunning,
   unfinishedRacesCount,
   goalOn,
+  antigravitySwitch,
   onClose,
   onPickFiles,
   onExpand,
@@ -556,6 +557,7 @@ export function AddMenuItems({
   raceRunning: boolean;
   unfinishedRacesCount: number;
   goalOn: boolean;
+  antigravitySwitch?: React.ReactNode;
   onClose: () => void;
   onPickFiles: () => void;
   onExpand: () => void;
@@ -603,6 +605,8 @@ export function AddMenuItems({
           {t('computerControl')}
         </button>
       </Tip>
+
+      {antigravitySwitch}
 
       {collapsed.hasAnyCollapsed && (
         <>

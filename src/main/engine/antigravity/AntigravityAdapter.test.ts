@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 
 import { compatAudit } from '../compatAudit';
+import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { QuestionRegistry } from '../lifecycle/questionRegistry';
 import { TurnWatchdog } from '../turnWatchdog';
 import type { AntigravityAdapterOptions } from './AntigravityAdapter';
@@ -367,7 +368,7 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'turn.started')).toHaveLength(1);
   });
 
-  it('setModel：切模型后 session/load 重新携带 systemPrompt，恢复帧不重复上屏', async () => {
+  it('setModel：切模型后优先走 session/resume 重新携带 systemPrompt，不触发 session/load 历史回放', async () => {
     const h = harness({
       systemPrompt: 'Always answer SYSTEM_APPEND_OK',
       replayOnLoad: true,
@@ -375,11 +376,47 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     });
     await h.adapter.start();
     await h.adapter.setModel('gemini-3.8-flash-low');
+    const resumes = h.requests().filter((message) => message.method === 'session/resume');
     const loads = h.requests().filter((message) => message.method === 'session/load');
-    expect(loads).toHaveLength(1);
-    expect(loads[0]?.params).toMatchObject({ _meta: { antigravity: { systemPrompt: { append: 'Always answer SYSTEM_APPEND_OK' } } } });
+    expect(resumes).toHaveLength(1);
+    expect(loads).toHaveLength(0);
+    expect(resumes[0]?.params).toMatchObject({ _meta: { antigravity: { systemPrompt: { append: 'Always answer SYSTEM_APPEND_OK' } } } });
     expect(of(h.events, 'text.delta')).toHaveLength(0);
     expect(of(h.events, 'models.update').at(-1)?.current).toBe('gemini-3.8-flash');
+  });
+
+  it('setModel：不支持 session/resume 时退回 session/load，仍携带 systemPrompt 且等待异步重放安静后才跑后续 prompt', async () => {
+    const h = harness({
+      adapter: { replayQuietMs: { initialQuietMs: 20, activeQuietMs: 60, maxSettleMs: 400 } },
+      systemPrompt: 'Always answer FALLBACK_LOAD_OK',
+      responseHandler: `
+        if (message.method === 'initialize') {
+          result(message.id, {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } },
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.3' },
+            authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+          });
+          continue;
+        }
+        if (message.method === 'session/load') {
+          result(message.id, { configOptions: state.configOptions });
+          setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DELAYED_LOAD_REPLAY' } }), 15);
+          continue;
+        }
+      `,
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CLEAN_ANSWER' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.setModel('gemini-3.8-flash-low');
+    await h.adapter.prompt('hi');
+    const loads = h.requests().filter((message) => message.method === 'session/load');
+    expect(loads).toHaveLength(1);
+    expect(loads[0]?.params).toMatchObject({ _meta: { antigravity: { systemPrompt: { append: 'Always answer FALLBACK_LOAD_OK' } } } });
+    expect(of(h.events, 'text.delta').map((e) => e.text).join('')).toBe('CLEAN_ANSWER');
   });
 
   it('agy 1.5.8：切模型与思考档后接收最新上下文水位和费用', async () => {
@@ -704,9 +741,10 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
   it('ACP 边界：不提供 compact/Goal 本地实现，斜杠原文只走 session/prompt', async () => {
     const h = harness({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
     await h.adapter.start();
-    expect((h.adapter as unknown as { compact?: unknown }).compact).toBeUndefined();
-    expect((h.adapter as unknown as { setGoal?: unknown }).setGoal).toBeUndefined();
-    expect((h.adapter as unknown as { controlGoal?: unknown }).controlGoal).toBeUndefined();
+    const faceted: FacetedEngineAdapter = h.adapter;
+    expect(faceted.compact).toBeUndefined();
+    expect(faceted.setGoal).toBeUndefined();
+    expect(faceted.controlGoal).toBeUndefined();
     await h.adapter.prompt('/compact');
     await h.adapter.prompt('/goal finish the test goal');
     const prompts = h.requests().filter((message) => message.method === 'session/prompt');
@@ -904,5 +942,62 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     await h.adapter.prompt('hi');
     const err = of(h.events, 'error').at(-1);
     expect(err?.quotaExhausted).toBe(true);
+  });
+
+  it('start/prompt 遇到模型不在可用列表或 Thinking level 失配时标记 antigravity-model-unavailable', async () => {
+    const hStart = harness({
+      modelId: 'gemini-4-hydrogen',
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+      responseHandler: `
+        if (message.method === 'session/set_model') {
+          send({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'selected model "gemini-4-hydrogen" is not among the models available to this account' } });
+          continue;
+        }
+      `,
+    });
+    await expect(hStart.adapter.start()).rejects.toMatchObject({ code: 'antigravity-model-unavailable' });
+    expect(of(hStart.events, 'error')).toEqual([]);
+
+    const hPrompt = harness({
+      promptHandler: `
+        send({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Thinking level "xhigh" is not offered for model "Gemini 3.8 Flash"' } });
+      `,
+    });
+    await hPrompt.adapter.start();
+    await hPrompt.adapter.prompt('继续');
+    expect(of(hPrompt.events, 'error').at(-1)).toMatchObject({
+      code: 'antigravity-model-unavailable',
+      transient: false,
+    });
+    expect(of(hPrompt.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+
+    // config_option_update 静默把模型退回 flash 后，下次 preparePrompt 主动向 agy 核验原模型并触发 antigravity-model-unavailable
+    const hDrop = harness({
+      promptHandler: `
+        if (promptCount === 1) {
+          update({
+            sessionUpdate: 'config_option_update',
+            configOptions: [
+              { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gemini-3.8-flash', options: [{ value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }] },
+              { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'high', name: 'High' }] },
+            ],
+          });
+          result(message.id, { stopReason: 'end_turn' });
+        } else {
+          result(message.id, { stopReason: 'end_turn' });
+        }
+      `,
+      responseHandler: `
+        if (message.method === 'session/set_model' && message.params?.modelId === 'gemini-4-argon' && promptCount >= 1) {
+          send({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'selected model "gemini-4-argon" is not among the models available to this account' } });
+          continue;
+        }
+      `,
+    });
+    await hDrop.adapter.start();
+    await hDrop.adapter.prompt('first ok');
+    await expect(hDrop.adapter.preparePrompt('xhigh', 'tok-1')).rejects.toMatchObject({
+      code: 'antigravity-model-unavailable',
+    });
   });
 });

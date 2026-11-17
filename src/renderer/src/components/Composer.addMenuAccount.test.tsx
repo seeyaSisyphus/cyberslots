@@ -1,0 +1,274 @@
+// @vitest-environment jsdom
+/**
+ * 桌面端 `+` 菜单手动切号回归契约：
+ * - 入口严格只在 `+` 菜单内，绝不渲染在主工具栏外侧；
+ * - 仅多账号 Antigravity 对话可见（非 agy 或单账号模式均不出现）；
+ * - Pro 模型（如 gemini-4-hydrogen）对已坐实无 Pro 通道的账号禁选并给原因；
+ * - 会话运行中（busy）展示提示并禁止切换，防止静默丢回合现场；
+ * - 选择目标账号后调用 sessionSwitchAntigravityAccount(sessionId, slot) 并更新当前会话。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import type { SessionMeta } from '@shared/types';
+
+import { useChatStore } from '../store/chatStore';
+import { AddMenu } from './Composer';
+
+const SID = 's-agy-menu';
+const roots: Root[] = [];
+
+const multiPool: AntigravityAccountPoolSnapshot = {
+  activeSlot: 1,
+  queriedAt: 1_700_000_000_000,
+  multiAccountSupported: true,
+  accounts: [
+    {
+      slot: 1,
+      isolated: false,
+      configured: true,
+      status: 'ready',
+      email: 'current-free@example.com',
+      quota: {
+        queriedAt: 1_700_000_000_000,
+        windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
+      },
+    },
+    {
+      slot: 3,
+      isolated: true,
+      configured: true,
+      status: 'ready',
+      email: 'pro@example.com',
+      quota: {
+        queriedAt: 1_700_000_000_000,
+        windows: [
+          { channel: 'thirdParty', window: '5h', remainingFraction: 0.9 },
+          { channel: 'gemini', window: '5h', remainingFraction: 1 },
+        ],
+      },
+    },
+    {
+      slot: 4,
+      isolated: true,
+      configured: true,
+      status: 'ready',
+      email: 'free4@example.com',
+      quota: {
+        queriedAt: 1_700_000_000_000,
+        windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
+      },
+    },
+  ],
+};
+
+function makeSession(over: Partial<SessionMeta> = {}): SessionMeta {
+  return {
+    id: SID,
+    engine: 'antigravity',
+    title: 'agy-chat',
+    cwd: '',
+    chatMode: 'chat',
+    modelId: 'gemini-4-hydrogen',
+    antigravityAccountSlot: 1,
+    permissionMode: 'default',
+    planMode: false,
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 1,
+    pinned: false,
+    ...over,
+  };
+}
+
+function mountMenu(): HTMLDivElement {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  roots.push(root);
+  act(() => {
+    root.render(
+      <AddMenu
+        sessionId={SID}
+        hideGoal={true}
+        goalMode={false}
+        goalActive={false}
+        goalCapable={false}
+        onExpand={vi.fn()}
+        onPickFiles={vi.fn()}
+        onToolBlocked={vi.fn()}
+      />,
+    );
+  });
+  return container;
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe('AddMenu · Antigravity 按对话手动切号', () => {
+  beforeEach(() => {
+    (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
+      antigravityAccountsGet: vi.fn(async () => multiPool),
+      antigravityCatalogGet: vi.fn(async () => ({
+        cliIdentity: 'agy-test',
+        models: [{ slug: 'gemini-4-hydrogen', displayName: 'Hydrogen' }],
+      })),
+      sessionSwitchAntigravityAccount: vi.fn(async (_sid: string, slot: number) =>
+        makeSession({ antigravityAccountSlot: slot, status: 'closed' }),
+      ),
+    };
+    useChatStore.setState({
+      settings: { language: 'zh', browserUse: { enabled: false }, computerUse: false } as never,
+      sessions: [makeSession()],
+      ui: {
+        [SID]: {
+          messages: [],
+          models: { current: 'gemini-4-hydrogen', available: ['gemini-4-hydrogen', 'old-model'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          thinking: { current: 'high', available: ['low', 'high'] },
+          commands: [],
+          lastActivityAt: 0,
+        },
+      },
+      sending: {},
+      dispatching: {},
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      efforts: {},
+    });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => root.unmount());
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('非 antigravity 或单账号平台：不拉账号池也不渲染切号入口', async () => {
+    useChatStore.setState({ sessions: [makeSession({ engine: 'codex' })] });
+    const container = mountMenu();
+    // 未点开 + 前无外露文字
+    expect(container.textContent ?? '').not.toContain('切换账号');
+    const plus = container.querySelector('button');
+    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+    expect(window.cyberslots.antigravityAccountsGet).not.toHaveBeenCalled();
+    expect(container.textContent ?? '').not.toContain('切换账号');
+
+    // Antigravity 单账号模式也不渲染切号行
+    (window.cyberslots.antigravityAccountsGet as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ...multiPool,
+      multiAccountSupported: false,
+    });
+    useChatStore.setState({ sessions: [makeSession()] });
+    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+    expect(container.textContent ?? '').not.toContain('切换账号');
+  });
+
+  it('多账号 agy：点击 + 展示入口，进入子视图可切到 Pro 账号 3，禁选免费账号 4', async () => {
+    const container = mountMenu();
+    expect(container.textContent ?? '').not.toContain('切换账号');
+    const plus = container.querySelector('button');
+    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    );
+    expect(menuTrigger).toBeTruthy();
+    expect(menuTrigger?.textContent).toContain('账号 1');
+
+    act(() => menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+
+    expect(container.textContent ?? '').toContain('切换本对话账号');
+    const buttons = Array.from(container.querySelectorAll('button'));
+    const slot4Btn = buttons.find((b) => (b.textContent ?? '').includes('账号 4'));
+    const slot3Btn = buttons.find((b) => (b.textContent ?? '').includes('账号 3'));
+    expect(slot4Btn?.disabled).toBe(true);
+    expect(slot4Btn?.textContent).toContain('当前模型需要 Pro 会员');
+    expect(slot3Btn?.disabled).toBe(false);
+
+    await act(async () => {
+      slot3Btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(window.cyberslots.sessionSwitchAntigravityAccount).toHaveBeenCalledWith(SID, 3);
+    expect(window.cyberslots.antigravityCatalogGet).toHaveBeenCalledWith(false, 3);
+    const updatedState = useChatStore.getState();
+    expect(updatedState.sessions.find((s) => s.id === SID)?.antigravityAccountSlot).toBe(3);
+    expect(updatedState.ui[SID]?.models.available).toEqual([]);
+    expect(updatedState.ui[SID]?.thinking).toBeUndefined();
+    expect(updatedState.antigravityModels.map((m) => m.slug)).toEqual(['gemini-4-hydrogen']);
+  });
+
+  it('会话运行中（busy）显示提示且禁用切号按钮', async () => {
+    useChatStore.setState({ sessions: [makeSession({ status: 'running' })] });
+    const container = mountMenu();
+    const plus = container.querySelector('button');
+    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    );
+    act(() => menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+
+    expect(container.textContent ?? '').toContain('当前回合进行中');
+    const slot3Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 3'),
+    );
+    expect(slot3Btn?.disabled).toBe(true);
+  });
+
+  it('缺少当前模型通道（channel-missing）禁用且保留 Tip span 包裹', async () => {
+    // 槽 3 仅含 thirdParty + gemini，不具备 argon 通道权限；切换模型为 gemini-4-argon 后应禁选并提示通道缺失
+    useChatStore.setState({
+      sessions: [makeSession({ modelId: 'gemini-4-argon' })],
+      ui: {
+        [SID]: {
+          messages: [],
+          models: { current: 'gemini-4-argon', available: ['gemini-4-argon'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          thinking: undefined,
+          commands: [],
+          lastActivityAt: 0,
+        },
+      },
+    });
+    const container = mountMenu();
+    const plus = container.querySelector('button');
+    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    );
+    act(() => menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await flushMicrotasks();
+
+    const slot3Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 3'),
+    );
+    expect(slot3Btn?.disabled).toBe(true);
+    expect(slot3Btn?.textContent).toContain('当前账号缺少该模型通道权限');
+    expect(slot3Btn?.parentElement?.tagName).toBe('SPAN');
+    expect(slot3Btn?.parentElement?.className).toContain('block w-full');
+  });
+});

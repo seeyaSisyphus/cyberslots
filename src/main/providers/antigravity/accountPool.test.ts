@@ -10,7 +10,7 @@ import type {
   AntigravityQuotaWindowId,
 } from '@shared/antigravity';
 
-import { AntigravityAccountPool, type AntigravityAccountPoolOptions } from './accountPool';
+import { AntigravityAccountPool, disposeAntigravityAccountPool, resolveAntigravitySessionAccount, type AntigravityAccountPoolOptions } from './accountPool';
 import { AntigravityUsageError } from './antigravityQuota';
 import { createFakeLoginCli, type FakeLoginCli } from './fixtures/fakeLoginCli';
 
@@ -283,7 +283,14 @@ describe('accountPool · queryAll', () => {
       return quota(GEMINI_READY, 2000);
     }, () => 1000);
     expect(restored.snapshot().accounts[1]).toMatchObject({ configured: false, status: 'auth-required' });
+    expect(restored.snapshot().accounts[1]?.error).toBeUndefined();
     expect(restored.snapshot().accounts[1]?.quota).toBeUndefined();
+    // 重启后即使用户触发强制刷新，已退出的槽位也不再 spawn /usage 探测，也不会冒出认证超时错误
+    queried.length = 0;
+    await restored.queryAll(true);
+    expect(queried).not.toContain(2);
+    expect(restored.snapshot().accounts[1]).toMatchObject({ configured: false, status: 'auth-required' });
+    expect(restored.snapshot().accounts[1]?.error).toBeUndefined();
   });
 
   it('凭据删除失败时不假装退出，活动槽与登录状态保持原样', async () => {
@@ -1114,9 +1121,9 @@ describe('accountPool · 并发换号探测复用与串行化', () => {
       return quota(GEMINI_EMPTY, 2000);
     }, () => 1000);
 
-    const p1 = pool.findFailover(3, 'gemini-4-hydrogen');
-    const p2 = pool.findFailover(3, 'gemini-4-hydrogen');
-    const p3 = pool.findFailover(3, 'gemini-4-hydrogen');
+    const p1 = pool.findFailover(3, 'gemini-3.8-flash-low');
+    const p2 = pool.findFailover(3, 'gemini-3.8-flash-low');
+    const p3 = pool.findFailover(3, 'gemini-3.8-flash-low');
     await Promise.resolve();
     releaseFirstProbe();
 
@@ -1179,8 +1186,8 @@ describe('accountPool · 并发换号探测复用与串行化', () => {
       return quota(GEMINI_EMPTY, 2000);
     }, () => 1000);
 
-    const canceledCaller = pool.findFailover(3, 'gemini-4-hydrogen');
-    const survivingCaller = pool.findFailover(3, 'gemini-4-hydrogen');
+    const canceledCaller = pool.findFailover(3, 'gemini-3.8-flash-low');
+    const survivingCaller = pool.findFailover(3, 'gemini-3.8-flash-low');
     await firstStarted;
     await pool.cancelUsage(3);
     releaseFirstAttempt();
@@ -1419,10 +1426,10 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     );
 
     // 1) 无显式重置上下文时仍坚守严格 /usage 判定（available → unconfirmed）。
-    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'unconfirmed' });
+    await expect(pool.findFailover(1, 'gemini-3.8-flash-low')).resolves.toEqual({ kind: 'unconfirmed' });
 
     // 2) 带上上游显式 Individual quota reached 重置时长：/usage 验证未受限且未掉登录后即可坐实并切到 2。
-    await expect(pool.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4_044_000 })).resolves.toEqual({
+    await expect(pool.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 4_044_000 })).resolves.toEqual({
       kind: 'switch',
       slot: 2,
     });
@@ -1448,7 +1455,7 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     expect(readState(root).accounts?.['1']?.cooldowns).toEqual({ gemini: 10_000 + 4_044_000 });
 
     // 4) 若此时槽 2 也耗尽而槽 3 不可用，槽 1 因钉住冷却会被跳过而不是切回 1。
-    await expect(restarted.findFailover(2, 'gemini-4-hydrogen', { quotaResetMs: 600_000 })).resolves.toEqual({ kind: 'exhausted' });
+    await expect(restarted.findFailover(2, 'gemini-3.8-flash-low', { quotaResetMs: 600_000 })).resolves.toEqual({ kind: 'exhausted' });
 
     // 5) 之后若 /usage 真正恢复满额（0.25 → 1.0），钉住冷却解除并清除。
     clock.now += 60_000;
@@ -1476,18 +1483,345 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
       },
       () => 1000,
     );
-    await expect(pool.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'switch', slot: 3 });
+    await expect(pool.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'switch', slot: 3 });
 
     const missingBucket = makePool(makeRoot(), async () => quota([['gemini', '5h', 0.3, 5000]]), () => 1000);
-    await expect(missingBucket.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
+    await expect(missingBucket.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
 
     const failed = makePool(makeRoot(), async () => { throw new AntigravityUsageError('unavailable', 'timeout'); }, () => 1000);
-    await expect(failed.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
+    await expect(failed.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
 
     const restricted = makePool(makeRoot(), async () => { throw new AntigravityUsageError('restricted', '403 suspended'); }, () => 1000);
-    await expect(restricted.findFailover(1, 'gemini-4-hydrogen', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'restricted' });
+    await expect(restricted.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'restricted' });
 
     const unknownChannel = makePool(makeRoot(), async () => quota(GEMINI_READY), () => 1000);
     await expect(unknownChannel.findFailover(1, 'qwen3-coder', { quotaResetMs: 4000 })).resolves.toEqual({ kind: 'unconfirmed' });
+  });
+
+  it('Pro 会员掉落（model-unavailable）时跳过免费 Gemini 号并切到可用 Pro 槽，全部无 Pro 时返回 model-unavailable', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const proQuota = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 0.9, 10_000],
+      ['thirdParty', 'weekly', 0.9, 100_000],
+    ] as Parameters<typeof quota>[0];
+
+    const pool = makePool(
+      root,
+      async (account) => {
+        // 槽 1（当前）与槽 2 都只有 2 个 gemini 桶（免费号 / Pro 掉落），只有槽 3 有 Pro（thirdParty 桶）。
+        if (account.slot === 3) return quota(proQuota, 1000);
+        return quota(GEMINI_READY, 1000);
+      },
+      () => 1000,
+    );
+
+    // 即使槽 1 与槽 2 的 gemini 桶均显示 100% available，传入 model-unavailable 也绝不返回 unconfirmed，
+    // 也不应切到免费槽 2，而是精准跳过槽 2、切到具备 Pro 能力的槽 3。
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen', { reason: 'model-unavailable' })).resolves.toEqual({
+      kind: 'switch',
+      slot: 3,
+    });
+
+    // 若后续没有任何 Pro/可用候选槽，返回 model-unavailable（而非 unconfirmed/exhausted）。
+    const noProRoot = makeRoot();
+    seedCredentials(noProRoot, 2);
+    const noProPool = makePool(
+      noProRoot,
+      async () => quota(GEMINI_READY, 1000),
+      () => 1000,
+    );
+    await expect(noProPool.findFailover(1, 'gemini-4-hydrogen', { reason: 'model-unavailable' })).resolves.toEqual({
+      kind: 'model-unavailable',
+    });
+  });
+
+  it('额度类失败但 /usage 复检坐实源槽掉 Pro：按模型不可用选号跳过免费号，无 Pro 候选时返回 model-unavailable', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const proQuota = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 0.9, 10_000],
+      ['thirdParty', 'weekly', 0.9, 100_000],
+    ] as Parameters<typeof quota>[0];
+    let slot1Downgraded = false;
+    const pool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1) return quota(slot1Downgraded ? GEMINI_READY : proQuota, 1000);
+        if (account.slot === 3) return quota(proQuota, 1000);
+        return quota(GEMINI_READY, 1000);
+      },
+      () => 1000,
+    );
+    await pool.queryAccount(1, true);
+    slot1Downgraded = true;
+
+    // 上游只报了额度错误（未显式标 model-unavailable），而 /usage 复检已坐实 Pro 掉级。
+    // 不得因免费 gemini 桶仍 available 返回 unconfirmed，也不得切到同为免费号的槽 2。
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    const noProRoot = makeRoot();
+    seedCredentials(noProRoot, 2);
+    let downgraded = false;
+    const noProPool = makePool(
+      noProRoot,
+      async (account) => (account.slot === 1 && !downgraded ? quota(proQuota, 1000) : quota(GEMINI_READY, 1000)),
+      () => 1000,
+    );
+    await noProPool.queryAccount(1, true);
+    downgraded = true;
+    await expect(noProPool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({
+      kind: 'model-unavailable',
+    });
+  });
+
+  it('已移除或退出登录的槽位：resolveAntigravitySessionAccount 不重建 slot-N 目录，并通知失效监听与切回可用 Pro 槽', async () => {
+    const root = makeRoot();
+    const proQuota = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 1, 10_000],
+      ['thirdParty', 'weekly', 1, 100_000],
+    ] as Parameters<typeof quota>[0];
+    const pool = makePool(
+      root,
+      async (account) => (account.slot === 2 ? quota(proQuota, 1000) : quota(GEMINI_READY, 1000)),
+      () => 1000,
+    );
+    pool.addSlot(); // slot 5
+    seedCredentials(root, 2);
+    seedCredentials(root, 5);
+    await pool.queryAccount(1, true);
+    await pool.queryAccount(2, true);
+
+    const events: Array<{ slot: number; reason: string }> = [];
+    const off = pool.onSlotInvalidated((slot, reason) => events.push({ slot, reason }));
+    await pool.removeSlot(5);
+    off();
+
+    expect(events).toEqual([{ slot: 5, reason: 'removed' }]);
+    expect(existsSync(join(root, 'accounts', 'slot-5'))).toBe(false);
+
+    try {
+      const resolved = resolveAntigravitySessionAccount({
+        rootDir: root,
+        cliPath: join(root, 'fake-agy.cjs'),
+        slot: 5,
+        modelId: 'gemini-4-hydrogen',
+      });
+      // 无 slot-5 凭据目录且已移除：安全回落到可用槽，且绝不重新创建 accounts/slot-5 目录。
+      expect(resolved.account.slot).not.toBe(5);
+      expect(existsSync(join(root, 'accounts', 'slot-5'))).toBe(false);
+    } finally {
+      await disposeAntigravityAccountPool();
+    }
+  });
+
+  it('瞬时残缺 /usage（缺少 gemini weekly）不误判 Pro 掉级，完整 Free 窗才标记并在重现 Pro 时恢复；isSlotModelUnavailable 按模型通道校验', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    const clock = { now: 1_000 };
+    let nextWindows: WindowInput[] | undefined;
+    const pool = makePool(
+      root,
+      async () => quota(nextWindows ?? [], clock.now),
+      () => clock.now,
+    );
+
+    // 1. 初始持有 thirdParty（无 argon）：Claude 可用、Argon 被通道级拦截
+    nextWindows = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 1, 9000],
+      ['thirdParty', 'weekly', 1, 9000],
+    ];
+    await pool.queryAccount(2, true);
+    expect(pool.isSlotModelUnavailable(2, 'claude-opus-4-6')).toBe(false);
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-argon')).toBe(true);
+
+    // 2. 瞬时残缺回复仅含 gemini 5h（缺少 weekly）：不得锁死 proDowngraded
+    clock.now += 61_000;
+    nextWindows = [['gemini', '5h', 1, 7000]];
+    await pool.queryAccount(2, true);
+    clock.now += 61_000;
+    nextWindows = [];
+    await pool.queryAccount(2, true);
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(false);
+
+    // 3. 重新确认 Pro 后再返回完整 Free Gemini（5h + weekly）：应锁入 proDowngraded
+    clock.now += 61_000;
+    nextWindows = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 1, 9000],
+      ['thirdParty', 'weekly', 1, 9000],
+    ];
+    await pool.queryAccount(2, true);
+    clock.now += 61_000;
+    nextWindows = GEMINI_READY;
+    await pool.queryAccount(2, true);
+    clock.now += 61_000;
+    nextWindows = [];
+    await pool.queryAccount(2, true);
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(true);
+
+    // 4. 随后恢复完整 Pro 通道：proDowngraded 应自动解除
+    clock.now += 61_000;
+    nextWindows = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 1, 9000],
+      ['thirdParty', 'weekly', 1, 9000],
+    ];
+    await pool.queryAccount(2, true);
+    expect(pool.isSlotModelUnavailable(2, 'claude-opus-4-6')).toBe(false);
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(false);
+  });
+
+  it('无凭据旧槽目录首次报 authentication failed or timed out 时归类为已退出并收敛错误，重落凭据可自动恢复', async () => {
+    const root = makeRoot();
+    // 模拟历史已退出槽 5：accounts/slot-5 目录残留且无 antigravity-oauth-token，accounts.json 尚无 loggedOutAt 字段
+    mkdirSync(join(root, 'accounts', 'slot-5', 'home', '.gemini', 'antigravity-cli'), { recursive: true });
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3, 4, 5], accounts: {} });
+    const queried: number[] = [];
+    const pool = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        if (account.slot === 5) throw new AntigravityUsageError('auth-required', 'authentication failed or timed out');
+        return quota(GEMINI_READY, 2000);
+      },
+      () => 1000,
+    );
+
+    await pool.queryAll(true);
+    const slot5 = pool.snapshot().accounts.find((a) => a.slot === 5);
+    expect(slot5).toMatchObject({ slot: 5, configured: false, status: 'auth-required' });
+    expect(slot5?.error).toBeUndefined();
+
+    // 后续无论自动还是强制刷新，该已退出槽均不再重复探测；若外部重新写入 token 后冷启动可自动恢复探测
+    queried.length = 0;
+    await pool.queryAll(true);
+    expect(queried).not.toContain(5);
+
+    seedCredentials(root, 5);
+    const relogged = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        return quota(GEMINI_READY, 3000);
+      },
+      () => 2000,
+    );
+    await relogged.queryAll(true);
+    expect(queried).toContain(5);
+    expect(relogged.snapshot().accounts.find((a) => a.slot === 5)).toMatchObject({ slot: 5, configured: true, status: 'ready' });
+  });
+
+  it('findFailover 与并发 queryAll(true) 复用同代 fresh /usage 探测，不自相取消并正常切换', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const counts = new Map<number, number>();
+    let releaseSlot3: (() => void) | undefined;
+    const slot3Started = new Promise<void>((resolve) => {
+      releaseSlot3 = resolve;
+    });
+    type QuotaResult = ReturnType<typeof quota>;
+    let resolveSlot3Usage!: (value: QuotaResult) => void;
+    const slot3UsageGate = new Promise<QuotaResult>((resolve) => {
+      resolveSlot3Usage = resolve;
+    });
+
+    const pool = makePool(
+      root,
+      async (account) => {
+        counts.set(account.slot, (counts.get(account.slot) ?? 0) + 1);
+        if (account.slot === 1 || account.slot === 2) {
+          return quota(
+            [
+              ['gemini', '5h', 0, 7000],
+              ['gemini', 'weekly', 0.8, 9000],
+              ['thirdParty', '5h', 1, 9000],
+              ['thirdParty', 'weekly', 1, 9000],
+            ],
+            10_000,
+          );
+        }
+        releaseSlot3?.();
+        return await slot3UsageGate;
+      },
+      () => 10_000,
+    );
+
+    const failoverPromise = pool.findFailover(1, 'gemini-4-hydrogen');
+    await slot3Started;
+    const refreshPromise = pool.queryAll(true);
+    // 并发触发一拍微任务，确认没有把槽 3 重查第二次
+    await Promise.resolve();
+    expect(counts.get(3)).toBe(1);
+
+    resolveSlot3Usage(
+      quota(
+        [
+          ...GEMINI_READY,
+          ['thirdParty', '5h', 1, 9000],
+          ['thirdParty', 'weekly', 1, 9000],
+        ],
+        10_500,
+      ),
+    );
+    await expect(failoverPromise).resolves.toEqual({ kind: 'switch', slot: 3 });
+    await refreshPromise;
+    expect(counts.get(3)).toBe(1);
+    expect(pool.snapshot().accounts.find((a) => a.slot === 3)?.status).toBe('ready');
+  });
+
+  it('备用槽 /usage 探测失败或返回残缺桶位时返回 candidates-unconfirmed，而不是误报 exhausted', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+
+    const errorPool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1 || account.slot === 2) {
+          return quota(
+            [
+              ['gemini', '5h', 0, 7000],
+              ['gemini', 'weekly', 0.8, 9000],
+              ['thirdParty', '5h', 1, 9000],
+              ['thirdParty', 'weekly', 1, 9000],
+            ],
+            2000,
+          );
+        }
+        throw new AntigravityUsageError('unavailable', '额度查询已被更新请求取代');
+      },
+      () => 1000,
+    );
+    await expect(errorPool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'candidates-unconfirmed' });
+
+    const incompletePool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1 || account.slot === 2) {
+          return quota(
+            [
+              ['gemini', '5h', 0, 7000],
+              ['gemini', 'weekly', 0.8, 9000],
+              ['thirdParty', '5h', 1, 9000],
+              ['thirdParty', 'weekly', 1, 9000],
+            ],
+            2000,
+          );
+        }
+        return quota([['gemini', '5h', 0.9, 7000]], 2000);
+      },
+      () => 1000,
+    );
+    await expect(incompletePool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'candidates-unconfirmed' });
   });
 });

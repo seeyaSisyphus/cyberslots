@@ -260,4 +260,38 @@ describe('UsageView 折线图图例点击显隐', () => {
     expect(container.textContent).not.toContain('账号 1');
     expect(container.textContent).not.toContain('hidden slot error');
   });
+
+  it('已退出登录的未配置账号（configured === false）即使残留报错也不在用量页显示', async () => {
+    window.cyberslots.antigravityAccountsGet = vi.fn(async (): Promise<AntigravityAccountPoolSnapshot> => ({
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          quota: { queriedAt: 1, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }] },
+        },
+        {
+          slot: 5,
+          isolated: true,
+          configured: false,
+          status: 'error',
+          error: 'authentication failed or timed out',
+        },
+      ],
+    }));
+    const { container } = await mount(<UsageView />);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 650);
+      await promise;
+    });
+    expect(container.textContent).toContain('账号 1');
+    expect(container.textContent).not.toContain('账号 5');
+    expect(container.textContent).not.toContain('authentication failed or timed out');
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
 });

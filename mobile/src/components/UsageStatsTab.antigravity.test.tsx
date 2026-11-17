@@ -290,6 +290,32 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('quota timeout');
   });
 
+  it('已退出登录的未配置账号（configured === false）即使残留报错也不在手机端用量页显示', async () => {
+    const pool = accountPool();
+    pool.multiAccountSupported = true;
+    pool.accounts.push({
+      slot: 5,
+      isolated: true,
+      configured: false,
+      status: 'error',
+      error: 'authentication failed or timed out',
+    });
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      if (method === 'antigravity.accounts') return pool;
+      return null;
+    });
+
+    await renderTab();
+
+    expect(host.textContent).toContain('账号 1');
+    expect(host.textContent).not.toContain('账号 5');
+    expect(host.textContent).not.toContain('authentication failed or timed out');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
   it('未验证账号的能力说明不显示为查询失败', async () => {
     const pool = accountPool();
     pool.accounts.push({ slot: 3, isolated: true, status: 'unverified', error: 'shared OS credentials' });

@@ -33,7 +33,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { antigravityAccountPoolToOmpQuota, antigravityVisibleAccounts } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors } from '@shared/antigravity';
 import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
@@ -191,9 +191,7 @@ export default function UsageView(): JSX.Element | null {
         slotLabel: antigravitySlotLabel,
       })
     : undefined;
-  const antigravityAccountErrors = antigravityVisibleAccounts(antigravityPool).filter(
-    (account) => account.error && (account.status === 'error' || account.quota !== undefined),
-  );
+  const antigravityAccountErrors = antigravityUsageAccountErrors(antigravityPool);
   const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
 
   const rangeLabel =

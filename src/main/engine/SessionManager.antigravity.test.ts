@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -418,4 +418,403 @@ describe('SessionManager · Antigravity 账号交接', () => {
       }),
     ).toBe(false);
   });
+
+  it('已移除账号槽位在移除事件与冷启动时自动迁移到可用 Pro 槽，并携带本地上下文续聊且不重建已删槽位目录', async () => {
+    const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
+    pool.addSlot(); // slot 5
+    const slot5CredDir = join(state.dir, 'antigravity', 'accounts', 'slot-5', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(slot5CredDir, { recursive: true });
+    writeFileSync(join(slot5CredDir, 'antigravity-oauth-token'), '{}');
+
+    manager = managerWithSettings();
+    const id = 's-removed-slot5';
+    const liveMeta: SessionMeta = {
+      ...fakeMeta(id),
+      modelId: 'gemini-4-hydrogen',
+      effort: 'xhigh',
+      antigravityAccountSlot: 5,
+      engineSessionId: 'conv-on-slot-5',
+      status: 'closed',
+    };
+    mkdirSync(join(state.dir, 'messages'), { recursive: true });
+    writeFileSync(join(state.dir, 'messages', `${id}.json`), JSON.stringify([
+      { kind: 'user', id: 'u-1', turnId: 1, text: '先前的架构讨论', createdAt: 1 },
+      { kind: 'text', id: 'a-1', turnId: 1, text: '上一轮结论', createdAt: 2 },
+    ]));
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+      meta: liveMeta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+
+    // 1) 运行时移除槽 5：自动迁移并清除失效的 engineSessionId、种入历史种子，且不重建 slot-5
+    await pool.removeSlot(5);
+    await vi.waitFor(() => {
+      const m = manager!.metaOf(id);
+      expect(m?.antigravityAccountSlot).toBeDefined();
+      expect(m?.antigravityAccountSlot).not.toBe(5);
+      expect(m?.engineSessionId).toBeUndefined();
+      expect(m?.contextSeed).toContain('先前的架构讨论');
+    });
+    expect(existsSync(join(state.dir, 'antigravity', 'accounts', 'slot-5'))).toBe(false);
+
+    // 2) 冷启动读入仍指向已删槽 5 的 sessions.json：同样自动迁离并种子交接
+    await manager.disposeAll();
+    const sidCold = 's-cold-slot5';
+    writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([
+      {
+        ...fakeMeta(sidCold),
+        modelId: 'gemini-4-hydrogen',
+        antigravityAccountSlot: 5,
+        engineSessionId: 'dead-conv',
+        status: 'closed',
+      },
+    ]));
+    writeFileSync(join(state.dir, 'messages', `${sidCold}.json`), JSON.stringify([
+      { kind: 'user', id: 'u-cold', turnId: 1, text: '冷启动待恢复任务', createdAt: 1 },
+    ]));
+    manager = managerWithSettings();
+    await vi.waitFor(() => {
+      const m = manager!.metaOf(sidCold);
+      expect(m?.antigravityAccountSlot).toBeDefined();
+      expect(m?.antigravityAccountSlot).not.toBe(5);
+      expect(m?.engineSessionId).toBeUndefined();
+      expect(m?.contextSeed).toContain('冷启动待恢复任务');
+    });
+    expect(existsSync(join(state.dir, 'antigravity', 'accounts', 'slot-5'))).toBe(false);
+  });
+
+  it('Pro 掉级在 start()/preparePrompt() 阶段报 antigravity-model-unavailable 时，首包前自动切 Pro 槽并带上下文续跑', async () => {
+    const proOnlyUsage = `
+const fs = require('node:fs');
+const home = process.env.GEMINI_HOME ?? '';
+const isPro = home.includes('slot-3');
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+  ...(isPro ? [
+    { name: 'Claude and GPT models', buckets: [
+      { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+      { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    ] },
+  ] : []),
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(join(state.dir, 'usage.cjs'), proOnlyUsage);
+    const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
+    pool.setActiveSlot(2);
+    manager = managerWithSettings();
+    const id = 's-pro-drop-preturn';
+    const sessionMeta: SessionMeta = {
+      ...fakeMeta(id),
+      modelId: 'gemini-4-hydrogen',
+      effort: 'xhigh',
+      antigravityAccountSlot: 2,
+      engineSessionId: 'conv-slot-2',
+      status: 'closed',
+    };
+    const promptsReceived: Array<{ slot?: number; text: string }> = [];
+    const emitToSession = (ev: EngineEvent) => {
+      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+    };
+
+    vi.spyOn(manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }, 'buildAdapter').mockImplementation(
+      async (m: SessionMeta) => ({
+        commandsReady: Promise.resolve(),
+        async start() {
+          if (m.antigravityAccountSlot === 2) {
+            throw Object.assign(new Error('selected model "gemini-4-hydrogen" is not among the models available to this account'), {
+              code: 'antigravity-model-unavailable',
+            });
+          }
+          return { engineSessionId: `conv-slot-${m.antigravityAccountSlot}` };
+        },
+        async preparePrompt() {},
+        async prompt(text: string) {
+          promptsReceived.push({ slot: m.antigravityAccountSlot, text });
+          emitToSession({ type: 'turn.started', turnId: 1 });
+          emitToSession({ type: 'text.delta', turnId: 1, text: 'recovered on slot 3' });
+          emitToSession({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+          emitToSession({ type: 'session.status', status: 'idle' });
+        },
+        async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+      }),
+    );
+
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+      meta: sessionMeta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+    (manager as unknown as { messageStore: { append: (sid: string, msg: unknown) => void } }).messageStore.append(id, {
+      kind: 'user', id: 'prev-u', turnId: 1, text: '先前的上下文任务', createdAt: 1,
+    });
+
+    await manager.prompt(id, '继续', undefined, 'xhigh', 'user-2');
+
+    expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(3);
+    expect(promptsReceived).toHaveLength(1);
+    expect(promptsReceived[0]?.slot).toBe(3);
+    expect(promptsReceived[0]?.text).toContain('先前的上下文任务');
+    expect(promptsReceived[0]?.text).toContain('继续');
+    // 用户新消息只写一次（未重复发）
+    expect(manager.getMessages(id).filter((m) => m.kind === 'user')).toHaveLength(2);
+  }, 60_000);
+
+  it('switchAntigravityAccount：手动切号只改目标对话槽与本地种子，不改全局 activeSlot 且拦截忙碌/受限/缺 Pro 槽', async () => {
+    manager = managerWithSettings();
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+    });
+    expect(pool.activeSlot).toBe(1);
+
+    const id = 'agy-manual-switch';
+    const otherId = 'agy-other-session';
+    const sessionMeta: SessionMeta = {
+      ...fakeMeta(id),
+      modelId: 'gemini-4-hydrogen',
+      antigravityAccountSlot: 1,
+      engineSessionId: 'conv-old-1',
+      engineSessionCwd: '/repo/a',
+      status: 'idle',
+    };
+    const otherMeta: SessionMeta = {
+      ...fakeMeta(otherId),
+      modelId: 'gemini-3-flash',
+      antigravityAccountSlot: 2,
+      status: 'idle',
+    };
+    const fakeDispose = vi.fn(async () => undefined);
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+      meta: sessionMeta,
+      adapter: { dispose: fakeDispose, cancel: vi.fn(async () => undefined) },
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(otherId, {
+      meta: otherMeta,
+      adapter: undefined,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    (manager as unknown as { messageStore: { append: (sid: string, msg: unknown) => void } }).messageStore.append(id, {
+      kind: 'user',
+      id: 'u-manual-1',
+      turnId: 1,
+      text: '保留这段历史用于手动切号交接',
+      createdAt: 1,
+    });
+
+    const localEvents: EngineEvent[] = [];
+    const forwardedEvents: EngineEvent[] = [];
+    manager.subscribe(id, (ev) => localEvents.push(ev));
+    manager.setEngineEventTap((batch) => {
+      for (const item of batch) {
+        if (item.sessionId === id) forwardedEvents.push(item.event);
+      }
+    });
+
+    // 1. 忙碌中拒绝切号
+    sessionMeta.status = 'running';
+    await expect(manager.switchAntigravityAccount(id, 3)).rejects.toThrow(/进行中|active/);
+    sessionMeta.status = 'idle';
+
+    // 2. 不存在的槽位或非 Antigravity 引擎拒绝
+    await expect(manager.switchAntigravityAccount(id, 99)).rejects.toThrow(/不存在|does not exist/);
+    sessionMeta.engine = 'codex';
+    await expect(manager.switchAntigravityAccount(id, 3)).rejects.toThrow(/仅 Antigravity|only supported/);
+    sessionMeta.engine = 'antigravity';
+
+    // 3. 受限账号 / 缺 Pro 账号拒绝（当前模型 gemini-4-hydrogen）
+    pool.markRestricted(2);
+    await expect(manager.switchAntigravityAccount(id, 2)).rejects.toThrow(/不可用|unavailable/);
+    (pool as unknown as { views: Map<number, unknown> }).views.set(4, {
+      slot: 4,
+      isolated: true,
+      status: 'ready',
+      quota: { queriedAt: Date.now(), windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
+    });
+    await expect(manager.switchAntigravityAccount(id, 4)).rejects.toThrow(/Pro/);
+
+    // 4. 切到健康 Pro 槽 3：停掉旧 idle adapter、播入本地种子、推 session.meta 与系统通知，但不动全局 activeSlot
+    const updated = await manager.switchAntigravityAccount(id, 3);
+    expect(updated.antigravityAccountSlot).toBe(3);
+    expect(updated.engineSessionId).toBeUndefined();
+    expect(updated.contextSeed).toContain('保留这段历史用于手动切号交接');
+    expect(fakeDispose).toHaveBeenCalledTimes(1);
+    expect(pool.activeSlot).toBe(1);
+    expect(manager.metaOf(otherId)?.antigravityAccountSlot).toBe(2);
+    (manager as unknown as { flushBatch: () => void }).flushBatch();
+    expect(localEvents.some((e) => e.type === 'session.status' && e.status === 'closed')).toBe(false);
+    expect(forwardedEvents.some((e) => e.type === 'session.meta' && e.patch.antigravityAccountSlot === 3)).toBe(true);
+    expect(manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('3'))).toBe(true);
+  }, 60_000);
+
+  it('手动切号期间并发 prompt 与排队消息互斥等待；完成后唤醒队列且系统通知失败不回滚已提交槽位', async () => {
+    const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
+    pool.setActiveSlot(1);
+    manager = managerWithSettings();
+    const id = 's-manual-lock';
+    const baseMeta: SessionMeta = {
+      ...fakeMeta(id),
+      modelId: 'gemini-4-hydrogen',
+      antigravityAccountSlot: 1,
+      status: 'idle',
+    };
+    mkdirSync(join(state.dir, 'messages'), { recursive: true });
+    writeFileSync(join(state.dir, 'messages', `${id}.json`), JSON.stringify([
+      { kind: 'user', id: 'u-lock', turnId: 1, text: '先前的上下文问题', createdAt: 1 },
+    ]));
+
+    let resolveDispose!: () => void;
+    let markDisposing!: () => void;
+    const disposeEntered = new Promise<void>((resolve) => {
+      markDisposing = resolve;
+    });
+    const disposeGate = new Promise<void>((resolve) => {
+      resolveDispose = resolve;
+    });
+
+    const first: FacetedEngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'conv-old' }; },
+      async prompt() {},
+      async cancel() {},
+      async setModel() {},
+      async setMode() {},
+      async setPlanMode() {},
+      answerPermission() {},
+      async dispose() {
+        markDisposing();
+        await disposeGate;
+      },
+    };
+    const emitToSession = (ev: EngineEvent) => {
+      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+    };
+    const promptsOnNewSlot: string[] = [];
+    const second: FacetedEngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'conv-slot-3' }; },
+      async prompt(text: string) {
+        promptsOnNewSlot.push(text);
+        const turnId = promptsOnNewSlot.length;
+        emitToSession({ type: 'turn.started', turnId });
+        emitToSession({ type: 'text.delta', turnId, text: 'ok' });
+        emitToSession({ type: 'turn.ended', turnId, stopReason: 'end_turn', durationMs: 5 });
+        emitToSession({ type: 'session.status', status: 'idle' });
+      },
+      async cancel() {},
+      async setModel() {},
+      async setMode() {},
+      async setPlanMode() {},
+      answerPermission() {},
+      async dispose() {},
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+      meta: baseMeta, adapter: first, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+    vi.spyOn(manager as unknown as { buildAdapter: () => Promise<EngineAdapter> }, 'buildAdapter').mockResolvedValue(second);
+    vi.spyOn(manager, 'appendSystemText').mockRejectedValueOnce(new Error('disk full'));
+
+    const switchPromise = manager.switchAntigravityAccount(id, 3);
+    await disposeEntered;
+
+    // 交接在途：并发 prompt 与排队消息必须被锁住等待，不得在新槽交接完成前执行
+    const promptPromise = manager.prompt(id, '并发补发消息');
+    manager.outboxEnqueue({ sessionId: id, id: 'q-manual-lock', text: '排队后续消息' });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(promptsOnNewSlot).toEqual([]);
+    expect(manager.outboxList(id).map((q) => q.text)).toEqual(['排队后续消息']);
+
+    resolveDispose();
+    const updated = await switchPromise;
+    expect(updated.antigravityAccountSlot).toBe(3);
+    await promptPromise;
+    await vi.waitFor(() => {
+      expect(manager!.outboxList(id)).toEqual([]);
+      expect(promptsOnNewSlot.length).toBe(2);
+    });
+    expect(promptsOnNewSlot.some((t) => t.includes('并发补发消息'))).toBe(true);
+    expect(promptsOnNewSlot[1]).toBe('排队后续消息');
+    expect(pool.activeSlot).toBe(1);
+  }, 60_000);
+
+  it('手动切号与槽位移除自动迁移共享互斥锁：reconcile 等待在途切号后跳过已被切走的新槽位且不改全局 activeSlot', async () => {
+    const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
+    pool.setActiveSlot(1);
+    manager = managerWithSettings();
+    const id = 's-manual-vs-remove';
+    const baseMeta: SessionMeta = {
+      ...fakeMeta(id),
+      modelId: 'gemini-4-hydrogen',
+      antigravityAccountSlot: 4,
+      status: 'idle',
+    };
+    let resolveSeed!: () => void;
+    let markSeedEntered!: () => void;
+    const seedEntered = new Promise<void>((resolve) => {
+      markSeedEntered = resolve;
+    });
+    const seedGate = new Promise<void>((resolve) => {
+      resolveSeed = resolve;
+    });
+    const first: FacetedEngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'conv-4' }; },
+      async prompt() {},
+      async cancel() {},
+      async setModel() {},
+      async setMode() {},
+      async setPlanMode() {},
+      answerPermission() {},
+      async dispose() {},
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+      meta: baseMeta, adapter: first, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+    const seedHost = manager as unknown as {
+      seedHistoryFor: (sid: string, opts?: { replayOriginal?: boolean }) => Promise<{ wrote: boolean }>;
+    };
+    const origSeed = seedHost.seedHistoryFor.bind(manager);
+    vi.spyOn(seedHost, 'seedHistoryFor').mockImplementationOnce(async (sid, opts) => {
+      markSeedEntered();
+      await seedGate;
+      return await origSeed(sid, opts);
+    });
+
+    const manualPromise = manager.switchAntigravityAccount(id, 3);
+    await seedEntered;
+
+    // 手动切号已拿到独占锁但尚未提交新槽位（仍为 4）时，并发移除旧槽 4：
+    // 自动迁移必须 await pending 等待在途切号完成，并在恢复后重新判定跳过，不得改写槽 3 或全局 activeSlot
+    const runtimeLifecycle = (
+      manager as unknown as {
+        runtimeLifecycle: { reconcileInvalidatedAntigravitySlot: (slot: number, reason: 'removed' | 'logged-out') => Promise<void> };
+      }
+    ).runtimeLifecycle;
+    const origReconcile = runtimeLifecycle.reconcileInvalidatedAntigravitySlot.bind(runtimeLifecycle);
+    let reconcilePromise: Promise<void> | undefined;
+    let reconcileDone = false;
+    vi.spyOn(runtimeLifecycle, 'reconcileInvalidatedAntigravitySlot').mockImplementation((slot, reason) => {
+      reconcilePromise = origReconcile(slot, reason).finally(() => {
+        reconcileDone = true;
+      });
+      return reconcilePromise;
+    });
+
+    await pool.removeSlot(4);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(reconcilePromise).toBeDefined();
+    expect(reconcileDone).toBe(false);
+
+    resolveSeed();
+    await manualPromise;
+    await reconcilePromise;
+    expect(reconcileDone).toBe(true);
+    expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(3);
+    expect(pool.activeSlot).toBe(1);
+  }, 60_000);
 });

@@ -291,6 +291,10 @@ export function foldSessionRuntime(
         patch.thinking = undefined;
         patch.modes = undefined;
         dirty = true;
+      } else if ('antigravityAccountSlot' in event.patch) {
+        patch.models = undefined;
+        patch.thinking = undefined;
+        dirty = true;
       } else if (state.models && typeof event.patch.modelId === 'string') {
         patch.models = { ...state.models, current: event.patch.modelId };
         dirty = true;

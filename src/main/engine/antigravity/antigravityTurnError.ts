@@ -17,11 +17,36 @@ const NOOP_QUOTA_CLASSIFIER: AntigravityQuotaClassifier = {
   classifyAccountError: () => 'unavailable',
 };
 
+const MODEL_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
+  /selected model\b.*\bnot among the models available/i,
+  /model\b.*\bnot in the user'?s model dropdown/i,
+  /failed to resolve model\b.*\bmodel not found/i,
+  /\bunknown model\b/i,
+  /\bmodel\b[^\n]*(?:is not available|not available to this account|not supported for this account|not eligible|requires?\b[^\n]*(?:pro|subscription|upgrade))/i,
+  /\bthinking level\b[^\n]*\bis not offered for model\b/i,
+  /\bthinking level\b[^\n]*\bis not available without an active model\b/i,
+];
+
+/** 错误文本是否明确表示「目标模型在当前账号不可用」（如 Pro 会员掉落 / 模型不在可用列表 / 思考档失配回落）。 */
+export function isAntigravityModelUnavailableDetail(detail: string): boolean {
+  return MODEL_UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(detail));
+}
+
+/** 异常对象或其文案是否代表当前账号无法运行目标模型（含 `.code === 'antigravity-model-unavailable'` 标记）。 */
+export function isAntigravityModelUnavailableError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'antigravity-model-unavailable') {
+    return true;
+  }
+  const detail = error instanceof Error ? error.message : String(error);
+  return isAntigravityModelUnavailableDetail(detail);
+}
+
 export interface AntigravityTurnError {
   message: string;
   code?: string;
   transient?: boolean;
   quotaExhausted?: boolean;
+  modelUnavailable?: boolean;
 }
 
 export function classifyAntigravityTurnError(
@@ -55,6 +80,17 @@ export function classifyAntigravityTurnError(
       ),
       code: 'antigravity-quota-exhausted',
       quotaExhausted: true,
+    };
+  }
+  if (isAntigravityModelUnavailableDetail(detail)) {
+    return {
+      message: L(
+        `Antigravity 当前账号不支持所选模型或思考深度（可能 Pro 会员已失效）：${detail}`,
+        `Antigravity current account does not support the requested model or thinking level (Pro membership may have expired): ${detail}`,
+      ),
+      code: 'antigravity-model-unavailable',
+      transient: false,
+      modelUnavailable: true,
     };
   }
   if (/rate limit|429/i.test(detail)) {

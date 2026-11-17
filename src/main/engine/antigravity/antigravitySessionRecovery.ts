@@ -23,7 +23,17 @@ export function createAntigravitySessionRecovery(deps: {
       return !!meta && deps.enabled(meta) && deps.accountPool.multiAccountSupported();
     },
     multiAccountSupported: () => deps.accountPool.multiAccountSupported(),
-    findFailover: (slot, modelId) => deps.accountPool.findFailover(slot, modelId),
+    findFailover: (slot, modelId, context) => deps.accountPool.findFailover(slot, modelId, context),
+    ...(deps.accountPool.hasSlot ? { hasSlot: (slot) => deps.accountPool.hasSlot!(slot) } : {}),
+    ...(deps.accountPool.isLoggedOut ? { isLoggedOut: (slot) => deps.accountPool.isLoggedOut!(slot) } : {}),
+    ...(deps.accountPool.isSlotUsable ? { isSlotUsable: (slot) => deps.accountPool.isSlotUsable!(slot) } : {}),
+    ...(deps.accountPool.pickUsableSlot ? { pickUsableSlot: (options) => deps.accountPool.pickUsableSlot!(options) } : {}),
+    ...(deps.accountPool.noteModelUnavailable ? { noteModelUnavailable: (slot, modelId) => deps.accountPool.noteModelUnavailable!(slot, modelId) } : {}),
+    ...(deps.accountPool.isSlotModelUnavailable
+      ? { isSlotModelUnavailable: (slot, modelId) => deps.accountPool.isSlotModelUnavailable!(slot, modelId) }
+      : {}),
+    ...(deps.accountPool.slotEmail ? { slotEmail: (slot) => deps.accountPool.slotEmail!(slot) } : {}),
+    ...(deps.accountPool.onSlotInvalidated ? { onSlotInvalidated: (listener) => deps.accountPool.onSlotInvalidated!(listener) } : {}),
     cancelProbe: async (slot) => {
       await deps.accountPool.cancelUsage(slot);
     },

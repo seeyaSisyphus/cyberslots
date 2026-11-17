@@ -13,7 +13,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { ClientSideConnection } from '@agentclientprotocol/sdk';
+import { createFakeAntigravityAcpProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 import { getAntigravityCatalog } from './antigravityCatalog';
 import { warmAntigravityCatalog } from './antigravityCatalogProbe';
@@ -76,25 +76,25 @@ function fakeProcess(options: FakeProcessOptions = {}): AntigravityAcpProcess {
             id: 'model',
             name: 'Model',
             category: 'model',
-            type: 'select',
-            currentValue: models.at(-1),
+            type: 'select' as const,
+            currentValue: models.at(-1) ?? '',
             options: models.map((slug) => ({ value: slug, name: slug })),
           }]),
       {
         id: 'thought_level',
         name: 'Thinking',
         category: 'thought_level',
-        type: 'select',
-        currentValue: efforts.includes('medium') ? 'medium' : efforts[0],
+        type: 'select' as const,
+        currentValue: (efforts.includes('medium') ? 'medium' : efforts[0]) ?? '',
         options: efforts.map((value) => ({ value, name: value })),
       },
     ],
     models: {
-      currentModelId: advertised.at(-1),
+      currentModelId: advertised.at(-1) ?? '',
       availableModels: advertised.map((slug) => ({ modelId: slug, name: options.variantNames?.[slug] ?? slug })),
     },
   };
-  const connection = {
+  return createFakeAntigravityAcpProcess({
     initialize: async () => ({ protocolVersion: 1 }),
     newSession: async () => {
       if (options.newSessionGate) await options.newSessionGate;
@@ -109,20 +109,14 @@ function fakeProcess(options: FakeProcessOptions = {}): AntigravityAcpProcess {
         ...session,
         configOptions: session.configOptions.map((option) =>
           option.id === 'thought_level'
-            ? { ...option, currentValue, options: loadedEfforts.map((value) => ({ value, name: value })) }
+            ? { ...option, currentValue: currentValue ?? '', options: loadedEfforts.map((value) => ({ value, name: value })) }
             : option
         ),
       };
     },
     setSessionConfigOption: async () => ({ configOptions: session.configOptions }),
     closeSession: async () => ({}),
-  };
-  return {
-    connection: connection as unknown as ClientSideConnection,
-    pid: undefined,
-    stderrTail: [],
-    dispose: async () => undefined,
-  };
+  });
 }
 
 describe('warmAntigravityCatalog · 并发探测按 catalogKey 隔离', () => {

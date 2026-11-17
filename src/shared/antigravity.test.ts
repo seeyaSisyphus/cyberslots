@@ -6,10 +6,18 @@ import {
   antigravityAccountRowActions,
   antigravityCanonicalModelId,
   antigravityEffortFromModelId,
+  antigravityModelKey,
+  antigravityModelRequiresPro,
   antigravityMultiAccountSupported,
+  antigravityQuotaCandidatePenalty,
   antigravityQuotaExtraHigherChannels,
+  antigravityQuotaHasProChannels,
   antigravityQuotaLacksChannel,
+  antigravityQuotaLacksModelAccess,
+  antigravityQuotaLacksProChannels,
   antigravityQuotaTone,
+  antigravitySessionSwitchOptions,
+  antigravityUsageAccountErrors,
   antigravityVisibleAccounts,
   groupOmpQuotaWindows,
   isAntigravityAccountSlot,
@@ -402,6 +410,54 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(antigravityQuotaExtraHigherChannels(proAccount, 'argon')).toBe(0);
   });
 
+  it('Pro 模型识别与 Pro 优先级代价值：hydrogen/argon/claude 优先留驻 Pro 账号，flash 仍消耗纯 Gemini 号', () => {
+    expect(antigravityModelRequiresPro('gemini-4-hydrogen')).toBe(true);
+    expect(antigravityModelRequiresPro('gemini-4-hydrogen-xhigh')).toBe(true);
+    expect(antigravityModelRequiresPro('gemini-4-argon')).toBe(true);
+    expect(antigravityModelRequiresPro('claude-sonnet-4-6')).toBe(true);
+    expect(antigravityModelRequiresPro('gemini-3.8-flash')).toBe(false);
+
+    const freeAccount = {
+      queriedAt: 1,
+      windows: [{ channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 }],
+    };
+    const proNoArgon = {
+      queriedAt: 1,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+      ],
+    };
+    const proFull = {
+      queriedAt: 1,
+      windows: [
+        ...proNoArgon.windows,
+        { channel: 'argon' as const, window: 'weekly' as const, remainingFraction: 1 },
+      ],
+    };
+
+    expect(antigravityQuotaHasProChannels(freeAccount)).toBe(false);
+    expect(antigravityQuotaLacksProChannels(freeAccount)).toBe(true);
+    expect(antigravityQuotaHasProChannels(proNoArgon)).toBe(true);
+    expect(antigravityQuotaLacksProChannels(proNoArgon)).toBe(false);
+    expect(antigravityQuotaLacksProChannels(undefined)).toBe(false);
+
+    // gemini-4-hydrogen 优先 Pro 号（先 thirdParty，再含 argon），未知账号居中，明确免费号垫底
+    expect(antigravityQuotaCandidatePenalty(proNoArgon, 'gemini-4-hydrogen')).toBeLessThan(
+      antigravityQuotaCandidatePenalty(proFull, 'gemini-4-hydrogen'),
+    );
+    expect(antigravityQuotaCandidatePenalty(proFull, 'gemini-4-hydrogen')).toBeLessThan(
+      antigravityQuotaCandidatePenalty(undefined, 'gemini-4-hydrogen'),
+    );
+    expect(antigravityQuotaCandidatePenalty(undefined, 'gemini-4-hydrogen')).toBeLessThan(
+      antigravityQuotaCandidatePenalty(freeAccount, 'gemini-4-hydrogen'),
+    );
+    // gemini-3.8-flash 仍先消耗纯 Gemini 免费号，保护 Pro 号
+    expect(antigravityQuotaCandidatePenalty(freeAccount, 'gemini-3.8-flash')).toBeLessThan(
+      antigravityQuotaCandidatePenalty(proNoArgon, 'gemini-3.8-flash'),
+    );
+  });
+
   it('OmpQuota 共享派生 helper：木桶最小值、健康三态、通道短/全名、周窗判断与分组排序', () => {
     expect(ompWindowPercent({ remainingFraction: undefined })).toBeUndefined();
     expect(ompWindowPercent({ remainingFraction: Number.NaN })).toBeUndefined();
@@ -449,5 +505,189 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(grouped.map((g) => g.channel)).toEqual(['claude', 'gemini', 'gemini-argon']);
     expect(grouped[0]?.channelLabel).toBe('Claude / GPT');
     expect(grouped[1]?.windows).toHaveLength(2);
+  });
+
+  it('antigravitySessionSwitchOptions：单账号隐藏；Pro 模型禁选已坐实免费号且按可用性排序', () => {
+    const unisolated: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: false,
+      accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready' }],
+    };
+    expect(antigravitySessionSwitchOptions(unisolated, 1, 'gemini-4-hydrogen')).toEqual([]);
+
+    const multi: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1_700_000_000_000,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'free-current@example.com',
+          quota: {
+            queriedAt: 1,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
+          },
+        },
+        { slot: 2, isolated: true, configured: true, status: 'unknown', email: 'pending@example.com' },
+        {
+          slot: 3,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'pro@example.com',
+          quota: {
+            queriedAt: 1,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 0.9 },
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+        {
+          slot: 4,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'other-free@example.com',
+          quota: {
+            queriedAt: 1,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
+          },
+        },
+        { slot: 5, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 6, isolated: true, configured: true, status: 'restricted', email: 'banned@example.com' },
+      ],
+    };
+
+    const hydrogenOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-4-hydrogen');
+    // 顺序：Pro 可选(3) -> 未知未查完(2) -> 当前绑定槽(1) -> 缺Pro免费/未登录/受限(4,5,6)
+    expect(hydrogenOpts.map((o) => o.slot)).toEqual([3, 2, 1, 4, 5, 6]);
+    expect(hydrogenOpts.find((o) => o.slot === 3)).toMatchObject({
+      selectable: true,
+      hasPro: true,
+      proMissingForModel: false,
+      current: false,
+    });
+    expect(hydrogenOpts.find((o) => o.slot === 2)).toMatchObject({
+      selectable: true,
+      hasPro: undefined,
+      proMissingForModel: false,
+    });
+    expect(hydrogenOpts.find((o) => o.slot === 1)).toMatchObject({
+      current: true,
+      selectable: false,
+      proMissingForModel: true,
+      disabledReason: 'current',
+    });
+    expect(hydrogenOpts.find((o) => o.slot === 4)).toMatchObject({
+      selectable: false,
+      hasPro: false,
+      proMissingForModel: true,
+      disabledReason: 'pro-missing',
+    });
+    expect(hydrogenOpts.find((o) => o.slot === 5)?.disabledReason).toBe('auth-required');
+    expect(hydrogenOpts.find((o) => o.slot === 6)?.disabledReason).toBe('restricted');
+
+    // 普通 Gemini 模型允许切到其他已登录免费号
+    const flashOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-3-flash');
+    const slot4Flash = flashOpts.find((o) => o.slot === 4);
+    expect(slot4Flash).toMatchObject({
+      selectable: true,
+      proMissingForModel: false,
+    });
+    expect(slot4Flash?.disabledReason).toBeUndefined();
+  });
+
+  it('antigravityModelKey 保留模型名内嵌等级（如 gpt-oss-120b-medium），仅剥离外挂思考后缀', () => {
+    expect(antigravityModelKey('gpt-oss-120b-medium')).toBe('gpt-oss-120b-medium');
+    expect(antigravityModelKey('gpt-oss-120b-medium-high')).toBe('gpt-oss-120b-medium');
+    expect(antigravityModelKey('gemini-4-hydrogen-high')).toBe('gemini-4-hydrogen');
+  });
+
+  it('antigravityQuotaLacksModelAccess 与 antigravitySessionSwitchOptions 按目标模型精确校验通道权限（channel-missing）', () => {
+    const thirdPartyOnlyQuota = {
+      queriedAt: 1,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 0.9 },
+      ],
+    };
+    const argonOnlyQuota = {
+      queriedAt: 1,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'argon' as const, window: 'weekly' as const, remainingFraction: 0.8 },
+      ],
+    };
+    expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'gemini-4-argon')).toBe(true);
+    expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'claude-opus-4-6')).toBe(false);
+    expect(antigravityQuotaLacksModelAccess(argonOnlyQuota, 'claude-opus-4-6')).toBe(true);
+    expect(antigravityQuotaLacksModelAccess(argonOnlyQuota, 'gemini-4-argon')).toBe(false);
+
+    const proSplitPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          quota: { queriedAt: 1, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
+        },
+        { slot: 2, isolated: true, configured: true, status: 'ready', quota: thirdPartyOnlyQuota },
+        { slot: 3, isolated: true, configured: true, status: 'ready', quota: argonOnlyQuota },
+      ],
+    };
+
+    const argonOpts = antigravitySessionSwitchOptions(proSplitPool, 1, 'gemini-4-argon');
+    expect(argonOpts.find((o) => o.slot === 2)).toMatchObject({
+      selectable: false,
+      proMissingForModel: false,
+      channelMissingForModel: true,
+      disabledReason: 'channel-missing',
+    });
+    expect(argonOpts.find((o) => o.slot === 3)).toMatchObject({
+      selectable: true,
+      proMissingForModel: false,
+    });
+
+    const claudeOpts = antigravitySessionSwitchOptions(proSplitPool, 1, 'claude-opus-4-6');
+    expect(claudeOpts.find((o) => o.slot === 3)).toMatchObject({
+      selectable: false,
+      proMissingForModel: false,
+      channelMissingForModel: true,
+      disabledReason: 'channel-missing',
+    });
+    expect(claudeOpts.find((o) => o.slot === 2)).toMatchObject({
+      selectable: true,
+      proMissingForModel: false,
+    });
+  });
+
+  it('antigravityUsageAccountErrors 过滤未配置/已退出登录槽位（configured === false），保留已配置槽位的真实报错', () => {
+    const out = antigravityUsageAccountErrors({
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'error', error: 'host offline' },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'auth-required',
+          error: 'quota timeout',
+          quota: { queriedAt: 1, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.5 }] },
+        },
+        { slot: 5, isolated: true, configured: false, status: 'error', error: 'authentication failed or timed out' },
+      ],
+    });
+    expect(out.map((a) => a.slot)).toEqual([1, 2]);
   });
 });

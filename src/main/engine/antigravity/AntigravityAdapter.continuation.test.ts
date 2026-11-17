@@ -692,9 +692,10 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     expect(of(events, 'text.delta').some((e) => e.text === '全部静态门禁与定向测试均已通过。')).toBe(true);
     expect(of(events, 'background.status').at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
 
-    // 3) 下一轮用户发消息前自动发 session/load 同步游标，防止 agy 把转录回合重放到新回合。
+    // 3) 下一轮用户发消息前优先发无回放的 session/resume 同步游标，避免 session/load 异步重放污染新回合。
     await h.adapter.prompt('继续下一步');
-    expect(h.requests().some((r) => r.method === 'session/load')).toBe(true);
+    expect(h.requests().some((r) => r.method === 'session/resume')).toBe(true);
+    expect(h.requests().some((r) => r.method === 'session/load')).toBe(false);
     expect(violations).toEqual([]);
   });
 
@@ -1144,6 +1145,279 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
       content: { background: false, exitCode: 0 },
     });
     expect(of(h.events, 'background.status').at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+  });
+
+  it('preparePrompt 预同步期（含后台挂账）抵达的零星 chunk 不得抢先自起回合与后续 prompt 撞号', async () => {
+    const h = createAntigravityHarness({
+      adapter: { replayQuietMs: { initialQuietMs: 30, activeQuietMs: 60, maxSettleMs: 400 } },
+      responseHandler: `
+        if (message.method === 'initialize') {
+          result(message.id, {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true },
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.3' },
+            authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+          });
+          continue;
+        }
+        if (message.method === 'session/load') {
+          setTimeout(() => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'PRE_PROMPT_STALE_THOUGHT' } }), 5);
+          setTimeout(() => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'PRE_PROMPT_STALE_THOUGHT_POST_SETTLE' } }), 85);
+          setTimeout(() => result(message.id, { configOptions: [] }), 25);
+          continue;
+        }
+      `,
+      promptHandler: `
+        if (promptCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'call_bg_prep', kind: 'execute', title: 'sleep 10', status: 'in_progress' });
+          result(message.id, { stopReason: 'end_turn' });
+          continue;
+        }
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REAL_PROMPT_2' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    // 使 turn 1 带着后台命令挂账 + transcript cursor 待同步标志结束（贴合 247ed6cb 现场）
+    await h.adapter.prompt('first');
+    (h.adapter as unknown as { needsTranscriptCursorSync: boolean }).needsTranscriptCursorSync = true;
+    const bg = (h.adapter as unknown as {
+      background: {
+        register: (key?: string) => boolean;
+        settle: (opts: { key?: string; onUnderflow: 'compensate' | 'ignore' }) => boolean;
+      };
+    }).background;
+    bg.register('bg-1');
+    bg.settle({ key: 'bg-1', onUnderflow: 'compensate' });
+
+    await (h.adapter as unknown as { preparePrompt: (effort?: string) => Promise<void> }).preparePrompt();
+    // 超过 replay settle 50ms 窗口、进入 prompt() 前的空窗仍必须被 promptPreparing 拦截
+    await new Promise((r) => setTimeout(r, 100));
+    await h.adapter.prompt('second');
+
+    expect(of(h.events, 'thinking.delta').some((e) => e.text.includes('PRE_PROMPT_STALE_THOUGHT'))).toBe(false);
+    expect(of(h.events, 'turn.started')).toHaveLength(2);
+    expect(of(h.events, 'turn.ended')).toHaveLength(2);
+    expect(of(h.events, 'text.delta').some((e) => e.text === 'REAL_PROMPT_2')).toBe(true);
+  });
+
+  it('cancel 调用后即使 PromptResponse 尚未返回，新正文/思考/新工具帧也必须立即抑制', async () => {
+    const h = createAntigravityHarness({
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'BEFORE_CANCEL' } });
+      `,
+      responseHandler: `
+        if (message.method === 'session/cancel') {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RESIDUAL_AFTER_CANCEL' } });
+          update({ sessionUpdate: 'tool_call', toolCallId: 'new-junk-tool', kind: 'execute', title: 'junk', status: 'in_progress' });
+          setTimeout(() => result(lastPromptId, { stopReason: 'cancelled' }), 25);
+          continue;
+        }
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    const turn = h.adapter.prompt('run');
+    await waitFor(() => of(h.events, 'text.delta').some((e) => e.text === 'BEFORE_CANCEL'));
+    await h.adapter.cancel();
+    await turn;
+
+    expect(of(h.events, 'text.delta').map((e) => e.text).join('')).toBe('BEFORE_CANCEL');
+    expect(of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'new-junk-tool')).toBe(false);
+  });
+
+  it('并发 preparePrompt(tok-a / tok-b) 仅取消旧 token 时，不得误释新 token 的 promptPreparing 抑制窗口', async () => {
+    const h = createAntigravityHarness({
+      adapter: { replayQuietMs: { initialQuietMs: 0, activeQuietMs: 0, maxSettleMs: 0 } },
+      responseHandler: `
+        if (message.method === 'session/resume' || message.method === 'session/load') {
+          setTimeout(() => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'MUST_SUPPRESS_DURING_TOK_B' } }), 45);
+          setTimeout(() => result(message.id, { configOptions: [] }), 15);
+          continue;
+        }
+      `,
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REAL_PROMPT_B' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    const prepAdapter = h.adapter as unknown as {
+      needsTranscriptCursorSync: boolean;
+      preparePrompt: (effort?: string, token?: string) => Promise<void>;
+      cancelPreparedPrompt: (token?: string) => void;
+    };
+    prepAdapter.needsTranscriptCursorSync = true;
+    await prepAdapter.preparePrompt(undefined, 'tok-a');
+    await prepAdapter.preparePrompt(undefined, 'tok-b');
+    // 取消旧 token，新 token 'tok-b' 必须仍持有抑制窗口
+    prepAdapter.cancelPreparedPrompt('tok-a');
+    // 若再重复取消 'tok-a' 应为幂等 no-op
+    prepAdapter.cancelPreparedPrompt('tok-a');
+    await new Promise((r) => setTimeout(r, 60));
+    await h.adapter.prompt('run-b');
+
+    expect(of(h.events, 'thinking.delta').some((e) => e.text.includes('MUST_SUPPRESS_DURING_TOK_B'))).toBe(false);
+    expect(of(h.events, 'text.delta').some((e) => e.text === 'REAL_PROMPT_B')).toBe(true);
+  });
+
+  it('退回 session/load 时即使回放帧在 RPC 返回后持续超过 100ms（含既有 toolCallId），新 prompt 仍须等待回放静默后再起跑且零污染', async () => {
+    const h = createAntigravityHarness({
+      adapter: { replayQuietMs: { initialQuietMs: 30, activeQuietMs: 80, maxSettleMs: 800 } },
+      responseHandler: `
+        if (message.method === 'initialize') {
+          result(message.id, {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true },
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.3' },
+            authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+          });
+          continue;
+        }
+        if (message.method === 'session/load') {
+          // 模拟 agy 真实行为：session/load 15ms 即返回，但历史 replay 流持续 120ms+。
+          setTimeout(() => result(message.id, { configOptions: state.configOptions }), 15);
+          setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REPLAY_OLD_TEXT' } }), 25);
+          setTimeout(() => update({ sessionUpdate: 'tool_call_update', toolCallId: 'old_tool_1', status: 'completed', rawOutput: { output: 'REPLAY_EXISTING_TOOL' } }), 65);
+          setTimeout(() => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'REPLAY_OLD_THINK' } }), 70);
+          setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '直接拒绝（迟到重放尾巴）' } }), 115);
+          continue;
+        }
+      `,
+      promptHandler: `
+        if (promptCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'old_tool_1', kind: 'execute', title: 'echo init', status: 'completed', rawInput: { CommandLine: 'echo init' } });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'FIRST_TURN_直接拒绝' } });
+          result(message.id, { stopReason: 'end_turn' });
+          continue;
+        }
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'SECOND_TURN_CLEAN' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    await h.adapter.prompt('第一轮问题');
+
+    // 模拟此前曾走过转录同步标记；紧接着发起第二轮真实用户问题。
+    (h.adapter as unknown as { needsTranscriptCursorSync: boolean }).needsTranscriptCursorSync = true;
+    await h.adapter.prompt('现在能对标chrome devtools了吗');
+
+    const deltas = of(h.events, 'text.delta').map((e) => e.text).join('');
+    const thoughts = of(h.events, 'thinking.delta').map((e) => e.text).join('');
+    expect(deltas).toBe('FIRST_TURN_直接拒绝SECOND_TURN_CLEAN');
+    expect(thoughts).toBe('');
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'old_tool_1')).toHaveLength(1);
+    expect(of(h.events, 'turn.started').map((e) => e.turnId)).toEqual([1, 2]);
+    expect(of(h.events, 'turn.ended').map((e) => e.turnId)).toEqual([1, 2]);
+
+    const loadIdx = h.requests().findIndex((r) => r.method === 'session/load');
+    const secondPromptIdx = h.requests().map((r) => r.method).lastIndexOf('session/prompt');
+    expect(loadIdx).toBeGreaterThan(-1);
+    expect(secondPromptIdx).toBeGreaterThan(loadIdx);
+  });
+
+  it('转录尾随在 finishTranscriptTurn 前被用户新 prompt 打断时，仍同步游标避免漏账重放', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-tx-preempt-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const txFile = join(logsDir, 'transcript_full.jsonl');
+    writeFileSync(txFile, '', 'utf8');
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        if (promptCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'call_bg_preempt', kind: 'execute', title: 'sleep 3', status: 'in_progress', rawInput: { CommandLine: 'sleep 3' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'call_bg_preempt', status: 'in_progress' });
+          result(message.id, { stopReason: 'end_turn' });
+          continue;
+        }
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'USER_TURN_CLEAN' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+    await h.adapter.start();
+    const firstTurn = h.adapter.prompt('启动后台任务');
+    writeFileSync(
+      txFile,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 3', WaitMsBeforeAsync: 500 } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Background command started (id=cmd_preempt).',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    await firstTurn;
+
+    // 写入尚未出现终局结论的中间转录步骤（watcher 会消费并自起/挂起，但 finishTranscriptTurn 尚未触发）。
+    appendFileSync(
+      txFile,
+      [
+        JSON.stringify({
+          step_index: 3,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: 'Background command finished (id=cmd_preempt, exit_code=0).',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thinking: 'PREEMPTED_THOUGHT',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo mid' } }],
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    await waitFor(() => of(h.events, 'turn.started').length === 2);
+
+    // 用户直接发起第二轮提问打断进行中的转录接续。
+    await h.adapter.prompt('打断并提问');
+    const methods = h.requests().map((r) => r.method);
+    const secondPromptIdx = methods.lastIndexOf('session/prompt');
+    const resumeIdx = methods.lastIndexOf('session/resume');
+    expect(resumeIdx).toBeGreaterThan(-1);
+    expect(resumeIdx).toBeLessThan(secondPromptIdx);
+    expect(methods.filter((m) => m === 'session/load')).toHaveLength(0);
+    expect(of(h.events, 'text.delta').at(-1)?.text).toBe('USER_TURN_CLEAN');
+  });
+
+  it('respawnForPermissions 优先走 session/resume 恢复会话而不触发 session/load 回放', async () => {
+    const h = createAntigravityHarness({
+      adapter: { permissionMode: 'yolo' },
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    await h.adapter.prompt('先跑一轮');
+    await h.adapter.setMode('default');
+    const methods = h.requests().map((r) => r.method);
+    expect(methods).toContain('session/resume');
+    expect(methods).not.toContain('session/load');
   });
 
   it('yolo 模式唤醒后中段出现 ask_question 时接管 continuation prompt 并弹出提问卡完成回答', async () => {

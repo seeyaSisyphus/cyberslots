@@ -38,6 +38,26 @@ export function isAntigravityAccountSlot(value: unknown): value is AntigravityAc
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= ANTIGRAVITY_MAX_SLOT_ID;
 }
 
+/** 模型是否仅 Pro / 高阶订阅账号可用（`argon`、`thirdParty` 或 `hydrogen` / `orchestrator` 系列）。 */
+export function antigravityModelRequiresPro(modelId: string): boolean {
+  const channel = antigravityChannelForModel(modelId);
+  if (channel === 'argon' || channel === 'thirdParty') return true;
+  const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
+  return id.includes('hydrogen') || id.includes('orchestrator');
+}
+
+const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh)$/i;
+const ANTIGRAVITY_CANONICAL_SUFFIX_MODELS = /^gpt-oss-\d+[a-z]*-(low|medium|high|xhigh)$/i;
+const ANTIGRAVITY_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const;
+
+/** 归一化模型 key（忽略大小写与 vendor 前缀），用于跨处可用性登记与匹配；保留基名自带后缀的型号（如 `gpt-oss-120b-medium`）。 */
+export function antigravityModelKey(modelId: string): string {
+  const base = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
+  if (ANTIGRAVITY_CANONICAL_SUFFIX_MODELS.test(base)) return base;
+  const match = ANTIGRAVITY_EFFORT_SUFFIX.exec(base);
+  return match?.[1] ?? base;
+}
+
 /** 账号已有 `/usage` 额度桶但完全不含目标模型通道（如纯 Gemini 免费号没有 `thirdParty` / `argon` 桶）。 */
 export function antigravityQuotaLacksChannel(
   quota: AntigravityAccountQuotaView | undefined,
@@ -45,6 +65,33 @@ export function antigravityQuotaLacksChannel(
 ): boolean {
   if (!quota || quota.windows.length === 0 || channel === 'unknown') return false;
   return !quota.windows.some((item) => item.channel === channel);
+}
+
+/** 账号 `/usage` 额度桶是否包含 Pro 专属通道（`thirdParty` / `argon`）。 */
+export function antigravityQuotaHasProChannels(
+  quota: AntigravityAccountQuotaView | undefined,
+): boolean {
+  if (!quota || quota.windows.length === 0) return false;
+  return quota.windows.some((item) => item.channel === 'thirdParty' || item.channel === 'argon');
+}
+
+/** 账号已有 `/usage` 额度桶但完全不含任何 Pro 专属通道（即已坐实降级为免费 Gemini 账号）。 */
+export function antigravityQuotaLacksProChannels(
+  quota: AntigravityAccountQuotaView | undefined,
+): boolean {
+  if (!quota || quota.windows.length === 0) return false;
+  return !antigravityQuotaHasProChannels(quota);
+}
+
+/** 校验账号已拉取的 `/usage` 是否明确不支持目标模型（缺模型所属具体通道或缺少 Pro 通道）。 */
+export function antigravityQuotaLacksModelAccess(
+  quota: AntigravityAccountQuotaView | undefined,
+  modelId: string | undefined,
+): boolean {
+  if (!modelId || !quota || quota.windows.length === 0) return false;
+  const channel = antigravityChannelForModel(modelId);
+  if (antigravityQuotaLacksChannel(quota, channel)) return true;
+  return antigravityModelRequiresPro(modelId) && antigravityQuotaLacksProChannels(quota);
 }
 
 /** 计算账号在目标通道之外额外拥有多少高阶稀缺通道（`gemini` 时优先消耗纯 Gemini 号、保留 Claude/Argon 号）。 */
@@ -63,8 +110,19 @@ export function antigravityQuotaExtraHigherChannels(
   return extra;
 }
 
-const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh)$/i;
-const ANTIGRAVITY_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const;
+/** 计算候选账号针对指定模型的层级排序代价：Pro 模型优先 Pro 号，普通模型优先消耗纯 Gemini 号。 */
+export function antigravityQuotaCandidatePenalty(
+  quota: AntigravityAccountQuotaView | undefined,
+  modelId: string,
+): number {
+  const channel = antigravityChannelForModel(modelId);
+  if (antigravityModelRequiresPro(modelId)) {
+    if (!quota || quota.windows.length === 0) return 5;
+    const base = antigravityQuotaHasProChannels(quota) ? 0 : 10;
+    return base + antigravityQuotaExtraHigherChannels(quota, channel);
+  }
+  return antigravityQuotaExtraHigherChannels(quota, channel);
+}
 
 /** 同基名的**另一个**思考档是否在场（`gemini-4-argon-low` 的兄弟是
  *  `gemini-4-argon-medium/high/xhigh`）。这是「后缀是档位」与「后缀是模型名的一部分」
@@ -169,6 +227,22 @@ export function antigravityVisibleAccounts(
   if (antigravityMultiAccountSupported(pool)) return pool.accounts;
   const primary = pool.accounts.find((account) => account.slot === 1);
   return primary ? [primary] : pool.accounts.slice(0, 1);
+}
+
+/**
+ * 提取用量页展示的账号级错误提示（双端 `UsageView` / `UsageStatsTab` 共用真源）。
+ * - 未配置或已退出登录（`configured === false`）的槽位由设置页账号管理承接，用量页不露出残留报错；
+ * - 保留初次失败的已配置槽位（`status === 'error'`）与保留旧额度时的刷新报错（`quota !== undefined`）。
+ */
+export function antigravityUsageAccountErrors(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+): AntigravityAccountView[] {
+  return antigravityVisibleAccounts(pool).filter(
+    (account) =>
+      account.configured !== false &&
+      Boolean(account.error) &&
+      (account.status === 'error' || account.quota !== undefined),
+  );
 }
 
 export interface AntigravityAccountRowActionState {
@@ -479,4 +553,86 @@ export function mergeAntigravityCatalogModels(
     }
   }
   return [...bySlug.values()];
+}
+
+export type AntigravitySessionSwitchDisabledReason =
+  | 'current'
+  | 'restricted'
+  | 'auth-required'
+  | 'unverified'
+  | 'pro-missing'
+  | 'channel-missing';
+
+export interface AntigravitySessionSwitchOption {
+  slot: AntigravityAccountSlotId;
+  email?: string;
+  status: AntigravityAccountView['status'];
+  current: boolean;
+  /** true = 该账号可作为当前对话手动切号的目标；false = 当前槽或凭据/Pro 权限不可用。 */
+  selectable: boolean;
+  /** 是否拥有 Pro 专属额度通道（thirdParty/argon）；undefined = 尚未查回额度，未知。 */
+  hasPro: boolean | undefined;
+  /** 当前模型要求 Pro，且 `/usage` 已坐实该账号仅含免费通道。 */
+  proMissingForModel: boolean;
+  /** 当前账号缺少目标模型所需的细分额度通道（如仅有 thirdParty 却在跑 argon 模型）。 */
+  channelMissingForModel?: boolean;
+  disabledReason?: AntigravitySessionSwitchDisabledReason;
+  quotaSummary: AntigravityChannelQuotaSummary[];
+}
+
+function sessionSwitchOptionGroupRank(opt: AntigravitySessionSwitchOption): number {
+  if (opt.selectable) return opt.hasPro === true ? 0 : opt.hasPro === undefined ? 1 : 2;
+  if (opt.current) return 3;
+  return 4;
+}
+
+/**
+ * 派生单会话手动切号候选项（双端 `+` 菜单共用真源）。
+ * - 非多账号平台只返回空列表（调用方据此隐藏切号入口）；
+ * - 排序：可选兼容账号（Pro 优先 → 未知）→ 当前绑定槽 → 不可用/缺 Pro 或缺通道槽，同组按槽位升序；
+ * - 若当前模型要求 Pro（`argon`/`thirdParty`/`hydrogen`/`orchestrator`）或具体通道，依据 `/usage` 禁选不兼容账号。
+ */
+export function antigravitySessionSwitchOptions(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+  currentSlot: AntigravityAccountSlotId | undefined,
+  modelId: string | undefined,
+): AntigravitySessionSwitchOption[] {
+  if (!antigravityMultiAccountSupported(pool) || !pool) return [];
+  const resolvedCurrent = currentSlot ?? pool.activeSlot;
+  const requiresPro = Boolean(modelId && antigravityModelRequiresPro(modelId));
+  const options = antigravityVisibleAccounts(pool).map((account): AntigravitySessionSwitchOption => {
+    const current = account.slot === resolvedCurrent;
+    const quota = account.quota;
+    const hasPro = quota && quota.windows.length > 0 ? antigravityQuotaHasProChannels(quota) : undefined;
+    const proMissingForModel = requiresPro && hasPro === false;
+    const lacksAccess = antigravityQuotaLacksModelAccess(quota, modelId);
+    const channelMissingForModel = lacksAccess && !proMissingForModel;
+    let disabledReason: AntigravitySessionSwitchDisabledReason | undefined;
+    if (current) disabledReason = 'current';
+    else if (account.status === 'unverified') disabledReason = 'unverified';
+    else if (account.status === 'restricted') disabledReason = 'restricted';
+    else if (account.status === 'auth-required' || (account.slot > 1 && account.configured === false)) {
+      disabledReason = 'auth-required';
+    } else if (proMissingForModel) {
+      disabledReason = 'pro-missing';
+    } else if (channelMissingForModel) {
+      disabledReason = 'channel-missing';
+    }
+    return {
+      slot: account.slot,
+      ...(account.email ? { email: account.email } : {}),
+      status: account.status,
+      current,
+      selectable: disabledReason === undefined,
+      hasPro,
+      proMissingForModel,
+      ...(channelMissingForModel ? { channelMissingForModel: true } : {}),
+      ...(disabledReason ? { disabledReason } : {}),
+      quotaSummary: antigravityAccountQuotaSummary(account),
+    };
+  });
+  return options.sort((a, b) => {
+    const rankDiff = sessionSwitchOptionGroupRank(a) - sessionSwitchOptionGroupRank(b);
+    return rankDiff !== 0 ? rankDiff : a.slot - b.slot;
+  });
 }

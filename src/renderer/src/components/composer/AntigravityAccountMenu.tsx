@@ -1,0 +1,285 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Check, ChevronLeft, ChevronRight, RefreshCw, Users } from 'lucide-react';
+
+import {
+  antigravityAccountPoolSupported,
+  antigravityMultiAccountSupported,
+  antigravitySessionSwitchOptions,
+  type AntigravityAccountPoolSnapshot,
+  type AntigravityAccountSlotId,
+  type AntigravitySessionSwitchOption,
+} from '@shared/antigravity';
+import type { SessionMeta } from '@shared/types';
+
+import { useT, type MsgKey } from '../../i18n';
+import { useChatStore } from '../../store/chatStore';
+import { showToast } from '../../store/toastStore';
+import { BrandSpinner } from '../brand';
+import { Tip } from '../Tip';
+
+const STATUS_DOT_CLASS: Record<AntigravitySessionSwitchOption['status'], string> = {
+  ready: 'bg-ok',
+  restricted: 'bg-err',
+  'auth-required': 'bg-err',
+  unverified: 'bg-err',
+  error: 'bg-warn',
+  unknown: 'bg-warn',
+};
+
+const DISABLED_REASON_KEY: Partial<Record<NonNullable<AntigravitySessionSwitchOption['disabledReason']>, MsgKey>> = {
+  'pro-missing': 'antigravitySessionSwitchProMissing',
+  'channel-missing': 'antigravitySessionSwitchChannelMissing',
+  restricted: 'antigravityAccountRestricted',
+  'auth-required': 'antigravityAccountAuthRequired',
+  unverified: 'antigravityAccountUnverified',
+};
+
+function formatQuotaInline(opt: AntigravitySessionSwitchOption): string {
+  return opt.quotaSummary
+    .map((q) => {
+      const minPct = Math.min(...q.windows.map((w) => w.percent));
+      return `${q.label} ${minPct}%`;
+    })
+    .join(' · ');
+}
+
+export function useAntigravityMenuPool(enabled: boolean, menuOpen: boolean): {
+  pool: AntigravityAccountPoolSnapshot | undefined;
+  refreshing: boolean;
+  refresh: (force?: boolean) => Promise<void>;
+} {
+  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(undefined);
+  const [fetching, setFetching] = useState(false);
+
+  const load = useCallback(async (force = false): Promise<void> => {
+    const fn = window.cyberslots?.antigravityAccountsGet;
+    if (typeof fn !== 'function') return;
+    setFetching(true);
+    try {
+      const next = await fn(force);
+      setPool(next);
+    } catch {
+      /* 静默失败，不阻断 + 菜单其他入口 */
+    } finally {
+      setFetching(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!enabled || !menuOpen) return;
+    void load(false);
+  }, [enabled, menuOpen, load]);
+
+  useEffect(() => {
+    if (!enabled || !menuOpen || !pool?.refreshing) return;
+    const timer = setInterval(() => {
+      void load(false);
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [enabled, menuOpen, pool?.refreshing, load]);
+
+  return { pool, refreshing: fetching || pool?.refreshing === true, refresh: load };
+}
+
+export function AntigravityAddMenuRow({
+  meta,
+  pool,
+  onOpenAccounts,
+}: {
+  meta: SessionMeta | undefined;
+  pool: AntigravityAccountPoolSnapshot | undefined;
+  onOpenAccounts: () => void;
+}): JSX.Element | null {
+  const t = useT();
+  if (!meta || !antigravityAccountPoolSupported(meta.engine) || !antigravityMultiAccountSupported(pool)) {
+    return null;
+  }
+  const activeSlot = meta.antigravityAccountSlot ?? pool?.activeSlot ?? 1;
+  return (
+    <button
+      type="button"
+      onClick={onOpenAccounts}
+      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <Users size={13} className="shrink-0 text-ink-faint" />
+        <span className="truncate">{t('antigravitySessionSwitchMenu')}</span>
+      </span>
+      <span className="flex shrink-0 items-center gap-1 text-[11px] text-ink-faint">
+        <span>{t('antigravityAccountN', { n: activeSlot })}</span>
+        <ChevronRight size={12} />
+      </span>
+    </button>
+  );
+}
+
+export function AntigravityAccountSubmenu({
+  sessionId,
+  meta,
+  pool,
+  refreshing,
+  onRefresh,
+  onBack,
+  onClose,
+}: {
+  sessionId: string;
+  meta: SessionMeta | undefined;
+  pool: AntigravityAccountPoolSnapshot | undefined;
+  refreshing: boolean;
+  onRefresh: () => Promise<void>;
+  onBack: () => void;
+  onClose: () => void;
+}): JSX.Element | null {
+  const t = useT();
+  const [switchingSlot, setSwitchingSlot] = useState<AntigravityAccountSlotId | undefined>(undefined);
+  const currentModelId = useChatStore((s) => s.ui[sessionId]?.models.current) || meta?.modelId;
+  const busy = useChatStore((s) => {
+    const m = s.sessions.find((item) => item.id === sessionId);
+    return (
+      m?.status === 'running' ||
+      m?.status === 'awaiting' ||
+      m?.status === 'starting' ||
+      !!s.sending[sessionId] ||
+      !!s.dispatching[sessionId]
+    );
+  });
+
+  if (!meta || !antigravityAccountPoolSupported(meta.engine)) return null;
+  const options = antigravitySessionSwitchOptions(pool, meta.antigravityAccountSlot, currentModelId);
+
+  const pickSlot = async (slot: AntigravityAccountSlotId): Promise<void> => {
+    if (busy || switchingSlot !== undefined) return;
+    setSwitchingSlot(slot);
+    try {
+      const updated = await window.cyberslots.sessionSwitchAntigravityAccount(sessionId, slot);
+      useChatStore.setState((st) => {
+        const prevUi = st.ui[sessionId];
+        return {
+          sessions: st.sessions.map((item) => (item.id === sessionId ? { ...item, ...updated } : item)),
+          ...(prevUi
+            ? { ui: { ...st.ui, [sessionId]: { ...prevUi, models: { ...prevUi.models, available: [] }, thinking: undefined } } }
+            : {}),
+        };
+      });
+      void useChatStore.getState().loadAntigravityCatalog?.(false, slot);
+      showToast({ message: t('antigravitySessionSwitchSwitched', { n: slot }), kind: 'info' });
+      onClose();
+    } catch (err) {
+      showToast({
+        message: t('antigravitySessionSwitchFailed', {
+          err: err instanceof Error ? err.message : String(err),
+        }),
+        kind: 'warn',
+      });
+    } finally {
+      setSwitchingSlot(undefined);
+    }
+  };
+
+  return (
+    <div className="w-72 py-0.5">
+      <div className="flex items-center justify-between gap-2 px-2 pb-1">
+        <button
+          type="button"
+          onClick={onBack}
+          className="flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          <ChevronLeft size={13} />
+          <span>{t('antigravitySessionSwitchBack')}</span>
+        </button>
+        <span className="truncate text-[12px] font-semibold text-ink">{t('antigravitySessionSwitchTitle')}</span>
+        <Tip content={t('antigravityRefreshQuotas')} side="bottom">
+          <button
+            type="button"
+            disabled={refreshing || switchingSlot !== undefined}
+            aria-label={t('antigravityRefreshQuotas')}
+            onClick={() => void onRefresh()}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-45"
+          >
+            {refreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={12} />}
+          </button>
+        </Tip>
+      </div>
+      <div className="px-3 pb-1.5 text-[10.5px] leading-snug text-ink-faint">{t('antigravitySessionSwitchHint')}</div>
+      {busy && (
+        <div role="status" className="mx-2 mb-1.5 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
+          {t('antigravitySessionSwitchBusy')}
+        </div>
+      )}
+      <div className="max-h-60 overflow-y-auto px-1">
+        {options.length === 0 ? (
+          <div className="px-2 py-3 text-center text-[11.5px] text-ink-faint">{t('antigravitySessionSwitchNoAccounts')}</div>
+        ) : (
+          options.map((opt) => {
+            const quotaText = formatQuotaInline(opt);
+            const reasonKey = !opt.current && opt.disabledReason ? DISABLED_REASON_KEY[opt.disabledReason] : undefined;
+            const disabled = !opt.current && (!opt.selectable || busy || switchingSlot !== undefined);
+            const tierLabel =
+              opt.hasPro === true
+                ? t('antigravitySessionSwitchTierPro')
+                : opt.hasPro === false
+                  ? t('antigravitySessionSwitchTierFree')
+                  : undefined;
+            const subline = reasonKey
+              ? opt.email
+                ? `${t(reasonKey)} · ${opt.email}`
+                : t(reasonKey)
+              : [opt.email, quotaText].filter(Boolean).join(' · ');
+            const row = (
+              <button
+                key={opt.slot}
+                type="button"
+                aria-current={opt.current ? 'true' : undefined}
+                disabled={opt.current || disabled}
+                onClick={() => {
+                  if (!opt.current && !disabled) void pickSlot(opt.slot);
+                }}
+                className={`flex w-full items-start gap-2 rounded-xl px-2.5 py-1.5 text-left transition ${
+                  opt.current
+                    ? 'bg-accent/[0.06] text-ink cursor-default'
+                    : disabled
+                      ? 'opacity-45 cursor-not-allowed text-ink'
+                      : 'text-ink hover:bg-bg-hover'
+                }`}
+              >
+                <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT_CLASS[opt.status]}`} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium">
+                      <span className="truncate">{t('antigravityAccountN', { n: opt.slot })}</span>
+                      {tierLabel && (
+                        <span
+                          className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium ${
+                            opt.hasPro ? 'bg-accent-soft text-accent' : 'bg-bg-hover text-ink-faint'
+                          }`}
+                        >
+                          {tierLabel}
+                        </span>
+                      )}
+                    </span>
+                    {switchingSlot === opt.slot ? (
+                      <BrandSpinner size={12} color="var(--accent)" />
+                    ) : opt.current ? (
+                      <span className="inline-flex shrink-0 items-center gap-0.5 text-[10.5px] font-medium text-accent">
+                        <Check size={11} strokeWidth={2.5} />
+                        <span>{t('antigravityAccountCurrent')}</span>
+                      </span>
+                    ) : null}
+                  </div>
+                  {subline && <div className="truncate text-[10.5px] text-ink-faint">{subline}</div>}
+                </div>
+              </button>
+            );
+            return reasonKey ? (
+              <Tip key={opt.slot} content={t(reasonKey)} side="right">
+                <span className="block w-full">{row}</span>
+              </Tip>
+            ) : (
+              row
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}

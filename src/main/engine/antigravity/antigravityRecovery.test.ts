@@ -374,4 +374,92 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     recovery.activateSlot(3);
     expect(activateSlot).toHaveBeenCalledWith(3);
   });
+
+  it('Pro 会员掉落（antigravity-model-unavailable）带 model-unavailable 上下文切到可用 Pro 槽并原会话续跑', async () => {
+    const noteModelUnavailable = vi.fn();
+    const { host, recovery } = harness(
+      { kind: 'switch', slot: 3 },
+      {
+        session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })),
+        noteModelUnavailable,
+      },
+    );
+    recovery.notePrompt('s', { text: '继续架构优化', effort: 'xhigh' });
+    recovery.observe('s', {
+      type: 'error',
+      turnId: 1,
+      source: 'provider',
+      message: 'Thinking level "xhigh" is not offered for model "Gemini 3.8 Flash"',
+      code: 'antigravity-model-unavailable',
+      transient: false,
+    });
+    recovery.observe('s', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    await recovery.pending('s');
+
+    expect(noteModelUnavailable).toHaveBeenCalledWith(1, 'gemini-4-hydrogen');
+    expect(host.findFailover).toHaveBeenCalledWith(1, 'gemini-4-hydrogen', { reason: 'model-unavailable' });
+    expect(host.handover).toHaveBeenCalledWith('s', 3, true);
+    expect(host.resume).toHaveBeenCalledWith('s', '继续架构优化', undefined, 'xhigh');
+    expect(String(vi.mocked(host.announce).mock.calls[0]?.[1] ?? '')).toContain('gemini-4-hydrogen');
+
+    const unavailable = harness(
+      { kind: 'model-unavailable' },
+      { session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })) },
+    );
+    unavailable.recovery.notePrompt('s', { text: '继续' });
+    unavailable.recovery.observe('s', {
+      type: 'error',
+      turnId: 1,
+      source: 'provider',
+      message: 'selected model "gemini-4-hydrogen" is not available',
+      code: 'antigravity-model-unavailable',
+      transient: false,
+    });
+    unavailable.recovery.observe('s', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    await unavailable.recovery.pending('s');
+    expect(unavailable.host.handover).not.toHaveBeenCalled();
+    expect(unavailable.host.resume).not.toHaveBeenCalled();
+    expect(String(vi.mocked(unavailable.host.announce).mock.calls[0]?.[1] ?? '')).toContain('不支持模型 gemini-4-hydrogen');
+  });
+
+  it('recoverModelUnavailableBeforeTurn 在首包发出前完成切号交接且 replayOriginal=false', async () => {
+    const { host, recovery } = harness(
+      { kind: 'switch', slot: 2 },
+      { session: vi.fn(() => ({ slot: 5, modelId: 'gemini-4-hydrogen' })) },
+    );
+    const ok = await recovery.recoverModelUnavailableBeforeTurn('s');
+    expect(ok).toBe(true);
+    expect(host.findFailover).toHaveBeenCalledWith(5, 'gemini-4-hydrogen', { reason: 'model-unavailable' });
+    expect(host.handover).toHaveBeenCalledWith('s', 2, false);
+    expect(host.resume).not.toHaveBeenCalled();
+  });
+
+  it('candidates-unconfirmed 提示备用账号探测失败而非均无可用额度，且不交接续跑', async () => {
+    const quotaCase = harness({ kind: 'candidates-unconfirmed' });
+    quotaCase.recovery.notePrompt('s', { text: '继续' });
+    quotaCase.recovery.observe('s', quotaError);
+    quotaCase.recovery.observe('s', quotaEnded);
+    await quotaCase.recovery.pending('s');
+    expect(quotaCase.host.handover).not.toHaveBeenCalled();
+    expect(quotaCase.host.resume).not.toHaveBeenCalled();
+    expect(String(vi.mocked(quotaCase.host.announce).mock.calls[0]?.[1] ?? '')).toContain('未能核实备用账号的可用额度');
+
+    const modelCase = harness(
+      { kind: 'candidates-unconfirmed' },
+      { session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })) },
+    );
+    modelCase.recovery.notePrompt('s', { text: '继续' });
+    modelCase.recovery.observe('s', {
+      type: 'error',
+      turnId: 1,
+      source: 'provider',
+      message: 'selected model "gemini-4-hydrogen" is not available',
+      code: 'antigravity-model-unavailable',
+      transient: false,
+    });
+    modelCase.recovery.observe('s', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    await modelCase.recovery.pending('s');
+    expect(modelCase.host.handover).not.toHaveBeenCalled();
+    expect(String(vi.mocked(modelCase.host.announce).mock.calls[0]?.[1] ?? '')).toContain('部分备用账号探测失败');
+  });
 });

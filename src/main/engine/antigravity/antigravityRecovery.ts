@@ -5,7 +5,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { TURN_RETRY_TEXT } from '../turnRetry';
-import type { AntigravityFailoverResult } from '../../providers/antigravity/ports';
+import type { AntigravityFailoverContext, AntigravityFailoverResult } from '../../providers/antigravity/ports';
 
 interface Attempt {
   text: string;
@@ -29,7 +29,19 @@ export interface AntigravityRecoveryHost {
   session(sessionId: string): { slot?: AntigravityAccountSlotId; modelId: string } | undefined;
   autoSwitchEnabled(sessionId: string): boolean;
   multiAccountSupported?: () => boolean;
-  findFailover(slot: AntigravityAccountSlotId, modelId: string): Promise<AntigravityFailoverResult>;
+  findFailover(
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+    context?: AntigravityFailoverContext,
+  ): Promise<AntigravityFailoverResult>;
+  hasSlot?: (slot: AntigravityAccountSlotId) => boolean;
+  isLoggedOut?: (slot: AntigravityAccountSlotId) => boolean;
+  isSlotUsable?: (slot: AntigravityAccountSlotId) => boolean;
+  pickUsableSlot?: (options?: { excludeSlot?: AntigravityAccountSlotId; modelId?: string }) => AntigravityAccountSlotId | undefined;
+  noteModelUnavailable?: (slot: AntigravityAccountSlotId, modelId: string) => void;
+  isSlotModelUnavailable?: (slot: AntigravityAccountSlotId, modelId: string) => boolean;
+  slotEmail?: (slot: AntigravityAccountSlotId) => string | undefined;
+  onSlotInvalidated?: (listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void) => () => void;
   cancelProbe(slot: AntigravityAccountSlotId): Promise<void>;
   markRestricted(slot: AntigravityAccountSlotId): void;
   activateSlot?: (slot: AntigravityAccountSlotId) => void;
@@ -44,6 +56,7 @@ export class AntigravityRecovery {
   private readonly failures = new Map<string, Failure>();
   private readonly queuedFailures = new Map<string, { failure: Failure; attempt?: Attempt }>();
   private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly manualInFlight = new Map<string, Promise<unknown>>();
   private readonly inFlightOutcomes = new Map<string, Promise<AntigravityRecoveryOutcome>>();
   private readonly handovering = new Set<string>();
   private readonly cancelled = new Set<string>();
@@ -114,7 +127,11 @@ export class AntigravityRecovery {
   }
 
   pending(sessionId: string): Promise<void> | undefined {
-    return this.inFlight.get(sessionId);
+    const auto = this.inFlight.get(sessionId);
+    const manual = this.manualInFlight.get(sessionId);
+    if (!auto) return manual?.then(() => undefined, () => undefined);
+    if (!manual) return auto;
+    return Promise.allSettled([auto, manual]).then(() => undefined);
   }
 
   pendingOutcome(sessionId: string): Promise<AntigravityRecoveryOutcome> | undefined {
@@ -125,8 +142,153 @@ export class AntigravityRecovery {
     return this.handovering.has(sessionId);
   }
 
+  async runManualHandover<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.disposed) {
+      throw new Error(L('应用正在退出，无法切换账号', 'App is shutting down; cannot switch account'));
+    }
+    if (this.inFlight.has(sessionId) || this.manualInFlight.has(sessionId) || this.handovering.has(sessionId)) {
+      throw new Error(L('该对话正在切换账号，请稍候', 'This conversation is already switching accounts; please wait'));
+    }
+    this.handovering.add(sessionId);
+    let run!: Promise<T>;
+    run = (async () => {
+      try {
+        return await fn();
+      } finally {
+        this.handovering.delete(sessionId);
+        if (this.manualInFlight.get(sessionId) === run) this.manualInFlight.delete(sessionId);
+      }
+    })();
+    this.manualInFlight.set(sessionId, run);
+    return run;
+  }
+
+  isSlotModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean {
+    return this.host.isSlotModelUnavailable ? this.host.isSlotModelUnavailable(slot, modelId) : false;
+  }
+
+  slotEmail(slot: AntigravityAccountSlotId): string | undefined {
+    return this.host.slotEmail?.(slot);
+  }
+
   activateSlot(slot: AntigravityAccountSlotId): void {
     this.host.activateSlot?.(slot);
+  }
+
+  hasSlot(slot: AntigravityAccountSlotId): boolean {
+    return this.host.hasSlot ? this.host.hasSlot(slot) : true;
+  }
+
+  isLoggedOut(slot: AntigravityAccountSlotId): boolean {
+    return this.host.isLoggedOut ? this.host.isLoggedOut(slot) : false;
+  }
+
+  isSlotUsable(slot: AntigravityAccountSlotId): boolean {
+    return this.host.isSlotUsable ? this.host.isSlotUsable(slot) : true;
+  }
+
+  pickUsableSlot(options?: {
+    excludeSlot?: AntigravityAccountSlotId;
+    modelId?: string;
+  }): AntigravityAccountSlotId | undefined {
+    return this.host.pickUsableSlot?.(options);
+  }
+
+  autoSwitchEnabled(sessionId: string): boolean {
+    return !this.disposed && this.host.autoSwitchEnabled(sessionId);
+  }
+
+  onSlotInvalidated(
+    listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void,
+  ): () => void {
+    return this.host.onSlotInvalidated?.(listener) ?? (() => undefined);
+  }
+
+  private failoverFailureNotice(
+    reason: 'quota' | 'model-unavailable',
+    modelId: string,
+    decision: AntigravityFailoverResult,
+  ): string | undefined {
+    if (decision.kind === 'restricted') {
+      return L(
+        '⚠ Antigravity 检测到账号限制，自动切号链已熔断。未继续尝试其他账号。',
+        '⚠ Antigravity detected a restricted account. Automatic failover has stopped; no further accounts were tried.',
+      );
+    }
+    if (decision.kind === 'model-unavailable') {
+      return L(
+        `⚠ Antigravity 当前账号及备用账号均不支持模型 ${modelId}（可能 Pro 会员已失效），未自动切号。请切换到 Pro 账号或更换可用模型后重试。`,
+        `⚠ No Antigravity account currently supports model ${modelId} (Pro membership may have expired). Switch to a Pro account or select another model and retry.`,
+      );
+    }
+    if (decision.kind === 'exhausted') {
+      return L(
+        '⚠ Antigravity 当前账号及备用账号均没有已坐实的可用额度，未执行切号。请等待额度重置或登录其他账号。',
+        '⚠ No Antigravity account has confirmed available quota. No switch was made; wait for a reset or sign in to another account.',
+      );
+    }
+    if (decision.kind === 'candidates-unconfirmed') {
+      return reason === 'model-unavailable'
+        ? L(
+            `⚠ Antigravity 未能找到可运行模型 ${modelId} 的可用账号（部分备用账号探测失败），未执行自动切号。`,
+            `⚠ Antigravity could not find an available account supporting model ${modelId} (some backup account probes failed); no automatic switch was made.`,
+          )
+        : L(
+            '⚠ Antigravity 未能核实备用账号的可用额度（部分备用账号 /usage 探测失败），未执行切号。请稍后重试或手动检查账号额度。',
+            '⚠ Antigravity could not confirm available quota on backup accounts (some /usage probes failed); no account switch was made. Please retry shortly or check account quotas manually.',
+          );
+    }
+    if (decision.kind === 'unconfirmed') {
+      return reason === 'model-unavailable'
+        ? L(
+            `⚠ Antigravity 未能找到可运行模型 ${modelId} 的可用账号，未执行自动切号。`,
+            `⚠ Antigravity could not find an available account supporting model ${modelId}; no automatic switch was made.`,
+          )
+        : L(
+            '⚠ Antigravity 未能通过当前账号的 /usage 坐实额度耗尽，未自动切号，也未重放原任务。',
+            '⚠ Antigravity could not confirm quota exhaustion via /usage on the current account. No account switch or task replay was performed.',
+          );
+    }
+    return undefined;
+  }
+
+  async failoverModelUnavailableSlot(sessionId: string): Promise<
+    | { kind: 'switch'; fromSlot: AntigravityAccountSlotId; toSlot: AntigravityAccountSlotId; modelId: string }
+    | { kind: 'failed' }
+  > {
+    if (this.disposed || this.cancelled.has(sessionId) || this.inFlight.has(sessionId)) return { kind: 'failed' };
+    const current = this.host.session(sessionId);
+    if (!current || !this.host.autoSwitchEnabled(sessionId)) return { kind: 'failed' };
+    const slot = current.slot ?? 1;
+    this.host.noteModelUnavailable?.(slot, current.modelId);
+    const decision = await this.host.findFailover(slot, current.modelId, { reason: 'model-unavailable' });
+    if (this.disposed || this.cancelled.has(sessionId)) return { kind: 'failed' };
+    if (decision.kind !== 'switch') {
+      const notice = this.failoverFailureNotice('model-unavailable', current.modelId, decision);
+      if (notice) await this.host.announce(sessionId, notice);
+      return { kind: 'failed' };
+    }
+    return { kind: 'switch', fromSlot: slot, toSlot: decision.slot, modelId: current.modelId };
+  }
+
+  async recoverModelUnavailableBeforeTurn(sessionId: string): Promise<boolean> {
+    const res = await this.failoverModelUnavailableSlot(sessionId);
+    if (res.kind !== 'switch') return false;
+    this.handovering.add(sessionId);
+    try {
+      await this.host.handover(sessionId, res.toSlot, false);
+    } finally {
+      this.handovering.delete(sessionId);
+    }
+    if (this.disposed || this.cancelled.has(sessionId)) return false;
+    await this.host.announce(
+      sessionId,
+      L(
+        `⚠ Antigravity 账号 ${res.fromSlot} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到账号 ${res.toSlot} 并交接上下文。`,
+        `⚠ Model ${res.modelId} is unavailable on Antigravity account ${res.fromSlot} (Pro membership may have expired). Automatically switched to account ${res.toSlot} and handed over context.`,
+      ),
+    );
+    return true;
   }
 
   async cancel(sessionId: string): Promise<void> {
@@ -147,13 +309,15 @@ export class AntigravityRecovery {
     if (!attempt || !current) return;
     const restrictedFailure = failure.code === 'antigravity-account-restricted';
     const quotaFailure = failure.quotaExhausted === true || failure.code === 'antigravity-quota-exhausted';
-    if (!restrictedFailure && (!quotaFailure || !this.canContinue(sessionId, attempt))) {
+    const modelUnavailableFailure = failure.code === 'antigravity-model-unavailable';
+    if (!restrictedFailure && ((!quotaFailure && !modelUnavailableFailure) || !this.canContinue(sessionId, attempt))) {
       if (this.attempts.get(sessionId) === attempt) {
         this.attempts.delete(sessionId);
         this.failures.delete(sessionId);
       }
       return;
     }
+    const reason: 'quota' | 'model-unavailable' = modelUnavailableFailure ? 'model-unavailable' : 'quota';
     const slot = current.slot ?? 1;
     let outcome: AntigravityRecoveryOutcome = 'failed';
     let resolveOutcome!: (value: AntigravityRecoveryOutcome) => void;
@@ -175,33 +339,19 @@ export class AntigravityRecovery {
             ));
         return;
       }
-      const decision = await this.host.findFailover(slot, current.modelId);
+      if (modelUnavailableFailure) this.host.noteModelUnavailable?.(slot, current.modelId);
+      const decision = modelUnavailableFailure
+        ? await this.host.findFailover(slot, current.modelId, { reason: 'model-unavailable' })
+        : await this.host.findFailover(slot, current.modelId);
       if (!this.canContinue(sessionId, attempt)) {
         if (this.cancelled.has(sessionId) || this.disposed) outcome = 'cancelled';
         return;
       }
-      if (decision.kind === 'unconfirmed') {
-        await this.host.announce(sessionId, L(
-          '⚠ Antigravity 未能通过当前账号的 /usage 坐实额度耗尽，未自动切号，也未重放原任务。',
-          '⚠ Antigravity could not confirm quota exhaustion via /usage on the current account. No account switch or task replay was performed.',
-        ));
+      if (decision.kind !== 'switch') {
+        const notice = this.failoverFailureNotice(reason, current.modelId, decision);
+        if (notice) await this.host.announce(sessionId, notice);
         return;
       }
-      if (decision.kind === 'restricted') {
-        await this.host.announce(sessionId, L(
-          '⚠ Antigravity 检测到账号限制，自动切号链已熔断。未继续尝试其他账号。',
-          '⚠ Antigravity detected a restricted account. Automatic failover has stopped; no further accounts were tried.',
-        ));
-        return;
-      }
-      if (decision.kind === 'exhausted') {
-        await this.host.announce(sessionId, L(
-          '⚠ Antigravity 当前账号及备用账号均没有已坐实的可用额度，未执行切号。请等待额度重置或登录其他账号。',
-          '⚠ No Antigravity account has confirmed available quota. No switch was made; wait for a reset or sign in to another account.',
-        ));
-        return;
-      }
-      if (decision.kind !== 'switch') return;
       this.handovering.add(sessionId);
       try {
         await this.host.handover(sessionId, decision.slot, !attempt.toolSeen);
@@ -223,10 +373,18 @@ export class AntigravityRecovery {
         );
       }
       outcome = 'resumed';
-      await this.host.announce(sessionId, L(
-        `⚠ Antigravity 已坐实账号 ${slot} 的当前模型通道额度耗尽，切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
-        `⚠ Antigravity confirmed quota exhaustion on account ${slot}. Switched to account ${decision.slot} and resumed in the same chat.`,
-      ));
+      await this.host.announce(
+        sessionId,
+        modelUnavailableFailure
+          ? L(
+              `⚠ Antigravity 账号 ${slot} 的模型 ${current.modelId} 已不可用（可能 Pro 会员已失效），已切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
+              `⚠ Antigravity confirmed model ${current.modelId} is unavailable on account ${slot} (Pro membership may have expired). Switched to account ${decision.slot} and resumed in the same chat.`,
+            )
+          : L(
+              `⚠ Antigravity 已坐实账号 ${slot} 的当前模型通道额度耗尽，切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
+              `⚠ Antigravity confirmed quota exhaustion on account ${slot}. Switched to account ${decision.slot} and resumed in the same chat.`,
+            ),
+      );
     })().catch((error: unknown) => {
       log.warn('engine.antigravity', 'automatic account failover failed', { sessionId, error: error instanceof Error ? error.message : String(error) });
     }).finally(() => {
@@ -255,7 +413,11 @@ export class AntigravityRecovery {
     this.disposed = true;
     this.queuedFailures.clear();
     await Promise.allSettled([...this.inFlight.keys()].map((sessionId) => this.host.cancelProbe(this.host.session(sessionId)?.slot ?? 1)));
-    await withDeadline(Promise.allSettled([...this.inFlight.values()]), 5_000, () => new Error('Antigravity recovery dispose timed out')).catch((error: unknown) => {
+    await withDeadline(
+      Promise.allSettled([...this.inFlight.values(), ...this.manualInFlight.values()]),
+      5_000,
+      () => new Error('Antigravity recovery dispose timed out'),
+    ).catch((error: unknown) => {
       log.warn('engine.antigravity', 'recovery dispose deadline', { error: error instanceof Error ? error.message : String(error) });
     });
     this.attempts.clear();

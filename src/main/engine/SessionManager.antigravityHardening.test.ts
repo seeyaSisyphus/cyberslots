@@ -25,53 +25,29 @@ vi.mock('./modelContextWindow', async (importOriginal) => {
   return { ...actual, resolveModelContextWindow: async () => 0 };
 });
 
-import type { EngineAdapter } from './EngineAdapter';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import { handoverSeedBudget, replaySeedBudget } from './historySeed';
 import { cwdBoundResumeBlocked } from './sessionCwdBinding';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import {
+  createTestLiveSession,
+  createTestSessionManager,
+  makeFakeEngineAdapter,
+  makeTestSessionMeta,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
 
-interface Live {
-  meta: SessionMeta;
-  adapter?: Partial<EngineAdapter>;
-  adapterLastUsedAt: number;
-  bgAlive: number;
-  bgPending: number;
-}
-
-interface Internals {
-  sessions: Map<string, Live>;
-  messageStore: { append: (sessionId: string, message: UnifiedMessage) => void; get: (sessionId: string) => UnifiedMessage[] };
-  changes: { rebindRoot: (...args: unknown[]) => Promise<void> };
-  onEngineEvent: (sessionId: string, event: unknown) => void;
-  sweepIdleAdapters: () => void;
-  pinEngineSessionCwd: (s: Live) => void;
-  replaySeedBudgetForSync: (sessionId: string) => number;
-  seedHistoryFor: (sessionId: string) => Promise<{ wrote: boolean; budget?: number }>;
-  persistMetasTimer: ReturnType<typeof setTimeout> | null;
-  persistUsageCacheTimer: ReturnType<typeof setTimeout> | null;
-  warmupUsageRowCacheTimer: ReturnType<typeof setTimeout> | null;
-  idleAdapterSweep?: ReturnType<typeof setInterval>;
-  usageCheckpointSweep?: ReturnType<typeof setInterval>;
-  metaWriteChain: Promise<void>;
-  persistUsageCacheChain: Promise<void>;
-}
-
-const privOf = (sm: SessionManager): Internals => sm as unknown as Internals;
-
 async function quiesce(sm: SessionManager): Promise<void> {
-  const priv = privOf(sm);
-  for (const key of ['persistMetasTimer', 'persistUsageCacheTimer', 'warmupUsageRowCacheTimer'] as const) {
-    if (priv[key]) clearTimeout(priv[key]!);
-    priv[key] = null;
-  }
-  if (priv.idleAdapterSweep) clearInterval(priv.idleAdapterSweep);
-  if (priv.usageCheckpointSweep) clearInterval(priv.usageCheckpointSweep);
-  await priv.metaWriteChain.catch(() => undefined);
-  await priv.persistUsageCacheChain.catch(() => undefined);
+  const seam = sessionManagerSeam(sm);
+  seam.clearPersistTimers();
+  clearInterval(seam.idleAdapterSweep ?? undefined);
+  clearInterval(seam.usageCheckpointSweep ?? undefined);
+  await seam.metaWriteChain.catch(() => undefined);
+  await seam.persistUsageCacheChain.catch(() => undefined);
 }
 
 beforeEach(() => {
@@ -86,63 +62,30 @@ afterEach(async () => {
 });
 
 function makeSM(): SessionManager {
-  const settings = {
-    cnyRate: 7.2,
-    workspaceAutoTrust: true,
-    workspaces: [],
-    engineDefaults: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-    errorRetry: { enabled: false },
-    notifications: { taskComplete: false, error: false },
-    antigravityAutoSwitch: false,
-  };
-  const sm = new SessionManager(
-    { get: () => settings } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir);
   managers.push(sm);
   return sm;
 }
 
 function metaOf(id: string, partial: Partial<SessionMeta> = {}): SessionMeta {
-  return {
-    id,
-    engine: 'antigravity',
-    title: id,
+  return makeTestSessionMeta(id, 'antigravity', {
     cwd: '/repo',
     chatMode: 'work',
     modelId: 'gemini-3.8-flash-low',
-    permissionMode: 'default',
-    planMode: false,
-    status: 'idle',
-    createdAt: 1,
-    updatedAt: 1,
-    pinned: false,
     ...partial,
-  } as SessionMeta;
+  });
 }
 
 function inject(
   sm: SessionManager,
   meta: SessionMeta,
-  opts: { adapter?: Partial<EngineAdapter>; adapterLastUsedAt?: number } = {},
-): Live {
-  const live: Live = {
-    meta,
-    adapter: opts.adapter,
+  opts: { adapter?: Partial<FacetedEngineAdapter>; adapterLastUsedAt?: number } = {},
+) {
+  const live = createTestLiveSession(meta, {
+    adapter: opts.adapter ? makeFakeEngineAdapter(opts.adapter) : undefined,
     adapterLastUsedAt: opts.adapterLastUsedAt ?? Date.now(),
-    bgAlive: 0,
-    bgPending: 0,
-  };
-  privOf(sm).sessions.set(meta.id, live);
+  });
+  sessionManagerSeam(sm).sessions.set(meta.id, live);
   return live;
 }
 
@@ -162,7 +105,7 @@ describe('SessionManager · 标题回写保护', () => {
     const sm = makeSM();
     const meta = metaOf('s1', { title: '原标题' });
     inject(sm, meta);
-    const priv = privOf(sm);
+    const priv = sessionManagerSeam(sm);
     const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
 
     // 从未改名（titleUpdatedAt 缺省）→ 接受引擎标题并打版本。
@@ -186,7 +129,7 @@ describe('SessionManager · 未终态工具卡阻止空闲挂起', () => {
     const sm = makeSM();
     const disposeBusy = vi.fn(async () => undefined);
     const busy = inject(sm, metaOf('busy'), { adapter: { dispose: disposeBusy }, adapterLastUsedAt: 0 });
-    privOf(sm).messageStore.append('busy', toolCard('in_progress'));
+    sessionManagerSeam(sm).messageStore.append('busy', toolCard('in_progress'));
     const disposeIdle = vi.fn(async () => undefined);
     const idle = inject(sm, metaOf('idle'), { adapter: { dispose: disposeIdle }, adapterLastUsedAt: 0 });
     // 加载收敛已把「正常收尾但没等到终态」的卡标成结果未知（bgFallbackSettled）：
@@ -198,9 +141,9 @@ describe('SessionManager · 未终态工具卡阻止空闲挂起', () => {
       title: '后台任务', toolKind: 'task', status: 'in_progress',
       content: { background: true, bgFallbackSettled: true }, createdAt: 2,
     };
-    privOf(sm).messageStore.append('unknown', recoveredUnknown);
+    sessionManagerSeam(sm).messageStore.append('unknown', recoveredUnknown);
 
-    privOf(sm).sweepIdleAdapters();
+    sessionManagerSeam(sm).sweepIdleAdapters();
 
     expect(disposeBusy).not.toHaveBeenCalled();
     expect(busy.adapter).toBeTruthy();
@@ -214,7 +157,7 @@ describe('SessionManager · 未终态工具卡阻止空闲挂起', () => {
 describe('SessionManager · 降级/账号交接种子预算', () => {
   it('★ antigravity 重播预算与全量交接同一上限（按引擎封顶），且低于窗口半窗口径', async () => {
     const sm = makeSM();
-    const priv = privOf(sm);
+    const priv = sessionManagerSeam(sm);
     inject(sm, metaOf('known', { contextWindow: 1_000_000 }));
     inject(sm, metaOf('unknown'));
     for (const m of [userMsg(), textMsg()]) priv.messageStore.append('known', m);
@@ -234,8 +177,8 @@ describe('SessionManager · 降级/账号交接种子预算', () => {
   it('非封顶引擎保持原 replay 口径（omp 1M 窗口仍为半窗 500k）', () => {
     const sm = makeSM();
     inject(sm, metaOf('omp', { engine: 'omp', modelId: 'workbuddy/global:deepseek-v4.1-flash', contextWindow: 1_000_000 }));
-    expect(privOf(sm).replaySeedBudgetForSync('omp')).toBe(replaySeedBudget(1_000_000));
-    expect(privOf(sm).replaySeedBudgetForSync('omp')).toBe(500_000);
+    expect(sessionManagerSeam(sm).replaySeedBudgetForSync('omp')).toBe(replaySeedBudget(1_000_000));
+    expect(sessionManagerSeam(sm).replaySeedBudgetForSync('omp')).toBe(500_000);
   });
 });
 
@@ -244,7 +187,7 @@ describe('SessionManager · 账号槽位继承', () => {
     const sm = makeSM();
     // 源 running = 忙源，fork 不冷唤醒、走「复制快照 + 种子」路径（本用例只验 meta）。
     inject(sm, metaOf('p1', { status: 'running', antigravityAccountSlot: 2, contextWindow: 200_000 }));
-    privOf(sm).messageStore.append('p1', userMsg());
+    sessionManagerSeam(sm).messageStore.append('p1', userMsg());
 
     const branch = await sm.fork('p1');
 
@@ -254,8 +197,8 @@ describe('SessionManager · 账号槽位继承', () => {
   it('★ forkToEngine：父槽 2 → 分支槽 2', async () => {
     const sm = makeSM();
     inject(sm, metaOf('s1', { antigravityAccountSlot: 2, contextWindow: 1_000_000 }));
-    privOf(sm).messageStore.append('s1', userMsg());
-    privOf(sm).messageStore.append('s1', textMsg());
+    sessionManagerSeam(sm).messageStore.append('s1', userMsg());
+    sessionManagerSeam(sm).messageStore.append('s1', textMsg());
 
     const branch = await sm.forkToEngine('s1', 'antigravity', { modelId: 'gemini-3.8-flash-low' });
 
@@ -269,7 +212,7 @@ describe('SessionManager · antigravity cwd 绑定', () => {
     const meta = metaOf('s1', { cwd: '/repo/.cyberslots-worktrees/wt-1', engineSessionId: 'conversation-1' });
     const live = inject(sm, meta);
 
-    privOf(sm).pinEngineSessionCwd(live);
+    sessionManagerSeam(sm).pinEngineSessionCwd(live);
     expect(meta.engineSessionCwd).toBe('/repo/.cyberslots-worktrees/wt-1');
 
     // worktree 合流回源 / 迁移换目录后：锚点仍指旧目录 → cwdBoundResumeBlocked 命中。
@@ -281,7 +224,7 @@ describe('SessionManager · antigravity cwd 绑定', () => {
     const sm = makeSM();
     const meta = metaOf('s1', { cwd: '/old', engineSessionCwd: '/old', engineSessionId: 'conversation-1' });
     inject(sm, meta);
-    const priv = privOf(sm);
+    const priv = sessionManagerSeam(sm);
     priv.changes.rebindRoot = vi.fn(async () => undefined);
 
     priv.onEngineEvent('s1', { type: 'session.meta', patch: { cwd: '/new' } });

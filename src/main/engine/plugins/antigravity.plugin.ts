@@ -50,11 +50,14 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
     ]);
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     const cliPath = settings.antigravityCliPath || undefined;
+    const requestedSlot = meta.antigravityAccountSlot;
     const { account, quota } = resolveAntigravitySessionAccount({
       rootDir: join(userDataDir, 'antigravity'),
       cliPath,
-      slot: meta.antigravityAccountSlot,
+      slot: requestedSlot,
+      modelId: meta.modelId,
     });
+    const rehomed = requestedSlot !== undefined && account.slot !== requestedSlot;
     meta.antigravityAccountSlot = account.slot;
     const antigravityMcpServers = [...builtinMcp.acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')];
     const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
@@ -65,7 +68,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       effort: meta.effort,
       permissionMode: meta.permissionMode,
       planMode: meta.planMode,
-      resumeSessionId: effectiveResumeSessionId,
+      resumeSessionId: rehomed ? undefined : effectiveResumeSessionId,
       quietResumeFallback,
       extraDirs: extraRoots,
       mcpServers: antigravityMcpServers.length ? antigravityMcpServers : undefined,

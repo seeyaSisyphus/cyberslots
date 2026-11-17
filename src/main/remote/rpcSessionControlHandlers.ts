@@ -1,8 +1,9 @@
 /**
  * rpcSessionControlHandlers — 队列、打断、压缩、预热、分叉、引擎切换与审批控制 RPC。
  */
+import { isAntigravityAccountSlot } from '@shared/antigravity';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
-import type { EngineInfo, RemoteQueuedItem, RemoteSteerQueuedResult, SidechatOpenResult, SessionSummary, SessionRuntimeView } from '@shared/remote';
+import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
 import { attachCronRail } from '../cron/rail';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
@@ -332,6 +333,31 @@ export async function sessionSetPlanMode(host: RpcSessionControlHost, params: Re
   const planMode = await sessions.setPlanMode(meta.id, params.active);
   host.pushRuntime(meta.id);
   return { planMode };
+}
+
+/** session.switchAntigravityAccount — 手动切换单条 Antigravity 会话的绑定账号槽位。 */
+export async function sessionSwitchAntigravityAccount(
+  host: RpcSessionControlHost,
+  params: Record<string, unknown>,
+): Promise<{ session: SessionSummary }> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSession(sessions, params.sessionId);
+  assertNotUndoing(sessions, meta);
+  if (!isAntigravityAccountSlot(params.slot)) throw new RemoteError(-32602, 'invalid_params: slot');
+  let updated: SessionMeta;
+  try {
+    updated = await sessions.switchAntigravityAccount(meta.id, params.slot);
+  } catch (err) {
+    throw err instanceof RemoteError
+      ? err
+      : new RemoteError(4000, (err instanceof Error ? err.message : String(err)).slice(0, 500));
+  }
+  const summary = toSessionSummary(updated);
+  if (isRemoteVisible(updated)) host.deps.service.push('session.updated', summary);
+  await host.hydrateEngineCatalog(updated);
+  host.pushRuntime(meta.id);
+  log.info(SCOPE, 'antigravity account switched for session via remote', { sessionId: meta.id, slot: params.slot });
+  return { session: summary };
 }
 
 /**

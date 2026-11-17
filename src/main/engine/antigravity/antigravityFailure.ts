@@ -4,11 +4,12 @@ import { join } from 'node:path';
 
 import { L } from '../../i18n';
 import { antigravityDiagnostic } from './antigravityProtocol';
+import { isAntigravityModelUnavailableDetail } from './antigravityTurnError';
 
 const TERMINAL_FAILURE_PATTERN = /(?:^|\n)\s*⚠?\s*(?:Agent execution terminated due to error\.|NOT_FOUND \(code 404\): Requested entity was not found\.)\s*$/i;
 const LOG_TAIL_BYTES = 128 * 1024;
 
-export type AntigravityFailureKind = 'location' | 'quota' | 'auth' | 'upstream';
+export type AntigravityFailureKind = 'location' | 'quota' | 'auth' | 'model-unavailable' | 'upstream';
 
 export interface AntigravityFailureDetail {
   kind: AntigravityFailureKind;
@@ -26,6 +27,7 @@ export interface AntigravityFailureLogMark {
 export interface AntigravityFailureError {
   message: string;
   code: string;
+  transient?: boolean;
   quotaExhausted?: boolean;
 }
 
@@ -52,6 +54,16 @@ export function antigravityFailureError(detail?: AntigravityFailureDetail): Anti
     return {
       message: L(`Antigravity 登录已失效：${detail.detail}`, `Antigravity authentication expired: ${detail.detail}`),
       code: 'antigravity-auth-required',
+    };
+  }
+  if (detail?.kind === 'model-unavailable') {
+    return {
+      message: L(
+        `Antigravity 当前账号不支持所选模型或思考深度（可能 Pro 会员已失效）：${detail.detail}`,
+        `Antigravity current account does not support the requested model or thinking level (Pro membership may have expired): ${detail.detail}`,
+      ),
+      code: 'antigravity-model-unavailable',
+      transient: false,
     };
   }
   if (detail) {
@@ -88,13 +100,14 @@ export function parseAntigravityFailureLog(text: string): AntigravityFailureDeta
   for (const line of lines.reverse()) {
     const locationPhrase = /User location is not supported for the API use\.|Your location is not eligible for this service at this time\./i.exec(line);
     if (locationPhrase) return locationError(locationPhrase[0]);
-    const match = /((?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|NOT_FOUND|INTERNAL|UNAVAILABLE)\b.*)$/i.exec(line);
+    const match = /((?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INVALID_ARGUMENT|NOT_FOUND|INTERNAL|UNAVAILABLE)\b.*)$/i.exec(line);
     if (!match?.[1]) continue;
     const raw = match[1];
     if (/LOCATION_NOT_ELIGIBLE/i.test(raw)) return locationError(raw);
     const detail = antigravityDiagnostic(raw);
     if (/RESOURCE_EXHAUSTED|quota|usage limit/i.test(detail)) return { kind: 'quota', detail };
     if (/UNAUTHENTICATED|authentication required|not signed in/i.test(detail)) return { kind: 'auth', detail };
+    if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
     return { kind: 'upstream', detail };
   }
   return undefined;

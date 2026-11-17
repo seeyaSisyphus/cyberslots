@@ -140,5 +140,16 @@ describe('pollAntigravityFailureLog', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('从真实日志提取模型不可用 / Pro 掉级错误，映射到 antigravity-model-unavailable', () => {
+    const detail = parseAntigravityFailureLog(
+      'E1116 15:05:10.000000 101 errorreport.go:307] agent executor error: generating and executing: INVALID_ARGUMENT (code 400): selected model "gemini-4-hydrogen" is not among the models available to this account',
+    );
+    expect(detail).toMatchObject({ kind: 'model-unavailable' });
+    expect(antigravityFailureError(detail)).toMatchObject({
+      code: 'antigravity-model-unavailable',
+      transient: false,
+    });
+  });
 });
 

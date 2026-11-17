@@ -245,9 +245,12 @@ describe('antigravityQuota', () => {
       throw new Error('expected parseAntigravityUsage to throw');
     };
     expect(thrown({ status: 'ERROR', response: '', error: 'authentication required' }).kind).toBe('auth-required');
+    expect(thrown({ status: 'ERROR', response: '', error: 'authentication failed or timed out' }).kind).toBe('auth-required');
     expect(thrown({ status: 'ERROR', response: '', error: '403 permission denied' }).kind).toBe('restricted');
     expect(thrown({ status: 'ERROR', response: '', error: 'upstream exploded' }).kind).toBe('unavailable');
     expect(classifyAntigravityAccountError('not signed in')).toBe('auth-required');
+    expect(classifyAntigravityAccountError('authentication failed or timed out')).toBe('auth-required');
+    expect(classifyAntigravityAccountError('invalid_grant')).toBe('auth-required');
     expect(classifyAntigravityAccountError('account suspended')).toBe('restricted');
     expect(classifyAntigravityAccountError('network timeout')).toBe('unavailable');
   });

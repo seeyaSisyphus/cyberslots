@@ -52,9 +52,15 @@ export function antigravityAccountRpc(method: string, params: Record<string, unk
 
 export function antigravityAccountFor(cliPath: string | undefined, slot?: AntigravityAccountSlotId) {
   const pool = antigravityAccountPool({ rootDir: join(app.getPath('userData'), 'antigravity'), cliPath });
-  const account = pool.account(slot ?? pool.activeSlot);
-  if (!account.credentialIsolated) throw new Error('当前 agy 使用系统共享凭据，备用槽目录不可用于独立会话');
-  return account;
+  if (typeof pool.isSlotUsable === 'function' && typeof pool.pickUsableSlot === 'function') {
+    const requested = slot ?? pool.activeSlot;
+    const chosen = pool.isSlotUsable(requested)
+      ? requested
+      : (pool.pickUsableSlot({ excludeSlot: slot }) ?? requested);
+    const acc = pool.account(chosen);
+    if (acc.credentialIsolated) return acc;
+  }
+  return pool.account(slot ?? pool.activeSlot);
 }
 
 async function warmMergedCatalogForRemote(

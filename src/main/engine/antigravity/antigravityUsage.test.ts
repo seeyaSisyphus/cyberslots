@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { createFakeAntigravityAcpProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 import { AntigravityAdapter, type AntigravityAdapterOptions } from './AntigravityAdapter';
 import type { AntigravityAcpProcess } from './AntigravityAcpProcess';
@@ -46,17 +47,17 @@ const baseSession = (withThoughtLevel: boolean, thoughtValues: string[] = ['low'
   sessionId: 'session-usage',
   configOptions: [
     {
-      id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gemini-3.8-flash',
+      id: 'model', name: 'Model', category: 'model', type: 'select' as const, currentValue: 'gemini-3.8-flash',
       options: [{ value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
     },
     ...(withThoughtLevel
       ? [{
-        id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: thoughtValues[0],
+        id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select' as const, currentValue: thoughtValues[0] ?? '',
         options: thoughtValues.map((value) => ({ value, name: value })),
       }]
       : []),
     {
-      id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: 'default',
+      id: 'mode', name: 'Mode', category: 'mode', type: 'select' as const, currentValue: 'default',
       options: [{ value: 'default', name: 'Default' }, { value: 'accept-edits', name: 'Accept edits' }, { value: 'plan', name: 'Plan' }],
     },
   ],
@@ -66,14 +67,14 @@ const baseSession = (withThoughtLevel: boolean, thoughtValues: string[] = ['low'
   },
 });
 
-/** 手写 connection：只覆盖 start / prompt 用到的 ACP 方法，用于构造「缺配置域」的会话。 */
 function fakeProcess(session: ReturnType<typeof baseSession>, configCalls: Array<Record<string, unknown>>): AntigravityAcpProcess {
-  const connection = {
+  return createFakeAntigravityAcpProcess({
+    pid: 1,
     initialize: async () => initializeResponse,
     newSession: async () => session,
     unstable_setSessionModel: async () => ({}),
-    setSessionConfigOption: async (params: Record<string, unknown>) => {
-      configCalls.push(params);
+    setSessionConfigOption: async (params) => {
+      configCalls.push({ ...params });
       // 复刻真实 ACP 的拒绝面：不支持的思考档位会抛错。守卫缺失时 start 会因此失败。
       if (params.configId === 'thought_level') {
         const option = (session.configOptions as Array<{ id: string; options?: Array<{ value: string }> }>)
@@ -85,8 +86,7 @@ function fakeProcess(session: ReturnType<typeof baseSession>, configCalls: Array
     },
     prompt: async () => ({ stopReason: 'end_turn' }),
     cancel: async () => undefined,
-  };
-  return { connection, pid: 1, stderrTail: [], dispose: async () => undefined } as unknown as AntigravityAcpProcess;
+  });
 }
 
 function adapterWithSession(session: ReturnType<typeof baseSession>, effort: string) {

@@ -152,4 +152,19 @@ describe('desktopEventProjector F5 · session.meta 同步与 undefined 清零', 
 
     expect(h.getState().ui.s1?.commands).toEqual([]);
   });
+
+  it('session.meta 携带 antigravityAccountSlot 时清空过期 models 与 thinking，防止切号后沿用旧账号模型列表', () => {
+    const h = createHarness();
+    h.send({
+      seq: 1,
+      event: {
+        type: 'session.meta',
+        patch: { antigravityAccountSlot: 3, engineSessionId: '', engineSessionCwd: '' },
+      },
+    });
+
+    expect(h.getState().sessions[0]?.antigravityAccountSlot).toBe(3);
+    expect(h.getState().ui.s1?.models.available).toEqual([]);
+    expect(h.getState().ui.s1?.thinking).toBeUndefined();
+  });
 });

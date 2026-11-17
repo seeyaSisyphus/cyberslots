@@ -7,12 +7,14 @@ vi.mock('electron', () => ({
   app: { getPath: () => join(tmpdir(), 'cyberslots-warmup-settings-test') },
 }));
 
+import { RequestError } from '@agentclientprotocol/sdk';
 import type { AntigravityAccountQuotaView, AntigravityAccountSlotId } from '@shared/antigravity';
 import {
   defaultAntigravityWarmupSettings,
   mergeAntigravityWarmupPatch,
   type AntigravityWarmupSettings,
 } from '@shared/antigravityWarmup';
+import { createFakeAntigravityAcpProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 import { SettingsStore } from '../../config/settings';
 import { validateAndMergeWarmupPatch } from '../../remote/antigravityWarmupRpc';
@@ -64,58 +66,55 @@ function fakeAcpSession(opts: {
     { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
   ];
   const configOptions = [
-    { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: models[0]!.value, options: models },
+    { id: 'model', name: 'Model', category: 'model', type: 'select' as const, currentValue: models[0]!.value, options: models },
     ...(opts.thoughtValues?.length
       ? [
           {
             id: 'thought_level',
             name: 'Thinking',
             category: 'thought_level',
-            type: 'select',
-            currentValue: opts.thoughtValues[0],
+            type: 'select' as const,
+            currentValue: opts.thoughtValues[0] ?? '',
             options: opts.thoughtValues.map((value) => ({ value, name: value })),
           },
         ]
       : []),
   ];
-  const proc = {
+  const proc = createFakeAntigravityAcpProcess({
     pid: 123,
-    stderrTail: [],
-    connection: {
-      initialize: async (params: unknown) => {
-        calls.push({ method: 'initialize', params });
-        return { protocolVersion: 1, authMethods: [] };
-      },
-      newSession: async (params: unknown) => {
-        calls.push({ method: 'newSession', params });
-        return { sessionId: 'warmup-1', configOptions };
-      },
-      unstable_setSessionModel: async (params: unknown) => {
-        calls.push({ method: 'setSessionModel', params });
-        return {};
-      },
-      loadSession: async (params: unknown) => {
-        calls.push({ method: 'loadSession', params });
-        return { configOptions };
-      },
-      setSessionConfigOption: async (params: unknown) => {
-        calls.push({ method: 'setSessionConfigOption', params });
-        return { configOptions };
-      },
-      prompt: async (params: unknown) => {
-        calls.push({ method: 'prompt', params });
-        if (opts.promptError) throw opts.promptError;
-        return { stopReason: 'end_turn' };
-      },
-      closeSession: async (params: unknown) => {
-        calls.push({ method: 'closeSession', params });
-        return {};
-      },
+    initialize: async (params) => {
+      calls.push({ method: 'initialize', params });
+      return { protocolVersion: 1, authMethods: [] };
     },
-    dispose: async () => {
+    newSession: async (params) => {
+      calls.push({ method: 'newSession', params });
+      return { sessionId: 'warmup-1', configOptions };
+    },
+    unstable_setSessionModel: async (params) => {
+      calls.push({ method: 'setSessionModel', params });
+      return {};
+    },
+    loadSession: async (params) => {
+      calls.push({ method: 'loadSession', params });
+      return { configOptions };
+    },
+    setSessionConfigOption: async (params) => {
+      calls.push({ method: 'setSessionConfigOption', params });
+      return { configOptions };
+    },
+    prompt: async (params) => {
+      calls.push({ method: 'prompt', params });
+      if (opts.promptError) throw opts.promptError;
+      return { stopReason: 'end_turn' };
+    },
+    closeSession: async (params) => {
+      calls.push({ method: 'closeSession', params });
+      return {};
+    },
+    onDispose: () => {
       disposed = true;
     },
-  } as unknown as AntigravityAcpProcess;
+  });
   return { proc, calls, isDisposed: () => disposed };
 }
 
@@ -187,7 +186,7 @@ describe('antigravityWarmupExecutor', () => {
   it('鉴权失效或执行报错时安全返回 error 并清理进程', async () => {
     const root = tempDir();
     const { proc, isDisposed } = fakeAcpSession({
-      promptError: new Error('Authentication required: please run login'),
+      promptError: new RequestError(-32000, 'Authentication required: please run login'),
     });
     const res = await runAntigravityWarmupPrompt({
       account: fakeAccount(1, root),
@@ -223,31 +222,28 @@ describe('antigravityWarmupExecutor', () => {
     // 2. loadSession 超时后不再继续发 prompt
     let promptCalled = false;
     let loadTimedOutDisposed = false;
-    const loadTimeoutProc = {
+    const loadTimeoutProc = createFakeAntigravityAcpProcess({
       pid: 1,
-      stderrTail: [],
-      connection: {
-        initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
-        newSession: async () => ({
-          sessionId: 's-load',
-          configOptions: [
-            { id: 'model', name: 'M', category: 'model', type: 'select', currentValue: 'gemini-3-flash', options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] },
-            { id: 'thought_level', name: 'T', category: 'thought_level', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'low' }] },
-          ],
-        }),
-        unstable_setSessionModel: async () => ({}),
-        loadSession: async () => await new Promise(() => {}),
-        setSessionConfigOption: async () => ({ configOptions: [] }),
-        prompt: async () => {
-          promptCalled = true;
-          return { stopReason: 'end_turn' };
-        },
-        closeSession: async () => ({}),
+      initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
+      newSession: async () => ({
+        sessionId: 's-load',
+        configOptions: [
+          { id: 'model', name: 'M', category: 'model', type: 'select', currentValue: 'gemini-3-flash', options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] },
+          { id: 'thought_level', name: 'T', category: 'thought_level', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'low' }] },
+        ],
+      }),
+      unstable_setSessionModel: async () => ({}),
+      loadSession: async () => await new Promise(() => {}),
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async () => {
+        promptCalled = true;
+        return { stopReason: 'end_turn' };
       },
-      dispose: async () => {
+      closeSession: async () => ({}),
+      onDispose: () => {
         loadTimedOutDisposed = true;
       },
-    } as unknown as AntigravityAcpProcess;
+    });
     const loadRes = await runAntigravityWarmupPrompt({
       account: fakeAccount(1, root),
       cwd: root,
@@ -264,24 +260,21 @@ describe('antigravityWarmupExecutor', () => {
 
     // 3. closeSession 挂起在限时内放行，不阻塞 ok 返回且进程被销毁
     let hangCloseDisposed = false;
-    const hangCloseProc = {
+    const hangCloseProc = createFakeAntigravityAcpProcess({
       pid: 2,
-      stderrTail: [],
-      connection: {
-        initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
-        newSession: async () => ({
-          sessionId: 's-close',
-          configOptions: [
-            { id: 'model', name: 'M', category: 'model', type: 'select', currentValue: 'gemini-3-flash', options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] },
-          ],
-        }),
-        prompt: async () => ({ stopReason: 'end_turn' }),
-        closeSession: async () => await new Promise(() => {}),
-      },
-      dispose: async () => {
+      initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
+      newSession: async () => ({
+        sessionId: 's-close',
+        configOptions: [
+          { id: 'model', name: 'M', category: 'model', type: 'select', currentValue: 'gemini-3-flash', options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] },
+        ],
+      }),
+      prompt: async () => ({ stopReason: 'end_turn' }),
+      closeSession: async () => await new Promise(() => {}),
+      onDispose: () => {
         hangCloseDisposed = true;
       },
-    } as unknown as AntigravityAcpProcess;
+    });
     const closeRes = await runAntigravityWarmupPrompt({
       account: fakeAccount(1, root),
       cwd: root,
@@ -296,21 +289,18 @@ describe('antigravityWarmupExecutor', () => {
 
     // 4. advertised 模型即使存在但归属跨通道时拒绝预热（skipped-no-model）
     let crossDisposed = false;
-    const crossProc = {
+    const crossProc = createFakeAntigravityAcpProcess({
       pid: 3,
-      stderrTail: [],
-      connection: {
-        initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
-        newSession: async () => ({
-          sessionId: 's-cross',
-          configOptions: [],
-          models: { availableModels: [{ modelId: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }] },
-        }),
-      },
-      dispose: async () => {
+      initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
+      newSession: async () => ({
+        sessionId: 's-cross',
+        configOptions: [],
+        models: { availableModels: [{ modelId: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }], currentModelId: 'claude-sonnet-4-6' },
+      }),
+      onDispose: () => {
         crossDisposed = true;
       },
-    } as unknown as AntigravityAcpProcess;
+    });
     const crossRes = await runAntigravityWarmupPrompt({
       account: fakeAccount(1, root),
       cwd: root,
@@ -545,7 +535,7 @@ describe('AntigravityWarmupService', () => {
         channels: { thirdParty: { enabled: true, modelId: 'claude-sonnet-4-6', effort: 'high' } },
       }),
     });
-    store.set({ antigravityWarmup: { enabled: false } as unknown as AntigravityWarmupSettings });
+    store.set({ antigravityWarmup: mergeAntigravityWarmupPatch(store.get().antigravityWarmup, { enabled: false }) });
     expect(store.get().antigravityWarmup?.prompt).toBe('custom-prompt');
     expect(store.get().antigravityWarmup?.slots).toEqual([1, 2]);
     expect(store.get().antigravityWarmup?.channels?.thirdParty?.modelId).toBe('claude-sonnet-4-6');

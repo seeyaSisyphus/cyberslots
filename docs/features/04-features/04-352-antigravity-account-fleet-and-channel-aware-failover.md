@@ -62,3 +62,72 @@
 1. **舰队扩容与持久化**：设置 → 引擎 → Antigravity 点「添加槽位」新增账号 5（及以上），重启应用后新槽位与登录态仍在；未登录槽点删除图标立即移除，已登录槽经「账号更多操作 → 移除槽位 → 确认移除」移除后该槽不再参与自动切号。
 2. **通道权限跳号**：准备「全通道且即将耗尽 / 仅 Gemini / 含 Claude·Argon」三个账号，用全通道账号发起 Claude 模型对话直至触发限额，观察是否**跳过仅 Gemini 的账号**直接切到含 Claude 的账号续跑（而非卡在无权账号上）。
 3. **切换耗时**：账号池刚完成一次刷新（30s 内）时再次触发切号，观察是否无需等待逐账号 `/usage` 串行探测即可快速切入可用账号。
+
+## 7. 2026-11-16 追加：单对话手动切号 · 掉级模型自动换号 · 失效槽位自动迁移
+
+> 2026-11-16 落地。把账号舰队从「全局默认账号 + 自动额度切号」补齐到**单条对话可手动换号**（桌面 + 手机 + 加号菜单），并让「Pro 掉级导致模型不可用」「绑定槽被移除 / 退出登录」不再把对话卡在不可用账号上：切号只改本对话绑定、不动全局 `activeSlot`；模型掉级走独立判据在**首包发出前**完成换号交接。
+
+### 7.1 判据：功能设计遗漏（三处）
+
+1. **单对话切号入口从未规划** —— 账号池只有全局 `activeSlot` 与设置页账号卡，`SessionMeta.antigravityAccountSlot` 只能由自动切号 / 交接写入；用户想把某一条对话挪到另一个账号，只能改全局默认（波及其它对话）。手机端 `SessionSummary` / `SafeSessionMeta` 也不投影槽位，跨端无从展示当前账号。
+2. **自动切号只认额度耗尽** —— `findFailover` 的取证前提是「源槽 `/usage` 坐实该通道耗尽」；agy 因 Pro 掉级把模型踢出可用列表时返回 `NOT_FOUND` / `model not among available` / `thinking level not offered`，此前被归入通用 `upstream` 终止错误，账号维度已不可用却仍按「同账号可重试」处理，重试必然复现。
+3. **失效槽位没有兜底** —— 槽位移除 / 退出登录只改账号池状态，存量会话仍绑定旧槽；冷启动 `resolveAntigravitySessionAccount` 直接取该槽并重建 `accounts/slot-<N>` 目录（已删槽被复活），或长期卡在 `auth-required`；fork / 切引擎还会把失效槽原样继承给新会话。
+
+### 7.2 切号候选项单一真源（`src/shared/antigravity.ts`）
+
+- **Pro 判定与模型 key 归一化**：`antigravityModelRequiresPro(modelId)` 按通道（`argon` / `thirdParty`）或型号（`hydrogen` / `orchestrator`）判定；`antigravityModelKey` 忽略 vendor 前缀与外挂思考档后缀（`-low/-medium/-high/-xhigh`），但保留 `gpt-oss-120b-medium` 这类**基名自带档位**的型号，供账号池「不可用模型登记」与会话切号共用同一口径。
+- **通道权限判定**：`antigravityQuotaHasProChannels` / `antigravityQuotaLacksProChannels`（已有额度桶但完全没有 Pro 通道 = 已坐实免费号）、`antigravityQuotaLacksModelAccess(quota, modelId)`（缺该模型所属具体通道或 Pro 通道）；额度未拉取 / 桶为空一律视为「未知」，不当成无权。
+- **候选代价**：`antigravityQuotaCandidatePenalty` —— Pro 模型对没有 Pro 通道的账号 +10、未知 +5，同档再按 `antigravityQuotaExtraHigherChannels` 排；普通模型沿用「优先消耗纯 Gemini 号」。自动切号与手动菜单共用该排序口径。
+- **菜单选项派生**：`antigravitySessionSwitchOptions(pool, currentSlot, modelId)` 只对多账号平台返回非空；每组排序为「可选（Pro → 未知 → 免费）→ 当前槽 → 不可用槽」，同组按槽位升序；`disabledReason` 优先级 `current` → `unverified` → `restricted` → `auth-required`（含槽 2+ 未配置凭据）→ `pro-missing`（当前模型要 Pro 且该槽已坐实免费）→ `channel-missing`（缺目标模型具体通道）。
+
+### 7.3 手动切号链路（主进程 / IPC / RPC）
+
+- **入口**：IPC `session:switch-antigravity-account`（`src/main/ipc.ts`、`src/preload/index.ts`、`src/shared/ipc.ts`）→ `SessionManager.switchAntigravityAccount` → `SessionRuntimeLifecycle.switchAntigravityAccountManual`；手机端 RPC `session.switchAntigravityAccount`（`src/main/remote/rpcSessionControlHandlers.ts`，超时档 60s）复用同一实现。
+- **前置校验**（`assertManualSwitchPreconditions`）：仅 `antigravity` 引擎；槽位合法；会话不忙（`running` / `awaiting` / `starting` / 排队中 / 压缩中）；目标槽存在且 `isSlotUsable`；当前模型在目标槽 `isSlotModelUnavailable` 为假 —— 任一不满足给出明确中文/英文错误，RPC 侧非法槽位 `-32602`、业务拒绝 `RemoteError(4000)` 原样透传。
+- **执行顺序**：与自动切号 / 自动迁移共用 `runManualHandover` 互斥锁（并发第二个请求直接报「正在切换账号，请稍候」）→ `messageStore.flush` → `seedHistoryFor({ replayOriginal:false })` 把本地上下文落成种子 → 改 `meta.antigravityAccountSlot`、清 `engineSessionId` / `engineSessionCwd` / `towerRetainFromEngineSessionId` 与运行时模型 → 落盘 → `close` 关闭旧账号实例（唤醒滞留队列）→ 推送 `session.meta` 补丁（`antigravityAccountSlot` + 空引擎会话 id）→ 成功提交后追加系统提示「⇄ 已将本对话账号切换为 Antigravity 账号 N（email），后续提问将携带本地上下文继续」；系统提示写入失败只告警、不回滚已提交槽位。
+- **不变量**：只改本对话 `meta`，**不调用 `setActiveAccountSlot`**（全局默认账号与其它对话不受影响）；切号后 `sessionRuntimeFold` 收到 `antigravityAccountSlot` 补丁即清空过期 `models` / `thinking`，桌面 `antigravityCatalogLoader` 以 `slot` 为键管理在途请求与已加载槽，避免沿用旧账号模型目录。
+- **远程投影**：`SessionSummary` / `SafeSessionMeta` 携带 `antigravityAccountSlot`；RPC 成功后推 `session.updated`、按新槽 `hydrateAntigravityAccountCatalog` 回填思考档 / 模型标签 / fallback 并推 `session.runtime`。
+
+### 7.4 双端加号菜单
+
+- **桌面**（`Composer.tsx` / `ComposerBars.tsx` / `composer/AntigravityAccountMenu.tsx`）：`+` 菜单新增「切换账号」行（仅多账号平台显示，右侧显示当前账号号），点击进入账号子菜单 —— 当前槽打勾并锁定、Pro/免费徽标、各通道最低额度摘要、刷新额度按钮、忙碌横幅；每行点击调 `window.cyberslots.sessionSwitchAntigravityAccount(sessionId, slot)`，成功后清空本会话可用模型、按新槽 `loadAntigravityCatalog(false, slot)`、Toast 提示并关闭菜单。单账号平台整行不渲染。
+- **手机**（`SessionComposerFooter.tsx` / `MobileAntigravitySessionSwitch.tsx`）：`+` 菜单内嵌「切换账号」行 + `SelectSheet`（≥7 项可搜索），当前槽显示为触发器；忙碌时轻触反馈并 Toast「当前回合进行中，请等待结束或停止后再切换账号」；成功后 `upsertSession` 更新摘要、异步重拉 `session.getRuntime` 刷新模型列表。
+- **i18n**：桌面 `src/renderer/src/i18n/domains/antigravity.ts` 与手机 `mobile/src/i18n/{types,zh,en}.ts` 新增 `antigravitySessionSwitch*` 11 键（菜单 / 标题 / 说明 / 忙碌 / 返回 / 成功 / 失败 / 缺 Pro / 缺通道 / Pro / 免费 / 无可用账号）。
+
+### 7.5 掉级 / 模型不可用自动换号
+
+- **识别**：`isAntigravityModelUnavailableDetail` 匹配「selected model not among available / model not in dropdown / model not found / unknown model / thinking level not offered for model / requires Pro」等文案；`antigravityFailure` 日志解析新增 `INVALID_ARGUMENT` / `NOT_FOUND`，把 404 `NOT_FOUND` 终止行纳入失败收口（避免 404 被当成正常完成）；统一错误码 `antigravity-model-unavailable`，`transient: false` 并进 `terminalErrorCodes`（同账号盲目重试无效）。ACP 启动阶段识别为模型不可用时**不落永久错误卡**（交由自动换号），内核状态置 `model-unavailable` 后抛带 code 的错误。
+- **账号池账本**：`unavailableModels`（按槽记录本进程内已确认不可用的模型 key）与 `proDowngraded`（`/usage` 从「含 Pro 通道」跌为「完整 Gemini 免费桶」时标记；瞬时残缺桶不误判；Pro 通道重现 / 重登 / 退出登录即清除）。`isSlotModelUnavailable(slot, modelId)` = 已知失败 ∪ 缓存额度坐实缺通道，手动切号校验与自动选号共用。
+- **切号判据**：`findFailover(..., { reason:'model-unavailable' })` 跳过「源槽额度耗尽」取证，候选槽必须无该模型不可用记录且 `/usage` 不判缺通道，排序走 `antigravityQuotaCandidatePenalty`（Pro 模型优先 Pro 号）；全部无解返回 `model-unavailable` 并提示「请切换到 Pro 账号或更换可用模型」，账号限制仍熔断。
+- **首包前预检**：`PromptPreparable.preparePrompt` 让会话层在**真正发出 `session/prompt` 之前**完成权限重载、转录游标同步、模型核验；命中模型不可用且开启自动切号时 `recoverModelUnavailableBeforeTurn` → `handover(slot, replayOriginal:false)` → 重新 `ensureRuntime` + `preparePrompt` 再发首包，用户消息不丢不重；adapter 用 token 化 `promptPreparing` 抑制窗口（`beginPromptPrepare` / `cancelPreparedPrompt`）防止预检期转录与工具帧污染，并发多 token 只释放各自窗口。
+- **服务端静默改模型防护**：`config_option_update` 把当前模型从可用枚举中移除时记 `droppedModelExpected`（日志 `config_option_update dropped active model`），发消息前用 `unstable_setSessionModel` 核验/纠正，失败按 `antigravity-model-unavailable` 标记；transcript 游标同步（`loadSession`）回来也会复核当前 config 是否仍指向预期模型。
+
+### 7.6 失效槽位自动迁移
+
+- **广播**：账号池 `onSlotInvalidated(slot, 'removed' | 'logged-out')`（移除槽位、退出登录时触发）+ `hasSlot` / `isLoggedOut` / `isSlotUsable` / `pickUsableSlot({ excludeSlot, modelId })`，经 `createAntigravityRecoveryPoolPort` / `antigravitySessionRecovery` 暴露给恢复器与会话层。
+- **三处兜底**：① 启动期 `reconcileUnavailableAntigravitySlots` 扫描全部会话，绑定槽「已移除 / 已登出 / 槽 2+ 不可用」即迁移；② 运行时 `onSlotInvalidated` → `reconcileInvalidatedAntigravitySlot`；③ 回合启动前 `reconcileAntigravitySlotBeforeStart` 再核一次。迁移前先取消正在进行中的回合、`seedHistoryFor(replayOriginal:false)` 落本地上下文，再改槽 + 清引擎会话，成功后追加「账号 N 已移除/已退出登录/已不可用，已自动迁移到账号 M」；找不到可用目标时明确报「没有其他可用账号」，不静默放过。
+- **启动器防串号**（`plugins/antigravity.plugin.ts`）：`resolveAntigravitySessionAccount` 对请求槽做可用性判定，失效则按 `pickUsableSlot({ excludeSlot, modelId })` 改道，并在 `meta.antigravityAccountSlot` 被重分配时丢弃旧 `resumeSessionId`（不跨账号续原生会话），避免沿用旧账号凭据或复活已删槽目录。
+- **fork / 切引擎继承**（`sessionSwitchCoordinator.ts`）：仅当源槽仍存在且未登出时继承 `antigravityAccountSlot`；失效则重新选槽（含 `modelId` 约束），选不到则清空，并强制 `seedOnly` 走本地种子而非原生分叉。
+
+### 7.7 边界与非目标
+
+- **手动切号不改全局默认账号**：`activeSlot` 仍是「新会话默认账号」，单对话槽位只作用于该会话；自动切号（额度 / 掉级）仍受设置项 `antigravityAutoSwitch` 约束，手动切号不受该开关限制。
+- **单账号平台不展示入口**：`multiAccountSupported` 为 false（Windows / macOS 共享凭据）时双端菜单行与切换组件整体不渲染。
+- **不做额度预测**：仅依据已拉取的 `/usage` 与已知失败记录判定；额度未知的账号保持可选（按未知排序），不因为未知而禁选。
+
+### 7.8 关键文件
+
+`src/shared/antigravity.ts`、`src/main/providers/antigravity/{ports,accountFailover,accountPool}.ts`、`src/main/engine/antigravity/{AntigravityAdapter,antigravityRecovery,antigravitySessionRecovery,antigravityTurnError,antigravityFailure}.ts`、`src/main/engine/session/{sessionRuntimeLifecycle,sessionSwitchCoordinator,sessionPromptCoordinator}.ts`、`src/main/engine/{SessionManager,turnRetry,plugins/antigravity.plugin}.ts`、`src/main/{ipc.ts,remote/rpcHandler.ts,remote/rpcSessionControlHandlers.ts,remote/settingsProjection.ts,remote/antigravityAccounts.ts}`、`src/renderer/src/components/{Composer.tsx,composer/ComposerBars.tsx,composer/AntigravityAccountMenu.tsx}`、`src/renderer/src/store/{antigravityCatalogLoader,chatStoreCatalogInit}.ts`、`mobile/src/{components/MobileAntigravitySessionSwitch.tsx,pages/session/SessionComposerFooter.tsx,rpc/client.ts,i18n/{types,zh,en}.ts}`。
+
+### 7.9 验证
+
+- **定向单测**：`npx vitest run src/shared/antigravity.test.ts src/main/providers/antigravity/accountPool.test.ts src/main/engine/SessionManager.antigravity.test.ts src/main/engine/antigravity/antigravityRecovery.test.ts src/main/engine/antigravity/AntigravityAdapter.test.ts src/main/engine/antigravity/antigravityTurnError.test.ts src/main/engine/antigravity/antigravityFailure.test.ts src/main/remote/rpcHandler.antigravitySwitch.test.ts src/renderer/src/components/Composer.addMenuAccount.test.tsx mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx src/renderer/src/store/desktopEventProjector.sessionMeta.test.ts` —— **11 文件 / 198 例全绿**。
+- **覆盖锚点**：手动切号只改目标会话槽且不动全局 `activeSlot`、忙碌 / 受限 / 缺 Pro 拦截、切号期间与排队消息互斥并在完成后唤醒队列、系统提示失败不回滚、失效槽在事件与冷启动两条路径自动迁移且不重建已删目录、Pro 掉级在 `start()` / `preparePrompt()` 阶段首包前换 Pro 槽、`recoverModelUnavailableBeforeTurn` 交接 `replayOriginal=false`、404 / 400 日志不被误判为额度耗尽、`antigravitySessionSwitchOptions` 排序与 `channel-missing` 判定、切号后 `session.meta` 清空过期模型列表。
+- 按契约 417 **未跑全量**（`npm run test:full` 未执行）。
+
+### 7.10 待用户实测
+
+1. **单对话手动切号**：桌面 / 手机 `+` 菜单 →「切换账号」选另一账号 → 本对话后续提问由新账号续跑且出现「已切换为账号 N」系统提示；其它对话与新建对话的默认账号保持不变。
+2. **缺 Pro 禁选**：用一个已坐实免费版的账号 + `hydrogen` / `claude` 等 Pro 模型打开菜单 → 该账号显示「当前模型需要 Pro 会员」且不可选；仅缺具体通道时显示「当前账号缺少该模型通道权限」。
+3. **掉级自动换号**：开启设置里的自动切号，Pro 账号掉级后用 Pro 模型提问 → 首包前自动切到可用 Pro 账号并提示（全部无 Pro 时明确提示换模型或换账号），用户消息不重复发送。
+4. **失效槽位迁移**：移除或退出当前对话绑定的账号后重启应用 / 直接提问 → 会话自动迁到可用账号并带本地上下文继续，被删槽目录不被重建。

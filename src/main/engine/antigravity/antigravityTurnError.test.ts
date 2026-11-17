@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../providers/antigravity/antigravityQuota';
-import { classifyAntigravityTurnError } from './antigravityTurnError';
+import { classifyAntigravityTurnError, isAntigravityModelUnavailableError } from './antigravityTurnError';
 
 /**
  * 归类顺序即优先级：认证 → 账号受限 → 配额 → 限流 → 进程退出 → 网络/兜底。
@@ -55,5 +55,23 @@ describe('classifyAntigravityTurnError', () => {
     expect(result.transient).toBeUndefined();
     expect(result.quotaExhausted).toBeUndefined();
     expect(result.message).toContain(detail);
+  });
+
+  it('Pro 掉级 / 模型不在当前账号可用列表 / 思考深度失配回落均归入 antigravity-model-unavailable', () => {
+    const samples = [
+      'selected model "gemini-4-hydrogen" is not among the models available to this account',
+      'Thinking level "xhigh" is not offered for model "Gemini 3.8 Flash"',
+      'model "gemini-4-hydrogen" is not in the user\'s model dropdown: missing tier',
+      'failed to resolve model "gemini-4-hydrogen": model not found',
+    ];
+    for (const detail of samples) {
+      const result = classifyAntigravityTurnError(detail, DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER);
+      expect(result.code).toBe('antigravity-model-unavailable');
+      expect(result.transient).toBe(false);
+      expect(result.modelUnavailable).toBe(true);
+      expect(isAntigravityModelUnavailableError(new Error(detail))).toBe(true);
+    }
+    // auth / restricted / quota 优先级仍高于 model-unavailable
+    expect(classifyAntigravityTurnError('RESOURCE_EXHAUSTED: selected model is not among the models available', DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER).code).toBe('antigravity-quota-exhausted');
   });
 });

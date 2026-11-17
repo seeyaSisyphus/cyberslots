@@ -42,6 +42,7 @@ import type {
   CommandCatalogAware,
   ContextWindowAware,
   EngineAdapter,
+  PromptPreparable,
 } from '../EngineAdapter';
 import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
@@ -64,7 +65,7 @@ import {
 } from '../acp/acpWire';
 import { planAcpPermission } from '../acp/acpPermission';
 import { acpSessionUpdateKind, dispatchAcpSessionUpdate } from '../acp/acpSession';
-import { resolveAntigravityModelId } from './antigravityAcp';
+import { resolveAntigravityModelId, resumeOrLoadAntigravitySession } from './antigravityAcp';
 import { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
 import {
   parseAntigravityTaskCompletion,
@@ -72,6 +73,7 @@ import {
   type OpenExecuteToolSummary,
 } from './antigravityBackgroundTask';
 import {
+  canResumeIdleTranscriptWatch,
   isSelfResumedTurnBusy,
   parseAntigravitySubagentMessage,
   runAntigravityInteractionContinuation,
@@ -98,12 +100,18 @@ const NOOP_QUOTA_CLASSIFIER: AntigravityQuotaClassifier = {
 };
 import {
   classifyAntigravityTurnError,
+  isAntigravityModelUnavailableDetail,
   type AntigravityTurnError,
 } from './antigravityTurnError';
 import { decidePromptStop } from './antigravityStopPolicy';
 import { buildPromptTurnUsage } from './antigravityPromptUsage';
 import { SelfResumedQuiet } from './antigravitySelfResumedQuiet';
-import { AntigravityTurnSuppression, hasExistingAntigravityCardFrame, readAntigravityCompletionForSuppression } from './antigravityTurnSuppression';
+import {
+  AntigravityTurnSuppression,
+  hasExistingAntigravityCardFrame,
+  readAntigravityCompletionForSuppression,
+  type AntigravitySuppressionTiming,
+} from './antigravityTurnSuppression';
 import { resolveSessionState } from './antigravitySessionState';
 import { buildPromptBlocks, buildSessionParams, type AntigravitySessionParams } from './antigravitySessionInput';
 import {
@@ -202,12 +210,14 @@ export interface AntigravityAdapterOptions {
   /** 空 ACP 回执等待原生派发证据的有界窗口（毫秒）；测试用。 */
   subagentDispatchBindTimeoutMs?: number;
   interactionStallMs?: number;
+  /** session/load 重放静默期配置（测试用）。 */
+  replayQuietMs?: AntigravitySuppressionTiming;
   probeVersion?: (explicitPath?: string) => string | undefined;
   resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
 }
 
-export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, ContextWindowAware {
+export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, ContextWindowAware, PromptPreparable {
   readonly commandsReady: Promise<void>;
 
   private process: AntigravityAcpProcess | undefined;
@@ -232,6 +242,8 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   /** 后台挂起期间已上报过一次执行器终态后锁存，防同波 retry 日志刷出多条幽灵失败回合；新 prompt/任务完成/新转录回合解除。 */
   private backgroundFailureLatched = false;
   private turnError: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean } | undefined;
+  /** 服务端 configOptions 静默把会话降到其他模型且原模型不再在可用枚举中时记住原预期模型，发消息前向 agy 核验。 */
+  private droppedModelExpected: string | undefined;
   /** 异步子代理与后台命令的父进程活性账，与卡片的 detached 表达分离。 */
   private readonly background: BackgroundLedger;
   private readonly subagents: AntigravitySubagentController;
@@ -276,14 +288,14 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     this.turnDriver.selfResumed = value;
   }
   private elicitationCounter = 0;
-  private readonly suppression = new AntigravityTurnSuppression({
-    info: (message, data) => log.info('engine.antigravity', message, data),
-    debug: (message, data) => log.debug('engine.antigravity', message, data),
-  });
+  private readonly suppression: AntigravityTurnSuppression;
   private spawnedSkipPermissions = false;
   private pendingPermissionRespawn = false;
   private needsTranscriptCursorSync = false;
   private respawning = false;
+  private readonly preparedPromptTokens = new Set<string>();
+  private lastPreparedEffortToken: string | undefined;
+  private preparedEffortApplied: string | undefined;
   private activeAcpArgs: string[] = [];
   private readonly transcriptWatcher: AntigravityTranscriptWatcher;
   private readonly quota: AntigravityQuotaClassifier;
@@ -295,6 +307,13 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     private readonly opts: AntigravityAdapterOptions,
     emit: EmittedEventSink,
   ) {
+    this.suppression = new AntigravityTurnSuppression(
+      {
+        info: (message, data) => log.info('engine.antigravity', message, data),
+        debug: (message, data) => log.debug('engine.antigravity', message, data),
+      },
+      opts.replayQuietMs,
+    );
     this.sessionId = opts.resumeSessionId ?? '';
     this.model = opts.modelId ?? '';
     this.permissionMode = opts.permissionMode ?? 'default';
@@ -364,7 +383,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
           this.disposed ||
           !this.started ||
           this.respawning ||
-          (this.suppression.postCancel && !this.turnActive) ||
+          this.suppression.postCancel ||
           (this.turnActive && !this.transcriptWatcher.isProjectingTurn),
         hasBackgroundPending: () => this.background.hasPending(),
         isSubagentMessageConsumed: (childId) => this.subagents.isCompletionHandled(childId),
@@ -418,16 +437,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       name: 'transcript-sync',
       onPromptDispatch: () => this.transcriptWatcher.markPromptTurnStart(),
       onTurnEnd: () => {
-        if (
-          !this.disposed &&
-          !this.suppression.postCancel &&
-          this.started &&
-          !this.turnActive &&
-          this.background.hasPending() &&
-          !this.subagents.hasBindingPending
-        ) {
-          this.transcriptWatcher.startWatching();
-        }
+        this.resumeIdleTranscriptWatch();
       },
       onDispose: () => this.transcriptWatcher.stop(),
     };
@@ -605,23 +615,48 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       const auth = isAntigravityAuthRequired(error);
       const detail = error instanceof Error ? error.message : String(error);
       const restricted = this.quota.classifyAccountError(detail) === 'restricted';
+      const modelUnavailable = !auth && !restricted && isAntigravityModelUnavailableDetail(detail);
       const stderr = this.process?.stderrTail.slice(-8).join('\n');
       const authHint = this.opts.accountSlot && this.opts.accountSlot > 1
         ? L(`请在设置 → Antigravity → 账号 ${this.opts.accountSlot} 完成隔离账号登录`, `Sign in to isolated account ${this.opts.accountSlot} under Settings → Antigravity`)
         : L('请先运行 agy acp --login 完成官方登录', 'Run agy acp --login to sign in');
+      const startCode = auth
+        ? 'antigravity-auth-required'
+        : restricted
+          ? 'antigravity-account-restricted'
+          : modelUnavailable
+            ? 'antigravity-model-unavailable'
+            : 'antigravity-start-failed';
       const message = auth
         ? L(`Antigravity CLI 未登录：${authHint}，然后重试`, `Antigravity CLI is not signed in. ${authHint}, then retry`)
-        : L(`Antigravity ACP 启动失败：${detail}${stderr ? `\n${stderr}` : ''}`, `Failed to start Antigravity ACP: ${detail}${stderr ? `\n${stderr}` : ''}`);
-      compatAudit.record('antigravity', auth || restricted ? 'rejected-method' : 'protocol-mismatch', auth ? 'authentication required' : restricted ? 'account restricted' : 'ACP start failed', detail);
-      this.kernel.ingest({
-        kind: 'error',
-        source: auth || restricted ? 'provider' : 'engine',
-        message,
-        code: auth ? 'antigravity-auth-required' : restricted ? 'antigravity-account-restricted' : 'antigravity-start-failed',
-      });
-      this.kernel.setStatus('error', auth ? 'auth-required' : restricted ? 'account-restricted' : 'start-failed');
+        : modelUnavailable
+          ? L(
+              `Antigravity 当前账号不支持所选模型或思考深度（可能 Pro 会员已失效）：${detail}`,
+              `Antigravity current account does not support the requested model or thinking level (Pro membership may have expired): ${detail}`,
+            )
+          : L(`Antigravity ACP 启动失败：${detail}${stderr ? `\n${stderr}` : ''}`, `Failed to start Antigravity ACP: ${detail}${stderr ? `\n${stderr}` : ''}`);
+      compatAudit.record(
+        'antigravity',
+        auth || restricted || modelUnavailable ? 'rejected-method' : 'protocol-mismatch',
+        auth ? 'authentication required' : restricted ? 'account restricted' : modelUnavailable ? 'model unavailable' : 'ACP start failed',
+        detail,
+      );
+      // 模型不可用（如 Pro 掉级）在 SessionRuntimeLifecycle 中可自动切号重试：不提前往消息流塞一条永久 error 卡，
+      // 未切换时由 reportRuntimeStartFailure 统一发出错事件。
+      if (!modelUnavailable) {
+        this.kernel.ingest({
+          kind: 'error',
+          source: auth || restricted ? 'provider' : 'engine',
+          message,
+          code: startCode,
+        });
+      }
+      this.kernel.setStatus(
+        'error',
+        auth ? 'auth-required' : restricted ? 'account-restricted' : modelUnavailable ? 'model-unavailable' : 'start-failed',
+      );
       await this.dispose();
-      throw new Error(message);
+      throw Object.assign(new Error(message), { code: startCode });
     }
   }
 
@@ -651,15 +686,27 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     this.transcriptWatcher.stop();
   }
 
+  private shouldFallbackResume(error: unknown): boolean {
+    const detail = error instanceof Error ? error.message : String(error);
+    return !isAntigravityAuthRequired(error) && this.quota.classifyAccountError(detail) === 'unavailable';
+  }
+
+  private async resumeOrLoadExistingSession(): Promise<AntigravitySessionState> {
+    return resumeOrLoadAntigravitySession({
+      connection: this.connection(),
+      params: { ...this.sessionParams(), sessionId: this.sessionId },
+      preferNativeResume: this.nativeResumeSessions,
+      suppression: this.suppression,
+      shouldFallback: (error) => this.shouldFallbackResume(error),
+    });
+  }
+
   private async openSession(channel: AcpChannel): Promise<AntigravitySessionState> {
     return acpOpenSession<AntigravitySessionState>(channel, {
       params: this.sessionParams(),
       resumeSessionId: this.opts.resumeSessionId,
       preferNativeResume: this.nativeResumeSessions,
-      shouldFallback: (error) => {
-        const detail = error instanceof Error ? error.message : String(error);
-        return !isAntigravityAuthRequired(error) && this.quota.classifyAccountError(detail) === 'unavailable';
-      },
+      shouldFallback: (error) => this.shouldFallbackResume(error),
       onResumeStart: () => this.suppression.beginReplay(),
       onResumeEnd: () => this.suppression.endReplay(),
       onFallback: async (error, createFresh) => {
@@ -726,27 +773,166 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     );
   }
 
-  async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
-    // 用户新消息优先于自起接续回合：先停转录尾随并收口合成回合，再正常起新回合。
-    if (this.turnActive && this.selfResumed) this.finishTurn('background');
-    if (this.turnActive) throw new Error(L('Antigravity 引擎正忙（回合进行中）', 'Antigravity is busy (a turn is already running)'));
-    this.subagents.detachUnbound();
-    this.transcriptWatcher.stop();
-    const wantSkipPermissions = this.permissionMode === 'yolo' || this.opts.unattended === true;
+  private acquirePreparedPromptToken(token: string): void {
+    if (this.preparedPromptTokens.has(token)) return;
+    this.preparedPromptTokens.add(token);
+    this.suppression.beginPromptPrepare();
+  }
+
+  private releaseAllPreparedPromptTokens(): void {
+    for (const _ of this.preparedPromptTokens) this.suppression.endPromptPrepare();
+    this.preparedPromptTokens.clear();
+    this.lastPreparedEffortToken = undefined;
+    this.preparedEffortApplied = undefined;
+    this.resumeIdleTranscriptWatch();
+  }
+
+  /** 预同步期被取消/中断（未真正发 prompt）时恢复空闲转录尾随，避免后台续行失联。 */
+  private resumeIdleTranscriptWatch(): void {
     if (
+      canResumeIdleTranscriptWatch({
+        disposed: this.disposed,
+        started: this.started,
+        turnActive: this.turnActive,
+        postCancel: this.suppression.postCancel,
+        subagentBindingPending: this.subagents.hasBindingPending,
+        backgroundPending: this.background.hasPending(),
+      })
+    ) {
+      this.transcriptWatcher.startWatching();
+    }
+  }
+
+  private needsPermissionRespawn(): boolean {
+    const wantSkipPermissions = this.permissionMode === 'yolo' || this.opts.unattended === true;
+    return (
       this.pendingPermissionRespawn ||
       (!this.opts.resolveSpawn &&
         !this.opts.unattended &&
         wantSkipPermissions !== this.spawnedSkipPermissions &&
         Boolean(this.sessionId))
-    ) {
+    );
+  }
+
+  private tagModelUnavailableError(error: unknown): unknown {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (!isAntigravityModelUnavailableDetail(detail)) return error;
+    if (error instanceof Error) {
+      (error as Error & { code?: string }).code = 'antigravity-model-unavailable';
+      return error;
+    }
+    return Object.assign(new Error(detail), { code: 'antigravity-model-unavailable' });
+  }
+
+  private async verifyRequestedModelAfterServerDrop(expectedModel: string): Promise<void> {
+    if (!expectedModel || this.disposed || !this.sessionId) return;
+    try {
+      await this.connection().unstable_setSessionModel({ sessionId: this.sessionId, modelId: expectedModel });
+      this.model = expectedModel;
+    } catch (error) {
+      throw this.tagModelUnavailableError(error);
+    }
+  }
+
+  private async verifyActiveModelAfterConfigRefresh(expectedModel: string): Promise<void> {
+    if (!expectedModel || this.disposed) return;
+    const modelOption = this.core.findConfigOption('model');
+    const available = configValues(modelOption);
+    if (available.length === 0) return;
+    const rawCurrent = typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined;
+    if (!rawCurrent) return;
+    const resolvedCurrent = resolveAntigravityModelId(rawCurrent, undefined, this.models, rawCurrent);
+    if (resolvedCurrent !== expectedModel && !available.includes(expectedModel)) {
+      await this.verifyRequestedModelAfterServerDrop(expectedModel);
+    }
+  }
+
+  private async prepareSessionBeforePrompt(effort?: string, applyEffortOnlyIfChanged = false): Promise<void> {
+    if (this.needsPermissionRespawn()) {
       await this.respawnForPermissions();
     } else if (this.needsTranscriptCursorSync) {
       await this.syncTranscriptCursorBeforePrompt();
     }
-    if (effort) await this.applyEffort(effort);
+    if (this.droppedModelExpected) {
+      const expected = this.droppedModelExpected;
+      this.droppedModelExpected = undefined;
+      await this.verifyRequestedModelAfterServerDrop(expected);
+    }
+    if (effort && (!applyEffortOnlyIfChanged || effort !== this.preparedEffortApplied)) {
+      await this.applyEffort(effort);
+    }
+  }
+
+  private preemptSelfResumed(): void {
+    if (this.turnActive && this.selfResumed) {
+      this.needsTranscriptCursorSync = true;
+      this.finishTurn('background');
+    }
+    if (this.turnActive) throw new Error(L('Antigravity 引擎正忙（回合进行中）', 'Antigravity is busy (a turn is already running)'));
+    if (this.transcriptWatcher.hasConsumedUnseenSteps()) this.needsTranscriptCursorSync = true;
+  }
+
+  async preparePrompt(effort?: string, token = '__default__'): Promise<void> {
+    if (this.disposed) return;
+    this.preemptSelfResumed();
+    this.subagents.detachUnbound();
+    this.transcriptWatcher.stop();
+    this.acquirePreparedPromptToken(token);
+    try {
+      await this.prepareSessionBeforePrompt(effort);
+      if (this.disposed || !this.preparedPromptTokens.has(token)) return;
+      this.lastPreparedEffortToken = token;
+      this.preparedEffortApplied = effort;
+    } catch (error) {
+      this.cancelPreparedPrompt(token);
+      throw error;
+    }
+  }
+
+  cancelPreparedPrompt(token?: string): void {
+    if (token === undefined) {
+      this.releaseAllPreparedPromptTokens();
+      return;
+    }
+    if (!this.preparedPromptTokens.delete(token)) return;
+    this.suppression.endPromptPrepare();
+    if (this.preparedPromptTokens.size === 0) this.resumeIdleTranscriptWatch();
+    if (this.lastPreparedEffortToken === token || this.preparedPromptTokens.size === 0) {
+      this.lastPreparedEffortToken = undefined;
+      this.preparedEffortApplied = undefined;
+    }
+  }
+
+  async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
+    // 用户新消息优先于自起接续回合：先停转录尾随并收口合成回合，再正常起新回合。
+    this.preemptSelfResumed();
+    const hadPreparedHold = this.preparedPromptTokens.size > 0;
+    if (!hadPreparedHold) {
+      this.subagents.detachUnbound();
+      this.transcriptWatcher.stop();
+      this.acquirePreparedPromptToken('__prompt__');
+    }
+    const needRespawn = this.needsPermissionRespawn();
+    const needSync = !needRespawn && this.needsTranscriptCursorSync;
+    const needEffort = Boolean(effort && (!hadPreparedHold || effort !== this.preparedEffortApplied));
+    const cancelGen = this.suppression.cancelGeneration;
+    try {
+      if (needRespawn || needSync || needEffort || Boolean(this.droppedModelExpected)) {
+        await this.prepareSessionBeforePrompt(effort, hadPreparedHold);
+      }
+      if (this.suppression.replay > 0) {
+        await this.suppression.waitForReplaySettled();
+      }
+    } catch (error) {
+      this.releaseAllPreparedPromptTokens();
+      throw error;
+    }
+    if (this.disposed || this.suppression.cancelGeneration !== cancelGen) {
+      this.releaseAllPreparedPromptTokens();
+      return;
+    }
+    this.releaseAllPreparedPromptTokens();
     const blocks = this.promptBlocks(text, attachments);
-    this.suppression.cancelReplaySettlements();
     this.suppression.clearPostCancel();
     this.suppression.setIdleSuppressed(false);
     this.startTurn();
@@ -874,7 +1060,10 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     await this.connection().cancel({ sessionId: this.sessionId });
     this.turnDriver.notifyCancel();
     // 自起回合没有 PromptResponse(cancelled) 收尾，取消即就地结算。
-    if (this.selfResumed) this.finishTurn('cancelled');
+    if (this.selfResumed) {
+      this.needsTranscriptCursorSync = true;
+      this.finishTurn('cancelled');
+    }
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -882,6 +1071,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     if (!requested) return;
     const legacyEffort = antigravityEffortFromModelId(modelId, this.models);
     if (requested === this.model) {
+      this.droppedModelExpected = undefined;
       if (legacyEffort) await this.applyEffort(legacyEffort);
       return;
     }
@@ -889,19 +1079,15 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       await this.connection().unstable_setSessionModel({ sessionId: this.sessionId, modelId: requested });
     } catch (error) {
       compatAudit.record('antigravity', 'rejected-method', 'session/set_model failed', error instanceof Error ? error.message : String(error));
-      throw error;
+      throw this.tagModelUnavailableError(error);
     }
+    this.droppedModelExpected = undefined;
     this.model = requested;
     if (!this.models.includes(requested)) this.models.push(requested);
     if (legacyEffort) await this.applyEffort(legacyEffort);
     if (this.opts.systemPrompt?.trim() && this.initializeSystemPrompt) {
-      this.suppression.beginReplay();
-      try {
-        const session = await this.connection().loadSession({ ...this.sessionParams(), sessionId: this.sessionId });
-        this.core.setConfigOptions(session.configOptions ?? this.core.configOptions);
-      } finally {
-        this.suppression.endReplay();
-      }
+      const session = await this.resumeOrLoadExistingSession();
+      this.core.setConfigOptions(session.configOptions ?? this.core.configOptions);
     }
     this.announceModels();
     this.announceThinking();
@@ -919,9 +1105,13 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       log.debug('engine.antigravity', 'thought_level unavailable; effort skipped', { effort, available, model: this.model });
       return;
     }
-    const response = await this.connection().setSessionConfigOption({ sessionId: this.sessionId, configId: 'thought_level', value: effort });
-    this.core.setConfigOptions(response.configOptions);
-    this.announceThinking();
+    try {
+      const response = await this.connection().setSessionConfigOption({ sessionId: this.sessionId, configId: 'thought_level', value: effort });
+      this.core.setConfigOptions(response.configOptions);
+      this.announceThinking();
+    } catch (error) {
+      throw this.tagModelUnavailableError(error);
+    }
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
@@ -1068,6 +1258,8 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelPreparedPrompt();
+    this.suppression.clearPromptPrepare();
     this.suppression.cancelReplaySettlements();
     this.suppression.suppressPostCancel(this.turnId);
     this.subagents.dispose();
@@ -1224,15 +1416,25 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
       },
       onCurrentMode: () => this.announceModes(),
       onConfigOptions: (raw) => {
+        const previousModel = this.droppedModelExpected ?? this.model;
         this.core.setConfigOptions(Array.isArray(raw) ? (raw as SessionConfigOption[]) : []);
         const modelOption = this.core.findConfigOption('model');
         const thoughtOption = this.core.findConfigOption('thought_level');
-        this.model = resolveAntigravityModelId(
-          typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined,
+        const available = configValues(modelOption);
+        const rawCurrent = typeof modelOption?.currentValue === 'string' ? modelOption.currentValue : undefined;
+        const resolved = resolveAntigravityModelId(
+          rawCurrent,
           typeof thoughtOption?.currentValue === 'string' ? thoughtOption.currentValue : undefined,
           this.models,
           this.model,
         );
+        if (previousModel && rawCurrent && available.length > 0 && resolved !== previousModel && !available.includes(previousModel)) {
+          this.droppedModelExpected = previousModel;
+          log.warn('engine.antigravity', 'config_option_update dropped active model', { from: previousModel, to: resolved });
+        } else if (rawCurrent && resolved === previousModel) {
+          this.droppedModelExpected = undefined;
+        }
+        this.model = resolved;
         this.announceModels();
         this.announceThinking();
         this.announceModes();
@@ -1323,7 +1525,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
         this.core.planTextByTool !== undefined && !isUpdate,
     });
     const planText = decoded.built.planText;
-    if (planText !== undefined && this.core.capturePlanText(id, planText, isUpdate)) {
+    if (!this.suppression.postCancel && planText !== undefined && this.core.capturePlanText(id, planText, isUpdate)) {
       this.kernel.ingest({ kind: 'plan.document', turnId: this.turnId, text: planText });
     }
     const status = decoded.toolFrame.status;
@@ -1340,7 +1542,9 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
     }
     this.kernel.ingest(decoded.toolFrame);
     this.seenToolCallIds.add(id);
-    this.subagents.dispatch(update, rawInput, status, effectiveTitle, mergedExtra?.receipt === false);
+    if (!this.suppression.postCancel) {
+      this.subagents.dispatch(update, rawInput, status, effectiveTitle, mergedExtra?.receipt === false);
+    }
     if (this.selfResumed) this.subagents.scheduleBinding();
     if (effectiveKind === 'execute' && mergedExtra?.background !== false) {
       this.bgCommands.track(update, status, effectiveTitle);
@@ -1478,27 +1682,24 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
 
   private async syncTranscriptCursorBeforePrompt(): Promise<void> {
     this.needsTranscriptCursorSync = false;
+    this.transcriptWatcher.clearConsumedUnseenSteps();
     if (!this.sessionId || !this.process || this.disposed) return;
-    this.suppression.beginReplay();
+    const expectedModel = this.droppedModelExpected ?? this.model;
     try {
-      const session = await this.connection().loadSession({
-        ...this.sessionParams(),
-        sessionId: this.sessionId,
-      });
+      const session = await this.resumeOrLoadExistingSession();
       this.core.setConfigOptions(session.configOptions ?? this.core.configOptions);
     } catch (error) {
-      log.debug('engine.antigravity', 'transcript cursor sync loadSession skipped', {
-        detail: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      this.suppression.endReplay();
+      log.debug('engine.antigravity', 'transcript cursor sync skipped', { detail: String(error) });
+      return;
     }
+    await this.verifyActiveModelAfterConfigRefresh(expectedModel);
   }
 
   private async respawnForPermissions(): Promise<void> {
     if (this.disposed || !this.sessionId || this.respawning) return;
     this.pendingPermissionRespawn = false;
     this.needsTranscriptCursorSync = false;
+    this.transcriptWatcher.clearConsumedUnseenSteps();
     this.respawning = true;
     const previousProcess = this.process;
     this.process = undefined;
@@ -1541,16 +1742,8 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
           new Error(L(`不支持的 Antigravity ACP 协议版本：${String(actual)}`, `Unsupported Antigravity ACP protocol version: ${String(actual)}`)),
       });
       this.applyInitializeCapabilities(initialize.raw);
-      this.suppression.beginReplay();
-      try {
-        const session = await this.connection().loadSession({
-          ...this.sessionParams(),
-          sessionId: this.sessionId,
-        });
-        this.applySessionState(session, this.sessionId);
-      } finally {
-        this.suppression.endReplay();
-      }
+      const session = await this.resumeOrLoadExistingSession();
+      this.applySessionState(session, this.sessionId);
       if (this.model) await this.setModel(this.model);
       if (this.opts.effort) await this.applyEffort(this.opts.effort);
       await this.applyMode();
