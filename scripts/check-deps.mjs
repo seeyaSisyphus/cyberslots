@@ -72,6 +72,7 @@ export const RULES = {
   D7: 'no-new-cycle',
   D8: 'browser-webbrowser-boundary',
   D9: 'app-no-transport',
+  D10: 'session-manager-no-engine-import',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -202,6 +203,18 @@ function adapterOf(p) {
   return m && !/Shared$/.test(m[1]) && ENGINE_ADAPTERS.includes(m[1]) ? m[1] : null;
 }
 
+function isConcreteEngineModule(p) {
+  const eng = /^src\/main\/engine\/([^/]+)\//.exec(p);
+  if (eng) {
+    const sub = eng[1];
+    const base = sub.endsWith('Shared') ? sub.slice(0, -'Shared'.length) : sub;
+    if (ENGINE_ADAPTERS.includes(base)) return true;
+  }
+  const prov = /^src\/main\/providers\/([^/]+)\//.exec(p);
+  if (prov && ENGINE_ADAPTERS.includes(prov[1])) return true;
+  return false;
+}
+
 /** 返回违规键数组（稳定、可入基线）：`<rule>|<from>-><to>`。 */
 export function violationsOf(edges) {
   const out = new Set();
@@ -240,6 +253,10 @@ export function violationsOf(edges) {
     // type 边是宿主契约（编译期擦除、不成环）故放行；value + dynamic 都拦。
     if ((isBrowser(from) && isWebBrowser(to)) || (isWebBrowser(from) && isBrowser(to))) {
       if (kind !== 'type') add('D8', e);
+    }
+    // D10：SessionManager.ts 禁止新增对具体引擎模块（含 *Shared / providers/<engine>）的 import（value / type / dynamic 全拦）。
+    if (from === 'src/main/engine/SessionManager.ts' && isConcreteEngineModule(to)) {
+      add('D10', e);
     }
   }
   return [...out].sort();
@@ -468,6 +485,20 @@ function selftest() {
     put('src/main/app/rendererUser.ts', "import { plain } from '../../renderer/src/plain';\nexport const r = plain;\n"); // 反例：app→renderer
     put('src/main/app/mobileUser.ts', "import { m } from '../../../mobile/src/mm';\nexport const mm = m;\n"); // 反例：app→mobile
     put('src/main/app/sharedUser.ts', "import { pure } from '../../shared/pure';\nexport const s = pure;\n"); // 正例：app→shared
+    // D10：SessionManager.ts 禁止 import 具体引擎模块（value/type/dynamic 全拦）
+    put('src/main/engine/engineRegistry.ts', 'export const reg = 1;\n');
+    put('src/main/providers/kimi/p.ts', 'export const kp = 1;\n');
+    put(
+      'src/main/engine/SessionManager.ts',
+      [
+        "import { reg } from './engineRegistry';",
+        "import { a } from './claude/a';",
+        "import type { T } from './codex/b';",
+        "import { kp } from '../providers/kimi/p';",
+        "export const sm = [reg, a, kp, () => import('./ompShared/s')];",
+        'export type SM_T = T;',
+      ].join('\n'),
+    );
     const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
@@ -479,7 +510,7 @@ function selftest() {
     expect(has('D2', 'src/renderer/src/c.ts', 'src/main/engine/m.ts'), 'D2 应拦 renderer→main');
     expect(has('D2', 'src/renderer/src/c.ts', 'mobile/src/mm.ts'), 'D2 应拦 renderer→mobile');
     expect(has('D5', 'src/main/engine/claude/a.ts', 'src/main/engine/codex/b.ts'), 'D5 应拦适配器互引');
-    expect(!v.some((k) => k.includes('ompShared')), 'D5 不应拦 *Shared 共享件');
+    expect(!v.some((k) => k.startsWith('D5|') && k.includes('ompShared')), 'D5 不应拦 *Shared 共享件');
     expect(has('D6', 'src/main/browser/s.ts', 'src/main/race/r.ts'), 'D6 应拦其它功能反向依赖 race');
     expect(!has('D6', 'src/main/index.ts', 'src/main/race/r.ts'), 'D6 不应拦 index.ts');
     expect(!has('D6', 'src/main/app/typeCron.ts', 'src/main/cron/CronService.ts'), 'D6 不应拦 app→cron 的 import type');
@@ -507,6 +538,11 @@ function selftest() {
     expect(!has('D9', 'src/main/app/sharedUser.ts', 'src/shared/pure.ts'), 'D9 不应拦 app→shared');
     const d9 = v.filter((k) => k.startsWith('D9|'));
     expect(d9.length === 10, `D9 应恰有 10 条反例，实际 ${JSON.stringify(d9)}`);
+    expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/claude/a.ts'), 'D10 应拦 SessionManager→claude');
+    expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/codex/b.ts'), 'D10 应拦 SessionManager→codex type import');
+    expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/ompShared/s.ts'), 'D10 应拦 SessionManager→ompShared dynamic');
+    expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/providers/kimi/p.ts'), 'D10 应拦 SessionManager→providers/kimi');
+    expect(!has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/engineRegistry.ts'), 'D10 不应拦 SessionManager→engineRegistry');
     expect(
       skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
       `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,
@@ -530,7 +566,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D9 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D10 正反例 + 棘轮三态）');
   return 0;
 }
 

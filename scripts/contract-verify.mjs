@@ -115,10 +115,12 @@ export function analyze(root = ROOT) {
   const contracts = parseContracts(root);
   const manifest = loadManifest(root);
   const weak = weakMentions(root);
+  const strongSet = new Set(Object.keys(manifest.contracts ?? {}).map(Number));
+  const weakOnly = [...weak.keys()].filter((id) => contracts.has(id) && !strongSet.has(id)).sort((a, b) => a - b);
   const bound = boundSet(manifest, weak);
   const unbound = [...contracts.keys()].filter((id) => !bound.has(id)).sort((a, b) => a - b);
   const errs = validateManifest(manifest, contracts, (p) => existsSync(path.join(root, p)));
-  return { contracts, manifest, weak, bound, unbound, errs };
+  return { contracts, manifest, weak, strongSet, weakOnly, bound, unbound, errs };
 }
 
 export function diffBaseline(unbound, baselineIds) {
@@ -129,9 +131,23 @@ export function diffBaseline(unbound, baselineIds) {
   };
 }
 
+export function diffFullBaseline(analysis, baseline) {
+  const dUnbound = diffBaseline(analysis.unbound, baseline.unbound ?? []);
+  const hasWeakBaseline = Array.isArray(baseline.weakLegacy);
+  const baseWeak = new Set(hasWeakBaseline ? baseline.weakLegacy : []);
+  const newWeakOnly = hasWeakBaseline ? analysis.weakOnly.filter((id) => !baseWeak.has(id)) : [];
+  const promotedWeak = hasWeakBaseline ? [...baseWeak].filter((id) => analysis.strongSet.has(id)) : [];
+  return {
+    ...dUnbound,
+    hasWeakBaseline,
+    newWeakOnly,
+    promotedWeak,
+  };
+}
+
 function loadBaseline(root = ROOT) {
   const f = path.join(root, BASELINE);
-  return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { unbound: [], history: [] };
+  return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { unbound: [], weakLegacy: [], history: [] };
 }
 
 function main(argv) {
@@ -145,12 +161,12 @@ function main(argv) {
   if (argv.includes('--report')) {
     const byDomain = {};
     for (const id of a.unbound) (byDomain[a.contracts.get(id).domain] ??= []).push(id);
-    console.log(`[contract-verify] 契约 ${a.contracts.size} 条：强绑定 ${strong}，弱绑定（测试/门禁点名）${[...a.weak.keys()].filter((id) => a.contracts.has(id)).length}，未绑定 ${a.unbound.length}`);
+    console.log(`[contract-verify] 契约 ${a.contracts.size} 条：强绑定 ${strong}，仅弱绑定（存量债务）${a.weakOnly.length}，弱绑定点名总数 ${[...a.weak.keys()].filter((id) => a.contracts.has(id)).length}，未绑定 ${a.unbound.length}`);
     for (const [d, ids] of Object.entries(byDomain)) console.log(`  ${d.padEnd(18)} 未绑定 ${String(ids.length).padStart(3)}：${ids.join(',')}`);
     return 0;
   }
   const baseline = loadBaseline(ROOT);
-  const d = diffBaseline(a.unbound, baseline.unbound ?? []);
+  const d = diffFullBaseline(a, baseline);
   if (argv.includes('--update-baseline')) {
     const ri = argv.indexOf('--reason');
     const reason = ri >= 0 ? argv[ri + 1] : null;
@@ -158,8 +174,15 @@ function main(argv) {
       console.error(`[contract-verify] manifest 有误，拒绝落账：\n  ${a.errs.join('\n  ')}`);
       return 1;
     }
-    if (d.newUnbound.length && !argv.includes('--accept-regression')) {
-      console.error(`[contract-verify] 拒绝更新：新契约 ${d.newUnbound.join(',')} 未绑定校验。先补绑定，或 --accept-regression --reason <理由>`);
+    const regressions = [...d.newUnbound, ...d.newWeakOnly];
+    if (regressions.length && !argv.includes('--accept-regression')) {
+      if (d.newUnbound.length) {
+        console.error(`[contract-verify] 拒绝更新：新契约 ${d.newUnbound.join(',')} 未绑定校验。`);
+      }
+      if (d.newWeakOnly.length) {
+        console.error(`[contract-verify] 拒绝更新：新契约 ${d.newWeakOnly.join(',')} 仅弱绑定点名（新契约只认强绑定）。`);
+      }
+      console.error('  先补强绑定（scripts/contract-verify.json），或 --accept-regression --reason <理由>');
       return 1;
     }
     if (!reason) {
@@ -168,9 +191,23 @@ function main(argv) {
     }
     writeFileSync(
       path.join(ROOT, BASELINE),
-      `${JSON.stringify({ unbound: a.unbound, history: [...(baseline.history ?? []), { date: new Date().toISOString().slice(0, 10), reason, unbound: a.unbound.length, newlyBound: d.nowBound.length, regressed: d.newUnbound.length }] }, null, 2)}\n`,
+      `${JSON.stringify({
+        unbound: a.unbound,
+        weakLegacy: a.weakOnly,
+        history: [
+          ...(baseline.history ?? []),
+          {
+            date: new Date().toISOString().slice(0, 10),
+            reason,
+            unbound: a.unbound.length,
+            weakLegacy: a.weakOnly.length,
+            newlyBound: d.nowBound.length + d.promotedWeak.length,
+            regressed: regressions.length,
+          },
+        ],
+      }, null, 2)}\n`,
     );
-    console.log(`[contract-verify] 基线已更新：未绑定 ${a.unbound.length}`);
+    console.log(`[contract-verify] 基线已更新：未绑定 ${a.unbound.length}，仅弱绑定存量 ${a.weakOnly.length}`);
     return 0;
   }
   let bad = false;
@@ -180,10 +217,15 @@ function main(argv) {
   }
   for (const id of d.newUnbound) {
     bad = true;
-    console.error(`[contract-verify] 契约 ${id}（${a.contracts.get(id).title.slice(0, 40)}）没有任何可执行绑定：在测试/门禁里点名「契约 ${id}」，或在 ${MANIFEST} 登记 verify + owner`);
+    console.error(`[contract-verify] 契约 ${id}（${a.contracts.get(id).title.slice(0, 40)}）没有任何可执行绑定：请在 ${MANIFEST} 登记强绑定 verify + owner`);
+  }
+  for (const id of d.newWeakOnly) {
+    bad = true;
+    console.error(`[contract-verify] 契约 ${id}（${a.contracts.get(id).title.slice(0, 40)}）只有测试/门禁弱点名，缺少强绑定（新契约只认强绑定）：请在 ${MANIFEST} 登记 kind + verify + owner`);
   }
   if (bad) return 1;
-  console.log(`[contract-verify] OK：契约 ${a.contracts.size} 条，存量未绑定 ${a.unbound.length}（基线内），无新增${d.nowBound.length ? `；${d.nowBound.length} 条已被绑定，可 --update-baseline 收紧` : ''}`);
+  const tightenCount = d.nowBound.length + d.promotedWeak.length;
+  console.log(`[contract-verify] OK：契约 ${a.contracts.size} 条，强绑定 ${strong}，存量仅弱绑定 ${a.weakOnly.length} / 未绑定 ${a.unbound.length}（均在基线内）${tightenCount ? `；${tightenCount} 条已补强绑定，可 --update-baseline 收紧` : ''}`);
   return 0;
 }
 
@@ -203,7 +245,37 @@ function selftest() {
     put(MANIFEST, JSON.stringify({ contracts: { 1: { kind: 'invariant', verify: ['src/guard.test.ts'], owner: ['src/**'] } } }));
     let a = analyze(tmp);
     if (a.unbound.join() !== '3') fails.push(`未绑定应只剩 3（生产代码点名不算），实际 ${a.unbound}`);
+    if (a.weakOnly.join() !== '2,4') fails.push(`weakOnly 应为 2,4，实际 ${a.weakOnly}`);
     if (a.errs.length) fails.push(`合法 manifest 不应报错：${a.errs}`);
+
+    // 新契约只认强绑定：冻结 weakLegacy=[2,4]、unbound=[3] 后，新增契约 5 仅弱点名必须被拒绝
+    const frozenBase = { unbound: [3], weakLegacy: [2, 4] };
+    put(
+      'docs/agents/x.md',
+      '## 契约\n\n1. **甲契约（强制）**：正文\n\n2. **乙契约**：正文\n\n3. **丙契约**：正文\n\n4. **丁契约**：正文\n\n5. **戊契约**：正文\n',
+    );
+    put('src/a.test.ts', "// 守 契约 2\n// 守 契约 5\nit('x',()=>{});\n");
+    a = analyze(tmp);
+    let df = diffFullBaseline(a, frozenBase);
+    if (df.newWeakOnly.join() !== '5') {
+      fails.push(`新契约仅弱点名必须被 newWeakOnly 拦下，实际 ${JSON.stringify(df.newWeakOnly)}`);
+    }
+    // 补上强绑定后通过
+    put(
+      MANIFEST,
+      JSON.stringify({
+        contracts: {
+          1: { kind: 'invariant', verify: ['src/guard.test.ts'], owner: ['src/**'] },
+          5: { kind: 'invariant', verify: ['src/a.test.ts'], owner: ['src/**'] },
+        },
+      }),
+    );
+    a = analyze(tmp);
+    df = diffFullBaseline(a, frozenBase);
+    if (df.newWeakOnly.length !== 0 || df.newUnbound.length !== 0) {
+      fails.push(`补强绑定后应放行，实际 ${JSON.stringify(df)}`);
+    }
+
     // 强绑定腐烂：verify 路径被删
     rmSync(path.join(tmp, 'src/guard.test.ts'));
     a = analyze(tmp);
@@ -224,7 +296,7 @@ function selftest() {
     for (const f of fails) console.error(`[contract-verify selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[contract-verify selftest] OK（生产点名不算 / manifest 腐烂 / 非法条目 / 棘轮）');
+  console.log('[contract-verify selftest] OK（生产点名不算 / 新契约只认强绑定 / manifest 腐烂 / 非法条目 / 棘轮）');
   return 0;
 }
 

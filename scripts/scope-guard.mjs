@@ -47,6 +47,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   utimesSync,
@@ -73,11 +74,6 @@ const MISSING_FINGERPRINT = "<missing>";
 const SESSION_ENV_KEYS = ["CODEX_SESSION_ID", "CODEX_THREAD_ID", "DSH_SESSION_ID", "CYBERSLOTS_SESSION_ID"];
 
 const argv = process.argv.slice(2);
-const hasFlag = (name) => argv.includes(name);
-const optionValue = (name) => {
-  const index = argv.indexOf(name);
-  return index >= 0 && index + 1 < argv.length ? argv[index + 1] : null;
-};
 
 /** 会话标识 → 文件系统安全片段；非法字符退化为短哈希（仍可区分会话）。 */
 function safeSessionId(raw) {
@@ -129,7 +125,7 @@ function targetFields(target, source = target.source) {
  * 作为核对提示，默认派生路径缺失时不列 —— 并发会话多，把别的会话的 allowed 面端到
  * 顶层 agent 面前就是跨会话污染（契约 359/368）；且不自动采用。
  */
-function listScopeCandidates(devDir = resolve(ROOT, ".dev"), limit = 5) {
+function listScopeCandidates(devDir = resolve(ROOT, ".dev"), limit = 5, root = ROOT) {
   let names;
   try {
     names = readdirSync(devDir);
@@ -146,7 +142,7 @@ function listScopeCandidates(devDir = resolve(ROOT, ".dev"), limit = 5) {
     } catch {
       continue;
     }
-    candidates.push({ name, path: scopeFileLabel(abs), mtime });
+    candidates.push({ name, path: scopeFileLabel(abs, root), mtime });
   }
   return candidates
     .sort((left, right) => right.mtime - left.mtime)
@@ -159,8 +155,8 @@ function listScopeCandidates(devDir = resolve(ROOT, ".dev"), limit = 5) {
  * 父任务/本会话的声明文件，候选是核对线索）；默认派生路径缺失时一律为空，避免顶层
  * DSH 会话被引向别的会话的 allowed 面（契约 368）。
  */
-function scopeCandidatesFor(source) {
-  return source === "explicit" ? listScopeCandidates() : [];
+function scopeCandidatesFor(source, root = ROOT) {
+  return source === "explicit" ? listScopeCandidates(resolve(root, ".dev"), 5, root) : [];
 }
 
 /**
@@ -189,15 +185,16 @@ function missingScopeLines(result) {
 }
 
 /** 报告用相对路径（posix 分隔），避免把绝对路径写进输出。 */
-function scopeFileLabel(scopePath) {
-  return relative(ROOT, scopePath).split("\\").join("/");
+function scopeFileLabel(scopePath, root = ROOT) {
+  return relative(root, scopePath).split("\\").join("/");
 }
 
 const HELP = `scope-guard — 改动面边界守门（见 AGENTS.md「改动边界（强制）」）
 
 用法：
   node scripts/scope-guard.mjs                     # 检查本会话声明（收尾必跑）
-  node scripts/scope-guard.mjs --init              # 生成本会话声明模板 + 基线快照
+  node scripts/scope-guard.mjs --init              # 生成本会话声明模板 + 基线快照（主工作树拒绝代码型会话）
+  node scripts/scope-guard.mjs --init --doc-only   # 主工作树仅限纯文档收口声明（只允许 docs/ .agents/ *.md）
   node scripts/scope-guard.mjs --refresh-baseline  # 只刷新基线（不重置 allowed）
   node scripts/scope-guard.mjs --base <ref>        # 相对某提交检查全部改动（忽略基线）
   node scripts/scope-guard.mjs --scope <file>      # 指定声明文件（覆盖会话默认路径）
@@ -229,14 +226,41 @@ const HELP = `scope-guard — 改动面边界守门（见 AGENTS.md「改动边�
 越界清单里，那是他人改动，不得回退或改写。`;
 
 // ---------- 工具 ----------
-function git(args, { allowFailure = false } = {}) {
-  const result = spawnSync("git", args, { cwd: ROOT, encoding: "utf8", windowsHide: true });
+function gitIn(root, args, { allowFailure = false } = {}) {
+  const result = spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true });
   if (result.error) throw result.error;
   if (!allowFailure && result.status !== 0) {
     const detail = String(result.stderr || "").trim() || `exit=${result.status}`;
     throw new Error(`git ${args.join(" ")} 失败: ${detail}`);
   }
   return result.status === 0 ? String(result.stdout || "") : "";
+}
+
+/** 判定给定目录是否为 git 主工作树（linked worktree 的 git-dir 与 git-common-dir 不同）。 */
+export function isMainWorktreeDir(root = ROOT) {
+  try {
+    const gitDirRaw = gitIn(root, ["rev-parse", "--git-dir"], { allowFailure: true }).trim();
+    const commonRaw = gitIn(root, ["rev-parse", "--git-common-dir"], { allowFailure: true }).trim();
+    if (!gitDirRaw || !commonRaw) return false;
+    const gitDir = resolve(root, gitDirRaw);
+    const commonDir = resolve(root, commonRaw);
+    const realGit = existsSync(gitDir) ? realpathSync(gitDir) : gitDir;
+    const realCommon = existsSync(commonDir) ? realpathSync(commonDir) : commonDir;
+    if (realGit !== realCommon) return false;
+    const dotGit = resolve(root, ".git");
+    return existsSync(dotGit) && statSync(dotGit).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+const DOC_ONLY_PATTERN_RE = /^(?:docs\/.*|\.agents\/.*|[^/]+\.md)$/iu;
+
+export function isDocOnlyPath(relPath) {
+  const norm = String(relPath ?? "").replace(/\\/gu, "/").replace(/^\.\//u, "").trim();
+  if (!norm || norm.includes("..")) return false;
+  if (/^(?:src|mobile|scripts|test|resources)\//iu.test(norm)) return false;
+  return DOC_ONLY_PATTERN_RE.test(norm);
 }
 
 function normalizePath(value) {
@@ -281,7 +305,7 @@ function evaluateChanges(changes, allowed) {
 }
 
 // ---------- 工作区枚举与基线 ----------
-function collectChanges(base = null) {
+function collectChanges(base = null, root = ROOT) {
   const changes = new Map();
   const add = (rawPath, status) => {
     const cleaned = String(rawPath ?? "").trim().replace(/^"|"$/gu, "");
@@ -291,7 +315,7 @@ function collectChanges(base = null) {
   };
 
   if (base) {
-    for (const line of git(["diff", "--name-status", base]).split(/\r?\n/u)) {
+    for (const line of gitIn(root, ["diff", "--name-status", base]).split(/\r?\n/u)) {
       if (!line.trim()) continue;
       const [code = "M", first, second] = line.split("\t");
       if (code.startsWith("R") || code.startsWith("C")) {
@@ -302,7 +326,7 @@ function collectChanges(base = null) {
       }
     }
   } else {
-    for (const line of git(["status", "--porcelain"]).split(/\r?\n/u)) {
+    for (const line of gitIn(root, ["status", "--porcelain"]).split(/\r?\n/u)) {
       if (!line.trim()) continue;
       const code = line.slice(0, 2).trim() || "M";
       const pathText = line.slice(3).trim();
@@ -314,7 +338,7 @@ function collectChanges(base = null) {
     }
   }
 
-  for (const line of git(["ls-files", "--others", "--exclude-standard"]).split(/\r?\n/u)) {
+  for (const line of gitIn(root, ["ls-files", "--others", "--exclude-standard"]).split(/\r?\n/u)) {
     if (line.trim()) add(line, "??");
   }
 
@@ -322,22 +346,22 @@ function collectChanges(base = null) {
 }
 
 /** 进程内 sha1 指纹：快照与核对都不依赖逐文件 spawn git，几十毫秒即可完成全量基线。 */
-function fingerprint(relativePath) {
+function fingerprint(relativePath, root = ROOT) {
   try {
-    const buffer = readFileSync(resolve(ROOT, relativePath));
+    const buffer = readFileSync(resolve(root, relativePath));
     return createHash("sha1").update(buffer).digest("hex");
   } catch {
     return MISSING_FINGERPRINT;
   }
 }
 
-function captureBaseline() {
+function captureBaseline(root = ROOT) {
   const baseline = {};
-  for (const change of collectChanges()) baseline[change.path] = fingerprint(change.path);
+  for (const change of collectChanges(null, root)) baseline[change.path] = fingerprint(change.path, root);
   return baseline;
 }
 
-function applyBaseline(changes, baseline) {
+function applyBaseline(changes, baseline, root = ROOT) {
   const baselineEntries = baseline && typeof baseline === "object" ? baseline : {};
   const tracked = [];
   for (const change of changes) {
@@ -348,7 +372,7 @@ function applyBaseline(changes, baseline) {
       tracked.push(change);
       continue;
     }
-    if (recorded !== fingerprint(change.path)) tracked.push(change);
+    if (recorded !== fingerprint(change.path, root)) tracked.push(change);
   }
   return tracked;
 }
@@ -363,6 +387,15 @@ function readScope(scopePath) {
       ? parsed.allowed.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim())
       : [];
     if (allowed.length === 0) return { status: "invalid", reason: "allowed 必须是非空字符串数组" };
+    if (parsed.mode === "doc-only") {
+      const bad = allowed.filter((pat) => !isDocOnlyPath(pat));
+      if (bad.length > 0) {
+        return {
+          status: "invalid",
+          reason: `doc-only 模式只允许 docs/、.agents/ 或根目录 *.md，禁止声明：${bad.join(", ")}`,
+        };
+      }
+    }
     return { status: "ok", scope: parsed, allowed };
   } catch (error) {
     return { status: "invalid", reason: `不是合法 JSON：${error instanceof Error ? error.message : String(error)}` };
@@ -371,11 +404,12 @@ function readScope(scopePath) {
 
 const TEMPLATE_NOTE = "允许面按「最小必要」声明；目录用 dir/ 或 dir/**；越界改动必须回退，或经用户确认后扩展并说明理由";
 
-function writeScopeTemplate(scopePath) {
+function writeScopeTemplate(scopePath, { root = ROOT, docOnly = false } = {}) {
   const template = {
     task: "（一句话任务标题）",
-    allowed: ["src/…本任务允许改动的文件或目录"],
-    baseline: captureBaseline(),
+    ...(docOnly ? { mode: "doc-only" } : {}),
+    allowed: [docOnly ? "docs/…本任务仅允许改动的文档路径（如 docs/features/**）" : "src/…本任务允许改动的文件或目录"],
+    baseline: captureBaseline(root),
     note: TEMPLATE_NOTE,
   };
   mkdirSync(dirname(scopePath), { recursive: true });
@@ -549,17 +583,53 @@ function selftest() {
     rmSync(candidatesDir, { recursive: true, force: true });
   }
 
+  // P0 主工作树拒绝代码型会话 --init（只放行显式 --doc-only；worktree 正常放行）
+  const mainRepo = mkdtempSync(resolve(os.tmpdir(), "scope-main-"));
+  const linkedWt = resolve(mainRepo, "..", `scope-wt-${Date.now()}`);
+  try {
+    gitIn(mainRepo, ["init", "-b", "main"]);
+    gitIn(mainRepo, ["config", "user.email", "selftest@example.com"]);
+    gitIn(mainRepo, ["config", "user.name", "Selftest"]);
+    writeFileSync(resolve(mainRepo, "README.md"), "init\n");
+    gitIn(mainRepo, ["add", "-A"]);
+    gitIn(mainRepo, ["commit", "-m", "chore: seed"]);
+    gitIn(mainRepo, ["worktree", "add", linkedWt, "-b", "feat/wt"]);
+
+    if (!isMainWorktreeDir(mainRepo)) failures.push("isMainWorktreeDir 未识别临时主工作树");
+    if (isMainWorktreeDir(linkedWt)) failures.push("isMainWorktreeDir 误把 linked worktree 判为主工作树");
+
+    const initMainCode = runScopeGuard({ root: mainRepo, argv: ["--init"], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
+    if (initMainCode !== 2) failures.push(`主工作树代码型 --init 必须被拒绝（exit 2），实际 ${initMainCode}`);
+
+    const initMainDoc = runScopeGuard({ root: mainRepo, argv: ["--init", "--doc-only"], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
+    if (initMainDoc !== 0) failures.push(`主工作树 --init --doc-only 应成功，实际 ${initMainDoc}`);
+
+    const docScopePath = resolve(mainRepo, ".dev/scope-session-s1.json");
+    const docScope = JSON.parse(readFileSync(docScopePath, "utf8"));
+    docScope.allowed = ["src/**"];
+    writeFileSync(docScopePath, JSON.stringify(docScope));
+    const checkNonDocAllowed = runScopeGuard({ root: mainRepo, argv: [], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
+    if (checkNonDocAllowed !== 2) failures.push(`doc-only 声明允许源码路径必须被拒（exit 2），实际 ${checkNonDocAllowed}`);
+
+    const initWt = runScopeGuard({ root: linkedWt, argv: ["--init"], env: { CODEX_SESSION_ID: "s2" }, quiet: true });
+    if (initWt !== 0) failures.push(`linked worktree 内 --init 应成功，实际 ${initWt}`);
+  } finally {
+    rmSync(linkedWt, { recursive: true, force: true });
+    rmSync(mainRepo, { recursive: true, force: true });
+  }
+
   if (failures.length > 0) {
     console.error("[scope-guard] 自检失败：");
     for (const failure of failures) console.error(`  - ${failure}`);
     process.exitCode = 1;
     return;
   }
-  console.log("[scope-guard] 自检通过：模式匹配、改动评估、基线过滤与会话路径隔离（含 DSH 派生/优先级/共存、缺失提示双路径与候选闸门）全部符合预期");
+  console.log("[scope-guard] 自检通过：模式匹配、改动评估、基线过滤、主工作树拒代码 --init 与会话路径隔离全部符合预期");
 }
 
 // ---------- 主流程 ----------
-function report(result, { json }) {
+function report(result, { json, quiet = false }) {
+  if (quiet) return;
   if (json) {
     console.log(JSON.stringify(result, null, 2));
     return;
@@ -584,56 +654,73 @@ function report(result, { json }) {
   console.log(lines.join("\n"));
 }
 
-function main() {
-  if (hasFlag("--help") || hasFlag("-h")) {
-    console.log(HELP);
+export function runScopeGuard({ root = ROOT, argv: cliArgv = argv, env = process.env, quiet = false } = {}) {
+  const flag = (name) => cliArgv.includes(name);
+  const opt = (name) => {
+    const index = cliArgv.indexOf(name);
+    return index >= 0 && index + 1 < cliArgv.length ? cliArgv[index + 1] : null;
+  };
+
+  if (flag("--help") || flag("-h")) {
+    if (!quiet) console.log(HELP);
     return 0;
   }
-  if (hasFlag("--selftest")) {
+  if (flag("--selftest")) {
     selftest();
     return process.exitCode === 1 ? 1 : 0;
   }
 
-  const json = hasFlag("--json");
-  const warnOnly = hasFlag("--warn");
-  const explicitScope = optionValue("--scope");
-  const target = resolveScopeTarget();
-  const scopePath = resolve(ROOT, explicitScope ?? target.path);
+  const json = flag("--json");
+  const warnOnly = flag("--warn");
+  const explicitScope = opt("--scope");
+  const target = resolveScopeTarget(env);
+  const scopePath = resolve(root, explicitScope ?? target.path);
   const scopeSource = explicitScope ? "explicit" : target.source;
-  if (!explicitScope && target.source === "legacy") {
+  if (!explicitScope && target.source === "legacy" && !quiet) {
     console.error(`[scope-guard] 警告：未检测到会话标识（${SESSION_ENV_KEYS.join(" / ")}），已回落到历史共享路径 ${LEGACY_SCOPE_FILE}；多会话并发会互相覆盖，请用 --scope <file> 指定专属声明文件。`);
   }
 
-  if (hasFlag("--init")) {
-    if (existsSync(scopePath) && !hasFlag("--force")) {
-      console.log(`[scope-guard] ${scopeFileLabel(scopePath)} 已存在；如需重置请加 --force（会丢失现有 allowed 与基线）`);
+  if (flag("--init")) {
+    const docOnly = flag("--doc-only");
+    if (isMainWorktreeDir(root) && !docOnly) {
+      if (!quiet) {
+        console.error("[scope-guard] 拒绝在主工作树初始化改动面声明（P0 硬边界：代码型会话必须在独立 git worktree 中开展）：");
+        console.error("  git worktree add .dev/worktrees/<topic> -b feat/<topic>");
+        console.error("  若确属纯文档会话（仅修改 docs/、.agents/ 或根目录 *.md），请显式传入 --doc-only。");
+      }
+      return 2;
+    }
+    if (existsSync(scopePath) && !flag("--force")) {
+      if (!quiet) console.log(`[scope-guard] ${scopeFileLabel(scopePath, root)} 已存在；如需重置请加 --force（会丢失现有 allowed 与基线）`);
       return 0;
     }
-    const template = writeScopeTemplate(scopePath);
+    const template = writeScopeTemplate(scopePath, { root, docOnly });
     const who = target.session ? `（会话标识 ${target.session.key}）` : "";
-    console.log(`[scope-guard] 已生成 ${scopeFileLabel(scopePath)}${who}：请填写 task 与 allowed（当前基线快照 ${Object.keys(template.baseline).length} 项）`);
+    if (!quiet) {
+      console.log(`[scope-guard] 已生成 ${scopeFileLabel(scopePath, root)}${who}${docOnly ? " [doc-only]" : ""}：请填写 task 与 allowed（当前基线快照 ${Object.keys(template.baseline).length} 项）`);
+    }
     return 0;
   }
 
-  if (hasFlag("--refresh-baseline")) {
+  if (flag("--refresh-baseline")) {
     const current = readScope(scopePath);
     if (current.status !== "ok") {
       report(
         {
           kind: "scope-guard",
           status: current.status === "missing" ? "missing-scope" : "invalid-scope",
-          scopeFile: scopeFileLabel(scopePath),
+          scopeFile: scopeFileLabel(scopePath, root),
           ...targetFields(target, scopeSource),
-          candidates: current.status === "missing" ? scopeCandidatesFor(scopeSource) : [],
+          candidates: current.status === "missing" ? scopeCandidatesFor(scopeSource, root) : [],
           reason: current.reason,
         },
-        { json },
+        { json, quiet },
       );
       return warnOnly ? 0 : 2;
     }
-    current.scope.baseline = captureBaseline();
+    current.scope.baseline = captureBaseline(root);
     writeFileSync(scopePath, `${JSON.stringify(current.scope, null, 2)}\n`, "utf8");
-    console.log(`[scope-guard] ${scopeFileLabel(scopePath)} 基线已刷新：${Object.keys(current.scope.baseline).length} 项`);
+    if (!quiet) console.log(`[scope-guard] ${scopeFileLabel(scopePath, root)} 基线已刷新：${Object.keys(current.scope.baseline).length} 项`);
     return 0;
   }
 
@@ -643,24 +730,32 @@ function main() {
       {
         kind: "scope-guard",
         status: loaded.status === "missing" ? "missing-scope" : "invalid-scope",
-        scopeFile: scopeFileLabel(scopePath),
+        scopeFile: scopeFileLabel(scopePath, root),
         ...targetFields(target, scopeSource),
-        candidates: loaded.status === "missing" ? scopeCandidatesFor(scopeSource) : [],
+        candidates: loaded.status === "missing" ? scopeCandidatesFor(scopeSource, root) : [],
         reason: loaded.status === "missing" ? "未找到声明文件" : loaded.reason,
       },
-      { json },
+      { json, quiet },
     );
     return warnOnly ? 0 : 2;
   }
 
-  const base = optionValue("--base");
-  const allChanges = collectChanges(base);
-  const checkedChanges = base ? allChanges : applyBaseline(allChanges, loaded.scope.baseline);
+  const base = opt("--base");
+  const allChanges = collectChanges(base, root);
+  const checkedChanges = base ? allChanges : applyBaseline(allChanges, loaded.scope.baseline, root);
   const { covered, violations } = evaluateChanges(checkedChanges, loaded.allowed);
+  if (loaded.scope.mode === "doc-only") {
+    for (const c of [...covered]) {
+      if (!isDocOnlyPath(c.path)) {
+        covered.splice(covered.indexOf(c), 1);
+        violations.push({ ...c, status: `${c.status}(non-doc)` });
+      }
+    }
+  }
   const result = {
     kind: "scope-guard",
     status: violations.length > 0 ? "violations" : "pass",
-    scopeFile: scopeFileLabel(scopePath),
+    scopeFile: scopeFileLabel(scopePath, root),
     ...targetFields(target, scopeSource),
     task: typeof loaded.scope.task === "string" ? loaded.scope.task : "",
     base: base ?? null,
@@ -669,9 +764,11 @@ function main() {
     violations,
     ignoredByBaseline: base ? 0 : allChanges.length - checkedChanges.length,
   };
-  report(result, { json });
+  report(result, { json, quiet });
   if (violations.length === 0) return 0;
   return warnOnly ? 0 : 1;
 }
 
-process.exitCode = main();
+if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
+  process.exitCode = runScopeGuard();
+}

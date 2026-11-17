@@ -661,6 +661,32 @@ const GATES = {
     args: ['node_modules/electron/cli.js', 'scripts/_wfcard-row-probe.cjs', '--revert'],
     allowFailure: true,
   },
+  // P0 止血闸与度量自检（合入闸 / 钩子 / 诊断周报）
+  'land:selftest': {
+    label: 'P0 合入闸自检（land.mjs：主树拒 / 接缝包 / trailers / 拆分提交 / 隔离报告）',
+    cmd: process.execPath,
+    args: ['scripts/land.mjs', '--selftest'],
+  },
+  'reftx:selftest': {
+    label: 'P0 main 合入回执钩子自检（reference-transaction.mjs：baseSha / 必跑项 / 旁路记账）',
+    cmd: process.execPath,
+    args: ['scripts/git-hooks/reference-transaction.mjs', '--selftest'],
+  },
+  'commit-msg:selftest': {
+    label: 'P0 提交规范钩子自检（commit-msg.mjs：fix trailers / Behavior-Change / P2 flip 禁 expected）',
+    cmd: process.execPath,
+    args: ['scripts/git-hooks/commit-msg.mjs', '--selftest'],
+  },
+  'install-hooks:selftest': {
+    label: 'P0 git 钩子安装器与旧分支 worktree 兜底自检（install-hooks.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/install-hooks.mjs', '--selftest'],
+  },
+  'health-report:selftest': {
+    label: 'P0 工程诊断周报自检（health-report.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/health-report.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -727,6 +753,12 @@ const AGGREGATES = {
     // 契约 200：矩阵/denylist 漂移在静态 lane 就红，不再等到发布前的全量测试。
     'engine-parity:guard',
     'wfcard:probe',
+    // P0 止血闸与度量自检
+    'land:selftest',
+    'reftx:selftest',
+    'commit-msg:selftest',
+    'install-hooks:selftest',
+    'health-report:selftest',
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],

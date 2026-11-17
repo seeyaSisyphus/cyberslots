@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "description": "负载敏感测试隔离清单（P0.1）：真 git 子进程 / 墙钟性能断言在多并发下易假红，land.mjs 单独出报告而不阻断合入。",
+  "tests": [
+    "src/main/worktree/WorktreeManage.test.ts",
+    "src/main/worktree/WorktreeMerge.test.ts",
+    "src/main/worktree/WorktreeService.test.ts",
+    "src/main/engine/shadowGit.test.ts",
+    "src/main/engine/shadowGit.assess.test.ts",
+    "src/main/engine/shadowGit.diffRaw.test.ts",
+    "src/main/engine/shadowGit.diffStatScope.test.ts",
+    "src/main/engine/shadowGitGuard.test.ts",
+    "src/main/engine/shadowGitLock.test.ts",
+    "src/main/engine/shadowGitObserver.test.ts",
+    "src/main/engine/session/shadowGitGuard.test.ts",
+    "src/main/browser/performanceTool.test.ts",
+    "test/scenario/race.journey.test.ts"
+  ],
+  "rules": [
+    {
+      "patterns": ["src/main/worktree/**"],
+      "tests": [
+        "src/main/worktree/WorktreeManage.test.ts",
+        "src/main/worktree/WorktreeMerge.test.ts",
+        "src/main/worktree/WorktreeService.test.ts"
+      ]
+    },
+    {
+      "patterns": [
+        "src/main/engine/shadowGit*",
+        "src/main/engine/session/shadowGit*",
+        "src/main/engine/changeTracker*"
+      ],
+      "tests": [
+        "src/main/engine/shadowGit.test.ts",
+        "src/main/engine/shadowGit.assess.test.ts",
+        "src/main/engine/shadowGit.diffRaw.test.ts",
+        "src/main/engine/shadowGit.diffStatScope.test.ts",
+        "src/main/engine/shadowGitGuard.test.ts",
+        "src/main/engine/shadowGitLock.test.ts",
+        "src/main/engine/shadowGitObserver.test.ts",
+        "src/main/engine/session/shadowGitGuard.test.ts"
+      ]
+    },
+    {
+      "patterns": ["src/main/browser/**"],
+      "tests": ["src/main/browser/performanceTool.test.ts"]
+    },
+    {
+      "patterns": ["src/main/race/**", "test/scenario/race*"],
+      "tests": ["test/scenario/race.journey.test.ts"]
+    }
+  ]
+}

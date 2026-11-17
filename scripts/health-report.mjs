@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+/**
+ * health-report.mjs — P0 周报与工程诊断度量（含 112 天 / 120 天 / 90 天 / 30 天口径与止损指标）。
+ *
+ * 用法：
+ *   node scripts/health-report.mjs [--json]
+ *   node scripts/health-report.mjs --selftest
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseTrailers, resolveGitCommonDir } from './lib/gitTrailers.mjs';
+import { bypassLogPath } from './git-hooks/reference-transaction.mjs';
+
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+function isoWeekKey(dateStr) {
+  const d = new Date(dateStr);
+  const utc = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const dayNum = utc.getUTCDay() || 7;
+  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((utc - yearStart) / 86400000) + 1) / 7);
+  return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function parseGitLogRecords(rawLog) {
+  const commits = [];
+  for (const chunk of String(rawLog ?? '').split('\x1e')) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const nl = trimmed.indexOf('\n');
+    const header = nl >= 0 ? trimmed.slice(0, nl) : trimmed;
+    const rest = nl >= 0 ? trimmed.slice(nl + 1) : '';
+    const parts = header.split('\x1f');
+    if (parts.length < 3) continue;
+    const [sha, isoDate, subject] = parts;
+    const bodyEnd = rest.indexOf('\x1d');
+    const body = bodyEnd >= 0 ? rest.slice(0, bodyEnd) : rest;
+    const filesText = bodyEnd >= 0 ? rest.slice(bodyEnd + 1) : '';
+    const files = filesText.split(/\r?\n/u).map((s) => s.trim()).filter(Boolean);
+    const fullMsg = `${subject}\n${body}`.trim();
+    const trailers = parseTrailers(fullMsg);
+    const ccMatch = /^([a-z]+)(?:\(([^)]+)\))?!?:/iu.exec(subject.trim());
+    commits.push({
+      sha: sha.trim(),
+      isoDate: isoDate.trim(),
+      week: isoWeekKey(isoDate.trim()),
+      subject: subject.trim(),
+      type: ccMatch ? ccMatch[1].toLowerCase() : 'other',
+      scope: ccMatch?.[2]?.toLowerCase() ?? null,
+      defectClass: trailers.get('defect-class')?.[0] ?? null,
+      foundBy: trailers.get('found-by')?.[0] ?? null,
+      files,
+    });
+  }
+  return commits;
+}
+
+const REAPPLY_PATTERN =
+  /(?:补回|误回退|误覆盖|被[^\s，,。]*覆盖|并行[^\s，,。]*覆盖|并发[^\s，,。]*覆盖|并发提交|前一提交|\brevert\b|\brestore\b)/iu;
+
+export function buildHealthReport({ commits112, commits120, commits90, commits30, bypassEntries = [] }) {
+  const weekly = new Map();
+  for (const c of commits112) {
+    if (!weekly.has(c.week)) weekly.set(c.week, { week: c.week, total: 0, fix: 0, feat: 0 });
+    const w = weekly.get(c.week);
+    w.total += 1;
+    if (c.type === 'fix') w.fix += 1;
+    if (c.type === 'feat') w.feat += 1;
+  }
+  const weeklyRows = [...weekly.values()].sort((a, b) => a.week.localeCompare(b.week));
+  const fixGeFeatWeeks = weeklyRows.filter((w) => w.fix >= w.feat).length;
+
+  const isEngineDirCommit = (c) => c.files.some((f) => f.startsWith('src/main/engine/'));
+  const isEngineDomainCommit = (c) =>
+    (c.scope && /^(engine|claude|codex|kimi|omp|opencode|dsh|pi|antigravity|acp|xagent)/u.test(c.scope)) ||
+    isEngineDirCommit(c);
+
+  const engineDirFixes120 = commits120.filter((c) => c.type === 'fix' && isEngineDirCommit(c));
+  const engineDomainFixes120 = commits120.filter((c) => c.type === 'fix' && isEngineDomainCommit(c));
+  const defectBreakdown = {};
+  const foundByBreakdown = {};
+  let userFound = 0;
+  let knownFoundBy = 0;
+  for (const c of engineDomainFixes120) {
+    const dc = c.defectClass ?? 'unclassified';
+    defectBreakdown[dc] = (defectBreakdown[dc] ?? 0) + 1;
+    if (c.foundBy) {
+      knownFoundBy += 1;
+      foundByBreakdown[c.foundBy] = (foundByBreakdown[c.foundBy] ?? 0) + 1;
+      if (c.foundBy === 'user') userFound += 1;
+    }
+  }
+
+  const reapplyCommits30 = commits30.filter((c) => REAPPLY_PATTERN.test(c.subject)).length;
+  const restoreKeywordCommits30 = commits30.filter((c) => /(?:恢复|补回|restore|revert)/iu.test(c.subject)).length;
+
+  // 90 天热点文件（触达 commit 数与 scope 数）
+  const fileStats = new Map();
+  for (const c of commits90) {
+    for (const f of c.files) {
+      if (!fileStats.has(f)) fileStats.set(f, { file: f, commits: 0, scopes: new Set() });
+      const entry = fileStats.get(f);
+      entry.commits += 1;
+      if (c.scope) entry.scopes.add(c.scope);
+    }
+  }
+  const hotspots90 = [...fileStats.values()]
+    .map((e) => ({ file: e.file, commits: e.commits, scopes: e.scopes.size }))
+    .sort((a, b) => b.commits - a.commits || b.scopes - a.scopes)
+    .slice(0, 12);
+
+  return {
+    generatedAt: new Date().toISOString(),
+    windows: {
+      commits112d: commits112.length,
+      weeklyRows,
+      fixGeFeatWeeks,
+      engineDirFixes120d: engineDirFixes120.length,
+      engineDirFixesPerWeek120d: Number((engineDirFixes120.length / (120 / 7)).toFixed(2)),
+      engineDomainFixes120d: engineDomainFixes120.length,
+      engineDomainFixesPerWeek120d: Number((engineDomainFixes120.length / (120 / 7)).toFixed(2)),
+      reapplyCommits30d: reapplyCommits30,
+      restoreKeywordCommits30d: restoreKeywordCommits30,
+    },
+    trailers: {
+      defectBreakdown,
+      foundByBreakdown,
+      userFoundRatio: knownFoundBy > 0 ? Number((userFound / knownFoundBy).toFixed(3)) : null,
+    },
+    hotspots90,
+    bypassCount: bypassEntries.length,
+    bypassEntries: bypassEntries.slice(-20),
+  };
+}
+
+function readGitWindow(cwd, days) {
+  const out = execFileSync(
+    'git',
+    ['log', `--since=${days} days ago`, '--name-only', '--format=%x1e%H%x1f%cI%x1f%s%n%b%x1d'],
+    { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  return parseGitLogRecords(out);
+}
+
+function readBypassEntries(cwd) {
+  try {
+    const commonDir = resolveGitCommonDir(cwd);
+    const p = bypassLogPath(commonDir);
+    if (!existsSync(p)) return [];
+    return readFileSync(p, 'utf8')
+      .split(/\r?\n/u)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  } catch {
+    return [];
+  }
+}
+
+export function generateHealthReport(cwd = ROOT) {
+  return buildHealthReport({
+    commits112: readGitWindow(cwd, 112),
+    commits120: readGitWindow(cwd, 120),
+    commits90: readGitWindow(cwd, 90),
+    commits30: readGitWindow(cwd, 30),
+    bypassEntries: readBypassEntries(cwd),
+  });
+}
+
+function selftest() {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'cs-health-'));
+  const fails = [];
+  const assert = (cond, msg) => {
+    if (!cond) fails.push(msg);
+  };
+  try {
+    const sample = [
+      '\x1eaaa111\x1f2026-11-15T10:00:00+08:00\x1ffix(engine): repair usage\n\nDefect-Class: stateful-usage\nFound-By: user\x1dsrc/main/engine/SessionManager.ts\n',
+      '\x1ebbb222\x1f2026-11-14T10:00:00+08:00\x1ffix(codex): turn settle\n\nDefect-Class: stateful-turn\nFound-By: replay\x1dsrc/main/engine/codex/CodexAdapter.ts\n',
+      '\x1eccc333\x1f2026-11-13T10:00:00+08:00\x1ffeat(mobile): 会话恢复按钮\n\x1dmobile/src/App.tsx\n',
+      '\x1eddd444\x1f2026-11-12T10:00:00+08:00\x1ffix(race): 恢复被 5399079d 误回退的赛马行条\n\x1dsrc/renderer/src/App.tsx\n',
+      '\x1eeee555\x1f2026-11-12T09:00:00+08:00\x1fdocs(usage): 补回被并行覆盖的额度文档\n\x1ddocs/features/index.md\n',
+    ].join('');
+    const parsed = parseGitLogRecords(sample);
+    assert(parsed.length === 5, `应解析 5 条提交，实际 ${parsed.length}`);
+    assert(parsed[0].defectClass === 'stateful-usage' && parsed[0].foundBy === 'user', '应解析 Defect-Class 与 Found-By');
+
+    const report = buildHealthReport({
+      commits112: parsed,
+      commits120: parsed,
+      commits90: parsed,
+      commits30: parsed,
+      bypassEntries: [{ reason: 'test' }],
+    });
+    assert(report.windows.commits112d === 5, 'commits112d 应为 5');
+    assert(report.windows.engineDirFixes120d === 2, `engineDirFixes120d 应为 2，实际 ${report.windows.engineDirFixes120d}`);
+    assert(report.windows.reapplyCommits30d === 2, `reapplyCommits30d 应排除业务「会话恢复」仅计 2 条，实际 ${report.windows.reapplyCommits30d}`);
+    assert(report.trailers.userFoundRatio === 0.5, `userFoundRatio 应为 0.5，实际 ${report.trailers.userFoundRatio}`);
+    assert(report.hotspots90[0].file === 'src/main/engine/SessionManager.ts', '热点首项应为 SessionManager.ts');
+    assert(report.bypassCount === 1, '应统计 bypassCount');
+
+    const real = generateHealthReport(ROOT);
+    assert(real.windows.commits112d >= 2000, `真实仓库 112 天提交数预期 >= 2000，实际 ${real.windows.commits112d}`);
+    assert(real.windows.engineDirFixes120d >= 150, `真实仓库 120 天引擎目录修复数预期 >= 150，实际 ${real.windows.engineDirFixes120d}`);
+    assert(real.hotspots90.length > 0, '真实仓库热点表不能为空');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  if (fails.length) {
+    for (const f of fails) console.error(`[health-report selftest] FAIL: ${f}`);
+    return 1;
+  }
+  console.log('[health-report selftest] OK（解析 / 统计 / 复原口径排除业务词 / 真实基线复现全部通过）');
+  return 0;
+}
+
+if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  if (args.includes('--selftest')) {
+    process.exit(selftest());
+  }
+  const report = generateHealthReport(ROOT);
+  if (args.includes('--json')) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`[health-report] 112天提交总数: ${report.windows.commits112d}（fix >= feat 周数: ${report.windows.fixGeFeatWeeks}/${report.windows.weeklyRows.length}）`);
+    console.log(`[health-report] 120天引擎目录 fix (src/main/engine/): ${report.windows.engineDirFixes120d}（约 ${report.windows.engineDirFixesPerWeek120d}/周）`);
+    console.log(`[health-report] 120天引擎域全口径 fix (含 scope): ${report.windows.engineDomainFixes120d}（约 ${report.windows.engineDomainFixesPerWeek120d}/周）`);
+    console.log(`[health-report] 30天恢复/补回类提交（纯补回/误回退口径）: ${report.windows.reapplyCommits30d}（含业务词全量: ${report.windows.restoreKeywordCommits30d}）`);
+    console.log(`[health-report] 旁路合入/提交记录数: ${report.bypassCount}`);
+    console.log('[health-report] 90天热点 Top 12:');
+    for (const h of report.hotspots90) {
+      console.log(`  ${String(h.commits).padStart(4)} commits | ${String(h.scopes).padStart(2)} scopes | ${h.file}`);
+    }
+  }
+}

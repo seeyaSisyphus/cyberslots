@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "description": "接缝路径表（P0.3）：修改命中高风险接缝时，land.mjs 自动追加对应回放 / 一致性 / 契约包，不依赖代理自选测试。",
+  "packs": [
+    {
+      "id": "engine-ir-lifecycle-session-shared",
+      "description": "引擎 IR / 生命周期 / 会话协调 / 共享消息折叠改动手顺追加全量回放 + conformance + 跨端 parity",
+      "patterns": [
+        "src/main/engine/ir/**",
+        "src/main/engine/lifecycle/**",
+        "src/main/engine/session/**",
+        "src/shared/messageFold*",
+        "src/shared/turnFold*",
+        "src/shared/streamItems*",
+        "src/shared/sessionRuntimeFold*",
+        "src/shared/engineEventOwnership*"
+      ],
+      "vitest": [
+        "test/snapshot",
+        "test/piSnapshot.replay.test.ts",
+        "test/conformance",
+        "test/transcriptCrossEnd.parity.test.tsx",
+        "test/streamKernel.imports.test.ts",
+        "test/engineCapabilityEmitParity.test.ts"
+      ],
+      "scripts": []
+    },
+    {
+      "id": "remote-ipc-rpc-parity",
+      "description": "跨端 RPC / Electron IPC 契约改动追加双端 parity 门禁与测试",
+      "patterns": [
+        "src/shared/remote.ts",
+        "src/shared/remote/**",
+        "src/shared/ipc.ts",
+        "src/shared/ipc/**",
+        "mobile/src/rpc/**"
+      ],
+      "vitest": [
+        "test/rpcClientMock.parity.test.ts",
+        "mobile/src/store/remoteStore.rpcShapeGuard.test.ts"
+      ],
+      "scripts": [
+        "scripts/rpc-wire-parity-guard.mjs",
+        "scripts/ipc-surface-parity-guard.mjs"
+      ]
+    }
+  ]
+}
