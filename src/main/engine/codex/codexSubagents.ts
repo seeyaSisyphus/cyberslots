@@ -611,13 +611,13 @@ export class CodexSubagents {
       }
     }
     if (this.host.isDisposed()) return;
+    const live = this.subagentCards.get(meta.threadId);
+    if (!live || live !== card) return;
     const forked = text ? isForkedRolloutHead(text) : false;
     this.applySubagentMeta(card, meta, forked);
     if (!text || !agentPath) return;
     const body = extractSubagentTaskPrompt(text, agentPath);
     if (!body) return;
-    const live = this.subagentCards.get(meta.threadId);
-    if (!live || live !== card) return;
     this.attachSubagentTaskPrompt(meta.threadId, body, { authoritative: true });
   }
 
