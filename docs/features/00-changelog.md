@@ -1,5 +1,23 @@
 # 更新记录
 
+> 🆕 **2026-11-17 追加（桌面萌宠面屏星芒节奏舒缓 + 取消悬停放大本体 —— 三星 `2.4s` 缓慢交替 · 落差收敛 · 悬停本体只做一次性位移旋转并归零（消除 CSS `transform` 所有权竞争导致的还原跳帧），视觉体验收口 + 纯实现缺陷修复，详见 [index.md](index.md) 与 [04-features/04-28-desktop-pet.md](04-features/04-28-desktop-pet.md) §4.28.9）**：承接 2026-11-16 的悬停拉霸互动，用户实测后连提两条：「**现在机器人运行态屏幕里星芒闪烁太快了，频率和主程序一样**」、「**鼠标悬浮后欢迎效果就不需要放大机器人了吧，因为最终放大还原时会卡**」：
+> - **① 星芒放缓 + 振幅收敛（`resources/slotbot/pet.html`）**：`.run-star` 周期 `1.2s → 2.4s`、错峰 delay `-0.8s / -0.4s → -1.6s / -0.8s`；`star-pulse` 谷值 `opacity .16 / scale(.58) → .28 / scale(.76)`、峰值 `opacity 1 / scale(1.12) → .98 / scale(1)`。理由：主窗 `BrandSpinner` 是 12~16px 小图标，萌宠是 `100×96` 小窗里的黑玻璃大面积星芒 ——「品牌三星」语义保留，节奏按载体尺寸分档（属体验收口，周期仍满足契约 258 的 `≥0.8s` 地板）；气泡任务行的 `BrandSpinner` 稳定 `1.2s` 不变。
+> - **② 取消悬停放大、本体动作归零（同上）**：删除 `#stage.hover … transform: translateY(-2px) scale(1.03)` 静态规则，`pet-hover-slot` 去掉全部 `scale()` 与末尾停留位移，改为一次性俯仰微震（`1.8px`/歪 `1.6°` → `-3px`/歪 `-1°` → `0.5px`/歪 `0.3°` → 归零）。根因是静态 hover `transform` 与心境帧动画（`pet-run-bob` / `pet-await-bob` / `pet-analyze-sway`）抢同一属性，动画播完 / 移出 hover 时属性来源切换必然放大还原跳帧 —— 纯实现缺陷，拉杆下压回弹、面屏提亮与投币口金星全部保留。
+> - **验证**：`resources/slotbot/pet.html` 内联 JS 经 `vm.Script` 解析通过；定向 `npx vitest run src/main/pet/PetLiveAndBubble.test.ts src/main/pet/petPageAnimation.test.ts src/main/windowHints.test.ts` **3 文件 / 32 例全绿**（含 R1–R5 持续动效守卫）；本轮只改一个自包含页面，未重跑 `npm run typecheck`，按契约 417 **未跑全量**。**待用户实测**：运行中三星缓慢依次点亮、不再高频跳闪；悬停移出后本体不再放大或还原跳帧。
+> - **行为口诀**：**「小窗三星慢半拍，悬停只动不放大」**。
+>
+> 最后更新：2026-11-17（**桌面萌宠面屏星芒节奏舒缓 + 取消悬停放大** —— 三星 `2.4s` 缓慢交替 · 谷值 `.28` / 峰值 `.98` · `pet-hover-slot` 纯位移旋转归零 · 定向 32 例全绿，待用户实测）
+
+> 🆕 **2026-11-17 追加（协议兼容性 / 未认证 CLI 告警退出对话视图 —— 每条对话顶部常驻横幅移除 · 告警只留全局三通道，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-21-compat-audit.md](04-features/04-21-compat-audit.md)）**：
+> - **① 用户诉求**：对话内容区正上方常驻一条橙色「协议兼容性降级 / CLI 未认证」横幅（带「查看诊断 / 忽略本次」），用户反馈「不要挂到每个对话里，这么碍事」——告警入侵了高频主工作面。
+> - **② 判据**：`compatAudit` 呈现面只规划了「离用户最近」的对话内横幅，未按「对话正文列属高频主工作面、常驻告警会持续挤占」规划 ⇒ **功能设计遗漏收口**；同一告警本已具备齿轮黄点 / 设置诊断卡 / 一次性 Toast 三条不打断通道。
+> - **③ 落地**：`ChatView.tsx` 删 `EngineCompatBanner` 引入与渲染位；保留 `SidebarMenus` 齿轮黄点、`CompatAuditCard` 与 `EngineCliVersionSection` 未认证徽标 / 兼容黄点、`compatAlertBridge` 按指纹去重的一次性 warning Toast；`EngineCompatBanner.tsx` 本体无引用但保留文件（最小改动面）。
+> - **④ 回归锚点**：新增 `src/renderer/src/components/ChatView.compatBanner.test.tsx`（`compatAudit` 有降级项 + `cliVersions` 未认证时仍无 `[data-testid="engine-compat-banner"]`，契约 590）。
+> - **⑤ 验证**：定向 `ChatView.compatBanner.test.tsx` / `ChatView.railAlign.test.tsx` / `compatAlertBridge.test.ts` **3 文件 / 3 例全绿**；`typecheck:node|web|mobile` 与 web 全链门禁通过（`typecheck:tests` 仅既有 `scripts/engine-wire-recorder.test.ts` 3 处 `TS2353`）；`oxlint` 本对话 2 文件 0 warning；`scope:check` 通过。按契约 417 **未跑全量**，桌面观感**待用户实测**。
+> - **行为口诀**：**「告警只走全局三条不打断通道，对话正文列一条横幅都不留」**。
+>
+> 最后更新：2026-11-17（**协议兼容性 / 未认证 CLI 告警退出对话视图** —— 每条对话顶部常驻横幅移除 · 齿轮黄点 / 设置诊断卡 / 一次性 Toast 保留 · 契约 590 · 定向 3 例全绿，待用户实测）
+
 > 🆕 **2026-11-17 追加（工程门禁两项退场：改动面 worktree 硬边界与 `main` 合入回执闸 —— 声明处处可开 · `main` 提交去掉回执拦截 · `land.mjs` 降级为手动合入，工程护栏收口（非产品新功能），详见 [index.md](index.md) 与 [04-features/04-324-engineering-gates-ratchet-and-ai-iteration-discipline.md](04-features/04-324-engineering-gates-ratchet-and-ai-iteration-discipline.md) §十五）**：
 > - **① 改动面声明去门槛（`scripts/scope-guard.mjs`）**：删除 `isMainWorktreeDir` 判定与主工作树拒绝分支（原「P0 硬边界：代码型会话必须在独立 git worktree 中开展」），连带删除只服务于该逃生门的 `--doc-only` 模式（声明模板不再写 `mode`、check 不再做非文档降级）；`--selftest` 改为钉「主工作树内 `--init` 成功 / 重复 `--init` 不覆盖 / init 后 check 通过」。
 > - **② `main` 合入回执闸下线（删除 `scripts/git-hooks/reference-transaction.mjs`）**：`install-hooks.mjs` 不再安装该钩子，并在 install/remove 时清理旧版残留安装与 `.git/cs-hooks` 镜像副本（只动带归属标记的）；`land.mjs` 保留为手动合入工具（`ci-static` + `vitest related` 后 ff，仍拒主工作树），回执 `<git-common-dir>/cs-land-receipts/<sha>.json` 降级为证据留痕；旁路账本助手抽到 `scripts/lib/gitBypass.mjs`（`commit-msg` 与 `health-report` 共用）。

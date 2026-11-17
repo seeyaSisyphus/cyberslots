@@ -2092,6 +2092,15 @@
         "scripts/land.mjs",
         "scripts/lib/gitBypass.mjs"
       ]
+    },
+    "590": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/ChatView.compatBanner.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ChatView.tsx"
+      ]
     }
   }
 }
