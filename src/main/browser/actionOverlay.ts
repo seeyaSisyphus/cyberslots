@@ -144,6 +144,7 @@ export const NO_OVERLAY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "press_key",
   "scroll_to_text",
   "take_screenshot",
+  "visual_compare",
   "evaluate_script",
   "get_console_errors",
   "get_network_errors",

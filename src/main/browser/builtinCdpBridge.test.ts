@@ -3,7 +3,7 @@
  * node fetch 对桥发 CDP 帧，backend 用 fake。覆盖 playwright connectOverCDP
  * 依赖的握手面（Browser.getVersion / setAutoAttach 重放 / attachedToTarget /
  * getTargetInfo 回读 targetId）、页面会话命令转发与事件扇出、两个桥层拦截
- * （captureScreenshot → capturePage 原语；closeTarget 恒拒）、目标消失事件。
+ * （captureScreenshot → 目标页帧采集原语；closeTarget 恒拒）、目标消失事件。
  *
  * S3-WC 追加（§5.5 / I10 / I11）：
  *  - 在途 RPC 表：单命令超时（表驱动档位）、同 id 只发一个终态帧（respond 幂等）；
@@ -329,7 +329,7 @@ describe('BuiltinCdpBridge 协议面', () => {
     });
   });
 
-  it('截图拦截：Page.captureScreenshot 改走 capturePage 原语，不下发到底层 debugger', async () => {
+  it('截图拦截：Page.captureScreenshot 改走目标页帧采集原语，不下发到底层 debugger', async () => {
     await withBridge([target(42)], async ({ client, fb }) => {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
@@ -337,7 +337,7 @@ describe('BuiltinCdpBridge 协议面', () => {
 
       const r = (await client.send('Page.captureScreenshot', { format: 'jpeg', quality: 50, fromSurface: true }, ses)) as { data: string };
       expect(r.data).toBe('anBlZ2J5dGVz');
-      expect(fb.state.captures).toEqual([{ wc: 42, quality: 50 }]);
+      expect(fb.state.captures).toEqual([{ wc: 42, quality: { quality: 50, fromSurface: true } }]);
       expect(fb.state.sent.find((c) => c.method === 'Page.captureScreenshot')).toBeUndefined();
 
       await client.send('Page.captureScreenshot', { format: 'png' }, ses);

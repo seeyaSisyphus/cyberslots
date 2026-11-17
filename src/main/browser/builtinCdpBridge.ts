@@ -19,8 +19,8 @@
  *   1) Runtime.enable → 先 disable 再 enable（共享通道上 Runtime 已被批注层
  *      enable 过，Chromium 对重复 enable 不重报 executionContextCreated，新会话
  *      的 page.evaluate 会挂起 —— p22 实测；弹跳强制全量重报上下文）；
- *   2) Page.captureScreenshot → 改走 webContents.capturePage（P12 实测：CDP
- *      captureScreenshot 在 WCV 上挂起不回包；capturePage 是批注层已验证链路）；
+ *   2) Page.captureScreenshot → 改走宿主的目标页 screencast 单帧 / CDP 离屏截图；
+ *      不再把可能含宿主桌面或其他窗口的 webContents.capturePage 当作页面证据；
  *   3) Target.closeTarget → 恒 {success:false}（红线：agent 永不关闭内置 tab，
  *      tab 是用户资产，生命周期归 WebBrowserService/用户）。
  *
@@ -113,7 +113,7 @@ const RPC_TIMEOUT_DEFAULT_MS = 10_000;
 /**
  * 单命令超时表（表驱动，禁止在调用点硬编码 10s）：值 = 该命令允许的在途上限。
  * - Runtime.*：工具预算 + 5s（BrowserService 的 evaluate/uid 动作整段 ≤30s）；
- * - 截图：走桥内 capturePage，20s（受管模式最小化挂起的历史实测）；
+ * - 截图：走桥内目标页帧采集，20s（受管模式最小化挂起的历史实测）；
  * - 导航 / 大页文档：15s；
  * - 其余：默认 10s。
  */
@@ -412,13 +412,13 @@ class BridgeConn {
       return;
     }
     if (method === 'Page.captureScreenshot') {
-      // 桥层拦截①：可见时走 webContents.capturePage，裁剪/离屏/后台透传 options 并保留固定结构化错误码。
+      // 截图统一由宿主按 target 采集；禁止回退到无法证明内容归属的宿主桌面截屏。
       try {
         const format = params.format === 'png' || params.format === 'webp' ? params.format : undefined;
         const quality = typeof params.quality === 'number' ? params.quality : (format === 'webp' ? 80 : 50);
         const clip = params.clip !== undefined ? parseCaptureClip(params.clip) : undefined;
         const captureBeyondViewport = params.captureBeyondViewport === true;
-        const fromSurface = params.fromSurface === false ? false : undefined;
+        const fromSurface = typeof params.fromSurface === 'boolean' ? params.fromSurface : undefined;
         const data = format || clip || captureBeyondViewport || fromSurface !== undefined
           ? await this.bridge.capture(target.webContentsId, {
               ...(format !== 'png' ? { quality } : {}),

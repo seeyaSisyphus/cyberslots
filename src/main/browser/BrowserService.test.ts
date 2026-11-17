@@ -2034,7 +2034,7 @@ describe('Agent 网络 Mock 生产路径', () => {
 });
 
 describe('自动化诊断与可视化能力增强（P0/P1/P2）', () => {
-  it('wait_for 在 innerWidth=0 时 immediate 返回 zero-viewport 诊断；state=attached 照常通过（P1-3）', async () => {
+  it('wait_for 在 innerWidth=0 且元素已附着时降级 attached 并警告，不伪报 visible；state=attached 照常通过', async () => {
     const { svc } = harness({ browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['a.example'], agentTabs: true, devtoolsReadPolicy: 'ask' } });
     useRealRun(svc);
     const page = new FakePage('vp', {
@@ -2048,9 +2048,13 @@ describe('自动化诊断与可视化能力增强（P0/P1/P2）', () => {
 
     const degraded = await svc.execute('s1', 'wait_for', { selector: '.dm-page__title' });
     expect(degraded.isError).toBe(true);
-    const parsed = JSON.parse(toolText(degraded)) as { degraded: string; attached: boolean };
+    const parsed = JSON.parse(toolText(degraded)) as { ok: boolean; degraded: string; attached: boolean; state: string; visible: boolean; warning: string };
+    expect(parsed.ok).toBe(false);
     expect(parsed.degraded).toBe('zero-viewport');
     expect(parsed.attached).toBe(true);
+    expect(parsed.state).toBe('attached');
+    expect(parsed.visible).toBe(false);
+    expect(parsed.warning).toContain('不能据此断言可见');
     expect(waitSpy).not.toHaveBeenCalled();
 
     const attached = await svc.execute('s1', 'wait_for', { selector: '.dm-page__title', state: 'attached' });
@@ -2945,5 +2949,50 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     expect(detach1).toHaveBeenCalledTimes(1);
     expect(detach2).not.toHaveBeenCalled();
     expect(refCdp.cdp).toBe(cdp2);
+  });
+});
+
+
+describe("公司真机可视化测试反馈回归", () => {
+  it("scroll_page(selector) 滚内层容器并回报实际位置，不再只滚 document", async () => {
+    const { svc } = harness({ browserUse: { enabled: true, mode: "managed", warmStart: true, navWhitelist: ["a.example"], agentTabs: true } });
+    useRealRun(svc);
+    const wheel = vi.fn(async () => {});
+    let scrollScript = "";
+    const page = new FakePage("inner-scroll", {
+      url: "https://a.example/",
+      evaluate: async (fn) => {
+        if (typeof fn === "string" && fn.includes("scrollTo({")) scrollScript = fn;
+        return typeof fn === "string" && fn.includes("scrollLeft")
+          ? { ok: true, selector: ".it-page", before: { left: 0, top: 0 }, after: { left: 0, top: 600 }, moved: true, atEdge: false, clientWidth: 800, clientHeight: 500, scrollWidth: 800, scrollHeight: 1800 }
+          : true;
+      },
+    });
+    page.mouse.wheel = wheel;
+    seedPage(svc, page);
+    svc.bindSessionResolver((() => ({ engine: "kimi", permissionMode: "yolo" })) as never);
+    const result = await svc.execute("s1", "scroll_page", { selector: ".it-page", direction: "down", amount: 600 });
+    expect(result.isError).toBeUndefined();
+    expect(toolText(result)).toContain('"target":"inner-container"');
+    expect(toolText(result)).toContain('"moved":true');
+    expect(toolText(result)).toContain('"top":600');
+    expect(scrollScript).toContain('behavior: "instant"');
+    expect(scrollScript).toContain("requestAnimationFrame");
+    expect(wheel).not.toHaveBeenCalled();
+  });
+
+  it("交互失败统一附 env，0×0 不再散落成无法关联的产品错误", async () => {
+    const { svc } = harness({ browserUse: { enabled: true, mode: "managed", warmStart: true, navWhitelist: ["a.example"], agentTabs: true } });
+    useRealRun(svc);
+    const page = new FakePage("env-error", {
+      url: "https://a.example/",
+      evaluate: async () => ({ pageVisible: false, innerWidth: 0, innerHeight: 0, devicePixelRatio: 1, readyState: "complete" }),
+    });
+    seedPage(svc, page);
+    svc.bindSessionResolver((() => ({ engine: "kimi", permissionMode: "yolo" })) as never);
+    const result = await svc.execute("s1", "wait_for", { selector: ".missing", state: "visible", timeoutMs: 1 });
+    expect(result.isError).toBe(true);
+    const parsed = JSON.parse(toolText(result)) as { env: { zeroViewport: boolean; pageVisible: boolean; innerWidth: number; innerHeight: number } };
+    expect(parsed.env).toMatchObject({ zeroViewport: true, pageVisible: false, innerWidth: 0, innerHeight: 0 });
   });
 });

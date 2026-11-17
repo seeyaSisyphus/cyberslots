@@ -5,10 +5,14 @@ import { cutText } from "@shared/text";
 import { redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 
 export const MOCK_ROUTE_LIMITS = {
-  bodyMaxChars: 16_384,
+  bodyMaxBytes: 1024 * 1024,
+  sessionBodyMaxBytes: 8 * 1024 * 1024,
+  holdMaxPending: 32,
+  holdTimeoutMs: 30_000,
   delayMaxMs: 5_000,
   maxPerSession: 50,
   sequenceMaxLength: 10,
+  batchMaxLength: 20,
   timesMax: 1_000,
   hitHistoryMax: 200,
   headerMaxCount: 20,
@@ -58,6 +62,7 @@ export interface MockResponseStep {
   body?: string;
   bodyBase64?: string;
   delayMs: number;
+  hold?: boolean;
   fail?: MockAbortReason;
 }
 
@@ -91,6 +96,8 @@ export interface MockRouteEntry {
   sequenceIndex: number;
   remainingTimes?: number;
   hitWaiters?: Set<(reason: "hit" | "disabled" | "closed" | "replaced") => void>;
+  pendingHolds?: Set<(deliverMock: boolean) => void>;
+  bodyBytes?: number;
 }
 
 export interface MockRequestHit {
@@ -151,6 +158,9 @@ export function formatMockPattern(pattern: string, maxChars = 160): string {
 
 /** 规则是否在任一响应步骤里写入 `Set-Cookie`（单步或 sequence 步）。 */
 export function mockRouteSetsCookieHeader(args: Record<string, unknown>): boolean {
+  if (Array.isArray(args.batch)) {
+    return args.batch.some((entry) => !!entry && typeof entry === "object" && !Array.isArray(entry) && mockRouteSetsCookieHeader(entry as Record<string, unknown>));
+  }
   const steps = Array.isArray(args.sequence) ? args.sequence : [args];
   return steps.some((step) => {
     if (!step || typeof step !== "object" || Array.isArray(step)) return false;
@@ -177,7 +187,8 @@ export function mockRouteSetsCookieHeader(args: Record<string, unknown>): boolea
  * `evaluate_script` 本就能等价改写，单独加闸不构成额外防线。
  */
 export function mockRouteRequiresApprovalAnyTier(args: Record<string, unknown>): boolean {
-  return args.fetchReal === true || mockRouteSetsCookieHeader(args);
+  const batchFetchReal = Array.isArray(args.batch) && args.batch.some((entry) => !!entry && typeof entry === "object" && !Array.isArray(entry) && (entry as Record<string, unknown>).fetchReal === true);
+  return args.fetchReal === true || batchFetchReal || mockRouteSetsCookieHeader(args);
 }
 
 type MatchTarget = "pathname" | "pathQuery" | "href" | "originPath";
@@ -331,11 +342,11 @@ function parseHeaders(raw: unknown, label: string): HeaderResult {
   return { ok: true, value: headers };
 }
 
-const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyBase64", "delayMs", "fail"]);
+const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyBase64", "delayMs", "hold", "fail"]);
 const MOCK_ROUTE_ARG_KEYS = new Set([
   "ruleId", "urlPattern", "method", "requestHeaders", "requestBody", "requestBodyContains", "resourceType",
-  "statusCode", "headers", "body", "bodyBase64", "delayMs", "fail", "fetchReal", "times", "sequence",
-  "scope", "waitForHit", "timeoutMs",
+  "statusCode", "headers", "body", "bodyBase64", "delayMs", "hold", "fail", "fetchReal", "times", "sequence",
+  "scope", "waitForHit", "timeoutMs", "batch",
 ]);
 
 function unknownKey(args: Record<string, unknown>, allowed: ReadonlySet<string>): string | undefined {
@@ -349,8 +360,8 @@ function parseBase64(value: unknown): ParseResult<string> {
     return { ok: false, error: "bodyBase64 必须是合法的 base64 字符串" };
   }
   const bytes = Buffer.from(normalized, "base64");
-  if (bytes.length > MOCK_ROUTE_LIMITS.bodyMaxChars) {
-    return { ok: false, error: `二进制 body 不得超过 ${MOCK_ROUTE_LIMITS.bodyMaxChars} 字节` };
+  if (bytes.length > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
+    return { ok: false, error: `二进制 body 不得超过 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节` };
   }
   return { ok: true, value: normalized };
 }
@@ -368,9 +379,10 @@ function parseResponseStep(raw: unknown): StepResult {
   if (typeof delayMs !== "number" || !Number.isInteger(delayMs) || delayMs < 0 || delayMs > MOCK_ROUTE_LIMITS.delayMaxMs) {
     return { ok: false, error: `delayMs 必须是 0-${MOCK_ROUTE_LIMITS.delayMaxMs} 之间的整数` };
   }
+  if (args.hold !== undefined && typeof args.hold !== "boolean") return { ok: false, error: "hold 必须是布尔值" };
   const body = args.body;
-  if (body !== undefined && (typeof body !== "string" || body.length > MOCK_ROUTE_LIMITS.bodyMaxChars)) {
-    return { ok: false, error: `body 必须是字符串且不得超过 ${MOCK_ROUTE_LIMITS.bodyMaxChars} 字符` };
+  if (body !== undefined && (typeof body !== "string" || Buffer.byteLength(body, "utf8") > MOCK_ROUTE_LIMITS.bodyMaxBytes)) {
+    return { ok: false, error: `body 必须是字符串且 UTF-8 不得超过 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节` };
   }
   if (body !== undefined && args.bodyBase64 !== undefined) return { ok: false, error: "body 与 bodyBase64 互斥" };
   let bodyBase64: string | undefined;
@@ -399,6 +411,7 @@ function parseResponseStep(raw: unknown): StepResult {
       ...(typeof body === "string" ? { body } : {}),
       ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
       delayMs,
+      ...(args.hold === true ? { hold: true } : {}),
       ...(fail ? { fail } : {}),
     },
   };
@@ -415,6 +428,7 @@ function parseRuleId(raw: unknown, required: boolean): ParseResult<string | unde
 export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<ParsedMockRoute> {
   const unknown = unknownKey(args, MOCK_ROUTE_ARG_KEYS);
   if (unknown) return { ok: false, error: `未知 mock_route 参数：${unknown}` };
+  if (args.batch !== undefined) return { ok: false, error: "batch 必须由 mock_route 批量入口解析" };
   const urlPattern = typeof args.urlPattern === "string" ? args.urlPattern.trim() : "";
   if (!urlPattern) return { ok: false, error: "mock_route 需要非空 urlPattern 参数" };
   if (urlPattern.length > MOCK_ROUTE_LIMITS.urlPatternMaxChars) {
@@ -449,7 +463,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
   if (sequence !== undefined && (!Array.isArray(sequence) || sequence.length === 0 || sequence.length > MOCK_ROUTE_LIMITS.sequenceMaxLength)) {
     return { ok: false, error: `sequence 必须是 1-${MOCK_ROUTE_LIMITS.sequenceMaxLength} 个响应步骤` };
   }
-  if (sequence !== undefined && ["statusCode", "headers", "body", "bodyBase64", "delayMs", "fail"].some((key) => Object.hasOwn(args, key))) {
+  if (sequence !== undefined && ["statusCode", "headers", "body", "bodyBase64", "delayMs", "hold", "fail"].some((key) => Object.hasOwn(args, key))) {
     return { ok: false, error: "sequence 不能与单步响应字段同时提供" };
   }
   const stepInputs = sequence ?? [Object.fromEntries(Object.entries(args).filter(([key]) => MOCK_RESPONSE_STEP_KEYS.has(key)))];
@@ -481,7 +495,8 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
   ) {
     return { ok: false, error: "timeoutMs 必须是 1-60000 之间的数字" };
   }
-  if (JSON.stringify(args).length > 48_000) return { ok: false, error: "Mock 配置总大小不得超过 48000 字符，请减少步骤或正文" };
+  const maxConfigChars = MOCK_ROUTE_LIMITS.bodyMaxBytes * 2 + 16_384;
+  if (JSON.stringify(args).length > maxConfigChars) return { ok: false, error: `Mock 配置总大小不得超过 ${maxConfigChars} 字符，请减少步骤或正文` };
 
   let compiled: CompiledPattern;
   try {
@@ -521,16 +536,42 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
 }
 
 export function validateMockRouteArgs(args: Record<string, unknown>): string | undefined {
+  if (args.batch !== undefined) {
+    const topLevelRuleField = Object.keys(args).find((key) => key !== "batch");
+    if (topLevelRuleField) return `batch 不能与顶层规则字段同时提供：${topLevelRuleField}`;
+    if (!Array.isArray(args.batch) || args.batch.length === 0 || args.batch.length > MOCK_ROUTE_LIMITS.batchMaxLength) {
+      return `batch 必须是 1-${MOCK_ROUTE_LIMITS.batchMaxLength} 个 Mock 配置`;
+    }
+    const ids = new Set<string>();
+    for (let i = 0; i < args.batch.length; i++) {
+      const entry = args.batch[i];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return `batch[${i}] 必须是对象`;
+      const raw = entry as Record<string, unknown>;
+      if (raw.batch !== undefined) return `batch[${i}] 不能嵌套 batch`;
+      if (raw.waitForHit === true) return `batch[${i}] 不支持 waitForHit（会持会话锁，请注册后单独操作）`;
+      const parsed = parseMockRouteArgs(raw);
+      if (!parsed.ok) return `batch[${i}]：${parsed.error}`;
+      const id = parsed.value.ruleId;
+      if (id && ids.has(id)) return `batch 中 ruleId 重复：${id}`;
+      if (id) ids.add(id);
+    }
+    const maxConfigChars = MOCK_ROUTE_LIMITS.bodyMaxBytes * 2 + 16_384;
+    if (JSON.stringify(args).length > maxConfigChars) return `Mock 批量配置总大小不得超过 ${maxConfigChars} 字符`;
+    return undefined;
+  }
   const parsed = parseMockRouteArgs(args);
   return parsed.ok ? undefined : parsed.error;
 }
 
 export function validateMockEnabledArgs(args: Record<string, unknown>): string | undefined {
-  const unknown = unknownKey(args, new Set(["ruleId", "enabled"]));
+  const unknown = unknownKey(args, new Set(["ruleId", "enabled", "releasePending"]));
   if (unknown) return `未知 set_mock_enabled 参数：${unknown}`;
   const id = parseRuleId(args.ruleId, true);
   if (!id.ok) return id.error;
-  return typeof args.enabled === "boolean" ? undefined : "enabled 必须是布尔值";
+  if (args.enabled === undefined && args.releasePending !== true) return "需要 enabled（布尔）或 releasePending=true";
+  if (args.enabled !== undefined && typeof args.enabled !== "boolean") return "enabled 必须是布尔值";
+  if (args.releasePending !== undefined && typeof args.releasePending !== "boolean") return "releasePending 必须是布尔值";
+  return undefined;
 }
 
 export function validateMockListArgs(args: Record<string, unknown>): string | undefined {
@@ -561,4 +602,82 @@ export function mockResponseBodyBytes(step: MockResponseStep): number {
   return step.bodyBase64 !== undefined
     ? Buffer.from(step.bodyBase64, "base64").length
     : Buffer.byteLength(step.body ?? "", "utf8");
+}
+
+export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
+  if (Array.isArray(args.batch)) {
+    const details = args.batch.slice(0, 5).map((raw, index) => {
+      const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      const method = typeof entry.method === "string" ? `${entry.method.toUpperCase()} ` : "";
+      const pattern = formatMockPattern(typeof entry.urlPattern === "string" ? entry.urlPattern : "(无效规则)", 80);
+      const flags = [
+        entry.fetchReal === true ? "fetchReal" : "",
+        mockRouteSetsCookieHeader(entry) ? "Set-Cookie" : "",
+        entry.hold === true ? "hold" : "",
+      ].filter(Boolean).join("/");
+      return `#${index + 1} ${method}${pattern}${flags ? `（${flags}）` : ""}`;
+    }).join("；");
+    return `批量注册 ${args.batch.length} 个 Mock 规则（一次审批）：${details}${args.batch.length > 5 ? "；…" : ""}`;
+  }
+  const raw = typeof args.urlPattern === "string" ? args.urlPattern : "(无效规则)";
+  const pattern = formatMockPattern(raw);
+  const method = typeof args.method === "string" ? `${args.method.toUpperCase()} ` : "";
+  const real = args.fetchReal === true ? "，真实响应改写（每次命中重发一次真实请求）" : "";
+  if (Array.isArray(args.sequence)) {
+    const fails = args.sequence.filter((step) => !!step && typeof step === "object" && "fail" in step).length;
+    const failText = fails > 0 ? `，其中 ${fails} 步为失败` : "";
+    return `拦截 ${method}${pattern} → ${args.sequence.length} 步响应${failText}${real}`;
+  }
+  if (typeof args.fail === "string") return `拦截 ${method}${pattern} → 失败 ${args.fail}`;
+  const headerEntries = args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)
+    ? Object.entries(args.headers as Record<string, unknown>)
+    : [];
+  const rawType = headerEntries.find(([key]) => key.toLowerCase() === "content-type")?.[1];
+  const contentType = typeof rawType === "string" ? rawType.toLowerCase() : "";
+  const status = typeof args.statusCode === "number"
+    ? String(args.statusCode)
+    : args.fetchReal === true
+      ? "真实状态"
+      : "200";
+  const bodyChars = typeof args.body === "string"
+    ? `${args.body.length} 字符`
+    : typeof args.bodyBase64 === "string"
+      ? `base64 ${args.bodyBase64.length} 字符`
+      : args.fetchReal === true
+        ? "真实正文"
+        : "0 字符";
+  const scriptable = /html|javascript|ecmascript/.test(contentType) ? "，正文可被页面当脚本执行" : "";
+  const headerNames = headerEntries.map(([key]) => key);
+  const headers = headerNames.length > 0
+    ? `，headers: ${headerNames.slice(0, 5).join(",")}${headerNames.length > 5 ? "…" : ""}`
+    : "";
+  const delay = typeof args.delayMs === "number" && args.delayMs > 0 ? `，延迟 ${args.delayMs}ms` : "";
+  return `拦截 ${method}${pattern} → ${status}（body ${bodyChars}${scriptable}${headers}${delay}${real}）`;
+}
+
+export function mockRouteGateReason(args: Record<string, unknown>): string {
+  if (Array.isArray(args.batch)) {
+    const entries = args.batch.filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry));
+    const realIndex = entries.findIndex((entry) => entry.fetchReal === true);
+    if (realIndex >= 0) {
+      const real = entries[realIndex]!;
+      const method = typeof real.method === "string" ? real.method.toUpperCase() : "(页面的任意方法)";
+      const times = typeof real.times === "number" ? `${real.times} 次` : "不限次数";
+      return `批量 Mock 第 ${realIndex + 1} 条将携带浏览器 Cookie 向真实服务器重发 ${method} 请求（${times}）并回传真实正文；必须逐次审批`;
+    }
+    const cookieIndex = entries.findIndex((entry) => mockRouteSetsCookieHeader(entry));
+    if (cookieIndex >= 0) {
+      return `批量 Mock 第 ${cookieIndex + 1} 条会写入 Set-Cookie（可覆盖真实站点的 Cookie，含 HttpOnly）；必须逐次审批`;
+    }
+    return "批量拦截并改写网络响应必须经用户逐次审批";
+  }
+  if (args.fetchReal === true) {
+    const method = typeof args.method === "string" ? args.method.toUpperCase() : "(页面的任意方法)";
+    const times = typeof args.times === "number" ? `${args.times} 次` : "不限次数";
+    return `拦截并改写网络响应必须经用户逐次审批；fetchReal 将携带浏览器 Cookie 向真实服务器重发 ${method} 请求（${times}）并回传真实正文`;
+  }
+  if (mockRouteSetsCookieHeader(args)) {
+    return "拦截并改写网络响应必须经用户逐次审批；响应头会写入 Set-Cookie（可覆盖真实站点的 Cookie，含 HttpOnly）";
+  }
+  return "拦截并改写网络响应必须经用户逐次审批";
 }

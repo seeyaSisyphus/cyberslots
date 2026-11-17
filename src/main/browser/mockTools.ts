@@ -11,6 +11,7 @@ import {
   MOCK_ROUTE_LIMITS,
   mockResponseBodyBytes,
   parseMockRouteArgs,
+  validateMockRouteArgs,
   type MockAbortReason,
   type MockPageRuntime,
   type MockRequestHit,
@@ -62,10 +63,20 @@ export function earlyMockToolResult(
  * 因此不存在「看不见却还在拦」的幽灵规则，也**绝不把失败项写回**（历史实现
  * 回写 active=true 会造出「列表可见、实际不拦」的幽灵条目）。
  */
+function releasePendingHolds(entry: MockRouteEntry, deliverMock = false): number {
+  const holds = entry.pendingHolds;
+  if (!holds?.size) return 0;
+  const count = holds.size;
+  for (const release of [...holds]) release(deliverMock);
+  holds.clear();
+  return count;
+}
+
 function wakeHitWaiters(
   entry: MockRouteEntry,
   reason: "hit" | "disabled" | "closed" | "replaced" = "closed",
 ): void {
+  if (reason !== "hit") releasePendingHolds(entry);
   if (!entry.hitWaiters?.size) return;
   for (const wake of [...entry.hitWaiters]) wake(reason);
   entry.hitWaiters.clear();
@@ -174,13 +185,15 @@ function pruneClosedRoutes(ref: MockRouteBucket): MockRouteEntry[] {
 export async function clearMockRoutes(
   ref: MockRouteBucket | undefined,
   options: { ruleId?: string } = {},
-): Promise<{ cleared: number; failed: number; skippedClosed: number }> {
+): Promise<{ cleared: number; failed: number; skippedClosed: number; releasedPendingToNetwork?: number }> {
   if (!ref) return { cleared: 0, failed: 0, skippedClosed: 0 };
   const entries = ref.mockRoutes ?? [];
   const targets = options.ruleId ? entries.filter((entry) => entry.id === options.ruleId) : entries;
   if (targets.length === 0) return { cleared: 0, failed: 0, skippedClosed: 0 };
   const removed = new Set(targets);
+  let releasedPendingToNetwork = 0;
   for (const entry of targets) {
+    releasedPendingToNetwork += entry.pendingHolds?.size ?? 0;
     entry.active = false;
     wakeHitWaiters(entry);
   }
@@ -211,7 +224,12 @@ export async function clearMockRoutes(
     }
   }
   if (runtimes && runtimes.size === 0) ref.mockRuntimes = undefined;
-  return { cleared: targets.length, failed, skippedClosed };
+  return {
+    cleared: targets.length,
+    failed,
+    skippedClosed,
+    ...(releasedPendingToNetwork > 0 ? { releasedPendingToNetwork } : {}),
+  };
 }
 
 export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult {
@@ -232,6 +250,7 @@ export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult
       headerNames: Object.keys(step.headers),
       bodyBytes: mockResponseBodyBytes(step),
       delayMs: step.delayMs,
+      hold: step.hold === true,
     })),
     sequenceIndex: entry.sequenceIndex,
     times: entry.config.times,
@@ -242,6 +261,7 @@ export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult
     currentPage: entry.scope === "session" ? true : ref?.page === entry.page,
     hitCount: entry.hitCount,
     lastHitAt: entry.lastHitAt,
+    pendingHoldCount: entry.pendingHolds?.size ?? 0,
   }));
   // 紧凑 JSON（无缩进）：最坏 50 规则 × 10 步 ≈ 25KB，不值得为只读列举走落盘。
   return textResult(JSON.stringify({ mocks, count: mocks.length }));
@@ -302,6 +322,27 @@ async function deliverMockStep(
   entry: MockRouteEntry,
   step: MockResponseStep,
 ): Promise<MockDelivery> {
+  if (step.hold) {
+    if ((entry.pendingHolds?.size ?? 0) >= MOCK_ROUTE_LIMITS.holdMaxPending) {
+      await route.abort("failed");
+      return "failed";
+    }
+    const deliver = await new Promise<boolean>((resolve) => {
+      const holds = (entry.pendingHolds ??= new Set());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const release = (deliverMock: boolean): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        holds.delete(release);
+        resolve(deliverMock);
+      };
+      holds.add(release);
+      timer = setTimeout(() => release(false), MOCK_ROUTE_LIMITS.holdTimeoutMs);
+    });
+    if (!deliver || !entry.active) {
+      await route.fallback();
+      return "skipped";
+    }
+  }
   if (step.fail) {
     await route.abort(step.fail);
     return "aborted";
@@ -498,6 +539,14 @@ async function dropRuntimeIfUnused(ref: MockRouteBucket, page: Page): Promise<vo
   }
 }
 
+function mockConfigBodyBytes(config: MockRouteEntry["config"]): number {
+  return config.steps.reduce((sum, step) => sum + mockResponseBodyBytes(step), 0);
+}
+
+function mockEntriesBodyBytes(entries: readonly MockRouteEntry[]): number {
+  return entries.reduce((sum, entry) => sum + (entry.bodyBytes ?? mockConfigBodyBytes(entry.config)), 0);
+}
+
 export async function runMockTool(
   sessionId: string,
   ref: MockRouteBucket,
@@ -507,20 +556,29 @@ export async function runMockTool(
   isCurrent: () => boolean,
 ): Promise<PageToolResult> {
   if (!isMockToolName(tool)) return textResult(`未实现的工具：${tool}`, true);
+  if (tool === "mock_route" && args.batch !== undefined) {
+    return runMockBatchTool(sessionId, ref, page, args, isCurrent);
+  }
   if (tool === "list_mocks") return listMockRoutes(ref);
   if (tool === "set_mock_enabled") {
     const entry = ref.mockRoutes?.find((item) => item.id === args.ruleId && (item.scope === "session" || !item.page.isClosed()));
     if (!entry) return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
-    entry.enabled = args.enabled === true;
+    if (typeof args.enabled === "boolean") entry.enabled = args.enabled;
+    const releasedPending = args.releasePending === true ? releasePendingHolds(entry, args.enabled !== false) : 0;
     if (!entry.enabled) {
       wakeHitWaiters(entry, "disabled");
-    } else if (entry.remainingTimes === 0) {
-      // 预算耗尽的规则重新启用 = 开新一轮（次数与序列位置一并归零）。
+    } else if (entry.remainingTimes === 0 && typeof args.enabled === "boolean") {
       entry.remainingTimes = entry.config.times;
       entry.sequenceIndex = 0;
     }
     return textResult(
-      JSON.stringify({ ruleId: entry.id, enabled: entry.enabled, remainingTimes: entry.remainingTimes }),
+      JSON.stringify({
+        ruleId: entry.id,
+        enabled: entry.enabled,
+        remainingTimes: entry.remainingTimes,
+        releasedPending,
+        ...(releasedPending > 0 ? { releasedPendingTo: args.enabled === false ? "network" : "mock" } : {}),
+      }),
     );
   }
   if (tool === "clear_mocks") {
@@ -530,13 +588,14 @@ export async function runMockTool(
     log.info("browser", "mock routes cleared", { sessionId, ...result });
     if (result.cleared === 0) return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
     const skipped = result.skippedClosed > 0 ? `，${result.skippedClosed} 个页面已关闭` : "";
+    const released = (result.releasedPendingToNetwork ?? 0) > 0 ? `，${result.releasedPendingToNetwork} 个挂起请求已放回真实网络` : "";
     if (result.failed > 0) {
       return textResult(
-        `已清除 ${result.cleared} 个 Mock 规则，${result.failed} 个页面路由反注册失败（规则已失效，可重试）${skipped}`,
+        `已清除 ${result.cleared} 个 Mock 规则，${result.failed} 个页面路由反注册失败（规则已失效，可重试）${skipped}${released}`,
         true,
       );
     }
-    return textResult(`已清除 ${result.cleared} 个 Mock 规则${skipped}`);
+    return textResult(`已清除 ${result.cleared} 个 Mock 规则${skipped}${released}`);
   }
 
   const parsed = parseMockRouteArgs(args);
@@ -550,6 +609,14 @@ export async function runMockTool(
   if (!previous && bucket.length >= MOCK_ROUTE_LIMITS.maxPerSession) {
     if (bucket.length === 0) ref.mockRoutes = undefined;
     return textResult(`每个会话最多注册 ${MOCK_ROUTE_LIMITS.maxPerSession} 个 Mock 路由`, true);
+  }
+  const bodyBytes = mockConfigBodyBytes(config);
+  const retainedBodyBytes = mockEntriesBodyBytes(bucket.filter((entry) => entry !== previous));
+  if (retainedBodyBytes + bodyBytes > MOCK_ROUTE_LIMITS.sessionBodyMaxBytes) {
+    return textResult(
+      `Mock 正文总量超过 ${MOCK_ROUTE_LIMITS.sessionBodyMaxBytes} 字节：当前 ${retainedBodyBytes}，新增 ${bodyBytes}；请先 clear_mocks 或减小响应体`,
+      true,
+    );
   }
   let id = parsed.value.ruleId ?? "";
   if (!id) {
@@ -591,14 +658,13 @@ export async function runMockTool(
     enabled: true,
     hitCount: 0,
     sequenceIndex: 0,
+    bodyBytes,
     ...(config.times !== undefined ? { remainingTimes: config.times } : {}),
   };
-  if (scope === "page") {
-    page.once("close", () => {
-      entry.active = false;
-      wakeHitWaiters(entry, "closed");
-    });
-  }
+  page.once("close", () => {
+    if (scope === "page") entry.active = false;
+    wakeHitWaiters(entry, "closed");
+  });
   live.push(entry);
   ref.mockRoutes = live;
   log.info("browser", "mock route registered", {
@@ -646,4 +712,70 @@ export async function runMockTool(
       message: `已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}）`,
     }),
   );
+}
+
+
+async function runMockBatchTool(
+  sessionId: string,
+  ref: MockRouteBucket,
+  page: Page | undefined,
+  args: Record<string, unknown>,
+  isCurrent: () => boolean,
+): Promise<PageToolResult> {
+  const invalid = validateMockRouteArgs(args);
+  if (invalid) return textResult(invalid, true);
+  if (!page) return textResult("mock_route 需要活动页面", true);
+  const batch = args.batch as Record<string, unknown>[];
+  const results: Array<Record<string, unknown>> = [];
+  let completed = 0;
+  let failure: string | undefined;
+  for (let index = 0; index < batch.length; index++) {
+    if (!isCurrent()) {
+      failure = "会话或页面已变化，剩余 Mock 规则未注册";
+      break;
+    }
+    const result = await runMockTool(sessionId, ref, page, "mock_route", batch[index]!, isCurrent);
+    const first = result.content.find((item) => item.type === "text");
+    const text = first?.type === "text" ? first.text : "执行失败";
+    let payload: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      payload = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : { message: text };
+    } catch {
+      payload = { message: text };
+    }
+    results.push({ index, ok: !result.isError, ...payload });
+    if (result.isError) {
+      failure = `batch[${index}] 注册失败：${text}`;
+      break;
+    }
+    completed++;
+  }
+  const unattempted = batch.length - results.length;
+  const registeredRuleIds = results.filter((entry) => entry.ok === true && typeof entry.ruleId === "string").map((entry) => entry.ruleId);
+  if (failure) {
+    const failedIndex = results.findIndex((entry) => entry.ok === false);
+    return textResult(JSON.stringify({
+      batchCount: batch.length,
+      completed,
+      failed: 1,
+      ...(failedIndex >= 0 ? { failedIndex } : {}),
+      unattempted,
+      partialFailure: completed > 0,
+      registeredRuleIds,
+      results,
+      error: failure,
+    }, null, 2), true);
+  }
+  return textResult(JSON.stringify({
+    batchCount: batch.length,
+    completed,
+    failed: 0,
+    unattempted: 0,
+    ruleIds: registeredRuleIds,
+    results,
+    message: `已批量注册 ${completed} 个 Mock 规则`,
+  }, null, 2));
 }

@@ -5,6 +5,7 @@
  *  - 录制步骤状态机、裁图临时目录管理与交付产物组装
  *  - 页面要素截图裁剪与 iframe/shadow 深度定位复验
  */
+import { nativeImage } from 'electron';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -16,6 +17,7 @@ import type {
   WebRecordingSnapshot, WebRecordingStep,
 } from '../../shared/webBrowser';
 import { saveTempAttachment } from '../fs/fsService';
+import { currentDocumentErrorTexts } from '../util/documentEvidence';
 import { log } from '../log/logger';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { PAGE_OUTLINE_EXPR, applyRecordOutline, freezeRecordNet, resetRecordState } from './recordArtifacts';
@@ -56,7 +58,10 @@ export class WebAnnotationRecorder {
   errorReportSend(sessionId: string): void {
     const g = this.env.groups.get(sessionId);
     const tab = g ? this.env.activeTab(g) : undefined;
-    if (!tab || (tab.consoleErrors.length === 0 && tab.netErrors.length === 0)) return;
+    if (!tab || (
+      currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq).length === 0 &&
+      currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq).length === 0
+    )) return;
     this.env.focusMainWindow();
     this.env.send(IPC.webShortcut, { sessionId, key: 'weberrorreport' });
   }
@@ -71,7 +76,13 @@ export class WebAnnotationRecorder {
     } catch {
       /* debugger 不可用：返回已捕获缓冲（可能为空） */
     }
-    return { console: [...tab.consoleLog], network: tab.netLog.map((e) => ({ ...e })) };
+    const current = tab.debugDocumentSeq;
+    return tab.debugPreserve
+      ? { console: [...tab.consoleLog], network: tab.netLog.map((e) => ({ ...e })) }
+      : {
+          console: tab.consoleLog.filter((entry) => entry.navigationId === current || entry.navigationId === undefined),
+          network: tab.netLog.filter((entry) => entry.navigationId === current || entry.navigationId === undefined).map((e) => ({ ...e })),
+        };
   }
 
   /** 调试增量推送开关（关时清待发，防重开抽屉补发旧账）。 */
@@ -654,7 +665,9 @@ export class WebAnnotationRecorder {
       viewport: (info.viewport as WebAnnotation['viewport']) ?? { width: 0, height: 0, dpr: 1 },
       scroll: (info.scroll as WebAnnotation['scroll']) ?? { x: 0, y: 0 },
       instruction: String(data.instruction ?? ''),
-      consoleErrors: data.includeConsoleErrors === true && tab.ownership !== 'external' ? [...tab.consoleErrors] : undefined,
+      consoleErrors: data.includeConsoleErrors === true && tab.ownership !== 'external'
+        ? currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq)
+        : undefined,
       region: info.region === true ? true : undefined,
       frameStale: typeof data.frameHash === 'string' && data.frameHash !== data.enableHash,
       createdAt: Date.now(),
@@ -702,10 +715,23 @@ export class WebAnnotationRecorder {
       height: Math.min(b.height, Math.round(box.height + pad * 2)),
     };
     if (clip.width <= 0 || clip.height <= 0) return null;
-    const img = await view.webContents.capturePage(clip);
-    if (img.isEmpty()) return null;
-    const dsf = img.getSize().width / clip.width;
-    return dsf > 1.01 ? img.resize({ width: clip.width, height: clip.height, quality: 'good' }) : img;
+    const dbg = view.webContents.debugger;
+    if (!dbg.isAttached()) return null;
+    try {
+      const result = await dbg.sendCommand('Page.captureScreenshot', {
+        format: 'png',
+        fromSurface: false,
+        captureBeyondViewport: true,
+        clip: { ...clip, scale: 1 },
+      }) as { data?: string };
+      if (!result.data) return null;
+      const img = nativeImage.createFromBuffer(Buffer.from(result.data, 'base64'));
+      if (img.isEmpty()) return null;
+      const dsf = img.getSize().width / clip.width;
+      return dsf > 1.01 ? img.resize({ width: clip.width, height: clip.height, quality: 'good' }) : img;
+    } catch {
+      return null;
+    }
   }
 
   private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string } | null> {

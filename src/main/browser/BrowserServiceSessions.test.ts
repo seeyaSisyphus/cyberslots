@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-test-')) },
+  nativeImage: { createFromBuffer: () => ({ getSize: () => ({ width: 1280, height: 800 }) }) },
 }));
 
 vi.mock('playwright-core', () => ({ chromium: { connectOverCDP: vi.fn() } }));
@@ -525,6 +526,15 @@ describe('take_screenshot 离屏兜底（窗口最小化主路径挂起，2026-0
     p.screenshot = async (): Promise<Buffer> => {
       shotCalls++;
       throw new Error('page.screenshot: Timeout 8000ms exceeded.');
+    };
+    p.ctx = {
+      newCDPSession: () => ({
+        send: vi.fn(async (_method: string, params: unknown) => {
+          if ((params as { fromSurface?: boolean } | undefined)?.fromSurface === true) throw new Error('surface capture timed out');
+          return { data: Buffer.from('offscreen-jpeg').toString('base64') };
+        }),
+        detach: vi.fn(async () => {}),
+      }),
     };
     const res = await svc.execute('s1', 'take_screenshot', {});
     const c = res.content[0];

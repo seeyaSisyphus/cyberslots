@@ -84,6 +84,7 @@ import {
 } from "./actionPreview";
 import { runRemoteInput, type RemoteInputHost } from "./remoteInput";
 import { BrowserScreenshot, type CapturedImageResult, type ScreenshotCaptureOptions } from "./screenshot";
+import { VISUAL_COMPARE_MAX_PIXELS } from "./visualCompareTool";
 import { dismissPendingDialog } from "./inputTools";
 import { approvalDenial } from "./approvalText";
 import { createBrowserHost } from "./hostFactory";
@@ -1942,6 +1943,20 @@ export class BrowserService {
       captureJpeg: (ref, page, opts) => this.captureJpeg(ref, page, opts),
       captureImage: (ref, page, opts): Promise<CapturedImageResult> =>
         this.screenshot.captureImage(ref, page, opts),
+      visualCodec: {
+        decodeImage: (buffer) => {
+          const image = nativeImage.createFromBuffer(buffer);
+          const { width, height } = image.getSize();
+          if (width <= 0 || height <= 0) throw new Error("IMAGE_DECODE_FAILED: 无法解码图片");
+          const pixels = width * height;
+          if (!Number.isSafeInteger(pixels) || pixels > VISUAL_COMPARE_MAX_PIXELS) {
+            throw new Error(`IMAGE_TOO_LARGE: 图片像素 ${pixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`);
+          }
+          return { width, height, bitmap: image.toBitmap() };
+        },
+        encodePng: ({ bitmap, width, height }) =>
+          nativeImage.createFromBitmap(bitmap, { width, height }).toPNG(),
+      },
       cdpSession: (ref, page) => this.getPageCdp(ref, page),
       isCurrentPage: (ref, page) =>
         [...this.pages.values()].includes(ref) && ref.page === page,

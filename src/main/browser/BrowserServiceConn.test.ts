@@ -21,6 +21,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-conn-')) },
+  nativeImage: { createFromBuffer: () => ({ getSize: () => ({ width: 1280, height: 800 }) }) },
 }));
 
 vi.mock('playwright-core', () => ({ chromium: { connectOverCDP: vi.fn() } }));
