@@ -184,9 +184,16 @@ function mergeModelField(
   const incomingPriority = MODEL_SOURCE_PRIORITY[nextSource ?? 'engine'];
   const currentPriority = existing.model ? MODEL_SOURCE_PRIORITY[existing.modelSource ?? 'engine'] : 0;
   if (incomingPriority < currentPriority) {
-    return { model: existing.model, modelSource: existing.modelSource };
+    return {
+      model: existing.model,
+      ...(existing.modelSource === undefined ? {} : { modelSource: existing.modelSource }),
+    };
   }
-  return { model: nextModel, modelSource: nextSource ?? existing.modelSource ?? 'engine' };
+  const resolvedSource = nextSource ?? (nextModel === existing.model ? existing.modelSource : undefined);
+  return {
+    model: nextModel,
+    ...(resolvedSource === undefined ? {} : { modelSource: resolvedSource }),
+  };
 }
 
 export function buildSubagentMetaFromRecord(
@@ -212,7 +219,10 @@ export function buildSubagentMetaFromRecord(
       : {}),
     ...(record.sessionFile !== undefined ? { sessionFile: record.sessionFile } : {}),
     ...(record.model !== undefined
-      ? { model: record.model, modelSource: record.modelSource ?? 'engine' }
+      ? {
+          model: record.model,
+          ...(record.modelSource !== undefined ? { modelSource: record.modelSource } : {}),
+        }
       : {}),
     ...(record.modelsUsed && record.modelsUsed.length > 0
       ? { modelsUsed: [...record.modelsUsed] }

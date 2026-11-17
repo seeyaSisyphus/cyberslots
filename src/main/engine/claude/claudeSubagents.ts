@@ -243,7 +243,7 @@ export class ClaudeSubagents {
         receipt: false,
         immediate: true,
         ...(card.agentType !== undefined ? { agentType: card.agentType } : {}),
-        ...(card.model !== undefined ? { model: card.model, modelSource: 'engine' } : {}),
+        ...(card.model !== undefined ? { model: card.model } : {}),
         ...(card.modelsUsed ? { modelsUsed: card.modelsUsed } : {}),
         ...(card.stats ? { stats: card.stats } : {}),
       });
@@ -363,7 +363,7 @@ export class ClaudeSubagents {
       summary,
       immediate: delayMs <= 0,
       ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
-      ...(meta?.model !== undefined ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
+      ...(meta?.model !== undefined ? { model: meta.model, ...(meta.modelSource !== undefined ? { modelSource: meta.modelSource } : {}) } : {}),
       ...(meta?.modelsUsed ? { modelsUsed: meta.modelsUsed } : {}),
       ...(meta?.stats ? { stats: meta.stats } : {}),
     });
@@ -458,7 +458,7 @@ export class ClaudeSubagents {
       ...(frame.line !== undefined ? { line: frame.line } : {}),
       ...(frame.transcript ? { transcript: frame.transcript } : {}),
       ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
-      ...(meta?.model !== undefined ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
+      ...(meta?.model !== undefined ? { model: meta.model, ...(meta.modelSource !== undefined ? { modelSource: meta.modelSource } : {}) } : {}),
       ...(meta?.modelsUsed ? { modelsUsed: meta.modelsUsed } : {}),
       ...(meta?.stats ? { stats: meta.stats } : {}),
       emitFrame: false,
