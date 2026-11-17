@@ -15,7 +15,9 @@ import type {
   ToolCallStatus,
 } from '@shared/types';
 import {
+  classifyInboundFrame,
   decodeResult,
+  mergeDecodeResults,
   type CanonicalFrame,
   type CanonicalToolUpsertFrame,
   type PureWireDecoder,
@@ -24,6 +26,7 @@ import {
 } from '../ir';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import { buildToolContent, syntheticCardId, type ToolCardFrame } from '../toolCard';
+import { OPENCODE_SSE_CATALOG } from './dialect';
 import { firstString, mapToolKind, tokensOf, toolInputContent, toolResultText } from './opencodeFrames';
 
 type Json = Record<string, unknown>;
@@ -34,6 +37,7 @@ export interface OpencodeWireDecodeContext {
   toolTitles?: ReadonlyMap<string, string>;
   toolNames?: ReadonlyMap<string, string>;
   compactionCardId?: string;
+  emitSafeIgnoreIssue?: boolean;
 }
 
 const OPENCODE_AVAILABLE_MODES: readonly PermissionMode[] = ['default', 'auto', 'yolo'];
@@ -349,13 +353,47 @@ export function decodeOpencodeWireRecord(
   return [];
 }
 
+function decodeSingleOpencodeRecordResult(
+  record: unknown,
+  ctx: OpencodeWireDecodeContext = {},
+): WireDecodeResult {
+  const obj = asRecord(record);
+  if (!obj) {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'opencode', detail: 'invalid-opencode-wire-record', raw: record, severity: 'error' },
+    ]);
+  }
+  let payload = obj;
+  if (obj.channel !== undefined) {
+    if (obj.channel !== 'ws') return decodeResult([]);
+    if (obj.direction !== undefined && obj.direction !== 'in') return decodeResult([]);
+    const inner = asRecord(obj.payload);
+    if (!inner) {
+      return decodeResult([], [
+        { kind: 'parse-fail', engine: 'opencode', detail: 'invalid-opencode-wire-record', raw: record, severity: 'error' },
+      ]);
+    }
+    payload = inner;
+  }
+  if (typeof payload.type !== 'string') {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'opencode', detail: 'opencode-record:missing-type', raw: record, severity: 'error' },
+    ]);
+  }
+  const sseClass = classifyInboundFrame(OPENCODE_SSE_CATALOG, payload.type, payload, {
+    emitSafeIgnoreIssue: ctx.emitSafeIgnoreIssue ?? true,
+    issueDetail: `sse:${payload.type}`,
+  });
+  return decodeResult(decodeOpencodeWireFrame(payload, ctx), sseClass.result.issues);
+}
+
 /** `PureWireDecoder` 契约入口：将单条或批量 SSE/WS 录制记录解码为 `{ intents, issues }`。 */
 export const decodeOpencodeWireResult: PureWireDecoder<unknown, OpencodeWireDecodeContext> = (
   raw,
   ctx = {},
 ): WireDecodeResult => {
-  const intents = Array.isArray(raw)
-    ? raw.flatMap((record) => decodeOpencodeWireRecord(record, ctx))
-    : decodeOpencodeWireRecord(raw, ctx);
-  return decodeResult(intents);
+  if (Array.isArray(raw)) {
+    return mergeDecodeResults(...raw.map((record) => decodeSingleOpencodeRecordResult(record, ctx)));
+  }
+  return decodeSingleOpencodeRecordResult(raw, ctx);
 };

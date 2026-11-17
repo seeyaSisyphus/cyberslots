@@ -7,6 +7,7 @@
  */
 
 import { compatAudit } from '../compatAudit';
+import { reportProtocolIssue } from '../ir';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
 import type { DshServerHost } from './DshServerHost';
@@ -134,7 +135,7 @@ export class DshSubagentRuntime {
       const auditKey = this.pendingSubagents.length === 0
         ? 'subagent/catalog:no-pending-call'
         : 'subagent/catalog:unclaimed';
-      compatAudit.record('dsh', 'unknown-event', auditKey, { childId, label, mode });
+      reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: auditKey, raw: { childId, label, mode } });
       return;
     }
     this.pendingSubagents.splice(at, 1);
@@ -193,7 +194,7 @@ export class DshSubagentRuntime {
     this.host.subagentBg.settle(childId);
     const view = this.subagents.get(childId);
     if (!view) {
-      compatAudit.record('dsh', 'unknown-event', 'subagent-settled:unknown-child', { childId, summary });
+      reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: 'subagent-settled:unknown-child', raw: { childId, summary } });
       return;
     }
     const status = subagentSettlementStatus(summary);

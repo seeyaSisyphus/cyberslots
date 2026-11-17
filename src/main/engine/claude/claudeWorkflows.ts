@@ -6,7 +6,7 @@
 import type { MonitorTaskView, WorkflowRunView } from '@shared/types';
 import { settleWorkflowView } from '@shared/workflowSettle';
 
-import { compatAudit } from '../compatAudit';
+import { reportProtocolIssue } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -84,7 +84,7 @@ export class ClaudeWorkflows {
     }
     const entry = toolUseId ? this.monitorCards.get(toolUseId) : undefined;
     if (!entry || !toolUseId) {
-      compatAudit.record('claude', 'unknown-event', 'monitorEvent:unmapped', ev);
+      reportProtocolIssue({ kind: 'unknown', engine: 'claude', detail: 'monitorEvent:unmapped', raw: ev });
       return true;
     }
 

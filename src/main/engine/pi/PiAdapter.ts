@@ -49,7 +49,13 @@ import type {
 } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
-import { TurnLifecycleKernel, reportProtocolIssue, type EmittedEventSink } from '../ir';
+import {
+  classifyInboundFrame,
+  decodeResult,
+  DialectCensusTracker,
+  TurnLifecycleKernel,
+  type EmittedEventSink,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
@@ -58,6 +64,7 @@ import {
 import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
+import { PI_EVENT_CATALOG, PI_UI_METHOD_CATALOG } from './dialect';
 import {
   clampPiThinkingLevel,
   isPiExtensionUIRequest,
@@ -208,6 +215,7 @@ export class PiAdapter
   private readonly toolArgs = new Map<string, Record<string, unknown>>();
   /** 主工具卡控制器（经 TurnLifecycleKernel 驱动，开卡与终态均传显式 mode）。 */
   private readonly toolCards: ToolCardController;
+  readonly dialectCensus = new DialectCensusTracker('pi');
   private readonly toolProgressAt = new Map<string, number>();
   private streamText = '';
   private streamThinking = '';
@@ -1245,6 +1253,11 @@ export class PiAdapter
 
   private handleUiRequest(req: PiExtensionUIRequest): void {
     const requestId = req.id;
+    const uiClass = classifyInboundFrame(PI_UI_METHOD_CATALOG, req.method, req, {
+      census: this.dialectCensus,
+      issueDetail: `extension-ui:${String((req as { method?: string }).method)}`,
+    });
+    this.kernel.applyDecodeResult(uiClass.result);
     switch (req.method) {
       case 'select':
       case 'confirm':
@@ -1301,16 +1314,16 @@ export class PiAdapter
         log.debug('engine.pi', 'extension ui display request ignored', { method: req.method });
         return;
       default:
-        reportProtocolIssue({
-          kind: 'unknown',
-          engine: 'pi',
-          detail: `extension-ui:${String((req as { method?: string }).method)}`,
-          raw: req,
-        });
+        return;
     }
   }
 
   private handleEvent(frame: PiEventFrame): void {
+    const evtClass = classifyInboundFrame(PI_EVENT_CATALOG, frame.type, frame, {
+      census: this.dialectCensus,
+      issueDetail: `event:${frame.type}`,
+    });
+    this.kernel.applyDecodeResult(evtClass.result);
     switch (frame.type) {
       case 'agent_start':
         this.ensureSpontaneousTurn();
@@ -1544,12 +1557,16 @@ export class PiAdapter
       case 'extension_error': {
         const detail = typeof frame.error === 'string' ? frame.error : 'extension error';
         const ext = typeof frame.extensionPath === 'string' ? frame.extensionPath : undefined;
-        reportProtocolIssue({
-          kind: 'unknown',
-          engine: 'pi',
-          detail: `extension-error:${frame.event ?? 'unknown'}`,
-          raw: detail,
-        });
+        this.kernel.applyDecodeResult(
+          decodeResult([], [
+            {
+              kind: 'unknown',
+              engine: 'pi',
+              detail: `extension-error:${frame.event ?? 'unknown'}`,
+              raw: detail,
+            },
+          ]),
+        );
         this.kernel.ingest(
           decodePiNoticeFrame(
             this.turnId,
@@ -1559,12 +1576,7 @@ export class PiAdapter
         return;
       }
       default:
-        reportProtocolIssue({
-          kind: 'unknown',
-          engine: 'pi',
-          detail: `event:${frame.type}`,
-          raw: frame,
-        });
+        return;
     }
   }
 

@@ -16,6 +16,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import {
+  classifyInboundFrame,
   mergeDecodeResults,
   type CanonicalFrame,
   type CanonicalToolUpsertFrame,
@@ -24,6 +25,7 @@ import {
   type WireDecodeResult,
 } from '../ir';
 import { piToolStartContent } from './piAdapterInputs';
+import { PI_EVENT_CATALOG, PI_STATELESS_NOOP_TELEMETRY } from './dialect';
 import {
   isPiExtensionUIRequest,
   isPiResponse,
@@ -346,23 +348,6 @@ export function decodePiWireRecord(
   return decodePiWireRecordWithIssues(raw, context).frames;
 }
 
-const PI_SAFE_TELEMETRY_EVENTS = new Set([
-  'agent_start',
-  'turn_start',
-  'message_start',
-  'message_end',
-  'queue_update',
-  'thinking_level_changed',
-  'compaction_start',
-  'compaction_end',
-  'summarization_retry_scheduled',
-  'summarization_retry_attempt_start',
-  'summarization_retry_finished',
-  'entry_appended',
-  'session_info_changed',
-  'bash_execution_update',
-]);
-
 function decodePiEventStatelessWithIssues(
   frame: PiEventFrame,
   context: { turnId: number; now?: number; localize: (zh: string, en: string) => string },
@@ -497,17 +482,22 @@ function decodePiEventStatelessWithIssues(
         ],
       };
     }
-    default:
-      if (PI_SAFE_TELEMETRY_EVENTS.has(frame.type)) {
+    default: {
+      if (PI_STATELESS_NOOP_TELEMETRY.has(frame.type)) {
         return {
           frames: [],
           issues: [{ kind: 'safe-ignore', engine: 'pi', detail: `event:${frame.type}`, raw: frame }],
         };
       }
+      const cls = classifyInboundFrame(PI_EVENT_CATALOG, frame.type, frame, {
+        emitSafeIgnoreIssue: true,
+        issueDetail: `event:${String(frame.type)}`,
+      });
       return {
         frames: [],
-        issues: [{ kind: 'unknown', engine: 'pi', detail: `event:${String(frame.type)}`, raw: frame }],
+        issues: [...cls.result.issues.map((issue) => ({ ...issue, raw: frame }))],
       };
+    }
   }
 }
 

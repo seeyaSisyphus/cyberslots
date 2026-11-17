@@ -9,7 +9,8 @@ import type { PermissionOptionView } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import type { TurnLifecycleKernel } from '../ir';
+import { classifyInboundFrame, reportProtocolIssues, type TurnLifecycleKernel } from '../ir';
+import { CODEX_SERVER_REQUEST_CATALOG } from './dialect';
 import {
   QuestionFlowController,
   questionAnswerInputFrom,
@@ -178,7 +179,12 @@ export class CodexInteractions {
     if (method === 'item/tool/requestUserInput') {
       return this.surfaceQuestionFlow(params, rpcKey);
     }
-    compatAudit.record('codex', 'unknown-event', `serverRequest:${method}`, params);
+    const classification = classifyInboundFrame(CODEX_SERVER_REQUEST_CATALOG, method, params, {
+      emitSafeIgnoreIssue: false,
+    });
+    if (classification.result.issues.length > 0) {
+      reportProtocolIssues(classification.result.issues);
+    }
     return Promise.reject(new Error(`unsupported server request: ${method}`));
   }
 

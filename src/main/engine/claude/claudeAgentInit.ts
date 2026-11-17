@@ -13,7 +13,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { canonicalPathKey } from '../../util/pathIdentity';
 import { compatAudit } from '../compatAudit';
-import type { CanonicalFrameSink } from '../ir';
+import { reportProtocolIssue, type CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import {
@@ -320,7 +320,7 @@ export class ClaudeAgentInit {
   private recordSurfaceDrift(detail: string): void {
     if (this.surfaceDriftSeen.has(detail)) return;
     this.surfaceDriftSeen.add(detail);
-    compatAudit.record('claude', 'unknown-event', `surface:${detail}`);
+    reportProtocolIssue({ kind: 'unknown', engine: 'claude', detail: `surface:${detail}` });
     log.info('engine.claude', 'init surface drift', { detail });
   }
 

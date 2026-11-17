@@ -6,10 +6,9 @@
 import type { GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { compatAudit } from '../compatAudit';
 import { formatCompactionTitle } from '../compactionFormat';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
-import type { TurnLifecycleKernel } from '../ir';
+import { DialectCensusTracker, type TurnLifecycleKernel } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
@@ -22,20 +21,24 @@ import type { CodexInteractions } from './codexInteractions';
 import type { CodexSubagents } from './codexSubagents';
 import {
   applyCompactContextGuard,
-  buildPlanEntries,
   codexErrorCode,
   INCOMPLETE_RESPONSE_RE,
-  KNOWN_IGNORED_ITEMS,
-  KNOWN_IGNORED_NOTIFICATIONS,
   MODEL_NOT_FOUND_ERROR_INFO,
   settleUsageFromSnapshots,
   toBreakdown,
   type CodexJson,
 } from './codexWire';
-import { decodeCodexGoalPayload, decodeCodexItemToToolFrame } from './codexWireDecoder';
+import {
+  decodeCodexGoalPayload,
+  decodeCodexInboundNotification,
+  type CodexDecodedItem,
+} from './dialect';
 
 export interface CodexTurnStreamHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnStarted' | 'emitTurnEnded'>;
+  readonly kernel: Pick<
+    TurnLifecycleKernel,
+    'ingest' | 'applyDecodeResult' | 'setStatus' | 'emitTurnStarted' | 'emitTurnEnded'
+  >;
   emitPlanUpdate(turnId: number, entries: PlanEntry[]): void;
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
@@ -75,6 +78,7 @@ export class CodexTurnStream {
   compactPendingAt = 0;
   watchdogFiredTurnId: number | undefined;
   readonly pendingSteerIds = new Set<string>();
+  readonly census = new DialectCensusTracker('codex');
 
   private turnBusyMs = 0;
   private busySince = 0;
@@ -113,7 +117,10 @@ export class CodexTurnStream {
   }
 
   emitGoal(raw: CodexJson | null): void {
-    const goal = decodeCodexGoalPayload(raw);
+    this.applyGoal(decodeCodexGoalPayload(raw));
+  }
+
+  private applyGoal(goal: GoalInfo | null): void {
     if (!goal) {
       this.lastGoal = null;
       this.host.emitGoalUpdate(null);
@@ -126,70 +133,67 @@ export class CodexTurnStream {
   onNotification(method: string, params: CodexJson): void {
     this.host.feedWatchdog();
     const turnId = this.host.getTurnId();
-    if (method === 'serverRequest/resolved') {
-      this.interactions.settleResolvedServerRequest(params);
-      return;
-    }
-    if (method === 'configWarning' || method === 'warning' || method === 'deprecationNotice') {
-      this.interactions.surfaceEngineWarning(method, params);
-      return;
-    }
     const notifThread = String(params.threadId ?? '');
     const parentThread = this.host.getThreadId();
-    if (notifThread && parentThread && notifThread !== parentThread) {
-      if (this.subagents.hasGuardianThread(notifThread)) return;
-      this.subagents.onSubagentNotification(notifThread, method, params);
+    if (
+      notifThread &&
+      parentThread &&
+      notifThread !== parentThread &&
+      this.subagents.hasGuardianThread(notifThread)
+    ) {
       return;
     }
-    switch (method) {
-      case 'turn/started':
+    const outcome = decodeCodexInboundNotification(method, params, {
+      turnId,
+      parentThreadId: parentThread,
+      census: this.census,
+    });
+    this.host.kernel.applyDecodeResult(outcome.result);
+
+    const n = outcome.notification;
+    switch (n.kind) {
+      case 'serverRequest.resolved':
+        this.interactions.settleResolvedServerRequest(params);
+        return;
+      case 'warning':
+        if (n.summary) this.interactions.surfaceEngineWarning(n.method, params);
+        return;
+      case 'subagent':
+        this.subagents.onSubagentNotification(n.threadId, method, params);
+        return;
+      case 'turn.started':
         this.onTurnStarted(params);
         return;
-      case 'item/agentMessage/delta':
-        this.host.kernel.ingest({ kind: 'text.delta', turnId, text: String(params.delta ?? '') });
+      case 'text.delta':
+      case 'thinking.delta':
         return;
-      case 'item/plan/delta':
+      case 'item':
+        this.onDecodedItem(n.item, params.item as CodexJson | undefined, n.turnId, n.phase);
         return;
-      case 'item/reasoning/summaryTextDelta':
-      case 'item/reasoning/textDelta':
-        this.host.kernel.ingest({ kind: 'thinking.delta', turnId, text: String(params.delta ?? '') });
+      case 'turn.plan.updated':
+        this.host.emitPlanUpdate(n.turnId, n.entries);
         return;
-      case 'item/started':
-      case 'item/completed': {
-        const item = params.item as CodexJson | undefined;
-        const started = method === 'item/started';
-        this.trackBusy(item, started);
-        this.trackToolHold(item, started);
-        this.onItem(item, turnId, started ? 'started' : 'completed');
-        return;
-      }
-      case 'turn/plan/updated':
-        this.host.emitPlanUpdate(turnId, buildPlanEntries(params.plan));
-        return;
-      case 'thread/tokenUsage/updated':
+      case 'thread.tokenUsage.updated':
         this.onTokenUsageUpdated(params);
         return;
-      case 'thread/goal/updated':
-        this.emitGoal((params.goal as CodexJson | undefined) ?? null);
+      case 'thread.goal.updated':
+        this.applyGoal(n.goal);
         return;
-      case 'thread/goal/cleared':
+      case 'thread.goal.cleared':
         if (this.replacingGoal) return;
-        this.lastGoal = null;
-        this.host.emitGoalUpdate(null);
+        this.applyGoal(null);
         return;
-      case 'turn/completed':
+      case 'turn.completed':
         this.onTurnCompleted(params, turnId);
         return;
       case 'error':
         this.onErrorNotification(params, turnId);
         return;
-      case 'thread/settings/updated':
-        this.onThreadSettingsUpdated(params);
+      case 'thread.settings.updated':
+        this.reconcileModel(n.model);
         return;
-      default:
-        if (!KNOWN_IGNORED_NOTIFICATIONS.has(method) && !method.endsWith('Delta')) {
-          compatAudit.record('codex', 'unknown-event', `notification:${method}`, params);
-        }
+      case 'ignored':
+      case 'unknown':
         return;
     }
   }
@@ -374,9 +378,7 @@ export class CodexTurnStream {
     });
   }
 
-  private onThreadSettingsUpdated(params: CodexJson): void {
-    const settings = params.threadSettings as CodexJson | undefined;
-    const model = settings?.model == null ? '' : String(settings.model);
+  private reconcileModel(model: string): void {
     const cur = this.host.getModelId();
     if (model && model !== cur) {
       log.info('engine.codex', 'thread model reconciled from settings frame', { from: cur, to: model });
@@ -385,42 +387,53 @@ export class CodexTurnStream {
     }
   }
 
-  private onItem(item: CodexJson | undefined, turnId: number, phase: 'started' | 'completed'): void {
+  private onDecodedItem(
+    item: CodexDecodedItem | undefined,
+    rawItem: CodexJson | undefined,
+    turnId: number,
+    phase: 'started' | 'completed',
+  ): void {
     if (!item) return;
-    const id = String(item.id ?? '');
-    const toolFrame = decodeCodexItemToToolFrame(item, turnId);
-    if (toolFrame) {
-      const { kind: _kind, ...upsertFrame } = toolFrame;
-      this.toolCards.emitUpsert(upsertFrame);
-      return;
-    }
-    switch (item.type) {
+    const started = phase === 'started';
+    switch (item.kind) {
+      case 'tool': {
+        if (item.trackBusy) {
+          const busyKey = `tool:${item.id}`;
+          if (started) this.busyAdd(busyKey);
+          else this.busyRemove(busyKey);
+        }
+        if (item.holdTool) {
+          if (started) this.host.holdTool(item.id);
+          else this.host.releaseTool(item.id);
+        }
+        const { kind: _kind, ...upsertFrame } = item.frame;
+        this.toolCards.emitUpsert(upsertFrame);
+        return;
+      }
       case 'userMessage': {
-        const clientId = String(item.clientId ?? '');
-        if (clientId && this.pendingSteerIds.delete(clientId)) {
-          this.host.emitSteerConfirmed(turnId, clientId);
+        if (item.clientId && this.pendingSteerIds.delete(item.clientId)) {
+          this.host.emitSteerConfirmed(turnId, item.clientId);
         }
         return;
       }
-      case 'collabToolCall':
-      case 'collabAgentToolCall':
-        this.subagents.handleCollabToolCall(item, id, turnId);
+      case 'collabToolCall': {
+        const busyKey = `tool:${item.id}`;
+        if (started) this.busyAdd(busyKey);
+        else this.busyRemove(busyKey);
+        if (rawItem) this.subagents.handleCollabToolCall(rawItem, item.id, turnId);
         return;
+      }
       case 'subAgentActivity':
-        this.subagents.handleSubAgentActivity(item, turnId);
+        if (rawItem) this.subagents.handleSubAgentActivity(rawItem, turnId);
         return;
       case 'contextCompaction':
-        this.onContextCompactionItem(item, id, turnId, phase);
+        if (rawItem) this.onContextCompactionItem(rawItem, item.id, turnId, phase);
         return;
-      case 'plan': {
-        const text = String(item.text ?? '');
-        if (text.trim()) this.host.emitPlanDocument(turnId, text);
+      case 'plan':
+        if (item.text.trim()) this.host.emitPlanDocument(turnId, item.text);
         return;
-      }
-      default:
-        if (!KNOWN_IGNORED_ITEMS.has(String(item.type ?? ''))) {
-          compatAudit.record('codex', 'unknown-event', `item:${String(item.type ?? '')}`, item);
-        }
+      case 'ignored':
+      case 'unknown':
         return;
     }
   }
@@ -549,33 +562,6 @@ export class CodexTurnStream {
     );
     this.compactCardSettled = true;
     if (ok && this.compactReportId == null) this.compactReportId = cardId;
-  }
-
-  private trackToolHold(item: CodexJson | undefined, started: boolean): void {
-    if (!item) return;
-    if (item.type !== 'commandExecution' && item.type !== 'fileChange') return;
-    const id = String(item.id ?? '');
-    if (!id) return;
-    if (started) this.host.holdTool(id);
-    else this.host.releaseTool(id);
-  }
-
-  private trackBusy(item: CodexJson | undefined, started: boolean): void {
-    if (!item) return;
-    switch (item.type) {
-      case 'commandExecution':
-      case 'fileChange':
-      case 'mcpToolCall':
-      case 'collabToolCall':
-      case 'collabAgentToolCall': {
-        const key = `tool:${String(item.id ?? '')}`;
-        if (started) this.busyAdd(key);
-        else this.busyRemove(key);
-        return;
-      }
-      default:
-        return;
-    }
   }
 
   private turnDurationMs(turn: CodexJson | undefined): number | undefined {

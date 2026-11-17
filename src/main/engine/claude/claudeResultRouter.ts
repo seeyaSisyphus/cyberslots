@@ -8,7 +8,7 @@ import type { UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import type { TurnLifecycleKernel } from '../ir';
+import { classifyInboundFrame, reportProtocolIssues, type TurnLifecycleKernel } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { approxUsage, isZeroBreakdown, type UsageBreakdown } from '../turnUsage';
 import type { ClaudeControlPlane } from './claudeControlPlane';
@@ -16,7 +16,8 @@ import type { ClaudeGoalRuntime } from './claudeGoalRuntime';
 import type { ClaudeMessageRouter } from './claudeMessageRouter';
 import type { ClaudeSubagents } from './claudeSubagents';
 import type { ClaudeSystemRouter } from './claudeSystemRouter';
-import { classifyResultError, KNOWN_TERMINAL_REASONS, num, str } from './claudeWire';
+import { classifyResultError, num, str } from './claudeWire';
+import { CLAUDE_TERMINAL_REASON_CATALOG } from './dialect';
 import type { ClaudeWorkflows } from './claudeWorkflows';
 import { claudeModelWindows } from './modelWindows';
 import { resolveClaudeActualModelId, resolveClaudeCustomModelId } from './resolveClaude';
@@ -125,8 +126,9 @@ export class ClaudeResultRouter {
     const preempted = this.host.systemRouter.preemptedTurn;
     this.host.systemRouter.preemptedTurn = false;
     const terminalReason = str(ev.terminal_reason);
-    if (terminalReason && !KNOWN_TERMINAL_REASONS.has(terminalReason)) {
-      compatAudit.record('claude', 'unknown-event', `terminal_reason:${terminalReason}`, ev);
+    if (terminalReason) {
+      const reasonClass = classifyInboundFrame(CLAUDE_TERMINAL_REASON_CATALOG, terminalReason, ev);
+      if (reasonClass.result.issues.length > 0) reportProtocolIssues(reasonClass.result.issues);
     }
     if (isError) {
       const msg = String(ev.result ?? ev.error ?? subtype ?? L('运行失败', 'Run failed'));

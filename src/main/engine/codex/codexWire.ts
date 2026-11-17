@@ -16,10 +16,14 @@ import { log } from '../../log/logger';
 import {
   buildCodexPlanEntries,
   CODEX_INCOMPLETE_RESPONSE_RE,
+  CODEX_ITEM_CATALOG,
   CODEX_MODEL_NOT_FOUND_ERROR_INFO,
+  CODEX_NOTIFICATION_CATALOG,
+  codexBreakdownFromRaw,
   codexErrorCodeFromError,
+  extractCodexUserMessageText,
   mapCodexItemStatus,
-} from './codexWireDecoder';
+} from './dialect';
 import { errorMessage } from './rpc';
 
 export type CodexJson = Record<string, unknown>;
@@ -29,34 +33,11 @@ export const INIT_TIMEOUT_MS = 30_000;
 /** 进度行计算窗口（从正文缓冲末尾取最近 8KB 扫描最后一行，避免 O(n²) 扫描全文）。 */
 export const SUBAGENT_PROGRESS_LINE_TAIL = 8 * 1024;
 
-/** 已知且刻意不渲染的通知 — 不进兼容审计。 */
-export const KNOWN_IGNORED_NOTIFICATIONS = new Set([
-  'thread/started',
-  'mcpServer/startupStatus/updated',
-  'thread/status/changed',
-  'account/rateLimits/updated',
-  'remoteControl/status/changed',
-  'item/reasoning/summaryPartAdded',
-  'item/commandExecution/terminalInteraction',
-  'skills/changed',
-  'thread/readState/changed',
-  'thread/closed',
-  'thread/queue/changed',
-]);
+/** 已知且刻意不渲染的通知（由 `CODEX_NOTIFICATION_CATALOG` 单一真值表派生）— 不进兼容审计。 */
+export const KNOWN_IGNORED_NOTIFICATIONS = new Set(CODEX_NOTIFICATION_CATALOG.listKnownTypes().ignored);
 
-/** 已知且刻意不渲染的 item 类型（由 delta 通知覆盖 / 无展示面）。 */
-export const KNOWN_IGNORED_ITEMS = new Set([
-  'userMessage',
-  'agentMessage',
-  'reasoning',
-  'imageView',
-  'hookPrompt',
-  'sleep',
-  'functionCallOutput',
-  'dynamicToolCall',
-  'enteredReviewMode',
-  'exitedReviewMode',
-]);
+/** 已知且刻意不渲染的 item 类型（由 `CODEX_ITEM_CATALOG` 单一真值表派生）。 */
+export const KNOWN_IGNORED_ITEMS = new Set(CODEX_ITEM_CATALOG.listKnownTypes().ignored);
 
 /** 本程序打开 `-c features.default_mode_request_user_input=true` 时 codex 的例行提示。 */
 export const UNDER_DEV_FEATURES_RE = /under-development features enabled/i;
@@ -172,12 +153,7 @@ export const codexErrorCode = codexErrorCodeFromError;
 
 /** thread 级 token 快照（`total` / `last`）→ 归一三元组。 */
 export function toBreakdown(raw: CodexJson | undefined): UsageBreakdown | undefined {
-  if (!raw) return undefined;
-  return {
-    inputTokens: Number(raw.inputTokens ?? 0),
-    cachedInputTokens: Number(raw.cachedInputTokens ?? 0),
-    outputTokens: Number(raw.outputTokens ?? 0),
-  };
+  return codexBreakdownFromRaw(raw);
 }
 
 export const mapItemStatus = mapCodexItemStatus;
@@ -194,27 +170,7 @@ export function lastLine(buf: string): string {
 
 /** 子线程 user 消息 → 纯文本（未知形态返回空串，宁缺勿造）。 */
 export function codexUserMessageText(item: CodexJson): string {
-  const parts: string[] = [];
-  const push = (v: unknown): void => {
-    if (typeof v === 'string' && v.trim()) parts.push(v);
-  };
-  push(item.text);
-  if (typeof item.content === 'string') push(item.content);
-  const content = item.content;
-  if (Array.isArray(content)) {
-    for (const block of content as CodexJson[]) {
-      if (!block) continue;
-      push(block.text);
-    }
-  }
-  const fragments = item.fragments;
-  if (Array.isArray(fragments)) {
-    for (const f of fragments as CodexJson[]) {
-      if (!f) continue;
-      push(f.text);
-    }
-  }
-  return parts.join('\n').trim();
+  return extractCodexUserMessageText(item);
 }
 
 /** 代理路径 → 显示名（/root/audit_xxx → audit_xxx；空路径给通用名）。 */

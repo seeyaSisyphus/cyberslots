@@ -18,8 +18,10 @@ import type {
 } from '@shared/types';
 import {
   decodeResult,
+  mergeDecodeResults,
   type CanonicalFrame,
   type CanonicalToolUpsertFrame,
+  type ProtocolIssue,
   type PureWireDecoder,
   type WireDecodeResult,
 } from '../ir';
@@ -545,13 +547,60 @@ export interface DshWireDecodeContext {
   localize?: (zh: string, en: string) => string;
 }
 
+function decodeSingleDshWireResult(
+  raw: unknown,
+  context: DshWireDecodeContext,
+): WireDecodeResult {
+  if (!isObj(raw)) {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'dsh', detail: 'invalid-dsh-wire-record', raw, severity: 'error' },
+    ]);
+  }
+  const sessionId = context.sessionId ?? strOf(raw.sessionId) ?? 'replay-session';
+  const issues: ProtocolIssue[] = [];
+  let normalized: DshEventsItem | undefined;
+  let wireCandidate = false;
+  if (typeof raw.channel === 'string' && 'payload' in raw) {
+    if (raw.direction !== 'in' || raw.channel !== 'ws') return decodeResult([]);
+    const payload = raw.payload;
+    if (!isObj(payload) || payload.type !== 'item') return decodeResult([]);
+    wireCandidate = true;
+    const streamId = strOf(payload.streamId) ?? '';
+    if (streamId === 'events') {
+      normalized = normalizeEventsItem(payload.value) ?? undefined;
+    } else if (streamId.startsWith('follow')) {
+      normalized = normalizeFollowItem(sessionId, payload.value) ?? undefined;
+    }
+  } else if (typeof raw.type === 'string') {
+    wireCandidate = true;
+    normalized = normalizeFollowItem(sessionId, raw) ?? undefined;
+  } else {
+    normalized = normalizeFollowItem(sessionId, raw) ?? undefined;
+  }
+  if (!normalized) return decodeResult([]);
+  if (normalized.kind === 'unknown') {
+    if (wireCandidate) {
+      issues.push({ kind: 'unknown', engine: 'dsh', detail: normalized.frameType, raw: normalized.raw });
+    }
+    return decodeResult([], issues);
+  }
+  if (normalized.kind === 'followSnapshot') {
+    for (const inner of normalized.events) {
+      if (inner.kind === 'unknown') {
+        issues.push({ kind: 'unknown', engine: 'dsh', detail: inner.frameType, raw: inner.raw });
+      }
+    }
+  }
+  return decodeResult(decodeDshNormalizedEvent(normalized, context), issues);
+}
+
 /** `PureWireDecoder` 契约入口：将单条或批量 DSH wire 记录解码为 `{ intents, issues }`。 */
 export const decodeDshWireResult: PureWireDecoder<unknown, DshWireDecodeContext> = (
   raw,
   context,
 ): WireDecodeResult => {
-  const intents = Array.isArray(raw)
-    ? raw.flatMap((line) => decodeDshWireRecord(line, context))
-    : decodeDshWireRecord(raw, context);
-  return decodeResult(intents);
+  if (Array.isArray(raw)) {
+    return mergeDecodeResults(...raw.map((line) => decodeSingleDshWireResult(line, context)));
+  }
+  return decodeSingleDshWireResult(raw, context);
 };

@@ -4,6 +4,12 @@
  * 从 `protocol.ts` 拆出（保持纯函数、无 electron/logger 依赖），所有归一化类型
  * 与入口仍由 `protocol.ts` 统一 re-export。
  */
+import {
+  DSH_CHUNK_CATALOG,
+  DSH_EMIT_CATALOG,
+  DSH_SESSION_EVENT_CATALOG,
+} from './dialect';
+
 /** TokenUsage（一次真实 API 调用；三 input 字段互斥计数，billed input = 三者之和）。 */
 export interface DshTokenUsage {
   input: number;
@@ -309,74 +315,17 @@ export type DshNormalizedEvent =
  * 回执**双份**呈现）。故此处静默的理由已部分作废、改为「回执的权威来源是 RPC
  * 结果而非事件流」。
  */
-const KNOWN_IGNORED_SESSION_EVENTS = new Set([
-  'step/start', 'step/end',
-  'assistant/attempt',
-  'system/message',
-  'llm/retry-started',
-  'request/header', 'session/end-seed', 'command/run', 'command/done',
-  'permission/preset', 'sandbox/mode', 'approval/policy', 'approval/asked', 'approval/decided',
-  'session/title', 'session/title-llm-request',
-  'model/selection', 'agent-preset/selected',
-  'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
-  // 压缩族：`compaction/start` / `compaction/end` **已不在静默表**（2026-11-05 接线）：
-  // 自动压缩（阈值触发，无 RPC 回执面）此前对用户完全不可见 —— 上下文占用凭空下降、
-  // 对话流没有任何记录。两条事件归一为 `compactionStart` / `compactionEnd`，由适配器
-  // 出卡（手动 `/compact` 的卡仍由 `compact()` 按命令回执收，事件按 sourceCommandId 跳过）。
-  // 仍静默的只有 `compaction/summary`（整段摘要正文，卡面不需要、回放还会撑大事件流）
-  // 与 `compaction/prune`（图片/大块的剪枝审计，无用户面）。
-  'compaction/summary', 'compaction/prune',
-  // 0.2.x 新增事件族：本程序不消费（模型注入 / 反馈 / 钩子 / 后台作业 / 团队 /
-  // 调度 / 工作目录 / 原生产出物镜像 / 子代理描述符）—— 登记为刻意静默，避免
-  // unknown 审计被新词汇灌满而掩盖真正的协议漂移。
-  'deliverables/presented', 'developer/message',
-  'feedback/message-delete', 'feedback/message-put', 'feedback/record',
-  'hook/invoked', 'hook/result',
-  'image/offload', 'job/registered', 'job/settled', 'schedule/change',
-  'session-log-deepseek/delivery-accepted',
-  'subagent/descriptor', 'subagent/model-selection-policy',
-  'team/member', 'team/message/delivered', 'team/message/queued', 'team/mode', 'team/task',
-  'web/deepseek-search-llm-request', 'working-directory/change', 'workspace/changes',
-]);
-/** 已知且刻意静默的 chunk 类型（block 边界 / 工具参数增量：卡片由 tool/call 事件驱动）。 */
-const KNOWN_IGNORED_CHUNKS = new Set(['block-start', 'tool-call-delta', 'block-end', 'finish']);
+const KNOWN_IGNORED_SESSION_EVENTS = new Set(DSH_SESSION_EVENT_CATALOG.listKnownTypes().ignored);
+/** 已知且刻意静默的 chunk 类型（由 `DSH_CHUNK_CATALOG` 单一真值表派生）。 */
+const KNOWN_IGNORED_CHUNKS = new Set(DSH_CHUNK_CATALOG.listKnownTypes().ignored);
 
 /** 会触发模型目录重拉的宿主转发事件子集（remote-events 白名单的子集）。
  *  `llm/models-updated`（0.2.x）是 provider 模型清单变化，与 adapters 变更同等。 */
 const DSH_CATALOG_SIGNAL_EVENTS = new Set(['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated']);
 /**
- * 已知且刻意静默的 $events emit 事件（remote-events 白名单的其余成员：
- * 会话列表/状态/活动推送、凭据引用、cordis 自检族 —— 本客户端不自建这些镜像）。
- *
- * 注：`commands/change` **已移出**本表 —— 命令注册表是真消费的面（见
- * `normalizeEventsItem` 的 commandsChange 分支）。`agent-preset/selected` 仍静默：
- * preset 是会话身份且建会话即锁定、无中途切换入口（契约 268），不存在需要按会话
- * 重置命令目录的场景，登记进静默表（而非当 unknown 记账）以免掩盖真漂移。
+ * 已知且刻意静默的 $events emit 事件（由 `DSH_EMIT_CATALOG` 单一真值表派生）。
  */
-const KNOWN_IGNORED_EMITS = new Set([
-  // 权限选项由客户端固定提供，不消费宿主动态目录。
-  'permission-presets/catalog-changed',
-  'agent-preset/selected',
-  'api-session/activity', 'api-session/added', 'api-session/removed', 'api-session/status',
-  'credentials/reference-updated',
-  'cordis/request-run', 'cordis/request-run-resolved',
-  'cordis/dynamic-package', 'cordis/dynamic-retract',
-  'cordis/inspect-query', 'cordis/inspect-query-resolved',
-  // 0.1.7 起进入转发白名单的插件管理族。本程序**不装/不管插件、不自建管理镜像**
-  //（没有插件面板/清单/安装入口），但「已配置插件的应用面」必须如实回声 —— 故
-  // `plugin-manager/changed` **已移出本表**（见 normalizeEventsItem 的 pluginsChange
-  // 分支：它是 profile 插件拓扑变了的信号，消费方据此提示「新建会话」）。
-  // 安装日志/安装进度是**安装过程**的流式诊断（本程序不发起安装）→ 仍静默；
-  // 不登记会持续产生 unknown-event 审计噪音，而噪音会掩盖真正的漂移。
-  'plugin-manager/install-log', 'plugin-manager/install-state',
-  // 0.2.x 新增转发事件：凭据记录（模型清单已由 llm/models-updated 覆盖）、
-  // goal 进程内激活（持久态走 goal/change + goal 投影）、插件更新/市场、调度、
-  // deepseek 账号登录态 —— 均非本客户端自建镜像 → 静默。
-  'credentials/record-updated', 'goal/activation-changed',
-  'plugin-manager/update-state', 'plugin-market/changed', 'schedule/changed',
-  'deepseek-account/session-expired', 'deepseek-account/model-sign-in-required',
-  'web/providers-changed',
-]);
+const KNOWN_IGNORED_EMITS = new Set(DSH_EMIT_CATALOG.listKnownTypes().ignored);
 
 // ------------------------------------------------------- $events 帧归一化
 

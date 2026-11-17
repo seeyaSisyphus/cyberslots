@@ -14,8 +14,14 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { SteerCancelResult } from '../EngineAdapter';
-import type { TurnLifecycleKernel } from '../ir';
+import {
+  classifyInboundFrame,
+  reportProtocolIssue,
+  reportProtocolIssues,
+  type TurnLifecycleKernel,
+} from '../ir';
 import { QuestionFlowController, type QuestionSettleReason } from '../lifecycle/questionFlowController';
+import { CLAUDE_CONTROL_REQUEST_CATALOG, CLAUDE_USER_DIALOG_CATALOG } from './dialect';
 import {
   isGoalProposalTool,
   isSkillProposalTool,
@@ -156,7 +162,12 @@ export class ClaudeControlPlane {
       this.emitStatusAfterAnswer();
       log.info('engine.claude', 'control request cancelled by engine', { requestId });
     } else {
-      compatAudit.record('claude', 'unknown-event', 'control_cancel_request:untracked', { requestId, frame: ev });
+      reportProtocolIssue({
+        kind: 'unknown',
+        engine: 'claude',
+        detail: 'control_cancel_request:untracked',
+        raw: { requestId, frame: ev },
+      });
     }
   }
 
@@ -201,18 +212,22 @@ export class ClaudeControlPlane {
     const request = asRecord(ev.request);
     const requestId = String(ev.request_id ?? '');
     if (!request) {
-      compatAudit.record('claude', 'unknown-event', 'control_request:?', ev);
+      reportProtocolIssue({ kind: 'unknown', engine: 'claude', detail: 'control_request:?', raw: ev });
       return;
     }
     const subtype = String(request.subtype ?? '');
+    const subtypeClass = classifyInboundFrame(CLAUDE_CONTROL_REQUEST_CATALOG, subtype, ev, {
+      issueDetail: `control_request:${subtype || '?'}`,
+    });
+    if (subtypeClass.result.issues.length > 0) {
+      reportProtocolIssues(subtypeClass.result.issues);
+      return;
+    }
     if (subtype === 'request_user_dialog') {
       this.handleUserDialog(requestId, request);
       return;
     }
-    if (subtype !== 'can_use_tool') {
-      compatAudit.record('claude', 'unknown-event', `control_request:${subtype || '?'}`, ev);
-      return;
-    }
+    if (subtype !== 'can_use_tool') return;
     const toolName = String(request.tool_name ?? '');
     const input = request.input;
     const isExitPlan = /^exit_?plan_?mode$/i.test(toolName);
@@ -271,13 +286,16 @@ export class ClaudeControlPlane {
   private handleUserDialog(requestId: string, request: Record<string, unknown>): void {
     const kind = String(request.dialog_kind ?? '');
     const payload = asRecord(request.payload);
-    if (kind !== 'goal_proposal') {
-      compatAudit.record(
-        'claude',
-        'unknown-event',
-        `control_request:dialog:${kind || '?'}`,
-        payload && Array.isArray(payload.proposals) ? summarizeProposalInput(payload) : { dialogKind: kind },
-      );
+    const dialogClass = classifyInboundFrame(CLAUDE_USER_DIALOG_CATALOG, kind, request, {
+      issueDetail: `control_request:dialog:${kind || '?'}`,
+    });
+    if (dialogClass.status !== 'handled') {
+      reportProtocolIssue({
+        kind: 'unknown',
+        engine: 'claude',
+        detail: `control_request:dialog:${kind || '?'}`,
+        raw: payload && Array.isArray(payload.proposals) ? summarizeProposalInput(payload) : { dialogKind: kind },
+      });
       this.respondUserDialog(requestId, { approved: false, explicit: true });
       return;
     }

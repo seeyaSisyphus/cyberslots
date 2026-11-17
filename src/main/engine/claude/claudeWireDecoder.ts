@@ -9,8 +9,18 @@
  */
 
 import type { PlanEntry, ToolCallStatus } from '@shared/types';
-import type { CanonicalFrame, CanonicalToolUpsertFrame, ToolCardFrameMode, WireDecodeResult } from '../ir';
+import {
+  classifyInboundFrame,
+  decodeResult,
+  mergeDecodeResults,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type ProtocolIssue,
+  type ToolCardFrameMode,
+  type WireDecodeResult,
+} from '../ir';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
+import { CLAUDE_SYSTEM_SUBTYPE_CATALOG, CLAUDE_TOP_LEVEL_CATALOG } from './dialect';
 import {
   classifyResultError,
   extractMessageText,
@@ -30,6 +40,7 @@ export interface ClaudeWireDecodeContext {
   turnId?: number;
   contextWindow?: number;
   compactCardId?: string;
+  emitSafeIgnoreIssue?: boolean;
 }
 
 function asRecord(value: unknown): Json | undefined {
@@ -268,13 +279,58 @@ export function decodeClaudeWireRecord(
   return [];
 }
 
+function decodeSingleClaudeRecordResult(
+  record: unknown,
+  ctx: ClaudeWireDecodeContext = {},
+): WireDecodeResult {
+  const obj = asRecord(record);
+  if (!obj) {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'claude', detail: 'invalid-claude-wire-record', raw: record, severity: 'error' },
+    ]);
+  }
+  let payload = obj;
+  if (obj.channel === 'proc') {
+    if (obj.direction !== 'in') return decodeResult([]);
+    const inner = asRecord(obj.payload);
+    if (!inner) {
+      return decodeResult([], [
+        { kind: 'parse-fail', engine: 'claude', detail: 'invalid-claude-wire-record', raw: record, severity: 'error' },
+      ]);
+    }
+    payload = inner;
+  }
+  if (typeof payload.type !== 'string') {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'claude', detail: 'claude-record:missing-type', raw: record, severity: 'error' },
+    ]);
+  }
+
+  const emitSafeIgnoreIssue = ctx.emitSafeIgnoreIssue ?? true;
+  const issues: ProtocolIssue[] = [];
+  const topClass = classifyInboundFrame(CLAUDE_TOP_LEVEL_CATALOG, payload.type, payload, {
+    emitSafeIgnoreIssue,
+    issueDetail: `type:${payload.type}`,
+  });
+  for (const issue of topClass.result.issues) issues.push(issue);
+
+  if (payload.type === 'system' && typeof payload.subtype === 'string' && payload.subtype.trim()) {
+    const subClass = classifyInboundFrame(CLAUDE_SYSTEM_SUBTYPE_CATALOG, payload.subtype, payload, {
+      emitSafeIgnoreIssue,
+    });
+    for (const issue of subClass.result.issues) issues.push(issue);
+  }
+
+  return decodeResult(decodeClaudeWireFrame(payload, ctx), issues);
+}
+
 /** `PureWireDecoder` 契约入口：将 `wire.jsonl` 记录或裸载荷解码为 `WireDecodeResult { intents, issues }`。 */
 export function decodeClaudeWireResult(
   record: unknown,
   ctx: ClaudeWireDecodeContext = {},
 ): WireDecodeResult {
-  return {
-    intents: decodeClaudeWireRecord(record, ctx),
-    issues: [],
-  };
+  if (Array.isArray(record)) {
+    return mergeDecodeResults(...record.map((item) => decodeSingleClaudeRecordResult(item, ctx)));
+  }
+  return decodeSingleClaudeRecordResult(record, ctx);
 }

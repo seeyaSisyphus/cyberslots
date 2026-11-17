@@ -14,7 +14,9 @@ import type {
   ToolCallStatus,
 } from '@shared/types';
 import {
+  classifyInboundFrame,
   decodeResult,
+  mergeDecodeResults,
   type CanonicalFrame,
   type CanonicalToolUpsertFrame,
   type PureWireDecoder,
@@ -22,6 +24,7 @@ import {
 } from '../ir';
 import type { SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
+import { KAP_WS_ENVELOPE_CATALOG } from './dialect';
 import { asRecord, mapGoalInfo, mapKapNotice, stringifyOutputFull } from './kapCommon';
 import { mapTodoEntries } from './kapToolView';
 import { TOWER_WORKER_PROFILE } from './towerBackground';
@@ -790,6 +793,45 @@ function normalizeWireToolStatus(raw: unknown): ToolCallStatus | undefined {
 export interface KimiWireDecodeContext {
   turnId?: number;
   agentId?: string;
+  emitSafeIgnoreIssue?: boolean;
+}
+
+function decodeSingleKimiEnvelopeResult(
+  rawEnvelope: unknown,
+  ctx: KimiWireDecodeContext = {},
+): WireDecodeResult {
+  const outer = asRecord(rawEnvelope);
+  if (!outer) {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'kimi', detail: 'invalid-kimi-wire-envelope', raw: rawEnvelope, severity: 'error' },
+    ]);
+  }
+  let msg = outer;
+  if (outer.channel !== undefined) {
+    if (outer.channel !== 'ws') return decodeResult([]);
+    if (outer.direction !== undefined && outer.direction !== 'in') return decodeResult([]);
+    const inner = asRecord(outer.payload);
+    if (!inner) {
+      return decodeResult([], [
+        { kind: 'parse-fail', engine: 'kimi', detail: 'invalid-kimi-wire-envelope', raw: rawEnvelope, severity: 'error' },
+      ]);
+    }
+    msg = inner;
+  }
+  if (ctx.agentId && typeof msg.agent_id === 'string' && msg.agent_id !== ctx.agentId) {
+    return decodeResult([]);
+  }
+  const type = typeof msg.type === 'string' ? msg.type : '';
+  const cls = classifyInboundFrame(
+    KAP_WS_ENVELOPE_CATALOG,
+    type,
+    { kind: type || 'missing' },
+    {
+      emitSafeIgnoreIssue: ctx.emitSafeIgnoreIssue ?? false,
+      issueDetail: `kap-ws:${type || 'missing'}`,
+    },
+  );
+  return decodeResult(decodeKimiWireEnvelope(rawEnvelope, ctx), cls.result.issues);
 }
 
 /** `PureWireDecoder` 契约入口：将单条或批量 KAP wire 载荷解码为 `{ intents, issues }`。 */
@@ -797,8 +839,8 @@ export const decodeKimiWireResult: PureWireDecoder<unknown, KimiWireDecodeContex
   raw,
   ctx = {},
 ): WireDecodeResult => {
-  const intents = Array.isArray(raw)
-    ? raw.flatMap((entry) => decodeKimiWireEnvelope(entry, ctx))
-    : decodeKimiWireEnvelope(raw, ctx);
-  return decodeResult(intents);
+  if (Array.isArray(raw)) {
+    return mergeDecodeResults(...raw.map((entry) => decodeSingleKimiEnvelopeResult(entry, ctx)));
+  }
+  return decodeSingleKimiEnvelopeResult(raw, ctx);
 };

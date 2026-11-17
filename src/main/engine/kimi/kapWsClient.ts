@@ -6,7 +6,12 @@
 import WebSocket from 'ws';
 
 import type { KimiCatalogModel } from '@shared/types';
-import type { CanonicalFrameSink } from '../ir';
+import {
+  classifyInboundFrame,
+  DialectCensusTracker,
+  reportProtocolIssues,
+  type CanonicalFrameSink,
+} from '../ir';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
@@ -18,6 +23,7 @@ import {
   KapRefreshDebouncer,
   type KapAuditSummary,
 } from './kapCommon';
+import { KAP_GLOBAL_EVENT_CATALOG } from './dialect';
 import type { KapInteractionFrame } from './kapInteractionWire';
 import type { KapTranscriptIngress } from './kapTranscriptIngress';
 import type {
@@ -98,6 +104,7 @@ export class KapWsClient {
   private inboundWatchdog: ReturnType<typeof setTimeout> | undefined;
   private transcriptTick: NodeJS.Timeout | undefined;
   private readonly globalRefresh: KapRefreshDebouncer;
+  readonly globalDialectCensus = new DialectCensusTracker('kimi');
 
   constructor(
     private readonly host: KapWsClientHost,
@@ -568,15 +575,18 @@ export class KapWsClient {
         this.host.onSessionTerminated(type === 'event.session.archived');
         return;
       }
-      case 'event.workspace.created':
-      case 'event.workspace.updated':
-      case 'event.workspace.deleted':
-      case 'event.capability.changed':
-      case 'event.config.warning':
-      case 'event.di.unit_changed':
-        return;
-      default:
-        compatAudit.record('kimi', 'unknown-event', `kap-global:${type}`, { kind: type } satisfies KapAuditSummary);
+      default: {
+        const cls = classifyInboundFrame(
+          KAP_GLOBAL_EVENT_CATALOG,
+          type,
+          { kind: type } satisfies KapAuditSummary,
+          {
+            census: this.globalDialectCensus,
+            issueDetail: `kap-global:${type}`,
+          },
+        );
+        if (cls.result.issues.length > 0) reportProtocolIssues(cls.result.issues);
+      }
     }
   }
 }

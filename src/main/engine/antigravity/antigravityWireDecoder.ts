@@ -17,14 +17,18 @@ import type {
 import { dispatchAcpSessionUpdate, acpSessionUpdateKind } from '../acp/acpSession';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
 import {
+  classifyInboundFrame,
   decodeResult,
+  mergeDecodeResults,
   type CanonicalFrame,
   type CanonicalToolUpsertFrame,
+  type ProtocolIssue,
   type PureWireDecoder,
   type WireDecodeResult,
 } from '../ir';
 import type { buildToolContent } from '../toolCard';
 import { isRecord, str } from './antigravityProtocol';
+import { ANTIGRAVITY_ACP_METHOD_CATALOG, ANTIGRAVITY_SESSION_UPDATE_CATALOG } from './dialect';
 import { buildAntigravityToolPatch, type ToolPatchInput, type ToolPatchResult } from './antigravityToolPatch';
 import { buildAntigravityTurnEnd, type AntigravityTurnEndInput } from './antigravityTurnEnd';
 
@@ -274,6 +278,70 @@ export function decodeAntigravityWireEnvelope(
 
 export interface AntigravityWireDecodeContext {
   turnId?: number;
+  emitSafeIgnoreIssue?: boolean;
+}
+
+function decodeAntigravitySessionUpdateResult(
+  update: Json,
+  turnId: number,
+  emitSafeIgnoreIssue: boolean,
+): WireDecodeResult {
+  const issues: ProtocolIssue[] = [];
+  const frames = decodeAntigravitySessionUpdateFrames(update, turnId);
+  const kind = acpSessionUpdateKind(update);
+  if (!ANTIGRAVITY_SESSION_UPDATE_CATALOG.isHandled(kind ?? '')) {
+    const cls = classifyInboundFrame(ANTIGRAVITY_SESSION_UPDATE_CATALOG, kind, update, {
+      emitSafeIgnoreIssue,
+      issueDetail: `session-update:${kind ?? 'missing'}`,
+    });
+    for (const issue of cls.result.issues) issues.push(issue);
+  }
+  return decodeResult(frames, issues);
+}
+
+function decodeSingleAntigravityEnvelopeResult(
+  rawEnvelope: unknown,
+  ctx: AntigravityWireDecodeContext = {},
+): WireDecodeResult {
+  if (!isRecord(rawEnvelope)) {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'antigravity', detail: 'invalid-antigravity-wire-envelope', raw: rawEnvelope, severity: 'error' },
+    ]);
+  }
+  if (typeof rawEnvelope.channel === 'string' && 'payload' in rawEnvelope) {
+    if (rawEnvelope.channel !== 'proc' || rawEnvelope.direction !== 'in') return decodeResult([]);
+    if (!isRecord(rawEnvelope.payload)) {
+      return decodeResult([], [
+        { kind: 'parse-fail', engine: 'antigravity', detail: 'invalid-antigravity-wire-envelope', raw: rawEnvelope, severity: 'error' },
+      ]);
+    }
+  }
+  const msg =
+    rawEnvelope.channel === 'proc' && rawEnvelope.direction === 'in' && isRecord(rawEnvelope.payload)
+      ? rawEnvelope.payload
+      : rawEnvelope;
+  const turnId = ctx.turnId ?? 1;
+  const emitSafeIgnoreIssue = ctx.emitSafeIgnoreIssue ?? true;
+  const method = str(msg.method);
+
+  if (method === 'session/update' && isRecord(msg.params)) {
+    const update = isRecord(msg.params.update) ? msg.params.update : undefined;
+    if (!update) {
+      return decodeResult([], [
+        { kind: 'parse-fail', engine: 'antigravity', detail: 'session/update without update', raw: msg, severity: 'error' },
+      ]);
+    }
+    return decodeAntigravitySessionUpdateResult(update, turnId, emitSafeIgnoreIssue);
+  }
+
+  const intents = decodeAntigravityWireEnvelope(rawEnvelope, ctx);
+  if (method && !ANTIGRAVITY_ACP_METHOD_CATALOG.isHandled(method)) {
+    const cls = classifyInboundFrame(ANTIGRAVITY_ACP_METHOD_CATALOG, method, msg, {
+      emitSafeIgnoreIssue,
+    });
+    return decodeResult(intents, cls.result.issues);
+  }
+  return decodeResult(intents);
 }
 
 /** `PureWireDecoder` 契约入口：将单条或批量 ACP 录制载荷解码为 `{ intents, issues }`。 */
@@ -281,8 +349,8 @@ export const decodeAntigravityWireResult: PureWireDecoder<unknown, AntigravityWi
   raw,
   ctx = {},
 ): WireDecodeResult => {
-  const intents = Array.isArray(raw)
-    ? raw.flatMap((line) => decodeAntigravityWireEnvelope(line, ctx))
-    : decodeAntigravityWireEnvelope(raw, ctx);
-  return decodeResult(intents);
+  if (Array.isArray(raw)) {
+    return mergeDecodeResults(...raw.map((entry) => decodeSingleAntigravityEnvelopeResult(entry, ctx)));
+  }
+  return decodeSingleAntigravityEnvelopeResult(raw, ctx);
 };

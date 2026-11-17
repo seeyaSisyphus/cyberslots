@@ -11,7 +11,13 @@ import { ASK_BACK_OPTION_ID, type PermissionOptionView } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { TurnLifecycleKernel } from '../ir';
+import {
+  classifyInboundFrame,
+  DialectCensusTracker,
+  reportProtocolIssue,
+  reportProtocolIssues,
+  type TurnLifecycleKernel,
+} from '../ir';
 import {
   QuestionFlowController,
   type QuestionSettleReason,
@@ -32,13 +38,13 @@ import {
   parseGenericQuestion,
   recommendedLabel,
 } from './askForm';
+import { OMP_UI_REQUEST_CATALOG } from './dialect';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { ompAudit } from './identity';
 import type { OmpFrame, OmpTransport } from './rpcTransport';
 import {
   type AskFlow,
   CONTROL_REQUEST_TIMEOUT_MS,
-  IGNORED_UI_METHODS,
   type PendingApproval,
   type PendingHostCall,
   type PendingSingle,
@@ -113,6 +119,8 @@ export class OmpControlPlane {
     this.pendingSingles.clear();
   }
 
+  private readonly uiDialectCensus = new DialectCensusTracker('omp');
+
   onExtensionUiRequest(frame: OmpFrame): void {
     const id = str(frame.id);
     const method = str(frame.method);
@@ -158,9 +166,17 @@ export class OmpControlPlane {
       }
       return;
     }
-    if (IGNORED_UI_METHODS.has(method)) return;
-    ompAudit('unknown-event', `extension_ui_request:${method}`, frame);
-    this.respondUi(id, { cancelled: true });
+    const uiClass = classifyInboundFrame(OMP_UI_REQUEST_CATALOG, method, frame, {
+      census: this.uiDialectCensus,
+      issueDetail: `extension_ui_request:${method}`,
+    });
+    if (uiClass.result.issues.length > 0) {
+      reportProtocolIssues(uiClass.result.issues);
+    }
+    if (uiClass.status === 'ignored') return;
+    if (uiClass.status === 'unknown') {
+      this.respondUi(id, { cancelled: true });
+    }
   }
 
   answerPermission(
@@ -616,7 +632,12 @@ export class OmpControlPlane {
   private onSingleValueRequest(id: string, frame: OmpFrame): void {
     const question = parseGenericQuestion(frame);
     if (!question) {
-      ompAudit('unknown-event', `extension_ui_request:${str(frame.method) ?? '?'}`, frame);
+      reportProtocolIssue({
+        kind: 'unknown',
+        engine: 'omp',
+        detail: `extension_ui_request:${str(frame.method) ?? '?'}`,
+        raw: frame,
+      });
       this.respondUi(id, { cancelled: true });
       return;
     }

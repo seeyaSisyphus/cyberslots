@@ -41,7 +41,7 @@ import type {
   SubagentInspectable,
   TelemetryReadable,
 } from '../EngineAdapter';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import { classifyInboundFrame, DialectCensusTracker, TurnLifecycleKernel, type EmittedEventSink } from '../ir';
 import { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import type { SubagentProgressFrame } from '../subagentStream';
@@ -51,6 +51,7 @@ import { SettledTools } from '../toolCard';
 import { OmpApprovalMode } from './approvalMode';
 import { TOOL_APPROVAL_APPROVE } from './approvalTitle';
 import { OmpCompactCards } from './compactCard';
+import { OMP_FRAME_CATALOG } from './dialect';
 import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
@@ -75,7 +76,6 @@ import {
 import {
   type ActiveTurn,
   CONTROL_REQUEST_TIMEOUT_MS,
-  DEFERRED_FRAMES,
   type OmpAdapterOptions,
   type SubagentView,
   buildOmpArgs,
@@ -121,6 +121,7 @@ export class OmpAdapter
   private readonly turnUsage = new TurnUsageAccumulator();
   private readonly settledTools = new SettledTools();
   private readonly kernel: TurnLifecycleKernel;
+  readonly dialectCensus = new DialectCensusTracker('omp');
   private readonly toolCards: ToolCardController;
   private readonly bgLedger: BackgroundLedger;
   private readonly compactCards: OmpCompactCards;
@@ -629,6 +630,11 @@ export class OmpAdapter
     const type = str(frame.type);
     if (!type) return;
     this.turnWatchdog.feed();
+    const frameClass = classifyInboundFrame(OMP_FRAME_CATALOG, type, frame, {
+      census: this.dialectCensus,
+      issueDetail: `frame:${type}`,
+    });
+    this.kernel.applyDecodeResult(frameClass.result);
 
     switch (type) {
       case 'agent_start':
@@ -755,8 +761,6 @@ export class OmpAdapter
         this.turnLifecycle.onAutoRetryEnd(frame);
         return;
       default:
-        if (DEFERRED_FRAMES.has(type)) return;
-        ompAudit('unknown-event', `frame:${type}`, frame);
         return;
     }
   }

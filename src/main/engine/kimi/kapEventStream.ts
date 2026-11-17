@@ -5,9 +5,8 @@
 import type { GoalInfo, KimiCatalogModel, PermissionMode } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
-import { compatAudit } from '../compatAudit';
 import { formatCompactionTitle } from '../compactionFormat';
-import type { TurnLifecycleKernel } from '../ir';
+import { classifyInboundFrame, DialectCensusTracker, type TurnLifecycleKernel } from '../ir';
 import { syntheticCardId } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import {
@@ -18,6 +17,7 @@ import {
   type KapAuditSummary,
   type KapContextUpdateInput,
 } from './kapCommon';
+import { KAP_EVENT_CATALOG } from './dialect';
 import { BG_WAIT_TITLE_RE, KAP_MAIN_AGENT_ID, type KapSubagentEvents } from './kapSubagentEvents';
 import { type KapToolView } from './kapToolView';
 import {
@@ -65,43 +65,6 @@ export const SUBAGENT_LIFECYCLE_TYPES = new Set([
   'subagent.model.updated',
 ]);
 
-const KNOWN_IGNORED_EVENTS = new Set([
-  'prompt.submitted',
-  'turn.step.started',
-  'turn.step.retrying',
-  'turn.step.interrupted',
-  'tool.call.delta',
-  'tool.list.updated',
-  'shell.started',
-  'shell.output',
-  'shell.completed',
-  'session.meta.updated',
-  'event.session.created',
-  'event.session.status_changed',
-  'event.workspace.created',
-  'event.workspace.updated',
-  'event.workspace.deleted',
-  'mcp.server.status',
-  'skill.activated',
-  'plugin_command.activated',
-  'hook.result',
-  'cron.fired',
-  'task.started',
-  'task.terminated',
-  'warning',
-  'context.spliced',
-  'prompt.started',
-  'prompt.queued',
-  'task.notified',
-  'agent.created',
-  'agent.disposed',
-  'permission.approval.requested',
-  'permission.approval.resolved',
-  'event.approval.resolved',
-  'event.question.answered',
-  'plan.revision',
-]);
-
 export interface KapEventStreamHost {
   emitModels(current: string): void;
   syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean;
@@ -138,6 +101,7 @@ export interface KapEventStreamHost {
 
 export class KapEventStream {
   readonly turnUsage = new TurnUsageAccumulator();
+  readonly dialectCensus = new DialectCensusTracker('kimi');
   mainAgentId: string | undefined;
   lastCtx: { used: number; size: number } | undefined;
 
@@ -311,10 +275,13 @@ export class KapEventStream {
       case 'error':
         this.handleErrorEvent(p, turnId);
         return;
-      default:
-        if (!KNOWN_IGNORED_EVENTS.has(type)) {
-          compatAudit.record('kimi', 'unknown-event', `kap:${type}`, { kind: type } satisfies KapAuditSummary);
-        }
+      default: {
+        const cls = classifyInboundFrame(KAP_EVENT_CATALOG, type, { kind: type } satisfies KapAuditSummary, {
+          census: this.dialectCensus,
+          issueDetail: `kap:${type}`,
+        });
+        this.kernel.applyDecodeResult(cls.result);
+      }
     }
   }
 

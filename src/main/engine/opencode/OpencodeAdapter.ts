@@ -77,12 +77,14 @@ import { L } from '../../i18n';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import { ThinkSplitter } from '../thinkSplitter';
 import { compatAudit } from '../compatAudit';
+import { classifyInboundFrame, DialectCensusTracker } from '../ir';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { buildSkillExpansionText, readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
 import { OC_V2_ROUTES, looksLikeHtml, ocV2SessionRoute } from './opencodeProtocol';
+import { OPENCODE_SSE_CATALOG } from './dialect';
 import {
   errMsg,
   firstString,
@@ -144,49 +146,7 @@ function agentFor(plan: boolean): string {
 }
 
 /** 权限选项现用现算 — 标签随当前界面语言（模块级常量会冻结启动时语言）。 */
-
-/**
- * 已知且刻意不渲染的 v2 事件 —— 不进兼容审计（避免正常流量刷爆审计面板）。
- * 不在表内的事件一律进 `compatAudit`（版本漂移防御）。
- */
-const KNOWN_IGNORED_SSE = new Set([
-  // 目录刷新（由 hub 的目录级监听者消费，会话级投影无动作）
-  'agent.updated', 'command.updated', 'skill.updated', 'model.updated', 'provider.updated',
-  'integration.updated', 'plugin.updated', 'reference.updated', 'websearch.updated',
-  'vcs.branch.updated', 'project.updated', 'config.updated', 'models-dev.refreshed',
-  'credential.updated', 'credential.switched', 'lsp.updated',
-  'mcp.status.changed', 'mcp.tools.changed', 'mcp.resources.changed',
-  'experimental.mcp.event', 'experimental.mcp.subscription.changed',
-  // 会话生命周期（本端不消费，属正常流量）
-  'session.renamed', 'session.metadata.updated', 'session.viewed',
-  // 正常流量：压缩增量是真实高频事件；`session.status` 在 ServerDefinitions 内
-  //（当前版本无发布点，留作前向兼容）。v1 的 usage.recorded/command.executed/
-  // session.error 不在 v2 公共流，无需登记。
-  'session.compaction.delta', 'session.status',
-  'session.agent.selected', 'session.model.selected', 'session.permissions', 'session.diff',
-  'session.instructions.updated', 'session.message.content.updated',
-  'session.inbox.delivery.changed', 'session.skill.activated',
-  'session.revert.staged', 'session.revert.cleared', 'session.revert.committed',
-  'session.shell.started', 'session.shell.ended', 'session.compacted', 'session.forked',
-  'session.deleted', 'session.updated',
-  'session.text.started', 'session.text.ended',
-  'session.reasoning.started', 'session.reasoning.ended',
-  'session.tool.input.delta', 'session.tool.input.ended',
-  'session.instructions.updated',
-  // 服务端连接握手 / 全局
-  'server.connected', 'global.disposed', 'location.shutdown',
-  // v2 回合内生命周期（**正常流量**，本端不投影：收尾只认 execution.succeeded/failed/
-  // interrupted，逐步用量只认 step.ended）。缺了这几条会把高频正常事件刷进兼容审计，
-  // 把审计面板淹掉、并让真正的协议漂移看不见（真机 e2e 实测，2026-09-30）。
-  'session.step.started', 'session.step.first-token', 'session.step.streamed',
-  'session.step.failed', 'session.retry.scheduled',
-  // 本端不应答的回执（自己发的 resolved 已就地发过）。
-  // ⚠ `form.cancelled` **不在**此表：它是引擎侧的权威结算（`core/form.ts` 的
-  // `bus.publish(Form.Event.Cancelled)`），承载「用户点 X 后 DELETE 的回声」与
-  // 「引擎自发取消（会话关闭 / 表单被 close）」两条必达路径。放进忽略表会让前端
-  // 永远收不到 `permission.resolved` → 提问卡定格在等待态、点 X 也关不掉。
-  'permission.replied',
-]);
+/** Known SSE event taxonomy lives in `./dialect` (`OPENCODE_SSE_CATALOG`). */
 
 /**
  * 引擎内部目录的 `external_directory` 白名单（镜像 opencode
@@ -262,6 +222,7 @@ export class OpencodeAdapter
     return entry.inputModalities.some((v) => v.startsWith('pdf')) ? new Set(['.pdf']) : new Set();
   }
 
+  readonly dialectCensus = new DialectCensusTracker('opencode');
   private sessionID = '';
   /** 当前工作目录 —— 引擎可通过 `session_move`/worktree 工具把会话搬到别的目录
    *  （`session.moved`）。位置级 HTTP 端点（model/command/form）与新建会话必须跟它走，
@@ -1264,6 +1225,11 @@ export class OpencodeAdapter
       /* 采集是旁路：失败不许影响真实事件处理 */
     }
     this.turnWatchdog.feed();
+    const sseClass = classifyInboundFrame(OPENCODE_SSE_CATALOG, evt.type, evt, {
+      census: this.dialectCensus,
+      issueDetail: `sse:${evt.type}`,
+    });
+    this.kernel.applyDecodeResult(sseClass.result);
     const d = (evt.data ?? {}) as Json;
     switch (evt.type) {
       // -------------------------------------------- 回合收尾（v2 唯一真源）
@@ -1441,9 +1407,6 @@ export class OpencodeAdapter
         return;
       }
       default:
-        if (!KNOWN_IGNORED_SSE.has(evt.type)) {
-          compatAudit.record('opencode', 'unknown-event', `sse:${evt.type}`, evt);
-        }
         return;
     }
   }

@@ -41,7 +41,13 @@ import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { killEngineTree } from '../killTree';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import {
+  classifyInboundFrame,
+  DialectCensusTracker,
+  reportProtocolIssue,
+  TurnLifecycleKernel,
+  type EmittedEventSink,
+} from '../ir';
 import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { createStdioLineReader } from '../stdioLines';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -54,6 +60,7 @@ import { ClaudeMessageRouter } from './claudeMessageRouter';
 import { ClaudeResultRouter } from './claudeResultRouter';
 import { ClaudeSubagents } from './claudeSubagents';
 import { ClaudeSystemRouter } from './claudeSystemRouter';
+import { CLAUDE_TOP_LEVEL_CATALOG } from './dialect';
 import {
   type ClaudeAdapterOptions,
   type ClaudeMonitorCard,
@@ -153,6 +160,7 @@ export class ClaudeAdapter
   });
 
   private readonly kernel: TurnLifecycleKernel;
+  readonly dialectCensus = new DialectCensusTracker('claude');
   private hasSpawnedOnce = false;
   private readonly toolCards: ToolCardController;
   private readonly agentInit: ClaudeAgentInit;
@@ -869,6 +877,11 @@ export class ClaudeAdapter
     if (type === 'stream_event' || type === 'assistant' || type === 'user' || type === 'result') {
       this.systemRouter.resetOnProgressFrame();
     }
+    const classification = classifyInboundFrame(CLAUDE_TOP_LEVEL_CATALOG, type, ev, {
+      census: this.dialectCensus,
+      issueDetail: `type:${type}`,
+    });
+    this.kernel.applyDecodeResult(classification.result);
     switch (type) {
       case 'system':
         this.systemRouter.handleSystem(ev);
@@ -912,7 +925,7 @@ export class ClaudeAdapter
         this.resultRouter.handleResult(ev);
         return;
       default:
-        compatAudit.record('claude', 'unknown-event', `type:${type}`, ev);
+        return;
     }
   }
 
@@ -939,7 +952,12 @@ export class ClaudeAdapter
         cancelled: cancelled.length,
       });
       if (stillQueued.length) {
-        compatAudit.record('claude', 'unknown-event', `interrupt.still_queued:${stillQueued.length}`, { stillQueued });
+        reportProtocolIssue({
+          kind: 'unknown',
+          engine: 'claude',
+          detail: `interrupt.still_queued:${stillQueued.length}`,
+          raw: { stillQueued },
+        });
       }
       return;
     }

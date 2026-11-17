@@ -12,7 +12,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
 import { parseContextOverflowError } from '../contextOverflowError';
-import type { CanonicalFrameSink } from '../ir';
+import { classifyInboundFrame, reportProtocolIssues, type CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import type { ClaudeAgentInit } from './claudeAgentInit';
@@ -22,6 +22,7 @@ import type { ClaudeMessageRouter } from './claudeMessageRouter';
 import type { ClaudeSubagents } from './claudeSubagents';
 import { API_ERROR_NOTICE_THRESHOLD, num, readCompactTokens, str } from './claudeWire';
 import type { ClaudeWorkflows } from './claudeWorkflows';
+import { CLAUDE_SYSTEM_SUBTYPE_CATALOG } from './dialect';
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
@@ -108,6 +109,12 @@ export class ClaudeSystemRouter {
   handleSystem(ev: Record<string, unknown>): void {
     const subtype = String(ev.subtype ?? '');
     this.host.captureSession(ev.session_id);
+    if (subtype) {
+      const subClass = classifyInboundFrame(CLAUDE_SYSTEM_SUBTYPE_CATALOG, subtype, ev);
+      if (subClass.result.issues.length > 0) {
+        reportProtocolIssues(subClass.result.issues);
+      }
+    }
     if (subtype === 'command_lifecycle') {
       this.host.controlPlane.handleCommandLifecycle(ev);
       return;

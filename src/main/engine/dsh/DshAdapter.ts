@@ -83,6 +83,8 @@ import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
+import { classifyInboundFrame, decodeResult } from '../ir';
+import { DSH_TURN_END_REASON_CATALOG } from './dialect';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { BackgroundLedger } from '../backgroundLedger';
 import { DshSubagentBackground } from './DshSubagentBackground';
@@ -1421,7 +1423,9 @@ export class DshAdapter
         return;
       case 'unknown':
         // 快照 records 里的未知事件（实时路径的未知帧已由 host 侧记账）。
-        compatAudit.record('dsh', 'unknown-event', evt.frameType, evt.raw);
+        this.kernel.applyDecodeResult(
+          decodeResult([], [{ kind: 'unknown', engine: 'dsh', detail: evt.frameType, raw: evt.raw }]),
+        );
         return;
     }
   }
@@ -1447,10 +1451,14 @@ export class DshAdapter
       // fork 会话回放都记一条 `turn/end:unknown-reason` 审计噪声。
       case 'forked':
         return this.turnHadError ? 'error' : 'end_turn';
-      default:
-        // 未知终止原因（协议漂移）：按正常收尾，证据入账。
-        compatAudit.record('dsh', 'unknown-event', 'turn/end:unknown-reason', evt);
+      default: {
+        // 未知终止原因（协议漂移）：按正常收尾，证据经 IR 协议问题通道入账。
+        const cls = classifyInboundFrame(DSH_TURN_END_REASON_CATALOG, evt.reason, evt, {
+          issueDetail: 'turn/end:unknown-reason',
+        });
+        this.kernel.applyDecodeResult(cls.result);
         return this.turnHadError ? 'error' : 'end_turn';
+      }
     }
   }
 

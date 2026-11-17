@@ -66,6 +66,7 @@ import {
 import { planAcpPermission } from '../acp/acpPermission';
 import { acpSessionUpdateKind, dispatchAcpSessionUpdate } from '../acp/acpSession';
 import { resolveAntigravityModelId, resumeOrLoadAntigravitySession } from './antigravityAcp';
+import { emitAntigravityUnknownSessionUpdate, emitAntigravityUnknownStopReason } from './dialect';
 import { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
 import {
   parseAntigravityTaskCompletion,
@@ -1018,7 +1019,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
           return;
         }
         if (decision.kind === 'unknown') {
-          compatAudit.record('antigravity', 'unknown-event', 'unknown prompt stopReason', decision.stopReason);
+          emitAntigravityUnknownStopReason(decision.stopReason, this.kernel);
           // 字面量保持紧贴 `code:`：`turnRetry.engineCodes` 靠 `code: '<id>'` 扫描冻结表，
           // 写成三元会让该码从表里消失（进而触发「表里残留」假红）。
           this.turnError = {
@@ -1450,7 +1451,7 @@ export class AntigravityAdapter implements EngineAdapter, CommandCatalogAware, C
         if (title) this.kernel.ingest({ kind: 'session.meta', patch: { title } });
       },
       onUnknown: (unknownKind, raw) =>
-        compatAudit.record('antigravity', 'unknown-event', `session-update:${unknownKind ?? 'missing'}`, raw),
+        emitAntigravityUnknownSessionUpdate(unknownKind, raw, this.kernel),
     });
   }
 
