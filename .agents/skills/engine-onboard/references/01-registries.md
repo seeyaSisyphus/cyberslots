@@ -14,15 +14,17 @@
 **新引擎接入时，能改成 `Record<EngineId, X>` / `satisfies Record<EngineId, X>` 的声明点一律改**
 （把「记得填」变成「不填编译不过」）。这比补测试更根本。
 
+## 声明式收敛主入口（优先进 Manifest / Plugin，禁止散落硬编码）
+
+- `src/shared/engines/<id>.manifest.ts`（`ENGINE_MANIFESTS`，仅允许 `import type`，受 R2 纯净性守卫）—— 引擎显示名、层级、权限/模型/思考深度策略、斜杠策略、子代理语法、能力文案键的**单一声明契约**。
+- `src/main/engine/plugins/<id>.plugin.ts`（`ENGINE_PLUGINS`）—— 主进程适配器构造、CLI 更新规格、effort provider、trust 驱动、原生压缩/文件级 fork 处理器。
+- UI 与共享路由消费 `ENGINE_MANIFESTS`（`check-engine-literals` 守卫 UI 字面量归零，`npm run engine:onboard:inventory` 守卫 `Record<EngineId>` 注册面不扩张）。
+
 ## 编译期已强制的面
 
-- `ENGINE_LABELS`（`src/shared/types.ts`）—— 显示名单一真源，**双端共用**（移动端 4 份手写拷贝
-  已在 2026-09 收敛，别再抄）。
-- `MCP_TOOL_SUPPORT`（同上）—— browser/computer 注入面矩阵；**与 `buildAdapter` 的
-  `logDegraded` 分支必须同步**。
-- `PLAN_MODE_SUPPORT`（同上）—— Plan 轴支持位；`false` 时 UI 整行隐藏（不是置灰）。
-- `EngineConfigsSnapshot` / `engineAvailability` / `ENGINE_HINT_KEYS` —— 设置快照、可用性、提示文案键。
-
+- `ENGINE_MANIFESTS` / `ENGINE_PLUGINS` / `ENGINE_CAPABILITIES` —— 漏增引擎即 `npm run typecheck` 编译报错。
+- `ENGINE_LABELS`（`src/shared/types.ts`，由 manifest 投影）—— 显示名单一真源，**双端共用**。
+- `MCP_TOOL_SUPPORT` / `PLAN_MODE_SUPPORT` / `EngineConfigsSnapshot` / `engineAvailability` / `ENGINE_HINT_KEYS` —— 与 `buildAdapter` 的 `logDegraded` 分支保持同步。
 ## 靠门禁兜住的面（漏了不报错，是**静默兜底**的高发区）
 
 ### 注册层

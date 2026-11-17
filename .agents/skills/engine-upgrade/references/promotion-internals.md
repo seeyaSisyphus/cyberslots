@@ -21,4 +21,9 @@
   2. 将旧 live 版本归档到 `test/snapshots/_archive/<engine>/<version>/`。
   3. 写入候选 `wire.jsonl`、`snapshot.json`（保留真实 `recordedAt`）与 staging 验证后的 `expected.json` 到 live 目录。
   4. 更新 `scripts/engine-certification-ledger.json`（记录 `recordedAt`、场景集与代码 `revision`）及 `src/shared/engineCertification.ts` 清单。
-  5. 运行 `test/engineCertification.snapshots.test.ts` 与回滚兼容检查，确保三向账本自洽。
+  5. 运行 `test/engineCertification.snapshots.test.ts`、`test/snapshot/productionComposition.smoke.test.ts` 与回滚兼容检查，确保三向账本与真实组合根装配自洽。
+
+## 4. 运行时外部升级防线与分层门禁
+- **二进制指纹失效**：`src/main/engine/cliVersionProbe.ts` 通过 `binaryStatFingerprint`（`realpath + mtimeMs + size`）识别外部终端静默覆盖 CLI，安装完成同时调 `invalidateAllCliVersionProbes()`，确保长驻进程立即重探能力而不依赖重启。
+- **非阻断兼容告警**：未认证版本或解码器产出的 `ProtocolIssue`（`unknown` / `schema-drift` / `parse-fail`）经 `protocolIssue.ts` 汇总至 `compatAudit` 并推渲染层 `EngineCompatBanner` 非阻断横幅。
+- **分层门禁调度**：运行 `node scripts/run-gates.mjs engine-upgrade --engine <id>` 按引擎层级并行触发 `decoder` / `replay` / `productionComposition` smoke / `conformance` 门禁及各项静态守卫（`engine:compat:guard`、`engine:lifecycle:guard`、`engine:contract-binding`）。

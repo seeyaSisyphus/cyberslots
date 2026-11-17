@@ -23,9 +23,9 @@ npm run engine:doctor -- --status --engine <id>
 
 | 层 | 回答问题 | 真值来源 | 禁止 |
 | --- | --- | --- | --- |
-| 版本因果 | 是否上游版本变化导致 | `npm run engine:protocol:diff -- --engine <id> --from <old> --to <new>` | 仅看单次录制字段增减反推 |
-| 运行时能力 | 适配器能否稳定消费新 wire | 真实适配器驱动回放 + `engine-candidate-eval` | 拿 `structural:false` 当用户无感 |
-| 用户可见 | 卡片/提问/审批/子代理外观 | Staging 重算后的 `expected.json` diff | 以不报错替代外观审阅 |
+| 版本因果 | 是否上游版本变化导致 | `npm run engine:protocol:diff -- --engine <id> --from <old> --to <new>`；运行时由 `cliVersionProbe`（含 `binaryStatFingerprint`）探测漂移 | 仅看单次录制字段增减反推或永久缓存旧版本 |
+| 运行时能力 | 适配器能否稳定消费新 wire | 真实适配器驱动回放 + `engine-candidate-eval` + `production-composition` 冒烟 | 拿 `structural:false` 当用户无感 |
+| 用户可见 | 卡片/提问/审批/子代理外观 + 兼容告警条 | Staging 重算后的 `expected.json` diff + `ProtocolIssue` / `EngineCompatBanner` 校验 | 以不报错替代外观审阅或静默吞未知帧 |
 
 ## 2. 标准化跃迁流
 
@@ -38,7 +38,7 @@ npm run engine:doctor -- --status --engine <id>
    ```
 3. 分流定级（若版本号未变且 `--status` 为 `CLEAN` 则无需跃迁，直接收尾）：
    - **Class A（纯加性扩展）**：只新增未见帧/字段、既有回放与能力面无退化 → 走 S2 录制与方差校准确认无退化，**默认零生产代码改动**，直达 S4 凭 `probe` 证据晋级。
-   - **Class B（字段/帧方言变化）**：协议通道与能力面不变，仅字段名或帧形态漂移 → 进入 S3 **只改目标引擎 `*WireDecoder.ts` 纯映射层**与 Staging 夹具（不改状态机/生命周期/UI），重跑验证后晋级。
+   - **Class B（字段/帧方言变化）**：协议通道与能力面不变，仅字段名或帧形态漂移 → 进入 S3 **只改目标引擎 `*WireDecoder.ts` 纯映射层**（返回 `{ intents, issues }`，严禁静默 `default: return []` 吞帧）与 Staging 夹具（不改状态机/生命周期/UI），重跑验证后晋级。
    - **Class C（新能力/传输/认证变化）**：涉及新能力、传输通道、鉴权或跨层状态机变更 → **交接 `engine-onboard`**。
 
 ### S2 Pre-flight 与候选录制取证
@@ -60,7 +60,7 @@ npm run engine:doctor -- --engine <id> --evaluate --fail-on-verdict
 node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --classify
 ```
 
-- `BLOCKING` / 方言变化（字段改名或帧结构漂移，但不涉新能力/传输/状态机）→ 根据真实 wire **仅调整目标引擎 `*WireDecoder.ts` 纯映射层**，并向 Staging 候选目录补齐测试，不得直接改 live 基线或扩散到生命周期/UI。
+- `BLOCKING` / 方言变化（字段改名或帧结构漂移，但不涉新能力/传输/状态机）→ 根据真实 wire **仅调整目标引擎 `*WireDecoder.ts` 纯映射层**（通过 `ProtocolIssue` 显式上报 `unknown` / `schema-drift` / `unsupported` / `parse-fail` / `safe-ignore`），并向 Staging 候选目录补齐测试，不得直接改 live 基线或扩散到生命周期/UI。
 - `REVIEW`（仅值变化或搬家）→ 人工审阅用户可见变化，写明「用户后果 + 判定依据 + 证据路径」。
 
 ### S4 单写口原子晋级（唯一写 live 通道）
@@ -74,19 +74,22 @@ npm run engine:doctor -- --engine <id> --candidate <candidateDir> --promote --wr
 ```
 
 - 本命令在隔离 Staging 目录重算并校验 `expected.json`，随后原子完成「旧 live 归档 → 新三件套落盘 → `engine-certification-ledger.json` → `src/shared/engineCertification.ts`」同步与回滚自检；任何一步失败全量回滚。
-- 晋级后运行回归复核：`npx vitest run test/engineCertification.snapshots.test.ts` 与对应引擎 replay 测试。
-
+- 晋级后运行回归复核与分层升级门禁：
+  ```bash
+  npx vitest run test/engineCertification.snapshots.test.ts test/snapshot/productionComposition.smoke.test.ts
+  node scripts/run-gates.mjs engine-upgrade --engine <id>
+  ```
 ### S5 受控升级闸门（应用侧固定顺序）
 
-认证闸 → 忙闸复查 → 停引擎 → 安装 → 作废缓存 → 回读版本 → 装后闸。
-- `allowUncertified` 仅本次放行，不落盘、不回滚；回滚仅限破坏性阶段失败且精确回退源版本。
+认证闸 → 忙闸复查 → 停引擎 → 安装 → 作废缓存（`invalidateAllCliVersionProbes`，含 `binaryStatFingerprint` 重检）→ 回读版本 → 装后闸。
+- `allowUncertified` 仅本次放行，不落盘、不回滚；外部静默升级后由指纹漂移与 `EngineCompatBanner` / `ProtocolIssue` 非阻断告警提示，不硬拦截正常会话。
+- 回滚仅限破坏性阶段失败且精确回退源版本。
 
 ### S6-S7 冒烟与收尾（证据三件套）
 
 1. **验收证据**：定向测试与检查通过记录（未实测真机须明示「待用户实测」+ 最小复现步骤；只跑定向须写「未跑全量」）。
 2. **改动面约束**：改动列表 ⊆ `scope:check` 允许面（严禁修改 `docs/**` 或回退其他会话改动）。
-3. **终态门禁**：最新一版代码上的 `npm run typecheck`、`npm run verify:artifacts` 与相关 replay 测试全绿。
-
+3. **终态门禁**：最新一版代码上的 `npm run typecheck`、`npm run verify:artifacts`、`npm run engine:compat:guard`（新测试零私有旁路，统一用 `adapterTestSeams.ts`）、`npm run engine:lifecycle:guard` 与相关 replay / `production-composition` 测试全绿。
 ## 3. 硬红线
 
 1. **禁止手写或覆盖 live 基线**：禁止手动向 `test/snapshots/<engine>/<scenario>/` 拷贝文件、禁止对 live 树手动执行 `CS_SNAPSHOT=refresh`、禁止用 `engine:evidence --generate --write` 重建已存在台账。
