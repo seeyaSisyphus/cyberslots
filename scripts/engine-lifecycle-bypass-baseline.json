@@ -1,6 +1,19 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-16",
-  "reason": "Phase 1B: complete migration of all active engines onto TurnLifecycleKernel and PureWireDecoder (zero remaining bypass baseline)",
-  "files": {}
+  "updatedAt": "2026-11-17",
+  "reason": "P1.2: 扩展生命周期旁路棘轮至全 IR 事件字面量与未走方言/IR 的 unknown-event 审计",
+  "files": {
+    "src/main/engine/antigravity/antigravityElicitation.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawIrEvent": 1,
+      "fingerprint": "b5cf65ac05f58d40"
+    },
+    "src/main/engine/pi/piUiCard.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawIrEvent": 1,
+      "fingerprint": "65a3cc8ea030cc5e"
+    }
+  }
 }
