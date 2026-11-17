@@ -9,6 +9,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 import type { PermissionMode, UsageInfo } from '@shared/types';
 import { ensureZstdReady, zstdBackend, zstdDecompressFrame } from '../codec/zstdFrames';
+import type { ResolvedProtocolProfile } from '../ir';
 import type { SubagentStream } from '../subagentStream';
 import { breakdownOf, diffBreakdown, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
 import { L } from '../../i18n';
@@ -118,6 +119,7 @@ export interface CodexAdapterOptions {
     env: NodeJS.ProcessEnv;
     shell: boolean;
   }) => ChildProcessWithoutNullStreams;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 export interface PendingApproval {

@@ -7,7 +7,7 @@ import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { antigravityEffortViewForModel } from '../antigravity/antigravityCatalog';
 import { reconcileAntigravityToolHistory } from '../antigravity/antigravityAcp';
 import { resolveAntigravityCli } from '../antigravity/resolveAntigravity';
-import { defineProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked, registryAcpServers } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
@@ -18,6 +18,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   capability: ENGINE_CAPABILITIES.antigravity,
   certification: ENGINE_CERTIFIED_VERSIONS.antigravity,
   protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative' },
     background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'] },
     turnSettlement: { quietWindowMs: 2_000, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
@@ -90,6 +91,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       accountSlot: account.slot,
       credentialIsolated: account.credentialIsolated,
       quota,
+      protocolProfile: resolveProtocolProfile(ANTIGRAVITY_PLUGIN.protocolProfile),
       ...(account.env ? { env: account.env } : {}),
       ...(runtimeWire
         ? {

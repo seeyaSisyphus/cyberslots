@@ -55,6 +55,7 @@ import {
   TurnLifecycleKernel,
   type DialectCensusSnapshot,
   type EmittedEventSink,
+  type ResolvedProtocolProfile,
 } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
@@ -157,6 +158,7 @@ export interface PiAdapterOptions {
   /** 测试注入：CLI 解析（默认 `resolvePiCli`，会读文件系统与系统 Node）。
    *  返回形态恒为「node + cli.js / 原生二进制」，**不经 shell**（契约 408）。 */
   resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[]; entry?: string };
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 /** 本端对 Pi 的会话级思考档台账（`thinking.update` 的 `model` 字段用同一 slug）。 */

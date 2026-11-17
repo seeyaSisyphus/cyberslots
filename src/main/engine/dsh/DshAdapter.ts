@@ -84,7 +84,7 @@ import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
-import { classifyInboundFrame } from '../ir';
+import { classifyInboundFrame, type ResolvedProtocolProfile } from '../ir';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { DSH_SESSION_EVENT_CATALOG } from './dialect';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -206,6 +206,7 @@ export interface DshAdapterOptions {
    *  工具结果里的图片实体要按**引擎真正解析的那个 home** 去读；缺省 = `dshHome()`
    *  （env `DSH_HOME` > `~/.dsh`，与宿主 spawn 引擎时继承的 env 同源）。 */
   dshHome?: string;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 interface DshQuestionFlow {
@@ -405,7 +406,7 @@ export class DshAdapter
     });
     this.bg = new BackgroundLedger(
       { emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }) },
-      { pendingChannel: false },
+      opts.protocolProfile?.background ?? { pendingChannel: false },
     );
     this.railTasks = new DshRailTasks((frame) => this.kernel.ingest(frame));
     this.subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);

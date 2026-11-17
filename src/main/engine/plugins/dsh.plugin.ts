@@ -6,7 +6,7 @@ import { dshNativeCodec } from '../codec/dshCodec';
 import { readDshCompaction } from '../compactionReaders';
 import { buildDshTranscript } from '../dsh/dshTranscript';
 import { resolveDshCliForUpdate } from '../dsh/resolveDsh';
-import { defineProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { catalogEntryBySlug } from '../modelContextWindow';
 import { DSH_TRANSCRIPT_MAX_MESSAGES, DSH_TRANSCRIPT_TAIL_ENTRIES } from '../session/sessionTypes';
 import { defaultCwdResumeBlocked } from './subagentHelpers';
@@ -18,6 +18,7 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   capability: ENGINE_CAPABILITIES.dsh,
   certification: ENGINE_CERTIFIED_VERSIONS.dsh,
   protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative' },
     background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'workflow'] },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true },
@@ -105,6 +106,7 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
       quietResumeFallback,
       unattended: sessionPolicyFor(meta).unattended,
       turnTimeoutMin: settings.engineTurnTimeoutMin,
+      protocolProfile: resolveProtocolProfile(DSH_PLUGIN.protocolProfile),
     }, hosts.dshHost, sink, hosts.dshCatalog);
   },
 };

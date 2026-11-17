@@ -17,7 +17,7 @@ import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
 import { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
-import type { CanonicalFrameSink } from '../ir';
+import type { BackgroundKernelProfile, CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
@@ -68,6 +68,7 @@ export interface CodexSubagentsHost {
   getModelId(): string;
   isDisposed(): boolean;
   requireRpc(): NdjsonRpc;
+  backgroundProfile?: BackgroundKernelProfile;
 }
 
 export class CodexSubagents {
@@ -93,7 +94,7 @@ export class CodexSubagents {
         log: (message, fields) => log.info('engine.codex', message, fields),
       },
       // retiredMax: 0 = 关闭 tombstone：codex 终态按线程 id 锚定（见 BackgroundLedger 注释）。
-      { retiredMax: 0 },
+      host.backgroundProfile ?? { retiredMax: 0 },
     );
   }
 

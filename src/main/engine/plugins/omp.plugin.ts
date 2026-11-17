@@ -5,7 +5,7 @@ import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { OMP_BASE_EFFORTS } from '@shared/types';
 import { ompNativeCodec } from '../codec/ompCodec';
 import { forkOmpTranscript, readOmpCompaction } from '../compactionReaders';
-import { defineProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from '../omp/resumeTarget';
 import { lastOmpVersionError, fetchOmpCatalogCached, resolveOmpCli } from '../ompShared/resolveOmp';
 import { parseOmpUpdateCheck } from '../engineCliUpdateParsers';
@@ -19,6 +19,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
   capability: ENGINE_CAPABILITIES.omp,
   certification: ENGINE_CERTIFIED_VERSIONS.omp,
   protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative' },
     background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', exemptTaskKinds: ['task'], perJobCeilingMs: 30 * 60_000, survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'] },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false },
     usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true },
@@ -107,6 +108,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
         configFiles: ompConfigFilesFor(userDataDir, subagentDefs, OMP_GOAL_OVERLAY_YAML),
         hostMcpServers: hostMcpServers.length ? hostMcpServers : undefined,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
+        protocolProfile: resolveProtocolProfile(OMP_PLUGIN.protocolProfile),
       },
       sink,
     );

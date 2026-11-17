@@ -75,6 +75,7 @@ import {
   decodeOmpUsageFrame,
 } from './ompWireDecoder';
 import {
+  ASYNC_WORK_CEILING_MS,
   type ActiveTurn,
   CONTROL_REQUEST_TIMEOUT_MS,
   type OmpAdapterOptions,
@@ -176,8 +177,17 @@ export class OmpAdapter
       {
         emit: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
         log: (message, fields) => log.debug('engine.omp', message, fields ?? {}),
+        onCeilingExpired: () => {
+          log.warn('engine.omp', 'async work ceiling reached — settled synthetic background key');
+          ompAudit('protocol-mismatch', 'async-work-ceiling', {});
+          this.background.settleBackgroundJobs();
+        },
       },
-      { pendingChannel: false },
+      opts.protocolProfile?.background ?? {
+        pendingChannel: false,
+        exemptTaskKinds: ['task'],
+        perJobCeilingMs: ASYNC_WORK_CEILING_MS,
+      },
     );
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,

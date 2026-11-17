@@ -30,6 +30,7 @@ import {
   toSubagentMeta,
 } from './claudeWire';
 import type { ClaudeDecodedMonitorNotification, ClaudeDecodedSystemEvent } from './claudeWireDecoder';
+import type { BackgroundKernelProfile } from '../ir';
 
 export interface ClaudeSubagentsHost {
   readonly toolCards: ToolCardController;
@@ -45,6 +46,7 @@ export interface ClaudeSubagentsHost {
   cancelOpenMonitorCards: (onCleanIds: (id: string) => void) => void;
   countAliveMonitors: () => number;
   emitBackgroundStatus: (status: BackgroundStatusSnapshot) => void;
+  backgroundProfile?: BackgroundKernelProfile;
   finishTurn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void;
 }
 
@@ -79,7 +81,7 @@ export class ClaudeSubagents {
         emit: (s) => this.host.emitBackgroundStatus(s),
         log: (message, fields) => log.info('engine.claude', message, { sessionId: this.host.getSessionId(), ...fields }),
       },
-      { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
+      this.host.backgroundProfile ?? { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
     );
   }
 

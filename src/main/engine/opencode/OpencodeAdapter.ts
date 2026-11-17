@@ -57,7 +57,7 @@ import type {
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
+import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type {
   CommandCatalogAware,
@@ -135,8 +135,8 @@ export interface OpencodeAdapterOptions {
   turnTimeoutMin?: number;
   /** 多根工作区的其余根目录（走会话级 permission ruleset 预放行）。 */
   extraDirs?: string[];
-  /** 全局子代理配置（OPENCODE_CONFIG_CONTENT 文本 + 指纹）；server 重启生效。 */
   subagentConfig?: { content: string; key: string };
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 /** plan 开关 → opencode agent（逐消息携带，与权限轴正交）。 */
@@ -295,10 +295,7 @@ export class OpencodeAdapter
   /** 服务端命令名拦截表（小写 → 清单原始名）。 */
   private serverCommands = new Map<string, string>();
   /** 后台子代理挂起账本（共享件）。 */
-  private readonly bg = new BackgroundLedger({
-    emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }),
-    log: (m, f) => log.info('engine.opencode', m, f),
-  });
+  private readonly bg: BackgroundLedger;
   /** 自发回合包络标记 + 细分。
    *
    *  `envelopeKind` 决定自发回合收尾时的 `backgroundKind`（压缩 vs 普通任务），
@@ -371,6 +368,13 @@ export class OpencodeAdapter
       },
     });
     this.toolCards = this.kernel.toolCards;
+    this.bg = new BackgroundLedger(
+      {
+        emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }),
+        log: (m, f) => log.info('engine.opencode', m, f),
+      },
+      opts.protocolProfile?.background ?? { pendingChannel: false },
+    );
     this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';

@@ -11,11 +11,10 @@ import type { SubagentTranscriptEntry, ToolCallStatus } from '@shared/types';
 import type { BackgroundTaskKind, BackgroundTaskView } from '@shared/backgroundTask';
 
 import { L } from '../../i18n';
-import { log } from '../../log/logger';
 import type { CanonicalFrameSink } from '../ir';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { SUBAGENT_LINE_MAX } from '../subagentStream';
-import { OMP_ENGINE_ID, ompAudit } from './identity';
+import { OMP_ENGINE_ID } from './identity';
 import {
   ASYNC_WORK_CEILING_MS,
   asyncBackgroundTaskId,
@@ -59,14 +58,10 @@ export class OmpBackgroundJobs {
   private readonly bgTaskSigs = new Map<string, string>();
   /** 已上报后台任务 rail 的异步作业 taskId（bash/eval 等非 task 型）。 */
   private readonly bgAsyncTaskIds = new Set<string>();
-  /** 本适配器登记过的后台账 key。 */
-  private readonly bgKeys = new Set<string>();
   /** 已扫描 `<task-result>` 的工具文本长度。 */
   private readonly resultScanLens = new Map<string, number>();
   /** `agent_end.awaitingAsyncWork` 合成 key 的代级。 */
   private asyncGen = 0;
-  /** `rpc:async:<gen>` 合成 key 的绝对生命周期上界定时器。 */
-  private asyncWorkCeilingTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly host: OmpBackgroundJobsHost) {}
 
@@ -97,7 +92,7 @@ export class OmpBackgroundJobs {
         const state = str(async.state);
         const type = str(async.type);
         if (state === 'running') {
-          this.registerBackgroundJob(this.asyncTaskId(jobId), type);
+          this.registerBackgroundJob(this.asyncTaskId(jobId), type, type);
           if (type !== undefined) {
             this.ensureAsyncBackgroundTask(jobId, type, {
               ...(ctx.toolCallId !== undefined ? { toolCallId: ctx.toolCallId } : {}),
@@ -105,7 +100,7 @@ export class OmpBackgroundJobs {
             });
           }
         } else {
-          this.settleBackgroundJob(this.asyncTaskId(jobId), type);
+          this.settleBackgroundJob(this.asyncTaskId(jobId), type, type);
           this.settleAsyncBackgroundTask(jobId, state);
         }
       }
@@ -124,10 +119,10 @@ export class OmpBackgroundJobs {
         const id = str(job.id);
         if (!id) continue;
         const type = str(job.type);
-        if (type === 'task' || this.host.findViewByEngineId(id)) continue;
+        if (this.host.bgLedger.isKindExempt(type) || this.host.findViewByEngineId(id)) continue;
         const status = str(job.status);
         if (status === undefined || status === 'running') continue;
-        this.settleBackgroundJob(this.asyncTaskId(id), type);
+        this.settleBackgroundJob(this.asyncTaskId(id), type, type);
         this.settleAsyncBackgroundTask(id, status);
       }
     }
@@ -153,54 +148,40 @@ export class OmpBackgroundJobs {
       : subagentBackgroundTaskId(view);
   }
 
-  registerBackgroundJob(key: string, title?: string): void {
+  registerBackgroundJob(key: string, title?: string, taskKind?: string, ceilingMs?: number): void {
     if (this.host.bgLedger.isAlive(key)) return;
-    if (this.host.bgLedger.register(key, title !== undefined ? { title } : undefined)) this.bgKeys.add(key);
+    this.host.bgLedger.register(key, {
+      ...(title !== undefined ? { title } : {}),
+      ...(taskKind !== undefined ? { taskKind } : {}),
+      ...(ceilingMs !== undefined ? { ceilingMs } : {}),
+    });
   }
 
   registerAsyncWork(): void {
-    this.registerBackgroundJob(`rpc:async:${this.asyncGen}`);
-    if (this.asyncWorkCeilingTimer) return;
-    if (ASYNC_WORK_CEILING_MS <= 0) return;
-    this.asyncWorkCeilingTimer = setTimeout(() => {
-      this.asyncWorkCeilingTimer = undefined;
-      if (this.host.bgLedger.alive === 0) return;
-      log.warn('engine.omp', 'async work ceiling reached — settled synthetic background key', {
-        asyncGen: this.asyncGen,
-      });
-      ompAudit('protocol-mismatch', 'async-work-ceiling', { asyncGen: this.asyncGen });
-      this.settleBackgroundJobs();
-    }, ASYNC_WORK_CEILING_MS);
-    this.asyncWorkCeilingTimer.unref?.();
+    this.registerBackgroundJob(`rpc:async:${this.asyncGen}`, undefined, 'rpc-async', ASYNC_WORK_CEILING_MS);
   }
 
-  settleBackgroundJob(key: string, title?: string): void {
-    this.bgKeys.delete(key);
-    this.host.bgLedger.settle({ key, onUnderflow: 'ignore', ...(title !== undefined ? { title } : {}) });
+  settleBackgroundJob(key: string, title?: string, taskKind?: string): void {
+    this.host.bgLedger.settle({
+      key,
+      onUnderflow: 'ignore',
+      ...(title !== undefined ? { title } : {}),
+      ...(taskKind !== undefined ? { taskKind } : {}),
+    });
   }
 
   settleBackgroundJobs(opts?: { keepLiveAsyncJobs?: boolean }): void {
-    this.clearAsyncWorkCeiling();
-    for (const key of [...this.bgKeys]) {
-      if (opts?.keepLiveAsyncJobs && this.bgAsyncTaskIds.has(key)) continue;
-      this.settleBackgroundJob(key);
-    }
+    this.host.bgLedger.settleMatching(
+      (key) => !(opts?.keepLiveAsyncJobs && this.bgAsyncTaskIds.has(key)),
+    );
     this.asyncGen += 1;
   }
 
   resetBackgroundLedger(): void {
-    this.clearAsyncWorkCeiling();
-    this.bgKeys.clear();
     this.bgTaskSigs.clear();
     this.bgAsyncTaskIds.clear();
     this.asyncGen += 1;
     this.host.bgLedger.rollback();
-  }
-
-  clearAsyncWorkCeiling(): void {
-    if (!this.asyncWorkCeilingTimer) return;
-    clearTimeout(this.asyncWorkCeilingTimer);
-    this.asyncWorkCeilingTimer = undefined;
   }
 
   clearScanLens(toolCallId?: string): void {
@@ -213,12 +194,10 @@ export class OmpBackgroundJobs {
   }
 
   clearAll(): void {
-    this.clearAsyncWorkCeiling();
     this.resultScanLens.clear();
     this.bgTaskSigs.clear();
     this.bgAsyncTaskIds.clear();
   }
-
   private subagentLinkToolCallId(view: SubagentView): string | undefined {
     return view.cardId.startsWith('subagent:') ? undefined : view.cardId;
   }

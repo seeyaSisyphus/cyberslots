@@ -45,7 +45,7 @@ import type {
   EngineAdapter,
   PromptPreparable,
 } from '../EngineAdapter';
-import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
+import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
@@ -220,6 +220,7 @@ export interface AntigravityAdapterOptions {
   probeVersion?: (explicitPath?: string) => string | undefined;
   resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 export class AntigravityAdapter
@@ -346,15 +347,21 @@ export class AntigravityAdapter
     });
     this.quota = opts.quota ?? NOOP_QUOTA_CLASSIFIER;
     this.selfResumedQuiet = new SelfResumedQuiet(opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS);
+    const bgProfile = opts.protocolProfile?.background;
     this.background = new BackgroundLedger(
       {
         emit: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
         log: (msg, fields) => log.info('engine.antigravity', msg, fields),
       },
-      {
-        pendingChannel: true,
-        pendingTtlMs: opts.backgroundPendingTimeoutMs ?? ANTIGRAVITY_BG_PENDING_TIMEOUT_MS,
-      },
+      bgProfile
+        ? {
+            ...bgProfile,
+            pendingTtlMs: opts.backgroundPendingTimeoutMs ?? bgProfile.pendingTtlMs,
+          }
+        : {
+            pendingChannel: true,
+            pendingTtlMs: opts.backgroundPendingTimeoutMs ?? ANTIGRAVITY_BG_PENDING_TIMEOUT_MS,
+          },
     );
     this.bgCommands = new AntigravityBackgroundCommandTracker({
       background: this.background,

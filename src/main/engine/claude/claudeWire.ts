@@ -21,6 +21,7 @@ import { normalizeSkillProposals } from '@shared/skillProposal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import type { SteerCancelResult } from '../EngineAdapter';
+import type { ResolvedProtocolProfile } from '../ir';
 import type { SubagentStream } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import {
@@ -190,6 +191,7 @@ export interface ClaudeAdapterOptions {
     env: NodeJS.ProcessEnv;
     shell: boolean;
   }) => ChildProcessWithoutNullStreams;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 export interface PendingPermission {

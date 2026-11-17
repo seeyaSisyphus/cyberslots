@@ -7,7 +7,7 @@ import type { ToolCallStatus } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { BackgroundLedger } from '../backgroundLedger';
-import type { CanonicalFrameSink } from '../ir';
+import type { BackgroundKernelProfile, CanonicalFrameSink } from '../ir';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import {
   decodeKapSubagentCancelFrame,
@@ -77,6 +77,7 @@ export interface KapSubagentEventsHost {
   applyTaskFrame(task: TranscriptTask, meta: Parameters<KapTranscriptIngress['applyTaskFrame']>[1]): void;
   applyTaskList(ownerAgentId: string, entries: TranscriptTask[], rejected: string[]): void;
   addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }): void;
+  backgroundProfile?: BackgroundKernelProfile;
 }
 
 export class KapSubagentEvents {
@@ -104,7 +105,7 @@ export class KapSubagentEvents {
         log: (message, fields) =>
           log.warn('engine.kimi', message, { sessionId: this.host.getSessionId(), ...fields }),
       },
-      { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
+      this.host.backgroundProfile ?? { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
     );
     this.towerBackground = new TowerBackground({
       bg: this.bg,

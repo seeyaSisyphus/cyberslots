@@ -239,6 +239,7 @@ export class ClaudeAdapter
       cancelOpenMonitorCards: (onCleanIds) => this.workflows.cancelOpenMonitorCards(onCleanIds),
       countAliveMonitors: () => this.workflows.countAliveMonitors(),
       emitBackgroundStatus: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
+      backgroundProfile: opts.protocolProfile?.background,
       finishTurn: (stopReason, startedAt, usage, durationMs) => this.finishTurn(stopReason, startedAt, usage, durationMs),
     });
 

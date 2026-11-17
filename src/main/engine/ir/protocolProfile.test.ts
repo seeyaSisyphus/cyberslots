@@ -18,7 +18,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     expect(ids).toHaveLength(8);
     for (const id of ids) {
       const resolved = resolvePluginProtocolProfile(id);
-      expect(resolved?.kernels.background).toBe('legacy');
+      expect(resolved?.kernels.background).toBe('authoritative');
       expect(resolved?.turnSettlement.quietWindowMs).toBeGreaterThan(0);
     }
 

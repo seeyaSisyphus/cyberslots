@@ -4,7 +4,7 @@ import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import { defineProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { piEffortsForModel } from '../pi/piCatalog';
 import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli } from '../pi/resolvePi';
 import { mergeSystemPrompt } from '../systemPromptSeed';
@@ -17,6 +17,7 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   capability: ENGINE_CAPABILITIES.pi,
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
   protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative' },
     background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [] },
     turnSettlement: { supportsSpontaneousTurns: false, spontaneousStopReason: 'end_turn', continuationFlagMode: 'none', supportsNoOpReplayGuard: false },
     usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
@@ -70,6 +71,7 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
         mcpServers: mcpServers.length ? mcpServers : undefined,
         unattended: sessionPolicyFor(meta).unattended,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
+        protocolProfile: resolveProtocolProfile(PI_PLUGIN.protocolProfile),
         ...(runtimeWire ? { createChannel: createPiRuntimeTap(runtimeWire) } : {}),
       },
       sink,

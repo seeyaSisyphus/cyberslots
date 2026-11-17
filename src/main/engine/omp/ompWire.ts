@@ -23,6 +23,7 @@ import type { BackgroundTaskStatus } from '@shared/backgroundTask';
 
 import { L } from '../../i18n';
 import { DEFAULT_TURN_WATCHDOG_MIN } from '../turnWatchdog';
+import type { ResolvedProtocolProfile } from '../ir';
 import { OMP_FRAME_CATALOG, OMP_UI_REQUEST_CATALOG } from './dialect';
 import type { ToolCardContentInput } from '../toolCard';
 import type { SubagentStream } from '../subagentStream';
@@ -160,6 +161,7 @@ export interface OmpAdapterOptions {
   /** 宿主工具（MCP server）清单。 */
   hostMcpServers?: HostMcpServerSpec[];
   createTransport?: OmpTransportFactory;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 /** `provider/modelId` → `{provider, modelId}`（首个 `/` 切分）。 */

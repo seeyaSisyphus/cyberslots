@@ -3,7 +3,7 @@ import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { opencodeNativeCodec } from '../codec/opencodeCodec';
-import { defineProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { catalogEntryBySlug } from '../modelContextWindow';
 import { resolveOpencodeCli } from '../opencode/resolveOpencode';
 import { buildOpencodeGlobalSubagentConfig, defaultCwdResumeBlocked } from './subagentHelpers';
@@ -15,6 +15,7 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
   capability: ENGINE_CAPABILITIES.opencode,
   certification: ENGINE_CERTIFIED_VERSIONS.opencode,
   protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative' },
     background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'] },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true, supportsNegativeResetDetection: true },
@@ -85,6 +86,7 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
         turnTimeoutMin: settings.engineTurnTimeoutMin,
         extraDirs: extraRoots,
         subagentConfig: buildOpencodeGlobalSubagentConfig(settings),
+        protocolProfile: resolveProtocolProfile(OPENCODE_PLUGIN.protocolProfile),
       },
       hosts.opencodeHost,
       hosts.opencodeHub,

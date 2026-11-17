@@ -46,7 +46,7 @@ import type {
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
+import { TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
 import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
@@ -174,8 +174,8 @@ export interface KimiKapAdapterOptions {
   turnTimeoutMin?: number;
   /** REST 传输接缝（默认全局 fetch）：运行期 wire 采集/测试注入用，语义与 fetch 同。 */
   fetchImpl?: typeof fetch;
-  /** WS 构造接缝（默认 `new WebSocket`）：同上；返回对象只需具备 on/send/close。 */
   createWebSocket?: KimiWireSocketFactory;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 
@@ -445,6 +445,7 @@ export class KimiKapAdapter
       applyTaskList: (ownerAgentId, entries, rejected) =>
         this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected),
       addStepUsage: (u, opts) => this.eventStream.addStepUsage(u, opts),
+      backgroundProfile: opts.protocolProfile?.background,
     });
     this.eventStream = new KapEventStream(
       {

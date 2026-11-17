@@ -88,6 +88,8 @@ export {
   createLegacyKernelModes,
   defineProtocolProfile,
   resolveProtocolProfile,
+  type BackgroundKernelProfile,
+  type CompactionKernelProfile,
   type KernelId,
   type KernelMode,
   type ProtocolProfile,
@@ -101,3 +103,15 @@ export {
   type TurnSettlementKernelProfile,
   type UsageKernelProfile,
 } from './protocolProfile';
+export {
+  createInitialBackgroundState,
+  reduceBackgroundKernel,
+  type BackgroundCeilingExpiredInfo,
+  type BackgroundKernelState,
+  type BackgroundKernelStepResult,
+  type BackgroundLiveEntry,
+  type BackgroundSnapshotItem,
+  type BackgroundStatusChange,
+  type BackgroundStatusConclusion,
+  type ExtendedBackgroundEvidence,
+} from './backgroundKernel';
