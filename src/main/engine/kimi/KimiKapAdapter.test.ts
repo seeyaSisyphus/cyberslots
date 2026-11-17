@@ -3900,17 +3900,18 @@ describe('KimiKapAdapter v1 subscribe / 2s response 看护（B2/B3/M7）', () =>
   });
 
   it('2.5.x 低于 2.6 baseline → refreshWireProfile 明确抛出版本错误', async () => {
-    const { adapter } = makeEventAdapter();
-    const host = {
-      fetchServerMeta: async () => ({
-        serverVersion: '2.5.2',
-        serverId: 'srv-old',
-        startedAt: '2026-10-30T00:00:00.000Z',
-        capabilities: {},
-        fetchedAt: Date.now(),
-      }),
-    } as unknown as KapServerHost;
-    (adapter as unknown as { opts: { host: KapServerHost } }).opts.host = host;
+    const host = new (class extends KapServerHost {
+      override async fetchServerMeta(): Promise<KapServerMeta> {
+        return {
+          serverVersion: '2.5.2',
+          serverId: 'srv-old',
+          startedAt: '2026-10-30T00:00:00.000Z',
+          capabilities: {},
+          fetchedAt: Date.now(),
+        };
+      }
+    })();
+    const adapter = new KimiKapAdapter({ host, cwd: '.' }, () => undefined);
     const internals = adapter as unknown as {
       refreshWireProfile(server: { origin: string; token: string; gen: number }, reason: 'start'): Promise<boolean>;
     };
