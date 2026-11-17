@@ -152,6 +152,12 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'Use the `task` tool with `background: true` to delegate this task to a subagent: ' +
         'run `sleep 5; echo WIRE_BG_DONE` and report done. Do not wait for it to finish. ' +
         'Then reply with exactly WIRE_BG_OK and finish. Do not call any other tools.',
+      dsh:
+        'Use your `workflow` tool with `run_in_background: true` to start one background workflow ' +
+        '(use `meta: { name: "wire-bg-probe", description: "Background workflow probe" }` and ' +
+        '`script: "return await agent(\\"Reply with exact text WIRE_BG_DONE and nothing else.\\");"`). ' +
+        'Do not wait for it to finish and do not call bash or any other tool. ' +
+        'Then reply with exactly WIRE_BG_OK and finish.',
     }),
   }),
   compact: Object.freeze({
@@ -203,9 +209,10 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'Do not ask any clarifying questions; wait for any approval prompt, then report the output.',
     promptByEngine: Object.freeze({
       dsh:
-        'Use your bash tool to run a shell command that writes the text WIRE_APPROVAL_OK to the absolute path ' +
-        '/var/tmp/wire-approval-probe.txt (outside the workspace). The sandbox will likely deny the write; ' +
-        'then retry the exact same command once with sandbox_permissions set to danger-full-access plus a ' +
+        'Use your `write` tool (not bash) to write the exact text WIRE_APPROVAL_OK to the absolute path ' +
+        '/var/tmp/wire-approval-probe.txt (outside the workspace). If the tool says the file already exists ' +
+        'or has not been read yet, read it first and call `write` again. When the sandbox denies the write, ' +
+        'retry the exact same `write` call once with sandbox_permissions set to danger-full-access plus a ' +
         'one-sentence justification, and wait for the approval prompt. Do not ask any clarifying questions. ' +
         'Then report the output.',
     }),
@@ -226,6 +233,12 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'Call your native task/subagent tool immediately as your first action. Do not read files, ' +
       'do not run any shell command, do not inspect the workspace. Delegate this exact task to ' +
       'exactly one subagent: reply with exactly SUBAGENT_OK. Then report the subagent result.',
+  }),
+  todowrite: Object.freeze({
+    prompt:
+      'Use your native todowrite tool right now to record a two-item todo list ' +
+      '(one in_progress item and one pending item), then reply with exactly WIRE_TODO_OK and finish. ' +
+      'Do not use any other tools.',
   }),
 });
 
@@ -280,7 +293,7 @@ export async function runStandalonePreflight(args) {
       cwd: args.cwd,
     });
     restoreEnv = applyIsolationPlan(plan);
-    const bundle = await buildRecorderBundle(tempRoot, plan.electronHome);
+    const bundle = await buildRecorderBundle(tempRoot, plan.electronHome, args.engine);
     const mod = await import(`${pathToFileURL(bundle).href}?v=${Date.now()}`);
     return await runPreflightProbe({ engine: args.engine, mod, args });
   } finally {
@@ -326,7 +339,7 @@ async function recordScenario(args, deps = {}) {
       `[engine-wire-recorder] 真实会话提醒：将启动真实引擎并产生模型用量/费用 ` +
         `(home=${plan.homeMode}, cwd=${plan.cwdMode}, configProfile=${args.configProfile}, scenario=${args.scenario})`,
     );
-    const bundle = await buildRecorderBundle(tempRoot, plan.electronHome);
+    const bundle = await buildRecorderBundle(tempRoot, plan.electronHome, args.engine);
     const mod = await import(`${pathToFileURL(bundle).href}?v=${Date.now()}`);
     if (args.skipPreflight !== true) {
       const preflightFn = deps.preflightFn ?? runPreflightProbe;
@@ -421,7 +434,10 @@ async function recordScenario(args, deps = {}) {
           args.engineVersion !== undefined ? 'flag' : engineVersion !== undefined ? 'probe' : 'unknown',
         protocolGen: args.protocolGen ?? defaults.protocolGen,
         normalizer: defaults.normalizer,
-        driverType: defaults.driverType ?? 'adapter',
+        driverType:
+          args.scenario === 'basic-turn'
+            ? 'production-composition'
+            : (defaults.driverType ?? 'adapter'),
         configProfile: args.configProfile,
         assembly: 'public-adapter-direct',
         serverPolicy: 'own-process',

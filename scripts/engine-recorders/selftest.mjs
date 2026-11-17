@@ -203,7 +203,7 @@ export async function runSelftest(options = {}) {
     });
 
     await check('脱敏白名单：旧引擎空集逐字节不变；新引擎结构键保真、answers 键假名化', () => {
-      // 固定样例快照：dsh/kimi/omp 的 preserveKeys 为空集，脱敏结果必须与本次改动前
+      // 固定样例快照：dsh/omp 的 preserveKeys 为空集，脱敏结果必须与本次改动前
       // 逐字节一致（否则旧引擎录制产物会被白名单改动静默改写）。
       const sample = {
         headers: { Authorization: 'Bearer SECRET_AUTH', 'Content-Type': 'application/json; charset=utf-8' },
@@ -235,9 +235,48 @@ export async function runSelftest(options = {}) {
         JSON.stringify(sanitizeForWire(sample, { pathTokens })) === legacyReference,
         '空 preserveKeys 下同一 payload 的脱敏结果与改动前不一致（旧引擎产物被污染）',
       );
-      for (const engine of ['dsh', 'kimi', 'omp']) {
+      for (const engine of ['dsh', 'omp']) {
         assert(engineDefaults(engine).preserveKeys.length === 0, `${engine} 的 preserveKeys 必须是空集`);
       }
+      // kimi Conversation v1（2.6.2）：结构键与 tool_call.name / item.updated.set.name 保真，正文与非工具名照旧脱敏
+      const kimiConv = sanitizeForWire(
+        {
+          type: 'item.ended',
+          turn_id: 't1',
+          item: {
+            type: 'tool_call',
+            item_id: 't1.0',
+            name: 'Shell',
+            stage: 'executing',
+            status: 'ended',
+            outcome: 'completed',
+            input: { command: 'echo SECRET' },
+          },
+        },
+        { pathTokens, preserveKeys: engineDefaults('kimi').preserveKeys },
+      );
+      assert(kimiConv.item.item_id === 't1.0', 'kimi item_id 必须保真');
+      assert(kimiConv.item.name === 'Shell', 'kimi tool_call.name 必须保真');
+      assert(kimiConv.item.stage === 'executing' && kimiConv.item.outcome === 'completed', 'kimi stage/outcome 必须保真');
+      assert(String(kimiConv.item.input.command).startsWith('<text:length='), 'kimi 工具参数正文必须脱敏');
+      const kimiUserMsg = sanitizeForWire(
+        {
+          type: 'user_message',
+          item_id: 'u1',
+          placement: 'steer',
+          prompt_ids: ['prompt_1'],
+          text: 'secret prompt',
+          attachments: [{ kind: 'file', name: 'secret.txt', ordinal: 1 }],
+        },
+        { pathTokens, preserveKeys: engineDefaults('kimi').preserveKeys },
+      );
+      assert(kimiUserMsg.placement === 'steer' && kimiUserMsg.prompt_ids[0] === 'prompt_1', 'kimi placement/prompt_ids 必须保真');
+      assert(String(kimiUserMsg.attachments[0].name).startsWith('<text:length='), 'attachment.name 必须仍脱敏');
+      const kimiDelta = sanitizeForWire(
+        { type: 'item.delta', turn_id: 't1', item_id: 't1.1', field: 'text', delta: 'hello' },
+        { pathTokens, preserveKeys: engineDefaults('kimi').preserveKeys },
+      );
+      assert(kimiDelta.field === 'text' && String(kimiDelta.delta).startsWith('<text:length='), 'kimi delta field 必须保真且正文占位');
       // tool_use 块的 name 是固定词表（Write/Bash/Agent…）：保真，否则回放里 toolKind 退化
       // 成 other，编辑卡/子代理卡的结构根本没被断言。含空白的模型自拟名仍占位。
       const toolUse = sanitizeForWire(

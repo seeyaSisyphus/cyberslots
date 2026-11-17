@@ -44,7 +44,7 @@ export class EngineWireRecorderError extends Error {
  * 引擎注册表 = normalizer / protocolGen / sanitizer 结构键白名单的唯一真源。
  *
  * `preserveKeys` 只放宽「结构键名」：值仍必须过 STRUCTURAL_TOKEN_RE，正文/路径/URL/
- * 敏感键照旧脱敏。dsh/kimi/omp 必须是**空集**——白名单只为新引擎补结构键，
+ * 敏感键照旧脱敏。dsh/omp 必须是**空集**——白名单只为新增量协议补结构键，
  * 不改旧引擎的录制产物（本次改动前/后逐字节一致）。
  */
 export const ENGINE_DEFAULTS = Object.freeze({
@@ -56,9 +56,32 @@ export const ENGINE_DEFAULTS = Object.freeze({
   }),
   kimi: Object.freeze({
     normalizer: 'kimi.kap.wire',
-    protocolGen: 'kimi.kap.wire.v2',
+    protocolGen: 'kimi.kap.conv.v1',
     driverType: 'adapter',
-    preserveKeys: Object.freeze([]),
+    preserveKeys: Object.freeze([
+      'item_id',
+      'outcome',
+      'end_reason',
+      'stage',
+      'field',
+      'placement',
+      'prompt_ids',
+      'agent_ids',
+      'turn_ids',
+      'removed_turn_ids',
+      'trigger',
+      'permission_mode',
+      'notification_id',
+      'notification_type',
+      'severity',
+      'finish_reason',
+      'operation',
+      'media_type',
+      'task_kind',
+      'decision',
+      'option_ids',
+      'state_reason',
+    ]),
   }),
   omp: Object.freeze({
     normalizer: 'omp.rpc.frame',

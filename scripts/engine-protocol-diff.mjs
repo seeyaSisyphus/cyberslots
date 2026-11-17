@@ -29,11 +29,7 @@ const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const ENGINE_PROTOCOL_ROOTS = {
   kimi: {
     repo: 'kimi-code',
-    roots: [
-      'packages/kap-server/src/protocol',
-      'packages/transcript/src/contract',
-      'packages/transcript/src/ops',
-    ],
+    roots: ['packages/kap-server/src/protocol'],
   },
   omp: {
     repo: 'oh-my-pi',

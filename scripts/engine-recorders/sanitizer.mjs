@@ -565,10 +565,13 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
     // 的结构根本没被断言）。只放行「工具帧」里的 `name`，且仍要求 token 形状；
     // 其它任何位置的同名键照旧走通用脱敏。
     //   · claude：`type:'tool_use'` 块自带 name；
+    //   · kimi Conversation v1：`type:'tool_call'` 条目与 `type:'item.updated'` 的 `set` 携带 name；
     //   · opencode v2：name 在 `session.tool.*` 载荷的 `data.name`（比块低一层），
     //     所以除了本层判定，还要把 `toolName` 标记传给子对象（否则拿不到）。
-    const toolUseBlock = typeof value.type === 'string' && value.type === 'tool_use';
+    const toolUseBlock =
+      typeof value.type === 'string' && (value.type === 'tool_use' || value.type === 'tool_call');
     const toolFrame = typeof value.type === 'string' && /^session\.tool\./.test(value.type);
+    const itemUpdatedFrame = typeof value.type === 'string' && value.type === 'item.updated';
     for (const [key, item] of Object.entries(value)) {
       const outKey = pseudoAnswerKeys ? answerKeyPseudonym(key) : key;
       if (
@@ -583,8 +586,10 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
       out[outKey] = sanitizeForWire(item, { ...opts, key }, depth + 1, {
         sensitive: flags.sensitive || isSensitiveKey(key),
         body: false,
-        // 只放行 `session.tool.*` 直接子级 `data.name`；不再无限下传进 `data.args/result`。
-        toolName: toolFrame && normalizeKey(key) === 'data',
+        // 只放行 `session.tool.*` 直接子级 `data.name` 与 `item.updated` 直接子级 `set.name`；不再无限下传。
+        toolName:
+          (toolFrame && normalizeKey(key) === 'data') ||
+          (itemUpdatedFrame && normalizeKey(key) === 'set'),
       });
     }
     return out;

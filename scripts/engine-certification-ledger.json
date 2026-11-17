@@ -103,7 +103,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "kimi",
@@ -231,6 +231,43 @@
         "gitHead": "c320b78cf77a1f9cdbe035240df90aa43702bd2b",
         "dirty": true,
         "filesSha256": "38fbb35231ae6e3dd948ca3c9e6aed2039e83cc54e01a4f6e2ab857eafbfec66"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "dsh",
+      "version": "0.2.2-rc.3",
+      "scenarios": [
+        "approval",
+        "assistant-stream-text",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "snapshot-projections",
+        "steer",
+        "subagent",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "22c17faab8b5bcb8ebf1ba717cdd37f8e929e952837b32d2cb967fd0eddaefc5",
+      "recordedAt": "2026-11-16T22:24:10.017Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: dsh 0.2.2-rc.1 -> 0.2.2-rc.3 Class A upgrade: additive snapshot projections (agentTeam, conversationContinuation) and header.adapterDefaults.reasoningEffort; send_message agent_id/scope->agent tool schema update; team/mode & web/providers-changed allowlisted in dshNormalize; approval uses write FS_SANDBOX_DENIED escalation and background uses workflow run_in_background (approval:50, assistant-stream-text:49, background:118, basic-turn:32, cancel:20, compact:48, edit:24, plan:85, question:21, question-multi:50, resume:87, shell:49, shell-error:30, snapshot-projections:49, steer:19, subagent:25, tool-result-v4:63)"
+      ],
+      "revision": {
+        "gitHead": "91c5a8fc9abf35fdc7cb4c72311c4f7b8c499aba",
+        "dirty": true,
+        "filesSha256": "b5e4af777bd793dc1a6eedef722bb9d2062f5df670ee27d21cc3c89d9dc0ba21"
       },
       "rollbackCompatible": true,
       "evidenceStatus": "live"

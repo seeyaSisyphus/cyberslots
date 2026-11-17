@@ -1,9 +1,4 @@
 {
   "version": 1,
-  "identities": [
-    {
-      "file": "test/snapshot/codex.replay.test.ts",
-      "hash": "5b09b3135bfa1520a8654d3518b79d7f2c61613905d2c0f2c959d1f34ff2241a"
-    }
-  ]
+  "identities": []
 }

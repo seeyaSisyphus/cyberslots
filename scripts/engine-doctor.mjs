@@ -50,6 +50,7 @@ import {
 } from './engine-evidence.mjs';
 import { buildReport, formatMarkdown } from './engine-wire-diff.mjs';
 import { buildCoverage, coverageSummary } from './engine-scenario-coverage.mjs';
+import { SCENARIO_NAMES } from './engine-wire-recorder.mjs';
 
 export { DIFF_NOISE_LABELS, diffOptionsFor };
 
@@ -285,6 +286,7 @@ export function parseArgs(argv) {
   const knownScenarios = new Set([
     ...DOCTOR_SCENARIOS,
     ...Object.values(SCENARIO_EXTRAS).flat(),
+    ...SCENARIO_NAMES,
   ]);
   const badScenario = args.scenarios.find((scenario) => !knownScenarios.has(scenario));
   if (badScenario !== undefined) {
@@ -354,6 +356,19 @@ function baselineModelId(baselineDir) {
   return typeof meta?.modelId === 'string' && meta.modelId !== '' ? meta.modelId : undefined;
 }
 
+/**
+ * 基线夹具自报的特殊配置档（如 opencode/approval 的 `permission-ask`）。
+ * 只有显式声明了非 `probe-default` 的配置档才透传给录制器，避免普通场景多余参数。
+ */
+function baselineConfigProfile(baselineDir) {
+  const meta = readJson(join(baselineDir, 'snapshot.json'));
+  return typeof meta?.configProfile === 'string' &&
+    meta.configProfile !== '' &&
+    meta.configProfile !== 'probe-default'
+    ? meta.configProfile
+    : undefined;
+}
+
 function readJson(path) {
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
@@ -376,6 +391,7 @@ function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
   const errLog = join(output, '_recorder.stderr.log');
   const outFd = openSync(outLog, 'w');
   const errFd = openSync(errLog, 'w');
+  const configProfile = baselineConfigProfile(baseline);
   let result;
   try {
     result = spawn(
@@ -393,6 +409,7 @@ function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
       ...((args.modelId ?? baselineModelId(baseline)) === undefined
         ? []
         : ['--model-id', args.modelId ?? baselineModelId(baseline)]),
+      ...(configProfile === undefined ? [] : ['--config-profile', configProfile]),
       ...(args.keepWire === true ? ['--keep-wire'] : []),
     ],
     {
@@ -2609,6 +2626,7 @@ function selftest() {
         acceptedCall.verdict.anomalies[0].startsWith('accepted-structural-change:'),
       '接受结构变化的理由必须以 string[] 写进 verdict.anomalies（符合 engine-evidence schema）',
     );
+
     // 反例锚点（真实评估口径）：真实 engine-candidate-eval 对结构差异给的是**行级 BLOCKING**，
     // 上面 passEval 给的是 CLEAN —— 用 CLEAN 行测「接受后放行」等于把这条闸测成假绿
     // （2026-11-16 实测：真实评估 BLOCKED，--accept-structural-change 在两道闸上都不生效）。
