@@ -49,8 +49,10 @@ import {
   installWsTap,
   isSensitiveKey,
   parseArgs,
+  retryBackoffMs,
   runScenario,
   runSelftest,
+  runWithRetry,
   sanitizeBody,
   sanitizeForWire,
   writeRecording,
@@ -701,5 +703,61 @@ describe('CLI 参数与 selftest', () => {
     expect(result.failed).toBe(0);
     expect(result.passed).toBeGreaterThanOrEqual(14);
     expect(result.results.every((entry: { ok: boolean }) => entry.ok)).toBe(true);
+  });
+});
+
+describe('runWithRetry 退避（上游 429/503 是窗口级故障，零延迟重试只会再撞同一窗口）', () => {
+  it('退避阶梯 5s→10s→20s 且上限 60s', () => {
+    expect([1, 2, 3, 4, 5, 6, 9].map(retryBackoffMs)).toEqual([
+      5000, 10000, 20000, 40000, 60000, 60000, 60000,
+    ]);
+  });
+
+  it('失败后按阶梯等待再重试，成功后不再等待', async () => {
+    const sleeps: number[] = [];
+    let attempts = 0;
+    const result = await runWithRetry(
+      async () => {
+        attempts += 1;
+        if (attempts < 3) throw Object.assign(new Error('upstream 429'), { retryable: true });
+        return 'ok';
+      },
+      { retry: 2, sleep: async (ms: number) => { sleeps.push(ms); } },
+    );
+    expect(result).toBe('ok');
+    expect(attempts).toBe(3);
+    expect(sleeps).toEqual([5000, 10000]);
+  });
+
+  it('对不可重试错误立即快 fail（不等待、不重试）', async () => {
+    const sleeps: number[] = [];
+    let attempts = 0;
+    await expect(
+      runWithRetry(
+        async () => {
+          attempts += 1;
+          throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, 'bad args');
+        },
+        { retry: 3, sleep: async (ms: number) => { sleeps.push(ms); } },
+      ),
+    ).rejects.toThrow(/bad args/);
+    expect(attempts).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('重试用尽后抛最后一次错误（不在成功路径上多等）', async () => {
+    const sleeps: number[] = [];
+    let attempts = 0;
+    await expect(
+      runWithRetry(
+        async () => {
+          attempts += 1;
+          throw Object.assign(new Error('upstream 503'), { retryable: true });
+        },
+        { retry: 1, sleep: async (ms: number) => { sleeps.push(ms); } },
+      ),
+    ).rejects.toThrow(/503/);
+    expect(attempts).toBe(2);
+    expect(sleeps).toEqual([5000]);
   });
 });

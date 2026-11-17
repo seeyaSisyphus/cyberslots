@@ -1183,12 +1183,11 @@ for (const scenario of SCENARIOS) {
       expect(meta.source).toBe('recorded');
       expect(meta.protocolGen).toBe('codex.appserver.v1');
       expect(meta.engineVersion).toBeTruthy();
-      // 基线 replay/refresh 钉死录制版本；eval 通道要能评估升级后的候选录制，
-      // 只要求版本可审计（否则候选一升版就把「能不能驱动」误判成 BLOCKED）。
-      if (snapshotMode() !== 'eval') {
-        expect(meta.engineVersion).toBe('0.167.0');
-        expect(meta.engineVersionSource).toBe('probe');
-      }
+      // 版本**一致性**由认证门禁唯一负责（test/engineCertification.snapshots.test.ts：
+      // 夹具 ↔ 台账 ↔ 认证清单逐项比对，改任一字节即红）。这里再钉一个字面版本号会同时堵死
+      // 两条正路：晋级 staging（refresh 重算期望时候选已是新版本）与归档回滚兼容验证
+      // （要回放**旧版本**归档夹具）。这里只保留「证据来源可审计」这一条。
+      expect(meta.engineVersionSource).toBe('probe');
 
       const frames = readWireFrames(ref);
       const inPayloads = procPayloads(frames, 'in');
@@ -1217,7 +1216,17 @@ for (const scenario of SCENARIOS) {
       if (scenario === 'resume') {
         const usageUpdates = run.driver.events.filter((event) => event.type === 'usage.update');
         expect(usageUpdates.length, 'resume 缺少恢复后的 usage.update').toBeGreaterThan(0);
-        expect(usageUpdates[0]).toMatchObject({ used: 13177, size: 950000 });
+        // 期望值取自**录制帧本身**：resume 的用量是会话累计，随每次录制的模型输出长度漂移
+        // （实测同一版本三次录制分别 13177 / 13261 / 13350），写死历史值会让每次重录都假红，
+        // 而它要守的其实是**映射口径**：used 取 `tokenUsage.total.totalTokens`（不是 last）、
+        // size 取 `modelContextWindow`。取错字段这条断言照样会红。
+        const wireUsage = data.inPayloads
+          .filter((payload) => payload.method === 'thread/tokenUsage/updated')
+          .map((payload) => (payload.params as Json | undefined)?.tokenUsage as Json | undefined)
+          .filter((usage): usage is Json => usage !== undefined)
+          .map((usage) => ({ used: (usage.total as Json | undefined)?.totalTokens, size: usage.modelContextWindow }));
+        expect(wireUsage.length, 'resume 录制缺少 tokenUsage 帧').toBeGreaterThan(0);
+        expect(usageUpdates[0]).toMatchObject(wireUsage[0]);
       }
       const summary = normalizeTokens(
         summarizeRun(run, requests, { omitUsageUpdates: scenario === 'resume' }),

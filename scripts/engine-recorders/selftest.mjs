@@ -809,6 +809,32 @@ export async function runSelftest(options = {}) {
           SCENARIO_DEFINITIONS.approval.promptByEngine.dsh,
         'dsh approval 应使用提权 prompt',
       );
+      // codex 没有独立 native edit 工具：通用 prompt 会诱发长篇自我怀疑（实测 4000+ 分片 reasoning
+      // → 上游流断成 503/429），必须使用点名 `apply_patch` 的引擎专属 prompt（否则单轮录不出来）。
+      {
+        const codexEdit = parseArgs(['--engine', 'codex', '--scenario', 'edit']).prompt;
+        assert(
+          codexEdit === SCENARIO_DEFINITIONS.edit.promptByEngine.codex,
+          'codex edit 应使用点名 apply_patch 的引擎专属 prompt',
+        );
+        assert(
+          /apply_patch/.test(codexEdit),
+          'codex edit prompt 必须点名 apply_patch（否则模型退回「怀疑没有编辑工具」的长推理）',
+        );
+      }
+      // 通用 approval prompt 的 `echo` 只在沙箱不可用时才必然要审批；沙箱正常后必须靠
+      // 「写 workspace 外的绝对路径」触发真实审批策略，否则 approval 场景恒判「未走审批路径」。
+      {
+        const codexApproval = parseArgs(['--engine', 'codex', '--scenario', 'approval']).prompt;
+        assert(
+          codexApproval === SCENARIO_DEFINITIONS.approval.promptByEngine.codex,
+          'codex approval 应使用引擎专属 prompt',
+        );
+        assert(
+          /require_escalated/.test(codexApproval) && /\/var\/tmp\//.test(codexApproval),
+          'codex approval prompt 必须要求写 workspace 外绝对路径并申请 escalate（否则沙箱正常时无审批）',
+        );
+      }
       const custom = parseArgs(['--engine', 'omp', '--scenario', 'edit', '--prompt', 'CUSTOM']);
       assert(custom.prompt === 'CUSTOM', '--prompt 未覆盖默认');
       // --prompt-file：大提示词（compact 实验要 ~10 万 token 历史）走文件，绕开 argv 上限。

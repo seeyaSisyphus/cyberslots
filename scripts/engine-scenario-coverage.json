@@ -202,7 +202,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -210,7 +210,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "production-composition",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -218,7 +218,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -226,7 +226,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -234,7 +234,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -242,7 +242,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -250,7 +250,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -258,7 +258,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -266,7 +266,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -274,7 +274,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -282,7 +282,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -290,7 +290,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "codex",
@@ -298,7 +298,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.167.0"
+      "engineVersion": "0.169.0"
     },
     {
       "engine": "kimi",

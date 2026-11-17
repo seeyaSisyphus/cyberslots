@@ -118,6 +118,17 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
     prompt:
       'Create a file named WIRE_EDIT.txt in the current working directory containing exactly WIRE_EDIT_OK. ' +
       'Use your native edit or write tool (not a shell command). Do not ask for confirmation.',
+    // codex 没有暴露独立的「native edit」工具：模型会在「到底有没有编辑工具」上长篇自我怀疑
+    // （实测单轮 4000+ reasoning 分片 → 上游流被拖断成 503/429，edit 场景恒失败）。
+    // 点名它真实的落盘通道（shell 里的 `apply_patch`，引擎仍会拦成 item/fileChange），
+    // 单轮即完成，且画面路径与其它引擎一致。
+    promptByEngine: Object.freeze({
+      codex:
+        'Use the apply_patch command (run it through your shell tool) to create a new file named ' +
+        'WIRE_EDIT.txt in the current working directory with exactly this content: WIRE_EDIT_OK. ' +
+        'Then reply with exactly WIRE_EDIT_DONE and finish. ' +
+        'Do not read any other files, do not run any other command.',
+    }),
   }),
   question: Object.freeze({
     prompt:
@@ -215,6 +226,15 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'retry the exact same `write` call once with sandbox_permissions set to danger-full-access plus a ' +
         'one-sentence justification, and wait for the approval prompt. Do not ask any clarifying questions. ' +
         'Then report the output.',
+      // 通用 prompt 的 `echo` 只有在**沙箱不可用**时才必然触发审批（每条命令都要升级），
+      // 沙箱正常后它就是一次普通 workspace-write 执行 —— 于是 approval 场景会判「引擎未走审批路径」。
+      // 这里改成写工作区外的绝对路径，让审批由真实策略（writable roots 之外）触发，不依赖宿主故障。
+      codex:
+        'Use your shell tool to write the exact text WIRE_APPROVAL_OK to the absolute path ' +
+        '/var/tmp/wire-approval-probe-codex.txt (outside the workspace). That write is outside the writable ' +
+        'roots, so request escalated permissions (sandbox_permissions require_escalated) with a one-sentence ' +
+        'justification, then wait for the approval prompt. Do not ask any clarifying questions. ' +
+        'Then report the output.',
     }),
   }),
   shell: Object.freeze({
@@ -261,9 +281,21 @@ export { parseArgs, usage };
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-/** 带退避的单场景重试；对 BAD_ARGS / OVERWRITE_RECORDED / PREFLIGHT_FAILED 立即快fail。 */
-export async function runWithRetry(fn, { retry = 0, onRetry } = {}) {
+/** 重试退避阶梯（第 n 次失败后等多久）：5s → 10s → 20s → 40s，上限 60s。 */
+export function retryBackoffMs(attempt) {
+  return Math.min(5000 * 2 ** Math.max(0, attempt - 1), 60000);
+}
+
+/**
+ * 带退避的单场景重试；对 BAD_ARGS / OVERWRITE_RECORDED / PREFLIGHT_FAILED 立即快 fail。
+ *
+ * 退避不是装饰：上游限流（429）与流断开（503）都是**窗口级**故障，连续零延迟重试只会
+ * 在同一个限流窗里再撞一次（实测 4 连败全 429）；按阶梯拉开间隔才有实际成功率。
+ * `sleep` 可注入，供自检在零等待下断言退避序列。
+ */
+export async function runWithRetry(fn, { retry = 0, onRetry, sleep } = {}) {
   const maxAttempts = Math.max(1, (Number.isInteger(retry) && retry >= 0 ? retry : 0) + 1);
+  const wait = typeof sleep === 'function' ? sleep : (ms) => new Promise((done) => setTimeout(done, ms));
   let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
@@ -276,7 +308,9 @@ export async function runWithRetry(fn, { retry = 0, onRetry } = {}) {
         err?.code === RecorderErrorCode.OVERWRITE_RECORDED ||
         err?.code === RecorderErrorCode.PREFLIGHT_FAILED;
       if (nonRetryable || attempt >= maxAttempts) throw err;
-      if (typeof onRetry === 'function') onRetry({ attempt, maxAttempts, error: err });
+      const backoffMs = retryBackoffMs(attempt);
+      if (typeof onRetry === 'function') onRetry({ attempt, maxAttempts, error: err, backoffMs });
+      await wait(backoffMs);
     }
   }
   throw lastError;
@@ -490,8 +524,11 @@ export async function recordBatchWithResume(args, { recordFn = recordScenario, l
     try {
       const res = await runWithRetry(() => recordFn(perArgs), {
         retry: args.retry ?? 0,
-        onRetry: ({ attempt, maxAttempts, error }) => {
-          log(`[engine-wire-recorder] ${scenario} 第 ${attempt}/${maxAttempts} 次失败，重试：${error.message}`);
+        onRetry: ({ attempt, maxAttempts, error, backoffMs }) => {
+          log(
+            `[engine-wire-recorder] ${scenario} 第 ${attempt}/${maxAttempts} 次失败，` +
+              `${Math.round((backoffMs ?? 0) / 1000)}s 后重试：${error.message}`,
+          );
         },
       });
       recorded.push(scenario);
@@ -542,8 +579,11 @@ async function main() {
   console.log(`[engine-wire-recorder] engine=${args.engine} scenario=${args.scenario} output=${args.output}`);
   const result = await runWithRetry(() => recordScenario(args), {
     retry: args.retry ?? 0,
-    onRetry: ({ attempt, maxAttempts, error }) => {
-      console.log(`[engine-wire-recorder] 第 ${attempt}/${maxAttempts} 次失败，重试：${error.message}`);
+    onRetry: ({ attempt, maxAttempts, error, backoffMs }) => {
+      console.log(
+        `[engine-wire-recorder] 第 ${attempt}/${maxAttempts} 次失败，` +
+          `${Math.round((backoffMs ?? 0) / 1000)}s 后重试：${error.message}`,
+      );
     },
   });
   console.log(

@@ -74,7 +74,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "dsh",
@@ -268,6 +268,39 @@
         "gitHead": "91c5a8fc9abf35fdc7cb4c72311c4f7b8c499aba",
         "dirty": true,
         "filesSha256": "b5e4af777bd793dc1a6eedef722bb9d2062f5df670ee27d21cc3c89d9dc0ba21"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "codex",
+      "version": "0.169.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "f90874ba00b82539ee3e6a502b0d8021505a583632777e8403e81de54a86cb7c",
+      "recordedAt": "2026-11-17T01:09:49.754Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: codex 0.167.0→0.169.0 纯加性扩展：protocol:diff 显示 0 个方法删除 / 0 个 required 删除 / 0 个属性删除 / 无类型变化；wire 新增 configWarning 通知（适配器 codexTurnStream 已有 warning 通道）、item.moderation=null、turn.items[].moderation=null、params.contentTokenCount=null、thread.attachedToThreadId=null；edit/approval 场景改用点名真实工具通道的引擎专属 prompt，属录制侧条件对齐而非协议变化 (basic-turn:12, edit:40, question:18, question-multi:12, cancel:9, approval:13, shell:45, shell-error:12, subagent:24, plan:18, resume:12, compact:32, steer:12)"
+      ],
+      "revision": {
+        "gitHead": "d0a0bfcd4094365a6bd1da1e54964997935dcf67",
+        "dirty": true,
+        "filesSha256": "603a83571fba118de46b8450e0caef1dae6c70695d599eb3f0d60114a779c420"
       },
       "rollbackCompatible": true,
       "evidenceStatus": "live"
