@@ -2299,6 +2299,32 @@
         "resources/notify-popup/notify-popup.html",
         "src/shared/appScrollbar.ts"
       ]
+    },
+    "614": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.worktreeChanges.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionWorktreeCoordinator.ts",
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/changeTracker.ts"
+      ]
+    },
+    "615": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/changeTracker.test.ts",
+        "src/main/engine/shadowGit.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/shadowGit.ts",
+        "src/main/engine/changeTracker.ts",
+        "src/main/engine/changeTrackerUndo.ts",
+        "src/main/engine/changeTrackerLedgerCodec.ts",
+        "src/main/engine/changeTrackerTurnScan.ts",
+        "src/main/engine/shadowGitObserver.ts"
+      ]
     }
   }
 }

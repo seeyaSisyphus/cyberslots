@@ -38,6 +38,7 @@
 | BP-UI-012 | 悬浮浮层触发行用 mouse、浮层用 pointer，跨入后落定成「已离开」致闪关 | 2 | ui | 悬浮两侧统一 pointer 事件族；回归用例按真实派发顺序（pointer 先、mouse 后）断言 | ✅ 单测锚点 | 2026-11-10 |
 | BP-WORKTREE-001 | scoped add 把空 status 当待重试，单个失效路径拖垮整次 diff | 1 | worktree | status 空且非忽略即跳过 pathspec；真实 add 失败仍 ok=false | ✅ 单测锚点 | 2026-11-06 |
 | BP-WORKTREE-002 | 影子 git 残留 index.lock 致基线恒缺，变更清单整栏静默消失 | 1 | worktree | 锁龄超阈值即自愈重试；无 diff 数据时 E2/E3 按 tracked:false 降级展示并提示 | ✅ 契约 578 + 单测锚点 | 2026-11-15 |
+| BP-WORKTREE-003 | 影子 git 读取/写盘失败与「当时不存在」混同：悬空快照被当空串参与合并可删文件或置空，台账半截被当空覆盖 | 1 | worktree | 失败路径必须带可判别的载荷（`showChecked` 三态 `ok/missing/error`，`error` 转 conflict 拒改磁盘）；台账 `writeFileAtomicSync` + 损坏 `retainCorruptCopy` 留证并上抛事件 | ✅ 契约 615 + 单测锚点 | 2026-11-18 |
 | BP-BROWSER-005 | 不可信块内页面文本只按字段净化，`</browser-recording>` 可提前闭合块 | 1 | browser | 页面可控文本统一过 `safeText()` 剥 `<`，新增字段必须走同一出口并补注入回归 | ✅ 单测锚点 | 2026-11-10 |
 | BP-UI-013 | 终端自适应尺寸忽略父容器内边距与滚动条，最右列文字被滚动条遮挡 | 1 | ui | calculateTerminalDimensions 扣除宿主 padding 与 TERMINAL_SCROLLBAR_GUTTER (14px) | ✅ 契约 547 + 单测锚点 | 2026-11-11 |
 | BP-UI-014 | CSS Grid 折叠容器默认 min-width:auto，长单行标题撑破窄侧栏致 loading 与操作外溢 | 1 | ui | .group-collapse 与 inner 显式 min-width:0，nav 补 overflow-x-hidden | ✅ 契约 548 + 单测锚点 | 2026-11-11 |
@@ -56,7 +57,7 @@
 | BP-COMPUTER-001 | `xdotool mousemove --sync` 指针已在目标点时死等，同坐标连点/连滚必 4s 超时且动作未发出 | 13 | computer | 坐标注入禁用 `--sync`（XTest 同连接天然 FIFO）；负坐标经 `--` 分隔防被当选项 | ✅ 单测锚点（`DesktopSidecar.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-002 | 侧车门把主动停机当崩溃：正常退出误报 warn 并污染服务态；并发启动未合并等待致假报未就绪 | 2 | computer | exit 回调先判子进程归属分流；`ensure` 用 `ensureInFlight` 合并等待 + `lifecycleGen` 防跨代回写 | ✅ 单测锚点（`ComputerHost.test.ts` / `ComputerService.test.ts`） | 2026-11-18 |
 | BP-BROWSER-008 | 导航期 CDP 上下文销毁被当致命错误：每次跨文档跳转刷 warn 且错误文案误导排查 | 13 | browser | 白名单常量识别 `Execution context was destroyed` / `Cannot find context …`，降 debug 并回固定协议错误 | ✅ 单测锚点（`builtinCdpBridge.test.ts`） | 2026-11-18 |
-| BP-PROC-009 | 诊断脚本按单一 HOME 解析数据目录，槽位隔离环境静默回落仓库陈旧目录并假报 0 命中 | 1 | process | 候选目录按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」排序取首个存在者 | ✅ selftest（三个 `scan.mjs --selftest`） | 2026-11-18 |
+| BP-PROC-009 | 诊断脚本按单一 HOME 解析数据目录，槽位隔离环境静默回落仓库陈旧目录并假报 0 命中 | 2 | process | 候选目录按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」排序取首个存在者；`CS_USER_DATA_DIR` 恒最高优先 | ✅ selftest（三个 `scan.mjs --selftest`）+ 影子 git 两脚本定向用例 | 2026-11-18 |
 | BP-UI-015 | 主包占位符/附属面各自取 ink-soft 与旧墨色，主包收敛后注入层与浮窗残留旧值 | 2 | ui | 占位符一律 ink-faint 且覆盖面含注入层/独立弹窗；主题同源断言按各文件 dark 块分块比对，禁全文 toContain | ✅ 契约 162/611 + `test/typography.test.ts` 锚点 | 2026-11-18 |
 
 ## 归档

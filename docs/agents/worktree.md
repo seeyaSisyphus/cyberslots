@@ -85,3 +85,7 @@
 578. **影子 git 索引锁自愈与快照不可用时变更清单降级展示契约（强制）**：影子 git 每个工作区根有独立 GIT_DIR，其 `index.lock` 残留（进程被强杀 / 机器异常退出）会让该工作区**所有**会话的基线快照恒拍不成，进而变更清单整栏静默消失 —— 故 `git add` 前必须探针陈旧锁（龄超阈值即删，**未过期的新鲜锁一律保留**，不误伤在途 git 进程），命令失败后必须回捞本进程孤儿锁并允许**重试一次**；快照写失败（锁阻塞 / 连续无路径限定 add 失败）必须落为**瞬时**判拒原因并广播，恢复即撤下提示，**严禁**把运行期快照失败当永久判拒（永久拒绝下基线重拍会永久抹平「相对基线的变更」）；拿不到 diff 数据（无基线 / 处于判拒态 / diff 阶段失败 / 基线对象悬空）时，变更清单必须把**本会话 E2/E3 直报**的文件以 `tracked:false` 降级展示（行数 0/0），**严禁**整批丢弃、**严禁**放行别会话独占文件与 E4 疑似记录；判拒原因联合类型在桌面与手机两侧逐字对齐并有穷举 parity 锚点，防新 reason 落进兜底分支静默分裂。
 
 603. **双端合流成功自动收场契约（强制）**：桌面端 `WorktreeMergePanel` 与移动端 `WorktreeMergeSheet` 在 worktree 合流 finalize 成功后，成功态一律定格 600ms 再自动关闭/离场，并由全局 Toast 承接结果文案（已回主目录 / 隔离区保留），严禁强迫用户二次点击「完成」；自动离场定时器必须在手动关闭、切会话、面板卸载时清理，触发时校验目标 sessionId，严禁旧定时器关掉随后重开的同会话面板。
+
+614. **影子 git 台账换根与孤儿库回收契约（强制）**：会话 `cwd` 因 worktree 迁移 / 合流回源 / 多根工作区切主目录而变更时，必须在广播 `session.meta` **之前** `await ChangeTracker.rebindRoot(id, newCwd, false)` 清掉旧根台账 —— 渲染层收到新 cwd 会立刻拉 `diffStat`，先广播后会撞上未清的旧台账（`bad object`），旧基线永久悬空。worktree 检出被真正删除且**已无任何会话引用**（`meta.cwd` / `workspaceRoots` / `worktree` 各 entry 三处都查）时必须同步 `ChangeTracker.destroyRoot(path)` 销毁其影子仓库；`kept`（因脏留存）、`failed` 与仍有宿主会话持有的检出**严禁**销毁。
+
+615. **影子 git 快照三态可读性与台账原子写契约（强制）**：读快照必须用 `showChecked()` 三态区分「树中确无此文件」(`missing`) 与「树 / blob 损坏或 git 异常」(`error`)，三方合并与回退遇 `error` 一律转 `conflict` 拒改磁盘，**严禁**把 `error` 当空串参与合并（会把用户文件真删或置空）。`keepHashes()` 必须把进行中回合 `pendingTurns`、未扫回合 `closedPendings` 与**同根** `linked` 子会话台账一并纳入保活集；台账必须 `writeFileAtomicSync` 原子写，解析损坏时 `retainCorruptCopy` 留 `*.corrupt-*` 并上抛 `ledger/load` 事件，严禁静默当空台账覆盖。
