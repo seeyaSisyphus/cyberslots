@@ -1,0 +1,346 @@
+/**
+ * cliUpdatePlan —— 引擎 CLI 升级计划推导（native/self vs npm 全局锚定）。
+ * 从 engineCliUpdate.ts 抽出。
+ */
+import { basename } from 'node:path';
+
+import type { EngineCliVersionInfo } from '@shared/types';
+import { certifiedVersionList } from '@shared/engineCertification';
+import { L } from '../i18n';
+import { isSamePath } from '../util/pathFlavor';
+import { classifyEntry, normalizeInstallType, type CliInstallType } from './cliInstallType';
+import {
+  anchorCandidates,
+  checkSelfUpdate,
+  latestFor,
+  locateAnchorViaShim,
+  locateNpmAnchor,
+  npmGlobalPrefix,
+} from './cliUpdateDiscovery';
+import {
+  DEFAULT_SELF_UPDATE_TIMEOUT_MS,
+  SELF_UPDATE_STALL_TIMEOUT_MS,
+  type EngineCliPlanInternal,
+  type PlanInput,
+} from './cliUpdateState';
+import { resolveUpdateTarget } from './engineCliUpdatePolicy';
+import { compareVersions, newestNpmPackage } from './npmGlobal';
+import { enginePlugin, type EngineCliSpec, type ResolvedCliSpec as ResolvedSpec } from './plugins';
+
+function installTypeOf(resolved: ResolvedSpec): CliInstallType {
+  const explicit = normalizeInstallType(resolved.installType);
+  if (explicit) return explicit;
+  if (resolved.managedRoot) return 'npm';
+  for (const p of [resolved.command, ...resolved.args]) {
+    if (p && classifyEntry(p) === 'npm') return 'npm';
+  }
+  if (resolved.shell || classifyEntry(resolved.command) === 'path') return 'path';
+  return 'native';
+}
+
+function isNodeDriven(resolved: ResolvedSpec): boolean {
+  if (resolved.command === process.execPath) return true;
+  const base = basename(resolved.command).toLowerCase();
+  return base === 'node' || base === 'node.exe';
+}
+
+function displayCommand(command: string, args: readonly string[]): string {
+  return [command, ...args].map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ');
+}
+
+export function npmAllowScripts(packageName: string, spec: EngineCliSpec | undefined): string {
+  return [packageName, ...(spec?.allowScripts ?? [])].join(',');
+}
+
+export function npmInstallTarget(_spec: EngineCliSpec | undefined, target: string | undefined): string {
+  return target ?? 'latest';
+}
+
+function versionState(
+  latest: string | undefined,
+  current: string | undefined,
+): EngineCliVersionInfo['state'] {
+  if (!latest || !current) return latest && !current ? 'not-installed' : 'unknown';
+  const cmp = compareVersions(latest, current);
+  return cmp > 0 ? 'outdated' : cmp < 0 ? 'ahead' : 'current';
+}
+
+async function computeSelfPlan(
+  input: PlanInput,
+  spec: EngineCliSpec,
+  resolved: ResolvedSpec,
+  installType: CliInstallType,
+  base: EngineCliVersionInfo,
+): Promise<EngineCliPlanInternal> {
+  const { engine, currentVersion, force } = input;
+  const updater = spec.selfUpdater!;
+  const check = await checkSelfUpdate(engine, spec, resolved, force);
+  const checkCurrent = check?.current;
+  const current =
+    checkCurrent && currentVersion
+      ? compareVersions(currentVersion, checkCurrent) >= 0
+        ? currentVersion
+        : checkCurrent
+      : (checkCurrent ?? currentVersion);
+  const latest = check?.latest;
+  const certifiedList = certifiedVersionList(engine);
+  const target = resolveUpdateTarget({
+    latest,
+    current,
+    certified: certifiedList,
+    allowUncertified: input.allowUncertified === true,
+    pinnable: false,
+  });
+  const channel: EngineCliVersionInfo['channel'] = installType === 'native' ? 'native' : 'path';
+  const updateCommand = displayCommand(resolved.command, [...resolved.args, ...updater.updateArgs]);
+
+  if (!current && !check && installType !== 'native') {
+    return {
+      info: {
+        ...base,
+        current: undefined,
+        state: 'unmanaged',
+        channel: 'path',
+        reason: L(
+          '未探到版本（当前经 PATH 解析），无法确认安装状态',
+          'No version detected (resolved via PATH); installation state cannot be confirmed',
+        ),
+      },
+    };
+  }
+
+  let state: EngineCliVersionInfo['state'];
+  if (!current && !check) {
+    state = 'delegated';
+  } else if (check?.hasUpdate === true) {
+    state = latest && current ? versionState(latest, current) : 'outdated';
+  } else if (check?.hasUpdate === false) {
+    state = latest && current ? versionState(latest, current) : 'current';
+  } else {
+    state = 'delegated';
+  }
+
+  const info: EngineCliVersionInfo = {
+    ...base,
+    current,
+    latest,
+    state,
+    channel,
+    certified: target.certified,
+    anchorEntry:
+      resolved.command === process.execPath
+        ? resolved.args.find((a) => /[\\/]/.test(a))
+        : /[\\/]/.test(resolved.command)
+          ? resolved.command
+          : undefined,
+    updateMethod: 'self',
+    updateCommand,
+    resumable: !!updater.resumable && installType === 'native' && !!latest,
+  };
+  if (state !== 'outdated' && state !== 'delegated') return { info };
+
+  return {
+    info,
+    plan: {
+      engine,
+      method: 'self',
+      from: current,
+      to: target.to,
+      command: updateCommand,
+      certified: target.certified,
+    },
+    exec: {
+      method: 'self',
+      command: resolved.command,
+      args: [...resolved.args, ...updater.updateArgs],
+      shell: resolved.shell,
+      timeoutMs: updater.timeoutMs ?? DEFAULT_SELF_UPDATE_TIMEOUT_MS,
+      stallTimeoutMs:
+        updater.stallTimeoutMs ??
+        (updater.resumable ? SELF_UPDATE_STALL_TIMEOUT_MS : 10 * 60_000),
+      prependCommandDir: updater.prependCommandDir,
+    },
+  };
+}
+
+export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliPlanInternal> {
+  const { engine, settings, currentVersion, installed, force } = input;
+  const spec = enginePlugin(engine)?.cliSpec;
+  const currentError = !currentVersion ? spec?.versionError?.() : undefined;
+  const base: EngineCliVersionInfo = {
+    engine,
+    current: currentVersion,
+    state: 'unknown',
+    channel: 'unknown',
+    ...(currentError ? { reason: currentError } : {}),
+  };
+
+  if (!spec) {
+    return {
+      info: {
+        ...base,
+        state: 'unmanaged',
+        channel: 'native',
+        reason: L('本程序不代为升级该引擎', 'This app does not upgrade this engine'),
+      },
+    };
+  }
+  if (installed === false && !currentVersion && !currentError) {
+    return {
+      info: {
+        ...base,
+        current: undefined,
+        state: 'not-installed',
+        channel: 'unknown',
+      },
+    };
+  }
+
+  let resolved: ResolvedSpec;
+  try {
+    resolved = spec.resolve(settings);
+  } catch {
+    return { info: base };
+  }
+
+  const installType = installTypeOf(resolved);
+
+  if (installType === 'native') {
+    if (isNodeDriven(resolved)) {
+      return {
+        info: {
+          ...base,
+          state: 'unmanaged',
+          channel: 'native',
+          reason: L('自定义 JS 入口（源码检出），本程序不代为升级', 'Custom JS entry (source checkout); not upgraded by this app'),
+        },
+      };
+    }
+    if (spec.selfUpdater) return computeSelfPlan(input, spec, resolved, installType, base);
+    return {
+      info: {
+        ...base,
+        state: 'unmanaged',
+        channel: 'native',
+        reason: L('原生安装（未声明自带更新器），本程序不代为升级', 'Native install without a self-updater; not upgraded by this app'),
+      },
+    };
+  }
+
+  const anchor =
+    locateNpmAnchor(anchorCandidates(resolved)) ?? locateAnchorViaShim(resolved.command, spec.npmPackage);
+
+  if (!anchor && installType === 'path') {
+    if (spec.selfUpdater && !isNodeDriven(resolved)) {
+      return computeSelfPlan(input, spec, resolved, installType, base);
+    }
+    return {
+      info: {
+        ...base,
+        state: 'unmanaged',
+        channel: 'path',
+        reason: L('未定位到 npm 全局安装（当前经 PATH 解析），无法确定升级目标', 'No npm global install located (resolved via PATH); the upgrade target cannot be determined'),
+      },
+    };
+  }
+
+  const packageName = anchor?.packageName ?? spec.npmPackage;
+  if (!packageName) {
+    return { info: { ...base, state: 'unmanaged', channel: 'native' } };
+  }
+
+  const latest = await latestFor(packageName, force, spec.distTag);
+  const certifiedList = certifiedVersionList(engine);
+  const target = resolveUpdateTarget({
+    latest,
+    current: currentVersion,
+    certified: certifiedList,
+    allowUncertified: input.allowUncertified === true,
+  });
+
+  if (!anchor) {
+    const fallback = newestNpmPackage(packageName);
+    return {
+      info: {
+        ...base,
+        latest,
+        state: 'unmanaged',
+        channel: 'path',
+        package: packageName,
+        anchorEntry: fallback?.packageRoot,
+        reason: L('未定位到 npm 全局安装（当前经 PATH 解析），无法确定升级目标', 'No npm global install located (resolved via PATH); the upgrade target cannot be determined'),
+      },
+    };
+  }
+
+  const globalPrefix = npmGlobalPrefix();
+  const state: EngineCliVersionInfo['state'] =
+    !currentVersion && anchor ? 'unknown' : versionState(target.to ?? latest, currentVersion);
+
+  if (!globalPrefix) {
+    return {
+      info: {
+        ...base,
+        latest,
+        state: 'unmanaged',
+        channel: 'unknown',
+        package: packageName,
+        anchorRoot: anchor.prefix,
+        anchorEntry: anchor.entry,
+        reason: L(
+          '无法读取 npm 全局根（npm prefix -g 失败），无法确认升级目标；修复 npm/PATH 后点「检查更新」重试',
+          'Could not read the npm global root (npm prefix -g failed), so the upgrade target cannot be confirmed. Fix npm/PATH and retry with "Check for updates".',
+        ),
+      },
+    };
+  }
+
+  if (!isSamePath(globalPrefix, anchor.prefix)) {
+    return {
+      info: {
+        ...base,
+        latest,
+        state: 'unmanaged',
+        channel: 'npm-external',
+        package: packageName,
+        anchorRoot: anchor.prefix,
+        anchorEntry: anchor.entry,
+        reason: L(
+          `安装位置不在 npm 全局根（${anchor.prefix}），本程序不代为升级`,
+          `Installed outside the npm global root (${anchor.prefix}); not upgraded by this app`,
+        ),
+      },
+    };
+  }
+
+  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)} ${packageName}@${npmInstallTarget(spec, target.to)}`;
+  const info: EngineCliVersionInfo = {
+    ...base,
+    latest,
+    state,
+    channel: packageName === '@oh-my-pi/pi-coding-agent' ? 'npm-bun' : 'npm',
+    package: packageName,
+    anchorRoot: anchor.prefix,
+    anchorEntry: anchor.entry,
+    updateMethod: 'npm',
+    updateCommand,
+    certified: target.certified,
+  };
+
+  if (state !== 'outdated' || target.to === undefined) return { info };
+
+  return {
+    info,
+    plan: {
+      engine,
+      method: 'npm',
+      package: packageName,
+      from: currentVersion,
+      to: target.to,
+      prefix: anchor.prefix,
+      packageRoot: anchor.packageRoot,
+      command: updateCommand,
+      certified: target.certified,
+    },
+  };
+}
