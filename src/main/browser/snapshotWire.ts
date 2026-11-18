@@ -8,9 +8,10 @@
 
 import type { Page } from "playwright-core";
 
-/** DOM 信息缓存项：backendNodeId → 所属 frame loaderId + 是否 password 输入。 */
+/** DOM 信息缓存项：backendNodeId → 所属 frameId / loaderId + 是否 password 输入。 */
 export interface DomInfoEntry {
   loaderId?: string;
+  frameId?: string;
   password: boolean;
 }
 
@@ -61,6 +62,32 @@ export function collectFrameLoaders(
   return out;
 }
 
+/** frameId → parentFrameId（跨源 OOPIF 坐标累加祖先链查询）。 */
+export function collectFrameParents(
+  tree: FrameTreeWire,
+  parentId?: string,
+  out = new Map<string, string>(),
+): Map<string, string> {
+  if (parentId) out.set(tree.frame.id, parentId);
+  for (const c of tree.childFrames ?? []) collectFrameParents(c, tree.frame.id, out);
+  return out;
+}
+
+export function isPasswordDomNode(
+  node: { nodeName?: string; attributes?: string[] } | undefined,
+): boolean {
+  if (!node || (node.nodeName ?? "").toUpperCase() !== "INPUT" || !node.attributes) return false;
+  for (let i = 0; i + 1 < node.attributes.length; i += 2) {
+    if (
+      node.attributes[i]?.toLowerCase() === "type" &&
+      node.attributes[i + 1]?.toLowerCase() === "password"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** frame 树 loader 签名：frameId+loaderId 全量排序拼串 —— iframe 加载/主帧导航都会变。 */
 export function loaderSignature(loaders: Map<string, string>): string {
   return [...loaders.entries()]
@@ -69,7 +96,7 @@ export function loaderSignature(loaders: Map<string, string>): string {
     .join("|");
 }
 
-/** 走 pierce 后的 DOM 树：backendNodeId → loaderId（文档节点携带 frameId，
+/** 走 pierce 后的 DOM 树：backendNodeId → loaderId/frameId（文档节点携带 frameId，
  *  子节点继承；根 #document 在新版 Chrome 下可能缺 frameId —— 调用侧传入
  *  主帧 loaderId 兜底）与 password 标记（input type=password 的 value 必须剥离）。 */
 export function collectDomInfo(
@@ -77,36 +104,32 @@ export function collectDomInfo(
   inheritedLoader: string | undefined,
   loaderByFrame: Map<string, string>,
   out: Map<number, DomInfoEntry>,
+  inheritedFrameId?: string,
 ): void {
   let loader = inheritedLoader;
+  let frameId = inheritedFrameId;
   if (
     node.nodeName === "#document" &&
     node.frameId &&
     loaderByFrame.has(node.frameId)
   ) {
     loader = loaderByFrame.get(node.frameId);
+    frameId = node.frameId;
   }
-  let password = false;
-  if (node.nodeName.toUpperCase() === "INPUT" && node.attributes) {
-    for (let i = 0; i + 1 < node.attributes.length; i += 2) {
-      if (
-        node.attributes[i]?.toLowerCase() === "type" &&
-        node.attributes[i + 1]?.toLowerCase() === "password"
-      ) {
-        password = true;
-        break;
-      }
-    }
-  }
-  out.set(node.backendNodeId, { loaderId: loader, password });
+  const password = isPasswordDomNode(node);
+  out.set(node.backendNodeId, {
+    loaderId: loader,
+    ...(frameId ? { frameId } : {}),
+    password,
+  });
   for (const c of node.children ?? [])
-    collectDomInfo(c, loader, loaderByFrame, out);
+    collectDomInfo(c, loader, loaderByFrame, out, frameId);
   if (node.contentDocument)
-    collectDomInfo(node.contentDocument, loader, loaderByFrame, out);
+    collectDomInfo(node.contentDocument, loader, loaderByFrame, out, frameId);
   for (const sr of node.shadowRoots ?? [])
-    collectDomInfo(sr, loader, loaderByFrame, out);
+    collectDomInfo(sr, loader, loaderByFrame, out, frameId);
   if (node.templateContent)
-    collectDomInfo(node.templateContent, loader, loaderByFrame, out);
+    collectDomInfo(node.templateContent, loader, loaderByFrame, out, frameId);
 }
 
 /** 空白/新标签页判定（日常模式只认领这类页，绝不抢用户正在用的标签）。 */

@@ -22,20 +22,37 @@ import type { BrowserUseMode } from '@shared/types';
 import { log } from '../log/logger';
 import type { AgentCaptureOptions, AgentViewportOptions } from '../webbrowser/webAgentBridgeHost';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
-import { BuiltinCdpBridge, type BuiltinBridgeBackend } from './builtinCdpBridge';
+import { BuiltinCdpBridge, type BuiltinBridgeBackend, type BuiltinOopifBridgeEvent } from './builtinCdpBridge';
+import { BuiltinTracingCoordinator, type BuiltinTraceOutput, type ContentTracingDriver } from './builtinTracing';
 import type { BuiltinAgentTabTarget, BuiltinBrowserHostLike } from './hostTypes';
+
+async function resolveElectronContentTracing(): Promise<ContentTracingDriver | undefined> {
+  try {
+    const mod = (await import('electron')) as { contentTracing?: ContentTracingDriver };
+    if (mod?.contentTracing && typeof mod.contentTracing.startRecording === 'function') {
+      return mod.contentTracing;
+    }
+  } catch {
+    /* 非 Electron 单测环境可能只提供部分 mock */
+  }
+  return undefined;
+}
 
 export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   readonly mode: BrowserUseMode = 'builtin';
   private bridge: BuiltinCdpBridge | undefined;
   private ensuring: Promise<number> | undefined;
+  private tracing: BuiltinTracingCoordinator | undefined;
   /** 宿主代次：`stop()` 自增。在途 `ensure()` 在 await 后复读它 —— 不符则关掉刚建好的
    *  桥并抛错，绝不写 `this.bridge`。否则「stop 期间在途 start」会把桥又挂回来：
    *  agent 侧看到 `running=true`，但目标监听已被摘除、工具调用永久超时（I10 宿主侧）。 */
   private lifecycle = 0;
 
   /** webBrowser 缺省 = 装配层未接线（理论不可达；ensure 时报清晰错误而非静默回落）。 */
-  constructor(private readonly webBrowser: WebBrowserService | undefined) {}
+  constructor(
+    private readonly webBrowser: WebBrowserService | undefined,
+    private readonly tracingDriver?: ContentTracingDriver,
+  ) {}
 
   get running(): boolean {
     return this.bridge !== undefined;
@@ -97,9 +114,14 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     return { targetId: tab.targetId };
   }
 
-  /** 当前桥暴露给该会话的目标：agent tabs + 当前用户活动 tab。 */
-  agentListTabs(sessionId: string): BuiltinAgentTabTarget[] {
-    return this.webBrowser?.agentListTabs(sessionId) ?? [];
+  /** 当前桥暴露给该会话的目标：agent tabs + 当前用户活动 tab（传 includeFrozen 包含已冻结标签页）。 */
+  agentListTabs(sessionId: string, opts?: { includeFrozen?: boolean }): BuiltinAgentTabTarget[] {
+    return this.webBrowser?.agentListTabs(sessionId, opts) ?? [];
+  }
+
+  /** 面板收起前最近一次已知的 CSS 视口尺寸。 */
+  agentLastKnownViewport(sessionId: string): { width: number; height: number } | null {
+    return this.webBrowser?.agentLastKnownViewport(sessionId) ?? null;
   }
 
   /** 新建后台 agent tab（WebBrowserService 创建 WCV + about:blank + debugger，不激活）。 */
@@ -143,6 +165,11 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     this.webBrowser?.agentSetBackgroundViewport(sessionId, tabId, width, height, opts);
   }
 
+  /** 清除视口覆盖（解除 pinned；后台页恢复默认虚拟视口）。 */
+  agentClearBackgroundViewport(sessionId: string, tabId: string): void {
+    this.webBrowser?.agentClearBackgroundViewport(sessionId, tabId);
+  }
+
   /** 激活内置浏览器中的指定标签页。 */
   agentActivateTab(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean } {
     return this.webBrowser?.agentActivateTab(sessionId, tabId) ?? { ok: false, visible: false, popped: false };
@@ -157,6 +184,31 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   onAgentViewReady(sessionId: string, cb: () => void): () => void {
     return this.webBrowser?.onAgentViewReady(sessionId, cb) ?? (() => undefined);
   }
+
+  async startBuiltinTrace(
+    sessionId: string,
+    categories: readonly string[],
+    driverOverride?: ContentTracingDriver,
+  ): Promise<void> {
+    if (!this.tracing) {
+      const driver = driverOverride ?? this.tracingDriver ?? (await resolveElectronContentTracing());
+      if (!driver) throw new Error('TRACE_UNAVAILABLE: Electron contentTracing 不可用');
+      this.tracing = new BuiltinTracingCoordinator(driver);
+    }
+    await this.tracing.start(sessionId, categories);
+  }
+
+  async stopBuiltinTrace(
+    sessionId: string,
+    opts?: { maxEvents?: number; keepRawJson?: boolean },
+  ): Promise<BuiltinTraceOutput> {
+    if (!this.tracing) throw new Error('TRACE_NOT_OWNER: 当前会话未持有宿主性能 Trace');
+    return this.tracing.stop(sessionId, opts);
+  }
+
+  async cancelBuiltinTrace(sessionId: string): Promise<void> {
+    await this.tracing?.cancelIfOwned(sessionId);
+  }
 }
 
 /** BuiltinCdpBridge 的生产后端：薄转发到 WebBrowserService 的 agent* 方法组。 */
@@ -167,12 +219,29 @@ class WebBridgeBackend implements BuiltinBridgeBackend {
     return this.webBrowser.agentListTargets();
   }
 
-  sendCdp(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> {
-    return this.webBrowser.agentCdpSend(webContentsId, method, params);
+  sendCdp(
+    webContentsId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<unknown> {
+    return this.webBrowser.agentCdpSend(webContentsId, method, params, targetSessionId);
   }
 
   onCdpEvent(webContentsId: number, cb: (method: string, params: unknown) => void): () => void {
     return this.webBrowser.agentCdpOn(webContentsId, cb);
+  }
+
+  getExecutionContexts(webContentsId: number) {
+    return this.webBrowser.agentGetExecutionContexts(webContentsId);
+  }
+
+  listOopifTargets(webContentsId: number) {
+    return this.webBrowser.agentListOopifTargets(webContentsId);
+  }
+
+  onOopifEvent(webContentsId: number, cb: (ev: BuiltinOopifBridgeEvent) => void): () => void {
+    return this.webBrowser.agentOopifOn(webContentsId, cb);
   }
 
   captureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> {

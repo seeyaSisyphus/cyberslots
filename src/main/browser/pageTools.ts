@@ -9,7 +9,7 @@
 
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
-import { BUDGET, truncate } from "./policy";
+import { BUDGET, redactUrlForTool, truncate } from "./policy";
 import {
   applyStaticHtmlHarness,
   isAllowedNavUrl,
@@ -259,7 +259,7 @@ async function listBrowserPages(
       const isoMeta = ref?.isolatedContextOfPage?.get(p);
       return {
         pageId: rec.id,
-        url: p.url(),
+        url: redactUrlForTool(p.url()),
         title: await p.title().catch(() => ""),
         active: p === active,
         owned: rec.ownsPage,
@@ -287,7 +287,7 @@ async function listAppPages(
     if (p.isClosed() || host.pageActionPending(p, sessionId)) continue;
     list.push({
       pageId: host.ledger.idOf(p) ?? "",
-      url: p.url(),
+      url: redactUrlForTool(p.url()),
       title: await p.title().catch(() => ""),
       active: p === ref.page,
       origin: "app",
@@ -322,7 +322,7 @@ async function runBuiltinListPages(
     if (rec.owner === sessionId && !byTab.has(key))
       byTab.set(key, { id: rec.id, builtin: rec.key });
   }
-  const raw = host.host.agentListTabs(sessionId);
+  const raw = host.host.agentListTabs(sessionId, { includeFrozen: true });
   const ordered = [
     ...raw.filter((t) => t.owner === "agent"),
     ...raw.filter((t) => t.owner === "user"),
@@ -341,7 +341,7 @@ async function runBuiltinListPages(
       return {
         ...(rec ? { pageId: rec.id } : {}),
         tabId: t.tabId,
-        url: live ? live.url() : t.url,
+        url: redactUrlForTool(live ? live.url() : t.url),
         title: live
           ? (await live.title().catch(() => "")) || t.title
           : t.title,
@@ -349,7 +349,8 @@ async function runBuiltinListPages(
         visible: isVisible,
         owner: t.owner,
         origin: "builtin",
-        ready: live !== undefined,
+        ready: t.frozen ? false : live !== undefined,
+        ...(t.frozen ? { frozen: true } : {}),
         evidenceScope: isVisible ? "visible-page" : "agent-virtual-viewport",
         ...(!isVisible
           ? {
@@ -390,8 +391,11 @@ export async function runSelectPage(
     ref.page && ref.page !== page ? countActivePageScopedMocks(ref) : 0;
   const mockNote = pageScopedMockDropSuffix(droppedMocks);
   if (rec.origin === "builtin") {
-    // 只切 CDP 动作目标页；用户可视活动 tab 不变。
+    // 只切 CDP 动作目标页；用户可视活动 tab 不变（明确选择 user tab 时记标以备折叠保留）。
     host.setBuiltinActionPage(sessionId, ref, page);
+    if (ref.builtinPageMeta.get(page)?.owner === "user") {
+      ref.userTabExplicit = true;
+    }
     await host.settleDomQuiet(page);
     if (!guard.alive(ref)) return staleResult();
     const title = (await page.title().catch(() => "")) || page.url();
@@ -987,9 +991,9 @@ export async function resolvePage(
     const owner = host.ledger.ownerOfId(pageId);
     if (owner !== undefined && owner !== sessionId)
       return { error: pageUnavailableText(pageId) };
-    const target = isBuiltinHost(host.host)
+    let target = isBuiltinHost(host.host)
       ? host.host
-          .agentListTabs(sessionId)
+          .agentListTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
           .find(
             (t) =>
               t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId,
@@ -997,6 +1001,13 @@ export async function resolvePage(
       : undefined;
     if (!target)
       return { error: pageStaleText(pageId, "标签页已关闭或用户已切换") };
+    if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
+      host.host.agentActivateTab?.(sessionId, target.tabId);
+      target =
+        host.host
+          .agentListTabs(sessionId)
+          .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId) ?? target;
+    }
     const rebound = await host.syncBuiltinPage(
       sessionId,
       ref,
@@ -1024,9 +1035,9 @@ export async function resolvePage(
   }
   let page = rec.page as Page;
   if (rec.builtin) {
-    const target = isBuiltinHost(host.host)
+    let target = isBuiltinHost(host.host)
       ? host.host
-          .agentListTabs(sessionId)
+          .agentListTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
           .find(
             (t) =>
               t.epoch === rec.builtin!.epoch &&
@@ -1036,6 +1047,13 @@ export async function resolvePage(
     if (!target) {
       host.ledger.markStale(pageId, "标签页已关闭或用户已切换");
       return { error: pageStaleText(pageId, "标签页已关闭或用户已切换") };
+    }
+    if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
+      host.host.agentActivateTab?.(sessionId, target.tabId);
+      target =
+        host.host
+          .agentListTabs(sessionId)
+          .find((t) => t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId) ?? target;
     }
     if (page.isClosed()) {
       const rebound = await host.syncBuiltinPage(

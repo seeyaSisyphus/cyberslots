@@ -34,7 +34,7 @@ import net, { type Socket } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
-import { BuiltinCdpBridge, rpcTimeoutMs, type BuiltinBridgeTarget } from './builtinCdpBridge';
+import { BuiltinCdpBridge, rpcTimeoutMs, type BuiltinBridgeTarget, type BuiltinOopifBridgeEvent } from './builtinCdpBridge';
 import { BuiltinBrowserHost } from './BuiltinBrowserHost';
 
 /** 测试用 targetId（真实环境 = tab 主 frame 的 CDP frame id；桥对 id 不透明，任意串即可）。 */
@@ -779,5 +779,106 @@ describe('BuiltinBrowserHost · stop 期间在途 ensure 不复活桥（host.bui
     // 宿主从未采纳桥：没有注册过任何目标监听（注册了就等于桥复活、agent 侧仍有 running）。
     // stop() 自己会以 null 摘监听，故这里只看「非空监听」。
     expect(listeners.filter((fn) => fn !== null)).toEqual([]);
+  });
+});
+
+describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 慢 RPC / OOPIF iframe', () => {
+  it('slow RPC 超时档位覆盖 HeapProfiler / Profiler / CSS / Audits', () => {
+    expect(rpcTimeoutMs('HeapProfiler.takeHeapSnapshot')).toBe(60_000);
+    expect(rpcTimeoutMs('HeapProfiler.collectGarbage')).toBe(30_000);
+    expect(rpcTimeoutMs('Profiler.takePreciseCoverage')).toBe(30_000);
+    expect(rpcTimeoutMs('CSS.stopRuleUsageTracking')).toBe(20_000);
+    expect(rpcTimeoutMs('Audits.enable')).toBe(15_000);
+  });
+
+  it('ExecutionContext 缓存命中时跳过破坏性 Runtime.disable 并合成重放 executionContextCreated', async () => {
+    const sent: Array<{ method: string }> = [];
+    const bridge = new BuiltinCdpBridge({
+      listTargets: () => [target(42)],
+      sendCdp: vi.fn(async (_wc, method) => {
+        sent.push({ method });
+        return {};
+      }),
+      onCdpEvent: () => () => undefined,
+      getExecutionContexts: () => [
+        { id: 9, origin: 'https://a.example', name: '', uniqueId: 'u-9', auxData: { isDefault: true } },
+      ],
+      captureJpeg: async () => '',
+      userAgent: () => 'UA',
+    });
+    const port = await bridge.start();
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    try {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = client.events[0]!.params.sessionId as string;
+
+      await client.send('Runtime.enable', {}, ses);
+      expect(sent.some((m) => m.method === 'Runtime.disable')).toBe(false);
+      expect(sent.some((m) => m.method === 'Runtime.enable')).toBe(true);
+      await client.waitEvent((e) => e.method === 'Runtime.executionContextCreated' && e.sessionId === ses);
+    } finally {
+      await client.close().catch(() => undefined);
+      await bridge.stop();
+    }
+  });
+
+  it('WS 断连后自动对存活目标回滚 Fetch.enable 等有状态域并路由 OOPIF iframe（严禁泄漏 worker）', async () => {
+    const sent: Array<{ wc: number; method: string; targetSessionId?: string }> = [];
+    let oopifCb: ((ev: BuiltinOopifBridgeEvent) => void) | undefined;
+    const bridge = new BuiltinCdpBridge({
+      listTargets: () => [target(42)],
+      sendCdp: vi.fn(async (wc, method, _params, targetSessionId) => {
+        sent.push({ wc, method, targetSessionId });
+        return { ok: true };
+      }),
+      onCdpEvent: () => () => undefined,
+      listOopifTargets: () => [
+        { sessionId: 'el-sub-1', targetId: 'iframe-1', type: 'iframe', url: 'https://sub.example/', title: 'Sub' },
+      ],
+      onOopifEvent: (_wc, cb) => {
+        oopifCb = cb;
+        return () => {
+          oopifCb = undefined;
+        };
+      },
+      captureJpeg: async () => '',
+      userAgent: () => 'UA',
+    });
+    const port = await bridge.start();
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    try {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const pageSes = client.events[0]!.params.sessionId as string;
+
+      await client.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, pageSes);
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true }, pageSes);
+      await client.waitEvent(
+        (e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes,
+      );
+      const oopifEv = client.events.find(
+        (e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes,
+      )!;
+      const oopifSes = oopifEv.params.sessionId as string;
+      expect((oopifEv.params.targetInfo as { type: string }).type).toBe('iframe');
+
+      await client.send('Runtime.evaluate', { expression: '1+1' }, oopifSes);
+      expect(sent).toContainEqual({
+        wc: 42,
+        method: 'Runtime.evaluate',
+        targetSessionId: 'el-sub-1',
+      });
+
+      oopifCb?.({ kind: 'event', targetSessionId: 'el-sub-1', method: 'Runtime.consoleAPICalled', params: { type: 'log' } });
+      await client.waitEvent((e) => e.method === 'Runtime.consoleAPICalled' && e.sessionId === oopifSes);
+
+      // 断连前关 WS 触发 dispose 回滚 Fetch.disable
+      await client.close();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(sent.some((s) => s.method === 'Fetch.disable' && s.wc === 42)).toBe(true);
+    } finally {
+      await bridge.stop();
+    }
   });
 });

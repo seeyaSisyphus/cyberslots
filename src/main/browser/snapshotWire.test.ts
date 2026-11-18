@@ -47,7 +47,7 @@ describe('snapshotWire · AX/DOM 线型折算', () => {
   });
 
   it('collectDomInfo：文档节点 frameId 折算 loaderId、子节点继承、password 标记', () => {
-    const out = new Map<number, { loaderId?: string; password: boolean }>();
+    const out = new Map<number, { loaderId?: string; frameId?: string; password: boolean }>();
     const root: DomNodeWire = {
       nodeName: '#document',
       backendNodeId: 1,
@@ -66,10 +66,10 @@ describe('snapshotWire · AX/DOM 线型折算', () => {
       ],
     };
     collectDomInfo(root, 'FALLBACK', new Map([['F1', 'L1']]), out);
-    expect(out.get(1)).toEqual({ loaderId: 'L1', password: false });
-    expect(out.get(2)).toEqual({ loaderId: 'L1', password: true });
-    expect(out.get(3)).toEqual({ loaderId: 'L1', password: false });
-    expect(out.get(4)).toEqual({ loaderId: 'L1', password: false });
+    expect(out.get(1)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false });
+    expect(out.get(2)).toEqual({ loaderId: 'L1', frameId: 'F1', password: true });
+    expect(out.get(3)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false });
+    expect(out.get(4)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false });
   });
 
   it('isBlankPage：空白页/newtab 命中，普通 URL 不命中', () => {

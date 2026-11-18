@@ -60,6 +60,7 @@ export function invalidatePageCaches(ref: PageRef): void {
   ref.uidRegistry.clear();
   ref.snapPage = undefined;
   ref.lastSnapshotText = undefined;
+  ref.lastSnapshotBoxes = undefined;
   ref.domInfo = undefined;
   ref.domInfoLoaders = undefined;
   ref.sensitiveUids.clear();

@@ -61,6 +61,12 @@ export interface WebAcceptCompare {
   phase: 'loading' | 'ok' | 'stale' | 'error';
   /** 重裁得到的当前图（data URL）。 */
   currentDataUrl?: string;
+  /** YIQ 像素差异结果（当有基线图且非全页兜底时计算）。 */
+  diffStatus?: 'match' | 'different' | 'dimension-mismatch';
+  diffRatio?: number;
+  diffPixels?: number;
+  totalPixels?: number;
+  diffDataUrl?: string;
 }
 
 interface WebAcceptStore {
@@ -208,20 +214,44 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
     const item = (get().batches[sessionId] ?? []).find((b) => b.id === batchId)?.items.find((i) => i.id === itemId);
     if (!item?.box) return;
     set({ compare: { sessionId, batchId, itemId, phase: 'loading' } });
-    void window.cyberslots.webRecapture({
-      sessionId,
-      selector: item.selector || undefined,
-      framePath: item.framePath,
-      shadowPath: item.shadowPath,
-      region: item.region,
-      box: item.box,
-      scroll: item.scroll ?? { x: 0, y: 0 },
-    }).then((res) => {
-      // 期间用户已关闭/切换对比目标 → 丢弃回包
-      const cur = get().compare;
-      if (!cur || cur.itemId !== itemId) return;
-      if (res.ok && res.dataUrl) set({ compare: { ...cur, phase: 'ok', currentDataUrl: res.dataUrl } });
-      else set({ compare: { ...cur, phase: res.reason === 'stale' ? 'stale' : 'error' } });
+    const resolveBaseline = async (): Promise<string | undefined> => {
+      if (item.thumbDataUrl) return item.thumbDataUrl;
+      if (!item.attachmentPath || !window.cyberslots.attachmentDataUrl) return undefined;
+      return (await window.cyberslots.attachmentDataUrl(item.attachmentPath).catch(() => null)) ?? undefined;
+    };
+    void resolveBaseline().then((baselineDataUrl) => {
+      const active = get().compare;
+      if (!active || active.itemId !== itemId) return;
+      return window.cyberslots.webRecapture({
+        sessionId,
+        selector: item.selector || undefined,
+        framePath: item.framePath,
+        shadowPath: item.shadowPath,
+        region: item.region,
+        box: item.box,
+        scroll: item.scroll ?? { x: 0, y: 0 },
+        ...(baselineDataUrl ? { baselineDataUrl } : {}),
+      }).then((res) => {
+        // 期间用户已关闭/切换对比目标 → 丢弃回包
+        const cur = get().compare;
+        if (!cur || cur.itemId !== itemId) return;
+        if (res.ok && res.dataUrl) {
+          set({
+            compare: {
+              ...cur,
+              phase: 'ok',
+              currentDataUrl: res.dataUrl,
+              diffStatus: res.diffStatus,
+              diffRatio: res.diffRatio,
+              diffPixels: res.diffPixels,
+              totalPixels: res.totalPixels,
+              diffDataUrl: res.diffDataUrl,
+            },
+          });
+        } else {
+          set({ compare: { ...cur, phase: res.reason === 'stale' ? 'stale' : 'error' } });
+        }
+      });
     }).catch(() => {
       const cur = get().compare;
       if (cur?.itemId === itemId) set({ compare: { ...cur, phase: 'error' } });

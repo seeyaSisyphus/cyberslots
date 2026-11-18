@@ -12,6 +12,8 @@
  * DOMContentLoaded。
  */
 
+import { DOM_SOURCE_ATTRIBUTION_HELPERS_JS } from '../../shared/domSourceAttribution';
+
 /** isolated world 内执行的完整源码（IIFE，幂等）。 */
 export const ANNOTATION_LAYER_SRC = `
 (() => {
@@ -197,95 +199,7 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   // ------------------------------------------------------------ React 组件树路径
-  // 走 DOM 节点的 __reactFiber$* 自有 key（__REACT_DEVTOOLS_GLOBAL_HOOK__ 是
-  // DevTools 扩展注入的，内置浏览器不存在）。_debugSource 依赖 JSX dev transform。
-  function reactPath(el) {
-    try {
-      const key = Object.keys(el).find((k) => k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
-      if (!key) return undefined;
-      let fiber = el[key];
-      const names = [];
-      let source;
-      for (let d = 0; fiber && d < 10; d++) {
-        const ty = fiber.type;
-        if (typeof ty === 'function') {
-          const name = ty.displayName || ty.name;
-          if (name) names.push(name);
-        } else if (ty && typeof ty === 'object') {
-          const name = ty.displayName || ty.name || (ty.render && (ty.render.displayName || ty.render.name));
-          if (name) names.push(name);
-        }
-        if (!source && fiber._debugSource && fiber._debugSource.fileName) {
-          // 原始 fileName:line 透传——路径前缀归一化统一挪主进程做
-          source = fiber._debugSource.fileName + ':' + fiber._debugSource.lineNumber;
-        }
-        fiber = fiber.return;
-      }
-      if (!names.length) return undefined;
-      return { path: names.reverse().join(' > '), source };
-    } catch {
-      return undefined;
-    }
-  }
-
-  // ------------------------------------------------------------ Vue 组件树路径
-  // 优先级：data-v-inspector（vue-devtools vite 插件 / vite-plugin-vue-inspector
-  // 注入，格式 "src/App.vue:5:9"，元素级最精确）> Vue3 __file > Vue2 __file。
-  // source 一律保留原始路径不做剥离，归一化统一在主进程做。
-  function vuePath(el) {
-    try {
-      // 1. data-v-inspector：从 el 沿 DOM 向上找最近的注入属性
-      let inspector;
-      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-        const v = cur.getAttribute && cur.getAttribute('data-v-inspector');
-        if (v) { inspector = v; break; }
-      }
-      // 2. Vue 3：__vueParentComponent 挂在渲染节点上（拿不到就沿父级向上找）
-      let inst = null;
-      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-        if (cur.__vueParentComponent) { inst = cur.__vueParentComponent; break; }
-      }
-      if (inst) {
-        const BUILTIN = { Fragment: 1, Teleport: 1, Suspense: 1, Transition: 1, TransitionGroup: 1, KeepAlive: 1, BaseTransition: 1 };
-        const names = [];
-        let file;
-        for (let d = 0; inst && d < 10; d++) {
-          const ty = inst.type || {};
-          const name = ty.__name || ty.name;
-          if (name && !BUILTIN[name]) names.push(name);
-          if (!file && ty.__file) file = ty.__file; // SFC dev 模式注入的绝对路径
-          inst = inst.parent;
-        }
-        if (inspector || names.length || file) {
-          return { path: names.length ? names.reverse().join(' > ') : undefined, source: inspector || file };
-        }
-      }
-      // 3. Vue 2 兜底：el.__vue__ 实例链（拿不到同样沿父级向上找）
-      let vm = null;
-      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-        if (cur.__vue__) { vm = cur.__vue__; break; }
-      }
-      if (vm) {
-        const names = [];
-        let file;
-        for (let d = 0; vm && d < 10; d++) {
-          const opts = vm.$options || {};
-          const name = opts.name || opts._componentTag;
-          if (name) names.push(name);
-          if (!file && opts.__file) file = opts.__file;
-          vm = vm.$parent;
-        }
-        if (inspector || names.length || file) {
-          return { path: names.length ? names.reverse().join(' > ') : undefined, source: inspector || file };
-        }
-      }
-      // 仅 inspector 命中（组件链缺失）也算拿到 Vue 信息
-      if (inspector) return { path: undefined, source: inspector };
-      return undefined;
-    } catch {
-      return undefined;
-    }
-  }
+  ${DOM_SOURCE_ATTRIBUTION_HELPERS_JS}
 
   // ------------------------------------------------------------ 元素信息
   const STYLE_KEYS = ['display', 'position', 'font-size', 'font-weight', 'color', 'background-color', 'padding', 'margin', 'border-radius', 'gap', 'width', 'height'];

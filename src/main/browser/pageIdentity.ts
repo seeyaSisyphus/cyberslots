@@ -308,6 +308,45 @@ export function newPageLedger(boot?: string): PageLedger {
   return new PageLedger(boot);
 }
 
+/** O(1) targetId <-> Page 缓存（减少 N tab 枚举时的反复 Target.getTargetInfo 探测）。 */
+export class PageTargetCache {
+  private readonly byTargetId = new Map<string, object>();
+  private readonly byPage = new Map<object, string>();
+
+  bind(targetId: string, page: object): void {
+    if (!targetId) return;
+    const prevTarget = this.byPage.get(page);
+    if (prevTarget && prevTarget !== targetId) {
+      if (this.byTargetId.get(prevTarget) === page) this.byTargetId.delete(prevTarget);
+    }
+    const prevPage = this.byTargetId.get(targetId);
+    if (prevPage && prevPage !== page) {
+      if (this.byPage.get(prevPage) === targetId) this.byPage.delete(prevPage);
+    }
+    this.byTargetId.set(targetId, page);
+    this.byPage.set(page, targetId);
+  }
+
+  get(targetId: string): object | undefined {
+    return this.byTargetId.get(targetId);
+  }
+
+  targetOf(page: object): string | undefined {
+    return this.byPage.get(page);
+  }
+
+  deletePage(page: object): void {
+    const tid = this.byPage.get(page);
+    if (tid && this.byTargetId.get(tid) === page) this.byTargetId.delete(tid);
+    this.byPage.delete(page);
+  }
+
+  clear(): void {
+    this.byTargetId.clear();
+    this.byPage.clear();
+  }
+}
+
 /** pageId 单调序（`p<boot>-<n>` 的 n；list 排序用，避免字符串序把 -10 排在 -2 前）。 */
 export function pageIdSeq(id: string): number {
   const dash = id.lastIndexOf("-");
