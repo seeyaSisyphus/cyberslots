@@ -243,4 +243,70 @@ describe('RaceManager 角色回合费用出口（端到端）', () => {
   it('未匹配费率的模型仍返回 undefined（不计，不瞎估）', async () => {
     expect(await settleCostFor('totally-unknown-model-xyz')).toBeUndefined();
   }, 60_000);
+
+  it('★ gemini-pro-orchestrator 与多模型 byModel 分段能正确算价（不再落回 undefined / ¥0）', async () => {
+    // 单回合直接使用 gemini-pro-orchestrator（Antigravity 编排模型）
+    const orchCost = await settleCostFor('gemini-pro-orchestrator', 'gemini-pro-orchestrator');
+    expect(orchCost).toBeCloseTo(2.1, 10); // 1M * $2 + 10k * $10 = $2.10
+
+    // 多模型分段汇总（byModel）：orchestrator + claude-haiku-4.5 按段分别计价累加
+    const settings = { get: () => ({ cnyRate: 7.2, displayCurrency: 'cny' }) };
+    const mgr = new RaceManager(makeSessions('gemini-pro-orchestrator'), settings as never);
+    let settled: number | undefined;
+    let settledPartial: boolean | undefined;
+    let done = false;
+    mgr.onTurnEnded('role-x', (_r, _u, _q, costUsd, costPartial) => {
+      settled = costUsd;
+      settledPartial = costPartial;
+      done = true;
+    });
+    for (const cb of listeners) {
+      cb({
+        type: 'turn.ended',
+        turnId: 1,
+        stopReason: 'end_turn',
+        resolvedModel: 'gemini-pro-orchestrator',
+        usage: {
+          inputTokens: 1_500_000,
+          outputTokens: 110_000,
+          byModel: [
+            { model: 'gemini-pro-orchestrator', inputTokens: 1_000_000, outputTokens: 100_000 }, // 2 + 1 = $3
+            { model: 'claude-haiku-4.5', inputTokens: 500_000, outputTokens: 10_000 }, // 0.5 + 0.05 = $0.55
+          ],
+        },
+      });
+    }
+    for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 250));
+    expect(settled).toBeCloseTo(3.55, 10);
+    expect(settledPartial).toBeUndefined();
+
+    // 部分分段无费率 → 上报 costPartial=true；零 token 分段回 fallback raw
+    let mixedCost: number | undefined;
+    let mixedPartial: boolean | undefined;
+    done = false;
+    mgr.onTurnEnded('role-x', (_r, _u, _q, costUsd, costPartial) => {
+      mixedCost = costUsd;
+      mixedPartial = costPartial;
+      done = true;
+    });
+    for (const cb of listeners) {
+      cb({
+        type: 'turn.ended',
+        turnId: 2,
+        stopReason: 'end_turn',
+        resolvedModel: 'gemini-pro-orchestrator',
+        usage: {
+          inputTokens: 1_200_000,
+          outputTokens: 20_000,
+          byModel: [
+            { model: 'gemini-pro-orchestrator', inputTokens: 1_000_000, outputTokens: 10_000 },
+            { model: 'totally-unknown-model-xyz', inputTokens: 200_000, outputTokens: 10_000 },
+          ],
+        },
+      });
+    }
+    for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 250));
+    expect(mixedCost).toBeCloseTo(2.1, 10);
+    expect(mixedPartial).toBe(true);
+  }, 60_000);
 });

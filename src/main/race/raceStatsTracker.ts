@@ -206,7 +206,13 @@ export class RaceStatsTracker {
    *  回落按**结算时刻**的 `g.stage` 记账 —— 这是刻意保留的兼容分支：宁可把这笔
    *  用量记在当下这个工作阶段头上，也不让它无声消失（`runTurn` 是唯一调用点，
    *  恒传 `ownerStage`，故该分支只在「起跑于非工作阶段」时生效）。 */
-  recordUsage(g: RaceGroup, usage?: UsageInfo, costUsd?: number, stage?: RaceWorkStage): void {
+  recordUsage(
+    g: RaceGroup,
+    usage?: UsageInfo,
+    costUsd?: number,
+    stage?: RaceWorkStage,
+    costPartial?: boolean,
+  ): void {
     if (!usage || usage.approx) return;
     const target = stage ?? (isWorkStage(g.stage) ? g.stage : undefined);
     if (!target) return;
@@ -214,13 +220,22 @@ export class RaceStatsTracker {
     const outputTokens = usage.outputTokens ?? 0;
     const cachedTokens = Math.min(usage.cachedInputTokens ?? 0, inputTokens);
     if (!inputTokens && !outputTokens) return;
-    this.bump(g, target, { inputTokens, outputTokens, cachedTokens, costUsd });
+    this.bump(g, target, { inputTokens, outputTokens, cachedTokens, costUsd, ...(costPartial ? { costPartial: true } : {}) });
   }
 
   /** 往某阶段的累计桶加增量，随后持久化并推 race.stats。 */
   bump(g: RaceGroup, stage: RaceWorkStage, delta: Partial<RaceStageStats>): void {
     const prev = g.stats?.[stage] ?? { durationMs: 0, inputTokens: 0, outputTokens: 0 };
     const roleDurations = mergeRoleDurations(prev.roleDurations, delta.roleDurations);
+    const hasPrevTokens = prev.inputTokens + prev.outputTokens > 0;
+    const hasDeltaTokens = (delta.inputTokens ?? 0) + (delta.outputTokens ?? 0) > 0;
+    const prevHasCost = prev.costUsd !== undefined && (prev.costUsd > 0 || !hasPrevTokens);
+    const deltaHasCost = delta.costUsd !== undefined;
+    const costUsd = prevHasCost || deltaHasCost ? (prev.costUsd ?? 0) + (delta.costUsd ?? 0) : undefined;
+    const costPartial =
+      Boolean(prev.costPartial || delta.costPartial) ||
+      (prevHasCost && hasDeltaTokens && !deltaHasCost) ||
+      (deltaHasCost && hasPrevTokens && !prevHasCost);
     g.stats = {
       ...g.stats,
       [stage]: {
@@ -228,7 +243,8 @@ export class RaceStatsTracker {
         inputTokens: prev.inputTokens + (delta.inputTokens ?? 0),
         outputTokens: prev.outputTokens + (delta.outputTokens ?? 0),
         cachedTokens: (prev.cachedTokens ?? 0) + (delta.cachedTokens ?? 0),
-        costUsd: (prev.costUsd ?? 0) + (delta.costUsd ?? 0),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(costPartial ? { costPartial: true } : {}),
         ...(roleDurations ? { roleDurations } : {}),
       },
     };

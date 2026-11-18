@@ -224,9 +224,12 @@ describe('RaceStatusPill · pillMemberStatus', () => {
     expect(pillMemberStatus(active, 'racerA', makeMeta('idle'), 'sA')).toBe('stopped');
   });
 
-  it('interrupted 时不显示运行态', () => {
+  it('interrupted 时未水合/重启已关闭/空闲收敛为 stopped；本进程真在飞（running）保持 running', () => {
     const race = makeRace({ stage: 'planning', interrupted: true });
-    expect(pillMemberStatus(race, 'racerA', makeMeta('running'), 'sA')).toBe('stopped');
+    expect(pillMemberStatus(race, 'racerA', undefined, 'sA')).toBe('stopped');
+    expect(pillMemberStatus(race, 'racerA', makeMeta('closed'), 'sA')).toBe('stopped');
+    expect(pillMemberStatus(race, 'racerA', makeMeta('idle'), 'sA')).toBe('stopped');
+    expect(pillMemberStatus(race, 'racerA', makeMeta('running'), 'sA')).toBe('running');
   });
 
   it('初审降级（failed）→ stopped：不得显示为等待中（与泳道 RacePitWall 同口径）', () => {

@@ -13,12 +13,27 @@ import { RemoteError } from './deviceRegistry';
 import { mergeAttachmentParams, raceAttachmentLimits, sessionAttachmentLimits } from './attachmentStore';
 import { toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
+import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 import { assertRaceMessageVisible, readRaceMessages } from './raceMessageReads';
 import { parseRaceContextRecipe } from '@shared/raceContext';
 import { SCOPE, RACE_ARTIFACT_KINDS, requireRemoteSession, str, MAX_SEND_TEXT_CHARS, RACE_PROMPT_MAX_CHARS, type RpcDeps, msgLang, messageBodyOf, autoTitleRemote, ingestAttachments, readRaceArtifactBody } from './rpcShared';
 
 export interface RpcRaceHost {
   readonly deps: RpcDeps;
+}
+
+function projectRace(
+  host: RpcRaceHost,
+  group: RaceGroup,
+  readAliases?: () => ReturnType<typeof readClaudeAliasModelMap>,
+): RemoteRaceGroup {
+  const race = host.deps.race;
+  return toRemoteRaceGroup(
+    group,
+    host.deps.sessions,
+    race ? (sid) => race.isAwaitingBgDrain?.(sid) ?? false : undefined,
+    readAliases,
+  );
 }
 
 // ------------------------------------------------------------- 查询实现
@@ -32,10 +47,12 @@ export function raceList(host: RpcRaceHost, params: Record<string, unknown>): Re
     if (typeof params.sessionId !== 'string' || !params.sessionId) throw new RemoteError(-32602, 'invalid_params: sessionId');
     sessionId = params.sessionId;
   }
+  let cachedAliases: ReturnType<typeof readClaudeAliasModelMap> | undefined;
+  const readAliases = (): ReturnType<typeof readClaudeAliasModelMap> => (cachedAliases ??= readClaudeAliasModelMap());
   return host.deps.race
     .list()
     .filter((g) => !sessionId || g.parentSessionId === sessionId || Object.values(g.sessions).includes(sessionId))
-    .map((g) => toRemoteRaceGroup(g, host.deps.sessions));
+    .map((g) => projectRace(host, g, readAliases));
 }
 
 /** race.defaults — 手机发令面板默认配置（只投影展示/回传所需字段）。 */
@@ -142,7 +159,7 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
   // 首条消息即赛马：宿主会话仍是默认标题时，用赛马任务命名（桌面 raceStore
   // startRace 的 autoTitleIfDefault 同口径）。
   autoTitleRemote(host.deps, meta.id, prompt);
-  return { raceId: group.id, race: toRemoteRaceGroup(group, host.deps.sessions) };
+  return { raceId: group.id, race: projectRace(host, group) };
 }
 
 export function requireRace(host: RpcRaceHost, raceId: unknown): { race: RaceManager; group: NonNullable<ReturnType<RaceManager['get']>> } {
@@ -156,7 +173,7 @@ export function requireRace(host: RpcRaceHost, raceId: unknown): { race: RaceMan
 
 export function raceGet(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceMessages(host: RpcRaceHost, params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
@@ -241,7 +258,7 @@ export function raceAdopt(host: RpcRaceHost, params: Record<string, unknown>): R
   assertRaceCommand(host, group, { type: 'adopt' });
   const comment = params.comment === undefined ? undefined : str(params.comment, 'comment', 4000).trim() || undefined;
   race.adopt(group.id, raw as RaceAdoptStrategy, comment);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.revise — 提交批注 → 裁判修订出 v+1（须已有最终方案）。 */
@@ -251,7 +268,7 @@ export function raceRevise(host: RpcRaceHost, params: Record<string, unknown>): 
   if (!annotation) throw new RemoteError(-32602, 'invalid_params: annotation');
   assertRaceCommand(host, group, { type: 'revise' });
   race.revise(group.id, annotation);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.finalize — 定稿当前最终方案 → 进入 Builder 执行。 */
@@ -259,7 +276,7 @@ export function raceFinalize(host: RpcRaceHost, params: Record<string, unknown>)
   const { race, group } = requireRace(host, params.raceId);
   assertRaceCommand(host, group, { type: 'finalize' });
   race.finalize(group.id);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.artifact — 产物正文按需拉取（投影只外发存在性位图，正文走这里）。 */
@@ -281,7 +298,7 @@ export function raceOverrideAudit(host: RpcRaceHost, params: Record<string, unkn
   const { race, group } = requireRace(host, params.raceId);
   assertRaceCommand(host, group, { type: 'overrideAudit' });
   race.overrideAudit(group.id);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.eliminateRacer — 剔除选手。窗口：planning/rebuttal/judging 未采纳；
@@ -293,7 +310,7 @@ export function raceEliminateRacer(host: RpcRaceHost, params: Record<string, unk
   const racer = role as RacerRole;
   assertRaceCommand(host, group, { type: 'eliminateRacer', role: racer });
   race.eliminateRacer(group.id, racer);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.retryRacer — 单选手重试当前阶段回合（清历史白纸重跑；编排器校验产物缺失）。 */
@@ -303,7 +320,7 @@ export function raceRetryRacer(host: RpcRaceHost, params: Record<string, unknown
   if (typeof role !== 'string' || !(RACER_ROLES as readonly string[]).includes(role)) throw new RemoteError(-32602, 'invalid_params: role');
   assertRaceCommand(host, group, { type: 'retryRacer', role: role as RacerRole });
   race.retryRacer(group.id, role as RacerRole);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.acceptPreJudge — 采纳 AI 初审推荐（等同用推荐策略 adopt）。 */
@@ -311,7 +328,7 @@ export function raceAcceptPreJudge(host: RpcRaceHost, params: Record<string, unk
   const { race, group } = requireRace(host, params.raceId);
   assertRaceCommand(host, group, { type: 'acceptPreJudge' });
   race.acceptPreJudge(group.id);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.dismissPreJudge — 忽略 AI 初审推荐，回到纯人工选择。 */
@@ -319,7 +336,7 @@ export function raceDismissPreJudge(host: RpcRaceHost, params: Record<string, un
   const { race, group } = requireRace(host, params.raceId);
   assertRaceCommand(host, group, { type: 'dismissPreJudge' });
   race.dismissPreJudge(group.id);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.updateRole — 改选手/裁判/执行者/审计的引擎/模型/思考档（桌面 RoleTuneDialog 同语义）：
@@ -341,7 +358,7 @@ export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown
   // dsh 模式是建会话参数：白名单归一（仅 builder + 支持 preset 的引擎），未提供沿用旧值。
   const preset = sanitizeRaceRoleAgentPreset(role, engine, typeof raw.agentPreset === 'string' ? raw.agentPreset : prev?.agentPreset);
   race.updateRole(group.id, role as RaceRole, { engine, modelId, effort, ...(preset ? { agentPreset: preset } : {}) });
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.stopRole — 单角色停止（只中止该角色当前回合，不终止整场赛马）。
@@ -355,7 +372,7 @@ export function raceStopRole(host: RpcRaceHost, params: Record<string, unknown>)
   }
   assertRaceCommand(host, group, { type: 'stopRole', role: role as RaceRole });
   if (!race.stopRole(group.id, role as RaceRole)) throw new RemoteError(4009, 'race_invalid_state');
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.restartPlanning — 对方案不满意，清空各方方案与反驳回炉重赛
@@ -364,7 +381,7 @@ export function raceRestartPlanning(host: RpcRaceHost, params: Record<string, un
   const { race, group } = requireRace(host, params.raceId);
   assertRaceCommand(host, group, { type: 'restartPlanning' });
   race.restartPlanning(group.id);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.rerunJudge — 按既定采纳策略让裁判重新出方案（全新裁判会话白纸重出，v+1 覆盖）。 */
@@ -372,7 +389,7 @@ export function raceRerunJudge(host: RpcRaceHost, params: Record<string, unknown
   const { race, group } = requireRace(host, params.raceId);
   assertRaceCommand(host, group, { type: 'rerunJudge' });
   race.rerunJudge(group.id);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.revokeAdopt — 撤回采纳决策，回到「选择采纳策略」关口重选（仅裁判尚未出方案时）。 */
@@ -380,7 +397,7 @@ export function raceRevokeAdopt(host: RpcRaceHost, params: Record<string, unknow
   const { race, group } = requireRace(host, params.raceId);
   assertRaceCommand(host, group, { type: 'revokeAdopt' });
   race.revokeAdopt(group.id);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.messageBody：赛马泳道同款按需取回。

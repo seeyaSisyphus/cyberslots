@@ -347,7 +347,7 @@ export class MessageStore {
    *  两种形态不得混用（淘汰必先快照 ⇒ 未驻留时磁盘完整，二者等价可靠）。
    *  文件不存在返回 '0'，读取异常返回 undefined（调用方按无戳处理）。 */
   stamp(sessionId: string): string | undefined {
-    const st = this.states.get(sessionId);
+    const st = this.states.get(sessionId) ?? this.pendingEvict.get(sessionId);
     if (st) return `r${st.rev}`;
     return this.diskStamp(sessionId);
   }
@@ -376,6 +376,11 @@ export class MessageStore {
   /** 是否已在内存（SessionManager 的淘汰/统计判定用）。 */
   isResident(sessionId: string): boolean {
     return this.states.has(sessionId);
+  }
+
+  /** 在飞淘汰写链尚未落地前的版本号（防冷态读到淘汰前旧快照文件）。 */
+  pendingEvictRev(sessionId: string): number | undefined {
+    return this.pendingEvict.get(sessionId)?.rev;
   }
 
   // ------------------------------------------------------------ 折叠与直写

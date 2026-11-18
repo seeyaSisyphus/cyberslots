@@ -307,6 +307,27 @@ describe('RaceStatsTracker 用量记账', () => {
     });
     expect(g.stats?.repairing?.costUsd).toBeCloseTo(0.03, 10);
   });
+
+  it('未匹配费率的回合（costUsd=undefined）不写成 0；混合已计价与未计价回合标记 costPartial=true', () => {
+    const g = makeGroup({ stage: 'planning' });
+    const h = makeTracker();
+
+    // 只有 token、costUsd 未知：不得把 costUsd 强转成 0
+    h.tracker.recordUsage(g, { inputTokens: 1000, outputTokens: 200 }, undefined, 'planning');
+    expect(g.stats?.planning?.inputTokens).toBe(1000);
+    expect(g.stats?.planning?.costUsd).toBeUndefined();
+    expect(g.stats?.planning?.costPartial).toBeUndefined();
+
+    // 同阶段紧接着一个已计价回合：累计成正费用，同时因前段有未计价 token 而标记 costPartial=true
+    h.tracker.recordUsage(g, { inputTokens: 500, outputTokens: 100 }, 0.25, 'planning');
+    expect(g.stats?.planning?.costUsd).toBeCloseTo(0.25, 10);
+    expect(g.stats?.planning?.costPartial).toBe(true);
+
+    // 单回合内部混合了无费率 byModel 分段：首个回合直接带上 costPartial=true
+    h.tracker.recordUsage(g, { inputTokens: 500, outputTokens: 100 }, 0.3, 'auditing', true);
+    expect(g.stats?.auditing?.costUsd).toBeCloseTo(0.3, 10);
+    expect(g.stats?.auditing?.costPartial).toBe(true);
+  });
 });
 
   it('T7 openRoleTurn 独立累加单角色本阶段用时，并发/多次恢复均不双计阶段并集时长', () => {

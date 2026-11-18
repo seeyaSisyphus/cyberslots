@@ -230,17 +230,47 @@ describe('AuditCard · 审计中实时进展', () => {
     expect(resumeSpy).toHaveBeenCalledWith('r-live');
   });
 
-  it('赛马已被打断（interrupted）时：即使会话状态未知/残留 running 也如实显示「已停止」', async () => {
-    // 审计停摆 / 重启恢复后阶段链已死，主进程落 interrupted；会话 status 可能缺失
-    // （未水合）或残留 running。只看会话状态会把停摆的审计画成「进行中」且无重试入口。
+  it('赛马被打断（interrupted）时：会话未水合/重启已关闭/空闲显示「已停止」，本进程仍在跑保持「进行中」并可单角色停止', async () => {
+    // 重启恢复或正常停摆时 SessionManager 将历史置 closed/idle，未水合为 undefined → 如实「已停止」+ 重试入口。
     const interrupted = { ...liveAuditRace(), interrupted: true, error: '审计员未输出裁决行' } as unknown as RaceGroup;
-    for (const sessions of [[], [auditorMeta('running')]]) {
+    for (const sessions of [[], [auditorMeta('closed')], [auditorMeta('idle')]]) {
       useChatStore.setState({ sessions, ui: { [AUDITOR_SID]: { hydrated: true, messages: [] } } } as never);
       const c = await mount(<AuditCard race={interrupted} layout="dock" />);
       expect(c.textContent).toContain('已停止');
       expect(c.textContent).not.toContain('进行中');
       expect(c.querySelector('svg.lucide-rotate-ccw')).not.toBeNull();
     }
+
+    // 但若会话仍在本进程真正在飞（running，如前步失败打断后后台回合仍在继续），
+    // 如实保留「进行中」与单角色停止钮（不开放 steer，与 RaceOrchestrator 口径一致）。
+    useChatStore.setState({
+      sessions: [auditorMeta('running')],
+      ui: {
+        [AUDITOR_SID]: {
+          hydrated: true,
+          messages: [{ id: 'm-live', kind: 'text', turnId: 1, text: '仍在审计中…', streaming: true, createdAt: 10 }],
+        },
+      },
+    } as never);
+    const liveCard = await mount(<AuditCard race={interrupted} layout="dock" />);
+    expect(liveCard.textContent).toContain('进行中');
+    expect(liveCard.textContent).not.toContain('已停止');
+    expect(liveCard.querySelector('svg.lucide-rotate-ccw')).toBeNull();
+    expect(liveCard.querySelector('svg.lucide-message-circle')).toBeNull();
+    expect(liveCard.querySelector('svg.lucide-square')).not.toBeNull();
+
+    // 放大审计实时泳道弹窗后，阶段离开 auditing（如进入 repairing）时弹窗必须自动关闭，不得悬空
+    const liveRoot = roots[roots.length - 1]!;
+    const zoomBtn = liveCard.querySelector('svg.lucide-maximize2')?.closest('button');
+    expect(zoomBtn).not.toBeNull();
+    await act(async () => {
+      zoomBtn!.click();
+    });
+    expect(document.querySelector('div.fixed.z-50')?.textContent).toContain('仍在审计中…');
+    await act(async () => {
+      liveRoot.render(<AuditCard race={{ ...interrupted, stage: 'repairing' } as unknown as RaceGroup} layout="dock" />);
+    });
+    expect(document.querySelector('div.fixed.z-50')).toBeNull();
   });
 
   it('回合正常收笔后的宽限窗内不闪「已停止」（与 RaceLane 同策略）', async () => {
