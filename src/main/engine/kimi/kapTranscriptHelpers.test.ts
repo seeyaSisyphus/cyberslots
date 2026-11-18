@@ -80,7 +80,14 @@ describe('kapTranscriptHelpers', () => {
 
   it('collectTurnPromptIds 去重收集 openerPromptIds 与 user_message prompt_ids', () => {
     const stored: KapStoredTurn = {
-      header: { turn_id: 't1', ordinal: 1, kind: 'user', status: 'ended', steps: [] },
+      header: {
+        turn_id: 't1',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        started_at: '2026-11-18T12:00:00.000Z',
+        steps: [],
+      },
       items: new Map([
         [
           'u1',
@@ -89,6 +96,10 @@ describe('kapTranscriptHelpers', () => {
             item_id: 'u1',
             placement: 'opener',
             prompt_ids: ['p1', 'p2', ''],
+            origin: {},
+            text: '',
+            status: 'ended',
+            created_at: '2026-11-18T12:00:00.000Z',
           },
         ],
         [
@@ -98,6 +109,10 @@ describe('kapTranscriptHelpers', () => {
             item_id: 'u2',
             placement: 'steer',
             prompt_ids: ['p2', 'p3'],
+            origin: {},
+            text: '',
+            status: 'ended',
+            created_at: '2026-11-18T12:00:00.000Z',
           },
         ],
       ]),
@@ -139,6 +154,8 @@ describe('kapTranscriptHelpers', () => {
       item_id: 'tc1',
       name: 'Bash',
       status: 'running',
+      started_at: '2026-11-18T12:00:00.000Z',
+      created_at: '2026-11-18T12:00:00.000Z',
     };
     expect(extractKapToolArgs({ ...base, input: { cmd: 'ls' } })).toEqual({ args: { cmd: 'ls' } });
     expect(extractKapToolArgs({ ...base, input_text: '{"cmd":"pwd"}' })).toEqual({ args: { cmd: 'pwd' } });
