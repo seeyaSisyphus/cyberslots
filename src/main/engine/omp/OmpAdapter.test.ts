@@ -534,7 +534,7 @@ describe('OmpAdapter 逐消息用量（增量口径）', () => {
 
 describe('OmpAdapter 子代理卡关键判据', () => {
   it('lifecycle + progress → 卡：8 字段抽样 + <task-result> 键 = id', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame(subagentLifecycle());
     emitFrame(subagentProgress());
 
@@ -560,7 +560,7 @@ describe('OmpAdapter 子代理卡关键判据', () => {
   });
 
   it('task 工具卡工具名取自帧 toolName，不从 rawInput.name（实例名）反推', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_7',
@@ -574,7 +574,7 @@ describe('OmpAdapter 子代理卡关键判据', () => {
 
   it('★ read 标题取 args.path（含行区间）：同文件全文 + 区间可区分', async () => {
     // 旧实现标题取结果首行 `[path#hash]`（不含区间）→ 两次读取显示成同一行。
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_r1',
@@ -609,7 +609,7 @@ describe('OmpAdapter 子代理卡关键判据', () => {
     // （"Running agent A..." → "Running agent B..."）。旧实现每帧把首行写进卡标题
     // → 卡头在两个名字之间快速闪动。标题真源 = start 帧的 intent。
     // **N>1 批量派发已改为一成员一张卡（父卡抑制）**，本用例守 N<=1 的父卡路径。
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_8',
@@ -633,7 +633,7 @@ describe('OmpAdapter 子代理卡关键判据', () => {
   it('★ 批量派发：卡上聚合运行中的子代理 ids；一个终态后只剩其余的', async () => {
     // 取消按钮按 `content.subagent.ids` 寻址（一张卡可能聚合批量派发的多个子代理）。
     // 终态的不列入 —— 否则按钮会对着一个已结束的 id 发取消。
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     const progress = (id: string): Json => ({
       type: 'subagent_progress',
       payload: {
@@ -728,7 +728,7 @@ describe('OmpAdapter 宿主工具桥（回合制往返）', () => {
 
 describe('OmpAdapter 审批 select → permission.request（选项族）', () => {
   it('bash/edit/write 三类 title 各自出卡；旧两项帧仍 Approve/Deny（正文保真）', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame(bashApprovalSelect('a1', 'echo hi'));
     emitFrame(editApprovalSelect('a2', ['a.ts', 'b.ts']));
     emitFrame(writeApprovalSelect('a3', 'w.txt', 'hello'));
@@ -798,7 +798,7 @@ describe('OmpAdapter 审批 select → permission.request（选项族）', () =>
   it('YOLO / 无人值守自动批准仍回确切 Approve（不选 session 变体、也不出卡）', async () => {
     const variants: Array<Partial<OmpAdapterOptions>> = [{ permissionMode: 'yolo' }, { unattended: true }];
     for (const opts of variants) {
-      const { adapter, emitFrame, events, transport } = await makeAdapter(opts);
+      const { emitFrame, events, transport } = await makeAdapter(opts);
       emitFrame({
         type: 'extension_ui_request',
         id: 'auto-1',
@@ -814,7 +814,7 @@ describe('OmpAdapter 审批 select → permission.request（选项族）', () =>
   });
 
   it('提问选项混入时 fail-closed：仍走提问卡（isQuestion=true），不当审批吞掉', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({
       type: 'extension_ui_request',
       id: 'q-1',
@@ -982,7 +982,7 @@ describe('OmpAdapter P1 评审修复锚点', () => {
   });
 
   it('[m10] host_uri_request 显式回 isError（不让引擎悬挂）；tool_stream_update 归 DEFERRED 不刷 unknown-event', async () => {
-    const { adapter, emitFrame, transport } = await makeAdapter();
+    const { emitFrame, transport } = await makeAdapter();
     const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
     emitFrame({ type: 'host_uri_request', id: 'u1', operation: 'read', url: 'file:///x' });
     const sent = transport.sent.find((f) => f.type === 'host_uri_result');
@@ -1001,7 +1001,7 @@ describe('OmpAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.updat
     events.filter((e): e is Extract<EngineEvent, { type: 'plan.update' }> => e.type === 'plan.update');
 
   it('todo_reminder → plan.update（回合已开时按回合级投递，不全被吞成 DEFERRED）', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'agent_start' });
     emitFrame({
       type: 'todo_reminder',
@@ -1020,7 +1020,7 @@ describe('OmpAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.updat
   });
 
   it('todo_reminder 无回合在飞 → 会话级回填卡（不凭空开回合喂假看门狗）', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'todo_reminder', todos: [{ content: 'only', status: 'pending' }], attempt: 1 });
     const plan = plans(events).at(-1)!;
     expect(plan).toMatchObject({ turnId: 0, sessionLevel: true });
@@ -1029,7 +1029,7 @@ describe('OmpAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.updat
   });
 
   it('TodoStatus 5 值 → PlanEntry 3 值：blocked→pending、abandoned 如实丢弃、空清单=清空', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({
       type: 'todo_reminder',
       todos: [
@@ -1155,7 +1155,7 @@ describe('OmpAdapter 工具调用前单点占位正文', () => {
     events.flatMap((e) => (e.type === 'text.delta' || e.type === 'thinking.delta' ? [e.text] : []));
 
   it('★ 真机形态：同一 messageId 的 thinking/text 单点 + toolCall → 不产正文，只产工具卡', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     for (const eventType of ['thinking_delta', 'text_delta']) {
       emitFrame({
         type: 'message_update',
@@ -1182,21 +1182,21 @@ describe('OmpAdapter 工具调用前单点占位正文', () => {
   });
 
   it('message_end 缺 content 时以 stopReason:toolUse 为工具证据，仍不提前放行', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'message_update', messageId: 'msg-8', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
     emitFrame(assistantMessageEnd({}));
     expect(bodyText(events)).toEqual([]);
   });
 
   it('message_end 缺席：tool_execution_start 是独立丢弃证据', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'message_update', messageId: 'msg-7', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
     emitFrame({ type: 'tool_execution_start', toolCallId: 'bash_46', toolName: 'bash', args: { command: 'git diff' } });
     expect(bodyText(events)).toEqual([]);
   });
 
   it('普通句末独立点 delta 立即放行；无工具的单点回答在 message_end 补发', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '已完成' } });
     emitFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
     expect(bodyText(events)).toEqual(['已完成', '.']);
@@ -1208,7 +1208,7 @@ describe('OmpAdapter 工具调用前单点占位正文', () => {
   });
 
   it('message_end 与工具都缺席时，回合收尾冲刷正常单点，不丢尾段', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'message_update', messageId: 'msg-tail', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
     expect(bodyText(events)).toEqual([]);
     emitFrame({ type: 'session_settled' });
@@ -1323,7 +1323,7 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
   });
 
   it('★ 自动压缩：auto_compaction_end 同样补读后值（标准自动压缩形态，收卡在补读之后）', async () => {
-    const { adapter, emitFrame, events, transport } = await makeAdapter();
+    const { emitFrame, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       if (cmd.type === 'get_session_stats') {
@@ -1341,7 +1341,7 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
   });
 
   it('★ 失败回合的自动压缩（实拍 tokensBefore:0）：不拿 0 当前值编造「0 → N」', async () => {
-    const { adapter, emitFrame, events, transport } = await makeAdapter();
+    const { emitFrame, events, transport } = await makeAdapter();
     transport.request = async (cmd) => {
       transport.requests.push(cmd);
       if (cmd.type === 'get_session_stats') {
@@ -1433,7 +1433,7 @@ const assistantEnd = (messageId: string, content: Json[]): Json => ({
 
 describe('★ narration：引擎把「写给用户的正文」当思考块返回', () => {
   it('message_end 里 narration:true 的思考块 → 下发 thinking.promote（带 messageId 供折叠层命中）', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'agent_start' });
     emitFrame(
       assistantEnd('msg-1', [
@@ -1448,14 +1448,14 @@ describe('★ narration：引擎把「写给用户的正文」当思考块返回
   });
 
   it('不带 narration 的思考块一律不动（推理保持折叠）', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'agent_start' });
     emitFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '纯推理' }]));
     expect(promotes(events)).toEqual([]);
   });
 
   it('相邻两个 narration 块按**倒序**下发（折叠层靠后缀依次切开，最终正文顺序不变）', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'agent_start' });
     emitFrame(
       assistantEnd('msg-1', [
@@ -1468,7 +1468,7 @@ describe('★ narration：引擎把「写给用户的正文」当思考块返回
   });
 
   it('空文本的 narration 块不下发（不产生空正文段）', async () => {
-    const { adapter, emitFrame, events } = await makeAdapter();
+    const { emitFrame, events } = await makeAdapter();
     emitFrame({ type: 'agent_start' });
     emitFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '', narration: true }]));
     expect(promotes(events)).toEqual([]);

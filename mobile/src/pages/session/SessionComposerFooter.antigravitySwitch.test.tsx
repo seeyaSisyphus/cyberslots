@@ -243,7 +243,9 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     );
     expect(triggerBtn).toBeTruthy();
 
-    act(() => triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     // SelectSheet portal 到 body
@@ -274,7 +276,9 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('账号 1'),
     );
-    act(() => triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     expect(showToast).toHaveBeenCalledWith('当前回合进行中，请等待结束或停止后再切换账号');

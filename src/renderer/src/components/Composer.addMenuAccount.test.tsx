@@ -159,7 +159,9 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     // 未点开 + 前无外露文字
     expect(container.textContent ?? '').not.toContain('切换账号');
     const plus = container.querySelector('button');
-    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      plus?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
     expect(window.cyberslots.antigravityAccountsGet).not.toHaveBeenCalled();
     expect(container.textContent ?? '').not.toContain('切换账号');
@@ -170,9 +172,13 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
       multiAccountSupported: false,
     });
     useChatStore.setState({ sessions: [makeSession()] });
-    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      plus?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
-    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      plus?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
     expect(container.textContent ?? '').not.toContain('切换账号');
   });
@@ -181,7 +187,9 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     const container = mountMenu();
     expect(container.textContent ?? '').not.toContain('切换账号');
     const plus = container.querySelector('button');
-    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      plus?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -190,7 +198,9 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     expect(menuTrigger).toBeTruthy();
     expect(menuTrigger?.textContent).toContain('账号 1');
 
-    act(() => menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     expect(container.textContent ?? '').toContain('切换本对话账号');
@@ -221,13 +231,17 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     useChatStore.setState({ sessions: [makeSession({ status: 'running' })] });
     const container = mountMenu();
     const plus = container.querySelector('button');
-    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      plus?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('切换账号'),
     );
-    act(() => menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     expect(container.textContent ?? '').toContain('当前回合进行中');
@@ -254,13 +268,17 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     });
     const container = mountMenu();
     const plus = container.querySelector('button');
-    act(() => plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      plus?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('切换账号'),
     );
-    act(() => menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await act(async () => {
+      menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     await flushMicrotasks();
 
     const slot3Btn = Array.from(container.querySelectorAll('button')).find((b) =>

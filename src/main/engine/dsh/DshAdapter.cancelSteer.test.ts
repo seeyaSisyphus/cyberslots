@@ -19,7 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import { normalizeFollowItem, type DshNormalizedEvent } from './protocol';
+import { normalizeFollowItem } from './protocol';
 import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 /** 原始 SessionWireEvent 帧（`{type:'event', event:{type, seq, time, data}}`）。 */
 function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {

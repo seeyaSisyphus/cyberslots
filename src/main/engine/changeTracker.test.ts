@@ -17,7 +17,7 @@ vi.mock('electron', () => ({
   app: { getPath: () => userData },
 }));
 
-import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
+import type { EngineEvent, EngineId } from '@shared/types';
 import { ChangeTracker } from './changeTracker';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import { SessionManager } from './SessionManager';

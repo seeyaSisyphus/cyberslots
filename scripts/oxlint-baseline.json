@@ -158,11 +158,6 @@
       "count": 1
     },
     {
-      "path": "mobile/src/pages/HomePage.tsx",
-      "rule": "eslint(no-unused-vars)",
-      "count": 15
-    },
-    {
       "path": "mobile/src/pages/HomePage.workspaceGroup.test.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 2
@@ -413,16 +408,6 @@
       "count": 1
     },
     {
-      "path": "src/main/engine/claude/ClaudeAdapter.resumeMissing.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "src/main/engine/claude/ClaudeAdapter.subagents.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/main/engine/claude/cumulativeUsageRepair.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -483,11 +468,6 @@
       "count": 1
     },
     {
-      "path": "src/main/engine/SessionManager.displayText.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/main/engine/toolCard.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -524,11 +504,6 @@
     },
     {
       "path": "src/main/remote/rpcHandler.slashList.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "src/main/tower/towerSnapshot.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
     },
@@ -576,11 +551,6 @@
       "path": "src/renderer/src/components/NewSessionView.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 3
-    },
-    {
-      "path": "src/renderer/src/components/PermissionSheet.tsx",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
     },
     {
       "path": "src/renderer/src/components/race/ArtifactsPreview.tsx",
@@ -674,11 +644,6 @@
     },
     {
       "path": "test/conformance/capability.anchors.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 3
-    },
-    {
-      "path": "test/conformance/capability.subagentCard.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
     },

@@ -64,7 +64,6 @@ async function makeAdapter(opts?: { serverCommands?: Array<{ name: string; descr
   calls: OutboundCall[];
   events: EngineEvent[];
 }> {
-  const calls: OutboundCall[] = [];
   const session = createFakeOpencodeSession({
     sessionID: S,
     cwd: '.',
