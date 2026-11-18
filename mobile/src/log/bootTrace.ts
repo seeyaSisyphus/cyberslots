@@ -72,6 +72,28 @@ let cur: BootRecord | null = null;
 /** 心跳镜像计时器与「本次导航」的快照标识（`boot0.at`，用于识别快照是否已被下次导航覆盖）。 */
 let hbTimer: ReturnType<typeof setInterval> | undefined;
 let hbEntryAt: number | null = null;
+let hbVisListener: (() => void) | undefined;
+
+function removeHeartbeatVisListener(): void {
+  if (!hbVisListener || typeof document === 'undefined') return;
+  document.removeEventListener('visibilitychange', hbVisListener);
+  hbVisListener = undefined;
+}
+
+function attachHeartbeatVisListener(): void {
+  if (typeof document === 'undefined') return;
+  removeHeartbeatVisListener();
+  hbVisListener = () => {
+    if (document.visibilityState === 'hidden') {
+      mirrorHeartbeat();
+      stopHeartbeatMirror();
+    } else if (cur && !cur.hbStopped && hbEntryAt !== null && hbTimer === undefined) {
+      mirrorHeartbeat();
+      hbTimer = setInterval(mirrorHeartbeat, HB_MIRROR_MS);
+    }
+  };
+  document.addEventListener('visibilitychange', hbVisListener);
+}
 
 /** 把内联探针的存活心跳镜像进**真实记录**。
  *
@@ -117,7 +139,9 @@ function startHeartbeatMirror(entryAt: number | null): void {
   hbEntryAt = entryAt;
   if (hbEntryAt === null) return;
   mirrorHeartbeat();
-  hbTimer = setInterval(mirrorHeartbeat, HB_MIRROR_MS);
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+    hbTimer = setInterval(mirrorHeartbeat, HB_MIRROR_MS);
+  }
 }
 
 // ------------------------------------------------------------------ 读写
@@ -311,9 +335,11 @@ export function startBoot(): void {
     // 顺序保证：内联探针（index.html）的 pagehide 处理器**注册在前**（HTML 解析期就挂上），
     // 所以它先写下 `hbStopped`，我们后跑才能把它与最后一批心跳一起抄进真实记录。
     startHeartbeatMirror(typeof boot0?.at === 'number' && Number.isFinite(boot0.at) ? boot0.at : null);
+    attachHeartbeatVisListener();
     window.addEventListener('pagehide', () => {
       mirrorHeartbeat();
       stopHeartbeatMirror();
+      removeHeartbeatVisListener();
     });
     // bfcache 还原：页面并没有结束（内联探针标的 'bfcache' 不是终态）→ 清掉标记并复表，
     // 否则记录会带着 'bfcache' 被分类成 unknown，把之后真正的死亡漏掉。
@@ -326,6 +352,7 @@ export function startBoot(): void {
         writeRecord(CUR_KEY, cur);
       }
       startHeartbeatMirror(hbEntryAt);
+      attachHeartbeatVisListener();
     });
   } catch {
     /* 取证系统故障绝不外抛 */
@@ -582,5 +609,6 @@ export function clearNavTrail(): Promise<void> {
 export function __resetBootTraceForTest(): void {
   cur = null;
   stopHeartbeatMirror();
+  removeHeartbeatVisListener();
   hbEntryAt = null;
 }

@@ -148,6 +148,8 @@ export class RelayFailover {
   private probing = false;
   /** 当前腿是否已被确认失败：false 时探测胜者只挂起，绝不打断可能成功的在途连接。 */
   private legFailed = false;
+  /** 回前台 / 切网 probe-dead 待兑现标记：由 onProbeDead 置位，供紧随其后的 onConnecting 消费。 */
+  private probeDeadPending = false;
   /** 已探测到可达、但当前腿尚未确认失败 → 挂起，等失败时兑现（2026-10-26 用户裁决）。 */
   private pendingWinner: { url: string; ms: number } | null = null;
   private timers: Partial<Record<RelayTimerKey, ReturnType<typeof setTimeout>>> = {};
@@ -237,6 +239,17 @@ export class RelayFailover {
     }
   }
 
+  /** 回前台 / 切网探活判死信号：若当前已在跑一轮且已有挂起胜者则立即兑现，否则记给紧随其后的 onConnecting。 */
+  onProbeDead(): void {
+    if (!this.hasCredentials() || !this.armed) return;
+    if (this.started) {
+      this.legFailed = true;
+      if (this.pendingWinner) this.switchToPending();
+    } else {
+      this.probeDeadPending = true;
+    }
+  }
+
   onManualSwitch(url: string): void {
     if (!this.hasCredentials()) return;
     if (!normalizeRelayUrl(url)) return;
@@ -253,6 +266,7 @@ export class RelayFailover {
     this.activeAttemptUrl = url;
     // 手动腿同样先给机会：胜者只挂起，等它真的连不上再换（不抢跑用户意图）。
     this.legFailed = false;
+    this.probeDeadPending = false;
     this.pendingWinner = null;
     this.phase = 'head-start';
     this.publish({
@@ -286,6 +300,7 @@ export class RelayFailover {
     this.startedAt = this.deps.now();
     // 重试同样先给当前腿机会：胜者挂起，等重试真的连不上再换。
     this.legFailed = false;
+    this.probeDeadPending = false;
     this.pendingWinner = null;
     this.phase = 'head-start';
     this.publish({
@@ -326,6 +341,7 @@ export class RelayFailover {
     this.visibleAt = null;
     this.activeAttemptUrl = '';
     this.legFailed = false;
+    this.probeDeadPending = false;
     this.pendingWinner = null;
     this.tried.clear();
     this.probeResults = [];
@@ -372,6 +388,7 @@ export class RelayFailover {
     this.tried.clear();
     this.probeResults = [];
     this.legFailed = false;
+    this.probeDeadPending = false;
     this.pendingWinner = null;
     this.phase = 'idle';
     // 自动尝试绝不提前落库：只有 ready 后才把胜者提交为持久化偏好（I1/I3）。
@@ -389,10 +406,13 @@ export class RelayFailover {
     if (this.phase === 'grace') return; // grace 内只等；client 自身重试不改变宽限语义
     if (!this.started) {
       // 外部 forceReconnect / 手动刷新 / 回前台建连：接管观察，不重复 connect（A-16）。
+      const fromProbeDead = this.probeDeadPending;
+      this.probeDeadPending = false;
       this.started = true;
       this.startedAt = this.deps.now();
-      // 外部新建连同样先给当前腿机会；旧探测胜者不得抢跑。
-      this.legFailed = false;
+      // 外部新建连先给当前腿机会，但若由回前台探活判死（probe-dead）发起，说明旧腿
+      // 已被确认为僵尸连接，候选探测胜出时可立即换腿，不再滞留 12s。
+      this.legFailed = fromProbeDead;
       this.pendingWinner = null;
       this.absorbHiddenOutage();
       const snap = this.deps.snapshot();
@@ -407,7 +427,7 @@ export class RelayFailover {
       this.phase = 'head-start';
       this.armRecovery();
       this.publish({ connRecovery: 'waiting', connDownSince: this.downSince });
-      this.armHeadStart(RELAY_HEAD_START_MS);
+      this.armHeadStart(fromProbeDead ? 200 : RELAY_HEAD_START_MS);
       return;
     }
     // client 自身同址重试：只重排 attempt deadline，不重启探测。
