@@ -3,14 +3,11 @@ import { join } from 'node:path';
 import { app } from 'electron';
 
 import {
-  antigravityAccountModelChannels,
-  antigravityChannelForModel,
   antigravityMultiAccountSupported,
   isAntigravityAccountSlot,
   mergeAntigravityCatalogModels,
   type AntigravityAccountPoolSnapshot,
   type AntigravityAccountSlotId,
-  type AntigravityQuotaChannel,
 } from '@shared/antigravity';
 
 import { antigravityAccountPool } from '../providers/antigravity/accountPool';
@@ -74,47 +71,16 @@ async function warmMergedCatalogForRemote(
   const snap = pool.snapshot();
   if (!antigravityMultiAccountSupported(snap) || primarySnap.error) return primarySnap;
 
+  // 仅合并内存/落盘已有的备用槽目录缓存，绝不在后台自动唤醒其他备用账号跑 ACP 探测（防多号同 IP 并发唤醒）
   const collected = [primarySnap.models];
-  const covered = new Set<AntigravityQuotaChannel>();
-  for (const model of primarySnap.models) {
-    const ch = antigravityChannelForModel(model.slug);
-    if (ch !== 'unknown') covered.add(ch);
-  }
-  const probeTargets: AntigravityAccountSlotId[] = [];
   for (const account of snap.accounts) {
     if (account.slot === activeAccount.slot) continue;
     if (account.configured === false || account.status === 'auth-required' || account.status === 'restricted' || account.status === 'unverified') continue;
     const accEnv = pool.account(account.slot);
     if (!accEnv.credentialIsolated) continue;
-    const cached = !force ? getAntigravityCatalog(accEnv.catalogKey) : undefined;
+    const cached = getAntigravityCatalog(accEnv.catalogKey);
     if (cached?.models.length) {
       collected.push(cached.models);
-      for (const m of cached.models) {
-        const ch = antigravityChannelForModel(m.slug);
-        if (ch !== 'unknown') covered.add(ch);
-      }
-      continue;
-    }
-    const tierChannels = antigravityAccountModelChannels(account);
-    const hasMissing = tierChannels
-      ? [...tierChannels].some((ch) => !covered.has(ch))
-      : false;
-    if (hasMissing) probeTargets.push(account.slot);
-  }
-  if (probeTargets.length > 0) {
-    // 只补充探测缺失高阶桶的已配账号，避免阻塞聚合目录超时窗口
-    for (const extraSlot of probeTargets) {
-      const extraEnv = pool.account(extraSlot);
-      const res = await warmAntigravityCatalog({ cliPath, account: extraEnv, force });
-      const extraSnap = antigravityCatalogSnapshotFromProbe(res);
-      if (extraSnap.models.length > 0) {
-        collected.push(extraSnap.models);
-        for (const m of extraSnap.models) {
-          const ch = antigravityChannelForModel(m.slug);
-          if (ch !== 'unknown') covered.add(ch);
-        }
-      }
-      if (covered.has('thirdParty') && covered.has('gemini') && covered.has('argon')) break;
     }
   }
   return {

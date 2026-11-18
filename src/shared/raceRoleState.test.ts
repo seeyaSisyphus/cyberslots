@@ -19,6 +19,8 @@ import {
   raceRoleConfigOf,
   raceRoleFinished,
   raceStageRank,
+  resolveRaceRoleDisplayStatus,
+  updatePreparingRoles,
   type RacePitRolesLike,
   type RaceRoleActiveLike,
   type RaceRoleFinishedLike,
@@ -105,7 +107,9 @@ describe('raceRoleState · raceRoleActive', () => {
     expect(raceRoleActive(race, 'auditor', 'building')).toBe(false);
     expect(raceRoleActive(race, 'auditor', 'auditing')).toBe(true);
     expect(raceRoleActive(race, 'builder', 'repairing')).toBe(true);
-    expect(raceRoleActive(race, 'auditor', 'repairing')).toBe(true);
+    // repairing 阶段实际跑回合的只有 builder；auditor 在等修复后复审（active=false → waiting/待复审），
+    // 若标成 active=true 会让空闲审计会话被误判成「已停止」。
+    expect(raceRoleActive(race, 'auditor', 'repairing')).toBe(false);
     expect(raceRoleActive(race, 'racerA', 'repairing')).toBe(false);
     expect(raceRoleActive(race, 'builder', 'done')).toBe(false);
   });
@@ -181,10 +185,17 @@ describe('raceRoleState · raceRoleFinished', () => {
     expect(raceRoleFinished(makeRace({ stage: 'done' }), 'builder', 'building', 'done')).toBe(true);
   });
 
-  it('judge / auditor：方案与审计产物落盘即冲线', () => {
+  it('judge / auditor：judge 方案落盘即冲线；auditor 在 auditing / repairing 闭环中即便有历史审计也不算冲线，done 才冲线', () => {
     expect(raceRoleFinished(makeRace({ finalPlan: '# p' }), 'judge', 'judging')).toBe(true);
     expect(raceRoleFinished(makeRace(), 'judge', 'judging')).toBe(false);
-    expect(raceRoleFinished(makeRace({ audit: { passed: false, issues: ['x'] } }), 'auditor', 'auditing')).toBe(true);
+    // 二审（repairRound=1 首轮复审起）与修复回环期间 g.audit 保留上一轮历史快照，但本轮尚未收束，绝不算冲线。
+    const withOldFail = makeRace({ stage: 'auditing', repairRound: 1, audit: { passed: false, issues: ['x'] } });
+    expect(raceRoleFinished(withOldFail, 'auditor', 'auditing')).toBe(false);
+    expect(raceRoleFinished(makeRace({ stage: 'auditing', repairRound: 0, audit: { passed: true, issues: [] } }), 'auditor', 'auditing')).toBe(false);
+    expect(raceRoleFinished(makeRace({ stage: 'repairing', repairRound: 1, audit: { passed: false, issues: ['x'] } }), 'auditor', 'repairing')).toBe(false);
+    // 终态 done 时即便尚未保留 audit 快照也应视作结束；有 passed audit 同为冲线。
+    expect(raceRoleFinished(makeRace({ stage: 'done' }), 'auditor', 'auditing', 'done')).toBe(true);
+    expect(raceRoleFinished(makeRace({ stage: 'done', audit: { passed: true, issues: [] } }), 'auditor', 'auditing', 'done')).toBe(true);
     expect(raceRoleFinished(makeRace(), 'auditor', 'auditing')).toBe(false);
   });
 });
@@ -289,5 +300,53 @@ describe('raceRoleState · raceRoleConfigOf', () => {
     const noC = makeRace();
     delete noC.roles.racerC;
     expect(raceRoleConfigOf(noC.roles, 'racerC')).toBeUndefined();
+  });
+});
+
+describe('raceRoleState · resolveRaceRoleDisplayStatus（方案 B 细分展示态）', () => {
+  it('竞速与裁判阶段保留已冲线 🏁 / 进行中 / 等待中 / 已停止', () => {
+    expect(resolveRaceRoleDisplayStatus({ role: 'racerA', stage: 'planning', status: 'finished' })).toBe('finished');
+    expect(resolveRaceRoleDisplayStatus({ role: 'racerB', stage: 'rebuttal', status: 'running' })).toBe('running');
+    expect(resolveRaceRoleDisplayStatus({ role: 'judge', stage: 'judging', status: 'finished' })).toBe('finished');
+    expect(resolveRaceRoleDisplayStatus({ role: 'judge', stage: 'judging', status: 'waiting' })).toBe('waiting');
+  });
+
+  it('首次执行（building）→ 进行中；首轮审计（auditing, repairRound 缺省/0）→ 执行者待审阅 / 审计进行中', () => {
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'building', status: 'running' })).toBe('running');
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'building', repairRound: 0, status: 'running' })).toBe('running');
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'auditing', status: 'finished' })).toBe('pending_review');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'auditing', status: 'running' })).toBe('running');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'auditing', status: 'waiting' })).toBe('waiting');
+  });
+
+  it('修复回环（repairing）→ 执行者修复中 / 审计待复审；二次复审（auditing, repairRound=1 起）→ 执行者待审阅 / 审计复审中（等待态显待复审）', () => {
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'repairing', repairRound: 1, status: 'running' })).toBe('repairing');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'repairing', repairRound: 1, status: 'waiting' })).toBe('pending_reaudit');
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'repairing', repairRound: 1, status: 'finished' })).toBe('pending_review');
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'auditing', repairRound: 1, status: 'finished' })).toBe('pending_review');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'auditing', repairRound: 1, status: 'running' })).toBe('reauditing');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'auditing', repairRound: 2, status: 'running' })).toBe('reauditing');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'auditing', repairRound: 1, status: 'waiting' })).toBe('pending_reaudit');
+  });
+
+  it('异常停摆一律保持 stopped；完赛（done）统一返回 finished', () => {
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'repairing', repairRound: 1, status: 'stopped' })).toBe('stopped');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'auditing', repairRound: 1, status: 'stopped' })).toBe('stopped');
+    expect(resolveRaceRoleDisplayStatus({ role: 'builder', stage: 'done', repairRound: 1, status: 'finished' })).toBe('finished');
+    expect(resolveRaceRoleDisplayStatus({ role: 'auditor', stage: 'done', repairRound: 1, status: 'finished' })).toBe('finished');
+  });
+});
+
+describe('raceRoleState · updatePreparingRoles', () => {
+  it('不可变增删并在重复/空列表时维持引用稳定与 undefined 收敛', () => {
+    const added = updatePreparingRoles(undefined, 'auditor', true);
+    expect(added).toEqual(['auditor']);
+    expect(updatePreparingRoles(added, 'auditor', true)).toBe(added);
+    expect(updatePreparingRoles(added, 'builder', false)).toBe(added);
+    expect(updatePreparingRoles(added, 'auditor', false)).toBeUndefined();
+
+    const two = updatePreparingRoles(added, 'builder', true);
+    expect(two).toEqual(['auditor', 'builder']);
+    expect(updatePreparingRoles(two, 'auditor', false)).toEqual(['builder']);
   });
 });

@@ -9,9 +9,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowUpRight, ChevronDown, CircleHelp, GitBranch, MessageSquare, Pencil, Pin, RefreshCw, Settings2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
+import { useDisplayConnState } from '../hooks/useConnStateGrace';
 import type { EngineInfo, PendingApproval, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteRaceGroup, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
-import { client, refreshAllOnNavigate } from '../store/remoteStore';
+import { client, refreshAllOnNavigate, scheduleAutoRefreshAll } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { mergeMobileXAgentSignals, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
@@ -296,9 +297,10 @@ export default function HomePage(): JSX.Element {
   const crons = useRemoteStore((s) => s.crons);
   const cronRuns = useRemoteStore((s) => s.cronRuns);
   useInterruptedStoreVersion();
-  // 连接建立中（首连/重连）→ 品牌 logo 播拉霸动效；已连接/掉线 → 静态 mark
+  // 连接建立中（首连/重连）→ 品牌 logo 播拉霸动效（经 1.5s 瞬态宽限平滑短闪）；已连接/掉线 → 静态 mark
   const connState = useRemoteStore((s) => s.connState);
-  const connWorking = connState === 'connecting' || connState === 'reconnecting';
+  const displayConnState = useDisplayConnState();
+  const connWorking = displayConnState === 'connecting' || displayConnState === 'reconnecting';
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
@@ -871,13 +873,18 @@ export default function HomePage(): JSX.Element {
     refreshAllOnNavigate('home-mount');
   }, [refreshAll]);
 
-  // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）——此前只接了
-  // visibilitychange，恢复场景下列表会停在旧数据。
+  // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）：
+  // 先等连接就绪（由 client.ensureForegroundConnection 承担 1-RTT 游标/按需刷新），
+  // 仅当首屏尚未拉全或确需补齐待合流角标时再动作，避免与 auth 窗口争抢并发与限流桶。
   useForeground(() => {
-    // 认证窗口零业务 RPC（方案 §6 第 7 条 / I17）：未 ready 时整轮刷新只会在黑洞里
-    // 耗满超时，还可能把正在认证的连接打掉（桌面未认证业务帧累计 4001 后关连接）。
-    if (connState === 'ready') void refreshAll('foreground');
-    fetchPendingMerge();
+    void (async () => {
+      const ok = useRemoteStore.getState().connState === 'ready' ? true : await client.waitReady(6_000);
+      if (!ok || document.visibilityState !== 'visible') return;
+      if (!useRemoteStore.getState().sessionsLoaded) {
+        scheduleAutoRefreshAll('foreground');
+      }
+      fetchPendingMerge();
+    })();
   });
 
   // 赛马状态轮询：race.updated 推送之外的首页兜底（角色回合期间无逐条事件推送，

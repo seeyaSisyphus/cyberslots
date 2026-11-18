@@ -153,4 +153,42 @@ describe('UsageLedger', () => {
     const fpB: UsageRow = { ...base, outputDurationMs: 9_999 };
     expect(usageRowFpVariants(fpA)).toEqual(usageRowFpVariants(fpB));
   });
+
+  it('merge:true 按 checkpointSource 权威度（message > adapter > inflight）与同源 token 单调性择优', async () => {
+    const { ledger } = makeLedger();
+    await ledger.append(
+      's1',
+      'kimi',
+      [row({ turnId: 1, ts: 2_000, input: 100, output: 20, cached: 10, checkpointSource: 'adapter' })],
+      { merge: true },
+    );
+    // 同源 adapter 迟到较小值不得覆盖较大值
+    await ledger.append(
+      's1',
+      'kimi',
+      [row({ turnId: 1, ts: 2_500, input: 40, output: 5, cached: 0, checkpointSource: 'adapter' })],
+      { merge: true },
+    );
+    let r = ledger.entries().find((e) => e.sessionId === 's1')!.rows[0]!;
+    expect(r.input).toBe(100);
+    expect(r.checkpointSource).toBe('adapter');
+
+    // message 权威度高于 adapter，允许替换且低权威 inflight 不得回退覆盖 message
+    await ledger.append(
+      's1',
+      'kimi',
+      [row({ turnId: 1, ts: 3_000, input: 90, output: 18, cached: 5, checkpointSource: 'message' })],
+      { merge: true },
+    );
+    await ledger.append(
+      's1',
+      'kimi',
+      [row({ turnId: 1, ts: 4_000, input: 999, output: 999, cached: 0, checkpointSource: 'inflight' })],
+      { merge: true },
+    );
+    r = ledger.entries().find((e) => e.sessionId === 's1')!.rows[0]!;
+    expect(r.checkpointSource).toBe('message');
+    expect(r.input).toBe(90);
+    expect(r.output).toBe(18);
+  });
 });

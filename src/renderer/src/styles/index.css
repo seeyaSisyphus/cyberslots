@@ -84,6 +84,12 @@
   /* Claude 品牌珊瑚橙（Anthropic #D97757）— 浅色奶油底上压深一档提对比。
      引擎图标专用，不随文字色，用于 EngineIcon 的 claude 分支。 */
   --claude-brand: #c2592f;
+  /* 分段胶囊（SlideTabs / Segmented / 引擎选择器）：内凹槽与立体浮片材质 token */
+  --seg-track-bg: #eae4cf;
+  --seg-track-border: rgba(55, 53, 47, 0.09);
+  --seg-track-shadow: inset 0 1px 2px rgba(55, 53, 47, 0.05);
+  --seg-pill-bg: #fffcf0;
+  --seg-pill-shadow: 0 1px 3px rgba(55, 53, 47, 0.13), 0 2px 5px rgba(55, 53, 47, 0.05), 0 0 0 1px rgba(55, 53, 47, 0.09);
 }
 
 [data-mode='dark'] {
@@ -94,9 +100,11 @@
   --bg-hover: #2c2a27;
   --bg-active: #363330;
   --bg-input: #211f1e;
-  --ink: #cecdc3;
-  --ink-soft: #bcb8af;
-  --ink-faint: #969188;
+  /* 深色三阶墨色：主字取温润象牙亮白（对比度 ≈14.6:1，补足 1x 灰阶抗锯齿下的笔画亮芯且无纯白眩光），
+     与 ink-soft / ink-faint 拉开 ΔL*≈14.3 的真等距三级视觉阶梯，并确保 --bg-active 上亦满足 AA ≥4.5:1。 */
+  --ink: #eceae3;
+  --ink-soft: #c6c2b8;
+  --ink-faint: #a09b92;
   /* 流光高光端点：亮扫（浅色为柔波，见 :root 注释）。 */
   --shimmer-hi: var(--ink);
   --line: #34312e;
@@ -123,6 +131,11 @@
   --code-attr: #d1837a;
   /* Claude 珊瑚橙暗色档：深底上提亮增暖，保证放射星芒醒目且不刺眼 */
   --claude-brand: #e0785a;
+  --seg-track-bg: #161514;
+  --seg-track-border: rgba(255, 255, 255, 0.06);
+  --seg-track-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+  --seg-pill-bg: #2c2a27;
+  --seg-pill-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
 [data-mode='white'] {
@@ -142,6 +155,13 @@
   --line: #e8eaed;
   /* 流光高光端点：纯白肤同策略，对齐主墨色 var(--ink)。 */
   --shimmer-hi: var(--ink);
+  /* 白色模式分段槽压深至冷浅灰 #eaedf2（与纯白滑块对比度 ≥1.16:1，嵌在 #f8f9fb 面板卡内同样可辨），
+     白瓷滑块补 1px 微描边环与双层实感落影，根治白片融没于浅底。 */
+  --seg-track-bg: #eaedf2;
+  --seg-track-border: rgba(31, 35, 40, 0.08);
+  --seg-track-shadow: inset 0 1px 2px rgba(31, 35, 40, 0.05);
+  --seg-pill-bg: #ffffff;
+  --seg-pill-shadow: 0 1px 3px rgba(31, 35, 40, 0.14), 0 2px 6px rgba(31, 35, 40, 0.06), 0 0 0 1px rgba(31, 35, 40, 0.09);
 }
 
 html,
@@ -217,17 +237,16 @@ body > [data-layer-root]:has([data-layer-scope]) {
 }
 
 body {
-  /* 现代无衬线屏显字体（MiSans）搭配灰阶抗锯齿（antialiased），
+  /* 现代无衬线屏显字体（系统 Noto Sans CJK SC 优先 + 内置 Noto Sans SC 回退）搭配灰阶抗锯齿（antialiased），
      彻底根除 ClearType 在暗色模式与透明层上的彩色毛刺与阶梯折角；
      字形曲线饱满圆润，中西文墨迹粗细与基线同轴一致。 */
   @apply bg-bg text-ink font-sans antialiased;
   font-size: 14px;
 }
 
-/* 输入框占位符统一用 ink-faint：暗色模式下 ink-soft（#bcb8af）与正文 ink（#cecdc3）
-   对比度差距不足 8%，视觉极其容易被误认为已填入真实文本；
-   统一降级至 ink-faint，明暗两端对比度均稳定在 5.2–5.5:1（远超 WCAG AA 4.5:1），
-   既确保小字号下笔画清晰，又呈现明确的占位态层级。 */
+/* 输入框占位符统一用 ink-faint：暗色模式下 ink-soft（#c6c2b8）对比度偏高（≈9.2:1），
+   视觉容易与已填入文本混淆；统一降级至 ink-faint（#a09b92），明暗两端对比度均稳定在
+   5.0–6.0:1（远超 WCAG AA 4.5:1），既确保小字号下笔画清晰，又呈现明确的占位态层级。 */
 input::placeholder,
 textarea::placeholder,
 .placeholder\:text-ink-soft::placeholder {
@@ -2672,6 +2691,38 @@ input[type='number']::-webkit-inner-spin-button {
   .subagent-card-shell .subagent-model-badge {
     display: none;
   }
+}
+
+/* ============ 分段胶囊选择器统一材质（SlideTabs / Segmented / 引擎胶囊） ============
+   零 DOM 结构变更接管轨道内凹底衬、立体白瓷微描边滑块与未选中彩色图标降噪退让。 */
+.seg-track {
+  isolation: isolate;
+  background-color: var(--seg-track-bg);
+  border-color: var(--seg-track-border);
+  box-shadow: var(--seg-track-shadow);
+}
+
+.seg-pill {
+  background-color: var(--seg-pill-bg);
+  box-shadow: var(--seg-pill-shadow);
+}
+
+/* 未选中且可交互的分段按钮内品牌/功能图标适度半透明降饱和退让，仅全彩点亮当前选中项 */
+.seg-track button:not([data-active='true']):not([aria-disabled='true']):not(:disabled) > svg {
+  opacity: 0.52;
+  filter: saturate(0.65);
+  transition: opacity 160ms ease, filter 160ms ease;
+}
+
+.seg-track button:not([data-active='true']):not([aria-disabled='true']):not(:disabled):hover > svg {
+  opacity: 0.9;
+  filter: saturate(1);
+}
+
+.seg-track button[data-active='true']:not([aria-disabled='true']):not(:disabled) > svg {
+  opacity: 1;
+  filter: none;
+  transition: opacity 160ms ease, filter 160ms ease;
 }
 
 /* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============

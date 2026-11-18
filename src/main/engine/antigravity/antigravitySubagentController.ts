@@ -77,7 +77,9 @@ export interface AntigravitySubagentControllerHost {
     isUpdate: boolean,
     extraContent: ToolCardContentInput | undefined,
     forcedStatus: ToolCallStatus | undefined,
+    turnId?: number,
   ): void;
+  getTurnId?: () => number;
   /** 父代理计算：`!disposed && started && !turnActive && background.hasPending()`。 */
   canWatch(): boolean;
   isDisposed(): boolean;
@@ -90,6 +92,7 @@ export interface AntigravitySubagentControllerHost {
 }
 
 interface CallProgressMeta {
+  turnId?: number;
   title: string;
   rawInput: Record<string, unknown>;
   transcriptIds: string[];
@@ -168,6 +171,10 @@ export class AntigravitySubagentController {
 
   get hasBindingPending(): boolean {
     return this.lifecycle.bindingPendingCount > 0;
+  }
+
+  private ownerTurn(callId: string): number | undefined {
+    return this.callMeta.get(callId)?.turnId ?? this.cardKernel.getTurnId(callId) ?? this.host.getTurnId?.();
   }
 
   /** 该 call 是否仍在等待原生证据；父代理据此让待绑定卡不占 `liveToolIds`。 */
@@ -253,11 +260,13 @@ export class AntigravitySubagentController {
       this.releasePlaceholder(callId);
       for (const childId of added) host.background.register(childId, { title });
       this.recordCallChildren(callId, title, rawInput ?? {}, added);
+      const turnId = this.ownerTurn(callId);
       this.tailer.track(callId, added);
       this.cardKernel.submit({
         kind: 'subagent.signal',
         phase: 'opened',
         toolCallId: callId,
+        ...(turnId !== undefined ? { turnId } : {}),
         title,
         isBackground: true,
         transcriptIds: [...added],
@@ -267,10 +276,13 @@ export class AntigravitySubagentController {
       // 空回执没有 child 可登记：先占一条 `call:<id>`，让 backgroundPending 有
       // 可撤销/可结算的账，而不是一个永远无法 drain 的布尔值。
       this.ensurePlaceholder(callId, title);
+      this.recordCallChildren(callId, title, rawInput ?? {}, []);
+      const turnId = this.ownerTurn(callId);
       this.cardKernel.submit({
         kind: 'subagent.signal',
         phase: 'opened',
         toolCallId: callId,
+        ...(turnId !== undefined ? { turnId } : {}),
         title,
         isBackground: true,
         emitFrame: false,
@@ -291,6 +303,7 @@ export class AntigravitySubagentController {
         children: bound.childIds.length,
         step: evidence.resultStepIndex,
       });
+      const ownerTurnId = this.ownerTurn(bound.callId);
       // 走父代理的 upsertTool（而不是直接 track）：rawOutput 里的 childIds 会在
       // 同一条工具卡管道里回到 dispatch，撤销占位、登记 background 并保持卡片运行态。
       host.upsertTool({
@@ -299,7 +312,7 @@ export class AntigravitySubagentController {
         status: 'in_progress',
         rawInput: bound.rawInput,
         rawOutput: bound.childIds.map((conversationId) => ({ conversationId })),
-      }, true, undefined, undefined);
+      }, true, undefined, undefined, ownerTurnId);
     }
     // 绑定完成后才冲刷：此刻 upsert 已返回，不会在它的栈内嵌套写完成帧。
     this.flushBuffered();
@@ -337,12 +350,14 @@ export class AntigravitySubagentController {
   detachUnbound(): void {
     const host = this.host;
     for (const call of this.lifecycle.detachUnbound()) {
+      const ownerTurnId = this.ownerTurn(call.callId);
       // 用 terminated 快照收口占位，deferred completion 不会只看到 reset。
       this.settlePlaceholder(call.callId, call.title);
       this.cardKernel.submit({
         kind: 'subagent.signal',
         phase: 'settled',
         toolCallId: call.callId,
+        ...(ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
         title: call.title,
         status: 'completed',
         isBackground: false,
@@ -356,7 +371,7 @@ export class AntigravitySubagentController {
         title: call.title,
         status: 'completed',
         rawInput: call.rawInput,
-      }, true, { background: false, receipt: true, bgTracking: 'detached' }, undefined);
+      }, true, { background: false, receipt: true, bgTracking: 'detached' }, undefined, ownerTurnId);
     }
     this.clearBinding();
     if (!this.disposed && host.canWatch()) host.transcript.startWatching();
@@ -404,6 +419,7 @@ export class AntigravitySubagentController {
       const tail = splitTailSnapshot(snapshots.get(call.callId), prevCallMeta.get(call.callId));
       const primaryId = call.transcriptIds[0];
       const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
+      const ownerTurnId = prevCallMeta.get(call.callId)?.turnId ?? this.cardKernel.getTurnId(call.callId);
       this.host.upsertTool({
         toolCallId: call.callId,
         title: call.title,
@@ -427,7 +443,7 @@ export class AntigravitySubagentController {
               },
             }
           : {}),
-      }, 'canceled');
+      }, 'canceled', ownerTurnId);
     }
     this.cardKernel.submit({ kind: 'subagent.control', op: 'cancel-all', forceEmit: false });
     log.warn('engine.antigravity', 'subagent dispatch interrupted', {
@@ -463,10 +479,12 @@ export class AntigravitySubagentController {
       ),
       prevMeta,
     );
+    const ownerTurnId = prevMeta?.turnId ?? this.cardKernel.getTurnId(result.callId) ?? this.host.getTurnId?.();
     if (result.done) {
       this.callMeta.delete(result.callId);
     } else {
       this.callMeta.set(result.callId, {
+        ...(ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
         title: result.title,
         rawInput: result.rawInput,
         transcriptIds: [...(prevMeta?.transcriptIds ?? result.transcriptIds)],
@@ -487,6 +505,7 @@ export class AntigravitySubagentController {
       kind: 'subagent.signal',
       phase: result.done ? 'settled' : 'progress',
       toolCallId: result.callId,
+      ...(ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
       title: result.title,
       ...(result.done ? { status: 'completed', immediate: true, summary: result.text } : {}),
       isBackground: !result.done,
@@ -524,7 +543,7 @@ export class AntigravitySubagentController {
             }
           : {}),
       },
-    }, undefined);
+    }, undefined, ownerTurnId);
     return true;
   }
 
@@ -535,11 +554,13 @@ export class AntigravitySubagentController {
     added: readonly string[],
   ): void {
     const prev = this.callMeta.get(callId);
+    const turnId = prev?.turnId ?? this.cardKernel.getTurnId(callId) ?? this.host.getTurnId?.();
     const ids = prev ? [...prev.transcriptIds] : [];
     for (const id of added) {
       if (!ids.includes(id)) ids.push(id);
     }
     this.callMeta.set(callId, {
+      ...(turnId !== undefined ? { turnId } : {}),
       title: title || prev?.title || callId,
       rawInput: Object.keys(rawInput).length > 0 ? rawInput : (prev?.rawInput ?? {}),
       transcriptIds: ids,
@@ -555,6 +576,7 @@ export class AntigravitySubagentController {
     if (this.disposed || this.host.isDisposed()) return;
     const meta = this.callMeta.get(callId);
     if (!meta) return;
+    const ownerTurnId = meta.turnId ?? this.cardKernel.getTurnId(callId) ?? this.host.getTurnId?.();
     const tail = splitTailSnapshot(snap, meta);
     if (tail.model && (tail.model !== meta.model || tail.modelsUsed?.length !== meta.modelsUsed?.length)) {
       this.callMeta.set(callId, {
@@ -570,6 +592,7 @@ export class AntigravitySubagentController {
       kind: 'subagent.signal',
       phase: 'progress',
       toolCallId: callId,
+      ...(ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
       title: meta.title,
       isBackground: true,
       bgTracking: 'live',
@@ -602,7 +625,7 @@ export class AntigravitySubagentController {
             }
           : {}),
       },
-    }, undefined);
+    }, undefined, ownerTurnId);
   }
 
   private resolveSessionFile(childId: string): string | undefined {

@@ -6,6 +6,7 @@
  * 常量 → Linux 档用例红；launch 误挂平台档 → launch 平台无关用例红。
  */
 
+import type { ChildProcess } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,7 +21,8 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { defaultRequestTimeoutMs, planLinuxSidecar } from './ComputerHost';
+import { log } from '../log/logger';
+import { ComputerHost, defaultRequestTimeoutMs, planLinuxSidecar } from './ComputerHost';
 
 const X11 = { XDG_SESSION_TYPE: 'x11', DISPLAY: ':0' } as const;
 const DEPS_OK = { python3: true, xdotool: true } as const;
@@ -75,5 +77,108 @@ describe('defaultRequestTimeoutMs', () => {
 
   it('缺省 platform 取当前进程平台', () => {
     expect(defaultRequestTimeoutMs('click')).toBe(defaultRequestTimeoutMs('click', process.platform));
+  });
+});
+
+const MOCK_SIDECAR_SCRIPT = `
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => {
+  buf += d;
+  for (;;) {
+    const i = buf.indexOf('\\n');
+    if (i < 0) break;
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const req = JSON.parse(line);
+    process.stdout.write(JSON.stringify({ id: req.id, result: { w: 1920, h: 1080 } }) + '\\n');
+  }
+});
+process.stdin.on('end', () => process.exit(1));
+`;
+
+function waitChildExit(child: ChildProcess): Promise<number | null> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(child.exitCode);
+  }
+  return new Promise((resolve) => {
+    child.once('exit', (code) => resolve(code));
+  });
+}
+
+describe('ComputerHost sidecar exit lifecycle', () => {
+  it('正常 stop() 后子进程退出不记 sidecar exited 警告且不触发 exitHook', async () => {
+    const spy = vi
+      .spyOn(
+        ComputerHost.prototype as unknown as {
+          sidecarPlan: () => Promise<{ command: string; args: string[] }>;
+        },
+        'sidecarPlan',
+      )
+      .mockResolvedValue({ command: process.execPath, args: ['-e', MOCK_SIDECAR_SCRIPT] });
+    const warn = log.warn as ReturnType<typeof vi.fn>;
+    const debug = log.debug as ReturnType<typeof vi.fn>;
+    warn.mockClear();
+    debug.mockClear();
+    const host = new ComputerHost();
+    const exitHook = vi.fn();
+    host.setExitHook(exitHook);
+    try {
+      await host.ensure();
+      expect(host.running).toBe(true);
+      const child = (host as unknown as { child: ChildProcess }).child;
+      const exited = waitChildExit(child);
+
+      host.stop();
+      expect(host.running).toBe(false);
+      await exited;
+
+      expect(warn).not.toHaveBeenCalledWith('computer.host', 'sidecar exited', expect.anything());
+      expect(exitHook).not.toHaveBeenCalled();
+      expect(debug).toHaveBeenCalledWith(
+        'computer.host',
+        'sidecar stopped',
+        expect.objectContaining({ pid: child.pid }),
+      );
+    } finally {
+      host.stop();
+      spy.mockRestore();
+    }
+  });
+
+  it('侧车意外退出时记 sidecar exited 警告、running 置 false 并触发 exitHook', async () => {
+    const spy = vi
+      .spyOn(
+        ComputerHost.prototype as unknown as {
+          sidecarPlan: () => Promise<{ command: string; args: string[] }>;
+        },
+        'sidecarPlan',
+      )
+      .mockResolvedValue({ command: process.execPath, args: ['-e', MOCK_SIDECAR_SCRIPT] });
+    const warn = log.warn as ReturnType<typeof vi.fn>;
+    warn.mockClear();
+    const host = new ComputerHost();
+    const exitHook = vi.fn();
+    host.setExitHook(exitHook);
+    try {
+      await host.ensure();
+      const child = (host as unknown as { child: ChildProcess }).child;
+      const exited = waitChildExit(child);
+
+      child.stdin!.end();
+      await exited;
+
+      expect(host.running).toBe(false);
+      expect(warn).toHaveBeenCalledWith(
+        'computer.host',
+        'sidecar exited',
+        expect.objectContaining({ pid: child.pid }),
+      );
+      expect(exitHook).toHaveBeenCalledTimes(1);
+    } finally {
+      host.stop();
+      spy.mockRestore();
+    }
   });
 });

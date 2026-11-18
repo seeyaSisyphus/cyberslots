@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { cumulativeOf } from '../ir';
 import {
   agentDisplayName,
   applyCompactContextGuard,
@@ -47,9 +48,9 @@ describe('codexWire', () => {
     });
 
     const settled = settleUsageFromSnapshots(
-      { inputTokens: 250, cachedInputTokens: 50, outputTokens: 80 },
+      cumulativeOf(250, 50, 80),
       { inputTokens: 50, outputTokens: 10, contextUsed: 900, contextMax: 200_000 },
-      { inputTokens: 100, cachedInputTokens: 10, outputTokens: 20 },
+      cumulativeOf(100, 10, 20),
       2,
     );
     expect(settled).toEqual({

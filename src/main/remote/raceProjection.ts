@@ -136,6 +136,7 @@ function roleView(
           sessions.backgroundTasksSnapshot?.(sessionId)?.tasks,
         )
       : false;
+  const preparing = Boolean(!g.interrupted && !isTerminalStage(g.stage) && g.preparingRoles?.includes(role));
   const finished = raceRoleFinished(g, role, g.stage);
   const active = raceRoleActive(g, role, g.stage);
   // 角色级在飞时长真源优先取 RaceStatsTracker 的 roleAt（覆盖整轮 runTurn：含冷启动、
@@ -156,6 +157,7 @@ function roleView(
   return {
     status: meta?.status,
     ...(backgroundPending ? { backgroundPending: true } : {}),
+    ...(preparing ? { preparing: true } : {}),
     // 态势判据一律走 @shared/raceRoleState（与桌面 RacePitWall/RaceStatusPill
     // 同源）：done 恒冲线、在飞工具补「…」都只在那里定义一次。
     activity,

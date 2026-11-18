@@ -14,6 +14,7 @@ import type { SubagentTranscriptEntry } from '@shared/types';
 import {
   ANTIGRAVITY_SUBAGENT_FILE_MAX_BYTES,
   AntigravitySubagentTranscriptTailer,
+  antigravitySlotTranscriptContext,
   antigravitySubagentTranscriptPath,
   describeAntigravityTranscriptToolCall,
   readAntigravitySubagentTranscriptFile,
@@ -699,6 +700,36 @@ describe('readAntigravitySubagentTranscriptFile 与槽位锚定安全', () => {
       ).toEqual({ entries: [], unavailable: true, source: 'file' });
     } finally {
       rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('antigravitySlotTranscriptContext 仅注入槽位隔离目录键，不整包继承宿主 process.env', () => {
+    const prevProject = process.env.GOOGLE_CLOUD_PROJECT;
+    const prevAgyProject = process.env.ANTIGRAVITY_PROJECT_ID;
+    const prevXdgCache = process.env.XDG_CACHE_HOME;
+    process.env.GOOGLE_CLOUD_PROJECT = 'host-project';
+    process.env.ANTIGRAVITY_PROJECT_ID = 'host-agy-project';
+    process.env.XDG_CACHE_HOME = '/host/cache';
+    try {
+      const userDataDir = '/tmp/cs-user-data';
+      const ctx = antigravitySlotTranscriptContext(2, userDataDir);
+      const home = join(userDataDir, 'antigravity', 'accounts', 'slot-2', 'home');
+      expect(ctx.env).toEqual({
+        HOME: home,
+        USERPROFILE: home,
+        GEMINI_HOME: join(home, '.gemini'),
+      });
+      expect(ctx.env?.GOOGLE_CLOUD_PROJECT).toBeUndefined();
+      expect(ctx.env?.ANTIGRAVITY_PROJECT_ID).toBeUndefined();
+      expect(ctx.env?.XDG_CACHE_HOME).toBeUndefined();
+      expect(antigravitySlotTranscriptContext(1, userDataDir)).toEqual({ acpArgs: ['acp'] });
+    } finally {
+      if (prevProject === undefined) delete process.env.GOOGLE_CLOUD_PROJECT;
+      else process.env.GOOGLE_CLOUD_PROJECT = prevProject;
+      if (prevAgyProject === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+      else process.env.ANTIGRAVITY_PROJECT_ID = prevAgyProject;
+      if (prevXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevXdgCache;
     }
   });
 });

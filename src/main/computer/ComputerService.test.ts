@@ -1209,3 +1209,180 @@ describe('主屏截图 sidecar capture_screen 兜底（附-1）', () => {
     }
   });
 });
+
+function deferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (err: unknown) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function lifecycleHarness(opts?: {
+  hostEnsure?: () => Promise<void>;
+  hostStop?: () => void;
+  mcpEnsure?: () => Promise<void>;
+  mcpClose?: () => Promise<void>;
+}) {
+  const store = { get: () => ({ computerUse: true, claudeMcpConfig: '' }) };
+  const svc = new ComputerService(store as never);
+  (svc as unknown as { run: unknown }).run = vi.fn(async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+  const send = vi.fn();
+  svc.attach({ send, isDestroyed: () => false } as never);
+
+  const host = (svc as unknown as {
+    host: {
+      running: boolean;
+      exitHook?: () => void;
+      ensure: ReturnType<typeof vi.fn>;
+      call: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    };
+  }).host;
+  host.running = false;
+  host.ensure = vi.fn(async () => {
+    if (opts?.hostEnsure) await opts.hostEnsure();
+    host.running = true;
+  });
+  host.call = vi.fn(async () => 'ok');
+  host.stop = vi.fn(() => {
+    host.running = false;
+    opts?.hostStop?.();
+  });
+
+  const mcp = {
+    port: 47000,
+    ensure: vi.fn(async () => {
+      if (opts?.mcpEnsure) await opts.mcpEnsure();
+    }),
+    close: vi.fn(async () => {
+      await opts?.mcpClose?.();
+    }),
+    forgetSession: vi.fn(),
+  };
+  (svc as unknown as { mcp: unknown }).mcp = mcp;
+
+  return { svc, send, host, mcp };
+}
+
+describe('生命周期并发与启停竞态（ensure / stop / onHostGone）', () => {
+  it('并发 execute 在 host.ensure 已完成但 mcp.ensure 仍挂起时复用在途启动，不再报「受管桌面未就绪：starting」', async () => {
+    const mcpGate = deferred<void>();
+    const { svc, host, mcp } = lifecycleHarness({ mcpEnsure: () => mcpGate.promise });
+    try {
+      const p1 = svc.execute('s1', 'list_windows', {});
+      await vi.waitFor(() => expect(mcp.ensure).toHaveBeenCalledTimes(1));
+      expect(host.running).toBe(true);
+      expect(svc.getState().status).toBe('starting');
+
+      let p2Settled = false;
+      const p2 = svc.execute('s1', 'list_windows', {}).then((res) => {
+        p2Settled = true;
+        return res;
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(p2Settled).toBe(false);
+
+      mcpGate.resolve();
+      const [r1, r2] = await Promise.all([p1, p2]);
+
+      expect(r1.isError).toBeUndefined();
+      expect((r1.content[0] as { text: string }).text).toBe('ok');
+      expect(r2.isError).toBeUndefined();
+      expect((r2.content[0] as { text: string }).text).toBe('ok');
+      expect(host.ensure).toHaveBeenCalledTimes(1);
+      expect(mcp.ensure).toHaveBeenCalledTimes(1);
+      expect(svc.getState().status).toBe('running');
+    } finally {
+      mcpGate.resolve();
+      await svc.stop();
+    }
+  });
+
+  it('ensure 等待 host.ensure 期间调用 stop()：旧启动作废，终态保持 off 且 error 为 undefined', async () => {
+    const hostGate = deferred<void>();
+    const { svc, mcp } = lifecycleHarness({ hostEnsure: () => hostGate.promise });
+    try {
+      const ensureP = svc.ensure();
+      await vi.waitFor(() => expect(svc.getState().status).toBe('starting'));
+
+      const stopP = svc.stop();
+      hostGate.resolve();
+      const [ensured] = await Promise.all([ensureP, stopP]);
+
+      expect(ensured.status).toBe('off');
+      expect(ensured.error).toBeUndefined();
+      expect(svc.getState().status).toBe('off');
+      expect(svc.getState().error).toBeUndefined();
+      expect(mcp.ensure).not.toHaveBeenCalled();
+    } finally {
+      hostGate.resolve();
+      await svc.stop();
+    }
+  });
+
+  it('ensure 等待 mcp.ensure 期间调用 stop()：收尾关闭 mcp 与 host，终态保持 off 且 error 为 undefined', async () => {
+    const mcpGate = deferred<void>();
+    const { svc, host, mcp } = lifecycleHarness({ mcpEnsure: () => mcpGate.promise });
+    try {
+      const ensureP = svc.ensure();
+      await vi.waitFor(() => expect(mcp.ensure).toHaveBeenCalledTimes(1));
+
+      const stopP = svc.stop();
+      mcpGate.resolve();
+      const [ensured] = await Promise.all([ensureP, stopP]);
+
+      expect(ensured.status).toBe('off');
+      expect(ensured.error).toBeUndefined();
+      expect(svc.getState().status).toBe('off');
+      expect(svc.getState().error).toBeUndefined();
+      expect(host.running).toBe(false);
+      expect(mcp.close).toHaveBeenCalled();
+      expect(host.stop).toHaveBeenCalled();
+
+      mcp.ensure.mockImplementationOnce(async () => undefined);
+      const next = await svc.ensure();
+      expect(next.status).toBe('running');
+    } finally {
+      mcpGate.resolve();
+      await svc.stop();
+    }
+  });
+
+  it('ensure 在 stop 后 reject 不覆盖 error/status', async () => {
+    const hostGate = deferred<void>();
+    const { svc } = lifecycleHarness({ hostEnsure: () => hostGate.promise });
+    try {
+      const ensureP = svc.ensure();
+      await vi.waitFor(() => expect(svc.getState().status).toBe('starting'));
+
+      const stopP = svc.stop();
+      hostGate.reject(new Error('late spawn failure'));
+      await Promise.all([ensureP, stopP]);
+
+      expect(svc.getState().status).toBe('off');
+      expect(svc.getState().error).toBeUndefined();
+    } finally {
+      hostGate.resolve();
+      await svc.stop();
+    }
+  });
+
+  it('off 状态下 onHostGone 静默忽略且不记 warn 或设置 error', async () => {
+    const { svc, host } = lifecycleHarness();
+    const warn = log.warn as ReturnType<typeof vi.fn>;
+    warn.mockClear();
+    expect(svc.getState().status).toBe('off');
+
+    host.exitHook?.();
+    expect(warn).not.toHaveBeenCalled();
+    expect(svc.getState().status).toBe('off');
+    expect(svc.getState().error).toBeUndefined();
+  });
+});

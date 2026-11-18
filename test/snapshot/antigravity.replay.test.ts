@@ -83,6 +83,7 @@ import {
   type ScenarioMeta,
   type ScenarioRef,
 } from './replay';
+import { assertScenarioOutcome } from '../../scripts/engine-recorders/observer.mjs';
 
 /** `snapshot.json` 里录制器额外记录的版本来源（probe = 探针实测版本）。 */
 type RecordedMeta = ScenarioMeta & { engineVersionSource?: string; modelId?: string };
@@ -567,6 +568,7 @@ interface ControllerState {
 interface ScenarioRun {
   data: ScenarioData;
   driver: EngineTestDriver;
+  preDisposeEvents: EngineEvent[];
   report: ReturnType<EngineTestDriver['finalize']>;
   controller: ControllerState;
 }
@@ -687,6 +689,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     // 回放必须同源，否则出站序列与摘要都对不上。
     if (scenario === 'plan') await driver.setPlanMode(true);
     await withDeadline(driver.prompt(promptText), `${scenario} prompt`);
+    const preDisposeEvents = [...driver.events];
     // 先 dispose 让 session/close 出站，再读完整回执；否则新增 close 永远等不到。
     await driver.dispose({ waitForSettle: true });
     const receipt = await waitForReceipt(acp.receiptPath);
@@ -695,6 +698,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     return {
       data: { scenario, cwd, frames, inPayloads, outPayloads, promptText, sessionId, acp, receipt },
       driver,
+      preDisposeEvents,
       report,
       controller,
     };
@@ -1383,6 +1387,17 @@ for (const scenario of SCENARIOS) {
         ).toBe(true);
         expect(toolUpserts.some((event) => event.content?.background === true)).toBe(true);
         expect(ended[0]?.backgroundPending).toBe(true);
+        const activeBg = run.preDisposeEvents.filter(
+          (event) => event.type === 'background.task.upsert' || (event.type === 'background.status' && event.alive > 0),
+        );
+        assertScenarioOutcome('background', {
+          scenario: 'background',
+          errors: 0,
+          answerErrors: [],
+          backgroundTasks: activeBg.length,
+          backgroundActive: activeBg.length > 0 ? 1 : 0,
+          lifecycleEvents: run.preDisposeEvents,
+        }, run.data.cwd, 'antigravity');
       }
       if (scenario === 'shell-error') {
         // agy 的 ACP `tool_call.status` **不把非零退出映射成 failed**：实测失败命令的终态

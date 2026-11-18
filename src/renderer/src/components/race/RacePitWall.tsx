@@ -16,7 +16,12 @@ import { useEffect, useState } from 'react';
 
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { preJudgeFailed, stageAccumulatedMs } from '@shared/race';
-import { isRaceRoleBackgroundPending, isRaceRoleLiveBusy } from '@shared/raceMemberStatus';
+import {
+  isRaceRoleBackgroundPending,
+  isRaceRoleLiveBusy,
+  raceMemberStatus,
+  type RaceMemberStatus,
+} from '@shared/raceMemberStatus';
 import {
   preJudgeVisible,
   raceLatestActivity,
@@ -24,11 +29,13 @@ import {
   raceRoleActive,
   raceRoleConfigOf,
   raceRoleFinished,
+  resolveRaceRoleDisplayStatus,
+  type RaceRoleDisplayStatus,
 } from '@shared/raceRoleState';
 import type { UnifiedMessage } from '@shared/types';
 import { sliceInheritedHistory } from '@shared/raceContext';
 
-import { raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
+import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
@@ -50,6 +57,8 @@ export {
   raceRoleActive,
   raceRoleConfigOf,
   raceRoleFinished,
+  resolveRaceRoleDisplayStatus,
+  type RaceRoleDisplayStatus,
 };
 
 export type RaceChipStatus = 'running' | 'finished' | 'stopped' | 'waiting' | 'done';
@@ -63,14 +72,6 @@ function lastStopReason(messages: readonly UnifiedMessage[] | undefined): string
   }
   return undefined;
 }
-
-const STATUS_TEXT_KEY = {
-  running: 'raceLaneRunning',
-  finished: 'raceLaneFinished',
-  stopped: 'raceLaneStopped',
-  waiting: 'racePitWaiting',
-  done: 'raceStageDone',
-} as const;
 
 const STATUS_DOT_CLASS = {
   running: 'race-pit-dot--running',
@@ -112,6 +113,7 @@ function RacePitChip({
 
   const finished = raceRoleFinished(race, role, stage, race.stage);
   const active = raceRoleActive(race, role, race.stage);
+  const preparing = !race.interrupted && !!race.preparingRoles?.includes(role);
   const backgroundPending =
     !race.interrupted && isRaceRoleBackgroundPending(sessionId, race.bgDrainSessions, bgPending, bgTasks);
   // 与 RaceLane 一致：真实运行/待审批态即便 interrupted=true 也如实判忙；
@@ -124,6 +126,7 @@ function RacePitChip({
   const settling =
     live &&
     active &&
+    !preparing &&
     !race.interrupted &&
     !finished &&
     !!sessionId &&
@@ -144,25 +147,41 @@ function RacePitChip({
     return () => window.clearTimeout(timer);
   }, [settling]);
 
-  const status: RaceChipStatus =
-    stage === 'done'
-      ? 'done'
-      : finished
-        ? 'finished'
-        : role === 'preJudge' && preJudgeFailed(race)
+  const failedPreJudge = role === 'preJudge' && preJudgeFailed(race);
+  const baseLiveStatus = raceMemberStatus({
+    finished,
+    failed: failedPreJudge,
+    active,
+    hasSession: !!sessionId,
+    status: meta?.status,
+    backgroundPending,
+    preparing,
+    interrupted: race.interrupted,
+  });
+  const memberStatus: RaceMemberStatus = live
+    ? baseLiveStatus === 'stopped' && graceBusy
+      ? 'running'
+      : baseLiveStatus
+    : finished
+      ? 'finished'
+      : failedPreJudge
+        ? 'stopped'
+        : sessionId
           ? 'stopped'
-          : busy || graceBusy
-            ? 'running'
-            : !live
-              ? sessionId
-                ? 'stopped'
-                : 'waiting'
-              : active
-                ? 'stopped'
-                : 'waiting';
+          : 'waiting';
+  const isDoneChip = stage === 'done' && !(role === 'preJudge' && preJudgeFailed(race));
+  const status: RaceChipStatus = isDoneChip ? 'done' : memberStatus;
+  const displayStatus = resolveRaceRoleDisplayStatus({
+    role,
+    stage: isDoneChip ? 'done' : race.stage,
+    repairRound: race.repairRound,
+    status: isDoneChip ? 'finished' : memberStatus,
+  });
+  const showFinishFlag = isDoneChip || displayStatus === 'finished';
+  const dotClass = displayStatus === 'pending_review' ? STATUS_DOT_CLASS.waiting : STATUS_DOT_CLASS[status];
 
   const activity = meta ? raceLatestActivity(sliceInheritedHistory(messages ?? [], meta.forkSeedCount)) : null;
-  const statusText = t(STATUS_TEXT_KEY[status]);
+  const statusText = isDoneChip ? t('raceStageDone') : t(raceDisplayStatusKey(displayStatus));
   const roleLabel = t(raceRoleKey(role));
   const cfg = raceRoleConfigOf(race.roles, role);
   const model = cfg ? modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel') : '';
@@ -181,13 +200,13 @@ function RacePitChip({
         <span className="flex h-3 w-3 shrink-0 items-center justify-center">
           {status === 'running' ? (
             <BrandSpinner size={11} />
-          ) : status === 'done' || status === 'finished' ? (
+          ) : showFinishFlag ? (
             <FinishFlag size={11} className="text-accent" />
           ) : (
-            <span className={`race-pit-dot ${STATUS_DOT_CLASS[status]}`} />
+            <span className={`race-pit-dot ${dotClass}`} />
           )}
         </span>
-        <span className={`race-pit-badge ${status === 'done' || status === 'finished' ? 'text-accent' : 'text-ink-soft'}`}>
+        <span className={`race-pit-badge ${showFinishFlag ? 'text-accent' : 'text-ink-soft'}`}>
           {t(raceRoleShortKey(role))}
         </span>
         {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}

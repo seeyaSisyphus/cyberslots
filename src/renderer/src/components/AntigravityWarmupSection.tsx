@@ -12,10 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, X, Zap } from 'lucide-react';
 
 import {
-  antigravityAccountModelChannels,
-  antigravityChannelForModel,
   antigravityMultiAccountSupported,
-  mergeAntigravityCatalogModels,
   type AntigravityAccountPoolSnapshot,
   type AntigravityAccountSlotId,
   type AntigravityCatalogModelView,
@@ -56,7 +53,6 @@ export interface AntigravityWarmupSectionProps {
 export function AntigravityWarmupSection({
   pool,
   activeModels,
-  activeCatalogLoading = false,
 }: AntigravityWarmupSectionProps): JSX.Element {
   const t = useT();
   const rawWarmup = useChatStore((s) => s.settings?.antigravityWarmup);
@@ -68,9 +64,6 @@ export function AntigravityWarmupSection({
   const [error, setError] = useState<string>();
   const [promptDraft, setPromptDraft] = useState(warmup.prompt);
   const [resultsOpen, setResultsOpen] = useState(false);
-  const [slotCatalogs, setSlotCatalogs] = useState<
-    Partial<Record<AntigravityAccountSlotId, AntigravityCatalogModelView[]>>
-  >({});
 
   const mountedRef = useRef(true);
   const statusTouchedRef = useRef(false);
@@ -78,7 +71,6 @@ export function AntigravityWarmupSection({
   const promptDraftRef = useRef(warmup.prompt);
   const committedPromptRef = useRef(warmup.prompt);
   const commitRef = useRef<(patch: AntigravityWarmupSettingsPatch) => void>(() => {});
-  const probedSlotsRef = useRef<Map<AntigravityAccountSlotId, string>>(new Map());
   const api = window.cyberslots;
 
   const commit = useCallback(
@@ -132,72 +124,7 @@ export function AntigravityWarmupSection({
 
   const multiAccount = antigravityMultiAccountSupported(pool);
   const configuredAccounts = useMemo(() => antigravityWarmupConfiguredAccounts(pool), [pool]);
-
-  // 若当前激活账号（例如免费 Gemini 账号）的目录缺某些限额桶的模型，但其它就绪备用账号拥有该桶，
-  // 仅按需补采该备用账号的目录一次并合并，避免影响单账号性能；账号切换/下线时清掉失效缓存。
-  useEffect(() => {
-    if (!multiAccount || activeCatalogLoading || typeof api?.antigravityCatalogGet !== 'function') return;
-    let cancelled = false;
-    const activeChannels = new Set(activeModels.map((m) => antigravityChannelForModel(m.slug)));
-    const standbyAccounts = configuredAccounts.filter(
-      (acc) => acc.status === 'ready' && acc.slot !== pool?.activeSlot,
-    );
-    const activeStandby = new Set(standbyAccounts.map((acc) => acc.slot));
-
-    for (const oldSlot of [...probedSlotsRef.current.keys()]) {
-      if (!activeStandby.has(oldSlot)) {
-        probedSlotsRef.current.delete(oldSlot);
-        setSlotCatalogs((prev) => {
-          if (!(oldSlot in prev)) return prev;
-          const next = { ...prev };
-          delete next[oldSlot];
-          return next;
-        });
-      }
-    }
-
-    for (const acc of standbyAccounts) {
-      const accChannels = antigravityAccountModelChannels(acc);
-      const sig = `${acc.email ?? ''}|${accChannels ? [...accChannels].join(',') : ''}`;
-      const prevSig = probedSlotsRef.current.get(acc.slot);
-      if (prevSig === sig) continue;
-      if (prevSig !== undefined) {
-        setSlotCatalogs((prev) => {
-          if (!(acc.slot in prev)) return prev;
-          const next = { ...prev };
-          delete next[acc.slot];
-          return next;
-        });
-      }
-      probedSlotsRef.current.set(acc.slot, sig);
-      const needsProbe = accChannels ? [...accChannels].some((ch) => !activeChannels.has(ch)) : false;
-      if (!needsProbe) continue;
-      void api.antigravityCatalogGet(false, acc.slot)
-        .then((snap) => {
-          if (cancelled || probedSlotsRef.current.get(acc.slot) !== sig) return;
-          if (snap?.models?.length) {
-            setSlotCatalogs((prev) => ({ ...prev, [acc.slot]: snap.models }));
-          }
-        })
-        .catch(() => {
-          if (probedSlotsRef.current.get(acc.slot) === sig) probedSlotsRef.current.delete(acc.slot);
-        });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [activeCatalogLoading, activeModels, api, configuredAccounts, multiAccount, pool?.activeSlot]);
-
-  const allModels = useMemo(
-    () =>
-      mergeAntigravityCatalogModels(
-        activeModels,
-        ...Object.values(slotCatalogs).filter(
-          (list): list is AntigravityCatalogModelView[] => list !== undefined,
-        ),
-      ),
-    [activeModels, slotCatalogs],
-  );
+  const allModels = activeModels;
 
   const flushPrompt = useCallback((draft: string): void => {
     const nextPrompt = draft.trim().slice(0, ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN);

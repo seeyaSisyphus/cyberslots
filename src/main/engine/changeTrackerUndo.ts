@@ -20,7 +20,7 @@ import {
   type TurnFileStat,
   type TurnRecord,
 } from './changeTrackerTypes';
-import type { ShadowGit } from './shadowGit';
+import type { ShadowGit, ShadowOpContext } from './shadowGit';
 
 export interface UndoHost {
   shadow: ShadowGit;
@@ -49,13 +49,34 @@ export async function mergeTurnsOut(
   abs: string,
   baselineHash: string,
   turns: TurnRecord[],
+  ctx?: ShadowOpContext,
 ): Promise<ScopedMerge> {
   const original = existsSync(abs) ? safeRead(abs) : null;
   let current = original ?? '';
   for (let i = turns.length - 1; i >= 0; i--) {
     const t = turns[i]!;
-    const base = await shadow.show(root, t.after, abs);
-    const other = await shadow.show(root, t.before, abs);
+    const baseRes = await shadow.showChecked(root, t.after, abs, ctx);
+    if (baseRes.status === 'error') {
+      log.warn('changes', 'mergeTurnsOut aborted: t.after snapshot unreadable', {
+        abs,
+        hash: t.after.slice(0, 8),
+        error: baseRes.error,
+        ...ctx,
+      });
+      return { kind: 'conflict' };
+    }
+    const otherRes = await shadow.showChecked(root, t.before, abs, ctx);
+    if (otherRes.status === 'error') {
+      log.warn('changes', 'mergeTurnsOut aborted: t.before snapshot unreadable', {
+        abs,
+        hash: t.before.slice(0, 8),
+        error: otherRes.error,
+        ...ctx,
+      });
+      return { kind: 'conflict' };
+    }
+    const base = baseRes.content;
+    const other = otherRes.content;
     if (base === null && other === null) continue;
     if (isBinaryish(current) || (base !== null && isBinaryish(base)) || (other !== null && isBinaryish(other))) {
       return { kind: 'conflict' };
@@ -65,7 +86,19 @@ export async function mergeTurnsOut(
     current = merged.content;
   }
   if (original !== null && current === original) return { kind: 'noop' };
-  if (current === '' && (await shadow.show(root, baselineHash, abs)) === null) return { kind: 'delete' };
+  if (current === '') {
+    const baselineRes = await shadow.showChecked(root, baselineHash, abs, ctx);
+    if (baselineRes.status === 'error') {
+      log.warn('changes', 'mergeTurnsOut aborted delete check: baseline snapshot unreadable', {
+        abs,
+        hash: baselineHash.slice(0, 8),
+        error: baselineRes.error,
+        ...ctx,
+      });
+      return { kind: 'conflict' };
+    }
+    if (baselineRes.status === 'missing') return { kind: 'delete' };
+  }
   return { kind: 'write', content: current };
 }
 
@@ -86,7 +119,7 @@ export async function runRevert(
   if (!s.baselineHash) return result;
   const targets = (path ? [path] : [...s.touched.keys()]).map((p) => host.canonicalAbs(root, p));
   if (targets.length === 0) return result;
-  const safety = await host.shadow.snapshot(root);
+  const safety = await host.shadow.snapshot(root, { sessionId, caller: 'runRevert' });
   const safetyTs = Date.now();
   const revertIndex = host.pathIndexFor(root);
   const touchedIndex = revertIndex.touched;
@@ -111,7 +144,10 @@ export async function runRevert(
         result.conflicts.push(abs);
         continue;
       }
-      const merged = await mergeTurnsOut(host.shadow, root, abs, s.baselineHash, turns);
+      const merged = await mergeTurnsOut(host.shadow, root, abs, s.baselineHash, turns, {
+        sessionId,
+        caller: 'runRevert',
+      });
       if (merged.kind === 'noop') {
         done = true;
       } else if (merged.kind === 'delete') {
@@ -133,7 +169,10 @@ export async function runRevert(
     } else if (force || !shared) {
       if (!force && s.lastWriteHash.has(abs)) {
         const recorded = s.lastWriteHash.get(abs);
-        const current = await host.shadow.diffStatDetailed(root, s.baselineHash, [normRel(root, abs)]);
+        const current = await host.shadow.diffStatDetailed(root, s.baselineHash, [normRel(root, abs)], {
+          sessionId,
+          caller: 'runRevert',
+        });
         const entry = current.get(normRel(root, abs));
         if (entry && recorded !== undefined && !sameBlobHash(entry.newHash, recorded)) {
           log.info('changes', 'revert blocked: file changed after ledger claim', { sessionId, path: abs });
@@ -142,7 +181,7 @@ export async function runRevert(
           continue;
         }
       }
-      if (await host.shadow.revertFile(root, s.baselineHash, abs)) done = true;
+      if (await host.shadow.revertFile(root, s.baselineHash, abs, { sessionId, caller: 'runRevert' })) done = true;
     }
     if (!done) {
       result.conflicts.push(abs);
@@ -186,7 +225,8 @@ async function computeUndoSet(
     eligible.add(rel);
   }
   for (const abs of s.accepted.keys()) eligible.add(host.relOf(root, abs));
-  const stat = await host.shadow.diffStat(root, mark.hash);
+  const undoCtx: ShadowOpContext = { sessionId, caller: opts?.detectConflicts ? 'runUndoPreview' : 'runUndoRevert' };
+  const stat = await host.shadow.diffStat(root, mark.hash, undefined, undoCtx);
   const targets = new Map<string, DiffEntry>();
   const merges = new Map<string, TurnRecord[]>();
   for (const [rel, st] of stat) {
@@ -219,7 +259,7 @@ async function computeUndoSet(
       const abs = join(root, rel);
       const recorded = s.lastWriteHash.get(abs);
       if (recorded !== undefined) {
-        const current = await host.shadow.diffStatDetailed(root, mark.hash, [rel]);
+        const current = await host.shadow.diffStatDetailed(root, mark.hash, [rel], undoCtx);
         const entry = current.get(rel);
         if (entry && !sameBlobHash(entry.newHash, recorded)) {
           skipped.set(rel, 'external-after-claim');
@@ -236,7 +276,7 @@ async function computeUndoSet(
   if (opts?.detectConflicts && targets.size > 0 && targets.size <= 20) {
     for (const [rel, turns] of [...merges]) {
       try {
-        const merged = await mergeTurnsOut(host.shadow, root, join(root, rel), mark.hash, turns);
+        const merged = await mergeTurnsOut(host.shadow, root, join(root, rel), mark.hash, turns, undoCtx);
         if (merged.kind === 'conflict') {
           skipped.set(rel, 'merge-conflict');
           merges.delete(rel);
@@ -303,7 +343,7 @@ export async function runUndoPreview(
     const checked =
       scope !== undefined && scope.length === 0
         ? { ok: false, changes: new Map<string, DetailedDiffEntry>() }
-        : await host.shadow.diffStatDetailedChecked(root, mark.hash, scope);
+        : await host.shadow.diffStatDetailedChecked(root, mark.hash, scope, { sessionId, caller: 'runUndoPreview' });
     for (const rel of attributed) {
       const abs = join(root, rel);
       if (!checked.ok) {
@@ -354,7 +394,7 @@ export async function runUndoRevert(
   if (!mark) return { reverted: [], conflicts: [] };
   const { targets, merges, skipped } = await computeUndoSet(host, s, sessionId, root, mark);
   log.info('changes', 'undo set planned', { sessionId, targets: targets.size, skipReasons: skipped.size });
-  const safety = await host.shadow.snapshot(root);
+  const safety = await host.shadow.snapshot(root, { sessionId, caller: 'runUndoRevert' });
   const safetyTs = Date.now();
   if (safety) log.info('changes', 'undo safety snapshot', { sessionId, hash: safety.slice(0, 12) });
   const reverted = new Set<string>();
@@ -364,10 +404,13 @@ export async function runUndoRevert(
     const abs = join(root, rel);
     const turns = merges.get(rel);
     if (!turns) {
-      if (await host.shadow.revertFile(root, mark.hash, abs)) reverted.add(rel);
+      if (await host.shadow.revertFile(root, mark.hash, abs, { sessionId, caller: 'runUndoRevert' })) reverted.add(rel);
       continue;
     }
-    const merged = await mergeTurnsOut(host.shadow, root, abs, mark.hash, turns);
+    const merged = await mergeTurnsOut(host.shadow, root, abs, mark.hash, turns, {
+      sessionId,
+      caller: 'runUndoRevert',
+    });
     if (merged.kind === 'conflict') {
       mergeConflicts++;
       conflicts.push(abs);
@@ -415,7 +458,7 @@ export async function runUndoLastRevert(host: UndoHost, sessionId: string, root:
   const restored: string[] = [];
   for (const abs of safety.files) {
     if (host.isGitInvisible(root, abs)) continue;
-    if (!(await host.shadow.revertFile(root, safety.hash, abs))) continue;
+    if (!(await host.shadow.revertFile(root, safety.hash, abs, { sessionId, caller: 'runUndoLastRevert' }))) continue;
     restored.push(abs);
     s.touched.set(abs, Date.now());
   }

@@ -86,6 +86,7 @@ export type UsageSampleEvidence = {
   readonly chars?: number;
   readonly dedupToolCalls?: number;
   readonly origin?: 'model-switch' | 'resume-seed' | 'compaction';
+  readonly turnId?: number;
   readonly atMs?: number;
 };
 

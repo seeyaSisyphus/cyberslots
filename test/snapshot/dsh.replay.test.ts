@@ -44,6 +44,7 @@ import {
   writeExpected,
   type ScenarioRef,
 } from './replay';
+import { assertScenarioOutcome } from '../../scripts/engine-recorders/observer.mjs';
 
 const hoisted = vi.hoisted(() => {
   const nodePath = require('node:path') as typeof import('node:path');
@@ -432,6 +433,7 @@ function installFetchStub(parsed: ParsedDshWire, httpCalls: HttpCall[], onPrompt
 
 interface DshScenarioRunResult {
   allEvents: EngineEvent[];
+  preDisposeEvents: EngineEvent[];
   messages: UnifiedMessage[];
   remoteMessages: RemoteMessage[];
   httpCalls: HttpCall[];
@@ -596,6 +598,7 @@ async function runDshAdapterScenario(scenario: string, cwd: string): Promise<Dsh
     const report2 = driver2.finalize();
     return {
       allEvents: [...driver.events, ...driver2.events],
+      preDisposeEvents: [...driver.events, ...driver2.events],
       messages: [...driver.messages, ...driver2.messages],
       remoteMessages: [...driver.remoteMessages, ...driver2.remoteMessages],
       httpCalls,
@@ -610,11 +613,13 @@ async function runDshAdapterScenario(scenario: string, cwd: string): Promise<Dsh
     }
   }
 
+  const preDisposeEvents = [...driver.events];
   await driver.dispose({ waitForSettle: true });
   await driver.settleChanges();
   const report = driver.finalize();
   return {
     allEvents: [...driver.events],
+    preDisposeEvents,
     messages: [...driver.messages],
     remoteMessages: [...driver.remoteMessages],
     httpCalls,
@@ -1049,6 +1054,17 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
           const text = frames.map((frame) => JSON.stringify(frame)).join('\n');
           expect(text, 'background 场景没有 subagent/catalog 帧（后台子代理未登记）').toContain('subagent/catalog');
           expect(text, 'background 场景没有 tool/call 帧（连派发都没有）').toContain('tool/call');
+          const activeBg = res.preDisposeEvents.filter(
+            (event) => event.type === 'background.task.upsert' || (event.type === 'background.status' && event.alive > 0),
+          );
+          assertScenarioOutcome('background', {
+            scenario: 'background',
+            errors: 0,
+            answerErrors: [],
+            backgroundTasks: activeBg.length,
+            backgroundActive: activeBg.length > 0 ? 1 : 0,
+            lifecycleEvents: res.preDisposeEvents,
+          }, cwd, 'dsh');
         }
         if (scenario === 'plan') {
           const planModes = frames.filter((frame) => {

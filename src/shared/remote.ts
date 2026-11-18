@@ -29,9 +29,11 @@ export type {
   AntigravityWarmupStatus,
 };
 import type {
+  AnnotationSelection,
   AppSettings,
   BrowserActionPreview,
   ChatSelection,
+  CodeSelection,
   CronRailState,
   DeviceMonitorSettings,
   ComputerActionPreview,
@@ -54,9 +56,18 @@ import type {
   SessionMeta,
   SessionStatus,
   SubagentRole,
+  TerminalSelection,
   ToolCallStatus,
+  WebDebugCard,
   WorkflowRunView,
 } from './types';
+export type {
+  AnnotationSelection,
+  ChatSelection,
+  CodeSelection,
+  TerminalSelection,
+  WebDebugCard,
+};
 import type { AntigravityAccountSlotId } from './antigravity';
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { ErrorDetail } from './errorDetail';
@@ -967,14 +978,32 @@ export interface RemoteSelectionRef {
   rangeLabel?: string;
   /** 出处：code=文件绝对路径；terminal=cwd；annotation=页面 url。 */
   path: string;
+  /** 代码/终端选区正文超 MAX_SELECTION_CHARS 截断时的标记（仅截断为 true 时附带）。 */
+  truncated?: boolean;
+  /** 批注指令原文（仅 annotation 选区附带）。 */
+  instruction?: string;
+  /** 批注元素选择器（仅 annotation 且存在 selector 时附带）。 */
+  selector?: string;
 }
 
-/** 手机可渲染消息投影：剥附件本体/选区/webDebugCard 与工具正文（图片只给 imageCount，
+/** session.selectionSnapshot 返回：选区完整快照 + 可选批注元素截图 data URL。 */
+export interface RemoteSelectionSnapshotResult {
+  selection: ChatSelection;
+  screenshotDataUrl?: string;
+}
+
+/** session.removeQueued 返回：移除结果；若桌面被删队列项带有选区，一并回带供手机端恢复。 */
+export interface RemoteRemoveQueuedResult {
+  ok: true;
+  selections?: ChatSelection[];
+}
+
+/** 手机可渲染消息投影：剥附件本体/选区正文与工具正文（图片只给 imageCount，
  *  手机上传的文档只给 documentCount / documentNames（去 uuid 前缀的展示名）；
- *  文件引用路径以 fileAttachments 保留供魔法贴切分）；raceResult 以 RemoteRaceResult
- *  精简投影保留（赛马结果卡在手机端同构呈现）。 */
+ *  文件引用路径以 fileAttachments 保留供魔法贴切分）；webDebugCard 元信息按需透传；
+ *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1315,6 +1344,8 @@ export interface RemoteRaceRoleView {
   status?: SessionStatus;
   /** 角色会话虽回 idle，但主进程 awaitingBgDrain 或后台子代理/任务仍在运行（双端仍按运行中展示）。 */
   backgroundPending?: boolean;
+  /** 当前阶段链正在前置准备该角色回合（如二审 changesDigest 窗口），尚未向引擎发 prompt。 */
+  preparing?: boolean;
   /** 最新活动摘要（工具/正文/思考，截 60 字）；无消息缺省。 */
   activity?: string;
   /** 该角色当前阶段产物已落盘（冲线判定与桌面 RacePitWall 同口径）。 */
@@ -1829,6 +1860,30 @@ export interface PairingOffer {
   hostName: string;
 }
 
+export interface RemoteResumeCursor {
+  hostEpoch: string;
+  seq: number;
+}
+
+export interface RemoteReplayEvent {
+  method: string;
+  params: unknown;
+}
+
+export interface RemoteAuthResume {
+  status: 'up-to-date' | 'replayed' | 'stale';
+  hostEpoch: string;
+  seq: number;
+  events?: RemoteReplayEvent[];
+}
+
+export interface RemoteVisibilityResult {
+  ok: true;
+  hostEpoch: string;
+  seq: number;
+  dirtySessionIds: string[];
+}
+
 /** auth 成功响应载荷（deviceToken 仅 type='invite' 返回一次） */
 export interface AuthResult {
   ok: true;
@@ -1840,6 +1895,8 @@ export interface AuthResult {
   deviceToken?: string;
   /** 桌面当前生效的全部中继候选（多归；手机端刷新地址切换列表）。 */
   relays?: string[];
+  /** 1-RTT 游标增量恢复结果（旧桌面缺省）。 */
+  resume?: RemoteAuthResume;
 }
 
 /** 内置局域网中继状态视图（设置页卡片数据源）。 */

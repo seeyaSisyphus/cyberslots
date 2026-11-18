@@ -231,6 +231,11 @@ export function decodeOmpThinkingUpdateFrame(current: string, available: string[
   return { kind: 'thinking.update', current, available, ...(model ? { model } : {}) };
 }
 
+export function isOmpCustomMessageEndFrame(frame: OmpFrame | undefined): boolean {
+  const message = frame && isRecord(frame.message) ? frame.message : undefined;
+  return message?.role === 'custom';
+}
+
 export function decodeOmpSubagentDurationFrame(durationMs: number, turnId?: number): CanonicalFrame {
   return {
     kind: 'usage.subagent-duration',

@@ -27,9 +27,9 @@ import RaceDecisionCard from '../components/RaceDecisionCard';
 import { RaceRoleElapsed } from '../components/RaceRoleElapsed';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
-import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
+import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection, mobileMemberStatus, mobileRaceRolesForStage, mobileRoleDisplayText } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage, tuneableRolesForStage } from '@shared/race';
-import { raceCircuitRank } from '@shared/raceRoleState';
+import { raceCircuitRank, resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { fmtCost, fmtTokens } from '@shared/format';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
@@ -907,8 +907,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
                 const status = isTerminalStage(race.stage) && hasSession && !view?.failed ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession, race.interrupted);
-                const statusText =
-                  status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                const displayStatus = resolveRaceRoleDisplayStatus({
+                  role,
+                  stage: race.stage,
+                  repairRound: race.repairRound,
+                  status,
+                });
+                const statusText = mobileRoleDisplayText(t, displayStatus);
                 const letter = RACER_LETTER[role];
                 const eliminateWindow = race.stage === 'planning' || race.stage === 'rebuttal' || (race.stage === 'judging' && !race.adoptStrategy);
                 const canEliminate = !!letter && eliminateWindow && activeRacers > 2;
@@ -1043,8 +1048,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
                 const status = isTerminalStage(race.stage) && hasSession && !view?.failed ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession, race.interrupted);
-                const statusText =
-                  status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                const displayStatus = resolveRaceRoleDisplayStatus({
+                  role,
+                  stage: race.stage,
+                  repairRound: race.repairRound,
+                  status,
+                });
+                const statusText = mobileRoleDisplayText(t, displayStatus);
                 const canStop = status === 'running' && hasSession;
                 // 非选手角色没有单角色补跑通道：停止后统一走「重试当前阶段」（resume）。
                 const canRetry = status === 'stopped';

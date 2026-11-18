@@ -29,7 +29,8 @@ import type { ModelOption } from './modelCatalog';
 
 export const DEFAULT_ANTIGRAVITY_WARMUP_PROMPT = 'hi';
 export const ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN = 500;
-export const ANTIGRAVITY_WARMUP_INTERVAL_MS = 5 * 60 * 1000;
+/** 周限额是 7 天滚动窗：兜底巡检放宽至 6 小时（已知到期时刻时由 `nextWakeAt` 定点唤醒，杜绝每 5 分钟后台全槽 `/usage` 轮询风暴）。 */
+export const ANTIGRAVITY_WARMUP_INTERVAL_MS = 6 * 3_600_000;
 export const ANTIGRAVITY_WARMUP_CHANNELS: readonly AntigravityQuotaChannel[] = ANTIGRAVITY_QUOTA_CHANNELS;
 
 const FULL_WEEKLY_FRACTION = 0.999;

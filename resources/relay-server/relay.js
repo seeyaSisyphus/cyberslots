@@ -73,6 +73,9 @@ const HOST_GONE_GRACE_MS = 5 * 60 * 1000; // host 失联后给存量 client 的�
 // 一个贴着上限的帧线上仍是几 MiB 级，故 2MiB 阈值与 32MiB 硬闸之间不冲突。）
 const SLOW_CONSUMER_BYTES = 2 * 1024 * 1024;
 const SLOW_CONSUMER_TICKS = 2;
+const HEARTBEAT_INTERVAL_MS = Math.max(50, Number.parseInt(process.env.RELAY_HEARTBEAT_MS || '30000', 10) || 30_000);
+const HOST_MAX_MISSED_PINGS = 2;
+const CLIENT_MAX_MISSED_PINGS = 4;
 
 // perMessageDeflate：JSON 业务帧（历史分页/消息列表）压缩率约 70-90%，手机流量收益大。
 // 双端 noContextTakeover：不保留压缩上下文，内存占用低且多帧之间无状态串扰；
@@ -365,6 +368,8 @@ wss.on('connection', (ws, req) => {
   // 随正文线性增长），不限速的话告警本身会把日志刷爆 —— 那反而盖住了我们要看的趋势。
   let softWarnAt = 0;
   ws.on('message', (data, isBinary) => {
+    ws.missedPings = 0;
+    ws.isAlive = true;
     // 软阈值告警（不拒绝，只留痕）：见 SOFT_PAYLOAD_WARN。`data.length` 是 ws 给出的
     // **解压后**字节数（与 maxPayload 同一口径）—— 这行日志要回答的是「业务帧本身长到
     // 多大了」，那正是硬闸要量的东西；线上实际传输量（压缩后）不在此列。
@@ -490,8 +495,11 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('error', () => {});
+  ws.role = role;
+  ws.missedPings = 0;
   ws.isAlive = true;
   ws.on('pong', () => {
+    ws.missedPings = 0;
     ws.isAlive = true;
   });
 
@@ -505,10 +513,12 @@ wss.on('connection', (ws, req) => {
   }
 });
 
-// 心跳：30s 无 pong 终止。同一计时器负责 host 失联宽限后的清场与慢消费者清场。
+// 心跳：host 连续 2 拍（~60s）无响应终止，client 连续 4 拍（~120s）无响应终止（容忍手机切后台短暂挂起）。
+// 同一计时器负责 host 失联宽限后的清场与慢消费者清场。
 setInterval(() => {
   for (const ws of wss.clients) {
-    if (!ws.isAlive) {
+    const maxMissed = ws.role === 'host' ? HOST_MAX_MISSED_PINGS : CLIENT_MAX_MISSED_PINGS;
+    if ((ws.missedPings || 0) >= maxMissed) {
       ws.terminate();
       continue;
     }
@@ -524,6 +534,7 @@ setInterval(() => {
     } else {
       ws.slowTicks = 0;
     }
+    ws.missedPings = (ws.missedPings || 0) + 1;
     ws.isAlive = false;
     ws.ping();
   }
@@ -533,6 +544,6 @@ setInterval(() => {
       closePair(hostId, pair);
     }
   }
-}, 30_000);
+}, HEARTBEAT_INTERVAL_MS);
 
 console.log(`relay listening on :${PORT}${TLS_CERT ? ' (tls)' : ''}`);

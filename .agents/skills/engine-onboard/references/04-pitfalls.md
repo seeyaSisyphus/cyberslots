@@ -105,8 +105,10 @@ CLI 的版本）—— 这个是我自己写完复查时才堵上的（`settleBy
 | **codex** | 协议里三套命名法并存（`thread/start` 用 kebab-case、`settings/update` 用 camelCase、`collaborationMode.settings` 用 snake_case）—— 混用**不报错只是没同步**；`thread/start` 不落 rollout → 零轮次会话 `resume` 必失败（应无条件静默）；`turn/steer` 的请求字段名与回程 item 字段名**不同名**且零测试覆盖 |
 | **kimi**（KAP） | 引擎回声恒为初始档 → **客户端权威档必须与回声分离**（顺从回声会被持久化覆盖，重启后永远 manual —— 出过 25 分钟「Waiting for approval」事故）;`task.*` 与 `background.task.*` 是同一生命周期的**双拼写广播**（只许计一种，否则计数翻倍）;HTTP body 有 1MiB 硬上限（需配额制 + 转上传 + 正文 spill 落盘） |
 | **opencode** | **回合成败唯一由 SSE `session.idle` 决定**，HTTP 响应只是错误通道（长回合末尾的静默收尾期曾被误判断连 → 78/78 假报错）;`--port 0` 的语义是「优先抢 4096」，会与用户自跑实例抢端口;hub 严格按 `sessionID` 分发 → 子会话事件**父 listener 收不到**（转录恒空的直接根因）;part 是**全量快照**不是增量 |
-| **omp** | `--add-dir` 决定 shell 工作目录（不传则命令落到 CLI scratch）;`rawInput.name` **不是工具名**而是子代理实例名;`<task-result>` 的匹配键是 `id`（agentId）不是角色名（同批同角色会撞同一槽位，结果丢一半）;空闲期**事件黑洞**（无开放 promptTurn 时引擎不发射任何事件，唯一信号是 `session_busy`） |
-| **dsh** | 语义 id ↔ cwd 焊死且无释放端点（换目录必报 conflict）;实时正文在**持久事件移除后**改走进程内帧（无 seq、不落盘）;重连快照必须**首次不回放、重连才补档**;卡面标题退化成解释器名（需专用解包器） |
+| **omp** | `--add-dir` 决定 shell 工作目录（不传则命令落到 CLI scratch）;`rawInput.name` **不是工具名**而是子代理实例名;`<task-result>` 的匹配键是 `id`（agentId）不是角色名（同批同角色会撞同一槽位，结果丢一半）;空闲期**事件黑洞**（无开放 promptTurn 时引擎不发射任何事件，唯一信号是 `session_busy`）;异步后台子代理呈两回合自发续跑（`spontaneous-two-turn`） |
+| **dsh** | 语义 id ↔ cwd 焊死且无释放端点（换目录必报 conflict）;实时正文在**持久事件移除后**改走进程内帧（无 seq、不落盘）;重连快照必须**首次不回放、重连才补档**;卡面标题退化成解释器名（需专用解包器）;受保护 `system/message` 头缺失会致日志永久 corrupt（契约 461） |
+| **antigravity** | 已开启会话二次恢复优先走 `session/resume`，回退 `session/load` 必须走静默抑制窗收敛防重放帧冲刷在途流（契约 587）;合并计费池（Gemini + Argon）按模型配额隔离;异步 `invoke_subagent` 靠子会话完成消息收卡而非 ACP 派发回执（`bgTracking` 按可控性标 `live`/`detached`） |
+| **pi** | 手动 `compact` 在途期须拦住 `agent_settled` 抢收;进程异常退出或 `dispose()` 收尾必须传 `emitIdle: false` 防滞后 `idle` 覆写 `closed`/`error`;需高版本 Node 运行时（可用 `PI_NODE` 指定）;核心无审批轴（`permissionModes` 仅 `default`，切引擎需走 `inheritPermissionMode` 契约 489） |
 
 ## 三、既有「同类修复」的提交线索（考古用）
 

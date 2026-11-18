@@ -1,5 +1,78 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（Pi 引擎延迟落盘会话锚点与恢复预检收口 —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 降级补种按真实轮次 / 交接种子去重 · fork 不丢未投递种子，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-336-pi-engine.md](04-features/04-336-pi-engine.md)）**：用户报「pi 引擎对话有时报会话恢复失败」，切到 Pi 后尚未发消息就连续弹 `pi-resume-missing`。根因：Pi CLI 延迟到首条 user/assistant 消息才创建 `.jsonl`，接入时把 `get_state.sessionFile` 直接当持久化句柄，`PI_PLUGIN` 又漏了 `isMissingResumeTarget` 预检；降级补种按「本地有历史」而非「真实对话轮次」判断，交接种子会被二次拼接，`fork()` 也可能丢未投递 `contextSeed`。落地：
+> - **① 未落盘不冒充可恢复**：`PiAdapter.start()` 仅在 `sessionFile` 已落盘时上报 `engineSessionId`（否则空串 + 主进程落 `undefined`）；`syncPersistedSessionFile()` 在首条消息 / 回合收尾 / prompt / compact 出口补发 `session.meta`；`forkSource()` 同判据。
+> - **② 启动前清死 id**：`PI_PLUGIN.isMissingResumeTarget` 对空串 / 缺失文件返回 `true`，`startRuntime` 在 `buildAdapter` 前清掉失效锚点；启动消费后无条件清 `forkPendingFromId`，二次唤醒不重复报 `pi-fork-source-missing`。
+> - **③ 补种与种子边界**：`hasConversationalHistory()` 为真才补种（0 轮错误卡会话不公告）；`announceSeedDowngrade` 只在 `stats.turns > 0` 时发；`contextSeedIsHandover` 会话不二次叠种；源会话尚有未投递 `contextSeed` 时 `fork()` 强制走种子分支。
+> - **④ 验证**：定向 `npx vitest run` **15 文件 / 370 例全绿**（PiAdapter 79、seedDowngrade 18、productionComposition 24、journey 9 等）；改动 6 文件 `oxlint` 0；`typecheck:tests` / `typecheck:web` / `typecheck:mobile` 通过；`typecheck:node` 仅被并发会话在途的 `src/main/index.ts:1021` 阻断；按契约 417 **未跑全量**，**待用户实测**（切到 Pi 不发消息 → 休眠回收 / 重启 → 不再连续报错且上下文不丢）。
+> - **行为口诀**：**「Pi 没落盘就不算能恢复；启动前先清死 id，补种只认真轮次，交接种子不叠双份」**（契约 604）。
+>
+> 最后更新：2026-11-18（**Pi 延迟落盘会话锚点与恢复预检收口** —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 补种按真实轮次与交接种子去重 · fork 不丢未投递种子 · 定向 370 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（桌面端 Worktree 合流成功自动收场 —— 成功态定格 600ms · 自动关闭 · 全局 success Toast 承接，双端一致性收口，详见 [index.md](index.md) 与 [04-features/04-122-git-worktree-isolation-and-safe-merge.md](04-features/04-122-git-worktree-isolation-and-safe-merge.md) §3）**：桌面端合流成功后仍停在成功视图、必须再点「完成」，而手机端同一终态已自动离场（契约 83）。判据：**功能设计遗漏收口（双端交互不一致）**。落地：
+> - **① 自动离场（`WorktreeMergePanel.tsx`）** —— finalize `ok` → 成功视图定格 600ms → `closeWorktreeMerge()`；结果文案（已回主目录 / 隔离区保留）在关闭同时经全局 `showToast({ kind: 'success' })` 承接，与 `WorktreeMergeSheet` 同口径。
+> - **② 定时器防误关** —— 手动关闭 / 切会话 / 卸载时清理；触发时校验目标 `sessionId`；finalize 失败仍留面板显示常驻失败卡。
+> - **③ 验证** —— 定向 `npx vitest run src/renderer/src/components/WorktreeMergePanel.test.tsx` **15/15 全绿**；`npm run typecheck` 四段 **exit 0**；按契约 417 **未跑全量**；桌面端**待用户实测**（隔离会话 → 合流行条 → 「合并回 main」→ 约 0.6s 自动关闭 + success Toast）。
+> - **行为口诀**：**「合流一成功，看一眼就自己走；旧定时器认会话，不关后来重开的面板」**（契约 603）。
+>
+> 最后更新：2026-11-18（**桌面端 Worktree 合流成功自动收场** —— 600ms 定格 · 自动关闭 · success Toast 承接 · 定时器防误关 · 双端一致性收口 · 定向 15 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（赛马「执行 ⇄ 审计」闭环角色展示态收口 —— 闭环内去 🏁 化 · 待审阅 / 修复中 / 待复审 / 复审中四档细分 · 二审前置 `preparingRoles` 窗口 · 回看执行阶段双阶段判据，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：首轮审计 FAIL 后进入修复回环 / 二次审计，审计员仍挂「已冲线 🏁 · 14m 34s」，角色计时冻在首轮（统计卡已 15m 28s）、星轨与停止 / 补充指令入口消失、在飞过程流被折叠。判据：**功能设计遗漏收口** —— 只把「产物落盘」当冲线，未把「执行 ⇄ 审计」建模成可返场闭环（`g.audit` 只是最近一次结论），也未规划「阶段已切入、prompt 未发出」的准备窗口。落地：
+> - **① 闭环展示态单一真源**：`raceRoleState.ts` 新增 `RaceRoleDisplayStatus` 与 `resolveRaceRoleDisplayStatus`；`auditing` / `repairing` 期间 `raceRoleFinished(auditor)` 恒 `false`（不被历史 FAIL 短路）；`raceRoleActive('repairing')` 只认 `builder`（审计员落 `waiting` → 「待复审」）；闭环内 builder 显「待审阅」，**仅 `done` 收束为「已冲线 🏁」**。
+> - **② 二审前置准备窗口**：`RaceGroup.preparingRoles` + `race.preparing` 事件（落盘剔除）；`runAuditing` 用 `setRolePreparing` 包裹 `changesDigest` 与 `ensureRole`；`resume` 在该窗口让位、`updateAuditor` 递增代际作废旧链；`raceProjection` 投影 `RemoteRaceRoleView.preparing`，`raceStore` 消费并切阶段 / 收官清理。
+> - **③ 双端消费与 i18n**：`raceMemberStatus` 增 `preparing` 入参（非打断态按 `waiting`，不误报「已停止」）；桌面 `RacePitWall` 改用 `raceMemberStatus` 接管 `live` 态、`RaceStatusPill` / `AuditCard` / `BuilderSection` 改委托单一真源 + `raceDisplayStatusKey`；手机 `mobileMemberStatus` / `mobileRoleDisplayText` 接入，四键（`raceRoleRepairing` / `raceRoleReauditing` / `raceRolePendingReview` / `raceRolePendingReaudit`）中英齐备。
+> - **④ 回看与放大同口径**：`RaceLane` 增 `runningLabel` / `finishedLabel` 并由 `LaneZoom` 透传；`BuilderSection` 回看改传被查看阶段（后台 `repairing` 不再谎报「已停止」）；`RepairRoundView` 未完赛不挂 🏁。
+> - **⑤ 验证**：定向 **17 文件 / 289 例全绿**（展示态矩阵与首轮复审 `repairRound: 1`、`preparing` 分支 / 投影、前置窗口重入与换引擎、双端渲染回归）；契约 203 自检（注释 `preparing` 守卫 → 5 套件转红，还原复绿）；`npm run typecheck` 四段与静态门禁全绿；改动文件 `oxlint --type-aware` 0 error（`src/shared/remote.ts` 2 条存量 warning）；`scope:check` 31 文件在允许面内；按契约 417 **未跑全量**。
+> - **行为口诀**：**「闭环未收束，谁都不挂 🏁；审阅、修复、复审各有名，准备窗里先等一等」**（契约 602）。
+>
+> 最后更新：2026-11-18（**赛马「执行 ⇄ 审计」闭环角色展示态收口** —— 闭环内去 🏁 化 · 待审阅 / 修复中 / 待复审 / 复审中四档 · 二审前置 `preparingRoles` 窗口 · 回看执行阶段双阶段判据 · 定向 289 例全绿，待用户实测）
+> 🆕 **2026-11-18 追加（移动端魔法贴同构第一阶段：跨端魔法贴通道与共享判据，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md](04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md) §3.9）**：用户追问「桌面端魔法贴效果丰富，移动端还欠缺哪些、能否一致」。盘点后先收付通道层 —— 远程 `ingestSelections` 当年只放行 `race_artifact`，代码 / 终端 / 页面批注选区一旦从手机端发出即被拒，队列编辑与回退只能还原赛马引用；`toRemoteMessages` 又剥掉了 `webDebugCard`。本轮：
+> - **① 四类选区准入**：`rpcShared.ts` 的 `ingestSelections(deps, raw, meta?)` 按 `race_artifact` / `annotation` / `TerminalSelection` / `CodeSelection` 分流，总数 ≤ `MAX_FILE_ATTACHMENTS`、正文 ≤ `MAX_SEND_TEXT_CHARS`；代码选区 `path` 经 `resolveSessionReadFs` 收敛到会话工作区根（越界 `invalid_params: selection_path`）；批注剥离客户端 `attachmentPath` / `attachmentPaths`；四处调用点（`send` / `goalSet` / `enqueue` / `steerQueued`）传 `meta`。
+> - **② 共享判据**：`selectionChips.ts` 新增 `isSelectionTruncated` / `isSameChatSelection` / `isChatSelection`，`SelectionChipRef` 补 `truncated` / `instruction` / `selector`；`fileChips.ts` 的 `DraftFileChip` / `FileChipSegment` 补 `dir?`。
+> - **③ 队列与快照**：`session.removeQueued` 回带被删项 `selections`（`RemoteRemoveQueuedResult`）；`session.selectionSnapshot` 支持 `queue:<id>` 锚点，批注在字节上限内附 `screenshotDataUrl`。
+> - **④ 投影与协议**：`toRemoteMessages` 透传 `webDebugCard`；`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts` 同步导出四类选区与调试卡类型；`autoTitleRemote` 纯引用按首个选区回退标题。
+> - **⑤ 词条预置**：`mobile/src/i18n/` 三档预置 36 条（暂无消费方）。
+> - **⑥ 边界**：手机端 UI 层（气泡调试卡 / 批注详情与截图 / `@` 补全 / 文件树快捷引用 / 划选转胶囊 / 终端引用 / 非赛马选区回退与队列编辑）均未实现，本轮无用户可见变化。
+> - **⑦ 验证**：`typecheck:node` / `typecheck:mobile` 零报错；定向 `vitest` **4 文件 / 144 例**、`i18nParity` **6 例**全绿；按契约 417 **未跑全量**。
+> - **行为口诀**：**「四类选区一律走结构化通道，代码路径必回工作区；批注附件只认主机，队列删除先取快照」**。
+>
+> 最后更新：2026-11-18（**移动端魔法贴同构第一阶段：跨端通道与共享判据** —— 四类选区 RPC 准入 · 代码选区工作区边界 · 批注附件剥离 · 队列删除回带快照 · `queue:` 锚点与批注截图 · `webDebugCard` 透传 · 词条预置 · 定向 144 + 6 例全绿，UI 层待接线）
+
+> 🆕 **2026-11-18 追加（引擎控制面/台账收口 · Antigravity 统计行与接续稳定性 · 用量四出口真源 · 跨端 1-RTT 增量回放与技能文档同步，功能设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md)、[04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) §19、[04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md)、[04-features/04-53-mobile-pwa-remote-control.md](04-features/04-53-mobile-pwa-remote-control.md) §49）**：
+> - **① 宿主控制面与台账收口**：`hostControlKernel.ts`（`evaluateHostControlCommand`）收拢 `startRuntime / prompt / undo / compact / archive / worktreeOp / close` 互斥状态机；`inFlightTurnTracker.ts` 按 `(sessionId, turnId)` 多槽追踪在途检查点并做全字段指纹去重；`backgroundLivenessReconciler.ts` 按 `ENGINE_PROCESS_OWNERSHIP`（`local-child` / `shared-server`）只核销异常退出的孤儿引擎任务，不误杀宿主或共享服务。
+> - **② Antigravity 统计行与接续**：`antigravityTurnEnd.ts` / `AntigravityAdapter.ts` 按「本回合是否产出可见内容」统一标记 `showStats: true`，修复自起接续/报错回合漏统计行并避免空回写；`SelfResumedQuietMonitor` 结合本地转录水位动态延窗，修复 `CHECKPOINT` 转录转 ACP 卡死、抑制期丢步及 `finishTranscriptTurn` 误吞后续步骤。
+> - **③ 用量真源与跨端同步**：`effectiveUsageCore.ts` 统一 `ownUsageCost` / `snapshotSessionUsage` / `turnUsageCosts` / `usageStats` 四出口口径；`sessionActivity.ts` 统一三端忙闲/压缩/归档门禁；`remoteRuntimePatch.ts` 修通 `null` 清键与 `goal: null` 保留；`remoteSessionResume.ts` 补齐 1-RTT `(hostEpoch, seq)` 游标增量回放与手机后台高频流抑制。
+> - **④ 技能文档对齐**：同步 `.agents/skills/engine-onboard/`（`SKILL.md` 及 `01-registries` / `02-contract` / `03-subagent` / `05-ui-parity`）与 `.agents/skills/engine-upgrade/references/engine-quirks.md`。
+> - **⑤ 验证**：`npm run typecheck` 四段与 `oxlint` 通过；专项 **57 文件 / 770 例**与技能/parity **3 文件 / 73 例**全绿；`test-policy-guard.mjs` 与 `parity-report.mjs`（33 面 × 8 引擎 0 硬违例）通过。按契约 417 **未跑全量**，真机**待用户实测**。
+> - **行为口诀**：**「互斥收进纯状态机，在途按槽去重写；子进程退出只清孤儿，agy 自起有产出必出统计；四出口走同一套账，跨端断线 1-RTT 补齐」**。
+>
+> 最后更新：2026-11-18（**引擎控制面/台账收口 · Antigravity 统计行与接续 · 用量真源 · 跨端 1-RTT 回放与技能同步** —— `HostControlKernel` · `InFlightTurnTracker` · `BackgroundLivenessReconciler` · `antigravityTurnEnd` · `effectiveUsageCore` · `RemoteSessionResume` · 技能文档对齐 · 定向 770 + 73 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（全引擎多回合隔离与 `background` 场景门禁收口 —— K2 多自发回合分槽 · K3 按回合独立用账 · K7 子代理出生回合 `turnId` 锁定 · 收尾后不再用 `idle` 覆写 `error`/`closed` · 声明式 `background.scenarioLifecycle` 六档与 `lost` 不算完成，门禁设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md)）**：上一轮把 `kimi` 的重叠回合 / 后台续跑机制收敛到 2.6.2，本轮把同一套语义推广到其余 7 引擎（`codex` / `opencode` / `dsh` / `claude` / `omp` / `antigravity` / `pi`），并把「后台任务结束后有没有自动续跑」从「录制端只检查 `kimi` 一家」升级为 8 引擎统一契约。判据：**门禁与机制设计遗漏补齐**（`background` 场景门禁硬编码 `engine === 'kimi'`、把 `status: 'lost'` 当合法完成终态；K2 单非用户回合槽；K3 单实例账槽；K7 `turnId` 被后续帧覆盖）+ **纯 bug 修复**（`runTurn` `finally` 微任务覆写 `running`/`error`/`closed`、`omp` 丢 `async-result`、`claude` `conversation_reset` 留下开口、`pi` `compact` 被抢收）。落地：
+> - **① K2 多自发回合分槽**：`turnSettlementKernel.ts` 新增 `spontaneousTurns`（`activeSpontaneousTurn` 恒等于首项）+ `allowOverlap` / `exactTurnId`；`turn-finished` 严格按 `turnId` 定点结算，不匹配即 no-op；新增 `hasOpenTurn(turnId?)`；`idle` 只在两个槽全空时发。
+> - **② K3 按回合独立用账**：`usageKernel.ts` 新增 `turnSlots` / `settledTurnIds` 与 `UsageSampleEvidence.turnId`；`cumulativeBaselines` / `latestTotalCumulative` / `contextUsed` / `background*` 留在会话层不随回合重置（`BP-ENG-002` 陷阱）；已结算或未知槽位的子代理样本自动进 `background` 池；`turnUsage.ts` 补 `openTurn` / `finishTurn` / `hasOpenTurn` / `snapshotTurnInFlight` / `takeBackground`（旧调用零改动）。
+> - **③ K7 出生回合锁定**：`subagentCardKernel.ts` 补 `closedTurnIds` 与 `getTurnId(toolCallId)`，`progress` / `settled` / `cancel-all` 不再覆盖首次 `opened` 的 `turnId`（仅 `epochAdvance` 拆卡换代可重绑）；`claude` / `codex` / `opencode` / `antigravity` / `dsh` 的进度与终态卡统一改走出生回合。
+> - **④ 收尾不再覆写终态**：`lifecycleKernel.ts` 单槽改 `openTurnIds`（上限 64），`turnLifecycleKernel.ts` 新增 `shouldEmitIdleOnFinally`；7 引擎改用 `emitIdle: false` 收尾（`codex` 退出最多 8 圈结算 + `resetOnExit`、`opencode` 压缩守卫、`dsh` `engineTurn` 错位转 `backgroundUsage`、`claude` 异常退出与 `conversation_reset` 先结清、`omp` 退出先 `turn.ended('error')` 且 `dropLateAfterSettle` 放行 `async-result`、`antigravity` `finishTurn(…, { emitIdle })` + `driver.dispose()`、`pi` `compactInFlight`）。
+> - **⑤ 声明式背景场景门禁**：`protocolProfile.ts` 新增 `scenarioLifecycle` 六档（`kimi`/`opencode`/`omp` = `spontaneous-two-turn`、`dsh` = `intra-or-spontaneous`、`claude` = `held-single-turn`、`antigravity` = `dispatch-pending`、`codex` = `subagent-intra-turn`、`pi` = `unsupported`）；`observer.mjs` 用 `backgroundLifecycleProblems` / `waitForBackgroundLifecycle` 取代 `engine === 'kimi'`，`isBackgroundTerminal` 排除 `status: 'lost'`；`constants.mjs` 与插件声明 1:1 绑定并由 `engine-wire-recorder.test.ts` 守死；`claude`/`dsh`/`antigravity` 回放与 `omp`/`opencode` 双回合及 `engineCompatibilityBackground.test.ts` 统一校验。
+> - **⑥ 技能文档同步**：清掉 `qoder` 与「`antigravity` 已退役」错述，`EngineCompatBanner` 改回契约 590 三通道，补 `--graduate` 观察期转正、`--incident` 回放、`ProtocolProfile` / 方言目录 / K1–K7 内核 / Facet 化 / `EngineEvent` 51 种 / 子代理卡 9 字段等现行口径。
+> - **⑦ 验证**：静态门禁全绿（recorder selftest 27、`arch-budget-guard` 0 越界、`engine-lifecycle-bypass-guard` 0 新增 + selftest 14 组、覆盖总表 112 格 drift 0、夹具隐私 642 夹具 0 泄漏、契约绑定 115 强绑定、`verify:artifacts`）；`npm run typecheck` 四段全绿；定向 IR 21 文件 169 例、八引擎联合 185 文件 2505 例（1 live smoke 跳过）、`antigravity --no-file-parallelism` 35 文件 345 例、conformance + snapshot + 能力面 + 认证闸 37 例全绿（`incidentRegression` 并发态 `ENOTEMPTY` 单跑 3/3）。按契约 417 **未跑全量**。
+> - **行为口诀**：**「一笔账跟一个回合走，一个回合只收自己的尾；收完不许再喊 idle，后台没结清就不算完；场景契约写进 Profile，六档录制各记各的账」**。
+>
+> 最后更新：2026-11-18（**全引擎多回合隔离与 `background` 场景门禁收口** —— K2 多自发回合分槽 · K3 按回合独立用账 · K7 出生回合锁定 · 8 引擎收尾不再覆写终态 · 声明式 `scenarioLifecycle` 六档 + `lost` 不算完成 · 定向 169 + 2505 + 345 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（Antigravity 合规收口与防风控降噪 —— 切断 `omp`/`pi` `google-antigravity` 旁路 · `restrictedAt` 永久粘性熔断 · 额度单路串行 · 预热 6h/休眠 · 目录零切模与落盘 · 隔离槽环境净化 · Cron 禁自动切号，功能设计边界补齐 + 安全合规收口，详见 [index.md](index.md) 与 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) §18、[04-features/04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md)、[04-features/04-351-antigravity-weekly-quota-warmup.md](04-features/04-351-antigravity-weekly-quota-warmup.md)）**：审计 Antigravity 对接、切号与预热流程并完成 7 项风险（#1/#2/#4/#5/#6/#7/#8）合规收口。
+> - **① 切断 `omp`/`pi` 旁路**：`ompQuota.ts` 永久短路为空（不再 spawn `omp` 查 `google-antigravity` 额度）；`resolveOmp.ts` / `ompRuntimeSync.ts` / `piProtocol.ts` / `piCatalogProbe.ts` / `PiAdapter.ts` 过滤 `google-antigravity` 模型；桌面 `UsageView.tsx` / `UsageQuota.tsx` 与手机 `UsageStatsTab.tsx` 停止请求及展示 Oh My Pi Google 额度卡。
+> - **② `restrictedAt` 永久粘性熔断**：`accountPool.ts` 移除 `10 分钟` 自动解封，`shouldQuery` 跳过、`fetchAccount` 即时 `persist`；`antigravityAccountRowActions` 对受限槽禁选并保留「登录」，仅手动重登 / 退出 / 移除槽位清除。
+> - **③ 额度单路串行**：`accountPool.ts` 移除 4 路并发刷新改为单路串行，锁定并复用启动瞬间在途同代 `fresh` 探测（`reusableInFlight`）。
+> - **④ 周预热降频**：`ANTIGRAVITY_WARMUP_INTERVAL_MS` 与 `STALE_QUOTA_MS` 升至 `6h`；`allEnabledChannelsRollingUntilFutureReset` 在所有启用通道已有未来 `weekly.resetsAt`（含台账回退）时零 `/usage` 休眠；`antigravityWarmupExecutor.ts` 在 `availableModels` 含 variant 时跳过 `loadSession`，统一 `clientInfo: CyberSlots`。
+> - **⑤ 目录零切模与落盘**：`antigravityCatalogProbe.ts` 直接从 `availableModels` variant 矩阵推导每模型 `efforts`/`defaultEffort`（0 次 `unstable_setSessionModel`/`loadSession`），统一 `clientInfo: CyberSlots`；`antigravityCatalog.ts` 新增 `catalog-cache.json` 原子写盘与 `cliVersion` 失配；`remote/antigravityAccounts.ts` 与 `AntigravityWarmupSection.tsx` 停用跨账号备用槽后台补采。
+> - **⑥ 隔离槽环境净化**：`accountEnvironment.ts` 为 `slot >= 2` 剥离宿主 `GOOGLE_*`/`CLOUDSDK_*`/`GEMINI_API_KEY`/`ANTIGRAVITY_SOURCE_METADATA` 等变量，并将 `XDG_CACHE_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME` 隔离入槽内 `home`。
+> - **⑦ Cron 禁自动切号 & XAgent 同槽继承**：`antigravityRecovery.ts` 与 `sessionPromptCoordinator.ts` 为 `CronService` 自动任务标 `unattendedAuto`，阻断额度/掉级自动跨号轮换；`sessionLifecycleOpsCoordinator.ts` 让 `xagent` 子会话继承父会话 `antigravityAccountSlot`。
+> - **⑧ 验证**：首阶段（#1/#2）定向 12 文件 / 243 例全绿；终态（#4–#8）定向 **13 文件 / 197 例全绿**，契约 203 反证必红后恢复；`typecheck` 四配置与改动文件 `oxlint`、静态门禁通过（按契约 417 **未跑全量**；真机多账号进程行为**待用户实测**）。
+> - **行为口诀**：**「Google 凭据只走官仓 `agy`，受限永久锁死不重撞；查额单行、目录零切模、预热休眠到重置；备用槽剥离宿主环境，无人定时禁轮换」**。
+>
+> 最后更新：2026-11-18（**Antigravity 合规收口与防风控降噪** —— 切断 `omp`/`pi` 旁路 · 永久粘性熔断 · 额度串行 · 预热降频 · 目录零切模落盘 · 隔离槽净化 · Cron 禁切号与 XAgent 同槽继承 · 定向 197 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（今日用量悬浮小窗接入 Antigravity 通道余量 —— 整池总油箱聚合 · 电池水位 + `剩X%` 三行同轴 · 尾列贴齐卡片右缘，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md)）**：用量小窗此前只列已配 key 供应商的套餐余量与余额，Antigravity 账号池没有入口；且各行各自内联定宽，右缘参差留白（用户随后报「右侧空了一块，尽量和上下区域对齐呀」）。
 > - **① 共享聚合真源**：`src/shared/antigravity.ts` 新增 `antigravityPoolQuotaSummary` —— 单号木桶 `min(5h,7d)`、受限/未认证或该通道 429 冷却槽记 0 且不误伤同号其他通道、多账号按「拥有该通道的已配置账号集合」取均值（免费 Gemini 号不进 Claude/Argon 分母）、可用号 > 0 时保底 1%、全池合并池收拢为 `Claude` + `Gemini+`、多账号 `resetsAt` 取最快恢复槽。
 > - **② 小窗通道行**：`UsageQuota.tsx` 新增 `AntigravityFlyoutQuotaRow` —— `QuotaLevelGlyph` 电池水位 + 通道短名 + `剩X%` + 尾列（多账号 `可用/总数`、单账号瓶颈窗倒计时），悬浮 Tip 出完整通道名与逐窗明细；排在 `Kimi` / `MiniMax` 之后、`DeepSeek` 之前，未装 `agy` 或无额度时不渲染。

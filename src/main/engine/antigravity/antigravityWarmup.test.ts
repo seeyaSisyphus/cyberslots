@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -894,6 +894,247 @@ describe('AntigravityWarmupService', () => {
       accounts: Record<string, unknown>;
     };
     expect(persisted.accounts).toEqual({});
+  });
+
+  it('预热执行命中 403 / ToS 受限时立即标记槽位 restricted 并中止该槽后续通道预热', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'slot-2@example.com' }));
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => ({
+        queriedAt: now,
+        windows: [
+          { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+          { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
+          { channel: 'gemini', window: '5h', remainingFraction: 1 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+        ],
+      }),
+    });
+    pools.push(pool);
+
+    const attemptedChannels: string[] = [];
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [2],
+          channels: { thirdParty: { enabled: true }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async (opts) => {
+        attemptedChannels.push(opts.channel);
+        return {
+          outcome: 'error',
+          error: '403 PERMISSION_DENIED: violation of Terms of Service',
+          restricted: true,
+        };
+      },
+    });
+    services.push(svc);
+
+    await svc.runNow([2]);
+    expect(attemptedChannels).toEqual(['thirdParty']);
+    expect(pool.snapshot().accounts.find((a) => a.slot === 2)?.status).toBe('restricted');
+    expect(pool.isSlotUsable(2)).toBe(false);
+  });
+
+  it('所有启用通道均已处于未来 7d 滚动窗口时，后台轮询期间零次调用 /usage；且预热执行器在含 variant 目录时跳过 loadSession', async () => {
+    const root = tempDir();
+    let now = 1_800_000_000_000;
+    const futureReset = now + 5 * 86_400_000;
+    let usageQueries = 0;
+
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: false,
+      now: () => now,
+      queryUsage: async () => {
+        usageQueries += 1;
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 0.9, resetsAt: now + 3_600_000 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 0.85, resetsAt: futureReset },
+          ],
+        };
+      },
+    });
+    pools.push(pool);
+
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [1],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async () => ({ outcome: 'ok', modelId: 'gemini-3-flash' }),
+    });
+    services.push(svc);
+
+    // 初次无缓存时查 1 次拿到未来 resetsAt
+    await svc.tickAuto(false);
+    expect(usageQueries).toBe(1);
+
+    // 推进 12 小时（远超 6h 保底缓存期，但仍未到 5 天后的 weekly.resetsAt）：不得再拉起 agy -p /usage
+    now += 12 * 3_600_000;
+    await svc.tickAuto(false);
+    expect(usageQueries).toBe(1);
+
+    // 同时验证执行器在 session.models.availableModels 已含 variant 时跳过 loadSession 且上报统一 CyberSlots clientInfo
+    let loadCalls = 0;
+    let initClientInfo: unknown;
+    const variantProc = createFakeAntigravityAcpProcess({
+      pid: 9,
+      initialize: async (params) => {
+        initClientInfo = (params as { clientInfo?: unknown })?.clientInfo;
+        return { protocolVersion: 1, authMethods: [] };
+      },
+      newSession: async () => ({
+        sessionId: 'warmup-variant',
+        configOptions: [
+          { id: 'model', name: 'M', category: 'model', type: 'select', currentValue: 'gemini-3-flash', options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] },
+        ],
+        models: {
+          currentModelId: 'gemini-3-flash-low',
+          availableModels: [
+            { modelId: 'gemini-3-flash-low', name: 'Gemini 3 Flash (Low)' },
+            { modelId: 'gemini-3-flash-high', name: 'Gemini 3 Flash (High)' },
+          ],
+        },
+      }),
+      unstable_setSessionModel: async () => ({}),
+      loadSession: async () => {
+        loadCalls += 1;
+        return { configOptions: [] };
+      },
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async () => ({ stopReason: 'end_turn' }),
+      closeSession: async () => ({}),
+    });
+
+    const execRes = await runAntigravityWarmupPrompt({
+      account: fakeAccount(1, root),
+      cwd: root,
+      prompt: 'hi',
+      channel: 'gemini',
+      requestedModelId: 'gemini-3-flash',
+      requestedEffort: 'high',
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
+      createProcess: () => variantProc,
+    });
+    expect(execRes).toEqual({ outcome: 'ok', modelId: 'gemini-3-flash', effort: 'high' });
+    expect(loadCalls).toBe(0);
+    expect(initClientInfo).toEqual({ name: 'CyberSlots', version: '0.1.0' });
+  });
+
+  it('预热 ACP 遭遇 token 刷新 TLS 握手超时报 -32000 时，不标记 authRequired', async () => {
+    const root = tempDir();
+    const account = fakeAccount(2, root);
+    const cliScript = join(root, 'fake-agy-acp.cjs');
+    writeFileSync(
+      cliScript,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const logDir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+fs.mkdirSync(logDir, { recursive: true });
+fs.writeFileSync(
+  path.join(logDir, 'acp-server-test.log'),
+  'W1118 12:43:45.919964 192 browser.go:256] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": net/http: TLS handshake timeout\\n',
+);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, authMethods: [] } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }) + '\\n');
+  }
+});
+`,
+    );
+    chmodSync(cliScript, 0o755);
+
+    const res = await runAntigravityWarmupPrompt({
+      account,
+      cwd: root,
+      prompt: 'hi',
+      channel: 'gemini',
+      resolveSpawn: () => ({ command: process.execPath, args: [cliScript], label: 'agy', installType: 'native' }),
+    });
+    expect(res.outcome).toBe('error');
+    if (res.outcome === 'error') {
+      expect(res.authRequired).toBeUndefined();
+      expect(res.error).toContain('刷新登录态网络超时');
+    }
+  });
+
+  it('已处于 restricted 熔断态的账号槽，自动巡检与手动 runNow 均直接跳过（0 次额度探测与预热）', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'slot-2@example.com' }));
+    let usageCalls = 0;
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => {
+        usageCalls += 1;
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+          ],
+        };
+      },
+    });
+    pools.push(pool);
+    pool.markRestricted(2);
+
+    let warmupExecCalls = 0;
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [2],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async () => {
+        warmupExecCalls += 1;
+        return { outcome: 'ok', modelId: 'gemini-3-flash' };
+      },
+    });
+    services.push(svc);
+
+    await svc.tickAuto(true);
+    await svc.runNow([2]);
+    expect(usageCalls).toBe(0);
+    expect(warmupExecCalls).toBe(0);
   });
 
 });

@@ -14,11 +14,13 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
 import { fmtDurationShort } from '@shared/format';
+import { parseShellBackgroundReceipt, resolveShellBackgroundState } from '@shared/shellBackground';
 import { thinkingPreview } from '@shared/thinkingPreview';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { AgentOrbitRing } from './AgentOrbitRing';
 import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
@@ -468,10 +470,12 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
   );
 }
 
-/** shell 命令卡（桌面 ShellCard 像素移植）：边框圆角卡 = 终端图标 + mono 命令 +
- *  状态标签（Running… 流光 / Failed / Canceled / Exit N / Ran）+ chevron；
- *  有输出点击展开 `<pre>`（进行中自动贴底）。进行中微金描边 + 柔焦底衬光晕（契约 51，
- *  严禁叠加 card-sweep 导致底边重影变粗）。 */
+/** shell 命令卡（桌面 ShellCard 同构）：
+ *  - 普通命令：单行紧凑框（终端图标 + mono 命令 + 状态 + chevron）；
+ *  - 后台命令卡（`background` 运行中或 `receipt` 派发回执）：向 TaskCard 家族对齐，
+ *    采用 24px 圆槽图标 + 双行卡头（标题独占首行，次行承载「后台/已派发」微标、短任务号与耗时）；
+ *  - 展开区去内嵌边框（去 Box-in-Box），自动剥除引擎后台回执样板并提取日志路径，复制按钮仅图标。
+ *  契约 51：严禁叠加 card-sweep 导致底边重影变粗。 */
 export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
   const { isCopied, copy } = useCopyFeedback();
@@ -482,16 +486,28 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const { body, loading, ensure } = useMessageBody(msg);
   const out = msg.detail ?? body?.detail;
   const exit = msg.exitCode;
-  // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出。
-  const cmd = msg.command ?? body?.command;
-  const expandable = hasBody(cmd, msg.commandDeferred) || hasBody(out, msg.detailDeferred);
-  // 未随帧的字段是否仍未到手（取回成功后缓存命中，判据自然转假）。
-  const deferredMissing = (!!msg.commandDeferred && cmd === undefined) || (!!msg.detailDeferred && out === undefined);
+  const rawCmd = msg.command ?? body?.command;
+  const bgState = resolveShellBackgroundState({
+    active,
+    background: msg.background,
+    receipt: msg.receipt,
+  });
+  const bgReceipt = useMemo(() => parseShellBackgroundReceipt(out), [out]);
+  // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出；缺省时回落回执里的描述命令。
+  const cmd = rawCmd ?? bgReceipt.descriptionCommand;
+  const realOut = bgReceipt.isReceipt ? bgReceipt.outputText : out;
+  const showBgNotice = (bgState.isBgCard || bgReceipt.isReceipt) && (bgReceipt.isReceipt || !realOut || !!bgReceipt.logPath);
+  const expandable =
+    hasBody(cmd, msg.commandDeferred) ||
+    hasBody(realOut, msg.detailDeferred) ||
+    showBgNotice;
+  // 未随帧的字段是否仍未到手（取回成功后缓存命中，判据自然转假；注意按原始 cmd 判定防回落绕过按需拉取）。
+  const deferredMissing = (!!msg.commandDeferred && rawCmd === undefined) || (!!msg.detailDeferred && out === undefined);
   const outRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = outRef.current;
     if (open && active && el) el.scrollTop = el.scrollHeight;
-  }, [out, open, active]);
+  }, [realOut, open, active]);
   const onToggle = (): void => {
     if (!expandable) return;
     // 只看**未随帧的字段**是否还没到手，不看「卡里有没有内容」——
@@ -505,73 +521,164 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       if (ok) setOpen(true);
     });
   };
+  const statusNode = active ? (
+    bgState.isBgCard ? (
+      msg.elapsedMs != null && msg.elapsedMs >= 2000 ? (
+        <span className="shrink-0 font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">
+          {fmtDurationShort(msg.elapsedMs)}
+        </span>
+      ) : null
+    ) : (
+      /* 契约 356：进行态已有 BrandSpinner 旋转动效与外框微金描边/光晕，
+         严禁堆叠同义 Running… 文字；≥2s 时显示耗时数字。 */
+      <span className="flex shrink-0 items-center gap-1.5 self-center">
+        <BrandSpinner size={12} color="var(--accent)" />
+        {msg.elapsedMs != null && msg.elapsedMs >= 2000 && (
+          <span className="font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">
+            {fmtDurationShort(msg.elapsedMs)}
+          </span>
+        )}
+      </span>
+    )
+  ) : msg.status === 'failed' ? (
+    <span className="shrink-0 text-[11.5px] font-medium leading-none" style={{ color: 'var(--err)' }}>
+      Failed
+    </span>
+  ) : msg.status === 'canceled' ? (
+    <span className="shrink-0 text-[11.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+      Canceled
+    </span>
+  ) : exit != null && exit !== 0 ? (
+    <span className="shrink-0 font-mono text-[11.5px] leading-none" style={{ color: 'var(--err)' }}>
+      Exit {exit}
+    </span>
+  ) : (
+    <span className="shrink-0 text-[11.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+      Ran
+    </span>
+  );
   return (
     <div
-      className={`overflow-hidden rounded-xl border transition ${
-        active ? 'shadow-[0_2px_12px_rgba(212,168,83,0.06)]' : ''
+      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
+        active
+          ? 'bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
+          : bgState.isBgCard
+            ? 'bg-bg-panel/60'
+            : ''
       }`}
       style={{ borderColor: active ? 'color-mix(in srgb, var(--accent) 35%, transparent)' : 'var(--line)' }}
     >
-      <button
-        onClick={onToggle}
-        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${expandable ? '' : 'cursor-default'}`}
-      >
-        <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
-          <Ic name="terminalSquare" size={13} />
-        </span>
-        {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（overflow-x: clip /
-            overflow-y: visible，见 ui-guard U5/U6）物理解除；此处保留紧凑行高且不得同元素混用 overflow-* */}
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2]" style={{ color: 'var(--ink-soft)' }}>
-          {msg.title}
-        </span>
-        {/* 后台/派发回执微标签（与桌面 ShellCard 同构、同内联英文口径）：
-            契约 2：采用轻背景 tag（bg-bg-hover），严禁实线边框大框套小框。 */}
-        {msg.background && (
-          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10px] leading-none text-ink-faint">
-            in background
+      {bgState.isBgCard ? (
+        <button
+          onClick={onToggle}
+          className={`flex w-full items-center gap-2.5 px-3 py-2 text-left ${expandable ? '' : 'cursor-default'}`}
+        >
+          <span
+            className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-colors ${
+              active
+                ? 'bg-accent/10 text-accent ring-1 ring-accent/35'
+                : msg.status === 'failed'
+                  ? 'bg-err/10 text-err'
+                  : 'bg-bg-hover text-ink-faint'
+            }`}
+            aria-hidden
+          >
+            <Ic name="terminalSquare" size={12} />
+            {active && <AgentOrbitRing />}
           </span>
-        )}
-        {msg.receipt && (
-          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10px] leading-none text-ink-faint">
-            dispatched
-          </span>
-        )}
-        {active ? (
-          /* 契约 356：进行态已有 BrandSpinner 旋转动效与外框微金描边/光晕，
-             严禁堆叠同义 Running… 文字；≥2s 时显示耗时数字。 */
-          <span className="flex shrink-0 items-center gap-1.5 self-center">
-            <BrandSpinner size={12} color="var(--accent)" />
-            {msg.elapsedMs != null && msg.elapsedMs >= 2000 && (
-              <span className="font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">
-                {fmtDurationShort(msg.elapsedMs)}
+          <div className="min-w-0 flex-1">
+            <div className="flex min-h-5 items-center gap-2">
+              {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（U5/U6），不得同元素混用 overflow-* */}
+              <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium leading-[1.2] text-ink">
+                {msg.title}
               </span>
-            )}
-          </span>
-        ) : msg.status === 'failed' ? (
-          <span className="shrink-0 text-[11.5px] font-medium leading-none" style={{ color: 'var(--err)' }}>
-            Failed
-          </span>
-        ) : msg.status === 'canceled' ? (
-          <span className="shrink-0 text-[11.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
-            Canceled
-          </span>
-        ) : exit != null && exit !== 0 ? (
-          <span className="shrink-0 font-mono text-[11.5px] leading-none" style={{ color: 'var(--err)' }}>
-            Exit {exit}
-          </span>
-        ) : (
-          <span className="shrink-0 text-[11.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
-            Ran
-          </span>
-        )}
-        {expandable && (
+              {expandable && (
+                <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+                  {/* loading 只替换既有 12px chevron 槽位的内容：几何零变化。 */}
+                  {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
+                </span>
+              )}
+            </div>
+            <div className="mt-1 flex items-center gap-1.5 font-mono text-[9.5px] text-ink-soft">
+              {bgState.isBgRunning && (
+                <span
+                  data-badge="shell-bg"
+                  data-badge-kind="bg-running"
+                  className="inline-flex shrink-0 items-center whitespace-nowrap rounded bg-accent/10 px-1.5 pt-px pb-[3px] font-sans text-accent ring-1 ring-inset ring-accent/25"
+                >
+                  {t('subagentBackground')}
+                </span>
+              )}
+              {bgState.isDispatched && (
+                <span
+                  data-badge="shell-receipt"
+                  className="inline-flex shrink-0 items-center whitespace-nowrap rounded bg-bg-hover px-1.5 pt-px pb-[3px] font-sans text-ink-soft"
+                >
+                  {t('shellDispatched')}
+                </span>
+              )}
+              {bgReceipt.shortTaskId && (
+                <span className="min-w-0 truncate font-mono text-[10.5px] leading-none text-ink-faint">
+                  #{bgReceipt.shortTaskId}
+                </span>
+              )}
+              <span className="min-w-0 flex-1" />
+              {statusNode}
+            </div>
+          </div>
+        </button>
+      ) : (
+        <button
+          onClick={onToggle}
+          className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${expandable ? '' : 'cursor-default'}`}
+        >
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
-            {/* loading 只替换既有 12px chevron 槽位的内容：几何零变化。 */}
-            {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
+            <Ic name="terminalSquare" size={13} />
           </span>
-        )}
-      </button>
+          {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（overflow-x: clip /
+              overflow-y: visible，见 ui-guard U5/U6）物理解除；此处保留紧凑行高且不得同元素混用 overflow-* */}
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2]" style={{ color: 'var(--ink-soft)' }}>
+            {msg.title}
+          </span>
+          {statusNode}
+          {expandable && (
+            <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+              {/* loading 只替换既有 12px chevron 槽位的内容：几何零变化。 */}
+              {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
+            </span>
+          )}
+        </button>
+      )}
       <Collapsible open={open && expandable}>
+        {showBgNotice && (
+          <div className="border-t border-line/60 bg-bg-panel/60 px-3 py-2">
+            {(bgReceipt.isReceipt || !realOut) && (
+              <div className="text-[11.5px] leading-5 text-ink-soft">
+                {active ? t('shellBgRunningNote') : t('shellBgReceiptEmpty')}
+              </div>
+            )}
+            {bgReceipt.logPath && (
+              <div className={`${bgReceipt.isReceipt || !realOut ? 'mt-1 ' : ''}flex items-center gap-2 text-[11px] leading-5`}>
+                <span className="shrink-0 text-ink-faint">{t('shellLogLabel')}</span>
+                <span className="min-w-0 flex-1 truncate font-mono text-ink-soft">
+                  {bgReceipt.logPath}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void copy(bgReceipt.logPath!, 'log');
+                  }}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:bg-bg-hover"
+                  style={{ color: isCopied('log') ? 'var(--ok)' : 'var(--ink-faint)' }}
+                  aria-label={isCopied('log') ? t('copiedShort') : t('shellCopyLog')}
+                >
+                  <Ic name={isCopied('log') ? 'check' : 'copy'} size={12} />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         {cmd && (
           <div className="border-t px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
@@ -585,22 +692,16 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                   e.stopPropagation();
                   void copy(cmd, 'cmd');
                 }}
-                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                className="flex h-6 w-6 items-center justify-center rounded-md transition active:scale-95 active:bg-bg-hover"
                 style={{ color: isCopied('cmd') ? 'var(--ok)' : 'var(--ink-faint)' }}
-                aria-label={t('copyCode')}
+                aria-label={isCopied('cmd') ? t('copiedShort') : t('copyCode')}
               >
-                <Ic name={isCopied('cmd') ? 'check' : 'copy'} size={11} />
-                <span style={{ color: isCopied('cmd') ? 'var(--ok)' : undefined }}>
-                  {isCopied('cmd') ? t('copiedShort') : t('copyCode')}
-                </span>
+                <Ic name={isCopied('cmd') ? 'check' : 'copy'} size={12} />
               </button>
             </div>
-            <div
-              className="rounded border px-2.5 py-2"
-              style={{ borderColor: 'color-mix(in srgb, var(--line) 50%, transparent)', background: 'var(--bg)' }}
-            >
+            <div className="rounded-lg bg-bg/85 px-2.5 py-2">
               <pre
-                className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
+                className="max-h-36 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 scroll-quiet"
                 style={{ color: 'var(--ink)', overflowWrap: 'anywhere' }}
               >
                 {cmd}
@@ -608,7 +709,7 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             </div>
           </div>
         )}
-        {out && (
+        {realOut && (
           <div className="border-t px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="mb-1.5 flex items-center justify-between">
               <div className="flex items-center gap-1.5">
@@ -635,24 +736,21 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  void copy(out, 'out');
+                  void copy(realOut, 'out');
                 }}
-                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                className="flex h-6 w-6 items-center justify-center rounded-md transition active:scale-95 active:bg-bg-hover"
                 style={{ color: isCopied('out') ? 'var(--ok)' : 'var(--ink-faint)' }}
-                aria-label={t('copyCode')}
+                aria-label={isCopied('out') ? t('copiedShort') : t('copyCode')}
               >
-                <Ic name={isCopied('out') ? 'check' : 'copy'} size={11} />
-                <span style={{ color: isCopied('out') ? 'var(--ok)' : undefined }}>
-                  {isCopied('out') ? t('copiedShort') : t('copyCode')}
-                </span>
+                <Ic name={isCopied('out') ? 'check' : 'copy'} size={12} />
               </button>
             </div>
             <pre
               ref={outRef}
-              className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
+              className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 scroll-quiet"
               style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
             >
-              {out}
+              {realOut}
             </pre>
           </div>
         )}

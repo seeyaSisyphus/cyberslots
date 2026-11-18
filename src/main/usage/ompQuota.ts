@@ -1,73 +1,25 @@
 /**
- * ompQuota — 调 `omp usage --json --provider google-antigravity` 拉取
- * 所有已登录 Google 账号的 Claude 系列额度（5h + 7d），无需活跃会话。
+ * ompQuota — 原 `omp usage --json --provider google-antigravity` 额度探测入口。
  *
- * 带 5 min TTL 缓存；force=true 跳过缓存。
+ * 合规收口（2026-11-18）：禁止通过非官方第三方工具（omp/pi）借用 Google OAuth 凭据
+ * 请求 Antigravity 额度接口（违反 Google Antigravity Additional ToS，高概率触发 403 封号）。
+ * Google 账号额度统一且唯一由官方 `agy` 二进制账号池（`AntigravityAccountPool`）承接；
+ * 本查询入口保留传输层兼容但永久短路为空结果，绝不再拉起 `omp` 子进程。
  */
-import { spawn } from 'node:child_process';
 import { ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL } from '@shared/antigravity';
 import type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaChannel, OmpQuotaWindow } from '@shared/types';
-import { resolveOmpCli } from '../engine/ompShared/resolveOmp';
 import { log } from '../log/logger';
 
-const TTL_MS = 5 * 60_000;
-let cache: { at: number; data: OmpQuota } | undefined;
-let inflight: Promise<OmpQuota> | undefined;
+const OMP_GOOGLE_ANTIGRAVITY_DISABLED_REASON =
+  'omp google-antigravity quota probe disabled for ToS compliance; use official agy account pool';
 
-export function queryOmpQuota(force = false): Promise<OmpQuota> {
-  if (!force && cache && Date.now() - cache.at < TTL_MS) return Promise.resolve(cache.data);
-  if (inflight) return inflight;
-  inflight = fetchAndParse().finally(() => {
-    inflight = undefined;
+export function queryOmpQuota(_force = false): Promise<OmpQuota> {
+  return Promise.resolve({
+    ok: false,
+    error: OMP_GOOGLE_ANTIGRAVITY_DISABLED_REASON,
+    accounts: [],
+    queriedAt: Date.now(),
   });
-  return inflight;
-}
-
-function fetchAndParse(): Promise<OmpQuota> {
-  const now = Date.now();
-  const { promise, resolve } = Promise.withResolvers<OmpQuota>();
-
-  const spec = resolveOmpCli(['usage', '--json', '--provider', 'google-antigravity']);
-  const child = spawn(spec.command, spec.args, {
-    shell: spec.shell ?? false,
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  let out = '';
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (d: string) => { out += d; });
-
-  const fail = (reason: string): void => {
-    log.warn('usage.omp', 'queryOmpQuota failed', { reason });
-    const result: OmpQuota = { ok: false, error: reason, accounts: [], queriedAt: now };
-    cache = { at: now, data: result };
-    resolve(result);
-  };
-
-  const timer = setTimeout(() => {
-    try { child.kill(); } catch { /* ignore */ }
-    fail('omp usage --json timed out');
-  }, 20_000);
-
-  child.on('error', (e: Error) => {
-    clearTimeout(timer);
-    fail(`omp CLI spawn error: ${e.message}`);
-  });
-
-  child.on('close', () => {
-    clearTimeout(timer);
-    try {
-      const parsed = JSON.parse(out) as Record<string, unknown>;
-      const result = normalizeCliResponse(parsed, now);
-      cache = { at: now, data: result };
-      resolve(result);
-    } catch {
-      fail('omp usage --json parse error');
-    }
-  });
-
-  return promise;
 }
 
 type Json = Record<string, unknown>;

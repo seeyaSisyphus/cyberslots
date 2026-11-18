@@ -300,6 +300,73 @@ describe('AuditCard · 审计中实时进展', () => {
       vi.useRealTimers();
     }
   });
+
+  it('二次审计进行中（repairRound=1 首轮复审起）：卡头与放大 LaneZoom 均显示「复审中」而非「进行中 / 已冲线」', async () => {
+    useChatStore.setState({
+      sessions: [auditorMeta('running')],
+      ui: {
+        [AUDITOR_SID]: {
+          hydrated: true,
+          messages: [{ id: 'm-re', kind: 'text', turnId: 2, text: '复核修复后的 diff…', streaming: true, createdAt: 20 }],
+        },
+      },
+    } as never);
+    const reauditRace = { ...liveAuditRace(), repairRound: 1, audit: failedAudit } as unknown as RaceGroup;
+    const c = await mount(<AuditCard race={reauditRace} layout="dock" />);
+    expect(c.textContent).toContain('复审中');
+    expect(c.textContent).not.toContain('已冲线');
+
+    const zoomBtn = c.querySelector('svg.lucide-maximize2')?.closest('button');
+    expect(zoomBtn).not.toBeNull();
+    await act(async () => {
+      zoomBtn!.click();
+    });
+    const overlay = document.querySelector('div.fixed.z-50');
+    expect(overlay?.textContent).toContain('复审中');
+    expect(overlay?.textContent).not.toContain('已冲线');
+  });
+
+  it('二次审计前置 changesDigest 窗口（preparingRoles 含 auditor）：跨过 2s 宽限仍显示「待复审」，绝不误显「已停止」或重试按钮', async () => {
+    vi.useFakeTimers();
+    try {
+      useChatStore.setState({
+        sessions: [auditorMeta('idle')],
+        ui: {
+          [AUDITOR_SID]: {
+            hydrated: true,
+            messages: [{ kind: 'turn_end', id: 'e-prev', turnId: 1, stopReason: 'end_turn', createdAt: 5 }],
+          },
+        },
+      } as never);
+      const preparingRace = {
+        ...liveAuditRace(),
+        repairRound: 1,
+        preparingRoles: ['auditor'],
+        audit: failedAudit,
+      } as unknown as RaceGroup;
+      const c = await mount(<AuditCard race={preparingRace} layout="dock" />);
+      await act(async () => {
+        vi.advanceTimersByTime(2200);
+      });
+      expect(c.textContent).toContain('待复审');
+      expect(c.textContent).not.toContain('已停止');
+      expect(c.querySelector('svg.lucide-rotate-ccw')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('修复回环期间（stage=repairing）：审计卡头显示「待复审」而非「已冲线」', async () => {
+    const repairingRace = {
+      ...liveAuditRace(),
+      stage: 'repairing',
+      repairRound: 1,
+      audit: failedAudit,
+    } as unknown as RaceGroup;
+    const c = await mount(<AuditCard race={repairingRace} layout="dock" />);
+    expect(c.textContent).toContain('待复审');
+    expect(c.textContent).not.toContain('已冲线');
+  });
 });
 
 describe('AuditCard · 完成页三态', () => {

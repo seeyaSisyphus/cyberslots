@@ -239,12 +239,16 @@ describe('useAntigravityAccountPool', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('首屏 refreshing 快照先出账号卡，轮询到后台刷新完成后补额度', async () => {
+  it('首屏 refreshing 快照先出账号卡（含 ready 暂缺额度），轮询到后台刷新完成后补额度', async () => {
     const first: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
       queriedAt: 0,
+      multiAccountSupported: true,
       refreshing: true,
-      accounts: [{ slot: 1, isolated: false, status: 'unknown', configured: true }],
+      accounts: [
+        { slot: 1, isolated: false, status: 'unknown', configured: true },
+        { slot: 2, isolated: true, status: 'ready', configured: true },
+      ],
     };
     const second = poolFor(1, 0.75);
     const api = {
@@ -256,6 +260,7 @@ describe('useAntigravityAccountPool', () => {
     await act(async () => root.render(<Probe />));
     await flush();
     expect(container.textContent).toContain('账号 1');
+    expect(container.textContent).toContain('账号 2');
     expect(container.textContent).toContain('余量查询中');
 
     await act(async () => {

@@ -11,12 +11,14 @@
  * idle）是编排职责，留在适配器；这里只保证**载荷形状**正确且可单测。
  */
 import type { UsageInfo } from '@shared/types';
+import type { AcpTurnEndMeta } from '../acp/acpTurnDriver';
 import {
   createInitialTurnSettlementState,
   reduceTurnSettlement,
   type CanonicalFrame,
   type TurnSettlementKernelProfile,
 } from '../ir';
+import type { AntigravityTaskCompletion } from './antigravityBackgroundTask';
 
 const ANTIGRAVITY_TURN_END_PROFILE: TurnSettlementKernelProfile = {
   quietWindowMs: 2_000,
@@ -49,6 +51,8 @@ export interface AntigravityTurnEndInput {
   backgroundPending?: boolean;
   /** 解析出的模型；空串为 undefined。 */
   resolvedModel?: string;
+  /** 自起接续/错误回合有用户可见输出时为 true（契约 575）。 */
+  showStats?: boolean;
 }
 
 export interface AntigravityTurnEndFrames {
@@ -82,6 +86,7 @@ export function buildAntigravityTurnEnd(input: AntigravityTurnEndInput): Antigra
       ...(input.usage ? { usage: input.usage } : {}),
       ...(input.durationMs && input.durationMs > 0 ? { durationMs: input.durationMs } : {}),
       ...(input.resolvedModel ? { resolvedModel: input.resolvedModel } : {}),
+      ...(input.showStats !== undefined ? { showStats: input.showStats } : {}),
       ...(error
         ? {
             errorMessage: error.message,
@@ -108,4 +113,65 @@ export function buildAntigravityTurnEnd(input: AntigravityTurnEndInput): Antigra
       resolvedModel: input.resolvedModel ? input.resolvedModel : undefined,
     },
   };
+}
+
+export interface AntigravityTurnEndMetaInput {
+  readonly selfResumed: boolean;
+  readonly stopReason: string;
+  readonly hasVisibleOutput: boolean;
+  readonly error?: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean };
+  readonly backgroundPending: boolean;
+  readonly resolvedModel?: string;
+}
+
+/** 计算 ACP turn.ended 附加元数据：仅当后台/错误回合确实产生了用户可见输出时才置 showStats=true（契约 575）。 */
+export function prepareAntigravityTurnEndMeta(input: AntigravityTurnEndMetaInput): AcpTurnEndMeta {
+  const backgroundPending =
+    input.selfResumed && input.stopReason === 'background'
+      ? input.backgroundPending
+      : input.backgroundPending
+        ? true
+        : undefined;
+  const showStats =
+    input.hasVisibleOutput && (input.stopReason === 'background' || input.stopReason === 'error')
+      ? true
+      : undefined;
+  return {
+    ...(input.error === undefined ? {} : { error: input.error }),
+    ...(backgroundPending === undefined ? {} : { backgroundPending }),
+    ...(showStats === undefined ? {} : { showStats }),
+    resolvedModel: input.resolvedModel || undefined,
+  };
+}
+
+export interface AntigravitySpontaneousSyncHost {
+  readonly selfResumed: boolean;
+  readonly projectingTranscript: boolean;
+  readonly hasTurnResponse: boolean;
+  readonly stopReason: string;
+  readonly syncTranscript: () => {
+    runningTaskIds: string[];
+    taskState: { startedTaskIds: readonly string[]; completions: readonly AntigravityTaskCompletion[] };
+    contextUsed?: number;
+    usage?: UsageInfo;
+  };
+  readonly applyTranscriptUsage: (summary: { contextUsed?: number; usage?: UsageInfo }) => void;
+  readonly bindSubagentsFromTranscript: () => void;
+  readonly scheduleSubagentBinding: () => void;
+  readonly promoteBackgroundAtTurnEnd: (
+    runningTaskIds: string[],
+    taskState: { startedTaskIds: readonly string[]; completions: readonly AntigravityTaskCompletion[] },
+  ) => void;
+}
+
+/** ACP 侧静默收口的自起接续回合：推进转录游标与步号、补账 CHECKPOINT/PLANNER 用量并推进新派发后台态。 */
+export function syncAntigravitySpontaneousTurnEnd(host: AntigravitySpontaneousSyncHost): void {
+  if (!host.selfResumed || host.projectingTranscript || host.hasTurnResponse || host.stopReason === 'cancelled') {
+    return;
+  }
+  const sync = host.syncTranscript();
+  host.applyTranscriptUsage(sync);
+  host.bindSubagentsFromTranscript();
+  host.scheduleSubagentBinding();
+  host.promoteBackgroundAtTurnEnd(sync.runningTaskIds, sync.taskState);
 }

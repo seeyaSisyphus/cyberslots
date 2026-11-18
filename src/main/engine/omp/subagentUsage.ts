@@ -42,8 +42,16 @@ export interface OmpSubagentHarvest {
   durationMs: number;
 }
 
+/** 按文件归属 `turnId` 分组的一次采集产出。 */
+export interface OmpSubagentTurnHarvest {
+  turnId?: number;
+  samples: SubagentUsageSample[];
+  durationMs: number;
+}
+
 /** 单文件采集状态（offset 增量 + 生成时长钟 + 时长 latch）。 */
 interface FileState {
+  turnId?: number;
   offset: number;
   carry: string;
   clock: SubagentGenClock;
@@ -65,9 +73,14 @@ export class OmpSubagentUsage {
     this.startedAt = at;
   }
 
-  /** 登记一个子代理转写文件（幂等；同文件重复登记无副作用）。 */
-  observe(sessionFile: string | undefined): void {
-    if (!sessionFile || this.files.has(sessionFile)) return;
+  /** 登记一个子代理转写文件（幂等；同文件重复登记无副作用，首见或补写 turnId）。 */
+  observe(sessionFile: string | undefined, turnId?: number): void {
+    if (!sessionFile) return;
+    const existing = this.files.get(sessionFile);
+    if (existing) {
+      if (existing.turnId === undefined && turnId !== undefined) existing.turnId = turnId;
+      return;
+    }
     const stat = statSafe(sessionFile);
     // 首见基线：本次实例启动后出生 = 从 0 采（全新内容）；更早出生的从当前 EOF 采。
     // birthtime 不可用（个别文件系统返回 0）时退回 mtime —— 两向都只可能少计。
@@ -77,6 +90,7 @@ export class OmpSubagentUsage {
         : stat.mtimeMs < this.startedAt
       : false;
     this.files.set(sessionFile, {
+      ...(turnId !== undefined ? { turnId } : {}),
       offset: stat && bornBeforeStart ? stat.size : 0,
       carry: '',
       clock: new SubagentGenClock(),
@@ -84,10 +98,9 @@ export class OmpSubagentUsage {
     });
   }
 
-  /** 采集增量（幂等推进 offset；无新增返回空批次）。 */
-  harvest(): OmpSubagentHarvest {
-    const samples: SubagentUsageSample[] = [];
-    let durationMs = 0;
+  /** 采集增量并保留文件所属 `turnId`（幂等推进 offset；无新增返回空数组）。 */
+  harvestByTurn(): OmpSubagentTurnHarvest[] {
+    const out: OmpSubagentTurnHarvest[] = [];
     for (const [path, state] of this.files) {
       const stat = statSafe(path);
       if (!stat || stat.size <= state.offset) continue;
@@ -98,19 +111,38 @@ export class OmpSubagentUsage {
       // 末段无换行 = 引擎正在写这一行：留到下次（offset 已过，续读拼回 carry）。
       const lines = text.split('\n');
       state.carry = text.endsWith('\n') ? '' : (lines.pop() ?? '');
+      const samples: SubagentUsageSample[] = [];
       for (const line of lines) {
         const sample = state.clock.observeLine(line);
         if (sample) samples.push(sample);
       }
-      // 时长增量与 token 同批次出账（latch 差额法，单调不倒退）。
+      let durationMs = 0;
       const total = state.clock.totalMs();
       if (total !== undefined) {
         const delta = Math.max(0, total - state.reportedGenMs);
         if (delta > 0) {
           state.reportedGenMs = total;
-          durationMs += delta;
+          durationMs = delta;
         }
       }
+      if (samples.length > 0 || durationMs > 0) {
+        out.push({
+          ...(state.turnId !== undefined ? { turnId: state.turnId } : {}),
+          samples,
+          durationMs,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** 采集增量（幂等推进 offset；无新增返回空批次）。 */
+  harvest(): OmpSubagentHarvest {
+    const samples: SubagentUsageSample[] = [];
+    let durationMs = 0;
+    for (const entry of this.harvestByTurn()) {
+      samples.push(...entry.samples);
+      durationMs += entry.durationMs;
     }
     return { samples, durationMs };
   }

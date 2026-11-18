@@ -307,3 +307,37 @@ export function foldSessionRuntime(
       return { state, changed: false };
   }
 }
+
+/** Wire-safe patch representation for IPC / JSON transport.
+ *  `undefined` keys meaning "explicitly clear" do not survive `JSON.stringify`, so
+ *  `encodeRuntimeFoldWirePatch` serializes them as `null` (and `decodeRuntimeFoldWirePatch`
+ *  converts `null` back to `undefined`, except `goal` whose native cleared state is `null`). */
+export type RuntimeFoldWirePatch = {
+  [K in keyof SessionRuntimeFoldState]?: SessionRuntimeFoldState[K] | null;
+};
+
+export function encodeRuntimeFoldWirePatch(
+  patch: Partial<SessionRuntimeFoldState>,
+): RuntimeFoldWirePatch {
+  const wire: Record<string, unknown> = {};
+  for (const key of Object.keys(patch) as (keyof SessionRuntimeFoldState)[]) {
+    const value = patch[key];
+    wire[key] = value === undefined ? null : value;
+  }
+  return wire as RuntimeFoldWirePatch;
+}
+
+export function decodeRuntimeFoldWirePatch(
+  wire: RuntimeFoldWirePatch,
+): Partial<SessionRuntimeFoldState> {
+  const patch: Record<string, unknown> = {};
+  for (const key of Object.keys(wire) as (keyof SessionRuntimeFoldState)[]) {
+    const value = wire[key];
+    if (key === 'goal') {
+      patch[key] = value;
+    } else {
+      patch[key] = value === null ? undefined : value;
+    }
+  }
+  return patch as Partial<SessionRuntimeFoldState>;
+}

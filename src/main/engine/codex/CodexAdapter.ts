@@ -33,7 +33,7 @@ import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { TurnLifecycleKernel, TurnSettlementController, type EmittedEventSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import type { UsageBreakdown } from '../turnUsage';
+import type { CumulativeUsageSnapshot } from '../turnUsage';
 import { L } from '../../i18n';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
 import { EngineStartError } from '../engineError';
@@ -175,16 +175,16 @@ export class CodexAdapter
   private set lastTurnUsage(v: UsageInfo | undefined) {
     this.turnStream.lastTurnUsage = v;
   }
-  private get latestTotalUsage(): UsageBreakdown | undefined {
+  private get latestTotalUsage(): CumulativeUsageSnapshot | undefined {
     return this.turnStream.latestTotalUsage;
   }
-  private set latestTotalUsage(v: UsageBreakdown | undefined) {
+  private set latestTotalUsage(v: CumulativeUsageSnapshot | undefined) {
     this.turnStream.latestTotalUsage = v;
   }
-  private get turnUsageBaseline(): UsageBreakdown | undefined {
+  private get turnUsageBaseline(): CumulativeUsageSnapshot | undefined {
     return this.turnStream.turnUsageBaseline;
   }
-  private set turnUsageBaseline(v: UsageBreakdown | undefined) {
+  private set turnUsageBaseline(v: CumulativeUsageSnapshot | undefined) {
     this.turnStream.turnUsageBaseline = v;
   }
   private get watchdogFiredTurnId(): number | undefined {
@@ -267,6 +267,7 @@ export class CodexAdapter
         getModelId: () => this.modelId,
         isDisposed: () => this.disposed,
         requireRpc: () => this.requireRpc(),
+        usageProfile: opts.protocolProfile?.usage,
         backgroundProfile: opts.protocolProfile?.background,
         subagentCardProfile: opts.protocolProfile?.subagentCard,
       },
@@ -373,16 +374,7 @@ export class CodexAdapter
         this.watchdogKilling = false;
         this.child = undefined;
         log.warn('engine.codex', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
-        if (this.turnSettlement.isTurnActive()) {
-          this.turnSettlement.submit({
-            kind: 'turn.settlement',
-            op: 'turn-finished',
-            stopReason: 'error',
-            backgroundPending: this.subagents.hasPendingBackground(),
-            emitIdle: false,
-          });
-        }
-        this.kernel.setStatus('error', 'engine-exited');
+        this.settleOpenTurnsOnExit();
         return;
       }
       log.warn('engine.codex', 'engine exited unexpectedly', {
@@ -397,16 +389,7 @@ export class CodexAdapter
         code: 'process exited unexpectedly',
         message: `${L('codex 进程意外退出', 'codex process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${this.stderrTail.slice(-8).join('\n')}`,
       });
-      if (this.turnSettlement.isTurnActive()) {
-        this.turnSettlement.submit({
-          kind: 'turn.settlement',
-          op: 'turn-finished',
-          stopReason: 'error',
-          backgroundPending: this.subagents.hasPendingBackground(),
-          emitIdle: false,
-        });
-      }
-      this.kernel.setStatus('error', 'engine-exited');
+      this.settleOpenTurnsOnExit();
     });
     child.on('error', (err) => {
       if (this.disposed) return;
@@ -637,6 +620,7 @@ export class CodexAdapter
       const res = await rpc.request<Json>('turn/start', params);
       const turn = res.turn as Json | undefined;
       this.activeCodexTurnId = String(turn?.id ?? '');
+      this.turnStream.bindPromptCodexTurn(this.activeCodexTurnId, turnId);
       this.flushPendingCancel();
       await done;
     } catch (err) {
@@ -653,8 +637,25 @@ export class CodexAdapter
       this.turnWatchdog.disarm();
       this.turnSettlement.resolvePromptWaiter();
       this.activeCodexTurnId = '';
-      if (!this.disposed) this.kernel.setStatus('idle');
+      if (this.kernel.shouldEmitIdleOnFinally(this.disposed, this.turnSettlement.isTurnActive())) {
+        this.kernel.setStatus('idle');
+      }
     }
+  }
+
+  private settleOpenTurnsOnExit(): void {
+    this.turnStream.resetOnExit();
+    this.resetBackgroundLedger();
+    for (let n = 0; n < 8 && this.turnSettlement.isTurnActive(); n += 1) {
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        stopReason: 'error',
+        backgroundPending: this.subagents.hasPendingBackground(),
+        emitIdle: false,
+      });
+    }
+    this.kernel.setStatus('error', 'engine-exited');
   }
 
   private onTurnWatchdogFire(min: number): void {
@@ -869,8 +870,12 @@ export class CodexAdapter
     this.turnStream.emitGoal((res.goal as Json | undefined) ?? null);
   }
 
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    return this.turnStream.snapshotInFlightUsage();
+  snapshotInFlightUsage(turnId?: number): InFlightUsageSnapshot | null {
+    return this.turnStream.snapshotInFlightUsage(turnId);
+  }
+
+  takeBackgroundUsage(): UsageInfo | undefined {
+    return this.subagents.takeBackgroundUsage();
   }
 
   // ----------------------------------------- delegated entry points (test bridges)

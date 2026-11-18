@@ -293,5 +293,7 @@ describe('UsageView 折线图图例点击显隐', () => {
     expect(container.textContent).not.toContain('账号 5');
     expect(container.textContent).not.toContain('authentication failed or timed out');
     expect(container.querySelector('[role="alert"]')).toBeNull();
+    // 桌面端打开用量面板不得再自动请求 ompQuota（切断 omp google-antigravity 旁路）
+    expect(window.cyberslots.ompQuota).not.toHaveBeenCalled();
   });
 });

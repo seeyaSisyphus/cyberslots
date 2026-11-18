@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type { SessionMeta } from './types';
-import { applyRuntimeFoldPatch, foldSessionRuntime, type SessionRuntimeFoldState } from './sessionRuntimeFold';
+import {
+  applyRuntimeFoldPatch,
+  decodeRuntimeFoldWirePatch,
+  encodeRuntimeFoldWirePatch,
+  foldSessionRuntime,
+  type SessionRuntimeFoldState,
+} from './sessionRuntimeFold';
 import { selectRuntimeView, type SelectRuntimeViewCtx } from './sessionRuntimeSelect';
 
 function baseMeta(over: Partial<SessionMeta> = {}): SessionMeta {
@@ -209,5 +215,50 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
     expect(viewEmptyLedger.models.pending).toBeUndefined();
     // Stale model-scoped thinking invalidated cleanly, replaced by catalog fallback.
     expect(viewEmptyLedger.thinking).toEqual({ current: 'low', available: ['low', 'medium'] });
+  });
+
+  it('survives JSON.stringify round-trip when clearing optional keys via encode/decodeRuntimeFoldWirePatch', () => {
+    const initial: SessionRuntimeFoldState = {
+      models: { current: 'm1', available: ['m1'] },
+      thinking: { current: 'high', available: ['low', 'high'], model: 'm1' },
+      tower: true,
+      towerRunning: 2,
+      towerSnapshot: {
+        status: 'ok',
+        missions: [],
+        roster: [],
+        reviewGate: [],
+        inboxCount: 1,
+        findingsCount: 0,
+        readAt: 100,
+      },
+      retry: { retryId: 'r1', turnId: 1, attempt: 1, maxAttempts: 3, phase: 'waiting' },
+      goal: { objective: 'ship', status: 'active', tokensUsed: 1, timeUsedSeconds: 1 },
+    };
+
+    const closedTower = foldSessionRuntime(initial, { type: 'tower.update', active: false });
+    const cancelledRetry = foldSessionRuntime(closedTower.state, {
+      type: 'turn.retry.cancelled',
+      turnId: 1,
+      retryId: 'r1',
+    });
+    const completedGoal = foldSessionRuntime(cancelledRetry.state, {
+      type: 'goal.update',
+      goal: { objective: 'ship', status: 'complete', tokensUsed: 2, timeUsedSeconds: 2 },
+    });
+
+    const combinedWire = encodeRuntimeFoldWirePatch({
+      ...closedTower.patch,
+      ...cancelledRetry.patch,
+      ...completedGoal.patch,
+    });
+    const roundTripped = JSON.parse(JSON.stringify(combinedWire));
+    const decoded = decodeRuntimeFoldWirePatch(roundTripped);
+    const next = applyRuntimeFoldPatch(initial, decoded);
+
+    expect('towerSnapshot' in next).toBe(false);
+    expect('retry' in next).toBe(false);
+    expect(next.tower).toBe(false);
+    expect(next.goal).toBeNull();
   });
 });
