@@ -94,31 +94,6 @@ export function useProviderQuotas(active: boolean): {
   return { quotas, refreshing, refresh };
 }
 
-/** omp 全部 Google 账号的 Claude 系列余量（`omp usage --json`）。
- *  undefined = 加载中；accounts=[] = 无 omp 凭据或无 Claude quota。 */
-export function useOmpQuota(active: boolean): {
-  quota: OmpQuota | undefined;
-  refreshing: boolean;
-  refresh: (force?: boolean) => void;
-} {
-  const [quota, setQuota] = useState<OmpQuota | undefined>(undefined);
-  const [refreshing, setRefreshing] = useState(false);
-  const refresh = useCallback((force = false): void => {
-    setRefreshing(true);
-    const { promise: minSpin, resolve: spinDone } = Promise.withResolvers<void>();
-    setTimeout(spinDone, 600);
-    const query = window.cyberslots
-      .ompQuota(force)
-      .then(setQuota)
-      .catch(() => setQuota({ ok: false, accounts: [], queriedAt: Date.now() }));
-    void Promise.all([query, minSpin]).finally(() => setRefreshing(false));
-  }, []);
-  useEffect(() => {
-    if (active) refresh();
-  }, [active, refresh]);
-  return { quota, refreshing, refresh };
-}
-
 /** Antigravity 账号池（`antigravityAccountsGet`）只读快照。
  *  刷新失败时保留上一份快照（不闪空），并把错误就地返回给调用方展示。 */
 export function useAntigravityAccountPool(active: boolean): {

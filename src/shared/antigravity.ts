@@ -300,10 +300,11 @@ export function antigravityAccountRowActions(
   multiAccount: boolean,
 ): AntigravityAccountRowActionState {
   const configured = account.configured ?? account.status === 'ready';
-  // 槽 1 在冷启动/刷新阶段（unknown）正在校验额度，不闪出「登录」按钮或隐藏当前高亮。
+  // 槽 1 在冷启动/刷新阶段（unknown）正在校验额度，不闪出「登录」按钮或隐藏当前高亮；
+  // 任意槽命中 restricted（永久粘性熔断）均隐藏「切换」并暴露「登录」，仅手动重登可解除。
   const needsLogin = account.slot === 1
     ? account.status === 'auth-required' || account.status === 'restricted' || account.status === 'error'
-    : !configured || account.status === 'auth-required';
+    : !configured || account.status === 'auth-required' || account.status === 'restricted';
   const active = multiAccount && activeSlot === account.slot;
   const showSelect = multiAccount && configured && !needsLogin;
   const showAuthAction = (multiAccount && account.slot !== 1) || needsLogin;

@@ -8,6 +8,7 @@ import { type SessionConfigOption } from '@agentclientprotocol/sdk';
 import {
   antigravityCanonicalModelId,
   antigravityChannelForModel,
+  antigravityEffortFromModelId,
   type AntigravityQuotaChannel,
 } from '@shared/antigravity';
 import { isWarmupModelCompatibleWithChannel } from '@shared/antigravityWarmup';
@@ -63,6 +64,7 @@ export type AntigravityWarmupExecuteResult =
       outcome: 'error';
       error: string;
       authRequired?: boolean;
+      restricted?: boolean;
     };
 
 async function applyWarmupEffort(
@@ -70,11 +72,24 @@ async function applyWarmupEffort(
   sessionId: string,
   cwd: string,
   initialOptions: SessionConfigOption[],
+  advertisedEfforts: readonly string[],
   effort: string | undefined,
   deadline: <T>(promise: Promise<T>, phase: string) => Promise<T>,
   isInterrupted: () => boolean,
 ): Promise<string | undefined> {
   if (!effort) return undefined;
+  if (advertisedEfforts.length > 0) {
+    if (!advertisedEfforts.includes(effort)) return undefined;
+    await deadline(
+      acpProcess.connection.setSessionConfigOption({
+        sessionId,
+        configId: 'thought_level',
+        value: effort,
+      }),
+      'session/set_config_option',
+    );
+    return effort;
+  }
   let configs = initialOptions;
   try {
     const loaded = await deadline(
@@ -175,7 +190,7 @@ export async function runAntigravityWarmupPrompt(
     await deadline(
       acpProcess.connection.initialize({
         protocolVersion: 1,
-        clientInfo: { name: 'CyberSlots-Warmup', version: '0.1.0' },
+        clientInfo: { name: 'CyberSlots', version: '0.1.0' },
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
@@ -238,11 +253,17 @@ export async function runAntigravityWarmupPrompt(
       );
     }
 
+    const advertisedEfforts = advertised
+      .filter((m) => Boolean(m.modelId) && antigravityCanonicalModelId(m.modelId, sourceIds) === chosenModel)
+      .map((m) => antigravityEffortFromModelId(m.modelId, sourceIds))
+      .filter((e): e is string => Boolean(e));
+
     const appliedEffort = await applyWarmupEffort(
       acpProcess,
       session.sessionId,
       options.cwd,
       configOptions,
+      advertisedEfforts,
       options.requestedEffort?.trim() || undefined,
       deadline,
       () => timedOut || aborted || options.signal?.aborted === true,
@@ -270,16 +291,23 @@ export async function runAntigravityWarmupPrompt(
     return { outcome: 'ok', modelId: chosenModel, ...(appliedEffort ? { effort: appliedEffort } : {}) };
   } catch (error) {
     const message = diagnostic(error);
-    const authRequired =
-      isAntigravityAuthRequired(error) || options.quota?.classifyAccountError(message) === 'auth-required';
+    const kind = options.quota?.classifyAccountError(message);
+    const authRequired = isAntigravityAuthRequired(error) || kind === 'auth-required';
+    const restricted = !authRequired && kind === 'restricted';
     log.warn('engine.antigravity', 'warmup prompt failed', {
       slot: options.account.slot,
       channel: options.channel,
       authRequired,
+      restricted,
       error: message,
       durationMs: Date.now() - startedAt,
     });
-    return { outcome: 'error', error: message, ...(authRequired ? { authRequired: true } : {}) };
+    return {
+      outcome: 'error',
+      error: message,
+      ...(authRequired ? { authRequired: true } : {}),
+      ...(restricted ? { restricted: true } : {}),
+    };
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
     await acpProcess?.dispose();

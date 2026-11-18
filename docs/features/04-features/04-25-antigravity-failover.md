@@ -74,3 +74,9 @@
 **关键文件**：`src/main/xagent/ChildRunner.ts`、`src/main/xagent/ReturnScheduler.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/antigravity/antigravitySubagentTranscript.ts`、`src/main/engine/antigravity/AntigravityAdapter.ts`、`src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts`、`test/xagentAntigravityFailover.test.ts`。
 
 **验证**：定向 `npx vitest run`（12 文件 / **147 例全绿**，包含 `xagentAntigravityFailover.test.ts` 3 例、`XAgentService.test.ts` 10 例、`SessionManager.antigravity.test.ts` 7 例、`antigravitySubagentTranscript.test.ts` 8 例、`antigravityBackgroundCommandTracker.test.ts` 2 例、`AntigravityAdapter.test.ts` 52 例等）；`npm run typecheck` 四配置通过；`oxlint` 0 error；`xagent-boundary-guard` 与 `arch-budget-guard` 通过。按契约 417 **未跑全量**。**待用户实测**：配置多个 Antigravity 账号槽位，派发子代理并在子代理运行期间模拟/触发额度耗尽切号，观察最终回传结果无残留报错、过程抽屉完整可查。
+
+## 2026-11-18：永久受限熔断 + 串行 `/usage` + Cron 禁自动切号（合规收口，详见 4.342 §18）
+
+- **永久粘性熔断**：`accountPool.ts` 的 `restricted()` 移除 10 分钟自动恢复，403/ToS 命中后持久化锁死、`shouldQuery` 跳过、`antigravityAccountRowActions` 对受限槽隐藏「切换」并暴露「登录」，仅手动完成重登 / 退出 / 移除槽位解除。
+- **单路串行 `/usage`**：`refreshAll` 移除 4 路并发工作器，改为逐槽串行刷新并锁定复用在途同代 `fresh` 探测（`reusableInFlight`）。
+- **无人值守定时任务禁自动切号 & XAgent 同槽继承**：`sessionPromptCoordinator` 对非 `race` / 非 `xagent` 的 `auto` 定时任务标记 `unattendedAuto`，阻断 `antigravityRecovery` 在额度耗尽与模型不可用时的自动跨账号轮换（403/ToS 仍照常执行 `markRestricted`）；`sessionLifecycleOpsCoordinator` 让 `xagent` 派生的 Antigravity 子会话继承父会话 `antigravityAccountSlot`。

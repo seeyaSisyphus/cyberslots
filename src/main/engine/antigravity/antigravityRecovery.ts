@@ -11,6 +11,7 @@ interface Attempt {
   text: string;
   attachments?: string[];
   effort?: string;
+  unattendedAuto?: boolean;
   toolSeen: boolean;
   turnId?: number;
   failedTurnId?: number;
@@ -64,7 +65,7 @@ export class AntigravityRecovery {
 
   constructor(private readonly host: AntigravityRecoveryHost) {}
 
-  notePrompt(sessionId: string, input: { text: string; attachments?: string[]; effort?: string }): void {
+  notePrompt(sessionId: string, input: { text: string; attachments?: string[]; effort?: string; unattendedAuto?: boolean }): void {
     this.attempts.set(sessionId, { ...input, toolSeen: false });
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
@@ -87,7 +88,14 @@ export class AntigravityRecovery {
   }
 
   private canContinue(sessionId: string, attempt: Attempt): boolean {
-    return !this.disposed && !this.cancelled.has(sessionId) && this.attempts.get(sessionId) === attempt && !!this.host.session(sessionId) && this.host.autoSwitchEnabled(sessionId);
+    return (
+      !this.disposed &&
+      !attempt.unattendedAuto &&
+      !this.cancelled.has(sessionId) &&
+      this.attempts.get(sessionId) === attempt &&
+      !!this.host.session(sessionId) &&
+      this.host.autoSwitchEnabled(sessionId)
+    );
   }
 
   observe(sessionId: string, event: EngineEvent): void {
@@ -257,6 +265,7 @@ export class AntigravityRecovery {
     | { kind: 'failed' }
   > {
     if (this.disposed || this.cancelled.has(sessionId) || this.inFlight.has(sessionId)) return { kind: 'failed' };
+    if (this.attempts.get(sessionId)?.unattendedAuto) return { kind: 'failed' };
     const current = this.host.session(sessionId);
     if (!current || !this.host.autoSwitchEnabled(sessionId)) return { kind: 'failed' };
     const slot = current.slot ?? 1;

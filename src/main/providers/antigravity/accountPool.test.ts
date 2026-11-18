@@ -894,6 +894,55 @@ describe('accountPool · restricted 熔断', () => {
     expect(calls).toBe(1);
     expect(readState(root).accounts?.['1']?.restrictedAt).toBe(1000);
   });
+
+  it('restrictedAt 永久粘性熔断：跨 48 小时与重启不自动解封、刷新不探测、禁选号，仅手动重新登录可解除', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    let now = 1_000;
+    const queried: number[] = [];
+    const pool1 = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        return quota(GEMINI_READY, now);
+      },
+      () => now,
+    );
+    pool1.markRestricted(2);
+    expect(readState(root).accounts?.['2']?.restrictedAt).toBe(1_000);
+
+    // 推进 48 小时（远超原 10 分钟窗口）并从磁盘重新加载账号池
+    now += 48 * 3_600_000;
+    const cli = fakeCli({ exitAfterCode: true });
+    const pool2 = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        return quota(GEMINI_READY, now);
+      },
+      () => now,
+    );
+    pool2.configure({ rootDir: root, cliPath: cli.cliPath });
+
+    expect(pool2.isSlotUsable(2)).toBe(false);
+    expect(pool2.snapshot().accounts[1]).toMatchObject({ slot: 2, status: 'restricted' });
+    expect(() => pool2.setActiveSlot(2)).toThrow(/受限/);
+
+    // 无论后台自动探测还是显式强制刷新（force=true），均严禁对受限槽发起 /usage 探测
+    await expect(pool2.queryAccount(2, false)).resolves.toMatchObject({ slot: 2, status: 'restricted' });
+    await expect(pool2.queryAccount(2, true)).resolves.toMatchObject({ slot: 2, status: 'restricted' });
+    await pool2.queryAll(true);
+    expect(queried).toEqual([1]);
+
+    // 用户确认申诉恢复并手动完成重新登录 → 清除 restrictedAt 并恢复可用与选号
+    await pool2.login(2);
+    await pool2.submitLogin(2, 'http://localhost:1456/oauth-callback?code=RECOVERED_CODE_2');
+    await waitFor(() => pool2.snapshot().accounts[1]?.status === 'ready');
+    expect(readState(root).accounts?.['2']?.restrictedAt).toBeUndefined();
+    expect(queried).toEqual([1, 2]);
+    expect(pool2.isSlotUsable(2)).toBe(true);
+    expect(pool2.setActiveSlot(2).activeSlot).toBe(2);
+  });
 });
 
 describe('accountPool · 登录生命周期', () => {
@@ -1393,7 +1442,7 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     expect(queried).toEqual([3]);
   });
 
-  it('refreshAll 对 8+ 账号舰队限流并发执行（最大 4 路并发）', async () => {
+  it('refreshAll 对 8+ 账号舰队严格串行执行（单并发降噪）', async () => {
     const root = makeRoot();
     for (const s of [2, 3, 4, 5, 6, 7, 8]) seedCredentials(root, s);
     let active = 0;
@@ -1409,8 +1458,7 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     const snap = await pool.queryAll(true);
     expect(snap.accounts.map((a) => a.slot)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(snap.accounts.every((a) => a.status === 'ready')).toBe(true);
-    expect(maxActive).toBeGreaterThanOrEqual(2);
-    expect(maxActive).toBeLessThanOrEqual(4);
+    expect(maxActive).toBe(1);
   });
 
   it('显式 Individual quota reached 重置时长可兜底 /usage 短时 available，并钉住冷却跨周期查询与重启直到真正恢复', async () => {

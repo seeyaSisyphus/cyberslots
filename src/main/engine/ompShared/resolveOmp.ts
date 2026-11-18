@@ -256,6 +256,12 @@ export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
 
 type Json = Record<string, unknown>;
 
+/** 禁止通过非官方第三方引擎借用 Google Antigravity OAuth 凭据（违反 ToS，仅允许走官方 agy 引擎）。 */
+export function isBlockedOmpProvider(provider: string | undefined, slug?: string): boolean {
+  if (provider?.trim().toLowerCase() === 'google-antigravity') return true;
+  return Boolean(slug && slug.trim().toLowerCase().startsWith('google-antigravity/'));
+}
+
 function normalizeCatalog(parsed: unknown): OmpModelEntry[] {
   const out: OmpModelEntry[] = [];
   const push = (m: Json, providerHint?: string): void => {
@@ -268,6 +274,7 @@ function normalizeCatalog(parsed: unknown): OmpModelEntry[] {
       str(m.provider) ?? str(m.providerID) ?? providerHint ?? (rawId.includes('/') ? rawId.split('/')[0] ?? '' : '');
     const bareId = str(m.id) ?? (rawId.includes('/') ? rawId.slice(rawId.indexOf('/') + 1) : rawId);
     const slug = selector ?? (rawId.includes('/') ? rawId : provider ? `${provider}/${rawId}` : rawId);
+    if (isBlockedOmpProvider(provider, slug)) return;
     const cost = m.cost as Json | undefined;
     const thinking = Array.isArray(m.thinking) ? (m.thinking as unknown[]).map(String).filter(Boolean) : undefined;
     out.push({

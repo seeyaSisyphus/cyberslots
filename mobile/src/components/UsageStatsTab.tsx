@@ -9,7 +9,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { createPortal } from 'react-dom';
 import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, LayoutGrid, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
-import type { ModelUsageRow, OmpAccountQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
+import type { ModelUsageRow, OmpAccountQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -252,7 +252,6 @@ export default function UsageStatsTab(): JSX.Element {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [quotas, setQuotas] = useState<ProviderQuotaInfo[] | undefined>(undefined);
-  const [omp, setOmp] = useState<OmpQuota | undefined>(undefined);
   const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot | undefined>(undefined);
   const [antigravityRefreshing, setAntigravityRefreshing] = useState(false);
   const [antigravityError, setAntigravityError] = useState<string | undefined>(undefined);
@@ -296,10 +295,6 @@ export default function UsageStatsTab(): JSX.Element {
       .call<ProviderQuotaInfo[]>('usage.providerQuota', {}, 20_000)
       .then(setQuotas)
       .catch(() => setQuotas([]));
-    void client
-      .call<OmpQuota>('usage.ompQuota', {}, 20_000)
-      .then(setOmp)
-      .catch(() => setOmp({ ok: false, accounts: [], queriedAt: Date.now() }));
   }, []);
 
   // Antigravity 账号池走独立的 `antigravity.accounts`：与统计/其他套餐余量互不牵连。
@@ -608,21 +603,7 @@ export default function UsageStatsTab(): JSX.Element {
             </div>
           )}
 
-          {/* Oh My Pi 账号额度 */}
-          {omp?.ok && omp.accounts.length > 0 && (
-            <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Oh My Pi</h2>
-              <div
-                className="divide-y divide-[color-mix(in_srgb,var(--line)_45%,transparent)] overflow-hidden rounded-xl"
-                style={{ background: 'var(--bg-input)' }}
-              >
-                {omp.accounts.map((acc, i) => (
-                  <OmpAccountRow key={acc.label ?? acc.email ?? i} account={acc} lang={lang} />
-                ))}
-              </div>
-            </div>
-          )}
-          {/* Antigravity 账号池额度 — 与 Oh My Pi 同构，三通道分组 */}
+          {/* Antigravity 账号池额度（唯一官方 agy 通道；已切断 omp google-antigravity 旁路） */}
           {showAntigravity && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
               <div className="mb-2 flex items-center justify-between">

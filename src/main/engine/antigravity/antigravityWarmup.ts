@@ -45,7 +45,7 @@ import {
 
 const MIN_WAKE_DELAY_MS = 60_000;
 const RESET_WAKE_JITTER_MS = 5_000;
-const STALE_QUOTA_MS = 4 * 60_000;
+const STALE_QUOTA_MS = 6 * 3_600_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 interface AccountLedger {
@@ -459,8 +459,18 @@ export class AntigravityWarmupService {
       // 严守 accountPool 粘性暂停（不强行 force 弹登录页），仍可在外部 CLI 重登时自动恢复。
       view = await this.querySlotAccount(pool, slot, false);
     } else {
-      const stale = !cachedView.quota || cachedView.status !== 'ready' || now - cachedView.quota.queriedAt >= STALE_QUOTA_MS;
       const dueReset = cachedView.status === 'ready' && this.hasDueReset(slot, cachedView, now);
+      const settledUntilFutureReset =
+        !dueReset &&
+        !forceQuotaRefresh &&
+        cachedView.status === 'ready' &&
+        this.allEnabledChannelsRollingUntilFutureReset(slot, cachedView, settings, now);
+      if (settledUntilFutureReset && !cachedView.quota) {
+        return;
+      }
+      const stale =
+        !settledUntilFutureReset &&
+        (!cachedView.quota || cachedView.status !== 'ready' || now - cachedView.quota.queriedAt >= STALE_QUOTA_MS);
       if (forceQuotaRefresh || dueReset) {
         view = await this.querySlotAccount(pool, slot, true);
       } else if (stale) {
@@ -475,14 +485,53 @@ export class AntigravityWarmupService {
     await this.processSlot(slot, view, settings, manual);
   }
 
+  /** 所有已启用通道要么该账号无此桶，要么已有明确的未来 `weekly.resetsAt` 且本周期无需预热：直接休眠到 `resetsAt`，不再周期拉起 `/usage`。 */
+  private allEnabledChannelsRollingUntilFutureReset(
+    slot: AntigravityAccountSlotId,
+    view: AntigravityAccountView,
+    settings: AntigravityWarmupSettings,
+    now: number,
+  ): boolean {
+    const enabledChannels = ANTIGRAVITY_WARMUP_CHANNELS.filter((ch) => settings.channels[ch]?.enabled !== false);
+    if (enabledChannels.length === 0) return true;
+    const ledger = this.ledger.accounts[slot];
+    if (view.quota && view.quota.windows.length > 0) {
+      for (const ch of enabledChannels) {
+        const res = evaluateChannelWarmupNeed(ch, view.quota, ledger?.channels[ch], now);
+        if (res.action === 'warm') return false;
+        if (res.outcome === 'skipped-tier') continue;
+        const weekly = view.quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
+        if (!weekly?.resetsAt || weekly.resetsAt <= now) return false;
+      }
+      return true;
+    }
+    if (!ledger) return false;
+    for (const ch of enabledChannels) {
+      const chLedger = ledger.channels[ch];
+      if (!chLedger) return false;
+      if (chLedger.lastResult?.outcome === 'skipped-tier') continue;
+      const knownReset = chLedger.lastObservedResetsAt ?? chLedger.lastWarmedResetsAt;
+      if (knownReset === undefined || knownReset <= now) return false;
+      const rolling =
+        chLedger.lastWarmedResetsAt === knownReset ||
+        (chLedger.lastObservedResetsAt === knownReset &&
+          chLedger.lastObservedRemaining !== undefined &&
+          chLedger.lastObservedRemaining < 0.999);
+      if (!rolling) return false;
+    }
+    return true;
+  }
+
   private hasDueReset(slot: AntigravityAccountSlotId, view: AntigravityAccountView, now: number): boolean {
-    if (!view.quota) return false;
     const entry = this.ledger.accounts[slot];
     for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
-      const weekly = view.quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
-      if (weekly?.resetsAt !== undefined && weekly.resetsAt <= now) return true;
-      const obs = entry?.channels[ch]?.lastObservedResetsAt;
-      if (obs !== undefined && obs <= now) return true;
+      const chLedger = entry?.channels[ch];
+      const weekly = view.quota?.windows.find((w) => w.channel === ch && w.window === 'weekly');
+      const resetAt = weekly?.resetsAt ?? chLedger?.lastObservedResetsAt;
+      if (resetAt !== undefined && resetAt <= now) {
+        if (chLedger?.lastWarmedAt !== undefined && chLedger.lastWarmedAt >= resetAt) continue;
+        return true;
+      }
     }
     return false;
   }
@@ -648,6 +697,7 @@ export class AntigravityWarmupService {
           };
         } else {
           if (outcome.authRequired) pool.noteAuthRequired?.(slot);
+          if (outcome.restricted) pool.markRestricted?.(slot);
           entry.channels[ch] = {
             ...entry.channels[ch],
             lastResult: {
@@ -659,6 +709,11 @@ export class AntigravityWarmupService {
               error: outcome.error,
             },
           };
+          if (outcome.restricted) {
+            this.persistLedger();
+            this.notifyStatus();
+            break;
+          }
         }
         this.persistLedger();
         this.notifyStatus();
@@ -721,7 +776,20 @@ export class AntigravityWarmupService {
       const slots = this.targetSlots(settings, snap);
       for (const slot of slots) {
         const view = snap.accounts.find((a) => a.slot === slot);
-        if (!view?.quota) continue;
+        if (!view?.quota) {
+          const entry = this.ledger.accounts[slot];
+          if (!entry) continue;
+          for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
+            if (settings.channels[ch]?.enabled === false) continue;
+            const chLedger = entry.channels[ch];
+            const knownReset = chLedger?.lastObservedResetsAt ?? chLedger?.lastWarmedResetsAt;
+            if (knownReset !== undefined && knownReset > now) {
+              const wake = Math.max(now + MIN_WAKE_DELAY_MS, knownReset + RESET_WAKE_JITTER_MS);
+              if (wake < targetAt) targetAt = wake;
+            }
+          }
+          continue;
+        }
         for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
           if (settings.channels[ch]?.enabled === false) continue;
           const res = evaluateChannelWarmupNeed(ch, view.quota, this.ledger.accounts[slot]?.channels[ch], now);

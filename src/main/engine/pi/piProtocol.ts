@@ -228,6 +228,17 @@ export function piUsageCost(usage: PiUsage | undefined): number | undefined {
 
 // ---------------------------------------------------------------- 模型目录
 
+/** 校验 Pi 目录模型条目合法且非禁止的 `google-antigravity` 旁路（Google 账号仅允许走官方 agy）。 */
+export function isAllowedPiModel(model: PiModel | undefined): model is PiModel {
+  return Boolean(
+    model &&
+      typeof model.id === 'string' &&
+      typeof model.provider === 'string' &&
+      model.provider.trim().toLowerCase() !== 'google-antigravity' &&
+      !model.id.trim().toLowerCase().startsWith('google-antigravity/'),
+  );
+}
+
 /** 模型 slug：`provider/modelId`。**这是本端模型标识的单一形态**（选择器、设置、
  *  `setModel` 入参、`models.update` 的 available 全用它），`setModel` 时再拆回
  *  provider/modelId 两个 wire 字段。 */

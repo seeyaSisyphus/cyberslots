@@ -21,6 +21,25 @@ export function antigravityCredentialIsolated(
   return slot === 1 || options.isolatedCredentialsSupported === true || (options.isolatedCredentialsSupported === undefined && process.platform === 'linux');
 }
 
+const AMBIENT_GOOGLE_ENV_KEYS = [
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_CLOUD_PROJECT',
+  'GCLOUD_PROJECT',
+  'CLOUDSDK_CORE_PROJECT',
+  'CLOUDSDK_CONFIG',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+  'ANTIGRAVITY_SOURCE_METADATA',
+  'ANTIGRAVITY_APP_DATA_DIR',
+] as const;
+
+function cleanIsolatedBaseEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...source };
+  for (const key of AMBIENT_GOOGLE_ENV_KEYS) delete next[key];
+  return next;
+}
+
 export function antigravityAccountEnvironment(
   slot: AntigravityAccountSlotId,
   options: { rootDir: string; cliPath?: string; isolatedCredentialsSupported?: boolean },
@@ -33,21 +52,27 @@ export function antigravityAccountEnvironment(
   const geminiDir = join(home, '.gemini');
   const appDataDir = 'antigravity-cli';
   const configDir = join(home, '.config');
+  const cacheDir = join(home, '.cache');
+  const dataDir = join(home, '.local', 'share');
+  const stateDir = join(home, '.local', 'state');
   const appDataPath = join(geminiDir, appDataDir);
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  mkdirSync(appDataPath, { recursive: true, mode: 0o700 });
-  chmodSync(configDir, 0o700);
-  chmodSync(appDataPath, 0o700);
+  for (const dir of [configDir, cacheDir, dataDir, stateDir, appDataPath]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+  }
   return {
     slot,
     isolated: true,
     credentialIsolated,
     env: {
-      ...process.env,
+      ...cleanIsolatedBaseEnv(process.env),
       HOME: home,
       USERPROFILE: home,
       GEMINI_HOME: geminiDir,
       XDG_CONFIG_HOME: configDir,
+      XDG_CACHE_HOME: cacheDir,
+      XDG_DATA_HOME: dataDir,
+      XDG_STATE_HOME: stateDir,
       ...(credentialIsolated && linuxFileCredentials ? { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/dev/null', BROWSER: '/bin/true' } : {}),
     },
     acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', appDataDir],

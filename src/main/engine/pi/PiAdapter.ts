@@ -71,6 +71,7 @@ import { TurnWatchdog } from '../turnWatchdog';
 import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import {
   clampPiThinkingLevel,
+  isAllowedPiModel,
   isPiExtensionUIRequest,
   isPiResponse,
   piModelSlug,
@@ -993,7 +994,7 @@ export class PiAdapter
       compatAudit.record('pi', 'protocol-mismatch', 'get_available_models malformed');
       return;
     }
-    this.catalog = models.filter((m) => typeof m?.id === 'string' && typeof m?.provider === 'string');
+    this.catalog = models.filter(isAllowedPiModel);
     // 进程级目录缓存：主进程在没有活会话时（手机档位水合 / 模型展示名 / 历史预算）
     // 需要它；空目录不写（避免把一次失败探针当成「没有模型」）。
     if (this.catalog.length > 0) rememberPiCatalog(this.catalog, this.cliIdentity);

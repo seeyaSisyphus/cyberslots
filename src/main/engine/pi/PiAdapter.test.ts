@@ -1471,6 +1471,28 @@ describe('PiAdapter · 目录权威交接', () => {
     clearPiCatalog();
   });
 
+  it('★ 过滤 google-antigravity 旁路模型：不进入 Pi 目录缓存与可用列表', async () => {
+    clearPiCatalog();
+    const blockedModel = {
+      id: 'gemini-4-argon',
+      name: 'Gemini 4 Argon',
+      provider: 'google-antigravity',
+      contextWindow: 200_000,
+      reasoning: true,
+    };
+    const { adapter } = makeAdapter(
+      { cliPath: '/opt/pi-clean', resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-clean' }) },
+      new FakePiChannel((cmd: { type: string }) =>
+        cmd.type === 'get_available_models' ? { success: true, data: { models: [modelA, blockedModel] } } : undefined,
+      ),
+    );
+    await adapter.start();
+    const cachedSlugs = (getPiCatalog('/opt/pi-clean')?.models ?? []).map((m) => m.slug);
+    expect(cachedSlugs).toEqual(['anthropic/shared']);
+    await adapter.dispose();
+    clearPiCatalog();
+  });
+
   it('★ 探针已设权威后，旧 CLI 适配器启动不得把无 identity 投影拉回', async () => {
     clearPiCatalog();
     setPiCatalogAuthority('/opt/pi-b', 'probe');

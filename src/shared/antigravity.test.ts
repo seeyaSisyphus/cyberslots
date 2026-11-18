@@ -317,6 +317,16 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       showSelect: false,
       showAuthAction: true,
     });
+
+    const slot2Restricted = { slot: 2, isolated: true, configured: true, status: 'restricted' as const };
+    expect(antigravityAccountRowActions(slot2Restricted, 1, true)).toEqual({
+      active: false,
+      configured: true,
+      needsLogin: true,
+      showSelect: false,
+      showAuthAction: true,
+      showRemove: true,
+    });
   });
 
   it('antigravityAccountQuotaSummary：按通道序与 5h→weekly 排序并计算颜色分级；未配置或无数据返回空数组', () => {
