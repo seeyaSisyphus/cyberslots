@@ -80,6 +80,12 @@
     "conformance/engineCompatibilityWatchdog.test.ts",
     "conformance/engineCompatibilitySteer.test.ts",
     "conformance/engineCompatibilityModelSwitch.test.ts",
+    "conformance/p3.backgroundDrainSettle.conformance.test.ts",
+    "conformance/p3.slotIsolation.conformance.test.ts",
+    "conformance/p3.usageRollup.conformance.test.ts",
+    "conformance/p3.elicitationShapes.conformance.test.ts",
+    "conformance/p3.planDocumentHandover.conformance.test.ts",
+    "conformance/p3.epochStaleIsolation.conformance.test.ts",
     "../scripts/engine-wire-recorder.test.ts",
     "../scripts/engine-compatibility-guard.test.ts",
     // 桌面宿主全局（window.cyberslots）：守卫会经 renderer 组件间接引用它。
