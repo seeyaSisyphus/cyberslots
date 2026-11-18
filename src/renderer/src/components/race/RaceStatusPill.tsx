@@ -25,6 +25,8 @@ import {
   raceRoleActive,
   raceRoleConfigOf,
   raceRoleFinished,
+  resolveRaceRoleDisplayStatus,
+  type RaceRoleDisplayStatus,
 } from '@shared/raceRoleState';
 import { racesForSession } from '@shared/raceSelect';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
@@ -32,7 +34,7 @@ import { deriveRacePill, type RacePillActionKind, type RacePillFacts, type RaceP
 import type { RaceArtifactSelection, SessionMeta, UnifiedMessage } from '@shared/types';
 import { sliceInheritedHistory } from '@shared/raceContext';
 
-import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
+import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { persistRaceRailDismissed, useRaceRailDismissed } from '../../store/raceRailDismiss';
 import { useRaceStore } from '../../store/raceStore';
@@ -211,6 +213,7 @@ export function pillMemberStatus(
     hasSession: !!sessionId,
     status: meta?.status,
     backgroundPending,
+    preparing: race.preparingRoles?.includes(role),
     interrupted: race.interrupted,
   });
 }
@@ -411,11 +414,19 @@ function useNow(active: boolean): number {
  *  事实的第二份动画（三选手竞速时更会变成 1+3 个）。成员位改用**静态 accent 点**
  *  表达「该成员进行中」—— 语义不丢（旁边还有「进行中」文字与实时活动行），动画
  *  只留一个。 */
-function PillStatusIcon({ status, mode }: { status: RaceChipStatus; mode: 'mini' | 'row' }): JSX.Element {
+function PillStatusIcon({
+  status,
+  displayStatus,
+  mode,
+}: {
+  status: RaceChipStatus;
+  displayStatus?: RaceRoleDisplayStatus;
+  mode: 'mini' | 'row';
+}): JSX.Element {
   if (status === 'running') {
     return <span className={`shrink-0 rounded-full bg-accent ${mode === 'mini' ? 'h-1.5 w-1.5' : 'h-2 w-2'}`} />;
   }
-  if (status === 'finished' || status === 'done') {
+  if (status === 'done' || (status === 'finished' && (displayStatus ?? 'finished') === 'finished')) {
     return <FinishFlag size={mode === 'mini' ? 10 : 12} className="text-accent" />;
   }
   if (status === 'stopped') {
@@ -501,11 +512,19 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       roleUi?.bgPending,
       roleUi?.backgroundTasks?.tasks,
     );
+    const status = pillMemberStatus(race, role, meta, roleSessionId, backgroundPending);
+    const displayStatus = resolveRaceRoleDisplayStatus({
+      role,
+      stage: race.stage,
+      repairRound: race.repairRound,
+      status: status === 'done' ? 'finished' : status,
+    });
     return {
       role,
       sessionId: roleSessionId,
       meta,
-      status: pillMemberStatus(race, role, meta, roleSessionId, backgroundPending),
+      status,
+      displayStatus,
       activity: roleSessionId ? raceLatestActivity(roleActivityMessages(ui, sessions, roleSessionId)) : null,
     };
   });
@@ -598,14 +617,14 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                       <span
                         key={m.role}
                         className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
-                          m.status === 'finished' || m.status === 'done'
+                          m.status === 'done' || m.displayStatus === 'finished'
                             ? 'text-accent'
                             : m.status === 'stopped'
                               ? 'text-warn'
                               : 'text-ink-soft'
                         }`}
                       >
-                        <PillStatusIcon status={m.status} mode="mini" />
+                        <PillStatusIcon status={m.status} displayStatus={m.displayStatus} mode="mini" />
                         {t(raceRoleShortKey(m.role))}
                       </span>
                     ))}
@@ -710,7 +729,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                 return (
                   <RailRow key={m.role} as="button" onClick={goRace} className="rounded-md text-ui">
                     <RailLeadIcon>
-                      <PillStatusIcon status={m.status} mode="row" />
+                      <PillStatusIcon status={m.status} displayStatus={m.displayStatus} mode="row" />
                     </RailLeadIcon>
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                     <span className="shrink-0 text-[12px] font-semibold text-ink">
@@ -725,13 +744,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                             : 'text-ink-faint'
                       }`}
                     >
-                      {m.status === 'finished' || m.status === 'done'
-                        ? t('raceLaneFinished')
-                        : m.status === 'running'
-                          ? t('raceLaneRunning')
-                          : m.status === 'stopped'
-                            ? t('raceLaneStopped')
-                            : t('racePitWaiting')}
+                      {m.status === 'done' ? t('raceLaneFinished') : t(raceDisplayStatusKey(m.displayStatus))}
                     </span>
                     <span className="min-w-0 flex-1" />
                     {m.activity && (

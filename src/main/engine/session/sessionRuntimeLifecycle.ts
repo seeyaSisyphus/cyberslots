@@ -35,7 +35,7 @@ import type { RetryChain } from '../lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../messageStore';
 import { isModelNotFoundError, isStartupModelUnavailableError, pickReplacementModel } from '../modelHeal';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from '../sessionCwdBinding';
-import { emitRehomeOutcome, type CwdRehomeHost } from '../sessionRehome';
+import { emitRehomeOutcome, hasConversationalHistory, type CwdRehomeHost } from '../sessionRehome';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SeedStats } from '../historySeed';
 import type { TurnErrorEntry } from './sessionTypes';
@@ -449,7 +449,7 @@ export class SessionRuntimeLifecycle {
       if (pendingThinkingUpdate) {
         this.host.onEngineEvent(s.meta.id, pendingThinkingUpdate, epochAtStart);
       }
-      s.meta.engineSessionId = engineSessionId;
+      s.meta.engineSessionId = engineSessionId || undefined;
       s.meta.towerRetainFromEngineSessionId = undefined;
       if (engineSessionId !== priorEngineSessionId) {
         this.host.forward(s.meta.id, {
@@ -458,7 +458,7 @@ export class SessionRuntimeLifecycle {
         });
         void this.host.refreshSwarmSnapshot?.(s.meta.id);
       }
-      if (engineSessionId && s.meta.forkPendingFromId) {
+      if (s.meta.forkPendingFromId) {
         s.meta.forkPendingFromId = undefined;
         s.meta.forkPendingLastTurnId = undefined;
       }
@@ -474,8 +474,9 @@ export class SessionRuntimeLifecycle {
         wasResume &&
         priorEngineSessionId &&
         !continuedSession &&
-        (!pendingSeed || !isForkBranch) &&
-        startupFacts.hasHistory
+        (!pendingSeed || (!isForkBranch && !s.meta.contextSeedIsHandover)) &&
+        startupFacts.hasHistory &&
+        hasConversationalHistory(this.host.getMessages(s.meta.id))
       ) {
         const seeded = await this.host.seedHistoryFor(s.meta.id);
         if (seeded.wrote) {
@@ -489,7 +490,7 @@ export class SessionRuntimeLifecycle {
           });
           if (wasCwdRehome && seeded.stats) {
             await emitRehomeOutcome(this.host.rehomeHost(), s.meta.id, s.meta.engine, { kind: 'text-seed', stats: seeded.stats });
-          } else {
+          } else if (seeded.stats && seeded.stats.turns > 0) {
             await this.host.announceSeedDowngrade(s.meta.id, s.meta.engine, seeded.stats, seeded.budget ?? 0);
           }
         }

@@ -12,7 +12,7 @@ import { IconButton } from '../IconButton';
 import RaceLane from './RaceLane';
 import RaceTrajectory from './RaceTrajectory';
 
-export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, onClose }: {
+export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, runningLabel, finishedLabel, onClose }: {
   title: string;
   subtitle: string;
   /** 角色徽标短名（缺省时 RaceLane 会退回取标题末字 —— 中文名会得到「者」这类残片，
@@ -23,6 +23,10 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
   running: boolean;
   /** 与外层泳道同口径的冲线标记：本角色已交卷但其余选手仍在跑时为 true，避免展开后误报「已停止」。 */
   finished?: boolean;
+  /** 覆盖运行中状态文案（如「修复中 / 复审中」）。 */
+  runningLabel?: string;
+  /** 覆盖已交卷状态文案（如未完赛闭环中的「待审阅」）。 */
+  finishedLabel?: string;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
@@ -73,7 +77,18 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
         </div>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
           {tab === 'live' ? (
-            <RaceLane title={title} badge={badge} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} finished={finished} fill />
+            <RaceLane
+              title={title}
+              badge={badge}
+              subtitle={subtitle}
+              sessionId={sessionId}
+              tone={tone}
+              running={running}
+              finished={finished}
+              runningLabel={runningLabel}
+              finishedLabel={finishedLabel}
+              fill
+            />
           ) : (
             <RaceTrajectory sessionId={sessionId} />
           )}

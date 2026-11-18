@@ -196,12 +196,14 @@ describe('RaceManager · awaitingBgDrain 运行态同步与清理', () => {
     expect(events.some((e) => e.raceId === 'race-1' && e.event.type === 'race.bgDrain' && e.event.sessionId === meta.id && e.event.awaiting)).toBe(true);
     expect(settled).not.toHaveBeenCalled();
 
-    // 持久化必须剔除运行时 bgDrainSessions 与 roleAt，不写入 races.json
+    // 持久化必须剔除运行时 bgDrainSessions / roleAt / preparingRoles，不写入 races.json
     race.roleAt = { builder: Date.now() - 30_000 };
+    race.preparingRoles = ['auditor'];
     raceManager.persist(raceManager.list());
     const saved = JSON.parse(readFileSync(join(state.dir, 'races.json'), 'utf8')) as { races: RaceGroup[] };
     expect(saved.races[0]?.bgDrainSessions).toBeUndefined();
     expect(saved.races[0]?.roleAt).toBeUndefined();
+    expect(saved.races[0]?.preparingRoles).toBeUndefined();
 
     // 后台结果接续回合收尾（backgroundPending=false）→ 解除挂起并清除 bgDrainSessions
     sink({ type: 'turn.started', turnId: 2 });

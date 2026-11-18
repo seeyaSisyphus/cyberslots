@@ -9,6 +9,7 @@
  */
 
 import type { RaceAdoptStrategy, RaceRole, RaceStage } from '@shared/race';
+import type { RaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import { engineManifest } from '@shared/engines';
 import type { EngineId } from '@shared/types';
@@ -153,6 +154,18 @@ const RACE_ROLE_SHORT_KEYS: Record<RaceRole, MsgKey> = {
   preJudge: 'raceRoleShortPreJudge',
 };
 export const raceRoleShortKey = (role: RaceRole): MsgKey => RACE_ROLE_SHORT_KEYS[role];
+
+const RACE_DISPLAY_STATUS_KEYS: Record<RaceRoleDisplayStatus, MsgKey> = {
+  running: 'raceLaneRunning',
+  repairing: 'raceRoleRepairing',
+  reauditing: 'raceRoleReauditing',
+  pending_review: 'raceRolePendingReview',
+  pending_reaudit: 'raceRolePendingReaudit',
+  waiting: 'racePitWaiting',
+  stopped: 'raceLaneStopped',
+  finished: 'raceLaneFinished',
+};
+export const raceDisplayStatusKey = (status: RaceRoleDisplayStatus): MsgKey => RACE_DISPLAY_STATUS_KEYS[status];
 
 /** 子代理「不覆盖」档的展示名。omp 的 scout/sonic 落 `@smol`、reviewer 落
  *  `@slow`（源自引擎启动时的默认模型），并不跟随当前主模型 —— 必须如实点出，

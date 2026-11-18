@@ -1,5 +1,31 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（Pi 引擎延迟落盘会话锚点与恢复预检收口 —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 降级补种按真实轮次 / 交接种子去重 · fork 不丢未投递种子，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-336-pi-engine.md](04-features/04-336-pi-engine.md)）**：用户报「pi 引擎对话有时报会话恢复失败」，切到 Pi 后尚未发消息就连续弹 `pi-resume-missing`。根因：Pi CLI 延迟到首条 user/assistant 消息才创建 `.jsonl`，接入时把 `get_state.sessionFile` 直接当持久化句柄，`PI_PLUGIN` 又漏了 `isMissingResumeTarget` 预检；降级补种按「本地有历史」而非「真实对话轮次」判断，交接种子会被二次拼接，`fork()` 也可能丢未投递 `contextSeed`。落地：
+> - **① 未落盘不冒充可恢复**：`PiAdapter.start()` 仅在 `sessionFile` 已落盘时上报 `engineSessionId`（否则空串 + 主进程落 `undefined`）；`syncPersistedSessionFile()` 在首条消息 / 回合收尾 / prompt / compact 出口补发 `session.meta`；`forkSource()` 同判据。
+> - **② 启动前清死 id**：`PI_PLUGIN.isMissingResumeTarget` 对空串 / 缺失文件返回 `true`，`startRuntime` 在 `buildAdapter` 前清掉失效锚点；启动消费后无条件清 `forkPendingFromId`，二次唤醒不重复报 `pi-fork-source-missing`。
+> - **③ 补种与种子边界**：`hasConversationalHistory()` 为真才补种（0 轮错误卡会话不公告）；`announceSeedDowngrade` 只在 `stats.turns > 0` 时发；`contextSeedIsHandover` 会话不二次叠种；源会话尚有未投递 `contextSeed` 时 `fork()` 强制走种子分支。
+> - **④ 验证**：定向 `npx vitest run` **15 文件 / 370 例全绿**（PiAdapter 79、seedDowngrade 18、productionComposition 24、journey 9 等）；改动 6 文件 `oxlint` 0；`typecheck:tests` / `typecheck:web` / `typecheck:mobile` 通过；`typecheck:node` 仅被并发会话在途的 `src/main/index.ts:1021` 阻断；按契约 417 **未跑全量**，**待用户实测**（切到 Pi 不发消息 → 休眠回收 / 重启 → 不再连续报错且上下文不丢）。
+> - **行为口诀**：**「Pi 没落盘就不算能恢复；启动前先清死 id，补种只认真轮次，交接种子不叠双份」**（契约 604）。
+>
+> 最后更新：2026-11-18（**Pi 延迟落盘会话锚点与恢复预检收口** —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 补种按真实轮次与交接种子去重 · fork 不丢未投递种子 · 定向 370 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（桌面端 Worktree 合流成功自动收场 —— 成功态定格 600ms · 自动关闭 · 全局 success Toast 承接，双端一致性收口，详见 [index.md](index.md) 与 [04-features/04-122-git-worktree-isolation-and-safe-merge.md](04-features/04-122-git-worktree-isolation-and-safe-merge.md) §3）**：桌面端合流成功后仍停在成功视图、必须再点「完成」，而手机端同一终态已自动离场（契约 83）。判据：**功能设计遗漏收口（双端交互不一致）**。落地：
+> - **① 自动离场（`WorktreeMergePanel.tsx`）** —— finalize `ok` → 成功视图定格 600ms → `closeWorktreeMerge()`；结果文案（已回主目录 / 隔离区保留）在关闭同时经全局 `showToast({ kind: 'success' })` 承接，与 `WorktreeMergeSheet` 同口径。
+> - **② 定时器防误关** —— 手动关闭 / 切会话 / 卸载时清理；触发时校验目标 `sessionId`；finalize 失败仍留面板显示常驻失败卡。
+> - **③ 验证** —— 定向 `npx vitest run src/renderer/src/components/WorktreeMergePanel.test.tsx` **15/15 全绿**；`npm run typecheck` 四段 **exit 0**；按契约 417 **未跑全量**；桌面端**待用户实测**（隔离会话 → 合流行条 → 「合并回 main」→ 约 0.6s 自动关闭 + success Toast）。
+> - **行为口诀**：**「合流一成功，看一眼就自己走；旧定时器认会话，不关后来重开的面板」**（契约 603）。
+>
+> 最后更新：2026-11-18（**桌面端 Worktree 合流成功自动收场** —— 600ms 定格 · 自动关闭 · success Toast 承接 · 定时器防误关 · 双端一致性收口 · 定向 15 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（赛马「执行 ⇄ 审计」闭环角色展示态收口 —— 闭环内去 🏁 化 · 待审阅 / 修复中 / 待复审 / 复审中四档细分 · 二审前置 `preparingRoles` 窗口 · 回看执行阶段双阶段判据，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：首轮审计 FAIL 后进入修复回环 / 二次审计，审计员仍挂「已冲线 🏁 · 14m 34s」，角色计时冻在首轮（统计卡已 15m 28s）、星轨与停止 / 补充指令入口消失、在飞过程流被折叠。判据：**功能设计遗漏收口** —— 只把「产物落盘」当冲线，未把「执行 ⇄ 审计」建模成可返场闭环（`g.audit` 只是最近一次结论），也未规划「阶段已切入、prompt 未发出」的准备窗口。落地：
+> - **① 闭环展示态单一真源**：`raceRoleState.ts` 新增 `RaceRoleDisplayStatus` 与 `resolveRaceRoleDisplayStatus`；`auditing` / `repairing` 期间 `raceRoleFinished(auditor)` 恒 `false`（不被历史 FAIL 短路）；`raceRoleActive('repairing')` 只认 `builder`（审计员落 `waiting` → 「待复审」）；闭环内 builder 显「待审阅」，**仅 `done` 收束为「已冲线 🏁」**。
+> - **② 二审前置准备窗口**：`RaceGroup.preparingRoles` + `race.preparing` 事件（落盘剔除）；`runAuditing` 用 `setRolePreparing` 包裹 `changesDigest` 与 `ensureRole`；`resume` 在该窗口让位、`updateAuditor` 递增代际作废旧链；`raceProjection` 投影 `RemoteRaceRoleView.preparing`，`raceStore` 消费并切阶段 / 收官清理。
+> - **③ 双端消费与 i18n**：`raceMemberStatus` 增 `preparing` 入参（非打断态按 `waiting`，不误报「已停止」）；桌面 `RacePitWall` 改用 `raceMemberStatus` 接管 `live` 态、`RaceStatusPill` / `AuditCard` / `BuilderSection` 改委托单一真源 + `raceDisplayStatusKey`；手机 `mobileMemberStatus` / `mobileRoleDisplayText` 接入，四键（`raceRoleRepairing` / `raceRoleReauditing` / `raceRolePendingReview` / `raceRolePendingReaudit`）中英齐备。
+> - **④ 回看与放大同口径**：`RaceLane` 增 `runningLabel` / `finishedLabel` 并由 `LaneZoom` 透传；`BuilderSection` 回看改传被查看阶段（后台 `repairing` 不再谎报「已停止」）；`RepairRoundView` 未完赛不挂 🏁。
+> - **⑤ 验证**：定向 **17 文件 / 289 例全绿**（展示态矩阵与首轮复审 `repairRound: 1`、`preparing` 分支 / 投影、前置窗口重入与换引擎、双端渲染回归）；契约 203 自检（注释 `preparing` 守卫 → 5 套件转红，还原复绿）；`npm run typecheck` 四段与静态门禁全绿；改动文件 `oxlint --type-aware` 0 error（`src/shared/remote.ts` 2 条存量 warning）；`scope:check` 31 文件在允许面内；按契约 417 **未跑全量**。
+> - **行为口诀**：**「闭环未收束，谁都不挂 🏁；审阅、修复、复审各有名，准备窗里先等一等」**（契约 602）。
+>
+> 最后更新：2026-11-18（**赛马「执行 ⇄ 审计」闭环角色展示态收口** —— 闭环内去 🏁 化 · 待审阅 / 修复中 / 待复审 / 复审中四档 · 二审前置 `preparingRoles` 窗口 · 回看执行阶段双阶段判据 · 定向 289 例全绿，待用户实测）
 > 🆕 **2026-11-18 追加（移动端魔法贴同构第一阶段：跨端魔法贴通道与共享判据，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md](04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md) §3.9）**：用户追问「桌面端魔法贴效果丰富，移动端还欠缺哪些、能否一致」。盘点后先收付通道层 —— 远程 `ingestSelections` 当年只放行 `race_artifact`，代码 / 终端 / 页面批注选区一旦从手机端发出即被拒，队列编辑与回退只能还原赛马引用；`toRemoteMessages` 又剥掉了 `webDebugCard`。本轮：
 > - **① 四类选区准入**：`rpcShared.ts` 的 `ingestSelections(deps, raw, meta?)` 按 `race_artifact` / `annotation` / `TerminalSelection` / `CodeSelection` 分流，总数 ≤ `MAX_FILE_ATTACHMENTS`、正文 ≤ `MAX_SEND_TEXT_CHARS`；代码选区 `path` 经 `resolveSessionReadFs` 收敛到会话工作区根（越界 `invalid_params: selection_path`）；批注剥离客户端 `attachmentPath` / `attachmentPaths`；四处调用点（`send` / `goalSet` / `enqueue` / `steerQueued`）传 `meta`。
 > - **② 共享判据**：`selectionChips.ts` 新增 `isSelectionTruncated` / `isSameChatSelection` / `isChatSelection`，`SelectionChipRef` 补 `truncated` / `instruction` / `selector`；`fileChips.ts` 的 `DraftFileChip` / `FileChipSegment` 补 `dir?`。

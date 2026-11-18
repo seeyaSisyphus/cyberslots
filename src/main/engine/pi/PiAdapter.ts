@@ -195,6 +195,7 @@ export class PiAdapter
   private disposed = false;
   private engineSessionId = '';
   private sessionFile: string | undefined;
+  private sessionFilePersisted = false;
   private model: PiModel | undefined;
   private modelSlug = '';
   private catalog: PiModel[] = [];
@@ -447,11 +448,15 @@ export class PiAdapter
     this.started = true;
 
     const state = await this.getState();
-    this.sessionFile = typeof state.sessionFile === 'string' ? state.sessionFile : undefined;
-    this.engineSessionId = this.sessionFile ?? (typeof state.sessionId === 'string' ? state.sessionId : '');
-    if (!this.engineSessionId) {
+    this.sessionFile = typeof state.sessionFile === 'string' && state.sessionFile ? state.sessionFile : undefined;
+    const rawId = this.sessionFile ?? (typeof state.sessionId === 'string' ? state.sessionId : '');
+    if (!rawId) {
       throw new Error(L('Pi 会话未返回 id（协议异常）', 'Pi did not return a session id (protocol error)'));
     }
+    this.sessionFilePersisted = !!this.sessionFile && existsSync(this.sessionFile);
+    // Pi CLI 延后到首条用户/助手消息落盘时才创建 `.jsonl`；未落盘前不得向上层暴露
+    // `engineSessionId`，否则重启 / 休眠唤醒会误以为已有引擎侧会话并报错 `pi-resume-missing`。
+    this.engineSessionId = this.sessionFilePersisted ? this.sessionFile! : '';
 
     // 模型/档位：CLI 参数已在 spawn 时给出期望值；这里以 `get_state` 的**实况**为准，
     // 再按需下发（会话级，不写全局）。`--model` 未命中时 Pi 会回退默认模型 ——
@@ -491,6 +496,7 @@ export class PiAdapter
         this.catalog.map((m) => piModelSlug(m)).filter(Boolean),
       ),
     );
+    this.syncPersistedSessionFile(false);
     this.kernel.ingest(decodePiSessionStatusFrame('idle'));
     return { engineSessionId: this.engineSessionId };
   }
@@ -508,35 +514,39 @@ export class PiAdapter
     const noteText = this.attachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
     this.startTurn(false);
-    let response;
     try {
-      response = await channel.request({ type: 'prompt', message, ...(images.blocks.length ? { images: images.blocks } : {}) }, { timeoutMs: PI_NO_TIMEOUT });
-    } catch (err) {
-      // 进程在受理前退出 / 传输层失败：消息可能已送达也可能没有。回合如实收尾
-      // （error），但**向上抛**：SessionManager 据此保留一次性 contextSeed（与其它
-      // 引擎同口径），用户重试时历史不丢。
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.turnError = { message: error.message, code: 'pi-prompt-transport-failed', transient: true };
-      this.settleCurrentTurn('error');
+      let response;
+      try {
+        response = await channel.request({ type: 'prompt', message, ...(images.blocks.length ? { images: images.blocks } : {}) }, { timeoutMs: PI_NO_TIMEOUT });
+      } catch (err) {
+        // 进程在受理前退出 / 传输层失败：消息可能已送达也可能没有。回合如实收尾
+        // （error），但**向上抛**：SessionManager 据此保留一次性 contextSeed（与其它
+        // 引擎同口径），用户重试时历史不丢。
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.turnError = { message: error.message, code: 'pi-prompt-transport-failed', transient: true };
+        this.settleCurrentTurn('error');
+        await this.waitTurnDone();
+        throw error;
+      }
+      if (!response.success) {
+        const detail = response.error ?? 'prompt rejected';
+        // 回合以 error 收尾（`finishTurn` 统一发 error 事件，`code` 供自动重试分类）；
+        // 随后抛出让上层按「未送达」处理（保留 contextSeed 供重试）。
+        this.turnError = { message: detail, code: 'pi-prompt-rejected' };
+        this.settleCurrentTurn('error');
+        await this.waitTurnDone();
+        throw new Error(detail);
+      }
+      const disposition = piPromptDisposition(response.data);
+      if (disposition === 'handled') {
+        // 扩展命令/输入处理器消费了这条 prompt：**没有 run 会启动**，不得等 settled
+        //（否则幽灵回合挂到看门狗）。立即以正常回合收尾。
+        this.settleCurrentTurn('end_turn');
+      }
       await this.waitTurnDone();
-      throw error;
+    } finally {
+      this.syncPersistedSessionFile(true);
     }
-    if (!response.success) {
-      const detail = response.error ?? 'prompt rejected';
-      // 回合以 error 收尾（`finishTurn` 统一发 error 事件，`code` 供自动重试分类）；
-      // 随后抛出让上层按「未送达」处理（保留 contextSeed 供重试）。
-      this.turnError = { message: detail, code: 'pi-prompt-rejected' };
-      this.settleCurrentTurn('error');
-      await this.waitTurnDone();
-      throw new Error(detail);
-    }
-    const disposition = piPromptDisposition(response.data);
-    if (disposition === 'handled') {
-      // 扩展命令/输入处理器消费了这条 prompt：**没有 run 会启动**，不得等 settled
-      //（否则幽灵回合挂到看门狗）。立即以正常回合收尾。
-      this.settleCurrentTurn('end_turn');
-    }
-    await this.waitTurnDone();
   }
 
   async cancel(): Promise<void> {
@@ -784,17 +794,31 @@ export class PiAdapter
     }
   }
 
+  /** Pi CLI 延后到首条用户/助手消息才创建 `.jsonl`；未落盘前不暴露可恢复 id，
+   *  落盘后立刻补发 `session.meta` 让上层持久化真实文件锚点。 */
+  private syncPersistedSessionFile(emitMeta: boolean): void {
+    if (this.disposed || this.sessionFilePersisted || !this.sessionFile) return;
+    if (!existsSync(this.sessionFile)) return;
+    this.sessionFilePersisted = true;
+    this.engineSessionId = this.sessionFile;
+    if (emitMeta) {
+      this.kernel.ingest(decodePiSessionMetaFrame({ engineSessionId: this.sessionFile }));
+    }
+  }
+
   /** 本适配器的会话锚点跟随实际进程（fork 失败且无法回源时的唯一诚实出口）。 */
   private adoptSession(path: string): void {
     this.sessionFile = path;
-    this.engineSessionId = path;
-    this.kernel.ingest(decodePiSessionMetaFrame({ engineSessionId: path }));
+    this.sessionFilePersisted = existsSync(path);
+    this.engineSessionId = this.sessionFilePersisted ? path : '';
+    this.kernel.ingest(decodePiSessionMetaFrame({ engineSessionId: this.engineSessionId }));
   }
 
   /** 惰性分叉源（`fork()` 已实现，本方法只在 clone 被拒时作为兜底 —— 分支首启
-   *  用 `--fork <path>` 建新会话，不碰源进程）。 */
+   *  用 `--fork <path>` 建新会话，不碰源进程）。未落盘文件不可作为分叉源。 */
   async forkSource(): Promise<{ threadId: string; lastTurnId?: string } | null> {
-    return this.sessionFile ? { threadId: this.sessionFile } : null;
+    this.syncPersistedSessionFile(true);
+    return this.sessionFile && this.sessionFilePersisted ? { threadId: this.sessionFile } : null;
   }
 
   /** 原生压缩（`compact`）。RPC 响应在压缩真正完成后才回；本方法以
@@ -865,6 +889,7 @@ export class PiAdapter
       throw err;
     } finally {
       this.compactInFlight = false;
+      this.syncPersistedSessionFile(true);
     }
   }
 
@@ -1398,6 +1423,7 @@ export class PiAdapter
         return;
       case 'agent_settled':
         this.clearRetryTimer();
+        this.syncPersistedSessionFile(true);
         if (this.compactInFlight || !this.turnActive) return;
         this.settleCurrentTurn(
           this.turnCancelRequested || e.aborted ? 'cancelled' : this.turnError ? 'error' : this.spontaneous ? 'background' : 'end_turn',
@@ -1415,6 +1441,7 @@ export class PiAdapter
         this.steerBoundaryListener?.();
         return;
       case 'message_start':
+        this.syncPersistedSessionFile(true);
         this.resumeWatchdog('retry');
         this.turnWatchdog.feed();
         if (e.role === 'assistant') {
@@ -1672,6 +1699,7 @@ export class PiAdapter
   }
 
   private handleMessageEnd(e: Extract<PiDecodedEventInbound, { kind: 'message_end' }>): void {
+    this.syncPersistedSessionFile(true);
     if (!this.turnActive || !e.isAssistant) return;
     const accounted = piMessageUsage(
       e.usageBuckets

@@ -163,3 +163,5 @@
 
 586. **用量模型分桶的费率变体必须单列契约（强制）**：模型家族分桶规则必须为费率不同的档位变体（如 `k3.1-pro-highspeed` 与 `k3.1-pro`、`wb/g:` 国际站与裸名国内站）各自保留独立家族规则并排在基础家族之前，严禁被基础家族正则的 `\b` 吞并后合并成一行显示「多种费率」。新增变体必须同时补家族标签与同桶 / 异桶双向回归用例。回归锚点：`src/main/usage/usageGrouping.test.ts`。
 
+604. **延迟落盘引擎的会话恢复锚点契约（强制）**：适配器只有在引擎侧会话存储（如 Pi 的 `get_state.sessionFile`）已真实落盘后才可把它上报为 `engineSessionId`，未落盘一律上报空串；延迟落盘的引擎必须在首条 user/assistant 消息落盘时补发 `session.meta`，`forkSource` 与 `isMissingResumeTarget` 必须同判据。主进程必须为每个引擎登记 `isMissingResumeTarget` 启动前预检并清掉失效锚点；恢复降级补种只在存在真实对话轮次时公告，已持交接种子（`contextSeedIsHandover`）的会话不得二次叠种，源会话仍有未投递 `contextSeed` 时 fork 必须走种子分支。回归锚点：`src/main/engine/pi/PiAdapter.test.ts`、`src/main/engine/SessionManager.seedDowngrade.test.ts`。
+

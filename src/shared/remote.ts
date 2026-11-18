@@ -1357,6 +1357,8 @@ export interface RemoteRaceRoleView {
   status?: SessionStatus;
   /** 角色会话虽回 idle，但主进程 awaitingBgDrain 或后台子代理/任务仍在运行（双端仍按运行中展示）。 */
   backgroundPending?: boolean;
+  /** 当前阶段链正在前置准备该角色回合（如二审 changesDigest 窗口），尚未向引擎发 prompt。 */
+  preparing?: boolean;
   /** 最新活动摘要（工具/正文/思考，截 60 字）；无消息缺省。 */
   activity?: string;
   /** 该角色当前阶段产物已落盘（冲线判定与桌面 RacePitWall 同口径）。 */
