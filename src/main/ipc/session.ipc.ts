@@ -1,0 +1,223 @@
+/**
+ * Session, trust, tower, outbox, and xagent IPC domain registration.
+ */
+
+import { BrowserWindow, ipcMain } from 'electron';
+import type { AnswerPermissionRequest, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
+import { IPC } from '@shared/ipc';
+import type { EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage } from '@shared/types';
+import { attachCronRail } from '../cron/rail';
+import { exportSessionLogBundle } from '../engine/sessionLogExport';
+import { exportSessionToMarkdown } from '../engine/sessionExport';
+import { notificationCenter } from '../notify/NotificationCenter';
+import type { OutboxMoveDirection } from '../outbox';
+import { trustService } from '../trust/trustService';
+import { handleIpc as handle } from '../util/ipcHandle';
+import type { IpcRegisterContext } from './types';
+
+export function registerSessionIpc({ sessions, settings, cron, apps, xagent }: IpcRegisterContext): void {
+  handle(IPC.sessionCreate, (_e, req: SessionCreateRequest) => sessions.create(req));
+  handle(IPC.trustCheck, (_e, req: TrustCheckRequest) => trustService.isTrusted(req.engine, req.cwd));
+  handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
+  handle(IPC.sessionList, () => sessions.list().filter((m) => m.derivedKind !== 'xagent'));
+  handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) => {
+    xagent?.onParentUserTurn(req.sessionId);
+    return sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin, {
+      selections: req.selections,
+      webDebugCard: req.webDebugCard,
+      raceResult: req.raceResult,
+      displayText: req.displayText,
+    }, req.ack, undefined, req.commandId);
+  });
+  handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
+  handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
+    sessions.cancelSubagents(sessionId, subagentIds),
+  );
+  handle(IPC.sessionRetryCancel, (_e, sessionId: string) => sessions.cancelAutoRetry(sessionId));
+  handle(IPC.sessionWarmUp, (_e, sessionId: string) => sessions.warmUp(sessionId));
+  handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
+    sessions.setModel(sessionId, modelId),
+  );
+  handle(IPC.sessionTakeover, (_e, sessionId: string) => sessions.takeoverSession(sessionId));
+  handle(IPC.sessionReload, (_e, sessionId: string) => sessions.reloadSession(sessionId));
+  handle(IPC.sessionAppendNote, (_e, sessionId: string, text: string) => {
+    if (typeof text !== 'string' || !text.trim()) throw new Error('invalid note text');
+    return sessions.appendSystemText(sessionId, text.slice(0, 600));
+  });
+  // 「按此计划实施」落标：主进程直写 + 广播回声（桌面此前靠消息全量回写
+  // 持久化，渲染层落盘通道已拆除）。
+  handle(IPC.sessionMarkPlanImplemented, (_e, sessionId: string, messageId: string) =>
+    sessions.markPlanImplemented(sessionId, messageId),
+  );
+  // Workflow 子代理执行过程：按需读取该 agent 的逐字转录（读盘、尾部窗口、路径校验在
+  // SessionManager 内），不随消息投影下发（体量可达 MB 级）。
+  handle(IPC.sessionWorkflowTranscript, (_e, sessionId: string, messageId: string, agentId: string) =>
+    sessions.workflowAgentTranscript(sessionId, messageId, agentId),
+  );
+  // 赛马结果卡的交付态翻案（人工放行）：主进程就地改写落库卡 + 广播回声。
+  handle(IPC.sessionRaceResultPatch, (_e, req: SessionRaceResultPatchRequest) =>
+    sessions.patchRaceResultCard(req),
+  );
+  handle(IPC.sessionSetSubagentModel, (_e, sessionId: string, engine: EngineId, slug: string, model: string) =>
+    sessions.setSubagentModel(sessionId, engine, slug, model),
+  );
+
+  handle(IPC.sessionSetEffort, (_e, sessionId: string, effort: string | null) =>
+    sessions.setEffort(sessionId, effort),
+  );
+  handle(IPC.sessionSetMode, (_e, sessionId: string, mode: PermissionMode) =>
+    sessions.setMode(sessionId, mode),
+  );
+  handle(IPC.sessionSetPlanMode, (_e, sessionId: string, active: boolean) =>
+    sessions.setPlanMode(sessionId, active),
+  );
+  handle(IPC.sessionAnswerPermission, (_e, req: AnswerPermissionRequest) => {
+    sessions.answerPermission(req.sessionId, req.requestId, req.optionId, req.note);
+    notificationCenter().markReadForRequest(req.sessionId, req.requestId);
+  });
+  handle(IPC.sessionClose, (_e, sessionId: string) => sessions.close(sessionId));
+  handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
+    sessions.rename(sessionId, title),
+  );
+  handle(IPC.sessionDelete, (_e, sessionId: string, opts?: { worktreeForce?: boolean }) =>
+    // 级联（通知→定时任务→赛马标记→会话本体）收口在应用服务层，与手机 RPC 同一实现。
+    apps.sessionLifecycle.delete(sessionId, opts),
+  );
+  handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
+  // 跨引擎后台任务台账补拉（`background.tasks` 事件只在变化时下发，切会话/
+  // 重连窗口必须能取权威快照）。会话不存在返回 null，与事件投影同形。
+  handle(IPC.sessionBackgroundTasks, (_e, sessionId: string) => sessions.backgroundTasksSnapshot(sessionId) ?? null);
+  handle(IPC.sessionSearch, (_e, req: SessionSearchRequest) => sessions.search(req));
+  handle(IPC.sessionExport, async (e, sessionId: string) => {
+    const meta = sessions.list().find((m) => m.id === sessionId);
+    if (!meta) throw new Error('Session not found');
+    return exportSessionToMarkdown(BrowserWindow.fromWebContents(e.sender) ?? undefined, meta, sessions.getMessages(sessionId));
+  });
+  handle(IPC.sessionExportLogs, async (e, sessionId: string) => {
+    const meta = sessions.list().find((m) => m.id === sessionId);
+    if (!meta) throw new Error('Session not found');
+    sessions.reportSessionIncident(sessionId, 'user-export-logs');
+    return exportSessionLogBundle(
+      BrowserWindow.fromWebContents(e.sender) ?? undefined,
+      meta,
+      sessions.getMessages(sessionId),
+      settings.get(),
+      // 运行期 wire 采集（默认关）：开启过才有；一并带走，省一次「请再导出引擎帧」往返。
+      sessions.exportRuntimeWireCapture(sessionId, 'session-log-export'),
+    );
+  });
+  // fork / 切引擎产出新会话时挂「定时任务去向」rail：源会话有绑定任务才挂，
+  // 候选是当时的任务 id 快照（原地换引擎同 id、sidechat 临时分支都不挂）。
+  handle(IPC.sessionFork, async (_e, sessionId: string, opts?: { sidechat?: boolean }) => {
+    const meta = await sessions.fork(sessionId, opts);
+    return attachCronRail(sessions, cron, meta, sessionId);
+  });
+  // 切引擎预检：纯测量（不建会话/不建 worktree），双端据此决定是否弹决策框。
+  handle(IPC.sessionEngineSwitchPlan, (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) =>
+    sessions.planEngineSwitch(sessionId, engine, opts),
+  );
+  handle(IPC.sessionForkEngine, async (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) => {
+    const meta = await sessions.forkToEngine(sessionId, engine, opts);
+    return attachCronRail(sessions, cron, meta, sessionId);
+  });
+  handle(IPC.sessionCompact, (_e, sessionId: string) => sessions.compact(sessionId));
+  handle(IPC.sessionContinue, (_e, sessionId: string) => sessions.continueTurn(sessionId));
+  handle(IPC.sessionShadowRefusal, (_e, sessionId: string) => sessions.shadowRefusalFor(sessionId));
+  handle(IPC.sessionChangesList, (_e, sessionId: string) => sessions.changesList(sessionId));
+  handle(IPC.sessionChangesDiff, (_e, sessionId: string, path: string) =>
+    sessions.changesDiff(sessionId, path),
+  );
+  handle(IPC.sessionChangesRevert, (_e, sessionId: string, path?: string, force?: boolean) =>
+    sessions.changesRevert(sessionId, path, force),
+  );
+  handle(IPC.sessionChangesAccept, (_e, sessionId: string, path?: string) =>
+    sessions.changesAccept(sessionId, path),
+  );
+  handle(IPC.sessionChangesRevertSafety, (_e, sessionId: string) => sessions.changesRevertSafety(sessionId));
+  handle(IPC.sessionChangesUndoRevert, (_e, sessionId: string) => sessions.changesUndoRevert(sessionId));
+  handle(IPC.sessionUndoPreview, (_e, sessionId: string, messageId: string) =>
+    sessions.undoPreview(sessionId, messageId),
+  );
+  handle(IPC.sessionMessageExists, (_e, sessionId: string, messageId: string) =>
+    sessions.messageExists(sessionId, messageId),
+  );
+  handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
+    sessions.undoToMessage(sessionId, messageId),
+  );
+  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string) => {
+    xagent?.onParentUserTurn(sessionId);
+    return sessions.steer(sessionId, text, attachments, messageId, displayText);
+  });
+  // 引导中撤回：只撤「已受理、尚未消费」的 steer；'consumed' 如实返回给渲染层
+  // 提示「已进入当前回合，无法撤回」（不静默删除队列项）。
+  handle(IPC.sessionCancelSteer, (_e, sessionId: string, messageId: string) =>
+    sessions.cancelSteer(sessionId, messageId),
+  );
+  handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[], userMessageId?: string) =>
+    sessions.setGoal(sessionId, objective, attachments, userMessageId),
+  );
+  handle(IPC.sessionGoalControl, (_e, sessionId: string, action: GoalControlAction) =>
+    sessions.controlGoal(sessionId, action),
+  );
+  handle(IPC.sessionSetSwarm, (_e, sessionId: string, active: boolean) =>
+    sessions.setSwarm(sessionId, active),
+  );
+  handle(IPC.sessionSetTower, (_e, sessionId: string, active: boolean, base?: string) =>
+    sessions.setTower(sessionId, active, base),
+  );
+  handle(IPC.sessionTowerSnapshot, (_e, sessionId: string) => {
+    // 补拉快照的同时补发一次在跑成员数（F4）：`tower.members` 只在计数变化时推送，
+    // 渲染层重载后内存已清空 —— 不补发则「N 在跑」显示 0，而手机端（runtime 回落）
+    // 显示正确，双端口径分裂。补发走同一事件通道，渲染层归约零分叉。
+    sessions.pushTowerMemberCount(sessionId);
+    return sessions.refreshTowerSnapshot(sessionId);
+  });
+  // 塔基准分支候选（开塔弹层下拉）。只读、无副作用 —— 刻意**不** ensureRuntime：
+  // 弹层要在用户点开关之前就摆出候选，此时引擎可能还没起。
+  handle(IPC.sessionTowerBranches, (_e, sessionId: string) =>
+    sessions.towerBranchesFor(sessionId),
+  );
+  // 当前对话实例的塔收件箱（只读投影）。同样刻意**不** ensureRuntime：
+  // 纯读盘，用户点开收件箱时引擎可能还没起。**绝不标已读**（见 shared/types 的红线）。
+  handle(IPC.sessionTowerInbox, (_e, sessionId: string) => sessions.towerInboxFor(sessionId));
+  handle(IPC.sessionMarkRead, (_e, sessionId: string) => {
+    sessions.markRead(sessionId);
+    // 会话被查看/标记已读 = 关联通知在源头上已消费，通知中心同步回显。
+    notificationCenter().markReadForSession(sessionId);
+  });
+  handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
+    // 归档不删任务：级联顺序（会话→定时任务→归档时通知置已读）收口在应用服务层。
+    apps.sessionLifecycle.archive(sessionId, archived),
+  );
+  handle(IPC.sessionSetPinned, (_e, sessionId: string, pinned: boolean) =>
+    sessions.setPinned(sessionId, pinned),
+  );
+  handle(IPC.sessionSetLocked, (_e, sessionId: string, locked: boolean) =>
+    sessions.setLocked(sessionId, locked),
+  );
+
+  // 排队队列（outbox）主进程单一真相源：渲染层加载与队列变更直达 SessionManager。
+  handle(IPC.outboxLoad, () => sessions.outboxSnapshot());
+  handle(IPC.outboxSave, (_e, outbox: Record<string, QueuedMessage[]>) => sessions.outboxReplaceAll(outbox));
+  handle(IPC.outboxEnqueue, (_e, req: OutboxEnqueueRequest) => sessions.outboxEnqueue(req));
+  handle(IPC.outboxRemove, (_e, sessionId: string, itemId: string) => sessions.outboxRemove(sessionId, itemId));
+  handle(IPC.outboxMove, (_e, sessionId: string, itemId: string, direction: OutboxMoveDirection) =>
+    sessions.outboxMove(sessionId, itemId, direction),
+  );
+  handle(IPC.outboxSteer, (_e, sessionId: string, itemId: string) => sessions.outboxSteer(sessionId, itemId));
+  handle(IPC.outboxCancelSteer, (_e, sessionId: string, itemId: string) =>
+    sessions.outboxCancelSteer(sessionId, itemId),
+  );
+
+  handle(IPC.xagentTasks, (_e, sessionId: string) => xagent?.listTasksForParent(sessionId) ?? []);
+  handle(IPC.xagentParentSignals, () => xagent?.listParentSignals() ?? {});
+  handle(IPC.xagentCancel, (_e, taskId: string, parentSessionId?: string) =>
+    xagent?.cancelTaskFromUi(taskId, parentSessionId) ?? Promise.resolve(false),
+  );
+  handle(IPC.xagentReturnDispatch, (_e, parentSessionId: string) =>
+    xagent?.dispatchPendingReturn(parentSessionId) ?? Promise.resolve({ dispatched: false, count: 0, reason: 'unavailable' }),
+  );
+  ipcMain.on(IPC.xagentComposerPresence, (_e, sessionId: string, active: boolean) => {
+    xagent?.setComposerPresence(sessionId, !!active);
+  });
+}

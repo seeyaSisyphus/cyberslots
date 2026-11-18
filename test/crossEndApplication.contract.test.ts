@@ -199,26 +199,47 @@ function checkDelegation(sf: ts.SourceFile, spec: DelegationSpec): string[] {
   return violations;
 }
 
-function checkIpcDelegations(sf: ts.SourceFile): string[] {
-  const handlers = ipcHandlers(sf);
+const IPC_DOMAIN_FILES = [
+  'src/main/ipc.ts',
+  'src/main/ipc/session.ipc.ts',
+  'src/main/ipc/engine.ipc.ts',
+  'src/main/ipc/race.ipc.ts',
+  'src/main/ipc/cron.ipc.ts',
+  'src/main/ipc/worktree.ipc.ts',
+  'src/main/ipc/extension.ipc.ts',
+  'src/main/ipc/system.ipc.ts',
+] as const;
+
+function checkIpcDelegations(input: ts.SourceFile | readonly ts.SourceFile[]): string[] {
+  const sfs = Array.isArray(input) ? input : [input];
+  const handlers = new Map<string, { node: ts.Node; sf: ts.SourceFile }>();
+  for (const sf of sfs) {
+    for (const [k, node] of ipcHandlers(sf)) {
+      handlers.set(k, { node, sf });
+    }
+  }
+  const fallbackSf = sfs[0];
+  const sSet = handlers.get('settingsSet');
+  const sArch = handlers.get('sessionSetArchived');
+  const sDel = handlers.get('sessionDelete');
   return [
-    ...checkDelegation(sf, {
+    ...checkDelegation(sSet?.sf ?? fallbackSf, {
       label: 'IPC.settingsSet',
-      handler: handlers.get('settingsSet'),
+      handler: sSet?.node,
       expectedChain: 'apps.settings.update',
       argTexts: ['rawPatch'],
       forbidden: COMMON_SIDE_EFFECTS,
     }),
-    ...checkDelegation(sf, {
+    ...checkDelegation(sArch?.sf ?? fallbackSf, {
       label: 'IPC.sessionSetArchived',
-      handler: handlers.get('sessionSetArchived'),
+      handler: sArch?.node,
       expectedChain: 'apps.sessionLifecycle.archive',
       argTexts: ['sessionId', 'archived'],
       forbidden: CASCADE_SIDE_EFFECTS,
     }),
-    ...checkDelegation(sf, {
+    ...checkDelegation(sDel?.sf ?? fallbackSf, {
       label: 'IPC.sessionDelete',
-      handler: handlers.get('sessionDelete'),
+      handler: sDel?.node,
       expectedChain: 'apps.sessionLifecycle.delete',
       argTexts: ['sessionId', 'opts'],
       forbidden: CASCADE_SIDE_EFFECTS,
@@ -351,7 +372,7 @@ function checkRemoteServiceForwarding(sf: ts.SourceFile): string[] {
 
 describe('跨端应用服务委托契约（真实源码 AST）', () => {
   it('IPC settingsSet / sessionSetArchived / sessionDelete 全部委托应用服务，且不重写公共副作用', () => {
-    expect(checkIpcDelegations(parseFile('src/main/ipc.ts'))).toEqual([]);
+    expect(checkIpcDelegations(IPC_DOMAIN_FILES.map((rel) => parseFile(rel)))).toEqual([]);
   });
 
   it('RPC updateSettings / sessionSetArchived / sessionDelete / sidechatClose 全部委托应用服务，守卫内的只读判定不受影响', () => {
@@ -430,14 +451,17 @@ describe('结构契约判据自检（反例必须红）', () => {
   });
 
   it('真实源码副本被改回旧写法时必须红（不是只测合成夹具）', () => {
-    const ipcText = sourceOf('src/main/ipc.ts');
+    const ipcText = sourceOf('src/main/ipc/system.ipc.ts');
     const mutatedIpc = ipcText.replace(
       'const { before, patch, next } = apps.settings.update(rawPatch);',
       'settings.set(rawPatch);\n    const { before, patch, next } = apps.settings.update(rawPatch);',
     );
     expect(mutatedIpc).not.toBe(ipcText);
     expect(
-      checkIpcDelegations(parseText(mutatedIpc, 'src/main/ipc.ts')).some(
+      checkIpcDelegations([
+        ...IPC_DOMAIN_FILES.filter((f) => f !== 'src/main/ipc/system.ipc.ts').map((f) => parseFile(f)),
+        parseText(mutatedIpc, 'src/main/ipc/system.ipc.ts'),
+      ]).some(
         (v) => v.includes('settingsSet') && v.includes('settings.set'),
       ),
     ).toBe(true);
