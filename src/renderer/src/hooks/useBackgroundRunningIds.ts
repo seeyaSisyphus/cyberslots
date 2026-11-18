@@ -1,5 +1,4 @@
-import { useMemo } from 'react';
-
+import { useSignatureIdSet } from '@shared-ui/hooks/useSignatureIdSet';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore } from '../store/chatStore';
 import { useXAgentStore } from '../store/xagentStore';
@@ -30,18 +29,5 @@ export function useBackgroundRunningIds(): ReadonlySet<string> {
     }
     return ids.sort().join(',');
   });
-  return useMemo(() => {
-    const ids = new Set<string>();
-    if (chatSignature) {
-      for (const id of chatSignature.split(',')) {
-        if (id) ids.add(id);
-      }
-    }
-    if (xagentSignature) {
-      for (const id of xagentSignature.split(',')) {
-        if (id) ids.add(id);
-      }
-    }
-    return ids;
-  }, [chatSignature, xagentSignature]);
+  return useSignatureIdSet(chatSignature, xagentSignature);
 }

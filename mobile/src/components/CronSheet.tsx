@@ -11,7 +11,7 @@ import { attachmentKindFor, attachmentMimeForFile, MOBILE_DOCUMENT_BASE64_MAX, M
 import { engineDisplayLabel } from '@shared/types';
 import { useT, useI18nStore } from '../i18n';
 
-import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
+import type { CronRun, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
@@ -19,8 +19,8 @@ import { BrandHero } from './BrandHero';
 import AttachmentChip from './AttachmentChip';
 import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { EnginePicker } from './EnginePicker';
-import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
-import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import { dshPresetLabel } from '@shared/dshPresets';
+import { useCronEditorController } from '@shared-ui/hooks/useCronEditorController';
 import { EngineIcon } from './EngineIcon';
 import { FolderBrowser } from './FolderBrowser';
 import { MobileSelect } from './SelectSheet';
@@ -35,7 +35,7 @@ import { SessionPickerSheet } from './cron/SessionPickerSheet';
 import { MobileCronTargetTree } from './cron/MobileCronTargetTree';
 import { RunDetailSheet } from './cron/RunDetailSheet';
 import { InterruptedCronCard } from './cron/InterruptedCronCard';
-import { cronTaskHasNoSchedule, describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
+import { cronTaskHasNoSchedule, describeCrons, describeOnce } from './cron/cronFmt';
 import { triggerImagePicker } from '../services/images';
 import { DRAFT_DOCUMENT_ACCEPT, triggerDocumentPicker } from '../services/attachments';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
@@ -722,54 +722,64 @@ function TaskForm({
   error: string;
   saving: boolean;
 }): JSX.Element {
-  // 任务类型：重复（cron 计划）/ 一次性（到点跑一回）/ 手动（仅「立即运行」触发，无计划）。
-  // 编辑态按字段初判；切换时另一套配置保留在本对象里，提交时才按 kind 剥离（与桌面同口径）。
-  const [kind, setKind] = useState<'repeat' | 'once' | 'manual'>(() => {
-    if (task.onceAt != null) return 'once';
-    const cs = task.crons?.length ? task.crons : [task.cron];
-    return cs.some((c) => c.trim()) ? 'repeat' : 'manual';
-  });
-  // 执行目标：无头运行（每次新建无头会话）/ 绑定对话（单目标=会话内任务，多目标=批量任务）。
-  // 目标列表读取合并 sessionId + sessionIds（旧单绑定兼容），编辑统一写回 sessionIds。
-  const [bindMode, setBindMode] = useState<'headless' | 'bound'>(() =>
-    task.sessionId || task.sessionIds?.length ? 'bound' : 'headless',
-  );
-  const bound = bindMode === 'bound';
-  const targets = useMemo(() => taskTargetIds(task), [task.sessionId, task.sessionIds]);
-  const setTargets = (ids: string[]): void => onChange({ ...task, sessionId: undefined, sessionIds: ids });
-  const [pickerOpen, setPickerOpen] = useState(false);
-  // 并行派发并发窗口（全局设置，记住上次值）：绑定总数不设限，机器负载由该窗口
-  // 保护；在「执行方式=并行」旁就地编辑，对所有并行任务生效。
-  const cronConc = useRemoteStore((s) => s.settings?.cronParallelConcurrency ?? 5);
-  const [concDraft, setConcDraft] = useState(String(cronConc));
-  useEffect(() => setConcDraft(String(cronConc)), [cronConc]);
-  const saveConc = (): void => {
-    const raw = concDraft.trim();
-    const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : 5;
-    setConcDraft(String(next));
-    if (next !== cronConc) void useRemoteStore.getState().updateSettings({ cronParallelConcurrency: next });
-  };
-  // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦——
-  // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
-  const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
-  const dshPresets = catalog?.dsh?.presets;
-  const crons = task.crons?.length ? task.crons : [task.cron];
-  const onceAt = task.onceAt;
-  const [atts, setAtts] = useState<CronDraftAttachment[]>(() => initCronAtts(task.attachments));
-  const attsRef = useRef(atts);
-  attsRef.current = atts;
-  const taskRef = useRef(task);
-  taskRef.current = task;
-  const [showFolder, setShowFolder] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const docInputRef = useRef<HTMLInputElement>(null);
   const settings = useRemoteStore((s) => s.settings);
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const showToast = useRemoteStore((s) => s.showToast);
   const t = useT();
-  const anyTargetArchived = targets.some((id) => archivedSessions.some((a) => a.id === id));
+  const cronConc = useRemoteStore((s) => s.settings?.cronParallelConcurrency ?? 5);
+  const dshPresets = catalog?.dsh?.presets ?? [];
+  const {
+    bindMode,
+    setBindMode,
+    bound,
+    targets,
+    setTargets,
+    pickerOpen,
+    setPickerOpen,
+    concDraft,
+    setConcDraft,
+    saveConc,
+    engineMode,
+    setEngineMode,
+    handoverMode,
+    setHandover,
+    anyTargetArchived,
+    kind,
+    switchKind,
+    targetEngine: effectiveEngine,
+    effectiveDshPreset,
+    switchHeadlessEngine,
+    switchBoundEngine,
+    applyModelSelection,
+    targetMode,
+    selectTarget,
+    targetsInvalid,
+    switchInvalid,
+    scheduleInvalid,
+    taskRef,
+    buildSubmitPayload,
+  } = useCronEditorController({
+    task,
+    onChange,
+    dshPresets,
+    dshDefaultPreset: settings?.engineDefaults?.dsh?.agentPreset,
+    workspaces,
+    archivedLookup: (id) => archivedSessions.some((a) => a.id === id),
+    cronParallelConcurrency: cronConc,
+    saveParallelConcurrency: (next) => {
+      void useRemoteStore.getState().updateSettings({ cronParallelConcurrency: next });
+    },
+    defaultOnceAt,
+  });
+  const crons = task.crons?.length ? task.crons : [task.cron];
+  const onceAt = task.onceAt;
+  const [atts, setAtts] = useState<CronDraftAttachment[]>(() => initCronAtts(task.attachments));
+  const attsRef = useRef(atts);
+  attsRef.current = atts;
+  const [showFolder, setShowFolder] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const docInputRef = useRef<HTMLInputElement>(null);
 
   // ── STT 语音识别状态机（共享 hook：与 SessionPage 同一套收尾冲刷/防丢字逻辑）──
   const promptInputRef = useRef<HTMLTextAreaElement>(null);
@@ -907,20 +917,6 @@ function TaskForm({
 
   // 模型/思考深度目录：绑定模式选「统一切换到」时跟随 switchEngine，无头任务跟随 engine。
   // （绑定模式「跟随各对话」不配置引擎/模型/思考深度，沿用各会话自身状态）。
-  const effectiveEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
-  // dsh 模式：**显示与提交共用同一解析结果**。configured 优先序 = 用户手选/编辑既有值
-  // （task.agentPreset）→ settings 默认值；两者都只在 roster 内才生效，否则取 roster
-  // isDefault → 首项。目录后到不覆盖手选，切离 dsh 一律得到 undefined（提交即清除）。
-  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined => {
-    if (!engineSupportsAgentPreset(engine)) return undefined;
-    const preferred = configured || settings?.engineDefaults?.dsh?.agentPreset;
-    // roster 未到（在途 / 拉取失败 / 该引擎段被目录预算放弃）时无法判定有效性：
-    // 原样保留已存值，绝不把既有 agentPreset 擦成空 —— 否则「编辑一个 dsh 任务、
-    // 目录还没拉到就保存」会静默把任务改成跟随默认模式，运行的模式与任务卡不符。
-    if (!dshPresets || dshPresets.length === 0) return preferred;
-    return resolveEffectiveDshPreset(dshPresets, preferred);
-  };
-  const effectiveDshPreset = dshPresetFor(effectiveEngine, task.agentPreset);
   const seg = effectiveEngine ? catalog[effectiveEngine] : undefined;
   // 段是否可用：桌面按「段不可得 → 不下发该键」的载荷契约投影，故 undefined 即
   // 「这次没拿到」（在途/失败/该引擎段被预算放弃），与「目录确实为空」是两回事。
@@ -989,97 +985,26 @@ function TaskForm({
 
   const pickModel = (id: string): void => {
     const opts = engineModels.find((m) => m.value === id)?.efforts ?? [];
-    if (task.effort && opts.length && !opts.includes(task.effort)) {
-      onChange({ ...task, modelId: id || undefined, effort: undefined });
-    } else {
-      onChange({ ...task, modelId: id || undefined });
-    }
+    applyModelSelection(id, opts);
   };
 
-  // 运行位置（仅独立任务）：无 / 工作区 / 自定义目录。
-  const targetMode = task.workspaceId && workspaces.some((w) => w.id === task.workspaceId) ? 'workspace' : task.cwd ? 'custom' : 'none';
-  const selectTarget = (val: string): void => {
-    if (val === '__custom__') onChange({ ...task, workspaceId: undefined, cwd: task.cwd || '' });
-    else onChange({ ...task, workspaceId: val || undefined, cwd: '' });
-  };
-
-  // 切引擎的上下文交接策略（仅「统一切换到」且已选引擎时有意义）：
-  // auto（缺省，值不落库）/ full-or-fail —— 与桌面 CronTask.handover 同构。
-  // 2026-09-27 用户口径「能无损则无损、不够则最大可能保留信息」：原先的
-  // `{ recent: N }`（整轮丢弃正文）已从值域删除，auto 档装不下时改为「正文全留」。
-  const handoverMode: 'auto' | 'fail' = task.handover === 'full-or-fail' ? 'fail' : 'auto';
-  const pickHandover = (mode: 'auto' | 'fail'): void => {
-    onChange({ ...task, handover: mode === 'fail' ? 'full-or-fail' : undefined });
-  };
-  /** 提交用的交接档：以**界面上当前可见的档位**为准（auto 档即缺省，不落库）。 */
-  const submitHandover = (): RemoteCronTask['handover'] => (handoverMode === 'fail' ? 'full-or-fail' : undefined);
-
-  const switchKind = (k: 'repeat' | 'once' | 'manual'): void => {
-    setKind(k);
-    if (k === 'once' && task.onceAt == null) onChange({ ...task, onceAt: defaultOnceAt(), onceAfter: task.onceAfter ?? 'disable' });
-    // 手动 → 重复：无有效 cron 时回填默认计划，CronBuilder 不接空数组。
-    if (k === 'repeat' && !crons.some((c) => c.trim())) {
-      onChange({ ...task, crons: ['0 9 * * *'], cron: '0 9 * * *' });
-    }
-  };
-
-  const repeatInvalid = kind === 'repeat' && (!crons.some((c) => c.trim()) || !crons.filter((c) => c.trim()).every(validateCronExpr));
-  const onceInvalid = kind === 'once' && (onceAt == null || (task.enabled !== false && onceAt < Date.now() - 60_000));
   // 绑定对话模式至少 1 个目标；「统一切换到」必填 switchEngine（禁保存 + 原因提示）。
-  const targetsInvalid = bound && targets.length === 0;
-  const switchInvalid = bound && engineMode === 'switch' && !task.switchEngine;
   const blockReason = targetsInvalid ? t('cronNeedTargets') : switchInvalid ? t('cronNeedSwitchEngine') : '';
-  const scheduleInvalid = kind === 'repeat' ? repeatInvalid : kind === 'once' ? onceInvalid : false;
   const hasPrompt = Boolean((task.prompt ? task.prompt.trim() : '') || (sttActive && (sttFinalText.trim() || sttInterim.trim())));
   const canSave = !saving && task.name.trim() && hasPrompt && !scheduleInvalid && !targetsInvalid && !switchInvalid;
 
   const submitPayload = (promptOverride?: string): RemoteCronTask => {
-    const currentTask = taskRef.current;
-    const promptValue = promptOverride !== undefined ? promptOverride : (currentTask.prompt ?? '');
     const attachments: RemoteCronAttachment[] = atts.map((a) =>
       a.dataBase64 && a.mime
         ? ({ name: a.name, mime: a.mime, dataBase64: a.dataBase64 } as RemoteUserAttachment)
         : (a.path ?? ''),
     );
-    const attachmentField = attachments.length ? attachments : undefined;
-    const nextCrons = crons.map((c) => c.trim()).filter(Boolean);
-    // 按 kind 剥离另一套字段（一次性/手动无 crons；重复无 onceAt/onceAfter）。
-    const scheduled: RemoteCronTask =
-      kind === 'once'
-        ? { ...currentTask, prompt: promptValue, cron: '', crons: [], onceAt, onceAfter: currentTask.onceAfter ?? 'disable', attachments: attachmentField }
-        : kind === 'manual'
-          ? { ...currentTask, prompt: promptValue, cron: '', crons: [], onceAt: undefined, onceAfter: currentTask.onceAfter ?? 'disable', attachments: attachmentField }
-          : { ...currentTask, prompt: promptValue, crons: nextCrons, cron: nextCrons[0] ?? '', onceAt: undefined, onceAfter: undefined, attachments: attachmentField };
-    // 再按执行目标模式收敛目标字段：绑定统一写 sessionIds 并清空旧 sessionId；无头剥离全部目标相关字段。
-    if (bound) {
-      return {
-        ...scheduled,
-        sessionId: undefined,
-        sessionIds: targets,
-        switchEngine: engineMode === 'switch' ? currentTask.switchEngine : undefined,
-        agentPreset: dshPresetFor(
-          engineMode === 'switch' ? currentTask.switchEngine : undefined,
-          currentTask.agentPreset,
-        ),
-        // 交接策略只在真的切引擎时才有意义：未选引擎/跟随各对话一律清除（auto 档即缺省，不落库）。
-        // 取界面可见值（含未落定的 N 草稿）——见 submitHandover 注释。
-        handover: engineMode === 'switch' && currentTask.switchEngine ? submitHandover() : undefined,
-        modelId: engineMode === 'switch' ? currentTask.modelId || undefined : undefined,
-        effort: engineMode === 'switch' ? currentTask.effort || undefined : undefined,
-        serial: currentTask.serial ? true : undefined,
-        stopOnError: currentTask.serial && currentTask.stopOnError ? true : undefined,
-      };
-    }
-    return {
-      ...scheduled,
-      sessionId: undefined,
-      sessionIds: undefined,
-      switchEngine: undefined,
-      agentPreset: dshPresetFor(currentTask.engine, currentTask.agentPreset),
-      handover: undefined,
-      serial: undefined,
-      stopOnError: undefined,
-    };
+    return buildSubmitPayload({
+      useLatestRef: true,
+      promptOverride,
+      attachmentsOverride: attachments.length ? attachments : undefined,
+      cleanRepeatCrons: true,
+    });
   };
 
   const handleSubmit = (): void => {
@@ -1174,18 +1099,7 @@ function TaskForm({
                 <EnginePicker
                   engines={engines}
                   engineId={task.switchEngine ?? ''}
-                  onSelect={(val) => {
-                    const eng = (val || undefined) as EngineId | undefined;
-                    onChange({
-                      ...task,
-                      switchEngine: eng,
-                      // 切入 dsh 即按设置默认 + roster 解析出生效值（与显示/提交同一函数）；
-                      // 切离 dsh 一律清除。
-                      agentPreset: eng === 'dsh' ? dshPresetFor('dsh', task.agentPreset) : undefined,
-                      modelId: undefined,
-                      effort: undefined,
-                    });
-                  }}
+                  onSelect={(val) => switchBoundEngine(val || undefined)}
                   agentPreset={effectiveDshPreset}
                   dshPresets={dshPresets}
                   onSelectPreset={(p) => onChange({ ...task, agentPreset: p })}
@@ -1203,7 +1117,7 @@ function TaskForm({
                           { id: 'auto', label: t('cronHandoverAuto') },
                           { id: 'fail', label: t('cronHandoverFail') },
                         ]}
-                        onChange={(m) => pickHandover(m === 'fail' ? 'fail' : 'auto')}
+                        onChange={(m) => setHandover(m === 'fail' ? 'fail' : 'auto')}
                       />
                     </div>
                     {handoverMode === 'auto' && (
@@ -1321,16 +1235,7 @@ function TaskForm({
             <EnginePicker
               engines={engines}
               engineId={task.engine}
-              onSelect={(id) => {
-                const eng = id as EngineId;
-                onChange({
-                  ...task,
-                  engine: eng,
-                  agentPreset: eng === 'dsh' ? dshPresetFor('dsh', task.agentPreset) : undefined,
-                  modelId: undefined,
-                  effort: undefined,
-                });
-              }}
+              onSelect={(id) => switchHeadlessEngine(id)}
               agentPreset={effectiveDshPreset}
               dshPresets={dshPresets}
               onSelectPreset={(p) => onChange({ ...task, agentPreset: p })}

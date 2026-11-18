@@ -8,18 +8,15 @@
  *  - 卡片上可直接「还原」回会话列表或「删除」彻底清除（二次确认）。 */
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, Check, CheckSquare, ChevronsUpDown, MessageSquare, Minus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, CheckSquare, ChevronsUpDown, MessageSquare, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { baseName, timeAgo } from '@shared/format';
 import type { SessionSummary } from '../rpc/protocol';
 import {
   compareArchivedSessions,
-  computeArchiveCleanupCutoff,
-  DEFAULT_ARCHIVE_CLEANUP_DAYS,
   deriveTriSelectionState,
-  filterExpiredArchivedSessions,
   groupArchivedByPosition,
-  toggleScopeSelection,
 } from '@shared/archiveModel';
+import { useArchiveController } from '@shared-ui/hooks/useArchiveController';
 import { projectRawKey, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -31,42 +28,12 @@ import { SearchSheet } from '../components/SearchSheet';
 import { canAdoptMobileSearch } from '@shared/searchReturn';
 import { useSearchReturnStore } from '../services/searchReturn';
 import { ArchiveCleanupSheet } from '../components/ArchiveCleanupSheet';
+import { TriStateCheckbox } from '../components/TriStateCheckbox';
 import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
 import { useI18nStore, useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useScrollRestore } from '../hooks/useScrollRestore';
-
-/** 移动端圆形多选指示器（radiobox 勾选框样式） */
-function SelectionRadiobox({
-  state,
-  onClick,
-  className = '',
-}: {
-  state: 'checked' | 'indeterminate' | 'unchecked';
-  onClick?: (e: React.MouseEvent) => void;
-  className?: string;
-}): JSX.Element {
-  return (
-    <div
-      role="checkbox"
-      tabIndex={0}
-      aria-checked={state === 'checked' ? 'true' : state === 'indeterminate' ? 'mixed' : 'false'}
-      onClick={onClick}
-      className={`flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full transition-all duration-200 active:scale-90 ${
-        state === 'checked' || state === 'indeterminate'
-          ? 'bg-accent text-white shadow-xs'
-          : 'border-[1.5px] border-line/90 bg-transparent hover:border-accent'
-      } ${className}`}
-    >
-      {state === 'checked' ? (
-        <Check size={12} strokeWidth={3} className="text-white" />
-      ) : state === 'indeterminate' ? (
-        <Minus size={12} strokeWidth={3} className="text-white" />
-      ) : null}
-    </div>
-  );
-}
 
 type ArchiveSortKey = 'archivedAt' | 'archivedAtAsc' | 'updatedAt' | 'updatedAtAsc' | 'title' | 'titleDesc';
 
@@ -636,7 +603,7 @@ const ArchivedCard = memo(function ArchivedCard({
           >
             {/* 多选模式下左侧勾选框 */}
             {selectionMode && (
-              <SelectionRadiobox
+              <TriStateCheckbox
                 state={selected ? 'checked' : 'unchecked'}
                 className="mr-0.5"
               />
@@ -817,8 +784,6 @@ export default function ArchivePage(): JSX.Element {
 
   // 按天清理与批量删除状态（对齐桌面端 ArchivedView 逻辑）
   const [cleanupSheetOpen, setCleanupSheetOpen] = useState(false);
-  const [cleanupDays, setCleanupDays] = useState(DEFAULT_ARCHIVE_CLEANUP_DAYS);
-  const [preview, setPreview] = useState(false);
   const [confirmCleanupTargets, setConfirmCleanupTargets] = useState<SessionSummary[] | null>(null);
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
   /** 批量删除流程运行态（唯一执行器）：null = 空闲，否则给出「正在处理第 current 条 / 共 total 条」。 */
@@ -909,13 +874,24 @@ export default function ArchivePage(): JSX.Element {
     return [...archivedSessions].sort((a, b) => compareArchivedSessions(a, b, opts));
   }, [archivedSessions, sortKey]);
 
-  // 动态计算截止时间戳与匹配项
-  const cutoff = useMemo(() => computeArchiveCleanupCutoff(cleanupDays), [cleanupDays]);
-  const cleanupMatches = useMemo(
-    () => filterExpiredArchivedSessions(sortedArchived, cutoff),
-    [sortedArchived, cutoff],
-  );
-  const matchCount = cleanupMatches.length;
+  const {
+    cleanupDays,
+    setCleanupDays,
+    preview,
+    setPreview,
+    cutoff,
+    cleanupMatches,
+    matchCount,
+    batchMode: selectionMode,
+    setBatchMode: setSelectionMode,
+    selectedIds,
+    setSelectedIds,
+    toggleSelectOne,
+    selectMultiple,
+    toggleSelectAll: toggleScopeSelectAll,
+    exitBatchMode,
+    triStateOf,
+  } = useArchiveController({ sessions: sortedArchived, preserveOutsideScope: false });
 
   // 预览模式：仅展示将被清理的这批会话；正常模式：展示全量归档
   const activeSessions = useMemo(
@@ -930,16 +906,12 @@ export default function ArchivePage(): JSX.Element {
   const displayedFlat = useMemo(() => {
     return activeSessions.slice(0, flatLimit);
   }, [activeSessions, flatLimit]);
-  // 批量选择状态
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [confirmBatchTargets, setConfirmBatchTargets] = useState<SessionSummary[] | null>(null);
 
   // 返回键拦截：多选模式开启时按系统返回键退出多选，不直接离开归档页
   useBackIntercept(selectionMode, () => {
     if (deleteRunningRef.current) return;
-    setSelectionMode(false);
-    setSelectedIds(new Set());
+    exitBatchMode();
   });
 
   // 删除在途拦截：系统返回只吞掉这一下，绝不离开页面、也绝不触发还原/删除动作；
@@ -952,33 +924,13 @@ export default function ArchivePage(): JSX.Element {
     return groupByProject ? activeSessions.map((s) => s.id) : displayedFlat.map((s) => s.id);
   }, [groupByProject, activeSessions, displayedFlat]);
 
-  const selectAllState = deriveTriSelectionState(allVisibleIds, selectedIds);
+  const selectAllState = triStateOf(allVisibleIds);
   const allSelected = selectAllState === 'checked';
   const someSelected = selectAllState === 'indeterminate';
 
-  const toggleSelectOne = useCallback((id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
-
-  const selectMultiple = useCallback((ids: string[], select: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (select) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }, []);
-
   const toggleSelectAll = useCallback(() => {
-    setSelectedIds((prev) => toggleScopeSelection(prev, allVisibleIds, { preserveOutsideScope: false }));
-  }, [allVisibleIds]);
+    toggleScopeSelectAll(allVisibleIds);
+  }, [toggleScopeSelectAll, allVisibleIds]);
 
   const handleBatchRestore = async (): Promise<void> => {
     if (selectedIds.size === 0 || locked) return;
@@ -994,8 +946,7 @@ export default function ArchivePage(): JSX.Element {
     }
 
     setBatchRestoring(false);
-    setSelectedIds(new Set());
-    setSelectionMode(false);
+    exitBatchMode();
 
     if (restored > 0) {
       showToast(t('archivedRestoreToast'));
@@ -1060,8 +1011,7 @@ export default function ArchivePage(): JSX.Element {
     setCleaning(null);
 
     if (kind === 'manual') {
-      setSelectedIds(new Set());
-      setSelectionMode(false);
+      exitBatchMode();
     }
 
     if (aborted) {
@@ -1309,9 +1259,11 @@ export default function ArchivePage(): JSX.Element {
             onClick={() => {
               if (locked) return;
               haptics.impact('light');
-              const next = !selectionMode;
-              setSelectionMode(next);
-              if (!next) setSelectedIds(new Set());
+              if (selectionMode) exitBatchMode();
+              else {
+                setSelectionMode(true);
+                setSelectedIds(new Set());
+              }
             }}
             disabled={locked}
             aria-label={selectionMode ? t('archivedBatchExit') : t('archivedBatchSelect')}
@@ -1597,7 +1549,7 @@ export default function ArchivePage(): JSX.Element {
                     }}
                   >
                     {selectionMode && (
-                      <SelectionRadiobox
+                      <TriStateCheckbox
                         state={groupState}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -1806,7 +1758,7 @@ export default function ArchivePage(): JSX.Element {
                 className="flex cursor-pointer select-none items-center gap-1.5 text-[12.5px] font-medium transition active:opacity-75"
                 style={{ color: 'var(--ink)' }}
               >
-                <SelectionRadiobox
+                <TriStateCheckbox
                   state={allSelected ? 'checked' : someSelected ? 'indeterminate' : 'unchecked'}
                 />
                 <span>{t('archivedBatchSelected', { n: selectedIds.size })}</span>
@@ -1857,8 +1809,7 @@ export default function ArchivePage(): JSX.Element {
                 onClick={() => {
                   if (deleting) return;
                   haptics.impact('light');
-                  setSelectionMode(false);
-                  setSelectedIds(new Set());
+                  exitBatchMode();
                 }}
                 disabled={deleting}
                 className="rounded-full border border-line bg-bg-panel px-3 py-1.5 text-[12px] text-ink-soft transition active:scale-95 disabled:opacity-50"

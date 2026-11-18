@@ -1,5 +1,4 @@
-import { useMemo } from 'react';
-
+import { useSignatureIdSet } from '@shared-ui/hooks/useSignatureIdSet';
 import { useRemoteStore } from '../store/remoteStore';
 import { useMobileXAgentStore } from '../store/xagentRemoteActions';
 
@@ -27,18 +26,5 @@ export function useBackgroundRunningIds(): ReadonlySet<string> {
     }
     return ids.sort().join(',');
   });
-  return useMemo(() => {
-    const ids = new Set<string>();
-    if (digestSignature) {
-      for (const id of digestSignature.split(',')) {
-        if (id) ids.add(id);
-      }
-    }
-    if (xagentSignature) {
-      for (const id of xagentSignature.split(',')) {
-        if (id) ids.add(id);
-      }
-    }
-    return ids;
-  }, [digestSignature, xagentSignature]);
+  return useSignatureIdSet(digestSignature, xagentSignature);
 }

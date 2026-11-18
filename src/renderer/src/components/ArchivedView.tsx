@@ -15,7 +15,6 @@ import {
   Archive,
   ArchiveRestore,
   CalendarX2,
-  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -26,7 +25,6 @@ import {
   Folder,
   Layers,
   MessageCircle,
-  Minus,
   Search,
   Sparkles,
   Trash2,
@@ -45,8 +43,8 @@ import {
   deriveTriSelectionState,
   filterExpiredArchivedSessions,
   partitionArchivedGroups,
-  toggleScopeSelection,
 } from '@shared/archiveModel';
+import { useArchiveController } from '@shared-ui/hooks/useArchiveController';
 import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
 import { useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
@@ -56,42 +54,13 @@ import { ENGINE_SHORT_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
+import { TriStateCheckbox } from './TriStateCheckbox';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
-
-/** 圆形复选指示器（未选为清爽细圈，全选为实心带勾，半选为实心带减号）。 */
-function SelectionCircle({
-  state,
-  onClick,
-  className = '',
-}: {
-  state: 'checked' | 'indeterminate' | 'unchecked';
-  onClick?: (e: React.MouseEvent) => void;
-  className?: string;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-all duration-150 ${
-        state === 'checked' || state === 'indeterminate'
-          ? 'bg-accent text-white shadow-xs'
-          : 'border border-line/80 bg-transparent hover:border-accent text-transparent'
-      } ${className}`}
-      aria-checked={state === 'checked' ? 'true' : state === 'indeterminate' ? 'mixed' : 'false'}
-    >
-      {state === 'checked' ? (
-        <Check size={10} strokeWidth={3} className="text-white" />
-      ) : state === 'indeterminate' ? (
-        <Minus size={10} strokeWidth={3} className="text-white" />
-      ) : null}
-    </button>
-  );
-}
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 const SEARCH_LIMIT = 200;
@@ -158,6 +127,24 @@ export default function ArchivedView(): JSX.Element | null {
   // 排序：默认按归档时间（最近归档在前），支持更新时间/创建时间与标题正倒序。
   const [sortMode, setSortMode] = useState<ArchiveSortMode>('archived-desc');
   const sortedArchived = useMemo(() => sortArchived(archived, sortMode), [archived, sortMode]);
+  const {
+    cleanupDays: days,
+    setCleanupDays: setDays,
+    preview,
+    setPreview,
+    cutoff,
+    cleanupMatches,
+    matchCount,
+    batchMode,
+    setBatchMode,
+    selectedIds,
+    setSelectedIds,
+    toggleSelectOne,
+    selectMultiple,
+    toggleSelectAll: toggleScopeSelectAll,
+    exitBatchMode,
+    triStateOf,
+  } = useArchiveController({ sessions: sortedArchived, preserveOutsideScope: true });
   // 全文搜索：与 GlobalSearchDialog 相同，请求主进程 sessionSearch 后按
   // archived sessionIds 过滤。标题与内容均命中同一会话时按会话聚合展示。
   const [query, setQuery] = useState('');
@@ -169,17 +156,13 @@ export default function ArchivedView(): JSX.Element | null {
   // 按天清理：手动触发（无自动删除——归档的承诺是「数据全保留」）。
   // days 默认 30；cutoff 以 updatedAt（最近活跃）为准。
   const [cleanupOpen, setCleanupOpen] = useState(false);
-  // 预览模式：列表只看「将被删除的会话」，搜索在此子集内继续 AND 过滤；
-  // 但实际删除范围始终是 matchCount 全集，搜索词不会缩小删除范围。
-  const [preview, setPreview] = useState(false);
   // 二次确认弹窗（方案 A：物理删除，不可撤销，无 undo）。
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmCount, setConfirmCount] = useState(0);
   // 「清空全部」独立确认弹窗：数量 + 不可恢复 + 可中止声明。批量高危操作不该
-  // 只靠按钮二段武装，必须有独立确认面（并在执行期就地展示进度与「停止」）。
+  // 只靠按钮二段武装直接开跑，必须有独立确认面（并在执行期就地展示进度与「停止」）。
   const [clearAllConfirmOpen, setClearAllConfirmOpen] = useState(false);
   const [clearAllCount, setClearAllCount] = useState(0);
-  const [days, setDays] = useState(DEFAULT_ARCHIVE_CLEANUP_DAYS);
   const [cleanupResult, setCleanupResult] = useState<{ deleted: number; failed: number; kept: number; aborted: boolean } | null>(null);
   // Soft keep-alive：组件本身常驻在 App 树里，关闭弹窗只是 return null，
   // 所有 useState 都还在。这里额外保存列表滚动位置，重开时恢复。
@@ -227,12 +210,6 @@ export default function ArchivedView(): JSX.Element | null {
     }
   };
 
-  const cutoff = computeArchiveCleanupCutoff(days);
-  const cleanupMatches = useMemo(
-    () => filterExpiredArchivedSessions(sortedArchived, cutoff),
-    [sortedArchived, cutoff],
-  );
-  const matchCount = cleanupMatches.length;
   // 过滤与高亮一律以已提交搜索词为准（输入框现值只是未提交的编辑态）。
   const q = committedQuery.trim().toLowerCase();
   // 输入框现值 ≠ 已提交词：结果已过时，列表变暗提示（与 GlobalSearchDialog 同口径）。
@@ -288,40 +265,16 @@ export default function ArchivedView(): JSX.Element | null {
   const toggleGroup = (key: string): void => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
-  // 批量选择模式：开启后会话左侧出现选择框，支持按项目全选与批量删除/还原。
-  const [batchMode, setBatchMode] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchRestoring, setBatchRestoring] = useState(false);
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
-
   const allFilteredIds = useMemo(() => filtered.map((s) => s.id), [filtered]);
-  const selectAllState = deriveTriSelectionState(allFilteredIds, selectedIds);
+  const selectAllState = triStateOf(allFilteredIds);
   const allSelected = selectAllState === 'checked';
   const someSelected = selectAllState === 'indeterminate';
 
-  const toggleSelectOne = useCallback((id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
-
-  const selectMultiple = useCallback((ids: string[], select: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (select) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }, []);
-
   const toggleSelectAll = useCallback(() => {
-    setSelectedIds((prev) => toggleScopeSelection(prev, allFilteredIds, { preserveOutsideScope: true }));
-  }, [allFilteredIds]);
+    toggleScopeSelectAll(allFilteredIds);
+  }, [toggleScopeSelectAll, allFilteredIds]);
 
   /** 删除流程执行器（唯一入口）——单飞闸口 + 逐条实时对账 + 进度 + 可中止。
    *  · 每条之前重查 live store：目标已不在归档态（被还原 / 被别处删掉）即跳过，
@@ -428,8 +381,7 @@ export default function ArchivedView(): JSX.Element | null {
       setConfirmOpen(false);
       setClearAllConfirmOpen(false);
       setBatchDeleteConfirmOpen(false);
-      setBatchMode(false);
-      setSelectedIds(new Set());
+      exitBatchMode();
     }
   }, [open]);
 
@@ -437,8 +389,7 @@ export default function ArchivedView(): JSX.Element | null {
   // 关闭按钮或 Esc。任一删除流程进行中连 Esc/关闭按钮也一并拦截。
   const closeModal = (): void => {
     if (deletingAny) return;
-    setBatchMode(false);
-    setSelectedIds(new Set());
+    exitBatchMode();
     setBatchDeleteConfirmOpen(false);
     setOutcome(null);
     useChatStore.setState({ archivedOpen: false });
@@ -458,8 +409,7 @@ export default function ArchivedView(): JSX.Element | null {
       return;
     }
     if (batchMode) {
-      setBatchMode(false);
-      setSelectedIds(new Set());
+      exitBatchMode();
       return;
     }
     closeModal();
@@ -617,8 +567,11 @@ export default function ArchivedView(): JSX.Element | null {
                         aria-label={batchMode ? t('archivedBatchExit') : t('archivedBatchSelect')}
                         disabled={deletingAny}
                         onClick={() => {
-                          setBatchMode(!batchMode);
-                          setSelectedIds(new Set());
+                          if (batchMode) exitBatchMode();
+                          else {
+                            setBatchMode(true);
+                            setSelectedIds(new Set());
+                          }
                         }}
                         className={`rounded-md p-1 transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 ${batchMode ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}
                       >
@@ -768,7 +721,7 @@ export default function ArchivedView(): JSX.Element | null {
                         }}
                         className={`flex select-none items-center gap-1.5 text-[11.5px] font-medium text-ink transition hover:text-accent ${deletingAny ? 'cursor-default opacity-50' : 'cursor-pointer'}`}
                       >
-                        <SelectionCircle
+                        <TriStateCheckbox
                           state={allSelected ? 'checked' : someSelected ? 'indeterminate' : 'unchecked'}
                         />
                         <span>{t('archivedBatchSelected', { n: selectedIds.size })}</span>
@@ -807,10 +760,7 @@ export default function ArchivedView(): JSX.Element | null {
                       )}
                       <button
                         type="button"
-                        onClick={() => {
-                          setBatchMode(false);
-                          setSelectedIds(new Set());
-                        }}
+                        onClick={exitBatchMode}
                         disabled={deletingAny}
                         className="rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                       >
@@ -1381,7 +1331,7 @@ function GroupBlock({
     <div className="pb-1">
       <div className="group flex items-center gap-1.5 px-2.5 pb-1 pt-3">
         {batchMode && onSelectMultiple && (
-          <SelectionCircle
+          <TriStateCheckbox
             state={groupState}
             onClick={(e) => {
               e.stopPropagation();
@@ -1510,7 +1460,7 @@ function ArchivedRow({
           className="group flex cursor-pointer items-center gap-2.5 rounded-xl border border-transparent px-3 py-2 transition hover:bg-bg-hover"
         >
           {batchMode && (
-            <SelectionCircle
+            <TriStateCheckbox
               state={selected ? 'checked' : 'unchecked'}
               onClick={(e) => {
                 e.stopPropagation();
