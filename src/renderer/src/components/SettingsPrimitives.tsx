@@ -61,10 +61,10 @@ export function Segmented({
   }, [value, options]);
 
   return (
-    <div className={`relative inline-flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel ${small ? 'p-0.5' : 'p-1'}`}>
+    <div className={`seg-track relative inline-flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel ${small ? 'p-0.5' : 'p-1'}`}>
       {pill && (
         <div
-          className="pointer-events-none absolute rounded-md bg-bg shadow-sm transition-all duration-300 ease-out"
+          className="seg-pill pointer-events-none absolute rounded-md bg-bg shadow-sm transition-all duration-200 ease-spring"
           style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
         />
       )}
@@ -72,11 +72,18 @@ export function Segmented({
         <button
           key={o.id}
           ref={(el) => { btnRefs.current[o.id] = el; }}
+          data-active={value === o.id}
           onClick={() => onChange(o.id)}
-          className={`relative rounded-md transition ${small ? 'px-2 py-0.5 text-[10.5px]' : 'px-3.5 py-1.5 text-ui'} ${value === o.id ? 'font-medium text-ink' : 'text-ink-soft hover:text-ink'
+          className={`relative rounded-md transition ${small ? 'px-2 py-0.5 text-[10.5px]' : 'px-3.5 py-1.5 text-ui'} ${value === o.id ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'
             }`}
         >
-          {o.label}
+          {/* 隐形加粗占位：预留 font-semibold 宽度，选中变粗时不再挤动相邻按钮 */}
+          <span className="grid">
+            <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">
+              {o.label}
+            </span>
+            <span className="whitespace-nowrap [grid-area:1/1]">{o.label}</span>
+          </span>
         </button>
       ))}
     </div>
