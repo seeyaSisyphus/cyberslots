@@ -29,7 +29,7 @@ import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
-import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
+import { isRaceRoleBackgroundPending, isRaceRoleLiveBusy } from '@shared/raceMemberStatus';
 import { raceRoleFinished } from '@shared/raceRoleState';
 import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
@@ -760,12 +760,11 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   });
   const auditorRunning =
     !review &&
-    // 已打断 = 阶段链已死、无回合在飞（权威态在主进程）；不看它会在会话状态未知/残留
-    // running 时把停摆的审计继续画成「运行中」。resume 会立即清该标记。
-    !race.interrupted &&
+    // 若会话在本进程仍真实在飞（starting/running/awaiting），即使 race.interrupted=true
+    // 也如实显示运行中与单角色停止按钮；未水合/空闲在 interrupted 时才收敛为 stopped。
     race.stage === 'auditing' &&
     !!auditorSessionId &&
-    isRaceSessionBusy(auditorStatus, auditorBackgroundPending);
+    isRaceRoleLiveBusy(auditorStatus, auditorBackgroundPending, race.interrupted === true);
   // 收笔宽限（与 RaceLane / RacePitWall 同策略）：回合正常收笔（status→idle）与阶段事件
   // （race.audit / 自动重审 / stage 翻转）是两条 IPC 链路，前者先到会闪一帧「已停止」。
   // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即如实显示已停止。
@@ -855,8 +854,8 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
                     </Tip>
                   )}
                   {/* 审计进行中 💬 人工补充指令入口（输入框在下方泳道内嵌展开）。
-                      与执行者泳道同语义：走 raceSendSteering 通道，引擎自行决定何时消化。 */}
-                  {auditorSessionId && (
+                      打断态下严禁开放 steer 入口（与 BuilderSection / 手机端同口径，契约 422）。 */}
+                  {auditorSessionId && !race.interrupted && (
                     <Tip content={t('raceQuickQuestion')}>
                       <button
                         onClick={() => setAuditorSteeringOpen((v) => !v)}
@@ -935,9 +934,9 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
               subtitle={subtitle}
               sessionId={race.sessions.auditor}
               tone="neutral"
-              // 与上方 auditorRunning 同闸：已打断（interrupted）时泳道不得再画
-              // 「进行中」走针 —— 否则卡头已如实「已停止」而正文仍在空转。
-              running={!review && !race.interrupted}
+              // 与上方 auditorRunning 同口径：真实在飞保持运行态，未水合/空闲在 interrupted 收敛。
+              running={!review}
+              finished={false}
               fill
               hideHeader
               borderless
@@ -986,17 +985,17 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
           onClose={() => setZoomed(false)}
         />
       )}
-      {zoomedLane && auditorSessionId && (
+      {zoomedLane && laneZoomable && auditorSessionId && (
         <LaneZoom
           title={t('raceRoleAuditor')}
           badge={t(raceRoleShortKey('auditor'))}
           subtitle={subtitle}
           sessionId={auditorSessionId}
           tone="neutral"
-          // 恒传 true：RaceLane 的 `done = finished ?? !running`，传 false 会让
-          // 「审计员已停止（idle）」被谎报成「已冲线 🏁」；真实运行/停止由会话
-          // status 判定（与卡内泳道同口径）。
+          // 恒传 true + finished=false：RaceLane 的 `done = finished ?? !running`，
+          // 避免把已停止误判为已冲线；真实运行/停止由会话 status 判定（与卡内泳道同口径）。
           running
+          finished={false}
           onClose={() => setZoomedLane(false)}
         />
       )}
@@ -1042,7 +1041,7 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       }
       onTune={building && !race.interrupted ? openTune : undefined}
       onZoom={() => setZoomed(true)}
-      sendSteering={building && builderSessionId ? sendBuilderSteering : undefined}
+      sendSteering={building && !race.interrupted && builderSessionId ? sendBuilderSteering : undefined}
     />
   );
   // done 分支直接挂在 flex-col 下，需要 self-start 防止按钮横向铺满；
