@@ -89,7 +89,8 @@
         "src/renderer/src/components/race/RaceStatusPill.render.test.tsx",
         "mobile/src/components/RaceStatusPill.render.test.tsx",
         "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
-        "mobile/src/components/RaceAuditCard.test.tsx"
+        "mobile/src/components/RaceAuditCard.test.tsx",
+        "test/parity/raceViewModelCrossEnd.test.ts"
       ],
       "scripts": []
     },

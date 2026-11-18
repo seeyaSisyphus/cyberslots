@@ -651,6 +651,56 @@ const SHARED_UI_DESKTOP_PREFIX = 'src/renderer/';
 const SHARED_UI_MOBILE_PREFIX = 'mobile/src/';
 
 /**
+ * R8（赛马读写边界，P2.3）：
+ *  1. 桌面/手机 UI 层不得直接 import `RaceGroup` / `RemoteRaceGroup`（含 `import type`，仅 store/投影/rpc 协议除外）；
+ *  2. UI 层不得值导入或调用 `isRaceRoleLiveBusy` / `raceCommandAllowed` / `raceAvailableCommands` / `deriveRacePill` / `raceMemberStatus`
+ *     （type-only `import type { RaceMemberStatus }` 允许）；
+ *  3. 赛马 UI 及两端 store 不得调用宿主交付副作用 `sendRaceResult` / `patchRaceResult`，赛马 UI 不得调用 `announceSystem`，
+ *     桌面 `raceStore.ts` 不得保留 `raceAnnounceDone*` / `raceAnnounceEliminated` 等完赛/剔除本地公告。
+ */
+const RACE_RAW_GROUP_ALLOWLIST = new Set([
+  'src/renderer/src/store/raceStore.ts',
+  'mobile/src/store/remoteStore.ts',
+  'mobile/src/store/raceSnapshotReducer.ts',
+  'mobile/src/store/raceMessageWindow.ts',
+  'mobile/src/rpc/protocol.ts',
+]);
+const RACE_FORBIDDEN_RAW_TYPES = new Set(['RaceGroup', 'RemoteRaceGroup']);
+const RACE_FORBIDDEN_DERIVE_CALLS = new Set([
+  'isRaceRoleLiveBusy',
+  'raceCommandAllowed',
+  'raceAvailableCommands',
+  'deriveRacePill',
+  'raceMemberStatus',
+]);
+const RACE_FORBIDDEN_HOST_DELIVERY_CALLS = new Set(['sendRaceResult', 'patchRaceResult']);
+const RACE_FORBIDDEN_DONE_ANNOUNCE_KEYS = new Set([
+  'raceAnnounceDoneDelivered',
+  'raceAnnounceDoneDeliveredOverride',
+  'raceAnnounceDoneUndelivered',
+  'raceAnnounceDoneAborted',
+  'raceAnnounceEliminated',
+]);
+const isDesktopRaceUiFile = (p) =>
+  p.startsWith('src/renderer/src/components/race/') ||
+  p.startsWith('src/renderer/src/components/mission/') ||
+  p.startsWith('src/renderer/src/components/sidebar/');
+const isMobileRaceUiFile = (p) =>
+  /^mobile\/src\/components\/(?:HomeRaceResumeChip|Race[^/]*)\.[cm]?[jt]sx?$/u.test(p) ||
+  p === 'mobile/src/pages/RacePage.tsx';
+const isRaceUiSurfaceFile = (p) =>
+  ((p.startsWith('src/renderer/src/') && !p.startsWith('src/renderer/src/store/')) ||
+    (p.startsWith('mobile/src/') && !p.startsWith('mobile/src/store/') && !p.startsWith('mobile/src/rpc/'))) &&
+  !RACE_RAW_GROUP_ALLOWLIST.has(p);
+const isRaceBoundaryHostCheckFile = (p) =>
+  isDesktopRaceUiFile(p) ||
+  isMobileRaceUiFile(p) ||
+  p === 'src/renderer/src/store/raceStore.ts' ||
+  p === 'mobile/src/store/remoteStore.ts' ||
+  p === 'mobile/src/store/raceSnapshotReducer.ts' ||
+  p === 'mobile/src/store/raceMessageWindow.ts';
+
+/**
  * R7-P：shared-ui 里禁止的 Node 全局。共享表现层同时进移动端打包，
  * process.env / Buffer / __dirname / global / require 一旦在模块顶层或组件里
  * 被求值，移动端（浏览器）会直接抛 ReferenceError。
@@ -1135,6 +1185,66 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
         ts.forEachChild(node, r6visit);
       };
       r6visit(sf);
+    }
+
+    // ---- R8 赛马读写边界（P2.3）
+    if (!isTest && (isRaceUiSurfaceFile(relPath) || isRaceBoundaryHostCheckFile(relPath))) {
+      const checkUiBoundary = isRaceUiSurfaceFile(relPath);
+      const checkRaceHostSide = isRaceBoundaryHostCheckFile(relPath);
+      const isStrictRaceUi = isDesktopRaceUiFile(relPath) || isMobileRaceUiFile(relPath);
+      const isRaceStore = relPath === 'src/renderer/src/store/raceStore.ts';
+      const r8visit = (node) => {
+        if (checkUiBoundary && ts.isImportDeclaration(node)) {
+          const cl = node.importClause;
+          if (cl?.namedBindings && ts.isNamedImports(cl.namedBindings)) {
+            for (const el of cl.namedBindings.elements) {
+              const orig = (el.propertyName ?? el.name).text;
+              if (RACE_FORBIDDEN_RAW_TYPES.has(orig)) {
+                violations.push(
+                  `${relPath}:${at(el)}: R8 赛马 UI 层禁止直接导入 \`${orig}\` — 请只消费权威只读投影 \`RaceViewModel\``,
+                );
+              } else if (!cl.isTypeOnly && !el.isTypeOnly && RACE_FORBIDDEN_DERIVE_CALLS.has(orig)) {
+                violations.push(
+                  `${relPath}:${at(el)}: R8 赛马 UI 层禁止值导入端外状态派生函数 \`${orig}\` — 请直接读 \`RaceViewModel\` 与 \`resolveRaceSurfaceActions\``,
+                );
+              }
+            }
+          }
+        }
+        if (ts.isCallExpression(node)) {
+          const fnName = ts.isIdentifier(node.expression)
+            ? node.expression.text
+            : ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.name)
+              ? node.expression.name.text
+              : null;
+          if (fnName) {
+            if (checkUiBoundary && RACE_FORBIDDEN_DERIVE_CALLS.has(fnName)) {
+              violations.push(
+                `${relPath}:${at(node)}: R8 赛马 UI 层禁止调用 \`${fnName}()\` 重算赛马状态 — 状态真源在主进程 RaceViewModel`,
+              );
+            }
+            if (checkRaceHostSide && RACE_FORBIDDEN_HOST_DELIVERY_CALLS.has(fnName)) {
+              violations.push(
+                `${relPath}:${at(node)}: R8 赛马 UI/Store 禁止调用宿主交付动作 \`${fnName}()\` — 成果交付与翻案统一收口在主进程 RaceManager`,
+              );
+            }
+            if (isStrictRaceUi && fnName === 'announceSystem') {
+              violations.push(
+                `${relPath}:${at(node)}: R8 赛马 UI 组件禁止调用 \`announceSystem()\` — 赛马完赛/剔除宿主公告由主进程发射`,
+              );
+            }
+          }
+        }
+        if (isRaceStore && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
+          if (RACE_FORBIDDEN_DONE_ANNOUNCE_KEYS.has(node.text)) {
+            violations.push(
+              `${relPath}:${at(node)}: R8 桌面 raceStore 禁止保留完赛/剔除本地公告键 \`${node.text}\` — 该公告已收权主进程`,
+            );
+          }
+        }
+        ts.forEachChild(node, r8visit);
+      };
+      r8visit(sf);
     }
 
     // 收集 R3 协议 parity 样本（仅成对文件）：递归跟随相对 re-export 导出声明 + 「已知名字」集合。
@@ -4869,6 +4979,33 @@ function selftest() {
   }
   if (r5GoodViolations.length) failures.push(`R5 合成正例不应报错：\n${r5GoodViolations.join('\n')}`);
 
+  // ---- R8 赛马读写边界（P2.3）
+  const r8Bad = [
+    { path: 'src/renderer/src/components/race/FakeRace.tsx', text: "import type { RaceGroup } from '@shared/race';\nexport type X = RaceGroup;\n" },
+    { path: 'mobile/src/components/RaceFake.tsx', text: "import type { RemoteRaceGroup } from '../rpc/protocol';\nexport type Y = RemoteRaceGroup;\n" },
+    { path: 'src/renderer/src/components/race/FakeDerive.tsx', text: "import { deriveRacePill } from '@shared/raceView';\nexport const d = (x: never) => deriveRacePill(x);\n" },
+    { path: 'mobile/src/pages/RacePage.tsx', text: "export const f = (s: { sendRaceResult: () => void }) => s.sendRaceResult();\n" },
+    { path: 'src/renderer/src/components/race/FakeAnnounce.tsx', text: "export const g = (b: { announceSystem: (id: string, m: string) => void }) => b.announceSystem('1', 'hi');\n" },
+    { path: 'src/renderer/src/store/raceStore.ts', text: "export const k = 'raceAnnounceDoneDelivered';\nexport const s = (b: { patchRaceResult: () => void }) => b.patchRaceResult();\n" },
+  ];
+  const r8Good = [
+    { path: 'src/renderer/src/components/race/GoodView.tsx', text: "import type { RaceViewModel } from '@shared/raceViewModel';\nexport type Good = RaceViewModel;\n" },
+    { path: 'mobile/src/pages/RacePage.tsx', text: "import type { RaceMemberStatus } from '@shared/raceMemberStatus';\nexport type M = RaceMemberStatus;\n" },
+    { path: 'src/renderer/src/store/raceStore.ts', text: "import type { RaceViewModel } from '@shared/raceViewModel';\nexport const x = (b: { announceSystem: (id: string, t: string) => void }) => b.announceSystem('s', 'raceAnnounceStarted');\nexport type V = RaceViewModel;\n" },
+    { path: 'mobile/src/store/remoteStore.ts', text: "import type { RemoteRaceGroup } from '../rpc/protocol';\nexport type R = RemoteRaceGroup;\n" },
+    { path: 'src/renderer/src/components/race/FakeRace.test.tsx', text: "import type { RaceGroup } from '@shared/race';\nexport type T = RaceGroup;\n" },
+  ];
+  const r8BadViolations = checkSources(r8Bad);
+  const r8GoodViolations = checkSources(r8Good);
+  // r8Bad[2] triggers both import & call = 2 violations; r8Bad[5] has key + call = 2 violations => total 8
+  const expectedR8Bad = 8;
+  const r8Checked = r8Bad.length;
+  const r8GoodChecked = r8Good.length;
+  if (r8BadViolations.length !== expectedR8Bad) {
+    failures.push(`R8 合成违例应命中 ${expectedR8Bad} 条，实际 ${r8BadViolations.length} 条：\n${r8BadViolations.join('\n')}`);
+  }
+  if (r8GoodViolations.length) failures.push(`R8 合成正例不应报错：\n${r8GoodViolations.join('\n')}`);
+
   // R3 协议投影样本（需成对文件，单独一组）。
   // 第二条链路（@shared/types ⇄ protocol）的文件也得在场，否则 requireParityPairs 的
   // 「缺文件即失效」会替下面每个用例多报一条，把预期数全带偏。
@@ -6967,6 +7104,8 @@ function selftest() {
     ['R7-C', r7cChecked, 72],
     ['R7-C 正例', r7cGoodChecked, 4],
     ['R7 真实仓库', r7realChecked, 8],
+    ['R8', r8Checked, 6],
+    ['R8 正例', r8GoodChecked, 5],
   ]) {
     if (actual < minimum) {
       failures.push(`${label} 自检用例数量 ${actual} < 基线 ${minimum}（反例被删减，门禁可能已失去敏感度）`);
@@ -6983,7 +7122,7 @@ function selftest() {
       `R7-P ${r7pChecked} 条反例命中（相对逃逸 / @shared 穿越 / require·module.require·eval / Node 全局 __dirname·__filename·process·Buffer·global / globalThis 点·方括号 / 顶层副作用 setInterval·fetch·new Audio·static block·class 表达式·class heritage 值位置·纯方法链回调体·标准库同步回调位（JSON.parse·JSON.stringify·Object.groupBy·Array.fromAsync）与未知回调标识符·装饰器·enum·namespace·export default / electron / node 内置 / fixed / antigravity / title）+ ${r7pGoodChecked} 条正例无误报（含类型位置、interface heritage、局部同名绑定、纯方法链与合法相对导入、标准库回调白名单/本地纯函数）/ ` +
       `R7-D ${r7dChecked} 条方向倒置命中（相对路径 / @shared 穿越 / require / preload / shared）+ ${r7dGoodChecked} 条正例无误报 / ` +
       `R7-W ${r7wChecked} 项包装器判据（反例命中 + 公开别名/default 绑定身份 + default 导出语义 + 合法薄别名/star-only/类型转发正例：绑定身份 type-only·别名·本地旧实现·namespace 注释·export * 遮蔽 / 未导出 / 小件整份复制 / 预算硬上限 / 缺字段 / 三端 .. 穿越 / 目录缺失）/ ` +
-      `R7-C ${r7cChecked} 项接线判据（electron/mobile/vitest alias 组合求值、两处 tailwind 与两处 tsconfig 的 .. 穿越/首条映射、hooks/mobile/fadeMasks/coverage/ui 结构判定与重复键/诱饵数组/不可达 test/bogus join 首参、PKG_ROOT·ROOT 求值到仓库根、package.json 换行顺序执行与整条命令退出码传播、run-gates cmd/args、fail-closed）+ 真实仓库 ${r7realChecked} 项（接线/目录/注册表/主入口聚合与可失败性自检）/ R1-R6 正例 ${good.length + parityGood.length + 1 + r4Good.length + r5Good.length + r7pGoodChecked + r7dGoodChecked} 条无误报（R7 正例已计入各分项））`,
+      `R7-C ${r7cChecked} 项接线判据（electron/mobile/vitest alias 组合求值、两处 tailwind 与两处 tsconfig 的 .. 穿越/首条映射、hooks/mobile/fadeMasks/coverage/ui 结构判定与重复键/诱饵数组/不可达 test/bogus join 首参、PKG_ROOT·ROOT 求值到仓库根、package.json 换行顺序执行与整条命令退出码传播、run-gates cmd/args、fail-closed）+ 真实仓库 ${r7realChecked} 项（接线/目录/注册表/主入口聚合与可失败性自检）/ R8 ${r8BadViolations.length} 条边界违例命中 + ${r8GoodChecked} 条正例无误报 / R1-R6 正例 ${good.length + parityGood.length + 1 + r4Good.length + r5Good.length + r7pGoodChecked + r7dGoodChecked} 条无误报（R7 正例已计入各分项））`,
   );
 }
 

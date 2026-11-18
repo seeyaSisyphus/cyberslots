@@ -22,6 +22,7 @@
   "include": [
     "streamKernel.imports.test.ts",
     "transcriptCrossEnd.parity.test.tsx",
+    "parity/raceViewModelCrossEnd.test.ts",
     // 跨端应用服务结构契约：AST 读真实 ipc/rpcHandler/index/remoteService 源码。
     "crossEndApplication.contract.test.ts",
     // 跨平台结构契约：校验定向清单、package/gates/CI 接线、叶子无 electron 与自启动门面。
