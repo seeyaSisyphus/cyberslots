@@ -190,7 +190,33 @@ export type { EngineHandoverReceipt } from './session/sessionTypes';
 export { WorkspaceMissingError, projectMetasForBroadcast } from './session/sessionTypes';
 export type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
 
+export interface SessionManagerClock {
+  now(): number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
+export interface AdapterFactoryContext {
+  meta: SessionMeta;
+  sink: (event: EngineEvent) => void;
+  resumeSessionId?: string;
+  startupFacts?: MessageStartupFacts;
+  adapterEpoch: number;
+}
+
+export interface SessionManagerOptions {
+  adapterFactory?: (
+    engine: EngineId,
+    sessionId: string,
+    ctx: AdapterFactoryContext,
+  ) => FacetedEngineAdapter | Promise<FacetedEngineAdapter>;
+  clock?: SessionManagerClock;
+  idGenerator?: () => string;
+}
+
 export class SessionManager {
+  private readonly nowMs: () => number;
+  private readonly nextId: () => string;
   private readonly persistenceCoordinator: SessionPersistenceCoordinator;
   private readonly usageLedgerCoordinator: SessionUsageLedgerCoordinator;
   private readonly usageRuntimeCoordinator: SessionUsageRuntimeCoordinator;
@@ -687,8 +713,11 @@ export class SessionManager {
     private readonly dshHost: DshServerHost,
     private readonly dshCatalog: DshCatalogService,
     private readonly directUsage: DirectUsageRecorder,
+    private readonly options: SessionManagerOptions = {},
   ) {
     const smRef = this;
+    this.nowMs = options.clock ? () => options.clock!.now() : Date.now;
+    this.nextId = options.idGenerator ?? randomUUID;
     this.userDataDir = app.getPath('userData');
     // dsh 宿主是**单连接多逻辑流**：采集必须按帧里的 sessionId 路由到会话采集器，
     // 路由不到就丢（见 runtimeWire/sessionRoute.ts）。tap 常驻但只在有采集器时落帧。
@@ -734,8 +763,8 @@ export class SessionManager {
         const s = this.sessions.get(sessionId);
         return !!s && (s.meta.status === 'running' || s.meta.status === 'awaiting' || this.isDispatching(sessionId));
       },
-      now: () => Date.now(),
-      newId: () => randomUUID(),
+      now: () => this.nowMs(),
+      newId: () => this.nextId(),
     });
     this.outbox = new OutboxStore({
       filePath: join(this.userDataDir, 'outbox.json'),
@@ -760,7 +789,7 @@ export class SessionManager {
       cancelSteer: (...args) => this.cancelSteer(...args),
       setGoal: (...args) => this.setGoal(...args),
       onQueueConsumed: (sessionId, item) => this.onQueueConsumed?.(sessionId, item),
-      newId: () => randomUUID(),
+      newId: () => this.nextId(),
     });
     // steer 待回显台账的 host 全部晚绑定：sessions 表在构造后填充，forward 也
     // 会被测试替换；审计走注入回调，模块不持有 compatAudit 单例。
@@ -1148,6 +1177,9 @@ export class SessionManager {
       clearTurnOrdering: () => this.turnOrdering.clearAll(),
       resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
     });
+    if (this.options.adapterFactory) {
+      Object.defineProperty(this.runtimeLifecycle, 'lastSpawnAt', { get: () => 0, set: () => undefined });
+    }
     this.subagentCoordinator = new SessionSubagentCoordinator({
       sessions: this.sessions,
       settings: this.settings,
@@ -2652,7 +2684,7 @@ export class SessionManager {
   }
 
   private evaluateLongSilenceInvariants(): void {
-    const now = Date.now();
+    const now = this.nowMs();
     for (const s of this.sessions.values()) {
       if (!s.adapter || s.meta.status !== 'idle') continue;
       if (now - s.adapterLastUsedAt < 10 * 60_000) continue;
@@ -2789,7 +2821,7 @@ export class SessionManager {
   }
 
   readonly outbox: OutboxStore;
-  readonly commandCausality = new CommandCausalityTracker();
+  readonly commandCausality = new CommandCausalityTracker(() => this.nowMs(), () => this.nextId());
   private readonly queueCoordinator: SessionQueueCoordinator;
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO */
@@ -2987,13 +3019,13 @@ export class SessionManager {
     const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
     const doneMsg: UnifiedMessage = {
       kind: 'system',
-      id: randomUUID(),
+      id: this.nextId(),
       turnId: -1,
       text:
         lang === 'zh'
           ? `🎯 Goal「${objective}」执行完成 · 用时 ${formatGoalDuration(timeUsedSeconds, 'zh')}`
           : `🎯 Goal "${objective}" completed · took ${formatGoalDuration(timeUsedSeconds, 'en')}`,
-      createdAt: Date.now(),
+      createdAt: this.nowMs(),
     };
     const status = this.sessions.get(sessionId)?.meta.status;
     if (status === 'running' || status === 'awaiting') {
@@ -3035,7 +3067,7 @@ export class SessionManager {
           : r.key === 'bgNoticeDoneMany' ? `Background tasks finished: ${r.params.names} (${r.params.count} total); their results will continue in a follow-up turn.`
           : `${r.params.count} background tasks finished; their results will continue in a follow-up turn.`;
     const notice: BgDoneNotice = { type: 'bgDone', names: buf.names.slice(0, BG_NOTICE_MAX_NAMES), count: buf.count };
-    this.deliverSessionSystemNote(sessionId, { kind: 'system', id: randomUUID(), turnId: -1, text, notice, createdAt: Date.now() });
+    this.deliverSessionSystemNote(sessionId, { kind: 'system', id: this.nextId(), turnId: -1, text, notice, createdAt: this.nowMs() });
   }
 
   private async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
@@ -3069,7 +3101,7 @@ export class SessionManager {
    *  落盘 + noteAppended 回声，手机端经 remoteService invalidate 重拉可见。 */
   async appendSystemText(sessionId: string, text: string): Promise<void> {
     const s = this.require(sessionId);
-    const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text, createdAt: Date.now() };
+    const note: UnifiedMessage = { kind: 'system', id: this.nextId(), turnId: -1, text, createdAt: this.nowMs() };
     await this.appendSystemNote(s.meta.id, note);
   }
 
@@ -3387,8 +3419,17 @@ export class SessionManager {
    *  本适配器的 sink 绑定这个号，之后会话只要推进 epoch（close/rehome/suspend/
    *  CLI 升级/engine-exited），它的任何帧都会在 onEngineEvent 入口被丢弃。 */
   private async buildAdapter(meta: SessionMeta, resumeSessionId?: string, startupFacts?: MessageStartupFacts, adapterEpoch = 0): Promise<FacetedEngineAdapter> {
-    const settings = this.settings.get();
     const sink = this.adapterEventSink(meta.id, adapterEpoch);
+    if (this.options.adapterFactory) {
+      const injected = await this.options.adapterFactory(meta.engine, meta.id, { meta, sink, resumeSessionId, startupFacts, adapterEpoch });
+      asSteerBoundaryNotifying(injected)?.setSteerBoundaryListener(() => {
+        if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) {
+          this.turnOrdering.noteSteerBoundary(meta.id);
+        }
+      });
+      return injected;
+    }
+    const settings = this.settings.get();
     const extraRoots = this.extraRootsOf(meta.id);
     const builtinMcp = collectBuiltinMcp(this.builtinMcpProviders.values(), {
       sessionId: meta.id,
@@ -3650,17 +3691,9 @@ export class SessionManager {
     return s;
   }
 
-  /** 刷新该会话自身的 updatedAt 后落盘 —— 仅限真实对话活动（prompt 派发、
-   *  回合开跑/结束）调用；置顶/锁定/归档/已读/重命名/模型/思考/权限/工作区/
-   *  切引擎等展示态与配置操作一律直接 persistMetas()，绝不刷「最近活动时间」。
-   *  只刷本体：fork / 切引擎子分支的活动不再沿 parentId 链物理改写祖先的
-   *  updatedAt —— 「最近活动时间」属于真实发生对话的那个会话，父卡片不该
-   *  显示「刚刚」（旧实现整链覆写导致父卡时间失真并顶到「已完成」列首）。
-   *  排序期的家族冒泡（computeFamilyTimestamps，list() / search() / 托盘）
-   *  负责让有新进展的分支所在整棵树浮到顶层，父级自身时间保持真实。
-   *  渲染层 chatStore 同规则镜像。 */
+  /** 刷新该会话自身的 updatedAt 后落盘（排序期家族冒泡由 computeFamilyTimestamps 承载）。 */
   private touch(meta: SessionMeta): void {
-    meta.updatedAt = Date.now();
+    meta.updatedAt = this.nowMs();
     this.persistMetas();
   }
 

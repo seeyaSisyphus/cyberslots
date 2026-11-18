@@ -28,12 +28,20 @@ import { automatedPromptBlockedError } from '../infra/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
-import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
+import { RaceOrchestrator, type RaceClock, type RaceOrchestratorOptions, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
 import { buildRaceContextSnapshot, isPlanningRole, parseRaceContextRecipe, rebindRaceContextSnapshot, sliceInheritedHistory } from '@shared/raceContext';
 import { RaceHistoryStore } from './raceHistoryStore';
 import { randomUUID } from 'node:crypto';
+
+export type { RaceClock };
+
+export interface RaceManagerOptions extends RaceOrchestratorOptions {
+  settleMsOverride?: number;
+  verifyMsOverride?: number;
+  bgDrainMaxWaitMs?: number;
+}
 
 /** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
  *   · `omp`（ACP）：engineSessionId 就是引擎会话 id，直接用；
@@ -85,18 +93,26 @@ export class RaceManager implements RaceSessionHost {
     () => join(app.getPath('userData'), 'races.json'),
     (role) => this.defaultEngineFor(role),
   );
+  private readonly nowMs: () => number;
+  private readonly nextId: () => string;
 
-  constructor(private readonly sessions: SessionPort, private readonly settings: SettingsStore) {
+  constructor(
+    private readonly sessions: SessionPort,
+    private readonly settings: SettingsStore,
+    private readonly options: RaceManagerOptions = {},
+  ) {
+    this.nowMs = options.clock ? () => options.clock!.now() : Date.now;
+    this.nextId = options.idGenerator ?? randomUUID;
     const { groups: persisted, needsWrite, authoritative } = this.repo.load(new Set(this.sessions.list().map((s) => s.id)));
     // 只有成功解析 races.json 才允许清理；文件缺失/损坏都不是「全部已删除」的授权。
     if (authoritative) {
-      const now = Date.now();
+      const now = this.nowMs();
       const retained = new Set(persisted.filter((g) => g.stage !== 'done' || now - g.updatedAt <= RACE_SNAPSHOT_RETAIN_MS).map((g) => g.id));
       for (const raceId of this.historyStore.retain(retained)) {
         this.historyCache.delete(raceId);
       }
     }
-    this.orchestrator = new RaceOrchestrator(this, persisted);
+    this.orchestrator = new RaceOrchestrator(this, persisted, options);
     this.backfillBuilderLinks(persisted);
     // 历史赛马角色会话的宿主家族挂接补齐（2026-09-25 前的数据没有 parentId，
     // 角色会话活动顶不起宿主行的「最近更新」排序）。幂等：只补尚无挂接者。
@@ -132,7 +148,7 @@ export class RaceManager implements RaceSessionHost {
   }
 
   create(req: RaceCreateRequest): RaceGroup {
-    const id = randomUUID();
+    const id = this.nextId();
     const recipe = req.contextRecipe ? parseRaceContextRecipe(req.contextRecipe) : undefined;
     if (req.contextRecipe && !recipe) throw new Error(L('上下文选择格式无效。', 'Invalid race context recipe.'));
     const hasSnapshotRole = Object.entries(req.roles).some(([role, cfg]) => !!cfg && isPlanningRole(role as RaceRole));
@@ -421,13 +437,15 @@ export class RaceManager implements RaceSessionHost {
     // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
     // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
     const engine = this.sessions.engineRef(sessionId)?.engine;
-    const settleMs = engine ? engineTurnSettleQuietMs(engine) : 2000;
+    const settleMs = this.options.settleMsOverride ?? (engine ? engineTurnSettleQuietMs(engine) : 2000);
     return settleEngineTurn({
       sessionId,
       subscribe: (sid, fn) => this.sessions.subscribe(sid, fn),
       automatedPromptBlockingStatus: (sid) => this.sessions.automatedPromptBlockingStatus(sid),
       pendingAccountRecovery: (sid) => this.sessions.pendingAccountRecovery?.(sid),
       settleMs,
+      verifyMs: this.options.verifyMsOverride,
+      clock: this.options.clock,
       logScope: 'race',
       expectedCommandId,
       commandIdForTurn: (turnId) => this.sessions.commandIdForTurn(sessionId, turnId),
@@ -498,7 +516,7 @@ export class RaceManager implements RaceSessionHost {
     // 顺序不能反：裸 `deepseek-flash` 在内置表有价时，`wb/g:deepseek-flash`
     // 的用户定制价也必须优先，而不是被内置价抢先短路。
     const table = pricingTable();
-    const now = Date.now();
+    const now = this.nowMs();
     const cnyRate = this.settings.get().cnyRate;
     const lookupEntry = (modelKey: string) => {
       if (!modelKey) return undefined;
@@ -555,11 +573,13 @@ export class RaceManager implements RaceSessionHost {
 
   private markBgDrain(sessionId: string, onTimeout: () => void, onCancel?: () => void): void {
     if (this.awaitingBgDrain.has(sessionId)) return;
-    const timer = setTimeout(() => {
+    const schedule = this.options.clock?.setTimeout ?? setTimeout;
+    const maxWait = this.options.bgDrainMaxWaitMs ?? BG_DRAIN_MAX_WAIT_MS;
+    const timer = schedule(() => {
       this.awaitingBgDrain.delete(sessionId);
       this.syncBgDrainOnGroup(sessionId, false);
       onTimeout();
-    }, BG_DRAIN_MAX_WAIT_MS);
+    }, maxWait);
     this.awaitingBgDrain.set(sessionId, { timer, onCancel });
     this.syncBgDrainOnGroup(sessionId, true);
     log.info('race', 'role turn withheld pending background drain', { sessionId });
@@ -569,7 +589,8 @@ export class RaceManager implements RaceSessionHost {
   private unmarkBgDrain(sessionId: string, emitEvent = true): boolean {
     const entry = this.awaitingBgDrain.get(sessionId);
     if (!entry) return false;
-    clearTimeout(entry.timer);
+    const cancel = this.options.clock?.clearTimeout ?? clearTimeout;
+    cancel(entry.timer);
     this.awaitingBgDrain.delete(sessionId);
     this.syncBgDrainOnGroup(sessionId, false, emitEvent);
     return true;
@@ -614,7 +635,7 @@ export class RaceManager implements RaceSessionHost {
       this.clearAwaitingBgDrain(raceId);
       this.linkBuilderToHost(raceId);
     }
-    const envelope: RaceEventEnvelope = { raceId, event, ts: Date.now() };
+    const envelope: RaceEventEnvelope = { raceId, event, ts: this.nowMs() };
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.raceEvent, envelope);
     }

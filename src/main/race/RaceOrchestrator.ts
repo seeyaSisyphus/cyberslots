@@ -138,6 +138,20 @@ export interface RaceSessionHost {
 
 const DEFAULT_MAX_REPAIR = 3;
 
+export interface RaceClock {
+  now(): number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
+export interface RaceOrchestratorOptions {
+  clock?: RaceClock;
+  idGenerator?: () => string;
+  emptyTextRetryDelayMs?: number;
+  auditEmptyDiffRecheckMs?: number;
+  retryBackoffBaseMs?: number;
+}
+
 /** 单轮审计的尝试上限（含首次）：审计员未产出可执行裁决时整体重审一次，
  *  仍不可执行才停等人工。重审不消耗 repairRound —— 空转的应该是审计员
  *  而不是修复配额。 */
@@ -165,16 +179,45 @@ export class RaceOrchestrator {
   /** 赛马计时/用量记账叶子（契约 448：状态所有权唯一）：`g.stageAt` 与
    *  `g.stats` 的写权只在 tracker，本类不得再直接赋值。 */
   private readonly tracker: RaceStatsTracker;
+  private readonly clock?: RaceClock;
+  private readonly nextId: () => string;
+  private readonly emptyTextRetryDelayMs: number;
+  private readonly auditEmptyDiffRecheckMs: number;
+  private readonly retryBackoffBaseMs: number;
 
-  constructor(private readonly host: RaceSessionHost, persisted?: RaceGroup[]) {
+  constructor(private readonly host: RaceSessionHost, persisted?: RaceGroup[], options: RaceOrchestratorOptions = {}) {
+    const {
+      clock,
+      idGenerator = randomUUID,
+      emptyTextRetryDelayMs = 1500,
+      auditEmptyDiffRecheckMs = 5000,
+      retryBackoffBaseMs = 1500,
+    } = options;
+    this.clock = clock;
+    this.nextId = idGenerator;
+    this.emptyTextRetryDelayMs = emptyTextRetryDelayMs;
+    this.auditEmptyDiffRecheckMs = auditEmptyDiffRecheckMs;
+    this.retryBackoffBaseMs = retryBackoffBaseMs;
     for (const g of persisted ?? []) this.groups.set(g.id, g);
-    this.tracker = new RaceStatsTracker({
-      emit: (raceId, event) => this.host.emit(raceId, event),
-      touch: (g) => this.touch(g),
-    });
+    this.tracker = new RaceStatsTracker(
+      {
+        emit: (raceId, event) => this.host.emit(raceId, event),
+        touch: (g) => this.touch(g),
+      },
+      { now: () => this.nowMs() },
+    );
     // 持久化的 stageAt 属于上一进程的计时窗，重启后本进程没有在飞回合 → 一律清空
     // （口径：只算 AI 跑的时间，停机与人工处理时段都不计）。理由详见 tracker.resetAll。
     this.tracker.resetAll(this.groups.values());
+  }
+
+  private nowMs(): number {
+    return this.clock?.now() ?? Date.now();
+  }
+
+  private sleepMs(ms: number): Promise<void> {
+    const { setTimeout: set = setTimeout } = this.clock ?? {};
+    return new Promise((r) => set(r, ms));
   }
 
   list(): RaceGroup[] {
@@ -217,9 +260,9 @@ export class RaceOrchestrator {
 
   /** Start a new race: create the record and kick off planning. */
   create(req: RaceCreateRequest): RaceGroup {
-    const now = Date.now();
+    const now = this.nowMs();
     const g: RaceGroup = {
-      id: req.id ?? randomUUID(),
+      id: req.id ?? this.nextId(),
       prompt: req.prompt,
       attachments: req.attachments?.length ? req.attachments : undefined,
       cwd: req.cwd,
@@ -1125,7 +1168,7 @@ export class RaceOrchestrator {
       // 慢热引擎的收尾 flush 可能晚于交卷判定（turn.ended + 静默窗）——
       // 空产物先宽限复读再判异常，避免「只是慢」被误报成「未产出内容」。
       for (let recheck = 0; recheck < 2 && !out.trim(); recheck++) {
-        await new Promise((r) => setTimeout(r, 1500));
+        await this.sleepMs(this.emptyTextRetryDelayMs);
         if (g.eliminated?.includes(role)) return; // 宽限期间被剔除 → 静默退场
         out = this.host.transcript(sessionId);
       }
@@ -1393,7 +1436,7 @@ export class RaceOrchestrator {
       // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
       // （有耗时），先宽限一拍再取一次，避免把采集延迟误当成未实施。
       log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
-      await new Promise((r) => setTimeout(r, 5000));
+      await this.sleepMs(this.auditEmptyDiffRecheckMs);
       if (this.stale(g, myGen)) return;
       digest = await this.host.changesDigest(builderId);
       if (this.stale(g, myGen)) return;
@@ -1478,7 +1521,7 @@ export class RaceOrchestrator {
   private async runRepair(g: RaceGroup, trigger: RaceAuditResult): Promise<void> {
     const myGen = this.gen.get(g.id) ?? 0;
     g.repairRound += 1;
-    const entry: RaceRepairRound = { round: g.repairRound, trigger, startedAt: Date.now() };
+    const entry: RaceRepairRound = { round: g.repairRound, trigger, startedAt: this.nowMs() };
     g.repairHistory = [...(g.repairHistory ?? []), entry];
     // setStage 内部会 touch 持久化（含刚落的台账）并广播 race.stage。
     this.setStage(g, 'repairing');
@@ -1501,7 +1544,7 @@ export class RaceOrchestrator {
     // 回显气泡 id 预生成并交给 host：回看据此把本轮修复切出来（只传首试，
     // 重试改发「↻ 已按相同指令重试」标记，不该复用同一 id —— 消息 id 在
     // 主进程按 put 折叠，同 id 二次到达会落成两条同 id 消息）。
-    const echoId = randomUUID();
+    const echoId = this.nextId();
     entry.builderMessageId = echoId;
     entry.decision = undefined;
     entry.endedAt = undefined;
@@ -1532,7 +1575,7 @@ export class RaceOrchestrator {
     }
     const parsed = parseRepairDecision(out);
     entry.decision = parsed.decision;
-    entry.endedAt = Date.now();
+    entry.endedAt = this.nowMs();
     this.touch(g);
     this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory! });
     return parsed;
@@ -1558,7 +1601,7 @@ export class RaceOrchestrator {
     // 一条，使恢复与回看都拿得到触发报告。issues 为空说明不是真 FAIL。
     const audit = g.audit;
     if (!audit || audit.passed || audit.issues.length === 0) return undefined;
-    const entry: RaceRepairRound = { round: g.repairRound, trigger: audit, startedAt: Date.now() };
+    const entry: RaceRepairRound = { round: g.repairRound, trigger: audit, startedAt: this.nowMs() };
     g.repairHistory = [entry];
     this.touch(g);
     this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory });
@@ -1640,13 +1683,14 @@ export class RaceOrchestrator {
    *  attachments 随完整指令首发；若确定未送达则随原任务重发。引擎已接收后的
    *  续跑回合已有原图，不再重复夹带。 */
   private waitRetry(sessionId: string, delayMs: number): Promise<void> {
+    const { setTimeout: set = setTimeout, clearTimeout: clear = clearTimeout } = this.clock ?? {};
     return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = set(() => {
         this.retryWaits.delete(sessionId);
         resolve();
       }, delayMs);
       this.retryWaits.set(sessionId, (userStopped = false) => {
-        clearTimeout(timer);
+        clear(timer);
         this.retryWaits.delete(sessionId);
         reject(new Error(userStopped ? L('已手动停止该角色回合', 'Role turn stopped manually') + USER_STOP_FLAG : 'superseded'));
       });
@@ -1669,7 +1713,7 @@ export class RaceOrchestrator {
         // 只有确定未送达才重发完整任务与附件；已在引擎侧中断才走 continue。
         redeliverOriginal = isNotDeliveredError(err);
         try {
-          await this.waitRetry(sessionId, 1500 * attempt);
+          await this.waitRetry(sessionId, this.retryBackoffBaseMs * attempt);
         } catch (waitErr) {
           // cancel/restart 已收官或换代时，退避拒绝一律只走 superseded 静默退场，
           // 不得把 aborted 的终态重新写成「角色手动停止」的错误横幅。
@@ -1698,7 +1742,7 @@ export class RaceOrchestrator {
       closeTurnWindow();
     };
     return new Promise<string>((resolve, reject) => {
-      const commandId = randomUUID();
+      const commandId = this.nextId();
       const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd, costPartial) => {
         this.pendingTurns.delete(sessionId);
         off();
@@ -1831,7 +1875,7 @@ export class RaceOrchestrator {
   }
 
   private touch(g: RaceGroup): void {
-    g.updatedAt = Date.now();
+    g.updatedAt = this.nowMs();
     this.host.persist(this.list());
   }
 
