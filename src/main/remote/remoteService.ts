@@ -22,21 +22,14 @@ import { hostname } from 'node:os';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
-import { planModeSupported, type AppSettings, type EngineEventEnvelope, type EngineId, type NotificationCenterItem, type PartialEngineMap, type SessionMeta } from '@shared/types';
-import { mergedSubagentRoles } from '@shared/subagentPresets';
-import { subagentCapability } from '@shared/subagentCapabilities';
+import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, PartialEngineMap, SessionMeta } from '@shared/types';
 import { hiddenModelSlugs } from '@shared/modelCatalog';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import {
   MainEnvelopeSequencer,
-  advanceEnvelopeCursor,
-  envelopeCursorKey,
-  isSequenceStale,
   type EnvelopeCursor,
 } from '@shared/envelopeSequence';
 import {
-  applyRuntimeFoldPatch,
-  foldSessionRuntime,
   type SessionRuntimeFoldState,
 } from '@shared/sessionRuntimeFold';
 import {
@@ -65,7 +58,6 @@ import { encodeScreencastBinary, screencastHeaderFromFrame } from '@shared/scree
 import { IPC } from '@shared/ipc';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
-import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { CronService } from '../cron/CronService';
@@ -78,17 +70,27 @@ import { getDeviceMonitor } from '../system/deviceMonitor';
 export { projectRemoteBackgroundTasks };
 import { log } from '../log/logger';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
-import { ingestIsolatedBatch, projectEnvelopeResync, projectSessionOrderingEvent } from './sessionOrderingProjection';
+import { ingestIsolatedBatch } from './sessionOrderingProjection';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
 import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
 import { RelayLeg, type RelayLegCallbacks } from './relayLeg';
 import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
-import { toSessionSummary, pickQueueAttachmentFields, pickQueueSelectionFields } from './settingsProjection';
+import { toSessionSummary } from './settingsProjection';
 import { readRemoteBackgroundCounts, readRemoteRuntimeSnapshot } from './sessionRuntimeMirror';
 import { applySettingsChangedProjection, sanitizeIncrementalWirePatch, wireClearField } from './RemoteProjectionSubscriber';
-import { RpcHandler, MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
+import { RpcHandler, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
+import {
+  buildRemoteSubagentsImpl,
+  claudeAliasLabelsImpl,
+  handleQueueConsumedImpl,
+  handleQueuesSyncImpl,
+  handleRelayControlImpl,
+  ingestRemoteEnvelopeImpl,
+  reconcileAndPushListChangedImpl,
+  type StreamBuffer,
+} from './remoteProjectionHelpers';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { TerminalService } from '../terminal/TerminalService';
@@ -148,19 +150,6 @@ const STREAM_FLUSH_MS = 300;
 /** 远程终端输出攒批：PTY 输出是高频小 chunk，逐条推会打穿 per-conn 限速；
  *  150ms 窗口合并成一条 terminal.data（人眼感知仍近实时）。 */
 const TERMINAL_FLUSH_MS = 150;
-
-/** 流式回显缓冲：turnId 换代清零；sawDivider = 自上次 text 增量后出现过
- *  段边界事件（thinking.delta / 新工具行 / 审批卡），下批 text 前补 \n\n。 */
-interface StreamBuffer {
-  turnId: number;
-  chunks: string[];
-  sawDivider: boolean;
-  /** 本回合是否产出过正文：段边界只在该标记为真时才生效（回合开头的事件不预留分隔）。 */
-  produced: boolean;
-  /** 本回合已见 toolCallId：tool.upsert 就地刷新（同 id）不切段，新 id 才切。 */
-  toolIds: Set<string>;
-  timer?: NodeJS.Timeout;
-}
 
 interface ConnState {
   /** 内部键 = `${leg.tag}:${rawConnId}` —— 跨腿命名空间隔离，同名 id 不互通。 */
@@ -663,36 +652,20 @@ export class RemoteService {
   }
 
   private handleRelayControl(leg: RelayLeg, method: string | undefined, params: unknown): void {
-    const p = (params ?? {}) as { role?: string; conn?: string; clients?: unknown };
-    if (method === 'relay.peerConnected') {
-      if (p.role === 'client' && typeof p.conn === 'string') {
-        this.ensureConn(leg, p.conn);
-        log.info(SCOPE, 'client connected', { leg: leg.tag, conn: p.conn });
-      }
-      return;
-    }
-    if (method === 'relay.peerSnapshot') {
-      // host 上线/重连后下发现存 client 列表：重建 conn 表与未认证定时器
-      //（已存在且已 auth 的状态保留）。
-      if (Array.isArray(p.clients)) {
-        for (const c of p.clients) {
-          if (typeof c === 'string') this.ensureConn(leg, c);
-        }
-        log.info(SCOPE, 'peer snapshot applied', { leg: leg.tag, count: p.clients.length });
-      }
-      return;
-    }
-    if (method === 'relay.peerGone') {
-      if (p.role === 'client' && typeof p.conn === 'string') {
-        const key = `${leg.tag}:${p.conn}`;
-        const conn = this.conns.get(key);
-        if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
-        this.conns.delete(key);
-        this.hub.detachConn(key);
-        log.info(SCOPE, 'client gone', { leg: leg.tag, conn: p.conn });
-      }
-      return;
-    }
+    handleRelayControlImpl(
+      {
+        ensureConn: (l, c) => this.ensureConn(l, c),
+        removeConn: (key) => {
+          const conn = this.conns.get(key);
+          if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
+          this.conns.delete(key);
+          this.hub.detachConn(key);
+        },
+      },
+      leg,
+      method,
+      params,
+    );
   }
 
   private consumeRate(conn: ConnState): boolean {
@@ -995,215 +968,31 @@ export class RemoteService {
   }
 
   private ingestEnvelope(env: EngineEventEnvelope): void {
-    const cursorKey = envelopeCursorKey(env.sessionId, env.lane ?? 'session');
-    if (isSequenceStale(this.envelopeCursors.get(cursorKey), env.producerEpoch, env.seq)) return;
-    const ev = env.event;
-    const meta = this.metaOf(env.sessionId);
-    if (env.resync) {
-      projectEnvelopeResync(meta, env, { invalidateRuntime: (id) => this.invalidateRuntime(id), markUpdated: (id) => this.markUpdated(id), invalidate: (id) => this.push('session.invalidate', { sessionId: id }) });
-      advanceEnvelopeCursor(this.envelopeCursors, cursorKey, env.producerEpoch, env.seq);
-      return;
-    }
-    if (meta) {
-      if (ev.type === 'session.meta' && typeof ev.patch.engine === 'string') {
-        this.invalidateRuntime(meta.id);
-      } else if (env.runtimePatch) {
-        const rt = this.runtimeFor(meta);
-        this.runtimeCache.set(meta.id, applyRuntimeFoldPatch(rt, env.runtimePatch));
-      } else {
-        const cachedEngine = this.runtimeCacheEngine.get(meta.id);
-        const cur = cachedEngine !== undefined && cachedEngine !== meta.engine
-          ? {}
-          : (this.runtimeCache.get(meta.id) ?? {});
-        const folded = foldSessionRuntime(cur, ev, {
-          planModeAllowed: planModeSupported(meta.engine, meta.agentPreset),
-        });
-        if (folded.changed) {
-          this.runtimeCache.set(meta.id, folded.state);
-          this.runtimeCacheEngine.set(meta.id, meta.engine);
-        }
-      }
-    }
-    switch (ev.type) {
-      case 'models.update':
-        if (meta) this.pushRuntime(meta);
-        break;
-      case 'thinking.update':
-        if (meta) this.pushRuntime(meta);
-        break;
-      case 'modes.update':
-        if (meta) {
-          // opencode plan_exit 的 planDocument 卡随退出计划模式解除。
-          if (ev.planMode === false) {
-            const removed = this.tracker.clearPlanDocument(meta.id);
-            if (removed) {
-              this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
-              this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
-            }
-          }
-          this.pushRuntime(meta);
-        }
-        break;
-      case 'background.status':
-      case 'background.tasks':
-      case 'session.shadowRefusal':
-      case 'tower.snapshot':
-      case 'tower.members':
-        // 这些事件不写消息文件签名：需 markUpdated 驱动手机端摘要跟进 + pushRuntime 更新 runtime 投影。
-        if (meta) {
-          this.markUpdated(meta.id);
-          this.pushRuntime(meta);
-        }
-        break;
-      case 'goal.update':
-      case 'tower.update':
-        if (meta) this.pushRuntime(meta);
-        break;
-      case 'session.meta': {
-        if (!meta) break;
-        // **任何** meta 补丁都补一次会话投影：unread/interrupted/title/pinned/locked/cronRail 等。
-        this.markUpdated(meta.id);
-        const engineChanged = typeof ev.patch.engine === 'string';
-        if (engineChanged) this.markUpdated(meta.id);
-        const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel'] as const;
-        if (engineChanged || keys.some((k) => k in ev.patch)) {
-          this.pushRuntime(meta);
-        }
-        break;
-      }
-      case 'turn.ended': {
-        // 清掉本回合残留审批并补发 resolved（正常应答路径已移除的不会重复推）。
-        for (const removed of this.tracker.clearSession(env.sessionId)) {
-          this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
-          this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
-        }
-        // 冲刷流式尾巴并结束该会话的实时回显（整页 refetch 收口最终态）。
-        const sb = this.streamBuffers.get(env.sessionId);
-        if (sb) {
-          if (sb.chunks.length > 0) this.flushStream(env.sessionId, sb);
-          clearTimeout(sb.timer);
-          this.streamBuffers.delete(env.sessionId);
-        }
-        // 收口在途 activity invalidate：turnEnded 已带全量 refetch，不再叠加。
-        this.taskProgress.onTurnEnded(env.sessionId);
-        this.markUpdated(env.sessionId);
-        // 本轮计时收表（SessionManager 在 turn.ended 已 clear）→ 重推 runtime，
-        // 手机端胶囊即刻消失，不留「已收表但界面还在走表」的窗口。
-        if (meta) this.pushRuntime(meta);
-        this.scheduleTurnEnded(env.sessionId, ev.turnId);
-        break;
-      }
-      case 'turn.started':
-        this.markUpdated(env.sessionId);
-        break;
-      case 'session.status':
-        // 计时开表/收表点（SessionManager 的同一对分支）→ 重推 runtime 让手机端
-        // 立即拿到新的 turnElapsedMs（undefined 也推：undefined 本身就是「收表」）。
-        if (meta) this.pushRuntime(meta);
-        this.markUpdated(env.sessionId);
-        break;
-      case 'error':
-        this.markUpdated(env.sessionId);
-        break;
-      case 'turn.retry.scheduled':
-      case 'turn.retry.started':
-      case 'turn.retry.exhausted':
-      case 'turn.retry.recovered':
-      case 'turn.retry.cancelled':
-        if (!meta) break;
-        this.pushRuntime(meta);
-        this.markUpdated(env.sessionId);
-        break;
-      case 'permission.request': {
-        // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界。
-        this.noteStreamDivider(env.sessionId, ev.turnId);
-        const card = this.tracker.add(meta, env);
-        if (card) {
-          this.push('approval.new', card);
-          void this.dispatchApprovalPush(card);
-        }
-        break;
-      }
-      case 'permission.resolved': {
-        const optionId = Array.isArray(ev.optionId) ? undefined : ev.optionId;
-        this.deps.notifications.markReadForRequest(env.sessionId, ev.requestId);
-        const removed = this.tracker.remove(env.sessionId, ev.requestId);
-        if (removed) this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId, optionId });
-        break;
-      }
-      case 'plan.document': {
-        // 仅 opencode plan_exit（携带挂起提问 requestId）需要移动审批卡；
-        // codex 原生 Plan item 无 plan_exit 提问 —— 计划经消息投影的 planDoc
-        // 卡到达手机端（卡内自带实施入口），跳过审批卡防挂出一张永不可答的评审卡。
-        if (!ev.questionRequestId) break;
-        const card = this.tracker.addPlanDocument(meta, ev.questionRequestId, ev.text);
-        if (card) {
-          this.push('approval.new', card);
-          void this.dispatchApprovalPush(card);
-        }
-        break;
-      }
-      case 'session.dispatching':
-        this.push('session.dispatching', { sessionId: env.sessionId, active: ev.active });
-        // 本轮计时（手机端顶栏胶囊）随投递在途开表/收表 —— 与 session.status 同样
-        // 必须重推 runtime，否则手机端要等下一次无关推送才看到时长开始走。
-        if (meta) this.pushRuntime(meta);
-        break;
-      case 'text.delta':
-        // 实时回显：仅可见会话、攒批节流推增量（规格 MVP 曾排除，应用户要求补充）。
-        if (meta && isRemoteEventVisible(meta)) this.noteStreamDelta(env.sessionId, ev.turnId, ev.text);
-        break;
-      case 'thinking.delta':
-        // 思考流不单独转发（与正文共用 session.stream 通道会互相污染）；
-        // 但要触发一次节流 invalidate，让手机端 refetch 拉到思考卡，执行过程不再长时间静默。
-        // 同时思考流是 text 段边界（桌面 foldMessage 同规则收尾上一段）。
-        if (meta && isRemoteEventVisible(meta)) {
-          this.noteStreamDivider(env.sessionId, ev.turnId);
-          this.taskProgress.noteActivityInvalidate(env.sessionId);
-        }
-        break;
-      case 'tool.upsert':
-        // 执行过程可见性：工具行 → 节流 invalidate（手机端三段式 refetch 拉最新
-        // 消息），并对 task/workflow 卡按 300ms 合并增量推 `session.taskProgress`。
-        if (meta && isRemoteEventVisible(meta)) {
-          this.noteToolDivider(env.sessionId, ev.turnId, ev.toolCallId);
-          this.taskProgress.noteToolUpsert(env, ev.toolCallId);
-          this.taskProgress.noteActivityInvalidate(env.sessionId);
-        }
-        break;
-      case 'plan.update':
-        if (meta && isRemoteEventVisible(meta)) this.taskProgress.noteActivityInvalidate(env.sessionId);
-        break;
-      case 'usage.update':
-        // 上下文占用（手机端 ContextRing 数据源）：已在 foldSessionRuntime 更新 fold.usage，
-        // 这里推送 runtime 视图及独立 usage.update 出口。
-        if (meta) {
-          this.pushRuntime(meta);
-          // 手机端 case 'usage.update' 的独立出口（rpc-wire 门禁曾判「桌面从不 push」）。
-          if (isRemoteEventVisible(meta)) {
-            this.push('usage.update', { sessionId: meta.id, used: ev.used, size: ev.size, ...this.nextRuntimeSeq(meta.id) });
-          }
-        }
-        break;
-      case 'session.noteAppended':
-        // 主进程直写磁盘的系统公告（自动切号/合流落账等）：
-        // 触发手机端三段式 refetch 拉到新公告，不再只在桌面可见。
-        if (meta && isRemoteEventVisible(meta)) this.push('session.invalidate', { sessionId: env.sessionId });
-        break;
-      case 'session.contextLost':
-        // 不推给手机；只清审批残留。
-        for (const removed of this.tracker.clearSession(env.sessionId)) {
-          this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
-          this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
-        }
-        break;
-      default:
-        projectSessionOrderingEvent(meta, env, {
-          invalidate: (sessionId) => this.push('session.invalidate', { sessionId }),
-          dispatchAborted: (params) => this.push('session.dispatchAborted', params),
-        });
-    }
-    advanceEnvelopeCursor(this.envelopeCursors, cursorKey, env.producerEpoch, env.seq);
+    ingestRemoteEnvelopeImpl(
+      {
+        envelopeCursors: this.envelopeCursors,
+        runtimeCache: this.runtimeCache,
+        runtimeCacheEngine: this.runtimeCacheEngine,
+        streamBuffers: this.streamBuffers,
+        tracker: this.tracker,
+        notifications: this.deps.notifications,
+        taskProgress: this.taskProgress,
+        metaOf: (id) => this.metaOf(id),
+        runtimeFor: (m) => this.runtimeFor(m),
+        invalidateRuntime: (id) => this.invalidateRuntime(id),
+        markUpdated: (id) => this.markUpdated(id),
+        pushRuntime: (m) => this.pushRuntime(m),
+        push: (method, params) => this.push(method, params),
+        nextRuntimeSeq: (id) => this.nextRuntimeSeq(id),
+        flushStream: (id, sb) => this.flushStream(id, sb),
+        scheduleTurnEnded: (id, tid) => this.scheduleTurnEnded(id, tid),
+        noteStreamDivider: (id, tid) => this.noteStreamDivider(id, tid),
+        noteStreamDelta: (id, tid, t) => this.noteStreamDelta(id, tid, t),
+        noteToolDivider: (id, tid, tcid) => this.noteToolDivider(id, tid, tcid),
+        dispatchApprovalPush: (card) => { void this.dispatchApprovalPush(card); },
+      },
+      env,
+    );
   }
 
   /** runtime 视图折叠缓存句柄：miss 时建空态（models/modes 在 selectRuntimeView 由 meta 兜底）。 */
@@ -1325,37 +1114,7 @@ export class RemoteService {
    *  per-role 引擎投影角色行；unified 引擎（kimi）没有逐角色语义，只投影统一
    *  模型的只读真值 —— 与桌面 Composer 的 kimi 卡同构（铺 N 行假角色只会误导）。 */
   private buildRemoteSubagents(meta: SessionMeta): SessionRuntimeView['subagents'] {
-    const cap = subagentCapability(meta.engine);
-    if (cap?.level === 'unified') {
-      const cfg = this.deps.settings.get().kimiSubagentModel;
-      return {
-        rows: [],
-        unified: { model: cfg?.model ?? 'inherit', force: cfg?.force === true },
-        // kimi 的生效靠共享 server 换代（非会话挂起），且对话内只读 ——
-        // 别让「需挂起后才换角色模型」的静态提示挂到它头上；真实进度走状态行。
-        appliesOnSuspend: false,
-      };
-    }
-    if (cap?.level !== 'per-role') return undefined;
-    const isGlobal = cap.scope === 'global';
-    const stored = this.deps.settings.get().subagentRoles?.[meta.engine] ?? [];
-    const rows = mergedSubagentRoles(meta.engine, stored);
-    if (rows.length === 0) return undefined;
-    const overrides = isGlobal ? {} : (meta.subagentOverrides?.[meta.engine] ?? {});
-    return {
-      rows: rows.map((r) => {
-        const model = overrides[r.slug] ?? r.model;
-        return {
-          slug: r.slug,
-          displayName: r.displayName,
-          ...(r.icon ? { icon: r.icon } : {}),
-          ...(r.description ? { description: r.description } : {}),
-          ...(model && model !== 'inherit' ? { model } : {}),
-        };
-      }),
-      ...(isGlobal ? {} : { overrides }),
-      appliesOnSuspend: !cap.hotApply,
-    };
+    return buildRemoteSubagentsImpl(this.deps.settings.get(), meta);
   }
 
   /** 远程发送与桌面 sendPromptTo 同口径的思考档：
@@ -1373,11 +1132,7 @@ export class RemoteService {
 
   /** claude 别名槽位 → 配置展示名（同步读 env，不缓存：改配置即时生效）。 */
   private claudeAliasLabels(): Record<string, string> {
-    const labels: Record<string, string> = {};
-    for (const [alias, mapping] of Object.entries(readClaudeAliasModelMap())) {
-      if (mapping.label) labels[alias] = mapping.label;
-    }
-    return labels;
+    return claudeAliasLabelsImpl();
   }
 
   /** 引擎目录的模型展示名表（`engine → slug → displayName`）。目录型引擎
@@ -1621,25 +1376,14 @@ export class RemoteService {
    *  —— 桌面派发/删除/编辑/拖拽/steer 确认全部实时到达手机。disabled 时既不推
    *  也不缓存（手机本就收不到）。 */
   handleQueuesSync(entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>): void {
-    if (this.disposed || !this.enabled()) return;
-    if (!Array.isArray(entries)) return;
-    for (const entry of entries) {
-      if (!entry || typeof entry.sessionId !== 'string' || !Array.isArray(entry.items)) continue;
-      const items = entry.items
-        .filter((it) => !!it && typeof it.id === 'string' && typeof it.text === 'string')
-        .slice(0, 200)
-        .map((it) => ({
-          id: it.id,
-          text: it.text,
-          ...pickQueueAttachmentFields(it),
-          ...pickQueueSelectionFields(it),
-          steering: it.steering === true ? true : undefined,
-          steerAcked: it.steerAcked === false ? false : undefined,
-          goal: it.goal === true ? true : undefined,
-        }));
-      this.queueMirror.set(entry.sessionId, items);
-      this.push('session.queued', { sessionId: entry.sessionId, items });
-    }
+    handleQueuesSyncImpl(
+      {
+        isInactive: () => this.disposed || !this.enabled(),
+        queueMirror: this.queueMirror,
+        push: (method, params) => this.push(method, params),
+      },
+      entries,
+    );
   }
 
   /** session.getQueued 拉取：最近一次推送的快照（渲染层启动恢复后全量推过一次）。 */
@@ -1651,23 +1395,14 @@ export class RemoteService {
    *  —— 仅 dispatchNextQueued 消费时发出（手动删除/编辑出队不发），手机端据此把消失
    *  的队列行桥接成消息流 pending 气泡。disabled 时既不推也不缓存（手机本就收不到）。 */
   handleQueueConsumed(entry: { sessionId: string; item: RemoteQueueConsumedItem }): void {
-    if (this.disposed || !this.enabled()) return;
-    if (!entry || typeof entry.sessionId !== 'string' || !entry.item) return;
-    const it = entry.item;
-    if (typeof it.id !== 'string' || typeof it.text !== 'string') return;
-    this.push('session.queueConsumed', {
-      sessionId: entry.sessionId,
-      item: {
-        id: it.id,
-        // 与 sessionSend 的入参闸同口径：该文本正是手机端投递进来的那条，
-        // 用同一个上限兜底即「凡被接收的就一定完整回传」，绝不在投影里再砍一刀
-        // （旧口径 200_000 会把已收下的长消息截成半截回显）。
-        text: it.text.slice(0, MAX_SEND_TEXT_CHARS),
-        ...pickQueueAttachmentFields(it),
-        ...pickQueueSelectionFields(it),
-        goal: it.goal === true ? true : undefined,
+    handleQueueConsumedImpl(
+      {
+        isInactive: () => this.disposed || !this.enabled(),
+        queueMirror: this.queueMirror,
+        push: (method, params) => this.push(method, params),
       },
-    });
+      entry,
+    );
   }
 
   /** onMetasChanged 订阅入口：防抖后推 listChanged 并对账 tracker/缓存。 */
@@ -1676,61 +1411,20 @@ export class RemoteService {
     if (this.listChangedTimer) return;
     this.listChangedTimer = setTimeout(() => {
       this.listChangedTimer = undefined;
-      // 对账：删除不存在/不可见会话的审批残留与 runtime 缓存。
-      const metas = this.deps.sessions.list();
-      for (const removed of this.tracker.reconcile(metas)) {
-        this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
-        this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
-      }
-      const alive = new Set(metas.map((m) => m.id));
-      for (const id of [...this.runtimeCache.keys()]) {
-        if (!alive.has(id)) {
-          this.invalidateRuntime(id);
-          this.forgetSessionCursors(id);
-        }
-      }
-      for (const id of [...this.queueMirror.keys()]) {
-        if (!alive.has(id)) this.queueMirror.delete(id);
-      }
-      // 远程终端 PTY 对账：会话删除后回收 remote:<sessionId> 残留（桌面 tab 的
-      //  uuid key 不受影响）。删除动作也可能来自桌面 — 统一在此兜底。
-      if (this.deps.terminal) {
-        const reclaimed = this.deps.terminal.disposeWhere(
-          (key) => key.startsWith(REMOTE_TERMINAL_PREFIX) && !alive.has(key.slice(REMOTE_TERMINAL_PREFIX.length)),
-        );
-        if (reclaimed.length > 0) log.info(SCOPE, 'remote terminals reclaimed', { count: reclaimed.length });
-      }
-      // 桌面终端附着对账：会话删除或 PTY 已死（shell 退出/桌面关 tab）的附着摘除。
-      for (const [ptyId, sid] of [...this.attachedTerminals]) {
-        if (!alive.has(sid) || !this.deps.terminal?.has(ptyId)) this.attachedTerminals.delete(ptyId);
-      }
-      // 列表签名：只在**列表结构**真的变了时才推 listChanged。onMetasChanged 在任何
-      // meta 变动都会触发（活跃会话几乎每几秒一次），而手机端把它当作「整轮刷新」信号
-      // ——无差别推送 = 活跃期间持续刷新风暴（2026-09-25 线上实测：单条 33s 连接里 446 次
-      // RPC、每 2~3 秒整轮重刷，主机与手机一起被拖进「高延迟 → 强制重连 → 再刷新」）。
-      // 逐会话字段（状态/摘要/模型/用量）由 session.updated 单播覆盖（toSessionSummary
-      // 全量）；这里兜的是列表自身那一类：增删、归档进出、重命名、置顶/锁定分组。
-      // 签名口径（评审 M2）：① 只算手机端看得到的会话 —— sidechat / 赛马角色不进手机
-      // 列表，而它们的活动会翻转全量数组的相对位置，顺序一变签名就变（赛马期间又是
-      // ≤500ms 一拍的风暴）；② 按 id 排序后拼接，**顺序本身不参与签名**（各会话先后由
-      // session.updated 单播与手机端本地按 updatedAt 排序维持）。
-      // ③ sidechat 虽不进手机列表，但其**增删**必须触发 listChanged：手机
-      // SideChatOverlay 靠 session.listChanged → getMeta 4004 感知桌面关分支。
-      // 只拼 id，不拼活动字段，避免分支活动造成列表风暴。
-      const sidechatIds = metas
-        .filter((m) => m.sidechat)
-        .map((m) => m.id)
-        .sort()
-        .join(',');
-      const visible = metas
-        .filter((m) => !m.sidechat && !m.raceId && m.derivedKind !== 'xagent')
-        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      const signature = `${sidechatIds}#${visible
-        .map((m) => `${m.id}${m.title}${m.archived ? 1 : 0}${m.archivedAt ?? 0}${m.pinned ? 1 : 0}${m.locked ? 1 : 0}`)
-        .join('')}`;
-      if (signature === this.lastListSignature) return;
-      this.lastListSignature = signature;
-      this.push('session.listChanged', { reason: 'metas' });
+      reconcileAndPushListChangedImpl({
+        sessions: this.deps.sessions,
+        notifications: this.deps.notifications,
+        tracker: this.tracker,
+        runtimeCache: this.runtimeCache,
+        queueMirror: this.queueMirror,
+        terminal: this.deps.terminal,
+        attachedTerminals: this.attachedTerminals,
+        getLastListSignature: () => this.lastListSignature,
+        setLastListSignature: (sig) => { this.lastListSignature = sig; },
+        invalidateRuntime: (id) => this.invalidateRuntime(id),
+        forgetSessionCursors: (id) => this.forgetSessionCursors(id),
+        push: (method, params) => this.push(method, params),
+      });
     }, LIST_CHANGED_DEBOUNCE_MS);
   }
 

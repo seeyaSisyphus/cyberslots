@@ -1,0 +1,560 @@
+/**
+ * messageFoldHelpers — messageFold 的计划文档判定、子代理/工具内容合并与重分支纯函数。
+ *
+ * 与 messageFold 同属 shared 纯计算核：零 React / DOM / Node / 外部包依赖（R2 守卫）。
+ */
+
+import type {
+  EngineEvent,
+  EngineId,
+  SubagentTranscriptEntry,
+  ToolCallContent,
+  UnifiedMessage,
+} from './types';
+import { engineManifest, mapEngineManifests } from './engines';
+import { pendingQuestionInsertIndex } from './messageOrder';
+import { healWorkflowCardMessage, isTerminalToolStatus, workflowViewHasActiveMembers } from './workflowSettle';
+
+const USAGE_REPAIRED_ON_WRITE = mapEngineManifests((m) => m.usageRepairedOnWrite);
+
+/** 折叠上下文：回合/会话级快照，由调用方（主进程 messageStore）按事件时刻构建。 */
+export interface FoldCtx {
+  /** turn_end 盖章：回合发生时的引擎（中途换引擎不串账）。 */
+  engine?: EngineId;
+  /** turn_end 盖章：回合发生时的模型 id。 */
+  modelId?: string;
+  /** 会话 agentPreset（仅 dsh 有值）：Plan 闸口按 preset 分档（planModeSupported）。 */
+  agentPreset?: string;
+  /** 历史死参（旧 foldMessage 的 stamp.effort）：turn_end 从不写它，保留只是
+   *  让旧调用形状（渲染层别名 foldMessage）编译兼容。 */
+  effort?: string;
+  /** turn.ended 的工具卡兜底收敛口径：回合确为中断终止才标 canceled。 */
+  aborted?: boolean;
+  /** 事件生效**之前**的 planMode：text.delta 的 planDoc 提升门禁 + modes.update
+   *  的 plan→build 跳变判定都用它。 */
+  planMode?: boolean;
+  /** turn.retry.recovered 的「已自动恢复」后缀语言（主进程取 settings.language）。 */
+  lang?: 'zh' | 'en';
+  /** 测试注入点：时钟。 */
+  now?: () => number;
+  /** 测试注入点：id 生成。 */
+  uuid?: () => string;
+  /** 当前显式 prompt 的唯一认领者；自起/回放回合不得按消息位置猜测。 */
+  dispatchOwner?: { messageId: string; origin: string };
+}
+
+// ------------------------------------------------------------------ 计划文档
+
+/** 逐引擎**显式表态**：该引擎的计划是否只能靠正文流提升才有卡片。 */
+export function planStreamsAsText(engine: EngineId | undefined): boolean {
+  return engine ? (engineManifest(engine)?.planStreamsAsText ?? true) : true;
+}
+
+/** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */
+export function looksLikePlanDoc(text: string): boolean {
+  const t = text.trimStart();
+  if (!t) return false;
+  if (t.startsWith('{') || t.startsWith('[')) return false; // 裸 JSON/工具调用回显
+  return /^#{1,4}\s/m.test(t) || /^([-*]|\d+\.)\s/m.test(t) || t.length > 300;
+}
+
+/** 同回合只保留最新一张计划文档卡：Plan 模式下模型常先写草案、经工具调用后再写
+ *  正式方案，两段「像文档」的文本会各生成一张 💡 Plan 卡。新文本段成为 planDoc 时，
+ *  把本回合更早的 planDoc 降级为普通正文；跨回合历史不受影响。 */
+export function collapsePlanDocsPerTurn(
+  messages: UnifiedMessage[],
+  turnId: number,
+): { messages: UnifiedMessage[]; demotedIds: string[] } {
+  const last = messages[messages.length - 1];
+  if (!last || last.kind !== 'text' || !last.planDoc) return { messages, demotedIds: [] };
+  const demotedIds: string[] = [];
+  const out = messages.map((m, i) => {
+    if (i === messages.length - 1) return m;
+    if (m.kind === 'text' && m.planDoc && m.turnId === turnId) {
+      demotedIds.push(m.id);
+      return { ...m, planDoc: false };
+    }
+    return m;
+  });
+  return demotedIds.length ? { messages: out, demotedIds } : { messages, demotedIds };
+}
+
+// ------------------------------------------------------------------ 内部辅助
+
+/** 给任意遗留的流式文本/思考段收尾（清 streaming 标志）。
+ *  新内容块（工具/计划/权限/另一段）开始时调用，无需等整个回合结束。 */
+export function endStreaming(messages: UnifiedMessage[], now: number): UnifiedMessage[] {
+  if (!messages.some((m) => (m.kind === 'text' || m.kind === 'thinking') && m.streaming)) return messages;
+  return messages.map((m) => {
+    if ((m.kind === 'text' || m.kind === 'thinking') && m.streaming) {
+      // 思考段收尾时定格耗时（首个 delta → 收尾），供折叠头展示。
+      if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
+      return { ...m, streaming: false };
+    }
+    return m;
+  });
+}
+
+/** 任务型工具卡（toolName='task' / toolKind='task' / 卡内携带进度流）。 */
+export function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
+  return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
+}
+
+const SUBAGENT_TRANSCRIPT_MAX = 2000;
+
+/**
+ * 子代理转录合并：适配层下发的条目按其 seq 定位（同 seq = 同一条目在更新），
+ * 内容**整体替换** —— 适配层发的是该条目当前的完整正文（不是增量），因此丢帧
+ * 不会损坏文本，且节流重发幂等。
+ */
+export function mergeSubagentTranscript(
+  prev: SubagentTranscriptEntry[] | undefined,
+  next: SubagentTranscriptEntry[] | undefined,
+): SubagentTranscriptEntry[] | undefined {
+  if (!next?.length) return prev;
+  const at = new Map<number, number>();
+  const out: SubagentTranscriptEntry[] = [...(prev ?? [])];
+  out.forEach((e, i) => at.set(e.seq, i));
+  for (const e of next) {
+    const i = at.get(e.seq);
+    if (i === undefined) {
+      at.set(e.seq, out.length);
+      out.push(e);
+      continue;
+    }
+    out[i] = e;
+  }
+  if (out.length > SUBAGENT_TRANSCRIPT_MAX) out.splice(0, out.length - SUBAGENT_TRANSCRIPT_MAX);
+  return out;
+}
+
+/** task 卡 content 合并：progress 是增量流，event 未带时保留旧 progress；
+ *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 200。 */
+export function mergeToolContent(
+  prev: ToolCallContent | undefined,
+  next: ToolCallContent | undefined,
+  taskLike: boolean,
+  engineTerminal = false,
+): ToolCallContent | undefined {
+  // 只有状态、没有 content 的终态帧同样是引擎证据：兜底收尾标必须作废。
+  if (!next) return engineTerminal && prev?.bgFallbackSettled ? { ...prev, bgFallbackSettled: undefined } : prev;
+  if (prev?.bgFallbackSettled) next = { ...next, bgFallbackSettled: undefined };
+  if (next.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
+    next = { ...next, taskPrompt: prev.taskPrompt, taskPromptTruncated: prev.taskPromptTruncated };
+  } else if (next.taskPrompt !== undefined) {
+    next = { ...next, taskPromptTruncated: next.taskPromptTruncated ?? false };
+  }
+  const epochChanged =
+    prev?.subagent?.runEpoch !== undefined &&
+    next.subagent?.runEpoch !== undefined &&
+    prev.subagent.runEpoch !== next.subagent.runEpoch;
+  if (next.subagent === undefined) {
+    if (prev?.subagent) next = { ...next, subagent: prev.subagent };
+  } else if (epochChanged) {
+    next = { ...next, subagent: { ...next.subagent } };
+  } else {
+    const mergedSub = { ...next.subagent };
+    if (mergedSub.agentType === undefined && prev?.subagent?.agentType !== undefined) {
+      mergedSub.agentType = prev.subagent.agentType;
+    }
+    if (mergedSub.name === undefined && prev?.subagent?.name !== undefined) {
+      mergedSub.name = prev.subagent.name;
+    }
+    if (mergedSub.transcriptIds === undefined && prev?.subagent?.transcriptIds !== undefined) {
+      mergedSub.transcriptIds = prev.subagent.transcriptIds;
+    }
+    if (mergedSub.sessionFile === undefined && prev?.subagent?.sessionFile !== undefined) {
+      mergedSub.sessionFile = prev.subagent.sessionFile;
+    }
+    if (mergedSub.stats === undefined && prev?.subagent?.stats !== undefined) mergedSub.stats = prev.subagent.stats;
+    if (mergedSub.model === undefined && prev?.subagent?.model !== undefined) mergedSub.model = prev.subagent.model;
+    if (mergedSub.modelSource === undefined && prev?.subagent?.modelSource !== undefined) {
+      mergedSub.modelSource = prev.subagent.modelSource;
+    }
+    if (mergedSub.configured === undefined && prev?.subagent?.configured !== undefined) {
+      mergedSub.configured = prev.subagent.configured;
+    }
+    if (mergedSub.drift === undefined && prev?.subagent?.drift !== undefined) mergedSub.drift = prev.subagent.drift;
+    if (mergedSub.modelsUsed === undefined && prev?.subagent?.modelsUsed !== undefined) {
+      mergedSub.modelsUsed = prev.subagent.modelsUsed;
+    }
+    if (mergedSub.runEpoch === undefined && prev?.subagent?.runEpoch !== undefined) {
+      mergedSub.runEpoch = prev.subagent.runEpoch;
+    }
+    next = { ...next, subagent: mergedSub };
+  }
+  if (epochChanged && next.text === undefined) {
+    next = { ...next, text: undefined };
+  }
+  if (epochChanged && next.progress === undefined) {
+    next = { ...next, progress: {} };
+  }
+  if (!taskLike || !next.progress) {
+    return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };
+  }
+  const tail = [...(prev?.progress?.tail ?? [])];
+  for (const line of next.progress.tail ?? []) {
+    if (tail[tail.length - 1] !== line) tail.push(line);
+  }
+  if (tail.length > 200) tail.splice(0, tail.length - 200);
+  const progress = epochChanged
+    ? {
+        ...next.progress,
+        tail: next.progress.tail ?? [],
+        transcript: next.progress.transcript ?? [],
+      }
+    : {
+        ...(prev?.progress ?? {}),
+        ...next.progress,
+        tail,
+        events: next.progress.events ?? prev?.progress?.events,
+        transcript: mergeSubagentTranscript(prev?.progress?.transcript, next.progress.transcript),
+      };
+  return { ...prev, ...next, progress };
+}
+
+/** BYOK 排队状态行：文本前缀是适配器与折叠层共用的唯一标记（两种语言都覆盖）。 */
+const QUEUE_NOTICE_RE =
+  /^(上游(?:模型)?(?:仍在)?排队|上游已恢复|Upstream (?:model )?(?:is )?(?:still )?(?:queued|queue)|Upstream recovered)/i;
+
+export function isQueueNoticeText(text: string): boolean {
+  return QUEUE_NOTICE_RE.test(String(text ?? '').trim());
+}
+
+/** 最近一条可合并的排队状态行。用户重新发话即视为新一段，不跨段合并。 */
+export function lastQueueNoticeIndex(messages: UnifiedMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.kind === 'user') return -1;
+    if (m.kind === 'system' && isQueueNoticeText(m.text)) return i;
+  }
+  return -1;
+}
+
+/** turn.retry.* 的错误卡脚注定位：优先本回合错误卡；无回合号才退化为无回合哨兵错误卡。 */
+export function lastErrorCardIndex(messages: UnifiedMessage[], turnId: number): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.kind === 'error' && m.turnId === turnId) return i;
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.kind === 'error' && (turnId < 0 || m.turnId === -1)) return i;
+  }
+  return -1;
+}
+
+// ------------------------------------------------------------------ 重分支纯函数
+
+/** text.delta / thinking.delta 折叠。 */
+export function foldDeltaEvent(
+  messages: UnifiedMessage[],
+  event: Extract<EngineEvent, { type: 'text.delta' | 'thinking.delta' }>,
+  ctx: FoldCtx | undefined,
+  now: number,
+  uuid: () => string,
+): UnifiedMessage[] {
+  const kind = event.type === 'text.delta' ? 'text' : 'thinking';
+  const engineDuration = event.type === 'thinking.delta' ? event.durationMs : undefined;
+  const last = messages[messages.length - 1];
+  const lastMessageId =
+    last && (last.kind === 'text' || last.kind === 'thinking') ? last.messageId : undefined;
+  const segmentBreak =
+    event.messageId !== undefined && last?.kind === kind && last?.turnId === event.turnId && lastMessageId !== undefined && lastMessageId !== event.messageId;
+  if (last && last.kind === kind && last.turnId === event.turnId && last.streaming && !segmentBreak) {
+    const updated =
+      last.kind === 'thinking'
+        ? { ...last, text: last.text + event.text, durationMs: engineDuration ?? last.durationMs, messageId: event.messageId ?? last.messageId }
+        : { ...last, text: last.text + event.text, messageId: event.messageId ?? last.messageId };
+    const next = messages.slice();
+    next[next.length - 1] = updated;
+    return next;
+  }
+  if (!event.text) {
+    if (kind !== 'thinking' || engineDuration === undefined) return messages;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.kind === 'thinking' && m.turnId === event.turnId) {
+        const next = [...messages];
+        next[i] = { ...m, durationMs: engineDuration };
+        return next;
+      }
+    }
+    return messages;
+  }
+  const base = endStreaming(messages, now);
+  const segment: UnifiedMessage =
+    kind === 'thinking'
+      ? {
+          kind,
+          id: uuid(),
+          turnId: event.turnId,
+          text: event.text,
+          streaming: true,
+          createdAt: now,
+          durationMs: engineDuration,
+          ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
+        }
+      : {
+          kind,
+          id: uuid(),
+          turnId: event.turnId,
+          text: event.text,
+          streaming: true,
+          createdAt: now,
+          ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
+        };
+  const questionAt = pendingQuestionInsertIndex(base, event.turnId);
+  let out: UnifiedMessage[];
+  if (questionAt >= 0) {
+    const prev = questionAt > 0 ? base[questionAt - 1] : undefined;
+    if (prev?.kind === kind && prev.turnId === event.turnId) {
+      out = base.slice();
+      out[questionAt - 1] = prev.kind === 'thinking'
+        ? { ...prev, text: prev.text + event.text, streaming: true, durationMs: engineDuration ?? prev.durationMs, messageId: event.messageId ?? prev.messageId }
+        : { ...prev, text: prev.text + event.text, streaming: true, messageId: event.messageId ?? prev.messageId };
+    } else {
+      out = base.slice();
+      out.splice(questionAt, 0, segment);
+    }
+  } else {
+    out = [...base, segment];
+  }
+  if (kind === 'text' && ctx?.planMode && planStreamsAsText(ctx.engine)) {
+    const tail = out[out.length - 1];
+    if (tail && tail.kind === 'text' && !tail.planDoc && looksLikePlanDoc(tail.text)) {
+      return collapsePlanDocsPerTurn([...out.slice(0, -1), { ...tail, planDoc: true }], event.turnId).messages;
+    }
+  }
+  return out;
+}
+
+/** permission.request 折叠：提问重出复位旧卡 / plan_review 并发 planDoc 正文卡。 */
+export function foldPermissionRequestEvent(
+  messages: UnifiedMessage[],
+  event: Extract<EngineEvent, { type: 'permission.request' }>,
+  now: number,
+  uuid: () => string,
+): UnifiedMessage[] {
+  const base = endStreaming(messages, now);
+  if (event.isQuestion) {
+    const hit = base.findIndex((m) => m.kind === 'ask_user' && m.requestId === event.requestId);
+    const prev = hit >= 0 ? base[hit] : undefined;
+    if (prev && prev.kind === 'ask_user') {
+      const next = [...base];
+      next[hit] = {
+        ...prev,
+        question: event.title,
+        multiSelect: event.multiSelect,
+        canBack: event.canBack,
+        body: event.body,
+        ...(event.placeholder ? { placeholder: event.placeholder } : {}),
+        ...(event.prefill ? { prefill: event.prefill } : {}),
+        planReviewIntent: event.planReviewIntent,
+        options: event.options,
+        answeredOptionId: undefined,
+        answeredOptionIds: undefined,
+        answeredNote: undefined,
+        resolvedAt: undefined,
+        createdAt: now,
+      };
+      return next;
+    }
+  }
+  const planDoc: UnifiedMessage[] =
+    event.planReview && event.body && !base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.body)
+      ? [{ kind: 'text', id: uuid(), turnId: event.turnId, text: event.body, streaming: false, planDoc: true, createdAt: now }]
+      : [];
+  const withPlan = planDoc.length ? collapsePlanDocsPerTurn([...base, ...planDoc], event.turnId).messages : base;
+  return [
+    ...withPlan,
+    event.isQuestion
+      ? {
+          kind: 'ask_user',
+          id: uuid(),
+          ...(event.placeholder ? { placeholder: event.placeholder } : {}),
+          ...(event.prefill ? { prefill: event.prefill } : {}),
+          turnId: event.turnId,
+          requestId: event.requestId,
+          question: event.title,
+          multiSelect: event.multiSelect,
+          canBack: event.canBack,
+          body: event.body,
+          planReviewIntent: event.planReviewIntent,
+          options: event.options,
+          createdAt: now,
+        }
+      : {
+          kind: 'permission',
+          id: uuid(),
+          turnId: event.turnId,
+          requestId: event.requestId,
+          title: event.title,
+          body: event.body,
+          toolCallId: event.toolCallId,
+          planReview: event.planReview,
+          options: event.options,
+          origin: event.origin,
+          browserAction: event.browserAction,
+          computerAction: event.computerAction,
+          createdAt: now,
+        },
+  ];
+}
+
+/** permission.resolved 折叠。 */
+export function foldPermissionResolvedEvent(
+  messages: UnifiedMessage[],
+  event: Extract<EngineEvent, { type: 'permission.resolved' }>,
+  now: number,
+): UnifiedMessage[] {
+  return messages.map((m) => {
+    if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== event.requestId) return m;
+    const effectiveNote = event.note || (m.kind === 'ask_user' ? m.answeredNote : undefined);
+    const settled = m.answeredOptionId;
+    if (m.kind === 'ask_user') {
+      if (Array.isArray(event.optionId)) {
+        return {
+          ...m,
+          answeredOptionIds: event.optionId,
+          answeredOptionId: event.optionId[0] ?? settled ?? (effectiveNote ? '__note__' : '__cancelled__'),
+          answeredNote: effectiveNote,
+          resolvedAt: now,
+        };
+      }
+      return {
+        ...m,
+        answeredOptionId: event.optionId ?? settled ?? (effectiveNote ? '__note__' : '__cancelled__'),
+        answeredNote: effectiveNote,
+        resolvedAt: now,
+      };
+    }
+    return {
+      ...m,
+      answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? settled ?? '__cancelled__' : event.optionId ?? settled ?? '__cancelled__',
+      resolvedAt: now,
+    };
+  });
+}
+
+/** turn.ended 折叠：段末计划卡提升 + 流/工具卡收尾 + turn_end 统计行生成。 */
+export function foldTurnEndedEvent(
+  messages: UnifiedMessage[],
+  event: Extract<EngineEvent, { type: 'turn.ended' }>,
+  ctx: FoldCtx | undefined,
+  now: number,
+  uuid: () => string,
+): UnifiedMessage[] {
+  const promoted = ((): UnifiedMessage[] => {
+    if (!(ctx?.planMode && planStreamsAsText(ctx.engine))) return messages;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.kind !== 'text' || m.turnId !== event.turnId) continue;
+      if (m.planDoc || !looksLikePlanDoc(m.text)) return messages;
+      return collapsePlanDocsPerTurn(
+        [...messages.slice(0, i), { ...m, planDoc: true }, ...messages.slice(i + 1)],
+        event.turnId,
+      ).messages;
+    }
+    return messages;
+  })();
+  const closed = promoted.map((m) => {
+    if ((m.kind === 'text' || m.kind === 'thinking') && m.turnId === event.turnId && m.streaming) {
+      if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
+      return { ...m, streaming: false };
+    }
+    if (
+      m.kind === 'tool_call' && m.turnId === event.turnId
+      && (
+        m.status === 'in_progress' || m.status === 'pending'
+        || (!!ctx?.aborted && isTerminalToolStatus(m.status)
+          && !!m.content?.workflow && workflowViewHasActiveMembers(m.content.workflow))
+      )
+    ) {
+      const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
+      if (ctx?.aborted) {
+        const nextStatus = m.status === 'in_progress' || m.status === 'pending' ? 'canceled' as const : m.status;
+        const aborted = { ...m, status: nextStatus, durationMs: elapsed };
+        return healWorkflowCardMessage(aborted) ?? aborted;
+      }
+      if (m.content?.background) return m;
+      if (isTaskLikeToolCall(m)) {
+        return {
+          ...m,
+          status: 'completed' as const,
+          durationMs: elapsed,
+          content: { ...(m.content ?? {}), bgFallbackSettled: true },
+        };
+      }
+      return { ...m, content: { ...(m.content ?? {}), bgFallbackSettled: true } };
+    }
+    if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {
+      return { ...m, answeredOptionId: '__cancelled__' };
+    }
+    return m;
+  });
+  if ((event.stopReason === 'error' || event.stopReason === 'background') && !event.showStats) return closed;
+  return [
+    ...closed,
+    {
+      kind: 'turn_end',
+      id: uuid(),
+      turnId: event.turnId,
+      stopReason: event.stopReason,
+      ...(event.backgroundPending !== undefined ? { backgroundPending: event.backgroundPending } : {}),
+      ...(event.backgroundKind ? { backgroundKind: event.backgroundKind } : {}),
+      ...(event.userStopped ? { userStopped: true as const } : {}),
+      usage: event.usage,
+      durationMs: event.durationMs,
+      apiDurationMs: event.apiDurationMs,
+      outputDurationMs: event.outputDurationMs,
+      subagentDurationMs: event.subagentDurationMs,
+      engine: ctx?.engine,
+      modelId: ctx?.modelId,
+      resolvedModel: event.resolvedModel,
+      ...(ctx?.engine && USAGE_REPAIRED_ON_WRITE[ctx.engine] ? { usageRepaired: true as const } : {}),
+      createdAt: now,
+    },
+  ];
+}
+
+/** turn.retry.* 折叠：更新本回合或无回合错误卡的 retry 脚注。 */
+export function foldTurnRetryEvent(
+  messages: UnifiedMessage[],
+  event: Extract<
+    EngineEvent,
+    {
+      type:
+        | 'turn.retry.scheduled'
+        | 'turn.retry.started'
+        | 'turn.retry.exhausted'
+        | 'turn.retry.cancelled'
+        | 'turn.retry.recovered';
+    }
+  >,
+  ctx: FoldCtx | undefined,
+): UnifiedMessage[] {
+  const idx = lastErrorCardIndex(messages, event.turnId);
+  if (idx < 0) return messages;
+  const next = [...messages];
+  const m = next[idx]!;
+  if (m.kind !== 'error') return messages;
+  if (event.type === 'turn.retry.scheduled') {
+    next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempt, maxAttempts: event.maxAttempts, nextAt: event.nextAt, exhausted: false } };
+  } else if (event.type === 'turn.retry.started') {
+    next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempt, nextAt: undefined, exhausted: false } };
+  } else if (event.type === 'turn.retry.exhausted') {
+    next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempts, maxAttempts: m.retry?.maxAttempts ?? event.attempts, nextAt: undefined, exhausted: true } };
+  } else if (event.type === 'turn.retry.cancelled') {
+    next[idx] = { ...m, retry: { ...m.retry, cancelled: true, nextAt: undefined } };
+  } else {
+    const suffix = (ctx?.lang ?? 'zh') === 'zh' ? '（已自动恢复）' : ' (auto-recovered)';
+    next[idx] = {
+      ...m,
+      message: m.message.includes(suffix) ? m.message : `${m.message}${suffix}`,
+      retry: { ...m.retry, recovered: true },
+    };
+  }
+  return next;
+}
