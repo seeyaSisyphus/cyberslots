@@ -6,12 +6,11 @@
  */
 
 import { memo, useEffect, useMemo, useState } from 'react';
-import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
-import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
+import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
 import { isUserStoppedTurn } from '@shared/turnFold';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
-import { shouldRenderSubagentResult } from '@shared/subagentTranscript';
+import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
 import { isCompactionNotice } from '@shared/compaction';
 import { errorCardView } from '@shared/errorDetail';
 import { shouldShowTurnTokens } from '@shared/engineCapabilities';
@@ -1083,64 +1082,48 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   const events = c?.progress?.events ?? [];
   const transcript = c?.progress?.transcript ?? [];
   const summary = c?.text;
-  // 任务书与卡内文本的关系（同手机端口径）：有任务书 → 已由过程的「任务」段承载，
-  // 卡内同文本不再当结果摘要重复一遍；没有任务书（旧卡）→ 运行中的 text 就是任务书
-  // 本身，用带标签的「任务」段承载并排在最前。
-  const briefInBubble = !!c?.taskPrompt;
-  const briefOnly = !!summary && !c?.receipt && (briefInBubble ? summary === c.taskPrompt : active);
-  // 结果摘要段是否渲染：唯一判据在 `@shared/subagentTranscript` 的
-  // `shouldRenderSubagentResult`（卡内 / 大窗 / 宿主三处同源）。卡内额外保留
-  // `briefOnly`：没有任务书的旧卡，运行中的 `text` 就是任务书本身，不当作结果摘要。
-  const showResult = shouldRenderSubagentResult({
-    summary,
-    taskPrompt: c?.taskPrompt,
-    entries: transcript,
-    receipt: c?.receipt,
-  });
-  const sub = c?.subagent;
-  // 旧版批量卡（一张卡聚合多个成员）：transcriptIds 长度 >1 是唯一 legacy 判据；
-  // 新拆卡每卡只有一个成员。legacy 卡显示成员名单 + 按成员抽屉，不再冒认单个成员。
-  const legacyMembers = sub?.transcriptIds ?? [];
-  const legacyBatch = legacyMembers.length > 1;
-  // 结果段标签：preview 来源（wait 快照只给 `<preview>`）如实标「结果预览」。
-  const resultLabel = c?.receipt
-    ? t('subagentReceipt')
-    : active
-      ? t('subagentBrief')
-      : sub?.resultSource === 'preview'
-        ? t('subagentResultPreview')
-        : t('subagentResult');
-  // 后台任务等待卡：引擎「等后台任务」调用靠 `content.bgWait` 标记套用本卡外观
-  // （见 @shared/toolPresentation 的 task 判定 —— 裸 progress.line 不算 task，
-  // 否则命令卡的流式进度行会把它误升级成任务卡），但它不是子代理 —— 卡头换沙漏
-  // 且不显子代理星环。
   const wait = c?.bgWait === true;
-  // 执行态微标（唯一判据在 @shared/taskExecBadge，与手机端共用同一份源码）：运行中才有标；
-  // 结束一律清标、不留痕（用户裁定 2026-09-22）；detached = 引擎无逐任务终态事件。
-  const execBadge = taskExecBadge({ background: c?.background, tracking: c?.bgTracking, wait }, active ? 'running' : 'settled');
-  const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
-  // 推断模型（引擎未回报实际值，如 codex 未指定模型的 fork）：以 ≈ 前缀 + 提示
-  // 与权威值区分渲染 —— 绝不与引擎自报值同形（防「看着像实测」的静默误导）。
-  // 推断值有两种依据：inherited（按引擎语义跟随主模型）/ configured（按本应用为该角色配的模型）。
-  const inferredSource = !sub?.modelsUsed?.length && modelBadge ? sub?.modelSource : undefined;
-  const modelInferred = inferredSource === 'inherited' || inferredSource === 'configured';
-  // 「我配的 → 实际跑的」对账：配置值被引擎/网关改写时同屏两个取值
-  //（中性呈现，不滥用报警色与感叹号误导用户；诊断明细落兼容性审计，悬浮提供解释）。
-  const modelDrift = !!modelBadge && !sub?.modelsUsed?.length && sub?.drift === true && !!sub?.configured;
-  // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
-  const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
+  const sub = c?.subagent;
   const stats = sub?.stats;
-  // 引擎没给用量（codex 走汇总池、omp 无子代理用量通道…）：终态卡展开区如实说明，不留空白
-  // 让人误以为界面丢了数据；派发回执卡不挂（它的用量本就不会有，回执标已正名）。
-  const statsMissing = !!sub && !c?.receipt && !active && !stats;
-  const hasDetail = legacyBatch || !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPrompt || c?.taskPromptMissing
-    || c?.bgTracking === 'detached' || c?.bgFallbackSettled || statsMissing);
   const progressLine = c?.progress?.line;
   const activity = c?.progress?.activity;
-  // 底部流光（card-sweep）：仅在卡片分行（下方有在途执行行 progressLine，或已展开详情）时
-  // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
-  const hasBottomContent = !!progressLine || !!activity || (open && hasDetail);
-  const showSweep = active && hasBottomContent;
+  const {
+    legacyMembers,
+    legacyBatch,
+    briefInBubble,
+    briefOnly,
+    showResult,
+    resultLabelKey,
+    execBadge,
+    modelBadge,
+    inferredSource,
+    modelInferred,
+    modelDrift,
+    roleBadge,
+    statsMissing,
+    hasDetail,
+    showSweep,
+    hasZoom,
+  } = deriveTaskCardViewModel({
+    title: msg.title,
+    active,
+    open,
+    wait,
+    receipt: c?.receipt,
+    background: c?.background,
+    bgTracking: c?.bgTracking,
+    bgFallbackSettled: c?.bgFallbackSettled,
+    taskPrompt: c?.taskPrompt,
+    taskPromptMissing: c?.taskPromptMissing,
+    summary,
+    progressLine,
+    activity,
+    eventsCount: events.length,
+    tailLength: tail?.length ?? 0,
+    transcript,
+    subagent: sub,
+  });
+  const resultLabel = t(resultLabelKey);
   return (
     <div className={`subagent-card-shell overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
@@ -1229,8 +1212,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
         {/* ⤢ 放大：与「展开」解耦（展开是就地内嵌，放大进全屏只读模态）。 */}
-        {!(sub?.runEpoch !== undefined && (sub?.transcriptIds?.length ?? 0) === 0) &&
-          (transcript.length > 0 || !!c?.taskPrompt) && (
+        {hasZoom && (
           <Tip content={t('subagentExpand')}>
             <span
               role="button"

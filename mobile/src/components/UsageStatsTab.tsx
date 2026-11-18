@@ -9,7 +9,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { createPortal } from 'react-dom';
 import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, LayoutGrid, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
-import type { ModelUsageRow, OmpAccountQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
+import type { OmpAccountQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -34,17 +34,23 @@ import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
 import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
-import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
+import {
+  computeCacheHitPercent,
+  computeFreshInputTokens,
+  formatCacheHitPercent,
+  nextModelSortState,
+  resolveUsageRange,
+  sortModelUsageRows,
+  type ModelSortKey,
+  type ModelSortState,
+  type UsageRangePreset,
+} from '@shared/usageAggregation';
+import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
 
 /** 引擎显示名 —— 单一真源是 `@shared/types` 的 `engineDisplayLabel`
  *  （别名安全：宿主仍是旧版时 `omp-rpc` 也显示为「Oh My Pi」）。 */
 
-export type ModelSortKey = 'cost' | 'requests' | 'fresh' | 'input' | 'output' | 'cacheRate' | 'model';
-
-export interface ModelSortState {
-  key: ModelSortKey;
-  dir: 'asc' | 'desc';
-}
+export type { ModelSortKey, ModelSortState };
 
 const SORT_STORAGE_KEY = 'cs_mobile_usage_model_sort';
 const VALID_SORT_KEYS: ModelSortKey[] = ['cost', 'requests', 'fresh', 'input', 'output', 'cacheRate', 'model'];
@@ -153,11 +159,7 @@ function ModelSortMenu({ open, current, anchorRect, onSelect, onClose }: ModelSo
               type="button"
               onClick={() => {
                 haptics.selection();
-                if (active) {
-                  onSelect({ key: opt.key, dir: current.dir === 'asc' ? 'desc' : 'asc' });
-                } else {
-                  onSelect({ key: opt.key, dir: opt.key === 'model' ? 'asc' : 'desc' });
-                }
+                onSelect(nextModelSortState(current, opt.key));
                 onClose();
               }}
               className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12px] font-medium transition active:scale-[0.98] ${
@@ -185,37 +187,16 @@ function ModelSortMenu({ open, current, anchorRect, onSelect, onClose }: ModelSo
 const DAY_MS = 86_400_000;
 const REFRESH_MS = 30_000;
 
-type RangePreset = 'today' | '1d' | '7d' | '14d' | '30d';
+type RangePreset = UsageRangePreset;
 
-const RANGE_LABELS: Record<RangePreset, { zh: string; en: string }> = {
-  today: { zh: '今日', en: 'Today' },
-  '1d': { zh: '近1天', en: '24h' },
-  '7d': { zh: '近7天', en: '7d' },
-  '14d': { zh: '近14天', en: '14d' },
-  '30d': { zh: '近30天', en: '30d' },
+const RANGE_LABEL_KEYS: Record<RangePreset, MobileMsgKey> = {
+  today: 'usageRangeToday',
+  '1d': 'usageRange1d',
+  '7d': 'usageRange7d',
+  '14d': 'usageRange14d',
+  '30d': 'usageRange30d',
 };
 const RANGE_IDS: RangePreset[] = ['today', '1d', '7d', '14d', '30d'];
-
-function dayStart(ms: number): number {
-  const d = new Date(ms);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
-}
-
-function resolveRange(preset: RangePreset, now = Date.now()): { start: number; end: number } {
-  switch (preset) {
-    case 'today':
-      return { start: dayStart(now), end: now };
-    case '1d':
-      return { start: now - DAY_MS, end: now };
-    case '7d':
-      return { start: dayStart(now - 6 * DAY_MS), end: now };
-    case '14d':
-      return { start: dayStart(now - 13 * DAY_MS), end: now };
-    case '30d':
-      return { start: dayStart(now - 29 * DAY_MS), end: now };
-  }
-}
 
 export default function UsageStatsTab(): JSX.Element {
   const t = useT();
@@ -274,7 +255,7 @@ export default function UsageStatsTab(): JSX.Element {
     saveModelSort(newSort);
   };
   const load = useCallback(async (): Promise<void> => {
-    const { start, end } = resolveRange(range);
+    const { start, end } = resolveUsageRange(range);
     setLoading(true);
     try {
       const result = await client.call<UsageStatsResult>('usage.stats', {
@@ -349,40 +330,16 @@ export default function UsageStatsTab(): JSX.Element {
   }, [antigravityPool, antigravityEnabled, connState]);
 
   const totals = data?.totals;
-  const freshInput = Math.max(0, (totals?.inputTokens ?? 0) - (totals?.cachedTokens ?? 0));
-  const hitRate = totals && totals.inputTokens > 0 ? totals.cachedTokens / totals.inputTokens : 0;
-  const hitPercent = Math.max(0, Math.min(100, hitRate * 100));
+  const freshInput = computeFreshInputTokens(totals?.inputTokens ?? 0, totals?.cachedTokens ?? 0);
+  const hitPercent = computeCacheHitPercent(totals?.inputTokens ?? 0, totals?.cachedTokens ?? 0);
 
-  const sortedByModel = useMemo(() => {
-    if (!data?.byModel) return [];
-    const pick = (mb: ModelUsageRow): number | string => {
-      switch (sort.key) {
-        case 'model':
-          return mb.model || (lang === 'zh' ? '默认模型' : 'Default Model');
-        case 'requests':
-          return mb.requests;
-        case 'input':
-          return mb.inputTokens;
-        case 'fresh':
-          return Math.max(0, mb.inputTokens - mb.cachedTokens);
-        case 'output':
-          return mb.outputTokens;
-        case 'cacheRate':
-          return mb.inputTokens > 0 ? mb.cachedTokens / mb.inputTokens : 0;
-        case 'cost':
-          return mb.costUsd;
-      }
-    };
-    const dir = sort.dir === 'asc' ? 1 : -1;
-    return [...data.byModel].sort((a, b) => {
-      const av = pick(a);
-      const bv = pick(b);
-      if (typeof av === 'string') {
-        return dir * av.localeCompare(bv as string, lang === 'zh' ? 'zh-Hans-CN' : 'en', { numeric: true, sensitivity: 'base' });
-      }
-      return dir * ((av as number) - (bv as number));
-    });
-  }, [data?.byModel, sort, lang]);
+  const sortedByModel = useMemo(
+    () =>
+      data?.byModel
+        ? sortModelUsageRows(data.byModel, sort, { lang, defaultModelLabel: t('usageDefaultModelLabel') })
+        : [],
+    [data?.byModel, sort, lang, t],
+  );
   const antigravitySlotLabel = (slot: number): string =>
     antigravityPool?.multiAccountSupported === false ? t('antigravityDefaultAccount') : t('antigravityAccountN', { n: slot });
   const antigravityQuota = useMemo(
@@ -457,7 +414,7 @@ export default function UsageStatsTab(): JSX.Element {
                 color: range === r ? 'var(--accent)' : 'var(--ink-soft)',
               }}
             >
-              {RANGE_LABELS[r][lang === 'zh' ? 'zh' : 'en']}
+              {t(RANGE_LABEL_KEYS[r])}
             </button>
           ))}
         </div>
@@ -467,11 +424,11 @@ export default function UsageStatsTab(): JSX.Element {
       <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-faint)' }}>
         <span>
           {connState !== 'ready'
-            ? (lang === 'zh' ? '连接桌面中…' : 'Connecting to desktop…')
+            ? t('usageConnectingDesktop')
             : error
-              ? (lang === 'zh' ? '统计加载失败，点刷新重试' : 'Load failed, tap refresh')
+              ? t('usageLoadFailedRetry')
               : data
-                ? `${engine === 'all' ? (lang === 'zh' ? '全部引擎' : 'All engines') : engineDisplayLabel(engine)} · ${RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']} ${lang === 'zh' ? '用量' : 'Usage'}`
+                ? `${engine === 'all' ? t('usageAllEnginesLabel') : engineDisplayLabel(engine)} · ${t(RANGE_LABEL_KEYS[range])} ${t('usageUnitLabel')}`
                 : ' '}
         </span>
         <button
@@ -481,7 +438,7 @@ export default function UsageStatsTab(): JSX.Element {
           style={{ color: 'var(--ink-soft)' }}
         >
           {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={12} />}
-          {lang === 'zh' ? '刷新' : 'Refresh'}
+          {t('usageRefresh')}
         </button>
       </div>
 
@@ -491,7 +448,7 @@ export default function UsageStatsTab(): JSX.Element {
             <BrandHero size={56} />
           </div>
           <span className="hero-in text-[12px]" style={{ color: 'var(--ink-faint)', animationDelay: '120ms' }}>
-            {lang === 'zh' ? '正在加载用量统计…' : 'Loading usage statistics…'}
+            {t('usageLoadingStats')}
           </span>
         </div>
       ) : data ? (
@@ -500,7 +457,7 @@ export default function UsageStatsTab(): JSX.Element {
           <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               <Zap size={13} style={{ color: 'var(--accent)' }} />
-              {lang === 'zh' ? '总 Token' : 'Total Tokens'}
+              {t('usageTotalTokensShort')}
             </div>
             <div className="mt-1 flex items-baseline gap-2">
               <span className="text-[28px] font-semibold leading-none tabular-nums" style={{ color: 'var(--ink)' }}>
@@ -513,19 +470,19 @@ export default function UsageStatsTab(): JSX.Element {
               )}
             </div>
             <div className="mt-3 grid grid-cols-3 gap-2">
-              <MiniStat icon={<MessageCircle size={13} />} label={lang === 'zh' ? '提问' : 'Questions'} value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
-              <MiniStat icon={<Activity size={13} />} label={lang === 'zh' ? '请求' : 'Requests'} value={fmtInt(totals?.requests ?? 0)} color="var(--info)" />
-              <MiniStat icon={<Coins size={13} />} label={lang === 'zh' ? '费用' : 'Cost'} value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
+              <MiniStat icon={<MessageCircle size={13} />} label={t('usageQuestionsShort')} value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
+              <MiniStat icon={<Activity size={13} />} label={t('usageRequestsShort')} value={fmtInt(totals?.requests ?? 0)} color="var(--info)" />
+              <MiniStat icon={<Coins size={13} />} label={t('usageCostShort')} value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
             </div>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              <MiniStat icon={<ArrowUpFromLine size={12} />} label={lang === 'zh' ? '实际上行' : 'Input'} value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
-              <MiniStat icon={<ArrowDownToLine size={12} />} label={lang === 'zh' ? '下行' : 'Output'} value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
-              <MiniStat icon={<Sparkles size={12} />} label={lang === 'zh' ? '缓存读取' : 'Cached'} value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
+              <MiniStat icon={<ArrowUpFromLine size={12} />} label={t('usageFreshInputShort')} value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
+              <MiniStat icon={<ArrowDownToLine size={12} />} label={t('usageOutputShort')} value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
+              <MiniStat icon={<Sparkles size={12} />} label={t('usageCachedShort')} value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
               <div className="rounded-xl border p-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
                 <div className="flex items-center justify-between text-[10.5px]">
-                  <span style={{ color: 'var(--ink-faint)' }}>{lang === 'zh' ? '缓存命中' : 'Cache Hit'}</span>
+                  <span style={{ color: 'var(--ink-faint)' }}>{t('usageCacheHitShort')}</span>
                   <span className="font-semibold tabular-nums" style={{ color: 'var(--ok)' }}>
-                    {hitPercent.toFixed(hitPercent >= 99.95 ? 0 : 1)}%
+                    {formatCacheHitPercent(hitPercent)}
                   </span>
                 </div>
                 <div className="mt-2 h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--bg-active)' }}>
@@ -599,7 +556,7 @@ export default function UsageStatsTab(): JSX.Element {
           {/* 套餐余量 */}
           {quotas && quotas.length > 0 && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{lang === 'zh' ? '套餐余量' : 'Quota'}</h2>
+              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('usageQuotaTitle')}</h2>
               <div className="space-y-1.5">
                 {quotas.map((q) => (
                   <ProviderQuotaRow key={q.provider} q={q} lang={lang} />
@@ -666,9 +623,9 @@ export default function UsageStatsTab(): JSX.Element {
           {/* 趋势图 */}
           <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{lang === 'zh' ? '使用趋势' : 'Trend'}</h2>
+              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('usageTrendShort')}</h2>
               <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']}
+                {t(RANGE_LABEL_KEYS[range])}
               </span>
             </div>
             <TrendChart result={data} lang={lang} />
@@ -700,11 +657,12 @@ const QUOTA_PROVIDER_LABELS: Record<string, string> = {
 };
 
 function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: string }): JSX.Element {
+  const loc = lang === 'zh' ? 'zh' : 'en';
   const label = QUOTA_PROVIDER_LABELS[q.provider] ?? q.provider;
   if (!q.ok) {
     return (
       <div className="rounded-xl border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink-faint)' }}>
-        <span className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</span> {lang === 'zh' ? '查询失败' : 'Query failed'}
+        <span className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</span> {translate('usageQuotaFailed', undefined, loc)}
       </div>
     );
   }
@@ -714,7 +672,7 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
         <div className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</div>
         {q.balances.map((b, i) => (
           <div key={i} className="mt-0.5 flex items-center justify-between tabular-nums">
-            <span style={{ color: 'var(--ink-faint)' }}>{lang === 'zh' ? '余额' : 'Balance'}</span>
+            <span style={{ color: 'var(--ink-faint)' }}>{translate('usageQuotaBalance', undefined, loc)}</span>
             <span style={{ color: 'var(--ink)' }}>
               {b.currency === 'CNY' || b.currency === 'RMB' ? '¥' : b.currency === 'USD' ? '$' : `${b.currency} `}
               {b.amount.toFixed(2)}
@@ -740,7 +698,7 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
             return (
               <Fragment key={tier.name}>
                 <span style={{ color: 'var(--ink-faint)' }}>
-                  {tier.name === 'five_hour' ? (lang === 'zh' ? '5小时' : '5h') : (lang === 'zh' ? '7天' : '7d')}
+                  {tier.name === 'five_hour' ? translate('usageQuota5h', undefined, loc) : translate('usageQuota7d', undefined, loc)}
                 </span>
                 <span
                   className="justify-self-end text-right font-medium"
@@ -750,7 +708,7 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
                 </span>
                 {hasAnyCd && (
                   <span className="justify-self-start text-left" style={{ color: 'var(--ink-faint)' }}>
-                    {cd ? (lang === 'zh' ? `恢复 ${cd}` : `resets ${cd}`) : ''}
+                    {cd ? translate('usageQuotaResets', { cd }, loc) : ''}
                   </span>
                 )}
               </Fragment>
@@ -763,17 +721,19 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
 }
 
 function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
+  const loc = lang === 'zh' ? 'zh' : 'en';
   if (isOmpWeeklyWindow(w)) {
-    return lang === 'zh' ? '7天' : '7d';
+    return translate('usageQuota7d', undefined, loc);
   }
   const lo = w.windowId.toLowerCase();
   if (lo === '5h' || lo === '5hour' || lo === 'daily') {
-    return lang === 'zh' ? '5小时' : '5h';
+    return translate('usageQuota5h', undefined, loc);
   }
   return w.windowLabel || w.windowId;
 }
 
 export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: string }): JSX.Element {
+  const loc = lang === 'zh' ? 'zh' : 'en';
   const groups = groupOmpQuotaWindows(account.windows);
   const title = account.label ?? account.email;
   const statusTone = ompAccountStatusTone(account.windows);
@@ -788,7 +748,7 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
         )}
         <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
           <BrandSpinner size={12} color="var(--accent)" />
-          {lang === 'zh' ? '额度查询中…' : 'Checking quota…'}
+          {translate('usageQuotaChecking', undefined, loc)}
         </div>
       </div>
     );
@@ -879,7 +839,7 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
                         className="justify-self-start self-baseline text-left text-[10.5px]"
                         style={{ gridColumn: 4, gridRow: row, color: 'var(--ink-faint)' }}
                       >
-                        {cd ? (lang === 'zh' ? `恢复 ${cd}` : cd) : ''}
+                        {cd ? (loc === 'zh' ? translate('usageQuotaResets', { cd }, loc) : cd) : ''}
                       </span>
                     )}
                   </Fragment>
@@ -894,15 +854,16 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
 }
 
 function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requests: number; inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number; pricing?: { model: string }; unpriced?: boolean; costPartial?: boolean }; lang: string; currency: 'usd' | 'cny'; cnyRate: number }): JSX.Element {
-  const fresh = Math.max(0, row.inputTokens - row.cachedTokens);
-  const rate = row.inputTokens > 0 ? row.cachedTokens / row.inputTokens : 0;
-  const pct = Math.max(0, Math.min(100, rate * 100));
+  const loc = lang === 'zh' ? 'zh' : 'en';
+  const defaultModelLabel = translate('usageDefaultModelLabel', undefined, loc);
+  const fresh = computeFreshInputTokens(row.inputTokens, row.cachedTokens);
+  const pct = computeCacheHitPercent(row.inputTokens, row.cachedTokens);
   const hasCache = row.cachedTokens > 0 && pct > 0 && row.inputTokens > fresh;
   return (
     <div className="rounded-xl border px-3 py-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
       <div className="flex items-center justify-between gap-2">
-        <span className="min-w-0 truncate text-[12px] font-medium" style={{ color: 'var(--ink)' }} title={row.model || '默认模型'}>
-          {row.model || (lang === 'zh' ? '默认模型' : 'Default Model')}
+        <span className="min-w-0 truncate text-[12px] font-medium" style={{ color: 'var(--ink)' }} title={row.model || defaultModelLabel}>
+          {row.model || defaultModelLabel}
         </span>
         <span className="shrink-0 text-[11.5px] font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
           {/* 未匹配费率 → 「—」而非 `¥0`（后者读成免费）；有价+无价混存 →
@@ -914,7 +875,7 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
       </div>
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px]">
         <div className="shrink-0" style={{ color: 'var(--ink-faint)' }}>
-          <span>{fmtInt(row.requests)} {lang === 'zh' ? '次' : 'reqs'}</span>
+          <span>{fmtInt(row.requests)} {translate('usageReqsUnit', undefined, loc)}</span>
         </div>
         <div className="flex items-center justify-end gap-2 tabular-nums">
           <span className="flex items-center gap-0.5" style={{ color: COLOR_INPUT }}>
@@ -933,7 +894,7 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
           {hasCache && (
             <span className="flex items-center gap-0.5 font-medium" style={{ color: 'var(--ok)' }}>
               <Sparkles size={9} style={{ color: COLOR_CACHE }} />
-              {pct.toFixed(pct >= 99.95 ? 0 : 1)}%
+              {formatCacheHitPercent(pct)}
             </span>
           )}
         </div>
@@ -999,6 +960,7 @@ interface ChartPoint {
 }
 
 function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }): JSX.Element {
+  const loc = lang === 'zh' ? 'zh' : 'en';
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [visible, setVisible] = useState<Record<ChartSeries, boolean>>({
@@ -1033,7 +995,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
     let mt = 0;
     let mr = 0;
     for (const b of buckets) {
-      if (visible.input) mt = Math.max(mt, Math.max(0, b.inputTokens - b.cachedTokens));
+      if (visible.input) mt = Math.max(mt, computeFreshInputTokens(b.inputTokens, b.cachedTokens));
       if (visible.output) mt = Math.max(mt, b.outputTokens);
       if (visible.cache) mt = Math.max(mt, b.cachedTokens);
       if (visible.req) mr = Math.max(mr, b.requests);
@@ -1046,7 +1008,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
       const frac = n <= 1 ? 0.5 : i / (n - 1);
       return {
         x: PAD.l + frac * plotW,
-        yIn: PAD.t + (1 - Math.max(0, b.inputTokens - b.cachedTokens) / maxT) * plotH,
+        yIn: PAD.t + (1 - computeFreshInputTokens(b.inputTokens, b.cachedTokens) / maxT) * plotH,
         yOut: PAD.t + (1 - b.outputTokens / maxT) * plotH,
         yCache: PAD.t + (1 - b.cachedTokens / maxT) * plotH,
         yReq: PAD.t + (1 - b.requests / maxR) * plotH,
@@ -1146,32 +1108,32 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
       )}
       {empty && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-          暂无数据
+          {translate('usageNoChartData', undefined, loc)}
         </div>
       )}
       {/* 底部交互式图例 — 点击可切换对应折线显隐 */}
       <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[10.5px]">
         <LegendButton
           color={COLOR_INPUT}
-          label={lang === 'zh' ? '实际上行' : 'Input'}
+          label={translate('usageFreshInputShort', undefined, loc)}
           active={visible.input}
           onClick={() => toggle('input')}
         />
         <LegendButton
           color={COLOR_OUTPUT}
-          label={lang === 'zh' ? '下行' : 'Output'}
+          label={translate('usageOutputShort', undefined, loc)}
           active={visible.output}
           onClick={() => toggle('output')}
         />
         <LegendButton
           color={COLOR_CACHE}
-          label={lang === 'zh' ? '缓存读取' : 'Cached'}
+          label={translate('usageCachedShort', undefined, loc)}
           active={visible.cache}
           onClick={() => toggle('cache')}
         />
         <LegendButton
           color={COLOR_REQ}
-          label={lang === 'zh' ? '请求' : 'Requests'}
+          label={translate('usageRequestsShort', undefined, loc)}
           dashed
           active={visible.req}
           onClick={() => toggle('req')}

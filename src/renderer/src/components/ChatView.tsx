@@ -41,6 +41,7 @@ import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
+import { isSessionBoundToTask } from '@shared/cronTargets';
 import { fmtTurnElapsed } from '@shared/format';
 import type { UnifiedMessage } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
@@ -211,7 +212,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const isWork = meta?.chatMode === 'work';
   // 定时任务徽标：只统计绑定到本会话的任务；hover 显示数量与最近一次触发时刻。
   const cronTasks = useChatStore((s) => s.cronTasks);
-  const myCrons = useMemo(() => cronTasks.filter((x) => x.sessionId === sessionId), [cronTasks, sessionId]);
+  const myCrons = useMemo(() => cronTasks.filter((x) => isSessionBoundToTask(x, sessionId)), [cronTasks, sessionId]);
   const nextCronAt = useMemo(() => {
     let best: number | null = null;
     for (const task of myCrons) {

@@ -11,7 +11,16 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, Check, CheckSquare, ChevronsUpDown, MessageSquare, Minus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { baseName, timeAgo } from '@shared/format';
 import type { SessionSummary } from '../rpc/protocol';
-import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
+import {
+  compareArchivedSessions,
+  computeArchiveCleanupCutoff,
+  DEFAULT_ARCHIVE_CLEANUP_DAYS,
+  deriveTriSelectionState,
+  filterExpiredArchivedSessions,
+  groupArchivedByPosition,
+  toggleScopeSelection,
+} from '@shared/archiveModel';
+import { projectRawKey, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -109,13 +118,11 @@ function readStoredCollapsed(): Record<string, boolean> {
 }
 
 function groupSessions(sorted: SessionSummary[], workspaces: ReadonlyArray<WorkspaceRef>, sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
-  const result = groupSessionsByProject(sorted, workspaces, '聊天');
-  if (sortKey === 'title') {
-    result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
-  } else if (sortKey === 'titleDesc') {
-    result.sort((a, b) => b.label.localeCompare(a.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
-  }
-  return result;
+  return groupArchivedByPosition(sorted, workspaces, {
+    chatLabel: '聊天',
+    projectKeyOf: projectRawKey,
+    titleSortDir: sortKey === 'title' ? 'asc' : sortKey === 'titleDesc' ? 'desc' : undefined,
+  });
 }
 
 interface Sample {
@@ -810,7 +817,7 @@ export default function ArchivePage(): JSX.Element {
 
   // 按天清理与批量删除状态（对齐桌面端 ArchivedView 逻辑）
   const [cleanupSheetOpen, setCleanupSheetOpen] = useState(false);
-  const [cleanupDays, setCleanupDays] = useState(30);
+  const [cleanupDays, setCleanupDays] = useState(DEFAULT_ARCHIVE_CLEANUP_DAYS);
   const [preview, setPreview] = useState(false);
   const [confirmCleanupTargets, setConfirmCleanupTargets] = useState<SessionSummary[] | null>(null);
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
@@ -887,25 +894,25 @@ export default function ArchivePage(): JSX.Element {
   };
 
   const sortedArchived = useMemo(() => {
-    const arr = [...archivedSessions];
-    if (sortKey === 'archivedAt') {
-      arr.sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt));
-    } else if (sortKey === 'archivedAtAsc') {
-      arr.sort((a, b) => (a.archivedAt ?? a.updatedAt) - (b.archivedAt ?? b.updatedAt));
-    } else if (sortKey === 'title') {
-      arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
-    } else if (sortKey === 'titleDesc') {
-      arr.sort((a, b) => b.title.localeCompare(a.title, 'zh') || b.updatedAt - a.updatedAt);
-    } else {
-      arr.sort((a, b) => (sortKey === 'updatedAtAsc' ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt));
-    }
-    return arr;
+    const opts =
+      sortKey === 'archivedAt'
+        ? ({ field: 'archivedAt', dir: 'desc' } as const)
+        : sortKey === 'archivedAtAsc'
+          ? ({ field: 'archivedAt', dir: 'asc' } as const)
+          : sortKey === 'title'
+            ? ({ field: 'title', dir: 'asc', locale: 'zh', tieBreakUpdatedDesc: true } as const)
+            : sortKey === 'titleDesc'
+              ? ({ field: 'title', dir: 'desc', locale: 'zh', tieBreakUpdatedDesc: true } as const)
+              : sortKey === 'updatedAtAsc'
+                ? ({ field: 'updatedAt', dir: 'asc' } as const)
+                : ({ field: 'updatedAt', dir: 'desc' } as const);
+    return [...archivedSessions].sort((a, b) => compareArchivedSessions(a, b, opts));
   }, [archivedSessions, sortKey]);
 
   // 动态计算截止时间戳与匹配项
-  const cutoff = useMemo(() => Date.now() - cleanupDays * 86_400_000, [cleanupDays]);
+  const cutoff = useMemo(() => computeArchiveCleanupCutoff(cleanupDays), [cleanupDays]);
   const cleanupMatches = useMemo(
-    () => sortedArchived.filter((s) => s.updatedAt < cutoff),
+    () => filterExpiredArchivedSessions(sortedArchived, cutoff),
     [sortedArchived, cutoff],
   );
   const matchCount = cleanupMatches.length;
@@ -945,8 +952,9 @@ export default function ArchivePage(): JSX.Element {
     return groupByProject ? activeSessions.map((s) => s.id) : displayedFlat.map((s) => s.id);
   }, [groupByProject, activeSessions, displayedFlat]);
 
-  const allSelected = allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.has(id));
-  const someSelected = allVisibleIds.some((id) => selectedIds.has(id));
+  const selectAllState = deriveTriSelectionState(allVisibleIds, selectedIds);
+  const allSelected = selectAllState === 'checked';
+  const someSelected = selectAllState === 'indeterminate';
 
   const toggleSelectOne = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -969,12 +977,8 @@ export default function ArchivePage(): JSX.Element {
   }, []);
 
   const toggleSelectAll = useCallback(() => {
-    if (allSelected) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(allVisibleIds));
-    }
-  }, [allSelected, allVisibleIds]);
+    setSelectedIds((prev) => toggleScopeSelection(prev, allVisibleIds, { preserveOutsideScope: false }));
+  }, [allVisibleIds]);
 
   const handleBatchRestore = async (): Promise<void> => {
     if (selectedIds.size === 0 || locked) return;
@@ -1575,9 +1579,8 @@ export default function ArchivePage(): JSX.Element {
           <div className="space-y-3">
             {groups.map((g) => {
               const groupSessionIds = g.sessions.map((s) => s.id);
-              const groupAllSelected = groupSessionIds.length > 0 && groupSessionIds.every((id) => selectedIds.has(id));
-              const groupSomeSelected = groupSessionIds.some((id) => selectedIds.has(id));
-              const groupState = groupAllSelected ? 'checked' : groupSomeSelected ? 'indeterminate' : 'unchecked';
+              const groupState = deriveTriSelectionState(groupSessionIds, selectedIds);
+              const groupAllSelected = groupState === 'checked';
 
               return (
                 <div key={g.key} className="space-y-2">

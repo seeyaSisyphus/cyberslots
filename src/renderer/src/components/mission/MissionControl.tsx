@@ -33,6 +33,7 @@ import { useXAgentStore } from '../../store/xagentStore';
 import { raceStageKey, useT } from '../../i18n';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
 import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
+import { taskTargetIds } from '@shared/cronTargets';
 import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
 import { RunDetailModal } from '../cron/RunDetailModal';
 import { BrandHero, BrandSpinner } from '../brand';
@@ -709,11 +710,6 @@ function InterruptedCronCard({
       {detailTask && <RunDetailModal open task={detailTask} onClose={() => setDetailTask(null)} />}
     </div>
   );
-}
-
-/** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容）。 */
-function taskTargetIds(task: { sessionId?: string; sessionIds?: string[] }): string[] {
-  return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
 }
 
 /** 总控台 cron 条只展示临近执行窗口内的任务；暂停 / 更远的任务去「定时任务」管理面板。 */

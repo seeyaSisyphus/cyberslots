@@ -25,6 +25,7 @@ import { Tip } from './Tip';
 import { SlideTabs } from './SlideTabs';
 import { CronBuilder } from './cron/CronBuilder';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
+import { computeRunningCronReconcileDiff, taskTargetIds } from '@shared/cronTargets';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { CronBoundTargetsTree } from './cron/CronSessionTreeRows';
@@ -38,11 +39,6 @@ import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { Select } from './Select';
 import OverlaySurface from './OverlaySurface';
-
-/** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容）。 */
-function taskTargetIds(task: CronTask): string[] {
-  return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
-}
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
@@ -185,11 +181,7 @@ export default function ScheduledView(): JSX.Element | null {
       if (prev) {
         const runRec = useChatStore.getState().cronRuns.find((r) => r.taskId === task.id && r.status === 'running');
         if (runRec) {
-          const prevIds = new Set([prev.sessionId, ...(prev.sessionIds ?? [])].filter(Boolean) as string[]);
-          const nextIds = new Set([task.sessionId, ...(task.sessionIds ?? [])].filter(Boolean) as string[]);
-          const known = new Set(runRec.items.flatMap((i) => [i.sessionId, i.originSessionId].filter(Boolean) as string[]));
-          const added = [...nextIds].filter((x) => !prevIds.has(x) && !known.has(x)).length;
-          const removed = runRec.items.filter((i) => i.status === 'pending' && !nextIds.has(i.sessionId)).length;
+          const { added, removed } = computeRunningCronReconcileDiff(prev, task, runRec.items);
           const parts = [
             added > 0 ? t('cronReconcileAdded', { n: added }) : '',
             removed > 0 ? t('cronReconcileRemoved', { n: removed }) : '',
@@ -309,7 +301,8 @@ export default function ScheduledView(): JSX.Element | null {
                   onDelete={() => void deleteCron(t.id)}
                   onNavigate={() => {
                     useChatStore.setState({ cronOpen: false, cronAttachSessionId: null });
-                    if (t.sessionId) useChatStore.getState().selectSession(t.sessionId);
+                    const firstTarget = taskTargetIds(t)[0];
+                    if (firstTarget) useChatStore.getState().selectSession(firstTarget);
                   }}
                 />
               ))}

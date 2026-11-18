@@ -339,6 +339,30 @@ const REPEAT_DENYLIST = [
   // 未知 JSON 窄化与字段读取（真源 @shared/jsonNarrow）
   'isPlainRecord',
   'asRecord',
+
+  // 双端卡片 / 定时 / 归档 / 用量纯核（真源 @shared/taskCardViewModel, workflowCardViewModel, cronTargets, archiveModel, usageAggregation）
+  'deriveTaskCardViewModel',
+  'deriveWorkflowCardViewModel',
+  'deriveWorkflowPhaseState',
+  'computeLiveElapsedMs',
+  'taskTargetIds',
+  'isSessionBoundToTask',
+  'splitBoundSessionIds',
+  'computeRunningCronReconcileDiff',
+  'clampArchiveCleanupDays',
+  'computeArchiveCleanupCutoff',
+  'filterExpiredArchivedSessions',
+  'compareArchivedSessions',
+  'partitionArchivedGroups',
+  'groupArchivedByPosition',
+  'deriveTriSelectionState',
+  'toggleScopeSelection',
+  'resolveUsageRange',
+  'computeFreshInputTokens',
+  'computeCacheHitPercent',
+  'formatCacheHitPercent',
+  'nextModelSortState',
+  'sortModelUsageRows',
 ];
 
 /**

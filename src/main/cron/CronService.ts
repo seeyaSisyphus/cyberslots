@@ -20,6 +20,7 @@ import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
 import { estimateSeedTokens } from '@shared/seedTokens';
+import { splitBoundSessionIds, taskTargetIds } from '@shared/cronTargets';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -145,20 +146,15 @@ export class CronService {
   /** 任务绑定的全部目标会话：旧 sessionId 单绑 + sessionIds 多绑合并去重
    * （sessionId 始终排首位，保持读取顺序稳定）。 */
   private boundSessionIds(task: CronTask): string[] {
-    const out: string[] = [];
-    if (task.sessionId) out.push(task.sessionId);
-    for (const id of task.sessionIds ?? []) {
-      if (id && !out.includes(id)) out.push(id);
-    }
-    return out;
+    return taskTargetIds(task);
   }
 
   /** 规范布局回写绑定：sessionId 承载首个目标，其余进 sessionIds（读取口径
    *  是合并集，布局归一不改变语义；fork 换绑 / rail 迁移 / save 归一化共用）。 */
   private setBoundSessions(task: CronTask, ids: string[]): void {
-    const deduped = [...new Set(ids.filter(Boolean))];
-    task.sessionId = deduped[0];
-    task.sessionIds = deduped.length > 1 ? deduped.slice(1) : undefined;
+    const { sessionId, sessionIds } = splitBoundSessionIds(ids);
+    task.sessionId = sessionId;
+    task.sessionIds = sessionIds;
   }
 
   /** 全部绑定会话都已归档 = 调度暂停口径（部分归档照常触发，归档目标在
@@ -478,8 +474,7 @@ export class CronService {
       this.upsert({
         ...task,
         ...fallback,
-        sessionId: rebound[0],
-        sessionIds: rebound.slice(1),
+        ...splitBoundSessionIds(rebound),
         enabled: task.pausedByArchive ? true : task.enabled,
         pausedByArchive: undefined,
       });

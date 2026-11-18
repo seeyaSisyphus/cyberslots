@@ -37,11 +37,21 @@ import {
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { timeAgo } from '@shared/format';
+import {
+  clampArchiveCleanupDays,
+  compareArchivedSessions,
+  computeArchiveCleanupCutoff,
+  DEFAULT_ARCHIVE_CLEANUP_DAYS,
+  deriveTriSelectionState,
+  filterExpiredArchivedSessions,
+  partitionArchivedGroups,
+  toggleScopeSelection,
+} from '@shared/archiveModel';
 import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
 import { useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useT } from '../i18n';
-import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
+import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { ENGINE_SHORT_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
@@ -169,7 +179,7 @@ export default function ArchivedView(): JSX.Element | null {
   // 只靠按钮二段武装，必须有独立确认面（并在执行期就地展示进度与「停止」）。
   const [clearAllConfirmOpen, setClearAllConfirmOpen] = useState(false);
   const [clearAllCount, setClearAllCount] = useState(0);
-  const [days, setDays] = useState(30);
+  const [days, setDays] = useState(DEFAULT_ARCHIVE_CLEANUP_DAYS);
   const [cleanupResult, setCleanupResult] = useState<{ deleted: number; failed: number; kept: number; aborted: boolean } | null>(null);
   // Soft keep-alive：组件本身常驻在 App 树里，关闭弹窗只是 return null，
   // 所有 useState 都还在。这里额外保存列表滚动位置，重开时恢复。
@@ -217,9 +227,9 @@ export default function ArchivedView(): JSX.Element | null {
     }
   };
 
-  const cutoff = Date.now() - days * 86_400_000;
+  const cutoff = computeArchiveCleanupCutoff(days);
   const cleanupMatches = useMemo(
-    () => sortedArchived.filter((s) => s.updatedAt < cutoff),
+    () => filterExpiredArchivedSessions(sortedArchived, cutoff),
     [sortedArchived, cutoff],
   );
   const matchCount = cleanupMatches.length;
@@ -285,8 +295,9 @@ export default function ArchivedView(): JSX.Element | null {
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
 
   const allFilteredIds = useMemo(() => filtered.map((s) => s.id), [filtered]);
-  const allSelected = allFilteredIds.length > 0 && allFilteredIds.every((id) => selectedIds.has(id));
-  const someSelected = allFilteredIds.some((id) => selectedIds.has(id));
+  const selectAllState = deriveTriSelectionState(allFilteredIds, selectedIds);
+  const allSelected = selectAllState === 'checked';
+  const someSelected = selectAllState === 'indeterminate';
 
   const toggleSelectOne = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -309,20 +320,8 @@ export default function ArchivedView(): JSX.Element | null {
   }, []);
 
   const toggleSelectAll = useCallback(() => {
-    if (allSelected) {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of allFilteredIds) next.delete(id);
-        return next;
-      });
-    } else {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of allFilteredIds) next.add(id);
-        return next;
-      });
-    }
-  }, [allSelected, allFilteredIds]);
+    setSelectedIds((prev) => toggleScopeSelection(prev, allFilteredIds, { preserveOutsideScope: true }));
+  }, [allFilteredIds]);
 
   /** 删除流程执行器（唯一入口）——单飞闸口 + 逐条实时对账 + 进度 + 可中止。
    *  · 每条之前重查 live store：目标已不在归档态（被还原 / 被别处删掉）即跳过，
@@ -517,8 +516,11 @@ export default function ArchivedView(): JSX.Element | null {
     setCleanupResult(null);
     // 重试时确认弹窗标题同步到剩余数量；首次执行 matchCount 与 confirmCount 一致。
     setConfirmCount(matchCount);
-    const deadline = Date.now() - days * 86_400_000;
-    const targets = useChatStore.getState().sessions.filter((s) => s.archived && s.updatedAt < deadline);
+    const deadline = computeArchiveCleanupCutoff(days);
+    const targets = filterExpiredArchivedSessions(
+      useChatStore.getState().sessions.filter((s) => s.archived),
+      deadline,
+    );
     const result = await runDeleteFlow('cleanup', targets, {
       // 实时对账：期间被还原、或已被改到截止线之后的会话不再删除。
       isTarget: (fresh) => fresh.updatedAt < deadline,
@@ -834,7 +836,7 @@ export default function ArchivedView(): JSX.Element | null {
                     min={1}
                     value={days}
                     onChange={(e) => {
-                      setDays(Math.max(1, Math.floor(Number(e.target.value)) || 30));
+                      setDays(clampArchiveCleanupDays(e.target.value, DEFAULT_ARCHIVE_CLEANUP_DAYS));
                       setCleanupResult(null);
                     }}
                     className="h-[26px] w-14 shrink-0 self-center rounded-lg border border-line bg-bg-input px-1.5 text-center text-[11.5px] tabular-nums leading-none text-ink outline-none focus:border-accent"
@@ -1279,19 +1281,9 @@ function DeleteOutcomeBanner({
 // ------------------------------------------------------------- sorting
 
 function sortArchived(list: SessionMeta[], mode: ArchiveSortMode): SessionMeta[] {
-  const base = mode.startsWith('title') ? 'title' : mode.startsWith('created') ? 'created' : mode.startsWith('archived') ? 'archived' : 'updated';
-  const ascending = mode.endsWith('-asc');
-  return [...list].sort((a, b) => {
-    let diff = 0;
-    if (base === 'title') {
-      diff = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
-    } else if (base === 'archived') {
-      diff = (a.archivedAt ?? a.updatedAt) - (b.archivedAt ?? b.updatedAt);
-    } else {
-      diff = (base === 'created' ? a.createdAt : a.updatedAt) - (base === 'created' ? b.createdAt : b.updatedAt);
-    }
-    return ascending ? diff : -diff;
-  });
+  const base = mode.startsWith('title') ? 'title' : mode.startsWith('created') ? 'createdAt' : mode.startsWith('archived') ? 'archivedAt' : 'updatedAt';
+  const dir = mode.endsWith('-asc') ? 'asc' : 'desc';
+  return [...list].sort((a, b) => compareArchivedSessions(a, b, { field: base, dir, numeric: true }));
 }
 // ------------------------------------------------------------- grouping
 
@@ -1307,38 +1299,7 @@ interface ArchivedGroups {
  *  入参排序，入参已按用户选择的排序条件排好）；剩下的纯聊天进 chats 组。
  *  空组不渲染。 */
 function groupArchived(archived: SessionMeta[], workspaces: WorkspaceInfo[]): ArchivedGroups {
-  const wsIds = new Set(workspaces.map((w) => w.id));
-  const chats: SessionMeta[] = [];
-  const byWs = new Map<string, SessionMeta[]>();
-  const byCwd = new Map<string, { raw: string; list: SessionMeta[] }>();
-
-  for (const s of archived) {
-    if (s.workspaceId && wsIds.has(s.workspaceId)) {
-      byWs.set(s.workspaceId, [...(byWs.get(s.workspaceId) ?? []), s]);
-    } else if (s.chatMode === 'work') {
-      const raw = sessionProjectKey(s);
-      const k = pathKey(raw);
-      const slot = byCwd.get(k) ?? { raw, list: [] };
-      slot.list.push(s);
-      byCwd.set(k, slot);
-    } else {
-      chats.push(s);
-    }
-  }
-
-  return {
-    workspaces: workspaces
-      .map((workspace) => ({ workspace, sessions: byWs.get(workspace.id) ?? [] }))
-      .filter((g) => g.sessions.length > 0),
-    // 项目组顺序跟随入参排序：Map 按首个插入顺序，即组内排在第一的会话所
-    // 在的 cwd；默认 updatedAt 降序时与旧的「组内最新活跃」排序完全一致。
-    projects: [...byCwd.values()].map(({ raw, list }) => ({
-      cwd: raw,
-      name: pathBaseName(raw),
-      sessions: list,
-    })),
-    chats,
-  };
+  return partitionArchivedGroups(archived, workspaces, sessionProjectKey);
 }
 
 // ------------------------------------------------------------- blocks
@@ -1410,9 +1371,8 @@ function GroupBlock({
   };
 
   const groupSessionIds = useMemo(() => list.map((s) => s.id), [list]);
-  const groupAllSelected = groupSessionIds.length > 0 && groupSessionIds.every((id) => selectedIds?.has(id));
-  const groupSomeSelected = groupSessionIds.some((id) => selectedIds?.has(id));
-  const groupState = groupAllSelected ? 'checked' : groupSomeSelected ? 'indeterminate' : 'unchecked';
+  const groupState = selectedIds ? deriveTriSelectionState(groupSessionIds, selectedIds) : 'unchecked';
+  const groupAllSelected = groupState === 'checked';
 
   /** 本组正在被「清空本组」删除（组头就地显示进度与「停止」）。 */
   const groupProgress = activeFlow?.kind === 'group' && activeFlow.key === flowKey ? activeFlow : null;

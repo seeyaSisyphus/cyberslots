@@ -28,6 +28,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { Segmented } from './Segmented';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
+import { computeRunningCronReconcileDiff, taskTargetIds } from '@shared/cronTargets';
 import { CronBuilder } from './cron/CronBuilder';
 import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { SessionPickerSheet } from './cron/SessionPickerSheet';
@@ -44,11 +45,6 @@ import { useVoiceInput } from '../hooks/useVoiceInput';
  *  （别名安全：宿主仍是旧版时 `omp-rpc` 也显示为「Oh My Pi」）。 */
 
 const EMPTY_ARR: never[] = [];
-
-/** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容，与桌面同口径）。 */
-function taskTargetIds(task: RemoteCronTask): string[] {
-  return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
-}
 
 interface CronDraftAttachment {
   key: string;
@@ -217,11 +213,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       if (prev) {
         const runRec = cronRuns.find((r) => r.taskId === task.id && r.status === 'running');
         if (runRec) {
-          const prevIds = new Set([prev.sessionId, ...(prev.sessionIds ?? [])].filter(Boolean) as string[]);
-          const nextIds = new Set([task.sessionId, ...(task.sessionIds ?? [])].filter(Boolean) as string[]);
-          const known = new Set(runRec.items.flatMap((i) => [i.sessionId, i.originSessionId].filter(Boolean) as string[]));
-          const added = [...nextIds].filter((x) => !prevIds.has(x) && !known.has(x)).length;
-          const removed = runRec.items.filter((i) => i.status === 'pending' && !nextIds.has(i.sessionId)).length;
+          const { added, removed } = computeRunningCronReconcileDiff(prev, task, runRec.items);
           const parts = [
             added > 0 ? t('cronReconcileAdded', { n: added }) : '',
             removed > 0 ? t('cronReconcileRemoved', { n: removed }) : '',

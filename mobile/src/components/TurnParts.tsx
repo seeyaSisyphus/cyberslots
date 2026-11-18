@@ -11,20 +11,17 @@
 
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 
-import type { RemoteWorkflowPhaseView } from '../rpc/protocol';
 import { fmtDurationShort, fmtInt, fmtTokens } from '@shared/format';
 import { CircleAlert, CircleCheck, Infinity } from 'lucide-react';
-import { subagentRoleBadge } from '@shared/subagentPresets';
-import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
+import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
+import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
 import {
   WORKFLOW_OUTCOME_KEYS,
-  workflowSummaryRender,
   type WorkflowOutcomeSegment,
   type WorkflowSummaryRender,
 } from '@shared/workflowOutcome';
 import {
   getWorkflowCardState,
-  isWorkflowHeaderExpanded,
   isWorkflowPhaseVisible,
   setWorkflowAgentOpen,
   subscribeWorkflowCardState,
@@ -35,13 +32,14 @@ import {
 } from '@shared/workflowCardState';
 import {
   workflowEmptyStateKey,
-  workflowStatusLabelKey,
-  workflowStatusTone,
   type WorkflowStatusTone,
 } from '@shared/workflowStatus';
-import { WORKFLOW_FAILURE_MISSING_KEY, workflowFailureView } from '@shared/workflowFailure';
-import { workflowMemberTally } from '@shared/workflowMembers';
-import { shouldRenderSubagentResult } from '@shared/subagentTranscript';
+import { WORKFLOW_FAILURE_MISSING_KEY } from '@shared/workflowFailure';
+import {
+  computeLiveElapsedMs,
+  deriveWorkflowCardViewModel,
+  deriveWorkflowPhaseState,
+} from '@shared/workflowCardViewModel';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { SubagentLivenessChip } from './SubagentLivenessChip';
@@ -149,46 +147,55 @@ export function WorkflowCard({
     workflow: msg.workflow,
     overlay,
   });
-  const statusTone = workflowStatusTone(wfStatus);
   const phases = wf?.phases ?? [];
-  // 成员数与「实际会渲染的阶段数」只有共享件一份归一：端内各写 `?? 求和` + `Math.max`
-  // 时，任一端改一处就会让空态、卡头计数与失败原因块对「这张卡有没有成员」给出不同结论
-  // —— Claude 预建 `{ title, agents: [] }` 的空阶段正是这种分叉的入口。
-  const { agentsTotal, memberCount, phaseCount } = workflowMemberTally({
-    agentsTotal: wf?.agentsTotal,
-    phases,
-  });
-  const agentsDone =
-    wf?.agentsDone ??
-    phases.reduce(
-      (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
-      0,
-    );
   const usage = wf?.usage;
-  // 工作流说明（脚本 meta.description / 调用入参 description）：**按需揭示的正文，绝不常驻
-  // 卡面**（用户 2026-10-09 裁定「不适合显示」，点按 ⓘ 就地展开；触屏无 hover，见契约 346）。
-  // 空白串按缺席处理 —— 不渲染触发器、不空占位。判空与显示**共用同一份 trim 结果**：只判空
-  // 不 trim，则 `"  hello\n"` 这类合法非空白串会把首尾空白/空行带进 `whitespace-pre-wrap` 揭示条。
-  const descText = wf?.description?.trim() || undefined;
   /** 揭示条 id（`aria-controls` 指向它）。按消息 id 派生 —— 同会话内消息 id 唯一。 */
   const wfDescId = `wf-desc-${msg.id}`;
-  // 卡头/阶段行计数口径（契约 206 单一真源，与桌面 100% 同源）：**运行态出进度、终态出结局
-  // 分解** —— 判据与文案选择全在 `@shared/workflowOutcome`。修复前的计数恒为
-  // `{已落地}/{总数}`，而「已落地」把 failed/cancelled 一并计入分子 ⇒ run 结束时失败成员照样
-  // 进分子，卡头 `41/41` 与「已完成」并排读出来就是「41 个全成功」（用户 2026-10-07 报障）。
-  const summary = workflowSummaryRender({ active, agentsDone, agentsTotal, phases });
-  // 失败视图：清洗 `<tool_use_error>`、识别引擎内部兜底串、error 回落 summary、
-  // 同文摘要去重与卡头点击意图全部在共享件里判一次；端内不得再读 `wf.error/summary`。
-  const failure = workflowFailureView({
+  // 1s 走针（契约 273 / 双端同构）：仅运行态挂定时器、终态不跑，卸载清理；Hook 无条件顶层。
+  // 与桌面 WorkflowCard 同口径 —— 引擎只在 workflow_agent 帧到达时刷新时间戳，帧间会冻结
+  // （用户报障「时间怎么是跳变的」）。run 起点取 msg.createdAt（落库字段，重挂载后仍在）。
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  const liveMsRef = useRef(0);
+  const liveElapsedMs = computeLiveElapsedMs({
+    active,
+    engineDurationMs: usage?.durationMs,
+    nowTick,
+    runBaseMs: msg.createdAt,
+    lastLiveMs: liveMsRef.current,
+  });
+  liveMsRef.current = liveElapsedMs;
+  const {
+    memberCount,
+    phaseCount,
+    descText,
+    statusTone,
+    statusLabelKey,
+    summary,
+    failure,
+    headerExpanded,
+    hasMetaRow,
+    showSweep,
+    displayElapsedMs,
+  } = deriveWorkflowCardViewModel({
     status: wfStatus,
+    active,
+    open,
+    cardState,
+    agentsTotal: wf?.agentsTotal,
+    agentsDone: wf?.agentsDone,
+    phases,
+    description: wf?.description,
     error: wf?.error,
     summary: wf?.summary,
-    memberCount,
+    usage,
+    liveElapsedMs,
   });
   const reasonText = failure.text || t(WORKFLOW_FAILURE_MISSING_KEY);
-  // 箭头 / aria-expanded 必须反映**此刻真正生效的展开态**：失败原因与 step 列表是两个
-  // 不同的可见性来源，各写一份就会出现「箭头朝下但内容是收起的」。
-  const headerExpanded = isWorkflowHeaderExpanded(cardState, failure.headerIntent);
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
   const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
@@ -204,31 +211,9 @@ export function WorkflowCard({
   /** 卡头胶囊（窄屏只留计数：进度态 `done/total` 分母已含子代理总数，不再重复追加「N 个子代理」）。 */
   const headerCount = countText(summary);
 
-  /** 阶段行计数（同一口径）：运行态 `2/3`、终态该阶段结局分解。 */
-  const phaseCountText = (phase: RemoteWorkflowPhaseView): string => countText(workflowSummaryRender({
-    active,
-    agentsDone: phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
-    agentsTotal: phase.agents.length,
-    phases: [phase],
-  }));
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
   // 状态词由共享件给键：proposed 是「排队中」而不是旧三元的「已完成」。
-  const statusText = t(workflowStatusLabelKey(wfStatus));
-  // 1s 走针（契约 273 / 双端同构）：仅运行态挂定时器、终态不跑，卸载清理；Hook 无条件顶层。
-  // 与桌面 WorkflowCard 同口径 —— 引擎只在 workflow_agent 帧到达时刷新时间戳，帧间会冻结
-  // （用户报障「时间怎么是跳变的」）。run 起点取 msg.createdAt（落库字段，重挂载后仍在）。
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return;
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [active]);
-  const runBaseMs = msg.createdAt;
-  // 运行态本地走针读数缓存（引擎累计值与本机墙钟取大）。终态沿用最后一次运行读数而非回落
-  // 裸引擎值 —— 引擎累计值只在帧到达时刷新、可能落后墙钟，回落会让终态瞬间向后小跳
-  // （评审逮出）。冷启动直开已完成卡时该 ref 恒 0，自然回落引擎值。（与桌面同口径）
-  const liveMsRef = useRef(0);
-  if (active) liveMsRef.current = Math.max(usage?.durationMs ?? 0, nowTick - runBaseMs);
+  const statusText = t(statusLabelKey);
   // 子代理执行过程：按 (msg.id, agentId) 经 RPC 按需拉取，复用 SubagentTranscriptSheet（契约 150）。
   // 运行中 3s 轮询（转录文件流式追加），成员或 run 任一终态即停表；**拉取异常（unavailable）
   // 不再续排** —— 永久性失败（如守卫拒绝）会让轮询每 3s 必败空转，关掉抽屉重开即可重试。
@@ -264,19 +249,6 @@ export function WorkflowCard({
     fingerprintOf: (r) => r.entries.at(-1)?.seq,
     wakeSignal: wfWakeSig,
   });
-  // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅**运行态且卡头下方确有
-  // 分行内容**时才挂；终态一律不挂，防误导「仍在运行」。阶段行只在 `memberCount > 0` 时渲染
-  // （`phaseCount` 即实际渲染的阶段数），0 成员时预建空阶段不产下行，故不得再用
-  // `phases.length` 把扫描线挂住；旧注释说「阶段行随 hasPhases 恒渲染」已失真。
-  const hasPhases = phaseCount > 0;
-  const hasUsageStats = !!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0);
-  // 统计行**只承载读数**（说明触发器已上提到卡头，见卡头条注释）：有读数才渲染该行，
-  // 零读数整行不渲染 —— 用户 2026-10-12 实拍报障「第二行信息为何是空的，只有后面一个
-  // 信息图标」：DSH 的 run 用量只在 run-end 补读，运行中的卡「有说明、零读数」是常态，
-  // ⓘ 挂在统计行上就会让这行只剩右端一个图标。扫描线门禁（契约 300）同源。
-  const hasMetaRow = hasUsageStats;
-  const hasBottomContent = open || hasPhases || hasMetaRow;
-  const showSweep = active && hasBottomContent;
 
   return (
     <div
@@ -455,9 +427,7 @@ export function WorkflowCard({
             <span className="flex items-center gap-1">
               <span className="text-[9px] uppercase font-sans text-ink-faint/70 tracking-wider">{t('workflowStatTime')}</span>
               <span className="text-ink-soft tabular-nums">
-                {fmtDurationShort(
-                  active ? liveMsRef.current : Math.max(usage.durationMs, liveMsRef.current),
-                )}
+                {fmtDurationShort(displayElapsedMs)}
               </span>
             </span>
           )}
@@ -493,20 +463,13 @@ export function WorkflowCard({
         {memberCount === 0 && <div className="py-1 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(wfStatus))}</div>}
         {/* 0 成员时连预建的空阶段头也不渲染：`Phase 1 0/0` 对用户是纯噪声，空态句已说明。 */}
         {phaseCount > 0 && phases.map((phase, phaseIdx) => {
-          // 阶段多状态细分判据：
-          // - isPhaseRunning：活跃卡中存在 running 子代理，折叠态与展开态均由金边/微背景/BrandSpinner 强显
-          // - isPhaseFailed：存在失败子代理且无重跑中成员（终态或阻断态）
-          // - isPhaseDone：全部子代理完成且无失败、无取消（契约 374：图形信号由 CircleCheck 承担，仅全成功出绿对号）
-          // - isPhaseEmpty：预置步骤但尚未注入任何子代理（如 0/0 阶段）
-          const totalAgents = phase.agents.length;
-          const runningAgents = phase.agents.filter((a) => a.state === 'running').length;
-          const doneAgents = phase.agents.filter((a) => a.state === 'done').length;
-          const failedAgents = phase.agents.filter((a) => a.state === 'failed').length;
-
-          const isPhaseRunning = active && runningAgents > 0;
-          const isPhaseFailed = failedAgents > 0 && !isPhaseRunning;
-          const isPhaseDone = totalAgents > 0 && doneAgents === totalAgents;
-          const isPhaseEmpty = totalAgents === 0;
+          const {
+            summary: phaseSummary,
+            isPhaseRunning,
+            isPhaseFailed,
+            isPhaseDone,
+            isPhaseEmpty,
+          } = deriveWorkflowPhaseState(phase, active);
 
           // 箭头与 aria 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠，契约 385）
           const phaseVisible = isWorkflowPhaseVisible(cardKey, phase.title);
@@ -565,7 +528,7 @@ export function WorkflowCard({
                   {isPhaseFailed && (
                     <CircleAlert size={10} className="text-err shrink-0" />
                   )}
-                  <span>{phaseCountText(phase)}</span>
+                  <span>{countText(phaseSummary)}</span>
                 </span>
               </button>
 
@@ -723,41 +686,9 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       setCancelBusy(false);
     }
   };
-  // 后台任务等待卡：引擎「等后台任务」调用因带 progress 行而套用本卡外观，
-  // 但它不是子代理 —— 卡头换沙漏且不显子代理星环（见 content.bgWait 契约）。
   const wait = taskView?.wait === true;
-  // 执行态微标（唯一判据在 @shared/taskExecBadge，与桌面共用同一份源码）：运行中才有标；
-  // 结束一律清标、不留痕（用户裁定 2026-09-22）；detached = 引擎无逐任务终态事件。
-  // 词面刻意不写「运行中」—— 本标只在运行期出现，运行态已由卡头星轨公转 + 底缘
-  // card-sweep 承载（badge 可见 ⟹ active && !wait ⟹ 动效必然在跑），文案重复是冗余。
-  const execBadge = taskExecBadge({ background: taskView?.background, tracking: taskView?.bgTracking, wait }, active ? 'running' : 'settled');
-  // 子代理模型调用重试微标（claude tool_progress.subagent_retry）：中性色，仅运行期显示
-  // —— 重试是瞬时状态，不是失败（不借用错误色，契约 81）。
   const retryBadge = active ? msg.retry : undefined;
-  const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
-  // 推断模型（引擎未回报实际值，如 codex 未指定模型的 fork）：以 ≈ 前缀 + 弱化色与权威值
-  // 区分渲染，title 挂解释（手机端无 Tooltip 基件，原生 title 属移动端独立口径）——
-  // 绝不与引擎自报值同形（防「看着像实测」的静默误导，与桌面 TaskCard 同口径）。
-  // 推断值两种依据：inherited（跟随主模型）/ configured（按本应用为该角色配的模型）。
-  const inferredSource = !sub?.modelsUsed?.length && modelBadge ? sub?.modelSource : undefined;
-  const modelInferred = inferredSource === 'inherited' || inferredSource === 'configured';
-
-  // 「我配的 → 实际跑的」对账（与桌面同口径，紧凑单行，中性呈现）：配置被改写时同屏两个取值。
-  const modelDrift = !!modelBadge && !sub?.modelsUsed?.length && sub?.drift === true && !!sub?.configured;
-  // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
-  const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
   const stats = sub?.stats;
-  // 引擎没给用量：终态卡展开区如实说明（与桌面同键同文案）；派发回执卡不挂。
-  const statsMissing = !!sub && !taskView?.receipt && !active && !stats;
-  // 结果段标签：preview 来源（wait 快照只给 `<preview>`）如实标「结果预览」，
-  // 避免把截断预览当全文；全文在成员转录里。
-  const resultLabel = taskView?.receipt
-    ? t('subagentReceipt')
-    : active
-      ? t('subagentBrief')
-      : sub?.resultSource === 'preview'
-        ? t('subagentResultPreview')
-        : t('subagentResult');
   const progressLine = effective.progressLine;
   const activity = effective.activity;
   const events = taskView?.progress?.events ?? body?.progress?.events ?? [];
@@ -765,9 +696,48 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const tail = taskView?.progress?.tail ?? body?.progress?.tail;
   const summary = msg.detail;
   const laneWfFetch = useWorkflowTranscriptFetcher();
-  const legacyMembers = effective.transcriptIds ?? [];
-  const legacyBatch = legacyMembers.length > 1;
   const [selectedMemberId, setSelectedMemberId] = useState<string | undefined>(undefined);
+  const {
+    legacyMembers,
+    legacyBatch,
+    briefInBubble,
+    briefOnly,
+    showResult,
+    resultLabelKey,
+    execBadge,
+    modelBadge,
+    inferredSource,
+    modelInferred,
+    modelDrift,
+    roleBadge,
+    statsMissing,
+    hasDetail,
+    showSweep,
+    hasZoom,
+  } = deriveTaskCardViewModel({
+    title: msg.title,
+    active,
+    open,
+    wait,
+    receipt: taskView?.receipt,
+    background: taskView?.background,
+    bgTracking: taskView?.bgTracking,
+    bgFallbackSettled: taskView?.bgFallbackSettled,
+    taskPrompt: taskView?.taskPrompt,
+    taskPromptMissing: taskView?.taskPromptMissing,
+    summary,
+    progressLine,
+    activity,
+    eventsCount: events.length,
+    tailLength: tail?.length ?? 0,
+    transcript,
+    subagent: sub,
+    transcriptIds: effective.transcriptIds,
+    eventsDeferred: taskView?.eventsDeferred,
+    tailDeferred: taskView?.tailDeferred,
+    transcriptDeferred: taskView?.transcriptDeferred,
+  });
+  const resultLabel = t(resultLabelKey);
   const taskTranscriptId = legacyBatch ? (selectedMemberId ?? legacyMembers[0]) : legacyMembers[0];
   const badges = legacyBadgeVisibility({ legacyBatch, role: roleBadge, model: modelBadge, retry: retryBadge, execBadge });
   const taskActiveRef = useRef(false);
@@ -794,30 +764,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     legacyBatch,
     t,
   });
-  // 任务书与卡内文本的关系（决定「任务」栏要不要、放哪）：
-  //  ① 有派发任务书 → 它已以提问气泡呈现在流首，卡内同文本再渲染一遍纯属重复（KAP 的
-  //     agent_call 就是这样：content.text = display.prompt）→ 不再要「任务」栏；
-  //  ② 没有任务书（旧卡未捕获）→ 运行中的 text 就是任务书本身 → 用带标签的「任务」栏
-  //     承载，且必须排在最前（此前它被当状态摘要排在过程流之后，读起来像任务卡跑到了后面）。
-  const briefInBubble = !!taskView?.taskPrompt;
-  const briefOnly = !!summary && !taskView?.receipt && (briefInBubble ? summary === taskView.taskPrompt : active);
-  // 结果摘要段是否渲染：唯一判据在 `@shared/subagentTranscript` 的
-  // `shouldRenderSubagentResult`（卡内 / 大窗 / 宿主三处同源）。卡内额外保留
-  // `briefOnly`：没有任务书的旧卡，运行中的 `text` 就是任务书本身，不当作结果摘要。
-  // 用已合并 `body` 的 `transcript`：卡内与抽屉同源，不会「抽屉抑制、卡内没抑制」。
-  const showResult = shouldRenderSubagentResult({
-    summary,
-    taskPrompt: taskView?.taskPrompt,
-    entries: transcript,
-    receipt: taskView?.receipt,
-  });
-  const hasDetail = legacyBatch || !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt
-    || taskView?.taskPromptMissing || taskView?.bgTracking === 'detached' || taskView?.bgFallbackSettled || statsMissing
-    // 过程流未随帧时同样要可展开（点按取回后才有内容）。
-    || taskView?.eventsDeferred || taskView?.tailDeferred || taskView?.transcriptDeferred);
   // fetch-then-open：**未随帧的字段**还没到手时才先取回、再打开（避免展开区二次长高）。
-  // 注意不能只看「卡里有没有内容」—— task 卡的 summary（detail）恒内联，若把它算作
-  // 「已就位」，一张只 defer 了 transcript 的卡会直接展开成空的（正文永远不取回）。
   const deferredMissing =
     (!!taskView?.eventsDeferred && events.length === 0) ||
     (!!taskView?.tailDeferred && !tail?.length) ||
@@ -842,15 +789,6 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     }
     setSheet(true);
   };
-  // 底部流光（card-sweep）：仅在卡片分行（下方有在途执行行 progressLine，或已展开详情）时
-  // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
-  const hasBottomContent = !!progressLine || !!activity || (open && hasDetail);
-  const showSweep = active && hasBottomContent;
-  // 拆卡（有 runEpoch）但尚无真实 transcript id（receipt 卡或 ack 只给占位 id）：
-  // ⤢ 不得打开空抽屉；旧卡（无 runEpoch）即使只有任务书也保留放大入口（原有行为）。
-  const hasZoom = !(sub?.runEpoch !== undefined && legacyMembers.length === 0)
-    && (transcript.length > 0 || !!taskView?.taskPrompt || taskView?.transcriptDeferred
-      || taskView?.eventsDeferred || taskView?.tailDeferred);
 
   return (
     <div
