@@ -13,7 +13,7 @@ import { BrandSpinner } from '../brand';
 import { ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
 import { FileTypeIcon } from '../MessageItem';
 import { RaceHorse } from '../RaceHorse';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { EngineId } from '@shared/types';
 import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceRoleConfigs } from '@shared/race';
@@ -30,14 +30,12 @@ import { buildRaceContextRecipe } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { showToast } from '../../store/toastStore';
-import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useRaceStore } from '../../store/raceStore';
 import { useEngineOrder } from '../EngineIcon';
 import ContextSeedEditor from './ContextSeedEditor';
 import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowValue } from './RaceRoleRows';
-import { maxEffort } from '@shared/engineModelCatalog';
 import { useAttachmentDraftPipeline } from '../../hooks/useAttachmentDraftPipeline';
-import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
+import { useEngineRoleSelection } from '../../hooks/useEngineRoleSelection';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { IconButton } from '../IconButton';
@@ -76,19 +74,20 @@ export default function RaceSetup(): JSX.Element | null {
   const raceDefaults = useChatStore((s) => s.settings?.race);
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
-  const { snap, ocCatalog, dshCatalog, modelOptions, defaultModel, effortOptions } = useEngineCatalogs(open);
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RaceRole, RoleDraft>>(DEFAULT_ROLES);
   const [includeC, setIncludeC] = useState(false);
-  const piModels = useChatStore((s) => s.piModels);
-  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  // Pi 角色被选中且目录未就绪 → 懒拉一次（无活会话时主进程一次性只读探针）。
-  // 不在面板打开时就 spawn：只有真正把某个角色切到 Pi 才需要这份目录。
-  useEffect(() => {
-    if (!open || piModels.length > 0) return;
-    if (!Object.values(roles).some((r) => needsPiCatalog(r.engine))) return;
-    void loadPiCatalog();
-  }, [open, roles, piModels.length, loadPiCatalog]);
+  const watchedEngines = useMemo(() => Object.values(roles).map((r) => r.engine), [roles]);
+  const {
+    snap,
+    ocCatalog,
+    dshCatalog,
+    piModels,
+    modelOptions,
+    effortOptions,
+    applyConcreteRoleChange,
+    reconcileConcreteDrafts,
+  } = useEngineRoleSelection({ enabled: open, engines: watchedEngines });
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const {
     withContext,
@@ -169,17 +168,7 @@ export default function RaceSetup(): JSX.Element | null {
   // 目录到达后补默认：只填「尚未选择」的模型；思考档无效/为空时取最大档。
   useEffect(() => {
     if (!open) return;
-    setRoles((prev) => {
-      const next = { ...prev };
-      for (const r of [...RACE_ROLES, 'preJudge'] as RaceRole[]) {
-        const d = next[r];
-        const modelId = d.modelId || defaultModel(d.engine);
-        const opts = effortOptions(d.engine, modelId);
-        const effort = d.effort && opts.includes(d.effort) ? d.effort : maxEffort(opts);
-        next[r] = { ...d, modelId, effort };
-      }
-      return next;
-    });
+    setRoles((prev) => reconcileConcreteDrafts(prev, [...RACE_ROLES, 'preJudge'] as RaceRole[]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, snap, ocCatalog, dshCatalog, piModels]);
 
@@ -193,41 +182,15 @@ export default function RaceSetup(): JSX.Element | null {
   // A/B 必选；C 可选（行内开关控制是否参赛）。
   const visibleRoles = RACE_ROLES.filter((r) => r !== 'racerC' || includeC);
 
-  const onEngine = (role: RaceRole, engine: EngineId): void =>
-    setRoles((prev) => {
-      const modelId = defaultModel(engine);
-      const prevPreset = prev[role]?.agentPreset;
-      return {
-        ...prev,
-        [role]: {
-          engine,
-          modelId,
-          effort: maxEffort(effortOptions(engine, modelId)),
-          ...(role === 'builder' && engineSupportsAgentPreset(engine)
-            ? { agentPreset: prevPreset === 'minimal' ? 'minimal' : 'standard' }
-            : {}),
-        },
-      };
-    });
-  const onModel = (role: RaceRole, modelId: string): void =>
-    setRoles((prev) => {
-      const cur = prev[role];
-      const opts = effortOptions(cur.engine, modelId);
-      const effort = cur.effort && opts.includes(cur.effort) ? cur.effort : maxEffort(opts);
-      return { ...prev, [role]: { ...cur, modelId, effort } };
-    });
   /** 共用行组件的字段变更入口：引擎/模型要连带重算默认模型与思考档。 */
-  const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void => {
-    if (p.engine !== undefined) {
-      onEngine(role, p.engine);
-      return;
-    }
-    if (p.modelId !== undefined) {
-      onModel(role, p.modelId);
-      return;
-    }
-    setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...p } }));
-  };
+  const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void =>
+    setRoles((prev) => ({
+      ...prev,
+      [role]: applyConcreteRoleChange(role, prev[role], p, {
+        editablePreset: true,
+        preserveLockedPreset: false,
+      }),
+    }));
 
   const fire = async (): Promise<void> => {
     const text = prompt.trim();

@@ -13,7 +13,6 @@ import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, Messag
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
-import { needsPiCatalog } from '../store/piCatalogLoader';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
@@ -33,7 +32,7 @@ import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
-import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
+import { useEngineRoleSelection, usePiCatalogLazyLoad } from '../hooks/useEngineRoleSelection';
 import { withCurrent } from '@shared/modelCatalog';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { useCronEditorController } from '@shared-ui/hooks/useCronEditorController';
@@ -563,7 +562,7 @@ function TaskForm({
   const dshDefaultPreset = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
   const engines = useEngineOrder();
   // 赛马配置同款目录数据源：引擎→模型→思考档位（懒加载 opencode/omp 目录）。
-  const role = useEngineCatalogs(true);
+  const role = useEngineRoleSelection({ enabled: true, engines: [] });
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。
@@ -635,14 +634,8 @@ function TaskForm({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
-  const piModels = useChatStore((s) => s.piModels);
-  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  // Pi 目标且目录未就绪 → 懒拉一次（无活会话时主进程一次性只读探针）。
-  useEffect(() => {
-    if (!targetEngine || piModels.length > 0) return;
-    if (!needsPiCatalog(targetEngine)) return;
-    void loadPiCatalog();
-  }, [targetEngine, piModels.length, loadPiCatalog]);
+  const piWatch = useMemo(() => (targetEngine ? [targetEngine] : []), [targetEngine]);
+  const { piModels } = usePiCatalogLazyLoad(true, piWatch);
 
   // 模型选项（首项「跟随默认」空值哨兵；持久化但已从目录消失的 modelId 由共享
   // `withCurrent` 补一条可读幽灵行 —— 展示名走 `modelDisplayLabel`，不再裸 slug）。

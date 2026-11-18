@@ -1,0 +1,124 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineConfigsSnapshot, EngineId } from '@shared/types';
+import { useChatStore } from '../store/chatStore';
+import { setEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
+import {
+  applyFollowDefaultRolePatch,
+  useEngineRoleSelection,
+  type RoleSelectionDraft,
+} from './useEngineRoleSelection';
+
+let container: HTMLDivElement;
+let root: Root;
+let latest: ReturnType<typeof useEngineRoleSelection> | null = null;
+
+function Probe({ enabled, engines }: { enabled: boolean; engines: ReadonlyArray<EngineId | undefined> }): JSX.Element {
+  latest = useEngineRoleSelection({ enabled, engines });
+  return <div data-pi={latest.piModels.length} />;
+}
+
+beforeEach(() => {
+  latest = null;
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+describe('useEngineRoleSelection', () => {
+  it('选中 pi 且目录为空时仅在 enabled=true 后懒拉取一次 loadPiCatalog', () => {
+    const loadPiCatalog = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ piModels: [], loadPiCatalog });
+
+    act(() => root.render(<Probe enabled={false} engines={['codex', 'pi']} />));
+    expect(loadPiCatalog).not.toHaveBeenCalled();
+
+    act(() => root.render(<Probe enabled engines={['codex', 'pi']} />));
+    expect(loadPiCatalog).toHaveBeenCalledTimes(1);
+  });
+
+  it('applyConcreteRoleChange 与 reconcileConcreteDrafts 正确处理引擎/模型/思考档与 builder 锁定 preset 往返', () => {
+    setEngineConfigsSnapshot({
+      codex: {
+        model: 'gpt-5',
+        catalogModels: [
+          { slug: 'gpt-5', displayName: 'GPT-5', efforts: ['low', 'medium', 'high'] },
+          { slug: 'gpt-5-mini', displayName: 'GPT-5 Mini', efforts: ['low', 'medium'] },
+        ],
+      },
+      kimi: { providers: [] },
+      claude: {},
+    } as unknown as EngineConfigsSnapshot);
+    useChatStore.setState({
+      dshCatalog: {
+        models: [{ slug: 'dsh-pro', efforts: ['low', 'high'] }],
+        presets: [{ id: 'standard', label: 'Standard' }, { id: 'minimal', label: 'Minimal' }],
+      } as never,
+    });
+
+    act(() => root.render(<Probe enabled engines={['codex', 'dsh']} />));
+
+    // editablePreset=true: builder 从 codex 切到 dsh 自动落 standard，调回 minimal 再切出 codex 清空 preset
+    const start: RoleSelectionDraft = { engine: 'codex', modelId: 'gpt-5', effort: 'high' };
+    const toDsh = latest!.applyConcreteRoleChange('builder', start, { engine: 'dsh' }, { editablePreset: true });
+    expect(toDsh).toMatchObject({ engine: 'dsh', agentPreset: 'standard' });
+
+    const minimalDsh: RoleSelectionDraft = { ...toDsh, agentPreset: 'minimal' };
+    const toCodexUnlocked = latest!.applyConcreteRoleChange(
+      'builder',
+      minimalDsh,
+      { engine: 'codex' },
+      { editablePreset: true },
+    );
+    expect(toCodexUnlocked.agentPreset).toBeUndefined();
+
+    // editablePreset=false + preserveLockedPreset=true: 已创建会话后 dsh -> codex -> dsh 保留原 minimal
+    const lockedToCodex = latest!.applyConcreteRoleChange(
+      'builder',
+      minimalDsh,
+      { engine: 'codex' },
+      { editablePreset: false, preserveLockedPreset: true },
+    );
+    expect(lockedToCodex.agentPreset).toBe('minimal');
+
+    // 模型切换：合法 effort 保留，无效 effort 取 maxEffort
+    const modelChanged = latest!.applyConcreteRoleChange('racerA', { engine: 'codex', modelId: 'gpt-5', effort: 'high' }, { modelId: 'gpt-5-mini' });
+    expect(modelChanged.modelId).toBe('gpt-5-mini');
+    expect(modelChanged.effort).toBe('medium');
+
+    // reconcileConcreteDrafts 补默认模型与非法档位
+    const reconciled = latest!.reconcileConcreteDrafts(
+      {
+        racerA: { engine: 'codex', modelId: '', effort: 'xhigh-invalid' },
+      },
+      ['racerA'],
+    );
+    expect(reconciled.racerA.modelId).toBe('gpt-5');
+    expect(reconciled.racerA.effort).toBe('high');
+  });
+
+  it('applyFollowDefaultRolePatch 在换引擎/换模型时清空 modelId/effort 并归一 agentPreset', () => {
+    const step1 = applyFollowDefaultRolePatch(
+      'builder',
+      { engine: 'dsh', modelId: 'm1', effort: 'high', agentPreset: 'minimal' },
+      { engine: 'codex' },
+    );
+    expect(step1).toEqual({ engine: 'codex', modelId: '', effort: '' });
+
+    const step2 = applyFollowDefaultRolePatch(
+      'builder',
+      { engine: 'codex', modelId: 'm1', effort: 'high' },
+      { modelId: 'm2' },
+    );
+    expect(step2).toEqual({ engine: 'codex', modelId: 'm2', effort: '' });
+  });
+});

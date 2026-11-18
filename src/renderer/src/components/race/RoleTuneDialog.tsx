@@ -12,7 +12,7 @@ import { SlidersHorizontal, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
 import { IconButton } from '../IconButton';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import type { EngineId } from '@shared/types';
 import type { RaceRole } from '@shared/race';
@@ -20,12 +20,9 @@ import { allTuneableRoles, tuneableRolesForStage, tuneRolePhase } from '@shared/
 import { raceRoleKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
-import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useEngineOrder } from '../EngineIcon';
-import { maxEffort } from '@shared/engineModelCatalog';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
-import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
+import { useEngineRoleSelection } from '../../hooks/useEngineRoleSelection';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowMeta, type RaceRoleRowValue } from './RaceRoleRows';
 
@@ -48,9 +45,16 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const race = useRaceStore((s) => (s.activeRaceId ? s.races[s.activeRaceId] : undefined));
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
-  const { modelOptions, defaultModel, effortOptions } = useEngineCatalogs(open);
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>> | null>(null);
   const [saving, setSaving] = useState(false);
+  const watchedEngines = useMemo(
+    () => (drafts ? Object.values(drafts).map((d) => d?.engine) : []),
+    [drafts],
+  );
+  const { modelOptions, effortOptions, applyConcreteRoleChange } = useEngineRoleSelection({
+    enabled: open,
+    engines: watchedEngines,
+  });
   // 可调角色：环节内快捷入口走 `tuneableRolesForStage`（单一真源）；顶栏总控走
   // `allTuneableRoles`（全角色，可提前配置后续环节）。再滤掉未配置的角色（未启用的选手 C）。
   const stageRoles = race
@@ -59,14 +63,6 @@ export default function RoleTuneDialog(): JSX.Element | null {
       : tuneableRolesForStage(race.stage, race.eliminated)
     : [];
   const tuneRoles = stageRoles.filter((r) => !!race?.roles[r]);
-  const piModels = useChatStore((s) => s.piModels);
-  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  // 调参草稿里有 Pi 角色且目录未就绪 → 懒拉一次（与 RaceSetup 同口径）。
-  useEffect(() => {
-    if (!open || !drafts || piModels.length > 0) return;
-    if (!Object.values(drafts).some((d) => d && needsPiCatalog(d.engine))) return;
-    void loadPiCatalog();
-  }, [open, drafts, piModels.length, loadPiCatalog]);
 
   // 打开时从当前赛马配置初始化草稿。
   useEffect(() => {
@@ -114,27 +110,15 @@ export default function RoleTuneDialog(): JSX.Element | null {
   if (overall) for (const r of tuneRoles) phaseMeta[r] = { phase: tuneRolePhase(r, race.stage) };
 
   const onRowChange = (role: TuneRole, p: Partial<RaceRoleRowValue>): void => {
-    if (p.engine !== undefined) {
-      const engine = p.engine;
-      const modelId = defaultModel(engine);
-      const next: Partial<RoleDraft> = { engine, modelId, effort: maxEffort(effortOptions(engine, modelId)) };
-      // 仅"可改"档跟着引擎重算 preset；锁定档保持草稿原值，让往返改引擎不丢已固化的模式。
-      if (role === 'builder' && builderPresetEditable) {
-        next.agentPreset = engineSupportsAgentPreset(engine)
-          ? (sanitizeRaceRoleAgentPreset('builder', engine, drafts[role]?.agentPreset) ?? 'standard')
-          : undefined;
-      }
-      patch(role, next);
-      return;
-    }
-    if (p.modelId !== undefined) {
-      const d = drafts[role];
-      if (!d) return;
-      const opts = effortOptions(d.engine, p.modelId);
-      patch(role, { modelId: p.modelId, effort: d.effort && opts.includes(d.effort) ? d.effort : maxEffort(opts) });
-      return;
-    }
-    patch(role, p);
+    const cur = drafts[role];
+    if (!cur) return;
+    patch(
+      role,
+      applyConcreteRoleChange(role, cur, p, {
+        editablePreset: builderPresetEditable,
+        preserveLockedPreset: true,
+      }),
+    );
   };
 
   const save = async (): Promise<void> => {

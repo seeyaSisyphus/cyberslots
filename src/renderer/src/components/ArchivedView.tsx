@@ -62,6 +62,7 @@ import { HighlightText } from './HighlightText';
 import { TriStateCheckbox } from './TriStateCheckbox';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useBatchSessionMutation, type BatchFlowState } from '../hooks/useBatchSessionMutation';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
@@ -84,12 +85,7 @@ type DeleteFlowKind = 'clearAll' | 'cleanup' | 'batch' | 'row' | 'group';
 
 /** 删除流程运行态：kind 是流程类别，key 是作用对象（单行 = 会话 id，
  *  清空本组 = 组键），current/total 是实时进度（已处理 / 目标总数）。 */
-interface DeleteFlowState {
-  kind: DeleteFlowKind;
-  key?: string;
-  current: number;
-  total: number;
-}
+type DeleteFlowState = BatchFlowState<DeleteFlowKind>;
 
 /** 删除流程收尾结果：deleted 成功删除数，failed 失败数，kept 保留数
  *  （未处理 + 已跳过 + 失败），aborted 是否被用户中止。 */
@@ -110,14 +106,16 @@ export default function ArchivedView(): JSX.Element | null {
   // 「还原」，快照里已被还原的会话照样被物理删除。现在全部删除入口（含单行
   // 删除 / 清空本组）统一走 runDeleteFlow：同一时刻只允许一个在跑，其余破坏性
   // 与还原入口、关窗动作全部锁定。
-  const flowRef = useRef<DeleteFlowState | null>(null);
-  const [activeFlow, setActiveFlow] = useState<DeleteFlowState | null>(null);
-  /** 中止令牌：循环在两条之间检查；点击「停止」后在途那一条自然收尾。 */
-  const abortRef = useRef(false);
-  const [abortPending, setAbortPending] = useState(false);
+  const {
+    busy: deletingAny,
+    activeFlow,
+    abortPending,
+    run: runBatchMutation,
+    requestAbort,
+  } = useBatchSessionMutation<DeleteFlowKind>();
+  const { busy: batchRestoring, run: runRestoreBatch } = useBatchSessionMutation<'restore'>();
   /** 批量流程结束后的结果条（成功 / 部分失败 / 已中止都如实收尾）。 */
   const [outcome, setOutcome] = useState<DeleteOutcome | null>(null);
-  const deletingAny = activeFlow !== null;
   const clearingAll = activeFlow?.kind === 'clearAll';
   const cleaning = activeFlow?.kind === 'cleanup';
   const batchDeleting = activeFlow?.kind === 'batch';
@@ -232,7 +230,6 @@ export default function ArchivedView(): JSX.Element | null {
   const toggleGroup = (key: string): void => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
-  const [batchRestoring, setBatchRestoring] = useState(false);
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
   const allFilteredIds = useMemo(() => filtered.map((s) => s.id), [filtered]);
   const selectAllState = triStateOf(allFilteredIds);
@@ -253,43 +250,25 @@ export default function ArchivedView(): JSX.Element | null {
     targets: SessionMeta[],
     opts?: { key?: string; isTarget?: (fresh: SessionMeta) => boolean },
   ): Promise<DeleteOutcome | null> => {
-    if (flowRef.current || targets.length === 0) return null;
-    const key = opts?.key;
     const stillTarget = opts?.isTarget ?? ((s: SessionMeta) => s.archived);
-    flowRef.current = { kind, key, current: 0, total: targets.length };
-    abortRef.current = false;
-    setAbortPending(false);
-    setActiveFlow({ kind, key, current: 0, total: targets.length });
-    let deleted = 0;
-    let failed = 0;
-    let processed = 0;
-    for (const target of targets) {
-      if (abortRef.current) break;
-      const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id);
-      if (fresh && stillTarget(fresh)) {
-        try {
-          await useChatStore.getState().deleteSession(target.id);
-          deleted += 1;
-        } catch {
-          failed += 1;
-        }
-      }
-      processed += 1;
-      setActiveFlow({ kind, key, current: processed, total: targets.length });
-    }
-    const aborted = abortRef.current;
-    flowRef.current = null;
-    abortRef.current = false;
-    setAbortPending(false);
-    setActiveFlow(null);
-    return { kind, deleted, failed, kept: targets.length - deleted, aborted };
-  };
-
-  /** 「停止」：只置中止令牌，由执行器在两条之间收尾（在途那条不半途打断）。 */
-  const requestAbort = (): void => {
-    if (!flowRef.current) return;
-    abortRef.current = true;
-    setAbortPending(true);
+    const result = await runBatchMutation({
+      kind,
+      key: opts?.key,
+      items: targets,
+      executeItem: async (target) => {
+        const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id);
+        if (!fresh || !stillTarget(fresh)) return 'skipped';
+        await useChatStore.getState().deleteSession(target.id);
+      },
+    });
+    if (!result) return null;
+    return {
+      kind: result.kind,
+      deleted: result.succeeded,
+      failed: result.failed,
+      kept: result.kept,
+      aborted: result.aborted,
+    };
   };
 
   const runBatchDelete = async (): Promise<void> => {
@@ -304,20 +283,15 @@ export default function ArchivedView(): JSX.Element | null {
 
   const runBatchRestore = async (): Promise<void> => {
     if (deletingAny || batchRestoring || selectedIds.size === 0) return;
-    setBatchRestoring(true);
-    try {
-      const targets = [...selectedIds];
-      for (const id of targets) {
-        try {
-          await useChatStore.getState().archiveSession(id, false);
-        } catch {
-          // 忽略单项异常
-        }
-      }
-      setSelectedIds(new Set());
-    } finally {
-      setBatchRestoring(false);
-    }
+    const targets = [...selectedIds];
+    await runRestoreBatch({
+      kind: 'restore',
+      items: targets,
+      executeItem: async (id) => {
+        await useChatStore.getState().archiveSession(id, false);
+      },
+    });
+    setSelectedIds(new Set());
   };
 
   // 重开弹窗不查；只有归档范围变化才对账，失败时保留当前可见现场。
@@ -444,17 +418,14 @@ export default function ArchivedView(): JSX.Element | null {
   /** 单行删除（worktree 感知的 requestDeleteSession）：同样纳入互斥闸，
    *  在途时其余入口全锁，避免与批量流程并发删除同一条。 */
   const runRowDelete = async (id: string): Promise<void> => {
-    if (flowRef.current) return;
-    flowRef.current = { kind: 'row', key: id, current: 0, total: 1 };
-    setActiveFlow({ kind: 'row', key: id, current: 0, total: 1 });
-    try {
-      await useChatStore.getState().requestDeleteSession(id);
-    } catch {
-      // requestDeleteSession 内部已记 rlog（脏 worktree 会弹确认框交用户决策）。
-    } finally {
-      flowRef.current = null;
-      setActiveFlow(null);
-    }
+    await runBatchMutation({
+      kind: 'row',
+      key: id,
+      items: [id],
+      executeItem: async (targetId) => {
+        await useChatStore.getState().requestDeleteSession(targetId);
+      },
+    });
   };
 
   /** 清空本组：收集谓词与分组同源（由 GroupBlock 传入），循环由统一执行器编排，
