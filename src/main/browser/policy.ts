@@ -24,67 +24,49 @@ import {
 } from "../infra/approvalGate";
 // 展示基名单一真源（契约 185）：审批卡里的 upload basename 不得手写 split/pop。
 import { pathBaseName } from "@shared/remote";
-import { maskSensitiveInlineText } from '@shared/sensitiveText';
-import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
 import { cutText, truncate } from "@shared/text";
 import {
   GET_CSS_STYLES_TOOL_DEF,
   summarizeCssStylesArgs,
-  validateCssStylesArgs,
 } from "./cssStylesTool";
 import {
   EMULATE_TOOL_DEF,
   summarizeEmulateArgs,
-  validateEmulateArgs,
 } from "./emulateTool";
 import {
   DRAG_TOOL_DEF,
   HANDLE_DIALOG_TOOL_DEF,
   summarizeDragArgs,
   summarizeHandleDialogArgs,
-  validateDragArgs,
-  validateHandleDialogArgs,
-  validateUploadFileArgs,
 } from "./inputTools";
 import {
   summarizeTakeScreenshotArgs,
-  validateTakeScreenshotArgs,
 } from "./screenshotTool";
-import { validateVisualCompareArgs } from "./visualCompareTool";
 import {
   SCREENCAST_START_TOOL_DEF,
   SCREENCAST_STOP_TOOL_DEF,
   summarizeScreencastArgs,
-  validateScreencastStartArgs,
-  validateScreencastStopArgs,
 } from "./screencastTool";
 import {
   PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF,
   PERFORMANCE_START_TRACE_TOOL_DEF,
   PERFORMANCE_STOP_TRACE_TOOL_DEF,
   summarizePerfArgs,
-  validatePerfAnalyzeArgs,
-  validatePerfStartArgs,
-  validatePerfStopArgs,
 } from "./performanceTool";
 import {
   AUDIT_PAGE_TOOL_DEF,
   summarizeAuditArgs,
-  validateAuditArgs,
 } from "./auditTool";
 import {
   GET_ISSUES_TOOL_DEF,
   MEMORY_SNAPSHOT_TOOL_DEF,
   summarizeMemoryArgs,
-  validateGetIssuesArgs,
-  validateMemorySnapshotArgs,
 } from "./diagnosticsTool";
 import {
   CODE_COVERAGE_TOOL_DEF,
   summarizeCoverageArgs,
-  validateCoverageArgs,
 } from "./coverageTool";
-import { parseStorageType, storageLabel, summarizeStorageArgs, validateStorageArgs } from "./storageArgs";
+import { parseStorageType, storageLabel, summarizeStorageArgs } from "./storageArgs";
 import {
   MOCK_ABORT_REASONS,
   MOCK_METHODS,
@@ -92,10 +74,6 @@ import {
   mockRouteRequiresApprovalAnyTier,
   mockRouteGateReason,
   summarizeMockRouteArgs,
-  validateMockClearArgs,
-  validateMockEnabledArgs,
-  validateMockListArgs,
-  validateMockRouteArgs,
 } from "./mockRouteSpec";
 
 // 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
@@ -105,7 +83,18 @@ import { BUDGET } from "./budget";
 
 export { BUDGET, GrantMemory, GRANT_MEMORY_MAX, cutText, isAutoApproveMode, truncate };
 // URL 策略在 main/util/urlRedact；行内敏感值掩码在 @shared/sensitiveText。
-export { maskSensitiveInlineText, redactTextUrls, redactUrlForTool, stripUrlSensitive };
+export { maskSensitiveInlineText } from '@shared/sensitiveText';
+export { redactTextUrls, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
+export {
+  isSensitiveHeaderName,
+  isSensitiveStorageKey,
+  isSensitiveTarget,
+  maskSensitiveStorageValue,
+  redactErrorEntry,
+  redactHeaders,
+  redactPostDataLike,
+} from "./policyRedaction";
+export { validateArgs } from "./policyValidation";
 
 // ---------------------------------------------------------- 工具清单
 
@@ -1196,28 +1185,6 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   CODE_COVERAGE_TOOL_DEF,
 ];
 
-const DELEGATED_VALIDATORS: Readonly<
-  Record<string, (args: Record<string, unknown>) => string | undefined>
-> = {
-  get_css_styles: validateCssStylesArgs,
-  emulate: validateEmulateArgs,
-  take_screenshot: validateTakeScreenshotArgs,
-  visual_compare: validateVisualCompareArgs,
-  drag: validateDragArgs,
-  handle_dialog: validateHandleDialogArgs,
-  upload_file: validateUploadFileArgs,
-  screencast_start: validateScreencastStartArgs,
-  screencast_stop: validateScreencastStopArgs,
-  performance_start_trace: validatePerfStartArgs,
-  performance_stop_trace: validatePerfStopArgs,
-  performance_analyze_insight: validatePerfAnalyzeArgs,
-  audit_page: validateAuditArgs,
-  get_issues: validateGetIssuesArgs,
-  memory_snapshot: validateMemorySnapshotArgs,
-  code_coverage: validateCoverageArgs,
-  get_storage: validateStorageArgs,
-};
-
 const DELEGATED_SUMMARIZERS: Readonly<
   Record<string, (args: Record<string, unknown>) => string>
 > = {
@@ -1250,307 +1217,8 @@ export function toolDef(name: string): BrowserToolDef | undefined {
   return BROWSER_TOOLS.find((t) => t.name === name);
 }
 
-// ---------------------------------------------------------- 参数预校验
-
-/**
- * 工具参数预校验（在 Chrome 启动前调用）：参数非法直接返回错误消息，
- * undefined 表示通过。集中所有"参数缺失/非法应直接拒绝、不应触发 Chrome
- * 启动"的校验，避免 agent 探测性调用（如空 URL 的 navigate_page）拉起
- * 空白 Chrome 后无后续动作。
- *
- * 设计取舍：只校验"参数缺失/类型非法"等硬错误；语义级校验（如 uid 是否
- * 有效、URL 是否在白名单）依赖页面状态或属审批分级，仍走 decideGate /
- * run() 内的运行时校验。run() 内的对应校验保留作防御性双保险。
- */
-export function validateArgs(
-  def: BrowserToolDef,
-  args: Record<string, unknown>,
-): string | undefined {
-  if (
-    args.dialogAction !== undefined &&
-    args.dialogAction !== "accept" &&
-    args.dialogAction !== "dismiss"
-  ) {
-    return `${def.name} 的 dialogAction 需为 accept 或 dismiss`;
-  }
-  const delegated = DELEGATED_VALIDATORS[def.name];
-  if (delegated) return delegated(args);
-  switch (def.name) {
-    case "navigate_page": {
-      const url = typeof args.url === "string" ? args.url : "";
-      if (!url) return "navigate_page 需要 url 参数";
-      if (!/^https?:\/\//i.test(url))
-        return "仅允许 http(s) 导航（file:/javascript: 等被禁止）";
-      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-        return "navigate_page 的 ignoreCache 需要布尔值";
-      }
-      if (args.initScript !== undefined && (typeof args.initScript !== "string" || !args.initScript.trim())) {
-        return "navigate_page 的 initScript 需要非空字符串";
-      }
-      return undefined;
-    }
-    case "reload": {
-      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-        return "reload 的 ignoreCache 需要布尔值";
-      }
-      return undefined;
-    }
-    case "find": {
-      const query = typeof args.query === "string" ? args.query : "";
-      if (!query) return "find 需要 query 参数";
-      return undefined;
-    }
-    case "extract_content":
-      return undefined;
-    case "click": {
-      const hasUid = typeof args.uid === "number";
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      if (!hasUid && !hasSelector) return "click 需要 uid 或 selector 参数";
-      return undefined;
-    }
-    case "fill": {
-      const hasUid = typeof args.uid === "number";
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      if (!hasUid && !hasSelector) return "fill 需要 uid 或 selector 参数";
-      return undefined;
-    }
-    case "fill_form": {
-      const fields = Array.isArray(args.fields) ? args.fields : [];
-      if (!fields.length) return "fill_form 需要非空 fields 数组";
-      return undefined;
-    }
-    case "select_page":
-    case "show_page":
-    case "close_page": {
-      const pageId = args.pageId;
-      if (typeof pageId !== "string" || !pageId.trim()) {
-        return (
-          def.name +
-          " 需要 pageId 参数（先 list_pages 获取；index 已移除）"
-        );
-      }
-      return undefined;
-    }
-    case "set_viewport": {
-      if (
-        typeof args.width !== "number" || !Number.isFinite(args.width) || args.width < 1 || args.width > 4096 ||
-        typeof args.height !== "number" || !Number.isFinite(args.height) || args.height < 1 || args.height > 4096
-      ) {
-        return "set_viewport 需要有效 width/height（1-4096）";
-      }
-      if (
-        args.deviceScaleFactor !== undefined &&
-        (typeof args.deviceScaleFactor !== "number" || !Number.isFinite(args.deviceScaleFactor) || args.deviceScaleFactor < 0.25 || args.deviceScaleFactor > 4)
-      ) {
-        return "set_viewport 的 deviceScaleFactor 需在 0.25-4 之间";
-      }
-      if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
-        return "set_viewport 的 mobile 需要布尔值";
-      }
-      return undefined;
-    }
-    case "new_page": {
-      const url = typeof args.url === "string" ? args.url : "";
-      if (url && !/^https?:\/\//i.test(url))
-        return "new_page 的 url 仅允许 http(s)";
-      if (
-        (args.width !== undefined || args.height !== undefined) &&
-        (typeof args.width !== "number" ||
-          !Number.isFinite(args.width) ||
-          !Number.isInteger(args.width) ||
-          args.width < 1 ||
-          args.width > 4096 ||
-          typeof args.height !== "number" ||
-          !Number.isFinite(args.height) ||
-          !Number.isInteger(args.height) ||
-          args.height < 1 ||
-          args.height > 4096)
-      ) {
-        return "new_page 的 width/height 必须同时为 1-4096 整数";
-      }
-      if (
-        args.deviceScaleFactor !== undefined &&
-        (typeof args.deviceScaleFactor !== "number" ||
-          !Number.isFinite(args.deviceScaleFactor) ||
-          args.deviceScaleFactor < 0.25 ||
-          args.deviceScaleFactor > 4)
-      ) {
-        return "new_page 的 deviceScaleFactor 需在 0.25-4 之间";
-      }
-      if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
-        return "new_page 的 mobile 需要布尔值";
-      }
-      if (args.foreground !== undefined && typeof args.foreground !== "boolean") {
-        return "new_page 的 foreground 需要布尔值";
-      }
-      if (
-        args.isolatedContext !== undefined &&
-        typeof args.isolatedContext !== "boolean" &&
-        (typeof args.isolatedContext !== "string" || !args.isolatedContext.trim())
-      ) {
-        return "new_page 的 isolatedContext 需要布尔值或非空上下文名称字符串";
-      }
-      return undefined;
-    }
-    case "wait_for": {
-      const hasText = typeof args.text === "string" && args.text.length > 0;
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      if (!hasText && !hasSelector)
-        return "wait_for 需要 text 或 selector 参数";
-      if (
-        args.state !== undefined &&
-        !["attached", "visible", "hidden", "detached", "stable"].includes(String(args.state))
-      ) {
-        return "wait_for 的 state 仅支持 attached/visible/hidden/detached/stable";
-      }
-      return undefined;
-    }
-    case "click_at": {
-      const hasSelector = typeof args.selector === "string" && args.selector.trim().length > 0;
-      const hasCoord =
-        typeof args.x === "number" && Number.isFinite(args.x) &&
-        typeof args.y === "number" && Number.isFinite(args.y);
-      if ((args.offsetX !== undefined || args.offsetY !== undefined) && !hasSelector) {
-        return "click_at 的 offsetX/offsetY 需要配合 selector 使用";
-      }
-      if (args.offsetX !== undefined && (typeof args.offsetX !== "number" || !Number.isFinite(args.offsetX))) {
-        return "click_at 的 offsetX 需要有限数值";
-      }
-      if (args.offsetY !== undefined && (typeof args.offsetY !== "number" || !Number.isFinite(args.offsetY))) {
-        return "click_at 的 offsetY 需要有限数值";
-      }
-      if (!hasSelector && !hasCoord) {
-        return "click_at 需要有效的 x/y 坐标或 selector 参数";
-      }
-      return undefined;
-    }
-    case "clear_console": {
-      if (args.target !== undefined && !["console", "network", "all"].includes(String(args.target))) {
-        return "clear_console 的 target 仅支持 console/network/all";
-      }
-      return undefined;
-    }
-    case "hover": {
-      const hasUid = typeof args.uid === "number";
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      const hasCoord = typeof args.x === "number" && Number.isFinite(args.x) && typeof args.y === "number" && Number.isFinite(args.y);
-      if ((args.offsetX !== undefined || args.offsetY !== undefined) && !hasSelector) {
-        return "hover 的 offsetX/offsetY 需要配合 selector 使用";
-      }
-      if (!hasUid && !hasSelector && !hasCoord)
-        return "hover 需要 uid、selector 或 x/y 之一";
-      return undefined;
-    }
-    case "get_console_errors":
-    case "get_network_errors": {
-      if (args.includePreviousDocument !== undefined && typeof args.includePreviousDocument !== "boolean") {
-        return `${def.name} 的 includePreviousDocument 需要布尔值`;
-      }
-      return undefined;
-    }
-    case "get_console":
-    case "get_network": {
-      if (
-        args.limit !== undefined &&
-        (typeof args.limit !== "number" ||
-          !Number.isInteger(args.limit) ||
-          args.limit < 1)
-      ) {
-        return def.name + " 的 limit 需要正整数";
-      }
-      if (
-        def.name === "get_console" &&
-        args.resolveSourceMaps !== undefined &&
-        typeof args.resolveSourceMaps !== "boolean"
-      ) {
-        return "get_console 的 resolveSourceMaps 需要布尔值";
-      }
-      if (
-        def.name === "get_network" &&
-        args.includeBody !== undefined &&
-        typeof args.includeBody !== "boolean"
-      ) {
-        return "get_network 的 includeBody 需要布尔值";
-      }
-      if (args.includePreviousDocument !== undefined && typeof args.includePreviousDocument !== "boolean") {
-        return `${def.name} 的 includePreviousDocument 需要布尔值`;
-      }
-      if (def.name === "get_network" && args.resourceTypes !== undefined) {
-        if (
-          !Array.isArray(args.resourceTypes) ||
-          args.resourceTypes.length === 0 ||
-          args.resourceTypes.some((t) => typeof t !== "string" || !t.trim())
-        ) {
-          return "get_network 的 resourceTypes 需要非空字符串数组";
-        }
-      }
-      return undefined;
-    }
-    case "evaluate_script": {
-      if (args.mode !== undefined && args.mode !== "dom-probe") return "evaluate_script 的 mode 仅支持 dom-probe";
-      if (args.mode === undefined && (typeof args.script !== "string" || !args.script.trim())) return "evaluate_script 需要 script，或 mode='dom-probe'";
-      if (args.mode === "dom-probe" && typeof args.script === "string" && args.script.trim()) return "mode='dom-probe' 不能与自定义 script 同时提供";
-      if (args.mode === "dom-probe" && args.args !== undefined) return "mode='dom-probe' 不支持 args 参数";
-      if (args.args !== undefined) {
-        if (!Array.isArray(args.args)) {
-          return "evaluate_script 的 args 需要数组";
-        }
-        for (const item of args.args) {
-          const validPrimitive =
-            item === null ||
-            typeof item === "string" ||
-            typeof item === "boolean" ||
-            (typeof item === "number" && Number.isFinite(item));
-          const validUidObj =
-            typeof item === "object" &&
-            item !== null &&
-            !Array.isArray(item) &&
-            Object.keys(item).length === 1 &&
-            typeof (item as { uid?: unknown }).uid === "number" &&
-            Number.isInteger((item as { uid: number }).uid) &&
-            (item as { uid: number }).uid >= 1;
-          if (!validPrimitive && !validUidObj) {
-            return "evaluate_script 的 args 元素仅允许原始值（string/number/boolean/null）或 { uid: 正整数 }";
-          }
-        }
-      }
-      return undefined;
-    }
-    case "mock_route":
-      return validateMockRouteArgs(args);
-    case "list_mocks":
-      return validateMockListArgs(args);
-    case "set_mock_enabled":
-      return validateMockEnabledArgs(args);
-    case "clear_mocks":
-      return validateMockClearArgs(args);
-    case "scroll_page": {
-      if (args.direction !== undefined && !["up", "down", "left", "right"].includes(String(args.direction))) {
-        return "scroll_page 的 direction 仅支持 up/down/left/right";
-      }
-      if (args.amount !== undefined && (typeof args.amount !== "number" || !Number.isFinite(args.amount) || args.amount <= 0 || args.amount > 100_000)) {
-        return "scroll_page 的 amount 需为 0-100000 之间的正数";
-      }
-      if (args.selector !== undefined && (typeof args.selector !== "string" || !args.selector.trim())) {
-        return "scroll_page 的 selector 需为非空字符串";
-      }
-      return undefined;
-    }
-    case "press_key":
-    case "scroll_to_text": {
-      const key = def.name === "press_key" ? "keys" : "text";
-      if (typeof args[key] !== "string" || !String(args[key]).length)
-        return def.name + " 需要 " + key + " 参数";
-      return undefined;
-    }
-    default:
-      return undefined;
-  }
-}
+// 参数预校验已拆分至 policyValidation.ts，敏感字段与数据脱敏已拆分至 policyRedaction.ts，
+// 本文件顶部保留同名 re-export。
 
 // ---------------------------------------------------------- 域名白名单
 // hostMatchesWhitelist 实现已统一收口至 ../infra/approvalGate，以下同名 re-export。
@@ -1621,184 +1289,6 @@ export const decideGate = createBrowserDecideGate<BrowserToolDef>({
 
 // grantKey 实现已统一收口至 ../infra/approvalGate，此处保留同名 re-export。
 export { grantKey };
-
-// ---------------------------------------------------------- 敏感字段
-
-const SENSITIVE_RE =
-  /pass(word)?|pwd|cvv|cvc|cc[-_]|credit|card|pay(ment)?|alipay|wechat|银行|支付|密码/i;
-
-/** type 目标是否 password/支付类字段（审批卡片高亮警示用）。
- *  输入为目标元素的属性快照（type/name/id/autocomplete/aria-label/placeholder）。 */
-export function isSensitiveTarget(
-  attrs: Record<string, string | null | undefined>,
-): boolean {
-  if ((attrs.type ?? "").toLowerCase() === "password") return true;
-  return ["name", "id", "autocomplete", "aria-label", "placeholder"].some((k) =>
-    SENSITIVE_RE.test(attrs[k] ?? ""),
-  );
-}
-
-// ---------------------------------------------------------- 数据出口脱敏（先于授权的硬约束）
-
-/** localStorage 敏感键名（扩展版）：命中即自动掩码，作为 key-first 梯度的二级兜底。 */
-const SENSITIVE_KEY_RE =
-  /token|auth|secret|session|key|password|passwd|pwd|credential|cookie|jwt|api[_-]?key|access[_-]?token|refresh[_-]?token|card|cc[-_]|cvv|cvc|iban|account|pay(ment)?/i;
-
-export function isSensitiveStorageKey(key: string): boolean {
-  return SENSITIVE_KEY_RE.test(key);
-}
-
-/** 敏感头名的**段**判据（按 `-` / `_` 切段后任一段命中）：
- *  `Authorization` / `Cookie` / `Set-Cookie` / `X-Api-Key` / `Proxy-Authorization` /
- *  `X-Auth-Token` / `X-CSRF-Token` / `X-Amz-Security-Token` / `X-Goog-Api-Key` …
- *
- *  ⚠ 只收「整段」形态：`Accept` / `Content-Type` / `Referer` / `X-Request-Id` 这些
- *  普通头里没有任何一段命中，因此不会被误伤。 */
-const SENSITIVE_HEADER_SEGMENTS = new Set([
-  "authorization",
-  "auth",
-  "cookie",
-  "cookies",
-  "token",
-  "secret",
-  "session",
-  "key",
-  "apikey",
-  "password",
-  "passwd",
-  "pwd",
-  "credential",
-  "jwt",
-  "csrf",
-  "xsrf",
-  "signature",
-]);
-
-/** 粘连形态兜底（`SetCookie` / `XApiKey` / `AuthToken` 这类没有分隔符的头名）。 */
-const SENSITIVE_HEADER_SUBSTR_RE =
-  /authorization|cookie|token|secret|credential|password|passwd|api[-_]?key|apikey|session[-_]?id|csrf|xsrf|jwt/i;
-
-/** 名字里带敏感词但**不是凭据**的标准头：CORS 的 allow-credentials 只是布尔开关，
- *  整值打码会把普通响应头误伤成 `***`（信噪比下降且与真实脱敏混淆）。 */
-const NON_SECRET_HEADER_NAMES = new Set(["access-control-allow-credentials"]);
-
-/** 头名是否属于「值恒为凭据」的敏感头（get_network 出口打码判据）。 */
-export function isSensitiveHeaderName(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  if (NON_SECRET_HEADER_NAMES.has(lower)) return false;
-  const segments = lower.split(/[^a-z0-9]+/).filter(Boolean);
-  if (segments.some((s) => SENSITIVE_HEADER_SEGMENTS.has(s))) return true;
-  return SENSITIVE_HEADER_SUBSTR_RE.test(lower);
-}
-
-/** 请求/响应头脱敏（get_network 出口的单一真源）：
- *  - 敏感头名**整值**打码（Authorization / Cookie / Set-Cookie / X-Api-Key /
- *    Proxy-Authorization / X-Auth-Token / X-CSRF-Token …）；
- *  - 其余头的值仍过一遍行内密钥掩码 + URL 敏感 query 脱敏 —— 凭据经常藏在
- *    自定义头（`X-Note: Authorization: Bearer …`）或 Referer 的 query 里，
- *    只按头名白名单会整条漏出；
- *  - 普通值（`application/json`、通配 `Accept`、`req-1`）原样保留，不误伤。 */
-export function redactHeaders(
-  headers: Record<string, string> | undefined,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers ?? {})) {
-    out[k] = isSensitiveHeaderName(k)
-      ? "***"
-      : typeof v === "string"
-        ? redactTextUrls(maskSensitiveInlineText(v), "full")
-        : "***";
-  }
-  return out;
-}
-
-/** 错误摘要出口：先做行内敏感掩码，再剥 URL query/hash，最后堆栈截断。 */
-export function redactErrorEntry(
-  text: string,
-  max = BUDGET.errorEntryMaxChars,
-): string {
-  return truncate(redactTextUrls(maskSensitiveInlineText(text), "error"), max);
-}
-
-/** localStorage value 自动掩码：保留长度 + 首四位（key-first 梯度的二级兜底）。 */
-export function maskSensitiveStorageValue(key: string, value: string): string {
-  if (!isSensitiveStorageKey(key)) return value;
-  if (!value) return value;
-  const prefix = value.slice(0, 4);
-  return `${prefix}${"*".repeat(Math.max(0, value.length - prefix.length))}`;
-}
-
-/** urlencoded/JSON 常见敏感键值打码 + 行内凭据兜底（get_network postData 的脱敏）。
- *
- *  两段式：
- *  1. 结构化分支（JSON / urlencoded）按键名打码 —— 能保住载荷结构，便于 agent 读懂；
- *  2. 之后**一律**再走 `maskSensitiveInlineText` + `redactTextUrls` 兜底 ——
- *     裸 `Bearer …` / `sk-…` / `ghp_…` / `Authorization: …`、GraphQL 变量、上游回显
- *     这类「没有可识别键名」的凭据，以及正文里 URL 的敏感 query 都在这里收口。
- *     任何形态（结构化 / 纯文本 / multipart 片段）都不漏。
- *
- *  兜底不会破坏 JSON：结构化分支已把敏感键的值换成 `***`，行内规则对 `***`
- *  是幂等的（长度 ≤8 全遮仍是 `***`），数字值也不被 JSON 形态规则命中。 */
-export function redactPostDataLike(
-  text: string | undefined,
-): string | undefined {
-  if (typeof text !== "string" || !text) return text;
-  return redactTextUrls(
-    maskSensitiveInlineText(redactStructuredPostData(text) ?? text),
-    "full",
-  );
-}
-
-/** postData 结构化分支：按键名打码（识别不出结构返回 undefined，交给行内兜底）。 */
-function redactStructuredPostData(text: string): string | undefined {
-  const mask = (key: string, value: unknown): string =>
-    isSensitiveStorageKey(key) ? "***" : String(value);
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (parsed && typeof parsed === "object") {
-      const walk = (v: unknown): unknown => {
-        if (Array.isArray(v)) return v.map(walk);
-        if (v && typeof v === "object") {
-          const out: Record<string, unknown> = {};
-          for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-            out[k] =
-              (typeof val === "string" ||
-                typeof val === "number" ||
-                typeof val === "boolean") &&
-              isSensitiveStorageKey(k)
-                ? mask(k, val)
-                : walk(val);
-          }
-          return out;
-        }
-        return v;
-      };
-      return JSON.stringify(walk(parsed));
-    }
-  } catch {
-    /* 非 JSON 走 urlencoded */
-  }
-  // urlencoded 体里不可能出现**裸空白**（空格会被编码成 `+` / `%20`），且不以 JSON 的 `{`/`[` 开头、
-  // 至少包含 `=`；否则把截断的 JSON（如 `{"token":"SECRET...`）丢进 URLSearchParams 会被当成
-  // 单个键名整段百分号编码（`%7B%22token%22...`），让后续行内掩码正则全部失效。
-  if (/\s/.test(text) || /^\s*[\[{]/.test(text) || !text.includes("=")) return undefined;
-  try {
-    const params = new URLSearchParams(text);
-    let changed = false;
-    for (const key of [...params.keys()]) {
-      if (/["'{}:]/.test(key)) return undefined;
-      const v = params.get(key) ?? "";
-      if (isSensitiveStorageKey(key)) {
-        params.set(key, mask(key, v));
-        changed = true;
-      }
-    }
-    if (changed) return params.toString();
-  } catch {
-    /* 原样返回 */
-  }
-  return undefined;
-}
 
 // ---------------------------------------------------------- 摘要（审计面 / 审批面）
 

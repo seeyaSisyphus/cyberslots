@@ -43,26 +43,22 @@ import { cssPxToDip } from '../windowPlacement';
 // 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
 import { redactUrlForTool } from '../util/urlRedact';
 import { freezeEvidenceOnCrash } from './recordEvidence';
-import { sweepNetFiles } from './recordArtifacts';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
-import { pickLruVictim, shouldEvictGroup } from './webLru';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
 import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
 import { removeChromeHistory } from './chromeHistoryStore';
 import { WebPasswordStore } from './passwordStore';
 import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
-import { clearNetBuffers } from './netCapture';
 import type { NetBodyFetchOptions } from './netBodyFetch';
-import { CAPTURE_INIT_TOTAL_MS, CAPTURE_STAGE_TIMEOUT_MS, captureFlagsOf, clearedCaptureState, createCaptureInitDriver, ensureCaptureInit, initCaptureForTab, isCaptureReady, isCurrentCaptureWarmup, type CaptureFlags } from './captureDebugger';
+import { CAPTURE_INIT_TOTAL_MS, CAPTURE_STAGE_TIMEOUT_MS, captureFlagsOf, clearedCaptureState, createCaptureInitDriver, ensureCaptureInit, initCaptureForTab, isCaptureReady, type CaptureFlags } from './captureDebugger';
 import { stripWrapperTokens } from './userAgent';
-import { sleep } from '../util/async';
 import { currentDocumentErrorTexts } from '../util/documentEvidence';
 import {
   buildWebContextMenuEntries,
   executeWebContextMenuAction,
   type WebContextMenuAction,
 } from './webContextMenu';
-import { CAPTURE_WARMUP_MAX_MS, DEBUGGER_BOUND, OFF, POPUP_CHROME_TOTAL_H, type WebGroup, type WebTab } from './webBrowserTypes';
+import { DEBUGGER_BOUND, OFF, POPUP_CHROME_TOTAL_H, type WebGroup, type WebTab } from './webBrowserTypes';
 import { WebDownloadHost } from './webDownloadHost';
 import { WebAgentBridgeHost, type AgentCaptureOptions, type AgentViewportOptions } from './webAgentBridgeHost';
 import { WebAnnotationRecorder } from './webAnnotationRecorder';
@@ -72,6 +68,19 @@ import {
   handleBeforeInputEvent, handleCertificateError, handleConsoleMessage, handleDidFailNavigation, handleDidNavigate, handleDidStartNavigation,
   partitionFor, projectPartition, syncTabNavigation, trackGuestPopup,
 } from './webSessionPartition';
+import {
+  activateTabImpl,
+  destroyGroupImpl,
+  destroyViewImpl,
+  dropBlankHistoryEntryImpl,
+  ensureCaptureImpl,
+  evictLruImpl,
+  mountTabImpl,
+  setTabFrozenImpl,
+  tabCloseImpl,
+  warmUpCaptureImpl,
+  type WebTabLifecycleHost,
+} from './webTabLifecycle';
 
 export class WebBrowserService {
   private win: BrowserWindow | null = null;
@@ -467,79 +476,46 @@ export class WebBrowserService {
     return true;
   }
 
-  /**
-   * 采集预热（**首次导航前的硬闸门**）：页面 target 的 Network 域只能在渲染进程存在之后
-   * 才 enable，而渲染进程正是由导航创建的 —— 所以「不预热就导航」等于把首个页面的全部
-   * 请求交给一个不可回收的窗口（CDP 不回放已起飞的请求；真机探针实测：网络域 ack 落在
-   * +380ms，整页 6 条请求 6/6 全丢，含 document 本身）。
-   *
-   * 做法：先 `loadURL('about:blank')` 把 renderer 起起来（空 view 上 CDP 命令会永久挂起，
-   * 实测 3s 超时 —— 所以「先 enable 再导航」这条路根本不通，必须先有 renderer），再
-   * `await ensureDebugger`（Page/Runtime/DOM/Network 四条 enable 落地），之后导航目标页。
-   * 预热成本实测 ~100ms，且 about:blank 不产生 HTTP 请求、也不建 Network 条目。
-   * 预热失败不阻塞导航（退化成旧的 fire-and-forget 行为，总比用户点不动强）。
-   */
-  private warmUpCapture(g: WebGroup, tab: WebTab): Promise<void> {
-    if (tab.captureWarmup) return tab.captureWarmup; // 同 tab 多次导航共享一条预热
-    const warm = (async () => {
-      const view = tab.view;
-      if (!view || tab.dead) return;
-      try {
-        // 只有**空 view**（尚无已提交页面）才需要 about:blank 把 renderer 起起来：
-        // CDP 命令挂起只发生在空 view（探针实测 3s 超时）。已有页面的活 view 上再预热
-        // 会把正在展示的页面刷成白页（可见白闪 + 多一次导航），而 renderer 本来就在。
-        if (!view.webContents.getURL()) {
-          await view.webContents.loadURL('about:blank');
-          // 记下白页这一条的下标（此刻它是活跃项）：稍后只摘这一条，不按 URL 猜
-          try { tab.blankNavIndexes.push(view.webContents.navigationHistory.getActiveIndex()); } catch { /* 历史 API 不可用 */ }
-        }
-        await this.ensureDebugger(g, tab);
-      } catch (err) {
-        log.warn('web.debug', 'capture warmup failed', { sessionId: g.sessionId, tabId: tab.id }, err);
-      }
-    })();
-    // 上限兜底：CDP 病态挂起时不能永久拦住首次导航。**warm 落定后必须清缓存**（C9）：
-    // 否则预热失败后闸门看到「已 resolve 的 race」，之后每次导航都放行、再不重试。
-    // 清缓存必须身份比对：destroyView 置 null 后旧 warm 迟到落定，不得清掉新 warm。
-    const raced = Promise.race([warm, sleep(CAPTURE_WARMUP_MAX_MS)]);
-    const clearWarmup = (): void => {
-      if (isCurrentCaptureWarmup(tab.captureWarmup, raced)) tab.captureWarmup = null;
+  private tabLifecycleHost(): WebTabLifecycleHost {
+    return {
+      groups: this.groups,
+      getWin: () => this.win,
+      cfg: () => this.cfg(),
+      activeTab: (g) => this.activeTab(g),
+      pushState: (g) => this.pushState(g),
+      pushOff: (sessionId) => this.pushOff(sessionId),
+      sessionFor: (partition) => this.sessionFor(partition),
+      buildView: (g, tab, initDebugger) => this.buildView(g, tab, initDebugger),
+      loadTabUrl: (g, tab, rawUrl, manualInput) => this.loadTabUrl(g, tab, rawUrl, manualInput),
+      applyViewport: (g) => this.applyViewport(g),
+      fitPopup: (g) => this.fitPopup(g),
+      ensureDebugger: (g, tab) => this.ensureDebugger(g, tab),
+      captureFlags: (tab) => this.captureFlags(tab),
+      applyRecordState: (g, tab) => this.annotator.applyRecordState(g, tab, {}),
+      evalInLayer: (g, tab, expr) => this.annotator.evalInLayer(g, tab, expr),
+      resolveDomPick: (tab, result) => this.resolveDomPick(tab, result),
+      sweepRecordCrops: (tab) => this.sweepRecordCrops(tab),
+      clearCdpSub: (wcId) => this.bridge.clearCdpSub(wcId),
+      clearViewReadySubs: (sessionId) => this.bridge.clearViewReadySubs(sessionId),
+      clearDownloadCountsCache: (sessionId) => this.downloadHost.clearCountsCache(sessionId),
+      maybeEmitAgentViewReady: (g) => this.maybeEmitAgentViewReady(g),
+      closeSession: (sessionId) => this.close(sessionId),
+      settlePermPendingIfGroup: (g) => {
+        if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
+      },
     };
-    // warm 与 raced 任一落定都清缓存：warm 永久悬挂时 raced 超时后必须允许重试。
-    void warm.then(clearWarmup, clearWarmup);
-    void raced.then(clearWarmup, clearWarmup);
-    tab.captureWarmup = raced;
-    return raced;
   }
 
-  /** 确保采集域就绪（抽屉/增量的按需补挂）：已导航的 tab 直接补挂 debugger；
-   *  还没导航过的空白 tab 不能直接补挂 —— 此刻没有 renderer，CDP 命令会永久挂起，
-   *  必须先走预热把 renderer 起起来。 */
-  private async ensureCapture(g: WebGroup, tab: WebTab): Promise<void> {
-    if (isCaptureReady(this.captureFlags(tab))) return;
-    if (!tab.url) {
-      await this.warmUpCapture(g, tab);
-      return;
-    }
-    await this.ensureDebugger(g, tab);
+  private warmUpCapture(g: WebGroup, tab: WebTab): Promise<void> {
+    return warmUpCaptureImpl(this.tabLifecycleHost(), g, tab);
   }
 
-  /** 摘掉预热那一步留下的 about:blank 历史项：后退键不该退到一张白页。
-   *  只能在真实导航 commit 之后调用（`removeEntryAtIndex` 不能删当前活跃项）。
-   *  **只删自己记录的那一条**：下标取自预热那一刻的活跃项，删前再核对 URL 仍是 about:blank ——
-   *  按「找第一个 about:blank」会误删用户页面自己停在白页的历史项（popup / SSO 回跳常见）。 */
+  private ensureCapture(g: WebGroup, tab: WebTab): Promise<void> {
+    return ensureCaptureImpl(this.tabLifecycleHost(), g, tab);
+  }
+
   private dropBlankHistoryEntry(tab: WebTab): void {
-    const idxs = tab.blankNavIndexes.splice(0).sort((a, b) => b - a); // 倒序：删高位不挪低位
-    if (!idxs.length) return;
-    const nav = tab.view?.webContents.navigationHistory;
-    if (!nav) return;
-    try {
-      const entries = nav.getAllEntries();
-      for (const i of idxs) {
-        if (entries[i]?.url !== 'about:blank') continue; // 索引漂移/已被顶替：宁可不删
-        nav.removeEntryAtIndex(i);
-      }
-    } catch { /* 历史 API 不可用：白页项留在栈里，不影响采集 */ }
+    dropBlankHistoryEntryImpl(tab);
   }
 
   /** 指定 tab 加载 URL（面板导航 / 新 tab 首载 / 冻结重建 / window.open 回退共用）。 */
@@ -615,62 +591,8 @@ export class WebBrowserService {
     return tab;
   }
 
-  /**
-   * 激活 tab：旧 view removeChildView → 新 view addChildView 并重放 dockRect/popup fit
-   * （§4 多 tab：一个时刻只挂载活动 tab 的 view）。冻结 tab 先惰性重建 view 并加载
-   * 记录的 url。切出 tab 的批注模式直接取消（最简单语义），debugWatch 跟随新 tab。
-   */
   activateTab(sessionId: string, tabId: string): void {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab) return;
-    if (tab.id === g.activeTabId && !tab.frozen) return;
-    const prev = this.activeTab(g);
-    if (prev && prev.id !== tab.id) {
-      if (prev.annotating) {
-        prev.annotating = false;
-        void this.annotator.evalInLayer(g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setActive(false)').catch(() => undefined);
-      }
-      // 录制**刻意偏离**批注的「切走即取消」语义：取消 = 丢数据，不可接受。
-      // 步骤归属各自 tab，切走只卸监听（暂停捕获），切回续录——页内条随新 tab 隐藏。
-      if (prev.recording) {
-        void this.annotator.evalInLayer(
-          g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setRecord(false)',
-        ).catch(() => undefined);
-      }
-      this.resolveDomPick(prev, null); // 挂起中的 DOM 拾取随切 tab 兑现 null
-      prev.debugWatch = false;
-      prev.debugPending = { console: [], network: [] };
-      if (prev.debugFlushTimer) { clearTimeout(prev.debugFlushTimer); prev.debugFlushTimer = null; }
-      this.unmountTab(g, prev);
-    }
-    g.activeTabId = tab.id;
-    tab.lastActiveAt = Date.now();
-    if (tab.frozen) {
-      // 冻结重建：view 已销毁，惰性重建并加载记录的 url（§4 后台 tab 冻结恢复）
-      tab.frozen = false;
-      // 手动休眠过的 tab 被重新激活 = 用户又要它活着：恢复默认保活态。
-      tab.keepAlive = true;
-      tab.status = 'ready';
-      tab.view = this.buildView(g, tab, !!tab.url);
-      this.mountTab(g, tab);
-      if (tab.url) this.loadTabUrl(g, tab, tab.url);
-    } else {
-      this.mountTab(g, tab);
-    }
-    tab.debugWatch = g.debugWatchWanted;
-    this.enforceTabLru(g);
-    // 切回录制的 tab：重新装上录制监听（计数/计时续接，不丢已录步骤）
-    if (tab.recording && tab.id === g.activeTabId) void this.annotator.applyRecordState(g, tab, {});
-    this.pushState(g);
-    log.info('web.tab', 'tab activated', { sessionId, tabId: tab.id });
-  }
-
-  /** 切到相邻 tab（冻结/关闭活动 tab 前用）：优先右侧，其次左侧。 */
-  private activateNeighbor(g: WebGroup, tab: WebTab): void {
-    const i = g.tabs.findIndex((t) => t.id === tab.id);
-    const next = g.tabs[i + 1] ?? g.tabs[i - 1];
-    if (next) this.activateTab(g.sessionId, next.id);
+    activateTabImpl(this.tabLifecycleHost(), sessionId, tabId);
   }
 
   /** 新建 tab（webTabNew；url 缺省 = 空白 tab 等地址栏输入）。 */
@@ -680,165 +602,24 @@ export class WebBrowserService {
     this.newTab(g, url ?? '');
   }
 
-  /** 关闭 tab（webTabClose）：关活动 tab 先切相邻；最后一个 = 视图回 off（等同原 destroyView 效果）。 */
+  /** 关闭 tab（webTabClose）：关活动 tab 先切相邻；最后一个 = 视图回 off。 */
   tabClose(sessionId: string, tabId: string): void {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab) return;
-    if (g.tabs.length <= 1) { this.close(sessionId); return; }
-    if (tab.id === g.activeTabId) this.activateNeighbor(g, tab);
-    // 关 tab = 该 tab 的录制清单随之消失：未交付的裁图登记一并回收
-    // （登记按 tab 分账后，组销毁之外的这条路必须自己收口，否则永久残留）。
-    this.sweepRecordCrops(tab);
-    this.destroyView(g, tab);
-    g.tabs = g.tabs.filter((t) => t.id !== tabId);
-    if (
-      tab.ephemeralPartition &&
-      tab.partitionOverride &&
-      !g.tabs.some((t) => t.partitionOverride === tab.partitionOverride)
-    ) {
-      void clearPartitionData(this.sessionFor(tab.partitionOverride), false).catch(() => undefined);
-    }
-    this.pushState(g);
-    log.info('web.tab', 'tab closed', { sessionId, tabId });
+    tabCloseImpl(this.tabLifecycleHost(), sessionId, tabId);
   }
 
-  /** 冻结/解冻 tab（webTabFreeze）：冻结 = 销毁 view 保留 tab（记 url/title），激活时惰性重建；
-   *  解冻 = 激活（走惰性重建路径）。冻结活动 tab 先切相邻 tab；单 tab 拒绝（≈ 关闭视图）。
-   *
-   *  **默认保活**后的语义：这是**手动休眠**入口 —— 用户主动点雪花表示「这个页面我不要了、
-   *  可以释放」，故冻结时把 `keepAlive` 置回 false（此后可被 LRU 回收）；解冻（激活）时
-   *  恢复 `keepAlive = true`（回到默认保活态）。 */
+  /** 冻结/解冻 tab（webTabFreeze）：实现在 webTabLifecycle.ts。 */
   setTabFrozen(sessionId: string, tabId: string, frozen: boolean): void {
-    const g = this.groups.get(sessionId);
-    const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab) return;
-      // agent tab 禁止 freeze（后台 WCV 必须对象存活，CDP 才有附着点）。
-      if (tab.owner === 'agent') return;
-    if (!frozen) { this.activateTab(sessionId, tabId); return; }
-    if (tab.frozen) return;
-    if (tab.id === g.activeTabId) {
-      if (g.tabs.length < 2) return;
-      this.activateNeighbor(g, tab);
-    }
-    tab.keepAlive = false; // 手动休眠 = 放弃保活，允许后续 LRU 回收
-    this.freezeTab(g, tab);
-    this.pushState(g);
-  }
-
-  /** 销毁 view 保留 tab 条目（url/title 留作 rail 展示与重建加载）。永不冻活动 tab、
-   *  agent tab 与 keepAlive（保活）tab。 */
-  private freezeTab(g: WebGroup, tab: WebTab): void {
-    if (tab.id === g.activeTabId || tab.frozen || tab.owner === 'agent' || tab.keepAlive) return;
-    tab.annotating = false;
-    tab.devtoolsOpen = false;
-    tab.dead = false;
-    this.destroyView(g, tab);
-    tab.frozen = true;
-    log.info('web.tab', 'tab frozen', { sessionId: g.sessionId, tabId: tab.id });
-  }
-
-  /** 组内 LRU（§4 资源纪律）：存活（非冻结）view 数 ≤ viewLruLimit，
-   *  超出自动冻结最久未活动的后台 tab。
-   *
-   *  **默认保活后本 LRU 实际不再触发**：user tab 出生即 keepAlive=true，而
-   *  `pickLruVictim` 排除 keepAlive（webLru.ts）—— 这是用户明确选择的取舍
-   *  （「默认一律保活」，切走仍收消息）。释放内存靠**手动**：页签雪花按钮休眠
-   *  （setTabFrozen 会置 keepAlive=false，此后本 LRU 才可能回收它）。
-   *  每组的硬上界仍是 tabLimit（默认 8），故内存按「打开的会话数 × 8」有界增长。 */
-  private enforceTabLru(g: WebGroup): void {
-    const limit = this.cfg().viewLruLimit || 3;
-    for (;;) {
-      const victim = pickLruVictim(g.tabs, limit, g.activeTabId);
-      if (!victim) return;
-      this.freezeTab(g, victim);
-    }
+    setTabFrozenImpl(this.tabLifecycleHost(), sessionId, tabId, frozen);
   }
 
   /** 挂载 tab 的 view 到当前宿主（主窗 dock 或 popup）并重放布局。 */
   private mountTab(g: WebGroup, tab: WebTab): void {
-    const view = tab.view;
-    if (!view) return;
-    if (tab.zeroMounted) {
-      try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
-      try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
-      tab.zeroMounted = false;
-    }
-    if (g.popped && g.popup && !g.popup.isDestroyed()) {
-      g.popup.contentView.addChildView(view);
-      this.fitPopup(g); // P3 实证①：迁移后必须立即 setBounds
-    } else if (this.win && !this.win.isDestroyed()) {
-      this.win.contentView.addChildView(view);
-      view.setBounds(g.dockRect ?? OFF);
-      g.visible = g.dockRect !== null;
-      this.maybeEmitAgentViewReady(g);
-    } else {
-      g.visible = false;
-    }
-    view.webContents.setBackgroundThrottling(!tab.keepAlive);
-    this.applyViewport(g);
+    mountTabImpl(this.tabLifecycleHost(), g, tab);
   }
 
-  /** 卸载 tab 的 view。**保活 tab 不真卸载**：改挂零 bounds（保留 attached +
-   *  不节流），让后台页继续跑（收消息/发通知）。非保活才真正摘挂载 + 限流。
-   *  零 bounds 挂载形态复用 agentMountZeroBounds（后台 agent tab 同款）。
-   *
-   *  **宿主必须与 mountTab 同源**（弹窗态挂 popup、否则主窗）：只认主窗会把弹出窗里
-   *  的页面搬回主窗零 bounds —— 表现为「弹窗切 tab 时旧页消失」。 */
-  private unmountTab(g: WebGroup, tab: WebTab): void {
-    const view = tab.view;
-    if (!view) return;
-    const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
-    const mainHost = this.win && !this.win.isDestroyed() ? this.win : null;
-    const host = popupHost ?? mainHost;
-    if (tab.keepAlive && host && !view.webContents.isDestroyed()) {
-      // 保活：换宿主到零 bounds（先摘两个宿主再挂回，避免重复 addChildView）。
-      try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
-      try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
-      try {
-        host.contentView.addChildView(view);
-        view.setBounds(OFF);
-        view.webContents.setBackgroundThrottling(false);
-        tab.zeroMounted = true;
-      } catch (err) {
-        log.warn('web.view', 'keep-alive zero-mount failed', { sessionId: g.sessionId, tabId: tab.id }, err);
-        tab.zeroMounted = false;
-      }
-      return;
-    }
-    try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
-    try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
-    view.webContents.setBackgroundThrottling(!tab.keepAlive);
-    tab.zeroMounted = false;
-  }
-
-  /** 销毁 tab 的 view（冻结/关 tab/崩溃重建/组销毁共用）：
-   *  CDP detach、定时器清、挂起拾取兑现 null、摘挂载、关 webContents。 */
+  /** 销毁 tab 的 view：实现在 webTabLifecycle.ts。 */
   private destroyView(g: WebGroup, tab: WebTab): void {
-    const wcId = tab.view?.webContents.id;
-    try { if (tab.dbg?.isAttached()) tab.dbg.detach(); } catch { /* noop */ }
-    tab.dbg = null; tab.isoContextId = null;
-    tab.captureEpoch++;
-    // 采集就绪随 view 一起作废：冻结重建后首次导航要重新预热（否则首个页面请求全丢）。
-    // frame/layer 标志同清：它们描述的是已销毁 view 的阶段进度。
-    Object.assign(tab, clearedCaptureState());
-    tab.captureWarmup = null;
-    // 旧 view 的 init 可能永久悬挂（空 view 上 Page.enable 不回包）：清单飞缓存，
-    // 否则下一次 ensureDebugger 会一直 await 这条旧 promise（net 阶段无超时）。
-    tab.initPromise = null;
-    if (wcId !== undefined) this.bridge.clearCdpSub(wcId); // 桥的页面会话订阅随 view 销毁
-    if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
-    tab.debugPending = { console: [], network: [] };
-    clearNetBuffers(tab);
-    tab.netSessions.clear(); tab.netDisabledSessions.clear(); tab.blankNavIndexes.length = 0; // 子 target 登记与白页下标随 view 一起丢（重建后是全新 target）
-    this.resolveDomPick(tab, null); // 挂起中的 DOM 拾取随视图销毁兑现 null
-    const view = tab.view;
-    tab.view = null;
-    tab.zeroMounted = false;
-    if (!view) return;
-    try { view.webContents.close(); } catch { /* noop */ }
-    try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
-    try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
+    destroyViewImpl(this.tabLifecycleHost(), g, tab);
   }
 
   /** 崩溃/unresponsive 后原地重建：销毁 view 重开，保留 URL（活动 tab 重挂载）。 */
@@ -1105,53 +886,12 @@ export class WebBrowserService {
   }
 
   private destroyGroup(g: WebGroup): void {
-    // 挂起的权限闸属于本组：按拒了结并收弹窗（须先于 popup 销毁）。
-    if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
-    // 录制中途销毁（归档/删除会话/切走 LRU）：未交付的裁图中转区必须回收
-    // （已交付确认的目录早已脱离登记，不影响消息里已引用的附件）。
-    for (const tab of g.tabs) this.sweepRecordCrops(tab);
-    sweepNetFiles();
-    // 弹出态：destroy 销毁 popup（连带其 child view），不触发 close 回嵌
-    try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
-    // window.open 客窗随组销毁（outlivesOpener 解了 opener 连坐，此处统一兜底防孤儿）
-    for (const p of g.popupGuests) { try { if (!p.isDestroyed()) p.destroy(); } catch { /* noop */ } }
-    g.popupGuests.clear();
-    const isoPartitions = new Set<string>();
-    for (const tab of g.tabs) {
-      if (tab.partitionOverride && !tab.partitionOverride.startsWith('persist:')) {
-        isoPartitions.add(tab.partitionOverride);
-      }
-      this.destroyView(g, tab);
-    }
-    g.tabs = [];
-    for (const part of isoPartitions) {
-      void clearPartitionData(this.sessionFor(part), false).catch(() => undefined);
-    }
-    this.bridge.clearViewReadySubs(g.sessionId);
-    this.downloadHost.clearCountsCache(g.sessionId);
-    this.groups.delete(g.sessionId);
+    destroyGroupImpl(this.tabLifecycleHost(), g);
   }
 
-  /** LRU：常驻组数超限销毁最久未用的（Map 插入序 ≈ 使用序，touch 时 bump 到尾部）。
-   *  **含保活 tab 的组受保护**（否则切去别的会话就把挂着的页面连组销毁了）；
-   *  安全阀：若全受保护导致无法收敛，按序销毁「无保活 tab 的组」，实在没有就接受超限
-   *  并留痕（宁可多占内存，也不静默杀掉用户明确要保活的页面）。 */
+  /** LRU：常驻组数超限销毁最久未用的：实现在 webTabLifecycle.ts。 */
   private evictLru(keepSessionId: string): void {
-    const limit = this.cfg().viewLruLimit || 3;
-    let overLimitLogged = false;
-    for (const [id, g] of [...this.groups]) {
-      if (this.groups.size <= limit) break;
-      if (id === keepSessionId) continue;
-      if (!shouldEvictGroup(g.tabs)) continue; // 含保活 tab → 整组受保护
-      this.destroyGroup(g);
-      this.pushOff(id);
-    }
-    if (this.groups.size > limit && !overLimitLogged) {
-      overLimitLogged = true;
-      log.warn('web.lru', 'groups over limit (all remaining protected by keep-alive)', {
-        size: this.groups.size, limit,
-      });
-    }
+    evictLruImpl(this.tabLifecycleHost(), keepSessionId);
   }
 
   /** 会话切换 bump LRU 使用序（Map 尾部 = 最近用）。 */
