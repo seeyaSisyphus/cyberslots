@@ -500,15 +500,22 @@ export interface WebRecaptureRequest {
   scroll?: WebAnnotation['scroll'];
   /** 整视口截图兜底（selector 失效时 UI 提供的降级对比）。 */
   full?: boolean;
+  /** 可选基线图（data:image/*），用于主进程计算 YIQ 像素级差异率与 diff 热力图。 */
+  baselineDataUrl?: string;
 }
 
-/** 复验重裁结果（回传方式与批注裁剪一致：落盘路径 + data URL）。 */
+/** 复验重裁结果（回传方式与批注裁剪一致：落盘路径 + data URL + 可选像素差异分析）。 */
 export interface WebRecaptureResult {
   ok: boolean;
   /** stale = selector 在当前页面未命中；noView = 视图不在/零尺寸；error = 截图失败。 */
   reason?: 'stale' | 'no-view' | 'error';
   attachmentPath?: string;
   dataUrl?: string;
+  diffStatus?: 'match' | 'different' | 'dimension-mismatch';
+  diffRatio?: number;
+  diffPixels?: number;
+  totalPixels?: number;
+  diffDataUrl?: string;
 }
 
 /** 一键反馈报错的载荷（主进程内存缓冲快照；URL 已剥 query/hash）。 */

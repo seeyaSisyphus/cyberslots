@@ -13,6 +13,7 @@ import {
   UidRegistry,
   ancestorPath,
   findSubtreeByUid,
+  hasRedundantStaticTextChildren,
   isInteresting,
   isPasswordField,
   renderSnapshot,
@@ -278,5 +279,46 @@ describe('ancestorPath（find 祖先路径）', () => {
     const over = searchSnapshot(snap, '账号', { maxChars: snap.length });
     expect(over.text).toContain('omitted');
     expect(over.text).not.toContain('uid=3 textbox');
+  });
+});
+
+describe('Snapshot v2 — 冗余 StaticText 剪枝 / boxes / picked / annotated', () => {
+  it('button/link 同名纯文本 StaticText 子节点被剪枝，boxes/picked/annotated 正常渲染', () => {
+    const r = new UidRegistry();
+    const tree: SnapNode[] = [
+      node({
+        role: 'RootWebArea',
+        name: 'App',
+        key: 'L1_1',
+        children: [
+          node({
+            role: 'button',
+            name: 'Save Changes',
+            key: 'L1_2',
+            picked: true,
+            annotated: true,
+            box: { x: 12, y: 34, width: 120, height: 36 },
+            children: [
+              node({ role: 'StaticText', name: 'Save', key: 'L1_3' }),
+              node({ role: 'StaticText', name: 'Changes', key: 'L1_4' }),
+            ],
+          }),
+          node({
+            role: 'link',
+            name: 'Offscreen Link',
+            key: 'L1_5',
+            box: { x: 10, y: 1200, width: 80, height: 20, offscreen: true },
+            children: [node({ role: 'StaticText', name: 'Different child', key: 'L1_6' })],
+          }),
+        ],
+      }),
+    ];
+    expect(hasRedundantStaticTextChildren(tree[0]!.children[0]!)).toBe(true);
+    const out = renderSnapshot(tree, r, { maxChars: 40_000, valueMaxChars: 100, showBoxes: true });
+    expect(out.text).toContain('button "Save Changes" [picked] [annotated] [box=12,34,120,36]');
+    expect(out.text).not.toContain('"Save"');
+    expect(out.text).not.toContain('"Changes"');
+    expect(out.text).toContain('[box=10,1200,80,20] [offscreen]');
+    expect(out.text).toContain('StaticText "Different child"');
   });
 });

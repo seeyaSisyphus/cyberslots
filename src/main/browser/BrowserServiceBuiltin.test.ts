@@ -37,6 +37,8 @@ const agentCloseTab = vi.fn<(sessionId: string, tabId: string) => Promise<boolea
 const closeAgentTabs = vi.fn<(sessionId: string) => void>();
 const agentMountZeroBounds = vi.fn<(sessionId: string, tabId: string) => void>();
 const agentSetBackgroundViewport = vi.fn<(sessionId: string, tabId: string, width: number, height: number, opts?: Record<string, unknown>) => void>();
+const agentClearBackgroundViewport = vi.fn<(sessionId: string, tabId: string) => void>();
+const agentLastKnownViewport = vi.fn<(sessionId: string) => { width: number; height: number } | null>();
 const agentActivateTab = vi.fn<(sessionId: string, tabId: string) => { ok: boolean; visible: boolean; popped: boolean }>();
 const hostStop = vi.fn();
 vi.mock('./hostFactory', () => ({
@@ -55,6 +57,8 @@ vi.mock('./hostFactory', () => ({
     closeAgentTabs,
     agentMountZeroBounds,
     agentSetBackgroundViewport,
+    agentClearBackgroundViewport,
+    agentLastKnownViewport,
     agentActivateTab,
   })),
 }));
@@ -155,6 +159,8 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
       closeAgentTabs.mockReset();
       agentMountZeroBounds.mockReset();
       agentSetBackgroundViewport.mockReset();
+      agentLastKnownViewport.mockReset();
+      agentLastKnownViewport.mockReturnValue(null);
       agentActivateTab.mockReset();
       agentActivateTab.mockReturnValue({ ok: true, visible: true, popped: false });
     hostStop.mockReset();
@@ -935,5 +941,95 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     });
     expect(res.isError).toBeUndefined();
     expect(agentNewTab).toHaveBeenCalledWith('s1', expect.any(String), { isolatedContext: 'alice' });
+  });
+
+  it('list_pages 脱敏敏感 query 且 emulate({ viewport: null }) 真实透传 clearViewportOverride', async () => {
+    const { svc, pages } = harness();
+    agentViewReady.mockReturnValue(false);
+    agentClearBackgroundViewport.mockReset();
+    const p = builtinPage('builtin-agent-sec', 'https://auth.example/cb?token=SECRET_TOK&page=1');
+    p.ctx = { newCDPSession: async () => fakeCdpSession(p) };
+    pages.push(p);
+    agentListTabs.mockReturnValue([
+      {
+        targetId: 'builtin-agent-sec',
+        tabId: 'tab-sec',
+        epoch: 1,
+        sessionId: 's1',
+        webContentsId: 99,
+        url: 'https://auth.example/cb?token=SECRET_TOK&page=1',
+        title: 'Auth',
+        owner: 'agent',
+        active: false,
+      },
+    ]);
+
+    const listRes = await svc.execute('s1', 'list_pages', {});
+    expect(textOf(listRes)).not.toContain('SECRET_TOK');
+    expect(textOf(listRes)).toContain('page=1');
+
+    const emRes = await svc.execute('s1', 'emulate', { viewport: null });
+    expect(emRes.isError, textOf(emRes)).toBeUndefined();
+    expect(agentClearBackgroundViewport).toHaveBeenCalledWith('s1', 'tab-sec');
+  });
+
+  it('显式 select_page 选中 user tab 后面板收起，就地应用 lastKnownViewport 不切走状态；list_pages 展示 frozen 标签', async () => {
+    const { svc, pages } = harness();
+    agentViewReady.mockReturnValue(true);
+    agentLastKnownViewport.mockReturnValue({ width: 960, height: 640 });
+    const pUser = builtinPage('builtin-user-stay', 'https://app.example/dashboard');
+    pages.push(pUser);
+    ensureAgentTab.mockResolvedValue({ targetId: 'builtin-user-stay' });
+    agentListTabs.mockImplementation((_sid: string, opts?: { includeFrozen?: boolean }) => [
+      {
+        targetId: 'builtin-user-stay',
+        tabId: 'tab-u',
+        epoch: 1,
+        sessionId: 's1',
+        webContentsId: 50,
+        url: 'https://app.example/dashboard',
+        title: 'Dash',
+        owner: 'user',
+        active: true,
+        visible: true,
+      },
+      ...(opts?.includeFrozen
+        ? [
+            {
+              targetId: 'frozen:tab-f',
+              tabId: 'tab-f',
+              epoch: 1,
+              sessionId: 's1',
+              webContentsId: 0,
+              url: 'https://frozen.example/',
+              title: 'Frozen',
+              owner: 'user' as const,
+              active: false,
+              visible: false,
+              frozen: true,
+              ready: false,
+            },
+          ]
+        : []),
+    ]);
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://app.example/dashboard' });
+    const listRes = await svc.execute('s1', 'list_pages', {});
+    const listJson = JSON.parse(textOf(listRes)) as Array<{ tabId: string; ready: boolean; frozen?: boolean; pageId?: string }>;
+    const frozenRow = listJson.find((r) => r.tabId === 'tab-f');
+    expect(frozenRow).toMatchObject({ tabId: 'tab-f', ready: false, frozen: true });
+
+    const userPid = listJson.find((r) => r.tabId === 'tab-u')!.pageId!;
+    const selRes = await svc.execute('s1', 'select_page', { pageId: userPid });
+    expect(selRes.isError).toBeUndefined();
+
+    // 面板中途收起：不得新建空白 agent tab 替换，而是把 user tab 就地切入 lastKnownViewport
+    agentViewReady.mockReturnValue(false);
+    agentNewTab.mockClear();
+    agentSetBackgroundViewport.mockClear();
+    const clickRes = await svc.execute('s1', 'click_at', { x: 10, y: 10, space: 'css' });
+    expect(clickRes.isError).toBeUndefined();
+    expect(agentNewTab).not.toHaveBeenCalled();
+    expect(agentSetBackgroundViewport).toHaveBeenCalledWith('s1', 'tab-u', 960, 640, { pinned: true });
   });
 });

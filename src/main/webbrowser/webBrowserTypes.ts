@@ -208,6 +208,8 @@ export interface WebGroup {
    * 只能靠这份原值按新 zoom 重算；存 DIP 再反解是错的（旧 zoom 已丢失）。
    */
   dockCssRect: Electron.Rectangle | null;
+  /** 最近一次非零 dock CSS 矩形（面板收起时仍为明确选中的 user tab 提供虚拟视口尺寸）。 */
+  lastKnownDockCssRect?: Electron.Rectangle | null;
   /** 活动 view 当前可见（dockRect 非空且未弹出） */
   visible: boolean;
   narrowViewport: boolean;

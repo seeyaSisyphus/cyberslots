@@ -165,4 +165,38 @@ describe('WebRecordingReview', () => {
     expect(toChatBtn?.hasAttribute('disabled')).toBe(true);
     expect(sendBtn?.hasAttribute('disabled')).toBe(true);
   });
+
+  it('点击「复制 Playwright 测试脚本」将生成的可运行脚本写入剪贴板', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    await act(async () => {
+      root.render(
+        <WebRecordingReview
+          sessionId={SID}
+          steps={steps}
+          archived={false}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+    await flush();
+
+    const copyBtn = container.querySelector<HTMLButtonElement>('[data-copy-playwright="true"]');
+    expect(copyBtn).not.toBeNull();
+    expect(copyBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      copyBtn!.click();
+    });
+    await flush();
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const payload = writeText.mock.calls[0]?.[0] as string;
+    expect(payload).toContain("import { test, expect } from '@playwright/test';");
+    expect(payload).toContain("page.locator('#submit-btn').click()");
+  });
 });

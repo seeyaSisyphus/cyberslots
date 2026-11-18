@@ -13,6 +13,7 @@ import {
   type ActionKind,
   type ActionScope,
 } from "./actionScope";
+import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { BrowserScreencast } from "./browserScreencast";
 import type { ClickUidOptions } from "./browserDomTools";
 import { runGetCssStylesTool } from "./cssStylesTool";
@@ -252,6 +253,12 @@ export interface BrowserToolRunHost {
     opts?: { expectedOrigin?: string; signal?: AbortSignal },
   ) => Promise<PageToolResult>;
   runAuditPage: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    args: Record<string, unknown>,
+  ) => Promise<PageToolResult>;
+  runVerifyPage: (
     sessionId: string,
     ref: PageRef,
     page: Page,
@@ -611,7 +618,7 @@ async function runBrowserToolBodyDispatch(
       const force = args.force === true;
       if (uid === undefined && !selector)
         return textResult("click 需要 uid 或 selector 参数", true);
-      const scope = h.beginActionScope(sessionId, ref, page, "click", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
       const uidErr =
         uid !== undefined
           ? await h.scoped(sessionId, ref, scope, execution, () =>
@@ -639,7 +646,7 @@ async function runBrowserToolBodyDispatch(
       if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
       if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
       await annotateRecordingAndRemote(h, sessionId, ref, page, "fill", args, "committed");
-      const scope = h.beginActionScope(sessionId, ref, page, "fill", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "fill", isIncludeSnapshotRequested(args.includeSnapshot));
       const uidErr =
         uid !== undefined
           ? await h.scoped(sessionId, ref, scope, execution, () => h.fillByUid(ref, page, uid, value))
@@ -658,7 +665,7 @@ async function runBrowserToolBodyDispatch(
       const sensitiveBlocked = await sensitiveWriteBlocked(page, def.name, args, sensitiveApproved);
       if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
       if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
-      const scope = h.beginActionScope(sessionId, ref, page, "fillForm", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "fillForm", isIncludeSnapshotRequested(args.includeSnapshot));
       const { filled, failures, unattempted } = await h.scoped(sessionId, ref, scope, execution, async () => {
         let done = 0;
         let attempted = 0;
@@ -712,7 +719,7 @@ async function runBrowserToolBodyDispatch(
       );
     }
     case "scroll_page": {
-      const scope = h.beginActionScope(sessionId, ref, page, "scroll", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "scroll", isIncludeSnapshotRequested(args.includeSnapshot));
       return runScrollPageTool(
         {
           scoped: (act) => h.scoped(sessionId, ref, scope, execution, act),
@@ -979,7 +986,7 @@ async function runBrowserToolBodyDispatch(
     case "click_at": {
       const selector = typeof args.selector === "string" && args.selector ? args.selector : undefined;
       const dblClick = args.dblClick === true;
-      const scope = h.beginActionScope(sessionId, ref, page, "clickAt", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "clickAt", isIncludeSnapshotRequested(args.includeSnapshot));
       const clickPoint = (x: number, y: number): Promise<void> =>
         dblClick ? page.mouse.dblclick(x, y) : page.mouse.click(x, y);
       if (selector) {
@@ -1068,13 +1075,13 @@ async function runBrowserToolBodyDispatch(
     case "press_key": {
       const keys = String(args.keys ?? "");
       if (!keys) return textResult("press_key 需要 keys 参数", true);
-      const scope = h.beginActionScope(sessionId, ref, page, "pressKey", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "pressKey", isIncludeSnapshotRequested(args.includeSnapshot));
       await h.scoped(sessionId, ref, scope, execution, () => page.keyboard.press(keys));
       return textResult(truncate(`已按键 ${keys}` + outcomeSuffix(scope), BUDGET.confirmMaxChars));
     }
     case "scroll_to_text": {
       const text = String(args.text ?? "");
-      const scope = h.beginActionScope(sessionId, ref, page, "scroll", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "scroll", isIncludeSnapshotRequested(args.includeSnapshot));
       try {
         await h.scoped(sessionId, ref, scope, execution, () =>
           page.getByText(text, { exact: false }).first().scrollIntoViewIfNeeded({ timeout: 10_000 }),
@@ -1094,6 +1101,7 @@ async function runBrowserToolBodyDispatch(
           decodeImage: h.visualCodec.decodeImage,
           encodePng: h.visualCodec.encodePng,
           admitReadPath: (sid, candidate) => h.admitSavePath!(sid, candidate),
+          cdpSession: (r, p) => h.cdpSession(r, p),
           maxInlineChars: BUDGET.screenshotDataUrlMaxChars,
         },
         sessionId,
@@ -1127,7 +1135,7 @@ async function runBrowserToolBodyDispatch(
         ref,
         page,
         "evaluate",
-        args.includeSnapshot === true,
+        isIncludeSnapshotRequested(args.includeSnapshot),
         true,
         true,
         dialogOpts,
@@ -1263,12 +1271,23 @@ async function runBrowserToolBodyDispatch(
       );
     case "screencast_start":
       return runScreencastStart(h, sessionId, ref, page, args, uploadRealPath);
-    case "performance_start_trace":
+    case "performance_start_trace": {
+      const host = h.host;
+      const builtinTracing =
+        isBuiltinHost(host) && host.startBuiltinTrace && host.stopBuiltinTrace && host.cancelBuiltinTrace
+          ? {
+              start: (sid: string, cats: readonly string[]) => host.startBuiltinTrace!(sid, cats),
+              stop: (sid: string, opts?: { maxEvents?: number; keepRawJson?: boolean }) =>
+                host.stopBuiltinTrace!(sid, opts),
+              cancel: (sid: string) => host.cancelBuiltinTrace!(sid),
+            }
+          : undefined;
       return runPerformanceStartTrace(
         {
           cdpSession: (r, p) => h.cdpSession(r, p),
           refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
           spill: sessionSpill(h, sessionId),
+          ...(builtinTracing ? { builtinTracing } : {}),
         },
         sessionId,
         ref,
@@ -1276,8 +1295,11 @@ async function runBrowserToolBodyDispatch(
         args,
         TOOL_TIMEOUT_MS,
       );
+    }
     case "audit_page":
       return h.runAuditPage(sessionId, ref, page, args);
+    case "verify_page":
+      return h.runVerifyPage(sessionId, ref, page, args);
     case "get_issues":
       return runGetIssuesTool(
         (r, p) => h.cdpSession(r, p),

@@ -12,7 +12,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { WebRecordingStep } from './webBrowser';
-import { isAutoId, isStableCss, locatorForStep, mergeRecordingActions } from './webRecordingDigest';
+import { generatePlaywrightScript, isAutoId, isStableCss, locatorForStep, mergeRecordingActions } from './webRecordingDigest';
 
 const step = (over: Partial<WebRecordingStep> = {}): WebRecordingStep => ({
   id: 'r1',
@@ -121,5 +121,23 @@ describe('mergeRecordingActions（保守归并）', () => {
   it('没有前导 combobox 点击时 select 原样保留', () => {
     const out = mergeRecordingActions([step({ id: 'b', action: 'select', value: 'x' })]);
     expect(out).toHaveLength(1);
+  });
+});
+
+describe('generatePlaywrightScript', () => {
+  it('按语义定位器与归并结果生成可运行 Playwright 测试脚本，且屏蔽 redacted 敏感输入', () => {
+    const script = generatePlaywrightScript([
+      step({ id: 'n', action: 'navigate', url: 'https://example.com/login' }),
+      step({ id: 'f', action: 'fill', testId: 'pwd', value: 'secret', redacted: true }),
+      step({ id: 'c1', action: 'click', role: 'combobox', accessibleName: 'Role' }),
+      step({ id: 's1', action: 'select', role: 'combobox', accessibleName: 'Role', value: 'admin' }),
+      step({ id: 'btn', action: 'click', selector: '#el-id-9385-1322' }),
+    ]);
+    expect(script).toContain("import { test, expect } from '@playwright/test';");
+    expect(script).toContain("await page.goto('https://example.com/login');");
+    expect(script).toContain("await page.getByTestId('pwd').fill('/* REDACTED */');");
+    expect(script).not.toContain('secret');
+    expect(script).toContain("await page.getByRole('combobox', { name: 'Role' }).selectOption('admin');");
+    expect(script).toContain('CSS fallback locator');
   });
 });

@@ -1,17 +1,44 @@
 import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
-import type { Page } from "playwright-core";
+import type { CDPSession, Page } from "playwright-core";
 
 import { redactUrlForTool } from "../util/urlRedact";
 import { probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
-import { validateTakeScreenshotArgs } from "./screenshotTool";
+import {
+  resolveSelectorElementClip,
+  resolveUidElementClip,
+  validateClipArg,
+  validateTakeScreenshotArgs,
+} from "./screenshotTool";
 import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
+import {
+  compareVisualImages,
+  VISUAL_COMPARE_MAX_IMAGE_BYTES,
+  VISUAL_COMPARE_MAX_PIXELS,
+  type BitmapImage,
+  type DiffRegionAttribution,
+  type VisualCompareOptions,
+  type VisualComparison,
+  type VisualDiffRegion,
+  type VisualMaskRect,
+} from "./visualDiffEngine";
 
-export const VISUAL_COMPARE_MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-export const VISUAL_COMPARE_MAX_PIXELS = 4_194_304;
+export {
+  compareVisualImages,
+  VISUAL_COMPARE_MAX_IMAGE_BYTES,
+  VISUAL_COMPARE_MAX_PIXELS,
+  type BitmapImage,
+  type DiffRegionAttribution,
+  type VisualCompareOptions,
+  type VisualComparison,
+  type VisualDiffRegion,
+  type VisualMaskRect,
+};
+
+const MAX_MASK_ITEMS = 20;
 
 const VISUAL_COMPARE_ARG_KEYS = new Set([
   "baselinePath",
@@ -20,14 +47,61 @@ const VISUAL_COMPARE_ARG_KEYS = new Set([
   "maxDiffRatio",
   "fullPage",
   "clip",
+  "uid",
+  "selector",
+  "ignoreAntialiasing",
+  "mask",
+  "stabilize",
   "captureBeyondViewport",
   "fromSurface",
 ]);
 
+const MASK_ITEM_KEYS = new Set(["uid", "selector", "clip"]);
+
+interface MaskArgItem {
+  uid?: number;
+  selector?: string;
+  clip?: { x: number; y: number; width: number; height: number; scale?: number };
+}
+
+function validateMaskItem(raw: unknown, index: number): string | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return `visual_compare 的 mask[${index}] 需为对象`;
+  }
+  const obj = raw as Record<string, unknown>;
+  const unknown = Object.keys(obj).find((key) => !MASK_ITEM_KEYS.has(key));
+  if (unknown) return `visual_compare 的 mask[${index}] 不支持字段：${unknown}`;
+
+  let kinds = 0;
+  if (obj.uid !== undefined) {
+    kinds++;
+    if (typeof obj.uid !== "number" || !Number.isInteger(obj.uid) || obj.uid < 1) {
+      return `visual_compare 的 mask[${index}].uid 需为正整数`;
+    }
+  }
+  if (obj.selector !== undefined) {
+    kinds++;
+    if (typeof obj.selector !== "string" || !obj.selector.trim()) {
+      return `visual_compare 的 mask[${index}].selector 需为非空字符串`;
+    }
+  }
+  if (obj.clip !== undefined) {
+    kinds++;
+    const clipErr = validateClipArg(obj.clip);
+    if (clipErr) return `mask[${index}]: ${clipErr}`;
+  }
+  if (kinds !== 1) {
+    return `visual_compare 的 mask[${index}] 需且仅需指定 uid / selector / clip 之一`;
+  }
+  return undefined;
+}
+
 export function validateVisualCompareArgs(args: Record<string, unknown>): string | undefined {
   const unknown = Object.keys(args).find((key) => !VISUAL_COMPARE_ARG_KEYS.has(key));
   if (unknown) return `visual_compare 不支持参数：${unknown}`;
-  if (typeof args.baselinePath !== "string" || !args.baselinePath.trim()) return "visual_compare 需要非空 baselinePath";
+  if (typeof args.baselinePath !== "string" || !args.baselinePath.trim()) {
+    return "visual_compare 需要非空 baselinePath";
+  }
   if (typeof args.filePath === "string" && args.filePath.trim() && !args.filePath.toLowerCase().endsWith(".png")) {
     return "visual_compare 的 diff filePath 必须使用 .png 后缀";
   }
@@ -37,6 +111,35 @@ export function validateVisualCompareArgs(args: Record<string, unknown>): string
       return `visual_compare 的 ${key} 需为 0-1 之间的数字`;
     }
   }
+  if (args.selector !== undefined && (typeof args.selector !== "string" || !args.selector.trim())) {
+    return "visual_compare 的 selector 需为非空字符串";
+  }
+  if (args.selector !== undefined && args.uid !== undefined) {
+    return "selector 与 uid 不能同时使用";
+  }
+  if (args.selector !== undefined && args.fullPage === true) {
+    return "selector 与 fullPage 不能同时使用";
+  }
+  if (args.selector !== undefined && args.clip !== undefined) {
+    return "selector 与 clip 不能同时使用";
+  }
+  if (args.ignoreAntialiasing !== undefined && typeof args.ignoreAntialiasing !== "boolean") {
+    return "ignoreAntialiasing 需为布尔值";
+  }
+  if (args.stabilize !== undefined && typeof args.stabilize !== "boolean") {
+    return "stabilize 需为布尔值";
+  }
+  if (args.mask !== undefined) {
+    if (!Array.isArray(args.mask)) return "visual_compare 的 mask 需为数组";
+    if (args.mask.length > MAX_MASK_ITEMS) {
+      return `visual_compare 的 mask 最多支持 ${MAX_MASK_ITEMS} 项`;
+    }
+    for (let i = 0; i < args.mask.length; i++) {
+      const err = validateMaskItem(args.mask[i], i);
+      if (err) return err;
+    }
+  }
+
   const basicError = validateTakeScreenshotArgs({ ...args, format: "png" });
   if (basicError) return basicError;
   if (args.clip && typeof args.clip === "object" && !Array.isArray(args.clip)) {
@@ -50,118 +153,146 @@ export function validateVisualCompareArgs(args: Record<string, unknown>): string
   return undefined;
 }
 
-export interface BitmapImage {
-  width: number;
-  height: number;
-  bitmap: Buffer;
-}
-
-export interface VisualComparison {
-  status: "match" | "different" | "dimension-mismatch";
-  matched: boolean;
-  width: number;
-  height: number;
-  totalPixels: number;
-  diffPixels: number;
-  diffRatio: number;
-  diff?: BitmapImage;
-}
-
-export function compareVisualImages(
-  baseline: BitmapImage,
-  current: BitmapImage,
-  threshold = 0.1,
-  maxDiffRatio = 0,
-): VisualComparison {
-  if (baseline.width !== current.width || baseline.height !== current.height) {
-    return {
-      status: "dimension-mismatch",
-      matched: false,
-      width: current.width,
-      height: current.height,
-      totalPixels: 0,
-      diffPixels: 0,
-      diffRatio: 1,
-    };
-  }
-  const totalPixels = baseline.width * baseline.height;
-  if (!Number.isSafeInteger(totalPixels) || totalPixels <= 0 || totalPixels > VISUAL_COMPARE_MAX_PIXELS) {
-    throw new Error(`IMAGE_TOO_LARGE: 图片像素 ${totalPixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`);
-  }
-  if (baseline.bitmap.length < totalPixels * 4 || current.bitmap.length < totalPixels * 4) {
-    throw new Error("IMAGE_DECODE_FAILED: 位图长度与图片尺寸不一致");
-  }
-  const channelTolerance = Math.max(0, Math.min(1, threshold)) * 255;
-  let diffPixels = 0;
-  for (let i = 0; i < totalPixels * 4; i += 4) {
-    const delta = Math.max(
-      Math.abs(baseline.bitmap[i]! - current.bitmap[i]!),
-      Math.abs(baseline.bitmap[i + 1]! - current.bitmap[i + 1]!),
-      Math.abs(baseline.bitmap[i + 2]! - current.bitmap[i + 2]!),
-      Math.abs(baseline.bitmap[i + 3]! - current.bitmap[i + 3]!),
-    );
-    if (delta > channelTolerance) diffPixels++;
-  }
-  const diffRatio = diffPixels / totalPixels;
-  const matched = diffRatio <= Math.max(0, Math.min(1, maxDiffRatio));
-  if (matched) {
-    return {
-      status: "match",
-      matched: true,
-      width: current.width,
-      height: current.height,
-      totalPixels,
-      diffPixels,
-      diffRatio,
-    };
-  }
-  const diffBitmap = Buffer.allocUnsafe(totalPixels * 4);
-  for (let i = 0; i < totalPixels * 4; i += 4) {
-    const delta = Math.max(
-      Math.abs(baseline.bitmap[i]! - current.bitmap[i]!),
-      Math.abs(baseline.bitmap[i + 1]! - current.bitmap[i + 1]!),
-      Math.abs(baseline.bitmap[i + 2]! - current.bitmap[i + 2]!),
-      Math.abs(baseline.bitmap[i + 3]! - current.bitmap[i + 3]!),
-    );
-    if (delta > channelTolerance) {
-      // Electron nativeImage.toBitmap() 在当前支持平台为 BGRA。
-      diffBitmap[i] = 0;
-      diffBitmap[i + 1] = 0;
-      diffBitmap[i + 2] = 255;
-      diffBitmap[i + 3] = 255;
-    } else {
-      const gray = Math.round(
-        current.bitmap[i]! * 0.114 + current.bitmap[i + 1]! * 0.587 + current.bitmap[i + 2]! * 0.299,
-      );
-      diffBitmap[i] = gray;
-      diffBitmap[i + 1] = gray;
-      diffBitmap[i + 2] = gray;
-      diffBitmap[i + 3] = current.bitmap[i + 3]!;
-    }
-  }
-  return {
-    status: "different",
-    matched: false,
-    width: current.width,
-    height: current.height,
-    totalPixels,
-    diffPixels,
-    diffRatio,
-    diff: { width: current.width, height: current.height, bitmap: diffBitmap },
-  };
-}
-
 export interface VisualCompareHost {
   captureImage(ref: PageRef, page: Page, opts?: ScreenshotCaptureOptions): Promise<CapturedImageResult>;
   decodeImage(buffer: Buffer): BitmapImage;
   encodePng(image: BitmapImage): Buffer;
   admitReadPath(sessionId: string, candidate: string): { ok: true; realPath: string } | { ok: false; reason: string };
+  cdpSession?: (ref: PageRef, page: Page) => Promise<CDPSession>;
   maxInlineChars: number;
 }
 
 function validateBitmapBuffer(buffer: Buffer, label: string): void {
   if (buffer.byteLength === 0) throw new Error(`${label}_EMPTY: 图片为空`);
-  if (buffer.byteLength > VISUAL_COMPARE_MAX_IMAGE_BYTES) throw new Error(`${label}_TOO_LARGE: 图片超过 ${VISUAL_COMPARE_MAX_IMAGE_BYTES} 字节上限`);
+  if (buffer.byteLength > VISUAL_COMPARE_MAX_IMAGE_BYTES) {
+    throw new Error(`${label}_TOO_LARGE: 图片超过 ${VISUAL_COMPARE_MAX_IMAGE_BYTES} 字节上限`);
+  }
+}
+
+async function applyStabilizeStyle(page: Page): Promise<boolean> {
+  try {
+    return (await page.evaluate(
+      `(() => new Promise((resolveEval) => {
+        const id = "data-cs-visual-stabilize";
+        let style = document.querySelector('style[' + id + '="1"]');
+        if (!style) {
+          style = document.createElement("style");
+          style.setAttribute(id, "1");
+          style.textContent =
+            "*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; } * { caret-color: transparent !important; }";
+          (document.head || document.documentElement)?.appendChild(style);
+        }
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => resolveEval(true));
+        } else {
+          resolveEval(true);
+        }
+      }))()`,
+    )) as boolean;
+  } catch {
+    return false;
+  }
+}
+
+async function removeStabilizeStyle(page: Page): Promise<void> {
+  try {
+    await page.evaluate(
+      `(() => { document.querySelectorAll('style[data-cs-visual-stabilize="1"]').forEach((el) => el.remove()); })()`,
+    );
+  } catch {
+    // 页面已关闭或切换时不阻断。
+  }
+}
+
+async function readScrollOffset(page: Page): Promise<{ scrollX: number; scrollY: number }> {
+  try {
+    const res = (await page.evaluate(
+      `(() => ({ scrollX: window.scrollX || 0, scrollY: window.scrollY || 0 }))()`,
+    )) as { scrollX?: number; scrollY?: number } | null;
+    return {
+      scrollX: typeof res?.scrollX === "number" && Number.isFinite(res.scrollX) ? res.scrollX : 0,
+      scrollY: typeof res?.scrollY === "number" && Number.isFinite(res.scrollY) ? res.scrollY : 0,
+    };
+  } catch {
+    return { scrollX: 0, scrollY: 0 };
+  }
+}
+
+interface ResolvedClipInfo {
+  clip: { x: number; y: number; width: number; height: number; scale?: number };
+  beyondViewport: boolean;
+}
+
+async function resolveCssMaskRects(
+  h: VisualCompareHost,
+  ref: PageRef,
+  page: Page,
+  masks: readonly MaskArgItem[],
+  fullPage: boolean,
+  targetClip: ResolvedClipInfo | undefined,
+): Promise<{ ok: true; rects: VisualMaskRect[] } | { ok: false; error: string }> {
+  if (masks.length === 0) return { ok: true, rects: [] };
+
+  let cdp: CDPSession | undefined;
+  const needDocCoords = fullPage || Boolean(targetClip?.beyondViewport);
+  const { scrollX, scrollY } = await readScrollOffset(page);
+
+  const originX = targetClip ? targetClip.clip.x : 0;
+  const originY = targetClip ? targetClip.clip.y : 0;
+
+  const rects: VisualMaskRect[] = [];
+  for (let i = 0; i < masks.length; i++) {
+    const item = masks[i]!;
+    if (typeof item.uid === "number") {
+      if (!cdp) {
+        if (!h.cdpSession) {
+          return { ok: false, error: `visual_compare mask[${i}] 需要 cdpSession 以解析 uid` };
+        }
+        cdp = await h.cdpSession(ref, page);
+      }
+      const probe = await resolveUidElementClip(cdp, ref, item.uid, { scrollIntoView: false });
+      if (!probe.ok || !probe.clip) {
+        return { ok: false, error: `mask[${i}] (uid=${item.uid}) 解析失败：${probe.reason ?? "元素不可见"}` };
+      }
+      const mx = needDocCoords
+        ? (probe.beyondViewport ? probe.clip.x : probe.clip.x + scrollX)
+        : (probe.beyondViewport ? probe.clip.x - scrollX : probe.clip.x);
+      const my = needDocCoords
+        ? (probe.beyondViewport ? probe.clip.y : probe.clip.y + scrollY)
+        : (probe.beyondViewport ? probe.clip.y - scrollY : probe.clip.y);
+      rects.push({ x: mx - originX, y: my - originY, width: probe.clip.width, height: probe.clip.height });
+      continue;
+    }
+
+    if (typeof item.selector === "string") {
+      const probe = await resolveSelectorElementClip(page, item.selector, { scrollIntoView: false });
+      if (!probe.ok || !probe.clip) {
+        return {
+          ok: false,
+          error: `mask[${i}] (selector=${item.selector}) 解析失败：${probe.reason ?? "元素不可见"}`,
+        };
+      }
+      const mx = needDocCoords
+        ? (probe.beyondViewport ? probe.clip.x : probe.clip.x + scrollX)
+        : (probe.beyondViewport ? probe.clip.x - scrollX : probe.clip.x);
+      const my = needDocCoords
+        ? (probe.beyondViewport ? probe.clip.y : probe.clip.y + scrollY)
+        : (probe.beyondViewport ? probe.clip.y - scrollY : probe.clip.y);
+      rects.push({ x: mx - originX, y: my - originY, width: probe.clip.width, height: probe.clip.height });
+      continue;
+    }
+
+    if (item.clip) {
+      // 用户传入的 clip mask 默认处于与待捕获坐标系一致的空间（若未裁剪则相对于视口/整页）。
+      rects.push({
+        x: item.clip.x - originX,
+        y: item.clip.y - originY,
+        width: item.clip.width,
+        height: item.clip.height,
+      });
+    }
+  }
+  return { ok: true, rects };
 }
 
 export async function runVisualCompareTool(
@@ -190,17 +321,81 @@ export async function runVisualCompareTool(
   } catch (err) {
     return textResult(err instanceof Error ? err.message : String(err), true);
   }
+
+  const fullPage = args.fullPage === true;
+  let targetClip: ResolvedClipInfo | undefined = args.clip
+    ? {
+        clip: args.clip as { x: number; y: number; width: number; height: number; scale?: number },
+        beyondViewport: args.captureBeyondViewport === true,
+      }
+    : undefined;
+  let captureBeyondViewport =
+    typeof args.captureBeyondViewport === "boolean" ? args.captureBeyondViewport : undefined;
+
+  if (typeof args.uid === "number") {
+    if (!h.cdpSession) {
+      return textResult("visual_compare 使用 uid 参数需要宿主提供 cdpSession", true);
+    }
+    const cdp = await h.cdpSession(ref, page);
+    const probe = await resolveUidElementClip(cdp, ref, args.uid);
+    if (!probe.ok || !probe.clip) {
+      return textResult(
+        JSON.stringify({
+          errorCode: "INVALID_CLIP",
+          error: `元素比对失败（uid=${args.uid}）：${probe.reason ?? "元素不可见或已卸载"}`,
+        }),
+        true,
+      );
+    }
+    targetClip = { clip: probe.clip, beyondViewport: Boolean(probe.beyondViewport) };
+    if (probe.beyondViewport && captureBeyondViewport === undefined) {
+      captureBeyondViewport = true;
+    }
+  } else if (typeof args.selector === "string" && args.selector.trim()) {
+    const probe = await resolveSelectorElementClip(page, args.selector.trim());
+    if (!probe.ok || !probe.clip) {
+      return textResult(
+        JSON.stringify({
+          errorCode: "INVALID_CLIP",
+          error: `元素比对失败（selector=${args.selector.trim()}）：${probe.reason ?? "元素不可见或不存在"}`,
+        }),
+        true,
+      );
+    }
+    targetClip = { clip: probe.clip, beyondViewport: Boolean(probe.beyondViewport) };
+    if (probe.beyondViewport && captureBeyondViewport === undefined) {
+      captureBeyondViewport = true;
+    }
+  }
+
+  const masksInput = Array.isArray(args.mask) ? (args.mask as MaskArgItem[]) : [];
+  let cssMaskRects: VisualMaskRect[] = [];
+  if (masksInput.length > 0) {
+    const maskRes = await resolveCssMaskRects(h, ref, page, masksInput, fullPage, targetClip);
+    if (!maskRes.ok) {
+      return textResult(JSON.stringify({ errorCode: "INVALID_MASK", error: maskRes.error }), true);
+    }
+    cssMaskRects = maskRes.rects;
+  }
+
+  const stabilize = args.stabilize === true;
+  // 安全准则：稳定化绝不在 user tab 暂停 VirtualTime，仅使用可即时撤销的临时样式表。
+  let stabilizedApplied = false;
   const captureOpts: ScreenshotCaptureOptions = {
     format: "png",
-    ...(args.fullPage === true ? { fullPage: true } : {}),
-    ...(args.clip ? { clip: args.clip as NonNullable<ScreenshotCaptureOptions["clip"]> } : {}),
-    ...(typeof args.captureBeyondViewport === "boolean" ? { captureBeyondViewport: args.captureBeyondViewport } : {}),
+    ...(fullPage ? { fullPage: true } : {}),
+    ...(targetClip ? { clip: targetClip.clip } : {}),
+    ...(captureBeyondViewport !== undefined ? { captureBeyondViewport } : {}),
     ...(typeof args.fromSurface === "boolean" ? { fromSurface: args.fromSurface } : {}),
   };
+
   let current: CapturedImageResult;
   let baseline: BitmapImage;
   let currentImage: BitmapImage;
   try {
+    if (stabilize) {
+      stabilizedApplied = await applyStabilizeStyle(page);
+    }
     [baseline, current] = await Promise.all([
       Promise.resolve().then(() => h.decodeImage(baselineBuffer)),
       h.captureImage(ref, page, captureOpts),
@@ -209,16 +404,58 @@ export async function runVisualCompareTool(
     currentImage = h.decodeImage(current.buffer);
   } catch (err) {
     return textResult(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    if (stabilizedApplied) {
+      await removeStabilizeStyle(page);
+    }
   }
+
+  const env = await probePageEnvironment(page);
+  const scaleX = targetClip
+    ? currentImage.width / targetClip.clip.width
+    : !fullPage && env?.innerWidth && env.innerWidth > 0
+      ? currentImage.width / env.innerWidth
+      : env?.devicePixelRatio && env.devicePixelRatio > 0
+        ? env.devicePixelRatio
+        : 1;
+  const scaleY = targetClip
+    ? currentImage.height / targetClip.clip.height
+    : !fullPage && env?.innerHeight && env.innerHeight > 0
+      ? currentImage.height / env.innerHeight
+      : env?.devicePixelRatio && env.devicePixelRatio > 0
+        ? env.devicePixelRatio
+        : 1;
+
+  const pixelMasks: VisualMaskRect[] | undefined =
+    cssMaskRects.length > 0
+      ? cssMaskRects.map((rect) => ({
+          x: rect.x * scaleX,
+          y: rect.y * scaleY,
+          width: rect.width * scaleX,
+          height: rect.height * scaleY,
+        }))
+      : undefined;
+
   const threshold = typeof args.threshold === "number" ? args.threshold : 0.1;
   const maxDiffRatio = typeof args.maxDiffRatio === "number" ? args.maxDiffRatio : 0;
+  const ignoreAntialiasing = args.ignoreAntialiasing !== false;
+
   let comparison: VisualComparison;
   try {
-    comparison = compareVisualImages(baseline, currentImage, threshold, maxDiffRatio);
+    comparison = compareVisualImages(baseline, currentImage, {
+      threshold,
+      maxDiffRatio,
+      ignoreAntialiasing,
+      ...(pixelMasks ? { mask: pixelMasks } : {}),
+      ...(ref.lastSnapshotBoxes ? { snapshotBoxes: ref.lastSnapshotBoxes } : {}),
+      ...(targetClip ? { clipOffset: { x: targetClip.clip.x, y: targetClip.clip.y } } : {}),
+      scaleX,
+      scaleY,
+    });
   } catch (err) {
     return textResult(err instanceof Error ? err.message : String(err), true);
   }
-  const env = await probePageEnvironment(page);
+
   let diffPath: string | undefined;
   let diffBase64: string | undefined;
   if (comparison.diff && (approvedDiffPath || !comparison.matched)) {
@@ -231,6 +468,7 @@ export async function runVisualCompareTool(
       if (base64.length <= h.maxInlineChars) diffBase64 = base64;
     }
   }
+
   const payload = {
     ...comparison,
     diff: undefined,
@@ -238,6 +476,11 @@ export async function runVisualCompareTool(
     current: { width: currentImage.width, height: currentImage.height },
     threshold,
     maxDiffRatio,
+    ignoreAntialiasing,
+    ...(stabilize ? { stabilized: stabilizedApplied } : {}),
+    ...(targetClip && (typeof args.uid === "number" || typeof args.selector === "string")
+      ? { elementClip: targetClip.clip }
+      : {}),
     url: redactUrlForTool(current.pageUrl ?? page.url()),
     ...(current.capturedAt !== undefined ? { capturedAt: current.capturedAt } : {}),
     surface: current.surface ?? ref.lastScreenshotSurface ?? "unknown",
@@ -257,7 +500,7 @@ export async function runVisualCompareTool(
       ? "当前页面与基线在阈值内一致"
       : comparison.status === "dimension-mismatch"
         ? "基线与当前图尺寸不同，未做拉伸或伪造像素对齐"
-        : "存在视觉差异；红色像素为差异位置，需人工或 agent 复核是否为预期变更",
+        : "存在视觉差异；红色像素为差异位置，可结合 diffRegions 定位到对应 UI 元素",
   };
   const text = JSON.stringify(payload, null, 2);
   if (diffBase64) {

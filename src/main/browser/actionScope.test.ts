@@ -13,6 +13,7 @@ import {
   actionConfirmationText,
   actionOutcomeSuffix,
   createActionScope,
+  emulationTimeoutMultiplier,
   refreshActivePage,
   shouldWatchPopups,
   type ActionScope,
@@ -506,5 +507,54 @@ describe('ActionScope（P0-1）', () => {
     expect(text).toContain('dialog:confirm');
     expect(text.endsWith(suffix)).toBe(true);
     expect(text.match(/已导航到/g)).toHaveLength(1);
+  });
+
+  it('actionOutcomeSuffix 对 navUrl 与 popup URL 敏感 query 脱敏，不泄露 token', () => {
+    const popup = makePage('https://oauth.example/cb?code=SECRET_CODE&state=ok');
+    const outcome: ActionScopeOutcome = {
+      navigated: true,
+      navUrl: 'https://app.example/auth?token=SECRET_TOKEN&tab=1',
+      popups: [popup as unknown as Page],
+      dialogTypes: [],
+      pageClosed: false,
+      dispatched: true,
+      timedOut: false,
+    };
+    const suffix = actionOutcomeSuffix(outcome, false, () => 'p2');
+    expect(suffix).not.toContain('SECRET_TOKEN');
+    expect(suffix).not.toContain('SECRET_CODE');
+    expect(suffix).toContain('tab=1');
+  });
+
+  it('emulationTimeoutMultiplier 按 CPU/网络节流给出 1..4 倍率且短 XHR/fetch 在 afterAction 有界收敛', async () => {
+    expect(emulationTimeoutMultiplier(undefined)).toBe(1);
+    expect(emulationTimeoutMultiplier({ cpuThrottlingRate: 6 })).toBe(3);
+    expect(emulationTimeoutMultiplier({ networkConditions: 'Slow 3G' })).toBe(3);
+    expect(emulationTimeoutMultiplier({ cpuThrottlingRate: 12 })).toBe(4);
+
+    const page = makePage();
+    let settledAfterNet = false;
+    const req = { resourceType: () => 'xhr' };
+    const scope = createActionScope(
+      page as unknown as Page,
+      { navGraceMs: 0, navLoadCapMs: 50, settleCapMs: 50, totalCapMs: 800, dialogCapMs: 50, networkQuietCapMs: 400 },
+      {
+        waitNavigated: async () => {},
+        settle: async () => {
+          settledAfterNet = true;
+        },
+        claimPopup: () => {},
+        popups: false,
+      },
+    );
+    await scope.run(async () => {
+      page.emitTestEvent('request', req);
+    });
+    const afterP = scope.afterAction();
+    expect(settledAfterNet).toBe(false);
+    page.emitTestEvent('requestfinished', req);
+    await afterP;
+    expect(settledAfterNet).toBe(true);
+    await scope.dispose();
   });
 });

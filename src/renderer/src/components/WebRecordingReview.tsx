@@ -11,9 +11,10 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Circle, Send, Trash2, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Circle, Copy, Send, Trash2, X } from 'lucide-react';
 
 import type { WebRecordingStep } from '@shared/webBrowser';
+import { generatePlaywrightScript } from '@shared/webRecordingDigest';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
@@ -62,6 +63,8 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
   // 落盘中的预览 URL 也要登记：弹层在 attachmentSaveTemp 期间卸载（稍后处理/丢弃/Esc）
   // 时，只扫 shotsRef 会漏掉这条 in-flight URL（渲染进程常驻泄漏）。
   const inFlightPreviews = useRef<Set<string>>(new Set());
+  const [copiedPw, setCopiedPw] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aliveRef = useRef(true);
   useEffect(() => {
     // StrictMode 开发态会 setup→cleanup→setup 复跑：必须复位，否则复活后恒 false
@@ -69,11 +72,21 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       for (const s of shotsRef.current) if (s.preview) URL.revokeObjectURL(s.preview);
       for (const p of inFlightPreviews.current) URL.revokeObjectURL(p);
       inFlightPreviews.current.clear();
     };
   }, []);
+
+  const copyPlaywright = (): void => {
+    if (steps.length === 0) return;
+    const script = generatePlaywrightScript(steps);
+    void navigator.clipboard?.writeText(script).catch(() => undefined);
+    setCopiedPw(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedPw(false), 1800);
+  };
 
   useEscClose(true, () => { if (!busy) onClose(); });
 
@@ -126,6 +139,16 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
         <Circle size={9} className="shrink-0 text-warn" fill="currentColor" />
         <span className="shrink-0 text-[12px] font-medium text-ink">{t('webRecordReviewTitle')}</span>
         <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">{t('webRecordCount', { n: steps.length, m: shotCount })}</span>
+        <Tip content={copiedPw ? t('webRecordCopiedPlaywright') : t('webRecordCopyPlaywright')} side="bottom">
+          <button
+            data-copy-playwright="true"
+            className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+            disabled={steps.length === 0}
+            onClick={copyPlaywright}
+          >
+            {copiedPw ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+          </button>
+        </Tip>
         <Tip content={t('webRecordDiscard')} side="bottom">
           <button
             className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-30"

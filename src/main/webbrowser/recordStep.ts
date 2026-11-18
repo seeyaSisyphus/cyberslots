@@ -9,8 +9,11 @@
  * 落盘、再进引擎上下文 —— `gateWebSend` 只是确认框，管不了落盘与上下文。
  */
 
+import { normalizeSourcePath } from '../../shared/domSourceAttribution';
 import type { WebRecordingStep, WebUrlOwnership } from '../../shared/webBrowser';
 import { redactUrlForTool } from '../util/urlRedact';
+
+export { normalizeSourcePath };
 
 /** 组装一步所需的环境（其余字段全部来自页面上报的 raw）。 */
 export interface RecordStepContext {
@@ -34,22 +37,6 @@ export const RECORD_ACTIONS = new Set<WebRecordingStep['action']>([
 /** 可选字符串归一：非字符串 / 空串一律 undefined，避免产物里出现空字段。 */
 function optStr(v: unknown): string | undefined {
   return typeof v === 'string' && v ? v : undefined;
-}
-
-/**
- * 框架源码路径归一化（vuePath / reactPath 给的原始值 → 工程相对路径）。
- *
- * 纯字符串处理，无 `this` 依赖 —— 因此从 service 搬到叶子模块（体量棘轮 + 可测）。
- */
-export function normalizeSourcePath(raw: string, root: string): string {
-  let p = String(raw ?? '').trim().replace(/\\/g, '/');
-  if (!p) return '';
-  p = p.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/, ''); // 协议前缀（webpack-internal:///、webpack://<ns> 等）
-  p = p.replace(/^\/+(?=[a-zA-Z]:\/)/, ''); // file:///D:/ 形式的多余前导斜杠
-  const r = String(root ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-  if (r && p.toLowerCase().startsWith(r.toLowerCase() + '/')) p = p.slice(r.length + 1);
-  p = p.replace(/^\/+(?=\.\/)/, '').replace(/^(\.\/)+/, ''); // webpack 残留的 /./ 或 ./ 前缀
-  return p;
 }
 
 /** 页面 raw → 步骤对象。不变式：产物里绝不出现未脱敏 URL。 */
