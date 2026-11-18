@@ -247,6 +247,8 @@ export const IPC = {
   piCatalogGet: 'pi:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
   antigravityAccountsGet: 'antigravity:accounts-get',
+  antigravityAccountRefresh: 'antigravity:account-refresh',
+  antigravityAccountsUpdated: 'antigravity:accounts-updated',
   antigravityAccountAdd: 'antigravity:account-add',
   antigravityAccountRemove: 'antigravity:account-remove',
   antigravityAccountSelect: 'antigravity:account-select',
@@ -2003,7 +2005,9 @@ export interface CyberSlotsApi {
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
   /** Antigravity ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
   antigravityCatalogGet(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot>;
-  antigravityAccountsGet(refresh?: boolean): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountsGet(refresh?: boolean, prioritySlot?: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountRefresh(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  onAntigravityAccountsUpdated(listener: (snapshot: AntigravityAccountPoolSnapshot) => void): () => void;
   antigravityAccountAdd(): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountRemove(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;

@@ -12,6 +12,8 @@
 
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { clearAntigravityPoolCache, writeAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import {
   acceptRuntimeSnapshot,
@@ -879,6 +881,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
         resetMobileRuntimeCursors();
+        clearAntigravityPoolCache(client.call);
         client.disconnect();
         client.connect();
       },
@@ -923,6 +926,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.disconnect();
         resetMobileRuntimeCursors();
+        clearAntigravityPoolCache(client.call);
         bumpRaceWindowEpoch();
         set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
@@ -1684,6 +1688,12 @@ export const useRemoteStore = create<RemoteStore>()(
           }
           case 'antigravity.warmup': {
             set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
+            break;
+          }
+          case 'antigravity.accountsUpdated': {
+            if (Array.isArray(p.accounts)) {
+              writeAntigravityPoolCache(client.call, p as unknown as AntigravityAccountPoolSnapshot);
+            }
             break;
           }
           case 'settings.updated': {

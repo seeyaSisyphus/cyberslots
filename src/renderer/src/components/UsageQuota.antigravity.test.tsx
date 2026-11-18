@@ -503,4 +503,121 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     await flush();
     expect(m3.container.querySelector('[data-antigravity-flyout-quota]')?.textContent).toContain('剩65%');
   });
+
+  it('24h staleQuota 标记、单槽点击刷新与 onAntigravityAccountsUpdated 渐进推送同步', async () => {
+    const now = Date.now();
+    const staleAt = now - 2 * 3_600_000;
+    const stalePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: staleAt,
+      multiAccountSupported: true,
+      refreshing: true,
+      refreshingSlots: [2],
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          staleQuota: {
+            queriedAt: staleAt,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.42 }],
+          },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }],
+          },
+        },
+      ],
+    };
+
+    const flyoutSummary = antigravityPoolQuotaSummary(stalePool, now);
+    const fMount = mount();
+    await act(async () => fMount.root.render(<AntigravityFlyoutQuotaRow summary={flyoutSummary} />));
+    await flush();
+    expect(fMount.container.querySelector('[data-antigravity-stale]')?.textContent).toContain('参考 · 2h');
+
+    let pushListener: ((snap: AntigravityAccountPoolSnapshot) => void) | undefined;
+    const onUpdated = vi.fn((cb: (snap: AntigravityAccountPoolSnapshot) => void) => {
+      pushListener = cb;
+      return () => {
+        pushListener = undefined;
+      };
+    });
+    const refreshSingle = vi.fn(async (slot: number) => ({
+      ...stalePool,
+      refreshing: true,
+      refreshingSlots: [slot],
+    }));
+    const api = {
+      antigravityAccountsGet: vi.fn().mockResolvedValue(stalePool),
+      antigravityAccountRefresh: refreshSingle,
+      onAntigravityAccountsUpdated: onUpdated,
+    };
+    Object.defineProperty(window, 'cyberslots', { value: api, configurable: true });
+
+    function SingleSlotProbe(): JSX.Element {
+      const { pool, refreshingSlot, refreshAccount } = useAntigravityAccountPool(true, 2);
+      const quota = pool
+        ? antigravityAccountPoolToOmpQuota(pool, { slotLabel: (s) => `账号 ${s}`, now })
+        : undefined;
+      return quota ? (
+        <OmpAccountsGrid data={quota} refreshingSlot={refreshingSlot} onRefreshSlot={refreshAccount} />
+      ) : (
+        <div />
+      );
+    }
+
+    const gMount = mount();
+    await act(async () => gMount.root.render(<SingleSlotProbe />));
+    await flush();
+
+    expect(api.antigravityAccountsGet).toHaveBeenCalledWith(false, 2);
+    expect(gMount.container.querySelector('[data-account-stale]')?.textContent).toContain('参考 · 2h');
+    const refreshBtns = [...gMount.container.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]')];
+    expect(refreshBtns).toHaveLength(2);
+    // 仅槽 2 在 refreshingSlots 中显示旋转，槽 1 可点击刷新
+    expect(refreshBtns[0]!.disabled).toBe(false);
+    expect(refreshBtns[1]!.disabled).toBe(true);
+    expect(refreshBtns[1]!.querySelector('.brand-sparkle')).toBeTruthy();
+
+    await act(async () => {
+      refreshBtns[0]!.click();
+      await Promise.resolve();
+    });
+    expect(refreshSingle).toHaveBeenCalledWith(1);
+
+    // 收到主进程渐进推送后，无需等轮询即更新到最新实时额度并清除 stale 标记
+    const freshPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: now,
+      multiAccountSupported: true,
+      refreshing: false,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.88 }],
+          },
+        },
+        stalePool.accounts[1]!,
+      ],
+    };
+    await act(async () => {
+      pushListener?.(freshPool);
+      await Promise.resolve();
+    });
+    expect(gMount.container.textContent).toContain('88%');
+    expect(gMount.container.querySelector('[data-account-stale]')).toBeNull();
+  });
 });

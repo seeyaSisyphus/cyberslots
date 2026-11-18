@@ -796,7 +796,14 @@ export function registerIpc(
     const result = await warmAntigravityCatalog({ cliPath: s.antigravityCliPath, account: pool.account(target), force: !!force });
     return antigravityCatalogSnapshotFromProbe(result);
   });
-  handle(IPC.antigravityAccountsGet, (_e, refresh?: boolean) => accountPool().queryAll(!!refresh));
+  handle(IPC.antigravityAccountsGet, (_e, refresh?: boolean, prioritySlot?: unknown) =>
+    accountPool().queryAll(
+      !!refresh,
+      false,
+      isAntigravityAccountSlot(prioritySlot) ? { prioritySlot } : undefined,
+    ),
+  );
+  handle(IPC.antigravityAccountRefresh, (_e, slot: unknown) => accountPool().refreshSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountAdd, () => accountPool().addSlot());
   handle(IPC.antigravityAccountRemove, (_e, slot: unknown) => accountPool().removeSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));

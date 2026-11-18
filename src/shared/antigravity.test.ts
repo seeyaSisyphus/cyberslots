@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+  ANTIGRAVITY_QUOTA_TTL_MS,
   antigravityAccountAvailableChannels,
   antigravityAccountModelChannels,
   antigravityAccountPoolToOmpQuota,
@@ -36,6 +37,12 @@ import {
   ompWindowPercent,
   type AntigravityAccountPoolSnapshot,
 } from './antigravity';
+import {
+  clearAntigravityPoolCache,
+  readAntigravityPoolCache,
+  subscribeAntigravityPoolCache,
+  writeAntigravityPoolCache,
+} from './antigravityPoolCache';
 
 const snapshot: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
@@ -190,8 +197,8 @@ describe('antigravityAccountPoolToOmpQuota', () => {
       ],
     }, { slotLabel: (slot) => `账号 ${slot}` });
     expect(quota.accounts).toEqual([
-      { label: '账号 1', windows: [], pending: true },
-      { label: 'slot2@example.com', windows: [], pending: true },
+      { slot: 1, label: '账号 1', windows: [], pending: true },
+      { slot: 2, label: 'slot2@example.com', windows: [], pending: true },
     ]);
 
     // refreshing 明确收尾后不再挂出无止境的「查询中」占位卡
@@ -1168,5 +1175,193 @@ describe('antigravityPoolQuotaSummary · 用量小窗通道总油箱聚合', () 
         totalAccounts: 2,
       },
     ]);
+  });
+});
+
+describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不锁死与 WeakMap 缓存隔离', () => {
+  const NOW = 1_700_000_000_000;
+  const STALE_AT = NOW - (ANTIGRAVITY_QUOTA_TTL_MS + 10 * 60_000);
+
+  it('antigravityAccountPoolToOmpQuota 按 refreshingSlots 精确标出正在重刷的槽，并保留 24h staleQuota 与 queriedAt', () => {
+    const projected = antigravityAccountPoolToOmpQuota(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        refreshing: true,
+        refreshingSlots: [2],
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            email: 'fresh@example.com',
+            quota: {
+              queriedAt: NOW - 60_000,
+              windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.9 }],
+            },
+          },
+          {
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'stale@example.com',
+            staleQuota: {
+              queriedAt: STALE_AT,
+              windows: [{ channel: 'thirdParty', window: '5h', remainingFraction: 0.5 }],
+            },
+          },
+          {
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'unknown',
+          },
+        ],
+      },
+      { now: NOW, slotLabel: (s) => `账号 ${s}` },
+    );
+
+    expect(projected.accounts).toEqual([
+      {
+        slot: 1,
+        label: 'fresh@example.com',
+        queriedAt: NOW - 60_000,
+        windows: [
+          {
+            family: 'gemini',
+            channel: 'gemini',
+            windowId: 'weekly',
+            windowLabel: 'weekly',
+            remainingFraction: 0.9,
+            resetsAt: undefined,
+            status: 'ok',
+          },
+        ],
+      },
+      {
+        slot: 2,
+        label: 'stale@example.com',
+        refreshing: true,
+        queriedAt: STALE_AT,
+        stale: true,
+        windows: [
+          {
+            family: 'claude',
+            channel: 'claude',
+            channelLabel: 'Claude / GPT',
+            windowId: '5h',
+            windowLabel: '5h',
+            remainingFraction: 0.5,
+            resetsAt: undefined,
+            status: 'ok',
+          },
+        ],
+      },
+    ]);
+    // 槽 3 为 unknown 且不在 refreshingSlots=[2] 中，不再伪装 pending
+    expect(projected.accounts.find((a) => a.slot === 3)).toBeUndefined();
+  });
+
+  it('antigravitySessionSwitchOptions 对 24h stale 读数保留参考展示但绝不锁死 Pro / 通道切换', () => {
+    const opts = antigravitySessionSwitchOptions(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: { queriedAt: NOW, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
+          },
+          {
+            // staleQuota 无 thirdParty，但已超 30m：不能按旧读数禁选
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'stale-free@example.com',
+            staleQuota: { queriedAt: STALE_AT, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.8 }] },
+          },
+          {
+            // 前端内存缓存放置超过 30m 的 quota：同样视为 stale，不锁切号
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'aged-cache@example.com',
+            quota: { queriedAt: STALE_AT, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.7 }] },
+          },
+        ],
+      },
+      1,
+      'claude-opus-4-6',
+      NOW,
+    );
+
+    expect(opts.find((o) => o.slot === 2)).toMatchObject({
+      selectable: true,
+      hasPro: undefined,
+      proMissingForModel: false,
+      quotaQueriedAt: STALE_AT,
+      quotaStale: true,
+    });
+    expect(opts.find((o) => o.slot === 3)).toMatchObject({
+      selectable: true,
+      hasPro: undefined,
+      proMissingForModel: false,
+      quotaQueriedAt: STALE_AT,
+      quotaStale: true,
+    });
+  });
+
+  it('antigravityPoolQuotaSummary 在使用 staleQuota 时返回 stale=true 与最早采集时间', () => {
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            staleQuota: {
+              queriedAt: STALE_AT,
+              windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.6 }],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+    expect(summary).toMatchObject({
+      stale: true,
+      queriedAt: STALE_AT,
+      pending: false,
+    });
+    expect(summary.channels[0]?.percent).toBe(60);
+  });
+
+  it('antigravityPoolCache 按调用源 WeakMap 隔离、订阅推送且支持 clear', () => {
+    const keyA = () => Promise.resolve(snapshot);
+    const keyB = () => Promise.resolve(snapshot);
+    const listener = vi.fn();
+    const unsub = subscribeAntigravityPoolCache(keyA, listener);
+
+    expect(readAntigravityPoolCache(keyA)).toBeUndefined();
+    writeAntigravityPoolCache(keyA, snapshot);
+    expect(readAntigravityPoolCache(keyA)).toEqual(snapshot);
+    expect(readAntigravityPoolCache(keyB)).toBeUndefined();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    clearAntigravityPoolCache(keyA);
+    expect(readAntigravityPoolCache(keyA)).toBeUndefined();
+    unsub();
   });
 });

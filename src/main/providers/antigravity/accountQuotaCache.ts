@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 
 import {
+  antigravityEffectiveQuotaChannel,
   antigravityQuotaMergesArgonIntoGemini,
+  antigravityRequiredQuotaWindows,
   isAntigravityAccountSlot,
   type AntigravityAccountQuotaView,
   type AntigravityAccountSlotId,
@@ -12,6 +14,11 @@ import {
 import { log } from '../../log/logger';
 import { retainCorruptCopy, writeJsonAtomicSync } from '../../util/atomicFile';
 import { antigravityDiagnostic as diagnostic, isRecord, num } from '../../engine/antigravity/antigravityProtocol';
+import {
+  antigravityQuotaResetAt,
+  antigravityQuotaStatus,
+  type AntigravityQuotaChannel as CooldownQuotaChannel,
+} from './antigravityQuota';
 
 /**
  * 落盘/沿用的旧额度还能不能当「当前额度」用（投影百分比与倒计时、参与冷却对账、失败保底）。
@@ -170,24 +177,22 @@ export function writeQuotaCacheFile(
   }
 }
 
-/** 计算快照阶段应投影给渲染层的账号额度（新鲜读数优先，后台主动刷新期间对健康槽允许 24h 内旧值先行占位）。 */
-export function resolveSnapshotQuota(params: {
+/** 计算快照阶段应投影给渲染层的账号额度（`quota` 仅放 ≤30m 实时权威值；超出但 ≤24h 的参考读数放入 `staleQuota`，永不污染自动容灾与切换门禁）。 */
+export function resolveSnapshotQuotas(params: {
   view: AntigravityAccountView | undefined;
   cachedQuota: AntigravityAccountQuotaView | undefined;
   staleQuota: AntigravityAccountQuotaView | undefined;
   now: number;
-  refreshing: boolean;
   cliMissing: boolean;
   configured: boolean;
   loggedOut: boolean;
   restricted: boolean;
   loggingIn: boolean;
   authBlocked: boolean;
-}): AntigravityAccountQuotaView | undefined {
+}): { quota?: AntigravityAccountQuotaView; staleQuota?: AntigravityAccountQuotaView } {
   const freshQuota = currentQuota(params.view?.quota, params.now);
-  if (freshQuota) return freshQuota;
+  if (freshQuota) return { quota: freshQuota };
   if (
-    !params.refreshing ||
     params.cliMissing ||
     !params.configured ||
     params.loggedOut ||
@@ -195,11 +200,201 @@ export function resolveSnapshotQuota(params: {
     params.loggingIn ||
     params.authBlocked
   ) {
-    return undefined;
+    return {};
   }
-  if (params.view !== undefined && params.view.status !== 'unknown' && params.view.status !== 'ready') {
-    return undefined;
+  if (
+    params.view !== undefined &&
+    params.view.status !== 'unknown' &&
+    params.view.status !== 'ready' &&
+    params.view.status !== 'error'
+  ) {
+    return {};
   }
   const candidate = params.view?.quota ?? params.cachedQuota ?? params.staleQuota;
-  return quotaIsStaleDisplayable(candidate, params.now) ? candidate : undefined;
+  return quotaIsStaleDisplayable(candidate, params.now) ? { staleQuota: candidate } : {};
+}
+
+/**
+ * Scheme B 智能探测 TTL 与防抖阈值：
+ * 1. 未动用/未到重置窗口的干净槽保留 30 分钟长缓存，避免打开 UI/轮询时反复拉起多账号 `agy -p /usage` 触发风控；
+ * 2. 实际跑过对话/预热/429 冷却（dirty）或时间窗刚跨越 resetsAt 的槽位，仅受 60 秒防突发地板约束；
+ * 3. 单槽直查（`queryAccount(slot, false)`，供 failover 等路径）保留 5 分钟默认缓存。
+ */
+export const CLEAN_AUTO_FRESH_MS = ANTIGRAVITY_QUOTA_CACHE_TTL_MS;
+export const DIRTY_RETRY_MIN_MS = 60_000;
+export const QUOTA_AUTO_FRESH_MS = 5 * 60_000;
+export const FAILURE_RETRY_THROTTLE_MS = 30_000;
+
+export function channelWindowMetrics(
+  quota: AntigravityAccountQuotaView,
+  channel: AntigravityQuotaChannel,
+): { minFraction: number; shortestResetAt?: number } | undefined {
+  const effective = antigravityEffectiveQuotaChannel(quota, channel);
+  const required = antigravityRequiredQuotaWindows(effective);
+  const matching = quota.windows.filter((item) => item.channel === effective && required.includes(item.window));
+  if (matching.length < required.length) return undefined;
+  const minFraction = Math.min(...matching.map((item) => item.remainingFraction));
+  const resets = matching.map((item) => item.resetsAt).filter((value): value is number => value !== undefined);
+  return {
+    minFraction,
+    ...(resets.length > 0 ? { shortestResetAt: Math.min(...resets) } : {}),
+  };
+}
+
+function isPinReleasedByRecovery(
+  pin: DisagreedCooldownPin,
+  quota: AntigravityAccountQuotaView,
+  channel: AntigravityQuotaChannel,
+): boolean {
+  const metrics = channelWindowMetrics(quota, channel);
+  if (!metrics) return false;
+  if (pin.minFraction < 0.9 && metrics.minFraction >= 0.99) return true;
+  if (pin.shortestResetAt !== undefined && metrics.shortestResetAt !== undefined && metrics.shortestResetAt > pin.until + 60_000) {
+    return true;
+  }
+  return false;
+}
+
+export interface CooldownStateFields {
+  cooldownUntil?: number;
+  cooldowns?: Partial<Record<CooldownQuotaChannel, number>>;
+}
+
+/** 按已知额度清除「已恢复可用」或「旧版误将 weekly 重置写成冷却」的陈旧冷却记录。 */
+export function reconcileSlotCooldowns<T extends CooldownStateFields>(params: {
+  slot: AntigravityAccountSlotId;
+  state: T | undefined;
+  quota: AntigravityAccountQuotaView;
+  disagreedCooldowns: Map<string, DisagreedCooldownPin>;
+  now: number;
+}): { next: T; changed: boolean; pinsDirty: boolean } | undefined {
+  const current = params.state;
+  if (!current || (!current.cooldowns && current.cooldownUntil === undefined)) return undefined;
+  let changed = false;
+  let pinsDirty = false;
+  const next: T = { ...current };
+
+  if (current.cooldowns) {
+    const nextCooldowns: Partial<Record<CooldownQuotaChannel, number>> = { ...current.cooldowns };
+    for (const channel of ['argon', 'gemini', 'thirdParty'] as const) {
+      const until = nextCooldowns[channel];
+      if (until === undefined) continue;
+      const key = `${params.slot}:${channel}`;
+      const pin = params.disagreedCooldowns.get(key);
+      const status = antigravityQuotaStatus(params.quota, channel);
+      if (until <= params.now) {
+        delete nextCooldowns[channel];
+        if (pin && params.disagreedCooldowns.delete(key)) pinsDirty = true;
+        changed = true;
+        continue;
+      }
+      if (status === 'available') {
+        if (pin && pin.until === until && !isPinReleasedByRecovery(pin, params.quota, channel)) {
+          continue;
+        }
+        delete nextCooldowns[channel];
+        if (pin && params.disagreedCooldowns.delete(key)) pinsDirty = true;
+        changed = true;
+        continue;
+      }
+      if (status === 'exhausted') {
+        if (pin && params.disagreedCooldowns.delete(key)) pinsDirty = true;
+        const resetAt = antigravityQuotaResetAt(params.quota, channel);
+        if (resetAt !== undefined && until > resetAt) {
+          if (resetAt <= params.now) delete nextCooldowns[channel];
+          else nextCooldowns[channel] = resetAt;
+          changed = true;
+        }
+      }
+    }
+    const remaining = Object.values(nextCooldowns).filter((value): value is number => value !== undefined && value > params.now);
+    if (remaining.length > 0) {
+      const nextUntil = Math.max(...remaining);
+      if (next.cooldownUntil !== nextUntil) changed = true;
+      next.cooldowns = nextCooldowns;
+      next.cooldownUntil = nextUntil;
+    } else {
+      if (next.cooldowns !== undefined || next.cooldownUntil !== undefined) changed = true;
+      delete next.cooldowns;
+      delete next.cooldownUntil;
+    }
+  } else if (next.cooldownUntil !== undefined) {
+    const statuses = (['argon', 'gemini', 'thirdParty'] as const).map((channel) => antigravityQuotaStatus(params.quota, channel));
+    const allKnownAvailable = statuses.some((status) => status === 'available') && !statuses.some((status) => status === 'exhausted');
+    if (next.cooldownUntil <= params.now || allKnownAvailable) {
+      delete next.cooldownUntil;
+      changed = true;
+    }
+  }
+
+  return { next, changed, pinsDirty };
+}
+
+export function windowCrossedReset(quota: AntigravityAccountQuotaView | undefined, now: number): boolean {
+  if (!quota) return false;
+  return quota.windows.some(
+    (w) => w.remainingFraction < 0.999 && w.resetsAt !== undefined && w.resetsAt > quota.queriedAt && w.resetsAt <= now,
+  );
+}
+
+export function selectCachedAutoView(params: {
+  cached: AntigravityAccountView | undefined;
+  lastAttempt: number;
+  dirty: boolean;
+  now: number;
+}): AntigravityAccountView | undefined {
+  const { cached, lastAttempt, dirty, now } = params;
+  if (cached?.quota) {
+    const dirtyOrReset = dirty || windowCrossedReset(cached.quota, now);
+    if (!dirtyOrReset) {
+      if (now - cached.quota.queriedAt < QUOTA_AUTO_FRESH_MS) return cached;
+    } else if (now - Math.max(lastAttempt, cached.quota.queriedAt) < DIRTY_RETRY_MIN_MS) {
+      return cached;
+    }
+  }
+  if (cached && cached.status !== 'unknown' && now - lastAttempt < FAILURE_RETRY_THROTTLE_MS) return cached;
+  return undefined;
+}
+
+export function shouldAutoQuerySlot(params: {
+  shouldQuery: boolean;
+  loggingIn: boolean;
+  inFlight: boolean;
+  authBlocked: boolean;
+  credentialsRefreshed: boolean;
+  cached: AntigravityAccountView | undefined;
+  fallbackQuota: AntigravityAccountQuotaView | undefined;
+  lastAttempt: number;
+  dirty: boolean;
+  now: number;
+}): boolean {
+  if (!params.shouldQuery || params.loggingIn) return false;
+  if (params.inFlight) return true;
+  if (params.authBlocked) return params.credentialsRefreshed;
+  const quota = params.cached?.quota ?? params.fallbackQuota;
+  if (quota && params.now - quota.queriedAt < CLEAN_AUTO_FRESH_MS) {
+    if (!params.dirty && !windowCrossedReset(quota, params.now)) return false;
+    return params.now - Math.max(params.lastAttempt, quota.queriedAt) >= DIRTY_RETRY_MIN_MS;
+  }
+  if (params.cached && params.cached.status !== 'unknown' && params.now - params.lastAttempt < FAILURE_RETRY_THROTTLE_MS) return false;
+  return true;
+}
+
+export function sortProbeSlotsByPriority(params: {
+  slots: readonly AntigravityAccountSlotId[];
+  prioritySlot: AntigravityAccountSlotId;
+  isCoolingDown: (slot: AntigravityAccountSlotId) => boolean;
+  isDirtyOrReset: (slot: AntigravityAccountSlotId) => boolean;
+}): AntigravityAccountSlotId[] {
+  const groupRank = (slot: AntigravityAccountSlotId): number => {
+    if (slot === params.prioritySlot) return 0;
+    return params.isCoolingDown(slot) ? 2 : 1;
+  };
+  return [...params.slots].sort((a, b) => {
+    const groupDiff = groupRank(a) - groupRank(b);
+    if (groupDiff !== 0) return groupDiff;
+    const dirtyDiff = (params.isDirtyOrReset(a) ? 0 : 1) - (params.isDirtyOrReset(b) ? 0 : 1);
+    if (dirtyDiff !== 0) return dirtyDiff;
+    return a - b;
+  });
 }

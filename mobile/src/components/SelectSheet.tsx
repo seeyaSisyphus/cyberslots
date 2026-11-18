@@ -22,12 +22,16 @@ export interface SelectOption<T extends string = string> {
    *  `ModelList`（与对话内模型列表同源同形）。 */
   groupLabel?: string;
   disabled?: boolean;
+  /** 选项行右侧附加交互控件（如单槽刷新按钮，不与整行点击嵌套）。 */
+  trailing?: ReactNode;
 }
 
 export interface SelectSheetProps<T extends string = string> {
   open: boolean;
   onClose: () => void;
   title?: string;
+  /** 标题栏右侧、关闭按钮左侧的附加操作区（如刷新按钮）。 */
+  headerExtra?: ReactNode;
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
@@ -44,6 +48,7 @@ export function SelectSheet<T extends string = string>({
   open,
   onClose,
   title,
+  headerExtra,
   value,
   options,
   onChange,
@@ -112,18 +117,21 @@ export function SelectSheet<T extends string = string>({
       cardClassName="bg-bg text-ink max-h-[82vh]"
     >
       {/* 标题栏 */}
-      <div className="flex items-center justify-between px-4 pb-2 pt-3">
-        <h3 className="text-[15px] font-semibold tracking-tight text-ink">{title || t('model')}</h3>
-        <button
-          onClick={() => {
-            haptics.impact('light');
-            handleClose();
-          }}
-          className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-          aria-label={t('close')}
-        >
-          <X size={16} />
-        </button>
+      <div className="flex items-center justify-between gap-2 px-4 pb-2 pt-3">
+        <h3 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-ink">{title || t('model')}</h3>
+        <div className="flex shrink-0 items-center gap-1">
+          {headerExtra}
+          <button
+            onClick={() => {
+              haptics.impact('light');
+              handleClose();
+            }}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            aria-label={t('close')}
+          >
+            <X size={16} />
+          </button>
+        </div>
       </div>
 
       {/* 搜索框 */}
@@ -175,12 +183,12 @@ export function SelectSheet<T extends string = string>({
                 )}
                 {items.map((opt) => {
                   const selected = opt.value === value;
-                  return (
+                  const pickBtn = (
                     <button
-                      key={opt.value}
+                      key={opt.trailing ? undefined : opt.value}
                       disabled={opt.disabled}
                       onClick={() => handlePick(opt)}
-                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition ${
+                      className={`flex ${opt.trailing ? 'min-w-0 flex-1' : 'w-full'} items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition ${
                         selected
                           ? 'bg-accent-soft text-accent font-medium'
                           : 'text-ink hover:bg-bg-hover active:bg-bg-hover active:scale-[0.99]'
@@ -197,6 +205,14 @@ export function SelectSheet<T extends string = string>({
                       )}
                     </button>
                   );
+                  return opt.trailing ? (
+                    <div key={opt.value} className="flex items-center gap-1">
+                      {pickBtn}
+                      {opt.trailing}
+                    </div>
+                  ) : (
+                    pickBtn
+                  );
                 })}
               </div>
             ))}
@@ -209,6 +225,7 @@ export function SelectSheet<T extends string = string>({
 
 export interface MobileSelectProps<T extends string = string> {
   title?: string;
+  headerExtra?: ReactNode;
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
@@ -221,6 +238,7 @@ export interface MobileSelectProps<T extends string = string> {
   variant?: 'default' | 'ghost';
   listStyle?: 'default' | 'model';
   renderTrigger?: (selected: SelectOption<T> | undefined, openSheet: () => void) => ReactNode;
+  onOpenChange?: (open: boolean) => void;
   portal?: boolean;
   /** 文本截断呈现风格：`truncate` = 省略号（默认）；`fade` = 结尾渐变羽化（去省略号多显示文字） */
   textOverflow?: 'truncate' | 'fade';
@@ -228,6 +246,7 @@ export interface MobileSelectProps<T extends string = string> {
 
 export function MobileSelect<T extends string = string>({
   title,
+  headerExtra,
   value,
   options,
   onChange,
@@ -240,6 +259,7 @@ export function MobileSelect<T extends string = string>({
   variant = 'default',
   listStyle = 'default',
   renderTrigger,
+  onOpenChange,
   portal = true,
   textOverflow = 'truncate',
 }: MobileSelectProps<T>): JSX.Element {
@@ -250,6 +270,7 @@ export function MobileSelect<T extends string = string>({
     if (disabled) return;
     haptics.impact('light');
     setOpen(true);
+    onOpenChange?.(true);
   };
 
   return (
@@ -280,8 +301,12 @@ export function MobileSelect<T extends string = string>({
 
       <SelectSheet
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={() => {
+          setOpen(false);
+          onOpenChange?.(false);
+        }}
         title={title}
+        headerExtra={headerExtra}
         value={value}
         options={options}
         onChange={onChange}

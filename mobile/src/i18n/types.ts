@@ -1746,6 +1746,10 @@ export interface MobileTranslations {
   antigravitySessionSwitchTierPro: string;
   antigravitySessionSwitchTierFree: string;
   antigravitySessionSwitchNoAccounts: string;
+  antigravityQuotaStale: string;
+  antigravityQuotaStaleHint: string;
+  antigravityRefreshAccount: string;
+  antigravityAccountRefreshing: string;
   swarmRailTitle: string;
   swarmRailRunning: string;
   swarmRailStopped: string;

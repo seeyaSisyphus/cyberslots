@@ -285,6 +285,7 @@ export class RpcHandler {
       case 'usage.ompQuota':
         return queryOmpQuota(params.force === true);
       case 'antigravity.accounts':
+      case 'antigravity.accountRefresh':
       case 'antigravity.accountAdd':
       case 'antigravity.accountRemove':
       case 'antigravity.accountSelect':

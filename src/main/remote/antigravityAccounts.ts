@@ -28,7 +28,15 @@ export function antigravityAccountRpc(method: string, params: Record<string, unk
     const slot = method === 'antigravity.accounts' || method === 'antigravity.accountAdd' ? undefined : slotOf(params.slot);
     log.info('engine.antigravity', 'account RPC', { method, slot });
     switch (method) {
-      case 'antigravity.accounts': return pool.queryAll(params.refresh === true);
+      case 'antigravity.accounts': {
+        const prioritySlot = isAntigravityAccountSlot(params.prioritySlot) ? params.prioritySlot : undefined;
+        return pool.queryAll(
+          params.refresh === true,
+          false,
+          prioritySlot !== undefined ? { prioritySlot } : undefined,
+        );
+      }
+      case 'antigravity.accountRefresh': return pool.refreshSlot(slot!);
       case 'antigravity.accountAdd': return pool.addSlot();
       case 'antigravity.accountRemove': return pool.removeSlot(slot!);
       case 'antigravity.accountSelect': return pool.setActiveSlot(slot!);

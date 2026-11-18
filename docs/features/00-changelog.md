@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（Antigravity 额度查询与手动切号体验 A+B 平衡 —— 24 小时内参考读数秒先出且只作展示 · 手动/自动刷新改非阻塞逐槽推送 · 脏槽才短周期重查 · 双端单槽刷新与共享快照，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §10）**：用户报「用量里查额度、手动切号时显示额度太慢，体验很差」，选 **A+B 结合**：展示层放宽、探测层更克制。判据：**功能设计遗漏** —— 额度只有「实时 / 空白」两态（>30m 读数不进投影，打开就得等串行 `agy -p /usage`），手动刷新 `wait=true` 阻塞整轮（手机端 60s RPC 超时），且全池 5 分钟无差别重查、双端菜单无共享快照与单槽刷新。落地：
+> - **① 展示与判定分离**：`src/shared/antigravity.ts` 新增 `ANTIGRAVITY_QUOTA_TTL_MS`（30m）/ `ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS`（24h）/ `AntigravityAccountView.staleQuota` / `antigravityDisplayQuota()`；`accountQuotaCache.ts` 的 `resolveSnapshotQuotas()` 产出「实时 `quota` + 参考 `staleQuota`」两态，时钟超前按 `QUOTA_CLOCK_SKEW_MS` 拒绝；自动切号 / failover / Pro 判定仍只认实时 `quota`，`antigravitySessionSwitchOptions()` 对 `quotaStale` 不锁死切号。
+> - **② 非阻塞渐推进**：`queryAll(force, wait=false)`，桌面 IPC 与手机 RPC 一律非阻塞；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
+> - **③ 单槽刷新**：新增 `refreshSlot()`、IPC `antigravity:account-refresh`、RPC `antigravity.accountRefresh`，目标槽插队串行探针前沿；桌面小窗 / 用量页 / 设置账号卡 / `+` 切号菜单与手机端用量页 / 账号设置 / 切号抽屉均支持按行刷新。
+> - **④ 脏槽探测**：`markSlotDirty()` 由 `turn.ended`（任意终态）与预热收尾触发；`CLEAN_AUTO_FRESH_MS`（30m 干净宽限）/ `DIRTY_RETRY_MIN_MS`（60s 脏防抖）/ `windowCrossedReset()` + `sortProbeSlotsByPriority()`（`prioritySlot` → 非冷却 → 冷却，组内脏槽优先）。
+> - **⑤ 双端共享快照**：新增 `src/shared/antigravityPoolCache.ts`（WeakMap 分桶 + 订阅 + 推送注册），断开 / 切换设备时清桶。
+> - **⑥ 验证**：定向 `npx vitest run` **15 文件 / 231 例全绿**（本轮复跑 6 文件 145 例）；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`rpc-wire` / `ipc-surface` parity 与 `verify:artifacts` 通过；按契约 417 **未跑全量**；**待用户实测**。
+>
+> 最后更新：2026-11-19（**Antigravity 额度查询与手动切号体验 A+B** —— 24h 参考读数先出 · 逐槽渐进推送 · 单槽刷新 · 脏槽 30m/60s 分层探测 · 双端共享快照 · 定向 231 例全绿，待用户实测）
+
 > 🆕 **2026-11-19 追加（英文版界面零中文：双端硬编码中文地毯式清理 + 英文纯净门禁，详见 [index.md](index.md) 与 [04-features/04-101-mobile-i18n-and-light-theme.md](04-features/04-101-mobile-i18n-and-light-theme.md) §5）**：用户贴手机端会话标题菜单截图报「英文版里菜单一半英文一半中文」（`Rename` / `Live view` 英文，`工作区与目录` / `文件与变更` / `终端` / `新建定时任务` / `查看定时任务` / `用量统计` 中文），要求「中文版可以有英文、中文版不改；英文版里不能有中文，地毯式排查清理」。判据：**功能设计遗漏** —— 双端 i18n 只规划了「新增文案走词典」，漏了「存量入口与异常/系统提示一律不得硬编码中文」，且没有任何门禁能发现英文界面里的中文（中文界面看不出来、不报错、不崩）。
 > - **手机端 258 键**（`mobile/src/i18n/{zh,en,types}.ts` + 32 个组件/页面）：会话标题菜单、目录浏览器、定时任务弹层、输入框与队列、终端面板、工作区文件与预览编辑、归档清理、用量统计、工作流行条、各页 toast 与 aria-label。
 > - **桌面渲染层 71 键**（`src/renderer/src/i18n/domains/{files,misc}.ts` + 29 个组件/仓库模块）：文件夹选择器、工作流 Rail、设置页、全局搜索、权限与合流面板、`chatStore` 系统提示（含 `withIpcTimeout` 超时与「继续」发送文案）。

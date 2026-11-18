@@ -802,7 +802,7 @@ describe('accountPool · 登录态失效不得变成周期性弹窗', () => {
     await expect(pool.queryAccount(1)).resolves.toMatchObject({ status: 'ready' });
   });
 
-  it('自动整轮刷新有 5 分钟地板：端上轮询不会无限续命 /usage', async () => {
+  it('Scheme B 智能整轮刷新：干净槽保留 30m 长缓存、脏槽跨 60s 定向重刷、force 不受限', async () => {
     const root = makeRoot();
     const clock = { now: 1000 };
     const queried: number[] = [];
@@ -813,19 +813,27 @@ describe('accountPool · 登录态失效不得变成周期性弹窗', () => {
 
     await pool.queryAll(false, true);
     expect(queried).toEqual([1]);
-    // 一轮刚结束，紧随其后的非强制调用只拿快照。
+    // 干净槽位在 30 分钟长缓存内，端上轮询或重开直接复用内存快照，不反复拉起 `/usage`。
     await pool.queryAll(false, true);
-    clock.now += 5 * 60_000 - 1;
+    clock.now += 5 * 60_000;
     await pool.queryAll(false, true);
     expect(queried).toEqual([1]);
     expect(pool.snapshot().refreshing).not.toBe(true);
-    // 超过 5 分钟地板后才允许自动再刷。
-    clock.now += 1;
+    // 跨过 30 分钟后才允许对干净槽自动再刷。
+    clock.now += 25 * 60_000;
     await pool.queryAll(false, true);
     expect(queried).toEqual([1, 1]);
+    // 真实跑过一轮对话标脏后，60s 防突发期内保持缓存，跨过 60s 定向唤醒重查。
+    pool.markSlotDirty(1);
+    clock.now += 59_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([1, 1]);
+    clock.now += 1_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([1, 1, 1]);
     // force 不受地板限制。
     await pool.queryAll(true);
-    expect(queried).toEqual([1, 1, 1]);
+    expect(queried).toEqual([1, 1, 1, 1]);
   });
 
   it('冷启动或单槽刚查过且均在 5 分钟缓存内时，queryAll(false) 0ms 直接返回 refreshing=false 且不拉起子进程', async () => {
@@ -2120,34 +2128,48 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
       () => clock.now,
     );
 
-    // 冷启动静止快照不把 2 小时前的读数当实时额度，也不占 queriedAt。
+    // 冷启动静止快照不把 2 小时前的读数当实时 quota（不占 queriedAt 也不锁切号/容灾），但立即填入 staleQuota 零秒可见。
     const cold = pool.snapshot();
     expect(cold.refreshing).toBe(false);
     expect(cold.queriedAt).toBe(0);
     expect(cold.accounts[0]?.quota).toBeUndefined();
     expect(cold.accounts[1]?.quota).toBeUndefined();
+    expect(cold.accounts[0]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.6);
+    expect(cold.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
 
-    // 触发后台非强制刷新：立即返回 refreshing=true，同时两张卡均已带着旧读数先上屏（不空白、不逐个蹦出）。
+    // 触发后台非强制刷新：立即返回 refreshing=true 与 refreshingSlots=[1, 2]，同时两张卡均带着 staleQuota 上屏。
     const initial = await pool.queryAll(false);
     expect(initial.refreshing).toBe(true);
-    expect(initial.accounts[0]?.quota?.windows[0]?.remainingFraction).toBe(0.6);
-    expect(initial.accounts[1]?.quota?.windows[0]?.remainingFraction).toBe(0.4);
+    expect(initial.refreshingSlots).toEqual([1, 2]);
+    expect(initial.accounts[0]?.quota).toBeUndefined();
+    expect(initial.accounts[0]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.6);
+    expect(initial.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
+    expect(antigravityAccountPoolToOmpQuota(initial, { now: clock.now }).accounts[0]).toMatchObject({
+      slot: 1,
+      stale: true,
+      refreshing: true,
+      queriedAt: twoHoursAgo,
+    });
 
-    // 槽 1 刷新成功后原地更新为新值；槽 2 仍在排队，仍保留旧值占位。
+    // 槽 1 刷新成功后原地切换为实时 quota（staleQuota 退场）；槽 2 仍在排队，仍保留 staleQuota 占位。
     releaseSlot1();
     await waitFor(() => pool.snapshot().accounts[0]?.status === 'ready');
     const mid = pool.snapshot();
     expect(mid.refreshing).toBe(true);
+    expect(mid.refreshingSlots).toEqual([2]);
     expect(mid.accounts[0]?.quota?.windows[0]?.remainingFraction).toBe(0.9);
-    expect(mid.accounts[1]?.quota?.windows[0]?.remainingFraction).toBe(0.4);
+    expect(mid.accounts[0]?.staleQuota).toBeUndefined();
+    expect(mid.accounts[1]?.quota).toBeUndefined();
+    expect(mid.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
 
-    // 槽 2 刷新失败后：由于旧读数已超 TTL，失败分支不冻结旧值，转为露出错误。
+    // 槽 2 刷新失败后：实时 quota 仍为 undefined（不拿旧读数参与容灾/切换），同时保留 2h staleQuota 作参考与错误提示共存。
     releaseSlot2();
     await waitFor(() => pool.snapshot().refreshing === false);
     const done = pool.snapshot();
     expect(done.accounts[1]?.status).toBe('error');
     expect(done.accounts[1]?.error).toContain('slot 2 upstream down');
     expect(done.accounts[1]?.quota).toBeUndefined();
+    expect(done.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
 
     // 超过 24h 上限（ANTIGRAVITY_QUOTA_STALE_MAX_MS）的古早缓存：即使 refreshing=true 也不占位。
     const ancientRoot = makeRoot();
@@ -2426,5 +2448,142 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
     expect(diskCache.entries[key2]).toBeUndefined();
     expect(diskCache.entries[key5]).toBeUndefined();
     expect(diskCache.entries[key8]).toBeUndefined();
+  });
+});
+
+describe('Scheme A + Scheme B：智能分层重查、优先级队列、单槽插队与渐进推送', () => {
+  it('只有 dirty 槽或已消耗窗口跨过 resetsAt 的槽才触发后台重查，其余干净槽保持 30m 零唤醒', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 100_000 };
+    const queried: number[] = [];
+    const pool = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        if (account.slot === 1) return quota([['gemini', '5h', 1, clock.now + 30_000]], clock.now);
+        if (account.slot === 2) return quota([['gemini', '5h', 0.4, clock.now + 90_000]], clock.now);
+        return quota([['gemini', '5h', 0.8, clock.now + 3_600_000]], clock.now);
+      },
+      () => clock.now,
+    );
+
+    await pool.queryAll(true);
+    expect(queried).toEqual([1, 2, 3]);
+    queried.length = 0;
+
+    // 跨越 2 分钟（已跨过 slot 2 的 0.4 resetsAt=190_000，也跨过 slot 1 的满血 resetsAt=130_000）：
+    // 只有槽 2（有消耗且跨过重置时刻）应自动重查；槽 1（满血 100%）与槽 3（未重置）不动！
+    clock.now += 120_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([2]);
+    queried.length = 0;
+
+    // 仅将槽 3 标脏（模拟槽 3 刚完成一轮对话），推进 60s -> 只查槽 3
+    pool.markSlotDirty(3);
+    clock.now += 60_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([3]);
+  });
+
+  it('优先级排序：prioritySlot 最先 → 无冷却槽 → 冷却中槽最后；非阻塞 queryAll(true, false) 合并防并发', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedCredentials(root, 4);
+    const clock = { now: 1_000_000 };
+    seedState(root, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3, 4],
+      accounts: {
+        2: { cooldownUntil: clock.now + 300_000, cooldowns: { gemini: clock.now + 300_000 } },
+      },
+    });
+    const order: number[] = [];
+    let inFlightCount = 0;
+    let maxConcurrency = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const pool = makePool(
+      root,
+      async (account) => {
+        order.push(account.slot);
+        inFlightCount += 1;
+        maxConcurrency = Math.max(maxConcurrency, inFlightCount);
+        if (account.slot === 3 && order.length === 1) await firstGate;
+        inFlightCount -= 1;
+        return quota(GEMINI_READY, clock.now);
+      },
+      () => clock.now,
+    );
+
+    const events: boolean[] = [];
+    pool.onPoolUpdated((snap) => {
+      events.push(snap.refreshing === true);
+    });
+
+    // 指定 prioritySlot=3：3 最先执行，其次无冷却 1、4，冷却中 2 最后
+    const snap = await pool.queryAll(true, false, { prioritySlot: 3 });
+    expect(snap.refreshing).toBe(true);
+    expect(snap.refreshingSlots).toEqual([3, 1, 4, 2]);
+    // 再次并发调用 queryAll(true, false) 立即返回而不阻塞
+    const snap2 = await pool.queryAll(true, false, { prioritySlot: 3 });
+    expect(snap2.refreshing).toBe(true);
+
+    releaseFirst();
+    await waitFor(() => pool.snapshot().refreshing === false);
+    // 第一轮 3→1→4→2，随后的合并 forced batch 再跑一轮，始终保持严格单并发
+    expect(order.slice(0, 4)).toEqual([3, 1, 4, 2]);
+    expect(maxConcurrency).toBe(1);
+    expect(events[0]).toBe(true);
+    expect(events[events.length - 1]).toBe(false);
+  });
+
+  it('refreshSlot 单槽重查可将队列中后续槽提前插队，且单独触发时不波及他槽', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 2_000_000 };
+    const order: number[] = [];
+    let releaseSlot1!: () => void;
+    const slot1Gate = new Promise<void>((resolve) => {
+      releaseSlot1 = resolve;
+    });
+    const pool = makePool(
+      root,
+      async (account) => {
+        order.push(account.slot);
+        if (account.slot === 1) await slot1Gate;
+        return quota(GEMINI_READY, clock.now);
+      },
+      () => clock.now,
+    );
+
+    const pushed: Array<number[] | undefined> = [];
+    pool.onPoolUpdated((snap) => pushed.push(snap.refreshingSlots));
+
+    const started = await pool.queryAll(true, false);
+    expect(started.refreshingSlots).toEqual([1, 2, 3]);
+
+    // 在槽 1 查询阻塞期间点刷新槽 3：槽 3 立即插队到槽 2 前面，绝不新起并发进程
+    const promoted = await pool.refreshSlot(3);
+    expect(promoted.refreshingSlots).toEqual([1, 3, 2]);
+
+    releaseSlot1();
+    await waitFor(() => pool.snapshot().refreshing === false);
+    expect(order).toEqual([1, 3, 2]);
+
+    // 整轮已歇，单独点一次 refreshSlot(2)：仅 2 进入 refreshingSlots，1/3 完全静默
+    order.length = 0;
+    const single = await pool.refreshSlot(2);
+    expect(single.refreshing).toBe(true);
+    expect(single.refreshingSlots).toEqual([2]);
+    await waitFor(() => pool.snapshot().refreshing === false);
+    expect(order).toEqual([2]);
+    expect(pushed.some((slots) => slots?.length === 1 && slots[0] === 2)).toBe(true);
   });
 });

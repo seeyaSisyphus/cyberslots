@@ -2820,12 +2820,20 @@ export interface OmpQuotaWindow {
 
 /** omp 单个账号的额度余量（含 Claude / Gemini 系列时间窗）。 */
 export interface OmpAccountQuota {
+  /** Antigravity 账号槽位号（供用法卡片显示刷新态或单槽重查）。 */
+  slot?: number;
   label?: string;
   /** 账号 email；undefined = 接口未返回 */
   email?: string;
   windows: OmpQuotaWindow[];
   /** 额度后台查询中。 */
   pending?: boolean;
+  /** 该槽当前正在串行后台刷新中（仅在 pool.refreshingSlots 显式包含该槽时置 true）。 */
+  refreshing?: boolean;
+  /** 该条额度的最近查询时刻（ms epoch）。 */
+  queriedAt?: number;
+  /** true = 超出实时新鲜窗口的 24h 内历史参考读数，UI 应标注采集时间而非当实时值。 */
+  stale?: boolean;
 }
 
 /** omp via `omp usage --json` 查到的全部 Google 账号额度余量。 */

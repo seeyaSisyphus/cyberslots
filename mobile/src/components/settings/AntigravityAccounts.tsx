@@ -5,6 +5,7 @@ import { AlertTriangle, Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, Tr
 import {
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
+  antigravityDisplayQuota,
   antigravityLoginInProgress,
   antigravityMultiAccountSupported,
   antigravityVisibleAccounts,
@@ -14,11 +15,17 @@ import {
   type AntigravityQuotaChannel,
   type AntigravityQuotaTone,
 } from '@shared/antigravity';
+import {
+  readAntigravityPoolCache,
+  subscribeAntigravityPoolCache,
+  writeAntigravityPoolCache,
+} from '@shared/antigravityPoolCache';
+import { timeAgo } from '@shared/format';
 
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { useEnterLeave } from '../../hooks/useEnterLeave';
 import { useHaptic, haptics } from '../../hooks/useHaptic';
-import { useT } from '../../i18n';
+import { useI18nStore, useT } from '../../i18n';
 import { copyText } from '../../services/clipboard';
 import { client } from '../../store/remoteStore';
 import { BrandSpinner } from '../BrandSpinner';
@@ -168,9 +175,13 @@ export function AntigravityAccounts({
   onPoolChange?: (pool: AntigravityAccountPoolSnapshot | undefined) => void;
 } = {}): JSX.Element {
   const t = useT();
+  const lang = useI18nStore((s) => s.locale);
   const haptic = useHaptic();
-  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot>();
+  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() =>
+    readAntigravityPoolCache(client.call),
+  );
   const [busy, setBusy] = useState<string>();
+  const [refreshingSlot, setRefreshingSlot] = useState<AntigravityAccountSlotId>();
   const [error, setError] = useState<string>();
   const [loginSlot, setLoginSlot] = useState<AntigravityAccountSlotId>();
   const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
@@ -179,6 +190,12 @@ export function AntigravityAccounts({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const onPoolChangeRef = useRef(onPoolChange);
   onPoolChangeRef.current = onPoolChange;
+
+  useEffect(() => {
+    const cached = readAntigravityPoolCache(client.call);
+    if (cached) setPool(cached);
+    return subscribeAntigravityPoolCache(client.call, setPool);
+  }, []);
 
   useEffect(() => {
     onPoolChangeRef.current?.(pool);
@@ -192,13 +209,30 @@ export function AntigravityAccounts({
     setBusy(key);
     setError(undefined);
     try {
-      setPool(await request());
+      const next = await request();
+      writeAntigravityPoolCache(client.call, next);
+      setPool(next);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(undefined);
     }
   }, []);
+
+  const refreshSingleSlot = useCallback(async (slot: AntigravityAccountSlotId): Promise<void> => {
+    haptic.impact('light');
+    setRefreshingSlot(slot);
+    setError(undefined);
+    try {
+      const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accountRefresh', { slot }, 60_000);
+      writeAntigravityPoolCache(client.call, next);
+      setPool(next);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setRefreshingSlot((cur) => (cur === slot ? undefined : cur));
+    }
+  }, [haptic]);
 
   useEffect(() => {
     void call('refresh', () => client.call('antigravity.accounts', { refresh: false }, 60_000));
@@ -211,7 +245,10 @@ export function AntigravityAccounts({
     const poll = async (): Promise<void> => {
       const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000).catch(() => undefined);
       if (cancelled) return;
-      if (next) setPool(next);
+      if (next) {
+        writeAntigravityPoolCache(client.call, next);
+        setPool(next);
+      }
       if (next?.refreshing) timer = setTimeout(() => void poll(), 1500);
     };
     timer = setTimeout(() => void poll(), 1500);
@@ -229,7 +266,10 @@ export function AntigravityAccounts({
     const poll = async (): Promise<void> => {
       const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000).catch(() => undefined);
       if (cancelled) return;
-      if (next) setPool(next);
+      if (next) {
+        writeAntigravityPoolCache(client.call, next);
+        setPool(next);
+      }
       if (next?.accounts.some((account) => account.login && account.login.status !== 'ready' && account.login.status !== 'error')) timer = setTimeout(() => void poll(), 1500);
     };
     timer = setTimeout(() => void poll(), 1500);
@@ -274,7 +314,7 @@ export function AntigravityAccounts({
       case 'error': return account.error ?? t('antigravityAccountError');
       default: return account.email && account.login?.status !== 'error'
         ? t('antigravityAccountVerifying')
-        : pool?.refreshing
+        : pool?.refreshing && (!pool.refreshingSlots || pool.refreshingSlots.includes(account.slot))
           ? t('loading')
           : t('antigravityAccountUnknown');
     }
@@ -328,6 +368,15 @@ export function AntigravityAccounts({
             const authorizationUrl = login?.authorizationUrl;
             const authInput = authDrafts[account.slot] ?? '';
             const quotaSummary = antigravityAccountQuotaSummary(account);
+            const displayQuota = antigravityDisplayQuota(account);
+            const slotRefreshing =
+              (pool?.refreshing === true && (!pool.refreshingSlots || pool.refreshingSlots.includes(account.slot))) ||
+              refreshingSlot === account.slot;
+            const canRefreshSlot =
+              configured &&
+              account.status !== 'unverified' &&
+              account.status !== 'restricted' &&
+              !loggingIn;
             return (
               <div
                 key={account.slot}
@@ -341,8 +390,19 @@ export function AntigravityAccounts({
                       {account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot })}
                     </div>
                   </div>
-                  {(showSelect || showAuthAction || showRemove) && (
+                  {(canRefreshSlot || showSelect || showAuthAction || showRemove) && (
                     <div className="flex shrink-0 items-center justify-end gap-1.5">
+                      {canRefreshSlot && (
+                        <button
+                          type="button"
+                          aria-label={t('antigravityRefreshAccount')}
+                          disabled={busy !== undefined || slotRefreshing}
+                          onClick={() => void refreshSingleSlot(account.slot)}
+                          className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-faint transition active:scale-[0.95] active:bg-bg-hover active:text-ink disabled:opacity-40"
+                        >
+                          {slotRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
+                        </button>
+                      )}
                       {showSelect && (active ? (
                         <span className="inline-flex h-7 items-center gap-1 whitespace-nowrap px-1.5 text-[11px] font-medium text-accent">
                           <Check size={12} strokeWidth={2.5} className="shrink-0" />
@@ -424,6 +484,9 @@ export function AntigravityAccounts({
                   <span className="truncate">
                     {multiAccount && account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
                     {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')} · {statusLabel(account)}
+                    {displayQuota?.stale && displayQuota.quota.queriedAt
+                      ? ` · ${t('antigravityQuotaStale', { time: timeAgo(displayQuota.quota.queriedAt, lang) })}`
+                      : ''}
                   </span>
                 </div>
                 {quotaSummary.length > 0 && (

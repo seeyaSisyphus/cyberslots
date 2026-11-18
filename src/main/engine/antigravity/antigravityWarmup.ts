@@ -1185,6 +1185,7 @@ export class AntigravityWarmupService {
         }
       }
     } finally {
+      pool.markSlotDirty?.(slot);
       this.runningSlots.delete(slot);
       this.notifyStatus();
     }
