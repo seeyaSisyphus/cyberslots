@@ -767,6 +767,8 @@ const U9_LEAF_FILES = [
   'mobile/src/components/LiveScreenPill.tsx',
   'mobile/src/components/GoalStatusPill.tsx',
   'mobile/src/components/RaceStatusPill.tsx',
+  'mobile/src/components/WorktreeMergePill.tsx',
+  'mobile/src/components/QueueRailPill.tsx',
 ];
 const U9_CONTAINER_FILES = [
   // 桌面 TopRails 的装配点（QueuePanel / GoalBar 仍内联在 Composer.tsx）

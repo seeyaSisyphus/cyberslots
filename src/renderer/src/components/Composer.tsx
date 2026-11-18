@@ -77,6 +77,7 @@ import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
+import { buildDesktopRailSlots } from '@shared/topRailsRegistry';
 import { RailHeaderRow, RailHint } from './railRow';
 import { QueuePanel } from './QueuePanel';
 import {
@@ -699,23 +700,22 @@ export function TopRails({
   // 异步子代理；Workflow 仍由上面专属 rail 承载）。数据在 Composer 只取一次，
   // 组件只渲染不重复扫描（旧实现组件内再算一遍，每秒全量扫两趟）。
   const backgroundRail = useBackgroundRailData(sessionId);
-  // 行条栈注册表：**顺序 = 数组下标**；`active` 由节点自身推导（同一表达式，无法漂移）。
+  // 行条栈声明式注册表：**顺序 = @shared/topRailsRegistry.DESKTOP_TOP_RAIL_ORDER**（契约 80 / 492）。
   // 桌面行条自带 border-b 单向底线，不参与 separator 推导（手机端由 RailStack 下发）。
-  const slot = (id: string, node: JSX.Element | null | false | undefined): RailSlot => ({ id, active: !!node, render: () => node });
-  const railSlots: RailSlot[] = [
-    slot('merge', mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />),
-    slot('cron', cronRail && <CronRail sessionId={sessionId} />),
-    slot('queue', hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />),
-    slot('plan', hasPlan && <PlanWidget sessionId={sessionId} />),
-    slot('race', hasRace && <RaceStatusPill sessionId={sessionId} />),
-    slot('workflow', workflowRail && <WorkflowRail sessionId={sessionId} />),
-    slot('background', backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />),
-    slot('tower', tower && <TowerRail sessionId={sessionId} />),
-    slot('shadow', shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />),
-    slot('ctx', ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />),
-    slot('changes', visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />),
-    slot('goal', hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />),
-  ];
+  const railSlots: RailSlot[] = buildDesktopRailSlots({
+    merge: mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
+    cron: cronRail && <CronRail sessionId={sessionId} />,
+    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
+    plan: hasPlan && <PlanWidget sessionId={sessionId} />,
+    race: hasRace && <RaceStatusPill sessionId={sessionId} />,
+    workflow: workflowRail && <WorkflowRail sessionId={sessionId} />,
+    background: backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
+    tower: tower && <TowerRail sessionId={sessionId} />,
+    shadow: shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
+    ctx: ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
+    changes: visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
+    goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
+  });
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
   if (!anyRailSlotActive(railSlots)) return null;
   return (
