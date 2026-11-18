@@ -11,15 +11,21 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { RaceGroup, RaceStage } from '@shared/race';
-import type { UnifiedMessage } from '@shared/types';
-
-import RacePitWall, {
+import {
   preJudgeVisible,
   raceLatestActivity,
   racePitRolesForStage,
   raceRoleActive,
   raceRoleFinished,
-} from './RacePitWall';
+} from '@shared/raceRoleState';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import type { UnifiedMessage } from '@shared/types';
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+} from '../../../../../test/raceViewModelFixture';
+
+import RacePitWall from './RacePitWall';
 import { useChatStore } from '../../store/chatStore';
 
 function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
@@ -46,6 +52,28 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
     updatedAt: 1,
     ...overrides,
   };
+}
+
+function makeRaceVm(
+  overrides: Partial<RaceGroup> = {},
+  options: MakeTestRaceViewModelOptions = {},
+): RaceViewModel {
+  return makeTestRaceViewModel(
+    {
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        racerC: { engine: 'opencode', modelId: 'sonnet' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'omp', modelId: 'deepseek' },
+        preJudge: { engine: 'kimi', modelId: 'k3' },
+      },
+      ...overrides,
+    },
+    {},
+    options,
+  );
 }
 
 describe('RacePitWall · racePitRolesForStage', () => {
@@ -171,11 +199,14 @@ describe('RacePitWall · 后台挂起等 drain 运行态', () => {
   });
 
   it('★ 会话回 idle 但处于 bgDrainSessions / 实时后台任务计数时，芯片保持「运行中」不误显示「已停止」', async () => {
-    const race = makeRace({
-      stage: 'building',
-      sessions: { builder: 'sBuild', auditor: 'sAudit' },
-      bgDrainSessions: ['sBuild'],
-    });
+    const race = makeRaceVm(
+      {
+        stage: 'building',
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+        bgDrainSessions: ['sBuild'],
+      },
+      { sessionStatuses: { builder: 'idle', auditor: 'idle' } },
+    );
     useChatStore.setState({
       sessions: [
         { id: 'sBuild', engine: 'kimi', title: 'builder', cwd: 'C:/work', chatMode: 'work', modelId: 'k3', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
@@ -202,11 +233,16 @@ describe('RacePitWall · 后台挂起等 drain 运行态', () => {
     expect(builderChip?.textContent).not.toContain('已停止');
 
     // error 状态不被后台挂起掩盖：退回「已停止」
+    const erroredRace = makeRaceVm(
+      {
+        stage: 'building',
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+        bgDrainSessions: ['sBuild'],
+      },
+      { sessionStatuses: { builder: 'error', auditor: 'idle' } },
+    );
     await act(async () => {
-      useChatStore.setState((s) => ({
-        sessions: s.sessions.map((m) => (m.id === 'sBuild' ? { ...m, status: 'error' as const } : m)),
-      }));
-      root.render(<RacePitWall race={race} stage="building" live />);
+      root.render(<RacePitWall race={erroredRace} stage="building" live />);
     });
     const builderChipError = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
     expect(builderChipError?.className).not.toContain('race-pit-chip--running');
@@ -214,11 +250,14 @@ describe('RacePitWall · 后台挂起等 drain 运行态', () => {
   });
 
   it('interrupted=true 时 closed/idle 收敛为「已停止」，但真在飞（running）保持「进行中」', async () => {
-    const interruptedRace = makeRace({
-      stage: 'building',
-      interrupted: true,
-      sessions: { builder: 'sBuild', auditor: 'sAudit' },
-    });
+    const runningRace = makeRaceVm(
+      {
+        stage: 'building',
+        interrupted: true,
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+      },
+      { sessionStatuses: { builder: 'running' } },
+    );
     useChatStore.setState({
       sessions: [
         { id: 'sBuild', engine: 'kimi', title: 'builder', cwd: 'C:/work', chatMode: 'work', modelId: 'k3', permissionMode: 'default', planMode: false, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
@@ -233,17 +272,22 @@ describe('RacePitWall · 后台挂起等 drain 运行态', () => {
     roots.push(root);
 
     await act(async () => {
-      root.render(<RacePitWall race={interruptedRace} stage="building" live />);
+      root.render(<RacePitWall race={runningRace} stage="building" live />);
     });
     const runningChip = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
     expect(runningChip?.className).toContain('race-pit-chip--running');
     expect(runningChip?.textContent).toContain('进行中');
 
+    const closedRace = makeRaceVm(
+      {
+        stage: 'building',
+        interrupted: true,
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+      },
+      { sessionStatuses: { builder: 'closed' } },
+    );
     await act(async () => {
-      useChatStore.setState((s) => ({
-        sessions: s.sessions.map((m) => (m.id === 'sBuild' ? { ...m, status: 'closed' as const } : m)),
-      }));
-      root.render(<RacePitWall race={interruptedRace} stage="building" live />);
+      root.render(<RacePitWall race={closedRace} stage="building" live />);
     });
     const closedChip = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
     expect(closedChip?.className).not.toContain('race-pit-chip--running');

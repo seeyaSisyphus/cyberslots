@@ -16,6 +16,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
 import RaceView from './RaceView';
 import { useChatStore } from '../../store/chatStore';
@@ -23,8 +25,8 @@ import { useRaceStore } from '../../store/raceStore';
 
 const roots: Root[] = [];
 
-function race(over: Partial<RaceGroup> = {}): RaceGroup {
-  return {
+function race(over: Partial<RaceGroup> = {}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r-tune-entry',
     prompt: '看 dsh 源码，快速迭代功能',
     cwd: 'D:/repo',
@@ -45,7 +47,7 @@ function race(over: Partial<RaceGroup> = {}): RaceGroup {
     createdAt: 1,
     updatedAt: 1,
     ...over,
-  } as unknown as RaceGroup;
+  });
 }
 
 beforeEach(() => {
@@ -81,16 +83,21 @@ afterEach(async () => {
 });
 
 async function mount(
-  g: RaceGroup,
+  g: RaceViewModel,
   opts: { preJudging?: boolean; errors?: Record<string, string> } = {},
 ): Promise<HTMLDivElement> {
+  const errMsg = opts.errors?.[g.id];
+  const vm: RaceViewModel = {
+    ...g,
+    ...(errMsg ? { error: errMsg, banner: { ...g.banner, kind: 'error', message: errMsg } } : {}),
+    ...(opts.preJudging ? { preJudgeReviewing: true } : {}),
+  };
   useRaceStore.setState({
-    races: { [g.id]: g },
+    races: { [g.id]: vm },
     activeRaceId: g.id,
     tuneOpen: false,
     tuneOverall: false,
-    errors: opts.errors ?? {},
-    preJudging: opts.preJudging ? { [g.id]: true } : {},
+    errorDismissed: {},
   });
   const container = document.createElement('div');
   document.body.appendChild(container);

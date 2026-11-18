@@ -1,5 +1,5 @@
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
-import { isRaceActive } from '@shared/race';
+import { isRaceViewModelActive } from '@shared/raceViewModel';
 import { mergeSessionListTitles } from '@shared/remote';
 import { sessionRootsOf } from '@shared/sessionRoots';
 import type { DiffComment } from '@shared/types';
@@ -192,7 +192,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
           !!meta?.raceId ||
           get().sending[id] ||
           get().dispatching[id] ||
-          Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceActive(g));
+          Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceViewModelActive(g));
         if (busy) return;
       }
       await window.cyberslots.sessionSetArchived(id, archived);

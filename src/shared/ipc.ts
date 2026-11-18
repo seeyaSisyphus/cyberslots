@@ -70,7 +70,8 @@ import type { XAgentParentSignal, XAgentTaskPublicView } from './xagent';
 import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { BackgroundTaskSnapshot } from './backgroundTask';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceRole, RaceRoleConfig } from './race';
+import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
@@ -2331,9 +2332,9 @@ export interface CyberSlotsApi {
   onCompatAudit(listener: (snap: CompatAuditSnapshot) => void): () => void;
   // --- 大模型赛马 ---
   /** 发起一场赛马（config → 立即开跑 planning）。 */
-  raceCreate(req: RaceCreateRequest): Promise<RaceGroup>;
-  raceList(): Promise<RaceGroup[]>;
-  raceGet(raceId: string): Promise<RaceGroup | null>;
+  raceCreate(req: RaceCreateRequest): Promise<RaceViewModel>;
+  raceList(): Promise<RaceViewModel[]>;
+  raceGet(raceId: string): Promise<RaceViewModel | null>;
   /** 裁判阶段第一步：用户选定采纳策略（4选1 + 可选评语）→ 裁判出最终方案。 */
   raceAdopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): Promise<void>;
   /** ④a 反悔：撤回采纳决策（仅裁判尚未出方案时），回到选策略关口。 */

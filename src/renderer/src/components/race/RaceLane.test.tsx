@@ -10,6 +10,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import RaceLane from './RaceLane';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 
@@ -288,13 +289,17 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     }));
     useRaceStore.setState({
       races: {
-        r1: {
-          id: 'r1',
-          stage: 'building',
-          sessions: { builder: 'sess-builder' },
-          bgDrainSessions: ['sess-builder'],
-          roleAt: { builder: Date.now() - 95_000 },
-        } as never,
+        r1: makeTestRaceViewModel(
+          {
+            id: 'r1',
+            stage: 'building',
+            sessions: { builder: 'sess-builder' },
+            bgDrainSessions: ['sess-builder'],
+            roleAt: { builder: Date.now() - 95_000 },
+          },
+          {},
+          { sessionStatuses: { builder: 'idle' } },
+        ),
       },
     });
     await act(async () => {

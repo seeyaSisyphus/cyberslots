@@ -16,7 +16,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Folder, FolderOpen, Layers, Pencil, Plus, Trash2 } from 'lucide-react';
 
-import { isRaceActive } from '@shared/race';
+import { isRaceViewModelActive } from '@shared/raceViewModel';
 import type { EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
@@ -62,7 +62,7 @@ export function archiveBlocked(meta: SessionMeta): boolean {
   // sending/dispatching 瞬态同样拦截，避免动作层把「正在启动」的会话归档。
   const store = useChatStore.getState();
   if (store.sending[meta.id] || store.dispatching[meta.id]) return true;
-  return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceActive(g));
+  return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceViewModelActive(g));
 }
 
 /** 批量归档的共享执行状态（Workspace / Project 组共用）：

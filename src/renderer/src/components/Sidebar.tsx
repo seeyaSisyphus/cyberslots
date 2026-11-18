@@ -17,7 +17,7 @@ import { useChatStore } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useRaceStore } from '../store/raceStore';
 import { useXAgentStore } from '../store/xagentStore';
-import { raceAwaitingDecision, raceHostArchived } from '@shared/race';
+import { isRaceViewModelHostArchived } from '@shared/raceViewModel';
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useT } from '../i18n';
 import { liveProjectKeys } from '../workspaceContext';
@@ -105,7 +105,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
     return (
       sessions.filter((m) => !m.archived && !m.raceId && !m.sidechat && (m.status === 'awaiting' || m.status === 'error')).length +
-      Object.values(races).filter((g) => raceAwaitingDecision(g) && !raceHostArchived(g, archivedIds)).length
+      Object.values(races).filter((g) => g.awaitingDecision && !isRaceViewModelHostArchived(g, archivedIds)).length
     );
   }, [sessions, races]);
 

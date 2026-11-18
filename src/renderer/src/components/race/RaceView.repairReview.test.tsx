@@ -19,6 +19,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup, RaceRepairRound } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
 import { RepairRoundView } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
@@ -57,8 +59,8 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-function race(partial: { repairRound: number; repairHistory?: RaceRepairRound[]; audit?: RaceGroup['audit'] }): RaceGroup {
-  return {
+function race(partial: { repairRound: number; repairHistory?: RaceRepairRound[]; audit?: RaceGroup['audit'] }): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r1',
     stage: 'done',
     roles: { builder: { engine: 'codex', modelId: 'm' } },
@@ -67,7 +69,7 @@ function race(partial: { repairRound: number; repairHistory?: RaceRepairRound[];
     repairRound: partial.repairRound,
     maxRepairRounds: 3,
     repairHistory: partial.repairHistory,
-  } as unknown as RaceGroup;
+  });
 }
 
 const round1: RaceRepairRound = {

@@ -1,7 +1,7 @@
 /**
  * RaceStatsCard — 赛后统计卡：总用时 / 总上下行 token / 估算费用 +
  * 逐阶段明细（用时、↑上行、其中缓存、实际上行、↓下行、≈费用）。
- * 数据来自 RaceGroup.stats（主进程编排器按阶段累计并持久化）。
+ * 数据来自 RaceViewModel.stats 与 stageClock（主进程权威投影）。
  *
  * 口径备注：kimi code 会话无真实 token 上报（仅字符数估算），一律
  * 不参与 token 统计（与「用量」页同口径）；用时照常计入。费用为官方
@@ -9,8 +9,8 @@
  * settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
 
-import type { RaceGroup } from '@shared/race';
-import { formatRaceStatsCost, resolveRaceStats, stageAccumulatedMs } from '@shared/race';
+import { formatRaceStatsCost, resolveRaceStats } from '@shared/race';
+import { resolveRaceStageElapsedMs, type RaceViewModel } from '@shared/raceViewModel';
 import { raceStageKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
@@ -18,20 +18,16 @@ import { fmtDurationPadded, fmtTokens } from '@shared/format';
 import { useRaceNow } from './StageElapsed';
 
 
-export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Element | null {
+export default function RaceStatsCard({ race }: { race: RaceViewModel }): JSX.Element | null {
   const t = useT();
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const hasRacerC = Boolean(race.roles?.racerC);
-  // 走针只在「本阶段有 AI 在跑」时启动：stageAt 由主进程按角色回合运行窗
-  // 维护（等用户决策/批注/审核期间为空 → 停表，与 stats 用时同口径）。
-  const ticking = race.stage !== 'done' && !race.interrupted && race.stageAt != null;
+  // 走针只在「本阶段有 AI 在跑」时启动：由主进程权威 `stageClock.running` 驱动（等用户决策/批注/审核期间停表）。
+  const ticking = race.stageClock.running && race.stageClock.startedAt != null;
   const now = useRaceNow(ticking);
   const currentStageElapsedMs =
-    race.stage !== 'done'
-      ? stageAccumulatedMs(race.stats, race.stage) +
-        (race.stageAt != null ? Math.max(0, now - race.stageAt) : 0)
-      : 0;
+    race.stage !== 'done' ? resolveRaceStageElapsedMs(race, race.stage, now) : 0;
   const resolved = resolveRaceStats(race, currentStageElapsedMs);
   if (!resolved) return null;
   const { rows, total, liveStage } = resolved;

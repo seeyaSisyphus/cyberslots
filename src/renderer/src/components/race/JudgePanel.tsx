@@ -10,8 +10,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
-import type { RaceAdoptStrategy, RaceGroup, RacerRole } from '@shared/race';
+import type { RaceAdoptStrategy, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
+import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -28,42 +29,44 @@ import TuneEntryButton from './TuneEntryButton';
 
 const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', racerC: 'C' };
 
-export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup; readOnly?: boolean }): JSX.Element {
+export default function JudgePanel({ race, readOnly = false }: { race: RaceViewModel; readOnly?: boolean }): JSX.Element {
   const t = useT();
   const revokeAdopt = useRaceStore((s) => s.revokeAdopt);
+  const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   // 裁判回合可手动中止（中止后走错误横幅的「↻ 重试当前阶段」重跑）。
   const stopJudge = race.sessions.judge
     ? (): void => void useChatStore.getState().cancelSession(race.sessions.judge!)
     : undefined;
+  const preJudgeDetail = race.bodies?.preJudgeDetail;
   // 回看态（从电路回点裁判节点）：裁判环节已完成，最终方案只读展示，
   // 不提供采纳/批注/定稿等任何可变操作。
   if (readOnly) {
-    if (race.finalPlan) return <ReviewStep race={race} readOnly />;
+    if (race.hasFinalPlan) return <ReviewStep race={race} readOnly />;
     return (
       <div className="mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col">
         {/* 无最终方案时也要能看到初审意见 —— 它不依附于最终方案存在。 */}
-        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} />}
+        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} detail={preJudgeDetail} />}
         <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-5 text-center text-[12px] text-ink-faint">
           {t('raceJudgeNoFinal')}
         </div>
       </div>
     );
   }
-  if (!race.adopt) return <AdoptStep race={race} />;
-  if (!race.finalPlan)
+  if (!race.adoptStrategy) return <AdoptStep race={race} />;
+  if (!race.hasFinalPlan)
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         {/* 裁判出方案窗口：初审意见同样可达（采纳后它没有消失，只是换了位置）。 */}
-        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} />}
+        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} detail={preJudgeDetail} />}
         <Working
           race={race}
           label={
             race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate'
-              ? t('racePreJudgeAutoWorking', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })
-              : t('raceJudgeWorking', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })
+              ? t('racePreJudgeAutoWorking', { strategy: adoptStrategyLabel(t, race.adoptStrategy) })
+              : t('raceJudgeWorking', { strategy: adoptStrategyLabel(t, race.adoptStrategy) })
           }
           onStop={stopJudge}
-          onRevoke={race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate' ? undefined : () => void revokeAdopt()}
+          onRevoke={surface.banner.showRevokeAdopt ? () => void revokeAdopt() : undefined}
         />
       </div>
     );
@@ -74,13 +77,13 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
  *  策略集按在场选手动态生成（剔除者退场：剔 B 后剩 A+C → 只列 A/C 策略）。
  *  AI 初审模式（suggest/auto）下：进入时先显示"AI 评审中"等待态，
  *  推荐产出后显示 banner（结论一行 + 展开/采纳/忽略；详情弹窗由 banner 自持）。 */
-function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
+function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const adopt = useRaceStore((s) => s.adopt);
   const openTune = useRaceStore((s) => s.openTune);
   const restartPlanning = useRaceStore((s) => s.restartPlanning);
-  const isPreJudging = useRaceStore((s) => !!s.preJudging[race.id]);
+  const isPreJudging = race.preJudgeReviewing;
   const [strategy, setStrategy] = useState<RaceAdoptStrategy | null>(null);
   const [comment, setComment] = useState('');
 
@@ -92,12 +95,14 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   }, [preJudge, strategy]);
 
   // AI 初审评审中：显示等待态 + 3 行滚动区播放最新 streaming 输出（可观测性）。
-  const preJudgeActive = race.preJudgeMode && race.preJudgeMode !== 'off' && !hasPreJudge && !race.adopt;
+  const preJudgeActive = race.preJudgeReviewing || (race.preJudgeMode != null && race.preJudgeMode !== 'off' && !hasPreJudge && !race.adoptStrategy);
   const preJudgeSessionId = race.sessions?.preJudge;
   const preJudgeTurnStart = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.turnStartedAt : undefined,
   );
-  const preJudgeSince = !race.interrupted ? (race.roleAt?.preJudge ?? preJudgeTurnStart ?? race.stageAt) : undefined;
+  const preJudgeSince = !race.interrupted
+    ? (race.roleViews.preJudge?.turnStartedAt ?? preJudgeTurnStart ?? race.stageAt)
+    : undefined;
   const preJudgeMeta = useChatStore((s) => s.sessions.find((m) => m.id === preJudgeSessionId));
   const preJudgeMessages = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.messages : undefined,
@@ -146,7 +151,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
     );
   }
 
-  const letters = RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated?.includes(r)).map((r) => LETTER[r]);
+  const letters = RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated.includes(r)).map((r) => LETTER[r]);
   const strategies: RaceAdoptStrategy[] = [
     ...letters.map((l) => `adopt${l}` as RaceAdoptStrategy),
     ...letters.map((l) => `prefer${l}` as RaceAdoptStrategy),
@@ -171,7 +176,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
 
       {/* AI 初审意见横幅（结论一行 + 详情 / 采纳 / 忽略；详情弹窗自持）。
           auto 模式下为只读过场（AI 已自动采纳，banner 仅展示推荐 + 查看理由）。 */}
-      {preJudge && <PreJudgeBanner preJudge={preJudge} actions={!isAutoMode} />}
+      {preJudge && <PreJudgeBanner preJudge={preJudge} detail={race.bodies?.preJudgeDetail} actions={!isAutoMode} />}
 
       <div className={`mb-3 grid gap-2 ${letters.length > 2 ? 'grid-cols-3' : 'grid-cols-2'}`}>
         {strategies.map((st) => (
@@ -237,9 +242,11 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
  *  少一处就能少一处漏接线。 */
 function PreJudgeBanner({
   preJudge,
+  detail,
   actions = false,
 }: {
-  preJudge: NonNullable<RaceGroup['preJudgeRecommendation']>;
+  preJudge: NonNullable<RaceViewModel['preJudgeRecommendation']>;
+  detail?: string;
   actions?: boolean;
 }): JSX.Element {
   const t = useT();
@@ -285,7 +292,7 @@ function PreJudgeBanner({
       {zoom && (
         <ArtifactZoom
           title={t('racePreJudgeDetailTitle')}
-          text={preJudge.detail}
+          text={detail || preJudge.summary}
           onClose={() => setZoom(false)}
         />
       )}
@@ -294,7 +301,7 @@ function PreJudgeBanner({
 }
 
 /** ④c 方案评审：批注修订循环 + 定稿。 */
-function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; stopJudge?: () => void; readOnly?: boolean }): JSX.Element {
+function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel; stopJudge?: () => void; readOnly?: boolean }): JSX.Element {
   const t = useT();
   const revise = useRaceStore((s) => s.revise);
   const finalize = useRaceStore((s) => s.finalize);
@@ -308,7 +315,8 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
   const [pending, setPending] = useState<'revise' | null>(null);
   const [seenVersion, setSeenVersion] = useState(race.finalPlanVersion);
   const [zoomed, setZoomed] = useState(false);
-  const error = useRaceStore((s) => (s.activeRaceId ? s.errors[s.activeRaceId] : undefined));
+  const error = race.error;
+  const finalPlanText = race.bodies?.finalPlan ?? '';
   useEffect(() => {
     if (race.finalPlanVersion !== seenVersion) {
       setSeenVersion(race.finalPlanVersion);
@@ -324,7 +332,9 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
       {/* AI 初审意见（只读）：评审关口与回看关口都必须可达 —— 采纳后它不再是
           「待决策提示」而是本场产出物之一（桌面此前只有 AdoptStep 有入口，
           一采纳就再也看不到，2026-09-30 用户报障）。 */}
-      {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} />}
+      {race.preJudgeRecommendation && (
+        <PreJudgeBanner preJudge={race.preJudgeRecommendation} detail={race.bodies?.preJudgeDetail} />
+      )}
       {/* 最终方案卡：header 固定，方案内容区内滚（占满剩余高度）。仅批注
           修订（revise）窗口渲染：revise 是增量改，旧方案保留作基准；重新
           出方案由主进程作废旧方案 + 权威快照驱动，本组件整体切走，旧方案
@@ -335,8 +345,8 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           <span className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[10.5px] text-ink-faint">
             v{race.finalPlanVersion}
           </span>
-          {race.adopt && (
-            <span className="text-[11px] text-ink-faint">{t('raceStrategyLabel', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })}</span>
+          {race.adoptStrategy && (
+            <span className="text-[11px] text-ink-faint">{t('raceStrategyLabel', { strategy: adoptStrategyLabel(t, race.adoptStrategy) })}</span>
           )}
           <Tip content={t('raceZoom')}>
           <button
@@ -349,21 +359,21 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
         </div>
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <MdRender text={race.finalPlan ?? ''} className="md-body text-[13px]" a={MdLink} />
+          <MdRender text={finalPlanText} className="md-body text-[13px]" a={MdLink} />
         </div>
       </div>
 
-      {zoomed && race.finalPlan && (
+      {zoomed && finalPlanText && (
         <ArtifactZoom
           title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
-          text={race.finalPlan}
+          text={finalPlanText}
           onClose={() => setZoomed(false)}
         />
       )}
 
-      {race.annotations.length > 0 && (
+      {(race.lastAnnotation || race.annotationsCount > 0) && (
         <div className="mt-3 shrink-0 rounded-r-lg border-l-2 border-warn bg-bg-input px-3 py-2 text-[12px] text-ink-soft">
-          {t('raceRecentAnnotation', { note: race.annotations[race.annotations.length - 1] ?? '' })}
+          {t('raceRecentAnnotation', { note: race.lastAnnotation ?? '' })}
         </div>
       )}
 
@@ -423,7 +433,7 @@ function Working({
   onStop,
   onRevoke,
 }: {
-  race: RaceGroup;
+  race: RaceViewModel;
   label: string;
   onStop?: () => void;
   onRevoke?: () => void;

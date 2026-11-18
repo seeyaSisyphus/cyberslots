@@ -17,12 +17,14 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import JudgePanel from './JudgePanel';
 
-function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
-  return {
+function makeRace(overrides: Partial<RaceGroup> = {}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r1',
     prompt: '设计一个缓存层',
     cwd: 'C:/work',
@@ -44,7 +46,7 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
     createdAt: 100,
     updatedAt: 200,
     ...overrides,
-  };
+  });
 }
 
 const REC = {
@@ -69,7 +71,7 @@ describe('JudgePanel · 回看态初审意见可见性', () => {
       root.unmount();
     });
     container.remove();
-    useRaceStore.setState({ preJudging: {} });
+    useRaceStore.setState({ races: {} });
     useChatStore.setState({ ui: {} } as never);
   });
 
@@ -129,7 +131,6 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
 
   beforeEach(() => {
     useChatStore.setState({ settings: { language: 'zh' } as never, ui: {} as never });
-    useRaceStore.setState({ preJudging: { r1: true } });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -140,7 +141,7 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
       root.unmount();
     });
     container.remove();
-    useRaceStore.setState({ preJudging: {} });
+    useRaceStore.setState({ races: {} });
     useChatStore.setState({ ui: {} } as never);
   });
 

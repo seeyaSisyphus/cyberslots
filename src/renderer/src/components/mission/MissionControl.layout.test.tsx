@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
-import type { RaceGroup } from '@shared/race';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import type { SessionUiState } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -107,18 +107,14 @@ describe('MissionControl 顶栏与全局条带布局', () => {
   it('有活跃赛马时，渲染带有安全下内边距的条带容器', async () => {
     useRaceStore.setState({
       races: {
-        r1: {
+        r1: makeTestRaceViewModel({
           id: 'r1',
-          sessionId: 's1',
+          parentSessionId: 's1',
           prompt: '测试赛马',
-          stage: 'dual_planning',
+          stage: 'planning',
           createdAt: Date.now(),
           updatedAt: Date.now(),
-          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
-          sessions: {},
-          eliminatedRoles: [],
-          scores: {},
-        } as unknown as RaceGroup,
+        }),
       },
     });
 
@@ -141,31 +137,23 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     // 可能跨毫秒 → r2 排到前面，行序断言假红（覆盖率 lane 实测）。
     useRaceStore.setState({
       races: {
-        r1: {
+        r1: makeTestRaceViewModel({
           id: 'r1',
-          sessionId: 's1',
+          parentSessionId: 's1',
           prompt: '正常进行赛马',
           stage: 'repairing',
           createdAt: 1_000,
           updatedAt: 2_000,
-          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
-          sessions: {},
-          eliminatedRoles: [],
-          scores: {},
-        } as unknown as RaceGroup,
-        r2: {
+        }),
+        r2: makeTestRaceViewModel({
           id: 'r2',
-          sessionId: 's1',
+          parentSessionId: 's1',
           prompt: '被打断的赛马',
           stage: 'repairing',
           interrupted: true,
           createdAt: 1_000,
           updatedAt: 1_000,
-          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
-          sessions: {},
-          eliminatedRoles: [],
-          scores: {},
-        } as unknown as RaceGroup,
+        }),
       },
     });
 
@@ -384,50 +372,41 @@ describe('MissionControl 顶栏与全局条带布局', () => {
 
   it('赛马条带被打断行内继续按钮点击直接调用 resumeRaceById 且不打开赛场弹窗，批量按钮并行唤醒', async () => {
     const resumeSpy = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({
+      sessions: [mockMeta('s1'), mockMeta('s2'), mockMeta('s3')],
+    });
     useRaceStore.setState({
       resumeRaceById: resumeSpy,
       activeRaceId: null,
       races: {
-        r1: {
+        r1: makeTestRaceViewModel({
           id: 'r1',
-          sessionId: 's1',
+          parentSessionId: 's1',
           prompt: '打断赛马 1',
           stage: 'repairing',
           interrupted: true,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
-          sessions: {},
-          eliminatedRoles: [],
-          scores: {},
-        } as unknown as RaceGroup,
-        r2: {
+          createdAt: 3_000,
+          updatedAt: 3_000,
+        }),
+        r2: makeTestRaceViewModel({
           id: 'r2',
-          sessionId: 's2',
+          parentSessionId: 's2',
           prompt: '打断赛马 2',
           stage: 'repairing',
           interrupted: true,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
-          sessions: {},
-          eliminatedRoles: [],
-          scores: {},
-        } as unknown as RaceGroup,
+          createdAt: 2_000,
+          updatedAt: 2_000,
+        }),
         // 等你决策的打断赛马（judging 且未采纳）：不进计数、不被批量唤醒、行内显「等你决策」
-        r3: {
+        r3: makeTestRaceViewModel({
           id: 'r3',
-          sessionId: 's3',
+          parentSessionId: 's3',
           prompt: '等你决策的打断赛马',
           stage: 'judging',
           interrupted: true,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
-          sessions: {},
-          eliminatedRoles: [],
-          scores: {},
-        } as unknown as RaceGroup,
+          createdAt: 1_000,
+          updatedAt: 1_000,
+        }),
       },
     });
 
@@ -467,21 +446,17 @@ describe('MissionControl 顶栏与全局条带布局', () => {
   it('赛马恢复失败在泳道条头部挂「恢复失败」错误徽标就地可见', async () => {
     useRaceStore.setState({
       activeRaceId: null,
-      errors: { rErr: 'race busy' },
       races: {
-        rErr: {
+        rErr: makeTestRaceViewModel({
           id: 'rErr',
-          sessionId: 's1',
+          parentSessionId: 's1',
           prompt: '恢复失败的打断赛马',
           stage: 'repairing',
           interrupted: true,
+          error: 'race busy',
           createdAt: Date.now(),
           updatedAt: Date.now(),
-          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
-          sessions: {},
-          eliminatedRoles: [],
-          scores: {},
-        } as unknown as RaceGroup,
+        }),
       },
     });
 

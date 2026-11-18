@@ -4,7 +4,9 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
 import {
   applyFilter,
@@ -162,8 +164,8 @@ describe('flattenVisibleSidebarIds · 视觉树序单一真源（Alt+↑/↓）'
 });
 
 describe('赛马状态按宿主预聚合', () => {
-  const race = (id: string, host: string, patch: Partial<RaceGroup> = {}): RaceGroup =>
-    ({ id, parentSessionId: host, stage: 'planning', updatedAt: 1, ...patch }) as unknown as RaceGroup;
+  const race = (id: string, host: string, patch: Partial<RaceGroup> = {}): RaceViewModel =>
+    makeTestRaceViewModel({ id, parentSessionId: host, stage: 'planning', updatedAt: 1, ...patch });
 
   it('按 parentSessionId 建索引，无赛马宿主返回稳定空态', () => {
     const index = indexRacesByHost({
@@ -227,8 +229,8 @@ describe('flattenVisibleSidebarIds · 与渲染可见性严格同源（一级折
 
 describe('applyFilter & groupSessions · 进行中优先（status 排序）', () => {
   const statusFilter = { ...DEFAULT_FILTER, sort: 'status' as const };
-  const race = (id: string, host: string, patch: Partial<RaceGroup> = {}): RaceGroup =>
-    ({ id, parentSessionId: host, stage: 'planning', updatedAt: 1, ...patch }) as unknown as RaceGroup;
+  const race = (id: string, host: string, patch: Partial<RaceGroup> = {}): RaceViewModel =>
+    makeTestRaceViewModel({ id, parentSessionId: host, stage: 'planning', updatedAt: 1, ...patch });
 
   it('梯队权重与同梯队家族时间次级序：running/sending/dispatching/bgRunning/赛马running < awaiting/赛马awaiting < error < starting/idle/closed', () => {
     const idleNew = meta('idle-new', { status: 'idle', updatedAt: 9000 });

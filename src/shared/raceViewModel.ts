@@ -21,11 +21,14 @@ import {
   RACER_ROLES,
   allTuneableRoles,
   isTerminalStage,
+  isWorkStage,
   preJudgeFailed,
   raceAwaitingDecision,
   raceOutcome,
   raceResumeDirectly,
   raceTerminalNeedsAttention,
+  stageAccumulatedMs,
+  tuneRolePhase,
   tuneableRolesForStage,
   type RaceAdoptStrategy,
   type RaceArtifacts,
@@ -37,6 +40,7 @@ import {
   type RaceStage,
   type RaceStats,
   type RacerRole,
+  type TuneRolePhase,
 } from './race';
 import { raceNoticeSignature } from './raceNotice';
 import { raceCircuitRank, racePitRolesForStage, raceStageRank } from './raceRoleState';
@@ -368,7 +372,7 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
   return {
     topbar: {
       canStopRace: cmds.has('cancel'),
-      canTuneOverall: cmds.has('updateRole'),
+      canTuneOverall: !done,
       showResume: vm.canResumeDirectly,
       canRestartPlanning: cmds.has('restartPlanning'),
     },
@@ -424,8 +428,10 @@ export function activeRaceViewModelForSession<
   >,
 >(vms: readonly T[], sessionId: string, opts?: { includeDeliveredWithPlan?: boolean }): T | undefined {
   const mine = racesForSession(vms, sessionId);
-  const live = mine.find((r) => r.stage !== 'config' && (r.stage !== 'done' || r.needsAttention));
-  if (live) return live;
+  const unfinished = mine.find((r) => r.stage !== 'config' && r.stage !== 'done');
+  if (unfinished) return unfinished;
+  const needsAttention = mine.find((r) => r.stage === 'done' && r.needsAttention);
+  if (needsAttention) return needsAttention;
   if (opts?.includeDeliveredWithPlan) {
     return mine.find((r) => r.stage === 'done' && r.hasFinalPlan);
   }
@@ -459,6 +465,117 @@ export function isRaceViewModelDismissed(
   return Boolean(dismissedSignature && dismissedSignature === vm.noticeSignature);
 }
 
+/** 宿主会话是否已被归档（`@shared/race#raceHostArchived` 的视图模型同构版本）。 */
+export function isRaceViewModelHostArchived(
+  vm: Pick<RaceViewModel<string>, 'parentSessionId'>,
+  archivedSessionIds: ReadonlySet<string>,
+): boolean {
+  return vm.parentSessionId != null && archivedSessionIds.has(vm.parentSessionId);
+}
+
+/** 赛马是否处于「进行中且未被打断」状态（宿主归档拦截、侧栏进行中指示、ChatView 同口径）。 */
+export function isRaceViewModelActive(vm: Pick<RaceViewModel<string>, 'stage' | 'interrupted'>): boolean {
+  return vm.stage !== 'done' && vm.stage !== 'config' && !vm.interrupted;
+}
+
+/** 历史环节回看与现场通用：取该角色在 `viewStage` 视角下的展示成员状态。 */
+export function roleStatusForStageView(
+  vm: Pick<RaceViewModel<string>, 'stage' | 'fillRank' | 'roleViews' | 'sessions'>,
+  role: RaceRole,
+  viewStage: RaceStage,
+): RaceMemberStatus | 'done' {
+  if (viewStage === 'done' || vm.stage === 'done') return 'done';
+  if (viewStage === vm.stage) {
+    return vm.roleViews[role]?.memberStatus ?? (vm.sessions[role] ? 'stopped' : 'waiting');
+  }
+  const passed = vm.fillRank > raceStageRank(viewStage);
+  if (passed && vm.sessions[role]) return 'finished';
+  return vm.roleViews[role]?.memberStatus ?? (vm.sessions[role] ? 'stopped' : 'waiting');
+}
+
+/** 顶栏错误横幅的本地关闭签名：错误文案或赛马进展更新时自动失效。 */
+export function raceErrorDismissSignature(vm: Pick<RaceViewModel<string>, 'error' | 'updatedAt'> | undefined): string | undefined {
+  return vm?.error ? `${vm.error}|${vm.updatedAt}` : undefined;
+}
+
+/** 计算某个工作阶段累计 AI 用时（结合权威 `stageClock` 与已结算 `stats`）。 */
+export function resolveRaceStageElapsedMs(
+  vm: Pick<RaceViewModel<string>, 'stage' | 'stats' | 'stageClock'>,
+  stage: RaceStage,
+  now: number,
+): number {
+  const settled = isWorkStage(stage) ? stageAccumulatedMs(vm.stats, stage) : 0;
+  if (stage !== vm.stage) return settled;
+  if (vm.stageClock.running) {
+    if (vm.stageClock.startedAt != null) {
+      return settled + Math.max(0, now - vm.stageClock.startedAt);
+    }
+    return vm.stageClock.elapsedMs;
+  }
+  return Math.max(vm.stageClock.elapsedMs, settled);
+}
+
+/** 角色调校弹窗/抽屉的可调角色列表（环节快捷 vs 顶栏全角色总控）。 */
+export function resolveTuneDialogRoles(
+  vm: Pick<RaceViewModel<string>, 'stage' | 'eliminated' | 'roles' | 'banner'>,
+  overall: boolean,
+): RaceRole[] {
+  const candidates = overall ? allTuneableRoles(vm.stage, vm.eliminated) : vm.banner.tuneableRoles;
+  return candidates.filter((r) => Boolean(vm.roles[r]));
+}
+
+/** 总控调校面板中单角色的阶段归属标签。 */
+export function resolveTuneDialogRolePhase(
+  vm: Pick<RaceViewModel<string>, 'stage'>,
+  role: RaceRole,
+): TuneRolePhase {
+  return tuneRolePhase(role, vm.stage);
+}
+
+/** 态势条指定回看/现场环节下的角色集合（现场直读 `vm.pitRoles`，回看按 `viewStage` 计算）。 */
+export function pitRolesForStageView(
+  vm: Pick<RaceViewModel<string>, 'stage' | 'pitRoles' | 'roles' | 'eliminated' | 'preJudgeMode'>,
+  viewStage: RaceStage,
+): RaceRole[] {
+  if (viewStage === vm.stage) return [...vm.pitRoles];
+  return racePitRolesForStage(
+    {
+      roles: vm.roles as RaceGroup['roles'],
+      eliminated: vm.eliminated.filter((r): r is RacerRole => (RACER_ROLES as readonly string[]).includes(r)),
+      preJudgeMode: vm.preJudgeMode,
+    },
+    viewStage,
+  );
+}
+
+/** 根据底层角色会话 id 在赛马视图清单中查找所属赛马与角色只读视图。 */
+export function findRaceRoleViewBySession<T extends Pick<RaceViewModel<string>, 'sessions' | 'roleViews' | 'interrupted'>>(
+  vms: readonly T[],
+  sessionId: string,
+): { vm: T; role: RaceRole; roleView: RaceRoleViewModel | undefined } | undefined {
+  for (const vm of vms) {
+    for (const role of ROLE_ORDER) {
+      if (vm.sessions[role] === sessionId) {
+        return { vm, role, roleView: vm.roleViews[role] };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 计算单角色泳道累计用时（不重复叠加已包含于 `stageRoleDurationMs` 的在飞增量）。 */
+export function resolveRoleLaneElapsedMs(
+  rv: Pick<RaceRoleViewModel, 'turnStartedAt' | 'turnElapsedMs' | 'stageRoleDurationMs'> | undefined,
+  now: number,
+): number | undefined {
+  if (!rv) return undefined;
+  if (rv.turnStartedAt !== undefined) {
+    const settled = Math.max(0, (rv.stageRoleDurationMs ?? 0) - (rv.turnElapsedMs ?? 0));
+    return settled + Math.max(0, now - rv.turnStartedAt);
+  }
+  return rv.stageRoleDurationMs;
+}
+
 /** 根据 `RaceGroup` 与静态字段计算 `RaceViewModel` 共享不变骨架（供主进程与纯函数单测复用）。 */
 export function computeRaceViewStaticMeta(g: RaceGroup): {
   circuitRank: number;
@@ -489,7 +606,7 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     availableCommands.includes('revokeAdopt');
   const canResumeDirectly = raceResumeDirectly(g);
   const tuneableRoles = isTerminalStage(g.stage) ? [] : tuneableRolesForStage(g.stage, g.eliminated);
-  const haltedAvailable = Boolean(g.interrupted && (canResumeDirectly || tuneableRoles.length > 0));
+  const haltedAvailable = Boolean(g.interrupted && !isTerminalStage(g.stage));
   let bannerKind: RaceBannerViewModel['kind'] = 'none';
   if (g.error) {
     bannerKind = 'error';
@@ -601,10 +718,9 @@ export function buildRaceRoleViewModelFields(params: {
   const canTune =
     !isTerminalStage(g.stage) &&
     !eliminated &&
-    !liveBusy &&
-    (role === 'preJudge'
-      ? Boolean(cfg) && allTuneableRoles(g.stage, g.eliminated).includes(role)
-      : raceCommandAllowed(g, { type: 'updateRole', role }).ok);
+    !g.interrupted &&
+    tuneableRolesForStage(g.stage, g.eliminated).includes(role) &&
+    (role === 'preJudge' ? Boolean(cfg) : raceCommandAllowed(g, { type: 'updateRole', role }).ok);
 
   const canEliminate =
     isRacer &&

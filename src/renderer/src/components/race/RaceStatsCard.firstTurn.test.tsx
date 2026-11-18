@@ -4,11 +4,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import RaceStatsCard from './RaceStatsCard';
 
-function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
-  return {
+function makeRace(overrides: Partial<RaceGroup> = {}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r-desk-stats-1',
     prompt: '桌面首回合统计占位测试',
     cwd: '/repo',
@@ -31,7 +33,7 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
     createdAt: 1,
     updatedAt: 1,
     ...overrides,
-  };
+  });
 }
 
 describe('desktop RaceStatsCard · 首回合未落账实时占位', () => {

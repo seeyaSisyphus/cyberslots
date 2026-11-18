@@ -20,6 +20,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
 import RaceView from './RaceView';
 import { useChatStore } from '../../store/chatStore';
@@ -27,8 +29,8 @@ import { useRaceStore } from '../../store/raceStore';
 
 const roots: Root[] = [];
 
-function race(over: Partial<RaceGroup> = {}): RaceGroup {
-  return {
+function race(over: Partial<RaceGroup> = {}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r-int',
     prompt: '看 dsh 源码，快速迭代功能',
     cwd: 'D:/repo',
@@ -50,7 +52,7 @@ function race(over: Partial<RaceGroup> = {}): RaceGroup {
     createdAt: 1,
     updatedAt: 1,
     ...over,
-  } as unknown as RaceGroup;
+  });
 }
 
 beforeEach(() => {
@@ -91,8 +93,8 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-async function mount(g: RaceGroup, errors: Record<string, string> = {}): Promise<HTMLDivElement> {
-  useRaceStore.setState({ races: { [g.id]: g }, activeRaceId: g.id, tuneOpen: false, errors });
+async function mount(g: RaceViewModel): Promise<HTMLDivElement> {
+  useRaceStore.setState({ races: { [g.id]: g }, activeRaceId: g.id, tuneOpen: false, errorDismissed: {} });
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -142,7 +144,7 @@ describe('RaceView · 打断横幅的调整角色入口', () => {
     // 修法：失败收尾（race.error 存在）时中断横幅用中性文案；错误横幅可见期间
     // 中断横幅让位（与手机端同一门）。
     const msg = '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）';
-    const c = await mount(race({ stage: 'building', error: msg }), { 'r-int': msg });
+    const c = await mount(race({ stage: 'building', error: msg }));
 
     expect(c.textContent).toContain('已手动停止');
     expect(c.textContent).not.toContain('被应用重启打断');
@@ -167,9 +169,13 @@ describe('RaceView · 打断横幅的调整角色入口', () => {
     // safe() 审计停摆分支同时落 error 与 interrupted。失败收尾（error 在场）时
     // 中断横幅必须让位给错误横幅 —— 否则同一 CTA 出现两次，且「被应用重启打断」
     // 的文案与真实原因不符（2026-10-27 起按 error 是否存在区分）。
-    const c = await mount(race({ stage: 'auditing', interrupted: true }), {
-      'r-int': '审计员未输出裁决行，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）',
-    });
+    const c = await mount(
+      race({
+        stage: 'auditing',
+        interrupted: true,
+        error: '审计员未输出裁决行，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）',
+      }),
+    );
 
     expect(c.textContent).toContain('审计员未输出裁决行');
     expect(c.textContent).not.toContain('被应用重启打断');

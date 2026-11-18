@@ -8,8 +8,12 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
-import type { RaceGroup } from '@shared/race';
-import { raceNoticeSignature } from '@shared/raceNotice';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+  type TestRaceGroupOverrides,
+} from '../../../../../test/raceViewModelFixture';
 import RaceStatusPill from './RaceStatusPill';
 import { TopRails } from '../Composer';
 import { useRaceStore } from '../../store/raceStore';
@@ -18,31 +22,38 @@ import { readRaceRailDismissed, resetRaceRailDismissed } from '../../store/raceR
 
 const roots: Root[] = [];
 
-function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
-  return {
-    id: 'r1',
-    prompt: '通读代码并设计架构',
-    cwd: 'C:/work',
-    parentSessionId: 'parent-1',
-    roles: {
-      racerA: { engine: 'codex', modelId: 'gpt-5' },
-      racerB: { engine: 'kimi', modelId: 'k3' },
-      racerC: { engine: 'opencode', modelId: 'sonnet' },
-      judge: { engine: 'codex', modelId: 'gpt-5' },
-      builder: { engine: 'codex', modelId: 'gpt-5' },
-      auditor: { engine: 'omp', modelId: 'deepseek' },
+function makeRace(
+  overrides: TestRaceGroupOverrides = {},
+  options: MakeTestRaceViewModelOptions = {},
+): RaceViewModel {
+  return makeTestRaceViewModel(
+    {
+      id: 'r1',
+      prompt: '通读代码并设计架构',
+      cwd: 'C:/work',
+      parentSessionId: 'parent-1',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        racerC: { engine: 'opencode', modelId: 'sonnet' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'omp', modelId: 'deepseek' },
+      },
+      stage: 'planning',
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', racerC: 'sess-c' },
+      artifacts: { planB: '# Plan B' }, // B 冲线
+      finalPlanVersion: 0,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      createdAt: 100,
+      updatedAt: 200,
+      ...overrides,
     },
-    stage: 'planning',
-    sessions: { racerA: 'sess-a', racerB: 'sess-b', racerC: 'sess-c' },
-    artifacts: { planB: '# Plan B' }, // B 冲线
-    finalPlanVersion: 0,
-    annotations: [],
-    repairRound: 0,
-    maxRepairRounds: 3,
-    createdAt: 100,
-    updatedAt: 200,
-    ...overrides,
-  };
+    {},
+    options,
+  );
 }
 
 describe('RaceStatusPill · 图标状态与三规划渲染', () => {
@@ -63,10 +74,9 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
   });
 
   it('运行中的赛马展示 loading 图标与三规划标题，已冲线选手展示冲线图标，无未读金点', async () => {
-    const race = makeRace();
+    const race = makeRace({}, { sessionStatuses: { racerA: 'running', racerB: 'idle', racerC: 'running' } });
     useRaceStore.setState({
       races: { [race.id]: race },
-      errors: {},
     });
     useChatStore.setState({
       sessions: [
@@ -143,10 +153,9 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
   });
 
   it('展开后列表行中，运行中的选手渲染 BrandSpinner，冲线选手渲染 FinishFlag', async () => {
-    const race = makeRace();
+    const race = makeRace({}, { sessionStatuses: { racerA: 'running', racerB: 'idle', racerC: 'running' } });
     useRaceStore.setState({
       races: { [race.id]: race },
-      errors: {},
     });
     useChatStore.setState({
       sessions: [
@@ -203,7 +212,6 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     });
     useRaceStore.setState({
       races: { [race.id]: race },
-      errors: {},
     });
     useChatStore.setState({
       sessions: [],
@@ -245,11 +253,14 @@ describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时',
   });
 
   it('① 徽标用角色短名，不得出现「者」「计」这类末字残片', async () => {
-    const race = makeRace({
-      stage: 'auditing',
-      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
-    });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    const race = makeRace(
+      {
+        stage: 'auditing',
+        sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+      },
+      { sessionStatuses: { builder: 'running', auditor: 'running' } },
+    );
+    useRaceStore.setState({ races: { [race.id]: race } });
     useChatStore.setState({
       sessions: [
         { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
@@ -277,12 +288,15 @@ describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时',
 
   it('①-b 展开行精简去冗余：去除独立的短名方块，直接展示角色全名与引擎图标', async () => {
     const baseRoles = makeRace().roles;
-    const race = makeRace({
-      stage: 'building',
-      roles: { ...baseRoles, builder: { engine: 'codex', modelId: 'm' } },
-      sessions: { builder: 'sess-bd' },
-    });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    const race = makeRace(
+      {
+        stage: 'building',
+        roles: { ...baseRoles, builder: { engine: 'codex', modelId: 'm' } },
+        sessions: { builder: 'sess-bd' },
+      },
+      { sessionStatuses: { builder: 'running' } },
+    );
+    useRaceStore.setState({ races: { [race.id]: race } });
     useChatStore.setState({
       sessions: [
         { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
@@ -309,18 +323,21 @@ describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时',
   });
 
   it('② 折叠态只有一个 loading（成员不再各转一个圈）', async () => {
-    const race = makeRace({
-      roles: {
-        racerA: { engine: 'codex', modelId: 'm' },
-        racerB: { engine: 'kimi', modelId: 'm' },
-        racerC: { engine: 'opencode', modelId: 'm' },
-        judge: { engine: 'codex', modelId: 'm' },
-        builder: { engine: 'codex', modelId: 'm' },
-        auditor: { engine: 'omp', modelId: 'm' },
+    const race = makeRace(
+      {
+        roles: {
+          racerA: { engine: 'codex', modelId: 'm' },
+          racerB: { engine: 'kimi', modelId: 'm' },
+          racerC: { engine: 'opencode', modelId: 'm' },
+          judge: { engine: 'codex', modelId: 'm' },
+          builder: { engine: 'codex', modelId: 'm' },
+          auditor: { engine: 'omp', modelId: 'm' },
+        },
+        sessions: { racerA: 'sA', racerB: 'sB', racerC: 'sC' },
       },
-      sessions: { racerA: 'sA', racerB: 'sB', racerC: 'sC' },
-    });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+      { sessionStatuses: { racerA: 'running', racerB: 'running', racerC: 'running' } },
+    );
+    useRaceStore.setState({ races: { [race.id]: race } });
     useChatStore.setState({
       sessions: ['sA', 'sB', 'sC'].map((id) => ({
         id, engine: 'codex', title: id, cwd: 'C:/work', chatMode: 'work', modelId: 'm',
@@ -342,15 +359,17 @@ describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时',
   });
 
   it('③ 走针 = 阶段累积 AI 时间：继续后从累计值起算，不从 0 重来', async () => {
-    // 中断前该阶段已累计 90s（stats.building.durationMs），resume 后 stageAt 被清
-    // 又重新起表 —— 旧实现只显示 `now - stageAt`（≈0），用户以为时间丢了。
-    const race = makeRace({
-      stage: 'building',
-      sessions: { builder: 'sess-bd' },
-      stats: { building: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } },
-      stageAt: Date.now() - 2_000,
-    } as Partial<RaceGroup>);
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    // 中断前该阶段已累计 90s（stats.building.durationMs），resume 后 stageAt 重新起表
+    const race = makeRace(
+      {
+        stage: 'building',
+        sessions: { builder: 'sess-bd' },
+        stats: { building: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } },
+        stageAt: Date.now() - 2_000,
+      },
+      { sessionStatuses: { builder: 'running' } },
+    );
+    useRaceStore.setState({ races: { [race.id]: race } });
     useChatStore.setState({
       sessions: [
         { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
@@ -408,9 +427,9 @@ describe('RaceStatusPill · 「继续」一键直达', () => {
     vi.restoreAllMocks();
   });
 
-  /** 打断态赛马：停在 building（可重跑阶段）。 */
-  function interruptedRace(): RaceGroup {
-    return makeRace({ stage: 'building', interrupted: true, error: '重启前的旧错' });
+  /** 打断态赛马：停在 building（可重跑阶段；干净重启主进程已清 error）。 */
+  function interruptedRace(): RaceViewModel {
+    return makeRace({ stage: 'building', interrupted: true, error: undefined });
   }
 
   async function mountPill(): Promise<void> {
@@ -423,7 +442,7 @@ describe('RaceStatusPill · 「继续」一键直达', () => {
 
   it('点击「继续」直接调 raceResume，且**不**打开赛马页（不产生第二次点击）', async () => {
     const race = interruptedRace();
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useRaceStore.setState({ races: { [race.id]: race }, activeRaceId: null });
     useChatStore.setState({ sessions: [], ui: {} });
 
     await mountPill();
@@ -444,10 +463,8 @@ describe('RaceStatusPill · 「继续」一键直达', () => {
   });
 
   it('错误档在场时按钮是「去处理」，点击仍只导航不 resume（标签与行为不许分叉）', async () => {
-    // 错误档优先于中断档（pillShortActionKeyForRace 的优先级）—— 此时按钮
-    // 写着「去处理」，若却触发 resume，就是标签与行为分叉。
-    const race = makeRace({ stage: 'building', interrupted: true });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: { [race.id]: '阶段失败' }, activeRaceId: null });
+    const race = makeRace({ stage: 'building', interrupted: true, error: '阶段失败' });
+    useRaceStore.setState({ races: { [race.id]: race }, activeRaceId: null });
     useChatStore.setState({ sessions: [], ui: {} });
 
     await mountPill();
@@ -473,7 +490,7 @@ describe('RaceStatusPill · 「继续」一键直达', () => {
       repairRound: 3,
       maxRepairRounds: 3,
     });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useRaceStore.setState({ races: { [race.id]: race }, activeRaceId: null });
     useChatStore.setState({ sessions: [], ui: {} });
 
     await mountPill();
@@ -492,14 +509,12 @@ describe('RaceStatusPill · 「继续」一键直达', () => {
   });
 
   it('resume 失败时拉权威快照自愈：不把「已不再打断」的假象留在渲染层', async () => {
-    // 乐观置 interrupted:false 后若 IPC 失败就撒手，横条会不再显示「继续」——
-    // 用户失去唯一入口，且界面谎报「已恢复」。故失败也必须在 finally 拉快照。
     const race = interruptedRace();
     resumeMock.mockRejectedValue(new Error('boom'));
-    const getMock = vi.fn().mockResolvedValue({ ...race, interrupted: true });
+    const getMock = vi.fn().mockResolvedValue(makeRace({ stage: 'building', interrupted: true }));
     window.cyberslots = { ...window.cyberslots, raceGet: getMock };
 
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useRaceStore.setState({ races: { [race.id]: race }, activeRaceId: null });
     useChatStore.setState({ sessions: [], ui: {} });
 
     await mountPill();
@@ -542,7 +557,7 @@ describe('RaceStatusPill · 完赛态极简交互（方案 B：去除假按钮 c
       finalPlanVersion: 1,
       artifacts: { planA: '# A 方案' },
     });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useRaceStore.setState({ races: { [race.id]: race }, activeRaceId: null });
     useChatStore.setState({ sessions: [], ui: {} });
 
     const root = createRoot(container);
@@ -618,7 +633,7 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
       sidechats: {},
       activeSessionId: 'parent-1',
     });
-    useRaceStore.setState({ races: {}, errors: {}, activeRaceId: null });
+    useRaceStore.setState({ races: {}, activeRaceId: null });
   });
 
   afterEach(async () => {
@@ -634,7 +649,7 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
 
   it('进行中亦可点右侧隐藏钮，落库签名并让唯一行条的 TopRails 彻底消失（无空壳边框）', async () => {
     const race = makeRace({ stage: 'planning', updatedAt: 200 });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useRaceStore.setState({ races: { [race.id]: race } });
 
     const root = createRoot(container);
     roots.push(root);
@@ -658,16 +673,16 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
       dismissBtn!.click();
     });
 
-    const expectedSig = raceNoticeSignature({ ...race, error: undefined });
+    const expectedSig = race.noticeSignature;
     expect(readRaceRailDismissed('parent-1')).toBe(expectedSig);
     const persisted = JSON.parse(localStorage.getItem('cs.raceRailDismissed') ?? '{}') as Record<string, string>;
     expect(persisted['parent-1']).toBe(expectedSig);
     expect(container.innerHTML, '唯一行条隐藏后 TopRails 必须整体返回 null，不得留空壳').toBe('');
   });
 
-  it('隐藏后同快照保持隐藏；阶段推进 / errors[raceId] 到来 / 新赛马开跑时自动重新出现', async () => {
+  it('隐藏后同快照保持隐藏；阶段推进 / race.error 到来 / 新赛马开跑时自动重新出现', async () => {
     const race = makeRace({ id: 'r1', stage: 'planning', updatedAt: 200 });
-    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useRaceStore.setState({ races: { [race.id]: race } });
 
     const root = createRoot(container);
     roots.push(root);
@@ -687,9 +702,11 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
     });
     expect(container.innerHTML).toBe('');
 
-    // 实时报错 errors[race.id] 到来（未等 updatedAt 推进）：立即重新出现
+    // 实时报错到来（未等 updatedAt 推进）：立即重新出现
     await act(async () => {
-      useRaceStore.setState({ errors: { [race.id]: 'network timeout' } });
+      useRaceStore.setState({
+        races: { [race.id]: makeRace({ id: 'r1', stage: 'planning', error: 'network timeout', updatedAt: 200 }) },
+      });
     });
     expect(container.textContent).toContain('需要处理');
 
@@ -702,9 +719,8 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
 
     await act(async () => {
       useRaceStore.setState({
-        errors: {},
         races: {
-          [race.id]: { ...race, stage: 'judging', updatedAt: 500 },
+          [race.id]: makeRace({ id: 'r1', stage: 'judging', updatedAt: 500 }),
         },
       });
     });
@@ -721,7 +737,7 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
     await act(async () => {
       useRaceStore.setState({
         races: {
-          [race.id]: { ...race, stage: 'done', delivered: true, outcome: 'delivered', updatedAt: 600 },
+          [race.id]: makeRace({ id: 'r1', stage: 'done', delivered: true, outcome: 'delivered', updatedAt: 600 }),
           [race2.id]: race2,
         },
       });

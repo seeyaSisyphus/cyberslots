@@ -24,7 +24,7 @@ import {
 import { Archive, Check, ChevronRight, CircleAlert, CircleHelp, GitBranch, Lock, Pencil, Pin, PinOff, Unlock } from 'lucide-react';
 
 import { timeAgo } from '@shared/format';
-import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import type { SessionMeta } from '@shared/types';
 
@@ -266,12 +266,12 @@ export function SessionTreeRowShell({
 
 /** 赛马状态索引（宿主会话 id → 名下赛马组）：侧栏顶层一次预聚合，行/组头 O(1) 查表。
  *  没有 provider（单测直挂 SessionRow / 组件被独立复用）时回落逐行订阅 store。 */
-export const SidebarRaceIndexContext = createContext<ReadonlyMap<string, RaceGroup[]> | null>(null);
+export const SidebarRaceIndexContext = createContext<ReadonlyMap<string, RaceViewModel[]> | null>(null);
 
 /** 赛马索引：优先用顶层 provider 预聚合的 Map；没有 provider 时回落一次本地聚合
  *  （单测直挂子组件 / 组件被独立复用）。有 provider 时选择器恒返回同一空表引用，
  *  不再订阅 races 的整表变化。 */
-export function useSidebarRaceIndex(): ReadonlyMap<string, RaceGroup[]> {
+export function useSidebarRaceIndex(): ReadonlyMap<string, RaceViewModel[]> {
   const index = useContext(SidebarRaceIndexContext);
   const races = useRaceStore((s) => (index ? EMPTY_RACES : s.races));
   return useMemo(() => index ?? indexRacesByHost(races), [index, races]);

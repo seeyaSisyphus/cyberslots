@@ -32,7 +32,7 @@ import {
   withDerivedFamilyNodes,
   type DerivedFamilySignal,
 } from '@shared/sessionFamily';
-import { isRaceActive, raceAwaitingDecision, type RaceGroup } from '@shared/race';
+import { isRaceViewModelActive, type RaceViewModel } from '@shared/raceViewModel';
 import { baseName } from '@shared/format';
 import { workspaceDisplayName } from '@shared/workspaceName';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
@@ -82,7 +82,7 @@ export interface SidebarSortSignals {
   /** 主进程投递在途（chatStore.dispatching，覆盖 cron/赛马等自动来源）。 */
   dispatching?: Readonly<Record<string, boolean>>;
   /** 按宿主预聚合的赛马列表（indexRacesByHost 产物）。 */
-  raceIndex?: ReadonlyMap<string, RaceGroup[]>;
+  raceIndex?: ReadonlyMap<string, RaceViewModel[]>;
   /** 后台任务运行中会话 id 集（与 useBackgroundRunningIds / bgPending 同源）。 */
   bgRunning?: ReadonlySet<string>;
   /** 派生/不可见子代理（如 XAgent）向宿主冒泡的排序信号（不改变真实 SessionMeta）。 */
@@ -455,17 +455,17 @@ export interface HostRaceState {
   /** 行尾提示：等用户处理优先于进行中；无赛马为 null。 */
   hint: 'awaiting' | 'running' | null;
   /** 名下最近一场赛马（标题右侧徽标数据源）。 */
-  latest: RaceGroup | null;
+  latest: RaceViewModel | null;
   /** 最近一场赛马是否处于活跃展示态（非 config/done）。 */
   latestActive: boolean;
 }
 
-export const EMPTY_RACES: Record<string, RaceGroup> = {};
-export const EMPTY_RACE_LIST: RaceGroup[] = [];
+export const EMPTY_RACES: Record<string, RaceViewModel> = {};
+export const EMPTY_RACE_LIST: RaceViewModel[] = [];
 export const NO_HOST_RACE: HostRaceState = { busy: false, hint: null, latest: null, latestActive: false };
 
-export function indexRacesByHost(races: Record<string, RaceGroup>): Map<string, RaceGroup[]> {
-  const map = new Map<string, RaceGroup[]>();
+export function indexRacesByHost(races: Record<string, RaceViewModel>): Map<string, RaceViewModel[]> {
+  const map = new Map<string, RaceViewModel[]>();
   for (const g of Object.values(races)) {
     const host = g.parentSessionId;
     if (!host) continue;
@@ -476,17 +476,17 @@ export function indexRacesByHost(races: Record<string, RaceGroup>): Map<string, 
   return map;
 }
 
-export function hostRaceState(list: RaceGroup[] | undefined): HostRaceState {
+export function hostRaceState(list: RaceViewModel[] | undefined): HostRaceState {
   if (!list || list.length === 0) return NO_HOST_RACE;
   let busy = false;
   let awaiting = false;
   let running = false;
-  let latest: RaceGroup | null = null;
+  let latest: RaceViewModel | null = null;
   for (const g of list) {
-    if (isRaceActive(g)) busy = true;
+    if (isRaceViewModelActive(g)) busy = true;
     if (g.interrupted && g.stage !== 'done') awaiting = true;
-    else if (raceAwaitingDecision(g) || (g.stage === 'judging' && !!g.finalPlan)) awaiting = true;
-    else if (isRaceActive(g)) running = true;
+    else if (g.awaitingDecision || (g.stage === 'judging' && g.hasFinalPlan)) awaiting = true;
+    else if (isRaceViewModelActive(g)) running = true;
     if (!latest || g.updatedAt > latest.updatedAt) latest = g;
   }
   const latestActive = latest != null && latest.stage !== 'done' && latest.stage !== 'config';

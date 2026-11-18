@@ -11,10 +11,13 @@ import { handleIpc as handle } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
 
 export function registerRaceIpc({ race }: IpcRegisterContext): void {
-  // 大模型赛马：编排层公开的动作（事件走 IPC.raceEvent 主动推送）。
-  handle(IPC.raceCreate, (_e, req: RaceCreateRequest) => race.create(req));
-  handle(IPC.raceList, () => race.list());
-  handle(IPC.raceGet, (_e, raceId: string) => race.get(raceId));
+  // 大模型赛马：编排层公开的动作与只读视图模型（事件走 IPC.raceEvent 主动推送）。
+  handle(IPC.raceCreate, (_e, req: RaceCreateRequest) => {
+    const group = race.create(req);
+    return race.viewModel(group.id) ?? race.viewModels().find((v) => v.id === group.id)!;
+  });
+  handle(IPC.raceList, () => race.viewModels());
+  handle(IPC.raceGet, (_e, raceId: string) => race.viewModel(raceId));
   handle(IPC.raceAdopt, (_e, raceId: string, strategy: RaceAdoptStrategy, comment?: string) =>
     race.adopt(raceId, strategy, comment),
   );
