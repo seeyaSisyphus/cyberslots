@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（双端归档页分组与排序基准统一 —— 位置组平级按序混排不再静态置顶工作区 · 分组 / 平铺双视图 · 大列表渐进分页不缩水组全选 · 行末相对时间随排序基准联动，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md](04-features/04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md) §3.10）**：用户截图反馈桌面「已归档会话」在「最近归档」下，近期归档的项目组却排在几批 22 天前的 Workspace 组之后，组内还出现 `8d` 排在 `7d` 之前、排序下拉两个箭头。判据：**功能设计遗漏（收口补齐）** —— 桌面 `ArchivedView` 的 `groupArchived` 把组切成 Workspace → Project → Chats 三段硬拼，Workspace 组按 `settings.workspaces` 静态配置顺序遍历、无视 `sortMode`，而手机端 `ArchivePage` 早已复用 `@shared/sessionTree` 的 `groupSessionsByPosition`；排序只对齐了组内会话、没对齐组间容器，行末时间也恒取 `updatedAt` 与排序基准脱钩。落地：
+> - **① 分组收口**：`buildArchivedGroups` 直接调 `groupSessionsByPosition`（`projectKeyOf: sessionProjectKey`），组序由组内排首位的会话决定，标题正 / 倒序时组间同步按组名（`numeric` + `base`）；新增共享 `matchesPositionGroup`，让「清空本组」实时快照、批量勾选与分组渲染共用同一成员谓词（孤儿 `workspaceId` 降级 cwd、worktree 归源仓库）。
+> - **② 分组 / 平铺双视图**：工具栏 Folder / List 分段按钮（i18n `viewFolders` / `viewFlat`），默认分组；平铺按所选排序全局一维顺排并在行首挂归属徽标（workspace 名 / 项目基名 / 聊天，遵守契约 47 不外泄 chat 临时 scratch 目录）；「全部折叠 / 展开」只在分组且组数 > 1 时出现。
+> - **③ 渐进分页**：平铺首批 50 条 + 滚动近底自动续接 + 底部「展开剩余 N 条」；分组内每 50 条后按 100 递增。分页只影响渲染片，组头三态勾选与组级批量操作恒按整组全量 ids 计算。
+> - **④ 行末时间随排序基准（共享 `archivedDisplayTimestamp`）**：归档 → `archivedAt ?? updatedAt`、创建 → `createdAt ?? updatedAt`、其余 → `updatedAt`；桌面 `archiveTimestampBasis(sortMode)`、手机 `sortKey` 派生后逐卡透传；顺带去掉排序下拉外层第二个 `ChevronDown`。
+> - **⑤ 验证**：定向 `npx vitest run src/shared/sessionTree.test.ts mobile/src/pages/projectGroups.test.ts src/renderer/src/components/ArchivedView.test.tsx mobile/src/pages/ArchivePage.test.tsx test/i18nParity.test.ts` → **5 文件 / 51 例全绿**；`npm run typecheck` 四段 + 静态门禁通过；按契约 417 **未跑全量**，桌面与手机真机交互**待用户实测**。
+> - **行为口诀**：**「组跟最新的一条走，谁最近谁在前；时间显示跟着排序走；翻页只少画、不少选」**（设计规范沉淀为契约 608）。
+>
+> 最后更新：2026-11-18（**双端归档页分组与排序基准统一** —— 位置组平级按序混排 · 分组 / 平铺双视图 · 渐进分页不缩水组全选 · 行末时间随排序基准联动 · 定向 51 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（白色模式分段胶囊选中项对比度收口 —— 三肤 `.seg-track` / `.seg-pill` 材质 token · 微描边立体白瓷滑块 · 未选中彩色引擎图标降噪 · 选中 `font-semibold` 零跳宽，视觉设计收口且**只改样式不动 DOM 结构与几何**，详见 [index.md](index.md) 与 [04-features/04-11-theme-window.md](04-features/04-11-theme-window.md) 同日条目）**：用户在白色模式下先后提交「新建自动任务」引擎胶囊条与「开始新会话」页截图，指出「引擎胶囊选中项太不明显了」，并明确「全面排查一遍，不改变结构，就改样式」。判据：属**视觉设计收口**（分段胶囊材质从未按三肤规划选中态对比度，白色模式下选中块与轨道几乎同色），非纯代码 bug。落地：
 > - **① 三肤材质 token 单一真源（`src/renderer/src/styles/index.css`）**：各肤新增 `--seg-track-bg` / `--seg-track-border` / `--seg-track-shadow` / `--seg-pill-bg` / `--seg-pill-shadow` 五档 —— 米色肤凹槽 `#eae4cf` + 暖白滑块 `#fffcf0`（守契约 476 禁纯白）；白色肤凹槽压深至冷浅灰 `#eaedf2`（比 `--bg-panel` `#f8f9fb` 更深，嵌进面板卡仍可辨）+ 纯白滑块，滑块/轨道对比度由 1.05:1 提到 1.17:1；暗色肤深槽 `#161514` + 提亮滑块 `#2c2a27` 附顶缘内高光。滑块阴影三肤一律含 `0 0 0 1px` 微描边环 + 双层落影。
 > - **② `.seg-track` / `.seg-pill` 覆写类**：置于文件尾部 `@tailwind utilities` 之后、不进 `@layer`，同特异性下靠源序稳定覆写 `bg-bg-panel` / `bg-bg` / `shadow-sm`；轨道带 `isolation: isolate`（契约 495）保证滑块与文字层叠隔离。

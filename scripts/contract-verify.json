@@ -2243,6 +2243,19 @@
         "src/main/engine/plugins/pi.plugin.ts",
         "src/main/engine/session/sessionRuntimeLifecycle.ts"
       ]
+    },
+    "608": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionTree.test.ts",
+        "src/renderer/src/components/ArchivedView.test.tsx",
+        "mobile/src/pages/ArchivePage.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ArchivedView.tsx",
+        "mobile/src/pages/ArchivePage.tsx",
+        "src/shared/sessionTree.ts"
+      ]
     }
   }
 }
