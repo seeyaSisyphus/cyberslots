@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（Antigravity 自起续跑的配额/终态通知收尾与后台恢复承接 —— 配额伪装文本不再冒充正常完成 · 通知到达 1.5s 短确认窗 · 终态细节回落 stderr · 自起回合失败可自动切号并按原思考档「继续」，详见 [index.md](index.md) 同日条目与 [04-342](04-features/04-342-antigravity-acp-boundary.md) §21）**：实测事故（会话 `6da478d6`）—— 自起接续回合里工具已走完一步，下一步请求命中额度限制，agy 直接把 `⚠ Individual quota reached…` 当 assistant 文本经 ACP 吐出且不落盘终态 `PLANNER_RESPONSE`；静默窗到期按 `background` 收尾，界面显示完成、无 quota 错误也不自动切号。判据：**功能设计遗漏** —— 终态判据只覆盖用户 prompt 收尾，漏了自起/转录静默窗出口；恢复器也只在显式 prompt 时持有 attempt。落地：
+> - **① 收尾同源**：`antigravityContinuation.ts` 新增 `settleAntigravitySpontaneousTurnStop` / `hasAntigravitySpontaneousStopNotice` / `computeSelfResumedStopNoticeDelay`，quota → `antigravity-quota-exhausted` 错误、终态 → failure log 或 stderr 尾行解析、正常 → `background`；`finishTranscriptTurn` 与静默窗统一走该 helper。
+> - **② 短确认窗**：自起回合尾部已见配额/终态通知时静默窗压到 `min(quietMs, 1500ms)`，`SelfResumedQuietMonitor` 见 `hasStopNotice` 直接 settle，不再干等转录终态行。
+> - **③ 恢复承接**：`AntigravityRecovery` 以 `lastContext` 保留 `effort` / `unattendedAuto`，`turn.started` 无 attempt 时合成 `TURN_RETRY_TEXT` 重试；`antigravitySessionRecovery` 透出 `meta.effort` 且只对账号池引擎生效。
+> - **④ 失败锁存**：自起/转录回合起手清 `backgroundFailureLatched` 并保留 failure log mark，避免幽灵失败锁存与同帧日志漏读。
+> - **⑤ 验证**：定向 `npx vitest run` **3 文件 / 67 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。**待用户实测**。
+>
+> 最后更新：2026-11-18（**Antigravity 自起续跑配额/终态收尾与后台恢复承接**
+
 > 🆕 **2026-11-18 追加（切引擎原生超窗放行必须存在自救出路 —— 「超窗行条兜底」升级为「先查活路：能超窗分片压缩，或有更大窗口模型」，引擎能力位 `overflowCompactSupported` + 目录最大可用窗口 `maxModelWindow` 进预检，契约 469 修订，详见 [index.md](index.md) 同日条目与 [04-12](04-features/04-12-engine-layer.md)）**：用户贴会话日志报「从 agy 切到 dsh，超出上下文但没法压缩」。核对主进程日志与 dsh 会话日志坐实死锁：1.8M 原生历史（`branchSeedTokens` 1,795,138 / 目标窗口 1,000,000）切入后，`/compact` 把整段超窗历史一次性塞进单个 `messages` 请求被上游 400 拒回（被包装成「Compaction could not produce a useful summary」），随后发送同样 400；行条提示「换更大模型」，而该引擎目录最大只有 1M —— 两条自救出路同时不存在。判据：**功能设计遗漏** —— 2026-10-23 只规划了「切后超窗行条提示」，漏了「行条指出的自救路径必须真实存在」。落地：
 > - **① 能力位（`src/shared/engines/manifest.ts` / 8 个 `*.manifest.ts` / `index.ts`）**：`EngineManifest.overflowCompactSupported` 编译期必填，仅 `omp` 为 `true`（`/compact` 可对超窗活跃上下文分片 / 降预算压缩），其余 7 引擎 `false`；`engineSupportsOverflowCompact()` 单一谓词。
 > - **② 出口判据（`src/shared/engineSwitch.ts` / `src/main/engine/compactionHistory.ts`）**：`planSwitchMeasurement` 透出 `overflowCompactable`；`fullHandoverBlocked` 放行条件收为「`estTokens > window` 且（`overflowCompactable` 或 `maxModelWindow > estTokens`）」，预留带与「两样都没有」一律拦截交「正文全留」框；四端（主进程硬闸 / 桌面 / 手机 / 赛马）仍只消费这一个判据。
