@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
@@ -33,6 +34,7 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   stripsImplausibleContextUsed: false,
   supportsHostSubagentTranscript: false,
   isResumeBlockedByCwd: defaultCwdResumeBlocked,
+  isMissingResumeTarget: (engineSessionId) => !engineSessionId.trim() || !existsSync(engineSessionId),
   effortsFor: (modelId) => piEffortsForModel(modelId),
   cliSpec: {
     npmPackage: PI_NPM_PACKAGE,

@@ -247,7 +247,7 @@ export class SessionSwitchCoordinator {
     }
 
     const sourceBusy = sourceBusyAtEntry || this.handoverSourceBusy(sessionId);
-    const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed || runtimeEnsureFailed;
+    const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed || runtimeEnsureFailed || !!src.meta.contextSeed;
     const fileFork = seedOnly ? undefined : prepareFileLevelFork(src.meta, cwd, this.host.usageSnapshotFor(sessionId));
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
@@ -663,7 +663,7 @@ export class SessionSwitchCoordinator {
     const seed = stats.text;
     const existing = opts?.replayOriginal !== undefined ? undefined : s.meta.contextSeed;
     const raceHandover = !!s.meta.raceHandoverReceipt;
-    if (raceHandover && existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
+    if (existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
     if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
     if (raceHandover) {
       s.meta.contextSeed = raceSeedWithInitial(s.meta, seed, this.host.settings.get());

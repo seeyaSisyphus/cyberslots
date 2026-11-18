@@ -8,7 +8,10 @@
  *   · pending 请求在进程退出/dispose 时全部兑现（不靠重启清账）。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { COMPACT_TOO_SMALL_ZH, PI_COMPACT_TOO_SMALL_OFFICIAL } from '@shared/compaction';
@@ -95,11 +98,26 @@ function assistantMessage(opts: {
   };
 }
 
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTempSessionFile(name = 'sess-1.jsonl'): string {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-adapter-test-'));
+  tempDirs.push(dir);
+  const file = join(dir, name);
+  writeFileSync(file, '');
+  return file;
+}
+
 describe('PiAdapter · 启动与注册面', () => {
-  it('start：以 get_state 的 sessionFile 作为 engineSessionId，并投影模型/档位/命令/用量', async () => {
+  it('start：以 get_state 的已落盘 sessionFile 作为 engineSessionId，并投影模型/档位/命令/用量', async () => {
+    const sessionFile = makeTempSessionFile();
     const h = makeAdapter();
+    h.channel.stateOverride = { sessionFile };
     const { engineSessionId } = await h.adapter.start();
-    expect(engineSessionId).toBe('/tmp/pi-sessions/-work/sess-1.jsonl');
+    expect(engineSessionId).toBe(sessionFile);
     // 启动序列（无握手帧；先取状态再拉目录）。
     expect(h.channel.types()).toEqual(
       expect.arrayContaining(['get_state', 'get_available_models', 'get_available_thinking_levels', 'get_commands', 'get_session_stats']),
@@ -111,6 +129,32 @@ describe('PiAdapter · 启动与注册面', () => {
     expect(of(h.events, 'session.status').at(-1)?.status).toBe('idle');
     // 用户口径「默认 max」：未给档位时 spawn 参数即 --thinking max（Pi 按模型 clamp）。
     expect(h.channel.transportOptions?.args).toEqual(expect.arrayContaining(['--mode', 'rpc', '--thinking', 'max']));
+  });
+
+  it('★ start：get_state.sessionFile 未落盘时不返回 engineSessionId；首轮写盘后补发 session.meta', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-unflushed-'));
+    tempDirs.push(dir);
+    const sessionFile = join(dir, 'lazy-sess.jsonl');
+    const h = makeAdapter({ sessionDir: dir });
+    h.channel.stateOverride = { sessionFile };
+
+    const { engineSessionId } = await h.adapter.start();
+    expect(engineSessionId).toBe('');
+    expect(await h.adapter.forkSource()).toBeNull();
+    expect(of(h.events, 'session.meta')).toEqual([]);
+
+    const done = h.adapter.prompt('first turn');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'prompt'));
+    // 模拟 Pi 在收到首条消息时首次把会话头写入 .jsonl。
+    writeFileSync(sessionFile, '{"type":"session","id":"lazy-sess"}\n');
+    h.channel.emit({ type: 'message_start', message: { role: 'user' } });
+    h.channel.emit({ type: 'message_end', message: assistantMessage({ text: 'ok' }) });
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+
+    expect(of(h.events, 'session.meta').map((e) => e.patch.engineSessionId)).toEqual([sessionFile]);
+    expect(await h.adapter.start()).toEqual({ engineSessionId: sessionFile });
+    expect(await h.adapter.forkSource()).toEqual({ threadId: sessionFile });
   });
 
   it('默认 max：模型不支持 max 时向下收敛到最高可用档（不是硬发 max 让引擎静默 clamp）', async () => {
@@ -825,7 +869,7 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     await h.adapter.start();
     h.events.length = 0;
     const sourcePath = '/tmp/pi-sessions/-work/sess-1.jsonl';
-    const clonePath = '/tmp/pi-sessions/-work/sess-clone.jsonl';
+    const clonePath = makeTempSessionFile('sess-clone.jsonl');
     let current = sourcePath;
     const original = h.channel.request.bind(h.channel);
     h.channel.request = (cmd, opts) => {

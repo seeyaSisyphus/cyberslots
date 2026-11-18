@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（Pi 引擎延迟落盘会话锚点与恢复预检收口 —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 降级补种按真实轮次 / 交接种子去重 · fork 不丢未投递种子，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-336-pi-engine.md](04-features/04-336-pi-engine.md)）**：用户报「pi 引擎对话有时报会话恢复失败」，切到 Pi 后尚未发消息就连续弹 `pi-resume-missing`。根因：Pi CLI 延迟到首条 user/assistant 消息才创建 `.jsonl`，接入时把 `get_state.sessionFile` 直接当持久化句柄，`PI_PLUGIN` 又漏了 `isMissingResumeTarget` 预检；降级补种按「本地有历史」而非「真实对话轮次」判断，交接种子会被二次拼接，`fork()` 也可能丢未投递 `contextSeed`。落地：
+> - **① 未落盘不冒充可恢复**：`PiAdapter.start()` 仅在 `sessionFile` 已落盘时上报 `engineSessionId`（否则空串 + 主进程落 `undefined`）；`syncPersistedSessionFile()` 在首条消息 / 回合收尾 / prompt / compact 出口补发 `session.meta`；`forkSource()` 同判据。
+> - **② 启动前清死 id**：`PI_PLUGIN.isMissingResumeTarget` 对空串 / 缺失文件返回 `true`，`startRuntime` 在 `buildAdapter` 前清掉失效锚点；启动消费后无条件清 `forkPendingFromId`，二次唤醒不重复报 `pi-fork-source-missing`。
+> - **③ 补种与种子边界**：`hasConversationalHistory()` 为真才补种（0 轮错误卡会话不公告）；`announceSeedDowngrade` 只在 `stats.turns > 0` 时发；`contextSeedIsHandover` 会话不二次叠种；源会话尚有未投递 `contextSeed` 时 `fork()` 强制走种子分支。
+> - **④ 验证**：定向 `npx vitest run` **15 文件 / 370 例全绿**（PiAdapter 79、seedDowngrade 18、productionComposition 24、journey 9 等）；改动 6 文件 `oxlint` 0；`typecheck:tests` / `typecheck:web` / `typecheck:mobile` 通过；`typecheck:node` 仅被并发会话在途的 `src/main/index.ts:1021` 阻断；按契约 417 **未跑全量**，**待用户实测**（切到 Pi 不发消息 → 休眠回收 / 重启 → 不再连续报错且上下文不丢）。
+> - **行为口诀**：**「Pi 没落盘就不算能恢复；启动前先清死 id，补种只认真轮次，交接种子不叠双份」**（契约 604）。
+>
+> 最后更新：2026-11-18（**Pi 延迟落盘会话锚点与恢复预检收口** —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 补种按真实轮次与交接种子去重 · fork 不丢未投递种子 · 定向 370 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（赛马「执行 ⇄ 审计」闭环角色展示态收口 —— 闭环内去 🏁 化 · 待审阅 / 修复中 / 待复审 / 复审中四档细分 · 二审前置 `preparingRoles` 窗口 · 回看执行阶段双阶段判据，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：首轮审计 FAIL 后进入修复回环 / 二次审计，审计员仍挂「已冲线 🏁 · 14m 34s」，角色计时冻在首轮（统计卡已 15m 28s）、星轨与停止 / 补充指令入口消失、在飞过程流被折叠。判据：**功能设计遗漏收口** —— 只把「产物落盘」当冲线，未把「执行 ⇄ 审计」建模成可返场闭环（`g.audit` 只是最近一次结论），也未规划「阶段已切入、prompt 未发出」的准备窗口。落地：
 > - **① 闭环展示态单一真源**：`raceRoleState.ts` 新增 `RaceRoleDisplayStatus` 与 `resolveRaceRoleDisplayStatus`；`auditing` / `repairing` 期间 `raceRoleFinished(auditor)` 恒 `false`（不被历史 FAIL 短路）；`raceRoleActive('repairing')` 只认 `builder`（审计员落 `waiting` → 「待复审」）；闭环内 builder 显「待审阅」，**仅 `done` 收束为「已冲线 🏁」**。
 > - **② 二审前置准备窗口**：`RaceGroup.preparingRoles` + `race.preparing` 事件（落盘剔除）；`runAuditing` 用 `setRolePreparing` 包裹 `changesDigest` 与 `ensureRole`；`resume` 在该窗口让位、`updateAuditor` 递增代际作废旧链；`raceProjection` 投影 `RemoteRaceRoleView.preparing`，`raceStore` 消费并切阶段 / 收官清理。

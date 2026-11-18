@@ -2220,6 +2220,18 @@
         "src/renderer/src/components/race/RacePitWall.tsx",
         "mobile/src/pages/RacePage.tsx"
       ]
+    },
+    "604": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/pi/PiAdapter.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/PiAdapter.ts",
+        "src/main/engine/plugins/pi.plugin.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts"
+      ]
     }
   }
 }
