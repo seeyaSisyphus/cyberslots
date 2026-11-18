@@ -368,7 +368,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       usageSeedCache: new Map(),
       inFlightTurn: new Map(),
       policyOf: (meta) => sessionPolicyFor(meta),
-      messageStampForRemote: () => undefined,
+      messageRevisionStamp: () => undefined,
       getMessages: () => [],
       knownContextWindowFor: () => undefined,
       persistMetas: () => undefined,
@@ -472,7 +472,6 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       setBatchTimer: (t) => {
         batchTimer = t;
       },
-      getEngineEventTap: () => undefined,
       bgTasksFor: () => undefined,
       withSessionTurnId: (_id, ev) => ev,
       observeAgyRecovery: () => undefined,
@@ -859,7 +858,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       noteRuntimeSnap: () => undefined,
       syncContextWindowForModel: () => undefined,
       getPermissionInterceptor: () => undefined,
-      getOnSubagentApplyStatus: () => undefined,
+      emitSubagentApplyStatus: () => undefined,
       getOnEngineIdleForCliUpdate: () => undefined,
       listEngineIds: () => ['omp', 'kimi'],
       attachHostConfigProviders: attached,

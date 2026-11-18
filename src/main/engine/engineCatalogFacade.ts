@@ -13,6 +13,7 @@ import type {
   AppSettings,
   EngineConfigsSnapshot,
   EngineId,
+  KimiCatalogModel,
 } from '@shared/types';
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
@@ -27,10 +28,29 @@ import type {
 import { readEngineConfigs } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { withTimeout } from '../util/async';
+import { enginePlugin, type EffortProviderHosts, type EffortView } from './plugins';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from './pi/piCatalogProbe';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
+import type { KapServerHost } from './kimi/KapServerHost';
+
+export async function fetchKimiCatalog(kapHost: KapServerHost): Promise<KimiCatalogModel[]> {
+  return kapHost.fetchModelCatalog();
+}
+
+export async function engineEffortsFor(
+  engine: EngineId,
+  modelId: string,
+  hosts: EffortProviderHosts,
+): Promise<EffortView | undefined> {
+  if (!modelId) return undefined;
+  try {
+    return await enginePlugin(engine)?.effortsFor?.(modelId, hosts);
+  } catch {
+    return undefined;
+  }
+}
 
 const ENGINES_SNAP_FRESH_MS = 60_000;
 const ENGINE_CATALOG_FRESH_MS = 60_000;

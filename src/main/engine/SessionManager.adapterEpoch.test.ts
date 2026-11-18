@@ -652,8 +652,8 @@ describe('W5：销毁信号 / 退出闸门 / detach 世代 / 重试与台账', (
     const local: EngineEvent[] = [];
     sm.subscribe('q1', (event) => local.push(event));
     const tap = vi.fn();
-    sm.setEngineEventTap((batch) => tap(batch));
-    sm.onSessionClosed = (id) => svc.dropSession(id);
+    sm.domainEvents.onEnvelopeBatch((batch) => tap(batch));
+    sm.domainEvents.onSessionClosed((id) => svc.dropSession(id));
     live.adapter = makeFakeEngineAdapter();
     await sm.close('q1');
 

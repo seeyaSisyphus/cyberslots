@@ -76,7 +76,7 @@ describe('setModel 快照与公告对齐（适配器不在场）', () => {
     // 引擎上次活着时喂入的旧快照（手机端 runtime 投影的数据源之一）
     sessionManagerSeam(sm).runtimeSnaps.set('s1', { models: { current: 'p/gemini', available: ['p/gemini', 'p/glm'] } });
     const events: EngineEventEnvelope[] = [];
-    sm.setEngineEventTap((batch) => events.push(...batch));
+    sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
     await sm.setModel('s1', 'p/glm');
     expect(live.meta.modelId).toBe('p/glm');
     expect(sessionManagerSeam(sm).runtimeSnaps.get('s1')?.models).toEqual({ current: 'p/glm', available: ['p/gemini', 'p/glm'] });
@@ -98,7 +98,7 @@ describe('setModel 快照与公告对齐（适配器不在场）', () => {
     });
     sessionManagerSeam(sm).runtimeSnaps.set('s2', { models: { current: 'p/gemini', available: ['p/gemini', 'p/glm'] } });
     const events: EngineEventEnvelope[] = [];
-    sm.setEngineEventTap((batch) => events.push(...batch));
+    sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
     await expect(sm.setModel('s2', 'p/glm')).rejects.toThrow('boom');
     expect(live.meta.modelId).toBe('p/gemini');
     expect(sessionManagerSeam(sm).runtimeSnaps.get('s2')?.models?.current).toBe('p/gemini');

@@ -127,7 +127,7 @@ import {
   type BuiltinMcpProvider,
 } from './builtinMcp';
 import { PermissionRouter, type PermissionHandler } from './permissionRouter';
-import { engineEffortsFor as resolveEngineEffortsFor } from './engineEffortProviders';
+import { fetchKimiCatalog, engineEffortsFor as resolveEngineEffortsFor } from './engineCatalogFacade';
 import type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
@@ -393,8 +393,8 @@ export class SessionManager {
     }
   >();
 
-  /** 远程读取 runtime 快照；会话不存在返回 undefined（随删除清理）。 */
-  remoteRuntimeSnapshot(sessionId: string):
+  /** 读取 runtime 快照；会话不存在返回 undefined（随删除清理）。 */
+  runtimeSnapshotFor(sessionId: string):
     | {
         models?: { current: string; available: string[] };
         thinking?: { current: string; available: string[]; model?: string };
@@ -406,10 +406,10 @@ export class SessionManager {
     return this.runtimeSnaps.get(sessionId);
   }
 
-  /** 远程读取后台任务计数（bgAlive/bgPending）—— 与桌面 chatStore 的 bgPending
-   *  同源（background.status 事件在此镜像，见 handleEngineEvent），手机端徽标/
+  /** 读取后台任务计数（bgAlive/bgPending）—— 与桌面 chatStore 的 bgPending
+   *  同源（background.status 事件在此镜像，见 handleEngineEvent），端侧徽标/
    *  输入占位据此投影；会话不存在返回 undefined（随删除清理）。 */
-  remoteBackgroundCounts(sessionId: string): { alive: number; pending: number } | undefined {
+  backgroundCountsFor(sessionId: string): { alive: number; pending: number } | undefined {
     const rec = this.sessions.get(sessionId);
     if (!rec) return undefined;
     return { alive: rec.bgAlive ?? 0, pending: rec.bgPending ?? 0 };
@@ -448,10 +448,10 @@ export class SessionManager {
     }
   }
 
-  /** 远程摘要签名：驻留会话用 store rev（内存权威，快照有滞后）；未驻留用文件
+  /** 消息修订签名：驻留会话用 store rev（内存权威，快照有滞后）；未驻留用文件
    *  mtimeMs:size（淘汰必先快照 = 磁盘完整）。比整读+JSON.parse 便宜几个量级；
    *  文件不存在返回 '0'（空会话），读取异常返回 undefined（调用方按无签名处理）。 */
-  messageStampForRemote(sessionId: string): string | undefined {
+  messageRevisionStamp(sessionId: string): string | undefined {
     if (this.messageStore.isResident(sessionId)) {
       return `r${this.messageStore.revOf(sessionId)}`;
     }
@@ -467,17 +467,17 @@ export class SessionManager {
 
   private noteRuntimeSnap(
     sessionId: string,
-    patch: Partial<NonNullable<ReturnType<SessionManager['remoteRuntimeSnapshot']>>>,
+    patch: Partial<NonNullable<ReturnType<SessionManager['runtimeSnapshotFor']>>>,
   ): void {
     const cur = this.runtimeSnaps.get(sessionId) ?? {};
     this.runtimeSnaps.set(sessionId, { ...cur, ...patch });
   }
 
   /** kimi KAP 目录（server 级共享缓存，见 `KapServerHost.fetchModelCatalog`）。
-   *  远端目录水合**一次调用**同时取展示名与思考档位（手机端不持引擎目录）；
+   *  目录水合**一次调用**同时取展示名与思考档位（手机端不持引擎目录）；
    *  桌面侧不经过这里 —— 它消费会话事件里的 `models.update.catalog` 载荷。 */
   kimiCatalog(): Promise<KimiCatalogModel[]> {
-    return this.kapHost.fetchModelCatalog();
+    return fetchKimiCatalog(this.kapHost);
   }
 
   /** 引擎运行时目录 → 指定模型的思考档位值域与默认档（远程手机端选择器
@@ -493,33 +493,15 @@ export class SessionManager {
    *  多会话并发时把 IPC 唤醒从 N×token 频率降到 ~60 次/秒。 */
   private batchQueue: EngineEventEnvelope[] = [];
 
-  /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6）：flushBatch 取出批次后、
-   *  target 检查之前调用 —— 窗口 reload/托盘隐藏时远程仍能收到事件（审批不漏）。 */
-  private engineEventTap?: (batch: EngineEventEnvelope[]) => void;
-
-  /** 注册远程控制事件旁路回调（RemoteService；undefined = 取消）。 */
-  setEngineEventTap(cb: ((batch: EngineEventEnvelope[]) => void) | undefined): void {
-    this.engineEventTap = cb;
-  }
-
   /** 窄领域事件订阅港（主进程跨子系统消费 Session / 工具事件，替代手写回调散接）。 */
   get domainEvents(): SessionDomainEventPort {
     return this.eventRouter.domainEvents;
   }
 
-  /** 外部工具信封（Browser / Computer 审批）经路由器统一盖 monotonic 序并走旁路 tap。 */
+  /** 外部工具信封（Browser / Computer 审批）经路由器统一盖 monotonic 序并走领域总线。 */
   emitExternalEnvelope(envelope: EngineEventEnvelope): EngineEventEnvelope {
     return this.eventRouter.emitExternalEnvelope(envelope);
   }
-
-  /** 会话销毁清理回调（index.ts 接线：通知中心置已读 + RemoteService 清待审批/
-   *  runtime 投影）。close 是 undo/换引擎/删除共用的复位口，统一在这里通知，
-   *  避免每条调用路径各接线一次而漏清远端幽灵审批。 */
-  onSessionClosed: ((sessionId: string) => void) | undefined;
-  /** 主进程 OutboxStore 队列快照变动回调（index.ts 转发给 RemoteService 推送手机端）。 */
-  onQueueSnapshot: ((sessionId: string, items: QueuedMessage[]) => void) | undefined;
-  /** 主进程队列自动出队发送时的「已消费」通知（index.ts 转发给 RemoteService 补 pending 气泡）。 */
-  onQueueConsumed: ((sessionId: string, item: QueuedMessage) => void) | undefined;
 
   /** 会话是否有主进程来源的投递在途（cron/赛马/远端发送等 dispatching 计数 >0）。 */
   isDispatching(sessionId: string): boolean {
@@ -645,7 +627,7 @@ export class SessionManager {
   /** 最近一次 usage.update 的 {used,size} 快照 —— 切模型即时同步窗口
    *  （syncContextWindowForModel）的数据源；会话删除时清理。 */
   private readonly lastUsageSnapshot = new Map<string, { used: number; size: number }>();
-  /** usageSnapshotFor 的种子记忆化（键 = messageStampForRemote，见该方法注释）：
+  /** usageSnapshotFor 的种子记忆化（键 = messageRevisionStamp，见该方法注释）：
    *  没有它，手机端每次 session.digests 都会把全部可见会话的历史整份重读。
    *  **只存消息派生量 used**（`undefined` = 无 turn_end）：窗口 size 每次现算，
    *  因为它会被不改消息的路径独立改写（见 usageSnapshotFor 注释）。 */
@@ -740,7 +722,7 @@ export class SessionManager {
     });
     this.outbox.onChange((sessionId, items) => {
       this.pushOutboxSnapshot(sessionId, items);
-      this.onQueueSnapshot?.(sessionId, items);
+      this.eventRouter.domainEvents.emitOutboxSnapshot(sessionId, items);
     });
     this.queueCoordinator = new SessionQueueCoordinator({
       sessions: this.sessions,
@@ -757,7 +739,7 @@ export class SessionManager {
       steer: (...args) => this.steer(...args),
       cancelSteer: (...args) => this.cancelSteer(...args),
       setGoal: (...args) => this.setGoal(...args),
-      onQueueConsumed: (sessionId, item) => this.onQueueConsumed?.(sessionId, item),
+      onQueueConsumed: (sessionId, item) => this.eventRouter.domainEvents.emitOutboxConsumed(sessionId, item),
       newId: () => randomUUID(),
     });
     // steer 待回显台账的 host 全部晚绑定：sessions 表在构造后填充，forward 也
@@ -832,7 +814,7 @@ export class SessionManager {
       usageSeedCache: this.usageSeedCache,
       inFlightTurn: this.inFlightTurn,
       policyOf: (meta) => this.policyOf(meta),
-      messageStampForRemote: (sessionId) => this.messageStampForRemote(sessionId),
+      messageRevisionStamp: (sessionId) => this.messageRevisionStamp(sessionId),
       getMessages: (sessionId) => this.getMessages(sessionId),
       knownContextWindowFor: (engine, modelId, excludeSessionId) =>
         this.knownContextWindowFor(engine, modelId, excludeSessionId),
@@ -899,7 +881,6 @@ export class SessionManager {
       setBatchQueue: (q) => { this.batchQueue = q; },
       getBatchTimer: () => this.batchTimer,
       setBatchTimer: (t) => { this.batchTimer = t; },
-      getEngineEventTap: () => this.engineEventTap,
       bgTasksFor: (sessionId) => this.bgTasksFor(sessionId),
       withSessionTurnId: (sessionId, event) => this.withSessionTurnId(sessionId, event),
       observeAgyRecovery: (sessionId, event) => this.agyRecovery.observe(sessionId, event),
@@ -1192,7 +1173,7 @@ export class SessionManager {
       getPermissionInterceptor: () => this.permissionInterceptor,
       dispatchPermissionRoute: (requestId, optionId, note) => this.permissionRouter.dispatch(requestId, optionId, note),
       resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
-      getOnSubagentApplyStatus: () => this.onSubagentApplyStatus,
+      emitSubagentApplyStatus: (status) => this.eventRouter.domainEvents.emitSubagentApplied(status),
       getOnEngineIdleForCliUpdate: () => this.onEngineIdleForCliUpdate,
     });
     this.worktreeCoordinator = new SessionWorktreeCoordinator({
@@ -1287,7 +1268,6 @@ export class SessionManager {
       emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
       onSessionClosed: (sessionId) => {
         this.eventRouter.domainEvents.emitSessionClosed(sessionId);
-        this.onSessionClosed?.(sessionId);
       },
       pruneSubagentApplyPending: (sessionId) => this.pruneSubagentApplyPending(sessionId),
       onSessionDeletedState: (sessionId, deletedMeta) => this.onSessionDeletedState(sessionId, deletedMeta),
@@ -1954,10 +1934,6 @@ export class SessionManager {
   private flushSubagentApplyPending(engine: EngineId): void {
     this.subagentCoordinator.flushSubagentApplyPending(engine);
   }
-
-  /** 生效进度推送出口（注册见 index.ts：同时转发渲染层与在线手机端）。
-   *  pending=0 表示该引擎已无待生效会话（已挂起 / 已重启 / 本就空闲）。 */
-  onSubagentApplyStatus: ((status: SubagentApplyStatus) => void) | undefined;
 
   /** 该引擎此刻是否「改得动但写不进对方进程」/「想清除但清不掉」： - `external`：kimi 复用用户自跑的 web 实例，且确实配了统一子代理模型 （inherit 时没有要写的东西，不算降级）。 */
   private subagentApplyDegradedFor(engine: EngineId): 'external' | 'residual' | undefined {

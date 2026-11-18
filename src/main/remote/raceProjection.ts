@@ -17,6 +17,7 @@ import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
 import type { SessionManager } from '../engine/SessionManager';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
+import { readRemoteBackgroundCounts } from './sessionRuntimeMirror';
 
 function roleTokens(messages: readonly UnifiedMessage[]): { inputTokens?: number; outputTokens?: number } {
   let input: number | undefined;
@@ -59,7 +60,7 @@ function roleView(
         isRaceRoleBackgroundPending(
           sessionId,
           g.bgDrainSessions,
-          sessions.remoteBackgroundCounts?.(sessionId),
+          readRemoteBackgroundCounts(sessions, sessionId),
           sessions.backgroundTasksSnapshot?.(sessionId)?.tasks,
         )
       : false;

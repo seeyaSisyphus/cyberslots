@@ -19,6 +19,7 @@ import { LanRelayService } from './lanRelay';
 
 export { registerRemoteIpc } from './remoteIpc';
 export { isSecretStorageAvailable } from './secretStore';
+export { attachRemoteProjectionSubscriber, seedRemoteInitialQueues } from './RemoteProjectionSubscriber';
 export type { RemoteService, RemoteHost };
 
 const SCOPE = 'remote.init';

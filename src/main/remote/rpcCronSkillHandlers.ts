@@ -17,6 +17,7 @@ import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
 import { cronAttachmentLimits, splitCronAttachments } from './attachmentStore';
 import { toRemoteCronTask, toSessionSummary } from './settingsProjection';
+import { readRemoteRuntimeSnapshot } from './sessionRuntimeMirror';
 import { listSlashItems } from '../slash/slashService';
 import { REMOTE_ENGINE_IDS, SCOPE, skillSaveFailure, requireRemoteSession, requireRemoteSessionOrSidechat, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, parseCronHandover, type RpcDeps, ingestAttachments } from './rpcShared';
 
@@ -348,13 +349,13 @@ export async function skillProposalStatus(host: RpcCronSkillHost, params: Record
 export async function slashList(host: RpcCronSkillHost, params: Record<string, unknown>): Promise<RemoteSlashItem[]> {
   const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
   // 若未拿到引擎推送命令且引擎进程未常驻，尝试 warmUp 预热（加载 commands.update）
-  if (!host.deps.sessions.remoteRuntimeSnapshot(meta.id)?.commands) {
+  if (!readRemoteRuntimeSnapshot(host.deps.sessions, meta.id)?.commands) {
     await host.deps.sessions.warmUp(meta.id).catch(() => undefined);
   }
   const managedRoot = host.deps.settings.get().skillManager
     ? join(app.getPath('userData'), 'skills')
     : undefined;
-  const snap = host.deps.sessions.remoteRuntimeSnapshot(meta.id);
+  const snap = readRemoteRuntimeSnapshot(host.deps.sessions, meta.id);
   const pushed = snap?.commands ?? [];
   const items = await listSlashItems(
     meta.cwd ?? '',

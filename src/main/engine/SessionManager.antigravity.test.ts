@@ -296,7 +296,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
     const id = 's-handover-host';
     const closedEvents: string[] = [];
     const emitted: EngineEvent[] = [];
-    manager.onSessionClosed = (sid) => closedEvents.push(sid);
+    manager.domainEvents.onSessionClosed((sid) => closedEvents.push(sid));
     manager.subscribe(id, (ev) => {
       emitted.push(ev);
     });
@@ -611,7 +611,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     const localEvents: EngineEvent[] = [];
     const forwardedEvents: EngineEvent[] = [];
     manager.subscribe(id, (ev) => localEvents.push(ev));
-    manager.setEngineEventTap((batch) => {
+    manager.domainEvents.onEnvelopeBatch((batch) => {
       for (const item of batch) {
         if (item.sessionId === id) forwardedEvents.push(item.event);
       }

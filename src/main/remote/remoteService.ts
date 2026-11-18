@@ -86,6 +86,7 @@ import { RelayLeg, type RelayLegCallbacks } from './relayLeg';
 import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
 import { toSessionSummary, pickQueueAttachmentFields, pickQueueSelectionFields } from './settingsProjection';
+import { readRemoteBackgroundCounts, readRemoteRuntimeSnapshot } from './sessionRuntimeMirror';
 import { RpcHandler, MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -213,6 +214,8 @@ export interface RemoteServiceDeps {
     application?: import('../composition/application').ApplicationServices;
     /** 可选：跨引擎子代理协调服务端口（xagent.* RPC 与 runtime ask 计数用）。 */
     xagent?: XAgentRemotePort;
+    /** 若主进程已挂载 DomainEventBus + RemoteProjectionSubscriber，则跳过构造期重复 cron 订阅。 */
+    domainBusAttached?: boolean;
 }
 
 export class RemoteService {
@@ -347,11 +350,13 @@ export class RemoteService {
     deps.terminal?.setRemoteTap((id, data) => this.ingestTerminalData(id, data));
     // cron 任务任何来源的变更（桌面 IPC 编辑、任务触发消耗：一次性任务自动停用/
     // 删除、执行结果回写、RPC 编辑）都经 persist → onChanged 单点推出，手机端
-    // 任务列表与主进程实时对账；dispose 时摘除。
-    this.cronChangedUnsubscribe = deps.cron.onChanged(() => this.rpc.pushCronUpdated());
-    // 多目标批量任务的运行台账变更（run/item 每次状态迁移）→ 全量推手机端，
-    // 与桌面 cron:runs-changed 同源；dispose 时摘除。
-    this.cronRunsChangedUnsubscribe = deps.cron.onRunsChanged(() => this.rpc.pushCronRunsUpdated());
+    // 任务列表与主进程实时对账；dispose 时摘除。若已挂 DomainEventBus 则由订阅器推送，避免双推。
+    if (!deps.domainBusAttached) {
+      this.cronChangedUnsubscribe = deps.cron.onChanged(() => this.rpc.pushCronUpdated());
+      // 多目标批量任务的运行台账变更（run/item 每次状态迁移）→ 全量推手机端，
+      // 与桌面 cron:runs-changed 同源；dispose 时摘除。
+      this.cronRunsChangedUnsubscribe = deps.cron.onRunsChanged(() => this.rpc.pushCronRunsUpdated());
+    }
     // 硬件指标推送门（纯函数，见 shouldPushDeviceMetrics）：超载期间每拍都推
     // （手机端要看到实时读数），恢复正常时补推一帧收口，正常期间不推（省流量）。
     let lastOverloadPushed = false;
@@ -1278,7 +1283,7 @@ export class RemoteService {
         : (this.runtimeCache.get(meta.id) ?? {});
     return selectRuntimeView(fold, {
       meta,
-      snap: this.deps.sessions.remoteRuntimeSnapshot(meta.id),
+      snap: readRemoteRuntimeSnapshot(this.deps.sessions, meta.id),
       bgTasksSnap: this.deps.sessions.backgroundTasksSnapshot?.(meta.id) ?? undefined,
       fallbackModels: this.modelFallbacks[meta.engine],
       hiddenSlugs: hiddenModelSlugs(this.deps.settings.get(), meta.engine),
@@ -1291,7 +1296,7 @@ export class RemoteService {
         this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`),
       usageFallback: this.deps.sessions.usageSnapshotFor(meta.id),
       subagents: this.buildRemoteSubagents(meta),
-      bgCountsFallback: this.deps.sessions.remoteBackgroundCounts(meta.id),
+      bgCountsFallback: readRemoteBackgroundCounts(this.deps.sessions, meta.id),
       shadowRefusalFallback: this.deps.sessions.shadowRefusalFor(meta.id) ?? undefined,
       towerSnapshotFallback: this.deps.sessions.towerSnapshotFor?.(meta.id) ?? undefined,
       towerRunningFallback: this.deps.sessions.towerRunningFor?.(meta.id),

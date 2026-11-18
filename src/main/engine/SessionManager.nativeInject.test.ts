@@ -646,7 +646,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     const live = liveSessions(sm).get(created.id)!;
     stubBuildAdapter(sm, 'eng-ops', { kind: 'fake-http' });
     const envelopes: EngineEventEnvelope[] = [];
-    sm.setEngineEventTap((batch) => envelopes.push(...batch));
+    sm.domainEvents.onEnvelopeBatch((batch) => envelopes.push(...batch));
 
     await sessionManagerSeam(sm).startRuntime(live);
     flushBatch(sm); // 冲刷 16ms 合批窗口（不等墙钟）

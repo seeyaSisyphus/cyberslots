@@ -169,7 +169,7 @@ describe('子代理配置生效分流', () => {
   it('生效进度推送：排队时报在跑数量，落地后报 0', () => {
     const { sm } = makeSM();
     const seen: SubagentApplyStatus[] = [];
-    sm.onSubagentApplyStatus = (s) => seen.push(s);
+    sm.domainEvents.onSubagentApplied((s) => seen.push(s));
 
     const live = injectAlive(sm, metaOf('a', 'opencode', 'running'), []);
     sessionManagerSeam(sm).markSubagentApplyPending('opencode', 'a');
@@ -227,7 +227,7 @@ describe('子代理配置生效分流', () => {
     expect(snap.find((s) => s.engine === 'opencode')).toEqual({ engine: 'opencode', pending: 1, degraded: false });
     // 与推送同源：同一时刻两处报的值必须一致，否则手机端与桌面会显示两种状态。
     const pushed: SubagentApplyStatus[] = [];
-    sm.onSubagentApplyStatus = (s) => pushed.push(s);
+    sm.domainEvents.onSubagentApplied((s) => pushed.push(s));
     sessionManagerSeam(sm).notifySubagentApply('opencode');
     expect(pushed.at(-1)).toEqual(snap.find((s) => s.engine === 'opencode'));
 

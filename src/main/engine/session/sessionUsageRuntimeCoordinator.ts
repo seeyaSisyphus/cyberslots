@@ -60,7 +60,7 @@ export interface UsageRuntimeHost {
   readonly usageSeedCache: Map<string, { stamp: string; used: number | undefined }>;
   readonly inFlightTurn: Map<string, InFlightTurnEntry>;
   policyOf: (meta: SessionMeta) => SessionPolicy;
-  messageStampForRemote: (sessionId: string) => string | undefined;
+  messageRevisionStamp: (sessionId: string) => string | undefined;
   getMessages: (sessionId: string) => UnifiedMessage[];
   knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string) => number | undefined;
   persistMetas: () => void;
@@ -99,7 +99,7 @@ export class SessionUsageRuntimeCoordinator {
     const s = this.host.sessions.get(sessionId);
     const meta = s?.meta;
     if (!meta) return undefined;
-    const stamp = this.host.messageStampForRemote(sessionId) ?? `${meta.updatedAt}`;
+    const stamp = this.host.messageRevisionStamp(sessionId) ?? `${meta.updatedAt}`;
     const hit = this.host.usageSeedCache.get(sessionId);
     let used: number | undefined;
     if (hit && hit.stamp === stamp) {

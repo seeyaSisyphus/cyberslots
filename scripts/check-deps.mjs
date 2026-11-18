@@ -73,6 +73,7 @@ export const RULES = {
   D8: 'browser-webbrowser-boundary',
   D9: 'app-no-transport',
   D10: 'session-manager-no-engine-import',
+  D11: 'core-no-remote',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -197,6 +198,14 @@ const APP_FORBIDDEN = [
   'src/renderer',
   'mobile/src',
 ];
+/** D11：核心与业务模块禁止反向依赖 remote 传输投影层（value / type / dynamic 全拦）。 */
+const CORE_NO_REMOTE_DIRS = [
+  'src/main/engine',
+  'src/main/app',
+  'src/main/cron',
+  'src/main/race',
+  'src/main/xagent',
+];
 
 function adapterOf(p) {
   const m = /^src\/main\/engine\/([^/]+)\//.exec(p);
@@ -257,6 +266,10 @@ export function violationsOf(edges) {
     // D10：SessionManager.ts 禁止新增对具体引擎模块（含 *Shared / providers/<engine>）的 import（value / type / dynamic 全拦）。
     if (from === 'src/main/engine/SessionManager.ts' && isConcreteEngineModule(to)) {
       add('D10', e);
+    }
+    // D11：core/app/feature 层禁止 import src/main/remote/**（value / type / dynamic 全拦）。
+    if (CORE_NO_REMOTE_DIRS.some((p) => under(from, p)) && under(to, 'src/main/remote')) {
+      add('D11', e);
     }
   }
   return [...out].sort();
@@ -499,6 +512,14 @@ function selftest() {
         'export type SM_T = T;',
       ].join('\n'),
     );
+    // D11：core/app/cron/race/xagent 禁止 import src/main/remote/**（value/type/dynamic 全拦）
+    put('src/main/engine/remoteLeaker.ts', "import { rpc } from '../remote/rpc';\nexport const rl = rpc;\n");
+    put('src/main/cron/remoteTypeLeaker.ts', "import type { R } from '../remote/rpc';\nexport type CR = R;\n");
+    put('src/main/race/remoteDynLeaker.ts', "export const f = () => import('../remote/rpc');\n");
+    put('src/main/xagent/xSvc.ts', 'export const xSvc = 1;\n');
+    put('src/main/xagent/remoteLeaker.ts', "import { rpc } from '../remote/rpc';\nexport const xl = rpc;\n");
+    put('src/main/remote/callsXagent.ts', "import { xSvc } from '../xagent/xSvc';\nexport const cx = xSvc;\n");
+    put('src/main/indexRemoteOk.ts', "import { rpc } from './remote/rpc';\nexport const ir = rpc;\n");
     const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
@@ -543,6 +564,13 @@ function selftest() {
     expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/ompShared/s.ts'), 'D10 应拦 SessionManager→ompShared dynamic');
     expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/providers/kimi/p.ts'), 'D10 应拦 SessionManager→providers/kimi');
     expect(!has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/engineRegistry.ts'), 'D10 不应拦 SessionManager→engineRegistry');
+    expect(has('D11', 'src/main/engine/remoteLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 engine→remote');
+    expect(has('D11', 'src/main/app/remoteUser.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 app→remote');
+    expect(has('D11', 'src/main/cron/remoteTypeLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 cron→remote type import');
+    expect(has('D11', 'src/main/race/remoteDynLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 race→remote dynamic import');
+    expect(has('D11', 'src/main/xagent/remoteLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 xagent→remote');
+    expect(!has('D11', 'src/main/remote/callsXagent.ts', 'src/main/xagent/xSvc.ts'), 'D11 不应拦 remote→xagent（合法方向）');
+    expect(!has('D11', 'src/main/indexRemoteOk.ts', 'src/main/remote/rpc.ts'), 'D11 不应拦非核心目录→remote');
     expect(
       skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
       `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,
@@ -566,7 +594,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D10 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D11 正反例 + 棘轮三态）');
   return 0;
 }
 

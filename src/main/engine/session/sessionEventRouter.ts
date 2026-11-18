@@ -117,7 +117,6 @@ export interface EventRouterHost {
   setBatchQueue: (queue: EngineEventEnvelope[]) => void;
   getBatchTimer: () => ReturnType<typeof setTimeout> | null;
   setBatchTimer: (timer: ReturnType<typeof setTimeout> | null) => void;
-  getEngineEventTap: () => ((batch: EngineEventEnvelope[]) => void) | undefined;
   bgTasksFor: (sessionId: string) => BackgroundTaskRegistry | undefined;
   withSessionTurnId: (sessionId: string, event: EngineEvent) => EngineEvent;
   observeAgyRecovery: (sessionId: string, event: EngineEvent) => void;
@@ -1162,7 +1161,7 @@ export class SessionEventRouter {
         transcript: event.transcript,
       });
     }
-    this.host.getEngineEventTap()?.([{ sessionId, event, ts: Date.now() }]);
+    this.domainEvents.emitEnvelopeBatch([{ sessionId, event, ts: Date.now() }]);
   }
 
   private applyErrorEvent(
@@ -1410,11 +1409,6 @@ export class SessionEventRouter {
       ...(resync ? { resync: true } : {}),
       ...(runtimePatch ? { runtimePatch } : {}),
     };
-    try {
-      this.host.getEngineEventTap()?.([envelope]);
-    } catch (err) {
-      log.error('session', 'external engine event tap failed', { type: envelope.event.type }, err);
-    }
     this.domainEvents.emitEnvelopeBatch([envelope]);
     const target = this.host.getTarget();
     if (target && !target.isDestroyed()) {
@@ -1451,11 +1445,6 @@ export class SessionEventRouter {
     const batch = this.host.getBatchQueue();
     this.host.setBatchQueue([]);
     if (batch.length > 0) {
-      try {
-        this.host.getEngineEventTap()?.(batch);
-      } catch (err) {
-        log.error('session', 'engine event tap failed', { count: batch.length }, err);
-      }
       this.domainEvents.emitEnvelopeBatch(batch);
     }
     const target = this.host.getTarget();

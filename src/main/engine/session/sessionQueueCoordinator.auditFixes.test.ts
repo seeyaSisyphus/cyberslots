@@ -362,7 +362,6 @@ function makeEventRouterHarness(
     setBatchTimer: (t) => {
       batchTimer = t;
     },
-    getEngineEventTap: () => undefined,
     bgTasksFor: () => undefined,
     withSessionTurnId: (_id, ev) => ev,
     observeAgyRecovery: () => undefined,

@@ -316,7 +316,6 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
       setBatchQueue: () => undefined,
       getBatchTimer: () => null,
       setBatchTimer: () => undefined,
-      getEngineEventTap: () => undefined,
       bgTasksFor: () => undefined,
       withSessionTurnId: (_id: string, ev: EngineEvent) => ev,
       observeAgyRecovery: () => undefined,

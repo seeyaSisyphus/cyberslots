@@ -556,7 +556,7 @@ describe('usage.update 窗口补齐', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'claude');
     const seen: EngineEvent[] = [];
-    sm.setEngineEventTap((batch) => {
+    sm.domainEvents.onEnvelopeBatch((batch) => {
       for (const b of batch) seen.push(b.event);
     });
     return { sm, seen };
