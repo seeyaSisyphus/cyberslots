@@ -43,6 +43,120 @@
         "scripts/rpc-wire-parity-guard.mjs",
         "scripts/ipc-surface-parity-guard.mjs"
       ]
+    },
+    {
+      "id": "session-coordinators",
+      "description": "SessionManager 三级生命周期 / 协调器 / 插件注册与领域事件总线改动追加核心契约与构造门禁测试",
+      "patterns": [
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/session/**",
+        "src/main/engine/plugins/**",
+        "src/main/engine/engineRegistry.ts",
+        "src/main/app/domainEventBus.ts"
+      ],
+      "vitest": [
+        "src/main/engine/SessionManager.contract448.test.ts",
+        "src/main/engine/SessionManager.phase1Facade.test.ts",
+        "src/main/engine/SessionManager.adapterEpoch.test.ts",
+        "src/main/engine/SessionManager.checkpoint.test.ts",
+        "src/main/engine/session/sessionCoordinators.unit.test.ts",
+        "src/main/engine/session/sessionQueueCoordinator.auditFixes.test.ts",
+        "src/main/engine/session/commandCausality.test.ts",
+        "src/main/engine/adapterConstruction.guard.test.ts"
+      ],
+      "scripts": [
+        "scripts/check-deps.mjs"
+      ]
+    },
+    {
+      "id": "cron-lifecycle",
+      "description": "定时任务调度 / 绑定目标对账 / 会话归档删除级联改动追加 Cron 与生命周期契约测试",
+      "patterns": [
+        "src/main/cron/**",
+        "src/main/app/sessionLifecycle*",
+        "src/main/app/cronApp*",
+        "src/main/remote/rpcCronSkillHandlers.ts",
+        "src/shared/cronTargets.ts"
+      ],
+      "vitest": [
+        "src/main/cron/CronService.deleteBySession.test.ts",
+        "src/main/cron/CronService.multi.test.ts",
+        "src/main/cron/CronService.pausedByArchive.test.ts",
+        "src/main/cron/CronService.rail.test.ts",
+        "src/main/cron/rail.test.ts",
+        "src/main/app/sessionLifecycle.test.ts",
+        "test/integration/appCommandParity.test.ts"
+      ],
+      "scripts": [
+        "scripts/check-deps.mjs"
+      ]
+    },
+    {
+      "id": "worktree-merge",
+      "description": "Worktree 合流 / 快速提交 / 跨端派发提示词改动追加安全与合并契约测试",
+      "patterns": [
+        "src/main/worktree/**",
+        "src/main/app/worktreeApp*",
+        "src/main/engine/session/sessionWorktreeCoordinator.ts",
+        "src/main/remote/rpcWorktreeFsHandlers.ts"
+      ],
+      "vitest": [
+        "src/main/worktree/WorktreeOwnership.test.ts",
+        "src/main/worktree/WorktreeMerge.test.ts",
+        "src/main/worktree/WorktreeService.test.ts",
+        "src/main/remote/remoteService.worktreeMerge.test.ts",
+        "test/integration/appCommandParity.test.ts"
+      ],
+      "scripts": [
+        "scripts/check-deps.mjs"
+      ]
+    },
+    {
+      "id": "race-orchestrator",
+      "description": "赛马编排 / 控制门禁 / Steer 二次校验改动追加命令闸与赛马 RPC 测试",
+      "patterns": [
+        "src/main/race/**",
+        "src/main/app/raceControl*",
+        "src/shared/race.ts",
+        "src/main/remote/rpcRaceHandlers.ts"
+      ],
+      "vitest": [
+        "src/main/race/RaceManager.commandGate.test.ts",
+        "src/main/race/RaceManager.settle.test.ts",
+        "src/main/race/RaceOrchestrator.facade.test.ts",
+        "src/main/race/RaceOrchestrator.steer.test.ts",
+        "src/main/race/RaceOrchestrator.roleTune.test.ts",
+        "src/main/remote/rpcHandler.raceSteer.test.ts",
+        "src/main/remote/rpcHandler.raceCreateSeed.test.ts"
+      ],
+      "scripts": [
+        "scripts/check-deps.mjs"
+      ]
+    },
+    {
+      "id": "settings-sync",
+      "description": "设置写入 / 白名单差集过滤 / 远端同步投影改动追加设置一致性与隔离测试",
+      "patterns": [
+        "src/main/app/updateSettings*",
+        "src/main/config/**",
+        "src/main/remote/rpcSettingsPatch.ts",
+        "src/main/remote/settingsProjection.ts",
+        "src/main/remote/RemoteProjectionSubscriber.ts",
+        "src/shared/settingsPatch.ts"
+      ],
+      "vitest": [
+        "src/main/app/updateSettings.test.ts",
+        "src/main/config/settings.test.ts",
+        "src/main/remote/rpcHandler.settingsPatch.test.ts",
+        "src/main/remote/settingsProjection.test.ts",
+        "src/main/ipc.application.test.ts",
+        "test/crossEndApplication.contract.test.ts",
+        "test/integration/remoteProjectionIsolation.test.ts"
+      ],
+      "scripts": [
+        "scripts/check-deps.mjs",
+        "scripts/check-reuse.mjs"
+      ]
     }
   ]
 }
