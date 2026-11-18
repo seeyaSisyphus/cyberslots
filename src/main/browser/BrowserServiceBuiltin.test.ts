@@ -37,6 +37,7 @@ const agentCloseTab = vi.fn<(sessionId: string, tabId: string) => Promise<boolea
 const closeAgentTabs = vi.fn<(sessionId: string) => void>();
 const agentMountZeroBounds = vi.fn<(sessionId: string, tabId: string) => void>();
 const agentSetBackgroundViewport = vi.fn<(sessionId: string, tabId: string, width: number, height: number, opts?: Record<string, unknown>) => void>();
+const agentClearViewportOverride = vi.fn<(sessionId: string, tabId: string) => void>();
 const agentActivateTab = vi.fn<(sessionId: string, tabId: string) => { ok: boolean; visible: boolean; popped: boolean }>();
 const hostStop = vi.fn();
 vi.mock('./hostFactory', () => ({
@@ -55,6 +56,7 @@ vi.mock('./hostFactory', () => ({
     closeAgentTabs,
     agentMountZeroBounds,
     agentSetBackgroundViewport,
+    agentClearViewportOverride,
     agentActivateTab,
   })),
 }));
@@ -155,6 +157,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
       closeAgentTabs.mockReset();
       agentMountZeroBounds.mockReset();
       agentSetBackgroundViewport.mockReset();
+      agentClearViewportOverride.mockReset();
       agentActivateTab.mockReset();
       agentActivateTab.mockReturnValue({ ok: true, visible: true, popped: false });
     hostStop.mockReset();
@@ -935,5 +938,46 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     });
     expect(res.isError).toBeUndefined();
     expect(agentNewTab).toHaveBeenCalledWith('s1', expect.any(String), { isolatedContext: 'alice' });
+  });
+
+  it('BrowserService.toolRunHost 接线 clearViewportOverride：emulate reset:["viewport"] 清空 pinned 与 CDP 覆写并恢复后台视口', async () => {
+    const { svc, pages, ctx } = harness();
+    agentViewReady.mockReturnValue(false);
+    const p = builtinPage('builtin-emulate-reset', 'https://vp.example/');
+    const cdpSession = fakeCdpSession(p);
+    const cdpSend = vi.spyOn(cdpSession, 'send');
+    p.ctx = { newCDPSession: async () => cdpSession };
+    const origNewCdp = ctx.newCDPSession;
+    ctx.newCDPSession = async (candidate: FakePage) => (candidate === p ? cdpSession : origNewCdp(candidate));
+    pages.push(p);
+    agentListTabs.mockReturnValue([
+      {
+        targetId: p.targetId,
+        tabId: 'tab-emulate',
+        epoch: 1,
+        sessionId: 's1',
+        webContentsId: 77,
+        url: 'https://vp.example/',
+        title: 'VP',
+        owner: 'agent',
+        active: false,
+      },
+    ]);
+
+    const setRes = await svc.execute('s1', 'emulate', {
+      viewport: { width: 390, height: 844, mobile: true },
+    });
+    expect(setRes.isError).toBeUndefined();
+    expect(agentSetBackgroundViewport).toHaveBeenCalledWith('s1', 'tab-emulate', 390, 844, expect.objectContaining({ pinned: true }));
+
+    cdpSend.mockClear();
+    agentClearViewportOverride.mockClear();
+    agentSetBackgroundViewport.mockClear();
+
+    const resetRes = await svc.execute('s1', 'emulate', { reset: ['viewport'] });
+    expect(resetRes.isError).toBeUndefined();
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.clearDeviceMetricsOverride');
+    expect(agentClearViewportOverride).toHaveBeenCalledWith('s1', 'tab-emulate');
+    expect(agentSetBackgroundViewport).toHaveBeenCalledWith('s1', 'tab-emulate', 1280, 800);
   });
 });

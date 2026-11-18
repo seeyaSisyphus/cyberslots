@@ -21,21 +21,21 @@ export const GET_CSS_STYLES_TOOL_DEF: BrowserToolDef = {
   name: "get_css_styles",
   tier: "read",
   description:
-    "Arbitrate CSS specificity/cascade ownership for a snapshot uid: identify which rule wins over margin/layout/color and which lower-specificity or overloaded rule lost. Includes @media/@layer/@container/@supports/@scope, inline/inherited/pseudo styles, [overloaded]/[invalid]/[disabled], keyframes and computed summary. Use after dom-probe locates a visual/layout anomaly.",
+    "Inspect matched/overloaded CSS cascade rules, @media/@layer/@container, inline/inherited/pseudo styles, and computed summary for a snapshot uid.",
   inputSchema: {
     type: "object",
     properties: {
       uid: {
         type: "number",
-        description: "Element uid from the latest snapshot.",
+        description: "Snapshot element uid.",
       },
       pageSize: {
         type: "number",
-        description: "Maximum output lines per page (1-500, default 150).",
+        description: "Lines per page (1-500, default 150).",
       },
       pageIdx: {
         type: "number",
-        description: "0-based page index for paginated CSS output (default 0).",
+        description: "0-based page index (default 0).",
       },
     },
     required: ["uid"],

@@ -125,65 +125,67 @@ export interface BrowserToolDef {
 /** includeSnapshot 可选参数（动作类工具共用：默认 false，不回灌快照）。 */
 const INCLUDE_SNAPSHOT_PROP = {
   type: "boolean",
-  description:
-    "Append a fresh accessibility snapshot of the page to the result (default false).",
+  description: "Append snapshot (default false).",
 } as const;
 
 const INCLUDE_PREVIOUS_DOCUMENT_PROP = {
   type: "boolean",
-  description:
-    "Include entries from earlier main-frame documents (default false = current document only; pass true for cross-navigation history). Entries carry navigationId/fromPreviousDocument.",
+  description: "Include prior-doc history with navigationId/fromPreviousDocument (default false).",
 } as const;
 
 /** uid 可选参数（click/fill/fill_form 共用：snapshot 分配的元素编号，优先于 selector）。 */
 const UID_PROP = {
   type: "number",
-  description:
-    "uid of the element from the latest snapshot; takes precedence over selector. Fails with a re-snapshot hint when stale.",
+  description: "Snapshot element uid (preferred over selector).",
+} as const;
+
+const HEADER_MAP_SCHEMA = {
+  oneOf: [{ type: "object", additionalProperties: { type: "string" } }],
+} as const;
+
+const MOCK_SEQUENCE_STEP_PROPERTIES = {
+  statusCode: { type: "integer", minimum: 200, maximum: 599 },
+  headers: HEADER_MAP_SCHEMA,
+  body: { type: "string" },
+  bodyBase64: { type: "string", maxLength: MOCK_ROUTE_LIMITS.bodyMaxBytes * 2 },
+  bodyPath: { type: "string" },
+  delayMs: { type: "integer", minimum: 0, maximum: MOCK_ROUTE_LIMITS.delayMaxMs },
+  hold: { type: "boolean" },
+  fail: { type: "string", enum: [...MOCK_ABORT_REASONS] },
 } as const;
 
 const MOCK_RESPONSE_STEP_PROPERTIES = {
   statusCode: {
-    type: "integer",
-    minimum: 200,
-    maximum: 599,
-    description: "HTTP status code (default 200, or the real response status with fetchReal).",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.statusCode,
+    description: "Status (200).",
   },
   headers: {
-    type: "object",
-    additionalProperties: { type: "string" },
-    maxProperties: MOCK_ROUTE_LIMITS.headerMaxCount,
-    description: "Response headers as string key/value pairs; merged with real headers when fetchReal is true.",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.headers,
+    description: "Headers.",
   },
   body: {
-    type: "string",
-    description:
-      "Text response body (max 1MiB UTF-8 per step, 8MiB total per session); set content-type explicitly when needed.",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.body,
+    description: "Text body.",
   },
   bodyBase64: {
-    type: "string",
-    maxLength: MOCK_ROUTE_LIMITS.bodyMaxBytes * 2,
-    description: "Base64-encoded binary response body (max 1MiB decoded); mutually exclusive with body and bodyPath.",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.bodyBase64,
+    description: "Base64 body.",
   },
   bodyPath: {
-    type: "string",
-    description:
-      "Authorized local fixture file path inside session workspace, downloads, or browser-payloads directory (max 1MiB); mutually exclusive with body and bodyBase64.",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.bodyPath,
+    description: "Fixture path (workspace/downloads/browser-payloads).",
   },
   delayMs: {
-    type: "integer",
-    minimum: 0,
-    maximum: MOCK_ROUTE_LIMITS.delayMaxMs,
-    description: "Response delay in milliseconds (0..30000, default 0).",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.delayMs,
+    description: "Delay ms.",
   },
   hold: {
-    type: "boolean",
-    description: "Hold this response until set_mock_enabled({ruleId, releasePending:true}); route handlers do not hold the tool session lock.",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.hold,
+    description: "Hold until releasePending.",
   },
   fail: {
-    type: "string",
-    enum: [...MOCK_ABORT_REASONS],
-    description: "Abort with this Playwright error code; mutually exclusive with response fields.",
+    ...MOCK_SEQUENCE_STEP_PROPERTIES.fail,
+    description: "Abort.",
   },
 } as const;
 
@@ -191,12 +193,11 @@ const DIALOG_ACTION_PROPS = {
   dialogAction: {
     type: "string",
     enum: ["accept", "dismiss"],
-    description:
-      "Optional inline handling if this action triggers a JS/beforeunload dialog ('accept' or 'dismiss').",
+    description: "Inline JS dialog action.",
   },
   dialogPromptText: {
     type: "string",
-    description: "Optional text to enter when dialogAction is 'accept' on a prompt.",
+    description: "Prompt text if dialogAction='accept'.",
   },
 } as const;
 
@@ -204,26 +205,15 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "navigate_page",
     tier: "navigate",
-    description:
-      "Navigate the browser tab to a URL (http/https, about:blank, data:text/html) or inject a static HTML harness via html, with configurable waitUntil ('commit' for skeleton/loading states).",
+    description: "Navigate tab to URL or inject static HTML harness via html.",
     inputSchema: {
       type: "object",
       properties: {
-        url: {
-          type: "string",
-          description: "Target http(s) URL, about:blank, or data:text/html,... (optional when html is set).",
-        },
+        url: { type: "string", description: "http(s)/about:blank/data:text/html URL (optional if html set)." },
         html: STATIC_HTML_PROP,
         waitUntil: NAV_WAIT_UNTIL_PROP,
-        ignoreCache: {
-          type: "boolean",
-          description: "Bypass browser cache for this navigation (default false).",
-        },
-        initScript: {
-          type: "string",
-          description:
-            "Optional JavaScript snippet evaluated before any page scripts run during this navigation (removed afterwards).",
-        },
+        ignoreCache: { type: "boolean", description: "Bypass cache (default false)." },
+        initScript: { type: "string", description: "JS injected before page scripts run." },
         ...DIALOG_ACTION_PROPS,
       },
       anyOf: [{ required: ["url"] }, { required: ["html"] }],
@@ -233,24 +223,13 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "snapshot",
     tier: "read",
     description:
-      'Capture a compressed accessibility-tree snapshot of the current page: indented lines of `uid=N role "name" attr=...`. ' +
-      "uids stay stable across snapshots and can be passed to click/fill/fill_form. Large pages are truncated at 40000 chars — " +
-      "scroll and re-snapshot, use find on the latest snapshot, or pass target (uid) to snapshot a subtree only.",
+      'Accessibility snapshot (`uid=N role "name"`), max 40000 chars. Use find or target(uid) on large pages.',
     inputSchema: {
       type: "object",
       properties: {
-        depth: {
-          type: "number",
-          description: "Max rendered tree depth (indent levels).",
-        },
-        target: {
-          type: "number",
-          description: "uid of a subtree root; snapshot only that subtree.",
-        },
-        interestingOnly: {
-          type: "boolean",
-          description: "Omit non-informative container nodes (default true).",
-        },
+        depth: { type: "number", description: "Max tree depth." },
+        target: { type: "number", description: "Subtree root uid." },
+        interestingOnly: { type: "boolean", description: "Omit empty containers (default true)." },
       },
     },
   },
@@ -258,21 +237,12 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "extract_content",
     tier: "read",
     description:
-      "Extract visible text content of the current page or a CSS selector subtree as plain text. " +
-      "Use for reading long articles/tables without requiring evaluate_script approval. Truncated at 20000 chars; " +
-      "oversized results are written to a local file and returned as a head excerpt plus the file path (read the file in pages for more).",
+      "Extract visible plain text of page or selector (read-tier; >20000 chars saved to file with head excerpt).",
     inputSchema: {
       type: "object",
       properties: {
-        selector: {
-          type: "string",
-          description:
-            "Optional CSS selector; default extracts the whole body text.",
-        },
-        maxChars: {
-          type: "number",
-          description: "Maximum characters to return (default 20000).",
-        },
+        selector: { type: "string", description: "Optional CSS selector (default body)." },
+        maxChars: { type: "number", description: "Max chars (default 20000)." },
       },
     },
   },
@@ -280,20 +250,12 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "find",
     tier: "read",
     description:
-      "Search the latest snapshot text by case-insensitive substring or regex and return only matching lines with ±3 lines of context, " +
-      "each cluster prefixed by a `path:` ancestor breadcrumb (root > ... > parent). " +
-      "PREFER this over fetching a fresh full snapshot when locating something on a large page. Requires a prior snapshot call.",
+      "Search latest snapshot by substring/regex with ±3 lines context and path breadcrumbs. Prefer over full snapshot.",
     inputSchema: {
       type: "object",
       properties: {
-        query: {
-          type: "string",
-          description: "Text or regex pattern to search for.",
-        },
-        regex: {
-          type: "boolean",
-          description: "Treat query as a regular expression (default false).",
-        },
+        query: { type: "string", description: "Search string or regex." },
+        regex: { type: "boolean", description: "Regex mode (default false)." },
       },
       required: ["query"],
     },
@@ -301,24 +263,14 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "click",
     tier: "write",
-    description:
-      "Click an element located by uid (from snapshot, preferred) or CSS selector (real hit-test click by default).",
+    description: "Click element by uid (preferred) or CSS selector.",
     inputSchema: {
       type: "object",
       properties: {
         uid: UID_PROP,
-        selector: {
-          type: "string",
-          description: "CSS selector of the element to click.",
-        },
-        dblClick: {
-          type: "boolean",
-          description: "Double-click instead of single click (default false).",
-        },
-        force: {
-          type: "boolean",
-          description: "Bypass occlusion/visibility hit-test checks when true (default false).",
-        },
+        selector: { type: "string", description: "Target CSS selector." },
+        dblClick: { type: "boolean", description: "Double-click (default false)." },
+        force: { type: "boolean", description: "Skip hit-test checks (default false)." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
     },
@@ -326,16 +278,12 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "fill",
     tier: "write",
-    description:
-      "Type text into an input/textarea located by uid (from snapshot, preferred) or CSS selector (replaces existing value).",
+    description: "Fill input/textarea by uid (preferred) or selector (replaces value).",
     inputSchema: {
       type: "object",
       properties: {
         uid: UID_PROP,
-        selector: {
-          type: "string",
-          description: "CSS selector of the input element.",
-        },
+        selector: { type: "string", description: "Input CSS selector." },
         value: { type: "string", description: "Text to enter." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -345,23 +293,18 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "fill_form",
     tier: "write",
-    description:
-      "Fill multiple form fields in a single call (each field: uid or selector + value). " +
-      "PREFER this over multiple separate fill calls when several fields must be filled.",
+    description: "Fill multiple form fields in one call (prefer over repeated fill calls).",
     inputSchema: {
       type: "object",
       properties: {
         fields: {
           type: "array",
-          description: "Fields to fill, in order.",
+          description: "Ordered fields.",
           items: {
             type: "object",
             properties: {
               uid: UID_PROP,
-              selector: {
-                type: "string",
-                description: "CSS selector of the input element.",
-              },
+              selector: { type: "string", description: "Input CSS selector." },
               value: { type: "string", description: "Text to enter." },
             },
             required: ["value"],
@@ -375,20 +318,13 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "scroll_page",
     tier: "write",
-    description:
-      "Scroll the document or inner SPA scroll container. When selector is omitted, dispatches wheel at viewport center and auto-detects inner overflow scroll containers, returning target, selector, before/after offsets, and moved/atEdge.",
+    description: "Scroll document or auto-detected SPA container; returns offsets and moved/atEdge.",
     inputSchema: {
       type: "object",
       properties: {
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
-        amount: {
-          type: "number",
-          description: "Pixels to scroll (default 600).",
-        },
-        selector: {
-          type: "string",
-          description: "Optional CSS selector of the inner scroll container (e.g. .app-main); auto-detected when omitted.",
-        },
+        amount: { type: "number", description: "Pixels (default 600)." },
+        selector: { type: "string", description: "Scroll container selector." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["direction"],
@@ -397,28 +333,24 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "go_back",
     tier: "write",
-    description: "Navigate back in the current page history.",
+    description: "Navigate back in page history.",
     inputSchema: { type: "object", properties: { ...DIALOG_ACTION_PROPS } },
   },
   {
     name: "go_forward",
     tier: "write",
-    description: "Navigate forward in the current page history.",
+    description: "Navigate forward in page history.",
     inputSchema: { type: "object", properties: { ...DIALOG_ACTION_PROPS } },
   },
   {
     name: "reload",
     tier: "write",
-    description:
-      "Reload the current page (default waitUntil='domcontentloaded'; pass waitUntil='commit' to inspect initial loading/skeleton states before async requests complete).",
+    description: "Reload current page (default waitUntil='domcontentloaded').",
     inputSchema: {
       type: "object",
       properties: {
         waitUntil: NAV_WAIT_UNTIL_PROP,
-        ignoreCache: {
-          type: "boolean",
-          description: "Bypass browser cache during reload (default false).",
-        },
+        ignoreCache: { type: "boolean", description: "Bypass cache (default false)." },
         ...DIALOG_ACTION_PROPS,
       },
     },
@@ -427,62 +359,33 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "new_page",
     tier: "write",
     description:
-      "Open a new page. Managed mode: new managed-browser tab (pass isolatedContext for an isolated session/incognito context). Builtin mode (agentTabs on): creates a background agent tab without stealing the user-visible tab (pass foreground=true to activate it; pass isolatedContext for an isolated partition). Supports url (http/https, about:blank, data:text/html), static html harness, waitUntil, and viewport.",
+      "Open new tab (builtin creates background agent tab unless foreground=true). Supports url, static html, waitUntil, viewport, and isolatedContext.",
     inputSchema: {
       type: "object",
       properties: {
-        url: {
-          type: "string",
-          description: "Optional http(s) URL, about:blank, or data:text/html,... to load in the new tab.",
-        },
+        url: { type: "string", description: "http(s)/about:blank/data:text/html URL." },
         html: STATIC_HTML_PROP,
         waitUntil: NAV_WAIT_UNTIL_PROP,
-        foreground: {
-          type: "boolean",
-          description: "Activate/bring the newly created page to foreground (default false).",
-        },
+        foreground: { type: "boolean", description: "Activate tab (default false)." },
         isolatedContext: {
           oneOf: [{ type: "boolean" }, { type: "string" }],
-          description:
-            "Run in an isolated browser context/session (true = anonymous one-off context, non-empty string = named isolated context shared within this session).",
+          description: "Isolated context (true = anonymous, string = named).",
         },
-        width: {
-          type: "integer",
-          minimum: 1,
-          maximum: 4096,
-          description: "Optional viewport width in CSS pixels.",
-        },
-        height: {
-          type: "integer",
-          minimum: 1,
-          maximum: 4096,
-          description: "Optional viewport height in CSS pixels.",
-        },
-        deviceScaleFactor: {
-          type: "number",
-          minimum: 0.25,
-          maximum: 4,
-          description: "Optional device scale factor (default 1).",
-        },
-        mobile: {
-          type: "boolean",
-          description: "Optional mobile emulation flag (default false).",
-        },
+        width: { type: "integer", minimum: 1, maximum: 4096, description: "Viewport width." },
+        height: { type: "integer", minimum: 1, maximum: 4096, description: "Viewport height." },
+        deviceScaleFactor: { type: "number", minimum: 0.25, maximum: 4, description: "DPR (default 1)." },
+        mobile: { type: "boolean", description: "Mobile flag (default false)." },
       },
     },
   },
   {
     name: "show_page",
     tier: "read",
-    description:
-      "Bring a page by pageId to foreground / activate its tab in the builtin browser panel or popup window.",
+    description: "Bring page by pageId to foreground.",
     inputSchema: {
       type: "object",
       properties: {
-        pageId: {
-          type: "string",
-          description: "Stable opaque page id from list_pages.",
-        },
+        pageId: { type: "string", description: "pageId from list_pages." },
       },
       required: ["pageId"],
     },
@@ -490,33 +393,14 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "set_viewport",
     tier: "read",
-    description:
-      "Set virtual layout viewport metrics (width, height, deviceScaleFactor, mobile) for the current page, including background 0x0 builtin tabs via Emulation.setDeviceMetricsOverride.",
+    description: "Set layout viewport (width, height, deviceScaleFactor, mobile), including 0x0 background builtin tabs.",
     inputSchema: {
       type: "object",
       properties: {
-        width: {
-          type: "integer",
-          minimum: 1,
-          maximum: 4096,
-          description: "Viewport width in CSS pixels.",
-        },
-        height: {
-          type: "integer",
-          minimum: 1,
-          maximum: 4096,
-          description: "Viewport height in CSS pixels.",
-        },
-        deviceScaleFactor: {
-          type: "number",
-          minimum: 0.25,
-          maximum: 4,
-          description: "Device scale factor (default 1).",
-        },
-        mobile: {
-          type: "boolean",
-          description: "Whether to emulate a mobile viewport (default false).",
-        },
+        width: { type: "integer", minimum: 1, maximum: 4096, description: "CSS width." },
+        height: { type: "integer", minimum: 1, maximum: 4096, description: "CSS height." },
+        deviceScaleFactor: { type: "number", minimum: 0.25, maximum: 4, description: "DPR (default 1)." },
+        mobile: { type: "boolean", description: "Mobile flag (default false)." },
       },
       required: ["width", "height"],
     },
@@ -524,15 +408,11 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "close_page",
     tier: "write",
-    description:
-      "Close a page by pageId from list_pages. Managed mode: any page claimed by this session (the session's last page cannot be closed). Everyday mode: only tabs created by this session; user tabs are protected. Builtin mode: only agent tabs. CDP app-takeover sessions cannot close pages.",
+    description: "Close agent/owned page by pageId (user tabs in everyday/builtin and app-takeover windows are protected).",
     inputSchema: {
       type: "object",
       properties: {
-        pageId: {
-          type: "string",
-          description: "Stable opaque page id from list_pages.",
-        },
+        pageId: { type: "string", description: "pageId from list_pages." },
         ...DIALOG_ACTION_PROPS,
       },
       required: ["pageId"],
@@ -541,74 +421,35 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "wait_for",
     tier: "read",
-    description:
-      "Wait until the given text or CSS selector reaches the target state on the current page. Use after clicks/navigation instead of repeatedly taking snapshots. " +
-      "Either text or selector is required. Timeout defaults to 10000ms.",
+    description: "Wait for text or selector to reach state (default timeout 10000ms).",
     inputSchema: {
       type: "object",
       properties: {
-        text: {
-          type: "string",
-          description: "Case-sensitive substring to wait for in the page text.",
-        },
-        selector: {
-          type: "string",
-          description: "CSS selector to wait for.",
-        },
+        text: { type: "string", description: "Case-sensitive substring." },
+        selector: { type: "string", description: "CSS selector." },
         state: {
           type: "string",
           enum: ["attached", "visible", "hidden", "detached", "stable"],
-          description:
-            "Target element state (default 'visible'; use 'attached' when checking DOM presence on 0-viewport pages).",
+          description: "Target state (default 'visible'; 'attached' for 0-viewport pages).",
         },
-        timeoutMs: {
-          type: "number",
-          description: "Maximum wait in milliseconds (default 10000).",
-        },
+        timeoutMs: { type: "number", description: "Timeout ms (default 10000)." },
       },
     },
   },
   {
     name: "click_at",
     tier: "write",
-    description:
-      "Click at page coordinates (x/y) or relative to an element (selector + optional offsetX/offsetY). " +
-      "PREFER uid from snapshot when available; use this for visual grounding or canvas/custom-drawn UI.",
+    description: "Click at coordinates (x/y) or selector + offsetX/offsetY (prefer uid when available).",
     inputSchema: {
       type: "object",
       properties: {
-        x: {
-          type: "number",
-          description:
-            "X coordinate. Default space: latest screenshot pixels (auto-scaled back to CSS viewport).",
-        },
-        y: {
-          type: "number",
-          description:
-            "Y coordinate. Default space: latest screenshot pixels (auto-scaled back to CSS viewport).",
-        },
-        selector: {
-          type: "string",
-          description: "Optional element CSS selector to anchor the click (defaults to element center unless offsetX/offsetY are provided).",
-        },
-        offsetX: {
-          type: "number",
-          description: "CSS pixel X offset from element top-left (requires selector).",
-        },
-        offsetY: {
-          type: "number",
-          description: "CSS pixel Y offset from element top-left (requires selector).",
-        },
-        space: {
-          type: "string",
-          enum: ["shot", "css"],
-          description:
-            "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'css' = page CSS/viewport pixels.",
-        },
-        dblClick: {
-          type: "boolean",
-          description: "Double-click instead of single click (default false).",
-        },
+        x: { type: "number", description: "X coordinate." },
+        y: { type: "number", description: "Y coordinate." },
+        selector: { type: "string", description: "Optional anchor CSS selector." },
+        offsetX: { type: "number", description: "X offset from selector top-left." },
+        offsetY: { type: "number", description: "Y offset from selector top-left." },
+        space: { type: "string", enum: ["shot", "css"], description: "'shot' (default) or 'css'." },
+        dblClick: { type: "boolean", description: "Double-click (default false)." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
     },
@@ -616,39 +457,17 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "hover",
     tier: "read",
-    description:
-      "Hover the mouse over an element (uid/selector + optional offsetX/offsetY) or page coordinates without clicking. " +
-      "Use to reveal menus/tooltips before snapshot or click.",
+    description: "Hover element (uid/selector) or coordinates without clicking.",
     inputSchema: {
       type: "object",
       properties: {
         uid: UID_PROP,
-        selector: {
-          type: "string",
-          description: "CSS selector of the element to hover.",
-        },
-        offsetX: {
-          type: "number",
-          description: "CSS pixel X offset from element top-left (requires selector).",
-        },
-        offsetY: {
-          type: "number",
-          description: "CSS pixel Y offset from element top-left (requires selector).",
-        },
-        x: {
-          type: "number",
-          description: "X coordinate (same shot/css space rules as click_at).",
-        },
-        y: {
-          type: "number",
-          description: "Y coordinate (same shot/css space rules as click_at).",
-        },
-        space: {
-          type: "string",
-          enum: ["shot", "css"],
-          description:
-            "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'css' = page CSS/viewport pixels.",
-        },
+        selector: { type: "string", description: "Target CSS selector." },
+        offsetX: { type: "number", description: "X offset (with selector)." },
+        offsetY: { type: "number", description: "Y offset (with selector)." },
+        x: { type: "number", description: "X coordinate." },
+        y: { type: "number", description: "Y coordinate." },
+        space: { type: "string", enum: ["shot", "css"], description: "'shot' (default) or 'css'." },
       },
     },
   },
@@ -656,22 +475,13 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "upload_file",
     tier: "write",
     description:
-      "Upload a local file into a file input (or click-triggered filechooser) located by uid or CSS selector. " +
-      "Only regular files (no directories, no symbolic links) inside the session workspace " +
-      "or the app downloads directory are accepted; any other path is rejected.",
+      "Upload local regular file (no symbolic links) inside session workspace or app downloads dir by uid or selector.",
     inputSchema: {
       type: "object",
       properties: {
         uid: UID_PROP,
-        selector: {
-          type: "string",
-          description: "CSS selector of the file input or upload button.",
-        },
-        path: {
-          type: "string",
-          description:
-            "Absolute local path of the file to upload (must resolve inside the session workspace or the app downloads directory; regular files only).",
-        },
+        selector: { type: "string", description: "File input/button CSS selector." },
+        path: { type: "string", description: "Absolute path inside session workspace or downloads." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["path"],
@@ -680,12 +490,11 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "press_key",
     tier: "write",
-    description:
-      "Press a key or key combination (e.g. Enter, Tab, Control+A, F5, ArrowDown).",
+    description: "Press key or combo (e.g. Enter, Control+A, F5).",
     inputSchema: {
       type: "object",
       properties: {
-        keys: { type: "string", description: "Key or combination to press." },
+        keys: { type: "string", description: "Key or combo." },
       },
       required: ["keys"],
     },
@@ -693,8 +502,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "scroll_to_text",
     tier: "write",
-    description:
-      "Scroll the first element containing the given text into view.",
+    description: "Scroll first element containing text into view.",
     inputSchema: {
       type: "object",
       properties: {
@@ -708,32 +516,18 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "take_screenshot",
     tier: "read",
     description:
-      "Capture target-page visual evidence (png/jpeg/webp) of the current page, full scrollable page, element by uid, or clip region; optionally save to an authorized filePath. Returns surface=page/offscreen plus env visibility and viewport diagnostics; builtin never falls back to host-desktop capturePage.",
+      "Capture target page/element/clip screenshot (returns surface=page/offscreen diagnostics; optionally save to authorized filePath).",
     inputSchema: {
       type: "object",
       properties: {
-        format: {
-          type: "string",
-          enum: ["png", "jpeg", "webp"],
-          description: "Image format (default jpeg unless inferred from filePath extension).",
-        },
-        quality: {
-          type: "number",
-          description: "Compression quality 0-100 for jpeg/webp (not applicable to png).",
-        },
-        fullPage: {
-          type: "boolean",
-          description: "Capture the full scrollable page instead of viewport only (default false).",
-        },
+        format: { type: "string", enum: ["png", "jpeg", "webp"], description: "Format (default jpeg)." },
+        quality: { type: "number", description: "Quality 0-100 (jpeg/webp)." },
+        fullPage: { type: "boolean", description: "Full scrollable page (default false)." },
         uid: UID_PROP,
-        filePath: {
-          type: "string",
-          description:
-            "Optional local path inside session workspace, downloads, or browser-payloads directory to save the screenshot directly to disk.",
-        },
+        filePath: { type: "string", description: "Authorized path (workspace/downloads/browser-payloads)." },
         clip: {
           type: "object",
-          description: "Optional clip region in CSS pixels.",
+          description: "Clip rect (CSS px).",
           properties: {
             x: { type: "number" },
             y: { type: "number" },
@@ -743,14 +537,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           },
           required: ["x", "y", "width", "height"],
         },
-        captureBeyondViewport: {
-          type: "boolean",
-          description: "Capture beyond the visible viewport via CDP (default false).",
-        },
-        fromSurface: {
-          type: "boolean",
-          description: "Set false for offscreen surface capture fallback when occluded.",
-        },
+        captureBeyondViewport: { type: "boolean", description: "Capture beyond viewport via CDP." },
+        fromSurface: { type: "boolean", description: "false = offscreen fallback." },
       },
     },
   },
@@ -758,34 +546,18 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "visual_compare",
     tier: "read",
     description:
-      "Compare current target-page pixels with an authorized baseline image. Returns match/different/dimension-mismatch, diffPixels/diffRatio and an optional red-pixel diff image. Use take_screenshot(filePath) to create a baseline; dimensions are never silently resized.",
+      "Compare current target pixels against baseline image (returns diffPixels/diffRatio and optional diff PNG).",
     inputSchema: {
       type: "object",
       properties: {
-        baselinePath: {
-          type: "string",
-          description: "Existing baseline image inside session workspace, downloads, or browser-payloads directory.",
-        },
-        filePath: {
-          type: "string",
-          description: "Optional authorized path for the generated PNG diff image.",
-        },
-        threshold: {
-          type: "number",
-          minimum: 0,
-          maximum: 1,
-          description: "Per-channel tolerance from 0 to 1 (default 0.1).",
-        },
-        maxDiffRatio: {
-          type: "number",
-          minimum: 0,
-          maximum: 1,
-          description: "Maximum accepted differing-pixel ratio (default 0).",
-        },
-        fullPage: { type: "boolean", description: "Compare a full-page capture (default false)." },
+        baselinePath: { type: "string", description: "Baseline image path." },
+        filePath: { type: "string", description: "Optional diff PNG output path." },
+        threshold: { type: "number", minimum: 0, maximum: 1, description: "Channel threshold 0..1 (default 0.1)." },
+        maxDiffRatio: { type: "number", minimum: 0, maximum: 1, description: "Max diff ratio (default 0)." },
+        fullPage: { type: "boolean", description: "Full page (default false)." },
         clip: {
           type: "object",
-          description: "Optional current-page clip region in CSS pixels; baseline must have the same dimensions.",
+          description: "Clip rect matching baseline.",
           properties: {
             x: { type: "number" },
             y: { type: "number" },
@@ -796,7 +568,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
           required: ["x", "y", "width", "height"],
         },
         captureBeyondViewport: { type: "boolean" },
-        fromSurface: { type: "boolean", description: "Set false for target-page offscreen capture when needed." },
+        fromSurface: { type: "boolean", description: "false = offscreen capture." },
       },
       required: ["baselinePath"],
     },
@@ -805,31 +577,23 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "evaluate_script",
     tier: "write",
     description:
-      "Evaluate JavaScript, or use mode:'dom-probe' for a bounded, valid-JSON read-only diagnostic of the main frame: visibleErrors, viewport, unique element selectors, rect/overflow matrix and key computed styles. dom-probe is mutually exclusive with custom script/args; custom scripts may pass args including { uid } DOM bindings. Oversized results (>4000 chars) are written to filePath and returned as structured {truncated:true, artifactId, filePath, preview}.",
+      "Evaluate JS, or mode:'dom-probe' for read-only DOM/layout JSON diagnostic. Results >4000 chars save to filePath.",
     inputSchema: {
       type: "object",
       properties: {
         mode: {
           type: "string",
           enum: ["dom-probe"],
-          description: "Use the built-in structured DOM diagnostic instead of a custom script (script then becomes optional).",
+          description: "DOM/layout JSON diagnostic (mutually exclusive with script/args).",
         },
-        selector: { type: "string", description: "dom-probe: optional CSS selector for the element geometry matrix." },
-        maxElements: { type: "integer", minimum: 1, maximum: 200, description: "dom-probe: maximum measured elements before output-budget pruning (default 20)." },
-        maxTextChars: { type: "integer", minimum: 40, maximum: 2000, description: "dom-probe: maximum text chars per element (default 160)." },
-        script: {
-          type: "string",
-          description: "JavaScript expression or function to evaluate (optional when mode='dom-probe').",
-        },
-        allowNavigation: {
-          type: "boolean",
-          description:
-            "When true, treat execution-context destruction caused by navigation/reload/micro-app remount as structured {navigated:true, url, title} instead of throwing (default false).",
-        },
+        selector: { type: "string", description: "dom-probe: CSS selector." },
+        maxElements: { type: "integer", minimum: 1, maximum: 200, description: "dom-probe max elements (default 20)." },
+        maxTextChars: { type: "integer", minimum: 40, maximum: 2000, description: "dom-probe max text/el (default 160)." },
+        script: { type: "string", description: "JS expression/function." },
+        allowNavigation: { type: "boolean", description: "Return {navigated:true,url,title} on nav (default false)." },
         args: {
           type: "array",
-          description:
-            "Optional arguments passed when script is a function; pass { uid: number } to inject live DOM elements resolved from the snapshot.",
+          description: "Function args; pass { uid } for snapshot DOM element.",
           items: {
             oneOf: [
               { type: "string" },
@@ -854,149 +618,73 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "get_console_errors",
     tier: "read",
-    description:
-      "Read recent console error entries from the current main-frame document by default (with navigationId/fromPreviousDocument markers). " +
-      "Set includePreviousDocument=true for history; omitted-history counts are stated in evidenceWarnings. URLs are stripped of query/hash and stack text is truncated. Safe summary export; does not require approval.",
+    description: "Read console error summary (strips query/hash; safe summary, no approval).",
     inputSchema: {
       type: "object",
       properties: {
-        since: {
-          type: "number",
-          description: "Only include entries with timestamp >= since (epoch ms).",
-        },
+        since: { type: "number", description: "Epoch ms filter." },
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        clear: {
-          type: "boolean",
-          description: "Clear console error/log buffers after reading (default false).",
-        },
+        clear: { type: "boolean", description: "Clear buffer after reading (default false)." },
       },
     },
   },
   {
     name: "get_network_errors",
     tier: "read",
-    description:
-      "Read recent network error entries (4xx/5xx/connection failures) from the builtin browser tab (with timestamps). URLs are stripped of query/hash. " +
-      "Safe summary export; does not require approval.",
+    description: "Read 4xx/5xx/network failure summary (strips query/hash; no approval).",
     inputSchema: {
       type: "object",
       properties: {
-        since: {
-          type: "number",
-          description: "Only include entries with timestamp >= since (epoch ms).",
-        },
-        methodExclude: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional HTTP methods to exclude (e.g. ['OPTIONS']).",
-        },
-        urlPattern: {
-          type: "string",
-          description: "Optional URL substring or *-wildcard filter.",
-        },
+        since: { type: "number", description: "Epoch ms filter." },
+        methodExclude: { type: "array", items: { type: "string" }, description: "Methods to exclude." },
+        urlPattern: { type: "string", description: "URL substring/*-wildcard." },
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        clear: {
-          type: "boolean",
-          description: "Clear network error/log buffers after reading (default false).",
-        },
+        clear: { type: "boolean", description: "Clear buffer after reading (default false)." },
       },
     },
   },
   {
     name: "clear_console",
     tier: "read",
-    description:
-      "Clear console and/or network capture buffers of the current builtin browser tab to establish a clean baseline before an interaction.",
+    description: "Clear console/network capture buffers.",
     inputSchema: {
       type: "object",
       properties: {
-        target: {
-          type: "string",
-          enum: ["console", "network", "all"],
-          description: "Which buffer to clear (default 'all').",
-        },
+        target: { type: "string", enum: ["console", "network", "all"], description: "Buffer to clear (default 'all')." },
       },
     },
   },
   {
     name: "get_console",
     tier: "inspect",
-    description:
-      "Read the current document console by default; includePreviousDocument=true opts into history marked by navigationId/fromPreviousDocument. Inspect-tier: default asks approval; auto/yolo approve. " +
-      "Sensitive URL query params and auth headers are masked before returning. " +
-      "Oversized results are written to a local file and returned as a head excerpt plus the file path.",
+    description: "Read console logs (inspect-tier; masks secrets; oversized results save to file).",
     inputSchema: {
       type: "object",
       properties: {
-        limit: {
-          type: "number",
-          description: "Maximum entries to return (default 100, max 300).",
-        },
-        since: {
-          type: "number",
-          description: "Only include entries with timestamp >= since (epoch ms).",
-        },
-        level: {
-          type: "string",
-          enum: ["log", "info", "warn", "error", "debug"],
-          description: "Optional console level filter.",
-        },
+        limit: { type: "number", description: "Max entries (default 100, max 300)." },
+        since: { type: "number", description: "Epoch ms filter." },
+        level: { type: "string", enum: ["log", "info", "warn", "error", "debug"], description: "Level filter." },
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        clear: {
-          type: "boolean",
-          description: "Clear console buffer after reading (default false).",
-        },
-        resolveSourceMaps: {
-          type: "boolean",
-          description: "Resolve minified JS stack frames/locations via same-origin or inline SourceMap v3 when available (default false).",
-        },
+        clear: { type: "boolean", description: "Clear after reading (default false)." },
+        resolveSourceMaps: { type: "boolean", description: "Resolve SourceMap v3 frames (default false)." },
       },
     },
   },
   {
     name: "get_network",
     tier: "inspect",
-    description:
-      "Read current main-frame document network evidence by default (latest 100 returned); pass includePreviousDocument=true for cross-navigation history (up to 1000 buffered entries, with navigationId/fromPreviousDocument markers and cross-origin filtering warnings). Inspect-tier: default asks approval; auto/yolo approve. " +
-      "Set includeBody=true to fetch response bodies still available in the buffer via CDP Network.getResponseBody. " +
-      "Sites in the user's devtools whitelist (settings) skip approval, including includeBody. " +
-      "Sensitive URL query params and Authorization/Cookie/Set-Cookie headers are masked. " +
-      "Oversized results are written to a local file and returned as a head excerpt plus the file path.",
+    description: "Read network traffic log (default 100, up to 1000 history; inspect-tier unless whitelisted).",
     inputSchema: {
       type: "object",
       properties: {
-        limit: {
-          type: "number",
-          description: "Maximum entries to return (default 100, max 1000).",
-        },
-        since: {
-          type: "number",
-          description: "Only include requests with timestamp >= since (epoch ms).",
-        },
-        method: {
-          type: "string",
-          description: "Optional HTTP method filter (e.g. GET, POST).",
-        },
-        urlPattern: {
-          type: "string",
-          description: "Optional URL substring or *-wildcard filter.",
-        },
-        resourceTypes: {
-          type: "array",
-          items: { type: "string" },
-          description:
-            "Optional resource types filter (e.g. ['xhr', 'fetch', 'document', 'script']).",
-        },
+        limit: { type: "number", description: "Max entries (default 100, max 1000)." },
+        since: { type: "number", description: "Epoch ms filter." },
+        method: { type: "string", description: "HTTP method filter." },
+        urlPattern: { type: "string", description: "URL substring/*-wildcard." },
+        resourceTypes: { type: "array", items: { type: "string" }, description: "Resource types (xhr, fetch, ...)." },
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        includeBody: {
-          type: "boolean",
-          description:
-            "Fetch response bodies for buffered requests (default false).",
-        },
-        clear: {
-          type: "boolean",
-          description: "Clear network buffer after reading (default false).",
-        },
+        includeBody: { type: "boolean", description: "Include buffered response bodies (default false)." },
+        clear: { type: "boolean", description: "Clear after reading (default false)." },
       },
     },
   },
@@ -1004,68 +692,37 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "get_storage",
     tier: "inspect",
     description:
-      "Read localStorage, sessionStorage, cookies (including HttpOnly), or IndexedDB (databases/stores/keys, or record values) of the current page via CDP. " +
-      "Default returns key names and sizes only. Pass keys[] or prefix to select keys. " +
-      "values=true requires non-empty keys[] or prefix (and dbName+storeName for indexeddb) and is ALWAYS approved per call unless the site is in the user's devtools whitelist (settings). " +
-      "Whitelisted-site approved key values are returned unmasked.",
+      "Read localStorage/sessionStorage/cookies/IndexedDB keys & sizes; values=true requires keys[] or prefix (+dbName+storeName for indexeddb).",
     inputSchema: {
       type: "object",
       properties: {
         storageType: {
           type: "string",
           enum: ["local", "session", "cookies", "indexeddb"],
-          description:
-            "Storage backend: 'local' (localStorage, default), 'session' (sessionStorage), 'cookies' (includes HttpOnly cookies via CDP), or 'indexeddb' (CDP IndexedDB inspection).",
+          description: "Backend (default 'local').",
         },
-        dbName: {
-          type: "string",
-          description: "IndexedDB database name (only for storageType='indexeddb'; omit to list databases & object stores).",
-        },
-        storeName: {
-          type: "string",
-          description: "IndexedDB object store name (only for storageType='indexeddb'; requires dbName).",
-        },
-        keys: {
-          type: "array",
-          items: { type: "string" },
-          description:
-            "Optional explicit storage key names to read. Required (or prefix) when values=true.",
-        },
-        prefix: {
-          type: "string",
-          description:
-            "Optional key prefix filter (e.g. 'pmd.'). When values=true, all matching keys are presented together in one approval.",
-        },
-        values: {
-          type: "boolean",
-          description:
-            "Also return values (default false). values=true requires keys[] or prefix; per-call approval in every permission mode unless the site is in the user's devtools whitelist.",
-        },
+        dbName: { type: "string", description: "IndexedDB database." },
+        storeName: { type: "string", description: "IndexedDB object store." },
+        keys: { type: "array", items: { type: "string" }, description: "Explicit key names." },
+        prefix: { type: "string", description: "Key prefix filter." },
+        values: { type: "boolean", description: "Return values (default false; per-call approval unless whitelisted)." },
       },
     },
   },
   {
     name: "list_pages",
     tier: "read",
-    description:
-      'List pages of this session by pageId (url, title, active, owned, origin, owner): managed browser tabs (origin="browser", owner="self"|"unclaimed"), ' +
-      'CDP-attached desktop app windows (origin="app", with app label), or builtin tabs (origin="builtin", with tabId/ready). No global index.',
+    description: "List session pages by pageId (url, title, active, owned, origin, owner). No global index.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "select_page",
     tier: "read",
-    description:
-      "Select a page by pageId from list_pages as the target of subsequent tools. " +
-      "Managed/everyday: adopts the page (adopted pages are never closed on session release; pages created by this session are). " +
-      "Builtin: switches the CDP action target only, never the user-visible tab.",
+    description: "Select target page by pageId from list_pages.",
     inputSchema: {
       type: "object",
       properties: {
-        pageId: {
-          type: "string",
-          description: "Stable opaque page id from list_pages.",
-        },
+        pageId: { type: "string", description: "pageId from list_pages." },
       },
       required: ["pageId"],
     },
@@ -1074,99 +731,45 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "mock_route",
     tier: "write",
     description:
-      "Intercept matching HTTP requests with up to 1MiB static bodies (body/bodyBase64/bodyPath, 8MiB session cap), sequenced/delayed (0..30000ms)/held responses, binary, or real-response-patched data. Use batch:[...] for one-approval multi-rule setup and hold:true plus set_mock_enabled(releasePending:true) for deterministic loading-state tests. " +
-      "Matches URL/path/wildcard plus optional method, request headers/body and resource type. " +
-      "Returns a ruleId for list_mocks, set_mock_enabled and clear_mocks; scope defaults to 'page' (active tab only, NOT applied to tabs opened later via new_page — pass scope:'session' to apply across all tabs in this session). " +
-      "Static responses apply without approval in auto/yolo; rules using fetchReal (credential-bearing replay) or a Set-Cookie response header always require per-call approval. " +
-      "While any rule exists the page is routed through one interceptor handler: non-matching requests pass through, HTTP cache for the page is disabled, and each request costs about 1-2ms extra.",
+      "Intercept HTTP (static/sequence/delay/hold/fetchReal; <=1MiB/step, 8MiB/session; default scope:'page').",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        ruleId: {
-          type: "string",
-          maxLength: MOCK_ROUTE_LIMITS.ruleIdMaxChars,
-          description: "Optional stable rule id (letters, digits, '_' and '-'). Reusing it replaces that rule.",
-        },
+        ruleId: { type: "string", maxLength: MOCK_ROUTE_LIMITS.ruleIdMaxChars, description: "Rule id." },
         urlPattern: {
           type: "string",
           maxLength: MOCK_ROUTE_LIMITS.urlPatternMaxChars,
           description:
-            "Absolute http(s) URL, path starting with /, or wildcard pattern starting with *. " +
-            "'*' matches any characters including '/'; consecutive '*s' are equivalent to one. " +
-            "A path containing '?' also matches the query string. Regex (/.../) is no longer supported. " +
-            "Patterns that are neither absolute URLs, nor /paths, nor *-wildcards are rejected.",
+            "URL, /path, or wildcard starting with * (regex /.../ no longer supported; invalid patterns rejected).",
         },
-        method: {
-          type: "string",
-          enum: [...MOCK_METHODS],
-          description: "Optional HTTP method filter.",
-        },
-        requestHeaders: {
-          type: "object",
-          additionalProperties: { type: "string" },
-          maxProperties: MOCK_ROUTE_LIMITS.headerMaxCount,
-          description: "Optional exact request-header filters (names are case-insensitive).",
-        },
-        requestBody: {
-          type: "string",
-          maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars,
-          description: "Optional exact request-body filter.",
-        },
-        requestBodyContains: {
-          type: "string",
-          maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars,
-          description: "Optional request-body substring, e.g. a GraphQL operationName.",
-        },
-        resourceType: {
-          type: "string",
-          maxLength: 32,
-          description: "Optional Playwright resource type such as document, xhr, fetch, image.",
-        },
+        method: { type: "string", enum: [...MOCK_METHODS] },
+        requestHeaders: HEADER_MAP_SCHEMA,
+        requestBody: { type: "string", maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars },
+        requestBodyContains: { type: "string", maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars },
+        resourceType: { type: "string", maxLength: 32 },
         ...MOCK_RESPONSE_STEP_PROPERTIES,
-        fetchReal: {
-          type: "boolean",
-          description:
-            "Fetch the real response and patch only supplied status/header/body fields. " +
-            "The real request is re-sent once per matched request (any method). " +
-            "Responses above 8MB with a content-length header, and event-stream responses, are rejected.",
-        },
-        times: {
-          type: "integer",
-          minimum: 1,
-          maximum: MOCK_ROUTE_LIMITS.timesMax,
-          description: "Disable automatically after this many matched requests.",
-        },
+        fetchReal: { type: "boolean", description: "Fetch real response with cookies (<=8MB, no SSE) and patch." },
+        times: { type: "integer", minimum: 1, maximum: MOCK_ROUTE_LIMITS.timesMax },
         sequence: {
           type: "array",
           minItems: 1,
           maxItems: MOCK_ROUTE_LIMITS.sequenceMaxLength,
-          description: "Ordered responses; the last step repeats when exhausted. Cannot be combined with single-step response fields.",
-          items: { type: "object", additionalProperties: false, properties: MOCK_RESPONSE_STEP_PROPERTIES },
+          description: "Step list (last repeats; omit single-step response fields).",
+          items: { type: "object", additionalProperties: false, properties: MOCK_SEQUENCE_STEP_PROPERTIES },
         },
         batch: {
           type: "array",
           minItems: 1,
           maxItems: MOCK_ROUTE_LIMITS.batchMaxLength,
-          description: "Register multiple rules in one call/approval. Each item accepts the same fields as a single mock_route call (without batch/waitForHit).",
-          items: { type: "object" },
+          description: "Multiple rules (no nested batch/waitForHit; omit top-level rule fields).",
+          items: {
+            oneOf: [{ type: "object", properties: { urlPattern: { type: "string" } }, required: ["urlPattern"] }],
+          },
         },
-        scope: {
-          type: "string",
-          enum: ["page", "session"],
-          description: "Rule lifetime scope: 'page' (default, cleared on tab switch) or 'session' (survives across tabs/popups in this session).",
-        },
-        waitForHit: {
-          type: "boolean",
-          description:
-            "Wait for at least one matching request before returning (default false; holds session lock while waiting—only use for self-triggered/external traffic).",
-        },
-        timeoutMs: {
-          type: "integer",
-          minimum: 1,
-          maximum: 60000,
-          description: "Timeout in ms when waitForHit=true (default 10000).",
-        },
+        scope: { type: "string", enum: ["page", "session"] },
+        waitForHit: { type: "boolean", description: "Wait for first hit (holds session lock)." },
+        timeoutMs: { type: "integer", minimum: 1, maximum: 60000, description: "waitForHit timeout ms (default 10000)." },
       },
       anyOf: [{ required: ["urlPattern"] }, { required: ["batch"] }],
     },
@@ -1174,21 +777,20 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "list_mocks",
     tier: "read",
-    description:
-      "List this session's live mock rules with match/response configuration, enabled state, sequence progress and hit counts. Does not read page data.",
+    description: "List active session mock rules and hit counts.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
   },
   {
     name: "set_mock_enabled",
     tier: "write",
-    description: "Pause/resume one mock rule, or release hold:true responses with releasePending=true without changing enabled state.",
+    description: "Pause/resume mock rule or releasePending held responses.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        ruleId: { type: "string", description: "Rule id returned by mock_route/list_mocks." },
-        enabled: { type: "boolean", description: "true to resume, false to pause and pass requests through." },
-        releasePending: { type: "boolean", description: "Release all responses currently held by hold:true (default false)." },
+        ruleId: { type: "string", description: "Rule id." },
+        enabled: { type: "boolean", description: "Resume (true) or pause (false)." },
+        releasePending: { type: "boolean", description: "Release held responses." },
       },
       required: ["ruleId"],
     },
@@ -1196,13 +798,12 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "clear_mocks",
     tier: "write",
-    description:
-      "Remove all mock routes registered by this session, or only the rule identified by ruleId. Uses the original page and handler and reports failures.",
+    description: "Remove mock rule(s) registered by this session.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        ruleId: { type: "string", description: "Optional rule id to remove; omit to clear all session rules." },
+        ruleId: { type: "string", description: "Rule id (omit to clear all)." },
       },
     },
   },

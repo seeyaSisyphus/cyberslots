@@ -18,12 +18,15 @@ vi.mock("electron", () => ({
 function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
   const capturePage = vi.fn();
   const enableDeviceEmulation = vi.fn();
+  const disableDeviceEmulation = vi.fn();
+  const reapplyGroupViewport = vi.fn();
   const wc = {
     id: 7,
     isDestroyed: () => false,
     getURL: () => "https://a.example/",
     capturePage,
     enableDeviceEmulation,
+    disableDeviceEmulation,
     setBackgroundThrottling: vi.fn(),
   };
   const view = {
@@ -62,9 +65,10 @@ function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
     markAgentInput: vi.fn(),
     getWin: () => null,
     captureFlags: vi.fn(),
+    reapplyGroupViewport,
   } as unknown as WebAgentBridgeEnv;
   host = new WebAgentBridgeHost(env);
-  return { host, capturePage, enableDeviceEmulation, sent, wc, g, tab, view };
+  return { host, capturePage, enableDeviceEmulation, disableDeviceEmulation, reapplyGroupViewport, sent, wc, g, tab, view };
 }
 
 describe("WebAgentBridgeHost 目标页截图证据", () => {
@@ -153,5 +157,29 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     // 面板展开（bounds > 0）且宿主窗口可见 → visible 为 true
     h.view.getBounds = () => ({ x: 100, y: 80, width: 1200, height: 800 });
     expect(h.host.agentListTargets()[0]?.visible).toBe(true);
+  });
+
+  it("agentClearViewportOverride 取消后台 agent tab pinned 并回默认 1280×800，前台/user tab 取消 deviceEmulation 并重放组预设", () => {
+    const bg = harness("agent");
+    bg.host.agentSetBackgroundViewport("s1", "tab-1", 390, 844, { mobile: true, pinned: true });
+    expect(bg.host.hasPinnedViewport(bg.tab)).toBe(true);
+    bg.enableDeviceEmulation.mockClear();
+
+    bg.host.agentClearViewportOverride("s1", "tab-1");
+    expect(bg.host.hasPinnedViewport(bg.tab)).toBe(false);
+    expect(bg.tab.agentViewport).toEqual({ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    expect(bg.enableDeviceEmulation).toHaveBeenCalledWith(expect.objectContaining({
+      screenPosition: "desktop",
+      viewSize: { width: 1280, height: 800 },
+    }));
+
+    const fg = harness("user");
+    fg.host.agentSetBackgroundViewport("s1", "tab-1", 390, 844, { pinned: true });
+    expect(fg.host.hasPinnedViewport(fg.tab)).toBe(true);
+    fg.host.agentClearViewportOverride("s1", "tab-1");
+    expect(fg.host.hasPinnedViewport(fg.tab)).toBe(false);
+    expect(fg.tab.agentViewport).toBeUndefined();
+    expect(fg.disableDeviceEmulation).toHaveBeenCalledTimes(1);
+    expect(fg.reapplyGroupViewport).toHaveBeenCalledWith(fg.g);
   });
 });

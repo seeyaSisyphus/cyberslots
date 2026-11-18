@@ -5,6 +5,7 @@
  */
 
 import type { CDPSession, Page } from "playwright-core";
+import { BUDGET } from "./budget";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -106,42 +107,41 @@ export const EMULATE_TOOL_DEF: BrowserToolDef = {
   name: "emulate",
   tier: "write",
   description:
-    "Emulate device and environment conditions on the current page: CSS media features (colorScheme, forcedColors, prefersContrast, prefersReducedMotion), network throttling preset, CPU slowdown, geolocation, userAgent, extraHttpHeaders, viewport, touch, and screen orientation.",
+    "Emulate CSS media features, network/CPU throttling, geolocation, userAgent, headers, viewport, touch, or orientation; use reset to clear overrides.",
   inputSchema: {
     type: "object",
     properties: {
       colorScheme: {
         type: "string",
         enum: ["dark", "light", "auto"],
-        description: "Emulate prefers-color-scheme; 'auto' resets the override.",
+        description: "'auto' resets.",
       },
       forcedColors: {
         type: "string",
         enum: ["active", "none", "auto"],
-        description: "Emulate forced-colors media feature; 'auto' resets.",
+        description: "'auto' resets.",
       },
       prefersContrast: {
         type: "string",
         enum: ["more", "less", "custom", "no-preference", "auto"],
-        description: "Emulate prefers-contrast media feature; 'auto' resets.",
+        description: "'auto' resets.",
       },
       prefersReducedMotion: {
         type: "string",
         enum: ["reduce", "no-preference", "auto"],
-        description: "Emulate prefers-reduced-motion media feature; 'auto' resets.",
+        description: "'auto' resets.",
       },
       networkConditions: {
         type: "string",
         enum: ["No emulation", "Offline", "Slow 3G", "Fast 3G", "Slow 4G", "Fast 4G", "none"],
-        description: "Emulate network throttling preset or disable with 'No emulation'/'none'.",
+        description: "Network preset ('none' resets).",
       },
       cpuThrottlingRate: {
         type: "number",
-        description: "CPU slowdown factor (1 disables throttling, max 20).",
+        description: "1..20 (1 resets).",
       },
       geolocation: {
-        type: ["object", "null"],
-        description: "Override geolocation coordinates, or null to clear.",
+        type: "object",
         properties: {
           latitude: { type: "number" },
           longitude: { type: "number" },
@@ -151,17 +151,14 @@ export const EMULATE_TOOL_DEF: BrowserToolDef = {
         additionalProperties: false,
       },
       userAgent: {
-        type: ["string", "null"],
-        description: "Override navigator/HTTP User-Agent, or null/empty string to restore.",
+        type: "string",
       },
       extraHttpHeaders: {
-        type: ["object", "null"],
-        description: "Extra HTTP headers to send with every page request, or null to clear.",
-        additionalProperties: { type: "string" },
+        oneOf: [{ type: "object", additionalProperties: { type: "string" } }],
+        description: 'Extra request headers {"Name":"value"}.',
       },
       viewport: {
-        type: ["object", "null"],
-        description: "Resize/emulate viewport dimensions & device properties, or null to clear.",
+        type: "object",
         properties: {
           width: { type: "integer" },
           height: { type: "integer" },
@@ -175,11 +172,17 @@ export const EMULATE_TOOL_DEF: BrowserToolDef = {
       },
       hasTouch: {
         type: "boolean",
-        description: "Enable or disable touch input emulation.",
       },
       isLandscape: {
         type: "boolean",
-        description: "Emulate landscape screen orientation when true, portrait when false.",
+      },
+      reset: {
+        type: "array",
+        items: {
+          type: "string",
+          enum: ["geolocation", "userAgent", "extraHttpHeaders", "viewport", "all"],
+        },
+        description: "Clear specified overrides.",
       },
     },
     additionalProperties: false,
@@ -199,7 +202,16 @@ const EMULATE_KEYS = [
   "viewport",
   "hasTouch",
   "isLandscape",
+  "reset",
 ] as const;
+
+const RESETTABLE_KEYS = new Set([
+  "geolocation",
+  "userAgent",
+  "extraHttpHeaders",
+  "viewport",
+  "all",
+]);
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -339,6 +351,16 @@ export function validateEmulateArgs(args: Record<string, unknown>): string | und
       return "top-level isLandscape 与 viewport.isLandscape 冲突";
     }
   }
+  if (args.reset !== undefined) {
+    if (!Array.isArray(args.reset) || args.reset.length === 0) {
+      return "reset 需为非空数组";
+    }
+    for (const key of args.reset) {
+      if (typeof key !== "string" || !RESETTABLE_KEYS.has(key)) {
+        return "reset 仅支持 geolocation/userAgent/extraHttpHeaders/viewport/all";
+      }
+    }
+  }
   return validateGeoAndHeaders(args);
 }
 
@@ -373,6 +395,9 @@ export function summarizeEmulateArgs(args: Record<string, unknown>): string {
   }
   if (args.hasTouch !== undefined) parts.push(`touch=${String(args.hasTouch)}`);
   if (args.isLandscape !== undefined) parts.push(`landscape=${String(args.isLandscape)}`);
+  if (Array.isArray(args.reset) && args.reset.length > 0) {
+    parts.push(`reset=[${args.reset.map(String).join(",")}]`);
+  }
   return parts.join(" ");
 }
 
@@ -386,7 +411,7 @@ export interface EmulateToolHost {
   ) => Promise<void>;
   isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
   applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRef, page: Page) => void;
-  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void;
+  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void | Promise<void>;
 }
 
 function buildMediaFeatures(state: EmulationState): Array<{ name: string; value: string }> {
@@ -410,20 +435,30 @@ export async function runEmulateTool(
   const cdp = await h.cdpSession(ref, page);
   const state: EmulationState = (ref.emulation ??= {});
   const applied: string[] = [];
+  const resetSet = new Set(Array.isArray(args.reset) ? args.reset.map(String) : []);
+  const resetAll = resetSet.has("all");
 
-  // 1) CSS Media Features（按属性增量合并，'auto' 清除对应项）
+  // 1) CSS Media Features（按属性增量合并，'auto' 或 reset:['all'] 清除对应项）
   let mediaDirty = false;
   if (args.colorScheme !== undefined) {
     if (args.colorScheme === "auto") delete state.colorScheme;
     else state.colorScheme = args.colorScheme as "dark" | "light";
     mediaDirty = true;
     applied.push(`colorScheme=${String(args.colorScheme)}`);
+  } else if (resetAll && state.colorScheme !== undefined) {
+    delete state.colorScheme;
+    mediaDirty = true;
+    applied.push("colorScheme=auto");
   }
   if (args.forcedColors !== undefined) {
     if (args.forcedColors === "auto") delete state.forcedColors;
     else state.forcedColors = args.forcedColors as "active" | "none";
     mediaDirty = true;
     applied.push(`forcedColors=${String(args.forcedColors)}`);
+  } else if (resetAll && state.forcedColors !== undefined) {
+    delete state.forcedColors;
+    mediaDirty = true;
+    applied.push("forcedColors=auto");
   }
   if (args.prefersContrast !== undefined) {
     if (args.prefersContrast === "auto") delete state.prefersContrast;
@@ -436,12 +471,20 @@ export async function runEmulateTool(
     }
     mediaDirty = true;
     applied.push(`prefersContrast=${String(args.prefersContrast)}`);
+  } else if (resetAll && state.prefersContrast !== undefined) {
+    delete state.prefersContrast;
+    mediaDirty = true;
+    applied.push("prefersContrast=auto");
   }
   if (args.prefersReducedMotion !== undefined) {
     if (args.prefersReducedMotion === "auto") delete state.prefersReducedMotion;
     else state.prefersReducedMotion = args.prefersReducedMotion as "reduce" | "no-preference";
     mediaDirty = true;
     applied.push(`prefersReducedMotion=${String(args.prefersReducedMotion)}`);
+  } else if (resetAll && state.prefersReducedMotion !== undefined) {
+    delete state.prefersReducedMotion;
+    mediaDirty = true;
+    applied.push("prefersReducedMotion=auto");
   }
   if (mediaDirty) {
     await cdp.send("Emulation.setEmulatedMedia", {
@@ -450,8 +493,11 @@ export async function runEmulateTool(
   }
 
   // 2) Network Conditions
-  if (args.networkConditions !== undefined) {
-    const presetName = normalizeNetworkPreset(args.networkConditions)!;
+  if (args.networkConditions !== undefined || (resetAll && state.networkConditions !== undefined)) {
+    const presetName =
+      args.networkConditions !== undefined
+        ? normalizeNetworkPreset(args.networkConditions)!
+        : "No emulation";
     const preset = NETWORK_PRESETS[presetName];
     await cdp.send("Network.enable").catch(() => undefined);
     await cdp.send("Network.emulateNetworkConditions", preset);
@@ -461,34 +507,33 @@ export async function runEmulateTool(
   }
 
   // 3) CPU Throttling
-  if (typeof args.cpuThrottlingRate === "number") {
-    await cdp.send("Emulation.setCPUThrottlingRate", { rate: args.cpuThrottlingRate });
-    if (args.cpuThrottlingRate === 1) delete state.cpuThrottlingRate;
-    else state.cpuThrottlingRate = args.cpuThrottlingRate;
-    applied.push(`cpuThrottlingRate=${args.cpuThrottlingRate}`);
+  if (typeof args.cpuThrottlingRate === "number" || (resetAll && state.cpuThrottlingRate !== undefined)) {
+    const rate = typeof args.cpuThrottlingRate === "number" ? args.cpuThrottlingRate : 1;
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate });
+    if (rate === 1) delete state.cpuThrottlingRate;
+    else state.cpuThrottlingRate = rate;
+    applied.push(`cpuThrottlingRate=${rate}`);
   }
 
   // 4) Geolocation
-  if (args.geolocation !== undefined) {
-    if (args.geolocation === null) {
-      await cdp.send("Emulation.clearGeolocationOverride");
-      delete state.geolocation;
-      applied.push("geolocation=cleared");
-    } else {
-      const g = args.geolocation as { latitude: number; longitude: number; accuracy?: number };
-      const geo = {
-        latitude: g.latitude,
-        longitude: g.longitude,
-        accuracy: g.accuracy ?? 100,
-      };
-      await cdp.send("Emulation.setGeolocationOverride", geo);
-      state.geolocation = geo;
-      applied.push(`geolocation=(${geo.latitude}, ${geo.longitude})`);
-    }
+  if (args.geolocation === null || (args.geolocation === undefined && (resetAll || resetSet.has("geolocation")))) {
+    await cdp.send("Emulation.clearGeolocationOverride");
+    delete state.geolocation;
+    applied.push("geolocation=cleared");
+  } else if (args.geolocation !== undefined) {
+    const g = args.geolocation as { latitude: number; longitude: number; accuracy?: number };
+    const geo = {
+      latitude: g.latitude,
+      longitude: g.longitude,
+      accuracy: g.accuracy ?? 100,
+    };
+    await cdp.send("Emulation.setGeolocationOverride", geo);
+    state.geolocation = geo;
+    applied.push(`geolocation=(${geo.latitude}, ${geo.longitude})`);
   }
 
   // 5) User-Agent
-  if (args.userAgent !== undefined) {
+  if (args.userAgent !== undefined || resetAll || resetSet.has("userAgent")) {
     const ua = typeof args.userAgent === "string" ? args.userAgent : "";
     await cdp.send("Emulation.setUserAgentOverride", { userAgent: ua });
     if (!ua) {
@@ -501,7 +546,7 @@ export async function runEmulateTool(
   }
 
   // 6) Extra HTTP Headers（回执与日志仅记录 header 名，绝不回显/落盘 header 值）
-  if (args.extraHttpHeaders !== undefined) {
+  if (args.extraHttpHeaders !== undefined || resetAll || resetSet.has("extraHttpHeaders")) {
     const headers = isPlainRecord(args.extraHttpHeaders)
       ? (args.extraHttpHeaders as Record<string, string>)
       : {};
@@ -524,7 +569,9 @@ export async function runEmulateTool(
       ? vpRaw.hasTouch
       : typeof args.hasTouch === "boolean"
         ? args.hasTouch
-        : undefined;
+        : resetAll && state.hasTouch !== undefined
+          ? false
+          : undefined;
   const effectiveLandscape =
     isPlainRecord(vpRaw) && typeof vpRaw.isLandscape === "boolean"
       ? vpRaw.isLandscape
@@ -532,9 +579,10 @@ export async function runEmulateTool(
         ? args.isLandscape
         : undefined;
 
-  if (vpRaw === null) {
+  if (vpRaw === null || (vpRaw === undefined && (resetAll || resetSet.has("viewport")))) {
     delete state.viewport;
-    h.clearViewportOverride?.(sessionId, ref, page);
+    delete state.isLandscape;
+    await h.clearViewportOverride?.(sessionId, ref, page);
     if (h.isBackgroundAgentPage(sessionId, ref, page)) {
       // 内置后台 0×0 标签页清除手动视口后必须恢复后台虚拟视口，避免回退成 0×0 假黑屏。
       h.applyBuiltinBackgroundViewport(sessionId, ref, page);
@@ -551,6 +599,7 @@ export async function runEmulateTool(
         : {}),
       ...(typeof vpRaw.mobile === "boolean" ? { mobile: vpRaw.mobile } : {}),
     };
+    delete state.isLandscape;
     await h.setPageViewport(sessionId, ref, page, vpOpts);
     state.viewport = vpOpts;
     applied.push(`viewport=${vpOpts.width}x${vpOpts.height}`);
@@ -561,7 +610,11 @@ export async function runEmulateTool(
       enabled: effectiveTouch,
       maxTouchPoints: effectiveTouch ? 5 : 1,
     });
-    state.hasTouch = effectiveTouch;
+    if (!effectiveTouch && resetAll && args.hasTouch === undefined && !isPlainRecord(vpRaw)) {
+      delete state.hasTouch;
+    } else {
+      state.hasTouch = effectiveTouch;
+    }
     applied.push(`hasTouch=${effectiveTouch}`);
   }
 
@@ -569,9 +622,13 @@ export async function runEmulateTool(
     const orientation = effectiveLandscape
       ? ({ type: "landscapePrimary", angle: 90 } as const)
       : ({ type: "portraitPrimary", angle: 0 } as const);
-    const size = page.viewportSize?.() ?? state.viewport;
+    const vpSize = page.viewportSize?.();
+    const size =
+      (vpSize && vpSize.width > 0 && vpSize.height > 0 ? vpSize : undefined) ??
+      state.viewport ??
+      (h.isBackgroundAgentPage(sessionId, ref, page) ? BUDGET.viewport : undefined);
     if (size && size.width > 0 && size.height > 0) {
-      await cdp
+      const ok = await cdp
         .send("Emulation.setDeviceMetricsOverride", {
           width: size.width,
           height: size.height,
@@ -579,10 +636,16 @@ export async function runEmulateTool(
           mobile: state.viewport?.mobile ?? false,
           screenOrientation: orientation,
         })
-        .catch(() => undefined);
+        .then(() => true)
+        .catch(() => false);
+      if (ok) {
+        state.isLandscape = effectiveLandscape;
+        applied.push(`isLandscape=${effectiveLandscape}`);
+      }
     }
-    state.isLandscape = effectiveLandscape;
-    applied.push(`isLandscape=${effectiveLandscape}`);
+    if (applied.length === 0) {
+      return textResult("当前页视口尺寸未知，无法单独应用 isLandscape", true);
+    }
   }
 
   return textResult(`已应用仿真设置：${applied.join("、")}`);

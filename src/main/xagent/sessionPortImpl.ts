@@ -102,8 +102,8 @@ export function createXAgentSessionPort(
     linkChanges(parentSessionId: string, childSessionId: string): void {
       sessions.linkChanges(parentSessionId, childSessionId);
     },
-    absorbChanges(parentSessionId: string, childSessionId: string): void {
-      sessions.absorbChanges(parentSessionId, childSessionId);
+    absorbChanges(parentSessionId: string, childSessionId: string): void | Promise<void> {
+      return sessions.absorbChanges(parentSessionId, childSessionId);
     },
     estimateCostUsd(
       sessionId: string,

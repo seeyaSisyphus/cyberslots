@@ -83,26 +83,24 @@ export interface ScreencastToolHost {
 export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
   name: "screencast_start",
   tier: "write",
-  description:
-    "Start recording the current browser page into buffered frames (using CDP screencast with offscreen fallback). Call screencast_stop to export the video or interactive replay.",
+  description: "Start recording buffered page frames until screencast_stop.",
   inputSchema: {
     type: "object",
     properties: {
       format: {
         type: "string",
         enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
-        description:
-          "Export format: 'frames' is recommended for agent visual assertions (individual JPEGs + framePaths[] + manifest); 'png' exports a direct lossless snapshot frame; 'html' is an offline player (default); 'mjpeg', 'mp4'/'webm' are also available. Every stop returns firstFramePath/lastFramePath/sampleFramePath.",
+        description: "'frames' (JPEGs+manifest), 'png', 'html' (default), 'mjpeg', 'mp4', 'webm'.",
       },
       filePath: {
         type: "string",
-        description: "Optional output path inside workspace, downloads, or browser payload dir.",
+        description: "Output path inside workspace, downloads, or browser payloads dir.",
       },
-      maxWidth: { type: "integer", minimum: 160, maximum: 3840, description: "Max frame width (default 1280)." },
-      maxHeight: { type: "integer", minimum: 120, maximum: 2160, description: "Max frame height (default 800)." },
-      quality: { type: "integer", minimum: 10, maximum: 100, description: "JPEG frame quality 10-100 (default 70)." },
-      intervalMs: { type: "integer", minimum: 50, maximum: 5000, description: "Minimum ms between frames (default 200)." },
-      showOverlay: { type: "boolean", description: "Render visual action highlights during recording (default true)." },
+      maxWidth: { type: "integer", minimum: 160, maximum: 3840, description: "Max width (default 1280)." },
+      maxHeight: { type: "integer", minimum: 120, maximum: 2160, description: "Max height (default 800)." },
+      quality: { type: "integer", minimum: 10, maximum: 100, description: "JPEG quality 10-100 (default 70)." },
+      intervalMs: { type: "integer", minimum: 50, maximum: 5000, description: "Min ms/frame (default 200)." },
+      showOverlay: { type: "boolean", description: "Highlight actions (default true)." },
     },
   },
 };
@@ -111,18 +109,18 @@ export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
   name: "screencast_stop",
   tier: "write",
   description:
-    "Stop recording and export video/replay/frames. Returns firstFramePath, lastFramePath and sampleFramePath (last frame) for immediate agent inspection—no MJPEG multipart parsing needed.",
+    "Stop recording and export frames/video/replay (returns firstFramePath, lastFramePath, sampleFramePath).",
   inputSchema: {
     type: "object",
     properties: {
       filePath: {
         type: "string",
-        description: "Optional output file/directory path inside workspace, downloads, or browser payload dir.",
+        description: "Output file/dir inside workspace, downloads, or browser payloads dir.",
       },
       format: {
         type: "string",
         enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
-        description: "Override export format (defaults to format inferred from filePath or screencast_start).",
+        description: "Override export format.",
       },
     },
   },

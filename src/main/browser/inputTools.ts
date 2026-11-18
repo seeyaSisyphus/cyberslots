@@ -56,48 +56,19 @@ export async function dismissPendingDialog(
 export const DRAG_TOOL_DEF: BrowserToolDef = {
   name: "drag",
   tier: "write",
-  description:
-    "Drag an element (by from_uid or from_selector) onto another element (by to_uid or to_selector) or target coordinates (toX, toY), dispatching smooth mouse move/down/move/up events.",
+  description: "Drag source element (from_uid/from_selector) to target element or (toX, toY).",
   inputSchema: {
     type: "object",
     properties: {
-      from_uid: {
-        type: "number",
-        description: "Snapshot uid of the source element to drag.",
-      },
-      from_selector: {
-        type: "string",
-        description: "CSS selector of the source element to drag.",
-      },
-      to_uid: {
-        type: "number",
-        description: "Snapshot uid of the drop target element.",
-      },
-      to_selector: {
-        type: "string",
-        description: "CSS selector of the drop target element.",
-      },
-      toX: {
-        type: "number",
-        description: "Target X coordinate when dropping at explicit coordinates.",
-      },
-      toY: {
-        type: "number",
-        description: "Target Y coordinate when dropping at explicit coordinates.",
-      },
-      space: {
-        type: "string",
-        enum: ["shot", "css"],
-        description: "Coordinate space for toX/toY: 'css' (default) or 'shot'.",
-      },
-      steps: {
-        type: "integer",
-        description: "Interpolated mousemove steps during drag (1-50, default 10).",
-      },
-      includeSnapshot: {
-        type: "boolean",
-        description: "Append a fresh snapshot to the result (default false).",
-      },
+      from_uid: { type: "number", description: "Source element uid." },
+      from_selector: { type: "string", description: "Source CSS selector." },
+      to_uid: { type: "number", description: "Drop target uid." },
+      to_selector: { type: "string", description: "Drop target CSS selector." },
+      toX: { type: "number", description: "Drop target X." },
+      toY: { type: "number", description: "Drop target Y." },
+      space: { type: "string", enum: ["shot", "css"], description: "toX/toY space: 'css' (default) or 'shot'." },
+      steps: { type: "integer", description: "Mousemove steps (1-50, default 10)." },
+      includeSnapshot: { type: "boolean", description: "Append snapshot (default false)." },
     },
     additionalProperties: false,
   },
@@ -106,24 +77,13 @@ export const DRAG_TOOL_DEF: BrowserToolDef = {
 export const HANDLE_DIALOG_TOOL_DEF: BrowserToolDef = {
   name: "handle_dialog",
   tier: "write",
-  description:
-    "Accept or dismiss a currently open JavaScript dialog (alert, confirm, prompt, beforeunload) that paused the page.",
+  description: "Accept or dismiss an open JS dialog (alert/confirm/prompt/beforeunload).",
   inputSchema: {
     type: "object",
     properties: {
-      action: {
-        type: "string",
-        enum: ["accept", "dismiss"],
-        description: "Whether to accept (OK) or dismiss (Cancel) the dialog.",
-      },
-      promptText: {
-        type: "string",
-        description: "Optional text to enter when accepting a prompt dialog.",
-      },
-      includeSnapshot: {
-        type: "boolean",
-        description: "Append a fresh snapshot after handling the dialog (default false).",
-      },
+      action: { type: "string", enum: ["accept", "dismiss"], description: "'accept' or 'dismiss'." },
+      promptText: { type: "string", description: "Text for prompt dialog when accepting." },
+      includeSnapshot: { type: "boolean", description: "Append snapshot (default false)." },
     },
     required: ["action"],
     additionalProperties: false,

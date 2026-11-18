@@ -121,14 +121,40 @@ export class XAgentService {
         this.cachedEnginesHint = '';
         return;
       }
-      this.cachedEnginesHint = avail
-        .map((e) => {
-          if (!e.defaultModelId) return e.id;
-          return e.defaultEffort
-            ? `${e.id}(default:${e.defaultModelId},effort:${e.defaultEffort})`
-            : `${e.id}(default:${e.defaultModelId})`;
-        })
-        .join(', ');
+      const fullEntries = avail.map((e) => {
+        if (!e.defaultModelId) return e.id;
+        return e.defaultEffort
+          ? `${e.id}(default:${e.defaultModelId},effort:${e.defaultEffort})`
+          : `${e.id}(default:${e.defaultModelId})`;
+      });
+      const fullJoined = fullEntries.join(', ');
+      if (fullJoined.length <= 260) {
+        this.cachedEnginesHint = fullJoined;
+        return;
+      }
+      // 超出预算时优先保留全部可用引擎 ID，并在预算内从头升级完整默认模型摘要；绝不在词中/括号内截断。
+      const parts: string[] = avail.map((e) => e.id);
+      for (let i = 0; i < avail.length; i++) {
+        const candidate = [...parts];
+        candidate[i] = fullEntries[i]!;
+        if (candidate.join(', ').length <= 260) parts[i] = fullEntries[i]!;
+      }
+      const compactJoined = parts.join(', ');
+      if (compactJoined.length <= 260) {
+        this.cachedEnginesHint = compactJoined;
+        return;
+      }
+      const kept: string[] = [];
+      for (let i = 0; i < avail.length; i++) {
+        const remaining = avail.length - (i + 1);
+        const suffix = remaining > 0 ? `, ... (+${remaining} more)` : '';
+        const next = [...kept, avail[i]!.id].join(', ') + suffix;
+        if (next.length > 260 && kept.length > 0) break;
+        kept.push(avail[i]!.id);
+      }
+      const dropped = avail.length - kept.length;
+      this.cachedEnginesHint =
+        dropped > 0 ? `${kept.join(', ')}, ... (+${dropped} more)` : kept.join(', ');
     } catch {
       // ignore
     }
@@ -136,17 +162,16 @@ export class XAgentService {
 
   manifestJson(): string {
     const enginesSuffix = this.cachedEnginesHint
-      ? ` Available engines right now: ${this.cachedEnginesHint}.`
+      ? ` Engines: ${this.cachedEnginesHint}.`
       : '';
     const tools = [
       {
         name: 'agent_spawn',
         description:
-          'Spawn an asynchronous cross-engine subagent task and return immediately with taskId.' +
-          ' ONLY use this when the user explicitly requests "xagent", cross-engine delegation, or another specific AI engine; for ordinary "subagent" requests, ALWAYS prefer the current engine\'s own native subagent mechanism instead of this MCP tool.' +
+          'Async cross-engine spawn (returns taskId).' +
+          ' ONLY when user explicitly requests "xagent", cross-engine delegation, or another engine; else prefer the current engine\'s own native subagent.' +
           enginesSuffix +
-          ' IMPORTANT: omit "model" and "effort" to use the user\'s configured defaultModelId/defaultEffort unless the user explicitly specifies another model or effort (do NOT switch to -highspeed, flash, or other variants on your own during retries or parallel splits).' +
-          ' Use agent_wait to wait for results, agent_status to poll, agent_send to steer/follow-up, or agent_cancel to abort.',
+          ' Always omit "model" and "effort" unless explicitly requested (never switch variants on retry). Use agent_wait/status/send/cancel.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -154,23 +179,21 @@ export class XAgentService {
             engine: { type: 'string', description: 'Target engine ID (optional; defaults to parent engine).' },
             model: {
               type: 'string',
-              description:
-                'Optional model ID, alias, or suffix within target engine. OMIT by default so the engine uses the user\'s configured defaultModelId; set this ONLY when the user explicitly requests a specific non-default model.',
+              description: 'OMIT by default; set only if explicitly requested.',
             },
             effort: {
               type: 'string',
-              description:
-                'Optional reasoning effort (e.g. low/medium/high/max). OMIT by default so the engine uses the user\'s configured defaultEffort; ONLY set when the user explicitly requests an effort, and pick only from the target model\'s supported efforts in agent_status.',
+              description: 'OMIT by default; see agent_status.',
             },
-            agent: { type: 'string', description: 'Optional target engine agent preset.' },
-            role: { type: 'string', description: 'Short display role label for UI/task card (e.g. "auditor", "researcher").' },
+            agent: { type: 'string', description: 'Agent preset.' },
+            role: { type: 'string', description: 'UI role label.' },
             access: {
               type: 'string',
               enum: ['shared', 'worktree'],
-              description: 'Workspace mode: "shared" (default, operates on current workspace) or "worktree" (isolated git worktree).',
+              description: '"shared" (default) or "worktree".',
             },
-            prompt: { type: 'string', description: 'Task instruction for the subagent.' },
-            attachments: { type: 'array', items: { type: 'string' }, description: 'Optional local file paths to attach.' },
+            prompt: { type: 'string', description: 'Task prompt.' },
+            attachments: { type: 'array', items: { type: 'string' }, description: 'File paths.' },
           },
           required: ['prompt'],
         },
@@ -178,7 +201,7 @@ export class XAgentService {
       {
         name: 'agent_wait',
         description:
-          'Wait until one or all spawned subagent tasks reach terminal state (or timeout). Marks waited terminal tasks as delivered.',
+          'Wait until one or all subagent tasks reach terminal state (or timeout). Marks waited terminal tasks delivered.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -186,27 +209,26 @@ export class XAgentService {
             task_ids: {
               type: 'array',
               items: { type: 'string' },
-              description: 'Specific taskIds to wait for (optional; omits = wait for all currently active tasks of this session).',
+              description: 'Target taskIds (omit for all active tasks).',
             },
-            task_id: { type: 'string', description: 'Convenience alias for a single taskId.' },
-            mode: { type: 'string', enum: ['all', 'any'], description: 'Wait for "all" (default) or "any" task to finish.' },
+            task_id: { type: 'string', description: 'Single taskId alias.' },
+            mode: { type: 'string', enum: ['all', 'any'], description: '"all" (default) or "any".' },
             timeout_sec: {
               type: 'number',
-              description:
-                'Max seconds to wait for this call (prefer <= 120s per call when caller host limits MCP call duration; longer tasks still notify automatically on completion).',
+              description: 'Max wait seconds (prefer <= 120; tasks still notify on completion).',
             },
           },
         },
       },
       {
         name: 'agent_send',
-        description: 'Send a follow-up / steering instruction to an active running subagent task.',
+        description: 'Send a follow-up / steering instruction to an active subagent task.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            task_id: { type: 'string', description: 'Target subagent taskId.' },
-            message: { type: 'string', description: 'Follow-up message or steering instruction.' },
+            task_id: { type: 'string', description: 'Target taskId.' },
+            message: { type: 'string', description: 'Follow-up instruction.' },
             attachments: { type: 'array', items: { type: 'string' } },
           },
           required: ['task_id', 'message'],
@@ -219,8 +241,8 @@ export class XAgentService {
           type: 'object',
           additionalProperties: false,
           properties: {
-            task_id: { type: 'string', description: 'Target subagent taskId.' },
-            reason: { type: 'string', description: 'Optional cancellation reason.' },
+            task_id: { type: 'string', description: 'Target taskId.' },
+            reason: { type: 'string', description: 'Optional reason.' },
           },
           required: ['task_id'],
         },
@@ -228,12 +250,12 @@ export class XAgentService {
       {
         name: 'agent_status',
         description:
-          'Check live status/results of one subagent task, or omit task_id to list all tasks in this session and currently available engines (including defaultModelId, defaultEffort, and per-model supported efforts).',
+          'Get one task status/result, or omit task_id to list all session tasks and available engines (defaultModelId, defaultEffort, supported efforts).',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            task_id: { type: 'string', description: 'Optional taskId; omit to list all session tasks and available engines.' },
+            task_id: { type: 'string', description: 'Optional taskId.' },
           },
         },
       },

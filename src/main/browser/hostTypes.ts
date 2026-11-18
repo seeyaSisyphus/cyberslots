@@ -66,6 +66,8 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
     height: number,
     opts?: { deviceScaleFactor?: number; mobile?: boolean; pinned?: boolean },
   ): void;
+  /** 清除手动视口覆盖（取消 pinned 并恢复后台默认 1280×800 或前台组预设）。 */
+  agentClearViewportOverride?(sessionId: string, tabId: string): void;
   /** 激活并切至指定 tab（builtin 前台切页）。 */
   agentActivateTab?(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean };
   /** 该会话活动 tab 的物理 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时

@@ -1343,6 +1343,25 @@ export class BrowserService {
     }
   }
 
+  private async clearViewportOverride(sessionId: string, ref: PageRef, page: Page): Promise<void> {
+    ref.shotScale = undefined;
+    ref.shotClipMap = undefined;
+    ref.screenshot = undefined;
+    ref.screenshotUrl = undefined;
+    ref.screenshotAt = 0;
+    const host = this.host;
+    if (!isBuiltinHost(host)) return;
+    const meta = ref.builtinPageMeta.get(page);
+    if (!meta) return;
+    if (this.isBackgroundAgentPage(sessionId, ref, page)) {
+      const cdp = await this.getPageCdp(ref, page).catch(() => undefined);
+      if (cdp) {
+        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+      }
+    }
+    host.agentClearViewportOverride?.(sessionId, meta.tabId);
+  }
+
   /** 面板中途收起的后台交接：仅当后台页仍是空白页时把原 URL 带过去续跑；
    *  失败只记摘要（不带 URL）不阻塞，后台页本身仍可用。 */
   private async carryBuiltinBackgroundUrl(
@@ -1941,6 +1960,8 @@ export class BrowserService {
         this.applyBuiltinBackgroundViewport(sessionId, ref, page),
       setPageViewport: (sessionId, ref, page, opts) =>
         this.setPageViewport(sessionId, ref, page, opts),
+      clearViewportOverride: (sessionId, ref, page) =>
+        this.clearViewportOverride(sessionId, ref, page),
       maybeAppendSnapshot: (ref, page, base, args) =>
         this.maybeAppendSnapshot(ref, page, base, args),
       refreshPageInfo: (ref, page) => this.refreshPageInfo(ref, page),

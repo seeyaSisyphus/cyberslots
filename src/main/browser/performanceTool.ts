@@ -165,23 +165,23 @@ export const PERFORMANCE_START_TRACE_TOOL_DEF: BrowserToolDef = {
   name: "performance_start_trace",
   tier: "write",
   description:
-    "Start Chrome Performance Tracing and Core Web Vitals (FCP, LCP, CLS, INP, TBT, Long Tasks) capture on the current page. Set reload=true to measure cold load, and autoStop=true to automatically finish & return insights.",
+    "Start Chrome Performance Tracing & Core Web Vitals (FCP, LCP, CLS, INP, TBT, Long Tasks); reload=true for cold load, autoStop=true to auto-finish.",
   inputSchema: {
     type: "object",
     properties: {
-      reload: { type: "boolean", description: "Reload the page after starting tracing (default false)." },
-      autoStop: { type: "boolean", description: "Automatically settle and stop tracing in one call (default false)." },
-      ignoreCache: { type: "boolean", description: "Disable cache during reload when reload=true (default false)." },
+      reload: { type: "boolean", description: "Reload after start (default false)." },
+      autoStop: { type: "boolean", description: "Settle and stop automatically (default false)." },
+      ignoreCache: { type: "boolean", description: "Bypass cache on reload (default false)." },
       waitMs: {
         type: "integer",
         minimum: 0,
         maximum: 15000,
-        description: "Optional settle wait ms before autoStop ends the trace.",
+        description: "Settle wait ms before autoStop.",
       },
       categories: {
         type: "array",
         items: { type: "string" },
-        description: "Optional custom Chromium Tracing categories.",
+        description: "Custom Chromium tracing categories.",
       },
     },
   },
@@ -191,17 +191,17 @@ export const PERFORMANCE_STOP_TRACE_TOOL_DEF: BrowserToolDef = {
   name: "performance_stop_trace",
   tier: "write",
   description:
-    "Stop the active performance trace, parse Core Web Vitals / Long Tasks / Layout Shifts / Main Thread breakdown, and optionally save raw Chrome trace JSON to filePath.",
+    "Stop active performance trace and parse CWV / Long Tasks / Layout Shifts / Main Thread breakdown; optionally save raw trace JSON.",
   inputSchema: {
     type: "object",
     properties: {
       filePath: {
         type: "string",
-        description: "Optional path inside workspace, downloads, or browser payload dir to write raw trace JSON.",
+        description: "Authorized raw trace JSON path.",
       },
       saveRawTrace: {
         type: "boolean",
-        description: "Save raw trace JSON into the session browser-payloads directory (default false).",
+        description: "Save raw trace JSON in browser-payloads (default false).",
       },
     },
   },
@@ -211,16 +211,16 @@ export const PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF: BrowserToolDef = {
   name: "performance_analyze_insight",
   tier: "read",
   description:
-    "Inspect detailed metrics and bottleneck recommendations from the latest stopped performance trace.",
+    "Inspect metrics and bottleneck insights from the latest stopped performance trace.",
   inputSchema: {
     type: "object",
     properties: {
       section: {
         type: "string",
         enum: ["all", "cwv", "lcp-breakdown", "long-tasks", "layout-shifts", "breakdown", "network", "critical-chain", "insights"],
-        description: "Report section to return (default 'all').",
+        description: "Report section (default 'all').",
       },
-      limit: { type: "integer", minimum: 1, maximum: 50, description: "Max items for list sections (default 15)." },
+      limit: { type: "integer", minimum: 1, maximum: 50, description: "Max items per section (default 15)." },
     },
   },
 };

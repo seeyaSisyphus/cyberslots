@@ -2177,6 +2177,29 @@
         "src/renderer/src/components/UsageQuota.tsx",
         "src/shared/antigravity.ts"
       ]
+    },
+    "600": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/builtinMcpBudget.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/policy.ts",
+        "src/main/computer/policy.ts",
+        "src/main/xagent/XAgentService.ts",
+        "src/main/browser/emulateTool.ts"
+      ]
+    },
+    "601": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionCoordinators.unit.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/engine/SessionManager.ts"
+      ]
     }
   }
 }

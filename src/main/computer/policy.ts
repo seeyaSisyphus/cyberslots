@@ -57,29 +57,24 @@ export interface ComputerToolDef {
 const HANDLE_PROP: Record<string, unknown> = {
   handle: {
     type: 'number',
-    description:
-      'Window handle from list_windows / screenshot(handle). Background mode: required for coordinate actions; scoped to that window.',
+    description: 'Window handle from list_windows (required for background coordinate actions).',
   },
 };
 
 const TARGET_PROPS: Record<string, unknown> = {
-  id: { type: 'number', description: 'Element id from tree (preferred over coordinates).' },
+  id: { type: 'number', description: 'Element id from tree (preferred).' },
   x: {
     type: 'number',
-    description:
-      'X coordinate. space:"screen" (default): real desktop pixels, tree bbox values work directly. ' +
-      'space:"shot" / background handle mode: pixel of the referenced image — must be within 0..(image width - 1), out-of-range coordinates error instead of clamping.',
+    description: 'X coord ("screen" desktop px by default, or 0..w-1 "shot" image px).',
   },
   y: {
     type: 'number',
-    description:
-      'Y coordinate. space:"screen" (default): real desktop pixels, tree bbox values work directly. ' +
-      'space:"shot" / background handle mode: pixel of the referenced image — must be within 0..(image height - 1), out-of-range coordinates error instead of clamping.',
+    description: 'Y coord ("screen" desktop px by default, or 0..h-1 "shot" image px).',
   },
   space: {
     type: 'string',
     enum: ['shot', 'screen'],
-    description: "Coordinate space: 'screen' = real desktop pixels (default; tree bbox output); 'shot' = pixel coords of the latest screenshot this session (auto-scaled back to the desktop).",
+    description: "'screen' (default desktop px) or 'shot' (latest screenshot px).",
   },
 };
 
@@ -88,52 +83,37 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'screenshot',
     tier: 'read',
     description:
-      'Capture a compressed JPEG screenshot of the primary screen (scaled to <=1568px). ' +
-      'Perception fallback, not the default: prefer tree for standard desktop apps (cheaper, no image tokens). ' +
-      'Write-action results already carry a [verify] pixel-diff verdict — screenshot only when that verdict ' +
-      'reports almost no change, when tree shows nothing (Electron/self-drawn UIs), or when the task itself ' +
-      'needs visual perception. If computer tools are not in your toolset, do not suggest shell workarounds ' +
-      'for desktop automation.',
+      'Capture JPEG screenshot (<=1568px). Prefer tree+id for standard apps; use screenshot only when tree is empty (Electron/custom UI), visual check is needed, or [verify] pixel-diff shows no change.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'tree',
     tier: 'read',
     description:
-      'Enumerate interactive/informative UI elements of visible top-level windows via UI Automation. ' +
-      'Returns pipe-delimited lines: id|windowTitle|controlType|name|x,y,w,h|metadata — x,y,w,h are real ' +
-      'desktop pixels, pass them directly as x/y to click/scroll (no screenshot needed). ' +
-      'Standard desktop apps: prefer this + element ids over coordinates. Electron apps expose no ' +
-      'internals here — switch to screenshot + coordinates instead of retrying. ' +
-      'Set includeShell to also cover taskbar/start-menu (XAML) elements.',
+      'Enumerate visible window UIA elements: id|windowTitle|controlType|name|x,y,w,h|metadata (desktop px). Prefer tree+id for standard apps; Electron apps expose no tree internals (use screenshot+coords).',
     inputSchema: {
       type: 'object',
       properties: {
-        includeShell: { type: 'boolean', description: 'Also include taskbar/start-menu shell (XAML) elements.' },
+        includeShell: { type: 'boolean', description: 'Include taskbar/start-menu (XAML) elements.' },
       },
     },
   },
   {
     name: 'list_windows',
     tier: 'read',
-    description:
-      'List visible top-level windows (handle, pid, title, rect, minimized). ' +
-      'Pair with activate to focus a target window before clicking/typing.',
+    description: 'List visible windows (handle, pid, title, rect, minimized).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'activate',
     tier: 'write',
-    description:
-      'Bring a top-level window to the foreground by handle, pid, or title substring. ' +
-      'Always activate the target window before write actions (click/type/hotkey) so keys ' +
-      'and clicks do not land in the wrong window.',
+    description: 'Focus window by handle, pid, or title substring before write actions.',
     inputSchema: {
       type: 'object',
       properties: {
         handle: { type: 'number', description: 'Window handle from list_windows.' },
-        pid: { type: 'number', description: 'Process id owning the target window.' },
-        title: { type: 'string', description: 'Window title substring (case-insensitive).' },
+        pid: { type: 'number', description: 'Owning process id.' },
+        title: { type: 'string', description: 'Window title substring.' },
       },
     },
   },
@@ -141,36 +121,26 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'click',
     tier: 'write',
     description:
-      'Left-click an element by id (UIA Invoke preferred, no focus steal) or at screen coordinates. ' +
-      'Activate the target window first. The result carries a [verify] pixel-diff verdict; take a ' +
-      'screenshot only if it reports almost no change and the action should have visibly changed something.',
+      'Left-click element by id (preferred, UIA Invoke) or coords after activate. Returns [verify] pixel-diff verdict.',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'double_click',
     tier: 'write',
-    description:
-      'Double-click an element by id (center) or at screen coordinates. Activate the target window first; ' +
-      'the result carries a [verify] pixel-diff verdict (screenshot only if it reports almost no change).',
+    description: 'Double-click element by id or coords after activate. Returns [verify] pixel-diff verdict.',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'right_click',
     tier: 'write',
-    description:
-      'Right-click an element by id (center) or at screen coordinates. Activate the target window first; ' +
-      'the result carries a [verify] pixel-diff verdict (screenshot only if it reports almost no change).',
+    description: 'Right-click element by id or coords after activate. Returns [verify] pixel-diff verdict.',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'type',
     tier: 'write',
     description:
-      'Type text into an element (by id: UIA ValuePattern.SetValue preferred, clipboard paste fallback), ' +
-      'or at screen coordinates (click to focus, then paste), or with NO target to type into the currently ' +
-      'focused element (e.g. right after hotkey ctrl+l focuses the address bar). ' +
-      'Activate the target window first; the result carries a [verify] pixel-diff verdict (screenshot only ' +
-      'if it reports almost no change).',
+      'Type text into element by id (preferred), at coords, or current focus after activate. Returns [verify] pixel-diff verdict.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -183,18 +153,14 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
   {
     name: 'scroll',
     tier: 'write',
-    description: 'Scroll the mouse wheel at screen coordinates. delta is raw wheel delta (multiples of 120; positive = up).',
+    description: 'Scroll mouse wheel at coords (delta in multiples of 120; positive = up).',
     inputSchema: {
       type: 'object',
       properties: {
-        x: { type: 'number', description: 'X coordinate in real desktop pixels (same space rules as click).' },
-        y: { type: 'number', description: 'Y coordinate in real desktop pixels (same space rules as click).' },
-        space: {
-          type: 'string',
-          enum: ['shot', 'screen'],
-          description: "Coordinate space: 'screen' = real desktop pixels (default); 'shot' = pixel coords of the latest screenshot this session (auto-scaled).",
-        },
-        delta: { type: 'number', description: 'Wheel delta (120 per notch; positive = up, negative = down).' },
+        x: TARGET_PROPS.x,
+        y: TARGET_PROPS.y,
+        space: TARGET_PROPS.space,
+        delta: { type: 'number', description: 'Wheel delta (120/notch; +up, -down).' },
       },
       required: ['x', 'y', 'delta'],
     },
@@ -203,13 +169,11 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'hotkey',
     tier: 'write',
     description:
-      "Send a keyboard shortcut. Supports combos joined by '+', with modifiers " +
-      "(ctrl/^, alt/%, shift/+, win/#) — e.g. 'win+r' (opens the Run dialog) or 'ctrl+shift+esc'. " +
-      "Legacy SendKeys syntax also works ('^c' = Ctrl+C, '%{F4}' = Alt+F4, '{WIN}').",
+      "Send key combo (e.g. 'win+r', 'ctrl+shift+esc'; modifiers ctrl/^, alt/%, shift/+, win/#; legacy SendKeys like '^c', '%{F4}' also supported).",
     inputSchema: {
       type: 'object',
       properties: {
-        keys: { type: 'string', description: "Key sequence, e.g. 'win+r', 'ctrl+shift+esc' or legacy '^s'." },
+        keys: { type: 'string', description: "Key sequence (e.g. 'ctrl+s', '^s')." },
       },
       required: ['keys'],
     },
@@ -217,24 +181,22 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
   {
     name: 'wait',
     tier: 'read',
-    description:
-      'Wait for a short time before the next action. Use after launching an app or after a write action when the UI needs time to settle; avoid polling with repeated screenshots/tree calls.',
+    description: 'Wait briefly for UI to settle after launch or write action.',
     inputSchema: {
       type: 'object',
-      properties: { seconds: { type: 'number', description: 'Seconds to wait (default 1, max 15).' } },
+      properties: { seconds: { type: 'number', description: 'Seconds (default 1, max 15).' } },
     },
   },
   {
     name: 'wait_for_window',
     tier: 'read',
-    description:
-      'Wait until a visible top-level window matching title substring or pid appears. Polls the window list internally; returns as soon as matched or times out.',
+    description: 'Wait until window matching title substring or pid appears.',
     inputSchema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: 'Window title substring (case-insensitive).' },
+        title: { type: 'string', description: 'Window title substring.' },
         pid: { type: 'number', description: 'Owning process id.' },
-        timeoutMs: { type: 'number', description: 'Maximum wait in milliseconds (default 10000, max 20000).' },
+        timeoutMs: { type: 'number', description: 'Max wait ms (default 10000, max 20000).' },
       },
     },
   },
@@ -242,16 +204,14 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'launch',
     tier: 'write',
     description:
-      'Launch an application by full path or by name (resolved via PATH/registry), with optional args. ' +
-      'Prefer this over navigating the Start menu. For Electron apps pass cdp:true to attach the ' +
-      'browser toolset (DOM-level takeover via CDP).',
+      'Launch app by path or name (prefer over Start menu). Pass cdp:true on Electron apps to attach browser tools.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Full path to the executable (either path or name is required).' },
-        name: { type: 'string', description: 'Application name to resolve, e.g. "notepad" (either path or name is required).' },
-        args: { type: 'array', items: { type: 'string' }, description: 'Command-line arguments.' },
-        cdp: { type: 'boolean', description: 'Electron apps only: launch with a CDP debug port and attach the browser toolset.' },
+        path: { type: 'string', description: 'Executable full path.' },
+        name: { type: 'string', description: 'App name (e.g. "notepad").' },
+        args: { type: 'array', items: { type: 'string' }, description: 'CLI arguments.' },
+        cdp: { type: 'boolean', description: 'Electron only: launch with CDP debug port.' },
       },
     },
   },
@@ -313,8 +273,7 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
         ...t,
         description:
           t.description +
-          ' In background mode pass handle (from list_windows) to capture that single window via PrintWindow even when occluded (not when minimized); ' +
-          'the receipt tells you the window size — use handle + this image pixel coords for coordinate actions.',
+          ' Background mode: pass handle to capture that window via PrintWindow (not minimized) and use handle + image pixel coords.',
         inputSchema: {
           ...t.inputSchema,
           properties: { ...schemaProps(t.inputSchema), ...HANDLE_PROP },
@@ -326,17 +285,14 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          'In background mode: prefer element id (UIA pattern cascade, most reliable). Coordinate actions require handle — ' +
-          'first screenshot(handle), then pass x/y in that image pixels plus handle. Electron/Chromium targets often ignore posted input; ' +
-          'prefer launch cdp:true or foreground mode.',
+          'Background mode: prefer element id (UIA). Coords require handle + screenshot(handle) image pixels. Electron/Chromium often ignore posted input (use launch cdp:true or foreground).',
         inputSchema: { type: 'object', properties: { ...TARGET_PROPS, ...HANDLE_PROP } },
       };
     case 'type':
       return {
         ...t,
         description:
-          'In background mode: prefer element id (UIA ValuePattern.SetValue). Coordinate actions require handle + screenshot(handle) image pixels; ' +
-          'posted chars only append, never clear existing text. Electron/Chromium targets often ignore posted input.',
+          'Background mode: prefer element id (UIA). Coords require handle + screenshot(handle) pixels; posted chars append only. Electron/Chromium often ignore posted input.',
         inputSchema: {
           ...t.inputSchema,
           properties: {
@@ -351,8 +307,7 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          t.description +
-          ' In background mode: handle + window-image coords required (screenshot(handle) first); the wheel is posted to the deepest child at that point.',
+          'Scroll mouse wheel (delta in multiples of 120; +up). Background mode: handle + screenshot(handle) coords required.',
         inputSchema: {
           ...t.inputSchema,
           properties: { ...schemaProps(t.inputSchema), ...HANDLE_PROP },
@@ -362,14 +317,14 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          t.description +
-          " In background mode a target window is required: pass handle (or element id) — keys are posted to that window, never globally injected. Friendly syntax only.",
+          "Send key combo to window handle or element id (friendly syntax like 'ctrl+s'/'win+r' or {WIN}; legacy ^s rejected).",
         inputSchema: {
           ...t.inputSchema,
           properties: {
             ...schemaProps(t.inputSchema),
+            keys: { type: 'string', description: "Friendly combo (e.g. 'ctrl+s', 'win+r') or {WIN}." },
             ...HANDLE_PROP,
-            id: { type: 'number', description: "Element id from tree; posts keys to that element's window (background mode)." },
+            id: { type: 'number', description: 'Element id from tree (targets its window).' },
           },
         },
       };
@@ -377,8 +332,7 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          'Foreground mode: bring a window to front. Background mode: only restores a minimized window via SW_SHOWNOACTIVATE — ' +
-          'never steals focus or changes z-order.',
+          'Foreground: focus window. Background: restore minimized window via SW_SHOWNOACTIVATE — never steals focus.',
       };
     default:
       return t;

@@ -60,3 +60,5 @@
 595. **内置浏览器页面证据可信度契约（强制）**：主帧文档代次只能在跨文档提交时推进，same-document 与失败/被替换导航不得切换当前文档；网络错误按请求发起代次归属，console/network/审计/批注/UI 计数必须共用当前文档投影，网络历史按代次保留而非物理清空。截图与录制裁图不得回退 `webContents.capturePage`；截图必须绑定目标页 URL 与实际 `fromSurface` surface，`clip` 被宿主忽略时须按真实像素裁剪或明确失败，截图期间 URL 变化必须丢弃。`visual_compare` 读取本地基线在 default/plan 必须审批，解码前检查像素上限且禁止覆盖基线；`dom-probe` 必须输出预算内合法 JSON 并统一脱敏。
 
 596. **Mock 挂起响应与正文预算契约（强制）**：`mock_route` 的 `hold` 不得因 `times` 预算耗尽自动禁用而回退真实网络，只有显式禁用、清理、页面关闭或超时才可取消；正常命中不得释放其他 hold，pending hold 必须有并发上限与超时。正文上限按 UTF-8 字节计量并设会话总量预算；`batch` 必须拒绝顶层规则字段、准确回报失败位置/已注册规则，并在审批面逐条披露 pattern、method、`fetchReal` 与 Set-Cookie。
+
+600. **内置 MCP 工具清单预算与宿主 Schema 兼容契约（强制）**：三个内置 MCP server（`cyberslots-browser` / `cyberslots-computer` / `cyberslots-agents`）的工具清单必须整体受宿主注入预算约束（Antigravity 对 Skills + MCP Tools 设 20,000 token 硬上限，超限按体积降序静默禁用最大工具），由 `src/main/engine/builtinMcpBudget.test.ts` 守住 wire 总量 ≤45,000B、按宿主前缀 + `toolSummary` 展开后 ≤65,000B 与单工具 ≤3,200B。Schema 只许使用宿主可转换的形态：任何节点 `type` 不得为数组、嵌套 `object` 必须带 `properties`、禁止 schema 型 `additionalProperties`（一律用 `oneOf` 包裹）；`agent_spawn` 等描述的引擎摘要超预算时按引擎边界截断并保留全部可用引擎 ID，严禁词中硬切。回归锚点：`src/main/engine/builtinMcpBudget.test.ts`。

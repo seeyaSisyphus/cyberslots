@@ -87,7 +87,7 @@ export interface XAgentSessionPort {
   currentTurnId?(sessionId: string): number;
   announceUser(sessionId: string, text: string): void;
   linkChanges(parentSessionId: string, childSessionId: string): void;
-  absorbChanges?(parentSessionId: string, childSessionId: string): void;
+  absorbChanges?(parentSessionId: string, childSessionId: string): void | Promise<void>;
   estimateCostUsd?(sessionId: string, usage: UsageInfo, contextUsed?: number, resolvedModel?: string): number | undefined;
   captureUsageSnapshot?(sessionId: string): XAgentSessionUsageSnapshot | undefined;
   settleWindowMs(engine: EngineId): number;

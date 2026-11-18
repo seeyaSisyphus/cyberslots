@@ -50,7 +50,8 @@ export interface LifecycleOpsHost {
   readonly settings: { get: () => AppSettings };
   readonly userDataDir: string;
   readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'>;
-  readonly worktree: Pick<typeof worktreeService, 'create' | 'markOwnership' | 'precheckDelete' | 'cleanup'>;
+  readonly worktree: Pick<typeof worktreeService, 'create' | 'markOwnership' | 'precheckDelete' | 'cleanup'> &
+    Partial<Pick<typeof worktreeService, 'forkFrom'>>;
   createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
   createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
@@ -118,6 +119,7 @@ export interface LifecycleOpsHost {
   startRuntime: (s: LiveSession) => Promise<void>;
   trackStarting: (s: LiveSession, p: Promise<void>) => Promise<void>;
   saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
+  appendSystemNote?: (sessionId: string, note: UnifiedMessage) => Promise<void>;
   getMessages: (sessionId: string) => UnifiedMessage[];
   messagesFile: (sessionId: string) => string;
   isDispatching: (sessionId: string) => boolean;
@@ -185,27 +187,73 @@ export class SessionLifecycleOpsCoordinator {
   ): Promise<SessionMeta> {
     const id = randomUUID();
     const settings = this.host.settings.get();
-    const workspace = req.workspaceId
-      ? settings.workspaces.find((w) => w.id === req.workspaceId)
-      : undefined;
-    const cwd = normalizeWorkspacePath(workspace?.folders[0] ?? req.cwd ?? '');
-    if (cwd && !(await this.host.trust.isTrusted(req.engine, cwd)).trusted) {
-      if (settings.workspaceAutoTrust) await this.host.trust.confirm(req.engine, cwd);
-      else throw this.host.createUntrustedWorkspaceError(req.engine, cwd);
+    const parentMeta =
+      req.derivedKind === 'xagent' && req.parentSessionId
+        ? this.host.sessions.get(req.parentSessionId)?.meta
+        : undefined;
+    const parentIsWork = parentMeta?.chatMode === 'work';
+    const workspace =
+      (!parentMeta || parentIsWork) && req.workspaceId
+        ? settings.workspaces.find((w) => w.id === req.workspaceId)
+        : undefined;
+    const parentRoots = parentMeta && parentIsWork ? this.host.effectiveWorkspaceRoots(parentMeta) : [];
+    const cwd = normalizeWorkspacePath(
+      parentMeta
+        ? parentIsWork
+          ? req.cwd || parentMeta.cwd || workspace?.folders[0] || ''
+          : ''
+        : workspace?.folders[0] ?? req.cwd ?? '',
+    );
+    const creatingWorktree = req.worktree?.mode === 'new' && !!cwd;
+    const xagentCrossEngineWork = Boolean(parentMeta && parentIsWork && req.engine !== parentMeta.engine);
+    const trustCandidates = cwd
+      ? [
+          cwd,
+          ...(parentMeta && parentIsWork
+            ? parentRoots.filter((r) => r && !isSameWorkspacePath(r, cwd))
+            : []),
+        ]
+      : [];
+    const pendingStoreConfirmRoots: string[] = [];
+    for (const root of trustCandidates) {
+      const trustCheck = await this.host.trust.isTrusted(req.engine, root);
+      if (!trustCheck.trusted) {
+        if (settings.workspaceAutoTrust) await this.host.trust.confirm(req.engine, root);
+        else throw this.host.createUntrustedWorkspaceError(req.engine, root);
+      } else if (xagentCrossEngineWork && trustCheck.source === 'store') {
+        pendingStoreConfirmRoots.push(root);
+      }
     }
     let worktreeMeta: SessionWorktree | undefined;
     let worktreeWarnings: string[] = [];
     let effectiveCwd = cwd;
-    let effectiveRoots = workspace ? [...workspace.folders] : cwd ? [cwd] : undefined;
-    if (req.worktree?.mode === 'new' && cwd) {
-      const created = await this.host.worktree.create(
-        workspace ? workspace.folders : [cwd],
-        req.engine,
-      );
-      worktreeMeta = created.worktree;
-      worktreeWarnings = created.warnings;
-      effectiveCwd = this.host.mapRootToWorktree(created.worktree, cwd);
-      effectiveRoots = effectiveRoots?.map((r) => this.host.mapRootToWorktree(created.worktree, r));
+    let effectiveRoots =
+      parentRoots.length > 0
+        ? [...parentRoots]
+        : workspace
+          ? [...workspace.folders]
+          : cwd
+            ? [cwd]
+            : undefined;
+    if (creatingWorktree) {
+      if (parentMeta?.worktree && this.host.worktree.forkFrom) {
+        const forked = await this.host.worktree.forkFrom(parentMeta.worktree, req.engine);
+        worktreeMeta = forked.worktree;
+        worktreeWarnings = forked.warnings;
+        const translateRoot = (r: string): string =>
+          forked.pathMap.find((m) => isSameWorkspacePath(m.from, r))?.to ??
+          this.host.mapRootToWorktree(forked.worktree, r);
+        effectiveCwd = translateRoot(cwd);
+        effectiveRoots = effectiveRoots?.map(translateRoot);
+      } else {
+        const baseFolders =
+          parentRoots.length > 0 ? parentRoots : workspace ? workspace.folders : [cwd];
+        const created = await this.host.worktree.create(baseFolders, req.engine);
+        worktreeMeta = created.worktree;
+        worktreeWarnings = created.warnings;
+        effectiveCwd = this.host.mapRootToWorktree(created.worktree, cwd);
+        effectiveRoots = effectiveRoots?.map((r) => this.host.mapRootToWorktree(created.worktree, r));
+      }
       await this.host.worktree.markOwnership(worktreeMeta, { sessionId: id, engine: req.engine }).catch((err) => {
         log.warn(
           'worktree',
@@ -214,6 +262,24 @@ export class SessionLifecycleOpsCoordinator {
           err instanceof Error ? err : undefined,
         );
       });
+    }
+    if (pendingStoreConfirmRoots.length > 0) {
+      if (!creatingWorktree) {
+        for (const root of pendingStoreConfirmRoots) {
+          await this.host.trust.confirm(req.engine, root).catch(() => undefined);
+        }
+      } else if (effectiveRoots) {
+        const managedRoots = (worktreeMeta?.entries ?? [])
+          .filter((e) => e.managed)
+          .map((e) => normalizeWorkspacePath(e.path));
+        for (const root of effectiveRoots) {
+          const norm = normalizeWorkspacePath(root);
+          if (!norm || managedRoots.some((m) => isPathWithin(norm, m))) continue;
+          if (pendingStoreConfirmRoots.some((p) => isSameWorkspacePath(p, norm))) {
+            await this.host.trust.confirm(req.engine, norm).catch(() => undefined);
+          }
+        }
+      }
     }
     const modelId = req.modelId ?? settings.engineDefaults?.[req.engine]?.modelId ?? '';
     const agentPreset = this.host.supportsAgentPreset(req.engine)
@@ -240,7 +306,11 @@ export class SessionLifecycleOpsCoordinator {
       title: req.title ?? L('新会话', 'New chat'),
       cwd: sessionCwd,
       chatMode: cwd ? 'work' : 'chat',
-      workspaceId: workspace?.id,
+      workspaceId: parentMeta
+        ? parentIsWork
+          ? (workspace?.id ?? parentMeta.workspaceId)
+          : undefined
+        : workspace?.id,
       workspaceRoots: effectiveRoots,
       worktree: worktreeMeta,
       derivedKind: req.raceId ? 'raceRole' : req.derivedKind,
@@ -294,6 +364,17 @@ export class SessionLifecycleOpsCoordinator {
         createdAt: Date.now(),
       };
       await this.host.saveMessages(id, [note]);
+      if (req.derivedKind === 'xagent' && req.parentSessionId && this.host.sessions.has(req.parentSessionId)) {
+        const label = req.title ?? L('子代理', 'Subagent');
+        const parentNote: UnifiedMessage = {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text: worktreeWarnings.map((w) => `⚠ [${label}] ${w}`).join('\n'),
+          createdAt: Date.now(),
+        };
+        await this.host.appendSystemNote?.(req.parentSessionId, parentNote)?.catch(() => undefined);
+      }
     }
     const live = this.host.sessions.get(id)!;
     if (handover) await this.host.saveMessages(id, handover.messages);
@@ -383,11 +464,21 @@ export class SessionLifecycleOpsCoordinator {
     this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
   }
 
-  absorbChanges(hostSessionId: string, sourceSessionId: string): void {
+  async absorbChanges(hostSessionId: string, sourceSessionId: string): Promise<void> {
+    let prev: Promise<void> | undefined;
+    let pending: Promise<void> | undefined;
+    while ((pending = this.host.scanSettle.get(sourceSessionId)) && pending !== prev) {
+      prev = pending;
+      await pending.catch(() => {});
+    }
     const host = this.host.sessions.get(hostSessionId);
     const source = this.host.sessions.get(sourceSessionId);
     if (!host || !source || !host.meta.cwd || !source.meta.cwd) return;
-    if (!isSameWorkspacePath(host.meta.cwd, source.meta.cwd)) {
+    const hostRoots = this.host.effectiveWorkspaceRoots(host.meta);
+    const sameWorkspace =
+      isSameWorkspacePath(host.meta.cwd, source.meta.cwd) ||
+      hostRoots.some((r) => isSameWorkspacePath(r, source.meta.cwd));
+    if (!sameWorkspace) {
       log.warn('changes', 'derived session cwd differs from host; skip change absorbing', {
         hostSessionId,
         sourceSessionId,
@@ -396,7 +487,7 @@ export class SessionLifecycleOpsCoordinator {
       });
       return;
     }
-    this.host.changes.absorb(hostSessionId, sourceSessionId, host.meta.cwd);
+    this.host.changes.absorb(hostSessionId, sourceSessionId, source.meta.cwd);
   }
 
   linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void {
@@ -787,7 +878,10 @@ export class SessionLifecycleOpsCoordinator {
     this.host.queueCoordinator?.onSessionDeleted(sessionId);
     this.host.onSessionDeletedState(sessionId, deletedMeta);
     const deletedCwd = deletedMeta.cwd;
-    if (deletedCwd && ![...this.host.sessions.values()].some((x) => x.meta.cwd === deletedCwd)) {
+    if (
+      deletedCwd &&
+      ![...this.host.sessions.values()].some((x) => x.meta.cwd && isSameWorkspacePath(x.meta.cwd, deletedCwd))
+    ) {
       void this.host.changes.destroyRoot(deletedCwd).catch(() => undefined);
     }
     this.host.persistMetas();

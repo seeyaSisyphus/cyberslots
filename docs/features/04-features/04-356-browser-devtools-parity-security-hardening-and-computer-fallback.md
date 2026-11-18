@@ -126,3 +126,26 @@
 - **真实 Chrome**：DOM 探针输出 2728 字符合法 JSON、省略 27 个元素并保留 5 条可见错误；smooth scroll 实际到 `top=600`；`hold+times=1` 返回 Mock；sequence 第二请求不提前释放 loading；真实 PNG 检出 949 个差异像素；3000×3000 图在分配位图前被拒绝。
 - **真实 Electron 内置后台页**：完整经过 `BuiltinCdpBridge → Playwright → BrowserScreenshot(clip)`；`fromSurface:true` 明确 `NO_SURFACE`，默认路径回退 `offscreen`，最终 200×150 图像中心 BGRA 为 `[0,0,255,255]`，确认来自纯红目标页而非宿主桌面；页面虚拟视口 1280×800。
 - **待用户实测**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景需重新走查，重点覆盖原始错误截图、SPA 路由切换、跨导航旧报错、视觉基线、挂起 loading 与内层滚动。
+
+---
+
+## 七、`emulate({ reset })` 与内置 `pinned` 视口清除（2026-11-18 续）
+
+> 背景：`emulate` 只能「设置」或对四个字段显式传 `null`，缺一个可枚举的重置原语；更关键的是内置浏览器里 `set_viewport` / `emulate({ viewport })` 会把 tab 的 `agentViewport.pinned` 钉住，而 `emulate` 的清除回调从未接到宿主（`BrowserService` 是唯一装配点却没传 `clearViewportOverride`），于是 `reset` 只能在单测 mock 里生效。判据：**功能设计遗漏补齐**（重置语义与 builtin 视口覆写清除链路都没规划）+ **纯 bug 修复**（`isLandscape` 状态残留；后台 `0×0` 页在尺寸未知时静默写假状态）。
+
+### 7.1 `reset` 原语
+
+- **Schema（`src/main/browser/emulateTool.ts`）**：新增 `reset: Array<"geolocation" | "userAgent" | "extraHttpHeaders" | "viewport" | "all">`；非空数组、逐项枚举校验，非法项在参数层拒绝；旧 `geolocation:null` / `viewport:null` / `userAgent:null` / `extraHttpHeaders:null` 继续兼容。
+- **语义**：`reset` 与显式设置同调时**显式字段优先**（如 `{ reset:["all"], colorScheme:"dark" }` 只留 dark）；`reset:["all"]` 同时清媒体特性（`colorScheme` / `forcedColors` / `prefersContrast` / `prefersReducedMotion`）、网络预设（回 `No emulation`）、CPU 降速（回 1）、触控（回关）与四项可重置字段；`summarizeEmulateArgs` 回执带 `reset=[…]`，不泄露 header 值 / UA 串。
+- **`isLandscape` 收口**：`reset:["viewport"]`、`reset:["all"]` 与 `viewport:{...}` 覆盖分支都先 `delete state.isLandscape`，只有 `Emulation.setDeviceMetricsOverride` 真正 ack 后才回写；后台页可取 `BUDGET.viewport` 兜底，前台页取不到尺寸且无其他设置生效时返回明确错误，不再静默落一个假 `isLandscape`。
+
+### 7.2 内置视口覆写清除全链路
+
+- **接线（`hostTypes.ts` → `BuiltinBrowserHost.ts` → `WebBrowserService.ts` → `webAgentBridgeHost.ts` → `BrowserService.ts` / `browserToolRunner.ts`）**：宿主补 `agentClearViewportOverride(sessionId, tabId)`；`BrowserService.clearViewportOverride` 先清本会话截图缓存（`shotScale` / `shotClipMap` / 截图），后台页再走一次 `Emulation.clearDeviceMetricsOverride`，最后交宿主清 tab 覆写。
+- **行为**：后台 agent tab 回归 `DEFAULT_AGENT_VIEWPORT`（1280×800）并取消 `pinned`，后续工具调用不会再被拉回旧尺寸；可见前台 agent tab 取消 `deviceEmulation` 后重放组视口预设；用户 tab 清掉 `agentViewport` 并恢复真实尺寸。`browserToolRunner` 的宿主钩子类型放宽为 `void | Promise<void>` 且 `await`，异步清除不会被当成同步完成。
+- **后台 `0×0` 保护**：后台页清完手动视口后立即重新套默认虚拟视口，不会退回 `0×0` 假黑屏。
+
+### 7.3 验证与待实测
+
+- 定向：`npx vitest run src/main/browser/emulateTool.test.ts src/main/browser/BrowserServiceBuiltin.test.ts src/main/webbrowser/webAgentBridgeHost.test.ts` 全绿（含 `reset` 校验 / 摘要 / 执行、后台虚拟视口保护、`isLandscape` 清理、`BrowserService.toolRunHost` 接线与前后台 tab 清除分支）；`src/main/engine/builtinMcpBudget.test.ts` 锁住 `emulate` 的 wire 体积与 Schema 兼容。按契约 417 **未跑全量**。
+- **待用户实测**：内置浏览器后台 tab 先 `emulate({ viewport:{ width:390, height:844, mobile:true } })` 再 `emulate({ reset:["viewport"] })`，页面应回到 1280×800 且后续 `snapshot` / `click` 不再被拉回窄视口；前台 tab 重置后应恢复面板真实宽度。

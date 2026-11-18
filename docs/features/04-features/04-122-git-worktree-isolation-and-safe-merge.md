@@ -353,5 +353,10 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
     - 运行 `npx vitest run src/shared/worktreeMergeError.test.ts mobile/src/components/WorktreeMergeSheet.test.tsx src/renderer/src/components/WorktreeMergePanel.test.tsx test/i18nParity.test.ts`，全量 45 项通过（shared 7 + Sheet 20 + Panel 12 + i18n 6）；
     - 实施契约 203 可失败性自检：双端各一次——回退旧实现（失败走本地 `setError`）→ 新用例精准变红（卡被 refresh 清掉）；去掉文件清单逐行渲染 → 文件清单节点数断言变红；
     - 双端 `typecheck`（Node + Web 双配置）与 `tsc --noEmit -p mobile/tsconfig.json` 零错误；`hooks-guard` / `ui-guard` 通过；`scope:check` 本次文件零越界。
+15. **XAgent 嵌套隔离检出从父叉与降级提示回传（2026-11-18 收口，契约 601）**：
+    - 子代理 `access:'worktree'` 且父会话已在隔离检出时，`SessionLifecycleOpsCoordinator` 优先 `worktree.forkFrom(parentMeta.worktree, engine)`，用返回的 `pathMap` 换算 `cwd` 与多根（无父检出才退回 `worktree.create`）；`shared` 模式继承父 `cwd` / `workspaceId` / `effectiveWorkspaceRoots`，不再被 `settings.workspaces[0].folders[0]` 拉回源仓。
+    - 纯聊天父会话（`chatMode:'chat'`）不继承 scratch / workspace / worktree，子会话走独立 `makeScratchDir` 并保持 `chat` 模式；跨引擎信任只在检出建成后对非托管（直通）目录补写，托管检出由 `WorktreeService` 的 `inheritTrusted` 负责，建 worktree 失败不会提前污染源仓信任。
+    - `forkFrom` / `create` 的降级 `warnings` 同时写入父会话消息流（`⚠ [<子任务名>] …`，契约 369），XAgent 子会话销毁后提示仍可见；`absorbChanges` 改为 async 并等待子会话扫描落定，父会话切到同工作区其他有效根也能吸纳。
+    - 验证：`npx vitest run src/main/engine/session/sessionCoordinators.unit.test.ts` **17 例全绿**（shared 继承、嵌套 forkFrom、chat 隔离、信任边界、警告透传、删除清理）；按契约 417 **未跑全量**。
 ---
 > [← 返回功能索引](../index.md)

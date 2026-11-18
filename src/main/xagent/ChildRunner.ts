@@ -248,16 +248,17 @@ export class ChildRunner {
     let childMeta;
     try {
       const roleTag = task.role ? ` (${task.role})` : '';
+      const parentIsWork = parentMeta.chatMode === 'work';
       childMeta = await this.sessions.createDerivedSession({
         engine: task.engine,
-        cwd: parentMeta.cwd,
-        workspaceId: parentMeta.workspaceId,
+        cwd: parentIsWork ? parentMeta.cwd : '',
+        workspaceId: parentIsWork ? parentMeta.workspaceId : undefined,
         modelId: task.modelId,
         effort: task.effort,
         agentPreset: task.agentPreset,
         permissionMode: task.permissionMode,
         planMode: false,
-        worktree: task.access === 'worktree',
+        worktree: parentIsWork && task.access === 'worktree',
         title: `Subagent${roleTag}`,
         parentSessionId: task.parentSessionId,
         derivedKind: 'xagent',
@@ -274,7 +275,7 @@ export class ChildRunner {
       parentSessionId: task.parentSessionId,
       childSessionId: childMeta.id,
       engine: task.engine,
-      worktree: task.access === 'worktree',
+      worktree: Boolean(childMeta.worktree),
     });
 
     const worktreePath = childMeta.worktree?.entries?.[0]?.path;
@@ -765,7 +766,7 @@ export class ChildRunner {
     if (run.access === 'shared' && run.childSessionId) {
       try {
         if (this.sessions.absorbChanges) {
-          this.sessions.absorbChanges(run.parentSessionId, run.childSessionId);
+          await this.sessions.absorbChanges(run.parentSessionId, run.childSessionId);
         } else {
           this.sessions.linkChanges(run.parentSessionId, run.childSessionId);
         }

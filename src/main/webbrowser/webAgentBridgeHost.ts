@@ -39,6 +39,7 @@ export interface WebAgentBridgeEnv {
   onLayerMessage: (g: WebGroup, tab: WebTab, payload: string, executionContextId?: number) => Promise<void>;
   onNotifyMessage: (g: WebGroup, tab: WebTab, payload: string) => void;
   pushState: (g: WebGroup) => void;
+  reapplyGroupViewport?: (g: WebGroup) => void;
   send: (channel: string, payload: unknown) => void;
 }
 
@@ -579,6 +580,39 @@ export class WebAgentBridgeHost {
 
   hasPinnedViewport(tab: WebTab | undefined): boolean {
     return !!tab?.agentViewport?.pinned;
+  }
+
+  /** 清除 emulate / 手动视口覆盖：agent 后台页回归默认 1280×800（取消 pinned），前台/用户页取消 deviceEmulation 并重放组预设。 */
+  agentClearViewportOverride(sessionId: string, tabId: string): void {
+    const g = this.env.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    const wc = tab?.view?.webContents;
+    if (!g || !tab) return;
+    if (tab.owner === 'agent') {
+      tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
+      const b = tab.view?.getBounds();
+      const visibleForeground = tab.id === g.activeTabId && !!b && b.width > 0 && b.height > 0;
+      if (visibleForeground) {
+        if (wc && !wc.isDestroyed() && wc.getURL()) {
+          try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
+        }
+        if (tab.dbg?.isAttached()) {
+          void tab.dbg.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+        }
+        this.env.reapplyGroupViewport?.(g);
+      } else {
+        this.applyTabAgentViewport(g, tab);
+      }
+      return;
+    }
+    tab.agentViewport = undefined;
+    if (wc && !wc.isDestroyed() && wc.getURL()) {
+      try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
+    }
+    if (tab.dbg?.isAttached()) {
+      void tab.dbg.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+    }
+    this.env.reapplyGroupViewport?.(g);
   }
 
   reapplyTabAgentViewport(g: WebGroup, tab: WebTab): void {

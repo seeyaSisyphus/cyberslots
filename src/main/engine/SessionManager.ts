@@ -1269,6 +1269,7 @@ export class SessionManager {
       startRuntime: (s) => this.startRuntime(s),
       trackStarting: (s, p) => this.trackStarting(s, p),
       saveMessages: (sessionId, messages) => this.saveMessages(sessionId, messages),
+      appendSystemNote: (sessionId, note) => this.appendSystemNote(sessionId, note),
       getMessages: (sessionId) => this.getMessages(sessionId),
       messagesFile: (sessionId) => this.messagesFile(sessionId),
       isDispatching: (sessionId) => this.isDispatching(sessionId),
@@ -2298,8 +2299,8 @@ export class SessionManager {
   }
 
   /** 把同工作区派生子会话（XAgent `'shared'`）的变更台账吸纳进宿主台账（子会话即将删除时保账用）。 */
-  absorbChanges(hostSessionId: string, sourceSessionId: string): void {
-    this.lifecycleOpsCoordinator.absorbChanges(hostSessionId, sourceSessionId);
+  absorbChanges(hostSessionId: string, sourceSessionId: string): Promise<void> | void {
+    return this.lifecycleOpsCoordinator.absorbChanges(hostSessionId, sourceSessionId);
   }
 
   /** 补齐历史赛马角色会话的宿主家族挂接（幂等；旧数据迁移用）。

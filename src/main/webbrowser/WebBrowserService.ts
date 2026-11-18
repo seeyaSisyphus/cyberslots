@@ -106,6 +106,7 @@ export class WebBrowserService {
     onLayerMessage: (g, tab, payload, executionContextId) => this.annotator.onLayerMessage(g, tab, payload, executionContextId),
     onNotifyMessage: (g, tab, payload) => this.annotator.onNotifyMessage(g, tab, payload),
     pushState: (g) => this.pushState(g),
+    reapplyGroupViewport: (g) => this.applyViewport(g),
     send: (channel, payload) => this.send(channel, payload),
   });
   private readonly annotator = new WebAnnotationRecorder({
@@ -1870,6 +1871,7 @@ export class WebBrowserService {
   closeAgentTabs(sessionId: string): void { this.bridge.closeAgentTabs(sessionId); }
   agentMountZeroBounds(sessionId: string, tabId: string): void { this.bridge.agentMountZeroBounds(sessionId, tabId); }
   agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number, opts?: AgentViewportOptions): void { this.bridge.agentSetBackgroundViewport(sessionId, tabId, width, height, opts); }
+  agentClearViewportOverride(sessionId: string, tabId: string): void { this.bridge.agentClearViewportOverride(sessionId, tabId); }
   agentActivateTab(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentActivateTab']> { return this.bridge.agentActivateTab(sessionId, tabId); }
   agentClearDebug(sessionId: string, tabId: string, target?: 'console' | 'network' | 'all', upToTs?: number): boolean { return this.bridge.agentClearDebug(sessionId, tabId, target, upToTs); }
   agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }

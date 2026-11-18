@@ -143,6 +143,11 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     this.webBrowser?.agentSetBackgroundViewport(sessionId, tabId, width, height, opts);
   }
 
+  /** 清除手动视口覆盖，取消 pinned 标志并回归默认后台/前台视口。 */
+  agentClearViewportOverride(sessionId: string, tabId: string): void {
+    this.webBrowser?.agentClearViewportOverride(sessionId, tabId);
+  }
+
   /** 激活内置浏览器中的指定标签页。 */
   agentActivateTab(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean } {
     return this.webBrowser?.agentActivateTab(sessionId, tabId) ?? { ok: false, visible: false, popped: false };

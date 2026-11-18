@@ -1081,4 +1081,39 @@ describe('XAgentService', () => {
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
   });
+
+  it('bounds cachedEnginesHint when refreshing a large 8-engine catalog so agent_spawn stays compact', async () => {
+    const engines: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'];
+    catalogList = engines.map((id) => ({
+      id,
+      available: true,
+      defaultModelId: `provider/extremely-verbose-model-identifier-for-${id}-v9.5-preview`,
+      defaultEffort: 'high',
+      models: [
+        {
+          id: `provider/extremely-verbose-model-identifier-for-${id}-v9.5-preview`,
+          efforts: ['low', 'medium', 'high', 'max'],
+        },
+      ],
+    }));
+
+    await service.refreshCatalogSummary();
+    const manifest = JSON.parse(service.manifestJson()) as Array<{
+      name: string;
+      description: string;
+      inputSchema: Record<string, unknown>;
+    }>;
+    const spawnSpec = manifest.find((t) => t.name === 'agent_spawn')!;
+    const enginesMatch = spawnSpec.description.match(/Engines: (.*)\. Always omit/);
+    const capturedHint = enginesMatch?.[1] ?? '';
+    expect(capturedHint.length).toBeGreaterThan(0);
+    expect(capturedHint.length).toBeLessThanOrEqual(260);
+    for (const id of engines) {
+      expect(capturedHint).toContain(id);
+    }
+    const openParens = (capturedHint.match(/\(/g) ?? []).length;
+    const closeParens = (capturedHint.match(/\)/g) ?? []).length;
+    expect(openParens).toBe(closeParens);
+    expect(JSON.stringify(spawnSpec).length).toBeLessThanOrEqual(1450);
+  });
 });

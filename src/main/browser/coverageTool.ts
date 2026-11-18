@@ -99,30 +99,30 @@ export const CODE_COVERAGE_TOOL_DEF: BrowserToolDef = {
   name: "code_coverage",
   tier: "inspect",
   description:
-    "Measure JS and CSS byte-level code coverage on the current page via CDP Profiler and CSS rule usage tracking (Chrome DevTools Coverage panel equivalent). Supports 'snapshot' (one-shot, optionally with reload=true) or interactive 'start'/'stop'.",
+    "Measure JS/CSS byte coverage via CDP Profiler/CSS tracking ('snapshot' with optional reload, or 'start'/'stop').",
   inputSchema: {
     type: "object",
     properties: {
       action: {
         type: "string",
         enum: ["snapshot", "start", "stop"],
-        description: "Coverage lifecycle mode: 'snapshot' (default, one-shot), 'start', or 'stop'.",
+        description: "Mode: 'snapshot' (default), 'start', or 'stop'.",
       },
-      js: { type: "boolean", description: "Track JavaScript coverage (default true)." },
-      css: { type: "boolean", description: "Track CSS rule coverage (default true)." },
+      js: { type: "boolean", description: "Track JS (default true)." },
+      css: { type: "boolean", description: "Track CSS (default true)." },
       reload: {
         type: "boolean",
-        description: "Reload the page after starting tracking (applies to 'snapshot' and 'start', default false).",
+        description: "Reload after start (snapshot/start, default false).",
       },
       callCount: {
         type: "boolean",
-        description: "Collect JS execution call counts in addition to binary used/unused (default false).",
+        description: "Include JS call counts (default false).",
       },
       limit: {
         type: "integer",
         minimum: 1,
         maximum: 100,
-        description: "Max scripts/stylesheets to return sorted by unusedBytes descending (default 30).",
+        description: "Max entries sorted by unusedBytes desc (default 30).",
       },
     },
   },

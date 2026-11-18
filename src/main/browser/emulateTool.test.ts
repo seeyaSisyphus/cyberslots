@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CDPSession, Page } from "playwright-core";
 
 import {
+  EMULATE_TOOL_DEF,
   NETWORK_PRESETS,
   runEmulateTool,
   summarizeEmulateArgs,
@@ -168,5 +169,95 @@ describe("emulateTool — execution", () => {
     expect(clearViewportOverride).toHaveBeenCalledTimes(1);
     expect(applyBuiltinBackgroundViewport).toHaveBeenCalledWith("s1", ref, page);
     expect(cdpCalls.some((c) => c.method === "Emulation.clearDeviceMetricsOverride")).toBe(false);
+  });
+
+  it("EMULATE_TOOL_DEF 全部属性无数组 type 且 reset 校验/摘要/重置生效（含后台虚拟视口保护与 isLandscape 清理）", async () => {
+    const props = (EMULATE_TOOL_DEF.inputSchema.properties ?? {}) as Record<string, { type?: unknown; oneOf?: unknown }>;
+    for (const [k, def] of Object.entries(props)) {
+      expect(Array.isArray(def.type), `property ${k} must not use array type`).toBe(false);
+      if (def.type !== undefined) {
+        expect(typeof def.type, `property ${k} must use string type`).toBe("string");
+      } else {
+        expect(Array.isArray(def.oneOf), `property ${k} without type must use oneOf`).toBe(true);
+      }
+    }
+
+    expect(validateEmulateArgs({ reset: "all" })).toContain("非空");
+    expect(validateEmulateArgs({ reset: [123] })).toContain("geolocation");
+    expect(validateEmulateArgs({ reset: [] })).toContain("非空");
+    expect(validateEmulateArgs({ reset: ["badKey"] })).toContain("geolocation");
+    expect(validateEmulateArgs({ reset: ["geolocation", "viewport"] })).toBeUndefined();
+    expect(validateEmulateArgs({ reset: ["all"] })).toBeUndefined();
+    expect(summarizeEmulateArgs({ reset: ["geolocation", "viewport"] })).toContain(
+      "reset=[geolocation,viewport]",
+    );
+
+    const ref = makeRef();
+    const { host, page, cdpCalls, applyBuiltinBackgroundViewport, clearViewportOverride } = harness({
+      background: true,
+    });
+    await runEmulateTool(host, "s1", ref, page, {
+      colorScheme: "dark",
+      networkConditions: "Slow 3G",
+      cpuThrottlingRate: 4,
+      geolocation: { latitude: 31.23, longitude: 121.47 },
+      userAgent: "CustomAgent/1.0",
+      extraHttpHeaders: { "X-Test": "1" },
+      viewport: { width: 390, height: 844, hasTouch: true, isLandscape: true },
+    });
+    expect(ref.emulation?.isLandscape).toBe(true);
+
+    // reset: ["viewport"] 必须同时清理 isLandscape，避免状态残留
+    cdpCalls.length = 0;
+    const cleared = await runEmulateTool(host, "s1", ref, page, {
+      reset: ["geolocation", "userAgent", "extraHttpHeaders", "viewport"],
+    });
+    expect(cleared.isError).toBeUndefined();
+    expect(cdpCalls).toContainEqual({ method: "Emulation.clearGeolocationOverride", params: undefined });
+    expect(cdpCalls).toContainEqual({ method: "Emulation.setUserAgentOverride", params: { userAgent: "" } });
+    expect(cdpCalls).toContainEqual({ method: "Network.setExtraHTTPHeaders", params: { headers: {} } });
+    expect(clearViewportOverride).toHaveBeenCalledTimes(1);
+    expect(applyBuiltinBackgroundViewport).toHaveBeenCalledWith("s1", ref, page);
+    expect(ref.emulation?.geolocation).toBeUndefined();
+    expect(ref.emulation?.viewport).toBeUndefined();
+    expect(ref.emulation?.isLandscape).toBeUndefined();
+    // 媒体与节流未被单独 reset 清掉，直到 reset: ["all"]
+    expect(ref.emulation?.colorScheme).toBe("dark");
+
+    cdpCalls.length = 0;
+    await runEmulateTool(host, "s1", ref, page, { reset: ["all"] });
+    expect(cdpCalls).toContainEqual({ method: "Emulation.setEmulatedMedia", params: { features: [] } });
+    expect(cdpCalls).toContainEqual({
+      method: "Network.emulateNetworkConditions",
+      params: NETWORK_PRESETS["No emulation"],
+    });
+    expect(cdpCalls).toContainEqual({ method: "Emulation.setCPUThrottlingRate", params: { rate: 1 } });
+    expect(cdpCalls).toContainEqual({
+      method: "Emulation.setTouchEmulationEnabled",
+      params: { enabled: false, maxTouchPoints: 1 },
+    });
+    expect(ref.emulation).toEqual({});
+
+    // 同次传入 reset + 新设置时，显式传入字段优先于 reset
+    await runEmulateTool(host, "s1", ref, page, { isLandscape: true, viewport: { width: 800, height: 600 } });
+    await runEmulateTool(host, "s1", ref, page, {
+      reset: ["all"],
+      colorScheme: "light",
+      viewport: { width: 390, height: 844 },
+    });
+    expect(ref.emulation?.colorScheme).toBe("light");
+    expect(ref.emulation?.viewport).toEqual({ width: 390, height: 844 });
+    expect(ref.emulation?.isLandscape).toBeUndefined();
+    expect(ref.emulation?.cpuThrottlingRate).toBeUndefined();
+
+    // 后台页 { reset: ["all"], isLandscape: true } 仍可按默认后台视口尺寸应用方向
+    cdpCalls.length = 0;
+    const resetWithLandscape = await runEmulateTool(host, "s1", ref, page, {
+      reset: ["all"],
+      isLandscape: true,
+    });
+    expect(resetWithLandscape.isError).toBeUndefined();
+    expect(ref.emulation?.isLandscape).toBe(true);
+    expect(ref.emulation?.viewport).toBeUndefined();
   });
 });

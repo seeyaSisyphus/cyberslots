@@ -163,3 +163,4 @@
 
 586. **用量模型分桶的费率变体必须单列契约（强制）**：模型家族分桶规则必须为费率不同的档位变体（如 `k3.1-pro-highspeed` 与 `k3.1-pro`、`wb/g:` 国际站与裸名国内站）各自保留独立家族规则并排在基础家族之前，严禁被基础家族正则的 `\b` 吞并后合并成一行显示「多种费率」。新增变体必须同时补家族标签与同桶 / 异桶双向回归用例。回归锚点：`src/main/usage/usageGrouping.test.ts`。
 
+601. **XAgent 派生子会话工作区与信任继承契约（强制）**：`derivedKind:'xagent'` 派生必须按父会话 `chatMode` 分档——`work` 父会话继承 `cwd` / `workspaceId` / `effectiveWorkspaceRoots`（`access:'worktree'` 且父已在隔离检出时从 `parentMeta.worktree` `forkFrom` 并用 `pathMap` 换算），`chat` 父会话不继承 scratch 并另起独立 `makeScratchDir`。跨引擎派发必须对 `[cwd, ...parentRoots]` 逐根过信任门，`store` 已信任目录只在 worktree 建成后对非托管根补 `confirm`；`forkFrom` / `create` 的降级 `warnings` 必须回传父会话。派生会话收尾吸纳变更必须先等 `scanSettle` 落定，再按父会话任一有效根判断同工作区。回归锚点：`src/main/engine/session/sessionCoordinators.unit.test.ts`。

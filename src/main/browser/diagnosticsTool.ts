@@ -67,13 +67,13 @@ export const GET_ISSUES_TOOL_DEF: BrowserToolDef = {
   name: "get_issues",
   tier: "read",
   description:
-    "Read browser-native DevTools Audits evidence (Cookie, MixedContent, CORS, CSP, deprecations) collected via CDP. Use after failed API/auth flows or audit_page to distinguish platform/security issues from product rendering defects. URLs are redacted.",
+    "Read DevTools Audits issues (Cookie, MixedContent, CORS, CSP, deprecations; URLs redacted).",
   inputSchema: {
     type: "object",
     properties: {
-      limit: { type: "integer", minimum: 1, maximum: 200, description: "Max issues to return (default 50)." },
-      code: { type: "string", description: "Optional issue code substring filter (e.g. Cookie, MixedContent, ContentSecurityPolicy)." },
-      clear: { type: "boolean", description: "Clear buffered issues after reading (default false)." },
+      limit: { type: "integer", minimum: 1, maximum: 200, description: "Max issues (default 50)." },
+      code: { type: "string", description: "Issue code filter (e.g. Cookie, CORS, CSP)." },
+      clear: { type: "boolean", description: "Clear after reading (default false)." },
     },
   },
 };
@@ -82,24 +82,24 @@ export const MEMORY_SNAPSHOT_TOOL_DEF: BrowserToolDef = {
   name: "memory_snapshot",
   tier: "inspect",
   description:
-    "Inspect page memory/DOM metrics (metrics), force GC & measure reclaimed heap (gc), run V8 allocation sampling (sampling), or export a full V8 .heapsnapshot file (heap — always requires per-call approval).",
+    "Inspect memory/DOM metrics ('metrics'), force GC ('gc'), sample V8 allocations ('sampling'), or export .heapsnapshot ('heap', per-call approval).",
   inputSchema: {
     type: "object",
     properties: {
       mode: {
         type: "string",
         enum: ["metrics", "gc", "sampling", "heap"],
-        description: "Memory inspection mode: 'metrics' (default), 'gc', 'sampling', or 'heap'.",
+        description: "Mode: 'metrics' (default), 'gc', 'sampling', 'heap'.",
       },
       durationMs: {
         type: "integer",
         minimum: 0,
         maximum: 5000,
-        description: "Sampling duration in ms when mode='sampling' (default 1200).",
+        description: "Sampling ms (default 1200).",
       },
       filePath: {
         type: "string",
-        description: "Optional .heapsnapshot output path (mode='heap') inside workspace, downloads, or browser payload dir.",
+        description: ".heapsnapshot output path (workspace/downloads/browser-payloads).",
       },
     },
   },

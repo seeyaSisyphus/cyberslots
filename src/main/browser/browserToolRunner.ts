@@ -176,7 +176,7 @@ export interface BrowserToolRunHost {
     page: Page,
     opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
   ) => Promise<void>;
-  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void;
+  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void | Promise<void>;
   maybeAppendSnapshot: (
     ref: PageRef,
     page: Page,

@@ -36,7 +36,7 @@ export const AUDIT_PAGE_TOOL_DEF: BrowserToolDef = {
   name: "audit_page",
   tier: "read",
   description:
-    "Run a visual-test quality gate across Accessibility/WCAG contrast, Best Practices (HTTPS/mixed content/console/network errors), SEO and quick Performance/DOM metrics. Returns 0-100 category scores and actionable violations. Pair with visual_compare for pixel regressions and get_issues for browser-native CORS/CSP/MixedContent evidence.",
+    "Audit accessibility/WCAG contrast, best practices, SEO and DOM metrics (0-100 scores + violations). Pair with visual_compare and get_issues.",
   inputSchema: {
     type: "object",
     properties: {
@@ -46,17 +46,17 @@ export const AUDIT_PAGE_TOOL_DEF: BrowserToolDef = {
           type: "string",
           enum: ["accessibility", "contrast", "best-practices", "seo", "performance"],
         },
-        description: "Audit categories to run (default all 5).",
+        description: "Categories (default all 5).",
       },
       maxNodes: {
         type: "integer",
         minimum: 1,
         maximum: 20,
-        description: "Maximum sample element nodes per failing rule (default 5).",
+        description: "Sample nodes/rule (default 5).",
       },
       includePasses: {
         type: "boolean",
-        description: "Include list of passing rule IDs per category (default false).",
+        description: "Include passing rule IDs (default false).",
       },
     },
   },

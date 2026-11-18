@@ -195,6 +195,45 @@
 
 ---
 
+## 13. 2026-11-18 收口：内置 MCP 清单预算 · 派生子会话工作区 / 信任继承
+
+用户先要求「派 kimi 和 pi 的 xagent 独立出方案再红队审核」，结果当前 Antigravity 会话的工具面上只有 `agent_status` / `agent_wait` / `agent_send` / `agent_cancel`，**`agent_spawn` 根本不存在**；内置浏览器同样缺 `emulate` 与 `mock_route`。随后用户要求「你把 xagent 派发修复」，并把双路只读审核提的边界问题一并收口。
+
+**判定：功能设计遗漏补齐 + 纯 bug 修复。**
+
+- **设计遗漏**：三个内置 MCP server 的清单只按「工具齐全」规划，没规划宿主注入预算（Antigravity CLI 对 Skills + MCP Tools 设 20,000 token 上限，超限时按体积降序静默禁用最大工具）；`agent_spawn` 等描述还随引擎默认模型清单无限膨胀。
+- **设计遗漏**：XAgent 派生会话只规划了「派生一个子会话」，没规划它与父会话的**工作区/隔离/信任继承边界** —— 隔离 worktree 父会话 `shared` 派发会被 `settings.workspaces` 拉回主仓、纯聊天父会话把自己的 scratch 目录当工作区、嵌套 `access:'worktree'` 从源仓 HEAD 起分支而非父检出、跨引擎派发丢失用户已信任状态、`forkFrom` 降级警告只落进随后销毁的隐藏子会话。
+- **纯 bug**：`absorbChanges` 未等待子会话 `scanTurnEnd` 扫描落定就吸纳；`delete` 用字面量路径比较残留会话；Mock Schema 压缩过程丢了 `sequence[].fail` 枚举。
+
+### 13.1 清单预算与 Schema 兼容（契约 600）
+
+- **去重复 + 保约束（`src/main/browser/policy.ts`）**：抽出 `MOCK_SEQUENCE_STEP_PROPERTIES` 供 `sequence.items` 与顶层步骤字段共用，`sequence[].fail` 保留完整 `enum: [...MOCK_ABORT_REASONS]`；header map 收敛为 `HEADER_MAP_SCHEMA = { oneOf: [{ type:'object', additionalProperties: { type:'string' } }] }`，`batch.items` 改 `oneOf` + `urlPattern` 包裹，避免「无 `properties` 的裸 `object` / schema 型 `additionalProperties`」被 Gemini `convertMapToSchema` 判为非法。
+- **`emulate` Schema（`src/main/browser/emulateTool.ts`）**：`geolocation` / `userAgent` / `viewport` 从 `["object","null"]` / `["string","null"]` 改单字符串 `type`，`extraHttpHeaders` 用 `oneOf` 包裹；`reset` 用 `enum` 声明可重置项。运行时仍兼容旧的 `null` 写法。
+- **全量瘦身**：`computer/policy.ts` 的 `TARGET_PROPS` / `HANDLE_PROP` / 13 个工具与 `bgVariant`、以及 `navArgs` / `screencastTool` / `inputTools` / `auditTool` / `coverageTool` / `cssStylesTool` / `diagnosticsTool` / `performanceTool` 逐条压缩重复语义描述；`XAgentService.manifestJson()` 的 5 个工具同步瘦身。
+- **引擎摘要预算（`src/main/xagent/XAgentService.ts`）**：`refreshCatalogSummary()` 整串 ≤260 字符时原样输出；超预算先保留**全部可用引擎 ID**、再逐项尝试升级为 `engine(default:<model>,effort:<effort>)`；仍超则按引擎边界截断并补 `... (+N more)`，**绝不在词中或括号内硬切**。
+- **门禁（新增 `src/main/engine/builtinMcpBudget.test.ts`）**：锁 67 个内置工具（browser 49 + computer 13 + agents 5）wire JSON 总量 ≤45,000B、按 Antigravity 前缀 + `toolSummary` 展开后 ≤65,000B、单工具 ≤3,200B（`agent_spawn` ≤1,450B / `mock_route` ≤3,200B / `emulate` ≤1,950B），并递归禁止数组 `type`、无 `properties` 的嵌套 `object` 与 schema 型 `additionalProperties`；两条反例自检证明校验器「真会红」。终态实测：`mock_route` 3,190B、`emulate` 1,817B、browser 49 工具合计 31,313B，前台 / 后台展开总量均低于阈值。
+
+### 13.2 派生子会话的工作区 / worktree / 信任继承
+
+- **纯聊天父会话不继承 scratch（`src/main/xagent/ChildRunner.ts`）**：父 `chatMode !== 'work'` 时 `createDerivedSession` 传空 `cwd`、不传 `workspaceId` 与 `worktree`；子会话由 `makeScratchDir(id)` 另起独立目录并保持 `chat` 模式，删除时不会误删父 scratch，也不把内部目录写进信任列表。
+- **工作父会话完整继承（`src/main/engine/session/sessionLifecycleOpsCoordinator.ts` 的 `createInner`）**：`derivedKind === 'xagent'` 且父为 `work` 时，`cwd` 优先取 `req.cwd || parentMeta.cwd`（不再被 `settings.workspaces[0].folders[0]` 覆盖），`workspaceId` 与 `effectiveWorkspaceRoots(parentMeta)` 一并继承 —— 父在隔离 worktree / 多根工作区时子会话留在同一组根，`shared` 收尾的变更吸纳才能命中。
+- **嵌套隔离检出从父叉**：`access:'worktree'` 且父已有 `parentMeta.worktree` 时优先 `worktree.forkFrom(parentMeta.worktree, engine)`，用返回的 `pathMap` 换算 `cwd` 与全部根；无父检出才退回 `worktree.create(baseFolders, engine)`。
+- **跨引擎信任传播**：对 `[cwd, ...parentRoots]` 逐根 `trust.isTrusted`；未信任按 `workspaceAutoTrust` 自动 `confirm` 或抛 `UntrustedWorkspaceError`（不绕过门禁）。跨引擎且来源为 `store` 的已信任目录改成**延迟 confirm**：非 worktree 路径直接补写目标引擎信任；worktree 路径在建好检出后才对非托管（直通）目录补写，托管检出本身由 `WorktreeService` 的 `inheritTrusted` 负责，避免建 worktree 失败时先把源仓信任写脏；同引擎派发不重复 `confirm`。
+- **降级警告回传父会话（契约 369）**：`forkFrom` / `create` 返回的 `worktreeWarnings` 除写入子会话消息流外，经新增宿主端口 `appendSystemNote` 以 `⚠ [<子任务名>] …` 形式投递父会话，XAgent 子会话销毁后提示不丢。
+- **变更吸纳时序（`absorbChanges`）**：改为 `async` 并沿 `scanSettle` 链等待子会话扫描落定（最多追平到稳定值），再判断父会话 `effectiveWorkspaceRoots` 中**任一有效根**与子会话 `cwd` 相同时按子会话根吸纳；`SessionManager.absorbChanges` / `XAgentSessionPort.absorbChanges` / `ChildRunner` 全链路改为可等待。删除会话时的残留目录比较改用 `isSameWorkspacePath`，大小写与尾斜杠差异不再误删/漏删。
+
+### 13.3 关键文件
+
+`src/main/browser/policy.ts`、`src/main/browser/emulateTool.ts`、`src/main/browser/{navArgs,screencastTool,inputTools,auditTool,coverageTool,cssStylesTool,diagnosticsTool,performanceTool}.ts`、`src/main/computer/policy.ts`、`src/main/xagent/{XAgentService,ChildRunner,ports,sessionPortImpl}.ts`、`src/main/engine/session/sessionLifecycleOpsCoordinator.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/builtinMcpBudget.test.ts`。
+
+### 13.4 验证与待实测
+
+- 定向：`builtinMcpBudget` / `emulateTool` / `XAgentService` / `sessionCoordinators.unit` / `BrowserServiceBuiltin` **5 文件 / 73 例**终态复跑全绿；同批次完整定向覆盖 25 文件 / 597 例、浏览器补充 10 文件 / 152 例、session 包 8 文件 / 65 例、`engineParity` 32 例全绿。
+- 静态：`npm run typecheck`（node / web / mobile / tests 四段 + 全链守卫）通过；`arch-budget-guard` / `contract-verify` / `xagent-boundary-guard` / `scope:check` / `verify:artifacts` 通过。按契约 417 **未跑全量**。
+- **待用户实测**：重载主进程后新开 Antigravity 会话，确认 `agent_spawn` / `emulate` / `mock_route` 均在工具面且可调用；在隔离 worktree 多根父会话分别以 `shared` / `worktree` 派发跨引擎子代理，确认子会话 `cwd` 不逃逸、变更能在父会话清单看到、父分支缺失时父会话收到降级提示。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）

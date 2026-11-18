@@ -8,15 +8,13 @@ const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "network
 export const NAV_WAIT_UNTIL_PROP = {
   type: "string",
   enum: ["commit", "domcontentloaded", "load", "networkidle"],
-  description:
-    "Lifecycle stage to wait for (default 'domcontentloaded'; pass 'commit' to inspect initial skeleton/loading states before in-flight API requests finish).",
+  description: "Wait stage (default 'domcontentloaded'; 'commit' captures initial skeleton).",
 } as const;
 
 export const STATIC_HTML_PROP = {
   type: "string",
   maxLength: MAX_STATIC_HTML_CHARS,
-  description:
-    "Optional self-contained HTML harness injected via CDP Page.setDocumentContent without hitting SPA router fallback (url becomes optional when html is set).",
+  description: "Static HTML harness injected via CDP Page.setDocumentContent (url optional).",
 } as const;
 
 export function isAllowedPolicyNavUrl(url: string): boolean {

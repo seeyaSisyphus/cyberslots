@@ -37,6 +37,7 @@ import { SteerEchoTracker } from './steerEchoTracker';
 import { TurnClock } from './turnClock';
 import type { LiveSession } from './sessionTypes';
 import { MessageStore } from '../messageStore';
+import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError } from '../../worktree/WorktreeService';
 
 const dirs: string[] = [];
@@ -1105,5 +1106,677 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
         'wt.cleanup',
       ]),
     );
+  });
+
+  function makeLifecycleTestHost(opts: {
+    dir: string;
+    settings?: AppSettings;
+    sessions?: Map<string, LiveSession>;
+    trust?: LifecycleOpsHost['trust'];
+    worktree?: Partial<LifecycleOpsHost['worktree']>;
+    scanSettle?: Map<string, Promise<void>>;
+    onAbsorb?: (hostId: string, sourceId: string, sourceCwd?: string) => void;
+    onDestroyRoot?: (root: string) => void;
+    onSaveMessages?: (sessionId: string, messages: UnifiedMessage[]) => void;
+    onAppendSystemNote?: (sessionId: string, note: UnifiedMessage) => void;
+    effectiveWorkspaceRoots?: (meta: SessionMeta) => string[];
+  }): { host: LifecycleOpsHost; sessions: Map<string, LiveSession>; calls: string[] } {
+    const sessions = opts.sessions ?? new Map<string, LiveSession>();
+    const calls: string[] = [];
+    const repo = join(opts.dir, 'default-repo');
+    const host: LifecycleOpsHost = {
+      sessions,
+      settings: { get: () => opts.settings ?? makeSettings({ workspaceAutoTrust: false }) },
+      userDataDir: opts.dir,
+      trust: opts.trust ?? {
+        isTrusted: async () => ({ trusted: true, source: 'engine' }),
+        confirm: async () => {
+          calls.push('trust.confirm');
+          return { propagated: true };
+        },
+      },
+      worktree: {
+        create: async () => {
+          calls.push('wt.create');
+          return {
+            worktree: {
+              branch: 'feat/create',
+              entries: [
+                { repoRoot: repo, path: join(opts.dir, 'wt-create'), branch: 'feat/create', sourceRepo: repo, managed: true, baseCommit: 'HEAD' },
+              ],
+            },
+            warnings: [],
+          };
+        },
+        markOwnership: async () => {
+          calls.push('wt.mark');
+        },
+        precheckDelete: async () => ({ dirty: false, hasCommits: false, entries: [] }),
+        cleanup: async () => {
+          calls.push('wt.cleanup');
+        },
+        ...opts.worktree,
+      },
+      createUntrustedWorkspaceError: (engine, cwd) => new Error(`untrusted:${engine}:${cwd}`),
+      createWorktreeError: (code, msg) => new Error(`${code}:${msg}`),
+      mapRootToWorktree: (wt, root) => {
+        const entry = wt.entries.find((e) => isSameWorkspacePath(e.sourceRepo, root));
+        if (!entry) return root;
+        return entry.relCwd ? join(entry.path, ...entry.relCwd.split('/')) : entry.path;
+      },
+      sharesWorktree: (a, b) =>
+        Boolean(a && b && a.entries.some((ea) => b.entries.some((eb) => isSameWorkspacePath(ea.path, eb.path)))),
+      supportsAgentPreset: () => false,
+      retainTowerSessionHint: () => undefined,
+      messageStore: {
+        evict: async () => undefined,
+        delete: async () => undefined,
+      },
+      changes: {
+        listMerged: async () => [],
+        diffMerged: async (_id, _r, p) => ({ path: p, before: null, after: null }),
+        revertMerged: async () => ({ reverted: [], conflicts: [] }),
+        acceptMerged: async () => undefined,
+        revertSafety: () => null,
+        undoLastRevert: async () => [],
+        link: () => undefined,
+        absorb: (hostId, sourceId, sourceCwd) => {
+          calls.push(`changes.absorb:${hostId}:${sourceId}`);
+          opts.onAbsorb?.(hostId, sourceId, sourceCwd);
+        },
+        undoPreview: async () => null,
+        undoRevert: async () => ({ reverted: [], conflicts: [] }),
+        dropMark: async () => undefined,
+        destroyRoot: async (root) => {
+          calls.push(`changes.destroyRoot:${root}`);
+          opts.onDestroyRoot?.(root);
+        },
+        auditList: async () => ({ entries: [], widened: 0 }),
+        baselineChangedPaths: async () => [],
+        noteEdit: () => undefined,
+        noteShellEvidence: () => [],
+      },
+      usageRollbackLedger: { append: async () => undefined },
+      usageCheckpointLedger: { removeTurns: async () => undefined },
+      usageLedger: { append: async () => undefined },
+      closingSessions: new Set(),
+      closingInFlight: new Map(),
+      undoingSessions: new Set(),
+      retiredPromptMarks: new Map(),
+      recoveredChangeSessions: new Set(),
+      scanSettle: opts.scanSettle ?? new Map(),
+      getTarget: () => undefined,
+      require: (id) => sessions.get(id)!,
+      policyOf: (meta) => sessionPolicyFor(meta),
+      effectiveWorkspaceRoots:
+        opts.effectiveWorkspaceRoots ??
+        ((meta) => (meta.workspaceRoots?.length ? meta.workspaceRoots : meta.cwd ? [meta.cwd] : [])),
+      makeScratchDir: (id) => join(opts.dir, 'scratch', id),
+      forkWindowFor: async () => undefined,
+      nativeHandover: () => undefined,
+      startRuntime: async () => undefined,
+      trackStarting: async (_s, p) => p,
+      saveMessages: async (sid, messages) => {
+        opts.onSaveMessages?.(sid, messages);
+      },
+      appendSystemNote: async (sid, note) => {
+        opts.onAppendSystemNote?.(sid, note);
+      },
+      getMessages: () => [],
+      messagesFile: (id) => join(opts.dir, 'messages', `${id}.json`),
+      isDispatching: () => false,
+      raceActiveForHost: () => false,
+      cancelTurnRetry: () => undefined,
+      checkpointInFlightUsage: () => undefined,
+      markRetiredEpoch: () => undefined,
+      bumpAdapterEpoch: () => 0,
+      clearPendingSteerEcho: () => undefined,
+      abortPendingDispatches: () => false,
+      clearSubagentTranscriptCache: () => undefined,
+      flushBackgroundUsage: () => undefined,
+      resetEngineBgTasks: () => undefined,
+      releaseBuiltinMcpSession: () => undefined,
+      emitLocal: () => undefined,
+      onSessionClosed: () => undefined,
+      pruneSubagentApplyPending: () => undefined,
+      onSessionDeletedState: () => undefined,
+      usageRows: () => [],
+      dropUsageRowCacheEntry: () => undefined,
+      dropSearchIndex: () => undefined,
+      flushBatchNow: () => undefined,
+      replaySeedBudgetForSync: () => 0,
+      queueSeedDocumentUpgrade: () => undefined,
+      forward: () => undefined,
+      notifyMetasChanged: () => undefined,
+      persistMetas: () => undefined,
+      prepareRaceContextHandover: async () => ({
+        messages: [],
+        receipt: { channel: 'text', turns: 0, seedCount: 0, chars: 0 },
+        handover: { channel: 'text', seed: '' },
+        seedTokens: 0,
+      }),
+      forgetSessionRuntimeStateOnClose: () => undefined,
+      resetSessionMetaOnUndo: () => undefined,
+    };
+    return { host, sessions, calls };
+  }
+
+  it('11. shared XAgent 从 isolated worktree 多根父会话派生时继承父 cwd 与 workspaceRoots 并通过 absorbChanges', async () => {
+    const dir = tmpDir('coord-xagent-shared-');
+    const mainRoot1 = join(dir, 'repo1');
+    const mainRoot2 = join(dir, 'repo2');
+    const wtRoot1 = join(dir, 'wt-parent', 'repo1');
+    const wtRoot2 = join(dir, 'wt-parent', 'repo2');
+    const settings = makeSettings({
+      workspaces: [{ id: 'ws-1', name: 'ws-1', folders: [mainRoot1, mainRoot2], createdAt: 1000 }],
+    });
+    const parent = makeSession({
+      meta: makeMeta({
+        id: 'parent-1',
+        engine: 'antigravity',
+        chatMode: 'work',
+        cwd: wtRoot1,
+        workspaceId: 'ws-1',
+        workspaceRoots: [wtRoot1, wtRoot2],
+        worktree: {
+          branch: 'feat/parent',
+          entries: [
+            { repoRoot: mainRoot1, path: wtRoot1, branch: 'feat/parent', sourceRepo: mainRoot1, managed: true, baseCommit: 'HEAD' },
+            { repoRoot: mainRoot2, path: wtRoot2, branch: 'feat/parent', sourceRepo: mainRoot2, managed: true, baseCommit: 'HEAD' },
+          ],
+        },
+      }),
+    });
+    const sessions = new Map<string, LiveSession>([['parent-1', parent]]);
+    const absorbed: Array<{ hostId: string; sourceId: string; sourceCwd?: string }> = [];
+    const { host } = makeLifecycleTestHost({
+      dir,
+      settings,
+      sessions,
+      onAbsorb: (hostId, sourceId, sourceCwd) => absorbed.push({ hostId, sourceId, sourceCwd }),
+    });
+
+    const coord = new SessionLifecycleOpsCoordinator(host);
+    const child = await coord.create({
+      engine: 'kimi',
+      cwd: wtRoot1,
+      workspaceId: 'ws-1',
+      parentSessionId: 'parent-1',
+      derivedKind: 'xagent',
+    });
+
+    expect(child.cwd).toBe(wtRoot1);
+    expect(child.workspaceRoots).toEqual([wtRoot1, wtRoot2]);
+    expect(child.worktree).toBeUndefined();
+
+    await coord.absorbChanges('parent-1', child.id);
+    expect(absorbed).toEqual([{ hostId: 'parent-1', sourceId: child.id, sourceCwd: wtRoot1 }]);
+  });
+
+  it('12. worktree 模式 XAgent 在 worktree 父会话下走 forkFrom 并将 cwd 与 workspaceRoots 映射到新派生 worktree', async () => {
+    const dir = tmpDir('coord-xagent-fork-');
+    const mainRoot1 = join(dir, 'repo1');
+    const mainRoot2 = join(dir, 'repo2');
+    const wtParent1 = join(dir, 'wt-parent', 'repo1');
+    const wtParent2 = join(dir, 'wt-parent', 'repo2');
+    const wtChild1 = join(dir, 'wt-child', 'repo1');
+    const wtChild2 = join(dir, 'wt-child', 'repo2');
+    const settings = makeSettings({
+      workspaces: [{ id: 'ws-1', name: 'ws-1', folders: [mainRoot1, mainRoot2], createdAt: 1000 }],
+    });
+    const parentWorktree = {
+      branch: 'feat/parent',
+      entries: [
+        { repoRoot: mainRoot1, path: wtParent1, branch: 'feat/parent', sourceRepo: mainRoot1, managed: true, baseCommit: 'HEAD' },
+        { repoRoot: mainRoot2, path: wtParent2, branch: 'feat/parent', sourceRepo: mainRoot2, managed: true, baseCommit: 'HEAD' },
+      ],
+    };
+    const forkedWorktree = {
+      branch: 'feat/child-fork',
+      entries: [
+        { repoRoot: mainRoot1, path: wtChild1, branch: 'feat/child-fork', sourceRepo: mainRoot1, managed: true, baseCommit: 'HEAD' },
+        { repoRoot: mainRoot2, path: wtChild2, branch: 'feat/child-fork', sourceRepo: mainRoot2, managed: true, baseCommit: 'HEAD' },
+      ],
+    };
+    const parent = makeSession({
+      meta: makeMeta({
+        id: 'parent-wt',
+        engine: 'antigravity',
+        chatMode: 'work',
+        cwd: wtParent1,
+        workspaceId: 'ws-1',
+        workspaceRoots: [wtParent1, wtParent2],
+        worktree: parentWorktree,
+      }),
+    });
+    const sessions = new Map<string, LiveSession>([['parent-wt', parent]]);
+    const forkCalls: Array<{ branch: string; engine: EngineId }> = [];
+    const { host, calls } = makeLifecycleTestHost({
+      dir,
+      settings,
+      sessions,
+      worktree: {
+        forkFrom: async (wt, engine) => {
+          forkCalls.push({ branch: wt.branch, engine });
+          return {
+            worktree: forkedWorktree,
+            warnings: [],
+            pathMap: [
+              { from: wtParent1, to: wtChild1 },
+              { from: wtParent2, to: wtChild2 },
+            ],
+          };
+        },
+      },
+    });
+
+    const coord = new SessionLifecycleOpsCoordinator(host);
+    const child = await coord.create({
+      engine: 'codex',
+      cwd: wtParent1,
+      workspaceId: 'ws-1',
+      worktree: { mode: 'new' },
+      parentSessionId: 'parent-wt',
+      derivedKind: 'xagent',
+    });
+
+    expect(forkCalls).toEqual([{ branch: 'feat/parent', engine: 'codex' }]);
+    expect(calls).not.toContain('wt.create');
+    expect(calls).toContain('wt.mark');
+    expect(child.cwd).toBe(wtChild1);
+    expect(child.workspaceRoots).toEqual([wtChild1, wtChild2]);
+    expect(child.worktree).toEqual(forkedWorktree);
+  });
+
+  it('13. 跨引擎 XAgent 命中使用者 store 信任时向目标引擎 confirm 传播原生信任，未信任且关自动信任仍拒', async () => {
+    const dir = tmpDir('coord-xagent-trust-');
+    const root1 = join(dir, 'r1');
+    const root2 = join(dir, 'r2');
+    const parent = makeSession({
+      meta: makeMeta({
+        id: 'parent-ag',
+        engine: 'antigravity',
+        chatMode: 'work',
+        cwd: root1,
+        workspaceRoots: [root1, root2],
+      }),
+    });
+    const sessions = new Map<string, LiveSession>([['parent-ag', parent]]);
+    const confirmed: Array<{ engine: EngineId; cwd: string }> = [];
+    const { host } = makeLifecycleTestHost({
+      dir,
+      sessions,
+      trust: {
+        isTrusted: async () => ({ trusted: true, source: 'store' }),
+        confirm: async (engine, cwd) => {
+          confirmed.push({ engine, cwd });
+          return { propagated: true };
+        },
+      },
+    });
+
+    const coord = new SessionLifecycleOpsCoordinator(host);
+    await coord.create({
+      engine: 'codex',
+      cwd: root1,
+      parentSessionId: 'parent-ag',
+      derivedKind: 'xagent',
+    });
+    expect(confirmed).toEqual([
+      { engine: 'codex', cwd: root1 },
+      { engine: 'codex', cwd: root2 },
+    ]);
+
+    const untrustedHost = makeLifecycleTestHost({
+      dir,
+      settings: makeSettings({ workspaceAutoTrust: false }),
+      sessions: new Map([['parent-ag', parent]]),
+      trust: {
+        isTrusted: async () => ({ trusted: false, source: 'engine' }),
+        confirm: async () => ({ propagated: false }),
+      },
+    }).host;
+    await expect(
+      new SessionLifecycleOpsCoordinator(untrustedHost).create({
+        engine: 'codex',
+        cwd: root1,
+        parentSessionId: 'parent-ag',
+        derivedKind: 'xagent',
+      }),
+    ).rejects.toThrow(`untrusted:codex:${root1}`);
+  });
+
+  it('14. 纯聊天父会话(chatMode=chat)派生 XAgent 保持 chat 模式与独立 scratch 目录，零 trust 校验/污染且删子不伤父', async () => {
+    const dir = tmpDir('coord-xagent-chat-');
+    const parentScratch = join(dir, 'scratch', 'parent-chat');
+    const parent = makeSession({
+      meta: makeMeta({
+        id: 'parent-chat',
+        engine: 'codex',
+        chatMode: 'chat',
+        cwd: parentScratch,
+      }),
+    });
+    const sessions = new Map<string, LiveSession>([['parent-chat', parent]]);
+    const trustChecks: string[] = [];
+    const trustConfirms: string[] = [];
+    const destroyedRoots: string[] = [];
+    const { host, calls } = makeLifecycleTestHost({
+      dir,
+      sessions,
+      settings: makeSettings({ workspaceAutoTrust: true }),
+      trust: {
+        isTrusted: async (_e, cwd) => {
+          trustChecks.push(cwd);
+          return { trusted: false, source: 'engine' };
+        },
+        confirm: async (_e, cwd) => {
+          trustConfirms.push(cwd);
+          return { propagated: false };
+        },
+      },
+      onDestroyRoot: (r) => destroyedRoots.push(r),
+    });
+
+    const coord = new SessionLifecycleOpsCoordinator(host);
+    const child = await coord.create({
+      engine: 'claude',
+      cwd: '',
+      worktree: { mode: 'new' },
+      parentSessionId: 'parent-chat',
+      derivedKind: 'xagent',
+    });
+
+    expect(child.chatMode).toBe('chat');
+    expect(child.cwd).toBe(join(dir, 'scratch', child.id));
+    expect(child.cwd).not.toBe(parentScratch);
+    expect(child.workspaceRoots).toBeUndefined();
+    expect(child.workspaceId).toBeUndefined();
+    expect(child.worktree).toBeUndefined();
+    expect(trustChecks).toEqual([]);
+    expect(trustConfirms).toEqual([]);
+    expect(calls).not.toContain('wt.create');
+
+    await coord.delete(child.id);
+    expect(destroyedRoots).toEqual([child.cwd]);
+    expect(sessions.has('parent-chat')).toBe(true);
+  });
+
+  it('15. 跨引擎多根信任与 worktree 隔离边界：同引擎免冗余 confirm、root2 未信任拦截/自动授权、worktree 建前不污染源仓', async () => {
+    const dir = tmpDir('coord-xagent-trust-bounds-');
+    const root1 = join(dir, 'r1');
+    const root2 = join(dir, 'r2');
+    const passthrough = join(dir, 'notes');
+    const parent = makeSession({
+      meta: makeMeta({
+        id: 'parent-multi',
+        engine: 'antigravity',
+        chatMode: 'work',
+        cwd: root1,
+        workspaceRoots: [root1, root2],
+      }),
+    });
+
+    // 1) 同引擎不触发 store 冗余 confirm
+    const sameEngineConfirms: string[] = [];
+    const sameHost = makeLifecycleTestHost({
+      dir,
+      sessions: new Map([['parent-multi', parent]]),
+      trust: {
+        isTrusted: async () => ({ trusted: true, source: 'store' }),
+        confirm: async (_e, cwd) => {
+          sameEngineConfirms.push(cwd);
+          return { propagated: true };
+        },
+      },
+    }).host;
+    await new SessionLifecycleOpsCoordinator(sameHost).create({
+      engine: 'antigravity',
+      cwd: root1,
+      parentSessionId: 'parent-multi',
+      derivedKind: 'xagent',
+    });
+    expect(sameEngineConfirms).toEqual([]);
+
+    // 2) root2 未信任且关自动信任 → 阻断
+    const untrustedRoot2Host = makeLifecycleTestHost({
+      dir,
+      settings: makeSettings({ workspaceAutoTrust: false }),
+      sessions: new Map([['parent-multi', parent]]),
+      trust: {
+        isTrusted: async (_e, cwd) => ({ trusted: isSameWorkspacePath(cwd, root1), source: 'store' }),
+        confirm: async () => ({ propagated: false }),
+      },
+    }).host;
+    await expect(
+      new SessionLifecycleOpsCoordinator(untrustedRoot2Host).create({
+        engine: 'codex',
+        cwd: root1,
+        parentSessionId: 'parent-multi',
+        derivedKind: 'xagent',
+      }),
+    ).rejects.toThrow(`untrusted:codex:${root2}`);
+
+    // 3) root2 未信任且开自动信任 → confirm(codex, root2) + root1 store 传播
+    const autoConfirms: string[] = [];
+    const autoHost = makeLifecycleTestHost({
+      dir,
+      settings: makeSettings({ workspaceAutoTrust: true }),
+      sessions: new Map([['parent-multi', parent]]),
+      trust: {
+        isTrusted: async (_e, cwd) => ({ trusted: isSameWorkspacePath(cwd, root1), source: 'store' }),
+        confirm: async (_e, cwd) => {
+          autoConfirms.push(cwd);
+          return { propagated: true };
+        },
+      },
+    }).host;
+    await new SessionLifecycleOpsCoordinator(autoHost).create({
+      engine: 'codex',
+      cwd: root1,
+      parentSessionId: 'parent-multi',
+      derivedKind: 'xagent',
+    });
+    expect(autoConfirms).toEqual([root2, root1]);
+
+    // 4) worktree 模式：forkFrom 失败时不提前对已 store-trusted 源仓落原生 confirm；成功后只对非托管直通目录补 confirm
+    const wtConfirms: string[] = [];
+    const failingForkHost = makeLifecycleTestHost({
+      dir,
+      sessions: new Map([['parent-multi', parent]]),
+      trust: {
+        isTrusted: async () => ({ trusted: true, source: 'store' }),
+        confirm: async (_e, cwd) => {
+          wtConfirms.push(cwd);
+          return { propagated: true };
+        },
+      },
+      worktree: {
+        create: async () => {
+          throw new Error('git failed');
+        },
+      },
+    }).host;
+    await expect(
+      new SessionLifecycleOpsCoordinator(failingForkHost).create({
+        engine: 'codex',
+        cwd: root1,
+        worktree: { mode: 'new' },
+        parentSessionId: 'parent-multi',
+        derivedKind: 'xagent',
+      }),
+    ).rejects.toThrow('git failed');
+    expect(wtConfirms).toEqual([]);
+
+    const mixedParent = makeSession({
+      meta: makeMeta({
+        id: 'parent-mixed',
+        engine: 'antigravity',
+        chatMode: 'work',
+        cwd: root1,
+        workspaceRoots: [root1, passthrough],
+      }),
+    });
+    const mixedConfirms: string[] = [];
+    const mixedHost = makeLifecycleTestHost({
+      dir,
+      sessions: new Map([['parent-mixed', mixedParent]]),
+      trust: {
+        isTrusted: async () => ({ trusted: true, source: 'store' }),
+        confirm: async (_e, cwd) => {
+          mixedConfirms.push(cwd);
+          return { propagated: true };
+        },
+      },
+      worktree: {
+        create: async () => ({
+          worktree: {
+            branch: 'feat/wt',
+            entries: [
+              { repoRoot: root1, path: join(dir, 'wt-r1'), branch: 'feat/wt', sourceRepo: root1, managed: true, baseCommit: 'HEAD' },
+            ],
+          },
+          warnings: [],
+        }),
+      },
+    }).host;
+    const wtChild = await new SessionLifecycleOpsCoordinator(mixedHost).create({
+      engine: 'codex',
+      cwd: root1,
+      worktree: { mode: 'new' },
+      parentSessionId: 'parent-mixed',
+      derivedKind: 'xagent',
+    });
+    expect(wtChild.cwd).toBe(join(dir, 'wt-r1'));
+    expect(wtChild.workspaceRoots).toEqual([join(dir, 'wt-r1'), passthrough]);
+    expect(mixedConfirms).toEqual([passthrough]);
+  });
+
+  it('16. 嵌套 worktree 降级 warnings(契约369) 透传至父会话系统注记，且 delete(worktreeForce) 仅清理子 worktree', async () => {
+    const dir = tmpDir('coord-xagent-warn-del-');
+    const repo = join(dir, 'repo');
+    const wtParent = join(dir, 'wt-parent', 'repo');
+    const wtChild = join(dir, 'wt-child', 'repo');
+    const parentWorktree = {
+      branch: 'feat/parent',
+      entries: [{ repoRoot: repo, path: wtParent, branch: 'feat/parent', sourceRepo: repo, managed: true, baseCommit: 'HEAD' }],
+    };
+    const childWorktree = {
+      branch: 'feat/child',
+      entries: [{ repoRoot: repo, path: wtChild, branch: 'feat/child', sourceRepo: repo, managed: true, baseCommit: 'HEAD' }],
+    };
+    const parent = makeSession({
+      meta: makeMeta({
+        id: 'parent-wt-2',
+        engine: 'codex',
+        chatMode: 'work',
+        cwd: wtParent,
+        worktree: parentWorktree,
+      }),
+    });
+    const sessions = new Map<string, LiveSession>([['parent-wt-2', parent]]);
+    const savedChildNotes: UnifiedMessage[] = [];
+    const parentNotes: UnifiedMessage[] = [];
+    const cleanedBranches: string[] = [];
+    const { host, calls } = makeLifecycleTestHost({
+      dir,
+      sessions,
+      worktree: {
+        forkFrom: async () => ({
+          worktree: childWorktree,
+          warnings: ['父分支已删除，已从源仓库当前状态重建'],
+          pathMap: [{ from: wtParent, to: wtChild }],
+        }),
+        cleanup: async (wt) => {
+          cleanedBranches.push(wt.branch);
+          calls.push('wt.cleanup');
+        },
+      },
+      onSaveMessages: (_sid, msgs) => savedChildNotes.push(...msgs),
+      onAppendSystemNote: (_sid, note) => parentNotes.push(note),
+    });
+
+    const coord = new SessionLifecycleOpsCoordinator(host);
+    const child = await coord.create({
+      engine: 'kimi',
+      title: 'Subagent (auditor)',
+      cwd: wtParent,
+      worktree: { mode: 'new' },
+      parentSessionId: 'parent-wt-2',
+      derivedKind: 'xagent',
+    });
+
+    expect(savedChildNotes).toHaveLength(1);
+    const childNote = savedChildNotes[0];
+    expect(childNote?.kind).toBe('system');
+    if (childNote?.kind === 'system') expect(childNote.text).toContain('父分支已删除');
+    expect(parentNotes).toHaveLength(1);
+    const parentNote = parentNotes[0];
+    expect(parentNote?.kind).toBe('system');
+    if (parentNote?.kind === 'system') {
+      expect(parentNote.text).toContain('Subagent (auditor)');
+      expect(parentNote.text).toContain('父分支已删除');
+    }
+
+    await coord.delete(child.id, { worktreeForce: true });
+    expect(cleanedBranches).toEqual(['feat/child']);
+    expect(sessions.has('parent-wt-2')).toBe(true);
+    expect(calls).not.toContain('wt.precheck');
+  });
+
+  it('17. absorbChanges 等待子会话 scanSettle 落定并在父会话切到同工作区另一根目录时仍正确吸纳', async () => {
+    const dir = tmpDir('coord-xagent-absorb-settle-');
+    const root1 = join(dir, 'r1');
+    const root2 = join(dir, 'r2');
+    const parent = makeSession({
+      meta: makeMeta({
+        id: 'parent-absorb',
+        engine: 'codex',
+        chatMode: 'work',
+        cwd: root2,
+        workspaceRoots: [root1, root2],
+      }),
+    });
+    const child = makeSession({
+      meta: makeMeta({
+        id: 'child-absorb',
+        engine: 'claude',
+        chatMode: 'work',
+        cwd: root1,
+        workspaceRoots: [root1, root2],
+        derivedKind: 'xagent',
+        parentId: 'parent-absorb',
+      }),
+    });
+    const sessions = new Map<string, LiveSession>([
+      ['parent-absorb', parent],
+      ['child-absorb', child],
+    ]);
+    let resolveScan!: () => void;
+    const scanPromise = new Promise<void>((r) => {
+      resolveScan = r;
+    });
+    let scanDone = false;
+    const absorbed: Array<{ hostId: string; sourceId: string; sourceCwd?: string; afterScan: boolean }> = [];
+    const { host } = makeLifecycleTestHost({
+      dir,
+      sessions,
+      scanSettle: new Map([['child-absorb', scanPromise]]),
+      onAbsorb: (hostId, sourceId, sourceCwd) => {
+        absorbed.push({ hostId, sourceId, sourceCwd, afterScan: scanDone });
+      },
+    });
+
+    const coord = new SessionLifecycleOpsCoordinator(host);
+    const absorbPromise = coord.absorbChanges('parent-absorb', 'child-absorb');
+    await Promise.resolve();
+    expect(absorbed).toEqual([]);
+
+    scanDone = true;
+    resolveScan();
+    await absorbPromise;
+    expect(absorbed).toEqual([
+      { hostId: 'parent-absorb', sourceId: 'child-absorb', sourceCwd: root1, afterScan: true },
+    ]);
   });
 });
