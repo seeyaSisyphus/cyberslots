@@ -413,16 +413,6 @@
       "count": 1
     },
     {
-      "path": "src/main/engine/claude/ClaudeAdapter.resumeMissing.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "src/main/engine/claude/ClaudeAdapter.subagents.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/main/engine/claude/cumulativeUsageRepair.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -479,11 +469,6 @@
     },
     {
       "path": "src/main/engine/sessionExport.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "src/main/engine/SessionManager.displayText.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
     },
@@ -583,11 +568,6 @@
       "count": 1
     },
     {
-      "path": "src/renderer/src/components/race/ArtifactsPreview.tsx",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/renderer/src/components/race/RacePitWall.test.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -674,11 +654,6 @@
     },
     {
       "path": "test/conformance/capability.anchors.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 3
-    },
-    {
-      "path": "test/conformance/capability.subagentCard.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
     },

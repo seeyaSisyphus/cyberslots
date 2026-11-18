@@ -25,7 +25,6 @@
 
 import {
   projectBackgroundActivity,
-  type BackgroundTaskStatus,
   type BackgroundTaskView,
 } from './backgroundTask';
 import { isCompactionTitle } from './compaction';

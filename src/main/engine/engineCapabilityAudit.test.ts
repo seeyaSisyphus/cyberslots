@@ -32,7 +32,6 @@ import type { EngineEvent, EngineId, SlashCommandInfo } from '@shared/types';
 import {
   FakeDshHost,
   FakeKapHost,
-  FakeOpencodeHost,
   createFakeClaudeSession,
   createFakeDshSession,
   createFakeKimiSession,
@@ -45,8 +44,6 @@ import { DshAdapter } from './dsh/DshAdapter';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import type { EngineAdapter } from './EngineAdapter';
 import { KimiKapAdapter } from './kimi/KimiKapAdapter';
-import { OpencodeAdapter } from './opencode/OpencodeAdapter';
-import { OpencodeEventHub } from './opencode/OpencodeEventHub';
 // compatAudit / logger 顶层 import electron 的 `app`（审计与日志的落盘根）。本文件不验落盘，
 // 给个指向临时目录的最小桩即可（对照 src/main/slash/slashService.route.test.ts:24）。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -91,11 +88,6 @@ function makeDsh(): DshAdapter {
     new FakeDshHost(),
     () => undefined,
   );
-}
-
-function makeOpencode(events: EngineEvent[]): OpencodeAdapter {
-  const host = new FakeOpencodeHost();
-  return new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, host, new OpencodeEventHub(host), (e) => events.push(e));
 }
 
 function makeClaude(events: EngineEvent[]): ClaudeAdapter {
