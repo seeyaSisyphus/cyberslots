@@ -260,6 +260,7 @@ export class RaceOrchestrator {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'adopt' }).ok) return;
     g.adopt = { strategy, comment };
+    this.clearInterrupted(g, true, false);
     this.touch(g);
     void this.safe(raceId, () => this.runFuse(g));
   }
@@ -363,6 +364,7 @@ export class RaceOrchestrator {
       g.finalPlan = undefined;
       g.finalPlanVersion += 1;
     }
+    this.clearInterrupted(g, true, false);
     this.touch(g);
     void this.safe(g.id, () => this.runFuse(g));
   }
@@ -372,6 +374,7 @@ export class RaceOrchestrator {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'revise' }).ok) return;
     g.annotations.push(annotation);
+    this.clearInterrupted(g, true, false);
     this.touch(g);
     void this.safe(raceId, () => this.runRevise(g, annotation));
   }
@@ -422,6 +425,7 @@ export class RaceOrchestrator {
       this.pendingTurns.delete(judgeId);
     }
     g.adopt = undefined;
+    this.clearInterrupted(g, false, false);
     this.touch(g);
     // 复播阶段事件：前端顺带清错误横幅；快照由 store 动作 refresh。
     this.host.emit(g.id, { type: 'race.stage', stage: 'judging', stageAt: g.stageAt });
@@ -551,8 +555,10 @@ export class RaceOrchestrator {
     // 仅思考档变更且旧回合还在跑 → 不打断，新档位下一回合生效。
     if (!respawn && running) return;
     if (g.adopt && !g.finalPlan) {
+      this.clearInterrupted(g, true);
       void this.safe(g.id, () => this.runFuse(g));
     } else if (g.finalPlan && g.annotations.length >= g.finalPlanVersion) {
+      this.clearInterrupted(g, true);
       void this.safe(g.id, () => this.runRevise(g, g.annotations[g.annotations.length - 1]!));
     }
   }
@@ -671,14 +677,15 @@ export class RaceOrchestrator {
     }, racer).finally(() => this.retrying.delete(tag));
   }
 
-  /** 摘掉打断标记（重试/续跑 = 恢复运行），免得链被此路径拉活后
-   *  「继续赛马」横幅卡死（resume 的防双发守卫会早退不再清它）。 */
-  private clearInterrupted(g: RaceGroup): void {
-    if (g.interrupted || g.error) {
-      g.interrupted = false;
-      g.error = undefined;
-      this.touch(g);
-    }
+  /** 摘掉打断标记与残留错误（重试/续跑/重跑裁判 = 恢复运行），免得链被此路径拉活后
+   *  双端仍保留旧横幅；`emitStage` 用于不经 `setStage()` 的路径同步清掉渲染层 `errors`。 */
+  private clearInterrupted(g: RaceGroup, emitStage = false, persist = true): boolean {
+    if (!g.interrupted && !g.error) return false;
+    g.interrupted = false;
+    g.error = undefined;
+    if (persist) this.touch(g);
+    if (emitStage) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
+    return true;
   }
 
   /** 阶段链已死且当前阶段产物已齐 → 代为推进下一阶段（链活着则由它推进）。 */
@@ -843,17 +850,22 @@ export class RaceOrchestrator {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'overrideAudit' }).ok) return;
     const outcome = raceOutcome(g);
-    for (const role of ['builder', 'auditor'] as const) {
-      const sid = g.sessions[role];
-      if (!sid || !this.isRoleSessionBusy(sid)) continue;
-      this.host.cancelTurn(sid);
-      this.pendingTurns.get(sid)?.();
-      this.pendingTurns.delete(sid);
-      this.retryWaits.get(sid)?.();
-    }
+    this.cancelRoleSessions(g, ['builder', 'auditor']);
     g.auditOverridden = true;
     log.info('race', 'audit overridden by user', { raceId, from: outcome ?? 'running' });
     this.finish(g, 'overridden');
+  }
+
+  private cancelRoleSessions(g: RaceGroup, roles: readonly RaceRole[]): void {
+    for (const role of roles) {
+      const sid = g.sessions[role];
+      if (!sid || !this.isRoleSessionBusy(sid)) continue;
+      // 先唤醒并解绑 in-flight await，避免同步 cancelled 回调在 safe() 落成 user-abort 写回 interrupted。
+      this.pendingTurns.get(sid)?.();
+      this.pendingTurns.delete(sid);
+      this.host.cancelTurn(sid);
+      this.retryWaits.get(sid)?.();
+    }
   }
 
   private stale(g: RaceGroup, myGen: number): boolean {
@@ -880,17 +892,11 @@ export class RaceOrchestrator {
   resume(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'resume' }).ok) return;
-    // 先检查阶段链或角色会话是否仍在运行，避免提前 clearStageClock / 双发。
-    const hadBanner = !!g.interrupted || !!g.error;
     // 选手阶段链还活着（回合在跑）时重入会对同一会话双发 prompt ——
     // 此时无需恢复，只消横幅（防误点/重启横幅残留的重复触发）。
     // 错误横幅一并消：链活着说明阶段并未失败，残留 error 只会诱导再点一次。
     if ((g.stage === 'planning' || g.stage === 'rebuttal') && this.chainActive.has(g.id)) {
-      g.interrupted = false;
-      if (hadBanner) {
-        g.error = undefined;
-        this.touch(g);
-      }
+      this.clearInterrupted(g);
       return;
     }
     // 恢复链在途守卫（**所有阶段**，不只 planning/rebuttal）：双端各有入口
@@ -915,13 +921,17 @@ export class RaceOrchestrator {
       this.host.emit(g.id, { type: 'race.error', message: msg });
       return;
     }
-    g.interrupted = false;
+    const clearedBanner = this.clearInterrupted(g, false, false);
     this.resuming.add(raceId);
     // 计时表是内存态：重启后没有在飞回合，停机时段天然不计（口径 = 只算 AI
     // 在跑）。恢复动作本身也不计时 —— 真正起表的是随后开窗的角色回合；清表针
     // 的细节（在飞窗归窗口自己所有）见 tracker.clearStageClock。
     this.tracker.clearStageClock(g);
     this.touch(g);
+    if (clearedBanner && (g.stage === 'planning' || g.stage === 'judging' || g.stage === 'repairing')) {
+      // 不经 setStage() 进入的阶段恢复需复播 stage，确保桌面端清本地 errors 并触发远端同步。
+      this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
+    }
     void this.safe(raceId, async () => {
       switch (g.stage) {
         case 'planning':
@@ -1588,6 +1598,8 @@ export class RaceOrchestrator {
     g.outcome = terminal.outcome;
     g.delivered = terminal.delivered;
     this.setStage(g, terminal.stage);
+    // 修复预算耗尽收官时停掉已解耦但仍在跑的 builder/auditor（须在 emit('race.done') 清 bgDrain 前检查）。
+    if (outcome === 'undelivered') this.cancelRoleSessions(g, ['builder', 'auditor']);
     this.host.emit(g.id, { type: 'race.done', delivered: g.delivered, overridden: g.auditOverridden });
   }
 

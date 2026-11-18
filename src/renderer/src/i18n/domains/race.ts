@@ -185,6 +185,7 @@ export const zh = {
    raceStatusError: "赛马 · 需要处理",
   raceStatusDone: "赛马 · 已完成",
   raceStatusMembers: "赛马成员",
+  raceStatusMembersToggle: "展开/折叠赛马成员状态",
   raceStatusActionOpen: "打开赛马视图",
   raceStatusActionDecision: "去处理采纳决策",
   raceStatusActionFinalize: "去批注/定稿",
@@ -288,6 +289,14 @@ export const zh = {
   raceSteeringImageFailed: "图片处理失败，未加入附件",
   raceSteeringSent: "✓ 追加指令已送达（steer 已受理）",
   raceSteeringFailed: "追加指令未送达：环节可能已不在运行，或引擎不受理 steer；草稿已保留，可稍后重试",
+  raceRebuttalTab: "⚔ 反驳·辩护",
+  raceJudgeAutoAdoptedBadge: "AI 自动采纳：{strategy}",
+  raceJudgeRevisingBadge: "按批注修订中",
+  raceRacerRefLabel: "选手方案",
+  raceRacerPlanChip: "{letter} 方案",
+  raceCompareToggleOpen: "对比",
+  raceCompareToggleClose: "收起对比",
+  raceViewPrevPlan: "查看 v{v}",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -469,6 +478,7 @@ export const en: Record<keyof typeof zh, string> = {
   raceStatusError: "Race · needs attention",
   raceStatusDone: "Race · Completed",
   raceStatusMembers: "Race members",
+  raceStatusMembersToggle: "Toggle race member status",
   raceStatusActionOpen: "Open race view",
   raceStatusActionDecision: "Handle adoption decision",
   raceStatusActionFinalize: "Review & finalize plan",
@@ -572,4 +582,12 @@ export const en: Record<keyof typeof zh, string> = {
   raceSteeringImageFailed: "Image could not be attached",
   raceSteeringSent: "✓ Steering delivered (accepted via steer)",
   raceSteeringFailed: "Steering not delivered: the stage may have stopped or the engine refused the steer. Your draft is kept — retry later",
+  raceRebuttalTab: "⚔ Rebuttal",
+  raceJudgeAutoAdoptedBadge: "AI adopted: {strategy}",
+  raceJudgeRevisingBadge: "Revising per notes",
+  raceRacerRefLabel: "Racer plans",
+  raceRacerPlanChip: "Plan {letter}",
+  raceCompareToggleOpen: "Compare",
+  raceCompareToggleClose: "Hide compare",
+  raceViewPrevPlan: "View v{v}",
 };

@@ -618,4 +618,63 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
     expect(g5.outcome).toBe('aborted');
     expect(spawns5).toHaveLength(0);
   });
+
+  it('T13 修复预算耗尽进入 finish(undelivered) 时，自动 cancelTurn 仍解耦在跑的 builder/auditor 并保留后续 overrideAudit', async () => {
+    const busySet = new Set<string>(['role-builder-live']);
+    const cancels: string[] = [];
+    const emitted: Array<{ type: string; delivered?: boolean }> = [];
+    const listeners = new Map<string, (stopReason: string) => void>();
+    const g = makeGroup({
+      id: 'race-undelivered-stop-live',
+      stage: 'building',
+      repairRound: 3,
+      maxRepairRounds: 3,
+      sessions: {
+        builder: 'role-builder-live',
+        auditor: 'role-auditor-1',
+      },
+    });
+    const host: RaceSessionHost = {
+      spawn: async () => 'role-new',
+      prompt: async (sid) => {
+        if (sid === 'role-auditor-1') {
+          listeners.get(sid)?.('end_turn');
+        }
+      },
+      cancelTurn: (sid) => {
+        // 核验 cancelTurn 触发在 race.done 清掉 bgDrain 之前：emit 尚未收到 race.done
+        expect(emitted.some((e) => e.type === 'race.done')).toBe(false);
+        expect(g.stage).toBe('done');
+        cancels.push(sid);
+        busySet.delete(sid);
+      },
+      isSessionBusy: (sid) => busySet.has(sid),
+      transcript: () => '### 必须修复的问题\n1. 缺少方案主体实现。\nVERDICT: FAIL',
+      changesDigest: async () => 'M src/shared/types.ts',
+      onTurnEnded: (sid, cb) => {
+        listeners.set(sid, cb as never);
+        return () => listeners.delete(sid);
+      },
+      emit: (_raceId, event) => {
+        emitted.push(event as { type: string; delivered?: boolean });
+      },
+      persist: () => undefined,
+    };
+    const orch = new RaceOrchestrator(host, [g]);
+
+    await (orch as unknown as { runAuditing(group: RaceGroup): Promise<void> }).runAuditing(g);
+
+    expect(g.stage).toBe('done');
+    expect(g.outcome).toBe('undelivered');
+    expect(g.delivered).toBe(false);
+    expect(g.sessions.builder).toBe('role-builder-live');
+    expect(cancels).toEqual(['role-builder-live']);
+    expect(busySet.has('role-builder-live')).toBe(false);
+
+    // 停掉残留执行者后，用户仍可从 undelivered 事后人工放行（overrideAudit）
+    orch.overrideAudit(g.id);
+    expect(g.outcome).toBe('overridden');
+    expect(g.delivered).toBe(true);
+    expect(g.auditOverridden).toBe(true);
+  });
 });
