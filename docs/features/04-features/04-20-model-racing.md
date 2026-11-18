@@ -760,4 +760,35 @@
 
 **行为口诀**：**「闭环未收束，谁都不挂 🏁；审阅、修复、复审各有名，准备窗里先等一等」**。
 
+## 赛马执行/审计闭环的回合结算、打断态、叫停与费用展示可靠性收口（2026-11-18 追加）
+
+**用户诉求**：用户附手机端赛马截图报「提示我需要处理，执行者显示已停止，但我看还在运行呢啊」，要求「你看看都有哪些问题」并「全部修复」；修复后要求「派子代理审核」（两路只读对抗审核又补出 4 处边界，一并收口）。
+
+**判据**：**功能设计遗漏**（逐条根因）——
+
+- **回合结算只规划了「忙等上限」一种兜底** —— `settleEngineTurn` 对 `automatedPromptBlockingStatus` 的 `running` / `starting`（前台回合在飞）与 `awaiting`（审批/提问阻塞）一视同仁，满 `busyMaxWaitMs`（15 分钟）即按 `end_turn` 交卷；而各引擎 `TurnWatchdog` 在 `turn.ended` 时已撤防，一旦适配层没能把会话状态切回 `idle`，静默轮询就成了唯一出口。实测事故链：执行者真在跑 → 被强判交卷 → 审计只看到改了 1 个文件的半成品判 FAIL → 自动修复指令撞上仍在跑的同一会话被 `AUTOMATED_PROMPT_BLOCKED` 拦回 → 整场赛马 `interrupted` 静默停摆。
+- **`bgDrain` 挂起定时器未随续跑回合撤销** —— 首回合以 `{ backgroundPending: true }` 收尾后挂上 15 分钟绝对超时；子代理回传唤醒的续跑回合（`turn.started`）只清了静默窗定时器，没清挂起定时器，旧定时器在续跑中途引爆，再次以半成品交卷。
+- **打断态只按「应用重启」一种语义规划** —— 共享判据把 `interrupted` 排在忙态判定之前，而 `interrupted` 并不只代表重启（自动发送门拦截、审计停摆等异常分支同样落 `interrupted`）。结果：「角色仍在跑」时双端一律显示「已停止」，`■ 停止此角色` / `💬 补充指令` 入口消失，反而露出点了就撞安全门的「重试」；同屏自相矛盾（成员卡「已停止」、下方活动行仍在滚动）。
+- **编排器的「在飞回合」只认 `pendingTurns`** —— 回合被结算摘除后底层会话可能仍在跑（事故现场正是如此），此时 `stopRole` / `cancel` / `overrideAudit` / `updateRole` 全部叫不停；`cancelTurn` 对「仅等 drain 的空闲适配器」还会透传 `sessions.cancel`（Claude 留下 `cancelRequested` 脏标记污染下一回合，Antigravity 直接 no-op 挂等 15 分钟）。
+- **恢复入口未规划「当前阶段角色仍在飞」** —— `resume` 只对 `planning`/`rebuttal` + `chainActive` 做了守卫，其它阶段直接清 `interrupted`、`clearStageClock` 并重开阶段链，接着撞安全门把 `error` 写回；手机端还先弹出「已继续执行」。
+- **审计问题抽取只按「`-`/`*` + 空格」的单一列表形态规划** —— `+` 列表整条漏收；更严重的是标记正则用 `\s*` 允许零空白，把 `1. **【现存破坏性缺陷】…**` 的首颗 `*` 当列表符吞掉，条目被渲染成斜体且句尾多出一颗裸 `*`（形态覆盖不全与正则边界缺陷叠加）。
+- **费用展示只规划了「有价」一态** —— 编排模型 `gemini-pro-orchestrator` 不在内置费率表，2.53M token 算价返回 `undefined` 并落盘成 `costUsd: 0`，统计卡显示 `¥0`（被读成免费）；`usage.byModel` 分段与「有价 + 无价混存」没有下限标识；历史「有 token 但 `costUsd` 为 0」的行也无法与「真免费」区分。
+- **`race.list` 投影每次全量重读** —— 每 2.5s 轮询都对每个角色 `getMessages()` 全量重扫 token 与最新活动，生成期还反复走 `sessionUsageCost`（miss 路径会整表原子写）；实测单次 `race.list` 0.6–2.0s 阻塞主进程（角色消息库本场已 9MB+）。
+
+**落地**：
+
+- **① 回合结算上限分层（`src/main/infra/turnSettle.ts`）** —— `settleAfter` 把两条阻塞拆开：`running` / `starting` 绝不按 `busyMaxWaitMs` 强结算（改由 `SETTLE_RUNNING_MAX_WAIT_MS`（3h；显式覆写 `busyMaxWaitMs` 时按其 8 倍）硬兜底，防 Watchdog 撤防后彻底死锁），仅非运行阻塞（`awaiting`）满 15 分钟才收束，且收束原因改为 **`interrupted`**（`end_turn` 会让编排器误以为正常交卷并推进阶段链）；`bgDrain` 挂起改为 `bgPending` + 单调 `bgToken` 令牌（重复挂起去重、过期超时回调自动作废），`turn.started` 到达即 `unmarkBgDrain()`；`onMarkBgDrain` 增加 `onCancel` 回调，空闲挂起被外部取消时直接按 `cancelled` 收束。同族后续改动（`isBackgroundActive` + `bgDrainTimedOut`）进一步把「drain 超时但后台仍活跃」也收敛为 `interrupted`。
+- **② 打断态运行判据（`src/shared/raceMemberStatus.ts` 的 `isRaceRoleLiveBusy`）** —— `starting`/`running`/`awaiting` 恒判忙（应用重启会把历史会话重置为 `closed`，三态只可能来自本进程真实在飞的回合），`interrupted` 只收束「未水合 / 已关闭 / 空闲 + 后台残余」；`raceMemberStatus` 改为委托该判据。双端消费：桌面 `RaceLane`、`RacePitWall`、`RaceView`（审计卡头与内嵌泳道同口径）、双端 `RaceStatusPill`、手机 `RacePage` 角色卡与 `RaceLaneSheet` 抽屉头；`RaceLane` 的收笔宽限窗叠加 `!raceInterrupted`。桌面打断态一律收起 `💬` 补充指令（与 `RaceOrchestrator.sendSteering` 及手机端同口径，契约 422），审计卡 `LaneZoom` 绑 `laneZoomable` 并在离开 `auditing` 时自动关闭、恒传 `finished={false}`（契约 591）。
+- **③ 编排器在飞判据收口（`RaceOrchestrator.ts` / `RaceManager.ts`）** —— `RaceSessionHost` 新增可选 `isSessionBusy`，`RaceManager.isSessionBusy` = 会话忙 ∪ `awaitingBgDrain`；编排器统一走 `isRoleSessionBusy`（`pendingTurns` ∪ `retryWaits` ∪ `host.isSessionBusy`），`stopRole` / `cancel` / `overrideAudit` / `updateRole`（含 `updateJudge`）全部改用它；`cancelTurn` 对「仅等 drain 且前台空闲」的会话直接摘挂起并按 `cancelled` 结算，绝不透传空转的 `sessions.cancel`。另补三处防呆：`finish()` 幂等（`done` 只放行 `undelivered → overridden` 这一次人工放行翻案）、`runBuilding`/`runAuditing`/`runRepair` 跨 `await` 的 `stale(g, myGen)` 代次守卫、`resume` 的 `busyStageSession` 守卫（角色仍在飞时保留 `interrupted` 与 `stageAt` 并提示先停止，不再清计时表）。
+- **④ 审计问题抽取正则（`src/main/race/racePrompts.ts`）** —— 抽出 `AUDIT_ISSUE_LIST_LINE` / `AUDIT_ISSUE_MARKER_HEAD` / `AUDIT_ISSUE_SECONDARY_BULLET` 三条同源正则：`-`/`*`/`+` 与 `1.`/`1)` 后必须紧跟空白（不吃 `**加粗**`、不把 `0.1ms` / `1.5倍` 当编号），`•`/`·` 与 `1、` 保留零空白兼容；兜底模式与剥符号共用同一组正则，杜绝「判定一套、剥离另一套」。
+- **⑤ 费率与费用展示（`src/main/usage/pricing.ts` / `RaceManager.estimateTurnCost` / `raceStatsTracker.ts` / `src/shared/race.ts` / 双端 `RaceStatsCard`）** —— 内置费率表补 `gemini-4-carbon`（2 / 10 / 0.1 USD/M），并让 `queryVariants` 把 `gemini-pro-orchestrator` 映射到它（**不在表里再登记一条同名行**，否则设置页重复展示、且用户/在线覆盖 `gemini-4-carbon` 时会被静态行短路）；`estimateTurnCost` 改为返回 `{ costUsd, costPartial }`：`usage.byModel` 逐段按「原样分段（含网关定制价）→ 归一裸名」查价累加，有正耗分段未命中即标 `costPartial`，`byModel` 全是零 token 分段时回退单模型口径；`RaceStatsTracker.bump` 保留 `costUsd: undefined` 语义（不再把 `undefined + undefined` 折成 `0`）并汇总 `costPartial`；`@shared/race` 新增 `formatRaceStatsCost`（未计价 / 0 值 → `—`，部分计价 → `≥` 前缀，含 `≥<$0.01`）与 `resolveRaceStats` 的正价汇总 + 历史「有 token 但 `costUsd: 0`」兼容判据，双端统计卡共用同一出口；手机统计卡费用列 44px → 56px（防 `≥¥88.56` / `≥$12.34` 挤进相邻列）。
+- **⑥ 投影缓存与内容戳（`src/main/remote/raceProjection.ts` / `rpcRaceHandlers.ts` / `messageStore.ts` / `SessionManager.ts`）** —— `roleMessageSummaryCache` 按 `SessionManager` 实例（`WeakMap` + epoch）+ LRU 512 缓存角色消息摘要，键为「载入前磁盘戳 / 载入后驻留戳」双签名 + `forkSeedCount`（`MessageStore` 淘汰回磁盘后仍能命中，无需重读）；`liveBusy` 时跳过生成期热路径 `sessionUsageCost` 但保留在飞计时走针；`rpcRaceHandlers` 统一经 `projectRace` 注入 `isAwaitingBgDrain`，`race.list` 单批复用 Claude 别名映射读取。配套修「淘汰窗口滑回旧戳」：`MessageStore` 暴露 `pendingEvictRev` 且 `stamp()` 覆盖 `pendingEvict`，`SessionManager.messageStampForRemote` 优先取常驻/在飞淘汰的权威 `rev`，冷态把 `.json` 与 `.journal.jsonl` 的 `mtimeMs:size` 一起纳入签名。
+- **⑦ 关键文件**：`src/main/infra/turnSettle.ts`、`src/shared/raceMemberStatus.ts`、`src/shared/race.ts`、`src/main/race/{RaceOrchestrator,RaceManager,racePrompts,raceStatsTracker}.ts`、`src/main/usage/pricing.ts`、`src/main/remote/{raceProjection,rpcRaceHandlers}.ts`、`src/main/engine/{messageStore,SessionManager}.ts`、`src/renderer/src/components/race/{RaceLane,RacePitWall,RaceView,RaceStatsCard}.tsx`、`mobile/src/components/{RaceStatsCard,RaceStatusPill,RaceLaneSheet}.tsx`、`mobile/src/pages/RacePage.tsx`。
+
+**验证**：改动以 7 笔原子提交落在任务分支（审计问题抽取 / 回合结算 / 费率 / 费用展示 / 投影缓存 / 解耦回合叫停 / 打断态与双端交互）。提交前定向 35 套件 / 546 例全绿、`npm run typecheck` 四段与全链静态门禁通过、`npm run scope:check` 37 个改动文件全部在允许面内；建档时于最新 main 上复跑主链路定额用例 `npx vitest run src/shared/raceMemberStatus.test.ts src/shared/race.test.ts src/main/infra/turnSettle.test.ts src/main/race/racePrompts.test.ts src/main/race/raceStatsTracker.test.ts src/main/usage/pricing.test.ts src/main/remote/raceProjection.test.ts src/main/race/RaceManager.bgDrain.test.ts src/main/race/RaceManager.costKey.test.ts src/renderer/src/components/race/RaceStatsCard.firstTurn.test.tsx mobile/src/components/RaceStatsCard.test.tsx` → **11 文件 / 247 例全绿**。契约 203 可失败性自检已实测（把 `AUDIT_ISSUE_MARKER_HEAD` 退回旧 `\s*`、或把 `isRaceRoleLiveBusy` 换回旧的 `interrupted` 优先判定，对应套件即转红，还原复绿）。按契约 417 **未跑全量**。
+
+**待用户实测**：① 让执行者/审计员跑一个超过 15 分钟或带子代理续跑的回合，赛马不应在 15 分钟处被误判为交卷并推进审计。② 制造「打断横幅在场但角色确实还在跑」的场面（如自动发送门拦截后），双端角色卡/抽屉应显示「进行中」并可点 `■ 停止此角色` 真正叫停，不再出现「已停止」+ 点了报错的「重试」；重启应用后再进同场赛马应回落「已停止」+「重试」。③ 打断态点顶栏「继续」时若角色仍在飞，应保留耗时并提示先停止该角色，而不是弹「已继续执行」。④ 审计 FAIL 的问题列表首条若以 `**加粗**` 开头应正常加粗、句尾无多余 `*`；`+ 条目` 也能收进列表。⑤ 用 `gemini-pro-orchestrator` 跑完一场后角色卡与统计卡应有费用；未配价模型应显示 `—`，混合场景总计带 `≥`，不出现 `¥0`。⑥ 手机停在赛马页期间主进程不应再出现 0.6–2.0s 的 `race.list` 卡顿。
+
+**行为口诀**：**「运行中的回合不吃静默窗的刀；打断不等于停跑；叫停先认会话忙；价目未知给破折号、下限加等号；列表符号后面必须有空格」**。
+
 > [← 返回总览](../index.md)

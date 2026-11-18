@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（赛马执行/审计闭环可靠性收口 —— 回合结算上限分层不再误斩在飞回合 · 打断态如实呈现仍在跑的角色 · 解耦与空闲挂起回合可被叫停 · 审计列表符号与加粗同源修复 · 价目未知不再显示 ¥0 且部分计价标下限 · race.list 投影摘要缓存，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 同日条目）**：用户附手机端赛马截图报「提示我需要处理，执行者显示已停止，但我看还在运行呢啊」，要求「全部修复」。判据：**功能设计遗漏**（六处）—— ① 回合结算只规划「忙等上限」一种兜底，`busyMaxWaitMs` 对前台 `running` 与审批 `awaiting` 一视同仁而 `TurnWatchdog` 在 `turn.ended` 时已撤防，导致在跑的执行者被强判 `end_turn` 交卷、审计拿半成品判 FAIL、修复指令撞安全门、整场静默停摆；② `bgDrain` 挂起定时器未随续跑回合撤销；③ 打断态只按「应用重启」一种语义规划，角色仍在跑时双端一律「已停止」并丢失单角色停止入口；④ 编排器「在飞回合」只认 `pendingTurns`，且 `cancelTurn` 对仅等 drain 的空闲适配器透传 `sessions.cancel`；⑤ 审计问题抽取只覆盖「`-`/`*` + 空格」单一列表形态且正则 `\s*` 允许零空白，吞掉 `**加粗**` 首星；⑥ 费用展示只规划「有价」一态，编排模型无价时显示 `¥0` 且部分计价无下限标识。落地：
+> - **① 结算上限分层**：`running`/`starting` 不再按 `busyMaxWaitMs` 强结算（改 3h 硬兜底），仅 `awaiting` 满 15 分钟以 **`interrupted`** 收束；挂起改 `bgPending` + 单调 `bgToken`，`turn.started` 即撤 `bgDrain`，`onMarkBgDrain` 增 `onCancel` 支持空闲挂起直接按 `cancelled` 收束。
+> - **② 打断态判据**：新增 `isRaceRoleLiveBusy`（三态恒忙，`interrupted` 只收束未水合/已关闭/空闲残余），接入双端泳道、状态条、审计卡、角色卡与抽屉；桌面打断态收起 `💬`，审计卡放大弹层绑 `laneZoomable` 且恒传 `finished={false}`。
+> - **③ 在飞判据收口**：`isRoleSessionBusy`（`pendingTurns` ∪ `retryWaits` ∪ `host.isSessionBusy`）贯通 `stopRole`/`cancel`/`overrideAudit`/`updateRole`；`cancelTurn` 对空闲挂起直接结算；补 `finish()` 幂等、跨 `await` 代次守卫、`resume` 的 `busyStageSession` 守卫。
+> - **④ 审计问题抽取**：`-`/`*`/`+` 与 `1.`/`1)` 后必须空白、`•`/`·`/`1、` 保留零空白，判定与剥离同源，兜底模式不再把 `0.1ms`/`1.5倍` 当编号。
+> - **⑤ 费率与费用展示**：内置表补 `gemini-4-carbon` 并由 `queryVariants` 映射 `gemini-pro-orchestrator`；`estimateTurnCost` 返回 `{ costUsd, costPartial }`（`byModel` 分段、混存标下限）；`bump` 保留 `undefined` 语义；新增 `formatRaceStatsCost`（`—` / `≥`）与 `resolveRaceStats` 正价汇总 + 历史坏数据兼容；手机费用列 44→56px。
+> - **⑥ 投影缓存与内容戳**：角色消息摘要 LRU 512（双签名 + `forkSeedCount`，按 `SessionManager` 实例隔离）、`liveBusy` 跳过热路径费用、`projectRace` 统一注入 `isAwaitingBgDrain`；`pendingEvictRev` 覆盖 `stamp()`、`messageStampForRemote` 纳入在飞淘汰 rev 与 `.journal.jsonl` 戳。
+> - **⑦ 验证**：7 笔原子提交；提交前定向 35 套件 / 546 例全绿、`npm run typecheck` 四段与全链静态门禁通过、`scope:check` 37 文件在允许面内；建档时于最新 main 复跑 11 文件 / 247 例全绿；契约 203 可失败性自检已实测；按契约 417 **未跑全量**；真机长跑与双端观感**待用户实测**。
+> - **行为口诀**：**「运行中的回合不吃静默窗的刀；打断不等于停跑；叫停先认会话忙；价目未知给破折号、下限加等号；列表符号后面必须有空格」**。
+>
+> 最后更新：2026-11-18（**赛马执行/审计闭环可靠性收口** —— 结算上限分层 · 打断态如实呈现在飞角色 · 解耦与空闲挂起回合可叫停 · 审计列表符号与加粗同源 · 价目未知 `—` 与部分计价 `≥` · `race.list` 投影摘要缓存 · 复跑 11 文件 247 例全绿，待用户实测）
 > 🆕 **2026-11-18 追加（browser / computer 工具层错误扫描 5 项根因收口 —— 友好键名补 OEM 标点与末尾 `++` · xdotool 同坐标死等 · 侧车停机误报与并发启动竞态 · 导航期 CDP 错误分级 · 诊断脚本槽位隔离定位，功能设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-32-computer-use.md](04-features/04-32-computer-use.md) 同日条目）**：用户先跑 `/browser-computer-errors` 扫描两层工具日志，再要求「全部处理好」。保留期全量日志（15 个分片，2026-11-04 ~ 2026-11-18）命中 77 条，补查 `web.*` / `renderer-*` 盲区后定位 5 项。判据：键名表只按字母 / 数字 / `f1`–`f24` / 编辑键规划属**功能设计遗漏**（补 12 组 OEM 标点 + 小键盘键名 + 剥离下划线 + 末尾 `++` 归一，双端同批）；其余 4 项为**纯 bug**。落地：
 > - **① 双端友好键名同表**：`DesktopSidecar.py` / `DesktopSidecar.cs` 补标点与小键盘键、查表剥离下划线（`Page_Down` ≡ `pagedown`）、`_split_friendly_tokens` / `SplitFriendlyTokens` 归一末尾 `++`（`ctrl+` 仍报空键、`ctrl++a` 仍是 `Ctrl+Shift+A`）。
 > - **② 去 `--sync`**：`xdotool mousemove --sync` 等的是指针**离开**原坐标，指针已在目标点即死等 4s（13 次超时全部同坐标），改 `_mousemove_argv` 去 `--sync` 且负坐标插 `--`。
