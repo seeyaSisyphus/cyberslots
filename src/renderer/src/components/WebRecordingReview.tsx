@@ -17,6 +17,7 @@ import type { WebRecordingStep } from '@shared/webBrowser';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
+import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
@@ -118,6 +119,11 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
       setBusy(null);
     }
   };
+
+  const onKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    mode: 'ctrl-enter',
+    onSend: () => void submit('send'),
+  });
 
   const shotCount = steps.filter((s) => s.thumbDataUrl).length;
   return (
@@ -232,12 +238,7 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
               e.preventDefault();
               addPasted(e.clipboardData.items);
             }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                void submit('send');
-              }
-            }}
+            onKeyDown={onKeyDown}
           />
           <div className="flex items-center gap-1.5 px-2 pb-2">
             {archived ? (

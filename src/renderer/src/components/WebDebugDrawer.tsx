@@ -17,10 +17,11 @@ import type { WebDebugCard } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
 import { useT } from '../i18n';
-import { useDrawerMaxHeight } from '../hooks/useDrawerMaxHeight';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePasteImages } from '../hooks/usePasteImages';
+import { useResizableDrawerHeight } from '../hooks/useResizableDrawerHeight';
+import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import FadeScroll from './FadeScroll';
 import { PastedImageTray } from './PastedImageTray';
 import { Tip } from './Tip';
@@ -32,13 +33,7 @@ const CONSOLE_CAP = 300;
 const NETWORK_CAP = 1000; // 与主进程 NET_LOG_CAP 同口径（正文另有字节预算兜底）
 /** 调试抽屉高度（localStorage 记忆；顶部边条可拖动调整）。 */
 const DRAWER_H_KEY = 'cs.webDebugDrawerHeight';
-const DRAWER_H_MIN = 180;
 const DRAWER_H_DEF = 260;
-const readDrawerHeight = (): number => {
-  const saved = Number(localStorage.getItem(DRAWER_H_KEY));
-  if (Number.isFinite(saved) && saved >= DRAWER_H_MIN && saved <= 600) return saved;
-  return DRAWER_H_DEF;
-};
 
 type DbgTab = 'console' | 'network' | 'storage';
 type LevelFilter = 'all' | 'error' | 'warn' | 'log';
@@ -556,13 +551,15 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const [netDetailTab, setNetDetailTab] = useState<'headers' | 'payload' | 'response' | 'stream'>('headers');
   // F12 preserve log：默认只保留当前页（主帧导航清空），勾选后保留到 tab 生命周期。
   const [preserve, setPreserve] = useState<boolean>(() => localStorage.getItem('cs.webDebugPreserve') === '1');
-  // 调试抽屉高度：顶部边条可上下拖动，localStorage 记忆。
-  const [drawerHeight, setDrawerHeight] = useState<number>(readDrawerHeight);
-  const drawerDrag = useRef<{ startY: number; startH: number } | null>(null);
-  const clampDrawerHeight = useCallback((h: number): number => {
-    const max = Math.min(600, Math.round(window.innerHeight * 0.7));
-    return Math.max(DRAWER_H_MIN, Math.min(max, Math.round(h)));
-  }, []);
+  // 调试抽屉高度：顶部边条可上下拖动，localStorage 记忆 + 可用高上界夹紧（「所见即所拖」）。
+  const { renderHeight, dragHandleProps } = useResizableDrawerHeight({
+    rootRef,
+    storageKey: DRAWER_H_KEY,
+    defaultHeight: DRAWER_H_DEF,
+    minHeight: 180,
+    maxHeight: 600,
+    maxViewportRatio: 0.7,
+  });
 
   // 抽屉窄态跟踪（jsdom 无 ResizeObserver 时保持宽态，测试行为确定）。
   useEffect(() => {
@@ -574,14 +571,6 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-
-  /**
-   * 抽屉高度防溢出：可用高上界 = 面板高 − 固定兄弟行 − 网页区保底（详见 hook 注释，
-   * 含真实 Chromium 探针实测的裁剪量）。上界只由**不随抽屉高度变化的量**推导，
-   * 否则会与 flex-1 网页面形成自我引用的收缩死循环。
-   */
-  const maxAvailH = useDrawerMaxHeight(rootRef);
-  const renderHeight = maxAvailH === null ? drawerHeight : Math.max(0, Math.min(drawerHeight, maxAvailH));
 
   // 浮层菜单位置/尺寸：开菜单那一刻按抽屉实时矩形量一次（宽度不超出抽屉，高度按剩余空间封顶）。
   // 两行头部会随字体/语言变化，故 top 不写死，按头部实际高度下移。
@@ -886,6 +875,14 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     pickPaste.clear();
     setPickResult(null);
   }, [pickResult, pickDraft, pickSending, ownership, sessionId, pickPaste]);
+  const onPickKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    mode: 'ctrl-enter',
+    onSend: () => void onPickSend(),
+  });
+  const onComposeKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    mode: 'ctrl-enter',
+    onSend: () => doSend(promptDraft),
+  });
 
   // 「保留日志 / 全选」复选组：宽抽屉里挂在筛选框右侧同一行；窄抽屉（<460px）回落到
   // 第二行，否则 400px 级右栏的筛选框会被这两组文字挤成只剩图标。
@@ -920,22 +917,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       <div
         className="absolute -top-1 left-0 right-0 z-20 h-2 cursor-ns-resize"
         title={t('dbgResizeHint')}
-        onPointerDown={(e) => {
-          e.preventDefault();
-          (e.target as HTMLElement).setPointerCapture(e.pointerId);
-          // 以**渲染高**为基准：被可用高夹紧时抽屉实际就这么高，若拿偏好值当基准，
-          // 手柄拖动会整体偏一段（同「所见即所拖」原则）。
-          drawerDrag.current = { startY: e.clientY, startH: renderHeight };
-        }}
-        onPointerMove={(e) => {
-          const d = drawerDrag.current;
-          if (!d) return;
-          const next = clampDrawerHeight(d.startH + (d.startY - e.clientY));
-          setDrawerHeight(next);
-          localStorage.setItem(DRAWER_H_KEY, String(next));
-        }}
-        onPointerUp={() => { drawerDrag.current = null; }}
-        onPointerCancel={() => { drawerDrag.current = null; }}
+        {...dragHandleProps}
       />
       {/* 头部两行：第一行是导航 / 清空 / 筛选 / 保留日志 / 全选；第二行是当前 tab 筛选 + 拾取 + 发送。
           宽抽屉里「保留日志 / 全选」贴着筛选框右侧同一行；窄抽屉（<460px）回落到第二行，
@@ -1179,9 +1161,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               placeholder={t('dbgPickDomPlaceholder')}
               onChange={(e) => setPickDraft(e.target.value)}
               onPaste={pickPaste.paste}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void onPickSend();
-              }}
+              onKeyDown={onPickKeyDown}
               className="h-16 min-h-[44px] shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
             />
             <PastedImageTray images={pickPaste.images} onRemove={pickPaste.remove} className="shrink-0" />
@@ -1220,9 +1200,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 placeholder={t('dbgPromptPlaceholder')}
                 onChange={(e) => setPromptDraft(e.target.value)}
                 onPaste={composePaste.paste}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) doSend(promptDraft);
-                }}
+                onKeyDown={onComposeKeyDown}
                 className="h-16 min-h-[48px] shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
               />
               <PastedImageTray images={composePaste.images} onRemove={composePaste.remove} className="shrink-0" />

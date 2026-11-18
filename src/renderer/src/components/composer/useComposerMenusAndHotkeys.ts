@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type MutableRefObject } from 'react';
+import { shouldTriggerSendKey } from '@shared/sendKey';
 import type { FsNode, SlashItem } from '@shared/ipc';
 import { planModeSupported, type SessionMeta } from '@shared/types';
 import { resolveEffectiveEffort } from '../../effort';
@@ -304,15 +305,8 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
       collapseExpanded();
       return;
     }
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-    if (sendKey === 'ctrl-enter') {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        onSend();
-      }
-      return;
-    }
-    if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
+    if (e.nativeEvent.isComposing) return;
+    if (shouldTriggerSendKey(e, sendKey)) {
       e.preventDefault();
       onSend();
     }

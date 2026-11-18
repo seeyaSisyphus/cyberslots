@@ -8,6 +8,7 @@ import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, Storage
 import { useT, type MsgKey } from '../i18n';
 import { BrandSpinner } from './brand';
 import { fmtBytes } from '@shared/format';
+import { stripIpcError } from '@shared/ipcError';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
@@ -102,13 +103,8 @@ export function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
  *  confirm（选择）→ migrating（不可关闭，进度条 + 总百分比）→ done（复制完成、
  *  指针已写，选删/留原目录后重启）。 */
 
-/** 剥掉 ipcRenderer.invoke 的错误包装前缀（Error invoking remote method '<channel>':
- *  Error: …），只把主进程的真实原因交给用户，避免界面贴一串技术噪声。 */
-export function stripIpcError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-  return (m?.[1] || raw).trim();
-}
+/** 剥掉 ipcRenderer.invoke 的错误包装前缀，统一收口到 @shared/ipcError（保留公开导出）。 */
+export { stripIpcError };
 
 export function DataDirCard(): JSX.Element {
   const t = useT();

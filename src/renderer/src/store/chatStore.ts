@@ -24,6 +24,7 @@ import { subagentCapability } from '@shared/subagentCapabilities';
 import { shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
+import { stripIpcError } from '@shared/ipcError';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
@@ -1097,9 +1098,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       if (!inPlace) void get().loadCron();
     } catch (err) {
       rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
-      const raw = err instanceof Error ? err.message : String(err);
-      const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-      showToast({ message: `⚠ 切换引擎失败：${(m?.[1] || raw).trim()}`, kind: 'warn' });
+      showToast({ message: `⚠ 切换引擎失败：${stripIpcError(err)}`, kind: 'warn' });
     } finally {
       set({ creating: false, creatingEngine: null, engineSwitch: null });
     }
@@ -1133,10 +1132,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         plan = await withIpcTimeout(window.cyberslots.sessionEngineSwitchPlan(id, engine, opts), '切换引擎预检');
       } catch (err) {
         rlog.error('chat', 'sessionEngineSwitchPlan ipc failed', { sessionId: id, engine }, err);
-        const raw = err instanceof Error ? err.message : String(err);
-        const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
         // 走 i18n（契约 206）：与移动端同键同占位符（无占位符），细节换行附在第二行。
-        showToast({ message: `${translate('engineSwitchPrecheckFailed')}\n${(m?.[1] || raw).trim()}`, kind: 'warn' });
+        showToast({ message: `${translate('engineSwitchPrecheckFailed')}\n${stripIpcError(err)}`, kind: 'warn' });
       }
       // 目标模型明确不在目录：这不是「装不下」，换档位也救不了 —— 直接给出
       // 可行动提示，绝不把它混进 over 决策框（否则用户会以为选「正文全留」就能过）。
@@ -1516,7 +1513,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     } catch (err) {
       // 中止被引擎拒绝/请求失败必须显性化 — 静默吞掉的话「点停止没反应」无从排查。
       failed = true;
-      const emsg = err instanceof Error ? err.message : String(err);
+      const emsg = stripIpcError(err);
       showToast({
         message: (get().settings?.language ?? 'zh') === 'zh' ? `⚠ 中止失败：${emsg}` : `⚠ Cancel failed: ${emsg}`,
         kind: 'warn',
@@ -1573,7 +1570,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       }));
     } catch (err) {
       // 弹窗确认后可能已切走：这里显性化错误，不依赖确认弹窗仍挂载。
-      const emsg = err instanceof Error ? err.message : String(err);
+      const emsg = stripIpcError(err);
       // 主进程库里该提问已不存在 = 本端视图持陈旧历史（另一端回退过、本端截断
       // 通知漏收/被吞），**或**该气泡是渲染层本地构造、从未落库的幽灵
       //（投递期中止/引擎启动失败 → 主进程 appendUser 从未执行）。
@@ -1645,7 +1642,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       }
       // 引擎拒绝/请求失败必须显性化 — 静默吞掉的话「切模型没反应」无从排查。
       // 但它是**一次性操作反馈**（非会话事实），走瞬态 Toast 而非消息流落盘（契约 306）。
-      showToast({ message: `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+      showToast({ message: `⚠ 切换模型失败（${modelId}）：${stripIpcError(err)}`, kind: 'warn' });
     }
   },
 
@@ -1710,7 +1707,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             },
           }));
         }
-        showToast({ message: `⚠ 设置子代理模型失败（${slug}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+        showToast({ message: `⚠ 设置子代理模型失败（${slug}）：${stripIpcError(err)}`, kind: 'warn' });
       }
     },
 
@@ -1729,7 +1726,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
     } catch (err) {
       // Same as setModel: surface failures without optimistic UI updates.
-      showToast({ message: `⚠ 切换权限模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+      showToast({ message: `⚠ 切换权限模式失败：${stripIpcError(err)}`, kind: 'warn' });
       return;
     }
   },
@@ -1752,7 +1749,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
     } catch (err) {
       // Same as setMode: surface failures without optimistic UI updates.
-      showToast({ message: `⚠ 切换计划模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+      showToast({ message: `⚠ 切换计划模式失败：${stripIpcError(err)}`, kind: 'warn' });
       return;
     }
   },

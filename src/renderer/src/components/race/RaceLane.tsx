@@ -15,6 +15,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
 import { useT } from '../../i18n';
 import { usePasteImages } from '../../hooks/usePasteImages';
+import { useSendKeyHandler } from '../../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import EliminateButton from './EliminateButton';
 import { IconButton } from '../IconButton';
@@ -255,6 +256,10 @@ export default function RaceLane({
   // 校验 + 粘性打断复挂门禁」三道闸）—— 泳道窄、流式又密，此前那份私有实现只按
   // `messages` 变化无条件钉底、跟随态只由 scroll 读数维护，用户上翻后一推流就被拽回。
   // resetKey 用会话 id：泳道实例跨赛马复用，换会话时复位跟随态。
+  const onSteeringKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    onSend: () => void submitSteering(),
+    onEscape: () => setSteeringOpen(false),
+  });
   const stick = useStickToBottom(visible ?? EMPTY_MESSAGES, sessionId ?? '');
   const { scrollRef, contentRef } = stick;
 
@@ -398,15 +403,7 @@ export default function RaceLane({
             rows={2}
             // eslint-disable-next-line jsx-a11y/no-autofocus
             autoFocus
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return; // 输入法组词中的 Enter/Esc 不触发
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void submitSteering();
-              } else if (e.key === 'Escape') {
-                setSteeringOpen(false);
-              }
-            }}
+            onKeyDown={onSteeringKeyDown}
           />
           <PastedImageTray
             images={images.images}

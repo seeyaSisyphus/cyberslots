@@ -18,6 +18,7 @@ import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { useComposerDraft } from '../hooks/useComposerDraft';
+import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { ModelPicker } from './Composer';
 
@@ -136,20 +137,10 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
       return prev.filter((a) => a.path !== path);
     });
 
-  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-    if (sendKey === 'ctrl-enter') {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        send();
-      }
-      return;
-    }
-    if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
-      e.preventDefault();
-      send();
-    }
-  };
+  const onKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    mode: sendKey,
+    onSend: send,
+  });
 
   return (
     <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg" style={{ width }}>

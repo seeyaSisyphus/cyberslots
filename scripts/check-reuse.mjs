@@ -363,6 +363,8 @@ const REPEAT_DENYLIST = [
   'formatCacheHitPercent',
   'nextModelSortState',
   'sortModelUsageRows',
+  'stripIpcError',
+  'shouldTriggerSendKey',
 ];
 
 /**

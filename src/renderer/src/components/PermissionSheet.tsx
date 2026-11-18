@@ -40,6 +40,7 @@ import {
   isPlanReviewSurface,
 } from '@shared/planAnnotation';
 import { useDesktopPlanAnnotation } from '../hooks/usePlanAnnotation';
+import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
@@ -271,6 +272,8 @@ function QuestionCard({
     setNote('');
     onNote(text);
   };
+  const onAnnKeyDown = useSendKeyHandler<HTMLTextAreaElement>({ onSend: saveAnn });
+  const onNoteKeyDown = useSendKeyHandler<HTMLTextAreaElement>({ mode: 'ctrl-enter', onSend: submitNote });
 
   return (
     <div>
@@ -371,7 +374,7 @@ function QuestionCard({
                     ref={annPopupInputRef}
                     value={annInput}
                     onChange={(e) => setAnnInput(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveAnn(); } }}
+                    onKeyDown={onAnnKeyDown}
                     placeholder={t('planAnnotatePlaceholder')}
                     rows={2}
                     className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
@@ -456,10 +459,7 @@ function QuestionCard({
             <textarea
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              onKeyDown={(e) => {
-                // 多行框里 Enter 保留换行（editor 正文可继续编辑）；⌘/Ctrl+Enter 提交。
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submitNote();
-              }}
+              onKeyDown={onNoteKeyDown}
               placeholder={msg.placeholder ?? t('askNotePlaceholder')}
               rows={3}
               className="min-w-0 flex-1 resize-none bg-transparent text-ui outline-none placeholder:text-ink-faint"
