@@ -27,6 +27,7 @@ import type {
   PermissionOptionView,
   ToolCallContent,
   KimiCatalogModel,
+  UsageInfo,
 } from '@shared/types';
 import type {
   Compactable,
@@ -821,8 +822,12 @@ export class KimiKapAdapter
 
   /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与 `turn.ended` 的
    *  UsageInfo **同源构造**（同一份 `TurnUsageAccumulator`）。 */
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    return this.eventStream.snapshotInFlightUsage();
+  snapshotInFlightUsage(turnId?: number): InFlightUsageSnapshot | null {
+    return this.eventStream.snapshotInFlightUsage(turnId);
+  }
+
+  takeBackgroundUsage(): UsageInfo | undefined {
+    return this.eventStream.takeBackgroundUsage();
   }
 
   getDialectCensus(): DialectCensusSnapshot {
@@ -865,6 +870,7 @@ export class KimiKapAdapter
     //（ActivePrompt.turnFloor），清锚会让地板恒为 undefined、把兜底退化成
     // 「锚点存在即成立」；地板比较才是时序无关的判据（见 turn.ended 注释）。
     this.eventStream.resetTurnUsage(localTurn);
+    this.compactTurn = undefined;
     this.kernel.beginPrompt({ turnId: localTurn, emitFrames: false });
     this.turnSettlement.submit({
       kind: 'turn.settlement',
@@ -1230,6 +1236,7 @@ export class KimiKapAdapter
     this.toolCards.clear();
     // 同 prompt()：刻意不清 lastMainEngineTurnId（占槽时快照为地板）。
     this.eventStream.resetTurnUsage(localTurn);
+    this.compactTurn = undefined;
     this.kernel.beginPrompt({ turnId: localTurn, emitFrames: false });
     this.turnSettlement.submit({
       kind: 'turn.settlement',

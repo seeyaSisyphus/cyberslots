@@ -11,6 +11,7 @@ import {
   STATUSLESS_FAILURE_ENGINES,
   TRAILING_SETTLE_MS,
   acceptedCancelStates,
+  backgroundScenarioLifecycle,
 } from './constants.mjs';
 
 let registeredScenarioDefinitions = {};
@@ -256,14 +257,14 @@ export function createScenarioObserver(scenario) {
       return waitUntil(() => activeBgTaskIds.size === 0, timeoutMs);
     },
     /** 每个真实事件都续 quiet 窗口；总预算独立于普通回合 drain，失败由调用方显性抛出。 */
-    waitForBackgroundContinuation(timeoutMs) {
+    waitForBackgroundLifecycle(lifecycle, timeoutMs) {
       const startedAt = Date.now();
       const maxWaitMs = Math.max(300_000, timeoutMs * 5);
       let lastActivityAt = startedAt;
       let observedRevision = lifecycleRevision;
       return new Promise((resolve) => {
         const check = () => {
-          if (backgroundContinuationProblems(report.lifecycleEvents).length === 0) {
+          if (backgroundLifecycleProblems(lifecycle, report.lifecycleEvents).length === 0) {
             resolve(true);
             return;
           }
@@ -280,6 +281,9 @@ export function createScenarioObserver(scenario) {
         };
         check();
       });
+    },
+    waitForBackgroundContinuation(timeoutMs) {
+      return this.waitForBackgroundLifecycle('spontaneous-two-turn', timeoutMs);
     },
     /** 等所有已开始但未收尾的回合关闭（防止 tail settle 窗口切在 Turn 2 半途）。 */
     waitForOpenTurnsClosed(timeoutMs) {
@@ -580,14 +584,29 @@ export async function runScenario(adapter, args, observer, options = {}) {
   if (args.scenario === 'subagent' && typeof observer.waitForBackgroundSettled === 'function') {
     await observer.waitForBackgroundSettled(drainTimeoutMs);
   }
-  if (args.scenario === 'background' && args.engine === 'kimi' && typeof observer.waitForBackgroundContinuation === 'function') {
-    const complete = await observer.waitForBackgroundContinuation(drainTimeoutMs);
-    if (!complete) {
-      const problems = backgroundContinuationProblems(observer.report.lifecycleEvents);
-      throw new EngineWireRecorderError(
-        RecorderErrorCode.RECORD_FAILED,
-        `background: 续跑生命周期等待超时且证据不完整：${problems.join('；')}`,
-      );
+  if (args.scenario === 'background' && args.engine) {
+    const bgLifecycle = backgroundScenarioLifecycle(args.engine);
+    if (
+      bgLifecycle === 'spontaneous-two-turn' ||
+      bgLifecycle === 'intra-or-spontaneous' ||
+      bgLifecycle === 'held-single-turn'
+    ) {
+      const waitFn =
+        typeof observer.waitForBackgroundLifecycle === 'function'
+          ? (ms) => observer.waitForBackgroundLifecycle(bgLifecycle, ms)
+          : typeof observer.waitForBackgroundContinuation === 'function'
+            ? (ms) => observer.waitForBackgroundContinuation(ms)
+            : undefined;
+      if (waitFn) {
+        const complete = await waitFn(drainTimeoutMs);
+        if (!complete) {
+          const problems = backgroundLifecycleProblems(bgLifecycle, observer.report.lifecycleEvents);
+          throw new EngineWireRecorderError(
+            RecorderErrorCode.RECORD_FAILED,
+            `background: 续跑生命周期等待超时且证据不完整：${problems.join('；')}`,
+          );
+        }
+      }
     }
   }
   const drainDeadline = Date.now() + drainTimeoutMs;
@@ -625,16 +644,22 @@ export function errorDigest(event) {
   return parts.join(' ');
 }
 
-const BACKGROUND_TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled', 'lost', 'timed_out']);
+const BACKGROUND_TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled', 'timed_out']);
 
 function isBackgroundTerminal(event) {
-  if (event?.type === 'background.task.settled') return true;
+  if (event?.type === 'background.task.settled') return event.status !== 'lost';
   if (event?.type === 'background.status') return event.change === 'terminated';
   return event?.type === 'background.task.upsert' && BACKGROUND_TERMINAL_STATUSES.has(event.task?.status);
 }
 
-/** 后台「派发 → 待接续 → 续跑 → 收尾」证据；缺哪一段就返回哪一段，供录制与 eval 共用。 */
-export function backgroundContinuationProblems(events) {
+/**
+ * 通用 `background` 生命周期契约判定（按 `ProtocolProfile.background.scenarioLifecycle` 分派）。
+ * 缺哪一段就返回哪一段，供录制与 eval / 回放单测共用。
+ */
+export function backgroundLifecycleProblems(lifecycle, events = []) {
+  if (lifecycle === 'unsupported') {
+    return ['当前引擎不支持 background 生命周期场景'];
+  }
   const firstStart = events.findIndex((event) => event?.type === 'turn.started');
   if (firstStart < 0) return ['初始回合未开始'];
   const initialTurnId = events[firstStart].turnId;
@@ -663,8 +688,9 @@ export function backgroundContinuationProblems(events) {
   const hasPending = events.some((event) =>
     (event?.type === 'turn.ended' && event.backgroundPending === true) ||
     (event?.type === 'background.status' && (event.pending ?? 0) > 0));
-  if (!hasPending) problems.push('缺少后台待接续证据');
-  if (!events.some(isBackgroundTerminal)) problems.push('缺少后台任务终态');
+  const hasBgActivation = events.some((event) =>
+    (event?.type === 'background.status' && (event.alive ?? 0) > 0) ||
+    event?.type === 'background.task.upsert');
 
   const activeTaskIds = new Set();
   let lastCounts;
@@ -674,7 +700,7 @@ export function backgroundContinuationProblems(events) {
     } else if (event?.type === 'background.task.upsert') {
       const id = event.task?.id;
       if (typeof id !== 'string' || !id) continue;
-      if (BACKGROUND_TERMINAL_STATUSES.has(event.task?.status)) activeTaskIds.delete(id);
+      if (event.task?.status === 'lost' || BACKGROUND_TERMINAL_STATUSES.has(event.task?.status)) activeTaskIds.delete(id);
       else activeTaskIds.add(id);
     } else if (event?.type === 'background.task.settled') {
       activeTaskIds.delete(event.taskId);
@@ -682,43 +708,114 @@ export function backgroundContinuationProblems(events) {
       activeTaskIds.clear();
     }
   }
-  if (activeTaskIds.size > 0) problems.push(`仍有 ${activeTaskIds.size} 个后台任务未终态`);
-  if (lastCounts && (lastCounts.alive > 0 || lastCounts.pending > 0)) {
-    problems.push(`后台账目未归零（alive=${lastCounts.alive}, pending=${lastCounts.pending}）`);
-  }
+
   const continuations = starts.filter(({ event, index }) => {
     if (index <= firstStart || event.turnId === initialTurnId) return false;
     const end = ends.find((candidate) => candidate.event.turnId === event.turnId);
     return end?.event.backgroundKind !== 'compact';
   });
-  if (continuations.length === 0) problems.push('缺少续跑 turn.started');
-  for (const { event: started, index: start } of continuations) {
-    const turnId = started.turnId;
-    const turnEnds = ends.filter(({ event }) => event.turnId === turnId);
-    const end = turnEnds[0]?.index;
-    if (turnEnds.some(({ event }) => badStop(event))) problems.push(`续跑 ${turnId} 不是成功终态`);
-    if (end === undefined) continue;
-    const within = events.slice(start + 1, end);
+
+  const checkContinuationTurns = () => {
+    for (const { event: started, index: start } of continuations) {
+      const turnId = started.turnId;
+      const turnEnds = ends.filter(({ event }) => event.turnId === turnId);
+      const end = turnEnds[0]?.index;
+      if (turnEnds.some(({ event }) => badStop(event))) problems.push(`续跑 ${turnId} 不是成功终态`);
+      if (end === undefined) continue;
+      const within = events.slice(start + 1, end);
+      if (within.some((event) => event?.type === 'session.status' && event.status === 'idle')) {
+        problems.push(`续跑 ${turnId} 收尾前提前 idle`);
+      }
+      if (!within.some((event) => event?.type === 'session.status' && event.status === 'running')) {
+        problems.push(`续跑 ${turnId} 未进入 session.status=running`);
+      }
+      const hasActivity = within.some((event) =>
+        event?.turnId === turnId &&
+        ((event.type === 'text.delta' && typeof event.text === 'string' && event.text.length > 0) ||
+          (event.type === 'thinking.delta' && typeof event.text === 'string' && event.text.length > 0) ||
+          event.type === 'tool.upsert'));
+      if (!hasActivity) problems.push(`续跑 ${turnId} 没有正文/思考/工具活动`);
+    }
+  };
+
+  const checkSingleTurnNoPrematureIdle = () => {
+    if (continuations.length > 0 || initialEnds.length === 0) return;
+    const within = events.slice(firstStart + 1, initialEnds[0].index);
     if (within.some((event) => event?.type === 'session.status' && event.status === 'idle')) {
-      problems.push(`续跑 ${turnId} 收尾前提前 idle`);
+      problems.push(`回合 ${initialTurnId} 收尾前提前 idle`);
     }
-    if (!within.some((event) => event?.type === 'session.status' && event.status === 'running')) {
-      problems.push(`续跑 ${turnId} 未进入 session.status=running`);
+  };
+
+  const checkSettledLedger = () => {
+    if (activeTaskIds.size > 0) problems.push(`仍有 ${activeTaskIds.size} 个后台任务未终态`);
+    if (lastCounts && (lastCounts.alive > 0 || lastCounts.pending > 0)) {
+      problems.push(`后台账目未归零（alive=${lastCounts.alive}, pending=${lastCounts.pending}）`);
     }
-    const hasActivity = within.some((event) =>
-      event?.turnId === turnId &&
-      ((event.type === 'text.delta' && typeof event.text === 'string' && event.text.length > 0) ||
-        (event.type === 'thinking.delta' && typeof event.text === 'string' && event.text.length > 0) ||
-        event.type === 'tool.upsert'));
-    if (!hasActivity) problems.push(`续跑 ${turnId} 没有正文/思考/工具活动`);
+  };
+
+  const effectiveMode =
+    lifecycle === 'intra-or-spontaneous'
+      ? hasPending || continuations.length > 0 || activeTaskIds.size > 0 || (lastCounts && (lastCounts.alive > 0 || lastCounts.pending > 0))
+        ? 'spontaneous-two-turn'
+        : 'held-single-turn'
+      : lifecycle;
+
+  if (effectiveMode === 'spontaneous-two-turn') {
+    if (!hasPending) problems.push('缺少后台待接续证据');
+    if (!events.some(isBackgroundTerminal)) problems.push('缺少后台任务终态');
+    checkSettledLedger();
+    if (continuations.length === 0) problems.push('缺少续跑 turn.started');
+    checkContinuationTurns();
+  } else if (effectiveMode === 'held-single-turn') {
+    if (!events.some(isBackgroundTerminal)) problems.push('缺少后台任务终态');
+    checkSettledLedger();
+    if (ends.some(({ event }) => event.backgroundPending === true)) {
+      problems.push('单回合后台任务未在回合内收尾（backgroundPending=true）');
+    }
+    checkSingleTurnNoPrematureIdle();
+    checkContinuationTurns();
+  } else if (effectiveMode === 'dispatch-pending') {
+    if (!hasBgActivation) problems.push('缺少后台派发激活证据');
+    if (continuations.length > 0 || events.some(isBackgroundTerminal)) {
+      checkSettledLedger();
+      checkContinuationTurns();
+    } else if (!hasPending) {
+      problems.push('缺少后台待接续证据');
+    }
+    checkSingleTurnNoPrematureIdle();
+  } else if (effectiveMode === 'subagent-intra-turn') {
+    const hasSubagentCard = events.some(
+      (event) =>
+        event?.type === 'tool.upsert' &&
+        (event.toolKind === 'task' || event.toolName === 'subagent' || Boolean(event.content?.subagent)),
+    );
+    if (!hasSubagentCard && !hasBgActivation) problems.push('缺少子代理或后台激活证据');
+    checkSettledLedger();
+    if (ends.some(({ event }) => event.backgroundPending === true)) {
+      problems.push('回合内子代理未结清（backgroundPending=true）');
+    }
+    checkSingleTurnNoPrematureIdle();
+    checkContinuationTurns();
+  } else {
+    problems.push(`未知 background 生命周期模式：${String(lifecycle)}`);
   }
+
   if (ends.length > 0) {
     const lastEndIndex = Math.max(...ends.map(({ index }) => index));
     if (!events.slice(lastEndIndex + 1).some((event) => event?.type === 'session.status' && event.status === 'idle')) {
-      problems.push('全部续跑收尾后未回落 session.status=idle');
+      problems.push(
+        effectiveMode === 'spontaneous-two-turn'
+          ? '全部续跑收尾后未回落 session.status=idle'
+          : '回合收尾后未回落 session.status=idle',
+      );
     }
   }
   return [...new Set(problems)];
+}
+
+/** 后台「派发 → 待接续 → 续跑 → 收尾」证据；缺哪一段就返回哪一段，供录制与 eval 共用。 */
+export function backgroundContinuationProblems(events) {
+  return backgroundLifecycleProblems('spontaneous-two-turn', events);
 }
 
 /** 事件/文件证据断言；不满足直接抛错（调用方不会写 recorded）。
@@ -742,8 +839,9 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     //（或适配器没把账本转发出来），两种情况都不该当「后台场景已覆盖」。
     if (report.backgroundTasks < 1) failed('background: 未观察到 background.tasks 事件');
     if (report.backgroundActive < 1) failed('background: 未观察到任何 active 的后台任务');
-    if (engine === 'kimi') {
-      const problems = backgroundContinuationProblems(report.lifecycleEvents ?? []);
+    if (engine) {
+      const bgLifecycle = backgroundScenarioLifecycle(engine);
+      const problems = backgroundLifecycleProblems(bgLifecycle, report.lifecycleEvents ?? []);
       if (problems.length > 0) failed(`background: 续跑生命周期不完整：${problems.join('；')}`);
     }
   }

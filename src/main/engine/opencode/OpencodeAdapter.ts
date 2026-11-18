@@ -834,7 +834,9 @@ export class OpencodeAdapter
     } finally {
       this.turnWatchdog.disarm();
       this.turnSettlement.resolvePromptWaiter();
-      if (!this.disposed) this.kernel.setStatus('idle');
+      if (this.kernel.shouldEmitIdleOnFinally(this.disposed, this.turnSettlement.isTurnActive())) {
+        this.kernel.setStatus('idle');
+      }
     }
   }
   /** prompt/command 通道失败：回合成败由 `session.execution.*` 单独决定，POST
@@ -1318,12 +1320,16 @@ export class OpencodeAdapter
       }
       case 'session.compaction.ended': {
         this.usage.finishCompaction(true);
-        if (this.turnSettlement.isSpontaneous()) this.settleCurrentTurn('background');
+        if (this.turnSettlement.isSpontaneous() && this.turnSettlement.activeTurn?.backgroundKind === 'compact') {
+          this.settleCurrentTurn('background', 'compact');
+        }
         return;
       }
       case 'session.compaction.failed': {
         this.usage.finishCompaction(false, e.errorMessage);
-        if (this.turnSettlement.isSpontaneous()) this.settleCurrentTurn('background');
+        if (this.turnSettlement.isSpontaneous() && this.turnSettlement.activeTurn?.backgroundKind === 'compact') {
+          this.settleCurrentTurn('background', 'compact');
+        }
         return;
       }
       case 'permission.asked': {

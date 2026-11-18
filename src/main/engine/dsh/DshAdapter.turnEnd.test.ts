@@ -81,3 +81,87 @@ describe('dsh turn/end 原因映射', () => {
     expect(stopReason(adapter, evt!)).toBe('error');
   });
 });
+
+describe('dsh 多回合序号防串、错位 usage 入携带池与 hostExit 终态保真', () => {
+  it('★ 活跃 turn 1 期间忽略过期 turnStart(turn=2) 与 turnEnd(turn=99)，错位 assistantSettled 用量进 takeBackgroundUsage', () => {
+    const events: unknown[] = [];
+    const adapter = new DshAdapter(
+      { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
+      new FakeDshHost(),
+      (e) => events.push(e),
+    );
+    adapters.push(adapter);
+    const seam = dshAdapterSeam(adapter);
+
+    seam.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    seam.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 2 });
+    seam.onEvent({ kind: 'turnEnd', sessionId: 'ses1', turn: 99, reason: 'completed' });
+    expect(events.some((e) => (e as { type?: string }).type === 'turn.ended')).toBe(false);
+
+    seam.onEvent({
+      kind: 'assistantSettled',
+      sessionId: 'ses1',
+      turn: 99,
+      step: 1,
+      text: '',
+      thinking: '',
+      usage: { input: 200, output: 20, reasoning: 0, cacheRead: 10, cacheWrite: 0 },
+    });
+    seam.onEvent({
+      kind: 'assistantSettled',
+      sessionId: 'ses1',
+      turn: 1,
+      step: 1,
+      text: 'ok',
+      thinking: '',
+      usage: { input: 50, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    seam.onEvent({ kind: 'turnEnd', sessionId: 'ses1', turn: 1, reason: 'completed' });
+
+    const ended = events.filter((e) => (e as { type?: string }).type === 'turn.ended') as Array<{ usage?: { inputTokens?: number; outputTokens?: number } }>;
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.usage).toMatchObject({ inputTokens: 50, outputTokens: 5 });
+    expect(adapter.takeBackgroundUsage()).toMatchObject({ inputTokens: 210, cachedInputTokens: 10, outputTokens: 20, apiCalls: 1 });
+  });
+
+  it('★ prompt 在途时 host.onExit：finally 不得把 error 覆写成 idle', async () => {
+    class ExitHost extends FakeDshHost {
+      exitCb?: () => void;
+      override onExit(fn: () => void): () => void {
+        this.exitCb = fn;
+        return super.onExit(fn);
+      }
+    }
+    vi.stubGlobal('fetch', async (url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String(init?.body ?? '{}')) as { method?: string; payload?: { args?: { request?: { sessionId?: string } } } };
+      const u = String(url);
+      const m = req.method ?? (u.includes('session/projections') ? 'session/projections' : '');
+      const result = m === 'session/projections'
+        ? { ok: true, value: null }
+        : m === 'session/create'
+          ? { ok: true, value: { sessionId: req.payload?.args?.request?.sessionId ?? 'app-ses1', agentPreset: 'standard' } }
+          : { ok: true, value: { accepted: true } };
+      return new Response(JSON.stringify({ type: 'server-response', rpcId: 'x', result }), { status: 200 });
+    });
+    const host = new ExitHost();
+    const events: Array<{ type: string; status?: string; stopReason?: string }> = [];
+    const adapter = new DshAdapter(
+      { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
+      host,
+      (e) => events.push(e as { type: string; status?: string; stopReason?: string }),
+    );
+    adapters.push(adapter);
+    await adapter.start();
+
+    const p = adapter.prompt('hi');
+    for (let i = 0; i < 40 && !events.some((e) => e.type === 'turn.started'); i += 1) {
+      await new Promise<void>((r) => setTimeout(r, 5));
+    }
+    host.exitCb?.();
+    await p;
+
+    expect(events.filter((e) => e.type === 'turn.ended').at(-1)?.stopReason).toBe('error');
+    const statuses = events.filter((e) => e.type === 'session.status').map((e) => e.status);
+    expect(statuses.at(-1)).toBe('error');
+  });
+});

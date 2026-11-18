@@ -3583,3 +3583,103 @@ describe('OpencodeAdapter 自发接续回合收尾与 turnActive 一致性', () 
   });
 });
 
+describe('OpencodeAdapter 多回合收尾 / 累计基线 / 跨回合子代理归属与 2-turn background 回归', () => {
+  it('★ prompt 在飞时 hostExit：runTurn finally 不得用 idle 覆盖 error', async () => {
+    const a = await makeAdapter();
+    const { done } = await startTurn(a);
+    a.session.triggerHostExit();
+    await done;
+
+    const ends = turnEnded(a.events);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.stopReason).toBe('error');
+    const statuses = of(a.events, 'session.status').map((e) => e.status);
+    expect(statuses.at(-1)).toBe('error');
+    await a.adapter.dispose();
+  });
+
+  it('★ 自发 task 回合内 compaction.ended 不得误杀正在执行的 task 回合', async () => {
+    const a = await makeAdapter();
+    a.onSse(sse('session.execution.started', withSid()));
+    a.onSse(sse('session.compaction.ended', withSid()));
+    expect(turnEnded(a.events)).toHaveLength(0);
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    expect(turnEnded(a.events)).toHaveLength(1);
+    expect(turnEnded(a.events)[0]).toMatchObject({ stopReason: 'background', backgroundKind: 'task' });
+    await a.adapter.dispose();
+  });
+
+  it('★ T1 后台子代理跨越到 T2 产步骤与进度：卡保留 T1 turnId，用量进 takeBackgroundUsage 不混入 T2', async () => {
+    const a = await makeAdapter({ modelId: 'p1/m' });
+    const CHILD = 'ses_child_late_t1';
+    const CALL_ID = 'call_bg_t1';
+
+    const t1 = await startTurn(a);
+    a.onDirEvent(sse('session.created', { sessionID: CHILD, parentID: S, agent: 'explore' }));
+    a.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CALL_ID, name: 'subagent' })));
+    a.onSse(
+      sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CALL_ID, input: { description: '跨回合调研', background: true, agent: 'explore' } })),
+    );
+    a.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CALL_ID, metadata: { sessionID: CHILD, status: 'running' } })));
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    await t1.done;
+    const t1Id = of(a.events, 'turn.started')[0]!.turnId;
+
+    const t2 = await startTurn(a);
+    a.onSse(sse('session.text.delta', { sessionID: CHILD, delta: '第二回合期间的子代理输出' }));
+    a.onSse(sse('session.step.ended', { sessionID: CHILD, tokens: { input: 400, output: 30, reasoning: 5, cache: { read: 50, write: 0 } } }));
+    a.onSse(sse('session.execution.succeeded', { sessionID: CHILD }));
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    await t2.done;
+
+    const cardFrames = upserts(a.events).filter((e) => e.toolCallId === CALL_ID);
+    expect(cardFrames.length).toBeGreaterThanOrEqual(2);
+    expect(cardFrames.every((e) => e.turnId === t1Id)).toBe(true);
+    expect(cardFrames.at(-1)?.status).toBe('completed');
+
+    const t2End = turnEnded(a.events).at(-1)!;
+    expect(t2End.usage).toBeUndefined();
+    expect(a.adapter.takeBackgroundUsage()).toMatchObject({
+      inputTokens: 450,
+      cachedInputTokens: 50,
+      outputTokens: 35,
+      apiCalls: 1,
+    });
+    await a.adapter.dispose();
+  });
+
+  it('★ 完整 2-turn 自发接续（background 派发 → synthetic + execution 续跑；compaction.ended 不误杀 task）', async () => {
+    const a = await makeAdapter();
+    const CHILD = 'ses_bg_2turn';
+    const CALL_ID = 'call_bg_2turn';
+
+    const t1 = await startTurn(a);
+    a.onDirEvent(sse('session.created', { sessionID: CHILD, parentID: S, agent: 'explore' }));
+    a.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CALL_ID, name: 'subagent' })));
+    a.onSse(
+      sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CALL_ID, input: { description: '后台探测', background: true, agent: 'explore' } })),
+    );
+    a.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CALL_ID, metadata: { sessionID: CHILD, status: 'running' } })));
+    a.onSse(sse('session.text.delta', withSid({ assistantMessageID: 'm1', ordinal: 0, delta: '已派发后台任务' })));
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    await t1.done;
+
+    a.onSse(sse('session.execution.started', withSid()));
+    // task 自发回合期间若收到误发的 compaction.ended，不得提前抢收 task 回合。
+    a.onSse(sse('session.compaction.ended', withSid()));
+    expect(turnEnded(a.events)).toHaveLength(1);
+
+    a.onSse(sse('session.synthetic', withSid({ text: `<subagent sessionID="${CHILD}" state="completed">探测结果就绪</subagent>` })));
+    a.onSse(sse('session.text.delta', withSid({ assistantMessageID: 'm2', ordinal: 0, delta: '综合后台结果完成答复' })));
+    a.onSse(sse('session.execution.succeeded', withSid()));
+
+    const ends = turnEnded(a.events);
+    expect(ends).toHaveLength(2);
+    expect(ends[0]!.backgroundPending).toBe(true);
+    expect(ends[1]).toMatchObject({ stopReason: 'background', backgroundKind: 'task' });
+    expect(ends[1]!.backgroundPending).not.toBe(true);
+    expect(of(a.events, 'session.status').at(-1)?.status).toBe('idle');
+    await a.adapter.dispose();
+  });
+});
+

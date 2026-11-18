@@ -230,6 +230,7 @@ export interface PendingSteerCancel {
 
 /** 子代理（Task 工具）卡状态。 */
 export interface ClaudeSubagentCard {
+  turnId?: number;
   textBuf: string;
   thinkBuf: string;
   tail: string[];
@@ -248,6 +249,7 @@ export interface ClaudeSubagentCard {
 
 /** Monitor 工具卡台账条目。 */
 export interface ClaudeMonitorCard {
+  turnId?: number;
   title: string;
   monitor: MonitorTaskView;
   taskId?: string;

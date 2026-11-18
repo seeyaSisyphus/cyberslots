@@ -45,6 +45,7 @@ export class ClaudeWorkflows {
   readonly workflowViews = new Map<string, WorkflowRunView>();
   readonly workflowTaskIdToToolUse = new Map<string, string>();
   readonly workflowToolUseToTaskId = new Map<string, string>();
+  readonly workflowTurnIds = new Map<string, number>();
   activeWorkflowToolUseId: string | undefined;
 
   constructor(private readonly host: ClaudeWorkflowsHost) {}
@@ -77,7 +78,7 @@ export class ClaudeWorkflows {
       };
       this.host.toolCards.emitOpen(
         {
-          turnId: this.host.getTurnId(),
+          turnId: entry.turnId ?? this.host.getTurnId(),
           toolCallId: toolUseId,
           mode: 'patch',
           title: entry.title,
@@ -139,7 +140,7 @@ export class ClaudeWorkflows {
       });
     }
     this.host.toolCards.emitSingle({
-      turnId,
+      turnId: monitorEntry.turnId ?? turnId,
       toolCallId: id,
       mode: 'patch',
       title: monitorEntry.title,
@@ -191,7 +192,7 @@ export class ClaudeWorkflows {
       expectContinuation: false,
     });
     this.host.toolCards.emitSingle({
-      turnId: this.host.getTurnId(),
+      turnId: monitorEntry.turnId ?? this.host.getTurnId(),
       toolCallId: monitorToolUseId,
       mode: 'patch',
       title: monitorEntry.title,
@@ -217,7 +218,7 @@ export class ClaudeWorkflows {
         (entry.monitor.startedAt !== undefined ? Math.max(0, Date.now() - entry.monitor.startedAt) : undefined);
       const monitor = elapsedMs !== undefined ? { ...entry.monitor, elapsedMs } : entry.monitor;
       this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
+        turnId: entry.turnId ?? this.host.getTurnId(),
         toolCallId: id,
         mode: 'patch',
         title: entry.title,
@@ -388,6 +389,7 @@ export class ClaudeWorkflows {
     if (!view) {
       view = workflowViewStart(name, description);
       this.workflowViews.set(toolUseId, view);
+      this.workflowTurnIds.set(toolUseId, this.host.getTurnId());
     } else if (name && (opts?.authoritative || !view.name)) {
       view.name = name;
     }
@@ -429,7 +431,7 @@ export class ClaudeWorkflows {
     if (!view) return;
     this.host.toolCards.emitUpsert(
       {
-        turnId: this.host.getTurnId(),
+        turnId: this.workflowTurnIds.get(toolUseId) ?? this.host.getTurnId(),
         toolCallId: toolUseId,
         mode: 'patch',
         title: view.name,
@@ -448,6 +450,7 @@ export class ClaudeWorkflows {
     this.workflowToolUseToTaskId.delete(toolUseId);
     if (this.activeWorkflowToolUseId === toolUseId) this.activeWorkflowToolUseId = undefined;
     this.workflowViews.delete(toolUseId);
+    this.workflowTurnIds.delete(toolUseId);
   }
 
   /** 进程退出/会话关闭时把未收尾的 WorkflowCard 收为 canceled。 */
@@ -459,6 +462,7 @@ export class ClaudeWorkflows {
     this.workflowViews.clear();
     this.workflowTaskIdToToolUse.clear();
     this.workflowToolUseToTaskId.clear();
+    this.workflowTurnIds.clear();
     this.activeWorkflowToolUseId = undefined;
   }
 

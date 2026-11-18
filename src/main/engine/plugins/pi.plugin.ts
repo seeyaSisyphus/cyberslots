@@ -18,7 +18,7 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [] },
+    background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [], scenarioLifecycle: 'unsupported' },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false, spontaneousShowStats: false, keepDurationKey: true, keepUsageKey: true },
     usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
     compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, emitsCard: false },

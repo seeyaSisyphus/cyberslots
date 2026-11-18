@@ -23,6 +23,7 @@ import type {
   GoalControlAction,
   GoalInfo,
   PermissionMode,
+  UsageInfo,
   WorkflowAgentTranscript,
 } from '@shared/types';
 
@@ -305,6 +306,7 @@ export class OmpAdapter
         this.emitError(source, message, code, status, transient, retry),
       refreshContextUsage: (origin) => this.refreshContextUsage(origin),
       notifySteerBoundary: () => this.steerBoundaryListener?.(),
+      isManualCompactInFlight: () => this.runtimeSync.manualCompactInFlight,
       turnSettlement: opts.protocolProfile?.turnSettlement,
       retry: opts.protocolProfile?.retry,
     });
@@ -457,7 +459,7 @@ export class OmpAdapter
     if (this.disposed) return;
     this.disposed = true;
     this.compactCards.settleOpenOnDispose('omp transport disposed');
-    if (this.activeTurn) this.turnLifecycle.settleTurn('cancelled', { backgroundPending: false });
+    if (this.activeTurn) this.turnLifecycle.settleTurn('cancelled', { backgroundPending: false, emitIdle: false });
     this.background.settleLostBackgroundTasks(
       L('引擎已结束，任务结果未知', 'Engine disposed before the task reported a result'),
     );
@@ -588,9 +590,18 @@ export class OmpAdapter
     this.controlPlane.answerPermission(requestId, optionId, noteText, note);
   }
 
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+  snapshotInFlightUsage(turnId?: number): InFlightUsageSnapshot | null {
     this.subagentBatch.harvestSubagentUsage();
-    return this.turnUsage.snapshot();
+    const activeId = turnId !== undefined && turnId > 0 ? turnId : this.activeTurn?.id;
+    return activeId !== undefined ? this.turnUsage.snapshotTurnInFlight(activeId) : this.turnUsage.snapshot();
+  }
+
+  takeBackgroundUsage(): UsageInfo | undefined {
+    this.subagentBatch.harvestSubagentUsage();
+    const u = this.turnUsage.takeBackground();
+    const durationMs = this.subagentBatch.takeBackgroundDurationMs();
+    if (!u) return durationMs > 0 ? { apiCalls: 0, durationMs } : undefined;
+    return durationMs > 0 ? { ...u, durationMs } : u;
   }
 
   setContextWindow(size: number): void {
@@ -674,7 +685,7 @@ export class OmpAdapter
         this.turnLifecycle.onMessageFrame(frame);
         return;
       case 'message_end':
-        if (this.turnLifecycle.dropLateAfterSettle(type)) return;
+        if (this.turnLifecycle.dropLateAfterSettle(type, frame)) return;
         this.turnLifecycle.onMessageEnd(frame);
         return;
       case 'tool_execution_start':
@@ -864,10 +875,12 @@ export class OmpAdapter
         : `${L('omp 进程意外退出', 'omp process exited unexpectedly')} (code=${exit.code ?? 'null'} signal=${exit.signal ?? 'none'})`;
 
     this.emitError('engine', fullMessage, 'omp-exit');
-    this.kernel.setStatus('error', 'engine-exited');
     const exitError = exit.error;
     this.turnLifecycle.rejectPendingPrompt(exitError, 'engine-exited');
-    this.turnLifecycle.activeTurn = undefined;
+    if (this.activeTurn) {
+      this.turnLifecycle.settleTurn('error', { backgroundPending: false, emitIdle: false });
+    }
+    this.kernel.setStatus('error', 'engine-exited');
     this.turnWatchdog.disarm();
   }
 

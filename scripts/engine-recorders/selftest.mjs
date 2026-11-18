@@ -40,6 +40,7 @@ import {
 import {
   assertScenarioOutcome,
   backgroundContinuationProblems,
+  backgroundLifecycleProblems,
   bindScenarioAnswerer,
   createScenarioObserver,
   errorDigest,
@@ -990,11 +991,21 @@ export async function runSelftest(options = {}) {
     });
 
     await check('background：账本没被点亮即红（status{alive}/task.upsert 二选一）', () => {
-      const base = { scenario: 'background', ended: 1, endTurn: 1, errors: 0, answerErrors: [] };
+      const heldEvents = [
+        { type: 'turn.started', turnId: 1 },
+        { type: 'background.status', change: 'started', alive: 1, pending: 0 },
+        { type: 'background.task.upsert', task: { id: 't1', status: 'running' } },
+        { type: 'background.task.settled', taskId: 't1', status: 'completed' },
+        { type: 'background.status', change: 'terminated', alive: 0, pending: 0 },
+        { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: false },
+        { type: 'session.status', status: 'idle' },
+      ];
+      const base = { scenario: 'background', ended: 1, endTurn: 1, errors: 0, answerErrors: [], lifecycleEvents: heldEvents };
       assertScenarioOutcome('background', { ...base, backgroundTasks: 1, backgroundActive: 1 }, '/tmp', 'claude');
       const negatives = [
         [{ ...base, backgroundTasks: 0, backgroundActive: 0 }, /未观察到 background\.tasks|未观察到 background/],
         [{ ...base, backgroundTasks: 2, backgroundActive: 0 }, /active/],
+        [{ ...base, backgroundTasks: 2, backgroundActive: 1, lifecycleEvents: [] }, /初始回合未开始/],
       ];
       for (const [report, pattern] of negatives) {
         let failed = false;
@@ -1098,6 +1109,104 @@ export async function runSelftest(options = {}) {
         timedOut = /等待超时且证据不完整/.test(err instanceof Error ? err.message : String(err));
       }
       assert(timedOut, '缺证据时必须超时失败，不能静默写出半截录制');
+
+      // 终态为 lost 的任务不能充当真实终态（防止 dispose 清理或丢态假绿）。
+      const lostSettled = full
+        .filter((event) => event.type !== 'background.status' || event.change !== 'terminated')
+        .map((event) => event);
+      lostSettled.splice(3, 0, { type: 'background.task.settled', taskId: 'bg-1', status: 'lost' });
+      assert(
+        backgroundLifecycleProblems('spontaneous-two-turn', lostSettled).some((p) => /任务终态/.test(p)),
+        'status=lost 不应视为有效后台任务终态',
+      );
+      const lostUpsert = full
+        .filter((event) => event.type !== 'background.status' || event.change !== 'terminated');
+      lostUpsert.splice(3, 0, { type: 'background.task.upsert', task: { id: 'bg-1', status: 'lost' } });
+      assert(
+        backgroundLifecycleProblems('spontaneous-two-turn', lostUpsert).some((p) => /任务终态/.test(p)),
+        'upsert status=lost 不应视为有效后台任务终态',
+      );
+    });
+
+    await check('background(全引擎生命周期契约)：held-single-turn / intra-or-spontaneous / dispatch-pending / subagent-intra-turn / unsupported', () => {
+      const heldEvents = [
+        { type: 'turn.started', turnId: 1 },
+        { type: 'background.status', change: 'started', alive: 1, pending: 0 },
+        { type: 'background.task.upsert', task: { id: 'w1', status: 'running' } },
+        { type: 'background.task.settled', taskId: 'w1', status: 'completed' },
+        { type: 'background.status', change: 'terminated', alive: 0, pending: 0 },
+        { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: false },
+        { type: 'session.status', status: 'idle' },
+      ];
+      assert(backgroundLifecycleProblems('held-single-turn', heldEvents).length === 0, 'held-single-turn 正常态被误伤');
+      assert(backgroundLifecycleProblems('intra-or-spontaneous', heldEvents).length === 0, 'intra-or-spontaneous(1-turn) 正常态被误伤');
+      assert(
+        backgroundLifecycleProblems('held-single-turn', [
+          ...heldEvents.slice(0, 5),
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true },
+          heldEvents[6],
+        ]).some((p) => /backgroundPending=true/.test(p)),
+        'held-single-turn 携带 backgroundPending:true 应被拒绝',
+      );
+
+      const twoTurn = [
+        { type: 'turn.started', turnId: 1 },
+        { type: 'background.status', change: 'started', alive: 1, pending: 0 },
+        { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true },
+        { type: 'background.status', change: 'terminated', alive: 0, pending: 1 },
+        { type: 'turn.started', turnId: 2 },
+        { type: 'background.status', change: 'reset', alive: 0, pending: 0 },
+        { type: 'session.status', status: 'running' },
+        { type: 'text.delta', turnId: 2, text: 'done' },
+        { type: 'turn.ended', turnId: 2, stopReason: 'background', backgroundPending: false },
+        { type: 'session.status', status: 'idle' },
+      ];
+      assert(backgroundLifecycleProblems('intra-or-spontaneous', twoTurn).length === 0, 'intra-or-spontaneous(2-turn) 正常态被误伤');
+      assert(
+        backgroundLifecycleProblems('intra-or-spontaneous', twoTurn.slice(0, 4)).some((p) => /续跑 turn\.started/.test(p)),
+        'intra-or-spontaneous 宣称待接续却缺 Turn 2 必须失败',
+      );
+      assertScenarioOutcome('background', {
+        scenario: 'background', ended: 2, endTurn: 1, errors: 0, answerErrors: [],
+        backgroundTasks: 2, backgroundActive: 1, lifecycleEvents: twoTurn,
+      }, '/tmp', 'opencode');
+
+      const dispatchOnly = [
+        { type: 'turn.started', turnId: 1 },
+        { type: 'background.status', change: 'started', alive: 1, pending: 0 },
+        { type: 'background.task.upsert', task: { id: 'cmd-1', status: 'running' } },
+        { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true },
+        { type: 'session.status', status: 'idle' },
+      ];
+      assert(backgroundLifecycleProblems('dispatch-pending', dispatchOnly).length === 0, 'dispatch-pending 正常态被误伤');
+      assertScenarioOutcome('background', {
+        scenario: 'background', ended: 1, endTurn: 1, errors: 0, answerErrors: [],
+        backgroundTasks: 2, backgroundActive: 1, lifecycleEvents: dispatchOnly,
+      }, '/tmp', 'antigravity');
+      assert(
+        backgroundLifecycleProblems('dispatch-pending', [
+          dispatchOnly[0],
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true },
+          dispatchOnly[4],
+        ]).some((p) => /激活/.test(p)),
+        'dispatch-pending 缺少后台激活证据应失败',
+      );
+
+      const codexIntra = [
+        { type: 'turn.started', turnId: 1 },
+        { type: 'tool.upsert', turnId: 1, toolCallId: 'sub-1', toolKind: 'task', toolName: 'subagent', status: 'completed', content: { subagent: { transcriptIds: ['t1'] } } },
+        { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: false },
+        { type: 'session.status', status: 'idle' },
+      ];
+      assert(backgroundLifecycleProblems('subagent-intra-turn', codexIntra).length === 0, 'subagent-intra-turn 正常态被误伤');
+      assertScenarioOutcome('background', {
+        scenario: 'background', ended: 1, endTurn: 1, errors: 0, answerErrors: [],
+        backgroundTasks: 1, backgroundActive: 1, lifecycleEvents: codexIntra,
+      }, '/tmp', 'codex');
+      assert(
+        backgroundLifecycleProblems('unsupported', heldEvents).some((p) => /不支持/.test(p)),
+        'unsupported 模式必须显式拒绝',
+      );
     });
 
     await check('resume：两段边界 + 会话 id 是硬条件（缺一即红，不写盘）', () => {

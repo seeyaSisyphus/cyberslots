@@ -22,11 +22,13 @@ import {
   type BackgroundKernelProfile,
   type CanonicalFrameSink,
   type SubagentCardKernelProfile,
+  type UsageKernelProfile,
 } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import {
+  TurnUsageAccumulator,
   addBreakdown,
   breakdownOf,
   diffBreakdown,
@@ -73,15 +75,20 @@ export interface CodexSubagentsHost {
   getModelId(): string;
   isDisposed(): boolean;
   requireRpc(): NdjsonRpc;
+  usageProfile?: UsageKernelProfile;
   backgroundProfile?: BackgroundKernelProfile;
   subagentCardProfile?: SubagentCardKernelProfile;
 }
 
+type ModelUsageBucket = Map<string, { b: UsageBreakdown; calls: number }>;
+
 export class CodexSubagents {
   private readonly subagentCards = new Map<string, SubagentCard>();
   private readonly guardianThreads = new Set<string>();
+  private readonly pendingSubagentByTurn = new Map<number, ModelUsageBucket>();
+  private readonly settledTurns = new Set<number>();
+  private readonly backgroundUsage: TurnUsageAccumulator;
   private readonly roleModels: Record<string, string> = {};
-  private readonly pendingSubagentByModel = new Map<string, { b: UsageBreakdown; calls: number }>();
   private readonly bg: BackgroundLedger;
   readonly cardKernel: SubagentCardKernelController;
   private readonly pendingMissingTaskPromptIds = new Set<string>();
@@ -96,6 +103,7 @@ export class CodexSubagents {
     subagentRoleModels?: Record<string, string>,
   ) {
     Object.assign(this.roleModels, subagentRoleModels ?? {});
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
     this.bg = new BackgroundLedger(
       {
         emit: (s) => this.host.emitBackgroundStatus(s),
@@ -149,27 +157,54 @@ export class CodexSubagents {
     this.bg.drain();
   }
 
-  pendingSubagentTotal(): { b: UsageBreakdown | undefined; calls: number } {
+  private bucketsFor(turnId?: number): Iterable<ModelUsageBucket> {
+    if (turnId !== undefined) {
+      const bucket = this.pendingSubagentByTurn.get(turnId);
+      return bucket ? [bucket] : [];
+    }
+    return this.pendingSubagentByTurn.values();
+  }
+
+  pendingSubagentTotal(turnId?: number): { b: UsageBreakdown | undefined; calls: number } {
     let b: UsageBreakdown | undefined;
     let calls = 0;
-    for (const v of this.pendingSubagentByModel.values()) {
-      b = addBreakdown(b, v.b);
-      calls += v.calls;
+    for (const bucket of this.bucketsFor(turnId)) {
+      for (const v of bucket.values()) {
+        b = addBreakdown(b, v.b);
+        calls += v.calls;
+      }
     }
     return { b, calls };
   }
 
-  pendingSubagentSegments(): UsageModelSegment[] | undefined {
-    const named = [...this.pendingSubagentByModel]
-      .filter(([model]) => model !== '')
-      .map(([model, v]) => ({ model, breakdown: v.b, calls: v.calls }));
-    return named.length ? modelSegments(named) : undefined;
+  pendingSubagentSegments(turnId?: number): UsageModelSegment[] | undefined {
+    const merged = new Map<string, { model: string; breakdown: UsageBreakdown; calls: number }>();
+    for (const bucket of this.bucketsFor(turnId)) {
+      for (const [model, v] of bucket) {
+        if (!model) continue;
+        const cur = merged.get(model);
+        merged.set(model, cur
+          ? { model, breakdown: addBreakdown(cur.breakdown, v.b), calls: cur.calls + v.calls }
+          : { model, breakdown: v.b, calls: v.calls });
+      }
+    }
+    return merged.size ? modelSegments([...merged.values()]) : undefined;
   }
 
-  mergeSubagentUsage(usage: UsageInfo | undefined): UsageInfo | undefined {
-    const { b: sub, calls: subCalls } = this.pendingSubagentTotal();
-    const segs = this.pendingSubagentSegments();
-    this.pendingSubagentByModel.clear();
+  mergeSubagentUsage(usage: UsageInfo | undefined, turnId?: number): UsageInfo | undefined {
+    const { b: sub, calls: subCalls } = this.pendingSubagentTotal(turnId);
+    const segs = this.pendingSubagentSegments(turnId);
+    if (turnId !== undefined) {
+      this.pendingSubagentByTurn.delete(turnId);
+      this.settledTurns.add(turnId);
+      while (this.settledTurns.size > 128) {
+        const oldest = this.settledTurns.values().next().value;
+        if (oldest === undefined) break;
+        this.settledTurns.delete(oldest);
+      }
+    } else {
+      this.pendingSubagentByTurn.clear();
+    }
     if (!sub && !subCalls) return usage;
     const base = breakdownOf(usage?.inputTokens ?? 0, usage?.cachedInputTokens ?? 0, usage?.outputTokens ?? 0);
     return usageFromBreakdown(addBreakdown(base, sub), {
@@ -178,6 +213,10 @@ export class CodexSubagents {
       contextMax: usage?.contextMax,
       byModel: segs,
     });
+  }
+
+  takeBackgroundUsage(): UsageInfo | undefined {
+    return this.backgroundUsage.takeBackground();
   }
 
   dispose(): void {
@@ -317,7 +356,7 @@ export class CodexSubagents {
     );
   }
 
-  handleSubAgentActivity(item: Extract<CodexDecodedItem, { kind: 'subAgentActivity' }>, turnId: number): void {
+  handleSubAgentActivity(item: Extract<CodexDecodedItem, { kind: 'subAgentActivity' }>, _turnId: number): void {
     const agentThread = item.agentThreadId;
     if (!agentThread) return;
     const kind = item.activityKind;
@@ -328,7 +367,7 @@ export class CodexSubagents {
       if (path && card.path !== path) {
         card.path = path;
         this.host.toolCards.emitOpen(
-          { turnId, toolCallId: card.toolCallId, mode: 'patch', title: agentDisplayName(path) },
+          { turnId: card.localTurnId, toolCallId: card.toolCallId, mode: 'patch', title: agentDisplayName(path) },
           { cwd: this.host.getCwd(), cleanTitle: 'execute-only' },
         );
       }
@@ -556,14 +595,14 @@ export class CodexSubagents {
       kind: 'subagent.signal',
       phase: 'progress',
       toolCallId: card.toolCallId,
-      turnId: this.host.getTurnId(),
+      turnId: card.localTurnId,
       ...(frame.line !== undefined ? { line: frame.line } : {}),
       ...(frame.transcript ? { transcript: frame.transcript } : {}),
       emitFrame: false,
     });
     this.host.toolCards.emitOpen(
       {
-        turnId: this.host.getTurnId(),
+        turnId: card.localTurnId,
         toolCallId: card.toolCallId,
         mode: 'patch',
         content: buildToolContent({ progress: frame }),
@@ -665,21 +704,25 @@ export class CodexSubagents {
     const card = this.subagentCards.get(thread);
     if (!card) return;
     card.stream.close();
-    if (card.usageAccum) {
-      const key = card.model ?? '';
-      const cur = this.pendingSubagentByModel.get(key);
-      const nb = normalizeBreakdown(card.usageAccum);
-      this.pendingSubagentByModel.set(key, {
-        b: addBreakdown(cur?.b, nb),
-        calls: (cur?.calls ?? 0) + (card.apiCalls ?? 0),
-      });
-    } else if (card.apiCalls) {
-      const key = card.model ?? '';
-      const cur = this.pendingSubagentByModel.get(key);
-      this.pendingSubagentByModel.set(key, {
-        b: cur?.b ?? { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
-        calls: (cur?.calls ?? 0) + card.apiCalls,
-      });
+    const ownerTurn = card.localTurnId;
+    if (card.usageAccum || card.apiCalls) {
+      const nb = card.usageAccum ? normalizeBreakdown(card.usageAccum) : undefined;
+      const calls = card.apiCalls ?? 0;
+      if (this.settledTurns.has(ownerTurn)) {
+        this.backgroundUsage.addBackground(nb, { calls, ...(card.model ? { model: card.model } : {}) });
+      } else {
+        let bucket = this.pendingSubagentByTurn.get(ownerTurn);
+        if (!bucket) {
+          bucket = new Map();
+          this.pendingSubagentByTurn.set(ownerTurn, bucket);
+        }
+        const key = card.model ?? '';
+        const cur = bucket.get(key);
+        bucket.set(key, {
+          b: addBreakdown(cur?.b, nb),
+          calls: (cur?.calls ?? 0) + calls,
+        });
+      }
     }
     this.subagentCards.delete(thread);
     log.debug('engine.codex', 'subagent card closed', { threadId: thread, status });
@@ -691,7 +734,7 @@ export class CodexSubagents {
       kind: 'subagent.signal',
       phase: 'settled',
       toolCallId: card.toolCallId,
-      turnId: this.host.getTurnId(),
+      turnId: ownerTurn,
       status: status === 'completed' || status === 'failed' || status === 'canceled' ? status : 'completed',
       summary: summary ? summary : undefined,
       immediate: true,

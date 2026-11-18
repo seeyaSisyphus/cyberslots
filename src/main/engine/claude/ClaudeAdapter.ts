@@ -274,7 +274,8 @@ export class ClaudeAdapter
       backgroundProfile: opts.protocolProfile?.background,
       usageProfile: opts.protocolProfile?.usage,
       subagentCardProfile: opts.protocolProfile?.subagentCard,
-      finishTurn: (stopReason, startedAt, usage, durationMs) => this.finishTurn(stopReason, startedAt, usage, durationMs),
+      finishTurn: (stopReason, startedAt, usage, durationMs, emitIdle) =>
+        this.finishTurn(stopReason, startedAt, usage, durationMs, emitIdle),
     });
 
     this.workflows = new ClaudeWorkflows({
@@ -528,7 +529,7 @@ export class ClaudeAdapter
         code: 'process exited unexpectedly',
         message: `${L('claude 进程意外退出', 'claude process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${tail}`.trim(),
       });
-      this.finishTurn('error');
+      this.finishTurn('error', undefined, undefined, undefined, false);
     } else {
       this.emitStartupConfigErrorIfAny();
     }
@@ -1026,6 +1027,14 @@ export class ClaudeAdapter
     this.resetPendingOldSessionId = oldId || undefined;
     this.resolvedModel = undefined;
     const activeTurn = this.promptActive || this.goalRuntime.injectedTurnActive;
+    if (!this.promptActive && this.turnSettlement.isTurnActive()) {
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        stopReason: 'cancelled',
+        emitIdle: false,
+      });
+    }
     if (!activeTurn) {
       this.subagents.lastUsage = undefined;
       this.subagents.turnUsage.reset();
@@ -1187,8 +1196,14 @@ export class ClaudeAdapter
   }
   private cancelOpenSubagentCards(): void { this.subagents.cancelOpenSubagentCards(); }
   private expireInternalCommand(): void { this.goalRuntime.expireInternalCommand(); }
-  private finishTurn(stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number): void {
-    this.resultRouter.finishTurn(stopReason, startedAt, usage, durationMs);
+  private finishTurn(
+    stopReason: string,
+    startedAt?: number,
+    usage?: UsageInfo,
+    durationMs?: number,
+    emitIdle = true,
+  ): void {
+    this.resultRouter.finishTurn(stopReason, startedAt, usage, durationMs, emitIdle);
   }
 
   private get pendingAgentsKey(): string | undefined { return this.agentInit.pendingAgentsKey; }

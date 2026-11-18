@@ -23,9 +23,26 @@
  * 两者都不可用则不自愈 —— 由调用方照常报失败，绝不编造一个模型。
  */
 
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import type { EngineId } from '@shared/types';
+import { isAntigravityModelUnavailableError } from './antigravity/antigravityTurnError';
+
 /** 引擎错误是否表示「模型不存在」（模型失效的**唯一**判据）。 */
 export function isModelNotFoundError(message: string): boolean {
   return /Model "[^"]+" not found/i.test(message);
+}
+
+/** 启动期异常是否代表目标模型或思考档在当前引擎/账号上不可用。 */
+export function isStartupModelUnavailableError(
+  supportsModelNotFoundHeal: boolean,
+  engine: EngineId,
+  err: unknown,
+): boolean {
+  if (supportsModelNotFoundHeal) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isModelNotFoundError(msg)) return true;
+  }
+  return antigravityAccountPoolSupported(engine) && isAntigravityModelUnavailableError(err);
 }
 
 /**

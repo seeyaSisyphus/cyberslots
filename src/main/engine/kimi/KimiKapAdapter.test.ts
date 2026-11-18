@@ -1945,6 +1945,24 @@ describe('KimiKapAdapter 回合用量口径', () => {
     void adapter.dispose();
   });
 
+  it('★ 回归：父回合已结清后迟到的子代理 step usage 转入 takeBackgroundUsage，不新建孤儿回合账', () => {
+    const { adapter, as } = makeBgAdapter();
+    as.onEvent('turn.started', { agentId: 'main', turnId: 1, localTurn: 1 });
+    as.onEvent('subagent.spawned', { subagentId: 'sa-post-settle', subagentName: 'explore' });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 1, localTurn: 1 });
+
+    as.onEvent('turn.step.completed', {
+      agentId: 'sa-post-settle', turnId: 1, calls: 1,
+      usage: { inputOther: 60, inputCacheRead: 10, output: 12 },
+    });
+
+    expect(adapter.takeBackgroundUsage()).toMatchObject({
+      inputTokens: 70, cachedInputTokens: 10, outputTokens: 12, apiCalls: 1,
+    });
+    expect(adapter.takeBackgroundUsage()).toBeUndefined();
+    void adapter.dispose();
+  });
+
   it('★ 子代理用量的模型来自 spawned 帧 → 回合账按模型分账（子代理模型在总计里有名有姓）', () => {
     const { adapter, as } = makeEventAdapter();
     as.onEvent('turn.step.completed', { usage: { inputOther: 100, output: 10 } });
