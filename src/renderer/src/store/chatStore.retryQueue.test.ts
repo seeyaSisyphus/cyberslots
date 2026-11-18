@@ -1,29 +1,26 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { rlog } from '../log/logger';
-import { applyEnvelope, useChatStore } from './chatStore';
+import type { EngineEvent } from '@shared/types';
+
+import { OutboxIpcTestDouble } from '../../../../test/helpers/outboxIpcTestDouble';
+import { applyEnvelope, resetQueueDispatchForTest, useChatStore } from './chatStore';
+import { bindOutboxSnapshotListener } from './outboxBridge';
 
 const SID = 's-retry-queue';
 const sendPromptTo = vi.fn();
 
-function stubBridge(): void {
-  const bridge = new Proxy({}, { get: () => vi.fn().mockResolvedValue(undefined) });
-  (window as unknown as { cyberslots?: unknown }).cyberslots = bridge;
-}
+let dbl: OutboxIpcTestDouble;
 
-// 注意：`dispatchNextQueued` 的「已出队待发」闩是**模块级**的（`queueDispatchArmed`）。
-// 凡断言过派发的用例都必须把假时钟推进到 ≥500ms，让那条定时器跑完解闩；
-// 否则 `vi.clearAllTimers()` 会把它留下，后续用例会被误判为在途而永不派发。
 function seed(status: 'idle' | 'running' = 'idle', queueCount = 1): void {
   const items = Array.from({ length: queueCount }, (_, i) => ({
     id: `q${i + 1}`,
     text: i === 0 ? '排队的问题' : `排队的问题${i + 1}`,
-    source: 'user' as const,
   }));
+  dbl.seed(SID, items);
   useChatStore.setState({
     sessions: [{ id: SID, status, title: 't', engine: 'kimi' } as never],
-    queues: { [SID]: items as never },
+    queues: dbl.snapshot(),
     ui: { [SID]: { messages: [], hydrated: true, modes: { planMode: false } } as never },
     turnRetry: {
       [SID]: { retryId: 'r1', turnId: 1, attempt: 1, maxAttempts: 3, phase: 'waiting', message: '503' },
@@ -32,12 +29,13 @@ function seed(status: 'idle' | 'running' = 'idle', queueCount = 1): void {
   });
 }
 
-function push(event: unknown): void {
+function push(event: EngineEvent): void {
   applyEnvelope(useChatStore.setState as never, useChatStore.getState as never, {
     sessionId: SID,
-    event: event as never,
+    event,
     ts: Date.now(),
   });
+  dbl.applyEngineEvent(SID, event);
 }
 
 const queueLen = (): number => (useChatStore.getState().queues[SID] ?? []).length;
@@ -45,12 +43,29 @@ const queueLen = (): number => (useChatStore.getState().queues[SID] ?? []).lengt
 describe('自动重试恢复后的等待队列', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    resetQueueDispatchForTest();
     sendPromptTo.mockReset();
-    vi.spyOn(rlog, 'info').mockImplementation(() => undefined);
-    stubBridge();
+    dbl = new OutboxIpcTestDouble({
+      readSessionGate: (sessionId) => {
+        const st = useChatStore.getState();
+        const m = st.sessions.find((s) => s.id === sessionId);
+        if (!m) return { exists: false };
+        return {
+          exists: true,
+          status: m.status,
+          archived: m.archived === true,
+          hasActiveTurnRetry: !!st.turnRetry[sessionId],
+          activeRetryId: st.turnRetry[sessionId]?.retryId,
+        };
+      },
+    });
+    dbl.installOnWindow();
+    bindOutboxSnapshotListener(useChatStore.setState);
   });
 
   afterEach(() => {
+    dbl.dispose();
+    resetQueueDispatchForTest();
     vi.clearAllTimers();
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -61,13 +76,15 @@ describe('自动重试恢复后的等待队列', () => {
     push({ type: 'turn.retry.recovered', turnId: 1, retryId: 'r1', attempts: 1 });
 
     expect(useChatStore.getState().turnRetry[SID]).toBeUndefined();
-    expect(queueLen()).toBe(0);
     await vi.advanceTimersByTimeAsync(500);
-    expect(sendPromptTo).toHaveBeenCalledTimes(1);
-    expect(sendPromptTo).toHaveBeenCalledWith(SID, '排队的问题', undefined, undefined, undefined, undefined, 'user');
+    expect(dbl.promptMock).toHaveBeenCalledTimes(1);
+    expect(dbl.promptMock.mock.calls[0]![1]).toBe('排队的问题');
+    expect(dbl.promptMock.mock.calls[0]![5]).toBe('user');
+    expect(queueLen()).toBe(0);
+    expect(sendPromptTo).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(sendPromptTo).toHaveBeenCalledTimes(1);
+    expect(dbl.promptMock).toHaveBeenCalledTimes(1);
   });
 
   it('recovered 时仍在运行则不抢发，回合收尾后再发', async () => {
@@ -75,24 +92,23 @@ describe('自动重试恢复后的等待队列', () => {
     push({ type: 'turn.retry.recovered', turnId: 1, retryId: 'r1', attempts: 1 });
 
     expect(queueLen()).toBe(1);
-    expect(sendPromptTo).not.toHaveBeenCalled();
+    expect(dbl.promptMock).not.toHaveBeenCalled();
 
     push({ type: 'session.status', status: 'idle' });
     push({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
-    expect(queueLen()).toBe(0);
     await vi.advanceTimersByTimeAsync(500);
-    expect(sendPromptTo).toHaveBeenCalledTimes(1);
+    expect(dbl.promptMock).toHaveBeenCalledTimes(1);
+    expect(queueLen()).toBe(0);
   });
 
   it('同一次收尾连来两条 recovered 只发一条：出队到发送的窗口内不得再摘队列', async () => {
     seed('idle', 2);
-    // 主进程一次回合收尾可能补发多条重试结算（陈旧链），渲染层不得逐条再摘一条排队消息。
+    // 主进程一次回合收尾可能补发多条重试结算（陈旧链），不得逐条再摘一条排队消息。
     push({ type: 'turn.retry.recovered', turnId: 1, retryId: 'r1', attempts: 1 });
     push({ type: 'turn.retry.recovered', turnId: 1, retryId: 'r1', attempts: 1 });
-    expect(queueLen()).toBe(1);
 
     await vi.advanceTimersByTimeAsync(600);
-    expect(sendPromptTo).toHaveBeenCalledTimes(1);
+    expect(dbl.promptMock).toHaveBeenCalledTimes(1);
     expect(queueLen()).toBe(1);
   });
 
@@ -101,10 +117,11 @@ describe('自动重试恢复后的等待队列', () => {
     push({ type: 'turn.retry.cancelled', turnId: 1, retryId: 'r1' });
 
     expect(useChatStore.getState().turnRetry[SID]).toBeUndefined();
-    expect(queueLen()).toBe(0);
     await vi.advanceTimersByTimeAsync(500);
-    expect(sendPromptTo).toHaveBeenCalledTimes(1);
-    expect(sendPromptTo).toHaveBeenCalledWith(SID, '排队的问题', undefined, undefined, undefined, undefined, 'user');
+    expect(dbl.promptMock).toHaveBeenCalledTimes(1);
+    expect(dbl.promptMock.mock.calls[0]![1]).toBe('排队的问题');
+    expect(dbl.promptMock.mock.calls[0]![5]).toBe('user');
+    expect(queueLen()).toBe(0);
   });
 
   it('陈旧链的 recovered（retryId 不匹配）不得清掉更新中的条目、也不派发', async () => {
@@ -114,6 +131,6 @@ describe('自动重试恢复后的等待队列', () => {
     expect(useChatStore.getState().turnRetry[SID]?.retryId).toBe('r1');
     expect(queueLen()).toBe(1);
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(sendPromptTo).not.toHaveBeenCalled();
+    expect(dbl.promptMock).not.toHaveBeenCalled();
   });
 });

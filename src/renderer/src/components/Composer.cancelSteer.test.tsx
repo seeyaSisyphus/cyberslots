@@ -14,10 +14,12 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionMeta } from '@shared/types';
-import { useChatStore } from '../store/chatStore';
+import type { QueuedMessage, SessionMeta, SteerCancelResult } from '@shared/types';
+import { OutboxIpcTestDouble } from '../../../../test/helpers/outboxIpcTestDouble';
+import { resetQueueDispatchForTest, useChatStore } from '../store/chatStore';
+import { bindOutboxSnapshotListener } from '../store/outboxBridge';
 import { TopRails } from './Composer';
 
 const SID = 's-cancel-steer-ui';
@@ -110,27 +112,35 @@ function steerBtn(host: HTMLElement): HTMLButtonElement {
 
 const queue = () => useChatStore.getState().queues[SID] ?? [];
 
-let cancelMock: Mock;
+let dbl: OutboxIpcTestDouble;
+
+function seedQueue(items: QueuedMessage[]): void {
+  dbl.seed(SID, items, true);
+}
 
 beforeEach(() => {
-  cancelMock = vi.fn().mockResolvedValue('cancelled');
-  window.cyberslots = {
-    ...window.cyberslots,
-    sessionCancelSteer: cancelMock,
-    sessionSteer: vi.fn().mockResolvedValue(true),
+  resetQueueDispatchForTest();
+  dbl = new OutboxIpcTestDouble({
+    readSessionGate: (sessionId) => {
+      const m = useChatStore.getState().sessions.find((s) => s.id === sessionId);
+      return m ? { exists: true, status: m.status, archived: m.archived === true } : { exists: false };
+    },
+  });
+  dbl.installOnWindow({
     worktreeMergePrecheck: vi
       .fn()
       .mockResolvedValue({ entries: [], dirty: false, mergeable: false, nothingToMerge: true }),
     sessionChangesList: vi.fn().mockResolvedValue([]),
-    remoteQueueSync: vi.fn(),
-    outboxSave: vi.fn().mockResolvedValue(undefined),
-  } as never;
+  });
+  bindOutboxSnapshotListener(useChatStore.setState);
+
+  const initial: QueuedMessage[] = [{ id: 'q1', text: '引导中的一条', steering: true }];
+  dbl.seed(SID, initial);
 
   useChatStore.setState({
     sessions: [session()],
     activeSessionId: SID,
-    // 默认：一条已被引擎受理的引导中项。
-    queues: { [SID]: [{ id: 'q1', text: '引导中的一条', steering: true }] },
+    queues: dbl.snapshot(),
     goals: {},
     dismissedChanges: {},
     settings: { language: 'zh' } as never,
@@ -140,6 +150,8 @@ beforeEach(() => {
 afterEach(async () => {
   for (const r of roots.splice(0)) await act(async () => r.unmount());
   for (const c of containers.splice(0)) c.remove();
+  dbl.dispose();
+  resetQueueDispatchForTest();
   vi.clearAllMocks();
 });
 
@@ -177,15 +189,11 @@ describe('QueuePanel · 引导中可撤回', () => {
 
   it('★ 撤回成功：不删项、保持原位、只清 steering，行恢复编辑/删除', async () => {
     // 两条队列项：撤回中间那条，位置必须原样保留（不插队、不删除）。
-    useChatStore.setState({
-      queues: {
-        [SID]: [
-          { id: 'q1', text: '第一条' },
-          { id: 'q2', text: '引导中的一条', steering: true },
-          { id: 'q3', text: '第三条' },
-        ],
-      },
-    });
+    seedQueue([
+      { id: 'q1', text: '第一条' },
+      { id: 'q2', text: '引导中的一条', steering: true },
+      { id: 'q3', text: '第三条' },
+    ]);
     const onEdit = vi.fn();
     const host = await mount(onEdit);
     const steeringRow = queueRows(host)[1]!;
@@ -197,11 +205,11 @@ describe('QueuePanel · 引导中可撤回', () => {
     });
     await flush();
 
-    expect(cancelMock).toHaveBeenCalledTimes(1);
-    expect(cancelMock).toHaveBeenCalledWith(SID, 'q2');
+    expect(dbl.cancelSteerMock).toHaveBeenCalledTimes(1);
+    expect(dbl.cancelSteerMock).toHaveBeenCalledWith(SID, 'q2');
     // 队列项一个不少、顺序不变，只清 steering。
     expect(queue().map((q) => q.id)).toEqual(['q1', 'q2', 'q3']);
-    expect(queue()[1]!.steering).toBe(false);
+    expect(queue()[1]!.steering).toBeUndefined();
     // 撤回不是「编辑」：不回填输入框。
     expect(onEdit).not.toHaveBeenCalled();
     // 行恢复普通排队项：撤回图标消失、编辑/删除入口回来。
@@ -213,7 +221,7 @@ describe('QueuePanel · 引导中可撤回', () => {
   });
 
   it('★ 已被消费：保持 steering、明确提示「已进入当前回合，无法撤回」，不静默删除', async () => {
-    cancelMock.mockResolvedValue('consumed');
+    dbl.cancelSteerMock.mockResolvedValue('consumed' satisfies SteerCancelResult);
     const host = await mount();
 
     await act(async () => {
@@ -229,7 +237,7 @@ describe('QueuePanel · 引导中可撤回', () => {
   });
 
   it('撤回失败（unknown/unsupported）：如实提示失败并保持 steering', async () => {
-    cancelMock.mockResolvedValue('unknown');
+    dbl.cancelSteerMock.mockResolvedValue('unknown' satisfies SteerCancelResult);
     const host = await mount();
 
     await act(async () => {
@@ -242,12 +250,12 @@ describe('QueuePanel · 引导中可撤回', () => {
   });
 
   it('★ steer IPC 在途不显示 X（只显示 spinner），受理成功后才出现撤回图标', async () => {
-    useChatStore.setState({ queues: { [SID]: [{ id: 'q1', text: '排队的一条' }] } });
+    seedQueue([{ id: 'q1', text: '排队的一条' }]);
     let resolveSteer!: (ok: boolean) => void;
     const pending = new Promise<boolean>((res) => {
       resolveSteer = res;
     });
-    (window.cyberslots as unknown as { sessionSteer: Mock }).sessionSteer = vi.fn(() => pending);
+    dbl.steerMock.mockImplementationOnce(() => pending);
     const host = await mount();
 
     await act(async () => {
@@ -275,18 +283,14 @@ describe('QueuePanel · 引导中可撤回', () => {
     // 手机端 remote.steer 由主进程直接驱动 store，桌面 QueuePanel 的本地
     // steeringId 为 null；重挂载也会丢失该状态。门控必须落在持久化的
     // steerAcked 位上，否则 IPC 在途就提前出现 X，点击会被误报 'consumed'。
-    useChatStore.setState({
-      queues: { [SID]: [{ id: 'q1', text: '远程引导的一条', steering: true, steerAcked: false }] },
-    });
+    seedQueue([{ id: 'q1', text: '远程引导的一条', steering: true, steerAcked: false }]);
     const host = await mount();
 
     expect(cancelBtn(host)).toBeNull();
     expect(host.textContent).toContain('引导中');
 
     await act(async () => {
-      useChatStore.setState({
-        queues: { [SID]: [{ id: 'q1', text: '远程引导的一条', steering: true, steerAcked: true }] },
-      });
+      seedQueue([{ id: 'q1', text: '远程引导的一条', steering: true, steerAcked: true }]);
     });
     expect(cancelBtn(host)).not.toBeNull();
   });

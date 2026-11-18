@@ -81,14 +81,11 @@ import {
   cancelWatchdogs,
   chatRuntimeFlags,
   clearCancelling,
-  dispatchNextQueued,
   evictSessionHistories,
   persistSessionEffort,
   pinnedHistories,
   resetQueueDispatchForTest,
-  stopRequested,
   touchHistory,
-  userStopLatch,
   WARM_UP_DELAY,
 } from './chatStoreRuntime';
 import {
@@ -1220,12 +1217,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch') {
     const { efforts } = get();
-    // 用户主动发新消息 = 解除「停止」态 — 消账，免得回合已结束后
-    // 才点的停止残留标记，误伤下个正常回合的队列派发。
-    stopRequested.delete(sessionId);
-    // 用户主动发新消息同样解除停止闩锁（与 turn.started 双保险：队列驱动的补发
-    // 不经过本函数，靠 turn.started 解除）。
-    userStopLatch.delete(sessionId);
     // 任何经渲染层的新发送都视为用户/队列接管：清掉重试终态（含 exhausted）。
     set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
     const typedText = text;
@@ -1507,10 +1498,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   async cancelSession(sessionId) {
-    // 先记账再发请求：中断落地时（turn.ended）据此按「用户停止」收尾。
     if (get().cancelling[sessionId]) return;
-    stopRequested.add(sessionId);
-    userStopLatch.add(sessionId);
     set((s) => ({ cancelling: { ...s.cancelling, [sessionId]: true } }));
     let failed = false;
     try {
@@ -1571,7 +1559,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 已归档会话只读：回退入口已在 UI 隐藏，这里兜底拦截竞态/直接调用。
     if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
     set((s) => ({ undoing: { ...s.undoing, [sessionId]: true } }));
-    let completed = false;
     try {
       const removed = await window.cyberslots.sessionUndo(sessionId, messageId);
       mutateUi(set, sessionId, (ui) => {
@@ -1584,7 +1571,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
           [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, goal: removed.sentAsGoal || undefined, nonce: Date.now() },
         },
       }));
-      completed = true;
     } catch (err) {
       // 弹窗确认后可能已切走：这里显性化错误，不依赖确认弹窗仍挂载。
       const emsg = err instanceof Error ? err.message : String(err);
@@ -1615,11 +1601,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       throw err;
     } finally {
       set((s) => ({ undoing: { ...s.undoing, [sessionId]: false } }));
-      // 回退期间用户在目标会话的输入会走排队；事务成功后才补发，避免失败后乱序。
-      if (completed) {
-        const queue = get().queues[sessionId];
-        if (queue?.length) dispatchNextQueued(get, set, sessionId);
-      }
     }
   },
 

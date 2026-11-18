@@ -11,7 +11,7 @@
  * 与 ShadowGitRail 展开说明 pl-[34px]（对齐标题正文列）同一范式：rail 内的附属
  * 说明一律对齐所属行的正文列，而非容器内边距。
  *
- * 覆盖真实链路：chatStore.steerQueued → 引擎无原生 steer（sessionSteer 返回
+ * 覆盖真实链路：chatStore.steerQueued → outboxSteer → 引擎无原生 steer（steer 返回
  * false）→ 降级「已在队首」回执 → QueuePanel 渲染提示条。
  */
 import { act } from 'react';
@@ -19,7 +19,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
-import { useChatStore } from '../store/chatStore';
+import { OutboxIpcTestDouble } from '../../../../test/helpers/outboxIpcTestDouble';
+import { resetQueueDispatchForTest, useChatStore } from '../store/chatStore';
+import { bindOutboxSnapshotListener } from '../store/outboxBridge';
 import { TopRails } from './Composer';
 
 const SID = 's-queue-steer-notice';
@@ -94,47 +96,50 @@ function steerButton(host: HTMLElement): HTMLButtonElement {
   return btn as HTMLButtonElement;
 }
 
+let dbl: OutboxIpcTestDouble;
+
 beforeEach(() => {
+  resetQueueDispatchForTest();
+  dbl = new OutboxIpcTestDouble({
+    steer: async () => false,
+    readSessionGate: (sessionId) => {
+      const m = useChatStore.getState().sessions.find((s) => s.id === sessionId);
+      return m ? { exists: true, status: m.status, archived: m.archived === true } : { exists: false };
+    },
+  });
+  dbl.seed(SID, [{ id: 'q1', text: '赛马环节过程上滑也有问题' }]);
+  dbl.installOnWindow({
+    worktreeMergePrecheck: vi.fn().mockResolvedValue({ entries: [], dirty: false, mergeable: false, nothingToMerge: true }),
+    sessionChangesList: vi.fn().mockResolvedValue([]),
+  });
+  bindOutboxSnapshotListener(useChatStore.setState);
+
   useChatStore.setState({
     sessions: [session()],
     activeSessionId: SID,
-    queues: { [SID]: [{ id: 'q1', text: '赛马环节过程上滑也有问题' }] },
+    queues: dbl.snapshot(),
     goals: {},
     dismissedChanges: {},
   });
-  window.cyberslots = {
-    ...window.cyberslots,
-    // 非隔离会话：合流条不渲染也不探活。
-    worktreeMergePrecheck: vi.fn().mockResolvedValue({ entries: [], dirty: false, mergeable: false, nothingToMerge: true }),
-    sessionChangesList: vi.fn().mockResolvedValue([]),
-    // 无原生 steer 的引擎：IPC 返回 false → 降级插队到队首。
-    sessionSteer: vi.fn().mockResolvedValue(false),
-    remoteQueueSync: vi.fn(),
-    outboxSave: vi.fn().mockResolvedValue(undefined),
-  };
 });
 
 afterEach(async () => {
   for (const r of roots.splice(0)) await act(async () => r.unmount());
   for (const c of containers.splice(0)) c.remove();
+  dbl.dispose();
+  resetQueueDispatchForTest();
   vi.useRealTimers();
 });
 
 describe('QueuePanel 引导结果提示条：左缘对齐队列行正文列', () => {
   it('★ steer 在途期间该项即被标 steering（出队逻辑据此跳过，杜绝同文本被再发一次）', async () => {
-    // 回归锚点（审核发现）：原实现是**IPC resolve 之后**才置 `steering`，而
-    // `dispatchNextQueued` 唯一的跳过判据就是 `!q.steering` —— steer 在途（主进程侧
-    // 文档提取 + 视觉转写 + 影子快照，最长约 90s）若撞上 turn.ended，同一段文本会被
-    // 当普通排队消息**再发一次**（模型收两遍、两条气泡，回执因该项已摘队而匹配不到）。
-    // 故这里用一个**永不 resolve** 的 IPC 复刻「在途」，断言标记此刻已置位。
-    window.cyberslots = {
-      ...window.cyberslots,
-      sessionSteer: vi.fn(() => new Promise<boolean>(() => undefined)),
-    };
+    // 回归锚点（审核发现）：steer 在途期间，主进程 SessionQueueCoordinator 在
+    // 调 adapter.steer 前即推送 steering=true 快照，防止 turn.ended 竞态重发。
+    dbl.steerMock.mockImplementationOnce(() => new Promise<boolean>(() => undefined));
     const host = await mount();
     await act(async () => {
       steerButton(host).click();
-      // 让 click 处理链推进到 await IPC 处（微任务flush）。
+      // 让 click 处理链推进到 await IPC 处（微任务 flush）。
       await Promise.resolve();
     });
     const item = useChatStore.getState().queues[SID]?.[0];

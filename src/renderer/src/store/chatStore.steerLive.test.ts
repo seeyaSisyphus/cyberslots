@@ -16,7 +16,9 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 
 import type { SessionMeta } from '@shared/types';
 
-import { useChatStore } from './chatStore';
+import { OutboxIpcTestDouble } from '../../../../test/helpers/outboxIpcTestDouble';
+import { resetQueueDispatchForTest, useChatStore } from './chatStore';
+import { bindOutboxSnapshotListener } from './outboxBridge';
 
 const SID = 's-steer-live';
 
@@ -35,20 +37,29 @@ const session = (status: SessionMeta['status']): SessionMeta => ({
   pinned: false,
 });
 
+let dbl: OutboxIpcTestDouble;
 let steerMock: Mock;
 let promptMock: Mock;
 
 beforeEach(() => {
+  resetQueueDispatchForTest();
   steerMock = vi.fn().mockResolvedValue(true);
   promptMock = vi.fn().mockResolvedValue(undefined);
-  window.cyberslots = {
+  dbl = new OutboxIpcTestDouble({
+    readSessionGate: (sessionId) => {
+      const m = useChatStore.getState().sessions.find((s) => s.id === sessionId);
+      return m ? { exists: true, status: m.status, archived: m.archived === true } : { exists: false };
+    },
+  });
+  dbl.installOnWindow({
     sessionSteer: steerMock,
     sessionPrompt: promptMock,
     sessionMarkRead: vi.fn().mockResolvedValue(undefined),
     sessionMessagesGet: vi.fn().mockResolvedValue([]),
     sessionModelSet: vi.fn().mockResolvedValue(undefined),
     sessionModeSet: vi.fn().mockResolvedValue(undefined),
-  } as never;
+  });
+  bindOutboxSnapshotListener(useChatStore.setState);
   useChatStore.setState({
     sessions: [session('running')],
     ui: {},
@@ -66,6 +77,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  dbl.dispose();
+  resetQueueDispatchForTest();
   vi.clearAllMocks();
 });
 
@@ -115,9 +128,12 @@ describe('steerLive · 内容保真', () => {
     const r = await useChatStore.getState().steerLive(SID, '重试这条', attachments);
 
     expect(r).toBe('queued');
+    expect(dbl.api.outboxEnqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: SID, text: '重试这条', attachments }),
+    );
     const q = useChatStore.getState().queues[SID]!;
     expect(q).toHaveLength(1);
     expect(q[0]!.text).toBe('重试这条');
-    expect(q[0]!.attachments).toBe(attachments);
+    expect(q[0]!.attachments).toEqual(attachments);
   });
 });

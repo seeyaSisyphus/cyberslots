@@ -26,7 +26,7 @@ import {
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 
 import { rlog } from '../log/logger';
-import { isMainOwnedOutbox, isMainOwnedQueueEvent, scheduleOutboxPersist, scheduleQueueSync } from './outboxBridge';
+import { isMainOwnedQueueEvent } from './outboxBridge';
 import { applySessionDispatchAborted, scheduleMissingAnchorHydration, triggerFoldResyncIfNeeded } from './pendingMessages';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { useWebAcceptStore } from './webAcceptStore';
@@ -47,14 +47,11 @@ export interface DesktopProjectorHost {
   sessionTurnBusy: (get: DesktopGetFn, sessionId: string) => boolean;
   stampTurnStart: (set: DesktopSetFn, get: DesktopGetFn, sessionId: string) => void;
   bumpSessionUpdatedAt: (sessions: SessionMeta[], sessionId: string) => SessionMeta[];
-  dispatchNextQueued: (get: DesktopGetFn, set: DesktopSetFn, sessionId: string, opts?: { noRetry?: boolean }) => void;
   clearActivity: (set: DesktopSetFn, get: DesktopGetFn, sessionId: string) => void;
   noteActivity: (set: DesktopSetFn, get: DesktopGetFn, sessionId: string, event: EngineEvent) => void;
   touchHistory: (sessionId: string) => void;
   persistDismissMap: (key: string, map: Record<string, string | undefined>) => void;
   towerDismissKey: string;
-  userStopLatch: Set<string>;
-  stopRequested: Set<string>;
   activityTerminalSessions: Set<string>;
   activityLatestTurn: Map<string, number>;
   turnErrorRetryInFlight: (stopReason: string, retry: TurnRetryViewState | undefined) => boolean;
@@ -175,34 +172,23 @@ function applyRuntimePatchToUi(
 
 function handleGoalEvent(
   set: DesktopSetFn,
-  get: DesktopGetFn,
-  host: DesktopProjectorHost,
+  _get: DesktopGetFn,
   sessionId: string,
   event: Extract<EngineEvent, { type: 'goal.update' }>,
 ): void {
-  const prev = get().goals[sessionId];
+  const prev = _get().goals[sessionId];
   const folded = foldSessionRuntime({ goal: prev ?? null }, event);
   const g = folded.state.goal ?? null;
   if (g === null && event.goal && event.goal.status === 'complete') {
-    const hadGoal = !!get().goals[sessionId];
     set((s) => ({ goals: { ...s.goals, [sessionId]: undefined } }));
-    if (!hadGoal) return;
-    const status = get().sessions.find((m) => m.id === sessionId)?.status;
-    if (status !== 'running' && status !== 'awaiting') {
-      host.dispatchNextQueued(get, set, sessionId);
-    }
     return;
   }
   set((s) => ({ goals: { ...s.goals, [sessionId]: g ?? undefined } }));
-  if (g?.status === 'blocked') {
-    host.dispatchNextQueued(get, set, sessionId);
-  }
 }
 
 function handleRetryEvent(
   set: DesktopSetFn,
   get: DesktopGetFn,
-  host: DesktopProjectorHost,
   sessionId: string,
   event: Extract<
     EngineEvent,
@@ -232,12 +218,10 @@ function handleRetryEvent(
   if (event.type === 'turn.retry.recovered') {
     if (prev && prev.retryId !== event.retryId) return;
     set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
-    if (get().queues[sessionId]?.length) host.dispatchNextQueued(get, set, sessionId);
     return;
   }
   if (event.type === 'turn.retry.cancelled') {
     set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
-    if (get().queues[sessionId]?.length) host.dispatchNextQueued(get, set, sessionId);
     return;
   }
   const folded = foldSessionRuntime({ retry: prev }, event);
@@ -309,21 +293,6 @@ function handleTurnEnded(
       }
     }
   }
-  const userStopped =
-    host.stopRequested.delete(sessionId) ||
-    event.userStopped === true ||
-    event.stopReason === 'cancelled' ||
-    event.stopReason === 'interrupted';
-  if (userStopped) host.userStopLatch.add(sessionId);
-  if (event.stopReason === 'background') {
-    if (!event.backgroundKind || userStopped) return;
-    if (event.backgroundPending !== true) host.dispatchNextQueued(get, set, sessionId);
-    return;
-  }
-  const queue = [...(get().queues[sessionId] ?? [])];
-  if (userStopped || event.backgroundPending === true) return;
-  const nextIdx = queue.findIndex((q) => !q.steering);
-  if (nextIdx >= 0 && event.stopReason !== 'error') host.dispatchNextQueued(get, set, sessionId);
 }
 
 function handleDefaultEventSideEffects(
@@ -369,34 +338,6 @@ function handleDefaultEventSideEffects(
         get().setPlanPreview(sessionId, m.id);
         break;
       }
-    }
-  }
-  if (!isMainOwnedOutbox() && event.type === 'steer.cancelled') {
-    const queue = get().queues[sessionId];
-    if (queue?.some((item) => item.id === event.messageId && item.steering)) {
-      set((s) => ({
-        queues: {
-          ...s.queues,
-          [sessionId]: (s.queues[sessionId] ?? []).map((item) =>
-            item.id === event.messageId ? { ...item, steering: false, steerAcked: false } : item,
-          ),
-        },
-      }));
-      scheduleOutboxPersist(get);
-      scheduleQueueSync(get);
-      host.dispatchNextQueued(get, set, sessionId);
-    }
-  }
-  if (!isMainOwnedOutbox() && event.type === 'user.echo' && event.messageId) {
-    const queue = get().queues[sessionId];
-    if (queue?.some((item) => item.id === event.messageId)) {
-      set((s) => ({
-        queues: {
-          ...s.queues,
-          [sessionId]: queue.filter((item) => item.id !== event.messageId),
-        },
-      }));
-      scheduleOutboxPersist(get);
     }
   }
   host.noteActivity(set, get, sessionId, event);
@@ -574,7 +515,6 @@ function processDesktopEnvelope(
       }),
     }));
   }
-  if (event.type === 'turn.started') host.userStopLatch.delete(sessionId);
   if (get().ui[sessionId]?.hydrated) host.touchHistory(sessionId);
   if (isMainOwnedQueueEvent(event)) return;
 
@@ -611,7 +551,6 @@ function processDesktopEnvelope(
   switch (event.type) {
     case 'session.status': {
       const wasTurnBusy = host.sessionTurnBusy(get, sessionId);
-      const prevStatus = get().sessions.find((m) => m.id === sessionId)?.status;
       set((s) => {
         const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
         return { sessions: event.status === 'running' ? host.bumpSessionUpdatedAt(base, sessionId) : base };
@@ -627,9 +566,6 @@ function processDesktopEnvelope(
         void get().refreshWorktreePending();
       } else {
         host.activityTerminalSessions.delete(sessionId);
-      }
-      if (event.status === 'idle' && (prevStatus === 'starting' || prevStatus === undefined)) {
-        host.dispatchNextQueued(get, set, sessionId);
       }
       return;
     }
@@ -648,6 +584,7 @@ function processDesktopEnvelope(
     case 'system.notice':
     case 'session.shadowRefusal':
     case 'background.tasks':
+    case 'background.status':
     case 'subagents.update':
     case 'subagents.conflict':
     case 'thinking.update':
@@ -668,41 +605,6 @@ function processDesktopEnvelope(
         origin: event.origin,
       });
       return;
-    case 'background.status':
-      if (event.change === 'timeout' && event.alive === 0 && event.pending === 0) {
-        host.dispatchNextQueued(get, set, sessionId, { noRetry: true });
-      }
-      return;
-    case 'cron.enqueue':
-      get().enqueueTo(sessionId, event.text, event.attachments, undefined, { source: 'cron', cronTaskName: event.taskName });
-      return;
-    case 'remote.enqueue': {
-      const dup = event.clientId !== undefined && (get().queues[sessionId] ?? []).some((q) => q.id === event.clientId);
-      if (!dup) {
-        get().enqueueTo(sessionId, event.text, event.attachments, undefined, {
-          ...(event.clientId ? { id: event.clientId } : {}),
-          ...(event.goal ? { goal: true } : {}),
-        });
-      }
-      return;
-    }
-    case 'remote.steer': {
-      const id = event.id ?? (get().queues[sessionId] ?? [])[0]?.id;
-      if (id) void get().steerQueued(sessionId, id);
-      return;
-    }
-    case 'remote.remove': {
-      const target = (get().queues[sessionId] ?? []).find((q) => q.id === event.id);
-      if (target?.steering) return;
-      get().removeQueued(sessionId, event.id);
-      return;
-    }
-    case 'remote.move': {
-      const list = get().queues[sessionId] ?? [];
-      const from = list.findIndex((q) => q.id === event.id);
-      if (from >= 0 && from !== event.to) get().moveQueued(sessionId, from, event.to);
-      return;
-    }
     case 'session.dispatching':
       if (event.active) host.stampTurnStart(set, get, sessionId);
       set((s) => {
@@ -712,7 +614,6 @@ function processDesktopEnvelope(
         else delete next[sessionId];
         return { dispatching: next };
       });
-      if (!event.active) host.dispatchNextQueued(get, set, sessionId, { noRetry: true });
       return;
     case 'models.update':
       set((s) => ({
@@ -740,14 +641,14 @@ function processDesktopEnvelope(
       clearOverflowDismissIfResolved(set, get, sessionId, { used: event.used, size: event.size });
       return;
     case 'goal.update':
-      handleGoalEvent(set, get, host, sessionId, event);
+      handleGoalEvent(set, get, sessionId, event);
       return;
     case 'turn.retry.scheduled':
     case 'turn.retry.started':
     case 'turn.retry.recovered':
     case 'turn.retry.exhausted':
     case 'turn.retry.cancelled':
-      handleRetryEvent(set, get, host, sessionId, event);
+      handleRetryEvent(set, get, sessionId, event);
       return;
     case 'turn.ended':
       handleTurnEnded(set, get, host, sessionId, event, digest);

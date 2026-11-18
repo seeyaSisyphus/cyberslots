@@ -426,7 +426,11 @@ export class SessionQueueCoordinator {
     sessionId: string,
     opts: { stopReason: string; userStopped?: boolean; backgroundPending?: boolean; backgroundKind?: string; retrying?: boolean },
   ): void {
-    if (opts.userStopped) {
+    const userStopped =
+      opts.userStopped === true ||
+      opts.stopReason === 'cancelled' ||
+      opts.stopReason === 'interrupted';
+    if (userStopped) {
       this.userStopLatch.add(sessionId);
       this.clearDispatchTimer(sessionId);
       return;
@@ -472,6 +476,10 @@ export class SessionQueueCoordinator {
   }
 
   onSessionUnarchived(sessionId: string): void {
+    this.tryDispatchNext(sessionId, { noRetry: true });
+  }
+
+  onUndoSettled(sessionId: string): void {
     this.tryDispatchNext(sessionId, { noRetry: true });
   }
 

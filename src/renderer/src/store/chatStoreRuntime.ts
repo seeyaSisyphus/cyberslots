@@ -7,13 +7,7 @@ import {
   type DesktopProjectorHost,
 } from './desktopEventProjector';
 import { persistDismissMap } from './dismissMap';
-import {
-  isMainOwnedOutbox,
-  resetOutboxBridgeForTest,
-  scheduleOutboxPersist,
-} from './outboxBridge';
-import { projectQueuedAttachments } from './queueAttachments';
-import { logQueueDispatchDecision, queueDispatchBlockReason } from './queueDispatchDiagnostics';
+import { resetOutboxBridgeForTest } from './outboxBridge';
 import {
   bumpSessionUpdatedAt,
   isBusyStatus,
@@ -26,54 +20,12 @@ import {
 } from './chatStoreHelpers';
 import type { ChatGetFn, ChatSetFn } from './chatStoreTypes';
 
-/** 用户主动点过停止的会话 — 下一个 turn.ended 不再自动派发排队消息
- *  （引擎的 stopReason 不统一：opencode 中止后仍报 end_turn，
- *  只看 stopReason 挡不住「点了停止任务还在跑」）。 */
-export const stopRequested = new Set<string>();
-
-/**
- * 用户停止闩锁（sessionId）：**持久**记忆「这个会话刚被用户中止过」。
- *
- * 与 `stopRequested` 的区别是关键：后者在 turn.ended 里被 `delete` **消费掉**
- * （一次性），因此 turn.ended 之后的任何自动派发路径都已失忆 —— 实测缺陷：
- * 用户在「有排队消息」时点中止，排队的那条仍被自动发了出去。`queueDispatch`
- * 有 9 个调用点（turn.ended / session.dispatching 结束 / background timeout /
- * 重试链 / 回退补发 …），逐个补判据必漏，故改为在 `dispatchNextQueued` **单点**
- * 设闸。
- *
- * 置位：`cancelSession`（本进程用户停止）与 turn.ended 的 `userStopped` 盖章
- * （覆盖手机端 RPC 中止 —— 它不进本进程 stopRequested 账本）。
- * 解除：新回合起跑（turn.started）或用户再次主动发送 —— 与既有语义
- * 「排队消息保留在队列里，由用户自行删除或**下次回合后再续发**」一致。
- */
-export const userStopLatch = new Set<string>();
-
 /** 停止后引擎长时间不确认收尾的看门狗（sessionId → timer）：超时恢复按钮并提示，
  *  防止 notify 型 cancel 返回后用户连点，也防止引擎彻底卡死时按钮永久锁死。 */
 export const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 
-/** dispatchNextQueued 的空闲重试定时器（sessionId → timer）：队列已就绪但会话
- *  仍 sending/dispatching 时保留队首，等待这些瞬态结束再补发。 */
-export const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
-/** 「已出队、尚未真正发送」窗口（sessionId）。出队即 splice，但 `sendPromptTo` 要
- *  500ms 后才调用、`sending` 那时才置位；这段状态仍空闲的窗口里，任何同拍的第二次
- *  派发触发都会再摘一条，绕开串行语义。出队置位、该定时器内发送前解除（同一同步块
- *  紧接着置 `sending`，无 await 空窗）。 */
-export const queueDispatchArmed = new Set<string>();
-
-/** 仅供单测：清空排队派发的模块级闩锁 / 在途武装 / 重试定时器。
- *
- *  队列本身在 store 里（用例可 `setState` 重置），但这三样是模块级状态：同一测试
- *  文件的相邻用例会互相串味 —— 上个用例 `cancelSession` 留下的 user-stop 闩锁、
- *  或刚出队 500ms 内仍 armed 的在途窗口，会让「本该派发」的下一个用例被判
- *  user-stopped / in-flight，队列原地不动（2026-11-10 全量实测：userStopQueue 与
- *  cancelSteer 各红一条，隔离单跑全绿）。与 `resetXxxLoaderForTest` 同口径。 */
+/** 仅供单测：清理 Outbox 快照订阅与事件序列游标。 */
 export function resetQueueDispatchForTest(): void {
-  userStopLatch.clear();
-  queueDispatchArmed.clear();
-  for (const timer of queueDispatchTimers.values()) clearTimeout(timer);
-  queueDispatchTimers.clear();
   resetOutboxBridgeForTest();
   resetDesktopEnvelopeCursorsForTest();
 }
@@ -287,101 +239,6 @@ export function noteActivity(set: ChatSetFn, get: ChatGetFn, sessionId: string, 
   );
 }
 
-/** 派发队列下一条（跳过 steering 项）。会话仍忙时不摘队，500ms 后重试。
- *  noRetry：一次性探测（不武装重试定时器）——session.dispatching 结束踢出队用，
- *  避免重试循环悬在整个回合上、覆盖 turn.ended 的 userStopped 扣留语义。 */
-export function dispatchNextQueued(get: ChatGetFn, set: ChatSetFn, sessionId: string, opts?: { noRetry?: boolean }): void {
-  if (isMainOwnedOutbox()) return;
-  const existing = queueDispatchTimers.get(sessionId);
-  if (existing) clearTimeout(existing);
-  queueDispatchTimers.delete(sessionId);
-  const queue = [...(get().queues[sessionId] ?? [])];
-  const diagnostic = {
-    queueLength: queue.length,
-    steeringCount: queue.filter((q) => q.steering).length,
-    userStopped: userStopLatch.has(sessionId),
-    noRetry: opts?.noRetry === true,
-  };
-  const idx = queue.findIndex((q) => !q.steering);
-  if (idx < 0) {
-    logQueueDispatchDecision(get, sessionId, queue.length === 0 ? 'empty' : 'steering', diagnostic);
-    return;
-  }
-  // 在途窗口内的重入一律让位：不武装重试定时器，在途那条发出后由它的回合收尾再续。
-  if (queueDispatchArmed.has(sessionId)) {
-    logQueueDispatchDecision(get, sessionId, 'in-flight', diagnostic);
-    return;
-  }
-  // 用户停止闩锁：本会话刚被用户中止过 → 不自动派发排队消息（保留在队列里，
-  // 由用户自行删除、或在下一个回合起跑后再续发）。设在**单点**是刻意的 ——
-  // 队列派发有 9 个调用点（turn.ended / session.dispatching 结束 / background
-  // timeout / 重试链 / 回退补发 / 归档还原 …），逐个补判据必漏；实测缺陷正是
-  // 「点中止后排队消息仍被自动发出」，而其中一个调用点根本不看 userStopped。
-  if (userStopLatch.has(sessionId)) {
-    logQueueDispatchDecision(get, sessionId, 'user-stopped', diagnostic);
-    return;
-  }
-  const nextMeta = get().sessions.find((m) => m.id === sessionId);
-  // 已归档会话只读：普通用户排队消息保持原样不派发（不重试），还原归档时
-  // archiveSession 会重新触发 dispatchNextQueued；cron/auto 自动化来源仍可运行。
-  if (nextMeta?.archived && queue[idx]!.source !== 'cron' && queue[idx]!.source !== 'auto') {
-    logQueueDispatchDecision(get, sessionId, 'archived', diagnostic);
-    return;
-  }
-  const blockedBy = queueDispatchBlockReason(get, sessionId);
-  if (blockedBy) {
-    logQueueDispatchDecision(get, sessionId, 'blocked', diagnostic, blockedBy);
-    if (opts?.noRetry) return;
-    queueDispatchTimers.set(
-      sessionId,
-      setTimeout(() => {
-        queueDispatchTimers.delete(sessionId);
-        dispatchNextQueued(get, set, sessionId);
-      }, 500),
-    );
-    return;
-  }
-  logQueueDispatchDecision(get, sessionId, 'dispatch', diagnostic);
-  const [next] = queue.splice(idx, 1);
-  queueDispatchArmed.add(sessionId);
-  set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
-  scheduleOutboxPersist(get);
-  // 手机端桥接信号：队列行随快照消失到气泡经历史落账之间有空窗（手机只剩
-  // Working…）。显式推送「派发消费」让手机端先补 pending 气泡——手动删除/编辑
-  // 出队不发此信号，手机端据此精确区分，不会为删除补出幽灵气泡。
-  try {
-    // 与 flushQueueSync 同口径：图片只给张数，文件引用路径供手机桥接气泡魔法贴切分；
-    // 手机上传文档（remote-attachments）不得混进 fileAttachments（见 projectQueuedAttachments）。
-    window.cyberslots.remoteQueueConsumed({
-      sessionId,
-      item: {
-        id: next!.id,
-        text: next!.text,
-        ...projectQueuedAttachments(next!.attachments),
-        goal: next!.goal || undefined,
-      },
-    });
-  } catch {
-    /* 推送失败静默：空窗不补气泡，回显经 refetch 落账（旧行为） */
-  }
-  setTimeout(() => {
-    queueDispatchArmed.delete(sessionId);
-    if (next!.goal) {
-      void get().setGoalTo(sessionId, next!.text, next!.attachments);
-      return;
-    }
-    void get().sendPromptTo(
-      sessionId,
-      next!.text,
-      next!.attachments,
-      undefined,
-      next!.selections,
-      undefined,
-      next!.source === 'cron' || next!.source === 'auto' ? 'auto' : 'user',
-    );
-  }, 500);
-}
-
 export const PROJECTOR_HOST: DesktopProjectorHost = {
   mutateUi,
   removePendingMessage,
@@ -390,14 +247,11 @@ export const PROJECTOR_HOST: DesktopProjectorHost = {
   sessionTurnBusy,
   stampTurnStart,
   bumpSessionUpdatedAt,
-  dispatchNextQueued,
   clearActivity,
   noteActivity,
   touchHistory,
   persistDismissMap,
   towerDismissKey: TOWER_DISMISS_KEY,
-  userStopLatch,
-  stopRequested,
   activityTerminalSessions,
   activityLatestTurn,
   turnErrorRetryInFlight,
@@ -412,13 +266,9 @@ export function applyEnvelope(set: ChatSetFn, get: ChatGetFn, envelope: EngineEv
 export function cleanupSessionRuntime(sessionId: string): void {
   historyTouchedAt.delete(sessionId);
   pinnedHistories.delete(sessionId);
-  stopRequested.delete(sessionId);
   const cancelTimer = cancelWatchdogs.get(sessionId);
   if (cancelTimer) clearTimeout(cancelTimer);
   cancelWatchdogs.delete(sessionId);
-  const queueTimer = queueDispatchTimers.get(sessionId);
-  if (queueTimer) clearTimeout(queueTimer);
-  queueDispatchTimers.delete(sessionId);
   clearActivityThrottle(sessionId);
   activityTerminalSessions.delete(sessionId);
   activityLatestTurn.delete(sessionId);

@@ -94,7 +94,8 @@ export interface LifecycleOpsHost {
     | 'onSessionUnarchived'
     | 'onSessionClosed'
     | 'onSessionDeleted'
-  >;
+  > &
+    Partial<Pick<SessionQueueCoordinator, 'onUndoSettled'>>;
   readonly scanSettle: Map<string, Promise<void>>;
   getTarget: () => RenderTarget | undefined;
   require: (sessionId: string) => LiveSession;
@@ -440,6 +441,7 @@ export class SessionLifecycleOpsCoordinator {
       throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
     }
     this.host.undoingSessions.add(sessionId);
+    let completed = false;
     try {
       const messages = this.host.getMessages(sessionId);
       const idx = messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
@@ -526,6 +528,7 @@ export class SessionLifecycleOpsCoordinator {
         contextSeedChars: s.meta.contextSeed?.length ?? 0,
       });
 
+      completed = true;
       return {
         text: target.text,
         attachments: target.attachments,
@@ -534,6 +537,7 @@ export class SessionLifecycleOpsCoordinator {
       };
     } finally {
       this.host.undoingSessions.delete(sessionId);
+      if (completed) this.host.queueCoordinator?.onUndoSettled?.(sessionId);
     }
   }
 
