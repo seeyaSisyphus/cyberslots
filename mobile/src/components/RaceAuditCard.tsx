@@ -97,16 +97,6 @@ export default function RaceAuditCard({
                   </div>
                 </div>
               ))}
-              {audit.issues.length > 5 && audit.hasBody && (
-                <button
-                  type="button"
-                  onClick={() => onViewArtifact('audit', t('raceAuditReport'))}
-                  className="text-[11px]"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  {t('raceAuditViewReport')} →
-                </button>
-              )}
             </div>
           )}
           {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；二段确认防误触 */}

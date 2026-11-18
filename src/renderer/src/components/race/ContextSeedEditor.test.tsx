@@ -276,4 +276,21 @@ describe('ContextSeedEditor', () => {
     expect(labels.to).toBe('选手 A · 选手 B · 选手 C · 裁判 · 初审');
     expect(labels.not).toBe('执行者 · 审计');
   });
+
+  it('双模式分段挂载 seg-track / seg-pill，禁态保持禁点与悬停隔离', () => {
+    render({ items: seedItemsWithAssistant(), mode: 'conversation' });
+    const track = container.querySelector('.seg-track');
+    expect(track).toBeTruthy();
+
+    const userOnly = buttonByText(translate('raceContextModeUserOnly'))!;
+    const conversation = buttonByText(translate('raceContextModeConversation'))!;
+    expect(conversation.getAttribute('data-active')).toBe('true');
+    expect(conversation.className).toContain('seg-pill');
+    expect(conversation.className).toContain('font-semibold');
+    expect(conversation.className).toContain('whitespace-nowrap');
+    expect(conversation.className).toContain('disabled:cursor-not-allowed');
+    expect(userOnly.getAttribute('data-active')).toBe('false');
+    expect(userOnly.className).not.toContain('seg-pill');
+    expect(userOnly.className).toContain('enabled:hover:text-ink');
+  });
 });
