@@ -377,6 +377,7 @@ export function filterNetworkEntries(
 export interface NetworkResultMeta {
   crossOriginFilteredCount?: number;
   crossOriginFilteredHosts?: string[];
+  inactivePageMockCount?: number;
 }
 
 export function formatNetworkResult(
@@ -473,6 +474,11 @@ export function formatNetworkResult(
   if (meta?.crossOriginFilteredCount) {
     evidenceWarnings.push(
       `有 ${meta.crossOriginFilteredCount} 条请求确实发生，但被当前源站授权范围过滤${meta.crossOriginFilteredHosts?.length ? `（hosts: ${meta.crossOriginFilteredHosts.join(", ")}）` : ""}；不能据此断言“未发请求”。`,
+    );
+  }
+  if (meta?.inactivePageMockCount) {
+    evidenceWarnings.push(
+      `当前会话有 ${meta.inactivePageMockCount} 条 Mock 规则仅绑定在其他标签页（当前页无生效 Mock）；跨标签页拦截请在 mock_route 传入 scope:"session"。`,
     );
   }
   return {

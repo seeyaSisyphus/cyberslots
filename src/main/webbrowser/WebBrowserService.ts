@@ -791,7 +791,7 @@ export class WebBrowserService {
     const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
     const mainHost = this.win && !this.win.isDestroyed() ? this.win : null;
     const host = popupHost ?? mainHost;
-    if (tab.keepAlive && host && !view.webContents.isDestroyed()) {
+    if ((tab.keepAlive || tab.owner === 'agent') && host && !view.webContents.isDestroyed()) {
       // 保活：换宿主到零 bounds（先摘两个宿主再挂回，避免重复 addChildView）。
       try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
       try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }

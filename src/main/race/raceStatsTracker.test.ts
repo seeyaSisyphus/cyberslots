@@ -380,3 +380,47 @@ describe('RaceStatsTracker 用量记账', () => {
     expect(g.stats?.auditing).toBeUndefined();
     expect(g.stats?.building?.roleDurations?.builder).toBe(450);
   });
+
+  it('T9 openRoleTurn 实时维护 g.roleAt（含 preJudge），关窗/settleStage/beginStage/resetAll 同步清除且不污染 race.timer', () => {
+    const g = makeGroup({
+      stage: 'rebuttal',
+      sessions: { racerA: 'sA', racerB: 'sB', preJudge: 'sPre' },
+      roleAt: { racerA: 999 },
+    });
+    const h = makeTracker();
+    h.tracker.resetAll([g]);
+    expect(g.roleAt).toBeUndefined();
+
+    vi.setSystemTime(10_000);
+    const closeA = h.tracker.openRoleTurn(g, 'sA');
+    vi.setSystemTime(10_200);
+    const closeB = h.tracker.openRoleTurn(g, 'sB');
+    expect(g.roleAt).toEqual({ racerA: 10_000, racerB: 10_200 });
+    expect(h.events.filter((e) => e.type === 'race.timer')).toHaveLength(0);
+    expect(h.events.filter((e) => e.type === 'race.roleTimer')).toHaveLength(2);
+
+    // A 收尾落账：g.roleAt 移除 racerA，同时通过 race.stats 原子携带剩余 roleAt
+    vi.setSystemTime(10_500);
+    closeA();
+    expect(g.roleAt).toEqual({ racerB: 10_200 });
+    expect(g.stats?.rebuttal?.roleDurations?.racerA).toBe(500);
+    const lastStats = h.events.filter((e) => e.type === 'race.stats').at(-1);
+    expect(lastStats).toMatchObject({ type: 'race.stats', roleAt: { racerB: 10_200 } });
+
+    // B 收尾落账：g.roleAt 清空为 undefined
+    vi.setSystemTime(10_900);
+    closeB();
+    expect(g.roleAt).toBeUndefined();
+    expect(g.stats?.rebuttal?.roleDurations).toEqual({ racerA: 500, racerB: 700 });
+
+    // preJudge 内部角色同样纳入 roleAt 与 roleDurations
+    g.stage = 'judging';
+    h.tracker.beginStage(g);
+    vi.setSystemTime(20_000);
+    const closePre = h.tracker.openRoleTurn(g, 'sPre');
+    expect(g.roleAt).toEqual({ preJudge: 20_000 });
+    vi.setSystemTime(21_500);
+    closePre();
+    expect(g.roleAt).toBeUndefined();
+    expect(g.stats?.judging?.roleDurations?.preJudge).toBe(1_500);
+  });

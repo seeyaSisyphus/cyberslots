@@ -174,5 +174,44 @@ describe('移动端赛马首回合统计占位与角色耗时展示', () => {
       (el) => el.textContent,
     );
     expect(planBadges).toEqual(['45s', '1m 05s']);
+
+    // 交叉反驳期：选手 A 处于 idle + backgroundPending（前台回合已收尾等 drain），
+    // 选手 B 处于 running，两张选手卡都必须显示「进行中」及各自的 16m 42s 用时
+    const rebuttalRace = makeRace({
+      stage: 'rebuttal',
+      stageElapsedMs: 1_002_000,
+      stageClockId: 'r-elapsed-1:rebuttal',
+      roleViews: {
+        racerA: {
+          status: 'idle',
+          backgroundPending: true,
+          finished: false,
+          active: true,
+          activity: '## ⚔ 反驳（只谈对手方案的内容）',
+          turnElapsedMs: 1_002_000,
+          turnClockId: 'r-elapsed-1:rebuttal:racerA:100',
+          stageRoleDurationMs: 1_002_000,
+        },
+        racerB: {
+          status: 'running',
+          finished: false,
+          active: true,
+          activity: '💭 Initial hypothesis...',
+          turnElapsedMs: 1_002_000,
+          turnClockId: 'sb:2',
+          stageRoleDurationMs: 1_002_000,
+        },
+        builder: { status: 'idle', finished: false, active: false },
+      },
+    });
+    useRemoteStore.setState({ races: [rebuttalRace] });
+    await act(async () => {
+      root.render(<RacePage raceId={rebuttalRace.id} />);
+    });
+
+    const rebuttalBadges = [...host.querySelectorAll('[data-testid="race-role-elapsed"]')].map(
+      (el) => el.textContent,
+    );
+    expect(rebuttalBadges).toEqual(['16m 42s', '16m 42s']);
   });
 });

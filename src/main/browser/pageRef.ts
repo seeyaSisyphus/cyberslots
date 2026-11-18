@@ -27,8 +27,22 @@ export interface BuiltinPageMeta {
   epoch: number;
   owner: "user" | "agent";
   active: boolean;
+  visible?: boolean;
   url: string;
   title: string;
+}
+
+/** 裁剪/元素/整页截图的像素→页面 CSS 视口坐标反映射（供 click_at/hover 默认 space='shot' 使用，不污染整页 shotScale）。 */
+export interface ShotClipMap {
+  originX: number;
+  originY: number;
+  shotW: number;
+  shotH: number;
+  cssW: number;
+  cssH: number;
+  beyondViewport?: boolean;
+  scrollX?: number;
+  scrollY?: number;
 }
 
 /**
@@ -50,6 +64,8 @@ export interface PageRef extends MockRouteBucket {
   screenshotAt: number;
   /** 最近一次截图像素尺寸 → 页面 CSS 视口尺寸（click_at/hover 坐标反算）。 */
   shotScale?: { shotW: number; shotH: number; cssW: number; cssH: number };
+  /** 最近一次裁剪/元素/整页截图的像素 → CSS 视口偏移缩放映射（与整页 shotScale 独立）。 */
+  shotClipMap?: ShotClipMap;
   lastScreenshotSurface?: ScreenshotSurface;
   /** 页面级 CDP 会话缓存（快照/uid 回指/离屏截图共用；换页/清桶时 detach）。 */
   cdp?: CDPSession;

@@ -270,16 +270,28 @@ export async function resolveUidObjectId(
   return object.objectId;
 }
 
-/** 页面坐标归一：默认把最近截图像素坐标换算回 CSS 视口，space='css' 原样返回。 */
+/** 页面坐标归一：默认把最近截图像素坐标（整页视口或局部裁剪图）换算回 CSS 视口，space='css' 原样返回。 */
 export function pointerCoordsImpl(
   ref: PageRef,
   args: Record<string, unknown>,
 ): { x: number; y: number } {
   const x = numArg(args.x, 0);
   const y = numArg(args.y, 0);
-  if (args.space === "css" || !ref.shotScale) return { x, y };
-  const sc = ref.shotScale;
-  return { x: (x * sc.cssW) / sc.shotW, y: (y * sc.cssH) / sc.shotH };
+  if (args.space === "css") return { x, y };
+  if (ref.shotScale) {
+    const sc = ref.shotScale;
+    return { x: (x * sc.cssW) / sc.shotW, y: (y * sc.cssH) / sc.shotH };
+  }
+  if (ref.shotClipMap && ref.shotClipMap.shotW > 0 && ref.shotClipMap.shotH > 0) {
+    const cm = ref.shotClipMap;
+    const scrollX = cm.beyondViewport ? (cm.scrollX ?? 0) : 0;
+    const scrollY = cm.beyondViewport ? (cm.scrollY ?? 0) : 0;
+    return {
+      x: cm.originX - scrollX + (x * cm.cssW) / cm.shotW,
+      y: cm.originY - scrollY + (y * cm.cssH) / cm.shotH,
+    };
+  }
+  return { x, y };
 }
 
 /** 通过 selector 滚动到视口并计算点击/悬停坐标（拒收 display:none / 0×0 / 越界偏移）。 */
