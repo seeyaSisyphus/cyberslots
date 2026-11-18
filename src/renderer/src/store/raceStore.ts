@@ -11,8 +11,7 @@
 import { create } from 'zustand';
 
 import type { RaceAdoptStrategy, RaceEventEnvelope, RaceGroup, RacePreJudgeMode, RaceRole, RaceRoleConfig, RaceRoleConfigs, RaceStage } from '@shared/race';
-import { raceOutcome } from '@shared/race';
-import { raceRoleKey, translate } from '../i18n';
+import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
 import { getChatRaceBridge } from './chatRaceBridge';
@@ -162,13 +161,6 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         break;
       case 'race.eliminated': {
         next.eliminated = [...(g.eliminated ?? []), event.role];
-        // 剔除痕迹回流宿主对话；若错误横幅正是被剔者贡献的，一并清掉。
-        if (g.parentSessionId) {
-          getChatRaceBridge().announceSystem(
-            g.parentSessionId,
-            translate('raceAnnounceEliminated', { role: translate(raceRoleKey(event.role)) }),
-          );
-        }
         return { races: { ...s.races, [raceId]: next }, errors: { ...s.errors, [raceId]: undefined } };
       }
       case 'race.finalPlan':
@@ -195,55 +187,12 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         break;
       }
       case 'race.done': {
-        const parentSessionId = g.parentSessionId;
         if (g.stage !== 'done') entered = 'done';
         next.stage = 'done';
         next.bgDrainSessions = undefined;
         next.roleAt = undefined;
         next.delivered = event.delivered;
         next.auditOverridden = event.overridden;
-        // 产出回流宿主对话：把最终方案 + 执行结果发给宿主对话的引擎，
-        // 使 AI 上下文包含赛马产物 —— 用户可直接就方案提问。
-        // UI 上渲染为赛马结果卡片（MessageItem 识别 raceResult 标记）。
-        if (parentSessionId && g.finalPlan) {
-          const sid = parentSessionId;
-          const plan = g.finalPlan;
-          void getChatRaceBridge().sendRaceResult(sid, {
-            raceId: g.id,
-            prompt: g.prompt,
-            finalPlan: plan,
-            version: g.finalPlanVersion,
-            delivered: event.delivered,
-            overridden: event.overridden,
-            auditPassed: !!g.audit?.passed,
-            repairRound: g.repairRound,
-          }).catch((err) => {
-            rlog.error('race', 'sendRaceResult failed, fallback to announce', { raceId: g.id }, err);
-            // 降级：发不出去至少留一条公告，用户知道赛马完成了。
-            getChatRaceBridge().announceSystem(
-              sid,
-              event.overridden
-                ? translate('raceAnnounceDoneDeliveredOverride', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
-                : event.delivered
-                ? translate('raceAnnounceDoneDelivered', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
-                : raceOutcome(g) === 'undelivered'
-                ? translate('raceAnnounceDoneUndelivered', { prompt: g.prompt.slice(0, 40) })
-                : translate('raceAnnounceDoneAborted', { prompt: g.prompt.slice(0, 40) }),
-            );
-          });
-        } else if (parentSessionId) {
-          // 无最终方案（中止/修复耗尽）→ 仍发公告告知用户。
-          getChatRaceBridge().announceSystem(
-            parentSessionId,
-            event.overridden
-              ? translate('raceAnnounceDoneDeliveredOverride', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
-              : event.delivered
-              ? translate('raceAnnounceDoneDelivered', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
-              : raceOutcome(g) === 'undelivered'
-                ? translate('raceAnnounceDoneUndelivered', { prompt: g.prompt.slice(0, 40) })
-                : translate('raceAnnounceDoneAborted', { prompt: g.prompt.slice(0, 40) }),
-          );
-        }
         break;
       }
       case 'race.error':

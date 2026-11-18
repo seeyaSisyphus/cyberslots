@@ -53,6 +53,7 @@ function raceScript(builder: () => string | typeof HANG): EngineScript {
       return { text, writes: [{ path: 'a.ts', content: "export const X = 'Y';\n" }] };
     }
     if (prompt.includes('请针对下面的任务，独立产出')) return PLAN;
+    if (prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果，随时准备回答问题。';
     return null;
   };
 }
@@ -137,7 +138,8 @@ describe('赛马全链旅程（场景）', () => {
     expect(world.prompts.get(auditorSid)?.[0]).toContain('【改动摘要】');
     expect(world.unmatched).toEqual([]);
 
-    // 重启：同一 userData 重新构造全套服务
+    // 重启：先等主进程宿主结果交付收口再关停，然后同一 userData 重新构造全套服务
+    await world.races.flushHostDeliveries();
     const before = bothEnds(world, g);
     await world.shutdown();
     world = createWorld(state.dir, raceScript(() => '不应再被调用'));
@@ -370,16 +372,94 @@ describe('赛马全链旅程（场景）', () => {
     expect(world.sessions.metaOf(g2.sessions.racerA!)?.engine).toBe('codex');
   }, 60_000);
 
-  it('J9 桌面渲染层缺席（未调用 attach）时仍可独立完赛且投影一致', async () => {
+  it('J9 桌面渲染层缺席（未调用 attach）时仍可独立完赛、投影一致且精确落盘一张宿主结果卡', async () => {
     // createWorld 默认从未调用 world.races.attach(...)
     world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
     const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主对话' });
     const g = world.races.create({ prompt: '把 X 改成 Y', cwd: workDir, roles: ROLES, parentSessionId: host.id, preJudgeMode: 'designate', designateStrategy: 'adoptA' });
     await until(world, '无渲染层挂接完赛 done', () => g.stage === 'done');
+    await world.races.flushHostDeliveries();
     const fetched = world.races.get(g.id)!;
     expect(raceOutcome(fetched)).toBe('delivered');
+    expect(fetched.deliveredReceiptKey).toBe(`${g.id}:${fetched.finalPlanVersion}:delivered`);
     expect(toRemoteRaceGroup(fetched, world.sessions).stage).toBe('done');
+    const hostCards = () =>
+      world.sessions.getMessages(host.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    expect(hostCards()).toHaveLength(1);
+    expect(hostCards()[0]?.kind === 'user' ? hostCards()[0].raceResult?.delivered : undefined).toBe(true);
+
+    // 重复投递同一完赛状态：幂等回执键拦住，绝不落第二张卡
+    world.races.emit(g.id, { type: 'race.done', delivered: true });
+    await world.races.flushHostDeliveries();
+    expect(hostCards()).toHaveLength(1);
   }, 60_000);
+
+  it('J11 无桌面渲染层：剔除公告、预算耗尽单卡落盘与 overrideAudit 原位翻案', async () => {
+    const failAuditScript: EngineScript = (ctx) => {
+      if (ctx.prompt.includes('你是独立审计员')) {
+        return '## 审计结论\n1. 边界用例未覆盖。\nVERDICT: FAIL';
+      }
+      if (ctx.prompt.includes('审计未通过')) {
+        return { text: '已按审计意见尝试修复。\nREPAIR_DECISION: ACCEPT_ALL', writes: [{ path: 'a.ts', content: "export const X = 'Y';\n" }] };
+      }
+      return raceScript(() => '已按方案完成改动。')(ctx);
+    };
+    const roles3: RaceRoleConfigs = { ...ROLES, racerC: { engine: 'omp', modelId: 'm-c' } };
+    let releaseC: (() => void) | undefined;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('请针对下面的任务，独立产出') && ctx.meta.title.includes('C') && !releaseC) {
+          return {
+            custom: async ({ sink }) => {
+              sink({ type: 'turn.started', turnId: 1 });
+              await new Promise<void>((r) => {
+                releaseC = r;
+              });
+              sink({ type: 'turn.ended', turnId: 1, stopReason: 'cancelled', usage: { inputTokens: 0, outputTokens: 0 } });
+              sink({ type: 'session.status', status: 'idle' } as never);
+              return 'handled';
+            },
+          };
+        }
+        return failAuditScript(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+    const host2 = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主对话2' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: workDir, roles: roles3, parentSessionId: host2.id });
+    await until(world, 'racerC 进入 planning', () => !!g.sessions.racerC && releaseC !== undefined);
+    world.races.eliminateRacer(g.id, 'racerC');
+    releaseC!();
+    await world.races.flushHostDeliveries();
+    const elimNotes = world.sessions.getMessages(host2.id).filter((m) => m.kind === 'system' && m.text.includes('已剔除'));
+    expect(elimNotes).toHaveLength(1);
+
+    await until(world, 'judging', () => g.stage === 'judging');
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    world.races.finalize(g.id);
+    await until(world, 'done undelivered', () => g.stage === 'done');
+    await world.races.flushHostDeliveries();
+    expect(raceOutcome(g)).toBe('undelivered');
+    const cardsBefore = world.sessions.getMessages(host2.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    expect(cardsBefore).toHaveLength(1);
+    expect(cardsBefore[0]?.kind === 'user' ? cardsBefore[0].raceResult?.delivered : undefined).toBe(false);
+
+    // 人工放行：必须原位翻案为 overridden=true，绝不产生第二张结果卡
+    world.races.overrideAudit(g.id);
+    await world.races.flushHostDeliveries();
+    expect(raceOutcome(g)).toBe('overridden');
+    expect(g.deliveredReceiptKey).toBe(`${g.id}:${g.finalPlanVersion}:overridden`);
+    const cardsAfter = world.sessions.getMessages(host2.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    expect(cardsAfter).toHaveLength(1);
+    const patchedCard = cardsAfter[0];
+    expect(patchedCard?.kind === 'user' ? patchedCard.raceResult?.delivered : undefined).toBe(true);
+    expect(patchedCard?.kind === 'user' ? patchedCard.raceResult?.overridden : undefined).toBe(true);
+    expect(patchedCard?.kind === 'user' ? patchedCard.text : '').toContain('已交付（人工放行）');
+    const overrideNotes = world.sessions.getMessages(host2.id).filter((m) => m.kind === 'system' && m.text.includes('人工放行交付'));
+    expect(overrideNotes).toHaveLength(1);
+  }, 90_000);
 
   it('J10 分模型累计计费：跨 byModel 段落与重试累加且按模型名归一 hit builtin/gateway 费率表', async () => {
     const baseScript = raceScript(() => '已按方案完成改动。');

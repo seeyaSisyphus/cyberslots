@@ -796,6 +796,8 @@ export interface RaceGroup {
   /** 审计未通过但用户人工放行交付（overrideAudit）。UI/结果卡片据此显示
    *  「人工放行」而非普通「已交付」，避免把流程放行误读为审计通过/已实施。 */
   auditOverridden?: boolean;
+  /** 宿主会话交付幂等回执键：`${raceId}:${finalPlanVersion}:${outcome}`（防重复落卡）。 */
+  deliveredReceiptKey?: string;
   /** 各阶段累计用时/上下行 token（kimi 会话不计 token，见 RaceStageStats）。 */
   stats?: RaceStats;
   /** Repair loop counter and its bound (prevents infinite audit↔repair). */

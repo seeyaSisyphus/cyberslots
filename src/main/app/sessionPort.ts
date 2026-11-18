@@ -52,6 +52,8 @@ export type SessionCommandPort = Pick<
   | 'forkToEngine'
   | 'enqueueCron'
   | 'announceUser'
+  | 'appendSystemText'
+  | 'patchRaceResultCard'
   | 'linkChanges'
   | 'linkRaceRoleFamilies'
   | 'setRaceLookup'

@@ -17,15 +17,17 @@ import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId, UsageInfo } from '@shared/types';
 import { engineManifest } from '@shared/engines';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig } from '@shared/race';
+import { raceOutcome } from '@shared/race';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
+import { buildRaceResultReport } from '@shared/raceResultReport';
 import { RaceNotDeliveredError } from './raceChainError';
 import { raceImageLimitForEngines } from '@shared/mobileImagePolicy';
 import type { SessionPort } from '../app/sessionPort';
 import { BG_DRAIN_MAX_WAIT_MS, isNoOpTurnEnd, settleEngineTurn } from '../infra/turnSettle';
 import type { SettingsStore } from '../config/settings';
 import { automatedPromptBlockedError } from '../infra/automatedPromptGuard';
-import { L } from '../i18n';
+import { L, mainLang } from '../i18n';
 import { log } from '../log/logger';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceClock, type RaceOrchestratorOptions, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
@@ -63,6 +65,46 @@ const RACE_SNAPSHOT_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
 /** 进程内冻结快照 LRU：重试需要最近场次，但不允许长期累积完整工具输出。 */
 const RACE_SNAPSHOT_CACHE_MAX = 8;
 
+function raceRoleLabel(role: RaceRole, lang: 'zh' | 'en'): string {
+  const labels: Record<RaceRole, [string, string]> = {
+    racerA: ['选手 A', 'Racer A'],
+    racerB: ['选手 B', 'Racer B'],
+    racerC: ['选手 C', 'Racer C'],
+    judge: ['裁判', 'Judge'],
+    builder: ['执行者', 'Builder'],
+    auditor: ['审计', 'Auditor'],
+    preJudge: ['AI 初审', 'AI Pre-judge'],
+  };
+  return labels[role][lang === 'en' ? 1 : 0];
+}
+
+function raceDoneAnnouncementText(
+  prompt: string,
+  version: number,
+  outcome: RaceOutcome,
+  lang: 'zh' | 'en',
+): string {
+  const short = prompt.slice(0, 40);
+  if (outcome === 'overridden') {
+    return lang === 'en'
+      ? `🏇 Race complete: “${short}” · results delivered via manual override (audit failed, final plan v${version}). Click 🏇 in the composer to review the whole run and artifacts`
+      : `🏇 赛马完成：「${short}」· 成果已交付（人工放行，审计未通过，最终方案 v${version}）。点输入栏 🏇 可回看全程与产物`;
+  }
+  if (outcome === 'delivered') {
+    return lang === 'en'
+      ? `🏇 Race complete: “${short}” · results delivered (final plan v${version}). Click 🏇 in the composer to review the whole run and artifacts`
+      : `🏇 赛马完成：「${short}」· 成果已交付（最终方案 v${version}）。点输入栏 🏇 可回看全程与产物`;
+  }
+  if (outcome === 'undelivered') {
+    return lang === 'en'
+      ? `🏇 Race not delivered: “${short}” — audit failed and the repair budget is exhausted; you can override or review. Click 🏇 in the composer to review`
+      : `🏇 赛马未交付：「${short}」—— 审计未通过且修复轮次已用尽，可人工放行或回看。点输入栏 🏇 可回看`;
+  }
+  return lang === 'en'
+    ? `🏇 Race stopped: “${short}” (not delivered). Click 🏇 in the composer to review`
+    : `🏇 赛马已停止：「${short}」（未交付）。点输入栏 🏇 可回看`;
+}
+
 function assertRaceImageLimit(count: number, roles: RaceGroup['roles']): void {
   const limit = raceImageLimitForEngines([roles.racerA?.engine, roles.racerB?.engine, roles.racerC?.engine]);
   if (count > limit) throw new Error(L(`图片数量超过本场比赛上限（最多 ${limit} 张，含宿主继承图片）。`, `Too many images for this race (max ${limit}, including inherited images).`));
@@ -95,6 +137,7 @@ export class RaceManager implements RaceSessionHost {
   );
   private readonly nowMs: () => number;
   private readonly nextId: () => string;
+  private readonly deliveryChains = new Map<string, Promise<void>>();
 
   constructor(
     private readonly sessions: SessionPort,
@@ -625,21 +668,134 @@ export class RaceManager implements RaceSessionHost {
     return Boolean(this.sessions.isSessionBusy?.(sessionId)) || this.isAwaitingBgDrain(sessionId);
   }
 
+  /** 等待当前全部宿主交付与公告异步任务收尾（场景测试与退出收尾用）。 */
+  async flushHostDeliveries(): Promise<void> {
+    while (this.deliveryChains.size > 0) {
+      await Promise.allSettled([...this.deliveryChains.values()]);
+    }
+  }
+
   emit(raceId: string, event: RaceEvent): void {
     // Builder 会话创建/赛马收官时，把它的变更台账挂到主对话 —— 主对话的
     // 「文件变更」面板从此可看到并直接接受/回退赛马写入（同 cwd 才挂接）。
     if (event.type === 'race.role' && event.role === 'builder') this.linkBuilderToHost(raceId);
+    if (event.type === 'race.eliminated') this.deliverEliminatedAnnouncement(raceId, event.role);
     // 赛马收官（完成/取消/人工放行统一发 race.done）：清掉本场角色会话
-    // 可能残留的后台挂起标记；兜底补一次挂接（旧数据/重启恢复路径）。
+    // 可能残留的后台挂起标记；兜底补一次挂接并由主进程幂等交付结果卡与公告。
     if (event.type === 'race.done') {
       this.clearAwaitingBgDrain(raceId);
       this.linkBuilderToHost(raceId);
+      this.deliverRaceDoneToHost(raceId, event);
     }
     const envelope: RaceEventEnvelope = { raceId, event, ts: this.nowMs() };
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.raceEvent, envelope);
     }
     this.remoteEmitter?.(raceId, event);
+  }
+
+  private enqueueHostDelivery(raceId: string, task: () => Promise<void>): void {
+    const prev = this.deliveryChains.get(raceId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task).finally(() => {
+      if (this.deliveryChains.get(raceId) === next) this.deliveryChains.delete(raceId);
+    });
+    this.deliveryChains.set(raceId, next);
+  }
+
+  private deliverEliminatedAnnouncement(raceId: string, role: RaceRole): void {
+    const g = this.orchestrator.get(raceId);
+    const parentSessionId = g?.parentSessionId;
+    if (!parentSessionId) return;
+    const lang = mainLang();
+    const label = raceRoleLabel(role, lang);
+    const text =
+      lang === 'en'
+        ? `✂ Eliminated ${label} mid-race; remaining racers continue`
+        : `✂ 赛马中已剔除${label}，剩余选手继续比赛`;
+    this.enqueueHostDelivery(raceId, async () => {
+      await (this.sessions as Partial<SessionPort>).appendSystemText?.(parentSessionId, text).catch((err) => {
+        log.warn('race', 'announce eliminated failed', { raceId, role }, err);
+      });
+    });
+  }
+
+  private deliverRaceDoneToHost(raceId: string, event: Extract<RaceEvent, { type: 'race.done' }>): void {
+    const g = this.orchestrator.get(raceId);
+    const parentSessionId = g?.parentSessionId;
+    if (!g || !parentSessionId) return;
+    const outcome: RaceOutcome = raceOutcome(g) ?? (event.overridden ? 'overridden' : event.delivered ? 'delivered' : 'aborted');
+    const receiptKey = `${g.id}:${g.finalPlanVersion}:${outcome}`;
+    if (g.deliveredReceiptKey === receiptKey) return;
+    g.deliveredReceiptKey = receiptKey;
+    this.persist(this.orchestrator.list());
+
+    const lang = mainLang();
+    const finalPlan = g.finalPlan;
+    const prompt = g.prompt;
+    const version = g.finalPlanVersion;
+    const auditPassed = !!g.audit?.passed;
+    const repairRound = g.repairRound;
+    const delivered = event.delivered;
+    const overridden = event.overridden;
+
+    this.enqueueHostDelivery(raceId, async () => {
+      const port = this.sessions as Partial<SessionPort>;
+      const fallbackText = raceDoneAnnouncementText(prompt, version, outcome, lang);
+      if (finalPlan) {
+        const delivery = {
+          delivered,
+          overridden,
+          auditPassed,
+          repairRound,
+          version,
+          finalPlan,
+        };
+        let patched = false;
+        try {
+          patched = Boolean(await port.patchRaceResultCard?.({ sessionId: parentSessionId, raceId, delivery, lang }));
+        } catch (err) {
+          log.warn('race', 'patchRaceResultCard failed on done delivery', { raceId, parentSessionId }, err);
+        }
+        if (patched) {
+          const overrideText =
+            lang === 'en'
+              ? `Race results delivered via manual override (final plan v${version}).`
+              : `赛马成果已人工放行交付（最终方案 v${version}）。`;
+          await port.appendSystemText?.(parentSessionId, overrideText).catch((err) => {
+            log.warn('race', 'append override announcement failed', { raceId, parentSessionId }, err);
+          });
+          return;
+        }
+        const engineText = buildRaceResultReport({ ...delivery, prompt }, lang);
+        const raceResult = { raceId, prompt, ...delivery };
+        try {
+          const deliveryRes = await port.prompt?.(
+            parentSessionId,
+            engineText,
+            undefined,
+            undefined,
+            this.nextId(),
+            'auto',
+            { raceResult },
+          );
+          if (
+            deliveryRes &&
+            typeof deliveryRes === 'object' &&
+            'delivered' in deliveryRes &&
+            deliveryRes.delivered === false &&
+            !deliveryRes.persisted
+          ) {
+            await port.appendSystemText?.(parentSessionId, fallbackText).catch(() => undefined);
+          }
+          return;
+        } catch (err) {
+          log.warn('race', 'deliverRaceDoneToHost prompt failed, falling back to system announcement', { raceId, parentSessionId }, err);
+        }
+      }
+      await port.appendSystemText?.(parentSessionId, fallbackText).catch((err) => {
+        log.warn('race', 'announce done fallback failed', { raceId, parentSessionId }, err);
+      });
+    });
   }
 
   persist(groups: RaceGroup[]): void {

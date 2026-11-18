@@ -1957,9 +1957,6 @@ registerChatRaceBridge({
     useChatStore.setState({ sessions });
   },
   announceSystem,
-  sendRaceResult(sessionId, result) {
-    return useChatStore.getState().sendRaceResult(sessionId, result);
-  },
   getWorkspaceAutoTrust() {
     return useChatStore.getState().settings?.workspaceAutoTrust ?? false;
   },

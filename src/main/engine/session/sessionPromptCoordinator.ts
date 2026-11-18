@@ -553,6 +553,7 @@ export class SessionPromptCoordinator {
           text: displayText,
           attachments,
           messageId: userMessageId,
+          ...(userMsgExtras?.raceResult ? { raceResult: userMsgExtras.raceResult } : {}),
         });
         this.host.appendUserMessageFromPrompt(sessionId, {
           userMessageId,
