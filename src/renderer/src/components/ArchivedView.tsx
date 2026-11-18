@@ -45,7 +45,11 @@ import {
   partitionArchivedGroups,
 } from '@shared/archiveModel';
 import { useArchiveController } from '@shared-ui/hooks/useArchiveController';
-import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
+import {
+  useSessionSearchController,
+  type AggregatedSessionHits,
+  type SessionSearchFilterMode,
+} from '@shared-ui/hooks/useSessionSearchController';
 import { useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useT } from '../i18n';
@@ -54,6 +58,7 @@ import { ENGINE_SHORT_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
+import { HighlightText } from './HighlightText';
 import { TriStateCheckbox } from './TriStateCheckbox';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -66,15 +71,11 @@ const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 const SEARCH_LIMIT = 200;
 let searchNonce = 0;
 
-type ArchiveSearchMode = 'all' | 'titles' | 'messages';
+type ArchiveSearchMode = SessionSearchFilterMode;
 type ArchiveSortMode = 'archived-desc' | 'archived-asc' | 'updated-desc' | 'updated-asc' | 'created-desc' | 'created-asc' | 'title-asc' | 'title-desc';
 
 /** 单个归档会话在当前搜索词下的聚合命中（与 GlobalSearchDialog 同构）。 */
-interface SessionSearchResult {
-  titleHit?: SearchHit;
-  contentHits: SearchHit[];
-  totalMatches: number;
-}
+type SessionSearchResult = AggregatedSessionHits<SearchHit>;
 
 /** 删除流程类别：父级三类批量流程（清空全部 / 按天清理 / 批量删除）与两个
  *  子级入口（单行删除 / 清空本组）。全部收口到同一个执行器，保证同一时刻
@@ -145,14 +146,41 @@ export default function ArchivedView(): JSX.Element | null {
     exitBatchMode,
     triStateOf,
   } = useArchiveController({ sessions: sortedArchived, preserveOutsideScope: true });
+  const baseSessions = useMemo(
+    () => (preview ? cleanupMatches : sortedArchived),
+    [preview, cleanupMatches, sortedArchived],
+  );
+  const baseSessionIds = useMemo(() => new Set(baseSessions.map((s) => s.id)), [baseSessions]);
+  const executeSearch = useCallback(
+    (text: string) =>
+      window.cyberslots.sessionSearch({
+        query: text,
+        limit: SEARCH_LIMIT,
+        sessionIds: useChatStore.getState().sessions.filter((s) => s.archived).map((s) => s.id),
+      }),
+    [],
+  );
   // 全文搜索：与 GlobalSearchDialog 相同，请求主进程 sessionSearch 后按
   // archived sessionIds 过滤。标题与内容均命中同一会话时按会话聚合展示。
-  const [query, setQuery] = useState('');
-  const [committedQuery, setCommittedQuery] = useState('');
-  const [searchMode, setSearchMode] = useState<ArchiveSearchMode>('all');
-  const [rawHits, setRawHits] = useState<SearchHit[]>([]);
-  const [searching, setSearching] = useState(false);
-  const reqSeqRef = useRef(0);
+  const {
+    query,
+    committedQuery,
+    filterMode: searchMode,
+    setFilterMode: setSearchMode,
+    searching,
+    stale,
+    bySession: hitsBySession,
+    counts: searchCounts,
+    runSearch,
+    handleInputChange,
+    submitSearch,
+  } = useSessionSearchController<SearchHit>({
+    executeSearch,
+    scopeSessionIds: baseSessionIds,
+    filterHitsByMode: true,
+  });
+  const committedQueryRef = useRef(committedQuery);
+  committedQueryRef.current = committedQuery;
   // 按天清理：手动触发（无自动删除——归档的承诺是「数据全保留」）。
   // days 默认 30；cutoff 以 updatedAt（最近活跃）为准。
   const [cleanupOpen, setCleanupOpen] = useState(false);
@@ -172,73 +200,12 @@ export default function ArchivedView(): JSX.Element | null {
   const archiveScopeKey = useMemo(() => archived.map((s) => s.id).join('|'), [archived]);
   const archiveScopeDirtyRef = useRef(false);
 
-  // 回车提交检索（与 GlobalSearchDialog 同口径：打字零请求、无防抖）；
-  // scope 变化时也按已提交词重查，保证新归档/刚删除的会话与结果一致。
-  const runSearch = useCallback((text: string, keepOnError = false) => {
-    const q = text.trim();
-    if (!q) {
-      reqSeqRef.current += 1; // 作废在途请求，防止清空后旧结果回流。
-      setRawHits([]);
-      setSearching(false);
-      return;
-    }
-    setSearching(true);
-    const seq = ++reqSeqRef.current;
-    const sessionIds = useChatStore.getState().sessions.filter((s) => s.archived).map((s) => s.id);
-    void (async () => {
-      try {
-        const hits = await window.cyberslots.sessionSearch({ query: q, limit: SEARCH_LIMIT, sessionIds });
-        if (seq !== reqSeqRef.current) return;
-        setRawHits(hits);
-      } catch {
-        if (seq !== reqSeqRef.current) return;
-        if (!keepOnError) setRawHits([]);
-      } finally {
-        if (seq === reqSeqRef.current) setSearching(false);
-      }
-    })();
-  }, []);
-
-  const handleInputChange = (val: string): void => {
-    setQuery(val);
-    // 打字零请求：仅更新输入框视觉值；输入清空立即复位到全量归档列表，不等回车
-    if (!val.trim()) {
-      reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
-      setCommittedQuery('');
-      setRawHits([]);
-      setSearching(false);
-    }
-  };
-
   // 过滤与高亮一律以已提交搜索词为准（输入框现值只是未提交的编辑态）。
   const q = committedQuery.trim().toLowerCase();
-  // 输入框现值 ≠ 已提交词：结果已过时，列表变暗提示（与 GlobalSearchDialog 同口径）。
-  const stale = isStaleSearch(query, committedQuery);
-  const baseSessions = useMemo(
-    () => (preview ? cleanupMatches : sortedArchived),
-    [preview, cleanupMatches, sortedArchived],
+  const filtered = useMemo(
+    () => (q ? baseSessions.filter((s) => hitsBySession.has(s.id)) : baseSessions),
+    [q, baseSessions, hitsBySession],
   );
-  const baseSessionIds = useMemo(() => new Set(baseSessions.map((s) => s.id)), [baseSessions]);
-  const { filtered, hitsBySession } = useMemo(() => {
-    if (!q) return { filtered: baseSessions, hitsBySession: new Map<string, SessionSearchResult>() };
-
-    const map = new Map<string, SessionSearchResult>();
-    for (const hit of rawHits) {
-      if (!baseSessionIds.has(hit.sessionId)) continue;
-      if (searchMode === 'titles' && hit.kind !== 'title') continue;
-      if (searchMode === 'messages' && hit.kind !== 'content') continue;
-
-      let result = map.get(hit.sessionId);
-      if (!result) {
-        result = { contentHits: [], totalMatches: 0 };
-        map.set(hit.sessionId, result);
-      }
-      result.totalMatches += 1;
-      if (hit.kind === 'title') result.titleHit = hit;
-      else result.contentHits.push(hit);
-    }
-    return { filtered: baseSessions.filter((s) => map.has(s.id)), hitsBySession: map };
-  }, [q, rawHits, searchMode, baseSessions, baseSessionIds]);
   const groups = useMemo(() => groupArchived(filtered, workspaces), [filtered, workspaces]);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
@@ -357,12 +324,9 @@ export default function ArchivedView(): JSX.Element | null {
   useEffect(() => {
     if (open) {
       archiveScopeDirtyRef.current = false;
-      runSearch(committedQuery, true);
+      runSearch(committedQueryRef.current, { keepOnError: true });
     } else archiveScopeDirtyRef.current = true;
   }, [archiveScopeKey, runSearch]);
-  useEffect(() => {
-    if (open) runSearch(committedQuery);
-  }, [committedQuery, runSearch]);
 
   // 关闭时不重置浏览状态：搜索词、按天清理面板、天数、预览模式都保留，
   // 重开归档弹窗应回到离开前的样子。只清理「确认弹窗」这类瞬态，避免
@@ -371,7 +335,7 @@ export default function ArchivedView(): JSX.Element | null {
     if (open) {
       if (archiveScopeDirtyRef.current) {
         archiveScopeDirtyRef.current = false;
-        runSearch(committedQuery, true);
+        runSearch(committedQueryRef.current, { keepOnError: true });
       }
       // 列表 DOM 已重新挂载，恢复上次滚动位置（soft keep-alive）。
       const el = listRef.current;
@@ -414,17 +378,6 @@ export default function ArchivedView(): JSX.Element | null {
     }
     closeModal();
   };
-  // 分类 tab 的命中计数：只看当前归档范围（普通/按天预览子集）内的命中。
-  const searchCounts = useMemo(() => {
-    let titles = 0;
-    let messages = 0;
-    for (const hit of rawHits) {
-      if (!baseSessionIds.has(hit.sessionId)) continue;
-      if (hit.kind === 'title') titles += 1;
-      else messages += 1;
-    }
-    return { all: titles + messages, titles, messages };
-  }, [rawHits, baseSessionIds]);
   useEscClose(open, close);
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
   const confirmTransition = useOverlayTransition(confirmOpen, MOTION_MODAL);
@@ -617,9 +570,8 @@ export default function ArchivedView(): JSX.Element | null {
                     onChange={(e) => handleInputChange(e.target.value)}
                     onKeyDown={(e) => {
                       // 回车提交搜索（打字零请求）；与全局搜索同一意图判定真源。
-                      if (e.key === 'Enter' && searchEnterIntent(query, committedQuery) === 'run') {
+                      if (e.key === 'Enter' && submitSearch()) {
                         e.preventDefault();
-                        setCommittedQuery(query.trim());
                         return;
                       }
                       // 有关键词时 Esc 先清空过滤（阻止冒泡，以免直接关掉整个弹窗）。
@@ -1288,7 +1240,7 @@ function GroupBlock({
   /** 删除流程归属键（workspace id / cwd / __chats__），与 activeFlow.key 对齐。 */
   flowKey: string;
   sessions: SessionMeta[];
-  searchResults: Map<string, SessionSearchResult>;
+  searchResults: ReadonlyMap<string, SessionSearchResult>;
   searchMode: ArchiveSearchMode;
   searchQuery: string;
   /** 清空时取全量快照重算本组成员（与侧栏批量操作同 idiom，防列表中途变化）。 */
@@ -1621,34 +1573,4 @@ function SearchModeButton({
 function formatCutoff(ts: number): string {
   const lang = useChatStore.getState().settings?.language ?? 'zh';
   return new Date(ts).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US');
-}
-
-/** 关键词高亮渲染组件（与 GlobalSearchDialog 同款微光强调）。 */
-function HighlightText({ text, query }: { text: string; query: string }): JSX.Element {
-  const q = query.trim().toLowerCase();
-  if (!q) return <>{text}</>;
-
-  const parts: JSX.Element[] = [];
-  const lower = text.toLowerCase();
-  let pos = 0;
-  let partIndex = 0;
-
-  while (pos < text.length) {
-    const idx = lower.indexOf(q, pos);
-    if (idx < 0) {
-      parts.push(<span key={partIndex++}>{text.slice(pos)}</span>);
-      break;
-    }
-    if (idx > pos) {
-      parts.push(<span key={partIndex++}>{text.slice(pos, idx)}</span>);
-    }
-    parts.push(
-      <mark key={partIndex++} className="rounded-[3px] bg-accent/20 px-1 py-0.5 font-medium text-accent">
-        {text.slice(idx, idx + q.length)}
-      </mark>,
-    );
-    pos = idx + q.length;
-  }
-
-  return <>{parts}</>;
 }

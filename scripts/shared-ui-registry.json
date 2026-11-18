@@ -188,6 +188,15 @@
       },
       "wrapperBudget": { "lines": 56, "statements": 4, "tokens": 340 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "HighlightText",
+      "shared": "src/shared-ui/components/HighlightText.tsx",
+      "desktop": "src/renderer/src/components/HighlightText.tsx",
+      "mobile": "mobile/src/components/HighlightText.tsx",
+      "exports": ["HighlightText"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }
